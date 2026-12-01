@@ -57,6 +57,9 @@ type memStore struct {
 	links       map[[2]string]GitHubLink
 	linkErr     error
 	linkReadErr error
+	// beforeWrite, when set, runs as a link or an unlink reaches the store, before
+	// it judges anything: what lands between the edge's checks and the ledger's.
+	beforeWrite func()
 }
 
 func newMemStore(now func() time.Time) *memStore {
@@ -66,22 +69,16 @@ func newMemStore(now func() time.Time) *memStore {
 
 // CreateLinked answers as the ledger does: the session written carrying its
 // subject's link, read with it.
-func (m *memStore) CreateLinked(ctx context.Context, n NewSession) (GitHubLink, error) {
+func (m *memStore) CreateLinked(_ context.Context, n NewSession) (GitHubLink, error) {
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.linkReadErr != nil {
-		m.mu.Unlock()
-
 		return GitHubLink{}, m.linkReadErr
 	}
 	link := m.links[[2]string{n.Issuer, n.Subject}]
-	m.mu.Unlock()
-
-	if err := m.Create(ctx, n); err != nil {
+	if err := m.createLocked(n); err != nil {
 		return GitHubLink{}, err
 	}
-
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.byID[n.ID].Linked = link
 
 	return link, nil
@@ -91,6 +88,9 @@ func (m *memStore) CreateLinked(ctx context.Context, n NewSession) (GitHubLink, 
 // issuer, only from a standing session of that subject an issuer signed in, and
 // the subject's other sessions not carrying it ended.
 func (m *memStore) Link(_ context.Context, l NewLink) (int64, error) {
+	if m.beforeWrite != nil {
+		m.beforeWrite()
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.linkErr != nil {
@@ -122,11 +122,19 @@ func (m *memStore) Link(_ context.Context, l NewLink) (int64, error) {
 
 // Unlink answers as the ledger does: the link gone and every session of the
 // subject ended, or nothing done for a subject with none.
-func (m *memStore) Unlink(_ context.Context, issuer, subject, _ string) (bool, int64, error) {
+func (m *memStore) Unlink(_ context.Context, issuer, subject, sessionID string) (bool, int64, error) {
+	if m.beforeWrite != nil {
+		m.beforeWrite()
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.linkErr != nil {
 		return false, 0, m.linkErr
+	}
+	from, ok := m.byID[sessionID]
+	if !ok || from.Kind != webauth.KindOIDC || from.Issuer != issuer || from.Subject != subject ||
+		!from.standsAt(m.now()) {
+		return false, 0, ErrNoSession
 	}
 	if _, ok := m.links[[2]string{issuer, subject}]; !ok {
 		return false, 0, nil
@@ -135,7 +143,7 @@ func (m *memStore) Unlink(_ context.Context, issuer, subject, _ string) (bool, i
 
 	var ended int64
 	for _, s := range m.byID {
-		if s.Issuer == issuer && s.Subject == subject && s.EndedAt.IsZero() {
+		if s.Issuer == issuer && s.Subject == subject && s.standsAt(m.now()) {
 			s.EndedAt = m.now()
 			ended++
 		}
@@ -147,11 +155,18 @@ func (m *memStore) Unlink(_ context.Context, issuer, subject, _ string) (bool, i
 func (m *memStore) Create(_ context.Context, n NewSession) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	return m.createLocked(n)
+}
+
+// createLocked writes a session with m.mu held.
+func (m *memStore) createLocked(n NewSession) error {
 	if m.createErr != nil {
 		return m.createErr
 	}
 	s := &Session{ID: n.ID, CSRFHash: n.CSRFHash, Kind: n.Kind, Issuer: n.Issuer, Subject: n.Subject,
-		SubjectID: n.SubjectID, DisplayName: n.DisplayName, CreatedAt: n.CreatedAt, ExpiresAt: n.ExpiresAt}
+		SubjectID: n.SubjectID, DisplayName: n.DisplayName, CreatedAt: n.CreatedAt, ExpiresAt: n.ExpiresAt,
+		ByAssertion: n.ByAssertion}
 	m.byHash[n.TokenHash], m.byID[n.ID] = s, s
 	m.created++
 
@@ -451,9 +466,10 @@ type rig struct {
 	srv    *Server
 	h      http.Handler
 	// proxy, when set, is an identity-aware proxy's issuer the edge also trusts,
-	// "access", whose people may link GitHub; elsewhere is a second, whose grant
-	// covers nothing served.
-	proxy, elsewhere *tokenIssuer
+	// "access", whose people may link GitHub and so whose cookie is never read;
+	// elsewhere is a second, whose grant covers nothing served; plain a third,
+	// whose people do not link, read from the header or the cookie.
+	proxy, elsewhere, plain *tokenIssuer
 }
 
 func newRig(t *testing.T, now func() time.Time) *rig {
@@ -482,7 +498,9 @@ func (r *rig) restart(ctx context.Context, now func() time.Time) {
 			Issuer{Route: "access", Verifier: r.proxy, Grant: webauth.NewScope(nil, []string{"acme/infra"}),
 				Assertion: source, LinkGitHub: true},
 			Issuer{Route: "elsewhere", Verifier: r.elsewhere,
-				Grant: webauth.NewScope(nil, []string{"globex/x"}), Assertion: source})
+				Grant: webauth.NewScope(nil, []string{"globex/x"}), Assertion: source},
+			Issuer{Route: "plain", Verifier: r.plain, Grant: webauth.NewScope(nil, []string{"acme/infra"}),
+				Assertion: source})
 	}
 
 	srv, err := New(ctx, Options{Origin: origin, Secure: true, Lifetime: 12 * time.Hour, Recheck: 5 * time.Minute,

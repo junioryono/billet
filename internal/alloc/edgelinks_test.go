@@ -256,37 +256,112 @@ func TestUnlinkingEndsEverySessionOfTheSubject(t *testing.T) {
 	}
 }
 
-// A LINK A SESSION COULD NOT CARRY IS REFUSED BEFORE IT IS WRITTEN: a GitHub
-// person's session, an id without its login, a negative id, and a link given to
-// a session that reads its own from the ledger.
-func TestALinkASessionCouldNotCarryIsRefused(t *testing.T) {
+// ONLY THE LEDGER PUTS A LINK ON A SESSION: the ordinary writer carries none,
+// even for a subject that linked one, and a GitHub person's session neither
+// carries a link nor is made from a proxy's assertion. A session made from one
+// says so on its row.
+func TestOnlyTheLedgerPutsALinkOnASession(t *testing.T) {
 	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
 	a := quarantineFleet(t, &now)
 
-	githubLinked := sessionFor(sessionA, "octocat", now)
-	githubLinked.LinkedID, githubLinked.LinkedLogin = 2002, "hubot"
-	noLogin := issuerSessionFor(sessionB, accessIssuer, "s-1", now)
-	noLogin.LinkedID = 1001
-	negative := issuerSessionFor(sessionC, accessIssuer, "s-1", now)
-	negative.LinkedID, negative.LinkedLogin = -1, "octocat"
+	if err := a.CreateEdgeSession(t.Context(), issuerSessionFor(sessionA, accessIssuer, "s-1", now)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.LinkGitHub(t.Context(), NewGitHubLink{Issuer: accessIssuer, Subject: "s-1", GitHubID: 1001,
+		GitHubLogin: "octocat", SessionID: sessionA}); err != nil {
+		t.Fatalf("LinkGitHub: %v", err)
+	}
 
-	for name, s := range map[string]NewEdgeSession{"a GitHub person's": githubLinked, "an id without a login": noLogin,
-		"a negative id": negative} {
-		if err := a.CreateEdgeSession(t.Context(), s); err == nil {
-			t.Errorf("%s link was written", name)
+	plain := issuerSessionFor(sessionB, accessIssuer, "s-1", now)
+	plain.ByAssertion = true
+	if err := a.CreateEdgeSession(t.Context(), plain); err != nil {
+		t.Fatalf("CreateEdgeSession: %v", err)
+	}
+	if s := sessionRow(t, a, sessionB); s.LinkedID != 0 || s.LinkedLogin != "" || !s.ByAssertion {
+		t.Errorf("a session the ordinary writer made for a linked subject = %+v; want no link, made by assertion", s)
+	}
+	if s := sessionRow(t, a, sessionA); s.ByAssertion {
+		t.Errorf("a session made without an assertion = %+v; want it to say so", s)
+	}
+
+	github := sessionFor(sessionC, "octocat", now)
+	github.ByAssertion = true
+	if err := a.CreateEdgeSession(t.Context(), github); err == nil {
+		t.Error("a GitHub person's session made from a proxy's assertion was written")
+	}
+	if _, _, err := a.CreateLinkedEdgeSession(t.Context(), sessionFor(sessionD, "octocat", now)); err == nil {
+		t.Error("a GitHub person's session was written as one that carries a link")
+	}
+	if standing, err := a.EdgeSessions(t.Context(), now, 10); err != nil || len(standing) != 2 {
+		t.Errorf("sessions after the refusals = %d, %v; want the two issuer's sessions alone", len(standing), err)
+	}
+}
+
+// A SESSION THAT ALREADY EXPIRED IS NOT ONE A RELINK OR AN UNLINK ENDS: it is
+// neither stamped nor counted.
+func TestAnExpiredSessionIsNeitherEndedNorCounted(t *testing.T) {
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	a := quarantineFleet(t, &now)
+
+	expired := issuerSessionFor(sessionC, accessIssuer, "s-1", now.Add(-2*time.Hour))
+	for _, s := range []NewEdgeSession{issuerSessionFor(sessionA, accessIssuer, "s-1", now), expired} {
+		if err := a.CreateEdgeSession(t.Context(), s); err != nil {
+			t.Fatalf("CreateEdgeSession %s: %v", s.ID, err)
 		}
 	}
 
-	given := issuerSessionFor(sessionD, accessIssuer, "s-1", now)
-	given.LinkedID, given.LinkedLogin = 1001, "octocat"
-	if _, _, err := a.CreateLinkedEdgeSession(t.Context(), given); err == nil {
-		t.Error("a linked session given its link was written")
-	}
-	if _, _, err := a.CreateLinkedEdgeSession(t.Context(), sessionFor(sessionE, "octocat", now)); err == nil {
-		t.Error("a GitHub person's session was written as one that carries a link")
+	superseded, err := a.LinkGitHub(t.Context(), NewGitHubLink{Issuer: accessIssuer, Subject: "s-1", GitHubID: 1001,
+		GitHubLogin: "octocat", SessionID: sessionA})
+	if err != nil || superseded != 0 {
+		t.Fatalf("a link beside an expired session = %d, %v; want nothing superseded", superseded, err)
 	}
 
-	if standing, err := a.EdgeSessions(t.Context(), now, 10); err != nil || len(standing) != 0 {
-		t.Errorf("sessions after every refusal = %+v, %v; want none written", standing, err)
+	removed, ended, err := a.UnlinkGitHub(t.Context(), accessIssuer, "s-1", "root")
+	if err != nil || !removed || ended != 1 {
+		t.Fatalf("UnlinkGitHub = %v, %d, %v; want the one standing session ended", removed, ended, err)
+	}
+	if s := sessionRow(t, a, sessionC); !s.EndedAt.IsZero() {
+		t.Errorf("the expired session = %+v; want it left as it was", s)
+	}
+}
+
+// A PERSON'S OWN UNLINK NEEDS THEIR SESSION STANDING when it runs: one that was
+// revoked, or is another subject's, removes nothing; the operator's needs none.
+func TestAPersonsUnlinkNeedsTheirSessionStanding(t *testing.T) {
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	a := quarantineFleet(t, &now)
+
+	for _, s := range []NewEdgeSession{issuerSessionFor(sessionA, accessIssuer, "s-1", now),
+		issuerSessionFor(sessionE, accessIssuer, "s-2", now)} {
+		if err := a.CreateEdgeSession(t.Context(), s); err != nil {
+			t.Fatalf("CreateEdgeSession %s: %v", s.ID, err)
+		}
+	}
+	if _, err := a.LinkGitHub(t.Context(), NewGitHubLink{Issuer: accessIssuer, Subject: "s-1", GitHubID: 1001,
+		GitHubLogin: "octocat", SessionID: sessionA}); err != nil {
+		t.Fatalf("LinkGitHub: %v", err)
+	}
+	if _, _, err := a.CreateLinkedEdgeSession(t.Context(), issuerSessionFor(sessionB, accessIssuer, "s-1", now)); err != nil {
+		t.Fatalf("CreateLinkedEdgeSession: %v", err)
+	}
+	if ok, err := a.EndEdgeSession(t.Context(), sessionB, EdgeRevoked, "root"); err != nil || !ok {
+		t.Fatalf("EndEdgeSession = %v, %v", ok, err)
+	}
+
+	for name, id := range map[string]string{"a revoked session": sessionB, "another subject's": sessionE,
+		"no session at all": "not-an-id"} {
+		if removed, _, err := a.UnlinkGitHubFrom(t.Context(), accessIssuer, "s-1", id); !errors.Is(err,
+			ErrEdgeSessionNotFound) || removed {
+			t.Errorf("an unlink from %s = %v, %v; want ErrEdgeSessionNotFound and nothing removed", name, removed, err)
+		}
+	}
+	if _, err := a.GitHubLink(t.Context(), accessIssuer, "s-1"); err != nil {
+		t.Fatalf("the link after the refused unlinks = %v; want it kept", err)
+	}
+
+	removed, ended, err := a.UnlinkGitHubFrom(t.Context(), accessIssuer, "s-1", sessionA)
+	if err != nil || !removed || ended != 1 {
+		t.Errorf("an unlink from the person's standing session = %v, %d, %v; want it removed and that session ended",
+			removed, ended, err)
 	}
 }

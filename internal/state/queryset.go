@@ -264,6 +264,7 @@ type ReadOps interface {
 	ReadEdgeGitHubLink(ctx context.Context, arg ledgerdb.ReadEdgeGitHubLinkParams) (ledgerdb.ReadEdgeGitHubLinkRow, error)
 	ReadEdgeGitHubLinkSubject(ctx context.Context, arg ledgerdb.ReadEdgeGitHubLinkSubjectParams) (string, error)
 	ListEdgeGitHubLinks(ctx context.Context, maxRows int64) ([]ledgerdb.EdgeGithubLink, error)
+	ReadStandingIssuerSession(ctx context.Context, arg ledgerdb.ReadStandingIssuerSessionParams) (string, error)
 	// Workspaces and goldens (migration 86).
 	CountChargedComputesOfWorkspace(ctx context.Context, workspaceID string) (int64, error)
 	CountGoldenHolders(ctx context.Context, goldenID string) (ledgerdb.CountGoldenHoldersRow, error)
@@ -492,6 +493,7 @@ type WriteOps interface {
 	DeleteEdgeGitHubLink(ctx context.Context, arg ledgerdb.DeleteEdgeGitHubLinkParams) (int64, error)
 	SetEdgeSessionLink(ctx context.Context, arg ledgerdb.SetEdgeSessionLinkParams) (int64, error)
 	EndEdgeSessionsNotLinkedTo(ctx context.Context, arg ledgerdb.EndEdgeSessionsNotLinkedToParams) (int64, error)
+	EndStandingEdgeSessionsOf(ctx context.Context, arg ledgerdb.EndStandingEdgeSessionsOfParams) (int64, error)
 
 	// Workspaces and goldens (migration 86).
 	ClaimWorkspaceGeneration(ctx context.Context, arg ledgerdb.ClaimWorkspaceGenerationParams) (int64, error)

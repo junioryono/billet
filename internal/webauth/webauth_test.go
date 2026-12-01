@@ -399,30 +399,34 @@ func TestAPrincipalCountsAsOneGitHubPersonOrNone(t *testing.T) {
 	t.Parallel()
 
 	for name, tc := range map[string]struct {
-		p     Principal
-		id    int64
-		login string
-		ok    bool
+		p       Principal
+		id      int64
+		idOK    bool
+		login   string
+		loginOK bool
 	}{
-		"a GitHub person": {Principal{Kind: KindGitHub, Subject: "octocat", SubjectID: "1001"}, 1001, "octocat", true},
-		"a GitHub person from before ids were kept": {Principal{Kind: KindGitHub, Subject: "octocat"}, 0, "", false},
+		"a GitHub person": {Principal{Kind: KindGitHub, Subject: "octocat", SubjectID: "1001"}, 1001, true,
+			"octocat", true},
+		"a GitHub person from before ids were kept": {Principal{Kind: KindGitHub, Subject: "octocat"}, 0, false,
+			"", false},
 		"a GitHub person with a link on the side": {Principal{Kind: KindGitHub, Subject: "octocat",
-			LinkedID: "2002", LinkedLogin: "hubot"}, 0, "", false},
+			SubjectID: "1001", LinkedID: "2002", LinkedLogin: "hubot"}, 1001, true, "octocat", true},
 		"a linked issuer's subject": {Principal{Kind: KindOIDC, Subject: "u-1", LinkedID: "1001",
-			LinkedLogin: "octocat"}, 1001, "octocat", true},
-		"an unlinked issuer's subject": {Principal{Kind: KindOIDC, Subject: "u-1", SubjectID: "1001"}, 0, "", false},
-		"a padded id":                  {Principal{Kind: KindOIDC, LinkedID: "01001", LinkedLogin: "octocat"}, 0, "", false},
-		"a signed id":                  {Principal{Kind: KindOIDC, LinkedID: "+1001", LinkedLogin: "octocat"}, 0, "", false},
-		"a zero id":                    {Principal{Kind: KindOIDC, LinkedID: "0", LinkedLogin: "octocat"}, 0, "", false},
-		"a negative id":                {Principal{Kind: KindOIDC, LinkedID: "-7", LinkedLogin: "octocat"}, 0, "", false},
-		"an id with no login":          {Principal{Kind: KindOIDC, LinkedID: "1001"}, 1001, "", false},
-		"nobody":                       {Principal{}, 0, "", false},
+			LinkedLogin: "octocat"}, 1001, true, "octocat", true},
+		"an unlinked issuer's subject": {Principal{Kind: KindOIDC, Subject: "u-1", SubjectID: "1001"}, 0, false,
+			"", false},
+		"a padded id":         {Principal{Kind: KindOIDC, LinkedID: "01001", LinkedLogin: "octocat"}, 0, false, "", false},
+		"a signed id":         {Principal{Kind: KindOIDC, LinkedID: "+1001", LinkedLogin: "octocat"}, 0, false, "", false},
+		"a zero id":           {Principal{Kind: KindOIDC, LinkedID: "0", LinkedLogin: "octocat"}, 0, false, "", false},
+		"a negative id":       {Principal{Kind: KindOIDC, LinkedID: "-7", LinkedLogin: "octocat"}, 0, false, "", false},
+		"an id with no login": {Principal{Kind: KindOIDC, LinkedID: "1001"}, 1001, true, "", false},
+		"nobody":              {Principal{}, 0, false, "", false},
 	} {
 		id, idOK := tc.p.GitHubID()
 		login, loginOK := tc.p.GitHubLogin()
-		if loginOK != tc.ok || login != tc.login || (tc.ok && (!idOK || id != tc.id)) || (!idOK && id != 0) {
-			t.Errorf("%s: GitHubID = %d, %v; GitHubLogin = %q, %v; want %d and %q, %v", name, id, idOK, login,
-				loginOK, tc.id, tc.login, tc.ok)
+		if id != tc.id || idOK != tc.idOK || login != tc.login || loginOK != tc.loginOK {
+			t.Errorf("%s: GitHubID = %d, %v; GitHubLogin = %q, %v; want %d, %v and %q, %v", name, id, idOK, login,
+				loginOK, tc.id, tc.idOK, tc.login, tc.loginOK)
 		}
 	}
 }

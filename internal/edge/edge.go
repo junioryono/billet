@@ -51,6 +51,9 @@ type Session struct {
 	// Linked is the GitHub account an issuer's subject linked, which the session
 	// carries; zero for none.
 	Linked GitHubLink
+	// ByAssertion says an identity-aware proxy's token made the session, which
+	// is then held to one on every request.
+	ByAssertion bool
 }
 
 // GitHubLink is a GitHub account by GitHub's id and login; the zero value is
@@ -90,6 +93,7 @@ type NewSession struct {
 	DisplayName string
 	CreatedAt   time.Time
 	ExpiresAt   time.Time
+	ByAssertion bool
 }
 
 // EndedSession is a session that ended, and when.
@@ -133,9 +137,11 @@ type SessionStore interface {
 	// ErrNoSession for a session that no longer stands; nothing is written for
 	// either.
 	Link(ctx context.Context, l NewLink) (int64, error)
-	// Unlink removes a subject's link and ends every session of theirs, answering
-	// whether there was one and how many sessions ended.
-	Unlink(ctx context.Context, issuer, subject, by string) (bool, int64, error)
+	// Unlink removes a subject's link from their own session and ends every
+	// session of theirs, answering whether there was one and how many sessions
+	// ended; ErrNoSession, with nothing removed, for a session that no longer
+	// stands when the store runs it.
+	Unlink(ctx context.Context, issuer, subject, sessionID string) (bool, int64, error)
 }
 
 // GitHub is the sign-in App's user authorisation (*github.UserAuth).

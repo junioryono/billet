@@ -239,7 +239,7 @@ func (s *Server) githubCallback(w http.ResponseWriter, r *http.Request) {
 	p := webauth.Principal{Kind: webauth.KindGitHub, Issuer: "github", Subject: strings.ToLower(user.Login),
 		SubjectID: strconv.FormatInt(user.ID, 10), DisplayName: user.Name}
 
-	s.startSession(w, r, p, scope, now.Add(s.opts.Lifetime), token, st.Return, false)
+	s.startSession(w, r, p, scope, now.Add(s.opts.Lifetime), token, st.Return, making{})
 }
 
 // oidcStart sends a browser to a configured issuer to sign in, or for an issuer
@@ -332,7 +332,7 @@ func (s *Server) oidcCallback(w http.ResponseWriter, r *http.Request) {
 	p := webauth.Principal{Kind: webauth.KindOIDC, Issuer: issuer.Verifier.Name(), Subject: claims.Subject,
 		DisplayName: claims.Name}
 
-	s.startSession(w, r, p, scope, expires, github.UserToken{}, st.Return, issuer.LinkGitHub)
+	s.startSession(w, r, p, scope, expires, github.UserToken{}, st.Return, making{carryLink: issuer.LinkGitHub})
 }
 
 // oidcCallbackURL is where an issuer sends a browser back to.
@@ -351,15 +351,23 @@ func (s *Server) issuerRoute(name string) (Issuer, bool) {
 	return Issuer{}, false
 }
 
+// making is how a session is made: whether it carries its subject's link, and
+// whether a proxy's assertion made it.
+type making struct {
+	// carryLink, for an issuer that lets its people link GitHub, writes the session
+	// with the link its subject made, read in the same transaction, and never
+	// without it: a link that could not be read refuses the sign-in rather than
+	// sign the person in as nobody at GitHub.
+	carryLink bool
+	// byAssertion records on the row that the session is held to a proxy's token.
+	byAssertion bool
+}
+
 // startSession writes a session for a proved sign-in, holds its grant, sets its
 // cookies and sends the browser on. A session that cannot be written is refused
-// as could-not-tell; nobody is signed in without a row. carryLink, for an
-// issuer that lets its people link GitHub, writes the session with the link its
-// subject made, read in the same transaction, and never without it: a link that
-// could not be read refuses the sign-in rather than sign the person in as nobody
-// at GitHub.
+// as could-not-tell; nobody is signed in without a row.
 func (s *Server) startSession(w http.ResponseWriter, r *http.Request, p webauth.Principal, scope webauth.Scope,
-	expires time.Time, token github.UserToken, back string, carryLink bool,
+	expires time.Time, token github.UserToken, back string, how making,
 ) {
 	now := s.opts.Now()
 
@@ -373,10 +381,11 @@ func (s *Server) startSession(w http.ResponseWriter, r *http.Request, p webauth.
 	}
 
 	row := NewSession{ID: id, TokenHash: secret.Hash(), CSRFHash: csrf.Hash(), Kind: p.Kind, Issuer: p.Issuer,
-		Subject: p.Subject, SubjectID: p.SubjectID, DisplayName: p.DisplayName, CreatedAt: now, ExpiresAt: expires}
+		Subject: p.Subject, SubjectID: p.SubjectID, DisplayName: p.DisplayName, CreatedAt: now, ExpiresAt: expires,
+		ByAssertion: how.byAssertion}
 
 	var err error
-	if carryLink {
+	if how.carryLink {
 		var linked GitHubLink
 		linked, err = s.opts.Store.CreateLinked(r.Context(), row)
 		if err == nil && linked.ID > 0 {
@@ -476,6 +485,17 @@ func (s *Server) signOut(w http.ResponseWriter, r *http.Request) {
 		api.WriteError(w, http.StatusForbidden, api.CodeForbidden, err.Error())
 
 		return
+	}
+
+	// A SESSION HELD TO A PROXY'S TOKEN IS HELD TO IT HERE TOO: its cookie carried
+	// past the proxy ends nothing, as it reads nothing. One already over has nothing
+	// to hold.
+	if row.standsAt(s.opts.Now()) {
+		if refused := s.holdsAssertion(r, &row); refused != nil {
+			refused.write(w, s.cookies)
+
+			return
+		}
 	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)

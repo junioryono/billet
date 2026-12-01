@@ -276,7 +276,7 @@ type edgeSessions struct{ a *alloc.Allocator }
 func (s edgeSessions) Create(ctx context.Context, n edge.NewSession) error {
 	return s.a.CreateEdgeSession(ctx, alloc.NewEdgeSession{ID: n.ID, TokenHash: n.TokenHash, CSRFHash: n.CSRFHash,
 		Kind: alloc.EdgeSessionKind(n.Kind), Issuer: n.Issuer, Subject: n.Subject, SubjectID: n.SubjectID,
-		DisplayName: n.DisplayName, CreatedAt: n.CreatedAt, ExpiresAt: n.ExpiresAt})
+		DisplayName: n.DisplayName, CreatedAt: n.CreatedAt, ExpiresAt: n.ExpiresAt, ByAssertion: n.ByAssertion})
 }
 
 func (s edgeSessions) Read(ctx context.Context, tokenHash string) (edge.Session, error) {
@@ -291,13 +291,14 @@ func (s edgeSessions) Read(ctx context.Context, tokenHash string) (edge.Session,
 	return edge.Session{ID: r.ID, CSRFHash: r.CSRFHash, Kind: webauth.Kind(r.Kind), Issuer: r.Issuer,
 		Subject: r.Subject, SubjectID: r.SubjectID, DisplayName: r.DisplayName, CreatedAt: r.CreatedAt,
 		ExpiresAt: r.ExpiresAt, EndedAt: r.EndedAt,
-		Linked: edge.GitHubLink{ID: r.LinkedID, Login: r.LinkedLogin}}, nil
+		Linked: edge.GitHubLink{ID: r.LinkedID, Login: r.LinkedLogin}, ByAssertion: r.ByAssertion}, nil
 }
 
 func (s edgeSessions) CreateLinked(ctx context.Context, n edge.NewSession) (edge.GitHubLink, error) {
 	link, found, err := s.a.CreateLinkedEdgeSession(ctx, alloc.NewEdgeSession{ID: n.ID, TokenHash: n.TokenHash,
 		CSRFHash: n.CSRFHash, Kind: alloc.EdgeSessionKind(n.Kind), Issuer: n.Issuer, Subject: n.Subject,
-		SubjectID: n.SubjectID, DisplayName: n.DisplayName, CreatedAt: n.CreatedAt, ExpiresAt: n.ExpiresAt})
+		SubjectID: n.SubjectID, DisplayName: n.DisplayName, CreatedAt: n.CreatedAt, ExpiresAt: n.ExpiresAt,
+		ByAssertion: n.ByAssertion})
 	if err != nil || !found {
 		return edge.GitHubLink{}, err
 	}
@@ -318,8 +319,13 @@ func (s edgeSessions) Link(ctx context.Context, l edge.NewLink) (int64, error) {
 	return n, err
 }
 
-func (s edgeSessions) Unlink(ctx context.Context, issuer, subject, by string) (bool, int64, error) {
-	return s.a.UnlinkGitHub(ctx, issuer, subject, by)
+func (s edgeSessions) Unlink(ctx context.Context, issuer, subject, sessionID string) (bool, int64, error) {
+	removed, ended, err := s.a.UnlinkGitHubFrom(ctx, issuer, subject, sessionID)
+	if errors.Is(err, alloc.ErrEdgeSessionNotFound) {
+		return false, 0, edge.ErrNoSession
+	}
+
+	return removed, ended, err
 }
 
 func (s edgeSessions) End(ctx context.Context, id, why, by string) (bool, error) {

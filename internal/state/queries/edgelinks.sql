@@ -1,5 +1,5 @@
--- The GitHub accounts people an issuer signed in have linked (migration 89,
--- ADR-036). A row is written only after GitHub proved the id in the same flow,
+-- The GitHub accounts people an issuer signed in have linked (ADR-036, the
+-- migration edge_github_links). A row is written only after GitHub proved the id in the same flow,
 -- and nothing here is a credential.
 
 -- name: ReadEdgeGitHubLink :one
@@ -48,9 +48,27 @@ UPDATE edge_sessions
 -- name: EndEdgeSessionsNotLinkedTo :execrows
 -- Ends every standing session of one subject of one issuer but one that does not
 -- carry the GitHub id now linked: a session made with the old link, or with none,
--- must not go on as somebody the subject no longer is.
+-- must not go on as somebody the subject no longer is. One already expired is not
+-- standing, and is neither stamped nor counted.
 UPDATE edge_sessions
    SET ended_at = CAST(@ended_at AS TEXT), ended_reason = CAST(@ended_reason AS TEXT),
        ended_by = CAST(@ended_by AS TEXT)
- WHERE issuer = @issuer AND subject = @subject AND ended_at = ''
+ WHERE issuer = @issuer AND subject = @subject AND ended_at = '' AND expires_at > CAST(@ended_at AS TEXT)
    AND session_id <> CAST(@except_session AS TEXT) AND linked_id <> CAST(@linked_id AS BIGINT);
+
+-- name: EndStandingEdgeSessionsOf :execrows
+-- Ends every session of one subject of one issuer standing at @ended_at: an
+-- unlink's, which counts what it ended. One already expired is left as it is.
+UPDATE edge_sessions
+   SET ended_at = CAST(@ended_at AS TEXT), ended_reason = CAST(@ended_reason AS TEXT),
+       ended_by = CAST(@ended_by AS TEXT)
+ WHERE issuer = @issuer AND subject = @subject AND ended_at = '' AND expires_at > CAST(@ended_at AS TEXT);
+
+-- name: ReadStandingIssuerSession :one
+-- The session, by its id, while it stands at @now and is the subject's, signed in
+-- by an issuer: sql.ErrNoRows is one that ended, expired, is another's or a GitHub
+-- person's. A browser's unlink reads it in the transaction that removes the link.
+SELECT session_id
+  FROM edge_sessions
+ WHERE session_id = @session_id AND issuer = @issuer AND subject = @subject AND kind = 'oidc'
+   AND ended_at = '' AND expires_at > CAST(@now AS TEXT);

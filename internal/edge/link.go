@@ -9,7 +9,6 @@ import (
 	"html/template"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 
@@ -267,12 +266,12 @@ func (s *Server) linkCallback(w http.ResponseWriter, r *http.Request, st signInS
 		return
 	}
 
-	// THE SESSION GOES ON AS THE LINKED PERSON UNDER A NEW GRANT: the old one ends,
-	// with whatever it authorised, so nothing runs on as the unlinked identity.
-	p.LinkedID, p.LinkedLogin = strconv.FormatInt(linked.ID, 10), linked.Login
+	// THE GRANT THE UNLINKED IDENTITY HELD ENDS, with whatever it authorised, and
+	// nothing is installed in its place: the session's next request rebuilds its
+	// grant from the row, which now carries the link, as liveFor rebuilds every
+	// issuer's session. Installing one here could overwrite, and so strand beyond
+	// every revocation, a grant a concurrent request rebuilt in between.
 	s.drop(p.SessionID)
-	s.hold(p.SessionID, &live{grant: webauth.NewGrant(s.base, p, g.Scope(), g.ExpiresAt), //nolint:contextcheck // a grant lives as long as the edge, not the request that made it
-		checkedAt: s.opts.Now()})
 
 	s.opts.Log.Info("linked a GitHub account", "session", p.SessionID, "issuer", p.Issuer, "github", linked.Login,
 		"superseded", superseded)
@@ -306,8 +305,12 @@ func (s *Server) unlink(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 
-	removed, _, err := s.opts.Store.Unlink(ctx, p.Issuer, p.Subject, p.Subject)
+	removed, _, err := s.opts.Store.Unlink(ctx, p.Issuer, p.Subject, p.SessionID)
 	switch {
+	case errors.Is(err, ErrNoSession):
+		refuseNoSession.write(w, s.cookies)
+
+		return
 	case err != nil:
 		api.WriteError(w, http.StatusServiceUnavailable, api.CodeUnavailable, "the link could not be removed; try again")
 

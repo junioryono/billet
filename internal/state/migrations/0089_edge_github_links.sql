@@ -24,6 +24,13 @@
 -- or removed ends the sessions that carry the old one, in the same transaction.
 -- The identity alone is linked: what a session may see stays its issuer's grant.
 --
+-- A SESSION SAYS WHETHER A PROXY'S ASSERTION MADE IT. by_assertion is 1 for a
+-- session an issuer signed in from the token an identity-aware proxy put on the
+-- request, which the edge then holds to such a token on every request. Kept on the
+-- row so that a configuration that no longer names the issuer's assertion asks the
+-- person to sign in again rather than release the session from the proxy; 0, the
+-- default, is every other session.
+--
 -- Everything between the markers below is PUBLISHED BYTES; the prose is not.
 -- Reformat one tab and every ledger that applied this migration refuses to open.
 
@@ -49,4 +56,8 @@ ALTER TABLE edge_sessions ADD COLUMN linked_id INTEGER NOT NULL DEFAULT 0 CHECK 
 
 -- +billet:statement
 ALTER TABLE edge_sessions ADD COLUMN linked_login TEXT NOT NULL DEFAULT ''
+-- +billet:end
+
+-- +billet:statement
+ALTER TABLE edge_sessions ADD COLUMN by_assertion INTEGER NOT NULL DEFAULT 0 CHECK (by_assertion IN (0, 1))
 -- +billet:end

@@ -299,7 +299,7 @@ server:
   #     - name: access
   #       issuer: https://acme.cloudflareaccess.com
   #       audience: 4714c1358e65fe4b408ad6d432a5f878f08194bdb4752441fd56faefa9b2b6f2
-  #       assertion: {header: Cf-Access-Jwt-Assertion, cookie: CF_Authorization}
+  #       assertion: {header: Cf-Access-Jwt-Assertion}  # cookie: CF_Authorization only without link_github
   #       link_github: true
   #       grant: {owners: [acme]}
 

@@ -143,15 +143,18 @@ func (b *browser) call(method, path string, headers map[string]string, form url.
 // proxy's token, verified by billet's own issuer code against the issuer's keys,
 // signs them in and holds their session; they link their GitHub account through
 // the sign-in App and then count as that GitHub person; an operator's unlink
-// ends their session; and a token as a bearer is accepted from the configured
-// issuer and refused from one that is not (#969).
+// ends their session. The proxy's token is never a bearer token, a configured
+// issuer's is accepted as one and one from an issuer not configured is refused;
+// and a proxy whose people do not link signs them in from its cookie too (#969).
 func TestAPersonAProxySignedInIsHeldToItAndLinksGitHub(t *testing.T) {
 	gh := newSignInGitHub(t, "acme/billet-test")
-	proxy := newProxyIssuer(t)
+	proxy, plain, programs := newProxyIssuer(t), newProxyIssuer(t), newProxyIssuer(t)
 	certPath, keyPath, pool := edgeCertificate(t)
 
 	issuerRoots := x509.NewCertPool()
-	issuerRoots.AddCert(proxy.srv.Certificate())
+	for _, i := range []*proxyIssuer{proxy, plain, programs} {
+		issuerRoots.AddCert(i.srv.Certificate())
+	}
 
 	secret := filepath.Join(t.TempDir(), "signin-secret")
 	if err := os.WriteFile(secret, []byte("the-sign-in-secret"), 0o600); err != nil {
@@ -178,9 +181,16 @@ func TestAPersonAProxySignedInIsHeldToItAndLinksGitHub(t *testing.T) {
 			cfg.Server.Edge = &config.EdgeConfig{Listen: addr, PublicURL: origin,
 				TLS:    &config.EdgeTLSConfig{CertFile: certPath, KeyFile: keyPath},
 				GitHub: &config.EdgeGitHubConfig{ClientID: "Iv23liE2E", ClientSecretFile: secret},
-				OIDC: []config.EdgeOIDCIssuer{{Name: "access", Issuer: proxy.srv.URL, Audience: proxyAudience,
-					Assertion:  &config.EdgeAssertion{Header: proxyHeader, Cookie: proxyCookie},
-					LinkGitHub: true, Grant: config.EdgeGrant{Owners: []string{"acme"}}}}}
+				OIDC: []config.EdgeOIDCIssuer{
+					{Name: "access", Issuer: proxy.srv.URL, Audience: proxyAudience,
+						Assertion:  &config.EdgeAssertion{Header: proxyHeader},
+						LinkGitHub: true, Grant: config.EdgeGrant{Owners: []string{"acme"}}},
+					{Name: "plain", Issuer: plain.srv.URL, Audience: proxyAudience,
+						Assertion: &config.EdgeAssertion{Header: proxyHeader, Cookie: proxyCookie},
+						Grant:     config.EdgeGrant{Owners: []string{"acme"}}},
+					{Name: "programs", Issuer: programs.srv.URL, Audience: proxyAudience,
+						Grant: config.EdgeGrant{Owners: []string{"acme"}}},
+				}}
 		}))
 
 	stop := s.run(t)
@@ -238,8 +248,10 @@ func TestAPersonAProxySignedInIsHeldToItAndLinksGitHub(t *testing.T) {
 	}
 
 	who = sessionOf(t, b.call(http.MethodGet, "/api/v1/session", through, nil, session))
-	if !who.Linked || who.GitHubLogin != "octocat" || who.GitHubID != 1001 {
-		t.Fatalf("after the link the person is %+v; want them counting as octocat (1001)", who)
+	if !who.Linked || who.GitHubLogin != "octocat" || who.GitHubID != 1001 ||
+		strings.Join(who.Scope.Owners, ",") != "acme" || len(who.Scope.Repositories) != 0 {
+		t.Fatalf("after the link the person is %+v; want them counting as octocat (1001), still seeing the "+
+			"issuer's grant alone", who)
 	}
 
 	var out bytes.Buffer
@@ -252,12 +264,17 @@ func TestAPersonAProxySignedInIsHeldToItAndLinksGitHub(t *testing.T) {
 		t.Errorf("billet sessions links printed %s", out.String())
 	}
 
-	// A PROGRAM'S TOKEN: the proxy's, presented as a bearer token, is accepted
-	// from the configured issuer, and one from an issuer not configured is refused
-	// before anybody is asked.
+	// A PROGRAM'S TOKEN: the proxy's is a browser's and never a bearer token; a
+	// configured issuer's is accepted as one; and one from an issuer not configured
+	// is refused before anybody is asked.
 	if r := b.call(http.MethodGet, "/api/v1/session", map[string]string{"Authorization": "Bearer " + ursula},
-		nil); r.StatusCode != http.StatusOK {
-		t.Errorf("the configured issuer's token as a bearer: %d %s", r.StatusCode, r.Body)
+		nil); r.StatusCode != http.StatusUnauthorized {
+		t.Errorf("the proxy's token as a bearer: %d %s", r.StatusCode, r.Body)
+	}
+	program := sessionOf(t, b.call(http.MethodGet, "/api/v1/session",
+		map[string]string{"Authorization": "Bearer " + programs.token(t, "a-program")}, nil))
+	if program.Subject != "a-program" || program.Kind != "oidc" {
+		t.Errorf("the configured issuer's token as a bearer is %+v; want its subject", program)
 	}
 	stranger := newProxyIssuer(t)
 	if r := b.call(http.MethodGet, "/api/v1/session",
@@ -274,6 +291,14 @@ func TestAPersonAProxySignedInIsHeldToItAndLinksGitHub(t *testing.T) {
 	if r := b.call(http.MethodGet, "/api/v1/session", through, nil, session); r.StatusCode != http.StatusUnauthorized {
 		t.Errorf("the session after an operator removed its link: %d %s", r.StatusCode, r.Body)
 	}
+
+	// A PROXY WHOSE PEOPLE DO NOT LINK reads its cookie when no header came.
+	fromCookie := b.call(http.MethodGet, "/auth/oidc/plain/start", nil, nil,
+		&http.Cookie{Name: proxyCookie, Value: plain.token(t, "u-3")})
+	if fromCookie.StatusCode != http.StatusSeeOther || cookieNamed(fromCookie, "__Host-billet-session") == nil {
+		t.Errorf("a sign-in from the cookie of a proxy whose people do not link: %d %s", fromCookie.StatusCode,
+			fromCookie.Body)
+	}
 }
 
 // sessionAnswer is what /api/v1/session says, as far as these tests read it.
@@ -284,7 +309,8 @@ type sessionAnswer struct {
 	GitHubID    int64  `json:"github_id"`
 	Linked      bool   `json:"linked"`
 	Scope       struct {
-		Owners []string `json:"owners"`
+		Owners       []string `json:"owners"`
+		Repositories []string `json:"repositories"`
 	} `json:"scope"`
 }
 

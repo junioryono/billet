@@ -20,6 +20,7 @@ const newestMigration = 89
 var undoEdgeGitHubLinks = []string{
 	`DROP INDEX edge_github_links_github_idx`,
 	`DROP TABLE edge_github_links`,
+	`ALTER TABLE edge_sessions DROP COLUMN by_assertion`,
 	`ALTER TABLE edge_sessions DROP COLUMN linked_login`,
 	`ALTER TABLE edge_sessions DROP COLUMN linked_id`,
 	`DELETE FROM schema_migrations WHERE version = 89`,

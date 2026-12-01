@@ -27,3 +27,7 @@ ALTER TABLE edge_sessions ADD COLUMN linked_id bigint NOT NULL DEFAULT 0 CHECK (
 -- +billet:statement
 ALTER TABLE edge_sessions ADD COLUMN linked_login text NOT NULL DEFAULT '';
 -- +billet:end
+
+-- +billet:statement
+ALTER TABLE edge_sessions ADD COLUMN by_assertion bigint NOT NULL DEFAULT 0 CHECK (by_assertion IN (0, 1));
+-- +billet:end

@@ -184,8 +184,12 @@ func (s *Server) bearer(ctx context.Context, header []string) (*webauth.Grant, *
 		return nil, refuseBearer
 	}
 
+	// A PROXY'S TOKEN IS A BROWSER'S, AND NEVER A BEARER TOKEN: it rides every
+	// request the proxy lets through, where an origin, a log or a hop can see it,
+	// and a session made from it is held to it and revocable, which a bearer token
+	// is neither. The rule is the configuration's client_id-is-not-audience one.
 	issuer, ok := s.issuerNamed(iss)
-	if !ok {
+	if !ok || issuer.Assertion != nil {
 		return nil, refuseBearer
 	}
 
@@ -289,16 +293,29 @@ func (s *Server) session(r *http.Request, token webauth.Secret) (*webauth.Grant,
 // liveFor is the live entry for a standing session. An issuer's session is
 // rebuilt from the issuer's grant, which the configuration holds; a GitHub
 // person's cannot be, since only this process held their token.
+//
+// AN ISSUER'S SESSION'S GRANT FOLLOWS ITS ROW, under s.mu: a held grant naming
+// another GitHub person than the row and the configuration now give (a link made,
+// replaced or removed, or linking turned off) is ended, with whatever it
+// authorised, and rebuilt from the row. So the edge never needs to install a
+// grant beside one a request may be rebuilding, and two links finishing in
+// either order leave what the ledger holds.
 func (s *Server) liveFor(row *Session) (*live, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	issuer, known := s.issuerNamed(row.Issuer)
+
 	if l, ok := s.live[row.ID]; ok {
 		l.mu.Lock()
 		holds := l.grant.Holds()
+		same := row.Kind != webauth.KindOIDC || sameGitHub(l.grant.Principal, principalOf(row, issuer.LinkGitHub))
+		if holds && !same {
+			l.grant.End()
+		}
 		l.mu.Unlock()
 
-		if holds {
+		if holds && same {
 			return l, true
 		}
 
@@ -308,12 +325,7 @@ func (s *Server) liveFor(row *Session) (*live, bool) {
 		}
 	}
 
-	if row.Kind != webauth.KindOIDC {
-		return nil, false
-	}
-
-	issuer, ok := s.issuerNamed(row.Issuer)
-	if !ok {
+	if row.Kind != webauth.KindOIDC || !known {
 		return nil, false
 	}
 
@@ -322,19 +334,28 @@ func (s *Server) liveFor(row *Session) (*live, bool) {
 		return nil, false
 	}
 
-	l := &live{grant: webauth.NewGrant(s.base, principalOf(row), scope, row.ExpiresAt), checkedAt: s.opts.Now()}
+	l := &live{grant: webauth.NewGrant(s.base, principalOf(row, issuer.LinkGitHub), scope, row.ExpiresAt),
+		checkedAt: s.opts.Now()}
 	s.live[row.ID] = l
 
 	return l, true
 }
 
-// principalOf is who a session row is for.
-func principalOf(row *Session) webauth.Principal {
+// sameGitHub says two principals count as the same GitHub person, or both as
+// none.
+func sameGitHub(a, b webauth.Principal) bool {
+	return a.LinkedID == b.LinkedID && a.LinkedLogin == b.LinkedLogin
+}
+
+// principalOf is who a session row is for. linking says the row's issuer lets
+// its people link GitHub: a link is read only then, so turning linking off ends
+// every link's authority at the session's next request.
+func principalOf(row *Session, linking bool) webauth.Principal {
 	p := webauth.Principal{Kind: row.Kind, Issuer: row.Issuer, Subject: row.Subject, SubjectID: row.SubjectID,
 		DisplayName: row.DisplayName, SessionID: row.ID}
 	// A LINK IS AN ISSUER'S SUBJECT'S ALONE: a GitHub person's row never carries
 	// one, and one that somehow did is not read.
-	if row.Kind == webauth.KindOIDC && row.Linked.ID > 0 && row.Linked.Login != "" {
+	if linking && row.Kind == webauth.KindOIDC && row.Linked.ID > 0 && row.Linked.Login != "" {
 		p.LinkedID, p.LinkedLogin = strconv.FormatInt(row.Linked.ID, 10), row.Linked.Login
 	}
 
@@ -500,7 +521,7 @@ func (s *Server) reread(ctx context.Context, row *Session, l *live, now time.Tim
 	// the session on: a request running for a repository the person can no longer
 	// see must not keep running.
 	if !l.grant.Rescope(scope) {
-		l.grant = webauth.NewGrant(s.base, principalOf(row), scope, row.ExpiresAt) //nolint:contextcheck // a grant lives as long as the edge, not the request that made it
+		l.grant = webauth.NewGrant(s.base, principalOf(row, false), scope, row.ExpiresAt) //nolint:contextcheck // a grant lives as long as the edge, not the request that made it
 	}
 
 	return nil

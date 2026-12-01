@@ -70,12 +70,12 @@ An identity-aware proxy in front of the edge signs people in itself and puts a t
       - name: access
         issuer: https://<team>.cloudflareaccess.com
         audience: <the application's AUD tag>
-        assertion: {header: Cf-Access-Jwt-Assertion, cookie: CF_Authorization}
+        assertion: {header: Cf-Access-Jwt-Assertion}
         link_github: true
         grant: {owners: [acme]}
 ```
 
-`issuer` is the team domain exactly, with no trailing slash, and `audience` is the Access application's Application Audience (AUD) tag, under its settings. A person reaching the edge through Access signs in at `/auth/oidc/access/start` (add `?return=/somewhere` to come back to a page), with no further prompt: billet verifies the token Access sent against the team's keys, for that audience, and starts an ordinary session. Every later request of that session must come through Access with a token for the same person; one that does not is refused, so a session cookie carried to the edge's own address, past Access, does nothing. A session ends no later than the Access session its token came from.
+`issuer` is the team domain exactly, with no trailing slash, and `audience` is the Access application's Application Audience (AUD) tag, under its settings. Access also hands the browser the same token as its `CF_Authorization` cookie; an issuer whose people do not link GitHub may name it as `cookie`, read only when the header is absent, while one with `link_github` reads the header alone, which only Access sets (a cookie can be planted by a sibling host, and would sign the browser's person in as the planter, whose GitHub link they then made). A person reaching the edge through Access signs in at `/auth/oidc/access/start` (add `?return=/somewhere` to come back to a page), with no further prompt: billet verifies the token Access sent against the team's keys, for that audience, and starts an ordinary session. Every later request of that session must come through Access with a token for the same person; one that does not is refused, so a session cookie carried to the edge's own address, past Access, does nothing. A session ends no later than the Access session its token came from. Signing out needs the token too, and a session whose issuer no longer names an `assertion` asks its person to sign in again rather than going on without the proxy. Access's token is a browser's, never a bearer token: present it as `Authorization: Bearer` and it is refused. Programs use an issuer of their own, configured without an `assertion`.
 
 What ends a person's access: revoking their Access session (or the application's tokens) sends their next request back to Access's sign-in, and `billet sessions revoke` ends their billet sessions. Changing the application's policy alone does not: Access judges the policy at sign-in, and an open Access session goes on until it expires (measured 2026-12-01). To remove somebody at once, revoke them in Access and here.
 

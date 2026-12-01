@@ -226,8 +226,15 @@ oidc:
     audience: 4714c1358e65fe4b408ad6d432a5f878f08194bdb4752441fd56faefa9b2b6f2
     assertion:
       header: Cf-Access-Jwt-Assertion
-      cookie: CF_Authorization
     link_github: true
+    grant:
+      owners: [acme]
+  - name: plain
+    issuer: https://plain.cloudflareaccess.com
+    audience: 0d3e9cf2a07c6bb5d93e2a61d9cc3d8f3a3ee10a5f9b5ce26a6bc01e8e2a04ad
+    assertion:
+      header: Cf-Access-Jwt-Assertion
+      cookie: CF_Authorization
     grant:
       owners: [acme]
 `
@@ -240,10 +247,13 @@ func TestAnIssuerSigningInFromAProxysAssertionLoads(t *testing.T) {
 		t.Fatalf("Load: %v", err)
 	}
 
-	o := cfg.Server.Edge.OIDC[0]
-	if o.Assertion == nil || o.Assertion.Header != "Cf-Access-Jwt-Assertion" ||
-		o.Assertion.Cookie != "CF_Authorization" || !o.LinkGitHub {
+	o, plain := cfg.Server.Edge.OIDC[0], cfg.Server.Edge.OIDC[1]
+	if o.Assertion == nil || o.Assertion.Header != "Cf-Access-Jwt-Assertion" || o.Assertion.Cookie != "" ||
+		!o.LinkGitHub {
 		t.Errorf("issuer = %+v, assertion %+v", o, o.Assertion)
+	}
+	if plain.Assertion == nil || plain.Assertion.Cookie != "CF_Authorization" || plain.LinkGitHub {
+		t.Errorf("the plain issuer = %+v, assertion %+v", plain, plain.Assertion)
 	}
 }
 
@@ -257,7 +267,8 @@ func TestTheEdgeRefusesAnAssertionItCouldConfuse(t *testing.T) {
 	for _, tc := range []struct {
 		name, from, to, want string
 	}{
-		{"no header", "      header: Cf-Access-Jwt-Assertion\n", "", "assertion.header must be the name"},
+		{"no header", "      header: Cf-Access-Jwt-Assertion\n      cookie: CF_Authorization",
+			"      cookie: CF_Authorization", "assertion.header must be the name"},
 		{"a header with a space", "header: Cf-Access-Jwt-Assertion", "header: \"Cf Access\"",
 			"assertion.header must be the name"},
 		{"the Authorization header", "header: Cf-Access-Jwt-Assertion", "header: authorization",
@@ -266,6 +277,13 @@ func TestTheEdgeRefusesAnAssertionItCouldConfuse(t *testing.T) {
 			"is a header the edge reads for itself"},
 		{"the Cookie header", "header: Cf-Access-Jwt-Assertion", "header: Cookie",
 			"is a header the edge reads for itself"},
+		{"the Content-Type header", "header: Cf-Access-Jwt-Assertion", "header: content-type",
+			"is a header the edge reads for itself"},
+		{"the Transfer-Encoding header", "header: Cf-Access-Jwt-Assertion", "header: Transfer-Encoding",
+			"is a header the edge reads for itself"},
+		{"a cookie for an issuer whose people link", "      header: Cf-Access-Jwt-Assertion\n    link_github",
+			"      header: Cf-Access-Jwt-Assertion\n      cookie: CF_Authorization\n    link_github",
+			"assertion.cookie and link_github are both set"},
 		{"another header", "header: Cf-Access-Jwt-Assertion", "header: X-Goog-Iap-Jwt-Assertion", ""},
 		{"no cookie", "      cookie: CF_Authorization\n", "", ""},
 		{"a cookie that is not a name", "cookie: CF_Authorization", "cookie: \"CF;Authorization\"",
@@ -284,13 +302,12 @@ func TestTheEdgeRefusesAnAssertionItCouldConfuse(t *testing.T) {
 			"github:\n  client_id: Iv23liExample\n  client_secret_file: /etc/billet/signin-client-secret\n" +
 				"oidc:\n  - name: access\n    issuer: https://acme.cloudflareaccess.com\n" +
 				"    audience: 4714c1358e65fe4b408ad6d432a5f878f08194bdb4752441fd56faefa9b2b6f2\n" +
-				"    assertion:\n      header: Cf-Access-Jwt-Assertion\n      cookie: CF_Authorization\n" +
-				"    link_github: true\n",
+				"    assertion:\n      header: Cf-Access-Jwt-Assertion\n    link_github: true\n",
 			"oidc:\n  - name: access\n    issuer: https://acme.cloudflareaccess.com\n" +
 				"    audience: 4714c1358e65fe4b408ad6d432a5f878f08194bdb4752441fd56faefa9b2b6f2\n" +
 				"    assertion:\n      header: Cf-Access-Jwt-Assertion\n", ""},
 		{"a link from an issuer with no assertion",
-			"    assertion:\n      header: Cf-Access-Jwt-Assertion\n      cookie: CF_Authorization\n", "", ""},
+			"    assertion:\n      header: Cf-Access-Jwt-Assertion\n    link_github", "    link_github", ""},
 	} {
 		if !strings.Contains(assertionEdge, tc.from) {
 			t.Fatalf("%s: the good block has changed, so this edit tests nothing", tc.name)

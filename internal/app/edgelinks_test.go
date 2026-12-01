@@ -60,17 +60,23 @@ func TestTheEdgesStoreTranslatesTheLedgersLinkAnswers(t *testing.T) {
 		t.Errorf("linking from a session that ended = %v; want edge.ErrNoSession", err)
 	}
 
-	linked, err := store.CreateLinked(t.Context(), session(later, "u-1"))
+	byProxy := session(later, "u-1")
+	byProxy.ByAssertion = true
+	linked, err := store.CreateLinked(t.Context(), byProxy)
 	if err != nil || linked != octocat {
 		t.Fatalf("a later session of the linked subject = %+v, %v; want it carrying octocat", linked, err)
 	}
 	sum := sha256.Sum256([]byte("token-" + later))
 	row, err := store.Read(t.Context(), hex.EncodeToString(sum[:]))
-	if err != nil || row.Linked != octocat {
-		t.Errorf("the later session's row = %+v, %v; want it carrying octocat", row, err)
+	if err != nil || row.Linked != octocat || !row.ByAssertion {
+		t.Errorf("the later session's row = %+v, %v; want it carrying octocat, made by a proxy's assertion", row, err)
 	}
 
-	removed, ended, err := store.Unlink(t.Context(), issuer, "u-1", "root")
+	if _, _, err := store.Unlink(t.Context(), issuer, "u-1", victor); !errors.Is(err, edge.ErrNoSession) {
+		t.Errorf("an unlink from another subject's ended session = %v; want edge.ErrNoSession", err)
+	}
+
+	removed, ended, err := store.Unlink(t.Context(), issuer, "u-1", later)
 	if err != nil || !removed || ended != 2 {
 		t.Errorf("Unlink = %v, %d, %v; want the link removed and both of the subject's sessions ended",
 			removed, ended, err)

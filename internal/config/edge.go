@@ -443,6 +443,15 @@ func (c *Config) oidcErrors(issuers []EdgeOIDCIssuer, withGitHub bool) []error {
 				errs = append(errs, fmt.Errorf("%s: assertion and client_id are both set; an issuer signs people "+
 					"in from the proxy's assertion or through its own sign-in page, never both", where))
 			}
+			// THE HEADER ALONE FOR AN ISSUER WHOSE PEOPLE LINK GITHUB: a cookie is
+			// whatever the browser holds, a sibling host's planted one included, and one
+			// naming its planter, on a request that did not come through the proxy, would
+			// sign the browser's person in as the planter, whose link they then made.
+			if a.Cookie != "" && o.LinkGitHub {
+				errs = append(errs, fmt.Errorf("%s: assertion.cookie and link_github are both set; an issuer whose "+
+					"people link GitHub reads the proxy's token from the header alone, which only the proxy sets, "+
+					"so remove assertion.cookie", where))
+			}
 		}
 
 		if o.LinkGitHub && !withGitHub {
@@ -459,9 +468,11 @@ func (c *Config) oidcErrors(issuers []EdgeOIDCIssuer, withGitHub bool) []error {
 // httpToken is a header or cookie name as RFC 9110 and RFC 6265 write one.
 var httpToken = regexp.MustCompile("^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
 
-// headersBilletReads are the headers the edge reads for itself, which a proxy's
-// assertion must not be named as: one header cannot be two things.
-var headersBilletReads = []string{"Authorization", "Cookie", "Host", "Origin", "X-Billet-CSRF"}
+// headersBilletReads are the headers the edge reads for itself, or that frame the
+// request, which a proxy's assertion must not be named as: one header cannot be
+// two things, and a form a person posts needs its Content-Type.
+var headersBilletReads = []string{"Authorization", "Connection", "Content-Length", "Content-Type", "Cookie", "Host",
+	"Origin", "Transfer-Encoding", "X-Billet-CSRF"}
 
 // assertionErrors checks where a proxy's assertion is read from: a header that
 // is a token and none the edge reads for itself, and a cookie, if named, that is

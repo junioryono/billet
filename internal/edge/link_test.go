@@ -33,9 +33,12 @@ func (r *rig) doForm(target string, form url.Values, edit func(*http.Request)) *
 
 var formTokenIn = regexp.MustCompile(`name="form_token" value="([^"]+)"`)
 
-// linkForm is the form token the link page gives a browser's session.
-func (r *rig) linkForm(b signedIn, token string) string {
+// linkForm is the form token the link page gives a browser's session, the
+// request coming through the proxy as Ursula.
+func (r *rig) linkForm(b signedIn) string {
 	r.t.Helper()
+
+	const token = "tok-ursula"
 
 	page := r.do(http.MethodGet, "/auth/link/github?return=/jobs", both(b, token))
 	m := formTokenIn.FindStringSubmatch(page.Body.String())
@@ -54,7 +57,7 @@ func (r *rig) beginLink(b signedIn) (*http.Cookie, string) {
 
 	const token = "tok-ursula"
 
-	start := r.doForm("/auth/link/github?return=/jobs", url.Values{"form_token": {r.linkForm(b, token)}},
+	start := r.doForm("/auth/link/github?return=/jobs", url.Values{"form_token": {r.linkForm(b)}},
 		func(req *http.Request) {
 			both(b, token)(req)
 			req.Header.Set("Origin", origin)
@@ -86,9 +89,9 @@ func (r *rig) linkOf(subject string) (GitHubLink, bool) {
 }
 
 // A PERSON THE PROXY SIGNED IN LINKS THEIR GITHUB ACCOUNT FROM THEIR SESSION:
-// GitHub proves it, the link is written and carried by the session at once under
-// a new grant, the old grant's requests end, and a restart and a later sign-in
-// both carry it from the ledger.
+// GitHub proves it, the link is written, the grant the unlinked identity held
+// ends with its requests, the session's next request carries the link, and a
+// restart and a later sign-in both carry it from the ledger.
 func TestAPersonAProxySignedInLinksTheirGitHubAccount(t *testing.T) {
 	t.Parallel()
 
@@ -97,7 +100,13 @@ func TestAPersonAProxySignedInLinksTheirGitHubAccount(t *testing.T) {
 
 	waiting := make(chan *httptest.ResponseRecorder, 1)
 	go func() { waiting <- r.do(http.MethodGet, "/api/v1/wait", both(b, "tok-ursula")) }()
-	<-r.api.entered
+	select {
+	case <-r.api.entered:
+	case rec := <-waiting:
+		t.Fatalf("the held-open request was refused: %d %s", rec.Code, rec.Body)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the held-open request never reached the API")
+	}
 
 	signin, state := r.beginLink(b)
 	cb := r.finishLink(b, "tok-ursula", signin, state)
@@ -110,11 +119,10 @@ func TestAPersonAProxySignedInLinksTheirGitHubAccount(t *testing.T) {
 	}
 
 	select {
-	case <-r.api.ended:
+	case <-waiting:
 	case <-time.After(10 * time.Second):
 		t.Fatal("a request the unlinked grant authorised did not end when the link replaced it")
 	}
-	<-waiting
 
 	who := whoIs(t, r.do(http.MethodGet, "/api/v1/who", both(b, "tok-ursula")).Result())
 	if who["github"] != "octocat" || who["github_id"] != float64(1001) || who["subject"] != "u-1" {
@@ -134,6 +142,44 @@ func TestAPersonAProxySignedInLinksTheirGitHubAccount(t *testing.T) {
 	}
 }
 
+// AN ISSUER'S SESSION'S GRANT FOLLOWS ITS ROW: a grant held for the session that
+// names another GitHub person than the row (one a request built before a link
+// committed, or a link finishing out of order) is ended, with what it ran, and
+// rebuilt from the row at the next request; and turning linking off for the
+// issuer ends a linked grant the same way, the session going on as nobody at
+// GitHub.
+func TestAnIssuersGrantFollowsItsRow(t *testing.T) {
+	t.Parallel()
+
+	r := newProxyRig(t)
+	b := r.proxySignIn("tok-ursula")
+	signin, state := r.beginLink(b)
+	if rec := r.finishLink(b, "tok-ursula", signin, state); rec.Code != http.StatusSeeOther {
+		t.Fatalf("the link: %d %s", rec.Code, rec.Body)
+	}
+	id := r.store.byHash[webauth.Secret(b.session).Hash()].ID
+
+	// A STALE GRANT, as a request racing the link would have rebuilt from the row
+	// before it committed, held where the session's grant is kept.
+	stale := webauth.NewGrant(r.srv.base, webauth.Principal{Kind: webauth.KindOIDC, Issuer: accessIssuer,
+		Subject: "u-1", SessionID: id}, webauth.NewScope(nil, []string{"acme/infra"}), r.clock.Now().Add(time.Hour))
+	r.srv.hold(id, &live{grant: stale, checkedAt: r.clock.Now()})
+
+	who := whoIs(t, r.do(http.MethodGet, "/api/v1/who", both(b, "tok-ursula")).Result())
+	if who["github"] != "octocat" || stale.Holds() {
+		t.Errorf("a request beside a stale grant is %v, the stale grant holding %v; want the row's link, and the "+
+			"stale grant ended", who, stale.Holds())
+	}
+
+	held := r.srv.live[id].grant
+	r.srv.opts.Issuers[1].LinkGitHub = false
+	who = whoIs(t, r.do(http.MethodGet, "/api/v1/who", both(b, "tok-ursula")).Result())
+	if who["github"] != "" || who["subject"] != "u-1" || held.Holds() {
+		t.Errorf("with linking turned off the session is %v, the linked grant holding %v; want nobody at GitHub "+
+			"and the linked grant ended", who, held.Holds())
+	}
+}
+
 // A LINK THAT CANNOT BE PROVED WRITES NOTHING: its start without a session, from
 // a GitHub person, from another origin or without the session's token; its
 // callback under another session or one that ended; GitHub refusing the code; a
@@ -148,32 +194,37 @@ func TestALinkThatCannotBeProvedWritesNothing(t *testing.T) {
 		r := newProxyRig(t)
 		b := r.proxySignIn("tok-ursula")
 		gh := r.signIn()
-		form := url.Values{"form_token": {r.linkForm(b, "tok-ursula")}}
+		other := r.proxySignIn("tok-ursula")
+		form := url.Values{"form_token": {r.linkForm(b)}}
+		othersForm := url.Values{"form_token": {r.linkForm(other)}}
 
 		for name, tc := range map[string]struct {
 			form   url.Values
 			edit   func(*http.Request)
 			status int
+			says   string
 		}{
 			"no session": {form, func(req *http.Request) {
 				req.Header.Set(proxyHeader, "tok-ursula")
 				req.Header.Set("Origin", origin)
-			}, http.StatusUnauthorized},
+			}, http.StatusUnauthorized, "sign in, or present"},
 			"a GitHub person": {nil, func(req *http.Request) {
 				gh.send(req)
 				req.Header.Set("Origin", origin)
 				req.Header.Set(webauth.CSRFHeader, gh.csrf)
-			}, http.StatusForbidden},
-			"no origin":            {form, both(b, "tok-ursula"), http.StatusForbidden},
-			"another origin":       {form, originOf(b, "https://evil.example"), http.StatusForbidden},
-			"no token":             {nil, originOf(b, origin), http.StatusForbidden},
-			"another session's":    {url.Values{"form_token": {"forged"}}, originOf(b, origin), http.StatusForbidden},
-			"a bearer token":       {form, bearerAnd(b), http.StatusBadRequest},
-			"the session's header": {nil, csrfOf(b), http.StatusSeeOther},
+			}, http.StatusForbidden, "a GitHub person is already themselves"},
+			"no origin": {form, both(b, "tok-ursula"), http.StatusForbidden, "Origin is not this control plane's"},
+			"another origin": {form, originOf(b, "https://evil.example"), http.StatusForbidden,
+				"Origin is not this control plane's"},
+			"no token": {nil, originOf(b, origin), http.StatusForbidden, "is not its session's"},
+			"another standing session's token": {othersForm, originOf(b, origin), http.StatusForbidden,
+				"is not its session's"},
+			"a bearer token":       {form, bearerAnd(b), http.StatusBadRequest, "never with a bearer token"},
+			"the session's header": {nil, csrfOf(b), http.StatusSeeOther, ""},
 		} {
 			rec := r.doForm("/auth/link/github", tc.form, tc.edit)
-			if rec.Code != tc.status {
-				t.Errorf("%s: %d %s; want %d", name, rec.Code, rec.Body, tc.status)
+			if rec.Code != tc.status || !strings.Contains(rec.Body.String(), tc.says) {
+				t.Errorf("%s: %d %s; want %d saying %q", name, rec.Code, rec.Body, tc.status, tc.says)
 			}
 		}
 		if _, ok := r.linkOf("u-1"); ok {
@@ -201,6 +252,14 @@ func TestALinkThatCannotBeProvedWritesNothing(t *testing.T) {
 			if _, err := r.store.End(t.Context(), r.store.byHash[webauth.Secret(b.session).Hash()].ID, EndRevoked,
 				"root"); err != nil {
 				t.Fatal(err)
+			}
+		}, http.StatusUnauthorized, "unauthenticated"},
+		"a session revoked after GitHub answered": {func(r *rig, b signedIn) {
+			id := r.store.byHash[webauth.Secret(b.session).Hash()].ID
+			r.store.beforeWrite = func() {
+				if _, err := r.store.End(t.Context(), id, EndRevoked, "root"); err != nil {
+					t.Error(err)
+				}
 			}
 		}, http.StatusUnauthorized, "unauthenticated"},
 		"a ledger that cannot keep it": {func(r *rig, _ signedIn) {
@@ -330,7 +389,23 @@ func TestUnlinkingEndsEverySessionOfThePerson(t *testing.T) {
 		t.Errorf("unlinking without the session's token: %d %s", rec.Code, rec.Body)
 	}
 
-	rec := r.doForm("/auth/link/github/remove", url.Values{"form_token": {r.linkForm(b, "tok-ursula")}},
+	// A SESSION ENDED AFTER THE EDGE CHECKED IT, before the ledger ran the unlink,
+	// removes nothing: the ledger asks again.
+	otherID := r.store.byHash[webauth.Secret(other.session).Hash()].ID
+	r.store.beforeWrite = func() {
+		if _, err := r.store.End(t.Context(), otherID, EndRevoked, "root"); err != nil {
+			t.Error(err)
+		}
+	}
+	if rec := r.doForm("/auth/link/github/remove", nil, csrfOf(other)); rec.Code != http.StatusUnauthorized {
+		t.Errorf("unlinking from a session revoked meanwhile: %d %s; want it refused", rec.Code, rec.Body)
+	}
+	r.store.beforeWrite = nil
+	if _, ok := r.linkOf("u-1"); !ok {
+		t.Fatal("an unlink from a session revoked meanwhile removed the link")
+	}
+
+	rec := r.doForm("/auth/link/github/remove", url.Values{"form_token": {r.linkForm(b)}},
 		originOf(b, origin))
 	if rec.Code != http.StatusNoContent || cookiesOf(rec)["__Host-billet-session"] == nil {
 		t.Fatalf("unlinking: %d %s; want 204 and the cookies cleared", rec.Code, rec.Body)

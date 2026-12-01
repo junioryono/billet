@@ -89,10 +89,6 @@ func (a *Allocator) CreateLinkedEdgeSession(ctx context.Context, s NewEdgeSessio
 		return EdgeGitHubLink{}, false, errors.New("alloc: only a session an issuer signed in carries a linked " +
 			"GitHub account")
 	}
-	if s.LinkedID != 0 || s.LinkedLogin != "" {
-		return EdgeGitHubLink{}, false, errors.New("alloc: a linked session's link is read from the ledger, " +
-			"never given")
-	}
 	if err := checkNewEdgeSession(&s); err != nil {
 		return EdgeGitHubLink{}, false, err
 	}
@@ -110,10 +106,9 @@ func (a *Allocator) CreateLinkedEdgeSession(ctx context.Context, s NewEdgeSessio
 			return err
 		default:
 			link, found = got, true
-			s.LinkedID, s.LinkedLogin = got.GitHubID, got.GitHubLogin
 		}
 
-		return createEdgeSession(ctx, tx, s)
+		return createEdgeSession(ctx, tx, s, link)
 	})
 	if err != nil {
 		return EdgeGitHubLink{}, false, err
@@ -199,8 +194,26 @@ func (a *Allocator) LinkGitHub(ctx context.Context, l NewGitHubLink) (int64, err
 
 // UnlinkGitHub removes a subject's link and ends every session of the subject
 // still standing, in one transaction, answering whether there was a link and how
-// many sessions it ended. A subject with no link is left alone.
+// many sessions it ended. A subject with no link is left alone. It is the
+// operator's, and needs no session.
 func (a *Allocator) UnlinkGitHub(ctx context.Context, issuer, subject, by string) (bool, int64, error) {
+	return a.unlinkGitHub(ctx, issuer, subject, "", by)
+}
+
+// UnlinkGitHubFrom is UnlinkGitHub asked from a person's own session: refused,
+// ErrEdgeSessionNotFound with nothing removed, unless that session still stands
+// and is the subject's, an issuer's, when the transaction runs. A browser whose
+// session was revoked, or ended by a relink from another, must not remove the
+// link that relink made.
+func (a *Allocator) UnlinkGitHubFrom(ctx context.Context, issuer, subject, sessionID string) (bool, int64, error) {
+	if !edgeSessionID.MatchString(sessionID) {
+		return false, 0, ErrEdgeSessionNotFound
+	}
+
+	return a.unlinkGitHub(ctx, issuer, subject, sessionID, subject)
+}
+
+func (a *Allocator) unlinkGitHub(ctx context.Context, issuer, subject, sessionID, by string) (bool, int64, error) {
 	if issuer == "" || subject == "" {
 		return false, 0, errors.New("alloc: unlinking names the issuer and the subject")
 	}
@@ -211,6 +224,20 @@ func (a *Allocator) UnlinkGitHub(ctx context.Context, issuer, subject, by string
 	)
 
 	err := a.db.Tx(ctx, func(tx *sql.Tx) error {
+		now := ts(a.now())
+
+		if sessionID != "" {
+			_, err := state.ReadQueries(tx).ReadStandingIssuerSession(ctx, ledgerdb.ReadStandingIssuerSessionParams{
+				SessionID: sessionID, Issuer: issuer, Subject: subject, Now: now,
+			})
+			switch {
+			case errors.Is(err, sql.ErrNoRows):
+				return ErrEdgeSessionNotFound
+			case err != nil:
+				return fmt.Errorf("alloc: read session %s: %w", sessionID, err)
+			}
+		}
+
 		w := state.WriteQueries(tx)
 
 		n, err := w.DeleteEdgeGitHubLink(ctx, ledgerdb.DeleteEdgeGitHubLinkParams{Issuer: issuer, Subject: subject})
@@ -222,8 +249,8 @@ func (a *Allocator) UnlinkGitHub(ctx context.Context, issuer, subject, by string
 		}
 		removed = true
 
-		ended, err = w.EndEdgeSessionsOf(ctx, ledgerdb.EndEdgeSessionsOfParams{
-			EndedAt: ts(a.now()), EndedReason: string(EdgeUnlinked), EndedBy: by, Issuer: issuer, Subject: subject,
+		ended, err = w.EndStandingEdgeSessionsOf(ctx, ledgerdb.EndStandingEdgeSessionsOfParams{
+			EndedAt: now, EndedReason: string(EdgeUnlinked), EndedBy: by, Issuer: issuer, Subject: subject,
 		})
 		if err != nil {
 			return fmt.Errorf("alloc: end the sessions of %s: %w", subject, err)

@@ -29,11 +29,27 @@ var (
 		"the proxy says this request is somebody other than the session's person; sign in again", true}
 )
 
+// assertionOf is the proxy's token on r for issuer.
+//
+// NEVER THE COOKIE FOR AN ISSUER WHOSE PEOPLE LINK GITHUB: the header is the
+// proxy's to set, while a cookie is whatever the browser holds, one a sibling host
+// planted included. A planted cookie naming the planter, on a request that did not
+// come through the proxy, would sign the browser's person in as the planter, and
+// a GitHub account they then linked would be the planter's to act as.
+func assertionOf(r *http.Request, issuer Issuer) (string, webauth.AssertionFound) {
+	cookie := issuer.Assertion.Cookie
+	if issuer.LinkGitHub {
+		cookie = ""
+	}
+
+	return webauth.Assertion(r, issuer.Assertion.Header, cookie)
+}
+
 // assertionSignIn signs a person in from the assertion the proxy put on the
 // request: verified by the issuer's keys, for its audience, and scoped to its
 // grant, in a session that ends no later than the token.
 func (s *Server) assertionSignIn(w http.ResponseWriter, r *http.Request, issuer Issuer) {
-	raw, found := webauth.Assertion(r, issuer.Assertion.Header, issuer.Assertion.Cookie)
+	raw, found := assertionOf(r, issuer)
 	switch found {
 	case webauth.AssertionNone:
 		api.WriteError(w, http.StatusUnauthorized, api.CodeUnauthenticated,
@@ -93,14 +109,18 @@ func (s *Server) assertionSignIn(w http.ResponseWriter, r *http.Request, issuer 
 		DisplayName: claims.Name}
 
 	s.startSession(w, r, p, scope, expires, github.UserToken{}, returnPath(r.URL.Query().Get("return")),
-		issuer.LinkGitHub)
+		making{carryLink: issuer.LinkGitHub, byAssertion: true})
 }
 
 // holdsAssertion refuses a request of a session an issuer with an assertion
 // made unless the request carries one token the issuer verifies, for the
-// session's subject. Nothing here ends the session or its grant: one request's
-// token says nothing of the person, and another request may come through the
-// proxy as it should.
+// session's subject, and not yet expired. Nothing here ends the session or its
+// grant: one request's token says nothing of the person, and another request may
+// come through the proxy as it should.
+//
+// A SESSION AN ASSERTION MADE IS HELD BY WHAT ITS ROW SAYS, not only by the
+// configuration: once its issuer names no assertion, or is gone, it is asked to
+// sign in again, never released from the proxy it was signed in behind.
 func (s *Server) holdsAssertion(r *http.Request, row *Session) *refusal {
 	if row.Kind != webauth.KindOIDC {
 		return nil
@@ -110,11 +130,13 @@ func (s *Server) holdsAssertion(r *http.Request, row *Session) *refusal {
 	switch {
 	case !ok:
 		return refuseSignInAgain
+	case issuer.Assertion == nil && row.ByAssertion:
+		return refuseSignInAgain
 	case issuer.Assertion == nil:
 		return nil
 	}
 
-	raw, found := webauth.Assertion(r, issuer.Assertion.Header, issuer.Assertion.Cookie)
+	raw, found := assertionOf(r, issuer)
 	if found != webauth.AssertionOne {
 		return refuseThroughProxy
 	}
@@ -132,6 +154,10 @@ func (s *Server) holdsAssertion(r *http.Request, row *Session) *refusal {
 		// THE COOKIE IS SOMEBODY ELSE'S, as far as the proxy can tell: a browser the
 		// proxy now says is another person holds this session, which is cleared.
 		return refuseAnotherPerson
+	case !claims.Expiry.After(s.opts.Now()):
+		// PAST ITS EXPIRY, whatever leeway the verifier gives a clock: read after the
+		// issuer was asked, as a sign-in reads it.
+		return refuseProxyToken
 	}
 
 	return nil

@@ -32,7 +32,7 @@ const endEdgeSessionsNotLinkedTo = `-- name: EndEdgeSessionsNotLinkedTo :execrow
 UPDATE edge_sessions
    SET ended_at = CAST($1 AS TEXT), ended_reason = CAST($2 AS TEXT),
        ended_by = CAST($3 AS TEXT)
- WHERE issuer = $4 AND subject = $5 AND ended_at = ''
+ WHERE issuer = $4 AND subject = $5 AND ended_at = '' AND expires_at > CAST($1 AS TEXT)
    AND session_id <> CAST($6 AS TEXT) AND linked_id <> CAST($7 AS BIGINT)
 `
 
@@ -48,7 +48,8 @@ type EndEdgeSessionsNotLinkedToParams struct {
 
 // Ends every standing session of one subject of one issuer but one that does not
 // carry the GitHub id now linked: a session made with the old link, or with none,
-// must not go on as somebody the subject no longer is.
+// must not go on as somebody the subject no longer is. One already expired is not
+// standing, and is neither stamped nor counted.
 func (q *Queries) EndEdgeSessionsNotLinkedTo(ctx context.Context, arg EndEdgeSessionsNotLinkedToParams) (int64, error) {
 	result, err := q.db.ExecContext(ctx, endEdgeSessionsNotLinkedTo,
 		arg.EndedAt,
@@ -58,6 +59,37 @@ func (q *Queries) EndEdgeSessionsNotLinkedTo(ctx context.Context, arg EndEdgeSes
 		arg.Subject,
 		arg.ExceptSession,
 		arg.LinkedID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const endStandingEdgeSessionsOf = `-- name: EndStandingEdgeSessionsOf :execrows
+UPDATE edge_sessions
+   SET ended_at = CAST($1 AS TEXT), ended_reason = CAST($2 AS TEXT),
+       ended_by = CAST($3 AS TEXT)
+ WHERE issuer = $4 AND subject = $5 AND ended_at = '' AND expires_at > CAST($1 AS TEXT)
+`
+
+type EndStandingEdgeSessionsOfParams struct {
+	EndedAt     string
+	EndedReason string
+	EndedBy     string
+	Issuer      string
+	Subject     string
+}
+
+// Ends every session of one subject of one issuer standing at @ended_at: an
+// unlink's, which counts what it ended. One already expired is left as it is.
+func (q *Queries) EndStandingEdgeSessionsOf(ctx context.Context, arg EndStandingEdgeSessionsOfParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, endStandingEdgeSessionsOf,
+		arg.EndedAt,
+		arg.EndedReason,
+		arg.EndedBy,
+		arg.Issuer,
+		arg.Subject,
 	)
 	if err != nil {
 		return 0, err
@@ -122,8 +154,8 @@ type ReadEdgeGitHubLinkRow struct {
 	LinkedSession string
 }
 
-// The GitHub accounts people an issuer signed in have linked (migration 89,
-// ADR-036). A row is written only after GitHub proved the id in the same flow,
+// The GitHub accounts people an issuer signed in have linked (ADR-036, the
+// migration edge_github_links). A row is written only after GitHub proved the id in the same flow,
 // and nothing here is a credential.
 // The GitHub account one subject of one issuer linked. sql.ErrNoRows is none.
 func (q *Queries) ReadEdgeGitHubLink(ctx context.Context, arg ReadEdgeGitHubLinkParams) (ReadEdgeGitHubLinkRow, error) {
@@ -156,6 +188,35 @@ func (q *Queries) ReadEdgeGitHubLinkSubject(ctx context.Context, arg ReadEdgeGit
 	var subject string
 	err := row.Scan(&subject)
 	return subject, err
+}
+
+const readStandingIssuerSession = `-- name: ReadStandingIssuerSession :one
+SELECT session_id
+  FROM edge_sessions
+ WHERE session_id = $1 AND issuer = $2 AND subject = $3 AND kind = 'oidc'
+   AND ended_at = '' AND expires_at > CAST($4 AS TEXT)
+`
+
+type ReadStandingIssuerSessionParams struct {
+	SessionID string
+	Issuer    string
+	Subject   string
+	Now       string
+}
+
+// The session, by its id, while it stands at @now and is the subject's, signed in
+// by an issuer: sql.ErrNoRows is one that ended, expired, is another's or a GitHub
+// person's. A browser's unlink reads it in the transaction that removes the link.
+func (q *Queries) ReadStandingIssuerSession(ctx context.Context, arg ReadStandingIssuerSessionParams) (string, error) {
+	row := q.db.QueryRowContext(ctx, readStandingIssuerSession,
+		arg.SessionID,
+		arg.Issuer,
+		arg.Subject,
+		arg.Now,
+	)
+	var session_id string
+	err := row.Scan(&session_id)
+	return session_id, err
 }
 
 const setEdgeSessionLink = `-- name: SetEdgeSessionLink :execrows
