@@ -41,13 +41,13 @@
 //
 // ONLY THE PLAIN SHAPE IS CREDITED. A function holds the lock for this analyzer
 // only when every mention of syscall.ForkLock in it, closures included, is one of
-// those three top-level statements, and it has no goto and no *sync.RWMutex
-// variable (an alias an enclosing function took, `mu := &syscall.ForkLock`, is the
-// lock by another name). An Unlock inside an if, a lock reached through an alias
-// or a closure, an RLock, or a jump over the Lock would each need a proof about
-// which paths run, and a function that does any of them is judged as holding
-// nothing, which can only report more. Every helper in billet takes the plain
-// shape.
+// those three top-level statements, and it has no goto and no expression of type
+// *sync.RWMutex (an alias an enclosing function took, `mu := &syscall.ForkLock`,
+// or an element of a slice of them, is the lock by another name). An Unlock
+// inside an if, a lock reached through an alias or a closure, an RLock, or a jump
+// over the Lock would each need a proof about which paths run, and a function
+// that does any of them is judged as holding nothing, which can only report more.
+// Every helper in billet takes the plain shape.
 //
 // WHEN THE WRITE RUNS, NOT WHERE IT IS WRITTEN. A function literal is its own
 // function and starts unlocked, because a closure handed to t.Cleanup or a
@@ -331,19 +331,20 @@ func (c *checker) readOnly(flags ast.Expr) bool {
 	return exact && v&accessMode == 0
 }
 
-// isRWMutexPointer reports whether ident uses a variable of type *sync.RWMutex.
-func (c *checker) isRWMutexPointer(ident *ast.Ident) bool {
-	v, ok := c.pass.TypesInfo.Uses[ident].(*types.Var)
+// isRWMutexPointer reports whether expr is of type *sync.RWMutex, through any
+// alias of the pointer or of the mutex.
+func (c *checker) isRWMutexPointer(expr ast.Expr) bool {
+	tv, ok := c.pass.TypesInfo.Types[expr]
+	if !ok || tv.Type == nil {
+		return false
+	}
+
+	ptr, ok := types.Unalias(tv.Type).(*types.Pointer)
 	if !ok {
 		return false
 	}
 
-	ptr, ok := v.Type().(*types.Pointer)
-	if !ok {
-		return false
-	}
-
-	named, ok := ptr.Elem().(*types.Named)
+	named, ok := types.Unalias(ptr.Elem()).(*types.Named)
 
 	return ok && named.Obj().Name() == "RWMutex" &&
 		named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == "sync"
@@ -390,8 +391,8 @@ func (c *checker) writer(ident *ast.Ident) (int, bool) {
 
 // plainLockUse reports whether every mention of syscall.ForkLock under body, in
 // closures too, is a top-level Lock, Unlock or deferred Unlock statement of body,
-// and body has no goto and no *sync.RWMutex variable: the one shape whose lock
-// walkBody can follow by position.
+// and body has no goto and no expression of type *sync.RWMutex: the one shape
+// whose lock walkBody can follow by position.
 func (c *checker) plainLockUse(body *ast.BlockStmt) bool {
 	plain := 0
 
@@ -411,17 +412,19 @@ func (c *checker) plainLockUse(body *ast.BlockStmt) bool {
 	unplain := false
 
 	ast.Inspect(body, func(n ast.Node) bool {
+		// A POINTER TO AN RWMutex MAY BE syscall.ForkLock BY ANOTHER NAME, one an
+		// enclosing function took (`mu := &syscall.ForkLock`, a slice element, a
+		// field) and this one unlocks. It mentions no ForkLock, so any expression of
+		// that type counts as an unplain mention. The plain statements have none:
+		// syscall.ForkLock itself is an RWMutex, not a pointer to one.
+		if e, ok := n.(ast.Expr); ok && c.isRWMutexPointer(e) {
+			unplain = true
+		}
+
 		switch n := n.(type) {
 		case *ast.Ident:
 			if c.isForkLock(n) {
 				mentions++
-			}
-
-			// A POINTER TO AN RWMutex MAY BE syscall.ForkLock BY ANOTHER NAME, one
-			// an enclosing function took (`mu := &syscall.ForkLock`) and this one
-			// unlocks. It mentions no ForkLock, so it is counted as an unplain one.
-			if c.isRWMutexPointer(n) {
-				unplain = true
 			}
 		case *ast.BranchStmt:
 			if n.Tok == token.GOTO {

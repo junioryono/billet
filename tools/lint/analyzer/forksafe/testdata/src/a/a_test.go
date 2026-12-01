@@ -3,6 +3,7 @@ package a
 import (
 	"io/fs"
 	"os"
+	"sync"
 	"syscall"
 )
 
@@ -117,11 +118,17 @@ func throughAMethodExpression(root *os.Root) error {
 	return f.Close()
 }
 
-// A METHOD EXPRESSION AS THE CALL OF A go STATEMENT is judged on its own path,
-// which shifts the mode along by the receiver too: unshifted, its mode would be
-// the nil data, and the diagnostic would not name 0o755.
-func methodExpressionInAGoroutine(root *os.Root) {
+// A METHOD EXPRESSION AS THE CALL OF A go OR defer STATEMENT is judged on that
+// statement's own path, under a lock it ignores, which shifts the mode and the
+// flags along by the receiver too: unshifted, the go's mode would be the nil data
+// and the diagnostic would not name 0o755, and the defer's flags would be the
+// name, so its read-only open would be judged by a mode it cannot read.
+func methodExpressionInAGoroutine(root *os.Root, mode os.FileMode) {
+	syscall.ForkLock.Lock()
+	defer syscall.ForkLock.Unlock()
+
 	go (*os.Root).WriteFile(root, "run.sh", nil, 0o755) // want `os.WriteFile writes an executable \(mode 0o755\)`
+	defer (*os.Root).OpenFile(root, "data", os.O_RDONLY, mode)
 }
 
 // A METHOD EXPRESSION'S FLAGS SHIFT TOO: read unshifted they would be the name,
@@ -135,9 +142,23 @@ func readOnlyThroughAMethodExpression(root *os.Root, mode os.FileMode) error {
 	return f.Close()
 }
 
-// NEGATIVE FLAGS ARE STILL A SET OF BITS, and -4 asks for no writing.
-func negativeFlags(path string) error {
-	f, err := os.OpenFile(path, -4, 0o755)
+// NEGATIVE FLAGS ARE STILL A SET OF BITS, and -4 asks for no writing; with
+// O_WRONLY set they do. O_CREATE asks for no writing either, and flags it cannot
+// read are not taken as read-only.
+func negativeFlags(path string, flags int) error {
+	if f, err := os.OpenFile(path, -4, 0o755); err == nil {
+		f.Close()
+	}
+
+	if f, err := os.OpenFile(path, os.O_RDONLY|os.O_CREATE, 0o755); err == nil {
+		f.Close()
+	}
+
+	if f, err := os.OpenFile(path, -4|os.O_WRONLY, 0o755); err == nil { // want `os.OpenFile writes an executable \(mode 0o755\)`
+		f.Close()
+	}
+
+	f, err := os.OpenFile(path, flags, 0o755) // want `os.OpenFile writes an executable \(mode 0o755\)`
 	if err != nil {
 		return err
 	}
@@ -155,6 +176,10 @@ func readWrite(path string) error {
 
 	return f.Close()
 }
+
+// TAKEN AS A VALUE AT PACKAGE LEVEL, injected for the tests to call, its mode is
+// chosen by each of them.
+var openForTest = os.OpenFile // want `os.OpenFile taken as a value`
 
 // TAKEN AS A VALUE, its mode is chosen wherever it is called.
 func asAValue() func(string, []byte, os.FileMode) error {
@@ -267,6 +292,39 @@ func capturedAlias(path string) func() error {
 		mu.Unlock()
 
 		return os.WriteFile(path, nil, 0o755) // want `writes an executable \(mode 0o755\)`
+	}
+}
+
+// AN ALIAS OF THE POINTER TYPE, OR AN ELEMENT OF A SLICE OF POINTERS, is the lock
+// by another name all the same.
+type lockPtr = *sync.RWMutex
+
+func aliasedAndIndexed(path string) (func() error, func() error) {
+	var mu lockPtr = &syscall.ForkLock
+
+	locks := []*sync.RWMutex{&syscall.ForkLock}
+
+	return func() error {
+			syscall.ForkLock.Lock()
+			mu.Unlock()
+
+			return os.WriteFile(path, nil, 0o755) // want `writes an executable \(mode 0o755\)`
+		}, func() error {
+			syscall.ForkLock.Lock()
+			locks[0].Unlock()
+
+			return os.WriteFile(path, nil, 0o755) // want `writes an executable \(mode 0o755\)`
+		}
+}
+
+// A CLOSURE THAT TAKES THE LOCK ITSELF EARNS IT, whatever pointers it captures: an
+// analyzer that refused every closure, or every pointer, would report this.
+func closureThatLocks(root *os.Root) func() error {
+	return func() error {
+		syscall.ForkLock.Lock()
+		defer syscall.ForkLock.Unlock()
+
+		return root.WriteFile("run.sh", nil, 0o755)
 	}
 }
 
