@@ -73,9 +73,18 @@ const Window = 128 << 10
 // grantAt is how much a reader consumes before it grants it back.
 const grantAt = Window / 4
 
-// controlQueue bounds the frames waiting for the session's own writer. A peer that lets
-// it fill reads nothing, and the session ends.
-const controlQueue = 256
+// controlQueue bounds the frames waiting for the session's own writer. A stream has at
+// most one grant waiting (they coalesce) and one reset, so a healthy peer never fills it;
+// one that lets it fill reads nothing, and the session ends.
+const controlQueue = 4 * DefaultMaxStreams
+
+// writePiece is the most one write to the connection carries, so a frame's progress is
+// seen piece by piece and a slow link that moves is never taken for one that stopped.
+const writePiece = 4 << 10
+
+// finalDrain bounds how long what a peer sent before it closed has to reach the far end
+// once the peer has gone: a far end that reads nothing would otherwise hold its stream.
+const finalDrain = 30 * time.Second
 
 // The defaults Options leaves to this package.
 const (
@@ -192,11 +201,13 @@ func (o Options) withDefaults() Options {
 	return o
 }
 
-// outFrame is a frame waiting for the session's writer.
+// outFrame is a frame waiting for the session's writer. A grant names its stream, whose
+// grants waiting are written as one when its turn comes.
 type outFrame struct {
 	kind    byte
 	id      uint32
 	payload []byte
+	grant   *Stream
 }
 
 // Session is one connection carrying streams.
@@ -445,11 +456,18 @@ func (s *Session) madeOpen(id uint32) bool {
 	return s.opener && id != 0 && id < s.nextID
 }
 
-// forget drops a stream from the session's table.
+// forget drops a stream from the session's table. AN ACCEPTING SIDE TOLD TO OPEN NOTHING
+// MORE CLOSES ITSELF WITH ITS LAST STREAM, since the opener has another channel and
+// counts on this one ending once what it carries has been delivered.
 func (s *Session) forget(id uint32) {
 	s.mu.Lock()
 	delete(s.streams, id)
+	done := !s.opener && s.goingIn && len(s.streams) == 0
 	s.mu.Unlock()
+
+	if done {
+		go s.Close()
+	}
 }
 
 func (s *Session) stream(id uint32) *Stream {
@@ -485,19 +503,30 @@ func (s *Session) writeFrame(stop <-chan struct{}, kind byte, id uint32, payload
 		return err
 	}
 
-	s.writing = time.Now()
 	s.mu.Unlock()
 
-	_, err := s.conn.Write(buf)
+	// PIECE BY PIECE, each marking progress: the watchdog asks whether writes move, not
+	// whether a whole frame finished in time.
+	for len(buf) > 0 {
+		n := min(len(buf), writePiece)
 
-	s.mu.Lock()
-	s.writing = time.Time{}
-	s.mu.Unlock()
+		s.mu.Lock()
+		s.writing = time.Now()
+		s.mu.Unlock()
 
-	if err != nil {
-		s.fail(ErrClosed)
+		_, err := s.conn.Write(buf[:n])
 
-		return ErrClosed
+		s.mu.Lock()
+		s.writing = time.Time{}
+		s.mu.Unlock()
+
+		if err != nil {
+			s.fail(ErrClosed)
+
+			return ErrClosed
+		}
+
+		buf = buf[n:]
 	}
 
 	return nil
@@ -506,19 +535,28 @@ func (s *Session) writeFrame(stop <-chan struct{}, kind byte, id uint32, payload
 // sendControl leaves a frame for the session's own writer, never waiting: a queue full
 // is a peer reading nothing, and the session ends.
 func (s *Session) sendControl(kind byte, id uint32, payload []byte) {
+	s.queue(outFrame{kind: kind, id: id, payload: payload})
+}
+
+func (s *Session) queue(f outFrame) {
 	select {
-	case s.control <- outFrame{kind: kind, id: id, payload: payload}:
+	case s.control <- f:
 	case <-s.done:
 	default:
 		s.fail(ErrDead)
 	}
 }
 
-// writeControl writes what sendControl left, in order, until the session ends.
+// writeControl writes what sendControl left, in order, until the session ends. A grant
+// is written as everything its stream has granted by the time its turn comes.
 func (s *Session) writeControl() {
 	for {
 		select {
 		case f := <-s.control:
+			if f.grant != nil {
+				f.payload = f.grant.takeGrant()
+			}
+
 			if err := s.writeFrame(nil, f.kind, f.id, f.payload); err != nil {
 				return
 			}
@@ -528,6 +566,21 @@ func (s *Session) writeControl() {
 	}
 }
 
+// heardReader marks the session heard at every read that brings bytes, so a large frame
+// arriving slowly is never taken for silence.
+type heardReader struct{ s *Session }
+
+func (r heardReader) Read(p []byte) (int, error) {
+	n, err := r.s.conn.Read(p)
+	if n > 0 {
+		r.s.mu.Lock()
+		r.s.heard = time.Now()
+		r.s.mu.Unlock()
+	}
+
+	return n, err
+}
+
 // frame is one frame read.
 type frame struct {
 	kind    byte
@@ -535,29 +588,26 @@ type frame struct {
 	payload []byte
 }
 
-// frameBound is the payload a frame of kind may carry, exactly for a fixed one, and
-// whether a frame of kind names a stream.
-func frameBound(kind byte) (most int, exact bool, onStream bool, ok bool) {
-	switch kind {
-	case typeOpen:
-		return MaxOpen, false, true, true
-	case typeData:
-		return MaxPayload, false, true, true
-	case typeRefuse:
-		return 1 + maxRefusalCode + maxRefusalReason, false, true, true
-	case typeWindow:
-		return 4, true, true, true
-	case typeReset:
-		return 1, true, true, true
-	case typeAccept, typeClose:
-		return 0, true, true, true
-	case typePing, typePong:
-		return 8, true, false, true
-	case typeGoAway:
-		return 0, true, false, true
-	default:
-		return 0, false, false, false
-	}
+// bound is what a frame of one kind may be: the most its payload carries, exactly that
+// for a fixed one, and whether it names a stream.
+type bound struct {
+	most     int
+	exact    bool
+	onStream bool
+}
+
+// frameBounds are every kind's bounds; a kind not here is one nobody writes.
+var frameBounds = map[byte]bound{
+	typeOpen:   {most: MaxOpen, onStream: true},
+	typeData:   {most: MaxPayload, onStream: true},
+	typeRefuse: {most: 1 + maxRefusalCode + maxRefusalReason, onStream: true},
+	typeWindow: {most: 4, exact: true, onStream: true},
+	typeReset:  {most: 1, exact: true, onStream: true},
+	typeAccept: {exact: true, onStream: true},
+	typeClose:  {exact: true, onStream: true},
+	typePing:   {most: 8, exact: true},
+	typePong:   {most: 8, exact: true},
+	typeGoAway: {exact: true},
 }
 
 // readFrame reads one frame, refusing from its header alone a type nobody writes, a
@@ -572,14 +622,14 @@ func readFrame(r io.Reader) (frame, error) {
 	f := frame{kind: head[0], id: binary.BigEndian.Uint32(head[1:])}
 	size := binary.BigEndian.Uint32(head[5:])
 
-	most, exact, onStream, ok := frameBound(f.kind)
+	b, ok := frameBounds[f.kind]
 
 	switch {
 	case !ok:
 		return frame{}, ErrProtocol
-	case exact && size != uint32(most), !exact && size > uint32(most):
+	case b.exact && size != uint32(b.most), !b.exact && size > uint32(b.most):
 		return frame{}, ErrProtocol
-	case onStream != (f.id != 0):
+	case b.onStream != (f.id != 0):
 		return frame{}, ErrProtocol
 	}
 
@@ -597,7 +647,7 @@ func (s *Session) read(ctx context.Context) {
 	defer close(s.done)
 
 	for {
-		f, err := readFrame(s.conn)
+		f, err := readFrame(heardReader{s})
 		if err != nil {
 			if errors.Is(err, ErrProtocol) {
 				s.fail(ErrProtocol)
@@ -607,10 +657,6 @@ func (s *Session) read(ctx context.Context) {
 
 			return
 		}
-
-		s.mu.Lock()
-		s.heard = time.Now()
-		s.mu.Unlock()
 
 		if err := s.dispatch(ctx, f); err != nil {
 			s.fail(err)
@@ -631,7 +677,13 @@ func (s *Session) dispatch(ctx context.Context, f frame) error {
 	case typeGoAway:
 		s.mu.Lock()
 		s.goingIn = true
+		idle := !s.opener && len(s.streams) == 0
 		s.mu.Unlock()
+
+		// AN ACCEPTING SIDE CARRYING NOTHING ends at once: its opener has another channel.
+		if idle {
+			go s.Close()
+		}
 
 		return nil
 	case typeOpen:
@@ -681,7 +733,12 @@ func (s *Session) dispatch(ctx context.Context, f frame) error {
 
 		return nil
 	case typeReset:
-		s.forget(st.id)
+		// THE OPENER FORGETS A RESET STREAM AT ONCE; AN ACCEPTING SIDE KEEPS IT COUNTED
+		// UNTIL ITS JOIN HAS LET THE FAR END GO, which every path to the end of a join does,
+		// so a stream still delivering a peer's last bytes is never one the bound forgets.
+		if s.opener {
+			s.forget(st.id)
+		}
 
 		if f.payload[0] == ResetNormal {
 			st.end(io.EOF)
@@ -794,14 +851,23 @@ func (s *Session) answer(ctx context.Context, st *Stream, open []byte) {
 // call runs the handler, CONTAINING A PANIC: a handler is a provider's code reaching a
 // guest, and one that panics must cost its open, never the process and everything else
 // it runs. What the panic held is not quoted.
-func (s *Session) call(ctx context.Context, open []byte) (far io.ReadWriteCloser, err error) {
-	defer func() {
-		if recover() != nil {
-			far, err = nil, &Refusal{Code: RefuseUnavailable}
-		}
+func (s *Session) call(ctx context.Context, open []byte) (io.ReadWriteCloser, error) {
+	var (
+		far io.ReadWriteCloser
+		err error
+	)
+
+	func() {
+		defer func() {
+			if recover() != nil {
+				far, err = nil, &Refusal{Code: RefuseUnavailable}
+			}
+		}()
+
+		far, err = s.handler(ctx, open)
 	}()
 
-	return s.handler(ctx, open)
+	return far, err
 }
 
 // halfCloser is a far end that can say it will be sent nothing more.
@@ -809,8 +875,10 @@ type halfCloser interface{ CloseWrite() error }
 
 // join copies a stream and what its open reached both ways until both directions have
 // ended, or ctx has. A direction's end is passed on as a half-close, so a far end that
-// answers only once it has read everything still answers; a failure in either direction
-// resets the stream as lost, so a truncated answer never reads as a whole one.
+// answers only once it has read everything still answers. A failure in either direction
+// resets the stream as lost, so a truncated answer never reads as a whole one. A peer that
+// closes the whole stream normally has what it sent before the close delivered, within
+// finalDrain, and then the far end is closed: it is never left open with nobody to end it.
 func join(ctx context.Context, far io.ReadWriteCloser, st *Stream) {
 	var once sync.Once
 
@@ -824,33 +892,36 @@ func join(ctx context.Context, far io.ReadWriteCloser, st *Stream) {
 	stop := context.AfterFunc(ctx, abort)
 	defer stop()
 
+	toFar := make(chan struct{})
+	copied := make(chan struct{})
+
 	var wg sync.WaitGroup
 
 	wg.Go(func() {
+		defer close(toFar)
+
 		if _, err := io.Copy(far, st); err != nil {
 			abort()
 
 			return
 		}
 
-		// EVERYTHING THE PEER SENT HAS REACHED THE FAR END. A peer that closed the whole
-		// stream is gone, so the far end is closed; one that only half-closed is still
-		// reading, so the far end is told it will be sent nothing more.
+		// A WHOLE CLOSE is the closer's below; a half-close is passed on, and a far end
+		// that cannot be told keeps its write side until the stream ends.
 		if st.closedByPeer() {
-			_ = far.Close()
-
 			return
 		}
 
 		if c, ok := far.(halfCloser); ok {
-			_ = c.CloseWrite()
+			if err := c.CloseWrite(); err != nil {
+				abort()
+			}
 		}
 	})
 	wg.Go(func() {
 		if _, err := io.Copy(st, far); err != nil {
-			// A PEER THAT CLOSED NORMALLY reads nothing more, which is not a failure:
-			// the other direction is still delivering what it sent, and closes the far
-			// end when it has.
+			// A PEER THAT CLOSED NORMALLY reads nothing more, which is not a failure: the
+			// closer delivers what it sent and closes the far end.
 			if !st.closedByPeer() {
 				abort()
 			}
@@ -858,9 +929,39 @@ func join(ctx context.Context, far io.ReadWriteCloser, st *Stream) {
 			return
 		}
 
-		_ = st.CloseWrite()
+		// A HALF-CLOSE THAT CANNOT BE SENT is a session that failed, which has ended the
+		// stream already; the far end goes with it.
+		if err := st.CloseWrite(); err != nil {
+			abort()
+		}
 	})
+
+	// THE CLOSER: once the peer has closed the whole stream, what it sent is delivered, or
+	// finalDrain passes, and the far end goes.
+	var closer sync.WaitGroup
+
+	closer.Go(func() {
+		select {
+		case <-st.peerGone:
+		case <-copied:
+			return
+		}
+
+		drain := time.NewTimer(finalDrain)
+		defer drain.Stop()
+
+		select {
+		case <-toFar:
+		case <-drain.C:
+		case <-copied:
+		}
+
+		_ = far.Close()
+	})
+
 	wg.Wait()
+	close(copied)
+	closer.Wait()
 
 	_ = st.Close()
 	_ = far.Close()
@@ -974,11 +1075,17 @@ type Stream struct {
 	err           error
 	answered      bool
 	cancelHandler context.CancelFunc
+	// peerGone is closed when the peer closes the whole stream normally.
+	peerGone chan struct{}
+	// pendingGrant is credit read and not yet granted back, and grantQueued whether a
+	// grant is already waiting for the writer, which carries all of it when its turn comes.
+	pendingGrant uint32
+	grantQueued  bool
 }
 
 func newStream(s *Session, id uint32) *Stream {
 	st := &Stream{s: s, id: id, answer: make(chan error, 1), sendLock: make(chan struct{}, 1),
-		sendWindow: Window, recvWindow: Window}
+		sendWindow: Window, recvWindow: Window, peerGone: make(chan struct{})}
 	st.cond = sync.NewCond(&st.mu)
 
 	return st
@@ -1081,6 +1188,10 @@ func (st *Stream) end(err error) {
 	st.mu.Lock()
 	if st.err == nil {
 		st.err = err
+
+		if errors.Is(err, io.EOF) {
+			close(st.peerGone)
+		}
 	}
 
 	// WHAT THIS SIDE CLOSED IT WILL NOT READ; what a peer sent before its reset is
@@ -1136,21 +1247,37 @@ func (st *Stream) Read(p []byte) (int, error) {
 
 	st.consumed += uint32(n)
 
-	var grant uint32
+	// A GRANT JOINS ANY STILL WAITING, so a stream never has more than one in the
+	// writer's queue however fast it is read.
+	queue := false
 	if st.consumed >= grantAt && st.err == nil && !st.remoteDone {
-		grant = st.consumed
-		st.recvWindow += grant
+		st.recvWindow += st.consumed
+		st.pendingGrant += st.consumed
 		st.consumed = 0
+		queue = !st.grantQueued
+		st.grantQueued = true
 	}
 	st.mu.Unlock()
 
-	if grant > 0 {
-		w := make([]byte, 4)
-		binary.BigEndian.PutUint32(w, grant)
-		st.s.sendControl(typeWindow, st.id, w)
+	if queue {
+		st.s.queue(outFrame{kind: typeWindow, id: st.id, grant: st})
 	}
 
 	return n, nil
+}
+
+// takeGrant is everything this stream has granted and not yet sent, as a WINDOW
+// payload, and leaves nothing waiting.
+func (st *Stream) takeGrant() []byte {
+	st.mu.Lock()
+	n := st.pendingGrant
+	st.pendingGrant, st.grantQueued = 0, false
+	st.mu.Unlock()
+
+	w := make([]byte, 4)
+	binary.BigEndian.PutUint32(w, n)
+
+	return w
 }
 
 // Write sends p, waiting for credit, a frame at a time so streams interleave.

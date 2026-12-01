@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -147,8 +148,13 @@ func TestRealFirecrackerTerminalAcrossARestoreAndASnapshot(t *testing.T) {
 	// written to, and the relay has to know which it is.
 	reads := make(chan relay.Frame, 64)
 	ended := make(chan error, 1)
+	observed := make(chan struct{})
 
-	go func() {
+	var reader sync.WaitGroup
+
+	// THE READER ENDS WITH THE OBSERVATION, never left blocked handing over a frame nobody
+	// reads: the session is closed and the reader joined before the next session opens.
+	reader.Go(func() {
 		for {
 			f, err := relay.ReadFrame(session)
 			if err != nil {
@@ -157,8 +163,18 @@ func TestRealFirecrackerTerminalAcrossARestoreAndASnapshot(t *testing.T) {
 				return
 			}
 
-			reads <- f
+			select {
+			case reads <- f:
+			case <-observed:
+				return
+			}
 		}
+	})
+
+	defer func() {
+		close(observed)
+		_ = session.Close()
+		reader.Wait()
 	}()
 
 	idle := watch(reads, ended, 10*time.Second, "")
@@ -194,21 +210,21 @@ func TestRealFirecrackerTerminalAcrossARestoreAndASnapshot(t *testing.T) {
 func vsockCID(t *testing.T, p *Provider, name string) int {
 	t.Helper()
 
-	var config struct {
+	var vm struct {
 		Vsock *struct {
 			GuestCID int `json:"guest_cid"`
 		} `json:"vsock"`
 	}
 
-	if err := p.apiFor(p.jailFor(name).socket()).call(t.Context(), "GET", "/vm/config", nil, &config); err != nil {
+	if err := p.apiFor(p.jailFor(name).socket()).call(t.Context(), "GET", "/vm/config", nil, &vm); err != nil {
 		t.Fatalf("read %s's configuration: %v", name, err)
 	}
 
-	if config.Vsock == nil {
+	if vm.Vsock == nil {
 		t.Fatalf("%s has no vsock device", name)
 	}
 
-	return config.Vsock.GuestCID
+	return vm.Vsock.GuestCID
 }
 
 // awaitTerminal opens a session on a guest's terminal through a relay stream, as the plane

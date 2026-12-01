@@ -309,6 +309,12 @@ func TestANodeBelowTheChannelHasNone(t *testing.T) {
 				t.Errorf("the answer waited %s for a channel that version never dials", waited)
 			}
 
+			// THE LOOP IS SERVING by the time a command is answered, so whether it dials a
+			// channel has been decided before the count is read.
+			if err := p.NewRunner().Destroy(t.Context(), 42); err != nil {
+				t.Fatalf("the loop did not serve: %v", err)
+			}
+
 			if n := dials.Load(); n != 0 {
 				t.Errorf("a node below the channel's version dialled one %d times", n)
 			}

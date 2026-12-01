@@ -75,6 +75,22 @@ type vsockStream struct {
 // Read reads the buffer's bytes first.
 func (s *vsockStream) Read(p []byte) (int, error) { return s.Reader.Read(p) }
 
+// errNoHalfClose is a connection under a vsock stream that cannot say it will send
+// nothing more.
+var errNoHalfClose = errors.New("firecracker: this vsock connection cannot be half-closed")
+
+// CloseWrite says nothing more will be sent to the guest, as the Unix socket under the
+// stream says it. THE EMBEDDED net.Conn HIDES IT, so a relay passing a half-close on would
+// otherwise find no way to and leave a guest waiting for the end of what it reads.
+func (s *vsockStream) CloseWrite() error {
+	c, ok := s.Conn.(interface{ CloseWrite() error })
+	if !ok {
+		return errNoHalfClose
+	}
+
+	return c.CloseWrite()
+}
+
 // handshakeVsock asks the VMM on conn, which must be running as uid, for a port of its guest.
 // Firecracker answers `OK <host port>` and otherwise closes, which is what a guest with nothing
 // listening gets (documentation; no probe here reached that case, and either way it is not

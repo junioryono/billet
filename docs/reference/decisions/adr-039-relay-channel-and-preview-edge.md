@@ -30,17 +30,17 @@ The vocabulary is closed. A kind the node does not know is refused by its own co
 - The channel is a multiplexer of billet's own, `internal/relay/mux`. It frames, numbers and paces streams, and never decodes, logs or quotes what they carry.
 - A terminal's frames are still ADR-032's, spoken only by the two ends.
 - Each stream has a credit window in each direction, a wire constant: a side sends no more than its peer granted. The channel's one reader never writes; what it answers goes through a bounded queue, and a full queue ends the channel. So one person's stalled preview never stops the channel's reader or anyone else's terminal.
-- A half-close reaches the far end as one, a normal close still delivers what was written before it, and a failure resets the stream as lost, so a truncated answer never reads as a whole one.
+- A half-close reaches the far end as one, a Firecracker guest's terminal included, and a normal close still delivers what was written before it, within 30 s, and then lets the far end go. A failure resets the stream as lost, so a truncated answer never reads as a whole one. The node keeps a stream counted until its far end is let go.
 - Bounds: a channel carries at most 128 streams and answers at most 16 opens at once.
-- A channel that has been silent for 45 s, or whose writes have made no progress for that long, is ended, and the node dials again.
+- A channel that has been silent for 45 s, or whose writes have made no progress for that long, is ended, and the node dials again. Progress is counted a 4 KiB piece at a time, so a slow link that moves is never taken for one that stopped.
 
 **One channel per process, fenced like new work.**
 - The route is behind the wire's fence for new work, and the plane takes a channel only from the process registered now, at a wire with one, so a superseded process cannot dial one.
-- The plane opens a stream only on the channel the node's registered process dialled, read again for every open, and closes another process's channel when it finds it.
+- The plane opens a stream only on the channel the node's registered process dialled, read under the book's lock on every pass of an open's wait and again after the certificate is asked about, and closes another process's channel when it finds it. A dial that passed the fence before a successor registered never displaces the successor's channel.
 - The channel's certificate is asked about at every open, as the wire asks at every request: one revoked since the channel was dialled closes it, and a revocation list that cannot be read opens nothing.
 - A job's terminal is reached only for an id shaped as a lease's that the ledger does not charge as a workspace's or a golden build's compute.
-- A channel dialled again takes the new opens, and the one it replaced closes once its last stream ends; at most one drains per node. A person's terminal is not cut because the node dialled again.
-- A stopping control plane closes every channel, the draining ones too, and takes none after. A hijacked connection outlives the server's shutdown, and the nodes dial whichever controller serves next.
+- A channel dialled again takes the new opens, and the one it replaced is told to open nothing more. The node ends it once every stream on it has delivered its last bytes, and the plane cuts it 30 s after that if the node does not; at most one drains per node. A person's terminal is not cut because the node dialled again.
+- A stopping control plane closes every channel, the draining ones too, takes none after, and wakes every open waiting for one. A hijacked connection outlives the server's shutdown, and the nodes dial whichever controller serves next.
 
 **Classes are connections of their own.** The `interactive` class carries terminals and previews. A `bulk` class is reserved for streams of megabits each (#1010's screens), so that they never sit in front of a person's keystrokes or share a connection with commands.
 

@@ -92,6 +92,30 @@ func TestAVsockHandshakeReadsTheVMMsAnswer(t *testing.T) {
 	if _, err := io.ReadFull(stream, got); err != nil || string(got) != "first bytes" {
 		t.Errorf("after the answer the stream read %q, %v", got, err)
 	}
+
+	// A HALF-CLOSE REACHES THE VMM'S END as the end of what it reads, through the wrapper
+	// the handshake answers, which a relay passes a peer's half-close on through (#511).
+	half, ok := stream.(interface{ CloseWrite() error })
+	if !ok {
+		t.Fatalf("the stream %T offers no half-close", stream)
+	}
+
+	if err := half.CloseWrite(); err != nil {
+		t.Fatalf("CloseWrite: %v", err)
+	}
+
+	if rest, err := io.ReadAll(far); err != nil || len(rest) != 0 {
+		t.Errorf("after a half-close the VMM's end read %q, %v; want the end of the stream", rest, err)
+	}
+
+	if _, err := far.Write([]byte("an answer after the end")); err != nil {
+		t.Fatalf("the VMM's end could not answer after a half-close: %v", err)
+	}
+
+	back := make([]byte, len("an answer after the end"))
+	if _, err := io.ReadFull(stream, back); err != nil {
+		t.Errorf("after a half-close the answer read %q, %v", back, err)
+	}
 }
 
 // A SOCKET ANSWERED BY ANOTHER UID IS NOT THIS MICROVM'S, however it answers: a VMM that has been

@@ -2,10 +2,15 @@ package nodeplane
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"io"
 	"log/slog"
+	"math/big"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -13,6 +18,7 @@ import (
 
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/relay/mux"
+	"github.com/junioryono/billet/internal/wirecert"
 )
 
 // nodeSide is a node's end of a relay channel: it accepts every stream with an echo.
@@ -49,7 +55,7 @@ func dialled(t *testing.T, incarnation string) (*channel, *nodeSide) {
 
 var interactive = channelKey{node: "n1", class: "interactive"}
 
-// registeredAs is a node whose registered process the test sets.
+// registeredAs is a node whose registered process the test sets, at the channel's wire.
 type registeredAs struct {
 	mu          sync.Mutex
 	incarnation string
@@ -61,11 +67,11 @@ func (r *registeredAs) set(incarnation string) {
 	r.mu.Unlock()
 }
 
-func (r *registeredAs) get() (string, bool) {
+func (r *registeredAs) get() (string, int, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	return r.incarnation, r.incarnation != ""
+	return r.incarnation, nodeapi.VersionRelayChannel, r.incarnation != ""
 }
 
 // parked waits until a caller of current is waiting: it is what made the change signal.
@@ -80,6 +86,19 @@ func parked(t *testing.T, b *channelBook) {
 	})
 }
 
+func roundTrips(t *testing.T, stream io.ReadWriter, msg string) {
+	t.Helper()
+
+	if _, err := stream.Write([]byte(msg)); err != nil {
+		t.Fatalf("write %q: %v", msg, err)
+	}
+
+	back := make([]byte, len(msg))
+	if _, err := io.ReadFull(stream, back); err != nil || string(back) != msg {
+		t.Fatalf("read back %q, %v; want %q", back, err, msg)
+	}
+}
+
 // A CHANNEL IS ANSWERED ONLY FOR THE PROCESS REGISTERED NOW: a superseded process reaches
 // only what it held, and a stream is not one, so its channel is closed when found.
 func TestAChannelIsOnlyThePlaneOfItsOwnProcess(t *testing.T) {
@@ -87,16 +106,20 @@ func TestAChannelIsOnlyThePlaneOfItsOwnProcess(t *testing.T) {
 
 	var b channelBook
 
-	reg := &registeredAs{incarnation: "incarnation-2"}
+	reg := &registeredAs{incarnation: "incarnation-1"}
 
 	old, _ := dialled(t, "incarnation-1")
-	b.install(interactive, old)
+	if !b.install(interactive, old, reg.get) {
+		t.Fatal("the registered process's channel was not taken")
+	}
+
+	reg.set("incarnation-2")
 
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
 
 	if _, err := b.current(ctx, interactive, reg.get); err == nil {
-		t.Fatal("another process's channel was answered")
+		t.Fatal("a superseded process's channel was answered")
 	}
 
 	select {
@@ -106,7 +129,7 @@ func TestAChannelIsOnlyThePlaneOfItsOwnProcess(t *testing.T) {
 	}
 
 	fresh, _ := dialled(t, "incarnation-2")
-	b.install(interactive, fresh)
+	b.install(interactive, fresh, reg.get)
 
 	got, err := b.current(t.Context(), interactive, reg.get)
 	if err != nil || got != fresh {
@@ -114,9 +137,35 @@ func TestAChannelIsOnlyThePlaneOfItsOwnProcess(t *testing.T) {
 	}
 }
 
+// A DIAL VALIDATED BEFORE A SUCCESSOR REGISTERED NEVER DISPLACES THE SUCCESSOR'S CHANNEL:
+// installing is judged again against the process registered now.
+func TestALateDialNeverDisplacesTheSuccessor(t *testing.T) {
+	t.Parallel()
+
+	var b channelBook
+
+	reg := &registeredAs{incarnation: "incarnation-2"}
+
+	successor, _ := dialled(t, "incarnation-2")
+	b.install(interactive, successor, reg.get)
+
+	late, _ := dialled(t, "incarnation-1")
+	if b.install(interactive, late, reg.get) {
+		t.Fatal("a superseded process's dial was taken in place of the successor's")
+	}
+
+	if got, err := b.current(t.Context(), interactive, reg.get); err != nil || got != successor {
+		t.Fatalf("after a late dial the book answered %v, %v; want the successor's channel", got, err)
+	}
+
+	if successor.session.Draining() || successor.session.Err() != nil {
+		t.Error("a late dial drained or closed the successor's channel")
+	}
+}
+
 // AN OPEN THAT BEGAN BEFORE THE NODE REGISTERED AGAIN NEVER CLOSES THE NEW PROCESS'S
-// CHANNEL: it reads which process is registered on every pass, so it finds the successor's
-// channel as the one to open on, not as a stale one to close.
+// CHANNEL: it reads which process is registered on every pass, under the book's lock, so it
+// finds the successor's channel as the one to open on, not as a stale one to close.
 func TestAStaleOpenNeverClosesTheSuccessorsChannel(t *testing.T) {
 	t.Parallel()
 
@@ -139,7 +188,7 @@ func TestAStaleOpenNeverClosesTheSuccessorsChannel(t *testing.T) {
 	reg.set("incarnation-2")
 
 	successor, _ := dialled(t, "incarnation-2")
-	b.install(interactive, successor)
+	b.install(interactive, successor, reg.get)
 
 	if got := <-answered; got != successor {
 		t.Fatalf("the waiter answered %v, want the successor's channel", got)
@@ -173,7 +222,7 @@ func TestAnOpenWaitsForAChannelBeingDialled(t *testing.T) {
 	// THE WAITER IS PARKED before the channel arrives, or this proves nothing about the
 	// wait.
 	parked(t, &b)
-	b.install(interactive, c)
+	b.install(interactive, c, reg.get)
 
 	select {
 	case err := <-answered:
@@ -182,6 +231,34 @@ func TestAnOpenWaitsForAChannelBeingDialled(t *testing.T) {
 		}
 	case <-time.After(channelWait / 2):
 		t.Fatal("the open waited past the channel's arrival")
+	}
+}
+
+// A STOPPING PLANE WAKES EVERY OPEN WAITING FOR A CHANNEL, which hears that it is stopping
+// rather than waiting out its bound for a channel the book will never take.
+func TestAStoppingPlaneWakesTheOpensWaiting(t *testing.T) {
+	t.Parallel()
+
+	var b channelBook
+
+	reg := &registeredAs{incarnation: "incarnation-1"}
+	answered := make(chan error, 1)
+
+	go func() {
+		_, err := b.current(t.Context(), interactive, reg.get)
+		answered <- err
+	}()
+
+	parked(t, &b)
+	b.closeAll()
+
+	select {
+	case err := <-answered:
+		if !errors.Is(err, errStopping) {
+			t.Fatalf("an open waiting through a stop answered %v", err)
+		}
+	case <-time.After(channelWait / 2):
+		t.Fatal("an open waiting through a stop waited on")
 	}
 }
 
@@ -196,7 +273,7 @@ func TestAReplacedChannelDrainsBeforeItCloses(t *testing.T) {
 	reg := &registeredAs{incarnation: "incarnation-1"}
 
 	old, _ := dialled(t, "incarnation-1")
-	b.install(interactive, old)
+	b.install(interactive, old, registeredOne)
 
 	stream, err := old.session.Open(t.Context(), []byte("a terminal"))
 	if err != nil {
@@ -204,7 +281,7 @@ func TestAReplacedChannelDrainsBeforeItCloses(t *testing.T) {
 	}
 
 	fresh, _ := dialled(t, "incarnation-1")
-	b.install(interactive, fresh)
+	b.install(interactive, fresh, registeredOne)
 
 	if got, err := b.current(t.Context(), interactive, reg.get); err != nil || got != fresh {
 		t.Fatalf("a new open went to %v, %v; want the new channel", got, err)
@@ -243,7 +320,7 @@ func TestAThirdChannelClosesTheOldestDrainingOne(t *testing.T) {
 	var b channelBook
 
 	first, _ := dialled(t, "incarnation-1")
-	b.install(interactive, first)
+	b.install(interactive, first, registeredOne)
 
 	stream, err := first.session.Open(t.Context(), nil)
 	if err != nil {
@@ -252,10 +329,17 @@ func TestAThirdChannelClosesTheOldestDrainingOne(t *testing.T) {
 	defer stream.Close()
 
 	second, _ := dialled(t, "incarnation-1")
-	b.install(interactive, second)
+	b.install(interactive, second, registeredOne)
+
+	// A STREAM HELD ON THE SECOND TOO, so it stays because it carries one, not by luck.
+	held, err := second.session.Open(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
 
 	third, _ := dialled(t, "incarnation-1")
-	b.install(interactive, third)
+	b.install(interactive, third, registeredOne)
 
 	select {
 	case <-first.session.Done():
@@ -264,8 +348,10 @@ func TestAThirdChannelClosesTheOldestDrainingOne(t *testing.T) {
 	}
 
 	if err := second.session.Err(); err != nil {
-		t.Errorf("the channel draining behind the newest was closed: %v", err)
+		t.Fatalf("the channel draining behind the newest was closed: %v", err)
 	}
+
+	roundTrips(t, held, "the second still carries")
 }
 
 // A STOPPING PLANE CLOSES EVERY CHANNEL, the draining ones too, and refuses one dialled
@@ -276,7 +362,7 @@ func TestAStoppingPlaneClosesEveryChannelAndTakesNoMore(t *testing.T) {
 	var b channelBook
 
 	draining, _ := dialled(t, "incarnation-1")
-	b.install(interactive, draining)
+	b.install(interactive, draining, registeredOne)
 
 	stream, err := draining.session.Open(t.Context(), nil)
 	if err != nil {
@@ -285,7 +371,7 @@ func TestAStoppingPlaneClosesEveryChannelAndTakesNoMore(t *testing.T) {
 	defer stream.Close()
 
 	current, _ := dialled(t, "incarnation-1")
-	b.install(interactive, current)
+	b.install(interactive, current, registeredOne)
 
 	b.closeAll()
 
@@ -298,7 +384,7 @@ func TestAStoppingPlaneClosesEveryChannelAndTakesNoMore(t *testing.T) {
 	}
 
 	late, _ := dialled(t, "incarnation-1")
-	if b.install(interactive, late) {
+	if b.install(interactive, late, registeredOne) {
 		t.Error("a channel dialled after the plane stopped was taken")
 	}
 }
@@ -311,7 +397,7 @@ func TestAnEndedChannelIsForgotten(t *testing.T) {
 	var b channelBook
 
 	c, n := dialled(t, "incarnation-1")
-	b.install(interactive, c)
+	b.install(interactive, c, registeredOne)
 
 	_ = n.session.Close()
 
@@ -355,15 +441,24 @@ func TestEveryRefusalCodeHasItsSentinel(t *testing.T) {
 	}
 }
 
+// registeredOne is a node registered as incarnation-1 at the channel's wire.
+func registeredOne() (string, int, bool) { return "incarnation-1", nodeapi.VersionRelayChannel, true }
+
+// aPlaneWithNode is a plane with n1 registered as incarnation-1 at the channel's wire.
+func aPlaneWithNode() *Plane {
+	p := New(slog.New(slog.DiscardHandler), "deployment", time.Minute)
+	p.nodes["n1"] = &node{name: "n1", incarnation: "incarnation-1", wireVersion: nodeapi.VersionRelayChannel}
+
+	return p
+}
+
 // A CHANNEL'S CERTIFICATE IS ASKED ABOUT AT EVERY OPEN: one revoked since the channel was
 // dialled closes it and opens nothing, and a revocation list that cannot be read opens
 // nothing as could-not-tell, leaving the channel for the next open.
 func TestAChannelsCertificateIsAskedAboutAtEveryOpen(t *testing.T) {
 	t.Parallel()
 
-	p := New(slog.New(slog.DiscardHandler), "deployment", time.Minute)
-	p.nodes["n1"] = &node{name: "n1", incarnation: "incarnation-1", wireVersion: nodeapi.VersionRelayChannel}
-
+	p := aPlaneWithNode()
 	c, _ := dialled(t, "incarnation-1")
 
 	var (
@@ -383,7 +478,7 @@ func TestAChannelsCertificateIsAskedAboutAtEveryOpen(t *testing.T) {
 
 		return answer
 	}
-	p.channels.install(interactive, c)
+	p.channels.install(interactive, c, p.registrationOf("n1"))
 
 	open := nodeapi.StreamOpen{Kind: nodeapi.StreamJobTerminal, Lease: "lease-1"}
 
@@ -414,6 +509,137 @@ func TestAChannelsCertificateIsAskedAboutAtEveryOpen(t *testing.T) {
 	case <-c.session.Done():
 	case <-time.After(10 * time.Second):
 		t.Fatal("a revoked channel was left open")
+	}
+}
+
+// AN OPEN NEVER REACHES A SUPERSEDED PROCESS BECAUSE ITS CERTIFICATE CHECK WAS SLOW: the
+// node registers again while the old channel is being admitted, and the open goes to the new
+// process's channel instead.
+func TestAnAdmissionCrossingARegistrationChoosesAgain(t *testing.T) {
+	t.Parallel()
+
+	p := aPlaneWithNode()
+
+	old, _ := dialled(t, "incarnation-1")
+	admitting := make(chan struct{})
+	release := make(chan struct{})
+
+	old.admit = func(context.Context) error {
+		close(admitting)
+		<-release
+
+		return nil
+	}
+
+	p.channels.install(interactive, old, p.registrationOf("n1"))
+
+	chosen := make(chan *channel, 1)
+	failed := make(chan error, 1)
+
+	go func() {
+		c, err := p.admittedChannel(t.Context(), interactive, p.registrationOf("n1"))
+		if err != nil {
+			failed <- err
+
+			return
+		}
+
+		chosen <- c
+	}()
+
+	// THE NODE REGISTERS AGAIN while the old channel's certificate is being asked about,
+	// and its new process dials.
+	<-admitting
+
+	p.mu.Lock()
+	p.nodes["n1"].incarnation = "incarnation-2"
+	p.mu.Unlock()
+
+	successor, _ := dialled(t, "incarnation-2")
+	if !p.channels.install(interactive, successor, p.registrationOf("n1")) {
+		t.Fatal("the successor's channel was not taken")
+	}
+
+	close(release)
+
+	select {
+	case c := <-chosen:
+		if c != successor {
+			t.Fatal("an open admitted on a superseded process's channel went ahead on it")
+		}
+	case err := <-failed:
+		t.Fatalf("the open across a registration failed: %v", err)
+	case <-time.After(channelWait * 2):
+		t.Fatal("the open across a registration never answered")
+	}
+}
+
+// recordedRevocations answers whether a certificate is revoked, and records what it was
+// asked.
+type recordedRevocations struct {
+	Revocations
+
+	mu      sync.Mutex
+	asked   []string
+	revoked bool
+	err     error
+}
+
+func (r *recordedRevocations) CertRevokedFor(_ context.Context, node, serial string, issuedAt time.Time) (bool,
+	error,
+) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.asked = append(r.asked, node+" "+serial+" "+issuedAt.UTC().Format(time.RFC3339))
+
+	return r.revoked, r.err
+}
+
+// THE CHANNEL'S ADMISSION ASKS THE REVOCATION LIST ABOUT THE CERTIFICATE THAT DIALLED IT:
+// its node, its serial and the moment it was minted (NotBefore plus the skew certificates are
+// dated back by), at every asking, and answers by what the list says now.
+func TestAChannelsAdmissionAsksAboutItsOwnCertificate(t *testing.T) {
+	t.Parallel()
+
+	notBefore := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	leaf := &x509.Certificate{SerialNumber: big.NewInt(0x5e1f), NotBefore: notBefore}
+
+	revocations := &recordedRevocations{}
+	h := &handler{requireCert: true, revocations: revocations}
+
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/nodes/n1/channels/interactive", http.NoBody)
+	r.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{leaf}}
+
+	admit := h.channelAdmission(r, "n1")
+
+	if err := admit(t.Context()); err != nil {
+		t.Fatalf("a certificate nobody revoked: %v", err)
+	}
+
+	want := "n1 " + wirecert.Serial(leaf) + " " + notBefore.Add(wirecert.ClockSkew).Format(time.RFC3339)
+	if len(revocations.asked) != 1 || revocations.asked[0] != want {
+		t.Fatalf("the list was asked %v, want %q", revocations.asked, want)
+	}
+
+	revocations.mu.Lock()
+	revocations.revoked = true
+	revocations.mu.Unlock()
+
+	if err := admit(t.Context()); !errors.Is(err, ErrChannelRevoked) {
+		t.Fatalf("a certificate revoked since the dial answered %v", err)
+	}
+
+	revocations.mu.Lock()
+	revocations.revoked, revocations.err = false, errors.New("the ledger did not answer")
+	revocations.mu.Unlock()
+
+	if err := admit(t.Context()); err == nil || errors.Is(err, ErrChannelRevoked) {
+		t.Fatalf("a list that could not be read answered %v, want could-not-tell", err)
+	}
+
+	if len(revocations.asked) != 3 {
+		t.Errorf("the list was asked %d times over three admissions", len(revocations.asked))
 	}
 }
 

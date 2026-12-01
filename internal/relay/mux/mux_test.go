@@ -33,12 +33,12 @@ func echo() io.ReadWriteCloser {
 func echoHandler(context.Context, []byte) (io.ReadWriteCloser, error) { return echo(), nil }
 
 // pair is an opening and an accepting session over one in-memory connection.
-func pair(t *testing.T, opts Options, h Handler) (*Session, *Session) {
+func pair(t *testing.T, h Handler) (*Session, *Session) {
 	t.Helper()
 
 	a, b := net.Pipe()
-	opener := Open(t.Context(), a, opts)
-	acceptor := Accept(t.Context(), b, opts, h)
+	opener := Open(t.Context(), a, Options{})
+	acceptor := Accept(t.Context(), b, Options{}, h)
 
 	t.Cleanup(func() {
 		_ = opener.Close()
@@ -71,7 +71,7 @@ func TestAnOpenedStreamCarriesBytesBothWays(t *testing.T) {
 
 	var named []byte
 
-	opener, _ := pair(t, Options{}, func(_ context.Context, open []byte) (io.ReadWriteCloser, error) {
+	opener, _ := pair(t, func(_ context.Context, open []byte) (io.ReadWriteCloser, error) {
 		named = append([]byte(nil), open...)
 
 		return echo(), nil
@@ -117,7 +117,7 @@ func TestAnOpenedStreamCarriesBytesBothWays(t *testing.T) {
 func TestARefusalCarriesItsCodeAndNothingElse(t *testing.T) {
 	t.Parallel()
 
-	opener, _ := pair(t, Options{}, func(_ context.Context, open []byte) (io.ReadWriteCloser, error) {
+	opener, _ := pair(t, func(_ context.Context, open []byte) (io.ReadWriteCloser, error) {
 		if string(open) == "typed" {
 			return nil, &Refusal{Code: "not_permitted", Reason: "port 22 is not a preview port\x1b[2J"}
 		}
@@ -154,7 +154,7 @@ func TestAStalledStreamDoesNotHoldUpAnother(t *testing.T) {
 	stalled := make(chan struct{})
 	t.Cleanup(func() { close(stalled) })
 
-	opener, _ := pair(t, Options{}, func(_ context.Context, open []byte) (io.ReadWriteCloser, error) {
+	opener, _ := pair(t, func(_ context.Context, open []byte) (io.ReadWriteCloser, error) {
 		if string(open) == "stall" {
 			near, far := net.Pipe()
 
@@ -211,7 +211,7 @@ func TestAStalledStreamDoesNotHoldUpAnother(t *testing.T) {
 func TestEveryStreamUpToTheBoundIsCarried(t *testing.T) {
 	t.Parallel()
 
-	opener, acceptor := pair(t, Options{}, echoHandler)
+	opener, acceptor := pair(t, echoHandler)
 
 	// OPENED ONE BY ONE, since the accepting side answers a bounded number of opens at
 	// once (TestTheOpeningBoundIsHeld), and HELD, so all of them coexist.
@@ -370,17 +370,24 @@ func TestTheOpeningBoundIsHeld(t *testing.T) {
 }
 
 // AN OPEN ITS OPENER STOPPED WAITING FOR closes what the handler reached, or a guest's
-// terminal stays open with nobody at the other end.
+// terminal stays open with nobody at the other end; and the channel goes on carrying the
+// next open.
 func TestACancelledOpenClosesWhatItReached(t *testing.T) {
 	t.Parallel()
 
 	reaching := make(chan struct{})
-	release := make(chan struct{})
 	closed := make(chan struct{})
 
-	opener, acceptor := pair(t, Options{}, func(context.Context, []byte) (io.ReadWriteCloser, error) {
+	opener, _ := pair(t, func(ctx context.Context, open []byte) (io.ReadWriteCloser, error) {
+		if string(open) != "slow" {
+			return echo(), nil
+		}
+
 		close(reaching)
-		<-release
+
+		// THE RESET HAS ARRIVED when the handler's context ends, so what it reaches after
+		// that is what the cancelled stream has to dispose of.
+		<-ctx.Done()
 
 		near, far := net.Pipe()
 
@@ -396,7 +403,7 @@ func TestACancelledOpenClosesWhatItReached(t *testing.T) {
 	opened := make(chan error, 1)
 
 	go func() {
-		_, err := opener.Open(ctx, nil)
+		_, err := opener.Open(ctx, []byte("slow"))
 		opened <- err
 	}()
 
@@ -407,17 +414,19 @@ func TestACancelledOpenClosesWhatItReached(t *testing.T) {
 		t.Fatalf("a cancelled open answered %v", err)
 	}
 
-	// THE RESET HAS ARRIVED AT THE ACCEPTING SIDE before the handler returns, which
-	// forgets the stream only when it reads it, so the handler's answer is the one the
-	// cancelled stream has to dispose of.
-	waitFor(t, func() bool { return acceptor.Streams() == 0 })
-	close(release)
-
 	select {
 	case <-closed:
 	case <-time.After(10 * time.Second):
 		t.Fatal("what the handler reached was never closed")
 	}
+
+	st, err := opener.Open(t.Context(), []byte("next"))
+	if err != nil {
+		t.Fatalf("the open after a cancelled one: %v", err)
+	}
+	defer st.Close()
+
+	roundTrip(t, st, "still carried")
 }
 
 // THE FAR END GOING ENDS THE STREAM AFTER ITS LAST BYTES, which are still read: a
@@ -425,7 +434,7 @@ func TestACancelledOpenClosesWhatItReached(t *testing.T) {
 func TestTheFarEndGoingIsReadAfterItsLastBytes(t *testing.T) {
 	t.Parallel()
 
-	opener, _ := pair(t, Options{}, func(context.Context, []byte) (io.ReadWriteCloser, error) {
+	opener, _ := pair(t, func(context.Context, []byte) (io.ReadWriteCloser, error) {
 		near, far := net.Pipe()
 
 		go func() {
@@ -472,7 +481,7 @@ func TestTheFarEndGoingIsReadAfterItsLastBytes(t *testing.T) {
 func TestAClosedSessionEndsItsStreams(t *testing.T) {
 	t.Parallel()
 
-	opener, acceptor := pair(t, Options{}, echoHandler)
+	opener, acceptor := pair(t, echoHandler)
 
 	st, err := opener.Open(t.Context(), nil)
 	if err != nil {
@@ -495,7 +504,7 @@ func TestAClosedSessionEndsItsStreams(t *testing.T) {
 func TestGoingAwayRefusesNewOpensAndKeepsOpenOnes(t *testing.T) {
 	t.Parallel()
 
-	opener, acceptor := pair(t, Options{}, echoHandler)
+	opener, acceptor := pair(t, echoHandler)
 
 	st, err := opener.Open(t.Context(), nil)
 	if err != nil {
@@ -679,8 +688,10 @@ func TestAnAnswerCrossingACancellationKeepsTheChannel(t *testing.T) {
 func TestAFramePastItsBoundIsRefusedBeforeItIsRead(t *testing.T) {
 	t.Parallel()
 
+	// A STREAM THE FRAME MAY NAME, so only its length can be what refuses it.
 	head := make([]byte, headerSize)
 	head[0] = typeData
+	binary.BigEndian.PutUint32(head[1:], 7)
 	binary.BigEndian.PutUint32(head[5:], 1<<31)
 
 	var read atomic.Int64
@@ -822,7 +833,7 @@ func TestAPeerThatNeverReadsEndsTheSession(t *testing.T) {
 func TestAHalfCloseReachesTheFarEnd(t *testing.T) {
 	t.Parallel()
 
-	opener, _ := pair(t, Options{}, func(context.Context, []byte) (io.ReadWriteCloser, error) {
+	opener, _ := pair(t, func(context.Context, []byte) (io.ReadWriteCloser, error) {
 		near, far := halfClosingPipe()
 
 		go func() {
@@ -906,7 +917,7 @@ func TestANormalCloseDeliversTheLastBytes(t *testing.T) {
 
 	got := make(chan string, 1)
 
-	opener, _ := pair(t, Options{}, func(context.Context, []byte) (io.ReadWriteCloser, error) {
+	opener, _ := pair(t, func(context.Context, []byte) (io.ReadWriteCloser, error) {
 		near, far := net.Pipe()
 
 		go func() {
@@ -945,7 +956,7 @@ func TestANormalCloseDeliversTheLastBytes(t *testing.T) {
 func TestAPanickingHandlerCostsOnlyItsOpen(t *testing.T) {
 	t.Parallel()
 
-	opener, _ := pair(t, Options{}, func(_ context.Context, open []byte) (io.ReadWriteCloser, error) {
+	opener, _ := pair(t, func(_ context.Context, open []byte) (io.ReadWriteCloser, error) {
 		if string(open) == "panic" {
 			panic("a secret the provider held")
 		}
