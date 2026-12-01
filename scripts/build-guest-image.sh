@@ -1816,7 +1816,7 @@ if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
 		exit 1
 	fi
 	# BILLET_GUEST_BROWSER_START_BEGIN
-	# THE BROWSER ENGINE (#1021, ADR-041), when the host asks for it with guest-browser=1,
+	# THE BROWSER ENGINE (#1021, ADR-042), when the host asks for it with guest-browser=1,
 	# starts here: on a workspace's fork, after its deliveries and its checkout, so never
 	# in a job's guest nor before a golden's capture, and the engine itself starts no
 	# Chrome until the fork's hold made it unique. --no-block, because nothing here waits

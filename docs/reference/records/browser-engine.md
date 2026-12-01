@@ -1,6 +1,6 @@
 # The browser engine in the guest
 
-What a real Google Chrome did in a guest-like container, measured on 2026-12-01 for [ADR-041](../decisions/adr-041-browser-engine.md) and #1021, and what the engine's real tests prove on every run of them.
+What a real Google Chrome did in a guest-like container, measured on 2026-12-01 for [ADR-042](../decisions/adr-042-browser-engine.md) and #1021, and what the engine's real tests prove on every run of them.
 
 ## Where it ran
 

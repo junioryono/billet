@@ -437,7 +437,7 @@ resolve_in_image() {
 }
 
 # check_browser_engine passes or fails the gate on whether the image carries the
-# browser engine's unit and account (ADR-041, #1021).
+# browser engine's unit and account (ADR-042, #1021).
 #
 # INSTALLED, AND STARTED ONLY BY THE AGENT. No browser may run in a golden, since a
 # userspace random seed captured with it is every fork's (ADR-017), so nothing but the

@@ -16,7 +16,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 ### Privilege, trust and destruction: [references/privilege-and-trust.md](references/privilege-and-trust.md)
 
 - **A terminal in a job's VM is offered only on a trusted tier, and whatever passes through it is the guest's.**
-- **A browser starts only on a fork made unique, as an account of its own with its sandbox on, and nothing it shows or is typed into it is logged (#1021, ADR-041).**
+- **A browser starts only on a fork made unique, as an account of its own with its sandbox on, and nothing it shows or is typed into it is logged (#1021, ADR-042).**
 - **The SSH gateway admits the triggering user of the attempt a job ran in, with write access now, by a key their GitHub account lists, and carries that identity only in the proved key's Permissions (#744, ADR-038).**
 - **The server is unprivileged; the node is a root custodian.**
 - **Trust belongs to a pool, not to the assignment that scaled it up.**
