@@ -165,9 +165,11 @@ func (a *Allocator) memoryGuards(ctx context.Context, tx querier) (map[string]no
 	return guards, nil
 }
 
-// guardCenti is a pressure in percent as the ledger keeps it, in hundredths.
+// guardCenti is a pressure in percent as the ledger keeps it, in hundredths, rounded
+// DOWN: a limit finer than a hundredth is kept at or below what was written, never
+// above it.
 func guardCenti(percent float64) int64 {
-	return int64(math.Round(percent * memoryPressureScale))
+	return int64(math.Floor(percent * memoryPressureScale))
 }
 
 // nodeGuard is a guarded node row's memory guard, and the process its registration
@@ -182,12 +184,12 @@ type nodeGuard struct {
 // current work ends: its reading's available, less what it must keep, less the
 // charges the reading does not include (taken before they are freed), plus what its
 // open work is charged, clamped only after the sum so a reserve deficit is not
-// forgiven; zero for a host with no fresh, calm reading. Nil when no host is guarded.
+// forgiven; zero for a host with no fresh, calm reading. Empty when no host is guarded.
 // Read once per model, never once per tier.
-func (a *Allocator) guardBounds(ctx context.Context, tx querier) (map[string]config.ByteSize, error) {
-	guards, err := a.memoryGuards(ctx, tx)
-	if err != nil || len(guards) == 0 {
-		return nil, err
+func (a *Allocator) guardBounds(ctx context.Context, tx querier, guards map[string]nodeGuard,
+) (map[string]config.ByteSize, error) {
+	if len(guards) == 0 {
+		return map[string]config.ByteSize{}, nil
 	}
 
 	rooms, err := a.guardRooms(ctx, tx, guards)

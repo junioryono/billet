@@ -137,7 +137,7 @@ func (n nodeRow) cost(t config.Tier) (placementCost, bool) {
 // escrow. Measuring outside it would be a read followed by a hopeful write, the
 // 7x overcommit this package exists to prevent.
 func (a *Allocator) fleetResources(ctx context.Context, tx querier) (*fleet, error) {
-	nodes, err := a.liveNodes(ctx, tx)
+	nodes, guards, err := a.liveNodesGuarded(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
@@ -162,11 +162,6 @@ func (a *Allocator) fleetResources(ctx context.Context, tx querier) (*fleet, err
 	}
 
 	f.heldOn = held
-
-	guards, err := a.memoryGuards(ctx, tx)
-	if err != nil {
-		return nil, err
-	}
 
 	rooms, err := a.guardRooms(ctx, tx, guards)
 	if err != nil {

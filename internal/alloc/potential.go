@@ -15,12 +15,12 @@ import (
 func (a *Allocator) PotentialCapacity(ctx context.Context) (map[string]int, error) {
 	out := make(map[string]int, len(a.tiers))
 	err := a.db.View(ctx, func(tx querier) error {
-		nodes, err := a.liveNodes(ctx, tx)
+		nodes, guards, err := a.liveNodesGuarded(ctx, tx)
 		if err != nil {
 			return err
 		}
 
-		bounds, err := a.guardBounds(ctx, tx)
+		bounds, err := a.guardBounds(ctx, tx, guards)
 		if err != nil {
 			return err
 		}
@@ -116,17 +116,12 @@ type TierAdmission struct {
 func (a *Allocator) AdmissionView(ctx context.Context) (map[string]TierAdmission, error) {
 	out := make(map[string]TierAdmission, len(a.tiers))
 	err := a.db.View(ctx, func(tx querier) error {
-		nodes, held, err := a.admissionReads(ctx, tx)
+		nodes, held, bounds, err := a.admissionReads(ctx, tx)
 		if err != nil {
 			return err
 		}
 
 		ranks, floors, err := a.rankReads(ctx, tx)
-		if err != nil {
-			return err
-		}
-
-		bounds, err := a.guardBounds(ctx, tx)
 		if err != nil {
 			return err
 		}
@@ -162,17 +157,12 @@ func (a *Allocator) AdmissionFor(ctx context.Context, tier string) (TierAdmissio
 
 	var out TierAdmission
 	err := a.db.View(ctx, func(tx querier) error {
-		nodes, held, err := a.admissionReads(ctx, tx)
+		nodes, held, bounds, err := a.admissionReads(ctx, tx)
 		if err != nil {
 			return err
 		}
 
 		ranks, floors, err := a.rankReads(ctx, tx)
-		if err != nil {
-			return err
-		}
-
-		bounds, err := a.guardBounds(ctx, tx)
 		if err != nil {
 			return err
 		}
@@ -194,18 +184,24 @@ func (a *Allocator) AdmissionFor(ctx context.Context, tier string) (TierAdmissio
 // host either; counting it would say a tier with a stranded lease cannot grow,
 // and starve it. The tier's own cap is a different question, asked over every
 // lease (admissionIn).
-func (a *Allocator) admissionReads(ctx context.Context, tx querier) ([]nodeRow, map[string]int, error) {
-	nodes, err := a.liveNodes(ctx, tx)
+func (a *Allocator) admissionReads(ctx context.Context, tx querier,
+) ([]nodeRow, map[string]int, map[string]config.ByteSize, error) {
+	nodes, guards, err := a.liveNodesGuarded(ctx, tx)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	held, err := a.countOpenPerTier(ctx, tx)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
-	return nodes, held, nil
+	bounds, err := a.guardBounds(ctx, tx, guards)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	return nodes, held, bounds, nil
 }
 
 // rankReads is what the order needs only when some target has a weight: the

@@ -448,3 +448,15 @@ func TestAWorkspaceComputeIsAlwaysCounted(t *testing.T) {
 			len(leases))
 	}
 }
+
+// A LIMIT FINER THAN A HUNDREDTH IS NEVER RAISED by how the ledger keeps it: 5.006
+// is kept as 5.00, so a pressure of 5.01 sells nothing.
+func TestAPressureLimitIsKeptAtOrBelowWhatWasWritten(t *testing.T) {
+	t.Parallel()
+
+	a, readings, now := guardedFleet(t, NodeMemoryGuard{MinAvailable: 16 * config.GiB, MaxFullPressure: 5.006})
+	readings.set("inc-1", MemoryReading{Available: 400 * config.GiB, FullPressure: 5.01, At: *now})
+	if got := bought(t, a, 2); got != 0 {
+		t.Fatalf("at pressure 5.01 under a limit of 5.006 sold %d", got)
+	}
+}

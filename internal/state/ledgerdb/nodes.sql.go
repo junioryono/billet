@@ -593,21 +593,25 @@ func (q *Queries) ListOutstandingRemoteShapes(ctx context.Context) ([]ListOutsta
 }
 
 const listPlaceableNodes = `-- name: ListPlaceableNodes :many
-SELECT name, provider, site, total_vcpu, total_memory, ec2_shapes, wire_version, architectures
+SELECT name, provider, site, total_vcpu, total_memory, ec2_shapes, wire_version, architectures,
+       incarnation, memory_guard_min_available, memory_guard_max_full_centi
   FROM nodes
  WHERE live = 1 AND drained = 0
  ORDER BY name
 `
 
 type ListPlaceableNodesRow struct {
-	Name          string
-	Provider      string
-	Site          string
-	TotalVcpu     int64
-	TotalMemory   int64
-	Ec2Shapes     string
-	WireVersion   int64
-	Architectures string
+	Name                    string
+	Provider                string
+	Site                    string
+	TotalVcpu               int64
+	TotalMemory             int64
+	Ec2Shapes               string
+	WireVersion             int64
+	Architectures           string
+	Incarnation             string
+	MemoryGuardMinAvailable int64
+	MemoryGuardMaxFullCenti int64
 }
 
 // The hosts a lease may be placed on at all.
@@ -645,6 +649,9 @@ func (q *Queries) ListPlaceableNodes(ctx context.Context) ([]ListPlaceableNodesR
 			&i.Ec2Shapes,
 			&i.WireVersion,
 			&i.Architectures,
+			&i.Incarnation,
+			&i.MemoryGuardMinAvailable,
+			&i.MemoryGuardMaxFullCenti,
 		); err != nil {
 			return nil, err
 		}

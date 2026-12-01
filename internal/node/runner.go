@@ -2112,7 +2112,7 @@ func (r *Runner) privatePoolMintable(label string) error {
 
 // RunningLeases are the leases whose guests this process has running: an entry is
 // recorded only once the provider has returned the guest, and a recovery records what
-// it adopts. A guarded node's memory reading names them, snapshotted before
+// it adopts, and one a sweep has seen stopped is left out. A guarded node's memory reading names them, snapshotted before
 // MemAvailable, as the only charges it includes (#754); custody, a launch in progress
 // and anything else is counted against the reading.
 func (r *Runner) RunningLeases() []string {
@@ -2120,10 +2120,15 @@ func (r *Runner) RunningLeases() []string {
 	defer r.mu.Unlock()
 
 	out := make([]string, 0, len(r.runningLease))
-	for _, lease := range r.runningLease {
-		if lease != nil && lease.ID != "" {
-			out = append(out, lease.ID)
+	for request, lease := range r.runningLease {
+		// A GUEST A SWEEP HAS SEEN STOPPED IS NOT NAMED, though its entry waits for
+		// its destroy: only a guest the provider shows running is in the reading.
+		if inst := r.running[request]; lease == nil || lease.ID == "" || inst == nil {
+			continue
+		} else if _, stopped := r.stoppedSince[inst.Name]; stopped {
+			continue
 		}
+		out = append(out, lease.ID)
 	}
 
 	return out

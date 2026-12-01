@@ -58,3 +58,27 @@ func TestALeaseIsNamedRunningOnlyOnceItsGuestIsReturned(t *testing.T) {
 		}
 	}
 }
+
+// A GUEST A SWEEP HAS SEEN STOPPED IS NOT NAMED RUNNING, though its entry waits for
+// its destroy.
+func TestAGuestSeenStoppedIsNotNamedRunning(t *testing.T) {
+	p := &fakeProvider{kind: config.ProviderDocker}
+	a, host := newAllocatorWithHost(t)
+	r := New(a, host, &fakeJIT{setID: 7}, p, nil)
+	lease := assignedLease(t, a)
+
+	if err := r.Launch(t.Context(), lease, dockerSpec(), Job{RequestID: 11, RunID: 101, Event: "push"}); err != nil {
+		t.Fatalf("Launch: %v", err)
+	}
+	if got := r.RunningLeases(); len(got) != 1 {
+		t.Fatalf("a launched guest was named %v", got)
+	}
+
+	r.mu.Lock()
+	name := r.running[11].Name
+	r.mu.Unlock()
+	r.noteStopped([]*provider.Instance{{ID: name, Name: name, Ended: true}})
+	if got := r.RunningLeases(); len(got) != 0 {
+		t.Fatalf("a guest a sweep saw stopped was named %v", got)
+	}
+}

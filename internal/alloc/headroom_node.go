@@ -495,21 +495,41 @@ func (c strandedCandidate) covers(overVCPU int, overMemory config.ByteSize) floa
 // tier may not share. Measuring only one tier's candidates left no entry for a
 // machine it cannot use, so another tier's reservation had nowhere correct to go.
 func (a *Allocator) liveNodes(ctx context.Context, tx querier) ([]nodeRow, error) {
+	nodes, _, err := a.liveNodesGuarded(ctx, tx)
+
+	return nodes, err
+}
+
+// liveNodesGuarded is liveNodes and, from the same read, each guarded host's memory
+// guard (#754): a fleet with none guarded runs no statement more for the guard.
+func (a *Allocator) liveNodesGuarded(ctx context.Context, tx querier) ([]nodeRow, map[string]nodeGuard, error) {
 	rows, err := state.ReadQueries(tx).ListPlaceableNodes(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("alloc: list the fleet: %w", err)
+		return nil, nil, fmt.Errorf("alloc: list the fleet: %w", err)
 	}
 
 	var out []nodeRow
+	var guards map[string]nodeGuard
 
 	for i := range rows {
 		n, err := nodeRowFrom(&rows[i])
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 
 		out = append(out, n)
+
+		if rows[i].MemoryGuardMinAvailable > 0 {
+			if guards == nil {
+				guards = make(map[string]nodeGuard)
+			}
+			guards[n.name] = nodeGuard{
+				incarnation:  rows[i].Incarnation,
+				minAvailable: config.ByteSize(rows[i].MemoryGuardMinAvailable),
+				maxFullCenti: rows[i].MemoryGuardMaxFullCenti,
+			}
+		}
 	}
 
-	return out, nil
+	return out, guards, nil
 }
