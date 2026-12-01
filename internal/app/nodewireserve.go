@@ -560,8 +560,7 @@ func serveBootstrapWire(
 // control plane's node wire.
 //
 // Sized so a real fleet never reaches it -- a node holds one command poll, its
-// relay channel (#511; a second while a replaced one drains its last stream), and
-// the occasional short request, so ADR-023's 256 hosts hold about 768 and this is
+// relay channel (#511), and the occasional short request, so ADR-023's 256 hosts hold about 768 and this is
 // still hundreds of nodes. A relay channel is a hijacked connection that keeps its
 // permit for its whole life, which is why it is counted here rather than assumed
 // away.

@@ -664,8 +664,12 @@ func (p *Plane) claimDial(nodeName, incarnation string, dial uint64) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	// THE WIRE TOO, in the same critical section that takes the number: a registration
+	// that kept the incarnation and dropped below the channel's wire since the book read
+	// it would otherwise have a channel taken that may not be opened on.
 	n, ok := p.nodes[nodeName]
-	if !ok || n.incarnation != incarnation || dial <= n.channelDial {
+	if !ok || n.incarnation != incarnation || n.wireVersion < nodeapi.VersionRelayChannel ||
+		dial <= n.channelDial {
 		return false
 	}
 

@@ -351,35 +351,49 @@ func TestACloseReturnsOnceEveryStreamHasEnded(t *testing.T) {
 	})
 }
 
-// A SESSION BEING TORN DOWN STARTS NOTHING: an open read as the session fails is not
-// answered, its handler never runs, and it is not counted.
+// A SESSION BEING TORN DOWN STARTS NOTHING: an open read while the teardown is under way,
+// its stream table already taken and its streams not yet ended, is not answered, its
+// handler never runs, and it is not counted.
 func TestAnOpenReadDuringTeardownStartsNothing(t *testing.T) {
 	t.Parallel()
 
-	a, b := net.Pipe()
-	t.Cleanup(func() { _ = a.Close() })
+	synctest.Test(t, func(t *testing.T) {
+		a, b := net.Pipe()
+		release := make(chan struct{})
 
-	var called atomic.Bool
+		var called atomic.Bool
 
-	acceptor := Accept(t.Context(), b, Options{}, func(context.Context, []byte) (io.ReadWriteCloser, error) {
-		called.Store(true)
+		acceptor := Accept(t.Context(), closeThenWait{Conn: b, release: release}, Options{},
+			func(context.Context, []byte) (io.ReadWriteCloser, error) {
+				called.Store(true)
 
-		return echo(), nil
+				return echo(), nil
+			})
+
+		// THE TEARDOWN IS HELD inside the connection's close: under way, not finished.
+		go acceptor.fail(ErrClosed)
+		synctest.Wait()
+
+		select {
+		case <-acceptor.ended:
+			t.Fatal("the teardown finished before it was held")
+		default:
+		}
+
+		if err := acceptor.opened(t.Context(), frame{kind: typeOpen, id: 1}); !errors.Is(err, ErrClosed) {
+			t.Fatalf("an open read during teardown answered %v, want the teardown's ErrClosed", err)
+		}
+
+		close(release)
+		acceptor.Wait()
+		_ = a.Close()
+
+		if called.Load() {
+			t.Error("an open read during teardown reached its handler")
+		}
+
+		if n := acceptor.Streams(); n != 0 {
+			t.Errorf("an open read during teardown left %d streams counted", n)
+		}
 	})
-
-	acceptor.fail(ErrClosed)
-
-	if err := acceptor.opened(t.Context(), frame{kind: typeOpen, id: 1}); !errors.Is(err, ErrClosed) {
-		t.Fatalf("an open read during teardown answered %v, want the teardown's ErrClosed", err)
-	}
-
-	acceptor.Wait()
-
-	if called.Load() {
-		t.Error("an open read during teardown reached its handler")
-	}
-
-	if n := acceptor.Streams(); n != 0 {
-		t.Errorf("an open read during teardown left %d streams counted", n)
-	}
 }

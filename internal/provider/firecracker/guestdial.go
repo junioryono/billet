@@ -156,7 +156,7 @@ func handshakeVsock(ctx context.Context, conn net.Conn, uid, port int) (io.ReadW
 	// HANDED OVER ONLY IF ctx DID NOT END, read after stop: once stop answers false the
 	// deadline was, or is being, set past, and a ctx ended before then is given up too.
 	if !stop() || ctx.Err() != nil {
-		return nil, context.Cause(ctx)
+		return nil, ctx.Err()
 	}
 
 	if err := conn.SetDeadline(time.Time{}); err != nil {

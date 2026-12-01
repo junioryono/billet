@@ -73,9 +73,10 @@ type registeredAs struct {
 	incarnation string
 }
 
-func (r *registeredAs) set(incarnation string) {
+// supersede registers a successor, incarnation-2, in place of whatever was registered.
+func (r *registeredAs) supersede() {
 	r.mu.Lock()
-	r.incarnation = incarnation
+	r.incarnation = "incarnation-2"
 	r.mu.Unlock()
 }
 
@@ -125,7 +126,7 @@ func TestAChannelIsOnlyThePlaneOfItsOwnProcess(t *testing.T) {
 		t.Fatal("the registered process's channel was not taken")
 	}
 
-	reg.set("incarnation-2")
+	reg.supersede()
 
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
@@ -197,7 +198,7 @@ func TestAStaleOpenNeverClosesTheSuccessorsChannel(t *testing.T) {
 	}()
 
 	parked(t, &b)
-	reg.set("incarnation-2")
+	reg.supersede()
 
 	successor, _ := dialled(t, "incarnation-2")
 	b.install(t.Context(), interactive, successor, reg.get)
@@ -796,7 +797,7 @@ func TestARegistrationClosesTheSupersededProcesssChannel(t *testing.T) {
 	other, _ := dialled(t, "incarnation-1")
 	b.install(t.Context(), channelKey{node: "n2", class: nodeapi.ChannelInteractive}, other, registeredOne)
 
-	reg.set("incarnation-2")
+	reg.supersede()
 	b.dropSuperseded("n1", reg.get)
 
 	if err := old.session.Err(); !errors.Is(err, mux.ErrClosed) {
@@ -1199,8 +1200,20 @@ func TestAnOpensCertificateCheckEndsWithItsChannel(t *testing.T) {
 		toldToEnd := make(chan error, 1)
 		finish := make(chan struct{})
 
+		var once sync.Once
+
+		release := func() { once.Do(func() { close(finish) }) }
+
+		// RELEASED HOWEVER THE TEST ENDS, so a failed assertion never strands the check.
+		t.Cleanup(release)
+
 		c, _ := dialled(t, "incarnation-1")
 		c.admit = func(ctx context.Context) error {
+			// THE OPEN'S CHECK, by the mark on its context, never the periodic one.
+			if ctx.Value(openMark{}) == nil {
+				return nil
+			}
+
 			close(asking)
 			<-ctx.Done()
 			toldToEnd <- ctx.Err()
@@ -1216,8 +1229,8 @@ func TestAnOpensCertificateCheckEndsWithItsChannel(t *testing.T) {
 		opened := make(chan error, 1)
 
 		go func() {
-			_, err := p.OpenNodeStream(t.Context(), "n1", nodeapi.StreamOpen{Kind: nodeapi.StreamJobTerminal,
-				Lease: "lease-1"})
+			_, err := p.OpenNodeStream(context.WithValue(t.Context(), openMark{}, true), "n1",
+				nodeapi.StreamOpen{Kind: nodeapi.StreamJobTerminal, Lease: "lease-1"})
 			opened <- err
 		}()
 
@@ -1247,7 +1260,7 @@ func TestAnOpensCertificateCheckEndsWithItsChannel(t *testing.T) {
 		default:
 		}
 
-		close(finish)
+		release()
 		synctest.Wait()
 
 		select {
@@ -1261,3 +1274,167 @@ func TestAnOpensCertificateCheckEndsWithItsChannel(t *testing.T) {
 		}
 	})
 }
+
+// A REGISTRATION RETURNS ONLY ONCE ITS PREDECESSOR'S CHANNEL HAS CLOSED, whoever is closing
+// it: here an open found the stale channel first and began its close, which is held, and the
+// successor's registration waits for it rather than finding the slot empty and returning.
+func TestARegistrationWaitsForAPredecessorsCloseAlreadyBegun(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		var b channelBook
+
+		reg := &registeredAs{incarnation: "incarnation-1"}
+
+		a, n := net.Pipe()
+		release := make(chan struct{})
+		session := mux.Open(t.Context(), slowClose{Conn: a, release: release}, mux.Options{})
+		node := mux.Accept(t.Context(), n, mux.Options{}, func(context.Context, []byte) (io.ReadWriteCloser, error) {
+			return nil, &mux.Refusal{Code: nodeapi.StreamNotFound}
+		})
+
+		old := &channel{incarnation: "incarnation-1", session: session, admit: func(context.Context) error { return nil },
+			dial: dials.Add(1)}
+		b.install(t.Context(), interactive, old, reg.get)
+
+		// THE SUCCESSOR IS REGISTERED, and an open finds the stale channel before the
+		// registration's own step runs: it begins the close, which is held.
+		reg.supersede()
+
+		looked := make(chan struct{})
+
+		go func() {
+			_, _ = b.current(t.Context(), interactive, reg.get) //nolint:errcheck // it waits out its bound; the close it began is what is checked
+			close(looked)
+		}()
+
+		synctest.Wait()
+
+		registered := make(chan struct{})
+
+		go func() {
+			b.dropSuperseded("n1", reg.get)
+			close(registered)
+		}()
+
+		synctest.Wait()
+
+		select {
+		case <-registered:
+			t.Fatal("a registration returned while its predecessor's channel was still closing")
+		default:
+		}
+
+		close(release)
+		synctest.Wait()
+
+		select {
+		case <-registered:
+		default:
+			t.Fatal("the registration never returned once its predecessor's channel closed")
+		}
+
+		_ = node.Close()
+		<-looked
+	})
+}
+
+// A NODE WHOSE WIRE DROPPED BELOW THE CHANNEL'S HAS NO CHANNEL TAKEN AND KEEPS NONE: a dial
+// is refused in the same step that takes its number, and a registration below the channel's
+// wire, its incarnation the same, closes the channel it had.
+func TestADropBelowTheChannelsWireEndsTheChannel(t *testing.T) {
+	t.Parallel()
+
+	p := aPlaneWithNode()
+
+	p.mu.Lock()
+	p.nodes["n1"].wireVersion = nodeapi.VersionRelayChannel - 1
+	p.mu.Unlock()
+
+	if p.claimDial("n1", "incarnation-1", dials.Add(1)) {
+		t.Error("a dial was claimed for a process whose wire is below the channel's")
+	}
+
+	var (
+		b       channelBook
+		mu      sync.Mutex
+		version = nodeapi.VersionRelayChannel
+	)
+
+	registered := func() (string, int, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+
+		return "incarnation-1", version, true
+	}
+
+	c, _ := dialled(t, "incarnation-1")
+	b.install(t.Context(), interactive, c, registered)
+
+	mu.Lock()
+	version = nodeapi.VersionRelayChannel - 1
+	mu.Unlock()
+
+	b.dropSuperseded("n1", registered)
+
+	if err := c.session.Err(); !errors.Is(err, mux.ErrClosed) {
+		t.Errorf("a channel whose process's wire dropped below the channel's answers %v, want mux.ErrClosed", err)
+	}
+}
+
+// A STOP CUTS A CONNECTION BETWEEN ITS HIJACK AND ITS INSTALL, and waits for its handler: at
+// that point nothing else owns it, and a stop that returned would leave the socket and its
+// permit held.
+func TestAStopCutsAConnectionStillBeingUpgraded(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		var b channelBook
+
+		if !b.beginUpgrade() {
+			t.Fatal("an upgrade was refused before the plane stopped")
+		}
+
+		near, far := net.Pipe()
+		if !b.holdUpgrading(near) {
+			t.Fatal("a hijacked connection was refused before the plane stopped")
+		}
+
+		stopped := make(chan struct{})
+
+		go func() {
+			b.closeAll()
+			close(stopped)
+		}()
+
+		synctest.Wait()
+
+		if _, err := far.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+			t.Errorf("the connection being upgraded read %v after the stop, want io.EOF", err)
+		}
+
+		select {
+		case <-stopped:
+			t.Fatal("a stop returned with a channel handler still running")
+		default:
+		}
+
+		b.doneUpgrading(near)
+		b.upgrades.Done()
+		synctest.Wait()
+
+		select {
+		case <-stopped:
+		default:
+			t.Fatal("the stop never returned once the handler did")
+		}
+
+		if b.beginUpgrade() {
+			t.Error("an upgrade began after the plane stopped")
+		}
+	})
+}
+
+// openMark marks an open's context, so a fake admission tells the open's check from the
+// periodic one.
+type openMark struct{}

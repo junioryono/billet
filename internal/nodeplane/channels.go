@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strconv"
 	"sync"
@@ -109,6 +110,40 @@ type channelBook struct {
 	// claim records a dial as its process's newest taken, and says whether it is; nil
 	// takes every dial (a book without a plane, in tests).
 	claim func(node, incarnation string, dial uint64) bool
+	// leaving is every channel taken out of the book whose close has not returned, so a
+	// registration can wait for its predecessor's whoever is closing it.
+	leaving map[*channel]channelKey
+	// upgrading is every connection hijacked for a channel and not yet a session, and
+	// upgrades every channel handler running, so a stop can cut the one and wait for the
+	// other: between the hijack and the install nothing else owns the connection.
+	upgrading map[net.Conn]struct{}
+	upgrades  sync.WaitGroup
+}
+
+// detachLocked takes c out of the book, as closing: the caller closes it with
+// closeDetached once the book's lock is let go. Caller holds b.mu.
+func (b *channelBook) detachLocked(key channelKey, c *channel) {
+	if b.channels[key] == c {
+		delete(b.channels, key)
+	}
+
+	if b.leaving == nil {
+		b.leaving = map[*channel]channelKey{}
+	}
+
+	b.leaving[c] = key
+	b.closing.Add(1)
+}
+
+// closeDetached closes a channel detachLocked took out, and marks it closed.
+func (b *channelBook) closeDetached(c *channel) {
+	_ = c.session.Close()
+
+	b.mu.Lock()
+	delete(b.leaving, c)
+	b.mu.Unlock()
+
+	b.closing.Done()
 }
 
 // registration is what the plane knows of a node's registered process now: its
@@ -135,8 +170,7 @@ func (b *channelBook) install(ctx context.Context, key channelKey, c *channel, r
 	// CLOSED WITH THE BOOK'S LOCK LET GO: a close waits for its session's reader, and one
 	// node's must not hold up every other node's opens and dials.
 	if replaced != nil {
-		_ = replaced.session.Close()
-		b.closing.Done()
+		b.closeDetached(replaced)
 	}
 
 	return ok
@@ -168,11 +202,11 @@ func (b *channelBook) take(ctx context.Context, key channelKey, c *channel, regi
 	}
 
 	replaced := b.channels[key]
-	b.channels[key] = c
-
 	if replaced != nil {
-		b.closing.Add(1)
+		b.detachLocked(key, replaced)
 	}
+
+	b.channels[key] = c
 
 	if b.changed != nil {
 		close(b.changed)
@@ -268,19 +302,30 @@ func (b *channelBook) forget(key channelKey, c *channel) {
 	}
 }
 
-// dropSuperseded closes every channel of node whose process is not the one registered now.
+// dropSuperseded closes every channel of node that may no longer be opened on, its process
+// not the one registered now or its wire below the channel's, and returns once each has
+// closed, whoever is closing it: a registration that returned has no predecessor's stream
+// still running.
 func (b *channelBook) dropSuperseded(node string, registered registration) {
 	b.mu.Lock()
 
-	incarnation, _, ok := registered()
+	incarnation, version, ok := registered()
+	ineligible := func(c *channel) bool {
+		return !ok || c.incarnation != incarnation || version < nodeapi.VersionRelayChannel
+	}
 
-	var stale []*channel
+	var stale, closing []*channel
 
 	for key, c := range b.channels {
-		if key.node == node && (!ok || c.incarnation != incarnation) {
-			delete(b.channels, key)
+		if key.node == node && ineligible(c) {
+			b.detachLocked(key, c)
 			stale = append(stale, c)
-			b.closing.Add(1)
+		}
+	}
+
+	for c, key := range b.leaving {
+		if key.node == node && ineligible(c) && !containsChannel(stale, c) {
+			closing = append(closing, c)
 		}
 	}
 
@@ -294,9 +339,23 @@ func (b *channelBook) dropSuperseded(node string, registered registration) {
 	b.mu.Unlock()
 
 	for _, c := range stale {
-		_ = c.session.Close()
-		b.closing.Done()
+		b.closeDetached(c)
 	}
+
+	for _, c := range closing {
+		<-c.session.Done()
+	}
+}
+
+// containsChannel says cs holds c.
+func containsChannel(cs []*channel, c *channel) bool {
+	for _, x := range cs {
+		if x == c {
+			return true
+		}
+	}
+
+	return false
 }
 
 // errStopping is the book's answer once the plane has stopped serving.
@@ -337,15 +396,11 @@ func (b *channelBook) current(ctx context.Context, key channelKey, registered re
 
 		if c != nil && c.incarnation != incarnation {
 			// A PROCESS THAT IS NOT THE REGISTERED ONE reaches only what it held, and a
-			// stream is not one: its channel is closed, since nothing will be opened on it.
-			delete(b.channels, key)
-			b.closing.Add(1)
+			// stream is not one: its channel is closed, since nothing will be opened on it,
+			// and a registration still running waits for the close.
+			b.detachLocked(key, c)
 
-			go func(stale *channel) {
-				defer b.closing.Done()
-
-				_ = stale.session.Close()
-			}(c)
+			go b.closeDetached(c)
 
 			c = nil
 		}
@@ -396,17 +451,21 @@ func (b *channelBook) end(stopping bool) {
 	b.mu.Lock()
 	b.closed = b.closed || stopping
 
-	sessions := make([]*mux.Session, 0, len(b.channels))
-	for _, c := range b.channels {
-		sessions = append(sessions, c.session)
+	// COUNTED BEFORE THE LOCK IS LET GO, one by one, so a second stop finds them closing.
+	taken := make([]*channel, 0, len(b.channels))
+	for key, c := range b.channels {
+		b.detachLocked(key, c)
+		taken = append(taken, c)
 	}
 
-	b.channels = nil
+	// A CONNECTION BETWEEN ITS HIJACK AND ITS INSTALL IS CUT, which ends its upgrade; its
+	// handler then finds the plane stopped and installs nothing.
+	var cut []net.Conn
 
-	// COUNTED BEFORE THE LOCK IS LET GO, so a second stop finds them closing; never by
-	// zero, which a WaitGroup may take for a release while another stop waits on it.
-	if len(sessions) > 0 {
-		b.closing.Add(len(sessions))
+	if stopping {
+		for conn := range b.upgrading {
+			cut = append(cut, conn)
+		}
 	}
 
 	if stopping && b.changed != nil {
@@ -415,15 +474,61 @@ func (b *channelBook) end(stopping bool) {
 	}
 	b.mu.Unlock()
 
-	for _, s := range sessions {
-		_ = s.Close()
-		b.closing.Done()
+	for _, conn := range cut {
+		_ = conn.Close()
+	}
+
+	for _, c := range taken {
+		b.closeDetached(c)
 	}
 
 	if stopping {
+		b.upgrades.Wait()
 		b.closing.Wait()
 		b.askers.Wait()
 	}
+}
+
+// beginUpgrade counts a channel handler about to hijack its connection, which a stop
+// waits for, and says false once the plane has stopped. The caller calls upgrades.Done
+// when the handler returns.
+func (b *channelBook) beginUpgrade() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if b.closed {
+		return false
+	}
+
+	b.upgrades.Add(1)
+
+	return true
+}
+
+// holdUpgrading records conn as hijacked and not yet a session, which a stop cuts, and
+// says false, the caller closing it, once the plane has stopped.
+func (b *channelBook) holdUpgrading(conn net.Conn) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if b.closed {
+		return false
+	}
+
+	if b.upgrading == nil {
+		b.upgrading = map[net.Conn]struct{}{}
+	}
+
+	b.upgrading[conn] = struct{}{}
+
+	return true
+}
+
+// doneUpgrading forgets conn as upgrading, once it is a session or has failed.
+func (b *channelBook) doneUpgrading(conn net.Conn) {
+	b.mu.Lock()
+	delete(b.upgrading, conn)
+	b.mu.Unlock()
 }
 
 // remove closes and drops a node's channel that may no longer be opened on.
@@ -432,18 +537,19 @@ func (b *channelBook) remove(key channelKey, c *channel) {
 	held := b.channels[key] == c
 
 	// COUNTED WHILE IT IS CLOSED, as a replaced channel is: a stop between the forget and
-	// the close waits for it.
+	// the close waits for it, and so does a registration.
 	if held {
-		delete(b.channels, key)
-		b.closing.Add(1)
+		b.detachLocked(key, c)
 	}
 	b.mu.Unlock()
 
-	_ = c.session.Close()
-
 	if held {
-		b.closing.Done()
+		b.closeDetached(c)
+
+		return
 	}
+
+	_ = c.session.Close()
 }
 
 // CloseChannels ends every relay channel and every stream on them, and refuses any dialled
@@ -636,6 +742,16 @@ func (h *handler) channel(w http.ResponseWriter, r *http.Request) {
 	}
 
 	admit := h.channelAdmission(r, node)
+	book := &h.plane.channels
+
+	// A STOP WAITS FOR THIS HANDLER, and cuts its connection between the hijack and the
+	// install, when nothing else owns it.
+	if !book.beginUpgrade() {
+		writeErr(w, http.StatusServiceUnavailable, "", "the control plane is stopping")
+
+		return
+	}
+	defer book.upgrades.Done()
 
 	conn, rw, err := http.NewResponseController(w).Hijack()
 	if err != nil {
@@ -644,7 +760,16 @@ func (h *handler) channel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !book.holdUpgrading(conn) {
+		_ = conn.Close()
+
+		return
+	}
+
 	stream, err := upgraded(conn, rw, nodeapi.ChannelProtocol)
+
+	book.doneUpgrading(conn)
+
 	if err != nil {
 		_ = conn.Close()
 

@@ -1194,10 +1194,10 @@ func (st *Stream) accepted(r *Refusal) error {
 	}
 
 	st.answered = true
-	st.mu.Unlock()
 
-	// NEVER BLOCKING: the session's end may have answered the open first, and the
-	// reader must not wait on a channel nobody drains.
+	// DECIDED AND PUBLISHED UNDER THE STREAM'S LOCK, as a teardown's answer is: whichever
+	// takes the lock first is the open's answer, and the other finds the slot taken. NEVER
+	// BLOCKING, since the reader must not wait on a channel nobody drains.
 	var answer error
 	if r != nil {
 		answer = r
@@ -1207,6 +1207,7 @@ func (st *Stream) accepted(r *Refusal) error {
 	case st.answer <- answer:
 	default:
 	}
+	st.mu.Unlock()
 
 	return nil
 }
@@ -1285,6 +1286,13 @@ func (st *Stream) end(err error) {
 	cancel := st.cancelHandler
 	established := st.established
 	st.cond.Broadcast()
+
+	// AN OPEN STILL WAITING hears the session's end, published under the lock an answer
+	// the reader read is published under.
+	select {
+	case st.answer <- err:
+	default:
+	}
 	st.mu.Unlock()
 
 	// A PEER THAT CLOSED NORMALLY still has its last bytes delivered on an established
@@ -1293,12 +1301,6 @@ func (st *Stream) end(err error) {
 	// close before the stream was established, stops the handler at once.
 	if cancel != nil && (!errors.Is(err, io.EOF) || !established) {
 		cancel()
-	}
-
-	// AN OPEN STILL WAITING hears the session's end.
-	select {
-	case st.answer <- err:
-	default:
 	}
 }
 
