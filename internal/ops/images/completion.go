@@ -418,15 +418,22 @@ func completionGap(record ceph.GenerationComponents, found bool, accepted []conf
 		return nil, nil
 	}
 
+	return componentsGap(record.LeftOut, record.Installed, accepted)
+}
+
+// componentsGap is completionGap over the two lists themselves, which a Firecracker
+// generation's record and a Docker node's image record both hold.
+func componentsGap(leftOut []string, installed map[string]string, accepted []config.ImageComponent,
+) ([]string, []string) {
 	var missing, unaccepted []string
 
-	for _, name := range record.LeftOut {
-		_, installed := record.Installed[name]
+	for _, name := range leftOut {
+		_, isInstalled := installed[name]
 		isAccepted := slices.Contains(accepted, config.ImageComponent(name))
 		switch {
-		case isAccepted && !installed:
+		case isAccepted && !isInstalled:
 			missing = append(missing, name)
-		case !isAccepted && installed:
+		case !isAccepted && isInstalled:
 			unaccepted = append(unaccepted, name)
 		}
 	}
@@ -513,25 +520,9 @@ fi
 // NOTHING THE GUEST WROTE IS QUOTED. A component is named only once it matches one
 // this pull asked for, and a version only once it matches the store's pattern.
 func checkCompletionReport(body, secret string, plan completionPlan) (map[string]string, error) {
-	lines := strings.Split(strings.TrimSpace(body), "\n")
-	if len(lines) > maxReportLines+4 {
-		return nil, fmt.Errorf("billet images pull: the completion reported %d lines, past the "+
-			"%d it may", len(lines), maxReportLines+4)
-	}
-
-	fields := map[string][]string{}
-	for _, line := range lines {
-		if len(line) > maxReportLineBytes {
-			return nil, fmt.Errorf("billet images pull: the completion reported a line of %d bytes, "+
-				"past the %d one may be", len(line), maxReportLineBytes)
-		}
-
-		key, value, ok := strings.Cut(strings.TrimSpace(line), "=")
-		if !ok {
-			return nil, errors.New("billet images pull: the completion reported a line that is " +
-				"not key=value")
-		}
-		fields[key] = append(fields[key], value)
+	fields, err := completionReportFields(body, maxReportLines+4)
+	if err != nil {
+		return nil, err
 	}
 
 	one := func(key string) (string, bool) {
@@ -555,6 +546,46 @@ func checkCompletionReport(body, secret string, plan completionPlan) (map[string
 		}
 	}
 
+	return checkCompleterLines(fields, plan,
+		[]string{"jit", "prepared", "unmounted", "fsck", "installed", "failed"})
+}
+
+// completionReportFields splits a completion's report into its key=value lines,
+// refusing more than maxLines of them or a line past maxReportLineBytes.
+func completionReportFields(body string, maxLines int) (map[string][]string, error) {
+	lines := strings.Split(strings.TrimSpace(body), "\n")
+	if len(lines) > maxLines {
+		return nil, fmt.Errorf("billet images pull: the completion reported %d lines, past the "+
+			"%d it may", len(lines), maxLines)
+	}
+
+	fields := map[string][]string{}
+	for _, line := range lines {
+		if len(line) > maxReportLineBytes {
+			return nil, fmt.Errorf("billet images pull: the completion reported a line of %d bytes, "+
+				"past the %d one may be", len(line), maxReportLineBytes)
+		}
+
+		key, value, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if !ok {
+			return nil, errors.New("billet images pull: the completion reported a line that is " +
+				"not key=value")
+		}
+		fields[key] = append(fields[key], value)
+	}
+
+	return fields, nil
+}
+
+// checkCompleterLines judges the completer's own half of a report, its installed= and
+// failed= lines, for every place a completer runs: the microVM, whose report adds its
+// steps, and a Docker node's container, whose report is the completer's alone. known
+// is every key the report may carry.
+//
+// NOTHING THE COMPLETER WROTE IS QUOTED. A component is named only once it matches one
+// this pull asked for, and a version only once it matches the store's pattern.
+func checkCompleterLines(fields map[string][]string, plan completionPlan, known []string,
+) (map[string]string, error) {
 	asked := plan.names()
 	installed := map[string]string{}
 	for _, value := range fields["installed"] {
@@ -590,7 +621,7 @@ func checkCompletionReport(body, secret string, plan completionPlan) (map[string
 	}
 
 	for key := range fields {
-		if !slices.Contains([]string{"jit", "prepared", "unmounted", "fsck", "installed", "failed"}, key) {
+		if !slices.Contains(known, key) {
 			return nil, errors.New("billet images pull: the completion reported a field the contract " +
 				"does not name")
 		}

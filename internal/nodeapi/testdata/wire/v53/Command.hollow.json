@@ -123,10 +123,6 @@
       "memory": "",
       "system_snap": "",
       "volume_snap": ""
-    },
-    "network": {
-      "allow": [],
-      "preview_ports": []
     }
   }
 }

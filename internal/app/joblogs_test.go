@@ -331,7 +331,8 @@ func TestAReadOfAJobTheLedgerHoldsNoneOfIsRefused(t *testing.T) {
 	go func() {
 		defer close(done)
 
-		serveOperator(ctx, cfg, &operatorServer{jobs: a, plane: plane, log: slog.New(slog.DiscardHandler)})
+		serveOperator(ctx, cfg, &operatorServer{jobs: a, plane: plane, log: slog.New(slog.DiscardHandler),
+			book: newAttachSessions(a, slog.New(slog.DiscardHandler))})
 	}()
 	defer func() {
 		cancel()
@@ -438,7 +439,8 @@ func TestAReadTheLedgerCouldNotAnswerIsNotAbsent(t *testing.T) {
 	go func() {
 		defer close(done)
 
-		serveOperator(ctx, cfg, &operatorServer{jobs: unanswering{}, plane: plane, log: slog.New(slog.DiscardHandler)})
+		serveOperator(ctx, cfg, &operatorServer{jobs: unanswering{}, plane: plane, log: slog.New(slog.DiscardHandler),
+			book: newAttachSessions(unanswering{}, slog.New(slog.DiscardHandler))})
 	}()
 	defer func() {
 		cancel()

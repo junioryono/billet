@@ -180,6 +180,10 @@ func TestBarrierVersionsAgree(t *testing.T) {
 		t.Errorf("nodeapi.VersionTartVerified = %d, alloc.TartVerifiedWireVersion = %d",
 			VersionTartVerified, alloc.TartVerifiedWireVersion)
 	}
+	if VersionDockerVerified != alloc.DockerVerifiedWireVersion {
+		t.Errorf("nodeapi.VersionDockerVerified = %d, alloc.DockerVerifiedWireVersion = %d",
+			VersionDockerVerified, alloc.DockerVerifiedWireVersion)
+	}
 	if VersionWorkspaces != alloc.WorkspacesWireVersion {
 		t.Errorf("nodeapi.VersionWorkspaces = %d, alloc.WorkspacesWireVersion = %d: a host between the two "+
 			"would be placed a workspace it is never sent", VersionWorkspaces, alloc.WorkspacesWireVersion)

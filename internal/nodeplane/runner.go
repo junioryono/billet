@@ -108,6 +108,15 @@ func (r *Runner) Launch(ctx context.Context, lease *alloc.Lease, job dispatch.Jo
 			ErrNoNode, tier.Label, n.name, wire, nodeapi.VersionTartVerified)
 	}
 
+	// NOR A DOCKER IMAGE NAMING `@verified`, which an older node hands to `docker run`
+	// as a reference, which docker refuses (ADR-037).
+	dockerVerified := dockerTierNamesVerified(tier, selectedProvider)
+	if dockerVerified && wire < nodeapi.VersionDockerVerified {
+		return fmt.Errorf("%w: tier %s runs a verified Docker image, which node %s cannot read: it "+
+			"speaks wire %d and that needs %d, so upgrade the node",
+			ErrNoNode, tier.Label, n.name, wire, nodeapi.VersionDockerVerified)
+	}
+
 	if tier.NeedsCacheAwareNode() && wire < nodeapi.VersionCacheAuthority {
 		return fmt.Errorf("%w: tier %s configures its caches, which node %s cannot honour: it "+
 			"speaks wire %d and a cache block needs %d, so upgrade the node",
@@ -127,6 +136,11 @@ func (r *Runner) Launch(ctx context.Context, lease *alloc.Lease, job dispatch.Jo
 	}
 
 	spec := nodeapi.TierSpecOf(tier, selectedProvider)
+	// WHERE A TRIGGERING USER REACHES THE VM, for the job's log: only on a tier that lets
+	// them and only to a node that speaks it. An older one prints the operator's way in.
+	if r.plane.sshAttach != nil && tier.SSHAttachable() && wire >= nodeapi.VersionSSHAttach {
+		spec.SSH = new(*r.plane.sshAttach)
+	}
 	guestCaches := selectedProvider == config.ProviderEC2 && spec.Cache != nil &&
 		(spec.Intercept || spec.Cache.NeedsGuestCacheServices())
 	if guestCaches && wire < nodeapi.VersionEC2GuestCaches {
@@ -180,6 +194,10 @@ func (r *Runner) Launch(ctx context.Context, lease *alloc.Lease, job dispatch.Jo
 
 	if tartVerified {
 		pend.minWire = max(pend.minWire, nodeapi.VersionTartVerified)
+	}
+
+	if dockerVerified {
+		pend.minWire = max(pend.minWire, nodeapi.VersionDockerVerified)
 	}
 
 	res, err := r.plane.dispatch(ctx, n, pend)
@@ -1026,8 +1044,14 @@ func WireCacheAuthority(a dispatch.CacheAuthority) *nodeapi.CacheAuthority {
 		LeaseID: a.LeaseID, JobID: a.JobID, RunID: a.RunID, Owner: a.Owner,
 		Repository: a.Repository, Event: a.Event, Ref: a.Ref, BaseRef: a.BaseRef,
 		DefaultRef: a.DefaultRef, Proven: a.Proven, WriteOwnRef: a.WriteOwnRef,
-		PublishDefault: a.PublishDefault,
+		PublishDefault: a.PublishDefault, Provisional: a.Provisional,
 	}
+}
+
+// dockerTierNamesVerified reports whether a launch on this backend runs a Docker image
+// named `@verified`. On any other backend the same spelling means something else.
+func dockerTierNamesVerified(tier config.Tier, selected config.ProviderKind) bool {
+	return selected == config.ProviderDocker && tier.NamesDockerVerified()
 }
 
 // tartTierNamesVerified reports whether a launch on this backend boots a Tart image

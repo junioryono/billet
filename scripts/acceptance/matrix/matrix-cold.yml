@@ -29,7 +29,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - id: disk
-        uses: junioryono/billet/actions/stickydisk@main
+        uses: billet-dev/billet/actions/stickydisk@main
         with:
           key: ${{ github.repository }}-matrix-sticky-${{ inputs.runs_on }}-${{ inputs.tag }}
           path: /mnt/matrix
@@ -47,7 +47,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - id: builder
-        uses: junioryono/billet/actions/setup-docker-builder@main
+        uses: billet-dev/billet/actions/setup-docker-builder@main
         with:
           cache-key: matrix-${{ inputs.runs_on }}-${{ inputs.tag }}
           cache-size-gb: "10"

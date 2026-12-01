@@ -34,9 +34,19 @@ Every workflow of your private repositories, pull requests included, on a machin
 
 5. `billet status` lists the tiers; point `runs-on` at one.
 
+## The hosted runner's toolset
+
+To run workflows written for GitHub's `ubuntu-24.04` unchanged, give the tiers billet's toolset image ([Two images](../getting-started/first-config.md#two-images), [ADR-037](../reference/decisions/adr-037-docker-tier-runs-the-guest-image.md)): add `--image ubuntu-2404-x64@verified` (or `-arm64`) to step 2, and after step 4, once the node has registered, make it:
+
+```bash
+sudo billet images pull --config /etc/billet/billet.yaml
+```
+
+`billet local up` enables `billet-images-refresh.timer`, which takes up each week's image and keeps two. Measured on 2026-11-30 ([the record](../reference/records/docker-toolset-image.md)): a pull downloads about 15 GiB, stages an 80 GiB sparse file, and used about 146 GB at its peak; docker then holds each image in about 70 GB of containerd's store. Leave room for the two images a refresh keeps and a pull beside them. `images.accept` in the config installs the components the image leaves out, in a container, before the image is recorded ([Guest images](../operating/guest-images.md#on-a-docker-node)).
+
 ## What to know about this shape
 
 - **`billet-node` is root on that host.** It joins the `docker` group, and anything that can reach a rootful Docker socket can start a privileged container. Prefer rootless Docker where the workload allows it.
 - **The machine is the deployment.** Power, network, controller, compute and state fail together. Back it up ([Backup, restore and recover](../operating/backup-restore-recover.md)) and enable the daily timer: `systemctl enable --now billet-backup.timer`.
 - **`billet local down` is a drain that then stops**: it seals admission, waits for running work with no default time limit, stops the node, stops the server, disables both. `billet local uninstall` is that plus forgetting the services, leaving the data.
-- **It is not repeatable by hand.** The same deployment converged by Ansible, so the next machine and the next upgrade are one command, is the collection's [single-host-docker example](https://github.com/junioryono/billet/tree/main/ansible_collections/junioryono/billet/examples/single-host-docker).
+- **It is not repeatable by hand.** The same deployment converged by Ansible, so the next machine and the next upgrade are one command, is the collection's [single-host-docker example](https://github.com/billet-dev/billet/tree/main/ansible_collections/junioryono/billet/examples/single-host-docker).

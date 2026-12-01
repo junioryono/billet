@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/junioryono/billet/internal/alloc"
@@ -62,8 +64,14 @@ func (s *operatorServer) attach(ctx context.Context, cfg *config.Config, w http.
 		return
 	}
 
+	// COUNTED BEFORE THE GUEST IS REACHED, so a hold cannot end between the guest opening
+	// and the count, which would destroy the VM under a terminal just opened; one that is
+	// not reached is counted out again, ending nothing.
+	s.book.Began(leaseID)
+
 	guest, err := s.plane.OpenGuestStream(openCtx, lease.Node, leaseID)
 	if err != nil {
+		s.book.Ended(ctx, leaseID, false)
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 
 		return
@@ -72,6 +80,7 @@ func (s *operatorServer) attach(ctx context.Context, cfg *config.Config, w http.
 	operator, err := nodeplane.UpgradeStream(w, operatorAttachProtocol)
 	if err != nil {
 		_ = guest.Close()
+		s.book.Ended(ctx, leaseID, false)
 		s.log.Warn("could not take a terminal's connection on the operator socket", "error", err)
 
 		return
@@ -79,7 +88,6 @@ func (s *operatorServer) attach(ctx context.Context, cfg *config.Config, w http.
 
 	s.log.Info("an operator attached to a job's VM", "lease", leaseID, "node", lease.Node, "tier", lease.Tier)
 
-	s.sessionBegan(leaseID)
 	defer s.sessionEnded(ctx, leaseID)
 
 	relay.Bridge(ctx, operator, guest)
@@ -100,44 +108,17 @@ func mayHoldVM(phase alloc.Phase) bool {
 	}
 }
 
-func (s *operatorServer) sessionBegan(leaseID string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *operatorServer) sessionBegan(leaseID string) { s.book.Began(leaseID) }
 
-	if s.sessions == nil {
-		s.sessions = map[string]int{}
-	}
-
-	s.sessions[leaseID]++
+func (s *operatorServer) sessionEnded(ctx context.Context, leaseID string) {
+	s.log.Info("an operator's session in a job's VM ended", "lease", leaseID)
+	s.book.Ended(ctx, leaseID, false)
 }
 
 // shellExited notes that a session's shell ended, which its command says, since neither this process
-// nor the node reads the frames that carry it. THE WORD USUALLY ARRIVES AFTER THE SESSION HAS GONE: the
-// guest closes behind its exit frame, and that close beats the command's new connection here. So with no
-// session left this ends the hold itself, since this was the last and its shell exited.
+// nor the node reads the frames that carry it.
 func (s *operatorServer) shellExited(w http.ResponseWriter, r *http.Request) {
-	leaseID := r.URL.Query().Get("lease")
-
-	// UNDER THE LOCK A SESSION IS COUNTED UNDER, across the write: a session opening between the look
-	// and the end would otherwise have its VM destroyed under it.
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if s.sessions[leaseID] > 0 {
-		if s.exited == nil {
-			s.exited = map[string]bool{}
-		}
-
-		s.exited[leaseID] = true
-		w.WriteHeader(http.StatusNoContent)
-
-		return
-	}
-
-	ctx, cancel := context.WithTimeout(r.Context(), operatorHoldEndWait)
-	defer cancel()
-
-	if _, err := s.jobs.EndLeaseHold(ctx, leaseID, alloc.HoldEndedBySession); err != nil {
+	if err := s.book.ShellExited(r.Context(), r.URL.Query().Get("lease")); err != nil {
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 
 		return
@@ -146,25 +127,86 @@ func (s *operatorServer) shellExited(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// sessionEnded counts a session out. THE LAST ONE CLOSING ENDS A HOLD ONLY IF A SHELL EXITED: whoever
-// was looking has finished, so the capacity need not wait out the bound. A connection that merely
-// went says nothing of that, whether it was an operator's dropped link, a node restarting or this
-// process stopping, and the VM they were looking at must not go with it; the bound still ends it.
-func (s *operatorServer) sessionEnded(ctx context.Context, leaseID string) {
-	s.log.Info("an operator's session in a job's VM ended", "lease", leaseID)
+// holdEnder is what the session book ends a hold through.
+type holdEnder interface {
+	EndLeaseHold(ctx context.Context, leaseID, by string) (bool, error)
+}
 
+// attachSessions is the terminals open to each lease's VM, an operator's through the
+// operator socket and a triggering user's through the SSH gateway alike, and whether one's
+// shell has exited: which is what may end a hold on a failed job's VM. ONE BOOK FOR BOTH,
+// under one mutex, or the last of one kind closing would end a hold while a terminal of
+// the other kind was still open in it.
+type attachSessions struct {
+	jobs holdEnder
+	log  *slog.Logger
+
+	// mu guards sessions, the terminals open to each lease.
+	mu       sync.Mutex
+	sessions map[string]int
+	// exited are the leases one of whose sessions' shells has ended.
+	exited map[string]bool
+}
+
+func newAttachSessions(jobs holdEnder, log *slog.Logger) *attachSessions {
+	return &attachSessions{jobs: jobs, log: log, sessions: map[string]int{}, exited: map[string]bool{}}
+}
+
+// Began counts a terminal in.
+func (b *attachSessions) Began(leaseID string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	b.sessions[leaseID]++
+}
+
+// ShellExited notes that a session's shell ended. THE OPERATOR COMMAND'S WORD USUALLY
+// ARRIVES AFTER THE SESSION HAS GONE: the guest closes behind its exit frame, and that close
+// beats the command's new connection here. So with no session left this ends the hold
+// itself, since this was the last and its shell exited.
+func (b *attachSessions) ShellExited(ctx context.Context, leaseID string) error {
 	// UNDER THE LOCK A SESSION IS COUNTED UNDER, across the write: a session opening between the look
 	// and the end would otherwise have its VM destroyed under it.
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	b.mu.Lock()
+	defer b.mu.Unlock()
 
-	s.sessions[leaseID]--
-	last := s.sessions[leaseID] <= 0
-	exited := s.exited[leaseID]
+	if b.sessions[leaseID] > 0 {
+		b.exited[leaseID] = true
+
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, operatorHoldEndWait)
+	defer cancel()
+
+	_, err := b.jobs.EndLeaseHold(ctx, leaseID, alloc.HoldEndedBySession)
+
+	return err
+}
+
+// Ended counts a terminal out, noting first whether its shell exited, which the SSH gateway
+// knows itself since it reads the frames. THE LAST ONE CLOSING ENDS A HOLD ONLY IF A SHELL
+// EXITED: whoever was looking has finished, so the capacity need not wait out the bound. A
+// connection that merely went says nothing of that, whether it was a dropped link, a node
+// restarting or this process stopping, and the VM they were looking at must not go with it;
+// the bound still ends it.
+func (b *attachSessions) Ended(ctx context.Context, leaseID string, shellExited bool) {
+	// UNDER THE LOCK A SESSION IS COUNTED UNDER, across the write: a session opening between the look
+	// and the end would otherwise have its VM destroyed under it.
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if shellExited {
+		b.exited[leaseID] = true
+	}
+
+	b.sessions[leaseID]--
+	last := b.sessions[leaseID] <= 0
+	exited := b.exited[leaseID]
 
 	if last {
-		delete(s.sessions, leaseID)
-		delete(s.exited, leaseID)
+		delete(b.sessions, leaseID)
+		delete(b.exited, leaseID)
 	}
 
 	if !last || !exited || ctx.Err() != nil {
@@ -174,8 +216,8 @@ func (s *operatorServer) sessionEnded(ctx context.Context, leaseID string) {
 	endCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), operatorHoldEndWait)
 	defer cancel()
 
-	if _, err := s.jobs.EndLeaseHold(endCtx, leaseID, alloc.HoldEndedBySession); err != nil {
-		s.log.Warn("could not end a held job's hold after its session closed; its bound still ends it",
+	if _, err := b.jobs.EndLeaseHold(endCtx, leaseID, alloc.HoldEndedBySession); err != nil {
+		b.log.Warn("could not end a held job's hold after its session closed; its bound still ends it",
 			"lease", leaseID, "error", err)
 	}
 }

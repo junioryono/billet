@@ -17,7 +17,7 @@ const WorkspacesWireVersion = 52
 // carries its network (nodeapi.VersionWorkspaceNetwork, mirrored for the same reason
 // and held equal by the same test): an older node would start it without its list. A
 // golden build carries none and is placed from WorkspacesWireVersion.
-const WorkspaceNetworkWireVersion = 53
+const WorkspaceNetworkWireVersion = 56
 
 // workspaceCaps is what a host's registration said it can do with workspaces.
 type workspaceCaps struct {

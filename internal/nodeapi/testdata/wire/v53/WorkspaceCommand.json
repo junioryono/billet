@@ -42,18 +42,5 @@
   ],
   "builders": [
     "WorkspaceCommand.builders[0]"
-  ],
-  "network": {
-    "allow": [
-      "WorkspaceCommand.network.allow[0]"
-    ],
-    "preview_ports": [
-      43312
-    ]
-  },
-  "deliveries": [
-    {
-      "kind": "WorkspaceCommand.deliveries[0].kind"
-    }
   ]
 }

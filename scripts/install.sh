@@ -2,7 +2,7 @@
 #
 # Install billet.
 #
-#   curl -fsSL https://raw.githubusercontent.com/junioryono/billet/main/scripts/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/billet-dev/billet/main/scripts/install.sh | sh
 #
 # Resolves the signed `stable` channel to one release, downloads it for this
 # platform, VERIFIES ITS CHECKSUM, and installs the binary to /usr/local/bin. Set
@@ -18,7 +18,7 @@ set -eu
 LC_ALL=C
 export LC_ALL
 
-REPO="junioryono/billet"
+REPO="billet-dev/billet"
 BIN="billet"
 INSTALL_DIR="${BILLET_INSTALL_DIR:-/usr/local/bin}"
 VERSION="${BILLET_VERSION:-latest}"
@@ -355,7 +355,7 @@ NAME is this Mac's node name (letters, digits, dot, dash, underscore). The
 /usr/local directories the launch agents use, the Setup Assistant choices a
 node needs (automatic login, FileVault off) and the softnet grant untrusted
 work needs are all in the Mac guide:
-  https://github.com/junioryono/billet/blob/main/docs/deploying/mac-tart.md
+  https://github.com/billet-dev/billet/blob/main/docs/deploying/mac-tart.md
 
 To add this Mac to a deployment whose control plane runs elsewhere, run
 instead the one billet join command that billet ca token prints there: it
@@ -376,7 +376,7 @@ containers that share this machine's kernel; billet checks with GitHub
 before every job that no public repository can reach them.
 
 The whole path, including the GitHub side:
-  https://github.com/junioryono/billet/blob/main/docs/getting-started/index.md
+  https://github.com/billet-dev/billet/blob/main/docs/getting-started/index.md
 
 For a machine that should run jobs across reboots, install the package"
         echo "instead — it ships systemd units and a config skeleton:"

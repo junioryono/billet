@@ -552,3 +552,40 @@ func TestAFirecrackerNodeAssemblesItsNetworkPolicy(t *testing.T) {
 		t.Fatalf("another backend got %d egress options", len(other))
 	}
 }
+
+// THE STORAGE PROOF KNOWS THE NODE'S GUEST NETWORKS FROM ITS BRIDGES: both of them, the
+// untrusted one when it is set, and none on a node with no Firecracker block; and the
+// egress host the provider is given is told them, which a unit test of guestBridges
+// alone would not show.
+func TestTheEgressHostIsToldTheNodesGuestBridges(t *testing.T) {
+	t.Parallel()
+
+	for _, c := range []struct {
+		fc   *config.FirecrackerConfig
+		want []string
+	}{
+		{nil, nil},
+		{&config.FirecrackerConfig{Bridge: "billet0"}, []string{"billet0"}},
+		{&config.FirecrackerConfig{Bridge: "billet0", UntrustedBridge: "billet1"}, []string{"billet0", "billet1"}},
+	} {
+		cfg := &config.Config{Node: &config.NodeConfig{Firecracker: c.fc}}
+
+		if got := guestBridges(cfg); !slices.Equal(got, c.want) {
+			t.Errorf("guestBridges(%+v) = %q, want %q", c.fc, got, c.want)
+		}
+	}
+
+	src, err := os.ReadFile("nodemonitoring.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	body := string(src)
+	start := strings.Index(body, "func FirecrackerOptions(")
+	end := strings.Index(body[max(start, 0):], "\n}\n")
+
+	if start < 0 || end < 0 || !strings.Contains(body[start:start+end],
+		"egress.NewHost(filepath.Join(cfg.Node.StateDir, egressStateDir), slog.Default(),\n\t\t\tegress.WithGuestBridges(guestBridges(cfg)...))") {
+		t.Fatal("FirecrackerOptions does not give its egress host the node's guest bridges")
+	}
+}

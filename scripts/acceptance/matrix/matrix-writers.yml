@@ -62,7 +62,7 @@ jobs:
     runs-on: ${{ inputs.runs_on }}
     timeout-minutes: 20
     steps:
-      - uses: junioryono/billet/actions/stickydisk@main
+      - uses: billet-dev/billet/actions/stickydisk@main
         with:
           key: ${{ github.repository }}-matrix-writers-cas-${{ inputs.runs_on }}-${{ inputs.tag }}
           path: /mnt/matrix
@@ -75,7 +75,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - id: disk
-        uses: junioryono/billet/actions/stickydisk@main
+        uses: billet-dev/billet/actions/stickydisk@main
         with:
           key: ${{ github.repository }}-matrix-writers-cas-${{ inputs.runs_on }}-${{ inputs.tag }}
           path: /mnt/matrix
@@ -122,7 +122,7 @@ jobs:
     timeout-minutes: 55
     steps:
       - id: disk
-        uses: junioryono/billet/actions/stickydisk@main
+        uses: billet-dev/billet/actions/stickydisk@main
         with:
           key: ${{ github.repository }}-matrix-writers-cas-${{ inputs.runs_on }}-${{ inputs.tag }}
           path: /mnt/matrix
@@ -193,7 +193,7 @@ jobs:
           grep -qF 'billet discarded this sticky-disk update (superseded:' writer-cas-b.log
           echo "MATRIX writer a published; writer b: billet discarded this sticky-disk update (superseded:"
       - id: disk
-        uses: junioryono/billet/actions/stickydisk@main
+        uses: billet-dev/billet/actions/stickydisk@main
         with:
           key: ${{ github.repository }}-matrix-writers-cas-${{ inputs.runs_on }}-${{ inputs.tag }}
           path: /mnt/matrix
@@ -215,7 +215,7 @@ jobs:
     runs-on: ${{ inputs.runs_on }}
     timeout-minutes: 20
     steps:
-      - uses: junioryono/billet/actions/stickydisk@main
+      - uses: billet-dev/billet/actions/stickydisk@main
         with:
           key: ${{ github.repository }}-matrix-writers-last-write-wins-${{ inputs.runs_on }}-${{ inputs.tag }}
           path: /mnt/matrix
@@ -229,7 +229,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - id: disk
-        uses: junioryono/billet/actions/stickydisk@main
+        uses: billet-dev/billet/actions/stickydisk@main
         with:
           key: ${{ github.repository }}-matrix-writers-last-write-wins-${{ inputs.runs_on }}-${{ inputs.tag }}
           path: /mnt/matrix
@@ -277,7 +277,7 @@ jobs:
     timeout-minutes: 55
     steps:
       - id: disk
-        uses: junioryono/billet/actions/stickydisk@main
+        uses: billet-dev/billet/actions/stickydisk@main
         with:
           key: ${{ github.repository }}-matrix-writers-last-write-wins-${{ inputs.runs_on }}-${{ inputs.tag }}
           path: /mnt/matrix
@@ -349,7 +349,7 @@ jobs:
           grep -qF 'billet published this sticky-disk update as generation' writer-lww-b.log
           echo "MATRIX writer a published; writer b: billet published this sticky-disk update as generation"
       - id: disk
-        uses: junioryono/billet/actions/stickydisk@main
+        uses: billet-dev/billet/actions/stickydisk@main
         with:
           key: ${{ github.repository }}-matrix-writers-last-write-wins-${{ inputs.runs_on }}-${{ inputs.tag }}
           path: /mnt/matrix

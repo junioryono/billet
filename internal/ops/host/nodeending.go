@@ -321,8 +321,8 @@ func endingAcknowledge(ctx context.Context, env cli.Env, args []string) error {
 	// acknowledgement is of a stop, and a running node has not stopped.
 	release, err := endingClaim(cfg)
 	if err != nil {
-		return refuse("the node's deployment lock could not be taken, so a node process " +
-			"may hold this host's identity: " + err.Error())
+		return refuse("the node's locks, on its state directory and on its deployment, could not be taken, so a " +
+			"node process may hold this host's identity: " + err.Error())
 	}
 
 	//nolint:errcheck // the answer is JSON alone and has no place for a warning, and the process's exit releases the flock whatever this returns.

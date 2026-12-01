@@ -3,11 +3,13 @@ package images
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"time"
 
 	"github.com/junioryono/billet/internal/app"
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/containerimage"
 	"github.com/junioryono/billet/internal/store/ceph"
 	"github.com/junioryono/billet/internal/unitpath"
 )
@@ -28,6 +30,35 @@ const unitPathLockWait = 5 * time.Second
 func RefreshPaths(env cli.Env, cfg *config.Config, cfgPath string) []unitpath.Need {
 	needs := make([]unitpath.Need, 0, 7)
 	needs = append(needs, unitpath.Need{Path: cfgPath, Access: unitpath.Read, Why: "the configuration the refresh reads"})
+
+	// A DOCKER NODE'S PULL (ADR-037) stages and mounts the image in its private
+	// /var/tmp, and records what it made beside the lock it takes in the state
+	// directory, which the node's unit makes. Docker's socket is connected to, which a
+	// read-only /run allows.
+	if cfg.Node != nil && cfg.Node.Provider == config.ProviderDocker && len(DockerTierImages(cfg)) > 0 {
+		return append(needs,
+			unitpath.Need{Path: DefaultStagingDir, Access: unitpath.Private,
+				Why: "where a pull stages, decompresses and mounts the image it makes a container of"},
+			unitpath.Need{Path: cfg.Node.StateDir, Access: unitpath.Write,
+				Why: "where a pull records the containers it made, beside the lock it takes"},
+			unitpath.Need{Path: filepath.Join(cfg.Node.StateDir, containerimage.LockName), Access: unitpath.Lock,
+				Why: "the lock around every change to the containers this node made",
+				Take: func(ctx context.Context) (func() error, error) {
+					ctx, cancel := context.WithTimeout(ctx, unitPathLockWait)
+					defer cancel()
+
+					release, err := containerimage.Lock(ctx, cfg.Node.StateDir)
+					if errors.Is(err, context.DeadlineExceeded) {
+						return unitpath.NothingHeld, nil
+					}
+
+					if err != nil {
+						return nil, err
+					}
+
+					return nil, release()
+				}})
+	}
 
 	if cfg.Node == nil || cfg.Node.Provider != config.ProviderFirecracker || cfg.Node.Firecracker == nil {
 		return needs

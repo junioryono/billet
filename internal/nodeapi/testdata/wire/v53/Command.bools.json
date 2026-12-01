@@ -187,19 +187,6 @@
       ],
       "builders": [
         "Command.workspace.builders[0]"
-      ],
-      "network": {
-        "allow": [
-          "Command.workspace.network.allow[0]"
-        ],
-        "preview_ports": [
-          8746
-        ]
-      },
-      "deliveries": [
-        {
-          "kind": "Command.workspace.deliveries[0].kind"
-        }
       ]
     }
   },
@@ -391,19 +378,6 @@
       ],
       "builders": [
         "Command.workspace.builders[0]"
-      ],
-      "network": {
-        "allow": [
-          "Command.workspace.network.allow[0]"
-        ],
-        "preview_ports": [
-          8746
-        ]
-      },
-      "deliveries": [
-        {
-          "kind": "Command.workspace.deliveries[0].kind"
-        }
       ]
     }
   },
@@ -595,19 +569,6 @@
       ],
       "builders": [
         "Command.workspace.builders[0]"
-      ],
-      "network": {
-        "allow": [
-          "Command.workspace.network.allow[0]"
-        ],
-        "preview_ports": [
-          8746
-        ]
-      },
-      "deliveries": [
-        {
-          "kind": "Command.workspace.deliveries[0].kind"
-        }
       ]
     }
   },
@@ -799,19 +760,6 @@
       ],
       "builders": [
         "Command.workspace.builders[0]"
-      ],
-      "network": {
-        "allow": [
-          "Command.workspace.network.allow[0]"
-        ],
-        "preview_ports": [
-          8746
-        ]
-      },
-      "deliveries": [
-        {
-          "kind": "Command.workspace.deliveries[0].kind"
-        }
       ]
     }
   },
@@ -1003,19 +951,6 @@
       ],
       "builders": [
         "Command.workspace.builders[0]"
-      ],
-      "network": {
-        "allow": [
-          "Command.workspace.network.allow[0]"
-        ],
-        "preview_ports": [
-          8746
-        ]
-      },
-      "deliveries": [
-        {
-          "kind": "Command.workspace.deliveries[0].kind"
-        }
       ]
     }
   },
@@ -1208,19 +1143,6 @@
       ],
       "builders": [
         "Command.workspace.builders[0]"
-      ],
-      "network": {
-        "allow": [
-          "Command.workspace.network.allow[0]"
-        ],
-        "preview_ports": [
-          8746
-        ]
-      },
-      "deliveries": [
-        {
-          "kind": "Command.workspace.deliveries[0].kind"
-        }
       ]
     }
   },
@@ -1412,19 +1334,6 @@
       ],
       "builders": [
         "Command.workspace.builders[0]"
-      ],
-      "network": {
-        "allow": [
-          "Command.workspace.network.allow[0]"
-        ],
-        "preview_ports": [
-          8746
-        ]
-      },
-      "deliveries": [
-        {
-          "kind": "Command.workspace.deliveries[0].kind"
-        }
       ]
     }
   },
@@ -1616,19 +1525,6 @@
       ],
       "builders": [
         "Command.workspace.builders[0]"
-      ],
-      "network": {
-        "allow": [
-          "Command.workspace.network.allow[0]"
-        ],
-        "preview_ports": [
-          8746
-        ]
-      },
-      "deliveries": [
-        {
-          "kind": "Command.workspace.deliveries[0].kind"
-        }
       ]
     }
   },
@@ -1820,19 +1716,6 @@
       ],
       "builders": [
         "Command.workspace.builders[0]"
-      ],
-      "network": {
-        "allow": [
-          "Command.workspace.network.allow[0]"
-        ],
-        "preview_ports": [
-          8746
-        ]
-      },
-      "deliveries": [
-        {
-          "kind": "Command.workspace.deliveries[0].kind"
-        }
       ]
     }
   },
@@ -2024,19 +1907,6 @@
       ],
       "builders": [
         "Command.workspace.builders[0]"
-      ],
-      "network": {
-        "allow": [
-          "Command.workspace.network.allow[0]"
-        ],
-        "preview_ports": [
-          8746
-        ]
-      },
-      "deliveries": [
-        {
-          "kind": "Command.workspace.deliveries[0].kind"
-        }
       ]
     }
   },
@@ -2228,19 +2098,6 @@
       ],
       "builders": [
         "Command.workspace.builders[0]"
-      ],
-      "network": {
-        "allow": [
-          "Command.workspace.network.allow[0]"
-        ],
-        "preview_ports": [
-          8746
-        ]
-      },
-      "deliveries": [
-        {
-          "kind": "Command.workspace.deliveries[0].kind"
-        }
       ]
     }
   },
@@ -2433,19 +2290,6 @@
       ],
       "builders": [
         "Command.workspace.builders[0]"
-      ],
-      "network": {
-        "allow": [
-          "Command.workspace.network.allow[0]"
-        ],
-        "preview_ports": [
-          8746
-        ]
-      },
-      "deliveries": [
-        {
-          "kind": "Command.workspace.deliveries[0].kind"
-        }
       ]
     }
   },
@@ -2638,19 +2482,6 @@
       ],
       "builders": [
         "Command.workspace.builders[0]"
-      ],
-      "network": {
-        "allow": [
-          "Command.workspace.network.allow[0]"
-        ],
-        "preview_ports": [
-          8746
-        ]
-      },
-      "deliveries": [
-        {
-          "kind": "Command.workspace.deliveries[0].kind"
-        }
       ]
     }
   },
@@ -2843,19 +2674,6 @@
       ],
       "builders": [
         "Command.workspace.builders[0]"
-      ],
-      "network": {
-        "allow": [
-          "Command.workspace.network.allow[0]"
-        ],
-        "preview_ports": [
-          8746
-        ]
-      },
-      "deliveries": [
-        {
-          "kind": "Command.workspace.deliveries[0].kind"
-        }
       ]
     }
   },
@@ -3047,19 +2865,6 @@
       ],
       "builders": [
         "Command.workspace.builders[0]"
-      ],
-      "network": {
-        "allow": [
-          "Command.workspace.network.allow[0]"
-        ],
-        "preview_ports": [
-          8746
-        ]
-      },
-      "deliveries": [
-        {
-          "kind": "Command.workspace.deliveries[0].kind"
-        }
       ]
     }
   },
@@ -3252,19 +3057,6 @@
       ],
       "builders": [
         "Command.workspace.builders[0]"
-      ],
-      "network": {
-        "allow": [
-          "Command.workspace.network.allow[0]"
-        ],
-        "preview_ports": [
-          8746
-        ]
-      },
-      "deliveries": [
-        {
-          "kind": "Command.workspace.deliveries[0].kind"
-        }
       ]
     }
   }

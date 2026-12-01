@@ -2,7 +2,7 @@ name: Known-answer measurement jobs
 
 # CALLED FROM THE REPOSITORY WHOSE RUNNERS ARE UNDER TEST, never run here. A
 # reusable workflow has to live under .github/workflows to be callable as
-# junioryono/billet/.github/workflows/known-answer.yml@<ref>, which is why this
+# billet-dev/billet/.github/workflows/known-answer.yml@<ref>, which is why this
 # is not under actions/ (those are composite actions, one step each, and cannot
 # fan out into jobs on a tier). Every job fetches scripts/known-answer-job.sh
 # from the billet revision the caller named, so the load and the expectation it
@@ -25,7 +25,7 @@ on:
       billet_repository:
         description: Billet repository containing the known-answer script
         required: false
-        default: junioryono/billet
+        default: billet-dev/billet
         type: string
       billet_ref:
         description: Exact Billet tag or commit containing this reusable workflow

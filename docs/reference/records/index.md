@@ -20,6 +20,7 @@ ci-capacity
 job-logs
 job-attach
 sign-in
+ssh-attach
 assignment-protocol
 guest-release-removal
 job-reruns
@@ -43,6 +44,7 @@ cache-breaker
 docker-builder
 credential-homes
 workspaces-app
+docker-toolset-image
 ```
 
 | Record | Covers |
@@ -63,6 +65,7 @@ workspaces-app
 | [Job logs](job-logs.md) | what the runner writes for a job's log and when it goes, whether a line is masked before it is written, and what the index measured |
 | [Signing in](sign-in.md) | what GitHub answers a sign-in App's user token about the repositories a member may see, PKCE, refresh, revocation and re-approval, and what creating and installing a sign-in App takes (2026-11-29); a non-member not yet measured |
 | [Attaching to a job](job-attach.md) | a terminal in a real microVM during a job and after its runner exited (2026-11-05), and a failed job's VM held, attached to, released, kept across a restart and destroyed 15.4 s after its bound, through the whole stack (2026-11-07); and the same through the real `billet server` and real GitHub jobs on SQLite and PostgreSQL, including a drain that waited for a hold and one that cut it, and, on #794's branch, two restarts whose held VMs were destroyed about 24 s after their bounds while GitHub still refused the new session (2026-11-07) |
+| [Attaching over SSH](ssh-attach.md) | what GitHub answered on 2026-11-30 to the reads an SSH attach decides from, through billet's client for an App holding billet's runner permissions: a run attempt's triggering user with `actions: read`, a collaborator's permission with `metadata: read` alone and `none` with a 200 for an outsider, the keys page's shapes; and what the SSH library binds an identity to |
 | [What GitHub.com does with an assignment](assignment-protocol.md) | the protocol facts the steady advertisement rests on, measured 2026-10-21: how long an unrun assignment is kept (cancelled twice after about five minutes, then held at least 80 minutes), what the advertised ceiling counts, that lowering it to zero did not revoke fresh assignments early, how fast capacity is used, what a cancellation looks like, what a new session restores, and how many sessions one installation holds |
 | [Removing the guest releases published before #584](guest-release-removal.md) | the 19 `guest-*` releases removed on 2026-10-22 because they carried components billet may not redistribute and no corresponding source, the release that replaced them, and what that does to a deployment |
 | [CPU placement and idle power](cpu-placement.md) | what pinning microVMs to host cpus (`compact`, `spread`, `packed`) and capping the cpu while idle did to run time and power on the reference node on 2026-10-23, in three drained sessions with the wall meter beside RAPL: compact slower than spread on every load spread could hold, but using less energy on a memory-bound load at half the threads; sharing a CCD's L3 costing little and idle CCDs showing no energy saving; no cpu ceiling showing an idle saving; boost off saving energy under compact and costing it under spread; `node.power` restoring a launch's ceiling in about 20 ms; and billet's energy attribution at a mean 0.89 of the package's energy above idle, the shortfall tracking the host's own CPU |
@@ -85,3 +88,4 @@ workspaces-app
 | [What a Docker build's cache saves](docker-builder.md) | the persistent builder against a registry cache, `type=gha` and none, for four projects and four kinds of change on 2026-11-05; two Dockerfiles on one key; attach time against the state's size; and what the Docker image store saves a job using a 6 GB image (#542) |
 | [Credential homes](credential-homes.md) | what a workspace owner's credential home rests on, on throwaway Ceph 19.2.3 and 20.2.0 clusters on 2026-11-30: what `fs subvolume authorize` writes and that a provisioning identity confined to the volumes module cannot widen it, guest root holding one owner's key refused another's home through the filesystem and through objects, a subvolume quota that raw writes pass and a pool quota that catches them late, the storage mark reaching the guard's filter hooks, and `PATCH /mmds` merging on Firecracker v1.16.1 |
 | [The workspaces App](workspaces-app.md) | what a workspaces App's proof and tokens rest on, against api.github.com on 2026-11-30: that `metadata: read` alone answers the user, repository and collaborator-permission reads, that a stranger on a private repository is answered `permission: none` rather than 404, and that a revoked installation token answers 401 |
+| [A Docker tier on billet's guest image](docker-toolset-image.md) | what a Docker node making its runner container from billet's signed guest image measured on 2026-11-30: the pull's phases, time and peak disk, `docker import` against `docker load`, what the container keeps (capabilities, the runner account, the tool cache), docker's `--change` grammar, `--pull never` of a missing image, and a workflow written for `ubuntu-24.04` passing on GitHub's runner and on the tier |

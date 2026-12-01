@@ -145,9 +145,16 @@ func TestARealSignatureMustMatchTheSourceRepository(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	policy := defaultPolicy(t)
-	if policy.SourceRepositoryURI != "https://github.com/"+DefaultRepo {
-		t.Fatalf("default policy does not bind the source repository: %+v", policy)
+	if p := defaultPolicy(t); p.SourceRepositoryURI != "https://github.com/"+DefaultRepo {
+		t.Fatalf("default policy does not bind the source repository: %+v", p)
+	}
+	// The fixture was signed at the previous home, so it is that signer, alone,
+	// whose repository binding is exercised here.
+	policy := Policy{
+		Required:            true,
+		Identity:            PreviousSigningIdentity,
+		Issuer:              GitHubOIDCIssuer,
+		SourceRepositoryURI: "https://github.com/" + PreviousRepo,
 	}
 	if err := VerifySignature(manifest, bundle, policy); err != nil {
 		t.Fatalf("the genuine repository was refused: %v", err)

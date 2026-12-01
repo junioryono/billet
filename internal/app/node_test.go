@@ -2,6 +2,8 @@ package app
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -38,7 +40,8 @@ func TestANodeBuildsItsProviderOnlyUnderTheLock(t *testing.T) {
 		t.Fatalf("claim the identity first: %v", err)
 	}
 
-	if _, err := OpenNode(t.Context(), openNodeConfig(t, stateDir, lockDir), NodeOptions{}); !errors.Is(err, state.ErrDeploymentLocked) {
+	// ONE STATE DIRECTORY, SO ITS OWN LOCK REFUSES FIRST (#982).
+	if _, err := OpenNode(t.Context(), openNodeConfig(t, stateDir, lockDir), NodeOptions{}); !errors.Is(err, state.ErrNodeStateLocked) {
 		t.Fatalf("OpenNode on a held identity = %v, want the lock's refusal before any provider", err)
 	}
 
@@ -78,8 +81,23 @@ func TestAnOpenNodeHoldsTheLockUntilClosed(t *testing.T) {
 		t.Fatalf("OpenNode over docker: %v", err)
 	}
 
-	if _, _, err := ClaimNodeDeployment(openNodeConfig(t, stateDir, lockDir), nil); !errors.Is(err, state.ErrDeploymentLocked) {
-		t.Fatalf("a second claim beside an open node = %v, want the lock's refusal", err)
+	if _, _, err := ClaimNodeDeployment(openNodeConfig(t, stateDir, lockDir), nil); !errors.Is(err, state.ErrNodeStateLocked) {
+		t.Fatalf("a second claim beside an open node = %v, want the state directory lock's refusal", err)
+	}
+
+	// AND THE DEPLOYMENT LOCK IS HELD TOO, which a copy of the state directory meets.
+	copied := t.TempDir()
+	id, err := os.ReadFile(filepath.Join(stateDir, "deployment-id"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(filepath.Join(copied, "deployment-id"), id, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, err := ClaimNodeDeployment(openNodeConfig(t, copied, lockDir), nil); !errors.Is(err, state.ErrDeploymentLocked) {
+		t.Fatalf("a copy's claim beside an open node = %v, want the deployment lock's refusal", err)
 	}
 
 	if err := n.Close(); err != nil {

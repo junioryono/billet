@@ -35,7 +35,7 @@ Give the fork its own name, and use it in the repository's description, its docu
 
 ## Asking for permission
 
-Open an issue at https://github.com/junioryono/billet/issues titled "Trademark: " followed by what you want to do. Permission is given in writing, case by case, and may be withdrawn if the use stops following the one rule.
+Open an issue at https://github.com/billet-dev/billet/issues titled "Trademark: " followed by what you want to do. Permission is given in writing, case by case, and may be withdrawn if the use stops following the one rule.
 
 ## Changes
 

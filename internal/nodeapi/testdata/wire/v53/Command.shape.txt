@@ -222,12 +222,3 @@ Command.workspace.generations[] string
 Command.workspace.builders tag omitempty
 Command.workspace.builders slice
 Command.workspace.builders[] string
-Command.workspace.network tag omitempty
-Command.workspace.network pointer
-Command.workspace.network.allow slice
-Command.workspace.network.allow[] string
-Command.workspace.network.preview_ports slice
-Command.workspace.network.preview_ports[] uint16
-Command.workspace.deliveries tag omitempty
-Command.workspace.deliveries slice
-Command.workspace.deliveries[].kind string

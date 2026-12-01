@@ -144,19 +144,6 @@
     ],
     "builders": [
       ""
-    ],
-    "network": {
-      "allow": [
-        ""
-      ],
-      "preview_ports": [
-        0
-      ]
-    },
-    "deliveries": [
-      {
-        "kind": ""
-      }
     ]
   }
 }
