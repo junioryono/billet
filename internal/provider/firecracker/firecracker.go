@@ -1825,6 +1825,14 @@ func (p *Provider) startAndRestore(ctx context.Context, j jail, spec provider.Sp
 		return nil, err
 	}
 
+	// A WORKSPACE'S FORK REACHES BEYOND ITS NAMESPACE ONLY NOW, proved and released
+	// (#1070): its rules were put in force held, before the VMM.
+	if recorded.Workspace != nil {
+		if err := p.openWorkspaceNetwork(ctx, j.id); err != nil {
+			return nil, err
+		}
+	}
+
 	return inst, nil
 }
 

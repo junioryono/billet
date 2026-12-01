@@ -33,6 +33,8 @@ type workspaceHost struct {
 	aliases map[string]string
 	// host and inside are what the host's tables and the namespace's hold.
 	host, inside workspacenet.RuleCounts
+	// insideScripts is every namespace ruleset applied, in order.
+	insideScripts []string
 	// shortHost and shortInside name a chain ("family table chain") its rules leave
 	// empty when they are applied, as a flush someone else ran would: listed with
 	// nothing in it, absent from the listing.
@@ -230,6 +232,10 @@ func (w *workspaceHost) observe(t *testing.T) func(bin string, args []string) er
 			if inside {
 				w.inside = applied(t, path, w.shortInside)
 				w.events = append(w.events, "namespace rules")
+
+				if raw, err := os.ReadFile(path); err == nil {
+					w.insideScripts = append(w.insideScripts, string(raw))
+				}
 			} else {
 				short := w.shortHost
 				if w.hostApplied > 0 && w.shortHostLater != "" {
@@ -993,12 +999,57 @@ func TestAWorkspacesForkIsReachedAtItsHoldAloneUntilProved(t *testing.T) {
 	}
 }
 
+// wayOut reports whether a namespace ruleset lets the guest out of its namespace.
+func wayOut(script string) bool {
+	return strings.Contains(script, "forward iifname") && strings.Contains(script, "oifname \""+workspacenet.Uplink+"\" accept")
+}
+
+// A RESTORED FORK REACHES NOTHING BEYOND ITS NAMESPACE UNTIL IT IS RELEASED (#1070): its
+// rules are put in force held before its VMM, and opened only once its release is
+// recorded.
+func TestAForkReachesNothingBeyondItsNamespaceUntilReleased(t *testing.T) {
+	t.Parallel()
+
+	h, host, _ := workspaceHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	var heldAtRelease bool
+
+	h.hold.mu.Lock()
+	h.hold.beforeRelease = func(string) {
+		host.mu.Lock()
+		defer host.mu.Unlock()
+
+		scripts := host.insideScripts
+		heldAtRelease = len(scripts) > 0 && !wayOut(scripts[len(scripts)-1])
+	}
+	h.hold.mu.Unlock()
+
+	if _, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+
+	host.mu.Lock()
+	scripts := slices.Clone(host.insideScripts)
+	host.mu.Unlock()
+
+	if !heldAtRelease {
+		t.Error("the fork's namespace let it out before its release")
+	}
+
+	if len(scripts) < 2 || wayOut(scripts[0]) || !wayOut(scripts[len(scripts)-1]) {
+		t.Errorf("the namespace's rules were applied %d times, the first open %t, the last open %t; want held, "+
+			"then open", len(scripts), len(scripts) > 0 && wayOut(scripts[0]),
+			len(scripts) > 0 && wayOut(scripts[len(scripts)-1]))
+	}
+}
+
 // AN EARLIER PROCESS'S WORKSPACE IS SERVED AGAIN, through its VMM's namespace opened
 // between two proofs of the pid, and one already served is left alone.
 func TestKeepWorkspacesServesAnEarlierProcesssWorkspace(t *testing.T) {
 	t.Parallel()
 
-	h, _, _ := workspaceHarness(t)
+	h, wsHost, _ := workspaceHarness(t)
 	want := publishWorkspaceGolden(t, h)
 
 	if _, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want); err != nil {
@@ -1024,6 +1075,15 @@ func TestKeepWorkspacesServesAnEarlierProcesssWorkspace(t *testing.T) {
 	_, listened, _, _ := again.state()
 	if len(opened) != 1 || len(listened) != 1 {
 		t.Fatalf("opened %v and served on %v, want the VMM's namespace opened once and served", opened, listened)
+	}
+
+	// ITS RULES PUT IN FORCE AS ITS RECORD SAYS: released, open.
+	wsHost.mu.Lock()
+	scripts := slices.Clone(wsHost.insideScripts)
+	wsHost.mu.Unlock()
+
+	if len(scripts) < 3 || !wayOut(scripts[len(scripts)-1]) {
+		t.Errorf("a recovered released workspace's namespace is not open")
 	}
 
 	h.p.KeepWorkspaces(t.Context(), running)

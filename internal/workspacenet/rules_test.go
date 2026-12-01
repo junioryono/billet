@@ -2,6 +2,7 @@ package workspacenet
 
 import (
 	"net/netip"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -232,5 +233,48 @@ func TestRulesAreInForceOnlyWhenEveryChainHoldsThem(t *testing.T) {
 
 	if _, err := ListedRules([]byte("Error: No such file or directory")); err == nil {
 		t.Error("a listing that is not one read as a table")
+	}
+}
+
+// A HELD GUEST REACHES NOTHING BEYOND ITS NAMESPACE, ITS RESOLVER AMONG IT (#1070): the
+// forward chain, whose policy drops, has no rule letting the guest out, and an open one
+// has exactly one; its DHCP and its preview ports are unchanged.
+func TestAHeldGuestReachesNothingBeyondItsNamespace(t *testing.T) {
+	t.Parallel()
+
+	b := aBinding()
+	out := "add rule " + namespaceTable + " forward iifname " + strconv.Quote(b.Guest) + " oifname " +
+		strconv.Quote(Uplink) + " accept"
+
+	open, err := NamespaceScript(aBinding())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	held := aBinding()
+	held.Held = true
+
+	closed, err := NamespaceScript(held)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if strings.Count(open, out) != 1 {
+		t.Errorf("an open guest's rules hold %d ways out, want one:\n%s", strings.Count(open, out), open)
+	}
+
+	if strings.Contains(closed, out) || !strings.Contains(closed, "forward { type filter hook forward priority filter; policy drop; }") {
+		t.Errorf("a held guest's rules let it out, or do not drop what they do not admit:\n%s", closed)
+	}
+
+	if forward := namespaceTable + " forward"; ScriptRules(open)[forward] != ScriptRules(closed)[forward]+1 {
+		t.Errorf("the held rules differ from the open ones by more than the way out: %v, %v", ScriptRules(open),
+			ScriptRules(closed))
+	}
+
+	for _, kept := range []string{"udp sport 67 udp dport 68", "tcp dport @previews", "udp sport 68 udp dport 67"} {
+		if !strings.Contains(closed, kept) {
+			t.Errorf("a held guest's rules lost %q", kept)
+		}
 	}
 }

@@ -58,6 +58,11 @@ type Binding struct {
 	Resolver netip.Addr
 	// PreviewPorts are the guest's TCP ports a connection the node opens may reach.
 	PreviewPorts []uint16
+	// Held keeps the guest from everything beyond its namespace, its resolver among it:
+	// a restored fork before it is proved unique and released runs its golden's services,
+	// and nothing of them reaches anywhere (#938, #1070). Its DHCP and the node's
+	// connections to its preview ports are inside the namespace, and are unchanged.
+	Held bool
 }
 
 // Check refuses a binding that would not render into the rules it names.
@@ -132,7 +137,11 @@ func NamespaceScript(b Binding) (string, error) {
 
 	line("add chain %s forward { type filter hook forward priority filter; policy drop; }", namespaceTable)
 	rule("forward", "ct state established,related accept")
-	rule("forward", "iifname %s oifname %s accept", guest, uplink)
+
+	// THE GUEST'S ONLY WAY OUT, ITS RESOLVER'S INCLUDED, and none while it is held.
+	if !b.Held {
+		rule("forward", "iifname %s oifname %s accept", guest, uplink)
+	}
 
 	line("add chain %s input { type filter hook input priority filter; policy drop; }", namespaceTable)
 	rule("input", `iifname "lo" accept`)

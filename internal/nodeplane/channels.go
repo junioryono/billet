@@ -698,7 +698,13 @@ func (p *Plane) OpenNodeStream(ctx context.Context, nodeName string, open nodeap
 	// version above was read: an older one reaches a fork whether or not it was proved.
 	if workspaceStream(open.Kind) {
 		incarnation, now, known := p.registeredFor(nodeName)
-		if !known || incarnation != c.incarnation || now < nodeapi.VersionRestoreBarrier {
+		switch {
+		case !known || incarnation != c.incarnation:
+			// COULD-NOT-TELL, never a no: the process registered again since its channel
+			// was chosen, and the open is asked again.
+			return nil, fmt.Errorf("node %s: %w: it registered again while its stream was opened", nodeName,
+				ErrStreamUnavailable)
+		case now < nodeapi.VersionRestoreBarrier:
 			return nil, fmt.Errorf("node %s: %w: a workspace's stream goes only to a process at wire %d", nodeName,
 				ErrChannelTooOld, nodeapi.VersionRestoreBarrier)
 		}

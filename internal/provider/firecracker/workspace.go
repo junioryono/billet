@@ -636,11 +636,17 @@ func (p *Provider) attachWorkspaceEgress(ctx context.Context, spec provider.Spec
 }
 
 // applyNamespaceRules puts the namespace's rules in force and proves it from the
-// kernel's listing of them.
+// kernel's listing of them: HELD, the guest reaching nothing beyond its namespace, until
+// its record says its fork was proved unique and released (#938, #1070), so a restored
+// fork's golden services reach nothing in the seconds its barrier takes, and every
+// caller, a launch, its release and a recovery, puts the same rules in force.
 func (p *Provider) applyNamespaceRules(ctx context.Context, j jail, res resources, n workspaceNetwork,
 	in []string,
 ) error {
-	script, err := workspacenet.NamespaceScript(n.bindingFor(res.Tap))
+	binding := n.bindingFor(res.Tap)
+	binding.Held = !res.Released || !res.Unique.proved()
+
+	script, err := workspacenet.NamespaceScript(binding)
 	if err != nil {
 		return err
 	}
@@ -940,6 +946,35 @@ func (p *Provider) provedFork(instance string) error {
 	return nil
 }
 
+// openWorkspaceNetwork puts a released fork's namespace rules in force as its record now
+// says, which opens its way out: called once its release is recorded.
+func (p *Provider) openWorkspaceNetwork(ctx context.Context, name string) error {
+	j, res, n, err := p.workspaceJail(name)
+	if err != nil {
+		return err
+	}
+
+	var ns netNamespace
+
+	if w := p.workspaces.get(name); w != nil && w.ns != nil {
+		ns = w.ns
+	} else {
+		held, err := p.namespaceOfVMM(j)
+		if err != nil {
+			return fmt.Errorf("firecracker: reach %s's namespace to open it: %w", name, err)
+		}
+		defer held.Close()
+
+		ns = held
+	}
+
+	if err := p.applyNamespaceRules(ctx, j, res, n, []string{"--net=" + ns.Path(), "--"}); err != nil {
+		return fmt.Errorf("firecracker: open %s's namespace: %w", name, err)
+	}
+
+	return nil
+}
+
 // sameNamespace refuses two handles that are not one namespace, or that could not be
 // told to be.
 func sameNamespace(a, b netNamespace) error {
@@ -1185,6 +1220,16 @@ func (p *Provider) keepWorkspace(ctx context.Context, name string) bool {
 		w.close()
 		p.log.Warn("could not serve a running workspace guest's DHCP; this is tried again at the next "+
 			"recovery", "runner", name, "error", err)
+
+		return true
+	}
+
+	// THE NAMESPACE'S RULES AS ITS RECORD SAYS: a node that died between a fork's release
+	// and opening its namespace left it held, and one never released stays held.
+	if err := p.applyNamespaceRules(ctx, j, res, n, []string{"--net=" + ns.Path(), "--"}); err != nil {
+		w.close()
+		p.log.Warn("could not put a running workspace's namespace rules in force; this is tried again at the "+
+			"next recovery", "runner", name, "error", err)
 
 		return true
 	}
