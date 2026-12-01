@@ -24,6 +24,9 @@ type backupOptions struct {
 	configPath string
 	out        string
 	noUpload   bool
+	// sealingKeysTo is where the archive of the sealing keys goes, which
+	// is never the ledger's archive (#1024).
+	sealingKeysTo string
 }
 
 // cmdLocalBackup captures this deployment as ONE unit.
@@ -51,6 +54,9 @@ func cmdLocalBackup(ctx context.Context, env cli.Env, args []string) error {
 	out := fs.String("out", "", "the directory to write the backup to (created, must be empty)")
 	noUpload := fs.Bool("no-upload", false,
 		"write the archive and do NOT copy it to backup.s3, even though the config names one")
+	sealingKeysTo := fs.String("sealing-keys-to", "",
+		"the directory to write the sealing key archive under, never the ledger's archive "+
+			"(required once the ledger names a sealing key)")
 
 	if err := cli.Parse(fs, args); err != nil {
 		return err
@@ -62,7 +68,7 @@ func cmdLocalBackup(ctx context.Context, env cli.Env, args []string) error {
 	}
 
 	return runLocalBackup(ctx, env, backupOptions{
-		configPath: *cfgPath, out: *out, noUpload: *noUpload,
+		configPath: *cfgPath, out: *out, noUpload: *noUpload, sealingKeysTo: *sealingKeysTo,
 	})
 }
 
@@ -88,6 +94,13 @@ func runLocalBackup(ctx context.Context, env cli.Env, o backupOptions) error {
 	dest, err := filepath.Abs(o.out)
 	if err != nil {
 		return fmt.Errorf("resolve --out %s: %w", o.out, err)
+	}
+
+	keysTo := ""
+	if o.sealingKeysTo != "" {
+		if keysTo, err = filepath.Abs(o.sealingKeysTo); err != nil {
+			return fmt.Errorf("resolve --sealing-keys-to %s: %w", o.sealingKeysTo, err)
+		}
 	}
 
 	// THE BLANKET REFUSAL THAT USED TO BE HERE IS GONE, and deleting it is half of
@@ -171,6 +184,13 @@ func runLocalBackup(ctx context.Context, env cli.Env, o backupOptions) error {
 		return fmt.Errorf("read %s: %w", o.configPath, err)
 	}
 
+	// THE BYTES ARCHIVED ARE A CONFIG: the path is read twice, once to load and once
+	// to copy, and what is copied must be the document it names, never whatever a
+	// changed path led to by the second read.
+	if _, err := config.ParseUnvalidated(o.configPath, configBody); err != nil {
+		return fmt.Errorf("%s no longer reads as a billet config, so it is not archived: %w", o.configPath, err)
+	}
+
 	// THE EXCLUSION BEFORE THE LEDGER OPEN, which creates on a fresh directory,
 	// and lent to the archive's write below so it does not take it again.
 	acc, err := hostauthority.Open(ctx, cfg.Server.IdentityDir, hostauthority.Intent{Wait: hostauthority.Wait})
@@ -190,6 +210,21 @@ func runLocalBackup(ctx context.Context, env cli.Env, o backupOptions) error {
 	}
 
 	defer func() { _ = db.Close() }()
+
+	// THE LEDGER'S ARCHIVE NEVER LANDS AMONG KEY ARCHIVES, nor theirs among the
+	// ledger's: both destinations are checked before either is written. Only for a
+	// ledger that names a key: with none, there is nothing to keep apart, and a
+	// deployment that never made one is backed up exactly as it always was.
+	namesKeys, err := ledgerNamesSealingKeys(ctx, cfg, db)
+	if err != nil {
+		return err
+	}
+
+	if namesKeys {
+		if err := archivePlacement(dest, keysTo, cfg.Server.IdentityDir); err != nil {
+			return err
+		}
+	}
 
 	host, err := os.Hostname()
 	if err != nil {
@@ -251,6 +286,11 @@ func runLocalBackup(ctx context.Context, env cli.Env, o backupOptions) error {
 	printBackup(env, m, dest)
 	noteWorkspacesKeys(env, cfg)
 
+	// THE KEYS BESIDE THE LEDGER, NEVER IN ITS ARCHIVE, under the exclusion this
+	// backup already holds. A failure here is reported after the ledger's archive is
+	// safe and sent, as a missing ledger is.
+	keysErr := backupSealingKeys(ctx, env, cfg, db, deployment, dest, keysTo)
+
 	// AFTER THE LOCAL ARCHIVE IS WRITTEN AND VERIFIED, and never instead of it.
 	// A backup nobody can see is not one, so the directory is always there before
 	// anything is asked of a network.
@@ -259,10 +299,152 @@ func runLocalBackup(ctx context.Context, env cli.Env, o backupOptions) error {
 		fmt.Fprintf(env.Stdout, "note     --no-upload: this archive was NOT copied to backup.s3, so it is on\n")
 		fmt.Fprintf(env.Stdout, "         the same disk as the deployment it protects\n")
 
-		return src.missingLedger(dest)
+		return errors.Join(src.missingLedger(dest), keysErr)
 	}
 
-	return errors.Join(uploadArchive(ctx, env, cfg, dest, deployment), src.missingLedger(dest))
+	return errors.Join(uploadArchive(ctx, env, cfg, dest, deployment), src.missingLedger(dest), keysErr)
+}
+
+// ledgerNamesSealingKeys reports whether the ledger being backed up names a workspace
+// sealing key.
+func ledgerNamesSealingKeys(ctx context.Context, cfg *config.Config, db *state.DB) (bool, error) {
+	a, err := app.NewAllocator(cfg, db)
+	if err != nil {
+		return false, fmt.Errorf("read the sealing keys: %w", err)
+	}
+
+	keys, err := a.SealingKeys(ctx)
+	if err != nil {
+		return false, fmt.Errorf("read the sealing keys: %w", err)
+	}
+
+	return len(keys) > 0, nil
+}
+
+// archivePlacement refuses a backup whose two destinations a copy of one directory
+// would carry together: the keys' (when given) and the ledger's.
+func archivePlacement(dest, keysTo, identityDir string) error {
+	if keysTo != "" {
+		if _, err := sealingKeysDestination(keysTo, dest, identityDir); err != nil {
+			return err
+		}
+	}
+
+	if err := app.CheckLedgerArchiveDestination(dest, localSealingKeyBackupDir, keysTo, identityDir); err != nil {
+		return fmt.Errorf("--out: %w", err)
+	}
+
+	return nil
+}
+
+// sealingKeysDestination resolves --sealing-keys-to, refusing one a copy of the
+// ledger's archive, or of the identity directory, would carry: the ledger and the
+// keys that open its values never travel together (#1024).
+func sealingKeysDestination(given, dest, identityDir string) (string, error) {
+	if given == "" {
+		return "", nil
+	}
+
+	keysTo, err := filepath.Abs(given)
+	if err != nil {
+		return "", fmt.Errorf("resolve --sealing-keys-to %s: %w", given, err)
+	}
+
+	// THE LEDGER'S COLLECTION IS THE DIRECTORY ITS ARCHIVE IS WRITTEN INTO, and the
+	// keys' must be apart from it: two siblings in one directory are refused here,
+	// before either is written.
+	if err := app.CheckKeyArchiveDestination(keysTo, identityDir, filepath.Dir(dest), localBackupDir); err != nil {
+		return "", fmt.Errorf("--sealing-keys-to: %w", err)
+	}
+
+	return keysTo, nil
+}
+
+// backupSealingKeys writes the archive of every sealing key the ledger
+// names under keysTo, and refuses (after the ledger's archive is written) a ledger
+// that names one when no keysTo was given: a backup that kept the ledger and lost
+// its keys restores values nothing opens.
+//
+// THE KEYS OF THE LEDGER ARCHIVED, read from the copy in dest where it is a SQLite
+// file, so a key made after the snapshot is never required of it. A PostgreSQL ledger
+// travels as a dump nothing here reads, so its registry is read live, after the dump:
+// a registry only gains keys, so that set holds every key the dump names, and a key
+// retired since is archived from among the retired keys, where its retirement moved
+// it; ADR-039 names the one left out, whose retired file was removed by hand.
+func backupSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, db *state.DB, deployment, dest,
+	keysTo string,
+) error {
+	keys, archived, err := app.PeekArchivedSealingKeys(ctx, dest)
+	if err != nil {
+		return fmt.Errorf("read the archived ledger's sealing keys: %w", err)
+	}
+
+	// A SQLITE LEDGER'S KEYS ARE READ FROM ITS COPY IN THE ARCHIVE, never the live
+	// ledger's, which may name a key the copy does not.
+	if !archived && cfg.Server.LedgerBackend() != config.StatePostgres {
+		return fmt.Errorf("the ledger's archive at %s holds no copy of the SQLite ledger to read its sealing keys "+
+			"from", dest)
+	}
+
+	if !archived {
+		a, err := app.NewAllocator(cfg, db)
+		if err != nil {
+			return fmt.Errorf("read the sealing keys: %w", err)
+		}
+
+		if keys, err = a.SealingKeys(ctx); err != nil {
+			return fmt.Errorf("read the sealing keys: %w", err)
+		}
+	}
+
+	if len(keys) == 0 {
+		return nil
+	}
+
+	if err := app.SealingKeysHere(cfg); err != nil {
+		return fmt.Errorf("the ledger names %d sealing keys: %w", len(keys), err)
+	}
+
+	fmt.Fprintln(env.Stdout)
+
+	if keysTo == "" {
+		fmt.Fprintf(env.Stdout, "warn     the ledger names %d sealing keys, and no --sealing-keys-to was "+
+			"given\n", len(keys))
+
+		return fmt.Errorf("the ledger names %d sealing keys and this backup did not archive them: pass "+
+			"--sealing-keys-to <dir>, apart from the ledger's archives, or run `billet sealing key "+
+			"export`", len(keys))
+	}
+
+	// JUDGED AGAIN NOW THE LEDGER'S ARCHIVE EXISTS, for the keys it names: the archive
+	// is a directory with an identity of its own, which whatever led toward it before
+	// it was made (a link, a second spelling of a directory) is compared with as it
+	// is; and a PostgreSQL ledger whose first key was made after the check before the
+	// dump was never judged at all.
+	if err := archivePlacement(dest, keysTo, cfg.Server.IdentityDir); err != nil {
+		return err
+	}
+
+	path, written, missing, err := app.ArchiveSealingKeys(keys, cfg.Server.IdentityDir, deployment, keysTo,
+		time.Now())
+	if err != nil {
+		return fmt.Errorf("archive the sealing keys: %w", err)
+	}
+
+	if written {
+		fmt.Fprintf(env.Stdout, "keys     wrote %s, apart from the ledger's archive\n", path)
+	} else {
+		fmt.Fprintf(env.Stdout, "keys     %s already holds these keys\n", path)
+	}
+
+	for _, id := range missing {
+		fmt.Fprintf(env.Stdout, "note     retired key %s is held by no file here, and wraps nothing; it is not in "+
+			"the archive\n", id)
+	}
+
+	fmt.Fprintf(env.Stdout, "         it is NOT copied to backup.s3: keep it somewhere the ledger's archives are not\n")
+
+	return nil
 }
 
 // ledgerCopy is how a backup's ledger travels: exactly one of the three is set.
