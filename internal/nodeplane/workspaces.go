@@ -134,10 +134,11 @@ func (p *Plane) WorkspaceCommand(
 	// releases it (#938), holds its network until then (VersionHeldNetwork, #1070), and
 	// claims its checkout only in the store it names (VersionWorkspaceStore, #1085): an
 	// older one would release a fork that still holds its golden's machine id, keys and
-	// random state, let it reach the network meanwhile, or claim its checkout in a store
-	// the ledger does not name.
+	// random state, let it reach the network meanwhile, claim its checkout in a store the
+	// ledger does not name, or answer such a start as one that started nothing
+	// (VersionStartOnStore).
 	if nodeapi.LaunchesWorkspace(kind) {
-		pend.minWire = max(pend.minWire, nodeapi.VersionWorkspaceStore)
+		pend.minWire = max(pend.minWire, nodeapi.VersionStartOnStore)
 	}
 
 	// WHAT ONLY A NODE THAT SUSPENDS DOES, only to a process at the wire that says it
