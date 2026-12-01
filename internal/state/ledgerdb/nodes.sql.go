@@ -307,6 +307,51 @@ func (q *Queries) ListContributingNodes(ctx context.Context) ([]ListContributing
 	return items, nil
 }
 
+const listGuardedNodes = `-- name: ListGuardedNodes :many
+SELECT name, incarnation, memory_guard_min_available, memory_guard_max_full_centi
+  FROM nodes
+ WHERE live = 1 AND drained = 0 AND memory_guard_min_available > 0
+ ORDER BY name
+`
+
+type ListGuardedNodesRow struct {
+	Name                    string
+	Incarnation             string
+	MemoryGuardMinAvailable int64
+	MemoryGuardMaxFullCenti int64
+}
+
+// The placeable hosts whose memory guard holds their purchases to what they report
+// available (#754), with the process their registration named, which a reading must
+// come from. Its own statement, so a fleet with no guarded host reads no row more.
+func (q *Queries) ListGuardedNodes(ctx context.Context) ([]ListGuardedNodesRow, error) {
+	rows, err := q.db.QueryContext(ctx, listGuardedNodes)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListGuardedNodesRow
+	for rows.Next() {
+		var i ListGuardedNodesRow
+		if err := rows.Scan(
+			&i.Name,
+			&i.Incarnation,
+			&i.MemoryGuardMinAvailable,
+			&i.MemoryGuardMaxFullCenti,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listLiveNodeNames = `-- name: ListLiveNodeNames :many
 SELECT name FROM nodes WHERE live = 1 ORDER BY name
 `
@@ -496,25 +541,21 @@ func (q *Queries) ListOutstandingRemoteShapes(ctx context.Context) ([]ListOutsta
 }
 
 const listPlaceableNodes = `-- name: ListPlaceableNodes :many
-SELECT name, provider, site, total_vcpu, total_memory, ec2_shapes, wire_version, architectures,
-       incarnation, memory_guard_min_available, memory_guard_max_full_centi
+SELECT name, provider, site, total_vcpu, total_memory, ec2_shapes, wire_version, architectures
   FROM nodes
  WHERE live = 1 AND drained = 0
  ORDER BY name
 `
 
 type ListPlaceableNodesRow struct {
-	Name                    string
-	Provider                string
-	Site                    string
-	TotalVcpu               int64
-	TotalMemory             int64
-	Ec2Shapes               string
-	WireVersion             int64
-	Architectures           string
-	Incarnation             string
-	MemoryGuardMinAvailable int64
-	MemoryGuardMaxFullCenti int64
+	Name          string
+	Provider      string
+	Site          string
+	TotalVcpu     int64
+	TotalMemory   int64
+	Ec2Shapes     string
+	WireVersion   int64
+	Architectures string
 }
 
 // The hosts a lease may be placed on at all.
@@ -552,9 +593,6 @@ func (q *Queries) ListPlaceableNodes(ctx context.Context) ([]ListPlaceableNodesR
 			&i.Ec2Shapes,
 			&i.WireVersion,
 			&i.Architectures,
-			&i.Incarnation,
-			&i.MemoryGuardMinAvailable,
-			&i.MemoryGuardMaxFullCenti,
 		); err != nil {
 			return nil, err
 		}

@@ -1,0 +1,2 @@
+MemoryReportRequest.available_bytes int64
+MemoryReportRequest.full_pressure float64

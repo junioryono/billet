@@ -25,10 +25,6 @@ type nodeRow struct {
 	wire int
 	// architectures are what the host reported it launches, or none.
 	architectures []config.Arch
-	// incarnation is the process the host's registration named, and guard what its
-	// memory guard holds it to (#754), the zero value for an unguarded host.
-	incarnation string
-	guard       nodeGuard
 }
 
 // CacheAuthorityWireVersion is the oldest wire a node can honour a tier's cache
@@ -236,12 +232,6 @@ func nodeRowFrom(row *ledgerdb.ListPlaceableNodesRow) (nodeRow, error) {
 		vcpu:     int(row.TotalVcpu),
 		memory:   config.ByteSize(row.TotalMemory),
 		wire:     int(row.WireVersion),
-
-		incarnation: row.Incarnation,
-		guard: nodeGuard{
-			minAvailable: config.ByteSize(row.MemoryGuardMinAvailable),
-			maxFullCenti: row.MemoryGuardMaxFullCenti,
-		},
 	}
 
 	archs, err := config.SplitArchs(row.Architectures)

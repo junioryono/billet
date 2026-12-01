@@ -37,6 +37,9 @@ type RoomRefusal struct {
 	// Budgets is the deployment ceiling and the target's share together
 	// leaving no charged shape that fits, though each alone would.
 	Budgets bool
+	// MemoryHeld is each full host whose memory guard holds it below the shape
+	// (#754), with what held it.
+	MemoryHeld []string
 }
 
 // Binds reports whether any limit is named.
@@ -78,6 +81,10 @@ func (r RoomRefusal) String() string {
 
 	if len(r.HostsFull) > 0 {
 		parts = append(parts, "no room on its hosts ("+strings.Join(r.HostsFull, ", ")+")")
+	}
+
+	if len(r.MemoryHeld) > 0 {
+		parts = append(parts, "held by their memory guard: "+strings.Join(r.MemoryHeld, "; "))
 	}
 
 	if r.Budgets {
@@ -144,6 +151,10 @@ func (a *Allocator) WhyNoRoom(ctx context.Context, tier string) (RoomRefusal, er
 			return a.potsWhateverTheHosts(ctx, tx, t, floors, &out)
 		case p.total(t) == 0:
 			out.HostsFull = fits
+
+			if err := a.memoryHeld(ctx, tx, t, &out); err != nil {
+				return err
+			}
 
 			return a.potsWhateverTheHosts(ctx, tx, t, floors, &out)
 		}
@@ -279,4 +290,32 @@ func (a *Allocator) potRoom(ctx context.Context, tx querier, t config.Tier, floo
 	}
 
 	return share, ceiling, nil
+}
+
+// memoryHeld names each full guarded host whose reading leaves less than one of the
+// tier's shape, and why (#754), so a refusal says the host and the figure rather
+// than only that it is full.
+func (a *Allocator) memoryHeld(ctx context.Context, tx querier, t config.Tier, out *RoomRefusal) error {
+	guards, err := a.memoryGuards(ctx, tx)
+	if err != nil {
+		return err
+	}
+
+	for _, host := range out.HostsFull {
+		guard, ok := guards[host]
+		if !ok {
+			continue
+		}
+
+		room, why, err := a.guardedMemory(ctx, tx, host, guard)
+		if err != nil {
+			return err
+		}
+
+		if room < t.Memory {
+			out.MemoryHeld = append(out.MemoryHeld, host+": "+why)
+		}
+	}
+
+	return nil
 }

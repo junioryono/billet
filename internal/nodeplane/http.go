@@ -431,6 +431,7 @@ func Handler(log *slog.Logger, p *Plane, store LeaseStore, jit JITSource, opts .
 	// forNewWork, BECAUSE THE ROW IS READ UNDER THE REGISTRATION IN FORCE: a superseded
 	// process's word on its store would be taken as its replacement's.
 	mux.HandleFunc("POST /v1/nodes/{node}/cache-store", h.forNewWork(h.cacheStore))
+	mux.HandleFunc("POST /v1/nodes/{node}/memory", h.forNewWork(h.nodeMemory))
 
 	return mux
 }

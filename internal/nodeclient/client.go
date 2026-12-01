@@ -692,6 +692,9 @@ type Registration struct {
 	// only when non-nil, because an older plane's strict decoder refuses the field
 	// (nodeapi.VersionWorkspaces).
 	Workspaces *nodeapi.WorkspaceCapability
+	// MemoryGuard is what this node's memory guard holds its purchases to (#754), nil
+	// for a node that is not guarded.
+	MemoryGuard *nodeapi.MemoryGuard
 }
 
 // installedDigest reports which manifest produced this binary, or nothing.
@@ -804,6 +807,7 @@ func (c *Client) registerWith(ctx context.Context, at int, reg Registration) err
 		CodeBuildJITParameterPath: reg.CodeBuildJITParameterPath,
 		CodeBuildRegion:           reg.CodeBuildRegion,
 		Workspaces:                reg.Workspaces,
+		MemoryGuard:               reg.MemoryGuard,
 	}, &res)
 	if err != nil {
 		// THE RANGE IS ADDED TO EVERY FAILURE, unconditionally, rather than
@@ -1448,6 +1452,22 @@ func (c *Client) ReportCacheStore(ctx context.Context, report alloc.CacheStoreRe
 	return c.do(ctx, http.MethodPost, c.nodePath("/cache-store"), nodeapi.CacheStoreRequest{
 		Store: report.Store, State: string(report.State), Since: report.Since.UTC().Format(time.RFC3339),
 		Failures: report.Failures, Reason: string(report.Reason),
+	}, nil)
+}
+
+// ReportMemory tells the control plane what this guarded node's host has available
+// now (#754). A plane below VersionMemoryGuard has no such route, and is not asked;
+// before a registration there is no wire to ask, so it is the next report's to say.
+func (c *Client) ReportMemory(ctx context.Context, availableBytes int64, fullPressure float64) error {
+	switch wire := c.WireVersion(); {
+	case wire == 0:
+		return errUnregistered
+	case wire < nodeapi.VersionMemoryGuard:
+		return nil
+	}
+
+	return c.do(ctx, http.MethodPost, c.nodePath("/memory"), nodeapi.MemoryReportRequest{
+		AvailableBytes: availableBytes, FullPressure: fullPressure,
 	}, nil)
 }
 

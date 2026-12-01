@@ -1,6 +1,7 @@
 package alloc
 
 import (
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -14,14 +15,14 @@ type guardReadings struct {
 	readings map[string]MemoryReading
 }
 
-func (g *guardReadings) set(node, incarnation string, r MemoryReading) {
+func (g *guardReadings) set(incarnation string, r MemoryReading) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
 	if g.readings == nil {
 		g.readings = map[string]MemoryReading{}
 	}
-	g.readings[node+"\x00"+incarnation] = r
+	g.readings["host-1\x00"+incarnation] = r
 }
 
 func (g *guardReadings) MemoryReading(node, incarnation string) (MemoryReading, bool) {
@@ -78,7 +79,7 @@ func TestAGuardedHostBuysOnlyWhatItHasAvailable(t *testing.T) {
 	t.Parallel()
 
 	a, readings, now := guardedFleet(t, guard16)
-	readings.set("host-1", "inc-1", MemoryReading{Available: 40 * config.GiB, FullPressure: 0.5, At: *now})
+	readings.set("inc-1", MemoryReading{Available: 40 * config.GiB, FullPressure: 0.5, At: *now})
 
 	if got := bought(t, a, 10); got != 3 {
 		t.Fatalf("bought %d with 24 GiB to spare above the reserve, want 3", got)
@@ -89,7 +90,7 @@ func TestAGuardedHostBuysOnlyWhatItHasAvailable(t *testing.T) {
 
 	// A NEW READING THAT SEES THEM starts from what the host then has.
 	*now = now.Add(time.Minute)
-	readings.set("host-1", "inc-1", MemoryReading{Available: 32 * config.GiB, At: *now})
+	readings.set("inc-1", MemoryReading{Available: 32 * config.GiB, At: *now})
 	if got := bought(t, a, 10); got != 2 {
 		t.Fatalf("bought %d with 16 GiB to spare on a newer reading, want 2", got)
 	}
@@ -106,14 +107,14 @@ func TestAGuardedHostWithoutAFreshCalmReadingBuysNothing(t *testing.T) {
 	}{
 		{"no reading", func(*guardReadings, time.Time) {}},
 		{"another incarnation's reading", func(r *guardReadings, now time.Time) {
-			r.set("host-1", "inc-0", MemoryReading{Available: 400 * config.GiB, At: now})
+			r.set("inc-0", MemoryReading{Available: 400 * config.GiB, At: now})
 		}},
 		{"a stale reading", func(r *guardReadings, now time.Time) {
-			r.set("host-1", "inc-1", MemoryReading{Available: 400 * config.GiB,
+			r.set("inc-1", MemoryReading{Available: 400 * config.GiB,
 				At: now.Add(-memoryReadingStale - time.Second)})
 		}},
 		{"pressure past the guard", func(r *guardReadings, now time.Time) {
-			r.set("host-1", "inc-1", MemoryReading{Available: 400 * config.GiB, FullPressure: 5.01, At: now})
+			r.set("inc-1", MemoryReading{Available: 400 * config.GiB, FullPressure: 5.01, At: now})
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -129,7 +130,7 @@ func TestAGuardedHostWithoutAFreshCalmReadingBuysNothing(t *testing.T) {
 
 	// AT THE PRESSURE ITSELF it still buys: the guard is "above".
 	a, readings, now := guardedFleet(t, guard16)
-	readings.set("host-1", "inc-1", MemoryReading{Available: 400 * config.GiB, FullPressure: 5, At: *now})
+	readings.set("inc-1", MemoryReading{Available: 400 * config.GiB, FullPressure: 5, At: *now})
 	if got := bought(t, a, 2); got != 2 {
 		t.Fatalf("at the pressure itself bought %d, want 2", got)
 	}
@@ -152,8 +153,33 @@ func TestAGuardedHostIsStillHeldToItsCharges(t *testing.T) {
 	t.Parallel()
 
 	a, readings, now := guardedFleet(t, guard16)
-	readings.set("host-1", "inc-1", MemoryReading{Available: 4096 * config.GiB, At: *now})
+	readings.set("inc-1", MemoryReading{Available: 4096 * config.GiB, At: *now})
 	if got := bought(t, a, 100); got != 60 {
 		t.Fatalf("bought %d, want the 60 the charges allow", got)
+	}
+}
+
+// A REFUSAL NAMES THE GUARDED HOST AND THE FIGURE that held it, not only that its
+// hosts are full.
+func TestARefusalSaysWhatTheMemoryGuardHeld(t *testing.T) {
+	t.Parallel()
+
+	a, readings, now := guardedFleet(t, guard16)
+	why, err := a.WhyNoRoom(t.Context(), "big")
+	if err != nil {
+		t.Fatalf("WhyNoRoom: %v", err)
+	}
+	if got := why.String(); !strings.Contains(got, "host-1: no memory reading from its current process") {
+		t.Fatalf("with no reading: %q", got)
+	}
+
+	readings.set("inc-1", MemoryReading{Available: 20 * config.GiB, At: *now})
+	why, err = a.WhyNoRoom(t.Context(), "big")
+	if err != nil {
+		t.Fatalf("WhyNoRoom: %v", err)
+	}
+	want := "host-1: 20GiB available, 16GiB kept, 0B bought since the reading, 4GiB to sell"
+	if got := why.String(); !strings.Contains(got, want) {
+		t.Fatalf("with a reading short of the shape: %q", got)
 	}
 }

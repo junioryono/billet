@@ -163,6 +163,11 @@ func (a *Allocator) fleetResources(ctx context.Context, tx querier) (*fleet, err
 
 	f.heldOn = held
 
+	guards, err := a.memoryGuards(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+
 	// EVERY HOLDER'S, not only the placeable hosts': a lease on a host that is
 	// gone, or aimed at none, is charged to the deployment all the same.
 	for _, u := range used {
@@ -180,8 +185,8 @@ func (a *Allocator) fleetResources(ctx context.Context, tx querier) (*fleet, err
 		// A GUARDED HOST IS ALSO HELD TO WHAT IT HAS AVAILABLE NOW (#754), here
 		// where every purchase, floor, hold and explanation measures it, so none of
 		// them can sell memory the host reports it does not have.
-		if n.guard.guarded() {
-			room, err := a.guardedMemory(ctx, tx, n)
+		if guard, ok := guards[n.name]; ok {
+			room, _, err := a.guardedMemory(ctx, tx, n.name, guard)
 			if err != nil {
 				return nil, err
 			}

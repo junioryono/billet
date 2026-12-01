@@ -1,0 +1,95 @@
+package app
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/junioryono/billet/internal/config"
+)
+
+const meminfo = `MemTotal:       527952156 kB
+MemFree:         3260812 kB
+MemAvailable:   297828744 kB
+Buffers:         1234567 kB
+`
+
+const memoryPressure = "some avg10=0.30 avg60=0.10 avg300=0.05 total=10\nfull avg10=0.12 avg60=0.04 avg300=0.01 total=5\n"
+
+func procFiles(t *testing.T, info, pressure string) (string, string) {
+	t.Helper()
+
+	dir := t.TempDir()
+	infoPath, pressurePath := filepath.Join(dir, "meminfo"), filepath.Join(dir, "memory")
+	for path, body := range map[string]string{infoPath: info, pressurePath: pressure} {
+		if body == "" {
+			continue
+		}
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	return infoPath, pressurePath
+}
+
+// A HOST'S MEMORY IS MEMAVAILABLE IN BYTES AND THE MEMORY FILE'S FULL AVG10, and
+// either missing or malformed is could-not-tell, never a reading of zero.
+func TestAHostsMemoryIsReadFromTheKernelsFiles(t *testing.T) {
+	t.Parallel()
+
+	info, pressure := procFiles(t, meminfo, memoryPressure)
+	available, full, ok := readHostMemory(info, pressure)
+	if !ok || available != 297828744*1024 || full != 0.12 {
+		t.Fatalf("read %d bytes at %v%%, %v; want 297828744 KiB at 0.12%%", available, full, ok)
+	}
+
+	for _, tc := range []struct{ name, info, pressure string }{
+		{"no meminfo", "", memoryPressure},
+		{"no pressure file", meminfo, ""},
+		{"no MemAvailable", "MemTotal:       527952156 kB\n", memoryPressure},
+		{"another unit", "MemAvailable:   297828744 MB\n", memoryPressure},
+		{"not a number", "MemAvailable:   lots kB\n", memoryPressure},
+		{"no full line", meminfo, "some avg10=0.30 avg60=0.10 avg300=0.05 total=10\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			info, pressure := procFiles(t, tc.info, tc.pressure)
+			if _, _, ok := readHostMemory(info, pressure); ok {
+				t.Fatal("an unreadable host read as a reading")
+			}
+		})
+	}
+}
+
+// A GUARDED NODE WHOSE HOST CANNOT REPORT ITS MEMORY DOES NOT START: the plane
+// would sell it nothing for as long as it ran. An unguarded one is not asked.
+func TestAGuardedNodeThatCannotReadItsMemoryDoesNotStart(t *testing.T) {
+	t.Parallel()
+
+	guarded := &config.Config{Node: &config.NodeConfig{MemoryGuard: &config.MemoryGuard{}}}
+	info, pressure := procFiles(t, meminfo, "")
+	if err := checkNodeMemoryGuard(guarded, info, pressure); err == nil ||
+		!strings.Contains(err.Error(), "node.memory_guard is set") {
+		t.Fatalf("a guarded node with no pressure file started: %v", err)
+	}
+
+	info, pressure = procFiles(t, meminfo, memoryPressure)
+	if err := checkNodeMemoryGuard(guarded, info, pressure); err != nil {
+		t.Fatalf("a guarded node that can read its memory was refused: %v", err)
+	}
+
+	unguarded := &config.Config{Node: &config.NodeConfig{}}
+	if err := checkNodeMemoryGuard(unguarded, filepath.Join(t.TempDir(), "absent"), "absent"); err != nil {
+		t.Fatalf("an unguarded node was asked about its memory: %v", err)
+	}
+	if NodeMemoryGuard(unguarded) != nil {
+		t.Fatal("an unguarded node's registration carried a guard")
+	}
+	if g := NodeMemoryGuard(guarded); g == nil || g.MinAvailableBytes != int64(config.DefaultMemoryGuardMinAvailable) ||
+		g.MaxFullPressure != config.DefaultMemoryGuardMaxFullPressure {
+		t.Fatalf("a default guard registered as %+v", g)
+	}
+}

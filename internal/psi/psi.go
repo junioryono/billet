@@ -48,7 +48,7 @@ func Full(r io.Reader) (float64, bool) {
 // ReadFull is Full of the file at path, and false when it cannot be read: a
 // kernel without pressure-stall information, or a host that is not Linux.
 func ReadFull(path string) (float64, bool) {
-	file, err := os.Open(path) //nolint:gosec // one of this package's fixed kernel paths, or a test's.
+	file, err := os.Open(path)
 	if err != nil {
 		return 0, false
 	}

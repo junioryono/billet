@@ -98,10 +98,18 @@ UPDATE nodes
 -- a host that stays live, because its process still has running work to answer
 -- for; a re-registration clears both. The two columns answer different questions:
 -- can this host be reached, and does it take new work.
-SELECT name, provider, site, total_vcpu, total_memory, ec2_shapes, wire_version, architectures,
-       incarnation, memory_guard_min_available, memory_guard_max_full_centi
+SELECT name, provider, site, total_vcpu, total_memory, ec2_shapes, wire_version, architectures
   FROM nodes
  WHERE live = 1 AND drained = 0
+ ORDER BY name;
+
+-- name: ListGuardedNodes :many
+-- The placeable hosts whose memory guard holds their purchases to what they report
+-- available (#754), with the process their registration named, which a reading must
+-- come from. Its own statement, so a fleet with no guarded host reads no row more.
+SELECT name, incarnation, memory_guard_min_available, memory_guard_max_full_centi
+  FROM nodes
+ WHERE live = 1 AND drained = 0 AND memory_guard_min_available > 0
  ORDER BY name;
 
 -- name: ListContributingNodes :many

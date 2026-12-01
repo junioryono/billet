@@ -252,6 +252,7 @@ type ReadOps interface {
 	TotalUsage(ctx context.Context) (ledgerdb.TotalUsageRow, error)
 	UsageByNode(ctx context.Context) ([]ledgerdb.UsageByNodeRow, error)
 	MemoryChargedOnNodeSince(ctx context.Context, arg ledgerdb.MemoryChargedOnNodeSinceParams) (int64, error)
+	ListGuardedNodes(ctx context.Context) ([]ledgerdb.ListGuardedNodesRow, error)
 	UsageByNodeAndTier(ctx context.Context) ([]ledgerdb.UsageByNodeAndTierRow, error)
 	UsageByTier(ctx context.Context) ([]ledgerdb.UsageByTierRow, error)
 	UsageOnNode(ctx context.Context, node string) (ledgerdb.UsageOnNodeRow, error)
