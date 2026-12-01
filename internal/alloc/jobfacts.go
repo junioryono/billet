@@ -185,3 +185,105 @@ func SummarizeDurations(samples []Exemplar) DurationSummary {
 func Percentile[T any](sorted []T, perTenThousand int) T {
 	return sorted[NearestRank(perTenThousand, len(sorted))-1]
 }
+
+// jobDetailPage is how many jobs' detail one read transaction carries. A job's
+// series is at most MaxUsageSeriesBytes and its guest report MaxGuestReportBytes,
+// a third more again as the base64 the ledger keeps them in, so a page holds at
+// most about 64 MiB however large its jobs ran.
+const jobDetailPage = 64
+
+// JobDetail is one started job's per-sample detail: its series and its guest
+// report, each nil where none is kept.
+type JobDetail struct {
+	LeaseID string
+	Series  *UsageSeries
+	Guest   *RecordedGuestReport
+}
+
+// JobDetails visits the detail of every job that started in [from, until) and
+// still has some kept, newest start first. A job whose detail was retired, or
+// never sent, is not visited.
+//
+// A READ TRANSACTION A PAGE, NEVER ONE A JOB, AND NONE WHILE visit RUNS. Each
+// page's rows are copied out and its transaction ended before they are decoded
+// and visited, so no snapshot is held while a caller works through a page: on
+// SQLite a held snapshot is a WAL the control plane's checkpoints cannot reset.
+//
+// THE PAGES ARE NOT ONE SNAPSHOT: a job whose detail the control plane retires
+// between two pages is not visited, which is what a reader that came a moment
+// later would have seen, and no job is visited twice.
+func (a *Allocator) JobDetails(ctx context.Context, from, until time.Time, visit func(*JobDetail) error) error {
+	return a.jobDetails(ctx, from, until, jobDetailPage, visit)
+}
+
+func (a *Allocator) jobDetails(ctx context.Context, from, until time.Time, page int,
+	visit func(*JobDetail) error,
+) error {
+	params := ledgerdb.ListJobDetailPageParams{Since: ts(from), BeforeAt: ts(until), MaxRows: int64(page)}
+
+	for {
+		var rows []ledgerdb.ListJobDetailPageRow
+
+		if err := a.db.View(ctx, func(q querier) error {
+			var err error
+
+			rows, err = state.ReadQueries(q).ListJobDetailPage(ctx, params)
+			if err != nil {
+				return fmt.Errorf("alloc: read a page of the window's job detail: %w", err)
+			}
+
+			return nil
+		}); err != nil {
+			return err
+		}
+
+		for i := range rows {
+			detail, err := jobDetailOf(&rows[i])
+			if err != nil {
+				return err
+			}
+
+			if err := visit(&detail); err != nil {
+				return err
+			}
+		}
+
+		if len(rows) < page {
+			return nil
+		}
+
+		last := &rows[len(rows)-1]
+		params.BeforeAt, params.BeforeLease = last.StartedAt, last.LeaseID
+	}
+}
+
+func jobDetailOf(r *ledgerdb.ListJobDetailPageRow) (JobDetail, error) {
+	out := JobDetail{LeaseID: r.LeaseID}
+
+	if r.HasSeries == 1 {
+		series, err := usageSeriesOf(r.LeaseID, r.SeriesCodec, r.Series)
+		if err != nil {
+			return JobDetail{}, err
+		}
+
+		out.Series = &series
+	}
+
+	if r.HasGuest == 1 {
+		guest, err := guestReportOf(&ledgerdb.JobGuestReport{
+			LeaseID: r.LeaseID, Node: r.GuestNode, RecordedAt: r.GuestRecordedAt,
+			AgentVersion: r.GuestAgentVersion, AgentSchema: r.GuestAgentSchema, Codec: r.GuestCodec,
+			Data: r.GuestData, Accepted: r.GuestAccepted, Refused: r.GuestRefused,
+			DroppedBytes: r.GuestDroppedBytes, Hello: r.GuestHello, FinalSeen: r.GuestFinalSeen,
+			NodeRestarted: r.GuestNodeRestarted, FirstReceivedAt: r.GuestFirstReceivedAt,
+			LastReceivedAt: r.GuestLastReceivedAt,
+		})
+		if err != nil {
+			return JobDetail{}, err
+		}
+
+		out.Guest = &guest
+	}
+
+	return out, nil
+}

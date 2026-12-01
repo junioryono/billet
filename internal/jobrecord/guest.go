@@ -84,7 +84,17 @@ func readGuest(ctx context.Context, a *alloc.Allocator, leaseID string) (*Guest,
 //
 // NOTHING ACCEPTED IS NEVER A REPORT OF ZEROS, and data that does not decode is
 // never an empty report: each says why there is nothing to show.
-func JudgeGuest(row alloc.RecordedGuestReport) *Guest {
+func JudgeGuest(row alloc.RecordedGuestReport) *Guest { return judgeGuest(row, guestreport.Decode) }
+
+// JudgeGuestHead is JudgeGuest from the report's head alone (guestreport.DecodeHead):
+// the same verdict, which reads only the head, and a Report holding the head and
+// its samples, with no process samples, steps or tests. What reads a job's samples
+// for many jobs reads them here, never the whole report each time (#1016).
+func JudgeGuestHead(row alloc.RecordedGuestReport) *Guest {
+	return judgeGuest(row, guestreport.DecodeHead)
+}
+
+func judgeGuest(row alloc.RecordedGuestReport, decode func([]byte) (guestreport.Report, error)) *Guest {
 	g := &Guest{Row: row, Readable: true}
 	switch {
 	case row.Accepted == 0 && !row.Hello:
@@ -106,7 +116,7 @@ func JudgeGuest(row alloc.RecordedGuestReport) *Guest {
 			"nothing to show", row.Codec)
 		return g
 	}
-	r, err := guestreport.Decode(row.Data)
+	r, err := decode(row.Data)
 	if err != nil {
 		// A REFUSAL QUOTES NOTHING THE GUEST WROTE: guestreport builds its text
 		// from its own field names.

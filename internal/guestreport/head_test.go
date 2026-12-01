@@ -1,0 +1,351 @@
+package guestreport
+
+import (
+	"bytes"
+	"errors"
+	"io"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+// headOf is what DecodeHead should read of r: r without what follows its samples.
+func headOf(r Report) Report {
+	r.Processes, r.Steps, r.Tests = nil, nil, nil
+
+	return r
+}
+
+// reportsForHead is reports of each shape the head has: an account with gaps and
+// refusals, many samples among busy process rows, and samples alone.
+func reportsForHead(tb testing.TB) map[string]Report {
+	tb.Helper()
+
+	merge := func(batches []Batch) Report {
+		r, err := Merge(batches)
+		if err != nil {
+			tb.Fatal(err)
+		}
+
+		return r
+	}
+
+	samplesOnly := merge(batchesThrough(3))
+	samplesOnly.Processes, samplesOnly.Steps, samplesOnly.Tests = nil, nil, nil
+
+	return map[string]Report{
+		"gaps":         merge(append(batchesThrough(4), batchAt(7), batchAt(9))),
+		"busy":         merge(busyBatches(30)),
+		"samples only": samplesOnly,
+	}
+}
+
+// DECODEHEAD READS THE HEAD DECODE READS, field for field, from every report Decode
+// accepts.
+func TestDecodeHeadReadsTheHeadDecodeReads(t *testing.T) {
+	t.Parallel()
+
+	for name, r := range reportsForHead(t) {
+		data, err := Encode(r)
+		if err != nil {
+			t.Fatalf("%s: Encode: %v", name, err)
+		}
+
+		whole, err := Decode(data)
+		if err != nil {
+			t.Fatalf("%s: Decode: %v", name, err)
+		}
+
+		head, err := DecodeHead(data)
+		if err != nil {
+			t.Fatalf("%s: DecodeHead: %v", name, err)
+		}
+
+		if !reflect.DeepEqual(head, headOf(whole)) {
+			t.Errorf("%s: DecodeHead read\n%+v\nwant Decode's head\n%+v", name, head, headOf(whole))
+		}
+
+		if len(head.Samples) == 0 || head.Batches == 0 {
+			t.Errorf("%s: the head read no samples or no account: %+v", name, head)
+		}
+	}
+}
+
+// DECODEHEAD STOPS AT THE FIRST FIELD AFTER THE SAMPLES: it inflates no further, so
+// a report whose process rows are not even DEFLATE is read for its head. Counted at
+// the reader, so a head that read on would be seen to.
+func TestDecodeHeadInflatesOnlyTheHead(t *testing.T) {
+	t.Parallel()
+
+	r := mustMerge(t, busyBatches(30))
+	raw := marshal(t, r)
+	at := bytes.Index(raw, []byte(`,"processes":`))
+	if at < 0 || len(raw)-at < len(raw)/2 {
+		t.Fatalf("the report's process rows are not most of it (%d of %d bytes from them)", len(raw)-at, len(raw))
+	}
+
+	in := &checkedInflate{r: bytes.NewReader(raw), limit: MaxReportInflatedBytes}
+
+	var head Report
+	if err := decodeHead(in, &head); err != nil {
+		t.Fatalf("decodeHead: %v", err)
+	}
+
+	// The readers read ahead by their buffers, never by the process rows.
+	if in.read > at+96<<10 {
+		t.Errorf("the head read %d of %d bytes, past the %d before the process rows", in.read, len(raw), at)
+	}
+}
+
+// firstSample is the first sample batchAt writes, as the encoder spells it.
+const firstSample = `{"at_ms":1760061861000,"cpu_busy_ticks":37,"cpu_total_ticks":800,"mem_used_bytes":2147487744,` +
+	`"mem_available_bytes":32212254720,"mem_cached_bytes":1073741825,"disk_read_bytes":65536,` +
+	`"disk_write_bytes":4096,"net_rx_bytes":1500,"net_tx_bytes":900}`
+
+// EVERY REFUSAL THAT GUARDS A READER OF THE HEAD IS DECODE'S, with Decode's reason
+// and nothing the guest wrote; and a fault after the samples is not read, which is
+// the one way DecodeHead admits what Decode refuses.
+func TestDecodeHeadRefusesWhatDecodeRefusesInTheHead(t *testing.T) {
+	t.Parallel()
+
+	r := mustMerge(t, append(batchesThrough(4), batchAt(7)))
+	r.AgentVersion = "v0.14.0-" + marker
+
+	for _, c := range []struct {
+		name     string
+		from, to string
+		json     func(raw []byte) []byte
+		data     func(raw, compressed []byte) []byte
+		err      error
+		where    string
+		// afterHead is a fault Decode refuses and DecodeHead never reads.
+		afterHead bool
+	}{
+		{name: "over the encoded bound", data: func(_, _ []byte) []byte { return make([]byte, MaxReportBytes+1) },
+			err: ErrTooLarge},
+		{name: "over the inflated bound before the samples", from: `"samples":`,
+			to: strings.Repeat(" ", MaxReportInflatedBytes) + `"samples":`, err: ErrTooLarge},
+		{name: "not DEFLATE", data: func(raw, _ []byte) []byte { return raw }, err: ErrMalformed},
+		{name: "a stream cut inside the head", data: func(_, d []byte) []byte { return d[:16] }, err: ErrMalformed},
+		{name: "not JSON", json: func([]byte) []byte { return []byte(marker) }, err: ErrMalformed},
+		{name: "not an object", json: func(raw []byte) []byte { return append([]byte("["), raw...) }, err: ErrMalformed},
+		{name: "invalid UTF-8", from: marker, to: "\xff\xfe" + marker, err: ErrInvalidUTF8},
+		{name: "an unknown field", from: `"agent_version"`, to: `"` + marker + `":1,"agent_version"`, err: ErrUnknownField},
+		{name: "an unknown field in a sample", from: `"cpu_busy_ticks"`, to: `"` + marker + `":1,"cpu_busy_ticks"`,
+			err: ErrUnknownField},
+		{name: "an unknown field in what was dropped", from: `"dropped":{`, to: `"dropped":{"` + marker + `":1,`,
+			err: ErrUnknownField},
+		{name: "a key in another case", from: `"batches"`, to: `"BATCHES"`, err: ErrNotCanonical},
+		{name: "a repeated key", from: `"refused":0,`, to: `"refused":0,"refused":0,`, err: ErrNotCanonical},
+		{name: "a key out of order", from: `"agent_version":"v0.14.0-` + marker + `",`, to: ``,
+			json: func(raw []byte) []byte {
+				return bytes.Replace(raw, []byte(`"stride":`), []byte(`"agent_version":"v0.14.0","stride":`), 1)
+			}, err: ErrNotCanonical},
+		{name: "a null object", from: `"dropped":{"steps":0,"suites":0,"failed_names":0}`, to: `"dropped":null`,
+			err: ErrNotCanonical},
+		{name: "null samples", from: `"samples":[`, to: `"samples":null,"x":[`, err: ErrNotCanonical},
+		{name: "a fraction", from: `"stride":1`, to: `"stride":1.5`, err: ErrMalformed},
+		{name: "a string for a number", from: `"stride":1`, to: `"stride":"` + marker + `"`, err: ErrMalformed},
+		{name: "too many samples", json: func(raw []byte) []byte {
+			at := bytes.Index(raw, []byte(`"samples":[`)) + len(`"samples":[`)
+			extra := strings.Repeat(string(marshal(t, Sample{AtMillis: 1}))+",", MaxReportSamples)
+			return append(append(append([]byte{}, raw[:at]...), extra...), raw[at:]...)
+		}, err: ErrTooMany, where: "samples"},
+		{name: "no batch kept", from: `"batches":5`, to: `"batches":0`, err: ErrEmpty, where: "batches"},
+		{name: "an account that does not add up", from: `"missing":2`, to: `"missing":3`, err: ErrInconsistent,
+			where: "missing"},
+		{name: "a sample at time zero", json: func(raw []byte) []byte {
+			at := bytes.Index(raw, []byte(`"samples":[{"at_ms":`)) + len(`"samples":[{"at_ms":`)
+			end := at + bytes.IndexByte(raw[at:], ',')
+			return append(append(append([]byte{}, raw[:at]...), '0'), raw[end:]...)
+		}, err: ErrEmpty, where: "samples[0].at_ms"},
+		// A SAMPLE SPELLED AS THE ENCODER WOULD NOT SPELL IT, each refused for
+		// Decode's own reason.
+		{name: "space in a sample", from: firstSample, to: strings.Replace(firstSample, `,`, `, `, 1),
+			err: ErrNotCanonical},
+		{name: "space before a sample", from: `"samples":[{`, to: `"samples":[ {`, err: ErrNotCanonical},
+		{name: "a sample's fields out of order", from: `"mem_used_bytes":2147487744,"mem_available_bytes":32212254720`,
+			to: `"mem_available_bytes":32212254720,"mem_used_bytes":2147487744`, err: ErrNotCanonical},
+		{name: "a sample's field missing", from: `,"net_tx_bytes":900}`, to: `}`, err: ErrNotCanonical},
+		{name: "a sample's field twice", from: `"net_tx_bytes":900}`, to: `"net_tx_bytes":900,"net_tx_bytes":900}`,
+			err: ErrNotCanonical},
+		{name: "a sample's key in another case", from: `{"at_ms":1760061861000`, to: `{"AT_MS":1760061861000`,
+			err: ErrNotCanonical},
+		{name: "an escaped sample key", from: `{"at_ms":1760061861000`, to: `{"at` + "\\" + `u005fms":1760061861000`,
+			err: ErrNotCanonical},
+		{name: "an unknown field after a sample's last", from: `"net_tx_bytes":900}`,
+			to: `"net_tx_bytes":900,"` + marker + `":1}`, err: ErrUnknownField},
+		{name: "a null in a sample", from: `"mem_cached_bytes":1073741825`, to: `"mem_cached_bytes":null`,
+			err: ErrNotCanonical},
+		{name: "a minus zero", from: `"mem_cached_bytes":1073741825`, to: `"mem_cached_bytes":-0`, err: ErrNotCanonical},
+		{name: "a leading zero", from: `"cpu_busy_ticks":37,`, to: `"cpu_busy_ticks":037,`, err: ErrMalformed},
+		{name: "an exponent", from: `"cpu_busy_ticks":37,`, to: `"cpu_busy_ticks":37e0,`, err: ErrMalformed},
+		{name: "a fraction in a sample", from: `"cpu_busy_ticks":37,`, to: `"cpu_busy_ticks":37.0,`, err: ErrMalformed},
+		{name: "a number past int64", from: `"mem_cached_bytes":1073741825`,
+			to: `"mem_cached_bytes":99999999999999999999`, err: ErrMalformed},
+		{name: "a string for a sample's number", from: `"mem_cached_bytes":1073741825`,
+			to: `"mem_cached_bytes":"1073741825"`, err: ErrMalformed},
+		{name: "a negative level", from: `"mem_used_bytes":2147487744`, to: `"mem_used_bytes":-5`, err: ErrOutOfRange,
+			where: "samples[0].mem_used_bytes"},
+		{name: "a null sample", from: `"samples":[{`, to: `"samples":[null,{`, err: ErrNotCanonical},
+		{name: "an empty list of samples", json: func(raw []byte) []byte {
+			at := bytes.Index(raw, []byte(`"samples":[`))
+			end := at + bytes.Index(raw[at:], []byte(`],"processes"`))
+			return append(append(append([]byte{}, raw[:at]...), `"samples":[]`...), raw[end+1:]...)
+		}, err: ErrNotCanonical},
+
+		{name: "an agent version too long", from: `"v0.14.0-` + marker + `"`,
+			to: `"` + strings.Repeat("v", MaxNameBytes+1) + `"`, err: ErrNameTooLong, where: "agent_version"},
+
+		{name: "an unknown field in a process row", from: `"procs"`, to: `"` + marker + `":1,"procs"`,
+			err: ErrUnknownField, afterHead: true},
+		{name: "bytes after the stream", data: func(_, d []byte) []byte { return append(d, 0) }, err: ErrMalformed,
+			afterHead: true},
+		{name: "a second value", json: func(raw []byte) []byte { return append(raw, "{}"...) }, err: ErrMalformed,
+			afterHead: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+
+			raw := marshal(t, r)
+			if c.from != "" || c.to != "" {
+				raw = replaced(t, raw, []byte(c.from), []byte(c.to))
+			}
+
+			if c.json != nil {
+				raw = c.json(raw)
+			}
+
+			data := deflated(t, raw)
+			if c.data != nil {
+				data = c.data(raw, data)
+			}
+
+			_, whole := Decode(data)
+			if !errors.Is(whole, c.err) {
+				t.Fatalf("Decode = %v, want %v: the case is not the fault it names", whole, c.err)
+			}
+
+			head, err := DecodeHead(data)
+			if c.afterHead {
+				if err != nil {
+					t.Fatalf("DecodeHead refused a fault after the head: %v", err)
+				}
+
+				if !reflect.DeepEqual(head, headOf(r)) {
+					t.Errorf("DecodeHead read %+v past a fault after the head, want %+v", head, headOf(r))
+				}
+
+				return
+			}
+
+			check(t, err, c.err, c.where)
+
+			if err != nil && strings.Contains(err.Error(), marker) {
+				t.Errorf("the refusal quotes the guest: %v", err)
+			}
+		})
+	}
+}
+
+// oneByte hands its reader's bytes over one at a time, so a rune is split across
+// every read it can be.
+type oneByte struct{ r io.Reader }
+
+func (o oneByte) Read(p []byte) (int, error) { return o.r.Read(p[:min(len(p), 1)]) }
+
+// A RUNE SPLIT ACROSS TWO READS IS ONE RUNE, and a stream that ends inside one, or
+// holds a byte that begins none, is not UTF-8.
+func TestTheHeadsInflatedStreamIsUTF8AcrossReads(t *testing.T) {
+	t.Parallel()
+
+	for _, c := range []struct {
+		in   string
+		want error
+	}{
+		{"héllo ☃ \U0001F600", nil},
+		{"h\xffllo", ErrInvalidUTF8},
+		{"ends inside a rune \xe2\x98", ErrInvalidUTF8},
+	} {
+		in := &checkedInflate{r: oneByte{strings.NewReader(c.in)}, limit: 1 << 10}
+
+		got, err := io.ReadAll(in)
+		switch {
+		case c.want == nil && (err != nil || string(got) != c.in):
+			t.Errorf("%q read back %q, %v", c.in, got, err)
+		case c.want != nil && !errors.Is(err, c.want):
+			t.Errorf("%q read with %v, want %v", c.in, err, c.want)
+		}
+	}
+
+	in := &checkedInflate{r: strings.NewReader(strings.Repeat("x", 11)), limit: 10}
+	if _, err := io.ReadAll(in); !errors.Is(err, ErrTooLarge) {
+		t.Errorf("a stream past its limit read with %v, want ErrTooLarge", err)
+	}
+}
+
+// FuzzDecodeHeadAgreesWithDecode holds DecodeHead to Decode: what Decode accepts,
+// DecodeHead accepts and reads the same head from, and what DecodeHead refuses it
+// refuses as Decode would, typed and quoting nothing.
+func FuzzDecodeHeadAgreesWithDecode(f *testing.F) {
+	reports := reportsForHead(f)
+	for name := range reports {
+		// A seed this size is one the search can mutate quickly.
+		if name == "busy" {
+			continue
+		}
+
+		r := reports[name]
+		data, err := Encode(r)
+		if err != nil {
+			f.Fatal(err)
+		}
+
+		f.Add(fuzzReport, data)
+		f.Add(fuzzReport|fuzzJSON, marshal(f, r))
+	}
+
+	f.Fuzz(func(t *testing.T, kind uint8, data []byte) {
+		if kind&fuzzJSON != 0 {
+			data = deflated(t, data)
+		}
+
+		head, err := DecodeHead(data)
+		if err != nil {
+			refusedAsDesigned(t, err)
+		}
+
+		whole, wholeErr := Decode(data)
+		if wholeErr != nil {
+			return
+		}
+
+		if err != nil {
+			t.Fatalf("DecodeHead refused a report Decode accepts: %v", err)
+		}
+
+		if !reflect.DeepEqual(head, headOf(whole)) {
+			t.Fatalf("DecodeHead read %+v, Decode's head is %+v", head, headOf(whole))
+		}
+	})
+}
+
+// EVERY SAMPLE FIELD IS A NUMBER THE ENCODER ALWAYS WRITES, which is all the head's
+// reader of samples reads: a field of another kind, or one the encoder may leave out,
+// would be refused from every report that holds it.
+func TestEverySampleFieldIsANumberTheHeadReads(t *testing.T) {
+	t.Parallel()
+
+	typ := reflect.TypeFor[Sample]()
+	if len(sampleKeys) != typ.NumField() {
+		t.Fatalf("the head reads %d sample fields of %d", len(sampleKeys), typ.NumField())
+	}
+
+	for i, k := range sampleKeys {
+		f := typ.Field(k.index)
+		if k.index != i || f.Type.Kind() != reflect.Int64 || f.Tag.Get("json") != k.name {
+			t.Errorf("sample field %s (%s, tag %q) is not a number the head reads as %q", f.Name, f.Type,
+				f.Tag.Get("json"), k.name)
+		}
+	}
+}

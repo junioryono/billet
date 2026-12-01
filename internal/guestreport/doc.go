@@ -22,5 +22,7 @@
 //
 // Codec 1 is the value as JSON, compressed with DEFLATE. Decoding is strict, and
 // every refusal is an *Error wrapping one of this package's sentinels; no refusal
-// quotes a byte the guest wrote, because an operator reads them.
+// quotes a byte the guest wrote, because an operator reads them. A reader of many
+// reports' samples reads only their heads (DecodeHead), under the same rules for
+// what it reads and with none of the process rows after them.
 package guestreport
