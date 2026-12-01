@@ -8,7 +8,8 @@ import (
 )
 
 // withPageReporting turns node.firecracker.free_page_reporting on and answers the
-// version the start asks for, passing every other command to the harness's runner.
+// version asked of the binary the jailer is given, passing every other command to the
+// harness's runner. A version asked of any other binary answers one too old.
 func withPageReporting(version string, versionErr error) Option {
 	return func(p *Provider) {
 		p.cfg.FreePageReporting = true
@@ -16,6 +17,10 @@ func withPageReporting(version string, versionErr error) Option {
 		inner := p.run
 		p.run = func(ctx context.Context, bin string, args []string) ([]byte, error) {
 			if len(args) == 1 && args[0] == "--version" {
+				if bin != p.execPath {
+					return []byte("Firecracker v1.0.0\n"), nil
+				}
+
 				return []byte(version), versionErr
 			}
 
@@ -88,6 +93,9 @@ func TestFreePageReportingNeedsAVMMThatTakesIt(t *testing.T) {
 		{version: "Firecracker v1.16.1\n", ok: true},
 		{version: "Firecracker v1.14.0\n\nsomething else\n", ok: true},
 		{version: "Firecracker v2.0.0\n", ok: true},
+		{version: "Firecracker v1.15.0-rc.1\n", ok: true},
+		{version: "Firecracker v1.14.0-rc.1\n"},
+		{version: "Firecracker v1.14.0-dev\n"},
 		{version: "Firecracker v1.13.2\n"},
 		{version: "Firecracker v0.99.9\n"},
 		{version: "Firecracker\n"},
