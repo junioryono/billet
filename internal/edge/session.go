@@ -289,7 +289,13 @@ func (s *Server) issuerNamed(iss string) (Issuer, bool) {
 // process holds for it, read again from GitHub once it is older than the
 // recheck.
 func (s *Server) session(ctx context.Context, token webauth.Secret) (*webauth.Grant, string, *refusal) {
-	row, err := s.opts.Store.Read(ctx, token.Hash())
+	return s.sessionByHash(ctx, token.Hash())
+}
+
+// sessionByHash is session for the hash of a session's token: what a preview session
+// holds of its parent's, never the token itself.
+func (s *Server) sessionByHash(ctx context.Context, tokenHash string) (*webauth.Grant, string, *refusal) {
+	row, err := s.opts.Store.Read(ctx, tokenHash)
 	switch {
 	case errors.Is(err, ErrNoSession):
 		return nil, "", refuseNoSession
@@ -702,6 +708,10 @@ func (s *Server) Watch(ctx context.Context) {
 		}
 
 		now := s.opts.Now()
+
+		if s.opts.Previews != nil {
+			s.reapPreviews(now)
+		}
 
 		// ONE PASS'S READS ARE BOUNDED TOGETHER: a ledger that stalls one read makes
 		// the pass end and the next one try, the cursors kept, rather than hold every

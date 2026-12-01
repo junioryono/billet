@@ -379,6 +379,14 @@ func edgePaths(cfg *config.Config) []unitpath.Need {
 			unitpath.Need{Path: e.TLS.KeyFile, Access: unitpath.Read, Why: "the key of the certificate the edge serves"})
 	}
 
+	if p := e.Previews; p != nil && p.TLS != nil {
+		needs = append(needs,
+			unitpath.Need{Path: p.TLS.CertFile, Access: unitpath.Read,
+				Why: "the wildcard certificate a workspace's previews are served with"},
+			unitpath.Need{Path: p.TLS.KeyFile, Access: unitpath.Read,
+				Why: "the key of the certificate a workspace's previews are served with"})
+	}
+
 	if e.GitHub != nil && e.GitHub.ClientSecretFile != "" {
 		needs = append(needs, unitpath.Need{Path: e.GitHub.ClientSecretFile, Access: unitpath.Read,
 			Why: "the sign-in App's client secret"})
