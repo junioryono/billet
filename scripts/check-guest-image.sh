@@ -391,6 +391,12 @@ resolve_in_image() {
 			rest=${rest#*/}
 		fi
 
+		# NOTHING FOLLOWS A NAME THAT IS THERE AND IS NOT A DIRECTORY, as the kernel holds it:
+		# "file/../helper" leads nowhere in a guest, whatever it leads to here.
+		if [ -n "$out" ] && [ -e "$root$out" ] && [ ! -d "$root$out" ]; then
+			return 1
+		fi
+
 		case "$comp" in
 		"" | .) continue ;;
 		..)

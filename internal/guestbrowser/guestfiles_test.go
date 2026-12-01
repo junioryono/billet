@@ -602,4 +602,18 @@ func TestAFontRootThatLeadsNowhereIsDigested(t *testing.T) {
 	if _, err := FontDigest([]string{root}); err != nil {
 		t.Errorf("a font root that leads nowhere: %v", err)
 	}
+
+	// NOR ONE THAT LEADS THROUGH A FILE, which the kernel stops at.
+	if err := os.WriteFile(filepath.Join(dir, "file"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	through := filepath.Join(dir, "through")
+	if err := os.Symlink(filepath.Join(dir, "file", "fonts"), through); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := FontDigest([]string{through}); err != nil {
+		t.Errorf("a font root that leads through a file: %v", err)
+	}
 }

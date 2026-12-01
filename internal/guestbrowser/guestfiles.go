@@ -379,8 +379,9 @@ func FontDigest(dirs []string) (string, error) {
 		route, err := reach(dir)
 
 		switch {
-		case errors.Is(err, fs.ErrNotExist):
-			// A ROOT THAT IS A LINK TO NOTHING holds no fonts; the walk records the link.
+		case errors.Is(err, fs.ErrNotExist), errors.Is(err, syscall.ENOTDIR):
+			// A ROOT THAT LEADS TO NOTHING, or through a file, holds no fonts; the walk
+			// records the link.
 			fmt.Fprintf(h, "root %q unreachable\n", dir)
 		case err != nil:
 			return "", err
@@ -458,7 +459,7 @@ func FontDigest(dirs []string) (string, error) {
 // the digest does not.
 func linkDigest(path string, dirs []string) (string, error) {
 	resolved, err := filepath.EvalSymlinks(path)
-	if errors.Is(err, fs.ErrNotExist) {
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 		return "dangling", nil
 	}
 

@@ -528,9 +528,21 @@ func TestAClientThatStopsReadingIsGivenUpOn(t *testing.T) {
 
 	clientWriteBound, cdpConnLimit = 300*time.Millisecond, 1
 
-	release := make(chan struct{})
+	release, stop := make(chan struct{}), make(chan struct{})
+
+	var handlers sync.WaitGroup
+
+	// THE BACKEND ENDS WITH THE TEST, whatever the test did: a handler waiting to be
+	// released is stopped, and joined.
+	t.Cleanup(func() {
+		close(stop)
+		handlers.Wait()
+	})
 
 	flood := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		handlers.Add(1)
+		defer handlers.Done()
+
 		conn, rw, err := http.NewResponseController(w).Hijack()
 		if err != nil {
 			return
@@ -546,7 +558,11 @@ func TestAClientThatStopsReadingIsGivenUpOn(t *testing.T) {
 		}
 
 		// QUIET UNTIL RELEASED, so the upgraded connection lives and holds its slot.
-		<-release
+		select {
+		case <-release:
+		case <-stop:
+			return
+		}
 
 		chunk := make([]byte, 64<<10)
 
@@ -591,31 +607,45 @@ func TestAClientThatStopsReadingIsGivenUpOn(t *testing.T) {
 	// THE STALLED CLIENT HOLDS ITS END OPEN, reading nothing, to the test's end.
 	defer conn.Close()
 
-	probe := func() bool {
+	// probe answers whether another connection was admitted, and an error only when it was
+	// neither admitted nor closed by the proxy: a deadline is a connection held unanswered.
+	probe := func() (bool, error) {
 		other, err := (&net.Dialer{}).DialContext(t.Context(), l.Addr().Network(), l.Addr().String())
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer other.Close()
 
-		_ = other.SetDeadline(time.Now().Add(5 * time.Second)) //nolint:errcheck // judged by the answer read
+		if err := other.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
 
 		if _, err := io.WriteString(other, "GET /json/version HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
-			return false
+			if errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNRESET) {
+				return false, nil
+			}
+
+			return false, err
 		}
 
 		resp, err := http.ReadResponse(bufio.NewReader(other), nil)
-		if err != nil {
-			return false
+		switch {
+		case err == nil:
+			_ = resp.Body.Close()
+
+			return true, nil
+		case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, syscall.ECONNRESET):
+			return false, nil
+		default:
+			return false, err
 		}
-
-		_ = resp.Body.Close()
-
-		return true
 	}
 
 	// WHILE THE UPGRADE LIVES IT HOLDS THE ONE SLOT: another is closed at accept.
-	if probe() {
+	switch admitted, err := probe(); {
+	case err != nil:
+		t.Fatalf("another connection was neither admitted nor closed: %v", err)
+	case admitted:
 		t.Fatal("another connection was admitted while the upgraded one held the only slot")
 	}
 
@@ -625,7 +655,11 @@ func TestAClientThatStopsReadingIsGivenUpOn(t *testing.T) {
 	admitted := false
 
 	for deadline := time.Now().Add(20 * time.Second); !admitted && time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
-		admitted = probe()
+		var err error
+
+		if admitted, err = probe(); err != nil {
+			t.Fatalf("another connection was neither admitted nor closed: %v", err)
+		}
 	}
 
 	if !admitted {
