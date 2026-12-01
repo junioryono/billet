@@ -224,8 +224,8 @@ func readAuthority(t *testing.T, client *http.Client, addr string) bool {
 // healthy node's connection is never admitted at all.
 //
 // EQUAL, TINY BUDGETS, because at the production sizes this test cannot fail for
-// the reason it is named. Filling the enrollment listener's 64 leaves 448 of a
-// shared 512, so a node would be served whether the budgets were separate or not
+// the reason it is named. Filling the enrollment listener's 64 leaves most of a
+// shared 1024, so a node would be served whether the budgets were separate or not
 // — the assertion would prove that 64 is a bound and nothing about independence.
 // With both at the same small number, filling one exhausts a shared budget
 // exactly, so the node-wire request below fails if anything is shared.

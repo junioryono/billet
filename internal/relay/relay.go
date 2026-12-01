@@ -9,8 +9,8 @@
 // ADR-038), which runs in the controller's process, sends a data frame's bytes to its user
 // unread and decides only from an exit frame.
 //
-// One stream to a terminal, and a stream's frames need no number: workspaces' multiplexed
-// channel (#511) can carry the same frames over a stream of its own.
+// One stream to a terminal, and a stream's frames need no number: the node's relay channel
+// (internal/relay/mux, #511) carries each terminal as a stream of its own.
 package relay
 
 import (
