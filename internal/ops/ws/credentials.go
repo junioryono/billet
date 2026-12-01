@@ -51,6 +51,17 @@ func (stored) String() string       { return "[redacted]" }
 func (stored) GoString() string     { return "[redacted]" }
 func (stored) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 
+// writeRedacted is every credential-holding type's rendering under fmt: a writer
+// that fails has nothing more to be told.
+func writeRedacted(f fmt.State) {
+	if _, err := io.WriteString(f, "[redacted]"); err != nil {
+		return
+	}
+}
+
+// Format renders the file [redacted] under every verb; only save writes it.
+func (stored) Format(f fmt.State, _ rune) { writeRedacted(f) }
+
 // credentials is the file as the command holds it: the tokens as secrets that
 // render redacted on every path but the file's.
 type credentials struct {

@@ -210,10 +210,16 @@ func (u *UserAuth) token(ctx context.Context, form url.Values, now time.Time, re
 	}
 
 	switch {
-	case a.Error != "":
+	case a.Error != "" && (!errors.Is(refused, ErrSignInAgain) || personRefusals[a.Error]):
 		// THE ERROR WORD ALONE, which is GitHub's fixed vocabulary; its
 		// description is not repeated.
 		return UserToken{}, fmt.Errorf("%w: %s", refused, strconv.Quote(a.Error))
+	case a.Error != "":
+		// ANY OTHER WORD IS NOT THE PERSON REFUSED: an App's credentials or settings
+		// GitHub does not take say nothing of what the person may do, and a refusal
+		// here would end their sessions and every grant they approved.
+		return UserToken{}, fmt.Errorf("%w: GitHub refused the App's token request (%s)", errNoAnswer,
+			strconv.Quote(a.Error))
 	case a.AccessToken == "" || !strings.EqualFold(a.TokenType, "bearer"):
 		return UserToken{}, fmt.Errorf("%w: the token answer carries no bearer token", errNoAnswer)
 	}
@@ -228,6 +234,14 @@ func (u *UserAuth) token(ctx context.Context, form url.Values, now time.Time, re
 
 	return t, nil
 }
+
+// personRefusals are the refresh errors that refuse the person rather than the
+// App, as measured on 2026-11-29 (the sign-in record): a spent refresh token, and
+// invalid_grant, which GitHub answers a token request the person's grant no longer
+// backs. Any other word refreshing is could-not-tell until it is measured, since
+// a refresh refused ends the person's sessions and every grant they approved; an
+// exchange refused ends only that sign-in, so there any word refuses.
+var personRefusals = map[string]bool{"bad_refresh_token": true, "invalid_grant": true}
 
 // User is who a token is for. A token GitHub refuses is ErrSignInAgain.
 func (u *UserAuth) User(ctx context.Context, t UserToken) (SignInUser, error) {

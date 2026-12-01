@@ -646,8 +646,9 @@ const (
 	sessionsKept   = 30 * 24 * time.Hour
 )
 
-// watchPassBudget bounds one pass of the watch, every read in it together.
-const watchPassBudget = 20 * time.Second
+// watchPhaseBudget bounds one phase of a watch pass, the sessions' or the
+// tokens', every read in it together.
+const watchPhaseBudget = 10 * time.Second
 
 // Watch ends the grant of every session the store says ended, so the requests
 // and streams it authorised end too, until ctx ends. It reads the store only
@@ -678,21 +679,25 @@ func (s *Server) Watch(ctx context.Context) {
 		// ONE PASS'S READS ARE BOUNDED TOGETHER: a ledger that stalls one read makes
 		// the pass end and the next one try, the cursors kept, rather than hold every
 		// revocation behind it.
-		tick, endTick := context.WithTimeout(ctx, watchPassBudget)
-
+		// EACH PHASE ITS OWN BUDGET, the tokens' and then the sessions': a ledger that
+		// stalls one read ends that phase, its cursors kept, and holds the other back
+		// by no more than its own budget.
 		if s.tokensOn() {
+			tick, endTick := context.WithTimeout(ctx, watchPhaseBudget)
 			s.retryEnds(tick)
 
 			if len(s.inflight.ids()) == 0 {
 				tSince, tAfter = now.Add(-watchOverlap), ""
 			} else {
 				tSince, tAfter = s.lookTokens(tick, tSince, tAfter, now)
-				if now.Sub(tReconciled) >= reconcileEvery {
-					s.reconcileTokens(tick, now)
+				if now.Sub(tReconciled) >= reconcileEvery && s.reconcileTokens(tick, now) {
 					tReconciled = s.opts.Now()
 				}
 			}
+			endTick()
 		}
+
+		tick, endTick := context.WithTimeout(ctx, watchPhaseBudget)
 
 		if !s.prune() {
 			// NOTHING HELD, NOTHING TO RECONCILE: a pass begun over grants that have

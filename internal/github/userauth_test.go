@@ -248,6 +248,22 @@ func TestASpentRefreshTokenMeansSignInAgain(t *testing.T) {
 	}
 }
 
+// A REFRESH REFUSED FOR THE APP IS NOT THE PERSON REFUSED: only the refusals
+// measured to be the person's end their sign-in, since that ends every grant they
+// approved; an App's credentials GitHub does not take are could-not-tell.
+func TestARefreshRefusedForTheAppIsCouldNotTell(t *testing.T) {
+	t.Parallel()
+
+	for _, word := range []string{"incorrect_client_credentials", "unsupported_grant_type", "something_new"} {
+		g := newSignInGitHub(t)
+		g.tokenBody = `{"error":"` + word + `","error_description":"ghu_secret_echo"}`
+		_, err := g.auth().Refresh(t.Context(), UserToken{Access: "x", Refresh: "ghr_live"}, time.Now())
+		if err == nil || errors.Is(err, ErrSignInAgain) || strings.Contains(err.Error(), "ghu_secret_echo") {
+			t.Errorf("a refresh refused with %s: %v; want could-not-tell", word, err)
+		}
+	}
+}
+
 // A REFRESH WITH NO REFRESH TOKEN ASKS NOBODY.
 func TestARefreshWithoutARefreshTokenAsksNobody(t *testing.T) {
 	t.Parallel()

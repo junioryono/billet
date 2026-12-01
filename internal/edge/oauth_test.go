@@ -1945,8 +1945,8 @@ func TestEndsTheLedgerRefusedWaitOncePerGrantAndPerson(t *testing.T) {
 	r.tokens.mu.Unlock()
 
 	r.srv.pendMu.Lock()
-	waiting := len(r.srv.pending)
-	person := r.srv.pending["person 1001"]
+	waiting := len(r.srv.pendingPeople) + len(r.srv.pendingGrants)
+	person := r.srv.pendingPeople["1001"]
 	r.srv.pendMu.Unlock()
 	if waiting != 2 || !person.madeBy.Equal(later) {
 		t.Fatalf("%d ends wait, the person's at %s; want one grant's and the person's at %s", waiting,
@@ -1956,7 +1956,7 @@ func TestEndsTheLedgerRefusedWaitOncePerGrantAndPerson(t *testing.T) {
 	// STILL REFUSED: both wait on.
 	r.srv.retryEnds(t.Context())
 	r.srv.pendMu.Lock()
-	waiting = len(r.srv.pending)
+	waiting = len(r.srv.pendingPeople) + len(r.srv.pendingGrants)
 	r.srv.pendMu.Unlock()
 	if waiting != 2 {
 		t.Fatalf("a retry the ledger refused forgot an end: %d wait", waiting)
@@ -1967,7 +1967,7 @@ func TestEndsTheLedgerRefusedWaitOncePerGrantAndPerson(t *testing.T) {
 	r.tokens.mu.Unlock()
 	r.srv.retryEnds(t.Context())
 	r.srv.pendMu.Lock()
-	waiting = len(r.srv.pending)
+	waiting = len(r.srv.pendingPeople) + len(r.srv.pendingGrants)
 	r.srv.pendMu.Unlock()
 	if waiting != 0 {
 		t.Errorf("after the ledger came back %d ends wait", waiting)
@@ -2043,5 +2043,30 @@ func TestAProvidersFailureAtSignInIsCouldNotTell(t *testing.T) {
 		if cb.Code != tc.status || strings.Contains(cb.Body.String(), "sekrit") {
 			t.Errorf("a callback with error %s answered %d: %s", tc.err, cb.Code, cb.Body)
 		}
+	}
+}
+
+// THE QUEUE OF ENDS IS BOUNDED FOR GRANTS, NEVER FOR PEOPLE: past the bound a
+// grant's end is left to the fence, and a person's still waits; asked again, a
+// pass takes a bounded batch.
+func TestTheQueueOfEndsBoundsGrantsNotPeople(t *testing.T) {
+	t.Parallel()
+
+	r := newTokenRig(t, nil)
+	for i := range maxPendingEnds {
+		r.srv.pend(pendingEnd{id: fmt.Sprintf("%032x", i), why: EndTokenRevoked, by: "test"})
+	}
+	r.srv.pend(pendingEnd{id: fmt.Sprintf("%032x", maxPendingEnds), why: EndTokenRevoked, by: "test"})
+	r.srv.pend(pendingEnd{subjectID: "1001", madeBy: r.clock.Now(), by: "test"})
+
+	if people, grants := r.srv.waitingEnds(); people != 1 || grants != maxPendingEnds {
+		t.Errorf("%d people's and %d grants' ends wait; want the person's and %d grants'", people, grants,
+			maxPendingEnds)
+	}
+
+	r.srv.retryEnds(t.Context())
+	if people, grants := r.srv.waitingEnds(); people != 0 || grants != maxPendingEnds-retryBatch+1 {
+		t.Errorf("after one pass %d people's and %d grants' ends wait; want none and %d", people, grants,
+			maxPendingEnds-retryBatch+1)
 	}
 }

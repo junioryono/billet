@@ -53,6 +53,9 @@ func (accessCredential) String() string       { return "[redacted]" }
 func (accessCredential) GoString() string     { return "[redacted]" }
 func (accessCredential) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 
+// Format renders the credential [redacted] under every verb.
+func (accessCredential) Format(f fmt.State, _ rune) { writeRedacted(f) }
+
 // applyAccess sets an Access credential's headers on h; none for a nil one.
 func applyAccess(a *accessCredential, h http.Header) {
 	if a == nil {

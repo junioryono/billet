@@ -113,6 +113,14 @@ func login(ctx context.Context, env cli.Env, args []string) error {
 		return err
 	}
 
+	// WHOM THE TOKENS ACT FOR IS SAID, or a person could not see a sign-in that is
+	// not theirs. An edge that does not say has still made a grant, which is ended.
+	if a.Login == "" {
+		revokeAnswer(ctx, env, hc, accessCred, origin, &a)
+
+		return fmt.Errorf("%s did not say whom the sign-in acts for; it is older than this command", origin)
+	}
+
 	creds.AccessToken, creds.RefreshToken = webauth.Secret(a.AccessToken), webauth.Secret(a.RefreshToken)
 	creds.AccessExpiresAt = time.Now().Add(time.Duration(a.ExpiresIn) * time.Second)
 
@@ -126,19 +134,32 @@ func login(ctx context.Context, env cli.Env, args []string) error {
 	readErr := err
 	if err == nil {
 		replaced, readErr = loadCredentials(dir)
-		err = saveCredentials(dir, &creds)
+		err = saveFile(dir, &creds)
 	}
 	if err != nil {
-		// IN PLACE THOUGH THE WRITE SAID OTHERWISE (a rename done, the directory's
-		// sync not), the sign-in is kept and nothing is ended.
-		if kept, kerr := loadCredentials(dir); kerr == nil && kept.LoginID == creds.LoginID {
-			fmt.Fprintf(env.Stderr, "the sign-in was kept, but not proved durable (%v)\n", err)
-		} else {
-			// A GRANT WITH NOWHERE TO BE KEPT IS ENDED, or it would stand, counted
-			// against its person, held by nobody.
+		// WHAT THE FILE NOW HOLDS DECIDES, read back, never the write's error alone:
+		// a rename done and a sync failed leaves this sign-in in place.
+		kept, kerr := loadCredentials(dir)
+		switch {
+		case kerr == nil && kept.LoginID == creds.LoginID:
+			// IN PLACE BUT NOT PROVED DURABLE: kept, and the sign-in it replaced is
+			// left standing too, since a crash could bring its file back.
+			fmt.Fprintf(env.Stdout, "Signed in to %s as %s.\n", origin, a.Login)
+			fmt.Fprintf(env.Stderr, "the sign-in was kept, but not proved durable (%v); the one it replaced was "+
+				"not ended\n", err)
+
+			return nil
+		case kerr == nil || errors.Is(kerr, errNotSignedIn):
+			// PROVED NOT KEPT: another sign-in's file, or none, is in place. The new
+			// grant, held by nobody, is ended.
 			revokeAnswer(ctx, env, hc, accessCred, origin, &a)
 
 			return fmt.Errorf("keep the sign-in: %w", err)
+		default:
+			// COULD NOT TELL: nothing is ended, and the person is told what may stand.
+			return fmt.Errorf("keep the sign-in: %w; whether it was kept could not be read (%v), so nothing was "+
+				"ended: run `billet ws login` again, and an operator ends what stands with `billet sessions revoke`",
+				err, kerr)
 		}
 	}
 
@@ -302,7 +323,8 @@ func loopbackLogin(ctx context.Context, env cli.Env, hc *http.Client, access *ac
 			}
 
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-			words := "billet: signed in. You can close this page.\n"
+			words := "billet: the command has the sign-in's answer; your terminal says how it ended. You can " +
+				"close this page.\n"
 			if c.err != nil {
 				w.WriteHeader(http.StatusBadRequest)
 				words = "billet: " + c.err.Error() + "\n"
@@ -325,9 +347,15 @@ func loopbackLogin(ctx context.Context, env cli.Env, hc *http.Client, access *ac
 	defer func() { _ = srv.Close() }()
 
 	// THE ONE-SHOT ADDRESS, printed as opened: the request it leads to is in neither
-	// the opener's arguments nor this command's output.
-	fmt.Fprintf(env.Stdout, "Open this address in a browser on this machine to approve billet's command line:\n\n"+
-		"  %s\n\n", start)
+	// the opener's arguments nor this command's output. Opened twice it ends the
+	// sign-in, which the words say.
+	if noBrowser {
+		fmt.Fprintf(env.Stdout, "Open this address in a browser on this machine to approve billet's command line "+
+			"(it works once):\n\n  %s\n\n", start)
+	} else {
+		fmt.Fprintf(env.Stdout, "Approve billet's command line in the browser that opens. If none does, open this "+
+			"address in a browser on this machine instead (it works once):\n\n  %s\n\n", start)
+	}
 
 	if !noBrowser {
 		openBrowser(ctx, start)
@@ -362,6 +390,9 @@ func loopbackLogin(ctx context.Context, env cli.Env, hc *http.Client, access *ac
 	twice := opened > 1
 	decided = true
 	startMu.Unlock()
+	// CLOSED AT THE DECISION, so no browser is answered as though it were still to
+	// be made.
+	_ = srv.Close()
 	if twice {
 		revokeAnswer(ctx, env, hc, access, origin, &a)
 
@@ -389,6 +420,9 @@ func revokeAnswer(ctx context.Context, env cli.Env, hc *http.Client, access *acc
 	}
 }
 
+// saveFile installs a sign-in's file; a test makes it fail where it is told to.
+var saveFile = saveCredentials
+
 // canKeep says a sign-in can be kept in dir: its lock taken, nothing but a file
 // where the sign-in goes, and a private file made and removed beside it.
 func canKeep(ctx context.Context, dir string) error {
@@ -398,8 +432,16 @@ func canKeep(ctx context.Context, dir string) error {
 	}
 	defer unlock()
 
-	if info, err := os.Lstat(filepath.Join(dir, credentialsFile)); err == nil && !info.Mode().IsRegular() {
-		return fmt.Errorf("%s is not a file, so a sign-in cannot be kept there", filepath.Join(dir, credentialsFile))
+	// A FILE, A LINK (which the install replaces) OR NOTHING; a lookup that fails is
+	// could-not-tell, and refuses.
+	path := filepath.Join(dir, credentialsFile)
+	info, err := os.Lstat(path)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+	case err != nil:
+		return fmt.Errorf("whether a sign-in can be kept at %s could not be read: %w", path, err)
+	case !info.Mode().IsRegular() && info.Mode()&os.ModeSymlink == 0:
+		return fmt.Errorf("%s is not a file, so a sign-in cannot be kept there", path)
 	}
 
 	probe, err := os.CreateTemp(dir, ".ws-*.probe")
@@ -407,9 +449,15 @@ func canKeep(ctx context.Context, dir string) error {
 		return fmt.Errorf("a sign-in cannot be kept in %s: %w", dir, err)
 	}
 	name := probe.Name()
-	_ = probe.Close()
+	closeErr := probe.Close()
+	if err := os.Remove(name); err != nil {
+		return fmt.Errorf("a sign-in cannot be kept in %s: %w", dir, err)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("a sign-in cannot be kept in %s: %w", dir, closeErr)
+	}
 
-	return os.Remove(name)
+	return nil
 }
 
 // openBrowser asks the desktop to open target. Failing is not an error: the
@@ -452,6 +500,9 @@ type deviceAnswer struct {
 func (deviceAnswer) String() string       { return "[redacted]" }
 func (deviceAnswer) GoString() string     { return "[redacted]" }
 func (deviceAnswer) LogValue() slog.Value { return slog.StringValue("[redacted]") }
+
+// Format renders an answer [redacted] under every verb.
+func (deviceAnswer) Format(f fmt.State, _ rune) { writeRedacted(f) }
 
 // deviceLogin is the device authorization grant (RFC 8628): a code the person
 // enters in a browser anywhere, and polling until they approve it.

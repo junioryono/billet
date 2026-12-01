@@ -137,6 +137,12 @@ func signedIn(ctx context.Context, env cli.Env, server string) (*client, error) 
 		}
 	}
 
+	// A SIGN-IN WITH NO LOGIN ID cannot be told from the next one, so a command
+	// could go on as whoever signed in after it began: it is signed in again.
+	if creds.LoginID == "" {
+		return nil, fmt.Errorf("the sign-in to %s is from an older billet ws; run `billet ws login` again", creds.Server)
+	}
+
 	return clientFor(ctx, env, dir, &creds)
 }
 
@@ -205,6 +211,10 @@ func (client) String() string       { return "[redacted]" }
 func (client) GoString() string     { return "[redacted]" }
 func (client) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 
+// Format renders a client [redacted] under every verb: fmt's diagnostic for a verb
+// that does not fit would otherwise walk its fields.
+func (client) Format(f fmt.State, _ rune) { writeRedacted(f) }
+
 // tokenAnswer is the token endpoint's answer.
 type tokenAnswer struct {
 	AccessToken  string `json:"access_token"`
@@ -221,6 +231,9 @@ type tokenAnswer struct {
 func (tokenAnswer) String() string       { return "[redacted]" }
 func (tokenAnswer) GoString() string     { return "[redacted]" }
 func (tokenAnswer) LogValue() slog.Value { return slog.StringValue("[redacted]") }
+
+// Format renders an answer [redacted] under every verb.
+func (tokenAnswer) Format(f fmt.State, _ rune) { writeRedacted(f) }
 
 // postToken posts form to the token endpoint and reads its answer, which is JSON
 // whatever its status.
@@ -255,11 +268,6 @@ func postToken(ctx context.Context, hc *http.Client, access *accessCredential, s
 	switch {
 	case resp.StatusCode == http.StatusOK && (a.Error != "" || a.AccessToken == "" || a.RefreshToken == ""):
 		return tokenAnswer{}, fmt.Errorf("%s's token endpoint answered no token", server)
-	case resp.StatusCode == http.StatusOK && a.Login == "":
-		// WHOM THE TOKENS ACT FOR IS SAID, or a person could not see a sign-in that
-		// is not theirs; an edge that does not say is older than this command.
-		return tokenAnswer{}, fmt.Errorf("%s did not say whom the sign-in acts for; it is older than this command",
-			server)
 	case resp.StatusCode >= http.StatusInternalServerError:
 		// WHATEVER IT SAYS: a server that failed, or a proxy in front of one, has not
 		// refused anything, however its body reads.
@@ -284,7 +292,7 @@ func (c *client) token(ctx context.Context) (webauth.Secret, error) {
 	if err != nil {
 		return "", err
 	}
-	if fresh.Server != c.creds.Server || fresh.LoginID != c.creds.LoginID {
+	if fresh.Server != c.creds.Server || fresh.LoginID == "" || fresh.LoginID != c.creds.LoginID {
 		return "", errors.New("the sign-in changed while this command ran; run it again")
 	}
 	c.creds = fresh

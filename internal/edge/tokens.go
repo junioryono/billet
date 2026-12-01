@@ -349,19 +349,30 @@ func (s *Server) lookTokens(ctx context.Context, since time.Time, after string, 
 
 // reconcileTokens reads the row of every token with a request in flight and ends
 // those that no longer stand: an end committed later than the watch's overlap, or
-// stamped by a clock further behind, is still seen. A read that fails ends nothing.
-func (s *Server) reconcileTokens(ctx context.Context, now time.Time) {
+// stamped by a clock further behind, is still seen. A read that fails ends nothing,
+// and the answer says whether every row was read, so a pass its budget cut short
+// is run again rather than counted done.
+func (s *Server) reconcileTokens(ctx context.Context, now time.Time) bool {
+	whole := true
+
 	for _, id := range s.inflight.ids() {
+		if ctx.Err() != nil {
+			return false
+		}
+
 		t, err := s.opts.Tokens.Store.ByID(ctx, id)
 		switch {
 		case errors.Is(err, ErrNoToken):
 			s.inflight.end(id)
 		case err != nil:
 			s.opts.Log.Warn("a token in use could not be read", "token", id, "error", err)
+			whole = false
 		case !t.standsAt(now), s.fenced(&t):
 			s.inflight.end(id)
 		}
 	}
+
+	return whole
 }
 
 // fenceTokensOf refuses, in this process and from now, every grant of a person
@@ -454,20 +465,15 @@ type pendingEnd struct {
 	why, by       string
 }
 
-func (e pendingEnd) key() string {
-	if e.id != "" {
-		return "grant " + e.id
-	}
-
-	return "person " + e.subjectID
-}
-
-// maxPendingEnds bounds the ends waiting to be asked again, one a grant or a
-// person; past it a new one is logged and left to this process's fence alone.
-// retryCallBudget bounds one ask, and retryPassBudget one pass over them, so the
-// watch that carries revocations is never held by a ledger that does not answer.
+// maxPendingEnds bounds the grants' ends waiting to be asked again; past it a new
+// one is logged and left to this process's fence, its client having been answered
+// 503. A person's end is never dropped: there is one a person. retryBatch bounds
+// how many are asked in one pass, retryCallBudget one ask and retryPassBudget the
+// pass, so the watch that carries revocations is never held by a ledger that does
+// not answer.
 const (
 	maxPendingEnds  = 1024
+	retryBatch      = 64
 	retryCallBudget = 2 * time.Second
 	retryPassBudget = 5 * time.Second
 )
@@ -478,45 +484,64 @@ func (s *Server) pend(e pendingEnd) {
 	s.pendMu.Lock()
 	defer s.pendMu.Unlock()
 
-	if s.pending == nil {
-		s.pending = map[string]pendingEnd{}
-	}
-
-	k := e.key()
-	if was, ok := s.pending[k]; ok {
-		if e.madeBy.After(was.madeBy) {
-			s.pending[k] = e
+	if e.id == "" {
+		if s.pendingPeople == nil {
+			s.pendingPeople = map[string]pendingEnd{}
+		}
+		if was, ok := s.pendingPeople[e.subjectID]; !ok || e.madeBy.After(was.madeBy) {
+			s.pendingPeople[e.subjectID] = e
 		}
 
 		return
 	}
 
-	// A PERSON'S END IS NEVER DROPPED: there is one a person, and its rows would
-	// count against them; a grant's, whose client was answered 503, is bounded.
-	if e.id != "" && len(s.pending) >= maxPendingEnds {
+	if s.pendingGrants == nil {
+		s.pendingGrants = map[string]pendingEnd{}
+	}
+	if _, ok := s.pendingGrants[e.id]; ok {
+		return
+	}
+	if len(s.pendingGrants) >= maxPendingEnds {
 		s.opts.Log.Warn("an end the ledger did not take is not asked again: too many wait; this process "+
-			"refuses what it names until it restarts", "end", k)
+			"refuses the grant until it restarts", "token", e.id)
 
 		return
 	}
-
-	s.pending[k] = e
+	s.pendingGrants[e.id] = e
 }
 
-// retryEnds asks the ledger again for the ends it did not take, within a pass's
-// budget, forgetting each one it takes unless a later one replaced it meanwhile.
+// waitingEnds is how many ends wait: people's, then grants'.
+func (s *Server) waitingEnds() (int, int) {
+	s.pendMu.Lock()
+	defer s.pendMu.Unlock()
+
+	return len(s.pendingPeople), len(s.pendingGrants)
+}
+
+// retryEnds asks the ledger again for a batch of the ends it did not take, people's
+// first, within a pass's budget, forgetting each one it takes unless a later one
+// replaced it meanwhile.
 func (s *Server) retryEnds(ctx context.Context) {
 	s.pendMu.Lock()
-	waiting := make([]pendingEnd, 0, len(s.pending))
-	for _, e := range s.pending {
-		waiting = append(waiting, e)
+	batch := make([]pendingEnd, 0, retryBatch)
+	for _, e := range s.pendingPeople {
+		if len(batch) == retryBatch {
+			break
+		}
+		batch = append(batch, e)
+	}
+	for _, e := range s.pendingGrants {
+		if len(batch) == retryBatch {
+			break
+		}
+		batch = append(batch, e)
 	}
 	s.pendMu.Unlock()
 
 	pass, cancel := context.WithTimeout(ctx, retryPassBudget)
 	defer cancel()
 
-	for _, e := range waiting {
+	for _, e := range batch {
 		if pass.Err() != nil {
 			return
 		}
@@ -535,8 +560,10 @@ func (s *Server) retryEnds(ctx context.Context) {
 		}
 
 		s.pendMu.Lock()
-		if now, ok := s.pending[e.key()]; ok && !now.madeBy.After(e.madeBy) {
-			delete(s.pending, e.key())
+		if e.id != "" {
+			delete(s.pendingGrants, e.id)
+		} else if now, ok := s.pendingPeople[e.subjectID]; ok && !now.madeBy.After(e.madeBy) {
+			delete(s.pendingPeople, e.subjectID)
 		}
 		s.pendMu.Unlock()
 	}
