@@ -108,7 +108,7 @@ func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, plan
 			return nil, errors.New("server.edge.previews: no node wire is served to reach a workspace through")
 		}
 
-		previews = newEdgePreviews(a, plane, log)
+		previews = newEdgePreviews(a, plane, cfg.Server.Workspaces, log)
 		opts.Previews = &edge.PreviewOptions{Domain: e.Previews.Domain, Parse: e.ParsePreviewHost,
 			Origin: e.PreviewOrigin, Source: previews}
 	}

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/junioryono/billet/internal/alloc"
+	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/edge"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/nodeplane"
@@ -24,9 +25,7 @@ type edgePreviews struct {
 	a     previewLedger
 	plane previewStreams
 	log   *slog.Logger
-	// ports is the ports a workspace lets a preview reach. None until #976 records a
-	// workspace's network: then it is workspace.ParseNetwork(ws.Network), narrowed to
-	// what the configuration still covers, and could-not-tell offers none.
+	// ports is the ports a workspace lets a preview reach (previewPorts).
 	ports func(workspace.Workspace) []uint16
 	now   func() time.Time
 
@@ -72,13 +71,48 @@ var (
 	_ previewStreams = (*nodeplane.Plane)(nil)
 )
 
-func newEdgePreviews(a previewLedger, plane previewStreams, log *slog.Logger) *edgePreviews {
-	return &edgePreviews{a: a, plane: plane, log: log, ports: noPreviewPorts, now: time.Now,
-		bound: map[*previewBound]struct{}{}, touched: map[string]time.Time{}}
+func newEdgePreviews(a previewLedger, plane previewStreams, configured *config.WorkspacesConfig,
+	log *slog.Logger,
+) *edgePreviews {
+	p := &edgePreviews{a: a, plane: plane, log: log, now: time.Now, bound: map[*previewBound]struct{}{},
+		touched: map[string]time.Time{}}
+	p.ports = func(ws workspace.Workspace) []uint16 { return previewPorts(ws, configured, log) }
+
+	return p
 }
 
-// noPreviewPorts offers no port of any workspace: the zero value, never everything.
-func noPreviewPorts(workspace.Workspace) []uint16 { return nil }
+// previewPorts is the ports a workspace lets a preview reach: those its recorded network
+// names (#976) that server.workspaces.network still names, so a narrowed configuration
+// ends a preview at once rather than at the workspace's next launch. A workspace recorded
+// with no network, one whose record does not read, and a deployment with no workspaces
+// configured offer none: what cannot be read is never everything.
+func previewPorts(ws workspace.Workspace, configured *config.WorkspacesConfig, log *slog.Logger) []uint16 {
+	if configured == nil || configured.Network == nil {
+		return nil
+	}
+
+	recorded, err := workspace.ParseNetwork(ws.Network)
+
+	switch {
+	case errors.Is(err, workspace.ErrNoNetwork):
+		return nil
+	case err != nil:
+		log.Warn("a workspace's recorded network does not read; it offers no preview", "workspace", ws.ID,
+			"error", err)
+
+		return nil
+	}
+
+	var ports []uint16
+
+	for _, port := range recorded.PreviewPorts {
+		if slices.Contains(configured.Network.PreviewPorts, port) {
+			ports = append(ports, port)
+		}
+	}
+
+	return ports
+}
 
 var _ edge.PreviewSource = (*edgePreviews)(nil)
 

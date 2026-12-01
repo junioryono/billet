@@ -61,7 +61,7 @@ A bearer token must be signed by the issuer (RS256, ES256 or EdDSA), name `audie
 
 ## A workspace's previews
 
-The edge serves each preview port of each running workspace at an origin of its own, `https://p<port>-<workspace id>.<domain>`, on the same listener ([ADR-040](../reference/decisions/adr-040-relay-channel-and-preview-edge.md)). The bytes reach the workspace through the relay channel its node dialled, so no node opens a port for them. A preview is its owner's alone. Only a port the workspace's network lists is reachable, and until workspaces record their network (#976), none is.
+The edge serves each preview port of each running workspace at an origin of its own, `https://p<port>-<workspace id>.<domain>`, on the same listener ([ADR-040](../reference/decisions/adr-040-relay-channel-and-preview-edge.md)). The bytes reach the workspace through the relay channel its node dialled, so no node opens a port for them. A preview is its owner's alone. Only a port the workspace's network lists, and `server.workspaces.network.preview_ports` still allows, is reachable.
 
 1. **Choose a domain that serves nothing but previews**, on a registrable domain of its own: `previews-acme.net`, not `previews.acme.com` beside `billet.acme.com`. The edge refuses a domain that is the public origin's host, around it, inside it, or shares its registrable domain, because a preview runs a workspace's code, and that code must reach no cookie of the control plane's.
 2. **Point a wildcard DNS record** (`*.previews-acme.net`) at the edge.
@@ -81,9 +81,10 @@ server:
 Behind a proxy that terminates TLS for the edge, leave `previews.tls` out and route `*.<domain>` to the same edge port; the proxy must pass `Host` through unchanged. On a loopback `http` edge for a browser on the same machine, use a domain under `localhost` (`previews.localhost`), which browsers resolve to this machine.
 
 **How a person reaches a preview.**
-- They open its URL. The edge sends the browser to the control plane's origin, which checks the signed-in person against the workspace. The browser then comes back with a one-time code, and is given a cookie for that preview alone.
+- They open its URL. The edge sends the browser to the control plane's origin, which checks the signed-in person against the workspace. The browser then comes back with a one-time code, which only that browser can redeem, and is given a cookie for that preview alone. A link holding a code works for nobody else.
 - The preview's session is bound to the person's control-plane session. Signing out, a revocation, a grant that no longer sees the workspace's repository, or the session's expiry ends it, and so does the workspace being suspended, moved or destroyed.
-- What reaches the application is the person's request without billet's credentials: its cookies, a billet API token or a trusted issuer's bearer token, and a Cloudflare Access front end's headers and cookie. The application's own cookies and `Authorization` pass through.
+- What reaches the application is the person's request without billet's credentials: its cookies, a billet token or a trusted issuer's bearer token, and a Cloudflare Access front end's headers and cookies. The application's own cookies and `Authorization` pass through, and so do requests from its other preview ports; a request from another workspace's preview is refused.
+- Every answer is sent `Cache-Control: private, no-store`, so put no shared cache in front of the preview domain expecting to keep anything.
 
 ## Sessions and revoking them
 

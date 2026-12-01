@@ -80,6 +80,7 @@ func TestPreviewsRefuseWhatWouldShareASiteWithTheControlPlane(t *testing.T) {
 		"uppercase":            {"previews:\n  domain: Previews.Example-Preview.net\n  tls: {cert_file: /a, key_file: /b}\n", "lowercase"},
 		"trailing dot":         {"previews:\n  domain: previews.example-preview.net.\n  tls: {cert_file: /a, key_file: /b}\n", "dot"},
 		"an address":           {"previews:\n  domain: 10.0.0.1\n  tls: {cert_file: /a, key_file: /b}\n", "address"},
+		"a single label":       {"previews:\n  domain: previews\n  tls: {cert_file: /a, key_file: /b}\n", "single label"},
 		"a bad label":          {"previews:\n  domain: pre_views.example.net\n  tls: {cert_file: /a, key_file: /b}\n", "not a DNS name"},
 		"the public host":      {"previews:\n  domain: billet.example.com\n  tls: {cert_file: /a, key_file: /b}\n", "around it"},
 		"around the host":      {"previews:\n  domain: example.com\n  tls: {cert_file: /a, key_file: /b}\n", "around it"},
@@ -118,6 +119,11 @@ func TestAPublicSuffixDomainIsItsOwnSite(t *testing.T) {
 
 	if sameSite("billet.example.com", "previews.example-preview.net") {
 		t.Error("two registrable domains were taken for one site")
+	}
+
+	// A NAME THE LIST CANNOT GIVE A REGISTRABLE DOMAIN IS NOT PROVED APART: co.uk has none.
+	if !sameSite("co.uk", "previews.co.uk") {
+		t.Error("a host the list cannot place was taken for another site")
 	}
 }
 

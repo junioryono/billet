@@ -1,6 +1,6 @@
 # ADR-040: A relay channel the node dials, and a preview edge in front of it
 
-Proposed, 2026-11-30. Issue #511, building [ADR-017](adr-017-workspaces.md)'s "Access". It is built in three parts. The relay channel (wire 57) is built: a node dials it after registering, and the plane opens a job's terminal, a workspace's terminal and a workspace's preview port on it. The preview edge is built, apart from what #976 fills: until a workspace's network is recorded, no workspace offers a preview port, and a preview of any is no preview. The OAuth callback broker with attach over the edge follows, and each part's paragraphs below say whether it is built.
+Proposed, 2026-11-30. Issue #511, building [ADR-017](adr-017-workspaces.md)'s "Access". It is built in three parts. The relay channel (wire 57) is built: a node dials it after registering, and the plane opens a job's terminal, a workspace's terminal and a workspace's preview port on it. The preview edge is built, over #976's per-workspace network. The OAuth callback broker with attach over the edge follows, and each part's paragraphs below say whether it is built.
 
 ## Context
 
@@ -52,40 +52,46 @@ The vocabulary is closed. A kind the node does not know is refused by its own co
 - A node below 57 dials none. A job's terminal there still goes by `CommandAttach`, and a workspace's terminal or preview answers that it is not offered.
 - An older plane answers the route with a bare 404, so a node dials only at the version it negotiated.
 
-### The preview edge (built; its ports and its guest's URLs follow #976)
+### The preview edge (built; its guest's URLs follow with attach)
 
 **Previews are served by the control plane's edge (ADR-035), on a domain of their own.**
 - `server.edge.previews` names a domain that serves nothing but previews, and its wildcard certificate.
-- The domain may not share the public origin's registrable domain, unless the domain is itself a public suffix.
-- It belongs on the Public Suffix List, so that one workspace's origin cannot set cookies for another's. `billet check` says whether the bundled list has it.
-- The edge serves the domain on its one listener and picks the certificate by SNI. A request's `Host`, which must agree with the SNI, routes it to the preview handler. That handler is the only place the edge routes by `Host`; everywhere else `Host` still decides nothing.
+- The domain may not share the public origin's registrable domain, unless the domain is itself a public suffix. The public origin's host is compared in its ASCII form, as a browser compares it, and a host the bundled list cannot give a registrable domain is taken for the same site: what cannot be proved apart is refused. A single label is refused, since no browser separates sites by one.
+- It belongs on the Public Suffix List, so that one workspace's origin cannot set cookies for another's. `billet check` says whether the bundled list has it, and whether the certificate names `*.<domain>` exactly; a certificate it cannot read is could-not-tell, never a mismatch.
+- The edge serves the domain on its one listener and picks the certificate by SNI. **The domain is reserved whole**: a request whose `Host` or SNI is the domain or under it goes to the preview handler and never to the control plane's routes; a name under it that is no preview's answers 404, and a `Host` that differs from the SNI answers 421 in either direction. That handler is the only place the edge routes by `Host`; everywhere else `Host` still decides nothing.
 
 **A preview's host carries its workspace's id and its port, never its name.** The host is `p<port>-<workspace id>.<domain>`. A workspace's name is free again after it is destroyed, and an origin must never be reassigned. Each port is an origin of its own.
 
 **A preview session is handed off from a control-plane session.**
-- **The redirect.** A browser arriving at a preview with no preview session is sent to the control plane's own origin.
-- **The check.** There, the session cookie's person is checked against the workspace: the owner, by GitHub's numeric id, on a grant that still sees the repository, and only on a port the workspace's network permits. Only the session cookie authorises it: a bearer token is refused, a person with no session is sent to sign in with GitHub and back, and a principal with no GitHub id (an issuer's) is refused until accounts are linked (#969). A workspace the person may not preview is one that does not exist (404); one not running says so (409); a ledger that cannot answer is could-not-tell (503).
-- **The ports.** A workspace's preview ports are #976's per-workspace `workspaces.network.preview_ports`, the one authorising list, narrowed to what the configuration still covers (`Network.Within`). Until #976 records a workspace's network, a workspace offers none: no ports is no preview, never every port.
-- **The code.** The edge mints a single-use code that lasts a minute, and the browser redeems it on the preview's own host for a `__Host-` cookie there.
-- **What it is bound to.** The preview session is held in the controller's memory only, like the person's GitHub token, and is bound to its parent session: every preview request reads the parent again, so signing out, a revocation, a narrowed grant or the parent's expiry ends it.
+- **The redirect.** A browser navigating to a preview with no preview session is given a hand-off secret on the preview's host, in an `HttpOnly` cookie that lasts two minutes, and sent to the control plane's own origin with the secret's hash. Anything that is not a navigation is refused.
+- **The check.** There, the session cookie's person is checked against the workspace: the owner, by GitHub's numeric id, on a grant that still sees the repository, and only on a port the workspace offers. Only the session cookie authorises it: a bearer token is refused, a person with no session is sent to sign in with GitHub and back, and a principal with no GitHub id (an issuer's) is refused until accounts are linked (#969). A workspace the person may not preview is one that does not exist (404); one not running says so (409); a ledger that cannot answer is could-not-tell (503).
+- **The ports.** A workspace offers the ports its recorded network names (#976's `workspaces.network.preview_ports`, the one authorising list) that `server.workspaces.network.preview_ports` still names, so a narrowed configuration ends a preview at once rather than at the workspace's next launch. A workspace recorded with no network, a record that does not read, and a deployment with no workspaces configured offer none: no ports is no preview, never every port.
+- **The code.** The edge mints a single-use code that lasts a minute, bound to the hand-off secret's hash, and the browser redeems it on the preview's own host for a `__Host-` cookie there. **Only the browser that began the hand-off can redeem it**: the code is in a URL a guest's script or service worker can see, and the secret is in a cookie neither can read, so a code carried to another browser, or into a link sent to another person, redeems nothing. A code is spent by any attempt, refused or not.
+- **What it is bound to.** The preview session is held in the controller's memory only, like the person's GitHub token, and is bound to its parent session: every preview request reads the parent again, and an open stream is authorised again at every recheck interval while it runs, so signing out, a revocation, a narrowed grant or the parent's expiry ends it without a second request.
 - **Its basis.** It records the basis it was granted on (`owner`), so a later share list widens it without a new format.
-- **What it can never reach.** A preview session cannot authorise anything on the control plane's origin, because its cookie never reaches it.
+- **What it can never reach.** A preview session cannot authorise anything on the control plane's origin, because its cookie never reaches it. A parent holds one preview session per preview host, opening it again replaces the last, and at most 32 hand-offs and 32 sessions at once.
+
+**A preview is driven only from its own workspace.** A request whose `Origin` is another workspace's preview, a sibling on the same site when the domain is off the Public Suffix List, is refused; so is a WebSocket from any origin but a preview of the same workspace. A request from a site outside the domain carries no preview cookie (`SameSite=Lax`), and is the application's to judge.
 
 **The edge strips billet's credentials, and passes the application's.** Before anything reaches the guest, the edge removes:
-- billet's own cookies, the preview cookie included;
-- an `Authorization` header carrying a credential the edge would accept: a billet API token (`bat_…`) or a bearer token from an issuer this control plane trusts;
-- the credentials a front end in front of the edge attaches: Cloudflare Access's `Cf-Access-Jwt-Assertion`, `CF-Access-Client-Id` and `CF-Access-Client-Secret` headers, and its `CF_Authorization` cookie.
+- billet's own cookies, the preview and hand-off cookies included, and the session's `X-Billet-CSRF` header;
+- every `Authorization` header when any of them carries a credential the edge would accept: a billet token (`bat_…`, or a refresh token `brt_…`) or a bearer token from an issuer this control plane trusts, the scheme read in any case and after a space or a tab;
+- the credentials a front end in front of the edge attaches: every header beginning `Cf-Access-` (Cloudflare Access's `Cf-Access-Jwt-Assertion`, `Cf-Access-Client-Id`, `Cf-Access-Client-Secret` and `Cf-Access-Token`), and its `CF_Authorization` and `CF_AppSession` cookies;
+- every `X-Forwarded-` header and `Forwarded` a browser or a hop before wrote: the edge writes `X-Forwarded-For`, `X-Forwarded-Host` and `X-Forwarded-Proto` itself, the last the preview origin's scheme.
 
-A later front end is added to that list deliberately. The application's own cookies and its own `Authorization` reach it unchanged, since an application's API authenticates with them. A response's `Set-Cookie` using one of billet's names is dropped.
+A later front end is added to that list deliberately. The application's own cookies and its own `Authorization` reach it unchanged, since an application's API authenticates with them. A response's `Set-Cookie` using one of billet's names is dropped, an informational response's included; every response is sent `Cache-Control: private, no-store`, since a preview is its owner's alone; a guest's headers are bounded at 64 KiB and must begin within five minutes; and a protocol switch to anything but what the request asked for is refused, its stream closed.
 
 **A stream lasts as long as its authorisation and its assignment.**
 - Every preview stream is opened under the preview session's grant and the workspace's binding to the compute it runs on, which is ADR-017's "assignment generation" here.
-- A suspend, a resume onto another compute, a workspace that stops running, or a ledger read that fails ends the stream: ADR-017's "an unknown result stops forwarding".
-- One failed read therefore ends every open stream, and a person reconnects.
-- Keep-alive connections belong to the preview session's binding, never to a request, so a pooled one dies with it.
-- A preview session runs at most 64 requests at once, and every preview together at most 512, so previews' long connections never take what sign-in and the API are served with. A preview's response is not bound by the edge's own read and write timeouts: its authorisation and its binding end it.
+- A suspend, a resume onto another compute, a workspace that stops running or no longer lists the port, or a ledger read that fails or takes longer than ten seconds ends the stream: ADR-017's "an unknown result stops forwarding".
+- One failed read therefore ends every open stream, those bound while it ran included, and a person reconnects.
+- Keep-alive connections belong to the preview session's binding, never to a request, so a pooled one dies with it. A binding nothing has used for five minutes is closed, and its workspace is no longer watched; the next request binds it again. An expired preview session is forgotten and what it opened ended, and one ended for good binds nothing again.
+- A preview session runs at most 64 requests at once, and every preview together at most 512, taken before anything is read, so previews' long connections never take what sign-in and the API are served with. A preview's response is not bound by the edge's own read and write timeouts: its authorisation and its binding end it, and when either does, a write or read blocked on a browser that stopped reading is interrupted, a WebSocket's connection closed.
+- Every request a preview serves marks its workspace in use at most once a minute, beside the request, so idle warnings see a preview in use however its connections are reused.
 
-**What an application learns of its own URLs** (follows #976, which carries a workspace's network to its node). Each preview's URL reaches the guest's metadata under `previews` with its port. The guest agent writes the URLs to `/run/billet/previews.json` and `/run/billet/previews.env`, so an application can set its own redirect URLs and CORS origins.
+**What an application learns of its own URLs** (follows with attach, which writes the guest's metadata beside it). Each preview's URL reaches the guest's metadata under `previews` with its port. The guest agent writes the URLs to `/run/billet/previews.json` and `/run/billet/previews.env`, so an application can set its own redirect URLs and CORS origins.
+
+**On a loopback edge**, which serves plain HTTP for a browser on the same machine, the preview, hand-off and session cookies are set without `Secure` and without the `__Host-` prefix, as every edge cookie is there; everything else above holds.
 
 ### Attach over the edge, and the OAuth callback broker (proposed)
 
@@ -124,4 +130,4 @@ Three of ADR-017's five public endpoints are described here: the preview edge, a
 
 - A node holds one more connection to its controller. A channel keeps its permit on the wire's operational connection budget for its whole life, so the budget is 1024 rather than 512, which holds ADR-023's 256 hosts with room.
 - A controller restart ends every terminal and preview stream, and the nodes dial the next controller within seconds. A person reconnects; nothing the workspace runs is touched.
-- Previews and workspace attach work only where a backend runs workspaces. Until #976 lands, that is billet's simulated backend, on which the whole chain is proved end to end; Firecracker's half (the namespace dial, #510) is measured on its own.
+- Previews and workspace attach work only where a backend runs workspaces. The whole chain, from sign-in at the edge through the hand-off and the node's relay channel to a guest's port, a suspend and a revocation ending an open stream, is proved end to end on billet's simulated backend; Firecracker's half (the namespace dial, #510) is measured on its own, and a real Firecracker workspace served through the edge is not yet.
