@@ -68,17 +68,32 @@ const (
 	RefusedServices = "services"
 	// RefusedUnsupported: the guest's platform cannot make a fork unique at all.
 	RefusedUnsupported = "unsupported"
+	// RefusedUnsettled: the guest's boot could not be proved finished, so what it runs
+	// cannot be judged.
+	RefusedUnsettled = "unsettled"
 )
 
 // refusals is the closed set a node reads.
 var refusals = map[string]bool{
 	RefusedReseed: true, RefusedClock: true, RefusedIdentity: true, RefusedServices: true,
-	RefusedUnsupported: true,
+	RefusedUnsupported: true, RefusedUnsettled: true,
 }
 
 // maxLine bounds a line either end reads: the other end is not trusted to stop. A
-// fork's proof is its longest, a word and four digests.
+// fork's proof is its longest, a word, four digests and its clock.
 const maxLine = 128
+
+// ClockTolerance is how far a fork's clock may be from its node's when its proof
+// arrives: the guest reads its clock as it writes the proof, so the gap is the line's
+// passage, microseconds over vsock, plus whatever delayed it, which only makes a
+// correct clock look slow, and a refusal is the safe side of that.
+const ClockTolerance = time.Second
+
+// ProveBound is the most a fork's barrier may take: the guest gives a connection that
+// asked for a proof this long to answer it, rather than a line's bound, and a node
+// waits a little longer for it. Measured on ubuntu-01, the reference image's barrier
+// took seconds (#938); the rest is a slow guest's margin.
+const ProveBound = 2 * time.Minute
 
 // digestLen is the length of each identity digest, in lowercase hexadecimal.
 const digestLen = 16
@@ -114,8 +129,8 @@ func Final(err error) bool {
 
 // Identity is what a fork proved it holds of its own: the first 16 hexadecimal digits
 // of the sha256 of its machine id, its SSH host keys, its hostname and its Docker
-// engine's identity. Each differs from the golden's, which the guest checked; a node
-// tells forks apart by them.
+// engine's identity. Each differs from the golden's, which the guest checked; the node
+// records them beside the fork, which is how a test tells forks apart.
 type Identity struct {
 	MachineID, HostKeys, Hostname, Docker string
 }
@@ -250,17 +265,35 @@ func ProveUnique(stream io.ReadWriter, now func() time.Time) (Identity, error) {
 		return Identity{}, fmt.Errorf("guesthold: read the fork's proof: %w", err)
 	}
 
+	arrived := now()
+
 	word, rest, _ := strings.Cut(answer, " ")
 
-	switch word {
-	case Unique:
-		id, err := ParseIdentity(rest)
+	switch {
+	case answer == Released:
+		return Identity{}, ErrReleasedUnproved
+	case word == Unique:
+		digests, clock, _ := strings.Cut(rest, " clock ")
+
+		id, err := ParseIdentity(digests)
 		if err != nil {
 			return Identity{}, fmt.Errorf("%w: %w", ErrNotHeld, err)
 		}
 
+		// THE FORK'S CLOCK, JUDGED HERE AS IT ARRIVES: the guest set it from a time this
+		// node wrote before the barrier ran, which a delay before the guest read it would
+		// leave stale; read as it answered, it is wrong now or it is right.
+		guest, ok := nodeTime(clock)
+		if !ok {
+			return Identity{}, fmt.Errorf("%w: a proof carries the fork's clock", ErrNotHeld)
+		}
+
+		if d := arrived.Sub(guest); d > ClockTolerance || d < -ClockTolerance {
+			return Identity{}, refusalOf(ErrNotUnique, RefusedClock)
+		}
+
 		return id, nil
-	case NotUnique:
+	case word == NotUnique:
 		return Identity{}, refusalOf(ErrNotUnique, rest)
 	default:
 		// NEVER QUOTED: the line is the guest's.
@@ -281,6 +314,10 @@ func ReleaseHeld(stream io.ReadWriter) error {
 
 	if first == Released {
 		return nil
+	}
+
+	if word, reason, _ := strings.Cut(first, " "); word == Unfit {
+		return refusalOf(ErrUnfit, reason)
 	}
 
 	if first != Held {
@@ -305,7 +342,8 @@ func AnswerReleased(stream io.Writer) error {
 	return nil
 }
 
-// nodeTime reads the node's time as "unique" carries it, in nanoseconds since the epoch.
+// nodeTime reads a time as a line carries it, in nanoseconds since the epoch: the
+// node's in its question, the fork's in its proof.
 func nodeTime(s string) (time.Time, bool) {
 	ns, err := strconv.ParseInt(s, 10, 64)
 	if err != nil || ns <= 0 {
@@ -316,44 +354,52 @@ func nodeTime(s string) (time.Time, bool) {
 }
 
 // Fork is what a guest at its hold knows of being made unique: whether it could be a
-// golden at all, and the barrier that makes a fork of it unique, run once, the first
-// time a node asks, and answered the same every time after.
+// golden at all, and the barrier that makes a fork of it unique, run each time a node
+// asks until it passes, and that pass answered every time after.
 type Fork struct {
-	// Unfit, asked on every connection, says why this guest cannot be a golden, one of
-	// the closed set, or nothing: an unfit guest answers "unfit" rather than "held", and
-	// is never captured or released. Asked each time, so what runs when a node asks is
-	// what is judged. Nil is a guest with nothing to judge.
+	// Unfit, asked on every connection until the fork has proved itself, says why this
+	// guest cannot be a golden, one of the closed set, or nothing: an unfit guest
+	// answers "unfit" rather than "held", and is never captured or released. Asked each
+	// time, so what runs when a node asks is what is judged. Nil is a guest with nothing
+	// to judge.
 	Unfit func() string
 	// Prove makes the fork unique against the node's time, received at the instant
 	// given, and answers its identity, or why it could not.
 	Prove func(host time.Time, received time.Time) (Identity, string)
 
-	mu      sync.Mutex
-	asked   bool
-	id      Identity
-	refusal string
+	mu     sync.Mutex
+	passed bool
+	id     Identity
 }
 
-// prove runs the barrier the first time it is asked, and answers what that run did
-// every time.
+// prove runs the barrier until it passes, and answers that pass every time after.
+//
+// ONLY A PASS IS KEPT: a refusal is final at the node, which asks no more, and one
+// kept would outlive what caused it, a question asked of the golden before its capture
+// among them, into every fork of it. A pass is kept from the barrier's own return, so
+// nothing that ended it early can leave the fork counted as unique.
 func (f *Fork) prove(host, received time.Time) (Identity, string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	if !f.asked {
-		f.asked = true
-		f.id, f.refusal = f.Prove(host, received)
+	if f.passed {
+		return f.id, ""
 	}
 
-	return f.id, f.refusal
+	id, refusal := f.Prove(host, received)
+	if refusal == "" {
+		f.passed, f.id = true, id
+	}
+
+	return id, refusal
 }
 
-// proven reports whether the barrier ran and passed.
+// proven reports whether the barrier passed.
 func (f *Fork) proven() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	return f.asked && f.refusal == ""
+	return f.passed
 }
 
 // Answer is the guest's half of one connection: it writes "held" (or "unfit"), then
@@ -361,7 +407,9 @@ func (f *Fork) proven() bool {
 // guest stays held; "release" releases it, after writing "released", only once it has
 // proved itself unique. Anything else, or a connection cut, leaves the guest held.
 func Answer(stream io.ReadWriter, fork *Fork) (bool, error) {
-	if fork.Unfit != nil {
+	// FIT IS A GOLDEN'S QUESTION: a fork that proved itself is judged by its proof, and
+	// what starts in it after is the fork's own.
+	if fork.Unfit != nil && !fork.proven() {
 		if why := fork.Unfit(); why != "" {
 			if _, err := io.WriteString(stream, Unfit+" "+why+"\n"); err != nil {
 				return false, fmt.Errorf("guesthold: write %q: %w", Unfit, err)
@@ -392,9 +440,17 @@ func Answer(stream io.ReadWriter, fork *Fork) (bool, error) {
 			return false, nil
 		}
 
+		// THE BARRIER'S BOUND, not a line's: a stream that can be given a deadline is.
+		if d, ok := stream.(interface{ SetDeadline(t time.Time) error }); ok {
+			if err := d.SetDeadline(time.Now().Add(ProveBound)); err != nil {
+				return false, fmt.Errorf("guesthold: bound the proof: %w", err)
+			}
+		}
+
 		id, refusal := fork.prove(host, received)
 
-		answer := Unique + " " + id.String()
+		// THE CLOCK READ AS THE PROOF IS WRITTEN, which the node judges as it arrives.
+		answer := Unique + " " + id.String() + " clock " + strconv.FormatInt(time.Now().UnixNano(), 10)
 		if refusal != "" {
 			answer = NotUnique + " " + refusal
 		}

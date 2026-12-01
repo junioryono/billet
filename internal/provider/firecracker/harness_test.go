@@ -910,8 +910,8 @@ func (f *fakeHold) dial(_ context.Context, instance string) (io.ReadWriteCloser,
 	return node, nil
 }
 
-// prove answers a node's "unique" as a guest does: with its own identity, the refusal a
-// test set, or nothing at all.
+// prove answers a node's "unique" as a guest does: with its own identity and its clock,
+// the refusal a test set, or nothing at all.
 func (f *fakeHold) prove(guest io.Writer, instance, host string) {
 	ns, err := strconv.ParseInt(host, 10, 64)
 	if err != nil {
@@ -931,7 +931,8 @@ func (f *fakeHold) prove(guest io.Writer, instance, host string) {
 		return
 	}
 
-	answer := guesthold.Unique + " " + provedIdentity(instance).String()
+	answer := guesthold.Unique + " " + provedIdentity(instance).String() + " clock " +
+		strconv.FormatInt(time.Now().UnixNano(), 10)
 	if reason != "" {
 		answer = guesthold.NotUnique + " " + reason
 	}

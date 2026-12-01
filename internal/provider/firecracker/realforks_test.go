@@ -19,15 +19,16 @@ import (
 
 // ONE GOLDEN, RESTORED AS MANY FORKS AT ONCE (#508, item 4), EACH MADE UNIQUE (#938).
 //
-// The other real tests restore one fork; this restores batches of 1, 5 and 10 from
-// one capture concurrently and asserts what each fork must have alone: it runs, in a
-// jail of its own with its own uid and tap, from the published memory file (the same
+// The other real tests restore one fork; this restores batches of 1, 5 and 10 from one
+// capture concurrently and asserts what each fork must have alone: it runs, in a jail
+// of its own with its own uid and tap, from the published memory file (the same
 // read-only inode, never chowned), on a clone of its own whose parent is the golden's
 // generation; and it proved itself unique before it was released, its machine id, SSH
 // host keys, hostname and Docker identity each its own and none another fork's. Each
 // differing from the golden's is the guest's own check, which refuses a fork whose any
-// one came back the golden's, as it refuses one whose reseed it did not see or that runs
-// a service it cannot classify, so nothing of a lease ran in an unproved fork. It logs how long each batch took, beside the 2026-10-16 measurements in
+// one came back the golden's, as it refuses one whose reseed it did not see or that
+// runs a unit it does not know, so nothing of a lease ran in an unproved fork. It logs
+// how long each batch took, beside the measurements in
 // docs/reference/records/workspace-snapshots.md. The load order, the empty data store
 // after a load and the refused fingerprint are the fake VMM's to assert, and
 // TestRealFirecrackerRestoresACapturedMicroVM refuses a real snapshot of another host.

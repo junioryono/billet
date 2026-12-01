@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -53,7 +54,7 @@ func TestAForkIsReleasedOnlyOnceItProvedItselfUnique(t *testing.T) {
 	t.Parallel()
 
 	fork, runs, host := aFork(anIdentity)
-	now := time.Unix(1_800_000_000, 123)
+	now := time.Now()
 
 	node, released := answer(t, fork)
 
@@ -97,6 +98,40 @@ func TestAForkIsReleasedOnlyOnceItProvedItselfUnique(t *testing.T) {
 	}
 }
 
+// A PROOF IS GIVEN THE BARRIER'S BOUND, not the line's the connection began with: a
+// barrier that outlasts the line's still answers.
+func TestAProofIsGivenTheBarriersBound(t *testing.T) {
+	t.Parallel()
+
+	fork := &Fork{Prove: func(time.Time, time.Time) (Identity, string) {
+		time.Sleep(300 * time.Millisecond)
+
+		return anIdentity, ""
+	}}
+
+	node, guest := net.Pipe()
+
+	if err := guest.SetDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+
+	go func() {
+		defer guest.Close()
+
+		if _, err := Answer(guest, fork); err != nil {
+			t.Errorf("Answer: %v", err)
+		}
+	}()
+
+	if id, err := ProveUnique(node, time.Now); err != nil || id != anIdentity {
+		t.Errorf("a barrier longer than the line's bound: ProveUnique = %+v, %v", id, err)
+	}
+
+	if err := node.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // A RELEASE BEFORE A PROOF LEAVES THE GUEST HELD: a node that never asks, an older one
 // among them, never runs a fork that holds its golden's identity.
 func TestAReleaseBeforeAProofLeavesTheGuestHeld(t *testing.T) {
@@ -131,9 +166,10 @@ func TestAReleaseBeforeAProofLeavesTheGuestHeld(t *testing.T) {
 	}
 }
 
-// THE BARRIER RUNS ONCE, and a node that lost its proof asks again and reads the same
-// one, never a second identity.
-func TestTheBarrierRunsOnceAndAnswersTheSameProof(t *testing.T) {
+// A PASS IS KEPT: a node that lost its proof asks again and reads the same one, never a
+// second identity; and a refusal is not, so nothing that ended one run, a question
+// asked of the golden before its capture among them, outlives it.
+func TestAPassIsKeptAndARefusalIsNot(t *testing.T) {
 	t.Parallel()
 
 	fork, runs, _ := aFork(anIdentity)
@@ -153,6 +189,106 @@ func TestTheBarrierRunsOnceAndAnswersTheSameProof(t *testing.T) {
 
 	if runs.Load() != 1 {
 		t.Errorf("three proofs ran the barrier %d times, want once", runs.Load())
+	}
+
+	var tries atomic.Int32
+
+	refusedOnce := &Fork{Prove: func(time.Time, time.Time) (Identity, string) {
+		if tries.Add(1) == 1 {
+			return Identity{}, RefusedReseed
+		}
+
+		return anIdentity, ""
+	}}
+
+	for i, want := range []error{ErrNotUnique, nil} {
+		node, _ := answer(t, refusedOnce)
+
+		if _, err := ProveUnique(node, time.Now); !errors.Is(err, want) || (want == nil && err != nil) {
+			t.Errorf("ask %d = %v, want %v", i+1, err, want)
+		}
+
+		if err := node.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if tries.Load() != 2 {
+		t.Errorf("a refusal then a question ran the barrier %d times, want twice", tries.Load())
+	}
+}
+
+// THE FORK'S CLOCK IS JUDGED AS ITS PROOF ARRIVES: one outside ClockTolerance of the
+// node's is a final refusal, whatever the guest checked.
+func TestAForksClockIsJudgedAsItsProofArrives(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now()
+
+	for skew, want := range map[time.Duration]error{
+		0: nil, 900 * time.Millisecond: nil, -900 * time.Millisecond: nil,
+		5 * time.Second: ErrNotUnique, -5 * time.Second: ErrNotUnique,
+	} {
+		proof := "held\nunique " + anIdentity.String() + " clock " +
+			strconv.FormatInt(now.Add(skew).UnixNano(), 10) + "\n"
+
+		_, err := ProveUnique(struct {
+			io.Reader
+			io.Writer
+		}{strings.NewReader(proof), io.Discard}, func() time.Time { return now })
+
+		var refusal *RefusalError
+		if want == nil && err != nil {
+			t.Errorf("a clock %s off = %v, want it accepted", skew, err)
+		}
+
+		if want != nil && (!errors.Is(err, want) || !Final(err) || !errors.As(err, &refusal) ||
+			refusal.Reason != RefusedClock) {
+			t.Errorf("a clock %s off = %v, want a final refusal for the clock", skew, err)
+		}
+	}
+}
+
+// A PROVED FORK IS NOT JUDGED AS A GOLDEN: what starts in it after its proof is its
+// own, and its release is not refused for it.
+func TestAProvedForkIsNotJudgedUnfit(t *testing.T) {
+	t.Parallel()
+
+	fork, _, _ := aFork(anIdentity)
+
+	var unfit atomic.Bool
+
+	fork.Unfit = func() string {
+		if unfit.Load() {
+			return RefusedServices
+		}
+
+		return ""
+	}
+
+	node, _ := answer(t, fork)
+	if _, err := ProveUnique(node, time.Now); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := node.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	unfit.Store(true)
+
+	node, released := answer(t, fork)
+
+	if err := ReleaseHeld(node); err != nil {
+		t.Errorf("ReleaseHeld of a proved fork = %v", err)
+	}
+
+	if err := node.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if !<-released {
+		t.Error("a proved fork was not released")
 	}
 }
 
@@ -220,6 +356,16 @@ func TestAnUnfitGoldenIsNeverCaptured(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	node, _ = answer(t, fork)
+
+	if err := ReleaseHeld(node); !errors.Is(err, ErrUnfit) || !Final(err) {
+		t.Errorf("ReleaseHeld of an unfit guest = %v, want a final ErrUnfit", err)
+	}
+
+	if err := node.Close(); err != nil {
+		t.Fatal(err)
+	}
+
 	if runs.Load() != 0 {
 		t.Errorf("an unfit guest ran its barrier %d times", runs.Load())
 	}
@@ -230,26 +376,32 @@ func TestAnUnfitGoldenIsNeverCaptured(t *testing.T) {
 func TestAForkAlreadyReleasedCannotBeProved(t *testing.T) {
 	t.Parallel()
 
-	_, err := ProveUnique(struct {
-		io.Reader
-		io.Writer
-	}{strings.NewReader(Released + "\n"), io.Discard}, time.Now)
-	if !errors.Is(err, ErrReleasedUnproved) || !Final(err) {
-		t.Errorf("ProveUnique of a released fork = %v, want a final ErrReleasedUnproved", err)
+	for _, said := range []string{Released + "\n", Held + "\n" + Released + "\n"} {
+		_, err := ProveUnique(struct {
+			io.Reader
+			io.Writer
+		}{strings.NewReader(said), io.Discard}, time.Now)
+		if !errors.Is(err, ErrReleasedUnproved) || !Final(err) {
+			t.Errorf("ProveUnique of a fork that said %q = %v, want a final ErrReleasedUnproved", said, err)
+		}
 	}
 }
 
-// AN IDENTITY IS FOUR DIGESTS, and anything else in a proof is not a proof: asked again,
-// never final.
+// AN IDENTITY IS FOUR DIGESTS, and anything else in a proof is not a proof: asked
+// again, never final.
 func TestAProofThatIsNotOneIsAskedAgain(t *testing.T) {
 	t.Parallel()
 
+	clock := " clock " + strconv.FormatInt(time.Now().UnixNano(), 10)
+
 	for _, proof := range []string{
-		"unique 0123456789abcdef 1123456789abcdef 2123456789abcdef",
-		"unique 0123456789ABCDEF 1123456789abcdef 2123456789abcdef 3123456789abcdef",
-		"unique 0123456789abcde 1123456789abcdef 2123456789abcdef 3123456789abcdef",
-		"unique  0123456789abcdef 1123456789abcdef 2123456789abcdef 3123456789abcdef",
-		"released",
+		"unique 0123456789abcdef 1123456789abcdef 2123456789abcdef" + clock,
+		"unique 0123456789ABCDEF 1123456789abcdef 2123456789abcdef 3123456789abcdef" + clock,
+		"unique 0123456789abcde 1123456789abcdef 2123456789abcdef 3123456789abcdef" + clock,
+		"unique  0123456789abcdef 1123456789abcdef 2123456789abcdef 3123456789abcdef" + clock,
+		"unique 0123456789abcdef 1123456789abcdef 2123456789abcdef 3123456789abcdef",
+		"unique 0123456789abcdef 1123456789abcdef 2123456789abcdef 3123456789abcdef clock soon",
+		"unique 0123456789abcdef 1123456789abcdef 2123456789abcdef 3123456789abcdef clock -1",
 	} {
 		_, err := ProveUnique(struct {
 			io.Reader

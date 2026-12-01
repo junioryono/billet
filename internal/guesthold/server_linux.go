@@ -19,7 +19,8 @@ const (
 	acceptPollMillis = 1000
 	// answerBound is how long one connection may take to say what it wants. A node asks
 	// and answers at once; a connection that says nothing is dropped, and the guest
-	// stays held for the next.
+	// stays held for the next. One that asks for a proof is given ProveBound for it
+	// (Answer).
 	answerBound = 30 * time.Second
 	// acceptRetry is how long the loop waits after a failure of the guest's own.
 	acceptRetry = time.Second

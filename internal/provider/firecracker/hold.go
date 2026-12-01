@@ -26,12 +26,11 @@ const (
 	// holdRecheck bounds asking a guest once more, under its lease's lock, that it is
 	// still at the hold it answered at moments before.
 	holdRecheck = 10 * time.Second
-	// proveTimeout bounds a restore's wait for its fork to prove itself unique, and
-	// proveExchange one exchange of it: the fork waits for its reseed, steps its clock,
-	// makes new host keys and restarts what read the golden's identity, seconds on the
-	// reference node (#938).
-	proveTimeout  = 2 * time.Minute
-	proveExchange = time.Minute
+	// proveExchange bounds one exchange of a fork's proof: the guest's barrier, bounded
+	// by guesthold.ProveBound, and the lines around it. proveTimeout bounds a restore's
+	// whole wait for its fork to prove itself unique, reaching its hold among it (#938).
+	proveExchange = guesthold.ProveBound + 30*time.Second
+	proveTimeout  = 2 * proveExchange
 )
 
 // errNeverHeld is a golden build whose guest never answered at its hold: an image

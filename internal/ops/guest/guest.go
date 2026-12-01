@@ -115,7 +115,8 @@ func hold(ctx context.Context, env cli.Env, args []string) error {
 		log.Warn("this guest cannot make a fork of it unique, so no fork of it will be released", "error", err)
 	} else {
 		// JUDGED ONCE BOOTED: nothing is answered until the boot has finished, so a
-		// golden is captured with what it runs, not with what had started by chance.
+		// golden is captured with what it runs, not with what had started by chance; one
+		// whose boot cannot be proved finished is unfit (guesthold.RefusedUnsettled).
 		barrier.Settle(ctx)
 	}
 

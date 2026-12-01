@@ -12,16 +12,11 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
-	"strconv"
 	"strings"
 	"time"
 
 	"golang.org/x/sys/unix"
 )
-
-// commandBound bounds one command the barrier runs: a key generation or a service's
-// restart, seconds each.
-const commandBound = time.Minute
 
 // fromRandom is crypto/rand's reader, which on Linux is getrandom: the kernel's RNG,
 // reseeded by the time regenerate reads it.
@@ -40,8 +35,8 @@ func New(logger *slog.Logger) (*Barrier, error) {
 		hostname: os.Hostname,
 		setHost:  func(name string) error { return unix.Sethostname([]byte(name)) },
 		random:   fromRandom,
-		run:      run,
-		running:  runningServices,
+		output:   output,
+		running:  func(context.Context) ([]string, error) { return Units(cgroupRoot) },
 		sleep:    time.Sleep,
 		logger:   logger,
 	}
@@ -55,15 +50,16 @@ func New(logger *slog.Logger) (*Barrier, error) {
 		b.heldSeq, b.held = records[len(records)-1].Seq, true
 	}
 
+	if err := b.Begin(); err != nil {
+		return nil, err
+	}
+
 	return b, nil
 }
 
-// readKernelLog reads every record the kernel's log still holds, oldest first.
-//
-// ONE RECORD A READ, from /dev/kmsg opened afresh, which starts at the oldest record
-// kept: "PRIORITY,SEQUENCE,TIMESTAMP,FLAGS;MESSAGE", then lines of its own dictionary,
-// which are not the message. A record overwritten while it was read is skipped (EPIPE),
-// and the end is EAGAIN.
+// readKernelLog reads every record the kernel's log still holds, oldest first, from
+// /dev/kmsg opened afresh, which starts at the oldest record kept: one record a read,
+// a record overwritten while it was read skipped (EPIPE), and the end EAGAIN.
 func readKernelLog() ([]Record, error) {
 	fd, err := unix.Open("/dev/kmsg", unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
@@ -87,23 +83,9 @@ func readKernelLog() ([]Record, error) {
 			return records, err
 		}
 
-		head, rest, ok := bytes.Cut(buf[:n], []byte(";"))
-		if !ok {
-			continue
+		if r, ok := parseRecord(buf[:n]); ok {
+			records = append(records, r)
 		}
-
-		fields := strings.Split(string(head), ",")
-		if len(fields) < 2 {
-			continue
-		}
-
-		seq, err := strconv.ParseUint(fields[1], 10, 64)
-		if err != nil {
-			continue
-		}
-
-		message, _, _ := bytes.Cut(rest, []byte("\n"))
-		records = append(records, Record{Seq: seq, Message: string(message)})
 	}
 }
 
@@ -114,37 +96,21 @@ func setClock(t time.Time) error {
 	return unix.ClockSettime(unix.CLOCK_REALTIME, &ts)
 }
 
-// run runs a command the barrier needs, bounded, and refuses unless it succeeds.
-func run(ctx context.Context, name string, args ...string) error {
-	ctx, cancel := context.WithTimeout(ctx, commandBound)
+// output runs a command, bounded, and answers what it printed to its standard output,
+// refusing unless it succeeds.
+func output(ctx context.Context, bound time.Duration, name string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, bound)
 	defer cancel()
 
-	out, err := exec.CommandContext(ctx, name, args...).CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("%s %s: %w: %s", name, strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+	var stdout, stderr bytes.Buffer
+
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+
+	if err := cmd.Run(); err != nil {
+		return stdout.String(), fmt.Errorf("%s %s: %w: %s", name, strings.Join(args, " "), err,
+			strings.TrimSpace(stderr.String()))
 	}
 
-	return nil
-}
-
-// runningServices is the system's running service units, by name.
-func runningServices(ctx context.Context) ([]string, error) {
-	ctx, cancel := context.WithTimeout(ctx, commandBound)
-	defer cancel()
-
-	out, err := exec.CommandContext(ctx, "systemctl", "list-units", "--type=service", "--state=running",
-		"--no-legend", "--plain", "--no-pager").Output()
-	if err != nil {
-		return nil, fmt.Errorf("list the running services: %w", err)
-	}
-
-	var names []string
-
-	for _, line := range strings.Split(string(out), "\n") {
-		if fields := strings.Fields(line); len(fields) > 0 {
-			names = append(names, fields[0])
-		}
-	}
-
-	return names, nil
+	return stdout.String(), nil
 }
