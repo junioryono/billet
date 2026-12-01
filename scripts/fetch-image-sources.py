@@ -325,7 +325,8 @@ def field_rows(text, name, row_re):
     does not match or a field that ends where no field can."""
     rows, inside = [], False
     for line in text.splitlines():
-        if line.rstrip() == name + ":":
+        # A FIELD'S NAME IN ANY CASE, as Debian Policy 5.1 reads one.
+        if line.rstrip().lower() == name.lower() + ":":
             inside = True
             continue
         if inside and line[:1] in (" ", "\t"):

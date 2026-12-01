@@ -1725,6 +1725,13 @@ func TestADescriptionThatIsNotWholeIsAskedForAgain(t *testing.T) {
 			},
 			asked: 1,
 		},
+		"a description whose field names are in another case": {
+			served: func(unsigned, _ string) string {
+				return strings.Replace(strings.Replace(unsigned, "Files:\n", "files:\n", 1),
+					"Checksums-Sha256:\n", "CHECKSUMS-SHA256:\n", 1)
+			},
+			asked: 1,
+		},
 		"a description of two paragraphs, a list in each": {
 			first: func(unsigned, _ string) (int, string) {
 				return http.StatusOK, strings.Replace(unsigned, "Files:\n", "\nFiles:\n", 1)

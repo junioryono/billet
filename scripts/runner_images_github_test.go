@@ -853,6 +853,12 @@ func TestTheGuestBuildKeepsItsTokenOnATmpfs(t *testing.T) {
 				t.Errorf("%s: forgetting left %s beside the token", name, e.Name())
 			}
 		}
+		// THE CALLER'S TOKEN IS THE CALLER'S: forgetting removes the copies alone.
+		if tc.file && !tc.unreadable && !tc.link && !tc.large {
+			if got, err := os.ReadFile(filepath.Join(given, "token")); err != nil || string(got) != aToken+"\n" {
+				t.Errorf("%s: the caller's token holds %d bytes after forgetting (%v), not the token", name, len(got), err)
+			}
+		}
 	}
 }
 

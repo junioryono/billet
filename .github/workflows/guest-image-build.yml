@@ -239,7 +239,8 @@ jobs:
       # address: a scheduled build was refused at step 60 of the template. The token
       # is this job's own, `contents: read` on a public repository, so it reads only
       # public data, at the limit GitHub's /rate_limit gives it, which the build
-      # prints before the template starts (5,000 an hour, measured 2026-12-01).
+      # prints before the template starts (5,000 an hour on run 46570371497,
+      # 2026-12-01 UTC).
       #
       # A FILE ON A tmpfs OF THIS JOB'S OWN, ROOT'S ALONE, AND NO ENVIRONMENT BUT THIS
       # SHELL'S: the build is handed its path, never the token, so a release tree from
