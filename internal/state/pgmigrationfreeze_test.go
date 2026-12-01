@@ -107,4 +107,5 @@ var pgMigrationsAreFrozen = map[int]struct{ Name, Sum string }{
 	92: {"edge_tokens", "cb858444612f23fac77bf744bb98e3bf8c798b5167e90afe24357bdc7d7d1466"},
 	93: {"edge_github_links", "54db809522f0970c37a266b1345fbb7fb50e495a07f74f1b9b99862d09e91b21"},
 	94: {"workspace_suspends", "1ff10cdf23a3760d203a8cf88ed25d4e7a2d40b9133d182ecdbef7d212ec2a6d"},
+	95: {"workspace_secrets", "8ffe24152c2c5a2a57019532c4a7bffd03683cc00b53525b9784d5bd54015475"},
 }
