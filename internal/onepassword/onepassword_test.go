@@ -397,19 +397,29 @@ func waitForPid(t *testing.T, path string) int {
 // OP LEADS A SESSION AND A GROUP OF ITS OWN: it cannot move itself into another group
 // of billet's session, out of the group kill's reach.
 func TestOpLeadsASessionOfItsOwn(t *testing.T) {
-	path, dir := fakeOp(t, `echo $$ > '$DIR/pid'; /bin/sleep 1; printf value`)
+	// OP WAITS FOR THE TEST'S RELEASE after it says who it is, so it is there to be
+	// asked however slow the test is.
+	path, dir := fakeOp(t, `echo $$ > '$DIR/pid'; while [ ! -e '$DIR/release' ]; do /bin/sleep 0.05; done; printf value`)
 
 	done := make(chan error, 1)
 
 	go func() {
-		_, err := Runner{Path: path, Max: 64}.Read(t.Context(), tok(t), field)
+		_, err := Runner{Path: path, Max: 64, Timeout: time.Minute}.Read(t.Context(), tok(t), field)
 		done <- err
 	}()
+
+	release := func() {
+		if err := os.WriteFile(dir+"/release", nil, 0o600); err != nil {
+			t.Error(err)
+		}
+	}
 
 	pid := waitForPid(t, dir+"/pid")
 
 	sid, sidErr := unix.Getsid(pid)
 	pgid, pgidErr := unix.Getpgid(pid)
+
+	release()
 
 	if err := <-done; err != nil {
 		t.Fatalf("Read: %v", err)
@@ -437,12 +447,38 @@ func TestAGroupTheReadGivesUpOnIsLeftToASupervisor(t *testing.T) {
 		return was(pgid, deadline)
 	}
 
-	t.Cleanup(func() { untilAlone = was })
+	// THE SUPERVISOR IS HELD AS IT BEGINS: the read must answer without waiting on it.
+	hold := make(chan struct{})
+	wasSupervising := supervising
+	supervising = func() { <-hold }
 
-	got, err := Runner{Path: path, Max: 64}.Read(t.Context(), tok(t), field)
-	if !errors.Is(err, ErrUnread) || got != nil {
-		t.Fatalf("a read that gave up on op's group: %q, %v; want ErrUnread", got, err)
+	t.Cleanup(func() {
+		untilAlone, supervising = was, wasSupervising
+	})
+
+	type answer struct {
+		got []byte
+		err error
 	}
+
+	answered := make(chan answer, 1)
+
+	go func() {
+		got, err := Runner{Path: path, Max: 64}.Read(t.Context(), tok(t), field)
+		answered <- answer{got, err}
+	}()
+
+	select {
+	case a := <-answered:
+		if !errors.Is(a.err, ErrUnread) || a.got != nil {
+			t.Fatalf("a read that gave up on op's group: %q, %v; want ErrUnread", a.got, a.err)
+		}
+	case <-time.After(30 * time.Second):
+		close(hold)
+		t.Fatal("the read waited on its supervisor")
+	}
+
+	close(hold)
 
 	// REAPED, not merely killed: a zombie still answers a signal that sends nothing,
 	// and only its reap makes it ESRCH.

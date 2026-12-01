@@ -416,6 +416,7 @@ const superviseFor = 10 * time.Minute
 // supervise goes on killing op's group until op is alone in it, or superviseFor has
 // passed, and then reaps op: the only waiter op has once a read gave up on it.
 func supervise(cmd *exec.Cmd) {
+	supervising()
 	killUntilAlone(cmd.Process.Pid, time.Now().Add(superviseFor))
 
 	_ = cmd.Wait() //nolint:errcheck // nothing waits on this answer; the read already withheld its value.
@@ -424,6 +425,10 @@ func supervise(cmd *exec.Cmd) {
 // untilAlone is killUntilAlone, as the read calls it before the reap; a test makes
 // it give up, to prove the supervisor then owns op.
 var untilAlone = killUntilAlone
+
+// supervising is called as a supervisor begins; a test holds it there, to prove the
+// read returned without waiting on it.
+var supervising = func() {}
 
 // errUnreaped is an op the reap did not see end.
 var errUnreaped = errors.New("onepassword: op did not end once it was killed")
@@ -441,7 +446,8 @@ func reap(cmd *exec.Cmd, deadline time.Time) (bool, error) {
 
 	select {
 	case err := <-done:
-		return true, err
+		// REAPED ONLY IF WAIT SAYS HOW OP ENDED: a failed wait reaps nothing.
+		return cmd.ProcessState != nil, err
 	case <-timer.C:
 		return false, errUnreaped
 	}
