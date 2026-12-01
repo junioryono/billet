@@ -369,6 +369,10 @@ func printWorkspace(out io.Writer, ws apiwire.WorkspaceResponse, asJSON bool) er
 	fmt.Fprintf(out, "  repository:  %s\n", ws.Repository)
 	fmt.Fprintf(out, "  state:       %s\n", ws.State)
 
+	if ws.Storage != "" {
+		fmt.Fprintf(out, "  storage:     %s\n", ws.Storage)
+	}
+
 	if ws.Request != "" {
 		fmt.Fprintf(out, "  request:     %s, by %s at %s\n", ws.Request, ws.RequestedBy, ws.RequestedAt)
 	}

@@ -91,6 +91,19 @@ func (q *Queries) CountChargedComputesOfWorkspace(ctx context.Context, workspace
 	return column_1, err
 }
 
+const countNodesRegisteringStore = `-- name: CountNodesRegisteringStore :one
+SELECT CAST(COUNT(*) AS BIGINT) FROM nodes WHERE golden_store = $1 AND decommissioned_at = ''
+`
+
+// How many hosts not decommissioned say they are on a store, live or not, drained or
+// not.
+func (q *Queries) CountNodesRegisteringStore(ctx context.Context, storeID string) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countNodesRegisteringStore, storeID)
+	var column_1 int64
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const countOpenWorkspacesOfOwner = `-- name: CountOpenWorkspacesOfOwner :one
 SELECT CAST(COUNT(*) AS BIGINT) FROM workspaces
  WHERE state NOT IN ('destroyed', 'failed')
@@ -120,6 +133,64 @@ func (q *Queries) CountOpenWorkspacesOfOwner(ctx context.Context, arg CountOpenW
 	var column_1 int64
 	err := row.Scan(&column_1)
 	return column_1, err
+}
+
+const countWorkspaceDispatches = `-- name: CountWorkspaceDispatches :one
+SELECT CAST(COUNT(*) AS BIGINT) FROM workspace_dispatches WHERE workspace_id = $1
+`
+
+// Whether a start of a workspace's VMM was ever handed to a host.
+func (q *Queries) CountWorkspaceDispatches(ctx context.Context, workspaceID string) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countWorkspaceDispatches, workspaceID)
+	var column_1 int64
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
+const endLostWorkspaceStores = `-- name: EndLostWorkspaceStores :execrows
+UPDATE lost_workspace_stores SET ended_at = $1, ended_by = $2
+ WHERE store_id = $3 AND ended_at = ''
+`
+
+type EndLostWorkspaceStoresParams struct {
+	EndedAt string
+	EndedBy string
+	StoreID string
+}
+
+// A registration naming a store ends its open acknowledgement, in the registration's own
+// transaction.
+func (q *Queries) EndLostWorkspaceStores(ctx context.Context, arg EndLostWorkspaceStoresParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, endLostWorkspaceStores, arg.EndedAt, arg.EndedBy, arg.StoreID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const insertLostWorkspaceStore = `-- name: InsertLostWorkspaceStore :exec
+INSERT INTO lost_workspace_stores (id, store_id, reason, acknowledged_by, acknowledged_at)
+VALUES ($1, $2, $3, $4, $5)
+`
+
+type InsertLostWorkspaceStoreParams struct {
+	ID             string
+	StoreID        string
+	Reason         string
+	AcknowledgedBy string
+	AcknowledgedAt string
+}
+
+// An operator's acknowledgement that a store is gone for good.
+func (q *Queries) InsertLostWorkspaceStore(ctx context.Context, arg InsertLostWorkspaceStoreParams) error {
+	_, err := q.db.ExecContext(ctx, insertLostWorkspaceStore,
+		arg.ID,
+		arg.StoreID,
+		arg.Reason,
+		arg.AcknowledgedBy,
+		arg.AcknowledgedAt,
+	)
+	return err
 }
 
 const insertWorkspace = `-- name: InsertWorkspace :exec
@@ -226,6 +297,30 @@ func (q *Queries) InsertWorkspaceCompute(ctx context.Context, arg InsertWorkspac
 		arg.Memory,
 		arg.Phase,
 		arg.CreatedAt,
+	)
+	return err
+}
+
+const insertWorkspaceDestroyProof = `-- name: InsertWorkspaceDestroyProof :exec
+INSERT INTO workspace_destroy_proofs (workspace_id, proof, lost_store, recorded_at)
+VALUES ($1, $2, $3, $4)
+`
+
+type InsertWorkspaceDestroyProofParams struct {
+	WorkspaceID string
+	Proof       string
+	LostStore   string
+	RecordedAt  string
+}
+
+// The proof a workspace's destroy was settled on, written in the transaction that ends
+// it.
+func (q *Queries) InsertWorkspaceDestroyProof(ctx context.Context, arg InsertWorkspaceDestroyProofParams) error {
+	_, err := q.db.ExecContext(ctx, insertWorkspaceDestroyProof,
+		arg.WorkspaceID,
+		arg.Proof,
+		arg.LostStore,
+		arg.RecordedAt,
 	)
 	return err
 }
@@ -590,6 +685,36 @@ func (q *Queries) ListOpenWorkspaces(ctx context.Context) ([]Workspace, error) {
 	return items, nil
 }
 
+const listWorkspaceComputeStores = `-- name: ListWorkspaceComputeStores :many
+SELECT DISTINCT store_id FROM workspace_computes
+ WHERE workspace_id = $1 AND store_id <> ''
+ ORDER BY store_id
+`
+
+// Every store a workspace's VMMs were placed on.
+func (q *Queries) ListWorkspaceComputeStores(ctx context.Context, workspaceID string) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, listWorkspaceComputeStores, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var store_id string
+		if err := rows.Scan(&store_id); err != nil {
+			return nil, err
+		}
+		items = append(items, store_id)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listWorkspaceComputesOf = `-- name: ListWorkspaceComputesOf :many
 SELECT id, kind, workspace_id, golden_id, generation_id, node, site, provider, store_id,
        vcpu, memory, phase, epoch, holder_incarnation, created_at, launched_at, stopping_at,
@@ -928,6 +1053,33 @@ func (q *Queries) ReadNodeDecommissionedAt(ctx context.Context, name string) (st
 	return decommissioned_at, err
 }
 
+const readOpenLostWorkspaceStore = `-- name: ReadOpenLostWorkspaceStore :one
+SELECT id, store_id, reason, acknowledged_by, acknowledged_at FROM lost_workspace_stores
+ WHERE store_id = $1 AND ended_at = ''
+`
+
+type ReadOpenLostWorkspaceStoreRow struct {
+	ID             string
+	StoreID        string
+	Reason         string
+	AcknowledgedBy string
+	AcknowledgedAt string
+}
+
+// A store's acknowledgement no registration has ended since.
+func (q *Queries) ReadOpenLostWorkspaceStore(ctx context.Context, storeID string) (ReadOpenLostWorkspaceStoreRow, error) {
+	row := q.db.QueryRowContext(ctx, readOpenLostWorkspaceStore, storeID)
+	var i ReadOpenLostWorkspaceStoreRow
+	err := row.Scan(
+		&i.ID,
+		&i.StoreID,
+		&i.Reason,
+		&i.AcknowledgedBy,
+		&i.AcknowledgedAt,
+	)
+	return i, err
+}
+
 const readWorkspace = `-- name: ReadWorkspace :one
 SELECT id, owner, organisation, repository, name, golden_id, volume, volume_holder, state,
        epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
@@ -1005,6 +1157,24 @@ func (q *Queries) ReadWorkspaceCompute(ctx context.Context, id string) (Workspac
 		&i.Operator,
 		&i.Detail,
 	)
+	return i, err
+}
+
+const readWorkspaceDestroyProof = `-- name: ReadWorkspaceDestroyProof :one
+SELECT proof, lost_store, recorded_at FROM workspace_destroy_proofs WHERE workspace_id = $1
+`
+
+type ReadWorkspaceDestroyProofRow struct {
+	Proof      string
+	LostStore  string
+	RecordedAt string
+}
+
+// What a destroyed workspace's storage was settled on.
+func (q *Queries) ReadWorkspaceDestroyProof(ctx context.Context, workspaceID string) (ReadWorkspaceDestroyProofRow, error) {
+	row := q.db.QueryRowContext(ctx, readWorkspaceDestroyProof, workspaceID)
+	var i ReadWorkspaceDestroyProofRow
+	err := row.Scan(&i.Proof, &i.LostStore, &i.RecordedAt)
 	return i, err
 }
 
@@ -1109,6 +1279,24 @@ func (q *Queries) RecordWorkspaceActivity(ctx context.Context, arg RecordWorkspa
 		return 0, err
 	}
 	return result.RowsAffected()
+}
+
+const recordWorkspaceDispatch = `-- name: RecordWorkspaceDispatch :exec
+INSERT INTO workspace_dispatches (workspace_id, first_at)
+VALUES ($1, $2)
+ON CONFLICT (workspace_id) DO NOTHING
+`
+
+type RecordWorkspaceDispatchParams struct {
+	WorkspaceID string
+	FirstAt     string
+}
+
+// That a start of a workspace's VMM was handed to a host, recorded once and never
+// cleared (migration 96): only its absence proves no checkout was ever claimed.
+func (q *Queries) RecordWorkspaceDispatch(ctx context.Context, arg RecordWorkspaceDispatchParams) error {
+	_, err := q.db.ExecContext(ctx, recordWorkspaceDispatch, arg.WorkspaceID, arg.FirstAt)
+	return err
 }
 
 const requestWorkspace = `-- name: RequestWorkspace :execrows

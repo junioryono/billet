@@ -227,7 +227,7 @@ func TestAnEndedWorkspaceReceivesNoSecret(t *testing.T) {
 	}
 
 	if now := wsOf(t, a, ws.ID); now.State != workspace.StateDestroyed {
-		if err := a.FinishDestroy(t.Context(), ws.ID, now.Epoch); err != nil {
+		if err := a.FinishDestroy(t.Context(), ws.ID, now.Epoch, workspace.DestroyDiscarded); err != nil {
 			t.Fatalf("FinishDestroy: %v", err)
 		}
 	}

@@ -470,6 +470,32 @@ func (c *Controller) destroy(ctx context.Context, ws workspace.Workspace) error 
 		volumeNode, store = computes[len(computes)-1].Node, computes[len(computes)-1].StoreID
 	}
 
+	// SETTLED WITHOUT A DISCARD ONLY ON A PROOF THE LEDGER HOLDS (#1085), which
+	// FinishDestroy reads again in its own transaction: no start of it was ever handed to
+	// a host, so it has no checkout; or its store is acknowledged lost, and the discard is
+	// never performed. A generation or a fork is settled by a discard alone.
+	if len(gens) == 0 && ws.ForkedFrom == "" {
+		dispatched, err := c.alloc.WorkspaceDispatched(ctx, ws.ID)
+		if err != nil {
+			return err
+		}
+
+		if !dispatched {
+			return c.alloc.FinishDestroy(ctx, ws.ID, ws.Epoch, workspace.DestroyNeverDispatched)
+		}
+
+		if store != "" {
+			lost, err := c.alloc.StoreAcknowledgedLost(ctx, store)
+			if err != nil {
+				return err
+			}
+
+			if lost {
+				return c.alloc.FinishDestroy(ctx, ws.ID, ws.Epoch, workspace.DestroyStoreLost)
+			}
+		}
+	}
+
 	// THE CHECKOUT IS DISCARDED BY A HOST OF ITS STORE (#1085): one whose last host now
 	// registers another store is asked of a host of its own, and the discard names the
 	// store either way, so a host that moved since is refused rather than believed.
@@ -516,7 +542,7 @@ func (c *Controller) destroy(ctx context.Context, ws workspace.Workspace) error 
 		}
 	}
 
-	return c.alloc.FinishDestroy(ctx, ws.ID, ws.Epoch)
+	return c.alloc.FinishDestroy(ctx, ws.ID, ws.Epoch, workspace.DestroyDiscarded)
 }
 
 // computes starts every compute lease placed for a workspace, asks again of one

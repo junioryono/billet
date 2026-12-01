@@ -1521,3 +1521,174 @@ func TestASuspendIsAskedOnlyWhereItsResumeCanRun(t *testing.T) {
 		}
 	}
 }
+
+// destroyingWorkspace is a workspace in destroying whose one compute ended refused: never
+// handed to a host, or handed to one (and, with retried, answered unattempted by a later
+// attempt) and then refused.
+func destroyingWorkspace(t *testing.T, a *Allocator, g workspace.Golden, name string, handed, retried bool) string {
+	t.Helper()
+
+	ctx := t.Context()
+	ws, c := createWorkspace(t, a, g, name)
+	epoch := c.Epoch
+
+	if handed {
+		var err error
+
+		if epoch, err = a.MarkComputeLaunching(ctx, c.ID, epoch, wsHolder); err != nil {
+			t.Fatalf("MarkComputeLaunching: %v", err)
+		}
+
+		if retried {
+			if err := a.MarkComputeUnattempted(ctx, c.ID, epoch); err != nil {
+				t.Fatalf("MarkComputeUnattempted: %v", err)
+			}
+
+			now, err := a.WorkspaceCompute(ctx, c.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			epoch = now.Epoch
+		}
+	}
+
+	if err := a.RequestWorkspace(ctx, ws.ID, workspace.RequestDestroy, "test"); err != nil {
+		t.Fatalf("RequestWorkspace: %v", err)
+	}
+
+	if err := a.BeginDestroy(ctx, ws.ID, wsOf(t, a, ws.ID).Epoch); err != nil {
+		t.Fatalf("BeginDestroy: %v", err)
+	}
+
+	if err := a.MarkComputeRefused(ctx, c.ID, epoch, "nothing started", false); err != nil {
+		t.Fatalf("MarkComputeRefused: %v", err)
+	}
+
+	return ws.ID
+}
+
+// registerOnStore registers the workspace host again, on store, and answers its epoch.
+func registerOnStore(t *testing.T, a *Allocator, store string) int64 {
+	t.Helper()
+
+	reg := testRegistration(wsHost, config.ProviderFirecracker)
+	reg.VCPU, reg.Memory = 8, 16*config.GiB
+	reg.WireMax, reg.WireVersion = WorkspaceWireVersion, WorkspaceWireVersion
+	reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = true, true, store
+	reg.SuspendsWorkspaces = true
+
+	epoch, err := a.RegisterNode(t.Context(), reg)
+	if err != nil {
+		t.Fatalf("RegisterNode on %s: %v", store, err)
+	}
+
+	return epoch
+}
+
+// A DESTROY IS SETTLED WITHOUT A DISCARD ONLY ON A PROOF THE LEDGER HOLDS (#1085): a
+// workspace none of whose starts was ever handed to a host has no checkout; one whose
+// start was handed to a host may have one, even after a later attempt was answered
+// unattempted, and waits; and its store's loss settles it only on an operator's
+// acknowledgement, refused while a host registers the store, which shows it store_lost,
+// never destroyed.
+func TestADestroyIsSettledWithoutADiscardOnlyOnTheLedgersProof(t *testing.T) {
+	ctx := t.Context()
+
+	a, epoch := newWorkspaceAllocator(t)
+	g := publishedGolden(t, a, epoch)
+
+	never := destroyingWorkspace(t, a, g, "never", false, false)
+	handed := destroyingWorkspace(t, a, g, "handed", true, false)
+	retried := destroyingWorkspace(t, a, g, "retried", true, true)
+
+	if err := a.FinishDestroy(ctx, never, wsOf(t, a, never).Epoch, workspace.DestroyNeverDispatched); err != nil {
+		t.Fatalf("FinishDestroy of one never handed to a host: %v", err)
+	}
+
+	if got := wsOf(t, a, never); got.State != workspace.StateDestroyed ||
+		got.DestroyProof != workspace.DestroyNeverDispatched || got.ShownState() != "destroyed" {
+		t.Errorf("it is %s on %q, shown %s; want destroyed on never_dispatched", got.State, got.DestroyProof,
+			got.ShownState())
+	}
+
+	for _, id := range []string{handed, retried} {
+		if err := a.FinishDestroy(ctx, id, wsOf(t, a, id).Epoch, workspace.DestroyNeverDispatched); !errors.Is(err,
+			ErrWorkspaceRefused) {
+			t.Errorf("FinishDestroy of %s, once handed to a host, as never dispatched = %v, want refused", id, err)
+		}
+
+		if err := a.FinishDestroy(ctx, id, wsOf(t, a, id).Epoch, workspace.DestroyStoreLost); !errors.Is(err,
+			ErrWorkspaceRefused) {
+			t.Errorf("FinishDestroy of %s on a store nobody acknowledged lost = %v, want refused", id, err)
+		}
+	}
+
+	if _, err := a.AcknowledgeLostStore(ctx, wsStore, "operator ops", "the host burned"); !errors.Is(err,
+		ErrWorkspaceRefused) {
+		t.Errorf("an acknowledgement of a store a host still registers = %v, want refused", err)
+	}
+
+	// THE HOST NOW ON ANOTHER STORE, NONE ON THIS ONE.
+	registerOnStore(t, a, "ceph:00000000-0000-0000-0000-000000000000/elsewhere")
+
+	ack, err := a.AcknowledgeLostStore(ctx, wsStore, "operator ops", "the host burned")
+	if err != nil {
+		t.Fatalf("AcknowledgeLostStore: %v", err)
+	}
+
+	if _, err := a.AcknowledgeLostStore(ctx, wsStore, "operator ops", "again"); !errors.Is(err, ErrWorkspaceRefused) {
+		t.Errorf("a second open acknowledgement = %v, want refused", err)
+	}
+
+	if err := a.FinishDestroy(ctx, handed, wsOf(t, a, handed).Epoch, workspace.DestroyStoreLost); err != nil {
+		t.Fatalf("FinishDestroy on the acknowledged loss: %v", err)
+	}
+
+	got := wsOf(t, a, handed)
+	if got.DestroyProof != workspace.DestroyStoreLost || got.ShownState() != workspace.StoreLostState ||
+		got.DestroyProof.Describe() != "discard not performed: store acknowledged lost" {
+		t.Errorf("it is %s on %q, shown %s, described %q; want store_lost", got.State, got.DestroyProof,
+			got.ShownState(), got.DestroyProof.Describe())
+	}
+
+	if ack.ID == "" || ack.Store != wsStore {
+		t.Errorf("the acknowledgement is %+v", ack)
+	}
+}
+
+// AN ACKNOWLEDGEMENT ABOUT AN EARLIER STATE NEVER SETTLES A CHECKOUT MADE SINCE THE STORE
+// CAME BACK (#1085): a registration naming the store ends it, so a destroy of a workspace
+// made there afterwards waits for a discard, whatever becomes of the host.
+func TestAStoreThatCameBackIsNotLost(t *testing.T) {
+	ctx := t.Context()
+
+	a, epoch := newWorkspaceAllocator(t)
+	g := publishedGolden(t, a, epoch)
+
+	registerOnStore(t, a, "ceph:00000000-0000-0000-0000-000000000000/elsewhere")
+
+	if _, err := a.AcknowledgeLostStore(ctx, wsStore, "operator ops", "the host burned"); err != nil {
+		t.Fatalf("AcknowledgeLostStore: %v", err)
+	}
+
+	// THE STORE COMES BACK, and a checkout is made in it.
+	back := registerOnStore(t, a, wsStore)
+
+	if err := a.RecordNodeFingerprint(ctx, wsHost, back, wsImage, wsFingerprint); err != nil {
+		t.Fatalf("RecordNodeFingerprint: %v", err)
+	}
+
+	since := destroyingWorkspace(t, a, g, "since", true, false)
+
+	registerOnStore(t, a, "ceph:00000000-0000-0000-0000-000000000000/elsewhere")
+
+	if lost, err := a.StoreAcknowledgedLost(ctx, wsStore); err != nil || lost {
+		t.Errorf("a store a host registered since its acknowledgement is lost %t (%v), want not", lost, err)
+	}
+
+	if err := a.FinishDestroy(ctx, since, wsOf(t, a, since).Epoch, workspace.DestroyStoreLost); !errors.Is(err,
+		ErrWorkspaceRefused) {
+		t.Errorf("FinishDestroy of a checkout made since the store came back, as lost = %v, want refused", err)
+	}
+}
