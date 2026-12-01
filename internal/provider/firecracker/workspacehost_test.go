@@ -1177,7 +1177,12 @@ func TestAForkFoundNotExecutingIsJudgedAgainUnderTheLock(t *testing.T) {
 
 			lease := stripePath(filepath.Join(h.p.cfg.ChrootBase, ".billet-lifecycle-leases"), theInstance)
 
-			var askedUnlocked bool
+			// infos counts the VMM's state asked, and lockedAtResume is whether the lease's lock
+			// was held when the teardown asked it, both under vmm.mu.
+			var (
+				infos          int
+				lockedAtResume bool
+			)
 
 			vmm.mu.Lock()
 			vmm.state = "Paused"
@@ -1185,16 +1190,20 @@ func TestAForkFoundNotExecutingIsJudgedAgainUnderTheLock(t *testing.T) {
 				vmm.state = strings.TrimSpace(tc.state)
 			}
 			if tc.resumed {
-				// FIND'S QUESTION IS ANSWERED PAUSED, and the first asked under the lease's
-				// lock running, as a launch elsewhere resumed it in between: one asked again without it stays paused, so a guard that
-				// asked before taking the lock would tear down what had resumed.
+				// FIND'S QUESTION, THE FIRST, IS ANSWERED PAUSED, AND THE TEARDOWN'S, THE
+				// SECOND, RUNNING, as a launch elsewhere resumed it in between: the second must
+				// be asked under the lease's lock, or a guard that asked before taking it would
+				// tear down what had resumed. The two are told apart by their order, and the lock
+				// is probed only at the second, where it must be held: a probe answers held
+				// whenever it is, and the first's answer is not what this test is about.
 				vmm.beforeInfo = func() {
-					if !lockedElsewhere(t, lease) {
-						askedUnlocked = true
+					infos++
 
+					if infos < 2 {
 						return
 					}
 
+					lockedAtResume = lockedElsewhere(t, lease)
 					vmm.state = "Running"
 					vmm.beforeInfo = nil
 				}
@@ -1225,9 +1234,14 @@ func TestAForkFoundNotExecutingIsJudgedAgainUnderTheLock(t *testing.T) {
 				return
 			}
 
-			if err != nil || !found || !askedUnlocked {
-				t.Fatalf("a fork resumed before the teardown's lock = %v, found %t (Find asked unlocked %t), "+
-					"want it finished", err, found, askedUnlocked)
+			vmm.mu.Lock()
+			asked, locked := infos, lockedAtResume
+			vmm.mu.Unlock()
+
+			if err != nil || !found || asked != 2 || !locked {
+				t.Fatalf("a fork resumed before the teardown's lock = %v, found %t (its state asked %d times, the "+
+					"teardown's under the lease's lock %t), want it finished, asked twice, the second under the lock",
+					err, found, asked, locked)
 			}
 		})
 	}

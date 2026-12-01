@@ -187,7 +187,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 64
+	Version = 65
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -836,6 +836,19 @@ const (
 	// requests instead. Nothing else on the wire changes shape. MinVersion does not move.
 	VersionPreviewURLs = 63
 
+	// VersionStartOnStore is the version from which a workspace's start refused because
+	// its node is on another store, or cannot say which, answers that it cannot tell, or
+	// that its VMM is gone with the checkout kept when no instance is there, and never
+	// that nothing started (#1085): a node at VersionWorkspaceStore answered nothing
+	// started, and a create asked again after an earlier attempt had attached the
+	// checkout was failed and its checkout discarded.
+	//
+	// REFUSED, NEVER REPORTED: a workspace's launch, fork and resume go only to a process
+	// at this version, and a node below it is refused on a host holding a workspace's VMM
+	// (alloc.WorkspaceRecoveryWireVersion, which a test holds equal). Nothing on the wire
+	// changes shape. MinVersion does not move.
+	VersionStartOnStore = 64
+
 	// VersionRepositoryToken is the version from which a workspace's launch, fork and
 	// resume may carry its repository token as a delivery (WorkspaceDelivery of kind
 	// DeliveryRepositoryToken, #1001), which the node merges into the guest's metadata
@@ -847,8 +860,9 @@ const (
 	// be given one later. So every launch, fork, resume and deliver of a workspace goes
 	// only to a process at this version (the pending command's minWire), token or not,
 	// and a workspace is placed only on a host registered at it (alloc.WorkspaceWireVersion,
-	// which a test holds equal). MinVersion does not move.
-	VersionRepositoryToken = 64
+	// which a test holds equal), while a node at VersionStartOnStore still registers on a
+	// host holding one (alloc.WorkspaceRecoveryWireVersion). MinVersion does not move.
+	VersionRepositoryToken = 65
 )
 
 // Range is the span of wire versions a build speaks, inclusive at both ends.

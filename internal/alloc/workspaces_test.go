@@ -1836,3 +1836,23 @@ func TestATokenRefusalIsRecordedWithoutMovingTheEpoch(t *testing.T) {
 		t.Errorf("after the clear the workspace says %q at epoch %d", got.TokenRefusal, got.Epoch)
 	}
 }
+
+// A HOST THAT SAYS IT IS ON ANOTHER STORE HAS LEFT THIS ONE (#1085): its acknowledgement
+// and its destroy's settlement need no decommission, while one that says no store at all
+// is still counted where it ran.
+func TestAHostThatMovedStoresHasLeftTheOldOne(t *testing.T) {
+	ctx := t.Context()
+
+	a, epoch := newWorkspaceAllocator(t)
+	ws := destroyingWorkspace(t, a, publishedGolden(t, a, epoch), "moved", true, false)
+
+	registerOnStore(t, a, "ceph:00000000-0000-0000-0000-000000000000/elsewhere")
+
+	if _, err := a.AcknowledgeLostStore(ctx, wsStore, "operator ops", "the pool is gone"); err != nil {
+		t.Fatalf("AcknowledgeLostStore with its host moved to another store: %v", err)
+	}
+
+	if err := a.FinishDestroy(ctx, ws, wsOf(t, a, ws).Epoch, workspace.DestroyStoreLost); err != nil {
+		t.Errorf("FinishDestroy with its host moved to another store: %v", err)
+	}
+}

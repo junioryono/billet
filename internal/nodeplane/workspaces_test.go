@@ -127,9 +127,9 @@ func TestAWorkspaceStartGoesOnlyToANodeThatReadsItsNetworkAndProvesItsFork(t *te
 
 	for _, kind := range []nodeapi.CommandKind{nodeapi.CommandWorkspaceLaunch, nodeapi.CommandWorkspaceFork,
 		nodeapi.CommandWorkspaceResume} {
-		// AT THE STORE'S WIRE AND BELOW THE TOKEN'S: it would refuse the workspace's token, and
-		// a start without one could never be given one later (#1001); every older wire is
-		// refused for more besides.
+		// AT THE START-ON-STORE WIRE AND BELOW THE TOKEN'S: it would refuse the workspace's
+		// token, and a start without one could never be given one later (#1001); every older
+		// wire is refused for more besides (#1085).
 		register(nodeapi.VersionRepositoryToken-1, "older-"+string(kind))
 		answered := send(kind)
 

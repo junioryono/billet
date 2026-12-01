@@ -540,11 +540,22 @@ func TestAPreviewIsOnlyItsOwnersOnAListedPort(t *testing.T) {
 	}
 }
 
-// ONLY A GITHUB PERSON IS AN OWNER, BY THEIR NUMERIC ID: an issuer's subject, a person
-// with no id, or the right login with another id previews nothing.
-func TestOnlyAGitHubPersonsIDOwnsAPreview(t *testing.T) {
+// ONLY THE OWNER'S GITHUB ID OWNS A PREVIEW: a GitHub person's, or the GitHub account an
+// issuer's person linked; an unlinked issuer's subject, a person with no id, or the right
+// login with another id previews nothing, and nor does a session an issuer holds to its
+// proxy's assertion, which a preview's requests cannot carry, nor one of an issuer the edge
+// no longer serves.
+func TestOnlyTheOwnersGitHubIDOwnsAPreview(t *testing.T) {
 	t.Parallel()
 
+	pr := newPreviewRig(t)
+
+	// A PROXY'S ISSUER beside the rig's own, which holds its sessions to its assertion.
+	proxy := &fakeIssuer{name: "https://proxy.example"}
+	pr.srv.opts.Issuers = append(slices.Clone(pr.srv.opts.Issuers), Issuer{Route: "proxy", Verifier: proxy,
+		Assertion: &AssertionSource{Header: "Cf-Access-Jwt-Assertion"}})
+
+	ours := pr.issuer.Name()
 	target := PreviewTarget{Repository: "acme/api", OwnerID: 1001, Ports: []uint16{3000}}
 	scope := webauth.NewScope([]string{"acme"}, nil)
 	far := time.Now().Add(time.Hour)
@@ -553,14 +564,25 @@ func TestOnlyAGitHubPersonsIDOwnsAPreview(t *testing.T) {
 		p    webauth.Principal
 		want bool
 	}{
-		"the owner":          {webauth.Principal{Kind: webauth.KindGitHub, Subject: "octocat", SubjectID: "1001"}, true},
-		"another id":         {webauth.Principal{Kind: webauth.KindGitHub, Subject: "octocat", SubjectID: "1002"}, false},
-		"no id":              {webauth.Principal{Kind: webauth.KindGitHub, Subject: "octocat"}, false},
-		"an issuer, same id": {webauth.Principal{Kind: webauth.KindOIDC, Subject: "1001", SubjectID: "1001"}, false},
+		"the owner": {webauth.Principal{Kind: webauth.KindGitHub, Issuer: "github", Subject: "octocat",
+			SubjectID: "1001"}, true},
+		"another id": {webauth.Principal{Kind: webauth.KindGitHub, Issuer: "github", Subject: "octocat",
+			SubjectID: "1002"}, false},
+		"no id": {webauth.Principal{Kind: webauth.KindGitHub, Issuer: "github", Subject: "octocat"}, false},
+		"an issuer's person linked to the owner": {webauth.Principal{Kind: webauth.KindOIDC, Issuer: ours,
+			Subject: "u-1", SubjectID: "u-1", LinkedID: "1001", LinkedLogin: "octocat"}, true},
+		"an issuer's person linked to another": {webauth.Principal{Kind: webauth.KindOIDC, Issuer: ours,
+			Subject: "u-1", SubjectID: "u-1", LinkedID: "1002", LinkedLogin: "hubot"}, false},
+		"an unlinked issuer's subject, the same id": {webauth.Principal{Kind: webauth.KindOIDC, Issuer: ours,
+			Subject: "1001", SubjectID: "1001"}, false},
+		"a proxy's person linked to the owner": {webauth.Principal{Kind: webauth.KindOIDC, Issuer: proxy.Name(),
+			Subject: "u-1", SubjectID: "u-1", LinkedID: "1001", LinkedLogin: "octocat"}, false},
+		"an issuer no longer served": {webauth.Principal{Kind: webauth.KindOIDC, Issuer: "https://gone.example",
+			Subject: "u-1", SubjectID: "u-1", LinkedID: "1001", LinkedLogin: "octocat"}, false},
 	} {
 		g := webauth.NewGrant(t.Context(), tc.p, scope, far)
 
-		if got := mayPreview(g, target, 3000); got != tc.want {
+		if got := pr.srv.mayPreview(g, target, 3000); got != tc.want {
 			t.Errorf("%s: may preview %t, want %t", name, got, tc.want)
 		}
 	}
@@ -2455,5 +2477,58 @@ func TestAMarkedNavigationIsHandedOff(t *testing.T) {
 	})
 	if minted.Code != http.StatusSeeOther || !strings.Contains(minted.Header().Get("Location"), previewSessionPath) {
 		t.Fatalf("a marked navigation was minted no code: %d", minted.Code)
+	}
+}
+
+// A PERSON SIGNED IN THROUGH AN ISSUER, LINKED TO THE OWNER'S GITHUB ACCOUNT, OPENS THEIR
+// OWN PREVIEW through the whole hand-off; the same person unlinked is refused.
+func TestALinkedIssuersPersonOpensTheirOwnPreview(t *testing.T) {
+	t.Parallel()
+
+	pr := newPreviewRig(t)
+	host := previewHostOf(3000, aWorkspace)
+
+	// THE WORKSPACE IN A REPOSITORY THE ISSUER'S GRANT SEES, which a link does not widen.
+	pr.source.mu.Lock()
+	ws := pr.source.targets[aWorkspace]
+	ws.Repository = "acme/infra"
+	pr.source.targets[aWorkspace] = ws
+	pr.source.mu.Unlock()
+
+	// AN ISSUER THAT LETS ITS PEOPLE LINK GITHUB, without a proxy's assertion.
+	pr.srv.opts.Issuers = slices.Clone(pr.srv.opts.Issuers)
+	pr.srv.opts.Issuers[0].LinkGitHub = true
+
+	b := pr.signInOIDC()
+
+	// UNLINKED: their issuer's subject is no GitHub id.
+	first := pr.at(http.MethodGet, host, "/", nil)
+	to, err := url.Parse(first.Header().Get("Location"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if auth := pr.do(http.MethodGet, to.RequestURI(), b.send); auth.Code == http.StatusSeeOther {
+		t.Fatalf("an unlinked issuer's person was handed a preview: %q", auth.Header().Get("Location"))
+	}
+
+	// LINKED to octocat (1001), the owner.
+	pr.issuer.mu.Lock()
+	subject := pr.issuer.claims.Subject
+	pr.issuer.mu.Unlock()
+
+	account := GitHubLink{ID: 1001, Login: "octocat"}
+	if _, err := pr.store.Link(t.Context(), NewLink{Issuer: pr.issuer.Name(), Subject: subject, GitHub: account,
+		SessionID: pr.store.only().ID}); err != nil {
+		t.Fatalf("Link: %v", err)
+	}
+
+	pr.srv.relinked(pr.issuer.Name(), subject, account)
+
+	cookie := pr.openPreview(b)
+
+	got := pr.at(http.MethodGet, host, "/page", func(req *http.Request) { req.AddCookie(cookie) })
+	if got.Code != http.StatusOK || got.Body.String() != "guest /page" {
+		t.Fatalf("a linked owner's preview answered %d %q, want the guest's page", got.Code, got.Body)
 	}
 }

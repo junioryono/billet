@@ -53,8 +53,10 @@ type scriptedWire struct {
 
 	// others are hosts besides ctlNode the wire reaches, and wires what each speaks, the
 	// newest where it says none; a command whose floor is above it is not delivered.
-	others []string
-	wires  map[string]int
+	// offline are hosts it does not reach.
+	others  []string
+	wires   map[string]int
+	offline map[string]bool
 
 	mu    sync.Mutex
 	asked []nodeapi.Command
@@ -68,7 +70,7 @@ func (w *scriptedWire) WorkspaceTargetOf(name string) (nodeplane.WorkspaceTarget
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	if name != ctlNode && !slices.Contains(w.others, name) {
+	if (name != ctlNode && !slices.Contains(w.others, name)) || w.offline[name] {
 		return nodeplane.WorkspaceTarget{}, false
 	}
 
@@ -1277,5 +1279,118 @@ func TestADestroyIsSettledWithoutADiscardOnTheLedgersProof(t *testing.T) {
 
 	if n := wire.count(nodeapi.CommandWorkspaceDiscard) - discards; n != 0 {
 		t.Errorf("a discard was asked %d times of a store acknowledged lost", n)
+	}
+}
+
+// A CHECKOUT'S DISCARD GOES TO ANOTHER HOST OF ITS STORE WHEN THE LAST ONE IS OUT OF
+// CONTACT (#1085): once its VMM is proved gone any host of the store discards it, and
+// waiting on one that may never come back would leave the workspace destroying.
+func TestACheckoutIsDiscardedPastALastHostOutOfContact(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	ctl, a, wire := controllerOver(t)
+	ws := runningWorkspace(t, ctl, a)
+
+	if err := ctl.Request(ctx, ws.ID, workspace.RequestDestroy, "test"); err != nil {
+		t.Fatalf("request a destroy: %v", err)
+	}
+
+	passUntil(t, ctl, 6, func() bool {
+		c, err := a.WorkspaceCompute(ctx, ws.CurrentCompute)
+
+		return err == nil && c.Phase == workspace.PhaseGone
+	})
+
+	if _, err := a.RegisterNode(ctx, alloc.NodeRegistration{
+		Name: "ctl-other", GoldenStore: ctlStore, Provider: config.ProviderFirecracker, VCPU: 16,
+		Memory: 64 * config.GiB, WireMin: nodeapi.MinVersion, WireMax: nodeapi.Version,
+		WireVersion: nodeapi.Version, RunsWorkspaces: true, BuildsGoldens: true,
+	}); err != nil {
+		t.Fatalf("RegisterNode ctl-other: %v", err)
+	}
+
+	wire.mu.Lock()
+	wire.others = []string{"ctl-other"}
+	wire.offline = map[string]bool{ctlNode: true}
+	wire.mu.Unlock()
+
+	passUntil(t, ctl, 3, func() bool {
+		got, err := a.Workspace(ctx, ws.ID)
+
+		return err == nil && got.State == workspace.StateDestroyed
+	})
+
+	wire.mu.Lock()
+	var to []string
+	for idx := range wire.asked {
+		if wire.asked[idx].Kind == nodeapi.CommandWorkspaceDiscard {
+			to = append(to, wire.to[idx])
+		}
+	}
+	wire.mu.Unlock()
+
+	if len(to) != 1 || to[0] != "ctl-other" {
+		t.Errorf("the discard was asked of %v, want ctl-other, its last host being out of contact", to)
+	}
+}
+
+// A CHECKOUT'S DISCARD GOES TO A DRAINED HOST OF ITS STORE WHEN NO OTHER CAN TAKE IT: a
+// drain refuses new work, not the end of old, and the removal would otherwise wait on a
+// last host out of contact.
+func TestACheckoutIsDiscardedByADrainedHostOfItsStore(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	ctl, a, wire := controllerOver(t)
+	ws := runningWorkspace(t, ctl, a)
+
+	if err := ctl.Request(ctx, ws.ID, workspace.RequestDestroy, "test"); err != nil {
+		t.Fatalf("request a destroy: %v", err)
+	}
+
+	passUntil(t, ctl, 6, func() bool {
+		c, err := a.WorkspaceCompute(ctx, ws.CurrentCompute)
+
+		return err == nil && c.Phase == workspace.PhaseGone
+	})
+
+	reg := alloc.NodeRegistration{
+		Name: "ctl-drained", GoldenStore: ctlStore, Provider: config.ProviderFirecracker, VCPU: 16,
+		Memory: 64 * config.GiB, WireMin: nodeapi.MinVersion, WireMax: nodeapi.Version, WireVersion: nodeapi.Version,
+		RunsWorkspaces: true, BuildsGoldens: true, Incarnation: "drained-1",
+	}
+
+	epoch, err := a.RegisterNode(ctx, reg)
+	if err != nil {
+		t.Fatalf("RegisterNode ctl-drained: %v", err)
+	}
+
+	if err := a.NodeDraining(ctx, reg.Name, epoch, reg.Incarnation); err != nil {
+		t.Fatalf("NodeDraining: %v", err)
+	}
+
+	wire.mu.Lock()
+	wire.others = []string{"ctl-drained"}
+	wire.offline = map[string]bool{ctlNode: true}
+	wire.mu.Unlock()
+
+	passUntil(t, ctl, 3, func() bool {
+		got, err := a.Workspace(ctx, ws.ID)
+
+		return err == nil && got.State == workspace.StateDestroyed
+	})
+
+	wire.mu.Lock()
+	var to []string
+	for idx := range wire.asked {
+		if wire.asked[idx].Kind == nodeapi.CommandWorkspaceDiscard {
+			to = append(to, wire.to[idx])
+		}
+	}
+	wire.mu.Unlock()
+
+	if len(to) != 1 || to[0] != "ctl-drained" {
+		t.Errorf("the discard was asked of %v, want the drained host of its store", to)
 	}
 }

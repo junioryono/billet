@@ -29,19 +29,21 @@ network:
   preview_ports: [3000, 8080]
 `
 
-// A GOOD BLOCK IS REFUSED UNTIL A WORKSPACE'S DESTROY SETTLES ONLY ON PROOF, naming
-// where that is tracked, and nothing a user writes turns workspaces on; the refusal is
-// the only error a good block gets.
-func TestAWorkspacesBlockIsRefusedUntilItsOperationsAreSafe(t *testing.T) {
+// A GOOD BLOCK LOADS, as written: a fork is proved unique before it is released and
+// reaches nothing until then (#938, #1070), and a destroy settles only on a proof
+// (#1085), so nothing refuses a block that says what workspaces get.
+func TestAGoodWorkspacesBlockLoads(t *testing.T) {
 	t.Parallel()
 
-	_, err := Load(writeConfig(t, workspacesYAML(goodWorkspaces)))
-	if err == nil || !strings.Contains(err.Error(), "#1085") {
-		t.Fatalf("a good workspaces block loaded with %v, want a refusal naming #1085", err)
+	cfg, err := Load(writeConfig(t, workspacesYAML(goodWorkspaces)))
+	if err != nil {
+		t.Fatalf("a good workspaces block was refused: %v", err)
 	}
 
-	if strings.Count(err.Error(), "server.workspaces") != 1 {
-		t.Errorf("a good block was refused for more than #1085: %v", err)
+	w := cfg.Server.Workspaces
+	if w == nil || w.Network == nil || w.Network.Egress == nil || len(w.Network.Egress.Allow) != 3 ||
+		len(w.Network.PreviewPorts) != 2 {
+		t.Errorf("the block loaded as %+v", w)
 	}
 }
 
@@ -79,8 +81,8 @@ func TestAWorkspacesBlockNamesItsNetwork(t *testing.T) {
 		_, err := Load(writeConfig(t, workspacesYAML(tc.block)))
 
 		switch {
-		case tc.want == "" && (err == nil || strings.Count(err.Error(), "server.workspaces") != 1):
-			t.Errorf("%s: Load = %v, want only #1085's refusal", name, err)
+		case tc.want == "" && err != nil:
+			t.Errorf("%s: Load = %v, want it to load", name, err)
 		case tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)):
 			t.Errorf("%s: Load = %v, want an error saying %q", name, err, tc.want)
 		}

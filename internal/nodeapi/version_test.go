@@ -196,9 +196,9 @@ func TestBarrierVersionsAgree(t *testing.T) {
 		t.Errorf("nodeapi.VersionRepositoryToken = %d, alloc.WorkspaceWireVersion = %d: a host between the two "+
 			"would be placed a workspace it is never sent", VersionRepositoryToken, alloc.WorkspaceWireVersion)
 	}
-	if VersionWorkspaceStore != alloc.WorkspaceRecoveryWireVersion {
-		t.Errorf("nodeapi.VersionWorkspaceStore = %d, alloc.WorkspaceRecoveryWireVersion = %d: a node between the "+
-			"two would recover a workspace's VMM it cannot account for", VersionWorkspaceStore,
+	if VersionStartOnStore != alloc.WorkspaceRecoveryWireVersion {
+		t.Errorf("nodeapi.VersionStartOnStore = %d, alloc.WorkspaceRecoveryWireVersion = %d: a node between the "+
+			"two would recover a workspace's VMM it cannot account for", VersionStartOnStore,
 			alloc.WorkspaceRecoveryWireVersion)
 	}
 	if VersionComputeBarrier != alloc.BarrierWireVersion {

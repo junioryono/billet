@@ -1552,6 +1552,33 @@ func (a *Allocator) StoreAcknowledgedLost(ctx context.Context, store string) (bo
 	return lost, err
 }
 
+// StoreHost is a host in contact on a store, and the wire it speaks.
+type StoreHost struct {
+	Name string
+	Wire int
+}
+
+// StoreHosts lists the hosts in contact that say they are on store, drained or not, by
+// name.
+func (a *Allocator) StoreHosts(ctx context.Context, store string) ([]StoreHost, error) {
+	var out []StoreHost
+
+	err := a.db.View(ctx, func(tx querier) error {
+		rows, err := state.ReadQueries(tx).ListStoreHosts(ctx, store)
+		if err != nil {
+			return fmt.Errorf("alloc: list the hosts on store %s: %w", store, err)
+		}
+
+		for i := range rows {
+			out = append(out, StoreHost{Name: rows[i].Name, Wire: int(rows[i].WireVersion)})
+		}
+
+		return nil
+	})
+
+	return out, err
+}
+
 // WorkspaceDispatched reports whether a start of a VMM of workspace id was ever handed
 // to a host.
 func (a *Allocator) WorkspaceDispatched(ctx context.Context, id string) (bool, error) {
