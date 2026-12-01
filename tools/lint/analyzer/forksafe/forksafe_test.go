@@ -24,11 +24,12 @@ import (
 // writes an executable bare, and must stay quiet too.
 //
 // Each rule was broken once and this went red (#995): the //line file name, the
-// plain-shape and goto checks, an alias's mention of the lock, a captured
-// alias's, one through a type alias and a slice element's, go and defer, the
-// read-only open both ways, its access mask narrowed to write-only, its flags read
-// unsigned or judged by sign, unknown flags taken as read-only, the package-level
-// function value, the spread call, the execute bits
+// plain-shape and goto checks, an alias's mention of the lock, the report of
+// every unplain mention and a deferred Unlock counted as one, a lock matched by its
+// name alone, the generated-file filter, go and defer, the read-only open both
+// ways, its access mask narrowed to write-only, its flags read unsigned or judged
+// by sign, unknown flags taken as read-only, the package-level function value,
+// the spread call, the execute bits
 // narrowed to the owner's, os.Root's methods and a method expression's shifted
 // mode and flags on both paths, the closure's own lock, the function value, a
 // plain Unlock, the test-file filter, the non-constant report, and suppress's

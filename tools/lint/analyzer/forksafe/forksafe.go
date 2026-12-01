@@ -10,7 +10,8 @@
 // takes, holds syscall.ForkLock while it creates the child, so a write made under
 // that lock can be copied by no such child. Every package whose tests write an
 // executable does it through its own forkSafeWriteFile, in forksafe_test.go or
-// forksafe_ext_test.go, which holds the lock across the write (#233, #995).
+// forksafe_ext_test.go, which holds the lock across the write, or under the same
+// lock taken inline in the plain shape below (#233, #995).
 //
 // HOW IT DECIDES. A call to os.WriteFile or os.OpenFile, or to the os.Root methods
 // of those names, resolved through types rather than by name, is reported when
@@ -41,13 +42,14 @@
 //
 // ONLY THE PLAIN SHAPE IS CREDITED. A function holds the lock for this analyzer
 // only when every mention of syscall.ForkLock in it, closures included, is one of
-// those three top-level statements, and it has no goto and no expression of type
-// *sync.RWMutex (an alias an enclosing function took, `mu := &syscall.ForkLock`,
-// or an element of a slice of them, is the lock by another name). An Unlock
-// inside an if, a lock reached through an alias or a closure, an RLock, or a jump
-// over the Lock would each need a proof about which paths run, and a function
-// that does any of them is judged as holding nothing, which can only report more.
-// Every helper in billet takes the plain shape.
+// those three top-level statements, and it has no goto. An Unlock inside an if, a
+// lock reached through an alias or a closure, an RLock, or a jump over the Lock
+// would each need a proof about which paths run, and a function that does any of
+// them is judged as holding nothing, which can only report more. Every helper in
+// billet takes the plain shape. And because an alias taken in one function can
+// release the lock in another (`unlock := syscall.ForkLock.Unlock`, captured by
+// a closure that locks plainly), every mention of syscall.ForkLock in a test file
+// that is not one of the plain statements is itself reported, where it is.
 //
 // WHEN THE WRITE RUNS, NOT WHERE IT IS WRITTEN. A function literal is its own
 // function and starts unlocked, because a closure handed to t.Cleanup or a
@@ -160,6 +162,8 @@ func run(pass *analysis.Pass) (any, error) {
 			// literal or a function value.
 			c.inspect(decl, false)
 		}
+
+		c.reportUnplainLockUse(file)
 
 		ignores.ReportUnused(pass, analyzerName)
 	}
@@ -331,25 +335,6 @@ func (c *checker) readOnly(flags ast.Expr) bool {
 	return exact && v&accessMode == 0
 }
 
-// isRWMutexPointer reports whether expr is of type *sync.RWMutex, through any
-// alias of the pointer or of the mutex.
-func (c *checker) isRWMutexPointer(expr ast.Expr) bool {
-	tv, ok := c.pass.TypesInfo.Types[expr]
-	if !ok || tv.Type == nil {
-		return false
-	}
-
-	ptr, ok := types.Unalias(tv.Type).(*types.Pointer)
-	if !ok {
-		return false
-	}
-
-	named, ok := types.Unalias(ptr.Elem()).(*types.Named)
-
-	return ok && named.Obj().Name() == "RWMutex" &&
-		named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == "sync"
-}
-
 func (c *checker) report(ident *ast.Ident, format string, args ...any) {
 	if c.ignores.Skip(c.pass, ident.Pos(), analyzerName) {
 		return
@@ -391,8 +376,7 @@ func (c *checker) writer(ident *ast.Ident) (int, bool) {
 
 // plainLockUse reports whether every mention of syscall.ForkLock under body, in
 // closures too, is a top-level Lock, Unlock or deferred Unlock statement of body,
-// and body has no goto and no expression of type *sync.RWMutex: the one shape
-// whose lock walkBody can follow by position.
+// and body has no goto: the one shape whose lock walkBody can follow by position.
 func (c *checker) plainLockUse(body *ast.BlockStmt) bool {
 	plain := 0
 
@@ -412,15 +396,6 @@ func (c *checker) plainLockUse(body *ast.BlockStmt) bool {
 	unplain := false
 
 	ast.Inspect(body, func(n ast.Node) bool {
-		// A POINTER TO AN RWMutex MAY BE syscall.ForkLock BY ANOTHER NAME, one an
-		// enclosing function took (`mu := &syscall.ForkLock`, a slice element, a
-		// field) and this one unlocks. It mentions no ForkLock, so any expression of
-		// that type counts as an unplain mention. The plain statements have none:
-		// syscall.ForkLock itself is an RWMutex, not a pointer to one.
-		if e, ok := n.(ast.Expr); ok && c.isRWMutexPointer(e) {
-			unplain = true
-		}
-
 		switch n := n.(type) {
 		case *ast.Ident:
 			if c.isForkLock(n) {
@@ -436,6 +411,74 @@ func (c *checker) plainLockUse(body *ast.BlockStmt) bool {
 	})
 
 	return mentions == plain && !unplain
+}
+
+// reportUnplainLockUse reports every mention of syscall.ForkLock in file that is
+// not one of the plain statements: a top-level Lock, Unlock or deferred Unlock of
+// a function's body.
+//
+// AT THE MENTION, WHEREVER IT IS. An alias of the lock taken in one function and
+// used in another, `unlock := syscall.ForkLock.Unlock` or `var l sync.Locker =
+// &syscall.ForkLock` captured by a closure that locks plainly and then unlocks
+// through it, leaves the closure's own mentions plain, and so does one taken at
+// package level. Reporting the alias where it is taken closes every such shape at
+// once, and costs nothing: every lock in billet's tests takes the plain shape.
+func (c *checker) reportUnplainLockUse(file *ast.File) {
+	plain := map[*ast.Ident]bool{}
+
+	ast.Inspect(file, func(n ast.Node) bool {
+		var body *ast.BlockStmt
+
+		switch n := n.(type) {
+		case *ast.FuncDecl:
+			body = n.Body
+		case *ast.FuncLit:
+			body = n.Body
+		}
+
+		if body == nil {
+			return true
+		}
+
+		for _, stmt := range body.List {
+			var call *ast.CallExpr
+
+			switch s := stmt.(type) {
+			case *ast.ExprStmt:
+				if x, ok := s.X.(*ast.CallExpr); ok &&
+					(c.isForkLockCall(x, "Lock") || c.isForkLockCall(x, "Unlock")) {
+					call = x
+				}
+			case *ast.DeferStmt:
+				if c.isForkLockCall(s.Call, "Unlock") {
+					call = s.Call
+				}
+			}
+
+			if call != nil {
+				plain[calleeIdent(ast.Unparen(call.Fun).(*ast.SelectorExpr).X)] = true
+			}
+		}
+
+		return true
+	})
+
+	ast.Inspect(file, func(n ast.Node) bool {
+		ident, ok := n.(*ast.Ident)
+		if !ok || plain[ident] || !c.isForkLock(ident) {
+			return true
+		}
+
+		c.report(ident,
+			"syscall.ForkLock used other than as a top-level syscall.ForkLock.Lock(), "+
+				"syscall.ForkLock.Unlock() or defer syscall.ForkLock.Unlock() statement: "+
+				"forksafe cannot follow the lock through it, so no write it guards can be "+
+				"shown to be under it. Take the lock in that plain shape, as "+
+				"forkSafeWriteFile does, or write `//billet:ignore %s // <why>`",
+			analyzerName)
+
+		return true
+	})
 }
 
 // isForkLockStmt reports whether stmt is exactly `syscall.ForkLock.<method>()`.

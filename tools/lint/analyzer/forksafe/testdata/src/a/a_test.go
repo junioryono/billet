@@ -243,7 +243,7 @@ func conditionalUnlock(path string, early bool) error {
 	syscall.ForkLock.Lock()
 
 	if early {
-		syscall.ForkLock.Unlock()
+		syscall.ForkLock.Unlock() // want `syscall.ForkLock used other than as a top-level`
 	}
 
 	return os.WriteFile(path, nil, 0o755) // want `writes an executable \(mode 0o755\)`
@@ -264,7 +264,7 @@ write:
 
 // THE LOCK THROUGH AN ALIAS is not the plain shape, and is credited nothing.
 func throughAnAlias(path string) error {
-	l := &syscall.ForkLock
+	l := &syscall.ForkLock // want `syscall.ForkLock used other than as a top-level`
 	l.Lock()
 	defer l.Unlock()
 
@@ -276,45 +276,68 @@ func throughAnAlias(path string) error {
 func lockedThenReleasedThroughAnAlias(path string) error {
 	syscall.ForkLock.Lock()
 
-	l := &syscall.ForkLock
+	l := &syscall.ForkLock // want `syscall.ForkLock used other than as a top-level`
 	l.Unlock()
 
 	return os.WriteFile(path, nil, 0o755) // want `writes an executable \(mode 0o755\)`
 }
 
 // AN ALIAS AN ENCLOSING FUNCTION TOOK is the lock by another name, and a closure
-// that unlocks through it mentions syscall.ForkLock only in its plain Lock.
+// that unlocks through it mentions syscall.ForkLock only in its plain Lock, so its
+// write is credited. The alias is reported where it is taken instead, which fails
+// the gate whatever the closure does with it.
 func capturedAlias(path string) func() error {
-	mu := &syscall.ForkLock
+	mu := &syscall.ForkLock // want `syscall.ForkLock used other than as a top-level`
 
 	return func() error {
 		syscall.ForkLock.Lock()
 		mu.Unlock()
 
-		return os.WriteFile(path, nil, 0o755) // want `writes an executable \(mode 0o755\)`
+		return os.WriteFile(path, nil, 0o755)
 	}
 }
 
-// AN ALIAS OF THE POINTER TYPE, OR AN ELEMENT OF A SLICE OF POINTERS, is the lock
-// by another name all the same.
+// AN ALIAS OF THE POINTER TYPE, A SLICE OF POINTERS, A METHOD VALUE, A LOCKER OR
+// A PACKAGE-LEVEL ALIAS is the lock by another name all the same, and each is
+// reported where it is taken.
 type lockPtr = *sync.RWMutex
 
 func aliasedAndIndexed(path string) (func() error, func() error) {
-	var mu lockPtr = &syscall.ForkLock
+	var mu lockPtr = &syscall.ForkLock // want `syscall.ForkLock used other than as a top-level`
 
-	locks := []*sync.RWMutex{&syscall.ForkLock}
+	locks := []*sync.RWMutex{&syscall.ForkLock} // want `syscall.ForkLock used other than as a top-level`
 
 	return func() error {
 			syscall.ForkLock.Lock()
 			mu.Unlock()
 
-			return os.WriteFile(path, nil, 0o755) // want `writes an executable \(mode 0o755\)`
+			return os.WriteFile(path, nil, 0o755)
 		}, func() error {
 			syscall.ForkLock.Lock()
 			locks[0].Unlock()
 
-			return os.WriteFile(path, nil, 0o755) // want `writes an executable \(mode 0o755\)`
+			return os.WriteFile(path, nil, 0o755)
 		}
+}
+
+var packageUnlock = syscall.ForkLock.Unlock // want `syscall.ForkLock used other than as a top-level`
+
+func methodValueAndLocker() (func(), sync.Locker) {
+	unlock := syscall.ForkLock.Unlock // want `syscall.ForkLock used other than as a top-level`
+
+	var l sync.Locker = &syscall.ForkLock // want `syscall.ForkLock used other than as a top-level`
+
+	return unlock, l
+}
+
+// A LOCK THAT IS NOT syscall's, BUT IS NAMED ForkLock, guards nothing a fork takes.
+var ForkLock sync.RWMutex
+
+func lookalikeLock(path string) error {
+	ForkLock.Lock()
+	defer ForkLock.Unlock()
+
+	return os.WriteFile(path, nil, 0o755) // want `writes an executable \(mode 0o755\)`
 }
 
 // A CLOSURE THAT TAKES THE LOCK ITSELF EARNS IT, whatever pointers it captures: an
@@ -332,8 +355,8 @@ func closureThatLocks(root *os.Root) func() error {
 // side, so a read lock would exclude it too, but the convention is Lock and the
 // analyzer credits nothing else.
 func readLocked(path string) error {
-	syscall.ForkLock.RLock()
-	defer syscall.ForkLock.RUnlock()
+	syscall.ForkLock.RLock()         // want `syscall.ForkLock used other than as a top-level`
+	defer syscall.ForkLock.RUnlock() // want `syscall.ForkLock used other than as a top-level`
 
 	return os.WriteFile(path, nil, 0o755) // want `writes an executable \(mode 0o755\)`
 }
