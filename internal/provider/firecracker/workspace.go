@@ -1216,20 +1216,21 @@ func (p *Provider) keepWorkspace(ctx context.Context, name string) bool {
 
 	w := &workspaceNet{ns: ns}
 
-	if err := p.serveWorkspace(ctx, w, res.Tap, n.lease); err != nil {
-		w.close()
-		p.log.Warn("could not serve a running workspace guest's DHCP; this is tried again at the next "+
-			"recovery", "runner", name, "error", err)
-
-		return true
-	}
-
-	// THE NAMESPACE'S RULES AS ITS RECORD SAYS: a node that died between a fork's release
-	// and opening its namespace left it held, and one never released stays held.
+	// THE NAMESPACE'S RULES AS ITS RECORD SAYS, FIRST, whatever becomes of its DHCP: a
+	// node that died between a fork's release and opening its namespace left it held,
+	// and one never released is held, whatever rules an earlier billet left there.
 	if err := p.applyNamespaceRules(ctx, j, res, n, []string{"--net=" + ns.Path(), "--"}); err != nil {
 		w.close()
 		p.log.Warn("could not put a running workspace's namespace rules in force; this is tried again at the "+
 			"next recovery", "runner", name, "error", err)
+
+		return true
+	}
+
+	if err := p.serveWorkspace(ctx, w, res.Tap, n.lease); err != nil {
+		w.close()
+		p.log.Warn("could not serve a running workspace guest's DHCP; this is tried again at the next "+
+			"recovery", "runner", name, "error", err)
 
 		return true
 	}

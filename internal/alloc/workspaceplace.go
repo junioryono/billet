@@ -34,6 +34,7 @@ type workspaceCaps struct {
 	builds   bool
 	store    string
 	suspends bool
+	wire     int64
 }
 
 // readWorkspaceCaps reads every placeable host's workspace capability.
@@ -48,7 +49,7 @@ func readWorkspaceCaps(ctx context.Context, tx querier) (map[string]workspaceCap
 		row := &rows[i]
 		out[row.Name] = workspaceCaps{
 			runs: row.RunsWorkspaces == 1, builds: row.BuildsGoldens == 1, store: row.GoldenStore,
-			suspends: row.SuspendsWorkspaces == 1,
+			suspends: row.SuspendsWorkspaces == 1, wire: row.WireVersion,
 		}
 	}
 
@@ -68,6 +69,11 @@ func hostSuspends(ctx context.Context, tx querier, node, what string) error {
 	if c, ok := caps[node]; !ok || !c.suspends {
 		return fmt.Errorf("%w: host %s does not %s, or is not in contact to say it does", ErrWorkspaceRefused, node,
 			what)
+	} else if c.wire < WorkspaceWireVersion {
+		// AND ONLY AT THE WIRE ITS RESUME IS SENT AT: a generation is pinned to the host
+		// that made it, and one below would hold a suspension nothing can resume.
+		return fmt.Errorf("%w: host %s speaks wire %d, below the %d a workspace resumes at, so it is not asked "+
+			"to %s", ErrWorkspaceRefused, node, c.wire, WorkspaceWireVersion, what)
 	}
 
 	return nil

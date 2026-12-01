@@ -291,3 +291,35 @@ func TestAHeldGuestReachesNothingBeyondItsNamespace(t *testing.T) {
 		}
 	}
 }
+
+// A LISTING OF THE OPEN RULES IS NOT THE HELD ONES (#1070): a held script declares its
+// forward chain and puts no rule in it, so a forward chain that lists the open rules is
+// not in force as held, and one that lists none is.
+func TestAnOpenListingDoesNotHoldTheHeldRules(t *testing.T) {
+	t.Parallel()
+
+	open, err := NamespaceScript(aBinding())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	b := aBinding()
+	b.Held = true
+
+	held, err := NamespaceScript(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := ScriptRules(open).Holds(held); err == nil || !strings.Contains(err.Error(), "forward") {
+		t.Errorf("the open rules held the held script: %v", err)
+	}
+
+	if err := ScriptRules(held).Holds(held); err != nil {
+		t.Errorf("the held rules did not hold their own script: %v", err)
+	}
+
+	if err := ScriptRules(held).Holds(open); err == nil {
+		t.Error("the held rules held the open script")
+	}
+}

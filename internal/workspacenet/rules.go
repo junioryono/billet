@@ -301,10 +301,21 @@ func ListedRules(listing []byte) (RuleCounts, error) {
 
 // Holds says whether what was listed holds every rule script makes, chain by chain:
 // nil, or which chain does not. A chain that a flush emptied, or that lost the rule
-// that refuses, refuses nothing, so a count short of the script's is not in force. It
-// does not read the rules' text, so a rule rewritten in place by hand reads as whole.
+// that refuses, refuses nothing, so a count short of the script's is not in force; and
+// a chain the script declares with no rule must list none, since a held namespace's
+// forward chain is empty and the open one's rules listed there are not it. It does not
+// read the rules' text or a chain's policy, so a rule or a policy rewritten in place by
+// hand reads as whole.
 func (listed RuleCounts) Holds(script string) error {
 	want := ScriptRules(script)
+
+	for line := range strings.SplitSeq(script, "\n") {
+		if fields := strings.Fields(line); len(fields) > 4 && fields[0] == "add" && fields[1] == "chain" {
+			if chain := strings.Join(fields[2:5], " "); want[chain] == 0 {
+				want[chain] = 0
+			}
+		}
+	}
 
 	chains := make([]string, 0, len(want))
 	for chain := range want {
