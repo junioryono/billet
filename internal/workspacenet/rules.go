@@ -136,10 +136,10 @@ func NamespaceScript(b Binding) (string, error) {
 	rule("postrouting", "oifname %s masquerade", uplink)
 
 	line("add chain %s forward { type filter hook forward priority filter; policy drop; }", namespaceTable)
-	rule("forward", "ct state established,related accept")
-
-	// THE GUEST'S ONLY WAY OUT, ITS RESOLVER'S INCLUDED, and none while it is held.
+	// THE GUEST'S ONLY WAY OUT, ITS RESOLVER'S INCLUDED, and none while it is held: not
+	// even a flow a namespace's earlier rules admitted.
 	if !b.Held {
+		rule("forward", "ct state established,related accept")
 		rule("forward", "iifname %s oifname %s accept", guest, uplink)
 	}
 

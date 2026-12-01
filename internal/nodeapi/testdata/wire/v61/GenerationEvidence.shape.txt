@@ -1,0 +1,9 @@
+GenerationEvidence.workspace string
+GenerationEvidence.generation string
+GenerationEvidence.source string
+GenerationEvidence.fingerprint string
+GenerationEvidence.record string
+GenerationEvidence.state string
+GenerationEvidence.memory string
+GenerationEvidence.system_snap string
+GenerationEvidence.volume_snap string

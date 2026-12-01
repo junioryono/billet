@@ -414,7 +414,7 @@ func TestAWorkspaceComputeIsAlwaysCounted(t *testing.T) {
 	reg := testRegistration(wsHost, config.ProviderFirecracker)
 	reg.VCPU, reg.Memory = 8, 16*config.GiB
 	// AT THE WIRE A WORKSPACE IS PLACED ON (#976), above the guard's.
-	reg.WireMax, reg.WireVersion = SuspendsWireVersion, SuspendsWireVersion
+	reg.WireMax, reg.WireVersion = WorkspaceWireVersion, WorkspaceWireVersion
 	reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = true, true, wsStore
 	reg.SuspendsWorkspaces = true
 	reg.Incarnation, reg.MemoryGuard = "inc-1", NodeMemoryGuard{MinAvailable: 4 * config.GiB, MaxFullPressure: 5}

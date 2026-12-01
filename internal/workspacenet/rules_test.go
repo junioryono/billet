@@ -267,9 +267,22 @@ func TestAHeldGuestReachesNothingBeyondItsNamespace(t *testing.T) {
 		t.Errorf("a held guest's rules let it out, or do not drop what they do not admit:\n%s", closed)
 	}
 
-	if forward := namespaceTable + " forward"; ScriptRules(open)[forward] != ScriptRules(closed)[forward]+1 {
-		t.Errorf("the held rules differ from the open ones by more than the way out: %v, %v", ScriptRules(open),
-			ScriptRules(closed))
+	// A HELD FORWARD CHAIN IS EMPTY, so its policy drops everything; the other chains are
+	// the open ones'.
+	heldRules, opened := ScriptRules(closed), ScriptRules(open)
+	for chain, n := range opened {
+		want := n
+		if chain == namespaceTable+" forward" {
+			want = 0
+		}
+
+		if heldRules[chain] != want {
+			t.Errorf("a held guest's %s chain holds %d rules, want %d", chain, heldRules[chain], want)
+		}
+	}
+
+	if strings.Contains(closed, "forward ct state") {
+		t.Errorf("a held guest's forward chain admits an established flow:\n%s", closed)
 	}
 
 	for _, kept := range []string{"udp sport 67 udp dport 68", "tcp dport @previews", "udp sport 68 udp dport 67"} {

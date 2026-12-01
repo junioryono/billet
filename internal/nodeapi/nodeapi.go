@@ -186,7 +186,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 60
+	Version = 61
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -781,12 +781,11 @@ const (
 	// writes "release". A node below it releases a fork still holding its golden's
 	// machine id, keys and random state.
 	//
-	// REFUSED, NEVER REPORTED: a workspace's launch, fork and resume, each a restore of
-	// a golden, go only to a process at this version (the pending command's minWire),
-	// and a workspace is placed only on a host registered at it
-	// (alloc.WorkspaceWireVersion, which a test holds equal). Nothing on the wire changes
-	// shape; what changes is what a node does with a restore. A golden build, which
-	// boots, is unchanged. MinVersion does not move.
+	// REFUSED, NEVER REPORTED: a workspace's stream goes only to a process at this
+	// version, and its launch, fork and resume, each a restore of a golden, only to one
+	// at VersionHeldNetwork, above it. Nothing on the wire changes shape; what changes is
+	// what a node does with a restore. A golden build, which boots, is unchanged.
+	// MinVersion does not move.
 	VersionRestoreBarrier = 59
 
 	// VersionWorkspaceSuspends is the version from which a registration says whether its
@@ -800,6 +799,19 @@ const (
 	// (alloc). An older plane refuses a registration naming the field (strict decoding),
 	// so a fleet upgrades its server first. MinVersion does not move.
 	VersionWorkspaceSuspends = 60
+
+	// VersionHeldNetwork is the version from which a node holds a workspace's fork inside
+	// its namespace until the fork is proved unique and released (#1070): the
+	// namespace's rules let nothing out, its resolver included, until the release is
+	// recorded, and a recovery puts them back as the record says. A node below it, at
+	// the restore barrier's wire, lets the golden's resumed services out for the
+	// seconds the barrier takes.
+	//
+	// REFUSED, NEVER REPORTED: a workspace's launch, fork and resume go only to a
+	// process at this version (the pending command's minWire), and a workspace is
+	// placed only on a host registered at it (alloc.WorkspaceWireVersion, which a test
+	// holds equal). Nothing on the wire changes shape. MinVersion does not move.
+	VersionHeldNetwork = 61
 )
 
 // Range is the span of wire versions a build speaks, inclusive at both ends.

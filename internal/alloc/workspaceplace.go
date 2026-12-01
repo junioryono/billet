@@ -14,12 +14,13 @@ import (
 const WorkspacesWireVersion = 52
 
 // WorkspaceWireVersion is the oldest wire a workspace's VMM is placed on: the first
-// whose node proves a restored fork unique before it releases it
-// (nodeapi.VersionRestoreBarrier, mirrored for the same reason and held equal by the
-// same test), above the first that carries a workspace's network (58). An older node
-// would release a fork holding its golden's identity, or start it without its list. A
-// golden build boots, and is placed from WorkspacesWireVersion.
-const WorkspaceWireVersion = 59
+// whose node holds a restored fork's network until it is proved unique and released
+// (nodeapi.VersionHeldNetwork, mirrored for the same reason and held equal by the same
+// test), above the first that proves it (59) and the first that carries its network
+// (58). An older node would let a fork holding its golden's identity reach the
+// network, release it unproved, or start it without its list. A golden build boots,
+// and is placed from WorkspacesWireVersion.
+const WorkspaceWireVersion = 61
 
 // SuspendsWireVersion is the oldest wire a registration says it suspends at
 // (nodeapi.VersionWorkspaceSuspends, mirrored for the same reason and held equal by the

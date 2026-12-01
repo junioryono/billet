@@ -64,7 +64,7 @@ func (w *scriptedWire) WorkspaceTargetOf(name string) (nodeplane.WorkspaceTarget
 	defer w.mu.Unlock()
 
 	return nodeplane.WorkspaceTarget{Node: ctlNode, Incarnation: w.incarnation, LedgerEpoch: w.epoch,
-		Wire: nodeapi.VersionWorkspaceSuspends, Provider: config.ProviderFirecracker}, true
+		Wire: nodeapi.VersionHeldNetwork, Provider: config.ProviderFirecracker}, true
 }
 
 func (w *scriptedWire) WorkspaceCommand(_ context.Context, _ string, kind nodeapi.CommandKind,
@@ -212,7 +212,7 @@ func controllerWith(
 
 	epoch, err := a.RegisterNode(t.Context(), alloc.NodeRegistration{
 		Name: ctlNode, Provider: config.ProviderFirecracker, VCPU: 16, Memory: 64 * config.GiB,
-		WireMin: nodeapi.MinVersion, WireMax: nodeapi.VersionWorkspaceSuspends, WireVersion: nodeapi.VersionWorkspaceSuspends,
+		WireMin: nodeapi.MinVersion, WireMax: nodeapi.VersionHeldNetwork, WireVersion: nodeapi.VersionHeldNetwork,
 		RunsWorkspaces: true, BuildsGoldens: true, GoldenStore: ctlStore, SuspendsWorkspaces: true,
 	})
 	if err != nil {
