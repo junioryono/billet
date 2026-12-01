@@ -350,31 +350,27 @@ func intoWithCanary(t *testing.T) string {
 func assertNothingOutside(t *testing.T, dir string) {
 	t.Helper()
 
-	// ONLY A PROFILE MADE WITH ITS CANARY is judged beside itself; a read that failed is a
-	// failure, never a pass.
-	if _, err := os.Lstat(filepath.Join(filepath.Dir(dir), "canary")); err == nil {
-		siblings, err := os.ReadDir(filepath.Dir(dir))
-		if err != nil {
-			t.Fatalf("could not read beside the profile: %v", err)
-		}
-
-		var names []string
-		for _, e := range siblings {
-			names = append(names, e.Name())
-		}
-
-		if want := []string{"canary", filepath.Base(dir)}; !slices.Equal(names, want) {
-			t.Errorf("beside the profile are %q, want %q", names, want)
-		}
-
-		if data, err := os.ReadFile(filepath.Join(filepath.Dir(dir), "canary")); err != nil || string(data) != "canary" {
-			t.Errorf("the canary beside the profile is %q, %v", data, err)
-		}
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("could not tell whether the profile has a canary: %v", err)
+	// BESIDE THE PROFILE, ITS CANARY AND NOTHING ELSE, always: a canary gone is a write
+	// beside the profile too, and a read that failed is a failure, never a pass.
+	siblings, err := os.ReadDir(filepath.Dir(dir))
+	if err != nil {
+		t.Fatalf("could not read beside the profile: %v", err)
 	}
 
-	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+	var names []string
+	for _, e := range siblings {
+		names = append(names, e.Name())
+	}
+
+	if want := []string{"canary", filepath.Base(dir)}; !slices.Equal(names, want) {
+		t.Errorf("beside the profile are %q, want %q", names, want)
+	}
+
+	if data, err := os.ReadFile(filepath.Join(filepath.Dir(dir), "canary")); err != nil || string(data) != "canary" {
+		t.Errorf("the canary beside the profile is %q, %v", data, err)
+	}
+
+	err = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -742,4 +738,19 @@ func TestAPacksImpossibleNamesAreNotTheGuestsFault(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A NAME A LATER PACK COULD NOT WALK IS REFUSED: what restores must save again.
+func TestUnpackRefusesANameAPackCouldNotWalk(t *testing.T) {
+	t.Parallel()
+
+	entries := []tarEntry{dirs[0], dirs[1], {name: "Default/Session Storage/\xff/", typeflag: tar.TypeDir}}
+
+	into := intoWithCanary(t)
+
+	if err := Unpack(bytes.NewReader(handPack(t, entries)), openRoot(t, into), -1, -1); !errors.Is(err, ErrPackInvalid) {
+		t.Errorf("Unpack = %v, want ErrPackInvalid", err)
+	}
+
+	assertNothingOutside(t, into)
 }

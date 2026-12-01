@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -183,10 +184,14 @@ func TestTheProxyRefusesEverythingElse(t *testing.T) {
 		raw  string
 		want int
 	}{
-		"a page's Origin":         {upgrade("/devtools/browser", "Origin: https://evil.example\r\n"), http.StatusForbidden},
-		"an empty Origin":         {upgrade("/devtools/browser", "Origin: \r\n"), http.StatusForbidden},
-		"a POST":                  {strings.Replace(upgrade("/devtools/browser", ""), "GET", "POST", 1), http.StatusMethodNotAllowed},
-		"no upgrade":              {"GET /devtools/browser HTTP/1.1\r\nHost: x\r\n\r\n", http.StatusBadRequest},
+		"a page's Origin": {upgrade("/devtools/browser", "Origin: https://evil.example\r\n"), http.StatusForbidden},
+		"an empty Origin": {upgrade("/devtools/browser", "Origin: \r\n"), http.StatusForbidden},
+		"a POST":          {strings.Replace(upgrade("/devtools/browser", ""), "GET", "POST", 1), http.StatusMethodNotAllowed},
+		"no upgrade":      {"GET /devtools/browser HTTP/1.1\r\nHost: x\r\n\r\n", http.StatusBadRequest},
+		"an upgrade without its connection": {strings.Replace(upgrade("/devtools/browser", ""), "Connection: Upgrade\r\n", "", 1),
+			http.StatusBadRequest},
+		"an upgrade with a body": {strings.Replace(upgrade("/devtools/browser", "Content-Length: 4\r\n"), "\r\n\r\n", "\r\n\r\nbody", 1),
+			http.StatusBadRequest},
 		"the json routes":         {upgrade("/json/version", ""), http.StatusNotFound},
 		"another browser":         {upgrade("/devtools/browser/00000000-0000-0000-0000-000000000000", ""), http.StatusNotFound},
 		"a page of another shape": {upgrade("/devtools/page/../browser", ""), http.StatusNotFound},
@@ -336,4 +341,54 @@ func syncAccepted(t *testing.T, _ *fakeDevTools, l net.Listener) {
 	}
 
 	_ = resp.Body.Close()
+}
+
+// THE PROXY HOLDS AT MOST ITS SLOTS OF CONNECTIONS: one past them is closed at once, and
+// a slot comes back when its connection closes.
+func TestTheProxyHoldsABoundedNumberOfConnections(t *testing.T) {
+	t.Parallel()
+
+	inner := listen(t)
+	l := &limitListener{Listener: inner, slots: make(chan struct{}, 2)}
+
+	accepted := make(chan net.Conn, 4)
+
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+
+			accepted <- c
+		}
+	}()
+
+	var held []net.Conn
+
+	for range 2 {
+		dial(t, inner.Addr().String())
+		held = append(held, <-accepted)
+	}
+
+	past := dial(t, inner.Addr().String())
+
+	if err := past.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := past.Read(make([]byte, 1)); !errors.Is(err, io.EOF) && !errors.Is(err, syscall.ECONNRESET) {
+		t.Errorf("a connection past the slots read %v, want it closed", err)
+	}
+
+	_ = held[0].Close()
+
+	dial(t, inner.Addr().String())
+
+	select {
+	case c := <-accepted:
+		_ = c.Close()
+	case <-time.After(10 * time.Second):
+		t.Error("a slot did not come back when its connection closed")
+	}
 }

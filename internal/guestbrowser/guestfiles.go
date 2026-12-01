@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -21,10 +22,16 @@ import (
 )
 
 // THE BARRIER'S PROOF. proveUnique answers whether the marker at path is a regular file
-// owner owns, opened without following a link and without waiting on a FIFO. Absent,
-// anything else, another owner, or a read that failed: ErrNotUnique, since a guest that
-// cannot show it passed the barrier may be a golden, or a fork not yet made unique.
+// owner owns, opened without following a link and without waiting on a FIFO, in a
+// directory every directory to which owner or root owns and no other account may write,
+// so no one but the barrier could have put it there. Absent, anything else, another
+// owner, or a read that failed: ErrNotUnique, since a guest that cannot show it passed
+// the barrier may be a golden, or a fork not yet made unique.
 func proveUnique(path string, owner uint32) error {
+	if trusted(filepath.Dir(path), owner) != nil {
+		return ErrNotUnique
+	}
+
 	f, info, err := regularfile.Open(path, regularfile.Options{NoFollow: true})
 	if err != nil {
 		return ErrNotUnique
@@ -38,6 +45,38 @@ func proveUnique(path string, owner uint32) error {
 	}
 
 	return nil
+}
+
+// trusted answers whether dir is an absolute path whose every directory from / down,
+// links refused, root or owner owns (owner is root but in tests) and no other account
+// may write: a directory another account could write is one whose names the engine, as
+// root, would believe, remove or give away on its say. A world-writable directory with
+// its sticky bit set, as /tmp, may be on the way, since no one may replace another's
+// names in it, but never dir itself.
+func trusted(dir string, owner uint32) error {
+	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
+		return errors.New("guestbrowser: the state directory is not a clean absolute path")
+	}
+
+	for p := dir; ; p = filepath.Dir(p) {
+		info, err := os.Lstat(p)
+		if err != nil {
+			return err
+		}
+
+		st, ok := info.Sys().(*syscall.Stat_t)
+		if !ok || !info.IsDir() || (st.Uid != owner && st.Uid != 0) {
+			return errors.New("guestbrowser: " + p + " is not a directory root or the engine's owner owns")
+		}
+
+		if info.Mode().Perm()&0o022 != 0 && (p == dir || info.Mode()&fs.ModeSticky == 0) {
+			return errors.New("guestbrowser: " + p + " may be written by another account")
+		}
+
+		if p == "/" {
+			return nil
+		}
+	}
 }
 
 // THE POLICY THE ENGINE INSTALLS BEFORE EVERY LAUNCH, where Chrome on Linux reads its
@@ -59,8 +98,20 @@ const policyFile = "billet-browser.json"
 var policyBytes = []byte(`{"AutofillAddressEnabled":false,"AutofillCreditCardEnabled":false,` +
 	`"PasswordManagerEnabled":false,"RestoreOnStartup":1}` + "\n")
 
+// policyKeys are the policies the engine sets, by the value each must have.
+var policyKeys = map[string]string{"AutofillAddressEnabled": "false", "AutofillCreditCardEnabled": "false",
+	"PasswordManagerEnabled": "false", "RestoreOnStartup": "1"}
+
+// The bounds of reading the other files in the policy directory.
+const (
+	maxPolicyFiles = 64
+	maxPolicyFile  = 1 << 20
+)
+
 // installPolicy writes the policy into dir durably, then reads it back and refuses
-// unless it is what was written.
+// unless it is what was written, or unless another file there sets one of its policies
+// otherwise: Chrome merges every file in the directory, and which of two conflicting
+// files wins is not the engine's to know.
 func installPolicy(dir string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("guestbrowser: make the policy directory: %w", err)
@@ -81,6 +132,47 @@ func installPolicy(dir string) error {
 
 	if !bytes.Equal(got, policyBytes) {
 		return errors.New("guestbrowser: the policy read back is not the one written")
+	}
+
+	return noConflictingPolicy(dir)
+}
+
+// noConflictingPolicy refuses a policy directory holding another file, of the kind
+// Chrome reads, that sets one of the engine's policies to another value, or one it
+// could not read.
+func noConflictingPolicy(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return fmt.Errorf("guestbrowser: list the policy directory: %w", err)
+	}
+
+	if len(entries) > maxPolicyFiles {
+		return errors.New("guestbrowser: more policy files than the engine reads")
+	}
+
+	for _, entry := range entries {
+		if entry.Name() == policyFile || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+
+		data, err := regularfile.ReadFile(filepath.Join(dir, entry.Name()), maxPolicyFile,
+			regularfile.Options{NoFollow: true})
+		if err != nil {
+			return fmt.Errorf("guestbrowser: read another policy file: %w", err)
+		}
+
+		var other map[string]json.RawMessage
+
+		// A FILE CHROME CANNOT PARSE IS ONE IT IGNORES, and sets nothing.
+		if json.Unmarshal(data, &other) != nil {
+			continue
+		}
+
+		for key, want := range policyKeys {
+			if v, ok := other[key]; ok && string(bytes.TrimSpace(v)) != want {
+				return errors.New("guestbrowser: another policy file sets " + key + " otherwise")
+			}
+		}
 	}
 
 	return nil

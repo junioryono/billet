@@ -85,10 +85,12 @@ const (
 // The control protocol's bounds. The node bounds each operation by these whatever its
 // caller's context says, as the guest does.
 const (
-	maxRequestLine  = 64 << 10
-	maxReplyLine    = 4 << 10
-	requestBound    = 30 * time.Second
-	transferBound   = 10 * time.Minute
+	maxRequestLine = 64 << 10
+	maxReplyLine   = 4 << 10
+	requestBound   = 30 * time.Second
+	transferBound  = 10 * time.Minute
+	// lingerBound bounds reading past a pack a start was refused before reading.
+	lingerBound     = time.Minute
 	startBound      = 2 * time.Minute
 	stopBound       = time.Minute
 	maxControlConns = 4
@@ -271,9 +273,10 @@ func answerControl(ctx context.Context, conn net.Conn, b Browsers, log *slog.Log
 	}
 
 	var (
-		req   controlRequest
-		reply controlReply
-		saved *Saved
+		req    controlRequest
+		reply  controlReply
+		saved  *Saved
+		unread *exactReader
 	)
 
 	switch {
@@ -282,7 +285,7 @@ func answerControl(ctx context.Context, conn net.Conn, b Browsers, log *slog.Log
 	case req.Op == opStatus:
 		reply = answerStatus(req, b)
 	case req.Op == opStart:
-		reply = answerStart(ctx, conn, br, req, b, log)
+		reply, unread = answerStart(ctx, conn, br, req, b, log)
 	case req.Op == opStop:
 		reply, saved = answerStop(ctx, conn, req, b, log)
 	default:
@@ -297,6 +300,10 @@ func answerControl(ctx context.Context, conn net.Conn, b Browsers, log *slog.Log
 		log.Info("a reply did not reach the node", "error", err)
 
 		return
+	}
+
+	if unread != nil && unread.n > 0 {
+		lingerOver(conn, unread)
 	}
 
 	if saved == nil {
@@ -326,37 +333,58 @@ func answerStatus(req controlRequest, b Browsers) controlReply {
 	return controlReply{OK: true, State: s.State, Launch: s.Launch}
 }
 
+// answerStart answers a start, and the pack as far as it was read: a refusal before
+// the pack was read whole leaves the rest of it to be read past.
 func answerStart(ctx context.Context, conn net.Conn, br *bufio.Reader, req controlRequest, b Browsers,
 	log *slog.Logger,
-) controlReply {
+) (controlReply, *exactReader) {
 	if req.Save || req.Profile < 0 || req.Launch != "" {
-		return refused(ErrRequestInvalid)
+		return refused(ErrRequestInvalid), nil
 	}
+
+	pack := &exactReader{r: br, n: max(req.Profile, 0)}
 
 	id, err := DecodeIdentity(req.Identity)
 	if err != nil {
-		return refused(err)
+		return refused(err), pack
 	}
 
 	if req.Profile > MaxPack {
-		return refused(ErrPackTooLarge)
-	}
-
-	var pack io.Reader
-	if req.Profile > 0 {
-		pack = &exactReader{r: br, n: req.Profile}
+		return refused(ErrPackTooLarge), nil
 	}
 
 	extend(conn, transferBound+startBound, log)
 
-	started, err := b.Start(ctx, id, pack)
+	var source io.Reader
+	if req.Profile > 0 {
+		source = pack
+	}
+
+	started, err := b.Start(ctx, id, source)
 	if err != nil {
 		log.Info("a start was refused", "code", string(firstCode(err)))
 
-		return refused(err)
+		return refused(err), pack
 	}
 
-	return controlReply{OK: true, State: StateRunning, Product: started.Product, Launch: started.Launch}
+	return controlReply{OK: true, State: StateRunning, Product: started.Product, Launch: started.Launch}, pack
+}
+
+// lingerOver reads past what is left of a pack the start was refused before reading,
+// within lingerBound, after saying it will send nothing more. A connection closed on
+// bytes it never read is reset, and a reset can take the refusal already sent with it
+// before the node reads it (TCP does; the guest's transport is not the engine's to
+// assume otherwise).
+func lingerOver(conn net.Conn, rest *exactReader) {
+	if cw, ok := conn.(interface{ CloseWrite() error }); ok {
+		_ = cw.CloseWrite() //nolint:errcheck // the close that follows ends it anyway
+	}
+
+	if conn.SetDeadline(time.Now().Add(lingerBound)) != nil {
+		return
+	}
+
+	_, _ = io.Copy(io.Discard, rest) //nolint:errcheck // what is read past is discarded, however it ends
 }
 
 func answerStop(ctx context.Context, conn net.Conn, req controlRequest, b Browsers,
@@ -427,13 +455,20 @@ var identityFields = []Code{CodeIdentityInvalid, CodeIdentityMismatch}
 var (
 	startRefusals = []Code{CodeNotUnique, CodeIdentityInvalid, CodeIdentityMismatch, CodeChromeAbsent,
 		CodeStartFailed, CodeBusy, CodePackInvalid, CodePackTooLarge, CodeRequestInvalid, CodeInternal}
-	stopRefusals = []Code{CodeBusy, CodeNotRunning, CodeUncleanExit, CodePackInvalid, CodePackTooLarge,
+	stopRefusals = []Code{CodeBusy, CodeNotRunning, CodeRequestInvalid, CodeInternal}
+	// saveRefusals are a stop's with a save besides: only a save can find the exit
+	// unclean or the pack not one.
+	saveRefusals = []Code{CodeBusy, CodeNotRunning, CodeUncleanExit, CodePackInvalid, CodePackTooLarge,
 		CodeRequestInvalid, CodeInternal}
 	statusRefusals = []Code{CodeRequestInvalid, CodeInternal}
 )
 
-// replyMembers says line is one JSON object naming each of its members once, ok among
-// them.
+// replyNames are a reply's members, by the one spelling each has.
+var replyNames = []string{"ok", "error", "field", "state", "product", "profile", "launch"}
+
+// replyMembers says line is one JSON object naming each of its members once and by its
+// own spelling (the decoder would take another case as the same member), ok among them
+// and a boolean.
 func replyMembers(line []byte) bool {
 	dec := json.NewDecoder(bytes.NewReader(line))
 
@@ -450,14 +485,18 @@ func replyMembers(line []byte) bool {
 		}
 
 		key, ok := t.(string)
-		if !ok || seen[key] {
+		if !ok || seen[key] || !slices.Contains(replyNames, key) {
 			return false
 		}
 
 		seen[key] = true
 
-		var skip json.RawMessage
-		if dec.Decode(&skip) != nil {
+		var value json.RawMessage
+		if dec.Decode(&value) != nil {
+			return false
+		}
+
+		if key == "ok" && string(value) != "true" && string(value) != "false" {
 			return false
 		}
 	}
@@ -465,11 +504,13 @@ func replyMembers(line []byte) bool {
 	return seen["ok"]
 }
 
-// endsHere says br holds nothing more: the guest wrote its reply and nothing after it.
+// endsHere says br holds nothing more: the guest wrote its reply and not a byte after
+// it. An end, a reset by a guest that hung up on what it did not read, or the deadline
+// is no byte.
 func endsHere(br *bufio.Reader) bool {
 	_, err := br.ReadByte()
 
-	return errors.Is(err, io.EOF)
+	return err != nil
 }
 
 // readReply reads the guest's one reply line and holds it to the vocabulary and to its
@@ -489,7 +530,7 @@ func readReply(br *bufio.Reader, refusals []Code) (controlReply, error) {
 	}
 
 	if !r.OK {
-		if !slices.Contains(refusals, r.Error) || r.State != "" || r.Product != "" || r.Profile != 0 || r.Launch != "" ||
+		if !slices.Contains(refusals, r.Error) || !endsHere(br) || r.State != "" || r.Product != "" || r.Profile != 0 || r.Launch != "" ||
 			(r.Field != "" && (!slices.Contains(identityFields, r.Error) || !slices.Contains(Fields, r.Field))) {
 			return controlReply{}, ErrUnknown
 		}
@@ -553,8 +594,9 @@ func Start(ctx context.Context, conn net.Conn, id Identity, pack io.Reader, size
 
 	// THE PACK IS WRITTEN WHILE THE REPLY IS READ: a guest that refuses before reading it
 	// (busy, not unique) answers and hangs up, and that answer is the one to return,
-	// not the write it cut short. A pack that ends early closes the connection, so the
-	// guest is not left waiting for the rest.
+	// not the write it cut short, so a write the guest refused leaves the connection to
+	// the reply's reading. A pack whose source ended early or failed closes it, so the
+	// guest is not left waiting for the rest and never takes a part for the whole.
 	written := make(chan error, 1)
 
 	go func() {
@@ -564,8 +606,10 @@ func Start(ctx context.Context, conn net.Conn, id Identity, pack io.Reader, size
 			return
 		}
 
-		_, err := io.CopyN(conn, pack, size)
-		if err != nil {
+		src := &sourceReader{r: pack}
+
+		_, err := io.CopyN(conn, src, size)
+		if err != nil && (src.err != nil || errors.Is(err, io.EOF)) {
 			_ = conn.Close()
 		}
 
@@ -617,7 +661,12 @@ func Stop(ctx context.Context, conn net.Conn, launch string, save bool, w io.Wri
 
 	br := bufio.NewReader(conn)
 
-	r, err := readReply(br, stopRefusals)
+	refusals := stopRefusals
+	if save {
+		refusals = saveRefusals
+	}
+
+	r, err := readReply(br, refusals)
 	if err != nil {
 		return 0, err
 	}
@@ -652,6 +701,21 @@ func Stop(ctx context.Context, conn net.Conn, launch string, save bool, w io.Wri
 	}
 
 	return n, nil
+}
+
+// sourceReader is the node's pack for a start, remembering its own failure.
+type sourceReader struct {
+	r   io.Reader
+	err error
+}
+
+func (s *sourceReader) Read(p []byte) (int, error) {
+	n, err := s.r.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) {
+		s.err = err
+	}
+
+	return n, err
 }
 
 // destination is the node's writer for a saved pack, remembering its own failure.

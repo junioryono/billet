@@ -154,6 +154,21 @@ func drain(v *viewer) drained {
 	return d
 }
 
+// show is a frame of session's page sent, as Chrome sends one once its document is
+// drawn: from then its document takes input.
+func show(t *testing.T, ctx context.Context, h *hub, session string) {
+	t.Helper()
+
+	h.onFrame(ctx, session, frameParams(t, []byte("drawn"), 99))
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	if p, ok := h.castingLocked(); !ok || p.session != session || !p.shown {
+		t.Fatalf("a frame of %s was not shown: the cast is %q", session, h.casting)
+	}
+}
+
 // frameOf is the frame waiting for v, if one is.
 func frameOf(v *viewer) ([]byte, bool) {
 	select {
@@ -368,6 +383,11 @@ func TestOnlyTheInputHolderReachesThePage(t *testing.T) {
 
 		text := func(s string) map[string]any { return map[string]any{"text": s} }
 
+		// NOTHING BEFORE A FRAME: no one could have seen the page.
+		h.dispatch(ctx, first, inputTarget{"T1", 1}, "Input.insertText", text("unseen"))
+
+		show(t, ctx, h, "S1")
+
 		h.dispatch(ctx, view, inputTarget{"T1", 1}, "Input.insertText", text("from-the-view"))
 		h.dispatch(ctx, first, inputTarget{"T9", 9}, "Input.insertText", text("to-another-page"))
 		h.dispatch(ctx, first, inputTarget{"T1", 1}, "Input.insertText", text("one"))
@@ -408,6 +428,7 @@ func TestATakeoverWaitsForTheEventInFlight(t *testing.T) {
 
 		first, _ := h.join(true)
 		synctest.Wait()
+		show(t, ctx, h, "S1")
 
 		dispatched := make(chan struct{})
 
@@ -739,18 +760,24 @@ func TestAViewerJoiningLateIsShownTheLatestFrame(t *testing.T) {
 			t.Errorf("the late viewer was shown %q of %+v", img, meta)
 		}
 
-		h.updatePage("T1", "https://b.example/", "")
+		h.onFrame(ctx, "S1", frameParams(t, []byte("still"), 2))
+		h.navigated("S1")
+
+		if _, ok := frameOf(first); ok {
+			t.Error("a frame of the last document was left waiting for a viewer")
+		}
 
 		gone, _ := h.join(false)
 		if _, ok := frameOf(gone); ok {
-			t.Error("a frame of the last site was kept for a viewer of the next")
+			t.Error("a frame of the last document was kept for a viewer of the next")
 		}
 	})
 }
 
-// A PAGE GONE TO ANOTHER SITE IS ANOTHER DOCUMENT: what was typed for the last one is
-// dropped, and what names the new one lands. A move within the site keeps it.
-func TestInputForASiteThePageLeftIsDropped(t *testing.T) {
+// A COMMIT OF THE PAGE'S MAIN FRAME IS ANOTHER DOCUMENT: what was typed for the last one
+// is dropped, nothing is taken for the new one until a frame of it is shown, and then
+// what names it lands. A change of address within the document keeps it.
+func TestInputForADocumentThePageLeftIsDropped(t *testing.T) {
 	t.Parallel()
 
 	synctest.Test(t, func(t *testing.T) {
@@ -761,20 +788,24 @@ func TestInputForASiteThePageLeftIsDropped(t *testing.T) {
 
 		holder, _ := h.join(true)
 		synctest.Wait()
+		show(t, ctx, h, "S1")
 
 		text := func(s string) map[string]any { return map[string]any{"text": s} }
 
 		h.dispatch(ctx, holder, inputTarget{"T1", 1}, "Input.insertText", text("a"))
 
-		h.updatePage("T1", "https://a.example/next", "")
-		h.dispatch(ctx, holder, inputTarget{"T1", 1}, "Input.insertText", text("same-site"))
+		h.updatePage("T1", "https://a.example/login#step-2", "")
+		h.dispatch(ctx, holder, inputTarget{"T1", 1}, "Input.insertText", text("same-document"))
 
-		h.updatePage("T1", "https://b.example/", "")
-		h.dispatch(ctx, holder, inputTarget{"T1", 1}, "Input.insertText", text("for-the-last-site"))
+		h.navigated("S1")
+		h.dispatch(ctx, holder, inputTarget{"T1", 1}, "Input.insertText", text("for-the-last-document"))
+		h.dispatch(ctx, holder, inputTarget{"T1", 2}, "Input.insertText", text("before-a-frame"))
+
+		show(t, ctx, h, "S1")
 		h.dispatch(ctx, holder, inputTarget{"T1", 2}, "Input.insertText", text("b"))
 
-		if got := f.texts(); !slices.Equal(got, []string{"a", "same-site", "b"}) {
-			t.Errorf("the page was typed %q, want nothing meant for the site it left", got)
+		if got := f.texts(); !slices.Equal(got, []string{"a", "same-document", "b"}) {
+			t.Errorf("the page was typed %q, want nothing for the last document or before a frame", got)
 		}
 	})
 }
@@ -842,6 +873,8 @@ func TestAViewerSpeaksFramesOverItsConnection(t *testing.T) {
 					}
 				}
 			}()
+
+			show(t, ctx, h, "S2")
 
 			for _, frame := range []struct {
 				kind byte
@@ -922,6 +955,8 @@ func TestTypedTextNeverReachesTheLog(t *testing.T) {
 	h.mu.Lock()
 	h.casting = "S1"
 	h.mu.Unlock()
+
+	show(t, t.Context(), h, "S1")
 
 	v, _ := h.join(true)
 
@@ -1063,5 +1098,111 @@ func TestAViewerIsToldTheBrowserEndedBeforeItsConnectionCloses(t *testing.T) {
 		if !ended {
 			t.Fatal("the connection closed before the viewer was told the browser ended")
 		}
+	}
+}
+
+// A FOCUS READ ACROSS A COMMIT IS NOT TOLD: the page committed another document while it
+// was read, and the last one's field is not the new one's.
+func TestAFocusReadAcrossACommitIsNotTold(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		gate := make(chan struct{})
+		f := &fakeCaller{hold: map[string]chan struct{}{"Runtime.evaluate": gate}, started: make(chan string, 1)}
+		f.answer("Page.getFrameTree", func(string) string { return `{"frameTree":{"frame":{"id":"F"}}}` })
+		f.answer("Page.createIsolatedWorld", func(string) string { return `{"executionContextId":7}` })
+		f.answer("Runtime.evaluate", func(string) string {
+			return `{"result":{"value":"{\"tag\":\"input\",\"type\":\"password\"}"}}`
+		})
+
+		h, _ := startedHub(t, f)
+		h.addPage("S1", "T1", "", "")
+
+		v, _ := h.join(false)
+		synctest.Wait()
+		drain(v)
+
+		<-f.started
+		h.navigated("S1")
+		drain(v)
+
+		f.mu.Lock()
+		f.hold = nil
+		f.mu.Unlock()
+		close(gate)
+		synctest.Wait()
+
+		h.mu.Lock()
+		focus := h.focus
+		h.mu.Unlock()
+
+		if focus != (Focus{}) {
+			t.Errorf("the focus read across a commit was kept: %+v", focus)
+		}
+
+		if got, ok := drain(v).last(kindFocus); ok && !strings.Contains(string(got), `"tag":""`) {
+			t.Errorf("a viewer was told the last document's field: %s", got)
+		}
+	})
+}
+
+// A SCREENCAST THAT DID NOT START IS TRIED AGAIN while its page is watched: a page that
+// does not change gives no other reason to.
+func TestAScreencastThatDidNotStartIsTriedAgain(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		f := &fakeCaller{fail: map[string]error{"Page.startScreencast": errors.New("not yet")}}
+		h, _ := startedHub(t, f)
+
+		h.addPage("S1", "T1", "", "")
+
+		_, _ = h.join(false)
+		synctest.Wait()
+
+		f.mu.Lock()
+		delete(f.fail, "Page.startScreencast")
+		f.mu.Unlock()
+
+		time.Sleep(castRetryMax)
+		synctest.Wait()
+
+		h.mu.Lock()
+		casting := h.casting
+		h.mu.Unlock()
+
+		if starts := f.of("Page.startScreencast"); len(starts) < 2 || casting != "S1" {
+			t.Errorf("after a failed start the screencast was started %d times and casts %q; want it again on S1",
+				len(starts), casting)
+		}
+	})
+}
+
+// A PAGE LEFT OFF A FULL LIST COMES ONTO IT WHEN ANOTHER GOES.
+func TestAPageLeftOffTheListComesOntoItWhenAnotherGoes(t *testing.T) {
+	t.Parallel()
+
+	h := newHub(&fakeCaller{}, quiet())
+
+	for i := range maxPages + 1 {
+		h.addPage(fmt.Sprintf("S%d", i), fmt.Sprintf("T%d", i), "", "")
+	}
+
+	h.mu.Lock()
+	listed := string(h.pagesJSONLocked())
+	h.mu.Unlock()
+
+	if strings.Contains(listed, `"id":"T0"`) || !strings.Contains(listed, fmt.Sprintf(`"id":"T%d"`, maxPages)) {
+		t.Fatalf("a full list is not the newest pages: %s", listed)
+	}
+
+	h.removePage(fmt.Sprintf("S%d", maxPages), "")
+
+	h.mu.Lock()
+	listed = string(h.pagesJSONLocked())
+	h.mu.Unlock()
+
+	if !strings.Contains(listed, `"id":"T0"`) {
+		t.Errorf("the page left off the list did not come onto it when another went: %s", listed)
 	}
 }

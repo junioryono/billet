@@ -16,7 +16,13 @@ import (
 func TestOnlyARegularMarkerOfItsOwnerProvesTheBarrier(t *testing.T) {
 	t.Parallel()
 
-	dir := t.TempDir()
+	// BY ITS OWN PATH, not the link a temporary directory may be reached by (/var on
+	// macOS): a directory on the way that is a link is refused.
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	me := uint32(os.Getuid())
 
 	marker := filepath.Join(dir, "unique")
@@ -267,5 +273,36 @@ func TestAFontLinkIsDigestedByWhatItLeadsTo(t *testing.T) {
 
 	if _, err := FontDigest([]string{fonts}); err == nil {
 		t.Error("a link to a directory the digest does not read was digested")
+	}
+}
+
+// ANOTHER POLICY FILE SETTING ONE OF THE ENGINE'S POLICIES OTHERWISE REFUSES THE LAUNCH:
+// which of two files Chrome believes is not the engine's to know. One that agrees, one
+// that sets something else and one Chrome cannot parse change nothing.
+func TestAnotherPolicyFileSettingAPolicyOtherwiseIsRefused(t *testing.T) {
+	t.Parallel()
+
+	for name, c := range map[string]struct {
+		body string
+		ok   bool
+	}{
+		"agrees":           {`{"PasswordManagerEnabled": false}`, true},
+		"sets another":     {`{"HomepageLocation": "https://example.com"}`, true},
+		"cannot be parsed": {`{`, true},
+		"saves passwords":  {`{"PasswordManagerEnabled": true}`, false},
+		"restores nothing": {`{"RestoreOnStartup": 5}`, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "other.json"), []byte(c.body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := installPolicy(dir); (err == nil) != c.ok {
+				t.Errorf("installPolicy = %v, want accepted %v", err, c.ok)
+			}
+		})
 	}
 }

@@ -387,14 +387,29 @@ check_github_cli() {
 # google-chrome component (#584), which only a deployment that accepts it installs.
 check_browser_engine() {
 	local root=$1 unit="$1/etc/systemd/system/billet-guest-browser.service" status=0 wanted account d line
-	local mentions offending=""
-	local -a dirs=()
+	local mentions offending="" link target starts
+	local -a dirs=() linked=()
 
-	if [ ! -f "$unit" ] || ! grep -Fxq 'ExecStart=/opt/billet/bin/billet guest browser serve' "$unit"; then
-		fail "no billet-guest-browser.service running billet guest browser serve; a guest asked for
-        a browser could not start one"
+	if [ ! -f "$unit" ] || [ -L "$unit" ] || ! grep -Fxq 'ExecStart=/opt/billet/bin/billet guest browser serve' "$unit"; then
+		fail "no billet-guest-browser.service of its own running billet guest browser serve; a guest
+        asked for a browser could not start one"
 		return 0
 	fi
+
+	# ONE COMMAND, AS ROOT, AND NOTHING BEFORE OR AFTER IT: the engine drops to the
+	# browser account itself, and a second ExecStart or a User= would run something else.
+	if ! starts=$(grep -c '^[[:space:]]*ExecStart=' "$unit"); then
+		starts=0
+	fi
+	status=0
+	grep -Eq '^[[:space:]]*(User|Group|DynamicUser|ExecStartPre|ExecStartPost|ExecCondition|ExecReload)=' "$unit" ||
+		status=$?
+	if [ "$starts" != 1 ] || [ "$status" -ne 1 ]; then
+		fail "billet-guest-browser.service runs more than its one command, or as another account, or
+        could not be read"
+		return 0
+	fi
+	status=0
 
 	# THREE ANSWERS: 1 is nothing that enables it, 0 is a line that does, 2 is a unit the
 	# gate could not read.
@@ -405,13 +420,17 @@ check_browser_engine() {
 		return 0
 	fi
 
-	# EVERY PLACE A UNIT IS PULLED IN FROM: the administrator's and the vendor's, and /lib
-	# where it is a directory of its own rather than a link to /usr/lib.
-	for d in "$root/etc/systemd" "$root/usr/lib/systemd"; do
+	# EVERY PLACE A UNIT IS PULLED IN FROM: the administrator's, the local and the
+	# vendor's, /lib where it is a directory of its own rather than a link to /usr/lib,
+	# and udev's rules, whose SYSTEMD_WANTS starts a unit.
+	for d in "$root/etc/systemd" "$root/usr/local/lib/systemd" "$root/usr/lib/systemd" "$root/etc/udev" \
+		"$root/usr/lib/udev"; do
 		[ -d "$d" ] && dirs+=("$d")
 	done
-	if [ -d "$root/lib" ] && [ ! -L "$root/lib" ] && [ -d "$root/lib/systemd" ]; then
-		dirs+=("$root/lib/systemd")
+	if [ -d "$root/lib" ] && [ ! -L "$root/lib" ]; then
+		for d in "$root/lib/systemd" "$root/lib/udev"; do
+			[ -d "$d" ] && dirs+=("$d")
+		done
 	fi
 
 	if ! wanted=$(find "${dirs[@]}" \( -path '*.wants/billet-guest-browser.service' -o \
@@ -445,8 +464,28 @@ check_browser_engine() {
 	# (Wants, OnFailure, a timer's Unit, Also, a line continued from any of them) could
 	# start it. THREE ANSWERS from grep: 1 is no mention at all, 2 is units that could not
 	# be read.
+	# A LINKED UNIT IS READ WHERE ITS LINK LEADS IN THE IMAGE, not on the host running the
+	# gate, since grep does not follow a link it finds itself.
+	if ! wanted=$(find "${dirs[@]}" -type l -print); then
+		fail "could not read what systemd starts"
+		return 0
+	fi
+	while IFS= read -r link; do
+		[ -n "$link" ] || continue
+		target=$(readlink "$link") || target=""
+		case "$target" in
+		/*) target="$root$target" ;;
+		"") continue ;;
+		*) target="$(dirname "$link")/$target" ;;
+		esac
+		[ -f "$target" ] && [ ! -L "$target" ] && linked+=("$target")
+	done <<<"$wanted"
+
+	# THE ENGINE IS NAMED BY ITS UNIT, OR RUN BY ITS COMMAND: either, anywhere else, could
+	# start a browser.
 	status=0
-	mentions=$(grep -rIn 'billet-guest-browser' "${dirs[@]}") || status=$?
+	mentions=$(grep -rIEn 'billet-guest-browser|guest browser serve' "${dirs[@]}" ${linked[@]+"${linked[@]}"}) ||
+		status=$?
 	if [ "$status" -gt 1 ]; then
 		fail "could not read the image's units"
 		return 0
@@ -456,7 +495,8 @@ check_browser_engine() {
 		case "$line" in
 		"" | "$unit":*) continue ;;
 		esac
-		if [[ "${line#*:*:}" =~ ^[[:space:]]*(After|Before)= ]] && [[ "${line#*:*:}" != *\\ ]]; then
+		if [[ "${line#*:*:}" =~ ^[[:space:]]*(After|Before)= ]] && [[ "${line#*:*:}" != *\\ ]] &&
+			[[ "${line#*:*:}" != *"guest browser serve"* ]]; then
 			continue
 		fi
 		offending+="${line%%:*} "
@@ -469,15 +509,16 @@ check_browser_engine() {
 	fi
 
 	# EXACTLY ONE ACCOUNT, with a uid and a gid the engine accepts (1 to 4294967294, no
-	# leading zero) and a uid no other account has, which would reach its profile.
-	if ! account=$(awk -F: '{ uids[$3 + 0]++ }
+	# leading zero), and a uid and a primary group no other account has, which would
+	# reach its profile.
+	if ! account=$(awk -F: '{ uids[$3 + 0]++; gids[$4 + 0]++ }
 		$1 == "billet-browser" { n++; uid = $3; gid = $4; shell = $7 }
 		END {
 			if (n > 1) print "several"
 			else if (n == 0) print ""
 			else if (uid !~ /^[1-9][0-9]*$/ || gid !~ /^[1-9][0-9]*$/ || length(uid) > 10 || length(gid) > 10 ||
 				uid + 0 > 4294967294 || gid + 0 > 4294967294) print "odd"
-			else if (uids[uid + 0] > 1) print "shared"
+			else if (uids[uid + 0] > 1 || gids[gid + 0] > 1) print "shared"
 			else print uid ":" shell
 		}' "$root/etc/passwd"); then
 		fail "could not read the image's accounts"

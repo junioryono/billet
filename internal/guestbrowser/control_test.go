@@ -583,6 +583,13 @@ func TestAReplyIsHeldToItsMembersAndItsRequest(t *testing.T) {
 		"not unique to a stop":         {`{"ok":false,"error":"not_unique"}`, stopRefusals},
 		"not an object":                {`["ok"]`, startRefusals},
 		"an identity mismatch to stop": {`{"ok":false,"error":"identity_mismatch","field":"cpus"}`, stopRefusals},
+		"ok in another case":           {`{"ok":false,"OK":true,"state":"running","launch":"` + testLaunch + `"}`, startRefusals},
+		"a member of no reply":         {`{"ok":true,"state":"idle","extra":1}`, statusRefusals},
+		"ok null":                      {`{"ok":null,"error":"busy"}`, startRefusals},
+		"ok a string":                  {`{"ok":"false","error":"busy"}`, startRefusals},
+		"an unclean exit to a stop that saves nothing": {`{"ok":false,"error":"unclean_exit"}`, stopRefusals},
+		"a pack refused to a stop that saves nothing":  {`{"ok":false,"error":"pack_invalid"}`, stopRefusals},
+		"a refusal with bytes after it":                {`{"ok":false,"error":"busy"}` + "\nmore", startRefusals},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -706,12 +713,16 @@ func TestAConnectionWithoutADeadlineIsRefused(t *testing.T) {
 		_ = guest.Close()
 	})
 
-	sent := make(chan struct{})
+	type read struct {
+		n   int
+		err error
+	}
+
+	sent := make(chan read, 1)
 
 	go func() {
-		defer close(sent)
-
-		_, _ = guest.Read(make([]byte, 1)) //nolint:errcheck // whether anything came is what close says
+		n, err := guest.Read(make([]byte, 1))
+		sent <- read{n, err}
 	}()
 
 	if _, err := Status(t.Context(), noDeadline{node}); err == nil {
@@ -719,5 +730,79 @@ func TestAConnectionWithoutADeadlineIsRefused(t *testing.T) {
 	}
 
 	_ = node.Close()
-	<-sent
+
+	if got := <-sent; got.n != 0 || !errors.Is(got.err, io.EOF) {
+		t.Errorf("the guest read %d bytes, %v; want nothing sent before the connection closed", got.n, got.err)
+	}
+}
+
+// A GUEST THAT REFUSES A START BEFORE READING ITS PACK IS HEARD, on a transport that
+// buffers and resets as TCP does, while the node is still writing a pack larger than
+// any buffer between them.
+func TestAnEarlyRefusalIsHeardOverAPackStillBeingWritten(t *testing.T) {
+	t.Parallel()
+
+	l, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	go func() { _ = ServeControl(t.Context(), l, &fakeBrowsers{startErr: ErrBusy}, quiet()) }() //nolint:errcheck // ends with the test
+
+	pack := bytes.Repeat([]byte{'x'}, 16<<20)
+
+	for range 5 {
+		conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", l.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		_, err = Start(t.Context(), conn, validIdentity(), bytes.NewReader(pack), int64(len(pack)))
+		_ = conn.Close()
+
+		if !errors.Is(err, ErrBusy) {
+			t.Fatalf("Start = %v, want the guest's refusal", err)
+		}
+	}
+}
+
+// A GUEST THAT REFUSED A START BEFORE READING ITS PACK READS PAST THE REST OF IT before
+// it hangs up, so the node's writing ends in the guest's end and never in a reset that
+// could take the refusal with it.
+func TestAGuestThatRefusedReadsPastTheRestOfThePack(t *testing.T) {
+	t.Parallel()
+
+	conn := answering(t, &fakeBrowsers{startErr: ErrBusy})
+
+	const size = 1 << 20
+
+	req := mustMarshal(t, controlRequest{Op: opStart, Identity: mustMarshal(t, validIdentity()), Profile: size})
+	if _, err := conn.Write(append(req, '\n')); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := conn.SetDeadline(time.Now().Add(30 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	// THE PACK IS WRITTEN WHILE THE REPLY IS READ, as Start writes it.
+	type write struct {
+		n   int
+		err error
+	}
+
+	written := make(chan write, 1)
+
+	go func() {
+		n, err := conn.Write(make([]byte, size))
+		written <- write{n, err}
+	}()
+
+	if _, err := readReply(bufio.NewReader(conn), startRefusals); !errors.Is(err, ErrBusy) {
+		t.Fatalf("the guest answered %v, want ErrBusy", err)
+	}
+
+	if w := <-written; w.err != nil || w.n != size {
+		t.Errorf("the rest of the pack: %d of %d bytes written, %v; want the guest to read past it", w.n, size, w.err)
+	}
 }

@@ -749,10 +749,23 @@ func TestRealChromeServesCDPAndALiveView(t *testing.T) {
 
 	deadline = time.Now().Add(30 * time.Second)
 
-	// THE VIEW'S FIRST, so that by the time the input's has arrived, the view's, sent on
-	// a connection read in order, has had every chance to.
+	// THE VIEW FIRST, AND TO ITS END: it sends text and hangs up its side, and the engine's
+	// closing the connection after proves every frame the view sent was read, in order,
+	// before anything is typed on the input port.
 	if err := writeLiveFrame(view, kindText, mustMarshal(t, map[string]any{"page": page, "doc": doc, "text": "from-the-view"})); err != nil {
 		t.Fatal(err)
+	}
+
+	if err := closeWrite(t, view); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := view.SetReadDeadline(time.Now().Add(30 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := io.Copy(io.Discard, view); err != nil {
+		t.Fatalf("the view was not ended once it hung up: %v", err)
 	}
 
 	if err := writeLiveFrame(input, kindText, mustMarshal(t, map[string]any{"page": page, "doc": doc, "text": secret})); err != nil {
@@ -770,10 +783,6 @@ func TestRealChromeServesCDPAndALiveView(t *testing.T) {
 
 		time.Sleep(100 * time.Millisecond)
 	}
-
-	// AND A WHILE MORE, as a bound on a late arrival, never as the condition.
-	time.Sleep(500 * time.Millisecond)
-	r.eval(t, session, `document.getElementById('f').value`, &value)
 
 	if value != secret {
 		t.Errorf("the field holds %q, want what the input port typed and nothing from the view", value)
@@ -1004,9 +1013,13 @@ func TestRealChromeAStaleStopTouchesNoNewerLaunch(t *testing.T) {
 		t.Fatalf("the first Start: %v", err)
 	}
 
-	if _, err := r.Stop(t.Context(), first.Launch, false); err != nil {
+	// WITH A SAVE, so the first launch's pack is kept until the next start.
+	saved, err := r.Stop(t.Context(), first.Launch, true)
+	if err != nil {
 		t.Fatalf("the first Stop: %v", err)
 	}
+
+	_ = saved.Body.Close()
 
 	second, err := r.Start(t.Context(), id, nil)
 	if err != nil {

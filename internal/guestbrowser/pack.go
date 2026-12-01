@@ -411,8 +411,9 @@ func packName(name string, typ byte) (string, bool) {
 		name = trimmed
 	}
 
+	// A NAME A LATER PACK COULD NOT WALK IS REFUSED NOW: what restores must save again.
 	if name == "" || len(name) > maxPackName || path.IsAbs(name) || path.Clean(name) != name ||
-		name == ".." || strings.HasPrefix(name, "../") || strings.ContainsAny(name, "\x00\\") {
+		name == ".." || strings.HasPrefix(name, "../") || strings.ContainsAny(name, "\x00\\") || !fs.ValidPath(name) {
 		return "", false
 	}
 

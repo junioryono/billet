@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"math"
 	"net"
-	"net/url"
 	"slices"
 	"sync"
 	"time"
@@ -23,8 +22,8 @@ import (
 // input. On ViewPort nothing a viewer sends is acted on. On InputPort the viewer that
 // joined last holds input: it may choose the page to watch and send pointer, touch, key
 // and text events, each naming the page and the document it was watching, as a frame
-// names them, so an event meant for one site is dropped once its page has gone or gone
-// to another site. One screencast runs, on the page being watched, and every viewer is
+// names them, so an event meant for one document is dropped once its page has gone or
+// committed another; and nothing is taken for a document until a frame of it was sent. One screencast runs, on the page being watched, and every viewer is
 // sent its latest frame and its latest list of pages and focus: one that cannot keep up
 // misses some rather than holding the others back. Input is dispatched and never
 // recorded, and nothing a page shows or a person types reaches a log.
@@ -62,12 +61,18 @@ const (
 	inputCallBound   = 5 * time.Second
 	castCallBound    = 10 * time.Second
 	viewerControl    = 8
-	// pendingViewers is how many connections a port holds beyond its viewers, joined or
-	// turned away; one more is closed at once.
-	pendingViewers = 2
-	focusEvery     = 250 * time.Millisecond
-	castQuality    = 70
-	castMaxSide    = 1920
+	// pendingViewers is how many connections a port holds beyond its viewers, joined,
+	// turned away or ended and still saying so; one more is closed at once. An ended
+	// viewer is given endedWriteBound to be told, so its room comes back soon.
+	pendingViewers  = 4
+	endedWriteBound = time.Second
+	// castRetry and castRetryMax are the backoff of a screencast that did not start, on
+	// a page still being watched.
+	castRetry    = time.Second
+	castRetryMax = 30 * time.Second
+	focusEvery   = 250 * time.Millisecond
+	castQuality  = 70
+	castMaxSide  = 1920
 )
 
 // errViewerFrame is a viewer's frame past the bound.
@@ -110,25 +115,16 @@ func frameBytes(kind byte, payload []byte) []byte {
 }
 
 // livePage is one page there is to watch. doc is its document's number, never reused
-// in a browser: a page's target outlives a navigation, so an event bound to the target
-// alone would follow the tab to the next site.
+// in a browser and new at every commit of its main frame: a page's target outlives a
+// navigation, so an event bound to the target alone would follow the tab to the next
+// site. shown says a frame of that document was sent.
 type livePage struct {
 	session string
 	target  string
 	doc     uint64
+	shown   bool
 	url     string
 	title   string
-}
-
-// origin is the site a page's address is on: its scheme and host, or the whole address
-// when it has no host (about:blank, data:).
-func origin(address string) string {
-	u, err := url.Parse(address)
-	if err != nil || u.Host == "" {
-		return address
-	}
-
-	return u.Scheme + "://" + u.Host
 }
 
 // viewer is one connection watching. What changes often waits in a slot of one, the
@@ -200,6 +196,7 @@ type hub struct {
 	casting  string
 	last     []byte
 	world    int64
+	retry    time.Duration
 	viewers  map[*viewer]struct{}
 	inputs   int
 	holder   *viewer
@@ -251,14 +248,33 @@ func (h *hub) castingLocked() (livePage, bool) {
 }
 
 // castLocked makes session the one cast, with nothing yet of it: no world, no focus,
-// no frame.
+// no frame, and so no input until one is shown.
 func (h *hub) castLocked(session string) {
 	h.casting = session
+	h.forgetDocumentLocked()
+
+	if i := slices.IndexFunc(h.pages, func(p livePage) bool { return p.session == session }); i >= 0 {
+		h.pages[i].shown = false
+	}
+
+	h.tellPagesLocked()
+}
+
+// forgetDocumentLocked drops everything of the cast page's document: its world, its
+// focus, the frame kept and every frame still waiting for a viewer.
+func (h *hub) forgetDocumentLocked() {
 	h.world = 0
 	h.last = nil
+
+	for v := range h.viewers {
+		select {
+		case <-v.frame:
+		default:
+		}
+	}
+
 	h.focus = Focus{}
 	h.tellFocusLocked()
-	h.tellPagesLocked()
 }
 
 // run keeps the one screencast on the page being watched while anyone watches, and
@@ -312,16 +328,33 @@ func (h *hub) run(ctx context.Context) {
 
 		params := map[string]any{"format": "jpeg", "quality": castQuality, "maxWidth": castMaxSide,
 			"maxHeight": castMaxSide, "everyNthFrame": 1}
-		if err := callBoundedErr(ctx, h.cdp, want, "Page.startScreencast", params, castCallBound); err != nil {
-			h.log.Info("could not start the screencast of the watched page")
 
-			h.mu.Lock()
-			if h.casting == want {
-				h.castLocked("")
-			}
-			h.mu.Unlock()
+		err := callBoundedErr(ctx, h.cdp, want, "Page.startScreencast", params, castCallBound)
+
+		h.mu.Lock()
+
+		if err == nil {
+			h.retry = 0
+		} else if h.casting == want {
+			// TRIED AGAIN, later each time, while the page is still watched: a page that
+			// does not change gives no other reason to.
+			h.log.Info("could not start the screencast of the watched page")
+			h.castLocked("")
+
+			h.retry = min(max(2*h.retry, castRetry), castRetryMax)
+			context.AfterFunc(retryContext(ctx, h.retry), h.poke)
 		}
+		h.mu.Unlock()
 	}
+}
+
+// retryContext is a context that ends after d or with ctx, whichever is first; its end
+// pokes the loop, and with ctx ended the loop is gone and the poke changes nothing.
+func retryContext(ctx context.Context, d time.Duration) context.Context {
+	retry, cancel := context.WithTimeout(ctx, d)
+	context.AfterFunc(retry, cancel)
+
+	return retry
 }
 
 // watchFocus reads the watched page's focused field every focusEvery until ctx ends,
@@ -396,7 +429,9 @@ func (h *hub) pagesJSONLocked() []byte {
 		Pages []entry `json:"pages"`
 	}{Pages: []entry{}}
 
-	for _, p := range h.pages {
+	// THE NEWEST maxPages ARE LISTED, and every page is kept: one left off the list
+	// comes onto it when another goes.
+	for _, p := range h.pages[max(0, len(h.pages)-maxPages):] {
 		out.Pages = append(out.Pages, entry{ID: p.target, URL: clip(p.url),
 			Title: clip(p.title), Watched: h.casting != "" && p.session == h.casting})
 	}
@@ -425,7 +460,7 @@ func (h *hub) addPage(session, target, address, title string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	if h.closed || len(h.pages) >= maxPages || slices.ContainsFunc(h.pages, func(p livePage) bool { return p.session == session }) {
+	if h.closed || slices.ContainsFunc(h.pages, func(p livePage) bool { return p.session == session }) {
 		return
 	}
 
@@ -462,8 +497,8 @@ func (h *hub) removePage(session, target string) {
 	h.poke()
 }
 
-// updatePage is a page's new address or title. A page gone to another site is a new
-// document: what was sent for the last one is dropped, and so is its frame.
+// updatePage is a page's new address or title, as it is shown; what its document is,
+// navigated says.
 func (h *hub) updatePage(target, address, title string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -475,17 +510,29 @@ func (h *hub) updatePage(target, address, title string) {
 		return
 	}
 
-	if origin(h.pages[i].url) != origin(address) {
-		h.docs++
-		h.pages[i].doc = h.docs
-
-		if h.pages[i].session == h.casting {
-			h.last = nil
-		}
-	}
-
 	h.pages[i].url, h.pages[i].title = address, title
 	h.tellPagesLocked()
+}
+
+// navigated is a commit of the main frame of session's page: a new document, whatever
+// its address. What was sent for the last one is dropped, no input is taken until a
+// frame of the new one is shown, and nothing of the last is shown or kept.
+func (h *hub) navigated(session string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	i := slices.IndexFunc(h.pages, func(p livePage) bool { return p.session == session })
+	if i < 0 {
+		return
+	}
+
+	h.docs++
+	h.pages[i].doc = h.docs
+	h.pages[i].shown = false
+
+	if session == h.casting {
+		h.forgetDocumentLocked()
+	}
 }
 
 // screencastFrame is the event's parameters the hub reads.
@@ -536,10 +583,12 @@ func (h *hub) onFrame(ctx context.Context, session string, params json.RawMessag
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	page, ok := h.castingLocked()
-	if !ok || session != h.casting {
+	i := slices.IndexFunc(h.pages, func(p livePage) bool { return p.session == session })
+	if i < 0 || session != h.casting {
 		return
 	}
+
+	page := h.pages[i]
 
 	meta := mustJSON(frameMeta{Page: page.target, Doc: page.doc, OffsetTop: f.Metadata.OffsetTop,
 		PageScale: f.Metadata.PageScaleFactor, Width: f.Metadata.DeviceWidth, Height: f.Metadata.DeviceHeight,
@@ -555,8 +604,10 @@ func (h *hub) onFrame(ctx context.Context, session string, params json.RawMessag
 	payload = append(payload, jpeg...)
 	frame := frameBytes(kindFrame, payload)
 
-	// KEPT FOR WHOEVER JOINS NEXT: a page that does not change sends no other.
+	// KEPT FOR WHOEVER JOINS NEXT: a page that does not change sends no other. And from
+	// now its document takes input: someone could have seen it.
 	h.last = frame
+	h.pages[i].shown = true
 
 	for v := range h.viewers {
 		latest(v.frame, frame)
@@ -570,6 +621,7 @@ func (h *hub) pollFocus(ctx context.Context) {
 	h.mu.Lock()
 	session, world := h.casting, h.world
 	watched := len(h.viewers) > 0 && !h.closed
+	page, _ := h.castingLocked()
 	h.mu.Unlock()
 
 	if session == "" || !watched {
@@ -614,7 +666,9 @@ func (h *hub) pollFocus(ctx context.Context) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	if session != h.casting {
+	// THE SAME DOCUMENT OR NOTHING: a page that committed another while this was read
+	// is not told what the last one had in focus.
+	if now, ok := h.castingLocked(); session != h.casting || !ok || now.doc != page.doc {
 		return
 	}
 
@@ -776,7 +830,7 @@ func (h *hub) dispatch(ctx context.Context, v *viewer, ev inputTarget, method st
 	h.mu.Lock()
 	session := ""
 
-	if p, ok := h.castingLocked(); ok && v.input && h.holder == v && ev.page == p.target && ev.doc == p.doc {
+	if p, ok := h.castingLocked(); ok && p.shown && v.input && h.holder == v && ev.page == p.target && ev.doc == p.doc {
 		session = h.casting
 	}
 	h.mu.Unlock()
@@ -820,7 +874,11 @@ func serveLive(ctx context.Context, l net.Listener, source func() *hub, input bo
 			continue
 		}
 
-		conns.serveUpTo(conn, limit, func() { serveViewer(ctx, conn, source(), input, log) })
+		// THE BROWSER IS THE ONE THERE WHEN THE CONNECTION WAS ACCEPTED, or none: a
+		// connection never joins a browser started after it came.
+		h := source()
+
+		conns.serveUpTo(conn, limit, func() { serveViewer(ctx, conn, h, input, log) })
 	}
 }
 
@@ -869,8 +927,8 @@ func turnAway(conn net.Conn, kind byte, log *slog.Logger) {
 
 // writeViewer writes what v is sent until it ends or a write fails.
 func writeViewer(conn net.Conn, v *viewer) {
-	write := func(b []byte) bool {
-		_ = conn.SetWriteDeadline(time.Now().Add(viewerWriteBound)) //nolint:errcheck // a failed write ends it
+	write := func(b []byte, bound time.Duration) bool {
+		_ = conn.SetWriteDeadline(time.Now().Add(bound)) //nolint:errcheck // a failed write ends it
 
 		_, err := conn.Write(b)
 
@@ -881,11 +939,11 @@ func writeViewer(conn net.Conn, v *viewer) {
 		select {
 		case <-v.done:
 			// WHAT MUST ARRIVE AND WAS QUEUED BEFORE THE END, the ended frame among it,
-			// still goes.
+			// still goes, within a short bound: an ended viewer's room is wanted back.
 			for {
 				select {
 				case b := <-v.ctrl:
-					if !write(b) {
+					if !write(b, endedWriteBound) {
 						return
 					}
 				default:
@@ -893,25 +951,25 @@ func writeViewer(conn net.Conn, v *viewer) {
 				}
 			}
 		case b := <-v.ctrl:
-			if !write(b) {
+			if !write(b, viewerWriteBound) {
 				v.end()
 
 				return
 			}
 		case b := <-v.pages:
-			if !write(b) {
+			if !write(b, viewerWriteBound) {
 				v.end()
 
 				return
 			}
 		case b := <-v.focus:
-			if !write(b) {
+			if !write(b, viewerWriteBound) {
 				v.end()
 
 				return
 			}
 		case b := <-v.frame:
-			if !write(b) {
+			if !write(b, viewerWriteBound) {
 				v.end()
 
 				return

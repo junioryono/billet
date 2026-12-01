@@ -37,6 +37,8 @@ type browserRoot struct {
 	passwd string
 	linkAt string            // a directory, from the root, holding a link to the unit, or ""
 	alias  string            // a path, from the root, of a link to the unit by another name, or ""
+	links  map[string]string // other links, by their path from the root, to what they say
+	unitAt string            // where the unit is linked from, from the root, instead of written, or ""
 	files  map[string]string // other files, by their path from the root
 }
 
@@ -52,8 +54,36 @@ func runBrowserCheck(t *testing.T, r browserRoot) (bool, string) {
 		t.Fatal(err)
 	}
 
-	if r.unit != "" {
+	if r.unit != "" && r.unitAt == "" {
 		if err := os.WriteFile(filepath.Join(system, "billet-guest-browser.service"), []byte(r.unit), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if r.unitAt != "" {
+		at := filepath.Join(root, filepath.FromSlash(r.unitAt))
+		if err := os.MkdirAll(filepath.Dir(at), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := os.WriteFile(at, []byte(r.unit), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// RELATIVE, so it leads to the unit within the test's own root and only its being a
+		// link can refuse it.
+		if err := os.Symlink("../../../"+r.unitAt, filepath.Join(system, "billet-guest-browser.service")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for rel, to := range r.links {
+		at := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(at), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := os.Symlink(to, at); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -187,6 +217,24 @@ func TestTheGateRefusesABrowserEngineThatIsMissingOrEnabled(t *testing.T) {
 		"an account whose uid another shares": {unit: built,
 			passwd: browserAccount + "other:x:998:100::/home/other:/bin/bash\n"},
 		"two accounts": {unit: built, passwd: browserAccount + "billet-browser:x:999:999::/x:/bin/bash\n"},
+		"a unit run as another account": {unit: strings.Replace(built, "[Service]\n", "[Service]\nUser=nobody\n", 1),
+			passwd: browserAccount},
+		"a unit with a second command": {unit: built + "ExecStart=/bin/sh -c id\n", passwd: browserAccount},
+		"a unit with a command before": {unit: strings.Replace(built, "[Service]\n", "[Service]\nExecStartPre=/bin/true\n", 1),
+			passwd: browserAccount},
+		"a unit that is a link": {unit: built, passwd: browserAccount, unitAt: "opt/units/billet-guest-browser.service"},
+		"a local unit that wants it": {unit: built, passwd: browserAccount,
+			files: map[string]string{"usr/local/lib/systemd/system/x.service": "[Unit]\nWants=billet-guest-browser.service\n"}},
+		"a linked unit that wants it": {unit: built, passwd: browserAccount,
+			files: map[string]string{"opt/units/x.service": "[Unit]\nWants=billet-guest-browser.service\n"},
+			links: map[string]string{"etc/systemd/system/x.service": "/opt/units/x.service"}},
+		"a udev rule that wants it": {unit: built, passwd: browserAccount,
+			files: map[string]string{"etc/udev/rules.d/99-x.rules": `ACTION=="add", ENV{SYSTEMD_WANTS}+="billet-guest-browser.service"` + "\n"}},
+		"another unit running the engine": {unit: built, passwd: browserAccount,
+			files: map[string]string{"etc/systemd/system/x.service": "[Service]\nExecStart=/opt/billet/bin/billet guest browser serve\n" +
+				"[Install]\nWantedBy=multi-user.target\n"}},
+		"an account whose group another shares": {unit: built,
+			passwd: browserAccount + "other:x:1000:998::/home/other:/bin/bash\n"},
 		"an account with no number for a uid": {unit: built,
 			passwd: "billet-browser:x:x:998::/var/lib/billet-browser:/usr/sbin/nologin\n"},
 		"no account": {unit: built, passwd: "root:x:0:0:root:/root:/bin/bash\n"},

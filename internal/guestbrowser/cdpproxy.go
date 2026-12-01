@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -43,10 +44,12 @@ type devtools func() (endpoint, bool)
 // next.
 type connLaunch struct{}
 
-// The proxy's bounds.
+// The proxy's bounds: a request's header, and the connections it holds at once,
+// handshakes and WebSockets together.
 const (
 	cdpHeaderBound = 10 * time.Second
 	cdpHeaderBytes = 16 << 10
+	maxCDPConns    = 32
 )
 
 var (
@@ -75,7 +78,10 @@ func cdpHandler(src devtools) http.Handler {
 			return
 		}
 
-		if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		// THE WHOLE HANDSHAKE, AND NOTHING ELSE: without Connection's upgrade token the
+		// proxy would pass an ordinary request on to Chrome, and a body is no part of one.
+		if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") || !headerHasToken(r.Header, "Connection", "upgrade") ||
+			r.ContentLength != 0 || len(r.TransferEncoding) != 0 {
 			http.Error(w, "only a WebSocket upgrade is served", http.StatusBadRequest)
 
 			return
@@ -149,10 +155,61 @@ func serveCDP(ctx context.Context, l net.Listener, src devtools, _ *slog.Logger)
 	stop := context.AfterFunc(ctx, func() { _ = srv.Close() })
 	defer stop()
 
-	err := srv.Serve(l)
+	err := srv.Serve(&limitListener{Listener: l, slots: make(chan struct{}, maxCDPConns)})
 	if errors.Is(err, http.ErrServerClosed) || ctx.Err() != nil {
 		return nil
 	}
+
+	return err
+}
+
+// headerHasToken says one of h's name fields lists token, as a comma-separated list
+// compared without case.
+func headerHasToken(h http.Header, name, token string) bool {
+	for _, v := range h.Values(name) {
+		for t := range strings.SplitSeq(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(t), token) {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
+// limitListener closes a connection past its slots at once, before anything is spent on
+// it; a connection's slot comes back when it is closed.
+type limitListener struct {
+	net.Listener
+	slots chan struct{}
+}
+
+func (l *limitListener) Accept() (net.Conn, error) {
+	for {
+		c, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+
+		select {
+		case l.slots <- struct{}{}:
+			return &slotConn{Conn: c, free: func() { <-l.slots }}, nil
+		default:
+			_ = c.Close()
+		}
+	}
+}
+
+// slotConn gives its slot back once, when it is closed.
+type slotConn struct {
+	net.Conn
+	once sync.Once
+	free func()
+}
+
+func (c *slotConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(c.free)
 
 	return err
 }

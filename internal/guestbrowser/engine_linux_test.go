@@ -14,6 +14,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // countingPack counts what is read of it.
@@ -384,9 +385,64 @@ func TestTheAccountMustPassAndReadAsTheKernelWouldJudgeIt(t *testing.T) {
 	}
 }
 
+// runningBrowser is a launch as Stop finds it running: a process standing for Chrome,
+// which exits cleanly when it is asked to close over a CDP connection of its own, and
+// the launch's profile at dir.
+func runningBrowser(t *testing.T, launch, dir string) *browser {
+	t.Helper()
+
+	cmd := exec.Command("/bin/sh", "-c", "trap 'exit 0' TERM; while :; do sleep 0.1; done") //nolint:noctx // ended by the test's close
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	f := newFakeChrome(t)
+
+	go func() {
+		for c := range f.commands {
+			if _, err := io.WriteString(f.out, fmt.Sprintf(`{"id":%v,"result":{}}`, c["id"])+"\x00"); err != nil {
+				return
+			}
+
+			if c["method"] == "Browser.close" {
+				if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+					t.Errorf("the stand-in for Chrome could not be asked to exit: %v", err)
+				}
+			}
+		}
+	}()
+
+	b := &browser{launch: launch, dir: dir, profile: filepath.Join(dir, "profile"), chrome: cmd, cdp: f.conn,
+		exited: make(chan struct{}), reaped: make(chan struct{}), attached: map[string]string{},
+		ready: map[string]bool{}, waiting: map[string]chan string{}, info: map[string]targetInfo{}}
+
+	exited, lost := child(cmd)
+	b.lost = lost
+
+	go func() {
+		select {
+		case <-exited:
+			close(b.exited)
+		case <-b.reaped:
+		}
+	}()
+
+	t.Cleanup(func() {
+		if cmd.ProcessState == nil {
+			_ = cmd.Process.Kill() //nolint:errcheck // a stand-in already gone
+			_ = cmd.Wait()         //nolint:errcheck // reaped, whatever its status
+		}
+	})
+
+	return b
+}
+
 // A SAVE THAT FAILED KEEPS THE CLOSED PROFILE FOR A SAVE ASKED AGAIN, of its launch
-// alone: a stop naming another launch touches nothing of it, a stop of its launch
-// packs it once the profile can be packed, and a new start's sweep spares nothing.
+// alone, as the stop that failed leaves it: a stop naming another launch touches nothing
+// of it, a sweep spares it, and a stop of its launch packs it once the profile can be
+// packed.
 func TestAProfileKeptAfterAFailedSaveIsPackedWhenAskedAgain(t *testing.T) {
 	state := t.TempDir()
 
@@ -394,13 +450,13 @@ func TestAProfileKeptAfterAFailedSaveIsPackedWhenAskedAgain(t *testing.T) {
 	e.stateOwner = uint32(os.Getuid())
 
 	dir := filepath.Join(state, launchPrefix+"1")
-	profile := filepath.Join(dir, "profile")
+	b := runningBrowser(t, testLaunch, dir)
 
-	if err := os.MkdirAll(filepath.Join(profile, "Default"), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Join(b.profile, "Default"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 
-	cookies := filepath.Join(profile, "Default", "Cookies")
+	cookies := filepath.Join(b.profile, "Default", "Cookies")
 	if err := os.WriteFile(cookies, []byte("signed in"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -411,13 +467,11 @@ func TestAProfileKeptAfterAFailedSaveIsPackedWhenAskedAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	b := &browser{launch: testLaunch, dir: dir, profile: profile}
+	e.cur = b
 
-	if err := e.save(b); !errors.Is(err, ErrPackInvalid) {
-		t.Fatalf("save = %v, want the pack refused", err)
+	if _, err := e.Stop(t.Context(), testLaunch, true); !errors.Is(err, ErrPackInvalid) {
+		t.Fatalf("the stop with a save = %v, want the pack refused", err)
 	}
-
-	e.keepPending(b)
 
 	if got := e.Status(); got != (Report{State: StateUnsaved, Launch: testLaunch}) {
 		t.Errorf("Status = %+v, want the profile kept unsaved", got)
@@ -461,6 +515,171 @@ func TestAProfileKeptAfterAFailedSaveIsPackedWhenAskedAgain(t *testing.T) {
 
 	if _, err := os.Stat(dir); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("the packed profile's directory: %v, want it gone", err)
+	}
+}
+
+// A PAGE THAT CANNOT BE PREPARED ENDS ITS BROWSER ONLY WHEN IT IS STILL THERE AND CANNOT
+// BE CLOSED: a page gone under its preparation, as one a script opened and closed at
+// once is, ends nothing.
+func TestAPageThatCouldNotBePreparedEndsItsBrowserOnlyWhenItRemains(t *testing.T) {
+	cases := map[string]struct {
+		attached bool
+		listed   bool
+		ended    bool
+	}{
+		"gone before its close was asked": {attached: false, ended: false},
+		"gone by the time it was closed":  {attached: true, listed: false, ended: false},
+		"there and not closed":            {attached: true, listed: true, ended: true},
+	}
+
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeChrome(t)
+
+			go func() {
+				for cmd := range f.commands {
+					reply := fmt.Sprintf(`{"id":%v,"error":{"code":-32602}}`, cmd["id"])
+
+					if cmd["method"] == "Target.getTargets" {
+						listed := `[]`
+						if c.listed {
+							listed = `[{"targetId":"T1","type":"page","url":"","title":""}]`
+						}
+
+						reply = fmt.Sprintf(`{"id":%v,"result":{"targetInfos":%s}}`, cmd["id"], listed)
+					}
+
+					if _, err := io.WriteString(f.out, reply+"\x00"); err != nil {
+						return
+					}
+				}
+			}()
+
+			b := &browser{cdp: f.conn, attached: map[string]string{}}
+			if c.attached {
+				b.attached["T1"] = "S1"
+			}
+
+			e := NewEngine(Config{})
+
+			done := make(chan struct{})
+
+			go func() {
+				defer close(done)
+
+				e.unprepared(t.Context(), b, "S1", "T1")
+			}()
+
+			select {
+			case <-done:
+			case <-time.After(30 * time.Second):
+				t.Fatal("the page's end never came")
+			}
+
+			select {
+			case <-f.conn.Done():
+				if !c.ended {
+					t.Error("the browser was ended for a page that was gone")
+				}
+			case <-time.After(time.Second):
+				if c.ended {
+					t.Error("a page that could be neither closed nor shown gone left its browser running")
+				}
+			}
+		})
+	}
+}
+
+// WHAT AN EARLIER ENGINE LEFT THAT CANNOT BE REMOVED KEEPS THIS ONE FROM SERVING: the
+// next launch's Chrome would be in its reach.
+func TestALeftoverThatCannotBeRemovedRefusesToServe(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root removes what the test makes unremovable")
+	}
+
+	state := t.TempDir()
+	locked := filepath.Join(state, launchPrefix+"7", "locked")
+
+	if err := os.MkdirAll(filepath.Join(locked, "inner"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Chmod(locked, 0o500); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		if err := os.Chmod(locked, 0o700); err != nil {
+			t.Errorf("the test's own directory could not be given back: %v", err)
+		}
+	})
+
+	e := NewEngine(Config{State: state})
+	e.stateOwner = uint32(os.Getuid())
+
+	if err := e.reclaim(); err == nil {
+		t.Error("an engine served with an earlier launch it could not remove")
+	}
+}
+
+// NOTHING IS MADE THROUGH A LINK: a state directory under one is refused before it is
+// made, and nothing is made where the link leads.
+func TestAStateDirectoryUnderALinkIsNeverMade(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	elsewhere := filepath.Join(base, "elsewhere")
+	if err := os.Mkdir(elsewhere, 0o711); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Symlink(elsewhere, filepath.Join(base, "link")); err != nil {
+		t.Fatal(err)
+	}
+
+	e := NewEngine(Config{State: filepath.Join(base, "link", "browser")})
+	e.stateOwner = uint32(os.Getuid())
+
+	if err := e.stateDir(); err == nil {
+		t.Fatal("a state directory under a link was taken")
+	}
+
+	if _, err := os.Lstat(filepath.Join(elsewhere, "browser")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("something was made where the link leads: %v", err)
+	}
+}
+
+// A POLICY CHROME CANNOT FIND BY LISTING ITS DIRECTORY IS NO POLICY.
+func TestThePolicyDirectoryMustBeListable(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, d := range []string{filepath.Dir(base), base} {
+		if err := os.Chmod(d, 0o711); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := os.WriteFile(filepath.Join(base, policyFile), policyBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	const other = 65534
+
+	if err := passable(base, policyFile, other, other); err == nil {
+		t.Error("a policy in a directory others may not list was taken as readable")
+	}
+
+	if err := os.Chmod(base, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := passable(base, policyFile, other, other); err != nil {
+		t.Errorf("a policy others can list and read was refused: %v", err)
 	}
 }
 

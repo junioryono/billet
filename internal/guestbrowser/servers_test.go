@@ -215,6 +215,8 @@ func TestTheFourPortsAreWiredAsTheySay(t *testing.T) {
 	h.casting = "S1"
 	h.mu.Unlock()
 
+	show(t, t.Context(), h, "S1")
+
 	ls := Listeners{Control: listen(t), CDP: listen(t), View: listen(t), Input: listen(t)}
 	b := &fakeBrowsers{report: Report{State: StateIdle}}
 
