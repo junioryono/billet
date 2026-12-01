@@ -111,6 +111,10 @@ func (p *Provider) pushSecretsLocked(ctx context.Context, j jail, res resources,
 // dialReceiver reaches the secrets' receiver in j's guest, asking again for a short
 // while of a guest with nothing listening yet.
 func (p *Provider) dialReceiver(ctx context.Context, j jail, res resources) (io.ReadWriteCloser, error) {
+	if p.secretsDialer != nil {
+		return p.secretsDialer(ctx, j.id)
+	}
+
 	deadline := time.Now().Add(secretsListenerWait)
 
 	for {
