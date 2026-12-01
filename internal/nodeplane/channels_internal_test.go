@@ -1434,7 +1434,7 @@ func TestADropBelowTheChannelsWireEndsTheChannel(t *testing.T) {
 	p.publishRegistration(p.nodes["n1"])
 	p.mu.Unlock()
 
-	if p.claimDial("n1", "incarnation-1", dials.Add(1)) != nil {
+	if p.claimDial("n1", "incarnation-1", nodeapi.ChannelInteractive, dials.Add(1)) != nil {
 		t.Error("a dial was claimed for a process whose wire is below the channel's")
 	}
 
@@ -1643,7 +1643,7 @@ func TestARefusedDialCarriesNothingButItsUpgrade(t *testing.T) {
 		release := func() { once.Do(func() { close(decide) }) }
 		t.Cleanup(release)
 
-		p.channels.claim = func(string, string, uint64) <-chan struct{} {
+		p.channels.claim = func(string, string, nodeapi.ChannelClass, uint64) <-chan struct{} {
 			close(deciding)
 			<-decide
 
@@ -1925,7 +1925,7 @@ func TestADialNumberOutlivesTheNodeBeingForgotten(t *testing.T) {
 
 	p := archPlane(t, archNode("incarnation-1", config.ArchX64))
 
-	if p.claimDial("n1", "incarnation-1", 5) == nil {
+	if p.claimDial("n1", "incarnation-1", nodeapi.ChannelInteractive, 5) == nil {
 		t.Fatal("dial 5 was not taken")
 	}
 
@@ -1935,7 +1935,7 @@ func TestADialNumberOutlivesTheNodeBeingForgotten(t *testing.T) {
 		t.Fatal("a forgotten node still reads as registered")
 	}
 
-	if p.claimDial("n1", "incarnation-1", 6) != nil {
+	if p.claimDial("n1", "incarnation-1", nodeapi.ChannelInteractive, 6) != nil {
 		t.Error("a dial was taken for a forgotten node")
 	}
 
@@ -1943,11 +1943,11 @@ func TestADialNumberOutlivesTheNodeBeingForgotten(t *testing.T) {
 		t.Fatalf("register the same process again: %v", err)
 	}
 
-	if p.claimDial("n1", "incarnation-1", 3) != nil {
+	if p.claimDial("n1", "incarnation-1", nodeapi.ChannelInteractive, 3) != nil {
 		t.Error("a dial the process gave up on before it was forgotten was taken after it registered again")
 	}
 
-	if p.claimDial("n1", "incarnation-1", 7) == nil {
+	if p.claimDial("n1", "incarnation-1", nodeapi.ChannelInteractive, 7) == nil {
 		t.Error("the same process's next dial was refused")
 	}
 
@@ -1955,7 +1955,7 @@ func TestADialNumberOutlivesTheNodeBeingForgotten(t *testing.T) {
 		t.Fatalf("register a successor: %v", err)
 	}
 
-	if p.claimDial("n1", "incarnation-2", 1) == nil {
+	if p.claimDial("n1", "incarnation-2", nodeapi.ChannelInteractive, 1) == nil {
 		t.Error("a successor's first dial was refused for its predecessor's numbers")
 	}
 }

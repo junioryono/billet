@@ -1,6 +1,9 @@
 package app
 
 import (
+	"context"
+	"errors"
+	"io"
 	"log/slog"
 	"testing"
 
@@ -46,5 +49,52 @@ func TestANodeSaysItSuspendsOnlyFromTheInterface(t *testing.T) {
 
 	if c := NodeWorkspaceCapability(t.Context(), host, log); c == nil || !c.Runs || c.Suspends {
 		t.Errorf("a backend that runs workspaces and does not suspend says %+v, want it to run and not suspend", c)
+	}
+}
+
+// browsingHost is hostOnly with a browser host whose readiness the test says.
+type browsingHost struct {
+	hostOnly
+
+	ready error
+}
+
+func (b browsingHost) BrowserReady(context.Context) error { return b.ready }
+
+func (b browsingHost) LaunchBrowser(context.Context, provider.Spec, string, provider.SnapshotEvidence) (
+	*provider.Instance, error,
+) {
+	return nil, errors.New("not reached")
+}
+
+func (b browsingHost) DialBrowser(context.Context, string, string, int) (io.ReadWriteCloser, error) {
+	return nil, errors.New("not reached")
+}
+
+// A NODE SAYS IT RUNS BROWSER SESSIONS ONLY WHEN ITS PROVIDER IS A BROWSERHOST THAT IS READY
+// NOW (#1022): one that is not ready, or is no browser host, says nothing of them, and the
+// rest of what it says is unchanged.
+func TestANodeSaysItRunsBrowserSessionsOnlyWhenItsHostIsReady(t *testing.T) {
+	t.Parallel()
+
+	log := slog.New(slog.DiscardHandler)
+
+	p, err := simulated.New("deployment-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for name, tc := range map[string]struct {
+		backend provider.Provider
+		want    bool
+	}{
+		"a ready browser host":     {browsingHost{hostOnly: hostOnly{p}}, true},
+		"a browser host not ready": {browsingHost{hostOnly: hostOnly{p}, ready: errors.New("no range")}, false},
+		"no browser host":          {hostOnly{p}, false},
+	} {
+		c := NodeWorkspaceCapability(t.Context(), tc.backend, log)
+		if c == nil || !c.Runs || c.Browsers != tc.want {
+			t.Errorf("%s says %+v, want it to run workspaces and browsers %t", name, c, tc.want)
+		}
 	}
 }

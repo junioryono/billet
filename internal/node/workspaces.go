@@ -56,7 +56,22 @@ func (r *Runner) WorkspaceCommand(
 	res := nodeapi.CommandResult{Workspace: &nodeapi.WorkspaceResult{}}
 
 	starts := kind == nodeapi.CommandWorkspaceLaunch || kind == nodeapi.CommandWorkspaceResume ||
-		kind == nodeapi.CommandWorkspaceFork || kind == nodeapi.CommandGoldenBuild
+		kind == nodeapi.CommandWorkspaceFork || kind == nodeapi.CommandGoldenBuild ||
+		kind == nodeapi.CommandBrowserLaunch
+
+	// THE BACKEND IS FENCED FIRST: a node that runs another cannot say what the one the
+	// command names holds, so no refusal below may claim its absence from this one's.
+	if cmd.Provider != "" && cmd.Provider != r.provider.Kind() {
+		res.Error = fmt.Sprintf("this node runs %s, and the command is for %s", r.provider.Kind(), cmd.Provider)
+		// A WORKSPACE'S START IS ANSWERED NEITHER: a backend of another kind cannot say
+		// what the one the command names left of it, its checkout included (#976). A
+		// golden build has no checkout, and nothing it left is anyone's data. A browser
+		// session is answered neither too: its capacity leaves only on proof its VMM is
+		// gone, which a backend of another kind cannot give.
+		res.Workspace.NothingStarted = starts && kind == nodeapi.CommandGoldenBuild
+
+		return res
+	}
 
 	// A DELIVERY THIS NODE DOES NOT DEFINE, OR NOT WHOLE, is refused: each kind's issue
 	// defines its own, delivered only once the fork is recorded proved unique and
@@ -88,12 +103,10 @@ func (r *Runner) WorkspaceCommand(
 		return res
 	}
 
-	if cmd.Provider != "" && cmd.Provider != r.provider.Kind() {
-		res.Error = fmt.Sprintf("this node runs %s, and the command is for %s", r.provider.Kind(), cmd.Provider)
-		// A WORKSPACE'S START IS ANSWERED NEITHER: a backend of another kind cannot say
-		// what the one the command names left of it, its checkout included (#976). A
-		// golden build has no checkout, and nothing it left is anyone's data.
-		res.Workspace.NothingStarted = starts && kind == nodeapi.CommandGoldenBuild
+	// A BROWSER START ONLY ON A BROWSER SESSION'S LAUNCH, as the plane refuses it: any
+	// other command carrying one is not what it says.
+	if cmd.Browser != nil && kind != nodeapi.CommandBrowserLaunch {
+		res.Error = fmt.Sprintf("the %s carries a browser session's start, which only a browser launch does", kind)
 
 		return res
 	}
@@ -131,6 +144,8 @@ func (r *Runner) WorkspaceCommand(
 		err = r.workspaceDiscard(ctx, cmd)
 	case nodeapi.CommandWorkspaceFind:
 		err = r.workspaceFind(ctx, cmd, res.Workspace)
+	case nodeapi.CommandBrowserLaunch:
+		err = r.browserLaunch(ctx, cmd, res.Workspace)
 	case nodeapi.CommandWorkspaceDeliver:
 		err = r.workspaceDeliver(ctx, cmd, deliveries)
 	default:
@@ -746,6 +761,7 @@ func (r *Runner) workspaceDestroy(ctx context.Context, cmd nodeapi.WorkspaceComm
 
 	if !found {
 		out.Stopped = true
+		r.browsers.forget(cmd.Compute)
 
 		return nil
 	}
@@ -756,6 +772,12 @@ func (r *Runner) workspaceDestroy(ctx context.Context, cmd nodeapi.WorkspaceComm
 	}
 
 	out.Stopped = teardown == provider.TeardownStopped
+
+	// A BROWSER SESSION'S START IS FORGOTTEN WITH ITS VMM: a launch of a new one under
+	// this compute is a new start.
+	if out.Stopped {
+		r.browsers.forget(cmd.Compute)
+	}
 
 	return nil
 }

@@ -48,6 +48,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **A running guest's model credential is replaced by a merge into its metadata, given only to the VMM that is the jail's (#513).**
 - **A running guest's repository token is replaced through the same merge (#512).**
 - **A workspace's repository token is merged only after its fork is recorded proved unique and released, and before its guest is told its checkout (#1001).**
+- **A browser session is a workspace's restore without a workspace's data (#1022, `browserhost.go`).**
 
 ### Tart: [references/tart.md](references/tart.md)
 

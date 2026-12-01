@@ -1927,6 +1927,49 @@ receive_deliveries() {
 	return 1
 }
 
+# BILLET_GUEST_BROWSER_START_BEGIN
+# THE BROWSER ENGINE (#1021, ADR-042), when the host asks for it with guest-browser=1,
+# started by a workspace's branch after its deliveries and its checkout, and by a browser
+# session's (#1022), so never in a job's guest nor before a golden's capture; and the
+# engine itself starts no Chrome until the fork's hold made it unique. Chrome's path is
+# taken first and waited for, so it is root's before anything of the fork's owner runs;
+# the engine's unit then starts --no-block, because nothing here waits on it, and a guest
+# whose engine did not start goes on; the node finds out by asking the engine.
+# A READ THAT GOT NO ANSWER IS ASKED AGAIN after a fresh token, as the workload is: only
+# an answer, or the key's absence, ends the wait, so an expired token never leaves a
+# guest that asked for its browser without one.
+start_browser_engine() {
+	local guest_browser guest_browser_read
+	if [ -x "${GUEST_BILLET:-/opt/billet/bin/billet}" ]; then
+		while :; do
+			guest_browser_read=0
+			guest_browser=$(fetch guest-browser 2>/dev/null) || guest_browser_read=$?
+			if [ "$guest_browser_read" -eq 0 ] || [ "$guest_browser_read" -eq 3 ]; then
+				break
+			fi
+			remint
+			sleep 5
+		done
+		if [ "$guest_browser_read" -eq 0 ] && [ "$guest_browser" = 1 ]; then
+			# CHROME'S PATH IS TAKEN FIRST, AND WAITED FOR (#1022): the image keeps GitHub's
+			# modes, which leave Chrome's directory writable by every account, and this runs
+			# as root before anything of the fork's owner does, so no account but root's has
+			# had it since. The engine starts either way: a path that could not be taken is
+			# one its own check refuses Chrome on, which it answers as no Chrome, so its node
+			# ends the fork rather than waiting on an engine that never listens.
+			if ! "${GUEST_BILLET:-/opt/billet/bin/billet}" guest browser harden; then
+				log "Chrome's path could not be taken, so the browser engine will run no Chrome"
+			fi
+			if systemctl start --no-block billet-guest-browser.service 2>/dev/null; then
+				log "started the browser engine"
+			else
+				log "the browser engine did not start"
+			fi
+		fi
+	fi
+}
+# BILLET_GUEST_BROWSER_START_END
+
 # GIT ASKS BILLET FOR GITHUB'S CREDENTIALS IN EVERY WORKSPACE (#1001): the helper answers
 # only for the workspace's own repository, from the token its host keeps in the metadata
 # and replaces before it expires, and answers nothing while there is none, so a token
@@ -1973,6 +2016,16 @@ while :; do
 	remint
 	sleep 5
 done
+# BILLET_AGENT_BROWSER_BEGIN
+# A BROWSER SESSION RUNS NO RUNNER, TAKES NO CHECKOUT AND SERVES NO TERMINAL (#1022): a
+# fork of a browser golden released above, proved unique by its hold, whose host asks for
+# its engine with guest-browser=1. It is handed nothing, and reads nothing of a job's or a
+# workspace's; the node starts its browser over the engine's control port.
+if [ "$workload_read" -eq 0 ] && [ "$workload" = browser ]; then
+	start_browser_engine
+	exit 0
+fi
+# BILLET_AGENT_BROWSER_END
 if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
 	if ! receive_deliveries; then
 		exit 1
@@ -1981,35 +2034,7 @@ if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
 	if ! mount_checkout; then
 		exit 1
 	fi
-	# BILLET_GUEST_BROWSER_START_BEGIN
-	# THE BROWSER ENGINE (#1021, ADR-042), when the host asks for it with guest-browser=1,
-	# starts here: on a workspace's fork, after its deliveries and its checkout, so never
-	# in a job's guest nor before a golden's capture, and the engine itself starts no
-	# Chrome until the fork's hold made it unique. --no-block, because nothing here waits
-	# on it, and a workspace whose engine did not start is still a workspace; the node
-	# finds out by asking the engine.
-	# A READ THAT GOT NO ANSWER IS ASKED AGAIN after a fresh token, as the workload is: only
-	# an answer, or the key's absence, ends the wait, so an expired token never leaves a
-	# workspace that asked for its browser without one.
-	if [ -x "${GUEST_BILLET:-/opt/billet/bin/billet}" ]; then
-		while :; do
-			guest_browser_read=0
-			guest_browser=$(fetch guest-browser 2>/dev/null) || guest_browser_read=$?
-			if [ "$guest_browser_read" -eq 0 ] || [ "$guest_browser_read" -eq 3 ]; then
-				break
-			fi
-			remint
-			sleep 5
-		done
-		if [ "$guest_browser_read" -eq 0 ] && [ "$guest_browser" = 1 ]; then
-			if systemctl start --no-block billet-guest-browser.service 2>/dev/null; then
-				log "started the browser engine"
-			else
-				log "the browser engine did not start"
-			fi
-		fi
-	fi
-	# BILLET_GUEST_BROWSER_START_END
+	start_browser_engine
 	# BILLET_GUEST_WORKSPACE_ATTACH_START_BEGIN
 	# THE TERMINAL (#511, ADR-040), when the host asks with guest-attach=1, which a
 	# workspace's host always does: the server a job's guest runs, as the runner account

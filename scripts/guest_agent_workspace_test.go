@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -533,21 +534,28 @@ func TestTheWorkspaceAgentStartsTheBrowserOnlyWhenAsked(t *testing.T) {
 		name string
 		// value is what the metadata says for guest-browser, "" for no such key and "?" for
 		// a read that got no answer.
-		value      string
-		noBillet   bool
-		startFails bool
-		want       []string
+		value       string
+		noBillet    bool
+		startFails  bool
+		hardenFails bool
+		want        []string
 	}{
-		{name: "asked", value: "1", want: []string{"fetch guest-browser", "systemctl start --no-block billet-guest-browser.service"}},
+		{name: "asked", value: "1", want: []string{"fetch guest-browser", harden,
+			"systemctl start --no-block billet-guest-browser.service"}},
+		// CHROME'S PATH NOT TAKEN, THE ENGINE STILL STARTS: its own check refuses Chrome on
+		// that path and says so, which ends the fork, rather than leave its node waiting on
+		// an engine that never listens.
+		{name: "a path that cannot be taken", value: "1", hardenFails: true,
+			want: []string{"fetch guest-browser", harden, "systemctl start --no-block billet-guest-browser.service"}},
 		{name: "not asked", want: []string{"fetch guest-browser"}},
 		{name: "asked otherwise", value: "true", want: []string{"fetch guest-browser"}},
 		{name: "a read that got no answer, then the answer", value: "?-1", want: []string{"fetch guest-browser",
-			"remint", "fetch guest-browser", "systemctl start --no-block billet-guest-browser.service"}},
+			"remint", "fetch guest-browser", harden, "systemctl start --no-block billet-guest-browser.service"}},
 		{name: "a read that got no answer, then none", value: "?-", want: []string{"fetch guest-browser",
 			"remint", "fetch guest-browser"}},
 		{name: "no billet in the guest", value: "1", noBillet: true},
 		{name: "an engine that does not start", value: "1", startFails: true,
-			want: []string{"fetch guest-browser", "systemctl start --no-block billet-guest-browser.service"}},
+			want: []string{"fetch guest-browser", harden, "systemctl start --no-block billet-guest-browser.service"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -557,7 +565,10 @@ func TestTheWorkspaceAgentStartsTheBrowserOnlyWhenAsked(t *testing.T) {
 
 			billet := filepath.Join(dir, "billet")
 			if !tc.noBillet {
-				if err := forkSafeWriteFile(billet, []byte("#!/bin/sh\n"), 0o755); err != nil {
+				// THE GUEST'S BILLET RECORDS WHAT IT WAS ASKED, and fails its hardening where the
+				// case says.
+				program := "#!/bin/sh\necho \"billet $*\" >>\"$CALLS\"\nexit \"$HARDEN\"\n"
+				if err := forkSafeWriteFile(billet, []byte(program), 0o755); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -589,12 +600,14 @@ fetch() {
 	printf '%s' "$value"
 }
 ` + block + `
+start_browser_engine
 echo after >>"$CALLS"
 `
 
 			cmd := exec.CommandContext(t.Context(), "bash", "-c", script)
 			cmd.Env = append(os.Environ(), "CALLS="+calls, "VALUE="+tc.value, "REMINTED="+filepath.Join(dir, "reminted"),
-				"GUEST_BILLET="+billet, "START="+map[bool]string{false: "0", true: "1"}[tc.startFails])
+				"GUEST_BILLET="+billet, "START="+map[bool]string{false: "0", true: "1"}[tc.startFails],
+				"HARDEN="+map[bool]string{false: "0", true: "1"}[tc.hardenFails])
 
 			if out, err := cmd.CombinedOutput(); err != nil {
 				t.Fatalf("the block failed the workspace's branch: %v\n%s", err, out)
@@ -614,8 +627,10 @@ echo after >>"$CALLS"
 }
 
 // THE ENGINE STARTS ONLY IN A WORKSPACE'S BRANCH, after its checkout is mounted and before
-// the branch ends: never in a job's guest, and never for a fork whose checkout failed.
-func TestTheBrowserStartsOnlyInAWorkspaceAfterItsCheckout(t *testing.T) {
+// the branch ends, and in a browser session's (#1022): never in a job's guest, and never
+// for a fork whose checkout failed. The start is one function, called from those two
+// places and no other.
+func TestTheBrowserStartsOnlyInAWorkspaceAfterItsCheckoutOrInABrowserSession(t *testing.T) {
 	t.Parallel()
 
 	workspace := agentBlock(t, "BILLET_AGENT_WORKSPACE")
@@ -629,13 +644,100 @@ func TestTheBrowserStartsOnlyInAWorkspaceAfterItsCheckout(t *testing.T) {
 		t.Fatalf("the build starts the browser engine %d times, want once", n)
 	}
 
+	if n := strings.Count(string(raw), "\tstart_browser_engine\n"); n != 2 {
+		t.Fatalf("the agent calls start_browser_engine %d times, want twice: a workspace's and a browser's", n)
+	}
+
+	branch := strings.Index(workspace, `[ "$workload" = workspace ]; then`)
 	mounted := strings.Index(workspace, "if ! mount_checkout; then")
-	started := strings.Index(workspace, "systemctl start --no-block billet-guest-browser.service")
+	started := strings.LastIndex(workspace, "start_browser_engine\n")
+	terminal := strings.Index(workspace, "guest_attach=$(fetch guest-attach")
 	ended := strings.LastIndex(workspace, "exit 0")
 
-	if mounted < 0 || started < 0 || ended < 0 || mounted >= started || started >= ended {
-		t.Errorf("the engine is started at %d of the workspace's branch, want after its checkout (%d) and before it ends (%d)",
-			started, mounted, ended)
+	// AND BEFORE THE TERMINAL, the first thing of the owner's a workspace runs: Chrome's
+	// path is taken, and waited for, before any account but root's can have it (#1022).
+	if branch < 0 || mounted < branch || started < mounted || terminal < started || ended < started {
+		t.Errorf("the engine is started at %d of the workspace's branch (%d), want after its checkout (%d), "+
+			"before its terminal (%d) and before it ends (%d)", started, branch, mounted, terminal, ended)
+	}
+
+	// THE HARDENING RUNS BEFORE THE ENGINE'S UNIT, waited for, and stops it.
+	engine := agentBlock(t, "BILLET_GUEST_BROWSER_START")
+	hardened := strings.Index(engine, `guest browser harden; then`)
+	unit := strings.Index(engine, "systemctl start --no-block billet-guest-browser.service")
+
+	if hardened < 0 || unit < hardened || !strings.Contains(engine, "if ! \"${GUEST_BILLET:-/opt/billet/bin/billet}\" "+
+		"guest browser harden; then") || strings.Contains(engine, "--no-block billet-guest-browser.service &") {
+		t.Errorf("Chrome's path is not taken, and waited for, before the engine starts:\n%s", engine)
+	}
+
+	browser := agentBlock(t, "BILLET_AGENT_BROWSER")
+	if !strings.Contains(browser, `[ "$workload" = browser ]; then`) ||
+		!strings.Contains(browser, "start_browser_engine\nexit 0") {
+		t.Errorf("the browser session's branch does not start the engine and end:\n%s", browser)
+	}
+}
+
+// harden is what the agent asks the guest's billet before it starts the engine.
+const harden = "billet guest browser harden"
+
+// A BROWSER SESSION'S BRANCH, EXECUTED (#1022): a guest the host says is a browser session
+// starts its engine and ends there, reading nothing of a job's or a workspace's, taking no
+// checkout and serving no terminal; any other workload passes it by.
+func TestABrowserSessionsBranchStartsItsEngineAndNothingElse(t *testing.T) {
+	t.Parallel()
+
+	block := agentBlock(t, "BILLET_AGENT_BROWSER")
+
+	for _, tc := range []struct {
+		name     string
+		workload string
+		read     int
+		want     []string
+	}{
+		{name: "a browser session", workload: "browser", want: []string{"start_browser_engine", "exit"}},
+		{name: "a workspace", workload: "workspace", want: []string{"after"}},
+		{name: "a job", read: 3, want: []string{"after"}},
+		{name: "a browser whose workload was not read", workload: "browser", read: 1, want: []string{"after"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			calls := filepath.Join(dir, "calls")
+
+			// EVERYTHING THE BRANCH COULD REACH IS A FUNCTION THAT RECORDS IT, so a call it
+			// should not make is seen.
+			script := `set -euo pipefail
+start_browser_engine() { echo start_browser_engine >>"$CALLS"; }
+receive_deliveries() { echo receive_deliveries >>"$CALLS"; }
+mount_checkout() { echo mount_checkout >>"$CALLS"; }
+fetch() { echo "fetch $1" >>"$CALLS"; return 3; }
+systemctl() { echo "systemctl $*" >>"$CALLS"; }
+trap 'echo exit >>"$CALLS"' EXIT
+workload=$WORKLOAD
+workload_read=$READ
+` + block + `
+trap - EXIT
+echo after >>"$CALLS"
+`
+
+			cmd := exec.CommandContext(t.Context(), "bash", "-c", script)
+			cmd.Env = append(os.Environ(), "CALLS="+calls, "WORKLOAD="+tc.workload, "READ="+strconv.Itoa(tc.read))
+
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("the branch failed: %v\n%s", err, out)
+			}
+
+			raw, err := os.ReadFile(calls)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if got := strings.Split(strings.TrimSpace(string(raw)), "\n"); !slices.Equal(got, tc.want) {
+				t.Errorf("the branch did %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 

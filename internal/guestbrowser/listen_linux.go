@@ -5,6 +5,8 @@ package guestbrowser
 import (
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"net"
 	"os"
 	"strconv"
@@ -144,6 +146,38 @@ func newVsockConn(fd int, local, remote vsockAddr) *vsockConn {
 
 func (c *vsockConn) LocalAddr() net.Addr  { return c.local }
 func (c *vsockConn) RemoteAddr() net.Addr { return c.remote }
+
+// Read and Write answer an error as a socket's, a *net.OpError, never the *os.File's own
+// *fs.PathError. net/http tells the read it wakes on purpose, by a deadline in the past,
+// when a handler hijacks its connection, by a net.Error that times out, asserted on the
+// error itself: a *fs.PathError is no net.Error, so the server took the wake for a client
+// gone and cancelled the request, and the CDP proxy ended every WebSocket it had just
+// upgraded (a real guest, ubuntu-01, 2026-12-01, #1022). An end of the stream stays io.EOF.
+func (c *vsockConn) Read(p []byte) (int, error) {
+	n, err := c.File.Read(p)
+
+	return n, c.opError("read", err)
+}
+
+func (c *vsockConn) Write(p []byte) (int, error) {
+	n, err := c.File.Write(p)
+
+	return n, c.opError("write", err)
+}
+
+// opError is err as a socket's operation error, the file's path error unwrapped, or err
+// itself when it is nil or the stream's end.
+func (c *vsockConn) opError(op string, err error) error {
+	if err == nil || errors.Is(err, io.EOF) {
+		return err
+	}
+
+	if pathErr, ok := errors.AsType[*fs.PathError](err); ok {
+		err = pathErr.Err
+	}
+
+	return &net.OpError{Op: op, Net: c.local.Network(), Source: c.local, Addr: c.remote, Err: err}
+}
 
 // CloseWrite ends this side's writes and keeps its reads, which a relay passes on.
 func (c *vsockConn) CloseWrite() error {

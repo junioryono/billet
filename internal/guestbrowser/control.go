@@ -47,10 +47,13 @@ const (
 var states = []State{StateIdle, StateStarting, StateRunning, StateStopping, StateExited, StateUnsaved}
 
 // Started is a start's answer: the product Chrome reported, which the engine has
-// already held to the identity, and the launch a stop names.
+// already held to the identity, the launch a stop names, and the identity the engine
+// verified. A start that learned answers that identity over the wire, its guest fields
+// as the guest reported them (#1022); one that did not answers none.
 type Started struct {
-	Product string
-	Launch  string
+	Product  string
+	Launch   string
+	Identity Identity
 }
 
 // Report is what the engine is doing, and for which launch ("" when idle).
@@ -68,8 +71,9 @@ type Saved struct {
 // Browsers is the engine as the control server drives it.
 type Browsers interface {
 	// Start launches from id, restoring pack first when it is not nil, and answers once
-	// the identity is verified on a page.
-	Start(ctx context.Context, id Identity, pack io.Reader) (Started, error)
+	// the identity is verified on a page. With learn, id names no guest field and the
+	// engine reads each from its page (GuestFields) before it verifies the rest.
+	Start(ctx context.Context, id Identity, learn bool, pack io.Reader) (Started, error)
 	// Stop ends launch's browser and, if save, packs its profile. A save asked of a
 	// launch that already stopped with one answers that pack again, so a node that lost
 	// the answer asks again and hears it; a launch that is not the engine's is
@@ -108,16 +112,21 @@ type controlRequest struct {
 	Profile  int64           `json:"profile,omitempty"`
 	Save     bool            `json:"save,omitempty"`
 	Launch   string          `json:"launch,omitempty"`
+	// Learn asks a start to read the guest fields from its page (#1022). SAID, NEVER
+	// INFERRED from fields left empty: a start that pins an identity never becomes one
+	// that learns. An engine older than it refuses the request (strict decoding).
+	Learn bool `json:"learn,omitempty"`
 }
 
 type controlReply struct {
-	OK      bool   `json:"ok"`
-	Error   Code   `json:"error,omitempty"`
-	Field   string `json:"field,omitempty"`
-	State   State  `json:"state,omitempty"`
-	Product string `json:"product,omitempty"`
-	Profile int64  `json:"profile,omitempty"`
-	Launch  string `json:"launch,omitempty"`
+	OK       bool            `json:"ok"`
+	Error    Code            `json:"error,omitempty"`
+	Field    string          `json:"field,omitempty"`
+	State    State           `json:"state,omitempty"`
+	Product  string          `json:"product,omitempty"`
+	Profile  int64           `json:"profile,omitempty"`
+	Launch   string          `json:"launch,omitempty"`
+	Identity json.RawMessage `json:"identity,omitempty"`
 }
 
 var (
@@ -330,7 +339,7 @@ func extend(conn net.Conn, d time.Duration, log *slog.Logger) {
 }
 
 func answerStatus(req controlRequest, b Browsers) controlReply {
-	if len(req.Identity) != 0 || req.Profile != 0 || req.Save || req.Launch != "" {
+	if len(req.Identity) != 0 || req.Profile != 0 || req.Save || req.Launch != "" || req.Learn {
 		return refused(ErrRequestInvalid)
 	}
 
@@ -350,7 +359,12 @@ func answerStart(ctx context.Context, conn net.Conn, br *bufio.Reader, req contr
 
 	pack := &exactReader{r: br, n: max(req.Profile, 0)}
 
-	id, err := DecodeIdentity(req.Identity)
+	decode := DecodeIdentity
+	if req.Learn {
+		decode = DecodeChosenIdentity
+	}
+
+	id, err := decode(req.Identity)
 	if err != nil {
 		return refused(err), pack
 	}
@@ -366,14 +380,27 @@ func answerStart(ctx context.Context, conn net.Conn, br *bufio.Reader, req contr
 		source = pack
 	}
 
-	started, err := b.Start(ctx, id, source)
+	started, err := b.Start(ctx, id, req.Learn, source)
 	if err != nil {
 		log.Info("a start was refused", "code", string(firstCode(err)))
 
 		return refused(err), pack
 	}
 
-	return controlReply{OK: true, State: StateRunning, Product: started.Product, Launch: started.Launch}, pack
+	reply := controlReply{OK: true, State: StateRunning, Product: started.Product, Launch: started.Launch}
+
+	// THE IDENTITY ONLY TO A START THAT LEARNED: one that pinned it was answered by its
+	// verification, and its reply keeps the shape it always had.
+	if req.Learn {
+		learned, err := json.Marshal(started.Identity)
+		if err != nil {
+			return refused(ErrInternal), pack
+		}
+
+		reply.Identity = learned
+	}
+
+	return reply, pack
 }
 
 // lingerOver reads past what is left of a pack the start was refused before reading,
@@ -396,7 +423,7 @@ func lingerOver(conn net.Conn, rest *exactReader) {
 func answerStop(ctx context.Context, conn net.Conn, req controlRequest, b Browsers,
 	log *slog.Logger,
 ) (controlReply, *Saved) {
-	if len(req.Identity) != 0 || req.Profile != 0 || !launchShape.MatchString(req.Launch) {
+	if len(req.Identity) != 0 || req.Profile != 0 || req.Learn || !launchShape.MatchString(req.Launch) {
 		return refused(ErrRequestInvalid), nil
 	}
 
@@ -470,12 +497,12 @@ var (
 )
 
 // replyNames are a reply's members, by the one spelling each has.
-var replyNames = []string{"ok", "error", "field", "state", "product", "profile", "launch"}
+var replyNames = []string{"ok", "error", "field", "state", "product", "profile", "launch", "identity"}
 
 // The members a refusal may carry, and a success; ok is both's.
 var (
 	refusalNames = []string{"ok", "error", "field"}
-	successNames = []string{"ok", "state", "product", "profile", "launch"}
+	successNames = []string{"ok", "state", "product", "profile", "launch", "identity"}
 )
 
 // replyMembers answers the members line names, if it is one JSON object naming each of
@@ -513,6 +540,8 @@ func replyMembers(line []byte) (map[string]bool, bool) {
 			ok = string(value) == "true" || string(value) == "false"
 		case "profile":
 			ok = value[0] == '-' || (value[0] >= '0' && value[0] <= '9')
+		case "identity":
+			ok = value[0] == '{'
 		default:
 			ok = value[0] == '"'
 		}
@@ -635,6 +664,26 @@ func sendRequest(conn net.Conn, req controlRequest) error {
 // THE PACK'S SOURCE IS THE NODE'S OWN, and must not stall: a refusal or the deadline
 // closes the connection, which ends a write, but a read of the source is the source's.
 func Start(ctx context.Context, conn net.Conn, id Identity, pack io.Reader, size int64) (Started, error) {
+	return start(ctx, conn, id, false, pack, size)
+}
+
+// StartLearning is Start for a launch whose guest fields the engine reads from its page
+// (#1022): id's guest fields are cleared before it is sent, and the answer's Identity is
+// the identity the engine verified, its guest fields as the guest reported them (shown
+// as the guest's, and pinned by a context, #1023) and every other field exactly id's. An
+// engine that cannot learn is ErrEngineTooOld.
+func StartLearning(ctx context.Context, conn net.Conn, id Identity, pack io.Reader, size int64) (Started, error) {
+	started, err := start(ctx, conn, id.Chosen(), true, pack, size)
+	if errors.Is(err, ErrRequestInvalid) {
+		return Started{}, fmt.Errorf("%w: %w", ErrEngineTooOld, err)
+	}
+
+	return started, err
+}
+
+// start is Start and StartLearning.
+func start(ctx context.Context, conn net.Conn, id Identity, learn bool, pack io.Reader, size int64,
+) (Started, error) {
 	unbind, err := bound(ctx, conn, requestBound+transferBound+startBound)
 	if err != nil {
 		return Started{}, err
@@ -660,7 +709,7 @@ func Start(ctx context.Context, conn net.Conn, id Identity, pack io.Reader, size
 		return Started{}, err
 	}
 
-	if err := sendRequest(conn, controlRequest{Op: opStart, Identity: ident, Profile: size}); err != nil {
+	if err := sendRequest(conn, controlRequest{Op: opStart, Identity: ident, Profile: size, Learn: learn}); err != nil {
 		return Started{}, err
 	}
 
@@ -697,8 +746,13 @@ func Start(ctx context.Context, conn net.Conn, id Identity, pack io.Reader, size
 
 	br := bufio.NewReader(conn)
 
-	r, err := readReply(br, expect{refusals: refusals, members: []string{"ok", "state", "product", "launch"},
-		resetEnds: true})
+	// A START THAT LEARNED ANSWERS ITS IDENTITY, and one that did not answers none.
+	members := []string{"ok", "state", "product", "launch"}
+	if learn {
+		members = append(members, "identity")
+	}
+
+	r, err := readReply(br, expect{refusals: refusals, members: members, resetEnds: true})
 	if err != nil {
 		_ = conn.Close()
 		<-written
@@ -721,12 +775,25 @@ func Start(ctx context.Context, conn net.Conn, id Identity, pack io.Reader, size
 		return Started{}, err
 	}
 
-	if r.State != StateRunning || r.Product != id.withDefaults().product() || !launchShape.MatchString(r.Launch) ||
+	verified := id.withDefaults()
+
+	// WHAT IT LEARNED IS A WHOLE IDENTITY THE ENGINE COULD APPLY, every chosen field the
+	// one asked for: only the guest fields are the guest's to say.
+	if learn {
+		answered, err := DecodeIdentity(r.Identity)
+		if err != nil || !SameChoices(answered, id) {
+			return Started{}, fmt.Errorf("%w: the identity the guest learned is not one it was asked for", ErrUnknown)
+		}
+
+		verified = answered
+	}
+
+	if r.State != StateRunning || r.Product != verified.product() || !launchShape.MatchString(r.Launch) ||
 		r.Profile != 0 || !endsHere(br, false) {
 		return Started{}, ErrUnknown
 	}
 
-	return Started{Product: r.Product, Launch: r.Launch}, nil
+	return Started{Product: r.Product, Launch: r.Launch, Identity: verified}, nil
 }
 
 // Stop asks the engine on conn to stop launch's browser, and when save to write its
@@ -766,7 +833,8 @@ func Stop(ctx context.Context, conn net.Conn, launch string, save bool, w io.Wri
 		return 0, err
 	}
 
-	if r.State != StateIdle || r.Product != "" || r.Launch != "" || (!save && r.Profile != 0) || (save && r.Profile == 0) {
+	if r.State != StateIdle || r.Product != "" || r.Launch != "" || len(r.Identity) != 0 || (!save && r.Profile != 0) ||
+		(save && r.Profile == 0) {
 		return 0, ErrUnknown
 	}
 
@@ -879,7 +947,8 @@ func Status(ctx context.Context, conn net.Conn) (Report, error) {
 		return Report{}, err
 	}
 
-	if r.Product != "" || r.Profile != 0 || launchless(r.State) != (r.Launch == "") || !endsHere(br, false) {
+	if r.Product != "" || r.Profile != 0 || len(r.Identity) != 0 || launchless(r.State) != (r.Launch == "") ||
+		!endsHere(br, false) {
 		return Report{}, ErrUnknown
 	}
 

@@ -98,6 +98,10 @@ func (p *Plane) WorkspaceCommand(
 			"one names none", kind)
 	}
 
+	if err := checkBrowserStart(kind, body); err != nil {
+		return nodeapi.CommandResult{}, "", err
+	}
+
 	id, err := commandID()
 	if err != nil {
 		return nodeapi.CommandResult{}, "", err
@@ -158,6 +162,12 @@ func (p *Plane) WorkspaceCommand(
 		pend.minWire = max(pend.minWire, nodeapi.VersionWorkspaceSuspends)
 	}
 
+	// A BROWSER SESSION ONLY TO A PROCESS THAT KNOWS ONE (VersionBrowserSessions, #1022):
+	// an older one would ignore its Browser and start nothing it could answer for.
+	if kind == nodeapi.CommandBrowserLaunch {
+		pend.minWire = max(pend.minWire, nodeapi.VersionBrowserSessions)
+	}
+
 	if fence.MinWire > pend.minWire {
 		pend.minWire = fence.MinWire
 	}
@@ -193,6 +203,40 @@ func (p *Plane) WorkspaceCommand(
 	incarnation, _ := p.tookCommand(pend)
 
 	return res, incarnation, nil
+}
+
+// checkBrowserStart refuses, before anything is queued, a browser session's launch that
+// names no session or no identity, or whose egress is not said open with no network, and
+// a browser start on any other command (#1022).
+func checkBrowserStart(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) error {
+	if kind != nodeapi.CommandBrowserLaunch {
+		if body.Browser != nil {
+			return fmt.Errorf("nodeplane: a %s carries a browser session's start, which only a %s does", kind,
+				nodeapi.CommandBrowserLaunch)
+		}
+
+		return nil
+	}
+
+	switch b := body.Browser; {
+	case b == nil:
+		return fmt.Errorf("nodeplane: a %s names the browser session it starts, and this one names none", kind)
+	case workspace.CheckID(b.Session) != nil || workspace.CheckID(body.Compute) != nil:
+		return fmt.Errorf("nodeplane: a %s names its session and its compute by their ids", kind)
+	case b.Identity == "":
+		return fmt.Errorf("nodeplane: a %s names the identity its browser starts with, and this one names none", kind)
+	case !b.Open || body.Network != nil:
+		// OPEN IS SAID, NEVER INFERRED, and a list is not offered: a list is compiled with
+		// GitHub's runner endpoints added, which a session's own list must not carry
+		// unseen. Its namespace refuses every internal range either way.
+		return fmt.Errorf("nodeplane: a %s says its egress is open and names no network, and this one does not",
+			kind)
+	case body.Volume != "" || body.Workspace != "":
+		return fmt.Errorf("nodeplane: a %s names a workspace or its checkout, which a browser session has none of",
+			kind)
+	}
+
+	return nil
 }
 
 // refusedDeliveries says why a command's deliveries are refused, or "" when they are
@@ -290,6 +334,12 @@ func negotiatedWorkspaces(capability *nodeapi.WorkspaceCapability, negotiated in
 	// node is taken to suspend nothing.
 	if negotiated < nodeapi.VersionWorkspaceSuspends {
 		out.Suspends = false
+	}
+
+	// BROWSER SESSIONS ONLY AT THE WIRE THAT CARRIES THEM (VersionBrowserSessions): below
+	// it, a node is taken to run none.
+	if negotiated < nodeapi.VersionBrowserSessions {
+		out.Browsers = false
 	}
 
 	return out
