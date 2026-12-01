@@ -1017,6 +1017,9 @@ type tokenRun struct {
 	tokenBefore bool
 }
 
+// othersMounts are mounts the token's steps did not make, in the stand-ins' table.
+const othersMounts = "/srv/other\tother-source\n/srv/prefixed\tbillet-guest-api-token-x1y2z3extra\n/srv/sourceless\t\n"
+
 // tokenSteps runs the workflow's token step, and then its removal, as GitHub's
 // runner runs a step (bash -eo pipefail), against stand-ins for sudo, mktemp,
 // mount, umount, mountpoint, findmnt and stat that keep a mount table of target
@@ -1066,31 +1069,40 @@ shift
 [ "$BILLET_TEST_UMOUNT" = ok ] || { echo "umount: $1: target is busy" >&2; exit 32; }
 d=$1 awk -F '\t' '{ line[NR] = $0; if ($1 == ENVIRON["d"]) last = NR } END { for (i = 1; i <= NR; i++) if (i != last) print line[i]; exit last ? 0 : 1 }' ` +
 			r.mounts + " >" + r.mounts + ".new || { rm -f " + r.mounts + ".new; exit 32; }\nmv " + r.mounts + ".new " + r.mounts + "\n" +
-			"grep -qF \"$(printf '\\t')" + r.src + "\" " + r.mounts + " || find " + r.dir + " -mindepth 1 -delete\n",
+			// GONE WITH THE LAST MOUNT OF ITS OWN SOURCE, judged by the source whole: a
+			// name the job's opens is another tmpfs.
+			"s=" + r.src + " awk -F '\\t' '$2 == ENVIRON[\"s\"] || index($2, ENVIRON[\"s\"] \"[\") == 1 { f = 1 } END { exit f ? 0 : 1 }' " +
+			r.mounts + " || find " + r.dir + " -mindepth 1 -delete\n",
 		"mountpoint": "#!/bin/sh\n" + log + `[ "$BILLET_TEST_MOUNTPOINT" != error ] || exit 1
 [ "$#" -eq 2 ] && [ "$1" = -q ] || { echo "mountpoint $*" >&2; exit 1; }
 d=$2 awk -F '\t' '$1 == ENVIRON["d"] { f = 1 } END { exit f ? 0 : 32 }' ` + r.mounts + "\n",
-		// THE WHOLE TABLE, as findmnt -J -l writes it, as the removal reads it; or a
-		// failure: fail fails every read, second the read after the sweep alone.
+		// THE WHOLE TABLE, as findmnt -J -l writes it, a mount with no source as null,
+		// as the removal reads it; or a failure: fail fails every read, second the read
+		// after the sweep alone, and empty answers that read with nothing, and success.
 		"findmnt": "#!/bin/sh\n" + log + `[ "$BILLET_TEST_FINDMNT" != fail ] || exit 1
 echo read >>` + r.mounts + `.reads
 [ "$BILLET_TEST_FINDMNT" != second ] || [ "$(wc -l <` + r.mounts + `.reads)" -lt 2 ] || exit 1
+[ "$BILLET_TEST_FINDMNT" != empty ] || [ "$(wc -l <` + r.mounts + `.reads)" -lt 2 ] || exit 0
 [ "$#" -eq 4 ] && [ "$1" = -J ] && [ "$2" = -l ] && [ "$3" = -o ] && [ "$4" = TARGET,SOURCE ] ||
 	{ echo "findmnt $*" >&2; exit 1; }
-jq -Rn '{filesystems: [inputs | split("\t") | {target: .[0], source: .[1]}]}' <` + r.mounts + "\n",
+jq -Rn '{filesystems: [inputs | split("\t") | {target: .[0], source: (if .[1] == "" then null else .[1] end)}]}' <` + r.mounts + "\n",
 		"stat": "#!/bin/sh\n" + log + "[ \"$#\" -eq 4 ] && [ \"$1 $2 $3\" = \"-f -c %T\" ] && [ \"$4\" = \"" + r.dir + "\" ] || { echo \"stat $*\" >&2; exit 1; }\n" +
 			"[ \"$BILLET_TEST_FS\" != fail ] || exit 1\necho \"$BILLET_TEST_FS\"\n",
 	} {
 		writeExecutable(t, filepath.Join(fakes, name), body)
 	}
-	if err := os.WriteFile(r.mounts, nil, 0o600); err != nil {
+	// NOT THE JOB'S: another source, one whose name the job's opens, and one with
+	// no source at all; the removal leaves each as it was.
+	if err := os.WriteFile(r.mounts, []byte(othersMounts), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	env := append(os.Environ(), "PATH="+fakes+":"+os.Getenv("PATH"), "GITHUB_OUTPUT="+r.env,
 		"BILLET_TEST_MKTEMP="+o.mktemp, "BILLET_TEST_MOUNT="+o.mount, "BILLET_TEST_FS="+o.fs, "BILLET_TEST_UMOUNT="+o.umount,
 		"BILLET_TEST_MOUNTPOINT="+o.mountpoint, "BILLET_TEST_FINDMNT="+o.findmnt)
+	// TRACED FROM THE START, as a runner with ACTIONS_STEP_DEBUG or a shell option
+	// could run a step: each step must turn it off before it reads anything secret.
 	run := func(script string, extra ...string) (string, error) {
-		cmd := exec.CommandContext(t.Context(), "bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script)
+		cmd := exec.CommandContext(t.Context(), "bash", "--noprofile", "--norc", "-x", "-eo", "pipefail", "-c", script)
 		cmd.Env = append(append([]string{}, env...), extra...)
 		out, err := cmd.CombinedOutput()
 
@@ -1159,8 +1171,14 @@ func TestTheGuestBuildsTokenStepsLeaveNothingBehind(t *testing.T) {
 		if r.removeErr != nil {
 			t.Errorf("%s: the removal failed: %v\n%s", name, r.removeErr, r.remove)
 		}
-		if table, err := os.ReadFile(r.mounts); err != nil || len(table) != 0 {
-			t.Errorf("%s: mounts are left (%v):\n%s", name, err, table)
+		if table, err := os.ReadFile(r.mounts); err != nil || string(table) != othersMounts {
+			t.Errorf("%s: the mounts left are not exactly those the steps did not make (%v):\n%s", name, err, table)
+		}
+		if argv, err := os.ReadFile(r.argv); err == nil && strings.Contains(string(argv), "umount -- /srv/") {
+			t.Errorf("%s: a mount the steps did not make was unmounted:\n%s", name, argv)
+		}
+		if strings.Contains(r.hand, aToken[:20]) || strings.Contains(r.remove, aToken[:20]) {
+			t.Errorf("%s: a step's trace holds the token", name)
 		}
 		if _, err := os.Stat(r.dir); !os.IsNotExist(err) {
 			t.Errorf("%s: the token's directory is still there after the removal (%v)", name, err)
@@ -1213,6 +1231,7 @@ func TestTheGuestBuildsTokenStepsLeaveNothingBehind(t *testing.T) {
 	for knob, clause := range map[string]string{
 		"fail":   "could not read the mount table, so",
 		"second": "could not read the mount table again",
+		"empty":  "could not read the mount table's mounts of",
 	} {
 		unread := stray
 		unread.findmnt = knob

@@ -41,6 +41,8 @@ type sourceServer struct {
 	// once answers a path's next request with a status and a body of its own, each
 	// framed exactly.
 	once map[string]onceAnswer
+	// late answers a path's next request after a wait.
+	late map[string]time.Duration
 }
 
 type onceAnswer struct {
@@ -53,7 +55,7 @@ type onceAnswer struct {
 func newSourceServer(t *testing.T) *sourceServer {
 	t.Helper()
 
-	s := &sourceServer{files: map[string]string{}, held: map[string]int{}, silent: map[string]int{}, cut: map[string][2]int{}, broken: map[string]int{}, once: map[string]onceAnswer{}}
+	s := &sourceServer{files: map[string]string{}, held: map[string]int{}, silent: map[string]int{}, cut: map[string][2]int{}, broken: map[string]int{}, once: map[string]onceAnswer{}, late: map[string]time.Duration{}}
 	// RELEASED BEFORE THE SERVER CLOSES, which waits for every handler.
 	release := make(chan struct{})
 	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -67,6 +69,8 @@ func newSourceServer(t *testing.T) *sourceServer {
 		}
 		first, answered := s.once[r.URL.Path]
 		delete(s.once, r.URL.Path)
+		wait := s.late[r.URL.Path]
+		delete(s.late, r.URL.Path)
 		broken := s.broken[r.URL.Path] > 0
 		if broken {
 			s.broken[r.URL.Path]--
@@ -81,6 +85,13 @@ func newSourceServer(t *testing.T) *sourceServer {
 			}
 		}
 		s.mu.Unlock()
+		if wait > 0 {
+			select {
+			case <-time.After(wait):
+			case <-r.Context().Done():
+				return
+			}
+		}
 		if quiet {
 			select {
 			case <-r.Context().Done():
@@ -201,6 +212,13 @@ func (s *sourceServer) timesAsked(path string) int {
 	}
 
 	return n
+}
+
+// delay makes PATH's next answer come after WAIT.
+func (s *sourceServer) delay(path string, wait time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.late[path] = wait
 }
 
 // quiet makes PATH answer nothing to its next N requests.
@@ -1175,6 +1193,82 @@ func TestAShortTarballIsAskedForAgain(t *testing.T) {
 	}
 }
 
+// heldOutput is a pipe already full, its read end open and never drained.
+func heldOutput(t *testing.T) *os.File {
+	t.Helper()
+
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { r.Close(); w.Close() })
+	if err := w.SetWriteDeadline(time.Now().Add(200 * time.Millisecond)); err != nil {
+		t.Skipf("this platform's pipes take no deadline: %v", err)
+	}
+	for {
+		if _, err := w.Write(make([]byte, 4096)); err != nil {
+			break
+		}
+	}
+
+	return w
+}
+
+// runFetchTo runs the fetcher against the fixture into OUT with its output on W,
+// bounded by a minute, and returns how it ended.
+func (fx *sourceFixture) runFetchTo(t *testing.T, out string, w *os.File, env ...string) error {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "python3", "fetch-image-sources.py", fx.manifest, "6.1.155", fx.config, out)
+	cmd.Env = append(append(os.Environ(), "BILLET_SOURCES_LAUNCHPAD="+fx.srv.URL, "BILLET_SOURCES_PGDG="+fx.srv.URL,
+		"BILLET_SOURCES_ADOPTIUM="+fx.srv.URL, "BILLET_SOURCES_KERNEL="+fx.srv.URL, "BILLET_SOURCES_PIN="+fx.pin,
+		"BILLET_SOURCES_REVIEWED="+fx.reviewed), env...)
+	cmd.Stdout, cmd.Stderr = w, w
+	err := cmd.Run()
+	if ctx.Err() != nil {
+		t.Fatalf("the fetch was still running a minute in")
+	}
+
+	return err
+}
+
+// PROGRESS SAID INTO AN OUTPUT NOBODY DRAINS HOLDS ONLY ITSELF: a progress line falls
+// due while a transfer is still under way, the transfer then finishes, and the run
+// collects it, writes its index and ends as a success; and a run whose output was
+// closed is done all the same.
+func TestProgressNobodyReadsHoldsNothing(t *testing.T) {
+	t.Parallel()
+
+	fx := newSourceFixture(t)
+	fx.srv.delay("/ubuntu/+archive/primary/+sourcefiles/hello/2.10-3/hello_2.10.orig.tar.gz", 1500*time.Millisecond)
+	out := filepath.Join(t.TempDir(), "sources")
+	if err := fx.runFetchTo(t, out, heldOutput(t), "BILLET_SOURCES_PROGRESS=0.3", "BILLET_SOURCES_DEADLINE=20",
+		"BILLET_SOURCES_GRACE=1"); err != nil {
+		t.Errorf("a run whose progress nobody read ended %v, want success", err)
+	}
+	if _, err := os.Stat(filepath.Join(out, "index.tsv")); err != nil {
+		t.Errorf("no index was written: %v", err)
+	}
+
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	out = filepath.Join(t.TempDir(), "sources")
+	if err := fx.runFetchTo(t, out, w, "BILLET_SOURCES_PROGRESS=3600"); err != nil {
+		t.Errorf("a run whose output was closed ended %v, want success", err)
+	}
+	if _, err := os.Stat(filepath.Join(out, "index.tsv")); err != nil {
+		t.Errorf("no index was written with the output closed: %v", err)
+	}
+}
+
 // A FETCH THAT IS DONE IS DONE, WHOEVER READS WHAT IT SAYS: every source fetched
 // and the index written, a final line into an output already full that nobody
 // drains ends the run as a success a grace later, rather than holding it.
@@ -1421,6 +1515,35 @@ func TestADescriptionThatIsNotWholeIsAskedForAgain(t *testing.T) {
 			},
 			served: func(_, signed string) string { return signed },
 			asked:  2,
+		},
+		"a checksum header that ran into its first row": {
+			first: func(unsigned, _ string) (int, string) {
+				return http.StatusOK, strings.Replace(unsigned, "Checksums-Sha256:\n ", "Checksums-Sha256: ", 1)
+			},
+			served: func(unsigned, _ string) string { return unsigned },
+			asked:  2,
+		},
+		"a description with a dashed line inside its checksums": {
+			first: func(unsigned, _ string) (int, string) {
+				rows := strings.Index(unsigned, "Checksums-Sha256:\n") + len("Checksums-Sha256:\n")
+				second := rows + strings.Index(unsigned[rows:], "\n") + 1
+				return http.StatusOK, unsigned[:second] + "-----\n" + unsigned[second:]
+			},
+			served: func(unsigned, _ string) string { return unsigned },
+			asked:  2,
+		},
+		"a description whose file name is not UTF-8": {
+			first: func(unsigned, _ string) (int, string) {
+				return http.StatusOK, strings.Replace(unsigned, "hello_2.10.orig.tar.gz", "hello_2.10.orig\xff.tar.gz", 1)
+			},
+			served: func(unsigned, _ string) string { return unsigned },
+			asked:  2,
+		},
+		"a description with a field Debian allows the name of": {
+			served: func(unsigned, _ string) string {
+				return strings.Replace(unsigned, "Files:\n", "X-Built_For.Billet: yes\nFiles:\n", 1)
+			},
+			asked: 1,
 		},
 		"an empty answer": {
 			first:  func(_, _ string) (int, string) { return http.StatusOK, "" },

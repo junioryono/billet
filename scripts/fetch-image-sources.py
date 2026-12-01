@@ -50,6 +50,7 @@ import concurrent.futures
 import hashlib
 import http.client
 import os
+import queue
 import re
 import shutil
 import signal
@@ -124,6 +125,33 @@ class InFlight:
 
 
 IN_FLIGHT = InFlight()
+
+# PROGRESS IS SAID BY A THREAD OF ITS OWN, so an output nobody drains holds only it,
+# never the watch that collects results and keeps the deadline. A daemon, so it
+# holds no exit either.
+PROGRESS_LINES = queue.Queue()
+
+
+def say(line):
+    """Write LINE to the output's own descriptor, whole. Never through sys.stdout: a
+    write blocked there holds the stream's lock in C, where no signal handler can
+    run, so a second writer would wait out every timer; a write to the descriptor is
+    one the timer's signal interrupts."""
+    data = (line + "\n").encode()
+    while data:
+        data = data[os.write(1, data):]
+
+
+def say_progress():
+    while True:
+        line = PROGRESS_LINES.get()
+        try:
+            say(line)
+        except OSError:
+            pass
+
+
+threading.Thread(target=say_progress, daemon=True).start()
 # THE SOURCE EACH WORKER THREAD IS FETCHING, for the transfers it starts.
 LABEL = threading.local()
 
@@ -257,8 +285,10 @@ def file_sha256(path):
 
 
 SHA256_ROW = re.compile(r"^[ \t]+([0-9a-f]{64})[ \t]+([0-9]+)[ \t]+(\S+)[ \t]*$")
-# WHAT MAY END A FIELD: the next field's name, a blank line, or a signature's armor.
-FIELD_END = re.compile(r"^([A-Za-z0-9][A-Za-z0-9-]*:|\s*$|-----)")
+# WHAT MAY END A FIELD: the next field's name, as Debian Policy 5.1 spells one
+# (printable ASCII but space and colon, not opening with # or -), a blank line, or
+# the opening of the signature itself, whole.
+FIELD_END = re.compile(r"^((?![#-])[!-9;-~]+:|\s*$|-----BEGIN PGP SIGNATURE-----\s*$)")
 
 
 def dsc_files(text):
@@ -268,12 +298,16 @@ def dsc_files(text):
     one this can trust to say what its source is."""
     files, inside = [], False
     for line in text.splitlines():
-        if line.startswith("Checksums-Sha256:"):
+        # THE FIELD'S NAME AND NOTHING AFTER IT: a header that ran into its first row
+        # would hide that row.
+        if line.rstrip() == "Checksums-Sha256:":
             inside = True
             continue
         if inside and line[:1] in (" ", "\t"):
             row = SHA256_ROW.match(line)
-            if not row:
+            # A NAME THAT CAN BE SAVED, judged here where the .dsc is still asked for
+            # again, rather than once the file is to be saved.
+            if not row or not SAFE.match(row.group(3)):
                 raise Failure(f"the .dsc has a Checksums-Sha256 row this cannot read: {line.strip()[:80]!r}")
             files.append((row.group(1), int(row.group(2)), row.group(3)))
             continue
@@ -451,14 +485,11 @@ def main(argv):
             finally:
                 os._exit(1)
         if now >= report:
-            # PROGRESS IS SAID IF IT CAN BE: an output that fails ends no watch.
-            try:
-                print(f"fetch-image-sources: {len(jobs) - len(pending)} of {len(jobs)} sources done after "
-                      f"{(now - began) / 60:.0f} minutes; fetching:", flush=True)
-                for line in IN_FLIGHT.describe():
-                    print(f"fetch-image-sources:   {line}", flush=True)
-            except OSError:
-                pass
+            # HANDED TO THE PROGRESS THREAD, which alone waits on the output.
+            PROGRESS_LINES.put(f"fetch-image-sources: {len(jobs) - len(pending)} of {len(jobs)} sources done after "
+                               f"{(now - began) / 60:.0f} minutes; fetching:")
+            for line in IN_FLIGHT.describe():
+                PROGRESS_LINES.put(f"fetch-image-sources:   {line}")
             report = now + PROGRESS
         done, pending = concurrent.futures.wait(pending, timeout=max(0.0, min(deadline, report) - now),
                                                 return_when=concurrent.futures.FIRST_COMPLETED)
@@ -498,8 +529,12 @@ def main(argv):
     # drains ends it as a success rather than holding it.
     signal.signal(signal.SIGALRM, lambda *_: os._exit(0))
     signal.setitimer(signal.ITIMER_REAL, GRACE or 60)
-    print(f"fetch-image-sources: {len(jobs)} sources, {files} files, {total} bytes; {len(reviewed)} reviewed as needing none",
-          flush=True)
+    try:
+        say(f"fetch-image-sources: {len(jobs)} sources, {files} files, {total} bytes; {len(reviewed)} reviewed as needing none")
+    except OSError:
+        # A CLOSED OUTPUT, AS A HELD ONE, ends a run that is done as a success, and
+        # before the interpreter's exit would try the same write again.
+        os._exit(0)
     return 0
 
 

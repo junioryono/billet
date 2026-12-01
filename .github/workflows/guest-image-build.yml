@@ -306,14 +306,19 @@ jobs:
         if: always()
         run: |
           set -euo pipefail
+          set +x
 
           dir=${TOKEN_DIR:-}
           [ -n "$dir" ] || exit 0
           src=billet-guest-api-token-${dir##*.}
-          # theirs prints the targets of SRC's mounts in TABLE, each ended by a NUL.
+          # theirs prints the targets of SRC's mounts in TABLE, each ended by a NUL, and
+          # fails on a TABLE that is not one: no document, or one listing no mount, is
+          # no evidence that nothing is left. A mount with no source is no one's.
           theirs() {
-            jq -j --arg s "$src" '.filesystems[] | select(.source == $s or (.source | startswith($s + "[")))
-              | .target + "\u0000"' <<<"$1"
+            jq -nj --arg s "$src" 'input
+              | if (.filesystems | type) != "array" or (.filesystems | length) == 0 then error("no mount table")
+                else .filesystems[] | (.source // "") as $x | select($x == $s or ($x | startswith($s + "[")))
+                  | .target + "\u0000" end' <<<"$1"
           }
           if ! table=$(findmnt -J -l -o TARGET,SOURCE); then
             echo "could not read the mount table, so whether GitHub's API token is still mounted is not known" >&2
