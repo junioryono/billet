@@ -77,8 +77,12 @@ func TestAWorkspacesPreviewURLsAreOriginsOfItsPorts(t *testing.T) {
 		"too long":       {[]PreviewURL{{3000, "https://" + strings.Repeat("a", maxPreviewURL) + ".example"}}, false},
 		"empty":          {[]PreviewURL{{3000, ""}}, false},
 		// URL.PARSE TAKES THESE: a host of another script, and a no-break space in it.
-		"a non-ASCII host": {[]PreviewURL{{3000, "https://bü.example"}}, false},
-		"a no-break space": {[]PreviewURL{{3000, "https://a .example"}}, false},
+		"a non-ASCII host":  {[]PreviewURL{{3000, "https://bü.example"}}, false},
+		"no host name":      {[]PreviewURL{{3000, "https://:443"}}, false},
+		"a port past range": {[]PreviewURL{{3000, "https://a.example:70000"}}, false},
+		"the last port":     {[]PreviewURL{{3000, "https://a.example:65535"}}, true},
+		"an underscore":     {[]PreviewURL{{3000, "https://a_b.example"}}, false},
+		"a no-break space":  {[]PreviewURL{{3000, "https://a .example"}}, false},
 	} {
 		w.PreviewURLs = tc.urls
 		if err := w.CheckPreviewURLs(); (err == nil) != tc.ok {

@@ -3,6 +3,7 @@ package edge
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/url"
 	"strings"
@@ -134,39 +135,115 @@ func TestASignInsStartIsRefusedWhatItCannotBroker(t *testing.T) {
 	for name, tc := range map[string]struct {
 		to, callback string
 		edit         func(*http.Request)
+		status       int
 	}{
-		"a fetch, not a navigation": {to: providerURL(nil), callback: "/cb", edit: func(req *http.Request) {
-			req.Header.Set("Sec-Fetch-Mode", "cors")
-		}},
-		"a POST":     {to: providerURL(nil), callback: "/cb", edit: func(req *http.Request) { req.Method = http.MethodPost }},
-		"plain http": {to: strings.Replace(providerURL(nil), "https://", "http://", 1), callback: "/cb"},
-		"a user":     {to: strings.Replace(providerURL(nil), "https://", "https://me@", 1), callback: "/cb"},
-		"a fragment": {to: providerURL(nil) + "#x", callback: "/cb"},
+		"a fetch, not a navigation": {to: providerURL(nil), callback: "/cb", status: http.StatusForbidden,
+			edit: func(req *http.Request) { req.Header.Set("Sec-Fetch-Mode", "cors") }},
+		"a POST": {to: providerURL(nil), callback: "/cb", status: http.StatusForbidden,
+			edit: func(req *http.Request) { req.Method = http.MethodPost }},
+		"another site's navigation": {to: providerURL(nil), callback: "/cb", status: http.StatusForbidden,
+			edit: func(req *http.Request) { req.Header.Set("Sec-Fetch-Site", "cross-site") }},
+		"a same-site navigation": {to: providerURL(nil), callback: "/cb", status: http.StatusForbidden,
+			edit: func(req *http.Request) { req.Header.Set("Sec-Fetch-Site", "same-site") }},
+		"plain http": {to: strings.Replace(providerURL(nil), "https://", "http://", 1), callback: "/cb",
+			status: http.StatusBadRequest},
+		"a user": {to: strings.Replace(providerURL(nil), "https://", "https://me@", 1), callback: "/cb",
+			status: http.StatusBadRequest},
+		"a fragment": {to: providerURL(nil) + "#x", callback: "/cb", status: http.StatusBadRequest},
 		"the control plane": {to: strings.Replace(providerURL(nil), "https://provider.example", origin, 1),
-			callback: "/cb"},
+			callback: "/cb", status: http.StatusBadRequest},
 		"the control plane on its default port": {to: strings.Replace(providerURL(nil), "https://provider.example",
-			origin+":443", 1), callback: "/cb"},
-		"a preview": {to: strings.Replace(providerURL(nil), "provider.example",
-			previewHostOf(3000, "other"), 1), callback: "/cb"},
+			origin+":443", 1), callback: "/cb", status: http.StatusBadRequest},
+		"a preview": {to: strings.Replace(providerURL(nil), "provider.example", previewHostOf(3000, "other"), 1),
+			callback: "/cb", status: http.StatusBadRequest},
+		// A BROWSER MAPS THESE TO ASCII before it resolves them: the small roman numeral and
+		// the fullwidth letter to "c".
+		"a host of another script": {to: strings.Replace(providerURL(nil), "provider.example",
+			"\u217dp.example", 1), callback: "/cb", status: http.StatusBadRequest},
+		"a fullwidth host": {to: strings.Replace(providerURL(nil), "provider.example", "\uff43p.example", 1),
+			callback: "/cb", status: http.StatusBadRequest},
 		"another redirect": {to: providerURL(func(q url.Values) {
 			q.Set("redirect_uri", "https://provider.example/cb")
-		}), callback: "/cb"},
+		}), callback: "/cb", status: http.StatusBadRequest},
 		"two redirects": {to: providerURL(func(q url.Values) {
 			q.Add("redirect_uri", "https://provider.example/cb")
-		}), callback: "/cb"},
-		"no redirect":             {to: providerURL(func(q url.Values) { q.Del("redirect_uri") }), callback: "/cb"},
-		"two states":              {to: providerURL(func(q url.Values) { q.Add("state", "again") }), callback: "/cb"},
-		"a form post":             {to: providerURL(func(q url.Values) { q.Set("response_mode", "form_post") }), callback: "/cb"},
-		"a fragment's":            {to: providerURL(func(q url.Values) { q.Set("response_mode", "fragment") }), callback: "/cb"},
-		"another host's callback": {to: providerURL(nil), callback: "//elsewhere.example/cb"},
-		"a callback with a query": {to: providerURL(nil), callback: "/cb?x=1"},
-		"the edge's own path":     {to: providerURL(nil), callback: previewSessionPath},
-		"a relative callback":     {to: providerURL(nil), callback: "cb"},
+		}), callback: "/cb", status: http.StatusBadRequest},
+		"no redirect": {to: providerURL(func(q url.Values) { q.Del("redirect_uri") }), callback: "/cb",
+			status: http.StatusBadRequest},
+		"two states": {to: providerURL(func(q url.Values) { q.Add("state", "again") }), callback: "/cb",
+			status: http.StatusBadRequest},
+		"a form post": {to: providerURL(func(q url.Values) { q.Set("response_mode", "form_post") }), callback: "/cb",
+			status: http.StatusBadRequest},
+		"a fragment's": {to: providerURL(func(q url.Values) { q.Set("response_mode", "fragment") }), callback: "/cb",
+			status: http.StatusBadRequest},
+		"another host's callback": {to: providerURL(nil), callback: "//elsewhere.example/cb",
+			status: http.StatusBadRequest},
+		"a callback with a query": {to: providerURL(nil), callback: "/cb?x=1", status: http.StatusBadRequest},
+		"the edge's own path":     {to: providerURL(nil), callback: previewSessionPath, status: http.StatusBadRequest},
+		"the edge's own path, encoded": {to: providerURL(nil), callback: "/%5F_billet/preview/session",
+			status: http.StatusBadRequest},
+		"a relative callback": {to: providerURL(nil), callback: "cb", status: http.StatusBadRequest},
+		"a callback a browser resolves to the edge's": {to: providerURL(nil),
+			callback: "/app/../__billet/preview/session", status: http.StatusBadRequest},
+		"a dot segment": {to: providerURL(nil), callback: "/./cb", status: http.StatusBadRequest},
+		"the control plane on a padded port": {to: strings.Replace(providerURL(nil), "https://provider.example",
+			origin+":0443", 1), callback: "/cb", status: http.StatusBadRequest},
+		"an empty response mode": {to: providerURL(func(q url.Values) { q.Set("response_mode", "") }), callback: "/cb",
+			status: http.StatusBadRequest},
 	} {
 		rec := pr.startSignIn(preview, tc.to, tc.callback, tc.edit)
-		if rec.Code == http.StatusSeeOther {
-			t.Errorf("%s: the start was sent on to %q", name, rec.Header().Get("Location"))
+		if rec.Code != tc.status || rec.Header().Get("Location") != "" {
+			t.Errorf("%s: the start answered %d to %q, want %d and no redirect", name, rec.Code,
+				rec.Header().Get("Location"), tc.status)
 		}
+	}
+
+	// A SAME-ORIGIN NAVIGATION, AS THE APPLICATION'S OWN PAGE SENDS IT, STARTS ONE.
+	rec := pr.startSignIn(preview, providerURL(nil), "/cb", func(req *http.Request) {
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+	})
+	if rec.Code != http.StatusSeeOther {
+		t.Errorf("a sign-in started from the preview itself answered %d", rec.Code)
+	}
+}
+
+// A SESSION HOLDS AT MOST previewPerParent SIGN-INS AT ONCE, and a start refused after its
+// place was taken gives the place back.
+func TestASessionsSignInsAreBounded(t *testing.T) {
+	t.Parallel()
+
+	pr := newPreviewRig(t)
+	preview := pr.openPreview(pr.signIn())
+
+	for i := range previewPerParent - 1 {
+		if rec := pr.startSignIn(preview, providerURL(nil), "/cb", nil); rec.Code != http.StatusSeeOther {
+			t.Fatalf("sign-in %d answered %d", i+1, rec.Code)
+		}
+	}
+
+	// REFUSED AFTER ITS PLACE WAS TAKEN: the preview's binding ended, and the workspace could
+	// not be read again.
+	pr.source.mu.Lock()
+	pr.source.errs[aWorkspace] = errors.New("the ledger could not be read")
+	pr.source.mu.Unlock()
+	pr.source.moved()
+
+	for range 3 {
+		if rec := pr.startSignIn(preview, providerURL(nil), "/cb", nil); rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("a start whose workspace could not be read answered %d, want 503", rec.Code)
+		}
+	}
+
+	pr.source.mu.Lock()
+	delete(pr.source.errs, aWorkspace)
+	pr.source.mu.Unlock()
+
+	if rec := pr.startSignIn(preview, providerURL(nil), "/cb", nil); rec.Code != http.StatusSeeOther {
+		t.Fatalf("the session's last sign-in answered %d; a refused start kept its place", rec.Code)
+	}
+
+	if rec := pr.startSignIn(preview, providerURL(nil), "/cb", nil); rec.Code != http.StatusServiceUnavailable {
+		t.Errorf("a sign-in past the session's bound answered %d, want 503", rec.Code)
 	}
 }
 
@@ -216,10 +293,11 @@ func TestASignInsAnswerReachesOnlyTheSessionThatStartedIt(t *testing.T) {
 				send = func(*http.Request) {}
 			}
 
-			answer := BrokerCallbackPath + "?" + url.Values{"code": {"c"}, "state": {ticket}}.Encode()
+			answer := BrokerCallbackPath + "?" + url.Values{"code": {"the-providers-secret-code"},
+				"state": {ticket}}.Encode()
 
 			if rec := pr.do(http.MethodGet, answer, send); rec.Code != tc.status ||
-				rec.Header().Get("Location") != "" || strings.Contains(rec.Body.String(), "c&") {
+				rec.Header().Get("Location") != "" || strings.Contains(rec.Body.String(), "the-providers-secret-code") {
 				t.Fatalf("the callback answered %d to %q, want %d and nothing forwarded", rec.Code,
 					rec.Header().Get("Location"), tc.status)
 			}
@@ -232,16 +310,17 @@ func TestASignInsAnswerReachesOnlyTheSessionThatStartedIt(t *testing.T) {
 	}
 }
 
-// NO CODE OF THE EDGE'S OWN IS SENT TO ITSELF OR A PREVIEW: a client may not register a
-// redirect there, nor use one its id carries, which an id made by hand can.
-func TestTheEdgeSendsNoCodeToItselfOrAPreview(t *testing.T) {
+// NO CODE OF THE EDGE'S OWN IS SENT TO ITSELF: a client may not register a redirect there,
+// nor use one its id carries, which an id made by hand can. A preview's host is the edge's
+// own too (TestAPreviewsHostIsTheEdgesOwn).
+func TestTheEdgeSendsNoCodeToItself(t *testing.T) {
 	t.Parallel()
 
 	r := newTokenRig(t, nil)
 
 	b := r.signIn()
 
-	for _, redirect := range []string{origin + BrokerCallbackPath, origin + ":443/x"} {
+	for _, redirect := range []string{origin + BrokerCallbackPath, origin + ":443/x", origin + ":0443" + BrokerCallbackPath} {
 		body, err := json.Marshal(map[string]any{"client_name": "c", "redirect_uris": []string{redirect}})
 		if err != nil {
 			t.Fatal(err)
@@ -301,5 +380,76 @@ func TestAPreviewsHostIsTheEdgesOwn(t *testing.T) {
 		if got := pr.srv.ownHost(u); got != own {
 			t.Errorf("%s is the edge's own: %t, want %t", raw, got, own)
 		}
+	}
+}
+
+// A MALFORMED ANSWER SPENDS EVERY TICKET IT NAMES: an answer naming its ticket twice, or
+// beside a field that does not read, leaves none to be used by a well-formed one after it.
+func TestAMalformedAnswerSpendsItsTicket(t *testing.T) {
+	t.Parallel()
+
+	for name, malformed := range map[string]func(ticket string) string{
+		"two states":              func(ticket string) string { return "state=" + ticket + "&state=" + ticket },
+		"a field that won't read": func(ticket string) string { return "state=" + ticket + "&code=%zz" },
+	} {
+		pr := newPreviewRig(t)
+		b := pr.signIn()
+		ticket := ticketOf(t, pr.startSignIn(pr.openPreview(b), providerURL(nil), "/cb", nil))
+
+		if rec := pr.do(http.MethodGet, BrokerCallbackPath+"?"+malformed(url.QueryEscape(ticket)), b.send); rec.Code !=
+			http.StatusBadRequest {
+			t.Errorf("%s: the malformed answer answered %d, want 400", name, rec.Code)
+		}
+
+		answer := BrokerCallbackPath + "?" + url.Values{"code": {"c"}, "state": {ticket}}.Encode()
+		if rec := pr.do(http.MethodGet, answer, b.send); rec.Code != http.StatusForbidden {
+			t.Errorf("%s: the ticket a malformed answer named answered %d after, want 403", name, rec.Code)
+		}
+	}
+}
+
+// A SESSION THAT COULD NOT BE CHECKED IS NOT ONE THAT ENDED: the callback answers 503, and
+// forwards nothing.
+func TestACallbackWhoseSessionCannotBeCheckedSaysSo(t *testing.T) {
+	t.Parallel()
+
+	pr := newPreviewRig(t)
+	b := pr.signIn()
+	ticket := ticketOf(t, pr.startSignIn(pr.openPreview(b), providerURL(nil), "/cb", nil))
+
+	pr.store.mu.Lock()
+	pr.store.readErr = errors.New("the ledger could not be read")
+	pr.store.mu.Unlock()
+
+	answer := BrokerCallbackPath + "?" + url.Values{"code": {"the-providers-secret-code"}, "state": {ticket}}.Encode()
+	if rec := pr.do(http.MethodGet, answer, b.send); rec.Code != http.StatusServiceUnavailable ||
+		rec.Header().Get("Location") != "" || strings.Contains(rec.Body.String(), "the-providers-secret-code") {
+		t.Errorf("a callback whose session could not be checked answered %d to %q, want 503 and nothing forwarded",
+			rec.Code, rec.Header().Get("Location"))
+	}
+}
+
+// A TICKET PAST ITS LIFE IS REAPED, so the bound counts only live ones.
+func TestAnExpiredTicketIsReaped(t *testing.T) {
+	t.Parallel()
+
+	pr := newPreviewRig(t)
+	ticketOf(t, pr.startSignIn(pr.openPreview(pr.signIn()), providerURL(nil), "/cb", nil))
+
+	count := func() int {
+		pr.srv.previews.mu.Lock()
+		defer pr.srv.previews.mu.Unlock()
+
+		return len(pr.srv.previews.tickets)
+	}
+
+	pr.srv.reapPreviews(pr.clock.Now())
+	if n := count(); n != 1 {
+		t.Fatalf("a live ticket was reaped: %d held", n)
+	}
+
+	pr.srv.reapPreviews(pr.clock.Now().Add(brokerTicketLife))
+	if n := count(); n != 0 {
+		t.Errorf("an expired ticket was kept: %d held", n)
 	}
 }

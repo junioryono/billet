@@ -1933,6 +1933,10 @@ while :; do
 	sleep 5
 done
 if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
+	# NO PREVIEW URLS BUT THIS WORKSPACE'S, before anything here can end the branch: a fork
+	# restored from another workspace's snapshot holds that workspace's in /run, which its
+	# application must never read as its own (BILLET_GUEST_WORKSPACE_PREVIEWS writes them).
+	rm -f "${BILLET_PREVIEWS_DIR:-/run/billet}/previews.json" "${BILLET_PREVIEWS_DIR:-/run/billet}/previews.env"
 	if ! receive_deliveries; then
 		exit 1
 	fi
@@ -2024,17 +2028,23 @@ if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
 	done
 	rm -f "$previews_dir/previews.json" "$previews_dir/previews.env"
 	if [ "$previews_read" -eq 0 ]; then
-		if jq -e '
-			type == "array" and length <= 64 and
-			all(.[]; type == "object" and keys == ["port", "url"] and
-				(.port | type == "number" and . == floor and . >= 1 and . <= 65535) and
-				(.url | type == "string" and
-					test("^https?://[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::[1-9][0-9]{0,4})?$"))) and
-			([.[].port] | unique | length) == length
+		# ONE VALUE, judged whole and written from: jq's status is its last value's, so a
+		# second value could pass a first that failed. Anchored with \A and \z, since jq's
+		# $ also matches before a final line break. The node holds a URL to the same
+		# expression (provider.previewOriginGrammar).
+		if jq -e -s '
+			length == 1 and (.[0] |
+				type == "array" and length <= 64 and
+				all(.[]; type == "object" and keys == ["port", "url"] and
+					(.port | type == "number" and . == floor and . >= 1 and . <= 65535) and
+					(.url | type == "string" and
+						test("\\Ahttps?://[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::[1-9][0-9]{0,4})?\\z") and
+						(([capture(":(?<port>[0-9]+)\\z")][0].port // "0") | tonumber) <= 65535)) and
+				([.[].port] | unique | length) == length)
 		' >/dev/null 2>&1 <<<"$previews" &&
 			mkdir -p "$previews_dir" &&
-			jq -c . <<<"$previews" >"$previews_dir/.previews.json.tmp" &&
-			jq -r '.[] | "BILLET_PREVIEW_URL_\(.port)=\(.url)"' <<<"$previews" >"$previews_dir/.previews.env.tmp" &&
+			jq -c -s '.[0]' <<<"$previews" >"$previews_dir/.previews.json.tmp" &&
+			jq -r -s '.[0][] | "BILLET_PREVIEW_URL_\(.port)=\(.url)"' <<<"$previews" >"$previews_dir/.previews.env.tmp" &&
 			chmod 0644 "$previews_dir/.previews.json.tmp" "$previews_dir/.previews.env.tmp" &&
 			mv -f "$previews_dir/.previews.json.tmp" "$previews_dir/previews.json" &&
 			mv -f "$previews_dir/.previews.env.tmp" "$previews_dir/previews.env"; then

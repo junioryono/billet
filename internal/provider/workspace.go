@@ -5,9 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"net/url"
+	"regexp"
 	"slices"
-	"strings"
+	"strconv"
 
 	"github.com/junioryono/billet/internal/config"
 )
@@ -96,20 +96,27 @@ func (w WorkspaceSpec) CheckPreviewURLs() error {
 	return nil
 }
 
-// previewOrigin says raw is an http or https origin alone, short and of printable ASCII
-// with nothing a shell would expand or end a word at: url.Parse takes a host of any
-// script, a no-break space included. A query or a fragment is refused as no origin.
+// previewOriginGrammar is a preview's origin as the guest agent accepts one, written in the
+// same expression there (BILLET_GUEST_WORKSPACE_PREVIEWS), so a URL the node accepts is one
+// the guest writes: http or https, a host of ASCII letters, digits, dots and hyphens, and a
+// port; no user, path, query or fragment, and nothing a shell would expand.
+var previewOriginGrammar = regexp.MustCompile(
+	`^https?://[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::([1-9][0-9]{0,4}))?$`)
+
+// previewOrigin says raw is a preview's origin as the guest accepts one, its port in range.
 func previewOrigin(raw string) bool {
-	if len(raw) > maxPreviewURL || strings.ContainsFunc(raw, func(r rune) bool {
-		return r <= ' ' || r >= 0x7f || strings.ContainsRune("'\"`$\\;&|<>(){}*!", r)
-	}) {
+	m := previewOriginGrammar.FindStringSubmatch(raw)
+	if len(raw) > maxPreviewURL || m == nil {
 		return false
 	}
 
-	u, err := url.Parse(raw)
+	if m[1] == "" {
+		return true
+	}
 
-	return err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != "" && u.User == nil &&
-		u.Path == "" && u.RawQuery == "" && !u.ForceQuery && u.Fragment == "" && u.Opaque == ""
+	port, err := strconv.Atoi(m[1])
+
+	return err == nil && port <= 65535
 }
 
 // Permits reports whether port is one of the preview ports.

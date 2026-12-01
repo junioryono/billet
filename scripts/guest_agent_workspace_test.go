@@ -236,6 +236,18 @@ echo after >>"$CALLS"
 			}
 
 			cmd := exec.CommandContext(t.Context(), "bash", "-c", script)
+			// ANOTHER WORKSPACE'S PREVIEW URLS, as a fork restored from its snapshot holds them.
+			previewsDir := filepath.Join(dir, "run", "billet")
+			if err := os.MkdirAll(previewsDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			for _, name := range []string{"previews.json", "previews.env"} {
+				if err := os.WriteFile(filepath.Join(previewsDir, name), []byte("theirs"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+
 			cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "CALLS="+calls,
 				"BILLET_PREVIEWS_DIR="+filepath.Join(dir, "run", "billet"),
 				"WORKLOAD="+tc.workload, "BYTES="+tc.bytes, "BLKID="+map[int]string{0: "0", 2: "2", 8: "8"}[tc.blkid],
@@ -260,6 +272,14 @@ echo after >>"$CALLS"
 			raw, err := os.ReadFile(calls)
 			if err != nil {
 				t.Fatal(err)
+			}
+
+			// GONE WHATEVER BECAME OF THE BRANCH, a branch that failed included.
+			for _, name := range []string{"previews.json", "previews.env"} {
+				if _, err := os.Stat(filepath.Join(previewsDir, name)); strings.HasSuffix(tc.workload, "workspace") &&
+					!errors.Is(err, os.ErrNotExist) {
+					t.Errorf("a workspace's branch left another's %s (%v)", name, err)
+				}
 			}
 
 			got := strings.Split(strings.TrimSpace(string(raw)), "\n")
@@ -769,6 +789,15 @@ func TestTheWorkspaceAgentWritesItsOwnPreviewURLs(t *testing.T) {
 		{name: "another key", value: `[{"port":3000,"url":"https://a.example","x":1}]`,
 			wantCalls: []string{"fetch previews"}},
 		{name: "not a list", value: `{"port":3000}`, wantCalls: []string{"fetch previews"}},
+		// JQ'S STATUS IS ITS LAST VALUE'S: a second, good value must not pass a first that failed.
+		{name: "two values, the second bad", value: `[{"port":3000,"url":"https://a.example"}] ` +
+			`[{"port":3000,"url":"https://$(id).example"}]`, wantCalls: []string{"fetch previews"}},
+		{name: "two values", value: `[{"port":3000,"url":"https://$(id).example"}] []`,
+			wantCalls: []string{"fetch previews"}},
+		{name: "a line break at the end", value: `[{"port":3000,"url":"https://a.example\n"}]`,
+			wantCalls: []string{"fetch previews"}},
+		{name: "a port past range", value: `[{"port":3000,"url":"https://a.example:70000"}]`,
+			wantCalls: []string{"fetch previews"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

@@ -3,6 +3,7 @@ package edge
 import (
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -54,9 +55,17 @@ func (s *Server) brokerStart(w http.ResponseWriter, r *http.Request, ps *preview
 	w.Header().Set("Referrer-Policy", "no-referrer")
 
 	// A NAVIGATION ALONE, as the provider's page is one: a page's fetch could otherwise
-	// mint tickets in the person's name without the person seeing the provider.
+	// mint tickets in the person's name without the person seeing the provider. And FROM
+	// THE PREVIEW ITSELF, where a browser says: a cross-site navigation carries the preview's
+	// Lax cookie, and another site would otherwise start sign-ins in the person's name.
 	if !topLevelNavigation(r) || r.Method != http.MethodGet {
 		http.Error(w, "an application's sign-in is started by a navigation", http.StatusForbidden)
+
+		return
+	}
+
+	if site := r.Header.Values("Sec-Fetch-Site"); len(site) > 1 || (len(site) == 1 && site[0] != "same-origin") {
+		http.Error(w, "an application's sign-in is started from its own preview", http.StatusForbidden)
 
 		return
 	}
@@ -105,6 +114,8 @@ func (s *Server) brokerStart(w http.ResponseWriter, r *http.Request, ps *preview
 			return
 		}
 
+		s.dropPreview(ps)
+		http.SetCookie(w, s.cookies.ClearPreview())
 		http.Error(w, "the preview's session has ended; open it again", http.StatusUnauthorized)
 
 		return
@@ -114,6 +125,16 @@ func (s *Server) brokerStart(w http.ResponseWriter, r *http.Request, ps *preview
 	// owner authorised again for it.
 	b, status := s.bindPreview(r.Context(), ps, grant, port, workspace)
 	if b == nil {
+		// A PREVIEW SESSION THAT ENDED is forgotten and its cookie cleared, as a
+		// preview's request does with one.
+		if status == http.StatusUnauthorized {
+			s.dropPreview(ps)
+			http.SetCookie(w, s.cookies.ClearPreview())
+			http.Error(w, "the preview's session has ended; open it again", http.StatusUnauthorized)
+
+			return
+		}
+
 		http.Error(w, previewRefusal(status), status)
 
 		return
@@ -157,6 +178,13 @@ func (s *Server) brokerTarget(raw string) (*url.URL, string, bool, string) {
 		return nil, "", false, "the provider's URL is an absolute https URL with no user and no fragment"
 	}
 
+	// A NAME IN ASCII, as a redirect of the edge's own is (redirectHost): a browser maps a
+	// host of another script, or a percent-encoded one, to ASCII before it resolves it, so
+	// a name that compared unequal here could reach the control plane or a preview.
+	if !redirectHost.MatchString(u.Hostname()) {
+		return nil, "", false, "the provider's host is named in ASCII letters, digits, hyphens and dots"
+	}
+
 	// NEVER THE CONTROL PLANE ITSELF: its own authorisation server would send a billet code
 	// to the broker's callback, and the callback to the application.
 	if s.ownHost(u) {
@@ -173,7 +201,7 @@ func (s *Server) brokerTarget(raw string) (*url.URL, string, bool, string) {
 			BrokerCallbackPath + ", as its one redirect_uri"
 	case len(q["state"]) > 1:
 		return nil, "", false, "the provider's URL names state twice"
-	case len(q["response_mode"]) > 1 || (q.Get("response_mode") != "" && q.Get("response_mode") != "query"):
+	case q.Has("response_mode") && (len(q["response_mode"]) != 1 || q.Get("response_mode") != "query"):
 		// A FORM POST CARRIES NO SESSION COOKIE ACROSS SITES, nor does a fragment reach the
 		// edge: the broker's answer arrives in a redirect's query, or not at all.
 		return nil, "", false, "the provider answers the broker in a redirect's query"
@@ -195,20 +223,33 @@ func (s *Server) ownHost(u *url.URL) bool {
 	}
 
 	origin, err := url.Parse(s.opts.Origin)
+	if err != nil {
+		return true
+	}
 
-	return err != nil || (strings.EqualFold(strings.TrimSuffix(origin.Hostname(), "."), host) &&
-		portOf(origin) == portOf(u))
+	// THE PORT AS A BROWSER DIALS IT, a number: "0443" is port 443, as a browser reads it.
+	// One that is no number is taken as the control plane's, and refused.
+	ours, theirs := portOf(origin), portOf(u)
+
+	return strings.EqualFold(strings.TrimSuffix(origin.Hostname(), "."), host) &&
+		(ours == theirs || ours < 0 || theirs < 0)
 }
 
-// portOf is u's port, its scheme's own when it names none.
-func portOf(u *url.URL) string {
+// portOf is u's port as a number, its scheme's own when it names none, and -1 for one that
+// is no number.
+func portOf(u *url.URL) int {
 	switch {
 	case u.Port() != "":
-		return u.Port()
+		n, err := strconv.Atoi(u.Port())
+		if err != nil {
+			return -1
+		}
+
+		return n
 	case strings.EqualFold(u.Scheme, "http"):
-		return "80"
+		return 80
 	default:
-		return "443"
+		return 443
 	}
 }
 
@@ -216,9 +257,20 @@ func portOf(u *url.URL) string {
 // to: absolute, one slash, no query or fragment, nothing the edge reads as a path of its
 // own, and short.
 func brokerCallbackPath(p string) bool {
-	return len(p) <= 1024 && strings.HasPrefix(p, "/") && !strings.HasPrefix(p, "//") &&
-		!strings.ContainsAny(p, "?#\\") && !strings.HasPrefix(p, "/__billet/") && p != "/__billet" &&
-		!strings.ContainsFunc(p, func(r rune) bool { return r < 0x21 || r == 0x7f })
+	// THE PATH AS A BROWSER SENDS IT IS THE PATH AS WRITTEN: nothing encoded, which the edge
+	// would route decoded, and no dot segment, which a browser resolves away.
+	if len(p) > 1024 || !strings.HasPrefix(p, "/") || strings.HasPrefix(p, "//") ||
+		strings.ContainsAny(p, "?#\\%") || strings.ContainsFunc(p, func(r rune) bool { return r < 0x21 || r == 0x7f }) {
+		return false
+	}
+
+	for _, segment := range strings.Split(p, "/") {
+		if segment == "." || segment == ".." {
+			return false
+		}
+	}
+
+	return !strings.HasPrefix(p, "/__billet/") && p != "/__billet"
 }
 
 // brokerCallback is the provider's answer, on the control plane's origin: forwarded to the
@@ -228,15 +280,28 @@ func brokerCallbackPath(p string) bool {
 func (s *Server) brokerCallback(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Referrer-Policy", "no-referrer")
 
+	// EVERY TICKET THE ANSWER NAMES IS SPENT BEFORE IT IS JUDGED, a malformed answer's
+	// included, so a refusal leaves none to try again.
 	q, err := url.ParseQuery(r.URL.RawQuery)
+
+	var spent []*brokerTicket
+
+	for _, state := range q["state"] {
+		if t, ok := s.takeTicket(webauth.Secret(state).Hash()); ok {
+			spent = append(spent, t)
+		}
+	}
+
 	if err != nil || len(q["state"]) != 1 {
 		http.Error(w, "that is not an answer to an application's sign-in", http.StatusBadRequest)
 
 		return
 	}
 
-	// THE TICKET IS SPENT BEFORE IT IS JUDGED, so a refusal leaves none to try again.
-	t, ok := s.takeTicket(webauth.Secret(q.Get("state")).Hash())
+	t, ok := (*brokerTicket)(nil), len(spent) == 1
+	if ok {
+		t = spent[0]
+	}
 	if !ok {
 		http.Error(w, "that sign-in is not one this control plane started, or was used", http.StatusForbidden)
 
@@ -259,7 +324,13 @@ func (s *Server) brokerCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	grant, _, _, refused := s.session(r, token)
-	if refused != nil {
+	switch {
+	case refused != nil && refused.status == http.StatusServiceUnavailable:
+		http.Error(w, "the session that started this sign-in could not be checked just now; start it again",
+			http.StatusServiceUnavailable)
+
+		return
+	case refused != nil:
 		http.Error(w, "the session that started this sign-in has ended", http.StatusUnauthorized)
 
 		return
