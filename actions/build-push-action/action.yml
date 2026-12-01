@@ -59,7 +59,7 @@ runs:
   using: composite
   steps:
     - id: setup
-      uses: billet-dev/billet/actions/setup-docker-builder@main
+      uses: billet-dev/billet/actions/setup-docker-builder@v0.53.0
       with:
         cache-key: ${{ inputs.cache-key }}
         cache-size-gb: ${{ inputs.cache-size-gb }}
