@@ -52,7 +52,11 @@ func TestTheWorkspaceAgentMountsItsCheckoutOnlyAfterTheSwap(t *testing.T) {
 	}{
 		{name: "a job's guest", want: []string{"fetch workload", "after"}},
 		{name: "another workload", workload: "job", want: []string{"fetch workload", "after"}},
-		{name: "a workload that could not be read", workload: "?", want: []string{"fetch workload"}, exit: 1},
+		{name: "a workload read that got no answer, then a job's", workload: "?-job",
+			want: []string{"fetch workload", "remint", "fetch workload", "after"}},
+		{name: "a workload read that got no answer, then a workspace's", workload: "?-workspace", bytes: size,
+			sectors: "67108864", fs: "ext4", want: []string{"fetch workload", "remint", "fetch workload",
+				"fetch checkout-bytes", "blkid", "mount /dev/vdb", "chown runner:runner"}},
 		{name: "a new checkout", workload: "workspace", bytes: size, sectors: "67108864", blkid: 2,
 			want: []string{"fetch workload", "fetch checkout-bytes", "blkid", "cmp -s -n 1048576 /dev/vdb /dev/zero", "mkfs.ext4 /dev/vdb",
 				"mount /dev/vdb", "chown runner:runner"}},
@@ -146,13 +150,19 @@ fetch() {
 	if [ "$value" = "?" ]; then
 		return 1
 	fi
-	if [ "$value" = "?-" ]; then
-		# REFUSED UNTIL A FRESH TOKEN IS ASKED FOR, as an expired one is.
+	case "$value" in
+	'?-'*)
+		# REFUSED UNTIL A FRESH TOKEN IS ASKED FOR, as an expired one is, and then what
+		# follows the "?-", or the size.
 		if [ ! -e "` + filepath.Join(dir, "reminted") + `" ]; then
 			return 1
 		fi
-		value=` + size + `
-	fi
+		value=${value#'?-'}
+		if [ -z "$value" ]; then
+			value=` + size + `
+		fi
+		;;
+	esac
 	if [ "$value" = "-" ]; then
 		if [ ! -e "$asked" ]; then
 			: >"$asked"

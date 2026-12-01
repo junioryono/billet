@@ -1664,12 +1664,24 @@ mount_checkout() {
 	log "the checkout is mounted at $checkout_dir"
 }
 
-workload_read=0
-workload=$(fetch workload) || workload_read=$?
-if [ "$workload_read" -ne 0 ] && [ "$workload_read" -ne 3 ]; then
-	log "could not read what this guest runs, so it runs nothing"
-	exit 1
-fi
+# WHAT THIS GUEST RUNS IS ASKED UNTIL IT IS ANSWERED, after a fresh session token each
+# time: the agent is never started again, so a workspace's agent that gave up here would
+# leave its checkout unmounted for the workspace's whole life, and a job's that waits
+# runs nothing either way. Said once a run, and asked every five seconds.
+workload_unread=0
+while :; do
+	workload_read=0
+	workload=$(fetch workload) || workload_read=$?
+	if [ "$workload_read" -eq 0 ] || [ "$workload_read" -eq 3 ]; then
+		break
+	fi
+	if [ "$workload_unread" -eq 0 ]; then
+		log "could not read what this guest runs; asking again"
+	fi
+	workload_unread=1
+	remint
+	sleep 5
+done
 if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
 	if ! mount_checkout; then
 		exit 1

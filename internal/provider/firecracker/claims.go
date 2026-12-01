@@ -481,6 +481,10 @@ type resources struct {
 	// checkout, recorded only after it answered: the device node is renamed into the
 	// slot before the PATCH, so the slot alone proves nothing.
 	CheckoutDevice string `json:"checkout_device,omitempty"`
+	// CheckoutMarked is the checkout's volume marked attached, recorded once the store
+	// answered the mark, so a re-ask of an attached checkout tells its guest again
+	// without asking the store.
+	CheckoutMarked bool `json:"checkout_marked,omitempty"`
 	// Released is a restore's guest released from the hold its golden was captured
 	// at, recorded once the release was answered: a VMM that runs proves only that its
 	// load was resumed, and a node that died between the two leaves its guest held.

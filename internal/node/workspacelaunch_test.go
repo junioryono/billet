@@ -24,14 +24,18 @@ type launchingHost struct {
 	// tearsDown ends a launch of an instance that is there and not running, as the
 	// firecracker provider does on proof, and answers its error.
 	tearsDown bool
-	// held and heldErr are what CheckoutMayHoldData answers.
-	held    bool
-	heldErr error
+	// held and heldErr are what CheckoutMayHoldData answers, and askedHeld the volumes
+	// it was asked about.
+	held      bool
+	heldErr   error
+	askedHeld []string
 }
 
-func (h *launchingHost) CheckoutMayHoldData(context.Context, string) (bool, error) {
+func (h *launchingHost) CheckoutMayHoldData(_ context.Context, volume string) (bool, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+
+	h.askedHeld = append(h.askedHeld, volume)
 
 	return h.held, h.heldErr
 }
@@ -221,12 +225,15 @@ func TestAFailedStartSaysNothingStartedOnlyOnTheCheckoutsProof(t *testing.T) {
 		held                  bool
 		heldErr               error
 		early                 bool
+		noVolume              bool
 		wantNothing, wantGone bool
 	}{
 		{name: "never given to a guest", wantNothing: true},
 		{name: "may hold data", held: true, wantGone: true},
 		{name: "could not tell", heldErr: errors.New("the store did not answer")},
 		{name: "refused before the backend, may hold data", held: true, early: true, wantGone: true},
+		{name: "refused before the backend, never given", early: true, wantNothing: true},
+		{name: "no volume named", early: true, noVolume: true, held: true, wantNothing: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -238,6 +245,10 @@ func TestAFailedStartSaysNothingStartedOnlyOnTheCheckoutsProof(t *testing.T) {
 			if tc.early {
 				live = nil
 				cmd.Golden = nil
+			}
+
+			if tc.noVolume {
+				cmd.Volume = ""
 			}
 
 			r, host := launchingRunner(t, live)
@@ -252,6 +263,42 @@ func TestAFailedStartSaysNothingStartedOnlyOnTheCheckoutsProof(t *testing.T) {
 				t.Errorf("nothing started %t and stopped %t, want %t and %t", out.NothingStarted, out.Stopped,
 					tc.wantNothing, tc.wantGone)
 			}
+
+			host.mu.Lock()
+			asked := slices.Clone(host.askedHeld)
+			host.mu.Unlock()
+
+			want := []string{cmd.Volume}
+			if tc.noVolume {
+				want = nil
+			}
+
+			if !slices.Equal(asked, want) {
+				t.Errorf("the backend was asked about the checkouts %q, want %q", asked, want)
+			}
 		})
+	}
+}
+
+// A WORKSPACE START ON A NODE OF ANOTHER BACKEND IS ANSWERED NEITHER: that backend cannot
+// say what the one the command names left, its checkout included; another start still
+// proves nothing started.
+func TestAStartForAnotherBackendIsAnsweredNeither(t *testing.T) {
+	t.Parallel()
+
+	r, _ := launchingRunner(t, nil)
+
+	for kind, want := range map[nodeapi.CommandKind]bool{
+		nodeapi.CommandWorkspaceLaunch: false,
+		nodeapi.CommandWorkspaceFork:   false,
+		nodeapi.CommandGoldenBuild:     true,
+	} {
+		cmd := aLaunch()
+		cmd.Provider = config.ProviderDocker
+
+		res := r.WorkspaceCommand(t.Context(), kind, cmd, false)
+		if res.OK || res.Workspace == nil || res.Workspace.NothingStarted != want || res.Workspace.Stopped {
+			t.Errorf("%s for another backend = %+v, want nothing started %t", kind, res.Workspace, want)
+		}
 	}
 }

@@ -71,7 +71,10 @@ func (r *Runner) WorkspaceCommand(
 
 	if cmd.Provider != "" && cmd.Provider != r.provider.Kind() {
 		res.Error = fmt.Sprintf("this node runs %s, and the command is for %s", r.provider.Kind(), cmd.Provider)
-		res.Workspace.NothingStarted = starts
+		// A WORKSPACE'S START IS ANSWERED NEITHER: a backend of another kind cannot say
+		// what the one the command names left of it, its checkout included (#976).
+		res.Workspace.NothingStarted = starts && kind != nodeapi.CommandWorkspaceLaunch &&
+			kind != nodeapi.CommandWorkspaceFork
 
 		return res
 	}

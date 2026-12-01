@@ -362,7 +362,39 @@ func (p *Provider) attachCheckout(ctx context.Context, name, volume string) erro
 		return fmt.Errorf("firecracker: read the size of the checkout of %s at %s: %w", name, device, err)
 	}
 
+	// MARKED ON THE VOLUME BEFORE THE GUEST IS TOLD, which is the first moment it may
+	// write to it (its agent touches /dev/vdb only once checkout-bytes is there): a guest
+	// that may have written is then known by the volume itself, past a crash, a teardown
+	// and a lost answer, so a failed start of it is never answered as one that started
+	// nothing (CheckoutMayHoldData). Not sooner, since a failure before the guest is told
+	// proves it wrote nothing, and a workspace whose first attach failed is asked again
+	// rather than sent to recovery. Recorded once made, so a re-ask of an attached
+	// checkout is finished without the store.
+	if !res.CheckoutMarked {
+		if err := p.markCheckout(ctx, volumes, volume); err != nil {
+			return fmt.Errorf("firecracker: mark the checkout of %s attached: %w", name, err)
+		}
+
+		res.CheckoutMarked = true
+
+		if err := p.writeResources(j, res); err != nil {
+			return err
+		}
+	}
+
 	return p.mergeMetadataLocked(ctx, j, checkoutBytesKey, strconv.FormatInt(size, 10), "checkout's size")
+}
+
+// markCheckout marks volume attached under the checkout's lock, so CheckoutMayHoldData
+// never reads between a mark and its read back.
+func (p *Provider) markCheckout(ctx context.Context, volumes WorkspaceVolumes, volume string) error {
+	unlock, err := p.lockCheckout(ctx, volume)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	return volumes.MarkWorkspaceVolumeAttached(ctx, volume, p.owner)
 }
 
 // mapCheckout claims, records, maps and swaps in a fork's checkout, recording the
@@ -409,14 +441,6 @@ func (p *Provider) mapCheckout(ctx context.Context, volumes WorkspaceVolumes, j 
 	if again, err := volumes.MapWorkspaceVolume(ctx, volume, p.owner); err != nil || again != device {
 		return "", fmt.Errorf("firecracker: the checkout of %s was mapped at %s and is now at %q (%v), so which "+
 			"device is its is not known", j.id, device, again, err)
-	}
-
-	// MARKED ON THE VOLUME BEFORE THE VMM IS ASKED, so a guest that may write to it is
-	// known by the volume itself, past a crash, a teardown and a lost answer: a failed
-	// launch of it is then never answered as one that started nothing
-	// (CheckoutMayHoldData).
-	if err := volumes.MarkWorkspaceVolumeAttached(ctx, volume, p.owner); err != nil {
-		return "", fmt.Errorf("firecracker: mark the checkout of %s attached: %w", j.id, err)
 	}
 
 	if err := p.replaceVolumePath(j, *res, checkoutSlot, device); err != nil {
@@ -598,6 +622,16 @@ func (p *Provider) DiscardWorkspace(ctx context.Context, workspace, volume strin
 		return err
 	}
 	defer unlock()
+
+	// THIS HOST'S MAPPINGS GO FIRST, never forced: a discard is asked only once every VMM
+	// of the workspace is proved gone, and a map whose command timed out can be finished
+	// by the kernel after the teardown's unmap read none, leaving a mapping that nothing
+	// else lets go of (the kernel-mapping sweep never takes a workspace's) and that the
+	// store's discard refuses as a watcher for ever. One a process still has open fails
+	// the unmap, and the discard is asked again.
+	if err := volumes.UnmapWorkspaceVolume(ctx, volume, p.owner); err != nil {
+		return fmt.Errorf("firecracker: let go of workspace %s's volume before its discard: %w", workspace, err)
+	}
 
 	if err := volumes.DiscardWorkspaceVolume(ctx, volume, p.owner); err != nil {
 		return fmt.Errorf("firecracker: discard workspace %s's volume: %w", workspace, err)

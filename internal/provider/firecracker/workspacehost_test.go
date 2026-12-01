@@ -605,7 +605,9 @@ func TestDestroyingAWorkspaceLetsGoOfItsCheckoutAfterItsVMM(t *testing.T) {
 }
 
 // A DISCARD REMOVES ONLY THE WORKSPACE'S OWN VOLUME, FOR THIS DEPLOYMENT, AND REFUSES
-// GENERATIONS IT CANNOT YET KEEP rather than leave them.
+// GENERATIONS IT CANNOT YET KEEP rather than leave them. It lets go of this host's
+// mappings of the volume first, which a map the kernel finished after the teardown's
+// unmap leaves, and one that will not let go stops it.
 func TestDiscardingAWorkspaceRemovesOnlyItsOwnVolume(t *testing.T) {
 	t.Parallel()
 
@@ -615,8 +617,26 @@ func TestDiscardingAWorkspaceRemovesOnlyItsOwnVolume(t *testing.T) {
 		t.Fatalf("DiscardWorkspace: %v", err)
 	}
 
-	if got := h.disk.calledVolumes(); !slices.Equal(got, []string{"discard " + theCheckout + " " + h.p.owner}) {
+	if got := h.disk.calledVolumes(); !slices.Equal(got, []string{
+		"unmap " + theCheckout + " " + h.p.owner, "discard " + theCheckout + " " + h.p.owner,
+	}) {
 		t.Errorf("the store was asked %q", got)
+	}
+
+	stuck, _ := checkoutHarness(t)
+
+	stuck.disk.mu.Lock()
+	stuck.disk.unmapErr = errors.New("ceph: the device is busy")
+	stuck.disk.mu.Unlock()
+
+	if err := stuck.p.DiscardWorkspace(t.Context(), theWorkspaceID, theCheckout, nil); err == nil {
+		t.Error("a discard whose mapping would not let go succeeded")
+	}
+
+	if got := stuck.disk.calledVolumes(); slices.ContainsFunc(got, func(c string) bool {
+		return strings.HasPrefix(c, "discard ")
+	}) {
+		t.Errorf("a discard went on past a mapping that would not let go: %q", got)
 	}
 
 	for name, call := range map[string]func() error{
@@ -635,7 +655,7 @@ func TestDiscardingAWorkspaceRemovesOnlyItsOwnVolume(t *testing.T) {
 		}
 	}
 
-	if got := h.disk.calledVolumes(); len(got) != 1 {
+	if got := h.disk.calledVolumes(); len(got) != 2 {
 		t.Errorf("a refused discard reached the store: %q", got)
 	}
 }
@@ -1317,7 +1337,7 @@ func TestACheckoutEverAttachedMayHoldData(t *testing.T) {
 		h, _ := checkoutHarness(t)
 		want := publishWorkspaceGolden(t, h)
 
-		var markedAtPatch, patched bool
+		var markedWhenTold, told bool
 
 		h.mu.Lock()
 		h.onJailer = func(id string) {
@@ -1328,10 +1348,12 @@ func TestACheckoutEverAttachedMayHoldData(t *testing.T) {
 				h.disk.mu.Lock()
 				defer h.disk.mu.Unlock()
 
-				// THE FIRST PATCH OF A DRIVE, the checkout's, FINDS IT MARKED ALREADY; onPatch
-				// runs holding the VMM's lock, after the request was recorded.
-				if last := vmm.puts[len(vmm.puts)-1]; !patched && strings.HasPrefix(last.path, "/drives/") {
-					patched, markedAtPatch = true, h.disk.attached
+				// THE PATCH THAT TELLS THE GUEST ITS CHECKOUT'S SIZE FINDS IT MARKED ALREADY;
+				// onPatch runs holding the VMM's lock, after the request was recorded.
+				last := vmm.puts[len(vmm.puts)-1]
+				if body, err := json.Marshal(last.body); err == nil && !told &&
+					strings.Contains(string(body), checkoutBytesKey) {
+					told, markedWhenTold = true, h.disk.attached
 				}
 			}
 			vmm.mu.Unlock()
@@ -1342,8 +1364,8 @@ func TestACheckoutEverAttachedMayHoldData(t *testing.T) {
 			t.Fatalf("LaunchWorkspace: %v", err)
 		}
 
-		if !patched || !markedAtPatch {
-			t.Fatalf("the VMM was asked to open the checkout (%t) before it was marked attached", patched)
+		if !told || !markedWhenTold {
+			t.Fatalf("the guest was told its checkout (%t) before it was marked attached", told)
 		}
 
 		if _, err := h.p.Destroy(t.Context(), theInstance); err != nil {
@@ -1393,8 +1415,8 @@ func TestACheckoutEverAttachedMayHoldData(t *testing.T) {
 	})
 }
 
-// A CHECKOUT WHOSE MARK FAILED IS NEVER ASKED OF THE VMM, nor its size told the guest:
-// unmarked, a guest's writes to it would be invisible to every later question.
+// A CHECKOUT WHOSE MARK FAILED IS NEVER TOLD THE GUEST: unmarked, a guest's writes to it
+// would be invisible to every later question.
 func TestACheckoutWhoseMarkFailedIsNeverAttached(t *testing.T) {
 	t.Parallel()
 
@@ -1414,10 +1436,6 @@ func TestACheckoutWhoseMarkFailedIsNeverAttached(t *testing.T) {
 	defer vmm.mu.Unlock()
 
 	for _, put := range vmm.puts {
-		if strings.HasPrefix(put.path, "/drives/") {
-			t.Errorf("the VMM was asked %s %s after the mark failed", put.method, put.path)
-		}
-
 		if body, err := json.Marshal(put.body); err != nil || strings.Contains(string(body), checkoutBytesKey) {
 			t.Errorf("the guest was told the checkout's size after the mark failed: %s %s", put.method, put.path)
 		}
