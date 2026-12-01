@@ -501,6 +501,29 @@ linters:
             - pkg: "github.com/junioryono/billet/internal/sealing/"
               desc: "internal/sealing holds the keys that seal what billet keeps at rest; only internal/app, the commands that keep them and the features #1024 names import it, or anything beneath it."
 
+        # 1PASSWORD'S CLI IS RUN BY ONE PACKAGE, AND THAT PACKAGE BY TWO (#1008): the
+        # control plane's sync in internal/app and the operator's `billet workspaces
+        # secrets` run `op` with a service account's token, and nothing else does,
+        # least of all a ledger writer or a node. It is the standard library alone.
+        onepasswordconsumers:
+          list-mode: lax
+          files:
+            - "$all"
+            - "!${config-path}/internal/app/**"
+            - "!${config-path}/internal/ops/workspaces/**"
+            - "!${config-path}/internal/onepassword/**"
+            - "!$test"
+          deny:
+            - pkg: "github.com/junioryono/billet/internal/onepassword$"
+              desc: "internal/onepassword runs 1Password's CLI with a service account's token; only internal/app and `billet workspaces secrets` import it."
+        onepassword:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/onepassword/**"
+            - "!$test"
+          allow:
+            - $gostd
+
         # ONE SEALING, NO SECOND ONE (#1024): AES-GCM, and every other authenticated
         # cipher the module could reach, is used only by internal/sealing, so nothing
         # kept at rest is sealed any other way. internal/api's cursors are
