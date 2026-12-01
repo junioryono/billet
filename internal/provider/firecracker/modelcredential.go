@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/provider"
@@ -35,41 +36,51 @@ var _ provider.RepositoryTokenHolder = (*Provider)(nil)
 // owner may still write, before github.RepositoryTokenRenewal is left on the last,
 // and hands it here; the guest's credential helper reads MMDS on every call.
 //
-// ONLY A WORKSPACE'S FORK RECORDED PROVED UNIQUE AND RELEASED is given one, as its
-// launch's delivery stage is (repositoryTokenLocked): a job's guest, or a fork whose
-// proof was never recorded, which may hold its golden's identity, is refused before
-// any VMM is asked.
-func (p *Provider) UpdateRepositoryToken(ctx context.Context, id string, tok agentauth.RepositoryToken) error {
+// ONLY THE NAMED WORKSPACE'S FORK, RECORDED PROVED UNIQUE AND RELEASED, is given one, as
+// its launch's delivery stage is (repositoryTokenLocked): a job's guest, another
+// workspace's, one recorded for another repository, or a fork whose proof was never
+// recorded, which may hold its golden's identity, is refused before any VMM is asked.
+func (p *Provider) UpdateRepositoryToken(ctx context.Context, id, workspace string,
+	tok agentauth.RepositoryToken,
+) error {
 	return p.withOwnJail(ctx, id, func(j jail) error {
 		res, err := resourcesOf(j)
 		if err != nil {
 			return err
 		}
 
-		return p.repositoryTokenLocked(ctx, j, res, tok)
+		return p.repositoryTokenLocked(ctx, j, res, workspace, tok)
 	})
 }
 
 // repositoryTokenLocked merges tok into the guest's metadata of j, whose resources res
-// were read under the lease's lock the caller holds, only when j is a workspace's fork
-// recorded proved unique and released (#938): what a fork is given before its proof
-// every fork of its golden could read. A token the guest's document refuses is never
-// sent.
-func (p *Provider) repositoryTokenLocked(ctx context.Context, j jail, res resources,
+// were read under the lease's lock the caller holds, only when j is the named
+// workspace's fork, recorded for the token's repository, proved unique and released
+// (#938): what a fork is given before its proof every fork of its golden could read,
+// and a token reaches only the workspace it was minted for. The record is the host's
+// own, never the command's word. A token the guest's document refuses is never sent.
+func (p *Provider) repositoryTokenLocked(ctx context.Context, j jail, res resources, workspace string,
 	tok agentauth.RepositoryToken,
 ) error {
+	// A TOKEN THE GUEST'S DOCUMENT REFUSES IS NEVER SENT, judged before the record.
+	doc, err := tok.Document()
+	if err != nil {
+		return fmt.Errorf("firecracker: %w", err)
+	}
+
 	switch {
 	case res.Workspace == nil:
 		return fmt.Errorf("firecracker: %s is not a workspace's microVM, and only a workspace is given a "+
 			"repository token", j.id)
+	case workspace == "" || res.Workspace.WorkspaceID != workspace:
+		return fmt.Errorf("firecracker: %s is not recorded as workspace %s's microVM, so it is given none of "+
+			"its repository token", j.id, bounded(workspace))
+	case !strings.EqualFold(res.Workspace.Repository, tok.Repository):
+		return fmt.Errorf("firecracker: %s is recorded for repository %s, so it is given no token for %s", j.id,
+			bounded(res.Workspace.Repository), bounded(tok.Repository))
 	case !res.Unique.proved() || !res.Released:
 		return fmt.Errorf("firecracker: %s was never recorded proved unique and released, so it is given no "+
 			"repository token", j.id)
-	}
-
-	doc, err := tok.Document()
-	if err != nil {
-		return fmt.Errorf("firecracker: %w", err)
 	}
 
 	return p.mergeMetadataLocked(ctx, j, agentauth.MetadataRepositoryToken, doc, "repository token")

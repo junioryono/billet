@@ -349,7 +349,7 @@ func TestAStartForAnotherBackendIsAnsweredNeither(t *testing.T) {
 // aDelivered is a repository token's delivery for aLaunch's repository.
 func aDelivered() nodeapi.WorkspaceDelivery {
 	return nodeapi.WorkspaceDelivery{Kind: nodeapi.DeliveryRepositoryToken, Repository: "acme/web",
-		Token: "ghs_delivered", ExpiresAt: time.Now().Add(time.Hour).Truncate(time.Second)}
+		Token: nodeapi.NewCredential("ghs_delivered"), ExpiresAt: time.Now().Add(time.Hour).Truncate(time.Second)}
 }
 
 // A DELIVERY THIS NODE DOES NOT DEFINE, OR NOT WHOLE (each is delivered only to a fork
@@ -365,7 +365,7 @@ func TestADeliveryIsRefusedBeforeAnyStartAnswers(t *testing.T) {
 	another := aDelivered()
 	another.Repository = "acme/other"
 	unprintable := aDelivered()
-	unprintable.Token = "ghs delivered"
+	unprintable.Token = nodeapi.NewCredential("ghs delivered")
 
 	for why, deliveries := range map[string][]nodeapi.WorkspaceDelivery{
 		"a kind nothing defines":         {unknown},
@@ -407,7 +407,9 @@ func TestATokenReachesTheBackendWithTheStart(t *testing.T) {
 
 	cmd := aLaunch()
 	cmd.Repository = "acme/web"
-	cmd.Deliveries = []nodeapi.WorkspaceDelivery{aDelivered()}
+	// CAPTURED ONCE, so the expiry compared is the one sent.
+	want := aDelivered()
+	cmd.Deliveries = []nodeapi.WorkspaceDelivery{want}
 
 	r, host := launchingRunner(t, nil)
 
@@ -421,7 +423,6 @@ func TestATokenReachesTheBackendWithTheStart(t *testing.T) {
 	}
 
 	got := *specs[0].Workspace.Deliveries.RepositoryToken
-	want := aDelivered()
 
 	if got.Repository != "acme/web" || got.Token.Reveal() != "ghs_delivered" || !got.Expiration.Equal(want.ExpiresAt) {
 		t.Errorf("the backend was given %s", got)
@@ -458,11 +459,13 @@ type tokenHost struct {
 	err     error
 }
 
-func (h *tokenHost) UpdateRepositoryToken(_ context.Context, instance string, tok agentauth.RepositoryToken) error {
+func (h *tokenHost) UpdateRepositoryToken(_ context.Context, instance, workspace string,
+	tok agentauth.RepositoryToken,
+) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	h.renewed = append(h.renewed, instance+" "+tok.Token.Reveal())
+	h.renewed = append(h.renewed, instance+" "+workspace+" "+tok.Token.Reveal())
 
 	return h.err
 }
@@ -472,7 +475,8 @@ func (h *tokenHost) UpdateRepositoryToken(_ context.Context, instance string, to
 func TestADeliverRenewsTheTokenThroughTheBackend(t *testing.T) {
 	t.Parallel()
 
-	cmd := nodeapi.WorkspaceCommand{Compute: strings.Repeat("b", workspace.IDLength), Repository: "acme/web",
+	cmd := nodeapi.WorkspaceCommand{Compute: strings.Repeat("b", workspace.IDLength),
+		Workspace: strings.Repeat("c", workspace.IDLength), Repository: "acme/web",
 		Provider: config.ProviderFirecracker, Deliveries: []nodeapi.WorkspaceDelivery{aDelivered()}}
 
 	r, host := launchingRunner(t, nil)
@@ -491,7 +495,7 @@ func TestADeliverRenewsTheTokenThroughTheBackend(t *testing.T) {
 		t.Fatalf("a deliver = %+v (%s)", res.Workspace, res.Error)
 	}
 
-	if want := provider.InstanceName(cmd.Compute) + " ghs_delivered"; len(renewing.renewed) != 1 ||
+	if want := provider.InstanceName(cmd.Compute) + " " + cmd.Workspace + " ghs_delivered"; len(renewing.renewed) != 1 ||
 		renewing.renewed[0] != want {
 		t.Errorf("the backend renewed %q, want %q", renewing.renewed, want)
 	}
@@ -501,6 +505,18 @@ func TestADeliverRenewsTheTokenThroughTheBackend(t *testing.T) {
 	if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceDeliver, cmd, false); res.OK ||
 		!strings.Contains(res.Error, "could not be told") {
 		t.Errorf("a deliver the backend could not prove = %+v (%s), want its error", res.Workspace, res.Error)
+	}
+
+	// A DELIVER NAMING NO WORKSPACE IS REFUSED BEFORE THE BACKEND IS ASKED: the backend
+	// holds the name against its own record of the instance.
+	asked := len(renewing.renewed)
+	nameless := cmd
+	nameless.Workspace = ""
+
+	if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceDeliver, nameless, false); res.OK ||
+		!strings.Contains(res.Error, "the deliver's workspace") || len(renewing.renewed) != asked {
+		t.Errorf("a deliver naming no workspace = %+v (%s), %d renewals", res.Workspace, res.Error,
+			len(renewing.renewed)-asked)
 	}
 
 	empty := cmd

@@ -50,10 +50,23 @@ type tokenAccess struct {
 	err      error
 	attempts int
 	minted   int
-	revoked  []string
+	// revoked is every revocation asked, confirmed or not, and revokeErr what each
+	// answers while it is set.
+	revoked   []string
+	revokeErr error
+	// onMint runs as each mint is asked, before it answers, outside the lock.
+	onMint func()
 }
 
 func (a *tokenAccess) Mint(_ context.Context, ws workspace.Workspace) (github.RepositoryToken, error) {
+	a.mu.Lock()
+	hook := a.onMint
+	a.mu.Unlock()
+
+	if hook != nil {
+		hook()
+	}
+
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
@@ -75,7 +88,21 @@ func (a *tokenAccess) Revoke(_ context.Context, tok github.RepositoryToken) erro
 
 	a.revoked = append(a.revoked, tok.Bearer())
 
-	return nil
+	return a.revokeErr
+}
+
+func (a *tokenAccess) setRevokeErr(err error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	a.revokeErr = err
+}
+
+func (a *tokenAccess) setOnMint(hook func()) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	a.onMint = hook
 }
 
 func (a *tokenAccess) set(err error) {
@@ -376,6 +403,18 @@ func TestAStartIsGivenItsTokenOrWaitsOrSaysWhyNot(t *testing.T) {
 		if attempts, _, _ := access.counts(); attempts != 0 || wire.count(nodeapi.CommandWorkspaceLaunch) != 0 {
 			t.Errorf("a host below the token's wire was minted %d tokens and sent %d launches", attempts,
 				wire.count(nodeapi.CommandWorkspaceLaunch))
+		}
+
+		// THE CONTROL: the same start, its host at the token's wire, goes, so what held it
+		// above was the wire and nothing else.
+		wire.mu.Lock()
+		wire.wires = nil
+		wire.mu.Unlock()
+
+		passes(t, ctl, 1)
+
+		if got := wire.tokensSent(nodeapi.CommandWorkspaceLaunch); !slices.Equal(got, []string{"ghs_minted-1"}) {
+			t.Errorf("the start, its host at the token's wire, carried %q", got)
 		}
 	})
 }

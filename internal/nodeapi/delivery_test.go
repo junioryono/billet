@@ -13,7 +13,7 @@ import (
 const deliveredSecret = "ghs_DELIVERED-SECRET-DO-NOT-LEAK"
 
 func aDelivery() WorkspaceDelivery {
-	return WorkspaceDelivery{Kind: DeliveryRepositoryToken, Repository: "acme/web", Token: deliveredSecret,
+	return WorkspaceDelivery{Kind: DeliveryRepositoryToken, Repository: "acme/web", Token: NewCredential(deliveredSecret),
 		ExpiresAt: time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)}
 }
 
@@ -23,9 +23,11 @@ func aDelivery() WorkspaceDelivery {
 func TestACredentialIsRedactedEverywhereButTheWire(t *testing.T) {
 	t.Parallel()
 
-	c := Credential(deliveredSecret)
+	c := NewCredential(deliveredSecret)
 
-	for _, verb := range []string{"%v", "%s", "%+v", "%#v", "%q", "%x", "%d", "%T %v"} {
+	// %p, %w AND %t ARE VERBS FMT REFUSES, which turn every method off and print the
+	// value as it is: a named string printed the token through each.
+	for _, verb := range []string{"%v", "%s", "%+v", "%#v", "%q", "%x", "%d", "%T %v", "%p", "%w", "%t"} {
 		if got := fmt.Sprintf(verb, c); strings.Contains(got, deliveredSecret) || strings.Contains(got,
 			fmt.Sprintf("%x", deliveredSecret)) {
 			t.Errorf("%s rendered %q", verb, got)
@@ -53,12 +55,12 @@ func TestACredentialIsRedactedEverywhereButTheWire(t *testing.T) {
 	}
 
 	var back WorkspaceDelivery
-	if err := json.Unmarshal(raw, &back); err != nil || back.Token.Reveal() != deliveredSecret ||
+	if err := json.Unmarshal(raw, &back); err != nil || back.Token == nil || back.Token.Reveal() != deliveredSecret ||
 		!back.ExpiresAt.Equal(aDelivery().ExpiresAt) {
 		t.Errorf("the wire read back %v, %v", back, err)
 	}
 
-	if Credential("").String() != "" {
+	if NewCredential("") != nil || Credential("").String() != "" {
 		t.Error("an empty credential renders as a redacted one, which would hide that there is none")
 	}
 }
@@ -73,7 +75,8 @@ func TestNoCommandLogsItsToken(t *testing.T) {
 		Deliveries: []WorkspaceDelivery{aDelivery()}}
 	cmd := Command{ID: "cmd-1", Kind: CommandWorkspaceDeliver, Workspace: &ws}
 
-	for name, value := range map[string]any{"command": cmd, "workspace command": ws, "delivery": aDelivery()} {
+	for name, value := range map[string]any{"command": cmd, "workspace command": ws, "delivery": aDelivery(),
+		"delivery list": ws.Deliveries} {
 		var text, js bytes.Buffer
 
 		slog.New(slog.NewTextHandler(&text, nil)).Info("x", "value", value)
@@ -85,8 +88,9 @@ func TestNoCommandLogsItsToken(t *testing.T) {
 			}
 		}
 
-		for _, verb := range []string{"%v", "%+v", "%#v"} {
-			if got := fmt.Sprintf(verb, value); strings.Contains(got, deliveredSecret) {
+		for _, verb := range []string{"%v", "%+v", "%#v", "%p", "%w", "%t", "%x"} {
+			if got := fmt.Sprintf(verb, value); strings.Contains(got, deliveredSecret) ||
+				strings.Contains(got, fmt.Sprintf("%x", deliveredSecret)) {
 				t.Errorf("%s rendered the %s's token: %s", verb, name, got)
 			}
 		}
@@ -113,9 +117,9 @@ func TestADeliveryIsCheckedWhole(t *testing.T) {
 		"a kind nothing defines": func(d *WorkspaceDelivery) { d.Kind = "model-credential" },
 		"no kind":                func(d *WorkspaceDelivery) { d.Kind = "" },
 		"no repository":          func(d *WorkspaceDelivery) { d.Repository = "" },
-		"no token":               func(d *WorkspaceDelivery) { d.Token = "" },
+		"no token":               func(d *WorkspaceDelivery) { d.Token = NewCredential("") },
 		"a token past any GitHub mints": func(d *WorkspaceDelivery) {
-			d.Token = Credential(strings.Repeat("x", maxDeliveredToken+1))
+			d.Token = NewCredential(strings.Repeat("x", maxDeliveredToken+1))
 		},
 		"no expiry": func(d *WorkspaceDelivery) { d.ExpiresAt = time.Time{} },
 	} {

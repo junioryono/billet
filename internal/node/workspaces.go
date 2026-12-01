@@ -854,6 +854,12 @@ func (r *Runner) workspaceDeliver(ctx context.Context, cmd nodeapi.WorkspaceComm
 		return err
 	}
 
+	// THE WORKSPACE IT IS FOR, which the backend holds against its own record of the
+	// instance: a token reaches only the workspace it was minted for.
+	if err := workspace.CheckID(cmd.Workspace); err != nil {
+		return fmt.Errorf("the deliver's workspace: %w", err)
+	}
+
 	holder, err := capability[provider.RepositoryTokenHolder](r.provider, "renew a workspace's repository token")
 	if err != nil {
 		return err
@@ -863,7 +869,7 @@ func (r *Runner) workspaceDeliver(ctx context.Context, cmd nodeapi.WorkspaceComm
 		return errors.New("the deliver names no repository token, the one kind a running workspace is delivered")
 	}
 
-	return holder.UpdateRepositoryToken(ctx, name, *deliveries.RepositoryToken)
+	return holder.UpdateRepositoryToken(ctx, name, cmd.Workspace, *deliveries.RepositoryToken)
 }
 
 // onStore refuses unless this node's provider says it is on store: a checkout in one

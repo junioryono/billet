@@ -254,7 +254,8 @@ func (p *Provider) launchWorkspaceOnce(
 		}
 	}
 
-	if err := p.attachCheckout(ctx, spec.Name, spec.Workspace.Volume, spec.Workspace.Deliveries); err != nil {
+	if err := p.attachCheckout(ctx, spec.Name, spec.Workspace.Volume, spec.Workspace.WorkspaceID,
+		spec.Workspace.Deliveries); err != nil {
 		unproved := errors.Is(err, errNeverReleased) || errors.Is(err, errNeverProved)
 
 		if derr := p.destroyNeverAttached(context.WithoutCancel(ctx), spec.Name, unproved); derr != nil {
@@ -381,7 +382,7 @@ func (p *Provider) vmmNeverStartedOrExited(j jail) bool {
 //
 // AN ATTACHED CHECKOUT IS FINISHED WITHOUT THE STORE: a re-asked launch of a fork whose
 // recorded attachment the slot still holds only delivers and tells the guest again.
-func (p *Provider) attachCheckout(ctx context.Context, name, volume string,
+func (p *Provider) attachCheckout(ctx context.Context, name, volume, workspaceID string,
 	deliveries provider.WorkspaceDeliveries,
 ) error {
 	volumes, err := p.workspaceVolumes()
@@ -474,7 +475,7 @@ func (p *Provider) attachCheckout(ctx context.Context, name, volume string,
 	// the checkout is marked, so the fork is left running, and the launch asked again
 	// delivers it again.
 	if tok := deliveries.RepositoryToken; tok != nil {
-		if err := p.repositoryTokenLocked(ctx, j, res, *tok); err != nil {
+		if err := p.repositoryTokenLocked(ctx, j, res, workspaceID, *tok); err != nil {
 			return err
 		}
 	}

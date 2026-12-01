@@ -42,7 +42,8 @@
   },
   "deliveries": [
     {
-      "kind": ""
+      "kind": "",
+      "token": ""
     }
   ]
 }

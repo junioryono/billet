@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
+	"strings"
 
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/config"
@@ -83,7 +84,7 @@ func (p *Plane) WorkspaceCommand(
 	// proved unique and released (#938). ANSWERED, NOT AN ERROR: nothing acted on it,
 	// which the controller records as a start not attempted rather than leave the compute
 	// launching for ever.
-	if why := refusedDeliveries(kind, body.Deliveries); why != "" {
+	if why := refusedDeliveries(kind, body); why != "" {
 		return nodeapi.CommandResult{
 			Error:     fmt.Sprintf("nodeplane: a %s %s", kind, why),
 			Workspace: &nodeapi.WorkspaceResult{NotAttempted: true},
@@ -197,7 +198,8 @@ func (p *Plane) WorkspaceCommand(
 // refusedDeliveries says why a command's deliveries are refused, or "" when they are
 // not: only a workspace's start and a deliver carry any, a deliver carries at least one,
 // and each must be of a kind defined, whole (nodeapi.WorkspaceDelivery.Check).
-func refusedDeliveries(kind nodeapi.CommandKind, deliveries []nodeapi.WorkspaceDelivery) string {
+func refusedDeliveries(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) string {
+	deliveries := body.Deliveries
 	carries := nodeapi.LaunchesWorkspace(kind) || kind == nodeapi.CommandWorkspaceDeliver
 
 	switch {
@@ -211,6 +213,16 @@ func refusedDeliveries(kind nodeapi.CommandKind, deliveries []nodeapi.WorkspaceD
 	for i, d := range deliveries {
 		if err := d.Check(); err != nil {
 			return fmt.Sprintf("carries a delivery (%d) that is refused: %v", i, err)
+		}
+
+		// AS THE NODE JUDGES IT, so nothing is queued that the node would refuse unanswered:
+		// one token, for the workspace's own repository.
+		if i > 0 {
+			return "carries more than one repository token"
+		}
+
+		if !strings.EqualFold(d.Repository, body.Repository) {
+			return fmt.Sprintf("carries a token for %s to a workspace of %s", d.Repository, body.Repository)
 		}
 	}
 

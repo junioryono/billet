@@ -377,13 +377,29 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 	// arrived could say.
 	complete = complete && exchanged == nil
 
-	revoke := func() string { return w.revokeMinted(ctx, status, candidates, complete, proof.Repository) }
+	// WHAT GITHUB DID NOT CONFIRM REVOKED is handed back (UnrevokedTokens), so the caller
+	// can ask again until it expires: a token refused for its grant may reach more than
+	// was asked.
+	revoke := func() (string, error) {
+		said, left := w.revokeMinted(ctx, status, candidates, complete, proof.Repository)
+		if len(left) == 0 {
+			return said, nil
+		}
+
+		return said, &UnrevokedTokens{Tokens: left}
+	}
 
 	// A REFUSED ANSWER SAYS NOTHING OF THE OWNER'S ACCESS, which was just proved:
 	// could-not-tell, so a renewal never reads it as a reason to end a workspace's.
 	refused := func(problem string) error {
+		said, left := revoke()
+		if left != nil {
+			return fmt.Errorf("%w: github: refused GitHub's answer to %s's mint: %s; %s: %w", errNoAnswer,
+				proof.Repository, problem, said, left)
+		}
+
 		return fmt.Errorf("%w: github: refused GitHub's answer to %s's mint: %s; %s", errNoAnswer,
-			proof.Repository, problem, revoke())
+			proof.Repository, problem, said)
 	}
 	refuse := func(problem string) (RepositoryToken, error) { return RepositoryToken{}, refused(problem) }
 
@@ -465,14 +481,22 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 		// PAST ITS RENEWAL POINT ALREADY is as useless as expired: the loop would
 		// replace it at once.
 		return refuse("its expiry is not within the hour a token lasts, past its renewal")
-	case out.Repositories == nil || len(*out.Repositories) != 1 || (*out.Repositories)[0].ID != proof.RepositoryID:
+	case out.Repositories == nil:
+		// NO REPOSITORIES NAMED IS AN ANSWER MISSING ITS EVIDENCE, not a grant other than
+		// the one asked: refused as could-not-tell, and asked again soon.
+		return refuse("it names no repositories it reaches")
+	case len(*out.Repositories) != 1 || (*out.Repositories)[0].ID != proof.RepositoryID:
 		return refuseScope("it does not reach exactly the one repository asked for")
 	case !strings.EqualFold((*out.Repositories)[0].FullName, proof.Repository):
 		// RENAMED SINCE THE PROOF: the grant is still the one repository, and the
 		// workspace's checkout names it otherwise.
 		return refuse("the repository it reaches has been renamed since the proof")
-	case out.Selection == nil || *out.Selection != "selected":
+	case out.Selection == nil:
+		return refuse("it does not say its repository selection")
+	case *out.Selection != "selected":
 		return refuseScope("its repository selection is not selected")
+	case out.Permissions == nil:
+		return refuse("it does not say its permissions")
 	case !exactlyMinted(out.Permissions):
 		return refuseScope("its permissions are not exactly contents and pull requests write")
 	}
@@ -485,7 +509,7 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 // confirmed: a 201 that yielded no token is a token nobody can revoke.
 func (w WorkspaceTokens) revokeMinted(ctx context.Context, status int, candidates []string, complete bool,
 	repository string,
-) string {
+) (string, []RepositoryToken) {
 	unread := ""
 	if !complete {
 		unread = "; the answer could not be read to its end, so a token in the rest of it may live out its hour"
@@ -494,10 +518,10 @@ func (w WorkspaceTokens) revokeMinted(ctx context.Context, status int, candidate
 	if len(candidates) == 0 {
 		if status == http.StatusCreated {
 			return "GitHub answered 201 and no token could be read from it, so none could be revoked; it " +
-				"may live out its hour"
+				"may live out its hour", nil
 		}
 
-		return "no token was found to revoke" + unread
+		return "no token was found to revoke" + unread, nil
 	}
 
 	bounded, cancel := context.WithTimeout(context.WithoutCancel(ctx), revokeBound)
@@ -510,7 +534,19 @@ func (w WorkspaceTokens) revokeMinted(ctx context.Context, status int, candidate
 		unconfirmed atomic.Int32
 		queued      atomic.Int32
 		wg          sync.WaitGroup
+		leftMu      sync.Mutex
+		left        []RepositoryToken
 	)
+
+	// A TOKEN NOT CONFIRMED REVOKED is kept for its caller, its expiry the latest GitHub
+	// could have given it, since the answer that carried it was not believed.
+	latest := w.now().Add(repositoryTokenLife + repositoryTokenSkew)
+	keep := func(bearer string) {
+		leftMu.Lock()
+		defer leftMu.Unlock()
+
+		left = append(left, RepositoryToken{token: NewToken(bearer, latest, nil), Repository: repository})
+	}
 
 	queued.Store(int32(len(candidates)))
 	work := make(chan string)
@@ -522,6 +558,7 @@ func (w WorkspaceTokens) revokeMinted(ctx context.Context, status int, candidate
 				if revokeAt(attempt, w.client, w.base, RepositoryToken{token: NewToken(bearer, time.Time{}, nil),
 					Repository: repository}) != nil {
 					unconfirmed.Add(1)
+					keep(bearer)
 				}
 
 				done()
@@ -539,6 +576,10 @@ func (w WorkspaceTokens) revokeMinted(ctx context.Context, status int, candidate
 
 		unconfirmed.Add(int32(len(candidates) - sent))
 
+		for _, unsent := range candidates[sent:] {
+			keep(unsent)
+		}
+
 		break
 	}
 
@@ -547,14 +588,25 @@ func (w WorkspaceTokens) revokeMinted(ctx context.Context, status int, candidate
 
 	if unconfirmed := unconfirmed.Load(); unconfirmed > 0 {
 		return fmt.Sprintf("the revocation of %d of its %d tokens could not be confirmed, so they may live "+
-			"out their hour%s", unconfirmed, len(candidates), unread)
+			"out their hour unless revoked again%s", unconfirmed, len(candidates), unread), left
 	}
 
 	if unread != "" {
-		return "GitHub confirmed it revoked the tokens it found" + unread
+		return "GitHub confirmed it revoked the tokens it found" + unread, nil
 	}
 
-	return "GitHub confirmed it revoked"
+	return "GitHub confirmed it revoked", nil
+}
+
+// UnrevokedTokens is the tokens a refused mint's answer carried whose revocation GitHub
+// did not confirm: alive, perhaps reaching more than was asked, for a caller to revoke
+// again (Revoke) until they expire. Each renders redacted, and this names only how many.
+type UnrevokedTokens struct {
+	Tokens []RepositoryToken
+}
+
+func (e *UnrevokedTokens) Error() string {
+	return fmt.Sprintf("github: %d tokens a refused mint carried were not confirmed revoked", len(e.Tokens))
 }
 
 // attemptShare is one revocation's share of what is left of ctx's deadline, with

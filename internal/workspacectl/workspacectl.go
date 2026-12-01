@@ -139,7 +139,7 @@ type Controller struct {
 	// revoking the tokens whose revocation GitHub did not confirm (tokens.go). Only the
 	// pass reads or writes them, and passes are serial.
 	tokens   map[string]*computeTokens
-	revoking []github.RepositoryToken
+	revoking []pendingRevocation
 }
 
 // Option configures a Controller.
@@ -550,6 +550,11 @@ func (c *Controller) RetireGolden(ctx context.Context, id string) error {
 func (c *Controller) Run(ctx context.Context) {
 	ticker := time.NewTicker(c.every)
 	defer ticker.Stop()
+
+	// A CONTROLLER THAT STOPS, ITS CLAIM LOST OR ITS PROCESS ENDING, revokes every token
+	// it minted and never proved delivered, which no later pass of its own will carry out
+	// (#1001); a token a guest holds is left, the window #1104 names.
+	defer c.revokeUndelivered(context.WithoutCancel(ctx))
 
 	for {
 		if err := c.Pass(ctx); err != nil && ctx.Err() == nil {

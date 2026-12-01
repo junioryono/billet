@@ -172,20 +172,33 @@ type WorkspaceCommand struct {
 	// resume and a deliver carry them; the plane, the node and the guest each refuse a
 	// kind they do not define (WorkspaceDelivery.Check). The repository token is the one
 	// kind defined (VersionRepositoryToken).
-	Deliveries []WorkspaceDelivery `json:"deliveries,omitempty"`
+	Deliveries WorkspaceDeliveries `json:"deliveries,omitempty"`
 }
+
+// WorkspaceDeliveries are a command's deliveries. A named list so a list logged whole
+// renders by its kinds (LogValue): slog's JSON handler encodes a plain slice with
+// encoding/json, which writes each delivery's credential as the wire does.
+type WorkspaceDeliveries []WorkspaceDelivery
+
+// Kinds are the deliveries' kinds, in order.
+func (ds WorkspaceDeliveries) Kinds() []string {
+	kinds := make([]string, 0, len(ds))
+	for _, d := range ds {
+		kinds = append(kinds, d.Kind)
+	}
+
+	return kinds
+}
+
+// LogValue renders the deliveries by their kinds alone.
+func (ds WorkspaceDeliveries) LogValue() slog.Value { return slog.AnyValue(ds.Kinds()) }
 
 // LogValue renders a workspace command by the ids it names and the kinds it delivers,
 // never what it delivers: slog's JSON handler encodes a struct with encoding/json, which
 // writes a delivery's credential as the wire does.
 func (c WorkspaceCommand) LogValue() slog.Value {
-	kinds := make([]string, 0, len(c.Deliveries))
-	for _, d := range c.Deliveries {
-		kinds = append(kinds, d.Kind)
-	}
-
 	return slog.GroupValue(slog.String("compute", c.Compute), slog.String("workspace", c.Workspace),
-		slog.Any("deliveries", kinds))
+		slog.Any("deliveries", c.Deliveries.Kinds()))
 }
 
 // DeliveryRepositoryToken is a workspace's repository token (#1001, ADR-017): an
@@ -201,7 +214,7 @@ type WorkspaceDelivery struct {
 	// Repository, Token and ExpiresAt are a repository token's (DeliveryRepositoryToken):
 	// the owner/name it reaches, the token, and when GitHub stops accepting it.
 	Repository string     `json:"repository,omitempty"`
-	Token      Credential `json:"token,omitempty"`
+	Token      *Credential `json:"token,omitempty"`
 	ExpiresAt  time.Time  `json:"expires_at,omitzero"`
 }
 
@@ -217,7 +230,7 @@ func (d WorkspaceDelivery) Check() error {
 		switch {
 		case d.Repository == "":
 			return errors.New("a repository token's delivery names no repository")
-		case d.Token == "" || len(d.Token) > maxDeliveredToken:
+		case d.Token == nil || *d.Token == "" || len(*d.Token) > maxDeliveredToken:
 			return errors.New("a repository token's delivery carries no token, or one longer than GitHub mints")
 		case d.ExpiresAt.IsZero():
 			return errors.New("a repository token's delivery does not say when it expires")
@@ -247,12 +260,29 @@ func boundedKind(kind string) string {
 
 // Credential is a secret the wire carries to a node: a workspace's repository token.
 //
-// EVERY RENDERING BUT THE WIRE'S IS REDACTED: String, GoString, Format and LogValue,
-// on value receivers, so a credential reached through any field of a command prints
-// "[redacted]". It has no MarshalJSON, because encoding/json is the wire's encoding and
-// the node needs the value, as JITResponse.Config does; Command, WorkspaceCommand and
-// WorkspaceDelivery each render themselves to slog without it for that reason.
+// EVERY RENDERING BUT THE WIRE'S IS REDACTED: String, GoString, Format and LogValue, on
+// value receivers, so a credential reached through any field of a command prints
+// "[redacted]". AND IT IS HELD BY POINTER (WorkspaceDelivery.Token), never as a value: a
+// verb fmt refuses (%p, %w, %t) turns every method off and prints what it was given as
+// it is, which for a string is the secret (measured 2026-12-01: a named string printed
+// `%!p(nodeapi.Credential=<the token>)`), and for a pointer, at any depth, an address.
+// encoding/json writes the string the pointer holds, because it is the wire's encoding
+// and the node needs the value, as JITResponse.Config does; so Command,
+// WorkspaceCommand, WorkspaceDelivery and WorkspaceDeliveries each render themselves to
+// slog without it, since slog's JSON handler encodes what has no LogValue with
+// encoding/json.
 type Credential string
+
+// NewCredential is secret as the wire carries it, nil for none.
+func NewCredential(secret string) *Credential {
+	if secret == "" {
+		return nil
+	}
+
+	c := Credential(secret)
+
+	return &c
+}
 
 // Reveal is the credential, for the one conversion into what the guest reads.
 func (c Credential) Reveal() string { return string(c) }
@@ -271,7 +301,7 @@ func (c Credential) String() string { return c.redacted() }
 // GoString covers %#v.
 func (c Credential) GoString() string { return c.redacted() }
 
-// Format catches every other verb.
+// Format catches every other verb fmt consults a method for.
 func (c Credential) Format(f fmt.State, _ rune) {
 	if _, err := io.WriteString(f, c.redacted()); err != nil {
 		return

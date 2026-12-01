@@ -137,7 +137,9 @@ func (d WorkspaceDeliveries) LogValue() slog.Value { return slog.StringValue(d.r
 // AN OPTIONAL CAPABILITY THAT CARRIES NO SAFETY INVARIANT by its absence: a backend
 // without it is never sent a renewal, and its workspace's token runs out.
 type RepositoryTokenHolder interface {
-	UpdateRepositoryToken(ctx context.Context, instance string, tok agentauth.RepositoryToken) error
+	// UpdateRepositoryToken replaces the token in instance's guest, refusing an instance
+	// the backend has not recorded as workspace's, for the token's repository.
+	UpdateRepositoryToken(ctx context.Context, instance, workspace string, tok agentauth.RepositoryToken) error
 }
 
 // PreviewURL is one preview port's URL.

@@ -77,6 +77,7 @@ WorkspaceCommand.deliveries[].kind string
 WorkspaceCommand.deliveries[].repository tag omitempty
 WorkspaceCommand.deliveries[].repository string
 WorkspaceCommand.deliveries[].token tag omitempty
+WorkspaceCommand.deliveries[].token pointer
 WorkspaceCommand.deliveries[].token string
 WorkspaceCommand.deliveries[].expires_at tag omitzero
 WorkspaceCommand.deliveries[].expires_at time

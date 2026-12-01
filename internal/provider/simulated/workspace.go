@@ -695,7 +695,9 @@ func deliveredToken(spec provider.Spec) *agentauth.RepositoryToken {
 // UpdateRepositoryToken replaces a running workspace's repository token, refusing an
 // instance that is not this deployment's workspace and a token the guest's document
 // refuses, as Firecracker's does.
-func (p *Provider) UpdateRepositoryToken(ctx context.Context, instance string, tok agentauth.RepositoryToken) error {
+func (p *Provider) UpdateRepositoryToken(ctx context.Context, instance, workspace string,
+	tok agentauth.RepositoryToken,
+) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -708,8 +710,8 @@ func (p *Provider) UpdateRepositoryToken(ctx context.Context, instance string, t
 	defer p.host.mu.Unlock()
 
 	r, ok := p.host.instances[instance]
-	if !ok || r.owner != p.owner || r.workload != provider.WorkloadWorkspace {
-		return fmt.Errorf("simulated: there is no workspace VMM %s to give a repository token", instance)
+	if !ok || r.owner != p.owner || r.workload != provider.WorkloadWorkspace || r.workspace != workspace {
+		return fmt.Errorf("simulated: there is no VMM %s of workspace %s to give a repository token", instance, workspace)
 	}
 
 	r.token = &tok

@@ -31,8 +31,10 @@ const WorkspaceWireVersion = 65
 // refused for its store never answered as one that started nothing
 // (nodeapi.VersionStartOnStore, mirrored and held equal by the same test). It is below
 // WorkspaceWireVersion on purpose: a node a version short of the token's wire recovers a
-// running workspace correctly and only goes without its token's renewal, and refusing
-// it would stop every such node a server-first upgrade meets.
+// running workspace correctly, and refusing it would stop every such node a server-first
+// upgrade meets. What it cannot do until it is upgraded is take a token: a workspace
+// running there goes without its renewal, so it has none once its token's hour is out,
+// and a start of one there, never sent or with its answer lost, waits.
 const WorkspaceRecoveryWireVersion = 64
 
 // SuspendsWireVersion is the oldest wire a registration says it suspends at

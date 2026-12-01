@@ -65,7 +65,7 @@ func TestARunningGuestsRepositoryTokenIsReplacedAndNothingElse(t *testing.T) {
 	h, vmm := launchedFork(t)
 	before := len(vmm.calls())
 
-	if err := h.p.UpdateRepositoryToken(t.Context(), theInstance, aRenewedToken()); err != nil {
+	if err := h.p.UpdateRepositoryToken(t.Context(), theInstance, theWorkspaceID, aRenewedToken()); err != nil {
 		t.Fatalf("UpdateRepositoryToken: %v", err)
 	}
 
@@ -114,7 +114,7 @@ func TestARepositoryTokenReachesOnlyAProvedReleasedWorkspace(t *testing.T) {
 	_, jobVMM := job.launch(t)
 	before := len(jobVMM.calls())
 
-	if err := job.p.UpdateRepositoryToken(t.Context(), theInstance, aRenewedToken()); err == nil ||
+	if err := job.p.UpdateRepositoryToken(t.Context(), theInstance, theWorkspaceID, aRenewedToken()); err == nil ||
 		!strings.Contains(err.Error(), "not a workspace") || strings.Contains(err.Error(), renewedToken) {
 		t.Errorf("a job's guest was given a token: %v", err)
 	}
@@ -127,6 +127,12 @@ func TestARepositoryTokenReachesOnlyAProvedReleasedWorkspace(t *testing.T) {
 		"never recorded proved":   func(res *resources) { res.Unique = nil },
 		"an empty proof":          func(res *resources) { res.Unique = &uniqueRecord{} },
 		"never recorded released": func(res *resources) { res.Released = false },
+		// THE HOST'S OWN RECORD OF WHOSE VMM IT IS, never the command's word: a jail
+		// recorded for another workspace or another repository, or with no record of
+		// either (from before them), is given none.
+		"recorded for another workspace":  func(res *resources) { res.Workspace.WorkspaceID = strings.Repeat("e", 32) },
+		"recorded for another repository": func(res *resources) { res.Workspace.Repository = "acme/gadgets" },
+		"recorded for no workspace":       func(res *resources) { res.Workspace.WorkspaceID, res.Workspace.Repository = "", "" },
 	} {
 		h, vmm := launchedFork(t)
 		j := h.p.jailFor(theInstance)
@@ -144,14 +150,41 @@ func TestARepositoryTokenReachesOnlyAProvedReleasedWorkspace(t *testing.T) {
 
 		before := len(vmm.calls())
 
-		if err := h.p.UpdateRepositoryToken(t.Context(), theInstance, aRenewedToken()); err == nil ||
-			!strings.Contains(err.Error(), "proved unique and released") {
+		err = h.p.UpdateRepositoryToken(t.Context(), theInstance, theWorkspaceID, aRenewedToken())
+		if err == nil || strings.Contains(err.Error(), renewedToken) {
 			t.Errorf("a fork %s was given a token: %v", name, err)
 		}
 
 		if got := vmm.calls()[before:]; len(got) != 0 {
 			t.Errorf("the VMM of a fork %s was asked %v", name, got)
 		}
+	}
+}
+
+// A RENEWAL NAMING ANOTHER WORKSPACE THAN THE ONE THE JAIL WAS STARTED FOR IS REFUSED,
+// before the VMM is asked anything: a token reaches only the workspace it was minted
+// for, by the host's record, whatever compute the command paired it with.
+func TestARepositoryTokenReachesOnlyItsOwnWorkspace(t *testing.T) {
+	t.Parallel()
+
+	h, vmm := launchedFork(t)
+	before := len(vmm.calls())
+
+	if err := h.p.UpdateRepositoryToken(t.Context(), theInstance, strings.Repeat("e", 32),
+		aRenewedToken()); err == nil || !strings.Contains(err.Error(), "not recorded as workspace") {
+		t.Errorf("another workspace's renewal was given to this jail: %v", err)
+	}
+
+	other := aRenewedToken()
+	other.Repository = "acme/gadgets"
+
+	if err := h.p.UpdateRepositoryToken(t.Context(), theInstance, theWorkspaceID, other); err == nil ||
+		!strings.Contains(err.Error(), "recorded for repository") {
+		t.Errorf("another repository's token was given to this jail: %v", err)
+	}
+
+	if got := vmm.calls()[before:]; len(got) != 0 {
+		t.Errorf("the VMM was sent %v", got)
 	}
 }
 
@@ -169,7 +202,7 @@ func TestARepositoryTokenReachesOnlyTheJailsOwnVMM(t *testing.T) {
 
 	before := len(vmm.calls())
 
-	err := h.p.UpdateRepositoryToken(t.Context(), theInstance, aRenewedToken())
+	err := h.p.UpdateRepositoryToken(t.Context(), theInstance, theWorkspaceID, aRenewedToken())
 	if err == nil || !strings.Contains(err.Error(), "does not call itself") {
 		t.Fatalf("a VMM with another id was given a token: %v", err)
 	}
@@ -182,7 +215,7 @@ func TestARepositoryTokenReachesOnlyTheJailsOwnVMM(t *testing.T) {
 	healthy, good := launchedFork(t)
 	before = len(good.calls())
 
-	if err := healthy.p.UpdateRepositoryToken(t.Context(), theInstance, agentauth.RepositoryToken{}); err == nil ||
+	if err := healthy.p.UpdateRepositoryToken(t.Context(), theInstance, theWorkspaceID, agentauth.RepositoryToken{}); err == nil ||
 		!strings.Contains(err.Error(), "agentauth: a repository token") {
 		t.Errorf("an empty token: %v, want the token's own refusal", err)
 	}
@@ -196,7 +229,7 @@ func TestARepositoryTokenReachesOnlyTheJailsOwnVMM(t *testing.T) {
 	peers := &refusingPeers{}
 	h2.p.apiAs = peers.client
 
-	if err := h2.p.UpdateRepositoryToken(t.Context(), theInstance, aRenewedToken()); !errors.Is(err, errVMMPeer) {
+	if err := h2.p.UpdateRepositoryToken(t.Context(), theInstance, theWorkspaceID, aRenewedToken()); !errors.Is(err, errVMMPeer) {
 		t.Errorf("a socket another account answers: %v, want errVMMPeer", err)
 	}
 
@@ -214,7 +247,7 @@ func TestAVMMsRefusalOfARepositoryTokenIsNotQuoted(t *testing.T) {
 	vmm.refuse["/mmds"] = "refused " + renewedToken
 	vmm.mu.Unlock()
 
-	err := h.p.UpdateRepositoryToken(t.Context(), theInstance, aRenewedToken())
+	err := h.p.UpdateRepositoryToken(t.Context(), theInstance, theWorkspaceID, aRenewedToken())
 	if err == nil || !strings.Contains(err.Error(), "took its repository token could not be told") {
 		t.Fatalf("a refused PATCH answered %v", err)
 	}

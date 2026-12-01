@@ -1876,6 +1876,27 @@ func (a *Allocator) WorkspaceCompute(ctx context.Context, id string) (workspace.
 	return c, err
 }
 
+// ConfirmComputeRunning answers whether a workspace compute is still running at epoch,
+// read in a write transaction: under the controller's claim fence, which refuses a
+// controller a successor has replaced before the read is made (#1001). A renewal asks
+// it after minting and before delivering, so a superseded controller hands no guest a
+// token it minted after the takeover. ErrFenced is a compute that moved on.
+func (a *Allocator) ConfirmComputeRunning(ctx context.Context, id string, epoch int64) error {
+	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+		c, err := readComputeTx(ctx, state.ReadQueries(tx), id)
+		if err != nil {
+			return err
+		}
+
+		if c.Phase != workspace.PhaseRunning || c.Epoch != epoch {
+			return fmt.Errorf("%w: compute %s is %s at epoch %d, not running at %d", ErrFenced, id, c.Phase, c.Epoch,
+				epoch)
+		}
+
+		return nil
+	})
+}
+
 // WorkspaceComputesOf is every compute lease a workspace has had, oldest first.
 func (a *Allocator) WorkspaceComputesOf(ctx context.Context, id string) ([]workspace.Compute, error) {
 	var out []workspace.Compute

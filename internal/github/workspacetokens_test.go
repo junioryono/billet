@@ -595,9 +595,9 @@ func TestAMintedTokenReachingMoreThanAskedIsRevokedAndRefused(t *testing.T) {
 		{"another repository", func(a map[string]any) {
 			a["repositories"] = []any{map[string]any{"id": 99, "full_name": "acme/widgets"}}
 		}, true},
-		{"no repository named", func(a map[string]any) { delete(a, "repositories") }, true},
+		{"no repository named", func(a map[string]any) { delete(a, "repositories") }, false},
 		{"every repository", func(a map[string]any) { a["repository_selection"] = "all" }, true},
-		{"no selection said", func(a map[string]any) { delete(a, "repository_selection") }, true},
+		{"no selection said", func(a map[string]any) { delete(a, "repository_selection") }, false},
 		{"a selection echoing the token", func(a map[string]any) { a["repository_selection"] = mintedTok }, true},
 		{"administration", func(a map[string]any) {
 			a["permissions"] = map[string]any{"contents": "write", "pull_requests": "write", "administration": "write"}
@@ -679,9 +679,39 @@ func TestARefusedTokenWhoseRevocationFailedIsSaidToLive(t *testing.T) {
 		return a
 	}
 
-	_, err := f.tokens(t, OrganizationTarget("acme")).Mint(t.Context(), adaOnWidgets)
+	w := f.tokens(t, OrganizationTarget("acme"))
+
+	_, err := w.Mint(t.Context(), adaOnWidgets)
 	if err == nil || !strings.Contains(err.Error(), "could not be confirmed, so they may live out their hour") {
 		t.Errorf("a refusal whose revocation failed: %v", err)
+	}
+
+	// AND IS HANDED BACK TO BE REVOKED AGAIN (#1001): a token refused for its grant may
+	// reach more than was asked, so its caller asks again until GitHub confirms.
+	left, ok := errors.AsType[*UnrevokedTokens](err)
+	if !ok || len(left.Tokens) != 1 || left.Tokens[0].Bearer() != mintedTok ||
+		!left.Tokens[0].ExpiresAt().After(time.Now().Add(time.Hour)) {
+		t.Fatalf("the refusal handed back %v, want the one token, to its latest expiry", left)
+	}
+
+	if strings.Contains(err.Error(), mintedTok) || strings.Contains(fmt.Sprintf("%v %+v", left, left.Tokens), mintedTok) {
+		t.Errorf("the token handed back renders itself: %v", err)
+	}
+
+	f.revokeStatus = http.StatusNoContent
+	before := f.revocations.Load()
+
+	if err := w.Revoke(t.Context(), left.Tokens[0]); err != nil || f.revocations.Load() != before+1 {
+		t.Errorf("the token handed back was not revoked on a second ask: %v", err)
+	}
+
+	// CONFIRMED, NOTHING IS HANDED BACK.
+	ok2 := newWorkspacesFake(t)
+	ok2.minted = f.minted
+
+	_, err = ok2.tokens(t, OrganizationTarget("acme")).Mint(t.Context(), adaOnWidgets)
+	if _, handed := errors.AsType[*UnrevokedTokens](err); err == nil || handed {
+		t.Errorf("a refusal whose revocation was confirmed handed tokens back: %v", err)
 	}
 }
 
@@ -902,7 +932,7 @@ func TestARefusedTokenIsRevokedOnAContextOfItsOwn(t *testing.T) {
 	gone, cancel := context.WithCancel(t.Context())
 	cancel()
 
-	if said := w.revokeMinted(gone, http.StatusCreated, []string{tok.Bearer()}, true, tok.Repository); said != "GitHub confirmed it revoked" {
+	if said, left := w.revokeMinted(gone, http.StatusCreated, []string{tok.Bearer()}, true, tok.Repository); said != "GitHub confirmed it revoked" || len(left) != 0 {
 		t.Errorf("a revocation on a cancelled context: %s", said)
 	}
 

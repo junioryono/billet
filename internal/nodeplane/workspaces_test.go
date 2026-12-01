@@ -289,7 +289,7 @@ func TestADispatchsFloorIsHeld(t *testing.T) {
 // aToken is a repository token's delivery, whole.
 func aToken() nodeapi.WorkspaceDelivery {
 	return nodeapi.WorkspaceDelivery{Kind: nodeapi.DeliveryRepositoryToken, Repository: "acme/web",
-		Token: "ghs_delivered", ExpiresAt: time.Now().Add(time.Hour)}
+		Token: nodeapi.NewCredential("ghs_delivered"), ExpiresAt: time.Now().Add(time.Hour)}
 }
 
 // A DELIVERY THE PLANE DOES NOT DEFINE, OR ONE A COMMAND DOES NOT CARRY, is refused
@@ -308,7 +308,7 @@ func TestADeliveryIsRefusedBeforeAnythingIsQueued(t *testing.T) {
 	noRepository := aToken()
 	noRepository.Repository = ""
 	noToken := aToken()
-	noToken.Token = ""
+	noToken.Token = nodeapi.NewCredential("")
 	noExpiry := aToken()
 	noExpiry.ExpiresAt = time.Time{}
 
@@ -316,17 +316,26 @@ func TestADeliveryIsRefusedBeforeAnythingIsQueued(t *testing.T) {
 		kind       nodeapi.CommandKind
 		deliveries []nodeapi.WorkspaceDelivery
 		says       string
+		// repository is the workspace's, acme/web where empty.
+		repository string
 	}{
-		"a kind nothing defines":          {nodeapi.CommandWorkspaceLaunch, []nodeapi.WorkspaceDelivery{unknown}, "which nothing defines"},
-		"a token naming no repository":    {nodeapi.CommandWorkspaceFork, []nodeapi.WorkspaceDelivery{noRepository}, "names no repository"},
-		"a token with no token":           {nodeapi.CommandWorkspaceResume, []nodeapi.WorkspaceDelivery{noToken}, "carries no token"},
-		"a token with no expiry":          {nodeapi.CommandWorkspaceDeliver, []nodeapi.WorkspaceDelivery{noExpiry}, "when it expires"},
-		"a delivery to a golden build":    {nodeapi.CommandGoldenBuild, []nodeapi.WorkspaceDelivery{aToken()}, "only a workspace's start"},
-		"a delivery to a destroy":         {nodeapi.CommandWorkspaceDestroy, []nodeapi.WorkspaceDelivery{aToken()}, "only a workspace's start"},
-		"a deliver that delivers nothing": {nodeapi.CommandWorkspaceDeliver, nil, "delivers nothing"},
+		"a kind nothing defines":          {nodeapi.CommandWorkspaceLaunch, []nodeapi.WorkspaceDelivery{unknown}, "which nothing defines", ""},
+		"a token naming no repository":    {nodeapi.CommandWorkspaceFork, []nodeapi.WorkspaceDelivery{noRepository}, "names no repository", ""},
+		"a token with no token":           {nodeapi.CommandWorkspaceResume, []nodeapi.WorkspaceDelivery{noToken}, "carries no token", ""},
+		"a token with no expiry":          {nodeapi.CommandWorkspaceDeliver, []nodeapi.WorkspaceDelivery{noExpiry}, "when it expires", ""},
+		"a delivery to a golden build":    {nodeapi.CommandGoldenBuild, []nodeapi.WorkspaceDelivery{aToken()}, "only a workspace's start", ""},
+		"a delivery to a destroy":         {nodeapi.CommandWorkspaceDestroy, []nodeapi.WorkspaceDelivery{aToken()}, "only a workspace's start", ""},
+		"a deliver that delivers nothing": {nodeapi.CommandWorkspaceDeliver, nil, "delivers nothing", ""},
+		"two tokens":                      {nodeapi.CommandWorkspaceDeliver, []nodeapi.WorkspaceDelivery{aToken(), aToken()}, "more than one", ""},
+		"another repository's token":      {nodeapi.CommandWorkspaceLaunch, []nodeapi.WorkspaceDelivery{aToken()}, "to a workspace of acme/other", "acme/other"},
 	} {
+		if c.repository == "" {
+			c.repository = "acme/web"
+		}
+
 		res, _, err := p.WorkspaceCommand(t.Context(), "n1", c.kind, nodeapi.WorkspaceCommand{Compute: "c1",
-			Network: network, Deliveries: c.deliveries}, WorkspaceDispatch{})
+			Network: network, Repository: c.repository,
+			Deliveries: c.deliveries}, WorkspaceDispatch{})
 		if err != nil || res.OK || !strings.Contains(res.Error, c.says) || res.Workspace == nil ||
 			!res.Workspace.NotAttempted {
 			t.Errorf("%s = %+v, %v; want it answered not attempted saying %q, before anything is queued", name, res,

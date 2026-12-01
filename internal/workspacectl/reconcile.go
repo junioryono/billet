@@ -633,7 +633,6 @@ func (c *Controller) computes(ctx context.Context) error {
 	}
 
 	c.forgetObservations(ids)
-	c.forgetTokens(ctx, ids)
 
 	return errors.Join(errs...)
 }
