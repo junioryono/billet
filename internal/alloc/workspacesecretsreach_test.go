@@ -36,7 +36,7 @@ func TestAReachIsReplacedOnlyFromWhatItWasProvedAgainst(t *testing.T) {
 		Repositories: []SecretRepository{thisRepository, web}})
 
 	// THE PRIOR AS A SET: its order is not the ledger's.
-	if err := a.ReplaceSecretRepositories(t.Context(), s.ID, []SecretRepository{web, thisRepository},
+	if _, _, err := a.ReplaceSecretRepositories(t.Context(), s.ID, []SecretRepository{web, thisRepository},
 		[]SecretRepository{thisRepository}, "test"); err != nil {
 		t.Fatalf("a change from the reach as it is: %v", err)
 	}
@@ -45,12 +45,12 @@ func TestAReachIsReplacedOnlyFromWhatItWasProvedAgainst(t *testing.T) {
 		t.Errorf("the reach is %v", got)
 	}
 
-	if err := a.ReplaceSecretRepositories(t.Context(), s.ID, []SecretRepository{thisRepository, web},
+	if _, _, err := a.ReplaceSecretRepositories(t.Context(), s.ID, []SecretRepository{thisRepository, web},
 		[]SecretRepository{thisRepository, web}, "test"); !errors.Is(err, ErrSecretReachMoved) {
 		t.Errorf("a change from a reach that moved: %v, want ErrSecretReachMoved", err)
 	}
 
-	if err := a.ReplaceSecretRepositories(t.Context(), s.ID, nil, []SecretRepository{web},
+	if _, _, err := a.ReplaceSecretRepositories(t.Context(), s.ID, nil, []SecretRepository{web},
 		"test"); !errors.Is(err, ErrSecretReachMoved) {
 		t.Errorf("a change from no reach: %v, want ErrSecretReachMoved", err)
 	}
@@ -59,7 +59,7 @@ func TestAReachIsReplacedOnlyFromWhatItWasProvedAgainst(t *testing.T) {
 		t.Errorf("a refused change left the reach %v", got)
 	}
 
-	if err := a.ReplaceSecretRepositories(t.Context(), s.ID, []SecretRepository{thisRepository}, nil,
+	if _, _, err := a.ReplaceSecretRepositories(t.Context(), s.ID, []SecretRepository{thisRepository}, nil,
 		"test"); err != nil {
 		t.Errorf("a change to no reach: %v", err)
 	}
@@ -79,8 +79,12 @@ func TestAReachChangeOfARepositorysOrARemovedSecretIsRefused(t *testing.T) {
 	repo := declare(t, a, DeclareSecretRequest{Scope: repoScope, Target: workspacesecret.TargetEnv, Name: "R"})
 
 	for name, err := range map[string]error{
-		"set":     a.SetSecretRepositories(t.Context(), repo.ID, PolicySelected, nil, "operator"),
-		"replace": a.ReplaceSecretRepositories(t.Context(), repo.ID, nil, nil, "operator"),
+		"set": a.SetSecretRepositories(t.Context(), repo.ID, PolicySelected, nil, "operator"),
+		"replace": func() error {
+			_, _, err := a.ReplaceSecretRepositories(t.Context(), repo.ID, nil, nil, "operator")
+
+			return err
+		}(),
 	} {
 		if !errors.Is(err, ErrSecretRefused) {
 			t.Errorf("%s a repository's reach: %v, want ErrSecretRefused", name, err)

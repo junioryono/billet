@@ -464,6 +464,9 @@ func (g *generator) members(t reflect.Type, withheld [][]string, props map[strin
 		}
 
 		schema := g.ref(f.Type)
+		if f.Tag.Get("nullable") == "false" {
+			schema = g.nonNull(f.Type)
+		}
 		if len(deeper) > 0 {
 			schema = g.without(f.Type, deeper)
 		}
@@ -480,4 +483,17 @@ func (g *generator) members(t reflect.Type, withheld [][]string, props map[strin
 			*required = append(*required, jsonName)
 		}
 	}
+}
+
+// nonNull is t's schema for a member a request must give and never as null: a
+// pointer's element, or a slice as an array.
+func (g *generator) nonNull(t reflect.Type) map[string]any {
+	switch t.Kind() {
+	case reflect.Pointer:
+		return g.ref(t.Elem())
+	case reflect.Slice:
+		return map[string]any{"type": "array", "items": g.ref(t.Elem())}
+	}
+
+	return g.ref(t)
 }

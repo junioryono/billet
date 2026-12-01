@@ -436,7 +436,7 @@ func (s *Server) guarded(next http.Handler) http.Handler {
 			h.Set("Strict-Transport-Security", "max-age=31536000")
 		}
 		limit := int64(maxRequestBody)
-		if n := api.BodyLimit(r.Method, r.URL.Path); n > limit {
+		if n := api.BodyLimit(r.Method, r.URL.EscapedPath()); n > limit {
 			limit = n
 		}
 

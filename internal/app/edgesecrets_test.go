@@ -155,8 +155,10 @@ func TestAValueSetThroughTheEdgeIsSealedAndRefusalsAreBilletsWords(t *testing.T)
 		t.Errorf("a name declared twice: %v, want 409 in billet's words", err)
 	}
 
-	if err := e.Remove(t.Context(), s.ID, "github octocat (1001)"); err != nil {
-		t.Fatalf("Remove: %v", err)
+	removed, err := e.Remove(t.Context(), s.ID, "github octocat (1001)")
+	if err != nil || removed.RemovedAt == "" || removed.ValueState != alloc.SecretUnset ||
+		removed.RemovedBy != "github octocat (1001)" {
+		t.Fatalf("Remove: %+v, %v, want the row as the removal left it", removed, err)
 	}
 
 	if _, err := e.SetValue(t.Context(), s.ID, workspacesecret.NewValue([]byte("v")), "x"); !errors.Is(err,

@@ -154,14 +154,18 @@ func (e *edgeSecrets) SetValue(ctx context.Context, id string, v workspacesecret
 	return version, secretError(err)
 }
 
-func (e *edgeSecrets) Remove(ctx context.Context, id, by string) error {
-	return secretError(e.a.RemoveSecret(ctx, id, by))
+func (e *edgeSecrets) Remove(ctx context.Context, id, by string) (alloc.WorkspaceSecret, error) {
+	s, err := e.a.RemovedSecret(ctx, id, by)
+
+	return s, secretError(err)
 }
 
 func (e *edgeSecrets) SetRepositories(ctx context.Context, id string, prior, repos []alloc.SecretRepository,
 	by string,
-) error {
-	return secretError(e.a.ReplaceSecretRepositories(ctx, id, prior, repos, by))
+) (alloc.WorkspaceSecret, []alloc.SecretRepository, error) {
+	s, reach, err := e.a.ReplaceSecretRepositories(ctx, id, prior, repos, by)
+
+	return s, reach, secretError(err)
 }
 
 func (e *edgeSecrets) RecordRefusal(ctx context.Context, scope workspacesecret.Scope,

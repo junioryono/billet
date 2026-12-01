@@ -353,26 +353,21 @@ func (w WorkspaceTokens) ProveRepositoryAdmin(ctx context.Context, req Workspace
 	}
 
 	// ADMIN ALONE, and its flags agreeing: a role whose push flag disagrees with
-	// whether it writes, or whose admin flag disagrees with whether it is admin, or
-	// whose admin flag is not a boolean, says nothing either way.
+	// whether it writes, or whose admin flag disagrees with whether it is admin, or a
+	// flag present as anything but true or false (null included), says nothing
+	// either way.
 	admin := role.permission == "admin"
 	writes := admin || role.permission == "write"
 
-	var adminFlag *bool
-
-	if len(role.admin) > 0 {
-		var flag bool
-		if err := json.Unmarshal(role.admin, &flag); err != nil {
-			return AdminProof{}, fmt.Errorf("%w: user %d's admin flag is not a boolean", errNoAnswer, req.UserID)
-		}
-
-		adminFlag = &flag
-	}
+	adminFlag, adminOK := flagOf(role.rawAdmin)
+	pushFlag, pushOK := flagOf(role.rawPush)
 
 	switch {
+	case !adminOK || !pushOK:
+		return AdminProof{}, fmt.Errorf("%w: user %d's flags are not booleans", errNoAnswer, req.UserID)
 	case adminFlag != nil && *adminFlag != admin:
 		return AdminProof{}, fmt.Errorf("%w: user %d's role and its admin flag disagree", errNoAnswer, req.UserID)
-	case role.push != nil && *role.push != writes:
+	case pushFlag != nil && *pushFlag != writes:
 		return AdminProof{}, fmt.Errorf("%w: user %d's role and its push flag disagree", errNoAnswer, req.UserID)
 	case !admin:
 		return AdminProof{}, fmt.Errorf("%w: user %d is not an admin of repository %d", ErrNotAdmin, req.UserID,
@@ -1106,9 +1101,28 @@ func (w WorkspaceTokens) permission(ctx context.Context, repositoryID int64, log
 type repositoryRole struct {
 	permission string
 	push       *bool
-	// admin is the admin flag as GitHub wrote it, read only by the admin proof, so a
-	// malformed one changes nothing the write proof decides.
-	admin json.RawMessage
+	// rawPush and rawAdmin are the flags as GitHub wrote them, read only by the
+	// admin proof, so a malformed one changes nothing the write proof decides.
+	rawPush, rawAdmin json.RawMessage
+}
+
+// flagOf is a flag GitHub wrote: absent (nil and true), a boolean, or anything else,
+// null included, which is no answer (false).
+func flagOf(raw json.RawMessage) (*bool, bool) {
+	switch strings.TrimSpace(string(raw)) {
+	case "":
+		return nil, true
+	case "true":
+		t := true
+
+		return &t, true
+	case "false":
+		f := false
+
+		return &f, true
+	}
+
+	return nil, false
 }
 
 // readRole is the collaborator permission, read by the repository's id, about the
@@ -1139,8 +1153,7 @@ func (w WorkspaceTokens) readRole(ctx context.Context, repositoryID int64, login
 		User       *struct {
 			ID          int64 `json:"id"`
 			Permissions *struct {
-				Push  *bool           `json:"push"`
-				Admin json.RawMessage `json:"admin"`
+				Push *bool `json:"push"`
 			} `json:"permissions"`
 		} `json:"user"`
 	}
@@ -1157,8 +1170,23 @@ func (w WorkspaceTokens) readRole(ctx context.Context, repositoryID int64, login
 
 	role := repositoryRole{permission: answer.Permission}
 	if p := answer.User.Permissions; p != nil {
-		role.push, role.admin = p.Push, p.Admin
+		role.push = p.Push
 	}
+
+	// THE FLAGS AS WRITTEN, read apart so the write proof's decoding stays its own.
+	var raw struct {
+		User struct {
+			Permissions struct {
+				Push  json.RawMessage `json:"push"`
+				Admin json.RawMessage `json:"admin"`
+			} `json:"permissions"`
+		} `json:"user"`
+	}
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return repositoryRole{}, fmt.Errorf("%w: the permission's answer was not one billet can read", errNoAnswer)
+	}
+
+	role.rawPush, role.rawAdmin = raw.User.Permissions.Push, raw.User.Permissions.Admin
 
 	return role, nil
 }

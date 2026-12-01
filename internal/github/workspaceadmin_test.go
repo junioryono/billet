@@ -68,6 +68,10 @@ func TestAnAdminAnswerThatContradictsItselfIsUndecided(t *testing.T) {
 			"permissions": map[string]any{"push": true, "admin": false}}},
 		"an admin flag that is no boolean": {"permission": "write", "user": map[string]any{"id": fakeUserID,
 			"permissions": map[string]any{"push": true, "admin": "yes"}}},
+		"an admin with a null push": {"permission": "admin", "user": map[string]any{"id": fakeUserID,
+			"permissions": map[string]any{"push": nil, "admin": true}}},
+		"a writer with a null admin flag": {"permission": "write", "user": map[string]any{"id": fakeUserID,
+			"permissions": map[string]any{"push": true, "admin": nil}}},
 	} {
 		f := newWorkspacesFake(t)
 		f.perm = perm

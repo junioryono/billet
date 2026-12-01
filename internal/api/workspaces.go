@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -455,9 +457,21 @@ func (a *API) getWorkspace(w http.ResponseWriter, r *http.Request, g *webauth.Gr
 	WriteJSON(w, http.StatusOK, ws)
 }
 
-// readBody reads a request's one JSON object, refusing a member it does not name.
+// readBody reads a request's one JSON object, refusing a member it does not name,
+// one named in another case (encoding/json matches names without regard to case)
+// and one named twice (it keeps the last).
 func readBody(r *http.Request, into any) *Refusal {
-	dec := json.NewDecoder(r.Body)
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		return &Refusal{http.StatusBadRequest, CodeBadRequest, "the body could not be read whole"}
+	}
+
+	if !exactMembers(body, into) {
+		return &Refusal{http.StatusBadRequest, CodeBadRequest,
+			"the body names a member this route does not read, or names one twice"}
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.DisallowUnknownFields()
 
 	if err := dec.Decode(into); err != nil {
@@ -544,4 +558,59 @@ func (a *API) requestWorkspace(
 
 		WriteJSON(w, http.StatusAccepted, ws)
 	}
+}
+
+// exactMembers reports whether body is a JSON object, or null, whose members each
+// name one of into's members exactly, as its json tags spell them, once.
+func exactMembers(body []byte, into any) bool {
+	names := map[string]bool{}
+
+	t := reflect.TypeOf(into)
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+
+	for i := range t.NumField() {
+		f := t.Field(i)
+		name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+
+		if f.IsExported() && name != "" && name != "-" {
+			names[name] = true
+		}
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(body))
+
+	tok, err := dec.Token()
+	if err != nil {
+		return false
+	}
+
+	if tok == nil {
+		return true
+	}
+
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		return false
+	}
+
+	seen := map[string]bool{}
+
+	for dec.More() {
+		tok, err := dec.Token()
+
+		key, ok := tok.(string)
+		if err != nil || !ok || !names[key] || seen[key] {
+			return false
+		}
+
+		seen[key] = true
+
+		var skip json.RawMessage
+		if err := dec.Decode(&skip); err != nil {
+			return false
+		}
+	}
+
+	return true
 }

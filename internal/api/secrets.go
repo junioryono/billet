@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,12 +27,14 @@ import (
 // repository's is declared, read, set and removed only by someone GitHub says is its
 // admin. Anything that grants (a declaration, a repository's value, a repository
 // added to an owner's reach) is proved before it is recorded, and could-not-tell
-// refuses; an owner narrowing or removing their own needs nothing but ownership. A
-// token billet minted is refused on every route: it was approved for workspaces,
-// and a secret's writer runs code in every workspace that receives it.
+// refuses; an owner narrowing or removing their own needs nothing but ownership.
 //
-// A REPOSITORY THE PERSON'S GRANT DOES NOT SEE IS NONE, before GitHub is asked about
-// it: the workspaces App reaches private repositories the person may not know of.
+// A PERSON SIGNED IN WITH GITHUB, and nobody else: a token billet minted was
+// approved for workspaces, and a secret's writer runs code in every workspace that
+// receives it; an issuer's session sees what its issuer grants, which can be more
+// than its linked GitHub account sees, and a repository the person's grant does not
+// see is none, before GitHub is asked about it, since the workspaces App reaches
+// private repositories the person may not know of.
 //
 // A VALUE IS NEVER ANSWERED. Every answer names declarations and their states.
 
@@ -71,10 +74,13 @@ type Secrets interface {
 	// SetValue seals and records the next version of a declaration's value,
 	// answering the version it recorded.
 	SetValue(ctx context.Context, id string, v workspacesecret.Value, by string) (int64, error)
-	Remove(ctx context.Context, id, by string) error
+	// Remove removes a declaration, answering it as its removal left it.
+	Remove(ctx context.Context, id, by string) (alloc.WorkspaceSecret, error)
 	// SetRepositories replaces an owner's reach, refusing with a *Refusal of 409
-	// when it is no longer prior, what the proofs were decided against.
-	SetRepositories(ctx context.Context, id string, prior, repos []alloc.SecretRepository, by string) error
+	// when it is no longer prior, what the proofs were decided against, and answers
+	// the declaration and its reach as the change left them.
+	SetRepositories(ctx context.Context, id string, prior, repos []alloc.SecretRepository, by string) (
+		alloc.WorkspaceSecret, []alloc.SecretRepository, error)
 	// RecordRefusal records a request GitHub's answer refused, by name, never a value.
 	RecordRefusal(ctx context.Context, scope workspacesecret.Scope, target workspacesecret.TargetKind, name, by,
 		why string) error
@@ -83,14 +89,17 @@ type Secrets interface {
 // The bounds a request is held to: how many repositories one owner's secret may be
 // given in one request, each proved through GitHub before anything is recorded; how
 // many declarations a listing answers; how many refusals one person's requests
-// record an hour, and how many requests one person makes a minute, since each may
-// ask GitHub through the installation every workspace's token is minted through, or
-// seal and rewrite a value; and how many people are counted at once.
+// record an hour; how many requests one person makes a minute, and how many reads of
+// GitHub their requests ask for, and every person's together, since each is a read
+// through the installation every workspace's token is minted through; and how many
+// people are counted at once.
 const (
 	maxOwnerRepositories = 16
 	secretsListed        = 500
 	refusalsPerHour      = 30
 	requestsPerMinute    = 60
+	proofsPerMinute      = 64
+	allProofsPerMinute   = 600
 	peopleCounted        = 4096
 )
 
@@ -101,6 +110,7 @@ const MaxSecretValueBody = (workspacesecret.MaxFileValue+2)/3*4 + 4<<10
 // BodyLimit is how much of a request's body its route reads when that is more than
 // the edge's default, and zero for every other route: PUT
 // /api/v1/secrets/{id}/value, its id a secret's, reads up to MaxSecretValueBody.
+// path is the request's escaped path, as the router reads its segments.
 func BodyLimit(method, path string) int64 {
 	if method != http.MethodPut {
 		return 0
@@ -113,6 +123,13 @@ func BodyLimit(method, path string) int64 {
 	}
 
 	return 0
+}
+
+// SecretReach is one repository an owner's secret reaches: GitHub's id for it, and
+// its owner/name as GitHub spelled it when it was proved.
+type SecretReach struct {
+	ID   int64  `json:"id"`
+	Name string `json:"name"`
 }
 
 // SecretDeclaration is one declaration as the API answers it: what a workspace
@@ -136,10 +153,10 @@ type SecretDeclaration struct {
 	StaleReason string `json:"stale_reason,omitempty"`
 	// Repositories are the repositories an owner's secret reaches, answered by a
 	// read of one declaration, a declaration and a change of its reach.
-	Repositories []string `json:"repositories,omitempty"`
-	DeclaredAt   string   `json:"declared_at"`
-	DeclaredBy   string   `json:"declared_by"`
-	RemovedAt    string   `json:"removed_at,omitempty"`
+	Repositories []SecretReach `json:"repositories,omitempty"`
+	DeclaredAt   string        `json:"declared_at"`
+	DeclaredBy   string        `json:"declared_by"`
+	RemovedAt    string        `json:"removed_at,omitempty"`
 }
 
 // SecretList is the declarations the caller may see for one repository: their own
@@ -170,32 +187,40 @@ type DeclareSecretBody struct {
 // SecretValueBody is a declaration's next value. Value is required: an empty value
 // is "", and a body without one, or with null, writes nothing.
 type SecretValueBody struct {
-	Value *string `json:"value"`
+	Value *string `json:"value" nullable:"false"`
 	// Encoding is text (the default) or base64, standard and padded with no line
 	// breaks, for a file whose bytes are not text.
 	Encoding string `json:"encoding,omitempty"`
 }
 
-// SecretRepositoriesBody replaces the repositories an owner's secret reaches; an
-// empty list reaches none.
+// SecretRepositoriesBody replaces the repositories an owner's secret reaches: those
+// it reaches already that Keep names by GitHub's id, kept without asking GitHub, and
+// those Add names by owner/name, each proved. Keep is required; empty, with nothing
+// added, it reaches none.
 type SecretRepositoriesBody struct {
-	Repositories []string `json:"repositories"`
+	Keep []int64  `json:"keep" nullable:"false"`
+	Add  []string `json:"add,omitempty"`
 }
 
 // SecretOps decides who may act on which workspace secret, and acts through the
 // backend.
 type SecretOps struct {
-	s        Secrets
-	now      func() time.Time
-	refusals perPerson
-	requests perPerson
+	s         Secrets
+	refusals  perPerson
+	requests  perPerson
+	proofs    perPerson
+	allProofs perPerson
 }
 
 // NewSecretOps is the operations over s on clock now; nil s is an edge that offers no
 // secrets.
 func NewSecretOps(s Secrets, now func() time.Time) *SecretOps {
-	return &SecretOps{s: s, now: now, refusals: perPerson{span: time.Hour, limit: refusalsPerHour},
-		requests: perPerson{span: time.Minute, limit: requestsPerMinute}}
+	return &SecretOps{s: s,
+		refusals:  perPerson{now: now, span: time.Hour, limit: refusalsPerHour},
+		requests:  perPerson{now: now, span: time.Minute, limit: requestsPerMinute},
+		proofs:    perPerson{now: now, span: time.Minute, limit: proofsPerMinute},
+		allProofs: perPerson{now: now, span: time.Minute, limit: allProofsPerMinute},
+	}
 }
 
 var (
@@ -203,6 +228,8 @@ var (
 		"this control plane's edge offers no workspace secrets"}
 	refuseTokenSecrets = &Refusal{http.StatusForbidden, CodeForbidden,
 		"this token was approved for workspaces; workspace secrets are written with a session"}
+	refuseSecretsGitHub = &Refusal{http.StatusForbidden, CodeForbidden,
+		"workspace secrets are written by a person signed in with GitHub; sign in with GitHub"}
 	refuseNoSecret         = &Refusal{http.StatusNotFound, CodeNotFound, "no such workspace secret"}
 	refuseSecretUnreadable = &Refusal{http.StatusServiceUnavailable, CodeUnavailable,
 		"the workspace secret could not be read or recorded just now; try again"}
@@ -216,11 +243,14 @@ var (
 		"too many workspace secret requests just now; try again in a minute"}
 )
 
-// perPerson counts what each person does in a window of span, at most limit each:
-// the refusals their requests record in the audit, so a person GitHub refuses cannot
-// grow the record by asking again, and their requests. Past peopleCounted people in
-// one window, a person not yet counted is refused too, never let through uncounted.
+// perPerson counts what each key does in a window of span, at most limit each: the
+// refusals a person's requests record in the audit, so a person GitHub refuses cannot
+// grow the record by asking again; their requests; and the reads of GitHub they ask
+// for. Past peopleCounted keys in one window, one not yet counted is refused too,
+// never let through uncounted. The clock is read under the lock, so a window never
+// moves back.
 type perPerson struct {
+	now   func() time.Time
 	span  time.Duration
 	limit int
 
@@ -230,11 +260,11 @@ type perPerson struct {
 }
 
 // take says whether key's next one is within its limit, and counts it if so.
-func (b *perPerson) take(key string, now time.Time) bool {
+func (b *perPerson) take(key string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	if b.counts == nil || now.Sub(b.start) >= b.span || now.Before(b.start) {
+	if now := b.now(); b.counts == nil || now.Sub(b.start) >= b.span {
 		b.start, b.counts = now, map[string]int{}
 	}
 
@@ -258,44 +288,78 @@ type secretPerson struct {
 
 func (p secretPerson) actor() string { return fmt.Sprintf("github %s (%d)", p.Login, p.ID) }
 
-// person is the person a grant acts for, counted against their requests a minute,
-// or why it may not touch secrets now.
-func (o *SecretOps) person(g *webauth.Grant) (secretPerson, *Refusal) {
-	p, refused := o.identify(g)
-	if refused != nil {
-		return secretPerson{}, refused
-	}
+func (p secretPerson) key() string { return strconv.FormatInt(p.ID, 10) }
 
-	if !o.requests.take(strconv.FormatInt(p.ID, 10), o.now()) {
-		return secretPerson{}, refuseTooMany
-	}
-
-	return p, nil
-}
-
-// identify is the person a grant acts for, or why it may not touch secrets at all,
-// asking nothing and counting nothing: what a route checks before it reads a body.
-func (o *SecretOps) identify(g *webauth.Grant) (secretPerson, *Refusal) {
+// admit is the person a grant acts for, counted against their requests a minute, or
+// why it may not touch secrets now: what every route asks first, before it reads a
+// query or a body.
+func (o *SecretOps) admit(g *webauth.Grant) (secretPerson, *Refusal) {
 	switch {
 	case o == nil || o.s == nil:
 		return secretPerson{}, refuseSecretsNotOffered
 	case g.IsToken():
 		return secretPerson{}, refuseTokenSecrets
+	case g.Principal.Kind != webauth.KindGitHub:
+		return secretPerson{}, refuseSecretsGitHub
 	}
 
 	id, ok := g.Principal.GitHubID()
 	login, named := g.Principal.GitHubLogin()
 
 	if !ok || !named || id <= 0 {
-		return secretPerson{}, refuseNotGitHub
+		return secretPerson{}, refuseSecretsGitHub
 	}
 
-	return secretPerson{ID: id, Login: login, sees: g.Scope()}, nil
+	p := secretPerson{ID: id, Login: login, sees: g.Scope()}
+
+	if !o.requests.take(p.key()) {
+		return secretPerson{}, refuseTooMany
+	}
+
+	return p, nil
+}
+
+// errTooManyProofs is a read of GitHub past the person's budget, or everyone's.
+var errTooManyProofs = errors.New("api: too many reads of GitHub just now")
+
+// ask charges one read of GitHub to the person and to everyone's, or refuses it.
+func (o *SecretOps) ask(p secretPerson) error {
+	if !o.proofs.take(p.key()) || !o.allProofs.take("") {
+		return errTooManyProofs
+	}
+
+	return nil
+}
+
+func (o *SecretOps) resolve(ctx context.Context, p secretPerson, repository string) (SecretRepository, error) {
+	if err := o.ask(p); err != nil {
+		return SecretRepository{}, err
+	}
+
+	return o.s.Resolve(ctx, repository)
+}
+
+func (o *SecretOps) proveAdmin(ctx context.Context, p secretPerson, r SecretRepository) error {
+	if err := o.ask(p); err != nil {
+		return err
+	}
+
+	return o.s.ProveAdmin(ctx, r, p.ID)
+}
+
+func (o *SecretOps) proveWriter(ctx context.Context, p secretPerson, r SecretRepository) error {
+	if err := o.ask(p); err != nil {
+		return err
+	}
+
+	return o.s.ProveWriter(ctx, r, p.ID)
 }
 
 // proofRefusal is a proof's error as the person is told it.
 func proofRefusal(err error, needs string) *Refusal {
 	switch {
+	case errors.Is(err, errTooManyProofs):
+		return refuseTooMany
 	case errors.Is(err, ErrNoRepository):
 		return refuseNoRepository
 	case errors.Is(err, ErrNotProved):
@@ -349,7 +413,7 @@ func declaration(s *alloc.WorkspaceSecret, repos []alloc.SecretRepository) Secre
 	}
 
 	for _, r := range repos {
-		d.Repositories = append(d.Repositories, r.Name)
+		d.Repositories = append(d.Repositories, SecretReach{ID: r.ID, Name: r.Name})
 	}
 
 	return d
@@ -363,7 +427,7 @@ func (o *SecretOps) admin(ctx context.Context, p secretPerson, s *alloc.Workspac
 		return refuseNoRepository
 	}
 
-	ref, err := o.s.Resolve(ctx, s.ScopeName)
+	ref, err := o.resolve(ctx, p, s.ScopeName)
 	if err != nil {
 		return proofRefusal(err, "an admin of "+s.ScopeName)
 	}
@@ -373,7 +437,7 @@ func (o *SecretOps) admin(ctx context.Context, p secretPerson, s *alloc.Workspac
 		return refuseUnproved
 	}
 
-	if err := o.s.ProveAdmin(ctx, ref, p.ID); err != nil {
+	if err := o.proveAdmin(ctx, p, ref); err != nil {
 		return proofRefusal(err, "an admin of "+s.ScopeName)
 	}
 
@@ -406,6 +470,11 @@ func (o *SecretOps) mine(ctx context.Context, p secretPerson, id string, act sec
 		return alloc.WorkspaceSecret{}, secretRefusal(err)
 	}
 
+	// A REMOVED ONE TAKES NO WRITE, whoever asks, before GitHub is asked anything.
+	if act == actWrite && s.RemovedAt != "" {
+		return alloc.WorkspaceSecret{}, refuseNoSecret
+	}
+
 	switch s.Scope.Kind {
 	case workspacesecret.ScopeOwner:
 		if s.Scope.User != p.ID {
@@ -431,10 +500,6 @@ func (o *SecretOps) mine(ctx context.Context, p secretPerson, id string, act sec
 		return alloc.WorkspaceSecret{}, refuseNoSecret
 	}
 
-	if act == actWrite && s.RemovedAt != "" {
-		return alloc.WorkspaceSecret{}, refuseNoSecret
-	}
-
 	return s, nil
 }
 
@@ -443,18 +508,13 @@ func isSecretID(id string) bool {
 	return len(id) == 32 && strings.Trim(id, "0123456789abcdef") == ""
 }
 
-// List is the declarations the person may see for a repository.
-func (o *SecretOps) List(ctx context.Context, g *webauth.Grant, repository string) (SecretList, *Refusal) {
-	p, refused := o.person(g)
-	if refused != nil {
-		return SecretList{}, refused
-	}
-
+// list is the declarations the person may see for a repository.
+func (o *SecretOps) list(ctx context.Context, p secretPerson, repository string) (SecretList, *Refusal) {
 	if !p.sees.Sees(repository) {
 		return SecretList{}, refuseNoRepository
 	}
 
-	ref, err := o.s.Resolve(ctx, repository)
+	ref, err := o.resolve(ctx, p, repository)
 	if err != nil {
 		return SecretList{}, proofRefusal(err, "able to read that repository")
 	}
@@ -466,9 +526,7 @@ func (o *SecretOps) List(ctx context.Context, g *webauth.Grant, repository strin
 		return SecretList{}, refuseSecretUnreadable
 	}
 
-	err = o.s.ProveAdmin(ctx, ref, p.ID)
-
-	switch {
+	switch err := o.proveAdmin(ctx, p, ref); {
 	case err == nil:
 		out.RepositoryAdmin = true
 	case !errors.Is(err, ErrNotProved):
@@ -499,13 +557,8 @@ func (o *SecretOps) List(ctx context.Context, g *webauth.Grant, repository strin
 	return out, nil
 }
 
-// Get is one declaration the person may see, with an owner's reach.
-func (o *SecretOps) Get(ctx context.Context, g *webauth.Grant, id string) (SecretDeclaration, *Refusal) {
-	p, refused := o.person(g)
-	if refused != nil {
-		return SecretDeclaration{}, refused
-	}
-
+// get is one declaration the person may see, with an owner's reach.
+func (o *SecretOps) get(ctx context.Context, p secretPerson, id string) (SecretDeclaration, *Refusal) {
 	s, refused := o.mine(ctx, p, id, actRead)
 	if refused != nil {
 		return SecretDeclaration{}, refused
@@ -523,37 +576,32 @@ func (o *SecretOps) Get(ctx context.Context, g *webauth.Grant, id string) (Secre
 	return declaration(&s, repos), nil
 }
 
-// reach resolves and proves the repositories an owner's secret is to reach: at most
-// maxOwnerRepositories, all of organisation (or the first's when it is zero). One it
-// reaches already (current, by GitHub's spelling) is kept as it is, asking GitHub
-// nothing; each other is one the person's grant sees and GitHub says they may write
-// to.
-func (o *SecretOps) reach(ctx context.Context, p secretPerson, names []string, organisation int64,
-	current []alloc.SecretRepository, empty bool,
+// add resolves and proves repositories an owner's secret is to reach besides those
+// kept: at most maxOwnerRepositories in all, all of organisation (or the first's
+// when it is zero), each one the person's grant sees and GitHub says they may write
+// to. One that resolves to a repository kept already is that one, and asks for no
+// proof.
+func (o *SecretOps) add(ctx context.Context, p secretPerson, names []string, organisation int64,
+	kept []alloc.SecretRepository,
 ) ([]alloc.SecretRepository, int64, *Refusal) {
-	if (len(names) == 0 && !empty) || len(names) > maxOwnerRepositories {
+	if len(kept)+len(names) > maxOwnerRepositories {
 		return nil, organisation, &Refusal{http.StatusBadRequest, CodeBadRequest,
-			fmt.Sprintf("an owner's secret reaches 1 to %d repositories, named in one request", maxOwnerRepositories)}
+			fmt.Sprintf("an owner's secret reaches at most %d repositories, named in one request", maxOwnerRepositories)}
 	}
 
-	repos := make([]alloc.SecretRepository, 0, len(names))
+	repos := slices.Clone(kept)
 	seen := map[int64]bool{}
 
+	for _, r := range kept {
+		seen[r.ID] = true
+	}
+
 	for _, name := range names {
-		if i := retained(current, name); i >= 0 {
-			if !seen[current[i].ID] {
-				seen[current[i].ID] = true
-				repos = append(repos, current[i])
-			}
-
-			continue
-		}
-
 		if !p.sees.Sees(name) {
 			return nil, organisation, refuseNoRepository
 		}
 
-		ref, err := o.s.Resolve(ctx, name)
+		ref, err := o.resolve(ctx, p, name)
 		if err != nil {
 			return nil, organisation, proofRefusal(err, "able to write to that repository")
 		}
@@ -573,7 +621,7 @@ func (o *SecretOps) reach(ctx context.Context, p secretPerson, names []string, o
 
 		seen[ref.ID] = true
 
-		if err := o.s.ProveWriter(ctx, ref, p.ID); err != nil {
+		if err := o.proveWriter(ctx, p, ref); err != nil {
 			return nil, organisation, proofRefusal(err, "able to write to "+ref.Name)
 		}
 
@@ -583,18 +631,6 @@ func (o *SecretOps) reach(ctx context.Context, p secretPerson, names []string, o
 	return repos, organisation, nil
 }
 
-// retained is the index in current of the repository name names, as GitHub spelled
-// it when it was proved, or -1.
-func retained(current []alloc.SecretRepository, name string) int {
-	for i := range current {
-		if strings.EqualFold(current[i].Name, name) {
-			return i
-		}
-	}
-
-	return -1
-}
-
 // record records a refusal GitHub's answer decided, for a scope and a name the rules
 // accepted, within the person's hourly budget; one that cannot be recorded leaves
 // the refusal as it was.
@@ -602,7 +638,7 @@ func (o *SecretOps) record(ctx context.Context, refused *Refusal, scope workspac
 	target workspacesecret.TargetKind, name string, p secretPerson,
 ) {
 	if refused == nil || refused.Status != http.StatusForbidden || scope.Validate() != nil ||
-		!o.refusals.take(strconv.FormatInt(p.ID, 10), o.now()) {
+		!o.refusals.take(p.key()) {
 		return
 	}
 
@@ -610,16 +646,11 @@ func (o *SecretOps) record(ctx context.Context, refused *Refusal, scope workspac
 	_ = o.s.RecordRefusal(ctx, scope, target, name, p.actor(), refused.Message)
 }
 
-// Declare records one declaration, with no value, once GitHub proves the person may
+// declare records one declaration, with no value, once GitHub proves the person may
 // make it.
-func (o *SecretOps) Declare(ctx context.Context, g *webauth.Grant, req DeclareSecretBody) (SecretDeclaration,
+func (o *SecretOps) declare(ctx context.Context, p secretPerson, req DeclareSecretBody) (SecretDeclaration,
 	*Refusal,
 ) {
-	p, refused := o.person(g)
-	if refused != nil {
-		return SecretDeclaration{}, refused
-	}
-
 	if (req.Env == "") == (req.File == "") {
 		return SecretDeclaration{}, &Refusal{http.StatusBadRequest, CodeBadRequest,
 			"a declaration names exactly one of env and file"}
@@ -648,26 +679,26 @@ func (o *SecretOps) Declare(ctx context.Context, g *webauth.Grant, req DeclareSe
 			return SecretDeclaration{}, refuseNoRepository
 		}
 
-		ref, err := o.s.Resolve(ctx, req.Repository)
+		ref, err := o.resolve(ctx, p, req.Repository)
 		if err != nil {
 			return SecretDeclaration{}, proofRefusal(err, "an admin of that repository")
 		}
 
 		d.Scope, d.ScopeName = workspacesecret.Repository(ref.ID), ref.Name
 
-		if err := o.s.ProveAdmin(ctx, ref, p.ID); err != nil {
+		if err := o.proveAdmin(ctx, p, ref); err != nil {
 			refused := proofRefusal(err, "an admin of "+ref.Name)
 			o.record(ctx, refused, d.Scope, target, name, p)
 
 			return SecretDeclaration{}, refused
 		}
 	case workspacesecret.ScopeOwner:
-		if req.Repository != "" {
+		if req.Repository != "" || len(req.Repositories) == 0 {
 			return SecretDeclaration{}, &Refusal{http.StatusBadRequest, CodeBadRequest,
-				"an owner's secret names the repositories it reaches, not one repository"}
+				"an owner's secret names the repositories it reaches, at least one, and not one repository"}
 		}
 
-		repos, org, refused := o.reach(ctx, p, req.Repositories, 0, nil, false)
+		repos, org, refused := o.add(ctx, p, req.Repositories, 0, nil)
 		if refused != nil {
 			o.record(ctx, refused, workspacesecret.Owner(org, p.ID), target, name, p)
 
@@ -721,15 +752,10 @@ func secretBytes(req SecretValueBody) ([]byte, *Refusal) {
 	return nil, &Refusal{http.StatusBadRequest, CodeBadRequest, "encoding is text or base64"}
 }
 
-// SetValue seals the next version of a declaration's value.
-func (o *SecretOps) SetValue(ctx context.Context, g *webauth.Grant, id string, req SecretValueBody) (
+// setValue seals the next version of a declaration's value.
+func (o *SecretOps) setValue(ctx context.Context, p secretPerson, id string, req SecretValueBody) (
 	SecretDeclaration, *Refusal,
 ) {
-	p, refused := o.person(g)
-	if refused != nil {
-		return SecretDeclaration{}, refused
-	}
-
 	raw, refused := secretBytes(req)
 	if refused != nil {
 		return SecretDeclaration{}, refused
@@ -758,42 +784,30 @@ func (o *SecretOps) SetValue(ctx context.Context, g *webauth.Grant, id string, r
 	return declaration(&s, nil), nil
 }
 
-// Remove removes a declaration and erases its value.
-func (o *SecretOps) Remove(ctx context.Context, g *webauth.Grant, id string) (SecretDeclaration, *Refusal) {
-	p, refused := o.person(g)
-	if refused != nil {
-		return SecretDeclaration{}, refused
-	}
-
+// remove removes a declaration and erases its value.
+func (o *SecretOps) remove(ctx context.Context, p secretPerson, id string) (SecretDeclaration, *Refusal) {
 	s, refused := o.mine(ctx, p, id, actWrite)
 	if refused != nil {
 		return SecretDeclaration{}, refused
 	}
 
-	if err := o.s.Remove(ctx, s.ID, p.actor()); err != nil {
+	removed, err := o.s.Remove(ctx, s.ID, p.actor())
+	if err != nil {
 		return SecretDeclaration{}, secretRefusal(err)
 	}
 
-	// REMOVED, AS THIS REQUEST RECORDED IT: the time is the edge's own reading.
-	s.RemovedAt = o.now().UTC().Format(time.RFC3339)
-
-	return declaration(&s, nil), nil
+	return declaration(&removed, nil), nil
 }
 
-// SetRepositories replaces the repositories an owner's own secret reaches, proving
-// only those it did not reach already, and recording only if its reach is still
-// what the proofs were decided against.
-func (o *SecretOps) SetRepositories(ctx context.Context, g *webauth.Grant, id string,
-	req SecretRepositoriesBody,
+// setRepositories replaces the repositories an owner's own secret reaches: those it
+// reaches already that the request keeps by id, asking GitHub nothing, and those it
+// adds, each proved; recorded only if its reach is still what the proofs were
+// decided against.
+func (o *SecretOps) setRepositories(ctx context.Context, p secretPerson, id string, req SecretRepositoriesBody,
 ) (SecretDeclaration, *Refusal) {
-	p, refused := o.person(g)
-	if refused != nil {
-		return SecretDeclaration{}, refused
-	}
-
-	if req.Repositories == nil {
+	if req.Keep == nil {
 		return SecretDeclaration{}, &Refusal{http.StatusBadRequest, CodeBadRequest,
-			"repositories is required; an empty list reaches none"}
+			"keep is required: the ids of the repositories to keep, or an empty list"}
 	}
 
 	s, refused := o.mine(ctx, p, id, actWrite)
@@ -811,23 +825,64 @@ func (o *SecretOps) SetRepositories(ctx context.Context, g *webauth.Grant, id st
 		return SecretDeclaration{}, refuseSecretUnreadable
 	}
 
-	repos, _, refused := o.reach(ctx, p, req.Repositories, s.Scope.Organisation, current, true)
+	var kept []alloc.SecretRepository
+
+	for _, keep := range req.Keep {
+		i := slices.IndexFunc(current, func(r alloc.SecretRepository) bool { return r.ID == keep })
+		if i < 0 {
+			return SecretDeclaration{}, &Refusal{http.StatusConflict, CodeConflict,
+				"keep names a repository the secret does not reach; read it and try again"}
+		}
+
+		if !slices.ContainsFunc(kept, func(r alloc.SecretRepository) bool { return r.ID == keep }) {
+			kept = append(kept, current[i])
+		}
+	}
+
+	repos, _, refused := o.add(ctx, p, req.Add, s.Scope.Organisation, kept)
 	if refused != nil {
 		o.record(ctx, refused, s.Scope, s.Target, s.Name, p)
 
 		return SecretDeclaration{}, refused
 	}
 
-	if err := o.s.SetRepositories(ctx, s.ID, current, repos, p.actor()); err != nil {
+	after, reach, err := o.s.SetRepositories(ctx, s.ID, current, repos, p.actor())
+	if err != nil {
 		return SecretDeclaration{}, secretRefusal(err)
 	}
 
-	return declaration(&s, repos), nil
+	return declaration(&after, reach), nil
 }
 
-// The secret routes' handlers.
+// The secret routes' handlers. Each admits its person before it reads a query or a
+// body, so a refused or exhausted one costs a decode of nothing.
 
-func (a *API) listSecrets(w http.ResponseWriter, r *http.Request, g *webauth.Grant) {
+func (a *API) secretRoute(
+	h func(w http.ResponseWriter, r *http.Request, p secretPerson),
+) func(http.ResponseWriter, *http.Request, *webauth.Grant) {
+	return func(w http.ResponseWriter, r *http.Request, g *webauth.Grant) {
+		p, refused := a.secrets.admit(g)
+		if refused != nil {
+			a.writeRefusal(w, refused)
+
+			return
+		}
+
+		h(w, r, p)
+	}
+}
+
+func (a *API) answer(w http.ResponseWriter, status int, v any, refused *Refusal) {
+	if refused != nil {
+		a.writeRefusal(w, refused)
+
+		return
+	}
+
+	WriteJSON(w, status, v)
+}
+
+func (a *API) listSecrets(w http.ResponseWriter, r *http.Request, p secretPerson) {
 	q := r.URL.Query()
 	if len(q["repository"]) != 1 {
 		WriteError(w, http.StatusBadRequest, CodeBadRequest, "repository is given once, as owner/name")
@@ -835,98 +890,52 @@ func (a *API) listSecrets(w http.ResponseWriter, r *http.Request, g *webauth.Gra
 		return
 	}
 
-	list, refused := a.secrets.List(r.Context(), g, q.Get("repository"))
-	if refused != nil {
-		a.writeRefusal(w, refused)
-
-		return
-	}
-
-	WriteJSON(w, http.StatusOK, list)
+	list, refused := a.secrets.list(r.Context(), p, q.Get("repository"))
+	a.answer(w, http.StatusOK, list, refused)
 }
 
-func (a *API) getSecret(w http.ResponseWriter, r *http.Request, g *webauth.Grant) {
-	d, refused := a.secrets.Get(r.Context(), g, r.PathValue("id"))
-	if refused != nil {
-		a.writeRefusal(w, refused)
-
-		return
-	}
-
-	WriteJSON(w, http.StatusOK, d)
+func (a *API) getSecret(w http.ResponseWriter, r *http.Request, p secretPerson) {
+	d, refused := a.secrets.get(r.Context(), p, r.PathValue("id"))
+	a.answer(w, http.StatusOK, d, refused)
 }
 
-// secretBody reads a secret route's body once the grant is one that may touch
-// secrets at all, so a token's or a stranger's body is never decoded.
-func (a *API) secretBody(r *http.Request, g *webauth.Grant, into any) *Refusal {
-	if _, refused := a.secrets.identify(g); refused != nil {
-		return refused
-	}
-
-	return readBody(r, into)
-}
-
-func (a *API) declareSecret(w http.ResponseWriter, r *http.Request, g *webauth.Grant) {
+func (a *API) declareSecret(w http.ResponseWriter, r *http.Request, p secretPerson) {
 	var req DeclareSecretBody
-	if refused := a.secretBody(r, g, &req); refused != nil {
+	if refused := readBody(r, &req); refused != nil {
 		a.writeRefusal(w, refused)
 
 		return
 	}
 
-	d, refused := a.secrets.Declare(r.Context(), g, req)
-	if refused != nil {
-		a.writeRefusal(w, refused)
-
-		return
-	}
-
-	WriteJSON(w, http.StatusCreated, d)
+	d, refused := a.secrets.declare(r.Context(), p, req)
+	a.answer(w, http.StatusCreated, d, refused)
 }
 
-func (a *API) setSecretValue(w http.ResponseWriter, r *http.Request, g *webauth.Grant) {
+func (a *API) setSecretValue(w http.ResponseWriter, r *http.Request, p secretPerson) {
 	var req SecretValueBody
-	if refused := a.secretBody(r, g, &req); refused != nil {
+	if refused := readBody(r, &req); refused != nil {
 		a.writeRefusal(w, refused)
 
 		return
 	}
 
-	d, refused := a.secrets.SetValue(r.Context(), g, r.PathValue("id"), req)
-	if refused != nil {
-		a.writeRefusal(w, refused)
-
-		return
-	}
-
-	WriteJSON(w, http.StatusOK, d)
+	d, refused := a.secrets.setValue(r.Context(), p, r.PathValue("id"), req)
+	a.answer(w, http.StatusOK, d, refused)
 }
 
-func (a *API) removeSecret(w http.ResponseWriter, r *http.Request, g *webauth.Grant) {
-	d, refused := a.secrets.Remove(r.Context(), g, r.PathValue("id"))
-	if refused != nil {
-		a.writeRefusal(w, refused)
-
-		return
-	}
-
-	WriteJSON(w, http.StatusOK, d)
+func (a *API) removeSecret(w http.ResponseWriter, r *http.Request, p secretPerson) {
+	d, refused := a.secrets.remove(r.Context(), p, r.PathValue("id"))
+	a.answer(w, http.StatusOK, d, refused)
 }
 
-func (a *API) setSecretRepositories(w http.ResponseWriter, r *http.Request, g *webauth.Grant) {
+func (a *API) setSecretRepositories(w http.ResponseWriter, r *http.Request, p secretPerson) {
 	var req SecretRepositoriesBody
-	if refused := a.secretBody(r, g, &req); refused != nil {
+	if refused := readBody(r, &req); refused != nil {
 		a.writeRefusal(w, refused)
 
 		return
 	}
 
-	d, refused := a.secrets.SetRepositories(r.Context(), g, r.PathValue("id"), req)
-	if refused != nil {
-		a.writeRefusal(w, refused)
-
-		return
-	}
-
-	WriteJSON(w, http.StatusOK, d)
+	d, refused := a.secrets.setRepositories(r.Context(), p, r.PathValue("id"), req)
+	a.answer(w, http.StatusOK, d, refused)
 }

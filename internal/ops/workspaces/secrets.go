@@ -31,8 +31,24 @@ import (
 // secretsListLimit is how many declarations or events a listing shows.
 const secretsListLimit = 500
 
-// secrets is `billet workspaces secrets`.
+// secrets is `billet workspaces secrets`. No error it answers carries an argument
+// shaped as an id back: what was typed as one may have been a credential.
 func secrets(ctx context.Context, env cli.Env, args []string) error {
+	err := dispatchSecrets(ctx, env, args)
+
+	for _, arg := range args {
+		if isSecretID(arg) {
+			err = withoutID(err, arg)
+		}
+	}
+
+	return err
+}
+
+// isSecretID is 32 lowercase hexadecimal digits.
+func isSecretID(s string) bool { return len(s) == 32 && strings.Trim(s, "0123456789abcdef") == "" }
+
+func dispatchSecrets(ctx context.Context, env cli.Env, args []string) error {
 	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
 		return listSecrets(ctx, env, args)
 	}
@@ -107,7 +123,7 @@ func listSecrets(ctx context.Context, env cli.Env, args []string) error {
 	cfgPath := cli.AddConfigFlag(fs)
 	scopeFlag := fs.String("scope", "", "repository:<id> or owner:<organisation id>:<user id>; every scope when omitted")
 
-	if err := cli.Parse(fs, args); err != nil {
+	if err := noArguments(fs, args, "billet workspaces secrets ls [--scope S]"); err != nil {
 		return err
 	}
 
@@ -228,7 +244,7 @@ func declareSecret(ctx context.Context, env cli.Env, args []string) error {
 	var repos repositoriesFlag
 	fs.Var(&repos, "repo", "a repository an owner's secret reaches, <id>:<owner/name>; repeat it for each")
 
-	if err := cli.Parse(fs, args); err != nil {
+	if err := noArguments(fs, args, "billet workspaces secrets declare --scope S (--env NAME | --file PATH) ..."); err != nil {
 		return err
 	}
 
@@ -239,8 +255,9 @@ func declareSecret(ctx context.Context, env cli.Env, args []string) error {
 
 	// A REPOSITORY'S SECRET NAMES ITS REPOSITORY AS owner/name: every later proof
 	// through the API resolves it by that name and compares GitHub's id with the scope.
-	if _, _, ok := config.SplitRepository(*scopeName); scope.Kind == workspacesecret.ScopeRepository && !ok {
-		return errors.New("a repository's secret needs --scope-name owner/name, the repository its id names")
+	if scope.Kind == workspacesecret.ScopeRepository && config.CheckRepository(*scopeName) != nil {
+		return errors.New("a repository's secret needs --scope-name owner/name, the repository its id names, " +
+			"written as GitHub writes it")
 	}
 
 	target, name := workspacesecret.TargetEnv, *envName
@@ -438,7 +455,7 @@ func auditSecrets(ctx context.Context, env cli.Env, args []string) error {
 	scopeFlag := fs.String("scope", "", "repository:<id> or owner:<organisation id>:<user id>; every scope when omitted")
 	limit := fs.Int("limit", 100, "how many events, newest first")
 
-	if err := cli.Parse(fs, args); err != nil {
+	if err := noArguments(fs, args, "billet workspaces secrets audit [--scope S] [--limit N]"); err != nil {
 		return err
 	}
 
@@ -479,22 +496,15 @@ func auditSecrets(ctx context.Context, env cli.Env, args []string) error {
 	return w.Flush()
 }
 
-// oneSecretID is a command's one declaration id, before or among its flags.
-func oneSecretID(fs *flag.FlagSet, args []string, usage string) (string, error) {
-	var id string
-
-	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-		id, args = args[0], args[1:]
-	}
-
-	// NOTHING GIVEN IS QUOTED BACK: a value written by mistake where the id or a flag
-	// belongs must not reach a terminal or a log, and the flag package prints an
-	// unknown flag's name, so it prints nothing here. The id may stand among the
-	// flags, so the flags after it are parsed too.
+// quietParser parses a secrets command's flags quoting nothing it was given: a
+// value written by mistake where an id or a flag belongs must not reach a terminal
+// or a log, and the flag package prints an unknown flag's name, so it prints nothing
+// here but the usage asked for.
+func quietParser(fs *flag.FlagSet, usage string) func(args []string) error {
 	out := fs.Output()
 	fs.SetOutput(io.Discard)
 
-	parse := func(args []string) error {
+	return func(args []string) error {
 		err := fs.Parse(args)
 		if errors.Is(err, flag.ErrHelp) {
 			fs.SetOutput(out)
@@ -510,6 +520,49 @@ func oneSecretID(fs *flag.FlagSet, args []string, usage string) (string, error) 
 
 		return nil
 	}
+}
+
+// noArguments parses a command that takes flags alone, quoting nothing it was given.
+func noArguments(fs *flag.FlagSet, args []string, usage string) error {
+	if err := quietParser(fs, usage)(args); err != nil {
+		return err
+	}
+
+	if fs.NArg() > 0 {
+		return fmt.Errorf("usage: %s (no arguments but its flags)", usage)
+	}
+
+	return nil
+}
+
+// withoutID is err with every occurrence of id in its words replaced, keeping what
+// it wraps: an id is what the operator typed, and a credential typed where the id
+// belongs must not come back in an error.
+func withoutID(err error, id string) error {
+	if err == nil || id == "" || !strings.Contains(err.Error(), id) {
+		return err
+	}
+
+	return &unquoted{err: err, words: strings.ReplaceAll(err.Error(), id, "<id>")}
+}
+
+type unquoted struct {
+	err   error
+	words string
+}
+
+func (u *unquoted) Error() string { return u.words }
+func (u *unquoted) Unwrap() error { return u.err }
+
+// oneSecretID is a command's one declaration id, before or among its flags.
+func oneSecretID(fs *flag.FlagSet, args []string, usage string) (string, error) {
+	var id string
+
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		id, args = args[0], args[1:]
+	}
+
+	parse := quietParser(fs, usage)
 
 	if err := parse(args); err != nil {
 		return "", err
@@ -527,7 +580,7 @@ func oneSecretID(fs *flag.FlagSet, args []string, usage string) (string, error) 
 		return "", fmt.Errorf("usage: %s (one id, and the value on standard input or in --from-file)", usage)
 	}
 
-	if len(id) != 32 || strings.Trim(id, "0123456789abcdef") != "" {
+	if !isSecretID(id) {
 		return "", fmt.Errorf("usage: %s: a secret's id is 32 lowercase hexadecimal digits", usage)
 	}
 

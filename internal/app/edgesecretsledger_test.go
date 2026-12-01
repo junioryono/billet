@@ -51,9 +51,10 @@ func TestTheEdgesSecretsActOnTheLedger(t *testing.T) {
 		t.Errorf("a listing of one scope answered %+v, %v", listed, err)
 	}
 
-	if err := e.SetRepositories(t.Context(), s.ID, []alloc.SecretRepository{api1},
-		[]alloc.SecretRepository{api1, web}, by); err != nil {
-		t.Fatalf("SetRepositories: %v", err)
+	after, reach, err := e.SetRepositories(t.Context(), s.ID, []alloc.SecretRepository{api1},
+		[]alloc.SecretRepository{api1, web}, by)
+	if err != nil || after.ID != s.ID || after.UpdatedBy != by || !slices.Equal(ids(reach), []int64{7777, 8888}) {
+		t.Fatalf("SetRepositories: %+v, %v, %v, want the row and reach as the change left them", after, reach, err)
 	}
 
 	repos, err := e.Repositories(t.Context(), s.ID)
@@ -67,7 +68,7 @@ func TestTheEdgesSecretsActOnTheLedger(t *testing.T) {
 		t.Fatalf("the operator's narrowing: %v", err)
 	}
 
-	err = e.SetRepositories(t.Context(), s.ID, []alloc.SecretRepository{api1, web},
+	_, _, err = e.SetRepositories(t.Context(), s.ID, []alloc.SecretRepository{api1, web},
 		[]alloc.SecretRepository{api1, web}, by)
 	if r, ok := errors.AsType[*api.Refusal](err); !ok || r.Status != http.StatusConflict {
 		t.Errorf("a change proved against a reach that moved: %v, want 409", err)

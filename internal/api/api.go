@@ -141,7 +141,8 @@ func Routes() []Route {
 				http.StatusNotImplemented,
 				http.StatusTooManyRequests}},
 		{Method: http.MethodPut, Pattern: "/api/v1/secrets/{id}/repositories", OperationID: "setSecretRepositories",
-			Summary: "Replace the repositories the caller's own secret reaches", Response: SecretDeclaration{},
+			Summary: "Replace the repositories the caller's own secret reaches: those it keeps by id, and those " +
+				"it adds by name, each proved", Response: SecretDeclaration{},
 			PathParameter: "id", Request: SecretRepositoriesBody{},
 			Refusals: []int{http.StatusBadRequest, http.StatusForbidden, http.StatusNotFound, http.StatusConflict,
 				http.StatusNotImplemented,
@@ -229,12 +230,12 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	mux.HandleFunc("POST /api/v1/workspaces/{id}/fork", on(a.forkWorkspace))
 	mux.HandleFunc("POST /api/v1/workspaces/{id}/suspend", on(a.requestWorkspace(ops.Suspend)))
 	mux.HandleFunc("POST /api/v1/workspaces/{id}/resume", on(a.requestWorkspace(ops.Resume)))
-	mux.HandleFunc("GET /api/v1/secrets", on(a.listSecrets))
-	mux.HandleFunc("POST /api/v1/secrets", on(a.declareSecret))
-	mux.HandleFunc("GET /api/v1/secrets/{id}", on(a.getSecret))
-	mux.HandleFunc("DELETE /api/v1/secrets/{id}", on(a.removeSecret))
-	mux.HandleFunc("PUT /api/v1/secrets/{id}/value", on(a.setSecretValue))
-	mux.HandleFunc("PUT /api/v1/secrets/{id}/repositories", on(a.setSecretRepositories))
+	mux.HandleFunc("GET /api/v1/secrets", on(a.secretRoute(a.listSecrets)))
+	mux.HandleFunc("POST /api/v1/secrets", on(a.secretRoute(a.declareSecret)))
+	mux.HandleFunc("GET /api/v1/secrets/{id}", on(a.secretRoute(a.getSecret)))
+	mux.HandleFunc("DELETE /api/v1/secrets/{id}", on(a.secretRoute(a.removeSecret)))
+	mux.HandleFunc("PUT /api/v1/secrets/{id}/value", on(a.secretRoute(a.setSecretValue)))
+	mux.HandleFunc("PUT /api/v1/secrets/{id}/repositories", on(a.secretRoute(a.setSecretRepositories)))
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		WriteError(w, http.StatusNotFound, CodeNotFound, apiwire.NoSuchRoute)
 	})

@@ -50,6 +50,8 @@ func TestOnlyASecretsValueIsReadPastTheDefaultBody(t *testing.T) {
 		{http.MethodPost, "/api/v1/workspaces"},
 		{http.MethodPost, value},
 		{http.MethodPut, "/api/v1/secrets/" + strings.Repeat("a", 32) + "/repositories"},
+		// AN ESCAPED SEPARATOR is one segment to the router, so no value route.
+		{http.MethodPut, "/api/v1/secrets%2F" + strings.Repeat("a", 32) + "/value"},
 	} {
 		if got, err := read(c.method, c.target, maxRequestBody); err != nil || got != maxRequestBody {
 			t.Errorf("%s %s at the default: read %d, %v", c.method, c.target, got, err)

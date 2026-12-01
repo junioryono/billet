@@ -289,7 +289,7 @@
           "repositories": {
             "description": "Repositories are the repositories an owner's secret reaches, answered by a read of one declaration, a declaration and a change of its reach.",
             "items": {
-              "type": "string"
+              "$ref": "#/components/schemas/api.SecretReach"
             },
             "type": [
               "array",
@@ -364,11 +364,29 @@
         ],
         "type": "object"
       },
+      "api.SecretReach": {
+        "additionalProperties": false,
+        "description": "SecretReach is one repository an owner's secret reaches: GitHub's id for it, and its owner/name as GitHub spelled it when it was proved.",
+        "properties": {
+          "id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name"
+        ],
+        "type": "object"
+      },
       "api.SecretRepositoriesBody": {
         "additionalProperties": false,
-        "description": "SecretRepositoriesBody replaces the repositories an owner's secret reaches; an empty list reaches none.",
+        "description": "SecretRepositoriesBody replaces the repositories an owner's secret reaches: those it reaches already that Keep names by GitHub's id, kept without asking GitHub, and those Add names by owner/name, each proved. Keep is required; empty, with nothing added, it reaches none.",
         "properties": {
-          "repositories": {
+          "add": {
             "items": {
               "type": "string"
             },
@@ -376,10 +394,17 @@
               "array",
               "null"
             ]
+          },
+          "keep": {
+            "items": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "type": "array"
           }
         },
         "required": [
-          "repositories"
+          "keep"
         ],
         "type": "object"
       },
@@ -392,14 +417,7 @@
             "type": "string"
           },
           "value": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "type": "string"
           }
         },
         "required": [
@@ -3584,7 +3602,7 @@
                 }
               }
             },
-            "description": "Replace the repositories the caller's own secret reaches"
+            "description": "Replace the repositories the caller's own secret reaches: those it keeps by id, and those it adds by name, each proved"
           },
           "400": {
             "content": {
@@ -3667,7 +3685,7 @@
             "description": "who the caller is, what they may see, or what they asked for could not be read just now"
           }
         },
-        "summary": "Replace the repositories the caller's own secret reaches"
+        "summary": "Replace the repositories the caller's own secret reaches: those it keeps by id, and those it adds by name, each proved"
       }
     },
     "/api/v1/secrets/{id}/value": {

@@ -454,11 +454,21 @@ const sealingDomainWorkspaceSecrets = "workspace-secrets"
 // RemoveSecret removes a declaration and erases its sealed value from the ledger:
 // an explicit act, recorded with who made it.
 func (a *Allocator) RemoveSecret(ctx context.Context, id, by string) error {
+	_, err := a.RemovedSecret(ctx, id, by)
+
+	return err
+}
+
+// RemovedSecret is RemoveSecret answering the declaration as its transaction left
+// it.
+func (a *Allocator) RemovedSecret(ctx context.Context, id, by string) (WorkspaceSecret, error) {
 	if strings.TrimSpace(by) == "" {
-		return fmt.Errorf("%w: a removal names who made it", ErrSecretRefused)
+		return WorkspaceSecret{}, fmt.Errorf("%w: a removal names who made it", ErrSecretRefused)
 	}
 
-	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+	var removed WorkspaceSecret
+
+	err := a.db.Tx(ctx, func(tx *sql.Tx) error {
 		q := state.WriteQueries(tx)
 
 		s, err := readSecretTx(ctx, q, id)
@@ -481,9 +491,20 @@ func (a *Allocator) RemoveSecret(ctx context.Context, id, by string) error {
 			return fmt.Errorf("alloc: forget %s's repositories: %w", s.Name, err)
 		}
 
-		return a.recordSecretEventTx(ctx, q, secretEvent{Kind: SecretEventRemove, Scope: s.Scope, SecretID: s.ID,
-			Target: s.Target, Name: s.Name, Actor: by})
+		if err := a.recordSecretEventTx(ctx, q, secretEvent{Kind: SecretEventRemove, Scope: s.Scope, SecretID: s.ID,
+			Target: s.Target, Name: s.Name, Actor: by}); err != nil {
+			return err
+		}
+
+		removed, err = readSecretRow(ctx, q, s.ID)
+
+		return err
 	})
+	if err != nil {
+		return WorkspaceSecret{}, err
+	}
+
+	return removed, nil
 }
 
 // SetSecretRepositories replaces an owner's or an organisation's reach: its policy
@@ -491,15 +512,18 @@ func (a *Allocator) RemoveSecret(ctx context.Context, id, by string) error {
 func (a *Allocator) SetSecretRepositories(ctx context.Context, id string, policy RepositoryPolicy,
 	repos []SecretRepository, by string,
 ) error {
-	return a.setSecretRepositories(ctx, id, policy, repos, nil, by)
+	_, _, err := a.setSecretRepositories(ctx, id, policy, repos, nil, by)
+
+	return err
 }
 
 // ReplaceSecretRepositories replaces an owner's reach only while it is still prior,
 // what the caller proved the change against: a reach narrowed meanwhile, by another
-// request or an operator, is ErrSecretReachMoved, never restored.
+// request or an operator, is ErrSecretReachMoved, never restored. It answers the
+// declaration and its reach as its transaction left them.
 func (a *Allocator) ReplaceSecretRepositories(ctx context.Context, id string, prior, repos []SecretRepository,
 	by string,
-) error {
+) (WorkspaceSecret, []SecretRepository, error) {
 	ids := make([]int64, 0, len(prior))
 	for _, r := range prior {
 		ids = append(ids, r.ID)
@@ -509,20 +533,25 @@ func (a *Allocator) ReplaceSecretRepositories(ctx context.Context, id string, pr
 }
 
 // setSecretRepositories is a reach's replacement, checked against prior's ids when
-// prior is given.
+// prior is given, answering the declaration and its reach as it left them.
 func (a *Allocator) setSecretRepositories(ctx context.Context, id string, policy RepositoryPolicy,
 	repos []SecretRepository, prior *[]int64, by string,
-) error {
+) (WorkspaceSecret, []SecretRepository, error) {
 	if strings.TrimSpace(by) == "" {
-		return fmt.Errorf("%w: an access change names who made it", ErrSecretRefused)
+		return WorkspaceSecret{}, nil, fmt.Errorf("%w: an access change names who made it", ErrSecretRefused)
 	}
 
 	packed, err := packSecretRepositories(repos)
 	if err != nil {
-		return fmt.Errorf("%w: %w", ErrSecretRefused, err)
+		return WorkspaceSecret{}, nil, fmt.Errorf("%w: %w", ErrSecretRefused, err)
 	}
 
-	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+	var (
+		after   WorkspaceSecret
+		reached []SecretRepository
+	)
+
+	err = a.db.Tx(ctx, func(tx *sql.Tx) error {
 		q := state.WriteQueries(tx)
 
 		s, err := readSecretTx(ctx, q, id)
@@ -565,10 +594,25 @@ func (a *Allocator) setSecretRepositories(ctx context.Context, id string, policy
 			}
 		}
 
-		return a.recordSecretEventTx(ctx, q, secretEvent{Kind: SecretEventAccess, Scope: s.Scope, SecretID: s.ID,
+		if err := a.recordSecretEventTx(ctx, q, secretEvent{Kind: SecretEventAccess, Scope: s.Scope, SecretID: s.ID,
 			Target: s.Target, Name: s.Name, Actor: by,
-			Detail: fmt.Sprintf("%s repositories (%d named)", policy, len(repos))})
+			Detail: fmt.Sprintf("%s repositories (%d named)", policy, len(repos))}); err != nil {
+			return err
+		}
+
+		if after, err = readSecretRow(ctx, q, s.ID); err != nil {
+			return err
+		}
+
+		reached, err = secretRepositoriesTx(ctx, q, s.ID)
+
+		return err
 	})
+	if err != nil {
+		return WorkspaceSecret{}, nil, err
+	}
+
+	return after, reached, nil
 }
 
 // RecordSecretRefusal records a declaration, a value or an access change refused
@@ -653,23 +697,28 @@ func (a *Allocator) SecretRepositories(ctx context.Context, id string) ([]Secret
 	var out []SecretRepository
 
 	err := a.db.View(ctx, func(tx querier) error {
-		q := state.ReadQueries(tx)
+		var err error
+		out, err = secretRepositoriesTx(ctx, state.ReadQueries(tx), id)
 
-		rows, err := q.ListWorkspaceSecretRepositories(ctx, id)
-		if err != nil {
-			return fmt.Errorf("alloc: list %s's repositories: %w", id, err)
-		}
-
-		for i := range rows {
-			r := &rows[i]
-
-			out = append(out, SecretRepository{ID: r.RepositoryID, Name: r.Repository})
-		}
-
-		return nil
+		return err
 	})
 
 	return out, err
+}
+
+// secretRepositoriesTx is a declaration's reach, read in the transaction q is of.
+func secretRepositoriesTx(ctx context.Context, q state.ReadOps, id string) ([]SecretRepository, error) {
+	rows, err := q.ListWorkspaceSecretRepositories(ctx, id)
+	if err != nil {
+		return nil, fmt.Errorf("alloc: list %s's repositories: %w", id, err)
+	}
+
+	out := make([]SecretRepository, 0, len(rows))
+	for i := range rows {
+		out = append(out, SecretRepository{ID: rows[i].RepositoryID, Name: rows[i].Repository})
+	}
+
+	return out, nil
 }
 
 // reachIs refuses a reach that is not prior's repositories, as a set.
