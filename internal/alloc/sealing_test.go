@@ -374,8 +374,8 @@ func TestARotationReplacesOnlyTheKeyItWasProvedAgainst(t *testing.T) {
 
 	read, rewrapped := rewrapAll(t, a, ring, stale)
 
-	if _, err := a.RotateSealingKey(t.Context(), first, stale, fp, "test", read, rewrapped); !errors.Is(err,
-		ErrSealingKeyRefused) || !strings.Contains(err.Error(), "is current now") {
+	if n, err := a.RotateSealingKey(t.Context(), first, stale, fp, "test", read, rewrapped); !errors.Is(err,
+		ErrSealingKeyMoved) || !strings.Contains(err.Error(), "is current now") || n != 0 {
 		t.Errorf("a rotation from a key no longer current: %v, want it refused", err)
 	}
 

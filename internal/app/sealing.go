@@ -331,9 +331,13 @@ func RotateSealingKey(ctx context.Context, a *alloc.Allocator, ring sealing.Ring
 
 	// EVERY DATA KEY IS RE-WRAPPED BEFORE THE LEDGER'S TRANSACTION BEGINS, which records
 	// the set only if the ledger still holds exactly what was read.
+	unnamed := func(err error) error {
+		return fmt.Errorf("key %s is written to %s and not named by the ledger: %w", id, sealing.Dir(identityDir), err)
+	}
+
 	read, err := a.SealingDataKeys(ctx)
 	if err != nil {
-		return id, 0, []string{id}, err
+		return id, 0, []string{id}, unnamed(err)
 	}
 
 	rewrapped := make(map[string]string, len(read))
@@ -343,7 +347,8 @@ func RotateSealingKey(ctx context.Context, a *alloc.Allocator, ring sealing.Ring
 
 		to, err := ring.RewrapDataKey(dataKeyPlace(*dk), dk.Wrapped, id)
 		if err != nil {
-			return id, 0, []string{id}, fmt.Errorf("re-wrap data key %s from key %s: %w", dk.ID, dk.KeyID, err)
+			return id, 0, []string{id}, unnamed(fmt.Errorf("re-wrap data key %s from key %s: %w", dk.ID, dk.KeyID,
+				err))
 		}
 
 		rewrapped[dk.ID] = to
@@ -351,8 +356,7 @@ func RotateSealingKey(ctx context.Context, a *alloc.Allocator, ring sealing.Ring
 
 	n, err := a.RotateSealingKey(ctx, current.ID, id, fp, by, read, rewrapped)
 	if err != nil {
-		return id, 0, []string{id}, fmt.Errorf("key %s is written to %s and not named by the ledger: %w", id,
-			sealing.Dir(identityDir), err)
+		return id, 0, []string{id}, unnamed(err)
 	}
 
 	return id, n, []string{id}, nil

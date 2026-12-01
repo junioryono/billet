@@ -272,7 +272,7 @@ func (a *Allocator) RotateSealingKey(ctx context.Context, fromID, toID, fingerpr
 
 		if current.ID != fromID {
 			return fmt.Errorf("%w: key %s is current now, not %s, which this rotation proved held",
-				ErrSealingKeyRefused, current.ID, fromID)
+				ErrSealingKeyMoved, current.ID, fromID)
 		}
 
 		keys, err := q.ListSealingKeys(ctx)
@@ -344,8 +344,11 @@ func (a *Allocator) RotateSealingKey(ctx context.Context, fromID, toID, fingerpr
 		return a.recordSealingEventTx(ctx, q, SealingEvent{Kind: SealingEventKeyRotate, KeyID: toID, Actor: by,
 			Detail: fmt.Sprintf("key %s replaces %s; %d data keys re-wrapped", toID, current.ID, count)})
 	})
+	if err != nil {
+		return 0, err
+	}
 
-	return count, err
+	return count, nil
 }
 
 // RetireSealingKey retires a previous key, permitted only by the ledger's proof that
@@ -409,6 +412,10 @@ func (a *Allocator) RetireSealingKey(ctx context.Context, id, by string) error {
 // wrapping the caller then uses and p's it drops. The key p is wrapped under must still
 // be current, or ErrSealingKeyMoved: a data key is never recorded under a key a
 // rotation has replaced, which that rotation did not re-wrap.
+//
+// A PREPARED DATA KEY IS RECORDED ONCE, and its caller drops it afterwards: recorded
+// again after its owner's shred, it would put back the data key the shred destroyed.
+// app.DataKeyFor, the one caller, draws a new data key every time it prepares.
 func (a *Allocator) RecordDataKey(ctx context.Context, p DataKey) (DataKey, error) {
 	if err := checkHexID(p.ID); err != nil {
 		return DataKey{}, fmt.Errorf("%w: a data key's id: %w", ErrSealingKeyRefused, err)
