@@ -57,7 +57,7 @@ func keyGrant(t *testing.T, appID, keyID string, scopes ...string) *webauth.Gran
 func applicationsAPI(t *testing.T, apps api.Applications) *api.API {
 	t.Helper()
 
-	a, err := api.New(&fakeJobs{}, backend(), apps, func() time.Time { return now })
+	a, err := api.New(&fakeJobs{}, backend(), nil, apps, func() time.Time { return now })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,7 +131,7 @@ func TestAKeyIsNobodyOnAPersonsRoutes(t *testing.T) {
 	t.Parallel()
 
 	ws := backend()
-	a, err := api.New(&fakeJobs{}, ws, &fakeApplications{}, func() time.Time { return now })
+	a, err := api.New(&fakeJobs{}, ws, nil, &fakeApplications{}, func() time.Time { return now })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,6 +145,9 @@ func TestAKeyIsNobodyOnAPersonsRoutes(t *testing.T) {
 		{http.MethodGet, "/api/v1/workspaces/{id}", "/api/v1/workspaces/" + wsID(1), ""},
 		{http.MethodPost, "/api/v1/workspaces", "/api/v1/workspaces", `{"repository":"acme/api","name":"n"}`},
 		{http.MethodDelete, "/api/v1/workspaces/{id}", "/api/v1/workspaces/" + wsID(1), ""},
+		{http.MethodGet, "/api/v1/secrets", "/api/v1/secrets?repository=acme/api", ""},
+		{http.MethodPost, "/api/v1/secrets", "/api/v1/secrets", `{`},
+		{http.MethodPut, "/api/v1/secrets/{id}/value", "/api/v1/secrets/" + wsID(1) + "/value", `{`},
 		// A BODY THAT DOES NOT PARSE is never read for an application: the refusal is
 		// the principal's, not the body's.
 		{http.MethodPost, "/api/v1/workspaces", "/api/v1/workspaces", `{`},
