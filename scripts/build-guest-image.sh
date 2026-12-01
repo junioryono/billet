@@ -1912,6 +1912,11 @@ receive_deliveries() {
 	return 1
 }
 
+# NO PREVIEW URLS BUT THIS WORKSPACE'S, before the first read of the metadata, which may
+# wait: a fork restored from another workspace's snapshot holds that workspace's in /run,
+# which its application must never read as its own, and a guest that turns out to be no
+# workspace's keeps none (BILLET_GUEST_WORKSPACE_PREVIEWS writes them).
+rm -f "${BILLET_PREVIEWS_DIR:-/run/billet}/previews.json" "${BILLET_PREVIEWS_DIR:-/run/billet}/previews.env"
 workload_unread=0
 while :; do
 	workload_read=0
@@ -2003,6 +2008,55 @@ if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
 		fi
 	fi
 	# BILLET_GUEST_WORKSPACE_ATTACH_START_END
+	# BILLET_GUEST_WORKSPACE_PREVIEWS_BEGIN
+	# EACH PREVIEW'S URL (#511, ADR-040), as a browser opens it, written where the
+	# workspace's application can read it to name its own origin: previews.json, the list as
+	# the host gave it, and previews.env, a BILLET_PREVIEW_URL_<port>=<url> line for each.
+	# Written afresh at every start from this guest's own metadata, and removed first: a fork
+	# restored from another workspace's snapshot holds that workspace's files in /run until
+	# this runs, and one whose host names none keeps none. A list that is not ports and
+	# origins alone is written nowhere. A read that got no answer is asked again after a
+	# fresh token, as the terminal's is.
+	previews_dir=${BILLET_PREVIEWS_DIR:-/run/billet}
+	while :; do
+		previews_read=0
+		previews=$(fetch previews 2>/dev/null) || previews_read=$?
+		if [ "$previews_read" -eq 0 ] || [ "$previews_read" -eq 3 ]; then
+			break
+		fi
+		remint
+		sleep 5
+	done
+	rm -f "$previews_dir/previews.json" "$previews_dir/previews.env"
+	if [ "$previews_read" -eq 0 ]; then
+		# ONE VALUE, judged whole and written from: jq's status is its last value's, so a
+		# second value could pass a first that failed. Anchored with \A and \z, since jq's
+		# $ also matches before a final line break. The node holds a URL to the same
+		# expression (provider.previewOriginGrammar).
+		if jq -e -s '
+			length == 1 and (.[0] |
+				type == "array" and length <= 64 and
+				all(.[]; type == "object" and keys == ["port", "url"] and
+					(.port | type == "number" and . == floor and . >= 1 and . <= 65535) and
+					(.url | type == "string" and
+						test("\\Ahttps?://[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::[1-9][0-9]{0,4})?\\z") and
+						(([capture(":(?<port>[0-9]+)\\z")][0].port // "0") | tonumber) <= 65535)) and
+				([.[].port] | unique | length) == length)
+		' >/dev/null 2>&1 <<<"$previews" &&
+			mkdir -p "$previews_dir" &&
+			jq -c -s '.[0]' <<<"$previews" >"$previews_dir/.previews.json.tmp" &&
+			jq -r -s '.[0][] | "BILLET_PREVIEW_URL_\(.port)=\(.url)"' <<<"$previews" >"$previews_dir/.previews.env.tmp" &&
+			chmod 0644 "$previews_dir/.previews.json.tmp" "$previews_dir/.previews.env.tmp" &&
+			mv -f "$previews_dir/.previews.json.tmp" "$previews_dir/previews.json" &&
+			mv -f "$previews_dir/.previews.env.tmp" "$previews_dir/previews.env"; then
+			log "wrote the workspace's preview URLs"
+		else
+			rm -f "$previews_dir/.previews.json.tmp" "$previews_dir/.previews.env.tmp" \
+				"$previews_dir/previews.json" "$previews_dir/previews.env"
+			log "the workspace's preview URLs were not written"
+		fi
+	fi
+	# BILLET_GUEST_WORKSPACE_PREVIEWS_END
 	exit 0
 fi
 # BILLET_AGENT_WORKSPACE_END

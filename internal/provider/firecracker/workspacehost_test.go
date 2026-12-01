@@ -1774,3 +1774,48 @@ func TestALaunchAskedAgainOpensAReleasedForkLeftHeld(t *testing.T) {
 		t.Errorf("the launch asked again did %v, want the namespace opened before the checkout's first map", order)
 	}
 }
+
+// A WORKSPACE'S GUEST IS TOLD ITS PREVIEW URLS, one string of JSON as registry-mirrors is,
+// and nothing when it has none.
+func TestAWorkspacesMetadataNamesItsPreviewURLs(t *testing.T) {
+	t.Parallel()
+
+	spec := provider.Spec{Name: "billet-ws", Workload: provider.WorkloadWorkspace,
+		Workspace: &provider.WorkspaceSpec{WorkspaceID: theWorkspaceID, Repository: "acme/widgets",
+			PreviewPorts: []uint16{3000}}}
+
+	billetOf := func(t *testing.T) map[string]any {
+		t.Helper()
+
+		md, err := metadata(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		latest, _ := md["latest"].(map[string]any)      //nolint:errcheck // a missing level fails below
+		meta, _ := latest["meta-data"].(map[string]any) //nolint:errcheck // a missing level fails below
+		billet, _ := meta["billet"].(map[string]any)    //nolint:errcheck // a missing level fails below
+
+		if billet == nil {
+			t.Fatalf("the metadata has no latest/meta-data/billet: %v", md)
+		}
+
+		return billet
+	}
+
+	if _, has := billetOf(t)["previews"]; has {
+		t.Error("a workspace with no preview URLs was told some")
+	}
+
+	spec.Workspace.PreviewURLs = []provider.PreviewURL{{Port: 3000, URL: "https://p3000-ws.previews.example"}}
+
+	raw, ok := billetOf(t)["previews"].(string)
+	if !ok {
+		t.Fatalf("the preview URLs are %v, want one string", billetOf(t)["previews"])
+	}
+
+	var got []provider.PreviewURL
+	if err := json.Unmarshal([]byte(raw), &got); err != nil || !slices.Equal(got, spec.Workspace.PreviewURLs) {
+		t.Errorf("the preview URLs read %+v (%v), want %+v", got, err, spec.Workspace.PreviewURLs)
+	}
+}

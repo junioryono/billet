@@ -1572,27 +1572,34 @@ func metadata(spec provider.Spec) (map[string]any, error) {
 			return nil, fmt.Errorf("firecracker: %w", err)
 		}
 
-		return map[string]any{
-			"latest": map[string]any{
-				"meta-data": map[string]any{
-					"billet": map[string]any{
-						"contract":     GuestContract,
-						"runner-name":  spec.Name,
-						"workload":     "workspace",
-						"workspace":    spec.Workspace.WorkspaceID,
-						"owner":        spec.Workspace.Owner,
-						"organisation": spec.Workspace.Organisation,
-						"repository":   spec.Workspace.Repository,
-						"checkout-dir": checkoutDir,
-						// A WORKSPACE'S TERMINAL, always (#511): its owner reaches it through
-						// the edge, as the owner alone may. An optional key: an image older
-						// than this reads no such key and serves none, which attach answers
-						// as not offered.
-						"guest-attach": "1",
-					},
-				},
-			},
-		}, nil
+		billet := map[string]any{
+			"contract":     GuestContract,
+			"runner-name":  spec.Name,
+			"workload":     "workspace",
+			"workspace":    spec.Workspace.WorkspaceID,
+			"owner":        spec.Workspace.Owner,
+			"organisation": spec.Workspace.Organisation,
+			"repository":   spec.Workspace.Repository,
+			"checkout-dir": checkoutDir,
+			// A WORKSPACE'S TERMINAL, always (#511): its owner reaches it through the edge,
+			// as the owner alone may. An optional key: an image older than this reads no
+			// such key and serves none, which attach answers as not offered.
+			"guest-attach": "1",
+		}
+
+		// EACH PREVIEW'S URL (#511), which the guest writes where its application can read
+		// it. An optional key, encoded as one string as registry-mirrors is: an image
+		// older than this reads no such key, and its application is told nothing.
+		if len(spec.Workspace.PreviewURLs) > 0 {
+			previews, err := json.Marshal(spec.Workspace.PreviewURLs)
+			if err != nil {
+				return nil, fmt.Errorf("firecracker: encode the preview URLs of %s: %w", spec.Name, err)
+			}
+
+			billet["previews"] = string(previews)
+		}
+
+		return map[string]any{"latest": map[string]any{"meta-data": map[string]any{"billet": billet}}}, nil
 	}
 
 	command, err := json.Marshal(spec.Command)

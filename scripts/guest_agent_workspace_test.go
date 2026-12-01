@@ -61,10 +61,10 @@ func TestTheWorkspaceAgentMountsItsCheckoutOnlyAfterTheSwap(t *testing.T) {
 			want: []string{"fetch workload", "remint", "fetch workload", "after"}},
 		{name: "a workload read that got no answer, then a workspace's", workload: "?-workspace", bytes: size,
 			sectors: "67108864", fs: "ext4", want: []string{"fetch workload", "remint", "fetch workload",
-				"fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb", "chown runner:runner"}},
+				"fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb", "chown runner:runner", "fetch previews"}},
 		{name: "a new checkout", workload: "workspace", bytes: size, sectors: "67108864", blkid: 2,
 			want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "blkid", "cmp -s -n 1048576 /dev/vdb /dev/zero", "mkfs.ext4 /dev/vdb",
-				"mount /dev/vdb", "chown runner:runner"}},
+				"mount /dev/vdb", "chown runner:runner", "fetch previews"}},
 		// BLKID'S 2 IS ALSO A DEVICE IT COULD NOT READ: a checkout is formatted only on a
 		// whole read of zeros.
 		{name: "a checkout blkid could not read", workload: "workspace", bytes: size, sectors: "67108864",
@@ -75,17 +75,17 @@ func TestTheWorkspaceAgentMountsItsCheckoutOnlyAfterTheSwap(t *testing.T) {
 			want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "blkid", "cmp -s -n 1048576 /dev/vdb /dev/zero"}, exit: 1},
 		{name: "a checkout from an earlier VMM", workload: "workspace", bytes: size, sectors: "67108864",
 			fs: "ext4", want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb",
-				"chown runner:runner"}},
+				"chown runner:runner", "fetch previews"}},
 		{name: "a host that says it later", workload: "workspace", bytes: "-", sectors: "67108864", fs: "ext4",
 			want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "fetch checkout-bytes", "blkid",
-				"mount /dev/vdb", "chown runner:runner"}},
+				"mount /dev/vdb", "chown runner:runner", "fetch previews"}},
 		{name: "a host that never says it", workload: "workspace", sectors: "67108864", blkid: 2, never: true,
 			want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes"}, exit: 1},
 		// A READ THAT GOT NO ANSWER IS ASKED AGAIN, AFTER A FRESH TOKEN, and the answer that
 		// follows is taken: what a wait that outlived its token gets.
 		{name: "a read that got no answer, then one", workload: "workspace", bytes: "?-", sectors: "67108864",
 			fs: "ext4", bounded: true, want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "remint", "fetch checkout-bytes",
-				"blkid", "mount /dev/vdb", "chown runner:runner"}},
+				"blkid", "mount /dev/vdb", "chown runner:runner", "fetch previews"}},
 		// AND WAITED OUT, as production does without a bound.
 		{name: "a checkout-bytes that could not be read", workload: "workspace", bytes: "?", sectors: "67108864",
 			never: true, want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "remint"}, exit: 1},
@@ -107,11 +107,11 @@ func TestTheWorkspaceAgentMountsItsCheckoutOnlyAfterTheSwap(t *testing.T) {
 		// asked about, since no kind is defined yet.
 		{name: "an empty delivery list", workload: "workspace", deliveries: "[]", bytes: size,
 			sectors: "67108864", fs: "ext4", want: []string{"fetch workload", "fetch deliveries",
-				"fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb", "chown runner:runner"}},
+				"fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb", "chown runner:runner", "fetch previews"}},
 		{name: "a deliveries read that got no answer, then none", workload: "workspace", deliveries: "?-[]",
 			bytes: size, sectors: "67108864", fs: "ext4", want: []string{"fetch workload", "fetch deliveries",
 				"remint", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb",
-				"chown runner:runner"}},
+				"chown runner:runner", "fetch previews"}},
 		// WHERE THE HOST SAYS, AND ONLY A PATH OF THE SHAPE IT MAKES: none, or one outside
 		// /work/<owner>/<name>, mounts nothing and touches no device.
 		{name: "no checkout directory", workload: "workspace", checkoutDir: "-", bytes: size,
@@ -125,7 +125,7 @@ func TestTheWorkspaceAgentMountsItsCheckoutOnlyAfterTheSwap(t *testing.T) {
 				"fetch checkout-dir"}, exit: 1},
 		{name: "a dotted repository's checkout", workload: "workspace", checkoutDir: "/work/acme/.github",
 			bytes: size, sectors: "67108864", fs: "ext4", want: []string{"fetch workload", "fetch deliveries",
-				"fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb", "chown runner:runner"}},
+				"fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb", "chown runner:runner", "fetch previews"}},
 		{name: "a checkout directory naming the workspace", workload: "workspace", checkoutDir: "/workspace",
 			bytes: size, sectors: "67108864", fs: "ext4", want: []string{"fetch workload", "fetch deliveries",
 				"fetch checkout-dir"}, exit: 1},
@@ -236,7 +236,20 @@ echo after >>"$CALLS"
 			}
 
 			cmd := exec.CommandContext(t.Context(), "bash", "-c", script)
+			// ANOTHER WORKSPACE'S PREVIEW URLS, as a fork restored from its snapshot holds them.
+			previewsDir := filepath.Join(dir, "run", "billet")
+			if err := os.MkdirAll(previewsDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			for _, name := range []string{"previews.json", "previews.env"} {
+				if err := os.WriteFile(filepath.Join(previewsDir, name), []byte("theirs"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+
 			cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "CALLS="+calls,
+				"BILLET_PREVIEWS_DIR="+filepath.Join(dir, "run", "billet"),
 				"WORKLOAD="+tc.workload, "BYTES="+tc.bytes, "BLKID="+map[int]string{0: "0", 2: "2", 8: "8"}[tc.blkid],
 				"FS="+tc.fs, "WITHIN="+within, "DELIVERIES="+tc.deliveries, "CHECKOUT_DIR="+checkoutDir,
 				"MOUNTED_AT="+filepath.Join(dir, "mounted-at"), "CHOWNED_AT="+filepath.Join(dir, "chowned-at"),
@@ -259,6 +272,14 @@ echo after >>"$CALLS"
 			raw, err := os.ReadFile(calls)
 			if err != nil {
 				t.Fatal(err)
+			}
+
+			// GONE WHATEVER THE GUEST TURNED OUT TO RUN, a branch that failed and a guest that is
+			// no workspace's included: they are removed before the first read of the metadata.
+			for _, name := range []string{"previews.json", "previews.env"} {
+				if _, err := os.Stat(filepath.Join(previewsDir, name)); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("the agent left another workspace's %s (%v)", name, err)
+				}
 			}
 
 			got := strings.Split(strings.TrimSpace(string(raw)), "\n")
@@ -724,5 +745,134 @@ func TestTheWorkspaceTerminalStartsOnlyAfterItsCheckout(t *testing.T) {
 
 	if said < 0 || set < 0 || set < said {
 		t.Error("mount_checkout does not say where it mounted the checkout once it has")
+	}
+}
+
+// THE WORKSPACE'S PREVIEW URLS ARE WRITTEN AFRESH AT EVERY START, from its own metadata: a
+// list of ports and origins is written to previews.json and previews.env, anything else
+// nowhere, and the files a fork's snapshot carried from another workspace are removed
+// whatever this one's metadata says.
+func TestTheWorkspaceAgentWritesItsOwnPreviewURLs(t *testing.T) {
+	t.Parallel()
+
+	block := agentBlock(t, "BILLET_GUEST_WORKSPACE_PREVIEWS")
+	ours := `[{"port":3000,"url":"https://p3000-ours.previews.example"},` +
+		`{"port":8080,"url":"https://p8080-ours.previews.example:8443"}]`
+
+	for _, tc := range []struct {
+		name string
+		// value is what the metadata says for previews, "" for no such key and a "?-"
+		// prefix for a read that got no answer until a fresh token was asked for.
+		value     string
+		wantJSON  string
+		wantEnv   string
+		wantCalls []string
+	}{
+		{name: "its own", value: ours, wantJSON: ours,
+			wantEnv: "BILLET_PREVIEW_URL_3000=https://p3000-ours.previews.example\n" +
+				"BILLET_PREVIEW_URL_8080=https://p8080-ours.previews.example:8443\n",
+			wantCalls: []string{"fetch previews"}},
+		{name: "none", wantCalls: []string{"fetch previews"}},
+		{name: "after a fresh token", value: "?-" + ours, wantJSON: ours,
+			wantEnv: "BILLET_PREVIEW_URL_3000=https://p3000-ours.previews.example\n" +
+				"BILLET_PREVIEW_URL_8080=https://p8080-ours.previews.example:8443\n",
+			wantCalls: []string{"fetch previews", "remint", "fetch previews"}},
+		{name: "a URL with a path", value: `[{"port":3000,"url":"https://a.example/x"}]`,
+			wantCalls: []string{"fetch previews"}},
+		{name: "a URL a shell would expand", value: `[{"port":3000,"url":"https://$(id).example"}]`,
+			wantCalls: []string{"fetch previews"}},
+		{name: "a line break", value: `[{"port":3000,"url":"https://a.example\nX=1"}]`,
+			wantCalls: []string{"fetch previews"}},
+		{name: "port zero", value: `[{"port":0,"url":"https://a.example"}]`, wantCalls: []string{"fetch previews"}},
+		{name: "a port twice", value: `[{"port":3000,"url":"https://a.example"},{"port":3000,"url":"https://b.example"}]`,
+			wantCalls: []string{"fetch previews"}},
+		{name: "another key", value: `[{"port":3000,"url":"https://a.example","x":1}]`,
+			wantCalls: []string{"fetch previews"}},
+		{name: "not a list", value: `{"port":3000}`, wantCalls: []string{"fetch previews"}},
+		// JQ'S STATUS IS ITS LAST VALUE'S: a second, good value must not pass a first that failed.
+		{name: "two values, the second bad", value: `[{"port":3000,"url":"https://a.example"}] ` +
+			`[{"port":3000,"url":"https://$(id).example"}]`, wantCalls: []string{"fetch previews"}},
+		{name: "two values", value: `[{"port":3000,"url":"https://$(id).example"}] []`,
+			wantCalls: []string{"fetch previews"}},
+		{name: "a line break at the end", value: `[{"port":3000,"url":"https://a.example\n"}]`,
+			wantCalls: []string{"fetch previews"}},
+		{name: "a port past range", value: `[{"port":3000,"url":"https://a.example:70000"}]`,
+			wantCalls: []string{"fetch previews"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			calls := filepath.Join(dir, "calls")
+			run := filepath.Join(dir, "run", "billet")
+
+			// ANOTHER WORKSPACE'S FILES, as a fork restored from its snapshot holds them.
+			if err := os.MkdirAll(run, 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			for _, name := range []string{"previews.json", "previews.env"} {
+				if err := os.WriteFile(filepath.Join(run, name), []byte("theirs"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			script := `set -euo pipefail
+log() { echo "billet-agent: $*" >&2; }
+remint() {
+	echo remint >>"$CALLS"
+	: >"$REMINTED"
+}
+sleep() { :; }
+fetch() {
+	echo "fetch $1" >>"$CALLS"
+	[ "$1" = previews ] || return 3
+	local value=$VALUE
+	case "$value" in
+	'?-'*)
+		[ -e "$REMINTED" ] || return 1
+		value=${value#'?-'}
+		;;
+	esac
+	[ -n "$value" ] || return 3
+	printf '%s' "$value"
+}
+` + block + `
+echo after >>"$CALLS"
+`
+
+			cmd := exec.CommandContext(t.Context(), "bash", "-c", script)
+			cmd.Env = append(os.Environ(), "CALLS="+calls, "VALUE="+tc.value, "REMINTED="+filepath.Join(dir, "reminted"),
+				"BILLET_PREVIEWS_DIR="+run)
+
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("the block failed the workspace's branch: %v\n%s", err, out)
+			}
+
+			raw, err := os.ReadFile(calls)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if got, want := strings.Split(strings.TrimSpace(string(raw)), "\n"),
+				append(slices.Clone(tc.wantCalls), "after"); !slices.Equal(got, want) {
+				t.Errorf("the block asked %v, want %v", got, want)
+			}
+
+			for name, want := range map[string]string{"previews.json": tc.wantJSON, "previews.env": tc.wantEnv} {
+				got, err := os.ReadFile(filepath.Join(run, name))
+
+				switch {
+				case want == "" && !errors.Is(err, os.ErrNotExist):
+					t.Errorf("%s holds %q (%v), want none", name, got, err)
+				case want != "" && strings.TrimSpace(string(got)) != strings.TrimSpace(want):
+					t.Errorf("%s holds %q (%v), want %q", name, got, err, want)
+				}
+			}
+
+			if leftovers, _ := filepath.Glob(filepath.Join(run, ".previews.*")); len(leftovers) != 0 { //nolint:errcheck // a bad pattern finds nothing
+				t.Errorf("the block left %v", leftovers)
+			}
+		})
 	}
 }

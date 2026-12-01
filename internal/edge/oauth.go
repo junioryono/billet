@@ -290,6 +290,15 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// NOT TO THIS CONTROL PLANE, NOR A PREVIEW: a code sent to the broker's callback would
+	// be forwarded to a workspace's application, and a preview's host is its guest's.
+	if slices.ContainsFunc(reg.Redirects, s.ownRedirect) {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_redirect_uri",
+			"a redirect is not to this control plane or a workspace's preview")
+
+		return
+	}
+
 	body, err := json.Marshal(reg)
 	if err != nil {
 		writeOAuthError(w, http.StatusInternalServerError, "server_error", "the registration could not be encoded")
@@ -362,6 +371,12 @@ func (s *Server) readAuthRequest(v url.Values) (authRequest, *authFailure) {
 	if !c.redirectAllowed(redirect) {
 		return authRequest{}, &authFailure{code: "invalid_request", words: "the redirect is not one this client " +
 			"registered"}
+	}
+
+	// ASKED AGAIN FOR A CLIENT REGISTERED BEFORE THE REFUSAL ABOVE WAS MADE.
+	if s.ownRedirect(redirect) {
+		return authRequest{}, &authFailure{code: "invalid_request", words: "the redirect is not to this control " +
+			"plane or a workspace's preview"}
 	}
 
 	req := authRequest{client: c, redirect: redirect, named: v.Get("redirect_uri") != "", state: v.Get("state"),
@@ -1090,4 +1105,12 @@ func oneDecision(f url.Values) bool {
 	d := f["decision"]
 
 	return len(d) == 1 && (d[0] == "approve" || d[0] == "deny")
+}
+
+// ownRedirect says redirect is to the control plane's own host or a name in the preview
+// domain, which no code of this authorisation server is sent to.
+func (s *Server) ownRedirect(redirect string) bool {
+	u, err := url.Parse(redirect)
+
+	return err != nil || s.ownHost(u)
 }

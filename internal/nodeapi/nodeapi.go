@@ -186,7 +186,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 62
+	Version = 63
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -825,6 +825,15 @@ const (
 	// only on a host registered at it (alloc.WorkspaceWireVersion, which a test holds
 	// equal). MinVersion does not move.
 	VersionWorkspaceStore = 62
+
+	// VersionPreviewURLs is the version from which a workspace's network names each
+	// preview port's URL as a browser opens it (WorkspaceNetwork.Previews, #511), which
+	// the node puts in the guest's metadata so its application can name its own origin.
+	//
+	// REPORTED, NEVER REFUSED: a node below it decodes its command leniently and ignores
+	// the field, and its guest is told no URLs, which an application learns from its own
+	// requests instead. Nothing else on the wire changes shape. MinVersion does not move.
+	VersionPreviewURLs = 63
 )
 
 // Range is the span of wire versions a build speaks, inclusive at both ends.

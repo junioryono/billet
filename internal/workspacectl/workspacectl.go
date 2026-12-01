@@ -123,6 +123,9 @@ type Controller struct {
 	absenceGrace time.Duration
 	absentSince  map[string]time.Time
 	lastFind     map[string]time.Time
+
+	// previewOrigin is each preview port's URL, nil when the edge serves no previews.
+	previewOrigin func(port uint16, workspace string) string
 }
 
 // Option configures a Controller.
@@ -134,6 +137,13 @@ func WithNotifier(n Notifier) Option { return func(c *Controller) { c.notify = n
 // WithWriteAccess is what proves an owner may write before a workspace is created
 // or forked. Without it both are refused.
 func WithWriteAccess(w WriteAccess) Option { return func(c *Controller) { c.access = w } }
+
+// WithPreviewOrigins names each preview port's URL as a browser opens it, the edge's own
+// spelling (config.EdgeConfig.PreviewOrigin), which a workspace's guest is told. Without
+// it the guest is told none.
+func WithPreviewOrigins(origin func(port uint16, workspace string) string) Option {
+	return func(c *Controller) { c.previewOrigin = origin }
+}
 
 // WithClock replaces the clock.
 func WithClock(now func() time.Time) Option { return func(c *Controller) { c.now = now } }

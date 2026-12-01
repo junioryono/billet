@@ -625,7 +625,8 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 	body := nodeapi.WorkspaceCommand{
 		Workspace: ws.ID, Volume: ws.Volume, Owner: ws.Owner, Organisation: ws.Organisation,
 		Repository: ws.Repository, Store: cmp.StoreID,
-		Network: &nodeapi.WorkspaceNetwork{Allow: network.Allow, PreviewPorts: network.PreviewPorts},
+		Network: &nodeapi.WorkspaceNetwork{Allow: network.Allow, PreviewPorts: network.PreviewPorts,
+			Previews: c.previewURLs(ws.ID, network.PreviewPorts)},
 	}
 
 	var kind nodeapi.CommandKind
@@ -1050,4 +1051,22 @@ func (c *Controller) reclaimSweep(ctx context.Context) error {
 	}
 
 	return errors.Join(errs...)
+}
+
+// previewURLs is each of ports' preview URL for workspace id, as a browser opens it; none
+// when the edge serves no previews.
+func (c *Controller) previewURLs(id string, ports []uint16) []nodeapi.PreviewURL {
+	if c.previewOrigin == nil {
+		return nil
+	}
+
+	var out []nodeapi.PreviewURL
+
+	for _, port := range ports {
+		if u := c.previewOrigin(port, id); u != "" {
+			out = append(out, nodeapi.PreviewURL{Port: port, URL: u})
+		}
+	}
+
+	return out
 }
