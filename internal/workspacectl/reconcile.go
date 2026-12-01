@@ -281,6 +281,16 @@ func (c *Controller) workspaces(ctx context.Context) error {
 			ws.State == workspace.StateSuspending:
 			err = c.suspend(ctx, *ws)
 		case ws.State == workspace.StateSuspended && ws.Request == workspace.RequestResume:
+			// BEFORE THE GENERATION IS CLAIMED, which spends it: a resume the configuration
+			// would refuse waits, its suspension still eligible, until the configuration
+			// covers it again or the request is withdrawn.
+			if _, cerr := c.withinConfigured(ws.Network); cerr != nil {
+				c.log.Warn("a workspace's resume waits: its network is not one the configuration allows now",
+					"workspace", ws.ID, "error", cerr)
+
+				break
+			}
+
 			_, _, err = c.alloc.BeginResume(ctx, ws.ID, ws.Epoch)
 			if errors.Is(err, alloc.ErrNoCapacity) {
 				c.log.Warn("a workspace's resume waits for room on the host that holds its generation",
@@ -572,9 +582,18 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 		return c.resumeAnswerLost(ctx, ws, cmp)
 	}
 
+	// THE WORKSPACE'S OWN NETWORK, on every VMM it runs in, and only while the
+	// configuration still allows it. One recorded with none (a row from before migration
+	// 89) is never started: its egress would be no list.
+	network, err := c.withinConfigured(ws.Network)
+	if err != nil {
+		return c.endStart(ctx, cmp, fmt.Errorf("workspace %s cannot be started: %w", ws.ID, err))
+	}
+
 	body := nodeapi.WorkspaceCommand{
 		Workspace: ws.ID, Volume: ws.Volume, Owner: ws.Owner, Organisation: ws.Organisation,
 		Repository: ws.Repository,
+		Network:    &nodeapi.WorkspaceNetwork{Allow: network.Allow, PreviewPorts: network.PreviewPorts},
 	}
 
 	var kind nodeapi.CommandKind
@@ -699,6 +718,21 @@ func (c *Controller) presence(ctx context.Context, cmp workspace.Compute) (bool,
 	delete(c.lastFind, cmp.ID)
 
 	return true, c.alloc.MarkComputeGone(ctx, cmp.ID, cmp.Epoch, workspace.ProofInventoryAbsent, "")
+}
+
+// endStart ends a start that must not go ahead (a workspace whose recorded network the
+// configuration no longer covers, or one recorded with none), and answers why. A
+// compute no host was ever asked to start is refused at once; one a launch was sent
+// for may already run, with the network it was sent, so it is stopped and released
+// only on the host's proof, never left waiting.
+func (c *Controller) endStart(ctx context.Context, cmp workspace.Compute, why error) error {
+	c.log.Warn("a start was ended rather than sent", "compute", cmp.ID, "node", cmp.Node, "reason", why)
+
+	if cmp.Phase == workspace.PhasePlaced {
+		return errors.Join(why, c.alloc.MarkComputeRefused(ctx, cmp.ID, cmp.Epoch, why.Error(), false))
+	}
+
+	return errors.Join(why, c.stop(ctx, cmp))
 }
 
 // resumeAnswerLost settles a resume whose answer never came back, without sending it

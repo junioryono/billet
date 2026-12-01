@@ -112,7 +112,7 @@ func run(pass *analysis.Pass) (any, error) {
 		var ignores suppress.Lines
 
 		if suppress.Present(file) {
-			src, err := pass.ReadFile(pass.Fset.Position(file.Pos()).Filename)
+			src, err := pass.ReadFile(pass.Fset.PositionFor(file.Pos(), false).Filename)
 			if err != nil {
 				return nil, err
 			}

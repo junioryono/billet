@@ -45,6 +45,9 @@ func (r *Runner) noteStopped(instances []*provider.Instance) {
 		r.stoppedSince = make(map[string]time.Time)
 		r.stoppedProved = make(map[string]bool)
 	}
+	if r.everStopped == nil {
+		r.everStopped = make(map[string]bool)
+	}
 
 	current := make(map[string]bool, len(stopped))
 
@@ -54,6 +57,7 @@ func (r *Runner) noteStopped(instances []*provider.Instance) {
 		}
 
 		current[inst.Name] = true
+		r.everStopped[inst.Name] = true
 
 		since, seen := r.stoppedSince[inst.Name]
 		if !seen {

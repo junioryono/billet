@@ -1391,17 +1391,28 @@ token=""
 # A FUNCTION, because a guest released from its hold (below) is a fork restored from
 # a snapshot, whose metadata service is a new VMM's: the token minted before the
 # capture belongs to the golden's.
+# mint_token gives up after a minute, unless asked until-answered: a guest released from
+# its hold is never started again, so one that gave up would leave a workspace running
+# with its checkout never mounted. Then it says so once and asks every five seconds.
 mint_token() {
-	local attempt
-	for attempt in $(seq 1 120); do
+	local attempt=0
+	while :; do
+		attempt=$((attempt + 1))
 		if token=$(curl -sf --connect-timeout 2 --max-time 5 -X PUT "http://$MMDS/latest/api/token" \
 			-H "X-metadata-token-ttl-seconds: 21600" 2>/dev/null); then
 			return 0
 		fi
 
 		if [ "$attempt" -ge 120 ]; then
-			log "the metadata service never answered"
-			exit 1
+			if [ "${1:-}" != until-answered ]; then
+				log "the metadata service never answered"
+				exit 1
+			fi
+			if [ "$attempt" -eq 120 ]; then
+				log "the metadata service has not answered; asking again"
+			fi
+			sleep 5
+			continue
 		fi
 
 		sleep 0.5
@@ -1409,6 +1420,17 @@ mint_token() {
 }
 
 mint_token
+
+# remint asks for a fresh session token once, and keeps the one it has when the service
+# does not answer: for a wait that outlives a token (21600 s), which a refused read is
+# how the service says, and which must not end the agent as mint_token's give-up does.
+remint() {
+	local fresh
+	if fresh=$(curl -sf --connect-timeout 2 --max-time 5 -X PUT "http://$MMDS/latest/api/token" \
+		-H "X-metadata-token-ttl-seconds: 21600" 2>/dev/null); then
+		token=$fresh
+	fi
+}
 
 # A READ THAT GOT NO ANSWER IS ASKED AGAIN; AN ANSWER IS FINAL. On a loaded host the
 # service can miss a five-second window, and on 2026-10-03 one missed read of the
@@ -1477,9 +1499,28 @@ fetch() {
 # answer ("republish the image") is in the failure rather than in somebody's memory.
 WANT_CONTRACT=10
 
+# check_contract refuses a contract this image does not speak, or none, at once; one it
+# could not read it refuses too, unless asked until-read, as a released guest is (for
+# mint_token's reason), when it asks again after a fresh token, saying so once.
 check_contract() {
-	local contract contract_read=0
-	contract=$(fetch contract) || contract_read=$?
+	local contract contract_read unread=0
+	while :; do
+		contract_read=0
+		if [ "$unread" -eq 0 ]; then
+			contract=$(fetch contract) || contract_read=$?
+		else
+			contract=$(fetch contract 2>/dev/null) || contract_read=$?
+		fi
+		if [ "$contract_read" -eq 0 ] || [ "$contract_read" -eq 3 ] || [ "${1:-}" != until-read ]; then
+			break
+		fi
+		if [ "$unread" -eq 0 ]; then
+			log "could not read the metadata contract; asking again"
+		fi
+		unread=1
+		remint
+		sleep 5
+	done
 
 	if [ "$contract_read" -eq 3 ]; then
 		log "this billet did not say which metadata contract it speaks; it is older than this image"
@@ -1531,10 +1572,252 @@ if [ "$hold_read" -eq 0 ] && [ "$hold" = 1 ]; then
 	fi
 	log "released from the hold; reading this guest's own metadata"
 	rm -f "$fetch_gave_up"
-	mint_token
-	check_contract
+	mint_token until-answered
+	check_contract until-read
 fi
 # BILLET_AGENT_HOLD_END
+
+# A WORKSPACE RUNS NO RUNNER (ADR-017, #976). It is a fork of a golden released above,
+# and what it needs of this agent is its checkout: a volume of its own the host
+# attaches after the restore, by replacing cache slot 0 (/dev/vdb), whose placeholder
+# is empty. The guest must not touch the slot before the host has replaced it, so it
+# waits for checkout-bytes, which the host writes only after the swap succeeded, and
+# then for the device to have exactly that size, which the empty placeholder never
+# has. Only then is it formatted, when it holds no filesystem at all, and mounted where
+# the host says (checkout-dir): /work/<owner>/<name>, one path per repository, the same
+# in every workspace of it, so the agent's conversations and memory, which it keys by
+# the working directory, build up across them (#517). Anything else mounts nothing: a
+# workspace without its checkout is better than one whose checkout is the golden's
+# placeholder. An optional key, so not a contract change: an agent that predates it
+# finds no registration and stops.
+checkout_dev=/dev/vdb
+checkout_size=/sys/block/vdb/size
+# checkout_root prefixes the path the host names; empty here, a test's own directory in
+# the tests that execute this.
+checkout_root=
+# NO BOUND ON THE WAIT FOR THE HOST (0): a node that died between the restore and the
+# attach may come back after any time and attach then, and an agent that had given up
+# would leave that workspace running with its checkout attached and never mounted.
+# Waiting is harmless; an answer that is not "not yet" still refuses at once.
+checkout_within=0
+checkout_settle=30
+
+# BILLET_AGENT_WORKSPACE_BEGIN
+# read_checkout_dir asks the host where the checkout is mounted until it is answered,
+# after a fresh token each time, and refuses a path that is not /work/<owner>/<name>
+# by the host's rule, or none.
+read_checkout_dir() {
+	local dir dir_read unread=0
+	while :; do
+		dir_read=0
+		if [ "$unread" -eq 0 ]; then
+			dir=$(fetch checkout-dir) || dir_read=$?
+		else
+			dir=$(fetch checkout-dir 2>/dev/null) || dir_read=$?
+		fi
+		if [ "$dir_read" -eq 0 ] || [ "$dir_read" -eq 3 ]; then
+			break
+		fi
+		if [ "$unread" -eq 0 ]; then
+			log "could not read where the checkout is mounted; asking again"
+		fi
+		unread=1
+		remint
+		sleep 5
+	done
+	if [ "$dir_read" -eq 3 ]; then
+		log "the host named no directory for the checkout, so it is not mounted"
+		return 1
+	fi
+	# THE HOST'S RULE, workspace.CheckoutDir: lower-cased GitHub characters, and no
+	# half of "." or "..".
+	if ! [[ "$dir" =~ ^/work/[a-z0-9._-]{1,100}/[a-z0-9._-]{1,100}$ ]]; then
+		log "the host named a directory for the checkout that is not /work/<owner>/<name>, so it is not mounted"
+		return 1
+	fi
+	case "$dir/" in
+	*/./* | */../*)
+		log "the host named a directory for the checkout that climbs, so it is not mounted"
+		return 1
+		;;
+	esac
+	printf '%s' "$dir"
+}
+
+mount_checkout() {
+	local bytes checkout_dir deadline found got pause sectors type unanswered
+	# WHERE, BEFORE THE DEVICE IS TOUCHED: a path refused mounts nothing.
+	if ! checkout_dir=$(read_checkout_dir); then
+		return 1
+	fi
+	checkout_dir=$checkout_root$checkout_dir
+	deadline=$((SECONDS + checkout_within))
+	unanswered=0
+	while :; do
+		got=0
+		pause=1
+		# QUIET AFTER THE FIRST READ THAT GOT NO ANSWER, for the workload loop's reason.
+		if [ "$unanswered" -eq 0 ]; then
+			bytes=$(fetch checkout-bytes) || got=$?
+		else
+			bytes=$(fetch checkout-bytes 2>/dev/null) || got=$?
+		fi
+		if [ "$got" -eq 0 ]; then
+			break
+		fi
+		# A READ THAT GOT NO ANSWER IS ASKED AGAIN, like "not yet", after a fresh session
+		# token: the service is the fork's VMM's, which a node restarting may leave
+		# unanswered for a while, and a wait without a bound outlives the token it began
+		# with, which the service then refuses. Said once a run, and asked more slowly.
+		if [ "$got" -ne 3 ]; then
+			if [ "$unanswered" -eq 0 ]; then
+				log "could not read whether the host attached the checkout; asking again"
+			fi
+			unanswered=1
+			pause=5
+			remint
+		else
+			unanswered=0
+		fi
+		if [ "$checkout_within" -gt 0 ] && [ "$SECONDS" -ge "$deadline" ]; then
+			log "the host did not attach the checkout in ${checkout_within}s, so it is not mounted"
+			return 1
+		fi
+		sleep "$pause"
+	done
+	if ! [[ "$bytes" =~ ^[1-9][0-9]{0,17}$ ]]; then
+		log "the host named no usable size for the checkout, so it is not mounted"
+		return 1
+	fi
+	# THE DEVICE THE HOST ATTACHED, NOT THE PLACEHOLDER: the virtio config change that
+	# announces the new capacity is asynchronous, so the size is waited for.
+	deadline=$((SECONDS + checkout_settle))
+	while :; do
+		sectors=$(cat "$checkout_size" 2>/dev/null) || sectors=0
+		if [[ "$sectors" =~ ^[0-9]+$ ]] && [ $((sectors * 512)) -eq "$bytes" ]; then
+			break
+		fi
+		if [ "$SECONDS" -ge "$deadline" ]; then
+			log "$checkout_dev never reached the checkout's $bytes bytes, so it is not mounted"
+			return 1
+		fi
+		sleep 0.2
+	done
+	# blkid -p ANSWERS 2 FOR A DEVICE WITH NOTHING ON IT, AND FOR ONE IT COULD NOT READ
+	# (measured: thinpool's realpool_test.go and guestassets' docker_cache_test.go), so
+	# exit 2 alone would format a user's checkout over one failed read. A device is
+	# formatted only once its first MiB, where every filesystem blkid names and ext4's
+	# superblock live, reads back whole and all zeros, which a fresh volume does; a read
+	# that fails, or anything written there, formats nothing.
+	found=0
+	type=$(blkid -p -o value -s TYPE "$checkout_dev" 2>/dev/null) || found=$?
+	if [ "$found" -eq 2 ]; then
+		blank=0
+		cmp -s -n 1048576 "$checkout_dev" /dev/zero || blank=$?
+		# cmp ANSWERS 1 FOR A DIFFERENCE AND 2 FOR A READ IT COULD NOT MAKE: either is no
+		# proof of a blank device.
+		if [ "$blank" -ne 0 ]; then
+			log "the checkout is not proved blank (cmp answered $blank), so it is neither formatted nor mounted"
+			return 1
+		fi
+		log "formatting the new checkout"
+		if ! mkfs.ext4 -q -E nodiscard -L billet-checkout "$checkout_dev"; then
+			log "could not format the checkout"
+			return 1
+		fi
+		type=ext4
+	elif [ "$found" -ne 0 ]; then
+		log "could not tell whether the checkout holds a filesystem, so it is not mounted"
+		return 1
+	fi
+	if [ "$type" != ext4 ]; then
+		log "the checkout holds something other than ext4, so it is not mounted"
+		return 1
+	fi
+	# EVERY STEP CHECKED: this runs inside `if !`, where errexit does not.
+	if ! mkdir -p "$checkout_dir"; then
+		log "could not make $checkout_dir"
+		return 1
+	fi
+	if ! mount -o noatime "$checkout_dev" "$checkout_dir"; then
+		log "could not mount the checkout"
+		return 1
+	fi
+	if ! chown runner:runner "$checkout_dir"; then
+		log "the checkout is mounted, but could not be given to the runner account"
+		return 1
+	fi
+	log "the checkout is mounted at $checkout_dir"
+}
+
+# WHAT THIS GUEST RUNS IS ASKED UNTIL IT IS ANSWERED, after a fresh session token each
+# time: the agent is never started again, so a workspace's agent that gave up here would
+# leave its checkout unmounted for the workspace's whole life, and a job's that waits
+# runs nothing either way. Said once a run, and asked every five seconds.
+# THE DELIVERY STAGE: the one place anything is handed to a workspace's guest (#976), a
+# credential home and model credentials (#513), a repository token (#1001), workspace
+# secrets (#1008), each a kind of `deliveries`. It runs first in the workspace's branch,
+# after the hold's release and the workload check, where the barrier that makes a fork
+# unique goes (#938), and before the checkout or anything of the workspace runs. Until
+# that barrier is here it refuses any delivery, so nothing reaches a fork whose memory
+# every fork of its golden shares; no key, or an empty list, delivers nothing. A read
+# that got no answer is asked again, for the workload's reason.
+receive_deliveries() {
+	local deliveries deliveries_read unread=0
+	while :; do
+		deliveries_read=0
+		if [ "$unread" -eq 0 ]; then
+			deliveries=$(fetch deliveries) || deliveries_read=$?
+		else
+			deliveries=$(fetch deliveries 2>/dev/null) || deliveries_read=$?
+		fi
+		if [ "$deliveries_read" -eq 0 ] || [ "$deliveries_read" -eq 3 ]; then
+			break
+		fi
+		if [ "$unread" -eq 0 ]; then
+			log "could not read what is delivered to this workspace; asking again"
+		fi
+		unread=1
+		remint
+		sleep 5
+	done
+	if [ "$deliveries_read" -eq 3 ] || [ "$deliveries" = "[]" ]; then
+		return 0
+	fi
+	log "this workspace was sent deliveries, and nothing is received until its fork is made unique (#938)"
+	return 1
+}
+
+workload_unread=0
+while :; do
+	workload_read=0
+	# QUIET AFTER THE FIRST: fetch says its own failure, and the loop says once that it
+	# asks again.
+	if [ "$workload_unread" -eq 0 ]; then
+		workload=$(fetch workload) || workload_read=$?
+	else
+		workload=$(fetch workload 2>/dev/null) || workload_read=$?
+	fi
+	if [ "$workload_read" -eq 0 ] || [ "$workload_read" -eq 3 ]; then
+		break
+	fi
+	if [ "$workload_unread" -eq 0 ]; then
+		log "could not read what this guest runs; asking again"
+	fi
+	workload_unread=1
+	remint
+	sleep 5
+done
+if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
+	if ! receive_deliveries; then
+		exit 1
+	fi
+	if ! mount_checkout; then
+		exit 1
+	fi
+	exit 0
+fi
+# BILLET_AGENT_WORKSPACE_END
 
 jit_read=0
 jit=$(fetch jit-config) || jit_read=$?

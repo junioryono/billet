@@ -1,0 +1,7 @@
+StreamOpen.kind string
+StreamOpen.lease tag omitempty
+StreamOpen.lease string
+StreamOpen.compute tag omitempty
+StreamOpen.compute string
+StreamOpen.port tag omitempty
+StreamOpen.port uint16

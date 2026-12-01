@@ -2,7 +2,7 @@
 
 A workspace is a long-lived microVM for one task: an ordinary git checkout on a fresh branch, the application's whole stack running, restored from a warm golden snapshot rather than booted ([ADR-017](../reference/decisions/adr-017-workspaces.md)). It is a resource of its own, not a job with a longer lease: it is never advertised to GitHub and never charged to a tier, and it lives until an explicit request removes it.
 
-**No backend runs workspaces yet.** This page describes the control plane's half, which billet's own tests prove on its simulated backend; Firecracker's side is [#976](https://github.com/billet-dev/billet/issues/976). Until it lands, a configuration naming `server.workspaces` is refused, so the block below is what it will look like, not something a deployment can turn on today.
+**Not yet something a deployment can turn on.** Firecracker runs workspaces ([#976](https://github.com/billet-dev/billet/issues/976)): a workspace is restored from its golden into a network namespace of its own, with its checkout on a volume of its own. A fork restored from a golden is not yet made unique before it runs ([#938](https://github.com/billet-dev/billet/issues/938)), and until it is, a configuration naming `server.workspaces` is refused, so the block below is what it will look like. A workspace has no repository token until [#1001](https://github.com/billet-dev/billet/issues/1001) lands, and its git credential helper answers that it has none.
 
 ```yaml
 server:
@@ -12,6 +12,10 @@ server:
     golden_images: [acme-web@verified]
     max_vcpu: 8
     max_memory: 16GiB
+    network:
+      egress:
+        allow: [registry.npmjs.org, "*.pypi.org"]
+      preview_ports: [3000]
 ```
 
 Absent, the control plane runs no workspace and refuses every request for one. The keys are in the [configuration reference](../reference/configuration.md).
@@ -65,4 +69,10 @@ Never downgrade a node below protocol 52 while it holds a workspace: an older bi
 
 ## Firecracker
 
-Firecracker is the backend workspaces are designed for, and its side is not built: restoring a golden into a workspace with its own volume, suspending into a private generation, resuming one and the fork's copy are [#976](https://github.com/billet-dev/billet/issues/976), and ADR-017 refuses a workspace without the network namespace ([#510](https://github.com/billet-dev/billet/issues/510)) and restore barrier ([#938](https://github.com/billet-dev/billet/issues/938)) a Firecracker host does not have yet. Building and capturing goldens on Firecracker comes with #508's provider half.
+Firecracker builds, captures and shares goldens (#508) and launches and destroys workspaces from them ([#976](https://github.com/billet-dev/billet/issues/976)):
+- **The launch.** A workspace is a restore of its golden into a network namespace of its own ([#510](https://github.com/billet-dev/billet/issues/510)), its egress the list recorded on the workspace and its preview ports the only way in. A node runs one only when it has `node.firecracker.workspace_network`, its egress host, its routes and the host's rules around workspaces proved, a root disk that restores goldens and one that keeps checkout volumes; anything missing refuses the launch.
+- **The checkout.** It is a volume of its own, `workspace-<id>` in the site's Ceph cache pool, created on the workspace's first VMM at `node.firecracker.workspace_volume` (32 GiB by default; RBD allocates only what is written). The node attaches it after the restore by replacing cache slot 0, which every golden leaves empty, and only then tells the guest its size. The guest's agent waits for that and for `/dev/vdb` to have exactly that size, formats it only when it is proved blank (no filesystem a probe names, and its first MiB reads back as zeros, so a failed read never formats a checkout), and mounts it at `/work/<owner>/<name>`: one path per repository, the same in every workspace of it and never one naming the workspace, so the agent's conversations and memory, which it keeps by working directory, build up across a repository's workspaces (#517). The host names that path, and the guest mounts nothing at any other. A volume another host still has open is refused rather than mapped twice, and a fork whose checkout cannot be attached is ended rather than run without it.
+- **The destroy.** A destroy lets go of the checkout's mapping once the VMM is proved gone, keeping the volume, and releases the workspace's capacity only on that proof. The volume is removed through the store's trash once the workspace is destroyed. A mapping is judged by the image's id, never its name alone, since the kernel keeps the name an image was mapped under through a rename: if a mapped checkout was renamed by hand and a new image created under its name, the destroy refuses, naming the device and the image id it maps, and holds the compute until an operator has unmapped that device (`rbd device unmap /dev/rbd<N>`) after checking nothing uses it.
+- **What a workspace is given.** Credentials and secrets reach a workspace's guest only at one stage of its agent, after its fork is released and before its checkout or anything of the workspace runs, where the barrier that makes a fork unique goes ([#938](https://github.com/billet-dev/billet/issues/938)). Until that barrier lands, a node and the guest each refuse anything delivered, so a workspace has no credential home, model credential, repository token or secret yet.
+- **A start that left no VMM.** A failed start that the node proves left no instance is answered by the checkout: if no guest was ever told it, the workspace is destroyed as one that never ran; if one may have been, its compute is recorded gone and the workspace waits in `needs_recovery`, its checkout kept, for a person to decide; if the node cannot tell, the start is asked again.
+- **Not yet built:** suspending and resuming are [#514](https://github.com/billet-dev/billet/issues/514), and views and the fork's copy are [#515](https://github.com/billet-dev/billet/issues/515); a Firecracker node refuses each.

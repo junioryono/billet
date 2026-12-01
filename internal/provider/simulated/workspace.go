@@ -239,7 +239,11 @@ func (p *Provider) ReclaimGolden(_ context.Context, builder string) error {
 }
 
 // WorkspaceReady is nil unless the harness said otherwise.
-func (p *Provider) WorkspaceReady() error {
+func (p *Provider) WorkspaceReady(context.Context) error {
+	return p.ready()
+}
+
+func (p *Provider) ready() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -258,12 +262,17 @@ func (p *Provider) FailWorkspaces(err error) {
 	p.notReady = err
 }
 
-// checkWorkspace refuses a spec that is not a workspace's.
+// checkWorkspace refuses a spec that is not a workspace's, on a host that runs none.
 func (p *Provider) checkWorkspace(spec provider.Spec) error {
-	if err := p.WorkspaceReady(); err != nil {
+	if err := p.ready(); err != nil {
 		return err
 	}
 
+	return p.checkWorkspaceSpec(spec)
+}
+
+// checkWorkspaceSpec refuses a spec that is not a workspace's, whatever the host.
+func (p *Provider) checkWorkspaceSpec(spec provider.Spec) error {
 	switch {
 	case spec.Workload != provider.WorkloadWorkspace || spec.Workspace == nil:
 		return fmt.Errorf("simulated: %s is not a workspace's spec", spec.Name)
@@ -301,7 +310,8 @@ func (p *Provider) recordLocked(spec provider.Spec, ws, volume string) (*provide
 	if existing, ok := p.host.instances[spec.Name]; ok {
 		// THE SAME LAUNCH ASKED AGAIN is the same instance: the control plane asks
 		// whenever an answer is lost.
-		if existing.owner == p.owner && existing.workload == spec.Workload && existing.workspace == ws {
+		if existing.owner == p.owner && existing.workload == spec.Workload && existing.workspace == ws &&
+			existing.volume == volume {
 			return p.render(existing), nil
 		}
 
@@ -316,6 +326,9 @@ func (p *Provider) recordLocked(spec provider.Spec, ws, volume string) (*provide
 		vcpu: spec.VCPU, memory: spec.Memory, workload: spec.Workload, workspace: ws, volume: volume,
 		image: spec.Image,
 	}
+	if spec.Workspace != nil {
+		r.previews = slices.Clone(spec.Workspace.PreviewPorts)
+	}
 	p.host.instances[spec.Name] = r
 
 	return p.render(r), nil
@@ -323,11 +336,35 @@ func (p *Provider) recordLocked(spec provider.Spec, ws, volume string) (*provide
 
 // LaunchWorkspace restores a golden into a workspace VMM and attaches its volume,
 // created empty on its first VMM.
+//
+// ASKED AGAIN, THE SAME INSTANCE, found before anything a new restore needs is asked
+// for: a launch whose answer was lost still runs whatever has become of its golden or
+// of the host's readiness since, as Firecracker's does.
 func (p *Provider) LaunchWorkspace(
 	ctx context.Context, spec provider.Spec, snapshot string, want provider.SnapshotEvidence,
 ) (*provider.Instance, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+
+	if spec.Workspace != nil {
+		if err := p.checkWorkspaceSpec(spec); err != nil {
+			return nil, err
+		}
+
+		// FOUND AND ANSWERED UNDER ONE LOCK, so a destroy in between leaves nothing to
+		// answer, and the launch takes the validated path below.
+		p.host.mu.Lock()
+		existing, ok := p.host.instances[spec.Name]
+
+		if ok && existing.owner == p.owner && existing.workload == spec.Workload &&
+			existing.workspace == spec.Workspace.WorkspaceID && existing.volume == spec.Workspace.Volume {
+			defer p.host.mu.Unlock()
+
+			return p.render(existing), nil
+		}
+
+		p.host.mu.Unlock()
 	}
 
 	if err := p.checkWorkspace(spec); err != nil {
@@ -526,6 +563,20 @@ func (p *Provider) ForkCheckout(ctx context.Context, instance string, from provi
 	p.host.volumes[r.volume] = &volumeRecord{owner: p.owner, files: maps.Clone(files), branch: branch}
 
 	return nil
+}
+
+// CheckoutMayHoldData answers whether a launch ever made the volume, which is when a
+// guest is given it here; another deployment's is could-not-tell.
+func (p *Provider) CheckoutMayHoldData(_ context.Context, volume string) (bool, error) {
+	p.host.mu.Lock()
+	defer p.host.mu.Unlock()
+
+	v, ok := p.host.volumes[volume]
+	if ok && v.owner != p.owner {
+		return false, fmt.Errorf("simulated: volume %s belongs to another deployment", volume)
+	}
+
+	return ok, nil
 }
 
 // DiscardWorkspace removes a destroyed workspace's volume and generations.

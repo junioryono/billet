@@ -151,3 +151,38 @@ One run between them failed its cleanup: the forks' root disks and the reclaimed
 All three runs removed the local copy and reclaimed the golden from the cluster while the three forks ran, and the forks went on running. `GoldenHolds` reported each fork and its clone. `TestRealFirecrackerRestoresAGoldenAsManyForks`, now restoring from a golden build at its hold, restored and released 1, 5 and 10 forks in 0.42, 0.56 and 0.80 s as batches (medians 0.42, 0.56 and 0.70 s). `TestRealFirecrackerRestoresACapturedMicroVM` captured a 1 GiB golden build in 8.1 s.
 
 **What this does not establish.** The share and the fetch ran on one node, which is the path a second node of the cluster takes but not a second node. The guests ran no job after their release, so the time a fork now spends on the agent's per-lease setup, which a golden captured at its hold no longer has done, is unmeasured (#939). Making a fork unique before it runs is #938's.
+
+## A terminal across a restore and a snapshot, 2026-11-30
+
+`TestRealFirecrackerTerminalAcrossARestoreAndASnapshot` (#511), on the reference deployment's Firecracker node (`ubuntu-01`, Firecracker v1.16.1, guest kernel 6.1.155), on a session clone of `ubuntu-2404-x64@g20261117014811` carrying this branch's agent and guest billet. Production jobs ran beside it, and the generation was removed afterwards.
+
+The test captures a golden build at its hold, then restores a fork of it with a terminal asked for. It reaches the fork's terminal as the plane does: on a relay stream (`internal/relay/mux`) that the node's side answers with `DialGuest`. Then, with a session open, it pauses the fork, writes a Full snapshot through its own VMM (test-only, never billet's `Capture`) and resumes it. That is what a suspension's capture does to a running workspace whose suspend is aborted. Two runs gave the same answers, and a third on 2026-12-01, after the relay's final review rounds, agreed apart from what the idle session read:
+
+| Question | Answer |
+|---|---|
+| The guest CID after a restore | 3, the same as the golden's. billet gives every guest CID 3, private to its VMM, and a restore's `vsock_override` replaces only the socket's path, so "a restore with an updated guest CID" does not arise. |
+| A vsock listener open at the capture, after the restore | It answered: the restore's release of the hold goes over the listener the golden's guest held at capture, through the overridden socket. |
+| The fork's own terminal | It answered 2.5 s after the restore was asked, started by the agent after its release from the fork's own metadata, through a relay stream. |
+| An established session across a snapshot and resume of the running guest (2.1 to 2.4 s) | Idle, it did not end (10 s, and 30 s in the first run). In the first two runs it said nothing; in the third it carried 3 frames (77 bytes), what the shell had written before the snapshot reached the host, and no end. The first write after the resume then ended it: the host side read the end of the stream with no answer. |
+| A new session after that | It was answered and ran a command. |
+
+**What it means for the relay.** A snapshot resets an established vsock connection, as the 2026-10-16 sample found. But the host's side learns of it only when it next writes, not by reading. A terminal a person types into therefore ends on the next keystroke, and the client reconnects (attach's close code 4502). A session nobody types into stays open on the host until its stream is closed some other way: its grant ending, the workspace moving to another compute, or the person leaving. A suspension that runs (#514) destroys the VMM, which closes the host's side outright.
+
+**What this does not establish.** The snapshot was taken of a fork running a job's agent, not of a workspace behind #514's suspension barrier. A preview's TCP connection through the workspace's namespace was not snapshotted.
+
+## A workspace's checkout swapped into a restored fork, 2026-11-30
+
+ADR-017 made the guest mounting a workspace's checkout after a restore conditional on a dated probe of the drive swap. Measured for #976 on the same node (`ubuntu-01`, Firecracker v1.16.1, host kernel 7.0.0-38, guest kernel 6.1.155, Ceph 20.2.0), with a session clone of `ubuntu-2404-x64@g20261117014811` carrying #976's guest billet and an agent that took its workspace branch for every guest, so a job's fork exercised it. Every image, volume, snapshot and jail was named for the session and removed afterwards.
+
+**The swap:**
+- A golden build, its every cache slot a zero-length placeholder, held and was captured; a fork restored from it was released in 424 to 486 ms.
+- Cache slot 0 of the fork was replaced with a freshly created 1 GiB RBD image mapped on the host (`AttachVolume`, 1 ms), and about 2 s after the restore the volume's size was merged into the fork's metadata.
+- The guest kernel announced the new capacity with no rescan: `virtio_blk virtio1: [vdb] new size: 2097152 512-byte logical blocks (1.07 GB/1.00 GiB)` and `vdb: detected capacity change from 0 to 2097152`. The other slots stayed at 0.
+- The agent formatted it and mounted it at `/workspace`; the guest's kernel logged the mount about 1.2 s after the capacity change.
+- The detach took 91 to 109 ms. On the host, `blkid -p` then read the agent's filesystem (`LABEL="billet-checkout"`, ext4, 262,144 blocks of 4 KiB, mount count 1), and `rbd du` 72 MiB used of 1 GiB.
+
+Three runs, the same each time.
+
+**Two traps for whoever measures this next.** The VMM's writes sit in the host's page cache of the RBD device until the detach writes them back, so the volume read from the host before the detach shows nothing of the guest's. And krbd refused `dd iflag=direct bs=4096` on the device with EINVAL, so `blkid` after the detach is the read to trust.
+
+**What this does not establish.** One restore of one fresh volume: a volume carried across a detach and attached to a second VMM, and cached reads and writes across that, are still to measure, with #514's suspend and resume, which are what move a checkout from one VMM to another.

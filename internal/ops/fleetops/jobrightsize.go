@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -123,16 +122,19 @@ func cmdJobsRightsize(ctx context.Context, env cli.Env, args []string) error {
 		return err
 	}
 
-	a, closeDB, err := ControlPlaneAllocator(ctx, *cfgPath)
-	if err != nil {
-		return err
+	// WHAT IS READ IS SAID ON STDERR WHILE IT IS READ, from opening the ledger on,
+	// and stdout holds the whole report or nothing: `billet migrate workflows
+	// --rightsize` reads the JSON back, and a report cut short is not one a workflow
+	// may be moved on. A run interrupted after its last read is cut short too.
+	progress := newRightsizeProgress(time.Now())
+	stopReporting := progress.report(env.Stderr)
+	report, err := readRightsize(ctx, *cfgPath, cfg.Tiers, since, progress)
+	stopReporting()
+	if err == nil {
+		err = ctx.Err()
 	}
-	defer closeDB()
-
-	now := time.Now()
-	report, err := buildRightsize(ctx, a, cfg.Tiers, now.Add(-since), now)
 	if err != nil {
-		return err
+		return progress.stopped(time.Now(), err)
 	}
 
 	if *asJSON {
@@ -141,6 +143,21 @@ func cmdJobsRightsize(ctx context.Context, env cli.Env, args []string) error {
 	renderRightsize(env.Stdout, report)
 
 	return nil
+}
+
+// readRightsize opens the ledger and builds the report over the window since ago.
+func readRightsize(ctx context.Context, cfgPath string, tiers []config.Tier, since time.Duration,
+	progress *rightsizeProgress,
+) (rightsizeReport, error) {
+	a, closeDB, err := ControlPlaneAllocator(ctx, cfgPath)
+	if err != nil {
+		return rightsizeReport{}, err
+	}
+	defer closeDB()
+
+	now := time.Now()
+
+	return buildRightsize(ctx, a, tiers, now.Add(-since), now, progress)
 }
 
 // rightsizeReport is one report over one window.
@@ -230,8 +247,15 @@ const (
 )
 
 // buildRightsize reads the window and recommends for each job in it.
+//
+// THE WINDOW'S DETAIL IS READ IN PAGES, ONCE (alloc.JobDetails), never a run at a
+// time: a run's series and its VM's report each read in a transaction of their
+// own, beside a running control plane, did not finish a week of the reference
+// deployment's jobs in 100 seconds (#1016).
 func buildRightsize(ctx context.Context, a *alloc.Allocator, tiers []config.Tier, from, until time.Time,
+	progress *rightsizeProgress,
 ) (rightsizeReport, error) {
+	progress.enter(rightsizeListing)
 	facts, partial, err := a.JobFacts(ctx, from, until)
 	if err != nil {
 		return rightsizeReport{}, err
@@ -246,13 +270,58 @@ func buildRightsize(ctx context.Context, a *alloc.Allocator, tiers []config.Tier
 		grouped[k] = append(grouped[k], f)
 	}
 
-	out := rightsizeReport{From: from, Until: until, Partial: partial}
+	// Only the runs on a job's current tier and shape that say something about it
+	// are read in detail; a job's history elsewhere costs only its rows' read.
+	newest := map[jobKey]*alloc.JobFact{}
+	wanted := map[string]*alloc.JobFact{}
 	for k, runs := range grouped {
-		job, err := rightsizeJobOf(ctx, a, k.repo, k.workflow, k.job, runs, tiers)
-		if err != nil {
+		n := newestRun(runs)
+		newest[k] = n
+		for _, f := range runs {
+			if f.Tier == n.Tier && f.VCPU == n.VCPU && f.Memory == n.Memory && rightsizeRunCounts(f) &&
+				rightsizeRunReported(f) {
+				wanted[f.LeaseID] = f
+			}
+		}
+	}
+
+	// THE DETAIL IS READ FROM THE OLDEST RUN WANTED, not from the window's start: a
+	// window JobFacts cut short, and the history before the runs that count, hold
+	// rows that cannot change the report.
+	detailFrom := until
+	for _, f := range wanted {
+		if f.StartedAt.Before(detailFrom) {
+			detailFrom = f.StartedAt
+		}
+	}
+
+	progress.toRead(len(wanted))
+	read := make(map[string]rightsizeRead, len(wanted))
+	if len(wanted) > 0 {
+		progress.enter(rightsizeReading)
+		if err := a.JobDetails(ctx, detailFrom, until, func(d *alloc.JobDetail) error {
+			f, ok := wanted[d.LeaseID]
+			if !ok {
+				return nil
+			}
+			progress.enter(rightsizeDecoding)
+			run, why, err := rightsizeRunOf(f, d)
+			if err != nil {
+				return err
+			}
+			read[d.LeaseID] = rightsizeRead{run: run, why: why}
+			progress.readOne()
+			progress.enter(rightsizeReading)
+
+			return nil
+		}); err != nil {
 			return rightsizeReport{}, err
 		}
-		out.Jobs = append(out.Jobs, job)
+	}
+
+	out := rightsizeReport{From: from, Until: until, Partial: partial}
+	for k, runs := range grouped {
+		out.Jobs = append(out.Jobs, rightsizeJobOf(k.repo, k.workflow, k.job, newest[k], runs, read, tiers))
 	}
 	slices.SortFunc(out.Jobs, func(x, y rightsizeJob) int {
 		return cmp.Or(cmp.Compare(x.Repository, y.Repository), cmp.Compare(x.Workflow, y.Workflow),
@@ -262,15 +331,25 @@ func buildRightsize(ctx context.Context, a *alloc.Allocator, tiers []config.Tier
 	return out, nil
 }
 
-// rightsizeJobOf reads one job's runs and decides. Only the runs on its current tier
-// that say something about their shape are read in detail, so a job's history on
-// other tiers costs nothing.
-func rightsizeJobOf(ctx context.Context, a *alloc.Allocator, repo, workflow, job string, runs []*alloc.JobFact,
-	tiers []config.Tier,
-) (rightsizeJob, error) {
-	newest := slices.MaxFunc(runs, func(x, y *alloc.JobFact) int {
+// newestRun is the run a job's current tier and shape are read from.
+func newestRun(runs []*alloc.JobFact) *alloc.JobFact {
+	return slices.MaxFunc(runs, func(x, y *alloc.JobFact) int {
 		return cmp.Or(x.StartedAt.Compare(y.StartedAt), cmp.Compare(x.LeaseID, y.LeaseID))
 	})
+}
+
+// rightsizeRead is what one run's detail came to: its figures, or why it was not
+// measured.
+type rightsizeRead struct {
+	run rightsizeRun
+	why int
+}
+
+// rightsizeJobOf decides for one job from its runs and what their detail came to.
+// A run whose detail was wanted and never read had none kept.
+func rightsizeJobOf(repo, workflow, job string, newest *alloc.JobFact, runs []*alloc.JobFact,
+	read map[string]rightsizeRead, tiers []config.Tier,
+) rightsizeJob {
 	out := rightsizeJob{Repository: repo, Workflow: workflow, Job: job, Tier: newest.Tier, VCPU: newest.VCPU,
 		Memory: newest.Memory}
 
@@ -292,9 +371,13 @@ func rightsizeJobOf(ctx context.Context, a *alloc.Allocator, repo, workflow, job
 		if !rightsizeRunCounts(f) {
 			continue
 		}
-		run, why, err := readRightsizeRun(ctx, a, f)
-		if err != nil {
-			return rightsizeJob{}, err
+		run, why := rightsizeRun{}, runNoReport
+		if rightsizeRunReported(f) {
+			r, ok := read[f.LeaseID]
+			run, why = r.run, r.why
+			if !ok {
+				why = runNoSeries
+			}
 		}
 		switch why {
 		case runNoReport:
@@ -316,7 +399,7 @@ func rightsizeJobOf(ctx context.Context, a *alloc.Allocator, repo, workflow, job
 	summarizeRuns(&out, measured)
 	recommend(&out, current, tiers)
 
-	return out, nil
+	return out
 }
 
 // rightsizeRunCounts says whether a run says anything about its shape. A failed run
@@ -326,22 +409,26 @@ func rightsizeRunCounts(f *alloc.JobFact) bool {
 	return f.Result != "" && f.Result != statsResultCanceled && !f.Attributed()
 }
 
-// readRightsizeRun reads one run's detail: its host series over the job's window, and
-// the report from its own VM. A run the host did not measure is never read as one
-// that used nothing.
-func readRightsizeRun(ctx context.Context, a *alloc.Allocator, f *alloc.JobFact) (rightsizeRun, int, error) {
+// rightsizeRunReported says whether the host's usage report has what a run is
+// measured against: its CPU, its charged shape and its duration. A run without
+// them is never read as one that used nothing.
+func rightsizeRunReported(f *alloc.JobFact) bool {
 	u := f.Usage
 	d, ok := f.Duration()
-	if u == nil || !u.Measured(alloc.UsageCPU) || f.VCPU <= 0 || f.Memory <= 0 || !ok || d <= 0 {
-		return rightsizeRun{}, runNoReport, nil
-	}
 
-	series, err := a.LeaseUsageSeries(ctx, f.LeaseID)
+	return u != nil && u.Measured(alloc.UsageCPU) && f.VCPU > 0 && f.Memory > 0 && ok && d > 0
+}
+
+// rightsizeRunOf is one reported run's figures from its detail: its host series over
+// the job's window, and the report from its own VM, read only once the series has
+// measured the run. A row the ledger cannot read back stops the report.
+func rightsizeRunOf(f *alloc.JobFact, d *alloc.JobDetail) (rightsizeRun, int, error) {
+	series, err := d.Series()
 	switch {
-	case errors.Is(err, alloc.ErrLeaseNotFound):
-		return rightsizeRun{}, runNoSeries, nil
 	case err != nil:
 		return rightsizeRun{}, 0, err
+	case series == nil:
+		return rightsizeRun{}, runNoSeries, nil
 	}
 	// A SERIES THIS BINARY CANNOT PLACE ON THE HOST'S CLOCK IS NONE: an older node's,
 	// or one that does not decode, has no window to integrate, and the run is counted
@@ -354,6 +441,7 @@ func readRightsizeRun(ctx context.Context, a *alloc.Allocator, f *alloc.JobFact)
 	if w.Span <= 0 || float64(w.Covered) < rightsizeCoverage*float64(w.Span) {
 		return rightsizeRun{}, runUncovered, nil
 	}
+	u := f.Usage
 
 	cores := float64(w.CPUMicros) / float64(w.Covered.Microseconds())
 	run := rightsizeRun{busy: cores / float64(f.VCPU), cores: cores}
@@ -367,11 +455,13 @@ func readRightsizeRun(ctx context.Context, a *alloc.Allocator, f *alloc.JobFact)
 		run.pressure, run.stalled = true, float64(u.CPUSomeMicros)/float64(u.WindowMillis*1000)
 	}
 
-	frac, need, ok, err := guestMemoryOf(ctx, a, f)
+	guest, err := d.Guest()
 	if err != nil {
 		return rightsizeRun{}, 0, err
 	}
-	run.guest, run.guestFrac, run.guestNeed = ok, frac, need
+	if guest != nil {
+		run.guestFrac, run.guestNeed, run.guest = guestMemoryOf(f, guest)
+	}
 
 	return run, runMeasured, nil
 }
@@ -380,17 +470,10 @@ func readRightsizeRun(ctx context.Context, a *alloc.Allocator, f *alloc.JobFact)
 // fraction of what it saw and as the charged memory that comes to, from a report the
 // node kept whole; false for any other, since a partial report may have lost the
 // peak. The VM's MemTotal is less than what was charged, by what its kernel keeps.
-func guestMemoryOf(ctx context.Context, a *alloc.Allocator, f *alloc.JobFact) (float64, int64, bool, error) {
-	row, err := a.LeaseGuestReport(ctx, f.LeaseID)
-	switch {
-	case errors.Is(err, alloc.ErrLeaseNotFound):
-		return 0, 0, false, nil
-	case err != nil:
-		return 0, 0, false, err
-	}
-	g := jobrecord.JudgeGuest(row)
+func guestMemoryOf(f *alloc.JobFact, row *alloc.RecordedGuestReport) (float64, int64, bool) {
+	g := jobrecord.JudgeGuestHead(*row)
 	if g.Verdict != jobrecord.GuestComplete || g.Report == nil {
-		return 0, 0, false, nil
+		return 0, 0, false
 	}
 
 	best, need, seen := 0.0, int64(0), false
@@ -407,7 +490,7 @@ func guestMemoryOf(ctx context.Context, a *alloc.Allocator, f *alloc.JobFact) (f
 		}
 	}
 
-	return best, need, seen, nil
+	return best, need, seen
 }
 
 // summarizeRuns is the job's figures over its measured runs.

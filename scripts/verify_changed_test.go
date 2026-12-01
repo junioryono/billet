@@ -17,7 +17,9 @@ import (
 // select; a docs page; and a scripts/gates/docs.sh that stands in for Sphinx. HEAD
 // is a working branch. The returned bin directory holds stand-ins for
 // golangci-lint, sphinx-build and terraform that record their argv and exit as
-// told.
+// told; tools/lint is a nested module whose cmd/billetlint is a stand-in that
+// the script really builds, and that records its marker, its platform and each
+// argument in bin/billetlint.argv and exits 3 when FAKE_BILLETLINT_STATUS is 1.
 func verifyFixture(t *testing.T) (dir, bin string) {
 	t.Helper()
 
@@ -39,16 +41,18 @@ func verifyFixtureNamed(t *testing.T, name string) (dir, bin string) {
 	hookGit(t, dir, "config", "commit.gpgsign", "false")
 
 	for rel, body := range map[string]string{
-		"go.mod":            "module example.com/fixture\n\ngo 1.22\n",
-		"a/a.go":            "package a\n\nfunc A() int { return 1 }\n",
-		"a/a_test.go":       "package a\n\nimport \"testing\"\n\nfunc TestA(t *testing.T) { t.Fatal(\"package a was tested\") }\n",
-		"e/e.go":            "package e\n\nfunc E() int { return 1 }\n",
-		"e/e_test.go":       "package e\n\nimport \"testing\"\n\nfunc TestE(t *testing.T) { t.Log(\"package e was tested\") }\n",
-		"e/testdata/in.txt": "one\n",
-		"g/g.go":            "package g\n\nfunc G() int { return 7 }\n",
-		"f/f.go":            "package f\n\nimport \"example.com/fixture/g\"\n\nfunc F() int { return g.G() }\n",
-		"scripts/s_test.go": "package scripts\n\nimport \"testing\"\n\nfunc TestS(t *testing.T) {}\n",
-		"docs/index.rst":    "Fixture\n=======\n",
+		"go.mod":                            "module example.com/fixture\n\ngo 1.22\n",
+		"a/a.go":                            "package a\n\nfunc A() int { return 1 }\n",
+		"a/a_test.go":                       "package a\n\nimport \"testing\"\n\nfunc TestA(t *testing.T) { t.Fatal(\"package a was tested\") }\n",
+		"e/e.go":                            "package e\n\nfunc E() int { return 1 }\n",
+		"e/e_test.go":                       "package e\n\nimport \"testing\"\n\nfunc TestE(t *testing.T) { t.Log(\"package e was tested\") }\n",
+		"e/testdata/in.txt":                 "one\n",
+		"g/g.go":                            "package g\n\nfunc G() int { return 7 }\n",
+		"f/f.go":                            "package f\n\nimport \"example.com/fixture/g\"\n\nfunc F() int { return g.G() }\n",
+		"scripts/s_test.go":                 "package scripts\n\nimport \"testing\"\n\nfunc TestS(t *testing.T) {}\n",
+		"docs/index.rst":                    "Fixture\n=======\n",
+		"tools/lint/go.mod":                 "module example.com/fixture/tools/lint\n\ngo 1.22\n",
+		"tools/lint/cmd/billetlint/main.go": fakeBilletlint,
 	} {
 		hookWrite(t, dir, rel, body)
 	}
@@ -73,6 +77,37 @@ func verifyFixtureNamed(t *testing.T, name string) (dir, bin string) {
 	return dir, bin
 }
 
+// fakeBilletlint is the fixture's cmd/billetlint: it appends its marker and
+// "GOOS/GOARCH" to FAKE_BILLETLINT_LOG, then each argument quoted on its own line,
+// so one argument holding a space cannot pass for two; and it reports a finding
+// when FAKE_BILLETLINT_STATUS is 1.
+const fakeBilletlint = `package main
+
+import (
+	"fmt"
+	"os"
+)
+
+const marker = "v1"
+
+func main() {
+	log, err := os.OpenFile(os.Getenv("FAKE_BILLETLINT_LOG"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	fmt.Fprintf(log, "%s %s/%s\n", marker, os.Getenv("GOOS"), os.Getenv("GOARCH"))
+	for _, arg := range os.Args[1:] {
+		fmt.Fprintf(log, "  %q\n", arg)
+	}
+	log.Close()
+	if os.Getenv("FAKE_BILLETLINT_STATUS") == "1" {
+		fmt.Fprintln(os.Stderr, "fixture: a bare executable write")
+		os.Exit(3)
+	}
+}
+`
+
 // runVerify runs the script in dir with the stand-ins first on PATH, and answers
 // its exit status and combined output.
 func runVerify(t *testing.T, dir, bin string, extraEnv ...string) (int, string) {
@@ -94,7 +129,8 @@ func runVerify(t *testing.T, dir, bin string, extraEnv ...string) (int, string) 
 		}
 	}
 
-	env = append(env, "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	env = append(env, "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"FAKE_BILLETLINT_LOG="+filepath.Join(bin, "billetlint.argv"))
 	env = append(env, extraEnv...)
 	cmd.Env = env
 
@@ -133,6 +169,23 @@ func recorded(t *testing.T, bin, name string) string {
 	return string(body)
 }
 
+// forksafeCalls is what the fixture's billetlint records for one run of
+// verify-changed.sh over pkgs: darwin/arm64, then linux/amd64, each with the
+// marker its source was built with and every argument on its own line.
+func forksafeCalls(marker string, pkgs ...string) string {
+	var b strings.Builder
+
+	for _, platform := range []string{"darwin/arm64", "linux/amd64"} {
+		b.WriteString(marker + " " + platform + "\n")
+
+		for _, arg := range append([]string{"-forksafe"}, pkgs...) {
+			b.WriteString("  \"" + arg + "\"\n")
+		}
+	}
+
+	return b.String()
+}
+
 func wantVerify(t *testing.T, out string, code, wantCode int, says ...string) {
 	t.Helper()
 
@@ -164,6 +217,10 @@ func TestVerifyChecksTheChangedPackagesAndNothingElse(t *testing.T) {
 		if got := recorded(t, bin, "golangci-lint"); got != "" {
 			t.Errorf("golangci-lint ran with nothing changed: %q", got)
 		}
+
+		if got := recorded(t, bin, "billetlint"); got != "" || strings.Contains(out, "building billetlint") {
+			t.Errorf("billetlint was built or ran with nothing changed: %q\n%s", got, out)
+		}
 	})
 
 	t.Run("a committed package is built, vetted, tested and linted", func(t *testing.T) {
@@ -185,6 +242,77 @@ func TestVerifyChecksTheChangedPackagesAndNothingElse(t *testing.T) {
 
 		if got, want := recorded(t, bin, "golangci-lint"), "run\n--allow-serial-runners\n--concurrency=4\n./b\n"; got != want {
 			t.Errorf("golangci-lint was called with %q, want %q", got, want)
+		}
+
+		// BOTH PLATFORMS CI LINTS, from the binary the script built out of
+		// tools/lint, on the changed package alone.
+		if got, want := recorded(t, bin, "billetlint"), forksafeCalls("v1", "./b"); got != want {
+			t.Errorf("billetlint was called with %q, want %q\n%s", got, want, out)
+		}
+	})
+
+	t.Run("a forksafe finding fails the run", func(t *testing.T) {
+		t.Parallel()
+
+		dir, bin := verifyFixture(t)
+		hookWrite(t, dir, "e/e.go", "package e\n\nfunc E() int { return 2 }\n")
+
+		code, out := runVerify(t, dir, bin, "FAKE_BILLETLINT_STATUS=1")
+		wantVerify(t, out, code, 1, "fixture: a bare executable write",
+			"FAILED: billetlint forksafe darwin/arm64 billetlint forksafe linux/amd64")
+	})
+
+	t.Run("billetlint is this checkout's, uncommitted edits included", func(t *testing.T) {
+		t.Parallel()
+
+		dir, bin := verifyFixture(t)
+		hookWrite(t, dir, "b/b.go", "package b\n\nfunc B() int { return 2 }\n")
+		hookWrite(t, dir, "e/e.go", "package e\n\nfunc E() int { return 2 }\n")
+
+		code, out := runVerify(t, dir, bin)
+		wantVerify(t, out, code, 0, "building billetlint from tools/lint")
+
+		if got, want := recorded(t, bin, "billetlint"), forksafeCalls("v1", "./b", "./e"); got != want {
+			t.Errorf("billetlint was called with %q, want %q\n%s", got, want, out)
+		}
+
+		// AN EDIT TO A SOURCE ALREADY BUILT, its name unchanged, is the binary the
+		// next run lints with, on both platforms.
+		main := filepath.Join(dir, "tools", "lint", "cmd", "billetlint", "main.go")
+		hookWrite(t, dir, "tools/lint/cmd/billetlint/main.go",
+			strings.Replace(string(mustRead(t, main)), `marker = "v1"`, `marker = "v2"`, 1))
+
+		if err := os.Remove(filepath.Join(bin, "billetlint.argv")); err != nil {
+			t.Fatal(err)
+		}
+
+		code, out = runVerify(t, dir, bin)
+		wantVerify(t, out, code, 0)
+
+		if got, want := recorded(t, bin, "billetlint"), forksafeCalls("v2", "./b", "./e"); got != want {
+			t.Errorf("after the edit billetlint was called with %q, want %q\n%s", got, want, out)
+		}
+	})
+
+	t.Run("billetlint that does not build fails the run, and the rest still runs", func(t *testing.T) {
+		t.Parallel()
+
+		// THE BROKEN ANALYZER IS IN THE BASE, so tools/lint is no changed module
+		// and its own build, vet and test never run: billetlint's build is the one
+		// step here that can fail.
+		dir, bin := verifyFixture(t)
+		hookWrite(t, dir, "tools/lint/cmd/billetlint/broken.go", "package main\n\nfunc broken() { undefined() }\n")
+		hookGit(t, dir, "add", ".")
+		hookGit(t, dir, "commit", "-q", "-m", "a broken analyzer")
+		hookGit(t, dir, "update-ref", "refs/remotes/origin/main", "HEAD")
+		hookWrite(t, dir, "e/e.go", "package e\n\nfunc E() int { return 2 }\n")
+		hookWrite(t, dir, "docs/index.rst", "Fixture\n=======\n\nMore.\n")
+
+		code, out := runVerify(t, dir, bin)
+		wantVerify(t, out, code, 1, "FAILED: billetlint (could not build tools/lint)", "fixture docs built")
+
+		if got := recorded(t, bin, "billetlint"); got != "" {
+			t.Errorf("a billetlint that did not build ran: %q", got)
 		}
 	})
 

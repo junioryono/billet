@@ -57,7 +57,8 @@ func runsOf(name string, n int, busy, guest, host float64, adjust func(i int, j 
 func rightsizeOne(t *testing.T, jobs []fixedJob, tiers []config.Tier) rightsizeJob {
 	t.Helper()
 
-	report, err := buildRightsize(t.Context(), fixedAllocator(t, jobs), tiers, reportNow.Add(-7*24*time.Hour), reportNow)
+	report, err := buildRightsize(t.Context(), fixedAllocator(t, jobs), tiers, reportNow.Add(-7*24*time.Hour), reportNow,
+		newRightsizeProgress(reportNow))
 	if err != nil {
 		t.Fatalf("buildRightsize: %v", err)
 	}
@@ -451,7 +452,8 @@ func TestTheRightsizeReportSaysItsThresholdsAndQuotesWhatAWorkflowChose(t *testi
 	jobs := runsOf("test\nrecommend  forged", 40, 0.05, 0.10, 2.0, func(_ int, j *fixedJob) {
 		j.usage.unmeasured = "oom,pressure"
 	})
-	report, err := buildRightsize(t.Context(), fixedAllocator(t, jobs), rightsizeTiers, reportNow.Add(-7*24*time.Hour), reportNow)
+	report, err := buildRightsize(t.Context(), fixedAllocator(t, jobs), rightsizeTiers, reportNow.Add(-7*24*time.Hour), reportNow,
+		newRightsizeProgress(reportNow))
 	if err != nil {
 		t.Fatalf("buildRightsize: %v", err)
 	}

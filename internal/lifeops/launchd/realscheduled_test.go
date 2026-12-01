@@ -173,7 +173,7 @@ func TestAnIntervalAgentRunsAtLoadAndStaysLoaded(t *testing.T) {
 	log := filepath.Join(dir, "ran.log")
 
 	script := filepath.Join(dir, "oneshot.sh")
-	if err := os.WriteFile(script, []byte("#!/bin/sh\necho ran >> "+log+"\nexit 0\n"),
+	if err := forkSafeWriteFile(script, []byte("#!/bin/sh\necho ran >> "+log+"\nexit 0\n"),
 		0o700); err != nil {
 		t.Fatalf("write the oneshot: %v", err)
 	}

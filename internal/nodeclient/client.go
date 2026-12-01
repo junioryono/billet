@@ -84,7 +84,9 @@ type Client struct {
 	// (the first until one is): every request but a registration goes there.
 	targets []*target
 	current atomic.Int64
-	node    string
+	// dials numbers this process's relay channel dials (nodeapi.HeaderChannelDial).
+	dials atomic.Uint64
+	node  string
 	// installedDigest is the release manifest that produced this binary, proved
 	// against the bytes running, or empty when nothing on this machine can say.
 	//
@@ -100,6 +102,10 @@ type Client struct {
 	// second host.
 	incarnation string
 	reqTimeout  time.Duration
+	// ceiling is the newest wire this client offers, zero for nodeapi.Version: set only
+	// by SetWireCeilingForTest, so a test can stand a node of an older wire against a
+	// real plane.
+	ceiling int
 
 	// WRITTEN BY EVERY REGISTRATION, READ BY THE JANITOR AND THE POLL LOOP, which
 	// are different goroutines with no lock between them. Plain fields here were a
@@ -693,6 +699,9 @@ type Registration struct {
 	// only when non-nil, because an older plane's strict decoder refuses the field
 	// (nodeapi.VersionWorkspaces).
 	Workspaces *nodeapi.WorkspaceCapability
+	// MemoryGuard is what this node's memory guard holds its purchases to (#754), nil
+	// for a node that is not guarded.
+	MemoryGuard *nodeapi.MemoryGuard
 }
 
 // installedDigest reports which manifest produced this binary, or nothing.
@@ -772,9 +781,12 @@ func (c *Client) registerWith(ctx context.Context, at int, reg Registration) err
 	var res nodeapi.RegisterResponse
 
 	self := nodeapi.Self()
+	if c.ceiling > 0 {
+		self.Max = c.ceiling
+	}
 
 	err := c.doAt(ctx, c.targets[at], http.MethodPost, "/v1/register", nodeapi.RegisterRequest{
-		Version:    nodeapi.Version,
+		Version:    self.Max,
 		MinVersion: nodeapi.MinVersion,
 		// TAKEN FROM THE BINARY, NOT FROM Registration. It is a fact about this
 		// build rather than about the host's configuration, and a caller-supplied
@@ -805,6 +817,7 @@ func (c *Client) registerWith(ctx context.Context, at int, reg Registration) err
 		CodeBuildJITParameterPath: reg.CodeBuildJITParameterPath,
 		CodeBuildRegion:           reg.CodeBuildRegion,
 		Workspaces:                reg.Workspaces,
+		MemoryGuard:               reg.MemoryGuard,
 	}, &res)
 	if err != nil {
 		// THE RANGE IS ADDED TO EVERY FAILURE, unconditionally, rather than
@@ -814,7 +827,7 @@ func (c *Client) registerWith(ctx context.Context, at int, reg Registration) err
 		// `json: unknown field "min_version"` — true, permanent, and unactionable
 		// on its own. Beside this node's range it says which side to upgrade.
 		return fmt.Errorf("nodeclient: registering with %s at protocol %d (this node speaks %s): %w",
-			c.targets[at].base, nodeapi.Version, self, err)
+			c.targets[at].base, self.Max, self, err)
 	}
 
 	// THE NEGOTIATED VERSION, CHECKED AGAINST WHAT THIS NODE CAN ACTUALLY SPEAK.
@@ -905,6 +918,10 @@ func (c *Client) MacOSLimit() (int, bool) {
 // the control plane is what chooses it — and zero again once the control plane
 // has said it does not know this node, see forgetRegistration.
 func (c *Client) WireVersion() int { return int(c.wire.Load()) }
+
+// SetWireCeilingForTest makes this client offer no wire newer than version, as an older
+// node's build would, against a real plane. Set before its first registration.
+func (c *Client) SetWireCeilingForTest(ceiling int) { c.ceiling = ceiling }
 
 // EverRegistered reports whether any registration of this client was accepted.
 // Unlike WireVersion it is not cleared when the plane forgets one, because what
@@ -1450,6 +1467,20 @@ func (c *Client) ReportCacheStore(ctx context.Context, report alloc.CacheStoreRe
 		Store: report.Store, State: string(report.State), Since: report.Since.UTC().Format(time.RFC3339),
 		Failures: report.Failures, Reason: string(report.Reason),
 	}, nil)
+}
+
+// ReportMemory tells the control plane what this guarded node's host has available
+// now (#754). A plane below VersionMemoryGuard has no such route, and is not asked;
+// before a registration there is no wire to ask, so it is the next report's to say.
+func (c *Client) ReportMemory(ctx context.Context, reading nodeapi.MemoryReportRequest) error {
+	switch wire := c.WireVersion(); {
+	case wire == 0:
+		return errUnregistered
+	case wire < nodeapi.VersionMemoryGuard:
+		return nil
+	}
+
+	return c.do(ctx, http.MethodPost, c.nodePath("/memory"), reading, nil)
 }
 
 // errUnregistered says the client has not negotiated a wire with the control

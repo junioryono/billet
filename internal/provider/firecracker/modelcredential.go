@@ -80,6 +80,14 @@ func (p *Provider) mergeMetadata(ctx context.Context, id, key, doc, what string)
 		return fmt.Errorf("firecracker: %s belongs to deployment %s, not this one", id, bounded(owner))
 	}
 
+	return p.mergeMetadataLocked(ctx, j, key, doc, what)
+}
+
+// mergeMetadataLocked is mergeMetadata for a caller holding the lease's lock, with the
+// jail found and proved this deployment's.
+func (p *Provider) mergeMetadataLocked(ctx context.Context, j jail, key, doc, what string) error {
+	id := j.id
+
 	res, err := resourcesOf(j)
 	if err != nil {
 		return err

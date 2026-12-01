@@ -1,10 +1,12 @@
 package nodeplane
 
 import (
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/nodeapi"
 )
 
@@ -39,7 +41,7 @@ func TestAWorkspaceCommandNamesARegisteredNodeAndAWorkspaceKind(t *testing.T) {
 	p := New(nil, "test-deployment", time.Minute)
 
 	res, took, err := p.WorkspaceCommand(t.Context(), "nowhere", nodeapi.CommandWorkspaceResume,
-		nodeapi.WorkspaceCommand{}, WorkspaceDispatch{})
+		nodeapi.WorkspaceCommand{Network: &nodeapi.WorkspaceNetwork{}}, WorkspaceDispatch{})
 	if err != nil {
 		t.Fatalf("a command for an unregistered node failed: %v", err)
 	}
@@ -57,5 +59,175 @@ func TestAWorkspaceCommandNamesARegisteredNodeAndAWorkspaceKind(t *testing.T) {
 
 	if _, ok := p.WorkspaceTargetOf("nowhere"); ok {
 		t.Fatalf("an unregistered node is a workspace target")
+	}
+}
+
+// A WORKSPACE'S VMM IS NEVER STARTED WITHOUT ITS NETWORK (#976): a launch, fork or
+// resume naming none is refused before anything is queued, and one naming it is taken
+// only by a process at VersionWorkspaceNetwork; an older one is never handed it, and
+// the start says it was not delivered.
+func TestAWorkspacesNetworkGoesOnlyToANodeThatReadsIt(t *testing.T) {
+	t.Parallel()
+
+	p := New(slog.New(slog.DiscardHandler), deployment, time.Minute, WithRegistrar(&recordingRegistrar{}),
+		WithCommandTimeout(5*time.Second))
+	p.SetPollWindowForTest(50 * time.Millisecond)
+
+	for _, kind := range []nodeapi.CommandKind{nodeapi.CommandWorkspaceLaunch, nodeapi.CommandWorkspaceFork,
+		nodeapi.CommandWorkspaceResume} {
+		if _, _, err := p.WorkspaceCommand(t.Context(), "n1", kind, nodeapi.WorkspaceCommand{Compute: "c1"},
+			WorkspaceDispatch{}); err == nil || !strings.Contains(err.Error(), "names none") {
+			t.Errorf("a %s with no network = %v, want it refused before anything is queued", kind, err)
+		}
+	}
+
+	register := func(version int, incarnation string) {
+		t.Helper()
+
+		node := releasedNode()
+		node.Provider = config.ProviderFirecracker
+		node.Version, node.MinVersion, node.Incarnation = version, nodeapi.MinVersion, incarnation
+
+		if _, err := p.Register(t.Context(), node); err != nil {
+			t.Fatalf("register at %d: %v", version, err)
+		}
+	}
+
+	send := func() chan nodeapi.CommandResult {
+		answered := make(chan nodeapi.CommandResult, 1)
+
+		go func() {
+			res, _, err := p.WorkspaceCommand(t.Context(), "n1", nodeapi.CommandWorkspaceLaunch,
+				nodeapi.WorkspaceCommand{Compute: "c1", Network: &nodeapi.WorkspaceNetwork{
+					Allow: []string{"registry.npmjs.org"}, PreviewPorts: []uint16{3000},
+				}}, WorkspaceDispatch{})
+			if err != nil {
+				res.Error = err.Error()
+			}
+
+			answered <- res
+		}()
+
+		waitForQueued(t, p, "n1")
+
+		return answered
+	}
+
+	register(nodeapi.VersionWorkspaceNetwork-1, "older")
+	answered := send()
+
+	if cmd, took, err := p.Poll(t.Context(), "n1", "older"); err != nil || took {
+		t.Fatalf("a process below the network's wire was handed %s, %t, %v", cmd.Kind, took, err)
+	}
+
+	if res := <-answered; res.OK || !strings.Contains(res.Error, "was not delivered") || res.Workspace == nil ||
+		!res.Workspace.NotAttempted {
+		t.Fatalf("the launch an older process was not handed answered %+v, want not delivered", res)
+	}
+
+	register(nodeapi.VersionWorkspaceNetwork, "current")
+	answered = send()
+
+	cmd, took, err := p.Poll(t.Context(), "n1", "current")
+	if err != nil || !took || cmd.Workspace == nil || cmd.Workspace.Network == nil ||
+		cmd.Workspace.Network.Allow[0] != "registry.npmjs.org" {
+		t.Fatalf("a process at the network's wire polled %+v, %t, %v, want the launch with its network", cmd, took, err)
+	}
+
+	if err := p.Result("n1", "current", nodeapi.CommandResult{ID: cmd.ID, OK: true}); err != nil {
+		t.Fatalf("result: %v", err)
+	}
+
+	if res := <-answered; !res.OK {
+		t.Fatalf("the delivered launch answered %+v", res)
+	}
+}
+
+// A COMMAND WHOSE DISPATCH NAMES A FLOOR GOES ONLY TO A PROCESS AT IT: a workspace's
+// teardown, whose checkout an older process would not let go of, says not delivered to
+// one below it, and is taken by one at it.
+func TestADispatchsFloorIsHeld(t *testing.T) {
+	t.Parallel()
+
+	p := New(slog.New(slog.DiscardHandler), deployment, time.Minute, WithRegistrar(&recordingRegistrar{}),
+		WithCommandTimeout(5*time.Second))
+	p.SetPollWindowForTest(50 * time.Millisecond)
+
+	register := func(version int, incarnation string) {
+		t.Helper()
+
+		node := releasedNode()
+		node.Provider = config.ProviderFirecracker
+		node.Version, node.MinVersion, node.Incarnation = version, nodeapi.MinVersion, incarnation
+
+		if _, err := p.Register(t.Context(), node); err != nil {
+			t.Fatalf("register at %d: %v", version, err)
+		}
+	}
+
+	send := func() chan nodeapi.CommandResult {
+		answered := make(chan nodeapi.CommandResult, 1)
+
+		go func() {
+			res, _, err := p.WorkspaceCommand(t.Context(), "n1", nodeapi.CommandWorkspaceDestroy,
+				nodeapi.WorkspaceCommand{Compute: "c1"}, WorkspaceDispatch{MinWire: nodeapi.VersionWorkspaceNetwork})
+			if err != nil {
+				res.Error = err.Error()
+			}
+
+			answered <- res
+		}()
+
+		waitForQueued(t, p, "n1")
+
+		return answered
+	}
+
+	register(nodeapi.VersionWorkspaceNetwork-1, "older")
+	answered := send()
+
+	if cmd, took, err := p.Poll(t.Context(), "n1", "older"); err != nil || took {
+		t.Fatalf("a process below the dispatch's floor was handed %s, %t, %v", cmd.Kind, took, err)
+	}
+
+	if res := <-answered; res.OK || !strings.Contains(res.Error, "was not delivered") {
+		t.Fatalf("the destroy an older process was not handed answered %+v, want not delivered", res)
+	}
+
+	register(nodeapi.VersionWorkspaceNetwork, "current")
+	answered = send()
+
+	cmd, took, err := p.Poll(t.Context(), "n1", "current")
+	if err != nil || !took || cmd.Kind != nodeapi.CommandWorkspaceDestroy {
+		t.Fatalf("a process at the floor polled %+v, %t, %v, want the destroy", cmd, took, err)
+	}
+
+	if err := p.Result("n1", "current", nodeapi.CommandResult{ID: cmd.ID, OK: true}); err != nil {
+		t.Fatalf("result: %v", err)
+	}
+
+	if res := <-answered; !res.OK {
+		t.Fatalf("the delivered destroy answered %+v", res)
+	}
+}
+
+// NOTHING IS DELIVERED TO A FORK NOT MADE UNIQUE (#938): a command naming a delivery is
+// refused before anything is queued, whatever its kind.
+func TestADeliveryIsRefusedBeforeAnythingIsQueued(t *testing.T) {
+	t.Parallel()
+
+	p := New(slog.New(slog.DiscardHandler), deployment, time.Minute, WithRegistrar(&recordingRegistrar{}),
+		WithCommandTimeout(5*time.Second))
+
+	for _, kind := range []nodeapi.CommandKind{nodeapi.CommandWorkspaceLaunch, nodeapi.CommandGoldenBuild,
+		nodeapi.CommandWorkspaceResume} {
+		res, _, err := p.WorkspaceCommand(t.Context(), "n1", kind, nodeapi.WorkspaceCommand{Compute: "c1",
+			Network:    &nodeapi.WorkspaceNetwork{Allow: []string{}, PreviewPorts: []uint16{}},
+			Deliveries: []nodeapi.WorkspaceDelivery{{Kind: "repository-token"}}}, WorkspaceDispatch{})
+		if err != nil || res.OK || !strings.Contains(res.Error, "#938") || res.Workspace == nil ||
+			!res.Workspace.NotAttempted {
+			t.Errorf("a %s naming a delivery = %+v, %v; want it answered not attempted, before anything is queued",
+				kind, res, err)
+		}
 	}
 }
