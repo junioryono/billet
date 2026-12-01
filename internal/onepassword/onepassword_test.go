@@ -2,6 +2,7 @@ package onepassword
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -56,8 +57,8 @@ func TestAReferenceIsBilletsGrammar(t *testing.T) {
 	}
 }
 
-// A TOKEN IS NEVER RENDERED, whatever renders it, and a token that cannot be a
-// service account's is refused.
+// A TOKEN IS NEVER RENDERED, whatever renders it, by any verb, through an exported or
+// an unexported field; and a token that cannot be a service account's is refused.
 func TestATokenIsNeverRendered(t *testing.T) {
 	t.Parallel()
 
@@ -66,25 +67,36 @@ func TestATokenIsNeverRendered(t *testing.T) {
 		t.Fatalf("NewToken: %v", err)
 	}
 
-	holder := struct {
+	exported := struct {
 		T   Token
 		Ptr *Token
 	}{T: tok, Ptr: &tok}
+	unexported := struct{ t Token }{t: tok}
+
+	leaks := func(s string) bool {
+		h := hex.EncodeToString([]byte("sentinel"))
+
+		return strings.Contains(s, "sentinel") || strings.Contains(strings.ToLower(s), h)
+	}
+
+	for _, f := range []string{"%v", "%+v", "%#v", "%s", "%q", "%x", "%X", "%d", "%t", "%p"} {
+		for name, v := range map[string]any{"the token": tok, "an exported field": exported,
+			"an unexported field": unexported, "a pointer": &unexported} {
+			if s := fmt.Sprintf(f, v); leaks(s) {
+				t.Errorf("%s through %s rendered %q", f, name, s)
+			}
+		}
+	}
 
 	var out bytes.Buffer
 
-	for _, f := range []string{"%v", "%+v", "%#v", "%s", "%q", "%x", "%d", "%t"} {
-		fmt.Fprintf(&out, f+"\n", tok)
-		fmt.Fprintf(&out, f+"\n", holder)
-	}
-
-	b, err := json.Marshal(holder)
+	b, err := json.Marshal(exported)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	out.Write(b)
-	slog.New(slog.NewJSONHandler(&out, nil)).Info("t", "token", tok, "holder", holder)
+	slog.New(slog.NewJSONHandler(&out, nil)).Info("t", "token", tok, "holder", exported)
 	fmt.Fprint(&out, fmt.Errorf("wrapped: %v", tok))
 
 	// EACH RENDERING CALLED DIRECTLY too: fmt reaches Format before String.
@@ -95,7 +107,7 @@ func TestATokenIsNeverRendered(t *testing.T) {
 
 	out.WriteString(tok.String() + tok.GoString() + string(text) + tok.LogValue().String())
 
-	if strings.Contains(out.String(), "sentinel") {
+	if leaks(out.String()) {
 		t.Errorf("a token was rendered:\n%s", out.String())
 	}
 
@@ -114,9 +126,20 @@ func TestATokenIsNeverRendered(t *testing.T) {
 	}
 }
 
-// fakeOp writes an executable standing for `op` in dir: it records its arguments,
-// its environment, its working directory and its standard input under dir, then
-// runs body.
+// forkSafeWriteFile writes an executable a test is about to run, under
+// syscall.ForkLock: a fork by another test while it is open for writing would make
+// its exec fail with ETXTBSY (Go issue 22315).
+func forkSafeWriteFile(name string, data []byte, perm os.FileMode) error {
+	syscall.ForkLock.Lock()
+	defer syscall.ForkLock.Unlock()
+
+	return os.WriteFile(name, data, perm)
+}
+
+// fakeOp writes an executable standing for `op` in a directory of its own: it
+// records its arguments, the NAMES of its environment (never a value), whether its
+// token, PATH and homes are the ones billet gives, its home and its standard input,
+// then runs body, in which $DIR is that directory.
 func fakeOp(t *testing.T, body string) (string, string) {
 	t.Helper()
 
@@ -124,12 +147,15 @@ func fakeOp(t *testing.T, body string) (string, string) {
 	path := filepath.Join(dir, "op")
 	script := "#!/bin/sh\n" +
 		"printf '%s\\n' \"$@\" > '" + dir + "/args'\n" +
-		"env > '" + dir + "/env'\n" +
-		"pwd > '" + dir + "/pwd'\n" +
-		"cat > '" + dir + "/stdin'\n" +
-		body + "\n"
+		"/usr/bin/env | /usr/bin/cut -d= -f1 | /usr/bin/sort > '" + dir + "/names'\n" +
+		"[ \"$OP_SERVICE_ACCOUNT_TOKEN\" = '" + token + "' ] && echo token >> '" + dir + "/checks'\n" +
+		"[ \"$PATH\" = /usr/bin:/bin ] && echo path >> '" + dir + "/checks'\n" +
+		"[ \"$HOME\" = \"$XDG_CONFIG_HOME\" ] && echo homes >> '" + dir + "/checks'\n" +
+		"printf '%s' \"$HOME\" > '" + dir + "/home'\n" +
+		"/bin/cat > '" + dir + "/stdin'\n" +
+		strings.ReplaceAll(body, "$DIR", dir) + "\n"
 
-	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
+	if err := forkSafeWriteFile(path, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
 
@@ -158,6 +184,8 @@ func tok(t *testing.T) Token {
 	return k
 }
 
+var field = Reference{Vault: vaultID, Item: itemID, Field: "credential"}
+
 // A READ RUNS OP WITH BILLET'S OWN ARGUMENTS, THE TOKEN IN AN ENVIRONMENT BUILT FROM
 // NOTHING, a home of its own removed after, and nothing on its standard input; and
 // answers exactly what op wrote.
@@ -166,8 +194,6 @@ func TestAReadRunsOpWithNothingButWhatItNeeds(t *testing.T) {
 
 	path, dir := fakeOp(t, `printf 'v@lue\n'`)
 	r := Runner{Path: path, Max: 1 << 20}
-
-	field := Reference{Vault: vaultID, Item: itemID, Field: "credential"}
 
 	got, err := r.Read(t.Context(), tok(t), field)
 	if err != nil || string(got) != "v@lue\n" {
@@ -178,34 +204,24 @@ func TestAReadRunsOpWithNothingButWhatItNeeds(t *testing.T) {
 		t.Errorf("op was run with %q", args)
 	}
 
-	env := lines(t, dir+"/env")
+	if checks := lines(t, dir+"/checks"); !slices.Equal(checks, []string{"token", "path", "homes"}) {
+		t.Errorf("op's token, PATH and homes checked %q, want each the one billet gives", checks)
+	}
 
-	var home string
-	for _, e := range env {
-		if v, ok := strings.CutPrefix(e, "HOME="); ok {
-			home = v
+	allowed := []string{"OP_SERVICE_ACCOUNT_TOKEN", "HOME", "PATH", "XDG_CONFIG_HOME", "LC_ALL", "PWD", "SHLVL", "_"}
+	for _, name := range lines(t, dir+"/names") {
+		if !slices.Contains(allowed, name) {
+			t.Errorf("the environment carries %s, which billet never gave it", name)
 		}
 	}
 
-	// ITS HOME IS ITS WORKING DIRECTORY, a directory of its own (on macOS pwd spells
-	// it under /private).
-	if !strings.Contains(home, "billet-op-") || !strings.HasSuffix(lines(t, dir+"/pwd")[0], filepath.Base(home)) {
-		t.Errorf("op ran in %q with home %q, want a directory of its own", lines(t, dir+"/pwd")[0], home)
+	home := lines(t, dir+"/home")[0]
+	if !filepath.IsAbs(home) || !strings.Contains(home, "billet-op-") {
+		t.Errorf("op's home is %q, want a directory of its own", home)
 	}
 
-	for _, want := range []string{"OP_SERVICE_ACCOUNT_TOKEN=" + token, "HOME=" + home, "XDG_CONFIG_HOME=" + home,
-		"PATH=/usr/bin:/bin"} {
-		if !slices.Contains(env, want) {
-			t.Errorf("the environment lacks %q: %q", want, env)
-		}
-	}
-
-	for _, e := range env {
-		name, _, _ := strings.Cut(e, "=")
-		if !slices.Contains([]string{"OP_SERVICE_ACCOUNT_TOKEN", "HOME", "PATH", "XDG_CONFIG_HOME", "LC_ALL", "PWD",
-			"SHLVL", "_"}, name) {
-			t.Errorf("the environment carries %q, which billet never gave it", e)
-		}
+	if _, err := os.Stat(home); !os.IsNotExist(err) {
+		t.Errorf("op's home %s is left behind: %v", home, err)
 	}
 
 	if b, err := os.ReadFile(dir + "/args"); err != nil || strings.Contains(string(b), token) {
@@ -214,10 +230,6 @@ func TestAReadRunsOpWithNothingButWhatItNeeds(t *testing.T) {
 
 	if b, err := os.ReadFile(dir + "/stdin"); err != nil || len(b) != 0 {
 		t.Errorf("op's standard input held %q, %v", b, err)
-	}
-
-	if _, err := os.Stat(home); !os.IsNotExist(err) {
-		t.Errorf("op's home %s is left behind: %v", home, err)
 	}
 
 	doc := Reference{Vault: vaultID, Item: itemID}
@@ -233,8 +245,6 @@ func TestAReadRunsOpWithNothingButWhatItNeeds(t *testing.T) {
 // ANYTHING BUT A VALUE IS UNREAD, and nothing op wrote to its standard error reaches
 // the answer: a failure, an empty read, and one past the bound.
 func TestAnythingButAValueIsUnread(t *testing.T) {
-	ref := Reference{Vault: vaultID, Item: itemID, Field: "credential"}
-
 	for name, c := range map[string]struct {
 		body string
 		max  int
@@ -247,7 +257,7 @@ func TestAnythingButAValueIsUnread(t *testing.T) {
 	} {
 		path, _ := fakeOp(t, c.body)
 
-		got, err := Runner{Path: path, Max: c.max}.Read(t.Context(), tok(t), ref)
+		got, err := Runner{Path: path, Max: c.max}.Read(t.Context(), tok(t), field)
 		if !errors.Is(err, c.want) || got != nil {
 			t.Errorf("%s: %q, %v; want %v", name, got, err, c.want)
 		}
@@ -258,47 +268,25 @@ func TestAnythingButAValueIsUnread(t *testing.T) {
 	}
 
 	path, _ := fakeOp(t, `printf '1234'`)
-	if got, err := (Runner{Path: path, Max: 4}).Read(t.Context(), tok(t), ref); err != nil || string(got) != "1234" {
+	if got, err := (Runner{Path: path, Max: 4}).Read(t.Context(), tok(t), field); err != nil || string(got) != "1234" {
 		t.Errorf("a value at the bound: %q, %v", got, err)
 	}
 }
 
-// A READ THAT RUNS PAST ITS TIME ENDS, and everything op started ends with it.
-func TestAReadPastItsTimeEndsEverythingOpStarted(t *testing.T) {
-	path, dir := fakeOp(t, `sleep 300 & echo $! > `+"'"+`$DIR/child'; wait`)
-	script, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if err := os.WriteFile(path, bytes.ReplaceAll(script, []byte("$DIR"), []byte(dir)), 0o700); err != nil {
-		t.Fatal(err)
-	}
-
-	start := time.Now()
-
-	_, err = Runner{Path: path, Max: 64, Timeout: 500 * time.Millisecond}.Read(t.Context(), tok(t),
-		Reference{Vault: vaultID, Item: itemID, Field: "credential"})
-	if !errors.Is(err, ErrUnread) {
-		t.Fatalf("a read past its time: %v, want ErrUnread", err)
-	}
-
-	if elapsed := time.Since(start); elapsed > 10*time.Second {
-		t.Errorf("a read past its time took %s", elapsed)
-	}
-
-	b, err := os.ReadFile(dir + "/child")
-	if err != nil {
-		t.Fatalf("the child's pid: %v", err)
-	}
-
-	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
-	if err != nil {
-		t.Fatal(err)
-	}
+// gone waits for pid to be gone, a zombie of it counted as gone.
+func gone(t *testing.T, pid int) {
+	t.Helper()
 
 	deadline := time.Now().Add(5 * time.Second)
-	for syscall.Kill(pid, 0) == nil {
+
+	for {
+		stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+		zombie := err == nil && bytes.Contains(stat, []byte(") Z "))
+
+		if syscall.Kill(pid, 0) != nil || zombie {
+			return
+		}
+
 		if time.Now().After(deadline) {
 			t.Fatalf("op's child %d outlived its read", pid)
 		}
@@ -307,11 +295,60 @@ func TestAReadPastItsTimeEndsEverythingOpStarted(t *testing.T) {
 	}
 }
 
-// A RUNNER THAT NAMES OP BY A RELATIVE PATH, OR BOUNDS NOTHING, RUNS NOTHING; and a
-// token or a reference that is not one is refused before anything runs.
+func childPid(t *testing.T, dir string) int {
+	t.Helper()
+
+	pid, err := strconv.Atoi(lines(t, dir+"/child")[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return pid
+}
+
+// A READ PAST ITS TIME ENDS, and everything op started ends with it.
+func TestAReadPastItsTimeEndsEverythingOpStarted(t *testing.T) {
+	path, dir := fakeOp(t, `/bin/sleep 300 & echo $! > '$DIR/child'; wait`)
+
+	start := time.Now()
+
+	_, err := Runner{Path: path, Max: 64, Timeout: 2 * time.Second}.Read(t.Context(), tok(t), field)
+	if !errors.Is(err, ErrUnread) {
+		t.Fatalf("a read past its time: %v, want ErrUnread", err)
+	}
+
+	if elapsed := time.Since(start); elapsed > 10*time.Second {
+		t.Errorf("a read past its time took %s", elapsed)
+	}
+
+	gone(t, childPid(t, dir))
+}
+
+// OP EXITING FIRST ENDS WHAT IT LEFT BEHIND: a child holding its output, or its token,
+// does not outlive the read, nor write into its value.
+func TestWhatOpLeftBehindEndsWithIt(t *testing.T) {
+	path, dir := fakeOp(t, `(/bin/sleep 1; printf ' and more') & echo $! > '$DIR/child'; printf value; exit 0`)
+
+	start := time.Now()
+
+	got, err := Runner{Path: path, Max: 64, Timeout: 30 * time.Second}.Read(t.Context(), tok(t), field)
+	if err != nil || string(got) != "value" {
+		t.Errorf("a read whose op left a child: %q, %v; want just what op wrote", got, err)
+	}
+
+	if elapsed := time.Since(start); elapsed > 10*time.Second {
+		t.Errorf("the read waited %s on what op left behind", elapsed)
+	}
+
+	gone(t, childPid(t, dir))
+}
+
+// A RUNNER THAT NAMES OP BY A RELATIVE PATH, OR BOUNDS NOTHING OR TOO MUCH, RUNS
+// NOTHING, not even an op the PATH would find; and a token or a reference that is not
+// one is refused before anything runs.
 func TestARunnerRefusesBeforeItRuns(t *testing.T) {
 	path, dir := fakeOp(t, `printf v`)
-	ref := Reference{Vault: vaultID, Item: itemID, Field: "credential"}
+	t.Setenv("PATH", dir)
 
 	for name, c := range map[string]struct {
 		r   Runner
@@ -319,10 +356,11 @@ func TestARunnerRefusesBeforeItRuns(t *testing.T) {
 		ref Reference
 		err error
 	}{
-		"a relative op":   {Runner{Path: "op", Max: 64}, tok(t), ref, ErrBadRunner},
-		"no bound":        {Runner{Path: path}, tok(t), ref, ErrBadRunner},
-		"no token":        {Runner{Path: path, Max: 64}, Token{}, ref, ErrBadToken},
-		"a bad reference": {Runner{Path: path, Max: 64}, tok(t), Reference{Vault: "v", Item: itemID}, ErrBadReference},
+		"a relative op":     {Runner{Path: "op", Max: 64}, tok(t), field, ErrBadRunner},
+		"no bound":          {Runner{Path: path}, tok(t), field, ErrBadRunner},
+		"too great a bound": {Runner{Path: path, Max: maxRead + 1}, tok(t), field, ErrBadRunner},
+		"no token":          {Runner{Path: path, Max: 64}, Token{}, field, ErrBadToken},
+		"a bad reference":   {Runner{Path: path, Max: 64}, tok(t), Reference{Vault: "v", Item: itemID}, ErrBadReference},
 		"a bad field": {Runner{Path: path, Max: 64}, tok(t), Reference{Vault: vaultID, Item: itemID, Field: "a/b"},
 			ErrBadReference},
 	} {

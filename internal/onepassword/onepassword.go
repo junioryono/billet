@@ -191,7 +191,8 @@ type Runner struct {
 	Path string
 	// Timeout bounds one read; zero is defaultTimeout.
 	Timeout time.Duration
-	// Max bounds a value, and must be set; a read past it is ErrTooLarge.
+	// Max bounds a value, and must be set, at most 64 MiB; a read past it is
+	// ErrTooLarge.
 	Max int
 }
 
@@ -200,7 +201,7 @@ const defaultTimeout = 30 * time.Second
 
 // Read is the value ref names, read with tok.
 func (r Runner) Read(ctx context.Context, tok Token, ref Reference) ([]byte, error) {
-	if !filepath.IsAbs(r.Path) || r.Max <= 0 {
+	if !filepath.IsAbs(r.Path) || r.Max <= 0 || r.Max > maxRead {
 		return nil, ErrBadRunner
 	}
 
@@ -220,50 +221,145 @@ func (r Runner) Read(ctx context.Context, tok Token, ref Reference) ([]byte, err
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	home, err := os.MkdirTemp("", "billet-op-")
+	home, err := newHome()
 	if err != nil {
-		return nil, fmt.Errorf("onepassword: a home for op: %w", err)
+		return nil, err
 	}
-	defer func() { _ = os.RemoveAll(home) }()
 
+	value, err := r.run(ctx, tok, ref, home.path)
+
+	// A HOME THAT CANNOT BE PUT AWAY WITHHOLDS THE VALUE: op could have left the token
+	// in it, and nothing read beside that is trusted.
+	if cerr := home.remove(); cerr != nil {
+		clear(value)
+
+		return nil, cerr
+	}
+
+	return value, err
+}
+
+// run runs op once in home, answering what it wrote only when it, and everything it
+// started, ended before the read's time, and it exited 0 having written a value.
+func (r Runner) run(ctx context.Context, tok Token, ref Reference, home string) ([]byte, error) {
 	args := []string{"read", "--no-newline", ref.String()}
 	if ref.Document() {
 		args = []string{"document", "get", ref.Item, "--vault", ref.Vault}
 	}
 
+	// STDOUT IS A PIPE BILLET OWNS, so its end is billet's to wait for: a pipe os/exec
+	// copied would be waited on only after the child it watched was reaped.
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		return nil, fmt.Errorf("%w: a pipe for op", ErrUnread)
+	}
+	defer func() { _ = pr.Close() }()
+
 	//nolint:gosec // G204: an absolute path the operator named, with billet's own arguments over a reference its grammar admitted.
 	cmd := exec.CommandContext(ctx, r.Path, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
-	cmd.WaitDelay = time.Second
 	cmd.Dir = home
-	cmd.Stdin = nil
 	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + home, "XDG_CONFIG_HOME=" + home, "LC_ALL=C",
 		"OP_SERVICE_ACCOUNT_TOKEN=" + tok.Reveal()}
+	// STDIN AND STDERR ARE THE NULL DEVICE: nothing is given op, and nothing it says
+	// is read.
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = nil, pw, nil
 
-	out := &bounded{max: r.Max + 1}
-	cmd.Stdout = out
-	cmd.Stderr = io.Discard
-
-	if err := cmd.Run(); err != nil {
-		out.clear()
+	if err := cmd.Start(); err != nil {
+		_ = pw.Close()
 
 		return nil, ErrUnread
 	}
 
-	if out.buf.Len() > r.Max {
+	_ = pw.Close()
+
+	out := &bounded{max: r.Max + 1}
+	copied := make(chan error, 1)
+
+	go func() {
+		_, err := io.Copy(out, pr)
+		copied <- err
+	}()
+
+	waitErr := cmd.Wait()
+
+	// EVERYTHING OP STARTED ENDS WITH IT, whether it exited or was ended: a process it
+	// left holding stdout, or the token in its environment, outlives no read. The
+	// group's id is not given to another while any of it lives, and ESRCH is a group
+	// already empty; any other answer could not tell, and withholds the value.
+	if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+		waitErr = errors.Join(waitErr, err)
+	}
+
+	var copyErr error
+
+	select {
+	case copyErr = <-copied:
+	case <-ctx.Done():
+		_ = pr.Close()
+		copyErr = <-copied
+	}
+
+	switch {
+	case waitErr != nil || copyErr != nil || ctx.Err() != nil:
+		out.clear()
+
+		return nil, ErrUnread
+	case out.buf.Len() > r.Max:
 		out.clear()
 
 		return nil, ErrTooLarge
-	}
-
-	// AN EMPTY READ IS NO VALUE: an empty secret is one billet holds, never one a
-	// read it cannot tell from a failure supplies.
-	if out.buf.Len() == 0 {
+	case out.buf.Len() == 0:
+		// AN EMPTY READ IS NO VALUE: an empty secret is one billet holds, never one a
+		// read it cannot tell from a failure supplies.
 		return nil, ErrUnread
 	}
 
 	return out.buf.Bytes(), nil
+}
+
+// maxRead bounds any runner's Max, well past the largest a secret holds.
+const maxRead = 64 << 20
+
+// privateHome is op's home for one read: a directory of its own, under an absolute
+// parent, removed after only if it is still the directory that was made.
+type privateHome struct {
+	path string
+	made os.FileInfo
+}
+
+func newHome() (*privateHome, error) {
+	parent, err := filepath.Abs(os.TempDir())
+	if err != nil {
+		return nil, fmt.Errorf("%w: a home for op", ErrUnread)
+	}
+
+	path, err := os.MkdirTemp(parent, "billet-op-")
+	if err != nil {
+		return nil, fmt.Errorf("%w: a home for op", ErrUnread)
+	}
+
+	made, err := os.Lstat(path)
+	if err != nil {
+		return nil, fmt.Errorf("%w: a home for op", ErrUnread)
+	}
+
+	return &privateHome{path: path, made: made}, nil
+}
+
+// remove removes the home, refusing one replaced since it was made.
+func (h *privateHome) remove() error {
+	now, err := os.Lstat(h.path)
+	if err != nil || !now.IsDir() || !os.SameFile(now, h.made) {
+		return fmt.Errorf("%w: op's home is not the one billet made", ErrUnread)
+	}
+
+	if err := os.RemoveAll(h.path); err != nil {
+		return fmt.Errorf("%w: op's home could not be removed", ErrUnread)
+	}
+
+	return nil
 }
 
 // bounded keeps at most max bytes and discards the rest, so a program that writes
