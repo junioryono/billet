@@ -709,10 +709,21 @@ func (p *Plane) unpublishRegistration(name string) {
 	p.regMu.Lock()
 	defer p.regMu.Unlock()
 
-	if r, ok := p.regs[name]; ok && !r.forgotten {
-		close(r.gone)
-		r.forgotten = true
+	r, ok := p.regs[name]
+	if !ok || r.forgotten {
+		return
 	}
+
+	close(r.gone)
+
+	// KEPT ONLY FOR A DIAL NUMBER TO GO ON FROM: a node that never dialled leaves nothing.
+	if r.dial == 0 {
+		delete(p.regs, name)
+
+		return
+	}
+
+	r.forgotten = true
 }
 
 // claimDial records dial as the newest relay channel dial of node's process incarnation,

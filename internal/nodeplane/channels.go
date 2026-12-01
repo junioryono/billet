@@ -295,8 +295,9 @@ func (b *channelBook) readmit(ctx context.Context, key channelKey, c *channel) {
 	}
 }
 
-// askWhileOpen asks about c's certificate under ctx, ended early if c closes: no check
-// goes on asking the ledger about a channel that has gone.
+// askWhileOpen asks about c's certificate under ctx, ended early if c closes or the
+// registration it was taken under ends: no check goes on asking the ledger about a channel
+// that has gone, or holds up the close of one whose registration has.
 func askWhileOpen(ctx context.Context, c *channel) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -305,11 +306,24 @@ func askWhileOpen(ctx context.Context, c *channel) error {
 		select {
 		case <-c.session.Done():
 			cancel()
+		case <-c.gone:
+			cancel()
 		case <-ctx.Done():
 		}
 	}()
 
 	return c.admit(ctx)
+}
+
+// registrationEnded says the registration c was taken under has ended, whatever a
+// registration of the same process since says: a channel is never chosen again for it.
+func (c *channel) registrationEnded() bool {
+	select {
+	case <-c.gone:
+		return true
+	default:
+		return false
+	}
 }
 
 // asking counts a certificate check of c an open makes, which a stop waits for, and
@@ -366,7 +380,7 @@ func (b *channelBook) dropSuperseded(node string, registered registration) {
 
 	incarnation, version, ok := registered()
 	ineligible := func(c *channel) bool {
-		return !ok || c.incarnation != incarnation || version < nodeapi.VersionRelayChannel
+		return !ok || c.incarnation != incarnation || version < nodeapi.VersionRelayChannel || c.registrationEnded()
 	}
 
 	var stale, closing []*channel
@@ -460,7 +474,7 @@ func (b *channelBook) current(ctx context.Context, key channelKey, registered re
 			c = nil
 		}
 
-		if c != nil && c.session.Err() == nil {
+		if c != nil && c.session.Err() == nil && !c.registrationEnded() {
 			b.mu.Unlock()
 
 			return c, nil
@@ -497,7 +511,7 @@ func (b *channelBook) stillCurrent(key channelKey, c *channel, registered regist
 	incarnation, version, ok := registered()
 
 	return ok && version >= nodeapi.VersionRelayChannel && incarnation == c.incarnation &&
-		b.channels[key] == c && c.session.Err() == nil
+		b.channels[key] == c && c.session.Err() == nil && !c.registrationEnded()
 }
 
 // closeAll ends every channel and refuses any that arrives after, for a plane that stops
@@ -868,7 +882,7 @@ func (h *handler) channel(w http.ResponseWriter, r *http.Request) {
 // guard asks at each request. A wire without certificates admits; a revocation list that
 // cannot be read is could-not-tell.
 func (h *handler) channelAdmission(r *http.Request, node string) admission {
-	if !h.requireCert || h.revocations == nil || r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
+	if !h.requireCert || r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
 		return func(context.Context) error { return nil }
 	}
 
@@ -879,7 +893,7 @@ func (h *handler) channelAdmission(r *http.Request, node string) admission {
 
 // certificateAdmission asks about leaf at each open and every readmitEvery: past its
 // NotAfter, or revoked, the channel is closed; a revocation list that cannot be read is
-// could-not-tell.
+// could-not-tell. With no revocation list, only the expiry is asked about.
 func certificateAdmission(node string, leaf *x509.Certificate, revocations Revocations,
 	now func() time.Time,
 ) admission {
@@ -892,7 +906,18 @@ func certificateAdmission(node string, leaf *x509.Certificate, revocations Revoc
 			return errChannelExpired
 		}
 
+		if revocations == nil {
+			return nil
+		}
+
 		revoked, err := revocations.CertRevokedFor(ctx, node, serial, issued)
+
+		// THE EXPIRY AGAIN, after the lookup: a certificate that expired while it was asked
+		// about is expired, whatever the list answered, an error included.
+		if now().After(expires) {
+			return errChannelExpired
+		}
+
 		switch {
 		case err != nil:
 			return fmt.Errorf("could not check whether the channel's certificate has been revoked: %w", err)

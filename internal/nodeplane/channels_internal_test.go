@@ -1665,10 +1665,12 @@ func TestAStoppedBookAsksNothingOfALateOpenOrRegistration(t *testing.T) {
 	b.dropSuperseded("n1", asked)
 }
 
-// THE RELAY CHANNELS NEVER WAIT FOR THE PLANE'S MUTEX, which a registration may hold across
-// a ledger write: with it held, a channel is taken, an operator's attach to a job's terminal
-// is opened over it and answers, and the plane's stop closes every channel and returns.
-func TestTheRelayChannelsNeverWaitForThePlanesMutex(t *testing.T) {
+// THE CHANNEL BOOK NEVER WAITS FOR THE PLANE'S MUTEX, which a registration may hold across a
+// ledger write: with it held, a channel is taken, an operator's attach to a job's terminal is
+// opened over it and answers, and the plane's stop closes every channel and returns. The
+// wire's shared fence, which a dial passes on its way to the book, still reads the plane's
+// record (#1041).
+func TestTheChannelBookNeverWaitsForThePlanesMutex(t *testing.T) {
 	t.Parallel()
 
 	p := aPlaneWithNode()
@@ -1905,5 +1907,164 @@ func TestADialNumberOutlivesTheNodeBeingForgotten(t *testing.T) {
 
 	if p.claimDial("n1", "incarnation-2", 1) == nil {
 		t.Error("a successor's first dial was refused for its predecessor's numbers")
+	}
+}
+
+// A NODE FORGOTTEN WHILE ITS CHANNEL'S CERTIFICATE IS BEING ASKED ABOUT LOSES THE CHANNEL AT
+// ONCE: the asking ends with the registration, and does not hold up the close until its
+// own bound.
+func TestAForgottenNodesChannelClosesDuringACertificateCheck(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		p := aPlaneWithNode()
+
+		asking := make(chan struct{})
+
+		c, _ := dialled(t, "incarnation-1")
+		c.admit = func(ctx context.Context) error {
+			close(asking)
+			<-ctx.Done()
+
+			return ctx.Err()
+		}
+
+		if !p.channels.install(t.Context(), interactive, c, p.registrationOf("n1")) {
+			t.Fatal("the channel was not taken")
+		}
+
+		held, err := c.session.Open(t.Context(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		time.Sleep(readmitEvery + time.Second)
+		<-asking
+
+		p.mu.Lock()
+		p.forgetNodeLocked(p.nodes["n1"])
+		p.mu.Unlock()
+
+		// NO TIME PASSES: the close is owed now, not at the asking's bound.
+		synctest.Wait()
+
+		if err := c.session.Err(); !errors.Is(err, mux.ErrClosed) {
+			t.Fatalf("a forgotten node's channel answers %v while its certificate was asked about, want mux.ErrClosed", err)
+		}
+
+		if _, err := io.ReadAll(held); !errors.Is(err, mux.ErrClosed) {
+			t.Errorf("the terminal on it ended with %v, want mux.ErrClosed", err)
+		}
+	})
+}
+
+// A CHANNEL WHOSE REGISTRATION ENDED IS NEVER CHOSEN AGAIN, even once the same process has
+// registered again and before its watcher has closed it: nothing opens on it, it is not
+// current, and a registration closes it.
+func TestAChannelWhoseRegistrationEndedIsNeverChosen(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		var b channelBook
+
+		ended := make(chan struct{})
+		close(ended)
+
+		c, _ := dialled(t, "incarnation-1")
+		c.gone = ended
+
+		// IN THE BOOK BY HAND, with no watcher to close it: only the predicate decides.
+		b.channels = map[channelKey]*channel{interactive: c}
+
+		if b.stillCurrent(interactive, c, registeredOne) {
+			t.Error("a channel whose registration ended was called current")
+		}
+
+		answered := make(chan error, 1)
+
+		go func() {
+			got, err := b.current(t.Context(), interactive, registeredOne)
+			if got == c {
+				err = errors.New("the channel whose registration ended was chosen")
+			}
+
+			answered <- err
+		}()
+
+		time.Sleep(channelWait + time.Second)
+
+		if err := <-answered; !errors.Is(err, ErrNoChannel) {
+			t.Errorf("an open on a node whose only channel's registration ended answered %v, want ErrNoChannel", err)
+		}
+
+		b.dropSuperseded("n1", registeredOne)
+
+		if err := c.session.Err(); !errors.Is(err, mux.ErrClosed) {
+			t.Errorf("a registration left a channel whose registration ended open: %v", err)
+		}
+	})
+}
+
+// expiringRevocations is a revocation list during whose answer the certificate expires.
+type expiringRevocations struct {
+	Revocations
+
+	during func()
+	err    error
+}
+
+func (r *expiringRevocations) CertRevokedFor(context.Context, string, string, time.Time) (bool, error) {
+	r.during()
+
+	return false, r.err
+}
+
+// A CERTIFICATE THAT EXPIRES WHILE IT IS ASKED ABOUT IS EXPIRED, whatever the list answered,
+// an error included; and with no list, the expiry is still asked about.
+func TestACertificateThatExpiresDuringItsCheckIsExpired(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	leaf := &x509.Certificate{SerialNumber: big.NewInt(9), NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Second)}
+
+	for name, listErr := range map[string]error{"not revoked": nil, "a list that cannot answer": errors.New("no answer")} {
+		at := now
+		list := &expiringRevocations{during: func() { at = now.Add(time.Minute) }, err: listErr}
+		admit := certificateAdmission("n1", leaf, list, func() time.Time { return at })
+
+		if err := admit(t.Context()); !errors.Is(err, ErrChannelRevoked) {
+			t.Errorf("%s: a certificate that expired during its check answered %v, want ErrChannelRevoked", name, err)
+		}
+	}
+
+	at := now.Add(time.Minute)
+	if err := certificateAdmission("n1", leaf, nil, func() time.Time { return at })(t.Context()); !errors.Is(err, ErrChannelRevoked) {
+		t.Errorf("with no revocation list, an expired certificate answered %v, want ErrChannelRevoked", err)
+	}
+
+	// THE HANDLER'S OWN, with a verified leaf and no list.
+	expired := &x509.Certificate{SerialNumber: big.NewInt(10), NotBefore: now.Add(-2 * time.Hour),
+		NotAfter: time.Now().Add(-time.Hour)}
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/nodes/n1/channels/interactive", http.NoBody)
+	r.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{expired}}
+
+	if err := (&handler{requireCert: true}).channelAdmission(r, "n1")(t.Context()); !errors.Is(err, ErrChannelRevoked) {
+		t.Errorf("a handler with no revocation list admitted an expired certificate: %v", err)
+	}
+}
+
+// A NODE THAT NEVER DIALLED LEAVES NOTHING WHEN IT IS FORGOTTEN: only a dial number is kept.
+func TestANodeThatNeverDialledLeavesNoRecord(t *testing.T) {
+	t.Parallel()
+
+	p := aPlaneWithNode()
+	p.ForgetForTest("n1")
+
+	p.regMu.Lock()
+	_, kept := p.regs["n1"]
+	p.regMu.Unlock()
+
+	if kept {
+		t.Error("a node that never dialled left its record behind")
 	}
 }

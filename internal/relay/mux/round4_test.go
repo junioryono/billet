@@ -498,7 +498,8 @@ func TestTheControlQueueFollowsTheStreamLimit(t *testing.T) {
 	s := Open(t.Context(), a, Options{MaxStreams: 4 * DefaultMaxStreams})
 	defer s.Close()
 
-	if got, want := cap(s.control), controlQueuePerStream*4*DefaultMaxStreams; got != want {
+	// PINNED APART FROM THE MULTIPLIER IT TESTS: four frames a stream.
+	if got, want := cap(s.control), 4*4*DefaultMaxStreams; got != want {
 		t.Errorf("a session holding up to %d streams queues %d control frames, want %d", 4*DefaultMaxStreams, got, want)
 	}
 }
