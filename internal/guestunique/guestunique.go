@@ -469,6 +469,14 @@ func knownPath(p string) bool {
 	return dir == "system.slice/" && base != systemdScope && known[base]
 }
 
+// cameService reports whether p is a service in system.slice that systemd started while
+// the services started again, which the barrier ends whole: never the agent or systemd.
+func cameService(p string) bool {
+	dir, base := filepath.Split(p)
+
+	return dir == "system.slice/" && strings.HasSuffix(base, ".service") && base != agentService
+}
+
 // agentPath is the agent's cgroup, where systemd puts its service.
 const agentPath = "system.slice/" + agentService
 
@@ -1724,10 +1732,10 @@ const cameRounds = 3
 // endWhatCame ends whole every unit systemd started while the services started again, a
 // round at a time until a round finds none: one restarted because a unit it requires
 // was (systemd-networkd-wait-online with systemd-networkd, measured on the reference
-// image 2026-12-01), or activated on the bus. It started before every service was the
-// fork's and may have asked one still the golden's, so it is ended rather than started
-// again, and what needs it starts it in a fork whose every service is its own. Anything
-// but a service the barrier knows is refused, as it is at the start.
+// image 2026-12-01), a timer's, or one activated on the bus. It started before every
+// service was the fork's and may have asked one still the golden's, so it is ended
+// rather than started again, and what needs it starts it in a fork whose every service
+// is its own. Anything but a service it can end is refused.
 func (b *Barrier) endWhatCame(ctx context.Context, judged []string) error {
 	for round := 0; ; round++ {
 		came, err := b.cameSince(ctx, judged)
@@ -1761,7 +1769,7 @@ func (b *Barrier) endWhatCame(ctx context.Context, judged []string) error {
 }
 
 // cameSince is every unit that runs now and was not judged at the start, and every one
-// the barrier ended that runs again, refusing one it does not know.
+// the barrier ended that runs again, refusing one that is not a service it can end.
 func (b *Barrier) cameSince(ctx context.Context, judged []string) ([]string, error) {
 	now, err := b.running(ctx)
 	if err != nil {
@@ -1780,10 +1788,12 @@ func (b *Barrier) cameSince(ctx context.Context, judged []string) ([]string, err
 			continue
 		}
 
-		// ONLY A SERVICE THE BARRIER KNOWS, in system.slice: never a scope, a cgroup no
-		// unit names or one it has not been measured against.
-		if !knownPath(p) {
-			return nil, fmt.Errorf("%s came while the services started again, and the barrier does not know it", p)
+		// A SERVICE, in system.slice, known or not: it is ended whole, so nothing of it
+		// runs on, whatever it is. A timer's comes when systemd re-executes (measured:
+		// podman-auto-update, in 1 of 48 forks). Never a scope or a cgroup no unit names,
+		// which nothing ends whole.
+		if !cameService(p) {
+			return nil, fmt.Errorf("%s came while the services started again, and is no service the barrier can end", p)
 		}
 
 		came = append(came, p)

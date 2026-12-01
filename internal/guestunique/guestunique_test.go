@@ -1024,10 +1024,23 @@ func TestWhatCameWhileTheServicesStartedIsEnded(t *testing.T) {
 		t.Errorf("an ended unit that came back was ended %d times, want 2", ends)
 	}
 
+	// A SERVICE THE BARRIER DOES NOT KNOW, a timer's, is ended as any other.
+	g = newGuest(t)
+	g.during = []string{"system.slice/podman-auto-update.service"}
+
+	if refusal := g.prove(t); refusal != "" {
+		t.Fatalf("a timer's service that came: Prove refused %q", refusal)
+	}
+
+	if !slices.Contains(g.ran, "systemctl stop --no-block podman-auto-update.service") {
+		t.Errorf("a timer's service that came was not ended: the barrier ran %v", g.ran)
+	}
+
 	for name, unit := range map[string]string{
-		"a unit the barrier does not know": "system.slice/apt-daily.service",
-		"a scope":                          "user.slice/user-1000.slice/session-9.scope",
-		"a cgroup no unit names":           "a-container",
+		"a scope":                    "user.slice/user-1000.slice/session-9.scope",
+		"a cgroup no unit names":     "a-container",
+		"a scope in system.slice":    "system.slice/run-r1.scope",
+		"a service in another slice": "system.slice/system-getty.slice/getty@tty1.service",
 	} {
 		g := newGuest(t)
 		g.during = []string{unit}
