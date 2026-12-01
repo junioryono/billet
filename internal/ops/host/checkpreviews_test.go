@@ -64,7 +64,7 @@ func TestCheckReportsThePreviewsCertificateAndDomain(t *testing.T) {
 			warn: true},
 		"a certificate for one preview host alone": {domain: "previews.example-preview.net",
 			names: []string{"p1-00000000000000000000000000000000.previews.example-preview.net"},
-			want: []string{"does not name *.previews.example-preview.net"}, warn: true},
+			want:  []string{"does not name *.previews.example-preview.net"}, warn: true},
 		"a domain on the list": {domain: "github.io", names: []string{"*.github.io"},
 			want: []string{"github.io is on the Public Suffix List", "serves *.github.io"}},
 	} {

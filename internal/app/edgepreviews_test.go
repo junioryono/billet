@@ -282,7 +282,7 @@ func TestABindingMadeDuringAFailedReadEnds(t *testing.T) {
 			Ports: []uint16{3000}})
 		defer first()
 
-		var during context.Context
+		during := make(chan context.Context, 1)
 
 		ledger.set(func(l *previewLedgerFake) {
 			l.openErr = errors.New("the ledger did not answer")
@@ -293,15 +293,20 @@ func TestABindingMadeDuringAFailedReadEnds(t *testing.T) {
 					Ports: []uint16{3000}})
 				t.Cleanup(cancel)
 
-				during = life
+				during <- life
 			}
 		})
 
 		time.Sleep(previewBindEvery + time.Second)
 		synctest.Wait()
 
-		if during == nil || during.Err() == nil {
-			t.Fatal("a binding made while a failed read ran was left standing")
+		select {
+		case life := <-during:
+			if life.Err() == nil {
+				t.Fatal("a binding made while a failed read ran was left standing")
+			}
+		default:
+			t.Fatal("no binding was made while the read ran")
 		}
 	})
 }
@@ -346,7 +351,7 @@ func TestAPreviewInUseMarksItsWorkspaceActive(t *testing.T) {
 	target := edge.PreviewTarget{Workspace: previewWS, Compute: previewCompute}
 
 	for range 3 {
-		p.Used(target)
+		p.Used(t.Context(), target)
 	}
 
 	p.writes.Wait()
@@ -356,7 +361,7 @@ func TestAPreviewInUseMarksItsWorkspaceActive(t *testing.T) {
 	}
 
 	at = at.Add(previewTouchEvery)
-	p.Used(target)
+	p.Used(t.Context(), target)
 	p.writes.Wait()
 
 	if ledger.touched != 2 {
@@ -364,7 +369,7 @@ func TestAPreviewInUseMarksItsWorkspaceActive(t *testing.T) {
 	}
 
 	at = at.Add(2 * previewTouchEvery)
-	p.Used(edge.PreviewTarget{Workspace: "another"})
+	p.Used(t.Context(), edge.PreviewTarget{Workspace: "another"})
 	p.writes.Wait()
 
 	p.mu.Lock()

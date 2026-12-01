@@ -255,7 +255,7 @@ func openStream(t *testing.T, client *http.Client, target string, preview *http.
 
 	streamer := &http.Client{Transport: client.Transport, CheckRedirect: client.CheckRedirect}
 
-	resp, err := streamer.Do(req)
+	resp, err := streamer.Do(req) //nolint:bodyclose // closed by the goroutine below, which owns the stream
 	if err != nil {
 		t.Fatalf("open the stream: %v", err)
 	}
@@ -274,7 +274,7 @@ func openStream(t *testing.T, client *http.Client, target string, preview *http.
 
 	go func() {
 		defer close(ended)
-		defer func() { _ = resp.Body.Close() }() //nolint:errcheck // the stream's end is what is waited on
+		defer func() { _ = resp.Body.Close() }()
 
 		_, _ = io.Copy(io.Discard, resp.Body) //nolint:errcheck // it ends one way or another
 	}()
@@ -299,7 +299,7 @@ func fetch(t *testing.T, client *http.Client, target string, cookies ...*http.Co
 	if err != nil {
 		t.Fatalf("GET %s: %v", target, err)
 	}
-	defer func() { _ = resp.Body.Close() }() //nolint:errcheck // read whole below
+	defer func() { _ = resp.Body.Close() }()
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {

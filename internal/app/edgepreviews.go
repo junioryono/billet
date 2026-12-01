@@ -187,7 +187,7 @@ func (p *edgePreviews) Dial(ctx context.Context, t edge.PreviewTarget, port uint
 // a preview in use, from every request it serves rather than every connection it dials.
 // The write runs beside the request, bounded, and one that fails is logged: it decides
 // nothing.
-func (p *edgePreviews) Used(t edge.PreviewTarget) {
+func (p *edgePreviews) Used(ctx context.Context, t edge.PreviewTarget) {
 	now := p.now()
 
 	p.mu.Lock()
@@ -210,7 +210,7 @@ func (p *edgePreviews) Used(t edge.PreviewTarget) {
 	}
 
 	p.writes.Go(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), previewTouchBudget)
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), previewTouchBudget)
 		defer cancel()
 
 		if err := p.a.RecordWorkspaceActivity(ctx, t.Workspace, now); err != nil {

@@ -58,8 +58,8 @@ type PreviewSource interface {
 	// Dial is a connection to port on t's compute; ctx bounds the dial alone.
 	Dial(ctx context.Context, t PreviewTarget, port uint16) (net.Conn, error)
 	// Used marks t's workspace in use by a preview request, which the source may write
-	// at a pace of its own; it never waits on the ledger.
-	Used(t PreviewTarget)
+	// at a pace of its own, beyond ctx; it never waits on the ledger.
+	Used(ctx context.Context, t PreviewTarget)
 }
 
 // PreviewOptions is how the edge serves previews: the domain they are under, how a host
@@ -283,7 +283,7 @@ func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request, host stri
 	ctx, cancel := grant.Bind(r.Context())
 	defer cancel()
 
-	stopBinding := context.AfterFunc(b.life, cancel)
+	stopBinding := context.AfterFunc(b.life, cancel) //nolint:contextcheck // the binding is a second lifetime the request ends with, not its parent
 	defer stopBinding()
 
 	// NO PREVIEW IS SERVED UNDER A GRANT ALREADY OVER: Bind ends the request a moment
@@ -299,7 +299,7 @@ func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request, host stri
 	// request.
 	go s.recheckWhileOpen(ctx, cancel, ps, b, port)
 
-	s.opts.Previews.Source.Used(b.target)
+	s.opts.Previews.Source.Used(r.Context(), b.target)
 
 	pw := &previewWriter{ResponseWriter: w, life: ctx}
 	stop := pw.endWith(ctx)
@@ -665,7 +665,7 @@ func (s *Server) dialPreview(dial context.Context, b *previewBinding, port uint1
 	open, cancel := context.WithCancel(dial)
 	defer cancel()
 
-	stopOpen := context.AfterFunc(b.life, cancel)
+	stopOpen := context.AfterFunc(b.life, cancel) //nolint:contextcheck // the binding is a second lifetime the open ends with, not its parent
 	defer stopOpen()
 
 	conn, err := s.opts.Previews.Source.Dial(open, b.target, port)
@@ -673,7 +673,7 @@ func (s *Server) dialPreview(dial context.Context, b *previewBinding, port uint1
 		return nil, err
 	}
 
-	stop := context.AfterFunc(b.life, func() { _ = conn.Close() })
+	stop := context.AfterFunc(b.life, func() { _ = conn.Close() }) //nolint:contextcheck // a pooled connection ends with its binding, never a request
 
 	return &boundConn{Conn: conn, stop: stop}, nil
 }

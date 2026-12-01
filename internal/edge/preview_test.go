@@ -123,7 +123,7 @@ func (f *fakeSource) Dial(context.Context, PreviewTarget, uint16) (net.Conn, err
 	return &countedClose{Conn: near, f: f}, nil
 }
 
-func (f *fakeSource) Used(PreviewTarget) {
+func (f *fakeSource) Used(context.Context, PreviewTarget) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -185,7 +185,7 @@ type endsListener struct {
 }
 
 func (c *endsListener) Close() error {
-	_ = c.l.Close() //nolint:errcheck // the listener's close answers nil
+	_ = c.l.Close()
 
 	return c.Conn.Close()
 }
@@ -581,7 +581,7 @@ func TestBilletsCredentialsNeverReachAGuest(t *testing.T) {
 				req.Header.Set("Cf-Access-Client-Id", "id")
 				req.Header.Set("Cf-Access-Client-Secret", "secret")
 				req.Header.Set("Cf-Access-Token", "token")
-				req.Header.Set("X-Billet-CSRF", b.csrf)
+				req.Header.Set("X-Billet-Csrf", b.csrf)
 				req.Header.Set("X-Forwarded-User", "someone-else")
 				req.Header.Set("X-Forwarded-Proto", "http")
 				req.Header.Set("Forwarded", "for=6.6.6.6")
@@ -1097,11 +1097,11 @@ func TestAnEndedPreviewEndsAWriteToABrowserThatStoppedReading(t *testing.T) {
 			srv.Start()
 			t.Cleanup(srv.Close)
 
-			conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+			conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", srv.Listener.Addr().String())
 			if err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(func() { _ = conn.Close() }) //nolint:errcheck // the test's own end
+			t.Cleanup(func() { _ = conn.Close() })
 
 			if _, err := io.WriteString(conn, "GET /flood HTTP/1.1\r\nHost: "+previewHostOf(3000, aWorkspace)+
 				"\r\nCookie: "+cookie.Name+"="+cookie.Value+"\r\n\r\n"); err != nil {
@@ -1206,10 +1206,15 @@ func TestAGuestsUnaskedProtocolSwitchIsRefused(t *testing.T) {
 		if err != nil {
 			return
 		}
-		defer func() { _ = conn.Close() }() //nolint:errcheck // the guest's own end
+		defer func() { _ = conn.Close() }()
 
-		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: other\r\n\r\n") //nolint:errcheck // the edge's answer is what is judged
-		_ = rw.Flush()                                                                                             //nolint:errcheck // the edge's answer is what is judged
+		if _, err := rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: other\r\n\r\n"); err != nil {
+			return
+		}
+
+		if err := rw.Flush(); err != nil {
+			return
+		}
 
 		_, _ = io.Copy(io.Discard, conn) //nolint:errcheck // held until the edge closes it
 	}))
@@ -1373,7 +1378,7 @@ func TestARevokedPreviewEndsAWebSocketWhoseBrowserStoppedReading(t *testing.T) {
 		if err != nil {
 			return
 		}
-		defer func() { _ = conn.Close() }() //nolint:errcheck // the guest's own end
+		defer func() { _ = conn.Close() }()
 
 		if _, err := rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n" +
 			"Upgrade: websocket\r\n\r\n"); err != nil {
@@ -1404,11 +1409,11 @@ func TestARevokedPreviewEndsAWebSocketWhoseBrowserStoppedReading(t *testing.T) {
 	srv.Start()
 	t.Cleanup(srv.Close)
 
-	conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+	conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", srv.Listener.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = conn.Close() }) //nolint:errcheck // the test's own end
+	t.Cleanup(func() { _ = conn.Close() })
 
 	if _, err := io.WriteString(conn, "GET /ws HTTP/1.1\r\nHost: "+previewHostOf(3000, aWorkspace)+
 		"\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nCookie: "+cookie.Name+"="+cookie.Value+"\r\n\r\n"); err != nil {

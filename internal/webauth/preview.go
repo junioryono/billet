@@ -123,7 +123,7 @@ func StripFrontDoor(h http.Header) {
 		}
 	}
 
-	h.Del(CSRFHeader)
+	delete(h, http.CanonicalHeaderKey(CSRFHeader))
 }
 
 // SetCookieName is the name a Set-Cookie value sets.
