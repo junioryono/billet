@@ -391,7 +391,8 @@ func (a *Allocator) ForkWorkspace(ctx context.Context, sourceID, name, branch, b
 
 		// THE VIEW IS TAKEN ON THE SOURCE'S HOST, so only one that takes views is asked:
 		// refused before the fork or its view is recorded (#1070).
-		if err := hostSuspends(ctx, tx, srcCompute.Node, "take a view of a workspace's checkout"); err != nil {
+		if err := hostSuspends(ctx, tx, srcCompute.Node, "take a view of a workspace's checkout",
+			WorkspaceRecoveryWireVersion); err != nil {
 			return err
 		}
 
@@ -475,7 +476,7 @@ func (a *Allocator) RequestWorkspace(ctx context.Context, id string, req workspa
 					return err
 				}
 
-				if err := hostSuspends(ctx, tx, c.Node, "suspend a workspace"); err != nil {
+				if err := hostSuspends(ctx, tx, c.Node, "suspend a workspace", WorkspaceWireVersion); err != nil {
 					return err
 				}
 			}
@@ -1017,7 +1018,7 @@ func (a *Allocator) BeginSuspend(ctx context.Context, id string, epoch int64) (w
 
 		// AND AGAIN WHERE THE GENERATION WOULD BE MADE, in its transaction: a host that
 		// registered since the request saying it no longer suspends is asked nothing.
-		if err := hostSuspends(ctx, tx, c.Node, "suspend a workspace"); err != nil {
+		if err := hostSuspends(ctx, tx, c.Node, "suspend a workspace", WorkspaceWireVersion); err != nil {
 			return err
 		}
 
@@ -1662,6 +1663,27 @@ func (a *Allocator) RecordWorkspaceActivity(ctx context.Context, id string, at t
 	})
 }
 
+// SetWorkspaceTokenRefusal records why a workspace's running VMM was given no repository
+// token (#1001), or clears it with the zero refusal once one is delivered. An
+// observation: it moves no epoch, so it never fences a decision another writer read the
+// row for, and a value the ledger already holds writes nothing. A reason outside the
+// closed set is refused, so nothing but a reason is ever kept.
+func (a *Allocator) SetWorkspaceTokenRefusal(ctx context.Context, id string, why workspace.TokenRefusal) error {
+	if why != "" && !why.Valid() {
+		return errors.New("alloc: a workspace's token refusal is one of its closed reasons, and this is none")
+	}
+
+	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+		if _, err := state.WriteQueries(tx).SetWorkspaceTokenRefusal(ctx, ledgerdb.SetWorkspaceTokenRefusalParams{
+			ID: id, TokenRefusal: string(why),
+		}); err != nil {
+			return fmt.Errorf("alloc: record why workspace %s has no repository token: %w", id, err)
+		}
+
+		return nil
+	})
+}
+
 // IdleWorkspace is a running workspace nothing has been seen to use.
 type IdleWorkspace struct {
 	ID, Owner, Organisation, Repository, Name string
@@ -1853,6 +1875,27 @@ func (a *Allocator) WorkspaceCompute(ctx context.Context, id string) (workspace.
 	})
 
 	return c, err
+}
+
+// ConfirmComputeRunning answers whether a workspace compute is still running at epoch,
+// read in a write transaction: under the controller's claim fence, which refuses a
+// controller a successor has replaced before the read is made (#1001). A renewal asks
+// it after minting and before delivering, so a superseded controller hands no guest a
+// token it minted after the takeover. ErrFenced is a compute that moved on.
+func (a *Allocator) ConfirmComputeRunning(ctx context.Context, id string, epoch int64) error {
+	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+		c, err := readComputeTx(ctx, state.ReadQueries(tx), id)
+		if err != nil {
+			return err
+		}
+
+		if c.Phase != workspace.PhaseRunning || c.Epoch != epoch {
+			return fmt.Errorf("%w: compute %s is %s at epoch %d, not running at %d", ErrFenced, id, c.Phase, c.Epoch,
+				epoch)
+		}
+
+		return nil
+	})
 }
 
 // WorkspaceComputesOf is every compute lease a workspace has had, oldest first.
@@ -2073,6 +2116,7 @@ func workspaceFrom(r ledgerdb.Workspace) workspace.Workspace {
 		ForkView: r.ForkView, Branch: r.Branch, Recovery: r.Recovery, LastActivityAt: r.LastActivityAt,
 		IdleWarnedAt: r.IdleWarnedAt, CreatedBy: r.CreatedBy, CreatedAt: r.CreatedAt,
 		UpdatedAt: r.UpdatedAt, DestroyedAt: r.DestroyedAt,
+		TokenRefusal: workspace.TokenRefusal(r.TokenRefusal),
 	}
 }
 

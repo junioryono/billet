@@ -43,6 +43,13 @@ var (
 	// ErrOutsideTarget is a repository the target does not serve: another owner,
 	// or for a repository target any repository but its own.
 	ErrOutsideTarget = errors.New("github: the repository is not inside the workspaces App's target")
+	// ErrScopeMismatch is a mint GitHub answered with a token whose grant is not the one
+	// asked: another repository or more than one, a selection other than selected, or
+	// permissions other than the two asked. It is could-not-tell too (Undecided), since
+	// the owner's access was just proved; but it is the installation's configuration, not
+	// a passing fault, so a caller backs off rather than asking again at once (#1001).
+	ErrScopeMismatch = errors.New("github: GitHub minted a token reaching other than the one repository and " +
+		"two permissions asked (check the workspaces App installation's repository selection)")
 	// ErrNotAdmin is GitHub's answer that the user is not an admin of the
 	// repository: their base role is write, read, none or anything but admin
 	// (maintain is answered as write, and never proves).
@@ -115,6 +122,13 @@ type RepositoryToken struct {
 	RepositoryID int64
 	// Repository is the canonical owner/name the token reaches.
 	Repository string
+}
+
+// NewRepositoryToken is a repository token from its parts, for a stand-in of the mint:
+// Mint is the one way a deployment comes by one.
+func NewRepositoryToken(bearer string, expiresAt time.Time, repositoryID int64, repository string) RepositoryToken {
+	return RepositoryToken{token: NewToken(bearer, expiresAt, mintedPermissions),
+		RepositoryID: repositoryID, Repository: repository}
 }
 
 // Bearer is the credential, for the guest's metadata alone.
@@ -441,7 +455,14 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 	sent := w.proof.sent()
 
 	found, complete := tokensOf(answer, jwt)
-	candidates := slices.DeleteFunc(found, func(c string) bool { return isJWT(c) || slices.Contains(sent, c) })
+	// COMPARED AS IT WOULD REACH GITHUB: a header value is sent with its surrounding
+	// whitespace trimmed, so a candidate that is a protected credential padded with it
+	// would otherwise authenticate a revocation as that credential.
+	candidates := slices.DeleteFunc(found, func(c string) bool {
+		return isJWT(c) || slices.ContainsFunc(sent, func(s string) bool {
+			return s == c || strings.TrimSpace(s) == strings.TrimSpace(c)
+		})
+	})
 	credentialEcho := carriesAny(answer, sent)
 
 	// AN ERROR PAGE THAT IS NOT JSON is read for a credential byte by byte alone:
@@ -456,13 +477,37 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 	// arrived could say.
 	complete = complete && exchanged == nil
 
-	revoke := func() string { return w.revokeMinted(ctx, status, candidates, complete, proof.Repository) }
+	// WHAT GITHUB DID NOT CONFIRM REVOKED is handed back (UnrevokedTokens), so the caller
+	// can ask again until it expires: a token refused for its grant may reach more than
+	// was asked.
+	revoke := func() (string, error) {
+		said, left := w.revokeMinted(ctx, status, candidates, complete, proof.Repository)
+		if len(left) == 0 {
+			return said, nil
+		}
+
+		return said, &UnrevokedTokens{Tokens: left}
+	}
 
 	// A REFUSED ANSWER SAYS NOTHING OF THE OWNER'S ACCESS, which was just proved:
 	// could-not-tell, so a renewal never reads it as a reason to end a workspace's.
-	refuse := func(problem string) (RepositoryToken, error) {
-		return RepositoryToken{}, fmt.Errorf("%w: github: refused GitHub's answer to %s's mint: %s; %s",
-			errNoAnswer, proof.Repository, problem, revoke())
+	refused := func(problem string) error {
+		said, left := revoke()
+		if left != nil {
+			return fmt.Errorf("%w: github: refused GitHub's answer to %s's mint: %s; %s: %w", errNoAnswer,
+				proof.Repository, problem, said, left)
+		}
+
+		return fmt.Errorf("%w: github: refused GitHub's answer to %s's mint: %s; %s", errNoAnswer,
+			proof.Repository, problem, said)
+	}
+	refuse := func(problem string) (RepositoryToken, error) { return RepositoryToken{}, refused(problem) }
+
+	// A GRANT OTHER THAN THE ONE ASKED is refused the same way, and says it is the
+	// installation's configuration (ErrScopeMismatch), which asking again at once will not
+	// change.
+	refuseScope := func(problem string) (RepositoryToken, error) {
+		return RepositoryToken{}, fmt.Errorf("%w: %w", ErrScopeMismatch, refused(problem))
 	}
 
 	switch {
@@ -478,6 +523,10 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 		// AN ANSWER THAT ECHOES A CREDENTIAL, OR SAYS TWO THINGS, decides nothing:
 		// neither a refusal nor a throttle is read from it.
 		return refuse(fmt.Sprintf("GitHub answered HTTP %d with a credential in it, or ambiguously", status))
+	case status != http.StatusCreated && len(candidates) > 0:
+		// A TOKEN IN ANY ANSWER BUT A MINT'S is revoked before the status is read, so no
+		// reading of a refusal, a 403 without a reason included, passes over one.
+		return refuse(fmt.Sprintf("GitHub answered HTTP %d with a token in it", status))
 	case status == http.StatusForbidden && !throttledBy(header) && !saysWhy(answer):
 		// A 403 THAT DOES NOT SAY WHAT IT IS, no message and no throttle's headers,
 		// is neither a refusal of the App nor a throttle.
@@ -486,10 +535,6 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 	case status != http.StatusCreated:
 		// NOTHING OF A REFUSAL IS QUOTED: a mint's answer could carry a token under
 		// any spelling. Its status still says whether GitHub could answer.
-		if len(candidates) > 0 {
-			return refuse(fmt.Sprintf("GitHub answered HTTP %d with a token in it", status))
-		}
-
 		// A SUCCESS OR A REDIRECT THAT IS NOT A MINT says nothing either way.
 		if status < http.StatusBadRequest {
 			return RepositoryToken{}, fmt.Errorf("%w: github: mint %s's token: HTTP %d, which is not a mint",
@@ -517,7 +562,7 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 		Permissions  map[string]string `json:"permissions"`
 		Selection    *string           `json:"repository_selection"`
 		Repositories *[]struct {
-			ID       int64  `json:"id"`
+			ID       *int64 `json:"id"`
 			FullName string `json:"full_name"`
 		} `json:"repositories"`
 	}
@@ -531,24 +576,83 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 
 	// FIXED WORDS ONLY: a value from the answer could carry the token it came with.
 	switch {
+	case statesAnotherGrant(out.Selection, out.Permissions, out.Repositories, proof.RepositoryID):
+		// A GRANT STATED AND OTHER THAN THE ONE ASKED is the installation's configuration,
+		// checked before anything else the answer gets wrong or leaves out, so it is
+		// diagnosed as one and backed off from.
+		return refuseScope("it states a grant other than the one repository and two permissions asked")
 	case parseErr != nil || !expires.After(now.Add(RepositoryTokenRenewal)) ||
 		expires.After(now.Add(repositoryTokenLife+repositoryTokenSkew)):
 		// PAST ITS RENEWAL POINT ALREADY is as useless as expired: the loop would
 		// replace it at once.
 		return refuse("its expiry is not within the hour a token lasts, past its renewal")
-	case out.Repositories == nil || len(*out.Repositories) != 1 || (*out.Repositories)[0].ID != proof.RepositoryID:
-		return refuse("it does not reach exactly the one repository asked for")
+	case !validBearer(out.Token):
+		// A TOKEN NO GUEST COULD HAND GIT is refused here, revoked, rather than refused by
+		// the node after a start was sent for it.
+		return refuse("its token is not printable ASCII on one line, at most 4096 bytes")
+	case out.Repositories == nil || out.Selection == nil || out.Permissions == nil ||
+		len(*out.Repositories) != 1 || (*out.Repositories)[0].ID == nil:
+		// AN ANSWER MISSING ITS EVIDENCE is not a grant other than the one asked: refused as
+		// could-not-tell, and asked again soon.
+		return refuse("it does not say all of what it grants")
 	case !strings.EqualFold((*out.Repositories)[0].FullName, proof.Repository):
 		// RENAMED SINCE THE PROOF: the grant is still the one repository, and the
 		// workspace's checkout names it otherwise.
 		return refuse("the repository it reaches has been renamed since the proof")
-	case out.Selection == nil || *out.Selection != "selected":
-		return refuse("its repository selection is not selected")
-	case !exactlyMinted(out.Permissions):
-		return refuse("its permissions are not exactly contents and pull requests write")
 	}
 
 	return tok, nil
+}
+
+// validBearer reports whether a minted token is one a guest's credential helper can hand
+// git as written: printable ASCII with no space, at most 4096 bytes, the rule the
+// guest's document holds (agentauth.RepositoryToken.Validate).
+func validBearer(bearer string) bool {
+	if bearer == "" || len(bearer) > 4096 {
+		return false
+	}
+
+	for i := range len(bearer) {
+		if bearer[i] < 0x21 || bearer[i] > 0x7e {
+			return false
+		}
+	}
+
+	return true
+}
+
+// statesAnotherGrant reports whether a mint's answer states, in a field it gives, a grant
+// other than the one asked: a selection other than selected, permissions other than the
+// two, or a repository other than the one, none, or more than one. A field it leaves out
+// states nothing; a list it gives empty states no repository.
+func statesAnotherGrant(selection *string, permissions map[string]string, repositories *[]struct {
+	ID       *int64 `json:"id"`
+	FullName string `json:"full_name"`
+}, asked int64,
+) bool {
+	if selection != nil && *selection != "selected" {
+		return true
+	}
+
+	if permissions != nil && !exactlyMinted(permissions) {
+		return true
+	}
+
+	if repositories == nil {
+		return false
+	}
+
+	if len(*repositories) != 1 {
+		return true
+	}
+
+	for _, r := range *repositories {
+		if r.ID != nil && *r.ID != asked {
+			return true
+		}
+	}
+
+	return false
 }
 
 // revokeMinted ends every token a refused mint's answer carried, under one deadline
@@ -556,7 +660,7 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 // confirmed: a 201 that yielded no token is a token nobody can revoke.
 func (w WorkspaceTokens) revokeMinted(ctx context.Context, status int, candidates []string, complete bool,
 	repository string,
-) string {
+) (string, []RepositoryToken) {
 	unread := ""
 	if !complete {
 		unread = "; the answer could not be read to its end, so a token in the rest of it may live out its hour"
@@ -565,10 +669,10 @@ func (w WorkspaceTokens) revokeMinted(ctx context.Context, status int, candidate
 	if len(candidates) == 0 {
 		if status == http.StatusCreated {
 			return "GitHub answered 201 and no token could be read from it, so none could be revoked; it " +
-				"may live out its hour"
+				"may live out its hour", nil
 		}
 
-		return "no token was found to revoke" + unread
+		return "no token was found to revoke" + unread, nil
 	}
 
 	bounded, cancel := context.WithTimeout(context.WithoutCancel(ctx), revokeBound)
@@ -581,7 +685,19 @@ func (w WorkspaceTokens) revokeMinted(ctx context.Context, status int, candidate
 		unconfirmed atomic.Int32
 		queued      atomic.Int32
 		wg          sync.WaitGroup
+		leftMu      sync.Mutex
+		left        []RepositoryToken
 	)
+
+	// A TOKEN NOT CONFIRMED REVOKED is kept for its caller, its expiry the latest GitHub
+	// could have given it, since the answer that carried it was not believed.
+	latest := w.now().Add(repositoryTokenLife + repositoryTokenSkew)
+	keep := func(bearer string) {
+		leftMu.Lock()
+		defer leftMu.Unlock()
+
+		left = append(left, RepositoryToken{token: NewToken(bearer, latest, nil), Repository: repository})
+	}
 
 	queued.Store(int32(len(candidates)))
 	work := make(chan string)
@@ -593,6 +709,7 @@ func (w WorkspaceTokens) revokeMinted(ctx context.Context, status int, candidate
 				if revokeAt(attempt, w.client, w.base, RepositoryToken{token: NewToken(bearer, time.Time{}, nil),
 					Repository: repository}) != nil {
 					unconfirmed.Add(1)
+					keep(bearer)
 				}
 
 				done()
@@ -610,6 +727,10 @@ func (w WorkspaceTokens) revokeMinted(ctx context.Context, status int, candidate
 
 		unconfirmed.Add(int32(len(candidates) - sent))
 
+		for _, unsent := range candidates[sent:] {
+			keep(unsent)
+		}
+
 		break
 	}
 
@@ -618,14 +739,25 @@ func (w WorkspaceTokens) revokeMinted(ctx context.Context, status int, candidate
 
 	if unconfirmed := unconfirmed.Load(); unconfirmed > 0 {
 		return fmt.Sprintf("the revocation of %d of its %d tokens could not be confirmed, so they may live "+
-			"out their hour%s", unconfirmed, len(candidates), unread)
+			"out their hour unless revoked again%s", unconfirmed, len(candidates), unread), left
 	}
 
 	if unread != "" {
-		return "GitHub confirmed it revoked the tokens it found" + unread
+		return "GitHub confirmed it revoked the tokens it found" + unread, nil
 	}
 
-	return "GitHub confirmed it revoked"
+	return "GitHub confirmed it revoked", nil
+}
+
+// UnrevokedTokens is the tokens a refused mint's answer carried whose revocation GitHub
+// did not confirm: alive, perhaps reaching more than was asked, for a caller to revoke
+// again (Revoke) until they expire. Each renders redacted, and this names only how many.
+type UnrevokedTokens struct {
+	Tokens []RepositoryToken
+}
+
+func (e *UnrevokedTokens) Error() string {
+	return fmt.Sprintf("github: %d tokens a refused mint carried were not confirmed revoked", len(e.Tokens))
 }
 
 // attemptShare is one revocation's share of what is left of ctx's deadline, with

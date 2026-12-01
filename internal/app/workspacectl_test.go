@@ -48,6 +48,15 @@ type scriptedWire struct {
 	badSuspend bool
 	// shareFails and fetchFails answer every share and every fetch with a failure.
 	shareFails, fetchFails bool
+	// deliverFails answers every deliver as one whose answer cannot be told.
+	deliverFails bool
+	// stopUnproved answers every destroy as a stop only requested, its VMM not proved gone.
+	stopUnproved bool
+	// onAsk runs while a command is held by the node, before it is answered.
+	onAsk func(nodeapi.CommandKind)
+	// echoToken answers every deliver, and every start carrying a token, as a refusal
+	// whose text quotes the token it carried: a node or backend that leaks.
+	echoToken bool
 
 	// others are hosts besides ctlNode the wire reaches, and wires what each speaks, the
 	// newest where it says none; a command whose floor is above it is not delivered.
@@ -72,8 +81,13 @@ func (w *scriptedWire) WorkspaceTargetOf(name string) (nodeplane.WorkspaceTarget
 		return nodeplane.WorkspaceTarget{}, false
 	}
 
+	wire, said := w.wires[name]
+	if !said {
+		wire = nodeapi.VersionRepositoryToken
+	}
+
 	return nodeplane.WorkspaceTarget{Node: name, Incarnation: w.incarnation, LedgerEpoch: w.epoch,
-		Wire: nodeapi.VersionStartOnStore, Provider: config.ProviderFirecracker}, true
+		Wire: wire, Provider: config.ProviderFirecracker}, true
 }
 
 func (w *scriptedWire) WorkspaceCommand(_ context.Context, node string, kind nodeapi.CommandKind,
@@ -94,7 +108,12 @@ func (w *scriptedWire) WorkspaceCommand(_ context.Context, node string, kind nod
 	if !said {
 		speaks = nodeapi.Version
 	}
+	onAsk := w.onAsk
 	w.mu.Unlock()
+
+	if onAsk != nil {
+		onAsk(kind)
+	}
 
 	if dispatch.MinWire > speaks {
 		return nodeapi.CommandResult{Error: "was not delivered: the host is below the command's wire",
@@ -122,6 +141,20 @@ func (w *scriptedWire) WorkspaceCommand(_ context.Context, node string, kind nod
 	if w.goldenAbsent && kind == nodeapi.CommandWorkspaceLaunch {
 		return nodeapi.CommandResult{Error: "the golden is not on this host",
 			Workspace: &nodeapi.WorkspaceResult{NothingStarted: true, Absent: true}}, incarnation, nil
+	}
+
+	if w.echoToken && len(body.Deliveries) > 0 && body.Deliveries[0].Token != nil {
+		quoted := "the backend said: bad token " + body.Deliveries[0].Token.Reveal()
+		if kind == nodeapi.CommandWorkspaceDeliver {
+			return nodeapi.CommandResult{Error: quoted}, incarnation, nil
+		}
+
+		return nodeapi.CommandResult{Error: quoted, Workspace: &nodeapi.WorkspaceResult{NothingStarted: true}},
+			incarnation, nil
+	}
+
+	if w.deliverFails && kind == nodeapi.CommandWorkspaceDeliver {
+		return nodeapi.CommandResult{Error: "whether it took its repository token could not be told"}, incarnation, nil
 	}
 
 	if (w.shareFails && kind == nodeapi.CommandGoldenShare) || (w.fetchFails && kind == nodeapi.CommandGoldenFetch) {
@@ -154,7 +187,7 @@ func (w *scriptedWire) WorkspaceCommand(_ context.Context, node string, kind nod
 	case nodeapi.CommandNodeFingerprint:
 		res.Workspace.Fingerprint = "sha256:fp"
 	case nodeapi.CommandWorkspaceDestroy:
-		res.Workspace.Stopped = true
+		res.Workspace.Stopped = !w.stopUnproved
 	}
 
 	return res, incarnation, nil
@@ -218,7 +251,21 @@ func controllerWith(
 ) (*workspacectl.Controller, *alloc.Allocator, *scriptedWire) {
 	t.Helper()
 
-	db, err := state.Open(t.Context(), ledgertest.Dir(t))
+	ctl, a, wire, _, _ := controllerOnLedger(t, cfg, opts...)
+
+	return ctl, a, wire
+}
+
+// controllerOnLedger is controllerWith, and the ledger's handle and directory, for a test
+// that takes the controller's claim and stages a successor's.
+func controllerOnLedger(
+	t *testing.T, cfg *config.WorkspacesConfig, opts ...workspacectl.Option,
+) (*workspacectl.Controller, *alloc.Allocator, *scriptedWire, *state.DB, string) {
+	t.Helper()
+
+	dir := ledgertest.Dir(t)
+
+	db, err := state.Open(t.Context(), dir)
 	if err != nil {
 		t.Fatalf("open the ledger: %v", err)
 	}
@@ -232,7 +279,7 @@ func controllerWith(
 
 	epoch, err := a.RegisterNode(t.Context(), alloc.NodeRegistration{
 		Name: ctlNode, Provider: config.ProviderFirecracker, VCPU: 16, Memory: 64 * config.GiB,
-		WireMin: nodeapi.MinVersion, WireMax: nodeapi.VersionStartOnStore, WireVersion: nodeapi.VersionStartOnStore,
+		WireMin: nodeapi.MinVersion, WireMax: nodeapi.VersionRepositoryToken, WireVersion: nodeapi.VersionRepositoryToken,
 		RunsWorkspaces: true, BuildsGoldens: true, GoldenStore: ctlStore, SuspendsWorkspaces: true,
 	})
 	if err != nil {
@@ -250,7 +297,7 @@ func controllerWith(
 		t.Fatalf("workspacectl.New: %v", err)
 	}
 
-	return ctl, a, wire
+	return ctl, a, wire, db, dir
 }
 
 // THE RECLAIM SWEEP REMOVES ONLY WHAT THIS DEPLOYMENT OWNS AND ITS LEDGER NAMES NO
