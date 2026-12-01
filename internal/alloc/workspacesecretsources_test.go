@@ -601,7 +601,8 @@ func TestASyncThatCouldNotReadKeepsEveryValueStale(t *testing.T) {
 	read := snapshot(t, a, src.ID)
 
 	for name, f := range map[string]FailedSync{
-		"an unknown failure": {SourceID: src.ID, Revision: read.Source.Revision, Failure: "op said: s3cret"},
+		"an unknown failure": {SourceID: src.ID, Revision: read.Source.Revision, Failure: "op said: s3cret",
+			SecretID: s.ID, DataKeyID: read.Token.DataKeyID},
 		"no declaration's id": {SourceID: src.ID, Revision: read.Source.Revision, Failure: SyncUnread,
 			SecretID: "s3cret", DataKeyID: read.Token.DataKeyID},
 		"no data key": {SourceID: src.ID, Revision: read.Source.Revision, Failure: SyncUnread,

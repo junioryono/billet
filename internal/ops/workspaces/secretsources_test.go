@@ -281,8 +281,17 @@ func TestASourceRefusesWhatIsNotOneBeforeAnythingRuns(t *testing.T) {
 
 	for _, flag := range [][]string{{"--source", unknown}, {"--source=" + unknown}} {
 		args := append(append(append([]string{}, declare...), flag...), "--reference", opRef("f"))
-		if _, err := quiet(t, "", args...); err == nil || strings.Contains(err.Error(), unknown) {
-			t.Errorf("%v: %v, want refused without its id", flag, err)
+
+		_, err := quiet(t, "", args...)
+		if !errors.Is(err, alloc.ErrSourceNotFound) {
+			t.Errorf("%v: %v, want ErrSourceNotFound", flag, err)
+		}
+
+		// NO LAYER OF THE ERROR QUOTES IT, for a caller that unwraps.
+		for e := err; e != nil; e = errors.Unwrap(e) {
+			if strings.Contains(e.Error(), unknown) {
+				t.Errorf("%v: a layer of the error quotes the id: %v", flag, e)
+			}
 		}
 	}
 

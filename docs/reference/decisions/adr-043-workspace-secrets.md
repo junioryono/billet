@@ -106,7 +106,7 @@ Not guaranteed, and said so:
 - A token, once opened for a sync, is a Go string in the operator's process and in op's environment for that sync, and is not cleared.
 - A process op starts that leaves its process group survives the read, the token in its environment; so does op itself if the billet process running the sync is killed mid-read, until op exits on its own.
 - An op that closes its output before it exits is ended at its output's end, and that read is unread, its value kept and stale: seeing op exit without reaping it would need `waitid` with `WNOWAIT` on Linux and a kqueue on macOS, for a behaviour 1Password's documentation does not describe.
-- macOS answers a kill of a group whose one member is op, exited and unreaped, with EPERM (measured 2026-12-01, macOS 27), so billet takes EPERM as ESRCH: a member of another user would be one op made setuid, which like one that left the group is beyond the kill.
+- macOS answers a kill of a group whose one member is op, exited and unreaped, with EPERM (measured 2026-12-01, macOS 27, `TestOnMacOSTheOnlyZombieLeaderIsSeen`), so billet takes EPERM as an empty group only when the process table (`kern.proc.pgrp`) says the group is op alone, exited; any other refused kill withholds the value, and op itself is then killed alone so the reap never waits on it.
 
 ### What this does not do, said plainly
 

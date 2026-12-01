@@ -29,7 +29,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -287,16 +286,21 @@ func (r Runner) run(ctx context.Context, tok Token, ref Reference, home string) 
 
 		groupKilled = true
 
-		// ESRCH is a group already empty. EPERM is macOS's answer for a group whose
-		// one member is op unreaped (measured 2026-12-01, macOS 27), taken as ESRCH
-		// there alone: a member of another user would be one op made setuid, which
-		// like one that left the group is beyond this kill, and the output's end, not
-		// the kill, proves the value whole. Linux answers that group ESRCH, so EPERM
-		// there is a member this kill could not reach, and withholds the value. Any
-		// other answer could not tell.
+		// ESRCH is a group already empty. EPERM is macOS's answer for a group whose one
+		// member is op, exited and unreaped (measured 2026-12-01, macOS 27), taken as
+		// empty only when the process table says the group is that alone; Linux
+		// answers that group ESRCH. Any other answer is a member this kill could not
+		// reach, and withholds the value.
 		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		if err == nil || errors.Is(err, syscall.ESRCH) || (darwin && errors.Is(err, syscall.EPERM)) {
+		if err == nil || errors.Is(err, syscall.ESRCH) ||
+			(errors.Is(err, syscall.EPERM) && onlyZombieLeader(cmd.Process.Pid)) {
 			return nil
+		}
+
+		// THE LEADER IS STILL OURS, UNREAPED: killed alone, so the reap below never
+		// waits on an op the group's kill could not reach.
+		if kerr := cmd.Process.Kill(); kerr != nil && !errors.Is(kerr, os.ErrProcessDone) {
+			err = errors.Join(err, kerr)
 		}
 
 		return err
@@ -373,10 +377,6 @@ func (r Runner) run(ctx context.Context, tok Token, ref Reference, home string) 
 
 // maxRead bounds any runner's Max, well past the largest a secret holds.
 const maxRead = 64 << 20
-
-// darwin is whether this is macOS, whose answer to a kill of a zombie's group
-// differs from Linux's.
-const darwin = runtime.GOOS == "darwin"
 
 // privateHome is op's home for one read: a directory of its own, under an absolute
 // parent, removed after only if it is still the directory that was made.

@@ -280,7 +280,11 @@ func declareSecret(ctx context.Context, env cli.Env, args []string) error {
 	given := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { given[f.Name] = true })
 
-	if given["source"] != given["reference"] || (given["source"] && (!isSecretID(*source) || *reference == "")) {
+	switch {
+	case given["source"] != given["reference"] || (given["reference"] && *reference == ""):
+		return errors.New("usage: billet workspaces secrets declare: --source and --reference come together, " +
+			"the reference not empty")
+	case given["source"] && !isSecretID(*source):
 		return errors.New("usage: billet workspaces secrets declare: --source is a source's id, 32 lowercase " +
 			"hexadecimal digits (`billet workspaces secrets source ls`)")
 	}
@@ -305,8 +309,13 @@ func declareSecret(ctx context.Context, env cli.Env, args []string) error {
 		req.SourceID, req.Reference = *source, *reference
 
 		s, err := app.DeclareSecretReference(ctx, a, req)
+		if errors.Is(err, alloc.ErrSourceNotFound) {
+			// WHATEVER SPELLING GAVE IT, the source's id is never quoted back, not even
+			// to a caller that unwraps: the error keeps only what it is.
+			return fmt.Errorf("no standing source has that id: %w", alloc.ErrSourceNotFound)
+		}
+
 		if err != nil {
-			// WHATEVER SPELLING GAVE IT, the source's id is never quoted back.
 			return withoutID(err, *source)
 		}
 
@@ -621,7 +630,10 @@ type unquoted struct {
 }
 
 func (u *unquoted) Error() string { return u.words }
-func (u *unquoted) Unwrap() error { return u.err }
+
+// Is answers for what the error wraps, which is not unwrapped: errors.As would
+// otherwise reach an error still quoting what was typed.
+func (u *unquoted) Is(target error) bool { return errors.Is(u.err, target) }
 
 // oneSecretID is a command's one declaration id, before or among its flags.
 func oneSecretID(fs *flag.FlagSet, args []string, usage string) (string, error) {

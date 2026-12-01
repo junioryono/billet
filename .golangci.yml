@@ -523,6 +523,7 @@ linters:
             - "!$test"
           allow:
             - $gostd
+            - golang.org/x/sys/unix$
 
         # ONE SEALING, NO SECOND ONE (#1024): AES-GCM, and every other authenticated
         # cipher the module could reach, is used only by internal/sealing, so nothing
