@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -217,6 +218,52 @@ func TestACallEndsWithItsContext(t *testing.T) {
 
 	if err := <-done; !errors.Is(err, context.Canceled) {
 		t.Errorf("Call = %v, want context.Canceled", err)
+	}
+}
+
+// A CHROME THAT STOPPED READING ITS PIPE DOES NOT HOLD A CALL FOR EVER: the write is
+// bounded by the call's deadline, and the connection is closed behind it.
+func TestACallToAChromeThatStoppedReadingEnds(t *testing.T) {
+	t.Parallel()
+
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	inR, inW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		_ = outW.Close()
+		_ = inR.Close()
+	})
+
+	c := newCDP(outR, inW)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+
+	done := make(chan error, 1)
+
+	// LARGER THAN A PIPE HOLDS, which nothing reads.
+	go func() {
+		done <- c.Call(ctx, "", "Runtime.evaluate", map[string]string{"x": strings.Repeat("a", 1<<20)}, nil)
+	}()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, errCDPClosed) {
+			t.Errorf("Call = %v, want errCDPClosed", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("a write nobody reads held the call")
+	}
+
+	if err := c.Call(t.Context(), "", "Browser.getVersion", nil, nil); !errors.Is(err, errCDPClosed) {
+		t.Errorf("a call after: %v, want errCDPClosed", err)
 	}
 }
 

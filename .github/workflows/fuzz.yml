@@ -45,6 +45,8 @@ jobs:
           - { package: ./internal/egress, fuzz: FuzzReadQuestion }
           - { package: ./internal/egress, fuzz: FuzzReadAnswer }
           - { package: ./internal/workspacenet, fuzz: FuzzParseMessage }
+          - { package: ./internal/guestbrowser, fuzz: FuzzUnpack }
+          - { package: ./internal/guestbrowser, fuzz: FuzzReadReply }
     steps:
       - uses: actions/checkout@v6
 

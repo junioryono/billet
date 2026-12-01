@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"time"
 )
 
 // The bounds of the engine's own CDP connection. A screencast frame is the largest
@@ -16,6 +17,8 @@ import (
 const (
 	maxCDPMessage = 64 << 20
 	cdpEventQueue = 1024
+	// cdpWriteBound bounds a command's write when its context has no deadline.
+	cdpWriteBound = 10 * time.Second
 )
 
 // errCDPClosed is a call on a connection whose Chrome has gone.
@@ -209,12 +212,27 @@ func (c *cdpConn) Call(ctx context.Context, session, method string, params, resu
 		return err
 	}
 
+	// A CHROME THAT STOPPED READING ITS PIPE MUST NOT HOLD A CALL FOR EVER, and with it a
+	// stop. The write is bounded by the call's deadline, and one that did not finish
+	// may have left half a message in the pipe, so the connection goes, and with it
+	// the wedged Chrome.
 	c.wmu.Lock()
+
+	if d, ok := c.w.(interface{ SetWriteDeadline(t time.Time) error }); ok {
+		deadline, set := ctx.Deadline()
+		if !set {
+			deadline = time.Now().Add(cdpWriteBound)
+		}
+
+		_ = d.SetWriteDeadline(deadline) //nolint:errcheck // a pipe that takes none is bounded by Chrome alone
+	}
+
 	_, err = c.w.Write(append(body, 0))
 	c.wmu.Unlock()
 
 	if err != nil {
 		c.forget(id)
+		_ = c.Close()
 
 		return errCDPClosed
 	}

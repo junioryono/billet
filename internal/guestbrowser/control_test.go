@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -319,4 +320,40 @@ func TestServeControlAnswersUntilItsContextEnds(t *testing.T) {
 	if err := <-served; err != nil {
 		t.Errorf("ServeControl = %v after its context ended", err)
 	}
+}
+
+// FuzzReadReply holds the node's reading of a guest's reply to its property: whatever a
+// guest writes, the answer is a refusal in the vocabulary, ErrUnknown, or a reply whose
+// every field is one the node accepts.
+func FuzzReadReply(f *testing.F) {
+	for _, seed := range []string{
+		`{"ok":true,"state":"running","product":"Chrome/158.0.8127.88"}` + "\n",
+		`{"ok":true,"state":"idle","profile":30067}` + "\n",
+		`{"ok":false,"error":"identity_mismatch","field":"timezone"}` + "\n",
+		`{"ok":false,"error":"rm -rf /"}` + "\n",
+		"evil",
+	} {
+		f.Add([]byte(seed))
+	}
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		r, err := readReply(bufio.NewReader(bytes.NewReader(data)))
+		if err != nil {
+			e, ok := errors.AsType[*Error](err)
+			if !ok || (e.Code != CodeUnknown && !known(e.Code)) {
+				t.Fatalf("a refusal outside the vocabulary: %v", err)
+			}
+
+			if e.Field != "" && !slices.Contains(Fields, e.Field) {
+				t.Fatalf("a field outside the identity's: %q", e.Field)
+			}
+
+			return
+		}
+
+		if !r.OK || r.Error != "" || r.Profile < 0 || r.Profile > MaxPack ||
+			(r.Product != "" && !productShape.MatchString(r.Product)) {
+			t.Fatalf("a reply the node should not have accepted: %+v", r)
+		}
+	})
 }
