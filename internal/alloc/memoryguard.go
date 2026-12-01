@@ -77,8 +77,9 @@ type guardRoom struct {
 //
 // WHAT A READING MAY NOT HAVE SEEN is every open purchase on the host not launched
 // yet, whose guest has touched nothing however long ago it was bought, and every one
-// bought in the reach before the reading arrived, whose guest may have started after
-// the node measured. Read in one statement for the whole fleet, INSIDE THE CALLER'S
+// bought or launched in the reach before the reading arrived, whose guest may have
+// started after the node measured. A launched lease is judged by when it launched,
+// not by its phase: a pool runner's stays in launching through its whole job. Read in one statement for the whole fleet, INSIDE THE CALLER'S
 // TRANSACTION, as the rest of the fleet's measurement is: a purchase reads it under
 // the same writer slot that will write it.
 func (a *Allocator) guardRooms(ctx context.Context, tx querier, guards map[string]nodeGuard,

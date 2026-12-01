@@ -84,8 +84,9 @@ func buy(t *testing.T, a *Allocator, want int) []*Lease {
 
 var nextRequest atomic.Int64
 
-// launch takes leases through to a runner online on host-1: their guests are
-// running, so a reading taken afterwards has seen them.
+// launch takes leases into launching on host-1, where a pool runner's lease stays
+// through its whole job: their guests are running, so a reading taken past the
+// reach of their launch has seen them.
 func launch(t *testing.T, a *Allocator, leases []*Lease) {
 	t.Helper()
 
@@ -97,10 +98,8 @@ func launch(t *testing.T, a *Allocator, leases []*Lease) {
 		if err := a.Bind(t.Context(), l.ID, l.Epoch, "host-1"); err != nil {
 			t.Fatalf("Bind: %v", err)
 		}
-		for _, phase := range []Phase{PhaseLaunching, PhaseOnline} {
-			if err := a.Advance(t.Context(), l.ID, l.Epoch, phase); err != nil {
-				t.Fatalf("Advance %s: %v", phase, err)
-			}
+		if err := a.Advance(t.Context(), l.ID, l.Epoch, PhaseLaunching); err != nil {
+			t.Fatalf("Advance: %v", err)
 		}
 	}
 }
@@ -382,5 +381,32 @@ func TestTheAdmissionModelKeepsAReserveDeficit(t *testing.T) {
 	}
 	if view["big"].CanGrow {
 		t.Fatalf("a host 8 GiB short of its reserve, with 8 GiB of work, could grow: %+v", view["big"])
+	}
+}
+
+// A LAUNCHED LEASE IS NOT UNSEEN FOR AS LONG AS IT STAYS IN LAUNCHING: a pool
+// runner's lease does through its whole job, and a reading taken past the reach of
+// its launch has seen it, so what it frees when it ends counts in the admission
+// model. Three running 8 GiB jobs, 16 GiB available and 16 kept still let an 8 GiB
+// waiter in line.
+func TestARunningPoolJobIsSeenWhileItsLeaseIsLaunching(t *testing.T) {
+	t.Parallel()
+
+	a, readings, now := guardedFleet(t, guard16)
+	readings.set("inc-1", MemoryReading{Available: 40 * config.GiB, At: *now})
+	others, err := a.Escrow(t.Context(), "other", 3)
+	if err != nil || len(others) != 3 {
+		t.Fatalf("Escrow other: %d, %v", len(others), err)
+	}
+	launch(t, a, others)
+
+	*now = now.Add(time.Minute)
+	readings.set("inc-1", MemoryReading{Available: 16 * config.GiB, At: *now})
+	view, err := a.AdmissionView(t.Context())
+	if err != nil {
+		t.Fatalf("AdmissionView: %v", err)
+	}
+	if !view["big"].CanGrow {
+		t.Fatalf("with 24 GiB of running work to free, an 8 GiB tier could not grow: %+v", view["big"])
 	}
 }
