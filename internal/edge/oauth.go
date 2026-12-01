@@ -465,7 +465,11 @@ func (s *Server) consentPerson(w http.ResponseWriter, r *http.Request) (*webauth
 		return nil, time.Time{}, false
 	}
 
-	if _, ok := g.Principal.GitHubID(); !ok {
+	// A GITHUB SIGN-IN, NOT ONLY A GITHUB ID: the person's approvals end when a
+	// recheck of that sign-in finds GitHub ended their access, and a session that
+	// GitHub never rechecks (an issuer's, however it learnt a GitHub id) would
+	// leave its approvals standing past that.
+	if _, ok := g.Principal.GitHubID(); !ok || g.Principal.Kind != webauth.KindGitHub {
 		s.page(w, http.StatusForbidden, "", errorPage{Title: "Sign in with GitHub",
 			Words: "a client acts on its person's own workspaces, which belong to a GitHub user; sign in with GitHub"})
 
@@ -639,6 +643,11 @@ const (
 	maxCodesPerPerson = 64
 )
 
+// codeVerifier is a PKCE verifier as RFC 7636 4.1 writes one: 43 to 128
+// unreserved characters. Anything else is refused before it is hashed, so an empty
+// verifier never matches a challenge made from one.
+var codeVerifier = regexp.MustCompile(`^[A-Za-z0-9._~-]{43,128}$`)
+
 // maxRotations bounds how often one grant is refreshed, each refresh keeping the
 // hash it replaced: hourly for the longest refresh lifetime is 2160.
 const maxRotations = 20000
@@ -765,6 +774,10 @@ func (s *Server) exchangeCode(w http.ResponseWriter, r *http.Request, f url.Valu
 		writeOAuthError(w, http.StatusBadRequest, "invalid_target", "the code was approved for another resource")
 
 		return
+	case !codeVerifier.MatchString(f.Get("code_verifier")):
+		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "the code verifier is not one PKCE allows")
+
+		return
 	case !webauth.SameHash(webauth.HashOf(webauth.Challenge(webauth.Secret(f.Get("code_verifier")))),
 		webauth.HashOf(code.req.challenge)):
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "the code verifier does not match its challenge")
@@ -805,9 +818,14 @@ func (s *Server) mint(w http.ResponseWriter, r *http.Request, person webauth.Pri
 	t := NewToken{ID: id, AccessHash: access.Hash(), AccessExpiresAt: now.Add(accessLifetime),
 		RefreshHash: refresh.Hash(), ClientID: c.ID, ClientName: c.Name, RedirectOrigin: origin, GrantType: grantType,
 		Resource: resource, Scope: scope, Subject: person.Subject, SubjectID: person.SubjectID,
-		DisplayName: person.DisplayName, CreatedAt: now, ExpiresAt: now.Add(s.opts.Tokens.RefreshLifetime)}
+		DisplayName: person.DisplayName, CreatedAt: now, ExpiresAt: now.Add(s.opts.Tokens.RefreshLifetime),
+		ApprovedBy: person.SessionID}
 
 	switch err := s.opts.Tokens.Store.Create(r.Context(), t, maxGrantsPerPerson); {
+	case errors.Is(err, ErrApprovalEnded):
+		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "the sign-in that approved this has ended")
+
+		return
 	case errors.Is(err, ErrTooManyTokens):
 		writeOAuthError(w, http.StatusBadRequest, "access_denied", fmt.Sprintf("this person holds %d approvals "+
 			"already; revoke some (`billet sessions`) before approving another", maxGrantsPerPerson))
@@ -835,7 +853,7 @@ func (s *Server) mint(w http.ResponseWriter, r *http.Request, person webauth.Pri
 	}
 
 	s.opts.Log.Info("minted a token", "token", id, "subject", person.Subject, "client", c.Name, "resource", resource)
-	writeTokens(w, access, refresh, scope)
+	writeTokens(w, access, refresh, scope, person.Subject)
 }
 
 // approvalEnded says why an approval given by a person's session at approved no
@@ -851,10 +869,13 @@ func (s *Server) approvalEnded(person webauth.Principal, approved time.Time) str
 	return ""
 }
 
-func writeTokens(w http.ResponseWriter, access, refresh webauth.Secret, scope string) {
+// writeTokens answers a grant's tokens, and the GitHub login they act for
+// (billet_login, a parameter of billet's own, RFC 6749 5.1 allowing others), so a
+// client can say whom it signed in as.
+func writeTokens(w http.ResponseWriter, access, refresh webauth.Secret, scope, login string) {
 	writeOAuthJSON(w, http.StatusOK, map[string]any{
 		"access_token": access.Reveal(), "token_type": "Bearer", "expires_in": int(accessLifetime.Seconds()),
-		"refresh_token": refresh.Reveal(), "scope": scope,
+		"refresh_token": refresh.Reveal(), "scope": scope, "billet_login": login,
 	})
 }
 
@@ -940,7 +961,7 @@ func (s *Server) refresh(w http.ResponseWriter, r *http.Request, f url.Values) {
 		return
 	}
 
-	writeTokens(w, access, next, t.Scope)
+	writeTokens(w, access, next, t.Scope, t.Subject)
 }
 
 // endReused ends a grant a refresh may not continue (its refresh token presented

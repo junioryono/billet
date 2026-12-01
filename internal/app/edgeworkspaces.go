@@ -174,9 +174,12 @@ func (s edgeTokens) Create(ctx context.Context, t edge.NewToken, maxStanding int
 		AccessExpiresAt: t.AccessExpiresAt, RefreshHash: t.RefreshHash, ClientID: t.ClientID,
 		ClientName: t.ClientName, RedirectOrigin: t.RedirectOrigin, GrantType: t.GrantType, Resource: t.Resource,
 		Scope: t.Scope, Subject: t.Subject, SubjectID: t.SubjectID, DisplayName: t.DisplayName,
-		CreatedAt: t.CreatedAt, ExpiresAt: t.ExpiresAt}, maxStanding)
-	if errors.Is(err, alloc.ErrTooManyEdgeTokens) {
+		CreatedAt: t.CreatedAt, ExpiresAt: t.ExpiresAt, ApprovedBy: t.ApprovedBy}, maxStanding)
+	switch {
+	case errors.Is(err, alloc.ErrTooManyEdgeTokens):
 		return fmt.Errorf("%w: %w", edge.ErrTooManyTokens, err)
+	case errors.Is(err, alloc.ErrEdgeTokenApprovalEnded):
+		return fmt.Errorf("%w: %w", edge.ErrApprovalEnded, err)
 	}
 
 	return err

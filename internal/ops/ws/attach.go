@@ -71,7 +71,7 @@ func attach(ctx context.Context, env cli.Env, args []string) error {
 			return fmt.Errorf("workspace %s is %s; attach reaches a running one", id, ws.State)
 		}
 
-		status, undelivered, err := cl.attachOnce(ctx, id, tty, pump, env.Stdout)
+		status, err := cl.attachOnce(ctx, id, tty, pump, env.Stdout)
 		if err == nil {
 			if status != 0 {
 				return &cli.ExitError{Code: status & 0xff}
@@ -80,13 +80,14 @@ func attach(ctx context.Context, env cli.Env, args []string) error {
 			return nil
 		}
 
-		// WHAT WAS TYPED AFTER A CHUNK THAT MAY NOT HAVE ARRIVED is not sent to the
-		// next session as though it had: it is dropped, and the person told.
-		if undelivered {
-			if n := pump.drop(); n > 0 {
-				fmt.Fprintf(env.Stderr, "\r\nbillet: input may not have reached the workspace when the relay "+
-					"ended; %d bytes typed since were dropped, not sent on\r\n", n)
-			}
+		switch websocket.CloseCode(err) {
+		case websocket.CloseRelayLost, websocket.CloseMoved:
+			// EVERY RECONNECT IS A BOUNDARY: what was typed before it, whether or not
+			// it reached the guest, is never sent on to the next session as though
+			// what came before it had arrived. It is dropped, and the person told.
+			pump.drop()
+			fmt.Fprintf(env.Stderr, "\r\nbillet: what was typed as the session ended may not have reached the "+
+				"workspace, and nothing waiting is sent on\r\n")
 		}
 
 		switch websocket.CloseCode(err) {
@@ -132,15 +133,15 @@ func attach(ctx context.Context, env cli.Env, args []string) error {
 // attachOnce joins one session, answering the shell's status, or how the stream
 // ended.
 func (c *client) attachOnce(ctx context.Context, id string, tty *os.File, pump *inputPump, out io.Writer,
-) (int, bool, error) {
+) (int, error) {
 	tok, err := c.token(ctx)
 	if err != nil {
-		return 0, false, err
+		return 0, err
 	}
 
 	header := http.Header{}
 	header.Set("Authorization", "Bearer "+tok.Reveal())
-	c.access.apply(header)
+	applyAccess(c.access, header)
 
 	target := "wss" + strings.TrimPrefix(c.creds.Server, "https") + "/api/v1/workspaces/" + id + "/attach"
 	if strings.HasPrefix(c.creds.Server, "http://") {
@@ -149,48 +150,19 @@ func (c *client) attachOnce(ctx context.Context, id string, tty *os.File, pump *
 
 	stream, resp, err := websocket.Dial(ctx, target, attachProtocol, header, c.http)
 	if err != nil {
-		return 0, false, c.refusedUpgrade(resp, err)
+		return 0, c.refusedUpgrade(resp, err)
 	}
 	defer stream.Close()
 
 	in := pump.session()
 	defer in.end()
 
-	watched := &writeWatch{ReadWriteCloser: stream}
-
-	status, err := relayterm.Terminal(ctx, tty, in, out, watched)
+	status, err := relayterm.Terminal(ctx, tty, in, out, stream)
 	if err != nil {
-		return 0, watched.failed(), err
+		return 0, err
 	}
 
-	return status, false, nil
-}
-
-// writeWatch is a stream that remembers whether a write to it failed: a frame
-// that failed may or may not have reached the guest.
-type writeWatch struct {
-	io.ReadWriteCloser
-
-	mu   sync.Mutex
-	lost bool
-}
-
-func (w *writeWatch) Write(b []byte) (int, error) {
-	n, err := w.ReadWriteCloser.Write(b)
-	if err != nil {
-		w.mu.Lock()
-		w.lost = true
-		w.mu.Unlock()
-	}
-
-	return n, err
-}
-
-func (w *writeWatch) failed() bool {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
-	return w.lost
+	return status, nil
 }
 
 // refusedUpgrade is an upgrade the edge, or Access, refused, in their words.
@@ -253,6 +225,8 @@ type inputPump struct {
 	queue  [][]byte
 	queued int
 	closed bool
+	// gen counts drops: a read that began before one adds nothing after it.
+	gen int
 	// ready is signalled when the queue gains a chunk or the input ends, room when
 	// a session takes from it.
 	ready chan struct{}
@@ -278,6 +252,7 @@ func (p *inputPump) drop() int {
 	p.mu.Lock()
 	n := p.queued
 	p.queue, p.queued = nil, 0
+	p.gen++
 	p.mu.Unlock()
 
 	signal(p.room)
@@ -291,6 +266,7 @@ func (p *inputPump) read() {
 	for {
 		p.mu.Lock()
 		room := maxQueued - p.queued
+		gen := p.gen
 		p.mu.Unlock()
 		if room <= 0 {
 			select {
@@ -307,7 +283,7 @@ func (p *inputPump) read() {
 		n, err := p.in.Read(buf[:min(len(buf), room)])
 
 		p.mu.Lock()
-		if n > 0 {
+		if n > 0 && gen == p.gen {
 			p.queue = append(p.queue, append([]byte(nil), buf[:n]...))
 			p.queued += n
 		}

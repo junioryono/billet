@@ -52,6 +52,17 @@ func (p Principal) GitHubID() (int64, bool) {
 	return n, true
 }
 
+// GitHubLogin is the GitHub login the principal acts as, beside GitHubID: a
+// GitHub sign-in's subject. Read it rather than Subject, which is an issuer's own
+// name for anyone else.
+func (p Principal) GitHubLogin() (string, bool) {
+	if _, ok := p.GitHubID(); !ok || p.Kind != KindGitHub || p.Subject == "" {
+		return "", false
+	}
+
+	return p.Subject, true
+}
+
 // Scope is what a principal may see: whole organisations and single
 // repositories, each lower-cased as GitHub compares names. The zero value sees
 // nothing, which is what every unknown answer becomes.

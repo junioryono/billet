@@ -7,7 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -55,8 +55,8 @@ type fakeEdge struct {
 	wrongState, noIss bool
 	// proxied, when set, answers every refresh as a proxy in front of the edge
 	// would: a 502 with a body of its own; failing, a 503 whose body names an
-	// OAuth error all the same.
-	proxied, failing bool
+	// OAuth error all the same; deviceFailing does that to a device sign-in.
+	proxied, failing, deviceFailing bool
 }
 
 func newFakeEdge(t *testing.T) *fakeEdge {
@@ -101,8 +101,14 @@ func newFakeEdge(t *testing.T) *fakeEdge {
 			return
 		}
 		e.mu.Lock()
-		interval := e.interval
+		interval, failing := e.interval, e.deviceFailing
 		e.mu.Unlock()
+		if failing {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "access_denied",
+				"device_code": "bdc_x", "user_code": "BCDF-GHJK", "verification_uri": e.srv.URL + "/oauth/device"})
+
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"device_code": "bdc_x", "user_code": "BCDF-GHJK",
 			"verification_uri": e.srv.URL + "/oauth/device", "interval": interval, "expires_in": 600})
 	})
@@ -231,7 +237,7 @@ func (e *fakeEdge) token(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{"access_token": e.access, "refresh_token": e.refresh,
-		"expires_in": 3600, "token_type": "Bearer"})
+		"expires_in": 3600, "token_type": "Bearer", "billet_login": "octocat"})
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -1109,25 +1115,6 @@ func TestThePumpHoldsABoundedQueue(t *testing.T) {
 	})
 }
 
-// A STREAM REMEMBERS A WRITE THAT FAILED, which attach reads as input that may not
-// have arrived.
-func TestAStreamRemembersAFailedWrite(t *testing.T) {
-	t.Parallel()
-
-	a, b := net.Pipe()
-	w := &writeWatch{ReadWriteCloser: a}
-	if w.failed() {
-		t.Fatal("a stream nobody wrote to failed")
-	}
-	_ = b.Close()
-	if _, err := w.Write([]byte("x")); err == nil {
-		t.Fatal("a write to a closed pipe succeeded")
-	}
-	if !w.failed() {
-		t.Error("a failed write was not remembered")
-	}
-}
-
 // AN UPGRADE THAT HAPPENED HAS NO REFUSAL TO READ: the dial's own error is said, and
 // nothing reads a body that is not there.
 func TestAnUpgradeWithoutARefusalIsItsDialsError(t *testing.T) {
@@ -1217,7 +1204,7 @@ func TestHoldTheSignInsLock(t *testing.T) { //nolint:paralleltest // a child pro
 		t.Skip("run only as another process's child")
 	}
 
-	unlock, err := lockCredentials(dir)
+	unlock, err := lockCredentials(t.Context(), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1236,4 +1223,232 @@ func forkSafeWriteFile(name string, data []byte, perm os.FileMode) error {
 	defer syscall.ForkLock.Unlock()
 
 	return os.WriteFile(name, data, perm)
+}
+
+// A LOGIN SAYS WHOM IT SIGNED IN AS, which is how a person sees a sign-in that is
+// not theirs.
+func TestALoginSaysWhomItSignedInAs(t *testing.T) {
+	t.Parallel()
+
+	e := newFakeEdge(t)
+	out := &syncBuffer{}
+	env := testEnv(t, out, nil)
+	if err := loginWith(t, e, env, out); err != nil {
+		t.Fatalf("login: %v", err)
+	}
+	if !strings.Contains(out.String(), "as octocat") {
+		t.Errorf("the login did not say whom it signed in as: %s", out)
+	}
+}
+
+// ONLY THE BROWSER'S GET SPENDS THE ONE-SHOT ADDRESS: a HEAD, or the address with
+// another key, changes nothing, and the browser then signs in.
+func TestOnlyAGetWithTheKeySpendsTheAddress(t *testing.T) { //nolint:paralleltest // it replaces the launcher
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("the desktop's opener is darwin's or linux's")
+	}
+
+	e := newFakeEdge(t)
+	out := &syncBuffer{}
+	env := testEnv(t, out, nil)
+
+	was := launch
+	launch = func(_ context.Context, _, target string) error {
+		go func() {
+			u, err := url.Parse(target)
+			if err != nil {
+				return
+			}
+			wrong := *u
+			wrong.RawQuery = "key=not-the-key"
+			for _, probe := range []*http.Request{
+				mustRequest(http.MethodHead, target), mustRequest(http.MethodGet, wrong.String()),
+			} {
+				noFollow := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+					return http.ErrUseLastResponse
+				}}
+				if resp, err := noFollow.Do(probe); err == nil {
+					_ = resp.Body.Close()
+				}
+			}
+			if resp, err := http.Get(target); err == nil { //nolint:noctx // a test's browser
+				_ = resp.Body.Close()
+			}
+		}()
+
+		return nil
+	}
+	t.Cleanup(func() { launch = was })
+
+	ended := make(chan error, 1)
+	go func() { ended <- Run(t.Context(), env, []string{"login", "--server", e.srv.URL}) }()
+	select {
+	case err := <-ended:
+		if err != nil {
+			t.Errorf("a login after a HEAD and a wrong key: %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the login never ended")
+	}
+}
+
+func mustRequest(method, target string) *http.Request {
+	req, err := http.NewRequestWithContext(context.Background(), method, target, http.NoBody)
+	if err != nil {
+		panic(err)
+	}
+
+	return req
+}
+
+// A DEVICE SIGN-IN A FAILED SERVER ANSWERED IS NO SIGN-IN AND NO REFUSAL: no code
+// is shown, and the person is told to try again.
+func TestADeviceSignInAFailedServerAnsweredShowsNoCode(t *testing.T) {
+	t.Parallel()
+
+	e := newFakeEdge(t)
+	e.deviceFailing = true
+	out := &syncBuffer{}
+	env := testEnv(t, out, nil)
+
+	err := Run(t.Context(), env, []string{"login", "--server", e.srv.URL, "--device"})
+	if err == nil || !strings.Contains(err.Error(), "try again") {
+		t.Errorf("a device sign-in a failed server answered: %v", err)
+	}
+	if strings.Contains(out.String(), "BCDF-GHJK") {
+		t.Errorf("a code from a failed answer was shown: %s", out)
+	}
+}
+
+// A SIGN-IN THAT CANNOT BE KEPT IS ENDED, not left standing with nothing holding
+// it.
+func TestASignInThatCannotBeKeptIsEnded(t *testing.T) {
+	t.Parallel()
+
+	e := newFakeEdge(t)
+	out := &syncBuffer{}
+	env := testEnv(t, out, nil)
+	if err := os.MkdirAll(filepath.Join(configDir(t, env), credentialsFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	err := loginWith(t, e, env, out)
+	if err == nil || !strings.Contains(err.Error(), "keep the sign-in") {
+		t.Fatalf("a login with nowhere to keep it: %v", err)
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.revoked) != 1 || e.revoked[0] != "brt_first" {
+		t.Errorf("the grant that could not be kept was not ended: %v", e.revoked)
+	}
+}
+
+// A COMMAND WAITS FOR THE SIGN-IN'S LOCK NO LONGER THAN ITS CONTEXT.
+func TestTheLockWaitsNoLongerThanItsContext(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	unlock, err := lockCredentials(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	waited := make(chan error, 1)
+	go func() {
+		u, err := lockCredentials(ctx, dir)
+		if err == nil {
+			u()
+		}
+		waited <- err
+	}()
+
+	select {
+	case err := <-waited:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("a wait past its deadline: %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the lock was waited for past its context")
+	}
+}
+
+// NOTHING THAT HOLDS A CREDENTIAL RENDERS IT, however it is printed.
+func TestNothingThatHoldsACredentialRendersIt(t *testing.T) {
+	t.Parallel()
+
+	const secret = "s3cret-value"
+	for name, v := range map[string]any{
+		"a token answer":  tokenAnswer{AccessToken: secret, RefreshToken: secret},
+		"a device answer": deviceAnswer{DeviceCode: secret, UserCode: secret},
+		"the stored file": stored{AccessToken: secret, RefreshToken: secret},
+		"an Access credential": accessCredential{userToken: webauth.Secret(secret), clientID: "id",
+			clientSecret: webauth.Secret(secret)},
+	} {
+		var logged strings.Builder
+		slog.New(slog.NewTextHandler(&logged, nil)).Info("x", "v", v)
+		for _, rendered := range []string{fmt.Sprintf("%v", v), fmt.Sprintf("%+v", v), fmt.Sprintf("%#v", v),
+			fmt.Sprint(v), logged.String()} {
+			if strings.Contains(rendered, secret) {
+				t.Errorf("%s rendered its secret: %s", name, rendered)
+			}
+		}
+	}
+}
+
+// A REFRESH THAT WAITED ON THE LOCK READS THE SIGN-IN AGAIN UNDER IT: another
+// login taken meanwhile stops the command, and no refresh is spent.
+func TestARefreshUnderTheLockStopsAtAnotherLogin(t *testing.T) { //nolint:paralleltest // it watches the lock's wait
+	contended := make(chan struct{}, 1)
+	was := lockWaits
+	lockWaits = func() {
+		select {
+		case contended <- struct{}{}:
+		default:
+		}
+	}
+	t.Cleanup(func() { lockWaits = was })
+
+	e := newFakeEdge(t)
+	env := testEnv(t, io.Discard, nil)
+	dir := configDir(t, env)
+	if err := saveCredentials(dir, &credentials{Server: e.srv.URL, LoginID: "one", AccessToken: "bat_first",
+		AccessExpiresAt: time.Now().Add(-time.Minute), RefreshToken: "brt_first"}); err != nil {
+		t.Fatal(err)
+	}
+	c, err := signedIn(t.Context(), env, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	unlock, err := lockCredentials(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make(chan error, 1)
+	go func() {
+		_, err := c.token(t.Context())
+		got <- err
+	}()
+	select {
+	case <-contended:
+	case <-time.After(30 * time.Second):
+		unlock()
+		t.Fatal("the refresh never waited on the lock")
+	}
+
+	if err := saveCredentials(dir, &credentials{Server: e.srv.URL, LoginID: "two", AccessToken: "bat_first",
+		AccessExpiresAt: time.Now().Add(-time.Minute), RefreshToken: "brt_first"}); err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+
+	if err := <-got; err == nil || !strings.Contains(err.Error(), "changed") {
+		t.Errorf("a refresh that found another login under the lock: %v", err)
+	}
+	if e.refreshes != 0 {
+		t.Errorf("%d refreshes for another login", e.refreshes)
+	}
 }

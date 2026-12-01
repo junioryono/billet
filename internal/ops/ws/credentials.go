@@ -1,11 +1,13 @@
 package ws
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"time"
@@ -42,6 +44,12 @@ type stored struct {
 	AccessClientID   string `json:"access_client_id,omitempty"`
 	AccessSecretFile string `json:"access_secret_file,omitempty"`
 }
+
+// String, GoString and LogValue render nothing of the file's tokens: only save
+// writes them.
+func (stored) String() string       { return "[redacted]" }
+func (stored) GoString() string     { return "[redacted]" }
+func (stored) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 
 // credentials is the file as the command holds it: the tokens as secrets that
 // render redacted on every path but the file's.
@@ -158,6 +166,9 @@ func removeCredentials(dir string) error {
 	return err
 }
 
+// lockPoll is how often a command waiting on the sign-in's lock asks for it again.
+const lockPoll = 50 * time.Millisecond
+
 // lockWaits is told when another command holds the sign-in's lock, before this
 // one waits for it; a test sees the wait.
 var lockWaits = func() {}
@@ -165,7 +176,7 @@ var lockWaits = func() {}
 // lockCredentials takes the lock beside the file until the answer is called, so
 // two commands run at once never both spend one refresh token: the control plane
 // ends a grant whose replaced refresh token is presented again.
-func lockCredentials(dir string) (func(), error) {
+func lockCredentials(ctx context.Context, dir string) (func(), error) {
 	var installer durablefile.Installer
 
 	if err := installer.MkdirAll(dir, 0o700); err != nil {
@@ -186,10 +197,30 @@ func lockCredentials(dir string) (func(), error) {
 
 		lockWaits()
 
-		if err := unix.Flock(int(f.Fd()), unix.LOCK_EX); err != nil {
-			_ = f.Close()
+		// POLLED, so a command waits no longer than its own context: a process that
+		// holds the lock and is stopped must not hold this one past its deadline.
+		poll := time.NewTicker(lockPoll)
+		defer poll.Stop()
 
-			return nil, fmt.Errorf("take the sign-in's lock: %w", err)
+		for {
+			select {
+			case <-ctx.Done():
+				_ = f.Close()
+
+				return nil, fmt.Errorf("wait for another billet ws command to finish with the sign-in: %w",
+					ctx.Err())
+			case <-poll.C:
+			}
+
+			err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+			if err == nil {
+				break
+			}
+			if !errors.Is(err, unix.EWOULDBLOCK) {
+				_ = f.Close()
+
+				return nil, fmt.Errorf("take the sign-in's lock: %w", err)
+			}
 		}
 	}
 

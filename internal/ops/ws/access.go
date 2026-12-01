@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os/exec"
@@ -46,8 +47,14 @@ type accessCredential struct {
 	clientSecret webauth.Secret
 }
 
-// apply puts the credential on a request.
-func (a *accessCredential) apply(h http.Header) {
+// String, GoString and LogValue render nothing of the credential: fmt does not
+// call its secrets' own renderers through unexported fields.
+func (accessCredential) String() string       { return "[redacted]" }
+func (accessCredential) GoString() string     { return "[redacted]" }
+func (accessCredential) LogValue() slog.Value { return slog.StringValue("[redacted]") }
+
+// applyAccess sets an Access credential's headers on h; none for a nil one.
+func applyAccess(a *accessCredential, h http.Header) {
 	if a == nil {
 		return
 	}

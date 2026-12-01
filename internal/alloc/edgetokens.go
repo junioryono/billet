@@ -53,6 +53,8 @@ type NewEdgeToken struct {
 	DisplayName     string
 	CreatedAt       time.Time
 	ExpiresAt       time.Time
+	// ApprovedBy is the session whose approval the grant was made from.
+	ApprovedBy string
 }
 
 // EdgeToken is one grant as the ledger holds it. EndedAt is zero while it stands;
@@ -105,10 +107,26 @@ func (a *Allocator) CreateEdgeToken(ctx context.Context, t NewEdgeToken, maxStan
 		return errors.New("alloc: a token acts for a GitHub person, named by GitHub's numeric id")
 	case t.CreatedAt.IsZero() || !t.ExpiresAt.After(t.CreatedAt) || !t.AccessExpiresAt.After(t.CreatedAt):
 		return errors.New("alloc: a token expires after it was created")
+	case !edgeSessionID.MatchString(t.ApprovedBy):
+		return errors.New("alloc: a token names the session whose approval it was made from")
 	}
 
 	return a.db.Tx(ctx, func(tx *sql.Tx) error {
 		q := state.WriteQueries(tx)
+
+		// THE APPROVING SESSION STANDS, ASKED IN THE TRANSACTION THAT WRITES: an
+		// operator's revocation, or the session's expiry, committed before this
+		// write leaves its approvals minting nothing, however long the edge takes
+		// to hear of it.
+		stands, err := q.EdgeSessionStands(ctx, ledgerdb.EdgeSessionStandsParams{
+			SessionID: t.ApprovedBy, Now: ts(t.CreatedAt),
+		})
+		if err != nil {
+			return fmt.Errorf("alloc: read session %s: %w", t.ApprovedBy, err)
+		}
+		if stands == 0 {
+			return fmt.Errorf("%w: session %s", ErrEdgeTokenApprovalEnded, t.ApprovedBy)
+		}
 
 		// COUNTED IN THE TRANSACTION THAT WRITES, so two approvals exchanged at
 		// once cannot both pass a count of one short of the bound.
@@ -278,7 +296,10 @@ type Rotation struct {
 // standing grants already; ErrEdgeTokenRotationsSpent a rotation refused because
 // its grant was refreshed the bound of times already.
 var (
-	ErrTooManyEdgeTokens       = errors.New("alloc: the person holds too many standing grants")
+	ErrTooManyEdgeTokens = errors.New("alloc: the person holds too many standing grants")
+	// ErrEdgeTokenApprovalEnded is a grant refused because the session that
+	// approved it no longer stands.
+	ErrEdgeTokenApprovalEnded  = errors.New("alloc: the session that approved the grant has ended")
 	ErrEdgeTokenRotationsSpent = errors.New("alloc: the grant was refreshed too many times")
 )
 
@@ -304,17 +325,6 @@ func (a *Allocator) RotateEdgeToken(ctx context.Context, id, presentedHash strin
 	err := a.db.Tx(ctx, func(tx *sql.Tx) error {
 		q := state.WriteQueries(tx)
 
-		// EVERY ROTATION KEEPS A ROW, so a grant refreshed without end would grow
-		// the ledger without end: past the bound it is spent, and its person
-		// approves the client again.
-		retired, err := q.CountRetiredEdgeTokensOf(ctx, id)
-		if err != nil {
-			return fmt.Errorf("alloc: count token %s's rotations: %w", id, err)
-		}
-		if retired >= r.MaxRotations {
-			return fmt.Errorf("%w: token %s was refreshed %d times", ErrEdgeTokenRotationsSpent, id, retired)
-		}
-
 		n, err := q.RotateEdgeToken(ctx, ledgerdb.RotateEdgeTokenParams{
 			AccessHash: r.AccessHash, AccessExpiresAt: ts(r.AccessExpiresAt), RefreshHash: r.RefreshHash,
 			TokenID: id, Presented: presentedHash, Now: ts(now),
@@ -323,6 +333,21 @@ func (a *Allocator) RotateEdgeToken(ctx context.Context, id, presentedHash strin
 			return fmt.Errorf("alloc: rotate token %s: %w", id, err)
 		}
 		rotated = n
+
+		// EVERY ROTATION KEEPS A ROW, so a grant refreshed without end would grow
+		// the ledger without end: past the bound it is spent, and its person
+		// approves the client again. Asked only of a rotation that would happen, so
+		// a refresh token another rotation spent is a replay, never a spent grant;
+		// the error rolls the rotation back.
+		if n > 0 {
+			retired, err := q.CountRetiredEdgeTokensOf(ctx, id)
+			if err != nil {
+				return fmt.Errorf("alloc: count token %s's rotations: %w", id, err)
+			}
+			if retired >= r.MaxRotations {
+				return fmt.Errorf("%w: token %s was refreshed %d times", ErrEdgeTokenRotationsSpent, id, retired)
+			}
+		}
 
 		// THE REPLACED REFRESH TOKEN IS KEPT, in the same transaction, so a client
 		// presenting it again, however many rotations later, ends the grant.
@@ -336,7 +361,7 @@ func (a *Allocator) RotateEdgeToken(ctx context.Context, id, presentedHash strin
 		return nil
 	})
 
-	return rotated > 0, err
+	return err == nil && rotated > 0, err
 }
 
 // EndEdgeToken ends one grant now, once, saying why and who; it answers whether

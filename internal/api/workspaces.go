@@ -117,11 +117,12 @@ func (o *WorkspaceOps) owner(g *webauth.Grant) (WorkspaceOwner, *Refusal) {
 	}
 
 	id, ok := g.Principal.GitHubID()
-	if !ok || g.Principal.Subject == "" {
+	login, named := g.Principal.GitHubLogin()
+	if !ok || !named {
 		return WorkspaceOwner{}, refuseNotGitHub
 	}
 
-	return WorkspaceOwner{Login: g.Principal.Subject, ID: id}, nil
+	return WorkspaceOwner{Login: login, ID: id}, nil
 }
 
 // asRefusal is a backend's error as an answer: its own words when it worded one,

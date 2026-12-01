@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -161,7 +162,7 @@ func discover(ctx context.Context, hc *http.Client, access *accessCredential, se
 	if err != nil {
 		return metadata{}, err
 	}
-	access.apply(req.Header)
+	applyAccess(access, req.Header)
 
 	resp, err := hc.Do(req)
 	if err != nil {
@@ -206,7 +207,14 @@ type tokenAnswer struct {
 	Error        string `json:"error"`
 	Description  string `json:"error_description"`
 	Interval     int64  `json:"interval"`
+	// Login is the GitHub login the tokens act for, as billet's edge says.
+	Login string `json:"billet_login"`
 }
+
+// String, GoString and LogValue render nothing of the tokens an answer holds.
+func (tokenAnswer) String() string       { return "[redacted]" }
+func (tokenAnswer) GoString() string     { return "[redacted]" }
+func (tokenAnswer) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 
 // postToken posts form to the token endpoint and reads its answer, which is JSON
 // whatever its status.
@@ -218,7 +226,7 @@ func postToken(ctx context.Context, hc *http.Client, access *accessCredential, s
 		return tokenAnswer{}, err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	access.apply(req.Header)
+	applyAccess(access, req.Header)
 
 	resp, err := hc.Do(req)
 	if err != nil {
@@ -282,7 +290,7 @@ func (c *client) token(ctx context.Context) (webauth.Secret, error) {
 // authorisation ended): it is refreshed whatever its expiry says, unless another
 // command already replaced it, whose token is then used.
 func (c *client) refresh(ctx context.Context, rejected webauth.Secret) (webauth.Secret, error) {
-	unlock, err := lockCredentials(c.dir)
+	unlock, err := lockCredentials(ctx, c.dir)
 	if err != nil {
 		return "", err
 	}
@@ -356,7 +364,7 @@ func (c *client) do(ctx context.Context, method, path string, body, out any) err
 		req.Header.Set("Content-Type", "application/json")
 	}
 	req.Header.Set("Authorization", "Bearer "+tok.Reveal())
-	c.access.apply(req.Header)
+	applyAccess(c.access, req.Header)
 
 	resp, err := c.http.Do(req)
 	if err != nil {

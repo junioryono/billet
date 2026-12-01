@@ -207,6 +207,12 @@ func (s *Server) githubCallback(w http.ResponseWriter, r *http.Request) {
 
 	repos, err := gh.VisibleRepositories(ctx, token)
 	if err != nil {
+		// GITHUB REFUSING THE PERSON, once it has named them, is what a recheck ends
+		// their grants on; could-not-tell, or too many repositories, is not.
+		if errors.Is(err, github.ErrSignInAgain) {
+			id := strconv.FormatInt(user.ID, 10)
+			s.endTokensOf(ctx, id, s.fenceTokensOf(id), "github: the person's token was refused")
+		}
 		s.refuseSignIn(w, "what you may see could not be read from GitHub", err, github.ErrSignInAgain,
 			github.ErrTooManyRepositories)
 

@@ -34,6 +34,10 @@ type memTokens struct {
 	beforeRotate func()
 	// endErr, when set, refuses every end.
 	endErr error
+	// stands says whether a session stands at a time, as the ledger's
+	// transaction asks before it writes a grant; ends records each end's reason.
+	stands func(id string, at time.Time) bool
+	ends   []string
 }
 
 type tokenRow struct {
@@ -48,6 +52,9 @@ func newMemTokens() *memTokens { return &memTokens{byID: map[string]*tokenRow{}}
 func (m *memTokens) Create(_ context.Context, n NewToken, maxStanding int64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if n.ApprovedBy != "" && m.stands != nil && !m.stands(n.ApprovedBy, n.CreatedAt) {
+		return ErrApprovalEnded
+	}
 	var standing int64
 	for _, r := range m.byID {
 		if r.SubjectID == n.SubjectID && r.standsAt(n.CreatedAt) {
@@ -136,12 +143,13 @@ func (m *memTokens) Rotate(_ context.Context, id, presented string, rot Rotation
 	return true, nil
 }
 
-func (m *memTokens) End(_ context.Context, id, _, _ string) (bool, error) {
+func (m *memTokens) End(_ context.Context, id, why, _ string) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.endErr != nil {
 		return false, m.endErr
 	}
+	m.ends = append(m.ends, why)
 	r := m.byID[id]
 	if r == nil || !r.EndedAt.IsZero() {
 		return false, nil
@@ -244,6 +252,13 @@ func newTokenRig(t *testing.T, now func() time.Time) *tokenRig {
 
 	r := &tokenRig{rig: newRig(t, now), tokens: newMemTokens(),
 		mcp: &mcpWho{entered: make(chan struct{}, 4), ended: make(chan struct{}, 4)}}
+	r.tokens.stands = func(id string, at time.Time) bool {
+		r.store.mu.Lock()
+		defer r.store.mu.Unlock()
+		row, ok := r.store.byID[id]
+
+		return ok && row.EndedAt.IsZero() && at.Before(row.ExpiresAt)
+	}
 	if now == nil {
 		now = r.clock.Now
 	}
@@ -1506,6 +1521,12 @@ func TestAGrantRefreshedTooOftenEnds(t *testing.T) {
 	if row := r.tokens.only(); row.EndedAt.IsZero() {
 		t.Error("the spent grant was ended in this process only, not in the ledger")
 	}
+	r.tokens.mu.Lock()
+	ends := r.tokens.ends
+	r.tokens.mu.Unlock()
+	if len(ends) != 1 || ends[0] != EndTokenSpent {
+		t.Errorf("the spent grant was recorded as ended for %v", ends)
+	}
 }
 
 // ONE PERSON'S SESSIONS TOGETHER HOLD ONLY SO MANY CODES: a sign-in is a session of
@@ -1832,5 +1853,132 @@ func TestASignInThatSeesNothingEndsThePersonsGrants(t *testing.T) {
 	}
 	if !r.tokens.endedInStore() {
 		t.Error("the person's grant was not ended in the ledger")
+	}
+}
+
+// AN APPROVAL OF A SESSION THE LEDGER ENDED MINTS NOTHING, even before the edge's
+// watch has heard of the end: the grant's write asks the session's row itself.
+func TestAnApprovalTheLedgerEndedMintsNothingBeforeTheWatchHears(t *testing.T) {
+	t.Parallel()
+
+	r := newTokenRig(t, nil)
+	b := r.signIn()
+	client := r.register("x", "https://good.test/cb")
+	a := newAuthorization(t, client, "https://good.test/cb", "")
+	code := r.approve(b, a)
+
+	if _, err := r.store.End(t.Context(), r.sessionOf(b), EndRevoked, "root"); err != nil {
+		t.Fatal(err)
+	}
+	if _, held := r.srv.provedAt(r.sessionOf(b)); !held {
+		t.Fatal("this test stages a session the edge still holds; the watch dropped it")
+	}
+
+	if status, got := r.exchange(a, code); status != http.StatusBadRequest || got.Access != "" ||
+		!strings.Contains(got.Description, "sign-in that approved") {
+		t.Errorf("an approval of a session the ledger ended: %d %+v", status, got)
+	}
+	if r.tokens.created != 0 {
+		t.Errorf("%d grants were written", r.tokens.created)
+	}
+}
+
+// AN END THE LEDGER STILL REFUSES IS KEPT TO ASK AGAIN, once per grant and once per
+// person at their latest fence, and a person's end is asked again as a grant's is.
+func TestEndsTheLedgerRefusedWaitOncePerGrantAndPerson(t *testing.T) {
+	t.Parallel()
+
+	r := newTokenRig(t, nil)
+	b := r.signIn()
+	client := r.register("x", "https://good.test/cb")
+	a := newAuthorization(t, client, "https://good.test/cb", "")
+	_, tok := r.exchange(a, r.approve(b, a))
+
+	r.tokens.mu.Lock()
+	r.tokens.endErr = errors.New("ledger busy")
+	r.tokens.mu.Unlock()
+
+	for range 3 {
+		r.form("/oauth/revoke", url.Values{"token": {tok.Refresh}, "client_id": {client}}, nil)
+	}
+	first := r.srv.fenceTokensOf("1001")
+	r.srv.endTokensOf(t.Context(), "1001", first, "test")
+	r.clock.advance(time.Second)
+	later := r.srv.fenceTokensOf("1001")
+	r.srv.endTokensOf(t.Context(), "1001", later, "test")
+
+	r.srv.pendMu.Lock()
+	waiting := len(r.srv.pending)
+	person := r.srv.pending["person 1001"]
+	r.srv.pendMu.Unlock()
+	if waiting != 2 || !person.madeBy.Equal(later) {
+		t.Fatalf("%d ends wait, the person's at %s; want one grant's and the person's at %s", waiting,
+			person.madeBy, later)
+	}
+
+	// STILL REFUSED: both wait on.
+	r.srv.retryEnds(t.Context())
+	r.srv.pendMu.Lock()
+	waiting = len(r.srv.pending)
+	r.srv.pendMu.Unlock()
+	if waiting != 2 {
+		t.Fatalf("a retry the ledger refused forgot an end: %d wait", waiting)
+	}
+
+	r.tokens.mu.Lock()
+	r.tokens.endErr = nil
+	r.tokens.mu.Unlock()
+	r.srv.retryEnds(t.Context())
+	r.srv.pendMu.Lock()
+	waiting = len(r.srv.pending)
+	r.srv.pendMu.Unlock()
+	if waiting != 0 || !r.tokens.endedInStore() {
+		t.Errorf("after the ledger came back %d ends wait, the grant ended in the store: %v", waiting,
+			r.tokens.endedInStore())
+	}
+}
+
+// A SIGN-IN GITHUB REFUSES ONCE IT HAS NAMED THE PERSON ends their grants, as a
+// recheck would.
+func TestASignInGitHubRefusesEndsThePersonsGrants(t *testing.T) {
+	t.Parallel()
+
+	r := newTokenRig(t, nil)
+	b := r.signIn()
+	client := r.register("x", "https://good.test/cb")
+	a := newAuthorization(t, client, "https://good.test/cb", "")
+	_, tok := r.exchange(a, r.approve(b, a))
+
+	r.clock.advance(time.Second)
+	r.gh.set(func(f *fakeGitHub) { f.visibleErr = github.ErrSignInAgain })
+	start := r.do(http.MethodGet, "/auth/github/start?return=/jobs", nil)
+	state := mustQuery(t, start.Header().Get("Location")).Get("state")
+	r.do(http.MethodGet, "/auth/github/callback?code=the-code&state="+url.QueryEscape(state),
+		func(req *http.Request) { req.AddCookie(cookiesOf(start)["__Host-billet-signin"]) })
+
+	if rec := r.do(http.MethodPost, "/mcp", bearer(tok.Access)); rec.Code != http.StatusUnauthorized {
+		t.Errorf("the person's grant after GitHub refused their sign-in: %d", rec.Code)
+	}
+	if !r.tokens.endedInStore() {
+		t.Error("the person's grant was not ended in the ledger")
+	}
+}
+
+// A CODE VERIFIER IS WHAT PKCE ALLOWS, or nothing: an absent one never matches a
+// challenge made from nothing.
+func TestAVerifierIsWhatPKCEAllows(t *testing.T) {
+	t.Parallel()
+
+	r := newTokenRig(t, nil)
+	b := r.signIn()
+	client := r.register("x", "https://good.test/cb")
+
+	for _, verifier := range []string{"", "short", strings.Repeat("a", 129), strings.Repeat("a", 42) + " "} {
+		a := newAuthorization(t, client, "https://good.test/cb", "")
+		a.verifier = webauth.Secret(verifier)
+		code := r.approve(b, a)
+		if status, got := r.exchange(a, code); status != http.StatusBadRequest || got.Access != "" {
+			t.Errorf("an exchange with verifier %q: %d %+v", verifier, status, got)
+		}
 	}
 }

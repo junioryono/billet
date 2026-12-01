@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -75,6 +76,14 @@ func login(ctx context.Context, env cli.Env, args []string) error {
 	creds := credentials{Server: origin, LoginID: loginID, CAFile: *caFile, Access: *access,
 		AccessClientID: *accessClientID, AccessSecretFile: *accessSecretFile}
 
+	// THE SIGN-IN CAN BE KEPT BEFORE ANYTHING IS APPROVED: a directory it cannot be
+	// written to is found now, not once a grant stands with nowhere to put it.
+	unlockEarly, err := lockCredentials(ctx, dir)
+	if err != nil {
+		return err
+	}
+	unlockEarly()
+
 	hc, err := httpClient(creds.CAFile)
 	if err != nil {
 		return err
@@ -106,19 +115,36 @@ func login(ctx context.Context, env cli.Env, args []string) error {
 	creds.AccessToken, creds.RefreshToken = webauth.Secret(a.AccessToken), webauth.Secret(a.RefreshToken)
 	creds.AccessExpiresAt = time.Now().Add(time.Duration(a.ExpiresIn) * time.Second)
 
-	unlock, err := lockCredentials(dir)
+	unlock, err := lockCredentials(ctx, dir)
+	if err == nil {
+		defer unlock()
+	}
+
+	var replaced credentials
+
+	readErr := err
+	if err == nil {
+		replaced, readErr = loadCredentials(dir)
+		err = saveCredentials(dir, &creds)
+	}
 	if err != nil {
-		return err
+		// A GRANT WITH NOWHERE TO BE KEPT IS ENDED, or it would stand, counted
+		// against its person, held by nobody.
+		if fresh, cerr := clientFor(ctx, env, dir, &creds); cerr == nil {
+			if rerr := fresh.revoke(ctx); rerr != nil {
+				fmt.Fprintf(env.Stderr, "the sign-in could not be kept, nor ended (%v); an operator ends it with "+
+					"`billet sessions revoke`\n", rerr)
+			}
+		}
+
+		return fmt.Errorf("keep the sign-in: %w", err)
 	}
-	defer unlock()
 
-	replaced, readErr := loadCredentials(dir)
-
-	if err := saveCredentials(dir, &creds); err != nil {
-		return err
+	who := ""
+	if a.Login != "" {
+		who = " as " + a.Login
 	}
-
-	fmt.Fprintf(env.Stdout, "Signed in to %s. `billet ws ls` lists your workspaces.\n", origin)
+	fmt.Fprintf(env.Stdout, "Signed in to %s%s. `billet ws ls` lists your workspaces.\n", origin, who)
 
 	// THE SIGN-IN THIS ONE REPLACED IS ENDED, or it would stand, counted against
 	// its person's approvals, with nothing left that holds it. Only on this server:
@@ -202,12 +228,20 @@ func loopbackLogin(ctx context.Context, env cli.Env, hc *http.Client, access *ac
 
 	var (
 		startMu sync.Mutex
-		started bool
+		opened  int
 	)
 
 	srv := &http.Server{ReadHeaderTimeout: 10 * time.Second, Handler: http.HandlerFunc(
 		func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/start" {
+				// ONLY A BROWSER'S GET SPENDS IT: a HEAD or a probe of the address by
+				// whatever opens it is answered and changes nothing.
+				if r.Method != http.MethodGet {
+					w.Header().Set("Allow", http.MethodGet)
+					http.Error(w, "billet: GET only", http.StatusMethodNotAllowed)
+
+					return
+				}
 				if !webauth.SameHash(webauth.HashOf(r.URL.Query().Get("key")), key.Hash()) {
 					http.NotFound(w, r)
 
@@ -215,8 +249,8 @@ func loopbackLogin(ctx context.Context, env cli.Env, hc *http.Client, access *ac
 				}
 
 				startMu.Lock()
-				again := started
-				started = true
+				opened++
+				again := opened > 1
 				startMu.Unlock()
 
 				if again {
@@ -313,7 +347,29 @@ func loopbackLogin(ctx context.Context, env cli.Env, hc *http.Client, access *ac
 		return tokenAnswer{}, fmt.Errorf("the control plane refused the sign-in (%s)", a.Error)
 	}
 
+	// OPENED TWICE BY NOW, the code may be another's: whoever read the address
+	// first could approve as themselves. The grant is ended and nothing is kept.
+	startMu.Lock()
+	twice := opened > 1
+	startMu.Unlock()
+	if twice {
+		revokeAnswer(ctx, hc, access, origin, &a)
+
+		return tokenAnswer{}, errors.New("the sign-in's address was opened twice, perhaps by another program " +
+			"on this machine; begin it again")
+	}
+
 	return a, nil
+}
+
+// revokeAnswer ends the grant a token answer holds, at its best: a failure leaves
+// it to expire, or to an operator.
+func revokeAnswer(ctx context.Context, hc *http.Client, access *accessCredential, origin string, a *tokenAnswer) {
+	c := &client{creds: credentials{Server: origin, RefreshToken: webauth.Secret(a.RefreshToken)}, http: hc,
+		access: access}
+	if err := c.revoke(ctx); err != nil {
+		_ = err
+	}
 }
 
 // openBrowser asks the desktop to open target. Failing is not an error: the
@@ -352,6 +408,11 @@ type deviceAnswer struct {
 	Description             string `json:"error_description"`
 }
 
+// String, GoString and LogValue render nothing of the codes an answer holds.
+func (deviceAnswer) String() string       { return "[redacted]" }
+func (deviceAnswer) GoString() string     { return "[redacted]" }
+func (deviceAnswer) LogValue() slog.Value { return slog.StringValue("[redacted]") }
+
 // deviceLogin is the device authorization grant (RFC 8628): a code the person
 // enters in a browser anywhere, and polling until they approve it.
 func deviceLogin(ctx context.Context, env cli.Env, hc *http.Client, access *accessCredential, origin string,
@@ -370,7 +431,7 @@ func deviceLogin(ctx context.Context, env cli.Env, hc *http.Client, access *acce
 		return tokenAnswer{}, err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	access.apply(req.Header)
+	applyAccess(access, req.Header)
 
 	resp, err := hc.Do(req)
 	if err != nil {
@@ -385,8 +446,15 @@ func deviceLogin(ctx context.Context, env cli.Env, hc *http.Client, access *acce
 	switch {
 	case intercepted:
 		return tokenAnswer{}, errBehindAccess
+	case resp.StatusCode >= http.StatusInternalServerError:
+		return tokenAnswer{}, fmt.Errorf("%s answered %d to a device sign-in; try again", origin, resp.StatusCode)
 	case decodeErr != nil:
 		return tokenAnswer{}, fmt.Errorf("%s answered %d to a device sign-in, not as one", origin, resp.StatusCode)
+	case resp.StatusCode != http.StatusOK && d.Error == "":
+		return tokenAnswer{}, fmt.Errorf("%s answered %d to a device sign-in without saying why", origin,
+			resp.StatusCode)
+	case resp.StatusCode != http.StatusOK:
+		return tokenAnswer{}, fmt.Errorf("the control plane refused a device sign-in (%s): %s", d.Error, d.Description)
 	case d.Error != "":
 		return tokenAnswer{}, fmt.Errorf("the control plane refused a device sign-in (%s): %s", d.Error, d.Description)
 	case d.DeviceCode == "" || d.UserCode == "" || !strings.HasPrefix(d.VerificationURI, origin+"/"):
@@ -447,7 +515,7 @@ func logout(ctx context.Context, env cli.Env, args []string) error {
 		return err
 	}
 
-	unlock, err := lockCredentials(dir)
+	unlock, err := lockCredentials(ctx, dir)
 	if err != nil {
 		return err
 	}
@@ -494,7 +562,7 @@ func (c *client) revoke(ctx context.Context) error {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	c.access.apply(req.Header)
+	applyAccess(c.access, req.Header)
 
 	resp, err := c.http.Do(req)
 	if err != nil {

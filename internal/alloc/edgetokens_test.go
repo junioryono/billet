@@ -11,13 +11,26 @@ import (
 	"github.com/junioryono/billet/internal/workspace"
 )
 
-// tokenFor is a grant for GitHub user 1001, created at now, whose tokens are
-// "access-"+id and "refresh-"+id.
+// approver is the session the tests' grants were approved by.
+const approver = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+
+// tokenFor is a grant for GitHub user 1001, created at now and approved by
+// approver, whose tokens are "access-"+id and "refresh-"+id.
 func tokenFor(id string, now time.Time) NewEdgeToken {
 	return NewEdgeToken{ID: id, AccessHash: hashOf("access-" + id), AccessExpiresAt: now.Add(time.Hour),
 		RefreshHash: hashOf("refresh-" + id), ClientID: "billet-cli", ClientName: "billet's command line",
 		GrantType: "authorization_code", Resource: "https://billet.example.com/api/v1", Scope: "workspaces",
-		Subject: "octocat", SubjectID: "1001", DisplayName: "Mona", CreatedAt: now, ExpiresAt: now.Add(30 * 24 * time.Hour)}
+		Subject: "octocat", SubjectID: "1001", DisplayName: "Mona", CreatedAt: now, ExpiresAt: now.Add(30 * 24 * time.Hour),
+		ApprovedBy: approver}
+}
+
+// signedInAt writes the approving session, signed in at now.
+func signedInAt(t *testing.T, a *Allocator, now time.Time) {
+	t.Helper()
+
+	if err := a.CreateEdgeSession(t.Context(), sessionFor(approver, "octocat", now)); err != nil {
+		t.Fatalf("CreateEdgeSession: %v", err)
+	}
 }
 
 // A GRANT IS READ BY EITHER TOKEN'S HASH, AND A ROTATION IS FENCED ON THE REFRESH
@@ -26,6 +39,7 @@ func tokenFor(id string, now time.Time) NewEdgeToken {
 func TestAGrantRotatesOnceForEachRefreshToken(t *testing.T) {
 	now := time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC)
 	a := quarantineFleet(t, &now)
+	signedInAt(t, a, now)
 
 	if err := a.CreateEdgeToken(t.Context(), tokenFor(sessionA, now), 100); err != nil {
 		t.Fatalf("CreateEdgeToken: %v", err)
@@ -69,6 +83,7 @@ func TestAGrantRotatesOnceForEachRefreshToken(t *testing.T) {
 func TestEveryReplacedRefreshTokenIsKeptWhileItsGrantStands(t *testing.T) {
 	now := time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC)
 	a := quarantineFleet(t, &now)
+	signedInAt(t, a, now)
 
 	if err := a.CreateEdgeToken(t.Context(), tokenFor(sessionA, now), 100); err != nil {
 		t.Fatal(err)
@@ -133,6 +148,7 @@ func TestEveryReplacedRefreshTokenIsKeptWhileItsGrantStands(t *testing.T) {
 func TestGrantsAndRotationsAreBounded(t *testing.T) {
 	now := time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC)
 	a := quarantineFleet(t, &now)
+	signedInAt(t, a, now)
 
 	for _, id := range []string{sessionA, sessionB} {
 		if err := a.CreateEdgeToken(t.Context(), tokenFor(id, now), 2); err != nil {
@@ -170,6 +186,13 @@ func TestGrantsAndRotationsAreBounded(t *testing.T) {
 	if _, current, err := a.EdgeTokenByRefresh(t.Context(), presented); err != nil || !current {
 		t.Errorf("the refused rotation replaced the refresh token: current=%v, %v", current, err)
 	}
+
+	// A REPLAY AT THE BOUND IS A REPLAY: a refresh token another rotation spent
+	// rotates nothing, and is not told the grant is spent.
+	stale := hashOf("refresh-" + sessionA)
+	if rotated, err := a.RotateEdgeToken(t.Context(), sessionA, stale, spent, now); err != nil || rotated {
+		t.Errorf("a replay at the bound: %v, %v; want not rotated and no error", rotated, err)
+	}
 }
 
 // A GRANT ENDS ONCE, BY ITS ID OR ITS PERSON'S, AND AN ENDED OR EXPIRED GRANT
@@ -177,6 +200,7 @@ func TestGrantsAndRotationsAreBounded(t *testing.T) {
 func TestAGrantEndsOnceAndThenRotatesNothing(t *testing.T) {
 	now := time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC)
 	a := quarantineFleet(t, &now)
+	signedInAt(t, a, now)
 
 	for _, id := range []string{sessionA, sessionB} {
 		if err := a.CreateEdgeToken(t.Context(), tokenFor(id, now), 100); err != nil {
@@ -245,6 +269,7 @@ func TestAGrantEndsOnceAndThenRotatesNothing(t *testing.T) {
 func TestAGrantIsRefusedWhatItMayNotKeep(t *testing.T) {
 	now := time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC)
 	a := quarantineFleet(t, &now)
+	signedInAt(t, a, now)
 
 	for name, edit := range map[string]func(*NewEdgeToken){
 		"a raw token":         func(n *NewEdgeToken) { n.AccessHash = "bat_raw" },
@@ -323,5 +348,36 @@ func TestAPersonsWorkspacesAreReadByTheirID(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A GRANT IS WRITTEN ONLY WHILE THE SESSION THAT APPROVED IT STANDS, asked in the
+// transaction that writes it: a session revoked, or past its end, mints nothing.
+func TestAGrantNeedsItsApprovingSessionStanding(t *testing.T) {
+	now := time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC)
+	a := quarantineFleet(t, &now)
+
+	if err := a.CreateEdgeToken(t.Context(), tokenFor(sessionA, now), 100); !errors.Is(err, ErrEdgeTokenApprovalEnded) {
+		t.Errorf("a grant whose session was never written: %v", err)
+	}
+
+	signedInAt(t, a, now)
+	if err := a.CreateEdgeToken(t.Context(), tokenFor(sessionA, now), 100); err != nil {
+		t.Fatalf("a grant of a standing session: %v", err)
+	}
+
+	late := tokenFor(sessionB, now.Add(30*24*time.Hour))
+	if err := a.CreateEdgeToken(t.Context(), late, 100); !errors.Is(err, ErrEdgeTokenApprovalEnded) {
+		t.Errorf("a grant made after its session's end: %v", err)
+	}
+
+	if _, err := a.EndEdgeSession(t.Context(), approver, EdgeRevoked, "root"); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.CreateEdgeToken(t.Context(), tokenFor(sessionC, now), 100); !errors.Is(err, ErrEdgeTokenApprovalEnded) {
+		t.Errorf("a grant whose session was revoked: %v", err)
+	}
+	if _, err := a.EdgeToken(t.Context(), sessionC); !errors.Is(err, ErrEdgeTokenNotFound) {
+		t.Errorf("the refused grant was written: %v", err)
 	}
 }

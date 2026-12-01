@@ -21,6 +21,7 @@ var ErrNoToken = errors.New("edge: no such token")
 // grant was refreshed the bound of times.
 var (
 	ErrTooManyTokens  = errors.New("edge: the person holds too many standing grants")
+	ErrApprovalEnded  = errors.New("edge: the session that approved the grant has ended")
 	ErrRotationsSpent = errors.New("edge: the grant was refreshed too many times")
 )
 
@@ -65,6 +66,9 @@ type NewToken struct {
 	DisplayName     string
 	CreatedAt       time.Time
 	ExpiresAt       time.Time
+	// ApprovedBy is the session whose approval the grant is made from; the store
+	// writes nothing for a session that no longer stands.
+	ApprovedBy string
 }
 
 // Rotation is one refresh's new tokens, as their hashes.
@@ -87,8 +91,10 @@ const (
 
 // TokenStore is where grants are kept: the ledger, in a deployment.
 type TokenStore interface {
-	// Create writes a grant, in the transaction that counts its person's standing
-	// grants: ErrTooManyTokens when they hold maxStanding already.
+	// Create writes a grant, in the transaction that asks whether its approving
+	// session stands and counts its person's standing grants: ErrApprovalEnded
+	// when the session does not, ErrTooManyTokens when they hold maxStanding
+	// already.
 	Create(ctx context.Context, t NewToken, maxStanding int64) error
 	// ByAccess is the grant an access token's hash names: ErrNoToken for none, any
 	// other error could-not-tell.
@@ -448,38 +454,89 @@ type pendingEnd struct {
 	why, by       string
 }
 
-// maxPendingEnds bounds the ends waiting to be asked again; past it the oldest is
-// dropped, and the fence alone refuses what it named.
-const maxPendingEnds = 1024
+func (e pendingEnd) key() string {
+	if e.id != "" {
+		return "grant " + e.id
+	}
 
+	return "person " + e.subjectID
+}
+
+// maxPendingEnds bounds the ends waiting to be asked again, one a grant or a
+// person; past it a new one is logged and left to this process's fence alone.
+// retryCallBudget bounds one ask, and retryPassBudget one pass over them, so the
+// watch that carries revocations is never held by a ledger that does not answer.
+const (
+	maxPendingEnds  = 1024
+	retryCallBudget = 2 * time.Second
+	retryPassBudget = 5 * time.Second
+)
+
+// pend keeps an end to be asked again: once per grant, and once per person at
+// the latest fence asked for.
 func (s *Server) pend(e pendingEnd) {
 	s.pendMu.Lock()
 	defer s.pendMu.Unlock()
 
-	if len(s.pending) >= maxPendingEnds {
-		s.pending = s.pending[1:]
+	if s.pending == nil {
+		s.pending = map[string]pendingEnd{}
 	}
-	s.pending = append(s.pending, e)
+
+	k := e.key()
+	if was, ok := s.pending[k]; ok {
+		if e.madeBy.After(was.madeBy) {
+			s.pending[k] = e
+		}
+
+		return
+	}
+
+	if len(s.pending) >= maxPendingEnds {
+		s.opts.Log.Warn("an end the ledger did not take is not asked again: too many wait; this process "+
+			"refuses what it names until it restarts", "end", k)
+
+		return
+	}
+
+	s.pending[k] = e
 }
 
-// retryEnds asks the ledger again for every end it did not take, keeping those it
-// still does not.
+// retryEnds asks the ledger again for the ends it did not take, within a pass's
+// budget, forgetting each one it takes unless a later one replaced it meanwhile.
 func (s *Server) retryEnds(ctx context.Context) {
 	s.pendMu.Lock()
-	waiting := s.pending
-	s.pending = nil
+	waiting := make([]pendingEnd, 0, len(s.pending))
+	for _, e := range s.pending {
+		waiting = append(waiting, e)
+	}
 	s.pendMu.Unlock()
 
+	pass, cancel := context.WithTimeout(ctx, retryPassBudget)
+	defer cancel()
+
 	for _, e := range waiting {
+		if pass.Err() != nil {
+			return
+		}
+
+		call, done := context.WithTimeout(pass, retryCallBudget)
 		var err error
 		if e.id != "" {
-			_, err = s.opts.Tokens.Store.End(ctx, e.id, e.why, e.by)
+			_, err = s.opts.Tokens.Store.End(call, e.id, e.why, e.by)
 		} else {
-			_, err = s.opts.Tokens.Store.EndOfPerson(ctx, e.subjectID, e.madeBy, EndTokenLost, e.by)
+			_, err = s.opts.Tokens.Store.EndOfPerson(call, e.subjectID, e.madeBy, EndTokenLost, e.by)
 		}
+		done()
+
 		if err != nil {
-			s.pend(e)
+			continue
 		}
+
+		s.pendMu.Lock()
+		if now, ok := s.pending[e.key()]; ok && !now.madeBy.After(e.madeBy) {
+			delete(s.pending, e.key())
+		}
+		s.pendMu.Unlock()
 	}
 }
 

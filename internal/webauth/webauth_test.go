@@ -380,6 +380,27 @@ func TestAGitHubIDIsAGitHubPersons(t *testing.T) {
 	}
 }
 
+// A GITHUB LOGIN IS A GITHUB SIGN-IN'S SUBJECT, never an issuer's own name for
+// someone, and only beside a GitHub id.
+func TestAGitHubLoginIsAGitHubSignInsSubject(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		p    Principal
+		want string
+	}{
+		{Principal{Kind: KindGitHub, Subject: "octocat", SubjectID: "1001"}, "octocat"},
+		{Principal{Kind: KindOIDC, Subject: "octocat", SubjectID: "1001"}, ""},
+		{Principal{Kind: KindGitHub, Subject: "octocat"}, ""},
+		{Principal{Kind: KindGitHub, SubjectID: "1001"}, ""},
+	} {
+		got, ok := tc.p.GitHubLogin()
+		if got != tc.want || ok != (tc.want != "") {
+			t.Errorf("%+v: GitHubLogin = %q, %v; want %q", tc.p, got, ok, tc.want)
+		}
+	}
+}
+
 // A TOKEN'S GRANT PERMITS ONLY WHAT IT WAS APPROVED FOR, and a session's is its
 // person's whole.
 func TestATokenPermitsOnlyItsScopes(t *testing.T) {
