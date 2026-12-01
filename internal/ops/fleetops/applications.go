@@ -3,6 +3,7 @@ package fleetops
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -59,8 +60,10 @@ func runApplications(ctx context.Context, env cli.Env, args []string, resolve ow
 	// to `keys revoke --stdin`, and nowhere else on the command line.
 	for _, arg := range args {
 		if holdsWholeKey(arg) || isBareKey(arg) {
-			return errors.New("billet applications: an argument holds a whole application key, which is never " +
-				"given as an argument; name a key by its id or its listed prefix, or pipe it to `keys revoke --stdin`")
+			return errors.New("billet applications: an argument looks like an application key (bak_ and its 43 " +
+				"characters, or those 43 alone), which is never given as an argument: name a key by its id or its listed " +
+				"prefix, or pipe it to `keys revoke --stdin`; a name or label of exactly 43 letters, digits, - and _ is " +
+				"taken for one, so choose another")
 		}
 	}
 
@@ -284,6 +287,11 @@ func cmdApplicationsList(ctx context.Context, env cli.Env, args []string) error 
 			out = append(out, applicationOut(&apps[i]))
 		}
 
+		if len(apps) == applicationsListed {
+			fmt.Fprintf(env.Stderr, "billet applications list: the first %d, standing ones first; there may be more\n",
+				applicationsListed)
+		}
+
 		return printJSON(env, "applications", out)
 	}
 
@@ -306,7 +314,7 @@ func cmdApplicationsList(ctx context.Context, env cli.Env, args []string) error 
 			ap.Quotas.SessionsPerMinute)
 	}
 	if len(apps) == applicationsListed {
-		fmt.Fprintf(env.Stdout, "(the first %d; there may be more)\n", applicationsListed)
+		fmt.Fprintf(env.Stdout, "(the first %d, standing ones first; there may be more)\n", applicationsListed)
 	}
 
 	return nil
@@ -753,14 +761,20 @@ func holdsWholeKey(arg string) bool {
 }
 
 // isBareKey says an argument, or a flag's value after its equals sign, is a key
-// pasted without its prefix: exactly a key's 43 characters and nothing else. A
-// parser or a config read that failed on it would quote it whole.
+// pasted without its prefix: exactly 43 characters that decode, strictly, as the
+// 32 random bytes a key is. A parser or a config read that failed on it would
+// quote it whole. A name of that length whose last character leaves bits a key's
+// encoding never sets is no key, and passes.
 func isBareKey(arg string) bool {
 	if _, value, ok := strings.Cut(arg, "="); ok && strings.HasPrefix(arg, "-") {
 		arg = value
 	}
+	if len(arg) != bareKeyChars {
+		return false
+	}
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(arg)
 
-	return len(arg) == bareKeyChars && strings.IndexFunc(arg, func(c rune) bool { return !isKeyChar(c) }) < 0
+	return err == nil && len(raw) == 32
 }
 
 // bareKeyChars is how many characters follow a key's prefix: 256 bits in

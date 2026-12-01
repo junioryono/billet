@@ -526,3 +526,34 @@ func TestAKeysUseIsRecordedAtMostOnceAMinute(t *testing.T) {
 		}
 	})
 }
+
+// A USE THAT FINDS EVERY WRITE SLOT TAKEN CLAIMS NO MINUTE: the key's next request
+// writes it, rather than the key reading as unused for a minute it never wrote.
+func TestAUseWithNoSlotIsRecordedAtTheNext(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		r := newKeyRig(t, time.Now, false)
+		r.keys.mu.Lock()
+		r.keys.unrecorded = true
+		r.keys.mu.Unlock()
+
+		for range cap(r.srv.touching) {
+			r.srv.touching <- struct{}{}
+		}
+		r.do(http.MethodGet, "/api/v1/who", bearer(appKey))
+		synctest.Wait()
+		if n := r.keys.touched(); n != 0 {
+			t.Fatalf("a use with every slot taken was written %d times", n)
+		}
+
+		for range cap(r.srv.touching) {
+			<-r.srv.touching
+		}
+		r.do(http.MethodGet, "/api/v1/who", bearer(appKey))
+		synctest.Wait()
+		if n := r.keys.touched(); n != 1 {
+			t.Errorf("the next use once a slot freed was written %d times; want once", n)
+		}
+	})
+}

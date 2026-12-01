@@ -171,20 +171,23 @@ func (s *Server) touchKey(id string, lastUsed, now time.Time) {
 		return
 	}
 
+	// THE MINUTE IS CLAIMED ONLY WITH A SLOT: a key that found every slot taken
+	// tries again at its next request rather than wait out a minute it never wrote.
 	s.touchMu.Lock()
 	if at, ok := s.touched[id]; ok && now.Sub(at) < touchEvery {
 		s.touchMu.Unlock()
 
 		return
 	}
-	s.touched[id] = now
-	s.touchMu.Unlock()
-
 	select {
 	case s.touching <- struct{}{}:
 	default:
+		s.touchMu.Unlock()
+
 		return
 	}
+	s.touched[id] = now
+	s.touchMu.Unlock()
 
 	go func() {
 		defer func() { <-s.touching }()

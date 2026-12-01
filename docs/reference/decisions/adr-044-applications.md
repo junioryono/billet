@@ -32,7 +32,7 @@ The edge authenticates people: a GitHub sign-in, an issuer's subject, and the to
 
 **Removing an application ends it for good.** Its row is kept with when and by whom, every key of it is revoked in the same transaction, and its name may be used again. What it owns elsewhere (its contexts' data keys, which #1023 crypto-shreds) is ended by those features on top of this one.
 
-**When a key was last used is kept, at most once a minute.** The edge writes `last_used_at` off the request's path, at most once a minute a key and at most eight writes at once, so a key's use is not a ledger write a request; an operator reads it in `keys list` to tell a dead key from one in use before revoking it. It decides nothing. Who used a key for what is #1029's audit.
+**When a key was last used is kept, at most once a minute.** The edge writes `last_used_at` off the request's path, at most once a minute a key and at most eight writes at once (a use that finds the eight taken claims no minute, so the key's next request writes it), so a key's use is not a ledger write a request; an operator reads it in `keys list` to tell a dead key from one in use before revoking it. It decides nothing. Who used a key for what is #1029's audit.
 
 ### Quotas
 

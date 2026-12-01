@@ -234,8 +234,6 @@ func TestARevokeQuotesNothingItCannotPlace(t *testing.T) {
 		{"keys", "revoke", bare},
 		{"keys", "revoke", "0123abcd", bare[1:]},
 		{"keys", "revoke", "--stdin", bare[1:]},
-		{"keys", "revoke", "--stdin", "--config", bare},
-		{"keys", "revoke", "--stdin", "--config=" + bare},
 		{"keys", "revoke", "bak_ab\ncdefg"},
 		{"keys", "revoke", "bak_ab\x1b[0mfg"},
 	} {
@@ -251,6 +249,41 @@ func TestARevokeQuotesNothingItCannotPlace(t *testing.T) {
 		case strings.Contains(said, bare[1:]), strings.Contains(said, "\n"+"cdefg"), strings.Contains(said, "\x1b"):
 			t.Errorf("%q: quoted back: %q", args[2:], said)
 		}
+	}
+}
+
+// A KEY GIVEN AS A FLAG'S VALUE IS REFUSED BEFORE ANY PARSER OR CONFIG READ CAN
+// QUOTE IT, and the refusal says why; a name of a key's length that is no key's
+// encoding is not taken for one.
+func TestABareKeyAsAFlagsValueIsRefusedUnquoted(t *testing.T) {
+	t.Parallel()
+
+	const key = "QmZp3xK9vT2wLr8NcY5hJd7Gs1Fa4Eo6Ui0Wb2Xq9Rk" // a key's 43 characters, without bak_
+	for _, args := range [][]string{
+		{"keys", "revoke", "--stdin", "--config", key},
+		{"keys", "revoke", "--stdin", "--config=" + key},
+		{"list", "--config", key},
+	} {
+		env, out, errs := appsEnv("")
+		err := runApplications(t.Context(), env, args, acmeOwner)
+		said := out.String() + errs.String()
+		if err != nil {
+			said += err.Error()
+		}
+		if err == nil || !strings.Contains(err.Error(), "looks like an application key") || strings.Contains(said, key) {
+			t.Errorf("%q: %v; said %q", args, err, said)
+		}
+	}
+
+	const name = "production-customer-browser-session-backend"
+	if len(name) != len(key) {
+		t.Fatalf("the name is %d characters, not a key's %d", len(name), len(key))
+	}
+	if isBareKey(name) || isBareKey("--name="+name) {
+		t.Errorf("%q, which no key encodes as, was taken for one", name)
+	}
+	if !isBareKey(key) || !isBareKey("--config="+key) {
+		t.Errorf("a bare key was not recognised")
 	}
 }
 

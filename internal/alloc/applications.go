@@ -586,7 +586,7 @@ func (a *Allocator) CreateApplicationKey(ctx context.Context, n NewApplicationKe
 
 func applicationKeyFrom(r *ledgerdb.ReadApplicationKeyRow) ApplicationKey {
 	return ApplicationKey{ID: r.KeyID, ApplicationID: r.ApplicationID, ApplicationName: r.ApplicationName,
-		Prefix: r.DisplayPrefix, Label: r.Label, Scopes: strings.Fields(r.Scopes), CreatedAt: parseStamp(r.CreatedAt),
+		Prefix: r.DisplayPrefix, Label: r.Label, Scopes: strings.Split(r.Scopes, " "), CreatedAt: parseStamp(r.CreatedAt),
 		CreatedBy: r.CreatedBy, ExpiresAt: expiryStamp(r.ExpiresAt), LastUsedAt: parseStamp(r.LastUsedAt),
 		RevokedAt: endedStamp(r.RevokedAt), RevokedReason: ApplicationKeyEnd(r.RevokedReason), RevokedBy: r.RevokedBy,
 		ApplicationRemovedAt: endedStamp(r.ApplicationRemovedAt)}

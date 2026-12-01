@@ -24,12 +24,12 @@ SELECT application_id, name, owner_id, owner_login, owner_type, max_contexts, ma
  WHERE name = @name AND removed_at = '';
 
 -- name: ListApplications :many
--- Every application, standing or removed, newest first, bounded: what `billet
--- applications list` prints.
+-- Every application, standing ones first and each set newest first, bounded: what
+-- `billet applications list` prints, so no number of removals hides one that stands.
 SELECT application_id, name, owner_id, owner_login, owner_type, max_contexts, max_concurrent_sessions,
        max_sessions_per_minute, created_at, created_by, removed_at, removed_by
   FROM applications
- ORDER BY created_at DESC, application_id DESC
+ ORDER BY CASE WHEN removed_at = '' THEN 0 ELSE 1 END, created_at DESC, application_id DESC
  LIMIT CAST(@max_rows AS BIGINT);
 
 -- name: SetApplicationQuotas :execrows

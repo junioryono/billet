@@ -319,12 +319,12 @@ const listApplications = `-- name: ListApplications :many
 SELECT application_id, name, owner_id, owner_login, owner_type, max_contexts, max_concurrent_sessions,
        max_sessions_per_minute, created_at, created_by, removed_at, removed_by
   FROM applications
- ORDER BY created_at DESC, application_id DESC
+ ORDER BY CASE WHEN removed_at = '' THEN 0 ELSE 1 END, created_at DESC, application_id DESC
  LIMIT CAST($1 AS BIGINT)
 `
 
-// Every application, standing or removed, newest first, bounded: what `billet
-// applications list` prints.
+// Every application, standing ones first and each set newest first, bounded: what
+// `billet applications list` prints, so no number of removals hides one that stands.
 func (q *Queries) ListApplications(ctx context.Context, maxRows int64) ([]Application, error) {
 	rows, err := q.db.QueryContext(ctx, listApplications, maxRows)
 	if err != nil {

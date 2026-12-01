@@ -1,6 +1,7 @@
 package alloc
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
 	"slices"
@@ -537,5 +538,63 @@ func TestAnApplicationsWritesRefuseWhatTheyCannotKeep(t *testing.T) {
 	}
 	if _, err := a.CreateApplicationKey(ctx, good); err != nil {
 		t.Errorf("the good key: %v", err)
+	}
+}
+
+// A KEY'S SCOPES ARE READ ON THE ONE SEPARATOR THEIR WRITER USES: a row whose
+// scopes another writer joined with a tab reads as one element, which the edge
+// then refuses, never as two scopes it grants.
+func TestAKeysScopesAreReadOnTheirWritersSeparator(t *testing.T) {
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	a := quarantineFleet(t, &now)
+	ctx := t.Context()
+	app := newApp(t, a)
+
+	made, err := a.CreateApplicationKey(ctx, keyFor(app, "tab", "browser:sessions"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.db.Tx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE application_keys SET scopes = $1 WHERE key_id = $2`,
+			"browser:contexts\tevents:read", made.ID)
+
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	k, err := a.ApplicationKey(ctx, made.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(k.Scopes) != 1 || k.Scopes[0] != "browser:contexts\tevents:read" {
+		t.Errorf("a tab-joined row read as %q", k.Scopes)
+	}
+}
+
+// A STANDING APPLICATION IS LISTED BEFORE EVERY REMOVED ONE, however many newer
+// ones were registered and removed since, so a bounded list never hides one that
+// still holds keys.
+func TestAStandingApplicationIsListedFirst(t *testing.T) {
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	a := quarantineFleet(t, &now)
+	ctx := t.Context()
+	old := newApp(t, a)
+
+	for i := range 3 {
+		now = now.Add(time.Minute)
+		app, err := a.CreateApplication(ctx, NewApplication{Name: fmt.Sprintf("short-lived-%d", i),
+			Owner:  ApplicationOwner{ID: 4242, Login: "acme", Type: "Organization"},
+			Quotas: appQuotas, Ceilings: appCeilings, By: "operator ops"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.RemoveApplication(ctx, app.ID, "operator ops"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if apps := mustRead[[]Application](t)(a.Applications(ctx, 1)); len(apps) != 1 || apps[0].ID != old.ID {
+		t.Errorf("a list of one holds %+v; want the standing application", apps)
 	}
 }

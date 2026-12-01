@@ -594,6 +594,13 @@ func TestBilletsCredentialsNeverReachAGuest(t *testing.T) {
 	t.Parallel()
 
 	issuerToken := unsignedToken(`{"iss":"https://idp.example.com","sub":"u-1"}`)
+	// A BASIC CREDENTIAL ONLY THE URL-SAFE ALPHABET DECODES: its encoding holds a
+	// character the standard one does not.
+	urlBasic := base64.RawURLEncoding.EncodeToString([]byte("???:bak_" + strings.Repeat("A", 43)))
+	if !strings.ContainsAny(urlBasic, "-_") {
+		t.Fatalf("%q needs no URL-safe decoder", urlBasic)
+	}
+	wholeKey := "bak_" + strings.Repeat("Q", 43)
 
 	for name, tc := range map[string]struct {
 		authorization []string
@@ -627,11 +634,14 @@ func TestBilletsCredentialsNeverReachAGuest(t *testing.T) {
 			[]string{"basic " + base64.StdEncoding.EncodeToString([]byte("bak_"+strings.Repeat("Q", 43)+":x"))}, false},
 		"a Digest username beginning bak_": {[]string{`Digest username="bak_admin", realm="app", nonce="n"`}, true},
 		"an application's key in an unpadded Basic": {[]string{"Basic " +
-			base64.RawURLEncoding.EncodeToString([]byte("a:bak_"+strings.Repeat("A", 43)))}, false},
+			base64.RawStdEncoding.EncodeToString([]byte("a:bak_"+strings.Repeat("A", 43)))}, false},
+		"an application's key in a URL-safe Basic": {[]string{"Basic " + urlBasic}, false},
 		"a trusted issuer's token as a Basic user": {
 			[]string{"Basic " + base64.StdEncoding.EncodeToString([]byte(issuerToken+":x-oauth-basic"))}, false},
 		"a whole key after a semicolon":             {[]string{"Custom a;bak_" + strings.Repeat("A", 43)}, false},
 		"a whole key after a token's own character": {[]string{`Digest realm="x/abak_` + strings.Repeat("A", 43) + `"`}, false},
+		"the application's JWT holding bak_ mid-signature": {[]string{"Bearer eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1In0." +
+			strings.Repeat("Zq", 20) + "Kbak_" + strings.Repeat("x9", 30)}, true},
 		"a Basic user the application named bak_admin": {
 			[]string{"Basic " + base64.StdEncoding.EncodeToString([]byte("bak_admin:secret"))}, true},
 		"a trusted issuer's token folded before a space": {[]string{"Bearer app-token-123, " + issuerToken + " , Basic eA=="}, false},
@@ -665,6 +675,12 @@ func TestBilletsCredentialsNeverReachAGuest(t *testing.T) {
 				req.Header.Set("X-Forwarded-User", "someone-else")
 				req.Header.Set("X-Forwarded-Proto", "http")
 				req.Header.Set("Forwarded", "for=6.6.6.6")
+				// A KEY IN ANY OTHER FIELD, as a client's X-Api-Key or a hop's copy of the
+				// original Authorization, and in a cookie of its own.
+				req.Header.Set("X-Api-Key", wholeKey)
+				req.Header.Set("X-Original-Authorization", "Bearer bat_"+strings.Repeat("Z", 43))
+				req.Header.Set("X-App-Key", "mine-123")
+				req.AddCookie(&http.Cookie{Name: "stolen", Value: wholeKey})
 				req.RemoteAddr = "192.0.2.7:4321"
 
 				for _, v := range tc.authorization {
@@ -682,10 +698,14 @@ func TestBilletsCredentialsNeverReachAGuest(t *testing.T) {
 			}
 
 			for _, h := range []string{"Cf-Access-Jwt-Assertion", "Cf-Access-Client-Id", "Cf-Access-Client-Secret",
-				"Cf-Access-Token", "X-Billet-Csrf", "X-Forwarded-User", "Forwarded"} {
+				"Cf-Access-Token", "X-Billet-Csrf", "X-Forwarded-User", "Forwarded", "X-Api-Key",
+				"X-Original-Authorization"} {
 				if sent.Header.Get(h) != "" {
 					t.Errorf("the guest was sent %s", h)
 				}
+			}
+			if sent.Header.Get("X-App-Key") != "mine-123" {
+				t.Errorf("the application's own key field was not forwarded: %q", sent.Header.Get("X-App-Key"))
 			}
 
 			auth := sent.Header.Values("Authorization")

@@ -1039,6 +1039,7 @@ func (s *Server) rewritePreview(pr *httputil.ProxyRequest) {
 	if s.billetCredential(h.Values("Authorization")) {
 		h.Del("Authorization")
 	}
+	stripMintedTokens(h)
 
 	// THE FORWARDING HEADERS ARE THE EDGE'S ALONE: whatever the browser or a hop before
 	// wrote is dropped, and the scheme is the preview origin's, not the relay's.
@@ -1059,6 +1060,44 @@ func (s *Server) rewritePreview(pr *httputil.ProxyRequest) {
 	h.Set("X-Forwarded-Proto", proto)
 }
 
+// stripMintedTokens takes a whole billet token out of every field a guest would be
+// sent, not only Authorization: a client that sends its key as X-API-Key, or a hop
+// that copies the original Authorization into a field of its own, would otherwise
+// hand the guest the key. A field holding one is dropped; a cookie holding one is
+// dropped alone, so the application's other cookies still reach it.
+func stripMintedTokens(h http.Header) {
+	for name, values := range h {
+		if http.CanonicalHeaderKey(name) == "Cookie" {
+			continue
+		}
+		for _, v := range values {
+			if holdsBilletToken(v) {
+				delete(h, name)
+
+				break
+			}
+		}
+	}
+
+	lines := h.Values("Cookie")
+	if len(lines) == 0 {
+		return
+	}
+
+	var kept []string
+	for _, line := range lines {
+		for _, cookie := range strings.Split(line, ";") {
+			if c := strings.TrimSpace(cookie); c != "" && !holdsBilletToken(c) {
+				kept = append(kept, c)
+			}
+		}
+	}
+	h.Del("Cookie")
+	if len(kept) > 0 {
+		h.Set("Cookie", strings.Join(kept, "; "))
+	}
+}
+
 // mintedTokenChars is how many characters follow a billet token's prefix: 256 bits
 // in base64url. An occurrence inside a value that is not a credential's start is
 // taken for billet's only at that length, so an application's own parameter that
@@ -1076,9 +1115,15 @@ func holdsBilletToken(v string) bool {
 				break
 			}
 			at += i
-			// ANY OCCURRENCE AT ITS WHOLE LENGTH, whatever precedes it: a guest handed
-			// "x" and a key need only drop the "x".
-			if tokenRun(v[at+len(prefix):]) >= mintedTokenChars {
+			// A WHOLE MINTED TOKEN, whatever precedes it: a guest handed "x" and a key
+			// need only drop the "x". After a character a token is not written in, a run
+			// of at least its length is one; after one it is, only a run of exactly its
+			// length that then ends is, so the middle of an application's own random
+			// token (a JWT's signature) is not taken for billet's one time in ten
+			// thousand.
+			run := tokenRun(v[at+len(prefix):])
+			bounded := at == 0 || tokenRun(v[at-1:at]) == 0
+			if (bounded && run >= mintedTokenChars) || run == mintedTokenChars {
 				return true
 			}
 			i = at + 1
