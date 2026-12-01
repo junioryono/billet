@@ -1581,8 +1581,12 @@ func (s *Server) Sweep(ctx context.Context) {
 			}
 		}
 
-		if s.applicationsOn() {
-			if n, err := s.opts.Applications.Store.Forget(ctx, s.opts.Now().Add(-sessionsKept)); err != nil {
+		forget := s.opts.ForgetApplicationKeys
+		if forget == nil && s.applicationsOn() {
+			forget = s.opts.Applications.Store.Forget
+		}
+		if forget != nil {
+			if n, err := forget(ctx, s.opts.Now().Add(-sessionsKept)); err != nil {
 				s.opts.Log.Warn("old application keys could not be forgotten", "error", err)
 			} else if n > 0 {
 				s.opts.Log.Info("forgot old application keys", "count", n)

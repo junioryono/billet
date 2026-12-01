@@ -1035,6 +1035,7 @@ func (s *Server) rewritePreview(pr *httputil.ProxyRequest) {
 	h := pr.Out.Header
 	webauth.StripCookies(h)
 	webauth.StripFrontDoor(h)
+	s.stripAssertions(h)
 
 	if s.billetCredential(h.Values("Authorization")) {
 		h.Del("Authorization")
@@ -1058,6 +1059,48 @@ func (s *Server) rewritePreview(pr *httputil.ProxyRequest) {
 	}
 
 	h.Set("X-Forwarded-Proto", proto)
+}
+
+// stripAssertions takes out the header and the cookie each configured issuer reads
+// a proxy's assertion from, whatever proxy it is: a front door that also covers
+// the preview domain would otherwise hand the guest a token the edge accepts as
+// the person's bearer. Cloudflare's are StripFrontDoor's.
+func (s *Server) stripAssertions(h http.Header) {
+	for _, issuer := range s.opts.Issuers {
+		if issuer.Assertion == nil {
+			continue
+		}
+		if issuer.Assertion.Header != "" {
+			h.Del(issuer.Assertion.Header)
+		}
+		if issuer.Assertion.Cookie != "" {
+			dropCookies(h, func(name, _ string) bool { return name == issuer.Assertion.Cookie })
+		}
+	}
+}
+
+// dropCookies rebuilds the Cookie field without the cookies drop names, joined as
+// a browser joins them.
+func dropCookies(h http.Header, drop func(name, cookie string) bool) {
+	lines := h.Values("Cookie")
+	if len(lines) == 0 {
+		return
+	}
+
+	var kept []string
+	for _, line := range lines {
+		for _, cookie := range strings.Split(line, ";") {
+			c := strings.TrimSpace(cookie)
+			name, _, _ := strings.Cut(c, "=")
+			if c != "" && !drop(name, c) {
+				kept = append(kept, c)
+			}
+		}
+	}
+	h.Del("Cookie")
+	if len(kept) > 0 {
+		h.Set("Cookie", strings.Join(kept, "; "))
+	}
 }
 
 // stripMintedTokens takes a whole billet token out of every field a guest would be
@@ -1087,23 +1130,7 @@ func (s *Server) stripMintedTokens(h http.Header) {
 		}
 	}
 
-	lines := h.Values("Cookie")
-	if len(lines) == 0 {
-		return
-	}
-
-	var kept []string
-	for _, line := range lines {
-		for _, cookie := range strings.Split(line, ";") {
-			if c := strings.TrimSpace(cookie); c != "" && !holdsBilletToken(c) {
-				kept = append(kept, c)
-			}
-		}
-	}
-	h.Del("Cookie")
-	if len(kept) > 0 {
-		h.Set("Cookie", strings.Join(kept, "; "))
-	}
+	dropCookies(h, func(_, cookie string) bool { return holdsBilletToken(cookie) })
 }
 
 // mintedTokenChars is how many characters follow a billet token's prefix: 256 bits

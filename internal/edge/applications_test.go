@@ -301,7 +301,7 @@ func TestARevocationEndsAKeysRequestInFlight(t *testing.T) {
 
 		done := make(chan int, 1)
 		go func() { done <- r.do(http.MethodGet, "/api/v1/wait", bearer(appKey)).Code }()
-		<-r.api.entered
+		awaitEntered(t, r, done)
 
 		time.Sleep(3 * watchEvery)
 		synctest.Wait()
@@ -342,7 +342,7 @@ func TestAKeysEndTheLookMissedIsReconciled(t *testing.T) {
 
 		done := make(chan int, 1)
 		go func() { done <- r.do(http.MethodGet, "/api/v1/wait", bearer(appKey)).Code }()
-		<-r.api.entered
+		awaitEntered(t, r, done)
 
 		r.keys.edit(func(k *ApplicationKey) { k.RevokedAt = time.Now().Add(-time.Hour) })
 		time.Sleep(2 * watchEvery)
@@ -382,7 +382,7 @@ func TestAStalledLookStillLetsAKeysEndBeReconciled(t *testing.T) {
 
 		done := make(chan int, 1)
 		go func() { done <- r.do(http.MethodGet, "/api/v1/wait", bearer(appKey)).Code }()
-		<-r.api.entered
+		awaitEntered(t, r, done)
 
 		r.keys.edit(func(k *ApplicationKey) { k.RevokedAt = time.Now() })
 		time.Sleep(reconcileEvery + 2*watchPhaseBudget + 2*watchEvery)
@@ -560,4 +560,43 @@ func TestAUseWithNoSlotIsRecordedAtTheNext(t *testing.T) {
 			t.Errorf("the next use once a slot freed was written %d times; want once", n)
 		}
 	})
+}
+
+// THE SWEEP FORGETS OLD KEYS THROUGH ITS HOOK ON AN EDGE THAT ACCEPTS NONE: the
+// ledger's retention does not stop when keys are taken away.
+func TestTheSweepForgetsOldKeysWhenKeysAreOff(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		r := newKeyRig(t, time.Now, false)
+		r.srv.opts.Applications = nil
+		r.srv.opts.ForgetApplicationKeys = r.keys.Forget
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		go r.srv.Sweep(ctx)
+
+		time.Sleep(sweepEvery + time.Second)
+		synctest.Wait()
+
+		r.keys.mu.Lock()
+		forgot := len(r.keys.forgot)
+		r.keys.mu.Unlock()
+		if forgot != 1 {
+			t.Errorf("an hour's sweep with keys off forgot %d times; want once", forgot)
+		}
+		stop()
+	})
+}
+
+// awaitEntered waits for the API to be entered, and fails at once if the request
+// ended first: an authentication that refused would otherwise leave the bubble's
+// watch ticking until the package timed out.
+func awaitEntered(t *testing.T, r *keyRig, done <-chan int) {
+	t.Helper()
+
+	select {
+	case <-r.api.entered:
+	case code := <-done:
+		t.Fatalf("the request ended %d before the API was entered", code)
+	}
 }

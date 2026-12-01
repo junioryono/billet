@@ -62,8 +62,8 @@ func runApplications(ctx context.Context, env cli.Env, args []string, resolve ow
 		if holdsWholeKey(arg) || isBareKey(arg) {
 			return errors.New("billet applications: an argument looks like an application key (bak_ and its 43 " +
 				"characters, or those 43 alone), which is never given as an argument: name a key by its id or its listed " +
-				"prefix, or pipe it to `keys revoke --stdin`; a name or label of exactly 43 letters, digits, - and _ is " +
-				"taken for one, so choose another")
+				"prefix, or pipe it to `keys revoke --stdin`; a name or label of 43 letters, digits, - and _ that encodes " +
+				"32 bytes exactly as a key does is taken for one, so choose another")
 		}
 	}
 
@@ -749,9 +749,11 @@ func holdsWholeKey(arg string) bool {
 		return false
 	}
 
+	// COUNTED ONLY TO A WHOLE KEY'S LENGTH, so an argument packed with prefixes
+	// is read in linear time.
 	run := 0
 	for _, c := range arg[i+len(webauth.ApplicationKeyPrefix):] {
-		if !isKeyChar(c) {
+		if run >= wholeKeyChars || !isKeyChar(c) {
 			break
 		}
 		run++

@@ -16,11 +16,12 @@ import (
 // the deployment serves, by GitHub's id for it, read through an installation that
 // serves it. A login no target serves is refused, naming those it does.
 //
-// Every target serving the login is asked in turn until one proves the account,
-// so which comes first in the configuration never decides: an installation
-// suspended or reaching no repository is passed over for the next. An answer that
-// contradicts the login (another account at it than the installation serves) is
-// refused at once, as no other installation could make it the owner.
+// Every target serving the login is asked, so which comes first in the
+// configuration never decides: an installation suspended or reaching no
+// repository is passed over, and the account is the one any other proved. An
+// answer that contradicts the login (another account at it than the installation
+// serves) refuses, wherever it comes, since no other installation's proof could
+// make the login that account.
 func ResolveServedOwner(ctx context.Context, cfg *config.Config, login string) (github.Account, error) {
 	targets := cfg.GitHubTargets()
 
@@ -40,7 +41,10 @@ func ResolveServedOwner(ctx context.Context, cfg *config.Config, login string) (
 			"to one of %s", strconv.Quote(login), strings.Join(slices.Compact(served), ", "))
 	}
 
-	var failed []error
+	var (
+		proved *github.Account
+		failed []error
+	)
 	for _, target := range matching {
 		tokens, err := targetTokenSource(ctx, cfg, target)
 		if err != nil {
@@ -51,11 +55,21 @@ func ResolveServedOwner(ctx context.Context, cfg *config.Config, login string) (
 		account, err := github.ReadAccount(ctx, GitHubAPIBase, tokens, target.Owner())
 		switch {
 		case err == nil:
-			return account, nil
+			if proved != nil && proved.ID != account.ID {
+				return github.Account{}, fmt.Errorf("targets serving %s prove accounts %d and %d; the "+
+					"configuration's owners need checking", strconv.Quote(login), proved.ID, account.ID)
+			}
+			if proved == nil {
+				proved = &account
+			}
 		case errors.Is(err, github.ErrNotInstallationAccount):
 			return github.Account{}, fmt.Errorf("target %s: %w", target.Name, err)
+		default:
+			failed = append(failed, fmt.Errorf("target %s: %w", target.Name, err))
 		}
-		failed = append(failed, fmt.Errorf("target %s: %w", target.Name, err))
+	}
+	if proved != nil {
+		return *proved, nil
 	}
 
 	return github.Account{}, errors.Join(failed...)

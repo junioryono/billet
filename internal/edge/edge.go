@@ -242,6 +242,11 @@ type Options struct {
 	// Applications, when set, accepts applications' keys on the API (#1025); nil
 	// answers one as a bearer token nobody vouches for.
 	Applications *ApplicationOptions
+	// ForgetApplicationKeys forgets keys that ended before a time, whether or not
+	// keys are accepted: an edge whose applications block was taken away still
+	// keeps the ledger's retention of the keys revoked before. Nil, the sweep
+	// forgets through Applications' store when keys are accepted.
+	ForgetApplicationKeys func(ctx context.Context, before time.Time) (int64, error)
 	// Now is the clock; Log where the edge says what it did.
 	Now func() time.Time
 	Log *slog.Logger

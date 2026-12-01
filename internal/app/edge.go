@@ -256,6 +256,9 @@ func edgeOptions(cfg *config.Config, a *alloc.Allocator, steering Steering, gete
 			MCP: mcp.Handler(served.Workspaces(), version.Version())}
 	}
 
+	// A KEY'S RETENTION HOLDS WITH OR WITHOUT THE BLOCK: an operator may revoke keys
+	// and then take keys away, and the ledger still forgets them thirty days on.
+	opts.ForgetApplicationKeys = edgeApplications{a: a, now: time.Now}.Forget
 	if e.Applications != nil {
 		opts.Applications = &edge.ApplicationOptions{Store: edgeApplications{a: a, now: time.Now}}
 	}

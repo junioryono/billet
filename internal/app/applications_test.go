@@ -5,11 +5,13 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -20,6 +22,7 @@ import (
 	"github.com/junioryono/billet/internal/application"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/edge"
+	"github.com/junioryono/billet/internal/github"
 )
 
 // THE EDGE'S AND THE API'S READS OF AN APPLICATION SAY WHAT THEY ANSWER BY: a key
@@ -98,19 +101,21 @@ func TestAnApplicationsOwnerIsAServedAccount(t *testing.T) {
 	}
 }
 
-// AN OWNER IS PROVED THROUGH ANY INSTALLATION THAT SERVES IT: the first target
-// serving the login whose installation cannot be reached is passed over for the
-// next, so the configuration's order never decides whether it registers.
+// AN OWNER IS PROVED THROUGH ANY INSTALLATION THAT SERVES IT, and the
+// configuration's order never decides: a suspended installation is passed over
+// whichever comes first, and an installation contradicting the login refuses
+// whichever comes first.
 func TestAnOwnerIsProvedThroughAnyInstallationServingIt(t *testing.T) {
 	dir := t.TempDir()
-	keyPath, otherKey := filepath.Join(dir, "app.pem"), filepath.Join(dir, "other.pem")
-	for _, p := range []string{keyPath, otherKey} {
+	keys := map[int]string{2: filepath.Join(dir, "two.pem"), 3: filepath.Join(dir, "three.pem")}
+	for _, p := range keys {
 		if err := os.WriteFile(p, []byte(testPrivateKey(t)), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	cfgPath := filepath.Join(dir, "billet.yaml")
-	body := `
+	configWith := func(first, second int) *config.Config {
+		t.Helper()
+		body := `
 server:
   listen: 127.0.0.1:7717
   state_dir: ` + filepath.Join(dir, "state") + `
@@ -118,15 +123,15 @@ server:
   max_memory: 32GiB
 github:
   repository: acme/widgets
-  app_id: 1
-  installation_id: 2
-  private_key_path: ` + keyPath + `
+  app_id: ` + strconv.Itoa(first*10) + `
+  installation_id: ` + strconv.Itoa(first) + `
+  private_key_path: ` + keys[first] + `
 targets:
   - name: gadgets
     repository: acme/gadgets
-    app_id: 5
-    installation_id: 3
-    private_key_path: ` + otherKey + `
+    app_id: ` + strconv.Itoa(second*10) + `
+    installation_id: ` + strconv.Itoa(second) + `
+    private_key_path: ` + keys[second] + `
 tiers:
   - label: widgets-2vcpu
     target: default
@@ -141,35 +146,54 @@ tiers:
     memory: 8GiB
     image: ubuntu:24.04
 `
-	if err := os.WriteFile(cfgPath, []byte(body), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	cfg, err := config.Load(cfgPath)
-	if err != nil {
-		t.Fatal(err)
+		path := filepath.Join(dir, "billet.yaml")
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := config.Load(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return cfg
 	}
 
+	// serves is the account each installation's first repository belongs to; zero
+	// is an installation suspended.
 	var (
-		mu    sync.Mutex
-		asked []string
+		mu     sync.Mutex
+		serves map[int]int64
+		asked  []string
 	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
+		defer mu.Unlock()
 		asked = append(asked, r.URL.Path)
-		mu.Unlock()
-		switch r.URL.Path {
-		case "/app/installations/2/access_tokens":
-			// THE FIRST TARGET'S INSTALLATION IS SUSPENDED.
-			w.WriteHeader(http.StatusForbidden)
-			fmt.Fprint(w, `{"message":"This installation has been suspended"}`)
-		case "/app/installations/3/access_tokens":
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/app/installations/"):
+			inst, err := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/app/installations/"),
+				"/access_tokens"))
+			if err != nil {
+				t.Errorf("a token asked at %s", r.URL.Path)
+			}
+			if serves[inst] == 0 {
+				w.WriteHeader(http.StatusForbidden)
+				fmt.Fprint(w, `{"message":"This installation has been suspended"}`)
+
+				return
+			}
 			w.WriteHeader(http.StatusCreated)
-			fmt.Fprintf(w, `{"token":"ghs_ownertesttoken","expires_at":%q}`,
+			fmt.Fprintf(w, `{"token":"ghs_inst%d","expires_at":%q}`, inst,
 				time.Now().Add(time.Hour).UTC().Format(time.RFC3339))
-		case "/users/acme":
+		case r.URL.Path == "/users/acme":
 			fmt.Fprint(w, `{"id":4242,"login":"acme","type":"Organization"}`)
-		case "/installation/repositories":
-			fmt.Fprint(w, `{"total_count":1,"repositories":[{"owner":{"id":4242}}]}`)
+		case r.URL.Path == "/installation/repositories":
+			auth := r.Header.Get("Authorization")
+			inst, err := strconv.Atoi(auth[strings.LastIndex(auth, "ghs_inst")+len("ghs_inst"):])
+			if err != nil {
+				t.Errorf("repositories read without an installation's token")
+			}
+			fmt.Fprintf(w, `{"total_count":1,"repositories":[{"owner":{"id":%d}}]}`, serves[inst])
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -179,13 +203,75 @@ tiers:
 	GitHubAPIBase = srv.URL
 	t.Cleanup(func() { GitHubAPIBase = prev })
 
-	account, err := ResolveServedOwner(t.Context(), cfg, "acme")
-	if err != nil || account.ID != 4242 {
-		t.Fatalf("the owner through its second installation = %+v, %v", account, err)
+	for _, tc := range []struct {
+		name          string
+		serves        map[int]int64
+		contradiction bool
+	}{
+		{"one installation suspended", map[int]int64{2: 0, 3: 4242}, false},
+		{"one installation serving another account", map[int]int64{2: 9999, 3: 4242}, true},
+	} {
+		for _, order := range [][2]int{{2, 3}, {3, 2}} {
+			mu.Lock()
+			serves, asked = tc.serves, nil
+			mu.Unlock()
+
+			account, err := ResolveServedOwner(t.Context(), configWith(order[0], order[1]), "acme")
+			switch {
+			case tc.contradiction && !errors.Is(err, github.ErrNotInstallationAccount):
+				t.Errorf("%s, %v first: %+v, %v; want the contradiction refused", tc.name, order[0], account, err)
+			case !tc.contradiction && (err != nil || account.ID != 4242):
+				t.Errorf("%s, %v first: %+v, %v; want account 4242", tc.name, order[0], account, err)
+			}
+			mu.Lock()
+			if !tc.contradiction && (!slices.Contains(asked, "/app/installations/2/access_tokens") ||
+				!slices.Contains(asked, "/app/installations/3/access_tokens")) {
+				t.Errorf("%s, %v first: not every installation was asked: %v", tc.name, order[0], asked)
+			}
+			mu.Unlock()
+		}
 	}
-	mu.Lock()
-	defer mu.Unlock()
-	if !slices.Contains(asked, "/app/installations/2/access_tokens") {
-		t.Errorf("the first target's installation was never asked: %v", asked)
+}
+
+// A KEY'S RETENTION HOLDS ON AN EDGE THAT ACCEPTS NO KEYS: an operator who revoked
+// keys and then took the applications block away still has them forgotten.
+func TestAnEdgeWithoutApplicationsStillForgetsOldKeys(t *testing.T) {
+	githubForWorkspaces(t, "admin")
+	a := bareAllocator(t)
+	ctx := t.Context()
+
+	cfg := workspacesConfig(writeTestKey(t))
+	cfg.Server.Edge = &config.EdgeConfig{Listen: "127.0.0.1:0", PublicURL: "http://127.0.0.1:7718"}
+	opts, _, _, err := edgeOptions(cfg, a, Steering{}, func(string) string { return "" },
+		slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatalf("edgeOptions: %v", err)
+	}
+	if opts.Applications != nil || opts.ForgetApplicationKeys == nil {
+		t.Fatalf("an edge without the block: accepts keys %t, forgets them %t", opts.Applications != nil,
+			opts.ForgetApplicationKeys != nil)
+	}
+
+	app, err := a.CreateApplication(ctx, alloc.NewApplication{Name: "backend",
+		Owner:    alloc.ApplicationOwner{ID: 1, Login: "acme", Type: "Organization"},
+		Quotas:   application.Quotas{Contexts: 1, ConcurrentSessions: 1, SessionsPerMinute: 1},
+		Ceilings: application.Quotas{Contexts: 1, ConcurrentSessions: 1, SessionsPerMinute: 1},
+		By:       "operator test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256([]byte("bak_old"))
+	k, err := a.CreateApplicationKey(ctx, alloc.NewApplicationKey{ApplicationID: app.ID,
+		Hash: hex.EncodeToString(sum[:]), Prefix: "bak_abcdefgh", Scopes: []string{"browser:sessions"},
+		By: "operator test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.RevokeApplicationKey(ctx, k.ID, alloc.ApplicationKeyRevoked, "operator test"); err != nil {
+		t.Fatal(err)
+	}
+
+	if n, err := opts.ForgetApplicationKeys(ctx, time.Now().Add(time.Hour)); err != nil || n != 1 {
+		t.Errorf("forgetting a revoked key through the edge's hook: %d, %v", n, err)
 	}
 }

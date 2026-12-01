@@ -655,6 +655,10 @@ func TestBilletsCredentialsNeverReachAGuest(t *testing.T) {
 			t.Parallel()
 
 			pr := newPreviewRig(t)
+			// ANOTHER PROXY'S ASSERTION a configured issuer reads, before anything is served.
+			pr.srv.opts.Issuers = append(slices.Clone(pr.srv.opts.Issuers), Issuer{Route: "iap",
+				Verifier: pr.issuer, Assertion: &AssertionSource{Header: "X-Goog-Iap-Jwt-Assertion",
+					Cookie: "GCP_IAP_UID"}})
 			b := pr.signIn()
 			cookie := pr.openPreview(b)
 
@@ -681,6 +685,10 @@ func TestBilletsCredentialsNeverReachAGuest(t *testing.T) {
 				req.Header.Set("X-Api-Key", wholeKey)
 				req.Header.Set("X-Original-Authorization", "Bearer bat_"+strings.Repeat("Z", 43))
 				req.Header.Set("X-App-Key", "mine-123")
+				// ANOTHER PROXY'S ASSERTION, which a configured issuer reads, is the
+				// edge's: its header and its cookie.
+				req.Header.Set("X-Goog-Iap-Jwt-Assertion", "iap-jwt")
+				req.AddCookie(&http.Cookie{Name: "GCP_IAP_UID", Value: "iap"})
 				// A COPY OF AN AUTHORIZATION IS READ AS ONE: Basic and a trusted issuer's
 				// token included, and an ordinary credential of the application's forwarded.
 				req.Header.Set("X-Upstream-Authorization", "Basic "+base64.StdEncoding.EncodeToString(
@@ -706,7 +714,8 @@ func TestBilletsCredentialsNeverReachAGuest(t *testing.T) {
 
 			for _, h := range []string{"Cf-Access-Jwt-Assertion", "Cf-Access-Client-Id", "Cf-Access-Client-Secret",
 				"Cf-Access-Token", "X-Billet-Csrf", "X-Forwarded-User", "Forwarded", "X-Api-Key",
-				"X-Original-Authorization", "X-Upstream-Authorization", "X-Copied-Authorization"} {
+				"X-Original-Authorization", "X-Upstream-Authorization", "X-Copied-Authorization",
+				"X-Goog-Iap-Jwt-Assertion"} {
 				if sent.Header.Get(h) != "" {
 					t.Errorf("the guest was sent %s", h)
 				}
