@@ -340,9 +340,11 @@ func (p *Provider) attachCheckout(ctx context.Context, name, volume string) erro
 		// A GUEST NEVER RECORDED RELEASED MAY WAIT AT ITS HOLD FOR EVER, and would never
 		// read what it is told; never attached, it is ended and restored afresh.
 		return errNeverReleased
-	case res.CheckoutDevice == "" && !res.Unique.proved():
-		// ONE NEVER RECORDED PROVED UNIQUE may hold its golden's identity (#938); never
-		// attached, it is ended and restored afresh.
+	case !res.Unique.proved():
+		// ONE NEVER RECORDED PROVED UNIQUE may hold its golden's identity (#938), and is
+		// given no checkout: never attached, it is ended and restored afresh; attached
+		// already, by an earlier billet, it is left running for recovery
+		// (destroyNeverAttached), since its guest may have written to it.
 		return errNeverProved
 	}
 

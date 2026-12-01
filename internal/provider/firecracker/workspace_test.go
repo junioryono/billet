@@ -843,6 +843,46 @@ func TestAWorkspaceIsReachedOnlyOnAPreviewPort(t *testing.T) {
 	}
 }
 
+// A PREVIEW REACHES ONLY A FORK RECORDED PROVED UNIQUE AND RELEASED (#938): until then
+// what listens in it is its golden's, resumed.
+func TestAPreviewReachesOnlyAForkProvedAndReleased(t *testing.T) {
+	t.Parallel()
+
+	for name, change := range map[string]func(*resources){
+		"never recorded released": func(res *resources) { res.Released = false },
+		"no proof":                func(res *resources) { res.Unique = nil },
+		"an empty proof":          func(res *resources) { res.Unique = &uniqueRecord{} },
+	} {
+		h, _, ns := workspaceHarness(t)
+		want := publishWorkspaceGolden(t, h)
+
+		if _, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want); err != nil {
+			t.Fatalf("Restore: %v", err)
+		}
+
+		j := h.p.jailFor(theInstance)
+
+		res, err := resourcesOf(j)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		change(&res)
+
+		if err := h.p.writeResources(j, res); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := h.p.DialWorkspace(t.Context(), theInstance, 8080); !errors.Is(err, provider.ErrWorkspaceNotRunning) {
+			t.Errorf("%s: DialWorkspace = %v, want it refused as not yet running", name, err)
+		}
+
+		if _, _, dialed, _ := ns.state(); len(dialed) != 0 {
+			t.Errorf("%s: dialed %v, want nothing", name, dialed)
+		}
+	}
+}
+
 // AN EARLIER PROCESS'S WORKSPACE IS SERVED AGAIN, through its VMM's namespace opened
 // between two proofs of the pid, and one already served is left alone.
 func TestKeepWorkspacesServesAnEarlierProcesssWorkspace(t *testing.T) {

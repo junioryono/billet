@@ -186,7 +186,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 58
+	Version = 59
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -774,6 +774,20 @@ const (
 	// compute's destroy goes only to a process at it (WorkspaceDispatch.MinWire): an
 	// older one would stop the VMM and leave the checkout mapped.
 	VersionWorkspaceNetwork = 58
+
+	// VersionRestoreBarrier is the version from which a node proves a restored fork
+	// unique before it releases it (ADR-017, #938): the guest's barrier answers its
+	// proof on the hold, the node records it beside the fork's resources, and only then
+	// writes "release". A node below it releases a fork still holding its golden's
+	// machine id, keys and random state.
+	//
+	// REFUSED, NEVER REPORTED: a workspace's launch, fork and resume, each a restore of
+	// a golden, go only to a process at this version (the pending command's minWire),
+	// and a workspace is placed only on a host registered at it
+	// (alloc.WorkspaceWireVersion, which a test holds equal). Nothing on the wire changes
+	// shape; what changes is what a node does with a restore. A golden build, which
+	// boots, is unchanged. MinVersion does not move.
+	VersionRestoreBarrier = 59
 )
 
 // Range is the span of wire versions a build speaks, inclusive at both ends.

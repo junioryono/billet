@@ -66,7 +66,7 @@ func TestAWorkspaceCommandNamesARegisteredNodeAndAWorkspaceKind(t *testing.T) {
 // resume naming none is refused before anything is queued, and one naming it is taken
 // only by a process at VersionWorkspaceNetwork; an older one is never handed it, and
 // the start says it was not delivered.
-func TestAWorkspacesNetworkGoesOnlyToANodeThatReadsIt(t *testing.T) {
+func TestAWorkspaceStartGoesOnlyToANodeThatReadsItsNetworkAndProvesItsFork(t *testing.T) {
 	t.Parallel()
 
 	p := New(slog.New(slog.DiscardHandler), deployment, time.Minute, WithRegistrar(&recordingRegistrar{}),
@@ -113,11 +113,13 @@ func TestAWorkspacesNetworkGoesOnlyToANodeThatReadsIt(t *testing.T) {
 		return answered
 	}
 
-	register(nodeapi.VersionWorkspaceNetwork-1, "older")
+	// AT THE NETWORK'S WIRE AND BELOW THE RESTORE BARRIER'S: it reads the list, and would
+	// release a fork it never proved unique (#938).
+	register(nodeapi.VersionRestoreBarrier-1, "older")
 	answered := send()
 
 	if cmd, took, err := p.Poll(t.Context(), "n1", "older"); err != nil || took {
-		t.Fatalf("a process below the network's wire was handed %s, %t, %v", cmd.Kind, took, err)
+		t.Fatalf("a process below the restore barrier's wire was handed %s, %t, %v", cmd.Kind, took, err)
 	}
 
 	if res := <-answered; res.OK || !strings.Contains(res.Error, "was not delivered") || res.Workspace == nil ||
@@ -125,13 +127,14 @@ func TestAWorkspacesNetworkGoesOnlyToANodeThatReadsIt(t *testing.T) {
 		t.Fatalf("the launch an older process was not handed answered %+v, want not delivered", res)
 	}
 
-	register(nodeapi.VersionWorkspaceNetwork, "current")
+	register(nodeapi.VersionRestoreBarrier, "current")
 	answered = send()
 
 	cmd, took, err := p.Poll(t.Context(), "n1", "current")
 	if err != nil || !took || cmd.Workspace == nil || cmd.Workspace.Network == nil ||
 		cmd.Workspace.Network.Allow[0] != "registry.npmjs.org" {
-		t.Fatalf("a process at the network's wire polled %+v, %t, %v, want the launch with its network", cmd, took, err)
+		t.Fatalf("a process at the restore barrier's wire polled %+v, %t, %v, want the launch with its network", cmd, took,
+			err)
 	}
 
 	if err := p.Result("n1", "current", nodeapi.CommandResult{ID: cmd.ID, OK: true}); err != nil {
@@ -211,8 +214,8 @@ func TestADispatchsFloorIsHeld(t *testing.T) {
 	}
 }
 
-// NOTHING IS DELIVERED TO A FORK NOT MADE UNIQUE (#938): a command naming a delivery is
-// refused before anything is queued, whatever its kind.
+// A DELIVERY OF A KIND NOTHING DEFINES is refused before anything is queued, whatever
+// the command: none is defined yet.
 func TestADeliveryIsRefusedBeforeAnythingIsQueued(t *testing.T) {
 	t.Parallel()
 
@@ -224,7 +227,7 @@ func TestADeliveryIsRefusedBeforeAnythingIsQueued(t *testing.T) {
 		res, _, err := p.WorkspaceCommand(t.Context(), "n1", kind, nodeapi.WorkspaceCommand{Compute: "c1",
 			Network:    &nodeapi.WorkspaceNetwork{Allow: []string{}, PreviewPorts: []uint16{}},
 			Deliveries: []nodeapi.WorkspaceDelivery{{Kind: "repository-token"}}}, WorkspaceDispatch{})
-		if err != nil || res.OK || !strings.Contains(res.Error, "#938") || res.Workspace == nil ||
+		if err != nil || res.OK || !strings.Contains(res.Error, "no delivery is defined") || res.Workspace == nil ||
 			!res.Workspace.NotAttempted {
 			t.Errorf("a %s naming a delivery = %+v, %v; want it answered not attempted, before anything is queued",
 				kind, res, err)

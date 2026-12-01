@@ -641,6 +641,12 @@ func (n *realWorkspaceNet) workspace(t *testing.T, tag, name string) *realWorksp
 
 	res.Workspace = &rec
 
+	// A FORK PROVED UNIQUE AND RELEASED, as a restore records one (#938): a preview is
+	// dialled only to such a fork.
+	res.Released = true
+	res.Unique = &uniqueRecord{MachineID: "m-" + name, HostKeys: "k-" + name, Hostname: "h-" + name,
+		Docker: "d-" + name}
+
 	if err := p.writeResources(j, res); err != nil {
 		t.Fatal(err)
 	}

@@ -852,9 +852,17 @@ var (
 // connection reaches the guest. The namespace's rules refuse every other port whatever
 // asks, so this check is the first refusal, not the only one.
 func (p *Provider) DialWorkspace(ctx context.Context, instance string, port uint16) (net.Conn, error) {
-	j, _, n, err := p.workspaceJail(instance)
+	j, res, n, err := p.workspaceJail(instance)
 	if err != nil {
 		return nil, err
+	}
+
+	// ONLY A FORK RECORDED PROVED UNIQUE AND RELEASED (#938): until then what listens in
+	// it is its golden's, resumed, and a preview would be answered by the golden's
+	// services in every fork of it.
+	if !res.Released || !res.Unique.proved() {
+		return nil, fmt.Errorf("firecracker: %w: %s is not yet recorded proved unique and released",
+			provider.ErrWorkspaceNotRunning, instance)
 	}
 
 	if !n.previews.Permits(port) {
