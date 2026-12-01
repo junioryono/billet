@@ -1,6 +1,6 @@
--- migration 89: edge_tokens
+-- migration 90: edge_tokens
 --
--- The twin of internal/state/migrations/0089_edge_tokens.sql; the reasoning is there.
+-- The twin of internal/state/migrations/0090_edge_tokens.sql; the reasoning is there.
 --
 -- Everything between the markers below is PUBLISHED BYTES; the prose is not.
 -- Reformat one tab and every ledger that applied this migration refuses to open.

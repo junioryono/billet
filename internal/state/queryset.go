@@ -251,6 +251,7 @@ type ReadOps interface {
 	ReadRolloutNodeProgress(ctx context.Context, arg ledgerdb.ReadRolloutNodeProgressParams) (ledgerdb.ReadRolloutNodeProgressRow, error)
 	TotalUsage(ctx context.Context) (ledgerdb.TotalUsageRow, error)
 	UsageByNode(ctx context.Context) ([]ledgerdb.UsageByNodeRow, error)
+	ListGuardedCharges(ctx context.Context) ([]ledgerdb.ListGuardedChargesRow, error)
 	UsageByNodeAndTier(ctx context.Context) ([]ledgerdb.UsageByNodeAndTierRow, error)
 	UsageByTier(ctx context.Context) ([]ledgerdb.UsageByTierRow, error)
 	UsageOnNode(ctx context.Context, node string) (ledgerdb.UsageOnNodeRow, error)
@@ -260,7 +261,7 @@ type ReadOps interface {
 		arg ledgerdb.ListEdgeSessionsEndedSinceParams) ([]ledgerdb.ListEdgeSessionsEndedSinceRow, error)
 	ListEdgeSessionsWithPrefix(ctx context.Context, arg ledgerdb.ListEdgeSessionsWithPrefixParams) ([]string, error)
 	ListStandingEdgeSessionIDs(ctx context.Context, arg ledgerdb.ListStandingEdgeSessionIDsParams) ([]string, error)
-	// The edge's tokens (migration 89).
+	// The edge's tokens (migration 90).
 	ReadEdgeToken(ctx context.Context, tokenID string) (ledgerdb.ReadEdgeTokenRow, error)
 	ReadEdgeTokenByAccess(ctx context.Context, accessHash string) (ledgerdb.ReadEdgeTokenByAccessRow, error)
 	ReadEdgeTokenByRefresh(ctx context.Context, refreshHash string) (ledgerdb.ReadEdgeTokenByRefreshRow, error)

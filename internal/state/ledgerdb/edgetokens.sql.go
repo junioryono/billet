@@ -69,7 +69,7 @@ type CreateEdgeTokenParams struct {
 	ExpiresAt       string
 }
 
-// The tokens the edge's authorisation server mints (migration 89, #517). Nothing
+// The tokens the edge's authorisation server mints (migration 90, #517). Nothing
 // here is a credential: the access and refresh tokens are kept as their SHA-256.
 // One grant, written when a client first exchanges what a signed-in person
 // approved, never before: nothing anonymous writes a row.

@@ -512,6 +512,16 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 				return report, errors.Join(cacheFailure, fmt.Errorf("node memory: %w", err))
 			}
 			printNodeMemory(env, cfg, contribution)
+
+			// AND WHAT ITS MEMORY GUARD READS NOW (#754), refused here as the node's
+			// start refuses a host that cannot read it.
+			guard, err := app.NodeMemoryGuardLine(cfg)
+			if err != nil {
+				return report, errors.Join(cacheFailure, fmt.Errorf("node memory guard: %w", err))
+			}
+			if guard != "" {
+				fmt.Fprintln(env.Stdout, guard)
+			}
 		}
 
 		// Config validation proves the ec2 block is COHERENT. It cannot prove this

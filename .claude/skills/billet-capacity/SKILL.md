@@ -16,6 +16,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 ### Buying capacity: [references/admission.md](references/admission.md)
 
 - **Capacity is bought when a runner starts, and it is a vector.**
+- **A guarded host is also held to the memory it reports, where the fleet is measured (#754).**
 - **Nothing is reserved for an idle tier, and there is no rotation (#140).**
 - **A target's share is a narrower deployment ceiling (#192).**
 - **A target's weight ranks who buys next while targets contend, and decides nothing else (#530).**

@@ -1,4 +1,4 @@
--- The tokens the edge's authorisation server mints (migration 89, #517). Nothing
+-- The tokens the edge's authorisation server mints (migration 90, #517). Nothing
 -- here is a credential: the access and refresh tokens are kept as their SHA-256.
 
 -- name: CreateEdgeToken :exec

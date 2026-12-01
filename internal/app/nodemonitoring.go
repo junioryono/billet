@@ -82,6 +82,18 @@ func requireJobAccounting(p provider.Provider) error {
 	return fc.RequireJobAccounting()
 }
 
+// requirePageReporting refuses a Firecracker node asked for free page reporting
+// whose VMM would refuse the balloon's field (#753), so no launch is accepted that
+// would fail at its configuration. Every other node refuses nothing.
+func requirePageReporting(ctx context.Context, p provider.Provider) error {
+	fc, ok := p.(*firecracker.Provider)
+	if !ok {
+		return nil
+	}
+
+	return fc.RequirePageReporting(ctx)
+}
+
 // usageCheckpointDir is where, under the node's state directory, a handover
 // keeps what the sampler knew of each job it leaves running, for the next
 // node process to continue measuring it from (#384).
