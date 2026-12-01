@@ -788,38 +788,39 @@ func TestAnUnaskedKeyInKMSIsNotSaidToAnswer(t *testing.T) {
 }
 
 // KEY STATUS FAILS ON WHAT VALUES WAIT ON AND SAYS WHICH: a key proved unusable, a key
-// that could not be asked, and a previous key that wraps nothing, which fails nothing.
+// that could not be checked, a retired key a data key was put back under, and a data
+// key under a key the ledger does not register; a previous key that wraps nothing
+// fails nothing.
 func TestKeyStatusTellsAProvedRefusalFromAnUnaskedKey(t *testing.T) {
-	cfgPath, _ := keyHostConfig(t, "")
+	t.Parallel()
 
-	cfg, err := config.Load(cfgPath)
-	if err != nil {
-		t.Fatalf("load: %v", err)
-	}
-
-	a, _, closeDB, err := app.OpenOperatorWith(t.Context(), cfg)
-	if err != nil {
-		t.Fatalf("open: %v", err)
-	}
-	defer closeDB()
-
-	key := func(id string, state alloc.SealingKeyState, held error) app.SealingKeyFile {
-		return app.SealingKeyFile{Key: alloc.SealingKey{ID: id, State: state, Provider: alloc.SealingAWSKMS},
-			Remote: true, Probed: true, Held: held}
+	key := func(state alloc.SealingKeyState, wraps int, held error) app.SealingKeyFile {
+		return app.SealingKeyFile{Key: alloc.SealingKey{ID: "a", State: state, Provider: alloc.SealingAWSKMS,
+			Wraps: wraps}, Remote: true, Probed: true, Held: held}
 	}
 
 	unusable := fmt.Errorf("%w: disabled", sealing.ErrKeyUnusable)
 	denied := errors.New("AccessDeniedException")
+	unreadable := errors.New("read sealing-keys/a.key: input/output error")
 
 	for name, c := range map[string]struct {
-		keys []app.SealingKeyFile
-		want string
+		keys     []app.SealingKeyFile
+		dangling []string
+		want     string
 	}{
-		"a current key KMS refuses":       {[]app.SealingKeyFile{key("a", alloc.SealingKeyCurrent, unusable)}, "cannot be opened"},
-		"a current key KMS was not asked": {[]app.SealingKeyFile{key("a", alloc.SealingKeyCurrent, denied)}, "is not known"},
-		"a previous key wrapping nothing": {[]app.SealingKeyFile{key("a", alloc.SealingKeyPrevious, unusable)}, ""},
+		"a current key KMS refuses": {[]app.SealingKeyFile{key(alloc.SealingKeyCurrent, 0, unusable)}, nil,
+			"cannot be opened"},
+		"a current key KMS was not asked": {[]app.SealingKeyFile{key(alloc.SealingKeyCurrent, 0, denied)}, nil,
+			"is not known"},
+		"a current key file that could not be read": {[]app.SealingKeyFile{key(alloc.SealingKeyCurrent, 0,
+			unreadable)}, nil, "is not known"},
+		"a retired key a data key was put back under": {[]app.SealingKeyFile{key(alloc.SealingKeyRetired, 1,
+			unusable)}, nil, "cannot be opened"},
+		"a data key under a key the ledger does not register": {nil, []string{"b"}, "does not register"},
+		"a previous key wrapping nothing": {[]app.SealingKeyFile{key(alloc.SealingKeyPrevious, 0, unusable)}, nil,
+			""},
 	} {
-		err := keyVerdict(t.Context(), a, app.SealingKeysReport{Keys: c.keys}, nil)
+		err := keyVerdict(app.SealingKeysReport{Keys: c.keys}, c.dangling)
 
 		switch {
 		case c.want == "" && err != nil:

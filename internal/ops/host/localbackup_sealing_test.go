@@ -585,7 +585,8 @@ func TestTheKeysArePlacedAgainBeforeTheyAreWritten(t *testing.T) {
 
 	reportSealingKeys(t.Context(), cli.Env{Stdout: &said, Stderr: &said}, &stored, a)
 
-	if !strings.Contains(said.String(), "none opens here") || strings.Contains(said.String(), "holds every one") {
+	if !strings.Contains(said.String(), "is a key file, which the store identity backend refuses: nothing sealed "+
+		"under it opens here") || strings.Contains(said.String(), "holds every one") {
 		t.Errorf("check under the store identity backend said:\n%s", said.String())
 	}
 
@@ -1705,5 +1706,10 @@ func TestABackupOfAKeyHeldElsewhereIsRefused(t *testing.T) {
 		"--sealing-keys-to", filepath.Join(t.TempDir(), "keys"), "--no-upload"}); !errors.Is(err,
 		app.ErrUnknownProvider) {
 		t.Errorf("a backup of a ledger naming a key held elsewhere: %v, want ErrUnknownProvider", err)
+	}
+
+	// REFUSED BEFORE THE LEDGER'S ARCHIVE IS WRITTEN, not after.
+	if _, err := os.Lstat(dest); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the refused backup wrote %s: %v", dest, err)
 	}
 }

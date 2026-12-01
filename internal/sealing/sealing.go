@@ -779,8 +779,14 @@ func NewRing(identityDir, deployment string, expect Fingerprints) Ring {
 // a remote key is not a file, and is the service's to answer.
 func (r Ring) WithService(service KeyService, locate Locator) Ring {
 	// A TYPED NIL IS NO SERVICE: it satisfies the interface and panics on use.
-	if v := reflect.ValueOf(service); service != nil && v.Kind() == reflect.Pointer && v.IsNil() {
-		service = nil
+	if v := reflect.ValueOf(service); service != nil {
+		switch v.Kind() {
+		case reflect.Pointer, reflect.Func, reflect.Map, reflect.Slice, reflect.Chan, reflect.Interface:
+			if v.IsNil() {
+				service = nil
+			}
+		default:
+		}
 	}
 
 	r.mu.Lock()
@@ -800,33 +806,38 @@ func (r Ring) ExpectRemote(id, ref string) {
 }
 
 // where is where a key is held: a file unless the ring was given a locator that says
-// otherwise.
-func (r Ring) where(id string) (location, error) {
+// otherwise, and the service the location was checked against, which is the one its
+// caller asks: never the ring's service read again after the check.
+func (r Ring) where(id string) (location, KeyService, error) {
 	r.mu.Lock()
 	at, ok := r.located[id]
 	locate, service := r.locate, r.service
 	r.mu.Unlock()
 
 	if ok || locate == nil {
-		return at, servable(id, at, service)
+		if err := servable(id, at, service); err != nil {
+			return location{}, nil, err
+		}
+
+		return at, service, nil
 	}
 
 	ref, remote, err := locate(id)
 	if err != nil {
-		return location{}, fmt.Errorf("sealing: where key %s is held: %w", id, err)
+		return location{}, nil, fmt.Errorf("sealing: where key %s is held: %w", id, err)
 	}
 
 	at = location{ref: ref, remote: remote}
 
 	if err := servable(id, at, service); err != nil {
-		return location{}, err
+		return location{}, nil, err
 	}
 
 	r.mu.Lock()
 	r.located[id] = at
 	r.mu.Unlock()
 
-	return at, nil
+	return at, service, nil
 }
 
 // servable refuses a remote location this ring cannot ask: one with no reference, or
@@ -939,13 +950,13 @@ func (r Ring) WrapNewDataKey(ctx context.Context, place DataKeyPlace) (string, e
 		return "", err
 	}
 
-	at, err := r.where(place.KeyID)
+	at, service, err := r.where(place.KeyID)
 	if err != nil {
 		return "", err
 	}
 
 	if at.remote {
-		_, wrapped, err := r.service.NewDataKey(ctx, at.ref, dataKeyBinding(r.deployment, place))
+		_, wrapped, err := service.NewDataKey(ctx, at.ref, dataKeyBinding(r.deployment, place))
 
 		return wrapped, err
 	}
@@ -981,13 +992,13 @@ func (r Ring) RewrapDataKey(ctx context.Context, place DataKeyPlace, wrapped, to
 // wrap wraps dek under the key place names: through its service, or under its file
 // read again.
 func (r Ring) wrap(ctx context.Context, place DataKeyPlace, dek Key) (string, error) {
-	at, err := r.where(place.KeyID)
+	at, service, err := r.where(place.KeyID)
 	if err != nil {
 		return "", err
 	}
 
 	if at.remote {
-		return r.service.Wrap(ctx, at.ref, dek, dataKeyBinding(r.deployment, place))
+		return service.Wrap(ctx, at.ref, dek, dataKeyBinding(r.deployment, place))
 	}
 
 	kek, err := r.read(place.KeyID)
@@ -1010,7 +1021,7 @@ func (r Ring) SealValue(ctx context.Context, dataKey DataKeyPlace, wrapped strin
 		return "", errors.New("sealing: a value is sealed only under its own owner's data key")
 	}
 
-	at, err := r.where(dataKey.KeyID)
+	at, service, err := r.where(dataKey.KeyID)
 	if err != nil {
 		return "", err
 	}
@@ -1018,7 +1029,7 @@ func (r Ring) SealValue(ctx context.Context, dataKey DataKeyPlace, wrapped strin
 	var dek Key
 
 	if at.remote {
-		dek, err = r.service.Unwrap(ctx, at.ref, wrapped, dataKeyBinding(r.deployment, dataKey))
+		dek, err = service.Unwrap(ctx, at.ref, wrapped, dataKeyBinding(r.deployment, dataKey))
 	} else {
 		var kek Key
 		if kek, err = r.read(dataKey.KeyID); err == nil {
@@ -1059,13 +1070,13 @@ func sameOwner(place ValuePlace, dataKey DataKeyPlace) bool {
 }
 
 func (r Ring) dataKey(ctx context.Context, place DataKeyPlace, wrapped string) (Key, error) {
-	at, err := r.where(place.KeyID)
+	at, service, err := r.where(place.KeyID)
 	if err != nil {
 		return Key{}, err
 	}
 
 	if at.remote {
-		return r.service.Unwrap(ctx, at.ref, wrapped, dataKeyBinding(r.deployment, place))
+		return service.Unwrap(ctx, at.ref, wrapped, dataKeyBinding(r.deployment, place))
 	}
 
 	kek, err := r.Key(place.KeyID)

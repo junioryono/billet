@@ -18,6 +18,8 @@ type SealingKeyRecord struct {
 	Ref         string
 	Fingerprint string
 	State       string
+	// Wraps is how many data keys the ledger holds wrapped under the key.
+	Wraps int
 }
 
 // PeekSealingKeys reads the registry of a SQLite ledger FILE without opening it as
@@ -78,10 +80,20 @@ func listSealingKeys(ctx context.Context, q Querier) ([]SealingKeyRecord, error)
 		return nil, fmt.Errorf("state: read the ledger's secret keys: %w", err)
 	}
 
+	dataKeys, err := ReadQueries(q).ListSealingDataKeys(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("state: read the ledger's data keys: %w", err)
+	}
+
+	wraps := map[string]int{}
+	for i := range dataKeys {
+		wraps[dataKeys[i].KeyID]++
+	}
+
 	out := make([]SealingKeyRecord, 0, len(rows))
 	for i := range rows {
 		out = append(out, SealingKeyRecord{ID: rows[i].ID, Provider: rows[i].Provider, Ref: rows[i].Ref,
-			Fingerprint: rows[i].Fingerprint, State: rows[i].State})
+			Fingerprint: rows[i].Fingerprint, State: rows[i].State, Wraps: wraps[rows[i].ID]})
 	}
 
 	return out, nil

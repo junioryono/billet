@@ -388,12 +388,12 @@ func (c *Client) attempt(
 
 	src := c.CredentialSource()
 	if src == nil {
-		return nil, errors.New(c.name + ": no credential source")
+		return nil, fmt.Errorf("%s: no credential source: %w", c.name, ErrCredentials)
 	}
 
 	creds, err := src.Credentials(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("%s: resolve aws credentials: %w", c.name, err)
+		return nil, fmt.Errorf("%s: resolve aws credentials: %w: %w", c.name, ErrCredentials, err)
 	}
 
 	now := time.Now
@@ -402,7 +402,7 @@ func (c *Client) attempt(
 	}
 
 	if creds.AccessKeyID == "" || creds.SecretAccessKey == "" {
-		return nil, awssig.ErrNoCredentials
+		return nil, fmt.Errorf("%w: %w", ErrCredentials, awssig.ErrNoCredentials)
 	}
 
 	if err := awssig.Sign(req, body, creds, c.region, service, now()); err != nil {
@@ -431,7 +431,7 @@ func (c *Client) attempt(
 
 	payload, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse))
 	if err != nil {
-		return nil, fmt.Errorf("%s: read the api response: %w", c.name, err)
+		return nil, fmt.Errorf("%s: read the api response: %w: %w", c.name, ErrUnreadAnswer, err)
 	}
 
 	if resp.StatusCode != http.StatusOK {
@@ -474,6 +474,14 @@ func ParseAPIError(service string, payload []byte, status int) error {
 		Status:  status,
 	}
 }
+
+// ErrCredentials is a call that sent nothing, because no credentials were resolved for
+// it: the failure is the credential source's, never the service's.
+var ErrCredentials = errors.New("no aws credentials were resolved, so nothing was sent")
+
+// ErrUnreadAnswer is an answer whose body could not be read. Its cause is the HTTP
+// client's, which can quote what the answer sent (a malformed trailer's line).
+var ErrUnreadAnswer = errors.New("the answer could not be read")
 
 // ErrUndecodable is an answer that did not decode into what its action answers. Its
 // cause is the decoder's, which can quote a character of the answer.

@@ -17,7 +17,7 @@ func recordSealingKeys(t *testing.T, db *DB) []SealingKeyRecord {
 
 	want := []SealingKeyRecord{
 		{ID: "11111111111111111111111111111111", Provider: "local", Ref: "11111111111111111111111111111111",
-			Fingerprint: "aa", State: "previous"},
+			Fingerprint: "aa", State: "previous", Wraps: 2},
 		{ID: "22222222222222222222222222222222", Provider: "aws-kms", Ref: "arn:aws:kms:eu-west-1:000000000000:key/x",
 			State: "current"},
 	}
@@ -28,6 +28,15 @@ func recordSealingKeys(t *testing.T, db *DB) []SealingKeyRecord {
 				ID: k.ID, Provider: k.Provider, Ref: k.Ref, Fingerprint: k.Fingerprint, State: k.State,
 				CreatedBy: "test", CreatedAt: "2026-11-30",
 			}); err != nil {
+				return err
+			}
+		}
+
+		// TWO DATA KEYS UNDER THE PREVIOUS KEY, which a peek counts.
+		for _, id := range []string{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"} {
+			if _, err := tx.ExecContext(t.Context(), `INSERT INTO sealing_data_keys (id, domain, owner, key_id,
+				wrapped, created_at) VALUES ($1, 'workspace-secrets', $2, $3, 'x', '2026-11-30')`, id,
+				"repository:"+id[:1], want[0].ID); err != nil {
 				return err
 			}
 		}

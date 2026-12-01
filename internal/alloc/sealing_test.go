@@ -850,3 +850,52 @@ func TestAKeyOfAnUnknownProviderIsNeverRetired(t *testing.T) {
 			len(after), err)
 	}
 }
+
+// THE REGISTRY CARRIES EACH KEY'S USE, and the ids data keys name that it does not
+// register, read together.
+func TestTheRegistryCarriesWhatWaitsOnEachKey(t *testing.T) {
+	a, _ := newWorkspaceAllocator(t)
+	ring, identity, old := keyed(t, a)
+
+	sealFor(t, a, ring, secretsDomain, "repository:1", "a")
+	sealFor(t, a, ring, secretsDomain, "repository:2", "b")
+	rotate(t, a, ring, identity, "test")
+
+	if err := a.db.Tx(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `INSERT INTO sealing_data_keys (id, domain, owner, key_id, wrapped,
+			created_at) VALUES ('dddddddddddddddddddddddddddddddd', 'workspace-secrets', 'repository:3', $1, 'x',
+			'2026-12-01T00:00:00Z')`, old)
+
+		return err
+	}); err != nil {
+		t.Fatalf("stage: %v", err)
+	}
+
+	if err := a.db.Tx(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `INSERT INTO sealing_data_keys (id, domain, owner, key_id, wrapped,
+			created_at) VALUES ('eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', 'workspace-secrets', 'repository:4',
+			'ffffffffffffffffffffffffffffffff', 'x', '2026-12-01T00:00:00Z')`)
+
+		return err
+	}); err != nil {
+		t.Fatalf("stage: %v", err)
+	}
+
+	keys, dangling, err := a.SealingKeysInUse(t.Context())
+	if err != nil {
+		t.Fatalf("SealingKeysInUse: %v", err)
+	}
+
+	wraps := map[SealingKeyState]int{}
+	for i := range keys {
+		wraps[keys[i].State] = keys[i].Wraps
+	}
+
+	if wraps[SealingKeyCurrent] != 2 || wraps[SealingKeyPrevious] != 1 {
+		t.Errorf("the keys' use: %v, want the current key wrapping 2 and the previous 1", wraps)
+	}
+
+	if !slices.Equal(dangling, []string{"ffffffffffffffffffffffffffffffff"}) {
+		t.Errorf("the ids data keys name and the registry does not: %v", dangling)
+	}
+}

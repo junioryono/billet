@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/junioryono/billet/internal/awsjson"
 	"github.com/junioryono/billet/internal/awssig"
@@ -404,5 +405,65 @@ func TestAKeyARNThatCouldRedirectARequestIsRefused(t *testing.T) {
 		if _, err := RegionOf(bad); err == nil {
 			t.Errorf("RegionOf(%q) answered", bad)
 		}
+	}
+}
+
+// AN ANSWER WHOSE BODY CANNOT BE READ IS NEVER QUOTED: a malformed trailer's line is
+// what the HTTP client's own error would carry.
+func TestAnAnswerThatCannotBeReadIsNeverQuoted(t *testing.T) {
+	t.Parallel()
+
+	const marker = "trailer-marker"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		conn, buf, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			t.Errorf("hijack: %v", err)
+
+			return
+		}
+
+		defer func() { _ = conn.Close() }()
+
+		if _, err := buf.WriteString("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n" +
+			"2\r\n{}\r\n0\r\n" + marker + "\r\n\r\n"); err != nil {
+			t.Errorf("write: %v", err)
+		}
+
+		if err := buf.Flush(); err != nil {
+			t.Errorf("flush: %v", err)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	c := New("us-west-2", storedCreds{secret: theSecret, token: theToken})
+	c.endpoint = srv.URL + "/"
+	c.api.Sleep = func(context.Context, time.Duration) error { return nil }
+
+	_, err := c.Decrypt(t.Context(), theKey, []byte("x"), binding)
+	if !errors.Is(err, awsjson.ErrUnreadAnswer) || strings.Contains(err.Error(), marker) {
+		t.Errorf("an answer whose body cannot be read: %v, want ErrUnreadAnswer and nothing of it", err)
+	}
+}
+
+// failingCreds is a credential source that fails with what reads as a KMS refusal.
+type failingCreds struct{ err error }
+
+func (f failingCreds) Credentials(context.Context) (awssig.Credentials, error) {
+	return awssig.Credentials{}, f.err
+}
+
+// NOTHING A CREDENTIAL SOURCE SAYS IS A KMS ANSWER: a failure to resolve credentials
+// sent nothing, so it is never read as KMS refusing the key.
+func TestACredentialFailureIsNeverAKMSRefusal(t *testing.T) {
+	t.Parallel()
+
+	_, c := newFake(t)
+	c.api.SetCredentials(failingCreds{err: &awsjson.APIError{Service: "sts", Code: "KMSInvalidStateException",
+		Status: http.StatusBadRequest}})
+
+	_, err := c.Decrypt(t.Context(), theKey, []byte("x"), binding)
+	if !errors.Is(err, awsjson.ErrCredentials) || errors.Is(err, ErrKeyUnusable) || errors.Is(err, ErrWrongCiphertext) {
+		t.Errorf("a credential source that failed: %v, want ErrCredentials and never a KMS refusal", err)
 	}
 }

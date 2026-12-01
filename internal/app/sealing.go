@@ -180,7 +180,7 @@ func keysOf(records []state.SealingKeyRecord) []alloc.SealingKey {
 	keys := make([]alloc.SealingKey, 0, len(records))
 	for _, r := range records {
 		keys = append(keys, alloc.SealingKey{ID: r.ID, Provider: alloc.SealingProvider(r.Provider), Ref: r.Ref,
-			Fingerprint: r.Fingerprint, State: alloc.SealingKeyState(r.State)})
+			Fingerprint: r.Fingerprint, State: alloc.SealingKeyState(r.State), Wraps: r.Wraps})
 	}
 
 	return keys
@@ -283,14 +283,23 @@ func keyHeld(ctx context.Context, identityDir, deployment string, k alloc.Sealin
 // that is proved (no file, another key's file, a key KMS refuses), and only could not
 // tell when it is not (KMS denied, throttled or did not answer the probe).
 func notHeld(k alloc.SealingKey, err error) error {
-	if errors.Is(err, sealing.ErrKeyAbsent) || errors.Is(err, sealing.ErrKeyMismatch) ||
-		errors.Is(err, sealing.ErrNotThisDeployment) || errors.Is(err, sealing.ErrKeyUnusable) ||
-		errors.Is(err, sealing.ErrWrongKey) || errors.Is(err, ErrSealingKeysNotHere) ||
-		errors.Is(err, ErrUnknownProvider) {
+	if ProvedUnusable(err) {
 		return fmt.Errorf("%w: key %s: %w", ErrSealingKeyNotHeld, k.ID, err)
 	}
 
 	return fmt.Errorf("could not tell whether key %s is usable here: %w", k.ID, err)
+}
+
+// ProvedUnusable reports whether what a key's check answered proves this host cannot
+// use it (no file, another key's file or another deployment's, a key KMS refuses or
+// that opens another data key, a key file where none are kept, a provider billet does
+// not know), rather than only failing to tell (a read that failed, KMS denied,
+// throttled or unanswered). The one classification every report and verdict shares.
+func ProvedUnusable(err error) bool {
+	return errors.Is(err, sealing.ErrKeyAbsent) || errors.Is(err, sealing.ErrKeyMismatch) ||
+		errors.Is(err, sealing.ErrNotThisDeployment) || errors.Is(err, sealing.ErrKeyUnusable) ||
+		errors.Is(err, sealing.ErrWrongKey) || errors.Is(err, ErrSealingKeysNotHere) ||
+		errors.Is(err, ErrUnknownProvider)
 }
 
 // ErrUnknownProvider is a key the ledger says is held somewhere billet does not hold
@@ -518,6 +527,16 @@ func MintKMSSealingKey(ctx context.Context, a *alloc.Allocator, identityDir, dep
 	}
 
 	if err := a.RegisterKMSSealingKey(ctx, id, keyARN, by); err != nil {
+		// A RACE LOST TO ANOTHER FIRST KEY answers the winner, once it is proved usable
+		// here as any current key is.
+		if winner, cerr := currentKey(ctx, a); errors.Is(err, alloc.ErrSealingKeyRefused) && cerr == nil {
+			if herr := keyHeld(ctx, identityDir, deployment, winner, files); herr != nil {
+				return winner.ID, false, fmt.Errorf("made by another run: %w", notHeld(winner, herr))
+			}
+
+			return winner.ID, false, nil
+		}
+
 		return "", false, err
 	}
 
@@ -686,14 +705,14 @@ func (r SealingKeysReport) Missing() []SealingKeyFile {
 	return out
 }
 
-// Inconclusive is the keys in KMS whose probe could not tell whether this host can
-// use them: denied, throttled or unanswered, never a refusal.
+// Inconclusive is the keys whose check could not tell whether this host can use
+// them: a key file that could not be read, a key in KMS denied, throttled or
+// unanswered. Never a refusal (ProvedUnusable).
 func (r SealingKeysReport) Inconclusive() []SealingKeyFile {
 	var out []SealingKeyFile
 
 	for i := range r.Keys {
-		if k := r.Keys[i]; k.Remote && k.Probed && k.Held != nil && !errors.Is(k.Held, sealing.ErrKeyUnusable) &&
-			!errors.Is(k.Held, sealing.ErrWrongKey) {
+		if k := r.Keys[i]; k.Held != nil && !ProvedUnusable(k.Held) {
 			out = append(out, k)
 		}
 	}
@@ -701,14 +720,14 @@ func (r SealingKeysReport) Inconclusive() []SealingKeyFile {
 	return out
 }
 
-// Blocking is the missing keys that still wrap data keys or are current: the ones
-// values wait on.
+// Blocking is the missing keys that are current or still wrap a data key, whatever
+// their state says: the ones values wait on.
 func (r SealingKeysReport) Blocking() []SealingKeyFile {
 	var out []SealingKeyFile
 
 	missing := r.Missing()
 	for i := range missing {
-		if missing[i].Key.State != alloc.SealingKeyRetired {
+		if missing[i].Key.State == alloc.SealingKeyCurrent || missing[i].Key.Wraps > 0 {
 			out = append(out, missing[i])
 		}
 	}
@@ -871,8 +890,10 @@ func ArchiveSealingKeys(keys []alloc.SealingKey, identityDir, deployment, parent
 	want := make([]sealing.Want, 0, len(keys))
 	for i := range keys {
 		k := &keys[i]
+		// A RETIRED KEY IS REQUIRED WHILE THE ARCHIVED LEDGER STILL WRAPS A DATA KEY UNDER
+		// IT: a ledger writer can have put one back.
 		want = append(want, sealing.Want{ID: k.ID, Fingerprint: k.Fingerprint,
-			Required: k.State != alloc.SealingKeyRetired})
+			Required: k.State != alloc.SealingKeyRetired || k.Wraps > 0})
 	}
 
 	return sealing.WriteArchive(durablefile.Installer{}, sealing.Dir(identityDir), deployment, want, parent, now)

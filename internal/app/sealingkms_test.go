@@ -789,3 +789,91 @@ type plainCreds struct{ secret, token string }
 func (p plainCreds) Credentials(context.Context) (awssig.Credentials, error) {
 	return awssig.Credentials{AccessKeyID: "AKIDEXAMPLE", SecretAccessKey: p.secret, SessionToken: p.token}, nil
 }
+
+// A RETIRED KEY A DATA KEY STILL NAMES IS WAITED ON: a backup requires its file and a
+// report counts it blocking, while a previous key that wraps nothing blocks nothing.
+func TestARetiredKeyADataKeyStillNamesIsWaitedOn(t *testing.T) {
+	t.Parallel()
+
+	const id = "cccccccccccccccccccccccccccccccc"
+
+	k, err := sealing.NewKey()
+	if err != nil {
+		t.Fatalf("NewKey: %v", err)
+	}
+
+	retired := alloc.SealingKey{ID: id, Provider: alloc.SealingLocal,
+		Fingerprint: sealing.Fingerprint(kmsDeployment, id, k), State: alloc.SealingKeyRetired, Wraps: 1}
+
+	if _, _, missing, err := ArchiveSealingKeys([]alloc.SealingKey{retired}, t.TempDir(), kmsDeployment, t.TempDir(),
+		time.Now()); !errors.Is(err, sealing.ErrKeyAbsent) {
+		t.Errorf("a key archive without a retired key a data key still names: missing %v, %v; want ErrKeyAbsent",
+			missing, err)
+	}
+
+	unused := retired
+	unused.Wraps = 0
+
+	// NOTED, NEVER REQUIRED: what refuses is only that nothing else is left to archive.
+	if _, _, missing, err := ArchiveSealingKeys([]alloc.SealingKey{unused}, t.TempDir(), kmsDeployment,
+		t.TempDir(), time.Now()); errors.Is(err, sealing.ErrKeyAbsent) || !slices.Equal(missing, []string{id}) {
+		t.Errorf("a retired key that wraps nothing and has no file: missing %v, %v; want it noted, never required",
+			missing, err)
+	}
+
+	report := SealingKeysReport{Keys: []SealingKeyFile{
+		{Key: retired, Held: sealing.ErrKeyAbsent},
+		{Key: alloc.SealingKey{ID: "d", State: alloc.SealingKeyPrevious}, Held: sealing.ErrKeyAbsent},
+	}}
+
+	if blocking := report.Blocking(); len(blocking) != 1 || blocking[0].Key.ID != retired.ID {
+		t.Errorf("blocking %+v, want only the retired key a data key names", blocking)
+	}
+}
+
+// racingKMS names another first key in KMS while this run's probe is answered: the
+// race a first key's registration can lose.
+type racingKMS struct {
+	*fakeKMS
+
+	once func()
+}
+
+func (r racingKMS) NewDataKey(ctx context.Context, ref string, binding map[string]string) (sealing.Key, string,
+	error,
+) {
+	if r.once != nil {
+		r.once()
+	}
+
+	return r.fakeKMS.NewDataKey(ctx, ref, binding)
+}
+
+// A FIRST KEY IN KMS THAT LOSES ITS RACE ANSWERS THE WINNER, proved usable here, as
+// a first key file's does.
+func TestAFirstKMSKeyThatLosesItsRaceAnswersTheWinner(t *testing.T) {
+	kms := withFakeKMS(t)
+	a, cfg := sealingLedger(t)
+
+	winner, err := sealing.NewID()
+	if err != nil {
+		t.Fatalf("NewID: %v", err)
+	}
+
+	var once sync.Once
+
+	serviceKMS(t, racingKMS{fakeKMS: kms, once: func() {
+		once.Do(func() {
+			if err := a.RegisterKMSSealingKey(t.Context(), winner, kmsKeyARN, "another run"); err != nil {
+				t.Errorf("stage the winner: %v", err)
+			}
+		})
+	}})
+
+	id, minted, err := MintKMSSealingKey(t.Context(), a, cfg.Server.IdentityDir, kmsDeployment, kmsKeyARN, "test",
+		nil)
+	if err != nil || minted || id != winner {
+		t.Errorf("a first key in KMS that lost its race: %s, minted %v, %v; want the winner %s", id, minted, err,
+			winner)
+	}
+}

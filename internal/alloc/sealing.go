@@ -137,6 +137,10 @@ type SealingKey struct {
 	CreatedBy   string
 	CreatedAt   string
 	RetiredAt   string
+	// Wraps is how many data keys the ledger holds wrapped under the key, read in the
+	// same view as the key: what decides whether values wait on it, whatever its state
+	// says, since a ledger writer can put a data key back under a retired key.
+	Wraps int
 }
 
 // DataKey is an owner's data key within its domain, still wrapped.
@@ -176,12 +180,37 @@ type SealingEvent struct {
 
 // SealingKeys is every key the ledger has named, oldest first.
 func (a *Allocator) SealingKeys(ctx context.Context) ([]SealingKey, error) {
-	var out []SealingKey
+	keys, _, err := a.SealingKeysInUse(ctx)
+
+	return keys, err
+}
+
+// SealingKeysInUse is the registry with each key's Wraps, and the ids that data keys
+// name and the registry does not, all read in one view: what a report judges which
+// keys values wait on from, so a rotation between two reads never shows it a key
+// counted under one and missing from the other.
+func (a *Allocator) SealingKeysInUse(ctx context.Context) ([]SealingKey, []string, error) {
+	var (
+		out      []SealingKey
+		dangling []string
+	)
 
 	err := a.db.View(ctx, func(tx querier) error {
-		rows, err := state.ReadQueries(tx).ListSealingKeys(ctx)
+		q := state.ReadQueries(tx)
+
+		rows, err := q.ListSealingKeys(ctx)
 		if err != nil {
 			return fmt.Errorf("alloc: list the sealing keys: %w", err)
+		}
+
+		dataKeys, err := q.ListSealingDataKeys(ctx)
+		if err != nil {
+			return fmt.Errorf("alloc: list the data keys: %w", err)
+		}
+
+		wraps := map[string]int{}
+		for i := range dataKeys {
+			wraps[dataKeys[i].KeyID]++
 		}
 
 		for i := range rows {
@@ -189,13 +218,21 @@ func (a *Allocator) SealingKeys(ctx context.Context) ([]SealingKey, error) {
 
 			out = append(out, SealingKey{ID: r.ID, Provider: SealingProvider(r.Provider), Ref: r.Ref,
 				Fingerprint: r.Fingerprint, State: SealingKeyState(r.State), CreatedBy: r.CreatedBy,
-				CreatedAt: r.CreatedAt, RetiredAt: r.RetiredAt})
+				CreatedAt: r.CreatedAt, RetiredAt: r.RetiredAt, Wraps: wraps[r.ID]})
+
+			delete(wraps, r.ID)
 		}
+
+		for id := range wraps {
+			dangling = append(dangling, id)
+		}
+
+		slices.Sort(dangling)
 
 		return nil
 	})
 
-	return out, err
+	return out, dangling, err
 }
 
 // CurrentSealingKey is the id of the key new data keys are wrapped under, or

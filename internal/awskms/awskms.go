@@ -137,7 +137,9 @@ func withoutAnswer(err error) error {
 		return fmt.Errorf("awskms: the endpoint answered with a redirect, which is refused: %w",
 			awsjson.ErrRedirected)
 	case errors.Is(err, awsjson.ErrUndecodable):
-		return fmt.Errorf("awskms: the answer could not be read: %w", awsjson.ErrUndecodable)
+		return fmt.Errorf("awskms: the answer could not be decoded: %w", awsjson.ErrUndecodable)
+	case errors.Is(err, awsjson.ErrUnreadAnswer):
+		return fmt.Errorf("awskms: the answer could not be read: %w", awsjson.ErrUnreadAnswer)
 	case inTransport(err):
 		return errors.New("awskms: the request failed before KMS answered")
 	default:
@@ -319,6 +321,12 @@ func (c *Client) call(ctx context.Context, action, keyARN string, in, out any) e
 	err := c.api.Invoke(ctx, c.endpoint, service, targetPrefix+action, action, in, out, awsjson.Retryable)
 	if err == nil {
 		return nil
+	}
+
+	// NOTHING WAS SENT: the credential source failed, and nothing it said is a KMS
+	// answer, a refusal code least of all.
+	if errors.Is(err, awsjson.ErrCredentials) {
+		return fmt.Errorf("awskms: %s under %s: %w", action, keyARN, err)
 	}
 
 	cause := redactedCause(err)

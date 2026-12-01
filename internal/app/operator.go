@@ -48,6 +48,14 @@ func OpenReport(ctx context.Context, cfgPath string) (*alloc.Allocator, func(), 
 	return a, closeDB, err
 }
 
+// OpenReportWith is OpenReport for a config the command has already loaded, as
+// OpenOperatorWith is OpenOperator's.
+func OpenReportWith(ctx context.Context, cfg *config.Config) (*alloc.Allocator, func(), error) {
+	a, _, closeDB, err := openAllocatorFor(ctx, cfg, LedgerInspect)
+
+	return a, closeDB, err
+}
+
 // openAllocator is OpenOperator and OpenReport: the configuration, the ledger
 // in mode, and the allocator over it.
 func openAllocator(ctx context.Context, cfgPath string, mode LedgerMode,

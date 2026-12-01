@@ -171,19 +171,24 @@ func keyStatus(ctx context.Context, env cli.Env, args []string) error {
 		return err
 	}
 
-	a, closeDB, err := app.OpenReport(ctx, *cfgPath)
+	a, closeDB, err := app.OpenReportWith(ctx, cfg)
 	if err != nil {
 		return err
 	}
-	defer closeDB()
 
-	// EACH KEY'S FINDING IS SAID EVEN WHEN THE KEY DIRECTORY COULD NOT BE LISTED: the
-	// listing only finds files the ledger does not name, and a key in KMS is still asked.
-	report, listErr := app.ReadSealingKeys(ctx, a, cfg.Server.IdentityDir, deployment, app.SealingKeysHere(cfg))
-	if listErr != nil && len(report.Keys) == 0 {
-		return listErr
+	// THE KEYS AND WHAT WAITS ON THEM IN ONE READ, then the ledger closed before KMS is
+	// asked anything.
+	keys, dangling, err := a.SealingKeysInUse(ctx)
+	closeDB()
+
+	if err != nil {
+		return err
 	}
 
+	// EACH KEY'S FINDING IS SAID EVEN WHEN THE KEY DIRECTORY COULD NOT BE LISTED: the
+	// listing only finds files the ledger does not name, so it is said and decides
+	// nothing.
+	report, listErr := app.CompareSealingKeys(keys, cfg.Server.IdentityDir, deployment, app.SealingKeysHere(cfg))
 	app.ProbeRemoteSealingKeys(ctx, deployment, &report)
 
 	printKeyReport(env.Stdout, report, sealing.Dir(cfg.Server.IdentityDir))
@@ -192,41 +197,27 @@ func keyStatus(ctx context.Context, env cli.Env, args []string) error {
 		fmt.Fprintf(env.Stdout, "could not list this host's key files beside the ledger's: %v\n", listErr)
 	}
 
-	return keyVerdict(ctx, a, report, listErr)
+	return keyVerdict(report, dangling)
 }
 
-// keyVerdict fails a report in which a key values wait on (the current key, or one
-// wrapping a data key) is proved unusable here, or could not be asked, and says which.
-func keyVerdict(ctx context.Context, a *alloc.Allocator, report app.SealingKeysReport, listErr error) error {
-	dataKeys, err := a.SealingDataKeys(ctx)
-	if err != nil {
-		return err
-	}
-
-	waited := map[string]bool{}
-	for i := range dataKeys {
-		waited[dataKeys[i].KeyID] = true
-	}
-
-	inconclusive := map[string]bool{}
-
-	asked := report.Inconclusive()
-	for i := range asked {
-		inconclusive[asked[i].Key.ID] = true
+// keyVerdict fails a report in which a key values wait on (the current key, or one a
+// data key is wrapped under, whatever its state) is proved unusable here or could not
+// be checked, and says which; and one whose data keys name a key the ledger does not
+// register at all.
+func keyVerdict(report app.SealingKeysReport, dangling []string) error {
+	if len(dangling) > 0 {
+		return fmt.Errorf("the ledger wraps data keys under %d keys it does not register (%s): nothing sealed under "+
+			"them opens anywhere", len(dangling), strings.Join(dangling, ", "))
 	}
 
 	var proved, unknown int
 
 	blocking := report.Blocking()
 	for i := range blocking {
-		k := &blocking[i]
-
-		switch {
-		case k.Key.State != alloc.SealingKeyCurrent && !waited[k.Key.ID]:
-		case inconclusive[k.Key.ID]:
-			unknown++
-		default:
+		if app.ProvedUnusable(blocking[i].Held) {
 			proved++
+		} else {
+			unknown++
 		}
 	}
 
@@ -237,10 +228,10 @@ func keyVerdict(ctx context.Context, a *alloc.Allocator, report app.SealingKeysR
 			"--from <archive>`, and give this host's AWS credentials the use of a key held in KMS", proved, unknown)
 	case unknown > 0:
 		return fmt.Errorf("whether %d of the ledger's keys that values are sealed under open on this host is not "+
-			"known: KMS could not be asked", unknown)
+			"known: a key file could not be read, or KMS could not be asked", unknown)
 	}
 
-	return listErr
+	return nil
 }
 
 // heldWords says what this host holds of a registered key.
@@ -515,7 +506,7 @@ func keyExport(ctx context.Context, env cli.Env, args []string) error {
 		return err
 	}
 
-	a, closeDB, err := app.OpenReport(ctx, *cfgPath)
+	a, closeDB, err := app.OpenReportWith(ctx, cfg)
 	if err != nil {
 		return err
 	}

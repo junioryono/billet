@@ -35,6 +35,9 @@ func TestAKMSKeyIsNamedByOneKeysLiteralARN(t *testing.T) {
 		"a commercial region in aws-cn":   "arn:aws-cn:kms:us-west-2:000000000000:key/1234abcd",
 		"a GovCloud region in aws":        "arn:aws:kms:us-gov-west-1:000000000000:key/1234abcd",
 		"a made-up partition":             "arn:aws-x:kms:us-west-2:000000000000:key/1234abcd",
+		"no partition, an ISO region":     "arn::kms:us-iso-east-1:000000000000:key/1234abcd",
+		"a European Sovereign Cloud key":  "arn:aws:kms:eusc-de-east-1:000000000000:key/1234abcd",
+		"its own partition":               "arn:aws-eusc:kms:eusc-de-east-1:000000000000:key/1234abcd",
 		"too long":                        "arn:aws:kms:us-west-2:000000000000:key/" + strings.Repeat("a", 2048),
 	} {
 		if ValidKMSKeyARN(bad) {

@@ -254,6 +254,16 @@ func TestAServiceIsAskedForItsKeysAndOnlyThose(t *testing.T) {
 		t.Errorf("a remote key on a ring given a typed nil service: %v, want ErrKeyAbsent", err)
 	}
 
+	var nilFunc funcService
+
+	nilFuncRing := sealing.NewRing(t.TempDir(), deployment, nil).WithService(nilFunc,
+		func(string) (string, bool, error) { return remoteRef, true, nil })
+
+	if _, err := nilFuncRing.WrapNewDataKey(t.Context(), dataKeyOf(remoteID)); !errors.Is(err,
+		sealing.ErrKeyAbsent) {
+		t.Errorf("a remote key on a ring given a nil function as its service: %v, want ErrKeyAbsent", err)
+	}
+
 	// A KEY STATED REMOTE WITH NO REFERENCE is refused as one located with none is.
 	noRef := sealing.NewRing(t.TempDir(), deployment, nil).WithService(service, nil)
 	noRef.ExpectRemote(remoteID, "")
@@ -269,4 +279,21 @@ func TestAServiceIsAskedForItsKeysAndOnlyThose(t *testing.T) {
 		errors.Is(err, sealing.ErrKeyAbsent) || errors.Is(err, why) {
 		t.Errorf("a service that cannot tell: %v, want its own error, never absence or the file refusal", err)
 	}
+}
+
+// funcService is a key service that is a function, which a nil one panics calling.
+type funcService func() sealing.Key
+
+func (f funcService) NewDataKey(context.Context, string, map[string]string) (sealing.Key, string, error) {
+	return f(), "", nil
+}
+
+func (f funcService) Wrap(context.Context, string, sealing.Key, map[string]string) (string, error) {
+	f()
+
+	return "", nil
+}
+
+func (f funcService) Unwrap(context.Context, string, string, map[string]string) (sealing.Key, error) {
+	return f(), nil
 }
