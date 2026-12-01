@@ -1,6 +1,7 @@
 package github
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -184,6 +185,11 @@ type tokenAnswer struct {
 // String, GoString and Format render nothing of an answer's tokens.
 func (tokenAnswer) String() string   { return "[redacted]" }
 func (tokenAnswer) GoString() string { return "[redacted]" }
+
+// LogValue and MarshalJSON render nothing of an answer's tokens either: a log line
+// or a serialised answer is as far from a person's eyes as fmt.
+func (tokenAnswer) LogValue() slog.Value         { return slog.StringValue("[redacted]") }
+func (tokenAnswer) MarshalJSON() ([]byte, error) { return []byte(`"[redacted]"`), nil }
 func (tokenAnswer) Format(f fmt.State, _ rune) {
 	if _, err := io.WriteString(f, "[redacted]"); err != nil {
 		return
@@ -225,6 +231,9 @@ func (u *UserAuth) token(ctx context.Context, form url.Values, now time.Time, re
 	// 400 without an error word, is could-not-tell.
 	var a tokenAnswer
 	decodeErr := json.Unmarshal(body, &a)
+	if decodeErr == nil && !uniqueKeys(body) {
+		decodeErr = errors.New("the token answer names a member twice")
+	}
 	switch {
 	case resp.StatusCode == http.StatusBadRequest && decodeErr == nil && a.Error != "":
 	case resp.StatusCode != http.StatusOK:
@@ -333,7 +342,8 @@ func (u *UserAuth) VisibleRepositories(ctx context.Context, t UserToken) ([]stri
 		}
 		// AN ANSWER WITHOUT ITS LIST, or whose total moved between pages, is not a
 		// list GitHub gave whole: could-not-tell, never an empty one.
-		if err := json.Unmarshal(body, &got); err != nil || got.TotalCount == nil || got.Installations == nil ||
+		if err := json.Unmarshal(body, &got); err != nil || !uniqueKeys(body) || got.TotalCount == nil ||
+			got.Installations == nil ||
 			(total >= 0 && *got.TotalCount != total) {
 			return nil, fmt.Errorf("%w: GitHub's list of the person's installations is not one", errNoAnswer)
 		}
@@ -361,20 +371,14 @@ func (u *UserAuth) VisibleRepositories(ctx context.Context, t UserToken) ([]stri
 	var repos []string
 
 	// ONE REPOSITORY ONCE across the whole read, without regard to case, as GitHub
-	// compares names: listed twice, the pages or the installations overlap, and a
-	// count that reaches its total may still have missed one.
+	// compares names, and judged as each page arrives: listed twice, the pages or
+	// the installations overlap, and a count that reaches its total may still have
+	// missed one.
 	seen := map[string]bool{}
 	for _, id := range installations {
-		listed, err := u.installationRepositories(ctx, t, id)
+		listed, err := u.installationRepositories(ctx, t, id, seen)
 		if err != nil {
 			return nil, err
-		}
-		for _, r := range listed {
-			key := strings.ToLower(r)
-			if seen[key] {
-				return nil, fmt.Errorf("%w: GitHub listed one repository twice", errNoAnswer)
-			}
-			seen[key] = true
 		}
 		repos = append(repos, listed...)
 	}
@@ -382,14 +386,58 @@ func (u *UserAuth) VisibleRepositories(ctx context.Context, t UserToken) ([]stri
 	return repos, nil
 }
 
-// repositoryName is a repository's full name as GitHub writes one: an owner and a
-// name of letters, digits and -_. alone, so nothing a later step trims or folds
-// can make a malformed answer read as a served repository.
-var repositoryName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+$`)
+// repositoryName is the shape of a repository's full name, and no claim about
+// which characters GitHub allows in one: an owner and a name, neither empty, with
+// no whitespace, control character or further slash, so nothing a later step
+// trims or folds makes a malformed answer read as a served repository. Neither part
+// is . or .. either (validName).
+var repositoryName = regexp.MustCompile(`^[^/[:space:][:cntrl:]]+/[^/[:space:][:cntrl:]]+$`)
+
+// validName is a repository's full name of repositoryName's shape whose parts are
+// not . or ..: a path segment, never a repository.
+func validName(full string) bool {
+	if !repositoryName.MatchString(full) {
+		return false
+	}
+	owner, name, _ := strings.Cut(full, "/")
+
+	return owner != "." && owner != ".." && name != "." && name != ".."
+}
+
+// uniqueKeys says body is a JSON object that names no member twice, case aside, as
+// Go's decoder would read into one field: an answer that does is contradictory,
+// and nothing is decided from it.
+func uniqueKeys(body []byte) bool {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return false
+	}
+
+	seen := map[string]bool{}
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		key, ok := tok.(string)
+		if !ok || seen[strings.ToLower(key)] {
+			return false
+		}
+		seen[strings.ToLower(key)] = true
+
+		var skip json.RawMessage
+		if err := dec.Decode(&skip); err != nil {
+			return false
+		}
+	}
+
+	return true
+}
 
 // installationRepositories is the repositories of one installation the person
 // may see, whole.
-func (u *UserAuth) installationRepositories(ctx context.Context, t UserToken, id int64) ([]string, error) {
+func (u *UserAuth) installationRepositories(ctx context.Context, t UserToken, id int64, seen map[string]bool,
+) ([]string, error) {
 	var repos []string
 
 	total := -1
@@ -411,15 +459,21 @@ func (u *UserAuth) installationRepositories(ctx context.Context, t UserToken, id
 				FullName string `json:"full_name"`
 			} `json:"repositories"`
 		}
-		if err := json.Unmarshal(body, &got); err != nil || got.TotalCount == nil || got.Repositories == nil ||
+		if err := json.Unmarshal(body, &got); err != nil || !uniqueKeys(body) || got.TotalCount == nil ||
+			got.Repositories == nil ||
 			(total >= 0 && *got.TotalCount != total) {
 			return nil, fmt.Errorf("%w: GitHub's list of an installation's repositories is not one", errNoAnswer)
 		}
 		total = *got.TotalCount
 		for _, r := range *got.Repositories {
-			if !repositoryName.MatchString(r.FullName) {
+			if !validName(r.FullName) {
 				return nil, fmt.Errorf("%w: GitHub listed a repository that is not owner/name", errNoAnswer)
 			}
+			key := strings.ToLower(r.FullName)
+			if seen[key] {
+				return nil, fmt.Errorf("%w: GitHub listed one repository twice", errNoAnswer)
+			}
+			seen[key] = true
 			repos = append(repos, r.FullName)
 		}
 		if done, err := listEnded(len(*got.Repositories), len(repos), total); done {

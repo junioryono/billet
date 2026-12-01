@@ -362,9 +362,17 @@ func (s *Server) reconcileTokens(ctx context.Context, now time.Time, ids []strin
 		// not yet read rather than read first on every pass.
 		row, cancel := context.WithTimeout(ctx, retryCallBudget)
 		t, err := s.opts.Tokens.Store.ByID(row, id)
+		ranLong := err != nil && errors.Is(row.Err(), context.DeadlineExceeded) && ctx.Err() == nil
 		cancel()
-		if err != nil && !errors.Is(err, ErrNoToken) && row.Err() != nil && ctx.Err() == nil {
-			return append(append([]string(nil), ids[i+1:]...), id)
+		if ranLong {
+			// The rows not yet read go first next pass; a row left alone is not
+			// carried, so it never stands between the pass and its end.
+			s.opts.Log.Warn("a token in use took too long to read", "token", id)
+			if i+1 < len(ids) {
+				return append(append([]string(nil), ids[i+1:]...), id)
+			}
+
+			continue
 		}
 
 		switch {
@@ -390,13 +398,17 @@ func (s *Server) reconcileTokens(ctx context.Context, now time.Time, ids []strin
 // write that can wait.
 func (s *Server) fenceTokensOf(subjectID string) time.Time {
 	at := s.opts.Now()
-	if !s.tokensOn() || subjectID == "" {
+	if subjectID == "" {
 		return at
 	}
 
+	// EVERY SESSION OF THE PERSON'S, and the fence a sign-in in flight is judged
+	// by, whether or not this edge mints tokens.
 	s.loseAccess(subjectID, at)
-	s.inflight.endPerson(subjectID)
 	s.dropPerson(subjectID)
+	if s.tokensOn() {
+		s.inflight.endPerson(subjectID)
+	}
 
 	return at
 }

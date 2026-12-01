@@ -555,9 +555,8 @@ func deviceLogin(ctx context.Context, env cli.Env, hc *http.Client, access *acce
 		return tokenAnswer{}, fmt.Errorf("%s answered %d to a device sign-in; try again", origin, resp.StatusCode)
 	case decodeErr != nil:
 		return tokenAnswer{}, fmt.Errorf("%s answered %d to a device sign-in, not as one", origin, resp.StatusCode)
-	case resp.StatusCode != http.StatusOK && d.Error == "":
-		return tokenAnswer{}, fmt.Errorf("%s answered %d to a device sign-in without saying why", origin,
-			resp.StatusCode)
+	case resp.StatusCode != http.StatusOK && (resp.StatusCode != http.StatusBadRequest || !oauthWords[d.Error]):
+		return tokenAnswer{}, fmt.Errorf("%s answered %d to a device sign-in; try again", origin, resp.StatusCode)
 	case resp.StatusCode != http.StatusOK:
 		return tokenAnswer{}, fmt.Errorf("the control plane refused a device sign-in (%s)", oauthWord(d.Error))
 	case d.Error != "":
@@ -633,7 +632,20 @@ func logout(ctx context.Context, env cli.Env, args []string) error {
 		return nil
 	}
 	if err != nil {
-		return err
+		// A FILE THAT IS NOT A WHOLE SIGN-IN is still the person's to forget: what
+		// can be revoked with what survives in it is, and the file goes either way.
+		left, ok := leftoverSignIn(dir)
+		if !ok {
+			fmt.Fprintf(env.Stderr, "the sign-in could not be read (%v), so the control plane was not told to end "+
+				"it; an operator ends it with `billet sessions revoke`\n", err)
+			if err := removeCredentials(dir); err != nil {
+				return fmt.Errorf("forget the sign-in: %w", err)
+			}
+			fmt.Fprintln(env.Stdout, "Signed out.")
+
+			return nil
+		}
+		creds = left
 	}
 
 	// THE SIGN-IN IS FORGOTTEN HERE WHATEVER THE CONTROL PLANE SAYS: a client that

@@ -106,6 +106,26 @@ func credentialsDir(env cli.Env) (string, error) {
 	return filepath.Join(home, ".config", "billet"), nil
 }
 
+// leftoverSignIn is what a file that is not a whole sign-in still holds that ends
+// one: its server and its refresh token, read as loadCredentials reads, so logout
+// can revoke what survives. False when it holds less, or cannot be read.
+func leftoverSignIn(dir string) (credentials, bool) {
+	f, _, err := regularfile.Open(filepath.Join(dir, credentialsFile), regularfile.Options{NoFollow: true})
+	if err != nil {
+		return credentials{}, false
+	}
+	defer f.Close()
+
+	var s stored
+	if err := json.NewDecoder(io.LimitReader(f, 64<<10)).Decode(&s); err != nil || s.Server == "" ||
+		s.RefreshToken == "" {
+		return credentials{}, false
+	}
+
+	return credentials{Server: s.Server, LoginID: s.LoginID, CAFile: s.CAFile, RefreshToken: webauth.Secret(s.RefreshToken),
+		Access: s.Access, AccessClientID: s.AccessClientID, AccessSecretFile: s.AccessSecretFile}, true
+}
+
 // errNotSignedIn is a command run before `billet ws login`.
 var errNotSignedIn = errors.New("not signed in: run `billet ws login --server <the control plane's address>`")
 

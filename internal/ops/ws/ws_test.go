@@ -70,8 +70,11 @@ type fakeEdge struct {
 	loginValue    any
 	callbackError string
 	// limited, when set, answers every refresh 429 naming invalid_grant all the
-	// same; deviceRefused refuses a device sign-in with a description that echoes.
-	limited, deviceRefused bool
+	// same; deviceRefused refuses a device sign-in with a description that echoes;
+	// clientRefused answers every refresh 401 naming invalid_client; nullList
+	// answers a list with no array. deviceAsked counts device requests.
+	limited, deviceRefused, clientRefused, nullList bool
+	deviceAsked                                     int
 }
 
 func newFakeEdge(t *testing.T) *fakeEdge {
@@ -120,6 +123,7 @@ func newFakeEdge(t *testing.T) *fakeEdge {
 			return
 		}
 		e.mu.Lock()
+		e.deviceAsked++
 		interval, failing, refused := e.interval, e.deviceFailing, e.deviceRefused
 		e.mu.Unlock()
 		if refused {
@@ -150,6 +154,14 @@ func newFakeEdge(t *testing.T) *fakeEdge {
 	})
 	mux.HandleFunc("GET /api/v1/workspaces", func(w http.ResponseWriter, r *http.Request) {
 		if !e.authorised(w, r) {
+			return
+		}
+		e.mu.Lock()
+		null := e.nullList
+		e.mu.Unlock()
+		if null {
+			writeJSON(w, http.StatusOK, map[string]any{"workspaces": nil})
+
 			return
 		}
 		writeJSON(w, http.StatusOK, apiwire.WorkspaceList{Workspaces: []apiwire.WorkspaceResponse{
@@ -279,6 +291,11 @@ func (e *fakeEdge) token(w http.ResponseWriter, r *http.Request) {
 		}
 		if e.limited {
 			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "invalid_grant"})
+
+			return
+		}
+		if e.clientRefused {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid_client"})
 
 			return
 		}
@@ -1837,18 +1854,24 @@ func TestASignInTheServerCouldNotFinishIsNotDeclined(t *testing.T) {
 	}
 }
 
-// A SIGN-IN FILE WITHOUT ITS TOKENS IS NOT ONE: nothing is decided from it.
+// A SIGN-IN FILE WITHOUT EITHER OF ITS TOKENS IS NOT ONE: nothing is decided from it.
 func TestASignInFileWithoutItsTokensIsNotOne(t *testing.T) {
 	t.Parallel()
 
-	env := testEnv(t, io.Discard, nil)
-	dir := configDir(t, env)
-	if err := os.WriteFile(filepath.Join(dir, credentialsFile), []byte(`{"server":"https://billet.example.com",`+
-		`"login_id":"one"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := loadCredentials(dir); err == nil || errors.Is(err, errNotSignedIn) {
-		t.Errorf("a sign-in file without its tokens read as %v", err)
+	for name, body := range map[string]string{
+		"neither":         `{"server":"https://billet.example.com","login_id":"one"}`,
+		"no access token": `{"server":"https://billet.example.com","login_id":"one","refresh_token":"brt_x"}`,
+		"no refresh token": `{"server":"https://billet.example.com","login_id":"one","access_token":"bat_x",` +
+			`"access_expires_at":"2026-12-01T00:00:00Z"}`,
+	} {
+		env := testEnv(t, io.Discard, nil)
+		dir := configDir(t, env)
+		if err := os.WriteFile(filepath.Join(dir, credentialsFile), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := loadCredentials(dir); err == nil || errors.Is(err, errNotSignedIn) {
+			t.Errorf("a sign-in file with %s read as %v", name, err)
+		}
 	}
 }
 
@@ -1870,7 +1893,7 @@ func TestARefusalOnAnotherStatusIsNoRefusal(t *testing.T) {
 	}
 }
 
-// A DEVICE REFUSAL REPEATS NOTHING THE SERVER WROTE but a word billet's edge uses.
+// A DEVICE ANSWER IN A WORD BILLET'S EDGE NEVER USES is could-not-tell, and repeats nothing.
 func TestADeviceRefusalRepeatsNothingOfTheServers(t *testing.T) {
 	t.Parallel()
 
@@ -1879,7 +1902,71 @@ func TestADeviceRefusalRepeatsNothingOfTheServers(t *testing.T) {
 	out := &syncBuffer{}
 	env := testEnv(t, out, nil)
 	err := Run(t.Context(), env, []string{"login", "--server", e.srv.URL, "--device"})
-	if err == nil || strings.Contains(err.Error(), "echoed-sekrit") || strings.Contains(err.Error(), "made_up_word") {
+	e.mu.Lock()
+	asked := e.deviceAsked
+	e.mu.Unlock()
+	if asked != 1 {
+		t.Fatalf("the device endpoint was asked %d times", asked)
+	}
+	if err == nil || !strings.Contains(err.Error(), "try again") ||
+		strings.Contains(err.Error(), "echoed-sekrit") || strings.Contains(err.Error(), "made_up_word") {
 		t.Errorf("a device refusal: %v", err)
+	}
+}
+
+// A 401 THE EDGE NEVER ANSWERS A REFRESH WITH IS NO REFUSAL: try again, never ended.
+func TestARefreshAnsweredOtherThanTheEdgeDoesIsNoRefusal(t *testing.T) {
+	t.Parallel()
+
+	e := newFakeEdge(t)
+	e.clientRefused = true
+	env := testEnv(t, io.Discard, nil)
+	if err := saveCredentials(configDir(t, env), &credentials{Server: e.srv.URL, LoginID: "one",
+		AccessToken: "bat_first", AccessExpiresAt: time.Now().Add(-time.Minute), RefreshToken: "brt_first"}); err != nil {
+		t.Fatal(err)
+	}
+	err := Run(t.Context(), env, []string{"ls"})
+	if err == nil || !strings.Contains(err.Error(), "answered 401; try again") || strings.Contains(err.Error(), "ended") {
+		t.Errorf("a refresh answered 401 invalid_client: %v", err)
+	}
+}
+
+// LOGOUT FORGETS A FILE THAT IS NOT A WHOLE SIGN-IN, revoking what survives in it.
+func TestLogoutForgetsAHalfWrittenSignIn(t *testing.T) {
+	t.Parallel()
+
+	e := newFakeEdge(t)
+	env := testEnv(t, io.Discard, nil)
+	dir := configDir(t, env)
+	body := `{"server":"` + e.srv.URL + `","login_id":"one","refresh_token":"brt_left"}`
+	if err := os.WriteFile(filepath.Join(dir, credentialsFile), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Run(t.Context(), env, []string{"logout"}); err != nil {
+		t.Fatalf("logout of a half-written sign-in: %v", err)
+	}
+	if revoked := e.revokedTokens(); len(revoked) != 1 || revoked[0] != "brt_left" {
+		t.Errorf("what survived was not revoked: %v", revoked)
+	}
+	if _, err := os.Stat(filepath.Join(dir, credentialsFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the half-written sign-in was kept: %v", err)
+	}
+}
+
+// A LIST WITHOUT ITS ARRAY IS NOT AN EMPTY LIST.
+func TestAListWithoutItsArrayIsNotEmpty(t *testing.T) {
+	t.Parallel()
+
+	e := newFakeEdge(t)
+	e.nullList = true
+	out := &syncBuffer{}
+	env := testEnv(t, out, nil)
+	if err := saveCredentials(configDir(t, env), &credentials{Server: e.srv.URL, LoginID: "one",
+		AccessToken: "bat_first", AccessExpiresAt: time.Now().Add(time.Hour), RefreshToken: "brt_first"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Run(t.Context(), env, []string{"ls"}); err == nil || strings.Contains(out.String(), "No workspaces") {
+		t.Errorf("a list without its array: %v, %q", err, out.String())
 	}
 }

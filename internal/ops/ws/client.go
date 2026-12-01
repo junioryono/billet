@@ -289,11 +289,11 @@ func postToken(ctx context.Context, hc *http.Client, access *accessCredential, s
 		// WHATEVER IT SAYS: a server that failed, or a proxy in front of one, has not
 		// refused anything, however its body reads.
 		return tokenAnswer{}, fmt.Errorf("%s's token endpoint answered %d; try again", server, resp.StatusCode)
-	case resp.StatusCode != http.StatusOK && (!oauthWords[a.Error] ||
-		(resp.StatusCode != http.StatusBadRequest && resp.StatusCode != http.StatusUnauthorized)):
-		// ONLY A REFUSAL THE EDGE GIVES: an OAuth error word on a 400 or 401. A rate
-		// limit, a proxy's word or anything else is could-not-tell, and its words are
-		// not repeated.
+	case resp.StatusCode != http.StatusOK && (!oauthWords[a.Error] || resp.StatusCode != http.StatusBadRequest ||
+		a.AccessToken != "" || a.RefreshToken != ""):
+		// ONLY A REFUSAL THE EDGE GIVES: an OAuth error word on a 400, with no token
+		// beside it. A rate limit, a proxy's word or anything else is could-not-tell,
+		// and its words are not repeated.
 		return tokenAnswer{}, fmt.Errorf("%s's token endpoint answered %d; try again", server, resp.StatusCode)
 	}
 
@@ -368,7 +368,9 @@ func (c *client) refresh(ctx context.Context, rejected webauth.Secret) (webauth.
 	// answer just now) is could-not-tell, and the sign-in is kept to try again.
 	switch a.Error {
 	case "":
-	case "invalid_grant", "invalid_client", "unauthorized_client":
+	case "invalid_grant":
+		// THE ONE WORD BILLET'S EDGE ENDS A REFRESH WITH: a grant revoked, replaced,
+		// spent or expired.
 		return "", fmt.Errorf("the sign-in has ended (%s); run `billet ws login` again", a.Error)
 	default:
 		return "", fmt.Errorf("the control plane could not refresh the sign-in just now (%s); try again", a.Error)

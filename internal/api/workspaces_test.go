@@ -450,15 +450,20 @@ func TestDiscardIsOneUnambiguousTrue(t *testing.T) {
 		}
 	}
 
-	ws := backend()
-	ws.checkoutErr = errors.New("the guest did not answer")
-	row := ws.rows[wsID(1)]
-	row.State = workspace.StateDestroying
-	ws.rows[wsID(1)] = row
-	code, raw := send(t, workspacesAPI(t, ws), person(t, ""), http.MethodDelete, "/api/v1/workspaces/{id}",
-		"/api/v1/workspaces/"+wsID(1), "")
-	if code != http.StatusAccepted || ws.checkouts != 0 {
-		t.Errorf("a removal of a workspace already being removed answered %d (%s) after %d reads", code, raw,
-			ws.checkouts)
+	for name, edit := range map[string]func(*workspace.Workspace){
+		"being destroyed": func(w *workspace.Workspace) { w.State = workspace.StateDestroying },
+		"a destroy asked": func(w *workspace.Workspace) { w.Request = workspace.RequestDestroy },
+	} {
+		ws := backend()
+		ws.checkoutErr = errors.New("the guest did not answer")
+		row := ws.rows[wsID(1)]
+		edit(&row)
+		ws.rows[wsID(1)] = row
+		code, raw := send(t, workspacesAPI(t, ws), person(t, ""), http.MethodDelete, "/api/v1/workspaces/{id}",
+			"/api/v1/workspaces/"+wsID(1), "")
+		if code != http.StatusAccepted || ws.checkouts != 0 || len(ws.requests) != 0 {
+			t.Errorf("a removal asked again of a workspace %s answered %d (%s) after %d reads and requests %v", name,
+				code, raw, ws.checkouts, ws.requests)
+		}
 	}
 }

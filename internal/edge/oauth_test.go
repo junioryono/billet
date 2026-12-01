@@ -1637,18 +1637,24 @@ func TestASignInIsProvedAsOfItsQuestion(t *testing.T) {
 	r.clock.advance(time.Second)
 	close(gate)
 
+	// THE SIGN-IN IS REFUSED, NO COOKIE IS SENT, and the session it began stands
+	// in nothing.
 	cb := <-done
-	session := cookiesOf(cb)["__Host-billet-session"]
-	if cb.Code != http.StatusSeeOther || session == nil {
-		t.Fatalf("the sign-in: %d", cb.Code)
+	if cb.Code != http.StatusForbidden || cookiesOf(cb)["__Host-billet-session"] != nil {
+		t.Fatalf("a sign-in proved before the end answered %d with cookies %v", cb.Code, cookiesOf(cb))
 	}
-	b := signedIn{session: session.Value}
-
-	page := r.do(http.MethodGet, "/oauth/authorize?"+a.values().Encode(), b.send)
-	if page.Code != http.StatusFound || !strings.Contains(page.Header().Get("Location"), "/auth/github/start") {
-		t.Errorf("a session proved by an answer older than the end answered %d (%s); want a sign-in",
-			page.Code, page.Header().Get("Location"))
+	r.store.mu.Lock()
+	var standing []string
+	for id, row := range r.store.byID {
+		if row.EndedAt.IsZero() {
+			standing = append(standing, id)
+		}
 	}
+	r.store.mu.Unlock()
+	if len(standing) != 0 {
+		t.Errorf("sessions still stand after a sign-in proved before the end: %v", standing)
+	}
+	_ = a
 }
 
 // AN APPROVAL ENDS WITH ITS SESSION'S OWN END, before any sweep has forgotten it.
@@ -2097,9 +2103,16 @@ func TestTheQueueOfEndsBoundsGrantsNotPeople(t *testing.T) {
 				pass*retryBatch)
 		}
 	}
-	if grantCalls, personCalls := calls(); grantCalls == 0 || personCalls == 0 {
+	grantCalls, personCalls := calls()
+	if grantCalls == 0 || personCalls == 0 {
 		t.Errorf("two passes asked %d grants' and %d people's ends; each kind should have had a turn", grantCalls,
 			personCalls)
+	}
+	// WHAT THE STORE TOOK LEAVES THE QUEUE, each kind by as many as it took.
+	if people, grants := r.srv.waitingEnds(); people != 3*retryBatch-personCalls ||
+		grants != maxPendingEnds-grantCalls {
+		t.Errorf("after two passes %d people's and %d grants' ends wait; want %d and %d", people, grants,
+			3*retryBatch-personCalls, maxPendingEnds-grantCalls)
 	}
 }
 
@@ -2122,9 +2135,22 @@ func TestATokenReconciliationCutShortKeepsWhatItDidNotRead(t *testing.T) {
 		}
 	}
 	r.tokens.mu.Unlock()
-	if left := r.srv.reconcileTokens(ctx, r.clock.Now(), ids); strings.Join(left, ",") != "a,b,c" &&
-		strings.Join(left, ",") != "b,c" {
-		t.Errorf("a pass cut at its first row left %v", left)
+	if left := r.srv.reconcileTokens(ctx, r.clock.Now(), ids); strings.Join(left, ",") != "a,b,c" {
+		t.Errorf("a pass cut as its first row was read left %v; want a,b,c", left)
+	}
+
+	// CUT AS THE SECOND ROW BEGINS: the first was read, the rest are left.
+	ctx2, cancel2 := context.WithCancel(t.Context())
+	defer cancel2()
+	r.tokens.mu.Lock()
+	r.tokens.onByID = func(_ context.Context, id string) {
+		if id == "b" {
+			cancel2()
+		}
+	}
+	r.tokens.mu.Unlock()
+	if left := r.srv.reconcileTokens(ctx2, r.clock.Now(), ids); strings.Join(left, ",") != "b,c" {
+		t.Errorf("a pass cut as its second row began left %v; want b,c", left)
 	}
 
 	// A ROW THAT RUNS PAST ITS OWN BUDGET goes behind the others.
@@ -2138,6 +2164,23 @@ func TestATokenReconciliationCutShortKeepsWhatItDidNotRead(t *testing.T) {
 	if left := r.srv.reconcileTokens(t.Context(), r.clock.Now(), ids); strings.Join(left, ",") != "b,c,a" {
 		t.Errorf("a pass whose first row ran long left %v; want b,c,a", left)
 	}
+	// A SLOW ROW LEFT ALONE is not carried: the pass is done, and the next whole
+	// pass reads it again.
+	if left := r.srv.reconcileTokens(t.Context(), r.clock.Now(), []string{"a"}); left != nil {
+		t.Errorf("a pass of one slow row left %v; want nothing carried", left)
+	}
+
+	// A ROW THAT FAILS AT ONCE is no slow row: it is not carried either.
+	r.tokens.mu.Lock()
+	r.tokens.onByID = nil
+	r.tokens.readErr = errors.New("ledger busy")
+	r.tokens.mu.Unlock()
+	if left := r.srv.reconcileTokens(t.Context(), r.clock.Now(), ids); left != nil {
+		t.Errorf("a pass whose rows failed at once left %v", left)
+	}
+	r.tokens.mu.Lock()
+	r.tokens.readErr = nil
+	r.tokens.mu.Unlock()
 
 	r.tokens.mu.Lock()
 	r.tokens.onByID = nil
@@ -2197,6 +2240,26 @@ func TestLostAccessReachesEverySessionOfThePerson(t *testing.T) {
 		t.Fatalf("the first session, asked again, answered %d", rec.Code)
 	}
 
+	if rec := r.do(http.MethodGet, "/api/v1/jobs", second.send); rec.Code == http.StatusOK {
+		t.Error("another session of the person's was served after GitHub ended their access")
+	}
+}
+
+// GITHUB ENDING A PERSON'S ACCESS ENDS EVERY SESSION OF THEIRS on an edge that
+// mints no tokens too.
+func TestLostAccessReachesEverySessionWithoutTokens(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(t, nil)
+	first := r.signIn()
+	r.clock.advance(2 * time.Minute)
+	second := r.signIn()
+
+	r.clock.advance(4 * time.Minute)
+	r.gh.set(func(f *fakeGitHub) { f.repos = []string{"globex/x"} })
+	if rec := r.do(http.MethodGet, "/api/v1/jobs", first.send); rec.Code != http.StatusForbidden {
+		t.Fatalf("the first session, asked again, answered %d", rec.Code)
+	}
 	if rec := r.do(http.MethodGet, "/api/v1/jobs", second.send); rec.Code == http.StatusOK {
 		t.Error("another session of the person's was served after GitHub ended their access")
 	}

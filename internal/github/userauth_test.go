@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -26,9 +27,12 @@ type signInGitHub struct {
 	// names, when set, is the one page of names GitHub lists in place of repos.
 	names []string
 	// listJSON, when set, is the repositories' answer in place of what the others
-	// make.
-	listJSON  string
-	tokenBody string
+	// make; installationsJSON the installations' answer; secondRepos, when set, is
+	// installation 78's repositories, listed beside 77's.
+	listJSON          string
+	installationsJSON string
+	secondRepos       []string
+	tokenBody         string
 	// tokenStatus, when set, is the token answer's status in place of 200.
 	tokenStatus int
 	userStatus  int
@@ -70,7 +74,24 @@ func newSignInGitHub(t *testing.T) *signInGitHub {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		answer(w, []byte(`{"total_count":1,"installations":[{"id":77}]}`))
+		switch {
+		case g.installationsJSON != "":
+			answer(w, []byte(g.installationsJSON))
+		case g.secondRepos != nil:
+			answer(w, []byte(`{"total_count":2,"installations":[{"id":77},{"id":78}]}`))
+		default:
+			answer(w, []byte(`{"total_count":1,"installations":[{"id":77}]}`))
+		}
+	})
+	mux.HandleFunc("GET /user/installations/78/repositories", func(w http.ResponseWriter, r *http.Request) {
+		g.asked.Add(1)
+		var names []map[string]string
+		for _, n := range g.secondRepos {
+			names = append(names, map[string]string{"full_name": n})
+		}
+		if err := json.NewEncoder(w).Encode(map[string]any{"total_count": len(names), "repositories": names}); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+		}
 	})
 	mux.HandleFunc("GET /user/installations/77/repositories", func(w http.ResponseWriter, r *http.Request) {
 		g.asked.Add(1)
@@ -339,6 +360,8 @@ func TestAListThatRepeatsOrMisnamesIsCouldNotTell(t *testing.T) {
 		"a path":          {"acme/web", "acme/web/extra"},
 		"a space":         {"acme/web", "acme/ "},
 		"a leading space": {"acme/web", " acme/api"},
+		"a dot":           {"acme/web", "acme/."},
+		"two dots":        {"acme/web", "acme/.."},
 	} {
 		g := newSignInGitHub(t)
 		g.names = names
@@ -410,5 +433,69 @@ func TestTheAuthoriserAndItsAnswersRenderNoSecret(t *testing.T) {
 		if strings.Contains(rendered, "s3cret") {
 			t.Errorf("a secret rendered: %s", rendered)
 		}
+	}
+}
+
+// A NAME OF AN UNUSUAL BUT REAL SHAPE IS TAKEN: a managed user's owner with an
+// underscore, a repository with dots.
+func TestAnUnusualButRealNameIsTaken(t *testing.T) {
+	t.Parallel()
+
+	g := newSignInGitHub(t)
+	g.names = []string{"mona_acme/web", "acme/web.github.io", "acme/.github"}
+	if got, err := g.auth().VisibleRepositories(t.Context(), UserToken{Access: "ghu_person"}); err != nil ||
+		len(got) != 3 {
+		t.Errorf("names of real shapes: %v, %v", got, err)
+	}
+}
+
+// A REPOSITORY LISTED BY TWO INSTALLATIONS, OR INSTALLATIONS WITHOUT THEIR ARRAY,
+// IS COULD-NOT-TELL.
+func TestInstallationsThatOverlapOrLackTheirArrayAreCouldNotTell(t *testing.T) {
+	t.Parallel()
+
+	g := newSignInGitHub(t)
+	g.names = []string{"acme/web"}
+	g.secondRepos = []string{"ACME/web"}
+	if got, err := g.auth().VisibleRepositories(t.Context(), UserToken{Access: "ghu_person"}); err == nil {
+		t.Errorf("a repository two installations list: %v; want could-not-tell", got)
+	}
+
+	for _, body := range []string{`{"total_count":0}`, `{"total_count":1,"installations":[{"id":77}],` +
+		`"installations":[]}`} {
+		g := newSignInGitHub(t)
+		g.installationsJSON = body
+		if got, err := g.auth().VisibleRepositories(t.Context(), UserToken{Access: "ghu_person"}); err == nil {
+			t.Errorf("installations answered %s: %v; want could-not-tell", body, got)
+		}
+	}
+}
+
+// A TOKEN ANSWER THAT NAMES A MEMBER TWICE IS CONTRADICTORY: a spent refresh token
+// beside a token named and then emptied refuses nobody.
+func TestATokenAnswerThatNamesAMemberTwiceIsCouldNotTell(t *testing.T) {
+	t.Parallel()
+
+	g := newSignInGitHub(t)
+	g.tokenBody = `{"access_token":"ghu_x","error":"bad_refresh_token","ACCESS_TOKEN":""}`
+	if _, err := g.auth().Refresh(t.Context(), UserToken{Access: "x", Refresh: "ghr_live"}, time.Now()); err == nil ||
+		errors.Is(err, ErrSignInAgain) {
+		t.Errorf("a contradictory refresh answer: %v; want could-not-tell", err)
+	}
+}
+
+// A TOKEN ANSWER SERIALISED OR LOGGED RENDERS NOTHING OF ITS TOKENS.
+func TestATokenAnswerSerialisedRendersNoSecret(t *testing.T) {
+	t.Parallel()
+
+	a := tokenAnswer{AccessToken: "s3cret-access", RefreshToken: "s3cret-refresh"}
+	body, err := json.Marshal(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logged strings.Builder
+	slog.New(slog.NewJSONHandler(&logged, nil)).Info("x", "answer", a)
+	if strings.Contains(string(body), "s3cret") || strings.Contains(logged.String(), "s3cret") {
+		t.Errorf("a token answer rendered its tokens: %s %s", body, logged.String())
 	}
 }

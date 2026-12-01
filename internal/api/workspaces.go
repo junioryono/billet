@@ -290,17 +290,23 @@ func (o *WorkspaceOps) Resume(ctx context.Context, g *webauth.Grant, id string) 
 // of 2026-12-01 on #517), and suspend keeps everything.
 func (o *WorkspaceOps) Remove(ctx context.Context, g *webauth.Grant, id string, discard bool,
 ) (WorkspaceResponse, *Refusal) {
+	owner, refused := o.owner(g)
+	if refused != nil {
+		return WorkspaceResponse{}, refused
+	}
+
+	ws, refused := o.own(ctx, owner, id)
+	if refused != nil {
+		return WorkspaceResponse{}, refused
+	}
+
+	// ALREADY ASKED FOR, OR UNDER WAY: the removal stands as it was accepted, and
+	// asking again neither reads the checkout nor records anything.
+	if ws.Request == workspace.RequestDestroy || ws.State == workspace.StateDestroying {
+		return workspaceResponse(&ws), nil
+	}
+
 	if !discard {
-		owner, refused := o.owner(g)
-		if refused != nil {
-			return WorkspaceResponse{}, refused
-		}
-
-		ws, refused := o.own(ctx, owner, id)
-		if refused != nil {
-			return WorkspaceResponse{}, refused
-		}
-
 		if refused := o.unsaved(ctx, &ws); refused != nil {
 			return WorkspaceResponse{}, refused
 		}
@@ -313,10 +319,8 @@ func (o *WorkspaceOps) Remove(ctx context.Context, g *webauth.Grant, id string, 
 // nowhere else, naming it as the guest reports it, or whose checkout cannot be
 // read.
 func (o *WorkspaceOps) unsaved(ctx context.Context, ws *workspace.Workspace) *Refusal {
-	// ALREADY BEING REMOVED, OR GONE: asking again loses nothing more, so a removal
-	// asked twice answers as the first did.
-	if ws.State == workspace.StateDestroying || ws.State == workspace.StateDestroyed ||
-		ws.State == workspace.StateFailed {
+	// GONE: nothing is left to lose.
+	if ws.State == workspace.StateDestroyed || ws.State == workspace.StateFailed {
 		return nil
 	}
 

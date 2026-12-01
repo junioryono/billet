@@ -557,6 +557,21 @@ func (s *Server) lose(ctx context.Context, row *Session, by string) {
 	s.endTokensOf(ctx, row.SubjectID, madeBy, by)
 }
 
+// appendNew is ids and then those of more it does not hold already.
+func appendNew(ids, more []string) []string {
+	have := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		have[id] = true
+	}
+	for _, id := range more {
+		if !have[id] {
+			ids = append(ids, id)
+		}
+	}
+
+	return ids
+}
+
 // dropPerson drops every GitHub session of a person this process holds: GitHub
 // ended their access, which no session of theirs outlives here, each signing in
 // again to be proved afresh.
@@ -720,8 +735,12 @@ func (s *Server) Watch(ctx context.Context) {
 			} else {
 				tSince, tAfter = s.lookTokens(tick, tSince, tAfter, now)
 				if tLeft != nil || now.Sub(tReconciled) >= reconcileEvery {
+					// WHAT A CUT PASS LEFT, THEN WHAT IS IN FLIGHT NOW: a row that keeps
+					// failing never keeps a grant that came into flight since unread.
 					ids := tLeft
-					if ids == nil {
+					if ids != nil {
+						ids = appendNew(ids, s.inflight.ids())
+					} else {
 						ids = s.inflight.ids()
 					}
 					if tLeft = s.reconcileTokens(tick, now, ids); tLeft == nil {
@@ -767,7 +786,7 @@ func (s *Server) Watch(ctx context.Context) {
 // past which it reads nothing.
 type reconciliation struct {
 	after, last string
-	// cuts is how many passes in a row the phase's budget ended at this page: past
+	// cuts is how many passes in a row the phase's budget ended at this page: at
 	// maxCuts the pass is begun again, so a page that keeps running long never
 	// keeps the ranges before it from being read again.
 	cuts int
@@ -840,7 +859,7 @@ func (s *Server) reconcile(ctx context.Context, now time.Time, pass *reconciliat
 			// keeps running long fails the pass, which then starts over.
 			if ctx.Err() != nil {
 				pass.cuts++
-				if pass.cuts > maxCuts {
+				if pass.cuts >= maxCuts {
 					return reconcileFailed
 				}
 

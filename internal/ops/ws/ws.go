@@ -105,6 +105,10 @@ func list(ctx context.Context, env cli.Env, args []string) error {
 	if err := cl.do(ctx, http.MethodGet, path, nil, &out); err != nil {
 		return err
 	}
+	// A LIST WITHOUT ITS ARRAY is not an empty one.
+	if out.Workspaces == nil {
+		return errors.New("the control plane's list of your workspaces is not one; try again")
+	}
 
 	if *c.asJSON {
 		return printJSON(env.Stdout, out)
@@ -261,6 +265,10 @@ func request(ctx context.Context, env cli.Env, fs *flag.FlagSet, args []string, 
 	var ws apiwire.WorkspaceResponse
 	if err := cl.do(ctx, method, path, nil, &ws); err != nil {
 		return err
+	}
+	// AN ANSWER FOR ANOTHER WORKSPACE, OR NONE, is not this request's.
+	if ws.ID != id {
+		return fmt.Errorf("the control plane's answer to %s names %q; whether it was recorded is not known", verb, ws.ID)
 	}
 
 	words := map[string]string{"suspend": "Recorded a suspend of %s (%s); the control plane carries it out.",

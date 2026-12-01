@@ -379,6 +379,17 @@ func (s *Server) startSession(w http.ResponseWriter, r *http.Request, p webauth.
 	p.SessionID = id
 	s.hold(id, &live{grant: webauth.NewGrant(s.base, p, scope, expires), token: token, checkedAt: proved}) //nolint:contextcheck // a grant lives as long as the edge, not the request that made it
 
+	// PROVED BEFORE GITHUB ENDED THE PERSON'S ACCESS, which another session learnt
+	// while this one was being read: asked once held, so a fence set at any time
+	// before now is seen, the session is ended, and no cookie is sent.
+	if p.Kind == webauth.KindGitHub && s.lostSince(p.SubjectID, proved) {
+		s.revoke(r.Context(), &Session{ID: id}, "github: the person's access ended as they signed in")
+		api.WriteError(w, http.StatusForbidden, api.CodeForbidden,
+			"GitHub ended your access while you were signing in; sign in again")
+
+		return
+	}
+
 	http.SetCookie(w, s.cookies.Session(secret, now, expires))
 	http.SetCookie(w, s.cookies.CSRF(csrf, now, expires))
 	s.opts.Log.Info("signed in", "kind", p.Kind, "subject", p.Subject, "session", id)
