@@ -7,22 +7,24 @@
 -- name: CurrentSecretKey :one
 -- The key new data keys are wrapped under. sql.ErrNoRows is a ledger that has never
 -- had one.
-SELECT id, created_at
+SELECT id, fingerprint, created_at
   FROM secret_keys
  WHERE state = 'current';
 
 -- name: ListSecretKeys :many
--- Every key the ledger has named, oldest first: what a ring loads, a backup carries
--- and `billet workspaces secrets key status` compares with the files.
-SELECT id, state, created_by, created_at, retired_at
+-- Every key the ledger has named, oldest first: what a ring checks a key file
+-- against, a backup carries and `billet workspaces secrets key status` compares with
+-- the files.
+SELECT id, fingerprint, state, created_by, created_at, retired_at
   FROM secret_keys
  ORDER BY created_at, id;
 
 -- name: InsertSecretKey :exec
 -- A key made and durably written outside the ledger, recorded only after its file
--- is durable. At most one is current, which the partial unique index holds.
-INSERT INTO secret_keys (id, state, created_by, created_at)
-VALUES (@id, @state, @created_by, @created_at);
+-- is durable, with the fingerprint that commits to it. At most one is current, which
+-- the partial unique index holds.
+INSERT INTO secret_keys (id, fingerprint, state, created_by, created_at)
+VALUES (@id, @fingerprint, @state, @created_by, @created_at);
 
 -- name: SetSecretKeyState :execrows
 -- Moves one key from one state to another, once: the count says whether it was
@@ -153,26 +155,53 @@ SELECT repository_id, repository
  ORDER BY repository_id;
 
 -- name: ResolveWorkspaceSecrets :many
--- Every standing value a workspace receives, with the data key each is sealed
--- under: an owner's on a repository its list names, the repository's own, and an
--- organisation's on all its repositories or on one its list names. A declaration
--- with no value yet is not delivered. Which one wins a name is the caller's
--- (workspacesecret.ScopeKind.Narrower).
-SELECT s.id, s.scope_kind, s.scope_id, s.target_kind, s.name, s.confirmed, s.version, s.data_key_id, s.sealed,
-       s.value_state, s.stale_reason, s.value_at, d.key_id, d.wrapped
-  FROM workspace_secrets s
-  JOIN secret_data_keys d ON d.id = s.data_key_id
- WHERE s.removed_at = '' AND s.value_state <> 'unset'
-   AND d.scope_kind = s.scope_kind AND d.scope_id = s.scope_id
-   AND ((s.scope_kind = 'owner' AND s.scope_id = CAST(@owner_scope AS TEXT)
+-- Every standing value a workspace receives, without its ciphertext: an owner's on a
+-- repository its list names, the repository's own, and an organisation's on all its
+-- repositories or on one its list names. Only a value that is current or stale is
+-- delivered.
+--
+-- ONE STATEMENT, THE WORKSPACE INCLUDED: the workspace's eligibility (open, its
+-- owner's ids recorded) and its scopes are read from its own row here, so no
+-- termination committed between two statements can make a result that held at no
+-- instant. The data key is a LEFT JOIN: a value whose data key is missing or another
+-- scope's still competes for its name, so a broken narrower value is refused rather
+-- than replaced by a wider one. Which one wins a name is the caller's
+-- (workspacesecret.ScopeKind.Narrower), and only the winners' ciphertexts are read,
+-- by ReadSealedWorkspaceSecrets.
+SELECT s.id, s.scope_kind, s.scope_id, s.target_kind, s.name, s.confirmed, s.version, s.data_key_id,
+       CAST(LENGTH(s.sealed) AS BIGINT) AS sealed_length, s.value_state, s.stale_reason, s.value_at,
+       COALESCE(d.key_id, '') AS key_id, COALESCE(d.wrapped, '') AS wrapped
+  FROM workspaces w
+  JOIN workspace_secrets s ON s.removed_at = '' AND s.value_state IN ('current', 'stale')
+  LEFT JOIN secret_data_keys d ON d.id = s.data_key_id AND d.scope_kind = s.scope_kind AND d.scope_id = s.scope_id
+ WHERE w.id = @workspace_id AND w.state NOT IN ('destroyed', 'failed')
+   AND w.owner_id > 0 AND w.organisation_id > 0 AND w.repository_id > 0
+   AND ((s.scope_kind = 'owner'
+         AND s.scope_id = CAST(w.organisation_id AS TEXT) || ':' || CAST(w.owner_id AS TEXT)
          AND EXISTS (SELECT 1 FROM workspace_secret_repositories r
-                      WHERE r.secret_id = s.id AND r.repository_id = CAST(@repository_id AS BIGINT)))
-     OR (s.scope_kind = 'repository' AND s.scope_id = CAST(@repository_scope AS TEXT))
-     OR (s.scope_kind = 'organisation' AND s.scope_id = CAST(@organisation_scope AS TEXT)
+                      WHERE r.secret_id = s.id AND r.repository_id = w.repository_id))
+     OR (s.scope_kind = 'repository' AND s.scope_id = CAST(w.repository_id AS TEXT))
+     OR (s.scope_kind = 'organisation' AND s.scope_id = CAST(w.organisation_id AS TEXT)
          AND (s.repository_policy = 'all'
               OR EXISTS (SELECT 1 FROM workspace_secret_repositories r
-                          WHERE r.secret_id = s.id AND r.repository_id = CAST(@repository_id AS BIGINT)))))
+                          WHERE r.secret_id = s.id AND r.repository_id = w.repository_id))))
  ORDER BY s.target_kind, s.name, s.scope_kind;
+
+-- name: ReadSealedWorkspaceSecrets :many
+-- The ciphertexts of the values ResolveWorkspaceSecrets chose for one workspace, by
+-- their ids packed end to end (32 characters each), and only while that workspace is
+-- still open: a value changed or removed since, or a workspace ended since, comes
+-- back different or not at all, which the caller reads as a resolution to ask again.
+WITH RECURSIVE ids (id, rest) AS (
+    SELECT SUBSTR(CAST(@packed AS TEXT), 1, 32), SUBSTR(CAST(@packed AS TEXT), 33)
+    UNION ALL
+    SELECT SUBSTR(rest, 1, 32), SUBSTR(rest, 33) FROM ids WHERE rest != ''
+)
+SELECT s.id, s.version, s.sealed
+  FROM workspace_secrets s
+ WHERE s.id IN (SELECT id FROM ids) AND s.removed_at = ''
+   AND EXISTS (SELECT 1 FROM workspaces w
+                WHERE w.id = @workspace_id AND w.state NOT IN ('destroyed', 'failed'));
 
 -- name: InsertWorkspaceSecretEvent :exec
 -- One audit event, in the transaction of what it records. Names, never a value.

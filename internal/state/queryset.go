@@ -299,8 +299,9 @@ type ReadOps interface {
 		arg ledgerdb.ListWorkspaceSecretsParams) ([]ledgerdb.ListWorkspaceSecretsRow, error)
 	ReadSecretDataKey(ctx context.Context, arg ledgerdb.ReadSecretDataKeyParams) (ledgerdb.ReadSecretDataKeyRow, error)
 	ReadWorkspaceSecret(ctx context.Context, id string) (ledgerdb.ReadWorkspaceSecretRow, error)
-	ResolveWorkspaceSecrets(ctx context.Context,
-		arg ledgerdb.ResolveWorkspaceSecretsParams) ([]ledgerdb.ResolveWorkspaceSecretsRow, error)
+	ResolveWorkspaceSecrets(ctx context.Context, workspaceID string) ([]ledgerdb.ResolveWorkspaceSecretsRow, error)
+	ReadSealedWorkspaceSecrets(ctx context.Context,
+		arg ledgerdb.ReadSealedWorkspaceSecretsParams) ([]ledgerdb.ReadSealedWorkspaceSecretsRow, error)
 }
 
 // WriteOps is ReadOps plus every generated query that mutates.

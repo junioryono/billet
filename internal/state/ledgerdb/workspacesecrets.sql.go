@@ -25,14 +25,15 @@ func (q *Queries) CountDataKeysUnder(ctx context.Context, keyID string) (int64, 
 
 const currentSecretKey = `-- name: CurrentSecretKey :one
 
-SELECT id, created_at
+SELECT id, fingerprint, created_at
   FROM secret_keys
  WHERE state = 'current'
 `
 
 type CurrentSecretKeyRow struct {
-	ID        string
-	CreatedAt string
+	ID          string
+	Fingerprint string
+	CreatedAt   string
 }
 
 // Workspace secrets (migration 89, #1008): the registry of the keys that wrap
@@ -45,7 +46,7 @@ type CurrentSecretKeyRow struct {
 func (q *Queries) CurrentSecretKey(ctx context.Context) (CurrentSecretKeyRow, error) {
 	row := q.db.QueryRowContext(ctx, currentSecretKey)
 	var i CurrentSecretKeyRow
-	err := row.Scan(&i.ID, &i.CreatedAt)
+	err := row.Scan(&i.ID, &i.Fingerprint, &i.CreatedAt)
 	return i, err
 }
 
@@ -116,22 +117,25 @@ func (q *Queries) InsertSecretDataKey(ctx context.Context, arg InsertSecretDataK
 }
 
 const insertSecretKey = `-- name: InsertSecretKey :exec
-INSERT INTO secret_keys (id, state, created_by, created_at)
-VALUES ($1, $2, $3, $4)
+INSERT INTO secret_keys (id, fingerprint, state, created_by, created_at)
+VALUES ($1, $2, $3, $4, $5)
 `
 
 type InsertSecretKeyParams struct {
-	ID        string
-	State     string
-	CreatedBy string
-	CreatedAt string
+	ID          string
+	Fingerprint string
+	State       string
+	CreatedBy   string
+	CreatedAt   string
 }
 
 // A key made and durably written outside the ledger, recorded only after its file
-// is durable. At most one is current, which the partial unique index holds.
+// is durable, with the fingerprint that commits to it. At most one is current, which
+// the partial unique index holds.
 func (q *Queries) InsertSecretKey(ctx context.Context, arg InsertSecretKeyParams) error {
 	_, err := q.db.ExecContext(ctx, insertSecretKey,
 		arg.ID,
+		arg.Fingerprint,
 		arg.State,
 		arg.CreatedBy,
 		arg.CreatedAt,
@@ -295,13 +299,14 @@ func (q *Queries) ListSecretDataKeys(ctx context.Context) ([]ListSecretDataKeysR
 }
 
 const listSecretKeys = `-- name: ListSecretKeys :many
-SELECT id, state, created_by, created_at, retired_at
+SELECT id, fingerprint, state, created_by, created_at, retired_at
   FROM secret_keys
  ORDER BY created_at, id
 `
 
-// Every key the ledger has named, oldest first: what a ring loads, a backup carries
-// and `billet workspaces secrets key status` compares with the files.
+// Every key the ledger has named, oldest first: what a ring checks a key file
+// against, a backup carries and `billet workspaces secrets key status` compares with
+// the files.
 func (q *Queries) ListSecretKeys(ctx context.Context) ([]SecretKey, error) {
 	rows, err := q.db.QueryContext(ctx, listSecretKeys)
 	if err != nil {
@@ -313,6 +318,7 @@ func (q *Queries) ListSecretKeys(ctx context.Context) ([]SecretKey, error) {
 		var i SecretKey
 		if err := rows.Scan(
 			&i.ID,
+			&i.Fingerprint,
 			&i.State,
 			&i.CreatedBy,
 			&i.CreatedAt,
@@ -504,6 +510,57 @@ func (q *Queries) ListWorkspaceSecrets(ctx context.Context, arg ListWorkspaceSec
 	return items, nil
 }
 
+const readSealedWorkspaceSecrets = `-- name: ReadSealedWorkspaceSecrets :many
+WITH RECURSIVE ids (id, rest) AS (
+    SELECT SUBSTR(CAST($2 AS TEXT), 1, 32), SUBSTR(CAST($2 AS TEXT), 33)
+    UNION ALL
+    SELECT SUBSTR(rest, 1, 32), SUBSTR(rest, 33) FROM ids WHERE rest != ''
+)
+SELECT s.id, s.version, s.sealed
+  FROM workspace_secrets s
+ WHERE s.id IN (SELECT id FROM ids) AND s.removed_at = ''
+   AND EXISTS (SELECT 1 FROM workspaces w
+                WHERE w.id = $1 AND w.state NOT IN ('destroyed', 'failed'))
+`
+
+type ReadSealedWorkspaceSecretsParams struct {
+	WorkspaceID string
+	Packed      string
+}
+
+type ReadSealedWorkspaceSecretsRow struct {
+	ID      string
+	Version int64
+	Sealed  string
+}
+
+// The ciphertexts of the values ResolveWorkspaceSecrets chose for one workspace, by
+// their ids packed end to end (32 characters each), and only while that workspace is
+// still open: a value changed or removed since, or a workspace ended since, comes
+// back different or not at all, which the caller reads as a resolution to ask again.
+func (q *Queries) ReadSealedWorkspaceSecrets(ctx context.Context, arg ReadSealedWorkspaceSecretsParams) ([]ReadSealedWorkspaceSecretsRow, error) {
+	rows, err := q.db.QueryContext(ctx, readSealedWorkspaceSecrets, arg.WorkspaceID, arg.Packed)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ReadSealedWorkspaceSecretsRow
+	for rows.Next() {
+		var i ReadSealedWorkspaceSecretsRow
+		if err := rows.Scan(&i.ID, &i.Version, &i.Sealed); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const readSecretDataKey = `-- name: ReadSecretDataKey :one
 SELECT id, key_id, wrapped, created_at, rewrapped_at
   FROM secret_data_keys
@@ -625,59 +682,58 @@ func (q *Queries) RemoveWorkspaceSecret(ctx context.Context, arg RemoveWorkspace
 }
 
 const resolveWorkspaceSecrets = `-- name: ResolveWorkspaceSecrets :many
-SELECT s.id, s.scope_kind, s.scope_id, s.target_kind, s.name, s.confirmed, s.version, s.data_key_id, s.sealed,
-       s.value_state, s.stale_reason, s.value_at, d.key_id, d.wrapped
-  FROM workspace_secrets s
-  JOIN secret_data_keys d ON d.id = s.data_key_id
- WHERE s.removed_at = '' AND s.value_state <> 'unset'
-   AND d.scope_kind = s.scope_kind AND d.scope_id = s.scope_id
-   AND ((s.scope_kind = 'owner' AND s.scope_id = CAST($1 AS TEXT)
+SELECT s.id, s.scope_kind, s.scope_id, s.target_kind, s.name, s.confirmed, s.version, s.data_key_id,
+       CAST(LENGTH(s.sealed) AS BIGINT) AS sealed_length, s.value_state, s.stale_reason, s.value_at,
+       COALESCE(d.key_id, '') AS key_id, COALESCE(d.wrapped, '') AS wrapped
+  FROM workspaces w
+  JOIN workspace_secrets s ON s.removed_at = '' AND s.value_state IN ('current', 'stale')
+  LEFT JOIN secret_data_keys d ON d.id = s.data_key_id AND d.scope_kind = s.scope_kind AND d.scope_id = s.scope_id
+ WHERE w.id = $1 AND w.state NOT IN ('destroyed', 'failed')
+   AND w.owner_id > 0 AND w.organisation_id > 0 AND w.repository_id > 0
+   AND ((s.scope_kind = 'owner'
+         AND s.scope_id = CAST(w.organisation_id AS TEXT) || ':' || CAST(w.owner_id AS TEXT)
          AND EXISTS (SELECT 1 FROM workspace_secret_repositories r
-                      WHERE r.secret_id = s.id AND r.repository_id = CAST($2 AS BIGINT)))
-     OR (s.scope_kind = 'repository' AND s.scope_id = CAST($3 AS TEXT))
-     OR (s.scope_kind = 'organisation' AND s.scope_id = CAST($4 AS TEXT)
+                      WHERE r.secret_id = s.id AND r.repository_id = w.repository_id))
+     OR (s.scope_kind = 'repository' AND s.scope_id = CAST(w.repository_id AS TEXT))
+     OR (s.scope_kind = 'organisation' AND s.scope_id = CAST(w.organisation_id AS TEXT)
          AND (s.repository_policy = 'all'
               OR EXISTS (SELECT 1 FROM workspace_secret_repositories r
-                          WHERE r.secret_id = s.id AND r.repository_id = CAST($2 AS BIGINT)))))
+                          WHERE r.secret_id = s.id AND r.repository_id = w.repository_id))))
  ORDER BY s.target_kind, s.name, s.scope_kind
 `
 
-type ResolveWorkspaceSecretsParams struct {
-	OwnerScope        string
-	RepositoryID      int64
-	RepositoryScope   string
-	OrganisationScope string
-}
-
 type ResolveWorkspaceSecretsRow struct {
-	ID          string
-	ScopeKind   string
-	ScopeID     string
-	TargetKind  string
-	Name        string
-	Confirmed   int64
-	Version     int64
-	DataKeyID   string
-	Sealed      string
-	ValueState  string
-	StaleReason string
-	ValueAt     string
-	KeyID       string
-	Wrapped     string
+	ID           string
+	ScopeKind    string
+	ScopeID      string
+	TargetKind   string
+	Name         string
+	Confirmed    int64
+	Version      int64
+	DataKeyID    string
+	SealedLength int64
+	ValueState   string
+	StaleReason  string
+	ValueAt      string
+	KeyID        string
+	Wrapped      string
 }
 
-// Every standing value a workspace receives, with the data key each is sealed
-// under: an owner's on a repository its list names, the repository's own, and an
-// organisation's on all its repositories or on one its list names. A declaration
-// with no value yet is not delivered. Which one wins a name is the caller's
-// (workspacesecret.ScopeKind.Narrower).
-func (q *Queries) ResolveWorkspaceSecrets(ctx context.Context, arg ResolveWorkspaceSecretsParams) ([]ResolveWorkspaceSecretsRow, error) {
-	rows, err := q.db.QueryContext(ctx, resolveWorkspaceSecrets,
-		arg.OwnerScope,
-		arg.RepositoryID,
-		arg.RepositoryScope,
-		arg.OrganisationScope,
-	)
+// Every standing value a workspace receives, without its ciphertext: an owner's on a
+// repository its list names, the repository's own, and an organisation's on all its
+// repositories or on one its list names. Only a value that is current or stale is
+// delivered.
+//
+// ONE STATEMENT, THE WORKSPACE INCLUDED: the workspace's eligibility (open, its
+// owner's ids recorded) and its scopes are read from its own row here, so no
+// termination committed between two statements can make a result that held at no
+// instant. The data key is a LEFT JOIN: a value whose data key is missing or another
+// scope's still competes for its name, so a broken narrower value is refused rather
+// than replaced by a wider one. Which one wins a name is the caller's
+// (workspacesecret.ScopeKind.Narrower), and only the winners' ciphertexts are read,
+// by ReadSealedWorkspaceSecrets.
+func (q *Queries) ResolveWorkspaceSecrets(ctx context.Context, workspaceID string) ([]ResolveWorkspaceSecretsRow, error) {
+	rows, err := q.db.QueryContext(ctx, resolveWorkspaceSecrets, workspaceID)
 	if err != nil {
 		return nil, err
 	}
@@ -694,7 +750,7 @@ func (q *Queries) ResolveWorkspaceSecrets(ctx context.Context, arg ResolveWorksp
 			&i.Confirmed,
 			&i.Version,
 			&i.DataKeyID,
-			&i.Sealed,
+			&i.SealedLength,
 			&i.ValueState,
 			&i.StaleReason,
 			&i.ValueAt,

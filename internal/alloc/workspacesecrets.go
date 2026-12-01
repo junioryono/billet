@@ -66,13 +66,15 @@ const (
 	SecretKeyRetired SecretKeyState = "retired"
 )
 
-// SecretKey is one key the ledger has named: its id and where it is, never the key.
+// SecretKey is one key the ledger has named: its id, the fingerprint that commits to
+// it, and where it is, never the key.
 type SecretKey struct {
-	ID        string
-	State     SecretKeyState
-	CreatedBy string
-	CreatedAt string
-	RetiredAt string
+	ID          string
+	Fingerprint string
+	State       SecretKeyState
+	CreatedBy   string
+	CreatedAt   string
+	RetiredAt   string
 }
 
 // SecretSource is where a declaration's value comes from.
@@ -201,8 +203,8 @@ func (a *Allocator) SecretKeys(ctx context.Context) ([]SecretKey, error) {
 		for i := range rows {
 			r := &rows[i]
 
-			out = append(out, SecretKey{ID: r.ID, State: SecretKeyState(r.State), CreatedBy: r.CreatedBy,
-				CreatedAt: r.CreatedAt, RetiredAt: r.RetiredAt})
+			out = append(out, SecretKey{ID: r.ID, Fingerprint: r.Fingerprint, State: SecretKeyState(r.State),
+				CreatedBy: r.CreatedBy, CreatedAt: r.CreatedAt, RetiredAt: r.RetiredAt})
 		}
 
 		return nil
@@ -239,9 +241,11 @@ func (a *Allocator) CurrentSecretKey(ctx context.Context) (string, error) {
 // RegisterSecretKey records a key whose file the caller has already written durably
 // as the current one. It refuses when another is current: the caller lost a race to
 // make the first key, and its file is left, never removed, for an operator to see.
-func (a *Allocator) RegisterSecretKey(ctx context.Context, id, by string) error {
-	if err := checkHexID(id); err != nil {
-		return fmt.Errorf("%w: %w", ErrSecretKeyRefused, err)
+// fingerprint commits to the key (secretkeys.Fingerprint), so a key file is held to it
+// before anything reports the key held or seals under it.
+func (a *Allocator) RegisterSecretKey(ctx context.Context, id, fingerprint, by string) error {
+	if err := checkKeyIdentity(id, fingerprint); err != nil {
+		return err
 	}
 
 	if strings.TrimSpace(by) == "" {
@@ -262,7 +266,7 @@ func (a *Allocator) RegisterSecretKey(ctx context.Context, id, by string) error 
 		}
 
 		if err := q.InsertSecretKey(ctx, ledgerdb.InsertSecretKeyParams{
-			ID: id, State: string(SecretKeyCurrent), CreatedBy: by, CreatedAt: ts(a.now()),
+			ID: id, Fingerprint: fingerprint, State: string(SecretKeyCurrent), CreatedBy: by, CreatedAt: ts(a.now()),
 		}); err != nil {
 			return fmt.Errorf("alloc: record secret key %s: %w", id, err)
 		}
@@ -275,10 +279,13 @@ func (a *Allocator) RegisterSecretKey(ctx context.Context, id, by string) error 
 // RotateSecretKey makes toID, whose file the caller has already written durably, the
 // current key, and re-wraps every data key under it in the same transaction; the
 // key it replaces becomes previous. No value is touched. It answers how many data
-// keys were re-wrapped.
-func (a *Allocator) RotateSecretKey(ctx context.Context, toID, by string, sealer SecretSealer) (int, error) {
-	if err := checkHexID(toID); err != nil {
-		return 0, fmt.Errorf("%w: %w", ErrSecretKeyRefused, err)
+// keys were re-wrapped. fingerprint commits to the new key, as RegisterSecretKey's
+// does.
+func (a *Allocator) RotateSecretKey(ctx context.Context, toID, fingerprint, by string, sealer SecretSealer) (int,
+	error,
+) {
+	if err := checkKeyIdentity(toID, fingerprint); err != nil {
+		return 0, err
 	}
 
 	if strings.TrimSpace(by) == "" || sealer == nil {
@@ -348,7 +355,7 @@ func (a *Allocator) RotateSecretKey(ctx context.Context, toID, by string, sealer
 		}
 
 		if err := q.InsertSecretKey(ctx, ledgerdb.InsertSecretKeyParams{
-			ID: toID, State: string(SecretKeyCurrent), CreatedBy: by, CreatedAt: now,
+			ID: toID, Fingerprint: fingerprint, State: string(SecretKeyCurrent), CreatedBy: by, CreatedAt: now,
 		}); err != nil {
 			return fmt.Errorf("alloc: record secret key %s: %w", toID, err)
 		}
@@ -640,7 +647,7 @@ func (a *Allocator) PutSecretValue(ctx context.Context, id string, v workspacese
 
 		return a.recordSecretEventTx(ctx, q, secretEvent{Kind: SecretEventValueSet, Scope: s.Scope, SecretID: s.ID,
 			Target: s.Target, Name: s.Name, Actor: by,
-			Detail: fmt.Sprintf("version %d, %d bytes", version, v.Len())})
+			Detail: fmt.Sprintf("version %d", version)})
 	})
 
 	return version, err
@@ -808,6 +815,12 @@ func (a *Allocator) ListWorkspaceSecrets(ctx context.Context, scope *workspacese
 ) {
 	params := ledgerdb.ListWorkspaceSecretsParams{MaxRows: int64(max(limit, 1))}
 	if scope != nil {
+		// A SCOPE THAT NAMES NO ONE IS REFUSED, never read as every scope: its empty
+		// kind is the query's wildcard.
+		if err := scope.Validate(); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrSecretRefused, err)
+		}
+
 		params.ScopeKind, params.ScopeID = string(scope.Kind), scope.ID()
 	}
 
@@ -891,6 +904,10 @@ func (a *Allocator) SecretEvents(ctx context.Context, scope *workspacesecret.Sco
 ) {
 	params := ledgerdb.ListWorkspaceSecretEventsParams{MaxRows: int64(max(limit, 1))}
 	if scope != nil {
+		if err := scope.Validate(); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrSecretRefused, err)
+		}
+
 		params.ScopeKind, params.ScopeID = string(scope.Kind), scope.ID()
 	}
 
@@ -963,17 +980,26 @@ type WorkspaceSecrets struct {
 	Refused []RefusedSecret
 }
 
+// ErrSecretsMoved is a resolution whose values changed, or whose workspace ended,
+// between choosing the values and reading their ciphertexts: nothing was answered,
+// and asking again resolves what holds now.
+var ErrSecretsMoved = errors.New("alloc: the workspace's secrets changed while they were resolved; ask again")
+
 // ResolveWorkspaceSecrets is the union a workspace receives: its owner's secrets on
 // its repository, its repository's, and its organisation's, a narrower scope winning
 // by name; each still sealed, and each held again to the rules a declaration is. A
 // workspace that has ended, or whose owner was never recorded by GitHub's ids,
-// receives nothing.
+// receives nothing. A value whose data key is missing is refused for its name, never
+// replaced by a wider scope's, and a union past workspacesecret.MaxUnion is refused
+// whole before any ciphertext is read.
 func (a *Allocator) ResolveWorkspaceSecrets(ctx context.Context, workspaceID string) (WorkspaceSecrets, error) {
 	var out WorkspaceSecrets
 
 	err := a.db.View(ctx, func(tx querier) error {
 		q := state.ReadQueries(tx)
 
+		// THE REFUSALS SAID PRECISELY; what is delivered is decided by the one
+		// statement below, which reads the workspace's eligibility again itself.
 		row, err := q.ReadWorkspace(ctx, workspaceID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("%w: %s", ErrWorkspaceNotFound, workspaceID)
@@ -983,7 +1009,7 @@ func (a *Allocator) ResolveWorkspaceSecrets(ctx context.Context, workspaceID str
 			return fmt.Errorf("alloc: read workspace %s: %w", workspaceID, err)
 		}
 
-		if workspace.State(row.State).Terminal() {
+		if st := workspace.State(row.State); !st.Valid() || st.Terminal() {
 			return fmt.Errorf("%w: workspace %s is %s, and receives no secret", ErrWorkspaceRefused, row.ID, row.State)
 		}
 
@@ -992,17 +1018,51 @@ func (a *Allocator) ResolveWorkspaceSecrets(ctx context.Context, workspaceID str
 				"can be judged to reach it", ErrWorkspaceRefused, row.ID)
 		}
 
-		rows, err := q.ResolveWorkspaceSecrets(ctx, ledgerdb.ResolveWorkspaceSecretsParams{
-			OwnerScope:        workspacesecret.Owner(row.OrganisationID, row.OwnerID).ID(),
-			RepositoryScope:   workspacesecret.Repository(row.RepositoryID).ID(),
-			OrganisationScope: workspacesecret.Organisation(row.OrganisationID).ID(),
-			RepositoryID:      row.RepositoryID,
-		})
+		rows, err := q.ResolveWorkspaceSecrets(ctx, row.ID)
 		if err != nil {
 			return fmt.Errorf("alloc: resolve workspace %s's secrets: %w", row.ID, err)
 		}
 
-		out = narrowest(rows)
+		chosen, err := narrowest(rows)
+		if err != nil {
+			return err
+		}
+
+		if len(chosen.Secrets) == 0 {
+			out = chosen
+
+			return nil
+		}
+
+		ids := make([]string, 0, len(chosen.Secrets))
+		for i := range chosen.Secrets {
+			ids = append(ids, chosen.Secrets[i].ID)
+		}
+
+		sealed, err := q.ReadSealedWorkspaceSecrets(ctx, ledgerdb.ReadSealedWorkspaceSecretsParams{
+			WorkspaceID: row.ID, Packed: strings.Join(ids, ""),
+		})
+		if err != nil {
+			return fmt.Errorf("alloc: read workspace %s's sealed values: %w", row.ID, err)
+		}
+
+		byID := make(map[string]ledgerdb.ReadSealedWorkspaceSecretsRow, len(sealed))
+		for _, s := range sealed {
+			byID[s.ID] = s
+		}
+
+		for i := range chosen.Secrets {
+			s := &chosen.Secrets[i]
+
+			got, ok := byID[s.ID]
+			if !ok || got.Version != s.Version || got.Sealed == "" {
+				return fmt.Errorf("%w: %s %s", ErrSecretsMoved, s.Target, s.Name)
+			}
+
+			s.Sealed = got.Sealed
+		}
+
+		out = chosen
 
 		return nil
 	})
@@ -1010,12 +1070,25 @@ func (a *Allocator) ResolveWorkspaceSecrets(ctx context.Context, workspaceID str
 	return out, err
 }
 
-// narrowest keeps, for each target and name, the narrowest scope's value, and refuses
-// any row the rules refuse now.
-func narrowest(rows []ledgerdb.ResolveWorkspaceSecretsRow) WorkspaceSecrets {
+// sealOverhead is what sealing adds to a value: the nonce and the tag.
+const sealOverhead = 12 + 16
+
+// narrowest keeps, for each target and name, the narrowest scope's value, refuses
+// any row the rules refuse now and a winner with no usable data key, and refuses the
+// whole union past workspacesecret.MaxUnion. The values it answers carry no
+// ciphertext yet.
+func narrowest(rows []ledgerdb.ResolveWorkspaceSecretsRow) (WorkspaceSecrets, error) {
 	var out WorkspaceSecrets
 
-	won := map[string]int{}
+	type candidate struct {
+		secret SealedSecret
+		length int64
+		broken bool
+	}
+
+	won := map[string]candidate{}
+
+	var order []string
 
 	for i := range rows {
 		r := &rows[i]
@@ -1034,25 +1107,54 @@ func narrowest(rows []ledgerdb.ResolveWorkspaceSecretsRow) WorkspaceSecrets {
 			continue
 		}
 
-		s := SealedSecret{ID: r.ID, Scope: scope, Target: target, Name: r.Name, Confirmed: r.Confirmed == 1,
-			Version: r.Version, ValueState: SecretValueState(r.ValueState), StaleReason: r.StaleReason,
-			ValueAt: r.ValueAt, Wrapped: r.Wrapped, Sealed: r.Sealed,
-			DataKey: workspacesecret.DataKeyPlace{DataKeyID: r.DataKeyID, KeyID: r.KeyID, Scope: scope}}
+		c := candidate{
+			secret: SealedSecret{ID: r.ID, Scope: scope, Target: target, Name: r.Name, Confirmed: r.Confirmed == 1,
+				Version: r.Version, ValueState: SecretValueState(r.ValueState), StaleReason: r.StaleReason,
+				ValueAt: r.ValueAt, Wrapped: r.Wrapped,
+				DataKey: workspacesecret.DataKeyPlace{DataKeyID: r.DataKeyID, KeyID: r.KeyID, Scope: scope}},
+			length: r.SealedLength,
+			broken: r.KeyID == "" || r.Wrapped == "" || r.SealedLength == 0 ||
+				(r.ValueState != string(SecretCurrent) && r.ValueState != string(SecretStale)),
+		}
 
 		key := r.TargetKind + "\x00" + r.Name
 
-		i, ok := won[key]
+		held, ok := won[key]
 
 		switch {
 		case !ok:
-			won[key] = len(out.Secrets)
-			out.Secrets = append(out.Secrets, s)
-		case s.Scope.Kind.Narrower(out.Secrets[i].Scope.Kind):
-			out.Secrets[i] = s
+			won[key] = c
+			order = append(order, key)
+		case c.secret.Scope.Kind.Narrower(held.secret.Scope.Kind):
+			won[key] = c
 		}
 	}
 
-	return out
+	var total int64
+
+	for _, key := range order {
+		c := won[key]
+
+		// A BROKEN WINNER IS REFUSED FOR ITS NAME: a wider scope's value of the same
+		// name never stands in for a narrower one billet cannot open.
+		if c.broken {
+			out.Refused = append(out.Refused, RefusedSecret{ID: c.secret.ID, Scope: c.secret.Scope.String(),
+				Target: c.secret.Target, Name: c.secret.Name,
+				Why: "its value or the data key it is sealed under is missing, and no wider scope's stands in for it"})
+
+			continue
+		}
+
+		total += max(c.length*3/4-sealOverhead, 0)
+		out.Secrets = append(out.Secrets, c.secret)
+	}
+
+	if total > workspacesecret.MaxUnion {
+		return WorkspaceSecrets{}, fmt.Errorf("%w: %w: the workspace's secrets come to about %d bytes together, past %d",
+			ErrSecretRefused, workspacesecret.ErrValueTooLarge, total, workspacesecret.MaxUnion)
+	}
+
+	return out, nil
 }
 
 // secretEvent is one audit event to record.
@@ -1132,6 +1234,20 @@ func secretFrom(r ledgerdb.ReadWorkspaceSecretRow) (WorkspaceSecret, error) {
 		DeclaredBy: r.DeclaredBy, DeclaredAt: r.DeclaredAt, UpdatedBy: r.UpdatedBy, UpdatedAt: r.UpdatedAt,
 		RemovedBy: r.RemovedBy, RemovedAt: r.RemovedAt,
 	}, nil
+}
+
+// checkKeyIdentity refuses a key's id that is not 32 lowercase hexadecimal digits and
+// a fingerprint that is not 64.
+func checkKeyIdentity(id, fingerprint string) error {
+	if err := checkHexID(id); err != nil {
+		return fmt.Errorf("%w: %w", ErrSecretKeyRefused, err)
+	}
+
+	if len(fingerprint) != 64 || strings.Trim(fingerprint, "0123456789abcdef") != "" {
+		return fmt.Errorf("%w: a key's fingerprint is 64 lowercase hexadecimal digits", ErrSecretKeyRefused)
+	}
+
+	return nil
 }
 
 // checkHexID refuses anything but 32 lowercase hexadecimal digits.

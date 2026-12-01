@@ -109,7 +109,7 @@ func sealOne(t *testing.T, cfgPath, value string) string {
 	}
 
 	if _, err := a.PutSecretValue(t.Context(), s.ID, workspacesecret.NewValue([]byte(value)), "operator test",
-		app.SecretKeyRing(cfg, keysDeployment)); err != nil {
+		app.SecretKeyRing(t.Context(), cfg, keysDeployment, a)); err != nil {
 		t.Fatalf("PutSecretValue: %v", err)
 	}
 
@@ -149,7 +149,7 @@ func openStored(t *testing.T, cfgPath, secretID string) (string, error) {
 
 	dk := workspacesecret.DataKeyPlace{DataKeyID: dataKeyID, KeyID: keyID, Scope: s.Scope}
 
-	v, err := app.SecretKeyRing(cfg, keysDeployment).OpenValue(dk, wrapped, workspacesecret.ValuePlace{
+	v, err := app.SecretKeyRing(t.Context(), cfg, keysDeployment, a).OpenValue(dk, wrapped, workspacesecret.ValuePlace{
 		SecretID: s.ID, Scope: s.Scope, Target: s.Target, Name: s.Name, Version: s.Version, DataKeyID: dataKeyID,
 	}, sealed)
 
@@ -217,6 +217,18 @@ func TestALedgerWithoutItsKeysOpensNothingAndAnImportedArchiveOpensEverything(t 
 		t.Errorf("status on a host without the key: %v\n%s", err, out)
 	}
 
+	// A KEY THE LEDGER NAMES AND THIS HOST LACKS IS NEVER ANSWERED BY MINTING: init
+	// refuses, and writes no key file.
+	if out, err := runKeys(t, "secrets", "key", "init", "--config", otherCfg); !errors.Is(err,
+		app.ErrSecretKeyNotHeld) {
+		t.Errorf("init on a host without the ledger's key: %v\n%s", err, out)
+	}
+
+	if current, retired, err := secretkeys.Present(secretkeys.Dir(otherState)); err != nil ||
+		len(current)+len(retired) != 0 {
+		t.Errorf("init on a host without the ledger's key wrote %v %v (%v)", current, retired, err)
+	}
+
 	out, err = runKeys(t, "secrets", "key", "import", "--config", otherCfg, "--from", archive)
 	if err != nil || !strings.Contains(out, "imported secret key") {
 		t.Fatalf("key import: %v\n%s", err, out)
@@ -277,6 +289,96 @@ func TestARotatedKeyIsRetiredAsideAndTheValueStillOpens(t *testing.T) {
 	if out, err := runKeys(t, "secrets", "key", "retire", current[0], "--config", cfgPath); !errors.Is(err,
 		alloc.ErrSecretKeyRefused) {
 		t.Errorf("retiring the current key: %v\n%s", err, out)
+	}
+}
+
+// STATUS SAYS WHICH WAY A KEY IS NOT HELD: a file holding another key is a wrong key,
+// one that cannot be read is unreadable, and neither is ever called absent.
+func TestKeyStatusTellsAWrongKeyFromAnUnreadableOne(t *testing.T) {
+	cfgPath, stateDir := keyHostConfig(t, "")
+
+	if out, err := runKeys(t, "secrets", "key", "init", "--config", cfgPath); err != nil {
+		t.Fatalf("key init: %v\n%s", err, out)
+	}
+
+	current, _, err := secretkeys.Present(secretkeys.Dir(stateDir))
+	if err != nil || len(current) != 1 {
+		t.Fatalf("the keys: %v %v", current, err)
+	}
+
+	path := filepath.Join(secretkeys.Dir(stateDir), secretkeys.FileName(current[0]))
+
+	if err := os.Chmod(path, 0o640); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+
+	out, err := runKeys(t, "secrets", "key", "status", "--config", cfgPath)
+	if err == nil || !strings.Contains(out, "UNREADABLE") || strings.Contains(out, "ABSENT") {
+		t.Errorf("status of a key file its group can read: %v\n%s", err, out)
+	}
+
+	// ANOTHER KEY UNDER THE NAME, written as billet writes one.
+	k, err := secretkeys.NewKey()
+	if err != nil {
+		t.Fatalf("key: %v", err)
+	}
+
+	body, err := secretkeys.Encode(keysDeployment, current[0], k)
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+
+	if err := os.WriteFile(path, body, 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+
+	out, err = runKeys(t, "secrets", "key", "status", "--config", cfgPath)
+	if err == nil || !strings.Contains(out, "WRONG KEY") {
+		t.Errorf("status of a file holding another key: %v\n%s", err, out)
+	}
+
+	// AND NOTHING IS ROTATED PAST IT.
+	if out, err := runKeys(t, "secrets", "key", "rotate", "--config", cfgPath); !errors.Is(err,
+		app.ErrSecretKeyNotHeld) {
+		t.Errorf("rotating past a wrong current key: %v\n%s", err, out)
+	}
+}
+
+// AN EXPORT NEVER LANDS WHERE THE LEDGER'S ARCHIVES OR ITS IDENTITY DIRECTORY ARE.
+func TestAKeyExportIsRefusedBesideTheLedger(t *testing.T) {
+	cfgPath, stateDir := keyHostConfig(t, "")
+
+	if out, err := runKeys(t, "secrets", "key", "init", "--config", cfgPath); err != nil {
+		t.Fatalf("key init: %v\n%s", err, out)
+	}
+
+	// A STAND-IN FOR A DEPLOYMENT ARCHIVE: a directory holding its manifest.
+	backups := t.TempDir()
+	archive := filepath.Join(backups, "2026-11-30T00-00-00Z")
+
+	if err := os.Mkdir(archive, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(archive, "manifest.json"), []byte(`{"kind":"billet-deployment-backup",`+
+		`"schema":3,"deployment_id":"`+keysDeployment+`","created_at":"2026-11-30T00:00:00Z","files":[]}`),
+		0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	for name, to := range map[string]string{
+		"inside a deployment archive":        filepath.Join(archive, "keys"),
+		"a directory of deployment archives": backups,
+		"inside the identity directory":      filepath.Join(stateDir, "keys"),
+	} {
+		out, err := runKeys(t, "secrets", "key", "export", "--config", cfgPath, "--to", to)
+		if !errors.Is(err, app.ErrKeyArchivePlacement) {
+			t.Errorf("%s: %v\n%s", name, err, out)
+		}
 	}
 }
 

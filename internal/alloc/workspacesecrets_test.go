@@ -9,27 +9,55 @@ import (
 
 	"github.com/junioryono/billet/internal/durablefile"
 	"github.com/junioryono/billet/internal/secretkeys"
+	"github.com/junioryono/billet/internal/state/ledgerdb"
 	"github.com/junioryono/billet/internal/workspace"
 	"github.com/junioryono/billet/internal/workspacesecret"
 )
 
+// secretsDeployment is the deployment the tests' key files name: a key file names a
+// 32-digit identity.
+const secretsDeployment = "0123456789abcdef0123456789abcdef"
+
 // keyed is a ring with one key installed and registered as the ledger's current one,
-// as `billet workspaces secrets` makes the first.
-func keyed(t *testing.T, a *Allocator) (*secretkeys.Ring, string, string) {
+// as `billet workspaces secrets` makes the first, holding every key file to the
+// fingerprint this ledger recorded, as the control plane's ring does.
+func keyed(t *testing.T, a *Allocator) (secretkeys.Ring, string, string) {
 	t.Helper()
 
 	identity := t.TempDir()
-	ring := secretkeys.NewRing(identity, wsDeployment)
-	id := installKey(t, identity)
+	ring := ledgerRing(t, a, identity)
+	id, fp := installKey(t, identity)
 
-	if err := a.RegisterSecretKey(t.Context(), id, "operator test"); err != nil {
+	if err := a.RegisterSecretKey(t.Context(), id, fp, "operator test"); err != nil {
 		t.Fatalf("RegisterSecretKey: %v", err)
 	}
 
 	return ring, identity, id
 }
 
-func installKey(t *testing.T, identity string) string {
+// ledgerRing is a ring over identity whose fingerprints are a's registry's.
+func ledgerRing(t *testing.T, a *Allocator, identity string) secretkeys.Ring {
+	t.Helper()
+
+	return secretkeys.NewRing(identity, secretsDeployment, func(id string) (string, error) {
+		keys, err := a.SecretKeys(t.Context())
+		if err != nil {
+			return "", err
+		}
+
+		for _, k := range keys {
+			if k.ID == id {
+				return k.Fingerprint, nil
+			}
+		}
+
+		return "", errors.New("the ledger names no such key")
+	})
+}
+
+// installKey writes a new key's file under identity and answers its id and
+// fingerprint.
+func installKey(t *testing.T, identity string) (string, string) {
 	t.Helper()
 
 	id, err := secretkeys.NewID()
@@ -42,11 +70,27 @@ func installKey(t *testing.T, identity string) string {
 		t.Fatalf("NewKey: %v", err)
 	}
 
-	if err := secretkeys.Install(durablefile.Installer{}, secretkeys.Dir(identity), wsDeployment, id, k); err != nil {
+	if err := secretkeys.Install(durablefile.Installer{}, secretkeys.Dir(identity), secretsDeployment, id,
+		k); err != nil {
 		t.Fatalf("Install: %v", err)
 	}
 
-	return id
+	return id, secretkeys.Fingerprint(secretsDeployment, id, k)
+}
+
+// rotate makes a new key current through ring, as `key rotate` does.
+func rotate(t *testing.T, a *Allocator, ring secretkeys.Ring, identity, by string) (string, int) {
+	t.Helper()
+
+	id, fp := installKey(t, identity)
+	ring.Expect(id, fp)
+
+	n, err := a.RotateSecretKey(t.Context(), id, fp, by, ring)
+	if err != nil {
+		t.Fatalf("RotateSecretKey: %v", err)
+	}
+
+	return id, n
 }
 
 func declare(t *testing.T, a *Allocator, req DeclareSecretRequest) WorkspaceSecret {
@@ -64,7 +108,7 @@ func declare(t *testing.T, a *Allocator, req DeclareSecretRequest) WorkspaceSecr
 	return s
 }
 
-func put(t *testing.T, a *Allocator, ring *secretkeys.Ring, s WorkspaceSecret, value string) {
+func put(t *testing.T, a *Allocator, ring secretkeys.Ring, s WorkspaceSecret, value string) {
 	t.Helper()
 
 	if _, err := a.PutSecretValue(t.Context(), s.ID, workspacesecret.NewValue([]byte(value)), "operator test",
@@ -74,8 +118,8 @@ func put(t *testing.T, a *Allocator, ring *secretkeys.Ring, s WorkspaceSecret, v
 }
 
 // opened is what a workspace receives, each value opened through the ring, keyed by
-// target and name.
-func opened(t *testing.T, a *Allocator, ring *secretkeys.Ring, workspaceID string) map[string]string {
+// target and name; a name delivered twice fails the test.
+func opened(t *testing.T, a *Allocator, ring secretkeys.Ring, workspaceID string) map[string]string {
 	t.Helper()
 
 	got, err := a.ResolveWorkspaceSecrets(t.Context(), workspaceID)
@@ -93,7 +137,12 @@ func opened(t *testing.T, a *Allocator, ring *secretkeys.Ring, workspaceID strin
 			t.Fatalf("open %s %s: %v", s.Target, s.Name, err)
 		}
 
-		out[string(s.Target)+" "+s.Name] = string(v.Reveal())
+		key := string(s.Target) + " " + s.Name
+		if _, twice := out[key]; twice {
+			t.Fatalf("%s was delivered twice", key)
+		}
+
+		out[key] = string(v.Reveal())
 	}
 
 	return out
@@ -213,7 +262,7 @@ func TestAnEndedWorkspaceReceivesNoSecret(t *testing.T) {
 func TestNoValueIsSealedBeforeAKeyAndOnlyOneKeyIsCurrent(t *testing.T) {
 	a, _ := newWorkspaceAllocator(t)
 	identity := t.TempDir()
-	ring := secretkeys.NewRing(identity, wsDeployment)
+	ring := ledgerRing(t, a, identity)
 	s := declare(t, a, DeclareSecretRequest{Scope: repoScope, Target: workspacesecret.TargetEnv, Name: "API_KEY"})
 
 	if _, err := a.PutSecretValue(t.Context(), s.ID, workspacesecret.NewValue([]byte("v")), "test", ring); !errors.Is(
@@ -225,14 +274,26 @@ func TestNoValueIsSealedBeforeAKeyAndOnlyOneKeyIsCurrent(t *testing.T) {
 		t.Errorf("CurrentSecretKey with none: %v, want ErrNoSecretKey", err)
 	}
 
-	first, second := installKey(t, identity), installKey(t, identity)
+	first, firstFP := installKey(t, identity)
+	second, secondFP := installKey(t, identity)
 
-	if err := a.RegisterSecretKey(t.Context(), first, "test"); err != nil {
+	if err := a.RegisterSecretKey(t.Context(), first, "not-a-fingerprint", "test"); !errors.Is(err,
+		ErrSecretKeyRefused) {
+		t.Errorf("a key registered without its fingerprint: %v, want ErrSecretKeyRefused", err)
+	}
+
+	if err := a.RegisterSecretKey(t.Context(), first, firstFP, "test"); err != nil {
 		t.Fatalf("the first registration: %v", err)
 	}
 
-	if err := a.RegisterSecretKey(t.Context(), second, "test"); !errors.Is(err, ErrSecretKeyRefused) {
+	if err := a.RegisterSecretKey(t.Context(), second, secondFP, "test"); !errors.Is(err, ErrSecretKeyRefused) {
 		t.Errorf("a second current key: %v, want ErrSecretKeyRefused", err)
+	}
+
+	// THE CURRENT KEY IS NEVER RETIRED, even one that wraps nothing yet.
+	if err := a.RetireSecretKey(t.Context(), first, "test"); !errors.Is(err, ErrSecretKeyRefused) ||
+		!strings.Contains(err.Error(), "is current") {
+		t.Errorf("retiring the current key that wraps nothing: %v, want the current-key refusal", err)
 	}
 
 	if cur, err := a.CurrentSecretKey(t.Context()); err != nil || cur != first {
@@ -331,7 +392,12 @@ func TestACiphertextMovedToAnotherRowDoesNotOpen(t *testing.T) {
 		t.Fatalf("ResolveWorkspaceSecrets: %v", err)
 	}
 
-	for _, s := range got.Secrets {
+	seen := map[string]int{}
+
+	for i := range got.Secrets {
+		s := &got.Secrets[i]
+		seen[s.Name]++
+
 		_, err := ring.OpenValue(s.DataKey, s.Wrapped, s.Place(), s.Sealed)
 
 		switch s.Name {
@@ -344,6 +410,166 @@ func TestACiphertextMovedToAnotherRowDoesNotOpen(t *testing.T) {
 				t.Errorf("the moved ciphertext opened as the other row's: %v", err)
 			}
 		}
+	}
+
+	if seen["FIRST"] != 1 || seen["SECOND"] != 1 || len(got.Secrets) != 2 {
+		t.Errorf("the resolution answered %v, want FIRST and SECOND once each", seen)
+	}
+}
+
+// A NARROWER VALUE BILLET CANNOT OPEN IS REFUSED FOR ITS NAME, never replaced by a
+// wider scope's: an owner's value whose data key is gone leaves the name undelivered,
+// the repository's value of the same name held back.
+func TestABrokenNarrowerValueIsRefusedNotReplaced(t *testing.T) {
+	a, epoch := newWorkspaceAllocator(t)
+	ring, _, _ := keyed(t, a)
+	ws, _ := createWorkspace(t, a, publishedGolden(t, a, epoch), "broken")
+
+	put(t, a, ring, declare(t, a, DeclareSecretRequest{Scope: repoScope, Target: workspacesecret.TargetEnv,
+		Name: "API_KEY"}), "repository's")
+	put(t, a, ring, declare(t, a, DeclareSecretRequest{Scope: ownerScope, Target: workspacesecret.TargetEnv,
+		Name: "API_KEY", Repositories: []SecretRepository{thisRepository}}), "owner's")
+
+	if err := a.db.Tx(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `DELETE FROM secret_data_keys WHERE scope_kind = 'owner'`)
+
+		return err
+	}); err != nil {
+		t.Fatalf("lose the owner's data key: %v", err)
+	}
+
+	got, err := a.ResolveWorkspaceSecrets(t.Context(), ws.ID)
+	if err != nil {
+		t.Fatalf("ResolveWorkspaceSecrets: %v", err)
+	}
+
+	if len(got.Secrets) != 0 {
+		t.Errorf("a wider value stood in for the broken narrower one: %+v", got.Secrets)
+	}
+
+	if len(got.Refused) != 1 || got.Refused[0].Name != "API_KEY" || !strings.HasPrefix(got.Refused[0].Scope, "owner") {
+		t.Errorf("the broken owner's value was not refused for its name: %+v", got.Refused)
+	}
+}
+
+// A ROW THE RULES REFUSE NOW IS REFUSED AT DELIVERY AS AT DECLARATION: one written
+// into the ledger past the declaration's check reaches no workspace.
+func TestARowTheRulesRefuseIsNotDelivered(t *testing.T) {
+	a, epoch := newWorkspaceAllocator(t)
+	ring, _, _ := keyed(t, a)
+	ws, _ := createWorkspace(t, a, publishedGolden(t, a, epoch), "refused")
+
+	s := declare(t, a, DeclareSecretRequest{Scope: repoScope, Target: workspacesecret.TargetEnv, Name: "HARMLESS"})
+	put(t, a, ring, s, "v")
+
+	if err := a.db.Tx(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `UPDATE workspace_secrets SET name = 'LD_PRELOAD' WHERE id = $1`, s.ID)
+
+		return err
+	}); err != nil {
+		t.Fatalf("rename past the check: %v", err)
+	}
+
+	got, err := a.ResolveWorkspaceSecrets(t.Context(), ws.ID)
+	if err != nil {
+		t.Fatalf("ResolveWorkspaceSecrets: %v", err)
+	}
+
+	if len(got.Secrets) != 0 || len(got.Refused) != 1 || got.Refused[0].Name != "LD_PRELOAD" {
+		t.Errorf("a reserved name in the ledger: delivered %+v, refused %+v", got.Secrets, got.Refused)
+	}
+}
+
+// THE PRECEDENCE IS THE SCOPE'S, WHATEVER ORDER THE ROWS COME IN.
+func TestNarrowestIsTheScopesWhateverTheRowOrder(t *testing.T) {
+	row := func(id, kind, scopeID string) ledgerdb.ResolveWorkspaceSecretsRow {
+		return ledgerdb.ResolveWorkspaceSecretsRow{ID: id, ScopeKind: kind, ScopeID: scopeID, TargetKind: "env",
+			Name: "TOKEN", Version: 1, DataKeyID: strings.Repeat("d", 32), SealedLength: 64, ValueState: "current",
+			KeyID: strings.Repeat("k", 32), Wrapped: "w"}
+	}
+
+	org := row(strings.Repeat("1", 32), "organisation", "9919")
+	repo := row(strings.Repeat("2", 32), "repository", "7777")
+	owner := row(strings.Repeat("3", 32), "owner", "9919:583231")
+
+	for name, rows := range map[string][]ledgerdb.ResolveWorkspaceSecretsRow{
+		"widest first":    {org, repo, owner},
+		"narrowest first": {owner, repo, org},
+		"mixed":           {repo, owner, org},
+	} {
+		got, err := narrowest(rows)
+		if err != nil || len(got.Secrets) != 1 || got.Secrets[0].ID != owner.ID {
+			t.Errorf("%s: %+v, %v; want the owner's", name, got.Secrets, err)
+		}
+	}
+
+	for name, rows := range map[string][]ledgerdb.ResolveWorkspaceSecretsRow{
+		"organisation first": {org, repo},
+		"repository first":   {repo, org},
+	} {
+		got, err := narrowest(rows)
+		if err != nil || len(got.Secrets) != 1 || got.Secrets[0].ID != repo.ID {
+			t.Errorf("%s: %+v, %v; want the repository's", name, got.Secrets, err)
+		}
+	}
+}
+
+// A WORKSPACE'S UNION PAST ITS BOUND IS REFUSED WHOLE, before any ciphertext is read.
+func TestAUnionPastItsBoundIsRefused(t *testing.T) {
+	var rows []ledgerdb.ResolveWorkspaceSecretsRow
+
+	for i := range 5 {
+		rows = append(rows, ledgerdb.ResolveWorkspaceSecretsRow{ID: strings.Repeat(string(rune('a'+i)), 32),
+			ScopeKind: "repository", ScopeID: "7777", TargetKind: "file", Name: "f" + string(rune('a'+i)), Version: 1,
+			DataKeyID: strings.Repeat("d", 32), SealedLength: (workspacesecret.MaxFileValue + 28) * 4 / 3,
+			ValueState: "current", KeyID: strings.Repeat("k", 32), Wrapped: "w"})
+	}
+
+	if _, err := narrowest(rows[:4]); err != nil {
+		t.Fatalf("four files at their bound: %v", err)
+	}
+
+	if _, err := narrowest(rows); !errors.Is(err, workspacesecret.ErrValueTooLarge) {
+		t.Errorf("five files at their bound: %v, want ErrValueTooLarge", err)
+	}
+}
+
+// A VALUE ITS TARGET CANNOT HOLD IS REFUSED AT THE WRITE.
+func TestAValuePastItsBoundIsRefusedAtTheWrite(t *testing.T) {
+	a, _ := newWorkspaceAllocator(t)
+	ring, _, _ := keyed(t, a)
+	s := declare(t, a, DeclareSecretRequest{Scope: repoScope, Target: workspacesecret.TargetEnv, Name: "API_KEY"})
+
+	big := workspacesecret.NewValue([]byte(strings.Repeat("a", workspacesecret.MaxEnvValue+1)))
+
+	if _, err := a.PutSecretValue(t.Context(), s.ID, big, "test", ring); !errors.Is(err, ErrSecretRefused) ||
+		!errors.Is(err, workspacesecret.ErrValueTooLarge) {
+		t.Errorf("an environment value past its bound: %v, want ErrSecretRefused and ErrValueTooLarge", err)
+	}
+}
+
+// AN ORGANISATION'S SECRET FOR SELECTED REPOSITORIES REACHES A WORKSPACE ON ONE IT
+// NAMES; and a scope that names no one is refused by the listings, never read as every
+// scope.
+func TestAnOrganisationsSelectedListReachesItsRepositories(t *testing.T) {
+	a, epoch := newWorkspaceAllocator(t)
+	ring, _, _ := keyed(t, a)
+	ws, _ := createWorkspace(t, a, publishedGolden(t, a, epoch), "org-selected")
+
+	put(t, a, ring, declare(t, a, DeclareSecretRequest{Scope: orgScope, Target: workspacesecret.TargetEnv,
+		Name: "ORG_SELECTED", Repositories: []SecretRepository{thisRepository}}), "selected")
+
+	if got := opened(t, a, ring, ws.ID)["env ORG_SELECTED"]; got != "selected" {
+		t.Errorf("ORG_SELECTED = %q, want the organisation's value for a repository its list names", got)
+	}
+
+	if _, err := a.ListWorkspaceSecrets(t.Context(), &workspacesecret.Scope{}, 10); !errors.Is(err,
+		ErrSecretRefused) {
+		t.Errorf("listing a scope that names no one: %v, want ErrSecretRefused", err)
+	}
+
+	if _, err := a.SecretEvents(t.Context(), &workspacesecret.Scope{}, 10); !errors.Is(err, ErrSecretRefused) {
+		t.Errorf("auditing a scope that names no one: %v, want ErrSecretRefused", err)
 	}
 }
 
@@ -407,11 +633,9 @@ func TestARotationKeepsEveryValueAndRetirementNeedsProof(t *testing.T) {
 		t.Errorf("retiring the current key: %v, want ErrSecretKeyRefused", err)
 	}
 
-	newKey := installKey(t, identity)
-
-	n, err := a.RotateSecretKey(t.Context(), newKey, "test", ring)
-	if err != nil || n != 2 {
-		t.Fatalf("RotateSecretKey = %d, %v; want 2 data keys re-wrapped", n, err)
+	newKey, n := rotate(t, a, ring, identity, "test")
+	if n != 2 {
+		t.Fatalf("RotateSecretKey re-wrapped %d data keys, want 2", n)
 	}
 
 	if got := opened(t, a, ring, ws.ID); got["env A"] != "a" || got["env B"] != "b" {
@@ -429,7 +653,14 @@ func TestARotationKeepsEveryValueAndRetirementNeedsProof(t *testing.T) {
 		}
 	}
 
-	if _, err := a.RotateSecretKey(t.Context(), newKey, "test", ring); !errors.Is(err, ErrSecretKeyRefused) {
+	keysNow, err := a.SecretKeys(t.Context())
+	if err != nil {
+		t.Fatalf("SecretKeys: %v", err)
+	}
+
+	newFP := keysNow[slices.IndexFunc(keysNow, func(k SecretKey) bool { return k.ID == newKey })].Fingerprint
+
+	if _, err := a.RotateSecretKey(t.Context(), newKey, newFP, "test", ring); !errors.Is(err, ErrSecretKeyRefused) {
 		t.Errorf("a rotation to a registered key: %v, want ErrSecretKeyRefused", err)
 	}
 
@@ -461,10 +692,7 @@ func TestAKeyThatStillWrapsADataKeyIsNotRetired(t *testing.T) {
 	put(t, a, ring, declare(t, a, DeclareSecretRequest{Scope: repoScope, Target: workspacesecret.TargetEnv,
 		Name: "A"}), "a")
 
-	newKey := installKey(t, identity)
-	if _, err := a.RotateSecretKey(t.Context(), newKey, "test", ring); err != nil {
-		t.Fatalf("RotateSecretKey: %v", err)
-	}
+	rotate(t, a, ring, identity, "test")
 
 	// STAGED: the data key is put back under the old key, which only a writer outside
 	// billet could do, so the state alone would permit the retirement.
@@ -532,9 +760,7 @@ func TestEveryChangeIsAuditedWithoutItsValue(t *testing.T) {
 		t.Fatalf("SetSecretRepositories: %v", err)
 	}
 
-	if _, err := a.RotateSecretKey(t.Context(), installKey(t, identity), "operator bob", ring); err != nil {
-		t.Fatalf("RotateSecretKey: %v", err)
-	}
+	rotate(t, a, ring, identity, "operator bob")
 
 	if err := a.RemoveSecret(t.Context(), s.ID, "operator alice"); err != nil {
 		t.Fatalf("RemoveSecret: %v", err)

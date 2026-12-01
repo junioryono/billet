@@ -2,6 +2,7 @@ package secretkeys_test
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -172,6 +173,25 @@ func TestAKeyFileIsReadOnlyAsBilletWroteIt(t *testing.T) {
 			t.Errorf("%s: the refusal quoted the key: %v", name, err)
 		}
 	}
+
+	// A DAMAGED KEY IS NOT A KEY: one digit of it changed, or the fingerprint changed
+	// alone, and the file is refused as not holding the key it says, never read as a
+	// key that happens to differ.
+	flipped := []byte(lines[3])
+	if flipped[10] == 'a' {
+		flipped[10] = 'b'
+	} else {
+		flipped[10] = 'a'
+	}
+
+	for name, mutated := range map[string]string{
+		"one digit of the key changed": strings.Replace(string(body), lines[3], string(flipped), 1),
+		"another fingerprint":          strings.Replace(string(body), lines[4], strings.Repeat("f", 64), 1),
+	} {
+		if _, err := secretkeys.Decode([]byte(mutated), deployment, id); !errors.Is(err, secretkeys.ErrKeyMismatch) {
+			t.Errorf("%s: %v, want ErrKeyMismatch", name, err)
+		}
+	}
 }
 
 func TestARetiredKeyStillOpensWhatItWrapped(t *testing.T) {
@@ -179,7 +199,7 @@ func TestARetiredKeyStillOpensWhatItWrapped(t *testing.T) {
 
 	dir, id, k := installed(t)
 
-	if err := secretkeys.Retire(durablefile.Installer{}, dir, id); err != nil {
+	if err := secretkeys.Retire(durablefile.Installer{}, dir, deployment, id); err != nil {
 		t.Fatalf("retire: %v", err)
 	}
 
@@ -198,7 +218,7 @@ func TestARetiredKeyStillOpensWhatItWrapped(t *testing.T) {
 	}
 
 	// AGAIN IS NOTHING.
-	if err := secretkeys.Retire(durablefile.Installer{}, dir, id); err != nil {
+	if err := secretkeys.Retire(durablefile.Installer{}, dir, deployment, id); err != nil {
 		t.Errorf("a second retirement: %v", err)
 	}
 }
@@ -247,8 +267,9 @@ func TestAKeysDirectoryOthersCanReachIsRefused(t *testing.T) {
 		t.Fatalf("symlink: %v", err)
 	}
 
-	if err := secretkeys.Install(durablefile.Installer{}, linked, deployment, id, k); err == nil {
-		t.Error("a key was installed through a link at the keys' directory")
+	if err := secretkeys.Install(durablefile.Installer{}, linked, deployment, id, k); err == nil ||
+		!strings.Contains(err.Error(), "is a link") {
+		t.Errorf("a key installed through a link at the keys' directory: %v, want the link refused", err)
 	}
 }
 
@@ -265,7 +286,7 @@ func TestASealedValueOpensOnlyForThePlaceItWasSealedFor(t *testing.T) {
 	t.Parallel()
 
 	dir, keyID, _ := installed(t)
-	ring := secretkeys.NewRing(filepath.Dir(dir), deployment)
+	ring := secretkeys.NewRing(filepath.Dir(dir), deployment, nil)
 	dk := dataKeyOf(keyID)
 
 	wrapped, err := ring.WrapNewDataKey(dk)
@@ -314,17 +335,69 @@ func TestASealedValueOpensOnlyForThePlaceItWasSealedFor(t *testing.T) {
 		t.Errorf("another scope: %v, want ErrWrongKey", err)
 	}
 
-	// ANOTHER DEPLOYMENT holding the same key file's bytes opens nothing.
-	foreign := secretkeys.NewRing(filepath.Dir(dir), "fedcba9876543210fedcba9876543210")
-	if _, err := foreign.OpenValue(dk, wrapped, place, sealed); err == nil {
-		t.Error("another deployment's ring opened the value")
+	// ANOTHER DEPLOYMENT's ring is refused the key file itself.
+	foreign := secretkeys.NewRing(filepath.Dir(dir), "fedcba9876543210fedcba9876543210", nil)
+	if _, err := foreign.OpenValue(dk, wrapped, place, sealed); !errors.Is(err, secretkeys.ErrNotThisDeployment) {
+		t.Errorf("another deployment's ring: %v, want ErrNotThisDeployment", err)
 	}
 
-	tampered := []byte(sealed)
-	tampered[len(tampered)-3] ^= 1
+	// A TAMPERED CIPHERTEXT, still valid base64, fails authentication.
+	raw, err := base64.StdEncoding.DecodeString(sealed)
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
 
-	if _, err := ring.OpenValue(dk, wrapped, place, string(tampered)); err == nil {
-		t.Error("a tampered ciphertext opened")
+	raw[len(raw)/2] ^= 1
+
+	if _, err := ring.OpenValue(dk, wrapped, place, base64.StdEncoding.EncodeToString(raw)); !errors.Is(err,
+		secretkeys.ErrWrongKey) {
+		t.Errorf("a tampered ciphertext: %v, want ErrWrongKey", err)
+	}
+}
+
+// A VALUE IS BOUND TO ITS DEPLOYMENT, SCOPE AND DATA KEY, each on its own: under the
+// same data key, changing any one of them alone fails authentication.
+func TestAValuesDeploymentScopeAndDataKeyAreEachBound(t *testing.T) {
+	t.Parallel()
+
+	dek, err := secretkeys.NewKey()
+	if err != nil {
+		t.Fatalf("key: %v", err)
+	}
+
+	sealed, err := secretkeys.SealValue(dek, deployment, place, workspacesecret.NewValue([]byte("v")))
+	if err != nil {
+		t.Fatalf("seal: %v", err)
+	}
+
+	if _, err := secretkeys.OpenValue(dek, deployment, place, sealed); err != nil {
+		t.Fatalf("open what was sealed: %v", err)
+	}
+
+	otherScope, otherDataKey := place, place
+	otherScope.Scope = workspacesecret.Repository(43)
+	otherDataKey.DataKeyID = strings.Repeat("c", 32)
+
+	for name, try := range map[string]func() error{
+		"another deployment": func() error {
+			_, err := secretkeys.OpenValue(dek, "fedcba9876543210fedcba9876543210", place, sealed)
+
+			return err
+		},
+		"another scope": func() error {
+			_, err := secretkeys.OpenValue(dek, deployment, otherScope, sealed)
+
+			return err
+		},
+		"another data key": func() error {
+			_, err := secretkeys.OpenValue(dek, deployment, otherDataKey, sealed)
+
+			return err
+		},
+	} {
+		if err := try(); !errors.Is(err, secretkeys.ErrWrongKey) {
+			t.Errorf("%s: %v, want ErrWrongKey", name, err)
+		}
 	}
 }
 
@@ -401,7 +474,7 @@ func TestARotationRewrapsTheDataKeyAndTheValueStillOpens(t *testing.T) {
 	t.Parallel()
 
 	dir, oldID, _ := installed(t)
-	ring := secretkeys.NewRing(filepath.Dir(dir), deployment)
+	ring := secretkeys.NewRing(filepath.Dir(dir), deployment, nil)
 
 	newID, newKEK := newKey(t)
 	if err := secretkeys.Install(durablefile.Installer{}, dir, deployment, newID, newKEK); err != nil {
@@ -442,7 +515,7 @@ func TestARingFindsAKeyWrittenAfterItWasMade(t *testing.T) {
 	t.Parallel()
 
 	identity := t.TempDir()
-	ring := secretkeys.NewRing(identity, deployment)
+	ring := secretkeys.NewRing(identity, deployment, nil)
 	id, k := newKey(t)
 
 	if _, err := ring.Key(id); !errors.Is(err, secretkeys.ErrKeyAbsent) {
@@ -459,7 +532,9 @@ func TestARingFindsAKeyWrittenAfterItWasMade(t *testing.T) {
 		t.Fatalf("the ring did not read the key written after it was made: %v", err)
 	}
 
-	// HELD NOW: removing the file does not take it from the ring.
+	// HELD NOW: removing the file does not take it from the ring, so what is sealed
+	// under it still opens; but no NEW data key is wrapped under a key whose file has
+	// gone, because its only copy may have gone with it.
 	if err := os.Remove(filepath.Join(secretkeys.Dir(identity), secretkeys.FileName(id))); err != nil {
 		t.Fatalf("remove: %v", err)
 	}
@@ -467,14 +542,62 @@ func TestARingFindsAKeyWrittenAfterItWasMade(t *testing.T) {
 	if _, err := ring.Key(id); err != nil {
 		t.Errorf("a key the ring held was read again: %v", err)
 	}
+
+	if _, err := ring.WrapNewDataKey(dataKeyOf(id)); !errors.Is(err, secretkeys.ErrKeyAbsent) {
+		t.Errorf("a new data key under a key whose file has gone: %v, want ErrKeyAbsent", err)
+	}
+}
+
+// A RING HOLDS EVERY KEY FILE TO THE LEDGER'S FINGERPRINT: a file holding another key
+// under the id is refused, and a fingerprint the caller states for a key it wrote
+// stands in for the ledger's.
+func TestARingRefusesAKeyFileTheLedgerDidNotRecord(t *testing.T) {
+	t.Parallel()
+
+	dir, id, k := installed(t)
+	identity := filepath.Dir(dir)
+
+	honest := secretkeys.NewRing(identity, deployment, func(string) (string, error) {
+		return secretkeys.Fingerprint(deployment, id, k), nil
+	})
+
+	if _, err := honest.Key(id); err != nil {
+		t.Fatalf("a key the ledger recorded: %v", err)
+	}
+
+	_, other := newKey(t)
+	misled := secretkeys.NewRing(identity, deployment, func(string) (string, error) {
+		return secretkeys.Fingerprint(deployment, id, other), nil
+	})
+
+	if _, err := misled.Key(id); !errors.Is(err, secretkeys.ErrKeyMismatch) {
+		t.Errorf("a key file the ledger recorded differently: %v, want ErrKeyMismatch", err)
+	}
+
+	unasked := secretkeys.NewRing(identity, deployment, func(string) (string, error) {
+		return "", errors.New("the ledger cannot be read")
+	})
+
+	if _, err := unasked.Key(id); err == nil || errors.Is(err, secretkeys.ErrKeyAbsent) {
+		t.Errorf("a ledger that could not be asked: %v, want a refusal that is not absence", err)
+	}
+
+	unasked.Expect(id, secretkeys.Fingerprint(deployment, id, k))
+
+	if _, err := unasked.Key(id); err != nil {
+		t.Errorf("a key whose fingerprint the caller stated: %v", err)
+	}
 }
 
 func TestNoKeyIsRendered(t *testing.T) {
 	t.Parallel()
 
 	dir, id, k := installed(t)
-	ring := secretkeys.NewRing(filepath.Dir(dir), deployment)
-	ring.Hold(id, k)
+	ring := secretkeys.NewRing(filepath.Dir(dir), deployment, nil)
+
+	if _, err := ring.Key(id); err != nil {
+		t.Fatalf("load the key into the ring: %v", err)
+	}
 
 	body, err := secretkeys.Encode(deployment, id, k)
 	if err != nil {
@@ -485,7 +608,7 @@ func TestNoKeyIsRendered(t *testing.T) {
 
 	holder := struct {
 		K secretkeys.Key
-		R *secretkeys.Ring
+		R secretkeys.Ring
 	}{k, ring}
 
 	var logged bytes.Buffer
@@ -501,15 +624,128 @@ func TestNoKeyIsRendered(t *testing.T) {
 		t.Fatalf("decode: %v", err)
 	}
 
+	decimal := fmt.Sprintf("%v", raw)[1:]
+	decimal = decimal[:len(decimal)-1]
+
 	for verb, rendered := range map[string]string{
-		"%v": fmt.Sprintf("[%v]", k), "%x": fmt.Sprintf("%x", k), "%#v": fmt.Sprintf("%#v", k),
+		"%v": fmt.Sprintf("[%v]", k), "%x": fmt.Sprintf("%x", k), "%d": fmt.Sprintf("%d", k),
+		"%#v":        fmt.Sprintf("%#v", k),
 		"%+v holder": fmt.Sprintf("%+v", holder), "%#v holder": fmt.Sprintf("%#v", holder),
-		"%v ring": fmt.Sprintf("[%v]", ring), "%#v ring": fmt.Sprintf("%#v", ring), "json": string(marshalled),
+		"%d holder": fmt.Sprintf("%d", holder),
+		"%v ring":   fmt.Sprintf("[%v]", ring), "%#v ring": fmt.Sprintf("%#v", ring), "json": string(marshalled),
 		"slog": logged.String(),
 	} {
-		if strings.Contains(rendered, hexKey) || strings.Contains(rendered, string(raw)) {
+		if strings.Contains(rendered, hexKey) || strings.Contains(rendered, string(raw)) ||
+			strings.Contains(rendered, decimal) {
 			t.Errorf("%s rendered the key: %s", verb, rendered)
 		}
+
+		if !strings.Contains(rendered, "redacted") && !strings.Contains(rendered, "secretkeys.Ring{") {
+			t.Errorf("%s rendered %q, neither the redaction nor where the ring reads", verb, rendered)
+		}
+	}
+}
+
+// A KEY DIRECTORY THAT IS A LINK, AND A RETIRED KEY THAT CANNOT BE READ, ARE NEVER
+// READ AS A KEY'S ABSENCE: only a directory proved absent, or a name proved not there,
+// is.
+func TestAKeyBehindALinkOrUnreadableWhenRetiredIsNotAbsent(t *testing.T) {
+	t.Parallel()
+
+	dir, id, _ := installed(t)
+
+	linkedIdentity := t.TempDir()
+	if err := os.Symlink(dir, secretkeys.Dir(linkedIdentity)); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	if _, err := secretkeys.Read(secretkeys.Dir(linkedIdentity), deployment, id); err == nil ||
+		errors.Is(err, secretkeys.ErrKeyAbsent) || !strings.Contains(err.Error(), "is a link") {
+		t.Errorf("a key read through a linked directory: %v, want the link refused, not absence", err)
+	}
+
+	dangling := t.TempDir()
+	if err := os.Symlink(filepath.Join(dangling, "nowhere"), secretkeys.Dir(dangling)); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	if _, err := secretkeys.Read(secretkeys.Dir(dangling), deployment, id); err == nil ||
+		errors.Is(err, secretkeys.ErrKeyAbsent) {
+		t.Errorf("a key read through a dangling link: %v, want a refusal that is not absence", err)
+	}
+
+	if err := secretkeys.Retire(durablefile.Installer{}, dir, deployment, id); err != nil {
+		t.Fatalf("retire: %v", err)
+	}
+
+	if err := os.Chmod(filepath.Join(dir, secretkeys.RetiredName, secretkeys.FileName(id)), 0o640); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+
+	if _, err := secretkeys.Read(dir, deployment, id); err == nil || errors.Is(err, secretkeys.ErrKeyAbsent) {
+		t.Errorf("a retired key its group can read: %v, want a refusal that is not absence", err)
+	}
+}
+
+// A RETIREMENT CUT SHORT BETWEEN ITS LINK AND ITS REMOVAL IS FINISHED by the next one,
+// and two different files under the two names are refused, neither moved.
+func TestARetirementCutShortIsFinishedAndTwoFilesAreRefused(t *testing.T) {
+	t.Parallel()
+
+	dir, id, k := installed(t)
+	retired := filepath.Join(dir, secretkeys.RetiredName)
+
+	if err := os.Mkdir(retired, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	if err := os.Link(filepath.Join(dir, secretkeys.FileName(id)), filepath.Join(retired,
+		secretkeys.FileName(id))); err != nil {
+		t.Fatalf("link: %v", err)
+	}
+
+	if err := secretkeys.Retire(durablefile.Installer{}, dir, deployment, id); err != nil {
+		t.Fatalf("finish the retirement: %v", err)
+	}
+
+	current, retiredIDs, err := secretkeys.Present(dir)
+	if err != nil || len(current) != 0 || len(retiredIDs) != 1 {
+		t.Errorf("after finishing: %v current, %v retired, %v", current, retiredIDs, err)
+	}
+
+	if back, err := secretkeys.Read(dir, deployment, id); err != nil || !sameKey(t, back, k) {
+		t.Errorf("the finished retirement's key: %v", err)
+	}
+
+	two, otherID, _ := installed(t)
+	if err := os.Mkdir(filepath.Join(two, secretkeys.RetiredName), 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	_, other := newKey(t)
+
+	body, err := secretkeys.Encode(deployment, otherID, other)
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(two, secretkeys.RetiredName, secretkeys.FileName(otherID)), body,
+		0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	if err := secretkeys.Retire(durablefile.Installer{}, two, deployment, otherID); err == nil {
+		t.Error("two different files under the current and the retired name were retired over")
+	}
+
+	if _, err := os.Lstat(filepath.Join(two, secretkeys.FileName(otherID))); err != nil {
+		t.Errorf("the current key was moved or removed: %v", err)
+	}
+
+	missing, _ := newKey(t)
+	if err := secretkeys.Retire(durablefile.Installer{}, two, deployment, missing); !errors.Is(err,
+		secretkeys.ErrKeyAbsent) {
+		t.Errorf("retiring a key no file holds: %v, want ErrKeyAbsent", err)
 	}
 }
 

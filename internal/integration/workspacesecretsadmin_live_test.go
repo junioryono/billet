@@ -121,6 +121,20 @@ func TestLiveWorkspaceSecretsAdminProof(t *testing.T) {
 	report.RepositoryID = repository.ID
 	permission := "/repositories/" + strconv.FormatInt(repository.ID, 10) + "/collaborators/"
 
+	// THE OWNER'S ID, read apart from the permission, so the record can say whether the
+	// permission's answer names the user it was asked about by id, which is what
+	// billet's proof compares.
+	var user struct {
+		ID int64 `json:"id"`
+	}
+
+	if got := probe(ctx, tok.Bearer(), http.MethodGet, "/users/"+owner); got.Status != http.StatusOK ||
+		json.Unmarshal(got.body, &user) != nil || user.ID <= 0 {
+		t.Fatalf("read %s's id: status %d", owner, got.Status)
+	}
+
+	report.OwnerID = user.ID
+
 	report.Reads = []adminRead{
 		probe(ctx, tok.Bearer(), http.MethodGet, permission+owner+"/permission").named("repository permission, owner"),
 		probe(ctx, tok.Bearer(), http.MethodGet, permission+"octocat/permission").named("repository permission, stranger"),
@@ -136,6 +150,10 @@ func TestLiveWorkspaceSecretsAdminProof(t *testing.T) {
 		t.Fatalf("the organisation's owner was answered %d %q on %s, not 200 admin, so the other answers prove nothing",
 			first.Status, first.Permission, repo)
 	}
+
+	if report.RevokeStatus != 0 && report.RevokeStatus != http.StatusNoContent {
+		t.Errorf("the probe's token was answered %d when revoked, not 204", report.RevokeStatus)
+	}
 }
 
 // adminProofReport is everything the probe asked and GitHub answered.
@@ -144,6 +162,7 @@ type adminProofReport struct {
 	Organisation     string            `json:"organisation"`
 	Repository       string            `json:"repository"`
 	RepositoryID     int64             `json:"repository_id"`
+	OwnerID          int64             `json:"owner_id"`
 	TokenPermissions map[string]string `json:"token_permissions"`
 	Reads            []adminRead       `json:"reads"`
 	RevokeStatus     int               `json:"revoke_status"`
@@ -159,10 +178,13 @@ type adminRead struct {
 	// Location is where a redirect pointed, which is followed by nothing.
 	Location   string `json:"location,omitempty"`
 	Permission string `json:"permission,omitempty"`
-	RoleName   string `json:"role_name,omitempty"`
-	Role       string `json:"role,omitempty"`
-	State      string `json:"state,omitempty"`
-	Message    string `json:"message,omitempty"`
+	// UserID is the user's id the answer names, which billet compares with the id it
+	// asked about.
+	UserID   int64  `json:"user_id,omitempty"`
+	RoleName string `json:"role_name,omitempty"`
+	Role     string `json:"role,omitempty"`
+	State    string `json:"state,omitempty"`
+	Message  string `json:"message,omitempty"`
 	// Listed is how many entries a listing answered, -1 for an answer that is no list.
 	Listed int `json:"listed"`
 
@@ -229,11 +251,15 @@ func probe(ctx context.Context, bearer, method, path string) adminRead {
 		Role       string `json:"role"`
 		State      string `json:"state"`
 		Message    string `json:"message"`
+		User       struct {
+			ID int64 `json:"id"`
+		} `json:"user"`
 	}
 
 	if json.Unmarshal(body, &doc) == nil {
 		out.Permission, out.RoleName, out.Role, out.State, out.Message = doc.Permission, doc.RoleName, doc.Role,
 			doc.State, doc.Message
+		out.UserID = doc.User.ID
 	}
 
 	return out

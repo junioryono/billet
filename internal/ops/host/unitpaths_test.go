@@ -278,6 +278,7 @@ func TestUnitPathsReportsWhatTheCommandTouches(t *testing.T) {
 		`"unit": "billet-backup.service"`,
 		`"path": "/etc/billet/app-private-key.pem"`,
 		`"path": "` + localBackupDir + `"`,
+		`"path": "` + localSecretKeyBackupDir + `"`,
 		`"path": "` + filepath.Join(root, "server") + `"`,
 		`"access": "lock"`,
 	} {

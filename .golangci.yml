@@ -393,6 +393,29 @@ linters:
             - github.com/junioryono/billet/internal/regularfile$
             - github.com/junioryono/billet/internal/secretkeys$
             - github.com/junioryono/billet/internal/workspacesecret$
+          deny:
+            - pkg: "net"
+              desc: "internal/secretkeys reads and writes key files and reaches no network (#1008)."
+            - pkg: "os/exec"
+              desc: "internal/secretkeys reads and writes key files and runs no program (#1008)."
+
+        # THE KEYS ARE OPENED BY THE ASSEMBLY AND THE COMMANDS THAT KEEP THEM, never by
+        # a runtime package (#1008): the control plane is handed a ring by
+        # internal/app, `billet workspaces secrets key *` and the backup, restore and
+        # check commands of internal/ops/host keep the files. Measured at zero
+        # violations when it went in.
+        secretkeysconsumers:
+          list-mode: lax
+          files:
+            - "$all"
+            - "!${config-path}/internal/app/**"
+            - "!${config-path}/internal/ops/workspaces/**"
+            - "!${config-path}/internal/ops/host/**"
+            - "!${config-path}/internal/secretkeys/**"
+            - "!$test"
+          deny:
+            - pkg: "github.com/junioryono/billet/internal/secretkeys$"
+              desc: "internal/secretkeys holds the keys that seal workspace secrets; only internal/app and the commands that keep them import it (#1008)."
 
         # THE WORKLOAD FORMAT IS A FORMAT, NOT A LAYER (#526). `billet jobs export`
         # writes it from the ledger and the replay harness reads it, so whatever it

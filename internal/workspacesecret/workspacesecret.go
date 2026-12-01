@@ -25,6 +25,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -334,7 +335,7 @@ func ParsePath(declared string) (Path, error) {
 	}
 
 	for _, r := range declared {
-		if r < 0x20 || r == 0x7f || r == '\\' {
+		if unicode.IsControl(r) || r == '\\' {
 			return Path{}, fmt.Errorf("%w: a path carries no control character and no backslash", ErrRefusedPath)
 		}
 	}

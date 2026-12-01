@@ -14,7 +14,10 @@
 -- keys by id: it records that a key was made, so a key the ledger names and no file
 -- holds is refused as absent, and never answered by minting another (the failure an
 -- empty CA directory taught: a missing key read as no key would seal new values under
--- a fresh key and orphan every old one). At most one key is current, which new data
+-- a fresh key and orphan every old one). fingerprint commits to each key without
+-- revealing it (an HMAC of the deployment and the id under the key itself), so a
+-- damaged key file, or another key under the id, is refused before anything reports
+-- it held or seals under it. At most one key is current, which new data
 -- keys are wrapped under; a rotation re-wraps every data key under a new one and the
 -- old is previous until it is retired, which only a ledger that names it in no data
 -- key permits.
@@ -55,6 +58,7 @@
 -- +billet:statement
 CREATE TABLE secret_keys (
     id TEXT PRIMARY KEY NOT NULL,
+    fingerprint TEXT NOT NULL,
     state TEXT NOT NULL,
     created_by TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,

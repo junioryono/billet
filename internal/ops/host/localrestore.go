@@ -13,8 +13,8 @@ import (
 	"github.com/junioryono/billet/internal/ops/setup"
 
 	"github.com/junioryono/billet/internal/ops/fleetops"
-	"github.com/junioryono/billet/internal/ops/workspaces"
 
+	"github.com/junioryono/billet/internal/app"
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/deployarchive"
@@ -185,15 +185,21 @@ func runLocalRestore(ctx context.Context, env cli.Env, o restoreOptions) error {
 	printRestorePlan(env, plan)
 
 	// THE KEY ARCHIVE IS VERIFIED BEFORE ANYTHING IS INSTALLED, so one of another
-	// deployment, or altered, refuses the restore rather than failing after it.
+	// deployment, or altered, refuses the restore rather than failing after it; and
+	// the bytes verified here are the ones imported, never read again.
+	var keyArchive secretkeys.Archive
+
 	if o.secretKeys != "" {
-		m, _, err := secretkeys.ReadArchive(o.secretKeys, archive.Manifest.DeploymentID)
-		if err != nil {
+		if err := app.SecretKeysHere(cfg); err != nil {
+			return fmt.Errorf("--secret-keys: %w", err)
+		}
+
+		if keyArchive, err = secretkeys.ReadArchive(o.secretKeys, archive.Manifest.DeploymentID); err != nil {
 			return fmt.Errorf("--secret-keys %s: %w", o.secretKeys, err)
 		}
 
 		fmt.Fprintf(env.Stdout, "\nkeys     %s holds %d workspace secret keys of this deployment, imported once "+
-			"the restore is complete\n", o.secretKeys, len(m.Keys))
+			"the restore is complete\n", o.secretKeys, len(keyArchive.Manifest.Keys))
 	}
 
 	if len(plan.Refusals) > 0 {
@@ -263,10 +269,8 @@ func runLocalRestore(ctx context.Context, env cli.Env, o restoreOptions) error {
 	// THE KEYS ONLY ONTO A COMPLETE RESTORE, under the exclusion it still holds; and
 	// their failure is kept apart from the restore's, which is finished and correct
 	// whatever happens here (--abandon is no answer to a key that did not import).
-	var keysErr error
-
 	if err == nil && o.secretKeys != "" {
-		keysErr = importRestoredSecretKeys(env, plan.Target.StateDir, archive.Manifest.DeploymentID, o.secretKeys)
+		importRestoredSecretKeys(ctx, env, cfg, acc, archive.Manifest.DeploymentID, keyArchive)
 	}
 
 	if rerr := acc.Release(); rerr != nil {
@@ -289,16 +293,49 @@ func runLocalRestore(ctx context.Context, env cli.Env, o restoreOptions) error {
 			"them back\n")
 	}
 
-	return keysErr
+	return nil
 }
 
-// importRestoredSecretKeys installs a key archive beside a deployment just restored,
-// and hands what it wrote to the service account.
-func importRestoredSecretKeys(env cli.Env, stateDir, deployment, from string) error {
-	got, err := workspaces.ImportSecretKeys(stateDir, deployment, from)
+// importRestoredSecretKeys installs the key archive verified before the restore
+// beside the deployment it just completed, each key held to the fingerprint the
+// restored ledger recorded, hands what it touched to the service account, and says
+// which keys the restored ledger names that this host still lacks.
+//
+// IT REPORTS AND NEVER RETURNS A FAILURE, as the ownership repair does: the restore
+// is finished and correct, and a failure here read as a failed restore leads to
+// --abandon, which removes what the restore installed. What is left to do is said.
+func importRestoredSecretKeys(ctx context.Context, env cli.Env, cfg *config.Config, acc *hostauthority.Access,
+	deployment string, archive secretkeys.Archive,
+) {
+	stateDir := cfg.Server.IdentityDir
+
+	fmt.Fprintln(env.Stdout)
+
+	a, _, closeDB, err := app.OpenOperatorWith(ctx, cfg)
 	if err != nil {
-		return fmt.Errorf("the restore is COMPLETE, and the workspace secrets' keys were not imported: %w; run "+
-			"`billet workspaces secrets key import --from %s` once the cause is fixed", err, from)
+		fmt.Fprintf(env.Stdout, "WARN     the restore is COMPLETE; the workspace secrets' keys were not imported, "+
+			"because the restored ledger could not be opened to check them against (%v). Run `billet workspaces "+
+			"secrets key import --from %s`\n", err, archive.Path)
+
+		return
+	}
+	defer closeDB()
+
+	ledger, err := app.LedgerFingerprints(ctx, a)
+	if err != nil {
+		fmt.Fprintf(env.Stdout, "WARN     the restore is COMPLETE; the workspace secrets' keys were not imported, "+
+			"because the restored ledger's keys could not be read (%v). Run `billet workspaces secrets key import "+
+			"--from %s`\n", err, archive.Path)
+
+		return
+	}
+
+	got, err := app.ImportSecretKeys(stateDir, deployment, archive, ledger)
+
+	dirs, files := app.SecretKeyArtefacts(stateDir, got.Touched())
+	if herr := acc.HandBackNamed(dirs, files); herr != nil {
+		fmt.Fprintf(env.Stdout, "WARN     the workspace secrets' keys could not all be given to the service account: "+
+			"%v\n", herr)
 	}
 
 	for _, id := range got.Installed {
@@ -309,12 +346,23 @@ func importRestoredSecretKeys(env cli.Env, stateDir, deployment, from string) er
 		fmt.Fprintf(env.Stdout, "keys     workspace secret key %s was already here\n", id)
 	}
 
-	if err := workspaces.HandBackSecretKeys(stateDir, got.Installed); err != nil {
-		return fmt.Errorf("the restore is COMPLETE and the keys are imported, and they could not all be given to "+
-			"the service account: %w", err)
+	if err != nil {
+		fmt.Fprintf(env.Stdout, "WARN     the restore is COMPLETE; the workspace secrets' keys were not all imported: "+
+			"%v. Run `billet workspaces secrets key import --from %s` once the cause is fixed\n", err, archive.Path)
 	}
 
-	return nil
+	report, err := app.ReadSecretKeys(ctx, a, stateDir, deployment)
+	if err != nil {
+		fmt.Fprintf(env.Stdout, "WARN     could not compare the restored ledger's keys with this host's: %v\n", err)
+
+		return
+	}
+
+	for _, k := range report.Blocking() {
+		fmt.Fprintf(env.Stdout, "WARN     the restored ledger names key %s (%s), which this host does not hold as "+
+			"recorded (%v): no value sealed under it opens here until an archive holding it is imported\n", k.Key.ID,
+			k.Key.State, k.Held)
+	}
 }
 
 // repairRestoredOwnership hands what a PRIVILEGED restore just wrote to the

@@ -27,7 +27,9 @@ import (
 	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
@@ -148,30 +150,47 @@ var (
 	ErrWrongKey = errors.New("secretkeys: the ciphertext does not open under that key for that place")
 	// ErrNotThisDeployment is a key file written for another deployment.
 	ErrNotThisDeployment = errors.New("secretkeys: the key file belongs to another deployment")
+	// ErrKeyMismatch is a key file whose key is not the one the ledger recorded for its
+	// id: a damaged file, or another key under the name.
+	ErrKeyMismatch = errors.New("secretkeys: the key file does not hold the key the ledger recorded for it")
 )
 
-// Encode is a key file's contents: the header, the deployment, the id and the key.
+// Fingerprint commits to a key without revealing it: an HMAC of the deployment and
+// the id under the key itself. The ledger records it when it names the key, and the
+// key's file carries it, so a damaged file, or another key under the id, is refused
+// before anything is sealed under it or anything reports it held.
+func Fingerprint(deployment, id string, k Key) string {
+	m := hmac.New(sha256.New, k.b[:])
+	m.Write(fields("billet-secret-key-fingerprint/1", deployment, id))
+
+	return hex.EncodeToString(m.Sum(nil))
+}
+
+// Encode is a key file's contents: the header, the deployment, the id, the key and
+// its fingerprint.
 func Encode(deployment, id string, k Key) ([]byte, error) {
 	if err := CheckID(id); err != nil {
 		return nil, err
 	}
 
-	if strings.TrimSpace(deployment) == "" || strings.ContainsAny(deployment, "\r\n") {
-		return nil, errors.New("secretkeys: a key file names its deployment on one line")
+	if CheckID(deployment) != nil {
+		return nil, errors.New("secretkeys: a key file names its deployment by its 32-digit identity")
 	}
 
 	if k.zero() {
 		return nil, errors.New("secretkeys: a zero key is no key")
 	}
 
-	return []byte(fileHeader + "\n" + deployment + "\n" + id + "\n" + hex.EncodeToString(k.b[:]) + "\n"), nil
+	return []byte(fileHeader + "\n" + deployment + "\n" + id + "\n" + hex.EncodeToString(k.b[:]) + "\n" +
+		Fingerprint(deployment, id, k) + "\n"), nil
 }
 
 // Decode reads a key file's contents, held to the deployment and the id the reader
-// asked for. Nothing of the contents is quoted in an error.
+// asked for and to the fingerprint the file carries. Nothing of the contents is
+// quoted in an error.
 func Decode(body []byte, deployment, id string) (Key, error) {
 	lines := strings.Split(string(body), "\n")
-	if len(lines) != 5 || lines[0] != fileHeader || lines[4] != "" {
+	if len(lines) != 6 || lines[0] != fileHeader || lines[5] != "" {
 		return Key{}, errors.New("secretkeys: the key file is not one billet wrote")
 	}
 
@@ -194,6 +213,10 @@ func Decode(body []byte, deployment, id string) (Key, error) {
 
 	if k.zero() {
 		return Key{}, errors.New("secretkeys: the key file holds a zero key")
+	}
+
+	if !hmac.Equal([]byte(lines[4]), []byte(Fingerprint(deployment, id, k))) {
+		return Key{}, fmt.Errorf("%w: its fingerprint is not its key's, so the file is damaged", ErrKeyMismatch)
 	}
 
 	return k, nil
@@ -269,18 +292,51 @@ func Read(dir, deployment, id string) (Key, error) {
 
 // readFile is a key and the file's bytes, from dir or its retired keys, under Read's
 // rules.
+//
+// THROUGH REAL DIRECTORIES ONLY: a directory that is absent proves the key absent,
+// and one that is a link or not a directory is an error, never absence, because a
+// link there could point anywhere and a dangling one says nothing about the key.
 func readFile(dir, deployment, id string) (Key, []byte, error) {
-	k, body, err := readOne(filepath.Join(dir, FileName(id)), deployment, id)
-	if !errors.Is(err, fs.ErrNotExist) {
-		return k, body, err
+	if err := CheckID(id); err != nil {
+		return Key{}, nil, err
 	}
 
-	k, body, err = readOne(filepath.Join(dir, RetiredName, FileName(id)), deployment, id)
-	if errors.Is(err, fs.ErrNotExist) {
-		return Key{}, nil, fmt.Errorf("%w: key %s", ErrKeyAbsent, id)
+	for _, d := range []string{dir, filepath.Join(dir, RetiredName)} {
+		present, err := realDir(d)
+		if err != nil {
+			return Key{}, nil, err
+		}
+
+		if !present {
+			continue
+		}
+
+		k, body, err := readOne(filepath.Join(d, FileName(id)), deployment, id)
+		if !errors.Is(err, fs.ErrNotExist) {
+			return k, body, err
+		}
 	}
 
-	return k, body, err
+	return Key{}, nil, fmt.Errorf("%w: key %s", ErrKeyAbsent, id)
+}
+
+// realDir reports whether dir is a directory, not a link, refusing anything else
+// that is there; an absent dir is answered false.
+func realDir(dir string) (bool, error) {
+	info, err := os.Lstat(dir)
+
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return false, nil
+	case err != nil:
+		return false, fmt.Errorf("secretkeys: examine %s: %w", dir, err)
+	case info.Mode()&fs.ModeSymlink != 0:
+		return false, fmt.Errorf("secretkeys: %s is a link; the keys' directories are named directly", dir)
+	case !info.IsDir():
+		return false, fmt.Errorf("secretkeys: %s is not a directory", dir)
+	}
+
+	return true, nil
 }
 
 func readOne(path, deployment, id string) (Key, []byte, error) {
@@ -313,7 +369,7 @@ func readOne(path, deployment, id string) (Key, []byte, error) {
 // Retire moves a key's file into dir's retired keys, which it creates mode 0700, and
 // commits both directories. It never deletes: a ledger put back over itself can name
 // a key a later rotation retired. A key already retired is no error.
-func Retire(inst durablefile.Installer, dir, id string) error {
+func Retire(inst durablefile.Installer, dir, deployment, id string) error {
 	if err := CheckID(id); err != nil {
 		return err
 	}
@@ -325,22 +381,43 @@ func Retire(inst durablefile.Installer, dir, id string) error {
 
 	from, to := filepath.Join(dir, FileName(id)), filepath.Join(retired, FileName(id))
 
-	if _, err := os.Lstat(to); err == nil {
-		if _, err := os.Lstat(from); errors.Is(err, fs.ErrNotExist) {
-			return nil
+	fromInfo, fromErr := os.Lstat(from)
+	toInfo, toErr := os.Lstat(to)
+
+	switch {
+	case fromErr != nil && !errors.Is(fromErr, fs.ErrNotExist):
+		return fmt.Errorf("secretkeys: examine key %s: %w", id, fromErr)
+	case toErr != nil && !errors.Is(toErr, fs.ErrNotExist):
+		return fmt.Errorf("secretkeys: examine retired key %s: %w", id, toErr)
+	case fromErr != nil && toErr != nil:
+		return fmt.Errorf("%w: key %s is neither current nor retired here", ErrKeyAbsent, id)
+	case fromErr != nil:
+		// ALREADY RETIRED, and proved so by reading it as this deployment's key, not by
+		// finding a name.
+		if _, _, err := readOne(to, deployment, id); err != nil {
+			return fmt.Errorf("secretkeys: the retired key %s does not read as this deployment's key: %w", id, err)
 		}
 
-		return fmt.Errorf("secretkeys: key %s is both current and retired; neither is moved", id)
-	}
+		return inst.SyncDirectory(retired)
+	case toErr == nil && !os.SameFile(fromInfo, toInfo):
+		return fmt.Errorf("secretkeys: key %s is both current and retired as two different files; neither is "+
+			"moved", id)
+	case toErr == nil:
+		// A RETIREMENT CUT SHORT after its link: both names are the one file, so the
+		// link is committed again and the current name goes, as the first run meant.
+		if err := inst.SyncDirectory(retired); err != nil {
+			return fmt.Errorf("secretkeys: commit the retired key %s: %w", id, err)
+		}
+	default:
+		// A HARD LINK, NOT A RENAME, so nothing is replaced and the key is never without
+		// a name: the link is made and committed before the old name goes.
+		if err := os.Link(from, to); err != nil {
+			return fmt.Errorf("secretkeys: retire key %s: %w", id, err)
+		}
 
-	// A HARD LINK, NOT A RENAME, so nothing is replaced and the key is never without a
-	// name: the link is made and committed before the old name goes.
-	if err := os.Link(from, to); err != nil {
-		return fmt.Errorf("secretkeys: retire key %s: %w", id, err)
-	}
-
-	if err := inst.SyncDirectory(retired); err != nil {
-		return fmt.Errorf("secretkeys: commit the retired key %s: %w", id, err)
+		if err := inst.SyncDirectory(retired); err != nil {
+			return fmt.Errorf("secretkeys: commit the retired key %s: %w", id, err)
+		}
 	}
 
 	if err := os.Remove(from); err != nil {
@@ -502,6 +579,10 @@ func OpenValue(dek Key, deployment string, place workspacesecret.ValuePlace, sea
 	return workspacesecret.NewValue(raw), nil
 }
 
+// Fingerprints answers the fingerprint the ledger recorded for a key's id
+// (Fingerprint): what a ring holds every key file to before it uses the key.
+type Fingerprints func(id string) (string, error)
+
 // Ring is the key-encryption keys one process holds, read from an identity
 // directory's key files when first asked for.
 //
@@ -509,27 +590,49 @@ func OpenValue(dek Key, deployment string, place workspacesecret.ValuePlace, sea
 // operator's mint, rotation or import) writes keys while the control plane runs, and
 // a ring that loaded once would refuse every value sealed under them until a restart.
 // A read is an observer's: it takes no lock and creates nothing.
-type Ring struct {
+//
+// A HANDLE ON ONE STATE, so every rendering sits on a value receiver and even a
+// copied ring renders where it reads and never a key.
+type Ring struct{ *ringState }
+
+type ringState struct {
 	deployment string
 	dir        string
+	// expect is the ledger's fingerprint of each key; nil holds a key file to its
+	// own fingerprint alone.
+	expect Fingerprints
 
 	mu   sync.Mutex
 	keys map[string]Key
+	// stated are fingerprints the caller gave for keys it wrote and the ledger does
+	// not name yet: a rotation's new key, inside the transaction that names it.
+	stated map[string]string
 }
 
-// NewRing is the ring of the keys under identityDir, for deployment.
-func NewRing(identityDir, deployment string) *Ring {
-	return &Ring{deployment: deployment, dir: Dir(identityDir), keys: map[string]Key{}}
+// NewRing is the ring of the keys under identityDir, for deployment, holding each
+// key file to the fingerprint expect answers for its id (nil: to its own alone).
+func NewRing(identityDir, deployment string, expect Fingerprints) Ring {
+	return Ring{&ringState{deployment: deployment, dir: Dir(identityDir), expect: expect, keys: map[string]Key{},
+		stated: map[string]string{}}}
+}
+
+// Expect states the fingerprint of a key this process wrote and the ledger does not
+// name yet, which the ring holds its file to in place of the ledger's.
+func (r Ring) Expect(id, fingerprint string) {
+	r.mu.Lock()
+	r.stated[id] = fingerprint
+	r.mu.Unlock()
 }
 
 // Deployment is the deployment the ring opens keys for.
-func (r *Ring) Deployment() string { return r.deployment }
+func (r Ring) Deployment() string { return r.deployment }
 
 // Dir is where the ring reads keys from.
-func (r *Ring) Dir() string { return r.dir }
+func (r Ring) Dir() string { return r.dir }
 
-// Key answers a key-encryption key by its id.
-func (r *Ring) Key(id string) (Key, error) {
+// Key answers a key-encryption key by its id: one it holds, or one it reads now and
+// holds once its file is proved the key the ledger recorded.
+func (r Ring) Key(id string) (Key, error) {
 	r.mu.Lock()
 	k, ok := r.keys[id]
 	r.mu.Unlock()
@@ -538,7 +641,7 @@ func (r *Ring) Key(id string) (Key, error) {
 		return k, nil
 	}
 
-	k, err := Read(r.dir, r.deployment, id)
+	k, err := r.read(id)
 	if err != nil {
 		return Key{}, err
 	}
@@ -550,10 +653,42 @@ func (r *Ring) Key(id string) (Key, error) {
 	return k, nil
 }
 
+// read reads a key's file and holds it to the ledger's fingerprint.
+func (r Ring) read(id string) (Key, error) {
+	k, err := Read(r.dir, r.deployment, id)
+	if err != nil {
+		return Key{}, err
+	}
+
+	r.mu.Lock()
+	want, stated := r.stated[id]
+	r.mu.Unlock()
+
+	if !stated {
+		if r.expect == nil {
+			return k, nil
+		}
+
+		if want, err = r.expect(id); err != nil {
+			return Key{}, fmt.Errorf("secretkeys: read the ledger's fingerprint of key %s: %w", id, err)
+		}
+	}
+
+	if !hmac.Equal([]byte(want), []byte(Fingerprint(r.deployment, id, k))) {
+		return Key{}, fmt.Errorf("%w: key %s", ErrKeyMismatch, id)
+	}
+
+	return k, nil
+}
+
 // WrapNewDataKey draws a data key and wraps it under the key-encryption key the
 // place names, for the ring's deployment.
-func (r *Ring) WrapNewDataKey(place workspacesecret.DataKeyPlace) (string, error) {
-	kek, err := r.Key(place.KeyID)
+//
+// THE KEY'S FILE IS READ AGAIN, never answered from what the ring holds: a new data
+// key is wrapped only under a key whose file is here now, so nothing new is sealed
+// under a key whose only copy went while the ring held it.
+func (r Ring) WrapNewDataKey(place workspacesecret.DataKeyPlace) (string, error) {
+	kek, err := r.read(place.KeyID)
 	if err != nil {
 		return "", err
 	}
@@ -567,8 +702,9 @@ func (r *Ring) WrapNewDataKey(place workspacesecret.DataKeyPlace) (string, error
 }
 
 // RewrapDataKey opens a data key wrapped for place and wraps it again under the
-// key-encryption key toKeyID, which is all a rotation changes.
-func (r *Ring) RewrapDataKey(place workspacesecret.DataKeyPlace, wrapped, toKeyID string) (string, error) {
+// key-encryption key toKeyID, which is all a rotation changes. The new key's file is
+// read again, as WrapNewDataKey's is.
+func (r Ring) RewrapDataKey(place workspacesecret.DataKeyPlace, wrapped, toKeyID string) (string, error) {
 	dek, err := r.dataKey(place, wrapped)
 	if err != nil {
 		return "", err
@@ -577,7 +713,7 @@ func (r *Ring) RewrapDataKey(place workspacesecret.DataKeyPlace, wrapped, toKeyI
 	to := place
 	to.KeyID = toKeyID
 
-	kek, err := r.Key(toKeyID)
+	kek, err := r.read(toKeyID)
 	if err != nil {
 		return "", err
 	}
@@ -586,7 +722,7 @@ func (r *Ring) RewrapDataKey(place workspacesecret.DataKeyPlace, wrapped, toKeyI
 }
 
 // SealValue seals v under the data key wrapped for dataKey, for the place.
-func (r *Ring) SealValue(dataKey workspacesecret.DataKeyPlace, wrapped string, place workspacesecret.ValuePlace,
+func (r Ring) SealValue(dataKey workspacesecret.DataKeyPlace, wrapped string, place workspacesecret.ValuePlace,
 	v workspacesecret.Value,
 ) (string, error) {
 	if place.DataKeyID != dataKey.DataKeyID || place.Scope != dataKey.Scope {
@@ -603,7 +739,7 @@ func (r *Ring) SealValue(dataKey workspacesecret.DataKeyPlace, wrapped string, p
 
 // OpenValue opens a value sealed under the data key wrapped for dataKey, for the
 // place.
-func (r *Ring) OpenValue(dataKey workspacesecret.DataKeyPlace, wrapped string, place workspacesecret.ValuePlace,
+func (r Ring) OpenValue(dataKey workspacesecret.DataKeyPlace, wrapped string, place workspacesecret.ValuePlace,
 	sealed string,
 ) (workspacesecret.Value, error) {
 	if place.DataKeyID != dataKey.DataKeyID || place.Scope != dataKey.Scope {
@@ -618,7 +754,7 @@ func (r *Ring) OpenValue(dataKey workspacesecret.DataKeyPlace, wrapped string, p
 	return OpenValue(dek, r.deployment, place, sealed)
 }
 
-func (r *Ring) dataKey(place workspacesecret.DataKeyPlace, wrapped string) (Key, error) {
+func (r Ring) dataKey(place workspacesecret.DataKeyPlace, wrapped string) (Key, error) {
 	kek, err := r.Key(place.KeyID)
 	if err != nil {
 		return Key{}, err
@@ -627,27 +763,26 @@ func (r *Ring) dataKey(place workspacesecret.DataKeyPlace, wrapped string) (Key,
 	return UnwrapDataKey(kek, r.deployment, place, wrapped)
 }
 
-// Hold puts a key this process wrote into the ring, so its next use reads nothing.
-func (r *Ring) Hold(id string, k Key) {
-	r.mu.Lock()
-	r.keys[id] = k
-	r.mu.Unlock()
+// String names the ring by where it reads, never by a key.
+func (r Ring) String() string {
+	if r.ringState == nil {
+		return "secretkeys.Ring{}"
+	}
+
+	return "secretkeys.Ring{" + r.dir + "}"
 }
 
-// String names the ring by where it reads, never by a key.
-func (r *Ring) String() string { return "secretkeys.Ring{" + r.dir + "}" }
-
-// GoString covers %#v, which would otherwise print the map.
-func (r *Ring) GoString() string { return r.String() }
+// GoString covers %#v, which would otherwise print the state.
+func (r Ring) GoString() string { return r.String() }
 
 // Format covers every other verb.
-func (r *Ring) Format(f fmt.State, _ rune) {
+func (r Ring) Format(f fmt.State, _ rune) {
 	//nolint:errcheck // fmt.State has no error channel; a failed write is the caller's output problem.
 	io.WriteString(f, r.String())
 }
 
 // MarshalJSON renders where it reads, never a key.
-func (r *Ring) MarshalJSON() ([]byte, error) { return json.Marshal(r.String()) }
+func (r Ring) MarshalJSON() ([]byte, error) { return json.Marshal(r.String()) }
 
 // LogValue is the slog-safe rendering.
-func (r *Ring) LogValue() slog.Value { return slog.StringValue(r.String()) }
+func (r Ring) LogValue() slog.Value { return slog.StringValue(r.String()) }

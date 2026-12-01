@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/junioryono/billet/internal/app"
@@ -97,7 +96,7 @@ func runLocalBackup(ctx context.Context, env cli.Env, o backupOptions) error {
 		return fmt.Errorf("resolve --out %s: %w", o.out, err)
 	}
 
-	keysTo, err := secretKeysDestination(o.secretKeysTo, dest)
+	keysTo, err := secretKeysDestination(o.secretKeysTo, dest, cfg.Server.IdentityDir)
 	if err != nil {
 		return err
 	}
@@ -282,9 +281,10 @@ func runLocalBackup(ctx context.Context, env cli.Env, o backupOptions) error {
 	return errors.Join(uploadArchive(ctx, env, cfg, dest, deployment), src.missingLedger(dest), keysErr)
 }
 
-// secretKeysDestination resolves --secret-keys-to, refusing one inside the ledger's
-// archive: the two never travel together (#1008).
-func secretKeysDestination(given, dest string) (string, error) {
+// secretKeysDestination resolves --secret-keys-to, refusing one a copy of the
+// ledger's archive, or of the identity directory, would carry: the ledger and the
+// keys that open its values never travel together (#1008).
+func secretKeysDestination(given, dest, identityDir string) (string, error) {
 	if given == "" {
 		return "", nil
 	}
@@ -294,10 +294,8 @@ func secretKeysDestination(given, dest string) (string, error) {
 		return "", fmt.Errorf("resolve --secret-keys-to %s: %w", given, err)
 	}
 
-	if rel, err := filepath.Rel(dest, keysTo); err == nil && rel != ".." &&
-		!strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("--secret-keys-to %s is inside the ledger's archive %s; the ledger and the keys "+
-			"that open its values never travel in one archive", keysTo, dest)
+	if err := app.CheckKeyArchiveDestination(keysTo, dest, identityDir); err != nil {
+		return "", fmt.Errorf("--secret-keys-to: %w", err)
 	}
 
 	return keysTo, nil
@@ -335,15 +333,21 @@ func backupSecretKeys(ctx context.Context, env cli.Env, cfg *config.Config, db *
 			"export`", len(keys))
 	}
 
-	path, written, err := app.ArchiveSecretKeys(ctx, a, cfg.Server.IdentityDir, deployment, keysTo, time.Now())
+	path, written, missing, err := app.ArchiveSecretKeys(ctx, a, cfg.Server.IdentityDir, deployment, keysTo,
+		time.Now())
 	if err != nil {
 		return fmt.Errorf("archive the workspace secrets' keys: %w", err)
 	}
 
 	if written {
-		fmt.Fprintf(env.Stdout, "keys     wrote %s (%d keys), apart from the ledger's archive\n", path, len(keys))
+		fmt.Fprintf(env.Stdout, "keys     wrote %s, apart from the ledger's archive\n", path)
 	} else {
-		fmt.Fprintf(env.Stdout, "keys     %s already holds these %d keys\n", path, len(keys))
+		fmt.Fprintf(env.Stdout, "keys     %s already holds these keys\n", path)
+	}
+
+	for _, id := range missing {
+		fmt.Fprintf(env.Stdout, "note     retired key %s is held by no file here, and wraps nothing; it is not in "+
+			"the archive\n", id)
 	}
 
 	fmt.Fprintf(env.Stdout, "         it is NOT copied to backup.s3: keep it somewhere the ledger's archives are not\n")

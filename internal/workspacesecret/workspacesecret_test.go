@@ -95,7 +95,7 @@ func TestAFilePathIsRefusedWhereNoSecretMayStand(t *testing.T) {
 		"", "/etc/passwd", "~/../etc/passwd", "../outside", "a/../../b", "a/./b", "a//b", "a/", "./a",
 		".git/config", "sub/.git/hooks/pre-commit", ".GIT/config", "~/.billet/secrets/.git/x",
 		"~/.bashrc_extra", "~/.config/tool/key.json", "~/.billet/secrets", "~/.billet/secretsx/a", "~/x",
-		"~", "~/", "~user/x", "a\\b", "a\x00b", "a\nb", "a\x7fb", "\xff",
+		"~", "~/", "~user/x", "a\\b", "a\x00b", "a\nb", "a\x7fb", "\xff", "a\u0085b", "a\u009bb",
 		strings.Repeat("a/", 2049) + "a", strings.Repeat("a", 256),
 	} {
 		if p, err := workspacesecret.ParsePath(declared); err == nil {

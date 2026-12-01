@@ -287,11 +287,12 @@ type Rollout struct {
 }
 
 type SecretKey struct {
-	ID        string
-	State     string
-	CreatedBy string
-	CreatedAt string
-	RetiredAt string
+	ID          string
+	Fingerprint string
+	State       string
+	CreatedBy   string
+	CreatedAt   string
+	RetiredAt   string
 }
 
 type StrandedTier struct {

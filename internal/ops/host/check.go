@@ -1066,8 +1066,19 @@ func reportSecretKeys(ctx context.Context, env cli.Env, cfg *config.Config, a *a
 
 	for _, k := range missing {
 		why := "unreadable: " + k.Held.Error()
-		if errors.Is(k.Held, secretkeys.ErrKeyAbsent) {
+
+		switch {
+		case errors.Is(k.Held, secretkeys.ErrKeyAbsent):
 			why = "absent"
+		case errors.Is(k.Held, secretkeys.ErrKeyMismatch):
+			why = "not the key the ledger recorded (its file holds another)"
+		}
+
+		if k.Key.State == alloc.SecretKeyRetired {
+			fmt.Fprintf(env.Stdout, "secrets  retired key %s is %s here; it wraps nothing, so nothing waits on it\n",
+				k.Key.ID, why)
+
+			continue
 		}
 
 		fmt.Fprintf(env.Stdout, "secrets  WARN key %s (%s) is %s here: no value sealed under it opens on this "+

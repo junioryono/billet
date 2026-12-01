@@ -1,7 +1,12 @@
 package secretkeys_test
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,42 +18,63 @@ import (
 	"github.com/junioryono/billet/internal/secretkeys"
 )
 
-// twoKeys is a key directory holding two keys, one of them retired.
-func twoKeys(t *testing.T) (dir string, ids []string) {
+// twoKeys is a key directory holding two keys, one of them retired, and the wants an
+// archive of both names, each with its fingerprint.
+func twoKeys(t *testing.T) (string, []string, []secretkeys.Want) {
 	t.Helper()
 
-	dir, first, _ := installed(t)
+	dir, first, firstKey := installed(t)
 	second, k := newKey(t)
 
 	if err := secretkeys.Install(durablefile.Installer{}, dir, deployment, second, k); err != nil {
 		t.Fatalf("install: %v", err)
 	}
 
-	if err := secretkeys.Retire(durablefile.Installer{}, dir, first); err != nil {
+	if err := secretkeys.Retire(durablefile.Installer{}, dir, deployment, first); err != nil {
 		t.Fatalf("retire: %v", err)
 	}
 
-	return dir, []string{first, second}
+	return dir, []string{first, second}, []secretkeys.Want{
+		{ID: first, Fingerprint: secretkeys.Fingerprint(deployment, first, firstKey)},
+		{ID: second, Fingerprint: secretkeys.Fingerprint(deployment, second, k), Required: true},
+	}
+}
+
+func writeArchive(t *testing.T, dir string, want []secretkeys.Want) (string, string) {
+	t.Helper()
+
+	parent := filepath.Join(t.TempDir(), "backups")
+
+	path, written, missing, err := secretkeys.WriteArchive(durablefile.Installer{}, dir, deployment, want, parent,
+		time.Now())
+	if err != nil || !written || len(missing) != 0 {
+		t.Fatalf("WriteArchive = %s, written %v, missing %v, %v", path, written, missing, err)
+	}
+
+	return path, parent
 }
 
 func TestAKeyArchiveCarriesEveryKeyAndIsReadBack(t *testing.T) {
 	t.Parallel()
 
-	dir, ids := twoKeys(t)
-	parent := filepath.Join(t.TempDir(), "secret-key-backups")
+	dir, _, want := twoKeys(t)
+	path, parent := writeArchive(t, dir, want)
 
-	path, written, err := secretkeys.WriteArchive(durablefile.Installer{}, dir, deployment, ids, parent, time.Now())
-	if err != nil || !written {
-		t.Fatalf("WriteArchive = %s, %v, %v", path, written, err)
-	}
-
-	m, bodies, err := secretkeys.ReadArchive(path, deployment)
+	a, err := secretkeys.ReadArchive(path, deployment)
 	if err != nil {
 		t.Fatalf("ReadArchive: %v", err)
 	}
 
-	if len(m.Keys) != 2 || len(bodies) != 2 || m.Deployment != deployment {
-		t.Errorf("the archive holds %+v", m)
+	if len(a.Manifest.Keys) != 2 || a.Manifest.Deployment != deployment {
+		t.Errorf("the archive holds %+v", a.Manifest)
+	}
+
+	for _, k := range a.Manifest.Keys {
+		if !slices.ContainsFunc(want, func(w secretkeys.Want) bool {
+			return w.ID == k.ID && w.Fingerprint == k.Fingerprint
+		}) {
+			t.Errorf("the archive's key %s carries fingerprint %s, not the one asked for", k.ID, k.Fingerprint)
+		}
 	}
 
 	for _, name := range []string{"", secretkeys.ArchiveManifestName} {
@@ -58,108 +84,311 @@ func TestAKeyArchiveCarriesEveryKeyAndIsReadBack(t *testing.T) {
 		}
 
 		if info.Mode().Perm()&0o077 != 0 {
-			t.Errorf("%s is mode %o; an archive of keys is its owner's alone", filepath.Join(path, name), info.Mode().Perm())
+			t.Errorf("%s is mode %o; an archive of keys is its owner's alone", filepath.Join(path, name),
+				info.Mode().Perm())
 		}
 	}
 
 	// THE SAME SET AGAIN IS THE SAME ARCHIVE, verified and not written twice.
-	again, written, err := secretkeys.WriteArchive(durablefile.Installer{}, dir, deployment, ids, parent, time.Now())
+	again, written, _, err := secretkeys.WriteArchive(durablefile.Installer{}, dir, deployment, want, parent, time.Now())
 	if err != nil || written || again != path {
 		t.Errorf("a second archive of the same keys: %s, written %v, %v", again, written, err)
+	}
+
+	// AND NOTHING BUT THE ARCHIVE IS LEFT BESIDE IT: its staging name is gone.
+	entries, err := os.ReadDir(parent)
+	if err != nil || len(entries) != 1 {
+		t.Errorf("the archive's parent holds %d entries: %v", len(entries), err)
+	}
+}
+
+// AN ARCHIVE ALREADY AT A SET'S NAME IS VERIFIED, never taken on its name: a damaged
+// one refuses the backup rather than standing for the keys.
+func TestAnArchiveAlreadyThereIsVerifiedNotTrusted(t *testing.T) {
+	t.Parallel()
+
+	dir, ids, want := twoKeys(t)
+	path, parent := writeArchive(t, dir, want)
+
+	if err := os.Remove(filepath.Join(path, secretkeys.FileName(ids[1]))); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+
+	if _, written, _, err := secretkeys.WriteArchive(durablefile.Installer{}, dir, deployment, want, parent,
+		time.Now()); err == nil || written || !strings.Contains(err.Error(), "is not a whole archive") {
+		t.Errorf("a damaged archive at the set's name was accepted: written %v, %v", written, err)
+	}
+}
+
+// A STAGING DIRECTORY A CRASH LEFT BEHIND IS NO ARCHIVE AND BLOCKS NOTHING.
+func TestAStagingDirectoryLeftByACrashBlocksNothing(t *testing.T) {
+	t.Parallel()
+
+	dir, _, want := twoKeys(t)
+	parent := filepath.Join(t.TempDir(), "backups")
+
+	if err := os.MkdirAll(filepath.Join(parent, ".staging-secret-keys-0123-crashed"), 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	if err := os.Chmod(parent, 0o700); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+
+	if _, written, _, err := secretkeys.WriteArchive(durablefile.Installer{}, dir, deployment, want, parent,
+		time.Now()); err != nil || !written {
+		t.Errorf("an archive beside a crashed staging directory: written %v, %v", written, err)
+	}
+}
+
+// A RETIRED KEY NO FILE HOLDS IS LEFT OUT AND NAMED; a key values wait on is never
+// left out.
+func TestALostRetiredKeyIsNotedAndALostCurrentKeyRefuses(t *testing.T) {
+	t.Parallel()
+
+	dir, ids, want := twoKeys(t)
+
+	if err := os.Remove(filepath.Join(dir, secretkeys.RetiredName, secretkeys.FileName(ids[0]))); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+
+	path, written, missing, err := secretkeys.WriteArchive(durablefile.Installer{}, dir, deployment, want,
+		filepath.Join(t.TempDir(), "backups"), time.Now())
+	if err != nil || !written || !slices.Equal(missing, []string{ids[0]}) {
+		t.Fatalf("an archive missing a retired key: %s, written %v, missing %v, %v", path, written, missing, err)
+	}
+
+	if err := os.Remove(filepath.Join(dir, secretkeys.FileName(ids[1]))); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+
+	parent := filepath.Join(t.TempDir(), "backups")
+	if _, _, _, err := secretkeys.WriteArchive(durablefile.Installer{}, dir, deployment, want, parent,
+		time.Now()); !errors.Is(err, secretkeys.ErrKeyAbsent) {
+		t.Errorf("an archive missing a required key: %v, want ErrKeyAbsent", err)
+	}
+
+	// REFUSED BEFORE ANYTHING IS CREATED, its parent included.
+	if _, err := os.Lstat(parent); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a refused archive created %s: %v", parent, err)
+	}
+}
+
+// A KEY WHOSE FILE IS NOT THE KEY THE LEDGER RECORDED IS NEVER ARCHIVED.
+func TestAKeyTheLedgerRecordedDifferentlyIsNotArchived(t *testing.T) {
+	t.Parallel()
+
+	dir, _, want := twoKeys(t)
+	want[1].Fingerprint = strings.Repeat("e", 64)
+
+	if _, _, _, err := secretkeys.WriteArchive(durablefile.Installer{}, dir, deployment, want,
+		filepath.Join(t.TempDir(), "backups"), time.Now()); !errors.Is(err, secretkeys.ErrKeyMismatch) {
+		t.Errorf("an archive of a key the ledger recorded differently: %v, want ErrKeyMismatch", err)
+	}
+}
+
+// manifestKeys is the manifest's key entries, each an object.
+func manifestKeys(t *testing.T, m map[string]any) []map[string]any {
+	t.Helper()
+
+	list, ok := m["keys"].([]any)
+	if !ok {
+		t.Fatalf("the manifest's keys are %T", m["keys"])
+	}
+
+	out := make([]map[string]any, 0, len(list))
+
+	for _, e := range list {
+		entry, ok := e.(map[string]any)
+		if !ok {
+			t.Fatalf("a manifest key entry is %T", e)
+		}
+
+		out = append(out, entry)
+	}
+
+	return out
+}
+
+// rewriteManifest edits a copy of the archive's manifest as JSON and writes it back.
+func rewriteManifest(t *testing.T, path string, edit func(m map[string]any)) {
+	t.Helper()
+
+	file := filepath.Join(path, secretkeys.ArchiveManifestName)
+
+	b, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+
+	var m map[string]any
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+
+	edit(m)
+
+	out, err := json.Marshal(m)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+
+	if err := os.WriteFile(file, out, 0o600); err != nil {
+		t.Fatalf("write: %v", err)
 	}
 }
 
 func TestAKeyArchiveThatIsNotThisDeploymentsOrIsAlteredIsRefused(t *testing.T) {
 	t.Parallel()
 
-	dir, ids := twoKeys(t)
+	dir, ids, want := twoKeys(t)
+	path, _ := writeArchive(t, dir, want)
 
-	path, _, err := secretkeys.WriteArchive(durablefile.Installer{}, dir, deployment, ids, filepath.Join(t.TempDir(), "backups"), time.Now())
-	if err != nil {
-		t.Fatalf("WriteArchive: %v", err)
-	}
-
-	if _, _, err := secretkeys.ReadArchive(path, "fedcba9876543210fedcba9876543210"); !errors.Is(err,
+	if _, err := secretkeys.ReadArchive(path, "fedcba9876543210fedcba9876543210"); !errors.Is(err,
 		secretkeys.ErrNotThisDeployment) {
 		t.Errorf("another deployment's archive: %v, want ErrNotThisDeployment", err)
 	}
 
-	// A MANIFEST NAMING ANOTHER DEPLOYMENT over this deployment's files is refused by
-	// the manifest alone, before the files are asked.
-	relabelled := copyDir(t, path)
-	relabelledManifest := filepath.Join(relabelled, secretkeys.ArchiveManifestName)
+	refusals := map[string]func(dup string){
+		"a manifest naming another deployment over this one's files": func(dup string) {
+			rewriteManifest(t, dup, func(m map[string]any) { m["deployment"] = "fedcba9876543210fedcba9876543210" })
+		},
+		"another kind": func(dup string) {
+			rewriteManifest(t, dup, func(m map[string]any) { m["kind"] = "billet-deployment-backup" })
+		},
+		"another schema": func(dup string) {
+			rewriteManifest(t, dup, func(m map[string]any) { m["schema"] = 2 })
+		},
+		"no key": func(dup string) {
+			rewriteManifest(t, dup, func(m map[string]any) { m["keys"] = []any{} })
+		},
+		"a key named twice": func(dup string) {
+			rewriteManifest(t, dup, func(m map[string]any) {
+				keys := manifestKeys(t, m)
+				m["keys"] = append(keys, keys[0])
+			})
+		},
+		"a deployment that is no identity": func(dup string) {
+			rewriteManifest(t, dup, func(m map[string]any) { m["deployment"] = "<not an id>" })
+		},
+		"a member billet does not write": func(dup string) {
+			rewriteManifest(t, dup, func(m map[string]any) { m["ledger"] = "x" })
+		},
+		"a member written twice": func(dup string) {
+			file := filepath.Join(dup, secretkeys.ArchiveManifestName)
 
-	mb, err := os.ReadFile(relabelledManifest)
-	if err != nil {
-		t.Fatalf("read: %v", err)
+			b, err := os.ReadFile(file)
+			if err != nil {
+				t.Fatalf("read: %v", err)
+			}
+
+			doubled := strings.Replace(string(b), `"schema"`, `"schema": 1, "schema"`, 1)
+			if err := os.WriteFile(file, []byte(doubled), 0o600); err != nil {
+				t.Fatalf("write: %v", err)
+			}
+		},
+		"anything after the document": func(dup string) {
+			file := filepath.Join(dup, secretkeys.ArchiveManifestName)
+
+			b, err := os.ReadFile(file)
+			if err != nil {
+				t.Fatalf("read: %v", err)
+			}
+
+			if err := os.WriteFile(file, append(b, []byte("}")...), 0o600); err != nil {
+				t.Fatalf("write: %v", err)
+			}
+		},
+		"a missing key file": func(dup string) {
+			if err := os.Remove(filepath.Join(dup, secretkeys.FileName(ids[1]))); err != nil {
+				t.Fatalf("remove: %v", err)
+			}
+		},
+		"a key file its group can read": func(dup string) {
+			if err := os.Chmod(filepath.Join(dup, secretkeys.FileName(ids[1])), 0o640); err != nil {
+				t.Fatalf("chmod: %v", err)
+			}
+		},
+		"another key under an id": func(dup string) {
+			_, k := newKey(t)
+
+			body, err := secretkeys.Encode(deployment, ids[0], k)
+			if err != nil {
+				t.Fatalf("encode: %v", err)
+			}
+
+			if err := os.WriteFile(filepath.Join(dup, secretkeys.FileName(ids[0])), body, 0o600); err != nil {
+				t.Fatalf("write: %v", err)
+			}
+		},
 	}
 
-	if err := os.WriteFile(relabelledManifest, []byte(strings.Replace(string(mb), deployment,
-		"fedcba9876543210fedcba9876543210", 1)), 0o600); err != nil {
-		t.Fatalf("write: %v", err)
+	for name, alter := range refusals {
+		dup := copyDir(t, path)
+		alter(dup)
+
+		if _, err := secretkeys.ReadArchive(dup, deployment); err == nil {
+			t.Errorf("%s was read", name)
+		} else if strings.Contains(err.Error(), "<not an id>") {
+			t.Errorf("%s: the refusal quoted what the manifest said: %v", name, err)
+		}
 	}
 
-	if _, _, err := secretkeys.ReadArchive(relabelled, deployment); !errors.Is(err, secretkeys.ErrNotThisDeployment) {
-		t.Errorf("an archive whose manifest names another deployment: %v, want ErrNotThisDeployment", err)
-	}
+	// ANOTHER DEPLOYMENT'S KEY FILE, with its digest and size and fingerprint written
+	// into this deployment's manifest: the file itself is refused.
+	foreignDir := secretkeys.Dir(t.TempDir())
 
-	// A SUBSTITUTED FILE: another key under the first id's name.
-	substituted := copyDir(t, path)
 	_, k := newKey(t)
+	foreignDeployment := "fedcba9876543210fedcba9876543210"
 
-	body, err := secretkeys.Encode(deployment, ids[0], k)
-	if err != nil {
-		t.Fatalf("encode: %v", err)
+	if err := secretkeys.Install(durablefile.Installer{}, foreignDir, foreignDeployment, ids[1], k); err != nil {
+		t.Fatalf("install: %v", err)
 	}
 
-	if err := os.WriteFile(filepath.Join(substituted, secretkeys.FileName(ids[0])), body, 0o600); err != nil {
-		t.Fatalf("write: %v", err)
-	}
+	foreign := copyDir(t, path)
 
-	if _, _, err := secretkeys.ReadArchive(substituted, deployment); err == nil {
-		t.Error("an archive whose key file was replaced was read")
-	}
-
-	missing := copyDir(t, path)
-	if err := os.Remove(filepath.Join(missing, secretkeys.FileName(ids[1]))); err != nil {
-		t.Fatalf("remove: %v", err)
-	}
-
-	if _, _, err := secretkeys.ReadArchive(missing, deployment); err == nil {
-		t.Error("an archive missing a key file was read")
-	}
-
-	extra := copyDir(t, path)
-	manifest := filepath.Join(extra, secretkeys.ArchiveManifestName)
-
-	b, err := os.ReadFile(manifest)
+	body, err := os.ReadFile(filepath.Join(foreignDir, secretkeys.FileName(ids[1])))
 	if err != nil {
 		t.Fatalf("read: %v", err)
 	}
 
-	if err := os.WriteFile(manifest, []byte(strings.Replace(string(b), `"schema": 1,`,
-		`"schema": 1, "ledger": "x",`, 1)), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(foreign, secretkeys.FileName(ids[1])), body, 0o600); err != nil {
 		t.Fatalf("write: %v", err)
 	}
 
-	if _, _, err := secretkeys.ReadArchive(extra, deployment); err == nil {
-		t.Error("a manifest with a member billet does not write was read")
+	sum := sha256Hex(body)
+
+	rewriteManifest(t, foreign, func(m map[string]any) {
+		keys := manifestKeys(t, m)
+		for _, entry := range keys {
+			if entry["id"] == ids[1] {
+				entry["sha256"], entry["size"] = sum, len(body)
+				entry["fingerprint"] = secretkeys.Fingerprint(foreignDeployment, ids[1], k)
+			}
+		}
+
+		m["keys"] = keys
+	})
+
+	if _, err := secretkeys.ReadArchive(foreign, deployment); !errors.Is(err, secretkeys.ErrNotThisDeployment) {
+		t.Errorf("another deployment's key file in this one's archive: %v, want ErrNotThisDeployment", err)
 	}
 }
 
 func TestAnImportInstallsWhatIsMissingAndNeverReplacesAKey(t *testing.T) {
 	t.Parallel()
 
-	dir, ids := twoKeys(t)
+	dir, ids, want := twoKeys(t)
+	path, _ := writeArchive(t, dir, want)
 
-	path, _, err := secretkeys.WriteArchive(durablefile.Installer{}, dir, deployment, ids, filepath.Join(t.TempDir(), "backups"), time.Now())
+	a, err := secretkeys.ReadArchive(path, deployment)
 	if err != nil {
-		t.Fatalf("WriteArchive: %v", err)
+		t.Fatalf("ReadArchive: %v", err)
 	}
 
 	standby := secretkeys.Dir(t.TempDir())
 
-	got, err := secretkeys.Import(durablefile.Installer{}, standby, deployment, path)
+	got, err := secretkeys.Import(durablefile.Installer{}, standby, deployment, a, nil)
 	if err != nil || len(got.Installed) != 2 || len(got.Already) != 0 {
 		t.Fatalf("the first import: %+v, %v", got, err)
 	}
@@ -170,43 +399,94 @@ func TestAnImportInstallsWhatIsMissingAndNeverReplacesAKey(t *testing.T) {
 		}
 	}
 
-	again, err := secretkeys.Import(durablefile.Installer{}, standby, deployment, path)
+	again, err := secretkeys.Import(durablefile.Installer{}, standby, deployment, a, nil)
 	if err != nil || len(again.Installed) != 0 || !slices.Equal(again.Already, slices.Sorted(slices.Values(ids))) {
 		t.Errorf("a second import: %+v, %v", again, err)
 	}
 
-	// ANOTHER KEY UNDER ONE OF THE IDS refuses the import before anything is written.
+	// ANOTHER KEY UNDER THE ID THAT SORTS LAST refuses the import before anything is
+	// written, the conflicting file left as it was.
+	sorted := slices.Sorted(slices.Values(ids))
 	conflicted := secretkeys.Dir(t.TempDir())
 	_, k := newKey(t)
 
-	if err := secretkeys.Install(durablefile.Installer{}, conflicted, deployment, ids[1], k); err != nil {
+	if err := secretkeys.Install(durablefile.Installer{}, conflicted, deployment, sorted[1], k); err != nil {
 		t.Fatalf("install: %v", err)
 	}
 
-	if _, err := secretkeys.Import(durablefile.Installer{}, conflicted, deployment, path); err == nil {
+	before, err := os.ReadFile(filepath.Join(conflicted, secretkeys.FileName(sorted[1])))
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+
+	if _, err := secretkeys.Import(durablefile.Installer{}, conflicted, deployment, a, nil); err == nil {
 		t.Fatal("an import over another key of the same id was accepted")
 	}
 
-	if _, err := secretkeys.Read(conflicted, deployment, ids[0]); !errors.Is(err, secretkeys.ErrKeyAbsent) {
-		t.Errorf("a refused import wrote key %s anyway: %v", ids[0], err)
+	if _, err := secretkeys.Read(conflicted, deployment, sorted[0]); !errors.Is(err, secretkeys.ErrKeyAbsent) {
+		t.Errorf("a refused import wrote key %s anyway: %v", sorted[0], err)
+	}
+
+	after, err := os.ReadFile(filepath.Join(conflicted, secretkeys.FileName(sorted[1])))
+	if err != nil || !bytes.Equal(after, before) {
+		t.Errorf("the refused import changed the key already there (%v)", err)
 	}
 }
 
-func TestAnArchiveOfAKeyNoFileHoldsIsNotWritten(t *testing.T) {
+// AN ARCHIVED KEY THE DESTINATION'S LEDGER RECORDED DIFFERENTLY REFUSES THE IMPORT.
+func TestAnImportOfAKeyTheLedgerRecordedDifferentlyRefuses(t *testing.T) {
 	t.Parallel()
 
-	dir, ids := twoKeys(t)
-	missing, _ := newKey(t)
-	parent := filepath.Join(t.TempDir(), "backups")
+	dir, ids, want := twoKeys(t)
+	path, _ := writeArchive(t, dir, want)
 
-	if _, _, err := secretkeys.WriteArchive(durablefile.Installer{}, dir, deployment, append(ids, missing), parent,
-		time.Now()); !errors.Is(err, secretkeys.ErrKeyAbsent) {
-		t.Errorf("an archive naming a key no file holds: %v, want ErrKeyAbsent", err)
+	a, err := secretkeys.ReadArchive(path, deployment)
+	if err != nil {
+		t.Fatalf("ReadArchive: %v", err)
 	}
 
-	// REFUSED BEFORE ANYTHING IS CREATED, its parent included.
-	if _, err := os.Lstat(parent); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("a refused archive created %s: %v", parent, err)
+	standby := secretkeys.Dir(t.TempDir())
+
+	if _, err := secretkeys.Import(durablefile.Installer{}, standby, deployment, a,
+		map[string]string{ids[1]: strings.Repeat("e", 64)}); !errors.Is(err, secretkeys.ErrKeyMismatch) {
+		t.Errorf("an archived key the ledger recorded differently: %v, want ErrKeyMismatch", err)
+	}
+
+	if current, retired, err := secretkeys.Present(standby); err != nil || len(current)+len(retired) != 0 {
+		t.Errorf("the refused import wrote %v %v (%v)", current, retired, err)
+	}
+}
+
+func TestAnArchiveRendersNoKey(t *testing.T) {
+	t.Parallel()
+
+	dir, ids, want := twoKeys(t)
+	path, _ := writeArchive(t, dir, want)
+
+	a, err := secretkeys.ReadArchive(path, deployment)
+	if err != nil {
+		t.Fatalf("ReadArchive: %v", err)
+	}
+
+	body, err := os.ReadFile(filepath.Join(path, secretkeys.FileName(ids[1])))
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+
+	hexKey := strings.Split(string(body), "\n")[3]
+
+	marshalled, err := json.Marshal(a)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+
+	for verb, rendered := range map[string]string{
+		"%v": fmt.Sprintf("[%v]", a), "%+v": fmt.Sprintf("%+v", a), "%#v": fmt.Sprintf("%#v", a),
+		"json": string(marshalled),
+	} {
+		if strings.Contains(rendered, hexKey) {
+			t.Errorf("%s rendered a key: %s", verb, rendered)
+		}
 	}
 }
 
@@ -235,4 +515,10 @@ func copyDir(t *testing.T, src string) string {
 	}
 
 	return dst
+}
+
+func sha256Hex(b []byte) string {
+	sum := sha256.Sum256(b)
+
+	return hex.EncodeToString(sum[:])
 }
