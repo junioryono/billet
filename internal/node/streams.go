@@ -7,6 +7,7 @@ import (
 	"syscall"
 
 	"github.com/junioryono/billet/internal/guestattach"
+	"github.com/junioryono/billet/internal/guestbrowser"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/provider"
 	"github.com/junioryono/billet/internal/relay/mux"
@@ -29,6 +30,8 @@ func (r *Runner) OpenStream(ctx context.Context, open nodeapi.StreamOpen) (io.Re
 		return r.openWorkspaceTerminal(ctx, open)
 	case nodeapi.StreamWorkspacePort:
 		return r.openWorkspacePort(ctx, open)
+	case nodeapi.StreamBrowserCDP, nodeapi.StreamBrowserView, nodeapi.StreamBrowserInput:
+		return r.openBrowserStream(ctx, open)
 	default:
 		return nil, &mux.Refusal{Code: nodeapi.StreamUnknownKind, Reason: "this node does not open that kind of stream"}
 	}
@@ -164,6 +167,65 @@ func (r *Runner) openWorkspacePort(ctx context.Context, open nodeapi.StreamOpen)
 		return nil, refuse(nodeapi.StreamNoListener, "nothing in the workspace is serving on that port")
 	default:
 		return nil, refuse(nodeapi.StreamUnavailable, "this node could not reach the workspace")
+	}
+}
+
+// browserPorts are the guest engine's ports each browser stream reaches (ADR-042). The
+// engine's control port is the node's alone, and no stream kind reaches it.
+var browserPorts = map[nodeapi.StreamKind]int{
+	nodeapi.StreamBrowserCDP:   guestbrowser.CDPPort,
+	nodeapi.StreamBrowserView:  guestbrowser.ViewPort,
+	nodeapi.StreamBrowserInput: guestbrowser.InputPort,
+}
+
+// openBrowserStream reaches a browser session's engine on the port its kind names (#1022),
+// only for a compute the ledger charges to this node as a browser session: a workspace's
+// guest serves no engine a stream may reach, and a job's never does. The provider refuses
+// every port but the hold's until the fork is recorded proved unique and released (#938),
+// which is not a no: the stream is asked again later.
+func (r *Runner) openBrowserStream(ctx context.Context, open nodeapi.StreamOpen) (io.ReadWriteCloser, error) {
+	port, ok := browserPorts[open.Kind]
+	if !ok {
+		return nil, refuse(nodeapi.StreamUnknownKind, "this node does not open that kind of stream")
+	}
+
+	instance, err := instanceOf(open.Compute)
+	if err != nil {
+		return nil, refuse(nodeapi.StreamNotFound, "the open names no compute")
+	}
+
+	computes, err := r.workspaceComputesOrUnknown(ctx)
+	if err != nil {
+		r.log.Warn("could not tell whether a relay stream names a browser session here", "compute", open.Compute,
+			"error", err)
+
+		return nil, refuse(nodeapi.StreamUnavailable, "this node could not tell which browser sessions it runs")
+	}
+
+	if computes[open.Compute] != workspace.KindBrowserSession {
+		return nil, refuse(nodeapi.StreamNotFound, "this node runs no such browser session")
+	}
+
+	dialer, ok := r.provider.(provider.GuestDialer)
+	if !ok {
+		return nil, refuse(nodeapi.StreamUnavailable, "this node's backend cannot reach a browser session's engine")
+	}
+
+	stream, err := dialer.DialGuest(ctx, instance, port)
+	if err == nil {
+		return stream, nil
+	}
+
+	r.log.Info("could not open a browser session's engine for a relay stream", "compute", open.Compute,
+		"kind", string(open.Kind), "error", err)
+
+	switch {
+	case errors.Is(err, provider.ErrNoGuestListener):
+		return nil, refuse(nodeapi.StreamNoListener, "nothing in the browser session is serving that stream")
+	case errors.Is(err, provider.ErrWorkspaceNotRunning):
+		return nil, refuse(nodeapi.StreamNotRunning, "the browser session could not be proved running yet")
+	default:
+		return nil, refuse(nodeapi.StreamUnavailable, "this node could not reach the browser session")
 	}
 }
 

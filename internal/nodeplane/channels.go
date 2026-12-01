@@ -119,7 +119,7 @@ type channelBook struct {
 	// claim records a dial as its process's newest taken, and answers the channel closed
 	// when that registration ends, or nil for a dial not taken; a nil claim takes every
 	// dial, and nothing ends its registration (a book without a plane, in tests).
-	claim func(node, incarnation string, dial uint64) <-chan struct{}
+	claim func(node, incarnation string, class nodeapi.ChannelClass, dial uint64) <-chan struct{}
 	// leaving is every channel taken out of the book whose close has not returned, so a
 	// registration can wait for its predecessor's whoever is closing it.
 	leaving map[*channel]channelKey
@@ -212,7 +212,7 @@ func (b *channelBook) take(ctx context.Context, key channelKey, c *channel, regi
 	// the node has since let it go and dialled again, or the later dial's channel would be
 	// closed under the terminal on it. The record is on the node's, and goes with it.
 	if b.claim != nil {
-		c.gone = b.claim(key.node, c.incarnation, c.dial)
+		c.gone = b.claim(key.node, c.incarnation, key.class, c.dial)
 		if c.gone == nil {
 			return nil, false
 		}
@@ -675,9 +675,9 @@ func (p *Plane) OpenNodeStream(ctx context.Context, nodeName string, open nodeap
 		return nil, fmt.Errorf("%w: node %s is not registered", ErrNoNode, nodeName)
 	case version < nodeapi.VersionRelayChannel:
 		return nil, fmt.Errorf("node %s: %w", nodeName, ErrChannelTooOld)
-	case workspaceStream(open.Kind) && version < nodeapi.VersionRestoreBarrier:
-		return nil, fmt.Errorf("node %s: %w: a workspace's stream goes only to a process at wire %d", nodeName,
-			ErrChannelTooOld, nodeapi.VersionRestoreBarrier)
+	case workspaceStream(open.Kind) && version < minStreamWire(open.Kind):
+		return nil, fmt.Errorf("node %s: %w: a %s stream goes only to a process at wire %d", nodeName,
+			ErrChannelTooOld, open.Kind, minStreamWire(open.Kind))
 	}
 
 	payload, err := json.Marshal(open)
@@ -685,7 +685,9 @@ func (p *Plane) OpenNodeStream(ctx context.Context, nodeName string, open nodeap
 		return nil, fmt.Errorf("nodeplane: encode a stream's open: %w", err)
 	}
 
-	key := channelKey{node: nodeName, class: nodeapi.ChannelInteractive}
+	// THE LIVE VIEW ON THE BULK CHANNEL, so a screencast never sits in front of a
+	// keystroke on the interactive one.
+	key := channelKey{node: nodeName, class: nodeapi.StreamClass(open.Kind)}
 	registered := p.registrationOf(nodeName)
 
 	c, err := p.admittedChannel(ctx, key, registered)
@@ -704,9 +706,9 @@ func (p *Plane) OpenNodeStream(ctx context.Context, nodeName string, open nodeap
 			// was chosen, and the open is asked again.
 			return nil, fmt.Errorf("node %s: %w: it registered again while its stream was opened", nodeName,
 				ErrStreamUnavailable)
-		case now < nodeapi.VersionRestoreBarrier:
-			return nil, fmt.Errorf("node %s: %w: a workspace's stream goes only to a process at wire %d", nodeName,
-				ErrChannelTooOld, nodeapi.VersionRestoreBarrier)
+		case now < minStreamWire(open.Kind):
+			return nil, fmt.Errorf("node %s: %w: a %s stream goes only to a process at wire %d", nodeName,
+				ErrChannelTooOld, open.Kind, minStreamWire(open.Kind))
 		}
 	}
 
@@ -730,10 +732,23 @@ func (p *Plane) OpenNodeStream(ctx context.Context, nodeName string, open nodeap
 	return stream, nil
 }
 
-// workspaceStream says kind reaches a workspace's guest, which only a process that
-// proves its forks unique may be asked (VersionRestoreBarrier).
+// workspaceStream says kind reaches a restored fork's guest, a workspace's or a browser
+// session's, which only a process that proves its forks unique may be asked
+// (VersionRestoreBarrier), re-read for the process whose channel was chosen.
 func workspaceStream(kind nodeapi.StreamKind) bool {
-	return kind == nodeapi.StreamWorkspaceTerminal || kind == nodeapi.StreamWorkspacePort
+	return kind == nodeapi.StreamWorkspaceTerminal || kind == nodeapi.StreamWorkspacePort ||
+		nodeapi.BrowserStream(kind)
+}
+
+// minStreamWire is the oldest wire a stream of kind is opened on: a browser session's
+// only on one that knows them (VersionBrowserSessions, above the barrier's), a
+// workspace's on one that proves its forks (VersionRestoreBarrier).
+func minStreamWire(kind nodeapi.StreamKind) int {
+	if nodeapi.BrowserStream(kind) {
+		return nodeapi.VersionBrowserSessions
+	}
+
+	return nodeapi.VersionRestoreBarrier
 }
 
 // isReset says err is the stream's reset by the node.

@@ -54,7 +54,8 @@ func (r *Runner) WorkspaceCommand(
 	res := nodeapi.CommandResult{Workspace: &nodeapi.WorkspaceResult{}}
 
 	starts := kind == nodeapi.CommandWorkspaceLaunch || kind == nodeapi.CommandWorkspaceResume ||
-		kind == nodeapi.CommandWorkspaceFork || kind == nodeapi.CommandGoldenBuild
+		kind == nodeapi.CommandWorkspaceFork || kind == nodeapi.CommandGoldenBuild ||
+		kind == nodeapi.CommandBrowserLaunch
 
 	// NO NEW VMM ON A NODE THAT IS STOPPING, as for a launch. The refusal proves
 	// nothing started only once the provider positively finds no instance: a start
@@ -83,11 +84,21 @@ func (r *Runner) WorkspaceCommand(
 		return res
 	}
 
+	// A BROWSER START ONLY ON A BROWSER SESSION'S LAUNCH, as the plane refuses it: any
+	// other command carrying one is not what it says.
+	if cmd.Browser != nil && kind != nodeapi.CommandBrowserLaunch {
+		res.Error = fmt.Sprintf("the %s carries a browser session's start, which only a browser launch does", kind)
+
+		return res
+	}
+
 	if cmd.Provider != "" && cmd.Provider != r.provider.Kind() {
 		res.Error = fmt.Sprintf("this node runs %s, and the command is for %s", r.provider.Kind(), cmd.Provider)
 		// A WORKSPACE'S START IS ANSWERED NEITHER: a backend of another kind cannot say
 		// what the one the command names left of it, its checkout included (#976). A
-		// golden build has no checkout, and nothing it left is anyone's data.
+		// golden build has no checkout, and nothing it left is anyone's data. A browser
+		// session is answered neither too: its capacity leaves only on proof its VMM is
+		// gone, which a backend of another kind cannot give.
 		res.Workspace.NothingStarted = starts && kind == nodeapi.CommandGoldenBuild
 
 		return res
@@ -128,6 +139,8 @@ func (r *Runner) WorkspaceCommand(
 		err = r.workspaceDiscard(ctx, cmd)
 	case nodeapi.CommandWorkspaceFind:
 		err = r.workspaceFind(ctx, cmd, res.Workspace)
+	case nodeapi.CommandBrowserLaunch:
+		err = r.browserLaunch(ctx, cmd, res.Workspace)
 	default:
 		err = fmt.Errorf("unknown workspace command %q", kind)
 	}

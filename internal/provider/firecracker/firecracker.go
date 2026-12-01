@@ -1134,8 +1134,14 @@ func checkSpec(spec provider.Spec) error {
 
 	// A WORKSPACE IS ITS OWN KIND, never a job carrying one (provider.CheckJobOnly's
 	// rule), and only a restore makes one (checkWorkspace).
-	if spec.Workload != provider.WorkloadWorkspace && spec.Workspace != nil {
+	if spec.Workload != provider.WorkloadWorkspace && spec.Workload != provider.WorkloadBrowser &&
+		spec.Workspace != nil {
 		return fmt.Errorf("firecracker: %s carries a workspace but asks to run a %s", spec.Name, spec.Workload)
+	}
+
+	if spec.Workload != provider.WorkloadBrowser && spec.Browser != nil {
+		return fmt.Errorf("firecracker: %s carries a browser session but asks to run a %s", spec.Name,
+			spec.Workload)
 	}
 
 	switch spec.Workload {
@@ -1150,6 +1156,10 @@ func checkSpec(spec provider.Spec) error {
 	case provider.WorkloadGoldenBuild:
 		if err := checkGoldenBuild(spec); err != nil {
 			return err
+		}
+	case provider.WorkloadBrowser:
+		if err := provider.CheckBrowser(spec); err != nil {
+			return fmt.Errorf("firecracker: %w", err)
 		}
 	default:
 		return fmt.Errorf("firecracker: %s asks to run a %s, which this backend does not know", spec.Name,
@@ -1600,6 +1610,22 @@ func metadata(spec provider.Spec) (map[string]any, error) {
 		}
 
 		return map[string]any{"latest": map[string]any{"meta-data": map[string]any{"billet": billet}}}, nil
+	}
+
+	// A BROWSER SESSION IS TOLD IT IS ONE, and nothing of a job's or a workspace's
+	// (#1022): its agent runs no runner, takes no checkout and serves no terminal, and
+	// starts its browser engine, which itself starts no Chrome until the fork's hold made
+	// it unique. Optional keys, so not a contract change: an agent that predates them
+	// finds no registration and stops, which the node's start of the engine answers as
+	// nothing listening.
+	if spec.Workload == provider.WorkloadBrowser && spec.Browser != nil {
+		return map[string]any{"latest": map[string]any{"meta-data": map[string]any{"billet": map[string]any{
+			"contract":      GuestContract,
+			"runner-name":   spec.Name,
+			"workload":      "browser",
+			"session":       spec.Browser.SessionID,
+			"guest-browser": "1",
+		}}}}, nil
 	}
 
 	command, err := json.Marshal(spec.Command)

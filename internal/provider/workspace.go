@@ -260,7 +260,7 @@ type WorkspaceSuspender interface {
 // else: a golden build or a workspace handed to one would start as a job with no
 // registration, or as one with none of the boundary a workspace needs.
 func CheckJobOnly(backend string, spec Spec) error {
-	if spec.Workload != WorkloadJob || spec.Workspace != nil {
+	if spec.Workload != WorkloadJob || spec.Workspace != nil || spec.Browser != nil {
 		return fmt.Errorf("%s: %s asks to run a %s, and this backend runs only jobs", backend, spec.Name,
 			spec.Workload)
 	}

@@ -124,7 +124,9 @@ func NewEngine(cfg Config) *Engine {
 
 // browser is one launch.
 type browser struct {
-	id      Identity
+	id Identity
+	// learn is a launch whose guest fields are read from its verification page (#1022).
+	learn   bool
 	uid     uint32
 	gid     uint32
 	launch  string
@@ -410,8 +412,9 @@ func (e *Engine) Status() Report {
 	}
 }
 
-// Start launches from id, restoring pack first when it is not nil.
-func (e *Engine) Start(ctx context.Context, id Identity, pack io.Reader) (Started, error) {
+// Start launches from id, restoring pack first when it is not nil; with learn, the
+// guest fields are read from the verification page rather than held to id's.
+func (e *Engine) Start(ctx context.Context, id Identity, learn bool, pack io.Reader) (Started, error) {
 	if !e.op.TryLock() {
 		return Started{}, ErrBusy
 	}
@@ -437,7 +440,7 @@ func (e *Engine) Start(ctx context.Context, id Identity, pack io.Reader) (Starte
 		return Started{}, err
 	}
 
-	b, add, err := e.admit(id)
+	b, add, err := e.admit(id, learn)
 	if err != nil {
 		return Started{}, err
 	}
@@ -476,9 +479,15 @@ func (e *Engine) Start(ctx context.Context, id Identity, pack io.Reader) (Starte
 }
 
 // admit checks everything a launch needs before anything is made for it, and answers
-// the launch to make.
-func (e *Engine) admit(id Identity) (*browser, Addition, error) {
-	if err := id.Validate(); err != nil {
+// the launch to make. A launch that learns names no guest field, and takes the guest's
+// fonts as the engine reads them.
+func (e *Engine) admit(id Identity, learn bool) (*browser, Addition, error) {
+	validate := id.Validate
+	if learn {
+		validate = id.ValidateChosen
+	}
+
+	if err := validate(); err != nil {
 		return nil, Addition{}, err
 	}
 
@@ -511,7 +520,10 @@ func (e *Engine) admit(id Identity) (*browser, Addition, error) {
 		return nil, Addition{}, ErrInternal
 	}
 
-	if fonts != id.Fonts {
+	switch {
+	case learn:
+		id.Fonts = fonts
+	case fonts != id.Fonts:
 		return nil, Addition{}, &Error{Code: CodeIdentityMismatch, Field: "fonts"}
 	}
 
@@ -556,7 +568,7 @@ func (e *Engine) admit(id Identity) (*browser, Addition, error) {
 	// empty, in prepare.
 	e.dropKept()
 
-	return &browser{id: id, uid: uid, gid: gid, launch: launch, exited: make(chan struct{}),
+	return &browser{id: id, learn: learn, uid: uid, gid: gid, launch: launch, exited: make(chan struct{}),
 		reaped: make(chan struct{}), attached: map[string]string{}, ready: map[string]bool{},
 		waiting: map[string]chan string{}, info: map[string]targetInfo{}, order: map[string]uint64{}}, add, nil
 }
@@ -727,7 +739,7 @@ func (e *Engine) launch(ctx context.Context, b *browser, add Addition) (Started,
 		return Started{}, ErrStartFailed
 	}
 
-	field, err := e.verify(ctx, b, v)
+	verified, field, err := e.verify(ctx, b, v)
 	if err != nil {
 		e.cfg.Log.Warn("the identity could not be read from a page", "error", err)
 
@@ -738,7 +750,7 @@ func (e *Engine) launch(ctx context.Context, b *browser, add Addition) (Started,
 		return Started{}, &Error{Code: CodeIdentityMismatch, Field: field}
 	}
 
-	return Started{Product: v.Product, Launch: b.launch}, nil
+	return Started{Product: v.Product, Launch: b.launch, Identity: verified}, nil
 }
 
 // startDisplay starts Xvfb as the account on a display it chooses, admitting only the
@@ -1231,15 +1243,17 @@ func (b *browser) sessionFor(ctx context.Context, target string) (string, error)
 }
 
 // verify opens the engine's own page on the guest's loopback and reads the identity
-// back from it and from the request Chrome sent for it, answering the first field that
-// differs.
-func (e *Engine) verify(ctx context.Context, b *browser, v version) (string, error) {
+// back from it and from the request Chrome sent for it, answering the identity it held
+// the launch to and the first field that differs. A launch that learns is held to its
+// own identity with the guest fields as Chrome and the page reported them, which must
+// be ones an identity may pin: a value Validate refuses is that field's mismatch.
+func (e *Engine) verify(ctx context.Context, b *browser, v version) (Identity, string, error) {
 	ctx, cancel := context.WithTimeout(ctx, verifyBound)
 	defer cancel()
 
 	l, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
 	if err != nil {
-		return "", err
+		return Identity{}, "", err
 	}
 
 	// A PATH OF THE VERIFICATION'S OWN, so the header compared is the one Chrome sent for
@@ -1248,7 +1262,7 @@ func (e *Engine) verify(ctx context.Context, b *browser, v version) (string, err
 	if err != nil {
 		_ = l.Close()
 
-		return "", err
+		return Identity{}, "", err
 	}
 
 	pagePath := "/" + token
@@ -1292,7 +1306,7 @@ func (e *Engine) verify(ctx context.Context, b *browser, v version) (string, err
 	}
 
 	if err := b.cdp.Call(ctx, "", "Target.createTarget", map[string]any{"url": url}, &created); err != nil {
-		return "", err
+		return Identity{}, "", err
 	}
 
 	defer callBounded(context.WithoutCancel(ctx), b.cdp, "", "Target.closeTarget",
@@ -1300,16 +1314,16 @@ func (e *Engine) verify(ctx context.Context, b *browser, v version) (string, err
 
 	session, err := b.sessionFor(ctx, created.TargetID)
 	if err != nil {
-		return "", err
+		return Identity{}, "", err
 	}
 
 	if err := awaitReady(ctx, b.cdp, session, url); err != nil {
-		return "", err
+		return Identity{}, "", err
 	}
 
 	var o observed
 	if err := evaluate(ctx, b.cdp, session, observeScript, &o); err != nil {
-		return "", err
+		return Identity{}, "", err
 	}
 
 	headerMu.Lock()
@@ -1324,15 +1338,32 @@ func (e *Engine) verify(ctx context.Context, b *browser, v version) (string, err
 		e.observedBy(v, o, sent)
 	}
 
-	if field := b.id.mismatch(v, o); field != "" {
-		return field, nil
+	// WHAT A LAUNCH THAT LEARNS IS HELD TO is its own identity with the guest's fields
+	// as this one reading reported them: never read twice, so the verification below is
+	// of the same values the answer carries.
+	want := b.id
+	if b.learn {
+		want = b.id.learned(v, o, b.id.Fonts)
+
+		if err := want.Validate(); err != nil {
+			e, ok := errors.AsType[*Error](err)
+			if !ok {
+				return Identity{}, "", err
+			}
+
+			return Identity{}, e.Field, nil
+		}
 	}
 
-	if header == nil || *header != acceptLanguage(b.id.Languages) {
-		return "languages", nil
+	if field := want.mismatch(v, o); field != "" {
+		return Identity{}, field, nil
 	}
 
-	return "", nil
+	if header == nil || *header != acceptLanguage(want.Languages) {
+		return Identity{}, "languages", nil
+	}
+
+	return want, "", nil
 }
 
 // Stop ends launch's browser and, if save, packs its profile.

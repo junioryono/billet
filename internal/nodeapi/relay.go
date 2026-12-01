@@ -12,8 +12,9 @@ const (
 	// ChannelInteractive carries terminals and previews: many small streams a person is
 	// waiting on.
 	ChannelInteractive ChannelClass = "interactive"
-	// ChannelBulk is reserved for streams of megabits each (a workspace's screen,
-	// #1010), so they never sit in front of a person's keystrokes. Nothing dials it yet.
+	// ChannelBulk carries streams of megabits each (a browser session's live view,
+	// #1022; a workspace's screen, #1010), so they never sit in front of a person's
+	// keystrokes. A node dials it from VersionBrowserSessions.
 	ChannelBulk ChannelClass = "bulk"
 )
 
@@ -35,7 +36,34 @@ const (
 	// StreamWorkspacePort is one of a workspace's preview ports, reached from inside
 	// its own network namespace (#510), named by its compute lease and the port.
 	StreamWorkspacePort StreamKind = "workspace-port"
+	// StreamBrowserCDP is a browser session's DevTools endpoint (the guest engine's port
+	// 5154, ADR-042), named by its compute lease: an application's CDP client, byte for
+	// byte (#1022). On the interactive channel.
+	StreamBrowserCDP StreamKind = "browser-cdp"
+	// StreamBrowserView is a browser session's live view that takes no input (5155): the
+	// guest, not the stream, refuses what it is sent, so a view token that grants only
+	// this kind can never type. On the bulk channel.
+	StreamBrowserView StreamKind = "browser-view"
+	// StreamBrowserInput is the live view that takes input (5156). On the bulk channel.
+	StreamBrowserInput StreamKind = "browser-input"
 )
+
+// BrowserStream says kind reaches a browser session's guest engine, which only a node
+// at VersionBrowserSessions knows.
+func BrowserStream(kind StreamKind) bool {
+	return kind == StreamBrowserCDP || kind == StreamBrowserView || kind == StreamBrowserInput
+}
+
+// StreamClass is the channel a stream of kind is opened on: the live view's on the bulk
+// channel, so a screencast never sits in front of a keystroke, and every other on the
+// interactive one.
+func StreamClass(kind StreamKind) ChannelClass {
+	if kind == StreamBrowserView || kind == StreamBrowserInput {
+		return ChannelBulk
+	}
+
+	return ChannelInteractive
+}
 
 // StreamOpen is what the plane asks a node to reach when it opens a relay stream:
 // the payload of the stream's open, decoded leniently by the node, as a command is.
@@ -46,7 +74,8 @@ type StreamOpen struct {
 	// Lease names a job's lease (StreamJobTerminal).
 	Lease string `json:"lease,omitempty"`
 	// Compute names a workspace's compute lease (StreamWorkspaceTerminal,
-	// StreamWorkspacePort).
+	// StreamWorkspacePort) or a browser session's (StreamBrowserCDP, StreamBrowserView,
+	// StreamBrowserInput).
 	Compute string `json:"compute,omitempty"`
 	// Port is the preview port (StreamWorkspacePort).
 	Port uint16 `json:"port,omitempty"`

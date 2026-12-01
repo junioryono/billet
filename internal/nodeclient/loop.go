@@ -1543,7 +1543,13 @@ func serve(ctx context.Context, c *Client, compute Compute, log *slog.Logger, op
 	started := false
 
 	if opener, ok := compute.(StreamOpener); ok && c.WireVersion() >= nodeapi.VersionRelayChannel {
-		sessions.Go(func() { keepChannel(channelCtx, c, opener, log, mux.Options{}) })
+		sessions.Go(func() { keepChannel(channelCtx, c, nodeapi.ChannelInteractive, opener, log, mux.Options{}) })
+
+		// AND THE BULK CHANNEL, for a browser session's live view (VersionBrowserSessions):
+		// a connection of its own, so a screencast never sits in front of a keystroke.
+		if c.WireVersion() >= nodeapi.VersionBrowserSessions {
+			sessions.Go(func() { keepChannel(channelCtx, c, nodeapi.ChannelBulk, opener, log, mux.Options{}) })
+		}
 
 		started = true
 	}
@@ -2011,7 +2017,7 @@ func executePolled(
 func finishedOnceBegun(kind nodeapi.CommandKind) bool {
 	switch kind {
 	case nodeapi.CommandGoldenBuild, nodeapi.CommandWorkspaceLaunch, nodeapi.CommandWorkspaceResume,
-		nodeapi.CommandWorkspaceFork, nodeapi.CommandWorkspaceSuspend:
+		nodeapi.CommandWorkspaceFork, nodeapi.CommandWorkspaceSuspend, nodeapi.CommandBrowserLaunch:
 		return true
 	default:
 		return false

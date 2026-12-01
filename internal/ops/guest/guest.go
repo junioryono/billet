@@ -486,8 +486,13 @@ func attachServe(ctx context.Context, env cli.Env, args []string) error {
 // is the image's account made for it alone, which the image gate holds to that, never
 // one an operator names.
 func browser(ctx context.Context, env cli.Env, args []string) error {
+	if len(args) > 0 && args[0] == "harden" {
+		return browserHarden(env, args[1:])
+	}
+
 	if len(args) == 0 || args[0] != "serve" {
-		return errors.New("usage: billet guest browser serve [--chrome PATH] [--xvfb PATH] [--state DIR]")
+		return errors.New("usage: billet guest browser serve [--chrome PATH] [--xvfb PATH] [--state DIR]\n" +
+			"       billet guest browser harden [--chrome PATH]")
 	}
 
 	fs := cli.NewFlagSet("billet guest browser serve", env.Stdout)
@@ -513,6 +518,22 @@ func browser(ctx context.Context, env cli.Env, args []string) error {
 		State:  *state,
 		Log:    slog.New(slog.NewTextHandler(env.Stderr, nil)),
 	})
+}
+
+// browserHarden is `billet guest browser harden`: Chrome's path taken for the engine, as
+// root, in a fork that starts a browser and before anything of its owner's runs (#1022): a
+// billet image keeps GitHub's modes, which leave Chrome's directory writable by every
+// account, and the engine runs no Chrome there. The agent runs it before it starts the
+// engine, and starts none when it fails.
+func browserHarden(env cli.Env, args []string) error {
+	fs := cli.NewFlagSet("billet guest browser harden", env.Stdout)
+	chrome := fs.String("chrome", defaultBrowserChrome, "the Chrome binary")
+
+	if err := cli.Parse(fs, args); err != nil {
+		return err
+	}
+
+	return guestbrowser.Harden(*chrome)
 }
 
 // monitor is `billet guest monitor`.

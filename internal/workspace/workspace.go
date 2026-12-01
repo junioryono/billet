@@ -90,10 +90,16 @@ const (
 	KindWorkspace Kind = "workspace"
 	// KindGoldenBuild is the VMM a golden is captured from, which is never resumed.
 	KindGoldenBuild Kind = "golden_build"
+	// KindBrowserSession is an application's browser session's VMM (#1022): a restore of
+	// a browser golden in a namespace of its own, with no checkout, never suspended,
+	// destroyed when its session ends and released only on proof it is gone.
+	KindBrowserSession Kind = "browser_session"
 )
 
 // Valid reports whether k is one of the closed vocabulary.
-func (k Kind) Valid() bool { return k == KindWorkspace || k == KindGoldenBuild }
+func (k Kind) Valid() bool {
+	return k == KindWorkspace || k == KindGoldenBuild || k == KindBrowserSession
+}
 
 // Phase is where a compute lease is.
 type Phase string

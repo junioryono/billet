@@ -50,6 +50,11 @@ const (
 	// and does nothing to it: the question a host that rebooted under a workspace
 	// answers with its absence.
 	CommandWorkspaceFind CommandKind = "workspace_find"
+	// CommandBrowserLaunch restores a browser golden into a browser session's new VMM and
+	// starts its guest engine (#1022, VersionBrowserSessions). A session's VMM is stopped
+	// and found by CommandWorkspaceDestroy and CommandWorkspaceFind, which name a compute
+	// lease of any kind.
+	CommandBrowserLaunch CommandKind = "browser_launch"
 )
 
 // IsWorkspaceCommand reports whether a kind is one of the workspace or golden
@@ -60,7 +65,7 @@ func IsWorkspaceCommand(k CommandKind) bool {
 		CommandWorkspaceReleaseView, CommandWorkspaceFork, CommandWorkspaceDestroy, CommandWorkspaceDiscard,
 		CommandGoldenBuild, CommandGoldenCapture, CommandGoldenShare, CommandGoldenFetch,
 		CommandGoldenRemove, CommandGoldenDisks, CommandGoldenReclaim, CommandNodeFingerprint,
-		CommandWorkspaceFind:
+		CommandWorkspaceFind, CommandBrowserLaunch:
 		return true
 	default:
 		return false
@@ -81,6 +86,10 @@ type WorkspaceCapability struct {
 	// (provider.WorkspaceSuspender), from VersionWorkspaceSuspends (#1070). Absent, a
 	// suspend or a fork of a workspace on it is refused before anything is recorded.
 	Suspends bool `json:"suspends,omitempty"`
+	// Browsers says its provider runs browser sessions and can now
+	// (provider.BrowserHost's BrowserReady), from VersionBrowserSessions (#1022). Absent,
+	// no session is placed on it.
+	Browsers bool `json:"browsers,omitempty"`
 }
 
 // SnapshotEvidence is a golden's manifest on the wire: what its capture published,
@@ -163,6 +172,44 @@ type WorkspaceCommand struct {
 	// yet: the plane, the node and the guest each refuse any, and the controller sends
 	// none.
 	Deliveries []WorkspaceDelivery `json:"deliveries,omitempty"`
+	// Browser is what a browser session's launch starts in its guest
+	// (CommandBrowserLaunch, VersionBrowserSessions): its engine's identity, and whether
+	// the engine learns the guest's own fields.
+	Browser *BrowserStart `json:"browser,omitempty"`
+}
+
+// BrowserStart is a browser session's start on the wire (#1022).
+type BrowserStart struct {
+	// Session names the session, which its namespace is named for too.
+	Session string `json:"session"`
+	// Identity is the engine's identity (guestbrowser.Identity) as one JSON object in a
+	// string: whole when it is pinned, its chosen fields alone when Learn. A string, so
+	// nothing on the wire reads it but the node, which decodes it strictly.
+	Identity string `json:"identity"`
+	// Learn asks the engine to read the guest's fields from its page. SAID, NEVER
+	// INFERRED from fields left empty, so a pinned start (#1023's contexts) never becomes
+	// one that learns.
+	Learn bool `json:"learn,omitempty"`
+	// Open is a session whose egress is watched rather than listed, said on purpose;
+	// Network's list applies otherwise. Its namespace refuses every internal range
+	// either way.
+	Open bool `json:"open,omitempty"`
+}
+
+// BrowserStarted is what a browser session's start answers.
+type BrowserStarted struct {
+	// Launch is the engine's launch, which a stop names.
+	Launch string `json:"launch"`
+	// Product is what Chrome reported, as "Chrome/<build>".
+	Product string `json:"product"`
+	// Identity is the identity the engine verified, as one JSON object in a string; a
+	// learned one's guest fields are the guest's report.
+	Identity string `json:"identity"`
+	// RestoreMillis is how long the restore took to a released fork, and StartMillis how
+	// long from then to the engine's answer: the session's start time, measured (#1022).
+	// Zero for a launch asked again that found its engine running.
+	RestoreMillis int64 `json:"restore_ms,omitempty"`
+	StartMillis   int64 `json:"start_ms,omitempty"`
 }
 
 // WorkspaceDelivery is one thing handed to a workspace's guest at its delivery stage:
@@ -249,6 +296,8 @@ type WorkspaceResult struct {
 	Disks []GoldenDisk `json:"disks,omitempty"`
 	// Reclaimed are the families a reclaim removed.
 	Reclaimed []string `json:"reclaimed,omitempty"`
+	// Browser is a browser session's start (CommandBrowserLaunch).
+	Browser *BrowserStarted `json:"browser,omitempty"`
 }
 
 // OpenWorkspaceComputesResponse answers a node asking which workspace computes the

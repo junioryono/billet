@@ -129,7 +129,17 @@ func NodeWorkspaceCapability(ctx context.Context, p provider.Provider, log *slog
 	_, suspends := p.(provider.WorkspaceSuspender)
 	c.Suspends = c.Runs && suspends
 
-	if !c.Builds && !c.Runs {
+	// A BROWSER SESSION IS A RESTORE OF A GOLDEN THIS HOST CAN FINGERPRINT, in a
+	// namespace its network can make now (#1022).
+	if host, ok := p.(provider.BrowserHost); ok {
+		if err := host.BrowserReady(ctx); err != nil {
+			log.Info("this node runs no browser session yet", "reason", err)
+		} else {
+			c.Browsers = fingerprints
+		}
+	}
+
+	if !c.Builds && !c.Runs && !c.Browsers {
 		return nil
 	}
 

@@ -47,6 +47,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **A workspace's checkout replaces cache slot 0 after the restore, and the guest is told only once the slot holds it.**
 - **A running guest's model credential is replaced by a merge into its metadata, given only to the VMM that is the jail's (#513).**
 - **A running guest's repository token is replaced through the same merge (#512).**
+- **A browser session is a workspace's restore without a workspace's data (#1022, `browserhost.go`).**
 
 ### Tart: [references/tart.md](references/tart.md)
 

@@ -204,7 +204,7 @@ func (r *realEngine) learned(t *testing.T, id Identity) Identity {
 		<-r.observed
 	}
 
-	_, err = r.Start(t.Context(), id, nil)
+	_, err = r.Start(t.Context(), id, false, nil)
 	if e, ok := errors.AsType[*Error](err); !ok || e.Code != CodeIdentityMismatch || e.Field != "cpus" {
 		select {
 		case o := <-r.observed:
@@ -476,7 +476,7 @@ func TestRealChromeAppliesTheIdentityAPageReads(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			id := r.learned(t, base)
 
-			started, err := r.Start(t.Context(), id, nil)
+			started, err := r.Start(t.Context(), id, false, nil)
 			if err != nil {
 				r.logMu.Lock()
 				header := r.lastHeader
@@ -945,7 +945,7 @@ func TestRealChromePacksASignInAndRestoresIt(t *testing.T) {
 
 	id := r.learned(t, desktopIdentity())
 
-	started, err := r.Start(t.Context(), id, nil)
+	started, err := r.Start(t.Context(), id, false, nil)
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -1039,7 +1039,7 @@ func restoreAndCheck(t *testing.T, r *realEngine, base Identity, pack []byte) {
 
 	id := r.learned(t, base)
 
-	if _, err := r.Start(t.Context(), id, bytes.NewReader(pack)); err != nil {
+	if _, err := r.Start(t.Context(), id, false, bytes.NewReader(pack)); err != nil {
 		t.Fatalf("Start from the pack: %v", err)
 	}
 
@@ -1078,7 +1078,7 @@ func TestRealChromeAStaleStopTouchesNoNewerLaunch(t *testing.T) {
 
 	id := r.learned(t, desktopIdentity())
 
-	first, err := r.Start(t.Context(), id, nil)
+	first, err := r.Start(t.Context(), id, false, nil)
 	if err != nil {
 		t.Fatalf("the first Start: %v", err)
 	}
@@ -1091,7 +1091,7 @@ func TestRealChromeAStaleStopTouchesNoNewerLaunch(t *testing.T) {
 
 	_ = saved.Body.Close()
 
-	second, err := r.Start(t.Context(), id, nil)
+	second, err := r.Start(t.Context(), id, false, nil)
 	if err != nil {
 		t.Fatalf("the second Start: %v", err)
 	}
@@ -1227,5 +1227,72 @@ func TestRealChromeEndingTheAccountEndsItAlone(t *testing.T) {
 
 	if line, err := otherOut.ReadString('\n'); err != nil || line != "alive\n" {
 		t.Errorf("another account's process answered %q, %v; want it alive", line, err)
+	}
+}
+
+// A START THAT LEARNS READS THE GUEST'S OWN FIELDS FROM ITS PAGE (#1022), through both
+// halves of the control protocol: the build the binary reports, the user agent that build
+// sends, SwiftShader's renderer, the guest's CPUs and memory, and the fonts the engine read;
+// every chosen field as asked. The identity it answers is one a later start pins and is
+// verified against, and a page of the test's own reads it.
+func TestRealChromeLearnsTheGuestsFields(t *testing.T) {
+	r := newRealEngine(t)
+
+	asked := desktopIdentity()
+
+	started, err := StartLearning(t.Context(), answering(t, r.Engine), asked, nil, 0)
+	if err != nil {
+		t.Fatalf("StartLearning: %v", err)
+	}
+
+	got := started.Identity
+
+	fonts, err := FontDigest(FontDirs)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	build := chromeVersion(t)
+	major, _, _ := strings.Cut(build, ".")
+
+	switch {
+	case got.Chrome != build || started.Product != "Chrome/"+build:
+		t.Errorf("learned the build %q (product %q), want %q", got.Chrome, started.Product, build)
+	case !strings.Contains(got.UserAgent, " Chrome/"+major+".0.0.0 ") || strings.Contains(got.UserAgent, "Headless"):
+		t.Errorf("learned the user agent %q, want headful Chrome %s's own", got.UserAgent, major)
+	case !strings.Contains(got.WebGLRenderer, "SwiftShader"):
+		t.Errorf("learned the renderer %q, want SwiftShader", got.WebGLRenderer)
+	case got.CPUs < 1 || got.DeviceMemory <= 0:
+		t.Errorf("learned %d CPUs and %v of memory", got.CPUs, got.DeviceMemory)
+	case got.Fonts != fonts:
+		t.Errorf("learned the fonts %q, want the guest's %q", got.Fonts, fonts)
+	case !SameChoices(got, asked):
+		t.Errorf("the learned identity %+v moved a chosen field of %+v", got, asked)
+	}
+
+	if _, err := Stop(t.Context(), answering(t, r.Engine), started.Launch, false, nil); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+
+	// PINNED, THE LEARNED IDENTITY IS VERIFIED AS IT WAS LEARNED, and a page of the test's
+	// own reads it.
+	pinned, err := Start(t.Context(), answering(t, r.Engine), got, nil, 0)
+	if err != nil {
+		t.Fatalf("a start pinning the learned identity: %v", err)
+	}
+
+	startSite(t)
+
+	session := r.page(t, "http://"+siteAddr+"/report")
+
+	var o observed
+	r.eval(t, session, observeScript, &o)
+
+	if field := got.mismatch(version{Product: pinned.Product, UserAgent: got.UserAgent}, o); field != "" {
+		t.Errorf("the test's own page read %s differently from what was learned: %+v", field, o)
+	}
+
+	if _, err := Stop(t.Context(), answering(t, r.Engine), pinned.Launch, false, nil); err != nil {
+		t.Fatalf("Stop: %v", err)
 	}
 }

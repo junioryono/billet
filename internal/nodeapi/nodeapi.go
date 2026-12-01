@@ -186,7 +186,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 63
+	Version = 64
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -834,6 +834,23 @@ const (
 	// the field, and its guest is told no URLs, which an application learns from its own
 	// requests instead. Nothing else on the wire changes shape. MinVersion does not move.
 	VersionPreviewURLs = 63
+
+	// VersionBrowserSessions is the version from which a node runs an application's
+	// browser session (#1022): a fork of a browser golden in a network namespace of its
+	// own, whose guest engine (#1021, ADR-042) the node starts over vsock
+	// (CommandBrowserLaunch, WorkspaceCommand.Browser), and whose CDP and live view the
+	// plane opens as relay streams (StreamBrowserCDP on the interactive channel,
+	// StreamBrowserView and StreamBrowserInput on the bulk channel, which a node dials
+	// from this version). A registration may say it runs them
+	// (WorkspaceCapability.Browsers).
+	//
+	// REFUSED, NEVER REPORTED: an older node would decode a browser launch leniently,
+	// ignore its Browser and start nothing it could answer for, and would refuse the
+	// browser kinds by StreamUnknownKind; so the plane sends a browser launch, and opens a
+	// browser stream, only to a process at this version, and an older plane refuses a
+	// registration naming Browsers (strict decoding), so a fleet upgrades its server
+	// first. MinVersion does not move.
+	VersionBrowserSessions = 64
 )
 
 // Range is the span of wire versions a build speaks, inclusive at both ends.

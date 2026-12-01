@@ -121,6 +121,12 @@ var (
 	ErrUnknown          = &Error{Code: CodeUnknown}
 )
 
+// ErrEngineTooOld is a start that learns refused as a request the engine cannot read:
+// an engine older than learning (#1022) refuses the field strictly, so its image
+// predates browser sessions. The node's own request is well formed by construction.
+var ErrEngineTooOld = errors.New("guestbrowser: the guest's engine cannot learn an identity, so its image " +
+	"predates browser sessions")
+
 // refusal is err as a code and a field for the wire: an *Error as itself, anything else
 // as internal, so nothing but the vocabulary leaves the guest.
 func refusal(err error) (Code, string) {

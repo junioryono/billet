@@ -666,10 +666,13 @@ func New(log *slog.Logger, deployment string, leaseTTL time.Duration, opts ...Op
 type registered struct {
 	incarnation string
 	version     int
-	// dial is the newest relay channel dial this incarnation's process numbered that the
-	// plane took, zero for none; it starts again with each incarnation, as the process's
-	// numbering does, and goes with the registration.
-	dial uint64
+	// dials are the newest relay channel dial of each class this incarnation's process
+	// numbered that the plane took, none for a class never dialled; they start again with
+	// each incarnation, as the process's numbering does, and go with the registration. PER
+	// CLASS, since a process dials its interactive and its bulk channel side by side
+	// (VersionBrowserSessions) from one numbering, and one class's newer dial says nothing
+	// of whether the other's was given up on.
+	dials map[nodeapi.ChannelClass]uint64
 	// gone is closed when this registration ends, by a successor's or by the node being
 	// forgotten: every channel taken under it closes then.
 	gone chan struct{}
@@ -720,7 +723,7 @@ func (p *Plane) unpublishRegistration(name string) {
 	close(r.gone)
 
 	// KEPT ONLY FOR A DIAL NUMBER TO GO ON FROM: a node that never dialled leaves nothing.
-	if r.dial == 0 {
+	if len(r.dials) == 0 {
 		delete(p.regs, name)
 
 		return
@@ -729,21 +732,25 @@ func (p *Plane) unpublishRegistration(name string) {
 	r.forgotten = true
 }
 
-// claimDial records dial as the newest relay channel dial of node's process incarnation,
-// and answers the channel closed when that registration ends; nil for another process, for
-// a wire below the channel's, and for a dial no newer than one already taken, all read in
-// the one critical section.
-func (p *Plane) claimDial(nodeName, incarnation string, dial uint64) <-chan struct{} {
+// claimDial records dial as the newest relay channel dial of class of node's process
+// incarnation, and answers the channel closed when that registration ends; nil for another
+// process, for a wire below the channel's, and for a dial no newer than one of its class
+// already taken, all read in the one critical section.
+func (p *Plane) claimDial(nodeName, incarnation string, class nodeapi.ChannelClass, dial uint64) <-chan struct{} {
 	p.regMu.Lock()
 	defer p.regMu.Unlock()
 
 	r, ok := p.regs[nodeName]
 	if !ok || r.forgotten || r.incarnation != incarnation || r.version < nodeapi.VersionRelayChannel ||
-		dial <= r.dial {
+		dial <= r.dials[class] {
 		return nil
 	}
 
-	r.dial = dial
+	if r.dials == nil {
+		r.dials = map[nodeapi.ChannelClass]uint64{}
+	}
+
+	r.dials[class] = dial
 
 	return r.gone
 }

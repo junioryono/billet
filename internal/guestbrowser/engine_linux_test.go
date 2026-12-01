@@ -100,7 +100,7 @@ func TestAStartWithoutTheBarriersProofRunsNothing(t *testing.T) {
 	e, marker, ran := testEngine(t)
 	pack := &countingPack{}
 
-	if _, err := e.Start(t.Context(), validIdentity(), pack); !errors.Is(err, ErrNotUnique) {
+	if _, err := e.Start(t.Context(), validIdentity(), false, pack); !errors.Is(err, ErrNotUnique) {
 		t.Fatalf("Start = %v, want ErrNotUnique", err)
 	}
 
@@ -119,7 +119,7 @@ func TestAStartWithoutTheBarriersProofRunsNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := e.Start(t.Context(), validIdentity(), pack); !errors.Is(err, ErrIdentityMismatch) {
+	if _, err := e.Start(t.Context(), validIdentity(), false, pack); !errors.Is(err, ErrIdentityMismatch) {
 		t.Errorf("with the proof, Start = %v, want the fonts' mismatch", err)
 	}
 
@@ -157,7 +157,7 @@ func TestTheEngineRefusesAHookThatUndoesTheSandbox(t *testing.T) {
 	hook := &recordingHook{add: Addition{Args: []string{"--no-sandbox"}}}
 	e.cfg.Hook = hook
 
-	if _, err := e.Start(t.Context(), id, nil); !errors.Is(err, ErrStartFailed) {
+	if _, err := e.Start(t.Context(), id, false, nil); !errors.Is(err, ErrStartFailed) {
 		t.Errorf("Start = %v, want ErrStartFailed", err)
 	}
 
