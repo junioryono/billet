@@ -216,7 +216,7 @@ func (c *Controller) remove(ctx context.Context, g workspace.Golden) error {
 		return nil
 	}
 
-	node, ok := c.storeNode(ctx, g.StoreID, false)
+	node, ok := c.storeNode(ctx, g.StoreID, false, nodeapi.VersionWorkspaces)
 	if !ok {
 		return nil
 	}
@@ -236,7 +236,7 @@ func (c *Controller) remove(ctx context.Context, g workspace.Golden) error {
 
 // storeNode is a host registered now whose golden store is store, and that runs
 // workspaces when runs is set (a workspace's storage is discarded only by one).
-func (c *Controller) storeNode(ctx context.Context, store string, runs bool) (string, bool) {
+func (c *Controller) storeNode(ctx context.Context, store string, runs bool, minWire int) (string, bool) {
 	if store == "" {
 		return "", false
 	}
@@ -247,7 +247,7 @@ func (c *Controller) storeNode(ctx context.Context, store string, runs bool) (st
 	}
 
 	for _, n := range nodes {
-		if n.Store != store || n.Wire < nodeapi.VersionWorkspaces || (runs && !n.Runs) {
+		if n.Store != store || n.Wire < minWire || (runs && !n.Runs) {
 			continue
 		}
 
@@ -474,7 +474,7 @@ func (c *Controller) destroy(ctx context.Context, ws workspace.Workspace) error 
 	// registers another store is asked of a host of its own, and the discard names the
 	// store either way, so a host that moved since is refused rather than believed.
 	if moved, ok := c.nodeOnOtherStore(ctx, volumeNode, store); ok && moved && len(byNode[volumeNode]) == 0 {
-		if other, ok := c.storeNode(ctx, store, true); ok {
+		if other, ok := c.storeNode(ctx, store, true, nodeapi.VersionWorkspaceStore); ok {
 			delete(byNode, volumeNode)
 			volumeNode = other
 		}
@@ -496,7 +496,7 @@ func (c *Controller) destroy(ctx context.Context, ws workspace.Workspace) error 
 				return err
 			}
 
-			other, ok := c.storeNode(ctx, computes[len(computes)-1].StoreID, true)
+			other, ok := c.storeNode(ctx, computes[len(computes)-1].StoreID, true, nodeapi.VersionWorkspaceStore)
 			if !ok {
 				return nil
 			}
@@ -506,7 +506,7 @@ func (c *Controller) destroy(ctx context.Context, ws workspace.Workspace) error 
 
 		res, _, err := c.ask(ctx, node, nodeapi.CommandWorkspaceDiscard, nodeapi.WorkspaceCommand{
 			Workspace: ws.ID, Volume: ws.Volume, Generations: ids, Store: store,
-		}, nodeplane.WorkspaceDispatch{MinWire: nodeapi.VersionDiscardStore})
+		}, nodeplane.WorkspaceDispatch{MinWire: nodeapi.VersionWorkspaceStore})
 		if err != nil {
 			return err
 		}
@@ -624,7 +624,7 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 
 	body := nodeapi.WorkspaceCommand{
 		Workspace: ws.ID, Volume: ws.Volume, Owner: ws.Owner, Organisation: ws.Organisation,
-		Repository: ws.Repository,
+		Repository: ws.Repository, Store: cmp.StoreID,
 		Network:    &nodeapi.WorkspaceNetwork{Allow: network.Allow, PreviewPorts: network.PreviewPorts},
 	}
 

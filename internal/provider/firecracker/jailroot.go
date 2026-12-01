@@ -32,8 +32,18 @@ func JailsUnder(base, owner string) (int, error) {
 
 	for _, entry := range entries {
 		// THE JAILER'S OWN RULE, as execDirs reads it: only a directory whose name holds
-		// "firecracker" is one it built.
-		if !entry.IsDir() || !strings.Contains(entry.Name(), "firecracker") {
+		// "firecracker" is one it built. One that is a link the provider would follow to
+		// its jails, and is not read through here, so it cannot be told to hold none.
+		if !strings.Contains(entry.Name(), "firecracker") {
+			continue
+		}
+
+		if entry.Type()&os.ModeSymlink != 0 {
+			return 0, fmt.Errorf("firecracker: %s is a link, so what it holds is not read",
+				filepath.Join(base, entry.Name()))
+		}
+
+		if !entry.IsDir() {
 			continue
 		}
 

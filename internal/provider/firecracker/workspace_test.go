@@ -123,12 +123,20 @@ func applied(t *testing.T, path, emptied string) workspacenet.RuleCounts {
 
 	counts := workspacenet.ScriptRules(string(script))
 
+	// EVERY CHAIN IT DECLARES IS HELD, with no rules as well as with some.
+	for line := range strings.SplitSeq(string(script), "\n") {
+		if f := strings.Fields(line); len(f) > 4 && f[0] == "add" && f[1] == "chain" {
+			counts[strings.Join(f[2:5], " ")] += 0
+		}
+	}
+
+	// EMPTIED AS A FLUSH EMPTIES IT: the chain stays, its rules go.
 	if emptied != "" {
 		if _, ok := counts[emptied]; !ok {
 			t.Errorf("the ruleset has no chain %s to empty", emptied)
 		}
 
-		delete(counts, emptied)
+		counts[emptied] = 0
 	}
 
 	return counts
@@ -144,6 +152,8 @@ func listing(counts workspacenet.RuleCounts, table string) []byte {
 		}
 
 		f := strings.Fields(chain)
+		entries = append(entries, fmt.Sprintf(`{"chain":{"family":%q,"table":%q,"name":%q}}`, f[0], f[1], f[2]))
+
 		for range n {
 			entries = append(entries, fmt.Sprintf(`{"rule":{"family":%q,"table":%q,"chain":%q}}`, f[0], f[1], f[2]))
 		}

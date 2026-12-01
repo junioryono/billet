@@ -56,6 +56,21 @@ func TestJailsUnderCountsThisDeploymentsJailsWhereverAJailerPutThem(t *testing.T
 		t.Errorf("JailsUnder of a base that does not exist = %d, %v; want none", n, err)
 	}
 
+	linked := t.TempDir()
+	plantJail(t, linked, "firecracker-v1.17", "66666666666666666666666666666666", testDeployment)
+
+	if err := os.Symlink(filepath.Join(linked, "firecracker-v1.17"), filepath.Join(base, "firecracker-v1.17")); err != nil {
+		t.Fatal(err)
+	}
+
+	if n, err := JailsUnder(base, testDeployment); err == nil {
+		t.Errorf("JailsUnder with an exec directory that is a link = %d, want an error", n)
+	}
+
+	if err := os.Remove(filepath.Join(base, "firecracker-v1.17")); err != nil {
+		t.Fatal(err)
+	}
+
 	plantJail(t, base, "firecracker-v1.16", "55555555555555555555555555555555", "")
 
 	if n, err := JailsUnder(base, testDeployment); err == nil {

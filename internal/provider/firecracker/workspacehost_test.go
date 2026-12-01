@@ -1701,8 +1701,9 @@ func countEvents(events []string, want string) int {
 
 // A RELEASED FORK LEFT HELD IS OPENED BY THE LAUNCH ASKED AGAIN, before it is given its
 // checkout (#1070): a launch whose open failed after the release, and whose unwind could
-// not end the fork, left it running held, and nothing else opens it while its DHCP is
-// served.
+// not end the fork, left it running held with its checkout never attached, and nothing
+// else opens it while its DHCP is served. The namespace is opened before the checkout's
+// first map.
 func TestALaunchAskedAgainOpensAReleasedForkLeftHeld(t *testing.T) {
 	t.Parallel()
 
@@ -1710,13 +1711,25 @@ func TestALaunchAskedAgainOpensAReleasedForkLeftHeld(t *testing.T) {
 	want := publishWorkspaceGolden(t, h)
 	spec := aCheckoutSpec(t)
 
-	if _, err := launchWorkspace(t, h, spec, want); err != nil {
-		t.Fatalf("LaunchWorkspace: %v", err)
+	// RELEASED, ITS CHECKOUT NEVER ATTACHED, ITS NAMESPACE HELD: restored as a launch
+	// restores it, before it is given its checkout.
+	restored := spec
+	bare := *spec.Workspace
+	bare.Volume = ""
+	restored.Workspace = &bare
+
+	if _, err := restoreWorkspace(t, h, restored, want); err != nil {
+		t.Fatalf("Restore: %v", err)
 	}
 
 	j, res, n, err := h.p.workspaceJail(spec.Name)
 	if err != nil {
 		t.Fatal(err)
+	}
+
+	if !res.Released || res.CheckoutDevice != "" {
+		t.Fatalf("the fork is recorded released %t with the checkout %q, want released and none", res.Released,
+			res.CheckoutDevice)
 	}
 
 	unreleased := res
@@ -1727,22 +1740,37 @@ func TestALaunchAskedAgainOpensAReleasedForkLeftHeld(t *testing.T) {
 		t.Fatalf("hold the released fork's namespace: %v", err)
 	}
 
-	last := func() string {
-		host.mu.Lock()
-		defer host.mu.Unlock()
+	var (
+		mu    sync.Mutex
+		order []string
+	)
 
-		return host.insideScripts[len(host.insideScripts)-1]
+	host.mu.Lock()
+	host.onInside = func(script string) {
+		mu.Lock()
+		defer mu.Unlock()
+
+		if wayOut(script) {
+			order = append(order, "open")
+		}
 	}
+	host.mu.Unlock()
 
-	if wayOut(last()) {
-		t.Fatal("the released fork was not left held")
+	h.disk.onMap = func() {
+		mu.Lock()
+		defer mu.Unlock()
+
+		order = append(order, "map")
 	}
 
 	if _, err := h.p.LaunchWorkspace(t.Context(), spec, "gold-1", want); err != nil {
 		t.Fatalf("LaunchWorkspace asked again: %v", err)
 	}
 
-	if !wayOut(last()) {
-		t.Error("the launch asked again left a released fork held")
+	mu.Lock()
+	defer mu.Unlock()
+
+	if len(order) < 2 || order[0] != "open" || !slices.Contains(order, "map") {
+		t.Errorf("the launch asked again did %v, want the namespace opened before the checkout's first map", order)
 	}
 }

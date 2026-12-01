@@ -1468,6 +1468,14 @@ func TestANodeThatDoesNotHoldAForksNetworkIsRefusedWhereOneRuns(t *testing.T) {
 		t.Errorf("a node at wire %d on a host building a golden was refused: %v", older.WireVersion, err)
 	}
 
+	// A PLACED ONE WAS NEVER ASKED OF THE HOST, and holds it to nothing.
+	placed, placedEpoch := newWorkspaceAllocator(t)
+	createWorkspace(t, placed, publishedGolden(t, placed, placedEpoch), "placed")
+
+	if _, err := placed.RegisterNode(ctx, older); err != nil {
+		t.Errorf("a node at wire %d on a host whose only workspace is placed was refused: %v", older.WireVersion, err)
+	}
+
 	running, epoch := newWorkspaceAllocator(t)
 	runningWorkspace(t, running, publishedGolden(t, running, epoch), "held")
 
