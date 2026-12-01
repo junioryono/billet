@@ -125,7 +125,7 @@ func (w *scriptedWire) WorkspaceCommand(_ context.Context, node string, kind nod
 
 	res := nodeapi.CommandResult{OK: true, Workspace: &nodeapi.WorkspaceResult{}}
 
-	if w.secretsNotReceived && nodeapi.WorkspaceDeliveries(body.Deliveries).Has(nodeapi.DeliveryWorkspaceSecrets) {
+	if w.secretsNotReceived && body.Deliveries.Has(nodeapi.DeliveryWorkspaceSecrets) {
 		res.Workspace.SecretsNotReceived = true
 	}
 
