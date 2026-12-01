@@ -113,6 +113,17 @@ func cdpHandler(src devtools) http.Handler {
 
 		proxy := &httputil.ReverseProxy{
 			Transport: chromeTransport,
+			// ONLY THE UPGRADE IS CARRIED: any other answer's body could stall for as long
+			// as Chrome holds it, and with it the slot.
+			ModifyResponse: func(resp *http.Response) error {
+				if resp.StatusCode != http.StatusSwitchingProtocols {
+					_ = resp.Body.Close()
+
+					return errNotUpgraded
+				}
+
+				return nil
+			},
 			Rewrite: func(pr *httputil.ProxyRequest) {
 				pr.Out.URL.Scheme = "http"
 				pr.Out.URL.Host = host
@@ -173,6 +184,9 @@ var chromeTransport = &http.Transport{
 	DisableKeepAlives:     true,
 	Proxy:                 nil,
 }
+
+// errNotUpgraded is Chrome's answer to a handshake that was not the upgrade.
+var errNotUpgraded = errors.New("guestbrowser: Chrome did not upgrade the connection")
 
 // refuse answers a request the proxy will not carry, with a bound on reading what is
 // left of it: a body the server drains as it ends the request would otherwise hold the

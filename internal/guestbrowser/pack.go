@@ -403,11 +403,21 @@ func unpack(r io.Reader, root *os.Root, uid, gid int, limit, profile, expand int
 // name USTAR cannot hold, and its times.
 var packHeaderRecords = []string{"path", "mtime", "atime", "ctime"}
 
-// packHeader says hdr is of a format Pack writes: not GNU's (whose sparse members the
-// reader hands on as regular files), and with no extended record but packHeaderRecords
-// (a PAX sparse member is one).
+// packHeader says hdr is as Pack writes it: USTAR, or PAX for a name USTAR cannot hold
+// (never GNU's, whose sparse members the reader hands on as regular files, nor a format
+// it cannot tell); no extended record but packHeaderRecords (a PAX sparse member is
+// one); no link name, owner or group; and the mode Pack gives its kind.
 func packHeader(hdr *tar.Header) bool {
-	if hdr.Format == tar.FormatGNU {
+	if hdr.Format&(tar.FormatUSTAR|tar.FormatPAX) == 0 || hdr.Format&tar.FormatGNU != 0 {
+		return false
+	}
+
+	mode := int64(0o600)
+	if hdr.Typeflag == tar.TypeDir {
+		mode = 0o700
+	}
+
+	if hdr.Linkname != "" || hdr.Uid != 0 || hdr.Gid != 0 || hdr.Uname != "" || hdr.Gname != "" || hdr.Mode != mode {
 		return false
 	}
 

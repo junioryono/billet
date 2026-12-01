@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"slices"
@@ -99,6 +100,9 @@ func (f *fakeCaller) CallIf(ctx context.Context, still func() bool, session, met
 
 	return f.Call(ctx, session, method, params, result)
 }
+
+// callsOf is the sessions method was called in.
+func (f *fakeCaller) callsOf(method string) []string { return f.of(method) }
 
 func (f *fakeCaller) answer(method string, a func(session string) string) {
 	f.mu.Lock()
@@ -1383,23 +1387,74 @@ func TestNothingFollowsTheEndedFrame(t *testing.T) {
 			h.updatePage("T1", "https://a.example/", "a title")
 			h.close()
 
-			ended := false
+			ended := 0
 
 			for {
 				kind, _, err := readLiveFrame(node, maxEngineFrame)
 				if err != nil {
+					if !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrClosedPipe) {
+						t.Fatalf("the viewer's connection ended with %v, not its close", err)
+					}
+
 					break
 				}
 
-				if ended {
+				if ended > 0 {
 					t.Fatalf("a frame of kind %q followed the ended frame", kind)
 				}
 
-				ended = kind == kindEnded
+				if kind == kindEnded {
+					ended++
+				}
+			}
+
+			if ended != 1 {
+				t.Fatalf("the viewer was told the browser ended %d times, want once", ended)
 			}
 
 			_ = node.Close()
 			<-served
 		})
 	}
+}
+
+// AN EVENT WAITING FOR THE PIPE WHILE THE CAST MOVES TO ANOTHER PAGE IS NOT SENT: it is
+// checked again, session and all, when it is written.
+func TestInputHeldForThePipeAcrossAChangeOfPageIsNotWritten(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		gate := make(chan struct{})
+		f := &fakeCaller{hold: map[string]chan struct{}{"Input.insertText": gate}, started: make(chan string, 1)}
+		h, ctx := startedHub(t, f)
+
+		h.addPage("S1", "T1", "", "")
+		h.addPage("S2", "T2", "", "")
+
+		holder, _ := h.join(true)
+		h.choose(holder, "T1")
+		synctest.Wait()
+		show(t, ctx, h, "S1")
+
+		dispatched := make(chan struct{})
+
+		go func() {
+			defer close(dispatched)
+
+			h.dispatch(ctx, holder, inputTarget{"T1", 1}, "Input.insertText", map[string]any{"text": "for-T1"})
+		}()
+
+		<-f.started
+
+		h.choose(holder, "T2")
+		synctest.Wait()
+		show(t, ctx, h, "S2")
+
+		close(gate)
+		<-dispatched
+
+		for _, c := range f.callsOf("Input.insertText") {
+			t.Errorf("an event for T1 was written to %s after the cast moved", c)
+		}
+	})
 }

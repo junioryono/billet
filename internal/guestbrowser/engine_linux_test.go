@@ -885,8 +885,29 @@ func TestNothingOfTheAccountMayOutliveALaunch(t *testing.T) {
 		t.Errorf("a launch while the account may run: %v, want ErrInternal", err)
 	}
 
-	if !slices.Equal(asked, []uint32{testAccount, testAccount}) {
-		t.Errorf("the accounts asked to end were %v, want the launch's at its stop and at the next launch", asked)
+	// A LAUNCH REFUSED LEAVES THE KEPT PROFILE: nothing is removed while the account may
+	// still be writing it.
+	if _, err := os.Stat(filepath.Join(b.profile, "Default", "Cookies")); err != nil {
+		t.Fatalf("a launch refused for the account removed the kept profile: %v", err)
+	}
+
+	// A STOP ASKED AGAIN WHILE THE ACCOUNT STILL RUNS keeps it all, and says so again.
+	if _, err := e.Stop(t.Context(), testLaunch, true); !errors.Is(err, ErrInternal) {
+		t.Errorf("a stop asked again while the account still ran: %v, want ErrInternal", err)
+	}
+
+	// AND ASKS WHAT THE FIRST ASKED: a save is never made a discard.
+	if _, err := e.Stop(t.Context(), testLaunch, false); !errors.Is(err, ErrRequestInvalid) {
+		t.Errorf("a stop asked again without the save the first asked for: %v, want ErrRequestInvalid", err)
+	}
+
+	if !slices.Equal(asked, []uint32{testAccount, testAccount, testAccount}) {
+		t.Errorf("the accounts asked to end were %v, want the launch's at its stop, at the next launch and at "+
+			"the stop asked again", asked)
+	}
+
+	if _, err := os.Stat(filepath.Join(b.profile, "Default", "Cookies")); err != nil {
+		t.Fatalf("the kept profile went while the account could still run: %v", err)
 	}
 
 	empty = true
@@ -1004,4 +1025,30 @@ func TestPagesKeepTheOrderTheyAttachedInThroughTheirPreparation(t *testing.T) {
 	_ = f.out.Close()
 	<-done
 	b.loops.Wait()
+}
+
+// A PROFILE CHROME DID NOT CLOSE CLEANLY IS NEVER SAVED, even by a stop asked again once
+// the account is empty.
+func TestAProfileThatDidNotCloseCleanlyIsNeverSaved(t *testing.T) {
+	state := t.TempDir()
+
+	e := NewEngine(Config{State: state})
+	e.stateOwner = uint32(os.Getuid())
+	e.accountEnded = func(uint32) error { return nil }
+
+	dir := filepath.Join(state, launchPrefix+"1")
+	if err := os.MkdirAll(filepath.Join(dir, "profile", "Default"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	e.keepPending(&browser{launch: testLaunch, uid: testAccount, dir: dir, profile: filepath.Join(dir, "profile"),
+		closedClean: false, saveAsked: true})
+
+	if _, err := e.Stop(t.Context(), testLaunch, true); !errors.Is(err, ErrUncleanExit) {
+		t.Errorf("a save of a profile that did not close cleanly: %v, want ErrUncleanExit", err)
+	}
+
+	if _, err := os.Stat(dir); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the profile that could not be saved was left: %v", err)
+	}
 }

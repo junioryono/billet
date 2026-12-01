@@ -398,3 +398,62 @@ func TestARefusedRequestWithAStalledBodyIsClosed(t *testing.T) {
 		t.Errorf("a refused request whose body stalled was held: %v", err)
 	}
 }
+
+// A HANDSHAKE CHROME ANSWERS WITH ANYTHING BUT THE UPGRADE IS NOT CARRIED, so an answer
+// whose body stalls holds no slot: the client is told the browser did not answer.
+func TestAnAnswerThatIsNotTheUpgradeIsNotCarried(t *testing.T) {
+	t.Parallel()
+
+	stall := make(chan struct{})
+	t.Cleanup(func() { close(stall) })
+
+	chrome := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+
+		// THE BODY STALLS until the test ends or the proxy hangs up.
+		select {
+		case <-stall:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(chrome.Close)
+
+	_, portText, err := net.SplitHostPort(chrome.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	port, err := strconv.Atoi(portText)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	proxy := httptest.NewServer(cdpHandler(func() (endpoint, bool) {
+		return endpoint{port: port, path: testBrowserPath, launch: testLaunch}, true
+	}))
+	t.Cleanup(proxy.Close)
+
+	conn := dial(t, proxy.Listener.Addr().String())
+	if err := conn.SetReadDeadline(time.Now().Add(cdpHeaderBound)); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := io.WriteString(conn, upgrade("/devtools/browser", "")); err != nil {
+		t.Fatal(err)
+	}
+
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatalf("no answer while Chrome stalled its body: %v", err)
+	}
+
+	_ = resp.Body.Close()
+
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Errorf("the proxy answered %d, want 502", resp.StatusCode)
+	}
+}

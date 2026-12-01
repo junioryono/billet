@@ -33,13 +33,14 @@ func browserUnit(t *testing.T) string {
 
 // browserRoot is a mounted image's files as far as the browser check reads them.
 type browserRoot struct {
-	unit   string // "" for none
-	passwd string
-	linkAt string            // a directory, from the root, holding a link to the unit, or ""
-	alias  string            // a path, from the root, of a link to the unit by another name, or ""
-	links  map[string]string // other links, by their path from the root, to what they say
-	unitAt string            // where the unit is linked from, from the root, instead of written, or ""
-	files  map[string]string // other files, by their path from the root
+	unit    string // "" for none
+	passwd  string
+	linkAt  string            // a directory, from the root, holding a link to the unit, or ""
+	alias   string            // a path, from the root, of a link to the unit by another name, or ""
+	links   map[string]string // other links, by their path from the root, to what they say
+	unitAt  string            // where the unit is linked from, from the root, instead of written, or ""
+	binMode os.FileMode       // the billet program's mode, or 0 for the build's
+	files   map[string]string // other files, by their path from the root
 }
 
 // runBrowserCheck runs check_browser_engine, as the gate carries it, against r, and
@@ -124,6 +125,22 @@ func runBrowserCheck(t *testing.T, r browserRoot) (bool, string) {
 
 	if err := os.WriteFile(filepath.Join(root, "etc", "passwd"), []byte(r.passwd), 0o644); err != nil {
 		t.Fatal(err)
+	}
+
+	// THE PROGRAM THE UNIT RUNS, as the build installs it, unless the case says otherwise.
+	bin := filepath.Join(root, "opt", "billet", "bin", "billet")
+	if err := os.MkdirAll(filepath.Dir(bin), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(bin, []byte("billet"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if r.binMode != 0 {
+		if err := os.Chmod(bin, r.binMode); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	script := "#!/usr/bin/env bash\nset -euo pipefail\nFAILED=0\n" +
@@ -283,6 +300,31 @@ func TestTheGateRefusesABrowserEngineThatIsMissingOrEnabled(t *testing.T) {
 		"a unit with a bind mount": {unit: strings.Replace(built, "[Service]\n", "[Service]\nBindReadOnlyPaths=/tmp/x:/opt/billet/bin/billet\n", 1),
 			passwd: browserAccount},
 		"a section systemd does not know": {unit: strings.Replace(built, "[Service]\n", "[Serv ice]\n", 1), passwd: browserAccount},
+		"an ordering line whose backslash is followed by a space": {unit: built, passwd: browserAccount,
+			files: map[string]string{"etc/systemd/system/x.service": "[Unit]\nAfter=a.service \\ \nWants=billet-guest-browser.service\n"}},
+		"a command continued at its file's end": {unit: built, passwd: browserAccount,
+			files: map[string]string{"etc/systemd/system/x.service": "[Service]\nExecStart=/usr/bin/billet guest \\\n  browser serve \\\n"}},
+		"a CR in the unit": {unit: strings.Replace(built, "Restart=no\n", "Restart=no\rExecStartPre=/bin/x\n", 1),
+			passwd: browserAccount},
+		"a NUL in another unit": {unit: built, passwd: browserAccount,
+			files: map[string]string{"etc/systemd/system/x.service": "[Unit]\x00Wants=billet-guest-browser.service\n"}},
+		"a chain of links to the engine's unit": {unit: built, passwd: browserAccount,
+			links: map[string]string{"etc/systemd/system/x.service": "/opt/a.service",
+				"opt/a.service": "/etc/systemd/system/billet-guest-browser.service"}},
+		"a .wants that is the engine's own directory": {unit: built, passwd: browserAccount,
+			links: map[string]string{"etc/systemd/system/multi-user.target.wants": "/etc/systemd/system"}},
+		"output to a file systemd opens as root": {unit: strings.Replace(built, "StandardOutput=journal",
+			"StandardOutput=file:/run/billet/unique", 1), passwd: browserAccount},
+		"a key given twice": {unit: strings.Replace(built, "Type=exec\n", "Type=exec\nType=exec\n", 1),
+			passwd: browserAccount},
+		"a program another account may write": {unit: built, passwd: browserAccount, binMode: 0o775},
+		"a link inside a linked directory": {unit: built, passwd: browserAccount,
+			files: map[string]string{"opt/units/x.service": "[Unit]\nWants=billet-guest-browser.service\n"},
+			links: map[string]string{"etc/systemd/system/extra": "/opt/linked",
+				"opt/linked/x.service": "/opt/units/x.service"}},
+		"a comment inside a continued command": {unit: built, passwd: browserAccount,
+			files: map[string]string{"etc/systemd/system/x.service": "[Service]\nExecStart=/usr/bin/billet guest \\\n" +
+				"# a comment systemd skips\n  browser serve\n"}},
 		"links that do not end": {unit: built, passwd: browserAccount,
 			links: map[string]string{"etc/systemd/system/x.service": "/opt/a.service", "opt/a.service": "/opt/b.service",
 				"opt/b.service": "/opt/a.service"}},

@@ -361,3 +361,37 @@ func TestUnreadEventsAreDroppedAndBadResultsNotQuoted(t *testing.T) {
 		t.Fatal("the call was never answered")
 	}
 }
+
+// A COMMAND WHOSE CHECK FAILS IN THE WRITER'S TURN IS NEVER WRITTEN, and one whose check
+// holds is.
+func TestACommandIsWrittenOnlyIfItsCheckHoldsInTheWritersTurn(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeChrome(t)
+
+	if err := f.conn.CallIf(t.Context(), func() bool { return false }, "S1", "Input.insertText",
+		map[string]any{"text": "stale"}, nil); !errors.Is(err, errCDPNotSent) {
+		t.Fatalf("CallIf with a failed check = %v, want errCDPNotSent", err)
+	}
+
+	done := make(chan error, 1)
+
+	go func() {
+		done <- f.conn.CallIf(t.Context(), func() bool { return true }, "S1", "Input.insertText",
+			map[string]any{"text": "fresh"}, nil)
+	}()
+
+	// THE FIRST COMMAND CHROME SEES IS THE ONE WHOSE CHECK HELD.
+	cmd := f.next(t)
+
+	params, ok := cmd["params"].(map[string]any)
+	if !ok || params["text"] != "fresh" {
+		t.Fatalf("the first command written carried %v, want the one whose check held", params["text"])
+	}
+
+	f.write(t, fmt.Sprintf(`{"id":%v,"result":{}}`, cmd["id"]))
+
+	if err := <-done; err != nil {
+		t.Errorf("CallIf with a check that held = %v", err)
+	}
+}

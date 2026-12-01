@@ -31,8 +31,10 @@ import (
 type State string
 
 // The states. Exited is a browser that ended without being stopped: a crash, or Chrome
-// closing itself, whose profile is not saved. Unsaved is a browser stopped cleanly
-// whose pack could not be made: its profile is kept for a save asked again.
+// closing itself, whose profile is not saved. Unsaved is a stopped launch whose profile
+// is kept, because its pack could not be made or its account could not be proved empty:
+// a stop of it asked again, with the save the first asked for or without as it was,
+// finishes it.
 const (
 	StateIdle     State = "idle"
 	StateStarting State = "starting"
@@ -534,12 +536,31 @@ func onlyOf(seen map[string]bool, names []string) bool {
 	return true
 }
 
-// expect is what a request may be answered: the refusals it can meet, and whether a
-// reset after the reply ends it, as it does for a start whose guest hung up on the
-// rest of a pack.
+// expect is what a request may be answered: the refusals it can meet, the members its
+// success carries and those it may, and whether a reset after the reply ends it, as it
+// does for a start whose guest hung up on the rest of a pack.
 type expect struct {
 	refusals  []Code
+	members   []string
+	optional  []string
 	resetEnds bool
+}
+
+// carries says seen is members, and of optional what it holds, and nothing else.
+func (w expect) carries(seen map[string]bool) bool {
+	for _, m := range w.members {
+		if !seen[m] {
+			return false
+		}
+	}
+
+	for m := range seen {
+		if !slices.Contains(w.members, m) && !slices.Contains(w.optional, m) {
+			return false
+		}
+	}
+
+	return true
 }
 
 // endsHere says br holds nothing more: the guest wrote its reply and hung up, by an end,
@@ -574,7 +595,7 @@ func readReply(br *bufio.Reader, want expect) (controlReply, error) {
 		// one (a mismatch always does), nothing a success carries, and then the end.
 		if !onlyOf(seen, refusalNames) || !slices.Contains(want.refusals, r.Error) ||
 			(r.Error == CodeIdentityMismatch && r.Field == "") ||
-			(seen["field"] && !slices.Contains(identityFields, r.Error)) ||
+			(seen["field"] && (!slices.Contains(identityFields, r.Error) || !slices.Contains(Fields, r.Field))) ||
 			(r.Field != "" && (!slices.Contains(identityFields, r.Error) || !slices.Contains(Fields, r.Field))) ||
 			!endsHere(br, want.resetEnds) {
 			return controlReply{}, ErrUnknown
@@ -583,7 +604,7 @@ func readReply(br *bufio.Reader, want expect) (controlReply, error) {
 		return controlReply{}, &Error{Code: r.Error, Field: r.Field}
 	}
 
-	if !onlyOf(seen, successNames) || !slices.Contains(states, r.State) ||
+	if !onlyOf(seen, successNames) || !want.carries(seen) || !slices.Contains(states, r.State) ||
 		(r.Product != "" && !productShape.MatchString(r.Product)) ||
 		(r.Launch != "" && !launchShape.MatchString(r.Launch)) || r.Profile < 0 || r.Profile > MaxPack {
 		return controlReply{}, ErrUnknown
@@ -670,7 +691,8 @@ func Start(ctx context.Context, conn net.Conn, id Identity, pack io.Reader, size
 
 	br := bufio.NewReader(conn)
 
-	r, err := readReply(br, expect{refusals: refusals, resetEnds: true})
+	r, err := readReply(br, expect{refusals: refusals, members: []string{"ok", "state", "product", "launch"},
+		resetEnds: true})
 	if err != nil {
 		_ = conn.Close()
 		<-written
@@ -727,7 +749,13 @@ func Stop(ctx context.Context, conn net.Conn, launch string, save bool, w io.Wri
 		refusals = saveRefusals
 	}
 
-	r, err := readReply(br, expect{refusals: refusals})
+	// A SAVE'S ANSWER CARRIES ITS PACK'S SIZE; A DISCARD'S, NONE.
+	members := []string{"ok", "state"}
+	if save {
+		members = append(members, "profile")
+	}
+
+	r, err := readReply(br, expect{refusals: refusals, members: members})
 	if err != nil {
 		return 0, err
 	}
@@ -840,7 +868,7 @@ func Status(ctx context.Context, conn net.Conn) (Report, error) {
 
 	br := bufio.NewReader(conn)
 
-	r, err := readReply(br, expect{refusals: statusRefusals})
+	r, err := readReply(br, expect{refusals: statusRefusals, members: []string{"ok", "state"}, optional: []string{"launch"}})
 	if err != nil {
 		return Report{}, err
 	}

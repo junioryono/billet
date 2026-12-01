@@ -194,6 +194,8 @@ type hub struct {
 	// input is a lock of one slot, a channel so that a wait on it is one a test's bubble
 	// can see.
 	input chan struct{}
+	// acks are the screencast's frame acknowledgements under way.
+	acks sync.WaitGroup
 
 	mu       sync.Mutex
 	closed   bool
@@ -298,6 +300,7 @@ func (h *hub) forgetDocumentLocked() {
 func (h *hub) run(ctx context.Context) {
 	var focus sync.WaitGroup
 	defer focus.Wait()
+	defer h.acks.Wait()
 
 	focus.Go(func() { h.watchFocus(ctx) })
 
@@ -609,8 +612,11 @@ func (h *hub) onFrame(ctx context.Context, session string, params json.RawMessag
 		return
 	}
 
-	// ACKED WHATEVER BECOMES OF IT: Chrome sends nothing more until it is.
-	go callBounded(ctx, h.cdp, session, "Page.screencastFrameAck", map[string]any{"sessionId": f.Session})
+	// ACKED WHATEVER BECOMES OF IT: Chrome sends nothing more until it is. The ack is the
+	// hub's own work, joined when its loop ends.
+	h.acks.Go(func() {
+		callBounded(ctx, h.cdp, session, "Page.screencastFrameAck", map[string]any{"sessionId": f.Session})
+	})
 
 	jpeg, err := base64.StdEncoding.DecodeString(f.Data)
 	if err != nil {
@@ -864,20 +870,23 @@ func (h *hub) dispatch(ctx context.Context, v *viewer, ev inputTarget, method st
 	h.lockInput()
 	defer h.unlockInput()
 
-	allowed := func() bool {
+	h.mu.Lock()
+	session := h.casting
+	h.mu.Unlock()
+
+	// ONE CHECK UNDER ONE LOCK, of the session the event goes to as well as its page and
+	// document: two would let a change of cast come between them.
+	still := func() bool {
 		h.mu.Lock()
 		defer h.mu.Unlock()
 
 		p, ok := h.castingLocked()
 
-		return ok && p.shown && v.input && h.holder == v && ev.page == p.target && ev.doc == p.doc
+		return ok && p.session == session && p.shown && v.input && h.holder == v && ev.page == p.target &&
+			ev.doc == p.doc
 	}
 
-	h.mu.Lock()
-	session := h.casting
-	h.mu.Unlock()
-
-	if !allowed() {
+	if !still() {
 		return
 	}
 
@@ -886,7 +895,7 @@ func (h *hub) dispatch(ctx context.Context, v *viewer, ev inputTarget, method st
 	cctx, cancel := context.WithTimeout(ctx, inputCallBound)
 	defer cancel()
 
-	err := h.cdp.CallIf(cctx, allowed, session, method, params, nil)
+	err := h.cdp.CallIf(cctx, still, session, method, params, nil)
 	if errors.Is(err, errCDPNotSent) {
 		return
 	}

@@ -43,6 +43,9 @@ const (
 	// drainBound is how long a browser that ended is given for its pipe to say what it
 	// last wrote, its answer to a close among it, before the connection is ended.
 	drainBound = 5 * time.Second
+	// killBound is how long a process killed is given to exit before its stop stops
+	// waiting for it: one held in the kernel can outlast any signal.
+	killBound = 5 * time.Second
 	// reclaimTries and reclaimPause bound how long an engine waits for an earlier one's
 	// leftovers to be removable before it refuses to serve.
 	reclaimTries    = 5
@@ -137,10 +140,15 @@ type browser struct {
 	scripts []string
 	cancel  context.CancelFunc
 	exited  chan struct{}
-	// closedClean is whether Chrome closed cleanly when it was stopped, kept for a stop
-	// asked again of a launch whose cleanup could not be proved.
+	// closedClean is whether Chrome closed cleanly when it was stopped, and saveAsked
+	// whether that stop asked for its profile, both kept for a stop asked again of a
+	// launch whose cleanup could not be proved.
 	closedClean bool
+	saveAsked   bool
 	lost        *atomic.Bool
+	// xvfbExited and xvfbLost watch the display once its stop has begun.
+	xvfbExited <-chan struct{}
+	xvfbLost   *atomic.Bool
 	// loops are the launch's own goroutines (the events loop, the hub's, each page's
 	// preparation), joined before a stop answers.
 	loops sync.WaitGroup
@@ -288,20 +296,7 @@ func executable(path string) (bool, error) {
 // dir, and, with file, read file there: the permission bits of the class the kernel
 // would judge it by, owner, group or other, never a laxer class's.
 func passable(dir, file string, uid, gid uint32) error {
-	allowed := func(info fs.FileInfo, bit fs.FileMode) bool {
-		st, ok := info.Sys().(*syscall.Stat_t)
-
-		switch {
-		case !ok:
-			return false
-		case st.Uid == uid:
-			return info.Mode().Perm()&(bit<<6) != 0
-		case st.Gid == gid:
-			return info.Mode().Perm()&(bit<<3) != 0
-		default:
-			return info.Mode().Perm()&bit != 0
-		}
-	}
+	allowed := func(info fs.FileInfo, bit fs.FileMode) bool { return permits(info, uid, gid, bit) }
 
 	if !filepath.IsAbs(dir) {
 		return errors.New("guestbrowser: " + dir + " is not absolute")
@@ -480,7 +475,7 @@ func (e *Engine) admit(id Identity) (*browser, Addition, error) {
 		}
 	}
 
-	if err := installPolicy(e.cfg.PolicyDir, e.stateOwner); err != nil {
+	if err := installPolicy(e.cfg.PolicyDir, e.stateOwner, uid, gid); err != nil {
 		e.cfg.Log.Warn("could not install the browser policy", "error", err)
 
 		return nil, Addition{}, ErrInternal
@@ -498,10 +493,10 @@ func (e *Engine) admit(id Identity) (*browser, Addition, error) {
 		return nil, Addition{}, ErrInternal
 	}
 
-	// A NEW LAUNCH ENDS WHAT THE LAST ONE LEFT: its kept pack, or its profile kept for a
-	// save asked again, neither of which a stop of this launch could name.
+	// A NEW LAUNCH ENDS THE LAST ONE'S KEPT PACK, which a stop of this launch could not
+	// name; a profile kept for a stop asked again goes only once the account is proved
+	// empty, in prepare.
 	e.dropKept()
-	e.dropPending()
 
 	return &browser{id: id, uid: uid, gid: gid, launch: launch, exited: make(chan struct{}),
 		reaped: make(chan struct{}), attached: map[string]string{}, ready: map[string]bool{},
@@ -525,12 +520,16 @@ func (e *Engine) prepare(b *browser, pack io.Reader) error {
 		return ErrInternal
 	}
 
-	// NOTHING OF AN EARLIER LAUNCH RUNS ON BESIDE THIS ONE, as the same account.
+	// NOTHING OF AN EARLIER LAUNCH RUNS ON BESIDE THIS ONE, as the same account, and only
+	// then does a profile the last launch kept go: nothing is removed while a process of
+	// the account may still be writing it.
 	if err := e.accountEnded(uid); err != nil {
 		e.cfg.Log.Warn("a process of the browser account is still running, so none starts", "error", err)
 
 		return ErrInternal
 	}
+
+	e.dropPending()
 
 	// NOTHING OF AN EARLIER LAUNCH IS LEFT FOR THIS ONE TO FIND: its Chrome runs as the
 	// same account, and a profile that outlived its launch would be in reach.
@@ -588,14 +587,14 @@ func (e *Engine) prepare(b *browser, pack io.Reader) error {
 
 // launch starts the display and Chrome, prepares every page, and verifies the identity.
 func (e *Engine) launch(ctx context.Context, b *browser, add Addition) (Started, error) {
-	uid, gid, err := e.account()
-	if err != nil {
-		return Started{}, ErrStartFailed
-	}
+	// THE ACCOUNT THE LAUNCH WAS PREPARED FOR, not looked up again: what owns its profile
+	// and what a stop ends is what runs.
+	cred := &syscall.Credential{Uid: b.uid, Gid: b.gid, Groups: []uint32{}}
 
-	cred := &syscall.Credential{Uid: uid, Gid: gid, Groups: []uint32{}}
-
-	display, xauth := "", ""
+	var (
+		display, xauth string
+		err            error
+	)
 
 	if b.id.Mode == ModeHeadful {
 		if display, xauth, err = e.startDisplay(ctx, b, cred); err != nil {
@@ -622,7 +621,7 @@ func (e *Engine) launch(ctx context.Context, b *browser, add Addition) (Started,
 	// follows reaps it. ITS PIPE IS READ TO ITS END FIRST: what Chrome wrote before it
 	// exited, its answer to a close among it, is still in the pipe, and a connection
 	// closed under it would lose that answer and call a clean exit unclean.
-	go func() {
+	b.loops.Go(func() {
 		select {
 		case <-b.exited:
 			b.hub.close()
@@ -634,7 +633,7 @@ func (e *Engine) launch(ctx context.Context, b *browser, add Addition) (Started,
 			cancel()
 		case <-loops.Done():
 		}
-	}()
+	})
 
 	var v version
 
@@ -1280,7 +1279,7 @@ func (e *Engine) stopRunning(ctx context.Context, b *browser, save bool) (*Saved
 	}()
 
 	clean := e.end(ctx, b)
-	b.closedClean = clean
+	b.closedClean, b.saveAsked = clean, save
 
 	// NOTHING IS PACKED OR REMOVED UNTIL NOTHING OF THE LAUNCH RUNS: a helper of Chrome's
 	// still running could be writing the profile. One that could not be proved gone keeps
@@ -1329,8 +1328,14 @@ func (e *Engine) stopRunning(ctx context.Context, b *browser, save bool) (*Saved
 func (e *Engine) retryPending(save bool) (*Saved, error) {
 	b := e.pending
 
-	if err := e.accountEnded(b.uid); err != nil {
-		e.cfg.Log.Warn("the browser account could still not be proved empty", "error", err)
+	// THE STOP ASKED AGAIN ASKS WHAT THE FIRST ASKED: a discard is never made a save, nor
+	// a save a discard, by a node that lost its first answer.
+	if save != b.saveAsked {
+		return nil, ErrRequestInvalid
+	}
+
+	if !e.processesEnded(b) {
+		e.cfg.Log.Warn("the launch's processes could still not be proved ended")
 
 		return nil, ErrInternal
 	}
@@ -1396,16 +1401,60 @@ func (e *Engine) end(ctx context.Context, b *browser) bool {
 		asked = false
 	}
 
-	// WHAT IT LEFT BEHIND GOES WITH IT, and its group is still its own: it is unreaped.
-	// Its leader is ended besides through its own handle, which names it and no other
-	// whatever became of the watch, so the wait below always ends.
+	_, err := reapChrome(b)
+
+	return asked && err == nil
+}
+
+// reapChrome ends Chrome and what its group holds, and reaps it once it has exited,
+// answering whether it was reaped and its wait's error. WHAT IT LEFT BEHIND GOES WITH
+// IT, and its group is still its own: it is unreaped. Its leader is ended besides through
+// its own handle. A process that does not exit within killBound of being killed (one
+// held in the kernel) is not waited for: the stop holds no lock for good on it, and the
+// launch is kept, unproved, for a stop asked again.
+func reapChrome(b *browser) (bool, error) {
+	if b.chrome == nil || b.chrome.ProcessState != nil {
+		return true, nil
+	}
+
 	killGroup(b.chrome, b.lost, syscall.SIGKILL)
 	_ = b.chrome.Process.Kill() //nolint:errcheck // a process already gone
+
+	if !within(b.exited, killBound) {
+		return false, nil
+	}
 
 	err := b.chrome.Wait()
 	b.reap()
 
-	return asked && err == nil
+	return true, err
+}
+
+// reapDisplay ends the launch's display and reaps it once it has exited, answering
+// whether it was reaped, within the same bounds as Chrome.
+func reapDisplay(b *browser) bool {
+	if b.xvfb == nil || b.xvfb.ProcessState != nil {
+		return true
+	}
+
+	if b.xvfbExited == nil {
+		b.xvfbExited, b.xvfbLost = child(b.xvfb)
+	}
+
+	killGroup(b.xvfb, b.xvfbLost, syscall.SIGTERM)
+
+	if !within(b.xvfbExited, xvfbExitBound) {
+		killGroup(b.xvfb, b.xvfbLost, syscall.SIGKILL)
+		_ = b.xvfb.Process.Kill() //nolint:errcheck // a process already gone
+
+		if !within(b.xvfbExited, killBound) {
+			return false
+		}
+	}
+
+	_ = b.xvfb.Wait() //nolint:errcheck // reaped, whatever its status
+
+	return true
 }
 
 // stopProcesses ends what a launch runs and reaps it: its viewers, its loops, Chrome if
@@ -1424,26 +1473,29 @@ func (e *Engine) stopProcesses(b *browser) bool {
 		_ = b.cdp.Close()
 	}
 
-	if b.chrome != nil && b.chrome.ProcessState == nil {
-		killGroup(b.chrome, b.lost, syscall.SIGKILL)
-		_ = b.chrome.Process.Kill() //nolint:errcheck // a process already gone
-		_ = b.chrome.Wait()         //nolint:errcheck // reaped, whatever its status
-
-		b.reap()
-	}
+	reaped, _ := reapChrome(b) //nolint:errcheck // its wait's status says nothing a stop without a close asks
 
 	// THE LAUNCH'S OWN WORK HAS ENDED before its stop answers: nothing of it acts or
 	// logs after.
 	b.loops.Wait()
 
-	if b.xvfb != nil && b.xvfb.ProcessState == nil {
-		exited, lost := child(b.xvfb)
-		killGroup(b.xvfb, lost, syscall.SIGTERM)
+	return e.processesEnded(b) && reaped
+}
 
-		within(exited, xvfbExitBound)
-		killGroup(b.xvfb, lost, syscall.SIGKILL)
-		_ = b.xvfb.Process.Kill() //nolint:errcheck // a process already gone
-		_ = b.xvfb.Wait()         //nolint:errcheck // reaped, whatever its status
+// processesEnded reaps what of the launch is still unreaped, Chrome and its display, and
+// ends every other process of the browser account, answering whether none remains: a
+// process that would not exit, or an account not proved empty, is no proof.
+func (e *Engine) processesEnded(b *browser) bool {
+	if ok, _ := reapChrome(b); !ok { //nolint:errcheck // only whether it was reaped is asked here
+		e.cfg.Log.Warn("Chrome did not exit when it was killed")
+
+		return false
+	}
+
+	if !reapDisplay(b) {
+		e.cfg.Log.Warn("the display did not exit when it was killed")
+
+		return false
 	}
 
 	if b.uid == 0 {
@@ -1619,6 +1671,19 @@ func (e *Engine) reclaim() error {
 		return fmt.Errorf("guestbrowser: the browser state directory: %w", err)
 	}
 
+	// NOTHING OF AN EARLIER ENGINE'S BROWSER RUNS ON, as its account, before what it left
+	// is removed: a helper of its Chrome's could still be writing there.
+	if e.cfg.User != "" {
+		uid, _, err := e.account()
+		if err != nil {
+			return fmt.Errorf("guestbrowser: the browser account: %w", err)
+		}
+
+		if err := e.accountEnded(uid); err != nil {
+			return fmt.Errorf("guestbrowser: an earlier engine's browser account: %w", err)
+		}
+	}
+
 	// WHAT AN EARLIER ENGINE LEFT MUST GO before this one serves: a profile it could not
 	// remove would be in reach of the next launch's Chrome. A process of the last engine's
 	// still ending under it can keep a directory from going for a moment, so the sweep is
@@ -1650,7 +1715,12 @@ func (e *Engine) Shutdown(ctx context.Context) {
 		_, _ = e.stopRunning(ctx, b, false) //nolint:errcheck // a stop without a save refuses nothing
 	}
 
-	e.dropPending()
+	// A KEPT PROFILE GOES ONLY ONCE NOTHING OF THE ACCOUNT RUNS; otherwise the next
+	// engine's reclaim, which asks the same, removes it.
+	if e.pending != nil && e.accountEnded(e.pending.uid) == nil {
+		e.dropPending()
+	}
+
 	e.dropKept()
 }
 

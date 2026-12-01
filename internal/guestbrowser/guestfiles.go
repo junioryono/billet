@@ -149,15 +149,13 @@ const (
 // THE DIRECTORY IS PROVED FIRST, as the state directory is: Chrome watches it and reads
 // whatever is there, so one another account could write is one whose policy anyone
 // could replace. owner is root but in tests.
-func installPolicy(dir string, owner uint32) error {
+//
+// uid and gid are the browser account's: a file it cannot read is one Chrome, running as
+// it, cannot apply, as an install of the engine's own that did not finish is not, and is
+// left where it is.
+func installPolicy(dir string, owner, uid, gid uint32) error {
 	if err := provedDir(dir, owner, 0o755); err != nil {
 		return fmt.Errorf("guestbrowser: the policy directory: %w", err)
-	}
-
-	// WHAT AN INSTALL THAT DID NOT FINISH LEFT, its staging file, is the engine's own and
-	// goes: one engine installs here, and every launch would otherwise find it unreadable.
-	if err := removeStaging(dir); err != nil {
-		return fmt.Errorf("guestbrowser: remove an unfinished install: %w", err)
 	}
 
 	if _, err := (durablefile.Installer{}).Install(dir, policyFile, 0o644, func(w io.Writer) error {
@@ -177,35 +175,32 @@ func installPolicy(dir string, owner uint32) error {
 		return errors.New("guestbrowser: the policy read back is not the one written")
 	}
 
-	return noConflictingPolicy(dir, owner)
+	return noConflictingPolicy(dir, owner, uid, gid)
 }
 
-// removeStaging removes the staging files the durable installer leaves in dir when it
-// is stopped before it renames one into place.
-func removeStaging(dir string) error {
-	staged, err := filepath.Glob(filepath.Join(dir, durableStaging+"*"))
-	if err != nil {
-		return err
-	}
+// permits says the account uid:gid may do bit (0o4 read, 0o1 search) to info, judged by
+// the class the kernel judges it by, owner, group or other, never a laxer class's.
+func permits(info fs.FileInfo, uid, gid uint32, bit fs.FileMode) bool {
+	st, ok := info.Sys().(*syscall.Stat_t)
 
-	for _, path := range staged {
-		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return err
-		}
+	switch {
+	case !ok:
+		return false
+	case st.Uid == uid:
+		return info.Mode().Perm()&(bit<<6) != 0
+	case st.Gid == gid:
+		return info.Mode().Perm()&(bit<<3) != 0
+	default:
+		return info.Mode().Perm()&bit != 0
 	}
-
-	return nil
 }
-
-// durableStaging is the name the durable installer gives a file it is still writing.
-const durableStaging = ".durable-"
 
 // noConflictingPolicy refuses a policy directory holding another file that sets one of
 // the engine's policies to another value, and one it cannot tell of: anything but a
 // regular file, one it could not read, or one it cannot read as a JSON object. Chrome
 // reads every file there, whatever its name, and is laxer than Go's JSON (a trailing
 // comma, a byte-order mark), so what Go cannot read may be a policy Chrome applies.
-func noConflictingPolicy(dir string, owner uint32) error {
+func noConflictingPolicy(dir string, owner, uid, gid uint32) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return fmt.Errorf("guestbrowser: list the policy directory: %w", err)
@@ -223,6 +218,13 @@ func noConflictingPolicy(dir string, owner uint32) error {
 		f, info, err := regularfile.Open(filepath.Join(dir, entry.Name()), regularfile.Options{NoFollow: true})
 		if err != nil {
 			return fmt.Errorf("guestbrowser: read another policy file: %w", err)
+		}
+
+		// ONE CHROME'S ACCOUNT CANNOT READ, CHROME CANNOT APPLY.
+		if !permits(info, uid, gid, 0o004) {
+			_ = f.Close()
+
+			continue
 		}
 
 		// ONE THAT ANOTHER ACCOUNT COULD CHANGE, after it is read, is no policy to rely on.
@@ -289,6 +291,17 @@ func FontDigest(dirs []string) (string, error) {
 			entries++
 			if entries > maxFontEntries {
 				return errors.New("guestbrowser: more fonts than the digest reads")
+			}
+
+			// WHO MAY READ IT IS PART OF IT: a font whose bytes are the same but that the
+			// browser's account can no longer read, or reach, is another set of fonts.
+			info, err := d.Info()
+			if err != nil {
+				return err
+			}
+
+			if st, ok := info.Sys().(*syscall.Stat_t); ok {
+				fmt.Fprintf(h, "mode %q %o %d %d\n", path, info.Mode(), st.Uid, st.Gid)
 			}
 
 			switch {

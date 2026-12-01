@@ -555,9 +555,26 @@ func TestALaunchIDIsFreshAndOfItsShape(t *testing.T) {
 func TestReadReplyAcceptsWhatAGuestShouldSay(t *testing.T) {
 	t.Parallel()
 
-	for _, good := range []string{okStart, `{"ok":true,"state":"idle","profile":30067}`} {
-		if _, err := readReply(bufio.NewReader(strings.NewReader(good+"\n")), expect{refusals: startRefusals}); err != nil {
+	for good, want := range map[string]expect{
+		okStart: {refusals: startRefusals, members: []string{"ok", "state", "product", "launch"}},
+		`{"ok":true,"state":"idle","profile":30067}`: {refusals: saveRefusals, members: []string{"ok", "state", "profile"}},
+		`{"ok":true,"state":"running","launch":"` + testLaunch + `"}`: {refusals: statusRefusals,
+			members: []string{"ok", "state"}, optional: []string{"launch"}},
+	} {
+		if _, err := readReply(bufio.NewReader(strings.NewReader(good+"\n")), want); err != nil {
 			t.Errorf("%s was refused: %v", good, err)
+		}
+	}
+
+	// A SUCCESS CARRYING MORE THAN ITS REQUEST'S, even of zero values, is not one.
+	for bad, want := range map[string]expect{
+		`{"ok":true,"state":"idle","product":"","launch":"","profile":0}`: {refusals: statusRefusals,
+			members: []string{"ok", "state"}, optional: []string{"launch"}},
+		`{"ok":true,"state":"idle"}`:                         {refusals: saveRefusals, members: []string{"ok", "state", "profile"}},
+		`{"ok":false,"error":"identity_invalid","field":""}`: {refusals: startRefusals},
+	} {
+		if _, err := readReply(bufio.NewReader(strings.NewReader(bad+"\n")), want); !errors.Is(err, ErrUnknown) {
+			t.Errorf("%s: %v, want ErrUnknown", bad, err)
 		}
 	}
 
@@ -888,55 +905,32 @@ func TestAStartWithoutAPackIsNotRefusedForOne(t *testing.T) {
 	}
 }
 
-// resetGuest answers one request with reply and, a moment later, resets the connection,
-// as a guest that hung up on what it did not read does.
-func resetGuest(t *testing.T, reply string) net.Conn {
-	t.Helper()
-
-	l, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	t.Cleanup(func() { _ = l.Close() })
-
-	go func() {
-		c, err := l.Accept()
-		if err != nil {
-			return
-		}
-
-		if _, err := bufio.NewReader(c).ReadString('\n'); err != nil {
-			_ = c.Close()
-
-			return
-		}
-
-		if _, err := io.WriteString(c, reply); err != nil {
-			_ = c.Close()
-
-			return
-		}
-
-		// AFTER THE NODE HAS READ THE REPLY, so what is asked is the reset's meaning.
-		time.Sleep(200 * time.Millisecond)
-
-		if tcp, ok := c.(*net.TCPConn); ok {
-			_ = tcp.SetLinger(0) //nolint:errcheck // a close that resets or ends; either is asked below
-		}
-
-		_ = c.Close()
-	}()
-
-	conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", l.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	t.Cleanup(func() { _ = conn.Close() })
-
-	return conn
+// resetConn is a guest that reads one request and answers it with reply, whole, and
+// then a reset: the order the reset's meaning is asked in, never left to timing.
+type resetConn struct {
+	net.Conn
+	reply []byte
 }
+
+func (c *resetConn) Read(p []byte) (int, error) {
+	if len(c.reply) == 0 {
+		return 0, syscall.ECONNRESET
+	}
+
+	n := copy(p, c.reply)
+	c.reply = c.reply[n:]
+
+	return n, nil
+}
+
+func (c *resetConn) Write(p []byte) (int, error)      { return len(p), nil }
+func (c *resetConn) SetDeadline(time.Time) error      { return nil }
+func (c *resetConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *resetConn) SetWriteDeadline(time.Time) error { return nil }
+func (c *resetConn) Close() error                     { return nil }
+
+// resetGuest is a resetConn answering reply.
+func resetGuest(_ *testing.T, reply string) net.Conn { return &resetConn{reply: []byte(reply)} }
 
 // A RESET ENDS ONLY A START'S REFUSAL: a guest hangs up on a pack it did not read, and
 // on nothing else, so after any other reply a reset is no end the node can trust.

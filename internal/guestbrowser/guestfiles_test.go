@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -87,7 +86,8 @@ func TestThePolicyIsInstalledAndReadBack(t *testing.T) {
 	me := uint32(os.Getuid())
 	dir := filepath.Join(base, "policies", "managed")
 
-	if err := installPolicy(dir, me); err != nil {
+	// AN ACCOUNT OF ANOTHER ID, as any is to the engine.
+	if err := installPolicy(dir, me, browserAccountID-1, browserAccountID-1); err != nil {
 		t.Fatalf("installPolicy: %v", err)
 	}
 
@@ -112,7 +112,7 @@ func TestThePolicyIsInstalledAndReadBack(t *testing.T) {
 	}
 
 	// INSTALLED AGAIN OVER ITSELF, as every launch does.
-	if err := installPolicy(dir, me); err != nil {
+	if err := installPolicy(dir, me, browserAccountID, browserAccountID); err != nil {
 		t.Errorf("a second install: %v", err)
 	}
 
@@ -122,7 +122,7 @@ func TestThePolicyIsInstalledAndReadBack(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := installPolicy(dir, me); err == nil {
+	if err := installPolicy(dir, me, browserAccountID, browserAccountID); err == nil {
 		t.Error("the policy was installed in a directory another account may write")
 	}
 
@@ -138,7 +138,7 @@ func TestThePolicyIsInstalledAndReadBack(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := installPolicy(dir, me); err == nil {
+	if err := installPolicy(dir, me, browserAccountID, browserAccountID); err == nil {
 		t.Error("the policy was relied on beside a policy file another account may write")
 	}
 }
@@ -343,16 +343,16 @@ func TestAnotherPolicyFileSettingAPolicyOtherwiseIsRefused(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			if err := installPolicy(dir, uint32(os.Getuid())); (err == nil) != c.ok {
+			if err := installPolicy(dir, uint32(os.Getuid()), browserAccountID, browserAccountID); (err == nil) != c.ok {
 				t.Errorf("installPolicy = %v, want accepted %v", err, c.ok)
 			}
 		})
 	}
 }
 
-// WHAT AN INSTALL THAT DID NOT FINISH LEFT IS THE ENGINE'S OWN, AND GOES: every later
-// launch would otherwise find it unreadable as a policy.
-func TestAnUnfinishedInstallIsCleanedAway(t *testing.T) {
+// A FILE CHROME'S ACCOUNT CANNOT READ IS ONE CHROME CANNOT APPLY, and is left where it
+// is: an install of the engine's own that did not finish, root's alone, among them.
+func TestAPolicyFileTheAccountCannotReadIsLeftAlone(t *testing.T) {
 	t.Parallel()
 
 	dir, err := filepath.EvalSymlinks(t.TempDir())
@@ -360,16 +360,60 @@ func TestAnUnfinishedInstallIsCleanedAway(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	staged := filepath.Join(dir, durableStaging+"123")
-	if err := os.WriteFile(staged, nil, 0o600); err != nil {
+	staged := filepath.Join(dir, ".durable-123")
+	if err := os.WriteFile(staged, []byte(`{"PasswordManagerEnabled": tr`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	if err := installPolicy(dir, uint32(os.Getuid())); err != nil {
-		t.Fatalf("installPolicy beside an unfinished install: %v", err)
+	if err := installPolicy(dir, uint32(os.Getuid()), browserAccountID, browserAccountID); err != nil {
+		t.Fatalf("installPolicy beside a file the account cannot read: %v", err)
 	}
 
-	if _, err := os.Lstat(staged); !errors.Is(err, fs.ErrNotExist) {
-		t.Errorf("the unfinished install was left: %v", err)
+	if _, err := os.Lstat(staged); err != nil {
+		t.Errorf("a file that is not the engine's to remove was removed: %v", err)
+	}
+
+	// READABLE BY THE ACCOUNT, the same bytes are a policy Chrome would read, and refuse.
+	if err := os.Chmod(staged, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := installPolicy(dir, uint32(os.Getuid()), browserAccountID, browserAccountID); err == nil {
+		t.Error("a file the account can read and the engine cannot was taken")
+	}
+}
+
+// browserAccountID is the browser account's uid and gid as these tests name it: no
+// account the test's files belong to.
+const browserAccountID = 65534
+
+// WHO MAY READ A FONT IS PART OF THE DIGEST: the same bytes the browser's account can no
+// longer read are another set of fonts.
+func TestTheFontDigestChangesWithWhoMayReadAFont(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	font := filepath.Join(dir, "font.ttf")
+
+	if err := os.WriteFile(font, []byte("glyphs"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	before, err := FontDigest([]string{dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Chmod(font, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	after, err := FontDigest([]string{dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if before == after {
+		t.Error("a font the account can no longer read left the digest as it was")
 	}
 }

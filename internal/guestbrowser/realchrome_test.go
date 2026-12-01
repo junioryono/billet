@@ -1151,16 +1151,26 @@ func packListing(t *testing.T, pack []byte) []string {
 
 // ENDING THE ACCOUNT ENDS ITS PROCESSES AND NO OTHER ACCOUNT'S: a process of the account
 // started in a session of its own, as Chrome's crash handler is, is ended, and another
-// account's is left running. Run as root in the disposable container, with throwaway
-// ids no account has.
+// account's still answers after. Run as root in the disposable container, with
+// throwaway ids no account has.
 func TestRealChromeEndingTheAccountEndsItAlone(t *testing.T) {
 	_ = newRealEngine(t)
 
 	const browserUID, otherUID = 64001, 64002
 
-	start := func(uid uint32) *exec.Cmd {
-		cmd := exec.Command("/bin/sleep", "600") //nolint:noctx // ended by the test
+	start := func(uid uint32, script string) (*exec.Cmd, io.WriteCloser, *bufio.Reader) {
+		cmd := exec.Command("/bin/sh", "-c", script) //nolint:noctx // ended by the test
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Credential: &syscall.Credential{Uid: uid, Gid: uid}}
+
+		in, err := cmd.StdinPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		out, err := cmd.StdoutPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
 
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)
@@ -1171,20 +1181,35 @@ func TestRealChromeEndingTheAccountEndsItAlone(t *testing.T) {
 			_ = cmd.Wait()         //nolint:errcheck // reaped, whatever its status
 		})
 
-		return cmd
+		return cmd, in, bufio.NewReader(out)
 	}
 
-	mine, theirs := start(browserUID), start(otherUID)
+	mine, _, _ := start(browserUID, "exec sleep 600")
+	_, otherIn, otherOut := start(otherUID, "read x; echo alive; read y")
 
 	if err := endAccount(browserUID); err != nil {
 		t.Fatalf("endAccount: %v", err)
 	}
 
-	if err := mine.Wait(); err == nil {
-		t.Error("the account's process was not ended")
+	waited := make(chan error, 1)
+
+	go func() { waited <- mine.Wait() }()
+
+	select {
+	case err := <-waited:
+		if err == nil {
+			t.Error("the account's process exited cleanly, not ended")
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the account's process was not ended")
 	}
 
-	if err := theirs.Process.Signal(syscall.Signal(0)); err != nil {
-		t.Errorf("another account's process was ended: %v", err)
+	// THE OTHER ACCOUNT'S PROCESS ANSWERS: alive, not a zombie a signal 0 would reach.
+	if _, err := io.WriteString(otherIn, "ping\n"); err != nil {
+		t.Fatalf("another account's process could not be asked: %v", err)
+	}
+
+	if line, err := otherOut.ReadString('\n'); err != nil || line != "alive\n" {
+		t.Errorf("another account's process answered %q, %v; want it alive", line, err)
 	}
 }

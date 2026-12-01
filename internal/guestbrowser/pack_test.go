@@ -227,8 +227,13 @@ func handPack(t *testing.T, entries []tarEntry) []byte {
 			size = 0
 		}
 
-		hdr := &tar.Header{Name: e.name, Typeflag: e.typeflag, Mode: 0o600, Size: size, Linkname: e.link,
-			Format: tar.FormatPAX}
+		// AS PACK WRITES IT: a file's mode 0600, a directory's 0700, no format named.
+		mode := int64(0o600)
+		if e.typeflag == tar.TypeDir {
+			mode = 0o700
+		}
+
+		hdr := &tar.Header{Name: e.name, Typeflag: e.typeflag, Mode: mode, Size: size, Linkname: e.link}
 		if err := tw.WriteHeader(hdr); err != nil {
 			t.Fatal(err)
 		}
@@ -874,5 +879,49 @@ func TestUnpackRefusesAnExtendedRecordPackNeverWrites(t *testing.T) {
 
 	if err := Unpack(bytes.NewReader(buf.Bytes()), openRoot(t, into), -1, -1); !errors.Is(err, ErrPackInvalid) {
 		t.Errorf("Unpack = %v, want ErrPackInvalid", err)
+	}
+}
+
+// A HEADER PACK NEVER WRITES IS REFUSED, whatever it holds: a link name on a file, an
+// owner, a mode Pack does not give, a format it does not write.
+func TestUnpackRefusesAHeaderPackNeverWrites(t *testing.T) {
+	t.Parallel()
+
+	for name, hdr := range map[string]tar.Header{
+		"a file naming a link":   {Typeflag: tar.TypeReg, Name: "Default/Cookies", Mode: 0o600, Linkname: "/etc/shadow"},
+		"a file with an owner":   {Typeflag: tar.TypeReg, Name: "Default/Cookies", Mode: 0o600, Uid: 1000},
+		"a file of another mode": {Typeflag: tar.TypeReg, Name: "Default/Cookies", Mode: 0o755},
+		"a file of GNU's format": {Typeflag: tar.TypeReg, Name: "Default/Cookies", Mode: 0o600, Format: tar.FormatGNU},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var buf bytes.Buffer
+
+			zw := gzip.NewWriter(&buf)
+			tw := tar.NewWriter(zw)
+
+			if err := tw.WriteHeader(&tar.Header{Typeflag: tar.TypeDir, Name: "Default/", Mode: 0o700}); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := tw.WriteHeader(&hdr); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := tw.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := zw.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			into := intoWithCanary(t)
+
+			if err := Unpack(bytes.NewReader(buf.Bytes()), openRoot(t, into), -1, -1); !errors.Is(err, ErrPackInvalid) {
+				t.Errorf("Unpack = %v, want ErrPackInvalid", err)
+			}
+		})
 	}
 }
