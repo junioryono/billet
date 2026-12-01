@@ -28,8 +28,10 @@ type fakeAttach struct {
 	refused *api.Refusal
 	recheck *api.Refusal
 	hang    chan struct{}
-	// endAtOpen ends the terminal's binding as it is handed over.
+	// endAtOpen ends the terminal's binding as it is handed over; onRecheck, when set,
+	// runs as a recheck is asked.
 	endAtOpen bool
+	onRecheck func()
 	opened    int
 	ended     int
 	aborted   int
@@ -85,7 +87,12 @@ func (f *fakeAttach) Recheck(context.Context, *webauth.Grant, string) *api.Refus
 	f.mu.Lock()
 	hang := f.hang
 	refused := f.recheck
+	onRecheck := f.onRecheck
 	f.mu.Unlock()
+
+	if onRecheck != nil {
+		onRecheck()
+	}
 
 	// A RECHECK THAT NEVER ANSWERS, whatever its context says, until the test lets it go.
 	if hang != nil {
@@ -214,6 +221,18 @@ func TestAnAttachIsRefusedBeforeItIsUpgraded(t *testing.T) {
 			ar.source.recheck = &api.Refusal{Status: http.StatusServiceUnavailable, Code: api.CodeUnavailable,
 				Message: "the ledger could not be read"}
 		}, status: http.StatusServiceUnavailable, code: api.CodeUnavailable},
+		"a binding that ended, and a source that never answers": {prepare: func(ar *attachRig) {
+			hang := make(chan struct{})
+			ar.t.Cleanup(func() { close(hang) })
+
+			ar.source.endAtOpen = true
+			ar.source.hang = hang
+			ar.srv.attaches.recheckWait = 100 * time.Millisecond
+		}, status: http.StatusServiceUnavailable, code: api.CodeUnavailable},
+		"a binding that ended, and a grant that ended meanwhile": {prepare: func(ar *attachRig) {
+			ar.source.endAtOpen = true
+			ar.source.onRecheck = func() { ar.srv.drop(ar.store.only().ID) }
+		}, status: http.StatusUnauthorized},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

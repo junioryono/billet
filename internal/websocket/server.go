@@ -181,6 +181,12 @@ func (c *Conn) WriteMessage(ctx context.Context, p []byte) error {
 // peer's: within closeWait, after which the connection the upgrade took over is closed
 // under a peer that did not answer, and the handshake is joined.
 func (c *Conn) Close(code int, reason string) {
+	c.CloseBy(code, reason, time.Now().Add(CloseWait()))
+}
+
+// CloseBy is Close with the handshake's bound an instant, so a close that follows other
+// work shares that work's bound rather than starting its own.
+func (c *Conn) CloseBy(code int, reason string, deadline time.Time) {
 	done := make(chan struct{})
 
 	go func() {
@@ -189,7 +195,7 @@ func (c *Conn) Close(code int, reason string) {
 		_ = c.conn.Close(ws.StatusCode(code), reason)
 	}()
 
-	wait := time.NewTimer(CloseWait())
+	wait := time.NewTimer(time.Until(deadline))
 	defer wait.Stop()
 
 	select {

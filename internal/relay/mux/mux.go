@@ -1292,11 +1292,12 @@ func (st *Stream) end(err error) {
 		}
 	}
 
-	// WHAT THIS SIDE CLOSED IT WILL NOT READ, nor what a peer sent before it reset the
-	// stream as lost or cancelled, which is an abort: input queued for a guest whose
-	// terminal ended for its authority is never delivered. What a peer sent before a
-	// normal reset is still read, up to the end of the stream.
-	if reset, ok := errors.AsType[*ResetError](err); (ok && reset.Code != ResetNormal) ||
+	// WHAT THIS SIDE CLOSED IT WILL NOT READ, nor, on the accepting side, what the opener
+	// sent before it reset the stream as lost or cancelled, which is an abort: input queued
+	// for a guest whose terminal ended for its authority is never delivered. The opener
+	// still reads what the far end sent before its reset (a guest's Exit), and what a peer
+	// sent before a normal reset is read by either, up to the end of the stream.
+	if reset, ok := errors.AsType[*ResetError](err); (ok && reset.Code != ResetNormal && !st.s.opener) ||
 		errors.Is(err, ErrStreamClosed) {
 		st.buf, st.off = nil, 0
 	}
@@ -1431,17 +1432,18 @@ func (st *Stream) send(kind byte, payload []byte) error {
 	}
 	defer func() { <-st.sendLock }()
 
-	if kind == typeData {
-		st.mu.Lock()
-		err := st.writeErr()
-		st.mu.Unlock()
-
-		if err != nil {
-			return err
-		}
+	if kind != typeData {
+		return st.s.writeFrame(kind, st.id, payload)
 	}
 
-	return st.s.writeFrame(kind, st.id, payload)
+	// ASKED AGAIN ONCE THE CONNECTION IS THIS FRAME'S, before its first byte: a stream
+	// reset while its data waited behind another stream's sends nothing after its reset.
+	return st.s.writeFrameThen(nil, kind, st.id, payload, func() error {
+		st.mu.Lock()
+		defer st.mu.Unlock()
+
+		return st.writeErr()
+	})
 }
 
 func (st *Stream) writeErr() error {

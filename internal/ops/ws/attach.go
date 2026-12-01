@@ -88,9 +88,12 @@ func attach(ctx context.Context, env cli.Env, args []string) error {
 			return nil
 		}
 
+		// DROPPED BY THE CLOSE THAT ENDED A SESSION, never by a refusal before one began,
+		// which sent nothing typed; a refusal that the workspace stopped is read as a move
+		// only for joining it again.
 		ended := endedBy(err)
 
-		switch ended {
+		switch websocket.CloseCode(err) {
 		case websocket.CloseRelayLost, websocket.CloseMoved, websocket.CloseAuthorisationEnded:
 			// EVERY RECONNECT IS A BOUNDARY: what was typed before it, whether or not
 			// it reached the guest, is never sent on to the next session as though

@@ -510,17 +510,20 @@ func TestTheControlQueueFollowsTheStreamLimit(t *testing.T) {
 func TestAStreamResetAsLostDeliversNothingQueued(t *testing.T) {
 	t.Parallel()
 
-	_, acceptor := pair(t, echoHandler)
+	opener, acceptor := pair(t, echoHandler)
 
 	for _, tc := range []struct {
+		side *Session
 		end  error
 		want string
 	}{
-		{&ResetError{Code: ResetLost}, ""},
-		{&ResetError{Code: ResetCancelled}, ""},
-		{io.EOF, "queued keys"},
+		{acceptor, &ResetError{Code: ResetLost}, ""},
+		{acceptor, &ResetError{Code: ResetCancelled}, ""},
+		{acceptor, io.EOF, "queued keys"},
+		// THE OPENER STILL READS WHAT THE FAR END SENT BEFORE ITS RESET: a guest's Exit.
+		{opener, &ResetError{Code: ResetLost}, "queued keys"},
 	} {
-		st := newStream(acceptor, 1<<20)
+		st := newStream(tc.side, 1<<20)
 		if err := st.received([]byte("queued keys")); err != nil {
 			t.Fatal(err)
 		}
@@ -529,7 +532,46 @@ func TestAStreamResetAsLostDeliversNothingQueued(t *testing.T) {
 
 		got, err := io.ReadAll(st)
 		if string(got) != tc.want {
-			t.Errorf("a stream ended by %v read %q (%v), want %q", tc.end, got, err, tc.want)
+			t.Errorf("a stream (opener %v) ended by %v read %q (%v), want %q", tc.side.opener, tc.end, got, err,
+				tc.want)
 		}
+	}
+}
+
+// DATA WAITING FOR THE CONNECTION WHEN ITS STREAM IS RESET IS NEVER SENT: it is asked again
+// once the connection is its own, so nothing typed reaches a guest after its terminal was
+// aborted.
+func TestDataWaitingAtAResetIsNeverSent(t *testing.T) {
+	t.Parallel()
+
+	opener, _ := pair(t, echoHandler)
+
+	st, err := opener.Open(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// THE CONNECTION IS ANOTHER'S while the data waits for it.
+	opener.wlock <- struct{}{}
+
+	wrote := make(chan error, 1)
+
+	go func() {
+		_, err := st.Write([]byte("late keys"))
+		wrote <- err
+	}()
+
+	waitFor(t, func() bool { return len(st.sendLock) == 1 })
+
+	st.Reset(ResetLost)
+	<-opener.wlock
+
+	select {
+	case err := <-wrote:
+		if !errors.Is(err, ErrStreamClosed) {
+			t.Errorf("data waiting at its stream's reset was written: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the write never returned")
 	}
 }

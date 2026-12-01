@@ -184,19 +184,20 @@ func (s *Server) attach(w http.ResponseWriter, r *http.Request) {
 		att.Abort()
 
 		// WHY THE BINDING ENDED, as the source answers it within its bound: a ledger that
-		// could not tell is 503, a workspace that stopped 409, and moved otherwise.
-		why, cancel := context.WithTimeout(r.Context(), s.attaches.recheckWait)
-		refused := s.opts.Attach.Recheck(why, grant, id)
+		// could not tell is 503, a workspace that stopped 409, and moved otherwise; and a
+		// grant that ended meanwhile is why, whatever the source said.
+		refused := s.askWithin(r.Context(), func(ctx context.Context) *api.Refusal {
+			return s.opts.Attach.Recheck(ctx, grant, id)
+		})
 
-		cancel()
-
-		if refused != nil {
+		switch {
+		case !grant.Holds():
+			api.WriteError(w, http.StatusUnauthorized, api.CodeUnauthenticated, "the authorisation ended; sign in again")
+		case refused != nil:
 			api.WriteError(w, refused.Status, refused.Code, refused.Message)
-
-			return
+		default:
+			api.WriteError(w, http.StatusConflict, api.CodeConflict, "the workspace moved while its terminal opened; try again")
 		}
-
-		api.WriteError(w, http.StatusConflict, api.CodeConflict, "the workspace moved while its terminal opened; try again")
 
 		return
 	}
@@ -431,6 +432,31 @@ func (s *Server) relayAttach(req context.Context, conn *websocket.Conn, g *webau
 	}
 
 	wg.Wait()
+}
+
+// askWithin is ask's answer within recheckWait, whether or not ask honours its context:
+// an answer at or past the bound is none, and none is could-not-tell (503).
+func (s *Server) askWithin(ctx context.Context, ask func(context.Context) *api.Refusal) *api.Refusal {
+	within, cancel := context.WithTimeout(ctx, s.attaches.recheckWait)
+	defer cancel()
+
+	got := make(chan *api.Refusal, 1)
+
+	go func() { got <- ask(within) }()
+
+	unknown := &api.Refusal{Status: http.StatusServiceUnavailable, Code: api.CodeUnavailable,
+		Message: "the workspace could not be read; try again"}
+
+	select {
+	case refused := <-got:
+		if deadline, _ := within.Deadline(); within.Err() != nil || !time.Now().Before(deadline) {
+			return unknown
+		}
+
+		return refused
+	case <-within.Done():
+		return unknown
+	}
 }
 
 // recheckAttach asks again whether an open terminal stands, within attachRecheckWait,
