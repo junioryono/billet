@@ -260,6 +260,10 @@ type ReadOps interface {
 		arg ledgerdb.ListEdgeSessionsEndedSinceParams) ([]ledgerdb.ListEdgeSessionsEndedSinceRow, error)
 	ListEdgeSessionsWithPrefix(ctx context.Context, arg ledgerdb.ListEdgeSessionsWithPrefixParams) ([]string, error)
 	ListStandingEdgeSessionIDs(ctx context.Context, arg ledgerdb.ListStandingEdgeSessionIDsParams) ([]string, error)
+	// The GitHub accounts people an issuer signed in have linked (migration 89).
+	ReadEdgeGitHubLink(ctx context.Context, arg ledgerdb.ReadEdgeGitHubLinkParams) (ledgerdb.ReadEdgeGitHubLinkRow, error)
+	ReadEdgeGitHubLinkSubject(ctx context.Context, arg ledgerdb.ReadEdgeGitHubLinkSubjectParams) (string, error)
+	ListEdgeGitHubLinks(ctx context.Context, maxRows int64) ([]ledgerdb.EdgeGithubLink, error)
 	// Workspaces and goldens (migration 86).
 	CountChargedComputesOfWorkspace(ctx context.Context, workspaceID string) (int64, error)
 	CountGoldenHolders(ctx context.Context, goldenID string) (ledgerdb.CountGoldenHoldersRow, error)
@@ -483,6 +487,11 @@ type WriteOps interface {
 	EndEdgeSessionsOf(ctx context.Context, arg ledgerdb.EndEdgeSessionsOfParams) (int64, error)
 	EndAllEdgeSessions(ctx context.Context, arg ledgerdb.EndAllEdgeSessionsParams) (int64, error)
 	DeleteEdgeSessionsBefore(ctx context.Context, before string) (int64, error)
+	// The GitHub accounts people an issuer signed in have linked (migration 89).
+	UpsertEdgeGitHubLink(ctx context.Context, arg ledgerdb.UpsertEdgeGitHubLinkParams) error
+	DeleteEdgeGitHubLink(ctx context.Context, arg ledgerdb.DeleteEdgeGitHubLinkParams) (int64, error)
+	SetEdgeSessionLink(ctx context.Context, arg ledgerdb.SetEdgeSessionLinkParams) (int64, error)
+	EndEdgeSessionsNotLinkedTo(ctx context.Context, arg ledgerdb.EndEdgeSessionsNotLinkedToParams) (int64, error)
 
 	// Workspaces and goldens (migration 86).
 	ClaimWorkspaceGeneration(ctx context.Context, arg ledgerdb.ClaimWorkspaceGenerationParams) (int64, error)

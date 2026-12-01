@@ -343,6 +343,54 @@ func TestPresentedCookiesAndTheOrigin(t *testing.T) {
 	}
 }
 
+// A PROXY'S ASSERTION IS ITS HEADER'S ONE VALUE, else the one cookie, never a
+// mix: the header wins over any cookie, the cookie is read only when no header
+// came, and two of either, or an empty one, is unreadable rather than resolved.
+func TestAProxysAssertionIsOneHeaderElseOneCookie(t *testing.T) {
+	t.Parallel()
+
+	const header, cookie = "Cf-Access-Jwt-Assertion", "CF_Authorization"
+
+	for name, tc := range map[string]struct {
+		headers []string
+		cookies string
+		named   string
+		want    string
+		found   AssertionFound
+	}{
+		"nothing":                       {nil, "", cookie, "", AssertionNone},
+		"the header":                    {[]string{"h.e.ader"}, "", cookie, "h.e.ader", AssertionOne},
+		"the header, padded":            {[]string{" h.e.ader "}, "", cookie, "h.e.ader", AssertionOne},
+		"the header twice":              {[]string{"h.1", "h.2"}, "", cookie, "", AssertionUnreadable},
+		"the header empty":              {[]string{" "}, "", cookie, "", AssertionUnreadable},
+		"the header beside a cookie":    {[]string{"h.e.ader"}, "CF_Authorization=c.oo.kie", cookie, "h.e.ader", AssertionOne},
+		"the header twice, a cookie":    {[]string{"h.1", "h.2"}, "CF_Authorization=c.oo.kie", cookie, "", AssertionUnreadable},
+		"the cookie":                    {nil, "CF_Authorization=c.oo.kie", cookie, "c.oo.kie", AssertionOne},
+		"the cookie twice":              {nil, "CF_Authorization=c.1; CF_Authorization=c.2", cookie, "", AssertionUnreadable},
+		"the cookie malformed":          {nil, `CF_Authorization="c.1`, cookie, "", AssertionUnreadable},
+		"the cookie, none named":        {nil, "CF_Authorization=c.oo.kie", "", "", AssertionNone},
+		"another cookie":                {nil, "cf_authorization=c.oo.kie", cookie, "", AssertionNone},
+		"the header named in lowercase": {[]string{"h.e.ader"}, "", cookie, "h.e.ader", AssertionOne},
+	} {
+		r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", http.NoBody)
+		for _, h := range tc.headers {
+			r.Header.Add(header, h)
+		}
+		if tc.cookies != "" {
+			r.Header.Set("Cookie", tc.cookies)
+		}
+
+		named := header
+		if name == "the header named in lowercase" {
+			named = strings.ToLower(header)
+		}
+		got, found := Assertion(r, named, tc.named)
+		if got != tc.want || found != tc.found {
+			t.Errorf("%s: Assertion = %q, %v; want %q, %v", name, got, found, tc.want, tc.found)
+		}
+	}
+}
+
 // secretFor is a new secret, the test failing if one cannot be drawn.
 func secretFor(t *testing.T) Secret {
 	t.Helper()

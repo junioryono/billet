@@ -19,6 +19,8 @@ import (
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rsa"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -102,13 +104,22 @@ type Config struct {
 	// string equal to the value, or a list holding it.
 	ClaimName  string
 	ClaimValue string
+	// RootCAs, when set, is the only authority the issuer's certificate is
+	// trusted under. Nil is the system's roots, which is every deployment's; a
+	// harness sets it to trust an issuer it stands up itself.
+	RootCAs *x509.CertPool
 }
 
 // Claims is what a verified token says of its subject.
 type Claims struct {
 	Subject string
-	Name    string
-	Expiry  time.Time
+	// Name is how the subject is shown: the token's name, else its
+	// preferred_username, else its email.
+	Name string
+	// Email is the token's email claim as the issuer wrote it, empty for none.
+	// It names nobody to billet: the subject does.
+	Email  string
+	Expiry time.Time
 	// Nonce is the token's nonce, which a browser sign-in compares with its own,
 	// and AuthorizedParty its azp, the client an ID token was issued to.
 	Nonce           string
@@ -155,6 +166,7 @@ func New(cfg Config) *Issuer {
 			IdleConnTimeout:       90 * time.Second,
 			MaxIdleConns:          4,
 			ForceAttemptHTTP2:     true,
+			TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: cfg.RootCAs},
 		},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}
@@ -276,14 +288,18 @@ func (i *Issuer) judge(c jwt.MapClaims, now time.Time, audience string) (Claims,
 		return Claims{}, fmt.Errorf("%w: it does not carry the required claim", ErrRefused)
 	}
 
+	email := stringOf(c["email"])
 	name := stringOf(c["name"])
 	if name == "" {
 		name = stringOf(c["preferred_username"])
 	}
+	if name == "" {
+		name = email
+	}
 	nonce := stringOf(c["nonce"])
 	azp := stringOf(c["azp"])
 
-	return Claims{Subject: sub, Name: name, Expiry: exp, Nonce: nonce, AuthorizedParty: azp}, nil
+	return Claims{Subject: sub, Name: name, Email: email, Expiry: exp, Nonce: nonce, AuthorizedParty: azp}, nil
 }
 
 // numericTime is a JSON number of seconds since the epoch.

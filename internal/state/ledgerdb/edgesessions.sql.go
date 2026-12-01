@@ -12,9 +12,9 @@ import (
 const createEdgeSession = `-- name: CreateEdgeSession :exec
 
 INSERT INTO edge_sessions (session_id, token_hash, csrf_hash, kind, issuer, subject, subject_id,
-                           display_name, created_at, expires_at)
+                           display_name, created_at, expires_at, linked_id, linked_login)
 VALUES ($1, $2, $3, $4, $5, $6, $7,
-        $8, $9, $10)
+        $8, $9, $10, CAST($11 AS BIGINT), $12)
 `
 
 type CreateEdgeSessionParams struct {
@@ -28,6 +28,8 @@ type CreateEdgeSessionParams struct {
 	DisplayName string
 	CreatedAt   string
 	ExpiresAt   string
+	LinkedID    int64
+	LinkedLogin string
 }
 
 // The sessions the edge hands out (migration 87, ADR-036). Nothing here is a
@@ -46,6 +48,8 @@ func (q *Queries) CreateEdgeSession(ctx context.Context, arg CreateEdgeSessionPa
 		arg.DisplayName,
 		arg.CreatedAt,
 		arg.ExpiresAt,
+		arg.LinkedID,
+		arg.LinkedLogin,
 	)
 	return err
 }
@@ -149,7 +153,8 @@ func (q *Queries) EndEdgeSessionsOf(ctx context.Context, arg EndEdgeSessionsOfPa
 }
 
 const listEdgeSessions = `-- name: ListEdgeSessions :many
-SELECT session_id, kind, issuer, subject, subject_id, display_name, created_at, expires_at
+SELECT session_id, kind, issuer, subject, subject_id, display_name, created_at, expires_at,
+       linked_id, linked_login
   FROM edge_sessions
  WHERE ended_at = '' AND expires_at > CAST($1 AS TEXT)
  ORDER BY created_at DESC, session_id DESC
@@ -170,6 +175,8 @@ type ListEdgeSessionsRow struct {
 	DisplayName string
 	CreatedAt   string
 	ExpiresAt   string
+	LinkedID    int64
+	LinkedLogin string
 }
 
 // The sessions still standing at @now (not ended, not expired), newest first,
@@ -192,6 +199,8 @@ func (q *Queries) ListEdgeSessions(ctx context.Context, arg ListEdgeSessionsPara
 			&i.DisplayName,
 			&i.CreatedAt,
 			&i.ExpiresAt,
+			&i.LinkedID,
+			&i.LinkedLogin,
 		); err != nil {
 			return nil, err
 		}
@@ -337,7 +346,7 @@ func (q *Queries) ListStandingEdgeSessionIDs(ctx context.Context, arg ListStandi
 
 const readEdgeSession = `-- name: ReadEdgeSession :one
 SELECT session_id, csrf_hash, kind, issuer, subject, subject_id, display_name, created_at,
-       expires_at, ended_at, ended_reason
+       expires_at, ended_at, ended_reason, linked_id, linked_login
   FROM edge_sessions
  WHERE token_hash = $1
 `
@@ -354,6 +363,8 @@ type ReadEdgeSessionRow struct {
 	ExpiresAt   string
 	EndedAt     string
 	EndedReason string
+	LinkedID    int64
+	LinkedLogin string
 }
 
 // The session a token names. sql.ErrNoRows is a token no session was handed out
@@ -373,6 +384,8 @@ func (q *Queries) ReadEdgeSession(ctx context.Context, tokenHash string) (ReadEd
 		&i.ExpiresAt,
 		&i.EndedAt,
 		&i.EndedReason,
+		&i.LinkedID,
+		&i.LinkedLogin,
 	)
 	return i, err
 }

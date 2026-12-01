@@ -213,6 +213,99 @@ func TestTheEdgeRefusesWhatItCannotServeSafely(t *testing.T) {
 	}
 }
 
+// assertionEdge is an edge whose issuer signs people in from an identity-aware
+// proxy's assertion, and lets them link their GitHub account.
+const assertionEdge = `listen: 127.0.0.1:8443
+public_url: https://billet.example.com
+github:
+  client_id: Iv23liExample
+  client_secret_file: /etc/billet/signin-client-secret
+oidc:
+  - name: access
+    issuer: https://acme.cloudflareaccess.com
+    audience: 4714c1358e65fe4b408ad6d432a5f878f08194bdb4752441fd56faefa9b2b6f2
+    assertion:
+      header: Cf-Access-Jwt-Assertion
+      cookie: CF_Authorization
+    link_github: true
+    grant:
+      owners: [acme]
+`
+
+func TestAnIssuerSigningInFromAProxysAssertionLoads(t *testing.T) {
+	t.Parallel()
+
+	cfg, err := Load(writeConfig(t, edgeYAML(assertionEdge)))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	o := cfg.Server.Edge.OIDC[0]
+	if o.Assertion == nil || o.Assertion.Header != "Cf-Access-Jwt-Assertion" ||
+		o.Assertion.Cookie != "CF_Authorization" || !o.LinkGitHub {
+		t.Errorf("issuer = %+v, assertion %+v", o, o.Assertion)
+	}
+}
+
+// AN ASSERTION IS READ FROM A HEADER THE PROXY ADDS, never one the edge reads for
+// itself or one of its own cookies; an issuer signs people in one way; and a
+// link needs the sign-in App a GitHub account is proved through. Each rule is
+// held in both directions.
+func TestTheEdgeRefusesAnAssertionItCouldConfuse(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name, from, to, want string
+	}{
+		{"no header", "      header: Cf-Access-Jwt-Assertion\n", "", "assertion.header must be the name"},
+		{"a header with a space", "header: Cf-Access-Jwt-Assertion", "header: \"Cf Access\"",
+			"assertion.header must be the name"},
+		{"the Authorization header", "header: Cf-Access-Jwt-Assertion", "header: authorization",
+			"is a header the edge reads for itself"},
+		{"the CSRF header", "header: Cf-Access-Jwt-Assertion", "header: X-Billet-Csrf",
+			"is a header the edge reads for itself"},
+		{"the Cookie header", "header: Cf-Access-Jwt-Assertion", "header: Cookie",
+			"is a header the edge reads for itself"},
+		{"another header", "header: Cf-Access-Jwt-Assertion", "header: X-Goog-Iap-Jwt-Assertion", ""},
+		{"no cookie", "      cookie: CF_Authorization\n", "", ""},
+		{"a cookie that is not a name", "cookie: CF_Authorization", "cookie: \"CF;Authorization\"",
+			"assertion.cookie must be a cookie's name"},
+		{"the session cookie", "cookie: CF_Authorization", "cookie: billet-session",
+			"is a name the edge's own cookies use"},
+		{"the session cookie's secure name", "cookie: CF_Authorization", "cookie: __Host-Billet-Session",
+			"is a name the edge's own cookies use"},
+		{"a client beside the assertion", "    link_github: true\n",
+			"    link_github: true\n    client_id: billet-web\n    client_secret_env: BILLET_OIDC_SECRET\n",
+			"assertion and client_id are both set"},
+		{"a link without the sign-in App",
+			"github:\n  client_id: Iv23liExample\n  client_secret_file: /etc/billet/signin-client-secret\n", "",
+			"link_github needs server.edge.github"},
+		{"no link without the sign-in App",
+			"github:\n  client_id: Iv23liExample\n  client_secret_file: /etc/billet/signin-client-secret\n" +
+				"oidc:\n  - name: access\n    issuer: https://acme.cloudflareaccess.com\n" +
+				"    audience: 4714c1358e65fe4b408ad6d432a5f878f08194bdb4752441fd56faefa9b2b6f2\n" +
+				"    assertion:\n      header: Cf-Access-Jwt-Assertion\n      cookie: CF_Authorization\n" +
+				"    link_github: true\n",
+			"oidc:\n  - name: access\n    issuer: https://acme.cloudflareaccess.com\n" +
+				"    audience: 4714c1358e65fe4b408ad6d432a5f878f08194bdb4752441fd56faefa9b2b6f2\n" +
+				"    assertion:\n      header: Cf-Access-Jwt-Assertion\n", ""},
+		{"a link from an issuer with no assertion",
+			"    assertion:\n      header: Cf-Access-Jwt-Assertion\n      cookie: CF_Authorization\n", "", ""},
+	} {
+		if !strings.Contains(assertionEdge, tc.from) {
+			t.Fatalf("%s: the good block has changed, so this edit tests nothing", tc.name)
+		}
+
+		_, err := Load(writeConfig(t, edgeYAML(strings.Replace(assertionEdge, tc.from, tc.to, 1))))
+		switch {
+		case tc.want == "" && err != nil:
+			t.Errorf("%s: refused: %v", tc.name, err)
+		case tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)):
+			t.Errorf("%s: err = %v; want one saying %q", tc.name, err, tc.want)
+		}
+	}
+}
+
 // TWO ISSUERS MAY NOT SHARE A NAME OR AN ISSUER, since a route and a token's iss
 // each pick exactly one.
 func TestTwoIssuersMayNotBeOne(t *testing.T) {

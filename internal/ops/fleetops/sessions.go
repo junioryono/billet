@@ -24,7 +24,8 @@ const sessionsListed = 1000
 func Sessions(ctx context.Context, env cli.Env, args []string) error {
 	if len(args) == 0 {
 		return errors.New("usage: billet sessions list [--json] | " +
-			"billet sessions revoke <session id or a prefix of 8 or more> | --subject <login or sub> --issuer <issuer> | --all")
+			"billet sessions revoke <session id or a prefix of 8 or more> | --subject <login or sub> --issuer <issuer> | --all | " +
+			"billet sessions links [--json] | billet sessions unlink --subject <sub> --issuer <issuer>")
 	}
 
 	switch args[0] {
@@ -32,9 +33,13 @@ func Sessions(ctx context.Context, env cli.Env, args []string) error {
 		return cmdSessionsList(ctx, env, args[1:])
 	case "revoke":
 		return cmdSessionsRevoke(ctx, env, args[1:])
+	case "links":
+		return cmdSessionsLinks(ctx, env, args[1:])
+	case "unlink":
+		return cmdSessionsUnlink(ctx, env, args[1:])
 	}
 
-	return fmt.Errorf("unknown sessions command %q; try list or revoke", args[0])
+	return fmt.Errorf("unknown sessions command %q; try list, revoke, links or unlink", args[0])
 }
 
 // sessionJSON is one standing session in `billet sessions list --json`.
@@ -47,6 +52,10 @@ type sessionJSON struct {
 	DisplayName string `json:"display_name"`
 	CreatedAt   string `json:"created_at"`
 	ExpiresAt   string `json:"expires_at"`
+	// LinkedID and LinkedLogin are the GitHub account an issuer's subject linked,
+	// which the session counts as; absent for none.
+	LinkedID    int64  `json:"linked_id,omitempty"`
+	LinkedLogin string `json:"linked_login,omitempty"`
 }
 
 func cmdSessionsList(ctx context.Context, env cli.Env, args []string) error {
@@ -74,7 +83,7 @@ func cmdSessionsList(ctx context.Context, env cli.Env, args []string) error {
 			s := &standing[i]
 			out = append(out, sessionJSON{ID: s.ID, Kind: string(s.Kind), Issuer: s.Issuer, Subject: s.Subject,
 				SubjectID: s.SubjectID, DisplayName: s.DisplayName, CreatedAt: s.CreatedAt.UTC().Format(time.RFC3339),
-				ExpiresAt: s.ExpiresAt.UTC().Format(time.RFC3339)})
+				ExpiresAt: s.ExpiresAt.UTC().Format(time.RFC3339), LinkedID: s.LinkedID, LinkedLogin: s.LinkedLogin})
 		}
 		body, err := json.MarshalIndent(out, "", "  ")
 		if err != nil {
@@ -93,11 +102,12 @@ func cmdSessionsList(ctx context.Context, env cli.Env, args []string) error {
 
 	// EVERY NAME THE PERSON OR THEIR ISSUER CHOSE IS QUOTED, so none can forge a
 	// line of this list.
-	fmt.Fprintf(env.Stdout, "%-32s  %-6s  %-24s  %-20s  %s\n", "SESSION", "KIND", "SUBJECT", "EXPIRES", "ISSUER")
+	fmt.Fprintf(env.Stdout, "%-32s  %-6s  %-24s  %-20s  %-24s  %s\n", "SESSION", "KIND", "SUBJECT", "EXPIRES",
+		"GITHUB", "ISSUER")
 	for i := range standing {
 		s := &standing[i]
-		fmt.Fprintf(env.Stdout, "%-32s  %-6s  %-24s  %-20s  %s\n", s.ID, s.Kind, strconv.Quote(s.Subject),
-			s.ExpiresAt.UTC().Format(time.RFC3339), strconv.Quote(s.Issuer))
+		fmt.Fprintf(env.Stdout, "%-32s  %-6s  %-24s  %-20s  %-24s  %s\n", s.ID, s.Kind, strconv.Quote(s.Subject),
+			s.ExpiresAt.UTC().Format(time.RFC3339), githubOf(s), strconv.Quote(s.Issuer))
 	}
 	if len(standing) == sessionsListed {
 		fmt.Fprintf(env.Stdout, "(the first %d; there may be more)\n", sessionsListed)

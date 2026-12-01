@@ -1,0 +1,56 @@
+-- The GitHub accounts people an issuer signed in have linked (migration 89,
+-- ADR-036). A row is written only after GitHub proved the id in the same flow,
+-- and nothing here is a credential.
+
+-- name: ReadEdgeGitHubLink :one
+-- The GitHub account one subject of one issuer linked. sql.ErrNoRows is none.
+SELECT github_id, github_login, linked_at, linked_session
+  FROM edge_github_links
+ WHERE issuer = @issuer AND subject = @subject;
+
+-- name: ReadEdgeGitHubLinkSubject :one
+-- The subject of an issuer a GitHub id is linked to. sql.ErrNoRows is none: one
+-- GitHub id is linked to at most one subject of an issuer.
+SELECT subject
+  FROM edge_github_links
+ WHERE issuer = @issuer AND github_id = CAST(@github_id AS BIGINT);
+
+-- name: UpsertEdgeGitHubLink :exec
+-- Links one subject of one issuer to a GitHub account, replacing the account it
+-- linked before.
+INSERT INTO edge_github_links (issuer, subject, github_id, github_login, linked_at, linked_session)
+VALUES (@issuer, @subject, CAST(@github_id AS BIGINT), @github_login, @linked_at, @linked_session)
+ON CONFLICT (issuer, subject) DO UPDATE
+   SET github_id = excluded.github_id, github_login = excluded.github_login,
+       linked_at = excluded.linked_at, linked_session = excluded.linked_session;
+
+-- name: DeleteEdgeGitHubLink :execrows
+-- Removes one subject's link.
+DELETE FROM edge_github_links
+ WHERE issuer = @issuer AND subject = @subject;
+
+-- name: ListEdgeGitHubLinks :many
+-- Every link, newest first, bounded: what `billet sessions links` prints.
+SELECT issuer, subject, github_id, github_login, linked_at, linked_session
+  FROM edge_github_links
+ ORDER BY linked_at DESC, issuer, subject
+ LIMIT CAST(@max_rows AS BIGINT);
+
+-- name: SetEdgeSessionLink :execrows
+-- Puts a link on the session that proved it, only while that session stands and
+-- is the subject's, signed in by an issuer: zero rows is a session that ended,
+-- expired, is another's or is a GitHub person's, and the link is not written.
+UPDATE edge_sessions
+   SET linked_id = CAST(@linked_id AS BIGINT), linked_login = CAST(@linked_login AS TEXT)
+ WHERE session_id = @session_id AND issuer = @issuer AND subject = @subject AND kind = 'oidc'
+   AND ended_at = '' AND expires_at > CAST(@now AS TEXT);
+
+-- name: EndEdgeSessionsNotLinkedTo :execrows
+-- Ends every standing session of one subject of one issuer but one that does not
+-- carry the GitHub id now linked: a session made with the old link, or with none,
+-- must not go on as somebody the subject no longer is.
+UPDATE edge_sessions
+   SET ended_at = CAST(@ended_at AS TEXT), ended_reason = CAST(@ended_reason AS TEXT),
+       ended_by = CAST(@ended_by AS TEXT)
+ WHERE issuer = @issuer AND subject = @subject AND ended_at = ''
+   AND session_id <> CAST(@except_session AS TEXT) AND linked_id <> CAST(@linked_id AS BIGINT);

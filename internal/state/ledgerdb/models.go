@@ -58,6 +58,15 @@ type CredentialSweep struct {
 	Error        string
 }
 
+type EdgeGithubLink struct {
+	Issuer        string
+	Subject       string
+	GithubID      int64
+	GithubLogin   string
+	LinkedAt      string
+	LinkedSession string
+}
+
 type ForceDestroy struct {
 	Generation          int64
 	AdmissionGeneration int64
