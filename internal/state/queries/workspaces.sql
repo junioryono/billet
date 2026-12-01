@@ -309,9 +309,18 @@ UPDATE lost_workspace_stores SET ended_at = @ended_at, ended_by = @ended_by
 
 -- name: CountStoreMembers :one
 -- How many hosts not decommissioned, live or not, drained or not, are on a store: one
--- that says so, or one a workspace's VMM was ever placed on there, whatever it says now
--- (a failed probe of its store registers none).
+-- that says so, or one a workspace's VMM was ever placed on there that now says no store
+-- at all (a failed probe of its store registers none). One that says another store
+-- left this one.
 SELECT CAST(COUNT(*) AS BIGINT) FROM nodes n
  WHERE n.decommissioned_at = ''
    AND (n.golden_store = @store_id
-        OR EXISTS (SELECT 1 FROM workspace_computes c WHERE c.node = n.name AND c.store_id = @store_id));
+        OR (n.golden_store = ''
+            AND EXISTS (SELECT 1 FROM workspace_computes c WHERE c.node = n.name AND c.store_id = @store_id)));
+
+-- name: ListStoreHosts :many
+-- The hosts in contact that say they are on a store, drained or not: any of them can
+-- discard a checkout in it once every VMM that held it is proved gone.
+SELECT name, wire_version FROM nodes
+ WHERE live = 1 AND decommissioned_at = '' AND golden_store = @store_id
+ ORDER BY name;

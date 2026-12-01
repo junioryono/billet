@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -460,5 +461,29 @@ func TestAnExpiredTicketIsReaped(t *testing.T) {
 	pr.srv.reapPreviews(pr.clock.Now().Add(brokerTicketLife))
 	if n := count(); n != 0 {
 		t.Errorf("an expired ticket was kept: %d held", n)
+	}
+}
+
+// A SESSION THAT ENDS WHILE THE CALLBACK READS THE WORKSPACE FORWARDS NOTHING: its grant
+// ended, though its principal still reads as the owner.
+func TestASessionThatEndsDuringTheCallbackForwardsNothing(t *testing.T) {
+	t.Parallel()
+
+	pr := newPreviewRig(t)
+	b := pr.signIn()
+	ticket := ticketOf(t, pr.startSignIn(pr.openPreview(b), providerURL(nil), "/cb", nil))
+
+	// ENDED AS THE CALLBACK READS THE WORKSPACE, and not before.
+	var once sync.Once
+
+	pr.source.mu.Lock()
+	pr.source.onTarget = func() { once.Do(func() { pr.srv.drop(pr.store.only().ID) }) }
+	pr.source.mu.Unlock()
+
+	answer := BrokerCallbackPath + "?" + url.Values{"code": {"the-providers-secret-code"}, "state": {ticket}}.Encode()
+	if rec := pr.do(http.MethodGet, answer, b.send); rec.Code != http.StatusUnauthorized ||
+		rec.Header().Get("Location") != "" || strings.Contains(rec.Body.String(), "the-providers-secret-code") {
+		t.Errorf("a callback whose session ended as it read the workspace answered %d to %q, want 401 and "+
+			"nothing forwarded", rec.Code, rec.Header().Get("Location"))
 	}
 }

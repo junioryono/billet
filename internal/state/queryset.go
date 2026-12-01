@@ -317,6 +317,7 @@ type ReadOps interface {
 	ListWorkspaceComputeStores(ctx context.Context, workspaceID string) ([]string, error)
 	ReadOpenLostWorkspaceStore(ctx context.Context, storeID string) (ledgerdb.ReadOpenLostWorkspaceStoreRow, error)
 	CountStoreMembers(ctx context.Context, storeID string) (int64, error)
+	ListStoreHosts(ctx context.Context, storeID string) ([]ledgerdb.ListStoreHostsRow, error)
 	// Sealing (migration 90).
 	CountDataKeysUnder(ctx context.Context, keyID string) (int64, error)
 	CountDataKeysByKey(ctx context.Context) ([]ledgerdb.CountDataKeysByKeyRow, error)
@@ -329,6 +330,7 @@ type ReadOps interface {
 	ListWorkspaceSecrets(ctx context.Context,
 		arg ledgerdb.ListWorkspaceSecretsParams) ([]ledgerdb.ListWorkspaceSecretsRow, error)
 	ReadWorkspaceSecret(ctx context.Context, id string) (ledgerdb.ReadWorkspaceSecretRow, error)
+	ReadWorkspaceSecretAndReach(ctx context.Context, id string) ([]ledgerdb.ReadWorkspaceSecretAndReachRow, error)
 	ResolveWorkspaceSecrets(ctx context.Context,
 		arg ledgerdb.ResolveWorkspaceSecretsParams) ([]ledgerdb.ResolveWorkspaceSecretsRow, error)
 	ReadSealedWorkspaceSecrets(ctx context.Context,

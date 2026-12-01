@@ -933,7 +933,12 @@ func (p *Provider) DialWorkspace(ctx context.Context, instance string, port uint
 // provedFork refuses unless instance's record says its fork was proved unique and
 // released, or could not be read.
 func (p *Provider) provedFork(instance string) error {
-	res, err := resourcesOf(p.jailFor(instance))
+	j, err := p.jailOf(instance)
+	if err != nil {
+		return fmt.Errorf("firecracker: %w: %s: %w", provider.ErrWorkspaceNotRunning, instance, err)
+	}
+
+	res, err := resourcesOf(j)
 	if err != nil {
 		return fmt.Errorf("firecracker: %w: %s: %w", provider.ErrWorkspaceNotRunning, instance, err)
 	}

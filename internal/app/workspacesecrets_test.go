@@ -48,6 +48,10 @@ func declareSecret(t *testing.T, a *alloc.Allocator, req alloc.DeclareSecretRequ
 		req.Scope = secretScope
 	}
 
+	if req.Scope.Kind == workspacesecret.ScopeRepository && req.ScopeName == "" {
+		req.ScopeName = "acme/test"
+	}
+
 	if req.Target == "" {
 		req.Target = workspacesecret.TargetEnv
 	}

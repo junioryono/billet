@@ -147,7 +147,7 @@ func person(t *testing.T, tokenID string, scopes ...string) *webauth.Grant {
 func workspacesAPI(t *testing.T, ws api.Workspaces) *api.API {
 	t.Helper()
 
-	a, err := api.New(&fakeJobs{}, ws, func() time.Time { return now })
+	a, err := api.New(&fakeJobs{}, ws, nil, func() time.Time { return now })
 	if err != nil {
 		t.Fatal(err)
 	}
