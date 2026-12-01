@@ -1302,6 +1302,20 @@ linters:
             - $gostd
             - golang.org/x/sys/unix$
 
+        # A WORKSPACE'S SECRETS ARE SPOKEN BY THE GUEST'S RECEIVER AND BY THE NODE'S
+        # PROVIDER (#1008), so the exchange carries nothing of either: the standard
+        # library, x/sys/unix for the guest's vsock and its store, and the rules a set is
+        # held to.
+        guestsecrets:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/guestsecrets/**"
+            - "!$test"
+          allow:
+            - $gostd
+            - golang.org/x/sys/unix$
+            - github.com/junioryono/billet/internal/workspacesecret$
+
         # THE BARRIER A FORK PASSES BEFORE IT IS RELEASED RUNS INSIDE THE GUEST (#938), beside
         # its hold, and answers in the hold's words: the standard library, x/sys/unix for the
         # guest's kernel, and guesthold.

@@ -1,6 +1,6 @@
 # ADR-043: Workspace secrets
 
-Accepted, 2026-12-01. Issue #1008, part of #520. Being implemented in stages: the store and the measurement of what proves an admin (stage 1), declarations through the API and the CLI (stage 2) and the 1Password source with its operator-run sync (stage 3) are built; delivery into a running workspace (stage 4) is designed below and being built. Sealing and the custody of its keys are [ADR-039](adr-039-sealing.md)'s, which this record uses and does not restate.
+Accepted, 2026-12-01. Issue #1008, part of #520. Implemented in stages: the store and the measurement of what proves an admin (stage 1), declarations through the API and the CLI (stage 2), the 1Password source with its operator-run sync (stage 3) and delivery into a running workspace (stage 4) are built. Sealing and the custody of its keys are [ADR-039](adr-039-sealing.md)'s, which this record uses and does not restate.
 
 ## Context
 
