@@ -136,17 +136,23 @@ func signedIn(ctx context.Context, env cli.Env, server string) (*client, error) 
 		}
 	}
 
+	return clientFor(ctx, env, dir, &creds)
+}
+
+// clientFor is a client of the sign-in creds, kept in dir: its CA and its Access
+// credential read now.
+func clientFor(ctx context.Context, env cli.Env, dir string, creds *credentials) (*client, error) {
 	hc, err := httpClient(creds.CAFile)
 	if err != nil {
 		return nil, err
 	}
 
-	access, err := readAccess(ctx, env, &creds)
+	access, err := readAccess(ctx, env, creds)
 	if err != nil {
 		return nil, err
 	}
 
-	return &client{env: env, dir: dir, creds: creds, http: hc, access: access, now: time.Now}, nil
+	return &client{env: env, dir: dir, creds: *creds, http: hc, access: access, now: time.Now}, nil
 }
 
 // discover reads the authorisation server's metadata from server.
@@ -229,8 +235,15 @@ func postToken(ctx context.Context, hc *http.Client, access *accessCredential, s
 		return tokenAnswer{}, fmt.Errorf("%s's token endpoint answered %d, not as one", server, resp.StatusCode)
 	}
 
-	if resp.StatusCode == http.StatusOK && (a.AccessToken == "" || a.RefreshToken == "") {
+	// A SUCCESS IS A 200 WITH BOTH TOKENS, AND A REFUSAL NAMES ITS ERROR: anything
+	// else (a proxy's 502 with a body of its own) is could-not-tell, which ends and
+	// overwrites nothing.
+	switch {
+	case resp.StatusCode == http.StatusOK && (a.Error != "" || a.AccessToken == "" || a.RefreshToken == ""):
 		return tokenAnswer{}, fmt.Errorf("%s's token endpoint answered no token", server)
+	case resp.StatusCode != http.StatusOK && a.Error == "":
+		return tokenAnswer{}, fmt.Errorf("%s's token endpoint answered %d without saying why; try again", server,
+			resp.StatusCode)
 	}
 
 	return a, nil
@@ -262,7 +275,7 @@ func (c *client) refresh(ctx context.Context, rejected webauth.Secret) (webauth.
 	if err != nil {
 		return "", err
 	}
-	if fresh.Server != c.creds.Server {
+	if fresh.Server != c.creds.Server || fresh.LoginID != c.creds.LoginID {
 		return "", errors.New("the sign-in changed while this command ran; run it again")
 	}
 	c.creds = fresh

@@ -266,6 +266,7 @@ type ReadOps interface {
 	ReadEdgeTokenByRefresh(ctx context.Context, refreshHash string) (ledgerdb.ReadEdgeTokenByRefreshRow, error)
 	ReadRetiredEdgeToken(ctx context.Context, refreshHash string) (string, error)
 	CountStandingEdgeTokensOf(ctx context.Context, arg ledgerdb.CountStandingEdgeTokensOfParams) (int64, error)
+	CountRetiredEdgeTokensOf(ctx context.Context, tokenID string) (int64, error)
 	ListEdgeTokens(ctx context.Context, arg ledgerdb.ListEdgeTokensParams) ([]ledgerdb.ListEdgeTokensRow, error)
 	ListEdgeTokensEndedSince(ctx context.Context,
 		arg ledgerdb.ListEdgeTokensEndedSinceParams) ([]ledgerdb.ListEdgeTokensEndedSinceRow, error)

@@ -108,9 +108,11 @@ func Session(stream io.ReadWriter, in io.Reader, out io.Writer, resizes <-chan [
 	// reaches it (the attach contract agreed with #511).
 	if resizes != nil {
 		select {
-		case size := <-resizes:
-			if err := write(relay.KindResize, relay.ResizePayload(size[0], size[1])); err != nil {
-				return 0, err
+		case size, open := <-resizes:
+			if open {
+				if err := write(relay.KindResize, relay.ResizePayload(size[0], size[1])); err != nil {
+					return 0, err
+				}
 			}
 		default:
 		}
@@ -145,8 +147,8 @@ func Session(stream io.ReadWriter, in io.Reader, out io.Writer, resizes <-chan [
 				select {
 				case <-ended:
 					return
-				case size := <-resizes:
-					if write(relay.KindResize, relay.ResizePayload(size[0], size[1])) != nil {
+				case size, open := <-resizes:
+					if !open || write(relay.KindResize, relay.ResizePayload(size[0], size[1])) != nil {
 						return
 					}
 				}

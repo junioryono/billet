@@ -100,7 +100,7 @@ func TestTheEdgeCreatesOnlyForThePersonWhoAsked(t *testing.T) {
 	// NO GOLDEN OF ITS OWN IS SAID SO, never another repository's golden tried.
 	if _, err := e.Create(t.Context(), api.WorkspaceOwner{Login: "octocat", ID: provedOctocat.User}, "acme/other",
 		"third", ""); refusalOf(t, err).Status != http.StatusConflict ||
-		!strings.Contains(refusalOf(t, err).Message, "no golden of acme/other is published") {
+		!strings.Contains(refusalOf(t, err).Message, "no published golden of acme/other") {
 		t.Errorf("a repository with no golden: %v", err)
 	}
 }
@@ -181,6 +181,33 @@ func TestACreateTakesItsRepositorysNewestGolden(t *testing.T) {
 	}
 	if ws.GoldenID != newer.ID {
 		t.Errorf("the create took golden %s; the newest of acme/web, by its id, is %s", ws.GoldenID, newer.ID)
+	}
+}
+
+// A GOLDEN A CREATE NAMES IS THE PROVED REPOSITORY'S OR NOTHING: another
+// repository's is refused exactly as one that does not exist, naming nothing of it.
+func TestACreateNamingAnotherRepositorysGoldenLearnsNothing(t *testing.T) {
+	t.Parallel()
+
+	ctl, a, _ := controllerOver(t)
+	theirs := publishGolden(t, ctl, a, "acme/other", provedOctocat.Repository+1)
+	ops := edgeOver(t, a, grantedAccess{})
+	owner := api.WorkspaceOwner{Login: "octocat", ID: provedOctocat.User}
+
+	var words []string
+	for _, golden := range []string{theirs.ID, strings.Repeat("f", 32)} {
+		_, err := ops.Create(t.Context(), owner, "acme/web", "named", golden)
+		r := refusalOf(t, err)
+		if r.Status != http.StatusConflict || strings.Contains(r.Message, "acme/other") {
+			t.Errorf("a create naming golden %s: %+v", golden, r)
+		}
+		words = append(words, strings.ReplaceAll(r.Message, golden, "ID"))
+	}
+	if words[0] != words[1] {
+		t.Errorf("another repository's golden reads %q, one that does not exist %q", words[0], words[1])
+	}
+	if got, err := a.WorkspacesOfOwner(t.Context(), provedOctocat.User, true, 10); err != nil || len(got) != 0 {
+		t.Errorf("a refused create wrote %v, %v", got, err)
 	}
 }
 
@@ -269,7 +296,7 @@ func TestARefusalIsWordedHere(t *testing.T) {
 		{"unanswered", fmt.Errorf("%w: %w: %s", alloc.ErrWorkspaceRefused, workspacectl.ErrNotProved, quoted),
 			http.StatusServiceUnavailable, "could not be asked"},
 		{"no golden", fmt.Errorf("%w: %w", alloc.ErrWorkspaceRefused, workspacectl.ErrNoGolden),
-			http.StatusConflict, "no golden of acme/web is published"},
+			http.StatusConflict, "no published golden of acme/web"},
 		{"no room", fmt.Errorf("%w for a workspace", alloc.ErrNoCapacity), http.StatusConflict, "has room"},
 		{"the ledger's own", fmt.Errorf("%w: workspace x is suspended, which does not take a suspend request",
 			alloc.ErrWorkspaceRefused), http.StatusConflict, "workspace x is suspended"},

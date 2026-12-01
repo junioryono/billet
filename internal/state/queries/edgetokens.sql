@@ -36,6 +36,11 @@ SELECT token_id FROM edge_token_retired WHERE refresh_hash = @refresh_hash;
 -- replaced it.
 INSERT INTO edge_token_retired (refresh_hash, token_id) VALUES (@refresh_hash, @token_id);
 
+-- name: CountRetiredEdgeTokensOf :one
+-- How many refresh tokens one grant's rotations have replaced, which bounds what
+-- one grant's refreshes write.
+SELECT CAST(COUNT(*) AS BIGINT) FROM edge_token_retired WHERE token_id = @token_id;
+
 -- name: CountStandingEdgeTokensOf :one
 -- How many grants one person holds standing at @now, which bounds what one
 -- signed-in person's approvals write.

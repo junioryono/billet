@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -140,8 +141,8 @@ func workspaceRefusal(err error, repository string) error {
 		return refuse(http.StatusServiceUnavailable, api.CodeUnavailable,
 			"GitHub could not be asked whether you may write to "+repository+"; try again")
 	case errors.Is(err, workspacectl.ErrNoGolden):
-		return refuse(http.StatusConflict, api.CodeConflict, "no golden of "+repository+" is published; an operator "+
-			"builds one with `billet workspaces goldens build`")
+		return refuse(http.StatusConflict, api.CodeConflict, "no published golden of "+repository+" is the one asked "+
+			"for; an operator builds one with `billet workspaces goldens build`")
 	case errors.Is(err, alloc.ErrWorkspaceNotFound):
 		return api.ErrNoWorkspace
 	case errors.Is(err, alloc.ErrGoldenNotFound):
@@ -168,12 +169,17 @@ type edgeTokens struct{ a *alloc.Allocator }
 
 var _ edge.TokenStore = edgeTokens{}
 
-func (s edgeTokens) Create(ctx context.Context, t edge.NewToken) error {
-	return s.a.CreateEdgeToken(ctx, alloc.NewEdgeToken{ID: t.ID, AccessHash: t.AccessHash,
+func (s edgeTokens) Create(ctx context.Context, t edge.NewToken, maxStanding int64) error {
+	err := s.a.CreateEdgeToken(ctx, alloc.NewEdgeToken{ID: t.ID, AccessHash: t.AccessHash,
 		AccessExpiresAt: t.AccessExpiresAt, RefreshHash: t.RefreshHash, ClientID: t.ClientID,
 		ClientName: t.ClientName, RedirectOrigin: t.RedirectOrigin, GrantType: t.GrantType, Resource: t.Resource,
 		Scope: t.Scope, Subject: t.Subject, SubjectID: t.SubjectID, DisplayName: t.DisplayName,
-		CreatedAt: t.CreatedAt, ExpiresAt: t.ExpiresAt})
+		CreatedAt: t.CreatedAt, ExpiresAt: t.ExpiresAt}, maxStanding)
+	if errors.Is(err, alloc.ErrTooManyEdgeTokens) {
+		return fmt.Errorf("%w: %w", edge.ErrTooManyTokens, err)
+	}
+
+	return err
 }
 
 func tokenFrom(t *alloc.EdgeToken) edge.Token {
@@ -220,15 +226,16 @@ func (s edgeTokens) ByID(ctx context.Context, id string) (edge.Token, error) {
 
 func (s edgeTokens) Rotate(ctx context.Context, id, presentedHash string, r edge.Rotation, now time.Time,
 ) (bool, error) {
-	return s.a.RotateEdgeToken(ctx, id, presentedHash, alloc.Rotation(r), now)
+	rotated, err := s.a.RotateEdgeToken(ctx, id, presentedHash, alloc.Rotation(r), now)
+	if errors.Is(err, alloc.ErrEdgeTokenRotationsSpent) {
+		return false, fmt.Errorf("%w: %w", edge.ErrRotationsSpent, err)
+	}
+
+	return rotated, err
 }
 
 func (s edgeTokens) End(ctx context.Context, id, why, by string) (bool, error) {
 	return s.a.EndEdgeToken(ctx, id, alloc.EdgeTokenEnd(why), by)
-}
-
-func (s edgeTokens) StandingOf(ctx context.Context, subjectID string, now time.Time) (int64, error) {
-	return s.a.StandingEdgeTokensOf(ctx, subjectID, now)
 }
 
 func (s edgeTokens) EndOfPerson(ctx context.Context, subjectID, why, by string) (int64, error) {

@@ -141,3 +141,30 @@ func TestAFrameNoEndWritesEndsTheSession(t *testing.T) {
 		t.Errorf("the error quotes the guest: %v", end.err)
 	}
 }
+
+// A WINDOW THAT CLOSES SENDS NOTHING MORE: a closed channel of sizes is the
+// sender's end, never a stream of empty windows.
+func TestAClosedWindowSendsNothing(t *testing.T) {
+	t.Parallel()
+
+	inner, typing := io.Pipe()
+	defer typing.Close()
+
+	resizes := make(chan [2]uint16)
+	close(resizes)
+	guest, _, done := sessionPipe(t, inner, resizes)
+
+	if err := guest.SetReadDeadline(time.Now().Add(200 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if frame, err := relay.ReadFrame(guest); err == nil {
+		t.Fatalf("a closed window sent a frame of kind %d", frame.Kind)
+	}
+
+	if err := relay.WriteFrame(guest, relay.KindExit, relay.ExitPayload(0)); err != nil {
+		t.Fatal(err)
+	}
+	if end := awaitSession(t, done); end.err != nil {
+		t.Errorf("the session: %v", end.err)
+	}
+}

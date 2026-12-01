@@ -5,11 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
@@ -66,8 +69,13 @@ func login(ctx context.Context, env cli.Env, args []string) error {
 		return err
 	}
 
-	creds := credentials{Server: origin, CAFile: *caFile, Access: *access, AccessClientID: *accessClientID,
-		AccessSecretFile: *accessSecretFile}
+	loginID, err := webauth.NewSessionID()
+	if err != nil {
+		return errors.New("a sign-in could not be begun: no randomness")
+	}
+
+	creds := credentials{Server: origin, LoginID: loginID, CAFile: *caFile, Access: *access,
+		AccessClientID: *accessClientID, AccessSecretFile: *accessSecretFile}
 
 	hc, err := httpClient(creds.CAFile)
 	if err != nil {
@@ -106,11 +114,26 @@ func login(ctx context.Context, env cli.Env, args []string) error {
 	}
 	defer unlock()
 
+	replaced, readErr := loadCredentials(dir)
+
 	if err := saveCredentials(dir, &creds); err != nil {
 		return err
 	}
 
 	fmt.Fprintf(env.Stdout, "Signed in to %s. `billet ws ls` lists your workspaces.\n", origin)
+
+	// THE SIGN-IN THIS ONE REPLACED IS ENDED, or it would stand, counted against
+	// its person's approvals, with nothing left that holds it.
+	if readErr == nil {
+		old, err := clientFor(ctx, env, dir, &replaced)
+		if err == nil {
+			err = old.revoke(ctx)
+		}
+		if err != nil {
+			fmt.Fprintf(env.Stderr, "the sign-in this one replaced could not be ended (%v); an operator ends it "+
+				"with `billet sessions revoke`\n", err)
+		}
+	}
 
 	return nil
 }
@@ -215,7 +238,7 @@ func loopbackLogin(ctx context.Context, env cli.Env, hc *http.Client, access *ac
 		"  %s\n\n", target)
 
 	if !noBrowser {
-		openBrowser(ctx, target)
+		openBrowser(ctx, target)()
 	}
 
 	var c caught
@@ -242,9 +265,14 @@ func loopbackLogin(ctx context.Context, env cli.Env, hc *http.Client, access *ac
 	return a, nil
 }
 
-// openBrowser asks the desktop to open target. Failing is not an error: the
-// address is printed for the person to open.
-func openBrowser(ctx context.Context, target string) {
+// openBrowser asks the desktop to open target, and answers what removes what it
+// left behind. Failing is not an error: the address is printed for the person to
+// open.
+//
+// NOT IN ARGV: the address carries the sign-in's state and challenge, and another
+// user of this machine can read a process's arguments. The browser is handed a
+// page in a directory of this user's alone that sends it on.
+func openBrowser(ctx context.Context, target string) func() {
 	var name string
 
 	switch runtime.GOOS {
@@ -253,12 +281,46 @@ func openBrowser(ctx context.Context, target string) {
 	case "linux":
 		name = "xdg-open"
 	default:
-		return
+		return func() {}
 	}
 
-	if err := exec.CommandContext(ctx, name, target).Start(); err != nil {
-		return
+	page, done, err := launchPage(target)
+	if err != nil {
+		return func() {}
 	}
+
+	if err := launch(ctx, name, page); err != nil {
+		return done
+	}
+
+	return done
+}
+
+// launch starts the desktop's opener on a file; a test sees what it was given.
+var launch = func(ctx context.Context, name, file string) error {
+	return exec.CommandContext(ctx, name, file).Start()
+}
+
+// launchPage writes a page that sends a browser to target, in a new directory
+// only this user may read, and answers its path and what removes it.
+func launchPage(target string) (string, func(), error) {
+	dir, err := os.MkdirTemp("", "billet-ws-login-")
+	if err != nil {
+		return "", nil, err
+	}
+	done := func() { _ = os.RemoveAll(dir) }
+
+	escaped := html.EscapeString(target)
+	page := filepath.Join(dir, "login.html")
+	body := "<!doctype html><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"0;url=" + escaped +
+		"\"><title>billet</title><a href=\"" + escaped + "\">Approve billet's command line</a>\n"
+	if err := os.WriteFile(page, []byte(body), 0o600); err != nil {
+		done()
+
+		return "", nil, err
+	}
+
+	return page, done, nil
 }
 
 // deviceAnswer is the device authorization endpoint's answer.
@@ -374,7 +436,7 @@ func logout(ctx context.Context, env cli.Env, args []string) error {
 	}
 	defer unlock()
 
-	c, err := signedIn(ctx, env, "")
+	creds, err := loadCredentials(dir)
 	if errors.Is(err, errNotSignedIn) {
 		fmt.Fprintln(env.Stdout, "Not signed in.")
 
@@ -384,16 +446,23 @@ func logout(ctx context.Context, env cli.Env, args []string) error {
 		return err
 	}
 
-	if err := c.revoke(ctx); err != nil {
+	// THE SIGN-IN IS FORGOTTEN HERE WHATEVER THE CONTROL PLANE SAYS: a client that
+	// cannot be built (a CA file gone, Access's login expired) is one more way it
+	// could not be told.
+	c, err := clientFor(ctx, env, dir, &creds)
+	if err == nil {
+		err = c.revoke(ctx)
+	}
+	if err != nil {
 		fmt.Fprintf(env.Stderr, "the control plane could not be told to end this sign-in (%v); an operator ends it "+
 			"with `billet sessions revoke`\n", err)
 	}
 
-	if err := removeCredentials(c.dir); err != nil {
+	if err := removeCredentials(dir); err != nil {
 		return fmt.Errorf("forget the sign-in: %w", err)
 	}
 
-	fmt.Fprintf(env.Stdout, "Signed out of %s.\n", c.creds.Server)
+	fmt.Fprintf(env.Stdout, "Signed out of %s.\n", creds.Server)
 
 	return nil
 }

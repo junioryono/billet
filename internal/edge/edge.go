@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"strings"
 	"sync"
 	"time"
 
@@ -181,8 +180,9 @@ type Server struct {
 	// lost is when GitHub last ended each person's access, by GitHub's id: a grant
 	// made, or an approval given, before it is refused, whether or not the ledger
 	// could be written then.
-	lostMu sync.Mutex
-	lost   map[string]time.Time
+	lostMu    sync.Mutex
+	lost      map[string]time.Time
+	endedHere map[string]struct{}
 
 	// authenticatedHook, nil outside a test, runs after each authentication of a
 	// request, where a test stages a grant ending before the request is served.
@@ -225,10 +225,10 @@ func (s *Server) Handler() http.Handler {
 	})
 	mux.Handle("/api/v1/", s.authenticated(s.opts.API, resourceAPI))
 
-	mux.HandleFunc("GET /auth/github/start", s.githubStart)
-	mux.HandleFunc("GET /auth/github/callback", s.githubCallback)
-	mux.HandleFunc("GET /auth/oidc/{name}/start", s.oidcStart)
-	mux.HandleFunc("GET /auth/oidc/{name}/callback", s.oidcCallback)
+	mux.Handle("GET /auth/github/start", approval(s.githubStart))
+	mux.Handle("GET /auth/github/callback", approval(s.githubCallback))
+	mux.Handle("GET /auth/oidc/{name}/start", approval(s.oidcStart))
+	mux.Handle("GET /auth/oidc/{name}/callback", approval(s.oidcCallback))
 	mux.HandleFunc("POST /auth/sign-out", s.signOut)
 
 	// THE AUTHORISATION SERVER AND MCP ONLY WHEN ASKED FOR (server.edge.tokens):
@@ -246,11 +246,11 @@ func (s *Server) Handler() http.Handler {
 		} {
 			mux.Handle(pattern, anyOrigin(h))
 		}
-		mux.HandleFunc("GET /oauth/authorize", s.authorizeGet)
-		mux.HandleFunc("POST /oauth/authorize", s.authorizePost)
+		mux.Handle("GET /oauth/authorize", approval(s.authorizeGet))
+		mux.Handle("POST /oauth/authorize", approval(s.authorizePost))
 		mux.HandleFunc("POST /oauth/device_authorization", s.deviceAuthorization)
-		mux.HandleFunc("GET /oauth/device", s.deviceGet)
-		mux.HandleFunc("POST /oauth/device", s.devicePost)
+		mux.Handle("GET /oauth/device", approval(s.deviceGet))
+		mux.Handle("POST /oauth/device", approval(s.devicePost))
 
 		if s.opts.Tokens.MCP != nil {
 			mux.Handle("/.well-known/oauth-protected-resource/mcp",
@@ -277,21 +277,30 @@ func (s *Server) guarded(next http.Handler) http.Handler {
 		h.Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; base-uri 'none'")
 		h.Set("Cross-Origin-Opener-Policy", "same-origin")
 		h.Set("Cross-Origin-Resource-Policy", "same-origin")
-		// THE PAGES A PERSON APPROVES ON, AND THE SIGN-IN THEY PASS THROUGH, keep their
-		// opener and send their own origin. A browser posting a form under
-		// no-referrer writes Origin: null (the Fetch standard's Origin header for a
-		// request not in cors mode), which the Origin check refuses, so no approval
-		// could ever be posted; same-origin still sends nothing to another site. And
-		// a client that opened the approval in a popup keeps its handle on it.
-		if strings.HasPrefix(r.URL.Path, "/oauth/") || strings.HasPrefix(r.URL.Path, "/auth/") {
-			h.Set("Referrer-Policy", "same-origin")
-			h.Set("Cross-Origin-Opener-Policy", "unsafe-none")
-		}
 		if s.opts.Secure {
 			h.Set("Strict-Transport-Security", "max-age=31536000")
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, maxRequestBody)
 
 		next.ServeHTTP(w, r)
+	})
+}
+
+// approval is a page a person approves on, or the sign-in they pass through on
+// the way: it keeps its opener and sends its own origin, and every other route
+// keeps the edge's stricter headers.
+//
+// A browser posting a form under no-referrer writes Origin: null (the Fetch
+// standard's Origin header for a request not in cors mode), which the Origin
+// check refuses, so no approval could ever be posted; same-origin still sends
+// nothing to another site. And a client that opened the approval in a popup
+// keeps its handle on it.
+func approval(next http.HandlerFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("Referrer-Policy", "same-origin")
+		h.Set("Cross-Origin-Opener-Policy", "unsafe-none")
+
+		next(w, r)
 	})
 }

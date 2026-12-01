@@ -92,7 +92,18 @@ func attach(ctx context.Context, env cli.Env, args []string) error {
 				return ctx.Err()
 			}
 		case websocket.CloseMoved:
+			// A MOVE IS JOINED AGAIN AS A RESET IS, after a backoff and a few times: an
+			// edge that keeps saying moved is not followed forever.
+			lost++
+			if lost > relayRetries {
+				return errors.New("the workspace kept moving; try again later")
+			}
+
 			fmt.Fprintf(env.Stderr, "\r\nbillet: the workspace moved; reading where it is\r\n")
+
+			if !sleep(ctx, min(relayBackoff<<(lost-1), relayCeiling)) {
+				return ctx.Err()
+			}
 		case websocket.CloseAuthorisationEnded:
 			if refreshed {
 				return errors.New("the control plane ended this attach's authorisation; run `billet ws login` again")
@@ -189,70 +200,106 @@ func sleep(ctx context.Context, d time.Duration) bool {
 // attach: a terminal's read cannot be interrupted, so a session that ended would
 // otherwise keep a reader that takes the next keystroke from the one that follows.
 // What it reads waits in one queue, in order, for whichever session reads next.
+//
+// It begins reading only when the first session does, so nothing typed while the
+// command signs in or dials is taken from the terminal, and holds at most
+// maxQueued bytes: past that it stops reading until a session takes some. Its
+// reader is never joined: a read of a terminal cannot be interrupted, and attach
+// is the last thing its process does.
 type inputPump struct {
+	in    io.Reader
+	start sync.Once
+
 	mu     sync.Mutex
 	queue  [][]byte
+	queued int
 	closed bool
-	// ready is signalled when the queue gains a chunk or the input ends.
+	// ready is signalled when the queue gains a chunk or the input ends, room when
+	// a session takes from it.
 	ready chan struct{}
+	room  chan struct{}
 }
 
+// maxQueued is how much typed input waits for a session at most.
+const maxQueued = 64 << 10
+
 func newInputPump(in io.Reader) *inputPump {
-	p := &inputPump{ready: make(chan struct{}, 1)}
+	return &inputPump{in: in, ready: make(chan struct{}, 1), room: make(chan struct{}, 1)}
+}
 
-	go func() {
-		for {
-			buf := make([]byte, 4096)
+func (p *inputPump) read() {
+	for {
+		p.mu.Lock()
+		full := p.queued >= maxQueued
+		p.mu.Unlock()
+		if full {
+			<-p.room
 
-			n, err := in.Read(buf)
-
-			p.mu.Lock()
-			if n > 0 {
-				p.queue = append(p.queue, buf[:n])
-			}
-			if err != nil {
-				p.closed = true
-			}
-			p.mu.Unlock()
-
-			select {
-			case p.ready <- struct{}{}:
-			default:
-			}
-
-			if err != nil {
-				return
-			}
+			continue
 		}
-	}()
 
-	return p
+		buf := make([]byte, 4096)
+		n, err := p.in.Read(buf)
+
+		p.mu.Lock()
+		if n > 0 {
+			p.queue = append(p.queue, buf[:n])
+			p.queued += n
+		}
+		if err != nil {
+			p.closed = true
+		}
+		p.mu.Unlock()
+
+		signal(p.ready)
+
+		if err != nil {
+			return
+		}
+	}
+}
+
+func signal(c chan struct{}) {
+	select {
+	case c <- struct{}{}:
+	default:
+	}
 }
 
 // pumpReader is one session's view of the pump: it reads until the session ends.
 type pumpReader struct {
-	p    *inputPump
-	done chan struct{}
-	once sync.Once
+	p *inputPump
+	// ended is the session's end, read and written under the pump's lock, so a
+	// session that ends cannot then take from the queue; done wakes its waits.
+	ended bool
+	done  chan struct{}
+	once  sync.Once
 }
 
 func (p *inputPump) session() *pumpReader {
+	p.start.Do(func() { go p.read() })
+
 	return &pumpReader{p: p, done: make(chan struct{})}
 }
 
-func (r *pumpReader) end() { r.once.Do(func() { close(r.done) }) }
+func (r *pumpReader) end() {
+	r.p.mu.Lock()
+	r.ended = true
+	r.p.mu.Unlock()
+
+	r.once.Do(func() { close(r.done) })
+}
 
 // Read takes from the front of the queue, never once its session has ended, so
 // what one session left unread is the next one's, in the order it was typed.
 func (r *pumpReader) Read(b []byte) (int, error) {
 	for {
-		select {
-		case <-r.done:
-			return 0, io.EOF
-		default:
-		}
-
 		r.p.mu.Lock()
+		if r.ended {
+			r.p.mu.Unlock()
+
+			return 0, io.EOF
+		}
 		if len(r.p.queue) > 0 {
 			n := copy(b, r.p.queue[0])
 			if n == len(r.p.queue[0]) {
@@ -260,7 +307,15 @@ func (r *pumpReader) Read(b []byte) (int, error) {
 			} else {
 				r.p.queue[0] = r.p.queue[0][n:]
 			}
+			r.p.queued -= n
+			more := len(r.p.queue) > 0
 			r.p.mu.Unlock()
+
+			signal(r.p.room)
+			if more {
+				// Another wait on the same signal may be the next session's.
+				signal(r.p.ready)
+			}
 
 			return n, nil
 		}

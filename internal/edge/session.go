@@ -472,8 +472,7 @@ func (s *Server) reread(ctx context.Context, row *Session, l *live, now time.Tim
 		fresh, err := gh.Refresh(ctx, token, now)
 		switch {
 		case errors.Is(err, github.ErrSignInAgain):
-			s.revoke(ctx, row, "github: the person's token was refused")
-			s.endTokensOf(ctx, row.SubjectID, "github: the person's token was refused")
+			s.lose(ctx, row, "github: the person's token was refused")
 
 			return refuseSignInAgain
 		case err != nil:
@@ -495,8 +494,7 @@ func (s *Server) reread(ctx context.Context, row *Session, l *live, now time.Tim
 	repos, err := gh.VisibleRepositories(ctx, token)
 	switch {
 	case errors.Is(err, github.ErrSignInAgain):
-		s.revoke(ctx, row, "github: the person's token was refused")
-		s.endTokensOf(ctx, row.SubjectID, "github: the person's token was refused")
+		s.lose(ctx, row, "github: the person's token was refused")
 
 		return refuseSignInAgain
 	case errors.Is(err, github.ErrTooManyRepositories):
@@ -512,8 +510,7 @@ func (s *Server) reread(ctx context.Context, row *Session, l *live, now time.Tim
 
 	scope := webauth.NewScope(nil, repos).Within(s.opts.Served)
 	if scope.Empty() {
-		s.revoke(ctx, row, "github: the person sees no served repository")
-		s.endTokensOf(ctx, row.SubjectID, "github: the person sees no served repository")
+		s.lose(ctx, row, "github: the person sees no served repository")
 
 		return refuseNoAccess
 	}
@@ -541,6 +538,34 @@ func (s *Server) reread(ctx context.Context, row *Session, l *live, now time.Tim
 	}
 
 	return nil
+}
+
+// lose ends a session GitHub no longer signs in, and every grant of its person.
+//
+// NOTHING IS WRITTEN UNTIL EVERYTHING IS REFUSED HERE: the fence on the person's
+// grants and approvals and the session's own grant are ended first, so a write
+// that waits, or fails, leaves nothing of theirs served by this process meanwhile.
+func (s *Server) lose(ctx context.Context, row *Session, by string) {
+	s.fenceTokensOf(row.SubjectID)
+	s.drop(row.ID)
+	s.revoke(ctx, row, by)
+	s.endTokensOf(ctx, row.SubjectID, by)
+}
+
+// provedAt is when GitHub last said a session's person may see what they see:
+// its sign-in, or its last recheck that GitHub answered.
+func (s *Server) provedAt(id string) (time.Time, bool) {
+	s.mu.Lock()
+	l, ok := s.live[id]
+	s.mu.Unlock()
+	if !ok {
+		return time.Time{}, false
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	return l.checkedAt, true
 }
 
 // failed records a recheck GitHub did not answer, which the next requests back

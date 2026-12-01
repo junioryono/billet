@@ -30,6 +30,7 @@ const credentialsFile = "ws.json"
 // file is the person's alone. Nothing renders it but save.
 type stored struct {
 	Server          string `json:"server"`
+	LoginID         string `json:"login_id"`
 	CAFile          string `json:"ca_file,omitempty"`
 	AccessToken     string `json:"access_token"`
 	AccessExpiresAt string `json:"access_expires_at"`
@@ -45,7 +46,10 @@ type stored struct {
 // credentials is the file as the command holds it: the tokens as secrets that
 // render redacted on every path but the file's.
 type credentials struct {
-	Server           string
+	Server string
+	// LoginID names one login, kept across its refreshes: a command that finds
+	// another under the lock stops rather than act as whoever signed in since.
+	LoginID          string
 	CAFile           string
 	AccessToken      webauth.Secret
 	AccessExpiresAt  time.Time
@@ -113,7 +117,7 @@ func loadCredentials(dir string) (credentials, error) {
 		expires = time.Time{}
 	}
 
-	return credentials{Server: s.Server, CAFile: s.CAFile, AccessToken: webauth.Secret(s.AccessToken),
+	return credentials{Server: s.Server, LoginID: s.LoginID, CAFile: s.CAFile, AccessToken: webauth.Secret(s.AccessToken),
 		AccessExpiresAt: expires, RefreshToken: webauth.Secret(s.RefreshToken), Access: s.Access,
 		AccessClientID: s.AccessClientID, AccessSecretFile: s.AccessSecretFile}, nil
 }
@@ -126,7 +130,7 @@ func saveCredentials(dir string, c *credentials) error {
 		return fmt.Errorf("make %s: %w", dir, err)
 	}
 
-	body, err := json.MarshalIndent(stored{Server: c.Server, CAFile: c.CAFile, AccessToken: c.AccessToken.Reveal(),
+	body, err := json.MarshalIndent(stored{Server: c.Server, LoginID: c.LoginID, CAFile: c.CAFile, AccessToken: c.AccessToken.Reveal(),
 		AccessExpiresAt: c.AccessExpiresAt.UTC().Format(time.RFC3339), RefreshToken: c.RefreshToken.Reveal(),
 		Access: c.Access, AccessClientID: c.AccessClientID, AccessSecretFile: c.AccessSecretFile}, "", "  ")
 	if err != nil {
@@ -157,6 +161,10 @@ func removeCredentials(dir string) error {
 // lockCredentials takes the lock beside the file until the answer is called, so
 // two commands run at once never both spend one refresh token: the control plane
 // ends a grant whose replaced refresh token is presented again.
+// lockWaits is told when another command holds the sign-in's lock, before this
+// one waits for it; a test sees the wait.
+var lockWaits = func() {}
+
 func lockCredentials(dir string) (func(), error) {
 	var installer durablefile.Installer
 
@@ -169,10 +177,20 @@ func lockCredentials(dir string) (func(), error) {
 		return nil, fmt.Errorf("open the sign-in's lock: %w", err)
 	}
 
-	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX); err != nil {
-		_ = f.Close()
+	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		if !errors.Is(err, unix.EWOULDBLOCK) {
+			_ = f.Close()
 
-		return nil, fmt.Errorf("take the sign-in's lock: %w", err)
+			return nil, fmt.Errorf("take the sign-in's lock: %w", err)
+		}
+
+		lockWaits()
+
+		if err := unix.Flock(int(f.Fd()), unix.LOCK_EX); err != nil {
+			_ = f.Close()
+
+			return nil, fmt.Errorf("take the sign-in's lock: %w", err)
+		}
 	}
 
 	return func() {

@@ -16,6 +16,14 @@ import (
 // forgotten past retention.
 var ErrNoToken = errors.New("edge: no such token")
 
+// ErrTooManyTokens is a grant the store refused because its person holds the
+// bound of standing grants; ErrRotationsSpent a rotation it refused because its
+// grant was refreshed the bound of times.
+var (
+	ErrTooManyTokens  = errors.New("edge: the person holds too many standing grants")
+	ErrRotationsSpent = errors.New("edge: the grant was refreshed too many times")
+)
+
 // Token is one grant as the store holds it: a person's approval of one client for
 // one resource and scope (#517). EndedAt is zero while it stands.
 type Token struct {
@@ -64,6 +72,9 @@ type Rotation struct {
 	AccessHash      string
 	AccessExpiresAt time.Time
 	RefreshHash     string
+	// MaxRotations is how many refresh tokens the grant's rotations may have
+	// replaced before this one.
+	MaxRotations int64
 }
 
 // Why a grant ended early, as the store records it.
@@ -75,8 +86,9 @@ const (
 
 // TokenStore is where grants are kept: the ledger, in a deployment.
 type TokenStore interface {
-	// Create writes a grant.
-	Create(ctx context.Context, t NewToken) error
+	// Create writes a grant, in the transaction that counts its person's standing
+	// grants: ErrTooManyTokens when they hold maxStanding already.
+	Create(ctx context.Context, t NewToken, maxStanding int64) error
 	// ByAccess is the grant an access token's hash names: ErrNoToken for none, any
 	// other error could-not-tell.
 	ByAccess(ctx context.Context, accessHash string) (Token, error)
@@ -86,12 +98,11 @@ type TokenStore interface {
 	// ByID is one grant by its id.
 	ByID(ctx context.Context, id string) (Token, error)
 	// Rotate replaces a standing grant's tokens, fenced on the refresh token
-	// presented; false is a grant another rotation took first, or one over.
+	// presented; false is a grant another rotation took first, or one over, and
+	// ErrRotationsSpent one refreshed r.MaxRotations times already.
 	Rotate(ctx context.Context, id, presentedHash string, r Rotation, now time.Time) (bool, error)
 	// End ends one grant once.
 	End(ctx context.Context, id, why, by string) (bool, error)
-	// StandingOf is how many grants one person holds standing at now.
-	StandingOf(ctx context.Context, subjectID string, now time.Time) (int64, error)
 	// EndOfPerson ends every standing grant of one person, by GitHub's id.
 	EndOfPerson(ctx context.Context, subjectID, why, by string) (int64, error)
 	// EndedSince is the grants ended after the cursor, as SessionStore's.
@@ -194,7 +205,7 @@ func (s *Server) tokenBearer(ctx context.Context, raw, resource string) (*webaut
 	now := s.opts.Now()
 
 	switch {
-	case !t.standsAt(now), s.lostSince(t.SubjectID, t.CreatedAt):
+	case !t.standsAt(now), s.fenced(&t):
 		return nil, refuseBearer
 	case !now.Before(t.AccessExpiresAt):
 		return nil, refuseTokenExpired
@@ -212,6 +223,15 @@ func (s *Server) tokenBearer(ctx context.Context, raw, resource string) (*webaut
 
 	g := webauth.NewTokenGrant(s.base, p, t.Resource, strings.Fields(t.Scope), expires) //nolint:contextcheck // a grant lives as long as the edge, not the request that made it
 	s.inflight.add(t.ID, g)
+
+	// ASKED AGAIN ONCE IT IS HELD: a fence set between the first look and the
+	// hold ended the grants held then, which did not yet include this one.
+	if s.fenced(&t) {
+		s.inflight.remove(t.ID, g)
+		g.End()
+
+		return nil, refuseBearer
+	}
 
 	return g, nil
 }
@@ -330,26 +350,30 @@ func (s *Server) reconcileTokens(ctx context.Context, now time.Time) {
 			s.inflight.end(id)
 		case err != nil:
 			s.opts.Log.Warn("a token in use could not be read", "token", id, "error", err)
-		case !t.standsAt(now):
+		case !t.standsAt(now), s.fenced(&t):
 			s.inflight.end(id)
 		}
 	}
 }
 
-// endTokensOf ends every token of a person GitHub no longer signs in, and what
-// they are running.
-//
-// THE FENCE FIRST, THEN THE LEDGER: from the moment it is recorded, this process
-// refuses every grant of theirs made before it and every approval of theirs given
-// before it, so an approval still waiting to be exchanged, and a ledger write that
-// fails, leave nothing the person's lost access could still use here.
-func (s *Server) endTokensOf(ctx context.Context, subjectID, by string) {
+// fenceTokensOf refuses, in this process and from now, every grant of a person
+// GitHub no longer signs in made before now and every approval of theirs given
+// before now, and ends what their grants are running. It writes nothing, so it is
+// done the moment GitHub's answer is known, before any write that can wait.
+func (s *Server) fenceTokensOf(subjectID string) {
 	if !s.tokensOn() || subjectID == "" {
 		return
 	}
 
 	s.loseAccess(subjectID, s.opts.Now())
 	s.inflight.endPerson(subjectID)
+}
+
+// endTokensOf ends every token of a person in the ledger, after fenceTokensOf.
+func (s *Server) endTokensOf(ctx context.Context, subjectID, by string) {
+	if !s.tokensOn() || subjectID == "" {
+		return
+	}
 
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
@@ -360,8 +384,10 @@ func (s *Server) endTokensOf(ctx context.Context, subjectID, by string) {
 	}
 }
 
-// loseAccess records that GitHub ended a person's access at at, forgetting what
-// is older than any grant's life.
+// loseAccess records that GitHub ended a person's access at at. A record is
+// kept for the life of the process, one per person, and only ever moves later:
+// forgetting one could let a grant it refuses stand again, whatever lifetime a
+// grant was given when it was made.
 func (s *Server) loseAccess(subjectID string, at time.Time) {
 	s.lostMu.Lock()
 	defer s.lostMu.Unlock()
@@ -369,12 +395,32 @@ func (s *Server) loseAccess(subjectID string, at time.Time) {
 	if s.lost == nil {
 		s.lost = map[string]time.Time{}
 	}
-	for id, when := range s.lost {
-		if at.Sub(when) > s.opts.Tokens.RefreshLifetime {
-			delete(s.lost, id)
-		}
+	if at.After(s.lost[subjectID]) {
+		s.lost[subjectID] = at
 	}
-	s.lost[subjectID] = at
+}
+
+// markEnded records that this process ended a grant, before the ledger is asked
+// to: a grant whose end the ledger did not take is still refused here. One entry
+// a grant this process ended, kept for the process's life.
+func (s *Server) markEnded(id string) {
+	s.lostMu.Lock()
+	defer s.lostMu.Unlock()
+
+	if s.endedHere == nil {
+		s.endedHere = map[string]struct{}{}
+	}
+	s.endedHere[id] = struct{}{}
+}
+
+// fenced says this process refuses a grant whatever its row says: GitHub ended
+// its person's access after it was made, or this process ended it.
+func (s *Server) fenced(t *Token) bool {
+	s.lostMu.Lock()
+	_, ended := s.endedHere[t.ID]
+	s.lostMu.Unlock()
+
+	return ended || s.lostSince(t.SubjectID, t.CreatedAt)
 }
 
 // lostSince says GitHub ended a person's access at or after since: whatever they

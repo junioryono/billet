@@ -296,7 +296,7 @@ func (s *Server) exchangeDevice(w http.ResponseWriter, r *http.Request, f url.Va
 
 // deviceGet is the page a person enters a code on.
 func (s *Server) deviceGet(w http.ResponseWriter, r *http.Request) {
-	g, ok := s.consentPerson(w, r)
+	g, _, ok := s.consentPerson(w, r)
 	if !ok {
 		return
 	}
@@ -325,7 +325,7 @@ func (s *Server) devicePost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	g, ok := s.consentPerson(w, r)
+	g, proved, ok := s.consentPerson(w, r)
 	if !ok {
 		return
 	}
@@ -361,7 +361,7 @@ func (s *Server) devicePost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	d.state, d.person, d.approvedAt = deviceApproved, g.Principal, now
+	d.state, d.person, d.approvedAt = deviceApproved, g.Principal, proved
 	s.opts.Log.Info("a person approved a device sign-in", "subject", g.Principal.Subject, "address", d.address)
 	s.page(w, http.StatusOK, "", donePage{Title: "Approved",
 		Words: "billet's command line is signed in as you. You can close this page."})

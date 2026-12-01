@@ -231,14 +231,17 @@ func (c *Requests) Create(ctx context.Context, req CreateRequest) (workspace.Wor
 		return workspace.Workspace{}, fmt.Errorf("%w: %w", alloc.ErrWorkspaceRefused, ErrNotTheOwner)
 	}
 
-	// THE GOLDEN IS CHOSEN ONLY ONCE THE OWNER IS PROVED, so which repositories have
-	// one is told only to somebody who may write to them.
+	// THE GOLDEN IS CHOSEN, OR THE ONE NAMED IS READ, ONLY ONCE THE OWNER IS PROVED,
+	// and only among the proved repository's: what goldens another repository has
+	// is told to nobody, whatever id a request names.
 	if req.GoldenID == "" {
 		golden, err := c.newestGolden(ctx, req.Repository, proved.Repository)
 		if err != nil {
 			return workspace.Workspace{}, err
 		}
 		req.GoldenID = golden
+	} else if err := c.ownGolden(ctx, req.GoldenID, req.Repository, proved.Repository); err != nil {
+		return workspace.Workspace{}, err
 	}
 
 	ws, _, err := c.alloc.CreateWorkspace(ctx, alloc.CreateRequest{
@@ -307,7 +310,9 @@ func (c *Requests) newestGolden(ctx context.Context, repository string, reposito
 
 		when, err := time.Parse(time.RFC3339Nano, g.PublishedAt)
 		if err != nil {
-			continue
+			// The ledger wrote it, so one that does not read is the ledger's fault,
+			// and skipping it could choose an older golden or say there is none.
+			return "", fmt.Errorf("workspacectl: golden %s's publication time %q: %w", g.ID, g.PublishedAt, err)
 		}
 
 		if newest == "" || when.After(at) {
@@ -320,6 +325,24 @@ func (c *Requests) newestGolden(ctx context.Context, repository string, reposito
 	}
 
 	return newest, nil
+}
+
+// ownGolden says a golden a request names is a published golden of repository,
+// by GitHub's id for it. One that does not exist, is another repository's, or is
+// not published is refused in the same words, which name nothing of it.
+func (c *Requests) ownGolden(ctx context.Context, id, repository string, repositoryID int64) error {
+	g, err := c.alloc.Golden(ctx, id)
+	switch {
+	case errors.Is(err, alloc.ErrGoldenNotFound):
+	case err != nil:
+		return err
+	case g.RepositoryID == repositoryID && strings.EqualFold(g.Scope, repository) &&
+		g.State == workspace.GoldenPublished:
+		return nil
+	}
+
+	return fmt.Errorf("%w: %w: golden %s is not a published golden of %s", alloc.ErrWorkspaceRefused, ErrNoGolden,
+		id, repository)
 }
 
 // Request records an explicit request that names a workspace.

@@ -9,6 +9,19 @@ import (
 	"context"
 )
 
+const countRetiredEdgeTokensOf = `-- name: CountRetiredEdgeTokensOf :one
+SELECT CAST(COUNT(*) AS BIGINT) FROM edge_token_retired WHERE token_id = $1
+`
+
+// How many refresh tokens one grant's rotations have replaced, which bounds what
+// one grant's refreshes write.
+func (q *Queries) CountRetiredEdgeTokensOf(ctx context.Context, tokenID string) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countRetiredEdgeTokensOf, tokenID)
+	var column_1 int64
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const countStandingEdgeTokensOf = `-- name: CountStandingEdgeTokensOf :one
 SELECT CAST(COUNT(*) AS BIGINT) FROM edge_tokens
  WHERE subject_id = $1 AND ended_at = '' AND expires_at > CAST($2 AS TEXT)

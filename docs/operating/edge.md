@@ -102,7 +102,7 @@ $ billet sessions revoke 7c1e09ab                       # one token, by its id
 $ billet sessions revoke --subject octocat --issuer github   # every session and token of a person
 ```
 
-GitHub ending a person's session (their GitHub token refused, or no served repository left) ends their tokens too, and an approval of theirs still waiting to be exchanged. Behind a proxy on the same host, every device sign-in comes from the proxy's address, so the eight a single address may hold at once are the whole deployment's, and the confirmation page names the proxy's address. Signing a browser out does not: it ends that browser's session alone.
+GitHub ending a person's session (their GitHub token refused, or no served repository left) ends their tokens too, and an approval of theirs still waiting to be exchanged; so does revoking the session that gave an approval, once the watch has seen it. A grant refreshed 20,000 times ends, and its client asks its person to approve it again. Behind a proxy on the same host, every device sign-in comes from the proxy's address, so the eight a single address may hold at once are the whole deployment's, and the confirmation page names the proxy's address. Signing a browser out does not: it ends that browser's session alone.
 
 ### Adding the endpoint to an MCP client
 

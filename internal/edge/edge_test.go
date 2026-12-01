@@ -52,6 +52,9 @@ type memStore struct {
 	readErr   error
 	createErr error
 	created   int
+	// endHook, when set, runs as an end begins, outside the lock: where a test
+	// holds a ledger write open.
+	endHook func()
 }
 
 func newMemStore(now func() time.Time) *memStore {
@@ -87,6 +90,13 @@ func (m *memStore) Read(_ context.Context, hash string) (Session, error) {
 }
 
 func (m *memStore) End(_ context.Context, id, _, _ string) (bool, error) {
+	m.mu.Lock()
+	hook := m.endHook
+	m.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	s, ok := m.byID[id]

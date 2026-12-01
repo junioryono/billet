@@ -87,8 +87,10 @@ type EndedEdgeToken struct {
 
 // CreateEdgeToken writes one grant, once the person's approval and the client's
 // exchange were proved, outside this transaction.
-func (a *Allocator) CreateEdgeToken(ctx context.Context, t NewEdgeToken) error {
+func (a *Allocator) CreateEdgeToken(ctx context.Context, t NewEdgeToken, maxStanding int64) error {
 	switch {
+	case maxStanding <= 0:
+		return errors.New("alloc: a token is written under a bound on its person's standing grants")
 	case !edgeSessionID.MatchString(t.ID):
 		return errors.New("alloc: a token's id is 32 lower-case hex digits")
 	case !edgeSessionHash.MatchString(t.AccessHash) || !edgeSessionHash.MatchString(t.RefreshHash):
@@ -104,7 +106,21 @@ func (a *Allocator) CreateEdgeToken(ctx context.Context, t NewEdgeToken) error {
 	}
 
 	return a.db.Tx(ctx, func(tx *sql.Tx) error {
-		if err := state.WriteQueries(tx).CreateEdgeToken(ctx, ledgerdb.CreateEdgeTokenParams{
+		q := state.WriteQueries(tx)
+
+		// COUNTED IN THE TRANSACTION THAT WRITES, so two approvals exchanged at
+		// once cannot both pass a count of one short of the bound.
+		standing, err := q.CountStandingEdgeTokensOf(ctx, ledgerdb.CountStandingEdgeTokensOfParams{
+			SubjectID: t.SubjectID, Now: ts(t.CreatedAt),
+		})
+		if err != nil {
+			return fmt.Errorf("alloc: count the tokens of GitHub user %s: %w", t.SubjectID, err)
+		}
+		if standing >= maxStanding {
+			return fmt.Errorf("%w: GitHub user %s holds %d", ErrTooManyEdgeTokens, t.SubjectID, standing)
+		}
+
+		if err := q.CreateEdgeToken(ctx, ledgerdb.CreateEdgeTokenParams{
 			TokenID: t.ID, AccessHash: t.AccessHash, AccessExpiresAt: ts(t.AccessExpiresAt),
 			RefreshHash: t.RefreshHash, ClientID: t.ClientID, ClientName: t.ClientName,
 			RedirectOrigin: t.RedirectOrigin, GrantType: t.GrantType, Resource: t.Resource, Scope: t.Scope,
@@ -237,25 +253,6 @@ func (a *Allocator) EdgeTokenByRefresh(ctx context.Context, refreshHash string) 
 	return out, current, err
 }
 
-// StandingEdgeTokensOf is how many grants one person holds standing at now.
-func (a *Allocator) StandingEdgeTokensOf(ctx context.Context, subjectID string, now time.Time) (int64, error) {
-	var n int64
-
-	err := a.db.View(ctx, func(q querier) error {
-		count, err := state.ReadQueries(q).CountStandingEdgeTokensOf(ctx, ledgerdb.CountStandingEdgeTokensOfParams{
-			SubjectID: subjectID, Now: ts(now),
-		})
-		if err != nil {
-			return fmt.Errorf("alloc: count the tokens of GitHub user %s: %w", subjectID, err)
-		}
-		n = count
-
-		return nil
-	})
-
-	return n, err
-}
-
 func edgeTokenFrom(r ledgerdb.ReadEdgeTokenRow) EdgeToken {
 	return EdgeToken{ID: r.TokenID, AccessExpiresAt: parseStamp(r.AccessExpiresAt), ClientID: r.ClientID,
 		ClientName: r.ClientName, RedirectOrigin: r.RedirectOrigin, GrantType: r.GrantType, Resource: r.Resource,
@@ -270,7 +267,18 @@ type Rotation struct {
 	AccessHash      string
 	AccessExpiresAt time.Time
 	RefreshHash     string
+	// MaxRotations is how many refresh tokens the grant's rotations may have
+	// replaced before this one.
+	MaxRotations int64
 }
+
+// ErrTooManyEdgeTokens is a grant refused because its person holds the bound of
+// standing grants already; ErrEdgeTokenRotationsSpent a rotation refused because
+// its grant was refreshed the bound of times already.
+var (
+	ErrTooManyEdgeTokens       = errors.New("alloc: the person holds too many standing grants")
+	ErrEdgeTokenRotationsSpent = errors.New("alloc: the grant was refreshed too many times")
+)
 
 // RotateEdgeToken replaces both tokens of a standing grant, fenced on the refresh
 // token the client presented: it answers false when another rotation took that
@@ -278,6 +286,8 @@ type Rotation struct {
 func (a *Allocator) RotateEdgeToken(ctx context.Context, id, presentedHash string, r Rotation, now time.Time,
 ) (bool, error) {
 	switch {
+	case r.MaxRotations <= 0:
+		return false, errors.New("alloc: a rotation is made under a bound on its grant's rotations")
 	case !edgeSessionID.MatchString(id):
 		return false, nil
 	case !edgeSessionHash.MatchString(presentedHash) || !edgeSessionHash.MatchString(r.AccessHash) ||
@@ -291,6 +301,17 @@ func (a *Allocator) RotateEdgeToken(ctx context.Context, id, presentedHash strin
 
 	err := a.db.Tx(ctx, func(tx *sql.Tx) error {
 		q := state.WriteQueries(tx)
+
+		// EVERY ROTATION KEEPS A ROW, so a grant refreshed without end would grow
+		// the ledger without end: past the bound it is spent, and its person
+		// approves the client again.
+		retired, err := q.CountRetiredEdgeTokensOf(ctx, id)
+		if err != nil {
+			return fmt.Errorf("alloc: count token %s's rotations: %w", id, err)
+		}
+		if retired >= r.MaxRotations {
+			return fmt.Errorf("%w: token %s was refreshed %d times", ErrEdgeTokenRotationsSpent, id, retired)
+		}
 
 		n, err := q.RotateEdgeToken(ctx, ledgerdb.RotateEdgeTokenParams{
 			AccessHash: r.AccessHash, AccessExpiresAt: ts(r.AccessExpiresAt), RefreshHash: r.RefreshHash,

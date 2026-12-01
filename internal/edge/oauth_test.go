@@ -44,9 +44,18 @@ type tokenRow struct {
 
 func newMemTokens() *memTokens { return &memTokens{byID: map[string]*tokenRow{}} }
 
-func (m *memTokens) Create(_ context.Context, n NewToken) error {
+func (m *memTokens) Create(_ context.Context, n NewToken, maxStanding int64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	var standing int64
+	for _, r := range m.byID {
+		if r.SubjectID == n.SubjectID && r.standsAt(n.CreatedAt) {
+			standing++
+		}
+	}
+	if standing >= maxStanding {
+		return ErrTooManyTokens
+	}
 	m.created++
 	m.byID[n.ID] = &tokenRow{Token: Token{ID: n.ID, AccessExpiresAt: n.AccessExpiresAt, ClientID: n.ClientID,
 		ClientName: n.ClientName, RedirectOrigin: n.RedirectOrigin, GrantType: n.GrantType, Resource: n.Resource,
@@ -111,6 +120,9 @@ func (m *memTokens) Rotate(_ context.Context, id, presented string, rot Rotation
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	r := m.byID[id]
+	if r != nil && int64(len(r.retired)) >= rot.MaxRotations {
+		return false, ErrRotationsSpent
+	}
 	if r == nil || r.refresh != presented {
 		return false, nil
 	}
@@ -121,19 +133,6 @@ func (m *memTokens) Rotate(_ context.Context, id, presented string, rot Rotation
 	r.refresh, r.access, r.AccessExpiresAt = rot.RefreshHash, rot.AccessHash, rot.AccessExpiresAt
 
 	return true, nil
-}
-
-func (m *memTokens) StandingOf(_ context.Context, subjectID string, now time.Time) (int64, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	var n int64
-	for _, r := range m.byID {
-		if r.SubjectID == subjectID && r.standsAt(now) {
-			n++
-		}
-	}
-
-	return n, nil
 }
 
 func (m *memTokens) End(_ context.Context, id, _, _ string) (bool, error) {
@@ -471,8 +470,21 @@ func TestTheApprovalPagesSendTheirOrigin(t *testing.T) {
 				rec.Header().Get("Referrer-Policy"), rec.Header().Get("Cross-Origin-Opener-Policy"))
 		}
 	}
-	if rec := r.do(http.MethodGet, "/api/v1/jobs", b.send); rec.Header().Get("Referrer-Policy") != "no-referrer" {
-		t.Errorf("the API's referrer policy is %q", rec.Header().Get("Referrer-Policy"))
+
+	// EVERY OTHER ROUTE KEEPS THE EDGE'S OWN, under /oauth/ and /auth/ too.
+	for _, rec := range []*httptestRecorder{
+		r.do(http.MethodGet, "/api/v1/jobs", b.send),
+		r.form("/oauth/token", url.Values{"grant_type": {"refresh_token"}}, nil),
+		r.form("/oauth/revoke", url.Values{"token": {"x"}}, nil),
+		r.do(http.MethodPost, "/auth/sign-out", b.send),
+		r.do(http.MethodGet, "/oauth/nothing-here", nil),
+		r.do(http.MethodGet, "/auth/nothing-here", nil),
+	} {
+		if rec.Header().Get("Referrer-Policy") != "no-referrer" ||
+			rec.Header().Get("Cross-Origin-Opener-Policy") != "same-origin" {
+			t.Errorf("a route that is no approval answers %d with referrer %q, opener %q", rec.Code,
+				rec.Header().Get("Referrer-Policy"), rec.Header().Get("Cross-Origin-Opener-Policy"))
+		}
 	}
 }
 
@@ -1119,7 +1131,7 @@ func TestOnePersonsApprovalsAreBounded(t *testing.T) {
 	r.clock.advance(codeLife)
 	for i := range maxGrantsPerPerson {
 		if err := r.tokens.Create(t.Context(), NewToken{ID: fmt.Sprintf("%032x", i), SubjectID: "1001",
-			CreatedAt: r.clock.Now(), ExpiresAt: r.clock.Now().Add(time.Hour)}); err != nil {
+			CreatedAt: r.clock.Now(), ExpiresAt: r.clock.Now().Add(time.Hour)}, maxGrantsPerPerson); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1277,5 +1289,249 @@ func TestARevocationTheLedgerRefusedIsNotAnswered(t *testing.T) {
 	r.tokens.mu.Unlock()
 	if rec := r.form("/oauth/revoke", url.Values{"token": {tok.Refresh}, "client_id": {client}}, nil); rec.Code != http.StatusServiceUnavailable {
 		t.Errorf("a revocation the ledger refused: %d", rec.Code)
+	}
+}
+
+// sessionOf is the id of the session a browser holds.
+func (r *tokenRig) sessionOf(b signedIn) string {
+	r.t.Helper()
+
+	r.store.mu.Lock()
+	defer r.store.mu.Unlock()
+	row, ok := r.store.byHash[webauth.HashOf(b.session)]
+	if !ok {
+		r.t.Fatal("the browser's session is not in the store")
+	}
+
+	return row.ID
+}
+
+// AN APPROVAL IS AS OLD AS ITS SESSION'S PROOF: once one session of a person's
+// learns that GitHub ended their access, another session of theirs, not yet due
+// to be asked again, cannot approve on what GitHub said before.
+func TestAnotherSessionCannotApproveOnAProofFromBeforeTheEnd(t *testing.T) {
+	t.Parallel()
+
+	r := newTokenRig(t, nil)
+	first := r.signIn()
+	r.clock.advance(2 * time.Minute)
+	second := r.signIn()
+	client := r.register("x", "https://good.test/cb")
+	a := newAuthorization(t, client, "https://good.test/cb", "")
+
+	r.clock.advance(4 * time.Minute)
+	r.gh.set(func(f *fakeGitHub) { f.repos = []string{"globex/x"} })
+	if rec := r.do(http.MethodGet, "/api/v1/jobs", first.send); rec.Code != http.StatusForbidden {
+		t.Fatalf("the first session, asked again, answered %d", rec.Code)
+	}
+
+	page := r.do(http.MethodGet, "/oauth/authorize?"+a.values().Encode(), second.send)
+	if page.Code != http.StatusFound || !strings.Contains(page.Header().Get("Location"), "/auth/github/start") {
+		t.Errorf("the second session's consent page answered %d (%s); want a sign-in", page.Code,
+			page.Header().Get("Location"))
+	}
+	if r.tokens.created != 0 {
+		t.Errorf("%d grants were written", r.tokens.created)
+	}
+}
+
+// NOTHING OF THE PERSON'S IS SERVED WHILE THE LEDGER IS WRITTEN: with the
+// session's end held open, their grant is refused, and an approval of theirs still
+// waiting mints nothing.
+func TestTheFenceHoldsBeforeAnyWrite(t *testing.T) {
+	t.Parallel()
+
+	r := newTokenRig(t, nil)
+	b := r.signIn()
+	client := r.register("x", "https://good.test/cb")
+	a := newAuthorization(t, client, "https://good.test/cb", "")
+	_, tok := r.exchange(a, r.approve(b, a))
+	r.clock.advance(time.Second)
+	pending := r.approve(b, a)
+
+	entered, release := make(chan struct{}), make(chan struct{})
+	r.store.mu.Lock()
+	r.store.endHook = func() {
+		close(entered)
+		<-release
+	}
+	r.store.mu.Unlock()
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
+
+	r.clock.advance(6 * time.Minute)
+	r.gh.set(func(f *fakeGitHub) { f.repos = []string{"globex/x"} })
+	recheck := make(chan int, 1)
+	go func() { recheck <- r.do(http.MethodGet, "/api/v1/jobs", b.send).Code }()
+
+	select {
+	case <-entered:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the recheck never wrote the session's end")
+	}
+
+	if rec := r.do(http.MethodPost, "/mcp", bearer(tok.Access)); rec.Code != http.StatusUnauthorized {
+		t.Errorf("the person's grant while the ledger was written: %d", rec.Code)
+	}
+	if status, got := r.exchange(a, pending); status != http.StatusBadRequest || got.Access != "" {
+		t.Errorf("an approval waiting while the ledger was written: %d %+v", status, got)
+	}
+
+	close(release)
+	if code := <-recheck; code != http.StatusForbidden {
+		t.Errorf("the recheck answered %d", code)
+	}
+}
+
+// AN OPERATOR'S REVOCATION OF A SESSION ENDS THE APPROVALS IT GAVE that wait to be
+// exchanged, once the watch carries it here.
+func TestARevokedSessionsWaitingApprovalMintsNothing(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		r := newTokenRig(t, time.Now)
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		go r.srv.Watch(ctx)
+
+		b := r.signIn()
+		client := r.register("x", "https://good.test/cb")
+		a := newAuthorization(t, client, "https://good.test/cb", "")
+		code := r.approve(b, a)
+
+		if _, err := r.store.End(t.Context(), r.sessionOf(b), EndRevoked, "root"); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(2 * watchEvery)
+		synctest.Wait()
+
+		if status, got := r.exchange(a, code); status != http.StatusBadRequest || got.Access != "" ||
+			!strings.Contains(got.Description, "sign-in that approved") {
+			t.Errorf("an approval of a revoked session: %d %+v", status, got)
+		}
+	})
+}
+
+// A REPLAY THE LEDGER COULD NOT END IS REFUSED HERE: the client is told to try
+// again, never that the grant ended, and the winner's tokens are refused at once.
+func TestAReplayTheLedgerCouldNotEndIsRefusedHere(t *testing.T) {
+	t.Parallel()
+
+	r := newTokenRig(t, nil)
+	b := r.signIn()
+	client := r.register("x", "https://good.test/cb")
+	a := newAuthorization(t, client, "https://good.test/cb", "")
+	_, first := r.exchange(a, r.approve(b, a))
+	status, winner := r.token(url.Values{"grant_type": {"refresh_token"}, "refresh_token": {first.Refresh},
+		"client_id": {client}})
+	if status != http.StatusOK {
+		t.Fatalf("the first refresh: %d %+v", status, winner)
+	}
+
+	r.tokens.mu.Lock()
+	r.tokens.endErr = errors.New("ledger busy")
+	r.tokens.mu.Unlock()
+
+	status, got := r.token(url.Values{"grant_type": {"refresh_token"}, "refresh_token": {first.Refresh},
+		"client_id": {client}})
+	if status != http.StatusServiceUnavailable || got.Error != "temporarily_unavailable" {
+		t.Errorf("a replay the ledger could not end: %d %+v", status, got)
+	}
+	if rec := r.do(http.MethodPost, "/mcp", bearer(winner.Access)); rec.Code != http.StatusUnauthorized {
+		t.Errorf("the winner's access token after the replay: %d", rec.Code)
+	}
+	if status, _ := r.token(url.Values{"grant_type": {"refresh_token"}, "refresh_token": {winner.Refresh},
+		"client_id": {client}}); status != http.StatusBadRequest {
+		t.Errorf("the winner's refresh token after the replay: %d", status)
+	}
+}
+
+// A GRANT REFRESHED AS OFTEN AS ONE MAY BE ENDS, and its client approves again.
+func TestAGrantRefreshedTooOftenEnds(t *testing.T) {
+	t.Parallel()
+
+	r := newTokenRig(t, nil)
+	b := r.signIn()
+	client := r.register("x", "https://good.test/cb")
+	a := newAuthorization(t, client, "https://good.test/cb", "")
+	_, tok := r.exchange(a, r.approve(b, a))
+
+	row := r.tokens.only()
+	r.tokens.mu.Lock()
+	r.tokens.byID[row.ID].retired = map[string]bool{}
+	for i := range maxRotations {
+		r.tokens.byID[row.ID].retired[fmt.Sprint(i)] = true
+	}
+	r.tokens.mu.Unlock()
+
+	status, got := r.token(url.Values{"grant_type": {"refresh_token"}, "refresh_token": {tok.Refresh},
+		"client_id": {client}})
+	if status != http.StatusBadRequest || got.Error != "invalid_grant" || !strings.Contains(got.Description, "approve") {
+		t.Errorf("a refresh past the bound: %d %+v", status, got)
+	}
+	if rec := r.do(http.MethodPost, "/mcp", bearer(tok.Access)); rec.Code != http.StatusUnauthorized {
+		t.Errorf("the grant's access token after its rotations were spent: %d", rec.Code)
+	}
+}
+
+// ONE PERSON'S SESSIONS TOGETHER HOLD ONLY SO MANY CODES: a sign-in is a session of
+// its own, so the bound on one session is not the bound on a person.
+func TestOnePersonsCodesAreBoundedAcrossSessions(t *testing.T) {
+	t.Parallel()
+
+	r := newTokenRig(t, nil)
+	client := r.register("x", "https://good.test/cb")
+	a := newAuthorization(t, client, "https://good.test/cb", "")
+	for range maxCodesPerPerson / maxCodesPerSession {
+		b := r.signIn()
+		for range maxCodesPerSession {
+			r.approve(b, a)
+		}
+	}
+
+	b := r.signIn()
+	page := r.do(http.MethodGet, "/oauth/authorize?"+a.values().Encode(), b.send)
+	fields := consentFields(t, page.Body.String())
+	fields.Set("decision", "approve")
+	rec := r.form("/oauth/authorize", fields, func(req *http.Request) {
+		b.send(req)
+		req.Header.Set("Origin", origin)
+	})
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Errorf("a fifth session's approval past the person's codes: %d", rec.Code)
+	}
+}
+
+// A REDIRECT'S HOST IS A NAME OR AN IPV4 ADDRESS, and a request that named its
+// redirect has it named again at the exchange.
+func TestARedirectIsNamedPlainlyAndAgainAtTheExchange(t *testing.T) {
+	t.Parallel()
+
+	r := newTokenRig(t, nil)
+	for _, bad := range []string{"https://a;b.test/cb", "https://*.evil.test/cb", "https://a,b.test/cb",
+		"https://a'b.test/cb"} {
+		body := `{"client_name":"x","redirect_uris":["` + bad + `"]}`
+		rec := r.do(http.MethodPost, "/oauth/register", func(req *http.Request) {
+			req.Body = readCloser(body)
+			req.Header.Set("Content-Type", "application/json")
+		})
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("a redirect to %s registered: %d", bad, rec.Code)
+		}
+	}
+
+	b := r.signIn()
+	client := r.register("x", "https://good.test/cb")
+	a := newAuthorization(t, client, "https://good.test/cb", "")
+	code := r.approve(b, a)
+	status, got := r.token(url.Values{"grant_type": {"authorization_code"}, "code": {code}, "client_id": {client},
+		"code_verifier": {a.verifier.Reveal()}})
+	if status != http.StatusBadRequest || got.Error != "invalid_grant" {
+		t.Errorf("an exchange that dropped the redirect its request named: %d %+v", status, got)
 	}
 }

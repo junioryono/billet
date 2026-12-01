@@ -27,7 +27,7 @@ func TestAGrantRotatesOnceForEachRefreshToken(t *testing.T) {
 	now := time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC)
 	a := quarantineFleet(t, &now)
 
-	if err := a.CreateEdgeToken(t.Context(), tokenFor(sessionA, now)); err != nil {
+	if err := a.CreateEdgeToken(t.Context(), tokenFor(sessionA, now), 100); err != nil {
 		t.Fatalf("CreateEdgeToken: %v", err)
 	}
 
@@ -41,13 +41,13 @@ func TestAGrantRotatesOnceForEachRefreshToken(t *testing.T) {
 		t.Fatalf("the refresh token reads current=%v, %v", current, err)
 	}
 
-	next := Rotation{AccessHash: hashOf("access-2"), AccessExpiresAt: now.Add(2 * time.Hour), RefreshHash: hashOf("refresh-2")}
+	next := Rotation{AccessHash: hashOf("access-2"), AccessExpiresAt: now.Add(2 * time.Hour), RefreshHash: hashOf("refresh-2"), MaxRotations: 10}
 	rotated, err := a.RotateEdgeToken(t.Context(), sessionA, hashOf("refresh-"+sessionA), next, now)
 	if err != nil || !rotated {
 		t.Fatalf("the first rotation: %v, %v", rotated, err)
 	}
 
-	again := Rotation{AccessHash: hashOf("access-3"), AccessExpiresAt: now.Add(2 * time.Hour), RefreshHash: hashOf("refresh-3")}
+	again := Rotation{AccessHash: hashOf("access-3"), AccessExpiresAt: now.Add(2 * time.Hour), RefreshHash: hashOf("refresh-3"), MaxRotations: 10}
 	if rotated, err := a.RotateEdgeToken(t.Context(), sessionA, hashOf("refresh-"+sessionA), again, now); err != nil || rotated {
 		t.Errorf("a second rotation with the spent refresh token: %v, %v", rotated, err)
 	}
@@ -63,6 +63,115 @@ func TestAGrantRotatesOnceForEachRefreshToken(t *testing.T) {
 	}
 }
 
+// EVERY REPLACED REFRESH TOKEN IS KEPT WHILE ITS GRANT STANDS, HOWEVER MANY
+// ROTATIONS AGO: forgetting another grant leaves them, and forgetting this one
+// takes them with it.
+func TestEveryReplacedRefreshTokenIsKeptWhileItsGrantStands(t *testing.T) {
+	now := time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC)
+	a := quarantineFleet(t, &now)
+
+	if err := a.CreateEdgeToken(t.Context(), tokenFor(sessionA, now), 100); err != nil {
+		t.Fatal(err)
+	}
+	short := tokenFor(sessionB, now)
+	short.ExpiresAt = now.Add(2 * time.Hour)
+	if err := a.CreateEdgeToken(t.Context(), short, 100); err != nil {
+		t.Fatal(err)
+	}
+
+	presented := hashOf("refresh-" + sessionA)
+	for i, next := range []string{"refresh-2", "refresh-3"} {
+		rot := Rotation{AccessHash: hashOf("access-" + next), AccessExpiresAt: now.Add(time.Hour),
+			RefreshHash: hashOf(next), MaxRotations: 10}
+		if rotated, err := a.RotateEdgeToken(t.Context(), sessionA, presented, rot, now); err != nil || !rotated {
+			t.Fatalf("rotation %d: %v, %v", i+1, rotated, err)
+		}
+		presented = hashOf(next)
+	}
+
+	oldest := hashOf("refresh-" + sessionA)
+	if got, current, err := a.EdgeTokenByRefresh(t.Context(), oldest); err != nil || current || got.ID != sessionA {
+		t.Fatalf("the refresh token two rotations back: %+v current=%v, %v", got, current, err)
+	}
+
+	// The other grant expired; forgetting it keeps this one's history.
+	if n, err := a.ForgetEdgeTokensBefore(t.Context(), now.Add(3*time.Hour)); err != nil || n != 1 {
+		t.Fatalf("forgetting the expired grant forgot %d, %v", n, err)
+	}
+	if got, current, err := a.EdgeTokenByRefresh(t.Context(), oldest); err != nil || current || got.ID != sessionA {
+		t.Errorf("after another grant was forgotten, the oldest refresh token: %+v current=%v, %v", got, current, err)
+	}
+
+	if _, err := a.EndEdgeToken(t.Context(), sessionA, EdgeTokenRevoked, "root"); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := a.ForgetEdgeTokensBefore(t.Context(), now.Add(time.Hour)); err != nil || n != 1 {
+		t.Fatalf("forgetting the ended grant forgot %d, %v", n, err)
+	}
+	for _, h := range []string{oldest, hashOf("refresh-2")} {
+		if _, _, err := a.EdgeTokenByRefresh(t.Context(), h); !errors.Is(err, ErrEdgeTokenNotFound) {
+			t.Errorf("a retired refresh token of a forgotten grant: %v", err)
+		}
+	}
+	if err := a.db.View(t.Context(), func(q querier) error {
+		n, err := state.ReadQueries(q).CountRetiredEdgeTokensOf(t.Context(), sessionA)
+		if err != nil {
+			return err
+		}
+		if n != 0 {
+			t.Errorf("the forgotten grant left %d retired refresh tokens", n)
+		}
+
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// ONE PERSON'S STANDING GRANTS AND ONE GRANT'S ROTATIONS ARE BOUNDED, each in the
+// transaction that would write past the bound.
+func TestGrantsAndRotationsAreBounded(t *testing.T) {
+	now := time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC)
+	a := quarantineFleet(t, &now)
+
+	for _, id := range []string{sessionA, sessionB} {
+		if err := a.CreateEdgeToken(t.Context(), tokenFor(id, now), 2); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := a.CreateEdgeToken(t.Context(), tokenFor(sessionC, now), 2); !errors.Is(err, ErrTooManyEdgeTokens) {
+		t.Errorf("a third grant under a bound of two: %v", err)
+	}
+	if _, err := a.EdgeToken(t.Context(), sessionC); !errors.Is(err, ErrEdgeTokenNotFound) {
+		t.Errorf("the refused grant was written: %v", err)
+	}
+	other := tokenFor(sessionC, now)
+	other.SubjectID = "2002"
+	if err := a.CreateEdgeToken(t.Context(), other, 2); err != nil {
+		t.Errorf("another person's grant: %v", err)
+	}
+
+	presented := hashOf("refresh-" + sessionA)
+	for i := range 2 {
+		next := hashOf(string(rune('a' + i)))
+		rot := Rotation{AccessHash: hashOf(string(rune('A' + i))), AccessExpiresAt: now.Add(time.Hour),
+			RefreshHash: next, MaxRotations: 2}
+		if rotated, err := a.RotateEdgeToken(t.Context(), sessionA, presented, rot, now); err != nil || !rotated {
+			t.Fatalf("rotation %d of 2: %v, %v", i+1, rotated, err)
+		}
+		presented = next
+	}
+	spent := Rotation{AccessHash: hashOf("Z"), AccessExpiresAt: now.Add(time.Hour), RefreshHash: hashOf("z"),
+		MaxRotations: 2}
+	if rotated, err := a.RotateEdgeToken(t.Context(), sessionA, presented, spent, now); !errors.Is(err,
+		ErrEdgeTokenRotationsSpent) || rotated {
+		t.Errorf("a third rotation under a bound of two: %v, %v", rotated, err)
+	}
+	if _, current, err := a.EdgeTokenByRefresh(t.Context(), presented); err != nil || !current {
+		t.Errorf("the refused rotation replaced the refresh token: current=%v, %v", current, err)
+	}
+}
+
 // A GRANT ENDS ONCE, BY ITS ID OR ITS PERSON'S, AND AN ENDED OR EXPIRED GRANT
 // ROTATES NOTHING; the watch pages through ends by time and id.
 func TestAGrantEndsOnceAndThenRotatesNothing(t *testing.T) {
@@ -70,13 +179,13 @@ func TestAGrantEndsOnceAndThenRotatesNothing(t *testing.T) {
 	a := quarantineFleet(t, &now)
 
 	for _, id := range []string{sessionA, sessionB} {
-		if err := a.CreateEdgeToken(t.Context(), tokenFor(id, now)); err != nil {
+		if err := a.CreateEdgeToken(t.Context(), tokenFor(id, now), 100); err != nil {
 			t.Fatal(err)
 		}
 	}
 	other := tokenFor(sessionC, now)
 	other.SubjectID, other.Subject = "2002", "hubot"
-	if err := a.CreateEdgeToken(t.Context(), other); err != nil {
+	if err := a.CreateEdgeToken(t.Context(), other, 100); err != nil {
 		t.Fatal(err)
 	}
 
@@ -91,11 +200,11 @@ func TestAGrantEndsOnceAndThenRotatesNothing(t *testing.T) {
 		t.Errorf("the ended grant: %+v, %v", got, err)
 	}
 
-	next := Rotation{AccessHash: hashOf("x"), AccessExpiresAt: now.Add(time.Hour), RefreshHash: hashOf("y")}
+	next := Rotation{AccessHash: hashOf("x"), AccessExpiresAt: now.Add(time.Hour), RefreshHash: hashOf("y"), MaxRotations: 10}
 	if rotated, err := a.RotateEdgeToken(t.Context(), sessionA, hashOf("refresh-"+sessionA), next, now); err != nil || rotated {
 		t.Errorf("an ended grant rotated: %v, %v", rotated, err)
 	}
-	expired := Rotation{AccessHash: hashOf("p"), AccessExpiresAt: now.Add(time.Hour), RefreshHash: hashOf("q")}
+	expired := Rotation{AccessHash: hashOf("p"), AccessExpiresAt: now.Add(time.Hour), RefreshHash: hashOf("q"), MaxRotations: 10}
 	if rotated, err := a.RotateEdgeToken(t.Context(), sessionB, hashOf("refresh-"+sessionB), expired,
 		now.Add(31*24*time.Hour)); err != nil || rotated {
 		t.Errorf("an expired grant rotated: %v, %v", rotated, err)
@@ -140,7 +249,7 @@ func TestAGrantIsRefusedWhatItMayNotKeep(t *testing.T) {
 	} {
 		n := tokenFor(sessionA, now)
 		edit(&n)
-		if err := a.CreateEdgeToken(t.Context(), n); err == nil {
+		if err := a.CreateEdgeToken(t.Context(), n, 100); err == nil {
 			t.Errorf("%s was written", name)
 		}
 	}
