@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -53,7 +55,20 @@ type Workspaces interface {
 	Resume(ctx context.Context, id, by string) error
 	// Request records a suspend or a destroy.
 	Request(ctx context.Context, id string, req workspace.Request, by string) error
+	// Checkout is what a workspace's checkout holds that a removal would lose, as
+	// its guest reports it; an error is could-not-tell.
+	Checkout(ctx context.Context, ws workspace.Workspace) (Checkout, error)
 }
+
+// Checkout is the work a workspace's checkout holds that is nowhere else: changes
+// not committed and commits not on the remote, as the guest reports them.
+type Checkout struct {
+	Uncommitted []string
+	Unpushed    []string
+}
+
+// maxNamed bounds how much of a guest's report one refusal names.
+const maxNamed = 10
 
 // Refusal is an answer that is not the success asked for: its status, its code
 // and billet's words, which never quote GitHub, a guest or the request beyond what
@@ -269,8 +284,77 @@ func (o *WorkspaceOps) Resume(ctx context.Context, g *webauth.Grant, id string) 
 }
 
 // Remove records a destroy of one of the grant's person's workspaces.
-func (o *WorkspaceOps) Remove(ctx context.Context, g *webauth.Grant, id string) (WorkspaceResponse, *Refusal) {
+// Remove records a destroy of one of the person's workspaces. Unless discard, it is
+// refused while the checkout holds work that is nowhere else, or while what it
+// holds cannot be read: a removed workspace's disks are gone (the owner's decision
+// of 2026-12-01 on #517), and suspend keeps everything.
+func (o *WorkspaceOps) Remove(ctx context.Context, g *webauth.Grant, id string, discard bool,
+) (WorkspaceResponse, *Refusal) {
+	if !discard {
+		owner, refused := o.owner(g)
+		if refused != nil {
+			return WorkspaceResponse{}, refused
+		}
+
+		ws, refused := o.own(ctx, owner, id)
+		if refused != nil {
+			return WorkspaceResponse{}, refused
+		}
+
+		if refused := o.unsaved(ctx, &ws); refused != nil {
+			return WorkspaceResponse{}, refused
+		}
+	}
+
 	return o.request(ctx, g, id, workspace.RequestDestroy)
+}
+
+// unsaved refuses the removal of a workspace whose checkout holds work that is
+// nowhere else, naming it as the guest reports it, or whose checkout cannot be
+// read.
+func (o *WorkspaceOps) unsaved(ctx context.Context, ws *workspace.Workspace) *Refusal {
+	if ws.State == workspace.StateDestroyed || ws.State == workspace.StateFailed {
+		return nil
+	}
+
+	c, err := o.ws.Checkout(ctx, *ws)
+	if err != nil {
+		return &Refusal{Status: http.StatusConflict, Code: CodeConflict, Message: "whether workspace " + ws.ID +
+			"'s checkout holds work that is nowhere else could not be read, so it was not removed: remove it " +
+			"with discard to lose whatever it holds, or suspend it to keep everything"}
+	}
+	if len(c.Uncommitted) == 0 && len(c.Unpushed) == 0 {
+		return nil
+	}
+
+	words := "workspace " + ws.ID + "'s checkout holds work that is nowhere else, so it was not removed. As " +
+		"its guest reports it:"
+	if len(c.Uncommitted) > 0 {
+		words += " changes not committed: " + named(c.Uncommitted) + "."
+	}
+	if len(c.Unpushed) > 0 {
+		words += " commits not on the remote: " + named(c.Unpushed) + "."
+	}
+
+	return &Refusal{Status: http.StatusConflict, Code: CodeConflict, Message: words + " Push or commit it, " +
+		"remove the workspace with discard to lose it, or suspend it to keep everything"}
+}
+
+// named is some of a guest's names, each quoted and bounded, and how many more.
+func named(names []string) string {
+	shown := make([]string, 0, min(len(names), maxNamed))
+	for _, n := range names[:min(len(names), maxNamed)] {
+		if len(n) > 200 {
+			n = n[:200]
+		}
+		shown = append(shown, strconv.Quote(n))
+	}
+	words := strings.Join(shown, ", ")
+	if more := len(names) - len(shown); more > 0 {
+		words += fmt.Sprintf(" and %d more", more)
+	}
+
+	return words
 }
 
 // request records one explicit request for a workspace the person owns, and
@@ -404,6 +488,19 @@ func (a *API) forkWorkspace(w http.ResponseWriter, r *http.Request, g *webauth.G
 	}
 
 	ws, refused := a.workspaces.Fork(r.Context(), g, r.PathValue("id"), req)
+	if refused != nil {
+		a.writeRefusal(w, refused)
+
+		return
+	}
+
+	WriteJSON(w, http.StatusAccepted, ws)
+}
+
+// removeWorkspace records a destroy, discarding the checkout's unsaved work only
+// when ?discard=true says to.
+func (a *API) removeWorkspace(w http.ResponseWriter, r *http.Request, g *webauth.Grant) {
+	ws, refused := a.workspaces.Remove(r.Context(), g, r.PathValue("id"), r.URL.Query().Get("discard") == "true")
 	if refused != nil {
 		a.writeRefusal(w, refused)
 

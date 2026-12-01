@@ -318,13 +318,24 @@ func TestAWorkspaceIsCreatedListedAndRemovedFromTheCLIAndMCP(t *testing.T) {
 		t.Errorf("another person removed octocat's workspace: %+v", res)
 	}
 
-	// REMOVED FROM THE CLI AND FROM MCP, AND THE CAPACITY BACK ON PROOF.
-	if printed, err := wsRun(t, env, "rm", created.ID, "--wait", "--timeout", "2m"); err != nil ||
-		!strings.Contains(printed, "destroyed") {
-		t.Fatalf("ws rm: %v\n%s", err, printed)
+	// NOT REMOVED WHILE ITS CHECKOUT CANNOT BE READ: no guest is asked yet what a
+	// checkout holds (#976's side, #511's relay), so a removal without discard is
+	// could-not-tell, and refused, from the CLI and from MCP alike.
+	if printed, err := wsRun(t, env, "rm", created.ID); err == nil || !strings.Contains(err.Error(), "could not be read") {
+		t.Fatalf("ws rm without --discard: %v\n%s", err, printed)
 	}
-	if res := callTool(t, mcp, "remove_workspace", map[string]any{"id": other.ID}); res.IsError {
-		t.Fatalf("MCP remove: %+v", res)
+	if res := callTool(t, mcp, "remove_workspace", map[string]any{"id": other.ID}); !res.IsError ||
+		!strings.Contains(toolText(res), "could not be read") {
+		t.Fatalf("MCP remove without discard: %+v", res)
+	}
+
+	// REMOVED FROM THE CLI AND FROM MCP WITH DISCARD, AND THE CAPACITY BACK ON PROOF.
+	if printed, err := wsRun(t, env, "rm", created.ID, "--discard", "--wait", "--timeout", "2m"); err != nil ||
+		!strings.Contains(printed, "destroyed") {
+		t.Fatalf("ws rm --discard: %v\n%s", err, printed)
+	}
+	if res := callTool(t, mcp, "remove_workspace", map[string]any{"id": other.ID, "discard": true}); res.IsError {
+		t.Fatalf("MCP remove with discard: %+v", res)
 	}
 	awaitWorkspace(t, o.stack, other.ID, workspace.StateDestroyed)
 	waitUntil(t, "the capacity to come back", func() bool { return usedVCPU(t, o.stack) == before })

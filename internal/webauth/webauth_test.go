@@ -40,7 +40,7 @@ func TestASecretRendersAsRedactedOnEveryPath(t *testing.T) {
 
 	for name, out := range map[string]string{
 		"%v":            fmt.Sprintf("%v", s), //nolint:gocritic // the fmt verbs are what is under test
-		"%s":            fmt.Sprintf("%s", s), //nolint:gocritic,staticcheck // the fmt verbs are what is under test
+		"%s":            fmt.Sprintf("%s", s), //nolint:gocritic // the fmt verbs are what is under test
 		"%+v":           fmt.Sprintf("%+v", s),
 		"%#v":           fmt.Sprintf("%#v", s),
 		"%v pointer":    fmt.Sprintf("%v", &s), //nolint:gocritic // the fmt verbs are what is under test

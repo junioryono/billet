@@ -16,6 +16,7 @@ import (
 
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/durablefile"
+	"github.com/junioryono/billet/internal/regularfile"
 	"github.com/junioryono/billet/internal/webauth"
 )
 
@@ -78,6 +79,12 @@ type credentials struct {
 	AccessSecretFile string
 }
 
+// String, GoString, LogValue and Format render nothing of the sign-in's tokens.
+func (credentials) String() string             { return "[redacted]" }
+func (credentials) GoString() string           { return "[redacted]" }
+func (credentials) LogValue() slog.Value       { return slog.StringValue("[redacted]") }
+func (credentials) Format(f fmt.State, _ rune) { writeRedacted(f) }
+
 // credentialsDir is the directory the file lives in: $XDG_CONFIG_HOME/billet, else
 // ~/.config/billet. BILLET_WS_CONFIG_DIR names another, for a person who keeps
 // several control planes apart.
@@ -107,7 +114,9 @@ var errNotSignedIn = errors.New("not signed in: run `billet ws login --server <t
 func loadCredentials(dir string) (credentials, error) {
 	path := filepath.Join(dir, credentialsFile)
 
-	f, err := os.Open(path)
+	// A REGULAR FILE, NOT THROUGH A LINK: what is read is this sign-in's own file,
+	// and opening it waits on no FIFO and opens no device.
+	f, info, err := regularfile.Open(path, regularfile.Options{NoFollow: true})
 	if errors.Is(err, fs.ErrNotExist) {
 		return credentials{}, errNotSignedIn
 	}
@@ -115,11 +124,6 @@ func loadCredentials(dir string) (credentials, error) {
 		return credentials{}, fmt.Errorf("read %s: %w", path, err)
 	}
 	defer f.Close()
-
-	info, err := f.Stat()
-	if err != nil {
-		return credentials{}, fmt.Errorf("read %s: %w", path, err)
-	}
 	if info.Mode().Perm()&0o077 != 0 {
 		return credentials{}, fmt.Errorf("%s may be read by others than you (mode %#o); it holds your tokens, "+
 			"so it is not used: run `billet ws login` again", path, info.Mode().Perm())

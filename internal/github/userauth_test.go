@@ -22,7 +22,9 @@ type signInGitHub struct {
 	repos int
 	// claimTotal, when set, is the total GitHub states in place of repos.
 	claimTotal int
-	tokenBody  string
+	// names, when set, is the one page of names GitHub lists in place of repos.
+	names     []string
+	tokenBody string
 	// tokenStatus, when set, is the token answer's status in place of 200.
 	tokenStatus int
 	userStatus  int
@@ -83,6 +85,12 @@ func newSignInGitHub(t *testing.T) *signInGitHub {
 			names = append(names, map[string]string{"full_name": fmt.Sprintf("acme/repo-%d", i)})
 		}
 		total := g.repos
+		if g.names != nil {
+			names, total = nil, len(g.names)
+			for _, n := range g.names {
+				names = append(names, map[string]string{"full_name": n})
+			}
+		}
 		if g.claimTotal > 0 {
 			total = g.claimTotal
 		}
@@ -254,13 +262,23 @@ func TestASpentRefreshTokenMeansSignInAgain(t *testing.T) {
 func TestARefreshRefusedForTheAppIsCouldNotTell(t *testing.T) {
 	t.Parallel()
 
-	for _, word := range []string{"incorrect_client_credentials", "unsupported_grant_type", "something_new"} {
+	for _, word := range []string{"incorrect_client_credentials", "unsupported_grant_type", "invalid_grant",
+		"ghu_secret_echo_in_the_word"} {
 		g := newSignInGitHub(t)
 		g.tokenBody = `{"error":"` + word + `","error_description":"ghu_secret_echo"}`
 		_, err := g.auth().Refresh(t.Context(), UserToken{Access: "x", Refresh: "ghr_live"}, time.Now())
-		if err == nil || errors.Is(err, ErrSignInAgain) || strings.Contains(err.Error(), "ghu_secret_echo") {
-			t.Errorf("a refresh refused with %s: %v; want could-not-tell", word, err)
+		if err == nil || errors.Is(err, ErrSignInAgain) || strings.Contains(err.Error(), "ghu_secret_echo") ||
+			strings.Contains(err.Error(), word) {
+			t.Errorf("a refresh refused with %s: %v; want could-not-tell, quoting nothing", word, err)
 		}
+	}
+
+	// AN EXCHANGE REFUSED FOR THE APP is could-not-tell too, never the person
+	// declining.
+	g := newSignInGitHub(t)
+	g.tokenBody = `{"error":"incorrect_client_credentials"}`
+	if _, err := g.auth().Exchange(t.Context(), "c", "r", "v", time.Now()); err == nil || errors.Is(err, ErrSignInRefused) {
+		t.Errorf("an exchange refused for the App: %v; want could-not-tell", err)
 	}
 }
 
@@ -269,8 +287,8 @@ func TestARefreshWithoutARefreshTokenAsksNobody(t *testing.T) {
 	t.Parallel()
 
 	g := newSignInGitHub(t)
-	if _, err := g.auth().Refresh(t.Context(), UserToken{Access: "x"}, time.Now()); !errors.Is(err, ErrSignInAgain) ||
-		g.asked.Load() != 0 {
+	if _, err := g.auth().Refresh(t.Context(), UserToken{Access: "x"}, time.Now()); !errors.Is(err, ErrNoRefreshToken) ||
+		errors.Is(err, ErrSignInAgain) || g.asked.Load() != 0 {
 		t.Errorf("Refresh = %v after %d requests", err, g.asked.Load())
 	}
 }
@@ -290,5 +308,33 @@ func TestAPersonsTokensNeverRender(t *testing.T) {
 			strings.Contains(out, "the-client-secret") || !strings.Contains(out, "[redacted]") {
 			t.Errorf("%s rendered %q", name, out)
 		}
+	}
+}
+
+// A LIST OF REPOSITORIES THAT REPEATS ONE, OR NAMES ONE BADLY, IS COULD-NOT-TELL:
+// a count that reaches the total may still have missed one, and an answer GitHub
+// did not give whole is never a shorter scope.
+func TestAListThatRepeatsOrMisnamesIsCouldNotTell(t *testing.T) {
+	t.Parallel()
+
+	for name, names := range map[string][]string{
+		"a repeat":       {"acme/web", "acme/api", "ACME/web"},
+		"an owner alone": {"acme/web", "acme/"},
+		"a name alone":   {"acme/web", "/web"},
+		"a path":         {"acme/web", "acme/web/extra"},
+	} {
+		g := newSignInGitHub(t)
+		g.names = names
+		got, err := g.auth().VisibleRepositories(t.Context(), UserToken{Access: "ghu_person"})
+		if err == nil || errors.Is(err, ErrSignInAgain) {
+			t.Errorf("%s: %v, %v; want could-not-tell", name, got, err)
+		}
+	}
+
+	g := newSignInGitHub(t)
+	g.names = []string{"acme/web", "acme/api"}
+	if got, err := g.auth().VisibleRepositories(t.Context(), UserToken{Access: "ghu_person"}); err != nil ||
+		len(got) != 2 {
+		t.Errorf("a whole list: %v, %v", got, err)
 	}
 }

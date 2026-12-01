@@ -125,18 +125,17 @@ func login(ctx context.Context, env cli.Env, args []string) error {
 	creds.AccessExpiresAt = time.Now().Add(time.Duration(a.ExpiresIn) * time.Second)
 
 	unlock, err := lockCredentials(ctx, dir)
-	if err == nil {
-		defer unlock()
-	}
-
-	var replaced credentials
-
-	readErr := err
-	if err == nil {
-		replaced, readErr = loadCredentials(dir)
-		err = saveFile(dir, &creds)
-	}
 	if err != nil {
+		// NOTHING WAS WRITTEN: the grant is this command's alone, and is ended.
+		revokeAnswer(ctx, env, hc, accessCred, origin, &a)
+
+		return fmt.Errorf("keep the sign-in: %w", err)
+	}
+	defer unlock()
+
+	replaced, readErr := loadCredentials(dir)
+
+	if err := saveFile(dir, &creds); err != nil {
 		// WHAT THE FILE NOW HOLDS DECIDES, read back, never the write's error alone:
 		// a rename done and a sync failed leaves this sign-in in place.
 		kept, kerr := loadCredentials(dir)
@@ -314,8 +313,11 @@ func loopbackLogin(ctx context.Context, env cli.Env, hc *http.Client, access *ac
 			switch {
 			case len(q["iss"]) != 1 || q.Get("iss") != origin:
 				c.err = errors.New("the sign-in came back from another server, or did not say which; begin it again")
-			case q.Get("error") != "":
+			case q.Get("error") == "access_denied":
 				c.err = errors.New("the sign-in was declined")
+			case q.Get("error") != "":
+				// ANY OTHER ERROR IS THE SERVER'S, not the person's answer.
+				c.err = errors.New("the control plane could not finish the sign-in just now; begin it again")
 			case q.Get("code") == "":
 				c.err = errors.New("the sign-in came back with no code")
 			default:
@@ -432,15 +434,17 @@ func canKeep(ctx context.Context, dir string) error {
 	}
 	defer unlock()
 
-	// A FILE, A LINK (which the install replaces) OR NOTHING; a lookup that fails is
-	// could-not-tell, and refuses.
+	// A FILE OR NOTHING; a link is refused, since the sign-in it led to would be
+	// read as this one's and ended, and a lookup that fails is could-not-tell.
 	path := filepath.Join(dir, credentialsFile)
 	info, err := os.Lstat(path)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 	case err != nil:
 		return fmt.Errorf("whether a sign-in can be kept at %s could not be read: %w", path, err)
-	case !info.Mode().IsRegular() && info.Mode()&os.ModeSymlink == 0:
+	case info.Mode()&os.ModeSymlink != 0:
+		return fmt.Errorf("%s is a link; billet ws keeps its sign-in in a file of its own, so remove the link", path)
+	case !info.Mode().IsRegular():
 		return fmt.Errorf("%s is not a file, so a sign-in cannot be kept there", path)
 	}
 

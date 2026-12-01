@@ -223,8 +223,25 @@ type tokenAnswer struct {
 	Error        string `json:"error"`
 	Description  string `json:"error_description"`
 	Interval     int64  `json:"interval"`
-	// Login is the GitHub login the tokens act for, as billet's edge says.
-	Login string `json:"billet_login"`
+	// Login is the GitHub login the tokens act for, as billet's edge says; one that
+	// is not a string is none, so it never costs a refresh its tokens.
+	Login loginName `json:"billet_login"`
+}
+
+// loginName is a token answer's login: a string, or none.
+type loginName string
+
+// UnmarshalJSON takes a string and reads anything else as none.
+func (n *loginName) UnmarshalJSON(b []byte) error {
+	var s string
+	if err := json.Unmarshal(b, &s); err != nil {
+		*n = ""
+
+		return nil //nolint:nilerr // a login that is not a string is none: a refresh keeps the tokens beside it, and a login refuses none
+	}
+	*n = loginName(s)
+
+	return nil
 }
 
 // String, GoString and LogValue render nothing of the tokens an answer holds.

@@ -347,17 +347,15 @@ func (s *Server) lookTokens(ctx context.Context, since time.Time, after string, 
 	return since, after
 }
 
-// reconcileTokens reads the row of every token with a request in flight and ends
-// those that no longer stand: an end committed later than the watch's overlap, or
-// stamped by a clock further behind, is still seen. A read that fails ends nothing,
-// and the answer says whether every row was read, so a pass its budget cut short
-// is run again rather than counted done.
-func (s *Server) reconcileTokens(ctx context.Context, now time.Time) bool {
-	whole := true
-
-	for _, id := range s.inflight.ids() {
+// reconcileTokens reads the row of each token ids names, those with a request in
+// flight, and ends those that no longer stand: an end committed later than the
+// watch's overlap, or stamped by a clock further behind, is still seen. A read
+// that fails ends nothing. It answers the ids its budget left unread, which the
+// next pass reads first, or nil when it read them all.
+func (s *Server) reconcileTokens(ctx context.Context, now time.Time, ids []string) []string {
+	for i, id := range ids {
 		if ctx.Err() != nil {
-			return false
+			return ids[i:]
 		}
 
 		t, err := s.opts.Tokens.Store.ByID(ctx, id)
@@ -365,14 +363,16 @@ func (s *Server) reconcileTokens(ctx context.Context, now time.Time) bool {
 		case errors.Is(err, ErrNoToken):
 			s.inflight.end(id)
 		case err != nil:
+			if ctx.Err() != nil {
+				return ids[i:]
+			}
 			s.opts.Log.Warn("a token in use could not be read", "token", id, "error", err)
-			whole = false
 		case !t.standsAt(now), s.fenced(&t):
 			s.inflight.end(id)
 		}
 	}
 
-	return whole
+	return nil
 }
 
 // fenceTokensOf refuses, in this process and from now, every grant of a person
@@ -522,19 +522,25 @@ func (s *Server) waitingEnds() (int, int) {
 // first, within a pass's budget, forgetting each one it takes unless a later one
 // replaced it meanwhile.
 func (s *Server) retryEnds(ctx context.Context) {
+	// PEOPLE'S AND GRANTS' ENDS GO FIRST IN TURN, a pass each, so a batch of one
+	// kind whose asks run out the pass never keeps the other waiting for ever.
 	s.pendMu.Lock()
 	batch := make([]pendingEnd, 0, retryBatch)
-	for _, e := range s.pendingPeople {
-		if len(batch) == retryBatch {
-			break
+	take := func(from map[string]pendingEnd) {
+		for _, e := range from {
+			if len(batch) == retryBatch {
+				return
+			}
+			batch = append(batch, e)
 		}
-		batch = append(batch, e)
 	}
-	for _, e := range s.pendingGrants {
-		if len(batch) == retryBatch {
-			break
-		}
-		batch = append(batch, e)
+	s.grantsFirst = !s.grantsFirst
+	if s.grantsFirst {
+		take(s.pendingGrants)
+		take(s.pendingPeople)
+	} else {
+		take(s.pendingPeople)
+		take(s.pendingGrants)
 	}
 	s.pendMu.Unlock()
 

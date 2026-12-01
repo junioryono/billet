@@ -57,12 +57,13 @@ billet ws ls
 billet ws fork <workspace> --name fix-login-2
 billet ws suspend <workspace>
 billet ws resume <workspace>
-billet ws rm <workspace> --wait
+billet ws rm <workspace> --wait                               # refused while its checkout holds unsaved work
+billet ws rm <workspace> --discard --wait                     # removes it whatever its checkout holds
 billet ws attach <workspace>                                  # once the edge's relay serves it (#511)
 billet ws logout
 ```
 
-A workspace is its owner's by GitHub's id for them, so another person's is answered as one that does not exist, and so is one created before owners' ids were recorded, which only an operator reaches. A create, a fork and a resume are each checked with GitHub, through the repository's workspaces App, that the owner may still write to the repository; a suspend and a removal are not, so an owner who lost access, or a GitHub that does not answer, never keeps anybody from stopping their own workspace. An MCP client has the same seven operations as tools: `list_workspaces`, `get_workspace`, `create_workspace`, `fork_workspace`, `suspend_workspace`, `resume_workspace` and `remove_workspace`.
+A workspace is its owner's by GitHub's id for them, so another person's is answered as one that does not exist, and so is one created before owners' ids were recorded, which only an operator reaches. A create, a fork and a resume are each checked with GitHub, through the repository's workspaces App, that the owner may still write to the repository; a suspend and a removal are not, so an owner who lost access, or a GitHub that does not answer, never keeps anybody from stopping their own workspace. A removal is refused while the workspace's checkout holds changes not committed or commits not on the remote, naming them as its guest reports them (the guest's claim, bounded and quoted), and while what it holds cannot be read, since a removed workspace's disks are gone and only its conversation survives; `--discard` (MCP's `discard`) removes it anyway, and a suspend keeps everything. Nothing yet asks a workspace's guest what its checkout holds (the guest's side is [#976](https://github.com/billet-dev/billet/issues/976)'s, its relay [#511](https://github.com/billet-dev/billet/issues/511)'s), so until it does every removal without `--discard` is refused as could-not-tell. An MCP client has the same seven operations as tools: `list_workspaces`, `get_workspace`, `create_workspace`, `fork_workspace`, `suspend_workspace`, `resume_workspace` and `remove_workspace`.
 
 ## Goldens
 

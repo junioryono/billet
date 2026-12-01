@@ -187,6 +187,7 @@ type Server struct {
 	pendMu        sync.Mutex
 	pendingPeople map[string]pendingEnd
 	pendingGrants map[string]pendingEnd
+	grantsFirst   bool
 
 	// authenticatedHook, nil outside a test, runs after each authentication of a
 	// request, where a test stages a grant ending before the request is served.

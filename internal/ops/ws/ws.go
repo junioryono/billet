@@ -215,25 +215,27 @@ func fork(ctx context.Context, env cli.Env, args []string) error {
 func suspend(ctx context.Context, env cli.Env, args []string) error {
 	fs := cli.NewFlagSet("billet ws suspend", env.Stdout)
 
-	return request(ctx, env, fs, args, "suspend", workspace.StateSuspended)
+	return request(ctx, env, fs, args, "suspend", workspace.StateSuspended, nil)
 }
 
 func resume(ctx context.Context, env cli.Env, args []string) error {
 	fs := cli.NewFlagSet("billet ws resume", env.Stdout)
 
-	return request(ctx, env, fs, args, "resume", workspace.StateRunning)
+	return request(ctx, env, fs, args, "resume", workspace.StateRunning, nil)
 }
 
 func remove(ctx context.Context, env cli.Env, args []string) error {
 	fs := cli.NewFlagSet("billet ws rm", env.Stdout)
+	discard := fs.Bool("discard", false, "remove it whatever its checkout holds that is nowhere else: uncommitted "+
+		"changes, commits not on the remote, or a checkout that cannot be read")
 
-	return request(ctx, env, fs, args, "rm", workspace.StateDestroyed)
+	return request(ctx, env, fs, args, "rm", workspace.StateDestroyed, discard)
 }
 
 // request is suspend, resume or rm: one explicit request for a workspace, and with
 // --wait the state it leads to.
 func request(ctx context.Context, env cli.Env, fs *flag.FlagSet, args []string, verb string,
-	want workspace.State,
+	want workspace.State, discard *bool,
 ) error {
 	c := addCommon(fs)
 	addWait(fs, &c)
@@ -251,6 +253,9 @@ func request(ctx context.Context, env cli.Env, fs *flag.FlagSet, args []string, 
 	method, path := http.MethodPost, "/api/v1/workspaces/"+id+"/"+verb
 	if verb == "rm" {
 		method, path = http.MethodDelete, "/api/v1/workspaces/"+id
+		if discard != nil && *discard {
+			path += "?discard=true"
+		}
 	}
 
 	var ws apiwire.WorkspaceResponse

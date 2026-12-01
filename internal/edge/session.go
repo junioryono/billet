@@ -471,6 +471,12 @@ func (s *Server) reread(ctx context.Context, row *Session, l *live, now time.Tim
 	if !token.ExpiresAt.IsZero() && !now.Before(token.ExpiresAt.Add(-time.Minute)) {
 		fresh, err := gh.Refresh(ctx, token, now)
 		switch {
+		case errors.Is(err, github.ErrNoRefreshToken):
+			// THIS SESSION CANNOT GO ON, and GitHub said nothing of the person: the
+			// session alone ends, and nothing of theirs is fenced.
+			s.revoke(ctx, row, "edge: the session holds no refresh token")
+
+			return refuseSignInAgain
 		case errors.Is(err, github.ErrSignInAgain):
 			s.lose(ctx, row, "github: the person's token was refused")
 
@@ -666,6 +672,9 @@ func (s *Server) Watch(ctx context.Context) {
 	// that is not a standing session.
 	tSince, tAfter := since, ""
 	tReconciled := reconciled
+	// tLeft is a token reconciliation its budget cut short: the rows it did not
+	// read, read first on the next pass.
+	var tLeft []string
 
 	for {
 		select {
@@ -690,8 +699,14 @@ func (s *Server) Watch(ctx context.Context) {
 				tSince, tAfter = now.Add(-watchOverlap), ""
 			} else {
 				tSince, tAfter = s.lookTokens(tick, tSince, tAfter, now)
-				if now.Sub(tReconciled) >= reconcileEvery && s.reconcileTokens(tick, now) {
-					tReconciled = s.opts.Now()
+				if tLeft != nil || now.Sub(tReconciled) >= reconcileEvery {
+					ids := tLeft
+					if ids == nil {
+						ids = s.inflight.ids()
+					}
+					if tLeft = s.reconcileTokens(tick, now, ids); tLeft == nil {
+						tReconciled = s.opts.Now()
+					}
 				}
 			}
 			endTick()
@@ -792,6 +807,11 @@ func (s *Server) reconcile(ctx context.Context, now time.Time, pass *reconciliat
 
 		ids, err := s.opts.Store.Standing(ctx, now, pass.after, watchBatch)
 		if err != nil {
+			// THE PHASE'S BUDGET, NOT THE LEDGER: the pages already read stand, and
+			// the next pass goes on from the last of them.
+			if ctx.Err() != nil {
+				return reconcileGoesOn
+			}
 			s.opts.Log.Warn("which sessions stand could not be read", "error", err)
 
 			return reconcileFailed

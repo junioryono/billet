@@ -3182,6 +3182,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "true removes it whatever its checkout holds that is nowhere else; without it, a checkout with such work, or one that cannot be read, refuses",
+            "in": "query",
+            "name": "discard",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {

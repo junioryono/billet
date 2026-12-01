@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -25,6 +26,18 @@ type backend struct {
 	block   chan struct{}
 	blocked chan struct{}
 	removed []string
+	// unread, when set, is every checkout read failing.
+	unread bool
+}
+
+func (b *backend) Checkout(context.Context, workspace.Workspace) (api.Checkout, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.unread {
+		return api.Checkout{}, errors.New("the guest did not answer")
+	}
+
+	return api.Checkout{}, nil
 }
 
 func (b *backend) OfOwner(_ context.Context, id int64, _ bool, _ int) ([]workspace.Workspace, error) {
@@ -354,4 +367,23 @@ func textOf(res *sdk.CallToolResult) string {
 	}
 
 	return b.String()
+}
+
+// REMOVE PASSES DISCARD ON: refused while the checkout cannot be read, and removed
+// when told to discard.
+func TestRemovePassesDiscardOn(t *testing.T) {
+	t.Parallel()
+
+	b := newBackend()
+	b.unread = true
+	srv := edge(t, Handler(api.NewWorkspaceOps(b), "test"), grants{"me": token(t, "1001")})
+	me := session(t, srv, "me", "", nil)
+
+	if res := call(t, me, "remove_workspace", map[string]any{"id": mine}); !res.IsError || len(b.removed) != 0 {
+		t.Fatalf("a removal of an unreadable checkout: %+v, removed %v", res, b.removed)
+	}
+	if res := call(t, me, "remove_workspace", map[string]any{"id": mine, "discard": true}); res.IsError ||
+		len(b.removed) != 1 {
+		t.Errorf("a discarding removal: %+v, removed %v", res, b.removed)
+	}
 }

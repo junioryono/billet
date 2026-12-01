@@ -15,6 +15,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"log/slog"
 )
 
@@ -55,6 +56,14 @@ func (s Secret) GoString() string { return redacted }
 
 // LogValue is slog's.
 func (s Secret) LogValue() slog.Value { return slog.StringValue(redacted) }
+
+// Format renders a Secret [redacted] under every verb: fmt's diagnostic for a verb
+// that does not fit would otherwise print the string.
+func (s Secret) Format(f fmt.State, _ rune) {
+	if _, err := io.WriteString(f, redacted); err != nil {
+		return
+	}
+}
 
 // MarshalText is what encoding/json and every text encoder write.
 func (s Secret) MarshalText() ([]byte, error) { return []byte(redacted), nil }

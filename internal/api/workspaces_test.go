@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -27,6 +28,19 @@ type fakeWorkspaces struct {
 	requests []string
 	resumes  int
 	ownerIDs []int64
+	// checkout is what every checkout holds, checkoutErr a read that fails, and
+	// checkouts how many were read.
+	checkout    api.Checkout
+	checkoutErr error
+	checkouts   int
+}
+
+func (f *fakeWorkspaces) Checkout(context.Context, workspace.Workspace) (api.Checkout, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.checkouts++
+
+	return f.checkout, f.checkoutErr
 }
 
 func (f *fakeWorkspaces) OfOwner(_ context.Context, id int64, _ bool, _ int) ([]workspace.Workspace, error) {
@@ -351,5 +365,69 @@ func TestABackendsRefusalIsItsWordsAndAnythingElseIsUnavailable(t *testing.T) {
 	if code, body := send(t, none, me, http.MethodGet, "/api/v1/workspaces", "/api/v1/workspaces", ""); code != http.StatusNotImplemented ||
 		codeOf(t, body) != api.CodeNotOffered {
 		t.Errorf("an edge with no workspaces: %d %s", code, body)
+	}
+}
+
+// A REMOVAL IS REFUSED WHILE THE CHECKOUT HOLDS WORK THAT IS NOWHERE ELSE, named as
+// the guest reports it, and while what it holds cannot be read; discard removes it
+// without asking, and suspend is said to keep everything.
+func TestARemovalWaitsOnTheCheckoutUnlessDiscarded(t *testing.T) {
+	t.Parallel()
+
+	many := make([]string, 15)
+	for i := range many {
+		many[i] = fmt.Sprintf("file-%d.go", i)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		checkout api.Checkout
+		err      error
+		discard  bool
+		status   int
+		says     []string
+	}{
+		{name: "nothing unsaved", status: http.StatusAccepted},
+		{name: "uncommitted", checkout: api.Checkout{Uncommitted: []string{"main.go"}}, status: http.StatusConflict,
+			says: []string{"not committed", `"main.go"`, "As its guest reports it", "suspend"}},
+		{name: "unpushed", checkout: api.Checkout{Unpushed: []string{"abc1234 fix it"}}, status: http.StatusConflict,
+			says: []string{"not on the remote", `"abc1234 fix it"`}},
+		{name: "many", checkout: api.Checkout{Uncommitted: many}, status: http.StatusConflict,
+			says: []string{`"file-9.go"`, "and 5 more"}},
+		{name: "could not tell", err: errors.New("the guest did not answer"), status: http.StatusConflict,
+			says: []string{"could not be read", "discard"}},
+		{name: "discarded", err: errors.New("the guest did not answer"), discard: true, status: http.StatusAccepted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ws := backend()
+			ws.checkout, ws.checkoutErr = tc.checkout, tc.err
+			a := workspacesAPI(t, ws)
+			target := "/api/v1/workspaces/" + wsID(1)
+			if tc.discard {
+				target += "?discard=true"
+			}
+
+			code, raw := send(t, a, person(t, ""), http.MethodDelete, "/api/v1/workspaces/{id}", target, "")
+			body := string(raw)
+			if code != tc.status {
+				t.Fatalf("a removal answered %d: %s", code, body)
+			}
+			for _, words := range tc.says {
+				if !strings.Contains(body, words) && !strings.Contains(body, strings.ReplaceAll(words, `"`, `\"`)) {
+					t.Errorf("the refusal does not say %q: %s", words, body)
+				}
+			}
+			if strings.Contains(body, "file-10.go") {
+				t.Errorf("the refusal names more than its bound: %s", body)
+			}
+			if wantRequests := tc.status == http.StatusAccepted; (len(ws.requests) == 1) != wantRequests {
+				t.Errorf("requests recorded: %v", ws.requests)
+			}
+			if tc.discard && ws.checkouts != 0 {
+				t.Errorf("a discarding removal read the checkout %d times", ws.checkouts)
+			}
+		})
 	}
 }

@@ -24,7 +24,15 @@ import (
 type edgeWorkspaces struct {
 	a   *alloc.Allocator
 	req *workspacectl.Requests
+	// checkout reads what a workspace's checkout holds; nil is could-not-tell.
+	checkout func(ctx context.Context, ws workspace.Workspace) (api.Checkout, error)
 }
+
+// errCheckoutUnread is every checkout this control plane cannot ask a workspace's
+// guest about: nothing yet carries the question to the guest (the guest's side of
+// a workspace is #976's, and its relay #511's), so a removal without discard is
+// refused as could-not-tell.
+var errCheckoutUnread = errors.New("this control plane cannot yet ask a workspace's guest what its checkout holds")
 
 // newEdgeWorkspaces is the edge's workspaces: its own request side, built before
 // scheduling as the edge is, and given what proves an owner may write wherever a
@@ -102,6 +110,14 @@ func (e *edgeWorkspaces) Resume(ctx context.Context, id, by string) error {
 	}
 
 	return workspaceRefusal(e.req.Resume(ctx, id, by), ws.Repository)
+}
+
+func (e *edgeWorkspaces) Checkout(ctx context.Context, ws workspace.Workspace) (api.Checkout, error) {
+	if e.checkout == nil {
+		return api.Checkout{}, errCheckoutUnread
+	}
+
+	return e.checkout(ctx, ws)
 }
 
 func (e *edgeWorkspaces) Request(ctx context.Context, id string, req workspace.Request, by string) error {

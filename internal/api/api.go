@@ -95,6 +95,8 @@ func Routes() []Route {
 		{Method: http.MethodDelete, Pattern: "/api/v1/workspaces/{id}", OperationID: "removeWorkspace",
 			Summary: "Record a request to destroy one of the caller's workspaces", Response: WorkspaceResponse{},
 			PathParameter: "id", Status: http.StatusAccepted,
+			Parameters: []Parameter{{Name: "discard", Description: "true removes it whatever its checkout holds " +
+				"that is nowhere else; without it, a checkout with such work, or one that cannot be read, refuses"}},
 			Refusals: []int{http.StatusNotFound, http.StatusConflict, http.StatusNotImplemented}},
 		{Method: http.MethodPost, Pattern: "/api/v1/workspaces/{id}/fork", OperationID: "forkWorkspace",
 			Summary: "Record a fork of one of the caller's running workspaces", Response: WorkspaceResponse{},
@@ -185,7 +187,7 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	mux.HandleFunc("GET /api/v1/workspaces", on(a.listWorkspaces))
 	mux.HandleFunc("POST /api/v1/workspaces", on(a.createWorkspace))
 	mux.HandleFunc("GET /api/v1/workspaces/{id}", on(a.getWorkspace))
-	mux.HandleFunc("DELETE /api/v1/workspaces/{id}", on(a.requestWorkspace(ops.Remove)))
+	mux.HandleFunc("DELETE /api/v1/workspaces/{id}", on(a.removeWorkspace))
 	mux.HandleFunc("POST /api/v1/workspaces/{id}/fork", on(a.forkWorkspace))
 	mux.HandleFunc("POST /api/v1/workspaces/{id}/suspend", on(a.requestWorkspace(ops.Suspend)))
 	mux.HandleFunc("POST /api/v1/workspaces/{id}/resume", on(a.requestWorkspace(ops.Resume)))

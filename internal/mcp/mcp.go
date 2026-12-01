@@ -105,6 +105,10 @@ type (
 	idArgs struct {
 		ID string `json:"id" jsonschema:"the workspace's id, 32 lowercase hexadecimal digits"`
 	}
+	removeArgs struct {
+		ID      string `json:"id" jsonschema:"the workspace's id, 32 lowercase hexadecimal digits"`
+		Discard bool   `json:"discard,omitempty" jsonschema:"true removes it whatever its checkout holds that is nowhere else; without it, uncommitted changes, unpushed commits or a checkout that cannot be read refuse the removal"`
+	}
 	createArgs struct {
 		Repository string `json:"repository" jsonschema:"the repository, owner/name"`
 		Name       string `json:"name" jsonschema:"a lowercase DNS label naming the workspace"`
@@ -164,12 +168,13 @@ func tools(ops *api.WorkspaceOps) []tool {
 			func(ctx context.Context, g *webauth.Grant, in idArgs) (api.WorkspaceResponse, *api.Refusal) {
 				return ops.Resume(ctx, g, in.ID)
 			}),
-		add(sdk.Tool{Name: "remove_workspace", Description: "Remove one of your workspaces for good: its VM, its " +
-			"checkout and anything not pushed are destroyed.",
+		add(sdk.Tool{Name: "remove_workspace", Description: "Remove one of your workspaces for good: its VM and its " +
+			"checkout are destroyed. Refused while the checkout holds uncommitted changes or commits not on the " +
+			"remote, or while what it holds cannot be read, unless discard is true; suspend_workspace keeps everything.",
 			Annotations: &sdk.ToolAnnotations{Title: "Remove a workspace", DestructiveHint: boolPtr(true),
 				IdempotentHint: true, OpenWorldHint: boolPtr(false)}},
-			func(ctx context.Context, g *webauth.Grant, in idArgs) (api.WorkspaceResponse, *api.Refusal) {
-				return ops.Remove(ctx, g, in.ID)
+			func(ctx context.Context, g *webauth.Grant, in removeArgs) (api.WorkspaceResponse, *api.Refusal) {
+				return ops.Remove(ctx, g, in.ID, in.Discard)
 			}),
 	}
 }

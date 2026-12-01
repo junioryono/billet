@@ -63,8 +63,12 @@ type fakeEdge struct {
 	exchangeGate chan struct{}
 	// exchanging, when set, is signalled as a held exchange begins.
 	exchanging chan struct{}
-	// namesNobody leaves billet_login out of every token answer.
-	namesNobody bool
+	// namesNobody leaves billet_login out of every token answer; loginValue, when
+	// set, is what it says instead of "octocat". callbackError, when set, is the
+	// error the browser is sent back with in place of a code.
+	namesNobody   bool
+	loginValue    any
+	callbackError string
 }
 
 func newFakeEdge(t *testing.T) *fakeEdge {
@@ -94,6 +98,10 @@ func newFakeEdge(t *testing.T) *fakeEdge {
 		}
 		back := q.Get("redirect_uri") + "?code=the-code&state=" + url.QueryEscape(state)
 		e.mu.Lock()
+		if e.callbackError != "" {
+			back = q.Get("redirect_uri") + "?error=" + url.QueryEscape(e.callbackError) + "&state=" +
+				url.QueryEscape(state)
+		}
 		if !e.noIss {
 			back += "&iss=" + url.QueryEscape(e.srv.URL)
 		}
@@ -291,6 +299,9 @@ func (e *fakeEdge) token(w http.ResponseWriter, r *http.Request) {
 		"token_type": "Bearer", "billet_login": "octocat"}
 	if e.namesNobody {
 		delete(answer, "billet_login")
+	}
+	if e.loginValue != nil {
+		answer["billet_login"] = e.loginValue
 	}
 	writeJSON(w, http.StatusOK, answer)
 }
@@ -1459,6 +1470,8 @@ func TestNothingThatHoldsACredentialRendersIt(t *testing.T) {
 		"the stored file": stored{AccessToken: secret, RefreshToken: secret},
 		"an Access credential": accessCredential{userToken: webauth.Secret(secret), clientID: "id",
 			clientSecret: webauth.Secret(secret)},
+		"a sign-in": credentials{AccessToken: secret, RefreshToken: secret},
+		"a secret":  webauth.Secret(secret),
 	} {
 		var logged strings.Builder
 		slog.New(slog.NewTextHandler(&logged, nil)).Info("x", "v", v)
@@ -1639,9 +1652,12 @@ func TestWhatTheFileHoldsAfterAFailedSaveDecides(t *testing.T) { //nolint:parall
 		errorSays    string
 		stderrSays   string
 		unreadableAt bool
+		noneBefore   bool
 	}{
 		{name: "before the install", save: func(string, *credentials) error { return errors.New("no space") },
 			revoked: []string{"brt_first"}, errorSays: "keep the sign-in"},
+		{name: "with none before", save: func(string, *credentials) error { return errors.New("no space") },
+			revoked: []string{"brt_first"}, errorSays: "keep the sign-in", noneBefore: true},
 		{name: "after the install", save: func(dir string, c *credentials) error {
 			if err := saveCredentials(dir, c); err != nil {
 				return err
@@ -1663,9 +1679,11 @@ func TestWhatTheFileHoldsAfterAFailedSaveDecides(t *testing.T) { //nolint:parall
 			env := testEnv(t, out, nil)
 			env.Stderr = stderr
 			dir := configDir(t, env)
-			if err := saveCredentials(dir, &credentials{Server: e.srv.URL, LoginID: "old", AccessToken: "bat_old",
-				AccessExpiresAt: time.Now().Add(time.Hour), RefreshToken: "brt_old"}); err != nil {
-				t.Fatal(err)
+			if !tc.noneBefore {
+				if err := saveCredentials(dir, &credentials{Server: e.srv.URL, LoginID: "old", AccessToken: "bat_old",
+					AccessExpiresAt: time.Now().Add(time.Hour), RefreshToken: "brt_old"}); err != nil {
+					t.Fatal(err)
+				}
 			}
 
 			was := saveFile
@@ -1706,5 +1724,101 @@ func TestASignInWithoutALoginIDIsSignedInAgain(t *testing.T) {
 	}
 	if err := Run(t.Context(), env, []string{"ls"}); err == nil || !strings.Contains(err.Error(), "login") {
 		t.Errorf("ls with a sign-in that has no login id: %v", err)
+	}
+}
+
+// A LOCK THAT CANNOT BE TAKEN ONCE THE SIGN-IN IS APPROVED ends the grant, which
+// nothing was written for.
+func TestALockThatFailsAfterApprovalEndsTheGrant(t *testing.T) {
+	t.Parallel()
+
+	e := newFakeEdge(t)
+	out := &syncBuffer{}
+	env := testEnv(t, out, nil)
+	dir := configDir(t, env)
+	lock := filepath.Join(dir, credentialsFile+".lock")
+	e.onExchange = func() {
+		if err := os.Remove(lock); err != nil {
+			t.Error(err)
+		}
+		if err := os.Mkdir(lock, 0o700); err != nil {
+			t.Error(err)
+		}
+	}
+
+	if err := loginWith(t, e, env, out); err == nil || !strings.Contains(err.Error(), "keep the sign-in") {
+		t.Fatalf("a login whose lock failed after approval: %v", err)
+	}
+	if revoked := e.revokedTokens(); len(revoked) != 1 || revoked[0] != "brt_first" {
+		t.Errorf("the grant nothing was written for was not ended: %v", revoked)
+	}
+}
+
+// A LINK WHERE THE SIGN-IN GOES IS REFUSED BEFORE ANYTHING IS APPROVED: the sign-in
+// it leads to would be read as this one's and ended.
+func TestALinkWhereTheSignInGoesIsRefused(t *testing.T) {
+	t.Parallel()
+
+	e := newFakeEdge(t)
+	out := &syncBuffer{}
+	env := testEnv(t, out, nil)
+	dir := configDir(t, env)
+	if err := os.Symlink(filepath.Join(t.TempDir(), "elsewhere.json"), filepath.Join(dir, credentialsFile)); err != nil {
+		t.Fatal(err)
+	}
+
+	err := Run(t.Context(), env, []string{"login", "--server", e.srv.URL, "--no-browser"})
+	if err == nil || !strings.Contains(err.Error(), "is a link") {
+		t.Errorf("a login over a link: %v", err)
+	}
+	if strings.Contains(out.String(), "/start") {
+		t.Errorf("an address was printed for a sign-in that could not be kept: %s", out)
+	}
+}
+
+// A LOGIN NAME THAT IS NOT A STRING IS NONE: a login refuses it and ends the grant;
+// a refresh keeps the tokens it rotated.
+func TestALoginNameThatIsNotAStringIsNone(t *testing.T) {
+	t.Parallel()
+
+	e := newFakeEdge(t)
+	e.loginValue = 42
+	out := &syncBuffer{}
+	env := testEnv(t, out, nil)
+	if err := loginWith(t, e, env, out); err == nil || !strings.Contains(err.Error(), "whom") {
+		t.Errorf("a login whose name is a number: %v", err)
+	}
+	if revoked := e.revokedTokens(); len(revoked) != 1 || revoked[0] != "brt_first" {
+		t.Errorf("the grant it got was not ended: %v", revoked)
+	}
+
+	refreshed := newFakeEdge(t)
+	refreshed.loginValue = map[string]string{"not": "a string"}
+	renv := testEnv(t, io.Discard, nil)
+	dir := configDir(t, renv)
+	if err := saveCredentials(dir, &credentials{Server: refreshed.srv.URL, LoginID: "one", AccessToken: "bat_first",
+		AccessExpiresAt: time.Now().Add(-time.Minute), RefreshToken: "brt_first"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Run(t.Context(), renv, []string{"ls"}); err != nil {
+		t.Fatalf("a refresh whose answer's name is not a string: %v", err)
+	}
+	if got, err := loadCredentials(dir); err != nil || got.RefreshToken.Reveal() != "brt_1" {
+		t.Errorf("the rotated tokens were not kept: %v", err)
+	}
+}
+
+// A SIGN-IN THE SERVER COULD NOT FINISH IS NOT ONE THE PERSON DECLINED.
+func TestASignInTheServerCouldNotFinishIsNotDeclined(t *testing.T) {
+	t.Parallel()
+
+	for word, says := range map[string]string{"access_denied": "declined", "server_error": "could not finish"} {
+		e := newFakeEdge(t)
+		e.callbackError = word
+		out := &syncBuffer{}
+		env := testEnv(t, out, nil)
+		if err := loginWith(t, e, env, out); err == nil || !strings.Contains(err.Error(), says) {
+			t.Errorf("a sign-in that came back with %s: %v", word, err)
+		}
 	}
 }

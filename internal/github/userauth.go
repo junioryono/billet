@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -70,6 +71,10 @@ var (
 	// past its refresh, or the App's authorisation withdrawn. The person signs in
 	// again; it is never read as having lost access to anything in particular.
 	ErrSignInAgain = errors.New("github: GitHub no longer accepts this person's token")
+	// ErrNoRefreshToken is a token that cannot be refreshed because this process
+	// holds no refresh token for it: the session signs in again, and nothing is
+	// said of the person, since GitHub was not asked.
+	ErrNoRefreshToken = errors.New("github: this session holds no refresh token")
 	// ErrTooManyRepositories is a person who sees more repositories through the
 	// sign-in App than one read takes. A partial list would be a scope that
 	// silently left some out, so it is refused rather than truncated.
@@ -142,7 +147,7 @@ func (u *UserAuth) Exchange(ctx context.Context, code, redirect, verifier string
 // ErrSignInAgain; anything else that fails is could-not-tell.
 func (u *UserAuth) Refresh(ctx context.Context, t UserToken, now time.Time) (UserToken, error) {
 	if t.Refresh == "" {
-		return UserToken{}, ErrSignInAgain
+		return UserToken{}, ErrNoRefreshToken
 	}
 
 	form := url.Values{}
@@ -210,16 +215,17 @@ func (u *UserAuth) token(ctx context.Context, form url.Values, now time.Time, re
 	}
 
 	switch {
-	case a.Error != "" && (!errors.Is(refused, ErrSignInAgain) || personRefusals[a.Error]):
-		// THE ERROR WORD ALONE, which is GitHub's fixed vocabulary; its
-		// description is not repeated.
+	case a.Error != "" && refusals(refused)[a.Error]:
+		// THE ERROR WORD ALONE, one of the few named below; its description is not
+		// repeated.
 		return UserToken{}, fmt.Errorf("%w: %s", refused, strconv.Quote(a.Error))
 	case a.Error != "":
-		// ANY OTHER WORD IS NOT THE PERSON REFUSED: an App's credentials or settings
-		// GitHub does not take say nothing of what the person may do, and a refusal
-		// here would end their sessions and every grant they approved.
-		return UserToken{}, fmt.Errorf("%w: GitHub refused the App's token request (%s)", errNoAnswer,
-			strconv.Quote(a.Error))
+		// ANY OTHER WORD IS NOT THE PERSON REFUSED, and is not repeated, since it is
+		// GitHub's text: an App's credentials or settings GitHub does not take say
+		// nothing of what the person may do, and on a refresh a refusal would end
+		// their sessions and every grant they approved.
+		return UserToken{}, fmt.Errorf("%w: GitHub refused the token request for a reason that is not the "+
+			"person's", errNoAnswer)
 	case a.AccessToken == "" || !strings.EqualFold(a.TokenType, "bearer"):
 		return UserToken{}, fmt.Errorf("%w: the token answer carries no bearer token", errNoAnswer)
 	}
@@ -235,13 +241,27 @@ func (u *UserAuth) token(ctx context.Context, form url.Values, now time.Time, re
 	return t, nil
 }
 
-// personRefusals are the refresh errors that refuse the person rather than the
-// App, as measured on 2026-11-29 (the sign-in record): a spent refresh token, and
-// invalid_grant, which GitHub answers a token request the person's grant no longer
-// backs. Any other word refreshing is could-not-tell until it is measured, since
-// a refresh refused ends the person's sessions and every grant they approved; an
-// exchange refused ends only that sign-in, so there any word refuses.
-var personRefusals = map[string]bool{"bad_refresh_token": true, "invalid_grant": true}
+// refreshRefusals are the refresh errors that refuse the person, as measured on
+// 2026-11-29 (the sign-in record): bad_refresh_token, whose description reads
+// "incorrect or expired". What a refresh answers after the person revoked the
+// App's authorisation is not measured yet; until it is, any other word is
+// could-not-tell, since a refresh refused ends the person's sessions and every
+// grant they approved. exchangeRefusals are the exchange's: invalid_grant,
+// measured for a wrong PKCE verifier, and bad_verification_code, GitHub's word for
+// a code that is wrong or spent, which refuses that sign-in alone.
+var (
+	refreshRefusals  = map[string]bool{"bad_refresh_token": true}
+	exchangeRefusals = map[string]bool{"invalid_grant": true, "bad_verification_code": true}
+)
+
+// refusals is the words that refuse a token request answered with refused.
+func refusals(refused error) map[string]bool {
+	if errors.Is(refused, ErrSignInAgain) {
+		return refreshRefusals
+	}
+
+	return exchangeRefusals
+}
 
 // User is who a token is for. A token GitHub refuses is ErrSignInAgain.
 func (u *UserAuth) User(ctx context.Context, t UserToken) (SignInUser, error) {
@@ -293,6 +313,11 @@ func (u *UserAuth) VisibleRepositories(ctx context.Context, t UserToken) ([]stri
 			if i.ID <= 0 {
 				return nil, fmt.Errorf("%w: GitHub listed an installation with no id", errNoAnswer)
 			}
+			// LISTED TWICE, the pages overlap, and a count that reaches the total may
+			// still have missed one: could-not-tell, never a shorter list.
+			if slices.Contains(installations, i.ID) {
+				return nil, fmt.Errorf("%w: GitHub listed one installation twice", errNoAnswer)
+			}
 			installations = append(installations, i.ID)
 		}
 		if done, err := listEnded(len(got.Installations), len(installations), *got.TotalCount); done {
@@ -343,8 +368,12 @@ func (u *UserAuth) installationRepositories(ctx context.Context, t UserToken, id
 			return nil, fmt.Errorf("%w: GitHub's list of an installation's repositories is not one", errNoAnswer)
 		}
 		for _, r := range got.Repositories {
-			if _, _, ok := strings.Cut(r.FullName, "/"); !ok {
+			owner, name, ok := strings.Cut(r.FullName, "/")
+			if !ok || owner == "" || name == "" || strings.Contains(name, "/") {
 				return nil, fmt.Errorf("%w: GitHub listed a repository that is not owner/name", errNoAnswer)
+			}
+			if slices.ContainsFunc(repos, func(seen string) bool { return strings.EqualFold(seen, r.FullName) }) {
+				return nil, fmt.Errorf("%w: GitHub listed one repository twice", errNoAnswer)
 			}
 			repos = append(repos, r.FullName)
 		}

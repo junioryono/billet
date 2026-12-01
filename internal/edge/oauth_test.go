@@ -38,6 +38,8 @@ type memTokens struct {
 	// transaction asks before it writes a grant; ends records each end's reason.
 	stands func(id, subjectID string, at time.Time) bool
 	ends   []string
+	// personEnds counts the person-wide ends asked of the store.
+	personEnds int
 }
 
 type tokenRow struct {
@@ -163,6 +165,7 @@ func (m *memTokens) EndOfPerson(_ context.Context, subjectID string, madeBy time
 ) (int64, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.personEnds++
 	if m.endErr != nil {
 		return 0, m.endErr
 	}
@@ -2047,8 +2050,9 @@ func TestAProvidersFailureAtSignInIsCouldNotTell(t *testing.T) {
 }
 
 // THE QUEUE OF ENDS IS BOUNDED FOR GRANTS, NEVER FOR PEOPLE: past the bound a
-// grant's end is left to the fence, and a person's still waits; asked again, a
-// pass takes a bounded batch.
+// grant's end is left to the fence, and a person's still waits. Each pass asks the
+// store a bounded batch, people's and grants' going first in turn, so neither
+// waits on the other for ever.
 func TestTheQueueOfEndsBoundsGrantsNotPeople(t *testing.T) {
 	t.Parallel()
 
@@ -2060,13 +2064,68 @@ func TestTheQueueOfEndsBoundsGrantsNotPeople(t *testing.T) {
 	r.srv.pend(pendingEnd{subjectID: "1001", madeBy: r.clock.Now(), by: "test"})
 
 	if people, grants := r.srv.waitingEnds(); people != 1 || grants != maxPendingEnds {
-		t.Errorf("%d people's and %d grants' ends wait; want the person's and %d grants'", people, grants,
+		t.Fatalf("%d people's and %d grants' ends wait; want the person's and %d grants'", people, grants,
 			maxPendingEnds)
 	}
 
+	calls := func() (int, int) {
+		r.tokens.mu.Lock()
+		defer r.tokens.mu.Unlock()
+
+		return len(r.tokens.ends), r.tokens.personEnds
+	}
+
 	r.srv.retryEnds(t.Context())
-	if people, grants := r.srv.waitingEnds(); people != 0 || grants != maxPendingEnds-retryBatch+1 {
-		t.Errorf("after one pass %d people's and %d grants' ends wait; want none and %d", people, grants,
-			maxPendingEnds-retryBatch+1)
+	r.srv.retryEnds(t.Context())
+
+	grantCalls, personCalls := calls()
+	if grantCalls+personCalls != 2*retryBatch || personCalls != 1 {
+		t.Errorf("two passes asked the store %d grants' and %d people's ends; want %d in all, the person's once",
+			grantCalls, personCalls, 2*retryBatch)
+	}
+	if people, grants := r.srv.waitingEnds(); people != 0 || grants != maxPendingEnds-grantCalls {
+		t.Errorf("after two passes %d people's and %d grants' ends wait; want none and %d", people, grants,
+			maxPendingEnds-grantCalls)
+	}
+}
+
+// A TOKEN RECONCILIATION ITS BUDGET CUT SHORT ANSWERS WHAT IT DID NOT READ, which
+// the next pass reads first; one that read everything answers nothing left.
+func TestATokenReconciliationCutShortKeepsWhatItDidNotRead(t *testing.T) {
+	t.Parallel()
+
+	r := newTokenRig(t, nil)
+	ids := []string{"a", "b", "c"}
+
+	done, cancel := context.WithCancel(t.Context())
+	cancel()
+	if left := r.srv.reconcileTokens(done, r.clock.Now(), ids); len(left) != len(ids) {
+		t.Errorf("a pass whose budget had ended left %v; want all of %v", left, ids)
+	}
+	if left := r.srv.reconcileTokens(t.Context(), r.clock.Now(), ids); left != nil {
+		t.Errorf("a whole pass left %v", left)
+	}
+}
+
+// A SESSION THAT CANNOT BE REFRESHED HERE SIGNS IN AGAIN, and nothing of its
+// person's is ended: GitHub was not asked.
+func TestASessionWithoutARefreshTokenEndsAlone(t *testing.T) {
+	t.Parallel()
+
+	r := newTokenRig(t, nil)
+	r.gh.set(func(f *fakeGitHub) { f.expiresIn = time.Hour })
+	b := r.signIn()
+	client := r.register("x", "https://good.test/cb")
+	a := newAuthorization(t, client, "https://good.test/cb", "")
+	r.exchange(a, r.approve(b, a))
+
+	r.gh.set(func(f *fakeGitHub) { f.refreshErr = github.ErrNoRefreshToken })
+	r.clock.advance(2 * time.Hour)
+	if rec := r.do(http.MethodGet, "/api/v1/jobs", b.send); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("a session that cannot be refreshed answered %d", rec.Code)
+	}
+	if r.tokens.endedInStore() || r.srv.fenced(&Token{ID: r.tokens.only().ID, SubjectID: "1001",
+		CreatedAt: r.clock.Now().Add(-time.Hour)}) {
+		t.Error("the person's grant was ended or fenced though GitHub said nothing of them")
 	}
 }
