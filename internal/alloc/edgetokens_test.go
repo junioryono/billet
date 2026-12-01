@@ -317,7 +317,7 @@ func insertWorkspaceRow(t *testing.T, a *Allocator, id, owner string, ownerID in
 		_, err := tx.ExecContext(t.Context(), `INSERT INTO workspaces
 			 (id, owner, organisation, repository, name, golden_id, volume, state, created_at, updated_at,
 			  owner_id, organisation_id, repository_id)
-			 VALUES (?, ?, 'acme', 'acme/api', ?, 'g', 'v', ?, '2026-11-30T09:00:00Z', '2026-11-30T09:00:00Z', ?, 7, 9)`,
+			 VALUES ($1, $2, 'acme', 'acme/api', $3, 'g', 'v', $4, '2026-11-30T09:00:00Z', '2026-11-30T09:00:00Z', $5, 7, 9)`,
 			id, owner, "ws-"+id[:4], string(st), ownerID)
 
 		return err
