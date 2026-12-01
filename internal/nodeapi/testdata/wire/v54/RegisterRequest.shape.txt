@@ -11,10 +11,6 @@ RegisterRequest.guest_os[] string
 RegisterRequest.architectures tag omitempty
 RegisterRequest.architectures slice
 RegisterRequest.architectures[] string
-RegisterRequest.memory_guard tag omitempty
-RegisterRequest.memory_guard pointer
-RegisterRequest.memory_guard.min_available_bytes int64
-RegisterRequest.memory_guard.max_full_pressure float64
 RegisterRequest.site tag omitempty
 RegisterRequest.site string
 RegisterRequest.site_store tag omitempty

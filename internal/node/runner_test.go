@@ -3492,3 +3492,39 @@ func TestATiersAttachWordReachesTheProvider(t *testing.T) {
 		t.Errorf("the tier's word became %t, %q", p.launched[0].GuestAttach, p.launched[0].GuestHold)
 	}
 }
+
+// THE SSH GATEWAY REACHES THE PROVIDER only for a guest that serves a terminal and only in a
+// gateway's shape (#744): it lands in the guest's metadata and a line of its log.
+func TestATiersSSHGatewayReachesTheProviderOnlyBesideATerminal(t *testing.T) {
+	const key = "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU"
+
+	gateway := &nodeapi.SSHAttachSpec{Host: "ci.example.com", Port: 2222, HostKey: key}
+
+	for name, tc := range map[string]struct {
+		attach bool
+		ssh    *nodeapi.SSHAttachSpec
+		want   *provider.GuestSSH
+	}{
+		"beside a terminal": {true, gateway, &provider.GuestSSH{Host: "ci.example.com", Port: 2222, HostKey: key}},
+		"no terminal":       {false, gateway, nil},
+		"no gateway":        {true, nil, nil},
+		"not a gateway's shape": {true, &nodeapi.SSHAttachSpec{Host: "ci.example.com\nx", Port: 2222, HostKey: key},
+			nil},
+	} {
+		p := &fakeProvider{kind: config.ProviderDocker}
+		a, host := newAllocatorWithHost(t)
+		r := New(a, host, &fakeJIT{setID: 7}, p, nil)
+
+		tier := dockerSpec()
+		tier.Attach, tier.SSH = tc.attach, tc.ssh
+
+		if err := r.Launch(t.Context(), assignedLease(t, a), tier, Job{RequestID: 11, RunID: 101}); err != nil {
+			t.Fatalf("%s: Launch: %v", name, err)
+		}
+
+		got := p.launched[0].GuestSSH
+		if (got == nil) != (tc.want == nil) || got != nil && *got != *tc.want {
+			t.Errorf("%s: the provider was given %+v, want %+v", name, got, tc.want)
+		}
+	}
+}

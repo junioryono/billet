@@ -16,6 +16,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 ### Privilege, trust and destruction: [references/privilege-and-trust.md](references/privilege-and-trust.md)
 
 - **A terminal in a job's VM is offered only on a trusted tier, and whatever passes through it is the guest's.**
+- **The SSH gateway admits the triggering user of the attempt a job ran in, with write access now, by a key their GitHub account lists, and carries that identity only in the proved key's Permissions (#744, ADR-038).**
 - **The server is unprivileged; the node is a root custodian.**
 - **Trust belongs to a pool, not to the assignment that scaled it up.**
 - **Untrusted work needs a real boundary and a network of its own, and each backend answers differently.**
@@ -56,6 +57,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **A cache publishes only what the ref GitHub proves may write, and reads are the pool's (#226, ADR-013).**
 - **The Git proxy holds a job's GitHub credentials for exactly one request.**
 - **No cache bearer is written where a job can read it after the fact.**
+- **The Actions runtime token is read for one claim and nothing else (#948).**
 
 ### The edge: [references/edge.md](references/edge.md)
 

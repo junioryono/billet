@@ -35,7 +35,7 @@ while [ $# -gt 0 ]; do
     esac
 done
 mkdir -p "$out/terraform"
-printf 'module "billet" {\n  source = "github.com/junioryono/billet//terraform/modules/billet?ref=v0.0.0"\n}\n' >"$out/terraform/main.tf"
+printf 'module "billet" {\n  source = "github.com/billet-dev/billet//terraform/modules/billet?ref=v0.0.0"\n}\n' >"$out/terraform/main.tf"
 `)
 
 	// A terraform whose init records the root, the lock it found and the

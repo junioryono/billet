@@ -8,7 +8,7 @@ A billet fleet is machines you converge with the collection billet ships: the co
 |---|---|
 | `fleet/inventory.yml` | The hosts and their groups (`control_plane`, `linux`, `macos`, empty ones as `hosts: {}`), how to reach each (`ansible_host`, `ansible_user`), and each host's `billet_config`: the tiers, targets and node block `billet init` generates. `billet init hybrid` writes a first one. |
 | `fleet/known_hosts` | One pinned host key per host. The converge never runs `ssh-keyscan`. |
-| `.github/workflows/fleet.yml` | Two jobs that call `junioryono/billet/actions/converge-fleet`: a dry run on pull requests and the converge on the default branch. Below. |
+| `.github/workflows/fleet.yml` | Two jobs that call `billet-dev/billet/actions/converge-fleet`: a dry run on pull requests and the converge on the default branch. Below. |
 | Repository secrets | The converge's SSH key, the reach credentials for your route, and any connector tokens. |
 
 Nothing else: no playbook, no roles, no `requirements.yml`, no `ansible.cfg`, no wrapper script. The collection's own playbook, `junioryono.billet.fleet`, converges the control plane first, then the Linux nodes, then the Macs, which is the order a release must reach them in. A play of your own that CI must never run (a developer tool on a workstation, say) belongs in a separate file you run by hand, not in the fleet.
@@ -34,7 +34,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
-      - uses: junioryono/billet/actions/converge-fleet@main
+      - uses: billet-dev/billet/actions/converge-fleet@main
         with:
           mode: check
           inventory: fleet/inventory.yml
@@ -55,7 +55,7 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v6
-      - uses: junioryono/billet/actions/converge-fleet@main
+      - uses: billet-dev/billet/actions/converge-fleet@main
         with:
           mode: converge
           inventory: fleet/inventory.yml
@@ -70,7 +70,7 @@ jobs:
             BILLET_WARP_CONNECTOR_TOKEN_NODE_1=${{ secrets.BILLET_WARP_CONNECTOR_TOKEN_NODE_1 }}
 ```
 
-Replace `@main` with the release your fleet runs: these docs name `main` and each release's copy names its own tag, so the block you copy from a release's docs is already pinned. `reach` is how a hosted runner gets to your hosts. `cloudflare-warp` is Route D in [Reaching your hosts](reaching-hosts.md), and its Terraform module creates the service token and the one Gateway rule the runner needs. With `reach: none` the runner must already reach the hosts, which means a runner of your own on their network (Route A). The [action's README](https://github.com/junioryono/billet/tree/main/actions/converge-fleet) lists every input, what each step does, and how to read a failed run.
+Replace `@main` with the release your fleet runs: these docs name `main` and each release's copy names its own tag, so the block you copy from a release's docs is already pinned. `reach` is how a hosted runner gets to your hosts. `cloudflare-warp` is Route D in [Reaching your hosts](reaching-hosts.md), and its Terraform module creates the service token and the one Gateway rule the runner needs. With `reach: none` the runner must already reach the hosts, which means a runner of your own on their network (Route A). The [action's README](https://github.com/billet-dev/billet/tree/main/actions/converge-fleet) lists every input, what each step does, and how to read a failed run.
 
 **Never run either job on a runner billet manages.** A converge drains a node and restarts billet's services, which destroys the jobs on that host, the converge's own included, and GitHub does not requeue a job whose runner vanished. The action and the host role both refuse a `RUNNER_NAME` beginning `billet-`.
 

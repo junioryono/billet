@@ -57,5 +57,10 @@
     "allow": [
       "TierSpec.egress.allow[0]"
     ]
+  },
+  "ssh": {
+    "host": "TierSpec.ssh.host",
+    "port": 640335733,
+    "host_key": "TierSpec.ssh.host_key"
   }
 }

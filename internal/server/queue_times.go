@@ -183,12 +183,27 @@ func installationBudgets(targets map[string]Target) map[string][]RESTHeadroom {
 func inReserve(budgets []RESTHeadroom, now time.Time) (int64, int64, time.Time, bool) {
 	for _, h := range budgets {
 		remaining, limit, reset, ok := h.RESTHeadroom()
-		if ok && now.Before(reset) && remaining*queueTimeReserve < limit {
+		if ok && reserveHeld(remaining, limit, reset, now) {
 			return remaining, limit, reset, true
 		}
 	}
 
 	return 0, 0, time.Time{}, false
+}
+
+// InReserve says whether one client's installation budget is down to the reserve the
+// scale-set client and the runner-group checks need, by the rule every background reader
+// of GitHub's records keeps: a reader that is not scheduling asks nothing then. The SSH
+// gateway (#744) asks it before reading a run attempt.
+func InReserve(h RESTHeadroom, now time.Time) bool {
+	remaining, limit, reset, ok := h.RESTHeadroom()
+
+	return ok && reserveHeld(remaining, limit, reset, now)
+}
+
+// reserveHeld is the reserve's rule: a budget whose hour has not ended is down to it.
+func reserveHeld(remaining, limit int64, reset, now time.Time) bool {
+	return now.Before(reset) && remaining*queueTimeReserve < limit
 }
 
 // fillQueueTimesOnce is one pass at now.

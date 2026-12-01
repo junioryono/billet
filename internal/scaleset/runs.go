@@ -128,6 +128,32 @@ func (c *Client) RunJobSteps(ctx context.Context, owner, repository string, runI
 	return out, nil
 }
 
+var _ server.RunRunners = (*Client)(nil)
+
+// RunnerStates reads each job of a run by the name of its runner, with its id and
+// status, through the target's App client, in one read of the run: what proves a
+// lease's job before JobStarted binds it (#948). A name two jobs share is left out,
+// as RunnerJobs leaves it.
+func (c *Client) RunnerStates(ctx context.Context, owner, repository string, runID int64,
+) (map[string]server.RunJobState, error) {
+	records, ok := c.policy.(billetgithub.RunJobRecords)
+	if c.policy == nil || !ok {
+		return nil, billetgithub.ErrRunEvidenceUnavailable
+	}
+
+	jobs, err := records.RunnerJobs(ctx, owner, repository, runID)
+	if err != nil {
+		return nil, fmt.Errorf("scaleset: %w", err)
+	}
+
+	out := make(map[string]server.RunJobState, len(jobs))
+	for runner, job := range jobs {
+		out[runner] = server.RunJobState{JobID: job.ID, Status: job.Status}
+	}
+
+	return out, nil
+}
+
 var _ server.RunReruns = (*Client)(nil)
 
 // LatestAttempt reads the attempt a run is on through the target's App client and,

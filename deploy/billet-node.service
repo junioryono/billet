@@ -10,7 +10,7 @@
 # container runtime.
 [Unit]
 Description=billet compute host
-Documentation=https://github.com/junioryono/billet
+Documentation=https://github.com/billet-dev/billet
 After=network-online.target docker.service
 Wants=network-online.target
 

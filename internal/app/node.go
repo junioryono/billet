@@ -62,7 +62,7 @@ type NodeOptions struct {
 type Node struct {
 	cfg        *config.Config
 	deployment string
-	lock       *state.DeploymentLock
+	lock       *NodeLock
 	identity   *wirecert.Rotating
 	client     *nodeclient.Client
 	provider   provider.Provider
@@ -537,8 +537,8 @@ func latchedDrainRequest(read func() bool) func() bool {
 	}
 }
 
-// ClaimNodeDeployment reads this host's identity and takes the host-wide lock on
-// it.
+// ClaimNodeDeployment takes the node state directory's own lock, reads this host's
+// identity and takes the host-wide lock on it. Release the NodeLock to drop both.
 //
 // THE LOCK IS THE NODE'S ALONE, because the node is the role that manages
 // containers. It stops two processes carrying one deployment identity from
@@ -552,7 +552,74 @@ func latchedDrainRequest(read func() bool) func() bool {
 //
 // MUST BE CALLED BEFORE NewProvider: nothing may touch a container before the
 // right to manage containers under this identity is established.
-func ClaimNodeDeployment(cfg *config.Config, bundle *wirecert.Bundle) (string, *state.DeploymentLock, error) {
+func ClaimNodeDeployment(cfg *config.Config, bundle *wirecert.Bundle) (string, *NodeLock, error) {
+	// THE STATE DIRECTORY'S OWN LOCK FIRST (#982), before anything below adopts or mints
+	// an identity in it: the deployment lock's directory follows the environment unless
+	// node.lock_dir names one, so two processes on this directory with different HOMEs
+	// would each take one of their own and both run.
+	stateLock, err := state.LockNodeStateDir(cfg.Node.StateDir)
+	if err != nil {
+		return "", nil, err
+	}
+
+	deployment, lock, err := claimNodeDeployment(cfg, bundle)
+	if err != nil {
+		if rerr := stateLock.Release(); rerr != nil {
+			slog.Default().Warn("could not release the node state directory's lock", "error", rerr)
+		}
+
+		return "", nil, err
+	}
+
+	return deployment, &NodeLock{state: stateLock, deployment: lock}, nil
+}
+
+// NodeLock is what a node holds over its identity: its state directory's own lock and
+// the host-wide lock on the deployment.
+type NodeLock struct {
+	state      *state.NodeStateLock
+	deployment *state.DeploymentLock
+}
+
+// Release drops the deployment lock, then the state directory's.
+func (l *NodeLock) Release() error {
+	if l == nil {
+		return nil
+	}
+
+	return errors.Join(l.deployment.Release(), l.state.Release())
+}
+
+// Degraded reports why no deployment lock was taken, or "" when one was. The state
+// directory's lock is never degraded: it is held or the claim failed.
+func (l *NodeLock) Degraded() string {
+	if l == nil {
+		return "no lock was requested"
+	}
+
+	return l.deployment.Degraded()
+}
+
+// Path is where the deployment lock is, empty when it degraded.
+func (l *NodeLock) Path() string {
+	if l == nil {
+		return ""
+	}
+
+	return l.deployment.Path()
+}
+
+// StatePath is where the state directory's lock is.
+func (l *NodeLock) StatePath() string {
+	if l == nil {
+		return ""
+	}
+
+	return l.state.Path()
+}
+
+// claimNodeDeployment is ClaimNodeDeployment under the state directory's lock.
+func claimNodeDeployment(cfg *config.Config, bundle *wirecert.Bundle) (string, *state.DeploymentLock, error) {
 	// A NODE JOINS A DEPLOYMENT, IT DOES NOT FOUND ONE, and the whole question is what
 	// tells it which one. A certificate answers directly. Without one, the node can
 	// only reach a control plane inside this machine — validation guarantees that,

@@ -63,9 +63,9 @@ var PublishRefPattern = `refs/(heads/main|tags/v[0-9]+\.[0-9]+\.[0-9]+)`
 // deliberate alternation between the button's run on main and a hand-pushed tag.
 var DefaultSigningIdentity = releaseSigningIdentity(DefaultRepo)
 
-// NextSigningIdentity is DefaultSigningIdentity once the project is at
-// imagesource.NextRepo (#963).
-var NextSigningIdentity = releaseSigningIdentity(imagesource.NextRepo)
+// PreviousSigningIdentity is what billet's releases were signed as before the
+// move to DefaultRepo (#963).
+var PreviousSigningIdentity = releaseSigningIdentity(imagesource.PreviousRepo)
 
 func releaseSigningIdentity(repo string) string {
 	return `^https://github\.com/` + regexp.QuoteMeta(repo) + `/` +
@@ -442,17 +442,17 @@ func PolicyForRelease(skip bool) (Policy, error) {
 		return Policy{Required: false}, nil
 	}
 
-	// BOTH HOMES, EACH PAIRED WITH ITS OWN REPOSITORY, for the move to
-	// imagesource.NextRepo (#963): a release signed after the transfer names the new
-	// repository in its SAN and its source repository at once.
+	// BOTH HOMES, EACH PAIRED WITH ITS OWN REPOSITORY (#963): a release signed
+	// before the move names imagesource.PreviousRepo in its SAN and its source
+	// repository at once, and stays a release billet published.
 	return Policy{
 		Required:            true,
 		Identity:            DefaultSigningIdentity,
 		Issuer:              imagesource.GitHubOIDCIssuer,
 		SourceRepositoryURI: "https://github.com/" + DefaultRepo,
 		Also: []imagesource.Signer{{
-			Identity:            NextSigningIdentity,
-			SourceRepositoryURI: "https://github.com/" + imagesource.NextRepo,
+			Identity:            PreviousSigningIdentity,
+			SourceRepositoryURI: "https://github.com/" + imagesource.PreviousRepo,
 		}},
 	}, nil
 }

@@ -2,9 +2,12 @@
 // the server in a job's VM speak to each other, and the copy that joins two streams
 // between them.
 //
-// THE NODE AND THE CONTROL PLANE NEVER READ A FRAME. They carry bytes from one end to the
+// THE NODE AND THE NODE PLANE NEVER READ A FRAME. They carry bytes from one end to the
 // other, so nothing in a session can be quoted into their logs or decide anything there.
-// Both ends are the only readers, and neither quotes what the other sent in an error.
+// The ends are the only readers, and none quotes what the other sent in an error: the
+// operator's command, the guest's server, and the SSH gateway (internal/sshattach,
+// ADR-038), which runs in the controller's process, sends a data frame's bytes to its user
+// unread and decides only from an exit frame.
 //
 // One stream to a terminal, and a stream's frames need no number: workspaces' multiplexed
 // channel (#511) can carry the same frames over a stream of its own.
