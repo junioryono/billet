@@ -49,6 +49,7 @@
    operating/metrics
    operating/alerts
    operating/edge
+   operating/attaching
    operating/workspaces
    operating/measurement-validation
    operating/nodes

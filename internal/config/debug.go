@@ -13,6 +13,10 @@ type TierDebug struct {
 	// Attach lets an operator open a terminal in this tier's jobs' VMs, through the node's
 	// own outbound connection (`billet jobs attach`).
 	Attach bool `yaml:"attach,omitempty"`
+	// SSH lets the user who triggered a job reach its VM through server.ssh_gateway, with a
+	// key listed on their GitHub account (#744, ADR-038). Needs Attach, and so a trusted
+	// Linux Firecracker tier.
+	SSH bool `yaml:"ssh,omitempty"`
 	// HoldOnFailure keeps a failed job's VM for this long or until a session's shell has
 	// exited and the last session has closed, its capacity charged. A Go duration string, at most MaxHoldOnFailure; absent,
 	// a failed job's VM is destroyed as any other's. Needs Attach.
@@ -58,6 +62,11 @@ func (t Tier) validateDebug(where string) []error {
 	if t.Debug.Attach && !t.servesGuestCaches() {
 		errs = append(errs, fmt.Errorf("%s: debug.attach needs a Linux Firecracker tier and no other backend, whose "+
 			"guest serves the terminal over vsock", where))
+	}
+
+	if t.Debug.SSH && !t.Debug.Attach {
+		errs = append(errs, fmt.Errorf("%s: debug.ssh needs debug.attach: a triggering user's terminal is the "+
+			"same terminal an operator opens, served by the same guest", where))
 	}
 
 	if raw := strings.TrimSpace(t.Debug.HoldOnFailure); raw != "" {
