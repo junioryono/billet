@@ -70,3 +70,5 @@ Not guaranteed, and said so:
 **Minting a key when its file is missing.** Everything sealed under the missing one would be orphaned, and the control plane would look healthy while it did.
 
 **One implementation for each feature.** Two sealings drift: a binding one adds, the other forgets.
+
+**Zeroing a shredded row in the database's own storage.** SQLite can overwrite deleted content (`secure_delete`), and a truncating checkpoint after a shred would clear its write-ahead log: measured 2026-12-01 with the pinned driver, `secure_delete=FAST` and a checkpoint left the main file without the row. It reaches one engine's files on one host and nothing else: not PostgreSQL's dead rows, write-ahead log or replicas, not a copy of the file taken before, and not the free space of a filesystem or a disk snapshot under it. A shred's promise is the one billet can keep on every backend, that no lookup and no later archive finds the key; what the database's storage keeps is said, not half-cleared.

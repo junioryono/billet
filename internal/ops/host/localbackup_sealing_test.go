@@ -458,6 +458,11 @@ func TestAKeyArchivePathIsResolvedAsItIsSpelt(t *testing.T) {
 		}
 	})
 
+	// A process the kernel lets search anything (CAP_DAC_READ_SEARCH) is not refused.
+	if _, err := os.Stat("into-locked/../archive"); err == nil {
+		return
+	}
+
 	if got, err := physicalPath("into-locked/../archive"); !errors.Is(err, fs.ErrPermission) {
 		t.Errorf("a path the kernel refuses = %q, %v; want it refused", got, err)
 	}
@@ -591,13 +596,67 @@ func TestThePackagedBackupUnitArchivesTheKeysApart(t *testing.T) {
 		t.Fatalf("read the unit: %v", err)
 	}
 
-	for _, want := range []string{
-		"--sealing-keys-to " + localSealingKeyBackupDir + "'",
-		"StateDirectory=billet/backups billet/" + filepath.Base(localSealingKeyBackupDir) + "\n",
-	} {
-		if !strings.Contains(string(unit), want) {
-			t.Errorf("the packaged backup unit does not say %q", want)
+	if want := "StateDirectory=billet/backups billet/" + filepath.Base(localSealingKeyBackupDir) + "\n"; !strings.Contains(
+		string(unit), want) {
+		t.Errorf("the packaged backup unit does not say %q", want)
+	}
+
+	// THE UNIT'S OWN COMMAND LINE IS RUN, its packaged paths moved under a test
+	// directory and nothing else changed: a flag renamed on one side and not the other
+	// fails here, not on a host's first night.
+	const command = "/usr/bin/billet local backup "
+
+	var args []string
+
+	for _, line := range strings.Split(string(unit), "\n") {
+		if i := strings.Index(line, command); strings.HasPrefix(line, "ExecStart=") && i >= 0 {
+			args = strings.Fields(strings.TrimSuffix(strings.TrimSpace(line[i+len(command):]), "'"))
 		}
+	}
+
+	// A shell substitution is one argument, however many words are inside it.
+	for i := 0; i < len(args); i++ {
+		for strings.Count(args[i], "$(") > strings.Count(args[i], ")") && i+1 < len(args) {
+			args[i] += " " + args[i+1]
+			args = append(args[:i+1], args[i+2:]...)
+		}
+	}
+
+	if len(args) == 0 {
+		t.Fatalf("the packaged backup unit runs no %q", command)
+	}
+
+	f := newBackupFixture(t, true)
+	sealedSecret(t, f, "v")
+
+	moved := t.TempDir()
+	backups, keys := filepath.Join(moved, "backups"), filepath.Join(moved, "sealing-key-backups")
+
+	oldBackups, oldKeys := localBackupDir, localSealingKeyBackupDir
+	t.Cleanup(func() { localBackupDir, localSealingKeyBackupDir = oldBackups, oldKeys })
+
+	for i, a := range args {
+		switch {
+		case a == "/etc/billet/billet.yaml":
+			args[i] = f.configPath
+		case strings.HasPrefix(a, oldBackups+"/"):
+			args[i] = filepath.Join(backups, "night")
+		case a == oldKeys:
+			args[i] = keys
+		case strings.HasPrefix(a, "/"):
+			t.Fatalf("the packaged backup unit names %s, which this test does not move", a)
+		}
+	}
+
+	localBackupDir, localSealingKeyBackupDir = backups, keys
+
+	if err := cmdLocalBackup(t.Context(), processEnv(), args); err != nil {
+		t.Fatalf("the packaged backup unit's command %v: %v", args, err)
+	}
+
+	if entries, err := os.ReadDir(keys); err != nil || len(entries) != 1 {
+		t.Errorf("the packaged backup unit's command wrote %d key archives under %s (%v); want one", len(entries),
+			keys, err)
 	}
 }
 
