@@ -172,7 +172,14 @@ type LoopOptions struct {
 	// Workspaces is what this node's provider can do with workspaces, nil for
 	// nothing, reported on every registration.
 	Workspaces *nodeapi.WorkspaceCapability
-	Log        *slog.Logger
+	// MemoryGuard is what this node's memory guard holds its purchases to (#754), and
+	// ReadMemory what reads its host's memory and the launches it has in progress,
+	// false when it cannot tell; both nil for a node that is not guarded.
+	MemoryGuard *nodeapi.MemoryGuard
+	ReadMemory  func() (nodeapi.MemoryReportRequest, bool)
+	// MemoryEvery is how often a guarded node reports its memory.
+	MemoryEvery time.Duration
+	Log         *slog.Logger
 	// SweepEvery bounds how often the node looks for compute nothing is asking
 	// about. Zero disables it.
 	SweepEvery time.Duration
@@ -289,6 +296,8 @@ func (o LoopOptions) registration() Registration {
 		// on-demand host to the uniqueness check and free the fleet for a second
 		// node while still drawing on it itself.
 		CodeBuildFleet: o.CodeBuildFleet,
+		// AND THE GUARD, which the plane overwrites with whatever the host last said.
+		MemoryGuard: o.MemoryGuard,
 		// AND THE PATH, on every re-registration for the same reason: the control
 		// plane overwrites it with whatever the host last said, so a reconnect that
 		// omitted it would take the path out of the sweep.
@@ -418,6 +427,19 @@ func Run(ctx context.Context, c *Client, compute Compute, opts LoopOptions) erro
 				watcher.WatchInterruptions(janitorCtx)
 			}()
 		})
+	}
+
+	// A GUARDED NODE REPORTS ITS MEMORY FOR AS LONG AS IT RUNS, joined with the
+	// janitor: a reading before the first registration is refused as unregistered and
+	// the next one is sent, and the plane sells the host nothing without one.
+	if opts.MemoryGuard != nil && opts.ReadMemory != nil {
+		janitor.Add(1)
+
+		go func() {
+			defer janitor.Done()
+
+			reportMemory(janitorCtx, c, log, opts)
+		}()
 	}
 
 	// recovered says a Recover succeeded in this process, which is the moment it
@@ -2229,6 +2251,47 @@ func ServerCacheAuthority(a *nodeapi.CacheAuthority) dispatch.CacheAuthority {
 		LeaseID: a.LeaseID, JobID: a.JobID, RunID: a.RunID, Owner: a.Owner,
 		Repository: a.Repository, Event: a.Event, Ref: a.Ref, BaseRef: a.BaseRef,
 		DefaultRef: a.DefaultRef, Proven: a.Proven, WriteOwnRef: a.WriteOwnRef,
-		PublishDefault: a.PublishDefault,
+		PublishDefault: a.PublishDefault, Provisional: a.Provisional,
+	}
+}
+
+// memoryReporter is where a reading is sent; the Client is one.
+type memoryReporter interface {
+	ReportMemory(ctx context.Context, reading nodeapi.MemoryReportRequest) error
+}
+
+// reportMemory reads and reports the host's memory every opts.MemoryEvery until ctx
+// ends. A reading that cannot be taken is not sent, so the plane's last one goes
+// stale and the host is sold nothing: could-not-tell, said once in the log.
+func reportMemory(ctx context.Context, c memoryReporter, log *slog.Logger, opts LoopOptions) {
+	every := opts.MemoryEvery
+	if every <= 0 {
+		every = 5 * time.Second
+	}
+
+	tick := time.NewTicker(every)
+	defer tick.Stop()
+
+	unreadable := false
+	for {
+		reading, ok := opts.ReadMemory()
+		switch {
+		case !ok && !unreadable:
+			unreadable = true
+			log.Warn("could not read this host's memory; the control plane sells it nothing until a reading is sent")
+		case ok:
+			unreadable = false
+			reportCtx, cancel := context.WithTimeout(ctx, every)
+			if err := c.ReportMemory(reportCtx, reading); err != nil && !errors.Is(err, errUnregistered) {
+				log.Debug("could not report this host's memory; the next reading is sent", "error", err)
+			}
+			cancel()
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
 	}
 }

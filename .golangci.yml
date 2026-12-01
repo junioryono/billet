@@ -534,6 +534,15 @@ linters:
         # A NODE'S THIN POOL FOR ROOT DISKS IS A LEAF (ADR-033). The Firecracker
         # provider and the node both drive it, and it reaches neither: the standard
         # library and the one durable install its volume registry is written through.
+        # The kernel's pressure-stall files, read by the Ceph purge's pacing and the
+        # node's memory guard: one parser, the standard library only.
+        psi:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/psi/**"
+          allow:
+            - $gostd
+
         thinpool:
           list-mode: strict
           files:

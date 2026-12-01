@@ -251,6 +251,7 @@ type ReadOps interface {
 	ReadRolloutNodeProgress(ctx context.Context, arg ledgerdb.ReadRolloutNodeProgressParams) (ledgerdb.ReadRolloutNodeProgressRow, error)
 	TotalUsage(ctx context.Context) (ledgerdb.TotalUsageRow, error)
 	UsageByNode(ctx context.Context) ([]ledgerdb.UsageByNodeRow, error)
+	ListGuardedCharges(ctx context.Context) ([]ledgerdb.ListGuardedChargesRow, error)
 	UsageByNodeAndTier(ctx context.Context) ([]ledgerdb.UsageByNodeAndTierRow, error)
 	UsageByTier(ctx context.Context) ([]ledgerdb.UsageByTierRow, error)
 	UsageOnNode(ctx context.Context, node string) (ledgerdb.UsageOnNodeRow, error)
@@ -285,7 +286,7 @@ type ReadOps interface {
 	ReadWorkspaceCompute(ctx context.Context, id string) (ledgerdb.WorkspaceCompute, error)
 	ReadWorkspaceGeneration(ctx context.Context, id string) (ledgerdb.WorkspaceGeneration, error)
 	ReadWorkspaceView(ctx context.Context, id string) (ledgerdb.WorkspaceView, error)
-	// Sealing (migration 89).
+	// Sealing (migration 90).
 	CountDataKeysUnder(ctx context.Context, keyID string) (int64, error)
 	CurrentSealingKey(ctx context.Context) (ledgerdb.CurrentSealingKeyRow, error)
 	ListSealingDataKeys(ctx context.Context) ([]ledgerdb.ListSealingDataKeysRow, error)
@@ -516,7 +517,7 @@ type WriteOps interface {
 	UpsertGoldenCopy(ctx context.Context, arg ledgerdb.UpsertGoldenCopyParams) error
 	UpsertNodeFingerprint(ctx context.Context, arg ledgerdb.UpsertNodeFingerprintParams) error
 
-	// Sealing (migration 89).
+	// Sealing (migration 90).
 	InsertSealingDataKey(ctx context.Context, arg ledgerdb.InsertSealingDataKeyParams) error
 	InsertSealingEvent(ctx context.Context, arg ledgerdb.InsertSealingEventParams) error
 	InsertSealingKey(ctx context.Context, arg ledgerdb.InsertSealingKeyParams) error

@@ -13,14 +13,21 @@ import (
 )
 
 // newestMigration is the version rewindNewest takes back off a ledger.
-const newestMigration = 89
+const newestMigration = 90
 
-// undoSealing is what migration 89 added, taken back with its record. Dropping a
+// undoSealing is what migration 90 added, taken back with its record. Dropping a
 // table drops its indexes.
 var undoSealing = []string{
 	`DROP TABLE sealing_keys`,
 	`DROP TABLE sealing_data_keys`,
 	`DROP TABLE sealing_events`,
+	`DELETE FROM schema_migrations WHERE version = 90`,
+}
+
+// undoNodeMemoryGuard is what migration 89 added, taken back with its record.
+var undoNodeMemoryGuard = []string{
+	`ALTER TABLE nodes DROP COLUMN memory_guard_max_full_centi`,
+	`ALTER TABLE nodes DROP COLUMN memory_guard_min_available`,
 	`DELETE FROM schema_migrations WHERE version = 89`,
 }
 
@@ -107,7 +114,7 @@ var undoPoolClearance = []string{
 // next migration has exactly one version to apply.
 //
 // IT KNOWS THAT MIGRATION'S STATEMENTS, the way the version tests beside it do:
-// the columns migration 88 added, and its record. It refuses
+// the tables migration 90 added, and its record. It refuses
 // to run once a newer one exists, so the ledger it leaves is always the schema
 // just before this binary's newest and, when a move is reported, its endpoints
 // are {newest-1, newest}; rewinding 61 under a 62 would leave a ledger at 62 with

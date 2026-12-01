@@ -1134,6 +1134,8 @@ func TestADatabaseWrittenByAnEarlierBilletUpgrades(t *testing.T) {
 			`DROP TABLE sealing_keys`,
 			`DROP TABLE sealing_data_keys`,
 			`DROP TABLE sealing_events`,
+			`ALTER TABLE nodes DROP COLUMN memory_guard_max_full_centi`,
+			`ALTER TABLE nodes DROP COLUMN memory_guard_min_available`,
 			`DROP INDEX edge_sessions_expires_idx`,
 			`DROP INDEX edge_sessions_ended_idx`,
 			`DROP TABLE edge_sessions`,

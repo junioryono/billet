@@ -1,15 +1,13 @@
 package ceph
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"io"
-	"os"
-	"strconv"
-	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/junioryono/billet/internal/psi"
 )
 
 // The purge yields to the jobs on its host: before each deletion it reads how
@@ -39,45 +37,12 @@ const (
 	purgePassYieldMax  = 10 * time.Minute
 )
 
-// hostIOPressurePath is the kernel's pressure-stall file for IO.
-const hostIOPressurePath = "/proc/pressure/io"
-
 // readHostIOPressure reports the host's IO `full avg10`, and false when it cannot
 // be read: a kernel without pressure-stall information, or a host that is not
 // Linux. Could-not-tell paces nothing, because the purge must still run where
 // the signal does not exist.
 func readHostIOPressure() (float64, bool) {
-	file, err := os.Open(hostIOPressurePath)
-	if err != nil {
-		return 0, false
-	}
-	defer func() { _ = file.Close() }()
-
-	return parseIOPressure(bufio.NewScanner(file))
-}
-
-// parseIOPressure reads the avg10 of the `full` line of a pressure-stall file.
-func parseIOPressure(lines *bufio.Scanner) (float64, bool) {
-	for lines.Scan() {
-		fields := strings.Fields(lines.Text())
-		if len(fields) == 0 || fields[0] != "full" {
-			continue
-		}
-		for _, field := range fields[1:] {
-			value, found := strings.CutPrefix(field, "avg10=")
-			if !found {
-				continue
-			}
-			parsed, err := strconv.ParseFloat(value, 64)
-			if err != nil || parsed < 0 {
-				return 0, false
-			}
-
-			return parsed, true
-		}
-	}
-
-	return 0, false
+	return psi.ReadFull(psi.IOPath)
 }
 
 // yieldBudget is how long one purge pass may still spend yielding, shared by its

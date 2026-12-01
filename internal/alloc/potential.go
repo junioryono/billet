@@ -15,13 +15,18 @@ import (
 func (a *Allocator) PotentialCapacity(ctx context.Context) (map[string]int, error) {
 	out := make(map[string]int, len(a.tiers))
 	err := a.db.View(ctx, func(tx querier) error {
-		nodes, err := a.liveNodes(ctx, tx)
+		nodes, guards, err := a.liveNodesGuarded(ctx, tx)
+		if err != nil {
+			return err
+		}
+
+		bounds, err := a.guardBounds(ctx, tx, guards)
 		if err != nil {
 			return err
 		}
 
 		for _, label := range a.sortedLabels() {
-			p, err := a.potentialIn(ctx, tx, label, nodes)
+			p, err := a.potentialIn(ctx, tx, label, nodes, bounds)
 			if err != nil {
 				return err
 			}
@@ -111,7 +116,7 @@ type TierAdmission struct {
 func (a *Allocator) AdmissionView(ctx context.Context) (map[string]TierAdmission, error) {
 	out := make(map[string]TierAdmission, len(a.tiers))
 	err := a.db.View(ctx, func(tx querier) error {
-		nodes, held, err := a.admissionReads(ctx, tx)
+		nodes, held, bounds, err := a.admissionReads(ctx, tx)
 		if err != nil {
 			return err
 		}
@@ -124,7 +129,7 @@ func (a *Allocator) AdmissionView(ctx context.Context) (map[string]TierAdmission
 		for _, label := range a.sortedLabels() {
 			t := a.tiers[label]
 
-			entry, err := a.admissionIn(ctx, tx, t, nodes, held)
+			entry, err := a.admissionIn(ctx, tx, t, nodes, held, bounds)
 			if err != nil {
 				return err
 			}
@@ -152,7 +157,7 @@ func (a *Allocator) AdmissionFor(ctx context.Context, tier string) (TierAdmissio
 
 	var out TierAdmission
 	err := a.db.View(ctx, func(tx querier) error {
-		nodes, held, err := a.admissionReads(ctx, tx)
+		nodes, held, bounds, err := a.admissionReads(ctx, tx)
 		if err != nil {
 			return err
 		}
@@ -162,7 +167,7 @@ func (a *Allocator) AdmissionFor(ctx context.Context, tier string) (TierAdmissio
 			return err
 		}
 
-		out, err = a.admissionIn(ctx, tx, t, nodes, held)
+		out, err = a.admissionIn(ctx, tx, t, nodes, held, bounds)
 		out.TargetRank = ranks
 		out.BelowFloor = ranks != nil && t.Reserved > floors[t.Label]
 
@@ -179,18 +184,24 @@ func (a *Allocator) AdmissionFor(ctx context.Context, tier string) (TierAdmissio
 // host either; counting it would say a tier with a stranded lease cannot grow,
 // and starve it. The tier's own cap is a different question, asked over every
 // lease (admissionIn).
-func (a *Allocator) admissionReads(ctx context.Context, tx querier) ([]nodeRow, map[string]int, error) {
-	nodes, err := a.liveNodes(ctx, tx)
+func (a *Allocator) admissionReads(ctx context.Context, tx querier,
+) ([]nodeRow, map[string]int, map[string]config.ByteSize, error) {
+	nodes, guards, err := a.liveNodesGuarded(ctx, tx)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	held, err := a.countOpenPerTier(ctx, tx)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
-	return nodes, held, nil
+	bounds, err := a.guardBounds(ctx, tx, guards)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	return nodes, held, bounds, nil
 }
 
 // rankReads is what the order needs only when some target has a weight: the
@@ -212,9 +223,9 @@ func (a *Allocator) rankReads(ctx context.Context, tx querier) (map[string]float
 
 // admissionIn is one tier's TierAdmission inside the caller's snapshot.
 func (a *Allocator) admissionIn(ctx context.Context, tx querier, t config.Tier, nodes []nodeRow,
-	held map[string]int,
+	held map[string]int, bounds map[string]config.ByteSize,
 ) (TierAdmission, error) {
-	p, err := a.potentialIn(ctx, tx, t.Label, nodes)
+	p, err := a.potentialIn(ctx, tx, t.Label, nodes, bounds)
 	if err != nil {
 		return TierAdmission{}, err
 	}
@@ -311,7 +322,7 @@ func (a *Allocator) sortedLabels() []string {
 
 // potentialIn computes one tier's potential inside an open ledger view.
 func (a *Allocator) potentialIn(ctx context.Context, tx querier, label string,
-	nodes []nodeRow,
+	nodes []nodeRow, bounds map[string]config.ByteSize,
 ) (potential, error) {
 	free := &fleet{
 		vcpu: make(map[string]int), memory: make(map[string]config.ByteSize),
@@ -320,6 +331,15 @@ func (a *Allocator) potentialIn(ctx context.Context, tx querier, label string,
 	for _, n := range nodes {
 		free.vcpu[n.name], free.memory[n.name] = n.vcpu, n.memory
 		free.macOS[n.name] = a.macOSLimit(n.name)
+	}
+
+	// A GUARDED HOST COULD HOLD NO MORE ONCE ITS WORK ENDS THAN ITS READING ALLOWS
+	// (#754, guardBounds): a host the guard will never let buy a shape must not keep a
+	// waiter in line for it, holding back tiers that fit elsewhere.
+	for host, bound := range bounds {
+		if _, placed := free.memory[host]; placed {
+			free.memory[host] = min(free.memory[host], bound)
+		}
 	}
 
 	// FLOORS ARE CHARGED HERE THE WAY THE ALLOCATOR CHARGES THEM, through the one

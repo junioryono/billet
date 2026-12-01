@@ -55,7 +55,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **Migrations 53 to 55 carry #226's cache evidence and outcomes.**
 - **`job_history.run_attempt` (migration 71) is a job's run attempt, zero being not recorded and never a first attempt.**
 - **The ledger is not authoritative for cache generation pointers.**
-- **Migration 89 carries sealing: a registry of key ids, each owner's wrapped data key, and the audit record, never a key (#1024).**
+- **Migration 90 carries sealing: a registry of key ids, each owner's wrapped data key, and the audit record, never a key (#1024).**
 
 Measured facts for this area, dated: [references/measured-facts.md](references/measured-facts.md).
 

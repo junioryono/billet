@@ -38,7 +38,7 @@ type CurrentSealingKeyRow struct {
 	CreatedAt   string
 }
 
-// Sealing (migration 89, #1024): the registry of the keys that wrap data keys, each
+// Sealing (migration 90, #1024): the registry of the keys that wrap data keys, each
 // owner's wrapped data key within its domain, and the audit record. Nothing here is a
 // key: a data key is wrapped under a key held outside the ledger, and no statement
 // returns or writes one in the clear.
