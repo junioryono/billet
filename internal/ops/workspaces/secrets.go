@@ -184,12 +184,7 @@ func showSecret(ctx context.Context, env cli.Env, args []string) error {
 	}
 	defer closeDB()
 
-	s, err := a.WorkspaceSecret(ctx, id)
-	if err != nil {
-		return err
-	}
-
-	repos, err := a.SecretRepositories(ctx, id)
+	s, repos, err := a.WorkspaceSecretAndReach(ctx, id)
 	if err != nil {
 		return err
 	}

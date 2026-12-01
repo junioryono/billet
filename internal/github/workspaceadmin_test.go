@@ -75,6 +75,10 @@ func TestAnAdminAnswerThatContradictsItselfIsUndecided(t *testing.T) {
 		"an admin whose permissions are null": {"permission": "admin", "user": map[string]any{"id": fakeUserID,
 			"permissions": nil}},
 		"a role the record never measured": {"permission": "triage", "user": map[string]any{"id": fakeUserID}},
+		"an admin who reads nothing": {"permission": "admin", "user": map[string]any{"id": fakeUserID,
+			"permissions": map[string]any{"pull": false, "push": true, "admin": true}}},
+		"an admin whose pull flag is null": {"permission": "admin", "user": map[string]any{"id": fakeUserID,
+			"permissions": map[string]any{"pull": nil, "push": true, "admin": true}}},
 	} {
 		f := newWorkspacesFake(t)
 		f.perm = perm

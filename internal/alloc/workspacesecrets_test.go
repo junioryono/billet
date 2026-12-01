@@ -287,13 +287,23 @@ func TestADeclarationIsRefusedWhereTheRulesRefuseIt(t *testing.T) {
 			req.By = "test"
 		}
 
-		if _, err := a.DeclareSecret(t.Context(), req); !errors.Is(err, ErrSecretRefused) {
+		// NAMED AS GITHUB WRITES IT, so each is refused by the rule it is about.
+		if req.Scope.Kind == workspacesecret.ScopeRepository && req.ScopeName == "" {
+			req.ScopeName = "acme/test"
+		}
+
+		_, err := a.DeclareSecret(t.Context(), req)
+		if !errors.Is(err, ErrSecretRefused) {
 			t.Errorf("%s: %v, want ErrSecretRefused", name, err)
+		}
+
+		if err != nil && strings.Contains(err.Error(), "names its repository as owner/name") {
+			t.Errorf("%s: refused for its repository's name, not its own rule: %v", name, err)
 		}
 	}
 
-	if _, err := a.DeclareSecret(t.Context(), DeclareSecretRequest{Scope: repoScope, Target: env,
-		Name: "NOBODY"}); !errors.Is(err, ErrSecretRefused) {
+	if _, err := a.DeclareSecret(t.Context(), DeclareSecretRequest{Scope: repoScope, ScopeName: "acme/test",
+		Target: env, Name: "NOBODY"}); !errors.Is(err, ErrSecretRefused) || !strings.Contains(err.Error(), "who made it") {
 		t.Errorf("a declaration naming nobody: %v, want ErrSecretRefused", err)
 	}
 

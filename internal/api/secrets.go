@@ -1,6 +1,7 @@
 package api
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -261,6 +262,8 @@ var (
 		"an organisation's secrets are refused: nothing this deployment holds proves an organisation's admin"}
 	refuseTooMany = &Refusal{http.StatusTooManyRequests, CodeTooManyRequests,
 		"too many workspace secret requests just now; try again in a minute"}
+	refuseTooManyReads = &Refusal{http.StatusTooManyRequests, CodeTooManyRequests,
+		"too many questions of GitHub this hour, yours or everyone's; try again later in the hour"}
 )
 
 // perPerson counts what each key does in a window of span, at most limit each: the
@@ -355,8 +358,13 @@ func (o *SecretOps) admit(g *webauth.Grant) (secretPerson, *Refusal) {
 // errTooManyProofs is a read of GitHub past the person's budget, or everyone's.
 var errTooManyProofs = errors.New("api: too many reads of GitHub just now")
 
-// ask charges reads of GitHub to the person and to everyone's, or refuses them.
+// ask charges reads of GitHub to the person and to everyone's, or refuses them;
+// none is charged for nothing.
 func (o *SecretOps) ask(p secretPerson, reads int) error {
+	if reads <= 0 {
+		return nil
+	}
+
 	if !o.proofs.takeN(p.key(), reads) {
 		return errTooManyProofs
 	}
@@ -370,27 +378,49 @@ func (o *SecretOps) ask(p secretPerson, reads int) error {
 	return nil
 }
 
-func (o *SecretOps) resolve(ctx context.Context, p secretPerson, repository string) (SecretRepository, error) {
-	if err := o.ask(p, resolveReads); err != nil {
+// refund gives back reads a request reserved and never asked.
+func (o *SecretOps) refund(p secretPerson, reads int) {
+	if reads > 0 {
+		o.proofs.give(p.key(), reads)
+		o.allProofs.give("", reads)
+	}
+}
+
+// errRepositoryMoved is a repository GitHub now answers for under another id.
+var errRepositoryMoved = errors.New("api: the repository is not the one by that id")
+
+// provedAdmin resolves repository and proves the person its admin, reserving the
+// whole cost before it asks anything and giving back what an early answer left
+// unasked. A repository that resolves to another id than expect, when expect is
+// not zero, is errRepositoryMoved; GitHub's refusal of the proof is ErrNotProved,
+// answered with the repository it resolved.
+func (o *SecretOps) provedAdmin(ctx context.Context, p secretPerson, repository string, expect int64,
+) (SecretRepository, error) {
+	if err := o.ask(p, resolveReads+proofReads); err != nil {
 		return SecretRepository{}, err
 	}
 
-	return o.s.Resolve(ctx, repository)
-}
+	ref, err := o.s.Resolve(ctx, repository)
+	if err != nil {
+		o.refund(p, proofReads)
 
-func (o *SecretOps) proveAdmin(ctx context.Context, p secretPerson, r SecretRepository) error {
-	if err := o.ask(p, proofReads); err != nil {
-		return err
+		return SecretRepository{}, err
 	}
 
-	return o.s.ProveAdmin(ctx, r, p.ID)
+	if expect != 0 && ref.ID != expect {
+		o.refund(p, proofReads)
+
+		return SecretRepository{}, errRepositoryMoved
+	}
+
+	return ref, o.s.ProveAdmin(ctx, ref, p.ID)
 }
 
 // proofRefusal is a proof's error as the person is told it.
 func proofRefusal(err error, needs string) *Refusal {
 	switch {
 	case errors.Is(err, errTooManyProofs):
-		return refuseTooMany
+		return refuseTooManyReads
 	case errors.Is(err, ErrNoRepository):
 		return refuseNoRepository
 	case errors.Is(err, ErrNotProved):
@@ -472,17 +502,9 @@ func (o *SecretOps) admin(ctx context.Context, p secretPerson, s *alloc.Workspac
 		return refuseNoRepository
 	}
 
-	ref, err := o.resolve(ctx, p, s.ScopeName)
-	if err != nil {
-		return proofRefusal(err, "an admin of "+s.ScopeName)
-	}
-
-	// A RENAMED OR REPLACED REPOSITORY is not the one the secret was declared for.
-	if ref.ID != s.Scope.Repository {
-		return refuseUnproved
-	}
-
-	if err := o.proveAdmin(ctx, p, ref); err != nil {
+	// A RENAMED OR REPLACED REPOSITORY is not the one the secret was declared for,
+	// and could-not-tell.
+	if _, err := o.provedAdmin(ctx, p, s.ScopeName, s.Scope.Repository); err != nil {
 		return proofRefusal(err, "an admin of "+s.ScopeName)
 	}
 
@@ -559,23 +581,20 @@ func (o *SecretOps) list(ctx context.Context, p secretPerson, repository string)
 		return SecretList{}, refuseNoRepository
 	}
 
-	ref, err := o.resolve(ctx, p, repository)
-	if err != nil {
-		return SecretList{}, proofRefusal(err, "able to read that repository")
-	}
+	ref, err := o.provedAdmin(ctx, p, repository, 0)
 
 	out := SecretList{Secrets: []SecretDeclaration{}}
+
+	switch {
+	case err == nil:
+		out.RepositoryAdmin = true
+	case !errors.Is(err, ErrNotProved):
+		return SecretList{}, proofRefusal(err, "able to read that repository")
+	}
 
 	own, err := o.s.List(ctx, workspacesecret.Owner(ref.OwnerID, p.ID), secretsListed)
 	if err != nil {
 		return SecretList{}, refuseSecretUnreadable
-	}
-
-	switch err := o.proveAdmin(ctx, p, ref); {
-	case err == nil:
-		out.RepositoryAdmin = true
-	case !errors.Is(err, ErrNotProved):
-		return SecretList{}, proofRefusal(err, "an admin of "+ref.Name)
 	}
 
 	var theirs []alloc.WorkspaceSecret
@@ -594,7 +613,15 @@ func (o *SecretOps) list(ctx context.Context, p secretPerson, repository string)
 	}{{own, workspacesecret.Owner(ref.OwnerID, p.ID)}, {theirs, workspacesecret.Repository(ref.ID)}} {
 		for i := range set.rows {
 			if s := &set.rows[i]; s.Scope == set.scope {
-				out.Secrets = append(out.Secrets, declaration(s, nil))
+				d := declaration(s, nil)
+
+				// THE NAME THIS REQUEST RESOLVED AND PROVED, never one the row was
+				// declared under, which may since have been another's.
+				if s.Scope.Kind == workspacesecret.ScopeRepository {
+					d.Repository = ref.Name
+				}
+
+				out.Secrets = append(out.Secrets, d)
 			}
 		}
 	}
@@ -625,11 +652,21 @@ func (o *SecretOps) add(ctx context.Context, p secretPerson, names []string, org
 			fmt.Sprintf("an owner's secret reaches at most %d repositories, named in one request", maxOwnerRepositories)}
 	}
 
+	for _, name := range names {
+		if !p.sees.Sees(name) {
+			return nil, organisation, refuseNoRepository
+		}
+	}
+
 	// THE WHOLE COST RESERVED FIRST: a request the budget cannot finish asks GitHub
-	// nothing, rather than spending what it can before it is refused.
-	if err := o.ask(p, len(names)*(resolveReads+proofReads)); err != nil {
+	// nothing, rather than spending what it can before it is refused; and what it
+	// did not ask, however it ended, is given back.
+	reserved, asked := len(names)*(resolveReads+proofReads), 0
+	if err := o.ask(p, reserved); err != nil {
 		return nil, organisation, proofRefusal(err, "")
 	}
+
+	defer func() { o.refund(p, reserved-asked) }()
 
 	repos := slices.Clone(kept)
 	seen := map[int64]bool{}
@@ -639,9 +676,7 @@ func (o *SecretOps) add(ctx context.Context, p secretPerson, names []string, org
 	}
 
 	for _, name := range names {
-		if !p.sees.Sees(name) {
-			return nil, organisation, refuseNoRepository
-		}
+		asked += resolveReads
 
 		ref, err := o.s.Resolve(ctx, name)
 		if err != nil {
@@ -662,6 +697,8 @@ func (o *SecretOps) add(ctx context.Context, p secretPerson, names []string, org
 		}
 
 		seen[ref.ID] = true
+
+		asked += proofReads
 
 		if err := o.s.ProveWriter(ctx, ref, p.ID); err != nil {
 			return nil, organisation, proofRefusal(err, "able to write to "+ref.Name)
@@ -721,14 +758,14 @@ func (o *SecretOps) declare(ctx context.Context, p secretPerson, req DeclareSecr
 			return SecretDeclaration{}, refuseNoRepository
 		}
 
-		ref, err := o.resolve(ctx, p, req.Repository)
-		if err != nil {
+		ref, err := o.provedAdmin(ctx, p, req.Repository, 0)
+		if err != nil && !errors.Is(err, ErrNotProved) {
 			return SecretDeclaration{}, proofRefusal(err, "an admin of that repository")
 		}
 
 		d.Scope, d.ScopeName = workspacesecret.Repository(ref.ID), ref.Name
 
-		if err := o.proveAdmin(ctx, p, ref); err != nil {
+		if err != nil {
 			refused := proofRefusal(err, "an admin of "+ref.Name)
 			o.record(ctx, refused, d.Scope, target, name, p)
 
@@ -760,8 +797,12 @@ func (o *SecretOps) declare(ctx context.Context, p secretPerson, req DeclareSecr
 	}
 
 	// WHAT WAS RECORDED, never a read after it: a read that failed would tell the
-	// person to try again a declaration already made.
-	return declaration(&s, d.Repositories), nil
+	// person to try again a declaration already made. Its reach in the ledger's
+	// order, by id, as every read of it answers.
+	reach := slices.Clone(d.Repositories)
+	slices.SortFunc(reach, func(a, b alloc.SecretRepository) int { return cmp.Compare(a.ID, b.ID) })
+
+	return declaration(&s, reach), nil
 }
 
 // secretBytes is a value's body as the bytes it names, or why it names none.
@@ -867,17 +908,15 @@ func (o *SecretOps) setRepositories(ctx context.Context, p secretPerson, id stri
 			"only an owner's secret names the repositories it reaches"}
 	}
 
+	// WHAT IT REACHES THAT KEEP NAMES, and nothing else: an id it does not reach is
+	// kept as nothing, answered no differently from one it reaches unseen, so no
+	// answer tells which ids its reach holds. A reach that moved since it was read
+	// is the ledger's to refuse.
 	var kept []alloc.SecretRepository
 
-	for _, keep := range req.Keep {
-		i := slices.IndexFunc(current, func(r alloc.SecretRepository) bool { return r.ID == keep })
-		if i < 0 {
-			return SecretDeclaration{}, &Refusal{http.StatusConflict, CodeConflict,
-				"keep names a repository the secret does not reach; read it and try again"}
-		}
-
-		if !slices.ContainsFunc(kept, func(r alloc.SecretRepository) bool { return r.ID == keep }) {
-			kept = append(kept, current[i])
+	for _, r := range current {
+		if slices.Contains(req.Keep, r.ID) {
+			kept = append(kept, r)
 		}
 	}
 

@@ -16,7 +16,8 @@ func TestARepositorysSecretNamesItsRepositoryAsGitHubWritesIt(t *testing.T) {
 	a, _ := newWorkspaceAllocator(t)
 
 	for _, name := range []string{"", "acme", "acme/a pi", " acme/api", "acme/api/x", "acme/" + strings.Repeat("a", 140),
-		"acme/ápi"} {
+		"acme/ápi", "acme/..", "acme/.", "a/" + strings.Repeat("r", 101), strings.Repeat("o", 40) + "/r", "ac_me/api",
+		"ac.me/api"} {
 		_, err := a.DeclareSecret(t.Context(), DeclareSecretRequest{Scope: repoScope, ScopeName: name,
 			Target: workspacesecret.TargetEnv, Name: "A", By: "operator test"})
 		if !errors.Is(err, ErrSecretRefused) {
@@ -24,9 +25,12 @@ func TestARepositorysSecretNamesItsRepositoryAsGitHubWritesIt(t *testing.T) {
 		}
 	}
 
-	if _, err := a.DeclareSecret(t.Context(), DeclareSecretRequest{Scope: repoScope, ScopeName: "Acme/api.go-x_1",
-		Target: workspacesecret.TargetEnv, Name: "A", By: "operator test"}); err != nil {
-		t.Errorf("a name as GitHub writes it: %v", err)
+	for i, name := range []string{"Acme/api.go-x_1", "a/" + strings.Repeat("r", 100),
+		strings.Repeat("o", 39) + "/" + strings.Repeat("r", 100), "acme/.github"} {
+		if _, err := a.DeclareSecret(t.Context(), DeclareSecretRequest{Scope: workspacesecret.Repository(int64(100 + i)),
+			ScopeName: name, Target: workspacesecret.TargetEnv, Name: "A", By: "operator test"}); err != nil {
+			t.Errorf("%q, as GitHub writes it: %v", name, err)
+		}
 	}
 
 	// AN OWNER'S SCOPE NAME IS A LOGIN, which this rule does not hold.

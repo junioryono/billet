@@ -312,9 +312,23 @@ func declarationDetail(req DeclareSecretRequest) string {
 // packed in Go cuts at the same place in SQL, whose SUBSTR counts characters.
 // SecretRepositoryName reports whether name is a repository's owner/name as GitHub
 // writes one, within the width a workspace secret records: what a repository's
-// secret is named by, and an access list's entries.
+// secret is named by, and an access list's entries. An owner is at most 39 letters,
+// digits and hyphens; a repository's name at most 100 letters, digits, hyphens,
+// underscores and dots, and never . or ..
 func SecretRepositoryName(name string) bool {
-	return isRepositoryName(name) && len(name) <= secretRepositoryWidth
+	owner, repo, ok := strings.Cut(name, "/")
+	if !ok || len(name) > secretRepositoryWidth || owner == "" || len(owner) > 39 || repo == "" ||
+		len(repo) > 100 || repo == "." || repo == ".." {
+		return false
+	}
+
+	for _, c := range owner {
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '-' {
+			return false
+		}
+	}
+
+	return isRepositoryName(name)
 }
 
 func isRepositoryName(name string) bool {
@@ -346,7 +360,7 @@ func packSecretRepositories(repos []SecretRepository) (string, error) {
 			return "", errors.New("a repository is named by GitHub's positive id")
 		case seen[r.ID]:
 			return "", fmt.Errorf("repository %d is named twice", r.ID)
-		case len(r.Name) > secretRepositoryWidth || !isRepositoryName(r.Name):
+		case !SecretRepositoryName(r.Name):
 			return "", fmt.Errorf("repository %d's name is not owner/name, in GitHub's letters, of at most %d "+
 				"characters", r.ID, secretRepositoryWidth)
 		}
@@ -647,14 +661,40 @@ func (a *Allocator) WorkspaceSecret(ctx context.Context, id string) (WorkspaceSe
 	return s, err
 }
 
-// WorkspaceSecretAndReach is one declaration and the repositories it reaches, read
-// in one snapshot, so a removal between two reads is never answered as a standing
-// declaration that reaches nothing.
+// WorkspaceSecretAndReach is one declaration and the repositories it reaches as one
+// state of the ledger, so a removal between two reads is never answered as a
+// standing declaration that reaches nothing.
+//
+// A READ, A SECOND READ, AND THE FIRST AGAIN: on PostgreSQL an ordinary read
+// transaction is READ COMMITTED, each statement its own snapshot, and every write
+// that changes a reach changes its declaration's row too (its updated or removed
+// stamp), so the row read the same on both sides of the reach is the reach's own.
+// One that moved is read again, a few times, and then is could-not-tell.
 func (a *Allocator) WorkspaceSecretAndReach(ctx context.Context, id string) (WorkspaceSecret, []SecretRepository,
 	error,
 ) {
-	return a.workspaceSecret(ctx, id, true)
+	for range secretReadAttempts {
+		s, reach, err := a.workspaceSecret(ctx, id, true)
+		if err != nil {
+			return WorkspaceSecret{}, nil, err
+		}
+
+		again, err := a.WorkspaceSecret(ctx, id)
+		if err != nil {
+			return WorkspaceSecret{}, nil, err
+		}
+
+		if again == s {
+			return s, reach, nil
+		}
+	}
+
+	return WorkspaceSecret{}, nil, fmt.Errorf("alloc: %s changed under %d reads of its reach", id, secretReadAttempts)
 }
+
+// secretReadAttempts is how many times a declaration and its reach are read before
+// a declaration that keeps changing is could-not-tell.
+const secretReadAttempts = 3
 
 func (a *Allocator) workspaceSecret(ctx context.Context, id string, withReach bool) (WorkspaceSecret,
 	[]SecretRepository, error,

@@ -881,8 +881,10 @@ func TestAnOwnersReachProvesOnlyWhatItAdds(t *testing.T) {
 		t.Errorf("a repository of another organisation: %d, want 400", code)
 	}
 
-	if code, _ := send(t, a, g, http.MethodPut, pattern, reach, `{"keep":[42]}`); code != http.StatusConflict {
-		t.Errorf("keeping a repository it does not reach: %d, want 409", code)
+	// AN ID IT DOES NOT REACH IS KEPT AS NOTHING, answered as any other.
+	if code, _ := send(t, a, g, http.MethodPut, pattern, reach, fmt.Sprintf(`{"keep":[%d,%d,42]}`, apiRepo,
+		webRepo)); code != http.StatusOK || !slices.Equal(ids(f.reach[id]), []int64{apiRepo, webRepo}) {
+		t.Errorf("keeping an id it does not reach: %d, reach %v, want it ignored", code, ids(f.reach[id]))
 	}
 
 	// A NAME TAKEN SINCE BY ANOTHER REPOSITORY is that other repository: named, it
