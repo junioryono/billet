@@ -593,6 +593,18 @@ node:
   #
   # reserve_memory: 69GiB
 
+  # HOLD THIS HOST TO THE MEMORY IT HAS NOW (#754), beside what its leases charge:
+  # the node reports MemAvailable and memory pressure every few seconds, and the
+  # control plane sells it no more than it reported available less min_available
+  # (and what it sold since), and nothing while the pressure (`full avg10`, percent)
+  # is above max_full_pressure or the reading is missing or old. Absent, the host
+  # buys as before. What makes a smaller tier memory, or a max_memory above the
+  # machine, safe; refused where the guests do not run on this host.
+  #
+  # memory_guard:
+  #   min_available: 16GiB
+  #   max_full_pressure: 5
+
   # WHERE THIS MACHINE IS, naming one of the control plane's declared sites
   # below. Optional, and only meaningful once a deployment has more than one
   # place. A node claiming a site the control plane does not declare is refused

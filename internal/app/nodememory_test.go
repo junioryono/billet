@@ -93,3 +93,34 @@ func TestAGuardedNodeThatCannotReadItsMemoryDoesNotStart(t *testing.T) {
 		t.Fatalf("a default guard registered as %+v", g)
 	}
 }
+
+// BILLET CHECK SAYS WHAT A GUARDED HOST READS AND WOULD SELL, and refuses one that
+// cannot read its memory, as the node's start does.
+func TestTheCheckSaysWhatTheGuardReads(t *testing.T) {
+	t.Parallel()
+
+	guarded := &config.Config{Node: &config.NodeConfig{MemoryGuard: &config.MemoryGuard{MinAvailable: 16 * config.GiB}}}
+	info, pressure := procFiles(t, meminfo, memoryPressure)
+	line, err := nodeMemoryGuardLine(guarded, info, pressure)
+	if err != nil || !strings.Contains(line, "16GiB kept") || !strings.Contains(line, "pressure 0.12%") ||
+		!strings.Contains(line, "sells up to") {
+		t.Fatalf("check said %q, %v", line, err)
+	}
+
+	pressured := "full avg10=7.50 avg60=1.00 avg300=1.00 total=1\n"
+	info, pressure = procFiles(t, meminfo, pressured)
+	if line, err = nodeMemoryGuardLine(guarded, info, pressure); err != nil ||
+		!strings.Contains(line, "sells nothing while the pressure is above its guard") {
+		t.Fatalf("under pressure the check said %q, %v", line, err)
+	}
+
+	info, pressure = procFiles(t, meminfo, "")
+	if _, err := nodeMemoryGuardLine(guarded, info, pressure); err == nil {
+		t.Fatal("a host that cannot read its pressure passed the check")
+	}
+
+	if line, err := nodeMemoryGuardLine(&config.Config{Node: &config.NodeConfig{}}, "absent", "absent"); line != "" ||
+		err != nil {
+		t.Fatalf("an unguarded node's check said %q, %v", line, err)
+	}
+}

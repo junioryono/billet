@@ -89,3 +89,31 @@ func checkNodeMemoryGuard(cfg *config.Config, meminfo, pressure string) error {
 
 	return nil
 }
+
+// NodeMemoryGuardLine is what `billet check` says of a guarded node's host now
+// (#754), "" for a node that is not guarded, and the start's refusal for a host
+// that cannot read its memory.
+func NodeMemoryGuardLine(cfg *config.Config) (string, error) {
+	return nodeMemoryGuardLine(cfg, hostMeminfoPath, psi.MemoryPath)
+}
+
+func nodeMemoryGuardLine(cfg *config.Config, meminfo, pressure string) (string, error) {
+	g := cfg.Node.MemoryGuard
+	if g == nil {
+		return "", nil
+	}
+	if err := checkNodeMemoryGuard(cfg, meminfo, pressure); err != nil {
+		return "", err
+	}
+
+	available, full, _ := readHostMemory(meminfo, pressure)
+	sell := max(config.ByteSize(available)-g.EffectiveMinAvailable(), 0)
+	verdict := "sells up to " + sell.Approx()
+	if full > g.EffectiveMaxFullPressure() {
+		verdict = "sells nothing while the pressure is above its guard"
+	}
+
+	return fmt.Sprintf("guard    %s available, %s kept, memory pressure %.2f%% (guard %.2f%%): %s",
+		config.ByteSize(available).Approx(), g.EffectiveMinAvailable(), full, g.EffectiveMaxFullPressure(),
+		verdict), nil
+}

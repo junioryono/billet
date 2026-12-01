@@ -183,3 +183,29 @@ func TestARefusalSaysWhatTheMemoryGuardHeld(t *testing.T) {
 		t.Fatalf("with a reading short of the shape: %q", got)
 	}
 }
+
+// A READING THAT ARRIVES JUST AFTER A PURCHASE STILL COUNTS IT: the node may have
+// measured before the guests it was sold had touched any memory, so what was bought
+// in the reach before the reading's receipt is taken off it too.
+func TestAReadingJustAfterAPurchaseStillCountsIt(t *testing.T) {
+	t.Parallel()
+
+	a, readings, now := guardedFleet(t, guard16)
+	readings.set("inc-1", MemoryReading{Available: 40 * config.GiB, At: *now})
+	if got := bought(t, a, 10); got != 3 {
+		t.Fatalf("bought %d, want 3", got)
+	}
+
+	*now = now.Add(2 * time.Second)
+	readings.set("inc-1", MemoryReading{Available: 40 * config.GiB, At: *now})
+	if got := bought(t, a, 10); got != 0 {
+		t.Fatalf("a reading 2 s after three purchases, still showing their memory free, sold %d more", got)
+	}
+
+	// PAST THE REACH, the reading is trusted to have seen them.
+	*now = now.Add(memoryReadingReach + time.Second)
+	readings.set("inc-1", MemoryReading{Available: 40 * config.GiB, At: *now})
+	if got := bought(t, a, 10); got != 3 {
+		t.Fatalf("a reading past the reach sold %d, want 3", got)
+	}
+}
