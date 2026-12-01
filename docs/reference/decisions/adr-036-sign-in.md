@@ -76,4 +76,5 @@ Measured on 2026-12-01, for Cloudflare Access (the proxy measured for the assert
 - the token is RS256 with a `kid`, `type` `app`, its `aud` a list holding the AUD tag, its `iss` the team domain, a `sub` and an `email`, and lives the application's session duration, the same token on every request;
 - this package, unchanged, accepted it, refused it for another audience and with its signature altered;
 - a request with no Access session never reaches the origin (a 302 to the team's sign-in), and nor does one from a person the policy does not admit;
-- a policy changed to stop admitting a person left their open session reaching the origin a minute later, while revoking the application's tokens sent their next request back to sign in.
+- a policy changed to stop admitting a person left their open session reaching the origin a minute later, while revoking the application's tokens sent their next request back to sign in;
+- `billet server` behind the application signed a person in from its token, linked their GitHub account through the sign-in App and carried the link into a later sign-in, and refused the session at its next request after `billet sessions revoke` and after `billet sessions unlink`.

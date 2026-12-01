@@ -1,0 +1,138 @@
+package edge
+
+import (
+	"context"
+	"errors"
+	"net/http"
+
+	"github.com/junioryono/billet/internal/api"
+	"github.com/junioryono/billet/internal/github"
+	"github.com/junioryono/billet/internal/oidc"
+	"github.com/junioryono/billet/internal/webauth"
+)
+
+// An identity-aware proxy in front of the edge (Cloudflare Access is the one
+// measured, ADR-036) signs people in itself and puts a token its issuer signed
+// on every request it lets through. The token is never a credential on its own:
+// it is read at its issuer's sign-in route, which mints an ordinary session with
+// its cookie and CSRF token, and on each later request of a session that route
+// made, where it can only refuse.
+
+var (
+	refuseThroughProxy = &refusal{http.StatusUnauthorized, api.CodeUnauthenticated,
+		"this session was signed in through the proxy in front of this control plane, and this request did not " +
+			"come through it with one token; reach the control plane through the proxy", false}
+	refuseProxyToken = &refusal{http.StatusUnauthorized, api.CodeUnauthenticated,
+		"the proxy's token on this request is not one its issuer vouches for; sign in through the proxy again",
+		false}
+	refuseAnotherPerson = &refusal{http.StatusUnauthorized, api.CodeUnauthenticated,
+		"the proxy says this request is somebody other than the session's person; sign in again", true}
+)
+
+// assertionSignIn signs a person in from the assertion the proxy put on the
+// request: verified by the issuer's keys, for its audience, and scoped to its
+// grant, in a session that ends no later than the token.
+func (s *Server) assertionSignIn(w http.ResponseWriter, r *http.Request, issuer Issuer) {
+	raw, found := webauth.Assertion(r, issuer.Assertion.Header, issuer.Assertion.Cookie)
+	switch found {
+	case webauth.AssertionNone:
+		api.WriteError(w, http.StatusUnauthorized, api.CodeUnauthenticated,
+			"this issuer signs people in through the proxy in front of this control plane, and this request did "+
+				"not come through it; reach the control plane through the proxy")
+
+		return
+	case webauth.AssertionUnreadable:
+		api.WriteError(w, http.StatusBadRequest, api.CodeBadRequest,
+			"the request carries the proxy's token more than once, or empty; nothing was asked of anyone")
+
+		return
+	case webauth.AssertionOne:
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), signInBudget)
+	defer cancel()
+
+	claims, err := issuer.Verifier.Verify(ctx, raw, s.opts.Now())
+	switch {
+	case errors.Is(err, oidc.ErrUnavailable):
+		s.opts.Log.Warn("an issuer could not be asked about a proxy's token", "issuer", issuer.Route, "error", err)
+		api.WriteError(w, http.StatusServiceUnavailable, api.CodeUnavailable,
+			"the issuer could not be reached just now; try again")
+
+		return
+	case err != nil:
+		api.WriteError(w, http.StatusForbidden, api.CodeForbidden,
+			"the proxy's token is not one this issuer vouches for")
+
+		return
+	}
+
+	scope := issuer.Grant.Within(s.opts.Served)
+	if scope.Empty() {
+		api.WriteError(w, http.StatusForbidden, api.CodeForbidden,
+			"the issuer's grant covers nothing this deployment serves")
+
+		return
+	}
+
+	// NO LONGER THAN THE TOKEN, read after the issuer was asked: the proxy's
+	// token is its own session's (24 hours for the Access application measured),
+	// so a session made from it ends when the proxy's does, if not before.
+	now := s.opts.Now()
+	expires := now.Add(s.opts.Lifetime)
+	if claims.Expiry.Before(expires) {
+		expires = claims.Expiry
+	}
+	if !expires.After(now) {
+		api.WriteError(w, http.StatusForbidden, api.CodeForbidden, "the proxy's token has already expired")
+
+		return
+	}
+
+	p := webauth.Principal{Kind: webauth.KindOIDC, Issuer: issuer.Verifier.Name(), Subject: claims.Subject,
+		DisplayName: claims.Name}
+
+	s.startSession(w, r, p, scope, expires, github.UserToken{}, returnPath(r.URL.Query().Get("return")),
+		issuer.LinkGitHub)
+}
+
+// holdsAssertion refuses a request of a session an issuer with an assertion
+// made unless the request carries one token the issuer verifies, for the
+// session's subject. Nothing here ends the session or its grant: one request's
+// token says nothing of the person, and another request may come through the
+// proxy as it should.
+func (s *Server) holdsAssertion(r *http.Request, row *Session) *refusal {
+	if row.Kind != webauth.KindOIDC {
+		return nil
+	}
+
+	issuer, ok := s.issuerNamed(row.Issuer)
+	switch {
+	case !ok:
+		return refuseSignInAgain
+	case issuer.Assertion == nil:
+		return nil
+	}
+
+	raw, found := webauth.Assertion(r, issuer.Assertion.Header, issuer.Assertion.Cookie)
+	if found != webauth.AssertionOne {
+		return refuseThroughProxy
+	}
+
+	claims, err := issuer.Verifier.Verify(r.Context(), raw, s.opts.Now())
+	switch {
+	case errors.Is(err, oidc.ErrUnavailable):
+		s.opts.Log.Warn("an issuer could not be asked about a session's proxy token", "issuer", issuer.Route,
+			"error", err)
+
+		return refuseUnavailable
+	case err != nil:
+		return refuseProxyToken
+	case claims.Subject != row.Subject:
+		// THE COOKIE IS SOMEBODY ELSE'S, as far as the proxy can tell: a browser the
+		// proxy now says is another person holds this session, which is cleared.
+		return refuseAnotherPerson
+	}
+
+	return nil
+}

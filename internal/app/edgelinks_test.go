@@ -1,0 +1,78 @@
+package app
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/junioryono/billet/internal/edge"
+	"github.com/junioryono/billet/internal/webauth"
+)
+
+// THE EDGE'S STORE OVER THE LEDGER SAYS WHAT THE EDGE ANSWERS BY: an account
+// another identity linked is edge.ErrLinkedElsewhere (a 409, never a 503), a
+// session that no longer stands is edge.ErrNoSession, and a session written
+// after a link carries it, read back on the session's row.
+func TestTheEdgesStoreTranslatesTheLedgersLinkAnswers(t *testing.T) {
+	t.Parallel()
+
+	store := edgeSessions{a: bareAllocator(t)}
+	now := time.Now().UTC().Truncate(time.Second)
+	const issuer = "https://acme.cloudflareaccess.com"
+
+	session := func(id, subject string) edge.NewSession {
+		sum := sha256.Sum256([]byte("token-" + id))
+		csrf := sha256.Sum256([]byte("csrf-" + id))
+
+		return edge.NewSession{ID: id, TokenHash: hex.EncodeToString(sum[:]), CSRFHash: hex.EncodeToString(csrf[:]),
+			Kind: webauth.KindOIDC, Issuer: issuer, Subject: subject, CreatedAt: now, ExpiresAt: now.Add(time.Hour)}
+	}
+	const (
+		ursula = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		victor = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		later  = "cccccccccccccccccccccccccccccccc"
+	)
+
+	for id, subject := range map[string]string{ursula: "u-1", victor: "u-2"} {
+		if linked, err := store.CreateLinked(t.Context(), session(id, subject)); err != nil || linked.ID != 0 {
+			t.Fatalf("CreateLinked %s = %+v, %v; want it written with no link", id, linked, err)
+		}
+	}
+
+	octocat := edge.GitHubLink{ID: 1001, Login: "octocat"}
+	if _, err := store.Link(t.Context(), edge.NewLink{Issuer: issuer, Subject: "u-1", GitHub: octocat,
+		SessionID: ursula}); err != nil {
+		t.Fatalf("Link: %v", err)
+	}
+
+	if _, err := store.Link(t.Context(), edge.NewLink{Issuer: issuer, Subject: "u-2", GitHub: octocat,
+		SessionID: victor}); !errors.Is(err, edge.ErrLinkedElsewhere) {
+		t.Errorf("linking an account another identity holds = %v; want edge.ErrLinkedElsewhere", err)
+	}
+
+	if _, err := store.End(t.Context(), victor, edge.EndRevoked, "root"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Link(t.Context(), edge.NewLink{Issuer: issuer, Subject: "u-2",
+		GitHub: edge.GitHubLink{ID: 2002, Login: "hubot"}, SessionID: victor}); !errors.Is(err, edge.ErrNoSession) {
+		t.Errorf("linking from a session that ended = %v; want edge.ErrNoSession", err)
+	}
+
+	linked, err := store.CreateLinked(t.Context(), session(later, "u-1"))
+	if err != nil || linked != octocat {
+		t.Fatalf("a later session of the linked subject = %+v, %v; want it carrying octocat", linked, err)
+	}
+	sum := sha256.Sum256([]byte("token-" + later))
+	row, err := store.Read(t.Context(), hex.EncodeToString(sum[:]))
+	if err != nil || row.Linked != octocat {
+		t.Errorf("the later session's row = %+v, %v; want it carrying octocat", row, err)
+	}
+
+	removed, ended, err := store.Unlink(t.Context(), issuer, "u-1", "root")
+	if err != nil || !removed || ended != 2 {
+		t.Errorf("Unlink = %v, %d, %v; want the link removed and both of the subject's sessions ended",
+			removed, ended, err)
+	}
+}

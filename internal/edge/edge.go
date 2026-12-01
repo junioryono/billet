@@ -48,7 +48,29 @@ type Session struct {
 	CreatedAt   time.Time
 	ExpiresAt   time.Time
 	EndedAt     time.Time
+	// Linked is the GitHub account an issuer's subject linked, which the session
+	// carries; zero for none.
+	Linked GitHubLink
 }
+
+// GitHubLink is a GitHub account by GitHub's id and login; the zero value is
+// none.
+type GitHubLink struct {
+	ID    int64
+	Login string
+}
+
+// NewLink is a link to write: the subject of an issuer, the GitHub account
+// GitHub just proved is theirs, and the standing session the proof began from.
+type NewLink struct {
+	Issuer    string
+	Subject   string
+	GitHub    GitHubLink
+	SessionID string
+}
+
+// ErrLinkedElsewhere is a GitHub account another subject of the issuer linked.
+var ErrLinkedElsewhere = errors.New("edge: that GitHub account is linked to another identity at this issuer")
 
 // standsAt says the session authorises requests at now.
 func (s *Session) standsAt(now time.Time) bool {
@@ -100,6 +122,20 @@ type SessionStore interface {
 	Standing(ctx context.Context, now time.Time, afterID string, limit int) ([]string, error)
 	// Forget deletes the sessions that expired or ended before before.
 	Forget(ctx context.Context, before time.Time) (int64, error)
+
+	// CreateLinked writes a session an issuer signed in, carrying the GitHub
+	// account its subject linked, read in the same transaction, which it answers
+	// (the zero GitHubLink for none).
+	CreateLinked(ctx context.Context, s NewSession) (GitHubLink, error)
+	// Link links a subject to a GitHub account from the standing session that
+	// proved it, ending the subject's other sessions not carrying it, and
+	// answers how many. ErrLinkedElsewhere for an account another subject holds,
+	// ErrNoSession for a session that no longer stands; nothing is written for
+	// either.
+	Link(ctx context.Context, l NewLink) (int64, error)
+	// Unlink removes a subject's link and ends every session of theirs, answering
+	// whether there was one and how many sessions ended.
+	Unlink(ctx context.Context, issuer, subject, by string) (bool, int64, error)
 }
 
 // GitHub is the sign-in App's user authorisation (*github.UserAuth).
@@ -126,6 +162,19 @@ type Issuer struct {
 	Route    string
 	Verifier Verifier
 	Grant    webauth.Scope
+	// Assertion, when set, is where an identity-aware proxy in front of the edge
+	// puts this issuer's token: the issuer signs people in from it, and holds
+	// each session it made to it on every request (ADR-036).
+	Assertion *AssertionSource
+	// LinkGitHub lets a person this issuer signed in link their GitHub account.
+	LinkGitHub bool
+}
+
+// AssertionSource is the request header a proxy puts its token in, and the
+// cookie read when the header is absent, empty for none.
+type AssertionSource struct {
+	Header string
+	Cookie string
 }
 
 // Options is what the edge is built from.
@@ -214,7 +263,27 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /auth/oidc/{name}/callback", s.oidcCallback)
 	mux.HandleFunc("POST /auth/sign-out", s.signOut)
 
+	// LINKING ONLY WHERE IT CAN HAPPEN: the sign-in App proves the account, and an
+	// issuer must allow it.
+	if s.linksOn() {
+		mux.Handle("GET /auth/link/github", approving(s.linkPage))
+		mux.Handle("POST /auth/link/github", approving(s.linkStart))
+		mux.Handle("POST /auth/link/github/remove", approving(s.unlink))
+	}
+
 	return s.guarded(mux)
+}
+
+// approving is a page a person approves on, and what its form posts to: it
+// sends its own origin, since a browser posting a form under no-referrer writes
+// Origin: null, which the Origin check refuses; same-origin still sends nothing
+// to another site.
+func approving(next http.HandlerFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Referrer-Policy", "same-origin")
+
+		next(w, r)
+	})
 }
 
 // maxRequestBody bounds what the edge reads of a request: none of its routes

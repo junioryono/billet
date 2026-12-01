@@ -52,10 +52,96 @@ type memStore struct {
 	readErr   error
 	createErr error
 	created   int
+	// links is each linked subject's GitHub account, by issuer and subject, and
+	// linkErr and linkReadErr make writing and reading one fail.
+	links       map[[2]string]GitHubLink
+	linkErr     error
+	linkReadErr error
 }
 
 func newMemStore(now func() time.Time) *memStore {
-	return &memStore{byHash: map[string]*Session{}, byID: map[string]*Session{}, now: now}
+	return &memStore{byHash: map[string]*Session{}, byID: map[string]*Session{}, now: now,
+		links: map[[2]string]GitHubLink{}}
+}
+
+// CreateLinked answers as the ledger does: the session written carrying its
+// subject's link, read with it.
+func (m *memStore) CreateLinked(ctx context.Context, n NewSession) (GitHubLink, error) {
+	m.mu.Lock()
+	if m.linkReadErr != nil {
+		m.mu.Unlock()
+
+		return GitHubLink{}, m.linkReadErr
+	}
+	link := m.links[[2]string{n.Issuer, n.Subject}]
+	m.mu.Unlock()
+
+	if err := m.Create(ctx, n); err != nil {
+		return GitHubLink{}, err
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.byID[n.ID].Linked = link
+
+	return link, nil
+}
+
+// Link answers as the ledger does: one GitHub account to one subject of an
+// issuer, only from a standing session of that subject an issuer signed in, and
+// the subject's other sessions not carrying it ended.
+func (m *memStore) Link(_ context.Context, l NewLink) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.linkErr != nil {
+		return 0, m.linkErr
+	}
+	for k, v := range m.links {
+		if k[0] == l.Issuer && k[1] != l.Subject && v.ID == l.GitHub.ID {
+			return 0, ErrLinkedElsewhere
+		}
+	}
+	s, ok := m.byID[l.SessionID]
+	if !ok || s.Kind != webauth.KindOIDC || s.Issuer != l.Issuer || s.Subject != l.Subject || !s.standsAt(m.now()) {
+		return 0, ErrNoSession
+	}
+	s.Linked = l.GitHub
+	m.links[[2]string{l.Issuer, l.Subject}] = l.GitHub
+
+	var ended int64
+	for _, o := range m.byID {
+		if o.ID != s.ID && o.Issuer == l.Issuer && o.Subject == l.Subject && o.EndedAt.IsZero() &&
+			o.Linked.ID != l.GitHub.ID {
+			o.EndedAt = m.now()
+			ended++
+		}
+	}
+
+	return ended, nil
+}
+
+// Unlink answers as the ledger does: the link gone and every session of the
+// subject ended, or nothing done for a subject with none.
+func (m *memStore) Unlink(_ context.Context, issuer, subject, _ string) (bool, int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.linkErr != nil {
+		return false, 0, m.linkErr
+	}
+	if _, ok := m.links[[2]string{issuer, subject}]; !ok {
+		return false, 0, nil
+	}
+	delete(m.links, [2]string{issuer, subject})
+
+	var ended int64
+	for _, s := range m.byID {
+		if s.Issuer == issuer && s.Subject == subject && s.EndedAt.IsZero() {
+			s.EndedAt = m.now()
+			ended++
+		}
+	}
+
+	return true, ended, nil
 }
 
 func (m *memStore) Create(_ context.Context, n NewSession) error {
@@ -349,8 +435,10 @@ func (a *whoAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 		return
 	}
+	login, _ := g.Principal.GitHubLogin()
+	id, _ := g.Principal.GitHubID()
 	encodeAnswer(w, map[string]any{"subject": g.Principal.Subject, "kind": g.Principal.Kind,
-		"repositories": g.Scope().Repositories(), "owners": g.Scope().Owners()})
+		"repositories": g.Scope().Repositories(), "owners": g.Scope().Owners(), "github": login, "github_id": id})
 }
 
 type rig struct {
@@ -362,6 +450,10 @@ type rig struct {
 	api    *whoAPI
 	srv    *Server
 	h      http.Handler
+	// proxy, when set, is an identity-aware proxy's issuer the edge also trusts,
+	// "access", whose people may link GitHub; elsewhere is a second, whose grant
+	// covers nothing served.
+	proxy, elsewhere *tokenIssuer
 }
 
 func newRig(t *testing.T, now func() time.Time) *rig {
@@ -383,10 +475,19 @@ func newRig(t *testing.T, now func() time.Time) *rig {
 // restart is a new edge over the same store, as a controller restart is: it holds
 // no grant the old one held.
 func (r *rig) restart(ctx context.Context, now func() time.Time) {
+	issuers := []Issuer{{Route: "corp", Verifier: r.issuer, Grant: webauth.NewScope(nil, []string{"acme/infra"})}}
+	if r.proxy != nil {
+		source := &AssertionSource{Header: proxyHeader, Cookie: proxyCookie}
+		issuers = append(issuers,
+			Issuer{Route: "access", Verifier: r.proxy, Grant: webauth.NewScope(nil, []string{"acme/infra"}),
+				Assertion: source, LinkGitHub: true},
+			Issuer{Route: "elsewhere", Verifier: r.elsewhere,
+				Grant: webauth.NewScope(nil, []string{"globex/x"}), Assertion: source})
+	}
+
 	srv, err := New(ctx, Options{Origin: origin, Secure: true, Lifetime: 12 * time.Hour, Recheck: 5 * time.Minute,
-		Served: webauth.NewScope([]string{"acme"}, nil), Store: r.store, GitHub: r.gh,
-		Issuers: []Issuer{{Route: "corp", Verifier: r.issuer, Grant: webauth.NewScope(nil, []string{"acme/infra"})}},
-		API:     r.api, Schema: []byte(`{}`), Now: now, Log: slog.New(slog.DiscardHandler)})
+		Served: webauth.NewScope([]string{"acme"}, nil), Store: r.store, GitHub: r.gh, Issuers: issuers,
+		API: r.api, Schema: []byte(`{}`), Now: now, Log: slog.New(slog.DiscardHandler)})
 	if err != nil {
 		r.t.Fatalf("New: %v", err)
 	}

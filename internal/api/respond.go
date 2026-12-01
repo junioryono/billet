@@ -25,6 +25,7 @@ const (
 	CodeSignInAgain      = "sign_in_again"
 	CodeForbidden        = "forbidden"
 	CodeNotFound         = "not_found"
+	CodeConflict         = "conflict"
 	CodeUnavailable      = "unavailable"
 	CodeMethodNotAllowed = "method_not_allowed"
 )

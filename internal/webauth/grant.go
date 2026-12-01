@@ -3,6 +3,7 @@ package webauth
 import (
 	"context"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -31,6 +32,56 @@ type Principal struct {
 	DisplayName string
 	// SessionID is the session the request presented, empty for a bearer token.
 	SessionID string
+	// LinkedID and LinkedLogin are the GitHub account an issuer's subject linked
+	// (ADR-036), GitHub's decimal id and login, empty for none and for a GitHub
+	// person, who is themselves.
+	LinkedID    string
+	LinkedLogin string
+}
+
+// GitHubID is GitHub's numeric id for the GitHub person a request counts as: a
+// GitHub person's own, or the account an issuer's subject linked. False for
+// anybody else, an unlinked issuer's subject and a session from before ids were
+// kept included; never a guess at one.
+func (p Principal) GitHubID() (int64, bool) {
+	switch p.Kind {
+	case KindGitHub:
+		return githubID(p.SubjectID)
+	case KindOIDC:
+		return githubID(p.LinkedID)
+	}
+
+	return 0, false
+}
+
+// GitHubLogin is the GitHub login of the person GitHubID names, false whenever
+// GitHubID is.
+func (p Principal) GitHubLogin() (string, bool) {
+	if _, ok := p.GitHubID(); !ok {
+		return "", false
+	}
+
+	login := p.Subject
+	if p.Kind == KindOIDC {
+		login = p.LinkedLogin
+	}
+
+	return login, login != ""
+}
+
+// githubID is a GitHub id as a session keeps it: a positive decimal written
+// plainly, and nothing else.
+func githubID(s string) (int64, bool) {
+	if s == "" {
+		return 0, false
+	}
+
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || n <= 0 || strconv.FormatInt(n, 10) != s {
+		return 0, false
+	}
+
+	return n, true
 }
 
 // Scope is what a principal may see: whole organisations and single

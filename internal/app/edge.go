@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -68,8 +69,9 @@ func (c *Controller) ServeEdge(ctx context.Context) (*ServingEdge, error) {
 		return &ServingEdge{}, nil
 	}
 
-	served, err := serveEdge(ctx, cp.cfg, cp.allocator, cp.steering.EdgeGitHub, cp.steering.EdgeListener, os.Getenv,
-		slog.Default(), c.loops.Background)
+	served, err := serveEdge(ctx, cp.cfg, cp.allocator, edgeSteering{github: cp.steering.EdgeGitHub,
+		issuerRoots: cp.steering.EdgeIssuerRoots}, cp.steering.EdgeListener, os.Getenv, slog.Default(),
+		c.loops.Background)
 	if err != nil {
 		slog.Error("the edge is not served: sign-in and the API are unavailable until it is fixed and the "+
 			"control plane restarted", "error", err)
@@ -80,14 +82,22 @@ func (c *Controller) ServeEdge(ctx context.Context) (*ServingEdge, error) {
 	return served, nil
 }
 
+// edgeSteering is what a harness points the edge at instead of the world: the
+// base the sign-in App asks GitHub at, and the only roots an issuer's
+// certificate is trusted under. Both are zero in a deployment.
+type edgeSteering struct {
+	github      string
+	issuerRoots *x509.CertPool
+}
+
 // serveEdge builds the edge from cfg over the allocator, binds it, and runs it
 // and its loops through background until their context ends.
-func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, githubBase string,
+func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, steer edgeSteering,
 	bound net.Listener, getenv func(string) string, log *slog.Logger, background func(string, func(context.Context)),
 ) (*ServingEdge, error) {
 	e := cfg.Server.Edge
 
-	opts, err := edgeOptions(cfg, a, githubBase, getenv, log)
+	opts, err := edgeOptions(cfg, a, steer, getenv, log)
 	if err != nil {
 		return nil, err
 	}
@@ -154,9 +164,10 @@ func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, gith
 // edgeOptions is the edge's options from the configuration: the served scope,
 // the session store over the ledger, the API over the allocator, the sign-in App
 // and the issuers, with every secret read from where the configuration names.
-func edgeOptions(cfg *config.Config, a *alloc.Allocator, githubBase string, getenv func(string) string,
+func edgeOptions(cfg *config.Config, a *alloc.Allocator, steer edgeSteering, getenv func(string) string,
 	log *slog.Logger,
 ) (edge.Options, error) {
+	githubBase := steer.github
 	e := cfg.Server.Edge
 	owners, repos := cfg.ServedScope()
 
@@ -186,7 +197,7 @@ func edgeOptions(cfg *config.Config, a *alloc.Allocator, githubBase string, gete
 		o := &e.OIDC[i]
 		where := fmt.Sprintf("server.edge.oidc[%d]", i)
 
-		oc := oidc.Config{Issuer: o.Issuer, Audience: o.Audience, ClientID: o.ClientID}
+		oc := oidc.Config{Issuer: o.Issuer, Audience: o.Audience, ClientID: o.ClientID, RootCAs: steer.issuerRoots}
 		if o.RequiredClaim != nil {
 			oc.ClaimName, oc.ClaimValue = o.RequiredClaim.Name, o.RequiredClaim.Value
 		}
@@ -198,8 +209,12 @@ func edgeOptions(cfg *config.Config, a *alloc.Allocator, githubBase string, gete
 			oc.Secret = oidc.Secret(secret)
 		}
 
-		opts.Issuers = append(opts.Issuers, edge.Issuer{Route: o.Name, Verifier: oidc.New(oc),
-			Grant: webauth.NewScope(o.Grant.Owners, o.Grant.Repositories)})
+		issuer := edge.Issuer{Route: o.Name, Verifier: oidc.New(oc),
+			Grant: webauth.NewScope(o.Grant.Owners, o.Grant.Repositories), LinkGitHub: o.LinkGitHub}
+		if a := o.Assertion; a != nil {
+			issuer.Assertion = &edge.AssertionSource{Header: a.Header, Cookie: a.Cookie}
+		}
+		opts.Issuers = append(opts.Issuers, issuer)
 	}
 
 	return opts, nil
@@ -275,7 +290,36 @@ func (s edgeSessions) Read(ctx context.Context, tokenHash string) (edge.Session,
 
 	return edge.Session{ID: r.ID, CSRFHash: r.CSRFHash, Kind: webauth.Kind(r.Kind), Issuer: r.Issuer,
 		Subject: r.Subject, SubjectID: r.SubjectID, DisplayName: r.DisplayName, CreatedAt: r.CreatedAt,
-		ExpiresAt: r.ExpiresAt, EndedAt: r.EndedAt}, nil
+		ExpiresAt: r.ExpiresAt, EndedAt: r.EndedAt,
+		Linked: edge.GitHubLink{ID: r.LinkedID, Login: r.LinkedLogin}}, nil
+}
+
+func (s edgeSessions) CreateLinked(ctx context.Context, n edge.NewSession) (edge.GitHubLink, error) {
+	link, found, err := s.a.CreateLinkedEdgeSession(ctx, alloc.NewEdgeSession{ID: n.ID, TokenHash: n.TokenHash,
+		CSRFHash: n.CSRFHash, Kind: alloc.EdgeSessionKind(n.Kind), Issuer: n.Issuer, Subject: n.Subject,
+		SubjectID: n.SubjectID, DisplayName: n.DisplayName, CreatedAt: n.CreatedAt, ExpiresAt: n.ExpiresAt})
+	if err != nil || !found {
+		return edge.GitHubLink{}, err
+	}
+
+	return edge.GitHubLink{ID: link.GitHubID, Login: link.GitHubLogin}, nil
+}
+
+func (s edgeSessions) Link(ctx context.Context, l edge.NewLink) (int64, error) {
+	n, err := s.a.LinkGitHub(ctx, alloc.NewGitHubLink{Issuer: l.Issuer, Subject: l.Subject, GitHubID: l.GitHub.ID,
+		GitHubLogin: l.GitHub.Login, SessionID: l.SessionID})
+	switch {
+	case errors.Is(err, alloc.ErrGitHubLinkedElsewhere):
+		return 0, edge.ErrLinkedElsewhere
+	case errors.Is(err, alloc.ErrEdgeSessionNotFound):
+		return 0, edge.ErrNoSession
+	}
+
+	return n, err
+}
+
+func (s edgeSessions) Unlink(ctx context.Context, issuer, subject, by string) (bool, int64, error) {
+	return s.a.UnlinkGitHub(ctx, issuer, subject, by)
 }
 
 func (s edgeSessions) End(ctx context.Context, id, why, by string) (bool, error) {

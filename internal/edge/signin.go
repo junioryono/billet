@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -35,6 +36,9 @@ type signInState struct {
 	Nonce    string `json:"nonce,omitempty"`
 	Return   string `json:"return"`
 	Expires  int64  `json:"expires"`
+	// Session is the session a link was begun from, which its callback must come
+	// back to; empty for a sign-in.
+	Session string `json:"session,omitempty"`
 }
 
 // seal is a sign-in state as its cookie holds it: the state and its HMAC under
@@ -52,9 +56,10 @@ func (s *Server) seal(st signInState) (string, error) {
 		base64.RawURLEncoding.EncodeToString(mac.Sum(nil)), nil
 }
 
-// unseal is the sign-in state a request's cookie holds, false for none, one
-// this process did not seal, or one past its life.
-func (s *Server) unseal(r *http.Request, flow string) (signInState, bool) {
+// unseal is the sign-in state a request's cookie holds, for one of flows: false
+// for none, one this process did not seal, one of another flow, or one past its
+// life.
+func (s *Server) unseal(r *http.Request, flows ...string) (signInState, bool) {
 	raw, ok := s.cookies.SignInState(r)
 	if !ok {
 		return signInState{}, false
@@ -78,7 +83,7 @@ func (s *Server) unseal(r *http.Request, flow string) (signInState, bool) {
 	}
 
 	var st signInState
-	if json.Unmarshal(payload, &st) != nil || st.Flow != flow || s.opts.Now().Unix() > st.Expires {
+	if json.Unmarshal(payload, &st) != nil || !slices.Contains(flows, st.Flow) || s.opts.Now().Unix() > st.Expires {
 		return signInState{}, false
 	}
 
@@ -96,9 +101,9 @@ func returnPath(v string) string {
 	return v
 }
 
-// begin starts a sign-in: a fresh state, verifier and nonce, sealed into the
-// sign-in cookie. It answers them for the redirect.
-func (s *Server) begin(w http.ResponseWriter, r *http.Request, flow string) (signInState, bool) {
+// begin starts a sign-in, or a link from session: a fresh state, verifier and
+// nonce, sealed into the sign-in cookie. It answers them for the redirect.
+func (s *Server) begin(w http.ResponseWriter, r *http.Request, flow, session string) (signInState, bool) {
 	state, err1 := webauth.NewSecret()
 	verifier, err2 := webauth.NewSecret()
 	nonce, err3 := webauth.NewSecret()
@@ -109,7 +114,8 @@ func (s *Server) begin(w http.ResponseWriter, r *http.Request, flow string) (sig
 	}
 
 	st := signInState{Flow: flow, State: state.Reveal(), Verifier: verifier.Reveal(), Nonce: nonce.Reveal(),
-		Return: returnPath(r.URL.Query().Get("return")), Expires: s.opts.Now().Add(signInLife).Unix()}
+		Return: returnPath(r.URL.Query().Get("return")), Expires: s.opts.Now().Add(signInLife).Unix(),
+		Session: session}
 
 	sealed, err := s.seal(st)
 	if err != nil {
@@ -123,13 +129,13 @@ func (s *Server) begin(w http.ResponseWriter, r *http.Request, flow string) (sig
 	return st, true
 }
 
-// returned is the sign-in a callback finishes, checked before anything is asked
-// of anyone: the sealed state this process issued, echoed by the provider, and a
-// code. The sign-in cookie is cleared whatever the outcome.
-func (s *Server) returned(w http.ResponseWriter, r *http.Request, flow string) (signInState, string, bool) {
+// returned is the sign-in a callback finishes, of one of flows, checked before
+// anything is asked of anyone: the sealed state this process issued, echoed by
+// the provider, and a code. The sign-in cookie is cleared whatever the outcome.
+func (s *Server) returned(w http.ResponseWriter, r *http.Request, flows ...string) (signInState, string, bool) {
 	http.SetCookie(w, s.cookies.ClearSignIn())
 
-	st, ok := s.unseal(r, flow)
+	st, ok := s.unseal(r, flows...)
 	q := r.URL.Query()
 
 	switch {
@@ -157,7 +163,7 @@ func (s *Server) githubStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	st, ok := s.begin(w, r, "github")
+	st, ok := s.begin(w, r, "github", "")
 	if !ok {
 		return
 	}
@@ -179,8 +185,15 @@ func (s *Server) githubCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	st, code, ok := s.returned(w, r, "github")
+	// ONE CALLBACK FOR BOTH, since the sign-in App registers one: which flow came
+	// back is what this process sealed, never anything the request says.
+	st, code, ok := s.returned(w, r, "github", flowLink)
 	if !ok {
+		return
+	}
+	if st.Flow == flowLink {
+		s.linkCallback(w, r, st, code)
+
 		return
 	}
 
@@ -226,19 +239,25 @@ func (s *Server) githubCallback(w http.ResponseWriter, r *http.Request) {
 	p := webauth.Principal{Kind: webauth.KindGitHub, Issuer: "github", Subject: strings.ToLower(user.Login),
 		SubjectID: strconv.FormatInt(user.ID, 10), DisplayName: user.Name}
 
-	s.startSession(w, r, p, scope, now.Add(s.opts.Lifetime), token, st.Return)
+	s.startSession(w, r, p, scope, now.Add(s.opts.Lifetime), token, st.Return, false)
 }
 
-// oidcStart sends a browser to a configured issuer to sign in.
+// oidcStart sends a browser to a configured issuer to sign in, or for an issuer
+// whose proxy is in front of the edge, signs the person in from its assertion.
 func (s *Server) oidcStart(w http.ResponseWriter, r *http.Request) {
 	issuer, ok := s.issuerRoute(r.PathValue("name"))
-	if !ok || !issuer.Verifier.CanSignIn() {
+	switch {
+	case ok && issuer.Assertion != nil:
+		s.assertionSignIn(w, r, issuer)
+
+		return
+	case !ok || !issuer.Verifier.CanSignIn():
 		api.WriteError(w, http.StatusNotFound, api.CodeNotFound, "no issuer signs people in by that name here")
 
 		return
 	}
 
-	st, ok := s.begin(w, r, "oidc:"+issuer.Route)
+	st, ok := s.begin(w, r, "oidc:"+issuer.Route, "")
 	if !ok {
 		return
 	}
@@ -262,7 +281,7 @@ func (s *Server) oidcStart(w http.ResponseWriter, r *http.Request) {
 // no later than that token.
 func (s *Server) oidcCallback(w http.ResponseWriter, r *http.Request) {
 	issuer, ok := s.issuerRoute(r.PathValue("name"))
-	if !ok || !issuer.Verifier.CanSignIn() {
+	if !ok || !issuer.Verifier.CanSignIn() || issuer.Assertion != nil {
 		api.WriteError(w, http.StatusNotFound, api.CodeNotFound, "no issuer signs people in by that name here")
 
 		return
@@ -313,7 +332,7 @@ func (s *Server) oidcCallback(w http.ResponseWriter, r *http.Request) {
 	p := webauth.Principal{Kind: webauth.KindOIDC, Issuer: issuer.Verifier.Name(), Subject: claims.Subject,
 		DisplayName: claims.Name}
 
-	s.startSession(w, r, p, scope, expires, github.UserToken{}, st.Return)
+	s.startSession(w, r, p, scope, expires, github.UserToken{}, st.Return, issuer.LinkGitHub)
 }
 
 // oidcCallbackURL is where an issuer sends a browser back to.
@@ -334,9 +353,13 @@ func (s *Server) issuerRoute(name string) (Issuer, bool) {
 
 // startSession writes a session for a proved sign-in, holds its grant, sets its
 // cookies and sends the browser on. A session that cannot be written is refused
-// as could-not-tell; nobody is signed in without a row.
+// as could-not-tell; nobody is signed in without a row. carryLink, for an
+// issuer that lets its people link GitHub, writes the session with the link its
+// subject made, read in the same transaction, and never without it: a link that
+// could not be read refuses the sign-in rather than sign the person in as nobody
+// at GitHub.
 func (s *Server) startSession(w http.ResponseWriter, r *http.Request, p webauth.Principal, scope webauth.Scope,
-	expires time.Time, token github.UserToken, back string,
+	expires time.Time, token github.UserToken, back string, carryLink bool,
 ) {
 	now := s.opts.Now()
 
@@ -349,9 +372,20 @@ func (s *Server) startSession(w http.ResponseWriter, r *http.Request, p webauth.
 		return
 	}
 
-	if err := s.opts.Store.Create(r.Context(), NewSession{ID: id, TokenHash: secret.Hash(), CSRFHash: csrf.Hash(),
-		Kind: p.Kind, Issuer: p.Issuer, Subject: p.Subject, SubjectID: p.SubjectID, DisplayName: p.DisplayName,
-		CreatedAt: now, ExpiresAt: expires}); err != nil {
+	row := NewSession{ID: id, TokenHash: secret.Hash(), CSRFHash: csrf.Hash(), Kind: p.Kind, Issuer: p.Issuer,
+		Subject: p.Subject, SubjectID: p.SubjectID, DisplayName: p.DisplayName, CreatedAt: now, ExpiresAt: expires}
+
+	var err error
+	if carryLink {
+		var linked GitHubLink
+		linked, err = s.opts.Store.CreateLinked(r.Context(), row)
+		if err == nil && linked.ID > 0 {
+			p.LinkedID, p.LinkedLogin = strconv.FormatInt(linked.ID, 10), linked.Login
+		}
+	} else {
+		err = s.opts.Store.Create(r.Context(), row)
+	}
+	if err != nil {
 		s.opts.Log.Warn("a session could not be written", "error", err)
 		api.WriteError(w, http.StatusServiceUnavailable, api.CodeUnavailable,
 			"the session could not be kept just now; sign in again")
@@ -366,7 +400,10 @@ func (s *Server) startSession(w http.ResponseWriter, r *http.Request, p webauth.
 	http.SetCookie(w, s.cookies.CSRF(csrf, now, expires))
 	s.opts.Log.Info("signed in", "kind", p.Kind, "subject", p.Subject, "session", id)
 
-	http.Redirect(w, r, s.opts.Origin+back, http.StatusSeeOther)
+	// THIS ORIGIN AND A PATH ON IT, AND NOTHING ELSE: every caller passes back
+	// through returnPath, which admits a path beginning with one slash and
+	// refuses a scheme-relative one, a backslash and a control character.
+	http.Redirect(w, r, s.opts.Origin+returnPath(back), http.StatusSeeOther) //nolint:gosec // G710: the target is this origin, the path one returnPath admitted, never another host
 }
 
 // refuseSignIn answers a sign-in that failed at a read: a refusal the provider

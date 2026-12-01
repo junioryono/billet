@@ -7,7 +7,9 @@ The edge is the control plane's listener for browsers and programs: people sign 
 | Route | Who | What |
 |---|---|---|
 | `GET /auth/github/start`, `/auth/github/callback` | anyone | sign in with the deployment's sign-in GitHub App |
-| `GET /auth/oidc/<name>/start`, `/auth/oidc/<name>/callback` | anyone | sign in through a configured OpenID Connect issuer that has a client |
+| `GET /auth/oidc/<name>/start`, `/auth/oidc/<name>/callback` | anyone | sign in through a configured OpenID Connect issuer that has a client; for an issuer with an `assertion`, `start` signs the person in at once from the token the proxy in front of the edge put on the request, and there is no callback |
+| `GET /auth/link/github`, `POST /auth/link/github` | a browser an issuer with `link_github` signed in | the page, and its form, that link the person's GitHub account through the sign-in App; the post needs the public origin in `Origin` and the page's form token or the session's CSRF token in `X-Billet-CSRF`, and comes back through `/auth/github/callback` |
+| `POST /auth/link/github/remove` | the same | remove the person's link, which ends every session of theirs; the same `Origin` and token |
 | `POST /auth/sign-out` | a signed-in browser | end its session; needs the public origin in `Origin` and the session's CSRF token in `X-Billet-CSRF` |
 | `GET /api/v1/session` | a session or a bearer token | who the request is for and which repositories they see |
 | `GET /api/v1/jobs` | a session or a bearer token | the jobs they may see, newest assignment first, narrowed by `repository`, `workflow`, `tier`, `since` and `until`, a page of `limit` (at most 200) at a time, continued by `cursor` |
@@ -58,6 +60,37 @@ An issuer under `server.edge.oidc` signs its subjects in, and programs present i
 ```
 
 A bearer token must be signed by the issuer (RS256, ES256 or EdDSA), name `audience` in `aud`, and be unexpired; an ID token from a browser sign-in names `client_id` instead. Leave `client_id` out for an issuer that only vouches for programs.
+
+## Behind Cloudflare Access
+
+An identity-aware proxy in front of the edge signs people in itself and puts a token it signed on every request it lets through. Cloudflare Access is one, and was measured ([the sign-in record](../reference/records/sign-in.md)): its team domain is an OpenID Connect issuer, so it is configured as one, with an `assertion` naming where Access puts its token:
+
+```yaml
+    oidc:
+      - name: access
+        issuer: https://<team>.cloudflareaccess.com
+        audience: <the application's AUD tag>
+        assertion: {header: Cf-Access-Jwt-Assertion, cookie: CF_Authorization}
+        link_github: true
+        grant: {owners: [acme]}
+```
+
+`issuer` is the team domain exactly, with no trailing slash, and `audience` is the Access application's Application Audience (AUD) tag, under its settings. A person reaching the edge through Access signs in at `/auth/oidc/access/start` (add `?return=/somewhere` to come back to a page), with no further prompt: billet verifies the token Access sent against the team's keys, for that audience, and starts an ordinary session. Every later request of that session must come through Access with a token for the same person; one that does not is refused, so a session cookie carried to the edge's own address, past Access, does nothing. A session ends no later than the Access session its token came from.
+
+What ends a person's access: revoking their Access session (or the application's tokens) sends their next request back to Access's sign-in, and `billet sessions revoke` ends their billet sessions. Changing the application's policy alone does not: Access judges the policy at sign-in, and an open Access session goes on until it expires (measured 2026-12-01). To remove somebody at once, revoke them in Access and here.
+
+Keep the edge reachable only through Access (a Cloudflare Tunnel to a loopback `listen`, for instance), and with `public_url` the Access application's hostname. A service token's requests carry a token with no subject, which signs nobody in; programs use bearer tokens, and `billet ws` (#517) carries Access's credential beside billet's own.
+
+## Linking a GitHub account
+
+A person an issuer signed in is known by the issuer's subject, while workspaces decide by a GitHub identity proved able to write the repository. With `link_github` on their issuer, and `server.edge.github` configured, the person opens `/auth/link/github` while signed in, confirms, and is sent to GitHub to prove an account through the sign-in App; when GitHub names them and they see at least one served repository, the link is written and their session counts as that GitHub person from then on, as does every later sign-in of theirs. What they see of jobs stays their issuer's `grant`. The sign-in App's one callback serves both GitHub sign-in and linking, so nothing more is registered with GitHub, and a private sign-in App works as long as the person's GitHub account can see it (see the visibility advice above).
+
+```console
+$ billet sessions links
+$ billet sessions unlink --subject <sub> --issuer https://<team>.cloudflareaccess.com
+```
+
+One GitHub account is linked to one identity at an issuer: a second identity claiming it is refused. Linking again replaces the link and signs out the person's other sessions. Unlinking, by the person or by `billet sessions unlink`, removes the link and ends every session of theirs. A link holds no GitHub credential, so a linked person cannot approve a token for a program, which still needs a GitHub sign-in.
 
 ## Sessions and revoking them
 

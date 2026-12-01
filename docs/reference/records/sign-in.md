@@ -62,6 +62,10 @@ Measured 2026-12-01. The public half from the shared Linux test host against a t
 | billet's `internal/oidc`, unchanged, issuer the team domain and audience the AUD tag | Accepted it, with its subject, the email as its name, and its expiry. Refused it for another audience and with its signature altered. A required claim of `type` `app` held. |
 | A policy changed to stop admitting the signed-in person | Their open session went on reaching the origin with a valid token 15 seconds and 75 seconds later. Access judges a policy at sign-in. |
 | The application's tokens revoked (`POST /access/apps/{id}/revoke_tokens`, 202) | The next request was sent back to the team's sign-in; the origin saw nothing. |
+| `billet server` from this change behind the application, its edge on loopback, the team configured as an issuer with an `assertion` and `link_github`, the sign-in App beside it | `/auth/oidc/access/start` signed the person in at once; `/api/v1/session` named an `oidc` session for Access's subject, the email as its name, the issuer's grant as its scope, and the session lifetime (12 hours) as its end, the token's being later. `/api/v1/jobs` answered. |
+| Linking, on that control plane | The link page's form posted (its Origin and form token accepted), GitHub approved the organisation's owner without a prompt, and the callback came back to the same session: `/api/v1/session` then named the GitHub login and id, `linked` true, its scope unchanged. `billet sessions links` and `list` showed the link. |
+| `billet sessions revoke --subject <sub> --issuer <team>`, then a sign-in | The revoked session's next request was refused; a new sign-in through Access carried the link from the ledger. |
+| `billet sessions unlink`, then a sign-in | The link was removed and the session ended; its next request was refused, and a new sign-in came back unlinked. |
 
 ## Not yet measured
 

@@ -1,0 +1,340 @@
+package edge
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/junioryono/billet/internal/oidc"
+)
+
+// The header and cookie the proxy in these tests puts its token in: Cloudflare
+// Access's, as measured 2026-12-01.
+const (
+	proxyHeader = "Cf-Access-Jwt-Assertion"
+	proxyCookie = "CF_Authorization"
+)
+
+// tokenIssuer is an identity-aware proxy's issuer: it vouches for exactly the
+// tokens it was given, refuses every other, and can be made could-not-tell.
+type tokenIssuer struct {
+	mu       sync.Mutex
+	name     string
+	tokens   map[string]oidc.Claims
+	err      error
+	verified int
+}
+
+func (f *tokenIssuer) Name() string    { return f.name }
+func (f *tokenIssuer) CanSignIn() bool { return false }
+
+func (f *tokenIssuer) Verify(_ context.Context, raw string, _ time.Time) (oidc.Claims, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.verified++
+	if f.err != nil {
+		return oidc.Claims{}, f.err
+	}
+	c, ok := f.tokens[raw]
+	if !ok {
+		return oidc.Claims{}, oidc.ErrRefused
+	}
+
+	return c, nil
+}
+
+func (f *tokenIssuer) AuthorizeURL(context.Context, string, string, string, string, time.Time) (string, error) {
+	return "", errors.New("a proxy's issuer has no sign-in page")
+}
+
+func (f *tokenIssuer) Exchange(context.Context, string, string, string, string, time.Time) (oidc.Claims, error) {
+	return oidc.Claims{}, errors.New("a proxy's issuer has no sign-in page")
+}
+
+func (f *tokenIssuer) set(edit func(*tokenIssuer)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	edit(f)
+}
+
+func (f *tokenIssuer) asked() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return f.verified
+}
+
+// newProxyRig is a rig whose edge also trusts a proxy's issuer, vouching for
+// Ursula (tok-ursula, 24 hours), Victor (tok-victor) and Ursula again on a token
+// that lasts an hour (tok-short).
+func newProxyRig(t *testing.T) *rig {
+	t.Helper()
+
+	r := newRig(t, nil)
+	now := r.clock.Now()
+	r.proxy = &tokenIssuer{name: "https://acme.cloudflareaccess.com", tokens: map[string]oidc.Claims{
+		"tok-ursula": {Subject: "u-1", Name: "ursula@example.com", Email: "ursula@example.com",
+			Expiry: now.Add(24 * time.Hour)},
+		"tok-victor": {Subject: "u-2", Name: "victor@example.com", Email: "victor@example.com",
+			Expiry: now.Add(24 * time.Hour)},
+		"tok-short": {Subject: "u-1", Name: "ursula@example.com", Expiry: now.Add(time.Hour)},
+	}}
+	r.elsewhere = &tokenIssuer{name: "https://elsewhere.example", tokens: map[string]oidc.Claims{
+		"tok-anything": {Subject: "e-1", Expiry: now.Add(time.Hour)},
+	}}
+	r.restart(t.Context(), r.clock.Now)
+
+	return r
+}
+
+// through is a request coming through the proxy with token in its header.
+func through(token string) func(*http.Request) {
+	return func(req *http.Request) { req.Header.Set(proxyHeader, token) }
+}
+
+// both is a request carrying a browser's session and coming through the proxy.
+func both(b signedIn, token string) func(*http.Request) {
+	return func(req *http.Request) {
+		b.send(req)
+		req.Header.Set(proxyHeader, token)
+	}
+}
+
+// proxySignIn is a browser signed in through the proxy with token.
+func (r *rig) proxySignIn(token string) signedIn {
+	r.t.Helper()
+
+	rec := r.do(http.MethodGet, "/auth/oidc/access/start?return=/jobs", through(token))
+	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != origin+"/jobs" {
+		r.t.Fatalf("a sign-in through the proxy: %d %s %s", rec.Code, rec.Header().Get("Location"), rec.Body)
+	}
+	c := cookiesOf(rec)
+	s, csrf := c["__Host-billet-session"], c["__Host-billet-csrf"]
+	if s == nil || !s.HttpOnly || !s.Secure || csrf == nil {
+		r.t.Fatalf("session cookies %+v and %+v", s, csrf)
+	}
+
+	return signedIn{session: s.Value, csrf: csrf.Value}
+}
+
+// whoIs is what /api/v1/who answered a request.
+func whoIs(t *testing.T, rec *http.Response) map[string]any {
+	t.Helper()
+
+	var out map[string]any
+	if err := json.NewDecoder(rec.Body).Decode(&out); err != nil {
+		t.Fatalf("decode the answer: %v", err)
+	}
+
+	return out
+}
+
+// A PROXY'S TOKEN SIGNS A PERSON IN AT ITS ISSUER'S START, AT ONCE: no redirect
+// to the issuer, an ordinary session with its cookie and CSRF token, the issuer's
+// grant, and an end no later than the token's.
+func TestAProxysTokenSignsAPersonIn(t *testing.T) {
+	t.Parallel()
+
+	r := newProxyRig(t)
+	b := r.proxySignIn("tok-ursula")
+
+	row := r.store.only()
+	if row.Kind != "oidc" || row.Issuer != "https://acme.cloudflareaccess.com" || row.Subject != "u-1" ||
+		row.DisplayName != "ursula@example.com" || !row.ExpiresAt.Equal(r.clock.Now().Add(12*time.Hour)) {
+		t.Fatalf("the session = %+v; want Ursula's, by the issuer, for the session lifetime", row)
+	}
+
+	rec := r.do(http.MethodGet, "/api/v1/who", both(b, "tok-ursula"))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("a request of the session: %d %s", rec.Code, rec.Body)
+	}
+	who := whoIs(t, rec.Result())
+	if who["subject"] != "u-1" || fmt.Sprint(who["repositories"]) != "[acme/infra]" || who["github"] != "" {
+		t.Errorf("the request is for %v; want Ursula, seeing the issuer's grant, no GitHub person", who)
+	}
+
+	// NO LONGER THAN THE TOKEN: one that ends sooner than the lifetime ends the
+	// session with it.
+	short := newProxyRig(t)
+	short.proxySignIn("tok-short")
+	if got := short.store.only().ExpiresAt; !got.Equal(short.clock.Now().Add(time.Hour)) {
+		t.Errorf("a session from a token lasting an hour expires at %s; want with the token", got)
+	}
+}
+
+// A SIGN-IN THE PROXY'S TOKEN DOES NOT PROVE WRITES NOTHING: none, two, one the
+// issuer refuses, one it cannot be asked about, one already expired, and one
+// whose issuer's grant covers nothing served; and the issuer has no callback.
+func TestAProxySignInThatProvesNothingWritesNothing(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		route  string
+		edit   func(*http.Request)
+		issuer func(*tokenIssuer)
+		status int
+		code   string
+	}{
+		"no token": {"/auth/oidc/access/start", nil, nil, http.StatusUnauthorized, "unauthenticated"},
+		"two headers": {"/auth/oidc/access/start", func(req *http.Request) {
+			req.Header.Add(proxyHeader, "tok-ursula")
+			req.Header.Add(proxyHeader, "tok-victor")
+		}, nil, http.StatusBadRequest, "bad_request"},
+		"two cookies and no header": {"/auth/oidc/access/start", func(req *http.Request) {
+			req.Header.Set("Cookie", proxyCookie+"=tok-ursula; "+proxyCookie+"=tok-victor")
+		}, nil, http.StatusBadRequest, "bad_request"},
+		"a token the issuer refuses": {"/auth/oidc/access/start", through("tok-forged"), nil,
+			http.StatusForbidden, "forbidden"},
+		"an issuer that cannot be asked": {"/auth/oidc/access/start", through("tok-ursula"),
+			func(f *tokenIssuer) { f.err = fmt.Errorf("%w: down", oidc.ErrUnavailable) },
+			http.StatusServiceUnavailable, "unavailable"},
+		"an expired token": {"/auth/oidc/access/start", through("tok-ursula"), func(f *tokenIssuer) {
+			c := f.tokens["tok-ursula"]
+			c.Expiry = time.Unix(1, 0)
+			f.tokens["tok-ursula"] = c
+		}, http.StatusForbidden, "forbidden"},
+		"a grant covering nothing served": {"/auth/oidc/elsewhere/start", through("tok-anything"), nil,
+			http.StatusForbidden, "forbidden"},
+		"the callback": {"/auth/oidc/access/callback?code=x&state=y", through("tok-ursula"), nil,
+			http.StatusNotFound, "not_found"},
+	} {
+		r := newProxyRig(t)
+		if tc.issuer != nil {
+			r.proxy.set(tc.issuer)
+		}
+
+		rec := r.do(http.MethodGet, tc.route, tc.edit)
+		if rec.Code != tc.status || codeOf(rec) != tc.code {
+			t.Errorf("%s: %d %s; want %d %s", name, rec.Code, rec.Body, tc.status, tc.code)
+		}
+		if r.store.created != 0 || cookiesOf(rec)["__Host-billet-session"] != nil {
+			t.Errorf("%s: a session was written or set", name)
+		}
+	}
+
+	// THE COOKIE ALONE SIGNS IN WHEN NO HEADER CAME.
+	r := newProxyRig(t)
+	rec := r.do(http.MethodGet, "/auth/oidc/access/start", func(req *http.Request) {
+		req.Header.Set("Cookie", proxyCookie+"=tok-ursula")
+	})
+	if rec.Code != http.StatusSeeOther || r.store.created != 1 {
+		t.Errorf("a sign-in from the cookie alone: %d %s", rec.Code, rec.Body)
+	}
+}
+
+// A SESSION THE PROXY'S TOKEN MADE IS HELD TO IT ON EVERY REQUEST: without the
+// proxy's token, or with one the issuer refuses, the request is refused and the
+// browser's cookies kept; with another person's, refused and cleared; with an
+// issuer that cannot be asked, could-not-tell. None of these ends the session.
+func TestASessionMadeFromAProxysTokenIsHeldToIt(t *testing.T) {
+	t.Parallel()
+
+	r := newProxyRig(t)
+	b := r.proxySignIn("tok-ursula")
+
+	for name, tc := range map[string]struct {
+		edit    func(*http.Request)
+		issuer  func(*tokenIssuer)
+		status  int
+		message string
+		clears  bool
+	}{
+		"no token": {b.send, nil, http.StatusUnauthorized, "did not come through it", false},
+		"two tokens": {func(req *http.Request) {
+			b.send(req)
+			req.Header.Add(proxyHeader, "tok-ursula")
+			req.Header.Add(proxyHeader, "tok-ursula")
+		}, nil, http.StatusUnauthorized, "did not come through it", false},
+		"a token the issuer refuses": {both(b, "tok-forged"), nil, http.StatusUnauthorized,
+			"not one its issuer vouches for", false},
+		"another person's token": {both(b, "tok-victor"), nil, http.StatusUnauthorized,
+			"somebody other than the session's person", true},
+		"an issuer that cannot be asked": {both(b, "tok-ursula"),
+			func(f *tokenIssuer) { f.err = fmt.Errorf("%w: down", oidc.ErrUnavailable) },
+			http.StatusServiceUnavailable, "could not be checked", false},
+	} {
+		if tc.issuer != nil {
+			r.proxy.set(tc.issuer)
+		}
+
+		rec := r.do(http.MethodGet, "/api/v1/who", tc.edit)
+		cleared := cookiesOf(rec)["__Host-billet-session"] != nil
+		if rec.Code != tc.status || !strings.Contains(rec.Body.String(), tc.message) || cleared != tc.clears {
+			t.Errorf("%s: %d %s, cookies cleared %v; want %d saying %q, cleared %v", name, rec.Code, rec.Body,
+				cleared, tc.status, tc.message, tc.clears)
+		}
+
+		r.proxy.set(func(f *tokenIssuer) { f.err = nil })
+		if rec := r.do(http.MethodGet, "/api/v1/who", both(b, "tok-ursula")); rec.Code != http.StatusOK {
+			t.Fatalf("after %s, the session's own request: %d %s; want it standing", name, rec.Code, rec.Body)
+		}
+	}
+
+	if !r.store.only().EndedAt.IsZero() {
+		t.Error("a refused request ended the session")
+	}
+}
+
+// A SESSION OF ANOTHER KIND IS NOT HELD TO A PROXY'S TOKEN, and asks the proxy's
+// issuer nothing: a GitHub person's session is served without one.
+func TestAGitHubSessionAsksTheProxyNothing(t *testing.T) {
+	t.Parallel()
+
+	r := newProxyRig(t)
+	b := r.signIn()
+
+	if rec := r.do(http.MethodGet, "/api/v1/who", b.send); rec.Code != http.StatusOK {
+		t.Fatalf("a GitHub person's request with no proxy token: %d %s", rec.Code, rec.Body)
+	}
+	if n := r.proxy.asked(); n != 0 {
+		t.Errorf("the proxy's issuer was asked %d times about a GitHub person's session", n)
+	}
+}
+
+// A PROXY'S TOKEN IS NEVER A CREDENTIAL ON ITS OWN: alone it authenticates no
+// API request, beside a bearer token it is not a second credential, and beside a
+// session cookie it does not stand in for the CSRF token a mutation needs.
+func TestAProxysTokenIsNeverACredentialAlone(t *testing.T) {
+	t.Parallel()
+
+	r := newProxyRig(t)
+
+	alone := r.do(http.MethodGet, "/api/v1/who", through("tok-ursula"))
+	if alone.Code != http.StatusUnauthorized || !strings.Contains(alone.Body.String(), "sign in, or present") {
+		t.Errorf("an API request with the proxy's token alone: %d %s; want no credential", alone.Code, alone.Body)
+	}
+
+	r.issuer.mu.Lock()
+	r.issuer.claims.Expiry = r.clock.Now().Add(time.Hour)
+	r.issuer.mu.Unlock()
+
+	claims, err := json.Marshal(map[string]any{"iss": "https://idp.example.com", "sub": "u-9"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bearer := "e30." + base64.RawURLEncoding.EncodeToString(claims) + ".sig"
+	beside := r.do(http.MethodGet, "/api/v1/who", func(req *http.Request) {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+		req.Header.Set(proxyHeader, "tok-ursula")
+	})
+	if beside.Code != http.StatusOK || whoIs(t, beside.Result())["subject"] != "u-1" {
+		t.Errorf("an issuer's bearer token beside the proxy's: %d %s; want the bearer's person served",
+			beside.Code, beside.Body)
+	}
+
+	b := r.proxySignIn("tok-ursula")
+	post := r.do(http.MethodPost, "/api/v1/who", func(req *http.Request) {
+		both(b, "tok-ursula")(req)
+		req.Header.Set("Origin", origin)
+	})
+	if post.Code != http.StatusForbidden || !strings.Contains(post.Body.String(), "X-Billet-CSRF") {
+		t.Errorf("a mutation with the session and the proxy's token but no CSRF token: %d %s", post.Code, post.Body)
+	}
+}

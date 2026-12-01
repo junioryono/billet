@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -162,7 +163,7 @@ func (s *Server) authenticate(r *http.Request) authentication {
 
 		return authentication{grant: g, perRequest: true, refused: refused}
 	case hasSession:
-		g, csrf, refused := s.session(r.Context(), token)
+		g, csrf, refused := s.session(r, token)
 
 		return authentication{grant: g, csrfHash: csrf, refused: refused}
 	}
@@ -238,8 +239,11 @@ func (s *Server) issuerNamed(iss string) (Issuer, bool) {
 // session is a session token's grant: the row read at every request, so a
 // session ended anywhere is refused on its next request, and the grant this
 // process holds for it, read again from GitHub once it is older than the
-// recheck.
-func (s *Server) session(ctx context.Context, token webauth.Secret) (*webauth.Grant, string, *refusal) {
+// recheck. A session an issuer with an assertion made is held to a matching
+// assertion on the request.
+func (s *Server) session(r *http.Request, token webauth.Secret) (*webauth.Grant, string, *refusal) {
+	ctx := r.Context()
+
 	row, err := s.opts.Store.Read(ctx, token.Hash())
 	switch {
 	case errors.Is(err, ErrNoSession):
@@ -260,6 +264,10 @@ func (s *Server) session(ctx context.Context, token webauth.Secret) (*webauth.Gr
 	l, ok := s.liveFor(&row)
 	if !ok {
 		return nil, "", refuseSignInAgain
+	}
+
+	if refused := s.holdsAssertion(r, &row); refused != nil {
+		return nil, "", refused
 	}
 
 	if row.Kind == webauth.KindGitHub {
@@ -322,8 +330,15 @@ func (s *Server) liveFor(row *Session) (*live, bool) {
 
 // principalOf is who a session row is for.
 func principalOf(row *Session) webauth.Principal {
-	return webauth.Principal{Kind: row.Kind, Issuer: row.Issuer, Subject: row.Subject, SubjectID: row.SubjectID,
+	p := webauth.Principal{Kind: row.Kind, Issuer: row.Issuer, Subject: row.Subject, SubjectID: row.SubjectID,
 		DisplayName: row.DisplayName, SessionID: row.ID}
+	// A LINK IS AN ISSUER'S SUBJECT'S ALONE: a GitHub person's row never carries
+	// one, and one that somehow did is not read.
+	if row.Kind == webauth.KindOIDC && row.Linked.ID > 0 && row.Linked.Login != "" {
+		p.LinkedID, p.LinkedLogin = strconv.FormatInt(row.Linked.ID, 10), row.Linked.Login
+	}
+
+	return p
 }
 
 // recheckBudget bounds one recheck, which may refresh a token and read every

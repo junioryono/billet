@@ -236,6 +236,14 @@
             "description": "ExpiresAt is when the authentication ends, RFC 3339.",
             "type": "string"
           },
+          "github_id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "github_login": {
+            "description": "GitHubLogin and GitHubID are the GitHub person the request counts as: a GitHub person themselves, or the account an issuer's subject linked (ADR-036). Absent for anybody else.",
+            "type": "string"
+          },
           "issuer": {
             "description": "Issuer is \"github\", or the issuer's identifier.",
             "type": "string"
@@ -243,6 +251,10 @@
           "kind": {
             "description": "Kind is how they were authenticated: github or oidc.",
             "type": "string"
+          },
+          "linked": {
+            "description": "Linked says an issuer's subject counts as GitHubLogin through a link.",
+            "type": "boolean"
           },
           "scope": {
             "allOf": [
@@ -265,6 +277,7 @@
           "expires_at",
           "issuer",
           "kind",
+          "linked",
           "scope",
           "session_id",
           "subject"

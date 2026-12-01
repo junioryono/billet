@@ -70,6 +70,8 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **A cursor shows nothing of the rows it passed.**
 - **What a repository reader is not shown is one list.**
 - **An issuer is three answers, its keys expire, and nothing holds a lock across a request to it.**
+- **A proxy's assertion is never a credential on its own, and holds a session it made on every request.**
+- **A link is written only after GitHub proves the account in a flow begun from, and returning to, the session it links.**
 - **Every credential renders `[redacted]`.**
 - **A shared read recovers its own panic, and backs off from it.**
 
