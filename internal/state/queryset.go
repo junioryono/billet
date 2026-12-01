@@ -331,7 +331,7 @@ type ReadOps interface {
 		arg ledgerdb.ListWorkspaceSecretsParams) ([]ledgerdb.ListWorkspaceSecretsRow, error)
 	ReadWorkspaceSecret(ctx context.Context, id string) (ledgerdb.ReadWorkspaceSecretRow, error)
 	ReadWorkspaceSecretAndReach(ctx context.Context, id string) ([]ledgerdb.ReadWorkspaceSecretAndReachRow, error)
-	// Workspace secrets' outside sources (migration 97, #1008).
+	// Workspace secrets' outside sources (migration 99, #1008).
 	FindWorkspaceSecretSource(ctx context.Context, arg ledgerdb.FindWorkspaceSecretSourceParams) (string, error)
 	ReadWorkspaceSecretSource(ctx context.Context, id string) (ledgerdb.WorkspaceSecretSource, error)
 	ListWorkspaceSecretSources(ctx context.Context,
@@ -350,6 +350,20 @@ type ReadOps interface {
 	ListSealingKeys(ctx context.Context) ([]ledgerdb.SealingKey, error)
 	ReadSealingDataKey(ctx context.Context, arg ledgerdb.ReadSealingDataKeyParams) (ledgerdb.ReadSealingDataKeyRow,
 		error)
+	// Applications and their keys (migration 98, #1025).
+	ReadApplication(ctx context.Context, applicationID string) (ledgerdb.Application, error)
+	ReadStandingApplicationNamed(ctx context.Context, name string) (ledgerdb.Application, error)
+	ListApplications(ctx context.Context, maxRows int64) ([]ledgerdb.Application, error)
+	CountStandingApplicationKeys(ctx context.Context, arg ledgerdb.CountStandingApplicationKeysParams) (int64, error)
+	ReadApplicationKey(ctx context.Context, keyID string) (ledgerdb.ReadApplicationKeyRow, error)
+	ReadApplicationKeyByHash(ctx context.Context, keyHash string) (ledgerdb.ReadApplicationKeyByHashRow, error)
+	ListApplicationKeys(ctx context.Context,
+		arg ledgerdb.ListApplicationKeysParams) ([]ledgerdb.ListApplicationKeysRow, error)
+	ListStandingApplicationKeysNamed(ctx context.Context, prefix string) ([]string, error)
+	ListApplicationKeysEndedSince(ctx context.Context,
+		arg ledgerdb.ListApplicationKeysEndedSinceParams) ([]ledgerdb.ListApplicationKeysEndedSinceRow, error)
+	ListApplicationEvents(ctx context.Context,
+		arg ledgerdb.ListApplicationEventsParams) ([]ledgerdb.ApplicationEvent, error)
 }
 
 // WriteOps is ReadOps plus every generated query that mutates.
@@ -580,6 +594,7 @@ type WriteOps interface {
 	RecordGoldenEvidence(ctx context.Context, arg ledgerdb.RecordGoldenEvidenceParams) (int64, error)
 	RecordNodeWorkspaceCapability(ctx context.Context, arg ledgerdb.RecordNodeWorkspaceCapabilityParams) error
 	RecordWorkspaceActivity(ctx context.Context, arg ledgerdb.RecordWorkspaceActivityParams) (int64, error)
+	SetWorkspaceTokenRefusal(ctx context.Context, arg ledgerdb.SetWorkspaceTokenRefusalParams) (int64, error)
 	RequestWorkspace(ctx context.Context, arg ledgerdb.RequestWorkspaceParams) (int64, error)
 	SetGoldenState(ctx context.Context, arg ledgerdb.SetGoldenStateParams) (int64, error)
 	SetWorkspaceComputePhase(ctx context.Context, arg ledgerdb.SetWorkspaceComputePhaseParams) (int64, error)
@@ -600,7 +615,7 @@ type WriteOps interface {
 	DeleteWorkspaceSecretRepositories(ctx context.Context, secretID string) error
 	InsertWorkspaceSecret(ctx context.Context, arg ledgerdb.InsertWorkspaceSecretParams) error
 	InsertWorkspaceSecretEvent(ctx context.Context, arg ledgerdb.InsertWorkspaceSecretEventParams) error
-	// Workspace secrets' outside sources (migration 97, #1008).
+	// Workspace secrets' outside sources (migration 99, #1008).
 	InsertWorkspaceSecretSource(ctx context.Context, arg ledgerdb.InsertWorkspaceSecretSourceParams) error
 	RemoveWorkspaceSecretSource(ctx context.Context, arg ledgerdb.RemoveWorkspaceSecretSourceParams) (int64, error)
 	SetWorkspaceSecretSourceSync(ctx context.Context, arg ledgerdb.SetWorkspaceSecretSourceSyncParams) (int64, error)
@@ -616,6 +631,15 @@ type WriteOps interface {
 	RewrapSealingDataKey(ctx context.Context, arg ledgerdb.RewrapSealingDataKeyParams) (int64, error)
 	SetSealingKeyState(ctx context.Context, arg ledgerdb.SetSealingKeyStateParams) (int64, error)
 	ShredSealingDataKey(ctx context.Context, arg ledgerdb.ShredSealingDataKeyParams) (int64, error)
+	CreateApplication(ctx context.Context, arg ledgerdb.CreateApplicationParams) error
+	SetApplicationQuotas(ctx context.Context, arg ledgerdb.SetApplicationQuotasParams) (int64, error)
+	RemoveApplication(ctx context.Context, arg ledgerdb.RemoveApplicationParams) (int64, error)
+	CreateApplicationKey(ctx context.Context, arg ledgerdb.CreateApplicationKeyParams) error
+	RevokeApplicationKey(ctx context.Context, arg ledgerdb.RevokeApplicationKeyParams) (int64, error)
+	RevokeApplicationKeysOf(ctx context.Context, arg ledgerdb.RevokeApplicationKeysOfParams) (int64, error)
+	TouchApplicationKey(ctx context.Context, arg ledgerdb.TouchApplicationKeyParams) (int64, error)
+	DeleteApplicationKeysBefore(ctx context.Context, before string) (int64, error)
+	CreateApplicationEvent(ctx context.Context, arg ledgerdb.CreateApplicationEventParams) error
 }
 
 // The generated set must satisfy the whole contract. A query renamed or removed

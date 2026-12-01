@@ -129,6 +129,9 @@ type LeaseStore interface {
 
 // Runner starts and stops the compute for assigned leases.
 type Runner struct {
+	// browsers are the browser sessions' starts this process answered (#1022), each by its
+	// compute, so a launch asked again finds the start it answered and answers it again.
+	browsers browserStarts
 	// purging is set while a background purge of discarded storage runs, so a
 	// sweep starts at most one.
 	purging atomic.Bool

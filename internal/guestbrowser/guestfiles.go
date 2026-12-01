@@ -24,17 +24,26 @@ import (
 // THE BARRIER'S PROOF. proveUnique answers whether the marker at path is a regular file
 // owner owns, opened without following a link and without waiting on a FIFO, in a
 // directory every directory to which owner or root owns and no other account may write,
-// so no one but the barrier could have put it there. Absent, anything else, another
-// owner, or a read that failed: ErrNotUnique, since a guest that cannot show it passed
-// the barrier may be a golden, or a fork not yet made unique.
+// so no one but the barrier could have put it there. Absent, anything else or another
+// owner's: ErrNotUnique, since a guest that cannot show it passed the barrier may be a
+// golden, or a fork not yet made unique. A read that failed is could-not-tell, ErrInternal,
+// and refuses the start as surely, but is never answered as a fork that will not be made
+// unique, which its node would end.
 func proveUnique(path string, owner uint32) error {
-	if trusted(filepath.Dir(path), owner) != nil {
+	switch err := trusted(filepath.Dir(path), owner); {
+	case errors.Is(err, errUntrustedDir), errors.Is(err, fs.ErrNotExist):
 		return ErrNotUnique
+	case err != nil:
+		return ErrInternal
 	}
 
 	f, info, err := regularfile.Open(path, regularfile.Options{NoFollow: true})
-	if err != nil {
+
+	switch {
+	case shownNoProof(err):
 		return ErrNotUnique
+	case err != nil:
+		return ErrInternal
 	}
 
 	_ = f.Close()
@@ -46,6 +55,16 @@ func proveUnique(path string, owner uint32) error {
 
 	return nil
 }
+
+// shownNoProof is whether a proof's open failed on what the name is, not on reading it:
+// nothing there, not a regular file, a link, or a pseudo-filesystem's.
+func shownNoProof(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, regularfile.ErrNotRegular) ||
+		errors.Is(err, syscall.ELOOP) || errors.Is(err, regularfile.ErrUnsupportedFilesystem)
+}
+
+// errUntrustedDir is trusted's refusal of what it read, apart from a read that failed.
+var errUntrustedDir = errors.New("not a directory the engine trusts")
 
 // trusted answers whether dir is an absolute path whose every directory from / down,
 // links refused, root or owner owns (owner is root but in tests) and no other account
@@ -66,11 +85,12 @@ func trusted(dir string, owner uint32) error {
 
 		st, ok := info.Sys().(*syscall.Stat_t)
 		if !ok || !info.IsDir() || (st.Uid != owner && st.Uid != 0) {
-			return errors.New("guestbrowser: " + p + " is not a directory root or the engine's owner owns")
+			return fmt.Errorf("guestbrowser: %s is not a directory root or the engine's owner owns: %w", p,
+				errUntrustedDir)
 		}
 
 		if info.Mode().Perm()&0o022 != 0 && (p == dir || info.Mode()&fs.ModeSticky == 0) {
-			return errors.New("guestbrowser: " + p + " may be written by another account")
+			return fmt.Errorf("guestbrowser: %s may be written by another account: %w", p, errUntrustedDir)
 		}
 
 		if p == "/" {

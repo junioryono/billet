@@ -25,6 +25,31 @@ type AlertRule struct {
 	MutedBy     string
 }
 
+type Application struct {
+	ApplicationID         string
+	Name                  string
+	OwnerID               int64
+	OwnerLogin            string
+	OwnerType             string
+	MaxContexts           int64
+	MaxConcurrentSessions int64
+	MaxSessionsPerMinute  int64
+	CreatedAt             string
+	CreatedBy             string
+	RemovedAt             string
+	RemovedBy             string
+}
+
+type ApplicationEvent struct {
+	ID            string
+	At            string
+	Kind          string
+	ApplicationID string
+	KeyID         string
+	Actor         string
+	Detail        string
+}
+
 type CacheBlock struct {
 	Kind       string
 	ScopeType  string
@@ -356,6 +381,7 @@ type Workspace struct {
 	OrganisationID int64
 	RepositoryID   int64
 	Network        string
+	TokenRefusal   string
 }
 
 type WorkspaceCompute struct {

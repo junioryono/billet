@@ -88,11 +88,15 @@ func (c *Client) DialChannel(ctx context.Context, class nodeapi.ChannelClass) (i
 	return conn, nil
 }
 
-// keepChannel holds this node's interactive relay channel until ctx ends, dialling it
-// again whenever it drops: every stream the plane opens on it is answered by opener and
-// joined to what it reached. Nothing a stream carries is read here, and every stream ends
-// with ctx.
-func keepChannel(ctx context.Context, c *Client, opener StreamOpener, log *slog.Logger, opts mux.Options) {
+// keepChannel holds this node's relay channel of class until ctx ends, dialling it again
+// whenever it drops: every stream the plane opens on it is answered by opener and joined
+// to what it reached. Nothing a stream carries is read here, and every stream ends with
+// ctx.
+func keepChannel(ctx context.Context, c *Client, class nodeapi.ChannelClass, opener StreamOpener, log *slog.Logger,
+	opts mux.Options,
+) {
+	log = log.With("channel", string(class))
+
 	handler := func(ctx context.Context, raw []byte) (io.ReadWriteCloser, error) {
 		var open nodeapi.StreamOpen
 
@@ -110,7 +114,7 @@ func keepChannel(ctx context.Context, c *Client, opener StreamOpener, log *slog.
 	for ctx.Err() == nil {
 		began := time.Now()
 
-		conn, err := c.DialChannel(ctx, nodeapi.ChannelInteractive)
+		conn, err := c.DialChannel(ctx, class)
 		if err != nil {
 			if ctx.Err() != nil {
 				return

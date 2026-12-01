@@ -39,7 +39,7 @@ func (c *stepClock) add(d time.Duration) {
 func secretsAPIAt(t *testing.T, s api.Secrets, c *stepClock) *api.API {
 	t.Helper()
 
-	a, err := api.New(&fakeJobs{}, nil, s, c.Now)
+	a, err := api.New(&fakeJobs{}, nil, s, nil, c.Now)
 	if err != nil {
 		t.Fatal(err)
 	}

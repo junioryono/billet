@@ -62,6 +62,12 @@ type workspaceRecord struct {
 	GatewayMAC string `json:"gateway_mac"`
 	// PreviewPorts are the ports a connection the node opens may reach.
 	PreviewPorts []uint16 `json:"preview_ports,omitempty"`
+	// WorkspaceID and Repository are whose VMM this is, recorded by the host as it
+	// starts it (#1001): a repository token is given only to the jail recorded for the
+	// workspace and the repository it names. Empty on a record from before them, which
+	// is given none.
+	WorkspaceID string `json:"workspace_id,omitempty"`
+	Repository  string `json:"repository,omitempty"`
 }
 
 // workspaceNetwork is a workspace record parsed: what is rendered into commands and
@@ -143,9 +149,14 @@ func (p *Provider) checkWorkspace(ctx context.Context, spec provider.Spec, snaps
 	case spec.Trust != provider.TrustTrusted:
 		return goldenNetwork{}, fmt.Errorf("firecracker: %s is a workspace on a %s tier, and a workspace runs "+
 			"only where it is trusted", spec.Name, spec.Trust)
-	case !spec.Egress.Listed():
+	case spec.Workload != provider.WorkloadBrowser && !spec.Egress.Listed():
 		return goldenNetwork{}, fmt.Errorf("firecracker: %s is a workspace with no network allowlist, and a "+
 			"workspace's egress is always a list", spec.Name)
+	case spec.Workload == provider.WorkloadBrowser && spec.Egress == nil:
+		// A BROWSER SESSION'S EGRESS IS WATCHED, never unnamed: open is egress.Observe,
+		// said on purpose (provider.CheckBrowser refuses a list). Its namespace refuses
+		// every internal range (workspacenet).
+		return goldenNetwork{}, fmt.Errorf("firecracker: %s is a browser session with no network policy", spec.Name)
 	case !p.pool.IsValid():
 		return goldenNetwork{}, fmt.Errorf("firecracker: %s is a workspace, and this node has no "+
 			"node.firecracker.workspace_network to give its veth an address in", spec.Name)
@@ -224,6 +235,7 @@ func (p *Provider) workspaceRecordFor(res resources, network goldenNetwork, spec
 		Link: link.Host, HostAddr: link.HostAddr.String(), NamespaceAddr: link.NamespaceAddr.String(),
 		Address: network.Address, MAC: network.MAC, Gateway: network.Gateway, GatewayMAC: network.GatewayMAC,
 		PreviewPorts: slices.Clone(spec.Workspace.PreviewPorts),
+		WorkspaceID:  spec.Workspace.WorkspaceID, Repository: spec.Workspace.Repository,
 	}
 
 	// PARSED BEFORE IT IS RECORDED, so nothing is written that a teardown or a restart

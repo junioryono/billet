@@ -475,6 +475,11 @@ type resources struct {
 	// Workspace is a workspace's network, nil for a guest on a bridge. Recorded before
 	// any of it is made; its veth is named after Tap's index, which Tap's claim reserves.
 	Workspace *workspaceRecord `json:"workspace,omitempty"`
+	// Browser is the browser session a namespace's fork runs (#1022), recorded with its
+	// namespace before any of it is made: a launch, a finish, a dial or an end of a
+	// browser session judges an instance by it, and one that names another, or none, is
+	// not that session's.
+	Browser string `json:"browser,omitempty"`
 	// Checkout is a workspace's checkout volume, recorded before it is mapped here, so
 	// a teardown lets go of its mapping once the VMM is gone (#976).
 	Checkout string `json:"checkout,omitempty"`

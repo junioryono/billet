@@ -77,6 +77,9 @@ type fakeVMM struct {
 	// many PATCHes of a drive still to come fail.
 	onPatch          func()
 	failDrivePatches int
+	// failMetadataKey refuses every PATCH of /mmds that names this key under
+	// latest/meta-data/billet, and no other.
+	failMetadataKey string
 	// beforeInfo runs as GET / is asked, before it is answered, holding mu, so a test
 	// can choose the state each question is answered with.
 	beforeInfo func()
@@ -126,6 +129,44 @@ func startFakeVMM(t *testing.T, socket, id string) *fakeVMM {
 	t.Cleanup(v.stop)
 
 	return v
+}
+
+// billetKeys is a metadata body's latest/meta-data/billet, nil for none.
+func billetKeys(body map[string]any) map[string]any {
+	latest, ok := body["latest"].(map[string]any)
+	if !ok {
+		return nil
+	}
+
+	meta, ok := latest["meta-data"].(map[string]any)
+	if !ok {
+		return nil
+	}
+
+	billet, ok := meta["billet"].(map[string]any)
+	if !ok {
+		return nil
+	}
+
+	return billet
+}
+
+// namesMetadataKey reports whether a metadata body names key under latest/meta-data/billet.
+func namesMetadataKey(body map[string]any, key string) bool {
+	_, ok := billetKeys(body)[key]
+
+	return ok
+}
+
+// metadataValue is the string a metadata body holds under latest/meta-data/billet/key,
+// "" for none.
+func metadataValue(body map[string]any, key string) string {
+	value, ok := billetKeys(body)[key].(string)
+	if !ok {
+		return ""
+	}
+
+	return value
 }
 
 func (v *fakeVMM) stop() {
@@ -185,6 +226,12 @@ func (v *fakeVMM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	v.puts = append(v.puts, recordedPut{method: r.Method, path: r.URL.Path, body: body})
 	if r.Method == http.MethodPatch && v.onPatch != nil {
 		v.onPatch()
+	}
+	if r.Method == http.MethodPatch && r.URL.Path == "/mmds" && v.failMetadataKey != "" &&
+		namesMetadataKey(body, v.failMetadataKey) {
+		http.Error(w, `{"fault_message":"the metadata store is busy"}`, http.StatusBadRequest)
+
+		return
 	}
 	if r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/drives/") && v.failDrivePatches > 0 {
 		v.failDrivePatches--

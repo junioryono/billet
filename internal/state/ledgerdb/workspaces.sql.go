@@ -619,7 +619,7 @@ const listOpenWorkspaces = `-- name: ListOpenWorkspaces :many
 SELECT id, owner, organisation, repository, name, golden_id, volume, volume_holder, state,
        epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
-       updated_at, destroyed_at, owner_id, organisation_id, repository_id, network
+       updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal
   FROM workspaces
  WHERE state NOT IN ('destroyed', 'failed')
  ORDER BY created_at, id
@@ -665,6 +665,7 @@ func (q *Queries) ListOpenWorkspaces(ctx context.Context) ([]Workspace, error) {
 			&i.OrganisationID,
 			&i.RepositoryID,
 			&i.Network,
+			&i.TokenRefusal,
 		); err != nil {
 			return nil, err
 		}
@@ -913,7 +914,7 @@ const listWorkspaces = `-- name: ListWorkspaces :many
 SELECT id, owner, organisation, repository, name, golden_id, volume, volume_holder, state,
        epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
-       updated_at, destroyed_at, owner_id, organisation_id, repository_id, network
+       updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal
   FROM workspaces
  WHERE (CAST($1 AS BIGINT) = 1 OR state NOT IN ('destroyed', 'failed'))
  ORDER BY created_at DESC, id
@@ -965,6 +966,7 @@ func (q *Queries) ListWorkspaces(ctx context.Context, arg ListWorkspacesParams) 
 			&i.OrganisationID,
 			&i.RepositoryID,
 			&i.Network,
+			&i.TokenRefusal,
 		); err != nil {
 			return nil, err
 		}
@@ -983,7 +985,7 @@ const listWorkspacesOfOwner = `-- name: ListWorkspacesOfOwner :many
 SELECT id, owner, organisation, repository, name, golden_id, volume, volume_holder, state,
        epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
-       updated_at, destroyed_at, owner_id, organisation_id, repository_id, network
+       updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal
   FROM workspaces
  WHERE owner_id = $1 AND owner_id > 0
    AND (CAST($2 AS BIGINT) = 1 OR state NOT IN ('destroyed', 'failed'))
@@ -1038,6 +1040,7 @@ func (q *Queries) ListWorkspacesOfOwner(ctx context.Context, arg ListWorkspacesO
 			&i.OrganisationID,
 			&i.RepositoryID,
 			&i.Network,
+			&i.TokenRefusal,
 		); err != nil {
 			return nil, err
 		}
@@ -1114,7 +1117,7 @@ const readWorkspace = `-- name: ReadWorkspace :one
 SELECT id, owner, organisation, repository, name, golden_id, volume, volume_holder, state,
        epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
-       updated_at, destroyed_at, owner_id, organisation_id, repository_id, network
+       updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal
   FROM workspaces WHERE id = $1
 `
 
@@ -1150,6 +1153,7 @@ func (q *Queries) ReadWorkspace(ctx context.Context, id string) (Workspace, erro
 		&i.OrganisationID,
 		&i.RepositoryID,
 		&i.Network,
+		&i.TokenRefusal,
 	)
 	return i, err
 }
@@ -1483,6 +1487,28 @@ func (q *Queries) SetWorkspaceState(ctx context.Context, arg SetWorkspaceStatePa
 		arg.ID,
 		arg.Epoch,
 	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const setWorkspaceTokenRefusal = `-- name: SetWorkspaceTokenRefusal :execrows
+UPDATE workspaces SET token_refusal = $1
+ WHERE id = $2 AND token_refusal <> $1
+`
+
+type SetWorkspaceTokenRefusalParams struct {
+	TokenRefusal string
+	ID           string
+}
+
+// Why a running workspace has no repository token (#1001), a closed reason code, or
+// empty once one is delivered. An observation, as an activity is: it moves no epoch,
+// so it never fences a decision a controller read the row for, and it is written only
+// when it changes.
+func (q *Queries) SetWorkspaceTokenRefusal(ctx context.Context, arg SetWorkspaceTokenRefusalParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, setWorkspaceTokenRefusal, arg.TokenRefusal, arg.ID)
 	if err != nil {
 		return 0, err
 	}

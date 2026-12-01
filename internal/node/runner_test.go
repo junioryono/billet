@@ -1452,6 +1452,8 @@ type fakeProvider struct {
 	launched   []provider.Spec
 	destroyed  []string
 	destroyErr error
+	// destroyAttempts are every Destroy asked, a refused one among them.
+	destroyAttempts []string
 
 	// asyncTeardown models EC2 rather than docker: Destroy is ACCEPTED and the
 	// instance keeps existing until settle is called. This is the shape an
@@ -1640,6 +1642,8 @@ func (f *fakeProvider) Destroy(ctx context.Context, id string) (provider.Teardow
 	if err := ctx.Err(); err != nil {
 		return provider.TeardownRequested, err
 	}
+
+	f.destroyAttempts = append(f.destroyAttempts, id)
 
 	if f.destroyErr != nil {
 		return provider.TeardownRequested, f.destroyErr

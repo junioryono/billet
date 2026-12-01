@@ -191,7 +191,7 @@ SELECT id, at, kind, scope_kind, scope_id, secret_id, target_kind, name, actor, 
  ORDER BY at DESC, id DESC
  LIMIT CAST(@max_rows AS BIGINT);
 
--- Workspace secrets' outside sources (migration 97, #1008): a scope's service-account
+-- Workspace secrets' outside sources (migration 99, #1008): a scope's service-account
 -- token, sealed, which no statement that resolves a workspace's secrets reads.
 
 -- name: InsertWorkspaceSecretSource :exec

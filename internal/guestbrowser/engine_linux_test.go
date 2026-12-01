@@ -91,6 +91,12 @@ func testEngine(t *testing.T) (*Engine, string, string) {
 		PolicyDir: t.TempDir(), FontDirs: []string{}})
 	e.marker, e.markerOwner, e.stateOwner = marker, uint32(os.Getuid()), uint32(os.Getuid())
 
+	// CHROME'S PATH TAKEN, so these tests reach what they test.
+	e.hardened = filepath.Join(t.TempDir(), "hardened")
+	if err := os.WriteFile(e.hardened, proofOf(bin), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
 	return e, marker, ran
 }
 
@@ -100,7 +106,7 @@ func TestAStartWithoutTheBarriersProofRunsNothing(t *testing.T) {
 	e, marker, ran := testEngine(t)
 	pack := &countingPack{}
 
-	if _, err := e.Start(t.Context(), validIdentity(), pack); !errors.Is(err, ErrNotUnique) {
+	if _, err := e.Start(t.Context(), validIdentity(), false, pack); !errors.Is(err, ErrNotUnique) {
 		t.Fatalf("Start = %v, want ErrNotUnique", err)
 	}
 
@@ -119,7 +125,7 @@ func TestAStartWithoutTheBarriersProofRunsNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := e.Start(t.Context(), validIdentity(), pack); !errors.Is(err, ErrIdentityMismatch) {
+	if _, err := e.Start(t.Context(), validIdentity(), false, pack); !errors.Is(err, ErrIdentityMismatch) {
 		t.Errorf("with the proof, Start = %v, want the fonts' mismatch", err)
 	}
 
@@ -157,7 +163,7 @@ func TestTheEngineRefusesAHookThatUndoesTheSandbox(t *testing.T) {
 	hook := &recordingHook{add: Addition{Args: []string{"--no-sandbox"}}}
 	e.cfg.Hook = hook
 
-	if _, err := e.Start(t.Context(), id, nil); !errors.Is(err, ErrStartFailed) {
+	if _, err := e.Start(t.Context(), id, false, nil); !errors.Is(err, ErrStartFailed) {
 		t.Errorf("Start = %v, want ErrStartFailed", err)
 	}
 
@@ -1485,5 +1491,154 @@ func TestAProgramNamedAsADirectoryIsRefused(t *testing.T) {
 
 	if ok, err := executable(link, uint32(os.Getuid())); ok || err == nil {
 		t.Errorf("executable of a link to %s/ = %v, %v; want a refusal", program, ok, err)
+	}
+}
+
+// NO CHROME WITHOUT THE PROOF ITS WHOLE PATH WAS TAKEN (#1022): a start where the proof is
+// missing is answered as no Chrome, which ends its fork, and runs nothing.
+func TestAStartWithoutTheHardeningsProofRunsNoChrome(t *testing.T) {
+	e, marker, ran := testEngine(t)
+
+	if err := os.WriteFile(marker, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Remove(e.hardened); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := e.Start(t.Context(), validIdentity(), false, nil); !errors.Is(err, ErrChromeAbsent) {
+		t.Errorf("Start without the hardening's proof = %v, want ErrChromeAbsent", err)
+	}
+
+	notRun(t, ran, "without the hardening's proof")
+}
+
+// A PROOF OF ANOTHER CHROME ADMITS NOT THIS ONE: an engine whose Chrome is not the one the
+// proof names runs none.
+func TestAProofOfAnotherChromeAdmitsNone(t *testing.T) {
+	e, marker, ran := testEngine(t)
+
+	if err := os.WriteFile(marker, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(e.hardened, proofOf("/opt/other/chrome"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := e.Start(t.Context(), validIdentity(), false, nil); !errors.Is(err, ErrChromeAbsent) {
+		t.Errorf("Start with a proof of another Chrome = %v, want ErrChromeAbsent", err)
+	}
+
+	notRun(t, ran, "with a proof of another Chrome")
+}
+
+// A PROOF THAT IS SHOWN TO BE NONE ADMITS NO CHROME, AND ONE THAT COULD NOT BE READ IS
+// COULD-NOT-TELL: a directory at the proof's name, a proof longer than its bound or one
+// naming this Chrome with more after it is no Chrome, ended by the node; a proof's
+// directory that cannot be read is an internal failure, retried.
+func TestAProofIsJudgedThreeWays(t *testing.T) {
+	cases := []struct {
+		name  string
+		plant func(t *testing.T, e *Engine, chrome string)
+		want  error
+	}{
+		{"a directory at its name", func(t *testing.T, e *Engine, _ string) {
+			t.Helper()
+
+			if err := os.Mkdir(e.hardened, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}, ErrChromeAbsent},
+		{"this Chrome with more after it", func(t *testing.T, e *Engine, chrome string) {
+			t.Helper()
+
+			if err := os.WriteFile(e.hardened, append(proofOf(chrome), 'x'), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}, ErrChromeAbsent},
+		{"longer than its bound", func(t *testing.T, e *Engine, chrome string) {
+			t.Helper()
+
+			long := append(proofOf(chrome), bytes.Repeat([]byte{'x'}, maxProof)...)
+			if err := os.WriteFile(e.hardened, long, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}, ErrChromeAbsent},
+		{"in a directory that cannot be read", func(t *testing.T, e *Engine, _ string) {
+			t.Helper()
+
+			// A NAME TOO LONG FOR THE KERNEL is a read that failed, never an absence.
+			e.hardened = filepath.Join(filepath.Dir(e.hardened), strings.Repeat("d", 300), "proof")
+		}, ErrInternal},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e, marker, ran := testEngine(t)
+
+			if err := os.WriteFile(marker, nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := os.Remove(e.hardened); err != nil {
+				t.Fatal(err)
+			}
+
+			tc.plant(t, e, e.cfg.Chrome)
+
+			if _, err := e.Start(t.Context(), validIdentity(), false, nil); !errors.Is(err, tc.want) {
+				t.Errorf("Start with a proof %s = %v, want %v", tc.name, err, tc.want)
+			}
+
+			notRun(t, ran, "with a proof "+tc.name)
+		})
+	}
+}
+
+// THE BARRIER'S PROOF THAT COULD NOT BE READ IS COULD-NOT-TELL: both proofs live in one
+// directory, and a read of it that failed is an internal failure the node retries, never
+// a fork that will not be made unique, which it would end.
+func TestABarrierProofThatCouldNotBeReadIsCouldNotTell(t *testing.T) {
+	e, _, ran := testEngine(t)
+
+	// A NAME TOO LONG FOR THE KERNEL is a read that failed, never an absence.
+	unreadable := filepath.Join(t.TempDir(), strings.Repeat("d", 300))
+	e.marker, e.hardened = filepath.Join(unreadable, "unique"), filepath.Join(unreadable, "browser-path")
+
+	if _, err := e.Start(t.Context(), validIdentity(), false, nil); !errors.Is(err, ErrInternal) {
+		t.Errorf("Start with the proofs' directory unreadable = %v, want ErrInternal", err)
+	}
+
+	notRun(t, ran, "with the proofs' directory unreadable")
+}
+
+// A PROOF EXACTLY AS LONG AS ITS BOUND IS READ WHOLE, AND ONE BYTE MORE IS NONE: a reader
+// that stopped at the bound would take the longer one for the shorter.
+func TestAProofIsReadToItsBoundAndNoFurther(t *testing.T) {
+	dir := t.TempDir()
+	proof := filepath.Join(dir, "browser-path")
+	owner := uint32(os.Getuid())
+
+	chrome := "/" + strings.Repeat("c", maxProof-2)
+	if len(proofOf(chrome)) != maxProof {
+		t.Fatalf("the proof is %d bytes, want %d", len(proofOf(chrome)), maxProof)
+	}
+
+	if err := os.WriteFile(proof, proofOf(chrome), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if taken, err := pathTaken(proof, owner, chrome); err != nil || !taken {
+		t.Errorf("a proof of exactly its bound is taken %t (%v), want it taken", taken, err)
+	}
+
+	if err := os.WriteFile(proof, append(proofOf(chrome), 'x'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if taken, err := pathTaken(proof, owner, chrome); err != nil || taken {
+		t.Errorf("a proof one byte past its bound is taken %t (%v), want it not taken", taken, err)
 	}
 }

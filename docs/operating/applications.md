@@ -1,0 +1,84 @@
+# Applications
+
+An application is a program that calls the control plane's API with a key of its own: an operator's own backend, which starts browser sessions for its end users (#1022), keeps their signed-in browser state (#1023) and hands an end user a live view (#1026). It is never a person, and nothing a person may do (read jobs, act on a workspace) is open to it. [ADR-044](../reference/decisions/adr-044-applications.md) records why it works as it does.
+
+This page covers registering one, making and revoking its keys, and setting its quotas. The routes its keys open arrive with the browser features themselves; today a key reaches `GET /api/v1/application`, which says what the application and the key may do.
+
+## Turning keys on
+
+The edge takes an application's key only when `server.edge.applications` is set:
+
+```yaml
+server:
+  edge:
+    # ... listen, public_url, github or oidc, as for any edge
+    applications:
+      defaults: {contexts: 1000, concurrent_sessions: 5, sessions_per_minute: 30}
+      ceilings: {contexts: 100000, concurrent_sessions: 1000, sessions_per_minute: 600}
+```
+
+Both maps may be left out, and each value in them: what is not written takes the built-in value shown. Without the block a key is refused as a bearer token nobody vouches for, and nothing else changes. The edge serves only with a sign-in configured ([The edge](edge.md)), so an edge for applications alone still names GitHub sign-in or an issuer.
+
+## Registering an application
+
+On the controller's host:
+
+```console
+$ billet applications create --name backend --owner acme
+Registered application 7c1f…, "backend", owned by "acme" (4242). Make it a key with `billet applications keys create 7c1f… --scopes ...`.
+```
+
+The owner is one of the accounts the deployment serves: an organisation target's organisation, or a repository target's owner. billet reads its GitHub id through the installation that serves it and records the application by that id, so a renamed account stays the owner. A name is unique among the applications that stand, and the commands take an application by its id or its name.
+
+Registration is the operator's alone for now: an organisation's admin cannot register one through the API, because nothing billet holds can prove who an organisation's admins are (the [workspace secrets record](../reference/records/workspace-secrets.md) has the measurement).
+
+## Keys
+
+```console
+$ (umask 077; set -o noclobber; billet applications keys create backend --scopes browser:sessions,browser:live-view --label production > backend-2026-12.key)
+Made key 0e9a… (bak_Xq3v9LmP) of application "backend", carrying browser:live-view, browser:sessions.
+WARNING: this key is shown once and never again; billet keeps only its hash. Store it now where the application reads it.
+```
+
+The key is printed once, alone on stdout, so it can go straight to where the application reads it (the `umask` makes the file the shell creates for it readable by you alone, and `noclobber` refuses to write over a file already there, so an earlier key is never lost and a file someone else could read is never reused); billet keeps only its SHA-256 and cannot show it again. If stdout cannot be written, the command fails and names the key it made, for you to revoke. `--expires-in`, when given, is a positive duration; leave it out for a key that lasts until revoked. A key carries one or more of these scopes, fixed when it is made:
+
+| Scope | Lets the application |
+|---|---|
+| `browser:contexts` | create, read and delete its saved browser state (#1023) |
+| `browser:sessions` | start, read and release its browser sessions (#1022) |
+| `browser:live-view` | mint the short-lived live view a session's end user is shown (#1026) |
+| `events:read` | read its events (#1028) |
+
+The application presents it as `Authorization: Bearer bak_…` on `/api/v1` and nowhere else; never in a URL, and never to MCP, which refuses it. A key may expire (`--expires-in 2160h`) and by default does not. An application holds at most twenty standing keys, so rotating a key means making the new one, moving the application to it, and revoking the old one.
+
+`billet applications keys list backend` shows each key by its id and its listed prefix (`bak_` and its first eight characters), its scopes, when it was made and expires, and when it was last used, so a key nobody uses any more can be told from one in use before it is revoked. When a key was last used is written at most once a minute.
+
+## Revoking a key
+
+```console
+$ billet applications keys revoke bak_Xq3v9LmP
+Revoked key 0e9a…. It is refused on its next request, and the edge ends what it was running.
+```
+
+A key is named by its id, by eight or more of its id's first digits, or by its listed prefix. A key that leaked is revoked by itself without knowing its id: pipe it in, `billet applications keys revoke --stdin < leaked.key`. A whole key is never given as an argument, where every process on the host could read it, and the command refuses one.
+
+A revoked key is refused on its next request. What it is running (a browser session's CDP connection, a live view) is ended by the edge within about two seconds, and otherwise within about thirty seconds, while the ledger answers (one that does not answer holds every check back) and while the edge holds few keys at once: the thirty-second check reads each key in use in turn, so with many keys holding streams a pass can run into the next and the bound grows with them. A new request on the key is refused at once either way, since each request reads its key from the ledger; the browser session itself is not released, and ends by its own release or timeout.
+
+## Quotas
+
+Each application has three quotas: the browser contexts it may keep, the browser sessions it may hold at once (each counted until its compute is proved gone) and the sessions it may start in a minute. A new application takes `server.edge.applications.defaults`, and an operator changes one up to the ceilings:
+
+```console
+$ billet applications quota backend --concurrent-sessions 50 --sessions-per-minute 120
+```
+
+A request past a quota is refused with `429 Too Many Requests`, the code `quota_exceeded` and a `quota` member naming which quota refused it (`contexts`, `concurrent_sessions` or `sessions_per_minute`); the per-minute quota also sends `Retry-After`, in seconds.
+
+## Removing an application
+
+```console
+$ billet applications remove backend
+Removed application "backend" and revoked its 2 keys not yet revoked. Each is refused on its next request, and the edge ends what it was running.
+```
+
+A removal is for good. The application's record stays, with when and by whom, and its name may be used again. `billet applications show <id>` (by its id: a removed application's name no longer names it, and may name a new one) lists its keys and what was done to it (registered, its quotas changed, keys made and revoked, removed), never a key and never what a key was used for.

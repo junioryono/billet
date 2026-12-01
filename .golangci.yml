@@ -446,6 +446,22 @@ linters:
             - $gostd
             - github.com/junioryono/billet/internal/config$
 
+        # AN APPLICATION'S WORDS ARE A LEAF (#1025). The ledger writer admits by its
+        # quotas, the API answers its refusal and #1022's sessions count against it,
+        # so whatever this imported each would; the standard library only.
+        application:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/application/**"
+          allow:
+            - $gostd
+            - github.com/junioryono/billet/internal/application$
+          deny:
+            - pkg: "net"
+              desc: "internal/application is words a ledger writer imports, and reaches no network (#1025)."
+            - pkg: "os/exec"
+              desc: "internal/application is words a ledger writer imports, and runs no program (#1025)."
+
         # A WORKSPACE SECRET'S WORDS AND RULES ARE A LEAF (#1008). The ledger writer
         # checks a declaration by them, and the guest checks a delivery by the same
         # ones, so whatever this imported both would; the standard library only.
@@ -1139,9 +1155,10 @@ linters:
 
         # THE API DECIDES WHO MAY, AND ACTS ONLY THROUGH WHAT IT IS HANDED. It serves
         # the jobs the allocator lists and the record jobrecord builds, to whom the
-        # request's grant says may see them, and a person's own workspaces (#517)
-        # and workspace secrets (#1008) through the backends the assembly gives it;
-        # it opens no ledger, reaches no network and writes nothing itself.
+        # request's grant says may see them, a person's own workspaces (#517) and
+        # workspace secrets (#1008) through the backends the assembly gives it, and an
+        # application's own record and quota refusals (#1025); it opens no ledger,
+        # reaches no network and writes nothing itself.
         api:
           list-mode: strict
           files:
@@ -1151,6 +1168,7 @@ linters:
             - $gostd
             - github.com/junioryono/billet/internal/alloc$
             - github.com/junioryono/billet/internal/api/apiwire$
+            - github.com/junioryono/billet/internal/application$
             - github.com/junioryono/billet/internal/jobrecord$
             - github.com/junioryono/billet/internal/webauth$
             - github.com/junioryono/billet/internal/workspace$

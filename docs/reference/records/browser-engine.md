@@ -105,8 +105,10 @@ Default/TransportSecurity
 
 `check_browser_engine`, as `check-guest-image.sh` carries it, was run on 2026-12-01 against a copy of an `ubuntu:24.04` root with `systemd`, `systemd-resolved` and `udev` installed, the build's unit and account, its masks (`getty@tty1`, `serial-getty@ttyS0`, `systemd-resolved-monitor` linked to `/dev/null`) and the gate's own minimal `/dev`, as root in a container on the shared host. It passed. Ubuntu's package also masks `systemd-gpt-auto-generator` with a link to `/dev/null` in `/etc/systemd/system-generators`, and no link under `/etc/systemd`, `/usr/lib/systemd`, `/etc/udev` or `/usr/lib/udev` led into `/run`, `/tmp`, `/var/tmp`, `/proc`, `/sys` or `/dev` but to `/dev/null`. The gate as it stood one review round earlier, which judged every name a link resolves through without excepting `/dev/null`, a character device every account may write, refused the same root: every image the build publishes would have failed it.
 
+## On a billet image
+
+The gate above was run on a plain `ubuntu:24.04` root, never a billet image, and a billet image differs where it matters: it keeps GitHub's modes, `/opt` at 0777 and, after the completer installs `google-chrome`, `/opt/google` and everything in it at 0777, Chrome's program among it. On such an image every start answered `internal`, the engine's check of Chrome's path refusing it (ubuntu-01, 2026-12-01, #1022). A fork that starts a browser now has Chrome's path taken first (`billet guest browser harden`), and a session on that image started Chrome with the image's modes otherwise left as they were: [browser sessions](browser-sessions.md).
+
 ## Not established
 
-- Chrome in a real Firecracker guest, its sandbox under billet's guest kernel, and CDP over a real guest's vsock through a node: #1022.
-- That no browser process exists in a golden, on a real golden: the image gate holds that nothing but the agent starts the unit, the agent starts it only in a workspace's branch after its checkout, and the engine refuses a start without the barrier's proof, but no golden carrying the engine has been captured yet, and the barrier that writes the proof (#938) is not on main, so until it is every start is refused.
-- The time from a warm golden to a usable CDP endpoint: #1022's to record.
+- That no browser process exists in a golden, read from a real golden: one carrying the engine has been captured, and its forks started Chrome only once released and hardened ([browser sessions](browser-sessions.md)), but what ran in that golden at its capture was not listed.

@@ -522,6 +522,110 @@ func TestATokenPermitsOnlyItsScopes(t *testing.T) {
 	}
 }
 
+// AN APPLICATION'S KEY PERMITS ITS SCOPES AND NOTHING ELSE, a workspace's
+// included, and counts as no GitHub person; its grant without an expiry holds
+// until it is ended, and one with an expiry ends then.
+func TestAnApplicationsKeyPermitsOnlyItsScopes(t *testing.T) {
+	t.Parallel()
+
+	p := Principal{Kind: KindApplication, Issuer: IssuerApplication, Subject: "backend", ApplicationID: "a",
+		KeyID: "k"}
+	scopes := []string{ScopeBrowserSessions}
+	g := NewApplicationGrant(t.Context(), p, scopes, time.Time{})
+	scopes[0] = ScopeEventsRead
+
+	switch {
+	case !g.IsApplication() || g.IsToken():
+		t.Error("an application's grant is not told apart from a token's")
+	case !g.Permits(ScopeBrowserSessions):
+		t.Error("an application's key does not permit the scope it carries")
+	case g.Permits(ScopeEventsRead), g.Permits(ScopeWorkspaces), g.Permits(ScopeBrowserContexts):
+		t.Errorf("an application's key carrying %v permits another scope", g.Scopes)
+	case !g.Holds():
+		t.Error("a key with no expiry made a grant that does not hold")
+	}
+	if _, ok := g.Principal.GitHubID(); ok {
+		t.Error("an application counts as a GitHub person")
+	}
+	g.End()
+	if g.Holds() {
+		t.Error("an ended application grant holds")
+	}
+
+	expired := NewApplicationGrant(t.Context(), p, []string{ScopeBrowserSessions}, time.Now().Add(-time.Second))
+	defer expired.End()
+	if expired.Holds() {
+		t.Error("a grant past its key's expiry holds")
+	}
+
+	none := NewApplicationGrant(t.Context(), p, nil, time.Time{})
+	defer none.End()
+	for _, s := range append(ApplicationScopes(), ScopeWorkspaces, "") {
+		if none.Permits(s) {
+			t.Errorf("a key carrying no scope permits %q", s)
+		}
+	}
+}
+
+// A KEY'S SCOPES ARE THE CLOSED SET, each once, at least one, kept sorted.
+func TestAKeysScopesAreReadStrictly(t *testing.T) {
+	t.Parallel()
+
+	got, err := ParseApplicationScopes("events:read, browser:sessions")
+	if err != nil || strings.Join(got, " ") != "browser:sessions events:read" {
+		t.Errorf("two scopes read as %v, %v", got, err)
+	}
+
+	for _, bad := range []string{"", " , ", "browser:session", "workspaces", "browser:sessions browser:sessions",
+		"BROWSER:SESSIONS"} {
+		if got, err := ParseApplicationScopes(bad); err == nil {
+			t.Errorf("scopes %q were read as %v", bad, got)
+		}
+	}
+
+	// TOO LONG, whatever it holds: scopes that would otherwise read are refused for
+	// their length alone.
+	long := strings.Repeat(",", 300) + ScopeBrowserSessions
+	if got, err := ParseApplicationScopes(long); err == nil || !strings.Contains(err.Error(), "at most 256 bytes") {
+		t.Errorf("%d bytes of scopes read as %v, %v", len(long), got, err)
+	}
+}
+
+// A KEY'S STORED SCOPES ARE READ AS THEY ARE KEPT, each element one scope exactly:
+// two joined in one element grant neither.
+func TestStoredScopesAreReadElementByElement(t *testing.T) {
+	t.Parallel()
+
+	if got, ok := StoredApplicationScopes([]string{ScopeEventsRead, ScopeBrowserSessions}); !ok ||
+		strings.Join(got, " ") != "browser:sessions events:read" {
+		t.Errorf("two stored scopes read as %v, %v", got, ok)
+	}
+	for _, bad := range [][]string{nil, {}, {"browser:contexts,events:read"}, {"browser:contexts events:read"},
+		{ScopeEventsRead, ScopeEventsRead}, {"workspaces"}, {""}} {
+		if got, ok := StoredApplicationScopes(bad); ok {
+			t.Errorf("stored %q read as %v", bad, got)
+		}
+	}
+}
+
+// A KEY IS LISTED BY ITS PREFIX AND ITS FIRST CHARACTERS, never more, and a
+// secret that is no key is listed as nothing.
+func TestAKeyIsListedByItsPrefix(t *testing.T) {
+	t.Parallel()
+
+	key, err := NewToken(ApplicationKeyPrefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shown := KeyDisplayPrefix(key)
+	if len(shown) != len(ApplicationKeyPrefix)+keyDisplayChars || !strings.HasPrefix(key.Reveal(), shown) {
+		t.Errorf("key listed as %q", shown)
+	}
+	if KeyDisplayPrefix(Secret("bat_abcdefghijk")) != "" || KeyDisplayPrefix(Secret("bak_abc")) != "" {
+		t.Error("a secret that is no application key is listed as one")
+	}
+}
+
 // contextWithCancel is a context of the test's own that the test ends early.
 func contextWithCancel(t *testing.T) (context.Context, context.CancelFunc) {
 	t.Helper()

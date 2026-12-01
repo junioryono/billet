@@ -42,6 +42,9 @@ type workspacesFake struct {
 	// does a token it no longer accepts; readBearers is every bearer a read of the
 	// repository by id carried.
 	refusedProof string
+	// proofPad is appended to every proof token the fake answers, as a header carries
+	// it trimmed: the token GitHub accepts is the one without it.
+	proofPad string
 	// brokenAfter, when positive, cuts a raw mint answer off after that many bytes
 	// with a longer length promised, so the client's read of it breaks.
 	brokenAfter int
@@ -165,7 +168,7 @@ func (f *workspacesFake) handler() http.Handler {
 			f.proofJWTs = append(f.proofJWTs, strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
 			f.mu.Unlock()
 
-			f.answer(w, http.StatusCreated, map[string]any{"token": proofTok + strconv.Itoa(int(n)),
+			f.answer(w, http.StatusCreated, map[string]any{"token": proofTok + strconv.Itoa(int(n)) + f.proofPad,
 				"expires_at":  time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
 				"permissions": map[string]any{"metadata": "read"}})
 
@@ -584,46 +587,67 @@ func TestAMintedTokenReachingMoreThanAskedIsRevokedAndRefused(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		answer func(map[string]any)
+		// scope says the grant is other than the one asked (ErrScopeMismatch), the
+		// installation's configuration rather than a passing fault.
+		scope bool
 	}{
 		{"two repositories", func(a map[string]any) {
 			a["repositories"] = []any{map[string]any{"id": fakeRepoID, "full_name": "acme/widgets"},
 				map[string]any{"id": 99, "full_name": "acme/other"}}
-		}},
+		}, true},
 		{"another repository", func(a map[string]any) {
 			a["repositories"] = []any{map[string]any{"id": 99, "full_name": "acme/widgets"}}
-		}},
-		{"no repository named", func(a map[string]any) { delete(a, "repositories") }},
-		{"every repository", func(a map[string]any) { a["repository_selection"] = "all" }},
-		{"no selection said", func(a map[string]any) { delete(a, "repository_selection") }},
-		{"a selection echoing the token", func(a map[string]any) { a["repository_selection"] = mintedTok }},
+		}, true},
+		{"no repository named", func(a map[string]any) { delete(a, "repositories") }, false},
+		{"every repository", func(a map[string]any) { a["repository_selection"] = "all" }, true},
+		{"no selection said", func(a map[string]any) { delete(a, "repository_selection") }, false},
+		{"a selection echoing the token", func(a map[string]any) { a["repository_selection"] = mintedTok }, true},
 		{"administration", func(a map[string]any) {
 			a["permissions"] = map[string]any{"contents": "write", "pull_requests": "write", "administration": "write"}
-		}},
+		}, true},
 		{"a permission named as the token", func(a map[string]any) {
 			a["permissions"] = map[string]any{"contents": "write", "pull_requests": "write", mintedTok: mintedTok}
-		}},
+		}, true},
 		{"read where write was asked", func(a map[string]any) {
 			a["permissions"] = map[string]any{"contents": "read", "pull_requests": "write"}
-		}},
-		{"a field of the wrong type", func(a map[string]any) { a["permissions"] = "everything" }},
+		}, true},
+		{"a field of the wrong type", func(a map[string]any) { a["permissions"] = "everything" }, false},
+		// A GRANT STATED IS JUDGED BEFORE ANYTHING LEFT OUT (#1001): every repository with
+		// no list says it, and a repository with no id says nothing.
+		{"every repository, its list left out", func(a map[string]any) {
+			a["repository_selection"] = "all"
+			delete(a, "repositories")
+		}, true},
+		{"no repository id", func(a map[string]any) {
+			a["repositories"] = []any{map[string]any{"full_name": "acme/widgets"}}
+		}, false},
+		// AND BEFORE WHAT ELSE IS WRONG WITH THE ANSWER: an expiry left out says nothing of
+		// the grant, and an empty list states a grant of no repository, not an answer that
+		// left its list out.
+		{"every repository, its expiry left out", func(a map[string]any) {
+			a["repository_selection"] = "all"
+			delete(a, "expires_at")
+		}, true},
+		{"an empty list of repositories", func(a map[string]any) { a["repositories"] = []any{} }, true},
+		{"a token no guest could hand git", func(a map[string]any) { a["token"] = mintedTok + " and more" }, false},
 		{"no repository name", func(a map[string]any) {
 			a["repositories"] = []any{map[string]any{"id": fakeRepoID}}
-		}},
+		}, false},
 		{"the repository renamed since the proof", func(a map[string]any) {
 			a["repositories"] = []any{map[string]any{"id": fakeRepoID, "full_name": "acme/gadgets"}}
-		}},
+		}, false},
 		{"a day's life", func(a map[string]any) {
 			a["expires_at"] = time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339)
-		}},
+		}, false},
 		{"already expired", func(a map[string]any) {
 			a["expires_at"] = time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)
-		}},
+		}, false},
 		{"just past the hour and its skew", func(a map[string]any) {
 			a["expires_at"] = time.Now().Add(66 * time.Minute).UTC().Format(time.RFC3339)
-		}},
+		}, false},
 		{"already past its renewal", func(a map[string]any) {
 			a["expires_at"] = time.Now().Add(RepositoryTokenRenewal - time.Minute).UTC().Format(time.RFC3339)
-		}},
+		}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -651,10 +675,36 @@ func TestAMintedTokenReachingMoreThanAskedIsRevokedAndRefused(t *testing.T) {
 				t.Errorf("a refused answer reads as a verdict: %v", err)
 			}
 
+			if got := errors.Is(err, ErrScopeMismatch); got != tc.scope {
+				t.Errorf("the refusal is a scope mismatch: %t, want %t: %v", got, tc.scope, err)
+			}
+
 			if n := f.revocations.Load(); n != 1 {
 				t.Errorf("the refused token was revoked %d times, want once", n)
 			}
 		})
+	}
+}
+
+// A 403 THAT CARRIES A TOKEN AND SAYS NOTHING ELSE IS STILL CLEANED UP (#1001): the
+// token is revoked before the status is read, and the answer stays could-not-tell.
+func TestAReasonless403CarryingATokenIsRevoked(t *testing.T) {
+	t.Parallel()
+
+	f := newWorkspacesFake(t)
+	f.mintedRaw, f.mintedStatus = `{"token":"`+mintedTok+`"}`, http.StatusForbidden
+
+	_, err := f.tokens(t, OrganizationTarget("acme")).Mint(t.Context(), adaOnWidgets)
+	if err == nil || !Undecided(err) || errors.Is(err, ErrNoWriteAccess) {
+		t.Errorf("a reasonless 403 carrying a token = %v, want could-not-tell", err)
+	}
+
+	if n := f.revocations.Load(); n != 1 {
+		t.Errorf("the token a reasonless 403 carried was revoked %d times, want once", n)
+	}
+
+	if err != nil && strings.Contains(err.Error(), mintedTok) {
+		t.Errorf("the refusal quotes the token: %v", err)
 	}
 }
 
@@ -672,9 +722,39 @@ func TestARefusedTokenWhoseRevocationFailedIsSaidToLive(t *testing.T) {
 		return a
 	}
 
-	_, err := f.tokens(t, OrganizationTarget("acme")).Mint(t.Context(), adaOnWidgets)
+	w := f.tokens(t, OrganizationTarget("acme"))
+
+	_, err := w.Mint(t.Context(), adaOnWidgets)
 	if err == nil || !strings.Contains(err.Error(), "could not be confirmed, so they may live out their hour") {
 		t.Errorf("a refusal whose revocation failed: %v", err)
+	}
+
+	// AND IS HANDED BACK TO BE REVOKED AGAIN (#1001): a token refused for its grant may
+	// reach more than was asked, so its caller asks again until GitHub confirms.
+	left, ok := errors.AsType[*UnrevokedTokens](err)
+	if !ok || len(left.Tokens) != 1 || left.Tokens[0].Bearer() != mintedTok ||
+		!left.Tokens[0].ExpiresAt().After(time.Now().Add(time.Hour)) {
+		t.Fatalf("the refusal handed back %v, want the one token, to its latest expiry", left)
+	}
+
+	if strings.Contains(err.Error(), mintedTok) || strings.Contains(fmt.Sprintf("%v %+v", left, left.Tokens), mintedTok) {
+		t.Errorf("the token handed back renders itself: %v", err)
+	}
+
+	f.revokeStatus = http.StatusNoContent
+	before := f.revocations.Load()
+
+	if err := w.Revoke(t.Context(), left.Tokens[0]); err != nil || f.revocations.Load() != before+1 {
+		t.Errorf("the token handed back was not revoked on a second ask: %v", err)
+	}
+
+	// CONFIRMED, NOTHING IS HANDED BACK.
+	ok2 := newWorkspacesFake(t)
+	ok2.minted = f.minted
+
+	_, err = ok2.tokens(t, OrganizationTarget("acme")).Mint(t.Context(), adaOnWidgets)
+	if handed, ok := errors.AsType[*UnrevokedTokens](err); err == nil || ok {
+		t.Errorf("a refusal whose revocation was confirmed handed back %v: %v", handed, err)
 	}
 }
 
@@ -895,7 +975,7 @@ func TestARefusedTokenIsRevokedOnAContextOfItsOwn(t *testing.T) {
 	gone, cancel := context.WithCancel(t.Context())
 	cancel()
 
-	if said := w.revokeMinted(gone, http.StatusCreated, []string{tok.Bearer()}, true, tok.Repository); said != "GitHub confirmed it revoked" {
+	if said, left := w.revokeMinted(gone, http.StatusCreated, []string{tok.Bearer()}, true, tok.Repository); said != "GitHub confirmed it revoked" || len(left) != 0 {
 		t.Errorf("a revocation on a cancelled context: %s", said)
 	}
 
@@ -950,6 +1030,11 @@ func TestAMintAnswerThatBreaksOffIsRefused(t *testing.T) {
 	_, err := f.tokens(t, OrganizationTarget("acme")).Mint(t.Context(), adaOnWidgets)
 	if err == nil || !strings.Contains(err.Error(), "GitHub confirmed it revoked") || f.revocations.Load() != 1 {
 		t.Errorf("a mint broken off after its token: %v, %d revocations", err, f.revocations.Load())
+	}
+
+	// A PASSING FAULT, NOT THE INSTALLATION'S SCOPE: asked again at once.
+	if errors.Is(err, ErrScopeMismatch) {
+		t.Errorf("a mint broken off reads as a scope mismatch: %v", err)
 	}
 
 	before := newWorkspacesFake(t)
@@ -1246,11 +1331,58 @@ func TestAMintAnswerWhoseTokenIsAnyJWTIsRefused(t *testing.T) {
 }
 
 // THE PROOF'S OWN TOKEN IS NEVER A WORKSPACE'S: installation-wide, it is neither
-// handed out nor revoked as though it were the mint's.
+// handed out nor revoked as though it were the mint's, padded with whitespace included,
+// which an Authorization header sends trimmed.
 func TestAMintAnswerEchoingTheProofTokenIsRefused(t *testing.T) {
 	t.Parallel()
 
+	for name, echoed := range map[string]string{
+		"as it was sent":        proofTok + "1",
+		"padded with a space":   proofTok + "1 ",
+		"padded with a tab":     "\t" + proofTok + "1",
+		"padded with a newline": proofTok + "1\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			f := newWorkspacesFake(t)
+			base := f.minted
+			f.minted = func(id int64) map[string]any {
+				a := base(id)
+				a["token"] = echoed
+
+				return a
+			}
+
+			tok, err := f.tokens(t, OrganizationTarget("acme")).Mint(t.Context(), adaOnWidgets)
+			if err == nil || tok.Bearer() != "" || strings.Contains(err.Error(), proofTok) {
+				t.Fatalf("an answer whose token is the proof's: %v", err)
+			}
+
+			if left, ok := errors.AsType[*UnrevokedTokens](err); ok && len(left.Tokens) != 0 {
+				t.Errorf("the proof's token was handed back to be revoked later")
+			}
+
+			f.mu.Lock()
+			revoked := slices.Clone(f.revokedBearers)
+			f.mu.Unlock()
+
+			if len(revoked) != 0 {
+				t.Errorf("the proof's token was sent to be revoked")
+			}
+		})
+	}
+}
+
+// A PROOF TOKEN ANSWERED PADDED IS STILL THE PROOF'S AS GITHUB ACCEPTS IT: a header sends it
+// trimmed, so a mint answer echoing it unpadded is neither handed out nor sent to be
+// revoked.
+func TestAMintAnswerEchoingAPaddedProofTokenIsRefused(t *testing.T) {
+	t.Parallel()
+
 	f := newWorkspacesFake(t)
+	f.proofPad = " "
+
 	base := f.minted
 	f.minted = func(id int64) map[string]any {
 		a := base(id)
@@ -1261,7 +1393,7 @@ func TestAMintAnswerEchoingTheProofTokenIsRefused(t *testing.T) {
 
 	tok, err := f.tokens(t, OrganizationTarget("acme")).Mint(t.Context(), adaOnWidgets)
 	if err == nil || tok.Bearer() != "" || strings.Contains(err.Error(), proofTok) {
-		t.Fatalf("an answer whose token is the proof's: %v", err)
+		t.Fatalf("an answer whose token is the padded proof's, unpadded: %s, %v", tok, err)
 	}
 
 	f.mu.Lock()

@@ -43,6 +43,17 @@ type memTokens struct {
 	// runs as each grant is read by its id, outside the lock.
 	personEnds int
 	onByID     func(ctx context.Context, id string)
+	// stall makes every end and every ended-since read wait out its caller's budget,
+	// as a ledger whose writer slot is held does.
+	stall bool
+}
+
+// stalls says the store is made to stall.
+func (m *memTokens) stalls() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	return m.stall
 }
 
 type tokenRow struct {
@@ -158,7 +169,12 @@ func (m *memTokens) Rotate(_ context.Context, id, presented string, rot Rotation
 	return true, nil
 }
 
-func (m *memTokens) End(_ context.Context, id, why, _ string) (bool, error) {
+func (m *memTokens) End(ctx context.Context, id, why, _ string) (bool, error) {
+	if m.stalls() {
+		<-ctx.Done()
+
+		return false, ctx.Err()
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.endErr != nil {
@@ -174,8 +190,13 @@ func (m *memTokens) End(_ context.Context, id, why, _ string) (bool, error) {
 	return true, nil
 }
 
-func (m *memTokens) EndOfPerson(_ context.Context, subjectID string, madeBy time.Time, _, _ string,
+func (m *memTokens) EndOfPerson(ctx context.Context, subjectID string, madeBy time.Time, _, _ string,
 ) (int64, error) {
+	if m.stalls() {
+		<-ctx.Done()
+
+		return 0, ctx.Err()
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.personEnds++
@@ -193,7 +214,12 @@ func (m *memTokens) EndOfPerson(_ context.Context, subjectID string, madeBy time
 	return n, nil
 }
 
-func (m *memTokens) EndedSince(_ context.Context, since time.Time, afterID string, limit int) ([]EndedSession, error) {
+func (m *memTokens) EndedSince(ctx context.Context, since time.Time, afterID string, limit int) ([]EndedSession, error) {
+	if m.stalls() {
+		<-ctx.Done()
+
+		return nil, ctx.Err()
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var out []EndedSession
@@ -1035,6 +1061,63 @@ func TestOneAddressHoldsAFewDeviceCodes(t *testing.T) {
 			t.Fatalf("device grant %d: %d", i+1, rec.Code)
 		}
 	}
+}
+
+// A TOKEN PHASE WHOSE RETRIES AND LOOK BOTH STALL STILL RECONCILES: with an end
+// waiting to be asked again and the ledger answering neither it nor the look,
+// the row of the token in use is still read and a revoked one's request ended,
+// within a reconciliation's interval and half a phase: a reconciliation falling
+// due within a phase has its time kept in that phase.
+func TestAStalledTokenPhaseStillReconciles(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		r := newTokenRig(t, time.Now)
+		b := r.signIn()
+		client := r.register("x", "https://good.test/cb")
+		a := newAuthorization(t, client, "https://good.test/cb", "")
+		_, tok := r.exchange(a, r.approve(b, a))
+
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		go r.srv.Watch(ctx)
+
+		done := make(chan int, 1)
+		go func() { done <- r.do(http.MethodPost, "/mcp?wait", bearer(tok.Access)).Code }()
+		awaitEntered(t, r.mcp.entered, done)
+
+		// AN END THAT WAITS, and a ledger that answers neither it nor the look; the
+		// token's own row still reads, and says it ended.
+		// ENOUGH ENDS WAITING that their retries spend their whole pass (two seconds
+		// each, five a pass) before the look begins.
+		for _, id := range []string{"e1", "e2", "e3"} {
+			r.srv.pend(pendingEnd{id: id, why: EndTokenRevoked, by: "test"})
+		}
+		r.tokens.mu.Lock()
+		r.tokens.stall = true
+		for _, row := range r.tokens.byID {
+			row.EndedAt = time.Now()
+		}
+		// A ROW'S READ TAKES TIME, as a real one does: in the bubble a context at its
+		// very deadline still lets an instant read through before its timer fires, so
+		// a reconciliation left nothing of its phase would pass unseen.
+		r.tokens.onByID = func(context.Context, string) { time.Sleep(100 * time.Millisecond) }
+		r.tokens.mu.Unlock()
+
+		time.Sleep(reconcileEvery + watchPhaseBudget/2)
+		synctest.Wait()
+
+		select {
+		case <-r.mcp.ended:
+		default:
+			t.Fatal("stalled retries and a stalled look kept the reconciliation from ending a revoked token's request")
+		}
+		r.tokens.mu.Lock()
+		r.tokens.stall = false
+		r.tokens.mu.Unlock()
+		<-done
+		stop()
+	})
 }
 
 // A REVOCATION ENDS WHAT A TOKEN IS RUNNING, through the watch, as a session's

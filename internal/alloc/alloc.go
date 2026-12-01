@@ -2510,7 +2510,7 @@ func (a *Allocator) RegisterNode(ctx context.Context, reg NodeRegistration) (int
 		// their VMMs as orphans, and below the held network's it would recover a
 		// workspace's unproved fork with its namespace open. A golden build boots, and
 		// holds its host only to the first.
-		if reg.WireVersion < WorkspaceWireVersion {
+		if reg.WireVersion < WorkspaceRecoveryWireVersion {
 			held, err := q.ListOpenWorkspaceComputeIDsOn(ctx, name)
 			if err != nil {
 				return fmt.Errorf("alloc: list the workspace computes on %s: %w", name, err)
@@ -2524,7 +2524,7 @@ func (a *Allocator) RegisterNode(ctx context.Context, reg NodeRegistration) (int
 				workspaceVMM := workspace.Kind(held[i].Kind) == workspace.KindWorkspace &&
 					workspace.Phase(held[i].Phase) != workspace.PhasePlaced
 				if workspaceVMM {
-					floor = WorkspaceWireVersion
+					floor = WorkspaceRecoveryWireVersion
 				}
 
 				if reg.WireVersion < WorkspacesWireVersion || workspaceVMM {

@@ -234,7 +234,7 @@ type InsertWorkspaceSecretSourceParams struct {
 	CreatedAt   string
 }
 
-// Workspace secrets' outside sources (migration 97, #1008): a scope's service-account
+// Workspace secrets' outside sources (migration 99, #1008): a scope's service-account
 // token, sealed, which no statement that resolves a workspace's secrets reads.
 // One source, its token sealed under the scope's data key, never synced yet.
 func (q *Queries) InsertWorkspaceSecretSource(ctx context.Context, arg InsertWorkspaceSecretSourceParams) error {

@@ -82,7 +82,10 @@ type Engine struct {
 	// is who must own the state directory and every directory above it: root.
 	marker      string
 	markerOwner uint32
-	stateOwner  uint32
+	// hardened is the proof Chrome's whole path was taken (HardenedMarker), owned as the
+	// barrier's marker is.
+	hardened   string
+	stateOwner uint32
 	// observedBy and exitedBy are the real tests' views: what a verification read, with
 	// the Accept-Language header Chrome sent for it, and
 	// a profile after its browser exited cleanly and before it is packed.
@@ -119,12 +122,14 @@ func NewEngine(cfg Config) *Engine {
 		cfg.Log = slog.New(slog.DiscardHandler)
 	}
 
-	return &Engine{cfg: cfg, marker: UniqueMarker, accountEnded: endAccount}
+	return &Engine{cfg: cfg, marker: UniqueMarker, hardened: HardenedMarker, accountEnded: endAccount}
 }
 
 // browser is one launch.
 type browser struct {
-	id      Identity
+	id Identity
+	// learn is a launch whose guest fields are read from its verification page (#1022).
+	learn   bool
 	uid     uint32
 	gid     uint32
 	launch  string
@@ -275,6 +280,10 @@ func parseIDs(uidText, gidText string) (uint32, uint32, error) {
 
 // executable answers whether path is a regular file someone may run: false for one
 // absent, an error for one whose answer could not be read.
+// errUntrustedPath is a program's path that some account but root (or the engine's owner,
+// in tests) owns or may change: the engine never runs it, whatever is asked again.
+var errUntrustedPath = errors.New("guestbrowser: the program's path is not root's alone")
+
 func executable(path string, owner uint32) (bool, error) {
 	// THE FILE CHECKED IS THE FILE RUN: a bare name is found through PATH and a relative
 	// one from the launch's own directory, neither what is checked here.
@@ -299,12 +308,13 @@ func executable(path string, owner uint32) (bool, error) {
 	for _, step := range steps {
 		st, ok := step.info.Sys().(*syscall.Stat_t)
 		if !ok || (st.Uid != 0 && st.Uid != owner) {
-			return false, errors.New("guestbrowser: " + path + " passes through a name another account owns")
+			return false, fmt.Errorf("%w: %s passes through a name another account owns", errUntrustedPath, path)
 		}
 
 		if step.info.Mode()&fs.ModeSymlink == 0 && step.info.Mode().Perm()&0o022 != 0 &&
 			(!step.info.IsDir() || step.info.Mode()&fs.ModeSticky == 0) {
-			return false, errors.New("guestbrowser: " + path + " passes through a name another account may write")
+			return false, fmt.Errorf("%w: %s passes through a name another account may write", errUntrustedPath,
+				path)
 		}
 	}
 
@@ -324,12 +334,12 @@ func executable(path string, owner uint32) (bool, error) {
 	// more than the account its credentials name: the kernel applies either at exec,
 	// after the engine has dropped to the account.
 	if info.Mode()&(fs.ModeSetuid|fs.ModeSetgid) != 0 {
-		return false, errors.New("guestbrowser: " + path + " is set-ID")
+		return false, fmt.Errorf("%w: %s is set-ID", errUntrustedPath, path)
 	}
 
 	if _, err := unix.Getxattr(resolved, "security.capability", nil); !errors.Is(err, unix.ENODATA) {
 		if err == nil {
-			return false, errors.New("guestbrowser: " + path + " carries file capabilities")
+			return false, fmt.Errorf("%w: %s carries file capabilities", errUntrustedPath, path)
 		}
 
 		if !errors.Is(err, unix.ENOTSUP) {
@@ -410,8 +420,9 @@ func (e *Engine) Status() Report {
 	}
 }
 
-// Start launches from id, restoring pack first when it is not nil.
-func (e *Engine) Start(ctx context.Context, id Identity, pack io.Reader) (Started, error) {
+// Start launches from id, restoring pack first when it is not nil; with learn, the
+// guest fields are read from the verification page rather than held to id's.
+func (e *Engine) Start(ctx context.Context, id Identity, learn bool, pack io.Reader) (Started, error) {
 	if !e.op.TryLock() {
 		return Started{}, ErrBusy
 	}
@@ -437,7 +448,7 @@ func (e *Engine) Start(ctx context.Context, id Identity, pack io.Reader) (Starte
 		return Started{}, err
 	}
 
-	b, add, err := e.admit(id)
+	b, add, err := e.admit(id, learn)
 	if err != nil {
 		return Started{}, err
 	}
@@ -476,13 +487,40 @@ func (e *Engine) Start(ctx context.Context, id Identity, pack io.Reader) (Starte
 }
 
 // admit checks everything a launch needs before anything is made for it, and answers
-// the launch to make.
-func (e *Engine) admit(id Identity) (*browser, Addition, error) {
-	if err := id.Validate(); err != nil {
+// the launch to make. A launch that learns names no guest field, and takes the guest's
+// fonts as the engine reads them.
+func (e *Engine) admit(id Identity, learn bool) (*browser, Addition, error) {
+	validate := id.Validate
+	if learn {
+		validate = id.ValidateChosen
+	}
+
+	if err := validate(); err != nil {
 		return nil, Addition{}, err
 	}
 
+	// NO CHROME WHOSE WHOLE PATH WAS NOT TAKEN: the program's own path may be root's while
+	// a library beside it is not, which the check below never reads (#1022). The proof names
+	// the Chrome it took, and a proof that could not be read is could-not-tell.
+	switch taken, err := pathTaken(e.hardened, e.markerOwner, e.cfg.Chrome); {
+	case err != nil:
+		e.cfg.Log.Warn("could not read whether Chrome's path was taken", "error", ioClass(err))
+
+		return nil, Addition{}, ErrInternal
+	case !taken:
+		e.cfg.Log.Warn("Chrome's path was not taken, so it is not run")
+
+		return nil, Addition{}, ErrChromeAbsent
+	}
+
 	switch ok, err := executable(e.cfg.Chrome, e.stateOwner); {
+	case errors.Is(err, errUntrustedPath):
+		// A CHROME ANOTHER ACCOUNT COULD CHANGE IS NO CHROME THE ENGINE RUNS, and asking
+		// again changes nothing: said as absent, so its node ends the fork rather than
+		// ask again for ever (#1022).
+		e.cfg.Log.Warn("Chrome's path is one another account may change, so it is not run")
+
+		return nil, Addition{}, ErrChromeAbsent
 	case err != nil:
 		e.cfg.Log.Warn("could not tell whether Chrome is installed", "error", ioClass(err))
 
@@ -511,7 +549,10 @@ func (e *Engine) admit(id Identity) (*browser, Addition, error) {
 		return nil, Addition{}, ErrInternal
 	}
 
-	if fonts != id.Fonts {
+	switch {
+	case learn:
+		id.Fonts = fonts
+	case fonts != id.Fonts:
 		return nil, Addition{}, &Error{Code: CodeIdentityMismatch, Field: "fonts"}
 	}
 
@@ -556,7 +597,7 @@ func (e *Engine) admit(id Identity) (*browser, Addition, error) {
 	// empty, in prepare.
 	e.dropKept()
 
-	return &browser{id: id, uid: uid, gid: gid, launch: launch, exited: make(chan struct{}),
+	return &browser{id: id, learn: learn, uid: uid, gid: gid, launch: launch, exited: make(chan struct{}),
 		reaped: make(chan struct{}), attached: map[string]string{}, ready: map[string]bool{},
 		waiting: map[string]chan string{}, info: map[string]targetInfo{}, order: map[string]uint64{}}, add, nil
 }
@@ -727,7 +768,7 @@ func (e *Engine) launch(ctx context.Context, b *browser, add Addition) (Started,
 		return Started{}, ErrStartFailed
 	}
 
-	field, err := e.verify(ctx, b, v)
+	verified, field, err := e.verify(ctx, b, v)
 	if err != nil {
 		e.cfg.Log.Warn("the identity could not be read from a page", "error", err)
 
@@ -738,7 +779,7 @@ func (e *Engine) launch(ctx context.Context, b *browser, add Addition) (Started,
 		return Started{}, &Error{Code: CodeIdentityMismatch, Field: field}
 	}
 
-	return Started{Product: v.Product, Launch: b.launch}, nil
+	return Started{Product: v.Product, Launch: b.launch, Identity: verified}, nil
 }
 
 // startDisplay starts Xvfb as the account on a display it chooses, admitting only the
@@ -1231,15 +1272,17 @@ func (b *browser) sessionFor(ctx context.Context, target string) (string, error)
 }
 
 // verify opens the engine's own page on the guest's loopback and reads the identity
-// back from it and from the request Chrome sent for it, answering the first field that
-// differs.
-func (e *Engine) verify(ctx context.Context, b *browser, v version) (string, error) {
+// back from it and from the request Chrome sent for it, answering the identity it held
+// the launch to and the first field that differs. A launch that learns is held to its
+// own identity with the guest fields as Chrome and the page reported them, which must
+// be ones an identity may pin: a value Validate refuses is that field's mismatch.
+func (e *Engine) verify(ctx context.Context, b *browser, v version) (Identity, string, error) {
 	ctx, cancel := context.WithTimeout(ctx, verifyBound)
 	defer cancel()
 
 	l, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
 	if err != nil {
-		return "", err
+		return Identity{}, "", err
 	}
 
 	// A PATH OF THE VERIFICATION'S OWN, so the header compared is the one Chrome sent for
@@ -1248,7 +1291,7 @@ func (e *Engine) verify(ctx context.Context, b *browser, v version) (string, err
 	if err != nil {
 		_ = l.Close()
 
-		return "", err
+		return Identity{}, "", err
 	}
 
 	pagePath := "/" + token
@@ -1292,7 +1335,7 @@ func (e *Engine) verify(ctx context.Context, b *browser, v version) (string, err
 	}
 
 	if err := b.cdp.Call(ctx, "", "Target.createTarget", map[string]any{"url": url}, &created); err != nil {
-		return "", err
+		return Identity{}, "", err
 	}
 
 	defer callBounded(context.WithoutCancel(ctx), b.cdp, "", "Target.closeTarget",
@@ -1300,16 +1343,16 @@ func (e *Engine) verify(ctx context.Context, b *browser, v version) (string, err
 
 	session, err := b.sessionFor(ctx, created.TargetID)
 	if err != nil {
-		return "", err
+		return Identity{}, "", err
 	}
 
 	if err := awaitReady(ctx, b.cdp, session, url); err != nil {
-		return "", err
+		return Identity{}, "", err
 	}
 
 	var o observed
 	if err := evaluate(ctx, b.cdp, session, observeScript, &o); err != nil {
-		return "", err
+		return Identity{}, "", err
 	}
 
 	headerMu.Lock()
@@ -1324,15 +1367,32 @@ func (e *Engine) verify(ctx context.Context, b *browser, v version) (string, err
 		e.observedBy(v, o, sent)
 	}
 
-	if field := b.id.mismatch(v, o); field != "" {
-		return field, nil
+	// WHAT A LAUNCH THAT LEARNS IS HELD TO is its own identity with the guest's fields
+	// as this one reading reported them: never read twice, so the verification below is
+	// of the same values the answer carries.
+	want := b.id
+	if b.learn {
+		want = b.id.learned(v, o, b.id.Fonts)
+
+		if err := want.Validate(); err != nil {
+			e, ok := errors.AsType[*Error](err)
+			if !ok {
+				return Identity{}, "", err
+			}
+
+			return Identity{}, e.Field, nil
+		}
 	}
 
-	if header == nil || *header != acceptLanguage(b.id.Languages) {
-		return "languages", nil
+	if field := want.mismatch(v, o); field != "" {
+		return Identity{}, field, nil
 	}
 
-	return "", nil
+	if header == nil || *header != acceptLanguage(want.Languages) {
+		return Identity{}, "languages", nil
+	}
+
+	return want, "", nil
 }
 
 // Stop ends launch's browser and, if save, packs its profile.

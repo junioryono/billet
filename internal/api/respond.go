@@ -16,6 +16,9 @@ type ErrorResponse struct {
 type ErrorBody struct {
 	Code    string `json:"code"`
 	Message string `json:"message"`
+	// Quota names the quota that refused a request answered 429 quota_exceeded:
+	// contexts, concurrent_sessions or sessions_per_minute. Absent otherwise.
+	Quota string `json:"quota,omitempty"`
 }
 
 // The codes a refusal carries.
