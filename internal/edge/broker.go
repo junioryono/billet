@@ -375,6 +375,13 @@ func (s *Server) brokerCallback(w http.ResponseWriter, r *http.Request) {
 
 	target, status := s.authorizePreview(r.Context(), grant, t.port, t.workspace)
 	switch {
+	// THE GRANT STILL HOLDS ONCE THE WORKSPACE IS READ: a revocation or an unlink while the
+	// read waited ends the grant and leaves its principal as it was, which would still
+	// read as the owner.
+	case !grant.Holds():
+		http.Error(w, "the session that started this sign-in has ended", http.StatusUnauthorized)
+
+		return
 	case status != http.StatusOK:
 		http.Error(w, previewRefusal(status), status)
 
