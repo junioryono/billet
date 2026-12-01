@@ -602,14 +602,64 @@ func TestAnAbandonedProofIsNotWaitedFor(t *testing.T) {
 		t.Errorf("an abandoned proof was waited for %s", took)
 	}
 
-	if !slices.Contains(h.hold.events(), "unique cut "+theInstance) {
-		t.Errorf("the guest's proof was never cut off: %v", h.hold.events())
+	// THE GUEST RECORDS ITS END after the node's: waited for, under a failure guard.
+	for deadline := time.Now().Add(10 * time.Second); !slices.Contains(h.hold.events(), "unique cut "+theInstance); {
+		if time.Now().After(deadline) {
+			t.Fatalf("the guest's proof was never cut off: %v", h.hold.events())
+		}
+
+		time.Sleep(10 * time.Millisecond)
 	}
 
 	for _, event := range h.hold.events() {
 		if strings.HasPrefix(event, "released") || strings.HasPrefix(event, "release ") {
 			t.Errorf("a fork whose restore was abandoned was asked to release: %v", h.hold.events())
 		}
+	}
+}
+
+// A RELEASE WHOSE CALLER GAVE UP BEFORE ITS WRITE IS NEVER WRITTEN: a fork proved,
+// whose restore is abandoned while its release waits on the guest's greeting, is asked
+// for no release and is unwound.
+func TestAReleaseAbandonedBeforeItsWriteIsNeverWritten(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	publish(t, h, "gold-1", 0o444)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	// THE RELEASE'S GREETING, the first held after the fork proved itself: the caller
+	// gives up then.
+	h.hold.mu.Lock()
+	h.hold.beforeHeld = func(instance string) {
+		h.hold.mu.Lock()
+		proved := h.hold.proved[instance]
+		h.hold.mu.Unlock()
+
+		if proved {
+			cancel()
+		}
+	}
+	h.hold.mu.Unlock()
+
+	h.mu.Lock()
+	h.onJailer = func(id string) { h.serveVMM(t, id) }
+	h.mu.Unlock()
+
+	if _, err := h.p.Restore(ctx, aRestoreSpec(), "gold-1", h.theEvidence(t)); err == nil {
+		t.Fatal("Restore abandoned at its release's greeting succeeded")
+	}
+
+	for _, event := range h.hold.events() {
+		if strings.HasPrefix(event, "released") || strings.HasPrefix(event, "release ") {
+			t.Errorf("a release abandoned before its write was written: %v", h.hold.events())
+		}
+	}
+
+	if _, err := os.Lstat(h.p.jailFor(theInstance).dir()); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a fork whose release was abandoned left its jail: %v", err)
 	}
 }
 

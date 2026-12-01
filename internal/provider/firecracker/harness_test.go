@@ -915,8 +915,8 @@ func (f *fakeHold) dial(_ context.Context, instance string) (io.ReadWriteCloser,
 	return node, nil
 }
 
-// prove answers a node's "unique" as a guest does: with its own identity and the barrier
-// it ran, then its clock when asked; the refusal a test set; or nothing at all.
+// prove answers a node's "unique" as a guest does: with its own identity and the
+// barrier it ran, then its clock when asked; the refusal a test set; or nothing at all.
 func (f *fakeHold) prove(r *bufio.Reader, guest io.Writer, instance, host string) {
 	ns, err := strconv.ParseInt(host, 10, 64)
 	if err != nil {

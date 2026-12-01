@@ -87,6 +87,15 @@ const (
 	busService = "dbus.service"
 )
 
+// made is the identity regenerate gave the fork: its machine id and hostname, the SSH
+// private keys it made new, and the golden's key material none of them may be.
+type made struct {
+	machineID string
+	hostname  string
+	keys      []string
+	golden    map[string]bool
+}
+
 // Record is one record of the kernel's log.
 type Record struct {
 	Seq     uint64
@@ -104,6 +113,8 @@ type Barrier struct {
 	held    bool
 	// settled is whether the guest's boot was proved finished (Settle).
 	settled bool
+	// made is what regenerate made the fork, which the barrier proves again last.
+	made made
 
 	log      func() ([]Record, error)
 	now      func() time.Time
@@ -213,7 +224,7 @@ func (b *Barrier) judge(ctx context.Context) ([]string, string) {
 
 	// AN EMPTY VIEW IS NOT AN EMPTY GUEST: a hierarchy that does not show systemd and the
 	// agent this barrier runs under is not the guest's, and says nothing of what runs.
-	if !slices.Contains(names, systemdScope) || !slices.Contains(names, agentService) {
+	if !slices.Contains(names, systemdScope) || !slices.Contains(names, agentPath) {
 		b.logger.Warn("the cgroup hierarchy shows neither systemd nor the agent, so what runs cannot be told")
 
 		return nil, guesthold.RefusedServices
@@ -261,7 +272,26 @@ func (b *Barrier) Prove(ctx context.Context, host, received time.Time) (guesthol
 	// THE MARK ONCE THE IDENTITY IS THE FORK'S: a process started before it, the golden's
 	// or one a socket or timer started while the identity was still the golden's, read
 	// what this fork must not hold, and does not run in it.
-	mark, err := b.uptimeTicks()
+	mark, err := b.past()
+	if err != nil {
+		b.logger.Warn("could not read the guest's uptime", "error", err)
+
+		return guesthold.Identity{}, guesthold.RefusedServices
+	}
+
+	// THE BUS AND SYSTEMD FIRST, before the clock's step fires a timer: a unit started
+	// before they are the fork's would be told the golden's bus id, or the golden's
+	// machine id by systemd. What starts outside the units started again before the second
+	// mark is refused (sweep).
+	first, rest := splitFirst(names)
+
+	if err := b.restart(ctx, first); err != nil {
+		b.logger.Warn("the bus or systemd did not come back on the fork's identity", "error", err)
+
+		return guesthold.Identity{}, guesthold.RefusedServices
+	}
+
+	settled, err := b.past()
 	if err != nil {
 		b.logger.Warn("could not read the guest's uptime", "error", err)
 
@@ -272,14 +302,22 @@ func (b *Barrier) Prove(ctx context.Context, host, received time.Time) (guesthol
 		return guesthold.Identity{}, guesthold.RefusedClock
 	}
 
-	if err := b.restart(ctx, names); err != nil {
+	if err := b.restart(ctx, rest); err != nil {
 		b.logger.Warn("a service did not come back on the fork's identity", "error", err)
 
 		return guesthold.Identity{}, guesthold.RefusedServices
 	}
 
-	if err := b.sweep(mark, names); err != nil {
+	if err := b.sweep(mark, settled, names); err != nil {
 		b.logger.Warn("a process the golden started is still running", "error", err)
+
+		return guesthold.Identity{}, guesthold.RefusedServices
+	}
+
+	// STILL RUNNING AFTER THE SWEEP: what it killed was the golden's, and what was started
+	// again must not have been among it.
+	if err := b.stillActive(ctx, names); err != nil {
+		b.logger.Warn("a service started again is not running after the sweep", "error", err)
 
 		return guesthold.Identity{}, guesthold.RefusedServices
 	}
@@ -293,8 +331,8 @@ func (b *Barrier) Prove(ctx context.Context, host, received time.Time) (guesthol
 	}
 
 	// THE IDENTITY AS IT NOW IS, after every service started again: what is recorded is
-	// what the fork holds.
-	if now, err := b.identity(); err != nil || now != id {
+	// what the fork holds, and each part of it proved again where it is kept.
+	if now, err := b.identity(); err != nil || now != id || b.reprove(ctx) != nil {
 		b.logger.Warn("the fork's identity changed while its services started again", "error", err)
 
 		return guesthold.Identity{}, guesthold.RefusedIdentity
@@ -325,17 +363,33 @@ func (b *Barrier) Prove(ctx context.Context, host, received time.Time) (guesthol
 // unknownServices is what runs that the barrier does not know: every service is started
 // again by it, so it knows each by whether it may be (internal), and refuses one it has
 // not been measured against.
-func unknownServices(names []string) []string {
+func unknownServices(paths []string) []string {
 	var unknown []string
 
-	for _, name := range names {
-		if !known[name] {
-			unknown = append(unknown, name)
+	for _, p := range paths {
+		if !knownPath(p) {
+			unknown = append(unknown, p)
 		}
 	}
 
 	return unknown
 }
+
+// knownPath reports whether a cgroup's path is a unit the barrier knows, where systemd
+// puts it: systemd's own scope at the root, a known service in system.slice. A known
+// name anywhere else is not the unit the table was measured against.
+func knownPath(p string) bool {
+	if p == systemdScope {
+		return true
+	}
+
+	dir, base := filepath.Split(p)
+
+	return dir == "system.slice/" && base != systemdScope && known[base]
+}
+
+// agentPath is the agent's cgroup, where systemd puts its service.
+const agentPath = "system.slice/" + agentService
 
 // known is every service the barrier has been measured against: what the reference
 // runner image runs at its hold once its boot has finished, measured on ubuntu-01 on
@@ -473,6 +527,10 @@ func within(got, want time.Time) bool {
 // identity of its own, from the kernel's reseeded random, and answers their digests,
 // each refused if it is still the golden's.
 func (b *Barrier) regenerate(ctx context.Context) (guesthold.Identity, error) {
+	if err := b.layouts(ctx); err != nil {
+		return guesthold.Identity{}, err
+	}
+
 	inherited, err := b.identity()
 	if err != nil {
 		return guesthold.Identity{}, fmt.Errorf("read the golden's identity: %w", err)
@@ -549,22 +607,40 @@ func (b *Barrier) machineID(id string) error {
 		return fmt.Errorf("write the machine id: %w", err)
 	}
 
-	// ONE ID WHEREVER IT IS READ, each file read back: a link is to /etc/machine-id, read
-	// back already, and is read no further, for it names a path in the guest's root.
-	written := []string{"/etc/machine-id"}
+	// D-BUS'S OWN COPY, where it is a file rather than a link to /etc/machine-id.
+	if info, err := os.Lstat(b.path(dbusMachineID)); err == nil && info.Mode().IsRegular() {
+		if err := writeFile(b.path(dbusMachineID), id+"\n", 0o444); err != nil {
+			return fmt.Errorf("write D-Bus's machine id: %w", err)
+		}
+	}
+
+	b.made.machineID = id
+
+	return b.proveMachineID(id)
+}
+
+// proveMachineID proves id the guest's machine id wherever it is read: /etc/machine-id,
+// and D-Bus's copy, absent, a file holding it, or a link that leads to /etc/machine-id.
+func (b *Barrier) proveMachineID(id string) error {
+	raw, err := readRegular(b.path("/etc/machine-id"))
+	if err != nil || strings.TrimSpace(raw) != id {
+		return errors.New("/etc/machine-id is not the fork's machine id")
+	}
 
 	info, err := os.Lstat(b.path(dbusMachineID))
 
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
+		return nil
 	case err != nil:
 		return fmt.Errorf("read D-Bus's machine id: %w", err)
 	case info.Mode().IsRegular():
-		if err := writeFile(b.path(dbusMachineID), id+"\n", 0o444); err != nil {
-			return fmt.Errorf("write D-Bus's machine id: %w", err)
+		raw, err := readRegular(b.path(dbusMachineID))
+		if err != nil || strings.TrimSpace(raw) != id {
+			return errors.New("D-Bus's machine id is not the fork's")
 		}
 
-		written = append(written, dbusMachineID)
+		return nil
 	case info.Mode()&fs.ModeSymlink != 0:
 		target, err := os.Readlink(b.path(dbusMachineID))
 		if err != nil {
@@ -583,18 +659,11 @@ func (b *Barrier) machineID(id string) error {
 		if lerr != nil || eerr != nil || !os.SameFile(linked, etc) {
 			return errors.New("D-Bus's machine id does not lead to /etc/machine-id")
 		}
+
+		return nil
 	default:
 		return errors.New("D-Bus's machine id is neither a file nor a link")
 	}
-
-	for _, path := range written {
-		raw, err := readRegular(b.path(path))
-		if err != nil || strings.TrimSpace(raw) != id {
-			return fmt.Errorf("%s is not the fork's machine id", path)
-		}
-	}
-
-	return nil
 }
 
 // hostKeys replaces the SSH host keys the image carried with new ones of the same
@@ -613,13 +682,8 @@ func (b *Barrier) hostKeys(ctx context.Context) error {
 	// A KEY WITH ONE NAME, a regular file: a link, or a second name for it, would keep
 	// the golden's key on the fork's disk when this one is removed.
 	for _, private := range keys {
-		info, err := os.Lstat(private)
-		if err != nil {
-			return fmt.Errorf("read the SSH host key %s: %w", filepath.Base(private), err)
-		}
-
-		if !info.Mode().IsRegular() || !oneName(info) {
-			return fmt.Errorf("the SSH host key %s is not a file of its own", filepath.Base(private))
+		if err := ownFile(private); err != nil {
+			return err
 		}
 	}
 
@@ -648,7 +712,19 @@ func (b *Barrier) hostKeys(ctx context.Context) error {
 		return fmt.Errorf("make new SSH host keys: %w", err)
 	}
 
-	for _, private := range keys {
+	b.made.keys, b.made.golden = keys, golden
+
+	return b.proveKeys(ctx)
+}
+
+// proveKeys proves each SSH host key the barrier made a file of its own, a whole pair
+// with the public half beside it, and none of the golden's.
+func (b *Barrier) proveKeys(ctx context.Context) error {
+	for _, private := range b.made.keys {
+		if err := ownFile(private); err != nil {
+			return err
+		}
+
 		pub, err := readRegular(private + ".pub")
 		if err != nil {
 			return fmt.Errorf("the SSH host key %s did not come back: %w", filepath.Base(private), err)
@@ -663,12 +739,52 @@ func (b *Barrier) hostKeys(ctx context.Context) error {
 			return fmt.Errorf("the SSH host key %s is not the one beside it", filepath.Base(private))
 		}
 
-		if golden[keyOf(derived)] {
+		if b.made.golden[keyOf(derived)] {
 			return fmt.Errorf("the SSH host key %s is still a key of the golden's", filepath.Base(private))
 		}
 	}
 
 	return nil
+}
+
+// ownFile refuses an SSH private key that is not a regular file with one name.
+func ownFile(private string) error {
+	info, err := os.Lstat(private)
+	if err != nil {
+		return fmt.Errorf("read the SSH host key %s: %w", filepath.Base(private), err)
+	}
+
+	if !info.Mode().IsRegular() || !oneName(info) {
+		return fmt.Errorf("the SSH host key %s is not a file of its own", filepath.Base(private))
+	}
+
+	return nil
+}
+
+// reprove proves again, last, what regenerate made, where each part is kept: the
+// machine id wherever it is read, the hostname in the kernel and /etc/hostname, and
+// each SSH host key, so a service started again that put back any of the golden's is
+// caught.
+func (b *Barrier) reprove(ctx context.Context) error {
+	if err := b.proveMachineID(b.made.machineID); err != nil {
+		return err
+	}
+
+	name, err := b.hostname()
+	if err != nil {
+		return err
+	}
+
+	file, err := readRegular(b.path("/etc/hostname"))
+	if err != nil {
+		return err
+	}
+
+	if name != b.made.hostname || strings.TrimSpace(file) != b.made.hostname {
+		return errors.New("the hostname is not the fork's")
+	}
+
+	return b.proveKeys(ctx)
 }
 
 // sshFiles is the SSH host keys under /etc/ssh: each private key's path, and every file
@@ -729,6 +845,7 @@ func (b *Barrier) rename(machineID string) error {
 	}
 
 	name := "billet-" + machineID[:12]
+	b.made.hostname = name
 
 	if err := b.setHost(name); err != nil {
 		return fmt.Errorf("set the hostname: %w", err)
@@ -848,6 +965,78 @@ func (b *Barrier) dockerRoot() (string, error) {
 	return "/var/lib/docker", nil
 }
 
+// layouts refuses an identity kept where the barrier does not make it new: an SSH
+// server told of a host key outside /etc/ssh's, or of a file of configuration it does
+// not read, and a Docker engine whose unit names a root or a configuration of its own.
+func (b *Barrier) layouts(ctx context.Context) error {
+	configs := []string{"/etc/ssh/sshd_config"}
+
+	entries, err := os.ReadDir(b.path(sshdConfigDir))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("list the SSH server's configuration: %w", err)
+	}
+
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".conf") {
+			configs = append(configs, sshdConfigDir+"/"+e.Name())
+		}
+	}
+
+	for _, config := range configs {
+		raw, err := readRegular(b.path(config))
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+
+		if err != nil {
+			return fmt.Errorf("read the SSH server's configuration: %w", err)
+		}
+
+		for _, line := range strings.Split(raw, "\n") {
+			fields := strings.Fields(line)
+			if len(fields) < 2 || strings.HasPrefix(fields[0], "#") {
+				continue
+			}
+
+			switch strings.ToLower(fields[0]) {
+			case "hostkey":
+				if !defaultHostKey(fields[1]) {
+					return errors.New("the SSH server is told of a host key the barrier does not make new")
+				}
+			case "include":
+				if fields[1] != sshdConfigDir+"/*.conf" {
+					return errors.New("the SSH server reads a configuration the barrier does not")
+				}
+			}
+		}
+	}
+
+	start, err := b.output(ctx, commandBound, "systemctl", "show", "--property=ExecStart", "--value", "docker.service")
+	if err != nil {
+		return fmt.Errorf("read the Docker engine's unit: %w", err)
+	}
+
+	for _, field := range strings.Fields(start) {
+		for _, flag := range []string{"--data-root", "--config-file", "--graph", "-g"} {
+			if field == flag || strings.HasPrefix(field, flag+"=") {
+				return errors.New("the Docker engine's unit names a root or configuration of its own")
+			}
+		}
+	}
+
+	return nil
+}
+
+// sshdConfigDir is where the SSH server's configuration includes more of it from.
+const sshdConfigDir = "/etc/ssh/sshd_config.d"
+
+// defaultHostKey reports whether a host key's path is one `ssh-keygen -A` makes.
+func defaultHostKey(p string) bool {
+	name, ok := strings.CutPrefix(p, "/etc/ssh/ssh_host_")
+
+	return ok && strings.HasSuffix(name, "_key") && !strings.Contains(name, "/")
+}
+
 // identity is the digests of what makes this guest itself.
 func (b *Barrier) identity() (guesthold.Identity, error) {
 	machineID, err := b.digestOf(b.path("/etc/machine-id"))
@@ -902,7 +1091,7 @@ func (b *Barrier) identity() (guesthold.Identity, error) {
 func (b *Barrier) digestOf(path string) (string, error) {
 	// A REGULAR FILE OR NONE: a FIFO or a device would hold the read, and the barrier
 	// with it.
-	info, err := os.Lstat(path)
+	raw, err := readRegular(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return absent, nil
 	}
@@ -911,16 +1100,7 @@ func (b *Barrier) digestOf(path string) (string, error) {
 		return "", err
 	}
 
-	if !info.Mode().IsRegular() {
-		return "", fmt.Errorf("%s is not a regular file", filepath.Base(path))
-	}
-
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return "", err
-	}
-
-	return digest(strings.TrimSpace(string(raw))), nil
+	return digest(strings.TrimSpace(raw)), nil
 }
 
 func digest(s string) string {
@@ -933,13 +1113,15 @@ func digest(s string) string {
 // clock, and refuses unless each is running again, or for one ended, gone: the bus
 // first, so the rest start again on the fork's own bus, then systemd
 // re-executed, then the rest.
-func (b *Barrier) restart(ctx context.Context, running []string) error {
-	order := slices.Clone(running)
-	slices.SortStableFunc(order, func(x, y string) int { return rank(x) - rank(y) })
+func (b *Barrier) restart(ctx context.Context, paths []string) error {
+	order := slices.Clone(paths)
+	slices.SortStableFunc(order, func(x, y string) int { return rank(filepath.Base(x)) - rank(filepath.Base(y)) })
 
-	for _, name := range order {
-		switch name {
-		case agentService:
+	for _, p := range order {
+		name := filepath.Base(p)
+
+		switch p {
+		case agentPath:
 			continue
 		case systemdScope:
 			if err := b.reexec(ctx); err != nil {
@@ -950,7 +1132,7 @@ func (b *Barrier) restart(ctx context.Context, running []string) error {
 		}
 
 		if ended[name] {
-			if err := b.end(ctx, name); err != nil {
+			if err := b.end(ctx, p); err != nil {
 				return err
 			}
 
@@ -961,7 +1143,7 @@ func (b *Barrier) restart(ctx context.Context, running []string) error {
 		// process where the unit says so (cron's and containerd's KillMode=process), and
 		// what is left can fork children that start after any mark and hold what it held.
 		// A cgroup's kill takes every process in it at once, children among them.
-		if err := b.killUnit(ctx, name); err != nil {
+		if err := b.killUnit(ctx, p); err != nil {
 			return err
 		}
 
@@ -1007,14 +1189,25 @@ func (b *Barrier) reexec(ctx context.Context) error {
 
 // killUnit kills every process in a unit's cgroup at once. A unit with no cgroup holds
 // none.
-func (b *Barrier) killUnit(ctx context.Context, name string) error {
+func (b *Barrier) killUnit(ctx context.Context, p string) error {
+	name := filepath.Base(p)
+
 	group, err := b.output(ctx, commandBound, "systemctl", "show", "--property=ControlGroup", "--value", name)
 	if err != nil {
 		return fmt.Errorf("find %s's cgroup: %w", name, err)
 	}
 
-	if group = strings.TrimSpace(group); group == "" {
+	group = strings.TrimSpace(group)
+
+	// A UNIT WITH NO CGROUP holds no process: its stop already ended it.
+	if group == "" {
 		return nil
+	}
+
+	// THE CGROUP SYSTEMD NAMES IS THE ONE FOUND, or the barrier would kill one cgroup and
+	// judge another.
+	if group != "/"+p {
+		return fmt.Errorf("systemd's cgroup for %s is not the one the barrier found", name)
 	}
 
 	if err := killGroup(b.path(filepath.Join(cgroupRoot, group))); err != nil {
@@ -1031,12 +1224,14 @@ func (b *Barrier) killUnit(ctx context.Context, name string) error {
 // (`systemctl kill` refuses a unit whose stop has begun, measured on systemd 255); then
 // the stop is waited for, which proves none is left; and a failure the kill left is
 // cleared, so the fork is not counted degraded for it.
-func (b *Barrier) end(ctx context.Context, name string) error {
+func (b *Barrier) end(ctx context.Context, p string) error {
+	name := filepath.Base(p)
+
 	if err := b.run(ctx, "systemctl", "stop", "--no-block", name); err != nil {
 		return fmt.Errorf("end %s: %w", name, err)
 	}
 
-	if err := b.killUnit(ctx, name); err != nil {
+	if err := b.killUnit(ctx, p); err != nil {
 		return fmt.Errorf("end %s: %w", name, err)
 	}
 
@@ -1057,7 +1252,7 @@ const cgroupRoot = "/sys/fs/cgroup"
 func killGroup(dir string) error {
 	f, err := os.OpenFile(filepath.Join(dir, "cgroup.kill"), os.O_WRONLY, 0)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil
+		return goneUnlessThere(dir)
 	}
 
 	if err != nil {
@@ -1068,7 +1263,7 @@ func killGroup(dir string) error {
 	// (measured on ubuntu-01's 6.1 guest, 2026-12-01): its stop ended it first.
 	_, werr := f.WriteString("1")
 	if errors.Is(werr, fs.ErrNotExist) || errors.Is(werr, syscall.ENODEV) {
-		werr = nil
+		werr = goneUnlessThere(dir)
 	}
 
 	if err := errors.Join(werr, f.Close()); err != nil {
@@ -1076,6 +1271,21 @@ func killGroup(dir string) error {
 	}
 
 	return nil
+}
+
+// goneUnlessThere answers nil for a cgroup that is gone and refuses one still there: a
+// control file that cannot be found says the cgroup is gone only once it is.
+func goneUnlessThere(dir string) error {
+	_, err := os.Lstat(dir)
+
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return nil
+	case err != nil:
+		return err
+	default:
+		return fmt.Errorf("the cgroup %s is there and its control file is not", filepath.Base(dir))
+	}
 }
 
 // clockTicks is USER_HZ, the unit /proc gives a process's start in since boot: 100 on
@@ -1092,19 +1302,26 @@ const (
 // uptimeTicks is the time since the guest booted, in the ticks /proc gives a process's
 // start in. A restore does not move it: the guest's clocks go on from the capture.
 func (b *Barrier) uptimeTicks() (uint64, error) {
-	raw, err := os.ReadFile(b.path("/proc/uptime"))
+	raw, err := readRegular(b.path("/proc/uptime"))
 	if err != nil {
 		return 0, err
 	}
 
-	first, _, _ := strings.Cut(strings.TrimSpace(string(raw)), " ")
+	// EXACT HUNDREDTHS, as the kernel writes them: a float would put 256.03 at 25602.
+	first, _, _ := strings.Cut(strings.TrimSpace(raw), " ")
+	whole, frac, _ := strings.Cut(first, ".")
 
-	seconds, err := strconv.ParseFloat(first, 64)
-	if err != nil || seconds <= 0 {
+	seconds, err := strconv.ParseUint(whole, 10, 64)
+	if err != nil || len(frac) != 2 {
 		return 0, errors.New("/proc/uptime is not an uptime")
 	}
 
-	return uint64(seconds * clockTicks), nil
+	hundredths, err := strconv.ParseUint(frac, 10, 64)
+	if err != nil {
+		return 0, errors.New("/proc/uptime is not an uptime")
+	}
+
+	return seconds*clockTicks + hundredths, nil
 }
 
 // startOf is when process pid started, in ticks since boot, and whether it is there to
@@ -1202,8 +1419,7 @@ type survivor struct {
 // place with the pid it booted with, and the agent this barrier runs under, which is
 // blocked on it.
 func sweptAside(group string) bool {
-	return group == systemdScope || group == "system.slice/"+agentService ||
-		strings.HasPrefix(group, "system.slice/"+agentService+"/")
+	return group == systemdScope || group == agentPath || strings.HasPrefix(group, agentPath+"/")
 }
 
 // survivors is every process in the guest's cgroups that started before mark, but those
@@ -1240,7 +1456,7 @@ func (b *Barrier) survivors(mark uint64) ([]survivor, error) {
 		// THE ROOT'S OWN are the kernel's threads, and any userspace process put there.
 		pids, err := b.userProcesses(path)
 		if errors.Is(err, fs.ErrNotExist) && path != root {
-			return nil
+			return goneUnlessThere(path)
 		}
 
 		if err != nil {
@@ -1266,11 +1482,13 @@ func (b *Barrier) survivors(mark uint64) ([]survivor, error) {
 	return found, err
 }
 
-// unitOf is the unit a cgroup is, or is below, or nothing for one no unit names.
+// unitOf is the path of the unit a cgroup is, or is below, or nothing for one no unit
+// names.
 func unitOf(group string) string {
-	for _, part := range strings.Split(group, "/") {
+	parts := strings.Split(group, "/")
+	for i, part := range parts {
 		if isUnit(part) {
-			return part
+			return strings.Join(parts[:i+1], "/")
 		}
 	}
 
@@ -1284,28 +1502,42 @@ func unitOf(group string) string {
 // the barrier started again it does not know, and is refused, not killed. A unit
 // started while the barrier ran, by a timer the clock's step fired among them, holds
 // only processes started after the mark, which are the fork's.
-func (b *Barrier) sweep(mark uint64, restarted []string) error {
+func (b *Barrier) sweep(mark, settled uint64, restarted []string) error {
+	begun := time.Now()
+
 	for waited := time.Duration(0); ; waited += sweepPoll {
-		found, err := b.survivors(mark)
+		found, err := b.survivors(settled)
 		if err != nil {
 			return err
 		}
 
-		if len(found) == 0 {
+		var golden []survivor
+
+		for _, s := range found {
+			unit := unitOf(s.group)
+
+			switch {
+			case unit != "" && slices.Contains(restarted, unit) && s.start > mark:
+				// STARTED AGAIN BY THE BARRIER, on the fork's identity.
+			case unit != "" && slices.Contains(restarted, unit):
+				golden = append(golden, s)
+			default:
+				return fmt.Errorf("a process started before the bus and systemd were the fork's runs in %s, "+
+					"which the barrier did not start again", s.group)
+			}
+		}
+
+		if len(golden) == 0 {
 			return nil
 		}
 
-		if waited >= sweepWait {
+		// BOUNDED BY WHAT PASSED, not only by what was slept.
+		if waited >= sweepWait || b.since(begun) >= sweepWait {
 			return fmt.Errorf("%d processes the golden started are still running after they were killed, in %s",
-				len(found), found[0].group)
+				len(golden), golden[0].group)
 		}
 
-		for _, s := range found {
-			if unit := unitOf(s.group); unit == "" || !slices.Contains(restarted, unit) {
-				return fmt.Errorf("a process the golden started runs in %s, which the barrier did not start again",
-					s.group)
-			}
-
+		for _, s := range golden {
 			same := func() bool {
 				start, ok, err := b.startOf(s.pid)
 
@@ -1319,6 +1551,55 @@ func (b *Barrier) sweep(mark uint64, restarted []string) error {
 
 		b.sleep(sweepPoll)
 	}
+}
+
+// tick is one of the ticks /proc counts a process's start in.
+const tick = time.Second / clockTicks
+
+// past reads the guest's uptime in ticks, then waits out that tick, so every process
+// started after it returns started in a later one.
+func (b *Barrier) past() (uint64, error) {
+	at, err := b.uptimeTicks()
+	if err != nil {
+		return 0, err
+	}
+
+	b.sleep(tick)
+
+	return at, nil
+}
+
+// splitFirst is the bus and systemd, which start again before the clock steps, and the
+// rest.
+func splitFirst(paths []string) ([]string, []string) {
+	var first, rest []string
+
+	for _, p := range paths {
+		if p == systemdScope || p == "system.slice/"+busService {
+			first = append(first, p)
+		} else {
+			rest = append(rest, p)
+		}
+	}
+
+	return first, rest
+}
+
+// stillActive refuses unless every unit started again, but those ended, is running.
+func (b *Barrier) stillActive(ctx context.Context, paths []string) error {
+	args := []string{"is-active", "--quiet"}
+
+	for _, p := range paths {
+		if name := filepath.Base(p); p != agentPath && p != systemdScope && !ended[name] {
+			args = append(args, name)
+		}
+	}
+
+	if len(args) == 2 {
+		return nil
+	}
+
+	return b.run(ctx, "systemctl", args...)
 }
 
 // rank orders the restarts: the bus, then systemd, then the rest.
@@ -1415,7 +1696,7 @@ func Units(guest string) ([]string, error) {
 			if populated, err := cgroupPopulated(path); err != nil {
 				return err
 			} else if populated {
-				units = append(units, name)
+				units = append(units, strings.TrimPrefix(path, dir+string(filepath.Separator)))
 			}
 		default:
 			if populated, err := cgroupPopulated(path); err != nil {
@@ -1475,10 +1756,17 @@ func cgroupField(content, key string) (string, bool) {
 	return "", false
 }
 
-// readRegular reads a file that must be a regular file: a FIFO, a device
-// or a link would hold the read or answer for another file.
+// readRegular reads a file that must be a regular file, opened once without following a
+// link and without waiting: a FIFO, a device or a link would hold the read or answer
+// for another file.
 func readRegular(path string) (string, error) {
-	info, err := os.Lstat(path)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
 	if err != nil {
 		return "", err
 	}
@@ -1487,10 +1775,21 @@ func readRegular(path string) (string, error) {
 		return "", fmt.Errorf("%s is not a regular file", filepath.Base(path))
 	}
 
-	raw, err := os.ReadFile(path)
+	raw, err := io.ReadAll(io.LimitReader(f, maxFile+1))
+	if err != nil {
+		return "", err
+	}
 
-	return string(raw), err
+	if len(raw) > maxFile {
+		return "", fmt.Errorf("%s is larger than any file the barrier reads", filepath.Base(path))
+	}
+
+	return string(raw), nil
 }
+
+// maxFile bounds a file the barrier reads: an identity, a key's public half, a
+// configuration.
+const maxFile = 1 << 20
 
 // path is p under the guest's root.
 func (b *Barrier) path(p string) string { return filepath.Join(b.root, p) }

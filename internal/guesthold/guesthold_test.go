@@ -342,6 +342,12 @@ func TestARefusalIsFinalWhereverItIsRead(t *testing.T) {
 		"a release's answer": func(said string) error {
 			return ReleaseHeld(stream{strings.NewReader(Held + "\n" + said), io.Discard})
 		},
+		"a clock's answer": func(said string) error {
+			_, err := ProveUnique(stream{strings.NewReader(Held + "\n" + Unique + " " + anIdentity.String() +
+				" barrier " + strconv.Itoa(BarrierRevision) + "\n" + said), io.Discard}, time.Now)
+
+			return err
+		},
 	} {
 		for said, want := range map[string]error{
 			Unfit + " " + RefusedServices + "\n":   ErrUnfit,
@@ -476,6 +482,21 @@ func TestAnUnfitGoldenIsNeverCaptured(t *testing.T) {
 	}
 }
 
+// A FORK THAT SAYS IT IS RELEASED WHEN ASKED ITS CLOCK was released before its proof
+// was recorded, which no node did: final.
+func TestAForkReleasedAtItsClockIsFinal(t *testing.T) {
+	t.Parallel()
+
+	_, err := ProveUnique(struct {
+		io.Reader
+		io.Writer
+	}{strings.NewReader(Held + "\n" + Unique + " " + anIdentity.String() + " barrier " +
+		strconv.Itoa(BarrierRevision) + "\n" + Released + "\n"), io.Discard}, time.Now)
+	if !errors.Is(err, ErrReleasedUnproved) || !Final(err) {
+		t.Errorf("a fork released at its clock = %v, want a final ErrReleasedUnproved", err)
+	}
+}
+
 // A FORK ALREADY RELEASED CANNOT BE PROVED: no node released one before reading its
 // proof, so a fork asked for one and found released is final, never trusted.
 func TestAForkAlreadyReleasedCannotBeProved(t *testing.T) {
@@ -559,9 +580,10 @@ func TestAProofCutOffIsAnsweredFromItsOneRun(t *testing.T) {
 
 	var runs atomic.Int32
 
-	proceed := make(chan struct{})
+	running, proceed := make(chan struct{}), make(chan struct{})
 	fork := &Fork{Prove: func(time.Time, time.Time) (Identity, string) {
 		runs.Add(1)
+		close(running)
 		<-proceed
 
 		return anIdentity, ""
@@ -587,6 +609,8 @@ func TestAProofCutOffIsAnsweredFromItsOneRun(t *testing.T) {
 	}
 
 	// THE NODE HANGS UP while the barrier runs, then the barrier ends.
+	<-running
+
 	if err := node.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -701,6 +725,38 @@ func TestAGuestToldAnythingElseStaysHeld(t *testing.T) {
 		if err := node.Close(); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// A RELEASE ITS CALLER WITHDRAWS IS NEVER WRITTEN: asked after the fork said it is
+// held, a refusal is answered and the guest is told nothing.
+func TestAReleaseItsCallerWithdrawsIsNeverWritten(t *testing.T) {
+	t.Parallel()
+
+	fork, _, _ := aFork(anIdentity)
+
+	node, _ := answer(t, fork)
+	if _, err := ProveUnique(node, time.Now); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := node.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	node, released := answer(t, fork)
+	withdrawn := errors.New("withdrawn")
+
+	if err := ReleaseHeldIf(node, func() error { return withdrawn }); !errors.Is(err, withdrawn) {
+		t.Errorf("a withdrawn release = %v, want the caller's refusal", err)
+	}
+
+	if err := node.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if <-released {
+		t.Error("a withdrawn release released the guest")
 	}
 }
 

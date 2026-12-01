@@ -46,7 +46,7 @@ func Serve(ctx context.Context, fork *Fork, log *slog.Logger) (*os.File, error) 
 		return nil, errors.Join(fmt.Errorf("guesthold: listen on vsock port %d: %w", Port, err), listener.Close())
 	}
 
-	released, err := accepting(ctx, fd, log, func(stream *os.File) bool { return answerOne(stream, fork, log) })
+	released, err := accepting(ctx, fd, log, true, func(stream *os.File) bool { return answerOne(stream, fork, log) })
 	if err != nil || !released {
 		return nil, errors.Join(err, ctx.Err(), listener.Close())
 	}
@@ -60,7 +60,8 @@ func Serve(ctx context.Context, fork *Fork, log *slog.Logger) (*os.File, error) 
 func ServeReleased(ctx context.Context, listener *os.File, log *slog.Logger) error {
 	defer listener.Close()
 
-	_, err := accepting(ctx, int(listener.Fd()), log, func(stream *os.File) bool {
+	// ANYONE MAY HEAR "released": it releases nothing, and it is the same for every asker.
+	_, err := accepting(ctx, int(listener.Fd()), log, false, func(stream *os.File) bool {
 		defer stream.Close()
 
 		if err := stream.SetDeadline(time.Now().Add(answerBound)); err == nil {
@@ -79,8 +80,9 @@ func ServeReleased(ctx context.Context, listener *os.File, log *slog.Logger) err
 }
 
 // accepting accepts connections on fd until ctx ends or answer reports true, handing
-// each to answer, and reports whether one did.
-func accepting(ctx context.Context, fd int, log *slog.Logger, answer func(*os.File) bool) (bool, error) {
+// each to answer, only one from the host where hostOnly says so, and reports whether
+// one did.
+func accepting(ctx context.Context, fd int, log *slog.Logger, hostOnly bool, answer func(*os.File) bool) (bool, error) {
 	for ctx.Err() == nil {
 		waiting := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
 
@@ -114,22 +116,40 @@ func accepting(ctx context.Context, fd int, log *slog.Logger, answer func(*os.Fi
 			continue
 		}
 
-		// ONLY THE HOST SPEAKS FOR THE NODE: a process in the guest reaching the hold over
-		// vsock's loopback could otherwise release a fork its node had not recorded.
-		if !fromHost(peer) {
-			log.Warn("a connection at the hold came from inside the guest, not its host; closing it")
+		var stream *os.File
+		if hostOnly {
+			stream = admit(conn, peer, log)
+		} else {
+			stream = os.NewFile(uintptr(conn), "vsock-hold-connection")
+		}
 
-			_ = unix.Close(conn)
-
+		if stream == nil {
 			continue
 		}
 
-		if answer(os.NewFile(uintptr(conn), "vsock-hold-connection")) {
+		if answer(stream) {
 			return true, nil
 		}
 	}
 
 	return false, ctx.Err()
+}
+
+// admit is an accepted connection as a stream to answer, or nil, the connection closed,
+// for one that did not come from the host.
+//
+// ONLY THE HOST SPEAKS FOR THE NODE: a process in the guest reaching the hold over
+// vsock's loopback could otherwise release a fork its node had not recorded.
+func admit(conn int, peer unix.Sockaddr, log *slog.Logger) *os.File {
+	if !fromHost(peer) {
+		log.Warn("a connection at the hold came from inside the guest, not its host; closing it")
+
+		_ = unix.Close(conn)
+
+		return nil
+	}
+
+	return os.NewFile(uintptr(conn), "vsock-hold-connection")
 }
 
 // fromHost reports whether a connection's peer is the host.

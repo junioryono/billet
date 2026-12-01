@@ -71,8 +71,15 @@ func readKernelLog() ([]Record, error) {
 	var records []Record
 
 	buf := make([]byte, 8192)
+	began := time.Now()
 
 	for {
+		// A LOG THAT DOES NOT END is not read to its end: every read counts, a record of
+		// another facility's and an overwritten one among them, and so does what passed.
+		if time.Since(began) > logReadBound {
+			return records, errors.New("the kernel's log did not end")
+		}
+
 		n, err := unix.Read(fd, buf)
 
 		switch {
@@ -86,12 +93,6 @@ func readKernelLog() ([]Record, error) {
 
 		if r, ok := parseRecord(buf[:n]); ok {
 			records = append(records, r)
-		}
-
-		// A LOG THAT DOES NOT END is not read to its end: the kernel keeps a bounded
-		// buffer, and one written as fast as it is read would hold the barrier.
-		if len(records) > maxRecords {
-			return records, errors.New("the kernel's log did not end")
 		}
 	}
 }
@@ -121,8 +122,9 @@ func kill(pid int, same func() bool) error {
 	return nil
 }
 
-// maxRecords bounds one read of the kernel's log: its buffer holds far fewer.
-const maxRecords = 1 << 20
+// logReadBound bounds one read of the kernel's log, whose buffer is read in well under
+// it: one written as fast as it is read would otherwise hold the barrier.
+const logReadBound = 2 * time.Second
 
 // setClock sets the wall clock.
 func setClock(t time.Time) error {

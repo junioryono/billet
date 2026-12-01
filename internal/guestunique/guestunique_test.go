@@ -62,14 +62,37 @@ func statWith(pid int, start, flags uint64) string {
 	return strings.Join(fields, " ") + "\n"
 }
 
+// cgroup makes a cgroup of the guest's, and every one above it, each with its control
+// files, as the kernel does.
+func (g *aGuest) cgroup(t *testing.T, group string) {
+	t.Helper()
+
+	dir := g.b.path(cgroupRoot)
+
+	for _, part := range append([]string{""}, strings.Split(group, "/")...) {
+		dir = filepath.Join(dir, part)
+
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		for control, content := range map[string]string{"cgroup.procs": "", "cgroup.kill": "",
+			"cgroup.events": "populated 1\n"} {
+			if _, err := os.Stat(filepath.Join(dir, control)); errors.Is(err, os.ErrNotExist) {
+				if err := os.WriteFile(filepath.Join(dir, control), []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+}
+
 // process puts a process with the start given in a cgroup of the guest's.
 func (g *aGuest) process(t *testing.T, group string, pid int, start uint64) {
 	t.Helper()
 
 	dir := g.b.path(cgroupRoot + "/" + group)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	g.cgroup(t, group)
 
 	procs, err := os.ReadFile(filepath.Join(dir, "cgroup.procs"))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -89,9 +112,10 @@ const goldenMachineID = "c013a321eb004c4b8c75472e12f28d93"
 
 // goldenUnits is what the reference image runs at its hold, as the cgroup walk finds
 // it.
-var goldenUnits = []string{"billet-agent.service", "cron.service", "dbus.service", "init.scope",
-	"rsyslog.service", "snapd.service", "systemd-journald.service", "systemd-networkd.service",
-	"systemd-timesyncd.service"}
+var goldenUnits = []string{"init.scope", "system.slice/billet-agent.service", "system.slice/cron.service",
+	"system.slice/dbus.service", "system.slice/rsyslog.service", "system.slice/snapd.service",
+	"system.slice/systemd-journald.service", "system.slice/systemd-networkd.service",
+	"system.slice/systemd-timesyncd.service"}
 
 func newGuest(t *testing.T) *aGuest {
 	t.Helper()
@@ -122,13 +146,12 @@ func newGuest(t *testing.T) *aGuest {
 	// EVERY UNIT'S CGROUP, which the barrier kills by writing its cgroup.kill, and the
 	// root's, which holds a thread of the kernel's.
 	for _, unit := range goldenUnits {
-		if unit == systemdScope || unit == agentService {
-			continue
-		}
-
-		dir := filepath.Join(root, cgroupRoot, "system.slice", unit)
-		if err := errors.Join(os.MkdirAll(dir, 0o755), os.WriteFile(filepath.Join(dir, "cgroup.kill"), nil, 0o644)); err != nil {
-			t.Fatal(err)
+		for _, dir := range []string{filepath.Dir(filepath.Join(root, cgroupRoot, unit)), filepath.Join(root, cgroupRoot, unit)} {
+			if err := errors.Join(os.MkdirAll(dir, 0o755), os.WriteFile(filepath.Join(dir, "cgroup.kill"), nil, 0o644),
+				os.WriteFile(filepath.Join(dir, "cgroup.procs"), nil, 0o644),
+				os.WriteFile(filepath.Join(dir, "cgroup.events"), []byte("populated 1\n"), 0o644)); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 
@@ -211,7 +234,14 @@ func newGuest(t *testing.T) *aGuest {
 
 			return os.Remove(g.b.path("/proc/" + strconv.Itoa(pid) + "/stat"))
 		},
-		sleep:  func(d time.Duration) { g.slept += d },
+		// A SLEEP PASSES ON THE GUEST'S UPTIME, as it does in a guest.
+		sleep: func(d time.Duration) {
+			g.slept += d
+
+			if err := g.advance(d); err != nil {
+				t.Error(err)
+			}
+		},
 		logger: slog.New(slog.DiscardHandler),
 	}
 
@@ -257,8 +287,11 @@ func (g *aGuest) output(_ context.Context, bound time.Duration, name string, arg
 		return string(raw) + "\n", nil
 	case line == "systemctl is-system-running --wait":
 		return g.state, g.stateErr
-	case name == "systemctl" && args[0] == "show":
+	case name == "systemctl" && args[0] == "show" && args[1] == "--property=ControlGroup":
 		return "/system.slice/" + args[len(args)-1] + "\n", nil
+	case name == "systemctl" && args[0] == "show" && args[1] == "--property=ExecStart":
+		return "{ path=/usr/bin/dockerd ; argv[]=/usr/bin/dockerd -H fd:// " +
+			"--containerd=/run/containerd/containerd.sock ; ignore_errors=no }\n", nil
 	case name == "systemctl" && args[0] == "restart":
 		// A UNIT IS KILLED WHOLE BEFORE IT STARTS AGAIN.
 		killed, err := os.ReadFile(g.b.path(cgroupRoot + "/system.slice/" + args[1] + "/cgroup.kill"))
@@ -312,6 +345,29 @@ func (g *aGuest) remake(t *testing.T, keys map[string]string) {
 
 		return "", nil
 	}
+}
+
+// advance moves the guest's uptime on by d.
+func (g *aGuest) advance(d time.Duration) error {
+	raw, err := os.ReadFile(g.b.path("/proc/uptime"))
+	if err != nil {
+		return err
+	}
+
+	first, rest, _ := strings.Cut(strings.TrimSpace(string(raw)), " ")
+	whole, frac, _ := strings.Cut(first, ".")
+
+	seconds, serr := strconv.ParseUint(whole, 10, 64)
+	hundredths, herr := strconv.ParseUint(frac, 10, 64)
+
+	if err := errors.Join(serr, herr); err != nil {
+		return err
+	}
+
+	ticks := seconds*clockTicks + hundredths + uint64(d/tick)
+
+	return os.WriteFile(g.b.path("/proc/uptime"),
+		[]byte(fmt.Sprintf("%d.%02d %s\n", ticks/clockTicks, ticks%clockTicks, rest)), 0o644)
 }
 
 // prove runs the barrier against a node whose time is the guest's own.
@@ -396,31 +452,29 @@ func TestAForkThatPassesHoldsNothingOfItsGoldens(t *testing.T) {
 		}
 	}
 
-	wantRan := []string{
-		"ssh-keygen -y -f " + g.b.path("/etc/ssh/ssh_host_ecdsa_key"),
-		"ssh-keygen -y -f " + g.b.path("/etc/ssh/ssh_host_ed25519_key"),
-		"ssh-keygen -A",
-		"ssh-keygen -y -f " + g.b.path("/etc/ssh/ssh_host_ecdsa_key"),
-		"ssh-keygen -y -f " + g.b.path("/etc/ssh/ssh_host_ed25519_key"),
-		"set the clock",
-		"systemctl show --property=ControlGroup --value dbus.service",
-		"systemctl restart dbus.service", "systemctl is-active --quiet dbus.service",
-		"systemctl daemon-reexec",
-		"busctl call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.DBus.Peer GetMachineId",
-		"systemctl show --property=ControlGroup --value cron.service",
-		"systemctl restart cron.service", "systemctl is-active --quiet cron.service",
-		"systemctl show --property=ControlGroup --value rsyslog.service",
-		"systemctl restart rsyslog.service", "systemctl is-active --quiet rsyslog.service",
-		"systemctl stop --no-block snapd.service",
-		"systemctl show --property=ControlGroup --value snapd.service",
-		"systemctl stop snapd.service", "systemctl reset-failed snapd.service",
-		"systemctl show --property=ControlGroup --value systemd-journald.service",
-		"systemctl restart systemd-journald.service", "systemctl is-active --quiet systemd-journald.service",
-		"systemctl show --property=ControlGroup --value systemd-networkd.service",
-		"systemctl restart systemd-networkd.service", "systemctl is-active --quiet systemd-networkd.service",
-		"systemctl show --property=ControlGroup --value systemd-timesyncd.service",
-		"systemctl restart systemd-timesyncd.service", "systemctl is-active --quiet systemd-timesyncd.service",
+	keygen := func(short string) string { return "ssh-keygen -y -f " + g.b.path("/etc/ssh/ssh_host_"+short+"_key") }
+	show := func(unit string) string { return "systemctl show --property=ControlGroup --value " + unit }
+	again := func(unit string) []string {
+		return []string{show(unit), "systemctl restart " + unit, "systemctl is-active --quiet " + unit}
 	}
+
+	// IN THIS ORDER: the layouts judged, the golden's keys read, the new ones made and
+	// proved; the bus and systemd before the clock; the clock; the rest, each killed
+	// whole first and snapd ended; every one still running; the keys proved again.
+	wantRan := slices.Concat(
+		[]string{"systemctl show --property=ExecStart --value docker.service", keygen("ecdsa"), keygen("ed25519"),
+			"ssh-keygen -A", keygen("ecdsa"), keygen("ed25519")},
+		again("dbus.service"),
+		[]string{"systemctl daemon-reexec",
+			"busctl call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.DBus.Peer GetMachineId",
+			"set the clock"},
+		again("cron.service"), again("rsyslog.service"),
+		[]string{"systemctl stop --no-block snapd.service", show("snapd.service"), "systemctl stop snapd.service",
+			"systemctl reset-failed snapd.service"},
+		again("systemd-journald.service"), again("systemd-networkd.service"), again("systemd-timesyncd.service"),
+		[]string{"systemctl is-active --quiet cron.service dbus.service rsyslog.service systemd-journald.service " +
+			"systemd-networkd.service systemd-timesyncd.service", keygen("ecdsa"), keygen("ed25519")},
+	)
 	if !slices.Equal(g.ran, wantRan) {
 		t.Errorf("ran\n%s\nwant\n%s", strings.Join(g.ran, "\n"), strings.Join(wantRan, "\n"))
 	}
@@ -552,16 +606,221 @@ func TestTheBarrierSeesTheGuestOrRefuses(t *testing.T) {
 		t.Errorf("a hold that read no record: Unfit = %q, want %q", why, guesthold.RefusedReseed)
 	}
 
-	root := t.TempDir()
+	// A HIERARCHY THAT IS READ, then one cgroup in it that says neither 0 nor 1.
+	g = newGuest(t)
 
-	if err := errors.Join(os.MkdirAll(filepath.Join(root, "init.scope"), 0o755),
-		os.WriteFile(filepath.Join(root, "init.scope", "cgroup.events"), []byte("populated maybe\n"), 0o644),
-	); err != nil {
+	events := g.b.path(cgroupRoot + "/init.scope/cgroup.events")
+	if err := os.WriteFile(events, []byte("populated 1\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	if units, err := Units(root); err == nil {
+	if units, err := Units(g.b.root); err != nil || !slices.Contains(units, systemdScope) {
+		t.Fatalf("a hierarchy that says what it holds: Units = %v, %v", units, err)
+	}
+
+	if err := os.WriteFile(events, []byte("populated maybe\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if units, err := Units(g.b.root); err == nil {
 		t.Errorf("a cgroup that says neither 0 nor 1: Units = %v, want it refused", units)
+	}
+}
+
+// UPTIME IS COUNTED IN EXACT HUNDREDTHS, as the kernel writes it, never through a float
+// that puts 256.03 at 25602.
+func TestUptimeIsCountedInExactHundredths(t *testing.T) {
+	t.Parallel()
+
+	g := newGuest(t)
+
+	for raw, want := range map[string]uint64{"256.03 1.00\n": 25603, "1000.00 3900.00\n": 100000, "0.29 0.01\n": 29} {
+		if err := os.WriteFile(g.b.path("/proc/uptime"), []byte(raw), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		if got, err := g.b.uptimeTicks(); err != nil || got != want {
+			t.Errorf("uptime %q = %d, %v; want %d", raw, got, err, want)
+		}
+	}
+
+	for _, raw := range []string{"256.3 1.00\n", "256 1.00\n", "x.03 1\n"} {
+		if err := os.WriteFile(g.b.path("/proc/uptime"), []byte(raw), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		if got, err := g.b.uptimeTicks(); err == nil {
+			t.Errorf("uptime %q = %d, want it refused", raw, got)
+		}
+	}
+}
+
+// WHAT STARTED WHILE THE BUS AND SYSTEMD WERE STILL THE GOLDEN'S IS REFUSED: a unit a
+// timer started between the mark and the bus's and systemd's start, outside the units
+// started again, was told the golden's; one started after them is the fork's.
+func TestWhatStartedBeforeTheBusWasTheForksIsRefused(t *testing.T) {
+	t.Parallel()
+
+	for name, c := range map[string]struct {
+		start uint64
+		want  string
+	}{
+		"between the two marks": {100_001, guesthold.RefusedServices},
+		"after the second":      {100_900, ""},
+	} {
+		g := newGuest(t)
+
+		// THE MARK IS 100000; THE BUS AND SYSTEMD START, AND THE SECOND MARK IS TAKEN, AFTER.
+		output := g.b.output
+		g.b.output = func(ctx context.Context, bound time.Duration, cmd string, args ...string) (string, error) {
+			if strings.Join(append([]string{cmd}, args...), " ") == "systemctl daemon-reexec" {
+				g.process(t, "system.slice/apt-daily.service", 980, c.start)
+			}
+
+			return output(ctx, bound, cmd, args...)
+		}
+
+		if _, refusal := g.b.Prove(t.Context(), g.clock, time.Now()); refusal != c.want {
+			t.Errorf("a unit a timer started %s: Prove = %q, want %q", name, refusal, c.want)
+		}
+	}
+}
+
+// WHAT REGENERATE MADE IS PROVED AGAIN LAST, where each part is kept: a service started
+// again that put back the golden's private key behind the fork's public half, the
+// golden's id in D-Bus's own copy, or the golden's name in /etc/hostname, is caught.
+func TestWhatRegenerateMadeIsProvedAgainLast(t *testing.T) {
+	t.Parallel()
+
+	for name, put := range map[string]func(g *aGuest) error{
+		"the golden's private key": func(g *aGuest) error {
+			return os.WriteFile(g.b.path("/etc/ssh/ssh_host_ed25519_key"), []byte("ssh-ed25519 GOLDEN-ED"), 0o600)
+		},
+		"the golden's machine id in D-Bus's copy": func(g *aGuest) error {
+			return errors.Join(os.Remove(g.b.path(dbusMachineID)),
+				os.WriteFile(g.b.path(dbusMachineID), []byte(goldenMachineID+"\n"), 0o444))
+		},
+		"the golden's name in /etc/hostname": func(g *aGuest) error {
+			return os.WriteFile(g.b.path("/etc/hostname"), []byte("billet-guest\n"), 0o644)
+		},
+	} {
+		g := newGuest(t)
+
+		output := g.b.output
+		g.b.output = func(ctx context.Context, bound time.Duration, cmd string, args ...string) (string, error) {
+			if strings.Join(append([]string{cmd}, args...), " ") == "systemctl restart cron.service" {
+				if err := put(g); err != nil {
+					return "", err
+				}
+			}
+
+			return output(ctx, bound, cmd, args...)
+		}
+
+		if refusal := g.prove(t); refusal != guesthold.RefusedIdentity {
+			t.Errorf("%s put back while the services started: Prove = %q, want %q", name, refusal,
+				guesthold.RefusedIdentity)
+		}
+	}
+}
+
+// AN IDENTITY KEPT WHERE THE BARRIER DOES NOT MAKE IT NEW IS REFUSED: an SSH server
+// told of a host key elsewhere or reading a configuration the barrier does not, a
+// Docker engine whose unit names a root or configuration of its own, a unit whose
+// cgroup systemd places elsewhere, a cgroup there without its control files, a service
+// started again that is not running after the sweep, and a configuration too large to
+// be one.
+func TestAnIdentityKeptElsewhereIsRefused(t *testing.T) {
+	t.Parallel()
+
+	answer := func(g *aGuest, line, out string, err error) {
+		output := g.b.output
+		g.b.output = func(ctx context.Context, bound time.Duration, cmd string, args ...string) (string, error) {
+			if strings.Join(append([]string{cmd}, args...), " ") == line {
+				return out, err
+			}
+
+			return output(ctx, bound, cmd, args...)
+		}
+	}
+
+	must := func(err error) {
+		t.Helper()
+
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for name, change := range map[string]func(g *aGuest){
+		"a host key elsewhere": func(g *aGuest) {
+			must(os.WriteFile(g.b.path("/etc/ssh/sshd_config"), []byte("Port 22\nHostKey /srv/keys/host\n"), 0o644))
+		},
+		"a host key elsewhere, in an included file": func(g *aGuest) {
+			must(errors.Join(os.MkdirAll(g.b.path(sshdConfigDir), 0o755),
+				os.WriteFile(g.b.path(sshdConfigDir+"/50-keys.conf"), []byte("hostkey /etc/ssh/keys/one\n"), 0o644)))
+		},
+		"a configuration the barrier does not read": func(g *aGuest) {
+			must(os.WriteFile(g.b.path("/etc/ssh/sshd_config"), []byte("Include /srv/ssh/*.conf\n"), 0o644))
+		},
+		"a Docker root in its unit": func(g *aGuest) {
+			answer(g, "systemctl show --property=ExecStart --value docker.service",
+				"{ argv[]=/usr/bin/dockerd --data-root=/srv/docker ; }\n", nil)
+		},
+		"a Docker configuration in its unit": func(g *aGuest) {
+			answer(g, "systemctl show --property=ExecStart --value docker.service",
+				"{ argv[]=/usr/bin/dockerd --config-file /srv/daemon.json ; }\n", nil)
+		},
+		"a unit systemd places elsewhere": func(g *aGuest) {
+			answer(g, "systemctl show --property=ControlGroup --value cron.service", "/other.slice/cron.service\n", nil)
+		},
+		"a cgroup there without its kill": func(g *aGuest) {
+			must(os.Remove(g.b.path(cgroupRoot + "/system.slice/cron.service/cgroup.kill")))
+		},
+		"a cgroup there without its processes": func(g *aGuest) {
+			must(os.Remove(g.b.path(cgroupRoot + "/system.slice/rsyslog.service/cgroup.procs")))
+		},
+		"a service not running after the sweep": func(g *aGuest) {
+			answer(g, "systemctl is-active --quiet cron.service dbus.service rsyslog.service systemd-journald.service "+
+				"systemd-networkd.service systemd-timesyncd.service", "", errors.New("exit status 3"))
+		},
+		// VALID AS FAR AS IT IS READ, so only its size refuses it.
+		"a configuration too large to be one": func(g *aGuest) {
+			must(os.WriteFile(g.b.path(dockerConfig),
+				append([]byte(`{"data-root": "/var/lib/docker"}`), bytes.Repeat([]byte(" "), maxFile)...), 0o644))
+		},
+	} {
+		g := newGuest(t)
+
+		change(g)
+
+		if refusal := g.prove(t); refusal == "" {
+			t.Errorf("%s: Prove passed", name)
+		}
+
+		if _, err := os.Stat(g.b.path(MarkerPath)); err == nil {
+			t.Errorf("%s: the fork was marked unique", name)
+		}
+
+		// A UNIT SYSTEMD PLACES ELSEWHERE IS NEVER STARTED AGAIN: the barrier would kill
+		// one cgroup and start another.
+		if name == "a unit systemd places elsewhere" && slices.Contains(g.ran, "systemctl restart cron.service") {
+			t.Errorf("%s: cron was started again", name)
+		}
+	}
+
+	// THE DEFAULTS PASS: the keys `ssh-keygen -A` makes, and the configuration
+	// directory Ubuntu includes.
+	g := newGuest(t)
+
+	if err := errors.Join(os.MkdirAll(g.b.path(sshdConfigDir), 0o755),
+		os.WriteFile(g.b.path("/etc/ssh/sshd_config"), []byte("Include /etc/ssh/sshd_config.d/*.conf\n"+
+			"#HostKey /srv/not-read\nHostKey /etc/ssh/ssh_host_ed25519_key\n"), 0o644)); err != nil {
+		t.Fatal(err)
+	}
+
+	if refusal := g.prove(t); refusal != "" {
+		t.Errorf("an SSH server told of the default keys: Prove refused %q", refusal)
 	}
 }
 
@@ -849,7 +1108,8 @@ func TestAUnitTheBarrierDoesNotKnowRefuses(t *testing.T) {
 		t.Errorf("the reference image's units are unfit: %q", why)
 	}
 
-	for _, unknown := range []string{"docker.service", "session-1.scope", "user@1000.service"} {
+	for _, unknown := range []string{"system.slice/docker.service", "user.slice/user-1000.slice/session-1.scope",
+		"user.slice/user-1000.slice/user@1000.service", "user.slice/cron.service", "cron.service"} {
 		g.b.running = func(context.Context) ([]string, error) {
 			return append(slices.Clone(goldenUnits), unknown), nil
 		}
@@ -1220,8 +1480,9 @@ func TestWhatRunsIsEveryUnitWithAProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	want := []string{"a-container", "containerd.service", "dbus.service", "getty@tty1.service", "init.scope",
-		"oneshot-left-a-daemon.service", "session-3.scope"}
+	want := []string{"a-container", "init.scope", "system.slice/containerd.service", "system.slice/dbus.service",
+		"system.slice/oneshot-left-a-daemon.service", "system.slice/system-getty.slice/getty@tty1.service",
+		"user.slice/user-1000.slice/session-3.scope"}
 	if !slices.Equal(got, want) {
 		t.Errorf("Units = %v, want %v", got, want)
 	}
@@ -1311,12 +1572,13 @@ func TestWhatTheGoldenStartedDoesNotRunInAFork(t *testing.T) {
 			t.Errorf("%s: the fork was marked unique", name)
 		}
 
-		if g.slept > sweepWait+sweepPoll {
+		// THE TWO MARKS' TICKS are waited out whatever the sweep does.
+		if g.slept > 2*tick+sweepWait+sweepPoll {
 			t.Errorf("%s: waited %s for what was killed to be gone, want at most %s", name, g.slept, sweepWait)
 		}
 
-		if name == "a kill that fails" && g.slept != 0 {
-			t.Errorf("a kill that fails: waited %s before refusing, want it refused at once", g.slept)
+		if name == "a kill that fails" && g.slept > 2*tick {
+			t.Errorf("a kill that fails: waited %s before refusing, want it refused at once", g.slept-2*tick)
 		}
 	}
 }

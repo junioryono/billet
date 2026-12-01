@@ -101,6 +101,10 @@ const BarrierRevision = 1
 // refused for good (RefusedUnsupported), and its golden must be captured again.
 const MinBarrierRevision = 1
 
+// clockStep is how far this node's wall clock may move apart from the time that passed
+// during a clock exchange before the exchange is taken to bracket nothing.
+const clockStep = 100 * time.Millisecond
+
 // ProveBound is the most a fork's barrier may take: the guest gives a connection that
 // asked for a proof this long to answer it, rather than a line's bound, and a node
 // waits a little longer for it. Measured on ubuntu-01, the reference image's barrier
@@ -333,6 +337,13 @@ func ProveUnique(stream io.ReadWriter, now func() time.Time) (Identity, error) {
 // "released" at once; one still held answers "held", is written "release" and answers
 // "released". Anything else is not a fork at its hold.
 func ReleaseHeld(stream io.ReadWriter) error {
+	return ReleaseHeldIf(stream, nil)
+}
+
+// ReleaseHeldIf is ReleaseHeld that asks proceed, once the fork has said it is held and
+// before "release" is written, whether to write it: an error from proceed is answered,
+// and nothing is written. Nil proceeds.
+func ReleaseHeldIf(stream io.ReadWriter, proceed func() error) error {
 	r := bufio.NewReader(stream)
 
 	first, err := ReadLine(r)
@@ -351,6 +362,12 @@ func ReleaseHeld(stream io.ReadWriter) error {
 	if first != Held {
 		// NEVER QUOTED: the line is the guest's.
 		return fmt.Errorf("%w: expected %q or %q", ErrNotHeld, Held, Released)
+	}
+
+	if proceed != nil {
+		if err := proceed(); err != nil {
+			return err
+		}
 	}
 
 	if _, err := io.WriteString(stream, Release+"\n"); err != nil {
@@ -405,6 +422,14 @@ func judgeClock(r *bufio.Reader, stream io.Writer, now func() time.Time) error {
 
 	answered := now()
 
+	if err := refusalIn(answer); err != nil {
+		return err
+	}
+
+	if answer == Released {
+		return ErrReleasedUnproved
+	}
+
 	word, rest, _ := strings.Cut(answer, " ")
 	if word != Clock {
 		// NEVER QUOTED: the line is the guest's.
@@ -418,6 +443,12 @@ func judgeClock(r *bufio.Reader, stream io.Writer, now func() time.Time) error {
 
 	if answered.Sub(asked) > ClockTolerance {
 		return fmt.Errorf("%w: the fork took %s to say its clock", ErrNotHeld, answered.Sub(asked))
+	}
+
+	// A NODE CLOCK THAT STEPPED while it was asked brackets nothing: its wall clock moved
+	// apart from the time that passed, and the bracket is of wall times.
+	if drift := answered.Round(0).Sub(asked.Round(0)) - answered.Sub(asked); drift > clockStep || drift < -clockStep {
+		return fmt.Errorf("%w: this node's clock stepped while the fork said its own", ErrNotHeld)
 	}
 
 	if guest.Before(asked.Add(-ClockTolerance)) || guest.After(answered.Add(ClockTolerance)) {

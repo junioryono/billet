@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync/atomic"
 	"time"
 
 	"github.com/junioryono/billet/internal/guesthold"
@@ -104,17 +105,34 @@ func (p *Provider) proveUnique(ctx context.Context, instance string) (guesthold.
 // is always heard; a guest with nothing listening proves nothing and is asked again
 // until the bound, then unwound, since a fork never released runs nothing.
 //
-// ON A CONTEXT OF ITS OWN, bounded by releaseBound: once "release" may have been
-// written, the caller's ending says nothing about whether the fork was released, and
-// unwinding a released fork would destroy a runner that may have registered.
+// ON A CONTEXT OF ITS OWN, bounded by releaseBound, once "release" may have been
+// written: the caller's ending then says nothing about whether the fork was released,
+// and unwinding a released fork would destroy a runner that may have registered. Until
+// then, a caller that gave up is a fork never released (errAbandoned).
 func (p *Provider) releaseHold(ctx context.Context, instance string) error {
+	// WRITTEN ONCE, the release's delivery is unknown and the caller's ending decides
+	// nothing more; before that, a caller that gave up is a fork never released.
+	var written atomic.Bool
+
+	proceed := func() error {
+		if !written.Load() {
+			if err := ctx.Err(); err != nil {
+				return fmt.Errorf("%w: %w", errAbandoned, err)
+			}
+		}
+
+		written.Store(true)
+
+		return nil
+	}
+
 	if err := p.askHold(context.WithoutCancel(ctx), instance, p.releaseBound, holdExchange, func(stream io.Reader) error {
 		rw, ok := stream.(io.ReadWriter)
 		if !ok {
 			return errors.New("the guest's stream cannot be written")
 		}
 
-		return guesthold.ReleaseHeld(rw)
+		return guesthold.ReleaseHeldIf(rw, proceed)
 	}); err != nil {
 		return fmt.Errorf("firecracker: %s was restored and its agent was not released from its hold: %w",
 			instance, err)
@@ -122,6 +140,10 @@ func (p *Provider) releaseHold(ctx context.Context, instance string) error {
 
 	return nil
 }
+
+// errAbandoned is a release whose caller gave up before its "release" was written: the
+// fork was never released, and asking again would only release what was abandoned.
+var errAbandoned = errors.New("the restore was abandoned before its fork was released")
 
 // deadliner is a stream whose exchanges can be bounded.
 type deadliner interface {
@@ -143,7 +165,7 @@ func (p *Provider) askHold(
 
 	for {
 		last = p.askOnce(ctx, instance, per, exchange)
-		if last == nil || guesthold.Final(last) {
+		if last == nil || guesthold.Final(last) || errors.Is(last, errAbandoned) {
 			return last
 		}
 
