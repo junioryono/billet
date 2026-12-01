@@ -68,18 +68,19 @@ if ! base=$(git merge-base "$base_ref" HEAD 2>/dev/null); then
 	cannot_tell "no merge base between $base_ref and HEAD; run \`git fetch origin main\`, or name the base in VERIFY_BASE"
 fi
 
-if ! list=$(mktemp "${TMPDIR:-/tmp}/verify-changed.XXXXXX"); then
-	cannot_tell "could not make a temporary file"
-fi
-sorted=$list.sorted
-# ABSOLUTE, because billetlint is built from inside tools/lint: a relative TMPDIR
-# would put the binary in the checkout, where the trap below never looks.
-if ! work=$(mktemp -d "${TMPDIR:-/tmp}/verify-changed.XXXXXX") ||
-	! work=$(CDPATH='' cd -- "$work" && pwd -P); then
-	rm -f "$list"
+# ONE PRIVATE DIRECTORY for the run's files, so no name in it is one another
+# process could claim first. ABSOLUTE, because billetlint is built from inside
+# tools/lint: a relative TMPDIR would put the binary in the checkout, where the
+# trap below never looks.
+if ! work=$(mktemp -d "${TMPDIR:-/tmp}/verify-changed.XXXXXX"); then
 	cannot_tell "could not make a temporary directory"
 fi
-trap 'rm -f "$list" "$sorted"; rm -rf "$work"' EXIT
+trap 'rm -rf "$work"' EXIT
+if ! work=$(CDPATH='' cd -- "$work" && pwd -P); then
+	cannot_tell "could not resolve the temporary directory"
+fi
+list=$work/changed
+sorted=$work/changed.sorted
 
 # --no-renames lists both sides of a rename, so a file moved out of a package
 # still selects the package it left.
@@ -178,9 +179,19 @@ billetlint_binary() {
 		return 1
 	fi
 
+	# FOR THIS HOST BY NAME: unsetting GOOS would still leave one `go env -w`
+	# saved. TMPDIR is the run's own, absolute, since a relative one breaks once
+	# the build is inside tools/lint.
+	local host
+	if ! host=$(go env GOHOSTOS GOHOSTARCH) || [ -z "$host" ]; then
+		say "could not read this host's GOOS and GOARCH from go env" >&2
+		return 1
+	fi
+
 	say "building billetlint from tools/lint" >&2
 	if ! (CDPATH='' cd -- "$root/tools/lint" &&
-		env -u GOOS -u GOARCH go build -o "$work/billetlint" ./cmd/billetlint) >&2; then
+		GOOS=${host%%$'\n'*} GOARCH=${host#*$'\n'} TMPDIR=$work \
+			go build -o "$work/billetlint" ./cmd/billetlint) >&2; then
 		return 1
 	fi
 
