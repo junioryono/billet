@@ -85,6 +85,8 @@ func TestAnAdminAnswerThatContradictsItselfIsUndecided(t *testing.T) {
 			"permissions": map[string]any{"maintain": false, "admin": true}}},
 		"no role that triages": {"permission": "none", "user": map[string]any{"id": fakeUserID,
 			"permissions": map[string]any{"triage": true}}},
+		"a writer who does not triage": {"permission": "write", "user": map[string]any{"id": fakeUserID,
+			"permissions": map[string]any{"triage": false}}},
 		"an admin who does not triage": {"permission": "admin", "user": map[string]any{"id": fakeUserID,
 			"permissions": map[string]any{"triage": false, "admin": true}}},
 		"a maintain flag that is no boolean": {"permission": "write", "user": map[string]any{"id": fakeUserID,
@@ -152,5 +154,39 @@ func TestAMalformedAdminFlagChangesNoWriteProof(t *testing.T) {
 
 	if _, err := f.tokens(t, OrganizationTarget("acme")).ProveWriteAccess(t.Context(), adaOnWidgets); err != nil {
 		t.Errorf("a writer whose admin flag is malformed: %v", err)
+	}
+}
+
+// AN ANSWER WHOSE MAINTAIN AND TRIAGE FLAGS AGREE WITH ITS ROLE is judged by its role:
+// an admin holding every flag is proved, and a writer or a maintainer (answered as
+// write) or a reader, each with what its role holds, is refused, never could-not-tell.
+func TestFlagsThatAgreeWithTheRoleAreJudgedByIt(t *testing.T) {
+	t.Parallel()
+
+	f := newWorkspacesFake(t)
+	f.perm = map[string]any{"permission": "admin", "user": map[string]any{"id": fakeUserID,
+		"permissions": map[string]any{"admin": true, "maintain": true, "push": true, "triage": true, "pull": true}}}
+
+	if _, err := f.tokens(t, OrganizationTarget("acme")).ProveRepositoryAdmin(t.Context(), adaOnWidgets); err != nil {
+		t.Errorf("an admin holding every flag: %v", err)
+	}
+
+	for name, perms := range map[string]map[string]any{
+		"a writer": {"permission": "write", "user": map[string]any{"id": fakeUserID, "permissions": map[string]any{
+			"admin": false, "maintain": false, "push": true, "triage": true, "pull": true}}},
+		"a maintainer": {"permission": "write", "user": map[string]any{"id": fakeUserID, "permissions": map[string]any{
+			"admin": false, "maintain": true, "push": true, "triage": true, "pull": true}}},
+		"a reader": {"permission": "read", "user": map[string]any{"id": fakeUserID, "permissions": map[string]any{
+			"admin": false, "maintain": false, "push": false, "triage": false, "pull": true}}},
+		"a triager": {"permission": "read", "user": map[string]any{"id": fakeUserID, "permissions": map[string]any{
+			"admin": false, "maintain": false, "push": false, "triage": true, "pull": true}}},
+	} {
+		f := newWorkspacesFake(t)
+		f.perm = perms
+
+		_, err := f.tokens(t, OrganizationTarget("acme")).ProveRepositoryAdmin(t.Context(), adaOnWidgets)
+		if !errors.Is(err, ErrNotAdmin) || Undecided(err) {
+			t.Errorf("%s: %v, want ErrNotAdmin", name, err)
+		}
 	}
 }

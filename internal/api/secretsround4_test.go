@@ -148,6 +148,18 @@ func TestAnOwnersDeclarationGivesBackWhatItDidNotAsk(t *testing.T) {
 		`{"scope":"owner","repositories":["acme/r9"],"env":"PAST"}`); code != http.StatusTooManyRequests {
 		t.Errorf("a fourth question: %d, want 429", code)
 	}
+
+	// WITH THE HOUR SPENT, AN UNSEEN REPOSITORY IS STILL NONE: the grant is asked first.
+	asked = len(f.saw("resolve")) + len(f.saw("writer"))
+
+	if code, _ := send(t, a, g, http.MethodPost, "/api/v1/secrets", "/api/v1/secrets",
+		`{"scope":"owner","repositories":["globex/hidden"],"env":"SPENT"}`); code != http.StatusNotFound {
+		t.Errorf("an unseen repository once the hour is spent: %d, want 404", code)
+	}
+
+	if after := len(f.saw("resolve")) + len(f.saw("writer")); after != asked {
+		t.Errorf("an unseen repository asked GitHub %d times", after-asked)
+	}
 }
 
 // A REPOSITORY KEPT AND ADDED IS ANSWERED, AND STORED, UNDER THE NAME THIS REQUEST

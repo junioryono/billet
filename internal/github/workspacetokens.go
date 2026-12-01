@@ -378,10 +378,11 @@ func (w WorkspaceTokens) ProveRepositoryAdmin(ctx context.Context, req Workspace
 		return AdminProof{}, fmt.Errorf("%w: user %d's role reads nothing", errNoAnswer, req.UserID)
 	case pushFlag != nil && *pushFlag != writes:
 		return AdminProof{}, fmt.Errorf("%w: user %d's role and its push flag disagree", errNoAnswer, req.UserID)
-	// MAINTAIN IS ANSWERED AS WRITE, TRIAGE AS READ, and an admin holds both: a flag
-	// the role cannot have, or an admin without either, says nothing.
+	// MAINTAIN IS ANSWERED AS WRITE, TRIAGE AS READ: an admin holds both and a writer
+	// triage, so a flag the role cannot have, or a role without one it has, says
+	// nothing.
 	case maintainFlag != nil && (*maintainFlag && !writes || !*maintainFlag && admin),
-		triageFlag != nil && (*triageFlag && role.permission == "none" || !*triageFlag && admin):
+		triageFlag != nil && (*triageFlag && role.permission == "none" || !*triageFlag && writes):
 		return AdminProof{}, fmt.Errorf("%w: user %d's role and its maintain or triage flag disagree", errNoAnswer,
 			req.UserID)
 	case !admin:

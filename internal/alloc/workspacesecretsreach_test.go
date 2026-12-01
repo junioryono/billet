@@ -67,6 +67,31 @@ func TestAReachIsReplacedOnlyFromWhatItWasProvedAgainst(t *testing.T) {
 	if got := reachOf(t, a, s.ID); len(got) != 0 {
 		t.Errorf("the reach is %v, want none", got)
 	}
+
+	// A NAME PROVED SINCE IS A REACH THAT MOVED: a change proved against the old name
+	// would write it back over the new.
+	old := SecretRepository{ID: 9000, Name: "acme/old-name"}
+	renamed := SecretRepository{ID: 9000, Name: "acme/new-name"}
+
+	if _, _, err := a.ReplaceSecretRepositories(t.Context(), s.ID, nil, []SecretRepository{old},
+		"test"); err != nil {
+		t.Fatalf("reach the old name: %v", err)
+	}
+
+	if _, _, err := a.ReplaceSecretRepositories(t.Context(), s.ID, []SecretRepository{old},
+		[]SecretRepository{renamed}, "test"); err != nil {
+		t.Fatalf("prove the new name: %v", err)
+	}
+
+	if _, _, err := a.ReplaceSecretRepositories(t.Context(), s.ID, []SecretRepository{old},
+		[]SecretRepository{old}, "test"); !errors.Is(err, ErrSecretReachMoved) {
+		t.Errorf("a change proved against the old name: %v, want ErrSecretReachMoved", err)
+	}
+
+	if repos, err := a.SecretRepositories(t.Context(), s.ID); err != nil || len(repos) != 1 ||
+		repos[0] != renamed {
+		t.Errorf("the reach is %+v, %v; want the new name kept", repos, err)
+	}
 }
 
 // A REPOSITORY'S SECRET HAS NO REACH TO CHANGE, and a removed one none at all: each

@@ -148,6 +148,17 @@ func TestAValueSetThroughTheEdgeIsSealedAndRefusalsAreBilletsWords(t *testing.T)
 		t.Errorf("the value opened to %q", got)
 	}
 
+	// A SEALED DECLARATION IS READ WHOLE through the one-statement read: its version,
+	// its data key and when its value was written, as the ledger's own read has them.
+	row, err := a.WorkspaceSecret(t.Context(), s.ID)
+	if err != nil || row.Version != 1 || row.ValueState != alloc.SecretCurrent || row.ValueAt == "" {
+		t.Fatalf("the sealed declaration is %+v, %v; want version 1, current, with its time", row, err)
+	}
+
+	if read, _, err := e.Get(t.Context(), s.ID); err != nil || read != row {
+		t.Errorf("the edge read %+v, %v; want %+v", read, err, row)
+	}
+
 	_, err = e.Declare(t.Context(), alloc.DeclareSecretRequest{Scope: secretScope, ScopeName: "Acme/API",
 		Target: workspacesecret.TargetEnv, Name: "API_KEY", Policy: alloc.PolicySelected, By: "github octocat (1001)"})
 	if r, ok := errors.AsType[*api.Refusal](err); !ok || r.Status != http.StatusConflict ||

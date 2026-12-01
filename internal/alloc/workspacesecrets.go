@@ -1,6 +1,7 @@
 package alloc
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -551,18 +552,14 @@ func (a *Allocator) SetSecretRepositories(ctx context.Context, id string, policy
 func (a *Allocator) ReplaceSecretRepositories(ctx context.Context, id string, prior, repos []SecretRepository,
 	by string,
 ) (WorkspaceSecret, []SecretRepository, error) {
-	ids := make([]int64, 0, len(prior))
-	for _, r := range prior {
-		ids = append(ids, r.ID)
-	}
-
-	return a.setSecretRepositories(ctx, id, PolicySelected, repos, &ids, by)
+	return a.setSecretRepositories(ctx, id, PolicySelected, repos, &prior, by)
 }
 
-// setSecretRepositories is a reach's replacement, checked against prior's ids when
-// prior is given, answering the declaration and its reach as it left them.
+// setSecretRepositories is a reach's replacement, checked against prior, each
+// repository by its id and the name it was proved under, when prior is given,
+// answering the declaration and its reach as it left them.
 func (a *Allocator) setSecretRepositories(ctx context.Context, id string, policy RepositoryPolicy,
-	repos []SecretRepository, prior *[]int64, by string,
+	repos []SecretRepository, prior *[]SecretRepository, by string,
 ) (WorkspaceSecret, []SecretRepository, error) {
 	if strings.TrimSpace(by) == "" {
 		return WorkspaceSecret{}, nil, fmt.Errorf("%w: an access change names who made it", ErrSecretRefused)
@@ -794,21 +791,31 @@ func secretRepositoriesTx(ctx context.Context, q state.ReadOps, id string) ([]Se
 	return out, nil
 }
 
-// reachIs refuses a reach that is not prior's repositories, as a set.
-func reachIs(ctx context.Context, q state.ReadOps, id string, prior []int64) error {
+// reachIs refuses a reach that is not prior's repositories, as a set of ids and the
+// names they were proved under: a name another change proved since is a reach that
+// moved, never one to write back.
+func reachIs(ctx context.Context, q state.ReadOps, id string, prior []SecretRepository) error {
 	rows, err := q.ListWorkspaceSecretRepositories(ctx, id)
 	if err != nil {
 		return fmt.Errorf("alloc: list %s's repositories: %w", id, err)
 	}
 
-	have := make([]int64, 0, len(rows))
+	have := make([]SecretRepository, 0, len(rows))
 	for i := range rows {
-		have = append(have, rows[i].RepositoryID)
+		have = append(have, SecretRepository{ID: rows[i].RepositoryID, Name: rows[i].Repository})
 	}
 
 	want := slices.Clone(prior)
-	slices.Sort(have)
-	slices.Sort(want)
+	byID := func(a, b SecretRepository) int {
+		if c := cmp.Compare(a.ID, b.ID); c != 0 {
+			return c
+		}
+
+		return strings.Compare(a.Name, b.Name)
+	}
+
+	slices.SortFunc(have, byID)
+	slices.SortFunc(want, byID)
 
 	if !slices.Equal(slices.Compact(have), slices.Compact(want)) {
 		return fmt.Errorf("%w: %s", ErrSecretReachMoved, id)
