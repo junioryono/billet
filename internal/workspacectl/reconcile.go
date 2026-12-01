@@ -625,7 +625,7 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 	body := nodeapi.WorkspaceCommand{
 		Workspace: ws.ID, Volume: ws.Volume, Owner: ws.Owner, Organisation: ws.Organisation,
 		Repository: ws.Repository, Store: cmp.StoreID,
-		Network:    &nodeapi.WorkspaceNetwork{Allow: network.Allow, PreviewPorts: network.PreviewPorts},
+		Network: &nodeapi.WorkspaceNetwork{Allow: network.Allow, PreviewPorts: network.PreviewPorts},
 	}
 
 	var kind nodeapi.CommandKind
