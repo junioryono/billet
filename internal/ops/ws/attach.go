@@ -88,7 +88,9 @@ func attach(ctx context.Context, env cli.Env, args []string) error {
 			return nil
 		}
 
-		switch websocket.CloseCode(err) {
+		ended := endedBy(err)
+
+		switch ended {
 		case websocket.CloseRelayLost, websocket.CloseMoved, websocket.CloseAuthorisationEnded:
 			// EVERY RECONNECT IS A BOUNDARY: what was typed before it, whether or not
 			// it reached the guest, is never sent on to the next session as though
@@ -99,7 +101,7 @@ func attach(ctx context.Context, env cli.Env, args []string) error {
 				"workspace, and nothing waiting is sent on\r\n")
 		}
 
-		switch websocket.CloseCode(err) {
+		switch ended {
 		case websocket.CloseRelayLost:
 			lost++
 			if lost > relayRetries {
@@ -222,6 +224,17 @@ func (c *client) refusedUpgrade(resp *http.Response, err error, sent http.Header
 	}
 
 	return refused
+}
+
+// endedBy is the close code that ended an attach, and a move for a refusal that says
+// the workspace stopped running between its read and the attach: the same news, told
+// before the upgrade rather than after it.
+func endedBy(err error) int {
+	if e, ok := errors.AsType[*apiError](err); ok && e.status == http.StatusConflict {
+		return websocket.CloseMoved
+	}
+
+	return websocket.CloseCode(err)
 }
 
 func sleep(ctx context.Context, d time.Duration) bool {
