@@ -49,6 +49,25 @@ func (r *rig) linkForm(b signedIn) string {
 	return m[1]
 }
 
+// removeFormIn is the link page's removal form: its token and the account it
+// shows linked.
+var removeFormIn = regexp.MustCompile(`action="/auth/link/github/remove">\s*<input type="hidden" ` +
+	`name="form_token" value="([^"]+)">\s*<input type="hidden" name="account" value="([^"]+)">`)
+
+// removeForm is what b's link page's removal form posts, as Ursula through the
+// proxy: its token and the account the page shows.
+func (r *rig) removeForm(b signedIn) url.Values {
+	r.t.Helper()
+
+	page := r.do(http.MethodGet, "/auth/link/github", both(b, "tok-ursula"))
+	m := removeFormIn.FindStringSubmatch(page.Body.String())
+	if page.Code != http.StatusOK || m == nil {
+		r.t.Fatalf("the link page's removal form: %d %s", page.Code, page.Body)
+	}
+
+	return url.Values{"form_token": {m[1]}, "account": {m[2]}}
+}
+
 // beginLink posts the link page's form from b, coming through the proxy as
 // Ursula, and answers the sealed sign-in cookie and the state GitHub is sent
 // with.
@@ -436,8 +455,7 @@ func TestUnlinkingEndsEverySessionOfThePerson(t *testing.T) {
 		t.Fatalf("the person's third session before the unlink: %d %s", rec.Code, rec.Body)
 	}
 
-	rec := r.doForm("/auth/link/github/remove", url.Values{"form_token": {r.linkForm(b)}},
-		originOf(b, origin))
+	rec := r.doForm("/auth/link/github/remove", r.removeForm(b), originOf(b, origin))
 	if rec.Code != http.StatusNoContent || !cleared(rec) {
 		t.Fatalf("unlinking: %d %s; want 204 and both cookies cleared", rec.Code, rec.Body)
 	}

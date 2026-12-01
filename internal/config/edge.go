@@ -541,7 +541,10 @@ var httpToken = regexp.MustCompile("^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
 // header cannot be two things, and a form a person posts needs its Content-Type.
 var headersBilletReads = []string{"Authorization", "Connection", "Content-Length", "Content-Type", "Cookie",
 	"Expect", "Host", "Keep-Alive", "Origin", "Proxy-Authenticate", "Proxy-Authorization", "Proxy-Connection", "TE",
-	"Trailer", "Transfer-Encoding", "Upgrade", "X-Billet-CSRF"}
+	"Trailer", "Transfer-Encoding", "Upgrade", "X-Billet-CSRF",
+	// WHAT THE MCP ENDPOINT READS, which would otherwise be handed the token, and
+	// quote it in a refusal, or be refused for want of the media types it needs.
+	"Accept", "Last-Event-ID", "Mcp-Protocol-Version", "Mcp-Session-Id"}
 
 // assertionErrors checks where a proxy's assertion is read from: a header that
 // is a token and none the edge reads for itself, and a cookie, if named, that is

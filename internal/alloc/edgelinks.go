@@ -242,7 +242,7 @@ func (a *Allocator) LinkGitHub(ctx context.Context, l NewGitHubLink) (int64, err
 // many sessions it ended. A subject with no link is left alone. It is the
 // operator's, and needs no session.
 func (a *Allocator) UnlinkGitHub(ctx context.Context, issuer, subject, by string) (bool, int64, error) {
-	return a.unlinkGitHub(ctx, issuer, subject, "", by, time.Time{})
+	return a.unlinkGitHub(ctx, issuer, subject, "", by, time.Time{}, 0)
 }
 
 // standingUntil is when session id expires, read in tx while it stands at at and
@@ -289,18 +289,29 @@ func stillVouched(last, notAfter, expires time.Time) error {
 //
 // notAfter, when set, is when the request stops being vouched for, judged as a
 // link's is: on entry and last, ErrLinkTooLate.
+//
+// expect is the GitHub id the person was shown linked: a link that has since
+// become another account's is refused, ErrGitHubLinkChanged, with nothing removed
+// and no session ended, so an old page never removes a newer link.
 func (a *Allocator) UnlinkGitHubFrom(ctx context.Context, issuer, subject, sessionID string,
-	notAfter time.Time,
+	notAfter time.Time, expect int64,
 ) (bool, int64, error) {
 	if !edgeSessionID.MatchString(sessionID) {
 		return false, 0, ErrEdgeSessionNotFound
 	}
+	if expect <= 0 {
+		return false, 0, errors.New("alloc: a person's unlink names the account they were shown linked")
+	}
 
-	return a.unlinkGitHub(ctx, issuer, subject, sessionID, subject, notAfter)
+	return a.unlinkGitHub(ctx, issuer, subject, sessionID, subject, notAfter, expect)
 }
 
+// ErrGitHubLinkChanged is a person's unlink of an account no longer the one
+// linked: the link was replaced since they were shown it.
+var ErrGitHubLinkChanged = errors.New("alloc: the linked GitHub account is not the one the request names")
+
 func (a *Allocator) unlinkGitHub(ctx context.Context, issuer, subject, sessionID, by string,
-	notAfter time.Time,
+	notAfter time.Time, expect int64,
 ) (bool, int64, error) {
 	if issuer == "" || subject == "" {
 		return false, 0, errors.New("alloc: unlinking names the issuer and the subject")
@@ -324,6 +335,18 @@ func (a *Allocator) unlinkGitHub(ctx context.Context, issuer, subject, sessionID
 			var err error
 			if expires, err = standingUntil(ctx, tx, sessionID, issuer, subject, at); err != nil {
 				return err
+			}
+		}
+
+		// THE ACCOUNT THE PERSON WAS SHOWN, read in the transaction that removes it.
+		if expect > 0 {
+			current, err := readGitHubLink(ctx, state.ReadQueries(tx), issuer, subject)
+			switch {
+			case errors.Is(err, ErrNoGitHubLink):
+			case err != nil:
+				return err
+			case current.GitHubID != expect:
+				return ErrGitHubLinkChanged
 			}
 		}
 

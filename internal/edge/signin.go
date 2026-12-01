@@ -113,6 +113,11 @@ func returnPath(v string) string {
 	return v
 }
 
+// maxSignInCookie bounds the sealed state a sign-in is kept in, where it comes
+// back to included: a browser keeps a cookie of about 4 KiB, its name and
+// attributes included.
+const maxSignInCookie = 3800
+
 // begin starts a sign-in, or a link from session: a fresh state, verifier and
 // nonce, sealed into the sign-in cookie. It answers them for the redirect.
 func (s *Server) begin(w http.ResponseWriter, r *http.Request, flow, session string) (signInState, bool) {
@@ -132,6 +137,14 @@ func (s *Server) begin(w http.ResponseWriter, r *http.Request, flow, session str
 	sealed, err := s.seal(st)
 	if err != nil {
 		api.WriteError(w, http.StatusInternalServerError, api.CodeUnavailable, "a sign-in could not be begun")
+
+		return signInState{}, false
+	}
+	// A COOKIE A BROWSER WOULD DROP is refused here, before anyone is sent to
+	// GitHub, rather than found missing at the callback.
+	if len(sealed) > maxSignInCookie {
+		api.WriteError(w, http.StatusBadRequest, api.CodeBadRequest,
+			"the page to come back to is too long to sign in from; begin from a shorter one")
 
 		return signInState{}, false
 	}
@@ -212,6 +225,9 @@ func headOnly(w http.ResponseWriter, r *http.Request) bool {
 
 // githubStart sends a browser to GitHub to sign in with the sign-in App.
 func (s *Server) githubStart(w http.ResponseWriter, r *http.Request) {
+	if headOnly(w, r) {
+		return
+	}
 	if s.opts.GitHub == nil {
 		api.WriteError(w, http.StatusNotFound, api.CodeNotFound, "GitHub sign-in is not configured here")
 
@@ -281,8 +297,7 @@ func (s *Server) githubCallback(w http.ResponseWriter, r *http.Request) {
 		// GITHUB REFUSING THE PERSON, once it has named them, is what a recheck ends
 		// their grants on; could-not-tell, or too many repositories, is not.
 		if errors.Is(err, github.ErrSignInAgain) {
-			id := strconv.FormatInt(user.ID, 10)
-			s.endTokensOf(ctx, id, s.fenceTokensOf(id), "github: the person's token was refused")
+			s.githubLost(ctx, user.ID, "github: the person's token was refused")
 		}
 		s.refuseSignIn(w, "what you may see could not be read from GitHub", err, github.ErrSignInAgain,
 			github.ErrTooManyRepositories)
@@ -294,8 +309,7 @@ func (s *Server) githubCallback(w http.ResponseWriter, r *http.Request) {
 	if scope.Empty() {
 		// WHAT A RECHECK WOULD HAVE FOUND, found at a sign-in: a person whose grants
 		// are all they hold has no session to be asked again.
-		id := strconv.FormatInt(user.ID, 10)
-		s.endTokensOf(ctx, id, s.fenceTokensOf(id), "github: the person sees no served repository")
+		s.githubLost(ctx, user.ID, "github: the person sees no served repository")
 		api.WriteError(w, http.StatusForbidden, api.CodeForbidden,
 			"GitHub says you can see none of the repositories this deployment serves")
 

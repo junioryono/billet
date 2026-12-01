@@ -193,7 +193,7 @@ func TestARowReadBeforeARevocationBuildsNothing(t *testing.T) {
 
 	for name, revoke := range map[string]func(r *rig, id string){
 		"an unlink": func(r *rig, id string) {
-			if _, _, err := r.store.Unlink(r.t.Context(), accessIssuer, "u-1", id, time.Time{}); err != nil {
+			if _, _, err := r.store.Unlink(r.t.Context(), accessIssuer, "u-1", id, time.Time{}, 1001); err != nil {
 				r.t.Errorf("Unlink: %v", err)
 			}
 			r.srv.unlinked(accessIssuer, "u-1")
@@ -963,7 +963,8 @@ func TestAnUnlinkPastItsProxyTokenRemovesNothing(t *testing.T) {
 			req.Header.Del(webauth.CSRFHeader)
 			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 			session := r.store.byHash[webauth.Secret(cookieValue(req, "__Host-billet-session")).Hash()].ID
-			req.Body = io.NopCloser(&slowBody{r: strings.NewReader("form_token=" + r.srv.linkFormToken(session)),
+			req.Body = io.NopCloser(&slowBody{r: strings.NewReader("form_token=" +
+				url.QueryEscape(r.srv.linkFormToken(removePurpose(session, "1001"))) + "&account=1001"),
 				before: func() { r.clock.advance(2 * time.Minute) }})
 		},
 		"while it waited for the writer": func(r *rig, _ *http.Request) {
@@ -1308,7 +1309,8 @@ func TestAnUnlinkIsNotAdmittedForAPersonUnsettled(t *testing.T) {
 		both(b, "tok-ursula")(req)
 		req.Header.Set("Origin", origin)
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		req.Body = io.NopCloser(&slowBody{r: strings.NewReader("form_token=" + r.srv.linkFormToken(r.sessionIDOf(b))),
+		req.Body = io.NopCloser(&slowBody{r: strings.NewReader("form_token=" +
+			url.QueryEscape(r.srv.linkFormToken(removePurpose(r.sessionIDOf(b), "1001"))) + "&account=1001"),
 			before: func() {
 				r.srv.mu.Lock()
 				r.srv.unsettled = map[string]map[string]bool{subjectKey(accessIssuer, "u-1"): {"another": true}}
@@ -1673,5 +1675,20 @@ func TestAHeadSignsNobodyIn(t *testing.T) {
 	}
 	if rec := r.finishLink(b, "tok-ursula", signin, state); rec.Code != http.StatusSeeOther {
 		t.Errorf("the callback after a HEAD of it: %d %s; want it to finish", rec.Code, rec.Body)
+	}
+}
+
+// A LINK'S PAGE SENDS ITS OWN ORIGIN, so its form can be posted, and keeps the
+// edge's opener policy, since nothing opens it in a popup to keep a handle on.
+func TestALinksPageKeepsTheEdgesOpenerPolicy(t *testing.T) {
+	t.Parallel()
+
+	r := newProxyRig(t)
+	b := r.proxySignIn("tok-ursula")
+	rec := r.do(http.MethodGet, "/auth/link/github", both(b, "tok-ursula"))
+	if rec.Code != http.StatusOK || rec.Header().Get("Referrer-Policy") != "same-origin" ||
+		rec.Header().Get("Cross-Origin-Opener-Policy") != "same-origin" {
+		t.Errorf("the link page: %d, Referrer-Policy %q, Cross-Origin-Opener-Policy %q; want same-origin for both",
+			rec.Code, rec.Header().Get("Referrer-Policy"), rec.Header().Get("Cross-Origin-Opener-Policy"))
 	}
 }

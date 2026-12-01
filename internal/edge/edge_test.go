@@ -173,6 +173,7 @@ func (m *memStore) Link(_ context.Context, l NewLink) (int64, error) {
 // Unlink answers as the ledger does: the link gone and every session of the
 // subject ended, or nothing done for a subject with none.
 func (m *memStore) Unlink(_ context.Context, issuer, subject, sessionID string, notAfter time.Time,
+	expect int64,
 ) (bool, int64, error) {
 	if m.beforeWrite != nil {
 		m.beforeWrite()
@@ -191,7 +192,17 @@ func (m *memStore) Unlink(_ context.Context, issuer, subject, sessionID string, 
 		!from.standsAt(m.now()) {
 		return false, 0, ErrNoSession
 	}
-	if _, ok := m.links[[2]string{issuer, subject}]; !ok {
+	current, ok := m.links[[2]string{issuer, subject}]
+	switch {
+	case ok && expect > 0 && current.ID != expect:
+		return false, 0, ErrLinkChanged
+	case !ok:
+		// NOTHING TO REMOVE is answered only to a request still vouched for, judged
+		// last as the ledger judges it.
+		if !notAfter.IsZero() && !m.now().Before(notAfter) {
+			return false, 0, ErrLinkTooLate
+		}
+
 		return false, 0, nil
 	}
 	delete(m.links, [2]string{issuer, subject})

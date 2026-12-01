@@ -79,6 +79,9 @@ type NewLink struct {
 	NotAfter time.Time
 }
 
+// ErrLinkChanged is an unlink of an account no longer the one linked.
+var ErrLinkChanged = errors.New("edge: the linked GitHub account is not the one the request names")
+
 // ErrLinkTooLate is a link the store would have written after its request
 // stopped being vouched for.
 var ErrLinkTooLate = errors.New("edge: the request asking for this link is no longer vouched for")
@@ -164,7 +167,8 @@ type SessionStore interface {
 	// session of theirs, answering whether there was one and how many sessions
 	// ended; ErrNoSession, with nothing removed, for a session that no longer
 	// stands when the store runs it.
-	Unlink(ctx context.Context, issuer, subject, sessionID string, notAfter time.Time) (bool, int64, error)
+	Unlink(ctx context.Context, issuer, subject, sessionID string, notAfter time.Time, expect int64,
+	) (bool, int64, error)
 }
 
 // GitHub is the sign-in App's user authorisation (*github.UserAuth).
@@ -343,9 +347,9 @@ func (s *Server) Handler() http.Handler {
 	// LINKING ONLY WHERE IT CAN HAPPEN: the sign-in App proves the account, and an
 	// issuer must allow it.
 	if s.linksOn() {
-		mux.Handle("GET /auth/link/github", approval(s.linkPage))
-		mux.Handle("POST /auth/link/github", approval(s.linkStart))
-		mux.Handle("POST /auth/link/github/remove", approval(s.unlink))
+		mux.Handle("GET /auth/link/github", postsItself(s.linkPage))
+		mux.Handle("POST /auth/link/github", postsItself(s.linkStart))
+		mux.Handle("POST /auth/link/github/remove", postsItself(s.unlink))
 	}
 
 	// THE AUTHORISATION SERVER AND MCP ONLY WHEN ASKED FOR (server.edge.tokens):
@@ -414,9 +418,19 @@ func (s *Server) guarded(next http.Handler) http.Handler {
 // keeps its handle on it.
 func approval(next http.HandlerFunc) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		h := w.Header()
-		h.Set("Referrer-Policy", "same-origin")
-		h.Set("Cross-Origin-Opener-Policy", "unsafe-none")
+		w.Header().Set("Cross-Origin-Opener-Policy", "unsafe-none")
+
+		postsItself(next).ServeHTTP(w, r)
+	})
+}
+
+// postsItself is a page whose own form posts back to the edge, and the post: it
+// sends its own origin, as approval does, but keeps the edge's opener policy,
+// since no client opens it in a popup to keep a handle on (a GitHub link's pages,
+// whose removal is person-wide).
+func postsItself(next http.HandlerFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Referrer-Policy", "same-origin")
 
 		next(w, r)
 	})

@@ -367,11 +367,8 @@ func (s *Server) sessionOnce(r *http.Request, token webauth.Secret,
 
 		return nil, "", time.Time{}, refuseNoSession, false
 	}
-	if s.isBarred(row.ID, now) {
-		return nil, "", time.Time{}, refuseSignInAgain, false
-	}
-	if row.Kind == webauth.KindOIDC && s.isUnsettled(row.Issuer, row.Subject) {
-		return nil, "", time.Time{}, refuseUnavailable, false
+	if refused := s.heldBack(&row); refused != nil {
+		return nil, "", time.Time{}, refused, false
 	}
 
 	l, ok, stale := s.liveFor(&row, gen)
@@ -415,6 +412,30 @@ func (s *Server) sessionOnce(r *http.Request, token webauth.Secret,
 	return l.grant, row.CSRFHash, until, nil, false
 }
 
+// heldBack is heldBackLocked under s.mu.
+func (s *Server) heldBack(row *Session) *refusal {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.heldBackLocked(row)
+}
+
+// heldBackLocked is the one decision both of a request's admissions make, read
+// under s.mu at once: THE BAR FIRST, so the session whose link's outcome is
+// unknown signs in again while its person's other sessions wait (503).
+func (s *Server) heldBackLocked(row *Session) *refusal {
+	if until, barred := s.barred[row.ID]; barred && until.After(s.opts.Now()) {
+		return refuseSignInAgain
+	}
+	if row.Kind == webauth.KindOIDC {
+		if _, unsettled := s.unsettled[subjectKey(row.Issuer, row.Subject)]; unsettled {
+			return refuseUnavailable
+		}
+	}
+
+	return nil
+}
+
 // admitted is a request's last admission for an issuer's session, under s.mu: a
 // refusal for a person unsettled or a session barred, and again for a grant no
 // longer the one held, which the request reads its row to rebuild.
@@ -426,13 +447,8 @@ func (s *Server) admitted(row *Session, l *live) (*refusal, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	// THE BAR FIRST, as the first check reads them: the session whose link's
-	// outcome is unknown signs in again, its person's other sessions wait.
-	if until, barred := s.barred[row.ID]; barred && until.After(s.opts.Now()) {
-		return refuseSignInAgain, false
-	}
-	if _, unsettled := s.unsettled[subjectKey(row.Issuer, row.Subject)]; unsettled {
-		return refuseUnavailable, false
+	if refused := s.heldBackLocked(row); refused != nil {
+		return refused, false
 	}
 
 	return nil, s.live[row.ID] != l

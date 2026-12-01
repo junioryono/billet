@@ -9,6 +9,7 @@ import (
 	"html/template"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -28,6 +29,17 @@ const flowLink = "link"
 
 // linkFormField is the field a link's or an unlink's form carries its token in.
 const linkFormField = "form_token"
+
+// linkAccountField is the removal form's field naming the GitHub id the page
+// showed linked, which the removal's form token is bound to and the ledger
+// compares with the link it removes.
+const linkAccountField = "account"
+
+// removePurpose is what a removal form's token is bound to: the session, and the
+// account the page showed it linked.
+func removePurpose(session, linkedID string) string {
+	return session + "\x00remove\x00" + linkedID
+}
 
 // linksOn says the edge can link anybody: GitHub sign-in is configured, which
 // proves the account, and some issuer allows it.
@@ -127,7 +139,8 @@ var linkPageHTML = template.Must(template.New("link").Parse(`<!doctype html>
 <button type="submit">Link a GitHub account</button>
 </form>
 {{if .Linked}}<form method="post" action="/auth/link/github/remove">
-<input type="hidden" name="` + linkFormField + `" value="{{.Token}}">
+<input type="hidden" name="` + linkFormField + `" value="{{.RemoveToken}}">
+<input type="hidden" name="` + linkAccountField + `" value="{{.LinkedID}}">
 <button type="submit">Remove the link and sign out</button>
 </form>{{end}}
 </body></html>
@@ -151,7 +164,9 @@ func (s *Server) linkPage(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if err := linkPageHTML.Execute(w, map[string]any{"Name": p.DisplayName, "Issuer": p.Issuer,
-		"Linked": p.LinkedLogin, "Token": s.linkFormToken(p.SessionID), "Return": template.URL(back)}); err != nil {
+		"Linked": p.LinkedLogin, "LinkedID": p.LinkedID, "Token": s.linkFormToken(p.SessionID),
+		"RemoveToken": s.linkFormToken(removePurpose(p.SessionID, p.LinkedID)),
+		"Return":      template.URL(back)}); err != nil {
 		s.opts.Log.Warn("the link page could not be written", "error", err)
 	}
 }
@@ -250,7 +265,10 @@ func (s *Server) linkCallback(w http.ResponseWriter, r *http.Request, st signInS
 		s.refuseSignIn(w, what, err, refused...)
 	}
 
-	token, err := gh.Exchange(ctx, code, s.opts.Origin+"/auth/github/callback", st.Verifier, s.opts.Now())
+	// PROVED AS OF BEFORE GITHUB WAS ASKED, as a sign-in is: a loss of the account's
+	// access another session learnt of meanwhile is not outrun by a later stamp.
+	proved := s.opts.Now()
+	token, err := gh.Exchange(ctx, code, s.opts.Origin+"/auth/github/callback", st.Verifier, proved)
 	if err != nil {
 		refuse("GitHub did not prove the account", err, github.ErrSignInRefused)
 
@@ -266,6 +284,11 @@ func (s *Server) linkCallback(w http.ResponseWriter, r *http.Request, st signInS
 
 	repos, err := gh.VisibleRepositories(ctx, token)
 	if err != nil {
+		// GITHUB REFUSING THE ACCOUNT IT HAS NAMED is the loss a sign-in or a recheck
+		// acts on, whichever callback learns it; the proxy's token lapsing is not.
+		if errors.Is(err, github.ErrSignInAgain) && !proxyOver(ctx, until, s.opts.Now()) {
+			s.githubLost(ctx, user.ID, "github: the person's token was refused")
+		}
 		refuse("what the account may see could not be read from GitHub", err, github.ErrSignInAgain,
 			github.ErrTooManyRepositories)
 
@@ -279,6 +302,7 @@ func (s *Server) linkCallback(w http.ResponseWriter, r *http.Request, st signInS
 		return
 	}
 	if webauth.NewScope(nil, repos).Within(s.opts.Served).Empty() {
+		s.githubLost(ctx, user.ID, "github: the person sees no served repository")
 		api.WriteError(w, http.StatusForbidden, api.CodeForbidden,
 			"GitHub says that account can see none of the repositories this deployment serves; nothing was linked")
 
@@ -292,7 +316,9 @@ func (s *Server) linkCallback(w http.ResponseWriter, r *http.Request, st signInS
 	// this process barred, or a person it holds unsettled while GitHub was asked.
 	// What a write already admitted meets, the ledger orders: an unknown unlink of
 	// the same session concurrent with it resolves as the unlink, then the link.
-	if !s.admitsLink(g) {
+	// NOR FOR AN ACCOUNT WHOSE LOSS OF ACCESS was learnt after this callback began
+	// asking GitHub, by any session.
+	if !s.admitsLink(g) || s.lostSince(strconv.FormatInt(user.ID, 10), proved) {
 		refuseUnavailable.write(w, s.cookies)
 
 		return
@@ -376,8 +402,26 @@ func (s *Server) unlink(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	row := g.Principal
-	if err := s.checkLinkMutation(r, row.SessionID, csrf); err != nil {
+
+	// THE ACCOUNT THE PERSON MEANS TO REMOVE: the one their page showed, which its
+	// form names and its token is bound to, or for the app, which sends its CSRF
+	// header, the one its session counts as. The ledger removes it only while it is
+	// still the link.
+	expect, purpose := row.LinkedID, row.SessionID
+	if len(r.Header.Values(webauth.CSRFHeader)) == 0 {
+		if err := r.ParseForm(); err == nil {
+			expect = r.PostForm.Get(linkAccountField)
+		}
+		purpose = removePurpose(row.SessionID, expect)
+	}
+	if err := s.checkLinkMutation(r, purpose, csrf); err != nil {
 		api.WriteError(w, http.StatusForbidden, api.CodeForbidden, err.Error())
+
+		return
+	}
+	expectID, err := strconv.ParseInt(expect, 10, 64)
+	if err != nil || expectID <= 0 {
+		api.WriteError(w, http.StatusNotFound, api.CodeNotFound, "no GitHub account is linked")
 
 		return
 	}
@@ -402,8 +446,13 @@ func (s *Server) unlink(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 
-	removed, _, err := s.opts.Store.Unlink(ctx, row.Issuer, row.Subject, row.SessionID, until)
+	removed, _, err := s.opts.Store.Unlink(ctx, row.Issuer, row.Subject, row.SessionID, until, expectID)
 	switch {
+	case errors.Is(err, ErrLinkChanged):
+		api.WriteError(w, http.StatusConflict, api.CodeConflict,
+			"the GitHub account linked has changed since this page was shown; reload it to see which is linked now")
+
+		return
 	case errors.Is(err, ErrNoSession):
 		s.ended(row.SessionID)
 		refuseNoSession.write(w, s.cookies)

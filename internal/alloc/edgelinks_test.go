@@ -495,7 +495,7 @@ func TestAPersonsUnlinkNeedsTheirSessionStanding(t *testing.T) {
 
 	for name, id := range map[string]string{"a revoked session": sessionB, "another subject's": sessionE,
 		"no session at all": "not-an-id"} {
-		if removed, _, err := a.UnlinkGitHubFrom(t.Context(), accessIssuer, "s-1", id, time.Time{}); !errors.Is(err,
+		if removed, _, err := a.UnlinkGitHubFrom(t.Context(), accessIssuer, "s-1", id, time.Time{}, 1001); !errors.Is(err,
 			ErrEdgeSessionNotFound) || removed {
 			t.Errorf("an unlink from %s = %v, %v; want ErrEdgeSessionNotFound and nothing removed", name, removed, err)
 		}
@@ -504,7 +504,7 @@ func TestAPersonsUnlinkNeedsTheirSessionStanding(t *testing.T) {
 		t.Fatalf("the link after the refused unlinks = %v; want it kept", err)
 	}
 
-	removed, ended, err := a.UnlinkGitHubFrom(t.Context(), accessIssuer, "s-1", sessionA, time.Time{})
+	removed, ended, err := a.UnlinkGitHubFrom(t.Context(), accessIssuer, "s-1", sessionA, time.Time{}, 1001)
 	if err != nil || !removed || ended != 1 {
 		t.Errorf("an unlink from the person's standing session = %v, %d, %v; want it removed and that session ended",
 			removed, ended, err)
@@ -658,13 +658,13 @@ func TestEveryBrowserAnswerIsJudgedLast(t *testing.T) {
 	}
 
 	lapsing()
-	if _, _, err := a.UnlinkGitHubFrom(t.Context(), accessIssuer, "s-2", sessionB, deadline); !errors.Is(err,
+	if _, _, err := a.UnlinkGitHubFrom(t.Context(), accessIssuer, "s-2", sessionB, deadline, 1001); !errors.Is(err,
 		ErrLinkTooLate) {
 		t.Errorf("an unlink that found nothing after the deadline passed = %v; want ErrLinkTooLate", err)
 	}
 
 	lapsing()
-	if _, _, err := a.UnlinkGitHubFrom(t.Context(), accessIssuer, "s-1", sessionA, deadline); !errors.Is(err,
+	if _, _, err := a.UnlinkGitHubFrom(t.Context(), accessIssuer, "s-1", sessionA, deadline, 1001); !errors.Is(err,
 		ErrLinkTooLate) {
 		t.Errorf("an unlink that removed the link after the deadline passed = %v; want ErrLinkTooLate", err)
 	}
@@ -791,5 +791,37 @@ func TestTheHourIsCountedFromEachAdmission(t *testing.T) {
 	next.ByAssertion = true
 	if err := a.CreateEdgeSession(t.Context(), next); !errors.Is(err, ErrTooManyEdgeSessions) {
 		t.Errorf("a sign-in fifty-nine minutes after the hour's admissions = %v; want ErrTooManyEdgeSessions", err)
+	}
+}
+
+// A PERSON'S UNLINK OF AN ACCOUNT NO LONGER LINKED removes nothing: a page shown
+// before a relink cannot remove the newer link, nor end a session.
+func TestAnUnlinkOfAnAccountNoLongerLinkedRemovesNothing(t *testing.T) {
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	a := quarantineFleet(t, &now)
+
+	if err := a.CreateEdgeSession(t.Context(), issuerSessionFor(sessionA, accessIssuer, "s-1", now)); err != nil {
+		t.Fatal(err)
+	}
+	for _, account := range []struct {
+		id    int64
+		login string
+	}{{1001, "octocat"}, {2002, "hubot"}} {
+		if _, err := a.LinkGitHub(t.Context(), NewGitHubLink{Issuer: accessIssuer, Subject: "s-1", GitHubID: account.id,
+			GitHubLogin: account.login, SessionID: sessionA}); err != nil {
+			t.Fatalf("LinkGitHub %s: %v", account.login, err)
+		}
+	}
+
+	if removed, _, err := a.UnlinkGitHubFrom(t.Context(), accessIssuer, "s-1", sessionA, time.Time{},
+		1001); !errors.Is(err, ErrGitHubLinkChanged) || removed {
+		t.Errorf("an unlink of the account linked before = %v, %v; want ErrGitHubLinkChanged, nothing removed",
+			removed, err)
+	}
+	if l, err := a.GitHubLink(t.Context(), accessIssuer, "s-1"); err != nil || l.GitHubID != 2002 {
+		t.Errorf("the link after = %+v, %v; want hubot's kept", l, err)
+	}
+	if s := sessionRow(t, a, sessionA); !s.StandsAt(now) {
+		t.Error("an unlink of an account no longer linked ended the session")
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -412,6 +413,15 @@ func (s *Server) fenceTokensOf(subjectID string) time.Time {
 	}
 
 	return at
+}
+
+// githubLost is what GitHub refusing a person it has named sets off, whichever
+// callback or recheck learns it: every GitHub session and approval of theirs this
+// process holds ends, the fence a sign-in in flight is judged by is set, and their
+// grants end in the ledger.
+func (s *Server) githubLost(ctx context.Context, githubID int64, by string) {
+	id := strconv.FormatInt(githubID, 10)
+	s.endTokensOf(ctx, id, s.fenceTokensOf(id), by)
 }
 
 // endTokensOf ends in the ledger every grant of a person made by the fence set

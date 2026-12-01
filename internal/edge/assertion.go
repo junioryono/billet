@@ -23,6 +23,12 @@ import (
 // request came through expired.
 var errProxyTokenOver = errors.New("edge: the proxy's token this request came through has expired")
 
+// proxyOver says the proxy's token a request came through has expired by now,
+// by ctx's cause or the clock: what ended a read was the token, not its answer.
+func proxyOver(ctx context.Context, until, now time.Time) bool {
+	return errors.Is(context.Cause(ctx), errProxyTokenOver) || (!until.IsZero() && !until.After(now))
+}
+
 var (
 	refuseThroughProxy = &refusal{http.StatusUnauthorized, api.CodeUnauthenticated,
 		"this session was signed in through the proxy in front of this control plane, and this request did not " +

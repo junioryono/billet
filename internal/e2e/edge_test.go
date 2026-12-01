@@ -49,10 +49,23 @@ type signInGitHub struct {
 	// has yet spent, each with the challenge and callback it was issued for.
 	callback string
 	codes    map[string]issued
+	// tokens are the access tokens exchanges issued, each with the account its
+	// code was authorised for: every read about the person resolves through one.
+	tokens map[string]account
 }
 
-// issued is what one code was issued for.
-type issued struct{ challenge, redirect string }
+// account is a GitHub person as the stand-in names one.
+type account struct {
+	login string
+	id    int64
+}
+
+// issued is what one code was issued for: a challenge, a callback, and the
+// person who authorised it.
+type issued struct {
+	challenge, redirect string
+	who                 account
+}
 
 // registers names the sign-in App's callback, as GitHub holds it.
 func (g *signInGitHub) registers(callback string) {
@@ -98,7 +111,7 @@ func newSignInGitHub(t *testing.T, repos ...string) *signInGitHub {
 		if g.codes == nil {
 			g.codes = make(map[string]issued)
 		}
-		g.codes[code] = issued{challenge: challenge, redirect: redirect}
+		g.codes[code] = issued{challenge: challenge, redirect: redirect, who: account{login: g.login, id: g.id}}
 		g.mu.Unlock()
 
 		back := url.Values{"code": {code}, "state": {state}}
@@ -127,35 +140,47 @@ func newSignInGitHub(t *testing.T, repos ...string) *signInGitHub {
 			answerWith(w, []byte(`{"error":"invalid_grant"}`))
 			return
 		}
-		answerWith(w, []byte(`{"access_token":"ghu_person","expires_in":28800,"token_type":"bearer"}`))
+		// A TOKEN OF ITS OWN, for the person who authorised the code.
+		token := "ghu_" + rand.Text()
+		g.mu.Lock()
+		if g.tokens == nil {
+			g.tokens = make(map[string]account)
+		}
+		g.tokens[token] = grant.who
+		g.mu.Unlock()
+		answerWith(w, fmt.Appendf(nil, `{"access_token":%q,"expires_in":28800,"token_type":"bearer"}`, token))
 	})
-	// EVERY READ ABOUT THE PERSON NEEDS THE TOKEN THE EXCHANGE ISSUED, as GitHub's
-	// do: an edge that lost it, or asked with another, is refused.
-	issued := func(w http.ResponseWriter, r *http.Request) bool {
-		if r.Header.Get("Authorization") != "Bearer ghu_person" {
+	// EVERY READ ABOUT THE PERSON RESOLVES THROUGH THE TOKEN AN EXCHANGE ISSUED, as
+	// GitHub's do: an edge that lost it, or asked with another's, reads the wrong
+	// person or nobody.
+	whose := func(w http.ResponseWriter, r *http.Request) (account, bool) {
+		token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		g.mu.Lock()
+		who, known := g.tokens[token]
+		g.mu.Unlock()
+		if !ok || !known {
 			w.WriteHeader(http.StatusUnauthorized)
 			answerWith(w, []byte(`{"message":"Bad credentials"}`))
 
-			return false
+			return account{}, false
 		}
 
-		return true
+		return who, true
 	}
 	mux.HandleFunc("GET /user", func(w http.ResponseWriter, r *http.Request) {
-		if !issued(w, r) {
+		who, ok := whose(w, r)
+		if !ok {
 			return
 		}
-		g.mu.Lock()
-		defer g.mu.Unlock()
-		answerWith(w, fmt.Appendf(nil, `{"login":%q,"id":%d,"name":"Mona"}`, g.login, g.id))
+		answerWith(w, fmt.Appendf(nil, `{"login":%q,"id":%d,"name":"Mona"}`, who.login, who.id))
 	})
 	mux.HandleFunc("GET /user/installations", func(w http.ResponseWriter, r *http.Request) {
-		if issued(w, r) {
+		if _, ok := whose(w, r); ok {
 			answerWith(w, []byte(`{"total_count":1,"installations":[{"id":9}]}`))
 		}
 	})
 	mux.HandleFunc("GET /user/installations/9/repositories", func(w http.ResponseWriter, r *http.Request) {
-		if !issued(w, r) {
+		if _, ok := whose(w, r); !ok {
 			return
 		}
 		g.mu.Lock()

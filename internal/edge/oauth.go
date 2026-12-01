@@ -440,6 +440,15 @@ func (s *Server) consentPerson(w http.ResponseWriter, r *http.Request) (*webauth
 			http.StatusFound)
 	}
 
+	// ONE CREDENTIAL, A BROWSER'S SESSION: an approval is recorded for the cookie's
+	// person, never beside a bearer token that names another.
+	if len(r.Header.Values("Authorization")) > 0 {
+		s.page(w, http.StatusBadRequest, "", errorPage{Title: "Sign in again",
+			Words: "a browser approves with its session alone, and this request also carries a bearer token"})
+
+		return nil, time.Time{}, false
+	}
+
 	token, ok := s.cookies.SessionToken(r)
 	if !ok {
 		if s.cookies.SessionPresented(r) {
@@ -454,6 +463,12 @@ func (s *Server) consentPerson(w http.ResponseWriter, r *http.Request) (*webauth
 	}
 
 	g, _, _, refused := s.session(r, token)
+	// A REFUSAL THAT SAYS THE COOKIES ARE NOT THIS BROWSER'S PERSON'S, or name no
+	// session, clears them here as on any other route.
+	if refused != nil && refused.clear {
+		http.SetCookie(w, s.cookies.ClearSession())
+		http.SetCookie(w, s.cookies.ClearCSRF())
+	}
 	switch {
 	case refused == refuseNoSession || refused == refuseSignInAgain:
 		signIn()

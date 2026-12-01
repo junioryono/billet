@@ -88,16 +88,16 @@ func TestTheEdgesStoreTranslatesTheLedgersLinkAnswers(t *testing.T) {
 		t.Errorf("the later session's row = %+v, %v; want it carrying octocat, made by a proxy's assertion", row, err)
 	}
 
-	if _, _, err := store.Unlink(t.Context(), issuer, "u-1", victor, time.Time{}); !errors.Is(err, edge.ErrNoSession) {
+	if _, _, err := store.Unlink(t.Context(), issuer, "u-1", victor, time.Time{}, 1001); !errors.Is(err, edge.ErrNoSession) {
 		t.Errorf("an unlink from another subject's ended session = %v; want edge.ErrNoSession", err)
 	}
 
-	if _, _, err := store.Unlink(t.Context(), issuer, "u-1", later, time.Now().Add(-time.Minute)); !errors.Is(err,
+	if _, _, err := store.Unlink(t.Context(), issuer, "u-1", later, time.Now().Add(-time.Minute), 1001); !errors.Is(err,
 		edge.ErrLinkTooLate) {
 		t.Errorf("an unlink past its request's deadline = %v; want edge.ErrLinkTooLate", err)
 	}
 
-	removed, ended, err := store.Unlink(t.Context(), issuer, "u-1", later, time.Time{})
+	removed, ended, err := store.Unlink(t.Context(), issuer, "u-1", later, time.Time{}, 1001)
 	if err != nil || !removed || ended != 2 {
 		t.Errorf("Unlink = %v, %d, %v; want the link removed and both of the subject's sessions ended",
 			removed, ended, err)
