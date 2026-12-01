@@ -41,6 +41,9 @@ func TestTheWorkspaceAgentMountsItsCheckoutOnlyAfterTheSwap(t *testing.T) {
 		never bool
 		// deliveries is what the metadata says for deliveries, "" for no such key.
 		deliveries string
+		// checkoutDir is what the metadata says for checkout-dir, "/work/acme/web" when
+		// empty and "-" for no such key.
+		checkoutDir string
 		// bounded waits three seconds where production waits without a bound, for a case
 		// whose wait a broken agent would otherwise never end.
 		bounded bool
@@ -58,53 +61,68 @@ func TestTheWorkspaceAgentMountsItsCheckoutOnlyAfterTheSwap(t *testing.T) {
 			want: []string{"fetch workload", "remint", "fetch workload", "after"}},
 		{name: "a workload read that got no answer, then a workspace's", workload: "?-workspace", bytes: size,
 			sectors: "67108864", fs: "ext4", want: []string{"fetch workload", "remint", "fetch workload",
-				"fetch deliveries", "fetch checkout-bytes", "blkid", "mount /dev/vdb", "chown runner:runner"}},
+				"fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb", "chown runner:runner"}},
 		{name: "a new checkout", workload: "workspace", bytes: size, sectors: "67108864", blkid: 2,
-			want: []string{"fetch workload", "fetch deliveries", "fetch checkout-bytes", "blkid", "cmp -s -n 1048576 /dev/vdb /dev/zero", "mkfs.ext4 /dev/vdb",
+			want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "blkid", "cmp -s -n 1048576 /dev/vdb /dev/zero", "mkfs.ext4 /dev/vdb",
 				"mount /dev/vdb", "chown runner:runner"}},
 		// BLKID'S 2 IS ALSO A DEVICE IT COULD NOT READ: a checkout is formatted only on a
 		// whole read of zeros.
 		{name: "a checkout blkid could not read", workload: "workspace", bytes: size, sectors: "67108864",
-			blkid: 2, cmp: 2, want: []string{"fetch workload", "fetch deliveries", "fetch checkout-bytes", "blkid", "cmp -s -n 1048576 /dev/vdb /dev/zero"},
+			blkid: 2, cmp: 2, want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "blkid", "cmp -s -n 1048576 /dev/vdb /dev/zero"},
 			exit: 1},
 		{name: "a checkout holding what blkid does not name", workload: "workspace", bytes: size,
 			sectors: "67108864", blkid: 2, cmp: 1,
-			want: []string{"fetch workload", "fetch deliveries", "fetch checkout-bytes", "blkid", "cmp -s -n 1048576 /dev/vdb /dev/zero"}, exit: 1},
+			want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "blkid", "cmp -s -n 1048576 /dev/vdb /dev/zero"}, exit: 1},
 		{name: "a checkout from an earlier VMM", workload: "workspace", bytes: size, sectors: "67108864",
-			fs: "ext4", want: []string{"fetch workload", "fetch deliveries", "fetch checkout-bytes", "blkid", "mount /dev/vdb",
+			fs: "ext4", want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb",
 				"chown runner:runner"}},
 		{name: "a host that says it later", workload: "workspace", bytes: "-", sectors: "67108864", fs: "ext4",
-			want: []string{"fetch workload", "fetch deliveries", "fetch checkout-bytes", "fetch checkout-bytes", "blkid",
+			want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "fetch checkout-bytes", "blkid",
 				"mount /dev/vdb", "chown runner:runner"}},
 		{name: "a host that never says it", workload: "workspace", sectors: "67108864", blkid: 2, never: true,
-			want: []string{"fetch workload", "fetch deliveries", "fetch checkout-bytes"}, exit: 1},
+			want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes"}, exit: 1},
 		// A READ THAT GOT NO ANSWER IS ASKED AGAIN, AFTER A FRESH TOKEN, and the answer that
 		// follows is taken: what a wait that outlived its token gets.
 		{name: "a read that got no answer, then one", workload: "workspace", bytes: "?-", sectors: "67108864",
-			fs: "ext4", bounded: true, want: []string{"fetch workload", "fetch deliveries", "fetch checkout-bytes", "remint", "fetch checkout-bytes",
+			fs: "ext4", bounded: true, want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "remint", "fetch checkout-bytes",
 				"blkid", "mount /dev/vdb", "chown runner:runner"}},
 		// AND WAITED OUT, as production does without a bound.
 		{name: "a checkout-bytes that could not be read", workload: "workspace", bytes: "?", sectors: "67108864",
-			never: true, want: []string{"fetch workload", "fetch deliveries", "fetch checkout-bytes", "remint"}, exit: 1},
+			never: true, want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "remint"}, exit: 1},
 		{name: "a size that is not one", workload: "workspace", bytes: "0", sectors: "0",
-			want: []string{"fetch workload", "fetch deliveries", "fetch checkout-bytes"}, exit: 1},
+			want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes"}, exit: 1},
 		{name: "the placeholder still in the slot", workload: "workspace", bytes: size, sectors: "0", blkid: 2,
-			want: []string{"fetch workload", "fetch deliveries", "fetch checkout-bytes"}, exit: 1},
+			want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes"}, exit: 1},
 		{name: "another size in the slot", workload: "workspace", bytes: size, sectors: "2097152", blkid: 2,
-			want: []string{"fetch workload", "fetch deliveries", "fetch checkout-bytes"}, exit: 1},
+			want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes"}, exit: 1},
 		{name: "a probe that could not tell", workload: "workspace", bytes: size, sectors: "67108864", blkid: 8,
-			want: []string{"fetch workload", "fetch deliveries", "fetch checkout-bytes", "blkid"}, exit: 1},
+			want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "blkid"}, exit: 1},
 		{name: "a chown that fails", workload: "workspace", bytes: size, sectors: "67108864", fs: "ext4",
-			chownFails: true, want: []string{"fetch workload", "fetch deliveries", "fetch checkout-bytes", "blkid", "mount /dev/vdb",
+			chownFails: true, want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb",
 				"chown runner:runner"}, exit: 1},
 		{name: "a filesystem that is not ext4", workload: "workspace", bytes: size, sectors: "67108864",
-			fs: "xfs", want: []string{"fetch workload", "fetch deliveries", "fetch checkout-bytes", "blkid"}, exit: 1},
+			fs: "xfs", want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "blkid"}, exit: 1},
 		// THE DELIVERY STAGE, FIRST IN THE WORKSPACE'S BRANCH: an empty list delivers
 		// nothing and the checkout follows; any delivery is refused before the checkout is
 		// asked about, until a fork is made unique (#938).
 		{name: "an empty delivery list", workload: "workspace", deliveries: "[]", bytes: size,
 			sectors: "67108864", fs: "ext4", want: []string{"fetch workload", "fetch deliveries",
-				"fetch checkout-bytes", "blkid", "mount /dev/vdb", "chown runner:runner"}},
+				"fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb", "chown runner:runner"}},
+		{name: "a deliveries read that got no answer, then none", workload: "workspace", deliveries: "?-[]",
+			bytes: size, sectors: "67108864", fs: "ext4", want: []string{"fetch workload", "fetch deliveries",
+				"remint", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb",
+				"chown runner:runner"}},
+		// WHERE THE HOST SAYS, AND ONLY A PATH OF THE SHAPE IT MAKES: none, or one outside
+		// /work/<owner>/<name>, mounts nothing and touches no device.
+		{name: "no checkout directory", workload: "workspace", checkoutDir: "-", bytes: size,
+			sectors: "67108864", fs: "ext4", want: []string{"fetch workload", "fetch deliveries",
+				"fetch checkout-dir"}, exit: 1},
+		{name: "a checkout directory that climbs out", workload: "workspace", checkoutDir: "/work/../etc",
+			bytes: size, sectors: "67108864", fs: "ext4", want: []string{"fetch workload", "fetch deliveries",
+				"fetch checkout-dir"}, exit: 1},
+		{name: "a checkout directory naming the workspace", workload: "workspace", checkoutDir: "/workspace",
+			bytes: size, sectors: "67108864", fs: "ext4", want: []string{"fetch workload", "fetch deliveries",
+				"fetch checkout-dir"}, exit: 1},
 		{name: "a delivery before the fork is unique", workload: "workspace",
 			deliveries: `[{"kind":"repository-token"}]`, bytes: size, sectors: "67108864", fs: "ext4",
 			want: []string{"fetch workload", "fetch deliveries"}, exit: 1},
@@ -146,7 +164,7 @@ remint() {
 sleep() { command sleep 0.1; }
 checkout_dev=/dev/vdb
 checkout_size="` + sectors + `"
-checkout_dir="` + filepath.Join(dir, "workspace") + `"
+checkout_root="` + filepath.Join(dir, "root") + `"
 checkout_within=$WITHIN
 checkout_settle=1
 asked="` + filepath.Join(dir, "asked") + `"
@@ -157,6 +175,7 @@ fetch() {
 	workload) value=$WORKLOAD ;;
 	checkout-bytes) value=$BYTES ;;
 	deliveries) value=$DELIVERIES ;;
+	checkout-dir) value=$CHECKOUT_DIR ;;
 	*) return 3 ;;
 	esac
 	if [ "$value" = "?" ]; then
@@ -191,6 +210,15 @@ fetch() {
 echo after >>"$CALLS"
 `
 
+			checkoutDir := tc.checkoutDir
+
+			switch checkoutDir {
+			case "":
+				checkoutDir = "/work/acme/web"
+			case "-":
+				checkoutDir = ""
+			}
+
 			within := "0"
 
 			switch {
@@ -203,7 +231,7 @@ echo after >>"$CALLS"
 			cmd := exec.CommandContext(t.Context(), "bash", "-c", script)
 			cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "CALLS="+calls,
 				"WORKLOAD="+tc.workload, "BYTES="+tc.bytes, "BLKID="+map[int]string{0: "0", 2: "2", 8: "8"}[tc.blkid],
-				"FS="+tc.fs, "WITHIN="+within, "DELIVERIES="+tc.deliveries,
+				"FS="+tc.fs, "WITHIN="+within, "DELIVERIES="+tc.deliveries, "CHECKOUT_DIR="+checkoutDir,
 				"CHOWN="+map[bool]string{false: "0", true: "1"}[tc.chownFails],
 				"CMP="+map[int]string{0: "0", 1: "1", 2: "2"}[tc.cmp])
 
@@ -263,6 +291,16 @@ func TestTheWorkspaceBranchComesBeforeAnythingOfAJob(t *testing.T) {
 
 	if hold >= begin || end >= jit {
 		t.Error("the workspace block is not between the hold and the registration")
+	}
+
+	// AND THE PUBLICATION GATE REFUSES AN IMAGE WITHOUT IT.
+	gate, err := os.ReadFile("check-guest-image.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !strings.Contains(string(gate), "grep -Fq 'if ! receive_deliveries; then' \"$AGENT\"") {
+		t.Error("check-guest-image.sh no longer refuses an image whose agent has no delivery stage")
 	}
 
 	// THE DELIVERY STAGE SITS WHERE #938'S BARRIER GOES: after the hold's release and

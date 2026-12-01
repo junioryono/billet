@@ -354,8 +354,9 @@ func TestAWorkspaceGetsItsOwnCheckoutAfterTheRestore(t *testing.T) {
 		t.Fatalf("the restore's metadata has no latest/meta-data/billet: %v", body)
 	}
 	if billet["workload"] != "workspace" || billet["workspace"] != theWorkspaceID ||
-		billet["repository"] != "acme/widgets" {
-		t.Errorf("the workspace's metadata is %v, want it named a workspace and for whom", billet)
+		billet["repository"] != "acme/widgets" || billet["checkout-dir"] != "/work/acme/widgets" {
+		t.Errorf("the workspace's metadata is %v, want it named a workspace, for whom, and where its "+
+			"checkout is", billet)
 	}
 
 	for _, key := range []string{"jit-config", "command", "cache-token", checkoutBytesKey} {
@@ -520,7 +521,10 @@ func TestALaunchWithoutItsOwnCheckoutIsRefused(t *testing.T) {
 		"a job": func(s *provider.Spec) {
 			s.Workload, s.Workspace, s.JITConfig = provider.WorkloadJob, nil, "jit"
 		},
-		"no workspace":          func(s *provider.Spec) { s.Workspace = nil },
+		"no workspace": func(s *provider.Spec) { s.Workspace = nil },
+		"a repository with no checkout path": func(s *provider.Spec) {
+			s.Workspace.Repository = "acme/.."
+		},
 		"an id that is not one": func(s *provider.Spec) { s.Workspace.WorkspaceID = "ws-1" },
 		"another's volume": func(s *provider.Spec) {
 			s.Workspace.Volume = workspaceVolumePrefix + "fedcba9876543210fedcba9876543210"
@@ -533,8 +537,14 @@ func TestALaunchWithoutItsOwnCheckoutIsRefused(t *testing.T) {
 		spec := aCheckoutSpec(t)
 		change(&spec)
 
-		if _, err := launchWorkspace(t, h, spec, want); err == nil {
+		vmm, err := launchWorkspace(t, h, spec, want)
+		if err == nil {
 			t.Errorf("%s: LaunchWorkspace succeeded", name)
+		}
+
+		// REFUSED BEFORE ANY VMM IS STARTED, not by a restore that fails after.
+		if vmm != nil {
+			t.Errorf("%s: a VMM was started for a launch refused", name)
 		}
 
 		if calls := h.disk.calledVolumes(); len(calls) != 0 {

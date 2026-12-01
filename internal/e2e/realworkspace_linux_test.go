@@ -219,16 +219,19 @@ func (env realWorkspaceHost) removeGolden(t *testing.T, g workspace.Golden) {
 // checkoutMounted reports whether the guest mounted its checkout: the device's ext4
 // superblock, read through the host's page cache, where the VMM's writes are before a
 // detach writes them back, carries the agent's label and a mount count of at least one,
-// which mkfs leaves at zero and only a mount raises.
-func checkoutMounted(t *testing.T, device string) bool {
+// which mkfs leaves at zero and only a mount raises. The agent mounts it only at the
+// checkout-dir its host named, /work/<owner>/<name>, and nowhere else (#517), so a
+// mount is a mount there; ext4's "Last mounted on" is answered too, for the log, and
+// proves nothing, since ext4 records it at a file's first open, not at the mount.
+func checkoutMounted(t *testing.T, device string) (bool, string) {
 	t.Helper()
 
 	out, err := exec.CommandContext(t.Context(), "dumpe2fs", "-h", device).Output()
 	if err != nil {
-		return false
+		return false, ""
 	}
 
-	label, mounts := "", -1
+	label, mounts, on := "", -1, ""
 
 	for _, line := range strings.Split(string(out), "\n") {
 		key, value, ok := strings.Cut(line, ":")
@@ -243,10 +246,12 @@ func checkoutMounted(t *testing.T, device string) bool {
 			if n, err := strconv.Atoi(strings.TrimSpace(value)); err == nil {
 				mounts = n
 			}
+		case "Last mounted on":
+			on = strings.TrimSpace(value)
 		}
 	}
 
-	return label == "billet-checkout" && mounts >= 1
+	return label == "billet-checkout" && mounts >= 1, on
 }
 
 // A WORKSPACE FROM A GOLDEN, THROUGH THE CONTROL PLANE, ON A REAL FIRECRACKER HOST (#976):
@@ -395,9 +400,16 @@ func TestRealFirecrackerWorkspaceLivesUntilItsOwnerDestroysIt(t *testing.T) {
 		t.Fatalf("the workspace's volume %s is not mapped on this host", ws.Volume)
 	}
 
+	var lastMountedOn string
+
 	waitUntilWithin(t, time.Minute, "the guest to format and mount its checkout", func() bool {
-		return checkoutMounted(t, device)
+		mounted, on := checkoutMounted(t, device)
+		lastMountedOn = on
+
+		return mounted
 	})
+
+	t.Logf("the checkout is mounted; ext4's last mounted on: %q", lastMountedOn)
 
 	// OUTLIVE THE TTL, the reaper and the sweep, several times over.
 	time.Sleep(4 * ttl)

@@ -1554,6 +1554,13 @@ func metadata(spec provider.Spec) (map[string]any, error) {
 	// slot holds it. An optional key, so not a contract change: an agent that predates it
 	// finds no registration and stops.
 	if spec.Workload == provider.WorkloadWorkspace && spec.Workspace != nil {
+		// THE CHECKOUT'S PATH IS THE REPOSITORY'S, and a repository with none is refused
+		// here, which the spec's check asks before anything is claimed or started.
+		checkoutDir, err := provider.CheckoutDir(spec.Workspace.Repository)
+		if err != nil {
+			return nil, fmt.Errorf("firecracker: %w", err)
+		}
+
 		return map[string]any{
 			"latest": map[string]any{
 				"meta-data": map[string]any{
@@ -1565,6 +1572,7 @@ func metadata(spec provider.Spec) (map[string]any, error) {
 						"owner":        spec.Workspace.Owner,
 						"organisation": spec.Workspace.Organisation,
 						"repository":   spec.Workspace.Repository,
+						"checkout-dir": checkoutDir,
 					},
 				},
 			},

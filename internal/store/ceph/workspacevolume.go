@@ -565,6 +565,28 @@ func (c *Client) releaseTrashedWorkspace(ctx context.Context, name, imageID stri
 		return err
 	}
 
+	if len(mapped) == 0 {
+		return nil
+	}
+
+	// UNDER THE CHECKOUT'S OWN LOCK, the table read again: a discard asked again lets
+	// go of the same mappings under it, and two unmaps by one name at once can each
+	// resolve one device number, the second taking whatever image the kernel gave it.
+	if c.workspaceLock == nil {
+		return fmt.Errorf("ceph: the trashed %s is still mapped here, and this client holds no lock of its "+
+			"checkout, so it is left for one that does", name)
+	}
+
+	unlock, err := c.workspaceLock(ctx, name)
+	if err != nil {
+		return fmt.Errorf("ceph: take the lock of the trashed %s: %w", name, err)
+	}
+	defer unlock()
+
+	if mapped, err = c.kernelMappings(name); err != nil {
+		return err
+	}
+
 	for _, m := range mapped {
 		if m.imageID != imageID {
 			return fmt.Errorf("ceph: rbd device %s maps an image named %s whose id is %s, not the trashed %s, "+

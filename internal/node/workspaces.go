@@ -69,6 +69,19 @@ func (r *Runner) WorkspaceCommand(
 		return res
 	}
 
+	// NOTHING IS DELIVERED TO A FORK NOT MADE UNIQUE (#938): every fork of a golden
+	// resumes the same memory, so what one is given before it is made unique another
+	// could read. Refused when the command is taken, before any answer a start gives
+	// itself (a resume or a launch found running), and answered neither, since nothing
+	// was asked of the backend to say what is there. The guest's delivery stage refuses
+	// too.
+	if len(cmd.Deliveries) > 0 {
+		res.Error = fmt.Sprintf("the command delivers %d things to the workspace, and nothing is delivered "+
+			"until a fork is made unique before it runs (#938)", len(cmd.Deliveries))
+
+		return res
+	}
+
 	if cmd.Provider != "" && cmd.Provider != r.provider.Kind() {
 		res.Error = fmt.Sprintf("this node runs %s, and the command is for %s", r.provider.Kind(), cmd.Provider)
 		// A WORKSPACE'S START IS ANSWERED NEITHER: a backend of another kind cannot say
@@ -405,14 +418,6 @@ func (r *Runner) fingerprint(ctx context.Context, cmd nodeapi.WorkspaceCommand, 
 func workspaceSpec(name string, cmd nodeapi.WorkspaceCommand) (provider.Spec, error) {
 	if cmd.Network == nil {
 		return provider.Spec{}, errors.New("a workspace's command names its network, and this one names none")
-	}
-
-	// NOTHING IS DELIVERED TO A FORK NOT MADE UNIQUE (#938): every fork of a golden
-	// resumes the same memory, so what one is given before it is made unique another
-	// could read. The guest's delivery stage refuses too.
-	if len(cmd.Deliveries) > 0 {
-		return provider.Spec{}, fmt.Errorf("the command delivers %d things to the workspace, and nothing is "+
-			"delivered until a fork is made unique before it runs (#938)", len(cmd.Deliveries))
 	}
 
 	policy, err := egress.Compile(cmd.Network.Allow)

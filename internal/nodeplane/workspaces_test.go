@@ -210,3 +210,22 @@ func TestADispatchsFloorIsHeld(t *testing.T) {
 		t.Fatalf("the delivered destroy answered %+v", res)
 	}
 }
+
+// NOTHING IS DELIVERED TO A FORK NOT MADE UNIQUE (#938): a command naming a delivery is
+// refused before anything is queued, whatever its kind.
+func TestADeliveryIsRefusedBeforeAnythingIsQueued(t *testing.T) {
+	t.Parallel()
+
+	p := New(slog.New(slog.DiscardHandler), deployment, time.Minute, WithRegistrar(&recordingRegistrar{}),
+		WithCommandTimeout(5*time.Second))
+
+	for _, kind := range []nodeapi.CommandKind{nodeapi.CommandWorkspaceLaunch, nodeapi.CommandGoldenBuild,
+		nodeapi.CommandWorkspaceResume} {
+		_, _, err := p.WorkspaceCommand(t.Context(), "n1", kind, nodeapi.WorkspaceCommand{Compute: "c1",
+			Network:    &nodeapi.WorkspaceNetwork{Allow: []string{}, PreviewPorts: []uint16{}},
+			Deliveries: []nodeapi.WorkspaceDelivery{{Kind: "repository-token"}}}, WorkspaceDispatch{})
+		if err == nil || !strings.Contains(err.Error(), "#938") {
+			t.Errorf("a %s naming a delivery = %v, want it refused before anything is queued", kind, err)
+		}
+	}
+}

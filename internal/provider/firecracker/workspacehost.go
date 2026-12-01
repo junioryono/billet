@@ -559,17 +559,27 @@ func (p *Provider) releaseCheckout(ctx context.Context, res resources) error {
 // around every map, unmap and discard of the checkout, each reads the kernel's table
 // only after the last let go. Striped like the lease locks, so nothing accumulates.
 func (p *Provider) lockCheckout(ctx context.Context, volume string) (func(), error) {
-	stripes := filepath.Join(p.cfg.ChrootBase, ".billet-checkout-locks")
-	if err := os.MkdirAll(stripes, 0o700); err != nil {
-		return nil, fmt.Errorf("firecracker: create the checkout lock directory: %w", err)
-	}
+	return CheckoutLock(p.cfg.ChrootBase)(ctx, volume)
+}
 
-	lock, err := p.flockLifecycle(ctx, stripePath(stripes, volume), unix.LOCK_EX)
-	if err != nil {
-		return nil, err
-	}
+// CheckoutLock is the host-wide lock of one checkout under chrootBase, as the provider
+// takes it: what the store's purge takes before it lets go of a trashed checkout's
+// mapping (ceph.WithWorkspaceVolumeLock), so a discard asked again and a purge never
+// resolve one device number at once.
+func CheckoutLock(chrootBase string) func(ctx context.Context, volume string) (func(), error) {
+	return func(ctx context.Context, volume string) (func(), error) {
+		stripes := filepath.Join(chrootBase, ".billet-checkout-locks")
+		if err := os.MkdirAll(stripes, 0o700); err != nil {
+			return nil, fmt.Errorf("firecracker: create the checkout lock directory: %w", err)
+		}
 
-	return func() { _ = lock.Close() }, nil
+		lock, err := flockUnder(ctx, chrootBase, stripePath(stripes, volume), unix.LOCK_EX)
+		if err != nil {
+			return nil, err
+		}
+
+		return func() { _ = lock.Close() }, nil
+	}
 }
 
 // CheckoutMayHoldData answers from the volume's mark, under the checkout's lock so no

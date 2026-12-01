@@ -1278,11 +1278,22 @@ fi
 # An agent without the branch reads a workspace's metadata as a job's, finds no
 # registration and stops, leaving a workspace that runs with no checkout.
 if grep -Fq 'workload=$(fetch workload)' "$AGENT" && grep -Fq 'bytes=$(fetch checkout-bytes)' "$AGENT" &&
+	grep -Fq 'dir=$(fetch checkout-dir)' "$AGENT" &&
 	grep -Fq 'mkfs.ext4 -q -E nodiscard -L billet-checkout "$checkout_dev"' "$AGENT"; then
 	pass "the agent mounts a workspace's checkout once the host has attached it"
 else
 	fail "the agent does not mount a workspace's checkout; a workspace launched from this image would
         have none"
+fi
+
+# NOTHING REACHES A WORKSPACE BUT THROUGH ITS DELIVERY STAGE (#976), first in its branch:
+# an agent without it would mount the checkout and leave what was delivered unread in the
+# metadata, with nothing to refuse it before the fork is made unique (#938).
+if grep -Fq 'if ! receive_deliveries; then' "$AGENT" && grep -Fq 'deliveries=$(fetch deliveries)' "$AGENT"; then
+	pass "the agent receives what is delivered to a workspace at its one stage"
+else
+	fail "the agent has no delivery stage; what is delivered to a workspace launched from this image would be
+        left unread"
 fi
 
 buildx_plugin=""

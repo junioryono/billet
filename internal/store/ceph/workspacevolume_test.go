@@ -543,11 +543,14 @@ func TestATrashedCheckoutStillMappedHereIsLetGoOfBeforeItsPurge(t *testing.T) {
 
 	for _, tc := range []struct {
 		name, imageID string
-		wantPurged    int
-		wantUnmapped  bool
+		// unlocked is a client given no checkout lock.
+		unlocked     bool
+		wantPurged   int
+		wantUnmapped bool
 	}{
 		{name: "the trashed image's own mapping", imageID: "id-ws", wantPurged: 1, wantUnmapped: true},
 		{name: "another image's mapping of the name", imageID: "0ther", wantPurged: 0},
+		{name: "a client without the checkout's lock", imageID: "id-ws", unlocked: true, wantPurged: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -559,13 +562,23 @@ func TestATrashedCheckoutStillMappedHereIsLetGoOfBeforeItsPurge(t *testing.T) {
 			f := newCacheFake()
 			f.trash["id-ws"] = testWorkspaceVolume
 
-			var order []string
+			var (
+				order    []string
+				held     bool
+				attempts int
+			)
 
 			run := func(ctx context.Context, bin string, args []string) ([]byte, error) {
 				switch {
 				case slices.Contains(args, "device") && slices.Contains(args, "unmap"):
 					if !slices.Contains(args, "billet-cache/"+testWorkspaceVolume) {
 						return nil, fmt.Errorf("unmap of %v, which is not the trashed volume by name", args)
+					}
+
+					attempts++
+
+					if !held {
+						return nil, errors.New("an unmap of a trashed checkout outside its lock")
 					}
 
 					order = append(order, "unmap")
@@ -578,7 +591,20 @@ func TestATrashedCheckoutStillMappedHereIsLetGoOfBeforeItsPurge(t *testing.T) {
 				return f.run(ctx, bin, args)
 			}
 
-			n, err := cacheClient(t, f, withSysfs(ws.sysfs), withRunner(run)).PurgeTrash(t.Context())
+			opts := []Option{withSysfs(ws.sysfs), withRunner(run)}
+			if !tc.unlocked {
+				opts = append(opts, WithWorkspaceVolumeLock(func(_ context.Context, name string) (func(), error) {
+					if name != testWorkspaceVolume {
+						return nil, fmt.Errorf("the lock of %s, not the trashed checkout's", name)
+					}
+
+					held = true
+
+					return func() { held = false }, nil
+				}))
+			}
+
+			n, err := cacheClient(t, f, opts...).PurgeTrash(t.Context())
 			if n != tc.wantPurged {
 				t.Fatalf("PurgeTrash purged %d (%v), want %d", n, err, tc.wantPurged)
 			}
@@ -589,6 +615,10 @@ func TestATrashedCheckoutStillMappedHereIsLetGoOfBeforeItsPurge(t *testing.T) {
 				}
 
 				return
+			}
+
+			if attempts != 0 {
+				t.Errorf("an unmap was attempted %d times", attempts)
 			}
 
 			if err == nil || slices.Contains(order, "unmap") {

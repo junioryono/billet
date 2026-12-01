@@ -1583,13 +1583,18 @@ fi
 # is empty. The guest must not touch the slot before the host has replaced it, so it
 # waits for checkout-bytes, which the host writes only after the swap succeeded, and
 # then for the device to have exactly that size, which the empty placeholder never
-# has. Only then is it formatted, when it holds no filesystem at all, and mounted at
-# /workspace. Anything else mounts nothing: a workspace without its checkout is
-# better than one whose checkout is the golden's placeholder. An optional key, so not
-# a contract change: an agent that predates it finds no registration and stops.
+# has. Only then is it formatted, when it holds no filesystem at all, and mounted where
+# the host says (checkout-dir): /work/<owner>/<name>, one path per repository, the same
+# in every workspace of it, so the agent's conversations and memory, which it keys by
+# the working directory, build up across them (#517). Anything else mounts nothing: a
+# workspace without its checkout is better than one whose checkout is the golden's
+# placeholder. An optional key, so not a contract change: an agent that predates it
+# finds no registration and stops.
 checkout_dev=/dev/vdb
 checkout_size=/sys/block/vdb/size
-checkout_dir=/workspace
+# checkout_root prefixes the path the host names; empty here, a test's own directory in
+# the tests that execute this.
+checkout_root=
 # NO BOUND ON THE WAIT FOR THE HOST (0): a node that died between the restore and the
 # attach may come back after any time and attach then, and an agent that had given up
 # would leave that workspace running with its checkout attached and never mounted.
@@ -1598,8 +1603,46 @@ checkout_within=0
 checkout_settle=30
 
 # BILLET_AGENT_WORKSPACE_BEGIN
+# read_checkout_dir asks the host where the checkout is mounted until it is answered,
+# after a fresh token each time, and refuses a path that is not
+# /work/<owner>/<name> in GitHub's characters, or none.
+read_checkout_dir() {
+	local dir dir_read unread=0
+	while :; do
+		dir_read=0
+		if [ "$unread" -eq 0 ]; then
+			dir=$(fetch checkout-dir) || dir_read=$?
+		else
+			dir=$(fetch checkout-dir 2>/dev/null) || dir_read=$?
+		fi
+		if [ "$dir_read" -eq 0 ] || [ "$dir_read" -eq 3 ]; then
+			break
+		fi
+		if [ "$unread" -eq 0 ]; then
+			log "could not read where the checkout is mounted; asking again"
+		fi
+		unread=1
+		remint
+		sleep 5
+	done
+	if [ "$dir_read" -eq 3 ]; then
+		log "the host named no directory for the checkout, so it is not mounted"
+		return 1
+	fi
+	if ! [[ "$dir" =~ ^/work/[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$ ]]; then
+		log "the host named a directory for the checkout that is not /work/<owner>/<name>, so it is not mounted"
+		return 1
+	fi
+	printf '%s' "$dir"
+}
+
 mount_checkout() {
-	local bytes deadline found got pause sectors type unanswered
+	local bytes checkout_dir deadline found got pause sectors type unanswered
+	# WHERE, BEFORE THE DEVICE IS TOUCHED: a path refused mounts nothing.
+	if ! checkout_dir=$(read_checkout_dir); then
+		return 1
+	fi
+	checkout_dir=$checkout_root$checkout_dir
 	deadline=$((SECONDS + checkout_within))
 	unanswered=0
 	while :; do

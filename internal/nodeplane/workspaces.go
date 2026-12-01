@@ -77,6 +77,13 @@ func (p *Plane) WorkspaceCommand(
 		return nodeapi.CommandResult{}, "", fmt.Errorf("nodeplane: %s is not a workspace command", kind)
 	}
 
+	// NOTHING IS DELIVERED TO A FORK NOT MADE UNIQUE (#938), refused before anything is
+	// queued, as the node refuses it when it is taken.
+	if len(body.Deliveries) > 0 {
+		return nodeapi.CommandResult{}, "", fmt.Errorf("nodeplane: a %s delivers %d things to a workspace, and nothing is "+
+			"delivered until a fork is made unique before it runs (#938)", kind, len(body.Deliveries))
+	}
+
 	// A WORKSPACE'S VMM IS NEVER STARTED WITHOUT ITS NETWORK: refused here, before
 	// anything is queued, as a command nothing acted on.
 	if nodeapi.LaunchesWorkspace(kind) && body.Network == nil {

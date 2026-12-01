@@ -462,7 +462,7 @@ func aWorkspaceSpec(t *testing.T) provider.Spec {
 	spec.Egress = aList(t)
 	spec.Workload, spec.JITConfig = provider.WorkloadWorkspace, ""
 	spec.Workspace = &provider.WorkspaceSpec{
-		WorkspaceID: "ws-1", PreviewPorts: []uint16{8080},
+		WorkspaceID: "ws-1", PreviewPorts: []uint16{8080}, Repository: "acme/widgets",
 	}
 
 	return spec

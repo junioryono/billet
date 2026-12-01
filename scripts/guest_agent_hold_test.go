@@ -187,6 +187,9 @@ func TestAReleasedGuestAsksForItsTokenAndContractUntilAnswered(t *testing.T) {
 		// contract is what it answers for the contract, "" for no such key.
 		silent   int
 		contract string
+		// gated refuses the contract while the token is not the fresh one, and says it
+		// absent after twenty such asks, so a loop without remint ends refused.
+		gated    bool
 		want     string
 		wantExit int
 	}{
@@ -195,6 +198,10 @@ func TestAReleasedGuestAsksForItsTokenAndContractUntilAnswered(t *testing.T) {
 		{name: "the boot's token gives up", call: "mint_token", silent: 130, wantExit: 1},
 		{name: "a contract after a read that got no answer", call: "check_contract until-read", silent: 3,
 			contract: "10", want: "contract read"},
+		// AN EXPIRED TOKEN: refused until remint replaces it, so a loop that asked again
+		// without one would never be answered.
+		{name: "a contract refused on its expired token", call: "check_contract until-read", contract: "10",
+			gated: true, want: "contract read"},
 		{name: "the boot's contract read gives up", call: "check_contract", silent: 3, contract: "10", wantExit: 1},
 		{name: "a contract of another number", call: "check_contract until-read", contract: "9", wantExit: 1},
 		{name: "no contract", call: "check_contract until-read", wantExit: 1},
@@ -225,9 +232,13 @@ log() { echo "billet-agent: $*" >&2; }
 sleep() { :; }
 MMDS=169.254.169.254
 token=old
-remint() { :; }
+remint() { token=fresh; }
 fetch() {
 	` + answered + ` || return 1
+	if [ "$GATED" = 1 ] && [ "$token" != fresh ]; then
+		[ "$(cat "$COUNT")" -lt 20 ] || return 3
+		return 1
+	fi
 	if [ "$1" = contract ] && [ -n "$CONTRACT" ]; then
 		printf '%s' "$CONTRACT"
 		return 0
@@ -235,12 +246,14 @@ fetch() {
 	return 3
 }
 ` + functions + tc.call + `
-if [ "${token:-}" = fresh ]; then echo token=fresh; else echo "contract read"; fi
+if [ "$CALL" = mint ]; then echo "token=$token"; else echo "contract read"; fi
 `
 
 			cmd := exec.CommandContext(t.Context(), "bash", "-c", script)
 			cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "COUNT="+count,
-				"SILENT="+strconv.Itoa(tc.silent), "CONTRACT="+tc.contract)
+				"SILENT="+strconv.Itoa(tc.silent), "CONTRACT="+tc.contract,
+				"GATED="+map[bool]string{false: "0", true: "1"}[tc.gated],
+				"CALL="+map[bool]string{false: "contract", true: "mint"}[strings.HasPrefix(tc.call, "mint_token")])
 
 			out, err := cmd.Output()
 

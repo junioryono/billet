@@ -148,10 +148,6 @@ func TestAWorkspaceIsStartedWithItsNetworkOrNotAtAll(t *testing.T) {
 		"no network":         func(c *nodeapi.WorkspaceCommand) { c.Network = nil },
 		"an unread entry":    func(c *nodeapi.WorkspaceCommand) { c.Network.Allow = []string{"not a name!"} },
 		"a port named twice": func(c *nodeapi.WorkspaceCommand) { c.Network.PreviewPorts = []uint16{3000, 3000} },
-		// NOTHING IS DELIVERED TO A FORK NOT MADE UNIQUE (#938).
-		"a delivery": func(c *nodeapi.WorkspaceCommand) {
-			c.Deliveries = []nodeapi.WorkspaceDelivery{{Kind: "repository-token"}}
-		},
 	} {
 		r, host := launchingRunner(t, nil)
 
@@ -304,6 +300,34 @@ func TestAStartForAnotherBackendIsAnsweredNeither(t *testing.T) {
 		res := r.WorkspaceCommand(t.Context(), kind, cmd, false)
 		if res.OK || res.Workspace == nil || res.Workspace.NothingStarted != want || res.Workspace.Stopped {
 			t.Errorf("%s for another backend = %+v, want nothing started %t", kind, res.Workspace, want)
+		}
+	}
+}
+
+// NOTHING IS DELIVERED TO A FORK NOT MADE UNIQUE (#938): a start naming any delivery is
+// refused when the command is taken, the launch, the fork and a resume of a compute
+// already running alike, before the backend is asked anything and before any answer a
+// start gives itself.
+func TestADeliveryIsRefusedBeforeAnyStartAnswers(t *testing.T) {
+	t.Parallel()
+
+	cmd := aLaunch()
+	name := provider.InstanceName(cmd.Compute)
+	cmd.Deliveries = []nodeapi.WorkspaceDelivery{{Kind: "repository-token"}}
+
+	for _, kind := range []nodeapi.CommandKind{nodeapi.CommandWorkspaceLaunch, nodeapi.CommandWorkspaceFork,
+		nodeapi.CommandWorkspaceResume} {
+		r, host := launchingRunner(t, map[string]*provider.Instance{name: {ID: name, Name: name, Running: true}})
+
+		res := r.WorkspaceCommand(t.Context(), kind, cmd, false)
+		if res.OK || !strings.Contains(res.Error, "#938") || res.Workspace == nil || res.Workspace.NothingStarted ||
+			res.Workspace.Stopped {
+			t.Errorf("%s naming a delivery = %+v (%s), want it refused, answered neither", kind, res.Workspace,
+				res.Error)
+		}
+
+		if len(host.specs()) != 0 {
+			t.Errorf("%s naming a delivery asked the backend %d times", kind, len(host.specs()))
 		}
 	}
 }

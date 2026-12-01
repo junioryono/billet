@@ -998,3 +998,51 @@ func TestAWorkspacesStopNamesTheCheckoutsWire(t *testing.T) {
 			nodeapi.VersionWorkspaceNetwork)
 	}
 }
+
+// A GOLDEN BUILDER'S STOP HAS NO FLOOR: a builder holds no checkout, and is placed on
+// hosts below the checkout's wire, so a floor would leave its stop never delivered and
+// its compute charged for ever.
+func TestAGoldenBuildersStopNamesNoFloor(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	ctl, a, wire := controllerOver(t)
+
+	g, b, err := a.RequestGoldenBuild(ctx, alloc.GoldenBuildRequest{
+		Scope: "acme/web", RepositoryID: 7777, Image: "img", VCPU: 2, Memory: 4 * config.GiB, RequestedBy: "test",
+	})
+	if err != nil {
+		t.Fatalf("RequestGoldenBuild: %v", err)
+	}
+
+	epoch, err := a.MarkComputeLaunching(ctx, b.ID, b.Epoch, "inc-1")
+	if err != nil {
+		t.Fatalf("MarkComputeLaunching: %v", err)
+	}
+
+	if epoch, err = a.MarkComputeRunning(ctx, b.ID, epoch); err != nil {
+		t.Fatalf("MarkComputeRunning: %v", err)
+	}
+
+	// ITS EVIDENCE RECORDED, THE CONTROLLER STOPS THE BUILDER before it publishes.
+	if err := a.RecordGoldenEvidence(ctx, b.ID, epoch, "inc-1", ctlDeployment, workspace.GoldenEvidence{
+		Deployment: ctlDeployment, Builder: b.ID, Scope: g.Scope, Disk: "golden-" + b.ID + "@g1",
+		Fingerprint: "sha256:fp", Record: "sha256:r", State: "sha256:s", Memory: "sha256:m",
+	}); err != nil {
+		t.Fatalf("RecordGoldenEvidence: %v", err)
+	}
+
+	for range 3 {
+		if err := ctl.Pass(ctx); err != nil {
+			t.Logf("the pass reported: %v", err)
+		}
+	}
+
+	wire.mu.Lock()
+	floor, asked := wire.floors[nodeapi.CommandWorkspaceDestroy]
+	wire.mu.Unlock()
+
+	if !asked || floor != 0 {
+		t.Errorf("the builder's destroy was asked %t with the floor %d, want 0", asked, floor)
+	}
+}

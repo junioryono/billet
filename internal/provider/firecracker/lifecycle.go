@@ -122,7 +122,12 @@ func stripePath(stripes, key string) string {
 
 // flockLifecycle waits for one flock on path, in the mode how names.
 func (p *Provider) flockLifecycle(ctx context.Context, path string, how int) (*os.File, error) {
-	if err := os.MkdirAll(p.cfg.ChrootBase, 0o700); err != nil {
+	return flockUnder(ctx, p.cfg.ChrootBase, path, how)
+}
+
+// flockUnder waits for one flock on path, a file under base, in the mode how.
+func flockUnder(ctx context.Context, base, path string, how int) (*os.File, error) {
+	if err := os.MkdirAll(base, 0o700); err != nil {
 		return nil, fmt.Errorf("firecracker: create the lifecycle lock directory: %w", err)
 	}
 
