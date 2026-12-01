@@ -818,8 +818,16 @@ func TestAHandOffCodeIsRedeemedOnlyByTheBrowserThatAskedForIt(t *testing.T) {
 	t.Parallel()
 
 	for name, cookie := range map[string]func(own *http.Cookie) *http.Cookie{
-		"no hand-off cookie":      func(*http.Cookie) *http.Cookie { return nil },
-		"another hand-off's":      func(own *http.Cookie) *http.Cookie { return &http.Cookie{Name: own.Name, Value: "x" + own.Value[1:]} },
+		"no hand-off cookie": func(*http.Cookie) *http.Cookie { return nil },
+		"another hand-off's": func(own *http.Cookie) *http.Cookie {
+			// ANOTHER SECRET, never the same one by chance: its first character changed.
+			first := "x"
+			if own.Value[0] == 'x' {
+				first = "y"
+			}
+
+			return &http.Cookie{Name: own.Name, Value: first + own.Value[1:]}
+		},
 		"the session's, not hers": func(*http.Cookie) *http.Cookie { return &http.Cookie{Name: "__Host-billet-session", Value: "s"} },
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -1053,58 +1061,67 @@ func TestAnOpenPreviewIsAuthorisedAgainWhileItStreams(t *testing.T) {
 	}
 }
 
-// A REVOCATION ENDS A RESPONSE TO A BROWSER THAT STOPPED READING: the write blocked on
-// the browser is interrupted, so the request gives back what it held.
-func TestARevokedPreviewEndsAWriteToABrowserThatStoppedReading(t *testing.T) {
+// A REVOCATION, AND A MOVE, EACH END A RESPONSE TO A BROWSER THAT STOPPED READING: the
+// write blocked on the browser is interrupted, so the request gives back what it held.
+func TestAnEndedPreviewEndsAWriteToABrowserThatStoppedReading(t *testing.T) {
 	t.Parallel()
 
-	pr := newPreviewRig(t)
-	cookie := pr.openPreview(pr.signIn())
+	for name, end := range map[string]func(pr *previewRig){
+		"revoked": func(pr *previewRig) { pr.srv.drop(pr.store.only().ID) },
+		"moved":   func(pr *previewRig) { pr.source.moved() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-	pr.source.setGuest(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		chunk := make([]byte, 64<<10)
+			pr := newPreviewRig(t)
+			cookie := pr.openPreview(pr.signIn())
 
-		for {
-			if _, err := w.Write(chunk); err != nil {
-				return
+			pr.source.setGuest(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				chunk := make([]byte, 64<<10)
+
+				for {
+					if _, err := w.Write(chunk); err != nil {
+						return
+					}
+				}
+			}))
+
+			returned := make(chan struct{})
+			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				defer close(returned)
+
+				pr.h.ServeHTTP(w, req)
+			}))
+			stalls := &stallingListener{Listener: srv.Listener, blocked: make(chan struct{})}
+			srv.Listener = stalls
+			srv.Start()
+			t.Cleanup(srv.Close)
+
+			conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
 			}
-		}
-	}))
+			t.Cleanup(func() { _ = conn.Close() }) //nolint:errcheck // the test's own end
 
-	returned := make(chan struct{})
-	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		defer close(returned)
+			if _, err := io.WriteString(conn, "GET /flood HTTP/1.1\r\nHost: "+previewHostOf(3000, aWorkspace)+
+				"\r\nCookie: "+cookie.Name+"="+cookie.Value+"\r\n\r\n"); err != nil {
+				t.Fatal(err)
+			}
 
-		pr.h.ServeHTTP(w, req)
-	}))
-	stalls := &stallingListener{Listener: srv.Listener, blocked: make(chan struct{})}
-	srv.Listener = stalls
-	srv.Start()
-	t.Cleanup(srv.Close)
+			select {
+			case <-stalls.blocked:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the response never reached the browser that stopped reading")
+			}
 
-	conn, err := net.Dial("tcp", srv.Listener.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = conn.Close() }) //nolint:errcheck // the test's own end
+			end(pr)
 
-	if _, err := io.WriteString(conn, "GET /flood HTTP/1.1\r\nHost: "+previewHostOf(3000, aWorkspace)+"\r\nCookie: "+
-		cookie.Name+"="+cookie.Value+"\r\n\r\n"); err != nil {
-		t.Fatal(err)
-	}
-
-	select {
-	case <-stalls.blocked:
-	case <-time.After(10 * time.Second):
-		t.Fatal("the response never reached the browser that stopped reading")
-	}
-
-	pr.srv.drop(pr.store.only().ID)
-
-	select {
-	case <-returned:
-	case <-time.After(10 * time.Second):
-		t.Fatal("a revoked preview went on writing to a browser that stopped reading")
+			select {
+			case <-returned:
+			case <-time.After(10 * time.Second):
+				t.Fatalf("%s: a preview went on writing to a browser that stopped reading", name)
+			}
+		})
 	}
 }
 

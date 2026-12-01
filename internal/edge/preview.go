@@ -277,10 +277,14 @@ func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request, host stri
 		return
 	}
 
-	// THE REQUEST ENDS WITH ITS GRANT, and every connection it was sent on with its
-	// binding (dialPreview), so a revocation and a move each end what is streaming.
+	// THE REQUEST ENDS WITH ITS GRANT AND ITS BINDING, so a revocation and a move each
+	// end what is streaming, a write blocked on the browser included (endWith); every
+	// connection it was sent on ends with its binding too (dialPreview).
 	ctx, cancel := grant.Bind(r.Context())
 	defer cancel()
+
+	stopBinding := context.AfterFunc(b.life, cancel)
+	defer stopBinding()
 
 	// NO PREVIEW IS SERVED UNDER A GRANT ALREADY OVER: Bind ends the request a moment
 	// later, and nothing is sent to the guest meanwhile.
@@ -644,7 +648,10 @@ func (s *Server) bindPreview(ctx context.Context, ps *previewSession, g *webauth
 		MaxIdleConnsPerHost:    previewStreams,
 		IdleConnTimeout:        90 * time.Second,
 		MaxResponseHeaderBytes: previewHeaderBytes,
-		ResponseHeaderTimeout:  previewHeaderWait,
+		// A DIAL OUTLIVES THE REQUEST THAT ASKED FOR IT, to be pooled, so the binding's
+		// streams are bounded here as well as by the requests it runs.
+		MaxConnsPerHost:       previewStreams,
+		ResponseHeaderTimeout: previewHeaderWait,
 	}
 	ps.binding = b
 
