@@ -37,7 +37,7 @@ func TestTheGateRefusesAnImageWithoutTheGitHubCLI(t *testing.T) {
 			}
 
 			if tc.gh != 0 {
-				if err := os.WriteFile(filepath.Join(root, "usr", "bin", "gh"), []byte("#!/bin/sh\n"), tc.gh); err != nil {
+				if err := forkSafeWriteFile(filepath.Join(root, "usr", "bin", "gh"), []byte("#!/bin/sh\n"), tc.gh); err != nil {
 					t.Fatal(err)
 				}
 			}

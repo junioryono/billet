@@ -195,7 +195,7 @@ func TestAFirecrackerNodesCacheStoreChecksGenerations(t *testing.T) {
 	// stubs stand in for them here, which t.Setenv refuses in a parallel test.
 	dir := t.TempDir()
 	for _, name := range []string{"rbd", "ceph"} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil {
+		if err := forkSafeWriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}

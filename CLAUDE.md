@@ -62,7 +62,7 @@ Never hard-wrap prose at a column. Every paragraph in a `.md` or `.txt` file, a 
 | `terraform/modules` | The AWS infrastructure modules. |
 | `actions/` | The published Actions: `stickydisk`, `setup-docker-builder`, `stop-docker-builder`, `build-push-action`, and `converge-fleet`, which runs the collection from its own checkout. |
 | `scripts/` | Guest image and kernel builds, the AMI builds (`ami/`, and `windows/`, the PowerShell a Windows AMI's build runs), release tooling, `install.sh`, rehearsals, repository gates, and the Go tests that execute those scripts. |
-| `tools/lint` | billet's own analyzers (`parallelshared`, `rawsql`), a nested module so `go/analysis` never ships in the binary. |
+| `tools/lint` | billet's own analyzers (`forksafe`, `parallelshared`, `rawsql`), a nested module so `go/analysis` never ships in the binary. |
 | `docs/` | The Sphinx site: getting started, concepts, deploying, operating, reference (CLI, configuration, decisions, records). |
 
 Layering is enforced by `depguard` in `.golangci.yml`, not by convention: `config` imports nothing; `provider` and `store` are siblings below the scheduler and import neither each other nor `server`, `node` or `cmd`; the ledger writers (`state`, `alloc`, `rollout`) reach no network, no subprocess and no upper layer.

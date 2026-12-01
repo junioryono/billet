@@ -12,7 +12,7 @@ Or by hand, from the repository root:
 
 ```bash
 (cd tools/lint && go build -o /tmp/billetlint ./cmd/billetlint)
-/tmp/billetlint -parallelshared -rawsql ./... 2>&1
+/tmp/billetlint -forksafe -parallelshared -rawsql ./... 2>&1
 ```
 
 Diagnostics go to **stderr** (standard `go/analysis` behaviour), so pipe with `2>&1` when grepping.
@@ -54,6 +54,29 @@ Writes include assignment, `++`/`--`, `delete` and `clear` — the last two bein
 - **Anything declared inside a `for` or `range`.** Go 1.22 gives each iteration its own copy, so the table-driven pattern shares nothing.
 - **Writes through a pointer handed to another function**, and `go func(){}` inside a test body. That is the race detector's job.
 - **Reads.** Two parallel subtests reading one map is fine.
+
+### `forksafe`
+
+Reports a test that **writes an executable without holding `syscall.ForkLock`**.
+
+Between the open and the close of `os.WriteFile`, a fork in any other parallel test inherits the write descriptor, and until that child execs, exec of the file fails with ETXTBSY, "text file busy" (Go issue 22315). A shell that meets it on a shebang answers 126; one that meets it on a command name carries on down `PATH` to the real binary, so the test fails for nothing or passes against something else. `syscall`'s forkExec, which every `os/exec` start goes through, holds `syscall.ForkLock` while it creates the child, so a write made under that lock is copied by no such child. Every package whose tests write an executable does it through its own `forkSafeWriteFile` (`forksafe_test.go` or `forksafe_ext_test.go`), and main's CI run 46410429126 (2026-11-30) failed on a test that did not (#995).
+
+In `_test.go` files, it reports a call to `os.WriteFile` or `os.OpenFile`, resolved by type, when:
+
+- its mode is a constant with any execute bit set (`0o700`, `0o744`, `os.ModePerm`, `fs.FileMode(0o755)`);
+- its mode is **not a constant**, because a helper that takes the mode as a parameter is how a bare executable write hides, and could-not-tell is never safe;
+- either function is **taken as a value**, because its mode is then chosen wherever it is called.
+
+**The exemption is the lock, not a name.** A write passes when its innermost enclosing function has called `syscall.ForkLock.Lock()` in an earlier top-level statement with no plain `syscall.ForkLock.Unlock()` since (a deferred Unlock leaves it held). So `forkSafeWriteFile` passes because it locks, a helper of that name that forgot to lock is reported, and a stub writer of another name that locks, writes and unlocks passes. A function literal is its own function: a closure handed to `t.Cleanup` or a goroutine runs after its parent's lock is gone.
+
+A helper that writes data with a variable mode refuses an execute bit at run time and carries `//billet:ignore forksafe // <why>` naming that refusal.
+
+**Deliberately out of scope:**
+
+- Files other than `_test.go` ones, and generated files.
+- `os.Create` followed by `os.Chmod`. The same race holds, nothing in billet's tests does it, and following a path from the write to the chmod is not this analyzer.
+- Whether an `os.OpenFile` under the lock keeps it until `Close`. The fix it points to is `forkSafeWriteFile`, which cannot get that wrong.
+- A raw or native fork that does not take `syscall.ForkLock`.
 
 ### `rawsql`
 

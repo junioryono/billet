@@ -306,13 +306,14 @@ func TestTheAnchorProofRefusesABundleWithoutTheAnchor(t *testing.T) {
 					t.Fatalf("make the bundle a symlink loop: %v", err)
 				}
 			default:
-				mode := os.FileMode(0o600)
-				if tc.unreadableBundle {
-					mode = 0o000
+				if err := os.WriteFile(bundlePath, []byte(tc.bundle), 0o600); err != nil {
+					t.Fatalf("write bundle: %v", err)
 				}
 
-				if err := os.WriteFile(bundlePath, []byte(tc.bundle), mode); err != nil {
-					t.Fatalf("write bundle: %v", err)
+				if tc.unreadableBundle {
+					if err := os.Chmod(bundlePath, 0o000); err != nil {
+						t.Fatalf("make the bundle unreadable: %v", err)
+					}
 				}
 			}
 

@@ -57,10 +57,16 @@ func variableLine(line, suffix, drop, wrong string) string {
 	}
 }
 
-// writeFile writes a fixture file with a mode.
+// writeFile writes a fixture file with a mode. It refuses an executable mode,
+// which writeExecutableFile writes under the fork lock.
 func writeFile(t *testing.T, path, body string, mode os.FileMode) {
 	t.Helper()
 
+	if mode&0o111 != 0 {
+		t.Fatalf("write %s: mode %#o is executable; write it with writeExecutableFile", path, mode)
+	}
+
+	//billet:ignore forksafe // the mode is refused above when it has an execute bit, so this writes data only
 	if err := os.WriteFile(path, []byte(body), mode); err != nil {
 		t.Fatalf("write %s: %v", path, err)
 	}
@@ -470,7 +476,7 @@ func (p verifyProbe) run(t *testing.T) (report map[string]string, stdout string)
 			t.Fatal(err)
 		}
 
-		writeFile(t, croot+stray, "#!/bin/sh\nexit 0\n", 0o755)
+		writeExecutableFile(t, croot+stray, "#!/bin/sh\nexit 0\n")
 	}
 
 	// THE GUEST HALF OF EVERY CACHE, as the build installs it, unless a case says.

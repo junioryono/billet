@@ -2,6 +2,7 @@ package flows
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -81,6 +82,11 @@ func TestEnableSaysWhatItTurnedOnWhenALaterWriteFails(t *testing.T) {
 			return errors.New("read-only file system")
 		}
 
+		if mode&0o111 != 0 {
+			return fmt.Errorf("%s: mode %#o is executable, and no switch is", path, mode)
+		}
+
+		//billet:ignore forksafe // the mode is refused above when it has an execute bit, so this writes data only
 		return os.WriteFile(path, data, mode)
 	})
 
