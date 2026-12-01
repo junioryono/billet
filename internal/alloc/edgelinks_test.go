@@ -764,3 +764,32 @@ func TestNoLinkIsWrittenForASubjectHoldingANul(t *testing.T) {
 		t.Errorf("a link for a subject holding a NUL = %v; want it refused", err)
 	}
 }
+
+// THE HOUR IS COUNTED BY WHEN EACH SESSION WAS WRITTEN: a request stamped before
+// it waited for the writer is counted from when the writer took it, so the bound
+// holds over any hour of admissions.
+func TestTheHourIsCountedFromEachAdmission(t *testing.T) {
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	a := quarantineFleet(t, &now)
+
+	requested := now
+	now = now.Add(2 * time.Minute) // the writer took each two minutes after its request
+	for n := range MaxAssertionSessionsPerHour {
+		s := issuerSessionFor(fmt.Sprintf("%032x", n+1), accessIssuer, "s-1", requested)
+		s.ByAssertion = true
+		if err := a.CreateEdgeSession(t.Context(), s); err != nil {
+			t.Fatalf("session %d: %v", n+1, err)
+		}
+		if ok, err := a.EndEdgeSession(t.Context(), s.ID, EdgeSignedOut, "s-1"); err != nil || !ok {
+			t.Fatalf("sign-out %d = %v, %v", n+1, ok, err)
+		}
+	}
+
+	// FIFTY-NINE MINUTES AFTER THE ADMISSIONS, sixty-one after the requests.
+	now = now.Add(59 * time.Minute)
+	next := issuerSessionFor(fmt.Sprintf("%032x", 500), accessIssuer, "s-1", now)
+	next.ByAssertion = true
+	if err := a.CreateEdgeSession(t.Context(), next); !errors.Is(err, ErrTooManyEdgeSessions) {
+		t.Errorf("a sign-in fifty-nine minutes after the hour's admissions = %v; want ErrTooManyEdgeSessions", err)
+	}
+}

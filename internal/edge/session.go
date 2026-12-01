@@ -339,6 +339,15 @@ func (s *Server) sessionOnce(r *http.Request, token webauth.Secret,
 		}
 	}
 
+	// ADMITTED UNDER THE EDGE'S LOCK, LAST, after the proxy's token was verified,
+	// which takes time: an issuer's session is not served once its person was
+	// marked unsettled or the session barred meanwhile, nor on a grant this
+	// process no longer holds for it (one unknownOutcome took, and ends just after
+	// the lock is released).
+	if refused, again := s.admitted(&row, l); refused != nil || again {
+		return nil, "", time.Time{}, refused, again
+	}
+
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
@@ -350,6 +359,27 @@ func (s *Server) sessionOnce(r *http.Request, token webauth.Secret,
 	}
 
 	return l.grant, row.CSRFHash, until, nil, false
+}
+
+// admitted is a request's last admission for an issuer's session, under s.mu: a
+// refusal for a person unsettled or a session barred, and again for a grant no
+// longer the one held, which the request reads its row to rebuild.
+func (s *Server) admitted(row *Session, l *live) (*refusal, bool) {
+	if row.Kind != webauth.KindOIDC {
+		return nil, false
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, unsettled := s.unsettled[subjectKey(row.Issuer, row.Subject)]; unsettled {
+		return refuseUnavailable, false
+	}
+	if until, barred := s.barred[row.ID]; barred && until.After(s.opts.Now()) {
+		return refuseSignInAgain, false
+	}
+
+	return nil, s.live[row.ID] != l
 }
 
 // generation is how many invalidations this process has recorded.
@@ -430,17 +460,11 @@ func (s *Server) invalidatedSince(gen uint64, row *Session) bool {
 		s.invalidated["subject\x00"+subjectKey(row.Issuer, row.Subject)].gen > gen
 }
 
-// barLocked keeps this process from serving session id again before until, and
-// forgets the bars that have run out; under s.mu.
+// barLocked keeps this process from serving session id again before until, under
+// s.mu; pruneRecords forgets the bars that have run out.
 func (s *Server) barLocked(id string, until time.Time) {
-	now := s.opts.Now()
 	if s.barred == nil {
 		s.barred = make(map[string]time.Time)
-	}
-	for k, t := range s.barred {
-		if !t.After(now) {
-			delete(s.barred, k)
-		}
 	}
 	s.barred[id] = until
 }
@@ -484,6 +508,12 @@ func (s *Server) pruneRecords() {
 		s.invalidated = kept
 	}
 	s.invalidatedPruneAt = 2 * len(s.invalidated)
+
+	for k, t := range s.barred {
+		if !t.After(now) {
+			delete(s.barred, k)
+		}
+	}
 
 	seen := make(map[string]time.Time)
 	for k, t := range s.seen {

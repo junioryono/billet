@@ -179,18 +179,20 @@ func (s *Server) linkStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// AGAIN AFTER THE FORM WAS READ, which a slow body can stretch: no flow is begun
-	// for a grant that ended, or a proxy token that expired, meanwhile.
-	// THE TOKEN FIRST: a token that lapsed with the grant it made is the token's
-	// expiry, not a grant some other change ended.
+	// AGAIN AFTER THE FORM WAS READ, which a slow body can stretch, and under the
+	// edge's lock as the callback's write is: no flow is begun for a proxy token
+	// that expired, a grant that ended, a session barred or a person unsettled
+	// meanwhile. THE TOKEN FIRST: a token that lapsed with the grant it made is the
+	// token's expiry, not a grant some other change ended.
 	switch {
 	case !until.IsZero() && !until.After(s.opts.Now()):
 		refuseProxyToken.write(w, s.cookies)
 
 		return
-	case !g.Holds():
+	case !s.admitsLink(g):
 		// THE GRANT ENDED, which a link or a rename does to a session that still
-		// stands: the request is refused as one to make again, and the cookies stay.
+		// stands, or the person is unsettled: the request is refused as one to make
+		// again, and the cookies stay.
 		refuseUnavailable.write(w, s.cookies)
 
 		return
@@ -266,6 +268,13 @@ func (s *Server) linkCallback(w http.ResponseWriter, r *http.Request, st signInS
 	if err != nil {
 		refuse("what the account may see could not be read from GitHub", err, github.ErrSignInAgain,
 			github.ErrTooManyRepositories)
+
+		return
+	}
+	// THE DEADLINE AGAIN, after a read that succeeded as it passed: the request is
+	// answered as the token's, not by what GitHub said.
+	if !until.IsZero() && !until.After(s.opts.Now()) {
+		refuseProxyToken.write(w, s.cookies)
 
 		return
 	}

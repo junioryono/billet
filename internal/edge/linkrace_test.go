@@ -6,10 +6,13 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/junioryono/billet/internal/github"
 	"github.com/junioryono/billet/internal/oidc"
 	"github.com/junioryono/billet/internal/webauth"
 )
@@ -1122,12 +1125,17 @@ func TestALinkIsNotWrittenForAPersonUnsettledMeanwhile(t *testing.T) {
 		signin, state := r.beginLink(b)
 
 		gate, listing := make(chan struct{}), make(chan struct{}, 1)
+		var release sync.Once
 		r.gh.mu.Lock()
 		r.gh.gate, r.gh.listing = gate, listing
 		r.gh.mu.Unlock()
 
 		done := make(chan *httptest.ResponseRecorder, 1)
 		go func() { done <- r.finishLink(b, "tok-ursula", signin, state) }()
+		t.Cleanup(func() {
+			release.Do(func() { close(gate) })
+			<-done
+		})
 		select {
 		case <-listing:
 		case <-time.After(10 * time.Second):
@@ -1138,11 +1146,12 @@ func TestALinkIsNotWrittenForAPersonUnsettledMeanwhile(t *testing.T) {
 		r.srv.mu.Lock()
 		r.srv.unsettled = map[string]map[string]bool{subjectKey(accessIssuer, "u-1"): {"another": true}}
 		r.srv.mu.Unlock()
-		close(gate)
+		release.Do(func() { close(gate) })
 
 		var rec *httptest.ResponseRecorder
 		select {
 		case rec = <-done:
+			done <- rec // for the cleanup's join
 		case <-time.After(10 * time.Second):
 			t.Fatal("the callback never answered")
 		}
@@ -1351,5 +1360,169 @@ func TestAStartIsRefusedWhenItsTokenExpiredWhileRead(t *testing.T) {
 	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "already expired") {
 		t.Errorf("a start whose token expired while its row was read: %d %s; want refused as expired", rec.Code,
 			rec.Body)
+	}
+}
+
+// AN ISSUER'S SESSION IS ADMITTED UNDER THE EDGE'S LOCK, LAST: a request whose
+// person is marked unsettled while its proxy token is verified, the grant it was
+// read with taken but not yet ended, reaches no handler; it is answered 503 with
+// the cookies kept.
+func TestARequestIsNotServedOncePersonIsUnsettledMidway(t *testing.T) {
+	t.Parallel()
+
+	r := newProxyRig(t)
+	b := r.proxySignIn("tok-ursula")
+	id := r.sessionIDOf(b)
+	if rec := r.do(http.MethodGet, "/api/v1/who", both(b, "tok-ursula")); rec.Code != http.StatusOK {
+		t.Fatalf("the session before: %d %s", rec.Code, rec.Body)
+	}
+
+	r.proxy.set(func(f *tokenIssuer) {
+		f.during = func() {
+			// WHAT unknownOutcome DOES UNDER ITS LOCK, the grant not yet ended.
+			r.srv.mu.Lock()
+			r.srv.unsettled = map[string]map[string]bool{subjectKey(accessIssuer, "u-1"): {"another": true}}
+			delete(r.srv.live, id)
+			r.srv.mu.Unlock()
+		}
+	})
+
+	rec := r.do(http.MethodGet, "/api/v1/who", both(b, "tok-ursula"))
+	if rec.Code != http.StatusServiceUnavailable || strings.Contains(rec.Body.String(), `"subject"`) ||
+		len(cookiesOf(rec)) != 0 {
+		t.Errorf("a request whose person was unsettled while it was verified: %d %s, cookies %v; want 503 from no "+
+			"handler, the cookies kept", rec.Code, rec.Body, cookiesOf(rec))
+	}
+}
+
+// A LINK CALLBACK WHOSE GITHUB READ SUCCEEDED AS THE PROXY'S TOKEN EXPIRED is
+// answered as the token's expiry, before what GitHub said is weighed.
+func TestASuccessfulReadPastTheTokenIsTheTokens(t *testing.T) {
+	t.Parallel()
+
+	r := newProxyRig(t)
+	b := r.proxySignIn("tok-ursula")
+	r.proxy.set(func(f *tokenIssuer) {
+		f.tokens["tok-brief"] = oidc.Claims{Subject: "u-1", Expiry: r.clock.Now().Add(time.Minute)}
+	})
+	signin, state := r.beginLink(b)
+	// WHAT GITHUB SAYS WOULD OTHERWISE DECIDE: the account sees nothing served.
+	r.gh.mu.Lock()
+	r.gh.repos = []string{"initech/unserved"}
+	r.gh.mu.Unlock()
+
+	gate, listing := make(chan struct{}), make(chan struct{}, 1)
+	var release sync.Once
+	r.gh.mu.Lock()
+	r.gh.gate, r.gh.listing = gate, listing
+	r.gh.mu.Unlock()
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- r.finishLink(b, "tok-brief", signin, state) }()
+	t.Cleanup(func() {
+		release.Do(func() { close(gate) })
+	})
+	select {
+	case <-listing:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the callback never asked GitHub")
+	}
+	r.clock.advance(2 * time.Minute)
+	release.Do(func() { close(gate) })
+
+	select {
+	case rec := <-done:
+		if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), "not one its issuer vouches for") {
+			t.Errorf("a callback whose read succeeded past its token: %d %s; want the token's expiry", rec.Code,
+				rec.Body)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the callback never answered")
+	}
+}
+
+// A SIGN-IN WHOSE EXPIRY HAS COME WHEN ITS SESSION IS WRITTEN is told to sign in
+// again, never that the ledger is away.
+func TestASignInExpiredAtItsWriteIsToldSo(t *testing.T) {
+	t.Parallel()
+
+	r := newProxyRig(t)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/auth/oidc/access/start", http.NoBody)
+	p := webauth.Principal{Kind: webauth.KindOIDC, Issuer: accessIssuer, Subject: "u-1"}
+	r.srv.startSession(rec, req, p, webauth.NewScope(nil, []string{"acme/infra"}), r.clock.Now(),
+		github.UserToken{}, "/", making{carryLink: true, byAssertion: true})
+	if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), "sign in again") ||
+		r.store.created != 0 {
+		t.Errorf("a sign-in whose expiry has come: %d %s, %d written; want 401, nothing written", rec.Code, rec.Body,
+			r.store.created)
+	}
+}
+
+// A BAR THAT HAS RUN OUT IS FORGOTTEN BY THE WATCH'S PASS, and inserting one
+// walks nothing.
+func TestARunOutBarIsForgotten(t *testing.T) {
+	t.Parallel()
+
+	r := newProxyRig(t)
+	r.srv.mu.Lock()
+	r.srv.barLocked("old", r.clock.Now().Add(time.Minute))
+	r.srv.mu.Unlock()
+	r.clock.advance(2 * time.Minute)
+	r.srv.pruneRecords()
+
+	r.srv.mu.Lock()
+	defer r.srv.mu.Unlock()
+	if _, ok := r.srv.barred["old"]; ok {
+		t.Error("a bar that ran out was kept")
+	}
+}
+
+// ANOTHER ROUTE'S CALLBACK LEAVES A FLOW'S COOKIE: a GitHub callback reached while
+// the browser holds a link flow's cookie answers that it was not begun here, and
+// the link flow still finishes.
+func TestAnotherRoutesCallbackLeavesTheCookie(t *testing.T) {
+	t.Parallel()
+
+	r := newProxyRig(t)
+	b := r.proxySignIn("tok-ursula")
+	signin, state := r.beginLink(b)
+
+	rec := r.do(http.MethodGet, "/auth/oidc/corp/callback?code=x&state="+url.QueryEscape(state),
+		func(req *http.Request) { req.AddCookie(signin) })
+	if cookiesOf(rec)["__Host-billet-signin"] != nil {
+		t.Errorf("another route's callback cleared the link flow's cookie: %d %s", rec.Code, rec.Body)
+	}
+	if rec := r.finishLink(b, "tok-ursula", signin, state); rec.Code != http.StatusSeeOther {
+		t.Errorf("the link flow after another route's callback: %d %s; want it to finish", rec.Code, rec.Body)
+	}
+}
+
+// A GRANT TAKEN FROM THE EDGE WHILE ITS REQUEST WAS VERIFIED, not yet ended, is
+// not the one the request is served on: the request reads its row again and is
+// served as the row now says.
+func TestARequestIsServedOnTheGrantHeldNow(t *testing.T) {
+	t.Parallel()
+
+	r := newProxyRig(t)
+	b := r.proxySignIn("tok-ursula")
+	id := r.sessionIDOf(b)
+	if rec := r.do(http.MethodGet, "/api/v1/who", both(b, "tok-ursula")); rec.Code != http.StatusOK {
+		t.Fatalf("the session before: %d %s", rec.Code, rec.Body)
+	}
+
+	r.proxy.set(func(f *tokenIssuer) {
+		f.during = func() {
+			// A LINK COMMITTED, AND ITS GRANT TAKEN UNDER THE LOCK, not yet ended.
+			r.linkAs(id, GitHubLink{ID: 1001, Login: "octocat"})
+			r.srv.mu.Lock()
+			r.srv.invalidate("", subjectKey(accessIssuer, "u-1"))
+			delete(r.srv.live, id)
+			r.srv.mu.Unlock()
+		}
+	})
+
+	who := whoIs(t, r.do(http.MethodGet, "/api/v1/who", both(b, "tok-ursula")).Result())
+	if who["github"] != "octocat" {
+		t.Errorf("a request whose grant was taken while it was verified is %v; want the row's person now", who)
 	}
 }

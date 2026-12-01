@@ -60,6 +60,17 @@ func (s *Server) seal(st signInState) (string, error) {
 // for none, one this process did not seal, one of another flow, or one past its
 // life.
 func (s *Server) unseal(r *http.Request, flows ...string) (signInState, bool) {
+	st, ok := s.unsealAny(r)
+	if !ok || !slices.Contains(flows, st.Flow) {
+		return signInState{}, false
+	}
+
+	return st, true
+}
+
+// unsealAny is the sign-in state a request's cookie holds, whatever its flow:
+// false for none, one this process did not seal, or one past its life.
+func (s *Server) unsealAny(r *http.Request) (signInState, bool) {
 	raw, ok := s.cookies.SignInState(r)
 	if !ok {
 		return signInState{}, false
@@ -83,7 +94,7 @@ func (s *Server) unseal(r *http.Request, flows ...string) (signInState, bool) {
 	}
 
 	var st signInState
-	if json.Unmarshal(payload, &st) != nil || !slices.Contains(flows, st.Flow) || s.opts.Now().Unix() > st.Expires {
+	if json.Unmarshal(payload, &st) != nil || s.opts.Now().Unix() > st.Expires {
 		return signInState{}, false
 	}
 
@@ -142,7 +153,7 @@ func (s *Server) returned(w http.ResponseWriter, r *http.Request, flows ...strin
 	// otherwise fail too.
 	stateMatches := ok && len(q["state"]) == 1 &&
 		webauth.SameHash(webauth.HashOf(q.Get("state")), webauth.HashOf(st.State))
-	if !ok || stateMatches {
+	if (!ok && !s.anotherFlows(r, flows...)) || stateMatches {
 		http.SetCookie(w, s.cookies.ClearSignIn())
 	}
 
@@ -161,6 +172,15 @@ func (s *Server) returned(w http.ResponseWriter, r *http.Request, flows ...strin
 	}
 
 	return signInState{}, "", false
+}
+
+// anotherFlows says the request's sign-in cookie is a valid one, sealed here and
+// not yet expired, for a flow none of flows names: another route's, which this
+// callback leaves for the callback it belongs to.
+func (s *Server) anotherFlows(r *http.Request, flows ...string) bool {
+	st, ok := s.unsealAny(r)
+
+	return ok && !slices.Contains(flows, st.Flow)
 }
 
 // githubStart sends a browser to GitHub to sign in with the sign-in App.
@@ -379,6 +399,15 @@ func (s *Server) startSession(w http.ResponseWriter, r *http.Request, p webauth.
 ) {
 	now := s.opts.Now()
 
+	// A SIGN-IN WHOSE EXPIRY HAS COME is told so, never as the ledger away: what
+	// proved it lapsed while it was being kept.
+	if !expires.After(now) {
+		api.WriteError(w, http.StatusUnauthorized, api.CodeUnauthenticated,
+			"the sign-in expired before it could be kept; sign in again")
+
+		return
+	}
+
 	id, err1 := webauth.NewSessionID()
 	secret, err2 := webauth.NewSecret()
 	csrf, err3 := webauth.NewSecret()
@@ -392,15 +421,25 @@ func (s *Server) startSession(w http.ResponseWriter, r *http.Request, p webauth.
 		Subject: p.Subject, SubjectID: p.SubjectID, DisplayName: p.DisplayName, CreatedAt: now, ExpiresAt: expires,
 		ByAssertion: how.byAssertion}
 
+	// WRITTEN NO LATER THAN THE SESSION'S EXPIRY, and within a budget of its own:
+	// a sign-in does not wait on the ledger past what proved it.
+	write, cancelWrite := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancelWrite()
+	write, cancelExpiry := context.WithDeadline(write, expires)
+	defer cancelExpiry()
+
 	var err error
 	if how.carryLink {
 		var linked GitHubLink
-		linked, err = s.opts.Store.CreateLinked(r.Context(), row)
+		linked, err = s.opts.Store.CreateLinked(write, row)
 		if err == nil && linked.ID > 0 {
 			p.LinkedID, p.LinkedLogin = strconv.FormatInt(linked.ID, 10), linked.Login
 		}
 	} else {
-		err = s.opts.Store.Create(r.Context(), row)
+		err = s.opts.Store.Create(write, row)
+	}
+	if err != nil && !errors.Is(err, ErrTooManySessions) && !expires.After(s.opts.Now()) {
+		err = ErrSessionExpired
 	}
 	if errors.Is(err, ErrSessionExpired) {
 		api.WriteError(w, http.StatusUnauthorized, api.CodeUnauthenticated,

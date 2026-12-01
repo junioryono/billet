@@ -167,7 +167,8 @@ const (
 // ErrTooManyEdgeSessions is a subject past either bound.
 var ErrTooManyEdgeSessions = errors.New("alloc: this person holds, or has made, as many sessions as one may")
 
-// createEdgeSession writes one session inside tx, carrying link, which is the
+// createEdgeSession writes one session inside tx, stamped with the writer's time
+// at, which its bounds are counted at too, carrying link, which is the
 // zero link or one this transaction read from the ledger, and nothing a caller
 // said. A session a proxy's assertion made is refused, ErrTooManyEdgeSessions,
 // once its subject holds MaxAssertionSessions standing or made
@@ -199,7 +200,7 @@ func createEdgeSession(ctx context.Context, tx *sql.Tx, s NewEdgeSession, link E
 	if err := state.WriteQueries(tx).CreateEdgeSession(ctx, ledgerdb.CreateEdgeSessionParams{
 		SessionID: s.ID, TokenHash: s.TokenHash, CsrfHash: s.CSRFHash, Kind: string(s.Kind),
 		Issuer: s.Issuer, Subject: s.Subject, SubjectID: s.SubjectID, DisplayName: s.DisplayName,
-		CreatedAt: ts(s.CreatedAt), ExpiresAt: ts(s.ExpiresAt), LinkedID: link.GitHubID,
+		CreatedAt: ts(at), ExpiresAt: ts(s.ExpiresAt), LinkedID: link.GitHubID,
 		LinkedLogin: link.GitHubLogin, ByAssertion: byAssertion,
 	}); err != nil {
 		return fmt.Errorf("alloc: write a session: %w", err)
