@@ -127,7 +127,7 @@ func cmdJobsRightsize(ctx context.Context, env cli.Env, args []string) error {
 	// --rightsize` reads the JSON back, and a report cut short is not one a workflow
 	// may be moved on. A run interrupted after its last read is cut short too.
 	progress := newRightsizeProgress(time.Now())
-	stopReporting := progress.report(env.Stderr, rightsizeProgressEvery)
+	stopReporting := progress.report(env.Stderr)
 	report, err := readRightsize(ctx, *cfgPath, cfg.Tiers, since, progress)
 	stopReporting()
 	if err == nil {
@@ -285,11 +285,21 @@ func buildRightsize(ctx context.Context, a *alloc.Allocator, tiers []config.Tier
 		}
 	}
 
+	// THE DETAIL IS READ FROM THE OLDEST RUN WANTED, not from the window's start: a
+	// window JobFacts cut short, and the history before the runs that count, hold
+	// rows that cannot change the report.
+	detailFrom := until
+	for _, f := range wanted {
+		if f.StartedAt.Before(detailFrom) {
+			detailFrom = f.StartedAt
+		}
+	}
+
 	progress.toRead(len(wanted))
 	read := make(map[string]rightsizeRead, len(wanted))
 	if len(wanted) > 0 {
 		progress.enter(rightsizeReading)
-		if err := a.JobDetails(ctx, from, until, func(d *alloc.JobDetail) error {
+		if err := a.JobDetails(ctx, detailFrom, until, func(d *alloc.JobDetail) error {
 			f, ok := wanted[d.LeaseID]
 			if !ok {
 				return nil

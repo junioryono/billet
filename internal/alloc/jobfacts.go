@@ -289,8 +289,9 @@ func (a *Allocator) jobDetails(ctx context.Context, from, until time.Time, page 
 			}
 		}
 
+		// The last page: a caller stopped during it is stopped, not done.
 		if len(rows) < page {
-			return nil
+			return ctx.Err()
 		}
 
 		last := &rows[len(rows)-1]

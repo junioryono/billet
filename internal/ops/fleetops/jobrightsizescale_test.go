@@ -85,10 +85,13 @@ func referenceGuestReport(t *testing.T, rng *rand.Rand, samples int) []byte {
 			DiskReadBytes: disk, DiskWriteBytes: disk / 2, NetRxBytes: net, NetTxBytes: net / 3})
 		if k%2 == 1 {
 			var rows []guestreport.ProcessRow
-			for i := range 24 {
+			// Twenty names a sample, as the agent keeps, each holding much the same
+			// memory from one sample to the next, which is what lets a real report of
+			// 2,580 samples fit the ledger's bound unhalved.
+			for i := range 20 {
 				rows = append(rows, guestreport.ProcessRow{Name: fmt.Sprintf("proc-%02d", i),
-					ProcessUsage: guestreport.ProcessUsage{Procs: 1 + rng.Int64N(4), CPUTicks: rng.Int64N(200),
-						RSSBytes: rng.Int64N(1 << 30), ReadBytes: rng.Int64N(1 << 20), WriteBytes: rng.Int64N(1 << 20)}})
+					ProcessUsage: guestreport.ProcessUsage{Procs: 1, CPUTicks: rng.Int64N(40),
+						RSSBytes: int64(i+1) << 24, ReadBytes: rng.Int64N(4) << 12}})
 			}
 			kept, other, err := guestreport.Fold(rows)
 			if err != nil {
@@ -101,9 +104,13 @@ func referenceGuestReport(t *testing.T, rng *rand.Rand, samples int) []byte {
 	if err != nil {
 		t.Fatalf("merge: %v", err)
 	}
-	_, data, err := guestreport.Downsample(merged, alloc.MaxGuestReportBytes)
+	kept, data, err := guestreport.Downsample(merged, alloc.MaxGuestReportBytes)
 	if err != nil {
 		t.Fatalf("encode: %v", err)
+	}
+	// A class halved to fit is a lighter week than the one measured.
+	if len(kept.Samples) != samples {
+		t.Fatalf("a report of %d samples kept %d of them", samples, len(kept.Samples))
 	}
 
 	return data

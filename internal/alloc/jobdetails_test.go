@@ -207,17 +207,26 @@ func TestJobDetailsStopsWhenCancelledMidPage(t *testing.T) {
 		{lease: "second", started: base.Add(-time.Minute), series: true},
 	})
 
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
+	for _, c := range []struct {
+		name string
+		from time.Time
+	}{
+		{"mid-page", base.Add(-time.Hour)},
+		// The window's only row is its last: nothing follows that would notice.
+		{"on the last row", base.Add(-30 * time.Second)},
+	} {
+		ctx, cancel := context.WithCancel(t.Context())
 
-	var visited []string
-	err := a.JobDetails(ctx, base.Add(-time.Hour), base.Add(time.Hour), func(d *JobDetail) error {
-		visited = append(visited, d.LeaseID)
+		var visited []string
+		err := a.JobDetails(ctx, c.from, base.Add(time.Hour), func(d *JobDetail) error {
+			visited = append(visited, d.LeaseID)
+			cancel()
+
+			return nil
+		})
 		cancel()
-
-		return nil
-	})
-	if !errors.Is(err, context.Canceled) || !slices.Equal(visited, []string{"first"}) {
-		t.Errorf("JobDetails = %v after %v, want it cancelled after the first", err, visited)
+		if !errors.Is(err, context.Canceled) || !slices.Equal(visited, []string{"first"}) {
+			t.Errorf("%s: JobDetails = %v after %v, want it cancelled after the first", c.name, err, visited)
+		}
 	}
 }

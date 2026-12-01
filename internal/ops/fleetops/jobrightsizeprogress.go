@@ -15,8 +15,8 @@ import (
 const rightsizeProgressEvery = 5 * time.Second
 
 // rightsizeProgressStopWait is how long stopping the reporter waits for a line it is
-// writing. A stderr nobody reads can hold a write for ever, and the report or the
-// reason the run stopped is not held behind it.
+// writing. A stderr nobody reads can hold a write for ever, and the report on stdout
+// is not held behind it.
 const rightsizeProgressStopWait = time.Second
 
 // What a rightsize run is doing, in the words its progress and its stop say.
@@ -62,17 +62,20 @@ func (p *rightsizeProgress) line(now time.Time) string {
 		p.total.Load())
 }
 
-// report writes the run's line to w every interval until the returned function is
-// called. That returns once nothing more will be written, or after
+// report writes the run's line to w every rightsizeProgressEvery until the returned
+// function is called. That returns once nothing more will be written, or after
 // rightsizeProgressStopWait with a line still being written, which is then the
-// last.
-func (p *rightsizeProgress) report(w io.Writer, interval time.Duration) func() {
+// last: a stop that came while a line was written is seen before another is begun.
+//
+// THE REPORT IS NOT HELD BEHIND A STDERR NOBODY READS, and nor is the return: what
+// the caller then writes to that stderr is its own.
+func (p *rightsizeProgress) report(w io.Writer) func() {
 	done, finished := make(chan struct{}), make(chan struct{})
 
 	go func() {
 		defer close(finished)
 
-		ticker := time.NewTicker(interval)
+		ticker := time.NewTicker(rightsizeProgressEvery)
 		defer ticker.Stop()
 
 		for {
@@ -81,6 +84,12 @@ func (p *rightsizeProgress) report(w io.Writer, interval time.Duration) func() {
 				return
 			case now := <-ticker.C:
 				fmt.Fprintf(w, "billet jobs rightsize: %s\n", p.line(now))
+			}
+
+			select {
+			case <-done:
+				return
+			default:
 			}
 		}
 	}()

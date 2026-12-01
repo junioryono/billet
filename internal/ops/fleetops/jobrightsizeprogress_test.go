@@ -24,7 +24,7 @@ func TestARightsizeRunSaysHowFarItHasReadWhileItReads(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var out bytes.Buffer
 		p := newRightsizeProgress(time.Now())
-		stop := p.report(&out, rightsizeProgressEvery)
+		stop := p.report(&out)
 
 		time.Sleep(rightsizeProgressEvery)
 		synctest.Wait()
@@ -78,7 +78,7 @@ func TestStoppingTheReporterWaitsForItsLineAndNoLonger(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		// A write that ends in half the wait: the stop returns when it does.
 		w := &heldWriter{began: make(chan struct{}, 1), release: make(chan struct{})}
-		stop := newRightsizeProgress(time.Now()).report(w, rightsizeProgressEvery)
+		stop := newRightsizeProgress(time.Now()).report(w)
 		time.Sleep(rightsizeProgressEvery)
 		<-w.began
 		go func() {
@@ -93,7 +93,7 @@ func TestStoppingTheReporterWaitsForItsLineAndNoLonger(t *testing.T) {
 
 		// A write that never ends: the stop returns at its bound.
 		w = &heldWriter{began: make(chan struct{}, 1), release: make(chan struct{})}
-		stop = newRightsizeProgress(time.Now()).report(w, rightsizeProgressEvery)
+		stop = newRightsizeProgress(time.Now()).report(w)
 		time.Sleep(rightsizeProgressEvery)
 		<-w.began
 		start = time.Now()
@@ -103,6 +103,33 @@ func TestStoppingTheReporterWaitsForItsLineAndNoLonger(t *testing.T) {
 		}
 		close(w.release)
 	})
+}
+
+// A STOP THAT CAME WHILE A LINE WAS WRITTEN IS SEEN BEFORE ANOTHER IS BEGUN, even
+// with the next tick already due when the write ends. Go's select picks among ready
+// cases at random, so the case is run often enough that a reporter which did not
+// look for the stop first would be seen to.
+func TestAStoppedReporterBeginsNoLineAfterTheOneItWasWriting(t *testing.T) {
+	for range 20 {
+		synctest.Test(t, func(t *testing.T) {
+			w := &heldWriter{began: make(chan struct{}, 2), release: make(chan struct{})}
+			stop := newRightsizeProgress(time.Now()).report(w)
+			time.Sleep(rightsizeProgressEvery)
+			<-w.began
+			// Held past the next tick, which is then due.
+			time.Sleep(rightsizeProgressEvery + rightsizeProgressStopWait/4)
+			go func() {
+				time.Sleep(rightsizeProgressStopWait / 2)
+				close(w.release)
+			}()
+			stop()
+			time.Sleep(3 * rightsizeProgressEvery)
+			synctest.Wait()
+			if len(w.began) != 0 {
+				t.Fatalf("the reporter began another line after it was stopped")
+			}
+		})
+	}
 }
 
 // A RUN THAT IS INTERRUPTED SAYS SO, and how far it had read.

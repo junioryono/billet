@@ -75,10 +75,11 @@ func readHead(data []byte) (Report, error) {
 	return r, nil
 }
 
-// maxHeadField is more than the encoder writes for any field of the head before
-// the samples (MaxReportGaps gaps are under 4 KiB), so a field past it is refused
-// before it is decoded into anything.
-const maxHeadField = 16 << 10
+// maxHeadPrefix is how much of the stream the head's reader reads before the
+// samples: more than the encoder writes for the head (MaxReportGaps gaps are under
+// 4 KiB) and the decoder's read-ahead past it, so a head past it is refused before
+// any field of it is decoded into anything, and handed to Decode.
+const maxHeadPrefix = 64 << 10
 
 // headField is one field of a Report's head: its JSON name and its index.
 type headField struct {
@@ -175,8 +176,10 @@ func decodeHead(in *checkedInflate, r *Report) error {
 
 		switch {
 		case i < 0 && slices.Contains(reportNames, key):
-			// The first field after the head: nothing more is read.
-			return canonicalHead(in, dec, r, key)
+			// A FIELD AFTER THE HEAD BEFORE ANY SAMPLES may be written out of order
+			// with samples after it, which this reader would miss; a report with no
+			// samples is rare enough to be read whole.
+			return refuse(ErrNotCanonical, "")
 		case i < 0 && foldsTo(key, reportNames):
 			return refuse(ErrNotCanonical, "")
 		case i < 0:
@@ -202,10 +205,6 @@ func decodeHead(in *checkedInflate, r *Report) error {
 		var raw json.RawMessage
 		if err := dec.Decode(&raw); err != nil {
 			return err
-		}
-
-		if len(raw) > maxHeadField {
-			return refuse(ErrTooLarge, headFields[i].name)
 		}
 
 		// The encoder writes no null: a list it leaves out, a number it writes.
@@ -287,14 +286,7 @@ func readSamples(r *byteSource, out *[]Sample) error {
 			// An empty list, which the encoder leaves out.
 			return refuse(ErrNotCanonical, "")
 		case c == ']':
-			// The head ends with its samples; another field or the report's end
-			// follows them.
-			if c, err := readByte(r); err != nil {
-				return err
-			} else if c != ',' && c != '}' {
-				return refuse(ErrMalformed, "")
-			}
-
+			// The head ends with its samples, and what follows them is not read.
 			return nil
 		case n > 0 && c != ',':
 			return refuse(ErrMalformed, "")
@@ -597,21 +589,42 @@ type checkedInflate struct {
 	read  int
 	// tail is the start of a rune the next read completes.
 	tail []byte
-	// seen is every byte read while record is set, which canonicalHead compares.
+	// seen is every byte read while record is set, which canonicalHead compares; and
+	// while it is set no more than maxHeadPrefix is read.
 	record bool
 	seen   []byte
+	// err is the fault the next read raises, found past the bytes handed over.
+	err error
 }
 
 func (c *checkedInflate) Read(p []byte) (int, error) {
-	n, err := c.r.Read(p)
-	c.read += n
-
-	if c.read > c.limit {
-		return 0, refuse(ErrTooLarge, "")
+	if c.err != nil {
+		return 0, c.err
 	}
 
-	data := p[:n]
-	if len(c.tail) > 0 {
+	n, err := c.r.Read(p)
+
+	// A FAULT IS RAISED AT ITS BYTE, NOT AT THE READ THAT HOLDS IT: the bytes before
+	// it are handed over and the fault comes with the next read, so a reader that
+	// stops short of it, as the head's reader stops at the end of the samples, never
+	// meets it.
+	good := n
+
+	var fault error
+
+	limit := c.limit
+	if c.record {
+		limit = min(limit, maxHeadPrefix)
+	}
+
+	if over := c.read + n - limit; over > 0 {
+		good, fault = n-over, refuse(ErrTooLarge, "")
+	}
+
+	data := p[:good]
+	carried := len(c.tail)
+
+	if carried > 0 {
 		data = append(c.tail, data...)
 		c.tail = nil
 	}
@@ -628,19 +641,50 @@ func (c *checkedInflate) Read(p []byte) (int, error) {
 		}
 	}
 
-	if !utf8.Valid(data[:cut]) {
-		return 0, refuse(ErrInvalidUTF8, "")
+	switch bad := firstInvalidUTF8(data[:cut]); {
+	case bad >= 0:
+		good, fault = max(bad-carried, 0), refuse(ErrInvalidUTF8, "")
+	case fault == nil && errors.Is(err, io.EOF) && cut < len(data):
+		// The stream ends inside a rune.
+		good, fault = max(cut-carried, 0), refuse(ErrInvalidUTF8, "")
+	default:
+		c.tail = append([]byte(nil), data[cut:]...)
 	}
 
-	c.tail = append([]byte(nil), data[cut:]...)
+	c.read += good
 
 	if c.record {
-		c.seen = append(c.seen, p[:n]...)
+		c.seen = append(c.seen, p[:good]...)
 	}
 
-	if errors.Is(err, io.EOF) && len(c.tail) > 0 {
-		return 0, refuse(ErrInvalidUTF8, "")
+	if fault != nil {
+		c.err = fault
+		if good == 0 {
+			return 0, fault
+		}
+
+		return good, nil
 	}
 
-	return n, err
+	return good, err
+}
+
+// firstInvalidUTF8 is where b stops being UTF-8, or -1 where it does not.
+func firstInvalidUTF8(b []byte) int {
+	for i := 0; i < len(b); {
+		if b[i] < utf8.RuneSelf {
+			i++
+
+			continue
+		}
+
+		r, size := utf8.DecodeRune(b[i:])
+		if r == utf8.RuneError && size == 1 {
+			return i
+		}
+
+		i += size
+	}
+
+	return -1
 }

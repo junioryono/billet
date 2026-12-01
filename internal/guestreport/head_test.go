@@ -31,13 +31,27 @@ func reportsForHead(tb testing.TB) map[string]Report {
 		return r
 	}
 
+	noSamples := merge(batchesThrough(3))
+	noSamples.Samples = nil
+
 	samplesOnly := merge(batchesThrough(3))
 	samplesOnly.Processes, samplesOnly.Steps, samplesOnly.Tests = nil, nil, nil
 
+	headOnly := merge(batchesThrough(3))
+	headOnly.Samples, headOnly.Processes, headOnly.Steps, headOnly.Tests = nil, nil, nil, nil
+
+	// AN AGENT VERSION THE ENCODER ESCAPES, so the head is compared with what
+	// json.Marshal writes for it, HTML escapes and line separators included.
+	escaped := merge(batchesThrough(3))
+	escaped.AgentVersion = "v<0>&  é"
+
 	return map[string]Report{
-		"gaps":         merge(append(batchesThrough(4), batchAt(7), batchAt(9))),
-		"busy":         merge(busyBatches(30)),
-		"samples only": samplesOnly,
+		"gaps":          merge(append(batchesThrough(4), batchAt(7), batchAt(9))),
+		"busy":          merge(busyBatches(30)),
+		"samples only":  samplesOnly,
+		"no samples":    noSamples,
+		"head only":     headOnly,
+		"escaped agent": escaped,
 	}
 }
 
@@ -63,8 +77,13 @@ func TestDecodeHeadReadsTheHeadDecodeReads(t *testing.T) {
 		}
 
 		// READ BY THE HEAD'S OWN READER, not by the fallback to Decode, which would
-		// read the same head at the cost this exists to avoid.
-		if fast, err := readHead(data); err != nil || !reflect.DeepEqual(fast, head) {
+		// read the same head at the cost this exists to avoid; a report with no
+		// samples is the one it hands to Decode.
+		fast, err := readHead(data)
+		switch {
+		case name == "no samples" && err == nil:
+			t.Errorf("%s: the head's reader read a report with process rows and no samples itself", name)
+		case name != "no samples" && (err != nil || !reflect.DeepEqual(fast, head)):
 			t.Errorf("%s: the head's reader read %+v (%v), want the head without a fallback", name, fast, err)
 		}
 
@@ -72,7 +91,7 @@ func TestDecodeHeadReadsTheHeadDecodeReads(t *testing.T) {
 			t.Errorf("%s: DecodeHead read\n%+v\nwant Decode's head\n%+v", name, head, headOf(whole))
 		}
 
-		if len(head.Samples) == 0 || head.Batches == 0 {
+		if (len(head.Samples) == 0) != (name == "no samples" || name == "head only") || head.Batches == 0 {
 			t.Errorf("%s: the head read no samples or no account: %+v", name, head)
 		}
 	}
@@ -232,6 +251,19 @@ func TestDecodeHeadRefusesWhatDecodeRefusesInTheHead(t *testing.T) {
 			afterHead: true},
 		{name: "a second value", json: func(raw []byte) []byte { return append(raw, "{}"...) }, err: ErrMalformed,
 			afterHead: true},
+		{name: "a space after the samples", from: `],"processes":`, to: `] ,"processes":`, err: ErrNotCanonical,
+			afterHead: true},
+		{name: "invalid UTF-8 in the process row after the samples", from: `"processes":[{"at_ms":`,
+			to: `"processes":[{"` + "\xff" + `":0,"at_ms":`, err: ErrInvalidUTF8, afterHead: true},
+		{name: "the process samples before the samples", json: func(raw []byte) []byte {
+			samples := bytes.Index(raw, []byte(`,"samples":[`))
+			processes := bytes.Index(raw, []byte(`,"processes":[`))
+			steps := bytes.Index(raw, []byte(`,"steps":[`))
+			out := append([]byte{}, raw[:samples]...)
+			out = append(out, raw[processes:steps]...)
+			out = append(out, raw[samples:processes]...)
+			return append(out, raw[steps:]...)
+		}, err: ErrNotCanonical},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
@@ -362,6 +394,15 @@ func FuzzDecodeHeadAgreesWithDecode(f *testing.F) {
 			t.Fatalf("DecodeHead refused a report Decode accepts: %v", err)
 		}
 
+		if !reflect.DeepEqual(head, headOf(whole)) {
+			t.Fatalf("DecodeHead read %+v, Decode's head is %+v", head, headOf(whole))
+		}
+
+		// A report with no samples may be one the head's reader hands to Decode.
+		if len(whole.Samples) == 0 {
+			return
+		}
+
 		if fastErr != nil {
 			t.Fatalf("the head's reader refused a report Decode accepts: %v", fastErr)
 		}
@@ -369,11 +410,27 @@ func FuzzDecodeHeadAgreesWithDecode(f *testing.F) {
 		if !reflect.DeepEqual(fast, headOf(whole)) {
 			t.Fatalf("the head's reader read %+v, Decode's head is %+v", fast, headOf(whole))
 		}
-
-		if !reflect.DeepEqual(head, headOf(whole)) {
-			t.Fatalf("DecodeHead read %+v, Decode's head is %+v", head, headOf(whole))
-		}
 	})
+}
+
+// THE HEAD'S READER READS NO MORE THAN maxHeadPrefix BEFORE THE SAMPLES, so a head
+// padded past it is refused before any field of it is decoded, and DecodeHead
+// answers with Decode's refusal.
+func TestTheHeadsReaderReadsABoundedPrefix(t *testing.T) {
+	t.Parallel()
+
+	raw := marshal(t, mustMerge(t, batchesThrough(3)))
+	raw = replaced(t, raw, []byte(`,"samples":`), []byte(","+strings.Repeat(" ", maxHeadPrefix)+`"samples":`))
+	data := deflated(t, raw)
+
+	if _, err := readHead(data); !errors.Is(err, ErrTooLarge) {
+		t.Errorf("readHead = %v, want a head past its prefix refused as too large", err)
+	}
+
+	_, whole := Decode(data)
+	if _, err := DecodeHead(data); err == nil || whole == nil || err.Error() != whole.Error() {
+		t.Errorf("DecodeHead = %v, want Decode's %v", err, whole)
+	}
 }
 
 // EVERY SAMPLE FIELD IS A NUMBER THE ENCODER ALWAYS WRITES, which is all the head's
