@@ -802,27 +802,30 @@ func TestAMainFrameCommitInThePipeMakesANewDocument(t *testing.T) {
 		return 0
 	}
 
-	waitFor := func(session string, want uint64) {
+	// DOCUMENTS ARE NUMBERED ACROSS PAGES, so a commit is a page's number changing.
+	first := map[string]uint64{"S1": doc("S1"), "S2": doc("S2")}
+
+	waitForNew := func(session string) {
 		t.Helper()
 
-		for deadline := time.Now().Add(10 * time.Second); doc(session) != want; time.Sleep(10 * time.Millisecond) {
+		for deadline := time.Now().Add(10 * time.Second); doc(session) == first[session]; time.Sleep(10 * time.Millisecond) {
 			if time.Now().After(deadline) {
-				t.Fatalf("%s is document %d, want %d: a commit of its main frame was not taken as it was read",
-					session, doc(session), want)
+				t.Fatalf("%s is still document %d: a commit of its main frame was not taken as it was read",
+					session, first[session])
 			}
 		}
 	}
 
 	f.write(t, `{"method":"Page.frameNavigated","sessionId":"S1","params":{"frame":{"id":"F2","parentId":"F1","url":"https://ads.example/"}}}`)
 	f.write(t, `{"method":"Page.frameNavigated","sessionId":"S2","params":{"frame":{"id":"G1","url":"https://c.example/"}}}`)
-	waitFor("S2", 2)
+	waitForNew("S2")
 
-	if got := doc("S1"); got != 1 {
-		t.Errorf("a subframe's commit made %s document %d, want 1", "S1", got)
+	if got := doc("S1"); got != first["S1"] {
+		t.Errorf("a subframe's commit made S1 document %d, want %d", got, first["S1"])
 	}
 
 	f.write(t, `{"method":"Page.frameNavigated","sessionId":"S1","params":{"frame":{"id":"F1","url":"https://d.example/"}}}`)
-	waitFor("S1", 2)
+	waitForNew("S1")
 }
 
 // testAccount is the browser account a unit test's launches name: never the test's own,
