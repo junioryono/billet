@@ -79,6 +79,8 @@ type memStore struct {
 	beforeEnd func()
 	// unlinkAppliedErr, when set, is answered by an unlink after it was applied.
 	unlinkAppliedErr error
+	// unlinks counts the unlinks asked of the store.
+	unlinks int
 }
 
 func newMemStore(now func() time.Time) *memStore {
@@ -161,6 +163,7 @@ func (m *memStore) Unlink(_ context.Context, issuer, subject, sessionID string, 
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.unlinks++
 	if m.linkErr != nil {
 		return false, 0, m.linkErr
 	}

@@ -973,7 +973,46 @@ func TestAnUnlinkPastItsProxyTokenRemovesNothing(t *testing.T) {
 			if _, ok := r.linkOf("u-1"); !ok {
 				t.Error("an unlink past its token removed the link")
 			}
+			r.store.mu.Lock()
+			asked := r.store.unlinks
+			r.store.mu.Unlock()
+			if name == "while its form was read" && asked != 0 {
+				t.Errorf("the store was asked %d times for an unlink the edge itself should have refused", asked)
+			}
 		})
+	}
+}
+
+// AN INVALIDATION PRUNED IS STILL HONOURED: once the record of invalidations is
+// pruned of what is older than its window, a reading that began before the newest
+// pruned is treated as concerned, never as a reading nothing touched.
+func TestAPrunedInvalidationIsStillHonoured(t *testing.T) {
+	t.Parallel()
+
+	r := newProxyRig(t)
+	row := &Session{ID: "the-reader", Issuer: accessIssuer, Subject: "u-1"}
+
+	r.srv.mu.Lock()
+	gen := r.srv.gen
+	r.srv.invalidate(row.ID, "")
+	// UP TO THE SIZE AT WHICH IT IS PRUNED, so the next, a window later, prunes.
+	for n := range invalidationsKept - 1 {
+		r.srv.invalidate(fmt.Sprintf("other-%d", n), "")
+	}
+	r.srv.mu.Unlock()
+
+	r.clock.advance(2 * invalidationsFor)
+	r.srv.mu.Lock()
+	r.srv.invalidate("the-last", "")
+	_, kept := r.srv.invalidated["session\x00"+row.ID]
+	concerned := r.srv.invalidatedSince(gen, row)
+	r.srv.mu.Unlock()
+
+	if kept {
+		t.Fatal("nothing past its window was pruned; the test proves nothing")
+	}
+	if !concerned {
+		t.Error("a reading that began before a pruned invalidation of its own session is treated as untouched")
 	}
 }
 

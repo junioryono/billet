@@ -248,6 +248,9 @@ type Server struct {
 	gen           uint64
 	invalidated   map[string]invalidation
 	prunedThrough uint64
+	// invalidatedPruneAt and seenPruneAt are the sizes at which each map is next
+	// pruned: twice what it held after the last prune.
+	invalidatedPruneAt, seenPruneAt int
 	// barred names, under mu, the sessions whose link this process could not
 	// confirm, until when: none is served again by this process, whether or not
 	// its end reached the ledger. A restart forgets them, and reads a row whose

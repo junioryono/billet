@@ -396,13 +396,16 @@ func (s *Server) invalidate(id, subject string) {
 	if s.invalidated == nil {
 		s.invalidated = make(map[string]invalidation)
 	}
-	if len(s.invalidated) >= invalidationsKept {
+	// PRUNED ONLY ONCE THE MAP HAS DOUBLED since it last was, so a burst of ends
+	// younger than the window costs each one its insert, never a walk of the map.
+	if len(s.invalidated) >= max(invalidationsKept, s.invalidatedPruneAt) {
 		for k, v := range s.invalidated {
 			if now.Sub(v.at) > invalidationsFor {
 				s.prunedThrough = max(s.prunedThrough, v.gen)
 				delete(s.invalidated, k)
 			}
 		}
+		s.invalidatedPruneAt = 2 * len(s.invalidated)
 	}
 
 	if id != "" {
@@ -575,12 +578,13 @@ func (s *Server) sawEnd(id string) bool {
 	if s.seen == nil {
 		s.seen = make(map[string]time.Time)
 	}
-	if len(s.seen) >= endsSeenKept {
+	if len(s.seen) >= max(endsSeenKept, s.seenPruneAt) {
 		for k, t := range s.seen {
 			if now.Sub(t) > endsSeenFor {
 				delete(s.seen, k)
 			}
 		}
+		s.seenPruneAt = 2 * len(s.seen)
 	}
 	s.seen[id] = now
 
