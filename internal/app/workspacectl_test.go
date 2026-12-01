@@ -1174,3 +1174,97 @@ func TestAWorkspacesStartNamesItsStore(t *testing.T) {
 		t.Errorf("the workspace's starts named the stores %v, want each %s", stores, ctlStore)
 	}
 }
+
+// passUntil runs the controller's passes until done says so, at most n.
+func passUntil(t *testing.T, ctl *workspacectl.Controller, n int, done func() bool) {
+	t.Helper()
+
+	for range n {
+		if done() {
+			return
+		}
+
+		if err := ctl.Pass(t.Context()); err != nil {
+			t.Logf("the pass reported: %v", err)
+		}
+	}
+}
+
+// A DESTROY IS SETTLED WITHOUT A DISCARD ONLY WHERE THE LEDGER PROVES THERE IS NONE TO
+// MAKE OR NONE CAN BE, AND NO HOST OF ITS STORE REMAINS TO MAKE IT (#1085): a workspace no
+// start of which was handed to a host is discarded by a host of its store while one is
+// there, and one whose store an operator acknowledged lost once its host was
+// decommissioned ends store_lost, never destroyed, without a discard.
+func TestADestroyIsSettledWithoutADiscardOnTheLedgersProof(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	ctl, a, wire := controllerOver(t)
+	running := runningWorkspace(t, ctl, a)
+
+	// NEVER STARTED, created and destroyed before any pass handed its start over, while
+	// its host is on its store: that host discards.
+	never, err := ctl.Create(ctx, workspacectl.CreateRequest{
+		Owner: "octocat", Organisation: "acme", Repository: "acme/web", Name: "never", GoldenID: running.GoldenID,
+		By: "test",
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	if err := ctl.Request(ctx, never.ID, workspace.RequestDestroy, "test"); err != nil {
+		t.Fatalf("request a destroy: %v", err)
+	}
+
+	destroyed := func(id string) func() bool {
+		return func() bool {
+			ws, err := a.Workspace(ctx, id)
+
+			return err == nil && ws.State == workspace.StateDestroyed
+		}
+	}
+
+	passUntil(t, ctl, 6, destroyed(never.ID))
+
+	if got, err := a.Workspace(ctx, never.ID); err != nil || got.DestroyProof != workspace.DestroyDiscarded {
+		t.Errorf("the never-started workspace is %s on %q (%v), want destroyed on its host's discard", got.State,
+			got.DestroyProof, err)
+	}
+
+	discards := wire.count(nodeapi.CommandWorkspaceDiscard)
+	if discards != 1 {
+		t.Errorf("a discard was asked %d times of the host of a never-started workspace's store, want once", discards)
+	}
+
+	// STORE LOST: the running one's compute stopped, its host decommissioned, and its
+	// store acknowledged lost.
+	if err := ctl.Request(ctx, running.ID, workspace.RequestDestroy, "test"); err != nil {
+		t.Fatalf("request a destroy: %v", err)
+	}
+
+	passUntil(t, ctl, 6, func() bool {
+		c, err := a.WorkspaceCompute(ctx, running.CurrentCompute)
+
+		return err == nil && c.Phase == workspace.PhaseGone
+	})
+
+	if _, err := a.Decommission(ctx, alloc.DecommissionRequest{Node: ctlNode, Actor: "ops", Force: true}); err != nil {
+		t.Fatalf("Decommission: %v", err)
+	}
+
+	if _, err := a.AcknowledgeLostStore(ctx, ctlStore, "operator ops", "the host burned"); err != nil {
+		t.Fatalf("AcknowledgeLostStore: %v", err)
+	}
+
+	passUntil(t, ctl, 6, destroyed(running.ID))
+
+	got, err := a.Workspace(ctx, running.ID)
+	if err != nil || got.ShownState() != workspace.StoreLostState {
+		t.Errorf("the workspace on a lost store is shown %s on %q (%v), want store_lost", got.ShownState(),
+			got.DestroyProof, err)
+	}
+
+	if n := wire.count(nodeapi.CommandWorkspaceDiscard) - discards; n != 0 {
+		t.Errorf("a discard was asked %d times of a store acknowledged lost", n)
+	}
+}

@@ -421,7 +421,8 @@ func (o *WorkspaceOps) request(ctx context.Context, g *webauth.Grant, id string,
 
 func workspaceResponse(ws *workspace.Workspace) WorkspaceResponse {
 	return WorkspaceResponse{ID: ws.ID, Name: ws.Name, Repository: ws.Repository, Organisation: ws.Organisation,
-		Owner: ws.Owner, Golden: ws.GoldenID, State: string(ws.State), Request: string(ws.Request),
+		Owner: ws.Owner, Golden: ws.GoldenID, State: ws.ShownState(), Storage: ws.DestroyProof.Describe(),
+		Request:     string(ws.Request),
 		RequestedBy: ws.RequestedBy, RequestedAt: stamp(ws.RequestedAt), Branch: ws.Branch,
 		ForkedFrom: ws.ForkedFrom, Recovery: ws.Recovery, IdleWarnedAt: stamp(ws.IdleWarnedAt),
 		CreatedAt: stamp(ws.CreatedAt), UpdatedAt: stamp(ws.UpdatedAt), DestroyedAt: stamp(ws.DestroyedAt)}

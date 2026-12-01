@@ -2880,6 +2880,17 @@ func (a *Allocator) RegisterNode(ctx context.Context, reg NodeRegistration) (int
 			return fmt.Errorf("alloc: record what node %s does with workspaces: %w", name, err)
 		}
 
+		// A STORE A HOST REGISTERS IS NOT LOST, whatever was acknowledged of it before
+		// (#1085): its open acknowledgement ends here, so it never settles a checkout made
+		// since it came back.
+		if store := strings.TrimSpace(reg.GoldenStore); store != "" {
+			if _, err := q.EndLostWorkspaceStores(ctx, ledgerdb.EndLostWorkspaceStoresParams{
+				StoreID: store, EndedAt: ts(a.now()), EndedBy: "registration of node " + name,
+			}); err != nil {
+				return fmt.Errorf("alloc: end what was acknowledged lost of store %s: %w", store, err)
+			}
+		}
+
 		epoch = registered
 
 		return nil

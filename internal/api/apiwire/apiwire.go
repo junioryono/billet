@@ -29,8 +29,14 @@ type WorkspaceResponse struct {
 	// Golden is the golden snapshot it was restored from.
 	Golden string `json:"golden"`
 	// State is creating, running, suspending, suspended, resuming, destroying,
-	// destroyed, failed or needs_recovery.
+	// destroyed, failed or needs_recovery, or store_lost for one whose destroy ended
+	// without discarding its checkout, because an operator acknowledged its store lost
+	// (#1085): it is never shown destroyed.
 	State string `json:"state"`
+	// Storage says what a destroyed workspace's checkout was settled on: discarded, none
+	// ever made, or the discard not performed because its store was acknowledged lost;
+	// empty for one not destroyed, or destroyed before it was recorded.
+	Storage string `json:"storage"`
 	// Request is an explicit request not yet carried out: suspend, resume, destroy
 	// or empty; RequestedBy and RequestedAt say who asked and when.
 	Request     string `json:"request"`
