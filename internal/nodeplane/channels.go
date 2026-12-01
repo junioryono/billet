@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"sync"
 	"time"
 
@@ -77,13 +78,14 @@ type channelKey struct {
 // certificate revoked since it was dialled, or any other error for could-not-tell.
 type admission func(ctx context.Context) error
 
-// channel is a node process's relay channel. seq orders the dials the plane accepted:
-// one whose upgrade was slow never replaces a later dial's channel.
+// channel is a node process's relay channel. dial is the process's own number for the
+// dial that made it: one older than a dial already taken never replaces that dial's
+// channel.
 type channel struct {
 	incarnation string
 	session     *mux.Session
 	admit       admission
-	seq         uint64
+	dial        uint64
 }
 
 // channelBook is each node's channels, on a lock of its own: dispatch holds the plane's
@@ -99,25 +101,14 @@ type channelBook struct {
 	closed bool
 	// opts bounds every session; zero in production.
 	opts mux.Options
-	// closing counts the channels taken out of the book and not yet closed, and watchers
-	// the channels' watchers, so a stopped plane returns only once nothing it held still
-	// carries a stream or asks the ledger.
-	closing  sync.WaitGroup
-	watchers sync.WaitGroup
-	// dials numbers each dial as it is accepted, and latest is the newest each node and
-	// class had taken, kept after its channel ends.
-	dials  uint64
-	latest map[channelKey]uint64
-}
-
-// sequence numbers a dial as the plane accepts it, before its connection is upgraded.
-func (b *channelBook) sequence() uint64 {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	b.dials++
-
-	return b.dials
+	// closing counts the channels taken out of the book and not yet closed, and askers the
+	// channels' watchers and the certificate checks in progress, so a stopped plane
+	// returns only once nothing it held still carries a stream or asks the ledger.
+	closing sync.WaitGroup
+	askers  sync.WaitGroup
+	// claim records a dial as its process's newest taken, and says whether it is; nil
+	// takes every dial (a book without a plane, in tests).
+	claim func(node, incarnation string, dial uint64) bool
 }
 
 // registration is what the plane knows of a node's registered process now: its
@@ -165,22 +156,16 @@ func (b *channelBook) take(ctx context.Context, key channelKey, c *channel, regi
 		return nil, false
 	}
 
-	// A DIAL OLDER THAN ONE ALREADY TAKEN IS NOT TAKEN: its upgrade was slow, and the node
-	// has since let it go and dialled again, or the later dial's channel would be closed
-	// under the terminal on it.
-	if c.seq != 0 && c.seq < b.latest[key] {
+	// A DIAL NO NEWER THAN ONE ALREADY TAKEN IS NOT TAKEN: it was stalled on the way, and
+	// the node has since let it go and dialled again, or the later dial's channel would be
+	// closed under the terminal on it. The record is on the node's, and goes with it.
+	if b.claim != nil && !b.claim(key.node, c.incarnation, c.dial) {
 		return nil, false
 	}
 
 	if b.channels == nil {
 		b.channels = map[channelKey]*channel{}
 	}
-
-	if b.latest == nil {
-		b.latest = map[channelKey]uint64{}
-	}
-
-	b.latest[key] = max(b.latest[key], c.seq)
 
 	replaced := b.channels[key]
 	b.channels[key] = c
@@ -195,7 +180,7 @@ func (b *channelBook) take(ctx context.Context, key channelKey, c *channel, regi
 
 	b.changed = make(chan struct{})
 
-	b.watchers.Add(1)
+	b.askers.Add(1)
 
 	go b.watch(ctx, key, c)
 
@@ -211,7 +196,7 @@ const readmitEvery = 30 * time.Second
 // Could-not-tell closes nothing, as it opens nothing: the next open asks again and
 // refuses. ctx is the channel's own, which outlives the request that dialled it.
 func (b *channelBook) watch(ctx context.Context, key channelKey, c *channel) {
-	defer b.watchers.Done()
+	defer b.askers.Done()
 
 	tick := time.NewTicker(readmitEvery)
 	defer tick.Stop()
@@ -230,24 +215,47 @@ func (b *channelBook) watch(ctx context.Context, key channelKey, c *channel) {
 	}
 }
 
-// readmit asks about c's certificate once and closes c if it is proved revoked. THE
-// ASKING ENDS WITH THE CHANNEL, so a stopped plane is not left asking the ledger about a
-// channel it closed.
+// readmit asks about c's certificate once and closes c if it is proved revoked.
 func (b *channelBook) readmit(ctx context.Context, key channelKey, c *channel) {
 	asking, cancel := context.WithTimeout(ctx, readmitEvery)
+	defer cancel()
+
+	if errors.Is(askWhileOpen(asking, c), ErrChannelRevoked) {
+		b.remove(key, c)
+	}
+}
+
+// askWhileOpen asks about c's certificate under ctx, ended early if c closes: no check
+// goes on asking the ledger about a channel that has gone.
+func askWhileOpen(ctx context.Context, c *channel) error {
+	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	go func() {
 		select {
 		case <-c.session.Done():
 			cancel()
-		case <-asking.Done():
+		case <-ctx.Done():
 		}
 	}()
 
-	if errors.Is(c.admit(asking), ErrChannelRevoked) {
-		b.remove(key, c)
+	return c.admit(ctx)
+}
+
+// asking counts a certificate check of c an open makes, which a stop waits for, and
+// answers errStopping instead once the plane has stopped. The caller calls the answered
+// done when the check has returned.
+func (b *channelBook) asking() (func(), error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if b.closed {
+		return nil, errStopping
 	}
+
+	b.askers.Add(1)
+
+	return b.askers.Done, nil
 }
 
 // forget drops a channel that ended, if the book still holds it.
@@ -274,6 +282,14 @@ func (b *channelBook) dropSuperseded(node string, registered registration) {
 			stale = append(stale, c)
 			b.closing.Add(1)
 		}
+	}
+
+	// THE WAITERS READ THE REGISTRATION AGAIN: one that no longer has a channel to wait
+	// for, a successor below the channel's wire among them, hears so now rather than at
+	// the end of its wait.
+	if b.changed != nil {
+		close(b.changed)
+		b.changed = nil
 	}
 	b.mu.Unlock()
 
@@ -387,8 +403,11 @@ func (b *channelBook) end(stopping bool) {
 
 	b.channels = nil
 
-	// COUNTED BEFORE THE LOCK IS LET GO, so a second stop finds them closing.
-	b.closing.Add(len(sessions))
+	// COUNTED BEFORE THE LOCK IS LET GO, so a second stop finds them closing; never by
+	// zero, which a WaitGroup may take for a release while another stop waits on it.
+	if len(sessions) > 0 {
+		b.closing.Add(len(sessions))
+	}
 
 	if stopping && b.changed != nil {
 		close(b.changed)
@@ -403,7 +422,7 @@ func (b *channelBook) end(stopping bool) {
 
 	if stopping {
 		b.closing.Wait()
-		b.watchers.Wait()
+		b.askers.Wait()
 	}
 }
 
@@ -530,7 +549,15 @@ func (p *Plane) admittedChannel(ctx context.Context, key channelKey, registered 
 			return nil, err
 		}
 
-		admitted := c.admit(ctx)
+		done, err := p.channels.asking()
+		if err != nil {
+			return nil, err
+		}
+
+		admitted := askWhileOpen(ctx, c)
+
+		done()
+
 		current := p.channels.stillCurrent(key, c, registered)
 
 		// A CHANNEL PROVED REVOKED IS CLOSED, whichever process it belonged to.
@@ -601,10 +628,14 @@ func (h *handler) channel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	admit := h.channelAdmission(r, node)
+	dial, err := strconv.ParseUint(r.Header.Get(nodeapi.HeaderChannelDial), 10, 64)
+	if err != nil || dial == 0 {
+		writeErr(w, http.StatusBadRequest, "", "a relay channel's dial carries its process's number for it")
 
-	// NUMBERED AS IT IS ACCEPTED, before the upgrade that may be slow.
-	seq := h.plane.channels.sequence()
+		return
+	}
+
+	admit := h.channelAdmission(r, node)
 
 	conn, rw, err := http.NewResponseController(w).Hijack()
 	if err != nil {
@@ -635,7 +666,7 @@ func (h *handler) channel(w http.ResponseWriter, r *http.Request) {
 	session := mux.Open(life, stream, opts)
 
 	if !h.plane.channels.install(life, channelKey{node: node, class: class},
-		&channel{incarnation: claimed, session: session, admit: admit, seq: seq}, h.plane.registrationOf(node)) {
+		&channel{incarnation: claimed, session: session, admit: admit, dial: dial}, h.plane.registrationOf(node)) {
 		_ = session.Close()
 	}
 }

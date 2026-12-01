@@ -58,8 +58,12 @@ func dialled(t *testing.T, incarnation string) (*channel, *nodeSide) {
 		_ = n.session.Close()
 	})
 
-	return &channel{incarnation: incarnation, session: plane, admit: func(context.Context) error { return nil }}, n
+	return &channel{incarnation: incarnation, session: plane, admit: func(context.Context) error { return nil },
+		dial: dials.Add(1)}, n
 }
+
+// dials numbers the test channels' dials as a node process numbers its own, always newer.
+var dials atomic.Uint64
 
 var interactive = channelKey{node: "n1", class: "interactive"}
 
@@ -878,7 +882,8 @@ func resetBeforeAnswering(t *testing.T, code byte) {
 		_, _ = io.Copy(io.Discard, nodeEnd) //nolint:errcheck // the node reads on so the plane's writes never block
 	}()
 
-	c := &channel{incarnation: "incarnation-1", session: session, admit: func(context.Context) error { return nil }}
+	c := &channel{incarnation: "incarnation-1", session: session, admit: func(context.Context) error { return nil },
+		dial: dials.Add(1)}
 	if !p.channels.install(t.Context(), interactive, c, p.registrationOf("n1")) {
 		t.Fatal("the channel was not taken")
 	}
@@ -893,47 +898,91 @@ func resetBeforeAnswering(t *testing.T, code byte) {
 	}
 }
 
-// A DIAL WHOSE UPGRADE WAS SLOW NEVER REPLACES A LATER ONE: the node let it go and dialled
-// again, and the later dial's channel, with the terminal on it, is the one kept.
-func TestASlowDialNeverReplacesALaterOne(t *testing.T) {
+// A DIAL THE NODE GAVE UP ON NEVER REPLACES ITS RETRY, however late it arrives: the node
+// numbers its dials, and the plane takes none no newer than one it has taken, so a dial
+// stalled on the way, even one the plane first hears of after the retry, cannot close the
+// retry's channel and the terminal on it. A successor's first dial is taken whatever its
+// predecessor's numbers were.
+func TestADialTheNodeGaveUpOnNeverReplacesItsRetry(t *testing.T) {
 	t.Parallel()
 
-	var b channelBook
+	p := archPlane(t, archNode("incarnation-1", config.ArchX64))
 
-	slow, _ := dialled(t, "incarnation-1")
-	slow.seq = b.sequence()
+	retry, _ := dialled(t, "incarnation-1")
+	retry.dial = 2
 
-	later, _ := dialled(t, "incarnation-1")
-	later.seq = b.sequence()
-
-	if !b.install(t.Context(), interactive, later, registeredOne) {
-		t.Fatal("the later dial was not taken")
+	if !p.channels.install(t.Context(), interactive, retry, p.registrationOf("n1")) {
+		t.Fatal("the retry was not taken")
 	}
 
-	held, err := later.session.Open(t.Context(), nil)
+	held, err := retry.session.Open(t.Context(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer held.Close()
 
-	if b.install(t.Context(), interactive, slow, registeredOne) {
-		t.Fatal("a dial older than the channel taken replaced it")
+	// THE DIAL GIVEN UP ON ARRIVES NOW, after the retry.
+	stalled, _ := dialled(t, "incarnation-1")
+	stalled.dial = 1
+
+	if p.channels.install(t.Context(), interactive, stalled, p.registrationOf("n1")) {
+		t.Fatal("a dial the node had given up on replaced its retry")
 	}
 
-	roundTrips(t, held, "the later dial's terminal still answers")
+	roundTrips(t, held, "the retry's terminal still answers")
 
-	// NOR ONCE THE LATER ONE HAS ENDED: the slow dial is no newer for it.
-	_ = later.session.Close()
+	// NOR ONCE THE RETRY HAS ENDED: the stalled dial is no newer for it.
+	_ = retry.session.Close()
 
 	waitUntil(t, func() bool {
-		b.mu.Lock()
-		defer b.mu.Unlock()
+		p.channels.mu.Lock()
+		defer p.channels.mu.Unlock()
 
-		return b.channels[interactive] == nil
+		return p.channels.channels[interactive] == nil
 	})
 
-	if b.install(t.Context(), interactive, slow, registeredOne) {
+	if p.channels.install(t.Context(), interactive, stalled, p.registrationOf("n1")) {
 		t.Error("a dial older than an ended channel was taken")
+	}
+
+	// A SUCCESSOR NUMBERS FROM ONE AGAIN, and its first dial is taken.
+	if _, err := p.Register(t.Context(), archNode("incarnation-2", config.ArchX64)); err != nil {
+		t.Fatalf("register the successor: %v", err)
+	}
+
+	first, _ := dialled(t, "incarnation-2")
+	first.dial = 1
+
+	if !p.channels.install(t.Context(), interactive, first, p.registrationOf("n1")) {
+		t.Error("a successor's first dial was refused for its predecessor's numbers")
+	}
+}
+
+// A DIAL CARRYING NO NUMBER IS REFUSED before its connection is taken: the plane could not
+// tell it from one the node gave up on.
+func TestADialWithoutItsNumberIsRefused(t *testing.T) {
+	t.Parallel()
+
+	p := aPlaneWithNode()
+	h := &handler{plane: p}
+
+	for name, number := range map[string]string{"none": "", "zero": "0", "not a number": "x"} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/nodes/n1/channels/interactive", nil)
+		req.SetPathValue("node", "n1")
+		req.SetPathValue("class", string(nodeapi.ChannelInteractive))
+		req.Header.Set("Upgrade", nodeapi.ChannelProtocol)
+		req.Header.Set(nodeapi.HeaderIncarnation, "incarnation-1")
+
+		if number != "" {
+			req.Header.Set(nodeapi.HeaderChannelDial, number)
+		}
+
+		h.channel(rec, req)
+
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("%s: a dial without its number answered %d, want %d", name, rec.Code, http.StatusBadRequest)
+		}
 	}
 }
 
@@ -965,7 +1014,8 @@ func TestASecondStopWaitsForTheFirstsCloses(t *testing.T) {
 			return nil, &mux.Refusal{Code: nodeapi.StreamNotFound}
 		})
 
-		c := &channel{incarnation: "incarnation-1", session: session, admit: func(context.Context) error { return nil }}
+		c := &channel{incarnation: "incarnation-1", session: session, admit: func(context.Context) error { return nil },
+			dial: dials.Add(1)}
 		b.install(t.Context(), interactive, c, registeredOne)
 
 		first := make(chan struct{})
@@ -989,6 +1039,23 @@ func TestASecondStopWaitsForTheFirstsCloses(t *testing.T) {
 		select {
 		case <-second:
 			t.Fatal("a second stop returned while the first's channel was still closing")
+		default:
+		}
+
+		// THE CLOSE ITSELF IS COUNTED, apart from the channel's watcher, which a held close
+		// also keeps alive.
+		counted := make(chan struct{})
+
+		go func() {
+			b.closing.Wait()
+			close(counted)
+		}()
+
+		synctest.Wait()
+
+		select {
+		case <-counted:
+			t.Fatal("a channel being closed by a stop was not counted closing")
 		default:
 		}
 
@@ -1067,6 +1134,130 @@ func TestAStoppedPlaneLeavesNoAskingBehind(t *testing.T) {
 		case <-stopped:
 		default:
 			t.Fatal("the stop never returned once the asking ended")
+		}
+	})
+}
+
+// AN OPEN WAITING FOR A CHANNEL HEARS AT ONCE THAT IT WILL GET NONE: a successor registers
+// below the channel's wire, and the open waiting for the old process's channel reads the
+// registration again and answers that the wire is too old, rather than waiting out its
+// bound.
+func TestAnOpenWaitingHearsOfASuccessorBelowTheChannel(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		var (
+			b       channelBook
+			mu      sync.Mutex
+			version = nodeapi.VersionRelayChannel
+		)
+
+		registered := func() (string, int, bool) {
+			mu.Lock()
+			defer mu.Unlock()
+
+			return "incarnation-1", version, true
+		}
+
+		answered := make(chan error, 1)
+
+		go func() {
+			_, err := b.current(t.Context(), interactive, registered)
+			answered <- err
+		}()
+
+		synctest.Wait()
+
+		mu.Lock()
+		version = nodeapi.VersionRelayChannel - 1
+		mu.Unlock()
+
+		b.dropSuperseded("n1", registered)
+		synctest.Wait()
+
+		select {
+		case err := <-answered:
+			if !errors.Is(err, ErrChannelTooOld) {
+				t.Fatalf("the waiting open answered %v, want ErrChannelTooOld", err)
+			}
+		default:
+			t.Fatal("the waiting open did not hear of the successor's registration")
+		}
+	})
+}
+
+// AN OPEN'S CERTIFICATE CHECK ENDS WITH ITS CHANNEL, and a stop waits for it: the open's
+// own context still stands, so only the channel's close can end the check, and the stop
+// returns only once the check has.
+func TestAnOpensCertificateCheckEndsWithItsChannel(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		p := aPlaneWithNode()
+
+		asking := make(chan struct{})
+		toldToEnd := make(chan error, 1)
+		finish := make(chan struct{})
+
+		c, _ := dialled(t, "incarnation-1")
+		c.admit = func(ctx context.Context) error {
+			close(asking)
+			<-ctx.Done()
+			toldToEnd <- ctx.Err()
+			<-finish
+
+			return errors.New("the asking was given up")
+		}
+
+		if !p.channels.install(t.Context(), interactive, c, p.registrationOf("n1")) {
+			t.Fatal("the channel was not taken")
+		}
+
+		opened := make(chan error, 1)
+
+		go func() {
+			_, err := p.OpenNodeStream(t.Context(), "n1", nodeapi.StreamOpen{Kind: nodeapi.StreamJobTerminal,
+				Lease: "lease-1"})
+			opened <- err
+		}()
+
+		<-asking
+
+		stopped := make(chan struct{})
+
+		go func() {
+			p.CloseChannels()
+			close(stopped)
+		}()
+
+		synctest.Wait()
+
+		select {
+		case err := <-toldToEnd:
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("the open's check was told to end by %v, want context.Canceled from its channel's close", err)
+			}
+		default:
+			t.Fatal("the channel's close did not end the open's certificate check")
+		}
+
+		select {
+		case <-stopped:
+			t.Fatal("a stop returned with an open's certificate check still in progress")
+		default:
+		}
+
+		close(finish)
+		synctest.Wait()
+
+		select {
+		case <-stopped:
+		default:
+			t.Fatal("the stop never returned once the check ended")
+		}
+
+		if err := <-opened; err == nil {
+			t.Error("an open whose channel closed during its check was answered with a stream")
 		}
 	})
 }

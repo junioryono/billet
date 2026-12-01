@@ -5,6 +5,8 @@ import (
 	"errors"
 	"io"
 	"net"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -67,6 +69,10 @@ func TestAStreamResetBeforeItsAcceptIsNeverAccepted(t *testing.T) {
 	turn := make(chan struct{})
 	decide := make(chan struct{})
 
+	var once sync.Once
+
+	release := func() { once.Do(func() { close(decide) }) }
+
 	acceptor := Accept(t.Context(), b, Options{PingEvery: time.Hour, DeadAfter: time.Hour},
 		func(context.Context, []byte) (io.ReadWriteCloser, error) {
 			near, _ := net.Pipe()
@@ -79,9 +85,13 @@ func TestAStreamResetBeforeItsAcceptIsNeverAccepted(t *testing.T) {
 		<-decide
 	}
 
+	// RELEASED AND JOINED HOWEVER THE TEST ENDS, so a failure never leaves the handler
+	// waiting on the gate.
 	t.Cleanup(func() {
+		release()
 		_ = a.Close()
 		_ = acceptor.Close()
+		acceptor.Wait()
 	})
 
 	frames := make(chan frame, 16)
@@ -102,7 +112,11 @@ func TestAStreamResetBeforeItsAcceptIsNeverAccepted(t *testing.T) {
 	writeRaw(a, typeOpen, 1, nil)
 
 	// THE ACCEPT HOLDS THE CONNECTION, undecided, and the reset arrives now.
-	<-turn
+	select {
+	case <-turn:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the accept never took the connection")
+	}
 
 	writeRaw(a, typeReset, 1, []byte{ResetNormal})
 	waitFor(t, func() bool {
@@ -117,7 +131,7 @@ func TestAStreamResetBeforeItsAcceptIsNeverAccepted(t *testing.T) {
 		return st.err != nil
 	})
 
-	close(decide)
+	release()
 
 	select {
 	case <-far.closed:
@@ -335,4 +349,37 @@ func TestACloseReturnsOnceEveryStreamHasEnded(t *testing.T) {
 
 		_ = acceptor.Close()
 	})
+}
+
+// A SESSION BEING TORN DOWN STARTS NOTHING: an open read as the session fails is not
+// answered, its handler never runs, and it is not counted.
+func TestAnOpenReadDuringTeardownStartsNothing(t *testing.T) {
+	t.Parallel()
+
+	a, b := net.Pipe()
+	t.Cleanup(func() { _ = a.Close() })
+
+	var called atomic.Bool
+
+	acceptor := Accept(t.Context(), b, Options{}, func(context.Context, []byte) (io.ReadWriteCloser, error) {
+		called.Store(true)
+
+		return echo(), nil
+	})
+
+	acceptor.fail(ErrClosed)
+
+	if err := acceptor.opened(t.Context(), frame{kind: typeOpen, id: 1}); !errors.Is(err, ErrClosed) {
+		t.Fatalf("an open read during teardown answered %v, want the teardown's ErrClosed", err)
+	}
+
+	acceptor.Wait()
+
+	if called.Load() {
+		t.Error("an open read during teardown reached its handler")
+	}
+
+	if n := acceptor.Streams(); n != 0 {
+		t.Errorf("an open read during teardown left %d streams counted", n)
+	}
 }

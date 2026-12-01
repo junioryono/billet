@@ -270,6 +270,10 @@ type node struct {
 	// process keeps talking. Only the second produces requests carrying an
 	// incarnation that is no longer current, and those are refused.
 	incarnation string
+	// channelDial is the newest relay channel dial this incarnation's process numbered
+	// that the plane took, zero for none; it goes with the record and starts again with
+	// each incarnation, as the process's numbering does.
+	channelDial uint64
 	provider    config.ProviderKind
 	guestOS     []config.GuestOS
 	// wireVersion is the version registration settled on with this incarnation.
@@ -648,7 +652,26 @@ func New(log *slog.Logger, deployment string, leaseTTL time.Duration, opts ...Op
 		o(p)
 	}
 
+	p.channels.claim = p.claimDial
+
 	return p
+}
+
+// claimDial records dial as the newest relay channel dial of node's process incarnation,
+// and says whether it is: false for another process, and for a dial no newer than one
+// already taken. Called under the book's lock, which comes before the plane's.
+func (p *Plane) claimDial(nodeName, incarnation string, dial uint64) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	n, ok := p.nodes[nodeName]
+	if !ok || n.incarnation != incarnation || dial <= n.channelDial {
+		return false
+	}
+
+	n.channelDial = dial
+
+	return true
 }
 
 // Watch expires silent nodes until the context ends.
@@ -1568,6 +1591,10 @@ func (p *Plane) register(
 	// process passes the check and the fence is gone — the same bypass as an
 	// absent header, arriving through registration instead.
 	if req.Incarnation != "" {
+		if n.incarnation != req.Incarnation {
+			n.channelDial = 0
+		}
+
 		n.incarnation = req.Incarnation
 	}
 	// THE NEGOTIATED VERSION IS KEPT IN BOTH PLACES, and they answer different

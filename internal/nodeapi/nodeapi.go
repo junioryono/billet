@@ -1053,6 +1053,13 @@ type RegisterResponse struct {
 // request proves it is still the process that claimed it.
 const HeaderIncarnation = "Billet-Incarnation"
 
+// HeaderChannelDial carries, on a relay channel's dial, the dialling process's own
+// number for it: one more than its last dial, from 1. THE NODE NUMBERS IT, before the
+// request leaves, because only the node knows which of two dials it gave up on; a
+// number the plane gave as each arrived would rank a dial that was stalled on the way
+// above the retry that replaced it (#511, VersionRelayChannel).
+const HeaderChannelDial = "Billet-Channel-Dial"
+
 // HeaderDestroysRunning carries, on a poll, the command ids of the destroys the
 // node holds: queued or running beside its loop. The plane gives back as lost only
 // a destroy this process was handed and does not name here (VersionDestroysBeside).

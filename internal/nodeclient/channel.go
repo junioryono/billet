@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strconv"
 	"time"
 
 	"github.com/junioryono/billet/internal/nodeapi"
@@ -55,6 +56,7 @@ func (c *Client) DialChannel(ctx context.Context, class nodeapi.ChannelClass) (i
 	}
 
 	req.Header.Set(nodeapi.HeaderIncarnation, c.incarnation)
+	req.Header.Set(nodeapi.HeaderChannelDial, strconv.FormatUint(c.dials.Add(1), 10))
 	req.Header.Set("Connection", "Upgrade")
 	req.Header.Set("Upgrade", nodeapi.ChannelProtocol)
 

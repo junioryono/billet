@@ -126,8 +126,12 @@ func handshakeVsock(ctx context.Context, conn net.Conn, uid, port int) (io.ReadW
 	})
 
 	// A WAIT ctx ENDED IS ctx's ANSWER, not the deadline's, and says nothing of the guest.
+	// ctx IS READ AFTER stop, not from stop's answer: a cancel can be seen on ctx before
+	// it reaches the function stop would have kept from running.
 	failed := func(err error) (io.ReadWriteCloser, error) {
-		if !stop() && ctx.Err() != nil {
+		stop()
+
+		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 
@@ -149,10 +153,10 @@ func handshakeVsock(ctx context.Context, conn net.Conn, uid, port int) (io.ReadW
 		return failed(errVsockUnreadable)
 	}
 
-	// HANDED OVER ONLY IF ctx DID NOT END: once stop answers false the deadline was, or is
-	// being, set past, and the connection is not one to hand anyone.
-	if !stop() {
-		return nil, ctx.Err()
+	// HANDED OVER ONLY IF ctx DID NOT END, read after stop: once stop answers false the
+	// deadline was, or is being, set past, and a ctx ended before then is given up too.
+	if !stop() || ctx.Err() != nil {
+		return nil, context.Cause(ctx)
 	}
 
 	if err := conn.SetDeadline(time.Time{}); err != nil {

@@ -803,6 +803,16 @@ func (s *Session) opened(ctx context.Context, f frame) error {
 	}
 
 	s.mu.Lock()
+
+	// A SESSION BEING TORN DOWN STARTS NOTHING: its streams were taken for ending, and a
+	// stream made now would miss that and reach a guest for nobody.
+	if s.err != nil {
+		err := s.err
+		s.mu.Unlock()
+
+		return err
+	}
+
 	// AN ID IS NEVER USED TWICE: a stream's frames are routed by it, and one the opener
 	// reused would join a new open to an old stream's far end.
 	if f.id <= s.lastID {

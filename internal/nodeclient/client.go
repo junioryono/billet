@@ -83,7 +83,9 @@ type Client struct {
 	// (the first until one is): every request but a registration goes there.
 	targets []*target
 	current atomic.Int64
-	node    string
+	// dials numbers this process's relay channel dials (nodeapi.HeaderChannelDial).
+	dials atomic.Uint64
+	node  string
 	// installedDigest is the release manifest that produced this binary, proved
 	// against the bytes running, or empty when nothing on this machine can say.
 	//
