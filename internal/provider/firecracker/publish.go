@@ -702,7 +702,7 @@ const publishLock = ".publish.lock"
 
 // lockStore takes the store's publish lock, polling so the wait ends when ctx does.
 func lockStore(ctx context.Context, storeFD int, store string) (func(), error) {
-	fd, err := unix.Openat(storeFD, publishLock, unix.O_RDWR|unix.O_CREAT|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+	fd, err := openPublishLock(storeFD)
 	if err != nil {
 		return nil, fmt.Errorf("firecracker: open the publish lock of %s: %w", store, err)
 	}
@@ -728,6 +728,41 @@ func lockStore(ctx context.Context, storeFD int, store string) (func(), error) {
 		case <-ticker.C:
 		}
 	}
+}
+
+// openPublishLockAttempts bounds openPublishLock's retries. Each retry means another
+// opener created or removed the name in between, which the store never does more than
+// once, so a handful is ample.
+const openPublishLockAttempts = 8
+
+// openPublishLock opens the store's lock file, creating it if it is absent, without
+// ever racing a plain O_CREAT: it opens an existing file, creates an absent one with
+// O_EXCL, and opens again when another opener created it first.
+//
+// NOT A PLAIN O_CREAT, because on APFS two openat(O_CREAT) calls racing on the same
+// new name fail one of them with ENOENT: measured on 2026-12-01 (darwin, macOS APFS),
+// 954 to 1,761 of 2,000 fresh directories, where this sequence failed none of 12,000
+// opens. Two fetches of one golden open a fresh store's lock at the same moment (#1065).
+func openPublishLock(storeFD int) (int, error) {
+	const flags = unix.O_RDWR | unix.O_NOFOLLOW | unix.O_CLOEXEC
+
+	var err error
+
+	for range openPublishLockAttempts {
+		var fd int
+
+		fd, err = unix.Openat(storeFD, publishLock, flags, 0)
+		if !errors.Is(err, unix.ENOENT) {
+			return fd, err
+		}
+
+		fd, err = unix.Openat(storeFD, publishLock, flags|unix.O_CREAT|unix.O_EXCL, 0o600)
+		if !errors.Is(err, unix.EEXIST) && !errors.Is(err, unix.ENOENT) {
+			return fd, err
+		}
+	}
+
+	return -1, err
 }
 
 // sweepStaging removes staging directories abandoned by a publish or a fetch that was
