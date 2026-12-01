@@ -329,13 +329,93 @@ func RotateSealingKey(ctx context.Context, a *alloc.Allocator, ring sealing.Ring
 
 	ring.Expect(id, fp)
 
-	n, err := a.RotateSealingKey(ctx, current.ID, id, fp, by, ring.LedgerSealer())
+	// EVERY DATA KEY IS RE-WRAPPED BEFORE THE LEDGER'S TRANSACTION BEGINS, which records
+	// the set only if the ledger still holds exactly what was read.
+	unnamed := func(err error) error {
+		return fmt.Errorf("key %s is written to %s and not named by the ledger: %w", id, sealing.Dir(identityDir), err)
+	}
+
+	read, err := a.SealingDataKeys(ctx)
 	if err != nil {
-		return id, 0, []string{id}, fmt.Errorf("key %s is written to %s and not named by the ledger: %w", id,
-			sealing.Dir(identityDir), err)
+		return id, 0, []string{id}, unnamed(err)
+	}
+
+	rewrapped := make(map[string]string, len(read))
+
+	for i := range read {
+		dk := &read[i]
+
+		to, err := ring.RewrapDataKey(dataKeyPlace(*dk), dk.Wrapped, id)
+		if err != nil {
+			return id, 0, []string{id}, unnamed(fmt.Errorf("re-wrap data key %s from key %s: %w", dk.ID, dk.KeyID,
+				err))
+		}
+
+		rewrapped[dk.ID] = to
+	}
+
+	n, err := a.RotateSealingKey(ctx, current.ID, id, fp, by, read, rewrapped)
+	if err != nil {
+		return id, 0, []string{id}, unnamed(err)
 	}
 
 	return id, n, []string{id}, nil
+}
+
+// prepareAttempts bounds how often DataKeyFor prepares a data key again after a
+// rotation replaced the key it wrapped it under.
+const prepareAttempts = 3
+
+// DataKeyFor is the owner's data key within its domain, made and wrapped under the
+// current key when it has none: the one way a feature that seals gets its owner's data
+// key.
+//
+// THE WRAPPING HAPPENS BEFORE THE LEDGER'S TRANSACTION BEGINS, so no write holds the
+// single writer slot while a key is used; the transaction records it only if the key it
+// was wrapped under is still current, and answers another writer's data key when that
+// one won. A rotation in between is prepared for again, a few times.
+func DataKeyFor(ctx context.Context, a *alloc.Allocator, ring sealing.Ring, domain sealing.Domain, owner string) (
+	alloc.DataKey, error,
+) {
+	if err := sealing.CheckPlace(domain, owner); err != nil {
+		return alloc.DataKey{}, err
+	}
+
+	for range prepareAttempts {
+		dk, err := a.ExistingDataKey(ctx, string(domain), owner)
+		if err == nil || !errors.Is(err, alloc.ErrNoDataKey) {
+			return dk, err
+		}
+
+		keyID, err := a.CurrentSealingKey(ctx)
+		if err != nil {
+			return alloc.DataKey{}, err
+		}
+
+		id, err := sealing.NewID()
+		if err != nil {
+			return alloc.DataKey{}, err
+		}
+
+		p := alloc.DataKey{ID: id, Domain: string(domain), Owner: owner, KeyID: keyID}
+
+		if p.Wrapped, err = ring.WrapNewDataKey(dataKeyPlace(p)); err != nil {
+			return alloc.DataKey{}, fmt.Errorf("make %s %s's data key: %w", domain, owner, err)
+		}
+
+		dk, err = a.RecordDataKey(ctx, p)
+		if !errors.Is(err, alloc.ErrSealingKeyMoved) {
+			return dk, err
+		}
+	}
+
+	return alloc.DataKey{}, fmt.Errorf("%s %s's data key: the current key changed under %d attempts: %w", domain,
+		owner, prepareAttempts, alloc.ErrSealingKeyMoved)
+}
+
+// dataKeyPlace is where a data key belongs, as the ring binds it.
+func dataKeyPlace(dk alloc.DataKey) sealing.DataKeyPlace {
+	return sealing.DataKeyPlace{Domain: sealing.Domain(dk.Domain), Owner: dk.Owner, DataKeyID: dk.ID, KeyID: dk.KeyID}
 }
 
 // RetireSealingKey retires a key the ledger proves wraps nothing, then moves its file
