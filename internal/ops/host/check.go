@@ -363,6 +363,7 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 		// here decides whether the deployment may run.
 		reportLocalBackupAge(ctx, env)
 		reportLedgerRoom(env, cfg)
+		reportEdgePreviews(env, cfg)
 		reportBackupAge(ctx, env, cfg, skipNetworkProbes)
 		reportBedrockPrincipal(ctx, env, cfg, skipNetworkProbes, bedrockWhoami)
 		reportTimer(ctx, env, "updates", deploy.UpgradeTimerName,

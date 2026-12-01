@@ -304,8 +304,9 @@ func TestAStartForAnotherBackendIsAnsweredNeither(t *testing.T) {
 	}
 }
 
-// NOTHING IS DELIVERED TO A FORK NOT MADE UNIQUE (#938): a start naming any delivery is
-// refused when the command is taken, the launch, the fork and a resume of a compute
+// A DELIVERY OF A KIND NOTHING DEFINES (none is yet; each is delivered only to a fork
+// recorded proved unique and released, #938): a start naming any delivery is refused
+// when the command is taken, the launch, the fork and a resume of a compute
 // already running alike, before the backend is asked anything and before any answer a
 // start gives itself.
 func TestADeliveryIsRefusedBeforeAnyStartAnswers(t *testing.T) {
@@ -320,7 +321,7 @@ func TestADeliveryIsRefusedBeforeAnyStartAnswers(t *testing.T) {
 		r, host := launchingRunner(t, map[string]*provider.Instance{name: {ID: name, Name: name, Running: true}})
 
 		res := r.WorkspaceCommand(t.Context(), kind, cmd, false)
-		if res.OK || !strings.Contains(res.Error, "#938") || res.Workspace == nil || res.Workspace.NothingStarted ||
+		if res.OK || !strings.Contains(res.Error, "no delivery is") || res.Workspace == nil || res.Workspace.NothingStarted ||
 			res.Workspace.Stopped {
 			t.Errorf("%s naming a delivery = %+v (%s), want it refused, answered neither", kind, res.Workspace,
 				res.Error)

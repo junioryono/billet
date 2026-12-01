@@ -29,19 +29,19 @@ network:
   preview_ports: [3000, 8080]
 `
 
-// A FORK IS NOT YET MADE UNIQUE BEFORE IT RUNS, so even a good block is refused,
-// naming where that is tracked, and nothing a user writes turns workspaces on; the
-// refusal is the only error a good block gets.
-func TestAWorkspacesBlockIsRefusedUntilAForkIsMadeUnique(t *testing.T) {
+// A GOOD BLOCK IS REFUSED UNTIL A WORKSPACE CAN NEITHER BE STRANDED NOR REACHED BEFORE
+// ITS PROOF, naming where that is tracked, and nothing a user writes turns workspaces
+// on; the refusal is the only error a good block gets.
+func TestAWorkspacesBlockIsRefusedUntilItsOperationsAreSafe(t *testing.T) {
 	t.Parallel()
 
 	_, err := Load(writeConfig(t, workspacesYAML(goodWorkspaces)))
-	if err == nil || !strings.Contains(err.Error(), "not yet made unique") || !strings.Contains(err.Error(), "#938") {
-		t.Fatalf("a good workspaces block loaded with %v, want a refusal naming #938", err)
+	if err == nil || !strings.Contains(err.Error(), "#1070") {
+		t.Fatalf("a good workspaces block loaded with %v, want a refusal naming #1070", err)
 	}
 
 	if strings.Count(err.Error(), "server.workspaces") != 1 {
-		t.Errorf("a good block was refused for more than the barrier: %v", err)
+		t.Errorf("a good block was refused for more than #1070: %v", err)
 	}
 }
 
@@ -80,7 +80,7 @@ func TestAWorkspacesBlockNamesItsNetwork(t *testing.T) {
 
 		switch {
 		case tc.want == "" && (err == nil || strings.Count(err.Error(), "server.workspaces") != 1):
-			t.Errorf("%s: Load = %v, want only the barrier's refusal", name, err)
+			t.Errorf("%s: Load = %v, want only #1070's refusal", name, err)
 		case tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)):
 			t.Errorf("%s: Load = %v, want an error saying %q", name, err, tc.want)
 		}

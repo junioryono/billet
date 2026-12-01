@@ -19,6 +19,7 @@ import (
 
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/egress"
+	"github.com/junioryono/billet/internal/guesthold"
 	"github.com/junioryono/billet/internal/provider"
 	"github.com/junioryono/billet/internal/workspacenet"
 )
@@ -295,8 +296,10 @@ type fakeNS struct {
 	listened []string
 	dialed   []netip.AddrPort
 	conns    []*idleConn
-	// onClose sees the namespace let go, which is where a test records when.
+	// onClose sees the namespace let go, which is where a test records when, and onDial
+	// sees a connection made, before it is answered.
 	onClose func()
+	onDial  func()
 	// id is the namespace's identity, apart from its path as a real one's is: two
 	// handles on one namespace have different paths. Zero gives one of its own.
 	id uint64
@@ -323,6 +326,14 @@ func (n *fakeNS) Inode() (uint64, error) {
 }
 
 func (n *fakeNS) Dial(_ context.Context, to netip.AddrPort) (net.Conn, error) {
+	n.mu.Lock()
+	hook := n.onDial
+	n.mu.Unlock()
+
+	if hook != nil {
+		hook()
+	}
+
 	n.mu.Lock()
 	defer n.mu.Unlock()
 
@@ -840,6 +851,145 @@ func TestAWorkspaceIsReachedOnlyOnAPreviewPort(t *testing.T) {
 
 	if _, err := plain.p.DialWorkspace(t.Context(), theInstance, 8080); !errors.Is(err, provider.ErrNotWorkspace) {
 		t.Errorf("DialWorkspace to a guest on a bridge = %v, want it refused as no workspace", err)
+	}
+}
+
+// A PREVIEW REACHES ONLY A FORK RECORDED PROVED UNIQUE AND RELEASED (#938): until then
+// what listens in it is its golden's, resumed.
+func TestAPreviewReachesOnlyAForkProvedAndReleased(t *testing.T) {
+	t.Parallel()
+
+	for name, change := range map[string]func(*resources){
+		"never recorded released": func(res *resources) { res.Released = false },
+		"no proof":                func(res *resources) { res.Unique = nil },
+		"an empty proof":          func(res *resources) { res.Unique = &uniqueRecord{} },
+	} {
+		h, _, ns := workspaceHarness(t)
+		want := publishWorkspaceGolden(t, h)
+
+		if _, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want); err != nil {
+			t.Fatalf("Restore: %v", err)
+		}
+
+		j := h.p.jailFor(theInstance)
+
+		res, err := resourcesOf(j)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		change(&res)
+
+		if err := h.p.writeResources(j, res); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := h.p.DialWorkspace(t.Context(), theInstance, 8080); !errors.Is(err, provider.ErrWorkspaceNotRunning) {
+			t.Errorf("%s: DialWorkspace = %v, want it refused as not yet running", name, err)
+		}
+
+		if _, _, dialed, _ := ns.state(); len(dialed) != 0 {
+			t.Errorf("%s: dialed %v, want nothing", name, dialed)
+		}
+	}
+}
+
+// A PREVIEW IS REFUSED WHEN THE FORK IT REACHED IS NOT THE ONE ITS RECORD PROVED: a VMM
+// restored under the same name between the record's read and the connection writes a
+// record with no proof until it proves itself, and the connection is closed.
+func TestAPreviewReadsTheProofAgainOnceConnected(t *testing.T) {
+	t.Parallel()
+
+	h, _, ns := workspaceHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	if _, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+
+	j := h.p.jailFor(theInstance)
+
+	ns.mu.Lock()
+	ns.onDial = func() {
+		res, err := resourcesOf(j)
+		if err != nil {
+			t.Error(err)
+
+			return
+		}
+
+		res.Released, res.Unique = false, nil
+		if err := h.p.writeResources(j, res); err != nil {
+			t.Error(err)
+		}
+	}
+	ns.mu.Unlock()
+
+	if _, err := h.p.DialWorkspace(t.Context(), theInstance, 8080); !errors.Is(err, provider.ErrWorkspaceNotRunning) {
+		t.Errorf("a preview whose fork was restored again while it connected = %v, want it refused", err)
+	}
+}
+
+// A WORKSPACE'S TERMINAL IS NOT DIALLED until its fork is recorded proved and released:
+// DialGuest refuses before it reaches for the guest's vsock.
+func TestAWorkspacesTerminalIsNotDialledBeforeItsProof(t *testing.T) {
+	t.Parallel()
+
+	h, _, _ := workspaceHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	if _, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+
+	j := h.p.jailFor(theInstance)
+
+	res, err := resourcesOf(j)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res.Released = false
+	if err := h.p.writeResources(j, res); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := h.p.DialGuest(t.Context(), theInstance, 7022); !errors.Is(err, provider.ErrWorkspaceNotRunning) {
+		t.Errorf("DialGuest to an unreleased fork's terminal = %v, want it refused before any dial", err)
+	}
+}
+
+// A WORKSPACE'S FORK IS REACHED AT ITS HOLD ALONE until it is recorded proved unique and
+// released; a guest that is no workspace's is reached as it was.
+func TestAWorkspacesForkIsReachedAtItsHoldAloneUntilProved(t *testing.T) {
+	t.Parallel()
+
+	proof := &uniqueRecord{MachineID: "0123456789abcdef", HostKeys: "1123456789abcdef",
+		Hostname: "2123456789abcdef", Docker: "3123456789abcdef"}
+	malformed := &uniqueRecord{MachineID: "not-a-digest", HostKeys: "1123456789abcdef",
+		Hostname: "2123456789abcdef", Docker: "3123456789abcdef"}
+
+	for _, c := range []struct {
+		name  string
+		res   resources
+		port  int
+		reach bool
+	}{
+		{"a job's guest", resources{}, 7022, true},
+		{"an unproved fork at its hold", resources{Workspace: &workspaceRecord{}}, guesthold.Port, true},
+		{"an unproved fork's terminal", resources{Workspace: &workspaceRecord{}}, 7022, false},
+		{"a proved fork never released", resources{Workspace: &workspaceRecord{}, Unique: proof}, 7022, false},
+		{"a released fork with a malformed proof", resources{Workspace: &workspaceRecord{}, Released: true,
+			Unique: malformed}, 7022, false},
+		{"a released fork missing a digest", resources{Workspace: &workspaceRecord{}, Released: true,
+			Unique: &uniqueRecord{MachineID: proof.MachineID}}, 7022, false},
+		{"a proved, released fork", resources{Workspace: &workspaceRecord{}, Released: true, Unique: proof}, 7022,
+			true},
+	} {
+		err := reachable(c.res, c.port)
+		if (err == nil) != c.reach || (err != nil && !errors.Is(err, provider.ErrWorkspaceNotRunning)) {
+			t.Errorf("%s on port %d: reachable = %v, want reached %t", c.name, c.port, err, c.reach)
+		}
 	}
 }
 

@@ -852,9 +852,17 @@ var (
 // connection reaches the guest. The namespace's rules refuse every other port whatever
 // asks, so this check is the first refusal, not the only one.
 func (p *Provider) DialWorkspace(ctx context.Context, instance string, port uint16) (net.Conn, error) {
-	j, _, n, err := p.workspaceJail(instance)
+	j, res, n, err := p.workspaceJail(instance)
 	if err != nil {
 		return nil, err
+	}
+
+	// ONLY A FORK RECORDED PROVED UNIQUE AND RELEASED (#938): until then what listens in
+	// it is its golden's, resumed, and a preview would be answered by the golden's
+	// services in every fork of it.
+	if !res.Released || !res.Unique.proved() {
+		return nil, fmt.Errorf("firecracker: %w: %s is not yet recorded proved unique and released",
+			provider.ErrWorkspaceNotRunning, instance)
 	}
 
 	if !n.previews.Permits(port) {
@@ -865,7 +873,20 @@ func (p *Provider) DialWorkspace(ctx context.Context, instance string, port uint
 
 	w := p.workspaces.get(instance)
 	if w != nil && w.ready.Load() {
-		return w.ns.Dial(ctx, to)
+		conn, err := w.ns.Dial(ctx, to)
+		if err != nil {
+			return nil, err
+		}
+
+		// AND AGAIN ONCE CONNECTED, as below: the namespace held may be a VMM's restored
+		// under this name since the record was read.
+		if err := p.provedFork(instance); err != nil {
+			_ = conn.Close()
+
+			return nil, err
+		}
+
+		return conn, nil
 	}
 
 	// A WORKSPACE AN EARLIER PROCESS STARTED, which KeepWorkspaces has not reached yet, OR
@@ -893,7 +914,30 @@ func (p *Provider) DialWorkspace(ctx context.Context, instance string, port uint
 		}
 	}
 
+	// THE PROOF READ AGAIN once the namespace is pinned: a VMM restored under this name
+	// since the first read writes a record with none until it proves itself, so the
+	// namespace pinned is a proved fork's, or this refuses.
+	if err := p.provedFork(instance); err != nil {
+		return nil, err
+	}
+
 	return ns.Dial(ctx, to)
+}
+
+// provedFork refuses unless instance's record says its fork was proved unique and
+// released, or could not be read.
+func (p *Provider) provedFork(instance string) error {
+	res, err := resourcesOf(p.jailFor(instance))
+	if err != nil {
+		return fmt.Errorf("firecracker: %w: %s: %w", provider.ErrWorkspaceNotRunning, instance, err)
+	}
+
+	if !res.Released || !res.Unique.proved() {
+		return fmt.Errorf("firecracker: %w: %s is not yet recorded proved unique and released",
+			provider.ErrWorkspaceNotRunning, instance)
+	}
+
+	return nil
 }
 
 // sameNamespace refuses two handles that are not one namespace, or that could not be

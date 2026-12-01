@@ -3,6 +3,8 @@ package scripts_test
 import (
 	"archive/tar"
 	"bytes"
+	"context"
+	"crypto/md5"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -14,41 +16,254 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // sourceServer stands in for Launchpad, the PostgreSQL archive, Adoptium's
 // releases and kernel.org at once: it serves each file at its path, answers 404
-// for anything else, and records what was asked for.
+// for anything else, and records what was asked for. A held path sends its length
+// and its first bytes and then nothing more, as a stalled transfer does; a silent
+// one answers nothing at all to its first requests; a cut one declares its whole
+// length to its first requests and ends after the bytes it is cut at.
 type sourceServer struct {
 	*httptest.Server
 
-	mu    sync.Mutex
-	files map[string]string
-	asked []string
+	mu     sync.Mutex
+	files  map[string]string
+	asked  []string
+	held   map[string]int
+	silent map[string]int
+	cut    map[string][2]int
+	broken map[string]int
+	// once answers a path's next request with a status and a body of its own, each
+	// framed exactly.
+	once map[string]onceAnswer
+	// late answers a path's next request after a wait.
+	late map[string]time.Duration
+	// slow sends a path's body in two halves, a pause between them.
+	slow map[string]time.Duration
+}
+
+type onceAnswer struct {
+	status int
+	body   string
+	// held declares the body's length and sends none of it, holding the answer open.
+	held bool
+	// again is how many more requests are answered the same way after this one.
+	again int
 }
 
 func newSourceServer(t *testing.T) *sourceServer {
 	t.Helper()
 
-	s := &sourceServer{files: map[string]string{}}
+	s := &sourceServer{files: map[string]string{}, held: map[string]int{}, silent: map[string]int{}, cut: map[string][2]int{}, broken: map[string]int{}, once: map[string]onceAnswer{}, late: map[string]time.Duration{}, slow: map[string]time.Duration{}}
+	// RELEASED BEFORE THE SERVER CLOSES, which waits for every handler.
+	release := make(chan struct{})
 	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		s.asked = append(s.asked, r.URL.Path)
 		body, ok := s.files[r.URL.Path]
+		sent, held := s.held[r.URL.Path]
+		quiet := s.silent[r.URL.Path] > 0
+		if quiet {
+			s.silent[r.URL.Path]--
+		}
+		first, answered := s.once[r.URL.Path]
+		delete(s.once, r.URL.Path)
+		if answered && first.again > 0 {
+			s.once[r.URL.Path] = onceAnswer{status: first.status, body: first.body, held: first.held, again: first.again - 1}
+		}
+		wait := s.late[r.URL.Path]
+		delete(s.late, r.URL.Path)
+		pause := s.slow[r.URL.Path]
+		broken := s.broken[r.URL.Path] > 0
+		if broken {
+			s.broken[r.URL.Path]--
+		}
+		cut, short := s.cut[r.URL.Path]
+		if short {
+			cut[0]--
+			if cut[0] <= 0 {
+				delete(s.cut, r.URL.Path)
+			} else {
+				s.cut[r.URL.Path] = cut
+			}
+		}
 		s.mu.Unlock()
+		if wait > 0 {
+			select {
+			case <-time.After(wait):
+			case <-r.Context().Done():
+				return
+			}
+		}
+		if quiet {
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+
+			return
+		}
 		if !ok {
 			http.NotFound(w, r)
+
+			return
+		}
+		if answered {
+			w.Header().Set("Content-Length", strconv.Itoa(len(first.body)))
+			w.WriteHeader(first.status)
+			if !first.held {
+				fmt.Fprint(w, first.body)
+
+				return
+			}
+			if err := http.NewResponseController(w).Flush(); err != nil {
+				return
+			}
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+
+			return
+		}
+		if short {
+			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+			fmt.Fprint(w, body[:cut[1]])
+
+			return
+		}
+		// A CHUNKED ANSWER THAT ENDS INSIDE ITS FIRST CHUNK, which no Go handler can
+		// write through the ResponseWriter, so the connection is taken and written raw.
+		if broken {
+			conn, buf, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			fmt.Fprint(buf, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n40\r\nhalf")
+			_ = buf.Flush()
+
+			return
+		}
+		if held {
+			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+			fmt.Fprint(w, body[:sent])
+			if err := http.NewResponseController(w).Flush(); err != nil {
+				return
+			}
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+
+			return
+		}
+		if pause > 0 {
+			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+			fmt.Fprint(w, body[:len(body)/2])
+			if err := http.NewResponseController(w).Flush(); err != nil {
+				return
+			}
+			select {
+			case <-time.After(pause):
+			case <-r.Context().Done():
+				return
+			}
+			fmt.Fprint(w, body[len(body)/2:])
 
 			return
 		}
 		fmt.Fprint(w, body)
 	}))
 	t.Cleanup(s.Close)
+	t.Cleanup(func() { close(release) })
 
 	return s
+}
+
+// hold makes PATH a transfer that stalls after its first SENT bytes.
+func (s *sourceServer) hold(path string, sent int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.held[path] = sent
+}
+
+// shorten makes PATH end after its first AT bytes in its next N answers, each
+// declaring the whole length.
+func (s *sourceServer) shorten(path string, n, at int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cut[path] = [2]int{n, at}
+}
+
+// breakChunks makes PATH's next N answers chunked and ended inside their first chunk.
+func (s *sourceServer) breakChunks(path string, n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.broken[path] = n
+}
+
+// answerOnce makes PATH's next answer STATUS with BODY, its length declared exactly.
+func (s *sourceServer) answerOnce(path string, status int, body string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.once[path] = onceAnswer{status: status, body: body}
+}
+
+// answerTimes makes PATH's next N answers STATUS with BODY.
+func (s *sourceServer) answerTimes(path string, status int, body string, n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.once[path] = onceAnswer{status: status, body: body, again: n - 1}
+}
+
+// answerOnceHeld makes PATH's next answer STATUS, declaring BODY's length and
+// sending none of it until the client goes.
+func (s *sourceServer) answerOnceHeld(path string, status int, body string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.once[path] = onceAnswer{status: status, body: body, held: true}
+}
+
+// timesAsked is how many times PATH was asked for.
+func (s *sourceServer) timesAsked(path string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, p := range s.asked {
+		if p == path {
+			n++
+		}
+	}
+
+	return n
+}
+
+// trickle makes PATH's body come in two halves, PAUSE between them.
+func (s *sourceServer) trickle(path string, pause time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.slow[path] = pause
+}
+
+// delay makes PATH's next answer come after WAIT.
+func (s *sourceServer) delay(path string, wait time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.late[path] = wait
+}
+
+// quiet makes PATH answer nothing to its next N requests.
+func (s *sourceServer) quiet(path string, n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.silent[path] = n
 }
 
 func digest(body string) string {
@@ -70,7 +285,11 @@ func (s *sourceServer) debianSource(dir, dsc string, files map[string]string) {
 	for _, name := range names {
 		fmt.Fprintf(&b, " %s %d %s\n", digest(files[name]), len(files[name]), name)
 	}
+	// THE SAME FILES IN Files, as every .dsc has them, by their MD5.
 	b.WriteString("Files:\n")
+	for _, name := range names {
+		fmt.Fprintf(&b, " %x %d %s\n", md5.Sum([]byte(files[name])), len(files[name]), name)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.files[dir+dsc] = b.String()
@@ -199,11 +418,15 @@ func (fx *sourceFixture) run(t *testing.T, kernelVersion string) (string, string
 }
 
 // runInto runs the fetcher against the fixture into OUT.
-func (fx *sourceFixture) runInto(t *testing.T, kernelVersion, out string) (string, string, bool) {
+func (fx *sourceFixture) runInto(t *testing.T, kernelVersion, out string, env ...string) (string, string, bool) {
 	t.Helper()
 
-	cmd := exec.CommandContext(t.Context(), "python3", "fetch-image-sources.py", fx.manifest, kernelVersion, fx.config, out)
-	cmd.Env = append(os.Environ(),
+	// A BOUND ON THE RUN, so a fetcher that never ends fails its test rather than
+	// the suite's timeout.
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "python3", "fetch-image-sources.py", fx.manifest, kernelVersion, fx.config, out)
+	cmd.Env = append(append(os.Environ(), env...),
 		"BILLET_SOURCES_LAUNCHPAD="+fx.srv.URL,
 		"BILLET_SOURCES_PGDG="+fx.srv.URL,
 		"BILLET_SOURCES_ADOPTIUM="+fx.srv.URL,
@@ -311,7 +534,8 @@ func TestTheSourceArchiveRefusesWhatItCannotVerify(t *testing.T) {
 			stage: func(t *testing.T, fx *sourceFixture) {
 				t.Helper()
 
-				fx.srv.serve("/ubuntu/+archive/primary/+sourcefiles/hello/2.10-3/hello_2.10.orig.tar.gz", "tampered")
+				// AS LONG AS THE ONE IT STANDS FOR, so its digest, not its length, refuses it.
+				fx.srv.serve("/ubuntu/+archive/primary/+sourcefiles/hello/2.10-3/hello_2.10.orig.tar.gz", "tampered upstr")
 			},
 			want:   "hello 2.10-3: hello_2.10.orig.tar.gz: sha256",
 			absent: "hello_2.10-3/hello_2.10.orig.tar.gz",
@@ -876,5 +1100,742 @@ func TestGuestReleasePublisherHoldsTheSourceArchiveWhole(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A STALLED FETCH ENDS AT ITS DEADLINE, NAMING WHAT IT WAS FETCHING (#993): a
+// transfer that sends its length and its first bytes and then nothing, slower
+// than any socket timeout would notice, fails the run once the whole fetch passes
+// its deadline, and the failure names the source, the URL, and what it received;
+// the process ends although a worker is still blocked on that socket.
+func TestTheSourceFetchFailsAtItsDeadlineNamingWhatItWasFetching(t *testing.T) {
+	t.Parallel()
+
+	fx := newSourceFixture(t)
+	path := "/ubuntu/+archive/primary/+sourcefiles/hello/2.10-3/hello_2.10.orig.tar.gz"
+	fx.srv.hold(path, 5)
+	began := time.Now()
+	// NO PROGRESS LINE in the run, so what names the stalled transfer is the deadline.
+	_, output, ok := fx.runInto(t, "6.1.155", filepath.Join(t.TempDir(), "sources"),
+		"BILLET_SOURCES_DEADLINE=3", "BILLET_SOURCES_TIMEOUT=60", "BILLET_SOURCES_PROGRESS=3600")
+	took := time.Since(began)
+	if ok || strings.Contains(output, "Traceback") {
+		t.Fatalf("a stalled fetch succeeded, or failed by an exception:\n%s", output)
+	}
+	banner := strings.Index(output, "passed its deadline of 0 minutes with")
+	named := strings.Index(output, "hello 2.10-3: "+fx.srv.URL+path+", 5 bytes in")
+	if banner < 0 || named < banner || !strings.Contains(output, "still fetching:") ||
+		strings.Contains(output, "sources done after") {
+		t.Errorf("the deadline did not name the stalled transfer after its banner:\n%s", output)
+	}
+	// A GUARD, NOT THE CONDITION: a fetcher that waited on its blocked worker would
+	// run until the test's own context ends it.
+	if took > 30*time.Second {
+		t.Errorf("the fetch took %v to end at a three-second deadline", took)
+	}
+}
+
+// A CLOCK THAT CANNOT RUN IS REFUSED BEFORE ANYTHING IS FETCHED: a progress
+// interval of nothing would say progress in a tight loop, and a deadline of nothing
+// would end the run before it began.
+func TestTheFetchRefusesAClockThatCannotRun(t *testing.T) {
+	t.Parallel()
+
+	fx := newSourceFixture(t)
+	for _, setting := range []string{"BILLET_SOURCES_PROGRESS=0", "BILLET_SOURCES_PROGRESS=-1", "BILLET_SOURCES_DEADLINE=0",
+		"BILLET_SOURCES_GRACE=-1", "BILLET_SOURCES_TIMEOUT=0", "BILLET_SOURCES_DEADLINE=soon", "BILLET_SOURCES_GRACE=inf"} {
+		said, err := os.CreateTemp(t.TempDir(), "said")
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := filepath.Join(t.TempDir(), "sources")
+		err = fx.runFetchTo(t, out, said, setting)
+		exit := (*exec.ExitError)(nil)
+		if !errors.As(err, &exit) || exit.ExitCode() != 2 {
+			t.Errorf("%s: the fetch ended %v, want status 2", setting, err)
+		}
+		if output, err := os.ReadFile(said.Name()); err != nil ||
+			!strings.Contains(string(output), "the deadline, the timeout and the progress interval must be positive numbers") {
+			t.Errorf("%s: the fetch said %q (%v), not why", setting, output, err)
+		}
+		if _, err := os.Stat(out); !os.IsNotExist(err) {
+			t.Errorf("%s: the fetch made its output directory before refusing (%v)", setting, err)
+		}
+		said.Close()
+	}
+}
+
+// A SOURCE BETWEEN ITS RETRIES IS NAMED AT THE DEADLINE TOO: its first two answers
+// fail, and it waits two seconds and then four to ask again, with nothing in
+// flight, when a four-second deadline passes; and another source's transfer, held
+// open all the while, is named beside it rather than in its place.
+func TestTheDeadlineNamesASourceBetweenItsRetries(t *testing.T) {
+	t.Parallel()
+
+	fx := newSourceFixture(t)
+	path := "/ubuntu/+archive/primary/+sourcefiles/hello/2.10-3/hello_2.10.orig.tar.gz"
+	fx.srv.answerTimes(path, http.StatusInternalServerError, "", 2)
+	held := "/linux-6.1.155.tar.xz"
+	fx.srv.hold(held, 3)
+	_, output, ok := fx.runInto(t, "6.1.155", filepath.Join(t.TempDir(), "sources"),
+		"BILLET_SOURCES_DEADLINE=4", "BILLET_SOURCES_PROGRESS=3600")
+	if ok || !strings.Contains(output, "passed its deadline") {
+		t.Fatalf("a fetch past its deadline did not say so:\n%s", output)
+	}
+	if !strings.Contains(output, "fetch-image-sources:   hello 2.10-3: nothing in flight, between its retries or not begun") {
+		t.Errorf("the deadline did not name the source between its retries:\n%s", output)
+	}
+	if !strings.Contains(output, "fetch-image-sources:   guest-kernel 6.1.155: "+fx.srv.URL+held+", 3 bytes in") {
+		t.Errorf("the deadline did not name the transfer still held open:\n%s", output)
+	}
+	// BETWEEN ITS RETRIES, NOT YET BEGUN: both failed answers were served.
+	if asked := fx.srv.timesAsked(path); asked != 2 {
+		t.Errorf("the source was asked for %d times by its deadline, want 2", asked)
+	}
+}
+
+// THE FETCH ENDS EVEN WHEN NOTHING READS WHAT IT SAYS: its output is a pipe already
+// full that nobody drains, so its deadline's printout blocks, and the hard stop a
+// grace past the deadline ends it all the same.
+func TestTheSourceFetchEndsWhenItsOutputIsHeld(t *testing.T) {
+	t.Parallel()
+
+	fx := newSourceFixture(t)
+	fx.srv.hold("/ubuntu/+archive/primary/+sourcefiles/hello/2.10-3/hello_2.10.orig.tar.gz", 5)
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	// FULL BEFORE THE FETCHER STARTS: write until the pipe takes no more.
+	if err := w.SetWriteDeadline(time.Now().Add(200 * time.Millisecond)); err != nil {
+		t.Skipf("this platform's pipes take no deadline: %v", err)
+	}
+	for {
+		if _, err := w.Write(make([]byte, 4096)); err != nil {
+			break
+		}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "python3", "fetch-image-sources.py", fx.manifest, "6.1.155", fx.config,
+		filepath.Join(t.TempDir(), "sources"))
+	cmd.Env = append(os.Environ(), "BILLET_SOURCES_LAUNCHPAD="+fx.srv.URL, "BILLET_SOURCES_PGDG="+fx.srv.URL,
+		"BILLET_SOURCES_ADOPTIUM="+fx.srv.URL, "BILLET_SOURCES_KERNEL="+fx.srv.URL, "BILLET_SOURCES_PIN="+fx.pin,
+		"BILLET_SOURCES_REVIEWED="+fx.reviewed, "BILLET_SOURCES_DEADLINE=2", "BILLET_SOURCES_GRACE=2",
+		"BILLET_SOURCES_PROGRESS=3600", "BILLET_SOURCES_TIMEOUT=60")
+	cmd.Stdout, cmd.Stderr = w, w
+	err = cmd.Run()
+	if ctx.Err() != nil {
+		t.Fatalf("the fetch was still running a minute in, its output held")
+	}
+	// THE HARD STOP'S OWN STATUS: the deadline's exit is 1, and it was held.
+	exit := (*exec.ExitError)(nil)
+	if !errors.As(err, &exit) || exit.ExitCode() != 3 {
+		t.Errorf("the fetch ended %v, want the hard stop's status 3", err)
+	}
+}
+
+// AN ANSWER'S STATUS IS JUDGED BEFORE ITS BODY IS READ: a 206 whose body is held
+// open is refused at once and asked for again, rather than read until the socket's
+// timeout; and a tarball shorter than its description said is asked for again
+// rather than refused by its digest once.
+func TestAPartIsRefusedBeforeItIsRead(t *testing.T) {
+	t.Parallel()
+
+	fx := newSourceFixture(t)
+	dsc := "/ubuntu/+archive/primary/+sourcefiles/hello/2.10-3/hello_2.10-3.dsc"
+	orig := "/ubuntu/+archive/primary/+sourcefiles/hello/2.10-3/hello_2.10.orig.tar.gz"
+	fx.srv.mu.Lock()
+	body := fx.srv.files[dsc]
+	fx.srv.mu.Unlock()
+	// NO BYTE OF EITHER BODY IS SENT: a read before the status was judged would wait
+	// out the socket's timeout, on the description's path and the tarball's alike.
+	fx.srv.answerOnceHeld(dsc, http.StatusPartialContent, body)
+	fx.srv.answerOnceHeld(orig, http.StatusPartialContent, "hello upstream")
+	began := time.Now()
+	out, output, ok := fx.runInto(t, "6.1.155", filepath.Join(t.TempDir(), "sources"), "BILLET_SOURCES_TIMEOUT=30")
+	// A GUARD, NOT THE CONDITION: a part read before its status was judged would sit
+	// out the thirty-second timeout first.
+	if took := time.Since(began); took > 20*time.Second {
+		t.Errorf("a held 206 took %v to be refused", took)
+	}
+	if !ok {
+		t.Fatalf("the fetch failed:\n%s", output)
+	}
+	if got, err := os.ReadFile(filepath.Join(out, "hello_2.10-3", "hello_2.10.orig.tar.gz")); err != nil || string(got) != "hello upstream" {
+		t.Errorf("the tarball holds %q (%v)", got, err)
+	}
+	for _, path := range []string{dsc, orig} {
+		if asked := fx.srv.timesAsked(path); asked != 2 {
+			t.Errorf("%s was asked for %d times, want 2", path, asked)
+		}
+	}
+}
+
+// A TARBALL SHORTER THAN ITS DESCRIPTION SAYS IS ASKED FOR AGAIN, rather than
+// refused by its digest once.
+func TestAShortTarballIsAskedForAgain(t *testing.T) {
+	t.Parallel()
+
+	fx := newSourceFixture(t)
+	orig := "/ubuntu/+archive/primary/+sourcefiles/hello/2.10-3/hello_2.10.orig.tar.gz"
+	fx.srv.answerOnce(orig, http.StatusOK, "hello upst")
+	out, output, ok := fx.runInto(t, "6.1.155", filepath.Join(t.TempDir(), "sources"))
+	if !ok {
+		t.Fatalf("the fetch failed:\n%s", output)
+	}
+	if got, err := os.ReadFile(filepath.Join(out, "hello_2.10-3", "hello_2.10.orig.tar.gz")); err != nil || string(got) != "hello upstream" {
+		t.Errorf("the tarball holds %q (%v)", got, err)
+	}
+	if asked := fx.srv.timesAsked(orig); asked != 2 {
+		t.Errorf("the short tarball was asked for %d times, want 2", asked)
+	}
+}
+
+// heldOutput is a pipe already full, its read end open and never drained.
+func heldOutput(t *testing.T) *os.File {
+	t.Helper()
+
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { r.Close(); w.Close() })
+	if err := w.SetWriteDeadline(time.Now().Add(200 * time.Millisecond)); err != nil {
+		t.Skipf("this platform's pipes take no deadline: %v", err)
+	}
+	for {
+		if _, err := w.Write(make([]byte, 4096)); err != nil {
+			break
+		}
+	}
+
+	return w
+}
+
+// runFetchTo runs the fetcher against the fixture into OUT with its output on W,
+// bounded by a minute, and returns how it ended.
+func (fx *sourceFixture) runFetchTo(t *testing.T, out string, w *os.File, env ...string) error {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "python3", "fetch-image-sources.py", fx.manifest, "6.1.155", fx.config, out)
+	cmd.Env = append(append(os.Environ(), "BILLET_SOURCES_LAUNCHPAD="+fx.srv.URL, "BILLET_SOURCES_PGDG="+fx.srv.URL,
+		"BILLET_SOURCES_ADOPTIUM="+fx.srv.URL, "BILLET_SOURCES_KERNEL="+fx.srv.URL, "BILLET_SOURCES_PIN="+fx.pin,
+		"BILLET_SOURCES_REVIEWED="+fx.reviewed), env...)
+	cmd.Stdout, cmd.Stderr = w, w
+	err := cmd.Run()
+	if ctx.Err() != nil {
+		t.Fatalf("the fetch was still running a minute in")
+	}
+
+	return err
+}
+
+// PROGRESS SAID INTO AN OUTPUT NOBODY DRAINS HOLDS ONLY ITSELF: a progress line falls
+// due while a transfer is still under way, the transfer then finishes, and the run
+// collects it, writes its index and ends as a success; and a run whose output was
+// closed is done all the same.
+func TestProgressNobodyReadsHoldsNothing(t *testing.T) {
+	t.Parallel()
+
+	fx := newSourceFixture(t)
+	fx.srv.delay("/ubuntu/+archive/primary/+sourcefiles/hello/2.10-3/hello_2.10.orig.tar.gz", 1500*time.Millisecond)
+	out := filepath.Join(t.TempDir(), "sources")
+	if err := fx.runFetchTo(t, out, heldOutput(t), "BILLET_SOURCES_PROGRESS=0.3", "BILLET_SOURCES_DEADLINE=20",
+		"BILLET_SOURCES_GRACE=1"); err != nil {
+		t.Errorf("a run whose progress nobody read ended %v, want success", err)
+	}
+	if _, err := os.Stat(filepath.Join(out, "index.tsv")); err != nil {
+		t.Errorf("no index was written: %v", err)
+	}
+
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	out = filepath.Join(t.TempDir(), "sources")
+	if err := fx.runFetchTo(t, out, w, "BILLET_SOURCES_PROGRESS=3600"); err != nil {
+		t.Errorf("a run whose output was closed ended %v, want success", err)
+	}
+	if _, err := os.Stat(filepath.Join(out, "index.tsv")); err != nil {
+		t.Errorf("no index was written with the output closed: %v", err)
+	}
+}
+
+// A TEMURIN DIGEST CUT SHORT IS ASKED FOR AGAIN: its answer framed exactly and
+// holding part of the digest would otherwise be refused once, outside the retries.
+func TestACutTemurinDigestIsAskedForAgain(t *testing.T) {
+	t.Parallel()
+
+	fx := newSourceFixture(t)
+	sums := "/adoptium/temurin21-binaries/releases/download/jdk-21.0.12.1+1/OpenJDK21U-jdk-sources_21.0.12.1_1.tar.gz.sha256.txt"
+	fx.srv.answerOnce(sums, http.StatusOK, digest("jdk21")[:20])
+	if _, output, ok := fx.runInto(t, "6.1.155", filepath.Join(t.TempDir(), "sources")); !ok {
+		t.Fatalf("a fetch whose first Temurin digest was cut failed:\n%s", output)
+	}
+	if asked := fx.srv.timesAsked(sums); asked != 2 {
+		t.Errorf("the cut digest was asked for %d times, want 2", asked)
+	}
+}
+
+// A REFUSAL BEFORE ANY TRANSFER ENDS THE RUN, WHOEVER READS IT: an output directory
+// that is not empty is refused into an output already full, and the hard stop ends
+// the run with its own status.
+func TestAnEarlyRefusalEndsWhenItsOutputIsHeld(t *testing.T) {
+	t.Parallel()
+
+	fx := newSourceFixture(t)
+	out := t.TempDir()
+	writeTreeFile(t, out, "left", "from an earlier run\n")
+	err := fx.runFetchTo(t, out, heldOutput(t), "BILLET_SOURCES_DEADLINE=1", "BILLET_SOURCES_GRACE=1")
+	exit := (*exec.ExitError)(nil)
+	if !errors.As(err, &exit) || exit.ExitCode() != 3 {
+		t.Errorf("an early refusal into a held output ended %v, want the hard stop's status 3", err)
+	}
+}
+
+// A FILE GIVEN THE OUTPUT'S DESCRIPTOR IS NEVER WRITTEN TO AS THE OUTPUT: with
+// descriptor 1 closed when the run begins, a file a worker opens can be given it,
+// and progress said while that file downloads would land in the source.
+func TestProgressNeverLandsInADownload(t *testing.T) {
+	t.Parallel()
+
+	fx := newSourceFixture(t)
+	path := "/ubuntu/+archive/primary/+sourcefiles/hello/2.10-3/hello_2.10.orig.tar.gz"
+	fx.srv.trickle(path, time.Second)
+	out := filepath.Join(t.TempDir(), "sources")
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "sh", "-c", `exec python3 fetch-image-sources.py "$@" 1>&-`, "sh",
+		fx.manifest, "6.1.155", fx.config, out)
+	cmd.Env = append(os.Environ(), "BILLET_SOURCES_LAUNCHPAD="+fx.srv.URL, "BILLET_SOURCES_PGDG="+fx.srv.URL,
+		"BILLET_SOURCES_ADOPTIUM="+fx.srv.URL, "BILLET_SOURCES_KERNEL="+fx.srv.URL, "BILLET_SOURCES_PIN="+fx.pin,
+		"BILLET_SOURCES_REVIEWED="+fx.reviewed, "BILLET_SOURCES_PROGRESS=0.2")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("a fetch with its output closed failed: %v\n%s", err, output)
+	}
+	got, err := os.ReadFile(filepath.Join(out, "hello_2.10-3", "hello_2.10.orig.tar.gz"))
+	if err != nil || string(got) != "hello upstream" {
+		t.Errorf("the downloaded tarball holds %q (%v), want only what was served", got, err)
+	}
+
+	// WHICHEVER FILE IS GIVEN DESCRIPTOR 1: which one a run's workers are given
+	// depends on their order, so the fetcher's own say() is asked to write with a
+	// file it has been given there for certain.
+	file := filepath.Join(t.TempDir(), "part")
+	probe := `import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location("fetch", "fetch-image-sources.py")
+fetch = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fetch)
+fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT, 0o600)
+if fd != 1:
+    sys.exit("the file was given descriptor %d, not 1" % fd)
+fetch.say("fetch-image-sources: 0 of 1 sources done after 1 minutes; fetching:")
+`
+	if output, err := exec.CommandContext(ctx, "sh", "-c", `exec python3 -c "$1" "$2" 1>&-`, "sh", probe, file).
+		CombinedOutput(); err != nil {
+		t.Fatalf("the probe failed: %v\n%s", err, output)
+	}
+	if got, err := os.ReadFile(file); err != nil || len(got) != 0 {
+		t.Errorf("a file given descriptor 1 holds %q (%v), want nothing", got, err)
+	}
+}
+
+// A FETCH THAT IS DONE IS DONE, WHOEVER READS WHAT IT SAYS: every source fetched
+// and the index written, a final line into an output already full that nobody
+// drains ends the run as a success a grace later, rather than holding it.
+func TestAFetchThatIsDoneEndsWhenItsOutputIsHeld(t *testing.T) {
+	t.Parallel()
+
+	fx := newSourceFixture(t)
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	if err := w.SetWriteDeadline(time.Now().Add(200 * time.Millisecond)); err != nil {
+		t.Skipf("this platform's pipes take no deadline: %v", err)
+	}
+	for {
+		if _, err := w.Write(make([]byte, 4096)); err != nil {
+			break
+		}
+	}
+	out := filepath.Join(t.TempDir(), "sources")
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "python3", "fetch-image-sources.py", fx.manifest, "6.1.155", fx.config, out)
+	cmd.Env = append(os.Environ(), "BILLET_SOURCES_LAUNCHPAD="+fx.srv.URL, "BILLET_SOURCES_PGDG="+fx.srv.URL,
+		"BILLET_SOURCES_ADOPTIUM="+fx.srv.URL, "BILLET_SOURCES_KERNEL="+fx.srv.URL, "BILLET_SOURCES_PIN="+fx.pin,
+		"BILLET_SOURCES_REVIEWED="+fx.reviewed, "BILLET_SOURCES_GRACE=1", "BILLET_SOURCES_PROGRESS=3600")
+	cmd.Stdout, cmd.Stderr = w, w
+	err = cmd.Run()
+	if ctx.Err() != nil {
+		t.Fatalf("a fetch that was done was still saying so a minute in, its output held")
+	}
+	if err != nil {
+		t.Errorf("a fetch that was done ended %v, want success", err)
+	}
+	if _, err := os.Stat(filepath.Join(out, "index.tsv")); err != nil {
+		t.Errorf("no index was written: %v", err)
+	}
+}
+
+// THE HARD STOP HOLDS THROUGH SAYING WHAT FAILED: every transfer ended, one source
+// failed at once, and its report goes to an output already full that nobody
+// drains; the run ends by the hard stop's own status all the same.
+func TestTheHardStopHoldsThroughTheFailureReport(t *testing.T) {
+	t.Parallel()
+
+	fx := newSourceFixture(t)
+	fx.srv.forget("/linux-6.1.155.tar.xz")
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	if err := w.SetWriteDeadline(time.Now().Add(200 * time.Millisecond)); err != nil {
+		t.Skipf("this platform's pipes take no deadline: %v", err)
+	}
+	for {
+		if _, err := w.Write(make([]byte, 4096)); err != nil {
+			break
+		}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "python3", "fetch-image-sources.py", fx.manifest, "6.1.155", fx.config,
+		filepath.Join(t.TempDir(), "sources"))
+	cmd.Env = append(os.Environ(), "BILLET_SOURCES_LAUNCHPAD="+fx.srv.URL, "BILLET_SOURCES_PGDG="+fx.srv.URL,
+		"BILLET_SOURCES_ADOPTIUM="+fx.srv.URL, "BILLET_SOURCES_KERNEL="+fx.srv.URL, "BILLET_SOURCES_PIN="+fx.pin,
+		"BILLET_SOURCES_REVIEWED="+fx.reviewed, "BILLET_SOURCES_DEADLINE=2", "BILLET_SOURCES_GRACE=1",
+		"BILLET_SOURCES_PROGRESS=3600")
+	cmd.Stdout, cmd.Stderr = w, w
+	err = cmd.Run()
+	if ctx.Err() != nil {
+		t.Fatalf("the fetch was still saying what failed a minute in, its output held")
+	}
+	exit := (*exec.ExitError)(nil)
+	if !errors.As(err, &exit) || exit.ExitCode() != 3 {
+		t.Errorf("the fetch ended %v, want the hard stop's status 3", err)
+	}
+}
+
+// A SILENT ANSWER FAILS ITS ATTEMPT BY THE SOCKET'S TIMEOUT, AND IS ASKED AGAIN: a
+// server that answers nothing the first time a file is asked for costs one
+// timeout and a retry, and the fetch completes.
+func TestASilentAnswerIsAskedAgainAfterItsTimeout(t *testing.T) {
+	t.Parallel()
+
+	fx := newSourceFixture(t)
+	path := "/ubuntu/+archive/primary/+sourcefiles/hello/2.10-3/hello_2.10.orig.tar.gz"
+	fx.srv.quiet(path, 1)
+	began := time.Now()
+	out, output, ok := fx.runInto(t, "6.1.155", filepath.Join(t.TempDir(), "sources"),
+		"BILLET_SOURCES_TIMEOUT=1", "BILLET_SOURCES_DEADLINE=120")
+	// A GUARD, NOT THE CONDITION: a fetcher that ignored its timeout would wait on the
+	// silent answer for as long as the server held it.
+	if took := time.Since(began); took > 60*time.Second {
+		t.Errorf("a one-second timeout and one retry took %v", took)
+	}
+	if !ok {
+		t.Fatalf("a fetch whose first answer was silent failed:\n%s", output)
+	}
+	got, err := os.ReadFile(filepath.Join(out, "hello_2.10-3", "hello_2.10.orig.tar.gz"))
+	if err != nil || string(got) != "hello upstream" {
+		t.Fatalf("the retried file holds %q (%v)", got, err)
+	}
+	asked := 0
+	fx.srv.mu.Lock()
+	for _, p := range fx.srv.asked {
+		if p == path {
+			asked++
+		}
+	}
+	fx.srv.mu.Unlock()
+	if asked != 2 {
+		t.Errorf("the silent file was asked for %d times, want 2", asked)
+	}
+}
+
+// THE FETCH SAYS AS IT GOES WHAT IT IS FETCHING: a progress line names each transfer
+// in flight with what it has received, here one held for as long as the run lasts,
+// so a line cannot fall between its start and its end.
+func TestTheSourceFetchSaysWhatItIsFetching(t *testing.T) {
+	t.Parallel()
+
+	fx := newSourceFixture(t)
+	path := "/ubuntu/+archive/primary/+sourcefiles/hello/2.10-3/hello_2.10.orig.tar.gz"
+	fx.srv.hold(path, 5)
+	_, output, ok := fx.runInto(t, "6.1.155", filepath.Join(t.TempDir(), "sources"),
+		"BILLET_SOURCES_DEADLINE=5", "BILLET_SOURCES_TIMEOUT=60", "BILLET_SOURCES_PROGRESS=0.5")
+	progress := strings.Index(output, "sources done after 0 minutes; fetching:")
+	named := strings.Index(output, "hello 2.10-3: "+fx.srv.URL+path+", 5 bytes in")
+	deadline := strings.Index(output, "passed its deadline")
+	// ENDED BY ITS OWN DEADLINE, after a progress line had named the transfer.
+	if ok || deadline < 0 || progress < 0 || named < progress || named > deadline {
+		t.Errorf("no progress line named the transfer in flight before the deadline ended the run:\n%s", output)
+	}
+}
+
+// A CHUNKED ANSWER BROKEN OFF IS A FAILED ATTEMPT, ASKED FOR AGAIN: http.client
+// raises its own protocol error for one, which the fetcher retries as it does a
+// dropped connection, rather than letting it end the run, or the deadline's watch.
+func TestABrokenChunkedAnswerIsAskedForAgain(t *testing.T) {
+	t.Parallel()
+
+	fx := newSourceFixture(t)
+	path := "/ubuntu/+archive/primary/+sourcefiles/hello/2.10-3/hello_2.10.orig.tar.gz"
+	fx.srv.breakChunks(path, 1)
+	out, output, ok := fx.runInto(t, "6.1.155", filepath.Join(t.TempDir(), "sources"))
+	if !ok || strings.Contains(output, "Traceback") {
+		t.Fatalf("a fetch whose first answer was broken off failed:\n%s", output)
+	}
+	got, err := os.ReadFile(filepath.Join(out, "hello_2.10-3", "hello_2.10.orig.tar.gz"))
+	if err != nil || string(got) != "hello upstream" {
+		t.Fatalf("the retried file holds %q (%v)", got, err)
+	}
+}
+
+// A DESCRIPTION THAT IS NOT WHOLE IS ASKED FOR AGAIN, HOWEVER EXACT ITS FRAMING, AND
+// ONE THAT IS WHOLE IS TAKEN: a 206 of the whole unsigned description, a signed one
+// missing only its closing armor line, and a signed one cut at a checksum row after
+// a blank first line are each a failed attempt, and the fetch takes the whole .dsc
+// and both its files on the second; a whole signed one with CRLF line endings is
+// taken on the first. Each first answer declares its length exactly.
+func TestADescriptionThatIsNotWholeIsAskedForAgain(t *testing.T) {
+	t.Parallel()
+
+	const armor = "-----BEGIN PGP SIGNATURE-----\n\niQIzBAEBCgAdFiEE\n-----END PGP SIGNATURE-----\n"
+	for name, tc := range map[string]struct {
+		first  func(unsigned, signed string) (int, string)
+		served func(unsigned, signed string) string
+		asked  int
+	}{
+		"a 206 of the whole description": {
+			first:  func(unsigned, _ string) (int, string) { return http.StatusPartialContent, unsigned },
+			served: func(unsigned, _ string) string { return unsigned },
+			asked:  2,
+		},
+		"a signed .dsc missing its closing armor line": {
+			first: func(_, signed string) (int, string) {
+				return http.StatusOK, strings.TrimSuffix(signed, "-----END PGP SIGNATURE-----\n")
+			},
+			served: func(_, signed string) string { return signed },
+			asked:  2,
+		},
+		"a signed .dsc after a blank line, cut at a row": {
+			first: func(_, signed string) (int, string) {
+				rows := strings.Index(signed, "Checksums-Sha256:\n") + len("Checksums-Sha256:\n")
+				return http.StatusOK, "\n" + signed[:rows+strings.Index(signed[rows:], "\n")+1]
+			},
+			served: func(_, signed string) string { return signed },
+			asked:  2,
+		},
+		"a whole signed .dsc with CRLF endings": {
+			served: func(_, signed string) string { return strings.ReplaceAll(signed, "\n", "\r\n") },
+			asked:  1,
+		},
+		"a signed .dsc whose last line ends its signature indented": {
+			first: func(_, signed string) (int, string) {
+				return http.StatusOK, strings.Replace(signed, "\n-----END PGP SIGNATURE-----", "\n  -----END PGP SIGNATURE-----", 1)
+			},
+			served: func(_, signed string) string { return signed },
+			asked:  2,
+		},
+		"a signed .dsc ending a signature it never opened": {
+			first: func(_, signed string) (int, string) {
+				return http.StatusOK, strings.Replace(signed, "-----BEGIN PGP SIGNATURE-----\n", "", 1)
+			},
+			served: func(_, signed string) string { return signed },
+			asked:  2,
+		},
+		"a signed .dsc with text after its signature": {
+			first:  func(_, signed string) (int, string) { return http.StatusOK, signed + "Files:\n" },
+			served: func(_, signed string) string { return signed },
+			asked:  2,
+		},
+		"a description whose second row is tab-indented": {
+			served: func(unsigned, _ string) string {
+				rows := strings.Index(unsigned, "Checksums-Sha256:\n") + len("Checksums-Sha256:\n")
+				second := rows + strings.Index(unsigned[rows:], "\n") + 1
+				return unsigned[:second] + "\t" + unsigned[second+1:]
+			},
+			asked: 1,
+		},
+		"a description with a row it cannot read": {
+			first: func(unsigned, _ string) (int, string) {
+				return http.StatusOK, strings.Replace(unsigned, "Checksums-Sha256:\n ", "Checksums-Sha256:\n not-a-digest ", 1)
+			},
+			served: func(unsigned, _ string) string { return unsigned },
+			asked:  2,
+		},
+		"a description whose second row lost its indent": {
+			first: func(unsigned, _ string) (int, string) {
+				rows := strings.Index(unsigned, "Checksums-Sha256:\n") + len("Checksums-Sha256:\n")
+				second := rows + strings.Index(unsigned[rows:], "\n") + 1
+				return http.StatusOK, unsigned[:second] + unsigned[second+1:]
+			},
+			served: func(unsigned, _ string) string { return unsigned },
+			asked:  2,
+		},
+		"a signed .dsc that lost its opening": {
+			first: func(_, signed string) (int, string) {
+				return http.StatusOK, strings.TrimPrefix(signed, "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA512\n\n")
+			},
+			served: func(_, signed string) string { return signed },
+			asked:  2,
+		},
+		"a checksum header that ran into its first row": {
+			first: func(unsigned, _ string) (int, string) {
+				return http.StatusOK, strings.Replace(unsigned, "Checksums-Sha256:\n ", "Checksums-Sha256: ", 1)
+			},
+			served: func(unsigned, _ string) string { return unsigned },
+			asked:  2,
+		},
+		"a description with a dashed line inside its checksums": {
+			first: func(unsigned, _ string) (int, string) {
+				rows := strings.Index(unsigned, "Checksums-Sha256:\n") + len("Checksums-Sha256:\n")
+				second := rows + strings.Index(unsigned[rows:], "\n") + 1
+				return http.StatusOK, unsigned[:second] + "-----\n" + unsigned[second:]
+			},
+			served: func(unsigned, _ string) string { return unsigned },
+			asked:  2,
+		},
+		"a description whose file name is not UTF-8": {
+			first: func(unsigned, _ string) (int, string) {
+				return http.StatusOK, strings.Replace(unsigned, "hello_2.10.orig.tar.gz", "hello_2.10.orig\xff.tar.gz", 1)
+			},
+			served: func(unsigned, _ string) string { return unsigned },
+			asked:  2,
+		},
+		"a description with a field Debian allows the name of": {
+			served: func(unsigned, _ string) string {
+				return strings.Replace(unsigned, "Files:\n", "X-Built_For.Billet: yes\nFiles:\n", 1)
+			},
+			asked: 1,
+		},
+		"a description whose field names are in another case": {
+			served: func(unsigned, _ string) string {
+				return strings.Replace(strings.Replace(unsigned, "Files:\n", "files:\n", 1),
+					"Checksums-Sha256:\n", "CHECKSUMS-SHA256:\n", 1)
+			},
+			asked: 1,
+		},
+		"a description of two paragraphs, a list in each": {
+			first: func(unsigned, _ string) (int, string) {
+				return http.StatusOK, strings.Replace(unsigned, "Files:\n", "\nFiles:\n", 1)
+			},
+			served: func(unsigned, _ string) string { return unsigned },
+			asked:  2,
+		},
+		"a description with the same blank line in both lists": {
+			first: func(unsigned, _ string) (int, string) {
+				for _, field := range []string{"Checksums-Sha256:\n", "Files:\n"} {
+					rows := strings.Index(unsigned, field) + len(field)
+					second := rows + strings.Index(unsigned[rows:], "\n") + 1
+					unsigned = unsigned[:second] + "\n" + unsigned[second:]
+				}
+				return http.StatusOK, unsigned
+			},
+			served: func(unsigned, _ string) string { return unsigned },
+			asked:  2,
+		},
+		"a description with a blank line between its checksums": {
+			first: func(unsigned, _ string) (int, string) {
+				rows := strings.Index(unsigned, "Checksums-Sha256:\n") + len("Checksums-Sha256:\n")
+				second := rows + strings.Index(unsigned[rows:], "\n") + 1
+				return http.StatusOK, unsigned[:second] + "\n" + unsigned[second:]
+			},
+			served: func(unsigned, _ string) string { return unsigned },
+			asked:  2,
+		},
+		"an empty answer": {
+			first:  func(_, _ string) (int, string) { return http.StatusOK, "" },
+			served: func(unsigned, _ string) string { return unsigned },
+			asked:  2,
+		},
+	} {
+		fx := newSourceFixture(t)
+		dsc := "/ubuntu/+archive/primary/+sourcefiles/hello/2.10-3/hello_2.10-3.dsc"
+		fx.srv.mu.Lock()
+		unsigned := fx.srv.files[dsc]
+		fx.srv.mu.Unlock()
+		signed := "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA512\n\n" + unsigned + armor
+		fx.srv.serve(dsc, tc.served(unsigned, signed))
+		if tc.first != nil {
+			status, body := tc.first(unsigned, signed)
+			fx.srv.answerOnce(dsc, status, body)
+		}
+
+		out, output, ok := fx.runInto(t, "6.1.155", filepath.Join(t.TempDir(), "sources"))
+		if !ok {
+			t.Errorf("%s: the fetch failed:\n%s", name, output)
+
+			continue
+		}
+		for _, file := range []string{"hello_2.10-3.debian.tar.xz", "hello_2.10.orig.tar.gz"} {
+			if _, err := os.Stat(filepath.Join(out, "hello_2.10-3", file)); err != nil {
+				t.Errorf("%s: %s was not fetched: %v", name, file, err)
+			}
+		}
+		if asked := fx.srv.timesAsked(dsc); asked != tc.asked {
+			t.Errorf("%s: the .dsc was asked for %d times, want %d", name, asked, tc.asked)
+		}
+		kept, err := os.ReadFile(filepath.Join(out, "hello_2.10-3", "hello_2.10-3.dsc"))
+		if err != nil || string(kept) != tc.served(unsigned, signed) {
+			t.Errorf("%s: the .dsc kept is not the whole one served (%v)", name, err)
+		}
+	}
+}
+
+// A DESCRIPTION CUT SHORT IS ASKED FOR AGAIN, NEVER READ AS A SHORTER ONE: a .dsc
+// whose answer ends after its first checksum row, though it declared more, still
+// parses, and would name one file of two; the fetcher refuses the short body as a
+// failed attempt, asks again, and fetches both.
+func TestADescriptionCutShortIsAskedForAgain(t *testing.T) {
+	t.Parallel()
+
+	fx := newSourceFixture(t)
+	dsc := "/ubuntu/+archive/primary/+sourcefiles/hello/2.10-3/hello_2.10-3.dsc"
+	fx.srv.mu.Lock()
+	body := fx.srv.files[dsc]
+	fx.srv.mu.Unlock()
+	// CUT BY ITS LAST BYTE ALONE: both file lists are whole and agree, so only the
+	// answer's own length says it is short.
+	if !strings.HasSuffix(body, "\n") || !strings.Contains(body, "Files:\n ") {
+		t.Fatalf("the fixture's .dsc is not one whose last byte its lists can lose:\n%s", body)
+	}
+	fx.srv.shorten(dsc, 1, len(body)-1)
+
+	out, output, ok := fx.runInto(t, "6.1.155", filepath.Join(t.TempDir(), "sources"))
+	if !ok {
+		t.Fatalf("a fetch whose first .dsc was cut short failed:\n%s", output)
+	}
+	for _, name := range []string{"hello_2.10-3.debian.tar.xz", "hello_2.10.orig.tar.gz"} {
+		if _, err := os.Stat(filepath.Join(out, "hello_2.10-3", name)); err != nil {
+			t.Errorf("%s was not fetched after its .dsc was cut short: %v\n%s", name, err, output)
+		}
+	}
+	asked := 0
+	fx.srv.mu.Lock()
+	for _, p := range fx.srv.asked {
+		if p == dsc {
+			asked++
+		}
+	}
+	fx.srv.mu.Unlock()
+	if asked != 2 {
+		t.Errorf("the cut .dsc was asked for %d times, want 2", asked)
 	}
 }

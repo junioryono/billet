@@ -95,6 +95,33 @@ $ billet sessions unlink --subject <sub> --issuer https://<team>.cloudflareacces
 
 One GitHub account is linked to one identity at an issuer: a second identity claiming it is refused. Linking another account replaces the link and signs out the person's other sessions; re-proving the same account (under a new GitHub login, say) leaves their sessions standing and renames the account on each, so to end them as well, revoke them with `billet sessions revoke`. Unlinking, by the person or by `billet sessions unlink`, removes the link and ends every session of theirs. A link holds no GitHub credential, so a linked person cannot approve a token for a program, which still needs a GitHub sign-in.
 
+## A workspace's previews
+
+The edge serves each preview port of each running workspace at an origin of its own, `https://p<port>-<workspace id>.<domain>`, on the same listener ([ADR-040](../reference/decisions/adr-040-relay-channel-and-preview-edge.md)). The bytes reach the workspace through the relay channel its node dialled, so no node opens a port for them. A preview is its owner's alone. Only a port the workspace's network lists, and `server.workspaces.network.preview_ports` still allows, is reachable.
+
+1. **Choose a domain that serves nothing but previews**, on a registrable domain of its own: `previews-acme.net`, not `previews.acme.com` beside `billet.acme.com`. The edge refuses a domain that is the public origin's host, around it, inside it, or shares its registrable domain, because a preview runs a workspace's code, and that code must reach no cookie of the control plane's.
+2. **Point a wildcard DNS record** (`*.previews-acme.net`) at the edge.
+3. **Get a wildcard certificate** for `*.<domain>`, and give its key the same mode as the edge's (`0600`, owned by the service account).
+4. **Add the domain to the Public Suffix List** (publicsuffix.org). Off the list, a browser treats every preview under the domain as one site, so one workspace's code can set a cookie the next workspace's preview receives. `billet check` says whether the list this billet carries has the domain.
+5. **Add the block** and restart the control plane:
+
+```yaml
+server:
+  edge:
+    # ... as above
+    previews:
+      domain: previews-acme.net
+      tls: {cert_file: /etc/billet/previews.crt, key_file: /etc/billet/previews.key}
+```
+
+Behind a proxy that terminates TLS for the edge, leave `previews.tls` out and route `*.<domain>` to the same edge port; the proxy must pass `Host` through unchanged. On a loopback `http` edge for a browser on the same machine, use a domain under `localhost` (`previews.localhost`), which browsers resolve to this machine.
+
+**How a person reaches a preview.**
+- They open its URL. The edge sends the browser to the control plane's origin, which checks the signed-in person against the workspace. The browser then comes back with a one-time code, which only that browser can redeem, and is given a cookie for that preview alone. A link holding a code works for nobody else.
+- The preview's session is bound to the person's control-plane session. Signing out, a revocation, a grant that no longer sees the workspace's repository, or the session's expiry ends it. The workspace being suspended, moved or destroyed ends every stream the preview has open; a preview session still authorised binds again when the workspace runs again.
+- What reaches the application is the person's request without billet's credentials: its cookies, a billet token or a trusted issuer's bearer token, and a Cloudflare Access front end's headers and cookies. The application's own cookies and `Authorization` pass through, and so do requests from its other preview ports; a request from any other origin (another workspace's preview, another site) is refused, and a preview cannot register a service worker.
+- Every answer is sent `Cache-Control: private, no-store`, and a development server's CDN cache headers (`CDN-Cache-Control`, `Surrogate-Control`, `X-Accel-Expires` and the like) are dropped. Turn proxy caching off for the preview domain in any proxy in front of the edge.
+
 ## Sessions and revoking them
 
 A session lasts at most `session_lifetime` (12 hours by default). What a GitHub person may see is read again from GitHub every `authorization_recheck` (5 minutes): a repository they lose is gone from the first request after the next recheck, so within that interval, and a person who sees nothing served, or whose GitHub token is revoked, is signed out. The control plane keeps only hashes of what a browser holds, and the person's GitHub token only in memory, so after a restart or a failover a GitHub person signs in again; GitHub approves an App the person already authorised without asking, and asks again only if they revoked it ([the sign-in record](../reference/records/sign-in.md)).

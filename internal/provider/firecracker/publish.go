@@ -170,7 +170,7 @@ func (p *Provider) Capture(ctx context.Context, id, snapshot, scope string) (pro
 
 	// STILL AT ITS HOLD, now that the lease is locked: asked once more, briefly, so a
 	// guest that left it since (it never does but on a release) is never paused.
-	if err := p.askHold(ctx, id, holdRecheck, guesthold.AwaitHeld); err != nil {
+	if err := p.askHold(ctx, id, holdRecheck, holdExchange, guesthold.AwaitHeld); err != nil {
 		return provider.SnapshotEvidence{}, fmt.Errorf("firecracker: %w: %s no longer answers at its hold: %w",
 			errNeverHeld, id, err)
 	}

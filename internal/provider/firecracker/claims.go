@@ -13,6 +13,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/guesthold"
 )
 
 // A microVM needs things that are scarce on a host rather than derivable from its
@@ -489,6 +490,31 @@ type resources struct {
 	// at, recorded once the release was answered: a VMM that runs proves only that its
 	// load was resumed, and a node that died between the two leaves its guest held.
 	Released bool `json:"released,omitempty"`
+	// Unique is what a restored fork proved before it was released (#938), nil for a
+	// guest that booted, and for a fork that never proved it, which is never released.
+	Unique *uniqueRecord `json:"unique,omitempty"`
+}
+
+// uniqueRecord is a fork's proof that it is not its golden: the digests of its machine
+// id, SSH host keys, hostname and Docker identity, each its own (guesthold.Identity).
+type uniqueRecord struct {
+	MachineID string `json:"machine_id"`
+	HostKeys  string `json:"host_keys"`
+	Hostname  string `json:"hostname"`
+	Docker    string `json:"docker"`
+}
+
+// proved reports whether u is a whole proof: present, every digest in it as the hold
+// writes one.
+func (u *uniqueRecord) proved() bool {
+	if u == nil {
+		return false
+	}
+
+	_, err := guesthold.ParseIdentity(guesthold.Identity{MachineID: u.MachineID, HostKeys: u.HostKeys,
+		Hostname: u.Hostname, Docker: u.Docker}.String())
+
+	return err == nil
 }
 
 // claimResources takes everything the host allocates for one microVM and records it

@@ -330,8 +330,27 @@ const sessionReads = 3
 // recheck. A session an issuer with an assertion made is held to a matching
 // assertion on the request, whose expiry it also answers, zero for none.
 func (s *Server) session(r *http.Request, token webauth.Secret) (*webauth.Grant, string, time.Time, *refusal) {
+	return s.sessionRead(r.Context(), r, token.Hash())
+}
+
+// sessionByHash is session for the hash of a session's token: what a preview
+// session holds of its parent's, never the token itself. It holds no session to a
+// proxy's assertion, having no request to the control plane's origin to read one
+// from; a preview is a GitHub sign-in's alone (mayPreview), never an issuer's
+// session, so none it reads was made from one.
+func (s *Server) sessionByHash(ctx context.Context, tokenHash string) (*webauth.Grant, string, *refusal) {
+	g, csrf, _, refused := s.sessionRead(ctx, nil, tokenHash)
+
+	return g, csrf, refused
+}
+
+// sessionRead reads a session by its token's hash until a reading holds, at most
+// sessionReads times; r, when given, is the request it is held to an assertion
+// on.
+func (s *Server) sessionRead(ctx context.Context, r *http.Request, tokenHash string,
+) (*webauth.Grant, string, time.Time, *refusal) {
 	for range sessionReads {
-		g, csrf, until, refused, again := s.sessionOnce(r, token)
+		g, csrf, until, refused, again := s.sessionOnce(ctx, r, tokenHash)
 		if !again {
 			return g, csrf, until, refused
 		}
@@ -342,16 +361,14 @@ func (s *Server) session(r *http.Request, token webauth.Secret) (*webauth.Grant,
 
 // sessionOnce is one reading of a session for a request; again says the reading
 // went stale before it was done and the row is to be read again.
-func (s *Server) sessionOnce(r *http.Request, token webauth.Secret,
+func (s *Server) sessionOnce(ctx context.Context, r *http.Request, tokenHash string,
 ) (*webauth.Grant, string, time.Time, *refusal, bool) {
-	ctx := r.Context()
-
 	// THE GENERATION BEFORE THE ROW IS READ: a link, an unlink or an end this
 	// process sees through after this read moves it, and liveFor then builds
 	// nothing from the older row.
 	gen := s.generation()
 
-	row, err := s.opts.Store.Read(ctx, token.Hash())
+	row, err := s.opts.Store.Read(ctx, tokenHash)
 	switch {
 	case errors.Is(err, ErrNoSession):
 		return nil, "", time.Time{}, refuseNoSession, false
@@ -379,9 +396,12 @@ func (s *Server) sessionOnce(r *http.Request, token webauth.Secret,
 		return nil, "", time.Time{}, refuseSignInAgain, false
 	}
 
-	until, refused := s.holdsAssertion(r, &row)
-	if refused != nil {
-		return nil, "", time.Time{}, refused, false
+	var until time.Time
+	if r != nil {
+		var refused *refusal
+		if until, refused = s.holdsAssertion(r, &row); refused != nil {
+			return nil, "", time.Time{}, refused, false
+		}
 	}
 
 	if row.Kind == webauth.KindGitHub {
@@ -1267,6 +1287,9 @@ func (s *Server) Watch(ctx context.Context) {
 		if now.Sub(pruned) >= pruneEvery {
 			s.pruneRecords()
 			pruned = now
+		}
+		if s.opts.Previews != nil {
+			s.reapPreviews(now)
 		}
 
 		// ONE PASS'S READS ARE BOUNDED TOGETHER: a ledger that stalls one read makes

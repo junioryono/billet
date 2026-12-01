@@ -90,6 +90,15 @@ type memStore struct {
 	// holds a ledger write open; createHook runs as a create returns, outside it.
 	endHook    func()
 	createHook func()
+	readCount  int
+}
+
+// reads is how many times a session was read.
+func (m *memStore) reads() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	return m.readCount
 }
 
 func newMemStore(now func() time.Time) *memStore {
@@ -284,6 +293,7 @@ func (m *memStore) createLocked(n NewSession) error {
 
 func (m *memStore) Read(_ context.Context, hash string) (Session, error) {
 	m.mu.Lock()
+	m.readCount++
 	if m.readErr != nil {
 		m.mu.Unlock()
 
