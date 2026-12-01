@@ -456,6 +456,11 @@ linters:
           allow:
             - $gostd
             - github.com/junioryono/billet/internal/workspacesecret$
+          deny:
+            - pkg: "net"
+              desc: "internal/workspacesecret is words and rules a ledger writer imports, and reaches no network (#1008)."
+            - pkg: "os/exec"
+              desc: "internal/workspacesecret is words and rules a ledger writer imports, and runs no program (#1008)."
 
         # SEALING IS ONE PACKAGE, and its keys are files (#1024): it reaches nothing but
         # the file primitives it installs and reads them through. A ledger writer is

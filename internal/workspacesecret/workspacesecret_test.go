@@ -16,7 +16,7 @@ func TestAnEnvironmentNameIsRefusedOnlyWhenNoWorkspaceCouldNeedIt(t *testing.T) 
 	t.Parallel()
 
 	allowed := []string{"API_KEY", "DATABASE_URL", "_x", "a1", "JWT_SECRET_KEY", "AWS_PROFILE", "NODEJS_CACHE",
-		"GITHUB_SERVER_URL_X", "PATHS", "HOMEPAGE_URL", strings.Repeat("A", 256)}
+		"GITHUB_SERVER_URL_X", "PATHS", "HOMEPAGE_URL", strings.Repeat("A", 256), "GH_TOKENS", "GITHUB_TOKEN_SCOPE"}
 	for _, name := range allowed {
 		if err := workspacesecret.CheckEnvName(name); err != nil {
 			t.Errorf("%s was refused: %v", name, err)
@@ -34,6 +34,8 @@ func TestAnEnvironmentNameIsRefusedOnlyWhenNoWorkspaceCouldNeedIt(t *testing.T) 
 		"PROMPT_COMMAND": workspacesecret.ErrReservedName, "IFS": workspacesecret.ErrReservedName,
 		"CDPATH": workspacesecret.ErrReservedName, "BILLET_ANYTHING": workspacesecret.ErrReservedName,
 		"GH_TOKEN": workspacesecret.ErrReservedName, "GITHUB_TOKEN": workspacesecret.ErrReservedName,
+		"gh_token": workspacesecret.ErrReservedName, "billet_x": workspacesecret.ErrReservedName,
+		"SHELLOPTS": workspacesecret.ErrReservedName, "BASHOPTS": workspacesecret.ErrReservedName,
 		"": nil, "1ABC": nil, "A-B": nil, "A B": nil, "A=B": nil, "Ä": nil, strings.Repeat("A", 257): nil,
 	}
 	for name, sentinel := range refused {
@@ -157,6 +159,9 @@ func TestAScopeIsItsIDsAndNothingElse(t *testing.T) {
 		{}, workspacesecret.Owner(0, 20), workspacesecret.Owner(10, 0), workspacesecret.Owner(-1, 2),
 		workspacesecret.Repository(0), workspacesecret.Organisation(-5),
 		{Kind: workspacesecret.ScopeRepository, Repository: 3, User: 4},
+		{Kind: workspacesecret.ScopeRepository, Repository: 3, Organisation: 4},
+		{Kind: workspacesecret.ScopeOrganisation, Organisation: 3, User: 4},
+		{Kind: workspacesecret.ScopeOrganisation, Organisation: 3, Repository: 4},
 		{Kind: workspacesecret.ScopeOwner, Organisation: 1, User: 2, Repository: 3},
 		{Kind: "team", Organisation: 1},
 	}
@@ -282,6 +287,19 @@ func TestAValueIsNeverRendered(t *testing.T) {
 		}
 	}
 
+	// EACH RENDERER ALONE: Format answers every fmt verb first, and a JSON handler asks
+	// LogValue before MarshalJSON, so each is asked directly.
+	jsonDirect, jsonErr := v.MarshalJSON()
+
+	for name, rendered := range map[string]string{
+		"String": v.String(), "GoString": v.GoString(), "LogValue": v.LogValue().String(),
+		"MarshalJSON": string(jsonDirect),
+	} {
+		if strings.Contains(rendered, secret) || !strings.Contains(rendered, "redacted") || jsonErr != nil {
+			t.Errorf("%s renders %q, %v", name, rendered, jsonErr)
+		}
+	}
+
 	if string(v.Reveal()) != secret || v.Len() != len(secret) {
 		t.Error("Reveal or Len does not answer the value")
 	}
@@ -330,4 +348,44 @@ func FuzzAParsedPathNeverEscapesItsRoot(f *testing.F) {
 			t.Fatalf("%q reaches the home outside %s without confirmation", declared, workspacesecret.SecretsDir)
 		}
 	})
+}
+
+// A DEV CONTAINER'S MANIFEST AT THE CHECKOUT'S ROOT NEEDS ITS CONFIRMATION as the one
+// in its directory does; a path past the bound both engines index is refused; and an
+// unmade value is no value, where an empty one is.
+func TestTheRulesHoldAtTheirEdges(t *testing.T) {
+	t.Parallel()
+
+	for _, name := range []string{".devcontainer.json", ".devcontainer/devcontainer.json"} {
+		if err := workspacesecret.CheckTarget(workspacesecret.TargetFile, name, false); !errors.Is(err,
+			workspacesecret.ErrConfirmRequired) {
+			t.Errorf("%s unconfirmed: %v, want ErrConfirmRequired", name, err)
+		}
+
+		if err := workspacesecret.CheckTarget(workspacesecret.TargetFile, name, true); err != nil {
+			t.Errorf("%s confirmed: %v", name, err)
+		}
+	}
+
+	atBound := strings.Repeat("a/", 511) + "bb"
+	if len(atBound) != 1024 {
+		t.Fatalf("the path at the bound is %d bytes", len(atBound))
+	}
+
+	if _, err := workspacesecret.ParsePath(atBound); err != nil {
+		t.Errorf("a path of 1024 bytes: %v", err)
+	}
+
+	if _, err := workspacesecret.ParsePath(atBound + "b"); !errors.Is(err, workspacesecret.ErrRefusedPath) {
+		t.Errorf("a path of 1025 bytes: %v, want ErrRefusedPath", err)
+	}
+
+	var unmade workspacesecret.Value
+	if err := unmade.Check(workspacesecret.TargetEnv); err == nil {
+		t.Error("an unmade value passed its check")
+	}
+
+	if err := workspacesecret.NewValue(nil).Check(workspacesecret.TargetEnv); err != nil {
+		t.Errorf("an empty value someone made: %v", err)
+	}
 }

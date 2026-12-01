@@ -97,8 +97,11 @@ SELECT repository_id, repository
 -- Every standing value a workspace receives, without its ciphertext: an owner's on a
 -- repository its list names, the repository's own, and an organisation's on all its
 -- repositories or on one its list names. A declaration with no value yet competes for
--- nothing; a value in any other state competes for its name, and the caller refuses
--- one that is not current or stale rather than letting a wider value stand in.
+-- nothing; a value in any other state, or an unset row that carries anything, competes
+-- for its name, and the caller refuses one that is not current or stale rather than
+-- letting a wider value stand in. A list grants only to a selected policy, and an
+-- organisation's every repository only to all: a policy billet does not write grants
+-- nothing. Bounded: the caller refuses a union past its count.
 --
 -- ONE STATEMENT, THE WORKSPACE INCLUDED: the workspace's eligibility (in one of the
 -- states that are open, its owner's ids recorded) and its scopes are read from its own
@@ -115,22 +118,24 @@ SELECT s.id, s.scope_kind, s.scope_id, s.target_kind, s.name, s.confirmed, s.ver
        s.value_state, s.stale_reason, s.value_at,
        COALESCE(d.key_id, '') AS key_id, COALESCE(d.wrapped, '') AS wrapped
   FROM workspaces w
-  JOIN workspace_secrets s ON s.removed_at = '' AND s.value_state <> 'unset'
+  JOIN workspace_secrets s ON s.removed_at = ''
+   AND NOT (s.value_state = 'unset' AND s.version = 0 AND s.sealed = '' AND s.data_key_id = '')
   LEFT JOIN sealing_data_keys d ON d.id = s.data_key_id AND d.domain = 'workspace-secrets'
        AND d.owner = s.scope_kind || ':' || s.scope_id
  WHERE w.id = @workspace_id
    AND w.state IN ('creating', 'running', 'suspending', 'suspended', 'resuming', 'destroying', 'needs_recovery')
    AND w.owner_id > 0 AND w.organisation_id > 0 AND w.repository_id > 0
-   AND ((s.scope_kind = 'owner'
+   AND ((s.scope_kind = 'owner' AND s.repository_policy = 'selected'
          AND s.scope_id = CAST(w.organisation_id AS TEXT) || ':' || CAST(w.owner_id AS TEXT)
          AND EXISTS (SELECT 1 FROM workspace_secret_repositories r
                       WHERE r.secret_id = s.id AND r.repository_id = w.repository_id))
      OR (s.scope_kind = 'repository' AND s.scope_id = CAST(w.repository_id AS TEXT))
      OR (s.scope_kind = 'organisation' AND s.scope_id = CAST(w.organisation_id AS TEXT)
          AND (s.repository_policy = 'all'
-              OR EXISTS (SELECT 1 FROM workspace_secret_repositories r
+              OR s.repository_policy = 'selected' AND EXISTS (SELECT 1 FROM workspace_secret_repositories r
                           WHERE r.secret_id = s.id AND r.repository_id = w.repository_id))))
- ORDER BY s.target_kind, s.name, s.scope_kind;
+ ORDER BY s.target_kind, s.name, s.scope_kind
+ LIMIT CAST(@max_rows AS BIGINT);
 
 -- name: ReadSealedWorkspaceSecrets :many
 -- The ciphertexts of the values ResolveWorkspaceSecrets chose for one workspace, by

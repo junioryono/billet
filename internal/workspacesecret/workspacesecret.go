@@ -208,7 +208,7 @@ var reservedEnvPrefixes = []string{
 // reservedEnvNames are single names of the same kind: a shell's search path, its
 // startup file, its prompt hook, its field separator.
 var reservedEnvNames = []string{
-	"PATH", "ENV", "HOME", "SHELL", "PROMPT_COMMAND", "IFS", "CDPATH",
+	"PATH", "ENV", "HOME", "SHELL", "PROMPT_COMMAND", "IFS", "CDPATH", "SHELLOPTS", "BASHOPTS",
 }
 
 // ReservedByBillet are the names billet sets in a workspace itself, which a secret
@@ -269,7 +269,10 @@ const SecretsDir = ".billet/secrets"
 
 // The path rules' bounds.
 const (
-	maxPath      = 4096
+	// maxPath is what fits a PostgreSQL B-tree index entry beside the scope's columns
+	// (an entry is at most about a third of a page), so a path the leaf accepts is one
+	// both engines can index.
+	maxPath      = 1024
 	maxComponent = 255
 )
 
@@ -278,6 +281,7 @@ const (
 // its declaration names that exact path and its scope's admin confirms it.
 var checkoutConfirmNames = []string{
 	".envrc", "Makefile", "makefile", "GNUmakefile", ".npmrc", ".yarnrc", ".yarnrc.yml", ".pnpmfile.cjs",
+	".devcontainer.json",
 	".bashrc", ".bash_profile", ".profile", ".zshrc",
 	"docker-compose.override.yml", "docker-compose.override.yaml",
 	"compose.override.yml", "compose.override.yaml",
@@ -481,6 +485,12 @@ func (v Value) Len() int { return len(v.bytes()) }
 // MaxEnvValue with no NUL, which no environment can carry; a file's at most
 // MaxFileValue.
 func (v Value) Check(kind TargetKind) error {
+	// AN UNMADE VALUE IS NO VALUE: the zero Value would seal as an empty one over a
+	// credential, where NewValue of nothing is an empty value someone chose.
+	if v.p == nil {
+		return errors.New("workspacesecret: the value was never made")
+	}
+
 	switch kind {
 	case TargetEnv:
 		if len(v.bytes()) > MaxEnvValue {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/sealing"
@@ -42,12 +43,21 @@ func SecretValuePlace(id string, scope workspacesecret.Scope, target workspacese
 func SealSecretValue(ctx context.Context, a *alloc.Allocator, ring sealing.Ring, id string,
 	v workspacesecret.Value, by string,
 ) (int64, error) {
+	if strings.TrimSpace(by) == "" {
+		return 0, fmt.Errorf("%w: a value names who wrote it", alloc.ErrSecretRefused)
+	}
+
 	var last error
 
 	for range sealAttempts {
 		s, err := a.WorkspaceSecret(ctx, id)
 		if err != nil {
 			return 0, err
+		}
+
+		// NOTHING IS SEALED FOR A REMOVED DECLARATION, so no data key is made for it.
+		if s.RemovedAt != "" {
+			return 0, fmt.Errorf("%w: %s was removed at %s", alloc.ErrSecretNotFound, id, s.RemovedAt)
 		}
 
 		if s.Source != alloc.SecretFromBillet {
@@ -72,10 +82,14 @@ func SealSecretValue(ctx context.Context, a *alloc.Allocator, ring sealing.Ring,
 			return 0, fmt.Errorf("seal %s's value: %w", s.Name, err)
 		}
 
-		err = a.PutSecretValue(ctx, id, alloc.SealedValue{PriorVersion: s.Version, Version: next, DataKeyID: dk.ID,
-			Sealed: sealed}, by)
-		if !errors.Is(err, alloc.ErrSecretValueMoved) {
-			return next, err
+		err = a.PutSecretValue(ctx, alloc.SealedValue{SecretID: s.ID, Scope: s.Scope, Target: s.Target, Name: s.Name,
+			PriorVersion: s.Version, Version: next, DataKeyID: dk.ID, Sealed: sealed}, by)
+
+		switch {
+		case err == nil:
+			return next, nil
+		case !errors.Is(err, alloc.ErrSecretValueMoved):
+			return 0, err
 		}
 
 		last = err

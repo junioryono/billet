@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"path"
 	"slices"
 	"strings"
 
@@ -172,6 +173,8 @@ func (a *Allocator) DeclareSecret(ctx context.Context, req DeclareSecretRequest)
 		return WorkspaceSecret{}, err
 	}
 
+	var out WorkspaceSecret
+
 	err = a.db.Tx(ctx, func(tx *sql.Tx) error {
 		q := state.WriteQueries(tx)
 		now := ts(a.now())
@@ -205,14 +208,22 @@ func (a *Allocator) DeclareSecret(ctx context.Context, req DeclareSecretRequest)
 			}
 		}
 
-		return a.recordSecretEventTx(ctx, q, secretEvent{Kind: SecretEventDeclare, Scope: req.Scope, SecretID: id,
-			Target: req.Target, Name: req.Name, Actor: req.By, Detail: declarationDetail(req)})
+		if err := a.recordSecretEventTx(ctx, q, secretEvent{Kind: SecretEventDeclare, Scope: req.Scope, SecretID: id,
+			Target: req.Target, Name: req.Name, Actor: req.By, Detail: declarationDetail(req)}); err != nil {
+			return err
+		}
+
+		// ANSWERED FROM ITS OWN TRANSACTION: a read after the commit could fail for a
+		// declaration that is durable, and a retry would find it already declared.
+		out, err = readSecretTx(ctx, q, id)
+
+		return err
 	})
 	if err != nil {
 		return WorkspaceSecret{}, err
 	}
 
-	return a.WorkspaceSecret(ctx, id)
+	return out, nil
 }
 
 // checkDeclaration is the rules a declaration is held to whoever makes it.
@@ -337,6 +348,12 @@ func packSecretRepositories(repos []SecretRepository) (string, error) {
 // sealed against and the one it is, the data key it is sealed under, and the
 // ciphertext.
 type SealedValue struct {
+	// SecretID, Scope, Target and Name are the declaration the value was sealed for,
+	// which the row it is recorded in must be.
+	SecretID     string
+	Scope        workspacesecret.Scope
+	Target       workspacesecret.TargetKind
+	Name         string
 	PriorVersion int64
 	Version      int64
 	DataKeyID    string
@@ -351,7 +368,7 @@ type SealedValue struct {
 //
 // NO KEY IS USED HERE, so no write holds the single writer slot while a
 // key-management service is asked anything (#1058's rule).
-func (a *Allocator) PutSecretValue(ctx context.Context, id string, v SealedValue, by string) error {
+func (a *Allocator) PutSecretValue(ctx context.Context, v SealedValue, by string) error {
 	if strings.TrimSpace(by) == "" {
 		return fmt.Errorf("%w: a value names who wrote it", ErrSecretRefused)
 	}
@@ -363,9 +380,17 @@ func (a *Allocator) PutSecretValue(ctx context.Context, id string, v SealedValue
 	return a.db.Tx(ctx, func(tx *sql.Tx) error {
 		q := state.WriteQueries(tx)
 
-		s, err := readSecretTx(ctx, q, id)
+		s, err := readSecretTx(ctx, q, v.SecretID)
 		if err != nil {
 			return err
+		}
+
+		// THE ROW IS THE DECLARATION THE VALUE WAS SEALED FOR: another's of the same
+		// scope shares its data key and could share its version, and would be overwritten
+		// with a value that never opens there.
+		if s.Scope != v.Scope || s.Target != v.Target || s.Name != v.Name {
+			return fmt.Errorf("%w: the value was sealed for %s %s at %s, not for %s %s at %s", ErrSecretRefused,
+				v.Target, v.Name, v.Scope, s.Target, s.Name, s.Scope)
 		}
 
 		if s.Source != SecretFromBillet {
@@ -410,6 +435,10 @@ func (a *Allocator) PutSecretValue(ctx context.Context, id string, v SealedValue
 			Detail: fmt.Sprintf("version %d", v.Version)})
 	})
 }
+
+// maxUnionDeclarations bounds how many declarations one workspace's union may hold,
+// whatever their sizes.
+const maxUnionDeclarations = 1024
 
 // sealingDomainWorkspaceSecrets is internal/sealing's workspace-secrets domain, as
 // the ledger spells it: alloc imports nothing that seals.
@@ -736,9 +765,18 @@ func (a *Allocator) ResolveWorkspaceSecrets(ctx context.Context, workspaceID str
 				"can be judged to reach it", ErrWorkspaceRefused, row.ID)
 		}
 
-		rows, err := q.ResolveWorkspaceSecrets(ctx, row.ID)
+		rows, err := q.ResolveWorkspaceSecrets(ctx, ledgerdb.ResolveWorkspaceSecretsParams{
+			WorkspaceID: row.ID, MaxRows: maxUnionDeclarations + 1,
+		})
 		if err != nil {
 			return fmt.Errorf("alloc: resolve workspace %s's secrets: %w", row.ID, err)
+		}
+
+		// A COUNT AS WELL AS A SIZE: empty values add nothing to MaxUnion and each still
+		// costs a row, a name and a key, so past the count the union is refused whole.
+		if len(rows) > maxUnionDeclarations {
+			return fmt.Errorf("%w: the workspace would receive more than %d declarations", ErrSecretRefused,
+				maxUnionDeclarations)
 		}
 
 		chosen, err := narrowest(rows)
@@ -747,6 +785,19 @@ func (a *Allocator) ResolveWorkspaceSecrets(ctx context.Context, workspaceID str
 		}
 
 		if len(chosen.Secrets) == 0 {
+			// NOTHING CHOSEN IS ASKED AGAIN OF THE WORKSPACE: under READ COMMITTED the
+			// statement above can see a termination the read before it did not, and an
+			// ended workspace is refused, never answered as one receiving nothing.
+			again, err := q.ReadWorkspace(ctx, row.ID)
+			if err != nil {
+				return fmt.Errorf("alloc: read workspace %s again: %w", row.ID, err)
+			}
+
+			if st := workspace.State(again.State); !st.Valid() || st.Terminal() {
+				return fmt.Errorf("%w: workspace %s is %s, and receives no secret", ErrWorkspaceRefused, row.ID,
+					again.State)
+			}
+
 			out = chosen
 
 			return nil
@@ -923,6 +974,38 @@ func narrowest(rows []ledgerdb.ResolveWorkspaceSecretsRow) (WorkspaceSecrets, er
 			order = append(order, key)
 		case c.secret.Scope.Kind.Narrower(held.secret.Scope.Kind):
 			won[key] = c
+		}
+	}
+
+	// A FILE THAT WOULD BE ANOTHER'S DIRECTORY cannot be delivered with it: both are
+	// refused for their names, whichever scope won each.
+	files := map[string]bool{}
+
+	for _, key := range order {
+		if c := won[key]; c.broken == "" && c.secret.Target == workspacesecret.TargetFile {
+			files[c.secret.Name] = true
+		}
+	}
+
+	for _, key := range order {
+		c := won[key]
+		if c.secret.Target != workspacesecret.TargetFile || c.broken != "" {
+			continue
+		}
+
+		for dir := path.Dir(c.secret.Name); dir != "." && dir != "/" && dir != "~"; dir = path.Dir(dir) {
+			if files[dir] {
+				c.broken = "it would stand inside " + dir + ", which is a file another declaration delivers"
+				won[key] = c
+
+				if parent := won[string(workspacesecret.TargetFile)+"\x00"+dir]; parent.broken == "" {
+					parent.broken = "it would be the directory of " + c.secret.Name + ", which another declaration " +
+						"delivers"
+					won[string(workspacesecret.TargetFile)+"\x00"+dir] = parent
+				}
+
+				break
+			}
 		}
 	}
 

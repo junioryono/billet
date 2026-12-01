@@ -114,26 +114,31 @@ func TestASecretValueIsSealedForItsDeclarationAndOpensOnlyThere(t *testing.T) {
 		t.Fatalf("the scope's data key: %+v, %v; the value names %s", dk, err, dataKeyID)
 	}
 
-	open := func(id, name string, version int64) (string, error) {
+	open := func(id string, target workspacesecret.TargetKind, name string, version int64) (string, error) {
 		v, err := ring.OpenValue(t.Context(), dataKeyPlace(dk), dk.Wrapped,
-			SecretValuePlace(id, secretScope, workspacesecret.TargetEnv, name, version, dk.ID), sealed)
+			SecretValuePlace(id, secretScope, target, name, version, dk.ID), sealed)
 
 		return string(v.Reveal()), err
 	}
 
-	if got, err := open(s.ID, s.Name, 1); err != nil || got != value {
+	if got, err := open(s.ID, workspacesecret.TargetEnv, s.Name, 1); err != nil || got != value {
 		t.Errorf("the value at its own place: %q, %v", got, err)
 	}
 
+	// EACH FIELD ALONE: a declaration removed and declared again under the same name is
+	// another id, and a file of the same name another target.
 	for what, place := range map[string]struct {
-		id, name string
-		version  int64
+		id      string
+		target  workspacesecret.TargetKind
+		name    string
+		version int64
 	}{
-		"another version":     {s.ID, s.Name, 2},
-		"another name":        {s.ID, "OTHER", 1},
-		"another declaration": {other.ID, other.Name, 1},
+		"another version":     {s.ID, workspacesecret.TargetEnv, s.Name, 2},
+		"another name":        {s.ID, workspacesecret.TargetEnv, "OTHER", 1},
+		"another declaration": {other.ID, workspacesecret.TargetEnv, s.Name, 1},
+		"another target":      {s.ID, workspacesecret.TargetFile, s.Name, 1},
 	} {
-		if _, err := open(place.id, place.name, place.version); !errors.Is(err, sealing.ErrWrongKey) {
+		if _, err := open(place.id, place.target, place.name, place.version); !errors.Is(err, sealing.ErrWrongKey) {
 			t.Errorf("as %s: %v, want ErrWrongKey", what, err)
 		}
 	}
@@ -243,5 +248,99 @@ func TestASecretValueIsSealedAgainWhenItsDeclarationMoved(t *testing.T) {
 	if got, err := ring.OpenValue(t.Context(), dataKeyPlace(dk), dk.Wrapped, SecretValuePlace(s.ID, secretScope,
 		workspacesecret.TargetEnv, s.Name, stored, dataKeyID), sealed); err != nil || string(got.Reveal()) != "v" {
 		t.Errorf("the value recorded at version %d does not open there: %v", stored, err)
+	}
+}
+
+// A DECLARATION THAT KEEPS MOVING IS REFUSED once the attempts are spent, as moved,
+// never answered as written and never with a version.
+func TestASecretValueIsRefusedWhenItsDeclarationKeepsMoving(t *testing.T) {
+	kms := withFakeKMS(t)
+	a, cfg, db := secretsLedger(t)
+
+	if _, _, err := MintKMSSealingKey(t.Context(), a, cfg.Server.IdentityDir, kmsDeployment, kmsKeyARN, "test",
+		nil); err != nil {
+		t.Fatalf("MintKMSSealingKey: %v", err)
+	}
+
+	s := declareSecret(t, a, alloc.DeclareSecretRequest{Name: "API_KEY"})
+
+	moves := 0
+
+	serviceKMS(t, alwaysMoving{KeyService: kms, move: func() {
+		moves++
+
+		if err := db.Tx(t.Context(), func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(t.Context(), `UPDATE workspace_secrets SET version = version + 1 WHERE id = $1`,
+				s.ID)
+
+			return err
+		}); err != nil {
+			t.Errorf("move the declaration: %v", err)
+		}
+	}})
+
+	version, err := SealSecretValue(t.Context(), a, SealingRing(t.Context(), cfg, kmsDeployment, a), s.ID,
+		workspacesecret.NewValue([]byte("v")), "test")
+	if !errors.Is(err, alloc.ErrSecretValueMoved) || version != 0 {
+		t.Errorf("a declaration that kept moving: version %d, %v; want 0 and ErrSecretValueMoved", version, err)
+	}
+
+	if sealed, _, stored := sealedRow(t, db, s.ID); sealed != "" || stored != int64(moves) {
+		t.Errorf("a refused value left %q at version %d after %d moves", sealed, stored, moves)
+	}
+}
+
+// alwaysMoving moves a declaration every time its key service is asked anything.
+type alwaysMoving struct {
+	sealing.KeyService
+
+	move func()
+}
+
+func (m alwaysMoving) NewDataKey(ctx context.Context, ref string, binding map[string]string) (sealing.Key, string,
+	error,
+) {
+	m.move()
+
+	return m.KeyService.NewDataKey(ctx, ref, binding)
+}
+
+func (m alwaysMoving) Unwrap(ctx context.Context, ref, wrapped string, binding map[string]string) (sealing.Key,
+	error,
+) {
+	m.move()
+
+	return m.KeyService.Unwrap(ctx, ref, wrapped, binding)
+}
+
+// A VALUE FOR A REMOVED DECLARATION, OR NAMING NOBODY, IS REFUSED BEFORE ANYTHING IS
+// SEALED: no data key is made for it.
+func TestASecretValueForNothingIsRefusedBeforeItIsSealed(t *testing.T) {
+	a, cfg, _ := secretsLedger(t)
+
+	if _, _, _, err := MintSealingKey(t.Context(), a, cfg.Server.IdentityDir, kmsDeployment, "test"); err != nil {
+		t.Fatalf("MintSealingKey: %v", err)
+	}
+
+	ring := SealingRing(t.Context(), cfg, kmsDeployment, a)
+	s := declareSecret(t, a, alloc.DeclareSecretRequest{Name: "API_KEY"})
+
+	if version, err := SealSecretValue(t.Context(), a, ring, s.ID, workspacesecret.NewValue([]byte("v")),
+		" "); !errors.Is(err, alloc.ErrSecretRefused) || version != 0 {
+		t.Errorf("a value naming nobody: %d, %v; want ErrSecretRefused", version, err)
+	}
+
+	if err := a.RemoveSecret(t.Context(), s.ID, "test"); err != nil {
+		t.Fatalf("RemoveSecret: %v", err)
+	}
+
+	if version, err := SealSecretValue(t.Context(), a, ring, s.ID, workspacesecret.NewValue([]byte("v")),
+		"test"); !errors.Is(err, alloc.ErrSecretNotFound) || version != 0 {
+		t.Errorf("a value for a removed declaration: %d, %v; want ErrSecretNotFound", version, err)
+	}
+
+	if _, err := a.ExistingDataKey(t.Context(), string(sealing.DomainWorkspaceSecrets),
+		secretScope.SealingOwner()); !errors.Is(err, alloc.ErrNoDataKey) {
+		t.Errorf("a refused value made the scope's data key: %v", err)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -233,7 +234,7 @@ func probe(ctx context.Context, bearer, method, path string) adminRead {
 	defer resp.Body.Close()
 
 	out.Status = resp.StatusCode
-	out.Location = resp.Header.Get("Location")
+	out.Location = classifyLocation(resp.Header.Get("Location"))
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
@@ -262,10 +263,16 @@ func probe(ctx context.Context, bearer, method, path string) adminRead {
 		} `json:"user"`
 	}
 
+	// ONLY WORDS FROM A CLOSED SET ARE KEPT: GitHub's free-form message, and any
+	// permission or role outside what the record reads, are said as other, never quoted.
 	if json.Unmarshal(body, &doc) == nil {
-		out.Permission, out.RoleName, out.Role, out.State, out.Message = doc.Permission, doc.RoleName, doc.Role,
-			doc.State, doc.Message
+		out.Permission, out.RoleName = closedWord(doc.Permission), closedWord(doc.RoleName)
+		out.Role, out.State = closedWord(doc.Role), closedWord(doc.State)
 		out.UserID = doc.User.ID
+
+		if doc.Message != "" {
+			out.Message = "a message, not kept"
+		}
 	}
 
 	return out
@@ -294,5 +301,28 @@ func (r *adminProofReport) write(t *testing.T) {
 		if err := os.WriteFile(path, b, 0o600); err != nil {
 			t.Errorf("write the report: %v", err)
 		}
+	}
+}
+
+// closedWord is w when it is one of the words the record reads, and "other" otherwise.
+func closedWord(w string) string {
+	switch w {
+	case "", "admin", "maintain", "write", "triage", "read", "none", "member", "active", "pending":
+		return w
+	default:
+		return "other"
+	}
+}
+
+// classifyLocation is where a redirect pointed, said as which of GitHub's own paths it
+// was, never quoted.
+func classifyLocation(loc string) string {
+	switch {
+	case loc == "":
+		return ""
+	case strings.Contains(loc, "/public_members/"):
+		return "the organisation's public-membership check"
+	default:
+		return "another path"
 	}
 }
