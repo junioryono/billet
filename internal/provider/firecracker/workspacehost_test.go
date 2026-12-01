@@ -354,9 +354,10 @@ func TestAWorkspaceGetsItsOwnCheckoutAfterTheRestore(t *testing.T) {
 		t.Fatalf("the restore's metadata has no latest/meta-data/billet: %v", body)
 	}
 	if billet["workload"] != "workspace" || billet["workspace"] != theWorkspaceID ||
-		billet["repository"] != "acme/widgets" || billet["checkout-dir"] != "/work/acme/widgets" {
-		t.Errorf("the workspace's metadata is %v, want it named a workspace, for whom, and where its "+
-			"checkout is", billet)
+		billet["repository"] != "acme/widgets" || billet["checkout-dir"] != "/work/acme/widgets" ||
+		billet["guest-attach"] != "1" {
+		t.Errorf("the workspace's metadata is %v, want it named a workspace, for whom, where its checkout is, "+
+			"and its terminal asked for", billet)
 	}
 
 	for _, key := range []string{"jit-config", "command", "cache-token", checkoutBytesKey} {

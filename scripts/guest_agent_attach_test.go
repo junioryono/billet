@@ -191,10 +191,26 @@ func TestTheImageInstallsTheTerminalServer(t *testing.T) {
 		"ExecStart=/opt/billet/bin/billet guest attach-serve",
 		"/etc/systemd/system/billet-guest-attach.service",
 		"internal/guestassets/job-started-hook.sh",
+		"/etc/systemd/system/billet-guest-attach-workspace.service",
+		workspaceAttachExec,
 	} {
 		if !strings.Contains(string(raw), want) {
 			t.Errorf("build-guest-image.sh does not hold %q", want)
 		}
+	}
+
+	// THE GATE INSISTS ON THE WORKSPACE'S UNIT AS THE BUILD WRITES IT.
+	gate, err := os.ReadFile("check-guest-image.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !strings.Contains(string(gate), strings.TrimPrefix(workspaceAttachExec, "ExecStart=")) {
+		t.Error("check-guest-image.sh does not hold the workspace terminal's unit as the build writes it")
+	}
+
+	if strings.Contains(string(raw), "systemctl enable billet-guest-attach-workspace") {
+		t.Error("a workspace's terminal server is enabled in every guest")
 	}
 
 	// NOT ENABLED: a guest whose tier does not say has nothing listening on its vsock.
@@ -203,3 +219,6 @@ func TestTheImageInstallsTheTerminalServer(t *testing.T) {
 		t.Error("the terminal server is enabled in every guest")
 	}
 }
+
+// workspaceAttachExec is a workspace's terminal unit's ExecStart, as the build writes it.
+const workspaceAttachExec = "ExecStart=/opt/billet/bin/billet guest attach-serve --dir /run/billet/checkout"

@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/junioryono/billet/internal/api/apiwire"
@@ -71,7 +72,14 @@ func attach(ctx context.Context, env cli.Env, args []string) error {
 			return fmt.Errorf("workspace %s is %s; attach reaches a running one", id, ws.State)
 		}
 
-		status, err := cl.attachOnce(ctx, id, tty, pump, env.Stdout)
+		status, reached, err := cl.attachOnce(ctx, id, tty, pump, env.Stdout)
+
+		// A SESSION THAT REACHED THE GUEST earns its reconnects again: a token's hour
+		// ending a terminal, or a relay that reset, is no worse for the session before it.
+		if reached {
+			refreshed, lost = false, 0
+		}
+
 		if err == nil {
 			if status != 0 {
 				return &cli.ExitError{Code: status & 0xff}
@@ -79,6 +87,11 @@ func attach(ctx context.Context, env cli.Env, args []string) error {
 
 			return nil
 		}
+
+		// DROPPED BY THE CLOSE THAT ENDED A SESSION, never by a refusal before one began,
+		// which sent nothing typed; a refusal that the workspace stopped is read as a move
+		// only for joining it again.
+		ended := endedBy(err)
 
 		switch websocket.CloseCode(err) {
 		case websocket.CloseRelayLost, websocket.CloseMoved, websocket.CloseAuthorisationEnded:
@@ -91,7 +104,7 @@ func attach(ctx context.Context, env cli.Env, args []string) error {
 				"workspace, and nothing waiting is sent on\r\n")
 		}
 
-		switch websocket.CloseCode(err) {
+		switch ended {
 		case websocket.CloseRelayLost:
 			lost++
 			if lost > relayRetries {
@@ -132,12 +145,12 @@ func attach(ctx context.Context, env cli.Env, args []string) error {
 }
 
 // attachOnce joins one session, answering the shell's status, or how the stream
-// ended.
+// ended, and whether it reached the guest.
 func (c *client) attachOnce(ctx context.Context, id string, tty *os.File, pump *inputPump, out io.Writer,
-) (int, error) {
+) (int, bool, error) {
 	tok, err := c.token(ctx)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 
 	header := http.Header{}
@@ -151,19 +164,39 @@ func (c *client) attachOnce(ctx context.Context, id string, tty *os.File, pump *
 
 	stream, resp, err := websocket.Dial(ctx, target, attachProtocol, header, c.http)
 	if err != nil {
-		return 0, c.refusedUpgrade(resp, err, header)
+		return 0, false, c.refusedUpgrade(resp, err, header)
 	}
 	defer stream.Close()
 
 	in := pump.session()
 	defer in.end()
 
-	status, err := relayterm.Terminal(ctx, tty, in, out, stream)
+	// REACHED ONLY ONCE THE GUEST SENT SOMETHING: an upgrade closed before the guest's
+	// first frame earns no reconnects back.
+	heard := &heardFrom{ReadWriteCloser: stream}
+
+	status, err := relayterm.Terminal(ctx, tty, in, out, heard)
 	if err != nil {
-		return 0, err
+		return 0, heard.heard.Load(), err
 	}
 
-	return status, nil
+	return status, heard.heard.Load(), nil
+}
+
+// heardFrom is a stream that says whether anything was read from it.
+type heardFrom struct {
+	io.ReadWriteCloser
+
+	heard atomic.Bool
+}
+
+func (h *heardFrom) Read(p []byte) (int, error) {
+	n, err := h.ReadWriteCloser.Read(p)
+	if n > 0 {
+		h.heard.Store(true)
+	}
+
+	return n, err
 }
 
 // refusedUpgrade is an upgrade the edge, or Access, refused, in their words.
@@ -194,6 +227,17 @@ func (c *client) refusedUpgrade(resp *http.Response, err error, sent http.Header
 	}
 
 	return refused
+}
+
+// endedBy is the close code that ended an attach, and a move for a refusal that says
+// the workspace stopped running between its read and the attach: the same news, told
+// before the upgrade rather than after it.
+func endedBy(err error) int {
+	if e, ok := errors.AsType[*apiError](err); ok && e.status == http.StatusConflict {
+		return websocket.CloseMoved
+	}
+
+	return websocket.CloseCode(err)
 }
 
 func sleep(ctx context.Context, d time.Duration) bool {

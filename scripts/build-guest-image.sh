@@ -1715,6 +1715,8 @@ checkout_size=/sys/block/vdb/size
 # checkout_root prefixes the path the host names; empty here, a test's own directory in
 # the tests that execute this.
 checkout_root=
+# workspace_checkout is where mount_checkout mounted the checkout, empty until it has.
+workspace_checkout=
 # NO BOUND ON THE WAIT FOR THE HOST (0): a node that died between the restore and the
 # attach may come back after any time and attach then, and an agent that had given up
 # would leave that workspace running with its checkout attached and never mounted.
@@ -1868,6 +1870,7 @@ mount_checkout() {
 		return 1
 	fi
 	log "the checkout is mounted at $checkout_dir"
+	workspace_checkout=$checkout_dir
 }
 
 # WHAT THIS GUEST RUNS IS ASKED UNTIL IT IS ANSWERED, after a fresh session token each
@@ -1965,6 +1968,41 @@ if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
 		fi
 	fi
 	# BILLET_GUEST_BROWSER_START_END
+	# BILLET_GUEST_WORKSPACE_ATTACH_START_BEGIN
+	# THE TERMINAL (#511, ADR-040), when the host asks with guest-attach=1, which a
+	# workspace's host always does: the server a job's guest runs, as the runner account
+	# that owns the checkout, its shell starting in the checkout. Its unit names a fixed
+	# link, which this block points at the checkout, so nothing the metadata says is
+	# written into a unit. After the checkout is mounted, so a fork whose checkout failed
+	# serves no terminal, and never before a golden's capture, which is no workspace.
+	# --no-block, because nothing here waits on it; the node finds out by asking.
+	# A READ THAT GOT NO ANSWER IS ASKED AGAIN after a fresh token, as the browser's is.
+	if [ -x "${GUEST_BILLET:-/opt/billet/bin/billet}" ] && [ -n "$workspace_checkout" ]; then
+		while :; do
+			guest_attach_read=0
+			guest_attach=$(fetch guest-attach 2>/dev/null) || guest_attach_read=$?
+			if [ "$guest_attach_read" -eq 0 ] || [ "$guest_attach_read" -eq 3 ]; then
+				break
+			fi
+			remint
+			sleep 5
+		done
+		if [ "$guest_attach_read" -eq 0 ] && [ "$guest_attach" = 1 ]; then
+			attach_link=${BILLET_ATTACH_LINK:-/run/billet/checkout}
+			# THE LINK, AND NOTHING ELSE, AT ITS PATH: a directory there would take the link
+			# inside it, and the terminal would start somewhere else; what the link names is
+			# read back before the terminal starts.
+			if mkdir -p "${attach_link%/*}" && { [ -L "$attach_link" ] || [ ! -e "$attach_link" ]; } &&
+				ln -sfn "$workspace_checkout" "$attach_link" &&
+				[ "$(readlink "$attach_link")" = "$workspace_checkout" ] &&
+				systemctl start --no-block billet-guest-attach-workspace.service 2>/dev/null; then
+				log "started the terminal server"
+			else
+				log "the terminal server did not start"
+			fi
+		fi
+	fi
+	# BILLET_GUEST_WORKSPACE_ATTACH_START_END
 	exit 0
 fi
 # BILLET_AGENT_WORKSPACE_END
@@ -3107,6 +3145,21 @@ Description=billet: serve a terminal in this job's VM over vsock
 Type=exec
 ExecStart=/opt/billet/bin/billet guest attach-serve
 Restart=no
+StandardOutput=journal
+StandardError=journal
+UNIT
+
+	# A WORKSPACE'S TERMINAL (#511), NOT ENABLED EITHER: its agent starts it once the
+	# checkout is mounted, with the link it names pointed at the checkout. The runner
+	# account owns the checkout, and is attach-serve's own default.
+	install -m 0644 /dev/stdin "$rootfs/etc/systemd/system/billet-guest-attach-workspace.service" <<'UNIT'
+[Unit]
+Description=billet: serve a terminal in this workspace's VM over vsock
+
+[Service]
+Type=exec
+ExecStart=/opt/billet/bin/billet guest attach-serve --dir /run/billet/checkout
+Restart=on-failure
 StandardOutput=journal
 StandardError=journal
 UNIT
