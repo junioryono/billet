@@ -84,7 +84,8 @@ func TestAWorkspacesTerminalIsReachedOverTheNodesRelayChannel(t *testing.T) {
 		t.Fatalf("a port the workspace does not permit answered %v", err)
 	}
 
-	// A JOB'S LEASE IS NO WORKSPACE: the kind is a promise about what it reaches.
+	// A GOLDEN BUILD IS NO WORKSPACE: the kind is a promise about what it reaches, and a
+	// workspace terminal reaches only a running workspace's compute.
 	_, err = s.wire.OpenNodeStream(t.Context(), compute.Node, nodeapi.StreamOpen{
 		Kind: nodeapi.StreamWorkspaceTerminal, Compute: golden.BuilderCompute,
 	})

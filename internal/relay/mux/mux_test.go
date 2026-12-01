@@ -501,27 +501,6 @@ func TestAClosedSessionEndsItsStreams(t *testing.T) {
 	}
 }
 
-func TestGoingAwayRefusesNewOpensAndKeepsOpenOnes(t *testing.T) {
-	t.Parallel()
-
-	opener, acceptor := pair(t, echoHandler)
-
-	st, err := opener.Open(t.Context(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-
-	acceptor.GoAway()
-	waitFor(t, opener.Draining)
-
-	if _, err := opener.Open(t.Context(), nil); !errors.Is(err, ErrGoingAway) {
-		t.Fatalf("an open after GOAWAY: %v", err)
-	}
-
-	roundTrip(t, st, "still here")
-}
-
 // raw is the accepting side's connection, driven by hand, for what a well-behaved
 // opener never sends.
 func raw(t *testing.T, h Handler) (net.Conn, *Session) {
@@ -1007,11 +986,16 @@ func TestTheFrameLayoutIsPinned(t *testing.T) {
 	for name, pair := range map[string][2]byte{
 		"open": {typeOpen, 1}, "accept": {typeAccept, 2}, "refuse": {typeRefuse, 3}, "data": {typeData, 4},
 		"window": {typeWindow, 5}, "close": {typeClose, 6}, "reset": {typeReset, 7}, "ping": {typePing, 8},
-		"pong": {typePong, 9}, "goaway": {typeGoAway, 10},
+		"pong": {typePong, 9},
 	} {
 		if pair[0] != pair[1] {
 			t.Errorf("%s is type %d, pinned as %d", name, pair[0], pair[1])
 		}
+	}
+
+	// TEN IS RESERVED, and a frame of it is refused before anything is read for it.
+	if _, err := readFrame(bytes.NewReader([]byte{10, 0, 0, 0, 0, 0, 0, 0, 0})); !errors.Is(err, ErrProtocol) {
+		t.Errorf("a frame of the reserved type 10 read as %v, want ErrProtocol", err)
 	}
 
 	if Window != 128<<10 {

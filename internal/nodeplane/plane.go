@@ -1000,7 +1000,15 @@ func (p *Plane) Register(
 	intent := p.beginRegistration(req.Node)
 	defer p.finishRegistration(req.Node, intent)
 
-	return p.register(ctx, req, intent, negotiated, nodeWire)
+	resp, err := p.register(ctx, req, intent, negotiated, nodeWire)
+	if err == nil {
+		// A SUPERSEDED PROCESS'S RELAY CHANNEL GOES WITH ITS REGISTRATION, not at the next
+		// open that finds it, so no stream is opened on it once the successor registered.
+		// After register, which let the plane's mutex go: the book's lock comes first.
+		p.channels.dropSuperseded(req.Node, p.registrationOf(req.Node))
+	}
+
+	return resp, err
 }
 
 // ArrivingForRegistration discards what a host had PROVED to a compute barrier,

@@ -4,6 +4,7 @@ package firecracker
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -81,7 +82,7 @@ func TestAVsockHandshakeReadsTheVMMsAnswer(t *testing.T) {
 		done <- err
 	}()
 
-	stream, err := handshakeVsock(near, os.Geteuid(), 5151)
+	stream, err := handshakeVsock(t.Context(), near, os.Geteuid(), 5151)
 	if err != nil {
 		t.Fatalf("handshake: %v", err)
 	}
@@ -142,14 +143,14 @@ func TestAVsockAnsweredByAnotherUIDIsRefused(t *testing.T) {
 
 	near, _ := vmmEnd(t)
 
-	_, err := handshakeVsock(near, os.Geteuid()+1, 5151)
+	_, err := handshakeVsock(t.Context(), near, os.Geteuid()+1, 5151)
 	if !errors.Is(err, errVMMPeer) {
 		t.Errorf("another uid's socket: %v", err)
 	}
 
 	near2, _ := vmmEnd(t)
 
-	if _, err := handshakeVsock(near2, 0, 5151); !errors.Is(err, errVMMPeer) {
+	if _, err := handshakeVsock(t.Context(), near2, 0, 5151); !errors.Is(err, errVMMPeer) {
 		t.Errorf("a resource record naming no uid: %v", err)
 	}
 }
@@ -176,7 +177,7 @@ func TestAVsockWithNothingListeningSaysSo(t *testing.T) {
 			_ = far.Close()
 		}()
 
-		_, err := handshakeVsock(near, os.Geteuid(), 5151)
+		_, err := handshakeVsock(t.Context(), near, os.Geteuid(), 5151)
 		if !errors.Is(err, provider.ErrNoGuestListener) {
 			t.Errorf("%s: %v", name, err)
 		}
@@ -200,5 +201,47 @@ func TestAVsockThatStalledIsNotNothingListening(t *testing.T) {
 	_, err = readVsockAnswer(bufio.NewReader(strings.NewReader("")))
 	if !errors.Is(err, provider.ErrNoGuestListener) {
 		t.Errorf("a VMM that closed: %v", err)
+	}
+}
+
+// A HANDSHAKE WHOSE STREAM WAS GIVEN UP ENDS AT ONCE: a VMM that has not answered holds
+// neither the socket nor the open's place until its deadline.
+func TestAVsockHandshakeEndsWithItsContext(t *testing.T) {
+	t.Parallel()
+
+	if os.Geteuid() == 0 {
+		t.Skip("uid 0 is refused as a microVM's, so this needs another account")
+	}
+
+	near, far := vmmEnd(t)
+
+	asked := make(chan struct{})
+
+	go func() {
+		line := make([]byte, 64)
+		if _, err := far.Read(line); err == nil {
+			close(asked)
+		}
+	}()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	answered := make(chan error, 1)
+
+	go func() {
+		_, err := handshakeVsock(ctx, near, os.Geteuid(), 5151)
+		answered <- err
+	}()
+
+	// THE VMM HAS THE QUESTION AND SAYS NOTHING, so the handshake is waiting on its read.
+	<-asked
+	cancel()
+
+	select {
+	case err := <-answered:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("a handshake given up answered %v, want context.Canceled", err)
+		}
+	case <-time.After(vsockHandshakeTimeout / 2):
+		t.Fatal("a handshake given up waited for the VMM")
 	}
 }

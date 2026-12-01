@@ -88,10 +88,8 @@ type channel struct {
 // mutex, and a channel arriving must not wait behind it.
 type channelBook struct {
 	mu sync.Mutex
-	// channels is the one each node's process opens on now, and draining the ones it
-	// replaced, which take no open and close with their last stream.
+	// channels is the one each node's process opens on now.
 	channels map[channelKey]*channel
-	draining map[channelKey]*channel
 	// changed is closed, and replaced, whenever a channel arrives.
 	changed chan struct{}
 	// closed refuses every channel after the plane stopped serving: a connection hijacked
@@ -99,15 +97,14 @@ type channelBook struct {
 	closed bool
 	// opts bounds every session; zero in production.
 	opts mux.Options
+	// closing counts the channels taken out of the book and not yet closed, so a stopped
+	// plane returns only once nothing it held still carries a stream.
+	closing sync.WaitGroup
 }
 
 // registration is what the plane knows of a node's registered process now: its
 // incarnation and negotiated wire, or false for a node not registered.
 type registration func() (incarnation string, version int, ok bool)
-
-// retireGrace bounds how long a replaced channel that carries no stream waits for the node
-// to close it, which the node does once it has delivered what the streams on it sent.
-const retireGrace = 30 * time.Second
 
 // THE LOCK ORDER IS THE BOOK'S, THEN THE PLANE'S: a registration is read under the book's
 // lock, so that whether a channel is the registered process's and what the book does about
@@ -116,25 +113,31 @@ const retireGrace = 30 * time.Second
 // install takes a channel a node process dialled, in place of any it had, and answers
 // false when the plane has stopped serving or the process that dialled it is not the one
 // registered now: a dial validated before a successor registered never displaces the
-// successor's channel. THE ONE IT REPLACES STOPS TAKING OPENS AT ONCE and closes when the
-// node has delivered its last stream, so a person's terminal on it is not cut because the
-// node dialled again; ONE draining channel is kept per node and class, and an older one is
-// closed, so a node dialling again and again holds no more than two connections.
-func (b *channelBook) install(key channelKey, c *channel, registered registration) bool {
-	displaced, ok := b.take(key, c, registered)
+// successor's channel.
+//
+// THE CHANNEL IT REPLACES IS CLOSED, with every stream on it. A node process holds one
+// channel and dials again only once that one has ended, and its streams with it, so the
+// channel replaced is one the node has already let go and the plane has not yet heard
+// end (a connection cut on the way), or a superseded process's. Neither is one a stream
+// may go on through.
+func (b *channelBook) install(ctx context.Context, key channelKey, c *channel, registered registration) bool {
+	replaced, ok := b.take(ctx, key, c, registered)
 
 	// CLOSED WITH THE BOOK'S LOCK LET GO: a close waits for its session's reader, and one
 	// node's must not hold up every other node's opens and dials.
-	if displaced != nil {
-		_ = displaced.session.Close()
+	if replaced != nil {
+		_ = replaced.session.Close()
+		b.closing.Done()
 	}
 
 	return ok
 }
 
-// take is install's decision, under the book's lock: whether the channel is taken, and a
-// draining channel it displaces, which the caller closes.
-func (b *channelBook) take(key channelKey, c *channel, registered registration) (*channel, bool) {
+// take is install's decision, under the book's lock: whether the channel is taken, and the
+// one it replaces, which the caller closes and then marks done in b.closing.
+func (b *channelBook) take(ctx context.Context, key channelKey, c *channel, registered registration) (*channel,
+	bool,
+) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
@@ -145,26 +148,14 @@ func (b *channelBook) take(key channelKey, c *channel, registered registration) 
 	}
 
 	if b.channels == nil {
-		b.channels, b.draining = map[channelKey]*channel{}, map[channelKey]*channel{}
+		b.channels = map[channelKey]*channel{}
 	}
 
-	old := b.channels[key]
+	replaced := b.channels[key]
 	b.channels[key] = c
 
-	// ONLY A CHANNEL MOVING INTO THE DRAINING PLACE DISPLACES THE ONE THERE: a node whose
-	// current channel dropped, dialling again, keeps the terminal still draining on the one
-	// before it.
-	var displaced *channel
-
-	if old != nil {
-		displaced = b.draining[key]
-		b.draining[key] = old
-
-		// STOPS TAKING OPENS NOW, under the lock: the retirement that waits for its streams
-		// runs after.
-		old.session.GoAway()
-
-		go b.retire(key, old)
+	if replaced != nil {
+		b.closing.Add(1)
 	}
 
 	if b.changed != nil {
@@ -173,44 +164,47 @@ func (b *channelBook) take(key channelKey, c *channel, registered registration) 
 
 	b.changed = make(chan struct{})
 
-	go func() {
-		<-c.session.Done()
-		b.forget(key, c)
-	}()
+	go b.watch(ctx, key, c)
 
-	return displaced, true
+	return replaced, true
 }
 
-// retire closes a replaced channel once it carries nothing and the node, told to open
-// nothing more on it, has let it go: the node ends it once every stream it carried has
-// delivered its last bytes. A node that does not is cut after retireGrace.
-func (b *channelBook) retire(key channelKey, c *channel) {
-	tick := time.NewTicker(time.Second)
+// readmitEvery is how often a channel's certificate is asked about while nothing is
+// opened on it: a revocation reaches the streams it carries within it.
+const readmitEvery = 30 * time.Second
+
+// watch forgets a channel once it ends, and asks about its certificate every
+// readmitEvery while it lives: one proved revoked is closed, with every stream on it.
+// Could-not-tell closes nothing, as it opens nothing: the next open asks again and
+// refuses. ctx is the channel's own, which outlives the request that dialled it.
+func (b *channelBook) watch(ctx context.Context, key channelKey, c *channel) {
+	tick := time.NewTicker(readmitEvery)
 	defer tick.Stop()
 
-	for c.session.Streams() > 0 {
+	for {
 		select {
 		case <-c.session.Done():
 			b.forget(key, c)
 
 			return
 		case <-tick.C:
+			if c.admit == nil {
+				continue
+			}
+
+			asking, cancel := context.WithTimeout(ctx, readmitEvery)
+			err := c.admit(asking)
+
+			cancel()
+
+			if errors.Is(err, ErrChannelRevoked) {
+				b.remove(key, c)
+			}
 		}
 	}
-
-	grace := time.NewTimer(retireGrace)
-	defer grace.Stop()
-
-	select {
-	case <-c.session.Done():
-	case <-grace.C:
-		_ = c.session.Close()
-	}
-
-	b.forget(key, c)
 }
 
-// forget drops a channel that ended, wherever it is held.
+// forget drops a channel that ended, if the book still holds it.
 func (b *channelBook) forget(key channelKey, c *channel) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -218,9 +212,28 @@ func (b *channelBook) forget(key channelKey, c *channel) {
 	if b.channels[key] == c {
 		delete(b.channels, key)
 	}
+}
 
-	if b.draining[key] == c {
-		delete(b.draining, key)
+// dropSuperseded closes every channel of node whose process is not the one registered now.
+func (b *channelBook) dropSuperseded(node string, registered registration) {
+	b.mu.Lock()
+
+	incarnation, _, ok := registered()
+
+	var stale []*channel
+
+	for key, c := range b.channels {
+		if key.node == node && (!ok || c.incarnation != incarnation) {
+			delete(b.channels, key)
+			stale = append(stale, c)
+			b.closing.Add(1)
+		}
+	}
+	b.mu.Unlock()
+
+	for _, c := range stale {
+		_ = c.session.Close()
+		b.closing.Done()
 	}
 }
 
@@ -264,11 +277,18 @@ func (b *channelBook) current(ctx context.Context, key channelKey, registered re
 			// A PROCESS THAT IS NOT THE REGISTERED ONE reaches only what it held, and a
 			// stream is not one: its channel is closed, since nothing will be opened on it.
 			delete(b.channels, key)
-			go c.session.Close()
+			b.closing.Add(1)
+
+			go func(stale *channel) {
+				defer b.closing.Done()
+
+				_ = stale.session.Close()
+			}(c)
+
 			c = nil
 		}
 
-		if c != nil && c.session.Err() == nil && !c.session.Draining() {
+		if c != nil && c.session.Err() == nil {
 			b.mu.Unlock()
 
 			return c, nil
@@ -300,30 +320,26 @@ func (b *channelBook) stillCurrent(key channelKey, c *channel, registered regist
 	incarnation, version, ok := registered()
 
 	return !b.closed && ok && version >= nodeapi.VersionRelayChannel && incarnation == c.incarnation &&
-		b.channels[key] == c && c.session.Err() == nil && !c.session.Draining()
+		b.channels[key] == c && c.session.Err() == nil
 }
 
-// closeAll ends every channel, the draining ones included, and refuses any that arrives
-// after, for a plane that stops serving.
+// closeAll ends every channel and refuses any that arrives after, for a plane that stops
+// serving.
 func (b *channelBook) closeAll() { b.end(true) }
 
-// end ends every channel, the draining ones included. With stopping it refuses any that
-// arrives after, and wakes every open waiting for one, which then hears that the plane is
-// stopping rather than waiting out its bound.
+// end ends every channel. With stopping it refuses any that arrives after, wakes every
+// open waiting for one, which then hears that the plane is stopping rather than waiting
+// out its bound, and returns only once every channel taken out of the book is closed too.
 func (b *channelBook) end(stopping bool) {
 	b.mu.Lock()
 	b.closed = b.closed || stopping
 
-	sessions := make([]*mux.Session, 0, len(b.channels)+len(b.draining))
+	sessions := make([]*mux.Session, 0, len(b.channels))
 	for _, c := range b.channels {
 		sessions = append(sessions, c.session)
 	}
 
-	for _, c := range b.draining {
-		sessions = append(sessions, c.session)
-	}
-
-	b.channels, b.draining = nil, nil
+	b.channels = nil
 
 	if stopping && b.changed != nil {
 		close(b.changed)
@@ -334,12 +350,30 @@ func (b *channelBook) end(stopping bool) {
 	for _, s := range sessions {
 		_ = s.Close()
 	}
+
+	if stopping {
+		b.closing.Wait()
+	}
 }
 
 // remove closes and drops a node's channel that may no longer be opened on.
 func (b *channelBook) remove(key channelKey, c *channel) {
-	b.forget(key, c)
+	b.mu.Lock()
+	held := b.channels[key] == c
+
+	// COUNTED WHILE IT IS CLOSED, as a replaced channel is: a stop between the forget and
+	// the close waits for it.
+	if held {
+		delete(b.channels, key)
+		b.closing.Add(1)
+	}
+	b.mu.Unlock()
+
 	_ = c.session.Close()
+
+	if held {
+		b.closing.Done()
+	}
 }
 
 // CloseChannels ends every relay channel and every stream on them, and refuses any dialled
@@ -413,14 +447,23 @@ func (p *Plane) OpenNodeStream(ctx context.Context, nodeName string, open nodeap
 		return nil, refusedBy(nodeName, refused)
 	case errors.Is(err, mux.ErrTooManyStreams):
 		return nil, fmt.Errorf("node %s: %w", nodeName, ErrStreamBusy)
-	case errors.Is(err, mux.ErrClosed), errors.Is(err, mux.ErrDead), errors.Is(err, mux.ErrGoingAway),
-		errors.Is(err, mux.ErrProtocol):
+	case errors.Is(err, mux.ErrClosed), errors.Is(err, mux.ErrDead), errors.Is(err, mux.ErrProtocol):
 		return nil, fmt.Errorf("node %s: %w: %w", nodeName, ErrNoChannel, err)
+	case isReset(err), errors.Is(err, io.EOF):
+		// THE NODE ENDED THE STREAM BEFORE ANSWERING IT: could-not-tell, never a no.
+		return nil, fmt.Errorf("node %s: %w: %w", nodeName, ErrStreamUnavailable, err)
 	case err != nil:
 		return nil, fmt.Errorf("node %s: %w", nodeName, err)
 	}
 
 	return stream, nil
+}
+
+// isReset says err is the stream's reset by the node.
+func isReset(err error) bool {
+	reset, ok := errors.AsType[*mux.ResetError](err)
+
+	return ok && reset != nil
 }
 
 // admittedChannel is the registered process's channel, its certificate asked about. THE
@@ -534,8 +577,10 @@ func (h *handler) channel(w http.ResponseWriter, r *http.Request) {
 	// INSTALLED ONLY IF THE PROCESS IS STILL THE REGISTERED ONE, judged again under the
 	// book's lock: a successor that registered while this connection was upgraded keeps its
 	// channel, and this one is closed.
-	session := mux.Open(context.WithoutCancel(r.Context()), stream, opts)
-	if !h.plane.channels.install(channelKey{node: node, class: class},
+	life := context.WithoutCancel(r.Context())
+	session := mux.Open(life, stream, opts)
+
+	if !h.plane.channels.install(life, channelKey{node: node, class: class},
 		&channel{incarnation: claimed, session: session, admit: admit}, h.plane.registrationOf(node)) {
 		_ = session.Close()
 	}

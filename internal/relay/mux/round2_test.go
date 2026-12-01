@@ -89,72 +89,6 @@ func TestAHalfCloseThenACloseLetsTheFarEndGo(t *testing.T) {
 	waitFor(t, func() bool { return acceptor.Streams() == 0 })
 }
 
-// A REPLACED CHANNEL DELIVERS ITS LAST BYTES BEFORE IT ENDS: the opener writes, closes the
-// stream and tells the node to open nothing more, and the node holds the stream, and the
-// channel, until the far end has what was written before the close.
-func TestAReplacedChannelDeliversItsLastBytesBeforeItEnds(t *testing.T) {
-	t.Parallel()
-
-	read := make(chan struct{})
-	got := make(chan string, 1)
-
-	opener, acceptor := pair(t, func(context.Context, []byte) (io.ReadWriteCloser, error) {
-		near, far := net.Pipe()
-
-		go func() {
-			defer far.Close()
-
-			// A FAR END THAT READS ONLY WHEN THE TEST SAYS, after the node was told to open
-			// nothing more.
-			<-read
-
-			all, _ := io.ReadAll(far) //nolint:errcheck // what came before the close is what is checked
-			got <- string(all)
-		}()
-
-		return near, nil
-	})
-
-	st, err := opener.Open(t.Context(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if _, err := st.Write([]byte("last words")); err != nil {
-		t.Fatal(err)
-	}
-
-	_ = st.Close()
-	opener.GoAway()
-
-	waitFor(t, acceptor.Draining)
-
-	if n := acceptor.Streams(); n != 1 {
-		t.Fatalf("told to open nothing more, the node holds %d streams; want the one still delivering", n)
-	}
-
-	if err := acceptor.Err(); err != nil {
-		t.Fatalf("the node ended the channel before the far end had what was written: %v", err)
-	}
-
-	close(read)
-
-	select {
-	case s := <-got:
-		if s != "last words" {
-			t.Fatalf("the far end read %q, want the last bytes", s)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("the far end never read the last bytes")
-	}
-
-	select {
-	case <-acceptor.Done():
-	case <-time.After(10 * time.Second):
-		t.Fatal("a node told to open nothing more never ended a channel carrying nothing")
-	}
-}
-
 // A FAR END THAT NEVER READS THE LAST BYTES IS LET GO AFTER finalDrain: delivering them is
 // owed for a while, not for ever.
 func TestAFarEndThatNeverReadsIsLetGoAfterTheDrain(t *testing.T) {
@@ -207,48 +141,6 @@ func TestAFarEndThatNeverReadsIsLetGoAfterTheDrain(t *testing.T) {
 	})
 }
 
-// A STREAM'S LAST REFUSAL REACHES THE OPENER BEFORE A DRAINING CHANNEL ENDS: the node told to
-// open nothing more closes behind the frame, so the opener hears the refusal, not a closed
-// channel.
-func TestTheLastRefusalArrivesBeforeADrainingChannelEnds(t *testing.T) {
-	t.Parallel()
-
-	reached := make(chan struct{})
-	refuse := make(chan struct{})
-
-	opener, acceptor := pair(t, func(context.Context, []byte) (io.ReadWriteCloser, error) {
-		close(reached)
-		<-refuse
-
-		return nil, &Refusal{Code: "not_permitted"}
-	})
-
-	answered := make(chan error, 1)
-
-	go func() {
-		_, err := opener.Open(t.Context(), nil)
-		answered <- err
-	}()
-
-	<-reached
-	opener.GoAway()
-	waitFor(t, acceptor.Draining)
-	close(refuse)
-
-	err := <-answered
-
-	r, ok := errors.AsType[*Refusal](err)
-	if !ok || r.Code != "not_permitted" {
-		t.Fatalf("the last open on a draining channel answered %v, want its refusal", err)
-	}
-
-	select {
-	case <-acceptor.Done():
-	case <-time.After(10 * time.Second):
-		t.Fatal("the draining node never ended once its last stream was answered")
-	}
-}
-
 // A NORMAL CLOSE BEFORE THE STREAM IS ESTABLISHED STOPS THE HANDLER: the drain is for what
 // an established stream was sent, never for a reach nobody waits for any longer.
 func TestANormalCloseBeforeTheStreamIsEstablishedStopsTheHandler(t *testing.T) {
@@ -285,6 +177,11 @@ func TestANormalCloseBeforeTheStreamIsEstablishedStopsTheHandler(t *testing.T) {
 	}
 
 	waitFor(t, func() bool { return acceptor.Streams() == 0 })
+
+	// THE STREAM ENDED, NOT THE SESSION, which would stop the handler too.
+	if err := acceptor.Err(); err != nil {
+		t.Fatalf("a normal close of one stream ended the session: %v", err)
+	}
 }
 
 // slowConn moves 4 KiB a second, as a slow link would: a write takes as long as what it

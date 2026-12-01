@@ -257,8 +257,8 @@ type LoopOptions struct {
 	// waitsBehind is told of each launch, by request, as it begins to wait for a
 	// destroy of its request this node holds. Set only by SetWaitsBehindHookForTest.
 	waitsBehind func(request int64)
-	// channelDecided is told, at each registration's serve, whether it dials a relay
-	// channel. Set only by SetChannelDecidedHookForTest.
+	// channelDecided is told, at each registration's serve, whether it started the worker
+	// that dials a relay channel. Set only by SetChannelDecidedHookForTest.
 	channelDecided func(dials bool)
 }
 
@@ -1516,15 +1516,18 @@ func serve(ctx context.Context, c *Client, compute Compute, log *slog.Logger, op
 	channelCtx, endChannel := context.WithCancel(sessionCtx)
 	defer endChannel()
 
-	opener, canOpen := compute.(StreamOpener)
-	dials := canOpen && c.WireVersion() >= nodeapi.VersionRelayChannel
+	// WHAT THE HOOK IS TOLD IS WHETHER THE WORKER WAS STARTED, set where it is started, not
+	// the condition read again.
+	started := false
 
-	if dials {
+	if opener, ok := compute.(StreamOpener); ok && c.WireVersion() >= nodeapi.VersionRelayChannel {
 		sessions.Go(func() { keepChannel(channelCtx, c, opener, log, mux.Options{}) })
+
+		started = true
 	}
 
 	if opts.channelDecided != nil {
-		opts.channelDecided(dials)
+		opts.channelDecided(started)
 	}
 
 	// CUSTODY IS ADVANCED BY ONE CALLER AT A TIME. A launch whose report is lost

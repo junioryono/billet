@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/binary"
 	"errors"
 	"io"
 	"log/slog"
@@ -15,8 +16,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/relay/mux"
 	"github.com/junioryono/billet/internal/wirecert"
@@ -114,7 +117,7 @@ func TestAChannelIsOnlyThePlaneOfItsOwnProcess(t *testing.T) {
 	reg := &registeredAs{incarnation: "incarnation-1"}
 
 	old, _ := dialled(t, "incarnation-1")
-	if !b.install(interactive, old, reg.get) {
+	if !b.install(t.Context(), interactive, old, reg.get) {
 		t.Fatal("the registered process's channel was not taken")
 	}
 
@@ -134,7 +137,7 @@ func TestAChannelIsOnlyThePlaneOfItsOwnProcess(t *testing.T) {
 	}
 
 	fresh, _ := dialled(t, "incarnation-2")
-	b.install(interactive, fresh, reg.get)
+	b.install(t.Context(), interactive, fresh, reg.get)
 
 	got, err := b.current(t.Context(), interactive, reg.get)
 	if err != nil || got != fresh {
@@ -152,10 +155,10 @@ func TestALateDialNeverDisplacesTheSuccessor(t *testing.T) {
 	reg := &registeredAs{incarnation: "incarnation-2"}
 
 	successor, _ := dialled(t, "incarnation-2")
-	b.install(interactive, successor, reg.get)
+	b.install(t.Context(), interactive, successor, reg.get)
 
 	late, _ := dialled(t, "incarnation-1")
-	if b.install(interactive, late, reg.get) {
+	if b.install(t.Context(), interactive, late, reg.get) {
 		t.Fatal("a superseded process's dial was taken in place of the successor's")
 	}
 
@@ -163,8 +166,8 @@ func TestALateDialNeverDisplacesTheSuccessor(t *testing.T) {
 		t.Fatalf("after a late dial the book answered %v, %v; want the successor's channel", got, err)
 	}
 
-	if successor.session.Draining() || successor.session.Err() != nil {
-		t.Error("a late dial drained or closed the successor's channel")
+	if successor.session.Err() != nil {
+		t.Error("a late dial closed the successor's channel")
 	}
 }
 
@@ -193,7 +196,7 @@ func TestAStaleOpenNeverClosesTheSuccessorsChannel(t *testing.T) {
 	reg.set("incarnation-2")
 
 	successor, _ := dialled(t, "incarnation-2")
-	b.install(interactive, successor, reg.get)
+	b.install(t.Context(), interactive, successor, reg.get)
 
 	if got := <-answered; got != successor {
 		t.Fatalf("the waiter answered %v, want the successor's channel", got)
@@ -227,7 +230,7 @@ func TestAnOpenWaitsForAChannelBeingDialled(t *testing.T) {
 	// THE WAITER IS PARKED before the channel arrives, or this proves nothing about the
 	// wait.
 	parked(t, &b)
-	b.install(interactive, c, reg.get)
+	b.install(t.Context(), interactive, c, reg.get)
 
 	select {
 	case err := <-answered:
@@ -267,10 +270,11 @@ func TestAStoppingPlaneWakesTheOpensWaiting(t *testing.T) {
 	}
 }
 
-// A CHANNEL DIALLED AGAIN REPLACES THE OLD ONE FOR NEW OPENS, and the old one carries what
-// it carries, past its retirement's checks, until its last stream ends: a person's terminal
-// is not cut because the node dialled again.
-func TestAReplacedChannelDrainsBeforeItCloses(t *testing.T) {
+// A CHANNEL DIALLED AGAIN REPLACES THE OLD ONE, AND THE OLD ONE IS CLOSED with every stream
+// on it, which ends with the channel's loss: a node dials again only once its channel has
+// ended, so the channel replaced is one the node already let go, and a stream on it reaches
+// nothing.
+func TestAReplacedChannelIsClosedWithItsStreams(t *testing.T) {
 	t.Parallel()
 
 	var b channelBook
@@ -278,119 +282,97 @@ func TestAReplacedChannelDrainsBeforeItCloses(t *testing.T) {
 	reg := &registeredAs{incarnation: "incarnation-1"}
 
 	old, _ := dialled(t, "incarnation-1")
-	b.install(interactive, old, registeredOne)
+	b.install(t.Context(), interactive, old, registeredOne)
 
 	stream, err := old.session.Open(t.Context(), []byte("a terminal"))
 	if err != nil {
 		t.Fatal(err)
 	}
 
+	roundTrips(t, stream, "the stream answers before the redial")
+
 	fresh, _ := dialled(t, "incarnation-1")
-	b.install(interactive, fresh, registeredOne)
+	if !b.install(t.Context(), interactive, fresh, registeredOne) {
+		t.Fatal("the redial was not taken")
+	}
+
+	// INSTALL RETURNS ONCE THE OLD CHANNEL IS CLOSED, not merely asked to close.
+	if err := old.session.Err(); !errors.Is(err, mux.ErrClosed) {
+		t.Fatalf("the replaced channel answers %v once the redial is taken, want mux.ErrClosed", err)
+	}
+
+	if _, err := io.ReadAll(stream); !errors.Is(err, mux.ErrClosed) {
+		t.Fatalf("a stream on the replaced channel ended with %v, want mux.ErrClosed", err)
+	}
 
 	if got, err := b.current(t.Context(), interactive, reg.get); err != nil || got != fresh {
 		t.Fatalf("a new open went to %v, %v; want the new channel", got, err)
 	}
-
-	// PAST TWO OF THE RETIREMENT'S CHECKS, a second apart.
-	time.Sleep(2500 * time.Millisecond)
-
-	if _, err := stream.Write([]byte("still here")); err != nil {
-		t.Fatalf("the old channel's stream was cut: %v", err)
-	}
-
-	back := make([]byte, len("still here"))
-	if _, err := io.ReadFull(stream, back); err != nil {
-		t.Fatalf("the old channel's stream stopped answering: %v", err)
-	}
-
-	if err := old.session.Err(); err != nil {
-		t.Fatalf("the old channel closed under an open stream: %v", err)
-	}
-
-	_ = stream.Close()
-
-	select {
-	case <-old.session.Done():
-	case <-time.After(10 * time.Second):
-		t.Fatal("the old channel outlived its last stream")
-	}
 }
 
-// ONE DRAINING CHANNEL PER NODE: a node dialling again and again holds no more than two
-// connections, so a third closes the oldest, live stream or not.
-func TestAThirdChannelClosesTheOldestDrainingOne(t *testing.T) {
-	t.Parallel()
-
-	var b channelBook
-
-	first, _ := dialled(t, "incarnation-1")
-	b.install(interactive, first, registeredOne)
-
-	stream, err := first.session.Open(t.Context(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer stream.Close()
-
-	second, _ := dialled(t, "incarnation-1")
-	b.install(interactive, second, registeredOne)
-
-	// A STREAM HELD ON THE SECOND TOO, so it stays because it carries one, not by luck.
-	held, err := second.session.Open(t.Context(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer held.Close()
-
-	third, _ := dialled(t, "incarnation-1")
-	b.install(interactive, third, registeredOne)
-
-	select {
-	case <-first.session.Done():
-	case <-time.After(10 * time.Second):
-		t.Fatal("a third channel left the oldest open")
-	}
-
-	if err := second.session.Err(); err != nil {
-		t.Fatalf("the channel draining behind the newest was closed: %v", err)
-	}
-
-	roundTrips(t, held, "the second still carries")
-}
-
-// A STOPPING PLANE CLOSES EVERY CHANNEL, the draining ones too, and refuses one dialled
-// after: a connection hijacked while it stopped would otherwise outlive it.
+// A STOPPING PLANE CLOSES EVERY CHANNEL and refuses one dialled after: a connection hijacked
+// while it stopped would otherwise outlive it.
 func TestAStoppingPlaneClosesEveryChannelAndTakesNoMore(t *testing.T) {
 	t.Parallel()
 
 	var b channelBook
 
-	draining, _ := dialled(t, "incarnation-1")
-	b.install(interactive, draining, registeredOne)
+	first, _ := dialled(t, "incarnation-1")
+	b.install(t.Context(), interactive, first, registeredOne)
 
-	stream, err := draining.session.Open(t.Context(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer stream.Close()
-
-	current, _ := dialled(t, "incarnation-1")
-	b.install(interactive, current, registeredOne)
+	other, _ := dialled(t, "incarnation-1")
+	b.install(t.Context(), channelKey{node: "n2", class: nodeapi.ChannelInteractive}, other, registeredOne)
 
 	b.closeAll()
 
-	for name, c := range map[string]*channel{"the current channel": current, "the draining channel": draining} {
-		select {
-		case <-c.session.Done():
-		case <-time.After(10 * time.Second):
-			t.Errorf("%s outlived the plane's stop", name)
+	for name, c := range map[string]*channel{"n1's channel": first, "n2's channel": other} {
+		if err := c.session.Err(); !errors.Is(err, mux.ErrClosed) {
+			t.Errorf("%s answers %v once the plane stopped, want mux.ErrClosed", name, err)
 		}
 	}
 
 	late, _ := dialled(t, "incarnation-1")
-	if b.install(interactive, late, registeredOne) {
+	if b.install(t.Context(), interactive, late, registeredOne) {
 		t.Error("a channel dialled after the plane stopped was taken")
+	}
+}
+
+// A NODE BELOW THE CHANNEL'S WIRE HAS NONE: its dial is not taken, an open is told its wire
+// is too old rather than waiting, and the route refuses it before it is hijacked.
+func TestANodeBelowTheChannelsWireHasNone(t *testing.T) {
+	t.Parallel()
+
+	older := func() (string, int, bool) { return "incarnation-1", nodeapi.VersionRelayChannel - 1, true }
+
+	var b channelBook
+
+	c, _ := dialled(t, "incarnation-1")
+	if b.install(t.Context(), interactive, c, older) {
+		t.Error("a channel from a node below the channel's wire was taken")
+	}
+
+	if _, err := b.current(t.Context(), interactive, older); !errors.Is(err, ErrChannelTooOld) {
+		t.Errorf("an open on a node below the channel's wire answered %v, want ErrChannelTooOld", err)
+	}
+
+	p := aPlaneWithNode()
+
+	p.mu.Lock()
+	p.nodes["n1"].wireVersion = nodeapi.VersionRelayChannel - 1
+	p.mu.Unlock()
+
+	h := &handler{plane: p}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/nodes/n1/channels/interactive", nil)
+	req.SetPathValue("node", "n1")
+	req.SetPathValue("class", string(nodeapi.ChannelInteractive))
+	req.Header.Set("Upgrade", nodeapi.ChannelProtocol)
+	req.Header.Set(nodeapi.HeaderIncarnation, "incarnation-1")
+
+	h.channel(rec, req)
+
+	if rec.Code != http.StatusConflict {
+		t.Errorf("a dial from a node below the channel's wire answered %d, want %d", rec.Code, http.StatusConflict)
 	}
 }
 
@@ -402,7 +384,7 @@ func TestAnEndedChannelIsForgotten(t *testing.T) {
 	var b channelBook
 
 	c, n := dialled(t, "incarnation-1")
-	b.install(interactive, c, registeredOne)
+	b.install(t.Context(), interactive, c, registeredOne)
 
 	_ = n.session.Close()
 
@@ -483,7 +465,7 @@ func TestAChannelsCertificateIsAskedAboutAtEveryOpen(t *testing.T) {
 
 		return answer
 	}
-	p.channels.install(interactive, c, p.registrationOf("n1"))
+	p.channels.install(t.Context(), interactive, c, p.registrationOf("n1"))
 
 	open := nodeapi.StreamOpen{Kind: nodeapi.StreamJobTerminal, Lease: "lease-1"}
 
@@ -545,7 +527,7 @@ func TestAnAdmissionCrossingARegistrationChoosesAgain(t *testing.T) {
 				return answer
 			}
 
-			p.channels.install(interactive, old, p.registrationOf("n1"))
+			p.channels.install(t.Context(), interactive, old, p.registrationOf("n1"))
 
 			type result struct {
 				stream io.ReadWriteCloser
@@ -582,7 +564,7 @@ func TestAnAdmissionCrossingARegistrationChoosesAgain(t *testing.T) {
 			}
 
 			successor, successorNode := dialled(t, "incarnation-2")
-			if !p.channels.install(interactive, successor, p.registrationOf("n1")) {
+			if !p.channels.install(t.Context(), interactive, successor, p.registrationOf("n1")) {
 				t.Fatal("the successor's channel was not taken")
 			}
 
@@ -602,45 +584,6 @@ func TestAnAdmissionCrossingARegistrationChoosesAgain(t *testing.T) {
 			}
 		})
 	}
-}
-
-// A NODE DIALLING AGAIN AFTER ITS CURRENT CHANNEL DROPPED KEEPS THE ONE STILL DRAINING: there
-// is room for it, and a terminal on it must not be cut because the channel after it dropped.
-func TestARedialKeepsTheOnlyDrainingChannel(t *testing.T) {
-	t.Parallel()
-
-	var b channelBook
-
-	first, _ := dialled(t, "incarnation-1")
-	b.install(interactive, first, registeredOne)
-
-	held, err := first.session.Open(t.Context(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer held.Close()
-
-	second, secondNode := dialled(t, "incarnation-1")
-	b.install(interactive, second, registeredOne)
-
-	// THE CURRENT CHANNEL DROPS, and is forgotten.
-	_ = secondNode.session.Close()
-
-	waitUntil(t, func() bool {
-		b.mu.Lock()
-		defer b.mu.Unlock()
-
-		return b.channels[interactive] == nil
-	})
-
-	third, _ := dialled(t, "incarnation-1")
-	b.install(interactive, third, registeredOne)
-
-	if err := first.session.Err(); err != nil {
-		t.Fatalf("a redial after a dropped channel closed the one still draining: %v", err)
-	}
-
-	roundTrips(t, held, "the terminal on the draining channel still answers")
 }
 
 // recordedRevocations answers whether a certificate is revoked, and records what it was
@@ -722,5 +665,178 @@ func waitUntil(t *testing.T, cond func() bool) {
 		}
 
 		time.Sleep(time.Millisecond)
+	}
+}
+
+// A REVOCATION REACHES A CHANNEL NOBODY OPENS ON: its certificate is asked about every
+// readmitEvery, one proved revoked is closed with the terminal it carries, and one the
+// list could not answer for is kept, as it is at an open.
+func TestARevocationReachesAChannelNobodyOpensOn(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		var (
+			b       channelBook
+			mu      sync.Mutex
+			answer  error
+			askings int
+		)
+
+		c, _ := dialled(t, "incarnation-1")
+		c.admit = func(context.Context) error {
+			mu.Lock()
+			defer mu.Unlock()
+
+			askings++
+
+			return answer
+		}
+
+		b.install(t.Context(), interactive, c, registeredOne)
+
+		held, err := c.session.Open(t.Context(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// COULD-NOT-TELL, at the first asking: the channel and its terminal stay.
+		mu.Lock()
+		answer = errors.New("the ledger did not answer")
+		mu.Unlock()
+
+		time.Sleep(readmitEvery + time.Second)
+		synctest.Wait()
+
+		if err := c.session.Err(); err != nil {
+			t.Fatalf("a revocation list that could not answer closed the channel: %v", err)
+		}
+
+		mu.Lock()
+		answer = ErrChannelRevoked
+		mu.Unlock()
+
+		time.Sleep(readmitEvery)
+		synctest.Wait()
+
+		if err := c.session.Err(); !errors.Is(err, mux.ErrClosed) {
+			t.Fatalf("a channel whose certificate was revoked answers %v, want mux.ErrClosed", err)
+		}
+
+		if _, err := io.ReadAll(held); !errors.Is(err, mux.ErrClosed) {
+			t.Fatalf("the terminal on a revoked channel ended with %v, want mux.ErrClosed", err)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+
+		if askings != 2 {
+			t.Errorf("the certificate was asked about %d times in two periods, want 2", askings)
+		}
+	})
+}
+
+// A SUCCESSOR'S REGISTRATION CLOSES THE SUPERSEDED PROCESS'S CHANNEL, with the stream on it,
+// at once: nothing waits for an open to find it.
+func TestARegistrationClosesTheSupersededProcesssChannel(t *testing.T) {
+	t.Parallel()
+
+	var b channelBook
+
+	reg := &registeredAs{incarnation: "incarnation-1"}
+
+	old, _ := dialled(t, "incarnation-1")
+	b.install(t.Context(), interactive, old, reg.get)
+
+	held, err := old.session.Open(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	other, _ := dialled(t, "incarnation-1")
+	b.install(t.Context(), channelKey{node: "n2", class: nodeapi.ChannelInteractive}, other, registeredOne)
+
+	reg.set("incarnation-2")
+	b.dropSuperseded("n1", reg.get)
+
+	if err := old.session.Err(); !errors.Is(err, mux.ErrClosed) {
+		t.Fatalf("the superseded process's channel answers %v after its successor registered, want mux.ErrClosed", err)
+	}
+
+	if _, err := io.ReadAll(held); !errors.Is(err, mux.ErrClosed) {
+		t.Fatalf("the stream on the superseded channel ended with %v, want mux.ErrClosed", err)
+	}
+
+	if err := other.session.Err(); err != nil {
+		t.Fatalf("another node's channel was closed by n1's registration: %v", err)
+	}
+}
+
+// REGISTERING AGAIN IS WHAT CLOSES IT: the plane's own registration drops the superseded
+// process's channel, so the rule holds for the path every node takes.
+func TestASuccessorsRegistrationIsWhatClosesTheOldChannel(t *testing.T) {
+	t.Parallel()
+
+	p := archPlane(t, archNode("incarnation-1", config.ArchX64))
+
+	old, _ := dialled(t, "incarnation-1")
+	if !p.channels.install(t.Context(), interactive, old, p.registrationOf("n1")) {
+		t.Fatal("the registered process's channel was not taken")
+	}
+
+	if _, err := p.Register(t.Context(), archNode("incarnation-2", config.ArchX64)); err != nil {
+		t.Fatalf("register the successor: %v", err)
+	}
+
+	if err := old.session.Err(); !errors.Is(err, mux.ErrClosed) {
+		t.Fatalf("the superseded process's channel answers %v once its successor registered, want mux.ErrClosed", err)
+	}
+}
+
+// A NODE THAT ENDS A STREAM BEFORE ANSWERING IT IS COULD-NOT-TELL: neither a refusal nor a
+// lost channel, so the open answers ErrStreamUnavailable and the channel stays.
+func TestAStreamTheNodeResetBeforeAnsweringIsUnavailable(t *testing.T) {
+	t.Parallel()
+
+	p := aPlaneWithNode()
+
+	planeEnd, nodeEnd := net.Pipe()
+	session := mux.Open(t.Context(), planeEnd, mux.Options{})
+
+	t.Cleanup(func() {
+		_ = session.Close()
+		_ = nodeEnd.Close()
+	})
+
+	// THE NODE, BY HAND: it reads the open's header and payload and resets the stream.
+	go func() {
+		head := make([]byte, 9)
+		if _, err := io.ReadFull(nodeEnd, head); err != nil {
+			return
+		}
+
+		if _, err := io.CopyN(io.Discard, nodeEnd, int64(binary.BigEndian.Uint32(head[5:]))); err != nil {
+			return
+		}
+
+		reset := []byte{7, head[1], head[2], head[3], head[4], 0, 0, 0, 1, mux.ResetLost}
+		if _, err := nodeEnd.Write(reset); err != nil {
+			return
+		}
+
+		_, _ = io.Copy(io.Discard, nodeEnd) //nolint:errcheck // the node reads on so the plane's writes never block
+	}()
+
+	c := &channel{incarnation: "incarnation-1", session: session, admit: func(context.Context) error { return nil }}
+	if !p.channels.install(t.Context(), interactive, c, p.registrationOf("n1")) {
+		t.Fatal("the channel was not taken")
+	}
+
+	_, err := p.OpenNodeStream(t.Context(), "n1", nodeapi.StreamOpen{Kind: nodeapi.StreamJobTerminal, Lease: "lease-1"})
+	if !errors.Is(err, ErrStreamUnavailable) || errors.Is(err, ErrNoChannel) {
+		t.Fatalf("a stream the node reset before answering answered %v, want ErrStreamUnavailable alone", err)
+	}
+
+	if err := session.Err(); err != nil {
+		t.Fatalf("a stream's reset ended its channel: %v", err)
 	}
 }

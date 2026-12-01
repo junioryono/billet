@@ -29,7 +29,6 @@ func seedFrames() [][]byte {
 		frameOf(typeClose, 1, nil),
 		frameOf(typeReset, 1, []byte{ResetLost}),
 		frameOf(typePing, 0, []byte{0, 0, 0, 0, 0, 0, 0, 1}),
-		frameOf(typeGoAway, 0, nil),
 		frameOf(typeRefuse, 2, refusalPayload(&Refusal{Code: "not_permitted", Reason: "no"})),
 	}
 }
@@ -47,7 +46,7 @@ func FuzzReadFrame(f *testing.F) {
 			return
 		}
 
-		if fr.kind < typeOpen || fr.kind > typeGoAway {
+		if fr.kind < typeOpen || fr.kind > typePong {
 			t.Fatalf("a frame of type %d was read", fr.kind)
 		}
 

@@ -46,7 +46,8 @@ const (
 	typeReset  byte = 7
 	typePing   byte = 8
 	typePong   byte = 9
-	typeGoAway byte = 10
+	// 10 is reserved: a GOAWAY, which nothing sends, since a node never holds two
+	// channels and the plane closes the one a node replaced.
 )
 
 const headerSize = 9
@@ -112,8 +113,6 @@ var (
 	ErrClosed = errors.New("mux: the relay channel has closed")
 	// ErrDead is a session whose peer stopped answering, or stopped reading.
 	ErrDead = errors.New("mux: the relay channel's peer stopped answering")
-	// ErrGoingAway is a session that opens nothing more.
-	ErrGoingAway = errors.New("mux: the relay channel is going away")
 	// ErrTooManyStreams is a session holding as many streams as it may.
 	ErrTooManyStreams = errors.New("mux: the relay channel holds as many streams as it may")
 	// ErrNotOpener is an open asked of the accepting side.
@@ -208,8 +207,6 @@ type outFrame struct {
 	id      uint32
 	payload []byte
 	grant   *Stream
-	// closeAfter ends the session once everything queued before it has been written.
-	closeAfter bool
 }
 
 // Session is one connection carrying streams.
@@ -231,20 +228,26 @@ type Session struct {
 	// the session's own frames.
 	control chan outFrame
 
-	mu       sync.Mutex
-	streams  map[uint32]*Stream
-	nextID   uint32 // the opener's next id
-	lastID   uint32 // the highest id the acceptor has seen
-	opening  int
-	goingOut bool // this side opens, and admits, nothing more
-	goingIn  bool // the peer said it opens nothing more
-	err      error
-	heard    time.Time
+	mu      sync.Mutex
+	streams map[uint32]*Stream
+	nextID  uint32 // the opener's next id
+	lastID  uint32 // the highest id the acceptor has seen
+	opening int
+	// pingQueued and pongQueued are a ping and a pong not yet written, the pong carrying
+	// pongPayload, the latest ping's: a session holds at most one of each.
+	pingQueued  bool
+	pongQueued  bool
+	pongPayload []byte
+	err         error
+	heard       time.Time
 	// writing is when the write in progress began, zero for none.
 	writing time.Time
 
 	handlers sync.WaitGroup
-	done     chan struct{}
+	// openWritten is told each open that was written, before its answer is waited for. Set
+	// only by this package's tests, to put a session's end and an answer before the wait.
+	openWritten func()
+	done        chan struct{}
 }
 
 // Open runs the opening side of a session over conn until it, or ctx, ends.
@@ -308,27 +311,6 @@ func (s *Session) Close() error {
 func (s *Session) Wait() {
 	<-s.done
 	s.handlers.Wait()
-}
-
-// GoAway tells the peer to open nothing more, and refuses every open on this side;
-// what is open goes on.
-func (s *Session) GoAway() {
-	s.mu.Lock()
-	already := s.goingOut
-	s.goingOut = true
-	s.mu.Unlock()
-
-	if !already {
-		s.sendControl(typeGoAway, 0, nil)
-	}
-}
-
-// Draining says the peer, or this side, asked that nothing more be opened.
-func (s *Session) Draining() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	return s.goingIn || s.goingOut
 }
 
 // fail ends the session for err, once: the connection closes, which ends the reader,
@@ -399,15 +381,13 @@ func (s *Session) Open(ctx context.Context, open []byte) (*Stream, error) {
 		return nil, err
 	}
 
+	if s.openWritten != nil {
+		s.openWritten()
+	}
+
 	select {
 	case answer := <-st.answer:
-		if answer != nil {
-			s.forget(st.id)
-
-			return nil, answer
-		}
-
-		return st, nil
+		return s.answered(st, answer)
 	case <-ctx.Done():
 		// RESET, NOT FORGET ALONE: the accepting side may already have reached the far
 		// end, and it closes it only when it hears the stream went.
@@ -415,8 +395,26 @@ func (s *Session) Open(ctx context.Context, open []byte) (*Stream, error) {
 
 		return nil, ctx.Err()
 	case <-s.done:
-		return nil, s.Err()
+		// AN ANSWER ALREADY READ IS THE ANSWER, whichever the select chose: a refusal the
+		// accepting side sent just before it closed is a refusal, not a closed channel.
+		select {
+		case answer := <-st.answer:
+			return s.answered(st, answer)
+		default:
+			return nil, s.Err()
+		}
 	}
+}
+
+// answered is an open's answer: the stream, or why not.
+func (s *Session) answered(st *Stream, answer error) (*Stream, error) {
+	if answer != nil {
+		s.forget(st.id)
+
+		return nil, answer
+	}
+
+	return st, nil
 }
 
 // reserve takes the next id for an open, judged again now the open's turn has come:
@@ -428,17 +426,14 @@ func (s *Session) reserve() (*Stream, error) {
 	switch {
 	case s.err != nil:
 		return nil, s.err
-	case s.goingIn || s.goingOut:
-		return nil, ErrGoingAway
 	case len(s.streams) >= s.opts.MaxStreams:
 		return nil, ErrTooManyStreams
 	case s.nextID == ^uint32(0):
-		// THE IDS ARE SPENT: the session opens nothing more and ends, and its peer dials
-		// another, rather than reusing an id the accepting side would refuse.
-		s.goingOut = true
+		// THE IDS ARE SPENT: the session ends, and its peer dials another, rather than
+		// reusing an id the accepting side would refuse.
 		go s.Close()
 
-		return nil, ErrGoingAway
+		return nil, ErrClosed
 	}
 
 	id := s.nextID
@@ -458,18 +453,11 @@ func (s *Session) madeOpen(id uint32) bool {
 	return s.opener && id != 0 && id < s.nextID
 }
 
-// forget drops a stream from the session's table. AN ACCEPTING SIDE TOLD TO OPEN NOTHING
-// MORE CLOSES ITSELF WITH ITS LAST STREAM, since the opener has another channel and
-// counts on this one ending once what it carries has been delivered.
+// forget drops a stream from the session's table.
 func (s *Session) forget(id uint32) {
 	s.mu.Lock()
 	delete(s.streams, id)
-	done := !s.opener && s.goingIn && len(s.streams) == 0
 	s.mu.Unlock()
-
-	if done {
-		s.queue(outFrame{closeAfter: true})
-	}
 }
 
 func (s *Session) stream(id uint32) *Stream {
@@ -487,7 +475,10 @@ func (s *Session) writeFrame(stop <-chan struct{}, kind byte, id uint32, payload
 
 // writeFrameThen is writeFrame running before, if any, once the connection is this frame's
 // and before its first byte goes: the last moment nothing of it can have reached the peer.
-func (s *Session) writeFrameThen(stop <-chan struct{}, kind byte, id uint32, payload []byte, before func()) error {
+// An error from before leaves the frame unsent and is answered.
+func (s *Session) writeFrameThen(stop <-chan struct{}, kind byte, id uint32, payload []byte,
+	before func() error,
+) error {
 	buf := make([]byte, headerSize+len(payload))
 	buf[0] = kind
 	binary.BigEndian.PutUint32(buf[1:], id)
@@ -514,7 +505,9 @@ func (s *Session) writeFrameThen(stop <-chan struct{}, kind byte, id uint32, pay
 	s.mu.Unlock()
 
 	if before != nil {
-		before()
+		if err := before(); err != nil {
+			return err
+		}
 	}
 
 	// PIECE BY PIECE, each marking progress: the watchdog asks whether writes move, not
@@ -565,20 +558,44 @@ func (s *Session) writeControl() {
 	for {
 		select {
 		case f := <-s.control:
-			if f.closeAfter {
-				s.fail(ErrClosed)
-
-				return
-			}
-
 			// A GRANT'S ALLOWANCE GROWS AS ITS FRAME GOES, never while it only waits: the
 			// peer may send against it only once it has read it, and not a byte before.
-			var before func()
+			var before func() error
 
 			if f.grant != nil {
 				f.payload = f.grant.takeGrant()
 				grant, n := f.grant, binary.BigEndian.Uint32(f.payload)
-				before = func() { grant.allow(n) }
+				before = func() error {
+					grant.allow(n)
+
+					return nil
+				}
+			}
+
+			// A PING OR A PONG ON ITS WAY IS ONE until it is written: one held here for the
+			// connection still counts, so a writer kept waiting gathers no more of either.
+			// A pong answers the latest ping read by the time it is taken; which ping a pong
+			// answers decides nothing, since any frame heard keeps a session alive.
+			if f.kind == typePing || f.kind == typePong {
+				s.mu.Lock()
+				if f.kind == typePong {
+					f.payload = s.pongPayload
+				}
+				s.mu.Unlock()
+
+				kind := f.kind
+				before = func() error {
+					s.mu.Lock()
+					defer s.mu.Unlock()
+
+					if kind == typePing {
+						s.pingQueued = false
+					} else {
+						s.pongQueued = false
+					}
+
+					return nil
+				}
 			}
 
 			if err := s.writeFrameThen(nil, f.kind, f.id, f.payload, before); err != nil {
@@ -631,7 +648,6 @@ var frameBounds = map[byte]bound{
 	typeClose:  {exact: true, onStream: true},
 	typePing:   {most: 8, exact: true},
 	typePong:   {most: 8, exact: true},
-	typeGoAway: {exact: true},
 }
 
 // readFrame reads one frame, refusing from its header alone a type nobody writes, a
@@ -693,23 +709,18 @@ func (s *Session) read(ctx context.Context) {
 func (s *Session) dispatch(ctx context.Context, f frame) error {
 	switch f.kind {
 	case typePing:
-		s.sendControl(typePong, 0, f.payload)
+		s.mu.Lock()
+		s.pongPayload = f.payload
+		queue := !s.pongQueued
+		s.pongQueued = true
+		s.mu.Unlock()
+
+		if queue {
+			s.sendControl(typePong, 0, nil)
+		}
 
 		return nil
 	case typePong:
-		return nil
-	case typeGoAway:
-		s.mu.Lock()
-		s.goingIn = true
-		idle := !s.opener && len(s.streams) == 0
-		s.mu.Unlock()
-
-		// AN ACCEPTING SIDE CARRYING NOTHING ends, behind what it has queued: its opener has
-		// another channel.
-		if idle {
-			s.queue(outFrame{closeAfter: true})
-		}
-
 		return nil
 	case typeOpen:
 		return s.opened(ctx, f)
@@ -794,7 +805,7 @@ func (s *Session) opened(ctx context.Context, f frame) error {
 
 	s.lastID = f.id
 
-	if s.goingOut || s.goingIn || len(s.streams) >= s.opts.MaxStreams || s.opening >= s.opts.MaxOpening {
+	if len(s.streams) >= s.opts.MaxStreams || s.opening >= s.opts.MaxOpening {
 		s.mu.Unlock()
 
 		s.sendControl(typeRefuse, f.id, refusalPayload(&Refusal{Code: RefuseBusy,
@@ -865,13 +876,21 @@ func (s *Session) answer(ctx context.Context, st *Stream, open []byte) {
 		return
 	}
 
-	// ESTABLISHED BEFORE THE ACCEPT IS WRITTEN: an opener that writes and closes the moment
-	// it hears the accept must find a stream whose last bytes are delivered.
-	st.mu.Lock()
-	st.established = true
-	st.mu.Unlock()
+	// ESTABLISHED AS THE ACCEPT TAKES THE CONNECTION, and only if no reset came first: an
+	// opener that writes and closes the moment it hears the accept finds a stream whose
+	// last bytes are delivered, and one that reset it before then stops the reach.
+	if err := s.writeFrameThen(ctx.Done(), typeAccept, st.id, nil, func() error {
+		st.mu.Lock()
+		defer st.mu.Unlock()
 
-	if err := s.writeFrame(ctx.Done(), typeAccept, st.id, nil); err != nil {
+		if st.err != nil {
+			return st.err
+		}
+
+		st.established = true
+
+		return nil
+	}); err != nil {
 		_ = far.Close()
 
 		return
@@ -1076,7 +1095,14 @@ func (s *Session) keepAlive() {
 
 		p := make([]byte, 8)
 		binary.BigEndian.PutUint64(p, nonce)
-		s.sendControl(typePing, 0, p)
+		s.mu.Lock()
+		queue := !s.pingQueued
+		s.pingQueued = true
+		s.mu.Unlock()
+
+		if queue {
+			s.sendControl(typePing, 0, p)
+		}
 	}
 }
 

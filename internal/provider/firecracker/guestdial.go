@@ -55,7 +55,7 @@ func (p *Provider) DialGuest(ctx context.Context, instance string, port int) (io
 		return nil, fmt.Errorf("firecracker: reach %s's vsock: %w", instance, err)
 	}
 
-	stream, err := handshakeVsock(conn, res.UID, port)
+	stream, err := handshakeVsock(ctx, conn, res.UID, port)
 	if err != nil {
 		_ = conn.Close()
 
@@ -92,10 +92,12 @@ func (s *vsockStream) CloseWrite() error {
 }
 
 // handshakeVsock asks the VMM on conn, which must be running as uid, for a port of its guest.
+// ctx ending stops the asking at once, and the connection is then unusable; a stream it
+// answers is ctx's no longer.
 // Firecracker answers `OK <host port>` and otherwise closes, which is what a guest with nothing
 // listening gets (documentation; no probe here reached that case, and either way it is not
 // a stream).
-func handshakeVsock(conn net.Conn, uid, port int) (io.ReadWriteCloser, error) {
+func handshakeVsock(ctx context.Context, conn net.Conn, uid, port int) (io.ReadWriteCloser, error) {
 	peer, err := peerUID(conn)
 	if err != nil {
 		return nil, fmt.Errorf("%w: tell whose VMM answers: %w", errVMMPeer, err)
@@ -109,19 +111,44 @@ func handshakeVsock(conn net.Conn, uid, port int) (io.ReadWriteCloser, error) {
 		return nil, err
 	}
 
-	if _, err := io.WriteString(conn, "CONNECT "+strconv.Itoa(port)+"\n"); err != nil {
+	// A RESET OF THE STREAM WAITING FOR THIS ENDS THE WAIT, rather than leaving the socket
+	// and the open's place held until the VMM answers: a deadline already past wakes the
+	// read or the write in progress.
+	stop := context.AfterFunc(ctx, func() {
+		// A CONNECTION THAT CANNOT TAKE THE DEADLINE IS CLOSED, which ends the wait too.
+		if err := conn.SetDeadline(time.Unix(1, 0)); err != nil {
+			_ = conn.Close()
+		}
+	})
+
+	// A WAIT ctx ENDED IS ctx's ANSWER, not the deadline's, and says nothing of the guest.
+	failed := func(err error) (io.ReadWriteCloser, error) {
+		if !stop() && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+
 		return nil, err
+	}
+
+	if _, err := io.WriteString(conn, "CONNECT "+strconv.Itoa(port)+"\n"); err != nil {
+		return failed(err)
 	}
 
 	reader := bufio.NewReaderSize(conn, 4096)
 
 	line, err := readVsockAnswer(reader)
 	if err != nil {
-		return nil, err
+		return failed(err)
 	}
 
 	if !strings.HasPrefix(line, "OK ") {
-		return nil, provider.ErrNoGuestListener
+		return failed(provider.ErrNoGuestListener)
+	}
+
+	// HANDED OVER ONLY IF ctx DID NOT END: once stop answers false the deadline was, or is
+	// being, set past, and the connection is not one to hand anyone.
+	if !stop() {
+		return nil, ctx.Err()
 	}
 
 	if err := conn.SetDeadline(time.Time{}); err != nil {

@@ -13,7 +13,7 @@ That shape does not carry a preview. A page is dozens of requests, each a connec
 ### The relay channel (built)
 
 **The node dials one channel, and the plane opens streams on it.**
-- After each accepted registration at wire 55 or later, a node dials `POST /v1/nodes/{node}/channels/interactive` on its own identity, with `Upgrade: billet-channel`, and keeps it for as long as that registration stands. When the channel drops, the node dials again: at once, then with backoff to 30 s while dials fail.
+- After each accepted registration at wire 55 or later, a node dials `POST /v1/nodes/{node}/channels/interactive` on its own identity, with `Upgrade: billet-channel`, and keeps it for as long as that registration stands. A node process holds one channel at a time: when it drops, every stream on it ends, and the node dials again after 1 s, backing off to 30 s while dials fail.
 - The plane takes the connection and opens streams on it. No command is sent through the long-poll for any of them, and no connection is made per stream.
 - The node never opens a stream. A registration proves who a node is, and only what the plane asks proves what the node may do; an open is that asking.
 
@@ -31,16 +31,17 @@ The vocabulary is closed. A kind the node does not know is refused by its own co
 - A terminal's frames are still ADR-032's, spoken only by the two ends.
 - Each stream has a credit window in each direction, a wire constant: a side sends no more than its peer granted, and a grant allows the peer nothing until it is written. The channel's one reader never writes; what it answers goes through a bounded queue, and a full queue ends the channel. So one person's stalled preview never stops the channel's reader or anyone else's terminal.
 - A half-close reaches the far end as one, a Firecracker guest's terminal included, and a normal close still delivers what was written before it, within 30 s, and then lets the far end go. A failure resets the stream as lost, so a truncated answer never reads as a whole one. The node keeps a stream counted until its far end is let go. A normal close of a stream not yet established stops reaching its guest at once.
-- Bounds: a channel carries at most 128 streams and answers at most 16 opens at once.
+- Bounds: a channel carries at most 128 streams and answers at most 16 opens at once. A session holds at most one ping and one pong not yet written, and a stream at most one grant.
+- The mux has no GOAWAY: nothing would send one, since a channel is replaced only once its node has let it go. Its frame type is reserved and refused.
 - A channel that has been silent for 45 s, or whose writes have made no progress for that long, is ended, and the node dials again. Progress is counted a 4 KiB piece at a time, so a slow link that moves is never taken for one that stopped.
 
 **One channel per process, fenced like new work.**
 - The route is behind the wire's fence for new work, and the plane takes a channel only from the process registered now, at a wire with one, so a superseded process cannot dial one.
 - The plane opens a stream only on the channel the node's registered process dialled, read under the book's lock on every pass of an open's wait and again after the certificate is asked about, and closes another process's channel when it finds it. A dial that passed the fence before a successor registered never displaces the successor's channel.
-- The channel's certificate is asked about at every open, as the wire asks at every request: one revoked since the channel was dialled closes it, and a revocation list that cannot be read opens nothing.
+- The channel's certificate is asked about at every open, as the wire asks at every request, and every 30 s while nothing is opened: one revoked since the channel was dialled is closed with every stream on it. A revocation list that cannot be read opens nothing and closes nothing.
 - A job's terminal is reached only for an id shaped as a lease's that the ledger does not charge as a workspace's or a golden build's compute.
-- A channel dialled again takes the new opens, and the one it replaced is told to open nothing more. The node ends it once every stream on it has delivered its last bytes, behind the last frame it owes, and the plane cuts it 30 s after that if the node does not. At most one drains per node, and a node whose current channel dropped keeps the one still draining when it dials again. A person's terminal is not cut because the node dialled again.
-- A stopping control plane closes every channel, the draining ones too, takes none after, and wakes every open waiting for one. A hijacked connection outlives the server's shutdown, and the nodes dial whichever controller serves next.
+- A channel dialled again replaces the old one, which the plane closes with every stream on it. A node dials again only once its channel has ended, so the one replaced is either a connection cut on the way that the plane has not yet heard end, or a superseded process's, and no stream may go on through either. A successor's registration closes the superseded process's channel at once. A person whose terminal was on a dropped channel reconnects.
+- A stopping control plane closes every channel, waits for those being closed, takes none after, and wakes every open waiting for one. A hijacked connection outlives the server's shutdown, and the nodes dial whichever controller serves next.
 
 **Classes are connections of their own.** The `interactive` class carries terminals and previews. A `bulk` class is reserved for streams of megabits each (#1010's screens), so that they never sit in front of a person's keystrokes or share a connection with commands.
 
@@ -116,6 +117,6 @@ Three of ADR-017's five public endpoints are described here: the preview edge, a
 
 ## Consequences
 
-- A node holds one more connection to its controller, two while a replaced channel drains. A channel keeps its permit on the wire's operational connection budget for its whole life, so the budget is 1024 rather than 512, which holds ADR-023's 256 hosts with room.
+- A node holds one more connection to its controller. A channel keeps its permit on the wire's operational connection budget for its whole life, so the budget is 1024 rather than 512, which holds ADR-023's 256 hosts with room.
 - A controller restart ends every terminal and preview stream, and the nodes dial the next controller within seconds. A person reconnects; nothing the workspace runs is touched.
 - Previews and workspace attach work only where a backend runs workspaces. Until #976 lands, that is billet's simulated backend, on which the whole chain is proved end to end; Firecracker's half (the namespace dial, #510) is measured on its own.
