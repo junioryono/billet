@@ -93,7 +93,7 @@ is_replay_input() {
 	scripts/build-guest-image.sh) return 0 ;;
 	internal/agentauth/* | internal/alerts/* | internal/alloc/* | internal/api/* | internal/app/* | internal/awscreds/* | internal/awsjson/* | \
 		internal/cloudenergy/* | internal/edge/* | internal/humanize/* | internal/jobrecord/* | internal/oidc/* | \
-		internal/webauth/* | internal/mcp/* | \
+		internal/webauth/* | internal/websocket/* | internal/mcp/* | \
 		internal/awsquota/* | internal/awss3/* | internal/awssig/* | internal/awsssm/* | internal/awssts/* | internal/config/* | \
 		internal/deploymentid/* | internal/dispatch/* | internal/durablefile/* | \
 		internal/endpoint/* | internal/fakeactions/* | internal/flightrecorder/* | internal/github/* | internal/guestassets/* | \
