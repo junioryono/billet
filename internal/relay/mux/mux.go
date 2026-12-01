@@ -848,8 +848,8 @@ func (s *Session) answer(ctx context.Context, st *Stream, open []byte) {
 	defer s.handlers.Done()
 
 	// THE STREAM KEEPS ITS PLACE UNTIL ITS ANSWER IS DONE: a refusal queued, or the join
-	// ended and the far end let go. Given up last, after what it queued, so a channel told
-	// to open nothing more ends only behind the stream's last frame.
+	// ended and the far end let go, so the session's count of streams includes every far
+	// end it still holds.
 	defer s.forget(st.id)
 
 	ctx, cancel := context.WithCancel(ctx)

@@ -359,11 +359,18 @@ func TestAnOpenReadDuringTeardownStartsNothing(t *testing.T) {
 
 	synctest.Test(t, func(t *testing.T) {
 		a, b := net.Pipe()
-		release := make(chan struct{})
+		gate := make(chan struct{})
+
+		var once sync.Once
+
+		release := func() { once.Do(func() { close(gate) }) }
+
+		// RELEASED HOWEVER THE TEST ENDS, so a failed assertion never strands the teardown.
+		t.Cleanup(release)
 
 		var called atomic.Bool
 
-		acceptor := Accept(t.Context(), closeThenWait{Conn: b, release: release}, Options{},
+		acceptor := Accept(t.Context(), closeThenWait{Conn: b, release: gate}, Options{},
 			func(context.Context, []byte) (io.ReadWriteCloser, error) {
 				called.Store(true)
 
@@ -384,7 +391,7 @@ func TestAnOpenReadDuringTeardownStartsNothing(t *testing.T) {
 			t.Fatalf("an open read during teardown answered %v, want the teardown's ErrClosed", err)
 		}
 
-		close(release)
+		release()
 		acceptor.Wait()
 		_ = a.Close()
 

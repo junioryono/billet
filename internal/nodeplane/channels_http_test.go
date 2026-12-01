@@ -131,7 +131,7 @@ type bufferedConn struct {
 func (c *bufferedConn) Read(p []byte) (int, error) { return c.r.Read(p) }
 
 // echoNode answers every stream on conn with an echo, as a node process would.
-func echoNode(t *testing.T, conn net.Conn) *mux.Session {
+func echoNode(t *testing.T, conn net.Conn) {
 	t.Helper()
 
 	node := mux.Accept(t.Context(), conn, mux.Options{}, func(context.Context, []byte) (io.ReadWriteCloser, error) {
@@ -146,14 +146,13 @@ func echoNode(t *testing.T, conn net.Conn) *mux.Session {
 		return near, nil
 	})
 	t.Cleanup(func() { _ = node.Close() })
-
-	return node
 }
 
 // THE NODE'S OWN NUMBER DECIDES WHICH DIAL STANDS, through the route every node takes: dial
 // 2 carries a terminal, and dial 1 arriving late, a duplicate of 2, and dial 1 again after
-// the same process registered again are each upgraded and dropped, with the terminal still
-// answering. The number is the header's, not one the plane gives as each arrives.
+// the same process registered again are each upgraded and closed at once, carrying nothing,
+// with the terminal still answering. Dial 3 then takes the channel and carries a terminal of
+// its own. The number is the header's, not one the plane gives as each arrives.
 func TestTheNodesNumberDecidesWhichDialStandsOverTheWire(t *testing.T) {
 	t.Parallel()
 
@@ -167,14 +166,21 @@ func TestTheNodesNumberDecidesWhichDialStandsOverTheWire(t *testing.T) {
 
 	echoNode(t, second)
 
-	stream, err := p.OpenNodeStream(t.Context(), "n1", nodeapi.StreamOpen{Kind: nodeapi.StreamJobTerminal,
-		Lease: "lease-1"})
-	if err != nil {
-		t.Fatalf("open a terminal on dial 2: %v", err)
-	}
-	defer stream.Close()
+	terminal := func() io.ReadWriteCloser {
+		t.Helper()
 
-	answers := func(why string) {
+		stream, err := p.OpenNodeStream(t.Context(), "n1", nodeapi.StreamOpen{Kind: nodeapi.StreamJobTerminal,
+			Lease: "lease-1"})
+		if err != nil {
+			t.Fatalf("open a terminal: %v", err)
+		}
+
+		t.Cleanup(func() { _ = stream.Close() })
+
+		return stream
+	}
+
+	answers := func(stream io.ReadWriter, why string) {
 		t.Helper()
 
 		if _, err := stream.Write([]byte("hi")); err != nil {
@@ -187,17 +193,32 @@ func TestTheNodesNumberDecidesWhichDialStandsOverTheWire(t *testing.T) {
 		}
 	}
 
-	answers("dial 2's terminal")
+	// dropped says a stale dial, upgraded, was closed at once and carried nothing.
+	dropped := func(number string) {
+		t.Helper()
 
-	for _, late := range []string{"1", "2"} {
-		if conn := rawDial(t, base, c.Incarnation(), late); conn != nil {
-			// UPGRADED, then dropped: the plane hears the number only after the upgrade.
-			if _, err := io.ReadAll(conn); err != nil && !errors.Is(err, net.ErrClosed) {
-				t.Logf("dial %s ended with %v", late, err)
-			}
+		conn := rawDial(t, base, c.Incarnation(), number)
+		if conn == nil {
+			return
 		}
 
-		answers("after dial " + late + " arrived")
+		if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+
+		got, err := io.ReadAll(conn)
+		if err != nil || len(got) != 0 {
+			t.Fatalf("dial %s, older than the one taken, read %d bytes and %v; want it closed at once, empty",
+				number, len(got), err)
+		}
+	}
+
+	first := terminal()
+	answers(first, "dial 2's terminal")
+
+	for _, late := range []string{"1", "2"} {
+		dropped(late)
+		answers(first, "dial 2's terminal after dial "+late+" arrived")
 	}
 
 	// THE SAME PROCESS REGISTERS AGAIN, and its numbering goes on: dial 1 is still old.
@@ -207,9 +228,21 @@ func TestTheNodesNumberDecidesWhichDialStandsOverTheWire(t *testing.T) {
 		t.Fatalf("register again: %v", err)
 	}
 
-	if conn := rawDial(t, base, c.Incarnation(), "1"); conn != nil {
-		_, _ = io.ReadAll(conn) //nolint:errcheck // dropped; the terminal's answer is what is checked
+	dropped("1")
+	answers(first, "dial 2's terminal after dial 1 arrived once the same process registered again")
+
+	// DIAL 3 IS NEWER, and takes the channel.
+	third := rawDial(t, base, c.Incarnation(), "3")
+	if third == nil {
+		t.Fatal("dial 3 was not upgraded")
 	}
 
-	answers("after dial 1 arrived once the same process registered again")
+	echoNode(t, third)
+
+	// DIAL 2'S CHANNEL WAS REPLACED, and its terminal ended with it.
+	if _, err := io.ReadAll(first); !errors.Is(err, mux.ErrClosed) {
+		t.Fatalf("dial 2's terminal ended with %v once dial 3 was taken, want mux.ErrClosed", err)
+	}
+
+	answers(terminal(), "dial 3's terminal")
 }

@@ -1,6 +1,7 @@
 package nodeplane
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -1287,8 +1288,16 @@ func TestARegistrationWaitsForAPredecessorsCloseAlreadyBegun(t *testing.T) {
 		reg := &registeredAs{incarnation: "incarnation-1"}
 
 		a, n := net.Pipe()
-		release := make(chan struct{})
-		session := mux.Open(t.Context(), slowClose{Conn: a, release: release}, mux.Options{})
+		gate := make(chan struct{})
+
+		var once sync.Once
+
+		release := func() { once.Do(func() { close(gate) }) }
+
+		// RELEASED HOWEVER THE TEST ENDS, so a failed assertion never strands the closer.
+		t.Cleanup(release)
+
+		session := mux.Open(t.Context(), slowClose{Conn: a, release: gate}, mux.Options{})
 		node := mux.Accept(t.Context(), n, mux.Options{}, func(context.Context, []byte) (io.ReadWriteCloser, error) {
 			return nil, &mux.Refusal{Code: nodeapi.StreamNotFound}
 		})
@@ -1310,6 +1319,17 @@ func TestARegistrationWaitsForAPredecessorsCloseAlreadyBegun(t *testing.T) {
 
 		synctest.Wait()
 
+		// THE OPEN BEGAN THE CLOSE, and the book says so: the slot is empty, and the old
+		// channel is leaving under its key.
+		b.mu.Lock()
+		inSlot, leavingAs, leaving := b.channels[interactive], b.leaving[old], b.leaving[old] == interactive
+		b.mu.Unlock()
+
+		if inSlot != nil || !leaving {
+			t.Fatalf("after the open found the stale channel the slot holds %v and it leaves as %v; want an "+
+				"empty slot and it leaving as %v", inSlot, leavingAs, interactive)
+		}
+
 		registered := make(chan struct{})
 
 		go func() {
@@ -1325,13 +1345,21 @@ func TestARegistrationWaitsForAPredecessorsCloseAlreadyBegun(t *testing.T) {
 		default:
 		}
 
-		close(release)
+		release()
 		synctest.Wait()
 
 		select {
 		case <-registered:
 		default:
 			t.Fatal("the registration never returned once its predecessor's channel closed")
+		}
+
+		b.mu.Lock()
+		_, still := b.leaving[old]
+		b.mu.Unlock()
+
+		if still {
+			t.Error("a channel whose close returned is still counted leaving")
 		}
 
 		_ = node.Close()
@@ -1382,57 +1410,151 @@ func TestADropBelowTheChannelsWireEndsTheChannel(t *testing.T) {
 	}
 }
 
-// A STOP CUTS A CONNECTION BETWEEN ITS HIJACK AND ITS INSTALL, and waits for its handler: at
-// that point nothing else owns it, and a stop that returned would leave the socket and its
-// permit held.
+// hijackWriter is a response writer whose connection is hijacked onto conn, as the server's
+// is, so the channel handler runs against its real owner.
+type hijackWriter struct {
+	header http.Header
+	conn   net.Conn
+	code   int
+}
+
+func (w *hijackWriter) Header() http.Header         { return w.header }
+func (w *hijackWriter) Write(p []byte) (int, error) { return len(p), nil }
+func (w *hijackWriter) WriteHeader(code int)        { w.code = code }
+
+func (w *hijackWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return w.conn, bufio.NewReadWriter(bufio.NewReader(w.conn), bufio.NewWriter(w.conn)), nil
+}
+
+// secondCloseWaits is a connection whose first Close closes it at once and whose later
+// ones wait for release: the stop's cut goes through, and the handler's own close after it
+// is held, so the handler's return can be watched for.
+type secondCloseWaits struct {
+	net.Conn
+
+	closes  atomic.Int32
+	release chan struct{}
+}
+
+func (c *secondCloseWaits) Close() error {
+	err := c.Conn.Close()
+
+	if c.closes.Add(1) > 1 {
+		<-c.release
+	}
+
+	return err
+}
+
+// A STOP CUTS A CONNECTION THE HANDLER HAS HIJACKED AND NOT YET INSTALLED, and waits for the
+// handler: its 101 is stuck on a peer that reads nothing, nothing else owns the connection,
+// and a stop that returned would leave the socket and its permit held. Driven through the
+// handler itself.
 func TestAStopCutsAConnectionStillBeingUpgraded(t *testing.T) {
 	t.Parallel()
 
 	synctest.Test(t, func(t *testing.T) {
-		var b channelBook
-
-		if !b.beginUpgrade() {
-			t.Fatal("an upgrade was refused before the plane stopped")
-		}
+		p := aPlaneWithNode()
+		h := &handler{plane: p}
 
 		near, far := net.Pipe()
-		if !b.holdUpgrading(near) {
-			t.Fatal("a hijacked connection was refused before the plane stopped")
-		}
+		conn := &secondCloseWaits{Conn: near, release: make(chan struct{})}
+
+		var once sync.Once
+
+		release := func() { once.Do(func() { close(conn.release) }) }
+		t.Cleanup(release)
+
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/nodes/n1/channels/interactive", nil)
+		req.SetPathValue("node", "n1")
+		req.SetPathValue("class", string(nodeapi.ChannelInteractive))
+		req.Header.Set("Upgrade", nodeapi.ChannelProtocol)
+		req.Header.Set(nodeapi.HeaderIncarnation, "incarnation-1")
+		req.Header.Set(nodeapi.HeaderChannelDial, "1")
+
+		handled := make(chan struct{})
+
+		go func() {
+			h.channel(&hijackWriter{header: http.Header{}, conn: conn}, req)
+			close(handled)
+		}()
+
+		// THE 101 IS STUCK: the peer reads nothing.
+		synctest.Wait()
+
+		cut := make(chan error, 1)
+
+		go func() {
+			_, err := far.Read(make([]byte, 1))
+			cut <- err
+		}()
 
 		stopped := make(chan struct{})
 
 		go func() {
-			b.closeAll()
+			p.CloseChannels()
 			close(stopped)
 		}()
 
 		synctest.Wait()
 
-		if _, err := far.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
-			t.Errorf("the connection being upgraded read %v after the stop, want io.EOF", err)
+		select {
+		case err := <-cut:
+			// THE PEER READS WHAT WAS STUCK OR THE END; either way the connection moved,
+			// and the next read must see it closed.
+			if err == nil {
+				_, err = far.Read(make([]byte, 256))
+			}
+
+			if err == nil {
+				t.Error("the connection being upgraded still carried bytes after the stop")
+			}
+		default:
+			t.Fatal("a stop left a connection being upgraded uncut")
 		}
 
 		select {
 		case <-stopped:
-			t.Fatal("a stop returned with a channel handler still running")
+			t.Fatal("a stop returned with the channel handler still running")
 		default:
 		}
 
-		b.doneUpgrading(near)
-		b.upgrades.Done()
+		release()
 		synctest.Wait()
 
-		select {
-		case <-stopped:
-		default:
-			t.Fatal("the stop never returned once the handler did")
+		for name, done := range map[string]chan struct{}{"the handler": handled, "the stop": stopped} {
+			select {
+			case <-done:
+			default:
+				t.Errorf("%s never returned once the handler's close was released", name)
+			}
 		}
 
-		if b.beginUpgrade() {
+		if p.channels.beginUpgrade() {
 			t.Error("an upgrade began after the plane stopped")
 		}
 	})
+}
+
+// A STOPPED BOOK ANSWERS A DIAL WITHOUT ASKING WHO IS REGISTERED: asking takes the plane's
+// mutex, which another node's registration may hold across a ledger write.
+func TestAStoppedBookTakesNoDialAndAsksNothing(t *testing.T) {
+	t.Parallel()
+
+	var b channelBook
+
+	b.closeAll()
+
+	c, _ := dialled(t, "incarnation-1")
+	asked := func() (string, int, bool) {
+		t.Error("a stopped book asked who is registered")
+
+		return "incarnation-1", nodeapi.VersionRelayChannel, true
+	}
+
+	if b.install(t.Context(), interactive, c, asked) {
+		t.Error("a stopped book took a dial")
+	}
 }
 
 // openMark marks an open's context, so a fake admission tells the open's check from the

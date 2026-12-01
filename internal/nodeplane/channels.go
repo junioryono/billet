@@ -184,9 +184,15 @@ func (b *channelBook) take(ctx context.Context, key channelKey, c *channel, regi
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
+	// A STOPPED PLANE ANSWERS BEFORE IT ASKS: reading the registration takes the plane's
+	// mutex, which another node's registration may hold across a ledger write, and a stop
+	// waiting for this handler must not wait for that.
+	if b.closed {
+		return nil, false
+	}
+
 	incarnation, version, ok := registered()
-	if b.closed || !ok || incarnation == "" || incarnation != c.incarnation ||
-		version < nodeapi.VersionRelayChannel {
+	if !ok || incarnation == "" || incarnation != c.incarnation || version < nodeapi.VersionRelayChannel {
 		return nil, false
 	}
 
