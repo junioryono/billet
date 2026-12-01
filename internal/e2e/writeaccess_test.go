@@ -49,12 +49,27 @@ type renewingWriteAccess struct {
 	life time.Duration
 
 	mu      sync.Mutex
+	minted  []string
 	revoked []string
 }
 
 func (r *renewingWriteAccess) Mint(_ context.Context, ws workspace.Workspace) (github.RepositoryToken, error) {
-	return github.NewRepositoryToken("ghs_e2e-"+strconv.FormatInt(minted.Add(1), 10),
-		time.Now().Add(github.RepositoryTokenRenewal+r.life), ws.RepositoryID, ws.Repository), nil
+	bearer := "ghs_e2e-" + strconv.FormatInt(minted.Add(1), 10)
+
+	r.mu.Lock()
+	r.minted = append(r.minted, bearer)
+	r.mu.Unlock()
+
+	return github.NewRepositoryToken(bearer, time.Now().Add(github.RepositoryTokenRenewal+r.life), ws.RepositoryID,
+		ws.Repository), nil
+}
+
+// mints is every token this access minted, in order.
+func (r *renewingWriteAccess) mints() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	return append([]string(nil), r.minted...)
 }
 
 func (r *renewingWriteAccess) Revoke(_ context.Context, tok github.RepositoryToken) error {

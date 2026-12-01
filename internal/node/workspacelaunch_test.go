@@ -459,13 +459,13 @@ type tokenHost struct {
 	err     error
 }
 
-func (h *tokenHost) UpdateRepositoryToken(_ context.Context, instance, workspace string,
+func (h *tokenHost) UpdateRepositoryToken(_ context.Context, instance, ws string,
 	tok agentauth.RepositoryToken,
 ) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	h.renewed = append(h.renewed, instance+" "+workspace+" "+tok.Token.Reveal())
+	h.renewed = append(h.renewed, instance+" "+ws+" "+tok.Token.Reveal())
 
 	return h.err
 }

@@ -2,7 +2,7 @@ package e2e
 
 import (
 	"slices"
-	"strings"
+	"strconv"
 	"testing"
 	"time"
 
@@ -39,11 +39,15 @@ func guestToken(t *testing.T, host *simulated.Host, ws string, what string,
 // LAST REACHES ITS RENEWAL POINT, OVER THE REAL WIRE (#1001): the control plane mints,
 // the launch carries the token to the node and the node to its backend; a renewal is a
 // deliver the node hands the running guest; a suspend ends the VMM and revokes every
-// token it was given; and the resumed workspace starts with a fresh one.
+// token it was given; and the resumed workspace starts with a fresh one. Each token the
+// guest holds is named by its place in what was minted, so a renewal can never stand in
+// for the token a start carried.
 func TestAWorkspacesTokenReachesItsGuestAndIsRenewed(t *testing.T) {
 	host := simulated.NewHost()
 	gate := &gatedProvider{}
-	access := &renewingWriteAccess{life: 2 * time.Second}
+	// EIGHT SECONDS PAST ITS RENEWAL POINT: long enough to see each token in the guest
+	// before the next replaces it, short enough that a renewal falls due in the test.
+	access := &renewingWriteAccess{life: 8 * time.Second}
 
 	s := newStack(t, append(workspaceStackOpts(host, gate), withWriteAccess(access))...)
 	stop := s.run(t)
@@ -62,19 +66,35 @@ func TestAWorkspacesTokenReachesItsGuestAndIsRenewed(t *testing.T) {
 
 	ws = awaitWorkspace(t, s, ws.ID, workspace.StateRunning)
 
-	first := guestToken(t, host, ws.ID, "the guest to hold its first token", func(agentauth.RepositoryToken) bool {
-		return true
-	})
+	mintedAt := func(i int) string {
+		t.Helper()
 
-	if first.Repository != "acme/test" || !strings.HasPrefix(first.Token.Reveal(), "ghs_e2e-") ||
-		first.Validate() != nil {
+		var bearer string
+
+		waitUntil(t, "token "+strconv.Itoa(i)+" to be minted", func() bool {
+			if all := access.mints(); len(all) > i {
+				bearer = all[i]
+
+				return true
+			}
+
+			return false
+		})
+
+		return bearer
+	}
+
+	// THE FIRST TOKEN MINTED IS THE ONE THE START CARRIED INTO THE GUEST.
+	first := guestToken(t, host, ws.ID, "the guest to hold the token its start carried",
+		func(tok agentauth.RepositoryToken) bool { return tok.Token.Reveal() == mintedAt(0) })
+
+	if first.Repository != "acme/test" || first.Validate() != nil {
 		t.Fatalf("the guest was handed %s", first)
 	}
 
-	// RENEWED, BEFORE ITS RENEWAL POINT IS LONG PAST: a new token, in the running guest.
-	renewed := guestToken(t, host, ws.ID, "the guest to hold a renewed token", func(tok agentauth.RepositoryToken) bool {
-		return tok.Token.Reveal() != first.Token.Reveal()
-	})
+	// RENEWED: the second token minted, in the running guest.
+	renewed := guestToken(t, host, ws.ID, "the guest to hold the renewed token",
+		func(tok agentauth.RepositoryToken) bool { return tok.Token.Reveal() == mintedAt(1) })
 
 	if !renewed.Expiration.After(first.Expiration) {
 		t.Errorf("the renewal handed a token expiring %s, not after the first's %s", renewed.Expiration,
@@ -85,31 +105,39 @@ func TestAWorkspacesTokenReachesItsGuestAndIsRenewed(t *testing.T) {
 		t.Fatalf("a renewed workspace is %s (%q)", got.State, got.TokenRefusal)
 	}
 
-	// SUSPENDED: its VMM ends, and so does every token it was given.
+	// SUSPENDED: its VMM ends, and so does EVERY token it was given, the first included,
+	// since a renewal revokes nothing and each may have been copied out of the guest.
 	if err := ctl.Request(t.Context(), ws.ID, workspace.RequestSuspend, "octocat"); err != nil {
 		t.Fatalf("request suspend: %v", err)
 	}
 
 	awaitWorkspace(t, s, ws.ID, workspace.StateSuspended)
 
-	waitUntil(t, "the suspended VMM's tokens to be revoked", func() bool {
-		return slices.Contains(access.revocations(), renewed.Token.Reveal())
+	given := access.mints()
+
+	waitUntil(t, "every token the suspended VMM was given to be revoked", func() bool {
+		revoked := access.revocations()
+
+		for _, bearer := range given {
+			if !slices.Contains(revoked, bearer) {
+				return false
+			}
+		}
+
+		return true
 	})
 
-	// RESUMED: a fresh token, never one the suspended VMM was given.
+	// RESUMED: the first token minted after the suspend, never one the suspended VMM held.
 	if err := ctl.Request(t.Context(), ws.ID, workspace.RequestResume, "octocat"); err != nil {
 		t.Fatalf("request resume: %v", err)
 	}
 
 	awaitWorkspace(t, s, ws.ID, workspace.StateRunning)
 
-	resumed := guestToken(t, host, ws.ID, "the resumed guest to hold a token", func(agentauth.RepositoryToken) bool {
-		return true
-	})
+	resumed := guestToken(t, host, ws.ID, "the resumed guest to hold the token its resume carried",
+		func(tok agentauth.RepositoryToken) bool { return tok.Token.Reveal() == mintedAt(len(given)) })
 
-	for _, revoked := range access.revocations() {
-		if resumed.Token.Reveal() == revoked {
-			t.Fatalf("the resumed guest holds %s, a token revoked with the VMM it was suspended from", resumed)
-		}
+	if slices.Contains(given, resumed.Token.Reveal()) {
+		t.Fatalf("the resumed guest holds %s, a token the VMM it was suspended from was given", resumed)
 	}
 }

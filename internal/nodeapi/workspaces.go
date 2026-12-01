@@ -213,9 +213,9 @@ type WorkspaceDelivery struct {
 	Kind string `json:"kind"`
 	// Repository, Token and ExpiresAt are a repository token's (DeliveryRepositoryToken):
 	// the owner/name it reaches, the token, and when GitHub stops accepting it.
-	Repository string     `json:"repository,omitempty"`
+	Repository string      `json:"repository,omitempty"`
 	Token      *Credential `json:"token,omitempty"`
-	ExpiresAt  time.Time  `json:"expires_at,omitzero"`
+	ExpiresAt  time.Time   `json:"expires_at,omitzero"`
 }
 
 // maxDeliveredToken bounds a delivered token, as the guest's document does.

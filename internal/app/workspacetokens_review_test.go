@@ -192,14 +192,14 @@ func TestARenewalMintedWhileItsComputeMovedOnIsRevokedNotDelivered(t *testing.T)
 	ws := runningWorkspace(t, ctl, a)
 
 	access.setOnMint(func() {
-		cmp, err := a.WorkspaceCompute(context.Background(), ws.CurrentCompute)
+		cmp, err := a.WorkspaceCompute(t.Context(), ws.CurrentCompute)
 		if err != nil {
 			t.Errorf("read the compute: %v", err)
 
 			return
 		}
 
-		if _, err := a.MarkComputeStopping(context.Background(), cmp.ID, cmp.Epoch); err != nil {
+		if _, err := a.MarkComputeStopping(t.Context(), cmp.ID, cmp.Epoch); err != nil {
 			t.Errorf("stop the compute while it is minted for: %v", err)
 		}
 	})

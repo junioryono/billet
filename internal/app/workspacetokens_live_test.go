@@ -74,8 +74,10 @@ func TestLiveWorkspaceTokenRenewal(t *testing.T) {
 		t.Fatalf("BILLET_LIVE_WORKSPACES_REPO %q is not owner/name", repo)
 	}
 
+	// THE REPORT IS WRITTEN LAST, after the cleanup below has run and said what it did:
+	// cleanups run in the reverse of the order they are registered.
 	report := renewalReport{StartedAt: time.Now().UTC(), Repository: repo}
-	defer report.write(t)
+	t.Cleanup(func() { report.write(t) })
 
 	cfg := &config.Config{
 		Server: &config.ServerConfig{Workspaces: &config.WorkspacesConfig{
@@ -94,7 +96,48 @@ func TestLiveWorkspaceTokenRenewal(t *testing.T) {
 		t.Fatalf("the workspaces App does not name %s: %v", repo, err)
 	}
 
-	ctl, a, wire := controllerOver(t, workspacectl.WithWriteAccess(access))
+	// THE PRODUCTION PASS, every five seconds, where the harness passes hourly.
+	ctl, a, wire := controllerOver(t, workspacectl.WithWriteAccess(access),
+		workspacectl.WithInterval(5*time.Second, time.Hour))
+
+	// EVERY TOKEN THE TEST IS GIVEN IS REVOKED, whatever happens, and every branch it
+	// made goes: registered before anything is minted, and each outcome checked.
+	var branches []string
+
+	t.Cleanup(func() {
+		cleanup := context.WithoutCancel(ctx)
+		tokens := slices.Concat(wire.tokensSent(nodeapi.CommandWorkspaceLaunch),
+			wire.tokensSent(nodeapi.CommandWorkspaceDeliver))
+
+		for _, branch := range branches {
+			deleted := false
+
+			for _, tok := range slices.Backward(tokens) {
+				if status := githubCall(cleanup, tok, http.MethodDelete,
+					"/repos/"+repo+"/git/refs/heads/"+branch, nil); status == http.StatusNoContent {
+					report.Deleted = append(report.Deleted, branch)
+					deleted = true
+
+					break
+				}
+			}
+
+			if !deleted {
+				t.Errorf("branch %s of %s was left behind: no token could delete it", branch, repo)
+			}
+		}
+
+		for _, tok := range tokens {
+			status := githubCall(cleanup, tok, http.MethodDelete, "/installation/token", nil)
+			report.Revocations = append(report.Revocations, status)
+
+			// 204 revoked it, and 401 is a token GitHub no longer accepts (measured 2026-11-30).
+			if status != http.StatusNoContent && status != http.StatusUnauthorized {
+				t.Errorf("a token the test was given was not confirmed revoked: HTTP %d", status)
+			}
+		}
+	})
+
 	golden := publishedGoldenOf(t, ctl, a, repo, repositoryID)
 
 	ws, err := ctl.Create(ctx, workspacectl.CreateRequest{Owner: writer, Organisation: owner, Repository: repo,
@@ -117,30 +160,15 @@ func TestLiveWorkspaceTokenRenewal(t *testing.T) {
 	first := launched[0]
 	report.FirstDeliveredAt = time.Now().UTC()
 
-	// EVERY TOKEN THE TEST WAS GIVEN IS REVOKED, whatever happens, and its branches go.
-	var branches []string
+	// WHEN GITHUB STOPS ACCEPTING IT, as the delivery carried it from GitHub's answer:
+	// the fact the measurement is about, never a guess from the clock.
+	delivered := wire.deliveriesSent(nodeapi.CommandWorkspaceLaunch)
+	if len(delivered) != 1 || delivered[0].ExpiresAt.IsZero() {
+		t.Fatalf("the launch carried %d deliveries, want one with its expiry", len(delivered))
+	}
 
-	t.Cleanup(func() {
-		cleanup := context.WithoutCancel(ctx)
-		tokens := slices.Concat(wire.tokensSent(nodeapi.CommandWorkspaceLaunch),
-			wire.tokensSent(nodeapi.CommandWorkspaceDeliver))
-
-		for _, branch := range branches {
-			for _, tok := range slices.Backward(tokens) {
-				if status := githubCall(cleanup, tok, http.MethodDelete,
-					"/repos/"+repo+"/git/refs/heads/"+branch, nil); status == http.StatusNoContent {
-					report.Deleted = append(report.Deleted, branch)
-
-					break
-				}
-			}
-		}
-
-		for _, tok := range tokens {
-			status := githubCall(cleanup, tok, http.MethodDelete, "/installation/token", nil)
-			report.Revocations = append(report.Revocations, status)
-		}
-	})
+	firstExpires := delivered[0].ExpiresAt
+	report.FirstExpiresAt = firstExpires
 
 	var head struct {
 		Object struct {
@@ -188,8 +216,6 @@ func TestLiveWorkspaceTokenRenewal(t *testing.T) {
 		<-done
 	}()
 
-	firstExpires := report.FirstDeliveredAt.Add(time.Hour)
-
 	var renewed string
 
 	for deadline := time.Now().Add(50 * time.Minute); renewed == ""; {
@@ -236,6 +262,7 @@ type renewalReport struct {
 	StartedAt           time.Time `json:"started_at"`
 	Repository          string    `json:"repository"`
 	FirstDeliveredAt    time.Time `json:"first_delivered_at"`
+	FirstExpiresAt      time.Time `json:"first_expires_at"`
 	FirstWrite          int       `json:"first_write"`
 	RenewedAt           time.Time `json:"renewed_at"`
 	RenewedBeforeExpiry bool      `json:"renewed_before_expiry"`
@@ -301,7 +328,7 @@ func githubCallInto(ctx context.Context, tok, method, path string, body, into an
 
 	req.Header.Set("Authorization", "Bearer "+tok)
 	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	req.Header.Set("X-Github-Api-Version", "2022-11-28")
 
 	res, err := http.DefaultClient.Do(req)
 	if err != nil {

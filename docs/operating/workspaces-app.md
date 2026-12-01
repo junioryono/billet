@@ -54,8 +54,10 @@ A token is minted with `repository_ids` naming the one repository the proof read
 What a refusal does depends on what GitHub said:
 
 - GitHub says the owner may not write (`no_write_access`), the installation does not reach the repository (`not_covered`), or the repository has left the target (`outside_target`): every token the workspace holds is revoked, the workspace runs on without one, and its owner is proved again every twenty minutes. A start in that state goes ahead without a token. A workspace whose owner was never recorded by GitHub's ids (from before migration 88) is never minted one.
-- GitHub minted a token reaching other than the one repository and two permissions: the token is revoked, the one in the guest kept, and the mint is asked again only after twenty minutes, logged at error, since this is the installation's repository selection and asking again at once changes nothing.
-- GitHub could not answer: the token in the guest is kept and the mint asked again after thirty seconds; a start waits for its token.
+- GitHub minted a token whose answer states a grant other than the one repository and two permissions: the token is revoked, the one in the guest kept, and the mint is asked again only after twenty minutes, logged at error, since this is the installation's repository selection and asking again at once changes nothing.
+- GitHub could not answer, or answered without saying what it granted: the token in the guest is kept and the mint asked again after thirty seconds, the wait doubling with each failure in a row up to twenty minutes; a start waits for its token.
+
+A token GitHub did not confirm revoked is asked again, the wait doubling, until it expires. A controller that stops revokes every token it minted and never delivered, and a renewal is delivered only after the ledger, under the controller's claim, confirms its workspace's VMM still runs, so a controller a successor replaced while it was asking GitHub hands no guest the token it minted.
 
 `billet ws show`, the API's workspace record (`token_refusal`) and `billet workspaces show` say why a running workspace has no token, in those words, so a person whose push fails can see it.
 
@@ -63,7 +65,7 @@ The tokens live in the controller's memory and nowhere else, since the ledger ke
 
 ## In the guest
 
-The token reaches the guest only through its metadata (`latest/meta-data/billet/repository-token`), never argv or a file. A Firecracker node merges it there only once it has recorded the restored fork proved unique and released, and before it tells the guest its checkout, so it is in place before anything of the workspace runs; the metadata installed at the restore, before the proof, names the delivery by its kind alone (`deliveries`). A running guest's token is replaced by a merge that leaves every other key as it was, and the node refuses to give one to any guest but a workspace's fork recorded proved and released. The guest's agent receives the `repository-token` kind only on a fork its hold marked unique, and sets the system git configuration of every workspace so that git asks billet for github.com:
+The token reaches the guest only through its metadata (`latest/meta-data/billet/repository-token`), never argv or a file. A Firecracker node merges it there only once it has recorded the restored fork proved unique and released, and before it tells the guest its checkout, so it is in place before anything of the workspace runs; the metadata installed at the restore, before the proof, names the delivery by its kind alone (`deliveries`). A running guest's token is replaced by a merge that leaves every other key as it was, and the node gives one only to the fork it recorded, when it started it, as that workspace's and that repository's, and recorded proved unique and released. The guest's agent receives the `repository-token` kind only on a fork its hold marked unique, and sets the system git configuration of every workspace so that git asks billet for github.com:
 
 ```bash
 git config --system credential.https://github.com.helper '!/opt/billet/bin/billet guest repository-token'

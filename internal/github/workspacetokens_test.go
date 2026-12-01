@@ -710,8 +710,8 @@ func TestARefusedTokenWhoseRevocationFailedIsSaidToLive(t *testing.T) {
 	ok2.minted = f.minted
 
 	_, err = ok2.tokens(t, OrganizationTarget("acme")).Mint(t.Context(), adaOnWidgets)
-	if _, handed := errors.AsType[*UnrevokedTokens](err); err == nil || handed {
-		t.Errorf("a refusal whose revocation was confirmed handed tokens back: %v", err)
+	if handed, ok := errors.AsType[*UnrevokedTokens](err); err == nil || ok {
+		t.Errorf("a refusal whose revocation was confirmed handed back %v: %v", handed, err)
 	}
 }
 

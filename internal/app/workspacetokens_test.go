@@ -146,6 +146,22 @@ func (w *scriptedWire) tokensSent(kind nodeapi.CommandKind) []string {
 	return out
 }
 
+// deliveriesSent is every delivery each command of kind carried, in order.
+func (w *scriptedWire) deliveriesSent(kind nodeapi.CommandKind) []nodeapi.WorkspaceDelivery {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	var out []nodeapi.WorkspaceDelivery
+
+	for idx := range w.asked {
+		if c := &w.asked[idx]; c.Kind == kind {
+			out = append(out, c.Workspace.Deliveries...)
+		}
+	}
+
+	return out
+}
+
 // tokenController is a controller over a fresh ledger whose owners GitHub grants, on a
 // clock the test moves.
 func tokenController(t *testing.T) (*workspacectl.Controller, *alloc.Allocator, *scriptedWire, *tokenAccess,
