@@ -720,7 +720,6 @@ const (
 	// either way; only the line in the log is missing. MinVersion does not move.
 	VersionSSHAttach = 54
 
-
 	// VersionCacheRunHint is the version from which a node may name, on its
 	// cache-authority request, the run its job's own Actions token names
 	// (CacheAuthorityRunParam), and the plane may answer a lease not yet bound with
