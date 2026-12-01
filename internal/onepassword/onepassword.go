@@ -30,6 +30,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -266,7 +267,39 @@ func (r Runner) run(ctx context.Context, tok Token, ref Reference, home string) 
 	//nolint:gosec // G204: an absolute path the operator named, with billet's own arguments over a reference its grammar admitted.
 	cmd := exec.CommandContext(ctx, r.Path, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+
+	// THE GROUP IS KILLED ONCE, AND ONLY WHILE OP IS UNREAPED: its id is then still
+	// its own and no other group's. os/exec's watcher calls Cancel when the read's
+	// time runs out, which may be after the reap below, so a second call does nothing.
+	var (
+		groupMu     sync.Mutex
+		groupKilled bool
+	)
+
+	killGroup := func() error {
+		groupMu.Lock()
+		defer groupMu.Unlock()
+
+		if groupKilled {
+			return nil
+		}
+
+		groupKilled = true
+
+		// ESRCH is a group already empty. EPERM is macOS's answer for a group whose
+		// one member is op unreaped (measured 2026-12-01, macOS 27): a member of
+		// another user would be one op made setuid, which like one that left the group
+		// is beyond this kill, and the output's end, not the kill, proves the value
+		// whole. Any other answer could not tell.
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if err != nil && !errors.Is(err, syscall.ESRCH) && !errors.Is(err, syscall.EPERM) {
+			return err
+		}
+
+		return nil
+	}
+
+	cmd.Cancel = killGroup
 	cmd.Dir = home
 	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + home, "XDG_CONFIG_HOME=" + home, "LC_ALL=C",
 		"OP_SERVICE_ACCOUNT_TOKEN=" + tok.Reveal()}
@@ -290,44 +323,35 @@ func (r Runner) run(ctx context.Context, tok Token, ref Reference, home string) 
 		copied <- err
 	}()
 
-	waitErr := cmd.Wait()
-
-	// THE OUTPUT IS WHOLE ONLY ONCE NOTHING HOLDS IT: an end of file reached before
-	// anything is killed proves no process op left can still write into the value. A
-	// value op's helpers still held when op exited is withheld, never cut short by the
-	// kill below and answered.
+	// THE OUTPUT IS WHOLE ONLY ONCE NOTHING HOLDS IT: an end of file, reached before
+	// anything is killed, proves no process op started can still write into the
+	// value. A value something op left still held when the read's time ran out is
+	// withheld, never cut short by the kill below and answered.
 	var copyErr error
 
 	settled := false
 
-	if waitErr == nil {
-		grace := time.NewTimer(settleGrace)
-
-		select {
-		case copyErr = <-copied:
-			settled = true
-		case <-grace.C:
-		case <-ctx.Done():
-		}
-
-		grace.Stop()
+	select {
+	case copyErr = <-copied:
+		settled = true
+	case <-ctx.Done():
 	}
 
-	// EVERYTHING OP STARTED ENDS WITH IT, whether it exited or was ended: a process it
-	// left holding stdout, or the token in its environment, outlives no read. The
-	// group's id is not given to another while any of it lives, and ESRCH is a group
-	// already empty; any other answer could not tell, and withholds the value.
-	if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
-		waitErr = errors.Join(waitErr, err)
-	}
+	// EVERYTHING OP STARTED ENDS WITH IT, before op is reaped: a process it left, with
+	// the token in its environment, outlives no read.
+	killErr := killGroup()
 
 	if !settled {
 		_ = pr.Close()
 		<-copied
 	}
 
+	// OP EXITED 0 OF ITS OWN ACCORD: it closed its output by exiting, so the kill
+	// above found its status already decided, and one it ended reports the signal.
+	waitErr := cmd.Wait()
+
 	switch {
-	case waitErr != nil || !settled || copyErr != nil || ctx.Err() != nil:
+	case waitErr != nil || killErr != nil || !settled || copyErr != nil || ctx.Err() != nil:
 		out.clear()
 
 		return nil, ErrUnread
@@ -346,10 +370,6 @@ func (r Runner) run(ctx context.Context, tok Token, ref Reference, home string) 
 
 // maxRead bounds any runner's Max, well past the largest a secret holds.
 const maxRead = 64 << 20
-
-// settleGrace is how long op's output may take to reach its end once op has exited:
-// only draining what is already written, unless something op left still holds it.
-const settleGrace = time.Second
 
 // privateHome is op's home for one read: a directory of its own, under an absolute
 // parent, removed after only if it is still the directory that was made.

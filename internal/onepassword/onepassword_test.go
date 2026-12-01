@@ -319,12 +319,12 @@ func TestAReadPastItsTimeEndsEverythingOpStarted(t *testing.T) {
 
 	start := time.Now()
 
-	_, err := Runner{Path: path, Max: 64, Timeout: 2 * time.Second}.Read(t.Context(), tok(t), field)
+	_, err := Runner{Path: path, Max: 64, Timeout: 5 * time.Second}.Read(t.Context(), tok(t), field)
 	if !errors.Is(err, ErrUnread) {
 		t.Fatalf("a read past its time: %v, want ErrUnread", err)
 	}
 
-	if elapsed := time.Since(start); elapsed > 10*time.Second {
+	if elapsed := time.Since(start); elapsed > 20*time.Second {
 		t.Errorf("a read past its time took %s", elapsed)
 	}
 
@@ -332,19 +332,20 @@ func TestAReadPastItsTimeEndsEverythingOpStarted(t *testing.T) {
 }
 
 // OP EXITING WHILE SOMETHING IT LEFT STILL HOLDS ITS OUTPUT IS UNREAD: what was
-// written so far may be a value cut short. What op left ends with the read, at once.
+// written so far may be a value cut short. What op left ends with the read, at its
+// time.
 func TestOpExitingWhileItsOutputIsHeldIsUnread(t *testing.T) {
 	path, dir := fakeOp(t, `(/bin/sleep 300) & echo $! > '$DIR/child'; printf value; exit 0`)
 
 	start := time.Now()
 
-	got, err := Runner{Path: path, Max: 64, Timeout: 30 * time.Second}.Read(t.Context(), tok(t), field)
+	got, err := Runner{Path: path, Max: 64, Timeout: 3 * time.Second}.Read(t.Context(), tok(t), field)
 	if !errors.Is(err, ErrUnread) || got != nil {
 		t.Errorf("a read whose output op left held: %q, %v; want ErrUnread", got, err)
 	}
 
-	if elapsed := time.Since(start); elapsed > 10*time.Second {
-		t.Errorf("the read waited %s on what op left behind", elapsed)
+	if elapsed := time.Since(start); elapsed > 20*time.Second {
+		t.Errorf("the read waited %s on what op left behind, past its time", elapsed)
 	}
 
 	gone(t, childPid(t, dir))
@@ -361,6 +362,27 @@ func TestWhatOpLeftBehindEndsWithIt(t *testing.T) {
 	}
 
 	gone(t, childPid(t, dir))
+}
+
+// A HOME REPLACED WHILE OP RAN IS NOT THE ONE BILLET MADE: it is left where it is,
+// never removed in the made one's place, and the value is withheld.
+func TestAHomeReplacedWhileOpRanWithholdsTheValue(t *testing.T) {
+	path, dir := fakeOp(t, `/bin/rm -rf "$HOME" && /bin/mkdir "$HOME"; printf value`)
+
+	t.Cleanup(func() {
+		if b, err := os.ReadFile(dir + "/home"); err == nil && strings.Contains(string(b), "billet-op-") {
+			_ = os.RemoveAll(string(b))
+		}
+	})
+
+	got, err := Runner{Path: path, Max: 64}.Read(t.Context(), tok(t), field)
+	if !errors.Is(err, ErrUnread) || got != nil {
+		t.Errorf("a read whose home was replaced: %q, %v; want ErrUnread", got, err)
+	}
+
+	if _, err := os.Stat(lines(t, dir+"/home")[0]); err != nil {
+		t.Errorf("the replacement home was removed: %v", err)
+	}
 }
 
 // A RUNNER THAT NAMES OP BY A RELATIVE PATH, OR BOUNDS NOTHING OR TOO MUCH, RUNS

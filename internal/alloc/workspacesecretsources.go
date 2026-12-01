@@ -83,6 +83,10 @@ type FailedSync struct {
 	Revision int64
 	Failure  SyncFailure
 	SecretID string
+	// DataKeyID is the data key the token opened under, for every failure but
+	// SyncTokenUnopened: a failure read with a token whose key was shredded since is
+	// not recorded, as a whole sync is not.
+	DataKeyID string
 }
 
 // words is a failure's reason as the ledger keeps it.
@@ -98,6 +102,10 @@ func (f FailedSync) words() (string, error) {
 
 	switch f.Failure {
 	case SyncTokenUnopened:
+		if f.SecretID != "" {
+			return "", fmt.Errorf("%w: a token that does not open names no declaration", ErrSecretRefused)
+		}
+
 		return "the source's token does not open under its scope's data key", nil
 	case SyncBadReference:
 		return "a reference is not one its source reads" + of, nil
@@ -109,7 +117,8 @@ func (f FailedSync) words() (string, error) {
 		return "a value is not one its target holds" + of, nil
 	}
 
-	return "", fmt.Errorf("%w: %q is not why a sync fails", ErrSecretRefused, f.Failure)
+	// NOTHING A CALLER WROTE IS QUOTED: an unknown reason could carry anything.
+	return "", fmt.Errorf("%w: that is not a reason billet records for a sync", ErrSecretRefused)
 }
 
 // WorkspaceSecretSource is a source as the ledger holds it, without its token.
@@ -168,8 +177,12 @@ func SourceName(name string) bool {
 	return true
 }
 
-// sourceScope refuses a scope a source may not be registered at: one that names no
-// one, or an organisation's, whose admin nothing the workspaces App holds proves.
+// CheckSourceScope refuses a scope a source may not be registered at: one that names
+// no one, or an organisation's, whose admin nothing the workspaces App holds proves.
+func CheckSourceScope(scope workspacesecret.Scope) error {
+	return sourceScope(scope)
+}
+
 func sourceScope(scope workspacesecret.Scope) error {
 	if err := scope.Validate(); err != nil {
 		return fmt.Errorf("%w: %w", ErrSecretRefused, err)
@@ -735,32 +748,59 @@ func syncCovers(snap SourceSnapshot, s SyncedSource) error {
 	return nil
 }
 
-// RecordSyncFailure records a sync that could not read every value: the source
-// stale with billet's words for why, every current value of its declarations kept
-// and stale with it, nothing removed and no value written. Only while the source is
-// still at the revision the sync read: a late failure never marks stale what a newer
-// sync recorded (ErrSourceMoved, nothing written).
-func (a *Allocator) RecordSyncFailure(ctx context.Context, f FailedSync, by string) error {
+// RecordSyncFailure records a sync that could not read every value, answering the
+// words it recorded: the source stale with billet's words for why, every current
+// value of its declarations kept and stale with it, nothing removed and no value
+// written. Only while the source is still at the revision the sync read, a failure
+// past its token is still under the data key the token opened under, and the
+// declaration it names is one of the source's: a late failure never marks stale what
+// a newer sync recorded (ErrSourceMoved or ErrSecretValueMoved, nothing written).
+func (a *Allocator) RecordSyncFailure(ctx context.Context, f FailedSync, by string) (string, error) {
 	if strings.TrimSpace(by) == "" {
-		return fmt.Errorf("%w: a sync names who ran it", ErrSecretRefused)
+		return "", fmt.Errorf("%w: a sync names who ran it", ErrSecretRefused)
 	}
 
 	reason, err := f.words()
 	if err != nil {
-		return err
+		return "", err
 	}
 
-	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+	opened := f.Failure != SyncTokenUnopened
+	if opened && checkHexID(f.DataKeyID) != nil {
+		return "", fmt.Errorf("%w: a failure past the token names the data key it opened under", ErrSecretRefused)
+	}
+
+	err = a.db.Tx(ctx, func(tx *sql.Tx) error {
 		q := state.WriteQueries(tx)
 
-		s, err := readStandingSourceTx(ctx, q, f.SourceID)
+		snap, err := sourceSnapshotTx(ctx, q, f.SourceID)
 		if err != nil {
 			return err
 		}
 
+		s := snap.Source
+
 		if s.Revision != f.Revision {
 			return fmt.Errorf("%w: source %s is at revision %d, and the sync read it at %d", ErrSourceMoved, s.Name,
 				s.Revision, f.Revision)
+		}
+
+		if opened {
+			if snap.Token.DataKeyID != f.DataKeyID {
+				return fmt.Errorf("%w: source %s's token is under data key %s, and the sync opened it under %s",
+					ErrSecretValueMoved, s.Name, snap.Token.DataKeyID, f.DataKeyID)
+			}
+
+			if err := dataKeyIsTx(ctx, q, s.Scope, f.DataKeyID); err != nil {
+				return err
+			}
+		}
+
+		if f.SecretID != "" && !slices.ContainsFunc(snap.Declarations, func(d SourceDeclaration) bool {
+			return d.SecretID == f.SecretID
+		}) {
+			return fmt.Errorf("%w: secret %s is not one of source %s's declarations", ErrSourceMoved, f.SecretID,
+				s.Name)
 		}
 
 		now := ts(a.now())
@@ -779,6 +819,11 @@ func (a *Allocator) RecordSyncFailure(ctx context.Context, f FailedSync, by stri
 		return a.recordSecretEventTx(ctx, q, secretEvent{Kind: SecretEventSync, Scope: s.Scope, Name: s.Name,
 			Actor: by, Detail: fmt.Sprintf("stale, %d values kept: %s", staled, reason)})
 	})
+	if err != nil {
+		return "", err
+	}
+
+	return reason, nil
 }
 
 func setSourceSyncTx(ctx context.Context, q state.WriteOps, s WorkspaceSecretSource, revision int64,

@@ -170,6 +170,13 @@ func TestASecretValueTheRulesRefuseIsNeverSealed(t *testing.T) {
 	ref := declareSecret(t, a, alloc.DeclareSecretRequest{Scope: otherScope, ScopeName: "acme/other",
 		Name: "FROM_VAULT", Source: alloc.SecretFromReference, SourceID: src.ID, Reference: opRef("credential")})
 
+	// ITS SCOPE'S DATA KEY SHREDDED, so a value sealed for it would make a new one: the
+	// refusal is proved to come before anything is sealed, not from the store after.
+	if err := a.ShredDataKey(t.Context(), string(sealing.DomainWorkspaceSecrets), otherScope.SealingOwner(),
+		"test"); err != nil {
+		t.Fatal(err)
+	}
+
 	big := workspacesecret.NewValue([]byte(strings.Repeat("x", workspacesecret.MaxEnvValue+1)))
 
 	if _, err := SealSecretValue(t.Context(), a, ring, s.ID, big, "test"); !errors.Is(err, alloc.ErrSecretRefused) ||
@@ -188,9 +195,11 @@ func TestASecretValueTheRulesRefuseIsNeverSealed(t *testing.T) {
 		}
 	}
 
-	if _, err := a.ExistingDataKey(t.Context(), string(sealing.DomainWorkspaceSecrets),
-		secretScope.SealingOwner()); !errors.Is(err, alloc.ErrNoDataKey) {
-		t.Errorf("a refused value made the scope's data key: %v", err)
+	for _, scope := range []workspacesecret.Scope{secretScope, otherScope} {
+		if _, err := a.ExistingDataKey(t.Context(), string(sealing.DomainWorkspaceSecrets),
+			scope.SealingOwner()); !errors.Is(err, alloc.ErrNoDataKey) {
+			t.Errorf("a refused value made %s's data key: %v", scope, err)
+		}
 	}
 }
 

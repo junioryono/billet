@@ -66,9 +66,10 @@ func RegisterSecretSource(ctx context.Context, a *alloc.Allocator, ring sealing.
 		return alloc.WorkspaceSecretSource{}, fmt.Errorf("%w: %w", alloc.ErrSecretRefused, onepassword.ErrBadToken)
 	}
 
-	// REFUSED BEFORE ANY DATA KEY IS MADE for a scope or a name the store refuses.
-	if err := scope.Validate(); err != nil {
-		return alloc.WorkspaceSecretSource{}, fmt.Errorf("%w: %w", alloc.ErrSecretRefused, err)
+	// REFUSED BEFORE ANY DATA KEY IS MADE for a scope or a name the store refuses,
+	// by the store's own rule.
+	if err := alloc.CheckSourceScope(scope); err != nil {
+		return alloc.WorkspaceSecretSource{}, err
 	}
 
 	if !alloc.SourceName(name) || strings.TrimSpace(by) == "" {
@@ -197,7 +198,8 @@ type SourceReader interface {
 	Read(ctx context.Context, tok onepassword.Token, ref onepassword.Reference) ([]byte, error)
 }
 
-// SyncReport is what a sync read and recorded.
+// SyncReport is what a sync read and recorded: the source as the sync read it, how
+// many values it read, and how many of them it recorded changed.
 type SyncReport struct {
 	Source  alloc.WorkspaceSecretSource
 	Read    int
@@ -226,24 +228,24 @@ func SyncSecretSource(ctx context.Context, a *alloc.Allocator, ring sealing.Ring
 		return SyncReport{}, err
 	}
 
-	report := SyncReport{Source: snap.Source, Read: len(snap.Declarations)}
+	report := SyncReport{Source: snap.Source}
 
 	synced, failure, err := readSource(ctx, a, ring, r, snap, by)
+	report.Read = len(synced.Changed) + len(synced.Unchanged)
+
 	if err != nil {
 		return report, err
 	}
 
 	if failure != nil {
-		if err := a.RecordSyncFailure(ctx, *failure, by); err != nil {
+		// THE WORDS OF THE FAILURE THIS SYNC RECORDED, never the source's reason read
+		// again afterwards, which another sync may have written since.
+		words, err := a.RecordSyncFailure(ctx, *failure, by)
+		if err != nil {
 			return report, fmt.Errorf("record source %s's failed sync: %w", snap.Source.Name, err)
 		}
 
-		back, err := a.WorkspaceSecretSource(ctx, snap.Source.ID)
-		if err != nil {
-			return report, fmt.Errorf("%w; and the source could not be read back: %w", ErrSyncFailed, err)
-		}
-
-		return report, fmt.Errorf("%w: %s", ErrSyncFailed, back.SyncReason)
+		return report, fmt.Errorf("%w: %s", ErrSyncFailed, words)
 	}
 
 	if err := a.RecordSync(ctx, synced); err != nil {
@@ -265,8 +267,14 @@ func readSource(ctx context.Context, a *alloc.Allocator, ring sealing.Ring, r So
 		DataKeyID: snap.Token.DataKeyID, By: by}
 
 	fail := func(f alloc.SyncFailure, secretID string) (alloc.SyncedSource, *alloc.FailedSync, error) {
-		return out, &alloc.FailedSync{SourceID: snap.Source.ID, Revision: snap.Source.Revision, Failure: f,
-			SecretID: secretID}, nil
+		failed := &alloc.FailedSync{SourceID: snap.Source.ID, Revision: snap.Source.Revision, Failure: f,
+			SecretID: secretID}
+
+		if f != alloc.SyncTokenUnopened {
+			failed.DataKeyID = snap.Token.DataKeyID
+		}
+
+		return out, failed, nil
 	}
 
 	if snap.Source.Kind != alloc.SourceOnePassword {
@@ -352,13 +360,18 @@ func readSource(ctx context.Context, a *alloc.Allocator, ring sealing.Ring, r So
 }
 
 // openSourceToken opens a source's token, answering whether it opened: a token
-// that does not open is one billet cannot read with, never an empty one.
+// proved not to open there (sealing.ErrWrongKey) is one billet cannot read with,
+// never an empty one; any other error could not tell, and is answered as one.
 func openSourceToken(ctx context.Context, ring sealing.Ring, dk alloc.DataKey, snap alloc.SourceSnapshot,
 ) (onepassword.Token, bool, error) {
 	v, err := ring.OpenValue(ctx, dataKeyPlace(dk), dk.Wrapped,
 		SourceTokenPlace(snap.Source.ID, snap.Source.Scope, snap.Token.Version, snap.Token.DataKeyID), snap.Token.Sealed)
+	if errors.Is(err, sealing.ErrWrongKey) {
+		return onepassword.Token{}, false, nil
+	}
+
 	if err != nil {
-		return onepassword.Token{}, false, ctx.Err()
+		return onepassword.Token{}, false, fmt.Errorf("open source %s's token: %w", snap.Source.Name, err)
 	}
 
 	plain := v.Reveal()
@@ -373,9 +386,11 @@ func openSourceToken(ctx context.Context, ring sealing.Ring, dk alloc.DataKey, s
 }
 
 // sameAsCurrent reports whether v is the value d holds now, read one value at a time
-// at the version the snapshot holds. A value that does not open, has moved, or is
-// none yet is not the same: what was read is sealed as the next version, and a
-// version that moved is refused when the sync is recorded.
+// at the version the snapshot holds. A value proved not to open there
+// (sealing.ErrWrongKey), one that has moved, or none yet is not the same: what was
+// read is sealed as the next version, and a version that moved is refused when the
+// sync is recorded. Any other error could not tell, and is answered, so a key
+// service's hiccup never makes an unchanged value a new version.
 func sameAsCurrent(ctx context.Context, a *alloc.Allocator, ring sealing.Ring, dk alloc.DataKey,
 	d *alloc.SourceDeclaration, v workspacesecret.Value,
 ) (bool, error) {
@@ -398,8 +413,12 @@ func sameAsCurrent(ctx context.Context, a *alloc.Allocator, ring sealing.Ring, d
 
 	cur, err := ring.OpenValue(ctx, dataKeyPlace(dk), dk.Wrapped,
 		SecretValuePlace(d.SecretID, d.Scope, d.Target, d.Name, version, dataKeyID), sealed)
+	if errors.Is(err, sealing.ErrWrongKey) {
+		return false, nil
+	}
+
 	if err != nil {
-		return false, ctx.Err()
+		return false, fmt.Errorf("open %s's value: %w", d.Name, err)
 	}
 
 	have, want := cur.Reveal(), v.Reveal()

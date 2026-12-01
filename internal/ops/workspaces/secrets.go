@@ -7,9 +7,12 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"strconv"
 	"strings"
 	"text/tabwriter"
+
+	"golang.org/x/term"
 
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/app"
@@ -271,6 +274,13 @@ func declareSecret(ctx context.Context, env cli.Env, args []string) error {
 		target, name = workspacesecret.TargetFile, *file
 	}
 
+	// A SOURCE IS NAMED BY ITS ID, held to that shape before the ledger is opened: what
+	// was given may be a credential pasted in its place.
+	if *source != "" && !isSecretID(*source) {
+		return errors.New("usage: billet workspaces secrets declare: --source is a source's id, 32 lowercase " +
+			"hexadecimal digits (`billet workspaces secrets source ls`)")
+	}
+
 	if (*envName == "") == (*file == "") || (*source == "") != (*reference == "") {
 		return errors.New("usage: billet workspaces secrets declare --scope S (--env NAME | --file PATH) [--source " +
 			"ID --reference REF] [--repo ID:OWNER/NAME ...] [--confirm] [--by NAME]")
@@ -292,7 +302,8 @@ func declareSecret(ctx context.Context, env cli.Env, args []string) error {
 
 		s, err := app.DeclareSecretReference(ctx, a, req)
 		if err != nil {
-			return err
+			// WHATEVER SPELLING GAVE IT, the source's id is never quoted back.
+			return withoutID(err, *source)
 		}
 
 		fmt.Fprintf(env.Stdout, "Declared %s %s at %s as secret %s, read from source %s, recorded as made by %s, "+
@@ -389,30 +400,44 @@ func valueFor(target workspacesecret.TargetKind, raw []byte) []byte {
 	return bytes.TrimSuffix(raw, []byte("\n"))
 }
 
-// readSecretValue reads a value from a regular file, or from standard input, never
-// from an argument. The caller clears what it answers.
+// ErrTypedSecret is a value or a token on standard input when standard input is a
+// terminal, where typing or pasting it would show it on the screen and in whatever
+// records the session.
+var ErrTypedSecret = errors.New("a value or a token is never typed at a terminal, where it would be shown: " +
+	"give it in a file, or on standard input from a pipe")
+
+// isTerminal reports whether f is a terminal.
+var isTerminal = func(f *os.File) bool { return term.IsTerminal(int(f.Fd())) }
+
+// readSecretValue reads a value from a regular file, or from standard input when it
+// is not a terminal, never from an argument. The caller clears what it answers.
+//
+// NOTHING GIVEN IS QUOTED BACK: a credential pasted where the file's name belongs
+// would be the name, and every error opening or reading a file names it.
 func readSecretValue(env cli.Env, path string) ([]byte, error) {
 	r := env.Stdin
 
 	if path != "" {
 		f, _, err := regularfile.Open(path, regularfile.Options{NoFollow: true})
 		if err != nil {
-			return nil, fmt.Errorf("open %s: %w", path, err)
+			return nil, &unquoted{err: err, words: "the file given could not be opened as a regular file"}
 		}
 		defer func() { _ = f.Close() }()
 
 		r = f
+	} else if f, ok := r.(*os.File); ok && isTerminal(f) {
+		return nil, ErrTypedSecret
 	}
 
 	if r == nil {
-		return nil, errors.New("no value: give --from-file, or the value on standard input")
+		return nil, errors.New("no value: give it in a file, or on standard input")
 	}
 
 	b, err := io.ReadAll(io.LimitReader(r, maxSecretInput))
 	if err != nil {
 		clear(b)
 
-		return nil, fmt.Errorf("read the value: %w", err)
+		return nil, &unquoted{err: err, words: "the value could not be read"}
 	}
 
 	return b, nil

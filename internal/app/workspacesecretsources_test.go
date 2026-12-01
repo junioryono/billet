@@ -2,11 +2,13 @@ package app
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"strings"
 	"testing"
 
 	"github.com/junioryono/billet/internal/alloc"
+	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/onepassword"
 	"github.com/junioryono/billet/internal/sealing"
 	"github.com/junioryono/billet/internal/state"
@@ -30,6 +32,11 @@ type fakeSource struct {
 
 func (f *fakeSource) Read(_ context.Context, tok onepassword.Token, ref onepassword.Reference) ([]byte, error) {
 	f.tokens = append(f.tokens, tok.Reveal())
+
+	// AS THE RUNNER DOES: no token, no read.
+	if tok.Reveal() == "" {
+		return nil, onepassword.ErrBadToken
+	}
 
 	if err := f.errs[ref.String()]; err != nil {
 		return nil, err
@@ -123,7 +130,7 @@ func TestASyncReadsEveryReferenceWithItsSourcesToken(t *testing.T) {
 	op := &fakeSource{values: map[string]string{opRef("first"): "first's", opRef("second"): "second's"}}
 
 	report, err := SyncSecretSource(t.Context(), a, ring, op, src.ID, "operator test")
-	if err != nil || report.Read != 2 || report.Changed != 2 {
+	if err != nil || report.Read != 2 || report.Changed != 2 || report.Source.ID != src.ID {
 		t.Fatalf("SyncSecretSource = %+v, %v; want 2 read and 2 changed", report, err)
 	}
 
@@ -333,19 +340,145 @@ func TestARefusedSourceMakesNoDataKey(t *testing.T) {
 		scope workspacesecret.Scope
 		name  string
 		tok   onepassword.Token
+		by    string
 	}{
-		"no token":   {secretScope, "vault", onepassword.Token{}},
-		"a bad name": {secretScope, "Vault!", opToken(t, "ops_x")},
-		"no scope":   {workspacesecret.Scope{}, "vault", opToken(t, "ops_x")},
+		"no token":          {secretScope, "vault", onepassword.Token{}, "test"},
+		"a bad name":        {secretScope, "Vault!", opToken(t, "ops_x"), "test"},
+		"no one":            {secretScope, "vault", opToken(t, "ops_x"), " "},
+		"no scope":          {workspacesecret.Scope{}, "vault", opToken(t, "ops_x"), "test"},
+		"an organisation's": {workspacesecret.Organisation(9919), "vault", opToken(t, "ops_x"), "test"},
 	} {
-		if _, err := RegisterSecretSource(t.Context(), a, ring, c.scope, c.name, c.tok, "test"); !errors.Is(err,
+		if _, err := RegisterSecretSource(t.Context(), a, ring, c.scope, c.name, c.tok, c.by); !errors.Is(err,
 			alloc.ErrSecretRefused) {
 			t.Errorf("%s: %v, want ErrSecretRefused", what, err)
 		}
 	}
 
-	if _, err := a.ExistingDataKey(t.Context(), string(sealing.DomainWorkspaceSecrets),
-		secretScope.SealingOwner()); !errors.Is(err, alloc.ErrNoDataKey) {
-		t.Errorf("a refused source made the scope's data key: %v", err)
+	for _, scope := range []workspacesecret.Scope{secretScope, workspacesecret.Organisation(9919), {}} {
+		if _, err := a.ExistingDataKey(t.Context(), string(sealing.DomainWorkspaceSecrets),
+			scope.SealingOwner()); !errors.Is(err, alloc.ErrNoDataKey) {
+			t.Errorf("a refused source made %s's data key: %v", scope, err)
+		}
 	}
+}
+
+// A TOKEN THAT CANNOT BE OPENED FOR WANT OF ITS KEY COULD NOT TELL: the sync answers
+// the error and records nothing, never a token that does not open.
+func TestASyncThatCannotReachItsKeyRecordsNothing(t *testing.T) {
+	a, ring, db, src := sourceLedger(t)
+	s := declareReference(t, a, src, "API_KEY", opRef("credential"))
+
+	op := &fakeSource{values: map[string]string{opRef("credential"): "v1"}}
+	if _, err := SyncSecretSource(t.Context(), a, ring, op, src.ID, "test"); err != nil {
+		t.Fatal(err)
+	}
+
+	// A RING OVER AN IDENTITY DIRECTORY HOLDING NO KEY: the ledger names one this
+	// host does not have.
+	keyless := SealingRing(t.Context(), &config.Config{Server: &config.ServerConfig{IdentityDir: t.TempDir()}},
+		kmsDeployment, a)
+
+	op.values[opRef("credential")] = "v2"
+
+	_, err := SyncSecretSource(t.Context(), a, keyless, op, src.ID, "test")
+	if err == nil || errors.Is(err, ErrSyncFailed) {
+		t.Fatalf("a sync without its key: %v, want an error that is not a recorded failure", err)
+	}
+
+	back, err := a.WorkspaceSecretSource(t.Context(), src.ID)
+	if err != nil || back.SyncState != alloc.SourceSynced {
+		t.Errorf("a sync without its key recorded %+v, %v", back, err)
+	}
+
+	if got, v := openRow(t, a, ring, db, s); got != "v1" || v != 1 {
+		t.Errorf("a sync without its key left %q at version %d", got, v)
+	}
+}
+
+// A TOKEN THAT DOES NOT OPEN IS READ WITH BY NOTHING: the sync records it in billet's
+// words, marks the values stale and never runs op, whether the scope's data key was
+// shredded or the token's ciphertext is not one that opens.
+func TestATokenThatDoesNotOpenIsReadWithByNothing(t *testing.T) {
+	for name, break_ := range map[string]func(t *testing.T, a *alloc.Allocator, db *state.DB, src alloc.WorkspaceSecretSource){
+		"its scope's key shredded": func(t *testing.T, a *alloc.Allocator, _ *state.DB, src alloc.WorkspaceSecretSource) {
+			t.Helper()
+
+			if err := a.ShredDataKey(t.Context(), string(sealing.DomainWorkspaceSecrets), src.Scope.SealingOwner(),
+				"test"); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"its ciphertext another's": func(t *testing.T, _ *alloc.Allocator, db *state.DB, src alloc.WorkspaceSecretSource) {
+			t.Helper()
+
+			if err := db.Tx(t.Context(), func(tx *sql.Tx) error {
+				_, err := tx.ExecContext(t.Context(), `UPDATE workspace_secret_sources SET sealed_token = (SELECT sealed
+					FROM workspace_secrets WHERE source_id = $1 LIMIT 1) WHERE id = $1`, src.ID)
+
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a, ring, db, src := sourceLedger(t)
+			s := declareReference(t, a, src, "API_KEY", opRef("credential"))
+
+			op := &fakeSource{values: map[string]string{opRef("credential"): "v1"}}
+			if _, err := SyncSecretSource(t.Context(), a, ring, op, src.ID, "test"); err != nil {
+				t.Fatal(err)
+			}
+
+			break_(t, a, db, src)
+
+			op.tokens = nil
+
+			_, err := SyncSecretSource(t.Context(), a, ring, op, src.ID, "test")
+			if !errors.Is(err, ErrSyncFailed) || !strings.Contains(err.Error(), "token does not open") {
+				t.Fatalf("a sync whose token does not open: %v, want ErrSyncFailed saying so", err)
+			}
+
+			if len(op.tokens) != 0 {
+				t.Errorf("op was run %d times with a token that does not open", len(op.tokens))
+			}
+
+			if back, err := a.WorkspaceSecret(t.Context(), s.ID); err != nil || back.ValueState != alloc.SecretStale {
+				t.Errorf("the value after: %+v, %v; want stale", back, err)
+			}
+		})
+	}
+}
+
+// A CANCELLED SYNC RECORDS NOTHING: the caller stopped it, which says nothing of the
+// source.
+func TestACancelledSyncRecordsNothing(t *testing.T) {
+	a, ring, _, src := sourceLedger(t)
+	s := declareReference(t, a, src, "API_KEY", opRef("credential"))
+
+	ctx, cancel := context.WithCancel(t.Context())
+
+	op := cancelling{cancel: cancel}
+
+	if _, err := SyncSecretSource(ctx, a, ring, op, src.ID, "test"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("a cancelled sync: %v, want context.Canceled", err)
+	}
+
+	if back, err := a.WorkspaceSecretSource(t.Context(), src.ID); err != nil || back.SyncState != alloc.SourceNeverSynced {
+		t.Errorf("a cancelled sync recorded %+v, %v", back, err)
+	}
+
+	if back, err := a.WorkspaceSecret(t.Context(), s.ID); err != nil || back.ValueState != alloc.SecretUnset {
+		t.Errorf("a cancelled sync moved the value: %+v, %v", back, err)
+	}
+}
+
+// cancelling is a source whose every read cancels the sync's context and reads
+// nothing, as op killed at a cancellation does.
+type cancelling struct{ cancel context.CancelFunc }
+
+func (c cancelling) Read(context.Context, onepassword.Token, onepassword.Reference) ([]byte, error) {
+	c.cancel()
+
+	return nil, onepassword.ErrUnread
 }
