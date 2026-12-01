@@ -157,24 +157,29 @@ SELECT repository_id, repository
 -- name: ResolveWorkspaceSecrets :many
 -- Every standing value a workspace receives, without its ciphertext: an owner's on a
 -- repository its list names, the repository's own, and an organisation's on all its
--- repositories or on one its list names. Only a value that is current or stale is
--- delivered.
+-- repositories or on one its list names. A declaration with no value yet competes for
+-- nothing; a value in any other state competes for its name, and the caller refuses
+-- one that is not current or stale rather than letting a wider value stand in.
 --
--- ONE STATEMENT, THE WORKSPACE INCLUDED: the workspace's eligibility (open, its
--- owner's ids recorded) and its scopes are read from its own row here, so no
--- termination committed between two statements can make a result that held at no
--- instant. The data key is a LEFT JOIN: a value whose data key is missing or another
--- scope's still competes for its name, so a broken narrower value is refused rather
--- than replaced by a wider one. Which one wins a name is the caller's
--- (workspacesecret.ScopeKind.Narrower), and only the winners' ciphertexts are read,
--- by ReadSealedWorkspaceSecrets.
+-- ONE STATEMENT, THE WORKSPACE INCLUDED: the workspace's eligibility (in one of the
+-- states that are open, its owner's ids recorded) and its scopes are read from its own
+-- row here, so no termination committed between two statements can make a result that
+-- held at no instant, and a state billet does not know is not open. The data key is a
+-- LEFT JOIN: a value whose data key is missing or another scope's still competes for
+-- its name, so a broken narrower value is refused rather than replaced by a wider one.
+-- Which one wins a name is the caller's (workspacesecret.ScopeKind.Narrower), and only
+-- the winners' ciphertexts are read, by ReadSealedWorkspaceSecrets. sealed_padding is
+-- the base64 padding, so the caller counts each value's exact length.
 SELECT s.id, s.scope_kind, s.scope_id, s.target_kind, s.name, s.confirmed, s.version, s.data_key_id,
-       CAST(LENGTH(s.sealed) AS BIGINT) AS sealed_length, s.value_state, s.stale_reason, s.value_at,
+       CAST(LENGTH(s.sealed) AS BIGINT) AS sealed_length,
+       CAST(LENGTH(s.sealed) - LENGTH(RTRIM(s.sealed, '=')) AS BIGINT) AS sealed_padding,
+       s.value_state, s.stale_reason, s.value_at,
        COALESCE(d.key_id, '') AS key_id, COALESCE(d.wrapped, '') AS wrapped
   FROM workspaces w
-  JOIN workspace_secrets s ON s.removed_at = '' AND s.value_state IN ('current', 'stale')
+  JOIN workspace_secrets s ON s.removed_at = '' AND s.value_state <> 'unset'
   LEFT JOIN secret_data_keys d ON d.id = s.data_key_id AND d.scope_kind = s.scope_kind AND d.scope_id = s.scope_id
- WHERE w.id = @workspace_id AND w.state NOT IN ('destroyed', 'failed')
+ WHERE w.id = @workspace_id
+   AND w.state IN ('creating', 'running', 'suspending', 'suspended', 'resuming', 'destroying', 'needs_recovery')
    AND w.owner_id > 0 AND w.organisation_id > 0 AND w.repository_id > 0
    AND ((s.scope_kind = 'owner'
          AND s.scope_id = CAST(w.organisation_id AS TEXT) || ':' || CAST(w.owner_id AS TEXT)
@@ -189,19 +194,26 @@ SELECT s.id, s.scope_kind, s.scope_id, s.target_kind, s.name, s.confirmed, s.ver
 
 -- name: ReadSealedWorkspaceSecrets :many
 -- The ciphertexts of the values ResolveWorkspaceSecrets chose for one workspace, by
--- their ids packed end to end (32 characters each), and only while that workspace is
--- still open: a value changed or removed since, or a workspace ended since, comes
--- back different or not at all, which the caller reads as a resolution to ask again.
-WITH RECURSIVE ids (id, rest) AS (
-    SELECT SUBSTR(CAST(@packed AS TEXT), 1, 32), SUBSTR(CAST(@packed AS TEXT), 33)
+-- (id, version) records packed end to end (32 characters of id, then the version in
+-- 20 digits), and only while that workspace is still open: a value changed or removed
+-- since, or a workspace ended since, does not come back at all, so nothing larger than
+-- what was chosen is ever read, and the caller reads a missing record as a resolution
+-- to ask again. Each record is found by its offset, so the work is linear in their
+-- number.
+WITH RECURSIVE picks (n) AS (
+    SELECT 0
     UNION ALL
-    SELECT SUBSTR(rest, 1, 32), SUBSTR(rest, 33) FROM ids WHERE rest != ''
+    SELECT n + 1 FROM picks WHERE (n + 1) * 52 < LENGTH(CAST(@packed AS TEXT))
 )
 SELECT s.id, s.version, s.sealed
-  FROM workspace_secrets s
- WHERE s.id IN (SELECT id FROM ids) AND s.removed_at = ''
+  FROM picks p
+  JOIN workspace_secrets s ON s.id = SUBSTR(CAST(@packed AS TEXT), p.n * 52 + 1, 32)
+   AND s.version = CAST(SUBSTR(CAST(@packed AS TEXT), p.n * 52 + 33, 20) AS BIGINT)
+ WHERE s.removed_at = ''
    AND EXISTS (SELECT 1 FROM workspaces w
-                WHERE w.id = @workspace_id AND w.state NOT IN ('destroyed', 'failed'));
+                WHERE w.id = @workspace_id
+                  AND w.state IN ('creating', 'running', 'suspending', 'suspended', 'resuming', 'destroying',
+                                  'needs_recovery'));
 
 -- name: InsertWorkspaceSecretEvent :exec
 -- One audit event, in the transaction of what it records. Names, never a value.

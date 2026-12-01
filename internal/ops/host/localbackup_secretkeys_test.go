@@ -15,6 +15,7 @@ import (
 	"github.com/junioryono/billet/internal/app"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/deployarchive"
+	"github.com/junioryono/billet/internal/durablefile"
 	"github.com/junioryono/billet/internal/secretkeys"
 	"github.com/junioryono/billet/internal/state"
 	"github.com/junioryono/billet/internal/workspacesecret"
@@ -443,5 +444,273 @@ func TestRecoverLeavesTheSecretKeysAlone(t *testing.T) {
 
 	if got, err := openedOn(t, f.configPath, f.deployment, secretID); err != nil || got != "kept-through-recovery" {
 		t.Errorf("the recovered ledger's value opened as %q, %v", got, err)
+	}
+}
+
+// BILLET CHECK TELLS A KEY FILE HOLDING ANOTHER KEY FROM AN ABSENT ONE, and a lost
+// retired key, which wraps nothing, is no warning.
+func TestCheckTellsAWrongKeyAndALostRetiredOne(t *testing.T) {
+	f := newBackupFixture(t, true)
+	keyID, _ := sealedSecret(t, f, "v")
+
+	check := func() string {
+		t.Helper()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+		defer cancel()
+
+		return capture(t, func() {
+			stubGitHubUnverifiable(t)
+
+			if err := Check(ctx, processEnv(), []string{"--config", f.configPath}); err != nil {
+				t.Logf("billet check: %v", err)
+			}
+		})
+	}
+
+	keyPath := filepath.Join(secretkeys.Dir(f.stateDir), secretkeys.FileName(keyID))
+
+	original, err := os.ReadFile(keyPath)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+
+	other, err := secretkeys.NewKey()
+	if err != nil {
+		t.Fatalf("key: %v", err)
+	}
+
+	body, err := secretkeys.Encode(f.deployment, keyID, other)
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+
+	if err := os.WriteFile(keyPath, body, 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	if out := check(); !strings.Contains(out, "WARN key "+keyID) ||
+		!strings.Contains(out, "not the key the ledger recorded") {
+		t.Errorf("check does not name a key file holding another key:\n%s", out)
+	}
+
+	if err := os.WriteFile(keyPath, original, 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	// THE KEY ROTATED AWAY AND RETIRED, then its file lost.
+	cfg, err := config.Load(f.configPath)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+
+	a, _, closeDB, err := app.OpenOperatorWith(t.Context(), cfg)
+	if err != nil {
+		t.Fatalf("OpenOperatorWith: %v", err)
+	}
+
+	_, _, _, rerr := app.RotateSecretKey(t.Context(), a, app.SecretKeyRing(t.Context(), cfg, f.deployment, a),
+		f.stateDir, "operator test")
+	_, terr := app.RetireSecretKey(t.Context(), a, f.stateDir, f.deployment, keyID, "operator test")
+
+	closeDB()
+
+	if rerr != nil || terr != nil {
+		t.Fatalf("rotate %v, retire %v", rerr, terr)
+	}
+
+	if err := os.Remove(filepath.Join(secretkeys.Dir(f.stateDir), secretkeys.RetiredName,
+		secretkeys.FileName(keyID))); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+
+	out := check()
+	if !strings.Contains(out, "retired key "+keyID+" is absent here; it wraps nothing") {
+		t.Errorf("check does not report the lost retired key as nothing to wait on:\n%s", out)
+	}
+
+	if strings.Contains(out, "WARN key "+keyID) {
+		t.Errorf("check warns of a lost retired key:\n%s", out)
+	}
+}
+
+// A RESTORE WHOSE KEY IMPORT IS REFUSED IS STILL A COMPLETE RESTORE: it says what was
+// not imported and why, and returns no failure, because a failed restore's remedy
+// removes what it installed.
+func TestARestoreWhoseKeyImportIsRefusedCompletesAndSaysSo(t *testing.T) {
+	stubLifecycleLock(t)
+
+	src := newBackupFixture(t, true)
+	keyID, _ := sealedSecret(t, src, "v")
+
+	dest := filepath.Join(t.TempDir(), "backup")
+	keysTo := filepath.Join(t.TempDir(), "secret-key-backups")
+
+	if err := cmdLocalBackup(t.Context(), processEnv(), []string{"--config", src.configPath, "--out", dest,
+		"--no-upload", "--secret-keys-to", keysTo}); err != nil {
+		t.Fatalf("billet local backup: %v", err)
+	}
+
+	entries, err := os.ReadDir(keysTo)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("the key archives: %d, %v", len(entries), err)
+	}
+
+	tgt := newBackupFixture(t, false)
+	clearAppKey(t, tgt)
+
+	// ANOTHER KEY ALREADY ON THE TARGET UNDER THE ARCHIVED ID: the import refuses it,
+	// and replaces nothing.
+	other, err := secretkeys.NewKey()
+	if err != nil {
+		t.Fatalf("key: %v", err)
+	}
+
+	if err := secretkeys.Install(durablefile.Installer{}, secretkeys.Dir(tgt.stateDir), src.deployment, keyID,
+		other); err != nil {
+		t.Fatalf("install: %v", err)
+	}
+
+	var restoreErr error
+
+	out := capture(t, func() {
+		restoreErr = cmdLocalRestore(t.Context(), processEnv(), []string{"--config", tgt.configPath, "--from", dest,
+			"--old-controller-fenced", "--secret-keys", filepath.Join(keysTo, entries[0].Name())})
+	})
+
+	if restoreErr != nil {
+		t.Fatalf("a restore whose key import was refused failed: %v\n%s", restoreErr, out)
+	}
+
+	if !strings.Contains(out, "were not all imported") || !strings.Contains(out, "names key "+keyID) {
+		t.Errorf("the restore did not say the import was refused and which key it lacks:\n%s", out)
+	}
+
+	if _, found, err := state.PeekDeploymentID(tgt.stateDir); err != nil || !found {
+		t.Errorf("the restored deployment is not installed (found %v, %v)", found, err)
+	}
+}
+
+// A LEDGER'S ARCHIVE NEVER LANDS AMONG KEY ARCHIVES, and a key archive never follows a
+// link that leads nowhere, nor lands beside the ledger's archive in a directory a copy
+// of which carries both.
+func TestABackupKeepsTheTwoKindsOfArchiveApartEitherWay(t *testing.T) {
+	f := newBackupFixture(t, true)
+	sealedSecret(t, f, "v")
+
+	keysTo := filepath.Join(t.TempDir(), "secret-key-backups")
+
+	if err := cmdLocalBackup(t.Context(), processEnv(), []string{"--config", f.configPath, "--out",
+		filepath.Join(t.TempDir(), "first"), "--no-upload", "--secret-keys-to", keysTo}); err != nil {
+		t.Fatalf("the first backup: %v", err)
+	}
+
+	// THE LEDGER'S ARCHIVE AMONG THE KEY ARCHIVES.
+	among := filepath.Join(keysTo, "ledger")
+
+	if err := cmdLocalBackup(t.Context(), processEnv(), []string{"--config", f.configPath, "--out", among,
+		"--no-upload", "--secret-keys-to", filepath.Join(t.TempDir(), "k")}); !errors.Is(err,
+		app.ErrKeyArchivePlacement) {
+		t.Errorf("a ledger archive among key archives: %v, want ErrKeyArchivePlacement", err)
+	}
+
+	if _, err := os.Lstat(among); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the refused backup wrote %s: %v", among, err)
+	}
+
+	// A LINK THAT LEADS TO WHERE THE LEDGER'S ARCHIVE IS ABOUT TO BE MADE.
+	dest := filepath.Join(t.TempDir(), "backup")
+	link := filepath.Join(t.TempDir(), "keys-link")
+
+	if err := os.Symlink(dest, link); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	if err := cmdLocalBackup(t.Context(), processEnv(), []string{"--config", f.configPath, "--out", dest,
+		"--no-upload", "--secret-keys-to", filepath.Join(link, "keys")}); !errors.Is(err,
+		app.ErrKeyArchivePlacement) {
+		t.Errorf("keys through a link to the ledger's archive-to-be: %v, want ErrKeyArchivePlacement", err)
+	}
+
+	if _, err := os.Lstat(dest); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the refused backup wrote %s: %v", dest, err)
+	}
+
+	// SIBLINGS IN ONE DIRECTORY: only once the ledger's archive exists does the
+	// directory hold one, and the keys are refused then, after it is safe.
+	shared := t.TempDir()
+	ledgerOut := filepath.Join(shared, "ledger")
+	keysBeside := filepath.Join(shared, "keys")
+
+	err := cmdLocalBackup(t.Context(), processEnv(), []string{"--config", f.configPath, "--out", ledgerOut,
+		"--no-upload", "--secret-keys-to", keysBeside})
+	if !errors.Is(err, app.ErrKeyArchivePlacement) {
+		t.Errorf("keys beside the ledger's archive in one directory: %v, want ErrKeyArchivePlacement", err)
+	}
+
+	if _, err := deployarchive.Open(t.Context(), ledgerOut); err != nil {
+		t.Errorf("the ledger's archive was not written whole first: %v", err)
+	}
+
+	if _, err := os.Lstat(keysBeside); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the refused keys were written to %s: %v", keysBeside, err)
+	}
+}
+
+// A RESTORE INSTALLS ONLY THE KEYS THE RESTORED LEDGER FINGERPRINTED: a key archive of
+// this deployment's, consistent with itself, that holds another key under the
+// ledger's id is refused at the import, and the restore says which key it still lacks.
+func TestARestoreInstallsOnlyTheKeysTheRestoredLedgerRecorded(t *testing.T) {
+	stubLifecycleLock(t)
+
+	src := newBackupFixture(t, true)
+	keyID, _ := sealedSecret(t, src, "v")
+
+	dest := filepath.Join(t.TempDir(), "backup")
+
+	if err := cmdLocalBackup(t.Context(), processEnv(), []string{"--config", src.configPath, "--out", dest,
+		"--no-upload", "--secret-keys-to", filepath.Join(t.TempDir(), "k")}); err != nil {
+		t.Fatalf("billet local backup: %v", err)
+	}
+
+	forger := secretkeys.Dir(t.TempDir())
+
+	other, err := secretkeys.NewKey()
+	if err != nil {
+		t.Fatalf("key: %v", err)
+	}
+
+	if err := secretkeys.Install(durablefile.Installer{}, forger, src.deployment, keyID, other); err != nil {
+		t.Fatalf("install: %v", err)
+	}
+
+	forged, _, _, err := secretkeys.WriteArchive(durablefile.Installer{}, forger, src.deployment,
+		[]secretkeys.Want{{ID: keyID, Fingerprint: secretkeys.Fingerprint(src.deployment, keyID, other),
+			Required: true}}, filepath.Join(t.TempDir(), "forged"), time.Now())
+	if err != nil {
+		t.Fatalf("forge: %v", err)
+	}
+
+	tgt := newBackupFixture(t, false)
+	clearAppKey(t, tgt)
+
+	var restoreErr error
+
+	out := capture(t, func() {
+		restoreErr = cmdLocalRestore(t.Context(), processEnv(), []string{"--config", tgt.configPath, "--from", dest,
+			"--old-controller-fenced", "--secret-keys", forged})
+	})
+
+	if restoreErr != nil {
+		t.Fatalf("a restore given a forged key archive failed: %v\n%s", restoreErr, out)
+	}
+
+	if !strings.Contains(out, "is not the key this ledger names") || !strings.Contains(out, "names key "+keyID) {
+		t.Errorf("the restore did not refuse the forged key and name the one it lacks:\n%s", out)
+	}
+
+	if current, retired, err := secretkeys.Present(secretkeys.Dir(tgt.stateDir)); err != nil ||
+		len(current)+len(retired) != 0 {
+		t.Errorf("the restore installed %v %v from a forged archive (%v)", current, retired, err)
 	}
 }

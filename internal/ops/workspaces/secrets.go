@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -123,7 +124,11 @@ func withKeys(ctx context.Context, env cli.Env, cfgPath string,
 	touched, err := fn(cfg, deployment, a)
 
 	dirs, files := app.SecretKeyArtefacts(cfg.Server.IdentityDir, touched)
-	if herr := acc.HandBackNamed(dirs, files); herr != nil {
+
+	switch herr := acc.HandBackNamed(dirs, files); {
+	case errors.Is(herr, hostauthority.ErrNotHandedBack):
+		fmt.Fprintf(env.Stdout, "WARN     %v: the key files are readable by root alone\n", herr)
+	case herr != nil:
 		err = errors.Join(err, herr)
 	}
 
@@ -338,7 +343,11 @@ func keyExport(ctx context.Context, env cli.Env, args []string) error {
 		return err
 	}
 
-	if err := app.CheckKeyArchiveDestination(parent, "", cfg.Server.IdentityDir); err != nil {
+	if err := app.CheckKeyArchiveDestination(parent, cfg.Server.IdentityDir); err != nil {
+		return fmt.Errorf("--to: %w", err)
+	}
+
+	if err := app.HoldsNoDeploymentArchiveBelow(parent); err != nil {
 		return fmt.Errorf("--to: %w", err)
 	}
 
@@ -370,6 +379,13 @@ func keyExport(ctx context.Context, env cli.Env, args []string) error {
 	for _, id := range missing {
 		fmt.Fprintf(env.Stdout, "Retired key %s is held by no file here, and wraps nothing; it is not in the "+
 			"archive.\n", id)
+	}
+
+	// WRITTEN BY ROOT, IT IS ROOT'S: a backup run as the service account into the same
+	// directory then cannot read it, and refuses rather than trusting it by its name.
+	if written && os.Geteuid() == 0 {
+		fmt.Fprintf(env.Stdout, "WARN     %s is root's: a backup run as the service account cannot read it, so "+
+			"keep it out of the directory the packaged backup archives keys into\n", path)
 	}
 
 	fmt.Fprintf(env.Stdout, "Keep it apart from the ledger's backups: an archive of the ledger and one of its "+
@@ -404,7 +420,7 @@ func keyImport(ctx context.Context, env cli.Env, args []string) error {
 			return nil, err
 		}
 
-		ledger, err := app.LedgerFingerprints(ctx, a)
+		ledger, err := app.LedgerKeys(ctx, a)
 		if err != nil {
 			return nil, err
 		}

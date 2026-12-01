@@ -99,14 +99,46 @@ func (f KeyFiles) MarshalJSON() ([]byte, error) { return json.Marshal(f.redacted
 func (f KeyFiles) LogValue() slog.Value { return slog.StringValue(f.redacted()) }
 
 // Archive is a key archive read and verified for one deployment.
+//
+// WHAT WAS VERIFIED IS PRIVATE: Manifest is a copy for display, and Import reads only
+// the deployment, the entries and the bytes ReadArchive verified, never the exported
+// copy a caller could change. IT REDACTS ITSELF ON EVERY RENDERING, on a value
+// receiver: fmt never calls a method on an unexported field, so the key files' own
+// redaction does not run inside an Archive's.
 type Archive struct {
 	Path     string
 	Manifest ArchiveManifest
-	files    KeyFiles
+
+	deployment string
+	keys       []ArchiveKey
+	files      KeyFiles
 }
 
+func (a Archive) redacted() string {
+	return fmt.Sprintf("key archive %s of deployment %s: %d redacted key files", a.Path, a.deployment, len(a.keys))
+}
+
+// String covers %v and %s.
+func (a Archive) String() string { return a.redacted() }
+
+// GoString covers %#v.
+func (a Archive) GoString() string { return a.redacted() }
+
+// Format covers every other verb.
+func (a Archive) Format(s fmt.State, _ rune) {
+	//nolint:errcheck // fmt.State has no error channel; a failed write is the caller's output problem.
+	io.WriteString(s, a.redacted())
+}
+
+// MarshalJSON renders the redaction.
+func (a Archive) MarshalJSON() ([]byte, error) { return json.Marshal(a.redacted()) }
+
+// LogValue is the slog-safe rendering.
+func (a Archive) LogValue() slog.Value { return slog.StringValue(a.redacted()) }
+
 // Want is a key an archive is to carry: its id, the fingerprint the ledger recorded
-// for it, and whether an archive without it is refused. A key the ledger has retired
+// for it, which every key file is held to and none goes without, and whether an
+// archive without it is refused. A key the ledger has retired
 // wraps nothing by the ledger's own proof, so a lost one is noted, never a reason to
 // leave the keys that still wrap data keys unarchived.
 type Want struct {
@@ -148,6 +180,11 @@ func Collect(dir, deployment string, want []Want) (KeyFiles, []ArchiveKey, []str
 			continue
 		}
 
+		if !IsFingerprint(w.Fingerprint) {
+			return KeyFiles{}, nil, nil, fmt.Errorf("%w: the ledger records no fingerprint for key %s, so no file is "+
+				"held to one", ErrKeyMismatch, w.ID)
+		}
+
 		k, body, err := readFile(dir, deployment, w.ID)
 
 		switch {
@@ -160,7 +197,7 @@ func Collect(dir, deployment string, want []Want) (KeyFiles, []ArchiveKey, []str
 		}
 
 		fp := Fingerprint(deployment, w.ID, k)
-		if w.Fingerprint != "" && !hmac.Equal([]byte(fp), []byte(w.Fingerprint)) {
+		if !hmac.Equal([]byte(fp), []byte(w.Fingerprint)) {
 			return KeyFiles{}, nil, nil, fmt.Errorf("%w: key %s", ErrKeyMismatch, w.ID)
 		}
 
@@ -202,7 +239,7 @@ func WriteArchive(inst durablefile.Installer, dir, deployment string, want []Wan
 
 	path := filepath.Join(parent, ArchiveName(entries))
 
-	if done, err := existingArchive(path, deployment, entries); done || err != nil {
+	if done, err := existingArchive(inst, parent, path, deployment, entries); done || err != nil {
 		return path, false, missing, err
 	}
 
@@ -215,10 +252,15 @@ func WriteArchive(inst durablefile.Installer, dir, deployment string, want []Wan
 		return "", false, missing, err
 	}
 
-	if err := os.Rename(staging, path); err != nil {
+	rename := inst.Rename
+	if rename == nil {
+		rename = os.Rename
+	}
+
+	if err := rename(staging, path); err != nil {
 		// ANOTHER WRITER PUBLISHED THE SAME SET FIRST: what it published is verified,
 		// and the staging copy is left, as nothing here deletes a key file.
-		if done, verr := existingArchive(path, deployment, entries); done || verr != nil {
+		if done, verr := existingArchive(inst, parent, path, deployment, entries); done || verr != nil {
 			return path, false, missing, verr
 		}
 
@@ -232,11 +274,22 @@ func WriteArchive(inst durablefile.Installer, dir, deployment string, want []Wan
 	return path, true, missing, nil
 }
 
-// existingArchive verifies an archive already at path as one of exactly these keys;
-// false with no error is nothing there.
-func existingArchive(path, deployment string, entries []ArchiveKey) (bool, error) {
-	if _, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
+// existingArchive verifies an archive already at path as one of exactly these keys,
+// a directory and never a link to one, and commits parent so a reuse is as durable as
+// a write; false with no error is nothing there.
+func existingArchive(inst durablefile.Installer, parent, path, deployment string, entries []ArchiveKey) (bool,
+	error,
+) {
+	info, err := os.Lstat(path)
+
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
 		return false, nil
+	case err != nil:
+		return true, fmt.Errorf("secretkeys: examine %s: %w", path, err)
+	case !info.IsDir():
+		return true, fmt.Errorf("secretkeys: %s is already there and is not a directory (a link is not an archive)",
+			path)
 	}
 
 	a, err := ReadArchive(path, deployment)
@@ -245,8 +298,12 @@ func existingArchive(path, deployment string, entries []ArchiveKey) (bool, error
 			"(remove it after checking it holds nothing else, and run this again): %w", path, err)
 	}
 
-	if !slices.Equal(a.Manifest.Keys, entries) {
+	if !slices.Equal(a.keys, entries) {
 		return true, fmt.Errorf("secretkeys: %s is already there and holds other keys", path)
+	}
+
+	if err := inst.SyncDirectory(parent); err != nil {
+		return true, fmt.Errorf("secretkeys: commit %s: %w", path, err)
 	}
 
 	return true, nil
@@ -272,6 +329,11 @@ func writeArchiveFiles(inst durablefile.Installer, dir, deployment string, entri
 	}, "", "  ")
 	if err != nil {
 		return fmt.Errorf("secretkeys: render the manifest: %w", err)
+	}
+
+	if len(manifest)+1 > maxArchiveManifest {
+		return fmt.Errorf("secretkeys: a manifest of %d keys is %d bytes, past the %d a reader reads", len(entries),
+			len(manifest)+1, maxArchiveManifest)
 	}
 
 	if _, err := inst.InstallNew(dir, ArchiveManifestName, fileMode, func(w io.Writer) error {
@@ -331,7 +393,11 @@ func ReadArchive(src, deployment string) (Archive, error) {
 		files[k.ID] = body
 	}
 
-	return Archive{Path: src, Manifest: m, files: KeyFiles{files: files}}, nil
+	shown := m
+	shown.Keys = slices.Clone(m.Keys)
+
+	return Archive{Path: src, Manifest: shown, deployment: m.Deployment, keys: slices.Clone(m.Keys),
+		files: KeyFiles{files: files}}, nil
 }
 
 func readArchiveMember(src, deployment string, k ArchiveKey) ([]byte, error) {
@@ -375,7 +441,7 @@ func readArchiveMember(src, deployment string, k ArchiveKey) ([]byte, error) {
 func decodeManifest(body []byte) (ArchiveManifest, error) {
 	refused := errors.New("the manifest is not a key archive's")
 
-	if repeatsMember(body) {
+	if repeatsMember(body) || !exactMembers(body) {
 		return ArchiveManifest{}, refused
 	}
 
@@ -393,6 +459,51 @@ func decodeManifest(body []byte) (ArchiveManifest, error) {
 	}
 
 	return m, nil
+}
+
+// manifestMembers and keyMembers are the members a manifest and each of its keys
+// carry, every one of them, spelt exactly: encoding/json matches a member's name to a
+// field ignoring case, so "Kind" would otherwise stand for "kind".
+var (
+	manifestMembers = []string{"created_at", "deployment", "keys", "kind", "schema"}
+	keyMembers      = []string{"fingerprint", "id", "sha256", "size"}
+)
+
+// exactMembers reports whether body's object and each of its keys has exactly the
+// members billet writes, none null.
+func exactMembers(body []byte) bool {
+	var top map[string]json.RawMessage
+	if json.Unmarshal(body, &top) != nil || !hasExactly(top, manifestMembers) {
+		return false
+	}
+
+	var keys []map[string]json.RawMessage
+	if json.Unmarshal(top["keys"], &keys) != nil {
+		return false
+	}
+
+	for _, k := range keys {
+		if !hasExactly(k, keyMembers) {
+			return false
+		}
+	}
+
+	return true
+}
+
+func hasExactly(object map[string]json.RawMessage, names []string) bool {
+	if len(object) != len(names) {
+		return false
+	}
+
+	for _, name := range names {
+		v, ok := object[name]
+		if !ok || bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
+			return false
+		}
+	}
+
+	return true
 }
 
 // repeatsMember reports whether any object in body names a member twice, or body is
@@ -465,8 +576,8 @@ func repeatsMember(body []byte) bool {
 
 // ImportResult is what an import did with each key.
 type ImportResult struct {
-	// Installed are the keys written into the key directory, those written before a
-	// failure included.
+	// Installed are the keys written into the key directory or its retired keys,
+	// those published before a failure included.
 	Installed []string
 	// Already are the keys the directory, or its retired keys, already held, byte
 	// for byte.
@@ -477,18 +588,26 @@ type ImportResult struct {
 // privileged caller hands back to the service account.
 func (r ImportResult) Touched() []string { return slices.Concat(r.Installed, r.Already) }
 
+// LedgerKey is what the destination's ledger recorded of a key: its fingerprint, and
+// whether it is retired, which places its file among the retired keys.
+type LedgerKey struct {
+	Fingerprint string
+	Retired     bool
+}
+
 // Import installs every key of a verified archive that dir does not hold. ledger is
-// the fingerprint the destination's ledger recorded for each key it names (nil when
-// no ledger can be asked): a key whose fingerprint differs refuses the import. Every
-// key is judged before any is written: a key dir already holds with other bytes, or
+// what the destination's ledger recorded of each key it names (nil when no ledger can
+// be asked): a key whose file is not the key the ledger fingerprinted refuses the
+// import, and a key the ledger retired is installed among the retired keys. Every key
+// is judged before any is written: a key dir already holds with other bytes, or
 // cannot read, refuses the whole import, because billet never writes over a key and
 // never reads a key it cannot read as absent. The caller holds the identity
-// directory's exclusion; what was installed before a failure is answered with it.
-func Import(inst durablefile.Installer, dir, deployment string, a Archive, ledger map[string]string) (
+// directory's exclusion; what was published before a failure is answered with it.
+func Import(inst durablefile.Installer, dir, deployment string, a Archive, ledger map[string]LedgerKey) (
 	ImportResult, error,
 ) {
-	if a.Manifest.Deployment != deployment {
-		return ImportResult{}, fmt.Errorf("%w: the archive is another deployment's", ErrNotThisDeployment)
+	if a.deployment != deployment || len(a.keys) == 0 {
+		return ImportResult{}, fmt.Errorf("%w: the archive is not one read for this deployment", ErrNotThisDeployment)
 	}
 
 	var (
@@ -496,8 +615,17 @@ func Import(inst durablefile.Installer, dir, deployment string, a Archive, ledge
 		install []string
 	)
 
-	for _, k := range a.Manifest.Keys {
-		if want, named := ledger[k.ID]; named && !hmac.Equal([]byte(want), []byte(k.Fingerprint)) {
+	for _, k := range a.keys {
+		body := a.files.files[k.ID]
+
+		// THE BYTES ARE HELD TO THE LEDGER, not the manifest's word for them.
+		key, err := Decode(body, deployment, k.ID)
+		if err != nil {
+			return ImportResult{}, fmt.Errorf("secretkeys: the archive's key %s: %w", k.ID, err)
+		}
+
+		if want, named := ledger[k.ID]; named && !hmac.Equal([]byte(want.Fingerprint),
+			[]byte(Fingerprint(deployment, k.ID, key))) {
 			return ImportResult{}, fmt.Errorf("%w: the archive's key %s is not the key this ledger names; "+
 				"nothing is imported", ErrKeyMismatch, k.ID)
 		}
@@ -510,7 +638,7 @@ func Import(inst durablefile.Installer, dir, deployment string, a Archive, ledge
 		case err != nil:
 			return ImportResult{}, fmt.Errorf("secretkeys: key %s is here and could not be read, so nothing is "+
 				"imported: %w", k.ID, err)
-		case !bytes.Equal(held, a.files.files[k.ID]):
+		case !bytes.Equal(held, body):
 			return ImportResult{}, fmt.Errorf("secretkeys: key %s is here already with other bytes; nothing is "+
 				"imported, and neither is replaced", k.ID)
 		default:
@@ -518,20 +646,33 @@ func Import(inst durablefile.Installer, dir, deployment string, a Archive, ledge
 		}
 	}
 
-	if len(install) > 0 {
+	for _, id := range install {
+		into := dir
+		if ledger[id].Retired {
+			into = filepath.Join(dir, RetiredName)
+		}
+
 		if err := EnsureDir(inst, dir); err != nil {
 			return out, err
 		}
-	}
 
-	for _, id := range install {
+		if err := EnsureDir(inst, into); err != nil {
+			return out, err
+		}
+
 		body := a.files.files[id]
 
-		if _, err := inst.InstallNew(dir, FileName(id), fileMode, func(w io.Writer) error {
+		if _, err := inst.InstallNew(into, FileName(id), fileMode, func(w io.Writer) error {
 			_, werr := w.Write(body)
 
 			return werr
 		}); err != nil {
+			// PUBLISHED AND THEN FAILED (a staging name left, a directory not
+			// committed): the file is there and is handed back with the rest.
+			if Published(into, id, body) {
+				out.Installed = append(out.Installed, id)
+			}
+
 			return out, fmt.Errorf("secretkeys: install key %s: %w", id, err)
 		}
 
@@ -539,4 +680,12 @@ func Import(inst durablefile.Installer, dir, deployment string, a Archive, ledge
 	}
 
 	return out, nil
+}
+
+// Published reports whether dir holds a regular file under id's name with exactly
+// body: an install that failed after it published its file.
+func Published(dir, id string, body []byte) bool {
+	got, err := regularfile.ReadFile(filepath.Join(dir, FileName(id)), maxKeyFile, regularfile.Options{NoFollow: true})
+
+	return err == nil && bytes.Equal(got, body)
 }

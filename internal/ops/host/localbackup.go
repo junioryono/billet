@@ -96,6 +96,12 @@ func runLocalBackup(ctx context.Context, env cli.Env, o backupOptions) error {
 		return fmt.Errorf("resolve --out %s: %w", o.out, err)
 	}
 
+	// THE LEDGER'S ARCHIVE NEVER LANDS AMONG KEY ARCHIVES, nor theirs among the
+	// ledger's: each destination is checked against the other kind.
+	if err := app.CheckLedgerArchiveDestination(dest, localSecretKeyBackupDir); err != nil {
+		return fmt.Errorf("--out: %w", err)
+	}
+
 	keysTo, err := secretKeysDestination(o.secretKeysTo, dest, cfg.Server.IdentityDir)
 	if err != nil {
 		return err
@@ -182,6 +188,13 @@ func runLocalBackup(ctx context.Context, env cli.Env, o backupOptions) error {
 		return fmt.Errorf("read %s: %w", o.configPath, err)
 	}
 
+	// THE BYTES ARCHIVED ARE A CONFIG: the path is read twice, once to load and once
+	// to copy, and what is copied must be the document it names, never whatever a
+	// changed path led to by the second read.
+	if _, err := config.ParseUnvalidated(o.configPath, configBody); err != nil {
+		return fmt.Errorf("%s no longer reads as a billet config, so it is not archived: %w", o.configPath, err)
+	}
+
 	// THE EXCLUSION BEFORE THE LEDGER OPEN, which creates on a fresh directory,
 	// and lent to the archive's write below so it does not take it again.
 	acc, err := hostauthority.Open(ctx, cfg.Server.IdentityDir, hostauthority.Intent{Wait: hostauthority.Wait})
@@ -265,7 +278,21 @@ func runLocalBackup(ctx context.Context, env cli.Env, o backupOptions) error {
 	// THE KEYS BESIDE THE LEDGER, NEVER IN ITS ARCHIVE, under the exclusion this
 	// backup already holds. A failure here is reported after the ledger's archive is
 	// safe and sent, as a missing ledger is.
-	keysErr := backupSecretKeys(ctx, env, cfg, db, deployment, keysTo)
+	//
+	// CHECKED AGAIN NOW THE LEDGER'S ARCHIVE EXISTS: it is a directory with an identity
+	// of its own, and whatever led toward it before it was made (a link, a second
+	// spelling of a directory) is compared with it as it is.
+	keysErr := error(nil)
+
+	if keysTo != "" {
+		if _, err := secretKeysDestination(keysTo, dest, cfg.Server.IdentityDir); err != nil {
+			keysErr = err
+		}
+	}
+
+	if keysErr == nil {
+		keysErr = backupSecretKeys(ctx, env, cfg, db, deployment, keysTo)
+	}
 
 	// AFTER THE LOCAL ARCHIVE IS WRITTEN AND VERIFIED, and never instead of it.
 	// A backup nobody can see is not one, so the directory is always there before
@@ -294,7 +321,7 @@ func secretKeysDestination(given, dest, identityDir string) (string, error) {
 		return "", fmt.Errorf("resolve --secret-keys-to %s: %w", given, err)
 	}
 
-	if err := app.CheckKeyArchiveDestination(keysTo, dest, identityDir); err != nil {
+	if err := app.CheckKeyArchiveDestination(keysTo, identityDir, dest, localBackupDir); err != nil {
 		return "", fmt.Errorf("--secret-keys-to: %w", err)
 	}
 

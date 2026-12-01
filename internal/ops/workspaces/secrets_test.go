@@ -12,11 +12,13 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/app"
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/durablefile"
 	"github.com/junioryono/billet/internal/secretkeys"
 	"github.com/junioryono/billet/internal/state"
 	"github.com/junioryono/billet/internal/workspacesecret"
@@ -392,7 +394,8 @@ func TestAnotherDeploymentsKeyArchiveIsRefused(t *testing.T) {
 	foreign := t.TempDir()
 	if err := os.WriteFile(filepath.Join(foreign, secretkeys.ArchiveManifestName), []byte(`{"kind":"`+
 		secretkeys.ArchiveKind+`","schema":1,"deployment":"fedcba9876543210fedcba9876543210",`+
-		`"created_at":"2026-11-30T00:00:00Z","keys":[{"id":"`+strings.Repeat("a", 32)+`","sha256":"x","size":1}]}`),
+		`"created_at":"2026-11-30T00:00:00Z","keys":[{"id":"`+strings.Repeat("a", 32)+`","sha256":"x","size":1,`+
+		`"fingerprint":"`+strings.Repeat("e", 64)+`"}]}`),
 		0o600); err != nil {
 		t.Fatalf("write: %v", err)
 	}
@@ -449,5 +452,149 @@ func snapshotLedger(t *testing.T, cfgPath, dest string) {
 
 	if err := db.SnapshotInto(t.Context(), dest); err != nil {
 		t.Fatalf("SnapshotInto: %v", err)
+	}
+}
+
+// A KEY FILE HOLDING ANOTHER KEY UNDER THE LEDGER'S ID IS USED BY NOTHING: the control
+// plane's ring opens no value under it, an export archives nothing, and a rotation
+// writes no new key past it.
+func TestASwappedKeyFileIsUsedByNothing(t *testing.T) {
+	cfgPath, stateDir := keyHostConfig(t, "")
+
+	if out, err := runKeys(t, "secrets", "key", "init", "--config", cfgPath); err != nil {
+		t.Fatalf("key init: %v\n%s", err, out)
+	}
+
+	secretID := sealOne(t, cfgPath, "v")
+
+	current, _, err := secretkeys.Present(secretkeys.Dir(stateDir))
+	if err != nil || len(current) != 1 {
+		t.Fatalf("the keys: %v %v", current, err)
+	}
+
+	other, err := secretkeys.NewKey()
+	if err != nil {
+		t.Fatalf("key: %v", err)
+	}
+
+	body, err := secretkeys.Encode(keysDeployment, current[0], other)
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(secretkeys.Dir(stateDir), secretkeys.FileName(current[0])), body,
+		0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	if _, err := openStored(t, cfgPath, secretID); !errors.Is(err, secretkeys.ErrKeyMismatch) {
+		t.Errorf("a value opened through a swapped key file: %v, want ErrKeyMismatch", err)
+	}
+
+	to := filepath.Join(t.TempDir(), "keys")
+
+	if out, err := runKeys(t, "secrets", "key", "export", "--config", cfgPath, "--to", to); !errors.Is(err,
+		secretkeys.ErrKeyMismatch) {
+		t.Errorf("an export of a swapped key file: %v\n%s", err, out)
+	}
+
+	if entries, err := os.ReadDir(to); err == nil && len(entries) != 0 {
+		t.Errorf("a refused export wrote %v", entries)
+	}
+
+	if out, err := runKeys(t, "secrets", "key", "rotate", "--config", cfgPath); !errors.Is(err,
+		app.ErrSecretKeyNotHeld) {
+		t.Errorf("a rotation past a swapped key file: %v\n%s", err, out)
+	}
+
+	if after, _, err := secretkeys.Present(secretkeys.Dir(stateDir)); err != nil || len(after) != 1 ||
+		after[0] != current[0] {
+		t.Errorf("a refused rotation left key files %v (%v); want only %s", after, err, current[0])
+	}
+}
+
+// AN ARCHIVE WHOSE KEY IS NOT THE ONE THE LEDGER FINGERPRINTED IS NOT IMPORTED, though
+// it is a whole archive of this deployment's, consistent with itself.
+func TestAnImportOfAnotherKeyUnderTheLedgersIDIsRefused(t *testing.T) {
+	cfgPath, stateDir := keyHostConfig(t, "")
+
+	if out, err := runKeys(t, "secrets", "key", "init", "--config", cfgPath); err != nil {
+		t.Fatalf("key init: %v\n%s", err, out)
+	}
+
+	current, _, err := secretkeys.Present(secretkeys.Dir(stateDir))
+	if err != nil || len(current) != 1 {
+		t.Fatalf("the keys: %v %v", current, err)
+	}
+
+	// A FORGED ARCHIVE: another key under the ledger's id, every digest and
+	// fingerprint in it its own.
+	forger := secretkeys.Dir(t.TempDir())
+
+	other, err := secretkeys.NewKey()
+	if err != nil {
+		t.Fatalf("key: %v", err)
+	}
+
+	if err := secretkeys.Install(durablefile.Installer{}, forger, keysDeployment, current[0], other); err != nil {
+		t.Fatalf("install: %v", err)
+	}
+
+	forged, _, _, err := secretkeys.WriteArchive(durablefile.Installer{}, forger, keysDeployment,
+		[]secretkeys.Want{{ID: current[0], Fingerprint: secretkeys.Fingerprint(keysDeployment, current[0], other),
+			Required: true}}, filepath.Join(t.TempDir(), "forged"), time.Now())
+	if err != nil {
+		t.Fatalf("forge: %v", err)
+	}
+
+	if err := os.Remove(filepath.Join(secretkeys.Dir(stateDir), secretkeys.FileName(current[0]))); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+
+	if out, err := runKeys(t, "secrets", "key", "import", "--config", cfgPath, "--from", forged); !errors.Is(err,
+		secretkeys.ErrKeyMismatch) {
+		t.Errorf("an import of another key under the ledger's id: %v\n%s", err, out)
+	}
+
+	if after, retired, err := secretkeys.Present(secretkeys.Dir(stateDir)); err != nil ||
+		len(after)+len(retired) != 0 {
+		t.Errorf("the refused import wrote %v %v (%v)", after, retired, err)
+	}
+}
+
+// AN EXPORT IS REFUSED WHERE A DEPLOYMENT ARCHIVE ALREADY LIES BELOW IT, and through a
+// link that leads nowhere, which names whatever is made there next.
+func TestAKeyExportIsRefusedAboveALedgerArchiveOrThroughADanglingLink(t *testing.T) {
+	cfgPath, _ := keyHostConfig(t, "")
+
+	if out, err := runKeys(t, "secrets", "key", "init", "--config", cfgPath); err != nil {
+		t.Fatalf("key init: %v\n%s", err, out)
+	}
+
+	above := t.TempDir()
+	deep := filepath.Join(above, "ledger", "2026-11-30")
+
+	if err := os.MkdirAll(deep, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(deep, "manifest.json"), []byte(`{"kind":"billet-deployment-backup"}`),
+		0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	dangling := filepath.Join(t.TempDir(), "keys")
+	if err := os.Symlink(filepath.Join(t.TempDir(), "not-yet"), dangling); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	for name, to := range map[string]string{
+		"above a deployment archive two directories down": above,
+		"through a link that leads nowhere":               filepath.Join(dangling, "x"),
+	} {
+		if out, err := runKeys(t, "secrets", "key", "export", "--config", cfgPath, "--to", to); !errors.Is(err,
+			app.ErrKeyArchivePlacement) {
+			t.Errorf("%s: %v\n%s", name, err, out)
+		}
 	}
 }

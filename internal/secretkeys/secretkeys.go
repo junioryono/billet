@@ -166,6 +166,22 @@ func Fingerprint(deployment, id string, k Key) string {
 	return hex.EncodeToString(m.Sum(nil))
 }
 
+// IsFingerprint reports whether fp is a fingerprint's shape: 64 lowercase hexadecimal
+// digits.
+func IsFingerprint(fp string) bool {
+	if len(fp) != 2*sha256.Size {
+		return false
+	}
+
+	for _, c := range fp {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+
+	return true
+}
+
 // Encode is a key file's contents: the header, the deployment, the id, the key and
 // its fingerprint.
 func Encode(deployment, id string, k Key) ([]byte, error) {
@@ -320,20 +336,15 @@ func readFile(dir, deployment, id string) (Key, []byte, error) {
 	return Key{}, nil, fmt.Errorf("%w: key %s", ErrKeyAbsent, id)
 }
 
-// realDir reports whether dir is a directory, not a link, refusing anything else
-// that is there; an absent dir is answered false.
+// realDir reports whether dir is a directory, not a link, that only its owner
+// reaches, refusing anything else that is there; an absent dir is answered false.
 func realDir(dir string) (bool, error) {
-	info, err := os.Lstat(dir)
-
-	switch {
-	case errors.Is(err, fs.ErrNotExist):
+	if _, err := os.Lstat(dir); errors.Is(err, fs.ErrNotExist) {
 		return false, nil
-	case err != nil:
-		return false, fmt.Errorf("secretkeys: examine %s: %w", dir, err)
-	case info.Mode()&fs.ModeSymlink != 0:
-		return false, fmt.Errorf("secretkeys: %s is a link; the keys' directories are named directly", dir)
-	case !info.IsDir():
-		return false, fmt.Errorf("secretkeys: %s is not a directory", dir)
+	}
+
+	if err := checkDir(dir); err != nil {
+		return false, err
 	}
 
 	return true, nil
@@ -368,15 +379,39 @@ func readOne(path, deployment, id string) (Key, []byte, error) {
 
 // Retire moves a key's file into dir's retired keys, which it creates mode 0700, and
 // commits both directories. It never deletes: a ledger put back over itself can name
-// a key a later rotation retired. A key already retired is no error.
-func Retire(inst durablefile.Installer, dir, deployment, id string) error {
+// a key a later rotation retired. A key already retired is no error. Whichever name
+// holds it, the file is held to fingerprint, the ledger's record of the key, before
+// anything is linked or removed, and both directories are real ones: a link where one
+// should be is refused, never followed.
+func Retire(inst durablefile.Installer, dir, deployment, id, fingerprint string) error {
 	if err := CheckID(id); err != nil {
+		return err
+	}
+
+	if present, err := realDir(dir); err != nil || !present {
+		if err == nil {
+			err = fmt.Errorf("%w: key %s: no key directory is here", ErrKeyAbsent, id)
+		}
+
 		return err
 	}
 
 	retired := filepath.Join(dir, RetiredName)
 	if err := EnsureDir(inst, retired); err != nil {
 		return err
+	}
+
+	recorded := func(path string) error {
+		k, _, err := readOne(path, deployment, id)
+		if err != nil {
+			return err
+		}
+
+		if !hmac.Equal([]byte(Fingerprint(deployment, id, k)), []byte(fingerprint)) {
+			return fmt.Errorf("%w: key %s", ErrKeyMismatch, id)
+		}
+
+		return nil
 	}
 
 	from, to := filepath.Join(dir, FileName(id)), filepath.Join(retired, FileName(id))
@@ -392,25 +427,33 @@ func Retire(inst durablefile.Installer, dir, deployment, id string) error {
 	case fromErr != nil && toErr != nil:
 		return fmt.Errorf("%w: key %s is neither current nor retired here", ErrKeyAbsent, id)
 	case fromErr != nil:
-		// ALREADY RETIRED, and proved so by reading it as this deployment's key, not by
-		// finding a name.
-		if _, _, err := readOne(to, deployment, id); err != nil {
-			return fmt.Errorf("secretkeys: the retired key %s does not read as this deployment's key: %w", id, err)
+		// ALREADY RETIRED, and proved so by reading it as the key the ledger recorded,
+		// not by finding a name.
+		if err := recorded(to); err != nil {
+			return fmt.Errorf("secretkeys: the retired key %s is not the key the ledger recorded: %w", id, err)
 		}
 
 		return inst.SyncDirectory(retired)
+	case !fromInfo.Mode().IsRegular():
+		return fmt.Errorf("secretkeys: key %s's current name is not a regular file; nothing is moved", id)
 	case toErr == nil && !os.SameFile(fromInfo, toInfo):
 		return fmt.Errorf("secretkeys: key %s is both current and retired as two different files; neither is "+
 			"moved", id)
-	case toErr == nil:
-		// A RETIREMENT CUT SHORT after its link: both names are the one file, so the
-		// link is committed again and the current name goes, as the first run meant.
+	}
+
+	if err := recorded(from); err != nil {
+		return fmt.Errorf("secretkeys: key %s is not the key the ledger recorded, and is not moved: %w", id, err)
+	}
+
+	// A RETIREMENT CUT SHORT after its link has both names on the one file, so the link
+	// is only committed again and the current name goes, as the first run meant.
+	// Otherwise A HARD LINK, NOT A RENAME, so nothing is replaced and the key is never
+	// without a name: the link is made and committed before the old name goes.
+	if toErr == nil {
 		if err := inst.SyncDirectory(retired); err != nil {
 			return fmt.Errorf("secretkeys: commit the retired key %s: %w", id, err)
 		}
-	default:
-		// A HARD LINK, NOT A RENAME, so nothing is replaced and the key is never without
-		// a name: the link is made and committed before the old name goes.
+	} else {
 		if err := os.Link(from, to); err != nil {
 			return fmt.Errorf("secretkeys: retire key %s: %w", id, err)
 		}
@@ -722,6 +765,10 @@ func (r Ring) RewrapDataKey(place workspacesecret.DataKeyPlace, wrapped, toKeyID
 }
 
 // SealValue seals v under the data key wrapped for dataKey, for the place.
+//
+// THE KEY-ENCRYPTION KEY'S FILE IS READ AGAIN, as WrapNewDataKey's is: a new value is
+// sealed only under a key whose file is here now and is the key the ledger recorded,
+// never under one the ring held after its only copy went.
 func (r Ring) SealValue(dataKey workspacesecret.DataKeyPlace, wrapped string, place workspacesecret.ValuePlace,
 	v workspacesecret.Value,
 ) (string, error) {
@@ -729,7 +776,12 @@ func (r Ring) SealValue(dataKey workspacesecret.DataKeyPlace, wrapped string, pl
 		return "", errors.New("secretkeys: a value is sealed only under its own scope's data key")
 	}
 
-	dek, err := r.dataKey(dataKey, wrapped)
+	kek, err := r.read(dataKey.KeyID)
+	if err != nil {
+		return "", err
+	}
+
+	dek, err := UnwrapDataKey(kek, r.deployment, dataKey, wrapped)
 	if err != nil {
 		return "", err
 	}

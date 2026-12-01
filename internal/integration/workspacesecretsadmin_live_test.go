@@ -101,6 +101,10 @@ func TestLiveWorkspaceSecretsAdminProof(t *testing.T) {
 		defer cancel()
 
 		report.RevokeStatus = probe(revokeCtx, tok.Bearer(), http.MethodDelete, "/installation/token").Status
+
+		if report.RevokeStatus != http.StatusNoContent {
+			t.Errorf("the probe's token was answered %d when revoked, not 204", report.RevokeStatus)
+		}
 	}()
 
 	report.TokenPermissions = tok.Permissions()
@@ -151,8 +155,10 @@ func TestLiveWorkspaceSecretsAdminProof(t *testing.T) {
 			first.Status, first.Permission, repo)
 	}
 
-	if report.RevokeStatus != 0 && report.RevokeStatus != http.StatusNoContent {
-		t.Errorf("the probe's token was answered %d when revoked, not 204", report.RevokeStatus)
+	// AND THE ANSWER NAMES THE USER ASKED ABOUT BY ID, which is what billet's proof
+	// compares; recorded as well as asserted.
+	if first := report.Reads[0]; first.UserID != report.OwnerID {
+		t.Errorf("the permission answer names user %d, and the owner asked about is %d", first.UserID, report.OwnerID)
 	}
 }
 

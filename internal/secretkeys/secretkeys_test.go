@@ -159,16 +159,21 @@ func TestAKeyFileIsReadOnlyAsBilletWroteIt(t *testing.T) {
 	other, _ := newKey(t)
 
 	for name, mutated := range map[string]string{
-		"another header":   strings.Replace(string(body), lines[0], "billet-secret-key/2", 1),
-		"another id":       strings.Replace(string(body), id, other, 1),
-		"upper-case hex":   strings.Replace(string(body), lines[3], strings.ToUpper(lines[3]), 1),
-		"a short key":      strings.Replace(string(body), lines[3], lines[3][:62], 1),
-		"a zero key":       strings.Replace(string(body), lines[3], strings.Repeat("0", 64), 1),
+		"another header": strings.Replace(string(body), lines[0], "billet-secret-key/2", 1),
+		"another id":     strings.Replace(string(body), id, other, 1),
+		"upper-case hex": strings.Replace(string(body), lines[3], strings.ToUpper(lines[3]), 1),
+		"a short key":    strings.Replace(string(body), lines[3], lines[3][:62], 1),
+		"a zero key": strings.Replace(strings.Replace(string(body), lines[3], strings.Repeat("0", 64), 1), lines[4],
+			secretkeys.Fingerprint(deployment, id, secretkeys.Key{}), 1),
 		"a trailing line":  string(body) + "x\n",
 		"no final newline": strings.TrimSuffix(string(body), "\n"),
 	} {
+		// EACH REFUSED BY ITS OWN RULE, never by the fingerprint check behind it, which
+		// a file that is no key's at all must not need.
 		if _, err := secretkeys.Decode([]byte(mutated), deployment, id); err == nil {
 			t.Errorf("%s was decoded", name)
+		} else if errors.Is(err, secretkeys.ErrKeyMismatch) {
+			t.Errorf("%s was refused only by its fingerprint: %v", name, err)
 		} else if strings.Contains(err.Error(), lines[3]) {
 			t.Errorf("%s: the refusal quoted the key: %v", name, err)
 		}
@@ -198,8 +203,9 @@ func TestARetiredKeyStillOpensWhatItWrapped(t *testing.T) {
 	t.Parallel()
 
 	dir, id, k := installed(t)
+	fp := secretkeys.Fingerprint(deployment, id, k)
 
-	if err := secretkeys.Retire(durablefile.Installer{}, dir, deployment, id); err != nil {
+	if err := secretkeys.Retire(durablefile.Installer{}, dir, deployment, id, fp); err != nil {
 		t.Fatalf("retire: %v", err)
 	}
 
@@ -218,8 +224,54 @@ func TestARetiredKeyStillOpensWhatItWrapped(t *testing.T) {
 	}
 
 	// AGAIN IS NOTHING.
-	if err := secretkeys.Retire(durablefile.Installer{}, dir, deployment, id); err != nil {
+	if err := secretkeys.Retire(durablefile.Installer{}, dir, deployment, id, fp); err != nil {
 		t.Errorf("a second retirement: %v", err)
+	}
+
+	// UNLESS THE RETIRED FILE IS NOT THE KEY THE LEDGER RECORDED: an already-retired key
+	// is proved by reading it as that key, not by finding a name.
+	if err := secretkeys.Retire(durablefile.Installer{}, dir, deployment, id,
+		strings.Repeat("e", 64)); !errors.Is(err, secretkeys.ErrKeyMismatch) {
+		t.Errorf("a retired file the ledger recorded differently: %v, want ErrKeyMismatch", err)
+	}
+}
+
+// A KEY IS MOVED ASIDE ONLY AS THE KEY THE LEDGER RECORDED, and only within real
+// directories: a file holding another key stays where it is, and a key directory that
+// is a link is refused, never followed.
+func TestARetirementMovesOnlyTheRecordedKeyWithinRealDirectories(t *testing.T) {
+	t.Parallel()
+
+	dir, id, _ := installed(t)
+
+	if err := secretkeys.Retire(durablefile.Installer{}, dir, deployment, id,
+		strings.Repeat("e", 64)); !errors.Is(err, secretkeys.ErrKeyMismatch) {
+		t.Errorf("retiring a file the ledger recorded differently: %v, want ErrKeyMismatch", err)
+	}
+
+	if _, err := os.Lstat(filepath.Join(dir, secretkeys.FileName(id))); err != nil {
+		t.Errorf("the refused key was moved: %v", err)
+	}
+
+	if _, err := os.Lstat(filepath.Join(dir, secretkeys.RetiredName, secretkeys.FileName(id))); !errors.Is(err,
+		fs.ErrNotExist) {
+		t.Errorf("the refused key was linked aside: %v", err)
+	}
+
+	actual, lid, lk := installed(t)
+	linked := secretkeys.Dir(t.TempDir())
+
+	if err := os.Symlink(actual, linked); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	if err := secretkeys.Retire(durablefile.Installer{}, linked, deployment, lid,
+		secretkeys.Fingerprint(deployment, lid, lk)); err == nil || !strings.Contains(err.Error(), "is a link") {
+		t.Errorf("retiring through a linked key directory: %v, want the link refused", err)
+	}
+
+	if _, err := os.Lstat(filepath.Join(actual, secretkeys.RetiredName)); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("a refused retirement made the retired directory through the link: %v", err)
 	}
 }
 
@@ -582,6 +634,14 @@ func TestARingRefusesAKeyFileTheLedgerDidNotRecord(t *testing.T) {
 		t.Errorf("a ledger that could not be asked: %v, want a refusal that is not absence", err)
 	}
 
+	// A STATED FINGERPRINT HOLDS THE FILE AS THE LEDGER'S WOULD: a wrong one refuses.
+	stated := secretkeys.NewRing(identity, deployment, nil)
+	stated.Expect(id, secretkeys.Fingerprint(deployment, id, other))
+
+	if _, err := stated.Key(id); !errors.Is(err, secretkeys.ErrKeyMismatch) {
+		t.Errorf("a key file other than the one whose fingerprint was stated: %v, want ErrKeyMismatch", err)
+	}
+
 	unasked.Expect(id, secretkeys.Fingerprint(deployment, id, k))
 
 	if _, err := unasked.Key(id); err != nil {
@@ -652,7 +712,7 @@ func TestNoKeyIsRendered(t *testing.T) {
 func TestAKeyBehindALinkOrUnreadableWhenRetiredIsNotAbsent(t *testing.T) {
 	t.Parallel()
 
-	dir, id, _ := installed(t)
+	dir, id, k := installed(t)
 
 	linkedIdentity := t.TempDir()
 	if err := os.Symlink(dir, secretkeys.Dir(linkedIdentity)); err != nil {
@@ -674,7 +734,8 @@ func TestAKeyBehindALinkOrUnreadableWhenRetiredIsNotAbsent(t *testing.T) {
 		t.Errorf("a key read through a dangling link: %v, want a refusal that is not absence", err)
 	}
 
-	if err := secretkeys.Retire(durablefile.Installer{}, dir, deployment, id); err != nil {
+	if err := secretkeys.Retire(durablefile.Installer{}, dir, deployment, id,
+		secretkeys.Fingerprint(deployment, id, k)); err != nil {
 		t.Fatalf("retire: %v", err)
 	}
 
@@ -704,7 +765,8 @@ func TestARetirementCutShortIsFinishedAndTwoFilesAreRefused(t *testing.T) {
 		t.Fatalf("link: %v", err)
 	}
 
-	if err := secretkeys.Retire(durablefile.Installer{}, dir, deployment, id); err != nil {
+	if err := secretkeys.Retire(durablefile.Installer{}, dir, deployment, id,
+		secretkeys.Fingerprint(deployment, id, k)); err != nil {
 		t.Fatalf("finish the retirement: %v", err)
 	}
 
@@ -717,7 +779,7 @@ func TestARetirementCutShortIsFinishedAndTwoFilesAreRefused(t *testing.T) {
 		t.Errorf("the finished retirement's key: %v", err)
 	}
 
-	two, otherID, _ := installed(t)
+	two, otherID, otherCurrent := installed(t)
 	if err := os.Mkdir(filepath.Join(two, secretkeys.RetiredName), 0o700); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
@@ -734,8 +796,10 @@ func TestARetirementCutShortIsFinishedAndTwoFilesAreRefused(t *testing.T) {
 		t.Fatalf("write: %v", err)
 	}
 
-	if err := secretkeys.Retire(durablefile.Installer{}, two, deployment, otherID); err == nil {
-		t.Error("two different files under the current and the retired name were retired over")
+	if err := secretkeys.Retire(durablefile.Installer{}, two, deployment, otherID,
+		secretkeys.Fingerprint(deployment, otherID, otherCurrent)); err == nil ||
+		!strings.Contains(err.Error(), "two different files") {
+		t.Errorf("two different files under the current and the retired name: %v, want them refused", err)
 	}
 
 	if _, err := os.Lstat(filepath.Join(two, secretkeys.FileName(otherID))); err != nil {
@@ -743,7 +807,7 @@ func TestARetirementCutShortIsFinishedAndTwoFilesAreRefused(t *testing.T) {
 	}
 
 	missing, _ := newKey(t)
-	if err := secretkeys.Retire(durablefile.Installer{}, two, deployment, missing); !errors.Is(err,
+	if err := secretkeys.Retire(durablefile.Installer{}, two, deployment, missing, strings.Repeat("e", 64)); !errors.Is(err,
 		secretkeys.ErrKeyAbsent) {
 		t.Errorf("retiring a key no file holds: %v, want ErrKeyAbsent", err)
 	}

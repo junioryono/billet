@@ -269,8 +269,8 @@ func runLocalRestore(ctx context.Context, env cli.Env, o restoreOptions) error {
 	// THE KEYS ONLY ONTO A COMPLETE RESTORE, under the exclusion it still holds; and
 	// their failure is kept apart from the restore's, which is finished and correct
 	// whatever happens here (--abandon is no answer to a key that did not import).
-	if err == nil && o.secretKeys != "" {
-		importRestoredSecretKeys(ctx, env, cfg, acc, archive.Manifest.DeploymentID, keyArchive)
+	if err == nil {
+		restoredSecretKeys(ctx, env, cfg, acc, archive.Manifest.DeploymentID, keyArchive, o.secretKeys != "")
 	}
 
 	if rerr := acc.Release(); rerr != nil {
@@ -287,49 +287,80 @@ func runLocalRestore(ctx context.Context, env cli.Env, o restoreOptions) error {
 
 	printRestored(env, archive, target, res)
 
-	if o.secretKeys == "" {
-		fmt.Fprintf(env.Stdout, "\nnote     no --secret-keys was given: if this deployment's ledger names workspace "+
-			"secret keys, it opens\n         none of their values until `billet workspaces secrets key import` puts "+
-			"them back\n")
-	}
-
 	return nil
 }
 
-// importRestoredSecretKeys installs the key archive verified before the restore
-// beside the deployment it just completed, each key held to the fingerprint the
-// restored ledger recorded, hands what it touched to the service account, and says
-// which keys the restored ledger names that this host still lacks.
+// restoredSecretKeys follows a completed restore: given the key archive verified
+// before it (imported is true), it installs those keys, each held to what the
+// restored ledger recorded, and hands what it touched to the service account; given
+// none, it only looks. Either way it says which keys the restored ledger names that
+// this host does not hold as recorded.
 //
 // IT REPORTS AND NEVER RETURNS A FAILURE, as the ownership repair does: the restore
 // is finished and correct, and a failure here read as a failed restore leads to
 // --abandon, which removes what the restore installed. What is left to do is said.
-func importRestoredSecretKeys(ctx context.Context, env cli.Env, cfg *config.Config, acc *hostauthority.Access,
-	deployment string, archive secretkeys.Archive,
+//
+// IT CHANGES NOTHING OF THE LEDGER: the registry is peeked (app.PeekSecretKeys), never
+// read through an open that migrates or raises the release watermark, so the ledger
+// the control plane first starts on is the one the restore put back. A ledger of an
+// older schema is the control plane's to migrate, and its keys are compared, and
+// imported, after it.
+func restoredSecretKeys(ctx context.Context, env cli.Env, cfg *config.Config, acc *hostauthority.Access,
+	deployment string, archive secretkeys.Archive, imported bool,
 ) {
 	stateDir := cfg.Server.IdentityDir
 
+	later := "`billet workspaces secrets key status`"
+	if imported {
+		later = "`billet workspaces secrets key import --from " + archive.Path + "`"
+	}
+
+	keys, behind, err := app.PeekSecretKeys(ctx, cfg)
+
+	switch {
+	case err != nil:
+		fmt.Fprintf(env.Stdout, "\nWARN     the restore is COMPLETE; the restored ledger's workspace secret keys could "+
+			"not be read to compare with this host's (%v). Run %s once the control plane has started\n", err, later)
+
+		return
+	case behind:
+		if imported {
+			fmt.Fprintf(env.Stdout, "\nWARN     the restore is COMPLETE; the workspace secrets' keys were not imported, "+
+				"because the restored ledger is at an older schema, which the control plane migrates when it first "+
+				"starts. Run %s then\n", later)
+		}
+
+		return
+	case len(keys) == 0 && !imported:
+		return
+	}
+
 	fmt.Fprintln(env.Stdout)
 
-	a, _, closeDB, err := app.OpenOperatorWith(ctx, cfg)
-	if err != nil {
-		fmt.Fprintf(env.Stdout, "WARN     the restore is COMPLETE; the workspace secrets' keys were not imported, "+
-			"because the restored ledger could not be opened to check them against (%v). Run `billet workspaces "+
-			"secrets key import --from %s`\n", err, archive.Path)
-
-		return
+	if imported {
+		importRestored(env, acc, stateDir, deployment, archive, app.LedgerKeysOf(keys))
 	}
-	defer closeDB()
 
-	ledger, err := app.LedgerFingerprints(ctx, a)
+	report, err := app.CompareSecretKeys(keys, stateDir, deployment)
 	if err != nil {
-		fmt.Fprintf(env.Stdout, "WARN     the restore is COMPLETE; the workspace secrets' keys were not imported, "+
-			"because the restored ledger's keys could not be read (%v). Run `billet workspaces secrets key import "+
-			"--from %s`\n", err, archive.Path)
+		fmt.Fprintf(env.Stdout, "WARN     could not compare the restored ledger's keys with this host's: %v\n", err)
 
 		return
 	}
 
+	for _, k := range report.Blocking() {
+		fmt.Fprintf(env.Stdout, "WARN     the restored ledger names key %s (%s), which this host does not hold as "+
+			"recorded (%v): no value sealed under it opens here until an archive holding it is imported\n", k.Key.ID,
+			k.Key.State, k.Held)
+	}
+}
+
+// importRestored installs a verified key archive into a restored deployment and
+// hands what it touched to the service account, reporting, never returning, what
+// failed.
+func importRestored(env cli.Env, acc *hostauthority.Access, stateDir, deployment string, archive secretkeys.Archive,
+	ledger map[string]secretkeys.LedgerKey,
+) {
 	got, err := app.ImportSecretKeys(stateDir, deployment, archive, ledger)
 
 	dirs, files := app.SecretKeyArtefacts(stateDir, got.Touched())
@@ -349,19 +380,6 @@ func importRestoredSecretKeys(ctx context.Context, env cli.Env, cfg *config.Conf
 	if err != nil {
 		fmt.Fprintf(env.Stdout, "WARN     the restore is COMPLETE; the workspace secrets' keys were not all imported: "+
 			"%v. Run `billet workspaces secrets key import --from %s` once the cause is fixed\n", err, archive.Path)
-	}
-
-	report, err := app.ReadSecretKeys(ctx, a, stateDir, deployment)
-	if err != nil {
-		fmt.Fprintf(env.Stdout, "WARN     could not compare the restored ledger's keys with this host's: %v\n", err)
-
-		return
-	}
-
-	for _, k := range report.Blocking() {
-		fmt.Fprintf(env.Stdout, "WARN     the restored ledger names key %s (%s), which this host does not hold as "+
-			"recorded (%v): no value sealed under it opens here until an archive holding it is imported\n", k.Key.ID,
-			k.Key.State, k.Held)
 	}
 }
 

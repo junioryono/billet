@@ -2,11 +2,13 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -14,7 +16,9 @@ import (
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/deployarchive"
 	"github.com/junioryono/billet/internal/durablefile"
+	"github.com/junioryono/billet/internal/regularfile"
 	"github.com/junioryono/billet/internal/secretkeys"
+	"github.com/junioryono/billet/internal/state"
 )
 
 // The custody of workspace secrets' keys (#1008): the ledger names each
@@ -66,6 +70,10 @@ func SecretKeyRing(ctx context.Context, cfg *config.Config, deployment string, a
 }
 
 // LedgerFingerprints is the fingerprint the ledger recorded for every key it names.
+//
+// READ APART FROM ANY TRANSACTION THE RING SERVES: a ring asked inside a write reads
+// the ledger through its reader pool, which is sound because a fingerprint, once
+// recorded, is never changed by any query billet has.
 func LedgerFingerprints(ctx context.Context, a *alloc.Allocator) (map[string]string, error) {
 	keys, err := a.SecretKeys(ctx)
 	if err != nil {
@@ -78,6 +86,91 @@ func LedgerFingerprints(ctx context.Context, a *alloc.Allocator) (map[string]str
 	}
 
 	return out, nil
+}
+
+// LedgerKeys is what the ledger recorded of every key it names, for an import: its
+// fingerprint, and whether it is retired.
+func LedgerKeys(ctx context.Context, a *alloc.Allocator) (map[string]secretkeys.LedgerKey, error) {
+	keys, err := a.SecretKeys(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	return LedgerKeysOf(keys), nil
+}
+
+// LedgerKeysOf is LedgerKeys over a registry already read.
+func LedgerKeysOf(keys []alloc.SecretKey) map[string]secretkeys.LedgerKey {
+	out := make(map[string]secretkeys.LedgerKey, len(keys))
+	for _, k := range keys {
+		out[k.ID] = secretkeys.LedgerKey{Fingerprint: k.Fingerprint, Retired: k.State == alloc.SecretKeyRetired}
+	}
+
+	return out
+}
+
+// PeekSecretKeys reads the ledger's registry of keys without opening the ledger as
+// anything that creates, locks, claims, migrates or writes, for a restore that has just
+// put a ledger back and must not change it before its first start. behind is a ledger
+// of an older schema, which the control plane migrates at that start and whose
+// registry is not read here.
+func PeekSecretKeys(ctx context.Context, cfg *config.Config) ([]alloc.SecretKey, bool, error) {
+	var (
+		applied []state.AppliedMigration
+		records []state.SecretKeyRecord
+	)
+
+	if cfg.Server.LedgerBackend() == config.StatePostgres {
+		dsn, err := LedgerDSN(cfg)
+		if err != nil {
+			return nil, false, err
+		}
+
+		peeked, err := state.PeekPostgresLedger(ctx, dsn)
+		if err != nil {
+			return nil, false, err
+		}
+
+		if applied = peeked.Migrations; !atSchema(applied) {
+			return nil, true, nil
+		}
+
+		if records, err = state.PeekPostgresSecretKeys(ctx, dsn); err != nil {
+			return nil, false, err
+		}
+	} else {
+		path := state.LedgerPath(cfg.Server.IdentityDir)
+
+		peeked, err := state.PeekMigrations(ctx, path)
+		if err != nil {
+			return nil, false, err
+		}
+
+		if applied = peeked; !atSchema(applied) {
+			return nil, true, nil
+		}
+
+		if records, err = state.PeekSecretKeys(ctx, path); err != nil {
+			return nil, false, err
+		}
+	}
+
+	keys := make([]alloc.SecretKey, 0, len(records))
+	for _, r := range records {
+		keys = append(keys, alloc.SecretKey{ID: r.ID, Fingerprint: r.Fingerprint, State: alloc.SecretKeyState(r.State)})
+	}
+
+	return keys, false, nil
+}
+
+// atSchema reports whether applied reaches this billet's schema.
+func atSchema(applied []state.AppliedMigration) bool {
+	newest := 0
+	for _, m := range applied {
+		newest = max(newest, m.Version)
+	}
+
+	return newest >= state.LatestSchemaVersion()
 }
 
 // heldAsRecorded reads a key the ledger names and holds it to the ledger's
@@ -112,9 +205,12 @@ func currentKey(ctx context.Context, a *alloc.Allocator) (alloc.SecretKey, error
 
 // MintSecretKey makes the ledger's first key-encryption key when it has none, and
 // answers the current key's id, whether this call made it, and the key files it
-// wrote. A current key this host does not hold as the ledger recorded it is
-// ErrSecretKeyNotHeld, never answered by minting. A registration that loses a race
-// to another leaves its file, unnamed and never removed, and answers the winner.
+// touched: written, or the current key's proved held here, whose ownership a
+// privileged caller repairs too (a run that died between naming a key and handing it
+// back left it root's). A current key this host does not hold as the ledger recorded
+// it is ErrSecretKeyNotHeld, never answered by minting. A registration that loses a
+// race to another leaves its file, unnamed and never removed, and answers the winner
+// only once the winner is proved held here too.
 func MintSecretKey(ctx context.Context, a *alloc.Allocator, identityDir, deployment, by string) (string, bool,
 	[]string, error,
 ) {
@@ -126,23 +222,26 @@ func MintSecretKey(ctx context.Context, a *alloc.Allocator, identityDir, deploym
 			return current.ID, false, nil, fmt.Errorf("%w: key %s: %w", ErrSecretKeyNotHeld, current.ID, herr)
 		}
 
-		return current.ID, false, nil, nil
+		return current.ID, false, []string{current.ID}, nil
 	case !errors.Is(err, alloc.ErrNoSecretKey):
 		return "", false, nil, err
 	}
 
 	id, fp, err := installNewKey(identityDir, deployment)
 	if err != nil {
-		return "", false, nil, err
+		return "", false, touchedOnFailure(id), err
 	}
 
 	wrote := []string{id}
 
 	if err := a.RegisterSecretKey(ctx, id, fp, by); err != nil {
-		if errors.Is(err, alloc.ErrSecretKeyRefused) {
-			if winner, cerr := currentKey(ctx, a); cerr == nil {
-				return winner.ID, false, wrote, nil
+		if winner, cerr := currentKey(ctx, a); errors.Is(err, alloc.ErrSecretKeyRefused) && cerr == nil {
+			if herr := heldAsRecorded(identityDir, deployment, winner); herr != nil {
+				return winner.ID, false, wrote, fmt.Errorf("%w: key %s, made by another run: %w", ErrSecretKeyNotHeld,
+					winner.ID, herr)
 			}
+
+			return winner.ID, false, append(wrote, winner.ID), nil
 		}
 
 		return "", false, wrote, fmt.Errorf("key %s is written to %s and not named by the ledger: %w", id,
@@ -150,6 +249,15 @@ func MintSecretKey(ctx context.Context, a *alloc.Allocator, identityDir, deploym
 	}
 
 	return id, true, wrote, nil
+}
+
+// touchedOnFailure is the key a failed install published anyway, for its hand-back.
+func touchedOnFailure(id string) []string {
+	if id == "" {
+		return nil
+	}
+
+	return []string{id}
 }
 
 // RotateSecretKey makes a new key-encryption key current, re-wrapping every data key
@@ -171,12 +279,12 @@ func RotateSecretKey(ctx context.Context, a *alloc.Allocator, ring secretkeys.Ri
 
 	id, fp, err := installNewKey(identityDir, ring.Deployment())
 	if err != nil {
-		return "", 0, nil, err
+		return "", 0, touchedOnFailure(id), err
 	}
 
 	ring.Expect(id, fp)
 
-	n, err := a.RotateSecretKey(ctx, id, fp, by, ring)
+	n, err := a.RotateSecretKey(ctx, current.ID, id, fp, by, ring)
 	if err != nil {
 		return id, 0, []string{id}, fmt.Errorf("key %s is written to %s and not named by the ledger: %w", id,
 			secretkeys.Dir(identityDir), err)
@@ -193,7 +301,12 @@ func RetireSecretKey(ctx context.Context, a *alloc.Allocator, identityDir, deplo
 		return false, err
 	}
 
-	err := secretkeys.Retire(durablefile.Installer{}, secretkeys.Dir(identityDir), deployment, id)
+	fingerprints, err := LedgerFingerprints(ctx, a)
+	if err != nil {
+		return false, err
+	}
+
+	err = secretkeys.Retire(durablefile.Installer{}, secretkeys.Dir(identityDir), deployment, id, fingerprints[id])
 	if errors.Is(err, secretkeys.ErrKeyAbsent) {
 		return false, nil
 	}
@@ -201,6 +314,9 @@ func RetireSecretKey(ctx context.Context, a *alloc.Allocator, identityDir, deplo
 	return err == nil, err
 }
 
+// installNewKey writes a new key's file and answers its id and fingerprint. A failure
+// answers the id still when the file was published before it failed, so the caller
+// hands it back.
 func installNewKey(identityDir, deployment string) (string, string, error) {
 	id, err := secretkeys.NewID()
 	if err != nil {
@@ -212,7 +328,13 @@ func installNewKey(identityDir, deployment string) (string, string, error) {
 		return "", "", err
 	}
 
-	if err := secretkeys.Install(durablefile.Installer{}, secretkeys.Dir(identityDir), deployment, id, k); err != nil {
+	dir := secretkeys.Dir(identityDir)
+
+	if err := secretkeys.Install(durablefile.Installer{}, dir, deployment, id, k); err != nil {
+		if body, eerr := secretkeys.Encode(deployment, id, k); eerr == nil && secretkeys.Published(dir, id, body) {
+			return id, "", err
+		}
+
 		return "", "", err
 	}
 
@@ -276,6 +398,11 @@ func ReadSecretKeys(ctx context.Context, a *alloc.Allocator, identityDir, deploy
 		return SecretKeysReport{}, err
 	}
 
+	return CompareSecretKeys(keys, identityDir, deployment)
+}
+
+// CompareSecretKeys is ReadSecretKeys over a registry already read.
+func CompareSecretKeys(keys []alloc.SecretKey, identityDir, deployment string) (SecretKeysReport, error) {
 	var out SecretKeysReport
 
 	named := map[string]bool{}
@@ -324,32 +451,45 @@ func ArchiveSecretKeys(ctx context.Context, a *alloc.Allocator, identityDir, dep
 }
 
 // ImportSecretKeys installs a verified key archive's keys under identityDir, each
-// held to the fingerprint the ledger recorded where the ledger names it, for a
-// command that holds the identity directory's exclusion.
-func ImportSecretKeys(identityDir, deployment string, archive secretkeys.Archive, ledger map[string]string) (
-	secretkeys.ImportResult, error,
-) {
+// held to the fingerprint the ledger recorded where the ledger names it and a retired
+// one among the retired keys, for a command that holds the identity directory's
+// exclusion.
+func ImportSecretKeys(identityDir, deployment string, archive secretkeys.Archive,
+	ledger map[string]secretkeys.LedgerKey,
+) (secretkeys.ImportResult, error) {
 	return secretkeys.Import(durablefile.Installer{}, secretkeys.Dir(identityDir), deployment, archive, ledger)
 }
 
-// SecretKeyArtefacts names, relative to the identity directory, the key directories
-// and the files of ids that are there: what a privileged key command hands back to
-// the service account.
+// SecretKeyArtefacts names, relative to the identity directory, the files of ids that
+// are there and the key directories that hold them: what a privileged key command
+// hands back to the service account. Nothing touched names nothing, and only a real
+// directory and a regular file are named, so a hand-back never opens what billet did
+// not make (a FIFO where a directory should be, for one).
 func SecretKeyArtefacts(identityDir string, ids []string) ([]string, []string) {
-	dirs := []string{secretkeys.DirName}
+	var dirs, files []string
+
 	retired := filepath.Join(secretkeys.DirName, secretkeys.RetiredName)
 
-	if _, err := os.Lstat(filepath.Join(identityDir, retired)); err == nil {
-		dirs = append(dirs, retired)
-	}
+	for _, under := range []string{secretkeys.DirName, retired} {
+		var here []string
 
-	var files []string
-
-	for _, id := range ids {
-		for _, under := range []string{secretkeys.DirName, retired} {
+		for _, id := range ids {
 			name := filepath.Join(under, secretkeys.FileName(id))
-			if _, err := os.Lstat(filepath.Join(identityDir, name)); err == nil {
-				files = append(files, name)
+			if info, err := os.Lstat(filepath.Join(identityDir, name)); err == nil && info.Mode().IsRegular() {
+				here = append(here, name)
+			}
+		}
+
+		if len(here) == 0 {
+			continue
+		}
+
+		files = append(files, here...)
+
+		for _, d := range []string{secretkeys.DirName, under} {
+			if info, err := os.Lstat(filepath.Join(identityDir, d)); err == nil && info.IsDir() &&
+				!slices.Contains(dirs, d) {
+				dirs = append(dirs, d)
 			}
 		}
 	}
@@ -362,84 +502,121 @@ func SecretKeyArtefacts(identityDir string, ids []string) ([]string, []string) {
 var ErrKeyArchivePlacement = errors.New("a key archive never travels with the ledger it opens")
 
 // CheckKeyArchiveDestination refuses a key archive's destination that a copy of the
-// ledger's archives, or of the identity directory, would carry: one that is, is
-// inside, or holds ledgerArchive (empty for none); one inside the identity
-// directory; and one that is, or is inside, a deployment archive. Each path is
-// compared as the filesystem resolves it, links in its existing part followed.
-func CheckKeyArchiveDestination(dest, ledgerArchive, identityDir string) error {
+// ledger's archives, or of the identity directory, would carry: one inside the
+// identity directory; one that is, is inside, or holds a path of protect (the ledger
+// archive a backup writes, the packaged collection of them); and one inside any
+// directory that holds a deployment archive, which a copy of that directory carries
+// whole.
+//
+// AS THE FILESYSTEM RESOLVES IT: links in the destination's existing part are followed,
+// and one that leads nowhere is refused, because what it would name is decided by
+// whatever is created there later (a backup's own archive, for one). Each path that
+// exists is compared by its identity, so a second spelling of a directory (a case
+// alias on macOS) is the same directory. A backup checks again once its ledger
+// archive is written, when that archive is a directory with an identity of its own.
+func CheckKeyArchiveDestination(dest, identityDir string, protect ...string) error {
 	resolved, err := resolveExisting(dest)
 	if err != nil {
 		return err
 	}
 
-	for _, other := range []struct{ path, what string }{
-		{ledgerArchive, "the ledger's archive"}, {identityDir, "the identity directory"},
-	} {
-		if other.path == "" {
+	for _, other := range append([]string{identityDir}, protect...) {
+		if other == "" {
 			continue
 		}
 
-		o, err := resolveExisting(other.path)
+		o, err := resolveExisting(other)
 		if err != nil {
 			return err
 		}
 
-		if within(resolved, o) {
-			return fmt.Errorf("%w: %s is inside %s, %s", ErrKeyArchivePlacement, dest, other.what, other.path)
+		if inside(resolved, o) {
+			return fmt.Errorf("%w: %s is inside %s", ErrKeyArchivePlacement, dest, other)
 		}
 
-		if other.what == "the ledger's archive" && within(o, resolved) {
-			return fmt.Errorf("%w: %s holds %s, %s, so a copy of it carries both", ErrKeyArchivePlacement, dest,
-				other.what, other.path)
+		if other != identityDir && inside(o, resolved) {
+			return fmt.Errorf("%w: %s holds %s, so a copy of it carries both", ErrKeyArchivePlacement, dest, other)
 		}
 	}
 
-	for dir := resolved; ; dir = filepath.Dir(dir) {
-		if isDeploymentArchive(dir) {
-			return fmt.Errorf("%w: %s is inside the deployment archive %s", ErrKeyArchivePlacement, dest, dir)
+	// NOR IN, OR AMONG, THE LEDGER'S ARCHIVES: no directory on the destination's way
+	// down holds a deployment archive, the destination itself included.
+	for dir := existingPart(resolved); ; dir = filepath.Dir(dir) {
+		if err := holdsNoDeploymentArchive(dest, dir); err != nil {
+			return err
 		}
 
 		if parent := filepath.Dir(dir); parent == dir {
-			break
+			return nil
 		}
 	}
+}
 
-	// NOR AMONG THE LEDGER'S ARCHIVES: a directory that holds a deployment archive
-	// is one a copy of the backups carries whole.
-	entries, err := os.ReadDir(resolved)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("list %s: %w", dest, err)
+// holdsNoDeploymentArchive refuses dir when it is a deployment archive or holds one.
+func holdsNoDeploymentArchive(dest, dir string) error {
+	if archive, err := isDeploymentArchive(dir); archive || err != nil {
+		return fmt.Errorf("%w: %s is inside %s, a deployment archive or one billet cannot tell is not",
+			ErrKeyArchivePlacement, dest, dir)
+	}
+
+	// A DIRECTORY THIS ACCOUNT CANNOT LIST is not taken for a collection of archives:
+	// every root-owned directory on the way down would refuse an operator's export
+	// otherwise. The packaged backup runs as root, which can.
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil //nolint:nilerr // an unlistable directory is skipped, as said above.
 	}
 
 	for _, e := range entries {
-		if e.IsDir() && isDeploymentArchive(filepath.Join(resolved, e.Name())) {
-			return fmt.Errorf("%w: %s holds the deployment archive %s", ErrKeyArchivePlacement, dest, e.Name())
+		if !e.IsDir() {
+			continue
+		}
+
+		if archive, err := isDeploymentArchive(filepath.Join(dir, e.Name())); archive || err != nil {
+			return fmt.Errorf("%w: %s is inside %s, which holds %s, a deployment archive or one billet cannot tell "+
+				"is not", ErrKeyArchivePlacement, dest, dir, e.Name())
 		}
 	}
 
 	return nil
 }
 
-// isDeploymentArchive reports whether dir holds a deployment archive's manifest.
-func isDeploymentArchive(dir string) bool {
-	if _, err := os.Lstat(filepath.Join(dir, deployarchive.EntryManifest)); err != nil {
-		return false
+// inside reports whether path is dir or below it: by identity where dir exists, so
+// a second spelling of it is the same directory, and by name otherwise.
+func inside(path, dir string) bool {
+	if info, err := os.Stat(dir); err == nil {
+		for p := existingPart(path); ; p = filepath.Dir(p) {
+			if pi, err := os.Stat(p); err == nil && os.SameFile(pi, info) {
+				return true
+			}
+
+			if parent := filepath.Dir(p); parent == p {
+				break
+			}
+		}
 	}
 
-	_, err := deployarchive.ReadIdentity(dir)
-
-	return err == nil
-}
-
-// within reports whether path is dir or below it.
-func within(path, dir string) bool {
 	rel, err := filepath.Rel(dir, path)
 
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
+// existingPart is the longest prefix of path that exists.
+func existingPart(path string) string {
+	for p := path; ; p = filepath.Dir(p) {
+		if _, err := os.Lstat(p); err == nil {
+			return p
+		}
+
+		if parent := filepath.Dir(p); parent == p {
+			return p
+		}
+	}
+}
+
 // resolveExisting is path with its longest existing prefix resolved through every
-// link, and the rest appended as written.
+// link, and the rest appended as written. A link that leads nowhere is refused: what
+// it names is whatever is created there next.
 func resolveExisting(path string) (string, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
@@ -458,6 +635,11 @@ func resolveExisting(path string) (string, error) {
 			return "", fmt.Errorf("resolve %s: %w", dir, err)
 		}
 
+		if _, lerr := os.Lstat(dir); lerr == nil {
+			return "", fmt.Errorf("%w: %s is, or passes through, a link that leads nowhere", ErrKeyArchivePlacement,
+				dir)
+		}
+
 		parent := filepath.Dir(dir)
 		if parent == dir {
 			return abs, nil
@@ -465,4 +647,175 @@ func resolveExisting(path string) (string, error) {
 
 		rest = append([]string{filepath.Base(dir)}, rest...)
 	}
+}
+
+// isDeploymentArchive reports whether dir holds a deployment archive's manifest:
+// one whose kind is a deployment backup's. A manifest that is there and cannot be
+// read is could-not-tell, answered as an error; a key archive's, or any other
+// document's, is no deployment archive.
+func isDeploymentArchive(dir string) (bool, error) {
+	kind, err := manifestKind(dir)
+
+	return kind == deployarchive.Kind, err
+}
+
+// isKeyArchive reports whether dir holds a key archive's manifest, staged or
+// published.
+func isKeyArchive(dir string) (bool, error) {
+	kind, err := manifestKind(dir)
+
+	return kind == secretkeys.ArchiveKind, err
+}
+
+// manifestKind is the kind a manifest in dir names: empty for none there, or in a
+// directory this account cannot search, or one that is no JSON document, and an error
+// for one that is there and cannot be read.
+func manifestKind(dir string) (string, error) {
+	path := filepath.Join(dir, deployarchive.EntryManifest)
+
+	if _, err := os.Lstat(path); err != nil {
+		return "", nil //nolint:nilerr // absent, or in a directory this account cannot search: see holdsNoDeploymentArchive.
+	}
+
+	body, err := regularfile.ReadFile(path, 1<<20, regularfile.Options{NoFollow: true})
+	if err != nil {
+		return "", fmt.Errorf("read %s: %w", path, err)
+	}
+
+	var head struct {
+		Kind string `json:"kind"`
+	}
+
+	if err := json.Unmarshal(body, &head); err != nil {
+		return "", nil //nolint:nilerr // a document that is no JSON is no archive's manifest.
+	}
+
+	return head.Kind, nil
+}
+
+// belowEntries and belowDepth bound the walk below a key archive's destination:
+// entries looked at, and how many directories down.
+const (
+	belowEntries = 10000
+	belowDepth   = 4
+)
+
+// HoldsNoDeploymentArchiveBelow refuses a key archive's destination that already
+// holds a deployment archive anywhere below it, to belowDepth directories down: a copy
+// of the destination would carry both. A tree too large to look through, or one that
+// cannot be listed, is refused as could-not-tell, never taken for one that holds none.
+func HoldsNoDeploymentArchiveBelow(dest string) error {
+	root, err := resolveExisting(dest)
+	if err != nil {
+		return err
+	}
+
+	if _, err := os.Lstat(root); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+
+	seen := 0
+
+	var walk func(dir string, depth int) error
+
+	walk = func(dir string, depth int) error {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return fmt.Errorf("%w: %s cannot be listed, so whether it holds a deployment archive cannot be told: %w",
+				ErrKeyArchivePlacement, dir, err)
+		}
+
+		for _, e := range entries {
+			seen++
+
+			if seen > belowEntries {
+				return fmt.Errorf("%w: %s holds more than %d entries, too many to tell that no deployment archive "+
+					"is among them", ErrKeyArchivePlacement, dest, belowEntries)
+			}
+
+			if !e.IsDir() {
+				continue
+			}
+
+			child := filepath.Join(dir, e.Name())
+
+			if archive, err := isDeploymentArchive(child); archive || err != nil {
+				return fmt.Errorf("%w: %s holds %s, a deployment archive or one billet cannot tell is not",
+					ErrKeyArchivePlacement, dest, child)
+			}
+
+			if depth+1 < belowDepth {
+				if err := walk(child, depth+1); err != nil {
+					return err
+				}
+			}
+		}
+
+		return nil
+	}
+
+	return walk(root, 0)
+}
+
+// CheckLedgerArchiveDestination refuses a ledger archive's destination that is
+// inside a directory holding key archives, or is inside or holds a path of protect
+// (the packaged directory of key archives): a copy of that directory would carry the
+// ledger with the keys that open it. It is the key archive check's mirror, for
+// `billet local backup --out`.
+func CheckLedgerArchiveDestination(dest string, protect ...string) error {
+	resolved, err := resolveExisting(dest)
+	if err != nil {
+		return err
+	}
+
+	for _, other := range protect {
+		if other == "" {
+			continue
+		}
+
+		o, err := resolveExisting(other)
+		if err != nil {
+			return err
+		}
+
+		if inside(resolved, o) || inside(o, resolved) {
+			return fmt.Errorf("%w: the ledger's archive %s and %s, where key archives are kept, are one inside the "+
+				"other", ErrKeyArchivePlacement, dest, other)
+		}
+	}
+
+	for dir := existingPart(resolved); ; dir = filepath.Dir(dir) {
+		if keys, err := holdsKeyArchive(dir); keys || err != nil {
+			return fmt.Errorf("%w: the ledger's archive %s would be inside %s, which holds key archives or one "+
+				"billet cannot tell is not", ErrKeyArchivePlacement, dest, dir)
+		}
+
+		if parent := filepath.Dir(dir); parent == dir {
+			return nil
+		}
+	}
+}
+
+// holdsKeyArchive reports whether dir is, or directly holds, a key archive.
+func holdsKeyArchive(dir string) (bool, error) {
+	if keys, err := isKeyArchive(dir); keys || err != nil {
+		return keys, err
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false, nil //nolint:nilerr // a directory this account cannot list, as holdsNoDeploymentArchive.
+	}
+
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+
+		if keys, err := isKeyArchive(filepath.Join(dir, e.Name())); keys || err != nil {
+			return keys, err
+		}
+	}
+
+	return false, nil
 }
