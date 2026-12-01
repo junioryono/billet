@@ -54,6 +54,9 @@ type Session struct {
 	// ByAssertion says an identity-aware proxy's token made the session, which
 	// is then held to one on every request.
 	ByAssertion bool
+	// LinkVersion counts the changes to the session's link, so of two reads of one
+	// session the newer can be told.
+	LinkVersion int64
 }
 
 // GitHubLink is a GitHub account by GitHub's id and login; the zero value is
@@ -70,7 +73,15 @@ type NewLink struct {
 	Subject   string
 	GitHub    GitHubLink
 	SessionID string
+	// NotAfter, when set, is when the request asking for the link stops being
+	// vouched for: the store refuses, ErrLinkTooLate, a write it would make then or
+	// later.
+	NotAfter time.Time
 }
+
+// ErrLinkTooLate is a link the store would have written after its request
+// stopped being vouched for.
+var ErrLinkTooLate = errors.New("edge: the request asking for this link is no longer vouched for")
 
 // ErrTooManySessions is a person already holding as many sessions from a proxy's
 // assertion as one may.
@@ -110,6 +121,10 @@ type EndedSession struct {
 const (
 	EndSignedOut = "signed_out"
 	EndRevoked   = "revoked"
+	// EndLinkUnconfirmed is a session whose link write may or may not have
+	// committed: it is ended, and the person signs in again to a session whose row
+	// says which.
+	EndLinkUnconfirmed = "link_unconfirmed"
 )
 
 // SessionStore is where sessions are kept: the ledger, in a deployment.
@@ -226,10 +241,11 @@ type Server struct {
 
 	mu   sync.Mutex
 	live map[string]*live
-	// linkGen counts the links this process has seen through, under mu: a request
-	// that read its session's row before one builds no grant from it.
-	linkGen uint64
-	sf      singleflight.Group
+	// gen counts the grants this process has ended for a session's sake (a link,
+	// an unlink, a revocation, an end), under mu: a request that read its session's
+	// row before one builds no grant from it.
+	gen uint64
+	sf  singleflight.Group
 
 	// authenticatedHook, nil outside a test, runs after each authentication of a
 	// request, where a test stages a grant ending before the request is served.

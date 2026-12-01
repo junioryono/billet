@@ -349,9 +349,13 @@ func TestARelinkUnderANewLoginRenamesTheSessionsCarryingIt(t *testing.T) {
 	if err != nil || superseded != 0 {
 		t.Fatalf("a relink of the same account = %d, %v; want nothing superseded", superseded, err)
 	}
-	for _, id := range []string{sessionA, sessionB} {
-		if s := sessionRow(t, a, id); !s.StandsAt(now) || s.LinkedID != 1001 || s.LinkedLogin != "mona" {
-			t.Errorf("session %s after the rename = %+v; want it standing, carrying 1001 as mona", id, s)
+	// Each row's link version moves with the rename: A's from its link and its
+	// relink, B's, which carried the link from its start, from the rename alone.
+	for id, version := range map[string]int64{sessionA: 2, sessionB: 1} {
+		if s := sessionRow(t, a, id); !s.StandsAt(now) || s.LinkedID != 1001 || s.LinkedLogin != "mona" ||
+			s.LinkVersion != version {
+			t.Errorf("session %s after the rename = %+v; want it standing, carrying 1001 as mona at version %d", id, s,
+				version)
 		}
 	}
 }
@@ -395,6 +399,72 @@ func TestAProxysSessionsOfOnePersonAreBounded(t *testing.T) {
 	}
 	if err := a.CreateEdgeSession(t.Context(), byProxy(104, "s-1")); err != nil {
 		t.Errorf("after one ended: %v", err)
+	}
+}
+
+// A PROXY'S SIGN-INS OF ONE PERSON ARE BOUNDED IN TIME TOO: each row is kept past
+// its end, so sessions made and ended at once still count, up to
+// MaxAssertionSessionsPerHour in the hour, and an hour on they no longer do.
+func TestAProxysSignInsOfOnePersonAreBoundedInTime(t *testing.T) {
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	a := quarantineFleet(t, &now)
+
+	made := 0
+	next := func() error {
+		made++
+		s := issuerSessionFor(fmt.Sprintf("%032x", made), accessIssuer, "s-1", now)
+		s.ByAssertion = true
+
+		return a.CreateEdgeSession(t.Context(), s)
+	}
+
+	for range MaxAssertionSessionsPerHour {
+		if err := next(); err != nil {
+			t.Fatalf("sign-in %d: %v", made, err)
+		}
+		if ok, err := a.EndEdgeSession(t.Context(), fmt.Sprintf("%032x", made), EdgeSignedOut, "s-1"); err != nil ||
+			!ok {
+			t.Fatalf("sign-out %d = %v, %v", made, ok, err)
+		}
+	}
+	if err := next(); !errors.Is(err, ErrTooManyEdgeSessions) {
+		t.Fatalf("a sign-in past the hour's bound, with none standing = %v; want ErrTooManyEdgeSessions", err)
+	}
+
+	now = now.Add(time.Hour + time.Second)
+	if err := next(); err != nil {
+		t.Errorf("a sign-in an hour on: %v", err)
+	}
+}
+
+// A LINK IS JUDGED AGAINST ITS REQUEST'S DEADLINE INSIDE THE WRITER: one whose
+// proxy token expired by the time its transaction ran writes nothing, and one
+// before writes the link and moves the session's link version.
+func TestALinkPastItsRequestsDeadlineWritesNothing(t *testing.T) {
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	a := quarantineFleet(t, &now)
+
+	if err := a.CreateEdgeSession(t.Context(), issuerSessionFor(sessionA, accessIssuer, "s-1", now)); err != nil {
+		t.Fatal(err)
+	}
+	link := NewGitHubLink{Issuer: accessIssuer, Subject: "s-1", GitHubID: 1001, GitHubLogin: "octocat",
+		SessionID: sessionA, NotAfter: now}
+	if _, err := a.LinkGitHub(t.Context(), link); !errors.Is(err, ErrLinkTooLate) {
+		t.Fatalf("a link at its deadline = %v; want ErrLinkTooLate", err)
+	}
+	if _, err := a.GitHubLink(t.Context(), accessIssuer, "s-1"); !errors.Is(err, ErrNoGitHubLink) {
+		t.Fatalf("after a link too late, the link = %v; want none", err)
+	}
+	if s := sessionRow(t, a, sessionA); s.LinkedID != 0 || s.LinkVersion != 0 {
+		t.Fatalf("the session after a link too late = %+v; want it untouched", s)
+	}
+
+	link.NotAfter = now.Add(time.Second)
+	if _, err := a.LinkGitHub(t.Context(), link); err != nil {
+		t.Fatalf("a link before its deadline: %v", err)
+	}
+	if s := sessionRow(t, a, sessionA); s.LinkedID != 1001 || s.LinkVersion != 1 {
+		t.Errorf("the session after the link = %+v; want it carrying 1001 at version 1", s)
 	}
 }
 

@@ -111,12 +111,24 @@ func (s *Server) assertionSignIn(w http.ResponseWriter, r *http.Request, issuer 
 	// A BROWSER ALREADY SIGNED IN AS THIS PERSON THROUGH THIS PROXY is sent on, and
 	// nothing is written: a sign-in from a proxy's token costs a request, and one
 	// retried, or a page that sends people here, must not fill the ledger. A row
-	// that cannot be read is treated as none, which only writes a session the token
-	// proves anyway, and the ledger bounds how many.
+	// that cannot be read is could-not-tell: writing a session then would replace
+	// one the browser may still hold, and spend one of the person's. ONLY WITH ITS
+	// CSRF COOKIE: a browser that lost that one (a script may remove it) could read
+	// and never act, sign-out included, so it is given a new session rather than
+	// sent back to one.
 	if token, ok := s.cookies.SessionToken(r); ok {
+		csrf, _ := s.cookies.CSRFToken(r) // none is the empty secret, whose hash no row holds
 		row, err := s.opts.Store.Read(ctx, token.Hash())
+		if err != nil && !errors.Is(err, ErrNoSession) {
+			s.opts.Log.Warn("a browser's session could not be read at a proxy's sign-in", "error", err)
+			api.WriteError(w, http.StatusServiceUnavailable, api.CodeUnavailable,
+				"your session could not be read just now; try again")
+
+			return
+		}
 		if err == nil && row.standsAt(now) && row.Kind == webauth.KindOIDC && row.ByAssertion &&
-			row.Issuer == issuer.Verifier.Name() && row.Subject == claims.Subject {
+			row.Issuer == issuer.Verifier.Name() && row.Subject == claims.Subject &&
+			webauth.SameHash(csrf.Hash(), row.CSRFHash) {
 			http.Redirect(w, r, s.opts.Origin+back, http.StatusSeeOther) //nolint:gosec // G710: the target is this origin, the path one returnPath admitted, never another host
 
 			return

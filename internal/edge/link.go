@@ -44,38 +44,40 @@ func (s *Server) linksOn() bool {
 	return false
 }
 
-// linkSession is the session a link request presents, its grant and CSRF hash:
-// a browser's session, of a person an issuer that allows linking signed in.
-func (s *Server) linkSession(r *http.Request) (*webauth.Grant, string, *refusal) {
+// linkSession is the session a link request presents, its grant and CSRF hash,
+// and when the proxy's token the request came through stops vouching for it
+// (zero for none): a browser's session, of a person an issuer that allows
+// linking signed in.
+func (s *Server) linkSession(r *http.Request) (*webauth.Grant, string, time.Time, *refusal) {
 	if len(r.Header.Values("Authorization")) > 0 {
-		return nil, "", &refusal{http.StatusBadRequest, api.CodeBadRequest,
+		return nil, "", time.Time{}, &refusal{http.StatusBadRequest, api.CodeBadRequest,
 			"a GitHub account is linked from a browser's session, never with a bearer token", false}
 	}
 
 	token, ok := s.cookies.SessionToken(r)
 	switch {
 	case !ok && s.cookies.SessionPresented(r):
-		return nil, "", refuseNoSession
+		return nil, "", time.Time{}, refuseNoSession
 	case !ok:
-		return nil, "", refuseNoCredential
+		return nil, "", time.Time{}, refuseNoCredential
 	}
 
-	g, csrf, _, refused := s.session(r, token)
+	g, csrf, until, refused := s.session(r, token)
 	if refused != nil {
-		return nil, "", refused
+		return nil, "", time.Time{}, refused
 	}
 
 	p := g.Principal
 	if p.Kind != webauth.KindOIDC {
-		return nil, "", &refusal{http.StatusForbidden, api.CodeForbidden,
+		return nil, "", time.Time{}, &refusal{http.StatusForbidden, api.CodeForbidden,
 			"a GitHub person is already themselves; only a person an issuer signed in links a GitHub account", false}
 	}
 	if issuer, ok := s.issuerNamed(p.Issuer); !ok || !issuer.LinkGitHub {
-		return nil, "", &refusal{http.StatusForbidden, api.CodeForbidden,
+		return nil, "", time.Time{}, &refusal{http.StatusForbidden, api.CodeForbidden,
 			"the issuer that signed you in does not let its people link a GitHub account here", false}
 	}
 
-	return g, csrf, nil
+	return g, csrf, until, nil
 }
 
 // formToken is the token a link page's form carries for one session: an HMAC
@@ -133,7 +135,7 @@ var linkPageHTML = template.Must(template.New("link").Parse(`<!doctype html>
 
 // linkPage shows a signed-in issuer's person the form that starts a link.
 func (s *Server) linkPage(w http.ResponseWriter, r *http.Request) {
-	g, _, refused := s.linkSession(r)
+	g, _, _, refused := s.linkSession(r)
 	if refused != nil {
 		refused.write(w, s.cookies)
 
@@ -165,7 +167,7 @@ func (s *Server) linkStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	g, csrf, refused := s.linkSession(r)
+	g, csrf, _, refused := s.linkSession(r)
 	if refused != nil {
 		refused.write(w, s.cookies)
 
@@ -191,7 +193,7 @@ func (s *Server) linkStart(w http.ResponseWriter, r *http.Request) {
 // person who sees a served repository is the link written. The person's GitHub
 // token is discarded here: a link holds no credential.
 func (s *Server) linkCallback(w http.ResponseWriter, r *http.Request, st signInState, code string) {
-	g, _, refused := s.linkSession(r)
+	g, _, until, refused := s.linkSession(r)
 	switch {
 	case refused != nil:
 		refused.write(w, s.cookies)
@@ -207,8 +209,15 @@ func (s *Server) linkCallback(w http.ResponseWriter, r *http.Request, st signInS
 	gh := s.opts.GitHub
 	p := g.Principal
 
+	// NO LONGER THAN THE PROXY'S TOKEN THE CALLBACK CAME THROUGH: GitHub is asked
+	// within it, and the ledger refuses the write once it is past.
 	ctx, cancel := context.WithTimeout(r.Context(), signInBudget)
 	defer cancel()
+	if !until.IsZero() {
+		var cancelUntil context.CancelFunc
+		ctx, cancelUntil = context.WithDeadline(ctx, until)
+		defer cancelUntil()
+	}
 
 	token, err := gh.Exchange(ctx, code, s.opts.Origin+"/auth/github/callback", st.Verifier, s.opts.Now())
 	if err != nil {
@@ -247,7 +256,7 @@ func (s *Server) linkCallback(w http.ResponseWriter, r *http.Request, st signInS
 	defer cancelWrite()
 
 	superseded, err := s.opts.Store.Link(write, NewLink{Issuer: p.Issuer, Subject: p.Subject, GitHub: linked,
-		SessionID: p.SessionID})
+		SessionID: p.SessionID, NotAfter: until})
 	switch {
 	case errors.Is(err, ErrLinkedElsewhere):
 		api.WriteError(w, http.StatusConflict, api.CodeConflict,
@@ -258,24 +267,22 @@ func (s *Server) linkCallback(w http.ResponseWriter, r *http.Request, st signInS
 		refuseNoSession.write(w, s.cookies)
 
 		return
+	case errors.Is(err, ErrLinkTooLate):
+		refuseProxyToken.write(w, s.cookies)
+
+		return
 	case err != nil:
-		// A WRITE WHOSE OUTCOME IS NOT KNOWN MAY HAVE COMMITTED (a commit's answer
-		// lost): what the session's grant was running ends as for a link made, and
-		// its next request reads the row to learn which.
-		s.relinked(p.SessionID)
-		s.opts.Log.Warn("a GitHub link could not be confirmed", "session", p.SessionID, "error", err)
-		api.WriteError(w, http.StatusServiceUnavailable, api.CodeUnavailable,
-			"the link could not be confirmed just now; reload to see whether it was kept, or begin it again")
+		s.unconfirmed(write, w, p.SessionID, err)
 
 		return
 	}
 
-	// THE GRANT THE UNLINKED IDENTITY HELD ENDS, with whatever it authorised, and
-	// nothing is installed in its place: the session's next request rebuilds its
-	// grant from the row, which now carries the link, as liveFor rebuilds every
-	// issuer's session, and the link generation moves, so a request that read the
-	// row before the link builds nothing from it.
-	s.relinked(p.SessionID)
+	// THE GRANTS OF THE PREVIOUS IDENTITY END, on every session of the person, with
+	// whatever they authorised, and nothing is installed in their place: each
+	// session's next request rebuilds its grant from its row, which now carries the
+	// link, as liveFor rebuilds every issuer's session, and the generation moves,
+	// so a request that read a row before the link builds nothing from it.
+	s.relinked(p.Issuer, p.Subject, linked)
 
 	s.opts.Log.Info("linked a GitHub account", "session", p.SessionID, "issuer", p.Issuer, "github", linked.Login,
 		"superseded", superseded)
@@ -283,8 +290,29 @@ func (s *Server) linkCallback(w http.ResponseWriter, r *http.Request, st signInS
 	http.Redirect(w, r, s.opts.Origin+st.Return, http.StatusSeeOther)
 }
 
+// unconfirmed answers a link whose write's outcome is not known: it may have
+// committed (a commit's answer lost), and a read beside the writer could still
+// see the row before it. The session is ended, a write the ledger orders behind
+// the link's, so whichever way the link went no grant of the session is built
+// again; the browser's cookies go, and the person signs in again to a session
+// whose row says which.
+func (s *Server) unconfirmed(ctx context.Context, w http.ResponseWriter, id string, cause error) {
+	s.opts.Log.Warn("a GitHub link could not be confirmed", "session", id, "error", cause)
+	if _, err := s.opts.Store.End(ctx, id, EndLinkUnconfirmed, ""); err != nil {
+		s.opts.Log.Warn("a session whose link could not be confirmed could not be ended", "session", id,
+			"error", err)
+	}
+	s.drop(id)
+
+	http.SetCookie(w, s.cookies.ClearSession())
+	http.SetCookie(w, s.cookies.ClearCSRF())
+	api.WriteError(w, http.StatusServiceUnavailable, api.CodeUnavailable,
+		"the link could not be confirmed just now; sign in again to see whether it was kept")
+}
+
 // unlink removes the link of the person the request's session is, which ends
-// every session of theirs, this one included.
+// every session of theirs, this one included. It gives authority up, so like a
+// sign-out it is not held to the proxy token's expiry, only to the session.
 func (s *Server) unlink(w http.ResponseWriter, r *http.Request) {
 	if !webauth.OriginIs(r, s.opts.Origin) {
 		api.WriteError(w, http.StatusForbidden, api.CodeForbidden, webauth.ErrWrongOrigin.Error())
@@ -292,7 +320,7 @@ func (s *Server) unlink(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	g, csrf, refused := s.linkSession(r)
+	g, csrf, _, refused := s.linkSession(r)
 	if refused != nil {
 		refused.write(w, s.cookies)
 

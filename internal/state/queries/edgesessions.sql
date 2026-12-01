@@ -14,7 +14,7 @@ VALUES (@session_id, @token_hash, @csrf_hash, @kind, @issuer, @subject, @subject
 -- The session a token names. sql.ErrNoRows is a token no session was handed out
 -- for, or one deleted past retention; either way nobody.
 SELECT session_id, csrf_hash, kind, issuer, subject, subject_id, display_name, created_at,
-       expires_at, ended_at, ended_reason, linked_id, linked_login, by_assertion
+       expires_at, ended_at, ended_reason, linked_id, linked_login, by_assertion, link_version
   FROM edge_sessions
  WHERE token_hash = @token_hash;
 

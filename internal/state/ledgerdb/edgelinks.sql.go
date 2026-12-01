@@ -9,27 +9,40 @@ import (
 	"context"
 )
 
-const countStandingAssertionSessionsOf = `-- name: CountStandingAssertionSessionsOf :one
-SELECT CAST(COUNT(*) AS BIGINT)
+const countAssertionSessionsOf = `-- name: CountAssertionSessionsOf :one
+SELECT CAST(COALESCE(SUM(CASE WHEN ended_at = '' AND expires_at > CAST($1 AS TEXT) THEN 1 ELSE 0 END), 0)
+            AS BIGINT) AS standing,
+       CAST(COALESCE(SUM(CASE WHEN created_at > CAST($2 AS TEXT) THEN 1 ELSE 0 END), 0) AS BIGINT) AS recent
   FROM edge_sessions
- WHERE issuer = $1 AND subject = $2 AND by_assertion = 1 AND ended_at = ''
-   AND expires_at > CAST($3 AS TEXT)
+ WHERE issuer = $3 AND subject = $4 AND by_assertion = 1
 `
 
-type CountStandingAssertionSessionsOfParams struct {
+type CountAssertionSessionsOfParams struct {
+	Now     string
+	Since   string
 	Issuer  string
 	Subject string
-	Now     string
+}
+
+type CountAssertionSessionsOfRow struct {
+	Standing int64
+	Recent   int64
 }
 
 // How many sessions a proxy's assertion made for one subject of one issuer still
-// stand: a sign-in from a proxy's token costs nothing to repeat, so the ledger
-// bounds what one person's can hold.
-func (q *Queries) CountStandingAssertionSessionsOf(ctx context.Context, arg CountStandingAssertionSessionsOfParams) (int64, error) {
-	row := q.db.QueryRowContext(ctx, countStandingAssertionSessionsOf, arg.Issuer, arg.Subject, arg.Now)
-	var column_1 int64
-	err := row.Scan(&column_1)
-	return column_1, err
+// stand, and how many it made since a time, standing or not: a sign-in from a
+// proxy's token costs a request, so the ledger bounds both what one person's hold
+// at once and how many rows their sign-ins write, every one of which is kept.
+func (q *Queries) CountAssertionSessionsOf(ctx context.Context, arg CountAssertionSessionsOfParams) (CountAssertionSessionsOfRow, error) {
+	row := q.db.QueryRowContext(ctx, countAssertionSessionsOf,
+		arg.Now,
+		arg.Since,
+		arg.Issuer,
+		arg.Subject,
+	)
+	var i CountAssertionSessionsOfRow
+	err := row.Scan(&i.Standing, &i.Recent)
+	return i, err
 }
 
 const deleteEdgeGitHubLink = `-- name: DeleteEdgeGitHubLink :execrows
@@ -244,7 +257,7 @@ func (q *Queries) ReadStandingIssuerSession(ctx context.Context, arg ReadStandin
 
 const renameEdgeSessionsLinkedTo = `-- name: RenameEdgeSessionsLinkedTo :execrows
 UPDATE edge_sessions
-   SET linked_login = CAST($1 AS TEXT)
+   SET linked_login = CAST($1 AS TEXT), link_version = link_version + 1
  WHERE issuer = $2 AND subject = $3 AND linked_id = CAST($4 AS BIGINT)
    AND linked_login <> CAST($1 AS TEXT) AND ended_at = '' AND expires_at > CAST($5 AS TEXT)
 `
@@ -276,7 +289,8 @@ func (q *Queries) RenameEdgeSessionsLinkedTo(ctx context.Context, arg RenameEdge
 
 const setEdgeSessionLink = `-- name: SetEdgeSessionLink :execrows
 UPDATE edge_sessions
-   SET linked_id = CAST($1 AS BIGINT), linked_login = CAST($2 AS TEXT)
+   SET linked_id = CAST($1 AS BIGINT), linked_login = CAST($2 AS TEXT),
+       link_version = link_version + 1
  WHERE session_id = $3 AND issuer = $4 AND subject = $5 AND kind = 'oidc'
    AND ended_at = '' AND expires_at > CAST($6 AS TEXT)
 `

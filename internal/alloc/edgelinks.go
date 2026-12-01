@@ -19,6 +19,9 @@ var (
 	// ErrGitHubLinkedElsewhere is a GitHub account another subject of the same
 	// issuer has linked: one GitHub person is one identity at an issuer.
 	ErrGitHubLinkedElsewhere = errors.New("that GitHub account is linked to another identity at this issuer")
+	// ErrLinkTooLate is a link reaching the ledger at or after the moment its
+	// request stopped being vouched for: the proxy's token it came through expired.
+	ErrLinkTooLate = errors.New("alloc: the request asking for this link is no longer vouched for")
 )
 
 // EdgeGitHubLink is the GitHub account one subject of one issuer linked
@@ -41,6 +44,10 @@ type NewGitHubLink struct {
 	GitHubID    int64
 	GitHubLogin string
 	SessionID   string
+	// NotAfter, when set, is when the request asking for the link stops being
+	// vouched for; the link is refused, ErrLinkTooLate, if the transaction that
+	// would write it runs then or later.
+	NotAfter time.Time
 }
 
 // GitHubLink is the GitHub account one subject of one issuer linked.
@@ -143,6 +150,12 @@ func (a *Allocator) LinkGitHub(ctx context.Context, l NewGitHubLink) (int64, err
 	var superseded int64
 
 	err := a.db.Tx(ctx, func(tx *sql.Tx) error {
+		// JUDGED INSIDE THE WRITER, after whatever it waited for, so a request whose
+		// proxy token expired while it waited writes nothing.
+		if !l.NotAfter.IsZero() && !a.now().Before(l.NotAfter) {
+			return ErrLinkTooLate
+		}
+
 		holder, err := state.ReadQueries(tx).ReadEdgeGitHubLinkSubject(ctx, ledgerdb.ReadEdgeGitHubLinkSubjectParams{
 			Issuer: l.Issuer, GithubID: l.GitHubID,
 		})

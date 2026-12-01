@@ -41,7 +41,8 @@ SELECT issuer, subject, github_id, github_login, linked_at, linked_session
 -- is the subject's, signed in by an issuer: zero rows is a session that ended,
 -- expired, is another's or is a GitHub person's, and the link is not written.
 UPDATE edge_sessions
-   SET linked_id = CAST(@linked_id AS BIGINT), linked_login = CAST(@linked_login AS TEXT)
+   SET linked_id = CAST(@linked_id AS BIGINT), linked_login = CAST(@linked_login AS TEXT),
+       link_version = link_version + 1
  WHERE session_id = @session_id AND issuer = @issuer AND subject = @subject AND kind = 'oidc'
    AND ended_at = '' AND expires_at > CAST(@now AS TEXT);
 
@@ -61,18 +62,20 @@ UPDATE edge_sessions
 -- subject that carries its id: GitHub logins can be renamed, the id cannot, and a
 -- session must not go on naming the person by a login that is no longer theirs.
 UPDATE edge_sessions
-   SET linked_login = CAST(@linked_login AS TEXT)
+   SET linked_login = CAST(@linked_login AS TEXT), link_version = link_version + 1
  WHERE issuer = @issuer AND subject = @subject AND linked_id = CAST(@linked_id AS BIGINT)
    AND linked_login <> CAST(@linked_login AS TEXT) AND ended_at = '' AND expires_at > CAST(@now AS TEXT);
 
--- name: CountStandingAssertionSessionsOf :one
+-- name: CountAssertionSessionsOf :one
 -- How many sessions a proxy's assertion made for one subject of one issuer still
--- stand: a sign-in from a proxy's token costs nothing to repeat, so the ledger
--- bounds what one person's can hold.
-SELECT CAST(COUNT(*) AS BIGINT)
+-- stand, and how many it made since a time, standing or not: a sign-in from a
+-- proxy's token costs a request, so the ledger bounds both what one person's hold
+-- at once and how many rows their sign-ins write, every one of which is kept.
+SELECT CAST(COALESCE(SUM(CASE WHEN ended_at = '' AND expires_at > CAST(@now AS TEXT) THEN 1 ELSE 0 END), 0)
+            AS BIGINT) AS standing,
+       CAST(COALESCE(SUM(CASE WHEN created_at > CAST(@since AS TEXT) THEN 1 ELSE 0 END), 0) AS BIGINT) AS recent
   FROM edge_sessions
- WHERE issuer = @issuer AND subject = @subject AND by_assertion = 1 AND ended_at = ''
-   AND expires_at > CAST(@now AS TEXT);
+ WHERE issuer = @issuer AND subject = @subject AND by_assertion = 1;
 
 -- name: EndStandingEdgeSessionsOf :execrows
 -- Ends every session of one subject of one issuer standing at @ended_at: an

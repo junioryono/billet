@@ -31,6 +31,16 @@
 -- person to sign in again rather than release the session from the proxy; 0, the
 -- default, is every other session.
 --
+-- A SESSION'S LINK HAS A VERSION. link_version counts the changes to a session's
+-- link (a link made, or the same account under a new login), so the edge, holding
+-- a grant built from one version, never replaces it from a row read before a
+-- newer one: two reads of one session cannot otherwise be told apart in time.
+--
+-- A PERSON'S SESSIONS ARE FOUND BY THEIR SUBJECT. A link, an unlink and a sign-in
+-- from a proxy's assertion each count or end the standing sessions of one subject
+-- of one issuer inside the ledger's single writer, so they are indexed by it
+-- rather than read past every other session.
+--
 -- Everything between the markers below is PUBLISHED BYTES; the prose is not.
 -- Reformat one tab and every ledger that applied this migration refuses to open.
 
@@ -60,4 +70,12 @@ ALTER TABLE edge_sessions ADD COLUMN linked_login TEXT NOT NULL DEFAULT ''
 
 -- +billet:statement
 ALTER TABLE edge_sessions ADD COLUMN by_assertion INTEGER NOT NULL DEFAULT 0 CHECK (by_assertion IN (0, 1))
+-- +billet:end
+
+-- +billet:statement
+ALTER TABLE edge_sessions ADD COLUMN link_version INTEGER NOT NULL DEFAULT 0 CHECK (link_version >= 0)
+-- +billet:end
+
+-- +billet:statement
+CREATE INDEX edge_sessions_subject_idx ON edge_sessions(issuer, subject)
 -- +billet:end

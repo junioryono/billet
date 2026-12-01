@@ -1133,6 +1133,7 @@ func TestADatabaseWrittenByAnEarlierBilletUpgrades(t *testing.T) {
 		for _, stmt := range []string{
 			`DROP INDEX edge_github_links_github_idx`,
 			`DROP TABLE edge_github_links`,
+			`DROP INDEX edge_sessions_subject_idx`,
 			`DROP INDEX edge_sessions_expires_idx`,
 			`DROP INDEX edge_sessions_ended_idx`,
 			`DROP TABLE edge_sessions`,

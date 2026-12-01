@@ -246,7 +246,13 @@ func TestAPersonAProxySignedInIsHeldToItAndLinksGitHub(t *testing.T) {
 	if begin.StatusCode != http.StatusSeeOther || err != nil || !strings.HasPrefix(location.String(), gh.srv.URL) {
 		t.Fatalf("the link's start: %d %s %s", begin.StatusCode, begin.Header.Get("Location"), begin.Body)
 	}
-	gh.issuedFor(location.Query().Get("code_challenge"))
+	// THE CODE IS ISSUED FOR THE START'S CHALLENGE, which must be there, by S256:
+	// the stand-in then refuses an exchange whose verifier does not answer it.
+	challenge := location.Query()["code_challenge"]
+	if len(challenge) != 1 || challenge[0] == "" || location.Query().Get("code_challenge_method") != "S256" {
+		t.Fatalf("the link's start asked GitHub for no S256 challenge: %s", location)
+	}
+	gh.issuedFor(challenge[0])
 	back := b.call(http.MethodGet, "/auth/github/callback?code=a-code&state="+
 		url.QueryEscape(location.Query().Get("state")), through, nil, session,
 		cookieNamed(begin, "__Host-billet-signin"))

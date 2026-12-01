@@ -53,7 +53,8 @@ type sessionJSON struct {
 	CreatedAt   string `json:"created_at"`
 	ExpiresAt   string `json:"expires_at"`
 	// LinkedID and LinkedLogin are the GitHub account an issuer's subject linked,
-	// which the session counts as; absent for none.
+	// as the session's row records it, absent for none; the edge counts it only
+	// while the issuer sets link_github.
 	LinkedID    int64  `json:"linked_id,omitempty"`
 	LinkedLogin string `json:"linked_login,omitempty"`
 }

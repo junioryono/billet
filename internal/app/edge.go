@@ -301,7 +301,8 @@ func (s edgeSessions) Read(ctx context.Context, tokenHash string) (edge.Session,
 	return edge.Session{ID: r.ID, CSRFHash: r.CSRFHash, Kind: webauth.Kind(r.Kind), Issuer: r.Issuer,
 		Subject: r.Subject, SubjectID: r.SubjectID, DisplayName: r.DisplayName, CreatedAt: r.CreatedAt,
 		ExpiresAt: r.ExpiresAt, EndedAt: r.EndedAt,
-		Linked: edge.GitHubLink{ID: r.LinkedID, Login: r.LinkedLogin}, ByAssertion: r.ByAssertion}, nil
+		Linked: edge.GitHubLink{ID: r.LinkedID, Login: r.LinkedLogin}, ByAssertion: r.ByAssertion,
+		LinkVersion: r.LinkVersion}, nil
 }
 
 func (s edgeSessions) CreateLinked(ctx context.Context, n edge.NewSession) (edge.GitHubLink, error) {
@@ -318,10 +319,12 @@ func (s edgeSessions) CreateLinked(ctx context.Context, n edge.NewSession) (edge
 
 func (s edgeSessions) Link(ctx context.Context, l edge.NewLink) (int64, error) {
 	n, err := s.a.LinkGitHub(ctx, alloc.NewGitHubLink{Issuer: l.Issuer, Subject: l.Subject, GitHubID: l.GitHub.ID,
-		GitHubLogin: l.GitHub.Login, SessionID: l.SessionID})
+		GitHubLogin: l.GitHub.Login, SessionID: l.SessionID, NotAfter: l.NotAfter})
 	switch {
 	case errors.Is(err, alloc.ErrGitHubLinkedElsewhere):
 		return 0, edge.ErrLinkedElsewhere
+	case errors.Is(err, alloc.ErrLinkTooLate):
+		return 0, edge.ErrLinkTooLate
 	case errors.Is(err, alloc.ErrEdgeSessionNotFound):
 		return 0, edge.ErrNoSession
 	}

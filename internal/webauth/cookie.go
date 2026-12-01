@@ -85,6 +85,12 @@ func (c Cookies) CSRF(token Secret, now, expires time.Time) *http.Cookie {
 		SameSite: http.SameSiteLaxMode}
 }
 
+// CSRFToken is the CSRF cookie a request presents, false for none, and for one
+// that is not exactly one well-formed cookie.
+func (c Cookies) CSRFToken(r *http.Request) (Secret, bool) {
+	return c.read(r, csrfCookie)
+}
+
 // ClearCSRF removes the CSRF cookie.
 func (c Cookies) ClearCSRF() *http.Cookie {
 	return &http.Cookie{Name: c.name(csrfCookie), Value: "", Path: "/", MaxAge: -1, Secure: c.Secure, //nolint:gosec // G124: not HttpOnly on purpose, the app reads it to send X-Billet-CSRF; Secure follows the origin

@@ -38,6 +38,9 @@ const (
 	EdgeSuperseded EdgeSessionEnd = "superseded"
 	// EdgeUnlinked is a session whose subject's link was removed.
 	EdgeUnlinked EdgeSessionEnd = "unlinked"
+	// EdgeLinkUnconfirmed is a session whose link write's outcome its edge could
+	// not learn.
+	EdgeLinkUnconfirmed EdgeSessionEnd = "link_unconfirmed"
 )
 
 // edgeSessionHash is what a stored hash and a session id look like: lower-case
@@ -85,6 +88,9 @@ type EdgeSession struct {
 	LinkedID    int64
 	LinkedLogin string
 	ByAssertion bool
+	// LinkVersion counts the changes to the session's link, so a reader can tell
+	// which of two reads of it is the newer.
+	LinkVersion int64
 }
 
 // StandsAt says the session authorises requests at now: it has not ended and
@@ -134,29 +140,36 @@ func checkNewEdgeSession(s *NewEdgeSession) error {
 	return nil
 }
 
-// MaxAssertionSessions bounds the sessions a proxy's assertion made for one
-// subject of one issuer that may stand at once: such a sign-in costs a request
-// and nothing else, so without a bound one token could fill the ledger.
-const MaxAssertionSessions = 32
+// The bounds on the sessions a proxy's assertion makes for one subject of one
+// issuer: such a sign-in costs a request and nothing else. MaxAssertionSessions
+// may stand at once, and MaxAssertionSessionsPerHour may be written in an hour,
+// standing or not, since every row is kept past its end until retention removes
+// it, so a sign-in and sign-out repeated would otherwise fill the ledger.
+const (
+	MaxAssertionSessions        = 32
+	MaxAssertionSessionsPerHour = 120
+)
 
-// ErrTooManyEdgeSessions is a subject already holding MaxAssertionSessions.
-var ErrTooManyEdgeSessions = errors.New("alloc: this person holds as many sessions as one may")
+// ErrTooManyEdgeSessions is a subject past either bound.
+var ErrTooManyEdgeSessions = errors.New("alloc: this person holds, or has made, as many sessions as one may")
 
 // createEdgeSession writes one session inside tx, carrying link, which is the
 // zero link or one this transaction read from the ledger, and nothing a caller
 // said. A session a proxy's assertion made is refused, ErrTooManyEdgeSessions,
-// once its subject holds MaxAssertionSessions standing, counted in tx.
+// once its subject holds MaxAssertionSessions standing or made
+// MaxAssertionSessionsPerHour in the hour before it, counted in tx.
 func createEdgeSession(ctx context.Context, tx *sql.Tx, s NewEdgeSession, link EdgeGitHubLink) error {
 	byAssertion := int64(0)
 	if s.ByAssertion {
 		byAssertion = 1
 
-		n, err := state.ReadQueries(tx).CountStandingAssertionSessionsOf(ctx,
-			ledgerdb.CountStandingAssertionSessionsOfParams{Issuer: s.Issuer, Subject: s.Subject, Now: ts(s.CreatedAt)})
+		n, err := state.ReadQueries(tx).CountAssertionSessionsOf(ctx, ledgerdb.CountAssertionSessionsOfParams{
+			Issuer: s.Issuer, Subject: s.Subject, Now: ts(s.CreatedAt), Since: ts(s.CreatedAt.Add(-time.Hour)),
+		})
 		switch {
 		case err != nil:
 			return fmt.Errorf("alloc: count the sessions of %s: %w", s.Subject, err)
-		case n >= MaxAssertionSessions:
+		case n.Standing >= MaxAssertionSessions || n.Recent >= MaxAssertionSessionsPerHour:
 			return ErrTooManyEdgeSessions
 		}
 	}
@@ -198,6 +211,7 @@ func (a *Allocator) EdgeSession(ctx context.Context, tokenHash string) (EdgeSess
 			CreatedAt: parseStamp(row.CreatedAt), ExpiresAt: parseStamp(row.ExpiresAt),
 			EndedAt: parseStamp(row.EndedAt), EndedReason: EdgeSessionEnd(row.EndedReason),
 			LinkedID: row.LinkedID, LinkedLogin: row.LinkedLogin, ByAssertion: row.ByAssertion == 1,
+			LinkVersion: row.LinkVersion,
 		}
 		// AN END THAT WAS WRITTEN AND DOES NOT PARSE IS STILL AN END: a session
 		// whose ended_at is unreadable has ended, at a time nobody can say.

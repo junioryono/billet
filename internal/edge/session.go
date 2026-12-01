@@ -21,8 +21,10 @@ import (
 // entry this process does not hold, as after a restart, is asked to sign in
 // again rather than trusted on its row alone.
 type live struct {
-	mu        sync.Mutex
-	grant     *webauth.Grant
+	mu    sync.Mutex
+	grant *webauth.Grant
+	// version is the link version of the row the grant was built from.
+	version   int64
 	token     github.UserToken
 	checkedAt time.Time
 	// failedAt is when the last recheck GitHub did not answer was, zero once one
@@ -112,6 +114,16 @@ func (s *Server) authenticated(next http.Handler) http.Handler {
 			var cancelUntil context.CancelFunc
 			ctx, cancelUntil = context.WithDeadline(ctx, a.until)
 			defer cancelUntil()
+
+			// A TOKEN THAT LAPSED SINCE IT WAS VERIFIED admits nothing: the handler is
+			// never started on a context already over, which one that answers without
+			// reading it would not notice. The cookies stay; the next request through
+			// the proxy carries a token that holds.
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				refuseProxyToken.write(w, s.cookies)
+
+				return
+			}
 		}
 
 		// NO HANDLER RUNS UNDER A GRANT ALREADY OVER. A bearer token's is over when
@@ -280,9 +292,10 @@ func (s *Server) sessionOnce(r *http.Request, token webauth.Secret,
 ) (*webauth.Grant, string, time.Time, *refusal, bool) {
 	ctx := r.Context()
 
-	// THE LINK GENERATION BEFORE THE ROW IS READ: a link that commits after this
-	// read moves it, and liveFor then builds nothing from the older row.
-	gen := s.linkGeneration()
+	// THE GENERATION BEFORE THE ROW IS READ: a link, an unlink or an end this
+	// process sees through after this read moves it, and liveFor then builds
+	// nothing from the older row.
+	gen := s.generation()
 
 	row, err := s.opts.Store.Read(ctx, token.Hash())
 	switch {
@@ -333,25 +346,37 @@ func (s *Server) sessionOnce(r *http.Request, token webauth.Secret,
 	return l.grant, row.CSRFHash, until, nil, false
 }
 
-// linkGeneration is how many links this process has seen through.
-func (s *Server) linkGeneration() uint64 {
+// generation is how many times this process has ended grants for a session's
+// sake.
+func (s *Server) generation() uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	return s.linkGen
+	return s.gen
 }
 
-// relinked ends the grant this process holds for a session whose link a callback
-// just wrote, or may have written, and moves the link generation, so a request
-// that read the session's row before the write builds nothing from it.
-func (s *Server) relinked(id string) {
+// relinked ends every grant this process holds for one subject of one issuer
+// that does not count as the GitHub account a link just committed, on every
+// session of theirs (a link can rename the account on each, or end them), and
+// moves the generation, so a request that read a row of theirs before the link
+// builds nothing from it. A grant that already counts as the account, one a
+// request built from the committed row, goes on.
+func (s *Server) relinked(issuer, subject string, now GitHubLink) {
+	want := webauth.Principal{LinkedID: strconv.FormatInt(now.ID, 10), LinkedLogin: now.Login}
+
 	s.mu.Lock()
-	s.linkGen++
-	l, ok := s.live[id]
-	delete(s.live, id)
+	s.gen++
+	var ending []*live
+	for id, l := range s.live {
+		p := l.grant.Principal
+		if p.Kind == webauth.KindOIDC && p.Issuer == issuer && p.Subject == subject && !sameGitHub(p, want) {
+			ending = append(ending, l)
+			delete(s.live, id)
+		}
+	}
 	s.mu.Unlock()
 
-	if ok {
+	for _, l := range ending {
 		l.mu.Lock()
 		l.grant.End()
 		l.mu.Unlock()
@@ -364,37 +389,41 @@ func (s *Server) relinked(id string) {
 // row was read before a link this process saw through, and nothing was built.
 //
 // AN ISSUER'S SESSION'S GRANT FOLLOWS ITS ROW, under s.mu: a held grant naming
-// another GitHub person than the row and the configuration now give (a link made,
-// replaced or removed, or linking turned off) is ended, with whatever it
-// authorised, and rebuilt from the row. A ROW READ BEFORE A LINK IS NOT ONE TO
-// BUILD FROM: once the link generation has moved since gen, taken before the
-// row was read, an issuer's grant is neither built nor replaced from it, so a
-// request that read the old link cannot install it after the new one, nor end a
-// grant built from the newer row; it reads the row again.
+// another GitHub person than a NEWER row and the configuration give (a link made
+// or renamed, or linking turned off) is ended, with whatever it authorised, and
+// rebuilt from the row. A held grant built from a newer row than this one, by its
+// link version, is the one served: a request that read the row before a link
+// never ends the grant built after it. A ROW READ BEFORE THE GENERATION MOVED IS
+// NOT ONE TO BUILD FROM: once it has moved since gen, taken before the row was
+// read, an issuer's grant is neither built nor replaced from it, so a request
+// that read the row before a link, an unlink or an end cannot install what the
+// row said then; it reads the row again.
 func (s *Server) liveFor(row *Session, gen uint64) (*live, bool, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	issuer, known := s.issuerNamed(row.Issuer)
-	movedOn := row.Kind == webauth.KindOIDC && s.linkGen != gen
+	movedOn := row.Kind == webauth.KindOIDC && s.gen != gen
 
 	if l, ok := s.live[row.ID]; ok {
 		l.mu.Lock()
 		holds := l.grant.Holds()
+		older := row.Kind == webauth.KindOIDC && row.LinkVersion < l.version
 		same := row.Kind != webauth.KindOIDC || sameGitHub(l.grant.Principal, principalOf(row, issuer.LinkGitHub))
-		if holds && !same && movedOn {
+		switch {
+		case holds && (older || same):
+			l.version = max(l.version, row.LinkVersion)
+			l.mu.Unlock()
+
+			return l, true, false
+		case holds && movedOn:
 			l.mu.Unlock()
 
 			return nil, false, true
-		}
-		if holds && !same {
+		case holds:
 			l.grant.End()
 		}
 		l.mu.Unlock()
-
-		if holds && same {
-			return l, true, false
-		}
 
 		delete(s.live, row.ID)
 		if row.Kind == webauth.KindGitHub {
@@ -415,7 +444,7 @@ func (s *Server) liveFor(row *Session, gen uint64) (*live, bool, bool) {
 	}
 
 	l := &live{grant: webauth.NewGrant(s.base, principalOf(row, issuer.LinkGitHub), scope, row.ExpiresAt),
-		checkedAt: s.opts.Now()}
+		version: row.LinkVersion, checkedAt: s.opts.Now()}
 	s.live[row.ID] = l
 
 	return l, true, false
@@ -637,6 +666,7 @@ func (s *Server) revoke(ctx context.Context, row *Session, by string) {
 // drop ends the grant this process holds for a session and forgets it.
 func (s *Server) drop(id string) {
 	s.mu.Lock()
+	s.gen++
 	l, ok := s.live[id]
 	delete(s.live, id)
 	s.mu.Unlock()

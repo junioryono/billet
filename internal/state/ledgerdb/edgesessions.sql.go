@@ -349,7 +349,7 @@ func (q *Queries) ListStandingEdgeSessionIDs(ctx context.Context, arg ListStandi
 
 const readEdgeSession = `-- name: ReadEdgeSession :one
 SELECT session_id, csrf_hash, kind, issuer, subject, subject_id, display_name, created_at,
-       expires_at, ended_at, ended_reason, linked_id, linked_login, by_assertion
+       expires_at, ended_at, ended_reason, linked_id, linked_login, by_assertion, link_version
   FROM edge_sessions
  WHERE token_hash = $1
 `
@@ -369,6 +369,7 @@ type ReadEdgeSessionRow struct {
 	LinkedID    int64
 	LinkedLogin string
 	ByAssertion int64
+	LinkVersion int64
 }
 
 // The session a token names. sql.ErrNoRows is a token no session was handed out
@@ -391,6 +392,7 @@ func (q *Queries) ReadEdgeSession(ctx context.Context, tokenHash string) (ReadEd
 		&i.LinkedID,
 		&i.LinkedLogin,
 		&i.ByAssertion,
+		&i.LinkVersion,
 	)
 	return i, err
 }

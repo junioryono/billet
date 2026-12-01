@@ -4,9 +4,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
+	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/edge"
 	"github.com/junioryono/billet/internal/webauth"
 )
@@ -80,5 +82,23 @@ func TestTheEdgesStoreTranslatesTheLedgersLinkAnswers(t *testing.T) {
 	if err != nil || !removed || ended != 2 {
 		t.Errorf("Unlink = %v, %d, %v; want the link removed and both of the subject's sessions ended",
 			removed, ended, err)
+	}
+
+	// THE LEDGER'S BOUND ON A PERSON'S SESSIONS FROM A PROXY is too many sessions
+	// to the edge (a 429), through either writer, never a 503.
+	for n := range alloc.MaxAssertionSessions {
+		s := session(fmt.Sprintf("%032x", 0x100+n), "u-3")
+		s.ByAssertion = true
+		if err := store.Create(t.Context(), s); err != nil {
+			t.Fatalf("session %d of the bound: %v", n+1, err)
+		}
+	}
+	past := session(fmt.Sprintf("%032x", 0x200), "u-3")
+	past.ByAssertion = true
+	if err := store.Create(t.Context(), past); !errors.Is(err, edge.ErrTooManySessions) {
+		t.Errorf("Create past the bound = %v; want edge.ErrTooManySessions", err)
+	}
+	if _, err := store.CreateLinked(t.Context(), past); !errors.Is(err, edge.ErrTooManySessions) {
+		t.Errorf("CreateLinked past the bound = %v; want edge.ErrTooManySessions", err)
 	}
 }

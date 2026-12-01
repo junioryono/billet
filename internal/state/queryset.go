@@ -265,8 +265,8 @@ type ReadOps interface {
 	ReadEdgeGitHubLinkSubject(ctx context.Context, arg ledgerdb.ReadEdgeGitHubLinkSubjectParams) (string, error)
 	ListEdgeGitHubLinks(ctx context.Context, maxRows int64) ([]ledgerdb.EdgeGithubLink, error)
 	ReadStandingIssuerSession(ctx context.Context, arg ledgerdb.ReadStandingIssuerSessionParams) (string, error)
-	CountStandingAssertionSessionsOf(ctx context.Context,
-		arg ledgerdb.CountStandingAssertionSessionsOfParams) (int64, error)
+	CountAssertionSessionsOf(ctx context.Context,
+		arg ledgerdb.CountAssertionSessionsOfParams) (ledgerdb.CountAssertionSessionsOfRow, error)
 	// Workspaces and goldens (migration 86).
 	CountChargedComputesOfWorkspace(ctx context.Context, workspaceID string) (int64, error)
 	CountGoldenHolders(ctx context.Context, goldenID string) (ledgerdb.CountGoldenHoldersRow, error)

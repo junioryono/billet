@@ -102,6 +102,9 @@ func (m *memStore) Link(_ context.Context, l NewLink) (int64, error) {
 	if m.linkErr != nil {
 		return 0, m.linkErr
 	}
+	if !l.NotAfter.IsZero() && !m.now().Before(l.NotAfter) {
+		return 0, ErrLinkTooLate
+	}
 	for k, v := range m.links {
 		if k[0] == l.Issuer && k[1] != l.Subject && v.ID == l.GitHub.ID {
 			return 0, ErrLinkedElsewhere
@@ -112,6 +115,7 @@ func (m *memStore) Link(_ context.Context, l NewLink) (int64, error) {
 		return 0, ErrNoSession
 	}
 	s.Linked = l.GitHub
+	s.LinkVersion++
 	m.links[[2]string{l.Issuer, l.Subject}] = l.GitHub
 
 	now := m.now()
@@ -122,8 +126,10 @@ func (m *memStore) Link(_ context.Context, l NewLink) (int64, error) {
 			o.EndedAt = now
 			ended++
 		}
-		if o.Issuer == l.Issuer && o.Subject == l.Subject && o.standsAt(now) && o.Linked.ID == l.GitHub.ID {
+		if o.ID != s.ID && o.Issuer == l.Issuer && o.Subject == l.Subject && o.standsAt(now) &&
+			o.Linked.ID == l.GitHub.ID && o.Linked.Login != l.GitHub.Login {
 			o.Linked.Login = l.GitHub.Login
+			o.LinkVersion++
 		}
 	}
 	if m.linkAppliedErr != nil {
@@ -456,10 +462,19 @@ func (f *fakeIssuer) Exchange(_ context.Context, code, _, _, nonce string, _ tim
 type whoAPI struct {
 	entered chan struct{}
 	ended   chan struct{}
+	// deadlines is the deadline each held-open request's context had as it
+	// entered, zero for none, and whether it was already over.
+	deadlines chan entry
+}
+
+// entry is what a held-open request's context said as it entered the API.
+type entry struct {
+	deadline time.Time
+	over     bool
 }
 
 func newWhoAPI() *whoAPI {
-	return &whoAPI{entered: make(chan struct{}, 4), ended: make(chan struct{}, 4)}
+	return &whoAPI{entered: make(chan struct{}, 4), ended: make(chan struct{}, 4), deadlines: make(chan entry, 4)}
 }
 
 func (a *whoAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -469,6 +484,11 @@ func (a *whoAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Path == "/api/v1/wait" {
+		deadline, _ := r.Context().Deadline()
+		select {
+		case a.deadlines <- entry{deadline: deadline, over: r.Context().Err() != nil}:
+		default:
+		}
 		a.entered <- struct{}{}
 		<-r.Context().Done()
 		a.ended <- struct{}{}

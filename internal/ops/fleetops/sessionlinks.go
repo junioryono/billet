@@ -16,9 +16,11 @@ import (
 // linksListed bounds what `billet sessions links` reads.
 const linksListed = 1000
 
-// githubOf is the GitHub person a session counts as, quoted, as the list prints
-// it: a GitHub person themselves, an issuer's subject by the account it linked,
-// and "-" for an issuer's subject that linked none.
+// githubOf is the GitHub person a session's row records, quoted, as the list
+// prints it: a GitHub person themselves, an issuer's subject by the account it
+// linked, and "-" for an issuer's subject that linked none. The row, not the
+// edge: the edge counts a link only while its issuer sets link_github, which this
+// command does not read.
 func githubOf(s *alloc.EdgeSession) string {
 	switch {
 	case s.Kind == alloc.EdgeSessionGitHub:

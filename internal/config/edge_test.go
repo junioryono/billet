@@ -283,6 +283,8 @@ func TestTheEdgeRefusesAnAssertionItCouldConfuse(t *testing.T) {
 			"is a header the edge reads for itself"},
 		{"the Expect header", "header: Cf-Access-Jwt-Assertion", "header: expect",
 			"is a header the edge reads for itself"},
+		{"a proxy's own credential header", "header: Cf-Access-Jwt-Assertion", "header: proxy-AUTHORIZATION",
+			"is a header the edge reads for itself"},
 		{"a cookie for an issuer whose people link", "      header: Cf-Access-Jwt-Assertion\n    link_github",
 			"      header: Cf-Access-Jwt-Assertion\n      cookie: CF_Authorization\n    link_github",
 			"assertion.cookie and link_github are both set"},
