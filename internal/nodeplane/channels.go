@@ -2,6 +2,7 @@ package nodeplane
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -38,9 +39,13 @@ var (
 	ErrNoChannel = errors.New("nodeplane: the node has no relay channel")
 	// ErrChannelTooOld is ErrNoChannel for a node whose wire is older than the channel.
 	ErrChannelTooOld = fmt.Errorf("%w: its wire is older than the relay channel", ErrNoChannel)
-	// ErrChannelRevoked is ErrNoChannel for a channel whose certificate was revoked
-	// after it was dialled: it is closed, and the node dials again with whatever it holds.
+	// ErrChannelRevoked is ErrNoChannel for a channel whose certificate was revoked, or
+	// has expired, since it was dialled: it is closed, and the node dials again with
+	// whatever it holds.
 	ErrChannelRevoked = fmt.Errorf("%w: its certificate has been revoked", ErrNoChannel)
+	// errChannelExpired is ErrChannelRevoked for a certificate past its NotAfter: the
+	// handshake checked it once, and a channel outlives the handshake.
+	errChannelExpired = fmt.Errorf("%w, or has expired", ErrChannelRevoked)
 
 	// The node's refusals of a stream, by its code (nodeapi.Stream*).
 	ErrStreamNotFound     = errors.New("nodeplane: the node holds no such instance")
@@ -89,6 +94,8 @@ type channel struct {
 	open        func() *mux.Session
 	admit       admission
 	dial        uint64
+	// gone is closed when the registration the channel was taken under ends; nil never.
+	gone <-chan struct{}
 }
 
 // channelBook is each node's channels, on a lock of its own: dispatch holds the plane's
@@ -109,9 +116,10 @@ type channelBook struct {
 	// returns only once nothing it held still carries a stream or asks the ledger.
 	closing sync.WaitGroup
 	askers  sync.WaitGroup
-	// claim records a dial as its process's newest taken, and says whether it is; nil
-	// takes every dial (a book without a plane, in tests).
-	claim func(node, incarnation string, dial uint64) bool
+	// claim records a dial as its process's newest taken, and answers the channel closed
+	// when that registration ends, or nil for a dial not taken; a nil claim takes every
+	// dial, and nothing ends its registration (a book without a plane, in tests).
+	claim func(node, incarnation string, dial uint64) <-chan struct{}
 	// leaving is every channel taken out of the book whose close has not returned, so a
 	// registration can wait for its predecessor's whoever is closing it.
 	leaving map[*channel]channelKey
@@ -152,9 +160,11 @@ func (b *channelBook) closeDetached(c *channel) {
 // incarnation and negotiated wire, or false for a node not registered.
 type registration func() (incarnation string, version int, ok bool)
 
-// THE LOCK ORDER IS THE BOOK'S, THEN THE PLANE'S: a registration is read under the book's
-// lock, so that whether a channel is the registered process's and what the book does about
-// it are one decision. Nothing holding the plane's mutex takes the book's.
+// THE LOCK ORDER IS THE BOOK'S, THEN regMu: a registration is read under the book's lock,
+// from the channels' own record (Plane.regs, under regMu, a leaf), so that whether a channel
+// is the registered process's and what the book does about it are one decision. The book
+// never takes the plane's mutex, which a registration holds across a ledger write, and
+// nothing holding the plane's mutex takes the book's.
 
 // install takes a channel a node process dialled, in place of any it had, and answers
 // false when the plane has stopped serving or the process that dialled it is not the one
@@ -201,8 +211,11 @@ func (b *channelBook) take(ctx context.Context, key channelKey, c *channel, regi
 	// A DIAL NO NEWER THAN ONE ALREADY TAKEN IS NOT TAKEN: it was stalled on the way, and
 	// the node has since let it go and dialled again, or the later dial's channel would be
 	// closed under the terminal on it. The record is on the node's, and goes with it.
-	if b.claim != nil && !b.claim(key.node, c.incarnation, c.dial) {
-		return nil, false
+	if b.claim != nil {
+		c.gone = b.claim(key.node, c.incarnation, c.dial)
+		if c.gone == nil {
+			return nil, false
+		}
 	}
 
 	// STARTED ONLY NOW THE DIAL IS TAKEN: mux.Open waits for nothing, and a refused dial
@@ -239,8 +252,8 @@ func (b *channelBook) take(ctx context.Context, key channelKey, c *channel, regi
 // opened on it: a revocation reaches the streams it carries within it.
 const readmitEvery = 30 * time.Second
 
-// watch forgets a channel once it ends, and asks about its certificate every
-// readmitEvery while it lives: one proved revoked is closed, with every stream on it.
+// watch forgets a channel once it ends, closes it when the registration it was taken under
+// ends, and asks about its certificate every readmitEvery while it lives: one proved revoked is closed, with every stream on it.
 // Could-not-tell closes nothing, as it opens nothing: the next open asks again and
 // refuses. ctx is the channel's own, which outlives the request that dialled it.
 func (b *channelBook) watch(ctx context.Context, key channelKey, c *channel) {
@@ -249,12 +262,21 @@ func (b *channelBook) watch(ctx context.Context, key channelKey, c *channel) {
 	tick := time.NewTicker(readmitEvery)
 	defer tick.Stop()
 
+	gone := c.gone
+
 	for {
 		select {
 		case <-c.session.Done():
 			b.forget(key, c)
 
 			return
+		case <-gone:
+			// THE REGISTRATION THAT TOOK IT ENDED, the node forgotten or another process
+			// registered: no stream goes on through a channel nothing registered stands
+			// behind.
+			gone = nil
+
+			b.remove(key, c)
 		case <-tick.C:
 			if c.admit != nil {
 				b.readmit(ctx, key, c)
@@ -609,7 +631,7 @@ func (p *Plane) registeredFor(nodeName string) (string, int, bool) {
 	defer p.regMu.Unlock()
 
 	r, ok := p.regs[nodeName]
-	if !ok {
+	if !ok || r.forgotten {
 		return "", 0, false
 	}
 
@@ -851,11 +873,25 @@ func (h *handler) channelAdmission(r *http.Request, node string) admission {
 	}
 
 	leaf := r.TLS.PeerCertificates[0]
+
+	return certificateAdmission(node, leaf, h.revocations, time.Now)
+}
+
+// certificateAdmission asks about leaf at each open and every readmitEvery: past its
+// NotAfter, or revoked, the channel is closed; a revocation list that cannot be read is
+// could-not-tell.
+func certificateAdmission(node string, leaf *x509.Certificate, revocations Revocations,
+	now func() time.Time,
+) admission {
 	serial := wirecert.Serial(leaf)
 	issued := leaf.NotBefore.Add(wirecert.ClockSkew)
-	revocations := h.revocations
+	expires := leaf.NotAfter
 
 	return func(ctx context.Context) error {
+		if now().After(expires) {
+			return errChannelExpired
+		}
+
 		revoked, err := revocations.CertRevokedFor(ctx, node, serial, issued)
 		switch {
 		case err != nil:

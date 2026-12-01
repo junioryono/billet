@@ -180,9 +180,16 @@ func TestAWorkspaceTerminalIsOnlyAWorkspaces(t *testing.T) {
 			p := &reachingProvider{fakeProvider: &fakeProvider{kind: config.ProviderFirecracker}}
 			r := New(workspaceLedger{Allocator: a, open: tc.open, err: tc.err}, host, &fakeJIT{setID: 7}, p, nil)
 
-			_, err := r.OpenStream(t.Context(), nodeapi.StreamOpen{Kind: nodeapi.StreamWorkspaceTerminal, Compute: compute})
-			if got := refusalCode(t, err); got != tc.want {
-				t.Errorf("refused %s, want %s", got, tc.want)
+			// A WORKSPACE'S PREVIEW PORT TOO, which the provider alone would reach in any
+			// jail with a workspace network.
+			for _, open := range []nodeapi.StreamOpen{
+				{Kind: nodeapi.StreamWorkspaceTerminal, Compute: compute},
+				{Kind: nodeapi.StreamWorkspacePort, Compute: compute, Port: 3000},
+			} {
+				_, err := r.OpenStream(t.Context(), open)
+				if got := refusalCode(t, err); got != tc.want {
+					t.Errorf("%s: refused %s, want %s", open.Kind, got, tc.want)
+				}
 			}
 
 			if len(p.dials) != 0 {

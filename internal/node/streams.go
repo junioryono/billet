@@ -128,6 +128,21 @@ func (r *Runner) openWorkspacePort(ctx context.Context, open nodeapi.StreamOpen)
 		return nil, refuse(nodeapi.StreamUnavailable, "this node's backend runs no workspace")
 	}
 
+	// A COMPUTE THE LEDGER CHARGES HERE AS A WORKSPACE, as a workspace's terminal is: the
+	// provider's dial reaches any jail with a workspace network, a golden build's among
+	// them.
+	computes, err := r.workspaceComputesOrUnknown(ctx)
+	if err != nil {
+		r.log.Warn("could not tell whether a relay stream names a workspace here", "compute", open.Compute,
+			"error", err)
+
+		return nil, refuse(nodeapi.StreamUnavailable, "this node could not tell which workspaces it runs")
+	}
+
+	if computes[open.Compute] != workspace.KindWorkspace {
+		return nil, refuse(nodeapi.StreamNotFound, "this node runs no such workspace")
+	}
+
 	conn, err := dialer.DialWorkspace(ctx, instance, open.Port)
 	if err == nil {
 		return conn, nil

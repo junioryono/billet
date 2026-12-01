@@ -651,7 +651,8 @@ func TestAChannelsAdmissionAsksAboutItsOwnCertificate(t *testing.T) {
 	t.Parallel()
 
 	notBefore := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
-	leaf := &x509.Certificate{SerialNumber: big.NewInt(0x5e1f), NotBefore: notBefore}
+	leaf := &x509.Certificate{SerialNumber: big.NewInt(0x5e1f), NotBefore: notBefore,
+		NotAfter: time.Now().Add(24 * time.Hour)}
 
 	revocations := &recordedRevocations{}
 	h := &handler{requireCert: true, revocations: revocations}
@@ -1383,7 +1384,7 @@ func TestADropBelowTheChannelsWireEndsTheChannel(t *testing.T) {
 	p.publishRegistration(p.nodes["n1"])
 	p.mu.Unlock()
 
-	if p.claimDial("n1", "incarnation-1", dials.Add(1)) {
+	if p.claimDial("n1", "incarnation-1", dials.Add(1)) != nil {
 		t.Error("a dial was claimed for a process whose wire is below the channel's")
 	}
 
@@ -1592,11 +1593,11 @@ func TestARefusedDialCarriesNothingButItsUpgrade(t *testing.T) {
 		release := func() { once.Do(func() { close(decide) }) }
 		t.Cleanup(release)
 
-		p.channels.claim = func(string, string, uint64) bool {
+		p.channels.claim = func(string, string, uint64) <-chan struct{} {
 			close(deciding)
 			<-decide
 
-			return false
+			return nil
 		}
 
 		near, far := net.Pipe()
@@ -1665,17 +1666,12 @@ func TestAStoppedBookAsksNothingOfALateOpenOrRegistration(t *testing.T) {
 }
 
 // THE RELAY CHANNELS NEVER WAIT FOR THE PLANE'S MUTEX, which a registration may hold across
-// a ledger write: with it held, a terminal is opened and answers, and the plane's stop
-// closes every channel and returns.
+// a ledger write: with it held, a channel is taken, an operator's attach to a job's terminal
+// is opened over it and answers, and the plane's stop closes every channel and returns.
 func TestTheRelayChannelsNeverWaitForThePlanesMutex(t *testing.T) {
 	t.Parallel()
 
 	p := aPlaneWithNode()
-
-	c, _ := dialled(t, "incarnation-1")
-	if !p.channels.install(t.Context(), interactive, c, p.registrationOf("n1")) {
-		t.Fatal("the channel was not taken")
-	}
 
 	// A REGISTRATION'S LEDGER WRITE, holding the plane's mutex throughout.
 	p.mu.Lock()
@@ -1684,8 +1680,14 @@ func TestTheRelayChannelsNeverWaitForThePlanesMutex(t *testing.T) {
 	done := make(chan error, 1)
 
 	go func() {
-		stream, err := p.OpenNodeStream(t.Context(), "n1", nodeapi.StreamOpen{Kind: nodeapi.StreamJobTerminal,
-			Lease: "lease-1"})
+		c, _ := dialled(t, "incarnation-1")
+		if !p.channels.install(t.Context(), interactive, c, p.registrationOf("n1")) {
+			done <- errors.New("the channel was not taken")
+
+			return
+		}
+
+		stream, err := p.OpenGuestStream(t.Context(), "n1", "lease-1")
 		if err == nil {
 			_ = stream.Close()
 			p.CloseChannels()
@@ -1697,10 +1699,53 @@ func TestTheRelayChannelsNeverWaitForThePlanesMutex(t *testing.T) {
 	select {
 	case err := <-done:
 		if err != nil {
-			t.Fatalf("an open with the plane's mutex held answered %v", err)
+			t.Fatalf("with the plane's mutex held: %v", err)
 		}
 	case <-time.After(10 * time.Second):
-		t.Fatal("an open or a stop waited for the plane's mutex")
+		t.Fatal("a dial, an attach or a stop waited for the plane's mutex")
+	}
+}
+
+// A CHANNEL ENDS WITH THE REGISTRATION IT WAS TAKEN UNDER: the node is forgotten (expired,
+// or withdrawn) while its relay connection stays healthy, and the terminal on it ends, with
+// no successor to close it.
+func TestAChannelEndsWithItsRegistration(t *testing.T) {
+	t.Parallel()
+
+	p := aPlaneWithNode()
+
+	c, _ := dialled(t, "incarnation-1")
+	if !p.channels.install(t.Context(), interactive, c, p.registrationOf("n1")) {
+		t.Fatal("the channel was not taken")
+	}
+
+	held, err := c.session.Open(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	roundTrips(t, held, "the terminal answers while the node is registered")
+
+	p.mu.Lock()
+	p.forgetNodeLocked(p.nodes["n1"])
+	p.mu.Unlock()
+
+	ended := make(chan error, 1)
+
+	go func() {
+		_, err := io.ReadAll(held)
+		ended <- err
+	}()
+
+	select {
+	case err := <-ended:
+		if !errors.Is(err, mux.ErrClosed) {
+			t.Fatalf("the terminal ended with %v once its node was forgotten, want mux.ErrClosed", err)
+		}
+	case <-time.After(10 * time.Second):
+		_ = held.Close()
+
+		t.Fatal("a terminal went on after the registration that took its channel ended")
 	}
 }
 
@@ -1786,4 +1831,79 @@ func TestAStoppedPlanesRegistrationWaitsForItsOwnNodesClose(t *testing.T) {
 
 		_ = node.Close()
 	})
+}
+
+// A CHANNEL'S CERTIFICATE PAST ITS NotAfter CLOSES IT, as a revoked one does: the handshake
+// checked it once, and a channel outlives the handshake. Before then, the revocation list
+// answers.
+func TestAChannelsCertificatePastItsExpiryClosesIt(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	leaf := &x509.Certificate{SerialNumber: big.NewInt(7), NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour)}
+	list := &recordedRevocations{}
+
+	at := now
+	admit := certificateAdmission("n1", leaf, list, func() time.Time { return at })
+
+	if err := admit(t.Context()); err != nil {
+		t.Fatalf("a certificate within its life answered %v", err)
+	}
+
+	at = now.Add(2 * time.Hour)
+
+	if err := admit(t.Context()); !errors.Is(err, ErrChannelRevoked) {
+		t.Fatalf("a certificate past its NotAfter answered %v, want ErrChannelRevoked", err)
+	}
+
+	list.mu.Lock()
+	defer list.mu.Unlock()
+
+	if len(list.asked) != 1 {
+		t.Errorf("the revocation list was asked %d times; want once, the expired certificate needing no asking",
+			len(list.asked))
+	}
+}
+
+// A NODE FORGOTTEN AND REGISTERED AGAIN BY THE SAME PROCESS GOES ON FROM ITS DIAL NUMBER: a
+// dial the process gave up on before it was forgotten is never taken after, while a new
+// process numbers from one.
+func TestADialNumberOutlivesTheNodeBeingForgotten(t *testing.T) {
+	t.Parallel()
+
+	p := archPlane(t, archNode("incarnation-1", config.ArchX64))
+
+	if p.claimDial("n1", "incarnation-1", 5) == nil {
+		t.Fatal("dial 5 was not taken")
+	}
+
+	p.ForgetForTest("n1")
+
+	if _, _, ok := p.registeredFor("n1"); ok {
+		t.Fatal("a forgotten node still reads as registered")
+	}
+
+	if p.claimDial("n1", "incarnation-1", 6) != nil {
+		t.Error("a dial was taken for a forgotten node")
+	}
+
+	if _, err := p.Register(t.Context(), archNode("incarnation-1", config.ArchX64)); err != nil {
+		t.Fatalf("register the same process again: %v", err)
+	}
+
+	if p.claimDial("n1", "incarnation-1", 3) != nil {
+		t.Error("a dial the process gave up on before it was forgotten was taken after it registered again")
+	}
+
+	if p.claimDial("n1", "incarnation-1", 7) == nil {
+		t.Error("the same process's next dial was refused")
+	}
+
+	if _, err := p.Register(t.Context(), archNode("incarnation-2", config.ArchX64)); err != nil {
+		t.Fatalf("register a successor: %v", err)
+	}
+
+	if p.claimDial("n1", "incarnation-2", 1) == nil {
+		t.Error("a successor's first dial was refused for its predecessor's numbers")
+	}
 }

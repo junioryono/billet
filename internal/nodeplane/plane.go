@@ -667,6 +667,13 @@ type registered struct {
 	// plane took, zero for none; it starts again with each incarnation, as the process's
 	// numbering does, and goes with the registration.
 	dial uint64
+	// gone is closed when this registration ends, by a successor's or by the node being
+	// forgotten: every channel taken under it closes then.
+	gone chan struct{}
+	// forgotten is a record kept after its node was forgotten, for its dial number alone:
+	// the same process registering again goes on from it, so a dial it gave up on before
+	// is never taken. Kept per node name, as the plane's tombstones are.
+	forgotten bool
 }
 
 // publishRegistration records n's registration for the relay channels. Caller holds p.mu,
@@ -680,9 +687,18 @@ func (p *Plane) publishRegistration(n *node) {
 	}
 
 	r, ok := p.regs[n.name]
-	if !ok || r.incarnation != n.incarnation {
-		r = &registered{}
+
+	switch {
+	case !ok || r.incarnation != n.incarnation:
+		if ok && !r.forgotten {
+			close(r.gone)
+		}
+
+		r = &registered{gone: make(chan struct{})}
 		p.regs[n.name] = r
+	case r.forgotten:
+		// THE SAME PROCESS, REGISTERED AGAIN: its dial number goes on.
+		r.gone, r.forgotten = make(chan struct{}), false
 	}
 
 	r.incarnation, r.version = n.incarnation, n.wireVersion
@@ -693,24 +709,29 @@ func (p *Plane) unpublishRegistration(name string) {
 	p.regMu.Lock()
 	defer p.regMu.Unlock()
 
-	delete(p.regs, name)
+	if r, ok := p.regs[name]; ok && !r.forgotten {
+		close(r.gone)
+		r.forgotten = true
+	}
 }
 
 // claimDial records dial as the newest relay channel dial of node's process incarnation,
-// and says whether it is: false for another process, for a wire below the channel's, and
-// for a dial no newer than one already taken, all read in the one critical section.
-func (p *Plane) claimDial(nodeName, incarnation string, dial uint64) bool {
+// and answers the channel closed when that registration ends; nil for another process, for
+// a wire below the channel's, and for a dial no newer than one already taken, all read in
+// the one critical section.
+func (p *Plane) claimDial(nodeName, incarnation string, dial uint64) <-chan struct{} {
 	p.regMu.Lock()
 	defer p.regMu.Unlock()
 
 	r, ok := p.regs[nodeName]
-	if !ok || r.incarnation != incarnation || r.version < nodeapi.VersionRelayChannel || dial <= r.dial {
-		return false
+	if !ok || r.forgotten || r.incarnation != incarnation || r.version < nodeapi.VersionRelayChannel ||
+		dial <= r.dial {
+		return nil
 	}
 
 	r.dial = dial
 
-	return true
+	return r.gone
 }
 
 // Watch expires silent nodes until the context ends.

@@ -161,6 +161,12 @@ func (s *countedStream) Close() error {
 // older than the wire is told by the pending command's minWire; either is could-not-tell about
 // the guest. The caller closes it.
 func (p *Plane) OpenGuestStream(ctx context.Context, nodeName, leaseID string) (io.ReadWriteCloser, error) {
+	// THE RELAY PATH IS CHOSEN FROM THE CHANNELS' OWN RECORD, never under the plane's mutex,
+	// which another node's registration may hold across a ledger write.
+	if _, version, ok := p.registeredFor(nodeName); ok && version >= nodeapi.VersionRelayChannel {
+		return p.OpenNodeStream(ctx, nodeName, nodeapi.StreamOpen{Kind: nodeapi.StreamJobTerminal, Lease: leaseID})
+	}
+
 	p.mu.Lock()
 	n, known := p.nodes[nodeName]
 
@@ -174,6 +180,7 @@ func (p *Plane) OpenGuestStream(ctx context.Context, nodeName, leaseID string) (
 		return nil, fmt.Errorf("%w: node %s is not registered", ErrNoNode, nodeName)
 	}
 
+	// REGISTERED AGAIN AT THE CHANNEL'S WIRE since the record was read: the relay, still.
 	if version >= nodeapi.VersionRelayChannel {
 		return p.OpenNodeStream(ctx, nodeName, nodeapi.StreamOpen{Kind: nodeapi.StreamJobTerminal, Lease: leaseID})
 	}

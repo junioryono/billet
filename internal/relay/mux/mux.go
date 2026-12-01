@@ -74,10 +74,11 @@ const Window = 128 << 10
 // grantAt is how much a reader consumes before it grants it back.
 const grantAt = Window / 4
 
-// controlQueue bounds the frames waiting for the session's own writer. A stream has at
-// most one grant waiting (they coalesce) and one reset, so a healthy peer never fills it;
-// one that lets it fill reads nothing, and the session ends.
-const controlQueue = 4 * DefaultMaxStreams
+// controlQueuePerStream bounds the frames waiting for the session's own writer, per
+// stream the session may hold. A stream has at most one refusal, one grant waiting (they
+// coalesce) and one reset, and the session one ping and one pong, so a healthy peer never
+// fills it; one that lets it fill reads nothing, and the session ends.
+const controlQueuePerStream = 4
 
 // writePiece is the most one write to the connection carries, so a frame's progress is
 // seen piece by piece and a slow link that moves is never taken for one that stopped.
@@ -270,11 +271,15 @@ func Accept(ctx context.Context, conn io.ReadWriteCloser, opts Options, handler 
 
 func start(ctx context.Context, conn io.ReadWriteCloser, opts Options, opener bool, handler Handler) *Session {
 	ctx, cancel := context.WithCancel(ctx)
+	opts = opts.withDefaults()
 	s := &Session{
-		conn: conn, opts: opts.withDefaults(), opener: opener, handler: handler,
+		conn: conn, opts: opts, opener: opener, handler: handler,
 		cancel: cancel, streams: map[uint32]*Stream{}, nextID: 1, heard: time.Now(),
 		openLock: make(chan struct{}, 1), wlock: make(chan struct{}, 1),
-		control: make(chan outFrame, controlQueue), done: make(chan struct{}), ended: make(chan struct{}),
+		// SIZED BY THE STREAMS THIS SESSION MAY HOLD, not the default's: a session allowed
+		// more is not ended for being busy.
+		control: make(chan outFrame, controlQueuePerStream*opts.MaxStreams),
+		done:    make(chan struct{}), ended: make(chan struct{}),
 	}
 
 	go s.read(ctx)

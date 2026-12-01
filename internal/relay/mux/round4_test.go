@@ -462,17 +462,43 @@ func TestAnOpenGivenUpBeforeItsFirstByteIsNeverWritten(t *testing.T) {
 
 		writeRaw(b, typePing, 0, make([]byte, 8))
 
-		for f := range frames {
-			if f.kind == typeOpen {
-				t.Fatal("an open given up before its first byte was written")
-			}
+		// THE SESSION GOES ON: its pong comes, behind anything written for the open.
+		ponged := false
 
-			if f.kind == typePong {
-				break
+		for !ponged {
+			select {
+			case f, ok := <-frames:
+				if !ok {
+					t.Fatal("giving up an open ended the session")
+				}
+
+				if f.kind == typeOpen {
+					t.Fatal("an open given up before its first byte was written")
+				}
+
+				ponged = f.kind == typePong
+			case <-time.After(10 * time.Second):
+				t.Fatal("the session never answered a ping after an open was given up")
 			}
 		}
 
 		_ = s.Close()
 		_ = b.Close()
+	}
+}
+
+// THE CONTROL QUEUE IS SIZED BY THE STREAMS A SESSION MAY HOLD: one allowed more than the
+// default is not ended for being busy.
+func TestTheControlQueueFollowsTheStreamLimit(t *testing.T) {
+	t.Parallel()
+
+	a, b := net.Pipe()
+	defer b.Close()
+
+	s := Open(t.Context(), a, Options{MaxStreams: 4 * DefaultMaxStreams})
+	defer s.Close()
+
+	if got, want := cap(s.control), controlQueuePerStream*4*DefaultMaxStreams; got != want {
+		t.Errorf("a session holding up to %d streams queues %d control frames, want %d", 4*DefaultMaxStreams, got, want)
 	}
 }
