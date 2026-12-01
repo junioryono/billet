@@ -43,6 +43,10 @@ var (
 	// ErrOutsideTarget is a repository the target does not serve: another owner,
 	// or for a repository target any repository but its own.
 	ErrOutsideTarget = errors.New("github: the repository is not inside the workspaces App's target")
+	// ErrNotAdmin is GitHub's answer that the user is not an admin of the
+	// repository: their base role is write, read, none or anything but admin
+	// (maintain is answered as write, and never proves).
+	ErrNotAdmin = errors.New("github: the user is not an admin of the repository")
 )
 
 // RepositoryTokenRenewal is how long before its expiry a repository token is
@@ -299,6 +303,71 @@ func (w WorkspaceTokens) ProveWriteAccess(ctx context.Context, req WorkspaceRequ
 
 	return WriteProof{RepositoryID: repo.ID, Repository: repo.FullName, OrgID: req.OrgID, UserID: req.UserID,
 		Login: login, Permission: permission}, nil
+}
+
+// AdminProof is what GitHub answered that proved a user an admin of a repository.
+type AdminProof struct {
+	RepositoryID int64
+	// Repository is the repository's canonical owner/name, as GitHub spells it.
+	Repository string
+	OrgID      int64
+	UserID     int64
+	// Login is the user's login at the moment of the proof.
+	Login string
+}
+
+// ProveRepositoryAdmin asks GitHub whether the request's user is an admin of its
+// repository, through the workspaces App's installation, by ids: the repository
+// read by its id, the login by the user's id, and the collaborator permission by the
+// repository's id with the answer's user id compared (the workspace secrets record,
+// measured 2026-11-30). Only a base role of admin proves. A refusal is ErrNotAdmin,
+// ErrNoWriteAccess (no such user, or an account that is not a person), ErrNotCovered
+// or ErrOutsideTarget; could-not-tell is an error Undecided answers true for.
+func (w WorkspaceTokens) ProveRepositoryAdmin(ctx context.Context, req WorkspaceRequest) (AdminProof, error) {
+	if err := w.inTarget(req); err != nil {
+		return AdminProof{}, err
+	}
+
+	repo, err := w.readRepository(ctx, fmt.Sprintf("%s/repositories/%d", w.base, req.RepositoryID), req.Repository)
+	if err != nil {
+		return AdminProof{}, err
+	}
+
+	switch {
+	case repo.ID != req.RepositoryID:
+		return AdminProof{}, fmt.Errorf("%w: GitHub answered for repository %d, not %d", errNoAnswer, repo.ID,
+			req.RepositoryID)
+	case repo.Owner.ID != req.OrgID:
+		return AdminProof{}, fmt.Errorf("%w: %s belongs to account %d, not organisation %d", ErrOutsideTarget,
+			repo.FullName, repo.Owner.ID, req.OrgID)
+	}
+
+	login, err := w.login(ctx, req.UserID)
+	if err != nil {
+		return AdminProof{}, err
+	}
+
+	role, err := w.readRole(ctx, req.RepositoryID, login, req.UserID)
+	if err != nil {
+		return AdminProof{}, err
+	}
+
+	// ADMIN ALONE, and its flags agreeing: a role of admin whose admin or push flag
+	// is false, or another role whose admin flag is true, says nothing either way.
+	admin := role.permission == "admin"
+
+	switch {
+	case role.admin != nil && *role.admin != admin:
+		return AdminProof{}, fmt.Errorf("%w: user %d's role and its admin flag disagree", errNoAnswer, req.UserID)
+	case admin && role.push != nil && !*role.push:
+		return AdminProof{}, fmt.Errorf("%w: user %d's admin role has no push", errNoAnswer, req.UserID)
+	case !admin:
+		return AdminProof{}, fmt.Errorf("%w: user %d is not an admin of repository %d", ErrNotAdmin, req.UserID,
+			req.RepositoryID)
+	}
+
+	return AdminProof{RepositoryID: repo.ID, Repository: repo.FullName, OrgID: req.OrgID, UserID: req.UserID,
+		Login: login}, nil
 }
 
 // Mint proves the owner may write and then mints the workspace's token, for the one
@@ -998,50 +1067,16 @@ func (w WorkspaceTokens) login(ctx context.Context, userID int64) (string, error
 // id, admin or write, or a refusal.
 func (w WorkspaceTokens) permission(ctx context.Context, repositoryID int64, login string, userID int64,
 ) (string, error) {
-	endpoint := fmt.Sprintf("%s/repositories/%d/collaborators/%s/permission", w.base, repositoryID,
-		urlPathEscape(login))
-
-	status, body, err := w.get(ctx, endpoint, "read the owner's permission")
+	role, err := w.readRole(ctx, repositoryID, login, userID)
 	if err != nil {
 		return "", err
-	}
-
-	switch status {
-	case http.StatusOK:
-	case http.StatusNotFound:
-		// THE LOGIN WAS JUST READ BY ID, so a 404 here is a login renamed, or a
-		// repository leaving the installation, between two reads: could-not-tell.
-		return "", fmt.Errorf("%w: GitHub knew user %s a moment ago and not on repository %d now", errNoAnswer,
-			boundedText(login), repositoryID)
-	default:
-		return "", notAnswered("read "+boundedText(login)+"'s permission", status, body)
-	}
-
-	var answer struct {
-		Permission string `json:"permission"`
-		User       *struct {
-			ID          int64 `json:"id"`
-			Permissions *struct {
-				Push *bool `json:"push"`
-			} `json:"permissions"`
-		} `json:"user"`
-	}
-	if err := json.Unmarshal(body, &answer); err != nil || answer.User == nil || answer.Permission == "" {
-		return "", fmt.Errorf("%w: the permission's answer was not one billet can read", errNoAnswer)
-	}
-
-	// THE ID IS THE PROOF'S SUBJECT, and the login only how GitHub's endpoint is
-	// addressed: a login renamed and taken since it was read names someone else.
-	if answer.User.ID != userID {
-		return "", fmt.Errorf("%w: the login %s named user %d when it was read and %d now", errNoAnswer,
-			boundedText(login), userID, answer.User.ID)
 	}
 
 	// TWO FIELDS THAT DISAGREE ARE NOT AN ANSWER, in either direction: a role of
 	// write whose push flag is false, or a role of read whose push flag is true, says
 	// nothing either way.
-	writes := answer.Permission == "admin" || answer.Permission == "write"
-	if p := answer.User.Permissions; p != nil && p.Push != nil && *p.Push != writes {
+	writes := role.permission == "admin" || role.permission == "write"
+	if role.push != nil && *role.push != writes {
 		return "", fmt.Errorf("%w: user %d's role and its push flag disagree", errNoAnswer, userID)
 	}
 
@@ -1050,7 +1085,66 @@ func (w WorkspaceTokens) permission(ctx context.Context, repositoryID int64, log
 			userID, repositoryID)
 	}
 
-	return answer.Permission, nil
+	return role.permission, nil
+}
+
+// repositoryRole is a user's base role on a repository as GitHub answered it, with
+// the flags it answered beside it, each absent when GitHub left it out.
+type repositoryRole struct {
+	permission  string
+	push, admin *bool
+}
+
+// readRole is the collaborator permission, read by the repository's id, about the
+// user it was asked of: an answer naming another user id is could-not-tell.
+func (w WorkspaceTokens) readRole(ctx context.Context, repositoryID int64, login string, userID int64,
+) (repositoryRole, error) {
+	endpoint := fmt.Sprintf("%s/repositories/%d/collaborators/%s/permission", w.base, repositoryID,
+		urlPathEscape(login))
+
+	status, body, err := w.get(ctx, endpoint, "read the owner's permission")
+	if err != nil {
+		return repositoryRole{}, err
+	}
+
+	switch status {
+	case http.StatusOK:
+	case http.StatusNotFound:
+		// THE LOGIN WAS JUST READ BY ID, so a 404 here is a login renamed, or a
+		// repository leaving the installation, between two reads: could-not-tell.
+		return repositoryRole{}, fmt.Errorf("%w: GitHub knew user %s a moment ago and not on repository %d now", errNoAnswer,
+			boundedText(login), repositoryID)
+	default:
+		return repositoryRole{}, notAnswered("read "+boundedText(login)+"'s permission", status, body)
+	}
+
+	var answer struct {
+		Permission string `json:"permission"`
+		User       *struct {
+			ID          int64 `json:"id"`
+			Permissions *struct {
+				Push  *bool `json:"push"`
+				Admin *bool `json:"admin"`
+			} `json:"permissions"`
+		} `json:"user"`
+	}
+	if err := json.Unmarshal(body, &answer); err != nil || answer.User == nil || answer.Permission == "" {
+		return repositoryRole{}, fmt.Errorf("%w: the permission's answer was not one billet can read", errNoAnswer)
+	}
+
+	// THE ID IS THE PROOF'S SUBJECT, and the login only how GitHub's endpoint is
+	// addressed: a login renamed and taken since it was read names someone else.
+	if answer.User.ID != userID {
+		return repositoryRole{}, fmt.Errorf("%w: the login %s named user %d when it was read and %d now", errNoAnswer,
+			boundedText(login), userID, answer.User.ID)
+	}
+
+	role := repositoryRole{permission: answer.Permission}
+	if p := answer.User.Permissions; p != nil {
+		role.push, role.admin = p.Push, p.Admin
+	}
+
+	return role, nil
 }
 
 // notAnswered is a status that is no answer about access: a redirect, which this
