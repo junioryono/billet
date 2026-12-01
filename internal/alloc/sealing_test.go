@@ -93,7 +93,9 @@ func rotate(t *testing.T, a *Allocator, ring sealing.Ring, identity, by string) 
 		t.Fatalf("CurrentSealingKey: %v", err)
 	}
 
-	n, err := a.RotateSealingKey(t.Context(), from, id, fp, by, ring.LedgerSealer())
+	read, rewrapped := rewrapAll(t, a, ring, id)
+
+	n, err := a.RotateSealingKey(t.Context(), from, id, fp, by, read, rewrapped)
 	if err != nil {
 		t.Fatalf("RotateSealingKey: %v", err)
 	}
@@ -101,14 +103,76 @@ func rotate(t *testing.T, a *Allocator, ring sealing.Ring, identity, by string) 
 	return id, n
 }
 
+// rewrapAll reads every data key and re-wraps it under toID through ring, outside the
+// ledger, as a rotation prepares what RotateSealingKey records.
+func rewrapAll(t *testing.T, a *Allocator, ring sealing.Ring, toID string) ([]DataKey, map[string]string) {
+	t.Helper()
+
+	read, err := a.SealingDataKeys(t.Context())
+	if err != nil {
+		t.Fatalf("SealingDataKeys: %v", err)
+	}
+
+	rewrapped := make(map[string]string, len(read))
+
+	for _, dk := range read {
+		to, err := ring.RewrapDataKey(placeOf(dk), dk.Wrapped, toID)
+		if err != nil {
+			t.Fatalf("re-wrap %s: %v", dk.ID, err)
+		}
+
+		rewrapped[dk.ID] = to
+	}
+
+	return read, rewrapped
+}
+
+// prepared is a data key for the owner wrapped under the current key through ring,
+// outside the ledger, not yet recorded.
+func prepared(t *testing.T, a *Allocator, ring sealing.Ring, domain, owner string) (DataKey, error) {
+	t.Helper()
+
+	keyID, err := a.CurrentSealingKey(t.Context())
+	if err != nil {
+		return DataKey{}, err
+	}
+
+	id, err := sealing.NewID()
+	if err != nil {
+		t.Fatalf("NewID: %v", err)
+	}
+
+	p := DataKey{ID: id, Domain: domain, Owner: owner, KeyID: keyID}
+	p.Wrapped, err = ring.WrapNewDataKey(placeOf(p))
+
+	return p, err
+}
+
+// dataKeyFor is the owner's data key, prepared and recorded as internal/app's
+// DataKeyFor does it, which this package's tests cannot import.
+func dataKeyFor(t *testing.T, a *Allocator, ring sealing.Ring, domain, owner string) (DataKey, error) {
+	t.Helper()
+
+	if dk, err := a.ExistingDataKey(t.Context(), domain, owner); !errors.Is(err, ErrNoDataKey) {
+		return dk, err
+	}
+
+	p, err := prepared(t, a, ring, domain, owner)
+	if err != nil {
+		return DataKey{}, err
+	}
+
+	return a.RecordDataKey(t.Context(), p)
+}
+
 // sealFor seals value under owner's data key, made if it has none, as a caller does,
 // and answers what opens it again.
 func sealFor(t *testing.T, a *Allocator, ring sealing.Ring, domain, owner, value string) func() (string, error) {
 	t.Helper()
 
-	dk, err := a.DataKeyFor(t.Context(), domain, owner, ring.LedgerSealer())
+	dk, err := dataKeyFor(t, a, ring, domain, owner)
 	if err != nil {
-		t.Fatalf("DataKeyFor %s %s: %v", domain, owner, err)
+		t.Fatalf("dataKeyFor %s %s: %v", domain, owner, err)
 	}
 
 	place := sealing.ValuePlace{Domain: sealing.Domain(domain), Owner: owner, DataKeyID: dk.ID,
@@ -144,7 +208,7 @@ func TestNoDataKeyIsMadeBeforeAKeyAndOnlyOneKeyIsCurrent(t *testing.T) {
 	identity := t.TempDir()
 	ring := ledgerRing(t, a, identity)
 
-	if _, err := a.DataKeyFor(t.Context(), secretsDomain, "repository:7777", ring.LedgerSealer()); !errors.Is(err,
+	if _, err := dataKeyFor(t, a, ring, secretsDomain, "repository:7777"); !errors.Is(err,
 		ErrNoSealingKey) {
 		t.Fatalf("a data key with no key registered: %v, want ErrNoSealingKey", err)
 	}
@@ -192,23 +256,23 @@ func TestAnOwnerHasOneDataKeyWithinItsDomain(t *testing.T) {
 	a, _ := newWorkspaceAllocator(t)
 	ring, _, _ := keyed(t, a)
 
-	first, err := a.DataKeyFor(t.Context(), secretsDomain, "repository:7777", ring.LedgerSealer())
+	first, err := dataKeyFor(t, a, ring, secretsDomain, "repository:7777")
 	if err != nil {
 		t.Fatalf("DataKeyFor: %v", err)
 	}
 
-	again, err := a.DataKeyFor(t.Context(), secretsDomain, "repository:7777", ring.LedgerSealer())
+	again, err := dataKeyFor(t, a, ring, secretsDomain, "repository:7777")
 	if err != nil || again != first {
 		t.Errorf("asked again: %+v, %v; want %+v", again, err, first)
 	}
 
-	other, err := a.DataKeyFor(t.Context(), contextsDomain, "repository:7777", ring.LedgerSealer())
+	other, err := dataKeyFor(t, a, ring, contextsDomain, "repository:7777")
 	if err != nil || other.ID == first.ID {
 		t.Errorf("the same owner in another domain: %+v, %v; want a data key of its own", other, err)
 	}
 
 	// A DOMAIN BILLET DOES NOT SEAL FOR IS REFUSED, and nothing is recorded for it.
-	if _, err := a.DataKeyFor(t.Context(), "made-up", "x", ring.LedgerSealer()); !errors.Is(err,
+	if _, err := dataKeyFor(t, a, ring, "made-up", "x"); !errors.Is(err,
 		sealing.ErrBadPlace) {
 		t.Errorf("a made-up domain: %v, want ErrBadPlace", err)
 	}
@@ -218,8 +282,8 @@ func TestAnOwnerHasOneDataKeyWithinItsDomain(t *testing.T) {
 	}
 
 	// AN OWNER WITH NONE IS NO OWNER WITH ONE: reading never makes a key.
-	if _, err := a.DataKeyFor(t.Context(), secretsDomain, "repository:8888", nil); !errors.Is(err, ErrNoDataKey) {
-		t.Errorf("a data key with no sealer to make one: %v, want ErrNoDataKey", err)
+	if _, err := a.ExistingDataKey(t.Context(), secretsDomain, "repository:8888"); !errors.Is(err, ErrNoDataKey) {
+		t.Errorf("reading an owner's data key it has none of: %v, want ErrNoDataKey", err)
 	}
 }
 
@@ -308,7 +372,9 @@ func TestARotationReplacesOnlyTheKeyItWasProvedAgainst(t *testing.T) {
 	stale, fp := installKey(t, identity)
 	ring.Expect(stale, fp)
 
-	if _, err := a.RotateSealingKey(t.Context(), first, stale, fp, "test", ring.LedgerSealer()); !errors.Is(err,
+	read, rewrapped := rewrapAll(t, a, ring, stale)
+
+	if _, err := a.RotateSealingKey(t.Context(), first, stale, fp, "test", read, rewrapped); !errors.Is(err,
 		ErrSealingKeyRefused) || !strings.Contains(err.Error(), "is current now") {
 		t.Errorf("a rotation from a key no longer current: %v, want it refused", err)
 	}
@@ -323,7 +389,7 @@ func TestARotationReplacesOnlyTheKeyItWasProvedAgainst(t *testing.T) {
 		t.Fatalf("CurrentSealingKey: %v", err)
 	}
 
-	if _, err := a.RotateSealingKey(t.Context(), current, current, fp, "test", ring.LedgerSealer()); !errors.Is(err,
+	if _, err := a.RotateSealingKey(t.Context(), current, current, fp, "test", nil, nil); !errors.Is(err,
 		ErrSealingKeyRefused) {
 		t.Errorf("a rotation to a registered key: %v, want ErrSealingKeyRefused", err)
 	}
@@ -404,7 +470,7 @@ func TestANewDataKeyIsNeverWrappedUnderAKeyWhoseFileWent(t *testing.T) {
 		t.Fatalf("remove: %v", err)
 	}
 
-	if _, err := a.DataKeyFor(t.Context(), secretsDomain, "repository:7777", ring.LedgerSealer()); !errors.Is(err,
+	if _, err := dataKeyFor(t, a, ring, secretsDomain, "repository:7777"); !errors.Is(err,
 		sealing.ErrKeyAbsent) {
 		t.Errorf("a data key wrapped after its key's file went: %v, want ErrKeyAbsent", err)
 	}
@@ -487,5 +553,108 @@ func TestEveryKeyChangeIsAudited(t *testing.T) {
 	if seen[SealingEventKeyMint] != "operator test" || seen[SealingEventKeyRotate] != "operator bob" ||
 		seen[SealingEventKeyRetire] != "operator carol" {
 		t.Errorf("the audit record holds %v", seen)
+	}
+}
+
+// A DATA KEY IS RECORDED ONLY UNDER THE KEY STILL CURRENT, and the first writer's wins:
+// two prepared for one owner record one, and the second is answered the first's; one
+// prepared before a rotation is refused, never recorded under a key the rotation did
+// not re-wrap.
+func TestADataKeyIsRecordedOnceAndOnlyUnderTheCurrentKey(t *testing.T) {
+	a, _ := newWorkspaceAllocator(t)
+	ring, identity, _ := keyed(t, a)
+
+	first, err := prepared(t, a, ring, secretsDomain, "repository:7777")
+	if err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+
+	second, err := prepared(t, a, ring, secretsDomain, "repository:7777")
+	if err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+
+	if got, err := a.RecordDataKey(t.Context(), first); err != nil || got != first {
+		t.Fatalf("the first writer: %+v, %v; want its own data key", got, err)
+	}
+
+	if got, err := a.RecordDataKey(t.Context(), second); err != nil || got != first {
+		t.Errorf("the second writer: %+v, %v; want the first's data key", got, err)
+	}
+
+	stale, err := prepared(t, a, ring, contextsDomain, "context:1")
+	if err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+
+	rotate(t, a, ring, identity, "test")
+
+	if _, err := a.RecordDataKey(t.Context(), stale); !errors.Is(err, ErrSealingKeyMoved) {
+		t.Errorf("a data key prepared before a rotation: %v, want ErrSealingKeyMoved", err)
+	}
+
+	if _, err := a.ExistingDataKey(t.Context(), contextsDomain, "context:1"); !errors.Is(err, ErrNoDataKey) {
+		t.Errorf("the refused data key was recorded: %v", err)
+	}
+}
+
+// A ROTATION RECORDS ONLY THE DATA KEYS IT RE-WRAPPED, as they were: one made, or
+// shredded, between its preparing and its transaction refuses it, and nothing moves.
+func TestARotationIsRefusedWhenItsDataKeysMoved(t *testing.T) {
+	for name, move := range map[string]func(t *testing.T, a *Allocator, ring sealing.Ring){
+		"a data key made": func(t *testing.T, a *Allocator, ring sealing.Ring) {
+			t.Helper()
+
+			if _, err := dataKeyFor(t, a, ring, contextsDomain, "context:2"); err != nil {
+				t.Fatalf("dataKeyFor: %v", err)
+			}
+		},
+		"one shredded and another made": func(t *testing.T, a *Allocator, ring sealing.Ring) {
+			t.Helper()
+
+			if err := a.ShredDataKey(t.Context(), secretsDomain, "repository:7777", "test"); err != nil {
+				t.Fatalf("ShredDataKey: %v", err)
+			}
+
+			if _, err := dataKeyFor(t, a, ring, contextsDomain, "context:3"); err != nil {
+				t.Fatalf("dataKeyFor: %v", err)
+			}
+		},
+		"a data key shredded": func(t *testing.T, a *Allocator, _ sealing.Ring) {
+			t.Helper()
+
+			if err := a.ShredDataKey(t.Context(), secretsDomain, "repository:7777", "test"); err != nil {
+				t.Fatalf("ShredDataKey: %v", err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a, _ := newWorkspaceAllocator(t)
+			ring, identity, from := keyed(t, a)
+
+			opened := sealFor(t, a, ring, secretsDomain, "repository:7777", "v")
+
+			to, fp := installKey(t, identity)
+			ring.Expect(to, fp)
+
+			read, rewrapped := rewrapAll(t, a, ring, to)
+
+			move(t, a, ring)
+
+			if _, err := a.RotateSealingKey(t.Context(), from, to, fp, "test", read, rewrapped); !errors.Is(err,
+				ErrSealingKeyMoved) {
+				t.Errorf("a rotation over data keys that moved: %v, want ErrSealingKeyMoved", err)
+			}
+
+			if current, err := a.CurrentSealingKey(t.Context()); err != nil || current != from {
+				t.Errorf("after the refused rotation the current key is %s, %v; want %s", current, err, from)
+			}
+
+			if name == "a data key made" {
+				if got, err := opened(); err != nil || got != "v" {
+					t.Errorf("after the refused rotation the value opened as %q, %v", got, err)
+				}
+			}
+		})
 	}
 }

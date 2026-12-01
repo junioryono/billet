@@ -930,25 +930,3 @@ func (r Ring) MarshalJSON() ([]byte, error) { return json.Marshal(r.String()) }
 
 // LogValue is the slog-safe rendering.
 func (r Ring) LogValue() slog.Value { return slog.StringValue(r.String()) }
-
-// LedgerSealer is the ring as the ledger's writers ask for it: in plain strings,
-// because they import nothing that reads a key (alloc.Sealer).
-type LedgerSealer struct{ ring Ring }
-
-// LedgerSealer is the ring for the ledger's writers.
-func (r Ring) LedgerSealer() LedgerSealer { return LedgerSealer{ring: r} }
-
-// WrapNewDataKey draws a data key for the owner and wraps it under keyID.
-func (s LedgerSealer) WrapNewDataKey(domain, owner, dataKeyID, keyID string) (string, error) {
-	return s.ring.WrapNewDataKey(DataKeyPlace{Domain: Domain(domain), Owner: owner, DataKeyID: dataKeyID,
-		KeyID: keyID})
-}
-
-// RewrapDataKey re-wraps the owner's data key, wrapped under fromKeyID, under
-// toKeyID.
-func (s LedgerSealer) RewrapDataKey(domain, owner, dataKeyID, fromKeyID, wrapped, toKeyID string) (string,
-	error,
-) {
-	return s.ring.RewrapDataKey(DataKeyPlace{Domain: Domain(domain), Owner: owner, DataKeyID: dataKeyID,
-		KeyID: fromKeyID}, wrapped, toKeyID)
-}
