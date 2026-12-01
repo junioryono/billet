@@ -1626,7 +1626,7 @@ func TestADestroyIsSettledWithoutADiscardOnlyOnTheLedgersProof(t *testing.T) {
 
 	// A START HANDED TO A HOST BEFORE THE STORE'S WIRE, as migration 96 records one.
 	if err := a.db.Tx(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `UPDATE workspace_dispatches SET store_checked = 0 WHERE workspace_id = ?`,
+		_, err := tx.ExecContext(ctx, `UPDATE workspace_dispatches SET store_checked = 0 WHERE workspace_id = $1`,
 			unchecked)
 
 		return err
