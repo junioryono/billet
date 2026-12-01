@@ -1757,11 +1757,12 @@ mount_checkout() {
 # THE DELIVERY STAGE: the one place anything is handed to a workspace's guest (#976), a
 # credential home and model credentials (#513), a repository token (#1001), workspace
 # secrets (#1008), each a kind of `deliveries`. It runs first in the workspace's branch,
-# after the hold's release and the workload check, where the barrier that makes a fork
-# unique goes (#938), and before the checkout or anything of the workspace runs. Until
-# that barrier is here it refuses any delivery, so nothing reaches a fork whose memory
-# every fork of its golden shares; no key, or an empty list, delivers nothing. A read
-# that got no answer is asked again, for the workload's reason.
+# after the hold's release, which comes only once the fork's barrier made it unique
+# (#938, /run/billet/unique), and the workload check, before the checkout or anything of
+# the workspace runs. Each kind's issue adds its own here, received only on a fork its
+# hold marked unique; none is defined yet, so any delivery is refused, and no key, or an
+# empty list, delivers nothing. A read that got no answer is asked again, for the
+# workload's reason.
 receive_deliveries() {
 	local deliveries deliveries_read unread=0
 	while :; do
@@ -1784,7 +1785,7 @@ receive_deliveries() {
 	if [ "$deliveries_read" -eq 3 ] || [ "$deliveries" = "[]" ]; then
 		return 0
 	fi
-	log "this workspace was sent deliveries, and nothing is received until its fork is made unique (#938)"
+	log "this workspace was sent deliveries of a kind this guest does not receive; none is defined yet"
 	return 1
 }
 

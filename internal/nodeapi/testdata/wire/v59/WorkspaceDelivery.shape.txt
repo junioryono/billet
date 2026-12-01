@@ -1,0 +1,1 @@
+WorkspaceDelivery.kind string

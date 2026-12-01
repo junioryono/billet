@@ -38,7 +38,7 @@ func newWorkspaceAllocator(t *testing.T, opts ...Option) (*Allocator, int64) {
 
 	reg := testRegistration(wsHost, config.ProviderFirecracker)
 	reg.VCPU, reg.Memory = 8, 16*config.GiB
-	reg.WireMax, reg.WireVersion = WorkspaceNetworkWireVersion, WorkspaceNetworkWireVersion
+	reg.WireMax, reg.WireVersion = WorkspaceWireVersion, WorkspaceWireVersion
 	reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = true, true, wsStore
 
 	epoch, err := a.RegisterNode(t.Context(), reg)
@@ -283,7 +283,7 @@ func TestAWorkspaceIsPlacedOnlyWhereItCanBeRestored(t *testing.T) {
 		// says nothing now.
 		reg := testRegistration(wsHost, config.ProviderFirecracker)
 		reg.VCPU, reg.Memory = 8, 16*config.GiB
-		reg.WireMax, reg.WireVersion = WorkspaceNetworkWireVersion, WorkspaceNetworkWireVersion
+		reg.WireMax, reg.WireVersion = WorkspaceWireVersion, WorkspaceWireVersion
 		reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = true, true, wsStore
 
 		if _, err := a.RegisterNode(t.Context(), reg); err != nil {
@@ -306,7 +306,7 @@ func TestAWorkspaceIsPlacedOnlyWhereItCanBeRestored(t *testing.T) {
 
 		reg := testRegistration(wsHost, config.ProviderFirecracker)
 		reg.VCPU, reg.Memory = 8, 16*config.GiB
-		reg.WireMax, reg.WireVersion = WorkspaceNetworkWireVersion, WorkspaceNetworkWireVersion
+		reg.WireMax, reg.WireVersion = WorkspaceWireVersion, WorkspaceWireVersion
 		reg.BuildsGoldens, reg.GoldenStore = true, wsStore
 
 		next, err := a.RegisterNode(t.Context(), reg)
@@ -327,6 +327,36 @@ func TestAWorkspaceIsPlacedOnlyWhereItCanBeRestored(t *testing.T) {
 		}
 	})
 
+	// A HOST BELOW THE RESTORE BARRIER'S WIRE, its fingerprint the golden's, is placed
+	// none: it would release a fork it never proved unique (#938).
+	t.Run("below the restore barrier", func(t *testing.T) {
+		a, epoch := newWorkspaceAllocator(t)
+		g := publishedGolden(t, a, epoch)
+
+		reg := testRegistration(wsHost, config.ProviderFirecracker)
+		reg.VCPU, reg.Memory = 8, 16*config.GiB
+		reg.WireMax, reg.WireVersion = WorkspaceWireVersion-1, WorkspaceWireVersion-1
+		reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = true, true, wsStore
+
+		next, err := a.RegisterNode(t.Context(), reg)
+		if err != nil {
+			t.Fatalf("RegisterNode: %v", err)
+		}
+
+		if err := a.RecordNodeFingerprint(t.Context(), wsHost, next, wsImage, wsFingerprint); err != nil {
+			t.Fatalf("RecordNodeFingerprint: %v", err)
+		}
+
+		_, _, err = a.CreateWorkspace(t.Context(), CreateRequest{
+			Owner: "octocat", Organisation: "acme", OwnerID: 583231, OrganisationID: 9919, RepositoryID: 7777,
+			Repository: "acme/test", Name: "older", GoldenID: g.ID, CreatedBy: "test",
+		})
+		if !errors.Is(err, ErrNoCapacity) {
+			t.Fatalf("a create where the only host is below the restore barrier's wire answered %v, want "+
+				"ErrNoCapacity", err)
+		}
+	})
+
 	// A GOLDEN NOT YET SHARED THROUGH ITS STORE is restored only where a copy is: a
 	// second host of the same store, fingerprint identical, may take it only once the
 	// share is recorded.
@@ -338,7 +368,7 @@ func TestAWorkspaceIsPlacedOnlyWhereItCanBeRestored(t *testing.T) {
 		// THE HOST HOLDING THE COPY NO LONGER RUNS WORKSPACES.
 		reg := testRegistration(wsHost, config.ProviderFirecracker)
 		reg.VCPU, reg.Memory = 8, 16*config.GiB
-		reg.WireMax, reg.WireVersion = WorkspaceNetworkWireVersion, WorkspaceNetworkWireVersion
+		reg.WireMax, reg.WireVersion = WorkspaceWireVersion, WorkspaceWireVersion
 		reg.BuildsGoldens, reg.GoldenStore = true, wsStore
 
 		if _, err := a.RegisterNode(ctx, reg); err != nil {
@@ -347,7 +377,7 @@ func TestAWorkspaceIsPlacedOnlyWhereItCanBeRestored(t *testing.T) {
 
 		other := testRegistration("ws-other", config.ProviderFirecracker)
 		other.VCPU, other.Memory = 8, 16*config.GiB
-		other.WireMax, other.WireVersion = WorkspaceNetworkWireVersion, WorkspaceNetworkWireVersion
+		other.WireMax, other.WireVersion = WorkspaceWireVersion, WorkspaceWireVersion
 		other.RunsWorkspaces, other.BuildsGoldens, other.GoldenStore = true, true, wsStore
 
 		otherEpoch, err := a.RegisterNode(ctx, other)
@@ -418,11 +448,10 @@ func TestAResumeChecksItsHostBeforeClaimingItsGeneration(t *testing.T) {
 	// THE HOST RESTARTS: its fingerprint was asked under the registration before.
 	reg := testRegistration(wsHost, config.ProviderFirecracker)
 	reg.VCPU, reg.Memory = 8, 16*config.GiB
-	reg.WireMax, reg.WireVersion = WorkspaceNetworkWireVersion, WorkspaceNetworkWireVersion
+	reg.WireMax, reg.WireVersion = WorkspaceWireVersion, WorkspaceWireVersion
 	reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = true, true, wsStore
 
-	next, err := a.RegisterNode(ctx, reg)
-	if err != nil {
+	if _, err := a.RegisterNode(ctx, reg); err != nil {
 		t.Fatalf("RegisterNode: %v", err)
 	}
 
@@ -438,6 +467,31 @@ func TestAResumeChecksItsHostBeforeClaimingItsGeneration(t *testing.T) {
 
 	if got := genOf(t, a, gen.ID); got.State != workspace.GenerationEligible {
 		t.Fatalf("a refused resume left the generation %s, want eligible", got.State)
+	}
+
+	// BELOW THE RESTORE BARRIER'S WIRE, its fingerprint matching: a node that would release
+	// a fork it never proved unique is placed no resume (#938).
+	older := reg
+	older.WireMax, older.WireVersion = WorkspaceWireVersion-1, WorkspaceWireVersion-1
+
+	olderEpoch, err := a.RegisterNode(ctx, older)
+	if err != nil {
+		t.Fatalf("RegisterNode below the barrier: %v", err)
+	}
+
+	if err := a.RecordNodeFingerprint(ctx, wsHost, olderEpoch, wsImage, wsFingerprint); err != nil {
+		t.Fatalf("RecordNodeFingerprint: %v", err)
+	}
+
+	ws = wsOf(t, a, ws.ID)
+
+	if _, _, err := a.BeginResume(ctx, ws.ID, ws.Epoch); !errors.Is(err, ErrNoCapacity) {
+		t.Fatalf("a resume on a host below the restore barrier's wire answered %v, want ErrNoCapacity", err)
+	}
+
+	next, err := a.RegisterNode(ctx, reg)
+	if err != nil {
+		t.Fatalf("RegisterNode: %v", err)
 	}
 
 	if err := a.RecordNodeFingerprint(ctx, wsHost, next, wsImage, wsFingerprint); err != nil {
@@ -1041,7 +1095,7 @@ func TestAWorkspaceIsPlacedOnlyWhereItsNetworkIsRead(t *testing.T) {
 		t.Fatalf("a create on a host below the network's wire answered %v, want ErrNoCapacity", err)
 	}
 
-	at(WorkspaceNetworkWireVersion)
+	at(WorkspaceWireVersion)
 
 	if _, _, err := a.CreateWorkspace(ctx, req); err != nil {
 		t.Fatalf("a create on a host at the network's wire answered %v", err)

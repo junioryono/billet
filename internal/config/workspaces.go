@@ -90,13 +90,14 @@ func (c *Config) validateWorkspaces() []error {
 
 	w := c.Server.Workspaces
 
-	// NOTHING IN A WARMED STACK RUNS UNTIL IT IS MADE UNIQUE (ADR-017), and a Firecracker
-	// fork is not yet: it shares its golden's machine id, seeds and identities until
-	// #938's barrier holds it. So the block that would turn workspaces on is refused
-	// rather than accepted, though Firecracker runs them (#976); the checks below still
-	// run, so a block written now says everything that is wrong with it at once.
-	errs := []error{errors.New("server.workspaces is refused: a workspace restored from a golden is not yet " +
-		"made unique before it runs, which #938 tracks, and this block becomes usable when it lands")}
+	// A FORK IS PROVED UNIQUE BEFORE IT IS RELEASED (#938), and placed only on a node
+	// that proves it, but #976's operations can still strand a workspace or reach a fork
+	// before its proof (#1070). So the block that would turn workspaces on is refused
+	// rather than accepted; the checks below still run, so a block written now says
+	// everything that is wrong with it at once.
+	errs := []error{errors.New("server.workspaces is refused: a Firecracker workspace can still be stranded, " +
+		"or its fork reached before it is proved unique, which #1070 tracks, and this block becomes usable when " +
+		"it is fixed")}
 
 	// A WORKSPACE'S EGRESS IS ALWAYS A LIST (ADR-017), so a control plane that runs
 	// workspaces names the one they get, and the most any may ask for.
