@@ -201,11 +201,11 @@ func TestALinkIsNeverPlacedThroughALink(t *testing.T) {
 	t.Parallel()
 
 	// Each case is where the link's target is and what the link says: an absolute path
-	// out of the root, and a relative one that stays in it, which RESOLVE_BENEATH alone
+	// out of the root, and a relative one beside it, which RESOLVE_BENEATH alone
 	// would follow.
 	for name, link := range map[string]func(s *Store) (string, string){
 		"out of the root": func(*Store) (string, string) { dir := t.TempDir(); return dir, dir },
-		"within the root": func(s *Store) (string, string) { return filepath.Join(s.Home, "hooks"), "../hooks" },
+		"within the root": func(s *Store) (string, string) { return filepath.Join(s.Home, ".billet/hooks"), "hooks" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
