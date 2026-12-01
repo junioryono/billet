@@ -190,9 +190,10 @@ type BrowserStart struct {
 	// INFERRED from fields left empty, so a pinned start (#1023's contexts) never becomes
 	// one that learns.
 	Learn bool `json:"learn,omitempty"`
-	// Open is a session whose egress is watched rather than listed, said on purpose;
-	// Network's list applies otherwise. Its namespace refuses every internal range
-	// either way.
+	// Open is a session whose egress is watched rather than listed, said on purpose and
+	// required: a list is not offered for a session yet, since the one a workspace takes
+	// adds GitHub's runner endpoints, and a launch naming a Network is refused. Its
+	// namespace refuses every internal range either way.
 	Open bool `json:"open,omitempty"`
 }
 
@@ -206,8 +207,9 @@ type BrowserStarted struct {
 	// learned one's guest fields are the guest's report.
 	Identity string `json:"identity"`
 	// RestoreMillis is how long the restore took to a released fork, and StartMillis how
-	// long from then to the engine's answer: the session's start time, measured (#1022).
-	// Zero for a launch asked again that found its engine running.
+	// long from then to the engine's answer, both of this command: the session's start
+	// time, measured (#1022). A launch asked again that found its fork and its start
+	// answers what this asking took, which is not the session's start.
 	RestoreMillis int64 `json:"restore_ms,omitempty"`
 	StartMillis   int64 `json:"start_ms,omitempty"`
 }

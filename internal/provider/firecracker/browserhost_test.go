@@ -4,7 +4,6 @@ import (
 	"errors"
 	"net/netip"
 	"slices"
-	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -147,6 +146,16 @@ func TestABrowserSessionsForkReachesNothingUntilProvedAndReleased(t *testing.T) 
 			openedEarly.Load(), heldAtRelease.Load())
 	}
 
+	// AND OPENED ONCE RELEASED: a namespace held for ever would pass the two above.
+	host.mu.Lock()
+	scripts := slices.Clone(host.insideScripts)
+	host.mu.Unlock()
+
+	if len(scripts) < 2 || wayOut(scripts[0]) || !wayOut(scripts[len(scripts)-1]) {
+		t.Errorf("the namespace's rules were applied %d times, the last open %t; want held, then open",
+			len(scripts), len(scripts) > 0 && wayOut(scripts[len(scripts)-1]))
+	}
+
 	// UNRELEASED, NO ENGINE PORT IS REACHED.
 	j := h.p.jailFor(theInstance)
 
@@ -165,6 +174,75 @@ func TestABrowserSessionsForkReachesNothingUntilProvedAndReleased(t *testing.T) 
 		if _, err := h.p.DialGuest(t.Context(), theInstance, port); !errors.Is(err, provider.ErrWorkspaceNotRunning) {
 			t.Errorf("DialGuest to an unreleased session's port %d = %v, want it refused before any dial", port, err)
 		}
+
+		if _, err := h.p.DialBrowser(t.Context(), theInstance, port); !errors.Is(err, provider.ErrWorkspaceNotRunning) {
+			t.Errorf("DialBrowser to an unreleased session's port %d = %v, want it refused before any dial", port, err)
+		}
+	}
+
+	// RELEASED, BUT NOT PROVED, IS NOT REACHED EITHER.
+	res.Released, res.Unique = true, nil
+	if err := h.p.writeResources(j, res); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := h.p.DialBrowser(t.Context(), theInstance, guestbrowser.CDPPort); !errors.Is(err,
+		provider.ErrWorkspaceNotRunning) {
+		t.Errorf("DialBrowser to a session released without its proof = %v, want it refused", err)
+	}
+}
+
+// AN INSTANCE THAT IS NO BROWSER SESSION IS NEVER ONE'S: a fork in a namespace recorded as no
+// session's, or another's, is not reached by the browser's dial, not finished, and not ended
+// when it is found not executing; it is left as it is.
+func TestAnInstanceThatIsNoBrowserSessionIsLeftAlone(t *testing.T) {
+	t.Parallel()
+
+	for name, other := range map[string]string{"a workspace's fork": "", "another session's": "0123456789abcdef0123456789abcdef"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			h, _ := checkoutHarness(t)
+			want := publishWorkspaceGolden(t, h)
+
+			if _, err := launchBrowser(t, h, aBrowserSpec(), want); err != nil {
+				t.Fatalf("LaunchBrowser: %v", err)
+			}
+
+			j := h.p.jailFor(theInstance)
+
+			res, err := resourcesOf(j)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			res.Browser = other
+			if err := h.p.writeResources(j, res); err != nil {
+				t.Fatal(err)
+			}
+
+			if _, err := h.p.DialBrowser(t.Context(), theInstance, guestbrowser.CDPPort); err == nil ||
+				(other == "" && !errors.Is(err, provider.ErrNotWorkspace)) {
+				t.Errorf("DialBrowser to %s = %v, want it refused", name, err)
+			}
+
+			h.mu.Lock()
+			h.onJailer = func(string) { t.Error("a jailer was started over an instance that is not this session's") }
+			h.mu.Unlock()
+
+			if _, err := h.p.LaunchBrowser(t.Context(), aBrowserSpec(), "gold-1", want); !errors.Is(err, errNotThisSession) {
+				t.Errorf("LaunchBrowser over %s = %v, want errNotThisSession", name, err)
+			}
+
+			if err := h.p.destroyUnproved(t.Context(), theInstance, theSession); !errors.Is(err, errNotThisSession) {
+				t.Errorf("ending %s as this session's unproved fork = %v, want errNotThisSession", name, err)
+			}
+
+			if inst, found, err := h.p.Find(t.Context(), theInstance); err != nil || !found || !inst.Running {
+				t.Errorf("%s is found %t, running %t (%v), want it left running", name, found, inst != nil && inst.Running,
+					err)
+			}
+		})
 	}
 }
 
@@ -232,6 +310,7 @@ func TestABrowserSessionThatIsNotOneIsRefusedBeforeAnythingIsMade(t *testing.T) 
 		"no session":         func(s *provider.Spec) { s.Browser = nil },
 		"two ids":            func(s *provider.Spec) { s.Workspace.WorkspaceID = "0123456789abcdef0123456789abcdef" },
 		"no egress at all":   func(s *provider.Spec) { s.Egress = nil },
+		"a list":             func(s *provider.Spec) { s.Egress = aList(t) },
 		"another workload":   func(s *provider.Spec) { s.Workload = provider.WorkloadWorkspace },
 		"a session on a job": func(s *provider.Spec) { s.Workload, s.Workspace = provider.WorkloadJob, nil },
 	} {
@@ -260,26 +339,6 @@ func TestABrowserSessionThatIsNotOneIsRefusedBeforeAnythingIsMade(t *testing.T) 
 				t.Errorf("a refused session left an instance (found %t, %v)", found, err)
 			}
 		})
-	}
-}
-
-// A BROWSER SESSION'S LIST IS APPLIED AS A LIST: a spec carrying one is a listed guest, and
-// its namespace refuses every internal range either way (workspacenet).
-func TestABrowserSessionsListIsAppliedAsAList(t *testing.T) {
-	t.Parallel()
-
-	h, _ := checkoutHarness(t)
-	want := publishWorkspaceGolden(t, h)
-
-	spec := aBrowserSpec()
-	spec.Egress = aList(t)
-
-	if _, err := launchBrowser(t, h, spec, want); err != nil {
-		t.Fatalf("LaunchBrowser: %v", err)
-	}
-
-	if !strings.Contains(h.everyArgument(), "nsenter") {
-		t.Errorf("no namespace was made for the session:\n%s", h.everyArgument())
 	}
 }
 

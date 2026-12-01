@@ -1,6 +1,7 @@
 package nodeplane
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"strings"
@@ -71,11 +72,11 @@ func TestABrowserLaunchThatIsNotOneIsRefusedBeforeAnythingIsQueued(t *testing.T)
 
 	listed := aBrowserStart()
 	listed.Browser.Open = false
-	listed.Network = &nodeapi.WorkspaceNetwork{PreviewPorts: []uint16{3000}}
+	listed.Network = &nodeapi.WorkspaceNetwork{Allow: []string{"example.com"}}
 
 	if _, _, err := p.WorkspaceCommand(t.Context(), "nowhere", nodeapi.CommandBrowserLaunch, listed,
-		WorkspaceDispatch{}); err == nil || !strings.Contains(err.Error(), "preview ports") {
-		t.Errorf("a browser launch naming a preview port = %v, want it refused", err)
+		WorkspaceDispatch{}); err == nil || !strings.Contains(err.Error(), "names no network") {
+		t.Errorf("a browser launch naming a list = %v, want it refused", err)
 	}
 
 	// A BROWSER START ON A WORKSPACE'S FIND IS NOT WHAT IT SAYS.
@@ -215,12 +216,13 @@ func TestABrowserStreamIsOpenedOnTheChannelOfItsClass(t *testing.T) {
 	p.nodes["n1"].wireVersion = nodeapi.VersionBrowserSessions
 	p.publishRegistration(p.nodes["n1"])
 
+	// THE INTERACTIVE CHANNEL DIALLED FIRST AND TAKEN SECOND, as a node's two dials may
+	// arrive: a dial judged newest across classes would refuse it.
 	fast, fastSide := dialled(t, "incarnation-1")
 	slow, slowSide := dialled(t, "incarnation-1")
 
-	if !p.channels.install(t.Context(), interactive, fast, p.registrationOf("n1")) ||
-		!p.channels.install(t.Context(), channelKey{node: "n1", class: nodeapi.ChannelBulk}, slow,
-			p.registrationOf("n1")) {
+	if !p.channels.install(t.Context(), channelKey{node: "n1", class: nodeapi.ChannelBulk}, slow,
+		p.registrationOf("n1")) || !p.channels.install(t.Context(), interactive, fast, p.registrationOf("n1")) {
 		t.Fatal("a channel of the node's process was refused")
 	}
 
@@ -263,5 +265,39 @@ func TestABulkDialNeverRefusesAnInteractiveDialNumberedBeforeIt(t *testing.T) {
 
 	if p.claimDial("n1", "incarnation-1", nodeapi.ChannelBulk, 1) != nil {
 		t.Error("a bulk dial no newer than the bulk dial taken was taken")
+	}
+}
+
+// A BROWSER SESSION'S STREAM IS JUDGED AGAIN FOR THE PROCESS WHOSE CHANNEL WAS CHOSEN: one
+// that fell below the browser sessions' wire while its channel was admitted is too old.
+func TestABrowserStreamToAProcessThatFellBelowTheWireIsRefused(t *testing.T) {
+	t.Parallel()
+
+	for _, kind := range []nodeapi.StreamKind{nodeapi.StreamBrowserCDP, nodeapi.StreamBrowserView,
+		nodeapi.StreamBrowserInput} {
+		p := aPlaneWithNode()
+		p.nodes["n1"].wireVersion = nodeapi.VersionBrowserSessions
+		p.publishRegistration(p.nodes["n1"])
+
+		c, side := dialled(t, "incarnation-1")
+		c.admit = func(context.Context) error {
+			p.mu.Lock()
+			p.nodes["n1"].wireVersion = nodeapi.VersionBrowserSessions - 1
+			p.mu.Unlock()
+			p.publishRegistration(p.nodes["n1"])
+
+			return nil
+		}
+		p.channels.install(t.Context(), channelKey{node: "n1", class: nodeapi.StreamClass(kind)}, c,
+			p.registrationOf("n1"))
+
+		if _, err := p.OpenNodeStream(t.Context(), "n1", nodeapi.StreamOpen{Kind: kind, Compute: aCompute}); !errors.Is(
+			err, ErrChannelTooOld) {
+			t.Errorf("a %s to a process that fell below the wire answered %v, want ErrChannelTooOld", kind, err)
+		}
+
+		if n := side.opens.Load(); n != 0 {
+			t.Errorf("a %s was opened on the node %d times", kind, n)
+		}
 	}
 }

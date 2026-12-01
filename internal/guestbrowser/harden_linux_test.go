@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 )
@@ -139,6 +140,47 @@ func TestHardenRefusesAPathItCannotTake(t *testing.T) {
 		}
 	})
 
+	t.Run("a link that leads out of Chrome's directory", func(t *testing.T) {
+		t.Parallel()
+
+		base, chrome := chromeTree(t)
+
+		outside := filepath.Join(base, "outside.so")
+		if err := forkSafeWriteFile(outside, []byte("x"), 0o666); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := os.Chmod(outside, 0o666); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := os.Symlink("../../../outside.so", filepath.Join(filepath.Dir(chrome), "libout.so")); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := harden(chrome, owner); err == nil {
+			t.Error("a directory holding a link out of it was taken")
+		}
+
+		if got := mode(t, outside); got != 0o666 {
+			t.Errorf("what the link leads to was changed to %v", got)
+		}
+	})
+
+	t.Run("an absolute link", func(t *testing.T) {
+		t.Parallel()
+
+		_, chrome := chromeTree(t)
+
+		if err := os.Symlink(chrome, filepath.Join(filepath.Dir(chrome), "absolute")); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := harden(chrome, owner); err == nil {
+			t.Error("a directory holding an absolute link was taken")
+		}
+	})
+
 	t.Run("a FIFO in Chrome's directory", func(t *testing.T) {
 		t.Parallel()
 
@@ -153,16 +195,48 @@ func TestHardenRefusesAPathItCannotTake(t *testing.T) {
 		}
 	})
 
-	for name, path := range map[string]string{"relative": "opt/google/chrome/chrome", "unclean": "/opt/../chrome",
-		"the root": "/"} {
+	// UNDER THE TEST'S OWN DIRECTORY, so a guard that failed would walk nothing of the host.
+	unclean, uncleanChrome := chromeTree(t)
+
+	for name, path := range map[string]string{
+		"relative": "no-such-dir-of-the-test/chrome",
+		"unclean":  filepath.Join(unclean, "opt") + "/../opt/google/chrome/chrome",
+		"the root": "/",
+	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			if err := harden(path, owner); err == nil {
-				t.Errorf("%q was taken", path)
+			err := harden(path, owner)
+			if err == nil || !strings.Contains(err.Error(), "is not an absolute, clean path") {
+				t.Errorf("%q = %v, want it refused as not absolute and clean", path, err)
+			}
+
+			if name == "unclean" {
+				if got := mode(t, uncleanChrome); got != 0o777 {
+					t.Errorf("Chrome under an unclean path was changed to %v", got)
+				}
 			}
 		})
 	}
+
+	t.Run("a file with a second name", func(t *testing.T) {
+		t.Parallel()
+
+		base, chrome := chromeTree(t)
+
+		outside := filepath.Join(base, "outside.so")
+		if err := os.Link(filepath.Join(filepath.Dir(chrome), "libvulkan.so.1"), outside); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := harden(chrome, owner); err == nil || !strings.Contains(err.Error(), "another name") {
+			t.Errorf("a directory holding a file with a second name = %v, want it refused", err)
+		}
+
+		if got := mode(t, outside); got != 0o666 {
+			t.Errorf("the file's other name was changed to %v", got)
+		}
+	})
 
 	t.Run("no Chrome", func(t *testing.T) {
 		t.Parallel()
@@ -177,4 +251,16 @@ func TestHardenRefusesAPathItCannotTake(t *testing.T) {
 			t.Errorf("harden of a missing Chrome = %v, want ErrChromeAbsent", err)
 		}
 	})
+}
+
+// A PROGRAM ANOTHER ACCOUNT MAY CHANGE IS NAMED SO, apart from a path the engine could not
+// read: the engine answers it as no Chrome, which ends a fork rather than ask again.
+func TestAnUntrustedPathIsNamedSo(t *testing.T) {
+	t.Parallel()
+
+	_, chrome := chromeTree(t)
+
+	if _, err := executable(chrome, uint32(os.Getuid())); !errors.Is(err, errUntrustedPath) {
+		t.Errorf("executable of a Chrome every account may write = %v, want errUntrustedPath", err)
+	}
 }

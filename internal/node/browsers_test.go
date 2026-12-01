@@ -20,6 +20,26 @@ import (
 	"github.com/junioryono/billet/internal/workspace"
 )
 
+// browserReaching is a reachingProvider that runs browser sessions: its browser dial is
+// recorded beside its other dials and answers as theirs does.
+type browserReaching struct {
+	*reachingProvider
+}
+
+func (p browserReaching) BrowserReady(context.Context) error { return nil }
+
+func (p browserReaching) LaunchBrowser(context.Context, provider.Spec, string, provider.SnapshotEvidence) (
+	*provider.Instance, error,
+) {
+	return nil, errUnused
+}
+
+func (p browserReaching) DialBrowser(_ context.Context, instance string, port int) (io.ReadWriteCloser, error) {
+	p.dials = append(p.dials, fmt.Sprintf("browser %s:%d", instance, port))
+
+	return p.answer()
+}
+
 // A BROWSER SESSION'S STREAMS REACH ITS ENGINE'S PORTS AND NOTHING ELSE (#1022): CDP, the
 // view and the view with input, each on the port ADR-042 gives it, only for a compute the
 // ledger charges here as a browser session; a workspace's, a golden build's and a job's are
@@ -34,7 +54,7 @@ func TestABrowserSessionsStreamsReachItsEnginesPortsAndNothingElse(t *testing.T)
 	a, host := newAllocatorWithHost(t)
 	p := &reachingProvider{fakeProvider: &fakeProvider{kind: config.ProviderFirecracker}}
 	r := New(workspaceLedger{Allocator: a, open: map[string]workspace.Kind{session: workspace.KindBrowserSession}},
-		host, &fakeJIT{setID: 7}, p, nil)
+		host, &fakeJIT{setID: 7}, browserReaching{p}, nil)
 
 	for _, kind := range kinds {
 		stream, err := r.OpenStream(t.Context(), nodeapi.StreamOpen{Kind: kind, Compute: session})
@@ -47,9 +67,9 @@ func TestABrowserSessionsStreamsReachItsEnginesPortsAndNothingElse(t *testing.T)
 
 	name := provider.InstanceName(session)
 	want := []string{
-		fmt.Sprintf("guest %s:%d", name, guestbrowser.CDPPort),
-		fmt.Sprintf("guest %s:%d", name, guestbrowser.ViewPort),
-		fmt.Sprintf("guest %s:%d", name, guestbrowser.InputPort),
+		fmt.Sprintf("browser %s:%d", name, guestbrowser.CDPPort),
+		fmt.Sprintf("browser %s:%d", name, guestbrowser.ViewPort),
+		fmt.Sprintf("browser %s:%d", name, guestbrowser.InputPort),
 	}
 
 	if !slices.Equal(p.dials, want) {
@@ -79,7 +99,8 @@ func TestABrowserSessionsStreamsReachItsEnginesPortsAndNothingElse(t *testing.T)
 
 			a, host := newAllocatorWithHost(t)
 			p := &reachingProvider{fakeProvider: &fakeProvider{kind: config.ProviderFirecracker}}
-			r := New(workspaceLedger{Allocator: a, open: tc.open, err: tc.err}, host, &fakeJIT{setID: 7}, p, nil)
+			r := New(workspaceLedger{Allocator: a, open: tc.open, err: tc.err}, host, &fakeJIT{setID: 7},
+				browserReaching{p}, nil)
 
 			for _, kind := range kinds {
 				_, err := r.OpenStream(t.Context(), nodeapi.StreamOpen{Kind: kind, Compute: session})
@@ -109,6 +130,7 @@ func TestABrowserStreamBeforeItsForkIsProvedIsNotRunningYet(t *testing.T) {
 	}{
 		"not proved yet":      {err: fmt.Errorf("/srv/jail: %w", provider.ErrWorkspaceNotRunning), want: nodeapi.StreamNotRunning},
 		"no engine listening": {err: fmt.Errorf("/srv/jail: %w", provider.ErrNoGuestListener), want: nodeapi.StreamNoListener},
+		"no browser session":  {err: fmt.Errorf("/srv/jail: %w", provider.ErrNotWorkspace), want: nodeapi.StreamNotFound},
 		"anything else":       {err: errors.New("/srv/jail/vsock.sock: refused"), want: nodeapi.StreamUnavailable},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -117,7 +139,7 @@ func TestABrowserStreamBeforeItsForkIsProvedIsNotRunningYet(t *testing.T) {
 			a, host := newAllocatorWithHost(t)
 			p := &reachingProvider{fakeProvider: &fakeProvider{kind: config.ProviderFirecracker}, err: tc.err}
 			r := New(workspaceLedger{Allocator: a, open: map[string]workspace.Kind{session: workspace.KindBrowserSession}},
-				host, &fakeJIT{setID: 7}, p, nil)
+				host, &fakeJIT{setID: 7}, browserReaching{p}, nil)
 
 			_, err := r.OpenStream(t.Context(), nodeapi.StreamOpen{Kind: nodeapi.StreamBrowserCDP, Compute: session})
 			if got := refusalCode(t, err); got != tc.want || strings.Contains(err.Error(), "/srv") {
@@ -268,7 +290,7 @@ func (h *browsingHost) LaunchBrowser(_ context.Context, spec provider.Spec, _ st
 	return inst, nil
 }
 
-func (h *browsingHost) DialGuest(ctx context.Context, _ string, port int) (io.ReadWriteCloser, error) {
+func (h *browsingHost) DialBrowser(ctx context.Context, _ string, port int) (io.ReadWriteCloser, error) {
 	h.mu.Lock()
 	h.dialed = append(h.dialed, port)
 
@@ -394,24 +416,73 @@ func TestABrowserSessionIsARestoreWithItsEngineStarted(t *testing.T) {
 	}
 }
 
-// A LAUNCH ASKED AGAIN STARTS ITS BROWSER AFRESH: one an earlier start left running is ended
-// first, so the answer is of one launch the node started and knows the identity of.
-func TestABrowserLaunchAskedAgainStartsItsBrowserAfresh(t *testing.T) {
+// A LAUNCH ASKED AGAIN IS ANSWERED, NOT MADE AGAIN: the start this process answered for the
+// session is answered again while its browser runs, so a browser a client may drive is
+// never ended for a replay; one this process holds no answer for (a process since
+// replaced) is ended before another starts; and a different start for a browser this
+// process started is refused, the browser left running.
+func TestABrowserLaunchAskedAgainIsAnswered(t *testing.T) {
 	t.Parallel()
 
-	earlier := strings.Repeat("1", 32)
-	engine := &fakeEngine{report: guestbrowser.Report{State: guestbrowser.StateRunning, Launch: earlier}}
+	engine := &fakeEngine{}
 	host := newBrowsingHost(t, engine)
 	r := browsingRunner(t, host)
 
-	res := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserLaunch, aBrowserLaunch(t), false)
-	if !res.OK {
-		t.Fatalf("the launch failed: %s", res.Error)
+	first := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserLaunch, aBrowserLaunch(t), false)
+	if !first.OK {
+		t.Fatalf("the launch failed: %s", first.Error)
 	}
 
-	if !slices.Equal(engine.stopped, []string{earlier}) || len(engine.started) != 1 {
-		t.Errorf("the engine stopped %v and started %d, want the earlier launch ended and one started",
-			engine.stopped, len(engine.started))
+	again := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserLaunch, aBrowserLaunch(t), false)
+	if !again.OK || again.Workspace.Browser == nil || again.Workspace.Browser.Launch != first.Workspace.Browser.Launch ||
+		again.Workspace.Browser.Identity != first.Workspace.Browser.Identity {
+		t.Fatalf("the launch asked again answered %+v (%s), want the first start's answer", again.Workspace, again.Error)
+	}
+
+	if len(engine.started) != 1 || len(engine.stopped) != 0 {
+		t.Errorf("asked again, the engine started %d and stopped %v, want the one start and no stop",
+			len(engine.started), engine.stopped)
+	}
+
+	// ANOTHER START FOR THE SAME COMPUTE is not this browser's, and ends nothing.
+	other := aBrowserLaunch(t)
+	other.Browser.Session = strings.Repeat("d", workspace.IDLength)
+
+	if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserLaunch, other, false); res.OK ||
+		len(engine.stopped) != 0 || len(engine.started) != 1 {
+		t.Errorf("a different start answered %+v (%s), stopped %v and started %d; want it refused and the "+
+			"browser left running", res.Workspace, res.Error, engine.stopped, len(engine.started))
+	}
+
+	// A PROCESS THAT HOLDS NO ANSWER (a replacement) ends the running launch and starts anew.
+	earlier := strings.Repeat("1", 32)
+	fresh := &fakeEngine{report: guestbrowser.Report{State: guestbrowser.StateRunning, Launch: earlier}}
+	r2 := browsingRunner(t, newBrowsingHost(t, fresh))
+
+	if res := r2.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserLaunch, aBrowserLaunch(t), false); !res.OK {
+		t.Fatalf("the launch on a replacement process failed: %s", res.Error)
+	}
+
+	if !slices.Equal(fresh.stopped, []string{earlier}) || len(fresh.started) != 1 {
+		t.Errorf("a replacement stopped %v and started %d, want the earlier launch ended and one started",
+			fresh.stopped, len(fresh.started))
+	}
+}
+
+// AN ID THAT NAMES NO INSTANCE PROVES NOTHING: a launch whose compute is no compute's is
+// refused, answering neither started nor absent, since no instance could be asked about.
+func TestABrowserLaunchOfNoComputeProvesNothing(t *testing.T) {
+	t.Parallel()
+
+	host := newBrowsingHost(t, &fakeEngine{})
+	r := browsingRunner(t, host)
+
+	cmd := aBrowserLaunch(t)
+	cmd.Compute = "../x"
+
+	res := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserLaunch, cmd, false)
+	if res.OK || res.Workspace.NothingStarted || res.Workspace.NotAttempted || len(host.launched) != 0 {
+		t.Errorf("a launch of no compute answered %+v", res.Workspace)
 	}
 }
 
@@ -422,10 +493,15 @@ func TestABrowserWhoseEngineWillNeverStartEndsItsFork(t *testing.T) {
 
 	for name, tc := range map[string]struct {
 		err            error
+		destroyErr     error
 		ended          bool
 		nothingStarted bool
 	}{
-		"an engine that cannot learn": {err: guestbrowser.ErrRequestInvalid, ended: true, nothingStarted: true},
+		// AN END THAT FAILED PROVES NOTHING: the fork may run, so nothing started is not said.
+		"no Chrome, and an end that fails": {err: guestbrowser.ErrChromeAbsent, destroyErr: errors.New("busy"),
+			ended: true},
+		"a fork the engine finds not unique": {err: guestbrowser.ErrNotUnique, ended: true, nothingStarted: true},
+		"an engine that cannot learn":        {err: guestbrowser.ErrRequestInvalid, ended: true, nothingStarted: true},
 		"an identity it cannot apply": {err: &guestbrowser.Error{Code: guestbrowser.CodeIdentityMismatch, Field: "cpus"},
 			ended: true, nothingStarted: true},
 		"no Chrome in the image": {err: guestbrowser.ErrChromeAbsent, ended: true, nothingStarted: true},
@@ -437,6 +513,7 @@ func TestABrowserWhoseEngineWillNeverStartEndsItsFork(t *testing.T) {
 
 			engine := &fakeEngine{startErr: tc.err}
 			host := newBrowsingHost(t, engine)
+			host.destroyErr = tc.destroyErr
 			r := browsingRunner(t, host)
 
 			res := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserLaunch, aBrowserLaunch(t), false)
@@ -444,7 +521,7 @@ func TestABrowserWhoseEngineWillNeverStartEndsItsFork(t *testing.T) {
 				t.Fatal("a refused start answered OK")
 			}
 
-			ended := len(host.destroyed) == 1
+			ended := len(host.destroyed) == 1 || (tc.destroyErr != nil && len(host.live) == 1)
 			if ended != tc.ended || res.Workspace.NothingStarted != tc.nothingStarted {
 				t.Errorf("destroyed %v and answered nothing started %t, want ended %t and %t", host.destroyed,
 					res.Workspace.NothingStarted, tc.ended, tc.nothingStarted)
@@ -470,9 +547,10 @@ func TestABrowserLaunchThatIsNotOneStartsNothing(t *testing.T) {
 		"egress both": func(c *nodeapi.WorkspaceCommand) {
 			c.Network = &nodeapi.WorkspaceNetwork{Allow: []string{"example.com"}}
 		},
-		"a preview port": func(c *nodeapi.WorkspaceCommand) {
+		// A LIST IS NOT OFFERED: the one a workspace takes adds GitHub's runner endpoints.
+		"a list": func(c *nodeapi.WorkspaceCommand) {
 			c.Browser.Open = false
-			c.Network = &nodeapi.WorkspaceNetwork{PreviewPorts: []uint16{3000}}
+			c.Network = &nodeapi.WorkspaceNetwork{Allow: []string{"example.com"}}
 		},
 		"no golden": func(c *nodeapi.WorkspaceCommand) { c.Golden = nil },
 	} {
@@ -491,27 +569,6 @@ func TestABrowserLaunchThatIsNotOneStartsNothing(t *testing.T) {
 					len(host.launched))
 			}
 		})
-	}
-}
-
-// A BROWSER SESSION'S LIST IS ITS EGRESS: a command naming one is started with it, listed.
-func TestABrowserSessionsListIsItsEgress(t *testing.T) {
-	t.Parallel()
-
-	host := newBrowsingHost(t, &fakeEngine{})
-	r := browsingRunner(t, host)
-
-	cmd := aBrowserLaunch(t)
-	cmd.Browser.Open = false
-	cmd.Network = &nodeapi.WorkspaceNetwork{Allow: []string{"example.com"}}
-
-	if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserLaunch, cmd, false); !res.OK {
-		t.Fatalf("the launch failed: %s", res.Error)
-	}
-
-	egress := host.launched[0].Egress
-	if !egress.Listed() || !egress.AllowsName("example.com") || egress.AllowsName("evil.example") {
-		t.Errorf("the session's egress is not its list: listed %t", egress.Listed())
 	}
 }
 
@@ -542,4 +599,36 @@ func TestADrainingNodeStartsNoBrowser(t *testing.T) {
 	if res.OK || len(host.launched) != 0 || !res.Workspace.NothingStarted || !res.Workspace.NotAttempted {
 		t.Errorf("a draining node answered %+v", res.Workspace)
 	}
+}
+
+// A HOST THAT CANNOT RUN A SESSION NOW STARTS NONE, and says nothing was attempted; a golden
+// it does not hold is said so, with nothing started where nothing is there.
+func TestABrowserLaunchThatCannotStartSaysWhy(t *testing.T) {
+	t.Parallel()
+
+	t.Run("a host not ready", func(t *testing.T) {
+		t.Parallel()
+
+		host := newBrowsingHost(t, &fakeEngine{})
+		host.ready = provider.ErrWorkspaceNotReady
+		r := browsingRunner(t, host)
+
+		res := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserLaunch, aBrowserLaunch(t), false)
+		if res.OK || len(host.launched) != 0 || !res.Workspace.NothingStarted || !res.Workspace.NotAttempted {
+			t.Errorf("a host not ready answered %+v after %d launches", res.Workspace, len(host.launched))
+		}
+	})
+
+	t.Run("a golden the host does not hold", func(t *testing.T) {
+		t.Parallel()
+
+		host := newBrowsingHost(t, &fakeEngine{})
+		host.launchErr = fmt.Errorf("gold-1: %w", provider.ErrGoldenAbsent)
+		r := browsingRunner(t, host)
+
+		res := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserLaunch, aBrowserLaunch(t), false)
+		if res.OK || !res.Workspace.Absent || !res.Workspace.NothingStarted || res.Workspace.NotAttempted {
+			t.Errorf("an absent golden answered %+v", res.Workspace)
+		}
+	})
 }

@@ -18,7 +18,7 @@ The reference deployment's Firecracker node, `ubuntu-01` (Firecracker v1.16.1, g
 | From the launch to a usable CDP endpoint | 24.03 s | 18.74 s | 19.32 s |
 | A page from the network | 0.34 s | 0.35 s | 0.35 s |
 
-The browser golden was built and captured in 20.3 s. An earlier run on the same node, at a lower load, took 3.7 s to a released fork and 3.5 s more to a started browser, 7.3 s in all. Chrome's own start dominates: a 2-vCPU guest starting Chrome, its display and the engine's verification page while the host's production jobs hold most of its CPUs.
+The browser golden was built and captured in 20.3 s. After the hardening was narrowed (a link must stay inside Chrome's directory, a file with a second name and a mount below it are refused, and the engine starts whether or not the path was taken), two more sessions on the same image passed, 25.9 s and 8.4 s from the launch to a usable CDP endpoint, a page from the network in 0.34 s and 0.33 s: a real image's Chrome directory held nothing the narrower rules refuse. An earlier run on the same node, at a lower load, took 3.7 s to a released fork and 3.5 s more to a started browser, 7.3 s in all. Chrome's own start dominates: a 2-vCPU guest starting Chrome, its display and the engine's verification page while the host's production jobs hold most of its CPUs.
 
 What the guest reported, as its own: `Chrome/157.0.8103.78` (the image's build, not the 158 the container test ran), 2 CPUs and 4 GiB of `deviceMemory` (the VM's shape), and the renderer `ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)`. Chrome ran under billet's guest kernel with its sandbox on, as `billet-browser`, never root.
 

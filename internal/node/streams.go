@@ -206,12 +206,14 @@ func (r *Runner) openBrowserStream(ctx context.Context, open nodeapi.StreamOpen)
 		return nil, refuse(nodeapi.StreamNotFound, "this node runs no such browser session")
 	}
 
-	dialer, ok := r.provider.(provider.GuestDialer)
+	// THE BACKEND'S BROWSER DIAL, which reaches a fork only once it is recorded a browser
+	// session's, proved unique and released, judged under the instance's own hold.
+	host, ok := r.provider.(provider.BrowserHost)
 	if !ok {
 		return nil, refuse(nodeapi.StreamUnavailable, "this node's backend cannot reach a browser session's engine")
 	}
 
-	stream, err := dialer.DialGuest(ctx, instance, port)
+	stream, err := host.DialBrowser(ctx, instance, port)
 	if err == nil {
 		return stream, nil
 	}
@@ -224,6 +226,8 @@ func (r *Runner) openBrowserStream(ctx context.Context, open nodeapi.StreamOpen)
 		return nil, refuse(nodeapi.StreamNoListener, "nothing in the browser session is serving that stream")
 	case errors.Is(err, provider.ErrWorkspaceNotRunning):
 		return nil, refuse(nodeapi.StreamNotRunning, "the browser session could not be proved running yet")
+	case errors.Is(err, provider.ErrNotWorkspace):
+		return nil, refuse(nodeapi.StreamNotFound, "this node runs no such browser session")
 	default:
 		return nil, refuse(nodeapi.StreamUnavailable, "this node could not reach the browser session")
 	}

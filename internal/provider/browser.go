@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"io"
 )
 
 // WorkloadBrowser is an application's browser session (#1022): a restore of a browser
@@ -34,6 +35,15 @@ type BrowserHost interface {
 	// instance's name: asked again, it finishes what an earlier launch did not, and a
 	// fork it finds that was never released is ended and restored afresh.
 	LaunchBrowser(ctx context.Context, spec Spec, snapshot string, want SnapshotEvidence) (*Instance, error)
+
+	// DialBrowser connects to a port of a browser session's guest, only once its fork is
+	// recorded a browser session's, proved unique and released, judged under the same
+	// hold of the instance as a teardown and a restore, so no dial reaches a fork still
+	// held or another kind of guest under its name. ErrWorkspaceNotRunning is a session
+	// not yet released, ErrNotWorkspace an instance that is no browser session, and
+	// ErrNoGuestListener a guest with nothing on the port. What it returns carries the
+	// guest's bytes, which nothing on the host reads.
+	DialBrowser(ctx context.Context, instance string, port int) (io.ReadWriteCloser, error)
 }
 
 // CheckBrowser refuses a browser session's spec that is not one: one naming no session
@@ -54,6 +64,10 @@ func CheckBrowser(spec Spec) error {
 			spec.Name)
 	case spec.JITConfig != "":
 		return fmt.Errorf("provider: %s is a browser session and carries a runner registration", spec.Name)
+	case spec.Egress == nil || spec.Egress.Listed():
+		// WATCHED, NEVER UNNAMED AND NEVER A LIST: a list is compiled with GitHub's runner
+		// endpoints added, which a browser session's own list must not carry unseen.
+		return fmt.Errorf("provider: %s is a browser session whose egress is not said open", spec.Name)
 	case spec.Workspace.WorkspaceID != spec.Browser.SessionID:
 		// ONE ID FOR THE SESSION AND ITS NAMESPACE, so nothing reads the one as another's.
 		return fmt.Errorf("provider: %s names session %s and a namespace of %s", spec.Name,

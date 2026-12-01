@@ -524,7 +524,8 @@ func browser(ctx context.Context, env cli.Env, args []string) error {
 // root, in a fork that starts a browser and before anything of its owner's runs (#1022): a
 // billet image keeps GitHub's modes, which leave Chrome's directory writable by every
 // account, and the engine runs no Chrome there. The agent runs it before it starts the
-// engine, and starts none when it fails.
+// engine, and starts the engine either way: on a path not taken the engine refuses Chrome
+// and says there is none, which ends the fork.
 func browserHarden(env cli.Env, args []string) error {
 	fs := cli.NewFlagSet("billet guest browser harden", env.Stdout)
 	chrome := fs.String("chrome", defaultBrowserChrome, "the Chrome binary")

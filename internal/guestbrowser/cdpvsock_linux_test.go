@@ -4,10 +4,12 @@ package guestbrowser
 
 import (
 	"bufio"
+	"context"
 	"io"
 	"net/http"
 	"os"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -25,11 +27,20 @@ func TestAWebSocketIsCarriedOverTheVsockListener(t *testing.T) {
 
 	l, vport := loopbackListener(t, unix.VMADDR_CID_LOCAL)
 
+	// THE SERVER ENDS WITH THE TEST, and is joined.
+	ctx, cancel := context.WithCancel(t.Context())
+	served := make(chan error, 1)
+
 	go func() {
-		_ = serveCDP(t.Context(), l, func() (endpoint, bool) { //nolint:errcheck // ends with the test
+		served <- serveCDP(ctx, l, func() (endpoint, bool) {
 			return endpoint{port: port, path: testBrowserPath, launch: testLaunch}, true
 		}, quiet())
 	}()
+
+	t.Cleanup(func() {
+		cancel()
+		<-served
+	})
 
 	fd, err := unix.Socket(unix.AF_VSOCK, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
@@ -41,8 +52,20 @@ func TestAWebSocketIsCarriedOverTheVsockListener(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// NON-BLOCKING ONCE CONNECTED, so the file is in the poller and its deadline bounds
+	// every read and write below: a proxy that holds the connection without carrying its
+	// bytes fails the test rather than stalls it.
+	if err := unix.SetNonblock(fd, true); err != nil {
+		_ = unix.Close(fd)
+		t.Fatal(err)
+	}
+
 	conn := os.NewFile(uintptr(fd), "vsock-client")
 	t.Cleanup(func() { _ = conn.Close() })
+
+	if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatalf("the client's connection takes no deadline: %v", err)
+	}
 
 	if _, err := conn.WriteString(upgrade("/devtools/browser", "")); err != nil {
 		t.Fatal(err)

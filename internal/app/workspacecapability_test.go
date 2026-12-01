@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"testing"
 
@@ -63,6 +64,10 @@ func (b browsingHost) BrowserReady(context.Context) error { return b.ready }
 func (b browsingHost) LaunchBrowser(context.Context, provider.Spec, string, provider.SnapshotEvidence) (
 	*provider.Instance, error,
 ) {
+	return nil, errors.New("not reached")
+}
+
+func (b browsingHost) DialBrowser(context.Context, string, int) (io.ReadWriteCloser, error) {
 	return nil, errors.New("not reached")
 }
 

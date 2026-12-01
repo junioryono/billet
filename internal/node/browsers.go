@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"strconv"
+	"sync"
 	"time"
 
 	"github.com/junioryono/billet/internal/egress"
@@ -34,32 +37,69 @@ var (
 // again answers as could-not-tell.
 var errEngineBusy = errors.New("the session's browser engine is starting or stopping a launch already")
 
+// browserStart is one start a launch answered: what it asked, and what the engine answered.
+type browserStart struct {
+	asked   string
+	started guestbrowser.Started
+}
+
+// browserStarts are the browser sessions' starts this process answered, by compute.
+type browserStarts struct {
+	mu     sync.Mutex
+	starts map[string]browserStart
+}
+
+func (b *browserStarts) get(compute string) (browserStart, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	s, ok := b.starts[compute]
+
+	return s, ok
+}
+
+func (b *browserStarts) put(compute string, s browserStart) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if b.starts == nil {
+		b.starts = map[string]browserStart{}
+	}
+
+	b.starts[compute] = s
+}
+
+func (b *browserStarts) forget(compute string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	delete(b.starts, compute)
+}
+
+// askedOf is what a start asks, as one comparable value: its session, its identity and
+// whether it learns.
+func askedOf(b *nodeapi.BrowserStart) string {
+	return b.Session + "\x00" + strconv.FormatBool(b.Learn) + "\x00" + b.Identity
+}
+
 // browserSpec is the spec a browser session's VMM is started from: its namespace, with no
-// volume and no preview port, and its egress, a list or said open.
+// volume and no preview port, and its egress watched.
+//
+// A LIST IS REFUSED, not compiled: egress.Compile adds GitHub's runner endpoints to every
+// list, which a browser session's own list must not carry unseen, so until a list of its
+// own exactly is offered a session's egress is said open, and only that. Its namespace
+// refuses every internal range either way.
 func browserSpec(name string, cmd nodeapi.WorkspaceCommand) (provider.Spec, error) {
 	b := cmd.Browser
 
-	// OPEN IS SAID, NEVER INFERRED: a session with no list is not thereby open.
-	var (
-		policy *egress.Policy
-		err    error
-	)
-
-	switch {
-	case b.Open && cmd.Network == nil:
-		policy = egress.Observe()
-	case !b.Open && cmd.Network != nil && len(cmd.Network.PreviewPorts) == 0:
-		if policy, err = egress.Compile(cmd.Network.Allow); err != nil {
-			return provider.Spec{}, fmt.Errorf("the browser session's egress list: %w", err)
-		}
-	default:
-		return provider.Spec{}, errors.New("a browser session's command names its egress as one list or says " +
-			"it is open, and this one does not")
+	if !b.Open || cmd.Network != nil {
+		return provider.Spec{}, errors.New("a browser session's command says its egress is open and names no " +
+			"list, and this one does not")
 	}
 
 	return provider.Spec{
 		Name: name, Image: cmd.Image, VCPU: cmd.VCPU, Memory: cmd.Memory, Trust: provider.TrustTrusted,
-		Workload: provider.WorkloadBrowser, Egress: policy,
+		Workload: provider.WorkloadBrowser, Egress: egress.Observe(),
 		Workspace: &provider.WorkspaceSpec{WorkspaceID: b.Session},
 		Browser:   &provider.BrowserSpec{SessionID: b.Session},
 	}, nil
@@ -82,18 +122,17 @@ func browserIdentity(b *nodeapi.BrowserStart) (guestbrowser.Identity, error) {
 }
 
 func (r *Runner) browserLaunch(ctx context.Context, cmd nodeapi.WorkspaceCommand, out *nodeapi.WorkspaceResult) error {
+	// AN ID THAT NAMES NO INSTANCE PROVES NOTHING: no instance can be asked about it, so the
+	// launch answers neither started nor absent.
 	name, err := instanceOf(cmd.Compute)
 	if err != nil {
-		out.NothingStarted = true
-
 		return err
 	}
 
 	// REFUSED BEFORE ANYTHING IS ASKED, and answered nothing started only where nothing is
 	// there: a launch asked again may find what the first one started.
 	refuse := func(err error) error {
-		absent := r.provablyAbsent(ctx, cmd.Compute)
-		out.NothingStarted = absent
+		out.NothingStarted = r.nothingStarted(ctx, name)
 
 		return err
 	}
@@ -153,7 +192,7 @@ func (r *Runner) browserLaunch(ctx context.Context, cmd nodeapi.WorkspaceCommand
 
 	restored := time.Now()
 
-	started, err := r.startEngine(ctx, name, id, cmd.Browser.Learn)
+	started, err := r.startEngine(ctx, host, cmd.Compute, name, id, cmd.Browser)
 	if err != nil {
 		// AN ENGINE THAT WILL NEVER START IS ENDED WITH ITS FORK, which holds nothing of
 		// anyone's: the session fails rather than being asked again for ever. Anything
@@ -179,8 +218,8 @@ func (r *Runner) browserLaunch(ctx context.Context, cmd nodeapi.WorkspaceCommand
 }
 
 // engineWillNeverStart says a start's refusal is one no asking again changes: an image
-// whose engine cannot learn or carries no Chrome, an identity the guest cannot apply, or
-// a fork the engine does not find unique.
+// whose engine cannot learn or carries no Chrome it may run, an identity the guest cannot
+// apply, or a fork the engine does not find unique.
 func engineWillNeverStart(err error) bool {
 	for _, never := range []error{guestbrowser.ErrEngineTooOld, guestbrowser.ErrChromeAbsent,
 		guestbrowser.ErrIdentityInvalid, guestbrowser.ErrIdentityMismatch, guestbrowser.ErrNotUnique} {
@@ -214,70 +253,96 @@ func (r *Runner) endBrowserFork(ctx context.Context, name string, out *nodeapi.W
 }
 
 // startEngine starts the session's engine, over its control port, from id: learning the
-// guest's fields when learn. The engine's unit starts once the fork is released, so its
-// port is asked again until it listens. A launch asked again after its answer was lost
-// finds the engine running one already, and ends it before it starts another: a session's
-// profile is fresh, so nothing is lost, and its identity is read again rather than
-// remembered.
-func (r *Runner) startEngine(ctx context.Context, name string, id guestbrowser.Identity, learn bool,
+// guest's fields when the start says so. The engine's unit starts once the fork is
+// released, so its port is asked again until it listens.
+//
+// ASKED AGAIN, A START IS ANSWERED, NOT MADE AGAIN: a launch asked again after its answer
+// was lost finds the engine running the launch this process started for the same start,
+// and answers that one, so a browser a client may already drive is never ended for a
+// replay. A running launch this process holds no answer for (a process since replaced)
+// was never recorded running, since the plane asks again only for a start it recorded no
+// answer to, so no client was given it: it is ended before another starts, which a
+// session's fresh profile loses nothing by.
+func (r *Runner) startEngine(ctx context.Context, host provider.BrowserHost, compute, name string,
+	id guestbrowser.Identity, b *nodeapi.BrowserStart,
 ) (guestbrowser.Started, error) {
-	report, err := engineCall(ctx, r, name, func(conn net.Conn) (guestbrowser.Report, error) {
+	report, err := engineCall(ctx, host, name, func(conn net.Conn) (guestbrowser.Report, error) {
 		return guestbrowser.Status(ctx, conn)
 	})
 	if err != nil {
 		return guestbrowser.Started{}, fmt.Errorf("ask the browser engine what it runs: %w", err)
 	}
 
+	asked := askedOf(b)
+	known, ok := r.browsers.get(compute)
+
 	switch report.State {
 	case guestbrowser.StateIdle:
-	case guestbrowser.StateRunning, guestbrowser.StateExited, guestbrowser.StateUnsaved:
-		if _, err := engineCall(ctx, r, name, func(conn net.Conn) (int64, error) {
-			return guestbrowser.Stop(ctx, conn, report.Launch, false, nil)
-		}); err != nil && !errors.Is(err, guestbrowser.ErrNotRunning) {
-			return guestbrowser.Started{}, fmt.Errorf("end the browser an earlier start left: %w", err)
+	case guestbrowser.StateRunning:
+		if ok && known.started.Launch == report.Launch {
+			if known.asked != asked {
+				return guestbrowser.Started{}, errors.New("the session's browser runs a start that is not this one")
+			}
+
+			return known.started, nil
+		}
+
+		if err := r.endLaunch(ctx, host, name, report.Launch); err != nil {
+			return guestbrowser.Started{}, err
+		}
+	case guestbrowser.StateExited, guestbrowser.StateUnsaved:
+		if err := r.endLaunch(ctx, host, name, report.Launch); err != nil {
+			return guestbrowser.Started{}, err
 		}
 	default:
 		return guestbrowser.Started{}, errEngineBusy
 	}
 
+	r.browsers.forget(compute)
+
 	start := guestbrowser.Start
-	if learn {
+	if b.Learn {
 		start = guestbrowser.StartLearning
 	}
 
-	return engineCall(ctx, r, name, func(conn net.Conn) (guestbrowser.Started, error) {
+	started, err := engineCall(ctx, host, name, func(conn net.Conn) (guestbrowser.Started, error) {
 		return start(ctx, conn, id, nil, 0)
 	})
+	if err != nil {
+		return guestbrowser.Started{}, err
+	}
+
+	r.browsers.put(compute, browserStart{asked: asked, started: started})
+
+	return started, nil
+}
+
+// endLaunch stops a launch an earlier start left, keeping nothing of it.
+func (r *Runner) endLaunch(ctx context.Context, host provider.BrowserHost, name, launch string) error {
+	if _, err := engineCall(ctx, host, name, func(conn net.Conn) (int64, error) {
+		return guestbrowser.Stop(ctx, conn, launch, false, nil)
+	}); err != nil && !errors.Is(err, guestbrowser.ErrNotRunning) {
+		return fmt.Errorf("end the browser an earlier start left: %w", err)
+	}
+
+	return nil
 }
 
 // engineCall runs one request on a connection of its own to the session's engine's
-// control port, asking again while nothing listens there, within engineWait. A
+// control port, through the backend's browser dial (which reaches only a session proved
+// unique and released), asking again while nothing listens there, within engineWait. A
 // connection that cannot carry the engine's deadlines is refused.
-func engineCall[T any](ctx context.Context, r *Runner, name string, call func(net.Conn) (T, error)) (T, error) {
+func engineCall[T any](ctx context.Context, host provider.BrowserHost, name string, call func(net.Conn) (T, error),
+) (T, error) {
 	var zero T
-
-	dialer, ok := r.provider.(provider.GuestDialer)
-	if !ok {
-		return zero, fmt.Errorf("this node's %s backend cannot reach a guest's engine", r.provider.Kind())
-	}
 
 	wait, cancel := context.WithTimeout(ctx, engineWait)
 	defer cancel()
 
 	for {
-		stream, err := dialer.DialGuest(wait, name, guestbrowser.ControlPort)
+		stream, err := host.DialBrowser(wait, name, guestbrowser.ControlPort)
 		if err == nil {
-			conn, ok := stream.(net.Conn)
-			if !ok {
-				_ = stream.Close()
-
-				return zero, errors.New("the guest's connection cannot carry the engine's deadlines")
-			}
-
-			got, err := call(conn)
-			_ = conn.Close()
-
-			return got, err
+			return callOn(stream, call)
 		}
 
 		if !errors.Is(err, provider.ErrNoGuestListener) {
@@ -294,4 +359,18 @@ func engineCall[T any](ctx context.Context, r *Runner, name string, call func(ne
 		case <-retry.C:
 		}
 	}
+}
+
+// callOn runs call on stream, which it closes.
+func callOn[T any](stream io.ReadWriteCloser, call func(net.Conn) (T, error)) (T, error) {
+	defer stream.Close()
+
+	conn, ok := stream.(net.Conn)
+	if !ok {
+		var zero T
+
+		return zero, errors.New("the guest's connection cannot carry the engine's deadlines")
+	}
+
+	return call(conn)
 }

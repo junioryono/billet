@@ -863,6 +863,10 @@ func (p *Provider) start(
 
 		res.Workspace = &rec
 
+		if spec.Browser != nil {
+			res.Browser = spec.Browser.SessionID
+		}
+
 		if err := p.writeResources(j, res); err != nil {
 			return nil, errors.Join(err, p.unwindBeforeClone(j, res))
 		}

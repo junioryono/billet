@@ -327,30 +327,36 @@ func (p *Provider) destroyNotExecuting(ctx context.Context, name string) error {
 			return err
 		}
 
-		// AS runState ASKS: whose VMM answers is checked, and a socket nothing answers
-		// on permits only with the VMM proved gone: its process exited, or, as stopVMM
-		// accepts, no VMM ever started (no pid file and a socket provably absent, a start
-		// that ended before its jailer ran).
-		info, err := p.apiAs(j.socket(), res.UID).info(ctx)
-
-		switch {
-		case err != nil && !errors.Is(err, errVMMPeer) && gone(err) && p.vmmNeverStartedOrExited(j):
-			return nil
-		case err != nil:
-			return fmt.Errorf("firecracker: %s did not answer and is not proved exited: %w", j.id, err)
-		case info.ID != j.id:
-			return fmt.Errorf("firecracker: the vmm answering for %s calls itself %s", j.id, bounded(info.ID))
-		case info.State == stateRunning:
-			return errExecutingNow
-		case info.State == statePaused, info.State == stateNotStarted:
-			return nil
-		}
-
-		// ONLY THE TWO STATES THAT ARE NOT EXECUTING PERMIT: an answer the API does not
-		// document (none, or one a later version adds) proves nothing stopped.
-		return fmt.Errorf("firecracker: %s answers the state %s, which is not one billet knows to be stopped",
-			j.id, bounded(info.State))
+		return p.notExecuting(ctx, j, res)
 	})
+}
+
+// notExecuting is destroyNotExecuting's judgement of j's VMM, read under the teardown's own
+// hold of the lease's lock: nil only for one proved not executing its guest.
+func (p *Provider) notExecuting(ctx context.Context, j jail, res resources) error {
+	// AS runState ASKS: whose VMM answers is checked, and a socket nothing answers
+	// on permits only with the VMM proved gone: its process exited, or, as stopVMM
+	// accepts, no VMM ever started (no pid file and a socket provably absent, a start
+	// that ended before its jailer ran).
+	info, err := p.apiAs(j.socket(), res.UID).info(ctx)
+
+	switch {
+	case err != nil && !errors.Is(err, errVMMPeer) && gone(err) && p.vmmNeverStartedOrExited(j):
+		return nil
+	case err != nil:
+		return fmt.Errorf("firecracker: %s did not answer and is not proved exited: %w", j.id, err)
+	case info.ID != j.id:
+		return fmt.Errorf("firecracker: the vmm answering for %s calls itself %s", j.id, bounded(info.ID))
+	case info.State == stateRunning:
+		return errExecutingNow
+	case info.State == statePaused, info.State == stateNotStarted:
+		return nil
+	}
+
+	// ONLY THE TWO STATES THAT ARE NOT EXECUTING PERMIT: an answer the API does not
+	// document (none, or one a later version adds) proves nothing stopped.
+	return fmt.Errorf("firecracker: %s answers the state %s, which is not one billet knows to be stopped",
+		j.id, bounded(info.State))
 }
 
 // vmmNeverStartedOrExited is whether j's VMM is proved gone: never started (vmmPID's

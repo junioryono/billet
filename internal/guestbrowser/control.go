@@ -423,7 +423,7 @@ func lingerOver(conn net.Conn, rest *exactReader) {
 func answerStop(ctx context.Context, conn net.Conn, req controlRequest, b Browsers,
 	log *slog.Logger,
 ) (controlReply, *Saved) {
-	if len(req.Identity) != 0 || req.Profile != 0 || !launchShape.MatchString(req.Launch) {
+	if len(req.Identity) != 0 || req.Profile != 0 || req.Learn || !launchShape.MatchString(req.Launch) {
 		return refused(ErrRequestInvalid), nil
 	}
 

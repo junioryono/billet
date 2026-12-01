@@ -198,8 +198,8 @@ func (p *Plane) WorkspaceCommand(
 }
 
 // checkBrowserStart refuses, before anything is queued, a browser session's launch that
-// names no session or no identity, whose egress is neither one list nor said open, and a
-// browser start on any other command (#1022).
+// names no session or no identity, or whose egress is not said open with no network, and
+// a browser start on any other command (#1022).
 func checkBrowserStart(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) error {
 	if kind != nodeapi.CommandBrowserLaunch {
 		if body.Browser != nil {
@@ -217,12 +217,12 @@ func checkBrowserStart(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) 
 		return fmt.Errorf("nodeplane: a %s names its session and its compute by their ids", kind)
 	case b.Identity == "":
 		return fmt.Errorf("nodeplane: a %s names the identity its browser starts with, and this one names none", kind)
-	case b.Open == (body.Network != nil):
-		// OPEN IS SAID, NEVER INFERRED: a session with no list is not thereby open.
-		return fmt.Errorf("nodeplane: a %s names its egress as a list or says it is open, and this one does both "+
-			"or neither", kind)
-	case body.Network != nil && len(body.Network.PreviewPorts) > 0:
-		return fmt.Errorf("nodeplane: a %s names preview ports, which only a workspace has", kind)
+	case !b.Open || body.Network != nil:
+		// OPEN IS SAID, NEVER INFERRED, and a list is not offered: a list is compiled with
+		// GitHub's runner endpoints added, which a session's own list must not carry
+		// unseen. Its namespace refuses every internal range either way.
+		return fmt.Errorf("nodeplane: a %s says its egress is open and names no network, and this one does not",
+			kind)
 	case body.Volume != "" || body.Workspace != "":
 		return fmt.Errorf("nodeplane: a %s names a workspace or its checkout, which a browser session has none of",
 			kind)

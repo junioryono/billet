@@ -273,3 +273,23 @@ func TestLearnedTakesTheGuestFieldsFromOneReading(t *testing.T) {
 		t.Error("learned shares its viewport with the identity it was learned from")
 	}
 }
+
+// A STOP THAT SAYS LEARN IS NOT A STOP the engine reads: refused before anything is ended.
+func TestAStopThatSaysLearnIsRefused(t *testing.T) {
+	t.Parallel()
+
+	f := &fakeBrowsers{}
+	conn := answering(t, f)
+
+	if err := sendRequest(conn, controlRequest{Op: opStop, Launch: testLaunch, Learn: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := readReply(bufio.NewReader(conn), expect{refusals: stopRefusals}); !errors.Is(err, ErrRequestInvalid) {
+		t.Errorf("a stop saying learn = %v, want request_invalid", err)
+	}
+
+	if len(f.stops) != 0 {
+		t.Errorf("the engine was asked to stop %v", f.stops)
+	}
+}

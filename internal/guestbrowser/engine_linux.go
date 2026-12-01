@@ -277,6 +277,10 @@ func parseIDs(uidText, gidText string) (uint32, uint32, error) {
 
 // executable answers whether path is a regular file someone may run: false for one
 // absent, an error for one whose answer could not be read.
+// errUntrustedPath is a program's path that some account but root (or the engine's owner,
+// in tests) owns or may change: the engine never runs it, whatever is asked again.
+var errUntrustedPath = errors.New("guestbrowser: the program's path is not root's alone")
+
 func executable(path string, owner uint32) (bool, error) {
 	// THE FILE CHECKED IS THE FILE RUN: a bare name is found through PATH and a relative
 	// one from the launch's own directory, neither what is checked here.
@@ -301,12 +305,13 @@ func executable(path string, owner uint32) (bool, error) {
 	for _, step := range steps {
 		st, ok := step.info.Sys().(*syscall.Stat_t)
 		if !ok || (st.Uid != 0 && st.Uid != owner) {
-			return false, errors.New("guestbrowser: " + path + " passes through a name another account owns")
+			return false, fmt.Errorf("%w: %s passes through a name another account owns", errUntrustedPath, path)
 		}
 
 		if step.info.Mode()&fs.ModeSymlink == 0 && step.info.Mode().Perm()&0o022 != 0 &&
 			(!step.info.IsDir() || step.info.Mode()&fs.ModeSticky == 0) {
-			return false, errors.New("guestbrowser: " + path + " passes through a name another account may write")
+			return false, fmt.Errorf("%w: %s passes through a name another account may write", errUntrustedPath,
+				path)
 		}
 	}
 
@@ -492,6 +497,13 @@ func (e *Engine) admit(id Identity, learn bool) (*browser, Addition, error) {
 	}
 
 	switch ok, err := executable(e.cfg.Chrome, e.stateOwner); {
+	case errors.Is(err, errUntrustedPath):
+		// A CHROME ANOTHER ACCOUNT COULD CHANGE IS NO CHROME THE ENGINE RUNS, and asking
+		// again changes nothing: said as absent, so its node ends the fork rather than
+		// ask again for ever (#1022).
+		e.cfg.Log.Warn("Chrome's path is one another account may change, so it is not run")
+
+		return nil, Addition{}, ErrChromeAbsent
 	case err != nil:
 		e.cfg.Log.Warn("could not tell whether Chrome is installed", "error", ioClass(err))
 

@@ -478,10 +478,11 @@ func TestTheWorkspaceAgentStartsTheBrowserOnlyWhenAsked(t *testing.T) {
 	}{
 		{name: "asked", value: "1", want: []string{"fetch guest-browser", harden,
 			"systemctl start --no-block billet-guest-browser.service"}},
-		// CHROME'S PATH NOT TAKEN, NO ENGINE: it would refuse Chrome anyway, and a path
-		// another account may have had is no path to run it from.
+		// CHROME'S PATH NOT TAKEN, THE ENGINE STILL STARTS: its own check refuses Chrome on
+		// that path and says so, which ends the fork, rather than leave its node waiting on
+		// an engine that never listens.
 		{name: "a path that cannot be taken", value: "1", hardenFails: true,
-			want: []string{"fetch guest-browser", harden}},
+			want: []string{"fetch guest-browser", harden, "systemctl start --no-block billet-guest-browser.service"}},
 		{name: "not asked", want: []string{"fetch guest-browser"}},
 		{name: "asked otherwise", value: "true", want: []string{"fetch guest-browser"}},
 		{name: "a read that got no answer, then the answer", value: "?-1", want: []string{"fetch guest-browser",
@@ -602,7 +603,7 @@ func TestTheBrowserStartsOnlyInAWorkspaceAfterItsCheckoutOrInABrowserSession(t *
 	unit := strings.Index(engine, "systemctl start --no-block billet-guest-browser.service")
 
 	if hardened < 0 || unit < hardened || !strings.Contains(engine, "if ! \"${GUEST_BILLET:-/opt/billet/bin/billet}\" "+
-		"guest browser harden; then") {
+		"guest browser harden; then") || strings.Contains(engine, "--no-block billet-guest-browser.service &") {
 		t.Errorf("Chrome's path is not taken, and waited for, before the engine starts:\n%s", engine)
 	}
 

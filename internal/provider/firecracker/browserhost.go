@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 
 	"github.com/junioryono/billet/internal/provider"
 )
@@ -13,16 +15,30 @@ var _ provider.BrowserHost = (*Provider)(nil)
 // A BROWSER SESSION IS A RESTORE OF A BROWSER GOLDEN IN A NETWORK NAMESPACE OF ITS OWN
 // (#1022), made by the same restore a workspace's fork is: the namespace and its rules
 // recorded before anything is made and held until the fork is proved unique and released
-// (#938, #1070), every port but the hold's unreachable until then (reachable), and the
-// destroy's proof the same (#1094). It never has a checkout, so nothing in it is anyone's
-// data, and a fork that cannot be finished is ended and restored afresh.
+// (#938, #1070), every port but the hold's unreachable until then, and the destroy's proof
+// the same (#1094). The session it runs is recorded with its namespace (resources.Browser),
+// and every finish, end and dial of a session judges the instance by it, under the lease's
+// lock: one that names another session, or none, is left as it is. It never has a checkout,
+// so nothing in it is anyone's data, and a fork that cannot be finished is ended and
+// restored afresh.
+
+// errNotThisSession is an instance under a session's name whose record names another
+// session, or none: it is not that session's to finish, end or reach, and is left alone.
+var errNotThisSession = errors.New("its record names no such browser session, so it is left as it is")
 
 // BrowserReady is nil when this node can start a browser session now: everything
-// WorkspaceReady asks for its network and its goldens, and nothing of a checkout's.
+// WorkspaceReady asks for its network and its goldens, an egress host to watch it, and
+// nothing of a checkout's.
 func (p *Provider) BrowserReady(ctx context.Context) error {
 	if !p.pool.IsValid() {
 		return fmt.Errorf("%w: this node has no node.firecracker.workspace_network to give a browser session's "+
 			"veth an address in", provider.ErrWorkspaceNotReady)
+	}
+
+	// A SESSION'S NAMESPACE IS ATTACHED TO THE EGRESS HOST, which watches it, so a node
+	// without one would answer ready and refuse every launch.
+	if err := p.EgressReady(); err != nil {
+		return fmt.Errorf("%w: a browser session's egress cannot be watched: %w", provider.ErrWorkspaceNotReady, err)
 	}
 
 	if err := p.checkPoolRoutes(ctx); err != nil {
@@ -42,12 +58,13 @@ func (p *Provider) BrowserReady(ctx context.Context) error {
 }
 
 // LaunchBrowser restores the golden want names as spec's VMM, in a network namespace of
-// its own, and answers only once the fork is recorded proved unique and released and
-// its namespace is open.
+// its own, and answers only once the fork is recorded proved unique and released and its
+// namespace is open.
 //
 // ASKED AGAIN, IT FINISHES: a launch whose answer was lost finds its fork by name and
-// opens its namespace again as its record says. A fork found that was never released,
-// never proved, or not executing is ended and restored afresh, once in this call.
+// opens its namespace again as its record says. A fork of this session found never
+// released, never proved, or not executing is ended and restored afresh, once in this
+// call; an instance under its name recorded as anything else is left as it is.
 func (p *Provider) LaunchBrowser(
 	ctx context.Context, spec provider.Spec, snapshot string, want provider.SnapshotEvidence,
 ) (*Instance, error) {
@@ -74,6 +91,8 @@ func (p *Provider) LaunchBrowser(
 func (p *Provider) launchBrowserOnce(
 	ctx context.Context, spec provider.Spec, snapshot string, want provider.SnapshotEvidence,
 ) (*Instance, error) {
+	session := spec.Browser.SessionID
+
 	inst, found, err := p.Find(ctx, spec.Name)
 	if err != nil {
 		return nil, err
@@ -86,9 +105,21 @@ func (p *Provider) launchBrowserOnce(
 	}
 
 	if !inst.Running {
-		// ENDED ONLY ON WHAT ITS VMM ANSWERS under the teardown's own hold of the lease's
-		// lock (destroyNotExecuting): one running by then is finished like any other.
-		err := p.destroyNotExecuting(context.WithoutCancel(ctx), spec.Name)
+		// ENDED ONLY AS THIS SESSION'S, AND ONLY ON WHAT ITS VMM ANSWERS under the
+		// teardown's own hold of the lease's lock (notExecuting): one running by then is
+		// finished like any other.
+		err := p.destroyGuarded(context.WithoutCancel(ctx), spec.Name, func(j jail) error {
+			res, err := resourcesOf(j)
+			if err != nil {
+				return err
+			}
+
+			if res.Browser != session {
+				return errNotThisSession
+			}
+
+			return p.notExecuting(ctx, j, res)
+		})
 
 		switch {
 		case errors.Is(err, errExecutingNow):
@@ -102,7 +133,7 @@ func (p *Provider) launchBrowserOnce(
 		}
 	}
 
-	if err := p.finishBrowser(ctx, spec.Name); err != nil {
+	if err := p.finishBrowser(ctx, spec.Name, session); err != nil {
 		if !errors.Is(err, errNeverReleased) && !errors.Is(err, errNeverProved) {
 			return nil, err
 		}
@@ -110,9 +141,9 @@ func (p *Provider) launchBrowserOnce(
 		// A FORK NEVER RELEASED OR NEVER PROVED holds its golden's identity, and may wait
 		// at its hold for ever: ended, on its record read again under the teardown's hold
 		// of the lease's lock, and restored afresh.
-		if derr := p.destroyUnproved(context.WithoutCancel(ctx), spec.Name); derr != nil {
+		if derr := p.destroyUnproved(context.WithoutCancel(ctx), spec.Name, session); derr != nil {
 			if errors.Is(derr, errProvedSince) {
-				if err := p.finishBrowser(ctx, spec.Name); err != nil {
+				if err := p.finishBrowser(ctx, spec.Name, session); err != nil {
 					return nil, err
 				}
 
@@ -128,26 +159,26 @@ func (p *Provider) launchBrowserOnce(
 	return inst, nil
 }
 
-// finishBrowser opens a running browser fork's namespace as its record says, under the
-// lease's lock, only once the fork is recorded proved unique and released: a launch whose
-// open failed after the release left it held, and one asked again finds it so.
-func (p *Provider) finishBrowser(ctx context.Context, name string) error {
+// finishBrowser opens a running fork of session's namespace as its record says, under the
+// lease's lock, only once the fork is recorded session's, proved unique and released: a
+// launch whose open failed after the release left it held, and one asked again finds it
+// so. The jail is found wherever it is, an earlier Firecracker build's directory among
+// them.
+func (p *Provider) finishBrowser(ctx context.Context, name, session string) error {
 	unlock, err := p.lockLease(ctx, name)
 	if err != nil {
 		return err
 	}
 	defer unlock()
 
-	res, err := resourcesOf(p.jailFor(name))
+	_, res, _, err := p.workspaceJail(name)
 	if err != nil {
-		return fmt.Errorf("firecracker: read what %s was allocated: %w", name, err)
+		return err
 	}
 
 	switch {
-	case res.Workspace == nil:
-		return fmt.Errorf("firecracker: %s runs in no namespace of its own, so it is no browser session", name)
-	case res.Checkout != "":
-		return fmt.Errorf("firecracker: %s holds a checkout, so it is a workspace's, not a browser session's", name)
+	case res.Browser != session || res.Checkout != "":
+		return fmt.Errorf("firecracker: %s: %w", name, errNotThisSession)
 	case !res.Released:
 		return errNeverReleased
 	case !res.Unique.proved():
@@ -157,14 +188,18 @@ func (p *Provider) finishBrowser(ctx context.Context, name string) error {
 	return p.openWorkspaceNetwork(ctx, name)
 }
 
-// destroyUnproved ends a browser fork only while its record, read under the same hold of
+// destroyUnproved ends a fork of session only while its record, read under the same hold of
 // the lease's lock as the teardown, still lacks its proof: a launch beside this one may
 // have ended that fork and restored a proved, released one under the same name since.
-func (p *Provider) destroyUnproved(ctx context.Context, name string) error {
+func (p *Provider) destroyUnproved(ctx context.Context, name, session string) error {
 	return p.destroyGuarded(ctx, name, func(j jail) error {
 		res, err := resourcesOf(j)
 		if err != nil {
 			return err
+		}
+
+		if res.Browser != session {
+			return errNotThisSession
 		}
 
 		if res.Released && res.Unique.proved() {
@@ -173,4 +208,45 @@ func (p *Provider) destroyUnproved(ctx context.Context, name string) error {
 
 		return nil
 	})
+}
+
+// DialBrowser connects to port of a browser session's guest, judged and dialled under the
+// lease's lock, so the record that admits the dial is the record of the VMM it reaches: a
+// fork recorded a browser session's, proved unique and released. The jail is found
+// wherever it is, and only this deployment's.
+func (p *Provider) DialBrowser(ctx context.Context, instance string, port int) (io.ReadWriteCloser, error) {
+	unlock, err := p.lockLease(ctx, instance)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
+	j, res, _, err := p.workspaceJail(instance)
+	if err != nil {
+		return nil, err
+	}
+
+	switch {
+	case res.Browser == "":
+		return nil, fmt.Errorf("firecracker: %w: %s runs no browser session", provider.ErrNotWorkspace, instance)
+	case !res.Released || !res.Unique.proved():
+		return nil, fmt.Errorf("firecracker: %w: %s is not yet recorded proved unique and released",
+			provider.ErrWorkspaceNotRunning, instance)
+	}
+
+	var d net.Dialer
+
+	conn, err := d.DialContext(ctx, "unix", j.vsockPath())
+	if err != nil {
+		return nil, fmt.Errorf("firecracker: reach %s's vsock: %w", instance, err)
+	}
+
+	stream, err := handshakeVsock(ctx, conn, res.UID, port)
+	if err != nil {
+		_ = conn.Close()
+
+		return nil, fmt.Errorf("firecracker: %s: %w", instance, err)
+	}
+
+	return stream, nil
 }

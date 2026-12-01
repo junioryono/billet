@@ -1939,10 +1939,13 @@ start_browser_engine() {
 			# CHROME'S PATH IS TAKEN FIRST, AND WAITED FOR (#1022): the image keeps GitHub's
 			# modes, which leave Chrome's directory writable by every account, and this runs
 			# as root before anything of the fork's owner does, so no account but root's has
-			# had it since. A path that cannot be taken starts no engine.
+			# had it since. The engine starts either way: a path that could not be taken is
+			# one its own check refuses Chrome on, which it answers as no Chrome, so its node
+			# ends the fork rather than waiting on an engine that never listens.
 			if ! "${GUEST_BILLET:-/opt/billet/bin/billet}" guest browser harden; then
-				log "Chrome's path could not be taken, so the browser engine is not started"
-			elif systemctl start --no-block billet-guest-browser.service 2>/dev/null; then
+				log "Chrome's path could not be taken, so the browser engine will run no Chrome"
+			fi
+			if systemctl start --no-block billet-guest-browser.service 2>/dev/null; then
 				log "started the browser engine"
 			else
 				log "the browser engine did not start"
