@@ -3,6 +3,7 @@ package alloc
 import (
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -45,6 +46,9 @@ func guardedFleet(t *testing.T, guard NodeMemoryGuard) (*Allocator, *guardReadin
 		[]config.Tier{{
 			Label: "big", Provider: config.ProviderFirecracker, GuestOS: config.GuestLinux,
 			VCPU: 1, Memory: 8 * config.GiB, Image: "ubuntu-2404-x64",
+		}, {
+			Label: "other", Provider: config.ProviderFirecracker, GuestOS: config.GuestLinux,
+			VCPU: 1, Memory: 8 * config.GiB, Image: "ubuntu-2404-x64",
 		}},
 		WithMemoryReadings(readings), WithClock(func() time.Time { return now }))
 
@@ -61,12 +65,41 @@ func guardedFleet(t *testing.T, guard NodeMemoryGuard) (*Allocator, *guardReadin
 func bought(t *testing.T, a *Allocator, want int) int {
 	t.Helper()
 
+	return len(buy(t, a, want))
+}
+
+func buy(t *testing.T, a *Allocator, want int) []*Lease {
+	t.Helper()
+
 	leases, err := a.Escrow(t.Context(), "big", want)
 	if err != nil {
 		t.Fatalf("Escrow: %v", err)
 	}
 
-	return len(leases)
+	return leases
+}
+
+var nextRequest atomic.Int64
+
+// launch takes leases through to a runner online on host-1: their guests are
+// running, so a reading taken afterwards has seen them.
+func launch(t *testing.T, a *Allocator, leases []*Lease) {
+	t.Helper()
+
+	for _, l := range leases {
+		request := nextRequest.Add(1)
+		if err := a.Assign(t.Context(), l.ID, l.Epoch, request, request); err != nil {
+			t.Fatalf("Assign: %v", err)
+		}
+		if err := a.Bind(t.Context(), l.ID, l.Epoch, "host-1"); err != nil {
+			t.Fatalf("Bind: %v", err)
+		}
+		for _, phase := range []Phase{PhaseLaunching, PhaseOnline} {
+			if err := a.Advance(t.Context(), l.ID, l.Epoch, phase); err != nil {
+				t.Fatalf("Advance %s: %v", phase, err)
+			}
+		}
+	}
 }
 
 var guard16 = NodeMemoryGuard{MinAvailable: 16 * config.GiB, MaxFullPressure: 5}
@@ -81,14 +114,16 @@ func TestAGuardedHostBuysOnlyWhatItHasAvailable(t *testing.T) {
 	a, readings, now := guardedFleet(t, guard16)
 	readings.set("inc-1", MemoryReading{Available: 40 * config.GiB, FullPressure: 0.5, At: *now})
 
-	if got := bought(t, a, 10); got != 3 {
-		t.Fatalf("bought %d with 24 GiB to spare above the reserve, want 3", got)
+	first := buy(t, a, 10)
+	if len(first) != 3 {
+		t.Fatalf("bought %d with 24 GiB to spare above the reserve, want 3", len(first))
 	}
 	if got := bought(t, a, 10); got != 0 {
 		t.Fatalf("bought %d more on the same reading, want none: what was bought since counts", got)
 	}
 
-	// A NEW READING THAT SEES THEM starts from what the host then has.
+	// A NEW READING TAKEN ONCE THEIR GUESTS RUN starts from what the host then has.
+	launch(t, a, first)
 	*now = now.Add(time.Minute)
 	readings.set("inc-1", MemoryReading{Available: 32 * config.GiB, At: *now})
 	if got := bought(t, a, 10); got != 2 {
@@ -178,7 +213,7 @@ func TestARefusalSaysWhatTheMemoryGuardHeld(t *testing.T) {
 	if err != nil {
 		t.Fatalf("WhyNoRoom: %v", err)
 	}
-	want := "host-1: 20GiB available, 16GiB kept, 0B bought since the reading, 4GiB to sell"
+	want := "host-1: 20GiB available, 16GiB kept, 0B not yet seen by the reading, 4GiB to sell"
 	if got := why.String(); !strings.Contains(got, want) {
 		t.Fatalf("with a reading short of the shape: %q", got)
 	}
@@ -192,9 +227,11 @@ func TestAReadingJustAfterAPurchaseStillCountsIt(t *testing.T) {
 
 	a, readings, now := guardedFleet(t, guard16)
 	readings.set("inc-1", MemoryReading{Available: 40 * config.GiB, At: *now})
-	if got := bought(t, a, 10); got != 3 {
-		t.Fatalf("bought %d, want 3", got)
+	first := buy(t, a, 10)
+	if len(first) != 3 {
+		t.Fatalf("bought %d, want 3", len(first))
 	}
+	launch(t, a, first)
 
 	*now = now.Add(2 * time.Second)
 	readings.set("inc-1", MemoryReading{Available: 40 * config.GiB, At: *now})
@@ -207,5 +244,73 @@ func TestAReadingJustAfterAPurchaseStillCountsIt(t *testing.T) {
 	readings.set("inc-1", MemoryReading{Available: 40 * config.GiB, At: *now})
 	if got := bought(t, a, 10); got != 3 {
 		t.Fatalf("a reading past the reach sold %d, want 3", got)
+	}
+}
+
+// A PURCHASE NOT LAUNCHED YET COUNTS AGAINST EVERY READING, however old it is: its
+// guest has touched nothing, so no reading can have seen it.
+func TestAPurchaseNotLaunchedCountsAgainstEveryReading(t *testing.T) {
+	t.Parallel()
+
+	a, readings, now := guardedFleet(t, guard16)
+	readings.set("inc-1", MemoryReading{Available: 40 * config.GiB, At: *now})
+	if got := bought(t, a, 10); got != 3 {
+		t.Fatalf("bought %d, want 3", got)
+	}
+
+	*now = now.Add(time.Minute)
+	readings.set("inc-1", MemoryReading{Available: 40 * config.GiB, At: *now})
+	if got := bought(t, a, 10); got != 0 {
+		t.Fatalf("a reading a minute later, with three purchases still unlaunched, sold %d more", got)
+	}
+}
+
+// THE ADMISSION MODEL DOES NOT HOLD A WAITER FOR A HOST THE GUARD WILL NEVER LET
+// BUY ITS SHAPE: an empty guarded host with 4 GiB to sell above its reserve could
+// never hold an 8 GiB guest, and one with no reading could hold nothing.
+func TestTheAdmissionModelBoundsAGuardedHostByItsReading(t *testing.T) {
+	t.Parallel()
+
+	a, readings, now := guardedFleet(t, guard16)
+	view, err := a.AdmissionView(t.Context())
+	if err != nil {
+		t.Fatalf("AdmissionView: %v", err)
+	}
+	if view["big"].CanGrow {
+		t.Fatalf("with no reading the tier could grow: %+v", view["big"])
+	}
+
+	readings.set("inc-1", MemoryReading{Available: 20 * config.GiB, At: *now})
+	if view, err = a.AdmissionView(t.Context()); err != nil || view["big"].CanGrow {
+		t.Fatalf("with 4 GiB to sell the tier could grow: %+v, %v", view["big"], err)
+	}
+
+	readings.set("inc-1", MemoryReading{Available: 40 * config.GiB, At: *now})
+	if view, err = a.AdmissionView(t.Context()); err != nil || !view["big"].CanGrow {
+		t.Fatalf("with 24 GiB to sell the tier could not grow: %+v, %v", view["big"], err)
+	}
+}
+
+// A GUARDED HOST WHOSE READING STOPPED COULD HOLD NOTHING in the admission model,
+// whatever its work is charged: could-not-tell, not "what its work frees".
+func TestAGuardedHostWhoseReadingStoppedCouldHoldNothing(t *testing.T) {
+	t.Parallel()
+
+	a, readings, now := guardedFleet(t, guard16)
+	readings.set("inc-1", MemoryReading{Available: 40 * config.GiB, At: *now})
+	// ANOTHER TIER'S WORK, so what it frees would be room "big" does not hold now.
+	others, err := a.Escrow(t.Context(), "other", 3)
+	if err != nil || len(others) != 3 {
+		t.Fatalf("Escrow other: %d, %v", len(others), err)
+	}
+	launch(t, a, others)
+
+	*now = now.Add(memoryReadingStale + time.Second)
+	view, err := a.AdmissionView(t.Context())
+	if err != nil {
+		t.Fatalf("AdmissionView: %v", err)
+	}
+	if view["big"].CanGrow {
+		t.Fatalf("a host whose reading stopped, with 24 GiB of work charged, could grow: %+v", view["big"])
 	}
 }

@@ -251,7 +251,7 @@ type ReadOps interface {
 	ReadRolloutNodeProgress(ctx context.Context, arg ledgerdb.ReadRolloutNodeProgressParams) (ledgerdb.ReadRolloutNodeProgressRow, error)
 	TotalUsage(ctx context.Context) (ledgerdb.TotalUsageRow, error)
 	UsageByNode(ctx context.Context) ([]ledgerdb.UsageByNodeRow, error)
-	MemoryChargedOnNodeSince(ctx context.Context, arg ledgerdb.MemoryChargedOnNodeSinceParams) (int64, error)
+	ListMemoryNotYetSeen(ctx context.Context, since string) ([]ledgerdb.ListMemoryNotYetSeenRow, error)
 	ListGuardedNodes(ctx context.Context) ([]ledgerdb.ListGuardedNodesRow, error)
 	UsageByNodeAndTier(ctx context.Context) ([]ledgerdb.UsageByNodeAndTierRow, error)
 	UsageByTier(ctx context.Context) ([]ledgerdb.UsageByTierRow, error)

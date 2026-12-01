@@ -493,15 +493,21 @@ UPDATE nodes SET live = 0;
 -- it.
 DELETE FROM node_inventory;
 
--- name: MemoryChargedOnNodeSince :one
--- The memory one host has been charged by leases and workspace computes bought after
--- @since and still open: what a memory guard's reading, taken before them, cannot
--- have seen (#754). Text order is time order, because every created_at is written in
--- one fixed-width UTC layout.
-SELECT CAST(
-         (SELECT COALESCE(SUM(l.memory), 0) FROM leases l
-           WHERE l.phase NOT IN ('done','failed') AND COALESCE(l.node, l.target_node, '') = @host
-             AND l.created_at > @since)
-       + (SELECT COALESCE(SUM(w.memory), 0) FROM workspace_computes w
-           WHERE w.phase NOT IN ('gone','refused') AND w.node = @host AND w.created_at > @since)
-       AS BIGINT) AS memory;
+-- name: ListMemoryNotYetSeen :many
+-- Every open lease and workspace compute a host's memory reading may not have seen
+-- (#754): one not launched yet, whose guest has touched nothing however long ago it
+-- was bought, or one bought after @since, which the allocator narrows to each guarded
+-- host's own reading. One statement for the whole fleet, inside the purchase's
+-- transaction, never one per host. Text order is time order, because every
+-- created_at is written in one fixed-width UTC layout.
+SELECT COALESCE(l.node, l.target_node, '') AS host, l.memory, l.created_at,
+       CAST(CASE WHEN l.phase IN ('capacity','assigned','launching') THEN 1 ELSE 0 END AS BIGINT) AS pending
+  FROM leases l
+ WHERE l.phase NOT IN ('done','failed')
+   AND (l.phase IN ('capacity','assigned','launching') OR l.created_at > @since)
+UNION ALL
+SELECT w.node AS host, w.memory, w.created_at,
+       CAST(CASE WHEN w.phase IN ('placed','launching') THEN 1 ELSE 0 END AS BIGINT) AS pending
+  FROM workspace_computes w
+ WHERE w.phase NOT IN ('gone','refused')
+   AND (w.phase IN ('placed','launching') OR w.created_at > @since);

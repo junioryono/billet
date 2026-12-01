@@ -2,14 +2,12 @@ package alloc
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"math"
 	"time"
 
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/state"
-	"github.com/junioryono/billet/internal/state/ledgerdb"
 )
 
 // NodeMemoryGuard is what a node's memory guard holds its purchases to (#754), as
@@ -60,44 +58,87 @@ func WithMemoryReadings(r MemoryReadings) Option {
 	return func(a *Allocator) { a.memory = r }
 }
 
-// guardedMemory is what a guarded host may still be sold in memory, from its
-// newest reading: what it had available, less what it must keep, less what was
-// bought on it since the reading; and what held it, in words for a refusal. Zero
-// for a host with no recent reading from its current process, or one past its
-// pressure, which is how could-not-tell refuses.
+// guardRoom is what one guarded host may still be sold in memory, and what held
+// it, in words for a refusal.
+type guardRoom struct {
+	room config.ByteSize
+	why  string
+	// available is the reading's MemAvailable less what the host must keep, for the
+	// admission model's bound on what it could hold once its work ends, and fresh
+	// whether there is such a reading at all.
+	available config.ByteSize
+	fresh     bool
+}
+
+// guardRooms is what each guarded host may still be sold in memory, from its newest
+// reading: what it had available, less what it must keep, less what the reading may
+// not have seen. Zero for a host with no recent reading from its current process,
+// or one past its pressure, which is how could-not-tell refuses.
 //
-// INSIDE THE PURCHASE'S TRANSACTION, as the rest of the fleet's measurement is:
-// the purchases since the reading are read under the same writer slot that will
-// write this one.
-func (a *Allocator) guardedMemory(ctx context.Context, tx querier, host string, g nodeGuard,
-) (config.ByteSize, string, error) {
-	var reading MemoryReading
-	ok := false
-	if a.memory != nil {
-		reading, ok = a.memory.MemoryReading(host, g.incarnation)
-	}
-	switch age := a.now().Sub(reading.At); {
-	case !ok:
-		return 0, "no memory reading from its current process", nil
-	case age > memoryReadingStale:
-		return 0, fmt.Sprintf("its newest memory reading is %s old", age.Round(time.Second)), nil
-	case reading.FullPressure*memoryPressureScale > float64(g.maxFullCenti):
-		return 0, fmt.Sprintf("memory pressure %.2f%% is above its guard's %.2f%%", reading.FullPressure,
-			float64(g.maxFullCenti)/memoryPressureScale), nil
+// WHAT A READING MAY NOT HAVE SEEN is every open purchase on the host not launched
+// yet, whose guest has touched nothing however long ago it was bought, and every one
+// bought in the reach before the reading arrived, whose guest may have started after
+// the node measured. Read in one statement for the whole fleet, INSIDE THE CALLER'S
+// TRANSACTION, as the rest of the fleet's measurement is: a purchase reads it under
+// the same writer slot that will write it.
+func (a *Allocator) guardRooms(ctx context.Context, tx querier, guards map[string]nodeGuard,
+) (map[string]guardRoom, error) {
+	rooms := make(map[string]guardRoom, len(guards))
+	if len(guards) == 0 {
+		return rooms, nil
 	}
 
-	since, err := state.ReadQueries(tx).MemoryChargedOnNodeSince(ctx, ledgerdb.MemoryChargedOnNodeSinceParams{
-		Host:  sql.NullString{String: host, Valid: true},
-		Since: ts(reading.At.Add(-memoryReadingReach)),
-	})
+	now := a.now()
+	readings := make(map[string]MemoryReading, len(guards))
+	for host, g := range guards {
+		var reading MemoryReading
+		ok := false
+		if a.memory != nil {
+			reading, ok = a.memory.MemoryReading(host, g.incarnation)
+		}
+		switch age := now.Sub(reading.At); {
+		case !ok:
+			rooms[host] = guardRoom{why: "no memory reading from its current process"}
+		case age > memoryReadingStale:
+			rooms[host] = guardRoom{why: fmt.Sprintf("its newest memory reading is %s old", age.Round(time.Second))}
+		case reading.FullPressure*memoryPressureScale > float64(g.maxFullCenti):
+			rooms[host] = guardRoom{why: fmt.Sprintf("memory pressure %.2f%% is above its guard's %.2f%%",
+				reading.FullPressure, float64(g.maxFullCenti)/memoryPressureScale)}
+		default:
+			readings[host] = reading
+		}
+	}
+	if len(readings) == 0 {
+		return rooms, nil
+	}
+
+	rows, err := state.ReadQueries(tx).ListMemoryNotYetSeen(ctx, ts(now.Add(-memoryReadingStale-memoryReadingReach)))
 	if err != nil {
-		return 0, "", fmt.Errorf("alloc: read what was bought on %s since its memory reading: %w", host, err)
+		return nil, fmt.Errorf("alloc: read what the hosts' memory readings may not have seen: %w", err)
 	}
 
-	room := max(reading.Available-g.minAvailable-config.ByteSize(since), 0)
+	unseen := make(map[string]config.ByteSize, len(readings))
+	for i := range rows {
+		row := &rows[i]
+		reading, guarded := readings[row.Host]
+		if !guarded {
+			continue
+		}
+		if row.Pending != 0 || row.CreatedAt > ts(reading.At.Add(-memoryReadingReach)) {
+			unseen[row.Host] += config.ByteSize(row.Memory)
+		}
+	}
 
-	return room, fmt.Sprintf("%s available, %s kept, %s bought since the reading, %s to sell",
-		reading.Available, g.minAvailable, config.ByteSize(since), room), nil
+	for host, reading := range readings {
+		g := guards[host]
+		available := max(reading.Available-g.minAvailable, 0)
+		room := max(available-unseen[host], 0)
+		rooms[host] = guardRoom{room: room, available: available, fresh: true, why: fmt.Sprintf(
+			"%s available, %s kept, %s not yet seen by the reading, %s to sell",
+			reading.Available, g.minAvailable, unseen[host], room)}
+	}
+
+	return rooms, nil
 }
 
 // memoryGuards is each placeable guarded host's guard, by name.
@@ -130,4 +171,39 @@ type nodeGuard struct {
 	incarnation  string
 	minAvailable config.ByteSize
 	maxFullCenti int64
+}
+
+// boundByGuards caps each guarded host in an empty-fleet model at what it could hold
+// once its current work ends: its reading's available less what it must keep, plus
+// what its open work is charged. A host with no fresh, calm reading could hold
+// nothing, which is could-not-tell.
+func (a *Allocator) boundByGuards(ctx context.Context, tx querier, free *fleet) error {
+	guards, err := a.memoryGuards(ctx, tx)
+	if err != nil || len(guards) == 0 {
+		return err
+	}
+
+	rooms, err := a.guardRooms(ctx, tx, guards)
+	if err != nil {
+		return err
+	}
+
+	used, _, err := a.usageByNode(ctx, tx)
+	if err != nil {
+		return err
+	}
+
+	for host, room := range rooms {
+		if _, placed := free.memory[host]; !placed {
+			continue
+		}
+		if !room.fresh {
+			free.memory[host] = 0
+
+			continue
+		}
+		free.memory[host] = min(free.memory[host], room.available+used[host].Memory)
+	}
+
+	return nil
 }

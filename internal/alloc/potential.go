@@ -322,6 +322,14 @@ func (a *Allocator) potentialIn(ctx context.Context, tx querier, label string,
 		free.macOS[n.name] = a.macOSLimit(n.name)
 	}
 
+	// A GUARDED HOST COULD HOLD NO MORE ONCE ITS WORK ENDS THAN IT HAS AVAILABLE NOW,
+	// less what it must keep, plus what that work is charged (#754): a host the guard
+	// will never let buy a shape must not keep a waiter in line for it, holding back
+	// tiers that fit elsewhere.
+	if err := a.boundByGuards(ctx, tx, free); err != nil {
+		return potential{}, err
+	}
+
 	// FLOORS ARE CHARGED HERE THE WAY THE ALLOCATOR CHARGES THEM, through the one
 	// function that does it. This loop used to hold every configured floor in
 	// full, including one already backed on another host, so a tier whose only

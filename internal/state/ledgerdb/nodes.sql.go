@@ -381,6 +381,61 @@ func (q *Queries) ListLiveNodeNames(ctx context.Context) ([]string, error) {
 	return items, nil
 }
 
+const listMemoryNotYetSeen = `-- name: ListMemoryNotYetSeen :many
+SELECT COALESCE(l.node, l.target_node, '') AS host, l.memory, l.created_at,
+       CAST(CASE WHEN l.phase IN ('capacity','assigned','launching') THEN 1 ELSE 0 END AS BIGINT) AS pending
+  FROM leases l
+ WHERE l.phase NOT IN ('done','failed')
+   AND (l.phase IN ('capacity','assigned','launching') OR l.created_at > $1)
+UNION ALL
+SELECT w.node AS host, w.memory, w.created_at,
+       CAST(CASE WHEN w.phase IN ('placed','launching') THEN 1 ELSE 0 END AS BIGINT) AS pending
+  FROM workspace_computes w
+ WHERE w.phase NOT IN ('gone','refused')
+   AND (w.phase IN ('placed','launching') OR w.created_at > $1)
+`
+
+type ListMemoryNotYetSeenRow struct {
+	Host      string
+	Memory    int64
+	CreatedAt string
+	Pending   int64
+}
+
+// Every open lease and workspace compute a host's memory reading may not have seen
+// (#754): one not launched yet, whose guest has touched nothing however long ago it
+// was bought, or one bought after @since, which the allocator narrows to each guarded
+// host's own reading. One statement for the whole fleet, inside the purchase's
+// transaction, never one per host. Text order is time order, because every
+// created_at is written in one fixed-width UTC layout.
+func (q *Queries) ListMemoryNotYetSeen(ctx context.Context, since string) ([]ListMemoryNotYetSeenRow, error) {
+	rows, err := q.db.QueryContext(ctx, listMemoryNotYetSeen, since)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListMemoryNotYetSeenRow
+	for rows.Next() {
+		var i ListMemoryNotYetSeenRow
+		if err := rows.Scan(
+			&i.Host,
+			&i.Memory,
+			&i.CreatedAt,
+			&i.Pending,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listNodeRegistrations = `-- name: ListNodeRegistrations :many
 SELECT name, live, epoch, incarnation, node_release, node_digest, highest_release
   FROM nodes
@@ -774,32 +829,6 @@ type MarkNodeNotLiveParams struct {
 func (q *Queries) MarkNodeNotLive(ctx context.Context, arg MarkNodeNotLiveParams) error {
 	_, err := q.db.ExecContext(ctx, markNodeNotLive, arg.Name, arg.Epoch)
 	return err
-}
-
-const memoryChargedOnNodeSince = `-- name: MemoryChargedOnNodeSince :one
-SELECT CAST(
-         (SELECT COALESCE(SUM(l.memory), 0) FROM leases l
-           WHERE l.phase NOT IN ('done','failed') AND COALESCE(l.node, l.target_node, '') = $1
-             AND l.created_at > $2)
-       + (SELECT COALESCE(SUM(w.memory), 0) FROM workspace_computes w
-           WHERE w.phase NOT IN ('gone','refused') AND w.node = $1 AND w.created_at > $2)
-       AS BIGINT) AS memory
-`
-
-type MemoryChargedOnNodeSinceParams struct {
-	Host  sql.NullString
-	Since string
-}
-
-// The memory one host has been charged by leases and workspace computes bought after
-// @since and still open: what a memory guard's reading, taken before them, cannot
-// have seen (#754). Text order is time order, because every created_at is written in
-// one fixed-width UTC layout.
-func (q *Queries) MemoryChargedOnNodeSince(ctx context.Context, arg MemoryChargedOnNodeSinceParams) (int64, error) {
-	row := q.db.QueryRowContext(ctx, memoryChargedOnNodeSince, arg.Host, arg.Since)
-	var memory int64
-	err := row.Scan(&memory)
-	return memory, err
 }
 
 const poolHostReleased = `-- name: PoolHostReleased :one

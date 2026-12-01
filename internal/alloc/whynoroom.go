@@ -301,19 +301,14 @@ func (a *Allocator) memoryHeld(ctx context.Context, tx querier, t config.Tier, o
 		return err
 	}
 
+	rooms, err := a.guardRooms(ctx, tx, guards)
+	if err != nil {
+		return err
+	}
+
 	for _, host := range out.HostsFull {
-		guard, ok := guards[host]
-		if !ok {
-			continue
-		}
-
-		room, why, err := a.guardedMemory(ctx, tx, host, guard)
-		if err != nil {
-			return err
-		}
-
-		if room < t.Memory {
-			out.MemoryHeld = append(out.MemoryHeld, host+": "+why)
+		if room, ok := rooms[host]; ok && room.room < t.Memory {
+			out.MemoryHeld = append(out.MemoryHeld, host+": "+room.why)
 		}
 	}
 
