@@ -317,6 +317,11 @@ func fetchFromBackup(ctx context.Context, env cli.Env, cfg *config.Config, o res
 		}
 
 		keyCollections = []string{localSealingKeyBackupDir, keys, filepath.Dir(keys), cfg.Server.IdentityDir}
+
+		// AND WHERE IT REALLY SITS, when it is named through a link.
+		if resolved, err := filepath.EvalSymlinks(keys); err == nil {
+			keyCollections = append(keyCollections, filepath.Dir(resolved))
+		}
 	}
 
 	dir, err := fetchBackup(ctx, env, store, chosen, o.into, cfg.Server.IdentityDir, keyCollections...)

@@ -1120,3 +1120,27 @@ func TestAValueIsNeverRendered(t *testing.T) {
 		}
 	}
 }
+
+// A RING MADE TO HOLD NO KEY HOLDS NONE, with or without a reason given, and whatever
+// fingerprint is stated for a key whose file is there.
+func TestARefusedRingHoldsNoKey(t *testing.T) {
+	t.Parallel()
+
+	dir, id, k := installed(t)
+	why := errors.New("not here")
+
+	for name, r := range map[string]sealing.Ring{
+		"a reason":  sealing.NewRefusedRing(filepath.Dir(dir), deployment, why),
+		"no reason": sealing.NewRefusedRing(filepath.Dir(dir), deployment, nil),
+	} {
+		r.Expect(id, sealing.Fingerprint(deployment, id, k))
+
+		if _, err := r.Key(id); err == nil || (name == "a reason" && !errors.Is(err, why)) {
+			t.Errorf("%s: Key = %v, want the refusal", name, err)
+		}
+
+		if _, err := r.WrapNewDataKey(dataKeyOf(id)); err == nil {
+			t.Errorf("%s: a new data key was wrapped", name)
+		}
+	}
+}

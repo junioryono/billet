@@ -724,6 +724,10 @@ func NewRing(identityDir, deployment string, expect Fingerprints) Ring {
 // NewRefusedRing is a ring that holds no key: every key asked of it is answered with
 // why, before any file is read and whatever fingerprint Expect states.
 func NewRefusedRing(identityDir, deployment string, why error) Ring {
+	if why == nil {
+		why = errors.New("sealing: this ring holds no key")
+	}
+
 	r := NewRing(identityDir, deployment, nil)
 	r.refused = why
 

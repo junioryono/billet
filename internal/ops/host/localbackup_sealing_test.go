@@ -299,6 +299,32 @@ func TestARestoreNeverFetchesTheLedgerIntoItsKeyArchive(t *testing.T) {
 		t.Fatalf("mkdir: %v", err)
 	}
 
+	// The key archive named through a link: where it really sits is held apart too.
+	links := filepath.Join(t.TempDir(), "links")
+	if err := os.Mkdir(links, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	linked := filepath.Join(links, "current")
+	if err := os.Symlink(keyArchive, linked); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	if err := os.Mkdir(filepath.Join(keys, "incoming-linked"), 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	err = cmdLocalRestore(t.Context(), processEnv(), []string{"--config", tgt.configPath, "--from-backup", "latest",
+		"--into", filepath.Join(keys, "incoming-linked", "night"), "--sealing-keys", linked, "--old-controller-fenced",
+		"--dry-run"})
+	if !errors.Is(err, app.ErrKeyArchivePlacement) || !strings.Contains(err.Error(), "one inside the other") {
+		t.Errorf("a fetch into the collection of a key archive named through a link: %v, want the refusal", err)
+	}
+
+	if _, err := os.Lstat(filepath.Join(keys, "incoming-linked", "night")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the refused fetch wrote into the key archive's collection: %v", err)
+	}
+
 	for name, into := range map[string]string{
 		"the key archive":              filepath.Join(keyArchive, "download"),
 		"the key archive's collection": filepath.Join(keys, "incoming", "night"),
