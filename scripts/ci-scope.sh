@@ -103,7 +103,8 @@ is_replay_input() {
 		internal/node/* | internal/nodeapi/* | internal/nodeclient/* | internal/nodeending/* | internal/nodeplane/* | \
 		internal/pool/* | internal/joinconsole/* | internal/releaseproof/* | internal/power/* | internal/imagesource/* | internal/provenance/* | internal/regularfile/* | internal/releasesource/* | \
 		internal/replay/* | internal/retirement/* | internal/runnerimages/* | internal/runnerrelease/* | \
-		internal/rollout/* | internal/scaleset/* | internal/server/* | internal/state/* | internal/supervise/* | \
+		internal/rollout/* | internal/scaleset/* | internal/server/* | internal/sshattach/* | internal/state/* | internal/supervise/* | \
+		internal/thinpool/* | internal/thinroot/* | \
 		internal/tokenbroker/* | internal/usage/* | internal/version/* | internal/wallmeter/* | internal/wirecert/* | internal/wireshare/* | \
 		internal/workspace/* | internal/workspacectl/* | internal/thinpool/* | internal/thinroot/* | internal/workspacenet/* | \
 		internal/workspacesecret/* | internal/secretkeys/* | internal/deployarchive/*) return 0 ;;

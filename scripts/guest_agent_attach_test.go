@@ -15,6 +15,15 @@ import (
 func attachAgentRun(t *testing.T, attach, hold string, startFails bool, runnerEnv ...string) (string, []string) {
 	t.Helper()
 
+	return attachAgentRunSSH(t, [3]string{}, attach, hold, startFails, runnerEnv...)
+}
+
+// attachAgentRunSSH is attachAgentRun with the metadata's SSH gateway: its host, port and host
+// key, each absent when empty.
+func attachAgentRunSSH(t *testing.T, ssh [3]string, attach, hold string, startFails bool, runnerEnv ...string,
+) (string, []string) {
+	t.Helper()
+
 	dir := t.TempDir()
 
 	calls := filepath.Join(dir, "systemctl.calls")
@@ -53,6 +62,9 @@ fetch() {
 	case "$1" in
 	guest-attach) [ -n "$TEST_ATTACH" ] && printf '%s' "$TEST_ATTACH" ;;
 	guest-attach-hold) [ -n "$TEST_HOLD" ] && printf '%s' "$TEST_HOLD" ;;
+	guest-attach-ssh-host) [ -n "$TEST_SSH_HOST" ] && printf '%s' "$TEST_SSH_HOST" ;;
+	guest-attach-ssh-port) [ -n "$TEST_SSH_PORT" ] && printf '%s' "$TEST_SSH_PORT" ;;
+	guest-attach-ssh-host-key) [ -n "$TEST_SSH_KEY" ] && printf '%s' "$TEST_SSH_KEY" ;;
 	*) return 1 ;;
 	esac
 }
@@ -64,7 +76,8 @@ printf '%s\n' "${runner_env[@]+"${runner_env[@]}"}"
 
 	cmd := exec.CommandContext(t.Context(), "bash", "-c", script)
 	cmd.Env = []string{"PATH=" + dir + ":/usr/bin:/bin", "TEST_ATTACH=" + attach, "TEST_HOLD=" + hold,
-		"TEST_BILLET=" + billet, "TEST_HOOK=" + hook}
+		"TEST_BILLET=" + billet, "TEST_HOOK=" + hook, "TEST_SSH_HOST=" + ssh[0], "TEST_SSH_PORT=" + ssh[1],
+		"TEST_SSH_KEY=" + ssh[2]}
 
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -136,6 +149,32 @@ func TestTheHookStandsInFrontOfTheOneNamed(t *testing.T) {
 		"ACTIONS_RUNNER_HOOK_JOB_STARTED=HOOK", "BILLET_ATTACH_HOLD=5m0s"}
 	if !slices.Equal(env, want) {
 		t.Errorf("environment %q, want %q", env, want)
+	}
+}
+
+// THE TRIGGERING USER'S WAY IN REACHES THE HOOK, all three of its words or none (#744): a command
+// missing its port or its host key is one a user could not check.
+func TestTheSSHGatewayReachesTheHookWhole(t *testing.T) {
+	t.Parallel()
+
+	const key = "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU"
+
+	_, env := attachAgentRunSSH(t, [3]string{"ci.example.com", "2222", key}, "1", "", false)
+
+	want := []string{"ACTIONS_RUNNER_HOOK_JOB_STARTED=HOOK", "BILLET_ATTACH_SSH_HOST=ci.example.com",
+		"BILLET_ATTACH_SSH_PORT=2222", "BILLET_ATTACH_SSH_HOST_KEY=" + key}
+	if !slices.Equal(env, want) {
+		t.Errorf("environment %q, want %q", env, want)
+	}
+
+	_, env = attachAgentRunSSH(t, [3]string{"ci.example.com", "2222", ""}, "1", "", false)
+	if !slices.Equal(env, []string{"ACTIONS_RUNNER_HOOK_JOB_STARTED=HOOK"}) {
+		t.Errorf("a gateway with no host key reached the hook: %q", env)
+	}
+
+	_, env = attachAgentRunSSH(t, [3]string{"ci.example.com", "2222", key}, "", "", false)
+	if len(env) != 0 {
+		t.Errorf("a guest asked for no terminal was given a gateway: %q", env)
 	}
 }
 

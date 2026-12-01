@@ -1,6 +1,6 @@
 [Unit]
 Description=billet control plane
-Documentation=https://github.com/junioryono/billet
+Documentation=https://github.com/billet-dev/billet
 After=network-online.target
 Wants=network-online.target
 {% if billet_ledger_volume_id | default('') | length > 0 %}

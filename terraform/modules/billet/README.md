@@ -1,6 +1,6 @@
 # terraform-aws-billet
 
-Provisions the AWS infrastructure a [billet](https://github.com/junioryono/billet) deployment needs: the network, the control-plane instance, the cache storage, and the IAM role its compute assumes. It is an **infrastructure module, not a Terraform provider** — per [ADR-004](../../../docs/reference/decisions/adr-004-terraform-provider.md), `billet.yaml`, the mTLS certificates and the systemd units belong to the configuration-management layer (the `junioryono.billet.host` Ansible role), and enrollment stays a human fingerprint comparison outside `terraform apply`.
+Provisions the AWS infrastructure a [billet](https://github.com/billet-dev/billet) deployment needs: the network, the control-plane instance, the cache storage, and the IAM role its compute assumes. It is an **infrastructure module, not a Terraform provider** — per [ADR-004](../../../docs/reference/decisions/adr-004-terraform-provider.md), `billet.yaml`, the mTLS certificates and the systemd units belong to the configuration-management layer (the `junioryono.billet.host` Ansible role), and enrollment stays a human fingerprint comparison outside `terraform apply`.
 
 ## Layout: an opinionated root over flat composable children
 
@@ -66,7 +66,7 @@ provider "aws" {
 }
 
 module "billet" {
-  source            = "github.com/junioryono/billet//terraform/modules/billet?ref=main"
+  source            = "github.com/billet-dev/billet//terraform/modules/billet?ref=main"
   name              = "billet"
   enable_cache      = true
   ssh_ingress_cidrs = ["203.0.113.0/24"] # your admin range, for the Ansible role

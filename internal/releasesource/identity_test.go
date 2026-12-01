@@ -40,10 +40,10 @@ func TestTheSigningIdentityAcceptsWhatTheReleaseWorkflowSignsWith(t *testing.T) 
 	identity := regexp.MustCompile(policy.Identity)
 
 	for _, san := range []string{
-		// The cut button: what v0.6.0's release-manifest.sigstore.json carries.
-		"https://github.com/junioryono/billet/.github/workflows/release.yml@refs/heads/main",
+		// The cut button, at billet's home.
+		"https://github.com/billet-dev/billet/.github/workflows/release.yml@refs/heads/main",
 		// A hotfix tag pushed by hand.
-		"https://github.com/junioryono/billet/.github/workflows/release.yml@refs/tags/v0.6.1",
+		"https://github.com/billet-dev/billet/.github/workflows/release.yml@refs/tags/v0.6.1",
 	} {
 		if !identity.MatchString(san) {
 			t.Errorf("the policy refuses %q, which the release workflow signs with", san)
@@ -52,18 +52,18 @@ func TestTheSigningIdentityAcceptsWhatTheReleaseWorkflowSignsWith(t *testing.T) 
 
 	for _, san := range []string{
 		// The low bar: a workflow a pull request introduced, or a branch.
-		"https://github.com/junioryono/billet/.github/workflows/release.yml@refs/pull/12/head",
-		"https://github.com/junioryono/billet/.github/workflows/release.yml@refs/heads/junior-fix",
+		"https://github.com/billet-dev/billet/.github/workflows/release.yml@refs/pull/12/head",
+		"https://github.com/billet-dev/billet/.github/workflows/release.yml@refs/heads/junior-fix",
 		// Another workflow in the repository, on main.
-		"https://github.com/junioryono/billet/.github/workflows/ci.yml@refs/heads/main",
+		"https://github.com/billet-dev/billet/.github/workflows/ci.yml@refs/heads/main",
 		// Another repository.
 		"https://github.com/someone/billet/.github/workflows/release.yml@refs/heads/main",
 		// A prefix or suffix around the exact SAN, and a path below main.
-		"https://github.com/junioryono/billet/.github/workflows/release.yml@refs/heads/main2",
-		"https://github.com/junioryono/billet/.github/workflows/release.yml@refs/heads/main/x",
-		"xhttps://github.com/junioryono/billet/.github/workflows/release.yml@refs/heads/main",
+		"https://github.com/billet-dev/billet/.github/workflows/release.yml@refs/heads/main2",
+		"https://github.com/billet-dev/billet/.github/workflows/release.yml@refs/heads/main/x",
+		"xhttps://github.com/billet-dev/billet/.github/workflows/release.yml@refs/heads/main",
 		// A release branch: release.yml has no branch trigger, so nothing signs there.
-		"https://github.com/junioryono/billet/.github/workflows/release.yml@refs/heads/release/v0.6",
+		"https://github.com/billet-dev/billet/.github/workflows/release.yml@refs/heads/release/v0.6",
 	} {
 		if identity.MatchString(san) {
 			t.Errorf("the policy accepts %q, which nothing billet publishes is signed with", san)
@@ -71,11 +71,12 @@ func TestTheSigningIdentityAcceptsWhatTheReleaseWorkflowSignsWith(t *testing.T) 
 	}
 }
 
-// THE SECOND HOME SIGNS THE SAME WAY, FROM ITS OWN REPOSITORY (#963). After the
-// transfer the release workflow's certificate names imagesource.NextRepo in its
-// SAN and its source repository, so the policy carries that pair, under the same
-// refs and refusals as the first home.
-func TestTheReleasePolicyAcceptsTheNextHomesReleaseWorkflow(t *testing.T) {
+// THE PREVIOUS HOME STAYS A SIGNER, FROM ITS OWN REPOSITORY (#963). Every
+// release published before the move names imagesource.PreviousRepo in its SAN
+// and its source repository (v0.6.0's release-manifest.sigstore.json carries
+// the cut button's SAN below), so the policy carries that pair, under the same
+// refs and refusals.
+func TestTheReleasePolicyAcceptsThePreviousHomesReleaseWorkflow(t *testing.T) {
 	t.Parallel()
 
 	policy, err := PolicyForRelease(false)
@@ -83,27 +84,27 @@ func TestTheReleasePolicyAcceptsTheNextHomesReleaseWorkflow(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(policy.Also) != 1 ||
-		policy.Also[0].SourceRepositoryURI != "https://github.com/"+imagesource.NextRepo {
-		t.Fatalf("release policy does not pair the second home with its repository: %+v", policy)
+		policy.Also[0].SourceRepositoryURI != "https://github.com/"+imagesource.PreviousRepo {
+		t.Fatalf("release policy does not pair the previous home with its repository: %+v", policy)
 	}
 
-	next := regexp.MustCompile(policy.Also[0].Identity)
+	previous := regexp.MustCompile(policy.Also[0].Identity)
 	for _, san := range []string{
-		"https://github.com/billet-dev/billet/.github/workflows/release.yml@refs/heads/main",
-		"https://github.com/billet-dev/billet/.github/workflows/release.yml@refs/tags/v0.52.0",
+		"https://github.com/junioryono/billet/.github/workflows/release.yml@refs/heads/main",
+		"https://github.com/junioryono/billet/.github/workflows/release.yml@refs/tags/v0.51.0",
 	} {
-		if !next.MatchString(san) {
-			t.Errorf("the second home's identity refuses %q", san)
+		if !previous.MatchString(san) {
+			t.Errorf("the previous home's identity refuses %q", san)
 		}
 	}
 	for _, san := range []string{
-		"https://github.com/billet-dev/billet/.github/workflows/release.yml@refs/pull/12/head",
-		"https://github.com/billet-dev/billet/.github/workflows/ci.yml@refs/heads/main",
-		"https://github.com/billet-dev/billet-evil/.github/workflows/release.yml@refs/heads/main",
-		"https://github.com/junioryono/billet/.github/workflows/release.yml@refs/heads/main",
+		"https://github.com/junioryono/billet/.github/workflows/release.yml@refs/pull/12/head",
+		"https://github.com/junioryono/billet/.github/workflows/ci.yml@refs/heads/main",
+		"https://github.com/junioryono/billet-evil/.github/workflows/release.yml@refs/heads/main",
+		"https://github.com/billet-dev/billet/.github/workflows/release.yml@refs/heads/main",
 	} {
-		if next.MatchString(san) {
-			t.Errorf("the second home's identity accepts %q", san)
+		if previous.MatchString(san) {
+			t.Errorf("the previous home's identity accepts %q", san)
 		}
 	}
 }
