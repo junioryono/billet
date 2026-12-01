@@ -1,6 +1,6 @@
 # ADR-036: Signing in with a sign-in GitHub App, sessions as hashes, and trust in a configured issuer
 
-Proposed, 2026-11-29. Issue #969. The GitHub behaviour it rests on was measured on 2026-11-29 for a member of the served organisation ([the sign-in record](../records/sign-in.md)); what GitHub answers a person outside it is still to be measured, and this stays proposed until it is.
+Accepted, 2026-12-01 (proposed 2026-11-29). Issue #969. The GitHub behaviour it rests on was measured on 2026-11-29 for a member of the served organisation and on 2026-12-01 for a person outside it and for an outside collaborator ([the sign-in record](../records/sign-in.md)).
 
 ## Context
 
@@ -16,7 +16,9 @@ A person must sign in to a control plane before the app (#519), the API ([ADR-03
 
 **Not an OAuth App.** Seeing whether a person may read a private repository through an OAuth App needs the `repo` scope, which grants far more than reading, and an organisation can block OAuth Apps outright.
 
-**Who may sign in.** A person who sees at least one served repository. Anyone else is refused, and nothing is written for them. For a repository target on a personal account (ADR-011) the rule is the same: the App is installed on that one repository, and a person sees it when GitHub lists it for them.
+**Who may sign in.** A person who sees at least one served repository. Anyone else is refused, and nothing is written for them. For a repository target on a personal account (ADR-011) the rule is the same: the App is installed on that one repository, and a person sees it when GitHub lists it for them. An outside collaborator sees exactly the repositories they collaborate on, and a person outside the owner sees none (measured 2026-12-01).
+
+**Private or public.** A private sign-in App ("Only on this account") does not exist for anyone outside the account that owns it: GitHub answers its authorize page with a 404 (measured 2026-12-01), and it cannot be installed on another account. It suits a deployment whose people are all members of one served organisation. A deployment that serves more than one owner, or whose outside collaborators sign in, makes its sign-in App public ("Any account"); anyone can then authorise it, which grants them nothing here, since billet refuses whoever sees no served repository.
 
 **A list is read whole or not at all.** Every page of installations and repositories is read; a page that fails, a list that ends short of or past the total GitHub stated, or more repositories than one read takes refuses the sign-in (could-not-tell, or too many to read at once), never a shorter scope.
 
@@ -62,4 +64,11 @@ A person must sign in to a control plane before the app (#519), the API ([ADR-03
 - a second authorisation after consent returns without a prompt;
 - a revoked user token is 401 on every read.
 
-Still to measure, with an account outside the organisation: what `GET /user/installations` and its repositories answer a non-member and an outside collaborator on one repository.
+Measured on 2026-12-01, for an account outside the test organisation:
+
+- with the sign-in App private, GitHub's authorize page answers 404, so the person never reaches billet;
+- with it public, `GET /user/installations` answers a non-member 200 with `total_count` 0, a complete empty list billet refuses;
+- for the same account as an outside collaborator with read on one private repository, it lists the organisation's installation, whose repositories are exactly that one repository, `total_count` 1;
+- the membership read is 403 for both, as for a member.
+
+Measured on 2026-12-01, for Cloudflare Access (the proxy measured for the assertion): a team domain serves `/.well-known/openid-configuration` naming the team domain itself as `issuer` and `/cdn-cgi/access/certs` as `jwks_uri`, which holds RS256 keys of 2048 bits with a `kid` and `use: sig` beside two members this package does not read (`public_cert`, `public_certs`); an unknown team answers 404. Still to measure on a real Access application: the header and cookie on real requests, the claims' shape and lifetime, and what a person Access no longer admits meets.

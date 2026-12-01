@@ -1,10 +1,10 @@
 # Signing in with a sign-in GitHub App
 
-Measured 2026-11-29, except where a row says not yet. This record is where [ADR-036](../decisions/adr-036-sign-in.md)'s facts about GitHub are pinned to what GitHub answered.
+Measured 2026-11-29 for a member and 2026-12-01 for people outside the organisation, except where a row says not yet. This record is where [ADR-036](../decisions/adr-036-sign-in.md)'s facts about GitHub are pinned to what GitHub answered.
 
 ## What was measured, and how
 
-A throwaway program ran GitHub's web flow with PKCE against `billet-testbed-signin`, a GitHub App on the test organisation `billet-testbed`. The App holds Metadata read-only and no other permission, and is installed on all of the organisation's repositories. The program ran on 127.0.0.1:8443 with the App's callback at `http://127.0.0.1:8443/auth/github/callback`, and signed in the organisation's owner in a browser. It recorded each answer's status and the shape of its body, never a token. The organisation has one member, so the half of the probe that needs an account outside it is not yet run.
+A throwaway program ran GitHub's web flow with PKCE against `billet-testbed-signin`, a GitHub App on the test organisation `billet-testbed`. The App holds Metadata read-only and no other permission, and is installed on all of the organisation's repositories. The program ran on 127.0.0.1:8443 with the App's callback at `http://127.0.0.1:8443/auth/github/callback`, and signed in the organisation's owner in a browser. It recorded each answer's status and the shape of its body, never a token, and never the login of the person measured.
 
 ## Creating the App
 
@@ -31,10 +31,22 @@ A throwaway program ran GitHub's web flow with PKCE against `billet-testbed-sign
 | Every read after the person revoked the App's authorisation | 401 "Bad credentials", for `/user` and `/user/installations` alike. |
 | An authorisation after a revocation | A consent prompt again. |
 
+## The web flow, for people outside the organisation
+
+Measured 2026-12-01 with the same throwaway program, for a second GitHub account that is neither a member nor an outside collaborator of `billet-testbed`, and then for the same account as an outside collaborator with read on one private repository. After its reads the program revoked the authorisation it was given (`DELETE /applications/{client_id}/grant`, 204), and the collaborator was removed afterwards.
+
+| Question | Answer |
+|---|---|
+| A person outside the organisation, the sign-in App private ("Only on this account") | GitHub's authorize page answers 404: the App does not exist for them, so nobody outside the account that owns a private sign-in App can begin to sign in, and billet never sees them. A deployment whose outside collaborators, or whose other served owners' members, must sign in makes its sign-in App public; a public App lets anyone authorise it, and billet refuses whoever sees no served repository. |
+| The same person, the App public: the consent page | Shown, naming the App, its owner and the person. |
+| The token exchange, and `GET /user` | 200, as for a member. |
+| `GET /user/installations`, for a non-member | 200 with `total_count` 0 and no installations: a complete, empty list, which billet reads as nothing served and refuses (403). |
+| `GET /user/installations`, for an outside collaborator on one private repository | 200 with the organisation's installation (`repository_selection: "all"`, metadata read) and `total_count` 1. |
+| That installation's repositories, for the outside collaborator | 200 with exactly the one private repository they collaborate on, `total_count` 1: GitHub's intersection of the installation and the person's access, so billet's scope for them is that repository alone. |
+| `GET /user/memberships/orgs/billet-testbed` | 403 for both, as for a member. |
+
 ## Not yet measured
 
 | Question | Why not |
 |---|---|
-| What `/user/installations` and its repositories answer a person outside the organisation | The test organisation has one member, and no account outside it was at hand. GitHub documents an empty list; billet refuses a person who sees no served repository, so an empty list and a missing installation both refuse the sign-in. |
-| An outside collaborator on one repository | As above. |
 | The device flow | Enabled on the App; billet's sign-in does not use it yet. |
