@@ -777,6 +777,140 @@ func TestARestoredLedgerOpensItsValuesOnlyWithItsKeyArchive(t *testing.T) {
 	}
 }
 
+// A SHRED REACHES A BACKUP TAKEN BEFORE IT ONCE THE KEY-ENCRYPTION KEY THAT WRAPPED
+// THE SHREDDED DATA KEY IS DESTROYED, ADR-039's procedure: rotate, retire the old key,
+// delete its file and every key archive holding it. Until then the earlier backup
+// opens the shredded value; after, it opens nothing at all, a value never shredded
+// included, which is the procedure's cost.
+func TestAShredReachesAnEarlierBackupOnceItsKeyIsDestroyed(t *testing.T) {
+	stubLifecycleLock(t)
+
+	src := newBackupFixture(t, true)
+	oldKey, shredded := sealedSecret(t, src, "shredded")
+
+	cfg, err := config.Load(src.configPath)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+
+	domain := string(sealing.DomainWorkspaceSecrets)
+
+	operator := func(do func(a *alloc.Allocator)) {
+		t.Helper()
+
+		a, _, closeDB, err := app.OpenOperatorWith(t.Context(), cfg)
+		if err != nil {
+			t.Fatalf("OpenOperatorWith: %v", err)
+		}
+		defer closeDB()
+
+		do(a)
+	}
+
+	// A SECOND OWNER'S VALUE, which is never shredded.
+	var kept sealedValue
+
+	operator(func(a *alloc.Allocator) {
+		ring := app.SealingRing(t.Context(), cfg, src.deployment, a)
+
+		dk, err := a.DataKeyFor(t.Context(), domain, "repository:8888", ring.LedgerSealer())
+		if err != nil {
+			t.Fatalf("DataKeyFor: %v", err)
+		}
+
+		sealed, err := ring.SealValue(dataKeyPlaceOf(dk), dk.Wrapped, sealedPlace("repository:8888", dk.ID),
+			sealing.NewValue([]byte("kept")))
+		if err != nil {
+			t.Fatalf("seal: %v", err)
+		}
+
+		kept = sealedValue{Owner: "repository:8888", Sealed: sealed}
+	})
+
+	backup := func(keysTo string) (string, string) {
+		t.Helper()
+
+		dest := filepath.Join(t.TempDir(), "backup")
+		if err := cmdLocalBackup(t.Context(), processEnv(), []string{"--config", src.configPath, "--out", dest,
+			"--no-upload", "--sealing-keys-to", keysTo}); err != nil {
+			t.Fatalf("billet local backup: %v", err)
+		}
+
+		entries, err := os.ReadDir(keysTo)
+		if err != nil || len(entries) != 1 {
+			t.Fatalf("the key archives under %s: %d, %v", keysTo, len(entries), err)
+		}
+
+		return dest, filepath.Join(keysTo, entries[0].Name())
+	}
+
+	restoredOpens := func(ledger, keys string) (map[string]string, map[string]error) {
+		t.Helper()
+
+		tgt := newBackupFixture(t, false)
+		clearAppKey(t, tgt)
+
+		if err := cmdLocalRestore(t.Context(), processEnv(), []string{"--config", tgt.configPath, "--from", ledger,
+			"--old-controller-fenced", "--sealing-keys", keys}); err != nil {
+			t.Fatalf("restore: %v", err)
+		}
+
+		got, errs := map[string]string{}, map[string]error{}
+		for name, v := range map[string]sealedValue{"the shredded value": shredded, "the kept value": kept} {
+			got[name], errs[name] = openedOn(t, tgt.configPath, src.deployment, v)
+		}
+
+		return got, errs
+	}
+
+	earlier, earlierKeys := backup(filepath.Join(t.TempDir(), "keys-before"))
+
+	// THE SHRED, then the procedure's rotation and retirement.
+	operator(func(a *alloc.Allocator) {
+		if err := a.ShredDataKey(t.Context(), domain, shredded.Owner, "operator test"); err != nil {
+			t.Fatalf("ShredDataKey: %v", err)
+		}
+
+		if _, _, _, err := app.RotateSealingKey(t.Context(), a, app.SealingRing(t.Context(), cfg, src.deployment, a),
+			src.stateDir, "operator test"); err != nil {
+			t.Fatalf("RotateSealingKey: %v", err)
+		}
+
+		if _, err := app.RetireSealingKey(t.Context(), a, src.stateDir, src.deployment, oldKey,
+			"operator test"); err != nil {
+			t.Fatalf("RetireSealingKey: %v", err)
+		}
+	})
+
+	// UNTIL THE OLD KEY IS DESTROYED, the earlier backup opens the shredded value: a
+	// key archive taken now still holds the retired key.
+	_, retiredKeys := backup(filepath.Join(t.TempDir(), "keys-retired"))
+
+	if got, errs := restoredOpens(earlier, retiredKeys); errs["the shredded value"] != nil ||
+		got["the shredded value"] != "shredded" {
+		t.Fatalf("before the old key was destroyed the earlier backup opened %q, %v; the control is wrong",
+			got["the shredded value"], errs["the shredded value"])
+	}
+
+	// THE OLD KEY DESTROYED: its retired file, and every key archive that holds it.
+	for _, gone := range []string{filepath.Join(sealing.Dir(src.stateDir), sealing.RetiredName,
+		sealing.FileName(oldKey)), earlierKeys, retiredKeys} {
+		if err := os.RemoveAll(gone); err != nil {
+			t.Fatalf("destroy %s: %v", gone, err)
+		}
+	}
+
+	_, afterKeys := backup(filepath.Join(t.TempDir(), "keys-after"))
+
+	got, errs := restoredOpens(earlier, afterKeys)
+	for name := range got {
+		if !errors.Is(errs[name], sealing.ErrKeyAbsent) {
+			t.Errorf("after the old key was destroyed the earlier backup opened %s as %q, %v; want ErrKeyAbsent",
+				name, got[name], errs[name])
+		}
+	}
+}
+
 // ANOTHER DEPLOYMENT'S KEY ARCHIVE REFUSES THE RESTORE BEFORE ANYTHING IS INSTALLED.
 func TestARestoreGivenAnotherDeploymentsKeysInstallsNothing(t *testing.T) {
 	stubLifecycleLock(t)
