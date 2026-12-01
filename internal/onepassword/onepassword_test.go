@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -448,7 +449,14 @@ func TestAGroupTheReadGivesUpOnIsLeftToASupervisor(t *testing.T) {
 	}
 
 	// THE SUPERVISOR IS HELD AS IT BEGINS: the read must answer without waiting on it.
-	hold, started := make(chan struct{}), make(chan struct{})
+	// Released on every path, the hooks are put back only once nothing can read them:
+	// after the read answered and, had it started one, the supervisor began.
+	hold, started, answered := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+
+	var once sync.Once
+
+	release := func() { once.Do(func() { close(hold) }) }
+
 	wasSupervising := supervising
 	supervising = func() {
 		close(started)
@@ -456,35 +464,48 @@ func TestAGroupTheReadGivesUpOnIsLeftToASupervisor(t *testing.T) {
 	}
 
 	t.Cleanup(func() {
-		untilAlone, supervising = was, wasSupervising
+		release()
+
+		select {
+		case <-started:
+			untilAlone, supervising = was, wasSupervising
+		case <-time.After(30 * time.Second):
+			// A HOOK THAT MAY STILL BE READ IS LEFT AS IT IS: the test has failed.
+		}
 	})
 
-	type answer struct {
-		got []byte
-		err error
-	}
-
-	answered := make(chan answer, 1)
+	read := make(chan struct{})
 
 	go func() {
+		defer close(read)
+
 		got, err := Runner{Path: path, Max: 64}.Read(t.Context(), tok(t), field)
-		answered <- answer{got, err}
+		if err == nil && got != nil {
+			err = errors.New("a value was answered")
+		}
+
+		answered <- err
 	}()
 
+	limit := time.After(30 * time.Second)
+
 	select {
-	case a := <-answered:
-		if !errors.Is(a.err, ErrUnread) || a.got != nil {
-			t.Fatalf("a read that gave up on op's group: %q, %v; want ErrUnread", a.got, a.err)
+	case err := <-answered:
+		if !errors.Is(err, ErrUnread) {
+			t.Fatalf("a read that gave up on op's group: %v; want ErrUnread", err)
 		}
-	case <-time.After(30 * time.Second):
-		close(hold)
+	case <-limit:
 		t.Fatal("the read waited on its supervisor")
 	}
 
-	// THE SUPERVISOR HAS BEGUN, so its reading of the hook is before the test's
-	// putting it back.
-	<-started
-	close(hold)
+	select {
+	case <-started:
+	case <-limit:
+		t.Fatal("the read gave up on op's group and started no supervisor")
+	}
+
+	<-read
+	release()
 
 	// REAPED, not merely killed: a zombie still answers a signal that sends nothing,
 	// and only its reap makes it ESRCH.
