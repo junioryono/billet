@@ -1,0 +1,513 @@
+package alloc
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/junioryono/billet/internal/browser"
+	"github.com/junioryono/billet/internal/state"
+	"github.com/junioryono/billet/internal/state/ledgerdb"
+	"github.com/junioryono/billet/internal/workspace"
+)
+
+// ErrBrowserSessionNotFound is a session id the ledger does not hold.
+var ErrBrowserSessionNotFound = errors.New("alloc: no such browser session")
+
+// ErrBrowserRefused is a session request or change refused as asked: a field it names
+// is not one billet keeps, or the session or its golden is not where the request needs.
+var ErrBrowserRefused = errors.New("alloc: the browser session request is refused")
+
+// maxAskedIdentity bounds the identity a session's start sends, which the ledger keeps
+// and every start of it sends again.
+const maxAskedIdentity = 16 << 10
+
+// BrowserSessionRequest asks for an application's browser session from a browser
+// golden (#1022).
+type BrowserSessionRequest struct {
+	ApplicationID string
+	// KeyID is the key that asked, which a stream to the session is held to.
+	KeyID string
+	// ContextID is a context to start from (#1023), which nothing offers yet: it must
+	// be empty, and a session starts from a fresh profile.
+	ContextID   string
+	Interactive bool
+	GoldenID    string
+	// Asked is the identity the session's engine is started with, as one JSON object
+	// the caller checked, and Learn whether it learns the guest's own fields: kept, and
+	// sent byte for byte by every start of the session.
+	Asked string
+	Learn bool
+	// IdleTimeout and Lifetime end the session (after no activity, and absolutely), and
+	// StartWithin bounds its start, each by asking for its release.
+	IdleTimeout time.Duration
+	Lifetime    time.Duration
+	StartWithin time.Duration
+}
+
+// BrowserStarted is what a session's start proved: the engine's launch, Chrome's
+// product, the identity it verified, and the start's measured times.
+type BrowserStarted struct {
+	Launch, Product, Identity  string
+	RestoreMillis, StartMillis int64
+}
+
+// CreateBrowserSession admits a session against its application's quotas, places and
+// charges its compute and records both, in one transaction: a session exists from the
+// moment its compute is charged, and the quotas it is admitted by are read where they
+// are spent, so two starts cannot each find the last one free.
+//
+// It is restored from a published browser golden, on a host that said it runs browser
+// sessions at their wire, whose golden store is the golden's and whose fingerprint for
+// the golden's image is the golden's exactly. A quota's refusal is the
+// *application.Exceeded the quota answered.
+func (a *Allocator) CreateBrowserSession(ctx context.Context, req BrowserSessionRequest) (browser.Session,
+	workspace.Compute, error,
+) {
+	if err := checkBrowserRequest(req); err != nil {
+		return browser.Session{}, workspace.Compute{}, err
+	}
+
+	var (
+		s       browser.Session
+		compute workspace.Compute
+	)
+
+	err := a.db.Tx(ctx, func(tx *sql.Tx) error {
+		if err := refuseIfSealed(ctx, tx); err != nil {
+			return err
+		}
+
+		q := state.WriteQueries(tx)
+		now := a.now()
+
+		if err := a.admitSessionTx(ctx, q, req.ApplicationID, now); err != nil {
+			return err
+		}
+
+		golden, err := readGoldenTx(ctx, q, req.GoldenID)
+		if err != nil {
+			return err
+		}
+
+		switch {
+		case golden.State != workspace.GoldenPublished:
+			return fmt.Errorf("%w: golden %s is %s, and a session starts only from a published one",
+				ErrBrowserRefused, golden.ID, golden.State)
+		case golden.Kind != workspace.GoldenBrowser:
+			// A SESSION ONLY FROM A BROWSER GOLDEN, by its kind: a repository's golden holds
+			// what its repository's workspaces were admitted for.
+			return fmt.Errorf("%w: golden %s is a repository's, and a session starts only from a browser golden",
+				ErrBrowserRefused, golden.ID)
+		}
+
+		matching, err := goldenFingerprintHosts(ctx, q, golden)
+		if err != nil {
+			return err
+		}
+
+		// A GOLDEN NOT SHARED THROUGH ITS STORE IS RESTORED ONLY WHERE A COPY IS, as a
+		// workspace's is.
+		copies, err := q.ListGoldenCopies(ctx, golden.ID)
+		if err != nil {
+			return fmt.Errorf("alloc: list golden %s's copies: %w", golden.ID, err)
+		}
+
+		present := map[string]bool{}
+		for _, cp := range copies {
+			present[cp.Node] = workspace.CopyState(cp.State) == workspace.CopyPresent
+		}
+
+		node, site, cost, ok, err := a.placeWorkspaceCompute(ctx, tx, golden.VCPU, golden.Memory,
+			func(n nodeRow, c workspaceCaps) bool {
+				return c.runs && c.browsers && n.wire >= BrowserWireVersion &&
+					n.provider == golden.Provider && c.store == golden.StoreID && matching[n.name] &&
+					(golden.Shared || present[n.name])
+			})
+		if err != nil {
+			return err
+		}
+
+		if !ok {
+			return fmt.Errorf("%w for a browser session of golden %s: no host that runs browser sessions on its "+
+				"store, with its fingerprint, has %d vCPU and %s free", ErrNoCapacity, golden.ID, golden.VCPU,
+				golden.Memory)
+		}
+
+		sessionID, err := newLeaseID()
+		if err != nil {
+			return err
+		}
+
+		computeID, err := newLeaseID()
+		if err != nil {
+			return err
+		}
+
+		at := ts(now)
+
+		compute = workspace.Compute{
+			ID: computeID, Kind: workspace.KindBrowserSession, GoldenID: golden.ID, Node: node, Site: site,
+			Provider: golden.Provider, StoreID: golden.StoreID, VCPU: cost.vcpu, Memory: cost.memory,
+			Phase: workspace.PhasePlaced, CreatedAt: at,
+		}
+
+		if err := insertComputeTx(ctx, q, compute); err != nil {
+			return err
+		}
+
+		s = browser.Session{
+			ID: sessionID, ApplicationID: req.ApplicationID, KeyID: req.KeyID, Interactive: req.Interactive,
+			GoldenID: golden.ID, State: browser.StateStarting, ComputeID: computeID, Asked: req.Asked,
+			Learn: req.Learn, IdleTimeout: req.IdleTimeout, Deadline: now.Add(req.Lifetime).UTC(),
+			StartBy: now.Add(req.StartWithin).UTC(), LastActivity: parseStamp(at), CreatedAt: parseStamp(at),
+		}
+
+		if err := q.InsertBrowserSession(ctx, ledgerdb.InsertBrowserSessionParams{
+			ID: s.ID, ApplicationID: s.ApplicationID, KeyID: s.KeyID, Interactive: boolInt(s.Interactive),
+			GoldenID: s.GoldenID, State: string(s.State), ComputeID: s.ComputeID, Asked: s.Asked,
+			Learn: boolInt(s.Learn), IdleTimeoutS: int64(req.IdleTimeout / time.Second), Deadline: ts(s.Deadline),
+			StartBy: ts(s.StartBy), LastActivityAt: at, CreatedAt: at,
+		}); err != nil {
+			return fmt.Errorf("alloc: record browser session %s: %w", s.ID, err)
+		}
+
+		return nil
+	})
+	if err != nil {
+		return browser.Session{}, workspace.Compute{}, err
+	}
+
+	return s, compute, nil
+}
+
+// checkBrowserRequest refuses a request whose fields billet does not keep, before
+// anything is read.
+func checkBrowserRequest(req BrowserSessionRequest) error {
+	switch {
+	case !edgeSessionID.MatchString(req.ApplicationID):
+		return fmt.Errorf("%w: a session names its application by its id", ErrBrowserRefused)
+	case req.KeyID != "" && !edgeSessionID.MatchString(req.KeyID):
+		return fmt.Errorf("%w: a session names the key that asked by its id", ErrBrowserRefused)
+	case req.ContextID != "":
+		// NO CONTEXT YET (#1023): a session that asked for one and started from a fresh
+		// profile would not be what it asked.
+		return fmt.Errorf("%w: a session starts from a fresh profile; contexts are not offered yet",
+			ErrBrowserRefused)
+	case workspace.CheckID(req.GoldenID) != nil:
+		return fmt.Errorf("%w: a session names its golden by its id", ErrBrowserRefused)
+	case req.Asked == "" || len(req.Asked) > maxAskedIdentity || strings.TrimSpace(req.Asked) != req.Asked:
+		return fmt.Errorf("%w: a session's identity is one JSON object of at most %d bytes", ErrBrowserRefused,
+			maxAskedIdentity)
+	case req.IdleTimeout < time.Second || req.Lifetime < time.Second || req.StartWithin < time.Second:
+		return fmt.Errorf("%w: a session's idle timeout, lifetime and start bound are each at least a second",
+			ErrBrowserRefused)
+	}
+
+	return nil
+}
+
+// admitSessionTx refuses a session its application may not start now: one not
+// registered, removed, or holding or starting as many as its quotas allow, read in the
+// transaction that records the session.
+func (a *Allocator) admitSessionTx(ctx context.Context, q state.WriteOps, applicationID string, now time.Time) error {
+	row, err := q.ReadApplication(ctx, applicationID)
+
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return ErrApplicationNotFound
+	case err != nil:
+		return fmt.Errorf("alloc: read application %s: %w", applicationID, err)
+	}
+
+	app := applicationFrom(&row)
+	if !app.Stands() {
+		return fmt.Errorf("%w: application %s was removed", ErrBrowserRefused, applicationID)
+	}
+
+	open, err := q.CountOpenBrowserSessionsOfApplication(ctx, applicationID)
+	if err != nil {
+		return fmt.Errorf("alloc: count application %s's sessions: %w", applicationID, err)
+	}
+
+	raw, err := q.ListBrowserSessionStartsSince(ctx, ledgerdb.ListBrowserSessionStartsSinceParams{
+		ApplicationID: applicationID, Since: ts(now.Add(-time.Minute)),
+	})
+	if err != nil {
+		return fmt.Errorf("alloc: read application %s's recent starts: %w", applicationID, err)
+	}
+
+	starts := make([]time.Time, 0, len(raw))
+	for _, r := range raw {
+		starts = append(starts, parseStamp(r))
+	}
+
+	return app.Quotas.AdmitSession(int(open), starts, now)
+}
+
+// MarkBrowserStarted records what a session's start proved, once its compute is
+// recorded running: the session runs, and its CDP endpoint may be reached.
+func (a *Allocator) MarkBrowserStarted(ctx context.Context, id string, epoch int64, started BrowserStarted) error {
+	return a.moveSession(ctx, id, epoch, func(q state.WriteOps, s *browser.Session) error {
+		if s.State != browser.StateStarting {
+			return fmt.Errorf("%w: session %s is %s, not starting", ErrBadTransition, id, s.State)
+		}
+
+		c, err := readComputeTx(ctx, q, s.ComputeID)
+		if err != nil {
+			return err
+		}
+
+		if c.Phase != workspace.PhaseRunning {
+			return fmt.Errorf("%w: session %s's compute is %s, not running", ErrBadTransition, id, c.Phase)
+		}
+
+		at := a.now()
+		s.State, s.Launch, s.Product, s.Identity = browser.StateRunning, started.Launch, started.Product,
+			started.Identity
+
+		// A RELEASE ASKED WHILE IT STARTED is carried out at once: the session never runs
+		// for its application.
+		if s.Request == browser.RequestRelease {
+			s.State = browser.StateReleasing
+		}
+		s.RestoreMillis, s.StartMillis = max(started.RestoreMillis, 0), max(started.StartMillis, 0)
+		s.StartedAt, s.LastActivity = at, at
+
+		return nil
+	})
+}
+
+// RequestBrowserRelease records that a session's release was asked, and why. It ends
+// nothing itself: the controller stops the session's compute, and only the compute's
+// proof ends the session. Asking again is the same act; the first reason stands.
+func (a *Allocator) RequestBrowserRelease(ctx context.Context, id string, reason browser.ReleaseReason,
+	by string,
+) error {
+	if !reason.Valid() {
+		return fmt.Errorf("%w: %q is not a reason a session is released for", ErrBrowserRefused, reason)
+	}
+
+	if strings.TrimSpace(by) == "" {
+		return fmt.Errorf("%w: a release names who asked", ErrBrowserRefused)
+	}
+
+	for {
+		s, err := a.BrowserSession(ctx, id)
+		if err != nil {
+			return err
+		}
+
+		if s.Request == browser.RequestRelease || s.State.Terminal() {
+			return nil
+		}
+
+		err = a.moveSession(ctx, id, s.Epoch, func(_ state.WriteOps, s *browser.Session) error {
+			s.Request, s.Reason, s.RequestedBy, s.RequestedAt = browser.RequestRelease, reason, by, a.now()
+			if s.State == browser.StateRunning {
+				s.State = browser.StateReleasing
+			}
+
+			return nil
+		})
+		// A SESSION THAT MOVED MEANWHILE IS READ AGAIN, so a release asked while its start
+		// was being recorded is never lost.
+		if errors.Is(err, ErrFenced) {
+			continue
+		}
+
+		return err
+	}
+}
+
+// RecordBrowserActivity moves a session's last activity forward to at, while it is
+// open: what its idle timeout runs from.
+func (a *Allocator) RecordBrowserActivity(ctx context.Context, id string, at time.Time) error {
+	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+		if _, err := state.WriteQueries(tx).RecordBrowserSessionActivity(ctx,
+			ledgerdb.RecordBrowserSessionActivityParams{ID: id, At: ts(at)}); err != nil {
+			return fmt.Errorf("alloc: record browser session %s's activity: %w", id, err)
+		}
+
+		return nil
+	})
+}
+
+// BrowserSession reads one session.
+func (a *Allocator) BrowserSession(ctx context.Context, id string) (browser.Session, error) {
+	var out browser.Session
+
+	err := a.db.View(ctx, func(q querier) error {
+		var err error
+		out, err = readSessionTx(ctx, state.ReadQueries(q), id)
+
+		return err
+	})
+
+	return out, err
+}
+
+// OpenBrowserSessions is every session not yet ended, oldest first.
+func (a *Allocator) OpenBrowserSessions(ctx context.Context) ([]browser.Session, error) {
+	var out []browser.Session
+
+	err := a.db.View(ctx, func(q querier) error {
+		rows, err := state.ReadQueries(q).ListOpenBrowserSessions(ctx)
+		if err != nil {
+			return fmt.Errorf("alloc: list the open browser sessions: %w", err)
+		}
+
+		out = sessionsFrom(rows)
+
+		return nil
+	})
+
+	return out, err
+}
+
+// BrowserSessions is the newest sessions, at most limit, the ended ones only when
+// asked for.
+func (a *Allocator) BrowserSessions(ctx context.Context, includeEnded bool, limit int) ([]browser.Session, error) {
+	var out []browser.Session
+
+	err := a.db.View(ctx, func(q querier) error {
+		rows, err := state.ReadQueries(q).ListBrowserSessions(ctx, ledgerdb.ListBrowserSessionsParams{
+			IncludeEnded: boolInt(includeEnded), MaxRows: int64(max(limit, 1)),
+		})
+		if err != nil {
+			return fmt.Errorf("alloc: list the browser sessions: %w", err)
+		}
+
+		out = sessionsFrom(rows)
+
+		return nil
+	})
+
+	return out, err
+}
+
+// moveSession changes a session in one transaction, fenced on the epoch the caller
+// read: edit sees the session as the ledger holds it and changes it in place.
+func (a *Allocator) moveSession(ctx context.Context, id string, epoch int64,
+	edit func(q state.WriteOps, s *browser.Session) error,
+) error {
+	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+		q := state.WriteQueries(tx)
+
+		s, err := readSessionTx(ctx, q, id)
+		if err != nil {
+			return err
+		}
+
+		if s.Epoch != epoch {
+			return fmt.Errorf("%w: browser session %s is at epoch %d, not %d", ErrFenced, id, s.Epoch, epoch)
+		}
+
+		if err := edit(q, &s); err != nil {
+			return err
+		}
+
+		return setSessionTx(ctx, q, s)
+	})
+}
+
+// setSessionTx writes a session's state and facts, fenced on the epoch it carries.
+func setSessionTx(ctx context.Context, q state.WriteOps, s browser.Session) error {
+	rows, err := q.SetBrowserSession(ctx, ledgerdb.SetBrowserSessionParams{
+		ID: s.ID, Epoch: s.Epoch, State: string(s.State), Identity: s.Identity, Launch: s.Launch,
+		Product: s.Product, LastActivityAt: stampOrEmpty(s.LastActivity), Request: string(s.Request),
+		ReleaseReason: string(s.Reason), RequestedBy: s.RequestedBy, RequestedAt: stampOrEmpty(s.RequestedAt),
+		RestoreMs: s.RestoreMillis, StartMs: s.StartMillis, StartedAt: stampOrEmpty(s.StartedAt),
+		EndedAt: stampOrEmpty(s.EndedAt), Detail: boundDetail(s.Detail),
+	})
+	if err != nil {
+		return fmt.Errorf("alloc: write browser session %s: %w", s.ID, err)
+	}
+
+	if rows == 0 {
+		return fmt.Errorf("%w: browser session %s moved while it was being changed", ErrFenced, s.ID)
+	}
+
+	return nil
+}
+
+// sessionEndedTx ends the session a browser session's compute ran, in the transaction
+// that recorded the compute's proof: released when it ran, failed when it never did.
+// The proof is what ends it, and nothing else does.
+func (a *Allocator) sessionEndedTx(ctx context.Context, q state.WriteOps, c workspace.Compute) error {
+	row, err := q.ReadBrowserSessionOfCompute(ctx, c.ID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+
+	if err != nil {
+		return fmt.Errorf("alloc: read the session of compute %s: %w", c.ID, err)
+	}
+
+	s := sessionFrom(&row)
+	if s.State.Terminal() {
+		return nil
+	}
+
+	s.State = browser.StateReleased
+	if s.StartedAt.IsZero() {
+		s.State = browser.StateFailed
+	}
+
+	if s.Detail == "" && c.Phase == workspace.PhaseRefused {
+		s.Detail = "its start proved nothing started: " + c.Detail
+	}
+
+	s.EndedAt = a.now()
+
+	return setSessionTx(ctx, q, s)
+}
+
+func readSessionTx(ctx context.Context, q state.ReadOps, id string) (browser.Session, error) {
+	row, err := q.ReadBrowserSession(ctx, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return browser.Session{}, ErrBrowserSessionNotFound
+	}
+
+	if err != nil {
+		return browser.Session{}, fmt.Errorf("alloc: read browser session %s: %w", id, err)
+	}
+
+	return sessionFrom(&row), nil
+}
+
+func sessionsFrom(rows []ledgerdb.BrowserSession) []browser.Session {
+	out := make([]browser.Session, 0, len(rows))
+	for i := range rows {
+		out = append(out, sessionFrom(&rows[i]))
+	}
+
+	return out
+}
+
+func sessionFrom(r *ledgerdb.BrowserSession) browser.Session {
+	return browser.Session{
+		ID: r.ID, ApplicationID: r.ApplicationID, KeyID: r.KeyID, ContextID: r.ContextID,
+		Interactive: r.Interactive == 1, GoldenID: r.GoldenID, State: browser.State(r.State), Epoch: r.Epoch,
+		ComputeID: r.ComputeID, Asked: r.Asked, Learn: r.Learn == 1, Identity: r.Identity, Launch: r.Launch,
+		Product: r.Product, IdleTimeout: time.Duration(r.IdleTimeoutS) * time.Second,
+		Deadline: parseStamp(r.Deadline), StartBy: parseStamp(r.StartBy),
+		LastActivity: parseStamp(r.LastActivityAt), Request: browser.Request(r.Request),
+		Reason: browser.ReleaseReason(r.ReleaseReason), RequestedBy: r.RequestedBy,
+		RequestedAt: parseStamp(r.RequestedAt), RestoreMillis: r.RestoreMs, StartMillis: r.StartMs,
+		CreatedAt: parseStamp(r.CreatedAt), StartedAt: parseStamp(r.StartedAt), EndedAt: endedStamp(r.EndedAt),
+		Detail: r.Detail,
+	}
+}
+
+// stampOrEmpty is t as the ledger writes it, or empty for the zero time.
+func stampOrEmpty(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+
+	return ts(t)
+}

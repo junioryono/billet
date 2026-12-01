@@ -832,7 +832,7 @@ func (c *Controller) renewToken(ctx context.Context, cmp workspace.Compute) erro
 
 	deliveries := nodeapi.WorkspaceDeliveries{tokenDelivery(tok)}
 	deliverCtx, cancel := context.WithTimeout(ctx, tokenDeliverBound)
-	res, _, err := c.ask(deliverCtx, cmp.Node, nodeapi.CommandWorkspaceDeliver, nodeapi.WorkspaceCommand{
+	res, _, err := c.Ask(deliverCtx, cmp.Node, nodeapi.CommandWorkspaceDeliver, nodeapi.WorkspaceCommand{
 		Compute: cmp.ID, Provider: cmp.Provider, Workspace: ws.ID, Repository: ws.Repository,
 		Deliveries: deliveries,
 	}, nodeplane.WorkspaceDispatch{Provider: cmp.Provider, MinWire: nodeapi.VersionRepositoryToken})

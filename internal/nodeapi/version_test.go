@@ -196,6 +196,10 @@ func TestBarrierVersionsAgree(t *testing.T) {
 		t.Errorf("nodeapi.VersionRepositoryToken = %d, alloc.WorkspaceWireVersion = %d: a host between the two "+
 			"would be placed a workspace it is never sent", VersionRepositoryToken, alloc.WorkspaceWireVersion)
 	}
+	if VersionBrowserSessions != alloc.BrowserWireVersion {
+		t.Errorf("nodeapi.VersionBrowserSessions = %d, alloc.BrowserWireVersion = %d: a host between the two "+
+			"would be placed a browser session it is never sent", VersionBrowserSessions, alloc.BrowserWireVersion)
+	}
 	if VersionStartOnStore != alloc.WorkspaceRecoveryWireVersion {
 		t.Errorf("nodeapi.VersionStartOnStore = %d, alloc.WorkspaceRecoveryWireVersion = %d: a node between the "+
 			"two would recover a workspace's VMM it cannot account for", VersionStartOnStore,

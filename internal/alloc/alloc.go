@@ -2301,6 +2301,10 @@ type NodeRegistration struct {
 	// view of one and forking one (nodeapi.VersionWorkspaceSuspends): a suspend, a fork or
 	// a resume is placed only on a host that said it.
 	SuspendsWorkspaces bool
+	// RunsBrowsers is what the node said about running an application's browser
+	// sessions (nodeapi.VersionBrowserSessions): a session is placed only on a host that
+	// said it, at that wire.
+	RunsBrowsers bool
 }
 
 // droppedArchitectures is what a non-empty report leaves out of the recorded list,
@@ -2509,8 +2513,9 @@ func (a *Allocator) RegisterNode(ctx context.Context, reg NodeRegistration) (int
 		// written (#1070): below the wire that knows workspaces it would recover any of
 		// their VMMs as orphans, and below the held network's it would recover a
 		// workspace's unproved fork with its namespace open. A golden build boots, and
-		// holds its host only to the first.
-		if reg.WireVersion < WorkspaceRecoveryWireVersion {
+		// holds its host only to the first; a browser session's VMM holds it to the wire
+		// that knows one (#1022).
+		if reg.WireVersion < BrowserWireVersion {
 			held, err := q.ListOpenWorkspaceComputeIDsOn(ctx, name)
 			if err != nil {
 				return fmt.Errorf("alloc: list the workspace computes on %s: %w", name, err)
@@ -2521,14 +2526,24 @@ func (a *Allocator) RegisterNode(ctx context.Context, reg NodeRegistration) (int
 			for i := range held {
 				// A PLACED ONE WAS NEVER ASKED OF THIS HOST, and its start goes only to a
 				// process at the floor, so there is nothing of it to recover.
-				workspaceVMM := workspace.Kind(held[i].Kind) == workspace.KindWorkspace &&
-					workspace.Phase(held[i].Phase) != workspace.PhasePlaced
-				if workspaceVMM {
-					floor = WorkspaceRecoveryWireVersion
+				asked := workspace.Phase(held[i].Phase) != workspace.PhasePlaced
+
+				need := WorkspacesWireVersion
+
+				switch workspace.Kind(held[i].Kind) {
+				case workspace.KindWorkspace:
+					if asked {
+						need = WorkspaceRecoveryWireVersion
+					}
+				case workspace.KindBrowserSession:
+					if asked {
+						need = BrowserWireVersion
+					}
 				}
 
-				if reg.WireVersion < WorkspacesWireVersion || workspaceVMM {
+				if reg.WireVersion < need {
 					needs++
+					floor = max(floor, need)
 				}
 			}
 
@@ -2878,6 +2893,12 @@ func (a *Allocator) RegisterNode(ctx context.Context, reg NodeRegistration) (int
 				reg.WireVersion >= SuspendsWireVersion),
 		}); err != nil {
 			return fmt.Errorf("alloc: record what node %s does with workspaces: %w", name, err)
+		}
+
+		if err := q.RecordNodeBrowserCapability(ctx, ledgerdb.RecordNodeBrowserCapabilityParams{
+			Name: name, RunsBrowsers: boolInt(reg.RunsBrowsers && reg.WireVersion >= BrowserWireVersion),
+		}); err != nil {
+			return fmt.Errorf("alloc: record whether node %s runs browser sessions: %w", name, err)
 		}
 
 		// A STORE A HOST REGISTERS IS NOT LOST, whatever was acknowledged of it before

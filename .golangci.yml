@@ -455,6 +455,17 @@ linters:
             - "${config-path}/internal/application/**"
           allow:
             - $gostd
+
+        # A BROWSER SESSION'S WORDS ARE A LEAF (#1022). The ledger writer, the
+        # controller that carries a session out and the API that answers it all name
+        # one through internal/browser, so whatever it imported each would; the
+        # standard library only.
+        browser:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/browser/**"
+          allow:
+            - $gostd
             - github.com/junioryono/billet/internal/application$
           deny:
             - pkg: "net"

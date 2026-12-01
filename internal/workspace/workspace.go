@@ -187,6 +187,27 @@ const (
 	GoldenFailed     GoldenState = "failed"
 )
 
+// GoldenKind is what a golden is restored as. The zero value is a repository's, which
+// every golden recorded before the kinds was.
+type GoldenKind string
+
+const (
+	// GoldenRepository is a repository's golden, which its workspaces are restored from
+	// and nothing else is.
+	GoldenRepository GoldenKind = ""
+	// GoldenBrowser is a browser golden (#1022), which an application's browser
+	// sessions are restored from and no workspace ever is. Its scope is BrowserScope's.
+	GoldenBrowser GoldenKind = "browser"
+)
+
+// Valid reports whether k is one of the closed vocabulary.
+func (k GoldenKind) Valid() bool { return k == GoldenRepository || k == GoldenBrowser }
+
+// BrowserScope is the scope a browser golden of image is admitted for: what its
+// builder's capture records, compared exactly, and never a repository's, which always
+// names an owner and a repository.
+func BrowserScope(image string) string { return "browser:" + image }
+
 // CopyState is where one node's published copy of a golden is.
 type CopyState string
 
@@ -405,7 +426,10 @@ func (e GoldenEvidence) Complete() string {
 
 // Golden is a golden's ledger record.
 type Golden struct {
-	ID    string
+	ID string
+	// Kind says what may be restored from it: a repository's workspaces, or an
+	// application's browser sessions.
+	Kind  GoldenKind
 	Scope string
 	// RepositoryID is GitHub's id for Scope when the build was asked for (#512): a
 	// workspace starts only from a golden of the repository its owner was proved

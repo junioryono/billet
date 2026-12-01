@@ -191,6 +191,13 @@ func (a *Allocator) createWorkspaceTx(ctx context.Context, tx *sql.Tx, req Creat
 				ErrWorkspaceRefused, golden.ID, golden.State)
 		}
 
+		// A WORKSPACE ONLY FROM A REPOSITORY'S GOLDEN, by its kind: a browser golden is no
+		// repository's, whatever its scope says (#1022).
+		if golden.Kind != workspace.GoldenRepository {
+			return fmt.Errorf("%w: golden %s is a %s golden, and a workspace starts only from a repository's",
+				ErrWorkspaceRefused, golden.ID, golden.Kind)
+		}
+
 		// THE GOLDEN'S SCOPE IS ITS REPOSITORY, and a workspace of another repository
 		// would start from data it was never admitted for (ADR-017). BY ID AS WELL AS
 		// BY NAME: a repository renamed and its name given to another is the case the
@@ -716,7 +723,8 @@ func (a *Allocator) MarkComputeRefused(ctx context.Context, id string, epoch int
 			return err
 		}
 
-		if goldenAbsent && c.GoldenID != "" && c.Kind == workspace.KindWorkspace {
+		if goldenAbsent && c.GoldenID != "" &&
+			(c.Kind == workspace.KindWorkspace || c.Kind == workspace.KindBrowserSession) {
 			if err := q.UpsertGoldenCopy(ctx, ledgerdb.UpsertGoldenCopyParams{
 				GoldenID: c.GoldenID, Node: c.Node, State: string(workspace.CopyRemoved), UpdatedAt: ts(a.now()),
 			}); err != nil {
@@ -823,6 +831,11 @@ func operatorMayAssertTx(ctx context.Context, q state.ReadOps, node string) erro
 // a suspension completes, a deletion finishes, and a golden whose builder never
 // reported evidence fails.
 func (a *Allocator) afterComputeEndedTx(ctx context.Context, q state.WriteOps, c workspace.Compute) error {
+	// A BROWSER SESSION ENDS WITH ITS COMPUTE'S PROOF, and is no workspace's (#1022).
+	if c.Kind == workspace.KindBrowserSession {
+		return a.sessionEndedTx(ctx, q, c)
+	}
+
 	if c.Kind == workspace.KindGoldenBuild {
 		golden, err := readGoldenTx(ctx, q, c.GoldenID)
 		if errors.Is(err, ErrGoldenNotFound) {

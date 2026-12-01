@@ -853,7 +853,7 @@ func (q *Queries) ListWorkspaceGenerations(ctx context.Context, workspaceID stri
 
 const listWorkspaceNodes = `-- name: ListWorkspaceNodes :many
 SELECT name, provider, site, total_vcpu, total_memory, wire_version, architectures,
-       runs_workspaces, builds_goldens, golden_store, suspends_workspaces
+       runs_workspaces, builds_goldens, golden_store, suspends_workspaces, runs_browsers
   FROM nodes
  WHERE live = 1 AND drained = 0
  ORDER BY name
@@ -871,6 +871,7 @@ type ListWorkspaceNodesRow struct {
 	BuildsGoldens      int64
 	GoldenStore        string
 	SuspendsWorkspaces int64
+	RunsBrowsers       int64
 }
 
 // The hosts a workspace or a golden build may be placed on: in contact, taking
@@ -896,6 +897,7 @@ func (q *Queries) ListWorkspaceNodes(ctx context.Context) ([]ListWorkspaceNodesR
 			&i.BuildsGoldens,
 			&i.GoldenStore,
 			&i.SuspendsWorkspaces,
+			&i.RunsBrowsers,
 		); err != nil {
 			return nil, err
 		}

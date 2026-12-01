@@ -364,6 +364,14 @@ type ReadOps interface {
 		arg ledgerdb.ListApplicationKeysEndedSinceParams) ([]ledgerdb.ListApplicationKeysEndedSinceRow, error)
 	ListApplicationEvents(ctx context.Context,
 		arg ledgerdb.ListApplicationEventsParams) ([]ledgerdb.ApplicationEvent, error)
+	// Browser sessions (migration 100, #1022).
+	ReadBrowserSession(ctx context.Context, id string) (ledgerdb.BrowserSession, error)
+	ReadBrowserSessionOfCompute(ctx context.Context, computeID string) (ledgerdb.BrowserSession, error)
+	ListOpenBrowserSessions(ctx context.Context) ([]ledgerdb.BrowserSession, error)
+	ListBrowserSessions(ctx context.Context, arg ledgerdb.ListBrowserSessionsParams) ([]ledgerdb.BrowserSession, error)
+	CountOpenBrowserSessionsOfApplication(ctx context.Context, applicationID string) (int64, error)
+	ListBrowserSessionStartsSince(ctx context.Context, arg ledgerdb.ListBrowserSessionStartsSinceParams) ([]string,
+		error)
 }
 
 // WriteOps is ReadOps plus every generated query that mutates.
@@ -640,6 +648,10 @@ type WriteOps interface {
 	TouchApplicationKey(ctx context.Context, arg ledgerdb.TouchApplicationKeyParams) (int64, error)
 	DeleteApplicationKeysBefore(ctx context.Context, before string) (int64, error)
 	CreateApplicationEvent(ctx context.Context, arg ledgerdb.CreateApplicationEventParams) error
+	InsertBrowserSession(ctx context.Context, arg ledgerdb.InsertBrowserSessionParams) error
+	SetBrowserSession(ctx context.Context, arg ledgerdb.SetBrowserSessionParams) (int64, error)
+	RecordBrowserSessionActivity(ctx context.Context, arg ledgerdb.RecordBrowserSessionActivityParams) (int64, error)
+	RecordNodeBrowserCapability(ctx context.Context, arg ledgerdb.RecordNodeBrowserCapabilityParams) error
 }
 
 // The generated set must satisfy the whole contract. A query renamed or removed
