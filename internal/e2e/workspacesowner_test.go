@@ -38,6 +38,8 @@ type ownerStack struct {
 	origin   string
 	certPath string
 	pool     *x509.CertPool
+	// host is the simulated backend's, where a guest's ports are served.
+	host *simulated.Host
 }
 
 func newOwnerStack(t *testing.T) *ownerStack {
@@ -75,7 +77,8 @@ func newOwnerStack(t *testing.T) *ownerStack {
 				Tokens: &config.EdgeTokensConfig{}}
 		}))
 
-	return &ownerStack{stack: newStack(t, opts...), gh: gh, origin: origin, certPath: certPath, pool: pool}
+	return &ownerStack{stack: newStack(t, opts...), gh: gh, origin: origin, certPath: certPath, pool: pool,
+		host: host}
 }
 
 func (o *ownerStack) browser(t *testing.T) *browser {

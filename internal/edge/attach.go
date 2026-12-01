@@ -195,6 +195,11 @@ func (s *Server) relayAttach(req context.Context, conn *websocket.Conn, g *webau
 
 	var wg sync.WaitGroup
 
+	// THE CONNECTION'S OWN READS AND WRITES OUTLIVE ctx: the library closes a connection
+	// outright when a read's or a write's context ends, which would leave the client no
+	// close code. They end with the bounded close below instead.
+	wire := context.WithoutCancel(req)
+
 	// THE GUEST'S FRAMES, one a message; an Exit is sent on and ends the stream.
 	wg.Go(func() {
 		defer cancel()
@@ -210,7 +215,7 @@ func (s *Server) relayAttach(req context.Context, conn *websocket.Conn, g *webau
 				return
 			}
 
-			if err := conn.WriteMessage(ctx, msg.Bytes()); err != nil {
+			if err := conn.WriteMessage(wire, msg.Bytes()); err != nil {
 				return
 			}
 
@@ -227,7 +232,7 @@ func (s *Server) relayAttach(req context.Context, conn *websocket.Conn, g *webau
 		defer cancel()
 
 		for {
-			msg, err := conn.ReadMessage(ctx)
+			msg, err := conn.ReadMessage(wire)
 			if err != nil {
 				// A TEXT MESSAGE IS NOT A FRAME; any other end of the client's reading,
 				// while nothing here ended it, is the client gone.
@@ -301,12 +306,14 @@ func (s *Server) attachClose(g *webauth.Grant, att *Attachment, end *attachEnd) 
 		return websocket.CloseNormal, reasonExited
 	case end.clientGone:
 		return 0, ""
+	// THE EDGE STOPPING BEFORE THE GRANT: every grant derives from the edge's life, so a
+	// stopping edge has ended the grant too, and the client is told the edge stopped.
+	case s.base.Err() != nil:
+		return websocket.CloseGoingAway, reasonStopping
 	case end.recheck || !g.Holds():
 		return websocket.CloseAuthorisationEnded, reasonAuthEnded
 	case att.Life.Err() != nil:
 		return websocket.CloseMoved, reasonMoved
-	case s.base.Err() != nil:
-		return websocket.CloseGoingAway, reasonStopping
 	case end.notFrame:
 		return websocket.CloseUnsupported, reasonNotAFrame
 	default:

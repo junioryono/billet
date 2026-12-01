@@ -1,0 +1,435 @@
+package edge
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/junioryono/billet/internal/api"
+	"github.com/junioryono/billet/internal/relay"
+	"github.com/junioryono/billet/internal/webauth"
+	"github.com/junioryono/billet/internal/websocket"
+)
+
+// fakeAttach is an attach source over one guest end: the terminal it opens is a pipe whose
+// far end the test reads and writes as the guest would, bound to a life the test may end.
+type fakeAttach struct {
+	mu      sync.Mutex
+	refused *api.Refusal
+	recheck *api.Refusal
+	opened  int
+	ended   int
+	guest   net.Conn
+	life    context.Context
+	move    context.CancelFunc
+}
+
+func (f *fakeAttach) Open(context.Context, *webauth.Grant, string) (*Attachment, *api.Refusal) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if f.refused != nil {
+		return nil, f.refused
+	}
+
+	f.opened++
+
+	near, far := net.Pipe()
+	f.guest = far
+
+	life, move := context.WithCancel(context.Background())
+	f.life, f.move = life, move
+
+	return &Attachment{Stream: near, Life: life, End: func() {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+
+		f.ended++
+		move()
+	}}, nil
+}
+
+func (f *fakeAttach) Recheck(context.Context, *webauth.Grant, string) *api.Refusal {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return f.recheck
+}
+
+// theGuest is the far end of the terminal opened last.
+func (f *fakeAttach) theGuest() net.Conn {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return f.guest
+}
+
+func (f *fakeAttach) counts() (int, int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return f.opened, f.ended
+}
+
+// attachRig is the edge with attach over a fake source, served over a real socket, and a
+// signed-in owner.
+type attachRig struct {
+	*rig
+
+	source *fakeAttach
+	server *httptest.Server
+	stop   context.CancelFunc
+	owner  signedIn
+}
+
+func newAttachRig(t *testing.T, recheck time.Duration) *attachRig {
+	t.Helper()
+
+	r := newRig(t, nil)
+	ar := &attachRig{rig: r, source: &fakeAttach{}}
+
+	base, stop := context.WithCancel(t.Context())
+	ar.stop = stop
+
+	srv, err := New(base, Options{Origin: origin, Secure: true, Lifetime: 12 * time.Hour,
+		Recheck: recheck, Served: webauth.NewScope([]string{"acme"}, nil), Store: r.store, GitHub: r.gh,
+		API: r.api, Schema: []byte(`{}`), Now: r.clock.Now, Log: slog.New(slog.DiscardHandler),
+		Attach: ar.source})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	r.srv, r.h = srv, srv.Handler()
+	ar.owner = r.signIn()
+
+	ar.server = httptest.NewServer(r.h)
+	t.Cleanup(ar.server.Close)
+
+	return ar
+}
+
+// dial attaches as the owner, with edit's changes to the upgrade.
+func (ar *attachRig) dial(edit func(http.Header)) (*websocket.Stream, *http.Response, error) {
+	header := http.Header{}
+	header.Set("Cookie", "__Host-billet-session="+ar.owner.session)
+
+	if edit != nil {
+		edit(header)
+	}
+
+	return websocket.Dial(ar.t.Context(), "ws"+strings.TrimPrefix(ar.server.URL, "http")+"/api/v1/workspaces/"+
+		aWorkspace+"/attach", AttachProtocol, header, ar.server.Client())
+}
+
+// attachRefusal is what a refused upgrade answered: its status and the API's error code.
+func attachRefusal(t *testing.T, resp *http.Response) (int, string) {
+	t.Helper()
+
+	if resp == nil {
+		t.Fatal("a refusal answered nothing")
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	var body api.ErrorResponse
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatalf("a refusal's body is not the API's error: %v", err)
+	}
+
+	return resp.StatusCode, body.Error.Code
+}
+
+// EVERYTHING THAT CAN REFUSE AN ATTACH DOES SO BEFORE THE UPGRADE, as the API's error, and
+// opens nothing: another origin, an upgrade without the subprotocol, no session, the
+// owner's or every owner's attaches at their bound, and the source's own refusal.
+func TestAnAttachIsRefusedBeforeItIsUpgraded(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		header  func(http.Header)
+		prepare func(ar *attachRig)
+		status  int
+		code    string
+	}{
+		"another origin": {header: func(h http.Header) { h.Set("Origin", "https://elsewhere.example") },
+			status: http.StatusForbidden, code: api.CodeForbidden},
+		"no session": {header: func(h http.Header) { h.Del("Cookie") }, status: http.StatusUnauthorized},
+		"the owner's attaches": {prepare: func(ar *attachRig) {
+			ar.srv.attaches.mu.Lock()
+			ar.srv.attaches.byOwner["github/octocat"] = attachPerOwner
+			ar.srv.attaches.mu.Unlock()
+		}, status: http.StatusTooManyRequests, code: api.CodeUnavailable},
+		"every attach": {prepare: func(ar *attachRig) {
+			for range attachAll {
+				ar.srv.attaches.slots <- struct{}{}
+			}
+		}, status: http.StatusServiceUnavailable, code: api.CodeUnavailable},
+		"the source's refusal": {prepare: func(ar *attachRig) {
+			ar.source.refused = &api.Refusal{Status: http.StatusConflict, Code: api.CodeConflict,
+				Message: "the workspace is not running"}
+		}, status: http.StatusConflict, code: api.CodeConflict},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			ar := newAttachRig(t, 5*time.Minute)
+			if tc.prepare != nil {
+				tc.prepare(ar)
+			}
+
+			_, resp, err := ar.dial(tc.header) //nolint:bodyclose // attachRefusal closes a refusal's body
+			if err == nil {
+				t.Fatalf("%s: the attach was upgraded", name)
+			}
+
+			status, code := attachRefusal(t, resp)
+			if status != tc.status || (tc.code != "" && code != tc.code) {
+				t.Errorf("%s: refused %d %q, want %d %q", name, status, code, tc.status, tc.code)
+			}
+
+			if opened, _ := ar.source.counts(); opened != 0 && name != "the source's refusal" {
+				t.Errorf("%s: a terminal was opened for a refused attach", name)
+			}
+		})
+	}
+
+	// AN UPGRADE WITHOUT THE SUBPROTOCOL is refused as a request this route does not serve.
+	ar := newAttachRig(t, 5*time.Minute)
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, ar.server.URL+"/api/v1/workspaces/"+aWorkspace+
+		"/attach", http.NoBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ar.owner.send(req)
+	req.Header.Set("Connection", "Upgrade")
+	req.Header.Set("Upgrade", "websocket")
+	req.Header.Set("Sec-WebSocket-Version", "13")
+	req.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+	req.Header.Set("Sec-WebSocket-Protocol", "something.else")
+
+	resp, err := ar.server.Client().Do(req) //nolint:bodyclose // attachRefusal closes it
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if status, code := attachRefusal(t, resp); status != http.StatusBadRequest || code != api.CodeBadRequest {
+		t.Errorf("an upgrade offering another subprotocol answered %d %q", status, code)
+	}
+
+	if opened, _ := ar.source.counts(); opened != 0 {
+		t.Error("a terminal was opened for an upgrade offering another subprotocol")
+	}
+}
+
+// AN ATTACH CARRIES ONE FRAME A MESSAGE, a whole frame of the largest size included, in
+// both directions.
+func TestAnAttachCarriesOneFrameAMessage(t *testing.T) {
+	t.Parallel()
+
+	ar := newAttachRig(t, 5*time.Minute)
+
+	stream, _, err := ar.dial(nil) //nolint:bodyclose // an upgrade's body is the connection, which the stream's Close ends
+	if err != nil {
+		t.Fatalf("attach: %v", err)
+	}
+	defer func() { _ = stream.Close() }()
+
+	guest := ar.source.theGuest()
+
+	// THE CLIENT'S FRAME reaches the guest as it was sent.
+	go func() { _ = relay.WriteFrame(stream, relay.KindData, []byte("whoami\n")) }() //nolint:errcheck // what the guest reads is what is judged
+
+	f, err := relay.ReadFrame(guest)
+	if err != nil || f.Kind != relay.KindData || string(f.Payload) != "whoami\n" {
+		t.Fatalf("the guest read %+v, %v", f, err)
+	}
+
+	// THE GUEST'S LARGEST FRAME reaches the client whole.
+	big := bytes.Repeat([]byte("x"), relay.MaxFrame)
+	go func() { _ = relay.WriteFrame(guest, relay.KindData, big) }() //nolint:errcheck // what the client reads is what is judged
+
+	f, err = relay.ReadFrame(stream)
+	if err != nil || f.Kind != relay.KindData || !bytes.Equal(f.Payload, big) {
+		t.Fatalf("the client read a frame of %d bytes, %v, want %d", len(f.Payload), err, len(big))
+	}
+}
+
+// AN ATTACH ENDS WITH THE CODE THAT SAYS WHY (ADR-040): the shell's exit, the
+// authorisation's end, the workspace moving, the edge stopping, the relay ending, and a
+// message that is not one frame a client sends; and whatever ends it, its terminal and
+// its binding are let go.
+func TestAnAttachEndsWithTheCodeThatSaysWhy(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		recheck time.Duration
+		end     func(ar *attachRig, stream *websocket.Stream)
+		code    int
+	}{
+		"the shell exited": {end: func(ar *attachRig, _ *websocket.Stream) {
+			_ = relay.WriteFrame(ar.source.theGuest(), relay.KindExit, []byte{0, 0, 0, 0}) //nolint:errcheck // the close the client reads is what is judged
+		}, code: websocket.CloseNormal},
+		"the session was revoked": {end: func(ar *attachRig, _ *websocket.Stream) {
+			ar.srv.drop(ar.store.only().ID)
+		}, code: websocket.CloseAuthorisationEnded},
+		"the owner is refused at a recheck": {recheck: 20 * time.Millisecond, end: func(ar *attachRig, _ *websocket.Stream) {
+			ar.source.mu.Lock()
+			ar.source.recheck = &api.Refusal{Status: http.StatusForbidden, Code: api.CodeForbidden}
+			ar.source.mu.Unlock()
+		}, code: websocket.CloseAuthorisationEnded},
+		"the workspace moved": {end: func(ar *attachRig, _ *websocket.Stream) {
+			ar.source.mu.Lock()
+			move := ar.source.move
+			ar.source.mu.Unlock()
+			move()
+		}, code: websocket.CloseMoved},
+		"the edge is stopping": {end: func(ar *attachRig, _ *websocket.Stream) { ar.stop() },
+			code: websocket.CloseGoingAway},
+		"the relay ended": {end: func(ar *attachRig, _ *websocket.Stream) { _ = ar.source.theGuest().Close() },
+			code: websocket.CloseRelayLost},
+		"a message that is no frame": {end: func(_ *attachRig, stream *websocket.Stream) {
+			_, _ = stream.Write([]byte("not a frame")) //nolint:errcheck // the close the client reads is what is judged
+		}, code: websocket.CloseUnsupported},
+		"an exit sent by the client": {end: func(_ *attachRig, stream *websocket.Stream) {
+			_ = relay.WriteFrame(stream, relay.KindExit, []byte{0, 0, 0, 0}) //nolint:errcheck // the close the client reads is what is judged
+		}, code: websocket.CloseUnsupported},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			recheck := tc.recheck
+			if recheck == 0 {
+				recheck = 5 * time.Minute
+			}
+
+			ar := newAttachRig(t, recheck)
+
+			stream, _, err := ar.dial(nil) //nolint:bodyclose // an upgrade's body is the connection, which the stream's Close ends //nolint:bodyclose // an upgrade's body is the connection, which the stream's Close ends
+			if err != nil {
+				t.Fatalf("attach: %v", err)
+			}
+			defer func() { _ = stream.Close() }()
+
+			// THE GUEST DRAINS what the client sends, as a shell would.
+			go func() { _, _ = io.Copy(io.Discard, ar.source.theGuest()) }() //nolint:errcheck // the guest drains until its end closes
+
+			tc.end(ar, stream)
+
+			type ending struct {
+				err    error
+				exited bool
+			}
+
+			closed := make(chan ending, 1)
+
+			go func() {
+				exited := false
+
+				for {
+					f, err := relay.ReadFrame(stream)
+					if err != nil {
+						closed <- ending{err: err, exited: exited}
+
+						return
+					}
+
+					exited = exited || f.Kind == relay.KindExit
+				}
+			}()
+
+			select {
+			case got := <-closed:
+				// A NORMAL CLOSE AND A GOING-AWAY ARE THE STREAM'S END to the client's reader
+				// (the library's), told apart by the guest's Exit, which only the first follows;
+				// every other close carries its code. attachClose's own order is held below.
+				if tc.code == websocket.CloseNormal || tc.code == websocket.CloseGoingAway {
+					if want := tc.code == websocket.CloseNormal; !errors.Is(got.err, io.EOF) || got.exited != want {
+						t.Errorf("%s: ended with %v having read an exit %t, want a clean end and an exit %t", name,
+							got.err, got.exited, want)
+					}
+
+					break
+				}
+
+				if code := websocket.CloseCode(got.err); code != tc.code {
+					t.Errorf("%s: closed with %d (%v), want %d", name, code, got.err, tc.code)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatalf("%s: the attach went on", name)
+			}
+
+			// LET GO, ONCE: the binding ended, and the guest's end of the terminal reads its close.
+			deadline := time.Now().Add(10 * time.Second)
+
+			for {
+				if _, ended := ar.source.counts(); ended == 1 {
+					break
+				}
+
+				if time.Now().After(deadline) {
+					t.Fatalf("%s: the attach's binding was never let go", name)
+				}
+
+				time.Sleep(10 * time.Millisecond)
+			}
+		})
+	}
+}
+
+// A STREAM'S CAUSE IS ASKED IN ADR-040'S ORDER: the shell's exit first, a client gone,
+// the edge stopping before the grant (which a stopping edge ends too), the grant, the
+// binding, a message that is no frame, and the relay last.
+func TestAnAttachsCauseIsAskedInOrder(t *testing.T) {
+	t.Parallel()
+
+	ended, end := context.WithCancel(t.Context())
+	end()
+
+	for name, tc := range map[string]*struct {
+		stopped, revoked, moved bool
+		cause                   attachEnd
+		code                    int
+	}{
+		"exited, whatever else": {stopped: true, revoked: true, moved: true, cause: attachEnd{exited: true}, code: websocket.CloseNormal},
+		"the client gone":       {revoked: true, cause: attachEnd{clientGone: true}, code: 0},
+		"stopping, grant ended": {stopped: true, revoked: true, moved: true, code: websocket.CloseGoingAway},
+		"revoked, moved":        {revoked: true, moved: true, code: websocket.CloseAuthorisationEnded},
+		"a recheck refused":     {moved: true, cause: attachEnd{recheck: true}, code: websocket.CloseAuthorisationEnded},
+		"moved, no frame":       {moved: true, cause: attachEnd{notFrame: true}, code: websocket.CloseMoved},
+		"no frame":              {cause: attachEnd{notFrame: true}, code: websocket.CloseUnsupported},
+		"nothing but the relay": {code: websocket.CloseRelayLost},
+	} {
+		base := t.Context()
+		if tc.stopped {
+			base = ended
+		}
+
+		g := webauth.NewGrant(t.Context(), webauth.Principal{Kind: webauth.KindGitHub, Subject: "octocat"},
+			webauth.NewScope([]string{"acme"}, nil), time.Now().Add(time.Hour))
+		if tc.revoked {
+			g.End()
+		}
+
+		life := t.Context()
+		if tc.moved {
+			life = ended
+		}
+
+		s := &Server{base: base}
+
+		if code, _ := s.attachClose(g, &Attachment{Life: life}, &tc.cause); code != tc.code {
+			t.Errorf("%s: closed with %d, want %d", name, code, tc.code)
+		}
+	}
+}

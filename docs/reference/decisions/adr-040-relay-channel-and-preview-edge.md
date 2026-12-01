@@ -123,9 +123,10 @@ A later front end is added to that list deliberately. The application's own cook
 | Cause | Close code |
 |---|---|
 | The guest's shell exited (its Exit frame was sent on) | 1000 |
-| The authorisation ended: sign-out, revocation, a narrowed grant, a token's expiry | 4401 |
+| The edge is stopping, which ends every grant too | 1001 |
+| The authorisation ended: sign-out, revocation, a narrowed grant, a token's expiry, or the owner refused at a recheck | 4401 |
 | The workspace no longer runs where the stream reached it: suspended, resumed elsewhere, stopped, or the ledger could not say | 4409 |
-| The edge is stopping | 1001 |
+| A message that is not one frame a client sends | 1003 |
 | The relay to the guest ended without an exit, a snapshot's restore included | 4502 |
 
 A close is sent within a bound, and a client that does not read it has its connection closed. A close's reason is billet's words, never the guest's. The stream is bound to the workspace's compute by the same binding the previews are (`edgePreviews.Bind`, with no port), so a suspend or a move ends it as it ends a preview.
