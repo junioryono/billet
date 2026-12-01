@@ -1147,7 +1147,9 @@ linters:
         # THE EDGE IS HANDED WHAT IT REACHES. It authenticates through the sign-in
         # App's client and the issuers, keeps sessions through a store the assembly
         # gives it over the ledger, and mounts the API: those, and nothing that could
-        # schedule, dispatch or open the ledger itself.
+        # schedule, dispatch or open the ledger itself. A terminal it serves (#511) is
+        # relay's frames over the one WebSocket package, both leaves: the stream under
+        # them is the assembly's to open.
         edge:
           list-mode: strict
           files:
@@ -1159,7 +1161,9 @@ linters:
             - github.com/junioryono/billet/internal/api$
             - github.com/junioryono/billet/internal/github$
             - github.com/junioryono/billet/internal/oidc$
+            - github.com/junioryono/billet/internal/relay$
             - github.com/junioryono/billet/internal/webauth$
+            - github.com/junioryono/billet/internal/websocket$
 
         # THE SCHEMA'S GENERATOR IS THE BUILD'S AND THE TESTS'. internal/openapi reads
         # Go source with go/parser to describe the API, and nothing in the binary may

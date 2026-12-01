@@ -1163,15 +1163,22 @@ type Stream struct {
 	sendWindow uint32
 	recvWindow uint32
 	consumed   uint32
-	// remoteDone is the peer's half-close; localClosedWrite this side's.
+	// remoteDone is the peer's half-close; localClosedWrite this side's. admitted is the
+	// data a Write admitted and has not yet sent, which a half-close waits behind.
 	remoteDone       bool
 	localClosedWrite bool
+	admitted         int
+	// afterAdmit, a test's, runs as a Write's data is admitted and before it is sent.
+	afterAdmit func()
 	// err ends both directions: io.EOF for a normal reset, else why.
 	err           error
 	answered      bool
 	cancelHandler context.CancelFunc
 	// peerGone is closed when the peer closes the whole stream normally.
 	peerGone chan struct{}
+	// ended is closed when the stream ends, whatever ended it, waking a writer still
+	// waiting for its turn on the connection.
+	ended chan struct{}
 	// established is an accepted stream whose join has begun.
 	established bool
 	// pendingGrant is credit read and not yet granted back, and grantQueued whether a
@@ -1182,7 +1189,7 @@ type Stream struct {
 
 func newStream(s *Session, id uint32) *Stream {
 	st := &Stream{s: s, id: id, answer: make(chan error, 1), sendLock: make(chan struct{}, 1),
-		sendWindow: Window, recvWindow: Window, peerGone: make(chan struct{})}
+		sendWindow: Window, recvWindow: Window, peerGone: make(chan struct{}), ended: make(chan struct{})}
 	st.cond = sync.NewCond(&st.mu)
 
 	return st
@@ -1286,15 +1293,20 @@ func (st *Stream) end(err error) {
 	st.mu.Lock()
 	if st.err == nil {
 		st.err = err
+		close(st.ended)
 
 		if errors.Is(err, io.EOF) {
 			close(st.peerGone)
 		}
 	}
 
-	// WHAT THIS SIDE CLOSED IT WILL NOT READ; what a peer sent before its reset is
-	// still read, up to the end of the stream.
-	if errors.Is(err, ErrStreamClosed) {
+	// WHAT THIS SIDE CLOSED IT WILL NOT READ, nor, on the accepting side, what the opener
+	// sent before it reset the stream as lost or cancelled, which is an abort: input queued
+	// for a guest whose terminal ended for its authority is never delivered. The opener
+	// still reads what the far end sent before its reset (a guest's Exit), and what a peer
+	// sent before a normal reset is read by either, up to the end of the stream.
+	if reset, ok := errors.AsType[*ResetError](err); (ok && reset.Code != ResetNormal && !st.s.opener) ||
+		errors.Is(err, ErrStreamClosed) {
 		st.buf, st.off = nil, 0
 	}
 
@@ -1406,9 +1418,22 @@ func (st *Stream) Write(p []byte) (int, error) {
 
 		n := min(len(p)-written, chunk, int(st.sendWindow))
 		st.sendWindow -= uint32(n)
+		st.admitted++
+		afterAdmit := st.afterAdmit
 		st.mu.Unlock()
 
-		if err := st.send(typeData, p[written:written+n]); err != nil {
+		if afterAdmit != nil {
+			afterAdmit()
+		}
+
+		err := st.send(typeData, p[written:written+n])
+
+		st.mu.Lock()
+		st.admitted--
+		st.cond.Broadcast()
+		st.mu.Unlock()
+
+		if err != nil {
 			return written, err
 		}
 
@@ -1421,24 +1446,58 @@ func (st *Stream) Write(p []byte) (int, error) {
 // send writes one of this stream's frames in its turn, refusing data once this side has
 // said it sends nothing more.
 func (st *Stream) send(kind byte, payload []byte) error {
+	if kind != typeData {
+		select {
+		case st.sendLock <- struct{}{}:
+		case <-st.s.done:
+			return st.s.Err()
+		}
+		defer func() { <-st.sendLock }()
+
+		return st.s.writeFrame(kind, st.id, payload)
+	}
+
+	// DATA WAITS FOR ITS TURN ONLY WHILE ITS STREAM STANDS: a stream that ends while its
+	// data waits, for this stream's turn or the connection's, sends nothing after its end.
 	select {
 	case st.sendLock <- struct{}{}:
 	case <-st.s.done:
 		return st.s.Err()
+	case <-st.ended:
+		return st.endedErr()
 	}
 	defer func() { <-st.sendLock }()
 
-	if kind == typeData {
-		st.mu.Lock()
-		err := st.writeErr()
-		st.mu.Unlock()
+	if err := st.endedErr(); err != nil {
+		return err
+	}
 
-		if err != nil {
-			return err
+	// ASKED AGAIN ONCE THE CONNECTION IS THIS FRAME'S, before its first byte. Only the
+	// stream's end refuses it here: a half-close this side began waits behind data it
+	// had already admitted.
+	err := st.s.writeFrameThen(st.ended, kind, st.id, payload, st.endedErr)
+	if errors.Is(err, context.Canceled) {
+		if ended := st.endedErr(); ended != nil {
+			return ended
 		}
 	}
 
-	return st.s.writeFrame(kind, st.id, payload)
+	return err
+}
+
+// errStreamEnded is a half-close's own frame left unsent for a stream that ended first.
+var errStreamEnded = errors.New("mux: the stream ended before its half-close")
+
+// endedErr is writeErr once the whole stream has ended, and nil before.
+func (st *Stream) endedErr() error {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+
+	if st.err == nil {
+		return nil
+	}
+
+	return st.writeErr()
 }
 
 func (st *Stream) writeErr() error {
@@ -1463,6 +1522,15 @@ func (st *Stream) CloseWrite() error {
 	if !over {
 		st.localClosedWrite = true
 		st.cond.Broadcast()
+
+		// BEHIND WHAT WAS ALREADY ADMITTED: data a Write took credit for before the
+		// half-close goes first, so the peer never drops it as sent after the end.
+		for st.admitted > 0 && st.err == nil {
+			st.cond.Wait()
+		}
+
+		// A STREAM THAT ENDED MEANWHILE has nothing to close.
+		over = st.err != nil
 	}
 	st.mu.Unlock()
 
@@ -1474,10 +1542,24 @@ func (st *Stream) CloseWrite() error {
 	case st.sendLock <- struct{}{}:
 	case <-st.s.done:
 		return st.s.Err()
+	case <-st.ended:
+		return nil
 	}
 	defer func() { <-st.sendLock }()
 
-	return st.s.writeFrame(typeClose, st.id, nil)
+	// NO CLOSE FOR A STREAM THAT ENDED while it waited for its turn on the connection.
+	err := st.s.writeFrameThen(st.ended, typeClose, st.id, nil, func() error {
+		if st.endedErr() != nil {
+			return errStreamEnded
+		}
+
+		return nil
+	})
+	if errors.Is(err, errStreamEnded) || errors.Is(err, context.Canceled) {
+		return nil
+	}
+
+	return err
 }
 
 // Close ends the stream both ways.

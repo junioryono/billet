@@ -28,6 +28,7 @@ import (
 	"github.com/junioryono/billet/internal/api/apiwire"
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/webauth"
+	"github.com/junioryono/billet/internal/websocket"
 )
 
 // fakeEdge is the control plane's edge as the command reaches it: its
@@ -2519,5 +2520,25 @@ func TestAnAnswerPastItsBoundIsNotRead(t *testing.T) {
 	if err := Run(t.Context(), env, []string{"show", strings.Repeat("1", 32)}); err == nil ||
 		!strings.Contains(err.Error(), "exceeds") || strings.Contains(out.String(), "suspended") {
 		t.Errorf("an answer past its bound: %v, %q", err, out.String())
+	}
+}
+
+// A REFUSAL THAT THE WORKSPACE STOPPED RUNNING IS READ AS A MOVE: the workspace is read
+// again, as a close that says it moved would have it, and nothing else is.
+func TestARefusalThatTheWorkspaceStoppedIsAMove(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		err   error
+		moved bool
+	}{
+		{&apiError{status: http.StatusConflict, code: "conflict", message: "the workspace is not running"}, true},
+		{&apiError{status: http.StatusForbidden, code: "forbidden", message: "no"}, false},
+		{&apiError{status: http.StatusServiceUnavailable, code: "unavailable", message: "later"}, false},
+		{errors.New("dial"), false},
+	} {
+		if got := endedBy(tc.err) == websocket.CloseMoved; got != tc.moved {
+			t.Errorf("an attach ended by %v reads as a move: %v, want %v", tc.err, got, tc.moved)
+		}
 	}
 }
