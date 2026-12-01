@@ -83,7 +83,7 @@ func (w *scriptedWire) WorkspaceTargetOf(name string) (nodeplane.WorkspaceTarget
 
 	wire, said := w.wires[name]
 	if !said {
-		wire = nodeapi.VersionRepositoryToken
+		wire = alloc.WorkspaceWireVersion
 	}
 
 	return nodeplane.WorkspaceTarget{Node: name, Incarnation: w.incarnation, LedgerEpoch: w.epoch,
@@ -279,7 +279,7 @@ func controllerOnLedger(
 
 	epoch, err := a.RegisterNode(t.Context(), alloc.NodeRegistration{
 		Name: ctlNode, Provider: config.ProviderFirecracker, VCPU: 16, Memory: 64 * config.GiB,
-		WireMin: nodeapi.MinVersion, WireMax: nodeapi.VersionRepositoryToken, WireVersion: nodeapi.VersionRepositoryToken,
+		WireMin: nodeapi.MinVersion, WireMax: alloc.WorkspaceWireVersion, WireVersion: alloc.WorkspaceWireVersion,
 		RunsWorkspaces: true, BuildsGoldens: true, GoldenStore: ctlStore, SuspendsWorkspaces: true,
 	})
 	if err != nil {
