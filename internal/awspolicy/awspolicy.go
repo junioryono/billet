@@ -181,6 +181,8 @@ import (
 	"strings"
 
 	"github.com/junioryono/billet/internal/archivestore"
+	"github.com/junioryono/billet/internal/awskms"
+	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/provider/codebuild"
 	"github.com/junioryono/billet/internal/provider/ec2"
 	"github.com/junioryono/billet/internal/store/ebss3"
@@ -450,6 +452,9 @@ type Inputs struct {
 	// read and release server.pool.aws_metal's hosts (ADR-030). A principal of its
 	// own again: the controller orders hosts, and a node never does.
 	Pool *Pool
+	// Sealing, when non-nil, adds the use of the AWS KMS keys a CONTROL PLANE's sealing
+	// keys are held in (#1024). Only a controller seals: a node holds no sealing key.
+	Sealing *Sealing
 	// SpotQueueARN, when set, adds the interruption-queue statement scoped to it.
 	SpotQueueARN string
 	// InstanceProfileRoleARN, when set, adds an iam:PassRole scoped to that role.
@@ -686,6 +691,15 @@ func (in Inputs) Build() (Policy, error) {
 		}
 
 		p.Statement = append(p.Statement, stmts...)
+	}
+
+	if in.Sealing != nil {
+		stmt, err := sealingStatement(partition, *in.Sealing)
+		if err != nil {
+			return Policy{}, err
+		}
+
+		p.Statement = append(p.Statement, stmt)
 	}
 
 	if in.Pool != nil {
@@ -1573,6 +1587,42 @@ func requireARN(value, service, resourcePrefix, wantPartition, wantRegion string
 	}
 
 	return nil
+}
+
+// Sealing describes the AWS KMS keys a control plane's sealing keys are held in
+// (#1024). Its grant is the three operations billet calls (awskms.IAMActions) on
+// exactly these keys, and nothing that describes, lists, disables, schedules the
+// deletion of or deletes one: disabling a key, or scheduling its deletion, is an
+// operator's act in AWS, never a credential's on the host that seals.
+type Sealing struct {
+	// KMSKeyARNs are the keys' full ARNs, never an alias or a bare id.
+	KMSKeyARNs []string
+}
+
+// sealingStatement grants a control plane the use of its sealing keys in KMS.
+func sealingStatement(partition string, s Sealing) (Statement, error) {
+	if len(s.KMSKeyARNs) == 0 {
+		return Statement{}, errors.New("awspolicy: a sealing policy needs the ARN of every KMS key it uses")
+	}
+
+	keys := slices.Clone(s.KMSKeyARNs)
+	slices.Sort(keys)
+
+	for _, arn := range keys {
+		if err := requireARN(arn, "kms", "key/", partition, ""); err != nil {
+			return Statement{}, fmt.Errorf("sealing KMS key: %w", err)
+		}
+
+		// ONE KEY'S LITERAL ARN, the rule the ledger holds it to: a concrete region,
+		// account and id, and no IAM policy variable that resolves per principal.
+		if !config.ValidKMSKeyARN(arn) {
+			return Statement{}, fmt.Errorf("awspolicy: sealing KMS key %q is not one key's literal ARN", arn)
+		}
+	}
+
+	return Statement{
+		Sid: "BilletSealingKeys", Effect: "Allow", Action: awskms.IAMActions(), Resource: slices.Compact(keys),
+	}, nil
 }
 
 // literalARNComponent refuses a value that would not be matched literally in an

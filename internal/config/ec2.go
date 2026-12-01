@@ -354,6 +354,46 @@ func CheckEC2SecurityGroups(field string, groups []string, required bool) []erro
 // region, and being stale means refusing a config that is correct. The shape
 // catches the mistake people make, which is dropping the hyphens, and still
 // admits partitions billet has never run in.
+// ValidKMSKeyARN reports whether keyARN is one KMS key's literal ARN: a partition, a
+// region of AWS's shape (interpolated into the endpoint every request is signed for),
+// a 12-digit account and a key id of letters, digits and hyphens. It is the one rule
+// the ledger, the client and the IAM billet renders hold a key ARN to.
+func ValidKMSKeyARN(keyARN string) bool {
+	parts := strings.SplitN(keyARN, ":", 6)
+	if len(keyARN) > 2048 || len(parts) != 6 || parts[0] != "arn" || parts[2] != "kms" {
+		return false
+	}
+
+	partition, region, account, resource := parts[1], parts[3], parts[4], parts[5]
+	id, ok := strings.CutPrefix(resource, "key/")
+
+	want, supported := kmsPartitionOf(region)
+
+	return supported && partition == want && AWSRegionLooksRight(region) && len(account) == 12 && strings.Trim(account, "0123456789") == "" &&
+		ok && id != "" && strings.Trim(id, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-") == ""
+}
+
+// kmsPartitionOf is the partition whose endpoint billet derives for region
+// (AWSDNSSuffix knows amazonaws.com and amazonaws.com.cn), and whether billet derives
+// one at all: the ISO partitions and the European Sovereign Cloud (`eusc-`, under
+// amazonaws.eu) are under neither, so no key there is named.
+func kmsPartitionOf(region string) (string, bool) {
+	switch {
+	case strings.Contains(region, "-iso"), strings.HasPrefix(region, "eusc-"):
+		return "", false
+	case strings.HasPrefix(region, "cn-"):
+		return "aws-cn", true
+	case strings.HasPrefix(region, "us-gov-"):
+		return "aws-us-gov", true
+	default:
+		return "aws", true
+	}
+}
+
+// AWSRegionLooksRight reports whether region has an AWS region's shape, the rule
+// CheckEC2Region states: anything interpolated into an endpoint passes it first.
+func AWSRegionLooksRight(region string) bool { return awsRegionRe.MatchString(region) }
+
 func CheckEC2Region(region string) error {
 	region = strings.TrimSpace(region)
 

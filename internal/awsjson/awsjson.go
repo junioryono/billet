@@ -32,6 +32,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strings"
 	"time"
 
@@ -201,7 +202,11 @@ type Client struct {
 
 	http   *http.Client
 	region string
-	creds  awscreds.Source
+	// creds is two pointers deep: fmt's refusal of a verb that does not fit prints the
+	// value it refused, following one pointer to a struct and never a second, so a
+	// client reached through an unexported field under %t once printed its source's
+	// secret and session token (measured 2026-12-01, the pinned toolchain).
+	creds **awscreds.Source
 
 	// Now is time.Now, replaceable so a test can pin a signature.
 	Now func() time.Time
@@ -246,7 +251,7 @@ func New(name, region string, creds awscreds.Source) *Client {
 		name:   name,
 		http:   &http.Client{Timeout: APITimeout},
 		region: region,
-		creds:  creds,
+		creds:  boxCreds(creds),
 	}
 }
 
@@ -267,10 +272,23 @@ func (c *Client) Region() string { return c.region }
 // one thing a caller has to check before the first signed call: a typed nil
 // satisfies the interface, passes a plain `== nil`, and dereferences on a path
 // that is already holding leases.
-func (c *Client) CredentialSource() awscreds.Source { return c.creds }
+func (c *Client) CredentialSource() awscreds.Source {
+	if c.creds == nil || *c.creds == nil {
+		return nil
+	}
+
+	return **c.creds
+}
 
 // SetCredentials replaces the credential source.
-func (c *Client) SetCredentials(src awscreds.Source) { c.creds = src }
+func (c *Client) SetCredentials(src awscreds.Source) { c.creds = boxCreds(src) }
+
+// boxCreds holds a credential source two pointers deep.
+func boxCreds(src awscreds.Source) **awscreds.Source {
+	p := &src
+
+	return &p
+}
 
 // Invoke issues one action against one endpoint and unmarshals the response.
 //
@@ -310,16 +328,17 @@ func (c *Client) Invoke(
 				return nil
 			}
 
-			if err = json.Unmarshal(payload, out); err == nil {
+			// EACH ATTEMPT DECODES INTO FRESH STORAGE, published only once its whole
+			// answer decoded: json.Unmarshal keeps fields an answer leaves out, and
+			// sets fields before it fails on a later one, so one shared target could
+			// combine two incomplete answers into a success neither was.
+			if err = decodeFresh(payload, out); err == nil {
 				return nil
 			}
 
 			// A TRUNCATED BODY IS WORTH RETRYING — it is a transfer that failed
-			// rather than an answer billet disagrees with. Unlike encoding/xml,
-			// encoding/json REPLACES a slice rather than appending to it, so a
-			// partial decode into a shared target cannot leave rows from the
-			// previous attempt behind.
-			err = fmt.Errorf("%s: parse the %s response: %w", c.name, action, err)
+			// rather than an answer billet disagrees with.
+			err = fmt.Errorf("%s: parse the %s response: %w: %w", c.name, action, ErrUndecodable, err)
 		}
 
 		lastErr = err
@@ -367,9 +386,14 @@ func (c *Client) attempt(
 	// value from being two separate derivations.
 	req.ContentLength = int64(len(body))
 
-	creds, err := c.creds.Credentials(ctx)
+	src := c.CredentialSource()
+	if src == nil {
+		return nil, fmt.Errorf("%s: no credential source: %w", c.name, ErrCredentials)
+	}
+
+	creds, err := src.Credentials(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("%s: resolve aws credentials: %w", c.name, err)
+		return nil, fmt.Errorf("%s: resolve aws credentials: %w: %w", c.name, ErrCredentials, err)
 	}
 
 	now := time.Now
@@ -378,7 +402,7 @@ func (c *Client) attempt(
 	}
 
 	if creds.AccessKeyID == "" || creds.SecretAccessKey == "" {
-		return nil, awssig.ErrNoCredentials
+		return nil, fmt.Errorf("%w: %w", ErrCredentials, awssig.ErrNoCredentials)
 	}
 
 	if err := awssig.Sign(req, body, creds, c.region, service, now()); err != nil {
@@ -407,7 +431,7 @@ func (c *Client) attempt(
 
 	payload, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse))
 	if err != nil {
-		return nil, fmt.Errorf("%s: read the api response: %w", c.name, err)
+		return nil, fmt.Errorf("%s: read the api response: %w: %w", c.name, ErrUnreadAnswer, err)
 	}
 
 	if resp.StatusCode != http.StatusOK {
@@ -449,6 +473,36 @@ func ParseAPIError(service string, payload []byte, status int) error {
 		Message: message,
 		Status:  status,
 	}
+}
+
+// ErrCredentials is a call that sent nothing, because no credentials were resolved for
+// it: the failure is the credential source's, never the service's.
+var ErrCredentials = errors.New("no aws credentials were resolved, so nothing was sent")
+
+// ErrUnreadAnswer is an answer whose body could not be read. Its cause is the HTTP
+// client's, which can quote what the answer sent (a malformed trailer's line).
+var ErrUnreadAnswer = errors.New("the answer could not be read")
+
+// ErrUndecodable is an answer that did not decode into what its action answers. Its
+// cause is the decoder's, which can quote a character of the answer.
+var ErrUndecodable = errors.New("the answer did not decode")
+
+// decodeFresh decodes payload into a new value of out's type and, only once that
+// succeeded, copies it into out, which must be a non-nil pointer.
+func decodeFresh(payload []byte, out any) error {
+	target := reflect.ValueOf(out)
+	if target.Kind() != reflect.Pointer || target.IsNil() {
+		return errors.New("the decode target is not a pointer")
+	}
+
+	fresh := reflect.New(target.Elem().Type())
+	if err := json.Unmarshal(payload, fresh.Interface()); err != nil {
+		return err
+	}
+
+	target.Elem().Set(fresh.Elem())
+
+	return nil
 }
 
 // EndpointFor derives the regional endpoint for one service.

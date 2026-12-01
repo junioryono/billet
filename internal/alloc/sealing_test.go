@@ -116,7 +116,7 @@ func rewrapAll(t *testing.T, a *Allocator, ring sealing.Ring, toID string) ([]Da
 	rewrapped := make(map[string]string, len(read))
 
 	for _, dk := range read {
-		to, err := ring.RewrapDataKey(placeOf(dk), dk.Wrapped, toID)
+		to, err := ring.RewrapDataKey(t.Context(), placeOf(dk), dk.Wrapped, toID)
 		if err != nil {
 			t.Fatalf("re-wrap %s: %v", dk.ID, err)
 		}
@@ -143,7 +143,7 @@ func prepared(t *testing.T, a *Allocator, ring sealing.Ring, domain, owner strin
 	}
 
 	p := DataKey{ID: id, Domain: domain, Owner: owner, KeyID: keyID}
-	p.Wrapped, err = ring.WrapNewDataKey(placeOf(p))
+	p.Wrapped, err = ring.WrapNewDataKey(t.Context(), placeOf(p))
 
 	return p, err
 }
@@ -178,7 +178,7 @@ func sealFor(t *testing.T, a *Allocator, ring sealing.Ring, domain, owner, value
 	place := sealing.ValuePlace{Domain: sealing.Domain(domain), Owner: owner, DataKeyID: dk.ID,
 		Fields: []sealing.Field{{Name: "name", Value: "v"}}}
 
-	sealed, err := ring.SealValue(placeOf(dk), dk.Wrapped, place, sealing.NewValue([]byte(value)))
+	sealed, err := ring.SealValue(t.Context(), placeOf(dk), dk.Wrapped, place, sealing.NewValue([]byte(value)))
 	if err != nil {
 		t.Fatalf("seal: %v", err)
 	}
@@ -191,7 +191,7 @@ func sealFor(t *testing.T, a *Allocator, ring sealing.Ring, domain, owner, value
 
 		place.DataKeyID = now.ID
 
-		v, err := ring.OpenValue(placeOf(now), now.Wrapped, place, sealed)
+		v, err := ring.OpenValue(t.Context(), placeOf(now), now.Wrapped, place, sealed)
 
 		return string(v.Reveal()), err
 	}
@@ -656,5 +656,262 @@ func TestARotationIsRefusedWhenItsDataKeysMoved(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+const kmsKeyARN = "arn:aws:kms:us-west-2:000000000000:key/1234abcd-12ab-34cd-56ef-1234567890ab"
+
+// A KEY HELD IN KMS IS RECORDED BY ITS ARN AND NO FINGERPRINT, as a first key and as a
+// rotation's, and a reference that is not a KMS key's ARN, or a fingerprint billet
+// could not have computed, is refused.
+func TestAKeyHeldInKMSIsRecordedByItsARN(t *testing.T) {
+	a, _ := newWorkspaceAllocator(t)
+
+	id, err := sealing.NewID()
+	if err != nil {
+		t.Fatalf("NewID: %v", err)
+	}
+
+	for name, ref := range map[string]string{
+		"an alias":         "alias/billet",
+		"a bare id":        "1234abcd-12ab-34cd-56ef-1234567890ab",
+		"an alias's ARN":   "arn:aws:kms:us-west-2:000000000000:alias/billet",
+		"another service":  "arn:aws:s3:us-west-2:000000000000:key/x",
+		"no region":        "arn:aws:kms::000000000000:key/x",
+		"a control letter": kmsKeyARN + "\n",
+	} {
+		if err := a.RegisterKMSSealingKey(t.Context(), id, ref, "test"); !errors.Is(err, ErrSealingKeyRefused) {
+			t.Errorf("%s (%q): %v, want ErrSealingKeyRefused", name, ref, err)
+		}
+	}
+
+	if err := a.registerSealingKey(t.Context(), newSealingKey{id: id, provider: SealingAWSKMS, ref: kmsKeyARN,
+		fingerprint: strings.Repeat("a", 64)}, "test"); !errors.Is(err, ErrSealingKeyRefused) {
+		t.Errorf("a KMS key with a fingerprint: %v, want ErrSealingKeyRefused", err)
+	}
+
+	if err := a.registerSealingKey(t.Context(), newSealingKey{id: id, provider: SealingLocal, ref: kmsKeyARN,
+		fingerprint: strings.Repeat("a", 64)}, "test"); !errors.Is(err, ErrSealingKeyRefused) {
+		t.Errorf("a local key whose reference is not its id: %v, want ErrSealingKeyRefused", err)
+	}
+
+	if err := a.RegisterKMSSealingKey(t.Context(), id, kmsKeyARN, "test"); err != nil {
+		t.Fatalf("RegisterKMSSealingKey: %v", err)
+	}
+
+	keys, err := a.SealingKeys(t.Context())
+	if err != nil || len(keys) != 1 || keys[0].Provider != SealingAWSKMS || keys[0].Ref != kmsKeyARN ||
+		keys[0].Fingerprint != "" || keys[0].State != SealingKeyCurrent {
+		t.Fatalf("the registry holds %+v, %v; want one current KMS key by its ARN", keys, err)
+	}
+
+	// A ROTATION TO ANOTHER KEY IN KMS records it the same way.
+	next, err := sealing.NewID()
+	if err != nil {
+		t.Fatalf("NewID: %v", err)
+	}
+
+	other := strings.Replace(kmsKeyARN, "1234abcd", "ffffffff", 1)
+
+	if _, err := a.RotateToKMSSealingKey(t.Context(), id, next, other, "test", nil, map[string]string{}); err != nil {
+		t.Fatalf("RotateToKMSSealingKey: %v", err)
+	}
+
+	keys, err = a.SealingKeys(t.Context())
+	if err != nil || len(keys) != 2 || keys[1].ID != next || keys[1].Provider != SealingAWSKMS ||
+		keys[1].Ref != other || keys[0].State != SealingKeyPrevious {
+		t.Errorf("after the rotation the registry holds %+v, %v", keys, err)
+	}
+}
+
+// A KEY IN KMS IS RETIRED ONLY WHEN NO OTHER KEY NAMES ITS ARN, and an ARN a retired
+// key named is never named again: a retirement tells an operator the key may be
+// destroyed in AWS.
+func TestAKeyInKMSIsRetiredOnlyWhenNothingElseNamesItsARN(t *testing.T) {
+	a, _ := newWorkspaceAllocator(t)
+	identity := t.TempDir()
+
+	first, err := sealing.NewID()
+	if err != nil {
+		t.Fatalf("NewID: %v", err)
+	}
+
+	if err := a.RegisterKMSSealingKey(t.Context(), first, kmsKeyARN, "test"); err != nil {
+		t.Fatalf("RegisterKMSSealingKey: %v", err)
+	}
+
+	// OUT OF KMS TO A KEY FILE, AND BACK IN UNDER ANOTHER ID, as the live run does.
+	file, fp := installKey(t, identity)
+	if _, err := a.RotateSealingKey(t.Context(), first, file, fp, "test", nil, map[string]string{}); err != nil {
+		t.Fatalf("rotate out of KMS: %v", err)
+	}
+
+	again, err := sealing.NewID()
+	if err != nil {
+		t.Fatalf("NewID: %v", err)
+	}
+
+	if _, err := a.RotateToKMSSealingKey(t.Context(), file, again, kmsKeyARN, "test", nil,
+		map[string]string{}); err != nil {
+		t.Fatalf("rotate back into KMS: %v", err)
+	}
+
+	if err := a.RetireSealingKey(t.Context(), first, "test"); !errors.Is(err, ErrSealingKeyRefused) ||
+		!strings.Contains(err.Error(), "is also key") {
+		t.Errorf("retiring a key whose ARN the current key names: %v, want it refused", err)
+	}
+
+	// RETIRED ONCE NOTHING ELSE NAMES IT, and never named again.
+	next, nextFP := installKey(t, identity)
+	if _, err := a.RotateSealingKey(t.Context(), again, next, nextFP, "test", nil, map[string]string{}); err != nil {
+		t.Fatalf("rotate out of KMS again: %v", err)
+	}
+
+	for _, id := range []string{again, first} {
+		if err := a.RetireSealingKey(t.Context(), id, "test"); err != nil {
+			t.Fatalf("retire %s: %v", id, err)
+		}
+	}
+
+	// A DATA KEY PUT BACK UNDER ONE RETIRED ID keeps its sibling from being retired
+	// again: the KMS key still wraps it.
+	if err := a.db.Tx(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `INSERT INTO sealing_data_keys (id, domain, owner, key_id, wrapped,
+			created_at) VALUES ('dddddddddddddddddddddddddddddddd', 'workspace-secrets', 'repository:1', $1, 'x',
+			'2026-12-01T00:00:00Z')`, first)
+
+		return err
+	}); err != nil {
+		t.Fatalf("stage: %v", err)
+	}
+
+	if err := a.RetireSealingKey(t.Context(), again, "test"); !errors.Is(err, ErrSealingKeyRefused) ||
+		!strings.Contains(err.Error(), "is also key "+first) {
+		t.Errorf("retiring a KMS key whose retired sibling wraps a data key again: %v, want it refused", err)
+	}
+
+	if err := a.db.Tx(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `DELETE FROM sealing_data_keys WHERE key_id = $1`, first)
+
+		return err
+	}); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+
+	reused, err := sealing.NewID()
+	if err != nil {
+		t.Fatalf("NewID: %v", err)
+	}
+
+	if _, err := a.RotateToKMSSealingKey(t.Context(), next, reused, kmsKeyARN, "test", nil,
+		map[string]string{}); !errors.Is(err, ErrSealingKeyRefused) || !strings.Contains(err.Error(), "never named again") {
+		t.Errorf("naming a retired KMS key again: %v, want it refused", err)
+	}
+}
+
+// A KEY HELD WHERE BILLET HOLDS NONE IS NEVER RETIRED, and its row and the audit are
+// left as they were.
+func TestAKeyOfAnUnknownProviderIsNeverRetired(t *testing.T) {
+	a, _ := newWorkspaceAllocator(t)
+	ring, identity, old := keyed(t, a)
+	rotate(t, a, ring, identity, "test")
+
+	if err := a.db.Tx(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `UPDATE sealing_keys SET provider = 'vault' WHERE id = $1`, old)
+
+		return err
+	}); err != nil {
+		t.Fatalf("stage: %v", err)
+	}
+
+	before, err := a.SealingEvents(t.Context(), 100)
+	if err != nil {
+		t.Fatalf("SealingEvents: %v", err)
+	}
+
+	if err := a.RetireSealingKey(t.Context(), old, "test"); !errors.Is(err, ErrSealingKeyRefused) ||
+		!strings.Contains(err.Error(), `"vault"`) {
+		t.Errorf("retiring a key of an unknown provider: %v, want it refused", err)
+	}
+
+	keys, err := a.SealingKeys(t.Context())
+	if err != nil {
+		t.Fatalf("SealingKeys: %v", err)
+	}
+
+	for i := range keys {
+		if keys[i].ID == old && keys[i].State != SealingKeyPrevious {
+			t.Errorf("the refused retirement left key %s %s", old, keys[i].State)
+		}
+	}
+
+	if after, err := a.SealingEvents(t.Context(), 100); err != nil || len(after) != len(before) {
+		t.Errorf("the refused retirement wrote the audit: %d events before, %d after (%v)", len(before),
+			len(after), err)
+	}
+}
+
+// THE REGISTRY CARRIES EACH KEY'S USE, and the ids data keys name that it does not
+// register, read together.
+func TestTheRegistryCarriesWhatWaitsOnEachKey(t *testing.T) {
+	a, _ := newWorkspaceAllocator(t)
+	ring, identity, old := keyed(t, a)
+
+	sealFor(t, a, ring, secretsDomain, "repository:1", "a")
+	sealFor(t, a, ring, secretsDomain, "repository:2", "b")
+	rotate(t, a, ring, identity, "test")
+
+	if err := a.db.Tx(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `INSERT INTO sealing_data_keys (id, domain, owner, key_id, wrapped,
+			created_at) VALUES ('dddddddddddddddddddddddddddddddd', 'workspace-secrets', 'repository:3', $1, 'x',
+			'2026-12-01T00:00:00Z')`, old)
+
+		return err
+	}); err != nil {
+		t.Fatalf("stage: %v", err)
+	}
+
+	if err := a.db.Tx(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `INSERT INTO sealing_data_keys (id, domain, owner, key_id, wrapped,
+			created_at) VALUES ('eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', 'workspace-secrets', 'repository:4',
+			'ffffffffffffffffffffffffffffffff', 'x', '2026-12-01T00:00:00Z')`)
+
+		return err
+	}); err != nil {
+		t.Fatalf("stage: %v", err)
+	}
+
+	keys, dangling, err := a.SealingKeysInUse(t.Context())
+	if err != nil {
+		t.Fatalf("SealingKeysInUse: %v", err)
+	}
+
+	wraps := map[SealingKeyState]int{}
+	for i := range keys {
+		wraps[keys[i].State] = keys[i].Wraps
+
+		if !keys[i].UseKnown {
+			t.Errorf("key %s read with its use says its use is not known", keys[i].ID)
+		}
+	}
+
+	// THE PLAIN REGISTRY DOES NOT READ ANY KEY'S USE, and says so.
+	plain, err := a.SealingKeys(t.Context())
+	if err != nil {
+		t.Fatalf("SealingKeys: %v", err)
+	}
+
+	for i := range plain {
+		if plain[i].UseKnown {
+			t.Errorf("key %s read without its use says it is known", plain[i].ID)
+		}
+	}
+
+	if wraps[SealingKeyCurrent] != 2 || wraps[SealingKeyPrevious] != 1 {
+		t.Errorf("the keys' use: %v, want the current key wrapping 2 and the previous 1", wraps)
+	}
+
+	if !slices.Equal(dangling, []string{"ffffffffffffffffffffffffffffffff"}) {
+		t.Errorf("the ids data keys name and the registry does not: %v", dangling)
 	}
 }
