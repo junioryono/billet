@@ -49,6 +49,9 @@ func guardedFleet(t *testing.T, guard NodeMemoryGuard) (*Allocator, *guardReadin
 		}, {
 			Label: "other", Provider: config.ProviderFirecracker, GuestOS: config.GuestLinux,
 			VCPU: 1, Memory: 8 * config.GiB, Image: "ubuntu-2404-x64",
+		}, {
+			Label: "huge", Provider: config.ProviderFirecracker, GuestOS: config.GuestLinux,
+			VCPU: 1, Memory: 32 * config.GiB, Image: "ubuntu-2404-x64",
 		}},
 		WithMemoryReadings(readings), WithClock(func() time.Time { return now }))
 
@@ -312,5 +315,72 @@ func TestAGuardedHostWhoseReadingStoppedCouldHoldNothing(t *testing.T) {
 	}
 	if view["big"].CanGrow {
 		t.Fatalf("a host whose reading stopped, with 24 GiB of work charged, could grow: %+v", view["big"])
+	}
+}
+
+// A PURCHASE LAUNCHED JUST BEFORE A READING COUNTS AGAINST IT, however long ago it
+// was bought: its guest had touched nothing when the node measured.
+func TestAPurchaseLaunchedJustBeforeAReadingCountsAgainstIt(t *testing.T) {
+	t.Parallel()
+
+	a, readings, now := guardedFleet(t, guard16)
+	readings.set("inc-1", MemoryReading{Available: 40 * config.GiB, At: *now})
+	first := buy(t, a, 3)
+
+	*now = now.Add(time.Minute)
+	launch(t, a, first)
+	*now = now.Add(time.Second)
+	readings.set("inc-1", MemoryReading{Available: 40 * config.GiB, At: *now})
+	if got := bought(t, a, 10); got != 0 {
+		t.Fatalf("a reading a second after three launches, still showing their memory free, sold %d", got)
+	}
+}
+
+// THE ADMISSION MODEL COUNTS UNLAUNCHED WORK ONCE: its memory is still in the
+// reading's available and is taken before it is freed, so 40 GiB available, 16 kept
+// and 24 unlaunched could hold 24 GiB once the work ends, never the 32 a waiter needs.
+func TestTheAdmissionModelCountsUnlaunchedWorkOnce(t *testing.T) {
+	t.Parallel()
+
+	a, readings, now := guardedFleet(t, guard16)
+	readings.set("inc-1", MemoryReading{Available: 40 * config.GiB, At: *now})
+	if others, err := a.Escrow(t.Context(), "other", 3); err != nil || len(others) != 3 {
+		t.Fatalf("Escrow other: %d, %v", len(others), err)
+	}
+
+	view, err := a.AdmissionView(t.Context())
+	if err != nil {
+		t.Fatalf("AdmissionView: %v", err)
+	}
+	if view["huge"].CanGrow {
+		t.Fatalf("a 32 GiB tier could grow on a host that will have 24 GiB: %+v", view["huge"])
+	}
+	if !view["big"].CanGrow {
+		t.Fatalf("an 8 GiB tier could not grow on a host that will have 24 GiB: %+v", view["big"])
+	}
+}
+
+// A RESERVE DEFICIT IS NOT FORGIVEN: 8 GiB available under a 16 GiB reserve, with 8
+// GiB of running work, could hold nothing once that work ends; it only restores the
+// reserve.
+func TestTheAdmissionModelKeepsAReserveDeficit(t *testing.T) {
+	t.Parallel()
+
+	a, readings, now := guardedFleet(t, guard16)
+	readings.set("inc-1", MemoryReading{Available: 40 * config.GiB, At: *now})
+	others, err := a.Escrow(t.Context(), "other", 1)
+	if err != nil || len(others) != 1 {
+		t.Fatalf("Escrow other: %d, %v", len(others), err)
+	}
+	launch(t, a, others)
+
+	*now = now.Add(time.Minute)
+	readings.set("inc-1", MemoryReading{Available: 8 * config.GiB, At: *now})
+	view, err := a.AdmissionView(t.Context())
+	if err != nil {
+		t.Fatalf("AdmissionView: %v", err)
+	}
+	if view["big"].CanGrow {
+		t.Fatalf("a host 8 GiB short of its reserve, with 8 GiB of work, could grow: %+v", view["big"])
 	}
 }

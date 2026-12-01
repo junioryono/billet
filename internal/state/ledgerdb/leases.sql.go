@@ -368,7 +368,9 @@ func (q *Queries) HeartbeatLeases(ctx context.Context, arg HeartbeatLeasesParams
 const holdLease = `-- name: HoldLease :exec
 UPDATE leases
    SET phase = $1, held_at = $2, heartbeat_at = $3,
-       expires_at = $4, holder_incarnation = $5
+       expires_at = $4, holder_incarnation = $5,
+       launched_at = CASE WHEN CAST($1 AS TEXT) = 'launching' AND launched_at = ''
+                          THEN CAST($3 AS TEXT) ELSE launched_at END
  WHERE id = $6 AND epoch = $7
 `
 
@@ -391,6 +393,9 @@ type HoldLeaseParams struct {
 // the process taking the obligation may not be the one that launched the
 // compute -- a restart adopts what it finds -- and the caller passes the value
 // it read for every other phase so the column is never blanked.
+//
+// launched_at IS WRITTEN ONCE, ON THE WAY INTO LAUNCHING (migration 89), at the
+// heartbeat's time, and kept through every phase after it.
 func (q *Queries) HoldLease(ctx context.Context, arg HoldLeaseParams) error {
 	_, err := q.db.ExecContext(ctx, holdLease,
 		arg.Phase,

@@ -382,32 +382,34 @@ func (q *Queries) ListLiveNodeNames(ctx context.Context) ([]string, error) {
 }
 
 const listMemoryNotYetSeen = `-- name: ListMemoryNotYetSeen :many
-SELECT COALESCE(l.node, l.target_node, '') AS host, l.memory, l.created_at,
+SELECT COALESCE(l.node, l.target_node, '') AS host, l.memory, l.created_at, l.launched_at,
        CAST(CASE WHEN l.phase IN ('capacity','assigned','launching') THEN 1 ELSE 0 END AS BIGINT) AS pending
   FROM leases l
  WHERE l.phase NOT IN ('done','failed')
-   AND (l.phase IN ('capacity','assigned','launching') OR l.created_at > $1)
+   AND (l.phase IN ('capacity','assigned','launching') OR l.created_at > $1 OR l.launched_at > $1)
 UNION ALL
-SELECT w.node AS host, w.memory, w.created_at,
+SELECT w.node AS host, w.memory, w.created_at, w.launched_at,
        CAST(CASE WHEN w.phase IN ('placed','launching') THEN 1 ELSE 0 END AS BIGINT) AS pending
   FROM workspace_computes w
  WHERE w.phase NOT IN ('gone','refused')
-   AND (w.phase IN ('placed','launching') OR w.created_at > $1)
+   AND (w.phase IN ('placed','launching') OR w.created_at > $1 OR w.launched_at > $1)
 `
 
 type ListMemoryNotYetSeenRow struct {
-	Host      string
-	Memory    int64
-	CreatedAt string
-	Pending   int64
+	Host       string
+	Memory     int64
+	CreatedAt  string
+	LaunchedAt string
+	Pending    int64
 }
 
 // Every open lease and workspace compute a host's memory reading may not have seen
 // (#754): one not launched yet, whose guest has touched nothing however long ago it
-// was bought, or one bought after @since, which the allocator narrows to each guarded
-// host's own reading. One statement for the whole fleet, inside the purchase's
-// transaction, never one per host. Text order is time order, because every
-// created_at is written in one fixed-width UTC layout.
+// was bought, or one bought or launched after @since, which the allocator narrows to
+// each guarded host's own reading. One statement for the whole fleet, inside the
+// purchase's transaction, never one per host. Text order is time order, because
+// every created_at and launched_at is written in one fixed-width UTC layout, and an
+// empty launched_at sorts before every time.
 func (q *Queries) ListMemoryNotYetSeen(ctx context.Context, since string) ([]ListMemoryNotYetSeenRow, error) {
 	rows, err := q.db.QueryContext(ctx, listMemoryNotYetSeen, since)
 	if err != nil {
@@ -421,6 +423,7 @@ func (q *Queries) ListMemoryNotYetSeen(ctx context.Context, since string) ([]Lis
 			&i.Host,
 			&i.Memory,
 			&i.CreatedAt,
+			&i.LaunchedAt,
 			&i.Pending,
 		); err != nil {
 			return nil, err

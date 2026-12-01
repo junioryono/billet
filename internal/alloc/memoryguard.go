@@ -63,11 +63,11 @@ func WithMemoryReadings(r MemoryReadings) Option {
 type guardRoom struct {
 	room config.ByteSize
 	why  string
-	// available is the reading's MemAvailable less what the host must keep, for the
-	// admission model's bound on what it could hold once its work ends, and fresh
+	// net is the reading's MemAvailable less what the host must keep and less what
+	// the reading has not seen, signed: a reserve deficit stays a deficit. fresh is
 	// whether there is such a reading at all.
-	available config.ByteSize
-	fresh     bool
+	net   config.ByteSize
+	fresh bool
 }
 
 // guardRooms is what each guarded host may still be sold in memory, from its newest
@@ -124,16 +124,17 @@ func (a *Allocator) guardRooms(ctx context.Context, tx querier, guards map[strin
 		if !guarded {
 			continue
 		}
-		if row.Pending != 0 || row.CreatedAt > ts(reading.At.Add(-memoryReadingReach)) {
+		cut := ts(reading.At.Add(-memoryReadingReach))
+		if row.Pending != 0 || row.CreatedAt > cut || row.LaunchedAt > cut {
 			unseen[row.Host] += config.ByteSize(row.Memory)
 		}
 	}
 
 	for host, reading := range readings {
 		g := guards[host]
-		available := max(reading.Available-g.minAvailable, 0)
-		room := max(available-unseen[host], 0)
-		rooms[host] = guardRoom{room: room, available: available, fresh: true, why: fmt.Sprintf(
+		net := reading.Available - g.minAvailable - unseen[host]
+		room := max(net, 0)
+		rooms[host] = guardRoom{room: room, net: net, fresh: true, why: fmt.Sprintf(
 			"%s available, %s kept, %s not yet seen by the reading, %s to sell",
 			reading.Available, g.minAvailable, unseen[host], room)}
 	}
@@ -174,9 +175,11 @@ type nodeGuard struct {
 }
 
 // boundByGuards caps each guarded host in an empty-fleet model at what it could hold
-// once its current work ends: its reading's available less what it must keep, plus
-// what its open work is charged. A host with no fresh, calm reading could hold
-// nothing, which is could-not-tell.
+// once its current work ends: its reading's available, less what it must keep, less
+// what the reading has not seen (which is in the available still and will be taken
+// before it is freed), plus what its open work is charged, clamped only after the
+// sum so a reserve deficit is not forgiven. A host with no fresh, calm reading could
+// hold nothing, which is could-not-tell.
 func (a *Allocator) boundByGuards(ctx context.Context, tx querier, free *fleet) error {
 	guards, err := a.memoryGuards(ctx, tx)
 	if err != nil || len(guards) == 0 {
@@ -202,7 +205,7 @@ func (a *Allocator) boundByGuards(ctx context.Context, tx querier, free *fleet) 
 
 			continue
 		}
-		free.memory[host] = min(free.memory[host], room.available+used[host].Memory)
+		free.memory[host] = min(free.memory[host], max(room.net+used[host].Memory, 0))
 	}
 
 	return nil
