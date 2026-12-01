@@ -45,6 +45,24 @@ Measured 2026-12-01 with the same throwaway program, for a second GitHub account
 | That installation's repositories, for the outside collaborator | 200 with exactly the one private repository they collaborate on, `total_count` 1: GitHub's intersection of the installation and the person's access, so billet's scope for them is that repository alone. |
 | `GET /user/memberships/orgs/billet-testbed` | 403 for both, as for a member. |
 
+## Cloudflare Access, the identity-aware proxy measured
+
+Measured 2026-12-01. The public half from the shared Linux test host against a team domain Cloudflare's own documentation uses. The rest on a Zero Trust team made available for the measurement: one self-hosted application with a policy admitting named addresses, signing in through the team's identity provider, in front of an origin reached by one Cloudflare Tunnel. The origin was a throwaway program on the shared host, which recorded which headers came and the shape of the token, never the token or a claim naming anyone; it was then replaced by one verifying the token with billet's own `internal/oidc`. The application, its policy, its tag, the tunnel and its DNS record were made for this measurement alone and deleted after it; nothing else of the team's was changed. Cloudflare's documentation (developers.cloudflare.com/cloudflare-one, the pages on validating JWTs and on the application token, read 2026-12-01) was read first, and every row below is what Access did.
+
+| Question | Answer |
+|---|---|
+| What `https://<team>.cloudflareaccess.com/.well-known/openid-configuration` serves | 200 with `issuer`, exactly the team domain, and `jwks_uri`, the team domain's `/cdn-cgi/access/certs`: an OpenID Connect discovery document, so billet verifies Access as any other issuer. |
+| What the keys document holds | `keys`, two RSA keys for RS256 of 2048 bits, each with a `kid`, `alg` and `use: sig`; beside them `public_cert` and `public_certs`, which billet does not read. |
+| An unknown team | 404, for its discovery document and its keys alike. |
+| A request with no Access session | 302 to the team's sign-in page for the application, with `WWW-Authenticate: Cloudflare-Access resource_metadata="…"` and a `CF_AppSession` cookie. The origin sees nothing. |
+| A person the policy does not admit, signed in through the identity provider | Access's own page saying the account has no permission. The origin sees nothing. |
+| What a request that Access lets through carries | Exactly one `Cf-Access-Jwt-Assertion` and a `CF_Authorization` cookie holding the same token, and an unsigned `Cf-Access-Authenticated-User-Email` (with `Cf-Connecting-Ip`, `Cf-Ipcountry` and the forwarding headers). billet reads the assertion and never the e-mail header, which proves nothing. |
+| The token | RS256 with a `kid`; claims `aud` (a list of one, the AUD tag), `email`, `exp`, `iat`, `nbf`, `iss` (the team domain), `sub` (set), `type` (`app`), `country`, `identity_nonce`, `policy_id` and one Cloudflare marks internal. |
+| Its lifetime | `exp` − `iat` was 86400 seconds, the application's session duration, and consecutive requests carried the same token: it is the Access session's token, not a request's. |
+| billet's `internal/oidc`, unchanged, issuer the team domain and audience the AUD tag | Accepted it, with its subject, the email as its name, and its expiry. Refused it for another audience and with its signature altered. A required claim of `type` `app` held. |
+| A policy changed to stop admitting the signed-in person | Their open session went on reaching the origin with a valid token 15 seconds and 75 seconds later. Access judges a policy at sign-in. |
+| The application's tokens revoked (`POST /access/apps/{id}/revoke_tokens`, 202) | The next request was sent back to the team's sign-in; the origin saw nothing. |
+
 ## Not yet measured
 
 | Question | Why not |
