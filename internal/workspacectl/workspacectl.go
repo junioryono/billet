@@ -136,6 +136,9 @@ type Controller struct {
 	// previewOrigin is each preview port's URL, nil when the edge serves no previews.
 	previewOrigin func(port uint16, workspace string) string
 
+	// secrets opens each workspace's secrets, nil for a controller that delivers none.
+	secrets SecretSets
+
 	// tokens is every workspace compute's repository tokens, by compute id, and
 	// revoking the tokens whose revocation GitHub did not confirm (tokens.go). Only the
 	// pass reads or writes them, and passes are serial.
@@ -796,14 +799,32 @@ func resultErr(res nodeapi.CommandResult, err error) error {
 func (c *Controller) launch(ctx context.Context, cmp workspace.Compute, kind nodeapi.CommandKind,
 	body nodeapi.WorkspaceCommand,
 ) (bool, error) {
+	started, _, err := c.launchAnswered(ctx, cmp, kind, body)
+
+	return started, err
+}
+
+// launchAnswered is launch, answering also what the node said beyond OK.
+func (c *Controller) launchAnswered(ctx context.Context, cmp workspace.Compute, kind nodeapi.CommandKind,
+	body nodeapi.WorkspaceCommand,
+) (bool, *nodeapi.WorkspaceResult, error) {
+	started, res, err := c.launchOnce(ctx, cmp, kind, body)
+
+	return started, res.Workspace, err
+}
+
+// launchOnce is launchAnswered's body.
+func (c *Controller) launchOnce(ctx context.Context, cmp workspace.Compute, kind nodeapi.CommandKind,
+	body nodeapi.WorkspaceCommand,
+) (bool, nodeapi.CommandResult, error) {
 	target, ok := c.wire.WorkspaceTargetOf(cmp.Node)
 	if !ok {
-		return false, nil
+		return false, nodeapi.CommandResult{}, nil
 	}
 
 	epoch, err := c.alloc.MarkComputeLaunching(ctx, cmp.ID, cmp.Epoch, target.Incarnation)
 	if err != nil {
-		return false, err
+		return false, nodeapi.CommandResult{}, err
 	}
 
 	body.Compute, body.Provider = cmp.ID, cmp.Provider
@@ -812,7 +833,7 @@ func (c *Controller) launch(ctx context.Context, cmp workspace.Compute, kind nod
 		Incarnation: target.Incarnation, Provider: cmp.Provider,
 	})
 	if err != nil {
-		return false, err
+		return false, res, err
 	}
 
 	// WHAT THE NODE SAID IS LOGGED AND RECORDED BELOW, and never with a token the start
@@ -827,10 +848,10 @@ func (c *Controller) launch(ctx context.Context, cmp workspace.Compute, kind nod
 		defer cancel()
 
 		if _, err := c.alloc.MarkComputeRunning(recordCtx, cmp.ID, epoch); err != nil {
-			return false, err
+			return false, res, err
 		}
 
-		return true, nil
+		return true, res, nil
 	case res.Workspace.NotAttempted:
 		// NOTHING ACTED ON THIS ATTEMPT, so the start is asked again on a later pass,
 		// the compute charged throughout. It goes back to placed only when this was its
@@ -841,7 +862,7 @@ func (c *Controller) launch(ctx context.Context, cmp workspace.Compute, kind nod
 			"reason", res.Error)
 
 		if cmp.Phase != workspace.PhasePlaced {
-			return false, nil
+			return false, res, nil
 		}
 
 		// RECORDED THOUGH THE PASS WAS CANCELLED: a stop that cancels a queued start is
@@ -851,7 +872,7 @@ func (c *Controller) launch(ctx context.Context, cmp workspace.Compute, kind nod
 		recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unattemptedRecordBudget)
 		defer cancel()
 
-		return false, c.alloc.MarkComputeUnattempted(recordCtx, cmp.ID, epoch)
+		return false, res, c.alloc.MarkComputeUnattempted(recordCtx, cmp.ID, epoch)
 	case res.Workspace.Stopped:
 		// NO VMM, AND A CHECKOUT THAT MAY HOLD A GUEST'S WRITES (#976): a start whose
 		// answer was lost after its guest ran, and whose VMM then ended. The compute is
@@ -860,17 +881,17 @@ func (c *Controller) launch(ctx context.Context, cmp workspace.Compute, kind nod
 		c.log.Warn("a start left no VMM and a checkout that may hold a guest's writes; the workspace needs "+
 			"recovery", "compute", cmp.ID, "node", cmp.Node, "reason", res.Error)
 
-		return false, c.alloc.MarkComputeGone(ctx, cmp.ID, epoch, workspace.ProofTeardownStopped, "")
+		return false, res, c.alloc.MarkComputeGone(ctx, cmp.ID, epoch, workspace.ProofTeardownStopped, "")
 	case res.Workspace.NothingStarted:
 		// A HOST THAT NO LONGER HOLDS THE GOLDEN is recorded so, in the transaction that
 		// refuses the start, so that no later create of an unshared golden is placed
 		// where its restore cannot start and no refusal waits on a fetch that cannot be.
 		goldenAbsent := res.Workspace.Absent && kind != nodeapi.CommandGoldenBuild
 
-		return false, c.alloc.MarkComputeRefused(ctx, cmp.ID, epoch, "the node proved nothing started: "+res.Error,
+		return false, res, c.alloc.MarkComputeRefused(ctx, cmp.ID, epoch, "the node proved nothing started: "+res.Error,
 			goldenAbsent)
 	default:
-		return false, fmt.Errorf("%s of %s on %s did not answer whether anything started: %s",
+		return false, res, fmt.Errorf("%s of %s on %s did not answer whether anything started: %s",
 			kind, cmp.ID, cmp.Node, res.Error)
 	}
 }

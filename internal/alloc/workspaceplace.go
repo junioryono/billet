@@ -14,16 +14,16 @@ import (
 const WorkspacesWireVersion = 52
 
 // WorkspaceWireVersion is the oldest wire a workspace's VMM is placed on: the first
-// whose node takes the workspace's repository token, at its start and renewed
-// (nodeapi.VersionRepositoryToken, mirrored for the same reason and held equal by the
-// same test), above the first that never answers a start refused for its store as one
+// whose node takes the workspace's secrets (nodeapi.VersionWorkspaceSecrets, #1008,
+// mirrored for the same reason and held equal by the same test), above the first that
+// takes its repository token, at its start and renewed (65), the first that never answers a start refused for its store as one
 // that started nothing (64), claims its checkout only in the store it names (62), holds
 // a fork's network (61), proves it (59) and carries its network (58). An older node
-// would start a workspace that could never be given a token, fail a create whose
+// would start a workspace that could never be given its secrets or a token, fail a create whose
 // checkout an earlier attempt attached, claim a checkout in a store the ledger does not
 // name, let a fork reach the network before its proof, or release it unproved. A golden
 // build boots, and is placed from WorkspacesWireVersion.
-const WorkspaceWireVersion = 65
+const WorkspaceWireVersion = 67
 
 // WorkspaceRecoveryWireVersion is the oldest wire a node may register at on a host
 // holding a workspace's VMM: the first that recovers one as the ledger says, its

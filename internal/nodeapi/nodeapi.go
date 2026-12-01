@@ -187,7 +187,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 66
+	Version = 67
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -880,6 +880,20 @@ const (
 	// registration naming Browsers (strict decoding), so a fleet upgrades its server
 	// first. MinVersion does not move.
 	VersionBrowserSessions = 66
+
+	// VersionWorkspaceSecrets is the version from which a workspace's launch, fork,
+	// resume and deliver may carry its secrets as a delivery (WorkspaceDelivery of kind
+	// DeliveryWorkspaceSecrets, #1008, ADR-043), which the node pushes over the guest's
+	// vsock to its receiver only once the fork is recorded proved unique and released,
+	// and from which a deliver may carry secrets and no token (a refused owner's empty
+	// set).
+	//
+	// REFUSED, NEVER REPORTED, as VersionRepositoryToken is: an older node refuses the
+	// kind when it takes the command, so a workspace started there could never be given
+	// its secrets later. So every launch, fork, resume and deliver of a workspace goes
+	// only to a process at this version, secrets or not, and a workspace is placed only
+	// on a host registered at it (alloc.WorkspaceWireVersion). MinVersion does not move.
+	VersionWorkspaceSecrets = 67
 )
 
 // Range is the span of wire versions a build speaks, inclusive at both ends.

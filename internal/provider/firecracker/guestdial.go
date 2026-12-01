@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/junioryono/billet/internal/guesthold"
+	"github.com/junioryono/billet/internal/guestsecrets"
 	"github.com/junioryono/billet/internal/provider"
 )
 
@@ -51,6 +52,21 @@ func (p *Provider) DialGuest(ctx context.Context, instance string, port int) (io
 	if err != nil {
 		return nil, fmt.Errorf("firecracker: read what %s was allocated: %w", instance, err)
 	}
+
+	// THE SECRETS' RECEIVER IS THE PROVIDER'S OWN TO REACH (#1008), under the lease's lock
+	// with the host's record checked (pushSecretsLocked): no stream a node relays for the
+	// plane ever reaches it.
+	if port == guestsecrets.Port {
+		return nil, fmt.Errorf("firecracker: %s: port %d is the secrets' receiver, which no stream reaches", instance,
+			port)
+	}
+
+	return p.dialJail(ctx, j, res, port)
+}
+
+// dialJail connects to port of j's guest over its vsock, for a caller that read res.
+func (p *Provider) dialJail(ctx context.Context, j jail, res resources, port int) (io.ReadWriteCloser, error) {
+	instance := j.id
 
 	// A WORKSPACE'S FORK IS REACHED AT ITS HOLD ALONE until it is recorded proved unique
 	// and released (#938): before then whatever listens in it is its golden's, resumed.

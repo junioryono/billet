@@ -18,6 +18,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/junioryono/billet/internal/guestsecrets"
 	"github.com/junioryono/billet/internal/relay"
 )
 
@@ -348,6 +349,18 @@ func shellCommand(ctx context.Context, cfg Config, terminal *os.File) (*exec.Cmd
 	cmd.Dir = cfg.Dir
 	cmd.Env = []string{"HOME=" + account.HomeDir, "USER=" + account.Username, "LOGNAME=" + account.Username,
 		"SHELL=" + cfg.Shell, "TERM=xterm-256color", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}
+
+	// A WORKSPACE'S SECRETS, AS ITS GUEST HOLDS THEM WHEN THE SESSION STARTS (#1008): never a
+	// name billet sets, which the rules refuse, and a store that cannot be read starts no
+	// session, rather than one missing what its owner declared.
+	if cfg.Secrets != "" {
+		secrets, err := guestsecrets.ReadEnvironment(cfg.Secrets)
+		if err != nil {
+			return nil, fmt.Errorf("guestattach: %w", err)
+		}
+
+		cmd.Env = append(cmd.Env, secrets...)
+	}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = terminal, terminal, terminal
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 0}
 

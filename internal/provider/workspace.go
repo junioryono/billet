@@ -15,6 +15,7 @@ import (
 
 	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/guestsecrets"
 )
 
 // WorkloadWorkspace is a workspace's VMM (ADR-017): restored from a golden or from
@@ -49,17 +50,24 @@ type WorkspaceSpec struct {
 }
 
 // WorkspaceDeliveries is what a workspace's guest is handed at its delivery stage: a
-// repository token (#1001), and nothing else yet. Each is a credential, so the guest is
-// given it only after its fork is recorded proved unique and released (#938); what the
-// guest may read before then names its kinds alone (KindsDocument).
+// repository token (#1001) and its secrets (#1008). Each is a credential, so the guest
+// is given it only after its fork is recorded proved unique and released (#938); what
+// the guest may read before then names the token's kind alone (KindsDocument).
 type WorkspaceDeliveries struct {
 	RepositoryToken *agentauth.RepositoryToken
+	// Secrets is the workspace's whole set of secrets, pushed to the guest's receiver
+	// over vsock (guestsecrets), never written to its metadata: nil delivers none, and
+	// an empty set removes what the guest held.
+	Secrets *guestsecrets.Set
 }
 
 // The delivery stage's kinds, as the guest's agent reads them.
 const deliveryRepositoryToken = "repository-token"
 
-// Kinds are the kinds delivered, in a fixed order.
+// Kinds are the kinds the guest's metadata names, in a fixed order: the token's alone.
+// SECRETS ARE NEVER NAMED THERE: an agent compares the document byte for byte and stops
+// on a kind it does not know, and secrets reach the guest's receiver over vsock, which
+// an older guest does not run.
 func (d WorkspaceDeliveries) Kinds() []string {
 	var kinds []string
 	if d.RepositoryToken != nil {
@@ -103,11 +111,18 @@ func (d WorkspaceDeliveries) Withheld() WorkspaceDeliveries {
 		d.RepositoryToken = &tok
 	}
 
+	d.Secrets = nil
+
 	return d
 }
 
 func (d WorkspaceDeliveries) redacted() string {
-	return "provider.WorkspaceDeliveries{kinds:" + strings.Join(d.Kinds(), ",") + "}"
+	secrets := ""
+	if d.Secrets != nil {
+		secrets = ",secrets:" + strconv.Itoa(len(d.Secrets.Entries))
+	}
+
+	return "provider.WorkspaceDeliveries{kinds:" + strings.Join(d.Kinds(), ",") + secrets + "}"
 }
 
 // String covers %v and %s, naming the kinds alone.
@@ -140,6 +155,29 @@ type RepositoryTokenHolder interface {
 	// UpdateRepositoryToken replaces the token in instance's guest, refusing an instance
 	// the backend has not recorded as workspace's, for the token's repository.
 	UpdateRepositoryToken(ctx context.Context, instance, workspace string, tok agentauth.RepositoryToken) error
+}
+
+// SecretsOutcome is what became of a set of secrets handed to a workspace's guest
+// (#1008), beyond its being answered: the zero value is a set the guest now holds.
+type SecretsOutcome struct {
+	// NotReceived is a guest whose proof says it runs no receiver: its golden was built
+	// from a guest image that predates them, so a set that is not empty is never given
+	// to it, and the workspace goes on without its secrets until the golden is rebuilt.
+	NotReceived bool
+	// Held is the identity of a newer set the guest holds and kept, when it had one: the
+	// newer set's own delivery decides, unless it is numbered after anything this
+	// controller could have sent.
+	Held *guestsecrets.Set
+}
+
+// WorkspaceSecretsHolder is a WorkspaceHost that hands a running workspace's guest its
+// whole set of secrets (#1008): the set replaces what the guest held, an empty one
+// removing it. It refuses an instance that is not a workspace whose fork was recorded
+// proved unique and released, before anything is pushed. Any error is could-not-tell:
+// the guest may or may not hold the set.
+type WorkspaceSecretsHolder interface {
+	DeliverWorkspaceSecrets(ctx context.Context, instance, workspace string, set guestsecrets.Set) (
+		SecretsOutcome, error)
 }
 
 // PreviewURL is one preview port's URL.

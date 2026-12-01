@@ -507,7 +507,16 @@ type uniqueRecord struct {
 	HostKeys  string `json:"host_keys"`
 	Hostname  string `json:"hostname"`
 	Docker    string `json:"docker"`
+	// Barrier is the revision of the barrier the fork ran, as its proof said: what its
+	// billet does beyond the barrier, such as receive a workspace's secrets
+	// (guesthold.ReceivesSecrets). Zero for a proof an earlier billet recorded, which
+	// says no more than revision 1.
+	Barrier int `json:"barrier,omitempty"`
 }
+
+// receivesSecrets reports whether the fork's proof says its guest runs the receiver of
+// a workspace's secrets.
+func (u *uniqueRecord) receivesSecrets() bool { return u != nil && guesthold.ReceivesSecrets(u.Barrier) }
 
 // proved reports whether u is a whole proof: present, every digest in it as the hold
 // writes one.
