@@ -916,6 +916,7 @@ func TestAPreviewIsNeverStoredByACache(t *testing.T) {
 		w.Header().Set("CDN-Cache-Control", "max-age=31536000")
 		w.Header().Set("Cloudflare-Cdn-Cache-Control", "max-age=31536000")
 		w.Header().Set("Surrogate-Control", "max-age=31536000")
+		w.Header().Set("X-Accel-Expires", "31536000")
 		_, _ = io.WriteString(w, "cacheable") //nolint:errcheck // the test reads what came back
 	}))
 
@@ -924,7 +925,7 @@ func TestAPreviewIsNeverStoredByACache(t *testing.T) {
 		t.Errorf("the guest's answer went out %d with Cache-Control %q", got.Code, cc)
 	}
 
-	for _, name := range []string{"CDN-Cache-Control", "Cloudflare-CDN-Cache-Control", "Surrogate-Control"} {
+	for _, name := range []string{"CDN-Cache-Control", "Cloudflare-CDN-Cache-Control", "Surrogate-Control", "X-Accel-Expires"} {
 		if v := got.Header().Get(name); v != "" {
 			t.Errorf("the guest's %s %q reached a shared cache", name, v)
 		}
@@ -1244,10 +1245,11 @@ func TestAGuestsUnaskedProtocolSwitchIsRefused(t *testing.T) {
 	t.Parallel()
 
 	for name, upgrade := range map[string]string{
-		"another protocol":     "Upgrade: other\r\n",
-		"a Unicode look-alike": "Upgrade: websoc\u212aet\r\n",
-		"two protocols":        "Upgrade: websocket\r\nUpgrade: other\r\n",
-		"a list of protocols":  "Upgrade: websocket, other\r\n",
+		"another protocol":        "Upgrade: other\r\n",
+		"a Unicode look-alike":    "Upgrade: websoc\u212aet\r\n",
+		"two protocols":           "Upgrade: websocket\r\nUpgrade: other\r\n",
+		"a list of protocols":     "Upgrade: websocket, other\r\n",
+		"not a token, both sides": "Upgrade: web\"socket\r\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -1274,10 +1276,15 @@ func TestAGuestsUnaskedProtocolSwitchIsRefused(t *testing.T) {
 				_, _ = io.Copy(io.Discard, conn) //nolint:errcheck // held until the edge closes it
 			}))
 
+			asked := "websocket"
+			if strings.Contains(upgrade, `"`) {
+				asked = `web"socket`
+			}
+
 			got := pr.at(http.MethodGet, previewHostOf(3000, aWorkspace), "/ws", func(req *http.Request) {
 				req.AddCookie(cookie)
 				req.Header.Set("Connection", "Upgrade")
-				req.Header.Set("Upgrade", "websocket")
+				req.Header.Set("Upgrade", asked)
 			})
 			if got.Code != http.StatusBadGateway {
 				t.Fatalf("%s: answered %d, want 502", name, got.Code)
@@ -1378,26 +1385,24 @@ func TestWhatAPreviewHoldsIsBoundedAndReaped(t *testing.T) {
 		t.Fatalf("after its binding idled, the preview answered %d without reading the workspace again", got.Code)
 	}
 
-	// EXPIRED: forgotten, and its binding ended, beside the reaper.
+	// EXPIRED: forgotten, and its binding ended.
+	ps.mu.Lock()
+	life := ps.binding.life
 	ps.expires = pr.clock.Now()
+	ps.mu.Unlock()
+
 	pr.srv.reapPreviews(pr.clock.Now())
 
 	if len(pr.srv.previews.sessions) != 0 {
 		t.Fatalf("an expired preview session was kept: %d held", len(pr.srv.previews.sessions))
 	}
 
-	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-		ps.mu.Lock()
-		ended := ps.ended && ps.binding == nil
-		ps.mu.Unlock()
+	ps.mu.Lock()
+	ended, binding := ps.ended, ps.binding
+	ps.mu.Unlock()
 
-		if ended {
-			break
-		}
-
-		if time.Now().After(deadline) {
-			t.Fatal("an expired preview session's binding was never ended")
-		}
+	if life.Err() == nil || !ended || binding != nil {
+		t.Fatalf("an expired preview session's binding was not ended: life %v, ended %t", life.Err(), ended)
 	}
 
 	if b, status := pr.srv.bindPreview(t.Context(), ps, nil, 3000, aWorkspace); b != nil ||
@@ -1407,16 +1412,16 @@ func TestWhatAPreviewHoldsIsBoundedAndReaped(t *testing.T) {
 
 	// A PARENT'S CODES ARE BOUNDED.
 	for i := range previewPerParent {
-		if !pr.srv.holdCode(strconv.Itoa(i), &previewCode{parentHash: "p", expires: pr.clock.Now().Add(time.Minute)}) {
+		if !issueCode(pr.srv, strconv.Itoa(i), &previewCode{parentHash: "p", expires: pr.clock.Now().Add(time.Minute)}) {
 			t.Fatalf("code %d of a parent's %d was refused", i, previewPerParent)
 		}
 	}
 
-	if pr.srv.holdCode("one more", &previewCode{parentHash: "p", expires: pr.clock.Now().Add(time.Minute)}) {
+	if issueCode(pr.srv, "one more", &previewCode{parentHash: "p", expires: pr.clock.Now().Add(time.Minute)}) {
 		t.Error("a parent held more hand-off codes than it may")
 	}
 
-	if !pr.srv.holdCode("another's", &previewCode{parentHash: "q", expires: pr.clock.Now().Add(time.Minute)}) {
+	if !issueCode(pr.srv, "another's", &previewCode{parentHash: "q", expires: pr.clock.Now().Add(time.Minute)}) {
 		t.Error("one parent's codes refused another's")
 	}
 }
@@ -1584,7 +1589,7 @@ func TestAHandOffAtItsLimitReadsNothing(t *testing.T) {
 		"this session's": func(pr *previewRig, b signedIn) {
 			parent := webauth.Secret(b.session).Hash()
 			for i := range previewPerParent {
-				pr.srv.holdCode(strconv.Itoa(i), &previewCode{parentHash: parent, expires: pr.clock.Now().Add(time.Minute)})
+				issueCode(pr.srv, strconv.Itoa(i), &previewCode{parentHash: parent, expires: pr.clock.Now().Add(time.Minute)})
 			}
 		},
 		"every session's": func(pr *previewRig, _ signedIn) {
@@ -1600,10 +1605,13 @@ func TestAHandOffAtItsLimitReadsNothing(t *testing.T) {
 			b := pr.signIn()
 			fill(pr, b)
 
+			sessionReads := pr.store.reads()
+
 			got := pr.do(http.MethodGet, "/previews/authorize?"+url.Values{"host": {previewHostOf(3000, aWorkspace)},
 				"proof": {aProof}}.Encode(), b.send)
-			if got.Code != http.StatusServiceUnavailable || pr.source.readCount() != 0 {
-				t.Fatalf("%s: answered %d having read the workspace %d times", name, got.Code, pr.source.readCount())
+			if got.Code != http.StatusServiceUnavailable || pr.source.readCount() != 0 || pr.store.reads() != sessionReads {
+				t.Fatalf("%s: answered %d having read the workspace %d times and the session %d", name, got.Code,
+					pr.source.readCount(), pr.store.reads()-sessionReads)
 			}
 		})
 	}
@@ -1689,8 +1697,9 @@ func TestAGuestsInformationalAnswersAreBounded(t *testing.T) {
 		hints int
 		want  int
 	}{
-		"an early hint":          {1, http.StatusOK},
-		"as many as it may send": {previewInformational, http.StatusBadGateway},
+		"an early hint":            {1, http.StatusOK},
+		"one fewer than the bound": {previewInformational - 1, http.StatusOK},
+		"as many as it may send":   {previewInformational, http.StatusBadGateway},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -1701,6 +1710,7 @@ func TestAGuestsInformationalAnswersAreBounded(t *testing.T) {
 			pr.source.setGuest(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				for range tc.hints {
 					w.Header().Set("Link", "</style.css>; rel=preload")
+					w.Header().Set("CDN-Cache-Control", "max-age=31536000")
 					w.WriteHeader(http.StatusEarlyHints)
 				}
 
@@ -1720,11 +1730,15 @@ func TestAGuestsInformationalAnswersAreBounded(t *testing.T) {
 			req.AddCookie(cookie)
 
 			// WHAT REACHES THE BROWSER, counted there: never more than a preview may send.
-			var reached atomic.Int32
+			var reached, cached atomic.Int32
 
 			req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
-				Got1xxResponse: func(int, textproto.MIMEHeader) error {
+				Got1xxResponse: func(_ int, h textproto.MIMEHeader) error {
 					reached.Add(1)
+
+					if h.Get("CDN-Cache-Control") != "" {
+						cached.Add(1)
+					}
 
 					return nil
 				},
@@ -1742,6 +1756,10 @@ func TestAGuestsInformationalAnswersAreBounded(t *testing.T) {
 
 			if n := reached.Load(); n > previewInformational || int(n) > tc.hints {
 				t.Errorf("%s: %d informational answers reached the browser", name, n)
+			}
+
+			if n := cached.Load(); n != 0 {
+				t.Errorf("%s: %d informational answers carried the guest's cache header", name, n)
 			}
 		})
 	}
@@ -1761,6 +1779,7 @@ func TestAGuestsTrailersSetNoneOfBilletsCookies(t *testing.T) {
 
 		w.Header().Set("Set-Cookie", "__Host-billet-preview=planted")
 		w.Header().Set(http.TrailerPrefix+"Set-Cookie", "billet-session=planted")
+		w.Header().Set(http.TrailerPrefix+"Surrogate-Control", "max-age=31536000")
 	}))
 
 	got := pr.at(http.MethodGet, previewHostOf(3000, aWorkspace), "/", func(req *http.Request) { req.AddCookie(cookie) })
@@ -1776,6 +1795,10 @@ func TestAGuestsTrailersSetNoneOfBilletsCookies(t *testing.T) {
 				t.Errorf("a guest's trailer set %q", v)
 			}
 		}
+	}
+
+	if v := res.Trailer.Get("Surrogate-Control"); v != "" {
+		t.Errorf("a guest's trailer told a shared cache %q", v)
 	}
 
 	// NOT EVEN ANNOUNCED: the browser is told of no cookie trailer to come.
@@ -1830,35 +1853,75 @@ func TestAnOpenPreviewEndsWhenItsSessionCannotBeTold(t *testing.T) {
 	}
 }
 
-// THE REAPER NEVER WAITS ON A SESSION IN USE, so the session watch it runs in never does.
-func TestTheReaperNeverWaitsOnASessionInUse(t *testing.T) {
+// THE REAPER NEVER WAITS ON A LEDGER READ: a request reading its workspace holds no lock
+// the reaper takes, and once the read returns to a session ended meanwhile, nothing is
+// bound.
+func TestTheReaperNeverWaitsOnALedgerRead(t *testing.T) {
 	t.Parallel()
 
 	pr := newPreviewRig(t)
-	pr.openPreview(pr.signIn())
+	cookie := pr.openPreview(pr.signIn())
+
+	reading, release := make(chan struct{}), make(chan struct{})
+	pr.source.mu.Lock()
+	pr.source.onTarget = func() {
+		close(reading)
+		<-release
+	}
+	pr.source.mu.Unlock()
+
+	answered := make(chan int, 1)
+
+	go func() {
+		answered <- pr.at(http.MethodGet, previewHostOf(3000, aWorkspace), "/", func(req *http.Request) {
+			req.AddCookie(cookie)
+		}).Code
+	}()
+
+	select {
+	case <-reading:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the request never read its workspace")
+	}
 
 	var ps *previewSession
+
+	pr.srv.previews.mu.Lock()
 	for _, held := range pr.srv.previews.sessions {
 		ps = held
+	}
+	pr.srv.previews.mu.Unlock()
+
+	ps.mu.Lock()
+	ps.expires = pr.clock.Now()
+	ps.mu.Unlock()
+
+	reaped := make(chan struct{})
+
+	go func() {
+		defer close(reaped)
+
+		pr.srv.reapPreviews(pr.clock.Now())
+	}()
+
+	select {
+	case <-reaped:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the reaper waited on a request's ledger read")
+	}
+
+	close(release)
+
+	if code := <-answered; code != http.StatusSeeOther || pr.source.dialCount() != 0 {
+		t.Fatalf("a request whose session ended while it read answered %d having dialled %d times", code,
+			pr.source.dialCount())
 	}
 
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
 
-	done := make(chan struct{})
-
-	go func() {
-		defer close(done)
-
-		pr.srv.reapPreviews(pr.clock.Now().Add(previewIdle))
-		ps.expires = time.Time{}
-		pr.srv.reapPreviews(pr.clock.Now())
-	}()
-
-	select {
-	case <-done:
-	case <-time.After(10 * time.Second):
-		t.Fatal("the reaper waited on a session in use")
+	if !ps.ended || ps.binding != nil {
+		t.Errorf("an expired session was bound after it ended: ended %t, binding %v", ps.ended, ps.binding)
 	}
 }
 
@@ -1882,12 +1945,12 @@ func TestAParentsPreviewsAreBoundedAcrossHosts(t *testing.T) {
 	}
 
 	for i := range previewPerParent {
-		pr.srv.holdCode("c"+strconv.Itoa(i), &previewCode{parentHash: "q", expires: pr.clock.Now().Add(time.Minute)})
+		issueCode(pr.srv, "c"+strconv.Itoa(i), &previewCode{parentHash: "q", expires: pr.clock.Now().Add(time.Minute)})
 	}
 
 	pr.srv.reapPreviews(pr.clock.Now().Add(time.Minute))
 
-	if !pr.srv.holdCode("after", &previewCode{parentHash: "q", expires: later}) {
+	if !issueCode(pr.srv, "after", &previewCode{parentHash: "q", expires: later}) {
 		t.Error("expired hand-off codes kept their places")
 	}
 }
@@ -1907,5 +1970,110 @@ func TestAHandOffGivesBackItsPlace(t *testing.T) {
 		if got := pr.at(http.MethodGet, host, back.RequestURI(), func(req *http.Request) { req.AddCookie(handoff) }); got.Code != http.StatusSeeOther {
 			t.Fatalf("hand-off %d answered %d", i, got.Code)
 		}
+	}
+}
+
+// issueCode issues a hand-off code as an authorisation does: a place reserved for its
+// parent, then turned into the code. False when either is refused.
+func issueCode(s *Server, hash string, c *previewCode) bool {
+	return s.reserveHandOff(c.parentHash) && s.publishHandOff(hash, c)
+}
+
+// A REDEMPTION FROM ANOTHER ORIGIN IS REFUSED BEFORE ITS CODE IS READ, so the browser that
+// began the hand-off still redeems it.
+func TestAForeignOriginRedeemsNothing(t *testing.T) {
+	t.Parallel()
+
+	pr := newPreviewRig(t)
+	host := previewHostOf(3000, aWorkspace)
+	handoff, back := pr.handOff(pr.signIn(), host)
+
+	foreign := pr.at(http.MethodGet, host, back.RequestURI(), func(req *http.Request) {
+		req.AddCookie(handoff)
+		req.Header.Set("Origin", "https://"+previewHostOf(3000, strings.Repeat("b", 32)))
+	})
+	if foreign.Code != http.StatusForbidden || cookiesOf(foreign)["__Host-billet-preview"] != nil {
+		t.Fatalf("a redemption from another workspace's preview answered %d", foreign.Code)
+	}
+
+	if got := pr.at(http.MethodGet, host, back.RequestURI(), func(req *http.Request) { req.AddCookie(handoff) }); got.Code != http.StatusSeeOther {
+		t.Errorf("after a foreign attempt the browser's own redemption answered %d", got.Code)
+	}
+}
+
+// A CODE IS SPENT BEFORE ANY DOCUMENT AT ITS URL COMMITS: a browser that tried it, rightly or
+// not, holds a URL whose code redeems nothing, so a frame or a popup a preview reads it from
+// learns a spent code.
+func TestACodeIsSpentByItsFirstAttempt(t *testing.T) {
+	t.Parallel()
+
+	pr := newPreviewRig(t)
+	host := previewHostOf(3000, aWorkspace)
+	handoff, back := pr.handOff(pr.signIn(), host)
+
+	if tried := pr.at(http.MethodGet, host, back.RequestURI(), nil); tried.Code != http.StatusForbidden {
+		t.Fatalf("a redemption without its secret answered %d", tried.Code)
+	}
+
+	if got := pr.at(http.MethodGet, host, back.RequestURI(), func(req *http.Request) { req.AddCookie(handoff) }); got.Code != http.StatusForbidden {
+		t.Errorf("a code tried once redeemed afterwards: %d", got.Code)
+	}
+}
+
+// A HAND-OFF IS COUNTED ONCE: its place becomes its code, so a session holding one fewer
+// code than its bound may still begin another while the last's request finishes.
+func TestAHandOffIsCountedOnce(t *testing.T) {
+	t.Parallel()
+
+	pr := newPreviewRig(t)
+	later := pr.clock.Now().Add(time.Minute)
+
+	for i := range previewPerParent - 2 {
+		if !issueCode(pr.srv, "c"+strconv.Itoa(i), &previewCode{parentHash: "p", expires: later}) {
+			t.Fatalf("code %d was refused", i)
+		}
+	}
+
+	if !pr.srv.reserveHandOff("p") || !pr.srv.publishHandOff("last but one", &previewCode{parentHash: "p", expires: later}) {
+		t.Fatal("the last but one hand-off was refused")
+	}
+
+	if !pr.srv.reserveHandOff("p") {
+		t.Error("a session one code short of its bound was refused a hand-off")
+	}
+}
+
+// A BINDING HOLDS AT MOST previewStreams STREAMS, however the transport counts them: a dial
+// past them waits, and a closed stream gives its place back.
+func TestABindingsStreamsAreBounded(t *testing.T) {
+	t.Parallel()
+
+	pr := newPreviewRig(t)
+	b := &previewBinding{target: PreviewTarget{Workspace: aWorkspace}, life: t.Context(),
+		conns: make(chan struct{}, 1)}
+
+	held, err := pr.srv.dialPreview(t.Context(), b, 3000)
+	if err != nil {
+		t.Fatalf("the first stream: %v", err)
+	}
+
+	waiting, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	if _, err := pr.srv.dialPreview(waiting, b, 3000); err == nil || pr.source.dialCount() != 1 {
+		t.Fatalf("a stream past the bound was dialled: %v, %d dials", err, pr.source.dialCount())
+	}
+
+	if err := held.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	again, err := pr.srv.dialPreview(t.Context(), b, 3000)
+	if err != nil {
+		t.Fatalf("a closed stream gave back no place: %v", err)
+	}
+
+	if err := again.Close(); err != nil {
+		t.Fatal(err)
 	}
 }

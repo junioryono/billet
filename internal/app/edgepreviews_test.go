@@ -41,6 +41,8 @@ type previewLedgerFake struct {
 	during func()
 	// stuck holds a read of the open workspaces, whatever its context, until closed.
 	stuck chan struct{}
+	// late answers a read of the open workspaces, in full, only once its context ended.
+	late bool
 }
 
 func (l *previewLedgerFake) Workspace(context.Context, string) (workspace.Workspace, error) {
@@ -61,11 +63,23 @@ func (l *previewLedgerFake) Workspace(context.Context, string) (workspace.Worksp
 
 func (l *previewLedgerFake) OpenWorkspaces(ctx context.Context) ([]workspace.Workspace, error) {
 	l.mu.Lock()
-	hang, during, stuck := l.hang, l.during, l.stuck
+	hang, during, stuck, late := l.hang, l.during, l.stuck, l.late
 	l.mu.Unlock()
+
+	if late {
+		<-ctx.Done()
+
+		l.mu.Lock()
+		defer l.mu.Unlock()
+
+		return []workspace.Workspace{l.ws}, nil
+	}
 
 	if stuck != nil {
 		<-stuck
+
+		l.mu.Lock()
+		defer l.mu.Unlock()
 
 		return []workspace.Workspace{l.ws}, nil
 	}
@@ -421,4 +435,70 @@ func TestAPreviewStartsNoWriteOnceStopped(t *testing.T) {
 	if touched != 0 {
 		t.Errorf("a use after the loop stopped wrote %d times", touched)
 	}
+}
+
+// A LEDGER THAT ANSWERS ONLY AFTER ITS READ'S BOUND IS NOT BELIEVED, however good the
+// answer, and once that read has returned the next is made.
+func TestAnAnswerPastTheBoundIsDiscarded(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		ledger := &previewLedgerFake{ws: aRunningPreviewWorkspace(), found: true, late: true}
+		p := newEdgePreviews(ledger, &previewStreamsFake{}, previewsConfigured(3000), discard())
+
+		if _, err := p.readOpen(t.Context()); err == nil {
+			t.Fatal("an answer that came after the read's bound was taken")
+		}
+
+		synctest.Wait()
+
+		ledger.set(func(l *previewLedgerFake) { l.late = false })
+
+		if open, err := p.readOpen(t.Context()); err != nil || len(open) != 1 {
+			t.Fatalf("the read after it answered %v, %v", open, err)
+		}
+	})
+}
+
+// THE BINDING LOOP RETURNS ONLY AFTER ITS READ HAS: nothing it started outlives it.
+func TestTheBindingLoopReturnsAfterItsRead(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		stuck := make(chan struct{})
+		ledger := &previewLedgerFake{ws: aRunningPreviewWorkspace(), found: true, stuck: stuck}
+		p := newEdgePreviews(ledger, &previewStreamsFake{}, previewsConfigured(3000), discard())
+
+		_, cancel := p.Bind(t.Context(), edge.PreviewTarget{Workspace: previewWS, Compute: previewCompute,
+			Ports: []uint16{3000}})
+		defer cancel()
+
+		ctx, stop := context.WithCancel(t.Context())
+		returned := make(chan struct{})
+
+		go func() {
+			defer close(returned)
+
+			p.Run(ctx)
+		}()
+
+		time.Sleep(previewBindEvery + time.Second)
+		stop()
+		synctest.Wait()
+
+		select {
+		case <-returned:
+			t.Fatal("the binding loop returned while its read had not")
+		default:
+		}
+
+		close(stuck)
+		synctest.Wait()
+
+		select {
+		case <-returned:
+		default:
+			t.Fatal("the binding loop never returned after its read did")
+		}
+	})
 }

@@ -37,8 +37,10 @@ type edgePreviews struct {
 	// closed, under mu, admits no more.
 	writes sync.WaitGroup
 	closed bool
-	// reading holds the one read of the open workspaces running at once.
+	// reading holds the one read of the open workspaces running at once, and readers is
+	// that read, which Run joins.
 	reading chan struct{}
+	readers sync.WaitGroup
 }
 
 // previewBound is one binding: the workspace, the compute and the ports it was authorised
@@ -239,6 +241,7 @@ func (p *edgePreviews) Run(ctx context.Context) {
 		p.mu.Unlock()
 
 		p.writes.Wait()
+		p.readers.Wait()
 	}()
 
 	tick := time.NewTicker(previewBindEvery)
@@ -316,15 +319,26 @@ func (p *edgePreviews) readOpen(ctx context.Context) ([]workspace.Workspace, err
 
 	got := make(chan answer, 1)
 
+	p.readers.Add(1)
+
 	go func() {
-		defer func() { <-p.reading }()
+		defer p.readers.Done()
 
 		open, err := p.a.OpenWorkspaces(read)
+
+		// THE SLOT FIRST, so the next tick never finds it taken by a read that answered.
+		<-p.reading
+
 		got <- answer{open, err}
 	}()
 
 	select {
 	case a := <-got:
+		// AN ANSWER AT THE BOUND IS NOT ONE WITHIN IT: both may be ready at once.
+		if err := read.Err(); err != nil && a.err == nil {
+			return nil, fmt.Errorf("the open workspaces were read only at the bound of %s: %w", previewBindRead, err)
+		}
+
 		return a.open, a.err
 	case <-read.Done():
 		return nil, fmt.Errorf("the open workspaces were not read in %s: %w", previewBindRead, read.Err())

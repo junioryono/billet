@@ -1,6 +1,7 @@
 package e2e
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ecdsa"
@@ -10,6 +11,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"io"
 	"math/big"
 	"net"
@@ -107,23 +109,30 @@ func TestAWorkspacesPreviewReachesItsGuestOverTheRelay(t *testing.T) {
 
 	ws = awaitWorkspace(t, s, ws.ID, workspace.StateRunning)
 
-	// THE GUEST'S DEV SERVER, on the workspace's listed port, answering with its path and
-	// streaming on /events until its connection ends.
-	streaming := make(chan struct{}, 4)
+	// THE GUEST'S DEV SERVER, on the workspace's listed port, answering with its path, and on
+	// /events streaming a line each time the test pokes it, until its connection ends.
+	poke := make(chan struct{})
 	host.ServeGuest(ws.ID, int(workspacePorts[0]), serveHTTP(http.HandlerFunc(func(w http.ResponseWriter,
 		r *http.Request,
 	) {
 		if r.URL.Path == "/events" {
 			w.WriteHeader(http.StatusOK)
 
-			if err := http.NewResponseController(w).Flush(); err != nil {
-				return
+			for {
+				if _, err := io.WriteString(w, "pong\n"); err != nil {
+					return
+				}
+
+				if err := http.NewResponseController(w).Flush(); err != nil {
+					return
+				}
+
+				select {
+				case <-poke:
+				case <-r.Context().Done():
+					return
+				}
 			}
-
-			streaming <- struct{}{}
-			<-r.Context().Done()
-
-			return
 		}
 
 		_, _ = io.WriteString(w, "workspace "+ws.ID+" says "+r.URL.Path) //nolint:errcheck // the browser reads it
@@ -198,8 +207,8 @@ func TestAWorkspacesPreviewReachesItsGuestOverTheRelay(t *testing.T) {
 
 	// A STREAM ENDS WITH ITS COMPUTE: suspended, the workspace's preview stream ends, and the
 	// next request is told it is not running.
-	ended := openStream(t, client, previewOrigin+"/events", preview, streaming)
-	stillOpen(t, ended)
+	stream := openStream(t, client, previewOrigin+"/events", preview)
+	ended := stream.aliveThenWatch(t, poke)
 
 	if err := ctl.Request(t.Context(), ws.ID, workspace.RequestSuspend, "octocat"); err != nil {
 		t.Fatalf("suspend: %v", err)
@@ -225,8 +234,8 @@ func TestAWorkspacesPreviewReachesItsGuestOverTheRelay(t *testing.T) {
 
 	awaitWorkspace(t, s, ws.ID, workspace.StateRunning)
 
-	ended = openStream(t, client, previewOrigin+"/events", preview, streaming)
-	stillOpen(t, ended)
+	stream = openStream(t, client, previewOrigin+"/events", preview)
+	ended = stream.aliveThenWatch(t, poke)
 
 	var out bytes.Buffer
 
@@ -247,11 +256,14 @@ func TestAWorkspacesPreviewReachesItsGuestOverTheRelay(t *testing.T) {
 	}
 }
 
-// openStream opens a streaming preview request and answers a channel closed when it ends,
-// once the guest has begun streaming.
-func openStream(t *testing.T, client *http.Client, target string, preview *http.Cookie,
-	streaming <-chan struct{},
-) <-chan struct{} {
+// previewStream is a streaming preview request's answer, read a line at a time.
+type previewStream struct {
+	lines *bufio.Reader
+}
+
+// openStream opens a streaming preview request, its headers waited for within a bound and
+// its body closed when the test ends, and reads the guest's first line from it.
+func openStream(t *testing.T, client *http.Client, target string, preview *http.Cookie) *previewStream {
 	t.Helper()
 
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, target, http.NoBody)
@@ -261,67 +273,76 @@ func openStream(t *testing.T, client *http.Client, target string, preview *http.
 
 	req.AddCookie(preview)
 
-	streamer := &http.Client{Transport: client.Transport, CheckRedirect: client.CheckRedirect}
-
-	// ITS HEADERS ARE WAITED FOR WITHIN A BOUND; its body for as long as it streams.
-	type answer struct {
-		resp *http.Response
-		err  error
+	transport, ok := client.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("the client's transport is a %T", client.Transport)
 	}
 
-	answered := make(chan answer, 1)
+	// THE HEADERS WITHIN A BOUND, the body for as long as it streams.
+	bounded := transport.Clone()
+	bounded.ResponseHeaderTimeout = 30 * time.Second
+	t.Cleanup(bounded.CloseIdleConnections)
 
-	go func() {
-		resp, err := streamer.Do(req) //nolint:bodyclose // closed below, by whoever receives it
-		answered <- answer{resp, err}
-	}()
-
-	var resp *http.Response
-
-	select {
-	case a := <-answered:
-		if a.err != nil {
-			t.Fatalf("open the stream: %v", a.err)
-		}
-
-		resp = a.resp
-	case <-time.After(30 * time.Second):
-		t.Fatal("the stream's headers never came")
+	resp, err := (&http.Client{Transport: bounded, CheckRedirect: client.CheckRedirect}).Do(req)
+	if err != nil {
+		t.Fatalf("open the stream: %v", err)
 	}
+	t.Cleanup(func() { _ = resp.Body.Close() })
 
 	if resp.StatusCode != http.StatusOK {
-		_ = resp.Body.Close()
 		t.Fatalf("the stream answered %d", resp.StatusCode)
 	}
 
-	select {
-	case <-streaming:
-	case <-time.After(30 * time.Second):
-		t.Fatal("the guest never began streaming")
+	return &previewStream{lines: bufio.NewReader(resp.Body)}
+}
+
+// aliveThenWatch proves the stream open by reading the guest's line, pokes the guest and
+// reads its next line on the same stream, and answers a channel closed when the stream
+// then ends: what ends it is what the test does next.
+func (p *previewStream) aliveThenWatch(t *testing.T, poke chan<- struct{}) <-chan struct{} {
+	t.Helper()
+
+	read := func(what string) {
+		got := make(chan error, 1)
+
+		go func() {
+			line, err := p.lines.ReadString('\n')
+			if err == nil && line != "pong\n" {
+				err = errors.New("the guest wrote " + line)
+			}
+
+			got <- err
+		}()
+
+		select {
+		case err := <-got:
+			if err != nil {
+				t.Fatalf("%s: %v", what, err)
+			}
+		case <-time.After(30 * time.Second):
+			t.Fatalf("%s: nothing came", what)
+		}
 	}
+
+	read("the stream's first line")
+
+	select {
+	case poke <- struct{}{}:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the guest was not there to poke")
+	}
+
+	read("the stream's line just before the test acts")
 
 	ended := make(chan struct{})
 
 	go func() {
 		defer close(ended)
-		defer func() { _ = resp.Body.Close() }()
 
-		_, _ = io.Copy(io.Discard, resp.Body) //nolint:errcheck // it ends one way or another
+		_, _ = io.Copy(io.Discard, p.lines) //nolint:errcheck // the stream ends one way or another, and its end is what is waited on
 	}()
 
 	return ended
-}
-
-// stillOpen fails the test when a stream has already ended: what ends it next must be
-// what the test does.
-func stillOpen(t *testing.T, ended <-chan struct{}) {
-	t.Helper()
-
-	select {
-	case <-ended:
-		t.Fatal("the stream ended before the test ended it")
-	default:
-	}
 }
 
 // fetch is one request a browser makes, carrying cookies, read whole.

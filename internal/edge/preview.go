@@ -157,6 +157,9 @@ type previewBinding struct {
 	life      context.Context //nolint:containedctx // the binding's life, which every stream it opened ends with
 	cancel    context.CancelFunc
 	transport *http.Transport
+	// conns is a place for each stream the binding holds open, an upgraded one's
+	// included, which the transport stops counting once it hands it over.
+	conns chan struct{}
 }
 
 // previews is the edge's preview state, on its own lock.
@@ -235,6 +238,14 @@ func noStore(w http.ResponseWriter) {
 
 // handlePreview serves a request whose host is a preview's.
 func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request, host string, port uint16, workspace string) {
+	// A PREVIEW IS NEVER DRIVEN FROM ANOTHER WORKSPACE'S (previewOriginAllowed), its
+	// hand-off and redemption included: a navigation carries no Origin.
+	if !s.previewOriginAllowed(r, workspace) {
+		http.Error(w, "a preview is not driven from another origin", http.StatusForbidden)
+
+		return
+	}
+
 	if r.URL.Path == previewSessionPath {
 		s.redeemPreview(w, r, host)
 
@@ -264,13 +275,6 @@ func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request, host stri
 		defer func() { <-s.previews.slots }()
 	default:
 		http.Error(w, "the control plane serves as many previews as it may", http.StatusServiceUnavailable)
-
-		return
-	}
-
-	// A PREVIEW IS NEVER DRIVEN FROM ANOTHER WORKSPACE'S (previewOriginAllowed).
-	if !s.previewOriginAllowed(r, workspace) {
-		http.Error(w, "a preview is not driven from another origin", http.StatusForbidden)
 
 		return
 	}
@@ -469,7 +473,14 @@ func (s *Server) previewAuthorize(w http.ResponseWriter, r *http.Request) {
 
 		return
 	}
-	defer s.releaseHandOff(parent)
+
+	// THE RESERVATION BECOMES THE CODE (publishHandOff), or is given back.
+	published := false
+	defer func() {
+		if !published {
+			s.releaseHandOff(parent)
+		}
+	}()
 
 	grant, _, refused := s.session(r.Context(), token)
 	switch {
@@ -497,7 +508,9 @@ func (s *Server) previewAuthorize(w http.ResponseWriter, r *http.Request) {
 	}
 
 	now := s.opts.Now()
-	if !s.holdCode(code.Hash(), &previewCode{host: host, parentHash: token.Hash(), proof: proof,
+	published = true
+
+	if !s.publishHandOff(code.Hash(), &previewCode{host: host, parentHash: token.Hash(), proof: proof,
 		returnPath: returnPath(q.Get("return")), expires: now.Add(previewCodeLife), sessionEnd: grant.ExpiresAt}) {
 		http.Error(w, "the control plane holds as many preview hand-offs as it may", http.StatusServiceUnavailable)
 
@@ -656,33 +669,33 @@ func previewRefusal(status int) string {
 func (s *Server) bindPreview(ctx context.Context, ps *previewSession, g *webauth.Grant, port uint16,
 	workspace string,
 ) (*previewBinding, int) {
-	ps.mu.Lock()
-	defer ps.mu.Unlock()
-
-	if ps.ended {
-		return nil, http.StatusUnauthorized
+	if b, status, done := ps.current(g, port, s.opts.Now()); done {
+		return b, status
 	}
 
-	ps.lastUsed = s.opts.Now()
-
-	if b := ps.binding; b != nil && b.life.Err() == nil {
-		// THE GRANT IS JUDGED AT EVERY REQUEST, the binding only when it ends: a
-		// narrowed scope or another person's session refuses at once.
-		if !mayPreview(g, b.target, port) {
-			return nil, http.StatusNotFound
-		}
-
-		return b, http.StatusOK
-	}
-
-	if ps.binding != nil {
-		ps.binding.close()
-		ps.binding = nil
-	}
-
+	// THE WORKSPACE IS READ OUTSIDE THE SESSION'S LOCK, so a slow ledger holds no reaper and
+	// no other request of the session; what was read is installed only if the session
+	// still stands and no other request bound it meanwhile.
 	t, status := s.authorizePreview(ctx, g, port, workspace)
 	if status != http.StatusOK {
 		return nil, status
+	}
+
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+
+	switch {
+	case ps.ended:
+		return nil, http.StatusUnauthorized
+	case ps.binding != nil && ps.binding.life.Err() == nil:
+		if !mayPreview(g, ps.binding.target, port) {
+			return nil, http.StatusNotFound
+		}
+
+		return ps.binding, http.StatusOK
+	case ps.binding != nil:
+		ps.binding.close()
+		ps.binding = nil
 	}
 
 	// THE BINDING LIVES AS LONG AS THE EDGE, not the request that made it, and watches the
@@ -691,7 +704,7 @@ func (s *Server) bindPreview(ctx context.Context, ps *previewSession, g *webauth
 	bound.Ports = []uint16{port}
 	life, cancel := s.opts.Previews.Source.Bind(s.base, bound)
 
-	b := &previewBinding{target: t, life: life, cancel: cancel}
+	b := &previewBinding{target: t, life: life, cancel: cancel, conns: make(chan struct{}, previewStreams)}
 	b.transport = &http.Transport{
 		DialContext: func(dial context.Context, _, _ string) (net.Conn, error) {
 			return s.dialPreview(dial, b, port)
@@ -701,14 +714,37 @@ func (s *Server) bindPreview(ctx context.Context, ps *previewSession, g *webauth
 		MaxIdleConnsPerHost:    previewStreams,
 		IdleConnTimeout:        90 * time.Second,
 		MaxResponseHeaderBytes: previewHeaderBytes,
-		// A DIAL OUTLIVES THE REQUEST THAT ASKED FOR IT, to be pooled, so the binding's
-		// streams are bounded here as well as by the requests it runs.
-		MaxConnsPerHost:       previewStreams,
-		ResponseHeaderTimeout: previewHeaderWait,
+		ResponseHeaderTimeout:  previewHeaderWait,
 	}
 	ps.binding = b
 
 	return b, http.StatusOK
+}
+
+// current is the session's live binding, judged for g on port, and true; or false when
+// there is none and one must be made. An ended session answers http.StatusUnauthorized.
+func (ps *previewSession) current(g *webauth.Grant, port uint16, now time.Time) (*previewBinding, int, bool) {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+
+	if ps.ended {
+		return nil, http.StatusUnauthorized, true
+	}
+
+	ps.lastUsed = now
+
+	b := ps.binding
+	if b == nil || b.life.Err() != nil {
+		return nil, 0, false
+	}
+
+	// THE GRANT IS JUDGED AT EVERY REQUEST, the binding only when it ends: a narrowed
+	// scope or another person's session refuses at once.
+	if !mayPreview(g, b.target, port) {
+		return nil, http.StatusNotFound, true
+	}
+
+	return b, http.StatusOK, true
 }
 
 // dialPreview opens a stream to the binding's workspace port. The open ends with the
@@ -721,25 +757,39 @@ func (s *Server) dialPreview(dial context.Context, b *previewBinding, port uint1
 	stopOpen := context.AfterFunc(b.life, cancel) //nolint:contextcheck // the binding is a second lifetime the open ends with, not its parent
 	defer stopOpen()
 
+	// A PLACE BEFORE THE DIAL, given back when the connection closes, so a binding holds
+	// at most previewStreams streams however the transport counts them.
+	select {
+	case b.conns <- struct{}{}:
+	case <-open.Done():
+		return nil, open.Err()
+	}
+
 	conn, err := s.opts.Previews.Source.Dial(open, b.target, port)
 	if err != nil {
+		<-b.conns
+
 		return nil, err
 	}
 
 	stop := context.AfterFunc(b.life, func() { _ = conn.Close() }) //nolint:contextcheck // a pooled connection ends with its binding, never a request
 
-	return &boundConn{Conn: conn, stop: stop}, nil
+	return &boundConn{Conn: conn, stop: stop, release: func() { <-b.conns }}, nil
 }
 
-// boundConn is a connection closed when the binding it was opened under ends.
+// boundConn is a connection closed when the binding it was opened under ends, which gives
+// back its binding's place once.
 type boundConn struct {
 	net.Conn
 
-	stop func() bool
+	stop    func() bool
+	release func()
+	once    sync.Once
 }
 
 func (c *boundConn) Close() error {
 	c.stop()
+	c.once.Do(c.release)
 
 	return c.Conn.Close()
 }
@@ -770,6 +820,12 @@ type previewWriter struct {
 
 func (w *previewWriter) WriteHeader(code int) {
 	webauth.FilterSetCookies(w.Header())
+
+	// AN INFORMATIONAL ANSWER'S HEADERS TOO, which the proxy copies here unfiltered.
+	for _, name := range previewCacheHeaders {
+		w.Header().Del(name)
+	}
+
 	w.ResponseWriter.WriteHeader(code)
 }
 
@@ -948,7 +1004,7 @@ func modifyPreviewResponse(resp *http.Response) error {
 
 	// A COOKIE SET IN A TRAILER IS NONE OF THE GUEST'S TO SET: dropped from those it
 	// announces now, and from those it sends at the end, before the proxy copies them.
-	delete(resp.Trailer, "Set-Cookie")
+	filterTrailer(resp.Trailer)
 
 	if resp.Body != nil && resp.StatusCode != http.StatusSwitchingProtocols {
 		resp.Body = &trailerFilter{ReadCloser: resp.Body, resp: resp}
@@ -959,17 +1015,20 @@ func modifyPreviewResponse(resp *http.Response) error {
 
 // previewCacheHeaders are the headers a shared cache reads in place of Cache-Control,
 // which a guest may not set.
-var previewCacheHeaders = []string{"CDN-Cache-Control", "Cloudflare-CDN-Cache-Control", "Surrogate-Control"}
+var previewCacheHeaders = []string{"CDN-Cache-Control", "Cloudflare-CDN-Cache-Control", "Surrogate-Control",
+	"X-Accel-Expires"}
 
-// protocolToken says v is one protocol an upgrade names: a nonempty token of printable
-// ASCII, so its comparison is ASCII's.
+// protocolToken says v is one protocol an upgrade names: a nonempty RFC 9110 token, with
+// a version after a slash as RFC 9110's protocol allows, so its comparison is ASCII's.
 func protocolToken(v string) bool {
 	if v == "" {
 		return false
 	}
 
 	for i := range len(v) {
-		if c := v[i]; c <= ' ' || c >= 0x7f || c == ',' {
+		c := v[i]
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') &&
+			!strings.ContainsRune("!#$%&'*+-.^_`|~/", rune(c)) {
 			return false
 		}
 	}
@@ -988,10 +1047,20 @@ type trailerFilter struct {
 func (t *trailerFilter) Read(p []byte) (int, error) {
 	n, err := t.ReadCloser.Read(p)
 	if err != nil {
-		delete(t.resp.Trailer, "Set-Cookie")
+		filterTrailer(t.resp.Trailer)
 	}
 
 	return n, err
+}
+
+// filterTrailer drops from a guest's trailers every cookie, and every cache header the
+// guest may not set.
+func filterTrailer(trailer http.Header) {
+	delete(trailer, "Set-Cookie")
+
+	for _, name := range previewCacheHeaders {
+		trailer.Del(name)
+	}
 }
 
 // previewSessionFor is the preview session the request's cookie names, on this host.
@@ -1010,28 +1079,6 @@ func (s *Server) previewSessionFor(r *http.Request, host string) (*previewSessio
 	}
 
 	return ps, true
-}
-
-// holdCode keeps a hand-off code, false when as many are held as may be, in all or for its
-// parent session.
-func (s *Server) holdCode(hash string, c *previewCode) bool {
-	s.previews.mu.Lock()
-	defer s.previews.mu.Unlock()
-
-	mine := 0
-	for _, held := range s.previews.codes {
-		if held.parentHash == c.parentHash {
-			mine++
-		}
-	}
-
-	if len(s.previews.codes) >= previewHeld || mine >= previewPerParent {
-		return false
-	}
-
-	s.previews.codes[hash] = c
-
-	return true
 }
 
 // reserveHandOff holds a place for one more hand-off of the parent session hashed as
@@ -1054,6 +1101,28 @@ func (s *Server) reserveHandOff(parent string) bool {
 	}
 
 	s.previews.inflight[parent]++
+
+	return true
+}
+
+// publishHandOff turns the place reserveHandOff held for c's parent into c, under one
+// lock, so the hand-off is never counted twice; false, its place given back, when as many
+// codes are held in all as may be.
+func (s *Server) publishHandOff(hash string, c *previewCode) bool {
+	s.previews.mu.Lock()
+	defer s.previews.mu.Unlock()
+
+	s.previews.inflight[c.parentHash]--
+
+	if s.previews.inflight[c.parentHash] <= 0 {
+		delete(s.previews.inflight, c.parentHash)
+	}
+
+	if len(s.previews.codes) >= previewHeld {
+		return false
+	}
+
+	s.previews.codes[hash] = c
 
 	return true
 }
@@ -1146,10 +1215,10 @@ func (s *Server) reapPreviews(now time.Time) {
 	}
 	s.previews.mu.Unlock()
 
-	// THE SESSION WATCH IS NEVER HELD by a session busy binding: an expired one is ended
-	// beside it, and one in use is not idle.
+	// THE SESSION WATCH IS NEVER HELD by a session busy binding: a session's lock is never
+	// held across a read (bindPreview), and one in use is not idle.
 	for _, ps := range expired {
-		go ps.end()
+		ps.end()
 	}
 
 	for _, ps := range held {
