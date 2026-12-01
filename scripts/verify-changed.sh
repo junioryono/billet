@@ -31,7 +31,11 @@
 #     platform, with --allow-serial-runners because its lock is machine-wide and
 #     a second run without it fails rather than waits. Packages, never files: a
 #     single file is type-checked without the rest of its package (22 bogus
-#     `undefined` errors on one file, measured 2026-10-15).
+#     `undefined` errors on one file, measured 2026-10-15);
+#   - billetlint's forksafe on the same packages, for darwin/arm64 and
+#     linux/amd64 as lint-custom.sh does, built once into a cache keyed by
+#     tools/lint's sources and the Go version: every session admin-merges, and a
+#     bare executable write in a test is a flake nothing else here would name.
 # A changed docs/ file runs scripts/gates/docs.sh when sphinx-build is on PATH (15 s and
 # 150 MB, measured 2026-10-15) and otherwise says CI's docs job runs it. A
 # changed .tf file runs `terraform fmt -check` on it when terraform is on PATH
@@ -148,6 +152,62 @@ module_of() {
 		[ "$d" = . ] && return 1
 		d=$(dirname "$d")
 	done
+}
+
+# billetlint_binary prints the path of a billetlint built from this checkout's
+# tools/lint, building it first unless the cache holds one built from the same
+# sources with the same Go.
+#
+# KEYED BY CONTENT, not by commit: an uncommitted edit to an analyzer is a
+# different binary. The key is git's hash of every file under tools/lint outside
+# testdata, which the build never reads, and of `go version`. The binary is built
+# beside its final name and renamed into place, so a run that stops halfway
+# leaves nothing a later run would take for a binary.
+#
+# ITS STDOUT IS THE PATH AND NOTHING ELSE; everything it says goes to stderr.
+billetlint_binary() {
+	local cache listed files="" path sum key
+	cache=${VERIFY_BILLETLINT_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/billet/billetlint}
+
+	if [ ! -f tools/lint/go.mod ]; then
+		say "tools/lint/go.mod is missing, so billetlint cannot be built" >&2
+		return 1
+	fi
+	if ! listed=$(git ls-files --cached --others --exclude-standard -- tools/lint); then
+		say "could not list tools/lint's files" >&2
+		return 1
+	fi
+	# A file the index holds and the worktree deleted is not a source any more.
+	while IFS= read -r path; do
+		case "$path" in
+		*/testdata/*) continue ;;
+		esac
+		[ -f "$path" ] && files="$files$path"$'\n'
+	done <<<"$listed"
+	if [ -z "$files" ]; then
+		say "tools/lint holds no file to build billetlint from" >&2
+		return 1
+	fi
+	if ! files=$(printf '%s' "$files" | LC_ALL=C sort) ||
+		! sum=$(printf '%s\n' "$files" | git hash-object --stdin-paths); then
+		say "could not hash tools/lint's files" >&2
+		return 1
+	fi
+	if ! key=$({ printf '%s\n' "$files" "$sum" && go version; } | git hash-object --stdin); then
+		say "could not key the billetlint cache" >&2
+		return 1
+	fi
+
+	if [ ! -x "$cache/$key/billetlint" ]; then
+		say "building billetlint from tools/lint into $cache/$key" >&2
+		if ! mkdir -p "$cache/$key" ||
+			! (cd tools/lint && go build -o "$cache/$key/billetlint.partial" ./cmd/billetlint) >&2 ||
+			! mv -f "$cache/$key/billetlint.partial" "$cache/$key/billetlint"; then
+			return 1
+		fi
+	fi
+
+	printf '%s' "$cache/$key/billetlint"
 }
 
 go_files=()
@@ -322,6 +382,18 @@ for m in ${modules[@]+"${modules[@]}"}; do
 			say "golangci-lint is not installed; scripts/gates/tools.sh installs the pinned version"
 			fail "golangci-lint (not installed)"
 		fi
+
+		# billetlint's forksafe, for both platforms CI lints, because a test that
+		# writes an executable bare is a flake on a later push and nothing here
+		# would say so; the whole tree is lint-custom's, in CI.
+		if billetlint=$(billetlint_binary); then
+			for target in darwin/arm64 linux/amd64; do
+				run "billetlint forksafe $target" env GOOS="${target%/*}" GOARCH="${target#*/}" \
+					"$billetlint" -forksafe "${pkgs[@]}"
+			done
+		else
+			fail "billetlint (could not build tools/lint)"
+		fi
 	fi
 done
 
@@ -351,7 +423,7 @@ if [ "${#tf_files[@]}" -gt 0 ]; then
 	fi
 fi
 
-say "not run here, run by CI on every push: the race suite with coverage, the linux lint pass, billetlint, the cross builds, PostgreSQL and the rehearsals"
+say "not run here, run by CI on every push: the race suite with coverage, the linux lint pass, billetlint over the whole tree, the cross builds, PostgreSQL and the rehearsals"
 
 if [ "${#failed[@]}" -gt 0 ]; then
 	say "FAILED: ${failed[*]}"
