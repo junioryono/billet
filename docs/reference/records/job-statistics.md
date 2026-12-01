@@ -75,9 +75,9 @@ The fix reads a window's detail a page of 64 jobs to a read transaction (`ListJo
 | Cold, two CPUs, first version | 134 s | 12.6 s |
 | Cold, two CPUs, beside the writer, first version | 130 s | 13.1 s |
 | Cold, two CPUs, after the first round of review | 187 s | 13.6 s |
-| Cold, two CPUs, as merged | 186, 185 and 183 s | 11.8 to 12.0 s |
+| Cold, two CPUs, as merged but for the inflater cap below | 186, 185 and 183 s | 11.8 to 12.0 s |
 
-The cold runs slowed over the day with the volume itself, not with the code: the same cold read of the week's `job_history` and `job_usage` rows took 14 s at first and 18 s beside the last of them, and the reads the versions make differ only in the rows outside the window's wanted runs. The warm ranges' lower ends (8.4 and 8.6 s) are the merged code's. The last change after these runs only caps the buffer the head's reader asks of the inflater, which a real head never fills.
+The cold runs slowed over the day with the volume itself, not with the code: the same cold read of the week's `job_history` and `job_usage` rows took 14 s at first and 18 s beside the last of them, and the reads the versions make differ only in the rows outside the window's wanted runs. The warm ranges' lower ends (8.4 and 8.6 s) are the same version's. The one change after these runs caps the buffer the head's reader asks of the inflater while it reads the head, which a real head never fills.
 
 Every run measured the same 7,634 runs, and the process peaked at about 105 MB resident. The writer beside them, a process holding the ledger's lock and writing a row every 20 ms, took 3.8 to 4.1 ms at the median and 4.2 to 5.4 ms at p99 alone. Beside the warm runs it took 3.9 and 5.0 ms, and beside the old code's warm runs 3.7 and 5.1 ms, so a warm run does not delay the control plane's writes. A cold one does, for as long as it runs: beside the cold two-CPU run its transactions took 7.8 ms at the median, 13.4 ms at p99 and 102 ms at most, because the run's scattered reads share the volume with the writer's syncs. The old code read the same pages, and more slowly.
 
