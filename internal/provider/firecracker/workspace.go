@@ -62,6 +62,12 @@ type workspaceRecord struct {
 	GatewayMAC string `json:"gateway_mac"`
 	// PreviewPorts are the ports a connection the node opens may reach.
 	PreviewPorts []uint16 `json:"preview_ports,omitempty"`
+	// WorkspaceID and Repository are whose VMM this is, recorded by the host as it
+	// starts it (#1001): a repository token is given only to the jail recorded for the
+	// workspace and the repository it names. Empty on a record from before them, which
+	// is given none.
+	WorkspaceID string `json:"workspace_id,omitempty"`
+	Repository  string `json:"repository,omitempty"`
 }
 
 // workspaceNetwork is a workspace record parsed: what is rendered into commands and
@@ -224,6 +230,7 @@ func (p *Provider) workspaceRecordFor(res resources, network goldenNetwork, spec
 		Link: link.Host, HostAddr: link.HostAddr.String(), NamespaceAddr: link.NamespaceAddr.String(),
 		Address: network.Address, MAC: network.MAC, Gateway: network.Gateway, GatewayMAC: network.GatewayMAC,
 		PreviewPorts: slices.Clone(spec.Workspace.PreviewPorts),
+		WorkspaceID:  spec.Workspace.WorkspaceID, Repository: spec.Workspace.Repository,
 	}
 
 	// PARSED BEFORE IT IS RECORDED, so nothing is written that a teardown or a restart

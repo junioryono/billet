@@ -772,10 +772,28 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 		return nil
 	}
 
+	// ITS REPOSITORY TOKEN, MINTED ONLY NOW (#1001): once the golden and the fork's view
+	// are ready, so no token is minted for a start that then waits on either, and only
+	// for a host that can take it. A start GitHub has not answered about waits for it; one
+	// whose owner GitHub refused goes ahead without one, and says so.
+	target, ok := c.wire.WorkspaceTargetOf(cmp.Node)
+	if !ok {
+		return nil
+	}
+
+	deliveries, ready := c.startToken(ctx, ws, cmp, target)
+	if !ready {
+		return nil
+	}
+
+	body.Deliveries = deliveries
+
 	started, err := c.launch(ctx, cmp, kind, body)
 	if err != nil || !started {
 		return err
 	}
+
+	c.startedWithToken(ctx, ws, cmp, deliveries)
 
 	current, err := c.alloc.Workspace(ctx, ws.ID)
 	if err != nil {

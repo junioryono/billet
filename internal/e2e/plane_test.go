@@ -613,10 +613,18 @@ type stackConfig struct {
 	// leaseTTL, when set, replaces the allocator's lease TTL, so a test can outlive
 	// it.
 	leaseTTL time.Duration
+	// writeAccess, when set, replaces grantedWriteAccess as what proves a workspace's
+	// owner and mints its repository token.
+	writeAccess workspacectl.WriteAccess
 }
 
 // withLeaseTTL gives the stack's allocator a lease TTL a test can outlive.
 func withLeaseTTL(d time.Duration) stackOpt { return func(c *stackConfig) { c.leaseTTL = d } }
+
+// withWriteAccess proves the stack's workspace owners, and mints their tokens, with access.
+func withWriteAccess(access workspacectl.WriteAccess) stackOpt {
+	return func(c *stackConfig) { c.writeAccess = access }
+}
 
 // secondTarget is a repository target beside the harness's organization.
 type secondTarget struct {
@@ -936,6 +944,9 @@ func newStackIn(t *testing.T, dir string, p *plane, opts ...stackOpt) *stack {
 		// scale-set API alone, so the owner's write access is granted here, and its
 		// proof is internal/github's and app's to test (#512).
 		workspacectl.WithWriteAccess(grantedWriteAccess{}))
+	if sc.writeAccess != nil {
+		steering.Workspaces = append(steering.Workspaces, workspacectl.WithWriteAccess(sc.writeAccess))
+	}
 	if sc.strandedAfter > 0 {
 		steering.Server = append(steering.Server, server.WithStrandedAfter(sc.strandedAfter))
 	}

@@ -1,4 +1,4 @@
--- migration 97: applications
+-- migration 98: applications
 --
 -- APPLICATIONS AND THEIR KEYS (#1025, ADR-044): a program an operator registered to
 -- call the control plane's API with keys of its own, never a person. An application

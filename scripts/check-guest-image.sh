@@ -1738,6 +1738,16 @@ else
         left unread"
 fi
 
+# A WORKSPACE'S GIT ASKS BILLET FOR ITS REPOSITORY TOKEN (#1001): an agent that does not
+# tell it to would leave the token its host delivers unused, and every push would fail.
+if grep -Fq 'configure_git' "$AGENT" && grep -Fq 'guest repository-token' "$AGENT" &&
+	grep -Fq 'credential.https://github.com.useHttpPath true' "$AGENT"; then
+	pass "the agent tells a workspace's git to ask billet for its repository token"
+else
+	fail "the agent does not tell a workspace's git to ask billet for its repository token; a workspace
+        launched from this image could not push"
+fi
+
 buildx_plugin=""
 for candidate in \
 	usr/local/lib/docker/cli-plugins/docker-buildx \

@@ -341,7 +341,7 @@ type ReadOps interface {
 	ListSealingKeys(ctx context.Context) ([]ledgerdb.SealingKey, error)
 	ReadSealingDataKey(ctx context.Context, arg ledgerdb.ReadSealingDataKeyParams) (ledgerdb.ReadSealingDataKeyRow,
 		error)
-	// Applications and their keys (migration 97, #1025).
+	// Applications and their keys (migration 98, #1025).
 	ReadApplication(ctx context.Context, applicationID string) (ledgerdb.Application, error)
 	ReadStandingApplicationNamed(ctx context.Context, name string) (ledgerdb.Application, error)
 	ListApplications(ctx context.Context, maxRows int64) ([]ledgerdb.Application, error)
@@ -585,6 +585,7 @@ type WriteOps interface {
 	RecordGoldenEvidence(ctx context.Context, arg ledgerdb.RecordGoldenEvidenceParams) (int64, error)
 	RecordNodeWorkspaceCapability(ctx context.Context, arg ledgerdb.RecordNodeWorkspaceCapabilityParams) error
 	RecordWorkspaceActivity(ctx context.Context, arg ledgerdb.RecordWorkspaceActivityParams) (int64, error)
+	SetWorkspaceTokenRefusal(ctx context.Context, arg ledgerdb.SetWorkspaceTokenRefusalParams) (int64, error)
 	RequestWorkspace(ctx context.Context, arg ledgerdb.RequestWorkspaceParams) (int64, error)
 	SetGoldenState(ctx context.Context, arg ledgerdb.SetGoldenStateParams) (int64, error)
 	SetWorkspaceComputePhase(ctx context.Context, arg ledgerdb.SetWorkspaceComputePhaseParams) (int64, error)

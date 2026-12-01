@@ -1611,6 +1611,11 @@ func metadata(spec provider.Spec) (map[string]any, error) {
 			// as the owner alone may. An optional key: an image older than this reads no
 			// such key and serves none, which attach answers as not offered.
 			"guest-attach": "1",
+			// WHAT ITS DELIVERY STAGE RECEIVES, BY KIND ALONE (#976, #1001): this document
+			// is installed before the fork is proved unique, so it names no credential, and
+			// each is merged once the fork is recorded proved and released. The agent
+			// refuses a kind it does not receive; "[]" delivers nothing.
+			"deliveries": spec.Workspace.Deliveries.KindsDocument(),
 		}
 
 		// EACH PREVIEW'S URL (#511), which the guest writes where its application can read

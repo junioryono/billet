@@ -1,6 +1,6 @@
--- migration 97: applications
+-- migration 98: applications
 --
--- The twin of internal/state/migrations/0097_applications.sql; the reasoning is there.
+-- The twin of internal/state/migrations/0098_applications.sql; the reasoning is there.
 --
 -- Everything between the markers below is PUBLISHED BYTES; the prose is not.
 -- Reformat one tab and every ledger that applied this migration refuses to open.

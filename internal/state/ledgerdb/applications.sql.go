@@ -50,7 +50,7 @@ type CreateApplicationParams struct {
 	CreatedBy             string
 }
 
-// Applications, their keys and what was done to them (migration 97, #1025). Nothing
+// Applications, their keys and what was done to them (migration 98, #1025). Nothing
 // here is a credential: a key is kept as its SHA-256.
 // One application, registered by an operator.
 func (q *Queries) CreateApplication(ctx context.Context, arg CreateApplicationParams) error {

@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
+	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/egress"
 	"github.com/junioryono/billet/internal/nodeapi"
@@ -56,6 +58,23 @@ func (r *Runner) WorkspaceCommand(
 	starts := kind == nodeapi.CommandWorkspaceLaunch || kind == nodeapi.CommandWorkspaceResume ||
 		kind == nodeapi.CommandWorkspaceFork || kind == nodeapi.CommandGoldenBuild
 
+	// A DELIVERY THIS NODE DOES NOT DEFINE, OR NOT WHOLE, is refused: each kind's issue
+	// defines its own, delivered only once the fork is recorded proved unique and
+	// released (#938), since every fork of a golden resumes the same memory and what one
+	// is given before then another could read. Refused when the command is taken, before
+	// anything is asked of the backend (a draining node's look for what is there
+	// included) and before any answer a start gives itself (a resume or a launch found
+	// running). The guest's delivery stage refuses a kind it does not receive too.
+	deliveries, err := deliveriesOf(kind, cmd)
+	if err != nil {
+		res.Error = err.Error()
+		// NOT ATTEMPTED, AND SAID SO: nothing was asked of the backend, so a start the
+		// plane had placed goes back to placed rather than read as one that may have run.
+		res.Workspace.NotAttempted = true
+
+		return res
+	}
+
 	// NO NEW VMM ON A NODE THAT IS STOPPING, as for a launch. The refusal proves
 	// nothing started only once the provider positively finds no instance: a start
 	// asked again after its answer was lost may have started one the first time.
@@ -69,20 +88,6 @@ func (r *Runner) WorkspaceCommand(
 		return res
 	}
 
-	// A DELIVERY OF A KIND NOTHING DEFINES is refused: each kind's issue defines its own,
-	// delivered only once the fork is recorded proved unique and released (#938), since
-	// every fork of a golden resumes the same memory and what one is given before then
-	// another could read; none is defined yet. Refused when the command is taken, before
-	// any answer a start gives itself (a resume or a launch found running), and answered
-	// neither, since nothing was asked of the backend to say what is there. The guest's
-	// delivery stage refuses too.
-	if len(cmd.Deliveries) > 0 {
-		res.Error = fmt.Sprintf("the command delivers %d things to the workspace, of a kind no delivery is "+
-			"defined for yet", len(cmd.Deliveries))
-
-		return res
-	}
-
 	if cmd.Provider != "" && cmd.Provider != r.provider.Kind() {
 		res.Error = fmt.Sprintf("this node runs %s, and the command is for %s", r.provider.Kind(), cmd.Provider)
 		// A WORKSPACE'S START IS ANSWERED NEITHER: a backend of another kind cannot say
@@ -92,8 +97,6 @@ func (r *Runner) WorkspaceCommand(
 
 		return res
 	}
-
-	var err error
 
 	switch kind {
 	case nodeapi.CommandGoldenBuild:
@@ -113,9 +116,9 @@ func (r *Runner) WorkspaceCommand(
 	case nodeapi.CommandNodeFingerprint:
 		err = r.fingerprint(ctx, cmd, res.Workspace)
 	case nodeapi.CommandWorkspaceLaunch, nodeapi.CommandWorkspaceFork:
-		err = r.workspaceLaunch(ctx, kind, cmd, res.Workspace)
+		err = r.workspaceLaunch(ctx, kind, cmd, deliveries, res.Workspace)
 	case nodeapi.CommandWorkspaceResume:
-		err = r.workspaceResume(ctx, cmd, res.Workspace)
+		err = r.workspaceResume(ctx, cmd, deliveries, res.Workspace)
 	case nodeapi.CommandWorkspaceSuspend:
 		err = r.workspaceSuspend(ctx, cmd, res.Workspace)
 	case nodeapi.CommandWorkspaceView:
@@ -128,6 +131,8 @@ func (r *Runner) WorkspaceCommand(
 		err = r.workspaceDiscard(ctx, cmd)
 	case nodeapi.CommandWorkspaceFind:
 		err = r.workspaceFind(ctx, cmd, res.Workspace)
+	case nodeapi.CommandWorkspaceDeliver:
+		err = r.workspaceDeliver(ctx, cmd, deliveries)
 	default:
 		err = fmt.Errorf("unknown workspace command %q", kind)
 	}
@@ -437,7 +442,8 @@ func (r *Runner) fingerprint(ctx context.Context, cmd nodeapi.WorkspaceCommand, 
 //
 // ITS NETWORK OR NOTHING: a workspace's egress is always a list (ADR-017), so a command
 // that names none, or one whose list does not compile, starts nothing.
-func workspaceSpec(name string, cmd nodeapi.WorkspaceCommand) (provider.Spec, error) {
+func workspaceSpec(name string, cmd nodeapi.WorkspaceCommand, deliveries provider.WorkspaceDeliveries,
+) (provider.Spec, error) {
 	if cmd.Network == nil {
 		return provider.Spec{}, errors.New("a workspace's command names its network, and this one names none")
 	}
@@ -451,6 +457,7 @@ func workspaceSpec(name string, cmd nodeapi.WorkspaceCommand) (provider.Spec, er
 		WorkspaceID: cmd.Workspace, Volume: cmd.Volume, Owner: cmd.Owner,
 		Organisation: cmd.Organisation, Repository: cmd.Repository,
 		PreviewPorts: slices.Clone(cmd.Network.PreviewPorts),
+		Deliveries:   deliveries,
 	}
 
 	for _, p := range cmd.Network.Previews {
@@ -472,7 +479,8 @@ func workspaceSpec(name string, cmd nodeapi.WorkspaceCommand) (provider.Spec, er
 }
 
 func (r *Runner) workspaceLaunch(
-	ctx context.Context, kind nodeapi.CommandKind, cmd nodeapi.WorkspaceCommand, out *nodeapi.WorkspaceResult,
+	ctx context.Context, kind nodeapi.CommandKind, cmd nodeapi.WorkspaceCommand,
+	deliveries provider.WorkspaceDeliveries, out *nodeapi.WorkspaceResult,
 ) error {
 	name, err := instanceOf(cmd.Compute)
 	if err != nil {
@@ -551,7 +559,7 @@ func (r *Runner) workspaceLaunch(
 	// ASKED EVEN OF ONE THAT RUNS, because a launch is idempotent by its instance name
 	// and finishes what an earlier one did not: a restore whose checkout was never
 	// attached runs, and is no workspace until it is (#976).
-	spec, err := workspaceSpec(name, cmd)
+	spec, err := workspaceSpec(name, cmd, deliveries)
 	if err != nil {
 		r.answerFailedStart(ctx, host, name, cmd.Volume, out)
 
@@ -582,7 +590,9 @@ func (r *Runner) workspaceLaunch(
 		provider.CheckoutView{ID: cmd.View, Workspace: cmd.ViewWorkspace, Snap: cmd.ViewSnap}, cmd.Branch)
 }
 
-func (r *Runner) workspaceResume(ctx context.Context, cmd nodeapi.WorkspaceCommand, out *nodeapi.WorkspaceResult) error {
+func (r *Runner) workspaceResume(ctx context.Context, cmd nodeapi.WorkspaceCommand,
+	deliveries provider.WorkspaceDeliveries, out *nodeapi.WorkspaceResult,
+) error {
 	name, err := instanceOf(cmd.Compute)
 	if err != nil {
 		out.NothingStarted = true
@@ -603,8 +613,25 @@ func (r *Runner) workspaceResume(ctx context.Context, cmd nodeapi.WorkspaceComma
 	// A RESUME ASKED AGAIN IS STARTED ONLY ONCE ITS FORK WAS RELEASED, never because its
 	// VMM runs: a restored fork runs before it is proved unique, and one that is never
 	// proved is never released (#938).
-	if started, err := r.resumeStarted(ctx, host, name); err != nil || started {
+	started, err := r.resumeStarted(ctx, host, name)
+	if err != nil {
 		return err
+	}
+
+	// A RESUME ASKED AGAIN AND FOUND RUNNING IS ANSWERED ONLY ONCE ITS GUEST HOLDS WHAT IT
+	// CARRIES (#1001): the token is handed over as a renewal is, or the resume says it could
+	// not tell, rather than acknowledge a token the guest never got.
+	if started {
+		if deliveries.RepositoryToken == nil {
+			return nil
+		}
+
+		holder, err := capability[provider.RepositoryTokenHolder](r.provider, "renew a workspace's repository token")
+		if err != nil {
+			return err
+		}
+
+		return holder.UpdateRepositoryToken(ctx, name, cmd.Workspace, *deliveries.RepositoryToken)
 	}
 
 	if err := host.WorkspaceReady(ctx); err != nil {
@@ -623,7 +650,7 @@ func (r *Runner) workspaceResume(ctx context.Context, cmd nodeapi.WorkspaceComma
 		r.power.RestoreBeforeLaunch(ctx, cmd.Compute)
 	}
 
-	spec, err := workspaceSpec(name, cmd)
+	spec, err := workspaceSpec(name, cmd, deliveries)
 	if err != nil {
 		out.NothingStarted = true
 
@@ -786,6 +813,83 @@ func (r *Runner) workspaceDiscard(ctx context.Context, cmd nodeapi.WorkspaceComm
 	}
 
 	return host.DiscardWorkspace(ctx, cmd.Workspace, cmd.Volume, cmd.Generations)
+}
+
+// deliveriesOf is what a command delivers to a workspace's guest, as the guest's words
+// carry it: the one conversion from the wire's delivery into the guest's document.
+// Only a workspace's start and a deliver carry any, and a deliver at least one; each is
+// whole (nodeapi.WorkspaceDelivery.Check), of a kind this node defines, and a repository
+// token is one the guest's document accepts, for the workspace's own repository. Its
+// errors quote nothing of a credential.
+func deliveriesOf(kind nodeapi.CommandKind, cmd nodeapi.WorkspaceCommand) (provider.WorkspaceDeliveries, error) {
+	var out provider.WorkspaceDeliveries
+
+	carries := nodeapi.LaunchesWorkspace(kind) || kind == nodeapi.CommandWorkspaceDeliver
+
+	switch {
+	case kind == nodeapi.CommandWorkspaceDeliver && len(cmd.Deliveries) == 0:
+		return out, errors.New("the deliver names nothing to deliver")
+	case !carries && len(cmd.Deliveries) > 0:
+		return out, fmt.Errorf("the command carries %d deliveries, and only a workspace's start or a deliver "+
+			"carries any", len(cmd.Deliveries))
+	}
+
+	for _, d := range cmd.Deliveries {
+		if err := d.Check(); err != nil {
+			return provider.WorkspaceDeliveries{}, fmt.Errorf("a delivery to the workspace is refused: %w", err)
+		}
+
+		// Check admits only the kinds defined, so this is the repository token.
+		if out.RepositoryToken != nil {
+			return provider.WorkspaceDeliveries{}, errors.New("the command delivers two repository tokens")
+		}
+
+		// THE WORKSPACE'S OWN REPOSITORY ONLY: a token for another would be offered to the
+		// guest's git for a repository the workspace was never proved to write to.
+		if !strings.EqualFold(d.Repository, cmd.Repository) {
+			return provider.WorkspaceDeliveries{}, fmt.Errorf("a repository token for %s was delivered to a workspace of %s",
+				d.Repository, cmd.Repository)
+		}
+
+		tok := agentauth.RepositoryToken{Repository: d.Repository, Token: agentauth.Secret(d.Token.Reveal()),
+			Expiration: d.ExpiresAt}
+		if err := tok.Validate(); err != nil {
+			return provider.WorkspaceDeliveries{}, fmt.Errorf("a delivery to the workspace is refused: %w", err)
+		}
+
+		out.RepositoryToken = &tok
+	}
+
+	return out, nil
+}
+
+// workspaceDeliver hands a running workspace's guest its renewed repository token, and
+// nothing else of it (#1001). The backend refuses an instance that is not a workspace
+// proved unique and released.
+func (r *Runner) workspaceDeliver(ctx context.Context, cmd nodeapi.WorkspaceCommand,
+	deliveries provider.WorkspaceDeliveries,
+) error {
+	name, err := instanceOf(cmd.Compute)
+	if err != nil {
+		return err
+	}
+
+	// THE WORKSPACE IT IS FOR, which the backend holds against its own record of the
+	// instance: a token reaches only the workspace it was minted for.
+	if err := workspace.CheckID(cmd.Workspace); err != nil {
+		return fmt.Errorf("the deliver's workspace: %w", err)
+	}
+
+	holder, err := capability[provider.RepositoryTokenHolder](r.provider, "renew a workspace's repository token")
+	if err != nil {
+		return err
+	}
+
+	if deliveries.RepositoryToken == nil {
+		return errors.New("the deliver names no repository token, the one kind a running workspace is delivered")
+	}
+
+	return holder.UpdateRepositoryToken(ctx, name, cmd.Workspace, *deliveries.RepositoryToken)
 }
 
 // onStore refuses unless this node's provider says it is on store: a checkout in one

@@ -203,12 +203,25 @@ func (p *Provider) launchWorkspaceOnce(
 		return nil, err
 	}
 
+	// A VMM THE HOST RECORDED AS ANOTHER GUEST'S IS NOT THIS LAUNCH'S, to finish or to end
+	// (#1001): read before anything is torn down, opened or attached, and refused, the
+	// VMM left as it is.
+	if found {
+		if err := p.ownedByWorkspace(spec.Name, spec.Workspace.WorkspaceID); err != nil {
+			return nil, err
+		}
+	}
+
 	if !found {
 		// THE RESTORE ATTACHES NOTHING: its VMM's slots are the golden's empty
 		// placeholders, and the checkout replaces one below.
+		// NOR IS IT HANDED A CREDENTIAL: it runs before the fork is proved unique, and its
+		// metadata names what is delivered by kind alone (#1001); the token is merged once
+		// the fork is recorded proved and released, below.
 		restore := spec
 		ws := *spec.Workspace
 		ws.Volume = ""
+		ws.Deliveries = ws.Deliveries.Withheld()
 		restore.Workspace = &ws
 
 		if inst, err = p.Restore(ctx, restore, snapshot, want); err != nil {
@@ -250,7 +263,13 @@ func (p *Provider) launchWorkspaceOnce(
 		}
 	}
 
-	if err := p.attachCheckout(ctx, spec.Name, spec.Workspace.Volume); err != nil {
+	if err := p.attachCheckout(ctx, spec.Name, spec.Workspace.Volume, spec.Workspace.WorkspaceID,
+		spec.Workspace.Deliveries); err != nil {
+		// ANOTHER WORKSPACE'S VMM IS NOT THIS LAUNCH'S TO END: it is refused and left as it is.
+		if errors.Is(err, errNotThisWorkspace) {
+			return nil, err
+		}
+
 		unproved := errors.Is(err, errNeverReleased) || errors.Is(err, errNeverProved)
 
 		if derr := p.destroyNeverAttached(context.WithoutCancel(ctx), spec.Name, unproved); derr != nil {
@@ -269,6 +288,35 @@ func (p *Provider) launchWorkspaceOnce(
 	}
 
 	return inst, nil
+}
+
+// errNotThisWorkspace refuses to finish, or end, a VMM the host recorded as another
+// workspace's.
+var errNotThisWorkspace = errors.New("the microVM is recorded as another workspace's")
+
+// ownedByWorkspace refuses a jail its own record names as another workspace's. Only a
+// record that names one is judged: a jail with no record, or one whose restore has not
+// yet recorded its workspace (claimResources writes the uid and tap first), is this
+// launch's own half-made restore as far as anything here can tell, and is torn down and
+// restored afresh as before. A job's jail is named by its lease, never a compute, so a
+// workspace's launch cannot name one.
+func (p *Provider) ownedByWorkspace(name, workspaceID string) error {
+	j, err := p.jailOf(name)
+	if err != nil {
+		return err
+	}
+
+	res, err := resourcesOf(j)
+	if err != nil {
+		return err
+	}
+
+	if res.Workspace != nil && res.Workspace.WorkspaceID != "" && res.Workspace.WorkspaceID != workspaceID {
+		return fmt.Errorf("firecracker: %s is recorded as workspace %s's microVM, not %s: %w", name,
+			bounded(res.Workspace.WorkspaceID), bounded(workspaceID), errNotThisWorkspace)
+	}
+
+	return nil
 }
 
 // errNeverReleased refuses to finish a fork whose release from its hold was never
@@ -372,11 +420,14 @@ func (p *Provider) vmmNeverStartedOrExited(j jail) bool {
 //     attachment (CheckoutDevice), unless that record and the slot both already say
 //     so: the device node is renamed into the slot before the PATCH, so a slot that
 //     holds the device proves nothing about what the VMM has open;
+//   - its deliveries handed over (#1001), the fork proved unique and released;
 //   - and only then the guest told.
 //
 // AN ATTACHED CHECKOUT IS FINISHED WITHOUT THE STORE: a re-asked launch of a fork whose
-// recorded attachment the slot still holds only tells the guest again.
-func (p *Provider) attachCheckout(ctx context.Context, name, volume string) error {
+// recorded attachment the slot still holds only delivers and tells the guest again.
+func (p *Provider) attachCheckout(ctx context.Context, name, volume, workspaceID string,
+	deliveries provider.WorkspaceDeliveries,
+) error {
 	volumes, err := p.workspaceVolumes()
 	if err != nil {
 		return err
@@ -396,6 +447,12 @@ func (p *Provider) attachCheckout(ctx context.Context, name, volume string) erro
 	switch {
 	case res.Workspace == nil:
 		return fmt.Errorf("firecracker: %s is not a workspace's microVM", name)
+	case res.Workspace.WorkspaceID != "" && res.Workspace.WorkspaceID != workspaceID:
+		// ANOTHER WORKSPACE'S VMM, BY THE HOST'S OWN RECORD (#1001): asked before its
+		// network is opened or any volume is touched, so a command that pairs one
+		// workspace's compute with another's checkout maps nothing into it.
+		return fmt.Errorf("firecracker: %s is recorded as workspace %s's microVM, not %s: %w", name,
+			bounded(res.Workspace.WorkspaceID), bounded(workspaceID), errNotThisWorkspace)
 	case res.Checkout != "" && res.Checkout != volume:
 		return fmt.Errorf("firecracker: %s holds the checkout %s, not %s", name, bounded(res.Checkout), volume)
 	case res.CheckoutDevice == "" && !res.Released:
@@ -456,6 +513,18 @@ func (p *Provider) attachCheckout(ctx context.Context, name, volume string) erro
 		res.CheckoutMarked = true
 
 		if err := p.writeResources(j, res); err != nil {
+			return err
+		}
+	}
+
+	// THE DELIVERY STAGE'S CREDENTIALS, BEFORE THE GUEST IS TOLD ITS CHECKOUT (#1001): the
+	// fork was checked proved unique and released above, under this hold of the lease's
+	// lock, and its agent touches nothing of the workspace until checkout-bytes, so a token
+	// is in place before anything could ask for it. A merge that fails is could-not-tell:
+	// the checkout is marked, so the fork is left running, and the launch asked again
+	// delivers it again.
+	if tok := deliveries.RepositoryToken; tok != nil {
+		if err := p.repositoryTokenLocked(ctx, j, res, workspaceID, *tok); err != nil {
 			return err
 		}
 	}
