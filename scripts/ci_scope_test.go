@@ -459,7 +459,7 @@ func TestCIScopeMapsEachPathToItsFamilies(t *testing.T) {
 		{"internal/lifeops/unit.go", families(append([]string{"postgres", "replay"}, application...)...)},
 		// test-postgres runs these packages' tests against a real server, so a
 		// test-only change to one selects it too.
-		{"internal/deployarchive/dump_test.go", families(append([]string{"postgres"}, application...)...)},
+		{"internal/deployarchive/dump_test.go", families(append([]string{"postgres", "replay"}, application...)...)},
 		{"internal/pgdump/pgdump_test.go", families(append([]string{"postgres"}, application...)...)},
 		{"internal/e2e/restore_test.go", families(append([]string{"postgres"}, application...)...)},
 		{"internal/e2e/lifecycle_test.go", families(application...)},

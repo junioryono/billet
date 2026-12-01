@@ -261,8 +261,11 @@ func TestAbandonClearsAFenceLeftWithNoJournal(t *testing.T) {
 		t.Fatalf("stage the fence: %v", err)
 	}
 
+	// The same command with --abandon added, its key archive gone since: an abandon
+	// reads none, so it is not refused for one.
 	if err := cmdLocalRestore(t.Context(), processEnv(), []string{
 		"--config", tgt.configPath, "--from", archive, "--abandon",
+		"--sealing-keys", filepath.Join(t.TempDir(), "sealing-keys-gone"),
 	}); err != nil {
 		t.Fatalf("billet local restore --abandon: %v", err)
 	}
