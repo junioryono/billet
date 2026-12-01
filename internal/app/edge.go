@@ -23,6 +23,7 @@ import (
 	"github.com/junioryono/billet/internal/github"
 	"github.com/junioryono/billet/internal/jobrecord"
 	"github.com/junioryono/billet/internal/mcp"
+	"github.com/junioryono/billet/internal/nodeplane"
 	"github.com/junioryono/billet/internal/oidc"
 	"github.com/junioryono/billet/internal/version"
 	"github.com/junioryono/billet/internal/webauth"
@@ -60,7 +61,10 @@ func (e *ServingEdge) Addr() net.Addr { return e.addr }
 // destination whose address cannot be read does not: scheduling matters more than
 // sign-in. Its address in use, its certificate or a secret unreadable is logged at
 // Error, and nothing listens; `billet check` reports the same before a start.
-func (c *Controller) ServeEdge(ctx context.Context) (*ServingEdge, error) {
+//
+// A WORKSPACE'S PREVIEWS are served on the edge's listener when server.edge.previews
+// names their domain, reached through the wire's relay channels (ADR-040).
+func (c *Controller) ServeEdge(ctx context.Context, wire *ServingWire) (*ServingEdge, error) {
 	if !c.held() {
 		return nil, errors.New("app: the edge is served only by the controller")
 	}
@@ -70,7 +74,13 @@ func (c *Controller) ServeEdge(ctx context.Context) (*ServingEdge, error) {
 		return &ServingEdge{}, nil
 	}
 
-	served, err := serveEdge(ctx, cp.cfg, cp.allocator, cp.steering, os.Getenv, slog.Default(), c.loops.Background)
+	var plane *nodeplane.Plane
+	if wire != nil {
+		plane = wire.Plane()
+	}
+
+	served, err := serveEdge(ctx, cp.cfg, cp.allocator, plane, cp.steering, os.Getenv, slog.Default(),
+		c.loops.Background)
 	if err != nil {
 		slog.Error("the edge is not served: sign-in and the API are unavailable until it is fixed and the "+
 			"control plane restarted", "error", err)
@@ -83,8 +93,8 @@ func (c *Controller) ServeEdge(ctx context.Context) (*ServingEdge, error) {
 
 // serveEdge builds the edge from cfg over the allocator, binds it, and runs it
 // and its loops through background until their context ends.
-func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, steering Steering,
-	getenv func(string) string, log *slog.Logger, background func(string, func(context.Context)),
+func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, plane *nodeplane.Plane,
+	steering Steering, getenv func(string) string, log *slog.Logger, background func(string, func(context.Context)),
 ) (*ServingEdge, error) {
 	e := cfg.Server.Edge
 	bound := steering.EdgeListener
@@ -94,13 +104,20 @@ func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, stee
 		return nil, err
 	}
 
-	var tlsConfig *tls.Config
-	if e.TLS != nil {
-		cert, err := loadEdgeCertificate(e.TLS)
-		if err != nil {
-			return nil, err
+	var previews *edgePreviews
+	if e.Previews != nil {
+		if plane == nil {
+			return nil, errors.New("server.edge.previews: no node wire is served to reach a workspace through")
 		}
-		tlsConfig = &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}}
+
+		previews = newEdgePreviews(a, plane, cfg.Server.Workspaces, log)
+		opts.Previews = &edge.PreviewOptions{Domain: e.Previews.Domain, Parse: e.ParsePreviewHost,
+			Origin: e.PreviewOrigin, Source: previews}
+	}
+
+	tlsConfig, err := edgeTLS(e)
+	if err != nil {
+		return nil, err
 	}
 
 	srv, err := edge.New(ctx, opts)
@@ -147,6 +164,10 @@ func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, stee
 	})
 	background("edge session watch", srv.Watch)
 	background("edge session sweep", srv.Sweep)
+
+	if previews != nil {
+		background("edge preview bindings", previews.Run)
+	}
 
 	log.Info("serving the edge", "listen", ln.Addr().String(), "origin", e.Origin(), "tls", tlsConfig != nil)
 
@@ -251,23 +272,56 @@ func edgeSecret(where, env, file string, getenv func(string) string) (string, er
 	return v, nil
 }
 
-// loadEdgeCertificate reads the edge's certificate and key, refusing a key file
-// readable beyond its owner.
-func loadEdgeCertificate(t *config.EdgeTLSConfig) (tls.Certificate, error) {
+// edgeTLS is the edge's TLS, nil when it serves none: its own certificate, and a
+// preview's wildcard certificate for a name under the preview domain, chosen by SNI.
+func edgeTLS(e *config.EdgeConfig) (*tls.Config, error) {
+	if e.TLS == nil {
+		return nil, nil //nolint:nilnil // no TLS is served, which a proxy in front terminates
+	}
+
+	cert, err := loadEdgeCertificate("server.edge.tls", e.TLS)
+	if err != nil {
+		return nil, err
+	}
+
+	if e.Previews == nil || e.Previews.TLS == nil {
+		return &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}}, nil
+	}
+
+	previewCert, err := loadEdgeCertificate("server.edge.previews.tls", e.Previews.TLS)
+	if err != nil {
+		return nil, err
+	}
+
+	suffix := "." + e.Previews.Domain
+
+	return &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: func(hello *tls.ClientHelloInfo,
+	) (*tls.Certificate, error) {
+		if strings.HasSuffix(strings.ToLower(hello.ServerName), suffix) {
+			return &previewCert, nil
+		}
+
+		return &cert, nil
+	}}, nil
+}
+
+// loadEdgeCertificate reads a certificate and key the edge serves, refusing a key file
+// readable beyond its owner. where names them in a refusal.
+func loadEdgeCertificate(where string, t *config.EdgeTLSConfig) (tls.Certificate, error) {
 	key, err := readCredentialFile(t.KeyFile, 1<<20)
 	if err != nil {
-		return tls.Certificate{}, fmt.Errorf("server.edge.tls.key_file: %w", err)
+		return tls.Certificate{}, fmt.Errorf("%s.key_file: %w", where, err)
 	}
 
 	certPEM, err := os.ReadFile(t.CertFile)
 	if err != nil {
-		return tls.Certificate{}, fmt.Errorf("server.edge.tls.cert_file: %w", err)
+		return tls.Certificate{}, fmt.Errorf("%s.cert_file: %w", where, err)
 	}
 
 	cert, err := tls.X509KeyPair(certPEM, []byte(key))
 	if err != nil {
-		return tls.Certificate{}, errors.New("server.edge.tls: the certificate and key are not a pair this " +
-			"control plane can serve")
+		return tls.Certificate{}, fmt.Errorf("%s: the certificate and key are not a pair this control plane can "+
+			"serve", where)
 	}
 
 	return cert, nil

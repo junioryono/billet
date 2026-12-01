@@ -44,6 +44,9 @@ type EdgeConfig struct {
 	// OIDC names the issuers whose tokens the edge accepts, and through which it
 	// may sign people in.
 	OIDC []EdgeOIDCIssuer `yaml:"oidc,omitempty"`
+	// Previews is the domain workspaces' previews are served on, each port of each
+	// workspace an origin of its own (ADR-040). Absent, no preview is served.
+	Previews *EdgePreviewsConfig `yaml:"previews,omitempty"`
 	// Tokens turns on the edge's own authorisation server and its MCP endpoint
 	// (#517): a person signed in with GitHub approves a client (billet's command
 	// line, or an MCP client), which then holds bearer tokens billet minted that act
@@ -239,6 +242,7 @@ func (c *Config) validateEdge() []error {
 	}
 
 	errs = append(errs, c.oidcErrors(e.OIDC)...)
+	errs = append(errs, e.previewErrors()...)
 	errs = append(errs, e.tokensErrors()...)
 
 	return errs

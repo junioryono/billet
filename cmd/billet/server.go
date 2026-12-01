@@ -191,7 +191,7 @@ func serveControlPlane(
 	// THE EDGE, ON THE CONTROLLER ONLY: a session is a ledger write the claim's
 	// fence holds. Before scheduling, so a person can sign in to watch the first
 	// jobs; nothing schedules through it, so it takes and gives no proof.
-	if _, err := ctl.ServeEdge(ctx); err != nil {
+	if _, err := ctl.ServeEdge(ctx, wire); err != nil {
 		return err
 	}
 

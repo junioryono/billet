@@ -144,7 +144,7 @@ func (c *assembled) schedule(t *testing.T, opts app.ScheduleOptions) *app.Schedu
 	}
 
 	// THE EDGE, WHERE runServer SERVES IT: nothing without server.edge.
-	c.edge, err = c.ctl.ServeEdge(t.Context())
+	c.edge, err = c.ctl.ServeEdge(t.Context(), c.wire)
 	if err != nil {
 		t.Fatalf("ServeEdge: %v", err)
 	}
