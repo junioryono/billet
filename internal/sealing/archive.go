@@ -237,6 +237,9 @@ func Collect(dir, deployment string, want []Want) (KeyFiles, []ArchiveKey, []str
 	return newKeyFiles(files), entries, missing, nil
 }
 
+// ErrNothingHeld is an archive of keys none of which is held here.
+var ErrNothingHeld = errors.New("sealing: no key to archive is held here")
+
 // WriteArchive writes the keys want names, read from dir, into an archive named for
 // the set under parent, which it creates 0700, and answers its path, whether this
 // call wrote it, and the keys it left out as missing (Collect). An archive of the same
@@ -255,7 +258,7 @@ func WriteArchive(inst durablefile.Installer, dir, deployment string, want []Wan
 	}
 
 	if len(entries) == 0 {
-		return "", false, missing, errors.New("sealing: no key to archive is held here")
+		return "", false, missing, ErrNothingHeld
 	}
 
 	// THE MANIFEST IS RENDERED AND BOUNDED BEFORE ANYTHING IS WRITTEN: one a reader

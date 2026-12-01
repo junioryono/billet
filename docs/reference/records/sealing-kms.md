@@ -25,6 +25,7 @@ Nothing else in the account was made or changed.
 
 ## What this does not show
 
+- The client as it merged. The run measured the provider as it stood at commit `39e4bf681`; review after it added the client's ARN and partition rule, its refusal of a redirect, the reduction of what an answer or a credential source wrote to fixed words, and fresh storage for each attempt's answer. Each is tested against a fake that records what it is sent; none was measured against KMS again, because the role is deleted and the key is pending deletion. A re-measurement needs a new key.
 - A rotation between two keys in KMS, which needs a second key.
 - How long KMS took to answer, and its rate limits under many opens. billet asks KMS for every open (ADR-039), so a busy deployment's cost and latency are unmeasured.
 - A key in another region than the controller's, or in another account.

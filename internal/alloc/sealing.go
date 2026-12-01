@@ -138,10 +138,13 @@ type SealingKey struct {
 	CreatedAt   string
 	RetiredAt   string
 	// Wraps is how many data keys the ledger holds wrapped under the key, read by
-	// SealingKeysInUse with the registry (SealingKeys leaves it zero): what decides
-	// whether values wait on it, whatever its state says, since a ledger writer can
-	// put a data key back under a retired key.
+	// SealingKeysInUse with the registry: what decides whether values wait on it,
+	// whatever its state says, since a ledger writer can put a data key back under a
+	// retired key. Only when UseKnown; SealingKeys does not read it.
 	Wraps int
+	// UseKnown is a key whose Wraps was read. Its zero value is the safe one: a key
+	// whose use was not read is taken to be waited on.
+	UseKnown bool
 }
 
 // DataKey is an owner's data key within its domain, still wrapped.
@@ -197,6 +200,7 @@ func (a *Allocator) SealingKeys(ctx context.Context) ([]SealingKey, error) {
 	return out, err
 }
 
+// sealingKeysOf is rows as SealingKeys, each with its use when wraps is not nil.
 func sealingKeysOf(rows []ledgerdb.SealingKey, wraps map[string]int) []SealingKey {
 	out := make([]SealingKey, 0, len(rows))
 
@@ -205,7 +209,7 @@ func sealingKeysOf(rows []ledgerdb.SealingKey, wraps map[string]int) []SealingKe
 
 		out = append(out, SealingKey{ID: r.ID, Provider: SealingProvider(r.Provider), Ref: r.Ref,
 			Fingerprint: r.Fingerprint, State: SealingKeyState(r.State), CreatedBy: r.CreatedBy,
-			CreatedAt: r.CreatedAt, RetiredAt: r.RetiredAt, Wraps: wraps[r.ID]})
+			CreatedAt: r.CreatedAt, RetiredAt: r.RetiredAt, Wraps: wraps[r.ID], UseKnown: wraps != nil})
 	}
 
 	return out

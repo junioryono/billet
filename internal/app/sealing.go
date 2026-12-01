@@ -180,17 +180,21 @@ func PeekArchivedSealingKeys(ctx context.Context, dir string) ([]alloc.SealingKe
 }
 
 // WaitedOn reports whether values wait on k: it is current or previous, or a data key
-// is still wrapped under it, whatever its state says. A retired key nothing is wrapped
-// under is the only one a backup or a report may pass over.
+// is still wrapped under it, whatever its state says, or its use was not read. A
+// retired key read to wrap nothing is the only one a backup or a report may pass over.
 func WaitedOn(k alloc.SealingKey) bool {
-	return k.State != alloc.SealingKeyRetired || k.Wraps > 0
+	return k.State != alloc.SealingKeyRetired || !k.UseKnown || k.Wraps > 0
 }
+
+// KeysOfRecords is a registry read outside the allocator (a peek, a dump's snapshot)
+// as the allocator's keys, each with its use.
+func KeysOfRecords(records []state.SealingKeyRecord) []alloc.SealingKey { return keysOf(records) }
 
 func keysOf(records []state.SealingKeyRecord) []alloc.SealingKey {
 	keys := make([]alloc.SealingKey, 0, len(records))
 	for _, r := range records {
 		keys = append(keys, alloc.SealingKey{ID: r.ID, Provider: alloc.SealingProvider(r.Provider), Ref: r.Ref,
-			Fingerprint: r.Fingerprint, State: alloc.SealingKeyState(r.State), Wraps: r.Wraps})
+			Fingerprint: r.Fingerprint, State: alloc.SealingKeyState(r.State), Wraps: r.Wraps, UseKnown: true})
 	}
 
 	return keys
@@ -728,8 +732,9 @@ func (r SealingKeysReport) Blocking() []SealingKeyFile {
 	missing := r.Missing()
 	for i := range missing {
 		// NARROWER THAN WaitedOn, which a backup applies to what it may not leave out: a
-		// missing previous key that wraps nothing blocks no value.
-		if missing[i].Key.State == alloc.SealingKeyCurrent || missing[i].Key.Wraps > 0 {
+		// missing previous key read to wrap nothing blocks no value. One whose use was
+		// not read blocks.
+		if k := missing[i].Key; k.State == alloc.SealingKeyCurrent || !k.UseKnown || k.Wraps > 0 {
 			out = append(out, missing[i])
 		}
 	}
@@ -900,7 +905,16 @@ func ArchiveSealingKeys(keys []alloc.SealingKey, identityDir, deployment, parent
 		want = append(want, sealing.Want{ID: k.ID, Fingerprint: k.Fingerprint, Required: WaitedOn(*k)})
 	}
 
-	return sealing.WriteArchive(durablefile.Installer{}, sealing.Dir(identityDir), deployment, want, parent, now)
+	path, written, missing, err := sealing.WriteArchive(durablefile.Installer{}, sealing.Dir(identityDir),
+		deployment, want, parent, now)
+
+	// NOTHING HELD AND NOTHING WAITED ON is nothing to archive, never a failure: a
+	// deployment whose key files are all retired and destroyed has no archive to keep.
+	if errors.Is(err, sealing.ErrNothingHeld) && !slices.ContainsFunc(keys, WaitedOn) {
+		return "", false, missing, nil
+	}
+
+	return path, written, missing, err
 }
 
 // ImportSealingKeys installs a verified key archive's keys under identityDir, each

@@ -19,6 +19,7 @@ import (
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/deployarchive"
 	"github.com/junioryono/billet/internal/durablefile"
+	"github.com/junioryono/billet/internal/pgdump"
 	"github.com/junioryono/billet/internal/sealing"
 	"github.com/junioryono/billet/internal/state"
 )
@@ -554,7 +555,7 @@ func TestTheKeysArePlacedAgainBeforeTheyAreWritten(t *testing.T) {
 
 	keysTo := filepath.Join(collection, "keys")
 
-	err = backupSealingKeys(t.Context(), processEnv(), cfg, db, f.deployment, dest, keysTo)
+	err = backupSealingKeys(t.Context(), processEnv(), cfg, db, f.deployment, dest, keysTo, nil)
 	if !errors.Is(err, app.ErrKeyArchivePlacement) {
 		t.Errorf("keys beside the ledger's archive, never judged before: %v, want the refusal", err)
 	}
@@ -572,7 +573,7 @@ func TestTheKeysArePlacedAgainBeforeTheyAreWritten(t *testing.T) {
 	stored.Server = &server
 
 	if err := backupSealingKeys(t.Context(), processEnv(), &stored, db, f.deployment, dest,
-		filepath.Join(t.TempDir(), "keys")); !errors.Is(err, app.ErrSealingKeysNotHere) {
+		filepath.Join(t.TempDir(), "keys"), nil); !errors.Is(err, app.ErrSealingKeysNotHere) {
 		t.Errorf("a backup's keys under the store identity backend: %v, want ErrSealingKeysNotHere", err)
 	}
 
@@ -600,7 +601,7 @@ func TestTheKeysArePlacedAgainBeforeTheyAreWritten(t *testing.T) {
 	elsewhere := filepath.Join(t.TempDir(), "keys")
 
 	if err := backupSealingKeys(t.Context(), processEnv(), cfg, db, f.deployment, empty,
-		elsewhere); err == nil || !strings.Contains(err.Error(), "holds no copy of the SQLite ledger") {
+		elsewhere, nil); err == nil || !strings.Contains(err.Error(), "holds no copy of the SQLite ledger") {
 		t.Errorf("a SQLite archive with no copy of its ledger: %v, want it refused", err)
 	}
 
@@ -1665,7 +1666,7 @@ func TestALedgerWhoseKeysAreInKMSNeedsNoKeyArchive(t *testing.T) {
 		t.Fatalf("PeekDeploymentID: %v", err)
 	}
 
-	if err := backupSealingKeys(t.Context(), processEnv(), cfg, db, deployment, inside, ""); !errors.Is(err,
+	if err := backupSealingKeys(t.Context(), processEnv(), cfg, db, deployment, inside, "", nil); !errors.Is(err,
 		app.ErrKeyArchivePlacement) {
 		t.Errorf("a KMS-only ledger's archive judged after the dump among the key archives: %v, want the refusal",
 			err)
@@ -1813,7 +1814,8 @@ func TestAKeyFileShreddedAfterAMoveIntoKMSNeedsNoArchive(t *testing.T) {
 		t.Fatalf("a backup after the key file was shredded: %v\n%s", err, out.String())
 	}
 
-	if !strings.Contains(out.String(), "retired key "+keyID+" wraps nothing; no key archive is needed") {
+	if !strings.Contains(out.String(), "no key archive is needed") ||
+		!strings.Contains(out.String(), "retired key "+keyID+" is held by no file here, and wraps nothing") {
 		t.Errorf("the backup said:\n%s", out.String())
 	}
 
@@ -1834,7 +1836,7 @@ func TestAKeyFileShreddedAfterAMoveIntoKMSNeedsNoArchive(t *testing.T) {
 	defer func() { _ = db.Close() }()
 
 	if err := backupSealingKeys(t.Context(), processEnv(), &stored, db, f.deployment, dest,
-		filepath.Join(t.TempDir(), "keys")); err != nil {
+		filepath.Join(t.TempDir(), "keys"), nil); err != nil {
 		t.Errorf("the same backup under the store identity backend: %v", err)
 	}
 }
@@ -1858,5 +1860,60 @@ func TestABackupRefusesDangling(t *testing.T) {
 		filepath.Join(t.TempDir(), "backup"), "--sealing-keys-to", filepath.Join(t.TempDir(), "keys"),
 		"--no-upload"}); err == nil || !strings.Contains(err.Error(), "ffffffffffffffffffffffffffffffff") {
 		t.Errorf("a backup of a ledger with a data key under an unregistered key: %v, want it refused", err)
+	}
+}
+
+// A POSTGRESQL BACKUP'S KEYS ARE JUDGED FROM ITS DUMP'S OWN SNAPSHOT, never the live
+// ledger's: a retirement after the dump does not let a key the dump still needs be
+// left out, and a ledger whose live keys are all held is still refused a key archive
+// the dump's ledger needs and this host does not hold.
+func TestAPostgresBackupsKeysAreJudgedFromItsDump(t *testing.T) {
+	f := newBackupFixture(t, true)
+	sealedSecret(t, f, "v")
+
+	cfg, err := config.Load(f.configPath)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+
+	db, err := openStateAdmin(t.Context(), cfg)
+	if err != nil {
+		t.Fatalf("openStateAdmin: %v", err)
+	}
+
+	defer func() { _ = db.Close() }()
+
+	// THE CONFIG NAMES A POSTGRESQL LEDGER, so the archive holds no SQLite copy and
+	// the dump's snapshot is what the keys are judged from.
+	stored := *cfg
+	server := *cfg.Server
+	server.State = &config.StateConfig{Backend: config.StatePostgres}
+	stored.Server = &server
+
+	dest := filepath.Join(t.TempDir(), "backup")
+	if err := os.Mkdir(dest, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	const gone = "cccccccccccccccccccccccccccccccc"
+
+	k, err := sealing.NewKey()
+	if err != nil {
+		t.Fatalf("NewKey: %v", err)
+	}
+
+	dumped := &pgdump.Dumped{SealingRead: true, SealingKeys: []state.SealingKeyRecord{{ID: gone,
+		Provider: "local", Fingerprint: sealing.Fingerprint(f.deployment, gone, k), State: "retired", Wraps: 1}}}
+
+	if err := backupSealingKeys(t.Context(), processEnv(), &stored, db, f.deployment, dest,
+		filepath.Join(t.TempDir(), "keys"), dumped); !errors.Is(err, sealing.ErrKeyAbsent) {
+		t.Errorf("a dump whose ledger needs a key this host does not hold: %v, want ErrKeyAbsent", err)
+	}
+
+	dumped.SealingKeys, dumped.SealingDangling = nil, []string{gone}
+
+	if err := backupSealingKeys(t.Context(), processEnv(), &stored, db, f.deployment, dest,
+		filepath.Join(t.TempDir(), "keys"), dumped); err == nil || !strings.Contains(err.Error(), gone) {
+		t.Errorf("a dump whose data keys name a key it does not register: %v, want it refused", err)
 	}
 }

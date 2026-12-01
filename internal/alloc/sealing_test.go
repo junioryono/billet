@@ -889,6 +889,22 @@ func TestTheRegistryCarriesWhatWaitsOnEachKey(t *testing.T) {
 	wraps := map[SealingKeyState]int{}
 	for i := range keys {
 		wraps[keys[i].State] = keys[i].Wraps
+
+		if !keys[i].UseKnown {
+			t.Errorf("key %s read with its use says its use is not known", keys[i].ID)
+		}
+	}
+
+	// THE PLAIN REGISTRY DOES NOT READ ANY KEY'S USE, and says so.
+	plain, err := a.SealingKeys(t.Context())
+	if err != nil {
+		t.Fatalf("SealingKeys: %v", err)
+	}
+
+	for i := range plain {
+		if plain[i].UseKnown {
+			t.Errorf("key %s read without its use says it is known", plain[i].ID)
+		}
 	}
 
 	if wraps[SealingKeyCurrent] != 2 || wraps[SealingKeyPrevious] != 1 {

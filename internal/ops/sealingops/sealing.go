@@ -513,9 +513,17 @@ func keyExport(ctx context.Context, env cli.Env, args []string) error {
 	}
 	defer closeDB()
 
-	keys, err := a.SealingKeys(ctx)
+	// WHAT EACH KEY WRAPS, read with the registry: an export requires every key a data
+	// key still names, a retired one included, and refuses a ledger whose data keys
+	// name a key it does not register.
+	keys, dangling, err := a.SealingKeysInUse(ctx)
 	if err != nil {
 		return err
+	}
+
+	if len(dangling) > 0 {
+		return fmt.Errorf("the ledger wraps data keys under %d keys it does not register (%s): no key archive can "+
+			"hold what opens them", len(dangling), strings.Join(dangling, ", "))
 	}
 
 	path, written, missing, err := app.ArchiveSealingKeys(keys, cfg.Server.IdentityDir, deployment, parent,

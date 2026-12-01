@@ -291,7 +291,7 @@ func runLocalBackup(ctx context.Context, env cli.Env, o backupOptions) error {
 	// THE KEYS BESIDE THE LEDGER, NEVER IN ITS ARCHIVE, under the exclusion this
 	// backup already holds. A failure here is reported after the ledger's archive is
 	// safe and sent, as a missing ledger is.
-	keysErr := backupSealingKeys(ctx, env, cfg, db, deployment, dest, keysTo)
+	keysErr := backupSealingKeys(ctx, env, cfg, db, deployment, dest, keysTo, src.dumped)
 
 	// AFTER THE LOCAL ARCHIVE IS WRITTEN AND VERIFIED, and never instead of it.
 	// A backup nobody can see is not one, so the directory is always there before
@@ -379,8 +379,11 @@ func sealingKeysDestination(given, dest, identityDir string) (string, error) {
 // a registry only gains keys, so that set holds every key the dump names, and a key
 // retired since is archived from among the retired keys, where its retirement moved
 // it; ADR-039 names the one left out, whose retired file was removed by hand.
+//
+// dumped is what a PostgreSQL dump read of the keys in its own snapshot, nil for a
+// SQLite ledger, whose keys are read from its copy in the archive.
 func backupSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, db *state.DB, deployment, dest,
-	keysTo string,
+	keysTo string, dumped *pgdump.Dumped,
 ) error {
 	keys, dangling, archived, err := app.PeekArchivedSealingKeys(ctx, dest)
 	if err != nil {
@@ -394,7 +397,15 @@ func backupSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, db 
 			"from", dest)
 	}
 
-	if !archived {
+	switch {
+	case archived:
+	case dumped != nil && dumped.SealingRead:
+		// THE DUMP'S OWN SNAPSHOT: what the archive's ledger needs, never the live
+		// ledger's, which a rotation and a retirement since the dump have moved on.
+		keys, dangling = app.KeysOfRecords(dumped.SealingKeys), dumped.SealingDangling
+	default:
+		// NO LEDGER IN THE ARCHIVE (an identity-only one) or one older than the
+		// registry: the live ledger's keys, each with its use, are what there is.
 		a, err := app.NewAllocator(cfg, db)
 		if err != nil {
 			return fmt.Errorf("read the sealing keys: %w", err)
@@ -433,8 +444,10 @@ func backupSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, db 
 
 	// ONLY A KEY VALUES WAIT ON NEEDS AN ARCHIVE: a deployment that moved into KMS,
 	// retired its key file and destroyed it (the shred procedure) has nothing left to
-	// carry, under either identity backend.
-	if !slices.ContainsFunc(keys, app.WaitedOn) {
+	// carry. Where key files are refused, or nowhere was given to put them, that is
+	// decided from the registry alone; otherwise the retired files still here are
+	// archived as before, and none being here is no failure.
+	if !slices.ContainsFunc(keys, app.WaitedOn) && (app.SealingKeysHere(cfg) != nil || keysTo == "") {
 		for i := range keys {
 			fmt.Fprintf(env.Stdout, "note     retired key %s wraps nothing; no key archive is needed for it\n",
 				keys[i].ID)
@@ -464,9 +477,13 @@ func backupSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, db 
 		return fmt.Errorf("archive the sealing keys: %w", err)
 	}
 
-	if written {
+	switch {
+	case path == "":
+		fmt.Fprintf(env.Stdout, "keys     no key archive is needed: every key file the ledger names is retired, "+
+			"wraps nothing, and is held by no file here\n")
+	case written:
 		fmt.Fprintf(env.Stdout, "keys     wrote %s, apart from the ledger's archive\n", path)
-	} else {
+	default:
 		fmt.Fprintf(env.Stdout, "keys     %s already holds these keys\n", path)
 	}
 
@@ -484,6 +501,9 @@ func backupSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, db 
 type ledgerCopy struct {
 	snapshot func(context.Context, string) error
 	dump     func(context.Context, string) (deployarchive.LedgerDump, error)
+	// dumped is what the dump read of the ledger's sealing keys in its own snapshot,
+	// set once dump has run.
+	dumped *pgdump.Dumped
 	// external is an identity-only archive's description of the ledger, taken
 	// only when this host cannot run pg_dump; clientErr says why.
 	external  *deployarchive.ExternalLedger
@@ -554,6 +574,8 @@ func ledgerSource(ctx context.Context, cfg *config.Config, db *state.DB) (ledger
 		}, nil
 	}
 
+	dumped := &pgdump.Dumped{}
+
 	dump := func(ctx context.Context, dest string) (deployarchive.LedgerDump, error) {
 		// THE IDENTITY DIRECTORY'S FENCE IS HONOURED, as SnapshotInto honours
 		// its handle's: a ledger an upgrade or a restore has closed is not copied.
@@ -561,6 +583,8 @@ func ledgerSource(ctx context.Context, cfg *config.Config, db *state.DB) (ledger
 		if err != nil {
 			return deployarchive.LedgerDump{}, err
 		}
+
+		*dumped = d
 
 		out := d.LedgerDump()
 		// THE VARIABLE'S NAME, NEVER ITS VALUE. A DSN carries a password and this
@@ -570,7 +594,7 @@ func ledgerSource(ctx context.Context, cfg *config.Config, db *state.DB) (ledger
 		return out, nil
 	}
 
-	return ledgerCopy{dump: dump}, nil
+	return ledgerCopy{dump: dump, dumped: dumped}, nil
 }
 
 // noteWorkspacesKeys says, one line a target, that a workspaces App's key is not in

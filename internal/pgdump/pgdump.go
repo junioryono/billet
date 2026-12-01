@@ -51,6 +51,11 @@ type Dumped struct {
 	// Migrations and Binding are the ledger's, in the dump's own snapshot.
 	Migrations []state.AppliedMigration
 	Binding    string
+	// SealingKeys, SealingDangling and SealingRead are the ledger's sealing-key
+	// registry and its use, in the dump's own snapshot (state.LedgerSnapshot).
+	SealingKeys     []state.SealingKeyRecord
+	SealingDangling []string
+	SealingRead     bool
 }
 
 // Client runs pg_dump and pg_restore against one ledger.
@@ -147,6 +152,7 @@ func (c *Client) Dump(ctx context.Context, fenceDir, dest string) (Dumped, error
 		out = Dumped{
 			Database: snap.Database, Schema: snap.Schema, ServerVersion: snap.ServerVersion,
 			DumpVersion: major, Migrations: snap.Migrations, Binding: snap.Binding,
+			SealingKeys: snap.SealingKeys, SealingDangling: snap.SealingDangling, SealingRead: snap.SealingRead,
 		}
 
 		return nil

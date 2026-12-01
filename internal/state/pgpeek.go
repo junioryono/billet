@@ -233,6 +233,13 @@ type LedgerSnapshot struct {
 	ServerVersion int
 	Migrations    []AppliedMigration
 	Binding       string
+	// SealingKeys and SealingDangling are the ledger's sealing-key registry, each key
+	// with its use, and the ids its data keys name and it does not register, read in
+	// the snapshot (SealingRead), so what a backup requires of its keys is what its
+	// dump holds. A ledger older than the registry has none to read.
+	SealingKeys     []SealingKeyRecord
+	SealingDangling []string
+	SealingRead     bool
 }
 
 // ExportPostgresSnapshot exports a snapshot of a PostgreSQL ledger and calls fn
@@ -290,6 +297,14 @@ func ExportPostgresSnapshot(ctx context.Context, dsn DSN, fenceDir string,
 
 		if snap.Migrations, err = appliedIn(ctx, tx); err != nil {
 			return err
+		}
+
+		if slices.Contains(tables, "sealing_keys") {
+			if snap.SealingKeys, snap.SealingDangling, err = listSealingKeys(ctx, tx); err != nil {
+				return err
+			}
+
+			snap.SealingRead = true
 		}
 
 		row, err := ReadQueries(tx).ReadDeploymentBinding(ctx)

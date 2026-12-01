@@ -796,7 +796,7 @@ func TestKeyStatusTellsAProvedRefusalFromAnUnaskedKey(t *testing.T) {
 
 	key := func(state alloc.SealingKeyState, wraps int, held error) app.SealingKeyFile {
 		return app.SealingKeyFile{Key: alloc.SealingKey{ID: "a", State: state, Provider: alloc.SealingAWSKMS,
-			Wraps: wraps}, Remote: true, Probed: true, Held: held}
+			Wraps: wraps, UseKnown: true}, Remote: true, Probed: true, Held: held}
 	}
 
 	unusable := fmt.Errorf("%w: disabled", sealing.ErrKeyUnusable)
@@ -828,5 +828,66 @@ func TestKeyStatusTellsAProvedRefusalFromAnUnaskedKey(t *testing.T) {
 		case c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)):
 			t.Errorf("%s: %v, want %q", name, err, c.want)
 		}
+	}
+}
+
+// AN EXPORT REQUIRES EVERY KEY A DATA KEY STILL NAMES, a retired one included, and
+// refuses a ledger whose data keys name a key it does not register.
+func TestAnExportRequiresWhatValuesWaitOn(t *testing.T) {
+	cfgPath, stateDir := keyHostConfig(t, "")
+
+	if out, err := runKeys(t, "key", "init", "--config", cfgPath, "--by", "test"); err != nil {
+		t.Fatalf("key init: %v\n%s", err, out)
+	}
+
+	sealOne(t, cfgPath, "v")
+
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+
+	stage := func(query string) {
+		t.Helper()
+
+		_, db, closeDB, err := app.OpenOperatorWith(t.Context(), cfg)
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		defer closeDB()
+
+		if err := db.Tx(t.Context(), func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(t.Context(), query)
+
+			return err
+		}); err != nil {
+			t.Fatalf("stage: %v", err)
+		}
+	}
+
+	current, _, err := sealing.Present(sealing.Dir(stateDir))
+	if err != nil || len(current) != 1 {
+		t.Fatalf("the keys: %v, %v", current, err)
+	}
+
+	stage(`UPDATE sealing_keys SET state = 'retired', retired_at = '2026-12-01T00:00:00Z'`)
+
+	if err := os.Remove(filepath.Join(sealing.Dir(stateDir), sealing.FileName(current[0]))); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+
+	if out, err := runKeys(t, "key", "export", "--config", cfgPath, "--to", t.TempDir()); !errors.Is(err,
+		sealing.ErrKeyAbsent) {
+		t.Errorf("an export without the file of a retired key a data key still names: %v, want ErrKeyAbsent\n%s",
+			err, out)
+	}
+
+	stage(`INSERT INTO sealing_data_keys (id, domain, owner, key_id, wrapped, created_at) VALUES
+		('dddddddddddddddddddddddddddddddd', 'workspace-secrets', 'repository:9', 'ffffffffffffffffffffffffffffffff',
+		'x', '2026-12-01T00:00:00Z')`)
+
+	if out, err := runKeys(t, "key", "export", "--config", cfgPath, "--to", t.TempDir()); err == nil ||
+		!strings.Contains(err.Error(), "ffffffffffffffffffffffffffffffff") {
+		t.Errorf("an export of a ledger with a data key under an unregistered key: %v, want it refused\n%s", err, out)
 	}
 }

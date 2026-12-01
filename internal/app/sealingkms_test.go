@@ -803,7 +803,8 @@ func TestARetiredKeyADataKeyStillNamesIsWaitedOn(t *testing.T) {
 	}
 
 	retired := alloc.SealingKey{ID: id, Provider: alloc.SealingLocal,
-		Fingerprint: sealing.Fingerprint(kmsDeployment, id, k), State: alloc.SealingKeyRetired, Wraps: 1}
+		Fingerprint: sealing.Fingerprint(kmsDeployment, id, k), State: alloc.SealingKeyRetired, Wraps: 1,
+		UseKnown: true}
 
 	if _, _, missing, err := ArchiveSealingKeys([]alloc.SealingKey{retired}, t.TempDir(), kmsDeployment, t.TempDir(),
 		time.Now()); !errors.Is(err, sealing.ErrKeyAbsent) {
@@ -823,11 +824,21 @@ func TestARetiredKeyADataKeyStillNamesIsWaitedOn(t *testing.T) {
 
 	report := SealingKeysReport{Keys: []SealingKeyFile{
 		{Key: retired, Held: sealing.ErrKeyAbsent},
-		{Key: alloc.SealingKey{ID: "d", State: alloc.SealingKeyPrevious}, Held: sealing.ErrKeyAbsent},
+		{Key: alloc.SealingKey{ID: "d", State: alloc.SealingKeyPrevious, UseKnown: true}, Held: sealing.ErrKeyAbsent},
 	}}
 
 	if blocking := report.Blocking(); len(blocking) != 1 || blocking[0].Key.ID != retired.ID {
 		t.Errorf("blocking %+v, want only the retired key a data key names", blocking)
+	}
+
+	// A KEY WHOSE USE WAS NOT READ IS WAITED ON: its zero value refuses.
+	unread := alloc.SealingKey{ID: id, State: alloc.SealingKeyRetired}
+	if !WaitedOn(unread) {
+		t.Error("a retired key whose use was not read is passed over")
+	}
+
+	if blocking := (SealingKeysReport{Keys: []SealingKeyFile{{Key: unread, Held: sealing.ErrKeyAbsent}}}).Blocking(); len(blocking) != 1 {
+		t.Errorf("a missing retired key whose use was not read blocks nothing: %+v", blocking)
 	}
 }
 
