@@ -24,20 +24,23 @@ That shape does not carry a preview. A page is dozens of requests, each a connec
 
 The vocabulary is closed. A kind the node does not know is refused by its own code, so a newer plane can ask and be told no.
 
-**A refusal is billet's own words.** A node refuses an open with a code from a closed set and a fixed reason: `not_found`, `not_permitted`, `no_listener`, `not_running`, `unknown_kind`, `unavailable` or `busy`. The provider's error never crosses the channel, because it can carry a path or an address. The plane answers each code by a sentinel of its own, and reads a code it does not know as could-not-tell.
+**A refusal is billet's own words.** A node refuses an open with a code from a closed set and a fixed reason: `not_found`, `not_permitted`, `no_listener`, `not_running`, `unknown_kind`, `unavailable` or `busy`. The provider's error never crosses the channel, because it can carry a path or an address. The plane answers each code by a sentinel of its own and shows nothing of the reason the node wrote, since a faulty node could write anything there. It reads a code it does not know as could-not-tell, as it reads a workspace the node could not yet prove running.
 
 **Neither end reads a stream.**
 - The channel is a multiplexer of billet's own, `internal/relay/mux`. It frames, numbers and paces streams, and never decodes, logs or quotes what they carry.
 - A terminal's frames are still ADR-032's, spoken only by the two ends.
-- Each stream has a credit window in each direction: a side sends no more than its peer granted. So one person's stalled preview never stops the channel's reader or anyone else's terminal.
+- Each stream has a credit window in each direction, a wire constant: a side sends no more than its peer granted. The channel's one reader never writes; what it answers goes through a bounded queue, and a full queue ends the channel. So one person's stalled preview never stops the channel's reader or anyone else's terminal.
+- A half-close reaches the far end as one, a normal close still delivers what was written before it, and a failure resets the stream as lost, so a truncated answer never reads as a whole one.
 - Bounds: a channel carries at most 128 streams and answers at most 16 opens at once.
-- A channel that has been silent for 45 s is ended, and the node dials again.
+- A channel that has been silent for 45 s, or whose writes have made no progress for that long, is ended, and the node dials again.
 
 **One channel per process, fenced like new work.**
-- The route is behind the wire's fence for new work, so a superseded process cannot dial one.
-- The plane opens a stream only on the channel the node's registered process dialled, and closes another process's channel when it finds it.
-- A channel dialled again takes the new opens, and the one it replaced closes once its last stream ends. A person's terminal is not cut because the node dialled again.
-- A stopping control plane closes every channel. A hijacked connection outlives the server's shutdown, and the nodes dial whichever controller serves next.
+- The route is behind the wire's fence for new work, and the plane takes a channel only from the process registered now, at a wire with one, so a superseded process cannot dial one.
+- The plane opens a stream only on the channel the node's registered process dialled, read again for every open, and closes another process's channel when it finds it.
+- The channel's certificate is asked about at every open, as the wire asks at every request: one revoked since the channel was dialled closes it, and a revocation list that cannot be read opens nothing.
+- A job's terminal is reached only for an id shaped as a lease's that the ledger does not charge as a workspace's or a golden build's compute.
+- A channel dialled again takes the new opens, and the one it replaced closes once its last stream ends; at most one drains per node. A person's terminal is not cut because the node dialled again.
+- A stopping control plane closes every channel, the draining ones too, and takes none after. A hijacked connection outlives the server's shutdown, and the nodes dial whichever controller serves next.
 
 **Classes are connections of their own.** The `interactive` class carries terminals and previews. A `bulk` class is reserved for streams of megabits each (#1010's screens), so that they never sit in front of a person's keystrokes or share a connection with commands.
 
@@ -113,6 +116,6 @@ Three of ADR-017's five public endpoints are described here: the preview edge, a
 
 ## Consequences
 
-- A node holds one more connection to its controller, which counts against the wire's operational connection budget like any verified connection.
+- A node holds one more connection to its controller, two while a replaced channel drains. A channel keeps its permit on the wire's operational connection budget for its whole life, so the budget is 1024 rather than 512, which holds ADR-023's 256 hosts with room.
 - A controller restart ends every terminal and preview stream, and the nodes dial the next controller within seconds. A person reconnects; nothing the workspace runs is touched.
 - Previews and workspace attach work only where a backend runs workspaces. Until #976 lands, that is billet's simulated backend, on which the whole chain is proved end to end; Firecracker's half (the namespace dial, #510) is measured on its own.

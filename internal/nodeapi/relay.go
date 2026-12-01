@@ -61,7 +61,8 @@ const (
 	StreamNotPermitted = "not_permitted"
 	// StreamNoListener is a guest with nothing serving on the port.
 	StreamNoListener = "no_listener"
-	// StreamNotRunning is a workspace whose guest is not proved running yet.
+	// StreamNotRunning is a workspace whose guest could not be proved running yet: not a
+	// no, and asked again later.
 	StreamNotRunning = "not_running"
 	// StreamUnknownKind is a kind this node does not know.
 	StreamUnknownKind = "unknown_kind"

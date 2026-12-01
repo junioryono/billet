@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/guestattach"
 	"github.com/junioryono/billet/internal/nodeapi"
@@ -53,12 +54,71 @@ func (p *reachingProvider) answer() (net.Conn, error) {
 func refusalCode(t *testing.T, err error) string {
 	t.Helper()
 
-	var r *mux.Refusal
-	if !errors.As(err, &r) {
+	r, ok := errors.AsType[*mux.Refusal](err)
+	if !ok {
 		t.Fatalf("the answer %v is not a refusal", err)
 	}
 
 	return r.Code
+}
+
+// aJobLease is a job's lease id, shaped as alloc makes one.
+var aJobLease = strings.Repeat("e", workspace.IDLength)
+
+// storeWithNoComputes is a lease store that cannot say which workspace computes the ledger
+// charges this node: the allocator's methods, but not OpenWorkspaceComputeIDs.
+type storeWithNoComputes struct{ LeaseStore }
+
+// A JOB'S TERMINAL IS ONLY A JOB'S: an id that is no lease's is no path into the jails, a
+// compute the ledger charges as a workspace's or a golden build's is not reached under a
+// job's kind, whose tier says nothing about it, and a ledger that cannot say is
+// could-not-tell.
+func TestAJobTerminalIsOnlyAJobs(t *testing.T) {
+	t.Parallel()
+
+	workspaceCompute := strings.Repeat("a", workspace.IDLength)
+	golden := strings.Repeat("b", workspace.IDLength)
+
+	for name, tc := range map[string]struct {
+		lease string
+		store func(*alloc.Allocator) LeaseStore
+		want  string
+	}{
+		"an id that is no lease's": {lease: "../srv", want: nodeapi.StreamNotFound},
+		"a workspace's compute":    {lease: workspaceCompute, want: nodeapi.StreamNotFound},
+		"a golden build's compute": {lease: golden, want: nodeapi.StreamNotFound},
+		"a ledger that can't say": {lease: aJobLease, want: nodeapi.StreamUnavailable,
+			store: func(a *alloc.Allocator) LeaseStore {
+				return workspaceLedger{Allocator: a, err: errors.New("no answer")}
+			}},
+		"a store that cannot answer at all": {lease: aJobLease, want: nodeapi.StreamUnavailable,
+			store: func(a *alloc.Allocator) LeaseStore { return storeWithNoComputes{a} }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			a, host := newAllocatorWithHost(t)
+
+			var store LeaseStore = workspaceLedger{Allocator: a, open: map[string]workspace.Kind{
+				workspaceCompute: workspace.KindWorkspace, golden: workspace.KindGoldenBuild,
+			}}
+			if tc.store != nil {
+				store = tc.store(a)
+			}
+
+			p := &reachingProvider{fakeProvider: &fakeProvider{kind: config.ProviderFirecracker}}
+			r := New(store, host, &fakeJIT{setID: 7}, p, nil)
+
+			_, err := r.OpenStream(t.Context(), nodeapi.StreamOpen{Kind: nodeapi.StreamJobTerminal, Lease: tc.lease})
+			if got := refusalCode(t, err); got != tc.want {
+				t.Errorf("refused %s, want %s", got, tc.want)
+			}
+
+			if len(p.dials) != 0 {
+				t.Errorf("the guest was dialled anyway: %v", p.dials)
+			}
+		})
+	}
 }
 
 // A STREAM REACHES WHAT ITS OPEN NAMES, ON THE INSTANCE THE OPEN NAMES: a job's terminal by
@@ -73,7 +133,7 @@ func TestAStreamReachesWhatItsOpenNames(t *testing.T) {
 	r := New(ledger, host, &fakeJIT{setID: 7}, p, nil)
 
 	for _, open := range []nodeapi.StreamOpen{
-		{Kind: nodeapi.StreamJobTerminal, Lease: "lease-1"},
+		{Kind: nodeapi.StreamJobTerminal, Lease: aJobLease},
 		{Kind: nodeapi.StreamWorkspaceTerminal, Compute: compute},
 		{Kind: nodeapi.StreamWorkspacePort, Compute: compute, Port: 3000},
 	} {
@@ -86,7 +146,7 @@ func TestAStreamReachesWhatItsOpenNames(t *testing.T) {
 	}
 
 	want := []string{
-		fmt.Sprintf("guest %s:%d", provider.InstanceName("lease-1"), guestattach.Port),
+		fmt.Sprintf("guest %s:%d", provider.InstanceName(aJobLease), guestattach.Port),
 		fmt.Sprintf("guest %s:%d", provider.InstanceName(compute), guestattach.Port),
 		fmt.Sprintf("workspace %s:3000", provider.InstanceName(compute)),
 	}
@@ -170,7 +230,7 @@ func TestAStreamsRefusalSaysNothingTheProviderSaid(t *testing.T) {
 			want: nodeapi.StreamNoListener,
 		},
 		"a job's terminal not served": {
-			open: nodeapi.StreamOpen{Kind: nodeapi.StreamJobTerminal, Lease: "lease-1"},
+			open: nodeapi.StreamOpen{Kind: nodeapi.StreamJobTerminal, Lease: aJobLease},
 			err:  fmt.Errorf("firecracker: /srv/jail/secret: %w", provider.ErrNoGuestListener),
 			want: nodeapi.StreamNoListener,
 		},

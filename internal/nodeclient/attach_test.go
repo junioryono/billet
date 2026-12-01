@@ -5,8 +5,10 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -107,6 +109,9 @@ func TestAStreamReachesTheGuest(t *testing.T) {
 			runLoopWith(t, c, compute, 1)
 			waitFor(t, func() bool { return len(p.Nodes()) == 1 })
 
+			// THE CLIENT PUBLISHES ITS WIRE after the plane lists the node, so it is waited for.
+			waitFor(t, func() bool { return c.WireVersion() != 0 })
+
 			if got := c.WireVersion(); got != ceiling {
 				t.Fatalf("the node registered at %d, want %d", got, ceiling)
 			}
@@ -204,12 +209,16 @@ func TestAGuestThatCannotBeReachedSaysSo(t *testing.T) {
 					t.Fatal("a guest that could not be reached opened")
 				}
 
-				if !containsText(err, "nothing is serving a terminal") {
-					t.Fatalf("the answer was %v", err)
-				}
-
-				if ceiling >= nodeapi.VersionRelayChannel && !errors.Is(err, nodeplane.ErrStreamUnavailable) {
+				// ON THE CHANNEL, THE CODE IS THE ANSWER and nothing the node wrote is shown,
+				// since a faulty node could write anything there; by a command, the node's
+				// own words are the answer, as they always were.
+				switch {
+				case ceiling >= nodeapi.VersionRelayChannel && !errors.Is(err, nodeplane.ErrStreamUnavailable):
 					t.Fatalf("on the relay channel the answer was %v, want ErrStreamUnavailable", err)
+				case ceiling >= nodeapi.VersionRelayChannel && containsText(err, "nothing is serving a terminal"):
+					t.Fatalf("on the relay channel the answer quoted the node: %v", err)
+				case ceiling < nodeapi.VersionRelayChannel && !containsText(err, "nothing is serving a terminal"):
+					t.Fatalf("by a command the answer was %v", err)
 				}
 			}
 		})
@@ -258,21 +267,52 @@ func TestAStreamNobodyAskedForIsRefused(t *testing.T) {
 func TestANodeBelowTheChannelHasNone(t *testing.T) {
 	t.Parallel()
 
-	p, c := harnessWithCommandTimeout(t, 30*time.Second)
-	c.SetWireCeilingForTest(nodeapi.VersionRelayChannel - 1)
-	runLoopWith(t, c, &guestTerminal{fakeCompute: &fakeCompute{}}, 1)
-	waitFor(t, func() bool { return len(p.Nodes()) == 1 })
+	for name, ceiling := range bothPaths {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-	began := time.Now()
+			// THE NODE'S DIALS ARE COUNTED AT THE PLANE, so a node below the channel that
+			// dialled one anyway is seen, whatever the plane answers it.
+			var dials atomic.Int64
 
-	_, err := p.OpenNodeStream(t.Context(), p.Nodes()[0], nodeapi.StreamOpen{Kind: nodeapi.StreamWorkspacePort,
-		Compute: strings.Repeat("a", 32), Port: 3000})
-	if !errors.Is(err, nodeplane.ErrChannelTooOld) || !errors.Is(err, nodeplane.ErrNoChannel) {
-		t.Fatalf("a stream to a node below the channel answered %v", err)
-	}
+			p, c := harnessBehind(t, 30*time.Second, func(next http.Handler) http.Handler {
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if strings.Contains(r.URL.Path, "/channels/") {
+						dials.Add(1)
+					}
 
-	if waited := time.Since(began); waited > 2*time.Second {
-		t.Errorf("the answer waited %s for a channel that version never dials", waited)
+					next.ServeHTTP(w, r)
+				})
+			})
+			c.SetWireCeilingForTest(ceiling)
+			runLoopWith(t, c, &guestTerminal{fakeCompute: &fakeCompute{}}, 1)
+			waitFor(t, func() bool { return len(p.Nodes()) == 1 && c.WireVersion() != 0 })
+
+			if ceiling >= nodeapi.VersionRelayChannel {
+				// THE CONTROL: at the channel's version the node dials it, so the count
+				// below is a count that can move.
+				waitFor(t, func() bool { return dials.Load() > 0 })
+
+				return
+			}
+
+			began := time.Now()
+
+			_, err := p.OpenNodeStream(t.Context(), p.Nodes()[0], nodeapi.StreamOpen{
+				Kind: nodeapi.StreamWorkspacePort, Compute: strings.Repeat("a", 32), Port: 3000,
+			})
+			if !errors.Is(err, nodeplane.ErrChannelTooOld) || !errors.Is(err, nodeplane.ErrNoChannel) {
+				t.Fatalf("a stream to a node below the channel answered %v", err)
+			}
+
+			if waited := time.Since(began); waited > 2*time.Second {
+				t.Errorf("the answer waited %s for a channel that version never dials", waited)
+			}
+
+			if n := dials.Load(); n != 0 {
+				t.Errorf("a node below the channel's version dialled one %d times", n)
+			}
+		})
 	}
 }
 
@@ -291,7 +331,7 @@ func TestADroppedChannelIsDialledAgain(t *testing.T) {
 		t.Fatalf("the first terminal: %v", err)
 	}
 
-	p.CloseChannels()
+	p.DropChannelsForTest()
 
 	// THE OPEN STREAM WENT WITH ITS CHANNEL.
 	if _, err := io.ReadAll(first); err == nil {
@@ -319,9 +359,14 @@ func TestADroppedChannelIsDialledAgain(t *testing.T) {
 func TestASupersededProcessCannotDialAChannel(t *testing.T) {
 	t.Parallel()
 
-	p, c := harnessWithCommandTimeout(t, 30*time.Second)
-	runLoopWith(t, c, &guestTerminal{fakeCompute: &fakeCompute{}}, 1)
-	waitFor(t, func() bool { return len(p.Nodes()) == 1 })
+	// REGISTERED, NOT RUN: a loop superseded mid-test would be a second thing under test.
+	_, c := harnessWithCommandTimeout(t, 30*time.Second)
+
+	if err := c.Register(t.Context(), nodeclient.Registration{
+		Provider: config.ProviderDocker, Deployment: deployment, VCPU: testNodeVCPU, Memory: testNodeMemory,
+	}); err != nil {
+		t.Fatalf("the first process could not register: %v", err)
+	}
 
 	successor, err := nodeclient.New(nodeclient.Options{Base: c.BaseForTest(), Node: "n1"})
 	if err != nil {

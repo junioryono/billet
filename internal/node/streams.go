@@ -36,9 +36,24 @@ func (r *Runner) OpenStream(ctx context.Context, open nodeapi.StreamOpen) (io.Re
 
 func refuse(code, reason string) error { return &mux.Refusal{Code: code, Reason: reason} }
 
+// openJobTerminal reaches the terminal server in a job's guest: only for an id shaped as a
+// lease's, so nothing it names is a path, and never for a compute the ledger charges this
+// node as a workspace's or a golden build's, whose terminals a job's tier says nothing
+// about. A ledger that cannot say is could-not-tell.
 func (r *Runner) openJobTerminal(ctx context.Context, open nodeapi.StreamOpen) (io.ReadWriteCloser, error) {
-	if open.Lease == "" {
+	if err := workspace.CheckID(open.Lease); err != nil {
 		return nil, refuse(nodeapi.StreamNotFound, "the open names no lease")
+	}
+
+	computes, err := r.workspaceComputesOrUnknown(ctx)
+	if err != nil {
+		r.log.Warn("could not tell whether a relay stream names a job here", "lease", open.Lease, "error", err)
+
+		return nil, refuse(nodeapi.StreamUnavailable, "this node could not tell which workspaces it runs")
+	}
+
+	if _, isCompute := computes[open.Lease]; isCompute {
+		return nil, refuse(nodeapi.StreamNotFound, "this node runs no such job")
 	}
 
 	stream, err := r.OpenGuestTerminal(ctx, open.Lease)
@@ -64,7 +79,7 @@ func (r *Runner) openWorkspaceTerminal(ctx context.Context, open nodeapi.StreamO
 		return nil, refuse(nodeapi.StreamNotFound, "the open names no compute")
 	}
 
-	computes, err := r.workspaceComputes(ctx)
+	computes, err := r.workspaceComputesOrUnknown(ctx)
 	if err != nil {
 		r.log.Warn("could not tell whether a relay stream names a workspace here", "compute", open.Compute,
 			"error", err)
@@ -127,10 +142,27 @@ func (r *Runner) openWorkspacePort(ctx context.Context, open nodeapi.StreamOpen)
 	case errors.Is(err, provider.ErrNotWorkspace):
 		return nil, refuse(nodeapi.StreamNotFound, "this node runs no such workspace")
 	case errors.Is(err, provider.ErrWorkspaceNotRunning):
-		return nil, refuse(nodeapi.StreamNotRunning, "the workspace is not running yet")
+		// NOT A NO: the provider could not prove the guest running behind its rules yet,
+		// and is asked again later.
+		return nil, refuse(nodeapi.StreamNotRunning, "the workspace could not be proved running yet")
 	case errors.Is(err, syscall.ECONNREFUSED):
 		return nil, refuse(nodeapi.StreamNoListener, "nothing in the workspace is serving on that port")
 	default:
 		return nil, refuse(nodeapi.StreamUnavailable, "this node could not reach the workspace")
 	}
+}
+
+// errNoComputeReader is a node whose store cannot say which workspace computes the ledger
+// charges it.
+var errNoComputeReader = errors.New("node: this node's store cannot say which workspaces it runs")
+
+// workspaceComputesOrUnknown is workspaceComputes for a relay stream, which reaches a guest
+// rather than deciding what to destroy: a store that cannot answer at all is could-not-tell
+// here, never an empty set.
+func (r *Runner) workspaceComputesOrUnknown(ctx context.Context) (map[string]workspace.Kind, error) {
+	if _, ok := r.alloc.(WorkspaceComputeReader); !ok {
+		return nil, errNoComputeReader
+	}
+
+	return r.workspaceComputes(ctx)
 }

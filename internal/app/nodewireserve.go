@@ -121,7 +121,7 @@ func withResizer(r nodeplane.Resizer) wireOption {
 
 // withConnectionLimits is for tests, which need both budgets SMALL AND EQUAL.
 // At the production sizes a test cannot tell one shared budget from two: filling
-// the enrollment listener's 64 leaves 448 of a shared 512, so the node wire is
+// the enrollment listener's 64 leaves most of a shared 1024, so the node wire is
 // served either way and the assertion proves only that 64 is a bound.
 func withConnectionLimits(operational, bootstrap int) wireOption {
 	return func(l *wireSettings) { l.operational, l.bootstrap = operational, bootstrap }
@@ -559,8 +559,12 @@ func serveBootstrapWire(
 // nodeWireConnectionLimit caps concurrent AUTHENTICATED connections to the
 // control plane's node wire.
 //
-// Sized so a real fleet never reaches it -- a node holds one command poll plus
-// the occasional short request, so this is hundreds of nodes.
+// Sized so a real fleet never reaches it -- a node holds one command poll, its
+// relay channel (#511; a second while a replaced one drains its last stream), and
+// the occasional short request, so ADR-023's 256 hosts hold about 768 and this is
+// still hundreds of nodes. A relay channel is a hijacked connection that keeps its
+// permit for its whole life, which is why it is counted here rather than assumed
+// away.
 //
 // WHO CAN SPEND IT IS THE PART THAT CHANGED. It used to be charged in Accept,
 // before the handshake, so anyone able to open a socket could spend the fleet's
@@ -569,7 +573,7 @@ func serveBootstrapWire(
 // -- a connection that never speaks again holds its place until something reaps
 // it -- but the callers who can reach that state are now hosts billet issued a
 // certificate to.
-const nodeWireConnectionLimit = 512
+const nodeWireConnectionLimit = 1024
 
 // bootstrapConnectionLimit caps concurrent connections to the enrollment
 // listener.

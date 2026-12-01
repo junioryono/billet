@@ -23,6 +23,8 @@ const (
 	// channelSteady is how long a channel has to have held for its drop to be taken as
 	// ordinary rather than as one more failure.
 	channelSteady = time.Minute
+	// channelDialTimeout bounds a dial, from the request to the controller's 101.
+	channelDialTimeout = 30 * time.Second
 )
 
 // StreamOpener is a Compute that can reach what a relay stream's open names: a job's
@@ -40,7 +42,14 @@ func (c *Client) DialChannel(ctx context.Context, class nodeapi.ChannelClass) (i
 
 	at, _ := c.currentTarget()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, at.base+path, http.NoBody)
+	// THE UPGRADE IS BOUNDED, the channel it becomes is not: a controller that took the
+	// request and never answered would otherwise hold this node's terminals and previews
+	// for the life of its registration. Cancelling after the answer no longer reaches the
+	// connection, which net/http gives its caller.
+	dialCtx, cancel := context.WithTimeout(ctx, channelDialTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(dialCtx, http.MethodPost, at.base+path, http.NoBody)
 	if err != nil {
 		return nil, fmt.Errorf("nodeclient: build %s: %w", path, err)
 	}
@@ -49,7 +58,11 @@ func (c *Client) DialChannel(ctx context.Context, class nodeapi.ChannelClass) (i
 	req.Header.Set("Connection", "Upgrade")
 	req.Header.Set("Upgrade", nodeapi.ChannelProtocol)
 
-	resp, err := at.http.Do(req)
+	// NEVER FOLLOWED ANYWHERE ELSE: whoever holds the channel opens streams on this node.
+	client := *at.http
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("nodeclient: dial a relay channel: %w", err)
 	}

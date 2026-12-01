@@ -1,7 +1,7 @@
 // Package mux carries many streams over one connection: the relay channel a node
-// dials to its control plane (#511, ADR-017 "Access"), on which the plane opens a
-// stream to a guest's terminal or a workspace's preview port without asking the node
-// over the long-poll for each one.
+// dials to its control plane (#511, ADR-038), on which the plane opens a stream to a
+// guest's terminal or a workspace's preview port without asking the node over the
+// long-poll for each one.
 //
 // ONE SIDE OPENS, THE OTHER ACCEPTS. The plane opens every stream and the node only
 // accepts or refuses, because a registration proves who a node is and only what the
@@ -11,8 +11,13 @@
 //
 // A STREAM CANNOT STALL ITS NEIGHBOURS. Each direction of each stream has a credit
 // window: a side sends no more than its peer granted, and grants more only as what it
-// was sent is read. So the connection's reader never waits on a slow stream, and one
-// person's stalled preview never holds up another's terminal.
+// was sent is read. The session's one reader never writes: what it answers (a pong, a
+// refusal, a grant, a reset) goes through a bounded queue a writer of its own drains.
+// So one person's stalled preview never holds up another's terminal.
+//
+// A PEER THAT STOPS IS FOUND EITHER WAY: a session ends when nothing has been heard for
+// its bound, and when a write has made no progress for it, since a peer can go on
+// talking while it reads nothing.
 //
 // A LEAF: the standard library and internal/relay.
 package mux
@@ -46,24 +51,36 @@ const (
 
 const headerSize = 9
 
-// The bounds a frame is held to, each checked before anything is allocated for it.
+// The bounds a frame is held to, each checked from its header before anything is
+// allocated for it.
 const (
-	// MaxPayload bounds a frame's payload, as a relay frame's is.
+	// MaxPayload bounds a data frame's payload, as a relay frame's is.
 	MaxPayload = relay.MaxFrame
 	// MaxOpen bounds what an open names.
 	MaxOpen = 4 << 10
-	// maxRefusal bounds a refusal's code and reason.
+	// maxRefusalCode and maxRefusalReason bound a refusal's code and reason.
 	maxRefusalCode   = 32
 	maxRefusalReason = 512
 	// chunk is the most a stream writes in one frame, so streams interleave.
 	chunk = 16 << 10
 )
 
+// Window is each direction's credit per stream: what a side may send before its peer
+// grants more. A WIRE CONSTANT, never a setting: each side starts its peer's credit from
+// it, and two that disagreed would starve a writer or end the session.
+const Window = 128 << 10
+
+// grantAt is how much a reader consumes before it grants it back.
+const grantAt = Window / 4
+
+// controlQueue bounds the frames waiting for the session's own writer. A peer that lets
+// it fill reads nothing, and the session ends.
+const controlQueue = 256
+
 // The defaults Options leaves to this package.
 const (
 	DefaultMaxStreams = 128
 	DefaultMaxOpening = 16
-	DefaultWindow     = 128 << 10
 	DefaultPingEvery  = 15 * time.Second
 	DefaultDeadAfter  = 45 * time.Second
 )
@@ -74,10 +91,8 @@ const (
 	ResetNormal byte = 0
 	// ResetCancelled is an open its opener stopped waiting for.
 	ResetCancelled byte = 1
-	// ResetLost is a stream whose far end went: the guest, the node or the person.
+	// ResetLost is a stream whose far end failed: the guest, the node or the person.
 	ResetLost byte = 2
-	// ResetProtocol is a stream its peer broke the protocol on.
-	ResetProtocol byte = 3
 )
 
 var (
@@ -86,15 +101,16 @@ var (
 	ErrProtocol = errors.New("mux: the peer broke the relay protocol")
 	// ErrClosed is a session that has ended.
 	ErrClosed = errors.New("mux: the relay channel has closed")
-	// ErrDead is a session whose peer said nothing for longer than it may.
+	// ErrDead is a session whose peer stopped answering, or stopped reading.
 	ErrDead = errors.New("mux: the relay channel's peer stopped answering")
-	// ErrGoingAway is a session its peer asked to open nothing more on.
+	// ErrGoingAway is a session that opens nothing more.
 	ErrGoingAway = errors.New("mux: the relay channel is going away")
 	// ErrTooManyStreams is a session holding as many streams as it may.
 	ErrTooManyStreams = errors.New("mux: the relay channel holds as many streams as it may")
 	// ErrNotOpener is an open asked of the accepting side.
 	ErrNotOpener = errors.New("mux: only the opening side opens a stream")
-	// ErrStreamClosed is a read or a write on a stream this side closed.
+	// ErrStreamClosed is a read or a write on a stream this side closed, or a write after
+	// this side said it would send nothing more.
 	ErrStreamClosed = errors.New("mux: the stream is closed")
 )
 
@@ -106,9 +122,7 @@ func (e *ResetError) Error() string {
 	case ResetCancelled:
 		return "mux: the stream was cancelled"
 	case ResetLost:
-		return "mux: the stream's far end went"
-	case ResetProtocol:
-		return "mux: the stream broke the relay protocol"
+		return "mux: the stream's far end failed"
 	default:
 		return fmt.Sprintf("mux: the stream was reset (%d)", e.Code)
 	}
@@ -116,7 +130,7 @@ func (e *ResetError) Error() string {
 
 // Refusal is an open the accepting side refused, with a code from a closed vocabulary
 // the caller defines and a reason the accepting side wrote. It never carries a guest's
-// bytes.
+// bytes, and the opening side decides what to show of the reason.
 type Refusal struct {
 	Code   string
 	Reason string
@@ -130,17 +144,20 @@ func (r *Refusal) Error() string {
 	return "mux: the open was refused: " + r.Code + ": " + r.Reason
 }
 
-// RefuseBusy is the code this package refuses an open with when the accepting side
-// holds as many streams, or is opening as many, as it may.
-const RefuseBusy = "busy"
+// The codes this package refuses an open with itself. A caller's vocabulary uses the
+// same words for the same answers.
+const (
+	// RefuseBusy is an accepting side holding as many streams, or answering as many
+	// opens, as it may.
+	RefuseBusy = "busy"
+	// RefuseUnavailable is a handler that failed without saying why in a Refusal, or
+	// panicked: nothing an unclassified error says crosses the channel.
+	RefuseUnavailable = "unavailable"
+)
 
-// refuseInternal is the code an accepting handler's error becomes when it is not a
-// Refusal, so nothing an unclassified error says crosses the channel.
-const refuseInternal = "internal"
-
-// Handler answers an open on the accepting side: the far end the stream is joined
-// to, or why not. A *Refusal is sent as it is, and any other error as an internal
-// refusal that says nothing more. ctx ends when the stream does, or the session.
+// Handler answers an open on the accepting side: the far end the stream is joined to,
+// or why not. A *Refusal is sent as it is, and any other error as RefuseUnavailable.
+// ctx ends when the stream does, or the session.
 type Handler func(ctx context.Context, open []byte) (io.ReadWriteCloser, error)
 
 // Options bounds a session. Zero fields take the defaults.
@@ -149,10 +166,8 @@ type Options struct {
 	MaxStreams int
 	// MaxOpening bounds the opens an accepting side is answering at once.
 	MaxOpening int
-	// Window is each direction's credit per stream.
-	Window uint32
-	// PingEvery is how often a quiet session pings, and DeadAfter how long it waits
-	// to hear anything before it ends.
+	// PingEvery is how often a session pings, and DeadAfter how long it waits to hear
+	// anything, or for a write to make progress, before it ends.
 	PingEvery time.Duration
 	DeadAfter time.Duration
 }
@@ -166,10 +181,6 @@ func (o Options) withDefaults() Options {
 		o.MaxOpening = DefaultMaxOpening
 	}
 
-	if o.Window == 0 {
-		o.Window = DefaultWindow
-	}
-
 	if o.PingEvery <= 0 {
 		o.PingEvery = DefaultPingEvery
 	}
@@ -179,6 +190,13 @@ func (o Options) withDefaults() Options {
 	}
 
 	return o
+}
+
+// outFrame is a frame waiting for the session's writer.
+type outFrame struct {
+	kind    byte
+	id      uint32
+	payload []byte
 }
 
 // Session is one connection carrying streams.
@@ -191,21 +209,26 @@ type Session struct {
 	// cancel ends the session's life, which every stream's derives from.
 	cancel context.CancelFunc
 
-	// openLock keeps opens' ids in the order they are written.
+	// openLock keeps opens' ids in the order they are written. wlock is one frame at a
+	// time on the connection. Both are channels rather than mutexes, so a waiter is one a
+	// caller can stop waiting as and a synctest bubble can see.
 	openLock chan struct{}
-	// wlock is one frame at a time on the connection: a channel rather than a mutex,
-	// so a writer waiting behind a blocked write is one a synctest bubble can see.
-	wlock chan struct{}
+	wlock    chan struct{}
+	// control is what the reader, a reader's grant and a reset leave for the writer of
+	// the session's own frames.
+	control chan outFrame
 
 	mu       sync.Mutex
 	streams  map[uint32]*Stream
 	nextID   uint32 // the opener's next id
 	lastID   uint32 // the highest id the acceptor has seen
 	opening  int
-	goingOut bool // this side said GOAWAY
-	goingIn  bool // the peer said GOAWAY
+	goingOut bool // this side opens, and admits, nothing more
+	goingIn  bool // the peer said it opens nothing more
 	err      error
 	heard    time.Time
+	// writing is when the write in progress began, zero for none.
+	writing time.Time
 
 	handlers sync.WaitGroup
 	done     chan struct{}
@@ -217,7 +240,7 @@ func Open(ctx context.Context, conn io.ReadWriteCloser, opts Options) *Session {
 }
 
 // Accept runs the accepting side of a session over conn until it, or ctx, ends: every
-// open is answered by handler, whose far end is joined to the stream with relay.Bridge.
+// open is answered by handler, whose far end is joined to the stream.
 func Accept(ctx context.Context, conn io.ReadWriteCloser, opts Options, handler Handler) *Session {
 	return start(ctx, conn, opts, false, handler)
 }
@@ -227,10 +250,12 @@ func start(ctx context.Context, conn io.ReadWriteCloser, opts Options, opener bo
 	s := &Session{
 		conn: conn, opts: opts.withDefaults(), opener: opener, handler: handler,
 		cancel: cancel, streams: map[uint32]*Stream{}, nextID: 1, heard: time.Now(),
-		wlock: make(chan struct{}, 1), openLock: make(chan struct{}, 1), done: make(chan struct{}),
+		openLock: make(chan struct{}, 1), wlock: make(chan struct{}, 1),
+		control: make(chan outFrame, controlQueue), done: make(chan struct{}),
 	}
 
 	go s.read(ctx)
+	go s.writeControl()
 	go s.keepAlive()
 
 	// THE SESSION ENDS WITH ITS CONTEXT, and every stream on it.
@@ -281,7 +306,7 @@ func (s *Session) GoAway() {
 	s.mu.Unlock()
 
 	if !already {
-		s.send(typeGoAway, 0, nil)
+		s.sendControl(typeGoAway, 0, nil)
 	}
 }
 
@@ -330,25 +355,6 @@ func (s *Session) Open(ctx context.Context, open []byte) (*Stream, error) {
 		return nil, fmt.Errorf("mux: an open of %d bytes is past its bound of %d", len(open), MaxOpen)
 	}
 
-	s.mu.Lock()
-	switch {
-	case s.err != nil:
-		err := s.err
-		s.mu.Unlock()
-
-		return nil, err
-	case s.goingIn || s.goingOut:
-		s.mu.Unlock()
-
-		return nil, ErrGoingAway
-	case len(s.streams) >= s.opts.MaxStreams:
-		s.mu.Unlock()
-
-		return nil, ErrTooManyStreams
-	}
-
-	s.mu.Unlock()
-
 	// AN ID IS SENT IN THE ORDER IT WAS GIVEN, because the accepting side refuses one
 	// below the last it saw: two opens racing between the id and the write would
 	// otherwise end the session.
@@ -360,25 +366,22 @@ func (s *Session) Open(ctx context.Context, open []byte) (*Stream, error) {
 		return nil, s.Err()
 	}
 
-	s.mu.Lock()
-	if len(s.streams) >= s.opts.MaxStreams {
-		s.mu.Unlock()
+	st, err := s.reserve()
+	if err != nil {
 		<-s.openLock
 
-		return nil, ErrTooManyStreams
+		return nil, err
 	}
 
-	id := s.nextID
-	s.nextID++
-	st := s.newStream(id)
-	s.streams[id] = st
-	s.mu.Unlock()
-
-	err := s.writeFrame(typeOpen, id, open)
+	err = s.writeFrame(ctx.Done(), typeOpen, st.id, open)
 	<-s.openLock
 
 	if err != nil {
-		s.forget(id)
+		s.forget(st.id)
+
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 
 		return nil, err
 	}
@@ -386,7 +389,7 @@ func (s *Session) Open(ctx context.Context, open []byte) (*Stream, error) {
 	select {
 	case answer := <-st.answer:
 		if answer != nil {
-			s.forget(id)
+			s.forget(st.id)
 
 			return nil, answer
 		}
@@ -403,11 +406,35 @@ func (s *Session) Open(ctx context.Context, open []byte) (*Stream, error) {
 	}
 }
 
-func (s *Session) newStream(id uint32) *Stream {
-	st := &Stream{s: s, id: id, answer: make(chan error, 1), sendWindow: s.opts.Window, recvWindow: s.opts.Window}
-	st.cond = sync.NewCond(&st.mu)
+// reserve takes the next id for an open, judged again now the open's turn has come:
+// what the session became while it waited decides.
+func (s *Session) reserve() (*Stream, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
-	return st
+	switch {
+	case s.err != nil:
+		return nil, s.err
+	case s.goingIn || s.goingOut:
+		return nil, ErrGoingAway
+	case len(s.streams) >= s.opts.MaxStreams:
+		return nil, ErrTooManyStreams
+	case s.nextID == ^uint32(0):
+		// THE IDS ARE SPENT: the session opens nothing more and ends, and its peer dials
+		// another, rather than reusing an id the accepting side would refuse.
+		s.goingOut = true
+		go s.Close()
+
+		return nil, ErrGoingAway
+	}
+
+	id := s.nextID
+	s.nextID++
+
+	st := newStream(s, id)
+	s.streams[id] = st
+
+	return st, nil
 }
 
 // madeOpen says this side, the opener, has sent an open of id.
@@ -432,12 +459,9 @@ func (s *Session) stream(id uint32) *Stream {
 	return s.streams[id]
 }
 
-// writeFrame writes one frame whole. A failure ends the session.
-func (s *Session) writeFrame(kind byte, id uint32, payload []byte) error {
-	if len(payload) > MaxPayload {
-		return fmt.Errorf("mux: a payload of %d bytes is past its bound", len(payload))
-	}
-
+// writeFrame writes one frame whole, waiting its turn on the connection until stop is
+// closed. A failed write ends the session.
+func (s *Session) writeFrame(stop <-chan struct{}, kind byte, id uint32, payload []byte) error {
 	buf := make([]byte, headerSize+len(payload))
 	buf[0] = kind
 	binary.BigEndian.PutUint32(buf[1:], id)
@@ -448,14 +472,29 @@ func (s *Session) writeFrame(kind byte, id uint32, payload []byte) error {
 	case s.wlock <- struct{}{}:
 	case <-s.done:
 		return s.Err()
+	case <-stop:
+		return context.Canceled
 	}
 	defer func() { <-s.wlock }()
 
-	if err := s.Err(); err != nil {
+	s.mu.Lock()
+	if s.err != nil {
+		err := s.err
+		s.mu.Unlock()
+
 		return err
 	}
 
-	if _, err := s.conn.Write(buf); err != nil {
+	s.writing = time.Now()
+	s.mu.Unlock()
+
+	_, err := s.conn.Write(buf)
+
+	s.mu.Lock()
+	s.writing = time.Time{}
+	s.mu.Unlock()
+
+	if err != nil {
 		s.fail(ErrClosed)
 
 		return ErrClosed
@@ -464,10 +503,29 @@ func (s *Session) writeFrame(kind byte, id uint32, payload []byte) error {
 	return nil
 }
 
-// send writes a frame nothing waits on the answer to. A failure has ended the session
-// already, which is the answer to it.
-func (s *Session) send(kind byte, id uint32, payload []byte) {
-	_ = s.writeFrame(kind, id, payload) //nolint:errcheck // a failed write has ended the session, which is the answer to it
+// sendControl leaves a frame for the session's own writer, never waiting: a queue full
+// is a peer reading nothing, and the session ends.
+func (s *Session) sendControl(kind byte, id uint32, payload []byte) {
+	select {
+	case s.control <- outFrame{kind: kind, id: id, payload: payload}:
+	case <-s.done:
+	default:
+		s.fail(ErrDead)
+	}
+}
+
+// writeControl writes what sendControl left, in order, until the session ends.
+func (s *Session) writeControl() {
+	for {
+		select {
+		case f := <-s.control:
+			if err := s.writeFrame(nil, f.kind, f.id, f.payload); err != nil {
+				return
+			}
+		case <-s.done:
+			return
+		}
+	}
 }
 
 // frame is one frame read.
@@ -477,8 +535,34 @@ type frame struct {
 	payload []byte
 }
 
-// readFrame reads one frame, refusing a type nobody writes and a payload past its
-// bound before it allocates for it.
+// frameBound is the payload a frame of kind may carry, exactly for a fixed one, and
+// whether a frame of kind names a stream.
+func frameBound(kind byte) (most int, exact bool, onStream bool, ok bool) {
+	switch kind {
+	case typeOpen:
+		return MaxOpen, false, true, true
+	case typeData:
+		return MaxPayload, false, true, true
+	case typeRefuse:
+		return 1 + maxRefusalCode + maxRefusalReason, false, true, true
+	case typeWindow:
+		return 4, true, true, true
+	case typeReset:
+		return 1, true, true, true
+	case typeAccept, typeClose:
+		return 0, true, true, true
+	case typePing, typePong:
+		return 8, true, false, true
+	case typeGoAway:
+		return 0, true, false, true
+	default:
+		return 0, false, false, false
+	}
+}
+
+// readFrame reads one frame, refusing from its header alone a type nobody writes, a
+// length its type cannot have, and a stream its type cannot name, before anything is
+// allocated for it.
 func readFrame(r io.Reader) (frame, error) {
 	var head [headerSize]byte
 	if _, err := io.ReadFull(r, head[:]); err != nil {
@@ -486,17 +570,16 @@ func readFrame(r io.Reader) (frame, error) {
 	}
 
 	f := frame{kind: head[0], id: binary.BigEndian.Uint32(head[1:])}
-	if f.kind < typeOpen || f.kind > typeGoAway {
-		return frame{}, ErrProtocol
-	}
-
 	size := binary.BigEndian.Uint32(head[5:])
-	bound := uint32(MaxPayload)
-	if f.kind == typeOpen {
-		bound = MaxOpen
-	}
 
-	if size > bound {
+	most, exact, onStream, ok := frameBound(f.kind)
+
+	switch {
+	case !ok:
+		return frame{}, ErrProtocol
+	case exact && size != uint32(most), !exact && size > uint32(most):
+		return frame{}, ErrProtocol
+	case onStream != (f.id != 0):
 		return frame{}, ErrProtocol
 	}
 
@@ -508,8 +591,8 @@ func readFrame(r io.Reader) (frame, error) {
 	return f, nil
 }
 
-// read is the session's one reader: it never waits on a stream, because no stream is
-// sent more than it granted.
+// read is the session's one reader. It never writes and never waits on a stream: no
+// stream is sent more than it granted, and what it answers goes to the control queue.
 func (s *Session) read(ctx context.Context) {
 	defer close(s.done)
 
@@ -540,11 +623,7 @@ func (s *Session) read(ctx context.Context) {
 func (s *Session) dispatch(ctx context.Context, f frame) error {
 	switch f.kind {
 	case typePing:
-		if len(f.payload) != 8 {
-			return ErrProtocol
-		}
-
-		go s.send(typePong, 0, f.payload)
+		s.sendControl(typePong, 0, f.payload)
 
 		return nil
 	case typePong:
@@ -575,7 +654,7 @@ func (s *Session) dispatch(ctx context.Context, f frame) error {
 
 	switch f.kind {
 	case typeAccept:
-		if !s.opener || len(f.payload) != 0 {
+		if !s.opener {
 			return ErrProtocol
 		}
 
@@ -594,10 +673,6 @@ func (s *Session) dispatch(ctx context.Context, f frame) error {
 	case typeData:
 		return st.received(f.payload)
 	case typeWindow:
-		if len(f.payload) != 4 {
-			return ErrProtocol
-		}
-
 		st.granted(binary.BigEndian.Uint32(f.payload))
 
 		return nil
@@ -606,10 +681,6 @@ func (s *Session) dispatch(ctx context.Context, f frame) error {
 
 		return nil
 	case typeReset:
-		if len(f.payload) != 1 {
-			return ErrProtocol
-		}
-
 		s.forget(st.id)
 
 		if f.payload[0] == ResetNormal {
@@ -633,7 +704,7 @@ func (s *Session) opened(ctx context.Context, f frame) error {
 	s.mu.Lock()
 	// AN ID IS NEVER USED TWICE: a stream's frames are routed by it, and one the opener
 	// reused would join a new open to an old stream's far end.
-	if f.id == 0 || f.id <= s.lastID {
+	if f.id <= s.lastID {
 		s.mu.Unlock()
 
 		return ErrProtocol
@@ -641,14 +712,16 @@ func (s *Session) opened(ctx context.Context, f frame) error {
 
 	s.lastID = f.id
 
-	if s.goingOut || len(s.streams) >= s.opts.MaxStreams || s.opening >= s.opts.MaxOpening {
+	if s.goingOut || s.goingIn || len(s.streams) >= s.opts.MaxStreams || s.opening >= s.opts.MaxOpening {
 		s.mu.Unlock()
 
-		return s.writeFrame(typeRefuse, f.id, refusalPayload(&Refusal{Code: RefuseBusy,
+		s.sendControl(typeRefuse, f.id, refusalPayload(&Refusal{Code: RefuseBusy,
 			Reason: "the node holds as many relay streams as it may"}))
+
+		return nil
 	}
 
-	st := s.newStream(f.id)
+	st := newStream(s, f.id)
 	s.streams[f.id] = st
 	s.opening++
 	s.handlers.Add(1)
@@ -677,7 +750,7 @@ func (s *Session) answer(ctx context.Context, st *Stream, open []byte) {
 	)
 
 	if !gone {
-		far, err = s.handler(ctx, open)
+		far, err = s.call(ctx, open)
 	}
 
 	s.mu.Lock()
@@ -697,24 +770,100 @@ func (s *Session) answer(ctx context.Context, st *Stream, open []byte) {
 	}
 
 	if err != nil {
-		r := &Refusal{Code: refuseInternal}
+		r := &Refusal{Code: RefuseUnavailable}
 		if refused, ok := errors.AsType[*Refusal](err); ok {
 			r = refused
 		}
 
 		s.forget(st.id)
-		s.send(typeRefuse, st.id, refusalPayload(r))
+		s.sendControl(typeRefuse, st.id, refusalPayload(r))
 
 		return
 	}
 
-	if err := s.writeFrame(typeAccept, st.id, nil); err != nil {
+	if err := s.writeFrame(ctx.Done(), typeAccept, st.id, nil); err != nil {
 		_ = far.Close()
+		s.forget(st.id)
 
 		return
 	}
 
-	relay.Bridge(ctx, far, st)
+	join(ctx, far, st)
+}
+
+// call runs the handler, CONTAINING A PANIC: a handler is a provider's code reaching a
+// guest, and one that panics must cost its open, never the process and everything else
+// it runs. What the panic held is not quoted.
+func (s *Session) call(ctx context.Context, open []byte) (far io.ReadWriteCloser, err error) {
+	defer func() {
+		if recover() != nil {
+			far, err = nil, &Refusal{Code: RefuseUnavailable}
+		}
+	}()
+
+	return s.handler(ctx, open)
+}
+
+// halfCloser is a far end that can say it will be sent nothing more.
+type halfCloser interface{ CloseWrite() error }
+
+// join copies a stream and what its open reached both ways until both directions have
+// ended, or ctx has. A direction's end is passed on as a half-close, so a far end that
+// answers only once it has read everything still answers; a failure in either direction
+// resets the stream as lost, so a truncated answer never reads as a whole one.
+func join(ctx context.Context, far io.ReadWriteCloser, st *Stream) {
+	var once sync.Once
+
+	abort := func() {
+		once.Do(func() {
+			st.reset(ResetLost)
+			_ = far.Close()
+		})
+	}
+
+	stop := context.AfterFunc(ctx, abort)
+	defer stop()
+
+	var wg sync.WaitGroup
+
+	wg.Go(func() {
+		if _, err := io.Copy(far, st); err != nil {
+			abort()
+
+			return
+		}
+
+		// EVERYTHING THE PEER SENT HAS REACHED THE FAR END. A peer that closed the whole
+		// stream is gone, so the far end is closed; one that only half-closed is still
+		// reading, so the far end is told it will be sent nothing more.
+		if st.closedByPeer() {
+			_ = far.Close()
+
+			return
+		}
+
+		if c, ok := far.(halfCloser); ok {
+			_ = c.CloseWrite()
+		}
+	})
+	wg.Go(func() {
+		if _, err := io.Copy(st, far); err != nil {
+			// A PEER THAT CLOSED NORMALLY reads nothing more, which is not a failure:
+			// the other direction is still delivering what it sent, and closes the far
+			// end when it has.
+			if !st.closedByPeer() {
+				abort()
+			}
+
+			return
+		}
+
+		_ = st.CloseWrite()
+	})
+	wg.Wait()
+
+	_ = st.Close()
+	_ = far.Close()
 }
 
 // refusalPayload is a refusal on the wire: the code's length, the code and the
@@ -764,7 +913,8 @@ func printable(b []byte) string {
 	return string(out)
 }
 
-// keepAlive pings a session and ends it once nothing has been heard for DeadAfter.
+// keepAlive pings a session, and ends it once nothing has been heard for DeadAfter or a
+// write has made no progress for that long.
 func (s *Session) keepAlive() {
 	ticker := time.NewTicker(s.opts.PingEvery)
 	defer ticker.Stop()
@@ -780,9 +930,10 @@ func (s *Session) keepAlive() {
 
 		s.mu.Lock()
 		quiet := time.Since(s.heard)
+		stuck := !s.writing.IsZero() && time.Since(s.writing) > s.opts.DeadAfter
 		s.mu.Unlock()
 
-		if quiet > s.opts.DeadAfter {
+		if quiet > s.opts.DeadAfter || stuck {
 			s.fail(ErrDead)
 
 			return
@@ -790,12 +941,9 @@ func (s *Session) keepAlive() {
 
 		nonce++
 
-		var p [8]byte
-		binary.BigEndian.PutUint64(p[:], nonce)
-
-		// BESIDE THIS LOOP: a peer that stopped reading blocks the write, and this loop
-		// must still see the silence and end the session, which unblocks it.
-		go s.send(typePing, 0, p[:])
+		p := make([]byte, 8)
+		binary.BigEndian.PutUint64(p, nonce)
+		s.sendControl(typePing, 0, p)
 	}
 }
 
@@ -804,11 +952,16 @@ type Stream struct {
 	s      *Session
 	id     uint32
 	answer chan error
+	// sendLock orders this stream's data and its half-close on the connection, so a
+	// CLOSE never overtakes data a Write has already been given credit for.
+	sendLock chan struct{}
 
 	mu   sync.Mutex
 	cond *sync.Cond
-	// buf is what the peer sent and nothing has read yet.
-	buf [][]byte
+	// buf[off:] is what the peer sent and nothing has read yet, held in one slice so a
+	// peer's many small frames cost no more than their bytes.
+	buf []byte
+	off int
 	// sendWindow is how much more this side may send, recvWindow how much more the
 	// peer may, and consumed what was read since the last grant.
 	sendWindow uint32
@@ -821,6 +974,22 @@ type Stream struct {
 	err           error
 	answered      bool
 	cancelHandler context.CancelFunc
+}
+
+func newStream(s *Session, id uint32) *Stream {
+	st := &Stream{s: s, id: id, answer: make(chan error, 1), sendLock: make(chan struct{}, 1),
+		sendWindow: Window, recvWindow: Window}
+	st.cond = sync.NewCond(&st.mu)
+
+	return st
+}
+
+// closedByPeer says the peer closed the whole stream normally.
+func (st *Stream) closedByPeer() bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+
+	return errors.Is(st.err, io.EOF)
 }
 
 // ID is the stream's id on its session.
@@ -869,8 +1038,14 @@ func (st *Stream) received(p []byte) error {
 	}
 
 	st.recvWindow -= uint32(len(p))
+
 	if len(p) > 0 {
-		st.buf = append(st.buf, p)
+		if st.off > 0 && st.off >= len(st.buf)/2 {
+			st.buf = append(st.buf[:0], st.buf[st.off:]...)
+			st.off = 0
+		}
+
+		st.buf = append(st.buf, p...)
 	}
 
 	st.cond.Broadcast()
@@ -911,14 +1086,17 @@ func (st *Stream) end(err error) {
 	// WHAT THIS SIDE CLOSED IT WILL NOT READ; what a peer sent before its reset is
 	// still read, up to the end of the stream.
 	if errors.Is(err, ErrStreamClosed) {
-		st.buf = nil
+		st.buf, st.off = nil, 0
 	}
 
 	cancel := st.cancelHandler
 	st.cond.Broadcast()
 	st.mu.Unlock()
 
-	if cancel != nil {
+	// A PEER THAT CLOSED NORMALLY still has its last bytes delivered: the join drains
+	// what it sent and then closes the far end, so a person's last keystrokes, or a
+	// request followed by a close, are not lost. Anything else stops the far end at once.
+	if cancel != nil && !errors.Is(err, io.EOF) {
 		cancel()
 	}
 
@@ -934,11 +1112,11 @@ func (st *Stream) end(err error) {
 func (st *Stream) Read(p []byte) (int, error) {
 	st.mu.Lock()
 
-	for len(st.buf) == 0 && st.err == nil && !st.remoteDone {
+	for len(st.buf) == st.off && st.err == nil && !st.remoteDone {
 		st.cond.Wait()
 	}
 
-	if len(st.buf) == 0 {
+	if len(st.buf) == st.off {
 		err := st.err
 		st.mu.Unlock()
 
@@ -949,18 +1127,17 @@ func (st *Stream) Read(p []byte) (int, error) {
 		return 0, err
 	}
 
-	n := copy(p, st.buf[0])
-	if n == len(st.buf[0]) {
-		st.buf[0] = nil
-		st.buf = st.buf[1:]
-	} else {
-		st.buf[0] = st.buf[0][n:]
+	n := copy(p, st.buf[st.off:])
+	st.off += n
+
+	if st.off == len(st.buf) {
+		st.buf, st.off = st.buf[:0], 0
 	}
 
 	st.consumed += uint32(n)
 
 	var grant uint32
-	if st.consumed >= st.s.opts.Window/4 && st.err == nil {
+	if st.consumed >= grantAt && st.err == nil && !st.remoteDone {
 		grant = st.consumed
 		st.recvWindow += grant
 		st.consumed = 0
@@ -968,9 +1145,9 @@ func (st *Stream) Read(p []byte) (int, error) {
 	st.mu.Unlock()
 
 	if grant > 0 {
-		var w [4]byte
-		binary.BigEndian.PutUint32(w[:], grant)
-		st.s.send(typeWindow, st.id, w[:])
+		w := make([]byte, 4)
+		binary.BigEndian.PutUint32(w, grant)
+		st.s.sendControl(typeWindow, st.id, w)
 	}
 
 	return n, nil
@@ -996,7 +1173,7 @@ func (st *Stream) Write(p []byte) (int, error) {
 		st.sendWindow -= uint32(n)
 		st.mu.Unlock()
 
-		if err := st.s.writeFrame(typeData, st.id, p[written:written+n]); err != nil {
+		if err := st.send(typeData, p[written:written+n]); err != nil {
 			return written, err
 		}
 
@@ -1004,6 +1181,29 @@ func (st *Stream) Write(p []byte) (int, error) {
 	}
 
 	return written, nil
+}
+
+// send writes one of this stream's frames in its turn, refusing data once this side has
+// said it sends nothing more.
+func (st *Stream) send(kind byte, payload []byte) error {
+	select {
+	case st.sendLock <- struct{}{}:
+	case <-st.s.done:
+		return st.s.Err()
+	}
+	defer func() { <-st.sendLock }()
+
+	if kind == typeData {
+		st.mu.Lock()
+		err := st.writeErr()
+		st.mu.Unlock()
+
+		if err != nil {
+			return err
+		}
+	}
+
+	return st.s.writeFrame(nil, kind, st.id, payload)
 }
 
 func (st *Stream) writeErr() error {
@@ -1035,7 +1235,14 @@ func (st *Stream) CloseWrite() error {
 		return nil
 	}
 
-	return st.s.writeFrame(typeClose, st.id, nil)
+	select {
+	case st.sendLock <- struct{}{}:
+	case <-st.s.done:
+		return st.s.Err()
+	}
+	defer func() { <-st.sendLock }()
+
+	return st.s.writeFrame(nil, typeClose, st.id, nil)
 }
 
 // Close ends the stream both ways.
@@ -1057,6 +1264,6 @@ func (st *Stream) reset(code byte) {
 	st.end(ErrStreamClosed)
 
 	if !already {
-		st.s.send(typeReset, st.id, []byte{code})
+		st.s.sendControl(typeReset, st.id, []byte{code})
 	}
 }

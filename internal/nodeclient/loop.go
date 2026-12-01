@@ -1496,13 +1496,6 @@ func serve(ctx context.Context, c *Client, compute Compute, log *slog.Logger, op
 	sessionCtx, endSessions := context.WithCancel(ctx)
 	defer endSessions()
 
-	// THE RELAY CHANNEL LIVES AS LONG AS THIS REGISTRATION, as a session does: a node
-	// registered again dials one for its new registration, and a channel from a process
-	// the plane no longer knows is one it never opens a stream on (VersionRelayChannel).
-	if opener, ok := compute.(StreamOpener); ok && c.WireVersion() >= nodeapi.VersionRelayChannel {
-		sessions.Go(func() { keepChannel(sessionCtx, c, opener, log, mux.Options{}) })
-	}
-
 	reads := newLaunchSet(logReadsAtOnce)
 	defer reads.wait()
 
@@ -1512,6 +1505,17 @@ func serve(ctx context.Context, c *Client, compute Compute, log *slog.Logger, op
 		stopSaying()
 		endLaunches()
 	}()
+
+	// THE RELAY CHANNEL LIVES AS LONG AS THIS REGISTRATION, and ENDS FIRST when serve
+	// returns, before what it waits for: a registration the plane has said is gone must
+	// not go on serving streams while launches and destroys finish. A node registered
+	// again dials one for its new registration (VersionRelayChannel).
+	channelCtx, endChannel := context.WithCancel(sessionCtx)
+	defer endChannel()
+
+	if opener, ok := compute.(StreamOpener); ok && c.WireVersion() >= nodeapi.VersionRelayChannel {
+		sessions.Go(func() { keepChannel(channelCtx, c, opener, log, mux.Options{}) })
+	}
 
 	// CUSTODY IS ADVANCED BY ONE CALLER AT A TIME. A launch whose report is lost
 	// takes custody from its own goroutine, and the custody it creates can settle

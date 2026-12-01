@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -89,7 +90,7 @@ func TestAnOpenedStreamCarriesBytesBothWays(t *testing.T) {
 	}
 
 	// MORE THAN A WINDOW, in one write, so the grant has to come back for it to finish.
-	big := bytes.Repeat([]byte("0123456789abcdef"), DefaultWindow/8)
+	big := bytes.Repeat([]byte("0123456789abcdef"), Window/8)
 	done := make(chan error, 1)
 
 	go func() {
@@ -132,7 +133,7 @@ func TestARefusalCarriesItsCodeAndNothingElse(t *testing.T) {
 	}
 
 	_, err = opener.Open(t.Context(), []byte("untyped"))
-	if !errors.As(err, &r) || r.Code != refuseInternal || r.Reason != "" {
+	if !errors.As(err, &r) || r.Code != RefuseUnavailable || r.Reason != "" {
 		t.Fatalf("an untyped error reads %#v (%v)", r, err)
 	}
 
@@ -153,7 +154,7 @@ func TestAStalledStreamDoesNotHoldUpAnother(t *testing.T) {
 	stalled := make(chan struct{})
 	t.Cleanup(func() { close(stalled) })
 
-	opener, _ := pair(t, Options{Window: 32 << 10}, func(_ context.Context, open []byte) (io.ReadWriteCloser, error) {
+	opener, _ := pair(t, Options{}, func(_ context.Context, open []byte) (io.ReadWriteCloser, error) {
 		if string(open) == "stall" {
 			near, far := net.Pipe()
 
@@ -205,23 +206,36 @@ func TestAStalledStreamDoesNotHoldUpAnother(t *testing.T) {
 	}
 }
 
+// EVERY STREAM UP TO THE BOUND IS CARRIED AT ONCE: all of them held open together, each
+// carrying its own bytes while the others do.
 func TestEveryStreamUpToTheBoundIsCarried(t *testing.T) {
 	t.Parallel()
 
-	opener, _ := pair(t, Options{}, echoHandler)
+	opener, acceptor := pair(t, Options{}, echoHandler)
+
+	// OPENED ONE BY ONE, since the accepting side answers a bounded number of opens at
+	// once (TestTheOpeningBoundIsHeld), and HELD, so all of them coexist.
+	streams := make([]*Stream, DefaultMaxStreams)
+
+	for i := range streams {
+		st, err := opener.Open(t.Context(), nil)
+		if err != nil {
+			t.Fatalf("open %d: %v", i, err)
+		}
+
+		streams[i] = st
+	}
+
+	if n := acceptor.Streams(); n != DefaultMaxStreams {
+		t.Fatalf("the accepting side holds %d streams, want %d", n, DefaultMaxStreams)
+	}
 
 	var wg sync.WaitGroup
 
 	errs := make(chan error, DefaultMaxStreams)
 
-	for i := range DefaultMaxStreams {
+	for i, st := range streams {
 		wg.Go(func() {
-			st, err := opener.Open(t.Context(), nil)
-			if err != nil {
-				errs <- fmt.Errorf("open %d: %w (session: %w)", i, err, opener.Err())
-
-				return
-			}
 			defer st.Close()
 
 			msg := []byte(fmt.Sprintf("stream %d says hello", i))
@@ -294,6 +308,67 @@ func TestTheStreamBoundIsHeld(t *testing.T) {
 	})
 }
 
+// THE OPENS BEING ANSWERED ARE BOUNDED: with as many handlers still reaching their guests
+// as the accepting side allows, the next open is refused as busy at once, and an open is
+// taken again once one of them has answered.
+func TestTheOpeningBoundIsHeld(t *testing.T) {
+	t.Parallel()
+
+	release := make(chan struct{})
+	reaching := make(chan struct{}, 2)
+
+	a, b := net.Pipe()
+	opener := Open(t.Context(), a, Options{})
+	acceptor := Accept(t.Context(), b, Options{MaxOpening: 2}, func(_ context.Context, open []byte) (io.ReadWriteCloser,
+		error,
+	) {
+		if string(open) == "slow" {
+			reaching <- struct{}{}
+			<-release
+		}
+
+		return echo(), nil
+	})
+
+	t.Cleanup(func() {
+		_ = opener.Close()
+		_ = acceptor.Close()
+	})
+
+	answered := make(chan error, 2)
+
+	for range 2 {
+		go func() {
+			_, err := opener.Open(t.Context(), []byte("slow"))
+			answered <- err
+		}()
+	}
+
+	<-reaching
+	<-reaching
+
+	if _, err := opener.Open(t.Context(), []byte("quick")); err == nil {
+		t.Fatal("an open past the opening bound was answered")
+	} else if r, ok := errors.AsType[*Refusal](err); !ok || r.Code != RefuseBusy {
+		t.Fatalf("an open past the opening bound answered %v, want busy", err)
+	}
+
+	close(release)
+
+	for range 2 {
+		if err := <-answered; err != nil {
+			t.Fatalf("a slow open: %v", err)
+		}
+	}
+
+	st, err := opener.Open(t.Context(), []byte("quick"))
+	if err != nil {
+		t.Fatalf("an open once the slow ones answered: %v", err)
+	}
+
+	_ = st.Close()
+}
+
 // AN OPEN ITS OPENER STOPPED WAITING FOR closes what the handler reached, or a guest's
 // terminal stays open with nobody at the other end.
 func TestACancelledOpenClosesWhatItReached(t *testing.T) {
@@ -303,7 +378,7 @@ func TestACancelledOpenClosesWhatItReached(t *testing.T) {
 	release := make(chan struct{})
 	closed := make(chan struct{})
 
-	opener, _ := pair(t, Options{}, func(context.Context, []byte) (io.ReadWriteCloser, error) {
+	opener, acceptor := pair(t, Options{}, func(context.Context, []byte) (io.ReadWriteCloser, error) {
 		close(reaching)
 		<-release
 
@@ -332,9 +407,10 @@ func TestACancelledOpenClosesWhatItReached(t *testing.T) {
 		t.Fatalf("a cancelled open answered %v", err)
 	}
 
-	// THE RESET HAS ARRIVED before the handler returns, so the handler's answer is the
-	// one the cancelled stream has to dispose of.
-	waitFor(t, func() bool { return opener.Streams() == 0 })
+	// THE RESET HAS ARRIVED AT THE ACCEPTING SIDE before the handler returns, which
+	// forgets the stream only when it reads it, so the handler's answer is the one the
+	// cancelled stream has to dispose of.
+	waitFor(t, func() bool { return acceptor.Streams() == 0 })
 	close(release)
 
 	select {
@@ -370,8 +446,26 @@ func TestTheFarEndGoingIsReadAfterItsLastBytes(t *testing.T) {
 		t.Fatalf("read %q, %v; want the last bytes and then the end", got, err)
 	}
 
-	if _, err := st.Write([]byte("x")); !errors.Is(err, ErrStreamClosed) {
-		t.Errorf("a write after the far end went: %v", err)
+	// THE END OF WHAT IT SENT IS A HALF-CLOSE, so a write may still be taken; a far end
+	// that went both ways fails the next write it is given, and the stream is reset as
+	// lost rather than read as whole.
+	deadline := time.Now().Add(10 * time.Second)
+
+	for {
+		_, err := st.Write([]byte("x"))
+		if r, ok := errors.AsType[*ResetError](err); ok && r.Code == ResetLost {
+			break
+		}
+
+		if err != nil {
+			t.Fatalf("a write after the far end went: %v, want a reset as lost", err)
+		}
+
+		if time.Now().After(deadline) {
+			t.Fatal("writes after the far end went were taken for ever")
+		}
+
+		time.Sleep(time.Millisecond)
 	}
 }
 
@@ -474,7 +568,7 @@ func TestABrokenPeerEndsTheSession(t *testing.T) {
 		},
 		"more data than was granted": func(c net.Conn) {
 			writeRaw(c, typeOpen, 1, nil)
-			for range DefaultWindow/MaxPayload + 1 {
+			for range Window/MaxPayload + 1 {
 				writeRaw(c, typeData, 1, make([]byte, MaxPayload))
 			}
 		},
@@ -550,16 +644,22 @@ func TestAnAnswerCrossingACancellationKeepsTheChannel(t *testing.T) {
 	}
 
 	// THE ORDERING THE TEST IS ABOUT: the answer arrives after the opener forgot the stream.
+	// Written whole before anything else, then a ping: the opener reads frames in order, so
+	// its pong proves it dispatched the answer and the channel lived through it.
 	waitFor(t, func() bool { return opener.Streams() == 0 })
-	go writeRaw(b, typeAccept, open.id, nil)
+	writeRaw(b, typeAccept, open.id, nil)
+	writeRaw(b, typePing, 0, []byte{0, 0, 0, 0, 0, 0, 0, 7})
 
-	go func() { ignore(io.Copy(io.Discard, b)) }()
-
-	time.Sleep(100 * time.Millisecond)
+	pong, err := readFrame(b)
+	if err != nil || pong.kind != typePong || pong.payload[7] != 7 {
+		t.Fatalf("after an answer crossing a cancellation the peer read %+v, %v; want its ping's pong", pong, err)
+	}
 
 	if err := opener.Err(); err != nil {
 		t.Fatalf("an answer crossing a cancellation ended the channel: %v", err)
 	}
+
+	go func() { ignore(io.Copy(io.Discard, b)) }()
 
 	writeRaw(b, typeAccept, open.id+41, nil)
 
@@ -630,29 +730,282 @@ func TestASilentPeerEndsTheSession(t *testing.T) {
 	})
 }
 
-// A PEER THAT ANSWERS KEEPS THE SESSION, however long nothing else is said.
+// A PEER THAT ANSWERS KEEPS THE SESSION, however long nothing else is said: a peer that
+// sends nothing of its own and only answers each ping with its pong, so the pong is what
+// keeps it.
 func TestAPeerThatAnswersPingsKeepsTheSession(t *testing.T) {
 	t.Parallel()
 
 	synctest.Test(t, func(t *testing.T) {
 		a, b := net.Pipe()
 		opener := Open(t.Context(), a, Options{PingEvery: time.Second, DeadAfter: 3 * time.Second})
-		acceptor := Accept(t.Context(), b, Options{PingEvery: time.Second, DeadAfter: 3 * time.Second}, echoHandler)
+
+		var pongs atomic.Int64
+
+		go func() {
+			for {
+				f, err := readFrame(b)
+				if err != nil {
+					return
+				}
+
+				if f.kind == typePing {
+					writeRaw(b, typePong, 0, f.payload)
+					pongs.Add(1)
+				}
+			}
+		}()
 
 		time.Sleep(time.Minute)
 		synctest.Wait()
 
 		if err := opener.Err(); err != nil {
-			t.Errorf("the opener ended: %v", err)
+			t.Errorf("a session whose peer answered every ping ended: %v", err)
 		}
 
-		if err := acceptor.Err(); err != nil {
-			t.Errorf("the acceptor ended: %v", err)
+		if pongs.Load() < 50 {
+			t.Errorf("the peer answered %d pings in a minute of one a second", pongs.Load())
 		}
 
 		_ = opener.Close()
-		_ = acceptor.Close()
+		_ = b.Close()
 	})
+}
+
+// A PEER THAT TALKS BUT NEVER READS ENDS THE SESSION: hearing it says nothing of whether
+// the session's own writes get anywhere, and a write that makes no progress is found.
+func TestAPeerThatNeverReadsEndsTheSession(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		a, b := net.Pipe()
+		s := Open(t.Context(), a, Options{PingEvery: time.Second, DeadAfter: 3 * time.Second})
+
+		stop := make(chan struct{})
+		defer close(stop)
+
+		// IT PINGS EVERY HALF SECOND, so the session always hears it, and reads nothing,
+		// so the session's first write, its own ping or the pong, never finishes.
+		go func() {
+			tick := time.NewTicker(500 * time.Millisecond)
+			defer tick.Stop()
+
+			for {
+				select {
+				case <-stop:
+					return
+				case <-tick.C:
+					writeRaw(b, typePing, 0, make([]byte, 8))
+				}
+			}
+		}()
+
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+
+		select {
+		case <-s.Done():
+		default:
+			t.Fatal("a session whose writes made no progress outlived its bound")
+		}
+
+		if !errors.Is(s.Err(), ErrDead) {
+			t.Errorf("the session ended with %v, want ErrDead", s.Err())
+		}
+
+		_ = b.Close()
+	})
+}
+
+// A FAR END THAT ANSWERS ONLY ONCE IT HAS READ EVERYTHING STILL ANSWERS: the opener's
+// half-close reaches it as a half-close, and the answer comes back.
+func TestAHalfCloseReachesTheFarEnd(t *testing.T) {
+	t.Parallel()
+
+	opener, _ := pair(t, Options{}, func(context.Context, []byte) (io.ReadWriteCloser, error) {
+		near, far := halfClosingPipe()
+
+		go func() {
+			defer far.Close()
+
+			got, err := io.ReadAll(far)
+			if err != nil {
+				return
+			}
+
+			ignore(far.Write([]byte("read " + strconv.Itoa(len(got)) + " bytes")))
+		}()
+
+		return near, nil
+	})
+
+	st, err := opener.Open(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if _, err := st.Write([]byte("the whole request")); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := st.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+
+	type answer struct {
+		got []byte
+		err error
+	}
+
+	answered := make(chan answer, 1)
+
+	go func() {
+		got, err := io.ReadAll(st)
+		answered <- answer{got, err}
+	}()
+
+	select {
+	case a := <-answered:
+		if a.err != nil || string(a.got) != "read 17 bytes" {
+			t.Fatalf("after a half-close the far end answered %q, %v", a.got, a.err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the far end never answered: the half-close did not reach it")
+	}
+}
+
+// halfClosingPipe is a pair of in-memory connections whose writer can say it will send
+// nothing more, as a TCP connection's can: net.Pipe cannot.
+func halfClosingPipe() (*halfConn, *halfConn) {
+	aR, bW := io.Pipe()
+	bR, aW := io.Pipe()
+
+	return &halfConn{r: aR, w: aW}, &halfConn{r: bR, w: bW}
+}
+
+type halfConn struct {
+	r *io.PipeReader
+	w *io.PipeWriter
+}
+
+func (c *halfConn) Read(p []byte) (int, error)  { return c.r.Read(p) }
+func (c *halfConn) Write(p []byte) (int, error) { return c.w.Write(p) }
+func (c *halfConn) CloseWrite() error           { return c.w.Close() }
+
+func (c *halfConn) Close() error {
+	_ = c.w.Close()
+
+	return c.r.Close()
+}
+
+// A NORMAL CLOSE STILL DELIVERS WHAT WAS WRITTEN BEFORE IT: a person's last keystrokes,
+// or a request followed by a close, reach the far end before it is closed.
+func TestANormalCloseDeliversTheLastBytes(t *testing.T) {
+	t.Parallel()
+
+	got := make(chan string, 1)
+
+	opener, _ := pair(t, Options{}, func(context.Context, []byte) (io.ReadWriteCloser, error) {
+		near, far := net.Pipe()
+
+		go func() {
+			defer far.Close()
+
+			all, _ := io.ReadAll(far) //nolint:errcheck // a close reads as the end, and what came before it is what is checked
+			got <- string(all)
+		}()
+
+		return near, nil
+	})
+
+	st, err := opener.Open(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := st.Write([]byte("exit\n")); err != nil {
+		t.Fatal(err)
+	}
+
+	_ = st.Close()
+
+	select {
+	case s := <-got:
+		if s != "exit\n" {
+			t.Errorf("the far end read %q before the close, want the last bytes", s)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the far end was never closed")
+	}
+}
+
+// A HANDLER THAT PANICS COSTS ITS OPEN AND NOTHING ELSE: the open is refused as
+// unavailable, saying nothing of the panic, and the channel carries the next one.
+func TestAPanickingHandlerCostsOnlyItsOpen(t *testing.T) {
+	t.Parallel()
+
+	opener, _ := pair(t, Options{}, func(_ context.Context, open []byte) (io.ReadWriteCloser, error) {
+		if string(open) == "panic" {
+			panic("a secret the provider held")
+		}
+
+		return echo(), nil
+	})
+
+	_, err := opener.Open(t.Context(), []byte("panic"))
+
+	r, ok := errors.AsType[*Refusal](err)
+	if !ok || r.Code != RefuseUnavailable || strings.Contains(err.Error(), "secret") {
+		t.Fatalf("a panicking handler's open answered %v", err)
+	}
+
+	st, err := opener.Open(t.Context(), []byte("echo"))
+	if err != nil {
+		t.Fatalf("the open after a panic: %v", err)
+	}
+	defer st.Close()
+
+	roundTrip(t, st, "still here")
+}
+
+// THE FRAME LAYOUT IS PINNED BY LITERAL BYTES, apart from the constants that write it,
+// because a node and a plane of different builds must read each other's frames.
+func TestTheFrameLayoutIsPinned(t *testing.T) {
+	t.Parallel()
+
+	a, b := net.Pipe()
+	s := Open(t.Context(), a, Options{})
+
+	t.Cleanup(func() {
+		_ = s.Close()
+		_ = b.Close()
+	})
+
+	go func() { ignore(0, s.writeFrame(nil, typeData, 0x01020304, []byte("hi"))) }()
+
+	got := make([]byte, 11)
+	if _, err := io.ReadFull(b, got); err != nil {
+		t.Fatal(err)
+	}
+
+	if want := []byte{4, 1, 2, 3, 4, 0, 0, 0, 2, 'h', 'i'}; !bytes.Equal(got, want) {
+		t.Errorf("a data frame is % x, want % x", got, want)
+	}
+
+	for name, pair := range map[string][2]byte{
+		"open": {typeOpen, 1}, "accept": {typeAccept, 2}, "refuse": {typeRefuse, 3}, "data": {typeData, 4},
+		"window": {typeWindow, 5}, "close": {typeClose, 6}, "reset": {typeReset, 7}, "ping": {typePing, 8},
+		"pong": {typePong, 9}, "goaway": {typeGoAway, 10},
+	} {
+		if pair[0] != pair[1] {
+			t.Errorf("%s is type %d, pinned as %d", name, pair[0], pair[1])
+		}
+	}
+
+	if Window != 128<<10 {
+		t.Errorf("the window is %d, pinned as %d: both sides start their peer's credit from it", Window, 128<<10)
+	}
 }
 
 // ignore discards what a write or a copy answered: the test's own read at the other end

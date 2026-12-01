@@ -161,16 +161,22 @@ func TestRealFirecrackerTerminalAcrossARestoreAndASnapshot(t *testing.T) {
 		}
 	}()
 
-	t.Logf("MEASURED: idle after the snapshot, the established session: %s", watch(reads, ended, 10*time.Second))
+	idle := watch(reads, ended, 10*time.Second, "")
+	t.Logf("MEASURED: idle after the snapshot, the established session: %s", idle.said)
 
-	typed := relay.WriteFrame(session, relay.KindData, []byte("echo billet-after-snapshot\n"))
-	afterTyping := watch(reads, ended, 20*time.Second)
-	t.Logf("MEASURED: typing into it after the snapshot answered %v, and then the session: %s", typed, afterTyping)
+	// AN END WHILE IDLE IS THE ANSWER ALREADY, and is not waited for again.
+	if !idle.ended {
+		typed := relay.WriteFrame(session, relay.KindData, []byte("echo billet-after-snapshot\n"))
+		afterTyping := watch(reads, ended, 20*time.Second, "billet-after-snapshot")
+		t.Logf("MEASURED: typing into it after the snapshot answered %v, and then the session: %s", typed,
+			afterTyping.said)
 
-	// THE RELAY MUST LEARN EITHER WAY once the person types: a session that neither ends nor
-	// answers would hold its stream open with nobody served by it.
-	if strings.HasPrefix(afterTyping, "nothing within") {
-		t.Error("an established session typed into after a snapshot neither ended nor answered")
+		// THE RELAY MUST LEARN EITHER WAY once the person types: the session ends, or the
+		// command typed after the snapshot answers. Anything else would hold its stream open
+		// with nobody served by it.
+		if !afterTyping.ended && !afterTyping.answered {
+			t.Error("an established session typed into after a snapshot neither ended nor answered the command")
+		}
 	}
 
 	_ = session.Close()
@@ -283,33 +289,50 @@ func runIn(t *testing.T, session io.ReadWriter, marker string) bool {
 	}
 }
 
-// watch says what a session's reader saw within limit: the end of the stream, an error, the
+// watched is what a session's reader saw: whether it ended, whether output carrying the
+// marker came back, and what it was in words.
+type watched struct {
+	ended, answered bool
+	said            string
+}
+
+// watch says what a session's reader saw within limit: the end of the stream, an error,
+// output carrying marker (twice: the typed line's echo and the command's output), the
 // frames it read, or nothing.
-func watch(reads <-chan relay.Frame, ended <-chan error, limit time.Duration) string {
+func watch(reads <-chan relay.Frame, ended <-chan error, limit time.Duration, marker string) watched {
 	deadline := time.NewTimer(limit)
 	defer deadline.Stop()
 
-	frames, data := 0, 0
+	frames := 0
+
+	var seen bytes.Buffer
 
 	for {
 		select {
 		case f := <-reads:
 			frames++
+
 			if f.Kind == relay.KindData {
-				data += len(f.Payload)
+				seen.Write(f.Payload)
+			}
+
+			if marker != "" && strings.Count(seen.String(), marker) >= 2 {
+				return watched{answered: true, said: fmt.Sprintf("the command's output, after %d frames", frames)}
 			}
 		case err := <-ended:
 			if errors.Is(err, io.EOF) {
-				return fmt.Sprintf("the end of the stream, after %d frames (%d bytes)", frames, data)
+				return watched{ended: true, said: fmt.Sprintf("the end of the stream, after %d frames (%d bytes)",
+					frames, seen.Len())}
 			}
 
-			return fmt.Sprintf("an error after %d frames (%d bytes): %v", frames, data, err)
+			return watched{ended: true, said: fmt.Sprintf("an error after %d frames (%d bytes): %v", frames,
+				seen.Len(), err)}
 		case <-deadline.C:
 			if frames == 0 {
-				return "nothing within " + limit.String()
+				return watched{said: "nothing within " + limit.String()}
 			}
 
-			return fmt.Sprintf("%d frames (%d bytes) and no end within %s", frames, data, limit)
+			return watched{said: fmt.Sprintf("%d frames (%d bytes) and no end within %s", frames, seen.Len(), limit)}
 		}
 	}
 }
