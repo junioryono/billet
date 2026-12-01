@@ -1,6 +1,7 @@
 package edge
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -1282,6 +1283,15 @@ func TestALinkIsAdmittedOnlyForASettledUnbarredSession(t *testing.T) {
 	if !g.Holds() || r.srv.admitsLink(g) {
 		t.Error("a link was admitted for a barred session, its grant still holding")
 	}
+
+	// TAKEN BY A RELINK UNDER THE LOCK, NOT YET ENDED: no longer the grant held.
+	r.srv.mu.Lock()
+	r.srv.barred = nil
+	delete(r.srv.live, id)
+	r.srv.mu.Unlock()
+	if !g.Holds() || r.srv.admitsLink(g) {
+		t.Error("a link was admitted on a grant this process no longer holds for the session")
+	}
 }
 
 // AN UNLINK IS ADMITTED UNDER THE EDGE'S LOCK as a link's write is: for a person
@@ -1420,6 +1430,7 @@ func TestASuccessfulReadPastTheTokenIsTheTokens(t *testing.T) {
 	go func() { done <- r.finishLink(b, "tok-brief", signin, state) }()
 	t.Cleanup(func() {
 		release.Do(func() { close(gate) })
+		<-done
 	})
 	select {
 	case <-listing:
@@ -1431,6 +1442,7 @@ func TestASuccessfulReadPastTheTokenIsTheTokens(t *testing.T) {
 
 	select {
 	case rec := <-done:
+		done <- rec // for the cleanup's join
 		if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), "not one its issuer vouches for") {
 			t.Errorf("a callback whose read succeeded past its token: %d %s; want the token's expiry", rec.Code,
 				rec.Body)
@@ -1524,5 +1536,142 @@ func TestARequestIsServedOnTheGrantHeldNow(t *testing.T) {
 	who := whoIs(t, r.do(http.MethodGet, "/api/v1/who", both(b, "tok-ursula")).Result())
 	if who["github"] != "octocat" {
 		t.Errorf("a request whose grant was taken while it was verified is %v; want the row's person now", who)
+	}
+}
+
+// A PERSON UNSETTLED, OR A SESSION BARRED, WHILE A REQUEST IS VERIFIED is refused
+// by the last admission alone, the grant still the one held: unsettled is a 503
+// that keeps the cookies, barred a request to sign in again.
+func TestTheLastAdmissionRefusesOnItsOwn(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		mark   func(r *rig, id string)
+		status int
+		clears bool
+	}{
+		"unsettled": {func(r *rig, _ string) {
+			r.srv.unsettled = map[string]map[string]bool{subjectKey(accessIssuer, "u-1"): {"another": true}}
+		}, http.StatusServiceUnavailable, false},
+		"barred": {func(r *rig, id string) {
+			r.srv.barLocked(id, r.clock.Now().Add(time.Hour))
+		}, http.StatusUnauthorized, true},
+		// BOTH, as unknownOutcome leaves its own session: the bar decides, as at the
+		// first check, so the session is told one thing whichever check sees it.
+		"barred and unsettled": {func(r *rig, id string) {
+			r.srv.barLocked(id, r.clock.Now().Add(time.Hour))
+			r.srv.unsettled = map[string]map[string]bool{subjectKey(accessIssuer, "u-1"): {id: true}}
+		}, http.StatusUnauthorized, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			r := newProxyRig(t)
+			b := r.proxySignIn("tok-ursula")
+			id := r.sessionIDOf(b)
+			if rec := r.do(http.MethodGet, "/api/v1/who", both(b, "tok-ursula")); rec.Code != http.StatusOK {
+				t.Fatalf("the session before: %d %s", rec.Code, rec.Body)
+			}
+			r.proxy.set(func(f *tokenIssuer) {
+				f.during = func() {
+					r.srv.mu.Lock()
+					tc.mark(r, id)
+					r.srv.mu.Unlock()
+				}
+			})
+
+			rec := r.do(http.MethodGet, "/api/v1/who", both(b, "tok-ursula"))
+			if rec.Code != tc.status || strings.Contains(rec.Body.String(), `"subject"`) || cleared(rec) != tc.clears {
+				t.Errorf("a request %s while verified: %d %s, cookies %v; want %d from no handler", name, rec.Code,
+					rec.Body, cookiesOf(rec), tc.status)
+			}
+		})
+	}
+}
+
+// A SIGN-IN WHOSE WRITE OUTLASTED ITS EXPIRY is told to sign in again, never that
+// the ledger is away.
+func TestASignInWhoseWriteOutlastedItIsToldSo(t *testing.T) {
+	t.Parallel()
+
+	r := newProxyRig(t)
+	r.proxy.set(func(f *tokenIssuer) {
+		f.tokens["tok-brief"] = oidc.Claims{Subject: "u-1", Expiry: r.clock.Now().Add(time.Minute)}
+	})
+	r.store.mu.Lock()
+	r.store.duringCreate = func() { r.clock.advance(2 * time.Minute) }
+	r.store.createErr = errors.New("context deadline exceeded")
+	r.store.mu.Unlock()
+
+	rec := r.do(http.MethodGet, "/auth/oidc/access/start", through("tok-brief"))
+	if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), "sign in again") {
+		t.Errorf("a sign-in whose write outlasted its expiry: %d %s; want 401 sign in again", rec.Code, rec.Body)
+	}
+}
+
+// A SIGN-IN WHOSE WRITE SUCCEEDED ONLY ONCE ITS EXPIRY HAD COME hands out no
+// cookies: it is told to sign in again, and the browser keeps what it had.
+func TestASignInWrittenPastItsExpiryHandsOutNothing(t *testing.T) {
+	t.Parallel()
+
+	r := newProxyRig(t)
+	r.proxy.set(func(f *tokenIssuer) {
+		f.tokens["tok-brief"] = oidc.Claims{Subject: "u-1", Expiry: r.clock.Now().Add(time.Minute)}
+	})
+	r.store.mu.Lock()
+	r.store.duringCreate = func() { r.clock.advance(2 * time.Minute) }
+	r.store.mu.Unlock()
+
+	rec := r.do(http.MethodGet, "/auth/oidc/access/start", through("tok-brief"))
+	if rec.Code != http.StatusUnauthorized || len(cookiesOf(rec)) != 0 {
+		t.Errorf("a sign-in written past its expiry: %d %s, cookies %v; want 401, no cookies", rec.Code, rec.Body,
+			cookiesOf(rec))
+	}
+}
+
+// A REQUEST ITS CLIENT GAVE UP REACHES NO HANDLER.
+func TestARequestGivenUpReachesNoHandler(t *testing.T) {
+	t.Parallel()
+
+	r := newProxyRig(t)
+	b := r.proxySignIn("tok-ursula")
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/v1/wait", http.NoBody)
+	both(b, "tok-ursula")(req)
+	rec := httptest.NewRecorder()
+	r.h.ServeHTTP(rec, req)
+
+	select {
+	case <-r.api.entered:
+		t.Error("a request its client gave up reached the API")
+	default:
+	}
+}
+
+// A HEAD OF A ROUTE THAT SIGNS IN DOES NOTHING SIGNING IN DOES: it writes no
+// session and spends no callback's code.
+func TestAHeadSignsNobodyIn(t *testing.T) {
+	t.Parallel()
+
+	r := newProxyRig(t)
+	if rec := r.do(http.MethodHead, "/auth/oidc/access/start", through("tok-ursula")); rec.Code !=
+		http.StatusMethodNotAllowed || r.store.created != 0 || len(cookiesOf(rec)) != 0 {
+		t.Errorf("a HEAD of a proxy's sign-in: %d, %d written, cookies %v; want 405, nothing", rec.Code,
+			r.store.created, cookiesOf(rec))
+	}
+
+	b := r.proxySignIn("tok-ursula")
+	signin, state := r.beginLink(b)
+	head := r.do(http.MethodHead, "/auth/github/callback?code=a-code&state="+url.QueryEscape(state),
+		func(req *http.Request) {
+			both(b, "tok-ursula")(req)
+			req.AddCookie(signin)
+		})
+	if head.Code != http.StatusMethodNotAllowed || len(cookiesOf(head)) != 0 {
+		t.Errorf("a HEAD of the callback: %d, cookies %v; want 405, nothing", head.Code, cookiesOf(head))
+	}
+	if rec := r.finishLink(b, "tok-ursula", signin, state); rec.Code != http.StatusSeeOther {
+		t.Errorf("the callback after a HEAD of it: %d %s; want it to finish", rec.Code, rec.Body)
 	}
 }

@@ -183,6 +183,19 @@ func (s *Server) anotherFlows(r *http.Request, flows ...string) bool {
 	return ok && !slices.Contains(flows, st.Flow)
 }
 
+// headOnly answers a HEAD of a route that signs in, which Go's router sends to
+// its GET, with nothing done: a HEAD a link checker or a prefetch sends must not
+// write a session, spend a person's bound, or spend a callback's code.
+func headOnly(w http.ResponseWriter, r *http.Request) bool {
+	if r.Method != http.MethodHead {
+		return false
+	}
+	w.Header().Set("Allow", http.MethodGet)
+	w.WriteHeader(http.StatusMethodNotAllowed)
+
+	return true
+}
+
 // githubStart sends a browser to GitHub to sign in with the sign-in App.
 func (s *Server) githubStart(w http.ResponseWriter, r *http.Request) {
 	if s.opts.GitHub == nil {
@@ -206,6 +219,9 @@ func (s *Server) githubStart(w http.ResponseWriter, r *http.Request) {
 // person who sees nothing the deployment serves is refused, and nothing is
 // written for them.
 func (s *Server) githubCallback(w http.ResponseWriter, r *http.Request) {
+	if headOnly(w, r) {
+		return
+	}
 	gh := s.opts.GitHub
 	if gh == nil {
 		api.WriteError(w, http.StatusNotFound, api.CodeNotFound, "GitHub sign-in is not configured here")
@@ -273,6 +289,9 @@ func (s *Server) githubCallback(w http.ResponseWriter, r *http.Request) {
 // oidcStart sends a browser to a configured issuer to sign in, or for an issuer
 // whose proxy is in front of the edge, signs the person in from its assertion.
 func (s *Server) oidcStart(w http.ResponseWriter, r *http.Request) {
+	if headOnly(w, r) {
+		return
+	}
 	issuer, ok := s.issuerRoute(r.PathValue("name"))
 	switch {
 	case ok && issuer.Assertion != nil:
@@ -308,6 +327,9 @@ func (s *Server) oidcStart(w http.ResponseWriter, r *http.Request) {
 // ID token the issuer signed, with this sign-in's nonce, and a session that ends
 // no later than that token.
 func (s *Server) oidcCallback(w http.ResponseWriter, r *http.Request) {
+	if headOnly(w, r) {
+		return
+	}
 	issuer, ok := s.issuerRoute(r.PathValue("name"))
 	if !ok || !issuer.Verifier.CanSignIn() || issuer.Assertion != nil {
 		api.WriteError(w, http.StatusNotFound, api.CodeNotFound, "no issuer signs people in by that name here")
@@ -458,6 +480,16 @@ func (s *Server) startSession(w http.ResponseWriter, r *http.Request, p webauth.
 		s.opts.Log.Warn("a session could not be written", "error", err)
 		api.WriteError(w, http.StatusServiceUnavailable, api.CodeUnavailable,
 			"the session could not be kept just now; sign in again")
+
+		return
+	}
+
+	// A WRITE THAT SUCCEEDED ONCE THE EXPIRY HAD COME hands out nothing: the
+	// browser keeps the cookies it has, and the session written dies unheld.
+	now = s.opts.Now()
+	if !expires.After(now) {
+		api.WriteError(w, http.StatusUnauthorized, api.CodeUnauthenticated,
+			"the sign-in expired before it could be kept; sign in again")
 
 		return
 	}

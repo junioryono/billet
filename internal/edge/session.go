@@ -112,18 +112,23 @@ func (s *Server) authenticated(next http.Handler) http.Handler {
 		// with it, while the session and other requests go on.
 		if !a.until.IsZero() {
 			var cancelUntil context.CancelFunc
-			ctx, cancelUntil = context.WithDeadline(ctx, a.until)
+			ctx, cancelUntil = context.WithDeadlineCause(ctx, a.until, errProxyTokenOver)
 			defer cancelUntil()
 
 			// A TOKEN THAT LAPSED SINCE IT WAS VERIFIED admits nothing: the handler is
 			// never started on a context already over, which one that answers without
-			// reading it would not notice. The cookies stay; the next request through
-			// the proxy carries a token that holds.
-			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			// reading it would not notice. Told by the token's own deadline and the
+			// clock, never by the request's: the cookies stay, and the next request
+			// through the proxy carries a token that holds.
+			if errors.Is(context.Cause(ctx), errProxyTokenOver) || !a.until.After(s.opts.Now()) {
 				refuseProxyToken.write(w, s.cookies)
 
 				return
 			}
+		}
+		// A REQUEST ITS CLIENT ALREADY GAVE UP is not dispatched.
+		if r.Context().Err() != nil {
+			return
 		}
 
 		// NO HANDLER RUNS UNDER A GRANT ALREADY OVER. A bearer token's is over when
@@ -372,11 +377,13 @@ func (s *Server) admitted(row *Session, l *live) (*refusal, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if _, unsettled := s.unsettled[subjectKey(row.Issuer, row.Subject)]; unsettled {
-		return refuseUnavailable, false
-	}
+	// THE BAR FIRST, as the first check reads them: the session whose link's
+	// outcome is unknown signs in again, its person's other sessions wait.
 	if until, barred := s.barred[row.ID]; barred && until.After(s.opts.Now()) {
 		return refuseSignInAgain, false
+	}
+	if _, unsettled := s.unsettled[subjectKey(row.Issuer, row.Subject)]; unsettled {
+		return refuseUnavailable, false
 	}
 
 	return nil, s.live[row.ID] != l
@@ -480,8 +487,11 @@ func (s *Server) admitsLink(g *webauth.Grant) bool {
 	p := g.Principal
 	until, barred := s.barred[p.SessionID]
 	_, unsettled := s.unsettled[subjectKey(p.Issuer, p.Subject)]
+	// THE GRANT THIS PROCESS HOLDS FOR THE SESSION NOW, not one a link or an unlink
+	// took under this lock and ends just after releasing it.
+	l, held := s.live[p.SessionID]
 
-	return g.Holds() && (!barred || !until.After(s.opts.Now())) && !unsettled
+	return g.Holds() && held && l.grant == g && (!barred || !until.After(s.opts.Now())) && !unsettled
 }
 
 // pruneRecords forgets, under s.mu, the invalidations and observed ends older than

@@ -81,6 +81,9 @@ type memStore struct {
 	beforeEnd func()
 	// unlinkAppliedErr, when set, is answered by an unlink after it was applied.
 	unlinkAppliedErr error
+	// duringCreate, when set, runs once as the next session write begins, with
+	// the store's lock held: what passes while the ledger writes.
+	duringCreate func()
 	// unlinks and linksAsked count the unlinks and links asked of the store.
 	unlinks, linksAsked int
 }
@@ -131,6 +134,10 @@ func (m *memStore) Link(_ context.Context, l NewLink) (int64, error) {
 	}
 	for k, v := range m.links {
 		if k[0] == l.Issuer && k[1] != l.Subject && v.ID == l.GitHub.ID {
+			if !l.NotAfter.IsZero() && !m.now().Before(l.NotAfter) {
+				return 0, ErrLinkTooLate
+			}
+
 			return 0, ErrLinkedElsewhere
 		}
 	}
@@ -209,6 +216,11 @@ func (m *memStore) Create(_ context.Context, n NewSession) error {
 
 // createLocked writes a session with m.mu held.
 func (m *memStore) createLocked(n NewSession) error {
+	if m.duringCreate != nil {
+		during := m.duringCreate
+		m.duringCreate = nil
+		during()
+	}
 	if m.createErr != nil {
 		return m.createErr
 	}
