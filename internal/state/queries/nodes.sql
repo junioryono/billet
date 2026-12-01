@@ -104,15 +104,6 @@ SELECT name, provider, site, total_vcpu, total_memory, ec2_shapes, wire_version,
  WHERE live = 1 AND drained = 0
  ORDER BY name;
 
--- name: ListGuardedNodes :many
--- The placeable hosts whose memory guard holds their purchases to what they report
--- available (#754), with the process their registration named, which a reading must
--- come from. Its own statement, so a fleet with no guarded host reads no row more.
-SELECT name, incarnation, memory_guard_min_available, memory_guard_max_full_centi
-  FROM nodes
- WHERE live = 1 AND drained = 0 AND memory_guard_min_available > 0
- ORDER BY name;
-
 -- name: ListContributingNodes :many
 -- What every host the fleet still expects to answer contributes, offline ones
 -- included: the hosts a deployment ceiling is sized for.

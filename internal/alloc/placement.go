@@ -48,6 +48,9 @@ type placer struct {
 	// committed is what every open lease in the deployment holds, from the
 	// fleet this placer was made from (fleet.committedVCPU).
 	committed Usage
+	// guardRooms is each guarded host's room and what held it (#754), from the
+	// fleet this placer was made from, for a refusal to name.
+	guardRooms map[string]guardRoom
 }
 
 // fleet is what every machine has left, measured once.
@@ -77,6 +80,9 @@ type fleet struct {
 	// that read no leases.
 	committedVCPU   int
 	committedMemory config.ByteSize
+	// guardRooms is each guarded host's room and what held it (#754), measured with
+	// the fleet, for a refusal to name without reading the guards again.
+	guardRooms map[string]guardRoom
 }
 
 type placementCost struct {
@@ -189,6 +195,8 @@ func (a *Allocator) fleetResources(ctx context.Context, tx querier) (*fleet, err
 			f.memory[n.name] = min(f.memory[n.name], room.room)
 		}
 	}
+
+	f.guardRooms = rooms
 
 	return f, nil
 }
@@ -314,6 +322,7 @@ func (f *fleet) forTier(a *Allocator, t config.Tier) *placer {
 		rank:             make(map[string]int, len(nodes)),
 		policy:           a.placement.Or(),
 		committed:        Usage{VCPU: f.committedVCPU, Memory: f.committedMemory},
+		guardRooms:       f.guardRooms,
 	}
 
 	for _, n := range nodes {

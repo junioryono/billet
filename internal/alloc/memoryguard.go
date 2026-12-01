@@ -146,25 +146,6 @@ func (a *Allocator) guardRooms(ctx context.Context, tx querier, guards map[strin
 	return rooms, nil
 }
 
-// memoryGuards is each placeable guarded host's guard, by name.
-func (a *Allocator) memoryGuards(ctx context.Context, tx querier) (map[string]nodeGuard, error) {
-	rows, err := state.ReadQueries(tx).ListGuardedNodes(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("alloc: list the hosts with a memory guard: %w", err)
-	}
-
-	guards := make(map[string]nodeGuard, len(rows))
-	for _, row := range rows {
-		guards[row.Name] = nodeGuard{
-			incarnation:  row.Incarnation,
-			minAvailable: config.ByteSize(row.MemoryGuardMinAvailable),
-			maxFullCenti: row.MemoryGuardMaxFullCenti,
-		}
-	}
-
-	return guards, nil
-}
-
 // guardCenti is a pressure in percent as the ledger keeps it, in hundredths, rounded
 // DOWN: a limit finer than a hundredth is kept at or below what was written, never
 // above it.

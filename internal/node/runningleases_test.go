@@ -81,4 +81,10 @@ func TestAGuestSeenStoppedIsNotNamedRunning(t *testing.T) {
 	if got := r.RunningLeases(); len(got) != 0 {
 		t.Fatalf("a guest a sweep saw stopped was named %v", got)
 	}
+
+	// AND A LATER SWEEP THAT NO LONGER LISTS IT does not bring it back.
+	r.noteStopped(nil)
+	if got := r.RunningLeases(); len(got) != 0 {
+		t.Fatalf("a guest seen stopped and then gone was named %v", got)
+	}
 }

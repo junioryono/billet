@@ -152,9 +152,7 @@ func (a *Allocator) WhyNoRoom(ctx context.Context, tier string) (RoomRefusal, er
 		case p.total(t) == 0:
 			out.HostsFull = fits
 
-			if err := a.memoryHeld(ctx, tx, t, &out); err != nil {
-				return err
-			}
+			a.memoryHeld(p, t, &out)
 
 			return a.potsWhateverTheHosts(ctx, tx, t, floors, &out)
 		}
@@ -295,22 +293,10 @@ func (a *Allocator) potRoom(ctx context.Context, tx querier, t config.Tier, floo
 // memoryHeld names each full guarded host whose reading leaves less than one of the
 // tier's shape, and why (#754), so a refusal says the host and the figure rather
 // than only that it is full.
-func (a *Allocator) memoryHeld(ctx context.Context, tx querier, t config.Tier, out *RoomRefusal) error {
-	guards, err := a.memoryGuards(ctx, tx)
-	if err != nil {
-		return err
-	}
-
-	rooms, err := a.guardRooms(ctx, tx, guards)
-	if err != nil {
-		return err
-	}
-
+func (a *Allocator) memoryHeld(p *placer, t config.Tier, out *RoomRefusal) {
 	for _, host := range out.HostsFull {
-		if room, ok := rooms[host]; ok && room.room < t.Memory {
+		if room, ok := p.guardRooms[host]; ok && room.room < t.Memory {
 			out.MemoryHeld = append(out.MemoryHeld, host+": "+room.why)
 		}
 	}
-
-	return nil
 }

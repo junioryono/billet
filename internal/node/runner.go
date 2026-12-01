@@ -223,6 +223,11 @@ type Runner struct {
 	// strayGrace on. Both guarded by mu; see noteStopped.
 	stoppedSince  map[string]time.Time
 	stoppedProved map[string]bool
+	// everStopped marks an instance a sweep has seen stopped, until its running
+	// entry goes: a guest seen stopped is never named running in a memory reading
+	// again (#754), even when a later sweep no longer lists it and stoppedSince is
+	// forgotten. Under mu.
+	everStopped map[string]bool
 	// sets caches tier to scale-set id. Looked up once per tier rather than per
 	// launch, because it does not change while the process runs and a lookup on
 	// the launch path is a round trip in front of every job.
@@ -739,6 +744,7 @@ func (r *Runner) Launch(
 	// A proof about an earlier instance of this name is not one about this one.
 	delete(r.stoppedSince, inst.Name)
 	delete(r.stoppedProved, inst.Name)
+	delete(r.everStopped, inst.Name)
 	// THE LEASE IS KEPT WITH THE INSTANCE, because renewing or releasing it needs
 	// the epoch and the instance name carries only the id. It is needed exactly
 	// once — when this process is superseded and everything it is running becomes
@@ -789,6 +795,7 @@ func (r *Runner) dropRunningLocked(name string) {
 	}
 	delete(r.stoppedSince, name)
 	delete(r.stoppedProved, name)
+	delete(r.everStopped, name)
 }
 
 func (r *Runner) removeRegistration(
@@ -1055,6 +1062,7 @@ func (r *Runner) destroy(ctx context.Context, requestID int64) error {
 	delete(r.runningLease, requestID)
 	delete(r.stoppedSince, inst.Name)
 	delete(r.stoppedProved, inst.Name)
+	delete(r.everStopped, inst.Name)
 	r.mu.Unlock()
 	r.forgetMonitoring(inst.Name)
 
@@ -2112,7 +2120,7 @@ func (r *Runner) privatePoolMintable(label string) error {
 
 // RunningLeases are the leases whose guests this process has running: an entry is
 // recorded only once the provider has returned the guest, and a recovery records what
-// it adopts, and one a sweep has seen stopped is left out. A guarded node's memory reading names them, snapshotted before
+// it adopts, and one a sweep has ever seen stopped is left out until its entry goes. A guarded node's memory reading names them, snapshotted before
 // MemAvailable, as the only charges it includes (#754); custody, a launch in progress
 // and anything else is counted against the reading.
 func (r *Runner) RunningLeases() []string {
@@ -2123,9 +2131,7 @@ func (r *Runner) RunningLeases() []string {
 	for request, lease := range r.runningLease {
 		// A GUEST A SWEEP HAS SEEN STOPPED IS NOT NAMED, though its entry waits for
 		// its destroy: only a guest the provider shows running is in the reading.
-		if inst := r.running[request]; lease == nil || lease.ID == "" || inst == nil {
-			continue
-		} else if _, stopped := r.stoppedSince[inst.Name]; stopped {
+		if inst := r.running[request]; lease == nil || lease.ID == "" || inst == nil || r.everStopped[inst.Name] {
 			continue
 		}
 		out = append(out, lease.ID)
