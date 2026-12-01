@@ -37,6 +37,7 @@ var engineEvents = map[string]bool{
 	"Target.targetDestroyed":    true,
 	"Target.targetInfoChanged":  true,
 	"Page.screencastFrame":      true,
+	"Page.frameNavigated":       true,
 }
 
 // cdpCaller is what the engine asks Chrome through: a command in a session ("" is the

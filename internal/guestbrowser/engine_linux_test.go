@@ -527,7 +527,8 @@ func TestAPageThatCouldNotBePreparedEndsItsBrowserOnlyWhenItRemains(t *testing.T
 		listed   bool
 		ended    bool
 	}{
-		"gone before its close was asked": {attached: false, ended: false},
+		// LISTED, so only its being gone from the launch's own record can spare it.
+		"gone before its close was asked": {attached: false, listed: true, ended: false},
 		"gone by the time it was closed":  {attached: true, listed: false, ended: false},
 		"there and not closed":            {attached: true, listed: true, ended: true},
 	}
@@ -717,4 +718,69 @@ func TestDevToolsActivePortIsReadStrictly(t *testing.T) {
 			t.Errorf("%q was read as a port file", strings.ReplaceAll(s, "\n", `\n`))
 		}
 	}
+}
+
+// A COMMIT OF A PAGE'S MAIN FRAME, AS CHROME WRITES IT INTO THE ENGINE'S PIPE, IS A NEW
+// DOCUMENT; a subframe's is not.
+func TestAMainFrameCommitInThePipeMakesANewDocument(t *testing.T) {
+	f := newFakeChrome(t)
+
+	b := &browser{cdp: f.conn, hub: newHub(&fakeCaller{}, quiet()), attached: map[string]string{},
+		ready: map[string]bool{}, waiting: map[string]chan string{}, info: map[string]targetInfo{}}
+	b.hub.addPage("S1", "T1", "https://a.example/", "")
+
+	e := NewEngine(Config{})
+
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		e.events(t.Context(), b)
+	}()
+
+	doc := func() uint64 {
+		b.hub.mu.Lock()
+		defer b.hub.mu.Unlock()
+
+		return b.hub.pages[0].doc
+	}
+
+	// A MARK AFTER EACH, read once the events before it have been: the events loop
+	// handles them in order.
+	mark := func(n int) {
+		f.write(t, fmt.Sprintf(`{"method":"Target.targetInfoChanged","params":{"targetInfo":{"targetId":"T1",`+
+			`"type":"page","url":"https://a.example/","title":"%d"}}}`, n))
+
+		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+			b.hub.mu.Lock()
+			title := b.hub.pages[0].title
+			b.hub.mu.Unlock()
+
+			if title == fmt.Sprint(n) {
+				return
+			}
+
+			if time.Now().After(deadline) {
+				t.Fatal("the events loop did not read the mark")
+			}
+		}
+	}
+
+	f.write(t, `{"method":"Page.frameNavigated","sessionId":"S1","params":{"frame":{"id":"F2","parentId":"F1","url":"https://ads.example/"}}}`)
+	mark(1)
+
+	if got := doc(); got != 1 {
+		t.Errorf("a subframe's commit made document %d, want 1 still", got)
+	}
+
+	f.write(t, `{"method":"Page.frameNavigated","sessionId":"S1","params":{"frame":{"id":"F1","url":"https://b.example/"}}}`)
+	mark(2)
+
+	if got := doc(); got == 1 {
+		t.Error("a commit of the main frame, written into the pipe, made no new document")
+	}
+
+	_ = f.out.Close()
+	<-done
 }

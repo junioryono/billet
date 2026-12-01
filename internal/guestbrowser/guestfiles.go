@@ -109,9 +109,9 @@ const (
 )
 
 // installPolicy writes the policy into dir durably, then reads it back and refuses
-// unless it is what was written, or unless another file there sets one of its policies
-// otherwise: Chrome merges every file in the directory, and which of two conflicting
-// files wins is not the engine's to know.
+// unless it is what was written, or if another file there sets one of its policies
+// otherwise, or might: Chrome merges every file in the directory, and which of two
+// conflicting files wins is not the engine's to know.
 func installPolicy(dir string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("guestbrowser: make the policy directory: %w", err)
@@ -137,9 +137,11 @@ func installPolicy(dir string) error {
 	return noConflictingPolicy(dir)
 }
 
-// noConflictingPolicy refuses a policy directory holding another file, of the kind
-// Chrome reads, that sets one of the engine's policies to another value, or one it
-// could not read.
+// noConflictingPolicy refuses a policy directory holding another file that sets one of
+// the engine's policies to another value, and one it cannot tell of: anything but a
+// regular file, one it could not read, or one it cannot read as a JSON object. Chrome
+// reads every file there, whatever its name, and is laxer than Go's JSON (a trailing
+// comma, a byte-order mark), so what Go cannot read may be a policy Chrome applies.
 func noConflictingPolicy(dir string) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -151,7 +153,7 @@ func noConflictingPolicy(dir string) error {
 	}
 
 	for _, entry := range entries {
-		if entry.Name() == policyFile || !strings.HasSuffix(entry.Name(), ".json") {
+		if entry.Name() == policyFile {
 			continue
 		}
 
@@ -163,9 +165,8 @@ func noConflictingPolicy(dir string) error {
 
 		var other map[string]json.RawMessage
 
-		// A FILE CHROME CANNOT PARSE IS ONE IT IGNORES, and sets nothing.
-		if json.Unmarshal(data, &other) != nil {
-			continue
+		if json.Unmarshal(bytes.TrimPrefix(data, []byte("\xef\xbb\xbf")), &other) != nil {
+			return errors.New("guestbrowser: another file in the policy directory could not be read as a policy")
 		}
 
 		for key, want := range policyKeys {

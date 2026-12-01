@@ -42,7 +42,11 @@ const (
 	xvfbExitBound = 5 * time.Second
 	// drainBound is how long a browser that ended is given for its pipe to say what it
 	// last wrote, its answer to a close among it, before the connection is ended.
-	drainBound      = 5 * time.Second
+	drainBound = 5 * time.Second
+	// reclaimTries and reclaimPause bound how long an engine waits for an earlier one's
+	// leftovers to be removable before it refuses to serve.
+	reclaimTries    = 5
+	reclaimPause    = time.Second
 	portFileName    = "DevToolsActivePort"
 	launchPrefix    = "launch-"
 	savedPrefix     = "saved-"
@@ -143,7 +147,8 @@ type browser struct {
 	info map[string]targetInfo
 	// reaped is closed once the launch's Chrome is reaped, so nothing waits on a watch
 	// that was lost.
-	reaped chan struct{}
+	reaped     chan struct{}
+	reapedOnce sync.Once
 }
 
 // child watches cmd's process without reaping it, and closes the returned channel once
@@ -920,6 +925,10 @@ func (b *browser) changed(info targetInfo) {
 	b.hub.updatePage(info.TargetID, info.URL, info.Title)
 }
 
+// reap says the launch's Chrome is reaped, once however often it is said: a wait that
+// failed leaves the process unreaped to exec, and a second stop waits again.
+func (b *browser) reap() { b.reapedOnce.Do(func() { close(b.reaped) }) }
+
 // forget is a page gone, by its target or by its session: its records go with it, and
 // it leaves the live view in the same step, under attachMu, so a preparation finishing
 // at the same time can never add it back.
@@ -1341,7 +1350,7 @@ func (e *Engine) end(ctx context.Context, b *browser) bool {
 	_ = b.chrome.Process.Kill() //nolint:errcheck // a process already gone
 
 	err := b.chrome.Wait()
-	close(b.reaped)
+	b.reap()
 
 	return asked && err == nil
 }
@@ -1366,7 +1375,7 @@ func (e *Engine) stopProcesses(b *browser) {
 		_ = b.chrome.Process.Kill() //nolint:errcheck // a process already gone
 		_ = b.chrome.Wait()         //nolint:errcheck // reaped, whatever its status
 
-		close(b.reaped)
+		b.reap()
 	}
 
 	// THE LAUNCH'S OWN WORK HAS ENDED before its stop answers: nothing of it acts or
@@ -1569,12 +1578,20 @@ func (e *Engine) reclaim() error {
 	}
 
 	// WHAT AN EARLIER ENGINE LEFT MUST GO before this one serves: a profile it could not
-	// remove would be in reach of the next launch's Chrome.
-	if err := e.sweep(); err != nil {
-		return fmt.Errorf("guestbrowser: an earlier engine's launch could not be removed: %s", ioClass(err))
+	// remove would be in reach of the next launch's Chrome. A process of the last engine's
+	// still ending under it can keep a directory from going for a moment, so the sweep is
+	// tried again a few times before the engine gives up.
+	var err error
+
+	for range reclaimTries {
+		if err = e.sweep(); err == nil {
+			return nil
+		}
+
+		time.Sleep(reclaimPause)
 	}
 
-	return nil
+	return fmt.Errorf("guestbrowser: an earlier engine's launch could not be removed: %s", ioClass(err))
 }
 
 // Shutdown ends any browser without saving, and discards what was kept, for the

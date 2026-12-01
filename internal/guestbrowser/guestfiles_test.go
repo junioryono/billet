@@ -286,17 +286,21 @@ func TestAnotherPolicyFileSettingAPolicyOtherwiseIsRefused(t *testing.T) {
 		body string
 		ok   bool
 	}{
-		"agrees":           {`{"PasswordManagerEnabled": false}`, true},
-		"sets another":     {`{"HomepageLocation": "https://example.com"}`, true},
-		"cannot be parsed": {`{`, true},
-		"saves passwords":  {`{"PasswordManagerEnabled": true}`, false},
-		"restores nothing": {`{"RestoreOnStartup": 5}`, false},
+		"agrees":                {`{"PasswordManagerEnabled": false}`, true},
+		"agrees after a BOM":    {"\xef\xbb\xbf" + `{"PasswordManagerEnabled": false}`, true},
+		"sets another":          {`{"HomepageLocation": "https://example.com"}`, true},
+		"saves passwords":       {`{"PasswordManagerEnabled": true}`, false},
+		"restores nothing":      {`{"RestoreOnStartup": 5}`, false},
+		"cannot be read":        {`{`, false},
+		"with a trailing comma": {`{"PasswordManagerEnabled": true,}`, false},
+		"not an object":         {`[]`, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
+			// NO .json: Chrome reads every file in the directory, whatever its name.
 			dir := t.TempDir()
-			if err := os.WriteFile(filepath.Join(dir, "other.json"), []byte(c.body), 0o644); err != nil {
+			if err := os.WriteFile(filepath.Join(dir, "zz-local-policy"), []byte(c.body), 0o644); err != nil {
 				t.Fatal(err)
 			}
 

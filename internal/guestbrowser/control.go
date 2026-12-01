@@ -14,6 +14,7 @@ import (
 	"net"
 	"regexp"
 	"slices"
+	"syscall"
 	"time"
 )
 
@@ -504,13 +505,13 @@ func replyMembers(line []byte) bool {
 	return seen["ok"]
 }
 
-// endsHere says br holds nothing more: the guest wrote its reply and not a byte after
-// it. An end, a reset by a guest that hung up on what it did not read, or the deadline
-// is no byte.
+// endsHere says br holds nothing more: the guest wrote its reply and hung up, by an end
+// or by a reset of a guest that hung up on what it did not read. A deadline, or a
+// connection the node itself closed, cannot tell, and is not an end.
 func endsHere(br *bufio.Reader) bool {
 	_, err := br.ReadByte()
 
-	return err != nil
+	return errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET)
 }
 
 // readReply reads the guest's one reply line and holds it to the vocabulary and to its

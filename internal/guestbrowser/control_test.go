@@ -806,3 +806,30 @@ func TestAGuestThatRefusedReadsPastTheRestOfThePack(t *testing.T) {
 		t.Errorf("the rest of the pack: %d of %d bytes written, %v; want the guest to read past it", w.n, size, w.err)
 	}
 }
+
+// A REPLY WHOSE GUEST SAYS NOTHING MORE AND STAYS IS NOT A REPLY THAT ENDED: the node
+// cannot tell what would have followed, and refuses it.
+func TestAReplyCutOffByItsDeadlineIsRefused(t *testing.T) {
+	t.Parallel()
+
+	node, guest := net.Pipe()
+	t.Cleanup(func() {
+		_ = node.Close()
+		_ = guest.Close()
+	})
+
+	go func() {
+		if _, err := bufio.NewReader(guest).ReadString('\n'); err != nil {
+			return
+		}
+
+		_, _ = io.WriteString(guest, `{"ok":true,"state":"idle"}`+"\n") //nolint:errcheck // a node that hung up
+	}()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+
+	if _, err := Status(ctx, node); !errors.Is(err, ErrUnknown) {
+		t.Errorf("a reply whose guest stayed silent past the deadline: %v, want ErrUnknown", err)
+	}
+}

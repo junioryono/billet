@@ -737,10 +737,23 @@ func TestRealChromeServesCDPAndALiveView(t *testing.T) {
 		t.Errorf("the view was told the focus %+v, want %+v", focus, want)
 	}
 
+	// THE INPUT PORT'S FRAMES ARE READ ON, the latest document they show kept.
+	var shownDoc atomic.Uint64
+
 	go func() {
 		for {
-			if _, _, err := readLiveFrame(input, maxEngineFrame); err != nil {
+			kind, payload, err := readLiveFrame(input, maxEngineFrame)
+			if err != nil {
 				return
+			}
+
+			if kind != kindFrame {
+				continue
+			}
+
+			var meta frameMeta
+			if n := binary.BigEndian.Uint32(payload[:4]); json.Unmarshal(payload[4:4+n], &meta) == nil {
+				shownDoc.Store(meta.Doc)
 			}
 		}
 	}()
@@ -790,6 +803,40 @@ func TestRealChromeServesCDPAndALiveView(t *testing.T) {
 
 	if strings.Contains(r.logged(), "secret") {
 		t.Errorf("the engine's log carries what was typed: %s", r.logged())
+	}
+
+	// A NAVIGATION IS A NEW DOCUMENT, AS REAL CHROME SAYS IT: the same address loaded
+	// again is another commit, its frames name another document, and what names the last
+	// one is dropped while what names the new one lands.
+	r.navigate(t, session, "http://"+siteAddr+"/field")
+
+	for deadline := time.Now().Add(30 * time.Second); shownDoc.Load() == doc || shownDoc.Load() == 0; {
+		if time.Now().After(deadline) {
+			t.Fatalf("no frame of a new document came after a navigation; the frames name document %d still", doc)
+		}
+
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	next := shownDoc.Load()
+
+	for _, ev := range []map[string]any{{"page": page, "doc": doc, "text": "for-the-last-document"},
+		{"page": page, "doc": next, "text": "fresh"}} {
+		if err := writeLiveFrame(input, kindText, mustMarshal(t, ev)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+		r.eval(t, session, `document.getElementById('f').value`, &value)
+
+		if value != "" || time.Now().After(deadline) {
+			break
+		}
+	}
+
+	if value != "fresh" {
+		t.Errorf("after a navigation the field holds %q, want what named the new document alone", value)
 	}
 
 	if n, err := Stop(t.Context(), to("control"), started.Launch, false, io.Discard); err != nil || n != 0 {

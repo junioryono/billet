@@ -387,7 +387,7 @@ check_github_cli() {
 # google-chrome component (#584), which only a deployment that accepts it installs.
 check_browser_engine() {
 	local root=$1 unit="$1/etc/systemd/system/billet-guest-browser.service" status=0 wanted account d line
-	local mentions offending="" link target starts
+	local mentions offending="" link target next starts
 	local -a dirs=() linked=()
 
 	if [ ! -f "$unit" ] || [ -L "$unit" ] || ! grep -Fxq 'ExecStart=/opt/billet/bin/billet guest browser serve' "$unit"; then
@@ -398,11 +398,11 @@ check_browser_engine() {
 
 	# ONE COMMAND, AS ROOT, AND NOTHING BEFORE OR AFTER IT: the engine drops to the
 	# browser account itself, and a second ExecStart or a User= would run something else.
-	if ! starts=$(grep -c '^[[:space:]]*ExecStart=' "$unit"); then
+	if ! starts=$(grep -c '^[[:space:]]*ExecStart[[:space:]]*=' "$unit"); then
 		starts=0
 	fi
 	status=0
-	grep -Eq '^[[:space:]]*(User|Group|DynamicUser|ExecStartPre|ExecStartPost|ExecCondition|ExecReload)=' "$unit" ||
+	grep -Eq '^[[:space:]]*(User|Group|DynamicUser|ExecStartPre|ExecStartPost|ExecCondition|ExecReload|ExecStop|ExecStopPost)[[:space:]]*=' "$unit" ||
 		status=$?
 	if [ "$starts" != 1 ] || [ "$status" -ne 1 ]; then
 		fail "billet-guest-browser.service runs more than its one command, or as another account, or
@@ -413,7 +413,7 @@ check_browser_engine() {
 
 	# THREE ANSWERS: 1 is nothing that enables it, 0 is a line that does, 2 is a unit the
 	# gate could not read.
-	grep -Eq '^[[:space:]]*(WantedBy|RequiredBy|UpheldBy|Alias)=' "$unit" || status=$?
+	grep -Eq '^[[:space:]]*(WantedBy|RequiredBy|UpheldBy|Alias)[[:space:]]*=' "$unit" || status=$?
 	if [ "$status" -ne 1 ]; then
 		fail "billet-guest-browser.service is enabled by its own [Install], or could not be read; a
         golden would start a browser before its capture"
@@ -445,11 +445,12 @@ check_browser_engine() {
 		return 0
 	fi
 
-	# NOTHING ELSE OF THE UNIT'S NAME: no drop-in that could change what it runs, no
-	# timer, path or socket of the same name that would start it, and no link to it
-	# under another name, which systemd reads as an alias.
-	if ! wanted=$(find "${dirs[@]}" \( -name 'billet-guest-browser*' -o -lname '*billet-guest-browser*' \) \
-		! -path "$unit" -print); then
+	# NOTHING ELSE OF THE UNIT'S NAME: no drop-in that could change what it runs, its own
+	# or one systemd applies to every unit its name begins with (service.d, billet-.service.d,
+	# billet-guest-.service.d), no timer, path or socket of the same name that would start
+	# it, and no link to it under another name, which systemd reads as an alias.
+	if ! wanted=$(find "${dirs[@]}" \( -name 'billet-guest-browser*' -o -lname '*billet-guest-browser*' -o \
+		-name 'service.d' -o -name 'billet-.service.d' -o -name 'billet-guest-.service.d' \) ! -path "$unit" -print); then
 		fail "could not read what systemd starts"
 		return 0
 	fi
@@ -472,12 +473,17 @@ check_browser_engine() {
 	fi
 	while IFS= read -r link; do
 		[ -n "$link" ] || continue
-		target=$(readlink "$link") || target=""
-		case "$target" in
-		/*) target="$root$target" ;;
-		"") continue ;;
-		*) target="$(dirname "$link")/$target" ;;
-		esac
+		# A CHAIN OF LINKS IS FOLLOWED, each within the image, to the file it ends at.
+		target=$link
+		for _ in 1 2 3 4 5 6 7 8; do
+			[ -L "$target" ] || break
+			next=$(readlink "$target") || next=""
+			case "$next" in
+			/*) target="$root$next" ;;
+			"") break ;;
+			*) target="$(dirname "$target")/$next" ;;
+			esac
+		done
 		[ -f "$target" ] && [ ! -L "$target" ] && linked+=("$target")
 	done <<<"$wanted"
 
