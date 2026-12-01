@@ -148,6 +148,9 @@ type Options struct {
 	// /api/v1/openapi.json without it.
 	API    http.Handler
 	Schema []byte
+	// Previews serves workspaces' previews on a domain of their own (ADR-040); nil
+	// serves none.
+	Previews *PreviewOptions
 	// Now is the clock; Log where the edge says what it did.
 	Now func() time.Time
 	Log *slog.Logger
@@ -169,6 +172,8 @@ type Server struct {
 	live map[string]*live
 	sf   singleflight.Group
 
+	previews previews
+
 	// authenticatedHook, nil outside a test, runs after each authentication of a
 	// request, where a test stages a grant ending before the request is served.
 	authenticatedHook func()
@@ -183,6 +188,8 @@ func New(base context.Context, o Options) (*Server, error) {
 		return nil, errors.New("edge: a session lifetime and a recheck are required")
 	case o.GitHub == nil && len(o.Issuers) == 0:
 		return nil, errors.New("edge: nothing to sign anybody in with")
+	case o.Previews != nil && (o.Previews.Parse == nil || o.Previews.Origin == nil || o.Previews.Source == nil):
+		return nil, errors.New("edge: previews need a parse, an origin and a source")
 	}
 
 	key := make([]byte, 32)
@@ -191,7 +198,8 @@ func New(base context.Context, o Options) (*Server, error) {
 	}
 
 	return &Server{opts: o, cookies: webauth.Cookies{Secure: o.Secure}, base: base, sealKey: key,
-		live: map[string]*live{}}, nil
+		live: map[string]*live{}, previews: previews{codes: map[string]*previewCode{},
+			sessions: map[string]*previewSession{}, slots: make(chan struct{}, previewStreamsAll)}}, nil
 }
 
 // Handler is the edge's routes, each behind the edge's headers and limits.
@@ -214,7 +222,28 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /auth/oidc/{name}/callback", s.oidcCallback)
 	mux.HandleFunc("POST /auth/sign-out", s.signOut)
 
-	return s.guarded(mux)
+	if s.opts.Previews == nil {
+		return s.guarded(mux)
+	}
+
+	mux.HandleFunc("GET /previews/authorize", s.previewAuthorize)
+
+	guarded := s.guarded(mux)
+
+	// A PREVIEW'S HOST IS THE ONE PLACE A HOST DECIDES ANYTHING: a request naming a
+	// preview goes to its guest and never to the control plane's routes, outside their
+	// headers and bounds, which are the control plane's own. Every other request is the
+	// control plane's whatever its Host says.
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host := hostOf(r)
+		if port, workspace, ok := s.opts.Previews.Parse(host); ok {
+			s.handlePreview(w, r, host, port, workspace)
+
+			return
+		}
+
+		guarded.ServeHTTP(w, r)
+	})
 }
 
 // maxRequestBody bounds what the edge reads of a request: none of its routes

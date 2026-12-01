@@ -73,6 +73,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **An issuer is three answers, its keys expire, and nothing holds a lock across a request to it.**
 - **Every credential renders `[redacted]`.**
 - **A shared read recovers its own panic, and backs off from it.**
+- **A preview is its owner's, on an origin of its own, and carries none of billet's credentials to its guest (ADR-040).**
 
 ### Root-owned evidence: [references/host-evidence.md](references/host-evidence.md)
 

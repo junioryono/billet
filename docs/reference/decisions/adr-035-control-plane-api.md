@@ -49,3 +49,7 @@ The app (#519), and later the CLI and the MCP server (#517) acting for a signed-
 **Serving the API from a standby.** Reads would work on PostgreSQL, but sessions are writes, and two edges whose session writes one can refuse is two behaviours behind one address.
 
 **Asking GitHub for a job's steps on each request.** Any signed-in browser could spend the scheduler's installation budget. The detail carries the guest's step marks and the lease's own phases; GitHub's steps can come later behind a budget of their own.
+
+## Amendment, 2026-12-01: previews
+
+The edge also serves a workspace's previews (ADR-040), on the same listener and a domain of their own, with that domain's wildcard certificate chosen by SNI. A request whose host is a preview's (`p<port>-<workspace id>.<domain>`) goes to its guest, outside the control plane's routes, headers and bounds; that is the one place the edge routes by `Host`, which must agree with the connection's SNI. Every other request is the control plane's whatever its `Host` says, and a preview's cookie never reaches the control plane's origin.

@@ -1,0 +1,243 @@
+package app
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"net"
+	"sync"
+	"time"
+
+	"github.com/junioryono/billet/internal/alloc"
+	"github.com/junioryono/billet/internal/edge"
+	"github.com/junioryono/billet/internal/nodeapi"
+	"github.com/junioryono/billet/internal/nodeplane"
+	"github.com/junioryono/billet/internal/workspace"
+)
+
+// edgePreviews is where the edge's previews read their workspace and reach it (ADR-040):
+// the ledger for whose a workspace is and which compute runs it, and the node's relay
+// channel for the stream.
+type edgePreviews struct {
+	a     previewLedger
+	plane previewStreams
+	log   *slog.Logger
+	// ports is the ports a workspace lets a preview reach. None until #976 records a
+	// workspace's network: then it is workspace.ParseNetwork(ws.Network), narrowed to
+	// what the configuration still covers, and could-not-tell offers none.
+	ports func(workspace.Workspace) []uint16
+	now   func() time.Time
+
+	mu      sync.Mutex
+	bound   map[*previewBound]struct{}
+	touched map[string]time.Time
+}
+
+// previewBound is one binding: the workspace and the compute it was authorised on, and
+// what ends it.
+type previewBound struct {
+	workspace, compute string
+	cancel             context.CancelFunc
+}
+
+// The binding loop's cadence, and how often a preview marks its workspace active.
+const (
+	previewBindEvery  = 2 * time.Second
+	previewTouchEvery = time.Minute
+)
+
+// previewLedger is what a preview reads and writes of the ledger (*alloc.Allocator).
+type previewLedger interface {
+	Workspace(ctx context.Context, id string) (workspace.Workspace, error)
+	OpenWorkspaces(ctx context.Context) ([]workspace.Workspace, error)
+	WorkspaceCompute(ctx context.Context, id string) (workspace.Compute, error)
+	RecordWorkspaceActivity(ctx context.Context, id string, at time.Time) error
+}
+
+// previewStreams opens a stream on a node's relay channel (*nodeplane.Plane).
+type previewStreams interface {
+	OpenNodeStream(ctx context.Context, node string, open nodeapi.StreamOpen) (io.ReadWriteCloser, error)
+}
+
+var (
+	_ previewLedger  = (*alloc.Allocator)(nil)
+	_ previewStreams = (*nodeplane.Plane)(nil)
+)
+
+func newEdgePreviews(a previewLedger, plane previewStreams, log *slog.Logger) *edgePreviews {
+	return &edgePreviews{a: a, plane: plane, log: log, ports: noPreviewPorts, now: time.Now,
+		bound: map[*previewBound]struct{}{}, touched: map[string]time.Time{}}
+}
+
+// noPreviewPorts offers no port of any workspace: the zero value, never everything.
+func noPreviewPorts(workspace.Workspace) []uint16 { return nil }
+
+var _ edge.PreviewSource = (*edgePreviews)(nil)
+
+// Target is the workspace id names, as a preview is authorised against it.
+func (p *edgePreviews) Target(ctx context.Context, id string) (edge.PreviewTarget, error) {
+	if workspace.CheckID(id) != nil {
+		return edge.PreviewTarget{}, edge.ErrNoWorkspace
+	}
+
+	ws, err := p.a.Workspace(ctx, id)
+	switch {
+	case errors.Is(err, alloc.ErrWorkspaceNotFound):
+		return edge.PreviewTarget{}, edge.ErrNoWorkspace
+	case err != nil:
+		return edge.PreviewTarget{}, err
+	}
+
+	t := edge.PreviewTarget{Workspace: ws.ID, Repository: ws.Repository, OwnerID: ws.OwnerID,
+		Compute: ws.CurrentCompute, Ports: p.ports(ws)}
+
+	if ws.State != workspace.StateRunning || ws.CurrentCompute == "" {
+		return t, edge.ErrWorkspaceNotRunning
+	}
+
+	return t, nil
+}
+
+// Bind is ctx ending also once t's compute is no longer the workspace's, it stops
+// running, or the open workspaces can no longer be read (ADR-017: an unknown result
+// stops forwarding).
+func (p *edgePreviews) Bind(ctx context.Context, t edge.PreviewTarget) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(ctx)
+	b := &previewBound{workspace: t.Workspace, compute: t.Compute, cancel: cancel}
+
+	p.mu.Lock()
+	p.bound[b] = struct{}{}
+	p.mu.Unlock()
+
+	stop := context.AfterFunc(ctx, func() { p.unbind(b) })
+
+	return ctx, func() {
+		stop()
+		cancel()
+		p.unbind(b)
+	}
+}
+
+func (p *edgePreviews) unbind(b *previewBound) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	delete(p.bound, b)
+}
+
+// Dial is a stream to port of t's compute, through its node's relay channel.
+func (p *edgePreviews) Dial(ctx context.Context, t edge.PreviewTarget, port uint16) (net.Conn, error) {
+	c, err := p.a.WorkspaceCompute(ctx, t.Compute)
+	if err != nil {
+		return nil, err
+	}
+
+	stream, err := p.plane.OpenNodeStream(ctx, c.Node, nodeapi.StreamOpen{Kind: nodeapi.StreamWorkspacePort,
+		Compute: t.Compute, Port: port})
+	if err != nil {
+		return nil, err
+	}
+
+	p.touch(ctx, t.Workspace)
+
+	return &streamConn{ReadWriteCloser: stream}, nil
+}
+
+// touch marks a workspace active at most once every previewTouchEvery, so idle warnings
+// see a preview in use. A write that fails is logged: it decides nothing.
+func (p *edgePreviews) touch(ctx context.Context, id string) {
+	now := p.now()
+
+	p.mu.Lock()
+	last := p.touched[id]
+	due := now.Sub(last) >= previewTouchEvery
+	if due {
+		p.touched[id] = now
+	}
+	p.mu.Unlock()
+
+	if !due {
+		return
+	}
+
+	if err := p.a.RecordWorkspaceActivity(context.WithoutCancel(ctx), id, now); err != nil {
+		p.log.Warn("a preview could not mark its workspace active", "workspace", id, "error", err)
+	}
+}
+
+// Run ends every binding whose workspace moved or stopped, reading the open workspaces
+// every previewBindEvery while any binding is held, until ctx ends. A read that fails
+// ends every binding: could-not-tell stops forwarding.
+func (p *edgePreviews) Run(ctx context.Context) {
+	tick := time.NewTicker(previewBindEvery)
+	defer tick.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+
+		p.mu.Lock()
+		held := make([]*previewBound, 0, len(p.bound))
+		for b := range p.bound {
+			held = append(held, b)
+		}
+		p.mu.Unlock()
+
+		if len(held) == 0 {
+			continue
+		}
+
+		open, err := p.a.OpenWorkspaces(ctx)
+		if err != nil {
+			p.log.Warn("the open workspaces could not be read; every preview stream ends", "error", err)
+
+			for _, b := range held {
+				b.cancel()
+			}
+
+			continue
+		}
+
+		running := make(map[string]string, len(open))
+		for i := range open {
+			if ws := &open[i]; ws.State == workspace.StateRunning {
+				running[ws.ID] = ws.CurrentCompute
+			}
+		}
+
+		for _, b := range held {
+			if compute, ok := running[b.workspace]; !ok || compute != b.compute {
+				b.cancel()
+			}
+		}
+	}
+}
+
+// streamConn is a relay stream as a connection: what the edge's proxy dials. It has no
+// addresses, and its deadlines are its binding's and its grant's, never a timer's.
+type streamConn struct{ io.ReadWriteCloser }
+
+func (*streamConn) LocalAddr() net.Addr              { return previewAddr{} }
+func (*streamConn) RemoteAddr() net.Addr             { return previewAddr{} }
+func (*streamConn) SetDeadline(time.Time) error      { return nil }
+func (*streamConn) SetReadDeadline(time.Time) error  { return nil }
+func (*streamConn) SetWriteDeadline(time.Time) error { return nil }
+
+// CloseWrite passes a half-close on to the stream, which passes it to the guest.
+func (c *streamConn) CloseWrite() error {
+	if h, ok := c.ReadWriteCloser.(interface{ CloseWrite() error }); ok {
+		return h.CloseWrite()
+	}
+
+	return nil
+}
+
+// previewAddr is a relay stream's address: none.
+type previewAddr struct{}
+
+func (previewAddr) Network() string { return "relay" }
+func (previewAddr) String() string  { return "relay" }

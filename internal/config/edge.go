@@ -44,6 +44,9 @@ type EdgeConfig struct {
 	// OIDC names the issuers whose tokens the edge accepts, and through which it
 	// may sign people in.
 	OIDC []EdgeOIDCIssuer `yaml:"oidc,omitempty"`
+	// Previews is the domain workspaces' previews are served on, each port of each
+	// workspace an origin of its own (ADR-040). Absent, no preview is served.
+	Previews *EdgePreviewsConfig `yaml:"previews,omitempty"`
 }
 
 // EdgeTLSConfig is the certificate and key files the edge serves.
@@ -211,6 +214,7 @@ func (c *Config) validateEdge() []error {
 	}
 
 	errs = append(errs, c.oidcErrors(e.OIDC)...)
+	errs = append(errs, e.previewErrors()...)
 
 	return errs
 }

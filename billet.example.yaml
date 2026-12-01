@@ -290,6 +290,13 @@ server:
   #       client_secret_env: BILLET_OIDC_SECRET
   #       required_claim: {name: groups, value: ci-readers}
   #       grant: {owners: [acme], repositories: []}
+  #   # A workspace's previews (ADR-040): each preview port of each workspace at
+  #   # p<port>-<workspace id>.<domain>, its owner's alone, on a domain that shares
+  #   # no site with public_url and belongs on the Public Suffix List, with its
+  #   # wildcard certificate. See docs/operating/edge.md.
+  #   previews:
+  #     domain: previews-acme.net
+  #     tls: {cert_file: /etc/billet/previews.crt, key_file: /etc/billet/previews.key}
 
   # WORKSPACES (ADR-017): long-lived VMs restored from a golden snapshot, one per
   # task, which only an explicit request suspends or destroys. Absent, this control
