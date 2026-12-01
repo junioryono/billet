@@ -5,8 +5,10 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/junioryono/billet/internal/relay"
@@ -143,28 +145,47 @@ func TestAFrameNoEndWritesEndsTheSession(t *testing.T) {
 }
 
 // A WINDOW THAT CLOSES SENDS NOTHING MORE: a closed channel of sizes is the
-// sender's end, never a stream of empty windows.
+// sender's end, never a stream of empty windows. In a bubble, so that once every
+// goroutine waits, a frame a sender holds is there to be read at once and none is
+// read only when none was sent.
 func TestAClosedWindowSendsNothing(t *testing.T) {
 	t.Parallel()
 
-	inner, typing := io.Pipe()
-	defer typing.Close()
+	synctest.Test(t, func(t *testing.T) {
+		inner, typing := io.Pipe()
+		defer typing.Close()
 
-	resizes := make(chan [2]uint16)
-	close(resizes)
-	guest, _, done := sessionPipe(t, inner, resizes)
+		resizes := make(chan [2]uint16)
+		close(resizes)
 
-	if err := guest.SetReadDeadline(time.Now().Add(200 * time.Millisecond)); err != nil {
-		t.Fatal(err)
-	}
-	if frame, err := relay.ReadFrame(guest); err == nil {
-		t.Fatalf("a closed window sent a frame of kind %d", frame.Kind)
-	}
+		operator, guest := net.Pipe()
+		defer operator.Close()
+		defer guest.Close()
 
-	if err := relay.WriteFrame(guest, relay.KindExit, relay.ExitPayload(0)); err != nil {
-		t.Fatal(err)
-	}
-	if end := awaitSession(t, done); end.err != nil {
-		t.Errorf("the session: %v", end.err)
-	}
+		done := make(chan error, 1)
+		go func() {
+			_, err := Session(operator, inner, io.Discard, resizes)
+			done <- err
+		}()
+		synctest.Wait()
+
+		if err := guest.SetReadDeadline(time.Now().Add(time.Millisecond)); err != nil {
+			t.Fatal(err)
+		}
+		if frame, err := relay.ReadFrame(guest); err == nil {
+			t.Fatalf("a closed window sent a frame of kind %d", frame.Kind)
+		} else if !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("reading what the session sent: %v", err)
+		}
+
+		if err := guest.SetDeadline(time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := relay.WriteFrame(guest, relay.KindExit, relay.ExitPayload(0)); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; err != nil {
+			t.Errorf("the session: %v", err)
+		}
+	})
 }

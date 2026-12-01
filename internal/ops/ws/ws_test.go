@@ -6,8 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"html"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -20,6 +20,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/junioryono/billet/internal/api/apiwire"
@@ -53,8 +54,9 @@ type fakeEdge struct {
 	// without the issuer.
 	wrongState, noIss bool
 	// proxied, when set, answers every refresh as a proxy in front of the edge
-	// would: a 502 with a body of its own.
-	proxied bool
+	// would: a 502 with a body of its own; failing, a 503 whose body names an
+	// OAuth error all the same.
+	proxied, failing bool
 }
 
 func newFakeEdge(t *testing.T) *fakeEdge {
@@ -193,6 +195,11 @@ func (e *fakeEdge) token(w http.ResponseWriter, r *http.Request) {
 	case "refresh_token":
 		if e.proxied {
 			writeJSON(w, http.StatusBadGateway, map[string]string{"message": "bad gateway"})
+
+			return
+		}
+		if e.failing {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "invalid_grant"})
 
 			return
 		}
@@ -707,32 +714,83 @@ func TestAForcedRefreshReplacesARejectedToken(t *testing.T) {
 	}
 }
 
-// A COMMAND THAT FINDS ANOTHER LOGIN UNDER THE LOCK STOPS: it never goes on as
-// whoever signed in while it ran.
+// A COMMAND THAT FINDS ANOTHER LOGIN STOPS, at its next request and whether or not
+// its token had expired: it never goes on as whoever signed in while it ran.
 func TestACommandStopsWhenTheLoginChangesUnderIt(t *testing.T) {
+	t.Parallel()
+
+	for name, expires := range map[string]time.Duration{"fresh": time.Hour, "expired": -time.Minute} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			e := newFakeEdge(t)
+			env := testEnv(t, io.Discard, nil)
+			dir := configDir(t, env)
+			if err := saveCredentials(dir, &credentials{Server: e.srv.URL, LoginID: "one", AccessToken: "bat_first",
+				AccessExpiresAt: time.Now().Add(expires), RefreshToken: "brt_first"}); err != nil {
+				t.Fatal(err)
+			}
+			c, err := signedIn(t.Context(), env, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if err := saveCredentials(dir, &credentials{Server: e.srv.URL, LoginID: "two", AccessToken: "bat_first",
+				AccessExpiresAt: time.Now().Add(expires), RefreshToken: "brt_first"}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.token(t.Context()); err == nil || !strings.Contains(err.Error(), "changed") {
+				t.Errorf("a request under another login: %v", err)
+			}
+			if e.refreshes != 0 {
+				t.Errorf("%d refreshes for another login", e.refreshes)
+			}
+		})
+	}
+}
+
+// A REFRESH ANOTHER COMMAND MADE IS USED AT THE NEXT REQUEST, not the token this
+// command began with, which the edge no longer takes.
+func TestAnotherCommandsRefreshIsUsed(t *testing.T) {
 	t.Parallel()
 
 	e := newFakeEdge(t)
 	env := testEnv(t, io.Discard, nil)
 	dir := configDir(t, env)
-	if err := saveCredentials(dir, &credentials{Server: e.srv.URL, LoginID: "one", AccessToken: "bat_first",
-		AccessExpiresAt: time.Now().Add(-time.Minute), RefreshToken: "brt_first"}); err != nil {
+	if err := saveCredentials(dir, &credentials{Server: e.srv.URL, LoginID: "one", AccessToken: "bat_old",
+		AccessExpiresAt: time.Now().Add(time.Hour), RefreshToken: "brt_old"}); err != nil {
 		t.Fatal(err)
 	}
 	c, err := signedIn(t.Context(), env, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	if err := saveCredentials(dir, &credentials{Server: e.srv.URL, LoginID: "two", AccessToken: "bat_first",
-		AccessExpiresAt: time.Now().Add(-time.Minute), RefreshToken: "brt_first"}); err != nil {
+	if err := saveCredentials(dir, &credentials{Server: e.srv.URL, LoginID: "one", AccessToken: "bat_first",
+		AccessExpiresAt: time.Now().Add(time.Hour), RefreshToken: "brt_first"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.token(t.Context()); err == nil || !strings.Contains(err.Error(), "changed") {
-		t.Errorf("a refresh under another login: %v", err)
+
+	if tok, err := c.token(t.Context()); err != nil || tok.Reveal() != "bat_first" {
+		t.Errorf("the next request's token: %v, %v", tok.Reveal(), err)
 	}
-	if e.refreshes != 0 {
-		t.Errorf("%d refreshes for another login", e.refreshes)
+}
+
+// A FAILED SERVER'S REFUSAL IS NO REFUSAL: a 503 whose body names invalid_grant
+// says to try again, never that the sign-in has ended.
+func TestAFailedServersRefusalIsNoRefusal(t *testing.T) {
+	t.Parallel()
+
+	e := newFakeEdge(t)
+	e.failing = true
+	env := testEnv(t, io.Discard, nil)
+	if err := saveCredentials(configDir(t, env), &credentials{Server: e.srv.URL, LoginID: "one",
+		AccessToken: "bat_first", AccessExpiresAt: time.Now().Add(-time.Minute), RefreshToken: "brt_first"}); err != nil {
+		t.Fatal(err)
+	}
+
+	err := Run(t.Context(), env, []string{"ls"})
+	if err == nil || !strings.Contains(err.Error(), "try again") || strings.Contains(err.Error(), "ended") {
+		t.Errorf("a refresh a failed server answered: %v", err)
 	}
 }
 
@@ -782,6 +840,36 @@ func TestALoginEndsTheSignInItReplaces(t *testing.T) {
 	}
 }
 
+// A LOGIN TO ANOTHER SERVER SENDS THE OLD ONE NOTHING: what this command reads for
+// Access is the new server's, and the old sign-in is said to still stand.
+func TestALoginToAnotherServerSendsTheOldOneNothing(t *testing.T) {
+	t.Parallel()
+
+	old, e := newFakeEdge(t), newFakeEdge(t)
+	out := &syncBuffer{}
+	stderr := &syncBuffer{}
+	env := testEnv(t, out, map[string]string{"BILLET_ACCESS_CLIENT_ID": "svc.new",
+		"BILLET_ACCESS_CLIENT_SECRET": "new-secret"})
+	env.Stderr = stderr
+	if err := saveCredentials(configDir(t, env), &credentials{Server: old.srv.URL, LoginID: "old",
+		AccessToken: "bat_old", AccessExpiresAt: time.Now().Add(time.Hour), RefreshToken: "brt_old",
+		Access: "service-token", AccessClientID: "svc.old"}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := loginWith(t, e, env, out, "--access", "service-token", "--access-client-id", "svc.new"); err != nil {
+		t.Fatalf("login: %v", err)
+	}
+	old.mu.Lock()
+	defer old.mu.Unlock()
+	if len(old.headers) != 0 || len(old.revoked) != 0 {
+		t.Errorf("the old server was sent %d requests, %v revoked", len(old.headers), old.revoked)
+	}
+	if !strings.Contains(stderr.String(), old.srv.URL) || !strings.Contains(stderr.String(), "still stands") {
+		t.Errorf("the old sign-in was not said to still stand: %q", stderr.String())
+	}
+}
+
 // LOGOUT FORGETS THE SIGN-IN EVEN WHEN THE CONTROL PLANE CANNOT BE TOLD: a CA file
 // that is gone is one more way it could not be.
 func TestLogoutForgetsWhatItCannotRevoke(t *testing.T) {
@@ -808,45 +896,84 @@ func TestLogoutForgetsWhatItCannotRevoke(t *testing.T) {
 	}
 }
 
-// THE BROWSER IS HANDED A PAGE, NEVER THE ADDRESS: the sign-in's state and
-// challenge stay out of every process's arguments, the page is this user's alone,
-// and it is gone once the login is.
-func TestTheBrowserIsHandedAPageNotTheAddress(t *testing.T) { //nolint:paralleltest // it replaces the launcher
+// THE BROWSER IS SENT TO A ONE-SHOT ADDRESS, NEVER THE SIGN-IN'S: the state and
+// challenge are in no process's arguments, and the address leads the browser on
+// to the sign-in, which completes.
+func TestTheBrowserIsSentToAOneShotAddress(t *testing.T) { //nolint:paralleltest // it replaces the launcher
 	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 		t.Skip("the desktop's opener is darwin's or linux's")
 	}
 
+	e := newFakeEdge(t)
+	out := &syncBuffer{}
+	env := testEnv(t, out, nil)
+
 	var argv []string
 	was := launch
-	launch = func(_ context.Context, name, file string) error {
-		argv = []string{name, file}
+	launch = func(_ context.Context, name, target string) error {
+		argv = []string{name, target}
+		go func() {
+			if resp, err := http.Get(target); err == nil { //nolint:noctx // a test's browser
+				_ = resp.Body.Close()
+			}
+		}()
 
 		return nil
 	}
 	t.Cleanup(func() { launch = was })
 
-	target := "https://billet.example.com/oauth/authorize?state=s3cret&code_challenge=ch&a=1"
-	done := openBrowser(t.Context(), target)
+	if err := Run(t.Context(), env, []string{"login", "--server", e.srv.URL}); err != nil {
+		t.Fatalf("a login whose browser was launched: %v\n%s", err, out)
+	}
+	if len(argv) != 2 || !strings.Contains(argv[1], "/start?key=") || strings.Contains(argv[1], "state") ||
+		strings.Contains(argv[1], "code_challenge") {
+		t.Errorf("the opener was given %v", argv)
+	}
+	if creds, err := loadCredentials(configDir(t, env)); err != nil || creds.AccessToken.Reveal() != "bat_first" {
+		t.Errorf("the sign-in: %+v, %v", creds, err)
+	}
+}
 
-	if len(argv) != 2 || strings.Contains(strings.Join(argv, " "), "s3cret") {
-		t.Fatalf("the opener was given %v", argv)
-	}
-	info, err := os.Stat(argv[1])
-	if err != nil || info.Mode().Perm() != 0o600 {
-		t.Fatalf("the page: %v, %v", info, err)
-	}
-	dir, err := os.Stat(filepath.Dir(argv[1]))
-	if err != nil || dir.Mode().Perm() != 0o700 {
-		t.Errorf("the page's directory: %v, %v", dir, err)
-	}
-	body, err := os.ReadFile(argv[1])
-	if err != nil || !strings.Contains(string(body), html.EscapeString(target)) {
-		t.Errorf("the page does not send the browser on: %q, %v", body, err)
+// THE ONE-SHOT ADDRESS OPENED TWICE ENDS THE SIGN-IN: whoever opened it besides the
+// browser learnt the state, which is then good for nothing.
+func TestTheOneShotAddressOpenedTwiceEndsTheSignIn(t *testing.T) { //nolint:paralleltest // it replaces the launcher
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("the desktop's opener is darwin's or linux's")
 	}
 
-	done()
-	if _, err := os.Stat(argv[1]); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("the page outlived the login: %v", err)
+	e := newFakeEdge(t)
+	out := &syncBuffer{}
+	env := testEnv(t, out, nil)
+
+	was := launch
+	launch = func(_ context.Context, _, target string) error {
+		go func() {
+			noFollow := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			}}
+			for range 2 {
+				if resp, err := noFollow.Get(target); err == nil { //nolint:noctx // a test's browser
+					_ = resp.Body.Close()
+				}
+			}
+		}()
+
+		return nil
+	}
+	t.Cleanup(func() { launch = was })
+
+	ended := make(chan error, 1)
+	go func() { ended <- Run(t.Context(), env, []string{"login", "--server", e.srv.URL}) }()
+	select {
+	case err := <-ended:
+		if err == nil || !strings.Contains(err.Error(), "opened twice") {
+			t.Errorf("a sign-in whose address was opened twice: %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("a sign-in whose address was opened twice went on waiting")
+	}
+	if _, err := loadCredentials(configDir(t, env)); !errors.Is(err, errNotSignedIn) {
+		t.Errorf("an ended sign-in kept %v", err)
 	}
 }
 
@@ -856,128 +983,148 @@ func TestTheBrowserIsHandedAPageNotTheAddress(t *testing.T) { //nolint:parallelt
 func TestTypingReachesTheNextSessionInOrder(t *testing.T) {
 	t.Parallel()
 
-	in, typing := io.Pipe()
-	defer typing.Close()
-	pump := newInputPump(in)
+	synctest.Test(t, func(t *testing.T) {
+		in, typing := io.Pipe()
+		defer typing.Close()
+		pump := newInputPump(in)
+		defer pump.close()
 
-	early := make(chan error, 1)
-	go func() {
-		_, err := typing.Write([]byte("a"))
-		early <- err
-	}()
-	select {
-	case err := <-early:
-		t.Fatalf("the terminal was read before any session: %v", err)
-	case <-time.After(100 * time.Millisecond):
-	}
+		early := make(chan error, 1)
+		go func() {
+			_, err := typing.Write([]byte("a"))
+			early <- err
+		}()
+		synctest.Wait()
+		select {
+		case err := <-early:
+			t.Fatalf("the terminal was read before any session: %v", err)
+		default:
+		}
 
-	first := pump.session()
-	buf := make([]byte, 8)
-	if n, err := first.Read(buf); err != nil || string(buf[:n]) != "a" {
-		t.Fatalf("the first session read %q, %v", buf[:n], err)
-	}
+		first := pump.session()
+		buf := make([]byte, 8)
+		if n, err := first.Read(buf); err != nil || string(buf[:n]) != "a" {
+			t.Fatalf("the first session read %q, %v", buf[:n], err)
+		}
+		<-early
 
-	// THE FIRST SESSION'S READ WAITS when it ends, and returns nothing of what is
-	// typed after.
-	waiting := make(chan error, 1)
-	go func() {
-		_, err := first.Read(make([]byte, 8))
-		waiting <- err
-	}()
-	first.end()
-	select {
-	case err := <-waiting:
-		if !errors.Is(err, io.EOF) {
+		// THE FIRST SESSION'S READ IS WAITING when it ends.
+		waiting := make(chan error, 1)
+		go func() {
+			_, err := first.Read(make([]byte, 8))
+			waiting <- err
+		}()
+		synctest.Wait()
+		first.end()
+		if err := <-waiting; !errors.Is(err, io.EOF) {
 			t.Errorf("an ended session's waiting read: %v", err)
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("an ended session's read kept waiting")
-	}
 
-	for _, b := range []string{"b", "c", "d"} {
-		if _, err := typing.Write([]byte(b)); err != nil {
-			t.Fatal(err)
+		for _, b := range []string{"b", "c", "d"} {
+			if _, err := typing.Write([]byte(b)); err != nil {
+				t.Fatal(err)
+			}
 		}
-	}
+		synctest.Wait()
 
-	// AN ENDED SESSION READING AGAIN, with input waiting, takes none of it.
-	deadline := time.Now().Add(10 * time.Second)
-	for queued := 0; queued < 3; {
-		if time.Now().After(deadline) {
-			t.Fatalf("the pump queued %d of the 3 bytes typed", queued)
+		// AN ENDED SESSION READING AGAIN, with input waiting, takes none of it.
+		if n, err := first.Read(buf); !errors.Is(err, io.EOF) || n != 0 {
+			t.Errorf("an ended session read %q, %v with input waiting", buf[:n], err)
 		}
-		pump.mu.Lock()
-		queued = pump.queued
-		pump.mu.Unlock()
-	}
-	if n, err := first.Read(buf); !errors.Is(err, io.EOF) || n != 0 {
-		t.Errorf("an ended session read %q, %v with input waiting", buf[:n], err)
-	}
 
-	second := pump.session()
-	read := make(chan string, 1)
-	go func() {
+		second := pump.session()
+		defer second.end()
 		var got strings.Builder
 		for got.Len() < 3 {
 			n, err := second.Read(buf)
 			if err != nil {
-				break
+				t.Fatalf("the next session: %v after %q", err, got.String())
 			}
 			got.Write(buf[:n])
 		}
-		read <- got.String()
-	}()
-
-	select {
-	case got := <-read:
-		if got != "bcd" {
-			t.Errorf("the next session read %q, want what was typed in order", got)
+		if got.String() != "bcd" {
+			t.Errorf("the next session read %q, want what was typed in order", got.String())
 		}
-	case <-time.After(10 * time.Second):
-		second.end()
-		t.Fatal("the next session never read all that was typed; the ended one took some")
-	}
+	})
 }
 
-// THE PUMP HOLDS SO MUCH AND NO MORE: past it, it stops reading the terminal until
-// a session takes some.
+// THE PUMP HOLDS SO MUCH AND NO MORE, to the byte: past it, it stops reading the
+// terminal until a session takes some; and what waits can be dropped.
 func TestThePumpHoldsABoundedQueue(t *testing.T) {
 	t.Parallel()
 
-	in, typing := io.Pipe()
-	defer typing.Close()
-	pump := newInputPump(in)
-	s := pump.session()
-	defer s.end()
+	synctest.Test(t, func(t *testing.T) {
+		in, typing := io.Pipe()
+		pump := newInputPump(in)
+		s := pump.session()
+		defer func() {
+			s.end()
+			pump.close()
+			_ = typing.Close()
+		}()
 
-	chunk := make([]byte, 4096)
-	for range maxQueued / len(chunk) {
-		if _, err := typing.Write(chunk); err != nil {
+		// IN WRITES THAT DO NOT DIVIDE THE BOUND, so a read past the room left shows.
+		chunk := make([]byte, 4095)
+		for left := maxQueued - 1; left > 0; left -= min(left, len(chunk)) {
+			if _, err := typing.Write(chunk[:min(left, len(chunk))]); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		over := make(chan error, 1)
+		go func() {
+			_, err := typing.Write([]byte("xy"))
+			over <- err
+		}()
+		synctest.Wait()
+
+		pump.mu.Lock()
+		queued := pump.queued
+		pump.mu.Unlock()
+		if queued != maxQueued {
+			t.Errorf("the pump holds %d bytes; its bound is %d", queued, maxQueued)
+		}
+		select {
+		case err := <-over:
+			t.Fatalf("the pump read past its bound: %v", err)
+		default:
+		}
+
+		if _, err := s.Read(make([]byte, 1)); err != nil {
 			t.Fatal(err)
 		}
-	}
-
-	blocked := make(chan error, 1)
-	go func() {
-		_, err := typing.Write(chunk)
-		blocked <- err
-	}()
-	select {
-	case err := <-blocked:
-		t.Fatalf("the pump read past its bound: %v", err)
-	case <-time.After(200 * time.Millisecond):
-	}
-
-	if _, err := s.Read(make([]byte, len(chunk))); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case err := <-blocked:
-		if err != nil {
+		if err := <-over; err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("the pump did not read again once a session took from it")
+
+		synctest.Wait()
+		if n := pump.drop(); n != maxQueued {
+			t.Errorf("dropped %d bytes; %d waited", n, maxQueued)
+		}
+		pump.mu.Lock()
+		defer pump.mu.Unlock()
+		if pump.queued != 0 || len(pump.queue) != 0 {
+			t.Errorf("after a drop %d bytes in %d chunks wait", pump.queued, len(pump.queue))
+		}
+	})
+}
+
+// A STREAM REMEMBERS A WRITE THAT FAILED, which attach reads as input that may not
+// have arrived.
+func TestAStreamRemembersAFailedWrite(t *testing.T) {
+	t.Parallel()
+
+	a, b := net.Pipe()
+	w := &writeWatch{ReadWriteCloser: a}
+	if w.failed() {
+		t.Fatal("a stream nobody wrote to failed")
+	}
+	_ = b.Close()
+	if _, err := w.Write([]byte("x")); err == nil {
+		t.Fatal("a write to a closed pipe succeeded")
+	}
+	if !w.failed() {
+		t.Error("a failed write was not remembered")
 	}
 }
 

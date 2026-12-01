@@ -30,6 +30,8 @@ const (
 	// EdgeTokenAccessLost is a person GitHub no longer signs in, or who now sees
 	// nothing the deployment serves.
 	EdgeTokenAccessLost EdgeTokenEnd = "access_lost"
+	// EdgeTokenRefreshesSpent is a grant refreshed as often as one may be.
+	EdgeTokenRefreshesSpent EdgeTokenEnd = "refreshes_spent"
 )
 
 // NewEdgeToken is a grant to write: its public id, the SHA-256 of the two tokens
@@ -387,8 +389,9 @@ func (a *Allocator) EndEdgeTokensOf(ctx context.Context, subject string, why Edg
 }
 
 // EndEdgeTokensOfID ends every standing grant of one person by GitHub's id for
-// them, and answers how many.
-func (a *Allocator) EndEdgeTokensOfID(ctx context.Context, subjectID string, why EdgeTokenEnd, by string,
+// them made at or before madeBy, and answers how many.
+func (a *Allocator) EndEdgeTokensOfID(ctx context.Context, subjectID string, madeBy time.Time, why EdgeTokenEnd,
+	by string,
 ) (int64, error) {
 	if !positiveID(subjectID) {
 		return 0, errors.New("alloc: ending a person's tokens by id names GitHub's numeric id")
@@ -398,7 +401,7 @@ func (a *Allocator) EndEdgeTokensOfID(ctx context.Context, subjectID string, why
 
 	err := a.db.Tx(ctx, func(tx *sql.Tx) error {
 		n, err := state.WriteQueries(tx).EndEdgeTokensOfSubjectID(ctx, ledgerdb.EndEdgeTokensOfSubjectIDParams{
-			EndedAt: ts(a.now()), EndedReason: string(why), EndedBy: by, SubjectID: subjectID,
+			EndedAt: ts(a.now()), EndedReason: string(why), EndedBy: by, SubjectID: subjectID, MadeBy: ts(madeBy),
 		})
 		if err != nil {
 			return fmt.Errorf("alloc: end the tokens of GitHub user %s: %w", subjectID, err)

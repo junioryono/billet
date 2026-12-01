@@ -82,6 +82,7 @@ const (
 	EndTokenRevoked = "revoked"
 	EndTokenReused  = "refresh_reused"
 	EndTokenLost    = "access_lost"
+	EndTokenSpent   = "refreshes_spent"
 )
 
 // TokenStore is where grants are kept: the ledger, in a deployment.
@@ -104,7 +105,8 @@ type TokenStore interface {
 	// End ends one grant once.
 	End(ctx context.Context, id, why, by string) (bool, error)
 	// EndOfPerson ends every standing grant of one person, by GitHub's id.
-	EndOfPerson(ctx context.Context, subjectID, why, by string) (int64, error)
+	// made at or before madeBy: a grant made after it rests on a later answer.
+	EndOfPerson(ctx context.Context, subjectID string, madeBy time.Time, why, by string) (int64, error)
 	// EndedSince is the grants ended after the cursor, as SessionStore's.
 	EndedSince(ctx context.Context, since time.Time, afterID string, limit int) ([]EndedSession, error)
 	// Forget deletes the grants that expired or ended before before.
@@ -358,19 +360,26 @@ func (s *Server) reconcileTokens(ctx context.Context, now time.Time) {
 
 // fenceTokensOf refuses, in this process and from now, every grant of a person
 // GitHub no longer signs in made before now and every approval of theirs given
-// before now, and ends what their grants are running. It writes nothing, so it is
-// done the moment GitHub's answer is known, before any write that can wait.
-func (s *Server) fenceTokensOf(subjectID string) {
+// before now, ends what their grants are running, and answers the fence's time.
+// It writes nothing, so it is done the moment GitHub's answer is known, before any
+// write that can wait.
+func (s *Server) fenceTokensOf(subjectID string) time.Time {
+	at := s.opts.Now()
 	if !s.tokensOn() || subjectID == "" {
-		return
+		return at
 	}
 
-	s.loseAccess(subjectID, s.opts.Now())
+	s.loseAccess(subjectID, at)
 	s.inflight.endPerson(subjectID)
+
+	return at
 }
 
-// endTokensOf ends every token of a person in the ledger, after fenceTokensOf.
-func (s *Server) endTokensOf(ctx context.Context, subjectID, by string) {
+// endTokensOf ends in the ledger every grant of a person made by the fence set
+// at madeBy, after fenceTokensOf. One the ledger did not take is asked again by
+// the watch until it does: the fence refuses the grants here meanwhile, but their
+// rows still count against their person's bound.
+func (s *Server) endTokensOf(ctx context.Context, subjectID string, madeBy time.Time, by string) {
 	if !s.tokensOn() || subjectID == "" {
 		return
 	}
@@ -378,9 +387,10 @@ func (s *Server) endTokensOf(ctx context.Context, subjectID, by string) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 
-	if _, err := s.opts.Tokens.Store.EndOfPerson(ctx, subjectID, EndTokenLost, by); err != nil {
-		s.opts.Log.Warn("a person's tokens could not be ended in the ledger; this process refuses them",
-			"subject_id", subjectID, "error", err)
+	if _, err := s.opts.Tokens.Store.EndOfPerson(ctx, subjectID, madeBy, EndTokenLost, by); err != nil {
+		s.opts.Log.Warn("a person's tokens could not be ended in the ledger; this process refuses them and "+
+			"asks again", "subject_id", subjectID, "error", err)
+		s.pend(pendingEnd{subjectID: subjectID, madeBy: madeBy, by: by})
 	}
 }
 
@@ -401,16 +411,23 @@ func (s *Server) loseAccess(subjectID string, at time.Time) {
 }
 
 // markEnded records that this process ended a grant, before the ledger is asked
-// to: a grant whose end the ledger did not take is still refused here. One entry
-// a grant this process ended, kept for the process's life.
-func (s *Server) markEnded(id string) {
+// to: a grant whose end the ledger did not take is still refused here. Kept until
+// the grant would have expired, when its row refuses it whatever it says; not
+// across a restart, when the ledger's word is all there is.
+func (s *Server) markEnded(id string, until time.Time) {
 	s.lostMu.Lock()
 	defer s.lostMu.Unlock()
 
+	now := s.opts.Now()
 	if s.endedHere == nil {
-		s.endedHere = map[string]struct{}{}
+		s.endedHere = map[string]time.Time{}
 	}
-	s.endedHere[id] = struct{}{}
+	for other, expires := range s.endedHere {
+		if !now.Before(expires) {
+			delete(s.endedHere, other)
+		}
+	}
+	s.endedHere[id] = until
 }
 
 // fenced says this process refuses a grant whatever its row says: GitHub ended
@@ -421,6 +438,49 @@ func (s *Server) fenced(t *Token) bool {
 	s.lostMu.Unlock()
 
 	return ended || s.lostSince(t.SubjectID, t.CreatedAt)
+}
+
+// pendingEnd is an end the ledger did not take: one grant's (id), or a person's
+// grants made by madeBy (subjectID).
+type pendingEnd struct {
+	id, subjectID string
+	madeBy        time.Time
+	why, by       string
+}
+
+// maxPendingEnds bounds the ends waiting to be asked again; past it the oldest is
+// dropped, and the fence alone refuses what it named.
+const maxPendingEnds = 1024
+
+func (s *Server) pend(e pendingEnd) {
+	s.pendMu.Lock()
+	defer s.pendMu.Unlock()
+
+	if len(s.pending) >= maxPendingEnds {
+		s.pending = s.pending[1:]
+	}
+	s.pending = append(s.pending, e)
+}
+
+// retryEnds asks the ledger again for every end it did not take, keeping those it
+// still does not.
+func (s *Server) retryEnds(ctx context.Context) {
+	s.pendMu.Lock()
+	waiting := s.pending
+	s.pending = nil
+	s.pendMu.Unlock()
+
+	for _, e := range waiting {
+		var err error
+		if e.id != "" {
+			_, err = s.opts.Tokens.Store.End(ctx, e.id, e.why, e.by)
+		} else {
+			_, err = s.opts.Tokens.Store.EndOfPerson(ctx, e.subjectID, e.madeBy, EndTokenLost, e.by)
+		}
+		if err != nil {
+			s.pend(e)
+		}
+	}
 }
 
 // lostSince says GitHub ended a person's access at or after since: whatever they

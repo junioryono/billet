@@ -241,6 +241,10 @@ func postToken(ctx context.Context, hc *http.Client, access *accessCredential, s
 	switch {
 	case resp.StatusCode == http.StatusOK && (a.Error != "" || a.AccessToken == "" || a.RefreshToken == ""):
 		return tokenAnswer{}, fmt.Errorf("%s's token endpoint answered no token", server)
+	case resp.StatusCode >= http.StatusInternalServerError:
+		// WHATEVER IT SAYS: a server that failed, or a proxy in front of one, has not
+		// refused anything, however its body reads.
+		return tokenAnswer{}, fmt.Errorf("%s's token endpoint answered %d; try again", server, resp.StatusCode)
 	case resp.StatusCode != http.StatusOK && a.Error == "":
 		return tokenAnswer{}, fmt.Errorf("%s's token endpoint answered %d without saying why; try again", server,
 			resp.StatusCode)
@@ -252,7 +256,20 @@ func postToken(ctx context.Context, hc *http.Client, access *accessCredential, s
 // token is an access token good for the next request: the one held, or a fresh
 // one from a refresh taken under the sign-in's lock, the file read again after the
 // lock was taken so a refresh another command just made is used, never repeated.
+//
+// THE FILE IS READ AT EVERY REQUEST: a login made since this command began is
+// another person's, perhaps, and stops it; a refresh another command made since is
+// this login's, and is used.
 func (c *client) token(ctx context.Context) (webauth.Secret, error) {
+	fresh, err := loadCredentials(c.dir)
+	if err != nil {
+		return "", err
+	}
+	if fresh.Server != c.creds.Server || fresh.LoginID != c.creds.LoginID {
+		return "", errors.New("the sign-in changed while this command ran; run it again")
+	}
+	c.creds = fresh
+
 	if c.now().Add(refreshAhead).Before(c.creds.AccessExpiresAt) {
 		return c.creds.AccessToken, nil
 	}

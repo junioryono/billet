@@ -210,8 +210,17 @@ func TestAGrantEndsOnceAndThenRotatesNothing(t *testing.T) {
 		t.Errorf("an expired grant rotated: %v, %v", rotated, err)
 	}
 
-	if n, err := a.EndEdgeTokensOfID(t.Context(), "1001", EdgeTokenAccessLost, "edge"); err != nil || n != 1 {
-		t.Errorf("ending user 1001's grants ended %d, %v; want the one still standing", n, err)
+	// A GRANT MADE AFTER THE END'S CUTOFF rests on a later answer, and stands.
+	const later = "dddddddddddddddddddddddddddddddd"
+	if err := a.CreateEdgeToken(t.Context(), tokenFor(later, now.Add(time.Minute)), 100); err != nil {
+		t.Fatal(err)
+	}
+
+	if n, err := a.EndEdgeTokensOfID(t.Context(), "1001", now, EdgeTokenAccessLost, "edge"); err != nil || n != 1 {
+		t.Errorf("ending user 1001's grants made by now ended %d, %v; want the one still standing", n, err)
+	}
+	if got, err := a.EdgeToken(t.Context(), later); err != nil || !got.StandsAt(now.Add(time.Minute)) {
+		t.Errorf("a grant made after the cutoff: %+v, %v", got, err)
 	}
 	if got, err := a.EdgeToken(t.Context(), sessionC); err != nil || !got.StandsAt(now) {
 		t.Errorf("another person's grant: %+v, %v", got, err)
@@ -226,8 +235,8 @@ func TestAGrantEndsOnceAndThenRotatesNothing(t *testing.T) {
 		t.Errorf("the page after %s: %v, %v", ended[0].ID, rest, err)
 	}
 
-	if n, err := a.EndAllEdgeTokens(t.Context(), EdgeTokenRevoked, "root"); err != nil || n != 1 {
-		t.Errorf("EndAllEdgeTokens ended %d, %v; want the one left", n, err)
+	if n, err := a.EndAllEdgeTokens(t.Context(), EdgeTokenRevoked, "root"); err != nil || n != 2 {
+		t.Errorf("EndAllEdgeTokens ended %d, %v; want the two left: another person's and the one made after the cutoff", n, err)
 	}
 }
 

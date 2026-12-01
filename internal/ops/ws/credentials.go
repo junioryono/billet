@@ -158,13 +158,13 @@ func removeCredentials(dir string) error {
 	return err
 }
 
-// lockCredentials takes the lock beside the file until the answer is called, so
-// two commands run at once never both spend one refresh token: the control plane
-// ends a grant whose replaced refresh token is presented again.
 // lockWaits is told when another command holds the sign-in's lock, before this
 // one waits for it; a test sees the wait.
 var lockWaits = func() {}
 
+// lockCredentials takes the lock beside the file until the answer is called, so
+// two commands run at once never both spend one refresh token: the control plane
+// ends a grant whose replaced refresh token is presented again.
 func lockCredentials(dir string) (func(), error) {
 	var installer durablefile.Installer
 

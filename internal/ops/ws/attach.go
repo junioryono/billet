@@ -58,6 +58,7 @@ func attach(ctx context.Context, env cli.Env, args []string) error {
 		tty = nil
 	}
 	pump := newInputPump(env.Stdin)
+	defer pump.close()
 
 	refreshed, lost := false, 0
 
@@ -70,13 +71,22 @@ func attach(ctx context.Context, env cli.Env, args []string) error {
 			return fmt.Errorf("workspace %s is %s; attach reaches a running one", id, ws.State)
 		}
 
-		status, err := cl.attachOnce(ctx, id, tty, pump, env.Stdout)
+		status, undelivered, err := cl.attachOnce(ctx, id, tty, pump, env.Stdout)
 		if err == nil {
 			if status != 0 {
 				return &cli.ExitError{Code: status & 0xff}
 			}
 
 			return nil
+		}
+
+		// WHAT WAS TYPED AFTER A CHUNK THAT MAY NOT HAVE ARRIVED is not sent to the
+		// next session as though it had: it is dropped, and the person told.
+		if undelivered {
+			if n := pump.drop(); n > 0 {
+				fmt.Fprintf(env.Stderr, "\r\nbillet: input may not have reached the workspace when the relay "+
+					"ended; %d bytes typed since were dropped, not sent on\r\n", n)
+			}
 		}
 
 		switch websocket.CloseCode(err) {
@@ -122,10 +132,10 @@ func attach(ctx context.Context, env cli.Env, args []string) error {
 // attachOnce joins one session, answering the shell's status, or how the stream
 // ended.
 func (c *client) attachOnce(ctx context.Context, id string, tty *os.File, pump *inputPump, out io.Writer,
-) (int, error) {
+) (int, bool, error) {
 	tok, err := c.token(ctx)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 
 	header := http.Header{}
@@ -139,19 +149,48 @@ func (c *client) attachOnce(ctx context.Context, id string, tty *os.File, pump *
 
 	stream, resp, err := websocket.Dial(ctx, target, attachProtocol, header, c.http)
 	if err != nil {
-		return 0, c.refusedUpgrade(resp, err)
+		return 0, false, c.refusedUpgrade(resp, err)
 	}
 	defer stream.Close()
 
 	in := pump.session()
 	defer in.end()
 
-	status, err := relayterm.Terminal(ctx, tty, in, out, stream)
+	watched := &writeWatch{ReadWriteCloser: stream}
+
+	status, err := relayterm.Terminal(ctx, tty, in, out, watched)
 	if err != nil {
-		return 0, err
+		return 0, watched.failed(), err
 	}
 
-	return status, nil
+	return status, false, nil
+}
+
+// writeWatch is a stream that remembers whether a write to it failed: a frame
+// that failed may or may not have reached the guest.
+type writeWatch struct {
+	io.ReadWriteCloser
+
+	mu   sync.Mutex
+	lost bool
+}
+
+func (w *writeWatch) Write(b []byte) (int, error) {
+	n, err := w.ReadWriteCloser.Write(b)
+	if err != nil {
+		w.mu.Lock()
+		w.lost = true
+		w.mu.Unlock()
+	}
+
+	return n, err
+}
+
+func (w *writeWatch) failed() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	return w.lost
 }
 
 // refusedUpgrade is an upgrade the edge, or Access, refused, in their words.
@@ -218,32 +257,58 @@ type inputPump struct {
 	// a session takes from it.
 	ready chan struct{}
 	room  chan struct{}
+	stop  chan struct{}
+	once  sync.Once
 }
 
 // maxQueued is how much typed input waits for a session at most.
 const maxQueued = 64 << 10
 
 func newInputPump(in io.Reader) *inputPump {
-	return &inputPump{in: in, ready: make(chan struct{}, 1), room: make(chan struct{}, 1)}
+	return &inputPump{in: in, ready: make(chan struct{}, 1), room: make(chan struct{}, 1),
+		stop: make(chan struct{})}
+}
+
+// close stops the pump reading once its current read returns.
+func (p *inputPump) close() { p.once.Do(func() { close(p.stop) }) }
+
+// drop forgets what waits: input typed after a chunk whose delivery is unknown is
+// never sent on as though that chunk had arrived.
+func (p *inputPump) drop() int {
+	p.mu.Lock()
+	n := p.queued
+	p.queue, p.queued = nil, 0
+	p.mu.Unlock()
+
+	signal(p.room)
+
+	return n
 }
 
 func (p *inputPump) read() {
+	buf := make([]byte, 4096)
+
 	for {
 		p.mu.Lock()
-		full := p.queued >= maxQueued
+		room := maxQueued - p.queued
 		p.mu.Unlock()
-		if full {
-			<-p.room
+		if room <= 0 {
+			select {
+			case <-p.room:
+			case <-p.stop:
+				return
+			}
 
 			continue
 		}
 
-		buf := make([]byte, 4096)
-		n, err := p.in.Read(buf)
+		// NO MORE THAN THE ROOM LEFT, kept in a slice of its own size, so what waits
+		// is at most maxQueued bytes, held in about that much memory.
+		n, err := p.in.Read(buf[:min(len(buf), room)])
 
 		p.mu.Lock()
 		if n > 0 {
-			p.queue = append(p.queue, buf[:n])
+			p.queue = append(p.queue, append([]byte(nil), buf[:n]...))
 			p.queued += n
 		}
 		if err != nil {

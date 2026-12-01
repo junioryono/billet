@@ -215,6 +215,10 @@ func (s *Server) githubCallback(w http.ResponseWriter, r *http.Request) {
 
 	scope := webauth.NewScope(nil, repos).Within(s.opts.Served)
 	if scope.Empty() {
+		// WHAT A RECHECK WOULD HAVE FOUND, found at a sign-in: a person whose grants
+		// are all they hold has no session to be asked again.
+		id := strconv.FormatInt(user.ID, 10)
+		s.endTokensOf(ctx, id, s.fenceTokensOf(id), "github: the person sees no served repository")
 		api.WriteError(w, http.StatusForbidden, api.CodeForbidden,
 			"GitHub says you can see none of the repositories this deployment serves")
 
@@ -226,7 +230,9 @@ func (s *Server) githubCallback(w http.ResponseWriter, r *http.Request) {
 	p := webauth.Principal{Kind: webauth.KindGitHub, Issuer: "github", Subject: strings.ToLower(user.Login),
 		SubjectID: strconv.FormatInt(user.ID, 10), DisplayName: user.Name}
 
-	s.startSession(w, r, p, scope, now.Add(s.opts.Lifetime), token, st.Return)
+	// PROVED AS OF BEFORE GITHUB WAS ASKED: an end another session learnt of while
+	// this one was being read must not be outrun by a later stamp.
+	s.startSession(w, r, p, scope, now.Add(s.opts.Lifetime), token, st.Return, now)
 }
 
 // oidcStart sends a browser to a configured issuer to sign in.
@@ -313,7 +319,7 @@ func (s *Server) oidcCallback(w http.ResponseWriter, r *http.Request) {
 	p := webauth.Principal{Kind: webauth.KindOIDC, Issuer: issuer.Verifier.Name(), Subject: claims.Subject,
 		DisplayName: claims.Name}
 
-	s.startSession(w, r, p, scope, expires, github.UserToken{}, st.Return)
+	s.startSession(w, r, p, scope, expires, github.UserToken{}, st.Return, now)
 }
 
 // oidcCallbackURL is where an issuer sends a browser back to.
@@ -336,7 +342,7 @@ func (s *Server) issuerRoute(name string) (Issuer, bool) {
 // cookies and sends the browser on. A session that cannot be written is refused
 // as could-not-tell; nobody is signed in without a row.
 func (s *Server) startSession(w http.ResponseWriter, r *http.Request, p webauth.Principal, scope webauth.Scope,
-	expires time.Time, token github.UserToken, back string,
+	expires time.Time, token github.UserToken, back string, proved time.Time,
 ) {
 	now := s.opts.Now()
 
@@ -360,7 +366,7 @@ func (s *Server) startSession(w http.ResponseWriter, r *http.Request, p webauth.
 	}
 
 	p.SessionID = id
-	s.hold(id, &live{grant: webauth.NewGrant(s.base, p, scope, expires), token: token, checkedAt: now}) //nolint:contextcheck // a grant lives as long as the edge, not the request that made it
+	s.hold(id, &live{grant: webauth.NewGrant(s.base, p, scope, expires), token: token, checkedAt: proved}) //nolint:contextcheck // a grant lives as long as the edge, not the request that made it
 
 	http.SetCookie(w, s.cookies.Session(secret, now, expires))
 	http.SetCookie(w, s.cookies.CSRF(csrf, now, expires))

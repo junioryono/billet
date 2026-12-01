@@ -325,8 +325,8 @@ type authRequest struct {
 // digest names the request a consent page was shown for, which its form token
 // binds: a token shown for one request approves no other.
 func (a *authRequest) digest() string {
-	sum := sha256.Sum256([]byte(strings.Join([]string{a.client.ID, a.redirect, a.state, a.challenge, a.resource,
-		a.scope}, "\x00")))
+	sum := sha256.Sum256([]byte(strings.Join([]string{a.client.ID, a.redirect, strconv.FormatBool(a.named), a.state,
+		a.challenge, a.resource, a.scope}, "\x00")))
 
 	return base64.RawURLEncoding.EncodeToString(sum[:])
 }
@@ -506,15 +506,21 @@ func (s *Server) authorizeGet(w http.ResponseWriter, r *http.Request) {
 	}
 
 	expires := s.opts.Now().Add(signInLife)
+
+	// THE REDIRECT IS POSTED BACK ONLY IF THE REQUEST NAMED IT, so the approval is
+	// of the same request, which its exchange must then match (RFC 6749 4.1.3);
+	// the form token's digest holds which it was.
+	fields := []field{{"client_id", req.client.ID}}
+	if req.named {
+		fields = append(fields, field{"redirect_uri", req.redirect})
+	}
+	fields = append(fields, []field{{"response_type", "code"}, {"code_challenge", req.challenge},
+		{"code_challenge_method", "S256"}, {"scope", req.scope}, {"state", req.state}, {"resource", req.resource},
+		{"form_token", s.formToken("consent", g.Principal.SessionID, req.digest(), expires)}}...)
+
 	s.page(w, http.StatusOK, redirectOrigin(req.redirect), consentPage{
 		Person: personName(g.Principal), Client: req.client.Name, CLI: req.client.CLI,
-		Origin: redirectOrigin(req.redirect), Resource: req.resource, Scope: req.scope,
-		Fields: []field{
-			{"client_id", req.client.ID}, {"redirect_uri", req.redirect}, {"response_type", "code"},
-			{"code_challenge", req.challenge}, {"code_challenge_method", "S256"}, {"scope", req.scope},
-			{"state", req.state}, {"resource", req.resource},
-			{"form_token", s.formToken("consent", g.Principal.SessionID, req.digest(), expires)},
-		},
+		Origin: redirectOrigin(req.redirect), Resource: req.resource, Scope: req.scope, Fields: fields,
 	})
 }
 
@@ -819,7 +825,8 @@ func (s *Server) mint(w http.ResponseWriter, r *http.Request, person webauth.Pri
 	// while it was being written ended no row of this grant, so this one is ended
 	// here. The fence refuses it at once whatever that write does.
 	if why := s.approvalEnded(person, approved); why != "" {
-		if err := s.endToken(r.Context(), id, EndTokenLost, "edge: the approval ended as this was minted"); err != nil {
+		if err := s.endToken(r.Context(), id, t.ExpiresAt, EndTokenLost,
+			"edge: the approval ended as this was minted"); err != nil {
 			s.opts.Log.Warn("a token minted as its approval ended could not be ended", "token", id, "error", err)
 		}
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", why)
@@ -881,7 +888,7 @@ func (s *Server) refresh(w http.ResponseWriter, r *http.Request, f url.Values) {
 
 	switch {
 	case !current:
-		s.endReused(w, r, t.ID, "edge: a replaced refresh token was presented again",
+		s.endReused(w, r, &t, EndTokenReused, "edge: a replaced refresh token was presented again",
 			"the refresh token was already used; the approval it belonged to has ended, so approve the client again")
 
 		return
@@ -912,7 +919,7 @@ func (s *Server) refresh(w http.ResponseWriter, r *http.Request, f url.Values) {
 			MaxRotations: maxRotations}, now)
 	switch {
 	case errors.Is(err, ErrRotationsSpent):
-		s.endReused(w, r, t.ID, "edge: the approval was refreshed as often as one may be",
+		s.endReused(w, r, &t, EndTokenSpent, "edge: the approval was refreshed as often as one may be",
 			"the approval was refreshed as often as one may be; approve the client again")
 
 		return
@@ -927,7 +934,7 @@ func (s *Server) refresh(w http.ResponseWriter, r *http.Request, f url.Values) {
 		// the grant this refresh token named is ended. Asked of nothing else first:
 		// a grant that ended or expired meanwhile is ended again to no effect, and a
 		// read that could not tell would leave the winner's tokens standing.
-		s.endReused(w, r, t.ID, "edge: a refresh token was used twice at once",
+		s.endReused(w, r, &t, EndTokenReused, "edge: a refresh token was used twice at once",
 			"the refresh token was already used or has ended")
 
 		return
@@ -936,13 +943,14 @@ func (s *Server) refresh(w http.ResponseWriter, r *http.Request, f url.Values) {
 	writeTokens(w, access, next, t.Scope)
 }
 
-// endReused ends a grant whose refresh token was presented twice and answers the
-// refresh: refused with words, or, when the ledger did not take the end, asked
-// to try again. This process refuses the grant either way.
-func (s *Server) endReused(w http.ResponseWriter, r *http.Request, id, by, words string) {
-	if err := s.endToken(r.Context(), id, EndTokenReused, by); err != nil {
-		s.opts.Log.Warn("a grant whose refresh token was used twice could not be ended in the ledger; this "+
-			"process refuses it", "token", id, "error", err)
+// endReused ends a grant a refresh may not continue (its refresh token presented
+// twice, or its refreshes spent) and answers the refresh: refused with words, or,
+// when the ledger did not take the end, asked to try again. This process refuses
+// the grant either way.
+func (s *Server) endReused(w http.ResponseWriter, r *http.Request, t *Token, why, by, words string) {
+	if err := s.endToken(r.Context(), t.ID, t.ExpiresAt, why, by); err != nil {
+		s.opts.Log.Warn("a grant a refresh may not continue could not be ended in the ledger; this process "+
+			"refuses it and asks again", "token", t.ID, "error", err)
 		writeOAuthError(w, http.StatusServiceUnavailable, "temporarily_unavailable", "try again")
 
 		return
@@ -953,14 +961,17 @@ func (s *Server) endReused(w http.ResponseWriter, r *http.Request, id, by, words
 // endToken ends a grant in the store and what it is running here, and answers
 // whether the store was written: a revocation that was not is not one. This
 // process refuses the grant from before the write, whatever the write does.
-func (s *Server) endToken(ctx context.Context, id, why, by string) error {
+func (s *Server) endToken(ctx context.Context, id string, expires time.Time, why, by string) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 
-	s.markEnded(id)
+	s.markEnded(id, expires)
 	s.inflight.end(id)
 
 	_, err := s.opts.Tokens.Store.End(ctx, id, why, by)
+	if err != nil {
+		s.pend(pendingEnd{id: id, why: why, by: by})
+	}
 
 	return err
 }
@@ -1001,7 +1012,7 @@ func (s *Server) revokeToken(w http.ResponseWriter, r *http.Request) {
 	case r.PostForm.Get("client_id") == t.ClientID:
 		// A REVOCATION THE LEDGER DID NOT TAKE IS NOT ONE: the client is told to try
 		// again rather than that its token is gone.
-		if err := s.endToken(r.Context(), t.ID, EndTokenRevoked, "client "+t.ClientName); err != nil {
+		if err := s.endToken(r.Context(), t.ID, t.ExpiresAt, EndTokenRevoked, "client "+t.ClientName); err != nil {
 			s.opts.Log.Warn("a token could not be revoked", "token", t.ID, "error", err)
 			writeOAuthError(w, http.StatusServiceUnavailable, "temporarily_unavailable", "try again")
 

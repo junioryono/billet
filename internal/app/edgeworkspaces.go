@@ -238,8 +238,9 @@ func (s edgeTokens) End(ctx context.Context, id, why, by string) (bool, error) {
 	return s.a.EndEdgeToken(ctx, id, alloc.EdgeTokenEnd(why), by)
 }
 
-func (s edgeTokens) EndOfPerson(ctx context.Context, subjectID, why, by string) (int64, error) {
-	return s.a.EndEdgeTokensOfID(ctx, subjectID, alloc.EdgeTokenEnd(why), by)
+func (s edgeTokens) EndOfPerson(ctx context.Context, subjectID string, madeBy time.Time, why, by string,
+) (int64, error) {
+	return s.a.EndEdgeTokensOfID(ctx, subjectID, madeBy, alloc.EdgeTokenEnd(why), by)
 }
 
 func (s edgeTokens) EndedSince(ctx context.Context, since time.Time, afterID string, limit int,

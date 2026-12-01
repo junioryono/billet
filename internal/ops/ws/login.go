@@ -5,16 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"html"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/junioryono/billet/internal/cli"
@@ -123,8 +121,11 @@ func login(ctx context.Context, env cli.Env, args []string) error {
 	fmt.Fprintf(env.Stdout, "Signed in to %s. `billet ws ls` lists your workspaces.\n", origin)
 
 	// THE SIGN-IN THIS ONE REPLACED IS ENDED, or it would stand, counted against
-	// its person's approvals, with nothing left that holds it.
-	if readErr == nil {
+	// its person's approvals, with nothing left that holds it. Only on this server:
+	// what this command reads for Access is this server's, and another's sign-in is
+	// said to still stand rather than be ended with what was never its.
+	switch {
+	case readErr == nil && replaced.Server == origin:
 		old, err := clientFor(ctx, env, dir, &replaced)
 		if err == nil {
 			err = old.revoke(ctx)
@@ -133,6 +134,12 @@ func login(ctx context.Context, env cli.Env, args []string) error {
 			fmt.Fprintf(env.Stderr, "the sign-in this one replaced could not be ended (%v); an operator ends it "+
 				"with `billet sessions revoke`\n", err)
 		}
+	case readErr == nil:
+		fmt.Fprintf(env.Stderr, "the sign-in to %s this one replaced still stands until it expires; an operator "+
+			"there ends it with `billet sessions revoke`\n", replaced.Server)
+	case !errors.Is(readErr, errNotSignedIn):
+		fmt.Fprintf(env.Stderr, "the sign-in this one replaced could not be read (%v), so it was not ended; if it "+
+			"still stands, an operator ends it with `billet sessions revoke`\n", readErr)
 	}
 
 	return nil
@@ -170,9 +177,61 @@ func loopbackLogin(ctx context.Context, env cli.Env, hc *http.Client, access *ac
 	}
 
 	got := make(chan caught, 1)
+	deliver := func(c caught) {
+		select {
+		case got <- c:
+		default:
+		}
+	}
+
+	q := url.Values{"response_type": {"code"}, "client_id": {cliClientID}, "redirect_uri": {redirect},
+		"code_challenge": {webauth.Challenge(verifier)}, "code_challenge_method": {"S256"},
+		"scope": {webauth.ScopeWorkspaces}, "state": {state.Reveal()}, "resource": {origin + "/api/v1"}}
+	target := m.AuthorizationURL + "?" + q.Encode()
+
+	// THE BROWSER IS SENT HERE FIRST, never to target: target carries the state and
+	// the challenge, and another user of this machine can read a process's
+	// arguments. This address names only a key, and is answered once: opened a
+	// second time, by whoever read it, it ends the sign-in, which the person then
+	// begins again.
+	key, err := webauth.NewSecret()
+	if err != nil {
+		return tokenAnswer{}, errors.New("a sign-in could not be begun: no randomness")
+	}
+	start := "http://" + ln.Addr().String() + "/start?key=" + url.QueryEscape(key.Reveal())
+
+	var (
+		startMu sync.Mutex
+		started bool
+	)
 
 	srv := &http.Server{ReadHeaderTimeout: 10 * time.Second, Handler: http.HandlerFunc(
 		func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/start" {
+				if !webauth.SameHash(webauth.HashOf(r.URL.Query().Get("key")), key.Hash()) {
+					http.NotFound(w, r)
+
+					return
+				}
+
+				startMu.Lock()
+				again := started
+				started = true
+				startMu.Unlock()
+
+				if again {
+					http.Error(w, "billet: this sign-in was opened twice; begin it again", http.StatusBadRequest)
+					deliver(caught{err: errors.New("the sign-in's address was opened twice, perhaps by another " +
+						"program on this machine; begin it again")})
+
+					return
+				}
+
+				http.Redirect(w, r, target, http.StatusSeeOther)
+
+				return
+			}
+
 			if r.URL.Path != "/callback" {
 				http.NotFound(w, r)
 
@@ -215,10 +274,7 @@ func loopbackLogin(ctx context.Context, env cli.Env, hc *http.Client, access *ac
 				_ = err
 			}
 
-			select {
-			case got <- c:
-			default:
-			}
+			deliver(c)
 		})}
 
 	go func() {
@@ -229,16 +285,11 @@ func loopbackLogin(ctx context.Context, env cli.Env, hc *http.Client, access *ac
 	}()
 	defer func() { _ = srv.Close() }()
 
-	q := url.Values{"response_type": {"code"}, "client_id": {cliClientID}, "redirect_uri": {redirect},
-		"code_challenge": {webauth.Challenge(verifier)}, "code_challenge_method": {"S256"},
-		"scope": {webauth.ScopeWorkspaces}, "state": {state.Reveal()}, "resource": {origin + "/api/v1"}}
-	target := m.AuthorizationURL + "?" + q.Encode()
-
 	fmt.Fprintf(env.Stdout, "Open this address in a browser on this machine to approve billet's command line:\n\n"+
 		"  %s\n\n", target)
 
 	if !noBrowser {
-		openBrowser(ctx, target)()
+		openBrowser(ctx, start)
 	}
 
 	var c caught
@@ -265,14 +316,9 @@ func loopbackLogin(ctx context.Context, env cli.Env, hc *http.Client, access *ac
 	return a, nil
 }
 
-// openBrowser asks the desktop to open target, and answers what removes what it
-// left behind. Failing is not an error: the address is printed for the person to
-// open.
-//
-// NOT IN ARGV: the address carries the sign-in's state and challenge, and another
-// user of this machine can read a process's arguments. The browser is handed a
-// page in a directory of this user's alone that sends it on.
-func openBrowser(ctx context.Context, target string) func() {
+// openBrowser asks the desktop to open target. Failing is not an error: the
+// address is printed for the person to open.
+func openBrowser(ctx context.Context, target string) {
 	var name string
 
 	switch runtime.GOOS {
@@ -281,46 +327,17 @@ func openBrowser(ctx context.Context, target string) func() {
 	case "linux":
 		name = "xdg-open"
 	default:
-		return func() {}
+		return
 	}
 
-	page, done, err := launchPage(target)
-	if err != nil {
-		return func() {}
+	if err := launch(ctx, name, target); err != nil {
+		return
 	}
-
-	if err := launch(ctx, name, page); err != nil {
-		return done
-	}
-
-	return done
 }
 
-// launch starts the desktop's opener on a file; a test sees what it was given.
-var launch = func(ctx context.Context, name, file string) error {
-	return exec.CommandContext(ctx, name, file).Start()
-}
-
-// launchPage writes a page that sends a browser to target, in a new directory
-// only this user may read, and answers its path and what removes it.
-func launchPage(target string) (string, func(), error) {
-	dir, err := os.MkdirTemp("", "billet-ws-login-")
-	if err != nil {
-		return "", nil, err
-	}
-	done := func() { _ = os.RemoveAll(dir) }
-
-	escaped := html.EscapeString(target)
-	page := filepath.Join(dir, "login.html")
-	body := "<!doctype html><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"0;url=" + escaped +
-		"\"><title>billet</title><a href=\"" + escaped + "\">Approve billet's command line</a>\n"
-	if err := os.WriteFile(page, []byte(body), 0o600); err != nil {
-		done()
-
-		return "", nil, err
-	}
-
-	return page, done, nil
+// launch starts the desktop's opener on an address; a test is the browser.
+var launch = func(ctx context.Context, name, target string) error {
+	return exec.CommandContext(ctx, name, target).Start()
 }
 
 // deviceAnswer is the device authorization endpoint's answer.

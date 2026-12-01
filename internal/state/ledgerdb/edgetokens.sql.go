@@ -206,7 +206,7 @@ const endEdgeTokensOfSubjectID = `-- name: EndEdgeTokensOfSubjectID :execrows
 UPDATE edge_tokens
    SET ended_at = CAST($1 AS TEXT), ended_reason = CAST($2 AS TEXT),
        ended_by = CAST($3 AS TEXT)
- WHERE subject_id = $4 AND ended_at = ''
+ WHERE subject_id = $4 AND ended_at = '' AND created_at <= CAST($5 AS TEXT)
 `
 
 type EndEdgeTokensOfSubjectIDParams struct {
@@ -214,16 +214,20 @@ type EndEdgeTokensOfSubjectIDParams struct {
 	EndedReason string
 	EndedBy     string
 	SubjectID   string
+	MadeBy      string
 }
 
-// Ends every standing grant of one person, by GitHub's id for them: what ending a
-// person's access asks, since a login can be renamed and taken.
+// Ends every standing grant of one person made by @made_by, by GitHub's id for
+// them: what ending a person's access asks, since a login can be renamed and
+// taken. A grant made after it was proved by a later answer, which this end does
+// not undo.
 func (q *Queries) EndEdgeTokensOfSubjectID(ctx context.Context, arg EndEdgeTokensOfSubjectIDParams) (int64, error) {
 	result, err := q.db.ExecContext(ctx, endEdgeTokensOfSubjectID,
 		arg.EndedAt,
 		arg.EndedReason,
 		arg.EndedBy,
 		arg.SubjectID,
+		arg.MadeBy,
 	)
 	if err != nil {
 		return 0, err

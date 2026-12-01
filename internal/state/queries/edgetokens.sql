@@ -80,12 +80,14 @@ UPDATE edge_tokens
  WHERE subject = @subject AND ended_at = '';
 
 -- name: EndEdgeTokensOfSubjectID :execrows
--- Ends every standing grant of one person, by GitHub's id for them: what ending a
--- person's access asks, since a login can be renamed and taken.
+-- Ends every standing grant of one person made by @made_by, by GitHub's id for
+-- them: what ending a person's access asks, since a login can be renamed and
+-- taken. A grant made after it was proved by a later answer, which this end does
+-- not undo.
 UPDATE edge_tokens
    SET ended_at = CAST(@ended_at AS TEXT), ended_reason = CAST(@ended_reason AS TEXT),
        ended_by = CAST(@ended_by AS TEXT)
- WHERE subject_id = @subject_id AND ended_at = '';
+ WHERE subject_id = @subject_id AND ended_at = '' AND created_at <= CAST(@made_by AS TEXT);
 
 -- name: EndAllEdgeTokens :execrows
 -- Ends every standing grant.

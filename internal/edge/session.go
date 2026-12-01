@@ -546,10 +546,9 @@ func (s *Server) reread(ctx context.Context, row *Session, l *live, now time.Tim
 // grants and approvals and the session's own grant are ended first, so a write
 // that waits, or fails, leaves nothing of theirs served by this process meanwhile.
 func (s *Server) lose(ctx context.Context, row *Session, by string) {
-	s.fenceTokensOf(row.SubjectID)
-	s.drop(row.ID)
+	madeBy := s.fenceTokensOf(row.SubjectID)
 	s.revoke(ctx, row, by)
-	s.endTokensOf(ctx, row.SubjectID, by)
+	s.endTokensOf(ctx, row.SubjectID, madeBy, by)
 }
 
 // provedAt is when GitHub last said a session's person may see what they see:
@@ -564,6 +563,11 @@ func (s *Server) provedAt(id string) (time.Time, bool) {
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
+
+	// A SESSION PAST ITS END PROVES NOTHING, though the sweep has not forgotten it.
+	if l.grant == nil || !l.grant.Holds() {
+		return time.Time{}, false
+	}
 
 	return l.checkedAt, true
 }
@@ -589,10 +593,12 @@ func (s *Server) revoke(ctx context.Context, row *Session, by string) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 
+	// DROPPED BEFORE THE WRITE, which can wait: nothing the session authorised, an
+	// approval waiting to be exchanged included, outlives this call's start.
+	s.drop(row.ID)
 	if _, err := s.opts.Store.End(ctx, row.ID, EndRevoked, by); err != nil {
 		s.opts.Log.Warn("a session could not be ended in the ledger", "session", row.ID, "error", err)
 	}
-	s.drop(row.ID)
 }
 
 // drop ends the grant this process holds for a session and forgets it.
@@ -667,6 +673,8 @@ func (s *Server) Watch(ctx context.Context) {
 		now := s.opts.Now()
 
 		if s.tokensOn() {
+			s.retryEnds(ctx)
+
 			if len(s.inflight.ids()) == 0 {
 				tSince, tAfter = now.Add(-watchOverlap), ""
 			} else {

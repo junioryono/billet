@@ -19,6 +19,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/junioryono/billet/internal/github"
 	"github.com/junioryono/billet/internal/webauth"
 )
 
@@ -150,7 +151,8 @@ func (m *memTokens) End(_ context.Context, id, _, _ string) (bool, error) {
 	return true, nil
 }
 
-func (m *memTokens) EndOfPerson(_ context.Context, subjectID, _, _ string) (int64, error) {
+func (m *memTokens) EndOfPerson(_ context.Context, subjectID string, madeBy time.Time, _, _ string,
+) (int64, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.endErr != nil {
@@ -158,7 +160,7 @@ func (m *memTokens) EndOfPerson(_ context.Context, subjectID, _, _ string) (int6
 	}
 	var n int64
 	for _, r := range m.byID {
-		if r.SubjectID == subjectID && r.EndedAt.IsZero() {
+		if r.SubjectID == subjectID && r.EndedAt.IsZero() && !r.CreatedAt.After(madeBy) {
 			r.EndedAt = time.Now()
 			n++
 		}
@@ -184,6 +186,17 @@ func (m *memTokens) EndedSince(_ context.Context, since time.Time, afterID strin
 }
 
 func (m *memTokens) Forget(context.Context, time.Time) (int64, error) { return 0, nil }
+
+// endedInStore says the store holds the one grant ended.
+func (m *memTokens) endedInStore() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, r := range m.byID {
+		return !r.EndedAt.IsZero()
+	}
+
+	return false
+}
 
 func (m *memTokens) only() *tokenRow {
 	m.mu.Lock()
@@ -294,6 +307,8 @@ func (r *tokenRig) register(name string, redirects ...string) string {
 type authorization struct {
 	client, redirect, state, resource string
 	verifier                          webauth.Secret
+	// unnamed leaves redirect_uri out of the request, for a client with one.
+	unnamed bool
 }
 
 func newAuthorization(t *testing.T, client, redirect, resource string) authorization {
@@ -311,6 +326,9 @@ func (a authorization) values() url.Values {
 	v := url.Values{"response_type": {"code"}, "client_id": {a.client}, "redirect_uri": {a.redirect},
 		"code_challenge": {webauth.Challenge(a.verifier)}, "code_challenge_method": {"S256"},
 		"scope": {"workspaces"}, "state": {a.state}}
+	if a.unnamed {
+		v.Del("redirect_uri")
+	}
 	if a.resource != "" {
 		v.Set("resource", a.resource)
 	}
@@ -773,6 +791,9 @@ func TestAReplayEndsTheGrantHoweverLongAgoItsTokenWasReplaced(t *testing.T) {
 	if rec := r.do(http.MethodPost, "/mcp", bearer(twice.Access)); rec.Code != http.StatusUnauthorized {
 		t.Errorf("the thief's token after the replay: %d", rec.Code)
 	}
+	if !r.tokens.endedInStore() {
+		t.Error("the replay ended the grant in this process only, not in the ledger")
+	}
 }
 
 // A REFRESH THAT LOSES A RACE ENDS THE GRANT: another rotation spent the same refresh
@@ -800,6 +821,9 @@ func TestARefreshRaceLostEndsTheGrant(t *testing.T) {
 	}
 	if rec := r.do(http.MethodPost, "/mcp", bearer(winner.Access)); rec.Code != http.StatusUnauthorized {
 		t.Errorf("the winner's token after a race: %d", rec.Code)
+	}
+	if !r.tokens.endedInStore() {
+		t.Error("the race ended the grant in this process only, not in the ledger")
 	}
 }
 
@@ -1337,7 +1361,8 @@ func TestAnotherSessionCannotApproveOnAProofFromBeforeTheEnd(t *testing.T) {
 
 // NOTHING OF THE PERSON'S IS SERVED WHILE THE LEDGER IS WRITTEN: with the
 // session's end held open, their grant is refused, and an approval of theirs still
-// waiting mints nothing.
+// waiting, and still fresh, mints nothing for the reason that it outlived their
+// access.
 func TestTheFenceHoldsBeforeAnyWrite(t *testing.T) {
 	t.Parallel()
 
@@ -1346,25 +1371,25 @@ func TestTheFenceHoldsBeforeAnyWrite(t *testing.T) {
 	client := r.register("x", "https://good.test/cb")
 	a := newAuthorization(t, client, "https://good.test/cb", "")
 	_, tok := r.exchange(a, r.approve(b, a))
-	r.clock.advance(time.Second)
-	pending := r.approve(b, a)
+
+	r.clock.advance(6 * time.Minute)
+	other := r.signIn()
+	pending := r.approve(other, a)
+	if rec := r.do(http.MethodPost, "/mcp", bearer(tok.Access)); rec.Code != http.StatusOK {
+		t.Fatalf("the person's grant before GitHub's answer changed: %d", rec.Code)
+	}
 
 	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
 	r.store.mu.Lock()
 	r.store.endHook = func() {
-		close(entered)
+		once.Do(func() { close(entered) })
 		<-release
 	}
 	r.store.mu.Unlock()
-	t.Cleanup(func() {
-		select {
-		case <-release:
-		default:
-			close(release)
-		}
-	})
+	var released sync.Once
+	t.Cleanup(func() { released.Do(func() { close(release) }) })
 
-	r.clock.advance(6 * time.Minute)
 	r.gh.set(func(f *fakeGitHub) { f.repos = []string{"globex/x"} })
 	recheck := make(chan int, 1)
 	go func() { recheck <- r.do(http.MethodGet, "/api/v1/jobs", b.send).Code }()
@@ -1378,11 +1403,12 @@ func TestTheFenceHoldsBeforeAnyWrite(t *testing.T) {
 	if rec := r.do(http.MethodPost, "/mcp", bearer(tok.Access)); rec.Code != http.StatusUnauthorized {
 		t.Errorf("the person's grant while the ledger was written: %d", rec.Code)
 	}
-	if status, got := r.exchange(a, pending); status != http.StatusBadRequest || got.Access != "" {
-		t.Errorf("an approval waiting while the ledger was written: %d %+v", status, got)
+	if status, got := r.exchange(a, pending); status != http.StatusBadRequest || got.Access != "" ||
+		!strings.Contains(got.Description, "access ended") {
+		t.Errorf("a fresh approval waiting while the ledger was written: %d %+v", status, got)
 	}
 
-	close(release)
+	released.Do(func() { close(release) })
 	if code := <-recheck; code != http.StatusForbidden {
 		t.Errorf("the recheck answered %d", code)
 	}
@@ -1477,6 +1503,9 @@ func TestAGrantRefreshedTooOftenEnds(t *testing.T) {
 	if rec := r.do(http.MethodPost, "/mcp", bearer(tok.Access)); rec.Code != http.StatusUnauthorized {
 		t.Errorf("the grant's access token after its rotations were spent: %d", rec.Code)
 	}
+	if row := r.tokens.only(); row.EndedAt.IsZero() {
+		t.Error("the spent grant was ended in this process only, not in the ledger")
+	}
 }
 
 // ONE PERSON'S SESSIONS TOGETHER HOLD ONLY SO MANY CODES: a sign-in is a session of
@@ -1533,5 +1562,275 @@ func TestARedirectIsNamedPlainlyAndAgainAtTheExchange(t *testing.T) {
 		"code_verifier": {a.verifier.Reveal()}})
 	if status != http.StatusBadRequest || got.Error != "invalid_grant" {
 		t.Errorf("an exchange that dropped the redirect its request named: %d %+v", status, got)
+	}
+}
+
+// A SIGN-IN IS PROVED AS OF BEFORE GITHUB WAS ASKED: an end another session learns
+// of while this sign-in's answer is on its way back outruns it, and the new session
+// cannot approve on that answer.
+func TestASignInIsProvedAsOfItsQuestion(t *testing.T) {
+	t.Parallel()
+
+	r := newTokenRig(t, nil)
+	client := r.register("x", "https://good.test/cb")
+	a := newAuthorization(t, client, "https://good.test/cb", "")
+
+	start := r.do(http.MethodGet, "/auth/github/start?return=/jobs", nil)
+	state := mustQuery(t, start.Header().Get("Location")).Get("state")
+	signin := cookiesOf(start)["__Host-billet-signin"]
+
+	gate, listing := make(chan struct{}), make(chan struct{}, 1)
+	r.gh.set(func(f *fakeGitHub) { f.gate, f.listing = gate, listing })
+	done := make(chan *httptestRecorder, 1)
+	go func() {
+		done <- r.do(http.MethodGet, "/auth/github/callback?code=the-code&state="+url.QueryEscape(state),
+			func(req *http.Request) { req.AddCookie(signin) })
+	}()
+
+	select {
+	case <-listing:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the sign-in never asked GitHub")
+	}
+	r.clock.advance(time.Second)
+	r.srv.fenceTokensOf("1001")
+	r.clock.advance(time.Second)
+	close(gate)
+
+	cb := <-done
+	session := cookiesOf(cb)["__Host-billet-session"]
+	if cb.Code != http.StatusSeeOther || session == nil {
+		t.Fatalf("the sign-in: %d", cb.Code)
+	}
+	b := signedIn{session: session.Value}
+
+	page := r.do(http.MethodGet, "/oauth/authorize?"+a.values().Encode(), b.send)
+	if page.Code != http.StatusFound || !strings.Contains(page.Header().Get("Location"), "/auth/github/start") {
+		t.Errorf("a session proved by an answer older than the end answered %d (%s); want a sign-in",
+			page.Code, page.Header().Get("Location"))
+	}
+}
+
+// AN APPROVAL ENDS WITH ITS SESSION'S OWN END, before any sweep has forgotten it.
+func TestAnApprovalOfASessionPastItsEndMintsNothing(t *testing.T) {
+	t.Parallel()
+
+	r := newTokenRig(t, nil)
+	b := r.signIn()
+	client := r.register("x", "https://good.test/cb")
+	a := newAuthorization(t, client, "https://good.test/cb", "")
+	code := r.approve(b, a)
+
+	r.srv.mu.Lock()
+	l := r.srv.live[r.sessionOf(b)]
+	r.srv.mu.Unlock()
+	l.mu.Lock()
+	l.grant.End()
+	l.mu.Unlock()
+
+	if status, got := r.exchange(a, code); status != http.StatusBadRequest || got.Access != "" {
+		t.Errorf("an approval of a session past its end: %d %+v", status, got)
+	}
+}
+
+// AN END OF A PERSON'S ACCESS ENDS WHAT WAS MADE BEFORE IT, never a grant made
+// after GitHub said again that they may: the person-wide write, however late it
+// lands, reaches back only to the fence.
+func TestALateEndSparesAGrantMadeAfterIt(t *testing.T) {
+	t.Parallel()
+
+	r := newTokenRig(t, nil)
+	b := r.signIn()
+	client := r.register("x", "https://good.test/cb")
+	a := newAuthorization(t, client, "https://good.test/cb", "")
+	_, old := r.exchange(a, r.approve(b, a))
+
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once, released sync.Once
+	r.store.mu.Lock()
+	r.store.endHook = func() {
+		once.Do(func() { close(entered) })
+		<-release
+	}
+	r.store.mu.Unlock()
+	t.Cleanup(func() { released.Do(func() { close(release) }) })
+
+	r.clock.advance(6 * time.Minute)
+	r.gh.set(func(f *fakeGitHub) { f.repos = []string{"globex/x"} })
+	recheck := make(chan int, 1)
+	go func() { recheck <- r.do(http.MethodGet, "/api/v1/jobs", b.send).Code }()
+	select {
+	case <-entered:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the recheck never wrote the session's end")
+	}
+
+	// GITHUB SAYS AGAIN THAT THEY MAY, to a sign-in after the fence.
+	r.clock.advance(time.Second)
+	r.gh.set(func(f *fakeGitHub) { f.repos = []string{"acme/web"} })
+	r.store.mu.Lock()
+	r.store.endHook = nil
+	r.store.mu.Unlock()
+	again := r.signIn()
+	_, fresh := r.exchange(a, r.approve(again, a))
+	if fresh.Access == "" {
+		t.Fatal("no grant after GitHub said again that the person may")
+	}
+	r.clock.advance(time.Second)
+
+	released.Do(func() { close(release) })
+	<-recheck
+
+	if rec := r.do(http.MethodPost, "/mcp", bearer(fresh.Access)); rec.Code != http.StatusOK {
+		t.Errorf("a grant made after the fence, once the late end landed: %d", rec.Code)
+	}
+	if rec := r.do(http.MethodPost, "/mcp", bearer(old.Access)); rec.Code != http.StatusUnauthorized {
+		t.Errorf("a grant made before the fence: %d", rec.Code)
+	}
+}
+
+// AN END THE LEDGER DID NOT TAKE IS ASKED AGAIN until it does, so its row stops
+// counting against its person once the ledger is back.
+func TestAnEndTheLedgerRefusedIsAskedAgain(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		r := newTokenRig(t, time.Now)
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		go r.srv.Watch(ctx)
+
+		b := r.signIn()
+		client := r.register("x", "https://good.test/cb")
+		a := newAuthorization(t, client, "https://good.test/cb", "")
+		_, tok := r.exchange(a, r.approve(b, a))
+
+		r.tokens.mu.Lock()
+		r.tokens.endErr = errors.New("ledger busy")
+		r.tokens.mu.Unlock()
+		if rec := r.form("/oauth/revoke", url.Values{"token": {tok.Refresh}, "client_id": {client}}, nil); rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("a revocation the ledger refused: %d", rec.Code)
+		}
+		if r.tokens.endedInStore() {
+			t.Fatal("the refused end was written")
+		}
+
+		r.tokens.mu.Lock()
+		r.tokens.endErr = nil
+		r.tokens.mu.Unlock()
+		time.Sleep(2 * watchEvery)
+		synctest.Wait()
+
+		if !r.tokens.endedInStore() {
+			t.Error("the watch did not ask again for an end the ledger had refused")
+		}
+	})
+}
+
+// A CLIENT THAT OMITTED ITS ONE REDIRECT OMITS IT AT THE EXCHANGE TOO, and an
+// approval cannot be posted as the other kind of request than the page was shown
+// for.
+func TestAnOmittedRedirectStaysOmitted(t *testing.T) {
+	t.Parallel()
+
+	r := newTokenRig(t, nil)
+	b := r.signIn()
+	client := r.register("x", "https://good.test/cb")
+	a := newAuthorization(t, client, "https://good.test/cb", "")
+	a.unnamed = true
+
+	code := r.approve(b, a)
+	status, got := r.token(url.Values{"grant_type": {"authorization_code"}, "code": {code}, "client_id": {client},
+		"code_verifier": {a.verifier.Reveal()}})
+	if status != http.StatusOK || got.Access == "" {
+		t.Errorf("an exchange that omitted the redirect its request omitted: %d %+v", status, got)
+	}
+
+	// THE PAGE FOR A NAMED REQUEST, POSTED WITHOUT ITS REDIRECT, is refused.
+	named := newAuthorization(t, client, "https://good.test/cb", "")
+	page := r.do(http.MethodGet, "/oauth/authorize?"+named.values().Encode(), b.send)
+	fields := consentFields(t, page.Body.String())
+	if fields.Get("redirect_uri") == "" {
+		t.Fatal("the page for a named request does not carry its redirect")
+	}
+	fields.Del("redirect_uri")
+	fields.Set("decision", "approve")
+	rec := r.form("/oauth/authorize", fields, func(req *http.Request) {
+		b.send(req)
+		req.Header.Set("Origin", origin)
+	})
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("an approval posted as another kind of request: %d", rec.Code)
+	}
+}
+
+// A SESSION ENDED FOR SEEING TOO MUCH TAKES ITS WAITING APPROVALS WITH IT, before
+// its row is written.
+func TestASessionEndedForSeeingTooMuchApprovesNothingMore(t *testing.T) {
+	t.Parallel()
+
+	r := newTokenRig(t, nil)
+	b := r.signIn()
+	client := r.register("x", "https://good.test/cb")
+	a := newAuthorization(t, client, "https://good.test/cb", "")
+
+	// The approval is given while GitHub still answers, its code waiting; the
+	// session is then due to be asked again, inside the code's minute.
+	r.clock.advance(5*time.Minute - 30*time.Second)
+	code := r.approve(b, a)
+	r.clock.advance(31 * time.Second)
+
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once, released sync.Once
+	r.store.mu.Lock()
+	r.store.endHook = func() {
+		once.Do(func() { close(entered) })
+		<-release
+	}
+	r.store.mu.Unlock()
+	t.Cleanup(func() { released.Do(func() { close(release) }) })
+
+	r.gh.set(func(f *fakeGitHub) { f.visibleErr = github.ErrTooManyRepositories })
+	recheck := make(chan int, 1)
+	go func() { recheck <- r.do(http.MethodGet, "/api/v1/jobs", b.send).Code }()
+	select {
+	case <-entered:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the recheck never wrote the session's end")
+	}
+
+	if status, got := r.exchange(a, code); status != http.StatusBadRequest || got.Access != "" {
+		t.Errorf("an approval of a session being ended: %d %+v", status, got)
+	}
+	released.Do(func() { close(release) })
+	<-recheck
+}
+
+// A SIGN-IN THAT FINDS THE PERSON SEES NOTHING SERVED ENDS THEIR GRANTS: someone
+// who holds only tokens has no session a recheck would find it in.
+func TestASignInThatSeesNothingEndsThePersonsGrants(t *testing.T) {
+	t.Parallel()
+
+	r := newTokenRig(t, nil)
+	b := r.signIn()
+	client := r.register("x", "https://good.test/cb")
+	a := newAuthorization(t, client, "https://good.test/cb", "")
+	_, tok := r.exchange(a, r.approve(b, a))
+
+	r.clock.advance(time.Second)
+	r.gh.set(func(f *fakeGitHub) { f.repos = []string{"globex/x"} })
+	start := r.do(http.MethodGet, "/auth/github/start?return=/jobs", nil)
+	state := mustQuery(t, start.Header().Get("Location")).Get("state")
+	cb := r.do(http.MethodGet, "/auth/github/callback?code=the-code&state="+url.QueryEscape(state),
+		func(req *http.Request) { req.AddCookie(cookiesOf(start)["__Host-billet-signin"]) })
+	if cb.Code != http.StatusForbidden {
+		t.Fatalf("a sign-in that sees nothing served: %d", cb.Code)
+	}
+
+	if rec := r.do(http.MethodPost, "/mcp", bearer(tok.Access)); rec.Code != http.StatusUnauthorized {
+		t.Errorf("the person's grant after a sign-in found they see nothing: %d", rec.Code)
+	}
+	if !r.tokens.endedInStore() {
+		t.Error("the person's grant was not ended in the ledger")
 	}
 }
