@@ -93,6 +93,10 @@ type DB struct {
 	// at promotion takes for itself and its timeout names. See budget.
 	startupBudget time.Duration
 
+	// schemaThrough is the newest migration this handle applies, zero meaning
+	// every one this binary has. See WithSchemaThrough.
+	schemaThrough int
+
 	// admin marks a handle belonging to a ONE-SHOT OPERATOR COMMAND, whether or
 	// not it managed to take the directory lock. It decides how patient the
 	// handle is: a command has a person waiting on it and gives up, a control
@@ -275,6 +279,10 @@ type openMode struct {
 	// startupBudget replaces startupTimeout for this open when positive. See
 	// WithStartupBudget.
 	startupBudget time.Duration
+
+	// schemaThrough stops this open's migration after that version when
+	// positive. See WithSchemaThrough.
+	schemaThrough int
 }
 
 // budget is how long this open's startup may take.
@@ -482,6 +490,7 @@ func openDir(
 		runningRelease:    mode.release,
 		recordsRelease:    mode.records(),
 		startupBudget:     mode.budget(),
+		schemaThrough:     mode.schemaThrough,
 		fencedCh:          make(chan struct{}),
 	}
 
@@ -745,6 +754,21 @@ const defaultStartupTimeout = 30 * time.Second
 // open a production ledger with a longer guard.
 func WithStartupBudget(d time.Duration) OpenOption {
 	return func(m *openMode) { m.startupBudget = d }
+}
+
+// WithSchemaThrough stops one open's migration after version, so the ledger it
+// leaves is the schema a binary one or more migrations older would have made,
+// for a test's throwaway ledger and nothing else.
+//
+// A TEST OF WHAT AN OPEN MIGRATED NEEDS A LEDGER BEHIND THE BINARY, and outside
+// this package the only other way to get one is to migrate it from empty, the
+// whole set inside the production startup budget, which a loaded race run
+// missed (#1130). Of the non-test files, only internal/state/ledgertest may
+// pass it, which TestOnlyTheTestLedgerMigratesShortOfTheSchema holds, so no
+// billet process can leave a production ledger behind the binary serving it.
+// An open with it still verifies the checksum of every migration it finds.
+func WithSchemaThrough(version int) OpenOption {
+	return func(m *openMode) { m.schemaThrough = version }
 }
 
 // budget is the startup budget this handle was opened with, or startupTimeout
@@ -2082,6 +2106,14 @@ func (db *DB) migrate(ctx context.Context) (*SchemaMoved, error) {
 						m.Version, m.Name)
 				}
 				continue
+			}
+
+			// AFTER THE CHECKSUM, so a bounded open still verifies what is already
+			// applied; the timeline is in version order, so nothing after the first
+			// unapplied version past the bound is applied either. See
+			// WithSchemaThrough.
+			if db.schemaThrough > 0 && m.Version > db.schemaThrough {
+				break
 			}
 			// THE ONE PLACE THIS PACKAGE STILL EXECUTES SQL IT DID NOT NAME, and it
 			// cannot be otherwise: these are the published statement bytes, read from
