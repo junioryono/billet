@@ -14,7 +14,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -137,15 +136,17 @@ type livePage struct {
 type viewer struct {
 	input bool
 	seq   uint64
-	// endBy is when an ended viewer's last writes must be done, as Unix nanoseconds, or
-	// zero while it lasts.
-	endBy atomic.Int64
-	frame chan []byte
-	pages chan []byte
-	focus chan []byte
-	ctrl  chan []byte
-	done  chan struct{}
-	once  sync.Once
+	// endBy is when an ended viewer's last writes must be done, or zero while it lasts;
+	// deadlineMu orders choosing a write's deadline with setting it, so an end's never
+	// gives way to a write's longer one.
+	deadlineMu sync.Mutex
+	endBy      time.Time
+	frame      chan []byte
+	pages      chan []byte
+	focus      chan []byte
+	ctrl       chan []byte
+	done       chan struct{}
+	once       sync.Once
 }
 
 func newViewer(input bool) *viewer {
@@ -863,19 +864,34 @@ func (h *hub) dispatch(ctx context.Context, v *viewer, ev inputTarget, method st
 	h.lockInput()
 	defer h.unlockInput()
 
-	h.mu.Lock()
-	session := ""
+	allowed := func() bool {
+		h.mu.Lock()
+		defer h.mu.Unlock()
 
-	if p, ok := h.castingLocked(); ok && p.shown && v.input && h.holder == v && ev.page == p.target && ev.doc == p.doc {
-		session = h.casting
+		p, ok := h.castingLocked()
+
+		return ok && p.shown && v.input && h.holder == v && ev.page == p.target && ev.doc == p.doc
 	}
+
+	h.mu.Lock()
+	session := h.casting
 	h.mu.Unlock()
 
-	if session == "" {
+	if !allowed() {
 		return
 	}
 
-	if err := callBoundedErr(ctx, h.cdp, session, method, params, inputCallBound); err != nil {
+	// CHECKED AGAIN WHEN IT IS WRITTEN: a commit the engine read while the event waited
+	// for the pipe has made it the last document's.
+	cctx, cancel := context.WithTimeout(ctx, inputCallBound)
+	defer cancel()
+
+	err := h.cdp.CallIf(cctx, allowed, session, method, params, nil)
+	if errors.Is(err, errCDPNotSent) {
+		return
+	}
+
+	if err != nil {
 		// THE EVENT IS NOT NAMED: it is what someone typed.
 		h.log.Info("an input event was not delivered")
 	}
@@ -964,12 +980,15 @@ func turnAway(conn net.Conn, kind byte, log *slog.Logger) {
 // writeViewer writes what v is sent until it ends or a write fails.
 func writeViewer(conn net.Conn, v *viewer) {
 	write := func(b []byte, bound time.Duration) bool {
+		v.deadlineMu.Lock()
+
 		deadline := time.Now().Add(bound)
-		if end := v.endBy.Load(); end != 0 && time.Unix(0, end).Before(deadline) {
-			deadline = time.Unix(0, end)
+		if !v.endBy.IsZero() && v.endBy.Before(deadline) {
+			deadline = v.endBy
 		}
 
 		_ = conn.SetWriteDeadline(deadline) //nolint:errcheck // a failed write ends it
+		v.deadlineMu.Unlock()
 
 		_, err := conn.Write(b)
 
@@ -995,6 +1014,11 @@ func writeViewer(conn net.Conn, v *viewer) {
 			if !write(b, viewerWriteBound) {
 				v.end()
 
+				return
+			}
+
+			// THE END IS THE LAST THING SENT: nothing of the page follows it.
+			if b[0] == kindEnded {
 				return
 			}
 		case b := <-v.pages:
@@ -1028,10 +1052,11 @@ func readViewer(ctx context.Context, conn net.Conn, h *hub, v *viewer) {
 
 		// ONE END FOR WHAT IS LEFT TO WRITE, the write under way among it, so an ended
 		// viewer's room comes back within endedWriteBound.
-		end := time.Now().Add(endedWriteBound)
-		v.endBy.Store(end.UnixNano())
+		v.deadlineMu.Lock()
+		v.endBy = time.Now().Add(endedWriteBound)
+		_ = conn.SetWriteDeadline(v.endBy) //nolint:errcheck // a connection that takes none is closed by its writer
+		v.deadlineMu.Unlock()
 
-		_ = conn.SetWriteDeadline(end)       //nolint:errcheck // a connection that takes none is closed by its writer
 		_ = conn.SetReadDeadline(time.Now()) //nolint:errcheck // as above
 	}()
 

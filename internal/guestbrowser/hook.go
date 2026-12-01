@@ -52,8 +52,13 @@ var reservedSwitches = []string{
 	"ppapi-plugin-launcher", "zygote-cmd-prefix", "incognito", "guest", "bwsi",
 }
 
-// reservedEnv are the environment names a hook may not set.
-var reservedEnv = []string{"HOME", "PATH", "TZ", "LANG", "LANGUAGE", "DISPLAY", "XAUTHORITY"}
+// reservedEnv are the environment names a hook may not set; reservedEnvPrefixes the
+// families it may not set any of: what fonts fontconfig reads, and where XDG says a
+// user's configuration and data are, decide the fonts the identity's digest pinned.
+var (
+	reservedEnv         = []string{"HOME", "PATH", "TZ", "LANG", "LANGUAGE", "DISPLAY", "XAUTHORITY"}
+	reservedEnvPrefixes = []string{"LC_", "LD_", "FONTCONFIG_", "XDG_"}
+)
 
 // checkAddition refuses an addition that names what the engine reserves, or that is not
 // a switch at all: a bare argument would be a URL Chrome opens.
@@ -77,7 +82,7 @@ func checkAddition(a Addition) error {
 	for _, kv := range a.Env {
 		key, _, ok := strings.Cut(kv, "=")
 		if !ok || key == "" || strings.ContainsAny(kv, "\x00\n") || slices.Contains(reservedEnv, key) ||
-			strings.HasPrefix(key, "LC_") || strings.HasPrefix(key, "LD_") {
+			slices.ContainsFunc(reservedEnvPrefixes, func(p string) bool { return strings.HasPrefix(key, p) }) {
 			return ErrStartFailed
 		}
 	}

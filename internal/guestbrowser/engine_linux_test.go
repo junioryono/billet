@@ -822,19 +822,35 @@ func TestAMainFrameCommitInThePipeMakesANewDocument(t *testing.T) {
 // and never ended for real, since the engine's seam stands in.
 const testAccount = 4242
 
-// A STOP IS CLEAN ONLY ONCE NOTHING OF THE ACCOUNT RUNS, and a launch starts only then:
-// a helper of Chrome's that outlived its launch could be writing the profile being
-// packed, or reach the next.
+// NOTHING IS PACKED OR REMOVED WHILE ANYTHING OF THE ACCOUNT MAY RUN: a stop whose
+// account could not be proved empty keeps the profile and the launch and answers
+// internal, and a stop of the launch asked again, once the account is empty, packs the
+// profile Chrome closed cleanly. A launch is not started while the account may run.
 func TestNothingOfTheAccountMayOutliveALaunch(t *testing.T) {
 	state := t.TempDir()
+
+	// THE TEST'S DIRECTORIES ARE PASSABLE BY ANYONE, so a launch's refusal below is the
+	// account's and not its path's.
+	for _, d := range []string{filepath.Dir(state), state} {
+		if err := os.Chmod(d, 0o711); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	e := NewEngine(Config{State: state})
 	e.stateOwner = uint32(os.Getuid())
 
-	var asked []uint32
+	var (
+		asked []uint32
+		empty bool
+	)
 
 	e.accountEnded = func(uid uint32) error {
 		asked = append(asked, uid)
+
+		if empty {
+			return nil
+		}
 
 		return errAccountNotEnded
 	}
@@ -846,19 +862,48 @@ func TestNothingOfTheAccountMayOutliveALaunch(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if err := os.WriteFile(filepath.Join(b.profile, "Default", "Cookies"), []byte("signed in"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	e.cur = b
 
-	if _, err := e.Stop(t.Context(), testLaunch, true); !errors.Is(err, ErrUncleanExit) {
-		t.Errorf("a stop whose account still ran a process: %v, want ErrUncleanExit", err)
+	if _, err := e.Stop(t.Context(), testLaunch, true); !errors.Is(err, ErrInternal) {
+		t.Errorf("a stop whose account could not be proved empty: %v, want ErrInternal", err)
 	}
 
-	if !slices.Equal(asked, []uint32{testAccount}) {
-		t.Errorf("the account asked to end was %v, want the launch's", asked)
+	if got := e.Status(); got != (Report{State: StateUnsaved, Launch: testLaunch}) {
+		t.Errorf("Status = %+v, want the profile and launch kept", got)
 	}
 
-	pb := &browser{uid: testAccount}
+	if _, err := os.Stat(filepath.Join(b.profile, "Default", "Cookies")); err != nil {
+		t.Fatalf("the profile of a clean close was not kept: %v", err)
+	}
+
+	pb := &browser{uid: testAccount, gid: testAccount}
 	if err := e.prepare(pb, nil); !errors.Is(err, ErrInternal) {
-		t.Errorf("a launch while the account still ran a process: %v, want ErrInternal", err)
+		t.Errorf("a launch while the account may run: %v, want ErrInternal", err)
+	}
+
+	if !slices.Equal(asked, []uint32{testAccount, testAccount}) {
+		t.Errorf("the accounts asked to end were %v, want the launch's at its stop and at the next launch", asked)
+	}
+
+	empty = true
+
+	saved, err := e.Stop(t.Context(), testLaunch, true)
+	if err != nil {
+		t.Fatalf("the stop asked again, the account empty: %v", err)
+	}
+	defer saved.Body.Close()
+
+	into := t.TempDir()
+	if err := Unpack(io.LimitReader(saved.Body, saved.Size), openRoot(t, into), -1, -1); err != nil {
+		t.Fatalf("the pack does not restore: %v", err)
+	}
+
+	if got, err := os.ReadFile(filepath.Join(into, "Default", "Cookies")); err != nil || string(got) != "signed in" {
+		t.Errorf("the restored cookies are %q, %v", got, err)
 	}
 }
 
@@ -871,10 +916,92 @@ func TestEndingAnAccountRefusesRootsAndItsOwn(t *testing.T) {
 	}
 }
 
-// A PROCESS'S OWNER IS READ AS THE KERNEL HAS IT: this test's own.
+// A PROCESS'S OWNER IS READ AS THE KERNEL HAS IT: this test's own; and one gone is
+// told as gone, never as the walk's failure.
 func TestAProcesssOwnerIsReadFromItsStatus(t *testing.T) {
-	uid, live, err := processOwner(os.Getpid())
-	if err != nil || uid != uint32(os.Getuid()) || !live {
-		t.Errorf("processOwner(self) = %d, %v, %v; want %d, live", uid, live, err, os.Getuid())
+	uid, err := processOwner(os.Getpid())
+	if err != nil || uid != uint32(os.Getuid()) {
+		t.Errorf("processOwner(self) = %d, %v; want %d", uid, err, os.Getuid())
 	}
+
+	if _, err := processOwner(1 << 30); !gone(err) {
+		t.Errorf("processOwner of no process = %v, want it gone", err)
+	}
+}
+
+// A PAGE'S PLACE IS WHEN IT ATTACHED: two pages attached in turn, the first's
+// preparation held until the second's has ended, leave the second the newer, and the
+// one watched.
+func TestPagesKeepTheOrderTheyAttachedInThroughTheirPreparation(t *testing.T) {
+	f := newFakeChrome(t)
+	release := make(chan struct{})
+
+	go func() {
+		for c := range f.commands {
+			if c["sessionId"] == "S1" {
+				go func(id any) {
+					<-release
+					_, _ = io.WriteString(f.out, fmt.Sprintf(`{"id":%v,"result":{}}`, id)+"\x00") //nolint:errcheck // a test that ended
+				}(c["id"])
+
+				continue
+			}
+
+			if _, err := io.WriteString(f.out, fmt.Sprintf(`{"id":%v,"result":{}}`, c["id"])+"\x00"); err != nil {
+				return
+			}
+		}
+	}()
+
+	b := &browser{cdp: f.conn, hub: newHub(&fakeCaller{}, quiet()), attached: map[string]string{},
+		ready: map[string]bool{}, waiting: map[string]chan string{}, info: map[string]targetInfo{},
+		order: map[string]uint64{}}
+
+	e := NewEngine(Config{})
+
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		e.events(t.Context(), b)
+	}()
+
+	for _, n := range []string{"1", "2"} {
+		f.write(t, `{"method":"Target.attachedToTarget","params":{"sessionId":"S`+n+`","targetInfo":{"targetId":"T`+n+
+			`","type":"page","url":"","title":""},"waitingForDebugger":false}}`)
+	}
+
+	published := func(target string) bool {
+		b.hub.mu.Lock()
+		defer b.hub.mu.Unlock()
+
+		return slices.ContainsFunc(b.hub.pages, func(p livePage) bool { return p.target == target })
+	}
+
+	for deadline := time.Now().Add(10 * time.Second); !published("T2"); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the second page was never published")
+		}
+	}
+
+	close(release)
+
+	for deadline := time.Now().Add(10 * time.Second); !published("T1"); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the first page was never published")
+		}
+	}
+
+	b.hub.mu.Lock()
+	current, _ := b.hub.currentLocked()
+	b.hub.mu.Unlock()
+
+	if current.target != "T2" {
+		t.Errorf("the page watched is %q, want T2, which attached last though it was prepared first", current.target)
+	}
+
+	_ = f.out.Close()
+	<-done
+	b.loops.Wait()
 }

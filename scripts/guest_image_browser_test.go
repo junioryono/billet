@@ -128,7 +128,7 @@ func runBrowserCheck(t *testing.T, r browserRoot) (bool, string) {
 
 	script := "#!/usr/bin/env bash\nset -euo pipefail\nFAILED=0\n" +
 		"pass() { echo \"ok $*\"; }\nfail() { echo \"FAIL $*\"; FAILED=1; }\n" +
-		checkImageFunction(t, "check_browser_engine") + "\n" +
+		checkImageFunction(t, "resolve_in_image") + "\n" + checkImageFunction(t, "check_browser_engine") + "\n" +
 		"check_browser_engine \"$1\"\necho \"FAILED=$FAILED\"\n"
 
 	path := filepath.Join(t.TempDir(), "gate.sh")
@@ -166,6 +166,22 @@ func TestTheGateRefusesABrowserEngineThatIsMissingOrEnabled(t *testing.T) {
 
 	if failed, out := runBrowserCheck(t, browserRoot{unit: built, passwd: browserAccount}); failed {
 		t.Fatalf("the unit the build writes, with its account, failed the gate:\n%s", out)
+	}
+
+	// LINKS THAT LEAD TO NOTHING OF THE ENGINE'S, read where they lead in the image,
+	// pass: a unit enabled by a link to a vendor's unit, and a .wants directory linked to
+	// one elsewhere, with a relative link that climbs past the image's root on the way.
+	benign := browserRoot{unit: built, passwd: browserAccount,
+		files: map[string]string{
+			"usr/lib/systemd/system/other.service": "[Service]\nExecStart=/bin/true\n",
+			"opt/wants/another.service":            "[Service]\nExecStart=/bin/true\n",
+		},
+		links: map[string]string{
+			"etc/systemd/system/multi-user.target.wants/other.service": "/usr/lib/systemd/system/other.service",
+			"etc/systemd/system/default.target.wants":                  "../../../../../../../opt/wants",
+		}}
+	if failed, out := runBrowserCheck(t, benign); failed {
+		t.Fatalf("links to nothing of the engine's failed the gate:\n%s", out)
 	}
 
 	// A UNIT THAT ONLY ORDERS ITSELF AFTER THE ENGINE STARTS NOTHING, and passes.
@@ -254,6 +270,19 @@ func TestTheGateRefusesABrowserEngineThatIsMissingOrEnabled(t *testing.T) {
 			files: map[string]string{"usr/local/lib/udev/rules.d/99-x.rules": `ENV{SYSTEMD_WANTS}+="billet-guest-browser.service"` + "\n"}},
 		"another unit running the engine, spaced": {unit: built, passwd: browserAccount,
 			files: map[string]string{"etc/systemd/system/x.service": "[Service]\nExecStart=/usr/bin/billet guest  browser\tserve\n"}},
+		"a linked .wants directory that enables it": {unit: built, passwd: browserAccount,
+			files: map[string]string{"opt/wants/billet-guest-browser.service": "[Unit]\n"},
+			links: map[string]string{"etc/systemd/system/multi-user.target.wants": "/opt/wants"}},
+		"a link that climbs to a unit that wants it": {unit: built, passwd: browserAccount,
+			files: map[string]string{"opt/units/x.service": "[Unit]\nWants=billet-guest-browser.service\n"},
+			links: map[string]string{"etc/systemd/system/x.service": "../../../../../../opt/units/x.service"}},
+		"the engine run by a quoted command": {unit: built, passwd: browserAccount,
+			files: map[string]string{"etc/systemd/system/x.service": "[Service]\nExecStart=/opt/billet/bin/billet \"guest\" \"browser\" serve\n"}},
+		"the engine run by a continued command": {unit: built, passwd: browserAccount,
+			files: map[string]string{"etc/systemd/system/x.service": "[Service]\nExecStart=/opt/billet/bin/billet guest \\\n  browser serve\n"}},
+		"a unit with a bind mount": {unit: strings.Replace(built, "[Service]\n", "[Service]\nBindReadOnlyPaths=/tmp/x:/opt/billet/bin/billet\n", 1),
+			passwd: browserAccount},
+		"a section systemd does not know": {unit: strings.Replace(built, "[Service]\n", "[Serv ice]\n", 1), passwd: browserAccount},
 		"links that do not end": {unit: built, passwd: browserAccount,
 			links: map[string]string{"etc/systemd/system/x.service": "/opt/a.service", "opt/a.service": "/opt/b.service",
 				"opt/b.service": "/opt/a.service"}},

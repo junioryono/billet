@@ -64,6 +64,42 @@ func (f *fakeCaller) Call(_ context.Context, session, method string, params, res
 	return nil
 }
 
+// CallIf is Call for a command sent only if still holds when it is written: a gate on
+// its method stands for the wait for the writer's turn, and still is asked after it, as
+// the real connection asks it.
+func (f *fakeCaller) CallIf(ctx context.Context, still func() bool, session, method string, params, result any) error {
+	f.mu.Lock()
+	gate := f.hold[method]
+	started := f.started
+	f.mu.Unlock()
+
+	if gate != nil {
+		if started != nil {
+			started <- method
+		}
+
+		<-gate
+	}
+
+	if still != nil && !still() {
+		return errCDPNotSent
+	}
+
+	f.mu.Lock()
+	delete(f.hold, method)
+	f.mu.Unlock()
+
+	defer func() {
+		f.mu.Lock()
+		if gate != nil {
+			f.hold[method] = gate
+		}
+		f.mu.Unlock()
+	}()
+
+	return f.Call(ctx, session, method, params, result)
+}
+
 func (f *fakeCaller) answer(method string, a func(session string) string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -797,6 +833,10 @@ func TestInputForADocumentThePageLeftIsDropped(t *testing.T) {
 		h.updatePage("T1", "https://a.example/login#step-2", "")
 		h.dispatch(ctx, holder, inputTarget{"T1", 1}, "Input.insertText", text("same-document"))
 
+		// A COMMIT OF A PAGE THE HUB DOES NOT HAVE CHANGES NOTHING OF ITS OWN.
+		h.navigated("S9")
+		h.dispatch(ctx, holder, inputTarget{"T1", 1}, "Input.insertText", text("after-another-session"))
+
 		h.navigated("S1")
 		h.dispatch(ctx, holder, inputTarget{"T1", 1}, "Input.insertText", text("for-the-last-document"))
 		h.dispatch(ctx, holder, inputTarget{"T1", 2}, "Input.insertText", text("before-a-frame"))
@@ -804,7 +844,7 @@ func TestInputForADocumentThePageLeftIsDropped(t *testing.T) {
 		show(t, ctx, h, "S1")
 		h.dispatch(ctx, holder, inputTarget{"T1", 2}, "Input.insertText", text("b"))
 
-		if got := f.texts(); !slices.Equal(got, []string{"a", "same-document", "b"}) {
+		if got := f.texts(); !slices.Equal(got, []string{"a", "same-document", "after-another-session", "b"}) {
 			t.Errorf("the page was typed %q, want nothing for the last document or before a frame", got)
 		}
 	})
@@ -1277,4 +1317,89 @@ func TestAPageGoneLeavesNoFrameWaiting(t *testing.T) {
 			t.Error("a frame of a page gone was left waiting for its viewer")
 		}
 	})
+}
+
+// INPUT WAITING FOR THE PIPE WHILE ITS PAGE COMMITS ANOTHER DOCUMENT IS NEVER WRITTEN:
+// it is checked again in the writer's turn.
+func TestInputHeldForThePipeAcrossACommitIsNotWritten(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		gate := make(chan struct{})
+		f := &fakeCaller{hold: map[string]chan struct{}{"Input.insertText": gate}, started: make(chan string, 1)}
+		h, ctx := startedHub(t, f)
+
+		h.addPage("S1", "T1", "", "")
+
+		holder, _ := h.join(true)
+		synctest.Wait()
+		show(t, ctx, h, "S1")
+
+		dispatched := make(chan struct{})
+
+		go func() {
+			defer close(dispatched)
+
+			h.dispatch(ctx, holder, inputTarget{"T1", 1}, "Input.insertText", map[string]any{"text": "for-the-last-document"})
+		}()
+
+		<-f.started
+		h.navigated("S1")
+		close(gate)
+		<-dispatched
+
+		if got := f.texts(); len(got) != 0 {
+			t.Errorf("the page was typed %q after it committed another document", got)
+		}
+	})
+}
+
+// NOTHING FOLLOWS THE ENDED FRAME, whatever was still waiting to be sent.
+func TestNothingFollowsTheEndedFrame(t *testing.T) {
+	t.Parallel()
+
+	for range 50 {
+		synctest.Test(t, func(t *testing.T) {
+			f := &fakeCaller{}
+			h, ctx := startedHub(t, f)
+
+			h.addPage("S1", "T1", "", "")
+
+			node, guest := net.Pipe()
+			served := make(chan struct{})
+
+			go func() {
+				defer close(served)
+
+				serveViewer(ctx, guest, h, false, quiet())
+			}()
+
+			if _, _, err := readLiveFrame(node, maxEngineFrame); err != nil {
+				t.Fatal(err)
+			}
+
+			synctest.Wait()
+			h.onFrame(ctx, "S1", frameParams(t, []byte("still"), 1))
+			h.updatePage("T1", "https://a.example/", "a title")
+			h.close()
+
+			ended := false
+
+			for {
+				kind, _, err := readLiveFrame(node, maxEngineFrame)
+				if err != nil {
+					break
+				}
+
+				if ended {
+					t.Fatalf("a frame of kind %q followed the ended frame", kind)
+				}
+
+				ended = kind == kindEnded
+			}
+
+			_ = node.Close()
+			<-served
+		})
+	}
 }

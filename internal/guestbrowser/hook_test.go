@@ -32,6 +32,8 @@ func TestAHookMayNotNameWhatTheEngineReserves(t *testing.T) {
 		"the zone":                 {Env: []string{"TZ=UTC"}},
 		"a preloaded library":      {Env: []string{"LD_PRELOAD=/x.so"}},
 		"a locale variable":        {Env: []string{"LC_ALL=C"}},
+		"a font configuration":     {Env: []string{"FONTCONFIG_FILE=/tmp/fonts.conf"}},
+		"where fonts are found":    {Env: []string{"XDG_DATA_DIRS=/tmp/share"}},
 		"not KEY=VALUE":            {Env: []string{"STEALTH"}},
 		"an empty script":          {DocumentScripts: []string{""}},
 		"a script past the bound":  {DocumentScripts: []string{strings.Repeat("x", maxAdditionScript+1)}},

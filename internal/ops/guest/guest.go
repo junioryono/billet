@@ -425,24 +425,26 @@ func attachServe(ctx context.Context, env cli.Env, args []string) error {
 }
 
 // browser is `billet guest browser serve`: the browser engine, on vsock, until it is
-// stopped, when it ends any browser without saving it.
+// stopped, when it ends any browser without saving it. Its account is billet-browser and
+// no other: the engine ends every process of that account when a launch is over, so it
+// is the image's account made for it alone, which the image gate holds to that, never
+// one an operator names.
 func browser(ctx context.Context, env cli.Env, args []string) error {
 	if len(args) == 0 || args[0] != "serve" {
-		return errors.New("usage: billet guest browser serve [--chrome PATH] [--xvfb PATH] [--user NAME] [--state DIR]")
+		return errors.New("usage: billet guest browser serve [--chrome PATH] [--xvfb PATH] [--state DIR]")
 	}
 
 	fs := cli.NewFlagSet("billet guest browser serve", env.Stdout)
 	chrome := fs.String("chrome", defaultBrowserChrome, "the Chrome binary")
 	xvfb := fs.String("xvfb", defaultBrowserXvfb, "the virtual display a headful browser draws on")
-	account := fs.String("user", defaultBrowserUser, "the account Chrome and its display run as, never root")
 	state := fs.String("state", defaultBrowserState, "where each launch's profile is made, root's")
 
 	if err := cli.Parse(fs, args[1:]); err != nil {
 		return err
 	}
 
-	if *chrome == "" || *xvfb == "" || *account == "" || *state == "" || *account == "root" {
-		return errors.New("--chrome, --xvfb, --user and --state each name something, and --user is not root")
+	if *chrome == "" || *xvfb == "" || *state == "" {
+		return errors.New("--chrome, --xvfb and --state each name something")
 	}
 
 	ctx, stop := signal.NotifyContext(ctx, syscall.SIGTERM, syscall.SIGINT)
@@ -451,7 +453,7 @@ func browser(ctx context.Context, env cli.Env, args []string) error {
 	return guestbrowser.Serve(ctx, guestbrowser.Config{
 		Chrome: *chrome,
 		Xvfb:   *xvfb,
-		User:   *account,
+		User:   defaultBrowserUser,
 		State:  *state,
 		Log:    slog.New(slog.NewTextHandler(env.Stderr, nil)),
 	})

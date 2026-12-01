@@ -112,6 +112,7 @@ func cdpHandler(src devtools) http.Handler {
 		host := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 
 		proxy := &httputil.ReverseProxy{
+			Transport: chromeTransport,
 			Rewrite: func(pr *httputil.ProxyRequest) {
 				pr.Out.URL.Scheme = "http"
 				pr.Out.URL.Host = host
@@ -161,6 +162,16 @@ func serveCDP(ctx context.Context, l net.Listener, src devtools, _ *slog.Logger)
 	}
 
 	return err
+}
+
+// chromeTransport reaches Chrome's loopback endpoint with its handshake bounded: a
+// Chrome that accepts and never answers would otherwise hold a slot for good. A
+// WebSocket once upgraded runs for as long as its session.
+var chromeTransport = &http.Transport{
+	DialContext:           (&net.Dialer{Timeout: cdpHeaderBound}).DialContext,
+	ResponseHeaderTimeout: cdpHeaderBound,
+	DisableKeepAlives:     true,
+	Proxy:                 nil,
 }
 
 // refuse answers a request the proxy will not carry, with a bound on reading what is

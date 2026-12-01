@@ -836,3 +836,43 @@ func fixChecksum(block []byte) {
 
 	copy(block[148:156], fmt.Sprintf("%06o\x00 ", sum))
 }
+
+// AN EXTENDED RECORD PACK'S WRITER NEVER GIVES IS REFUSED: a sparse member is one.
+func TestUnpackRefusesAnExtendedRecordPackNeverWrites(t *testing.T) {
+	t.Parallel()
+
+	var buf bytes.Buffer
+
+	zw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(zw)
+
+	for _, hdr := range []*tar.Header{
+		{Typeflag: tar.TypeDir, Name: "Default/", Mode: 0o700},
+		{Typeflag: tar.TypeReg, Name: "Default/Cookies", Mode: 0o600, Size: 1, Format: tar.FormatPAX,
+			PAXRecords: map[string]string{"SCHILY.xattr.user.x": "y"}},
+	} {
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatal(err)
+		}
+
+		if hdr.Size > 0 {
+			if _, err := tw.Write([]byte("x")); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	into := intoWithCanary(t)
+
+	if err := Unpack(bytes.NewReader(buf.Bytes()), openRoot(t, into), -1, -1); !errors.Is(err, ErrPackInvalid) {
+		t.Errorf("Unpack = %v, want ErrPackInvalid", err)
+	}
+}

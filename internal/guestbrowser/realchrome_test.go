@@ -25,6 +25,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -643,6 +644,12 @@ func serveReal(t *testing.T, r *realEngine) map[string]string {
 		}
 	})
 
+	// SERVING BEFORE IT IS USED: the engine accepts only once it has removed what an
+	// earlier one left, which would otherwise race the test's own launches.
+	if _, err := Status(t.Context(), dial(t, addrs["control"])); err != nil {
+		t.Fatalf("the engine did not answer before it was used: %v", err)
+	}
+
 	return addrs
 }
 
@@ -1139,5 +1146,45 @@ func packListing(t *testing.T, pack []byte) []string {
 		}
 
 		names = append(names, hdr.Name)
+	}
+}
+
+// ENDING THE ACCOUNT ENDS ITS PROCESSES AND NO OTHER ACCOUNT'S: a process of the account
+// started in a session of its own, as Chrome's crash handler is, is ended, and another
+// account's is left running. Run as root in the disposable container, with throwaway
+// ids no account has.
+func TestRealChromeEndingTheAccountEndsItAlone(t *testing.T) {
+	_ = newRealEngine(t)
+
+	const browserUID, otherUID = 64001, 64002
+
+	start := func(uid uint32) *exec.Cmd {
+		cmd := exec.Command("/bin/sleep", "600") //nolint:noctx // ended by the test
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Credential: &syscall.Credential{Uid: uid, Gid: uid}}
+
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+
+		t.Cleanup(func() {
+			_ = cmd.Process.Kill() //nolint:errcheck // one already ended
+			_ = cmd.Wait()         //nolint:errcheck // reaped, whatever its status
+		})
+
+		return cmd
+	}
+
+	mine, theirs := start(browserUID), start(otherUID)
+
+	if err := endAccount(browserUID); err != nil {
+		t.Fatalf("endAccount: %v", err)
+	}
+
+	if err := mine.Wait(); err == nil {
+		t.Error("the account's process was not ended")
+	}
+
+	if err := theirs.Process.Signal(syscall.Signal(0)); err != nil {
+		t.Errorf("another account's process was ended: %v", err)
 	}
 }

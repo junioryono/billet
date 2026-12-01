@@ -41,10 +41,16 @@ var engineEvents = map[string]bool{
 }
 
 // cdpCaller is what the engine asks Chrome through: a command in a session ("" is the
-// browser's), decoded into result.
+// browser's), decoded into result; and one sent only if still holds when it is written,
+// in the writer's turn, so nothing that changed while it waited to be written is
+// overtaken.
 type cdpCaller interface {
 	Call(ctx context.Context, session, method string, params, result any) error
+	CallIf(ctx context.Context, still func() bool, session, method string, params, result any) error
 }
+
+// errCDPNotSent is a command not written because what it was for no longer held.
+var errCDPNotSent = errors.New("guestbrowser: a CDP command was not sent: what it was for had changed")
 
 // cdpEvent is one event: the session it came on ("" for the browser's), its method and
 // its parameters, undecoded.
@@ -203,6 +209,12 @@ func (c *cdpConn) failAll() {
 // result when it is not nil. A refusal names the method and Chrome's code, and never
 // its message.
 func (c *cdpConn) Call(ctx context.Context, session, method string, params, result any) error {
+	return c.CallIf(ctx, nil, session, method, params, result)
+}
+
+// CallIf is Call, written only if still, when it is not nil, says so in the writer's
+// turn; one not written is errCDPNotSent.
+func (c *cdpConn) CallIf(ctx context.Context, still func() bool, session, method string, params, result any) error {
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -246,6 +258,13 @@ func (c *cdpConn) Call(ctx context.Context, session, method string, params, resu
 		c.forget(id)
 
 		return err
+	}
+
+	if still != nil && !still() {
+		c.wmu.Unlock()
+		c.forget(id)
+
+		return errCDPNotSent
 	}
 
 	if d, ok := c.w.(interface{ SetWriteDeadline(t time.Time) error }); ok {

@@ -154,6 +154,12 @@ func installPolicy(dir string, owner uint32) error {
 		return fmt.Errorf("guestbrowser: the policy directory: %w", err)
 	}
 
+	// WHAT AN INSTALL THAT DID NOT FINISH LEFT, its staging file, is the engine's own and
+	// goes: one engine installs here, and every launch would otherwise find it unreadable.
+	if err := removeStaging(dir); err != nil {
+		return fmt.Errorf("guestbrowser: remove an unfinished install: %w", err)
+	}
+
 	if _, err := (durablefile.Installer{}).Install(dir, policyFile, 0o644, func(w io.Writer) error {
 		_, err := w.Write(policyBytes)
 
@@ -173,6 +179,26 @@ func installPolicy(dir string, owner uint32) error {
 
 	return noConflictingPolicy(dir, owner)
 }
+
+// removeStaging removes the staging files the durable installer leaves in dir when it
+// is stopped before it renames one into place.
+func removeStaging(dir string) error {
+	staged, err := filepath.Glob(filepath.Join(dir, durableStaging+"*"))
+	if err != nil {
+		return err
+	}
+
+	for _, path := range staged {
+		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// durableStaging is the name the durable installer gives a file it is still writing.
+const durableStaging = ".durable-"
 
 // noConflictingPolicy refuses a policy directory holding another file that sets one of
 // the engine's policies to another value, and one it cannot tell of: anything but a
@@ -216,7 +242,7 @@ func noConflictingPolicy(dir string, owner uint32) error {
 
 		var other map[string]json.RawMessage
 
-		if json.Unmarshal(bytes.TrimPrefix(data, []byte("\xef\xbb\xbf")), &other) != nil {
+		if json.Unmarshal(bytes.TrimPrefix(data, []byte("\xef\xbb\xbf")), &other) != nil || other == nil {
 			return errors.New("guestbrowser: another file in the policy directory could not be read as a policy")
 		}
 

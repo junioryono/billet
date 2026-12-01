@@ -92,9 +92,11 @@ const (
 	requestBound   = 30 * time.Second
 	transferBound  = 10 * time.Minute
 	// lingerBound bounds reading past a pack a start was refused before reading.
-	lingerBound     = time.Minute
-	startBound      = 2 * time.Minute
-	stopBound       = time.Minute
+	lingerBound = time.Minute
+	startBound  = 2 * time.Minute
+	// stopBound is a stop's whole bound: Chrome's close and exit, the display's, and the
+	// account's processes ended, with room to spare.
+	stopBound       = 90 * time.Second
 	maxControlConns = 4
 )
 
@@ -572,6 +574,7 @@ func readReply(br *bufio.Reader, want expect) (controlReply, error) {
 		// one (a mismatch always does), nothing a success carries, and then the end.
 		if !onlyOf(seen, refusalNames) || !slices.Contains(want.refusals, r.Error) ||
 			(r.Error == CodeIdentityMismatch && r.Field == "") ||
+			(seen["field"] && !slices.Contains(identityFields, r.Error)) ||
 			(r.Field != "" && (!slices.Contains(identityFields, r.Error) || !slices.Contains(Fields, r.Field))) ||
 			!endsHere(br, want.resetEnds) {
 			return controlReply{}, ErrUnknown
@@ -640,7 +643,7 @@ func Start(ctx context.Context, conn net.Conn, id Identity, pack io.Reader, size
 	// the reply's reading. A pack whose source ended early or failed closes it, so the
 	// guest is not left waiting for the rest and never takes a part for the whole.
 	written := make(chan error, 1)
-	src := &sourceReader{r: pack}
+	src := &sourceReader{r: pack, left: size}
 
 	go func() {
 		if size == 0 {
@@ -766,22 +769,33 @@ func Stop(ctx context.Context, conn net.Conn, launch string, save bool, w io.Wri
 // pack the guest is counting, and a pack the node could not read whole would be taken
 // as one.
 type sourceReader struct {
-	r   io.Reader
-	mu  sync.Mutex
-	err error
+	r    io.Reader
+	left int64
+	mu   sync.Mutex
+	err  error
 }
 
 func (s *sourceReader) Read(p []byte) (int, error) {
 	n, err := s.r.Read(p)
-	if err != nil && !errors.Is(err, io.EOF) {
-		s.mu.Lock()
-		s.err = err
-		s.mu.Unlock()
+	s.left -= int64(n)
+
+	switch {
+	case err != nil && !errors.Is(err, io.EOF):
+		s.fail(err)
 
 		return 0, err
+	case errors.Is(err, io.EOF) && s.left > 0:
+		// AN END BEFORE THE SIZE IT WAS GIVEN AS is the node's pack falling short.
+		s.fail(io.ErrUnexpectedEOF)
 	}
 
 	return n, err
+}
+
+func (s *sourceReader) fail(err error) {
+	s.mu.Lock()
+	s.err = err
+	s.mu.Unlock()
 }
 
 func (s *sourceReader) failure() error {

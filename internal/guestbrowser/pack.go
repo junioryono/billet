@@ -346,7 +346,7 @@ func unpack(r io.Reader, root *os.Root, uid, gid int, limit, profile, expand int
 		}
 
 		name, ok := packName(hdr.Name, hdr.Typeflag)
-		if !ok {
+		if !ok || !packHeader(hdr) {
 			return ErrPackInvalid
 		}
 
@@ -397,6 +397,27 @@ func unpack(r io.Reader, root *os.Root, uid, gid int, limit, profile, expand int
 	}
 
 	return packErr(zr.Close())
+}
+
+// packHeaderRecords are the extended header records Pack's writer may give an entry: a
+// name USTAR cannot hold, and its times.
+var packHeaderRecords = []string{"path", "mtime", "atime", "ctime"}
+
+// packHeader says hdr is of a format Pack writes: not GNU's (whose sparse members the
+// reader hands on as regular files), and with no extended record but packHeaderRecords
+// (a PAX sparse member is one).
+func packHeader(hdr *tar.Header) bool {
+	if hdr.Format == tar.FormatGNU {
+		return false
+	}
+
+	for key := range hdr.PAXRecords {
+		if !slices.Contains(packHeaderRecords, key) {
+			return false
+		}
+	}
+
+	return true
 }
 
 // packName is a tar name as the clean relative path Pack writes, a directory's without

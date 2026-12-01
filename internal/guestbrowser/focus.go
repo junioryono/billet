@@ -23,9 +23,21 @@ const liveWorld = "billet-live"
 
 // focusExpression is the focused field's tag, type, inputmode and autocomplete, as JSON,
 // each attribute cut short in the page before it is serialized: what a page puts in an
-// attribute is not to grow the engine's one CDP connection past its bound.
+// attribute is not to grow the engine's one CDP connection past its bound. The focus is
+// followed into open shadow roots and frames of the page's own origin, a few levels at
+// most; a frame of another origin is a document the engine's world cannot read, and is
+// nothing editable focused as far as a viewer is told.
 const focusExpression = `(() => {
-  const el = document.activeElement;
+  let el = document.activeElement;
+  for (let i = 0; i < 8 && el; i++) {
+    if (el.shadowRoot && el.shadowRoot.activeElement) { el = el.shadowRoot.activeElement; continue; }
+    if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') {
+      let doc = null;
+      try { doc = el.contentDocument; } catch (e) { doc = null; }
+      if (doc && doc.activeElement) { el = doc.activeElement; continue; }
+    }
+    break;
+  }
   if (!el || !(el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable)) return '{}';
   const attr = (name, n) => String(el.getAttribute(name) || '').slice(0, n);
   return JSON.stringify({

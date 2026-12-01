@@ -41,6 +41,7 @@ func endAccount(uid uint32) error {
 	}
 
 	deadline := time.Now().Add(accountBound)
+	empty := 0
 
 	for {
 		left, err := signalAccount(uid)
@@ -48,7 +49,15 @@ func endAccount(uid uint32) error {
 			return err
 		}
 
+		// TWICE EMPTY, so a process its parent started while the first scan was being read,
+		// and that the scan passed over, is seen by the second.
 		if left == 0 {
+			empty++
+		} else {
+			empty = 0
+		}
+
+		if empty == 2 {
 			return nil
 		}
 
@@ -60,7 +69,12 @@ func endAccount(uid uint32) error {
 	}
 }
 
-// signalAccount kills every live process of uid it finds, and answers how many it found.
+// signalAccount kills every process of uid it finds, and answers how many it found that
+// had not yet exited. A process is judged through its own descriptor, which reads ready
+// only once its whole thread group has exited (a zombie, which holds and runs nothing,
+// among them), so a leader that exited before its threads still counts. A process that
+// went between the listing and its reading is no process: a race with its reaping is
+// never this walk's failure.
 func signalAccount(uid uint32) (int, error) {
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
@@ -76,7 +90,7 @@ func signalAccount(uid uint32) (int, error) {
 		}
 
 		fd, err := unix.PidfdOpen(pid, 0)
-		if errors.Is(err, unix.ESRCH) {
+		if gone(err) {
 			continue
 		}
 
@@ -84,73 +98,101 @@ func signalAccount(uid uint32) (int, error) {
 			return 0, fmt.Errorf("guestbrowser: open a process to end it: %w", err)
 		}
 
-		owner, live, err := processOwner(pid)
+		running, err := endIfOwned(fd, pid, uid)
+		_ = unix.Close(fd)
 
-		switch {
-		case errors.Is(err, os.ErrNotExist):
-		case err != nil:
-			_ = unix.Close(fd)
-
+		if err != nil {
 			return 0, err
-		case owner == uid && live:
-			found++
-
-			if err := unix.PidfdSendSignal(fd, unix.SIGKILL, nil, 0); err != nil && !errors.Is(err, unix.ESRCH) {
-				_ = unix.Close(fd)
-
-				return 0, fmt.Errorf("guestbrowser: end a process of the browser account: %w", err)
-			}
 		}
 
-		_ = unix.Close(fd)
+		if running {
+			found++
+		}
 	}
 
 	return found, nil
 }
 
-// processOwner reads pid's real uid and whether it still runs, from its status.
-func processOwner(pid int) (uint32, bool, error) {
+// endIfOwned kills the process fd holds if its real uid is uid, and answers whether it
+// had not yet exited.
+func endIfOwned(fd, pid int, uid uint32) (bool, error) {
+	owner, err := processOwner(pid)
+	if gone(err) {
+		return false, nil
+	}
+
+	if err != nil || owner != uid {
+		return false, err
+	}
+
+	exited, err := pidfdExited(fd)
+	if err != nil || exited {
+		return false, err
+	}
+
+	if err := unix.PidfdSendSignal(fd, unix.SIGKILL, nil, 0); err != nil && !gone(err) {
+		return false, fmt.Errorf("guestbrowser: end a process of the browser account: %w", err)
+	}
+
+	return true, nil
+}
+
+// pidfdExited says the process fd holds has exited, whole: a pidfd reads ready then.
+func pidfdExited(fd int) (bool, error) {
+	fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+
+	for {
+		n, err := unix.Poll(fds, 0)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+
+		if err != nil {
+			return false, fmt.Errorf("guestbrowser: ask whether a process has exited: %w", err)
+		}
+
+		return n > 0 && fds[0].Revents&unix.POLLIN != 0, nil
+	}
+}
+
+// gone says err is a process that went while it was being read: no such process, a pid
+// whose task was reaped as its descriptor was opened, or its status read after it went.
+func gone(err error) bool {
+	return errors.Is(err, unix.ESRCH) || errors.Is(err, unix.EINVAL) || errors.Is(err, os.ErrNotExist)
+}
+
+// processOwner reads pid's real uid from its status.
+func processOwner(pid int) (uint32, error) {
 	f, err := os.Open("/proc/" + strconv.Itoa(pid) + "/status")
 	if err != nil {
-		return 0, false, err
+		return 0, err
 	}
 	defer f.Close()
 
-	var (
-		uid     uint32
-		live    = true
-		haveUID bool
-		sc      = bufio.NewScanner(f)
-	)
+	sc := bufio.NewScanner(f)
 
 	for sc.Scan() {
-		key, value, ok := strings.Cut(sc.Text(), ":")
+		value, ok := strings.CutPrefix(sc.Text(), "Uid:")
 		if !ok {
 			continue
 		}
 
 		fields := strings.Fields(value)
-
-		switch {
-		case key == "State" && len(fields) > 0:
-			live = fields[0] != "Z" && fields[0] != "X"
-		case key == "Uid" && len(fields) > 0:
-			n, err := strconv.ParseUint(fields[0], 10, 32)
-			if err != nil {
-				return 0, false, err
-			}
-
-			uid, haveUID = uint32(n), true
+		if len(fields) == 0 {
+			break
 		}
+
+		n, err := strconv.ParseUint(fields[0], 10, 32)
+		if err != nil {
+			return 0, err
+		}
+
+		return uint32(n), nil
 	}
 
 	if err := sc.Err(); err != nil {
-		return 0, false, err
+		return 0, err
 	}
 
-	if !haveUID {
-		return 0, false, errors.New("guestbrowser: a process's status names no uid")
-	}
-
-	return uid, live, nil
+	return 0, errors.New("guestbrowser: a process's status names no uid")
 }

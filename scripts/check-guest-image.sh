@@ -375,8 +375,49 @@ check_github_cli() {
 	fi
 }
 
-# check_browser_engine passes or fails the gate on the browser engine (#1021) in the
-# image mounted at $1.
+# resolve_in_image prints where path, a path inside the image mounted at root, leads in
+# the image: every component resolved there, an absolute link from the image's own /,
+# and .. never above it, as the guest's kernel would resolve it. It fails on a link it
+# cannot read and on a chain longer than the kernel follows.
+resolve_in_image() {
+	local root=$1 rest=$2 out="" comp link hops=0
+
+	while [ -n "$rest" ]; do
+		rest=${rest#/}
+		comp=${rest%%/*}
+		if [ "$comp" = "$rest" ]; then
+			rest=""
+		else
+			rest=${rest#*/}
+		fi
+
+		case "$comp" in
+		"" | .) continue ;;
+		..)
+			out=${out%/*}
+			continue
+			;;
+		esac
+
+		if [ -L "$root$out/$comp" ]; then
+			hops=$((hops + 1))
+			[ "$hops" -le 40 ] || return 1
+			link=$(readlink "$root$out/$comp") || return 1
+			[ -n "$link" ] || return 1
+			case "$link" in
+			/*) out="" ;;
+			esac
+			rest="$link${rest:+/$rest}"
+		else
+			out="$out/$comp"
+		fi
+	done
+
+	printf '%s\n' "${out:-/}"
+}
+
+# check_browser_engine passes or fails the gate on whether the image carries the
+# browser engine's unit and account (ADR-040, #1021).
 #
 # INSTALLED, AND STARTED ONLY BY THE AGENT. No browser may run in a golden, since a
 # userspace random seed captured with it is every fork's (ADR-017), so nothing but the
@@ -386,9 +427,9 @@ check_github_cli() {
 # sandbox is then its own) and cannot log in. Chrome itself is the licensed
 # google-chrome component (#584), which only a deployment that accepts it installs.
 check_browser_engine() {
-	local root=$1 unit="$1/etc/systemd/system/billet-guest-browser.service" status=0 wanted account d line
-	local mentions offending="" link target next starts
-	local -a dirs=() linked=()
+	local root=$1 unit="$1/etc/systemd/system/billet-guest-browser.service" status=0 wanted account d
+	local verdict offending link resolved owner
+	local -a dirs=() linked=() files=()
 
 	if [ ! -f "$unit" ] || [ -L "$unit" ] || ! grep -Fxq 'ExecStart=/opt/billet/bin/billet guest browser serve' "$unit"; then
 		fail "no billet-guest-browser.service of its own running billet guest browser serve; a guest
@@ -396,33 +437,53 @@ check_browser_engine() {
 		return 0
 	fi
 
-	# ONE COMMAND, AS ROOT, AND NOTHING BEFORE OR AFTER IT: the engine drops to the
-	# browser account itself, and a second ExecStart or a User= would run something else.
-	# The command counts only in [Service], where systemd reads it, and a line continued
-	# onto the next is refused, since what it continues is not what the gate reads.
-	if ! starts=$(awk '
-		/^[[:space:]]*\[/ { section = $0; gsub(/[[:space:]]/, "", section); next }
-		/\\[[:space:]]*$/ { continued = 1 }
-		/^[[:space:]]*ExecStart[[:space:]]*=/ { if (section == "[Service]") n++; else outside++ }
-		END { if (continued) print "continued"; else if (outside) print "outside"; else print n + 0 }' "$unit"); then
-		starts=0
+	# THE UNIT SAYS WHAT THE BUILD WRITES AND NOTHING ELSE: its two sections, the keys
+	# the build gives each, and its one command, in [Service], where systemd reads it.
+	# Anything more (a User=, a command before or after, a root directory, a bind mount,
+	# an environment, an [Install]) could run something other than the engine, or start
+	# it. Keys are read as systemd reads them, with space before the =, sections by
+	# their exact names, comments skipped, and a line continued onto the next refused.
+	if ! verdict=$(awk '
+		/^[[:space:]]*([#;]|$)/ { next }
+		/\\[[:space:]]*$/ { bad = "continued" }
+		/^[[:space:]]*\[/ {
+			section = $0
+			sub(/^[[:space:]]+/, "", section)
+			sub(/[[:space:]]+$/, "", section)
+			if (section != "[Unit]" && section != "[Service]") bad = "section " section
+			next
+		}
+		{
+			key = $0
+			sub(/^[[:space:]]+/, "", key)
+			sub(/[[:space:]]*=.*$/, "", key)
+			if (section == "[Unit]" && (key == "Description" || key == "Documentation")) next
+			if (section == "[Service]" && (key == "Type" || key == "Restart" || key == "StandardOutput" ||
+				key == "StandardError")) next
+			if (section == "[Service]" && key == "ExecStart") { starts++; next }
+			bad = "key " key
+		}
+		END { if (bad != "") print bad; else if (starts != 1) print "commands " starts + 0; else print "ok" }' "$unit"); then
+		verdict="unreadable"
 	fi
-	status=0
-	grep -Eq '^[[:space:]]*(User|Group|DynamicUser|ExecStartPre|ExecStartPost|ExecCondition|ExecReload|ExecStop|ExecStopPost)[[:space:]]*=' "$unit" ||
-		status=$?
-	if [ "$starts" != 1 ] || [ "$status" -ne 1 ]; then
-		fail "billet-guest-browser.service runs more than its one command, or as another account, or
-        could not be read"
+
+	if [ "$verdict" != ok ]; then
+		fail "billet-guest-browser.service says more than the build writes ($verdict); it could run
+        something other than the engine, or start it"
 		return 0
 	fi
-	status=0
 
-	# THREE ANSWERS: 1 is nothing that enables it, 0 is a line that does, 2 is a unit the
-	# gate could not read.
-	grep -Eq '^[[:space:]]*(WantedBy|RequiredBy|UpheldBy|Alias)[[:space:]]*=' "$unit" || status=$?
-	if [ "$status" -ne 1 ]; then
-		fail "billet-guest-browser.service is enabled by its own [Install], or could not be read; a
-        golden would start a browser before its capture"
+	# NO ONE BUT THE IMAGE'S OWNER MAY CHANGE IT, nor the directories it is opened through:
+	# a unit another account could rewrite runs as root whatever the gate read.
+	owner=$(ls -nd "$root" | awk '{ print $3 }')
+	if ! wanted=$(find "$unit" "$root/etc/systemd/system" "$root/etc/systemd" "$root/etc" -maxdepth 0 \
+		\( ! -uid "$owner" -o -perm -020 -o -perm -002 \) -print); then
+		fail "could not read who may change billet-guest-browser.service"
+		return 0
+	fi
+
+	if [ -n "$wanted" ]; then
+		fail "billet-guest-browser.service may be changed by another account (${wanted//"$root"/})"
 		return 0
 	fi
 
@@ -438,6 +499,27 @@ check_browser_engine() {
 			[ -d "$d" ] && dirs+=("$d")
 		done
 	fi
+
+	# A LINK IS READ WHERE IT LEADS IN THE IMAGE, every component resolved there and
+	# never on the host running the gate: a linked unit is read as a unit, a linked
+	# directory (a .wants elsewhere) is searched as one, and a link that cannot be
+	# resolved is an image the gate cannot judge. Nothing there starts nothing.
+	if ! wanted=$(find "${dirs[@]}" -type l -print); then
+		fail "could not read what systemd starts"
+		return 0
+	fi
+	while IFS= read -r link; do
+		[ -n "$link" ] || continue
+		if ! resolved=$(resolve_in_image "$root" "${link#"$root"}"); then
+			fail "could not resolve the link ${link#"$root"} within the image"
+			return 0
+		fi
+		if [ -f "$root$resolved" ] && [ ! -L "$root$resolved" ]; then
+			linked+=("$root$resolved")
+		elif [ -d "$root$resolved" ] && [ ! -L "$root$resolved" ]; then
+			dirs+=("$root$resolved")
+		fi
+	done <<<"$wanted"
 
 	if ! wanted=$(find "${dirs[@]}" \( -path '*.wants/billet-guest-browser.service' -o \
 		-path '*.requires/billet-guest-browser.service' -o -path '*.upholds/billet-guest-browser.service' \) -print); then
@@ -467,64 +549,46 @@ check_browser_engine() {
 		return 0
 	fi
 
-	# NO OTHER UNIT NAMES IT but to order itself against it: whatever else names it
-	# (Wants, OnFailure, a timer's Unit, Also, a line continued from any of them) could
-	# start it. THREE ANSWERS from grep: 1 is no mention at all, 2 is units that could not
-	# be read.
-	# A LINKED UNIT IS READ WHERE ITS LINK LEADS IN THE IMAGE, not on the host running the
-	# gate, since grep does not follow a link it finds itself.
-	if ! wanted=$(find "${dirs[@]}" -type l -print); then
-		fail "could not read what systemd starts"
-		return 0
-	fi
-	while IFS= read -r link; do
-		[ -n "$link" ] || continue
-		# A CHAIN OF LINKS IS FOLLOWED, each within the image, to what it ends at: a file
-		# is read, nothing at all starts nothing, and a link that cannot be read or a
-		# chain that does not end is an image the gate cannot judge.
-		target=$link
-		for _ in 1 2 3 4 5 6 7 8; do
-			[ -L "$target" ] || break
-			if ! next=$(readlink "$target") || [ -z "$next" ]; then
-				fail "could not read the link ${target#"$root"}"
-				return 0
-			fi
-			case "$next" in
-			/*) target="$root$next" ;;
-			*) target="$(dirname "$target")/$next" ;;
-			esac
-		done
-		if [ -L "$target" ]; then
-			fail "the links to ${target#"$root"} do not end"
-			return 0
-		fi
-		[ -f "$target" ] && linked+=("$target")
-	done <<<"$wanted"
-
-	# THE ENGINE IS NAMED BY ITS UNIT, OR RUN BY ITS COMMAND: either, anywhere else, could
-	# start a browser.
-	status=0
-	mentions=$(grep -rIEn 'billet-guest-browser|guest[[:space:]]+browser[[:space:]]+serve' "${dirs[@]}" ${linked[@]+"${linked[@]}"}) ||
-		status=$?
-	if [ "$status" -gt 1 ]; then
+	# NO OTHER UNIT OR RULE NAMES THE ENGINE but to order itself against it: whatever else
+	# names its unit (Wants, OnFailure, a timer's Unit, Also, udev's SYSTEMD_WANTS) or runs
+	# billet's browser (however its command is spelled, quoted or continued) could start
+	# it. Each logical line is read whole, its continuations joined, and one that names
+	# both billet and a browser fails the image unless it only orders a unit after or
+	# before the engine.
+	if ! wanted=$(find "${dirs[@]}" -type f ! -path "$unit" -print); then
 		fail "could not read the image's units"
 		return 0
 	fi
+	while IFS= read -r d; do
+		[ -n "$d" ] && files+=("$d")
+	done <<<"$wanted"
+	files+=(${linked[@]+"${linked[@]}"})
 
-	while IFS= read -r line; do
-		case "$line" in
-		"" | "$unit":*) continue ;;
-		esac
-		if [[ "${line#*:*:}" =~ ^[[:space:]]*(After|Before)= ]] && [[ "${line#*:*:}" != *\\ ]] &&
-			! [[ "${line#*:*:}" =~ guest[[:space:]]+browser[[:space:]]+serve ]]; then
-			continue
+	offending=""
+	if [ "${#files[@]}" -gt 0 ]; then
+		if ! offending=$(awk -v unit="$unit" '
+			FNR == 1 { line = "" }
+			FILENAME == unit || seen[FILENAME] { next }
+			{
+				l = $0
+				if (line == "" && l ~ /^[[:space:]]*[#;]/) next
+				if (l ~ /\\[[:space:]]*$/) { sub(/\\[[:space:]]*$/, " ", l); line = line l; next }
+				line = tolower(line l)
+				if (line !~ /^[[:space:]]*(after|before)[[:space:]]*=/ &&
+					(index(line, "billet-guest-browser") || (index(line, "billet") && index(line, "browser")))) {
+					seen[FILENAME] = 1
+					printf "%s ", FILENAME
+				}
+				line = ""
+			}' "${files[@]}"); then
+			fail "could not read the image's units"
+			return 0
 		fi
-		offending+="${line%%:*} "
-	done <<<"$mentions"
+	fi
 
 	if [ -n "$offending" ]; then
-		fail "another unit names billet-guest-browser.service (${offending//"$root"/}); a golden
-        could start a browser before its capture"
+		fail "another unit or rule names billet's browser (${offending//"$root"/}); a golden could
+        start a browser before its capture"
 		return 0
 	fi
 

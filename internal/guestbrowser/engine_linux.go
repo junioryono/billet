@@ -137,7 +137,10 @@ type browser struct {
 	scripts []string
 	cancel  context.CancelFunc
 	exited  chan struct{}
-	lost    *atomic.Bool
+	// closedClean is whether Chrome closed cleanly when it was stopped, kept for a stop
+	// asked again of a launch whose cleanup could not be proved.
+	closedClean bool
+	lost        *atomic.Bool
 	// loops are the launch's own goroutines (the events loop, the hub's, each page's
 	// preparation), joined before a stop answers.
 	loops sync.WaitGroup
@@ -1277,11 +1280,17 @@ func (e *Engine) stopRunning(ctx context.Context, b *browser, save bool) (*Saved
 	}()
 
 	clean := e.end(ctx, b)
+	b.closedClean = clean
 
-	// CLEAN ONLY ONCE NOTHING OF THE LAUNCH RUNS: a helper of Chrome's still running
-	// could be writing to the profile being packed.
+	// NOTHING IS PACKED OR REMOVED UNTIL NOTHING OF THE LAUNCH RUNS: a helper of Chrome's
+	// still running could be writing the profile. One that could not be proved gone keeps
+	// the profile and the launch, and a stop of it asked again tries again; a clean
+	// profile is never lost to a cleanup that could not tell.
 	if !e.stopProcesses(b) {
-		clean = false
+		e.keepPending(b)
+		e.cfg.Log.Warn("a browser stopped but its account could not be proved empty, so its profile is kept")
+
+		return nil, ErrInternal
 	}
 
 	if !save {
@@ -1314,15 +1323,28 @@ func (e *Engine) stopRunning(ctx context.Context, b *browser, save bool) (*Saved
 	return e.openKept()
 }
 
-// retryPending is a stop of the launch whose profile is kept for a save asked again:
-// packed now, or discarded without a save.
+// retryPending is a stop of the launch whose profile is kept, after a save that failed
+// or a cleanup that could not be proved: once nothing of the account runs, packed now,
+// or discarded without a save, or refused as unclean if Chrome did not close cleanly.
 func (e *Engine) retryPending(save bool) (*Saved, error) {
 	b := e.pending
+
+	if err := e.accountEnded(b.uid); err != nil {
+		e.cfg.Log.Warn("the browser account could still not be proved empty", "error", err)
+
+		return nil, ErrInternal
+	}
 
 	if !save {
 		e.dropPending()
 
 		return nil, nil //nolint:nilnil // a stop without a save answers no pack and no refusal
+	}
+
+	if !b.closedClean {
+		e.dropPending()
+
+		return nil, ErrUncleanExit
 	}
 
 	if err := e.save(b); err != nil {

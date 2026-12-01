@@ -13,6 +13,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"testing/iotest"
 	"time"
 )
 
@@ -598,6 +599,7 @@ func TestAReplyIsHeldToItsMembersAndItsRequest(t *testing.T) {
 		"a success with a null state":                  {`{"ok":true,"state":null}`, statusRefusals},
 		"a profile that is a string":                   {`{"ok":true,"state":"idle","profile":"1"}`, statusRefusals},
 		"a refusal with a null field":                  {`{"ok":false,"error":"busy","field":null}`, startRefusals},
+		"a refusal with an empty field it cannot name": {`{"ok":false,"error":"busy","field":""}`, startRefusals},
 		"a status with a null launch":                  {`{"ok":true,"state":"idle","launch":null}`, statusRefusals},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -883,5 +885,101 @@ func TestAStartWithoutAPackIsNotRefusedForOne(t *testing.T) {
 	_, err := Start(t.Context(), replyFrom(t, `{"ok":false,"error":"pack_invalid"}`+"\n"), validIdentity(), nil, 0)
 	if !errors.Is(err, ErrUnknown) {
 		t.Errorf("Start = %v, want ErrUnknown", err)
+	}
+}
+
+// resetGuest answers one request with reply and, a moment later, resets the connection,
+// as a guest that hung up on what it did not read does.
+func resetGuest(t *testing.T, reply string) net.Conn {
+	t.Helper()
+
+	l, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = l.Close() })
+
+	go func() {
+		c, err := l.Accept()
+		if err != nil {
+			return
+		}
+
+		if _, err := bufio.NewReader(c).ReadString('\n'); err != nil {
+			_ = c.Close()
+
+			return
+		}
+
+		if _, err := io.WriteString(c, reply); err != nil {
+			_ = c.Close()
+
+			return
+		}
+
+		// AFTER THE NODE HAS READ THE REPLY, so what is asked is the reset's meaning.
+		time.Sleep(200 * time.Millisecond)
+
+		if tcp, ok := c.(*net.TCPConn); ok {
+			_ = tcp.SetLinger(0) //nolint:errcheck // a close that resets or ends; either is asked below
+		}
+
+		_ = c.Close()
+	}()
+
+	conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", l.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = conn.Close() })
+
+	return conn
+}
+
+// A RESET ENDS ONLY A START'S REFUSAL: a guest hangs up on a pack it did not read, and
+// on nothing else, so after any other reply a reset is no end the node can trust.
+func TestOnlyAStartsRefusalMayEndInAReset(t *testing.T) {
+	t.Parallel()
+
+	if _, err := Stop(t.Context(), resetGuest(t, `{"ok":false,"error":"busy"}`+"\n"), testLaunch, false,
+		io.Discard); !errors.Is(err, ErrUnknown) {
+		t.Errorf("a stop's refusal ended by a reset: %v, want ErrUnknown", err)
+	}
+
+	if _, err := Status(t.Context(), resetGuest(t, `{"ok":true,"state":"idle"}`+"\n")); !errors.Is(err, ErrUnknown) {
+		t.Errorf("a status ended by a reset: %v, want ErrUnknown", err)
+	}
+
+	if _, err := Start(t.Context(), resetGuest(t, `{"ok":false,"error":"busy"}`+"\n"), validIdentity(), nil,
+		0); !errors.Is(err, ErrBusy) {
+		t.Errorf("a start's refusal ended by a reset: %v, want ErrBusy", err)
+	}
+}
+
+// A PACK SHORTER THAN THE SIZE IT WAS GIVEN AS IS THE NODE'S OWN FAILURE; one whose last
+// bytes come with its end is whole.
+func TestAShortPackIsTheNodesOwn(t *testing.T) {
+	t.Parallel()
+
+	_, err := Start(t.Context(), answering(t, &fakeBrowsers{readPack: true}), validIdentity(),
+		strings.NewReader("four"), 10)
+	if !errors.Is(err, io.ErrUnexpectedEOF) || !strings.Contains(err.Error(), "read the pack to send") {
+		t.Errorf("Start with a short pack = %v, want the node's own unexpected end", err)
+	}
+
+	f := &fakeBrowsers{readPack: true}
+
+	if _, err := Start(t.Context(), answering(t, f), validIdentity(), iotest.DataErrReader(strings.NewReader("four")),
+		4); err != nil {
+		t.Errorf("Start with a pack whose last bytes came with its end = %v", err)
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if string(f.pack) != "four" {
+		t.Errorf("the guest was given %q, want the whole pack", f.pack)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -326,6 +327,8 @@ func TestAnotherPolicyFileSettingAPolicyOtherwiseIsRefused(t *testing.T) {
 		"cannot be read":        {`{`, false},
 		"with a trailing comma": {`{"PasswordManagerEnabled": true,}`, false},
 		"not an object":         {`[]`, false},
+		"null":                  {`null`, false},
+		"empty":                 {`{}`, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -344,5 +347,29 @@ func TestAnotherPolicyFileSettingAPolicyOtherwiseIsRefused(t *testing.T) {
 				t.Errorf("installPolicy = %v, want accepted %v", err, c.ok)
 			}
 		})
+	}
+}
+
+// WHAT AN INSTALL THAT DID NOT FINISH LEFT IS THE ENGINE'S OWN, AND GOES: every later
+// launch would otherwise find it unreadable as a policy.
+func TestAnUnfinishedInstallIsCleanedAway(t *testing.T) {
+	t.Parallel()
+
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	staged := filepath.Join(dir, durableStaging+"123")
+	if err := os.WriteFile(staged, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := installPolicy(dir, uint32(os.Getuid())); err != nil {
+		t.Fatalf("installPolicy beside an unfinished install: %v", err)
+	}
+
+	if _, err := os.Lstat(staged); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the unfinished install was left: %v", err)
 	}
 }
