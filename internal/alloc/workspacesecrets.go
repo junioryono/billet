@@ -247,6 +247,12 @@ func checkDeclaration(req DeclareSecretRequest) error {
 		return refuse("a declaration names who made it")
 	}
 
+	// A REPOSITORY'S SECRET NAMES ITS REPOSITORY AS GITHUB WRITES IT: every later
+	// proof resolves it by that name and compares GitHub's id with the scope.
+	if req.Scope.Kind == workspacesecret.ScopeRepository && !SecretRepositoryName(req.ScopeName) {
+		return refuse("a repository's secret names its repository as owner/name, as GitHub writes it")
+	}
+
 	switch req.Source {
 	case SecretFromBillet:
 		if req.SourceID != "" || req.Reference != "" {
@@ -304,6 +310,13 @@ func declarationDetail(req DeclareSecretRequest) string {
 // isRepositoryName reports whether name is owner/name in the letters GitHub allows
 // in both: ASCII letters, digits, '-', '_' and '.'. ONE BYTE A CHARACTER, so a record
 // packed in Go cuts at the same place in SQL, whose SUBSTR counts characters.
+// SecretRepositoryName reports whether name is a repository's owner/name as GitHub
+// writes one, within the width a workspace secret records: what a repository's
+// secret is named by, and an access list's entries.
+func SecretRepositoryName(name string) bool {
+	return isRepositoryName(name) && len(name) <= secretRepositoryWidth
+}
+
 func isRepositoryName(name string) bool {
 	owner, repo, ok := strings.Cut(name, "/")
 	if !ok || owner == "" || repo == "" {
@@ -629,18 +642,46 @@ func (a *Allocator) RecordSecretRefusal(ctx context.Context, scope workspacesecr
 
 // WorkspaceSecret is one declaration, removed or not, without its value.
 func (a *Allocator) WorkspaceSecret(ctx context.Context, id string) (WorkspaceSecret, error) {
-	var out WorkspaceSecret
+	s, _, err := a.workspaceSecret(ctx, id, false)
+
+	return s, err
+}
+
+// WorkspaceSecretAndReach is one declaration and the repositories it reaches, read
+// in one snapshot, so a removal between two reads is never answered as a standing
+// declaration that reaches nothing.
+func (a *Allocator) WorkspaceSecretAndReach(ctx context.Context, id string) (WorkspaceSecret, []SecretRepository,
+	error,
+) {
+	return a.workspaceSecret(ctx, id, true)
+}
+
+func (a *Allocator) workspaceSecret(ctx context.Context, id string, withReach bool) (WorkspaceSecret,
+	[]SecretRepository, error,
+) {
+	var (
+		out   WorkspaceSecret
+		reach []SecretRepository
+	)
 
 	err := a.db.View(ctx, func(tx querier) error {
 		q := state.ReadQueries(tx)
 
 		s, err := readSecretRow(ctx, q, id)
+		if err != nil {
+			return err
+		}
+
 		out = s
+
+		if withReach {
+			reach, err = secretRepositoriesTx(ctx, q, id)
+		}
 
 		return err
 	})
 
-	return out, err
+	return out, reach, err
 }
 
 // ListWorkspaceSecrets is the standing declarations at scope, or at every scope when

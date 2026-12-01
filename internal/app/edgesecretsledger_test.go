@@ -51,15 +51,21 @@ func TestTheEdgesSecretsActOnTheLedger(t *testing.T) {
 		t.Errorf("a listing of one scope answered %+v, %v", listed, err)
 	}
 
+	// IN REVERSE OF THE LEDGER'S ORDER, so an answer of the request's own list shows.
 	after, reach, err := e.SetRepositories(t.Context(), s.ID, []alloc.SecretRepository{api1},
-		[]alloc.SecretRepository{api1, web}, by)
-	if err != nil || after.ID != s.ID || after.UpdatedBy != by || !slices.Equal(ids(reach), []int64{7777, 8888}) {
-		t.Fatalf("SetRepositories: %+v, %v, %v, want the row and reach as the change left them", after, reach, err)
+		[]alloc.SecretRepository{web, api1}, by)
+	if err != nil || after.ID != s.ID || after.UpdatedBy != by {
+		t.Fatalf("SetRepositories: %+v, %v, want the row as the change left it", after, err)
 	}
 
-	repos, err := e.Repositories(t.Context(), s.ID)
-	if err != nil || !slices.Equal(ids(repos), []int64{7777, 8888}) {
-		t.Errorf("the reach is %v, %v", repos, err)
+	stored, err := a.SecretRepositories(t.Context(), s.ID)
+	if err != nil || !slices.Equal(ids(reach), ids(stored)) || !slices.ContainsFunc(stored,
+		func(r alloc.SecretRepository) bool { return r.ID == 8888 && r.Name == "Acme/web" }) {
+		t.Errorf("the change answered %v, the ledger holds %v, %v", reach, stored, err)
+	}
+
+	if _, got, err := e.Get(t.Context(), s.ID); err != nil || !slices.Equal(ids(got), ids(stored)) {
+		t.Errorf("a read answered the reach %v, %v", got, err)
 	}
 
 	// A REACH NARROWED SINCE IT WAS READ is never restored.
@@ -74,7 +80,7 @@ func TestTheEdgesSecretsActOnTheLedger(t *testing.T) {
 		t.Errorf("a change proved against a reach that moved: %v, want 409", err)
 	}
 
-	if repos, err := e.Repositories(t.Context(), s.ID); err != nil || !slices.Equal(ids(repos), []int64{8888}) {
+	if repos, err := a.SecretRepositories(t.Context(), s.ID); err != nil || !slices.Equal(ids(repos), []int64{8888}) {
 		t.Errorf("the narrowed reach became %v, %v", repos, err)
 	}
 

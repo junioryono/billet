@@ -141,24 +141,16 @@ func (f *fakeSecrets) Declare(_ context.Context, req alloc.DeclareSecretRequest)
 	return s, nil
 }
 
-func (f *fakeSecrets) Get(_ context.Context, id string) (alloc.WorkspaceSecret, error) {
+func (f *fakeSecrets) Get(_ context.Context, id string) (alloc.WorkspaceSecret, []alloc.SecretRepository, error) {
 	f.note("get " + id)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	s, ok := f.rows[id]
 	if !ok {
-		return alloc.WorkspaceSecret{}, api.ErrNoSecret
+		return alloc.WorkspaceSecret{}, nil, api.ErrNoSecret
 	}
 
-	return s, nil
-}
-
-func (f *fakeSecrets) Repositories(_ context.Context, id string) ([]alloc.SecretRepository, error) {
-	f.note("repositories " + id)
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	return slices.Clone(f.reach[id]), nil
+	return s, slices.Clone(f.reach[id]), nil
 }
 
 func (f *fakeSecrets) List(_ context.Context, scope workspacesecret.Scope, _ int) ([]alloc.WorkspaceSecret, error) {
@@ -230,11 +222,14 @@ func (f *fakeSecrets) SetRepositories(_ context.Context, id string, prior, repos
 	}
 	f.reach[id] = repos
 
-	// THE ROW AS THE LEDGER LEFT IT, which a request's own copy cannot know.
+	// THE ROW AND REACH AS THE LEDGER LEFT THEM, which a request's own copy cannot
+	// know: another version, and the reach in the ledger's order, not the request's.
 	row := f.rows[id]
 	row.Version = 77
+	left := slices.Clone(repos)
+	slices.Reverse(left)
 
-	return row, slices.Clone(repos), nil
+	return row, left, nil
 }
 
 // names is a declaration's reach by name.
@@ -858,7 +853,7 @@ func TestAnOwnersReachProvesOnlyWhatItAdds(t *testing.T) {
 		t.Errorf("widening resolved %v, want only the added repository", got)
 	}
 
-	if d := declared(t, resp); !slices.Equal(names(d), []string{"Acme/API", "Acme/web"}) || d.Version != 77 {
+	if d := declared(t, resp); !slices.Equal(names(d), []string{"Acme/web", "Acme/API"}) || d.Version != 77 {
 		t.Errorf("the reach answered %v at version %d, want the ledger's", d.Repositories, d.Version)
 	}
 

@@ -70,8 +70,7 @@ func dispatchSecrets(ctx context.Context, env cli.Env, args []string) error {
 		return auditSecrets(ctx, env, args[1:])
 	}
 
-	return fmt.Errorf("unknown workspaces secrets command %q; try ls, show, declare, set, remove, access or audit",
-		args[0])
+	return errors.New("unknown workspaces secrets command; try ls, show, declare, set, remove, access or audit")
 }
 
 // ErrOrganisationScope is a declaration at an organisation's scope, which nothing the
@@ -82,15 +81,18 @@ var ErrOrganisationScope = errors.New("an organisation's secrets are refused: no
 // parseSecretScope is a scope as an operator writes it: repository:<id> or
 // owner:<organisation id>:<user id>, GitHub's numeric ids.
 func parseSecretScope(s string) (workspacesecret.Scope, error) {
+	// NOTHING GIVEN IS QUOTED BACK, as everywhere in this command.
+	bad := fmt.Errorf("%w: a scope is repository:<id> or owner:<organisation id>:<user id>, GitHub's ids",
+		workspacesecret.ErrBadScope)
+
 	kind, id, ok := strings.Cut(s, ":")
 	if !ok {
-		return workspacesecret.Scope{}, fmt.Errorf("a scope is repository:<id> or owner:<organisation id>:<user id>, "+
-			"not %q", s)
+		return workspacesecret.Scope{}, bad
 	}
 
 	scope, err := workspacesecret.ParseScope(workspacesecret.ScopeKind(kind), id)
 	if err != nil {
-		return workspacesecret.Scope{}, fmt.Errorf("scope %q: %w", s, err)
+		return workspacesecret.Scope{}, bad
 	}
 
 	if scope.Kind == workspacesecret.ScopeOrganisation {
@@ -255,7 +257,7 @@ func declareSecret(ctx context.Context, env cli.Env, args []string) error {
 
 	// A REPOSITORY'S SECRET NAMES ITS REPOSITORY AS owner/name: every later proof
 	// through the API resolves it by that name and compares GitHub's id with the scope.
-	if scope.Kind == workspacesecret.ScopeRepository && config.CheckRepository(*scopeName) != nil {
+	if scope.Kind == workspacesecret.ScopeRepository && !alloc.SecretRepositoryName(*scopeName) {
 		return errors.New("a repository's secret needs --scope-name owner/name, the repository its id names, " +
 			"written as GitHub writes it")
 	}

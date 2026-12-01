@@ -363,6 +363,10 @@ func (w WorkspaceTokens) ProveRepositoryAdmin(ctx context.Context, req Workspace
 	pushFlag, pushOK := flagOf(role.rawPush)
 
 	switch {
+	case !slices.Contains([]string{"admin", "write", "read", "none"}, role.permission):
+		return AdminProof{}, fmt.Errorf("%w: user %d's role is none the record measured", errNoAnswer, req.UserID)
+	case role.nullPermissions:
+		return AdminProof{}, fmt.Errorf("%w: user %d's permissions are null", errNoAnswer, req.UserID)
 	case !adminOK || !pushOK:
 		return AdminProof{}, fmt.Errorf("%w: user %d's flags are not booleans", errNoAnswer, req.UserID)
 	case adminFlag != nil && *adminFlag != admin:
@@ -1101,9 +1105,11 @@ func (w WorkspaceTokens) permission(ctx context.Context, repositoryID int64, log
 type repositoryRole struct {
 	permission string
 	push       *bool
-	// rawPush and rawAdmin are the flags as GitHub wrote them, read only by the
-	// admin proof, so a malformed one changes nothing the write proof decides.
+	// rawPush and rawAdmin are the flags as GitHub wrote them, and nullPermissions
+	// a permissions object written as null, read only by the admin proof, so a
+	// malformed one changes nothing the write proof decides.
 	rawPush, rawAdmin json.RawMessage
+	nullPermissions   bool
 }
 
 // flagOf is a flag GitHub wrote: absent (nil and true), a boolean, or anything else,
@@ -1176,17 +1182,26 @@ func (w WorkspaceTokens) readRole(ctx context.Context, repositoryID int64, login
 	// THE FLAGS AS WRITTEN, read apart so the write proof's decoding stays its own.
 	var raw struct {
 		User struct {
-			Permissions struct {
-				Push  json.RawMessage `json:"push"`
-				Admin json.RawMessage `json:"admin"`
-			} `json:"permissions"`
+			Permissions json.RawMessage `json:"permissions"`
 		} `json:"user"`
 	}
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return repositoryRole{}, fmt.Errorf("%w: the permission's answer was not one billet can read", errNoAnswer)
 	}
 
-	role.rawPush, role.rawAdmin = raw.User.Permissions.Push, raw.User.Permissions.Admin
+	if perms := strings.TrimSpace(string(raw.User.Permissions)); perms == "null" {
+		role.nullPermissions = true
+	} else if perms != "" {
+		var flags struct {
+			Push  json.RawMessage `json:"push"`
+			Admin json.RawMessage `json:"admin"`
+		}
+		if err := json.Unmarshal(raw.User.Permissions, &flags); err != nil {
+			return repositoryRole{}, fmt.Errorf("%w: the permission's answer was not one billet can read", errNoAnswer)
+		}
+
+		role.rawPush, role.rawAdmin = flags.Push, flags.Admin
+	}
 
 	return role, nil
 }

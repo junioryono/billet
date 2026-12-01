@@ -51,7 +51,20 @@ func TestNothingTypedComesBackInAnError(t *testing.T) {
 		}
 	}
 
-	for _, name := range []string{" acme/api", "acme/api ", "acme/a\x01pi", "acme//api"} {
+	// NEITHER AN UNKNOWN COMMAND NOR A SCOPE that is not one is quoted back.
+	for _, args := range [][]string{
+		{stray, "--config", cfgPath},
+		{"ls", "--config", cfgPath, "--scope=" + stray},
+		{"ls", "--config", cfgPath, "--scope=repository:" + stray},
+		{"declare", "--config", cfgPath, "--scope", "owner:" + stray, "--env", "A"},
+	} {
+		out, err := runSecrets(t, "", args...)
+		if err == nil || strings.Contains(err.Error()+out, stray) {
+			t.Errorf("%v: %v\n%s, want a refusal quoting nothing", args, err, out)
+		}
+	}
+
+	for _, name := range []string{" acme/api", "acme/api ", "acme/a\x01pi", "acme//api", "acme/a pi"} {
 		if _, err := runSecrets(t, "", "declare", "--config", cfgPath, "--scope", "repository:7", "--scope-name", name,
 			"--env", "A"); err == nil || !strings.Contains(err.Error(), "--scope-name owner/name") {
 			t.Errorf("--scope-name %q: %v", name, err)

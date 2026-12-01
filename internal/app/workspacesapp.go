@@ -21,6 +21,10 @@ import (
 // write, so nothing is created or minted for it.
 var ErrNoWorkspacesApp = errors.New("no one target's workspaces App serves this repository")
 
+// ErrWorkspacesAppAmbiguous is a repository two targets serve: the controller cannot
+// tell whose workspaces App to ask, which says nothing about the repository.
+var ErrWorkspacesAppAmbiguous = errors.New("more than one target serves this repository")
+
 // ResolveWorkspacesAppKey reads a target's workspaces App key (#512), through the
 // validating reader the runner App's file key goes through. Under a token broker or
 // the identity store there is none yet (#991), which config refuses at load and
@@ -70,8 +74,8 @@ func WorkspacesTargetFor(cfg *config.Config, repository string) (config.GitHubTa
 	case len(matches) == 0:
 		return config.GitHubTarget{}, fmt.Errorf("%w: no target serves %s", ErrNoWorkspacesApp, repository)
 	case len(matches) > 1:
-		return config.GitHubTarget{}, fmt.Errorf("%w: targets %s and %s both serve %s", ErrNoWorkspacesApp,
-			matches[0].Name, matches[1].Name, repository)
+		return config.GitHubTarget{}, fmt.Errorf("%w: %w: targets %s and %s both serve %s", ErrNoWorkspacesApp,
+			ErrWorkspacesAppAmbiguous, matches[0].Name, matches[1].Name, repository)
 	case matches[0].WorkspacesApp == nil:
 		return config.GitHubTarget{}, fmt.Errorf("%w: target %s serves %s and has no workspaces_app",
 			ErrNoWorkspacesApp, matches[0].Name, repository)

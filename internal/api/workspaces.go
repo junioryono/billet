@@ -561,8 +561,11 @@ func (a *API) requestWorkspace(
 }
 
 // exactMembers reports whether body is a JSON object, or null, whose members each
-// name one of into's members exactly, as its json tags spell them, once.
+// name one of into's members exactly, as its json tags spell them, once, and none
+// null but a pointer's: encoding/json would read a null string as an empty one.
 func exactMembers(body []byte, into any) bool {
+	// names maps each member to whether it may be null: only a pointer's, which is
+	// how a route tells a member given as nothing from one not given.
 	names := map[string]bool{}
 
 	t := reflect.TypeOf(into)
@@ -575,7 +578,7 @@ func exactMembers(body []byte, into any) bool {
 		name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
 
 		if f.IsExported() && name != "" && name != "-" {
-			names[name] = true
+			names[name] = f.Type.Kind() == reflect.Pointer
 		}
 	}
 
@@ -600,14 +603,19 @@ func exactMembers(body []byte, into any) bool {
 		tok, err := dec.Token()
 
 		key, ok := tok.(string)
-		if err != nil || !ok || !names[key] || seen[key] {
+		if err != nil || !ok || seen[key] {
+			return false
+		}
+
+		nullable, named := names[key]
+		if !named {
 			return false
 		}
 
 		seen[key] = true
 
-		var skip json.RawMessage
-		if err := dec.Decode(&skip); err != nil {
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil || (string(value) == "null" && !nullable) {
 			return false
 		}
 	}

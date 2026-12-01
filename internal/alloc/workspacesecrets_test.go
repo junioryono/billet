@@ -37,6 +37,10 @@ func declare(t *testing.T, a *Allocator, req DeclareSecretRequest) WorkspaceSecr
 		req.By = "operator test"
 	}
 
+	if req.Scope.Kind == workspacesecret.ScopeRepository && req.ScopeName == "" {
+		req.ScopeName = "acme/test"
+	}
+
 	s, err := a.DeclareSecret(t.Context(), req)
 	if err != nil {
 		t.Fatalf("DeclareSecret %s %s: %v", req.Scope, req.Name, err)

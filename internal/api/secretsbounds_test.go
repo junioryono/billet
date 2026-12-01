@@ -112,52 +112,116 @@ func TestOnePersonsRequestsAndRecordedRefusalsAreBounded(t *testing.T) {
 	}
 }
 
-// ONE PERSON'S READS OF GITHUB ARE BOUNDED A MINUTE, however few requests carry them:
-// two declarations of 16 repositories each spend the minute's 64, and a third is
-// refused before GitHub is asked.
+// sixteen is a session of GitHub user id seeing acme, and a writer of acme/r0 to
+// acme/r15 in f, and the body of a declaration of name reaching all sixteen: 16
+// resolutions and 16 proofs, 64 reads of GitHub.
+func sixteen(t *testing.T, f *fakeSecrets, id int64) *webauth.Grant {
+	t.Helper()
+
+	f.mu.Lock()
+	f.writers[id] = map[int64]bool{}
+	for i := range 16 {
+		f.writers[id][int64(5000+i)] = true
+	}
+	f.mu.Unlock()
+
+	g := webauth.NewGrant(t.Context(), webauth.Principal{Kind: webauth.KindGitHub, Issuer: "github",
+		Subject: fmt.Sprintf("u%d", id), SubjectID: fmt.Sprint(id), SessionID: lease(int(id % 900))},
+		webauth.NewScope([]string{"acme"}, nil), now.Add(2*time.Hour))
+	t.Cleanup(g.End)
+
+	return g
+}
+
+func declareSixteen(t *testing.T, a *api.API, g *webauth.Grant, name string) int {
+	t.Helper()
+
+	repos := make([]string, 0, 16)
+	for i := range 16 {
+		repos = append(repos, fmt.Sprintf(`"acme/r%d"`, i))
+	}
+
+	code, _ := send(t, a, g, http.MethodPost, "/api/v1/secrets", "/api/v1/secrets",
+		`{"scope":"owner","env":"`+name+`","repositories":[`+strings.Join(repos, ",")+`]}`)
+
+	return code
+}
+
+// ONE PERSON'S READS OF GITHUB ARE BOUNDED AN HOUR, by what each question costs, however
+// few requests carry them: three declarations of 16 repositories spend 192 of the
+// hour's 200, a fourth is refused before GitHub is asked, and the next hour serves.
 func TestOnePersonsReadsOfGitHubAreBounded(t *testing.T) {
 	t.Parallel()
 
 	f := newFakeSecrets()
 	c := &stepClock{t: now}
 	a := secretsAPIAt(t, f, c)
-	g := seesAcme(t)
+	g := sixteen(t, f, me)
 
-	repos := make([]string, 0, 16)
-	f.writers[me] = map[int64]bool{}
-
-	for i := range 16 {
-		f.writers[me][int64(5000+i)] = true
-		repos = append(repos, fmt.Sprintf(`"acme/r%d"`, i))
-	}
-
-	declare := func(name string) int {
-		code, _ := send(t, a, g, http.MethodPost, "/api/v1/secrets", "/api/v1/secrets",
-			`{"scope":"owner","env":"`+name+`","repositories":[`+strings.Join(repos, ",")+`]}`)
-
-		return code
-	}
-
-	for _, name := range []string{"ONE", "TWO"} {
-		if code := declare(name); code != http.StatusCreated {
+	for _, name := range []string{"ONE", "TWO", "THREE"} {
+		if code := declareSixteen(t, a, g, name); code != http.StatusCreated {
 			t.Fatalf("declaration %s: %d", name, code)
 		}
 	}
 
 	asked := len(f.saw("resolve")) + len(f.saw("writer"))
 
-	if code := declare("THREE"); code != http.StatusTooManyRequests {
-		t.Errorf("a third declaration in the minute: %d, want 429", code)
+	if code := declareSixteen(t, a, g, "FOUR"); code != http.StatusTooManyRequests {
+		t.Errorf("a fourth declaration in the hour: %d, want 429", code)
 	}
 
 	if after := len(f.saw("resolve")) + len(f.saw("writer")); after != asked {
-		t.Errorf("a refused declaration asked GitHub %d times", after-asked)
+		t.Errorf("a declaration past the budget asked GitHub %d times", after-asked)
 	}
 
-	c.add(time.Minute)
+	c.add(time.Hour)
 
-	if code := declare("FOUR"); code != http.StatusCreated {
-		t.Errorf("the next minute: %d, want 201", code)
+	if code := declareSixteen(t, a, g, "FIVE"); code != http.StatusCreated {
+		t.Errorf("the next hour: %d, want 201", code)
+	}
+}
+
+// EVERYONE'S READS OF GITHUB TOGETHER ARE BOUNDED AN HOUR, at a fifth of what GitHub
+// allows an installation, whoever spends them, and a person refused by everyone's is
+// not charged for what was not asked.
+func TestEveryonesReadsOfGitHubAreBounded(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeSecrets()
+	c := &stepClock{t: now}
+	a := secretsAPIAt(t, f, c)
+
+	// FIVE PEOPLE, THREE DECLARATIONS EACH: 960 of the hour's 1000.
+	for person := range int64(5) {
+		g := sixteen(t, f, 3000+person)
+
+		for _, name := range []string{"ONE", "TWO", "THREE"} {
+			if code := declareSixteen(t, a, g, name); code != http.StatusCreated {
+				t.Fatalf("person %d's %s: %d", person, name, code)
+			}
+		}
+	}
+
+	// HALF AN HOUR ON, a sixth person is refused by everyone's hour, three times,
+	// and charged for none of it.
+	c.add(30 * time.Minute)
+
+	sixth := sixteen(t, f, 3005)
+
+	for _, name := range []string{"ONE", "TWO", "THREE"} {
+		if code := declareSixteen(t, a, sixth, name); code != http.StatusTooManyRequests {
+			t.Errorf("a sixth person past everyone's hour: %d, want 429", code)
+		}
+	}
+
+	// EVERYONE'S HOUR IS OVER and the sixth person's is not: the three they were
+	// refused cost them nothing, so three now fit in their own 200.
+	c.add(30 * time.Minute)
+
+	for _, name := range []string{"FOUR", "FIVE", "SIX"} {
+		if code := declareSixteen(t, a, sixth, name); code != http.StatusCreated {
+			t.Errorf("the sixth person's %s once everyone's hour is over: %d, want 201", name, code)
+		}
 	}
 }
 

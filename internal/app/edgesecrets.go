@@ -49,6 +49,8 @@ func proofError(err error) error {
 	switch {
 	case err == nil:
 		return nil
+	case errors.Is(err, ErrWorkspacesAppAmbiguous):
+		return err
 	case errors.Is(err, github.ErrNotAdmin) || errors.Is(err, github.ErrNoWriteAccess):
 		return api.ErrNotProved
 	case errors.Is(err, github.ErrNotCovered) || errors.Is(err, github.ErrOutsideTarget) ||
@@ -124,16 +126,10 @@ func (e *edgeSecrets) Declare(ctx context.Context, req alloc.DeclareSecretReques
 	return s, secretError(err)
 }
 
-func (e *edgeSecrets) Get(ctx context.Context, id string) (alloc.WorkspaceSecret, error) {
-	s, err := e.a.WorkspaceSecret(ctx, id)
+func (e *edgeSecrets) Get(ctx context.Context, id string) (alloc.WorkspaceSecret, []alloc.SecretRepository, error) {
+	s, reach, err := e.a.WorkspaceSecretAndReach(ctx, id)
 
-	return s, secretError(err)
-}
-
-func (e *edgeSecrets) Repositories(ctx context.Context, id string) ([]alloc.SecretRepository, error) {
-	repos, err := e.a.SecretRepositories(ctx, id)
-
-	return repos, secretError(err)
+	return s, reach, secretError(err)
 }
 
 func (e *edgeSecrets) List(ctx context.Context, scope workspacesecret.Scope, limit int,

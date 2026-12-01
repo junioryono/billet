@@ -166,7 +166,7 @@ func TestAValueSetThroughTheEdgeIsSealedAndRefusalsAreBilletsWords(t *testing.T)
 		t.Errorf("a value for a removed declaration: %v, want ErrNoSecret", err)
 	}
 
-	if _, err := e.Get(t.Context(), strings.Repeat("e", 32)); !errors.Is(err, api.ErrNoSecret) {
+	if _, _, err := e.Get(t.Context(), strings.Repeat("e", 32)); !errors.Is(err, api.ErrNoSecret) {
 		t.Errorf("an unknown declaration: %v, want ErrNoSecret", err)
 	}
 }
