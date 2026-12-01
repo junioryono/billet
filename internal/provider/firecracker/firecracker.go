@@ -1815,8 +1815,8 @@ func (p *Provider) startAndRestore(ctx context.Context, j jail, spec provider.Sp
 		return nil, err
 	}
 
-	if recorded.Unique == nil {
-		return nil, fmt.Errorf("firecracker: %s's record holds no proof that it is unique", j.id)
+	if !recorded.Unique.proved() {
+		return nil, fmt.Errorf("firecracker: %s's record holds no whole proof that it is unique", j.id)
 	}
 
 	recorded.Released = true

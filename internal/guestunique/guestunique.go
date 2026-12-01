@@ -245,6 +245,13 @@ func (b *Barrier) Unfit(ctx context.Context) string {
 		return guesthold.RefusedIdentity
 	}
 
+	// A JUDGEMENT PAST ITS BOUND judged nothing.
+	if err := ctx.Err(); err != nil {
+		b.logger.Warn("the guest could not be judged within its bound", "error", err)
+
+		return guesthold.RefusedServices
+	}
+
 	return ""
 }
 
@@ -393,6 +400,14 @@ func (b *Barrier) Prove(ctx context.Context, host, received time.Time) (guesthol
 		b.logger.Warn("snapd made a key of the device's own while the barrier ran")
 
 		return guesthold.Identity{}, guesthold.RefusedIdentity
+	}
+
+	// STILL QUIET: a socket something started while the barrier ran would be listening
+	// with nothing proved behind it, and a start of it later proves nothing.
+	if err := b.stillQuiet(ctx); err != nil {
+		b.logger.Warn("what starts a service on demand listened while the barrier ran", "error", err)
+
+		return guesthold.Identity{}, guesthold.RefusedServices
 	}
 
 	if err := ctx.Err(); err != nil {
@@ -1147,17 +1162,20 @@ func (b *Barrier) layouts(ctx context.Context) error {
 		return err
 	}
 
-	// ONE SERVER STARTED FROM THE SOCKET, ssh.service, as the reference image's does
-	// (Accept=no, measured 2026-12-01): a socket that starts a server for each connection
-	// starts one from a unit the barrier never reads. A guest without the socket answers
-	// systemd's default, no.
-	accept, err := b.output(ctx, commandBound, "systemctl", "show", "--property=Accept", "--value", "ssh.socket")
+	// ONE SERVER STARTED FROM THE SOCKET, ssh.service, as the reference image's is
+	// (Accept=no, Triggers=ssh.service, measured 2026-12-01): a socket that starts a
+	// server for each connection, or another unit, starts one the barrier never reads. A
+	// guest without the socket answers systemd's default, no, and triggers nothing.
+	shown, err := b.output(ctx, commandBound, "systemctl", "show", "--property=Accept", "--property=Triggers",
+		"ssh.socket")
 	if err != nil {
 		return fmt.Errorf("read ssh.socket: %w", err)
 	}
 
-	if strings.TrimSpace(accept) != "no" {
-		return errors.New("the SSH socket starts a server for each connection, from a unit the barrier does not read")
+	socket, err := properties(shown)
+	if err != nil || len(socket) != 1 || socket[0]["Accept"] != "no" ||
+		(socket[0]["Triggers"] != "" && socket[0]["Triggers"] != "ssh.service") {
+		return errors.New("the SSH socket starts a server the barrier does not read")
 	}
 
 	starts, err := b.execStarts(ctx, "docker.service")
@@ -1379,30 +1397,78 @@ func (b *Barrier) noOwnFiles(ctx context.Context, paths []string) error {
 		return nil
 	}
 
-	shown, err := b.output(ctx, commandBound, "systemctl", append([]string{"show", "--property=RootDirectory",
-		"--property=RootImage", "--property=BindPaths", "--property=BindReadOnlyPaths",
-		"--property=TemporaryFileSystem", "--property=MountImages"}, units...)...)
+	asked := []string{"RootDirectory", "RootImage", "BindPaths", "BindReadOnlyPaths", "TemporaryFileSystem",
+		"MountImages"}
+
+	args := []string{"show", "--property=Id"}
+	for _, property := range asked {
+		args = append(args, "--property="+property)
+	}
+
+	shown, err := b.output(ctx, commandBound, "systemctl", append(args, units...)...)
 	if err != nil {
 		return fmt.Errorf("read the units started again: %w", err)
 	}
 
-	// `Property=value` a line, a blank line between units: any value is files of its own.
-	for _, line := range strings.Split(shown, "\n") {
-		if line = strings.TrimSpace(line); line == "" {
+	blocks, err := properties(shown)
+	if err != nil {
+		return err
+	}
+
+	// EVERY UNIT ANSWERED, BY NAME, EVERY PROPERTY IN IT: a property or a unit missing is
+	// not one without files of its own.
+	if len(blocks) != len(units) {
+		return errors.New("systemd did not answer for every unit started again")
+	}
+
+	for i, block := range blocks {
+		if block["Id"] != units[i] || len(block) != len(asked)+1 {
+			return fmt.Errorf("systemd's answer for %s is not whole", units[i])
+		}
+
+		for _, property := range asked {
+			if value, ok := block[property]; !ok || value != "" {
+				return fmt.Errorf("%s has a %s of its own, or cannot be told not to", units[i], property)
+			}
+		}
+	}
+
+	return nil
+}
+
+// properties reads `systemctl show` without --value: `Property=value` a line, a blank
+// line between units, each unit's properties a map.
+func properties(shown string) ([]map[string]string, error) {
+	var (
+		blocks []map[string]string
+		block  map[string]string
+	)
+
+	for _, line := range strings.Split(strings.TrimRight(shown, "\n"), "\n") {
+		if line == "" {
+			block = nil
+
 			continue
 		}
 
 		property, value, ok := strings.Cut(line, "=")
 		if !ok || property == "" {
-			return errors.New("systemd answered what the barrier cannot read")
+			return nil, errors.New("systemd answered what the barrier cannot read")
 		}
 
-		if value != "" {
-			return fmt.Errorf("a unit started again has a %s of its own", property)
+		if block == nil {
+			block = map[string]string{}
+			blocks = append(blocks, block)
 		}
+
+		if _, twice := block[property]; twice {
+			return nil, errors.New("systemd answered a property twice")
+		}
+
+		block[property] = value
 	}
 
-	return nil
+	return blocks, nil
 }
 
 // sshdOptions is the file Ubuntu's unit reads the SSH server's options from.
@@ -1663,42 +1729,27 @@ const cameRounds = 3
 // again, and what needs it starts it in a fork whose every service is its own. Anything
 // but a service the barrier knows is refused, as it is at the start.
 func (b *Barrier) endWhatCame(ctx context.Context, judged []string) error {
-	for range cameRounds {
-		// WHAT A RESTART BROUGHT IS WAITED FOR: `systemctl restart` waits for its own job,
-		// not for those systemd added beside it, so a unit restarted with the one it
-		// requires may not have a process yet.
-		if err := b.drainJobs(ctx); err != nil {
-			return err
-		}
-
-		now, err := b.running(ctx)
+	for round := 0; ; round++ {
+		came, err := b.cameSince(ctx, judged)
 		if err != nil {
 			return err
 		}
 
-		// AN EMPTY VIEW IS NOT AN EMPTY GUEST (judge).
-		if !slices.Contains(now, systemdScope) || !slices.Contains(now, agentPath) {
-			return errors.New("the cgroup hierarchy shows neither systemd nor the agent, so what runs cannot be told")
-		}
-
-		var came []string
-
-		for _, p := range now {
-			if slices.Contains(judged, p) {
-				continue
-			}
-
-			// ONLY A SERVICE THE BARRIER KNOWS, in system.slice: never a scope, a cgroup no
-			// unit names or one it has not been measured against.
-			if !knownPath(p) {
-				return fmt.Errorf("%s came while the services started again, and the barrier does not know it", p)
-			}
-
-			came = append(came, p)
-		}
-
+		// NONE NOW: what systemd's jobs are still bringing is waited for, and looked for
+		// once more. One already there is ended first, while its own job may still run:
+		// a oneshot's start job lasts as long as it does.
 		if len(came) == 0 {
-			return nil
+			if err := b.drainJobs(ctx); err != nil {
+				return err
+			}
+
+			if came, err = b.cameSince(ctx, judged); err != nil || len(came) == 0 {
+				return err
+			}
+		}
+
+		if round == cameRounds {
+			return fmt.Errorf("units still came after %d rounds of ending them", cameRounds)
 		}
 
 		for _, p := range came {
@@ -1707,13 +1758,43 @@ func (b *Barrier) endWhatCame(ctx context.Context, judged []string) error {
 			}
 		}
 	}
-
-	return fmt.Errorf("units still came after %d rounds of ending them", cameRounds)
 }
 
-// UnfitBound bounds a golden's judgement at each greeting, below the 30 s a node gives
-// the greeting.
-const UnfitBound = 20 * time.Second
+// cameSince is every unit that runs now and was not judged at the start, and every one
+// the barrier ended that runs again, refusing one it does not know.
+func (b *Barrier) cameSince(ctx context.Context, judged []string) ([]string, error) {
+	now, err := b.running(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	// AN EMPTY VIEW IS NOT AN EMPTY GUEST (judge).
+	if !slices.Contains(now, systemdScope) || !slices.Contains(now, agentPath) {
+		return nil, errors.New("the cgroup hierarchy shows neither systemd nor the agent, so what runs cannot be told")
+	}
+
+	var came []string
+
+	for _, p := range now {
+		if slices.Contains(judged, p) && !ended[filepath.Base(p)] {
+			continue
+		}
+
+		// ONLY A SERVICE THE BARRIER KNOWS, in system.slice: never a scope, a cgroup no
+		// unit names or one it has not been measured against.
+		if !knownPath(p) {
+			return nil, fmt.Errorf("%s came while the services started again, and the barrier does not know it", p)
+		}
+
+		came = append(came, p)
+	}
+
+	return came, nil
+}
+
+// UnfitBound bounds a golden's judgement at each greeting, well below the 10 s a node
+// gives a greeting's exchange, the capture's locked one among them.
+const UnfitBound = 5 * time.Second
 
 // jobsWait bounds the wait for systemd's jobs to finish, and jobsPoll is how often they
 // are asked for.
@@ -1724,6 +1805,9 @@ const (
 
 // drainJobs waits until systemd has no job queued or running, or refuses at jobsWait.
 func (b *Barrier) drainJobs(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, jobsWait)
+	defer cancel()
+
 	begun := time.Now()
 
 	for waited := time.Duration(0); ; waited += jobsPoll {
@@ -2257,6 +2341,8 @@ func (b *Barrier) newcomers(ctx context.Context, names []string, settled uint64)
 		return errors.New("the cgroup hierarchy shows neither systemd nor the agent, so what runs cannot be told")
 	}
 
+	var came []string
+
 	for _, p := range now {
 		if slices.Contains(names, p) {
 			continue
@@ -2292,9 +2378,12 @@ func (b *Barrier) newcomers(ctx context.Context, names []string, settled uint64)
 		if err != nil || started == 0 || started < (settled+1)*uint64(tick/time.Microsecond) {
 			return fmt.Errorf("%s was started before the bus and systemd were the fork's, or when cannot be told", name)
 		}
+
+		came = append(came, p)
 	}
 
-	return nil
+	// A NEWCOMER SEES THE FILES THE BARRIER MADE, as every unit started again does.
+	return b.noOwnFiles(ctx, came)
 }
 
 // stillActive refuses unless every unit started again, but those ended, is running.

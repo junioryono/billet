@@ -52,6 +52,11 @@ type aGuest struct {
 	// many commands systemd's jobs go on for; a unit of during runs only once they end.
 	sockets  map[string]string
 	jobsLeft int
+	// holdJobs keeps a job queued until a unit of during is stopped, as a oneshot's start
+	// job lasts as long as it does; stopped is every golden unit stopped and not started
+	// again, which runs no more.
+	holdJobs bool
+	stopped  map[string]bool
 	// killed is every pid the barrier killed, and kill a test's own kill, if it has one.
 	killed []int
 	kill   func(pid int, same func() bool) error
@@ -251,7 +256,7 @@ func newGuest(t *testing.T) *aGuest {
 				return slices.Clone(goldenUnits), nil
 			}
 
-			now := slices.Clone(goldenUnits)
+			now := slices.DeleteFunc(slices.Clone(goldenUnits), func(p string) bool { return g.stopped[filepath.Base(p)] })
 			if g.jobsLeft == 0 {
 				now = append(now, g.during...)
 			}
@@ -366,12 +371,32 @@ func (g *aGuest) output(_ context.Context, bound time.Duration, name string, arg
 		}
 
 		g.sockets[args[1]] = map[string]string{"stop": "inactive", "start": "active"}[args[0]]
-	case line == "systemctl show --property=Accept --value ssh.socket":
-		return "no\n", nil
+	case line == "systemctl show --property=Accept --property=Triggers ssh.socket":
+		return "Accept=no\nTriggers=ssh.service\n", nil
+	case name == "systemctl" && len(args) > 8 && args[0] == "show" && args[1] == "--property=Id":
+		// EVERY UNIT ASKED, every property empty, as systemd answers a unit with no files
+		// of its own.
+		blocks := make([]string, 0, len(args)-8)
+		for _, unit := range args[8:] {
+			blocks = append(blocks, "Id="+unit+"\nRootDirectory=\nRootImage=\nBindPaths=\nBindReadOnlyPaths=\n"+
+				"TemporaryFileSystem=\nMountImages=\n")
+		}
+
+		return strings.Join(blocks, "\n"), nil
 	case line == "systemctl list-jobs --no-legend --no-pager":
-		if jobs > 0 {
+		g.mu.Lock()
+		held := g.holdJobs
+		g.mu.Unlock()
+
+		if jobs > 0 || held {
 			return "7 systemd-networkd-wait-online.service start running\n", nil
 		}
+	case name == "systemctl" && len(args) == 3 && args[0] == "stop" && args[1] == "--no-block":
+		g.mu.Lock()
+		if slices.ContainsFunc(g.during, func(p string) bool { return filepath.Base(p) == args[2] }) {
+			g.holdJobs = false
+		}
+		g.mu.Unlock()
 	case line == "/usr/sbin/sshd -T":
 		// THE KEYS IT WOULD LOAD, its defaults: those under /etc/ssh, as the guest names
 		// them.
@@ -412,6 +437,12 @@ func (g *aGuest) output(_ context.Context, bound time.Duration, name string, arg
 		if !g.endless {
 			g.during = slices.DeleteFunc(g.during, func(p string) bool { return filepath.Base(p) == args[1] })
 		}
+
+		if g.stopped == nil {
+			g.stopped = map[string]bool{}
+		}
+
+		g.stopped[args[1]] = true
 		g.mu.Unlock()
 
 		// THE WAITED STOP IS WHAT HANGS on the golden's work, so the kill comes first.
@@ -587,7 +618,7 @@ func TestAForkThatPassesHoldsNothingOfItsGoldens(t *testing.T) {
 			files(unit), "systemctl show --property=EnvironmentFiles --value " + unit}
 	}
 	layouts := slices.Concat(sshUnit("ssh.service"), sshUnit("sshd.service"),
-		[]string{"systemctl show-environment", "/usr/sbin/sshd -T", "systemctl show --property=Accept --value ssh.socket",
+		[]string{"systemctl show-environment", "/usr/sbin/sshd -T", "systemctl show --property=Accept --property=Triggers ssh.socket",
 			execStart("docker.service"), files("docker.service")})
 
 	wantRan := slices.Concat(
@@ -600,14 +631,16 @@ func TestAForkThatPassesHoldsNothingOfItsGoldens(t *testing.T) {
 			"systemctl reset-failed snapd.service"},
 		again("systemd-journald.service"), again("systemd-networkd.service"), again("systemd-timesyncd.service"),
 		[]string{"systemctl list-jobs --no-legend --no-pager",
-			"systemctl show --property=RootDirectory --property=RootImage --property=BindPaths " +
+			"systemctl show --property=Id --property=RootDirectory --property=RootImage --property=BindPaths " +
 				"--property=BindReadOnlyPaths --property=TemporaryFileSystem --property=MountImages cron.service " +
 				"dbus.service rsyslog.service snapd.service systemd-journald.service systemd-networkd.service " +
 				"systemd-timesyncd.service"},
 		[]string{"set the clock", active("cron.service"), active("dbus.service"), active("rsyslog.service"),
 			active("systemd-journald.service"), active("systemd-networkd.service"), active("systemd-timesyncd.service")},
 		layouts,
-		[]string{"/usr/sbin/sshd -T", busctl, keygen("ecdsa"), keygen("ed25519")},
+		[]string{"/usr/sbin/sshd -T", busctl, keygen("ecdsa"), keygen("ed25519"),
+			"systemctl show --property=ActiveState --value podman.socket",
+			"systemctl show --property=ActiveState --value snapd.socket"},
 	)
 	if !slices.Equal(g.ran, wantRan) {
 		t.Errorf("ran\n%s\nwant\n%s", strings.Join(g.ran, "\n"), strings.Join(wantRan, "\n"))
@@ -880,8 +913,27 @@ func TestAUnitThatCameWhileTheBarrierRanIsDated(t *testing.T) {
 		}
 	}
 
-	// ONE SYSTEMD PLACES ELSEWHERE is not the unit the barrier found.
+	// ONE WITH FILES OF ITS OWN sees an identity the barrier did not make.
 	g := newGuest(t)
+	g.appear = []string{"system.slice/apt-daily.service"}
+	g.startedAt = map[string]uint64{"apt-daily.service": 1_000_500_000}
+
+	own := g.b.output
+	g.b.output = func(ctx context.Context, bound time.Duration, cmd string, args ...string) (string, error) {
+		if len(args) > 8 && args[1] == "--property=Id" && args[8] == "apt-daily.service" {
+			return "Id=apt-daily.service\nRootDirectory=\nRootImage=\nBindPaths=/srv/id:/etc/machine-id\n" +
+				"BindReadOnlyPaths=\nTemporaryFileSystem=\nMountImages=\n", nil
+		}
+
+		return own(ctx, bound, cmd, args...)
+	}
+
+	if refusal := g.prove(t); refusal != guesthold.RefusedServices {
+		t.Errorf("a unit that came with files of its own: Prove = %q, want %q", refusal, guesthold.RefusedServices)
+	}
+
+	// ONE SYSTEMD PLACES ELSEWHERE is not the unit the barrier found.
+	g = newGuest(t)
 	g.appear = []string{"system.slice/apt-daily.service"}
 	g.startedAt = map[string]uint64{"apt-daily.service": 1_000_500_000}
 
@@ -911,6 +963,7 @@ func TestWhatCameWhileTheServicesStartedIsEnded(t *testing.T) {
 
 	g := newGuest(t)
 	g.during = []string{came}
+	g.cgroup(t, came)
 
 	if refusal := g.prove(t); refusal != "" {
 		t.Fatalf("a fork whose networkd brought its wait-online back: Prove refused %q", refusal)
@@ -923,9 +976,52 @@ func TestWhatCameWhileTheServicesStartedIsEnded(t *testing.T) {
 		t.Errorf("the barrier ran %v, want what came ended after the last restart", g.ran)
 	}
 
-	killed, err := os.ReadFile(g.b.path(cgroupRoot + "/" + came + "/cgroup.kill"))
-	if err == nil && string(killed) != "1" {
-		t.Errorf("what came was not killed whole: cgroup.kill holds %q", killed)
+	if killed, err := os.ReadFile(g.b.path(cgroupRoot + "/" + came + "/cgroup.kill")); err != nil || string(killed) != "1" {
+		t.Errorf("what came was not killed whole: cgroup.kill holds %q (%v)", killed, err)
+	}
+
+	// A ONESHOT THAT CAME, ITS START JOB LASTING AS LONG AS IT DOES, is ended while the
+	// job runs rather than waited for.
+	g = newGuest(t)
+	g.during = []string{came}
+	g.holdJobs = true
+
+	if refusal := g.prove(t); refusal != "" {
+		t.Fatalf("a oneshot that came, its job running: Prove refused %q", refusal)
+	}
+
+	if !slices.Contains(g.ran, "systemctl stop --no-block systemd-networkd-wait-online.service") {
+		t.Errorf("a oneshot that came, its job running, was not ended: the barrier ran %v", g.ran)
+	}
+
+	// A UNIT THE BARRIER ENDED THAT A LATER RESTART BRINGS BACK is ended again.
+	g = newGuest(t)
+
+	again := g.b.output
+	g.b.output = func(ctx context.Context, bound time.Duration, cmd string, args ...string) (string, error) {
+		if strings.Join(append([]string{cmd}, args...), " ") == "systemctl restart systemd-timesyncd.service" {
+			g.mu.Lock()
+			delete(g.stopped, "snapd.service")
+			g.mu.Unlock()
+		}
+
+		return again(ctx, bound, cmd, args...)
+	}
+
+	if refusal := g.prove(t); refusal != "" {
+		t.Fatalf("a fork whose ended snapd came back: Prove refused %q", refusal)
+	}
+
+	ends := 0
+
+	for _, line := range g.ran {
+		if line == "systemctl stop --no-block snapd.service" {
+			ends++
+		}
+	}
+
+	if ends != 2 {
+		t.Errorf("an ended unit that came back was ended %d times, want 2", ends)
 	}
 
 	for name, unit := range map[string]string{
@@ -1068,6 +1164,25 @@ func TestTheGoldenQuietsTheOnDemandSockets(t *testing.T) {
 
 	if _, err := os.Stat(g.b.path(MarkerPath)); err != nil {
 		t.Fatalf("the fork was not marked unique: %v", err)
+	}
+
+	// A SOCKET SOMETHING STARTS WHILE THE BARRIER RUNS refuses the fork: it would listen
+	// with nothing proved behind it.
+	g = newGuest(t)
+
+	listen := g.b.output
+	g.b.output = func(ctx context.Context, bound time.Duration, cmd string, args ...string) (string, error) {
+		if strings.Join(append([]string{cmd}, args...), " ") == "systemctl restart cron.service" {
+			g.mu.Lock()
+			g.sockets = map[string]string{"snapd.socket": "active"}
+			g.mu.Unlock()
+		}
+
+		return listen(ctx, bound, cmd, args...)
+	}
+
+	if refusal := g.prove(t); refusal != guesthold.RefusedServices {
+		t.Errorf("a socket started while the barrier ran: Prove = %q, want %q", refusal, guesthold.RefusedServices)
 	}
 
 	g = newGuest(t)
@@ -1257,23 +1372,36 @@ func TestWhatTheDaemonsWouldLoadIsAccountedFor(t *testing.T) {
 			during(g, func() { write(g, "/etc/hosts", "127.0.1.1 billet-guest\n") })
 		}, guesthold.RefusedIdentity},
 		"an SSH server started for each connection": {func(g *aGuest) {
-			answer(g, "systemctl show --property=Accept --value ssh.socket", "yes\n")
+			answer(g, "systemctl show --property=Accept --property=Triggers ssh.socket",
+				"Accept=yes\nTriggers=ssh.service\n")
 		}, guesthold.RefusedIdentity},
-		"a unit started again with paths bound of its own": {func(g *aGuest) {
-			answer(g, "systemctl show --property=RootDirectory --property=RootImage --property=BindPaths "+
-				"--property=BindReadOnlyPaths --property=TemporaryFileSystem --property=MountImages cron.service "+
-				"dbus.service rsyslog.service snapd.service systemd-journald.service systemd-networkd.service "+
-				"systemd-timesyncd.service", "RootDirectory=\nBindPaths=\n\nRootDirectory=\n"+
-				"BindReadOnlyPaths=/srv/id:/etc/machine-id\n")
+		"an SSH socket that starts another unit": {func(g *aGuest) {
+			answer(g, "systemctl show --property=Accept --property=Triggers ssh.socket",
+				"Accept=no\nTriggers=other-ssh.service\n")
 		}, guesthold.RefusedIdentity},
-		"units started again, as systemd lists them": {func(g *aGuest) {
-			answer(g, "systemctl show --property=RootDirectory --property=RootImage --property=BindPaths "+
-				"--property=BindReadOnlyPaths --property=TemporaryFileSystem --property=MountImages cron.service "+
-				"dbus.service rsyslog.service snapd.service systemd-journald.service systemd-networkd.service "+
-				"systemd-timesyncd.service", "RootDirectory=\nBindPaths=\n\nRootDirectory=\nMountImages=\n")
+		"no SSH socket": {func(g *aGuest) {
+			answer(g, "systemctl show --property=Accept --property=Triggers ssh.socket", "Accept=no\nTriggers=\n")
 		}, ""},
+		"a unit started again with paths bound of its own": {func(g *aGuest) {
+			answer(g, "systemctl show --property=Id --property=RootDirectory --property=RootImage --property=BindPaths "+
+				"--property=BindReadOnlyPaths --property=TemporaryFileSystem --property=MountImages cron.service "+
+				"dbus.service rsyslog.service snapd.service systemd-journald.service systemd-networkd.service "+
+				"systemd-timesyncd.service", "Id=cron.service\nRootDirectory=\nRootImage=\nBindPaths=\nBindReadOnlyPaths=\nTemporaryFileSystem=\nMountImages=\n\nId=dbus.service\nRootDirectory=\nRootImage=\nBindPaths=\nBindReadOnlyPaths=\nTemporaryFileSystem=\nMountImages=\n\nId=rsyslog.service\nRootDirectory=\nRootImage=\nBindPaths=\nBindReadOnlyPaths=\nTemporaryFileSystem=\nMountImages=\n\nId=snapd.service\nRootDirectory=\nRootImage=\nBindPaths=\nBindReadOnlyPaths=\nTemporaryFileSystem=\nMountImages=\n\nId=systemd-journald.service\nRootDirectory=\nRootImage=\nBindPaths=\nBindReadOnlyPaths=\nTemporaryFileSystem=\nMountImages=\n\nId=systemd-networkd.service\nRootDirectory=\nRootImage=\nBindPaths=\nBindReadOnlyPaths=/srv/id:/etc/machine-id\nTemporaryFileSystem=\nMountImages=\n\nId=systemd-timesyncd.service\nRootDirectory=\nRootImage=\nBindPaths=\nBindReadOnlyPaths=\nTemporaryFileSystem=\nMountImages=\n")
+		}, guesthold.RefusedIdentity},
+		"a unit started again that systemd does not answer for": {func(g *aGuest) {
+			answer(g, "systemctl show --property=Id --property=RootDirectory --property=RootImage --property=BindPaths "+
+				"--property=BindReadOnlyPaths --property=TemporaryFileSystem --property=MountImages cron.service "+
+				"dbus.service rsyslog.service snapd.service systemd-journald.service systemd-networkd.service "+
+				"systemd-timesyncd.service", "Id=cron.service\nRootDirectory=\nRootImage=\nBindPaths=\nBindReadOnlyPaths=\nTemporaryFileSystem=\nMountImages=\n\nId=dbus.service\nRootDirectory=\nRootImage=\nBindPaths=\nBindReadOnlyPaths=\nTemporaryFileSystem=\nMountImages=\n\nId=rsyslog.service\nRootDirectory=\nRootImage=\nBindPaths=\nBindReadOnlyPaths=\nTemporaryFileSystem=\nMountImages=\n\nId=snapd.service\nRootDirectory=\nRootImage=\nBindPaths=\nBindReadOnlyPaths=\nTemporaryFileSystem=\nMountImages=\n\nId=systemd-journald.service\nRootDirectory=\nRootImage=\nBindPaths=\nBindReadOnlyPaths=\nTemporaryFileSystem=\nMountImages=\n\nId=systemd-networkd.service\nRootDirectory=\nRootImage=\nBindPaths=\nBindReadOnlyPaths=\nTemporaryFileSystem=\nMountImages=\n")
+		}, guesthold.RefusedIdentity},
+		"an answer missing a property": {func(g *aGuest) {
+			answer(g, "systemctl show --property=Id --property=RootDirectory --property=RootImage --property=BindPaths "+
+				"--property=BindReadOnlyPaths --property=TemporaryFileSystem --property=MountImages cron.service "+
+				"dbus.service rsyslog.service snapd.service systemd-journald.service systemd-networkd.service "+
+				"systemd-timesyncd.service", "Id=cron.service\nRootDirectory=\nRootImage=\nBindPaths=\nBindReadOnlyPaths=\nTemporaryFileSystem=\nMountImages=\n\nId=dbus.service\nRootDirectory=\nRootImage=\nDescription=\nBindReadOnlyPaths=\nTemporaryFileSystem=\nMountImages=\n\nId=rsyslog.service\nRootDirectory=\nRootImage=\nBindPaths=\nBindReadOnlyPaths=\nTemporaryFileSystem=\nMountImages=\n\nId=snapd.service\nRootDirectory=\nRootImage=\nBindPaths=\nBindReadOnlyPaths=\nTemporaryFileSystem=\nMountImages=\n\nId=systemd-journald.service\nRootDirectory=\nRootImage=\nBindPaths=\nBindReadOnlyPaths=\nTemporaryFileSystem=\nMountImages=\n\nId=systemd-networkd.service\nRootDirectory=\nRootImage=\nBindPaths=\nBindReadOnlyPaths=\nTemporaryFileSystem=\nMountImages=\n\nId=systemd-timesyncd.service\nRootDirectory=\nRootImage=\nBindPaths=\nBindReadOnlyPaths=\nTemporaryFileSystem=\nMountImages=\n")
+		}, guesthold.RefusedIdentity},
 		"an answer the barrier cannot read": {func(g *aGuest) {
-			answer(g, "systemctl show --property=RootDirectory --property=RootImage --property=BindPaths "+
+			answer(g, "systemctl show --property=Id --property=RootDirectory --property=RootImage --property=BindPaths "+
 				"--property=BindReadOnlyPaths --property=TemporaryFileSystem --property=MountImages cron.service "+
 				"dbus.service rsyslog.service snapd.service systemd-journald.service systemd-networkd.service "+
 				"systemd-timesyncd.service", "a line\n")
@@ -1367,6 +1495,24 @@ func TestTheLastViewIsTheGuestsToo(t *testing.T) {
 
 	if refusal := g.prove(t); refusal != guesthold.RefusedServices {
 		t.Errorf("an empty last view: Prove = %q, want %q", refusal, guesthold.RefusedServices)
+	}
+}
+
+// A GOLDEN'S JUDGEMENT PAST ITS BOUND JUDGED NOTHING.
+func TestAJudgementPastItsBoundIsUnfit(t *testing.T) {
+	t.Parallel()
+
+	g := newGuest(t)
+
+	if why := g.b.Unfit(t.Context()); why != "" {
+		t.Fatalf("a fit golden: Unfit = %q", why)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	if why := g.b.Unfit(ctx); why != guesthold.RefusedServices {
+		t.Errorf("a judgement past its bound: Unfit = %q, want %q", why, guesthold.RefusedServices)
 	}
 }
 

@@ -348,6 +348,12 @@ func (p *Provider) restoreInto(
 		return nil, err
 	}
 
+	// NOT YET RELEASED, as a record this restore claimed is until it releases: one that
+	// says otherwise is not this restore's.
+	if recorded.Released || recorded.Unique != nil {
+		return nil, fmt.Errorf("firecracker: %s's record says it was proved or released before this restore did", j.id)
+	}
+
 	recorded.Unique = &uniqueRecord{MachineID: id.MachineID, HostKeys: id.HostKeys, Hostname: id.Hostname,
 		Docker: id.Docker}
 

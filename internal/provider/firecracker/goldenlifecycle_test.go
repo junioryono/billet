@@ -782,6 +782,47 @@ func TestARecordGoneFromUnderARestoreIsNotWrittenBack(t *testing.T) {
 	}
 }
 
+// A RECORD THAT SAYS A FORK WAS RELEASED BEFORE ITS RESTORE RELEASED IT is not this
+// restore's: its proof is not written into it, and the fork is never released.
+func TestARecordReleasedBeforeTheRestoreIsNotItsOwn(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	publish(t, h, "gold-1", 0o444)
+
+	h.hold.mu.Lock()
+	h.hold.whileProving = func(string) {
+		j := h.p.jailFor(theInstance)
+
+		res, err := resourcesOf(j)
+		if err != nil {
+			t.Error(err)
+
+			return
+		}
+
+		res.Released = true
+		if err := h.p.writeResources(j, res); err != nil {
+			t.Error(err)
+		}
+	}
+	h.hold.mu.Unlock()
+
+	h.mu.Lock()
+	h.onJailer = func(id string) { h.serveVMM(t, id) }
+	h.mu.Unlock()
+
+	if _, err := h.p.Restore(t.Context(), aRestoreSpec(), "gold-1", h.theEvidence(t)); err == nil {
+		t.Fatal("a restore whose record already said released succeeded")
+	}
+
+	for _, e := range h.hold.events() {
+		if strings.HasPrefix(e, "released ") {
+			t.Errorf("a fork whose record already said released was released: %v", h.hold.events())
+		}
+	}
+}
+
 // A RELEASE WHOSE GUEST CANNOT BE REACHED ENDS WITH ITS CALLER: nothing was written, so
 // a caller that gave up while every dial failed is a fork never released, and is not
 // waited on for the release's own bound.

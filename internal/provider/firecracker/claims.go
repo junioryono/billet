@@ -503,6 +503,11 @@ type uniqueRecord struct {
 	Docker    string `json:"docker"`
 }
 
+// proved reports whether u is a whole proof: present, every digest in it.
+func (u *uniqueRecord) proved() bool {
+	return u != nil && u.MachineID != "" && u.HostKeys != "" && u.Hostname != "" && u.Docker != ""
+}
+
 // claimResources takes everything the host allocates for one microVM and records it
 // in the jail, in the order that leaves nothing unrecoverable.
 //

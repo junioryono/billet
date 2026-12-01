@@ -1250,14 +1250,32 @@ func TestAForkNeverRecordedReleasedIsRestoredAfresh(t *testing.T) {
 		t.Fatalf("a launched fork's record holds proof %v (%v), want it recorded", res.Unique, err)
 	}
 
-	res.Unique, res.CheckoutDevice, res.CheckoutMarked = nil, "", false
-	if err := h.p.writeResources(j, res); err != nil {
-		t.Fatal(err)
-	}
+	for name, proof := range map[string]*uniqueRecord{"no proof": nil, "an empty proof": {}} {
+		res.Unique, res.CheckoutDevice, res.CheckoutMarked = proof, "", false
+		if err := h.p.writeResources(j, res); err != nil {
+			t.Fatal(err)
+		}
 
-	if _, err := h.p.LaunchWorkspace(t.Context(), aCheckoutSpec(t), "gold-1", want); err == nil ||
-		!strings.Contains(err.Error(), "never recorded released") {
-		t.Fatalf("a re-ask of a fork never recorded unique = %v, want it ended", err)
+		if _, err := h.p.LaunchWorkspace(t.Context(), aCheckoutSpec(t), "gold-1", want); err == nil ||
+			!errors.Is(err, errNeverProved) {
+			t.Fatalf("a re-ask of a fork recorded with %s = %v, want it ended", name, err)
+		}
+
+		if _, found, err := h.p.Find(t.Context(), theInstance); err != nil || found {
+			t.Fatalf("after the re-ask of a fork with %s it is found %t (%v), want it ended", name, found, err)
+		}
+
+		if after, err := resourcesOf(j); err != nil || after.CheckoutDevice != "" {
+			t.Errorf("a fork with %s was given its checkout: %q (%v)", name, after.CheckoutDevice, err)
+		}
+
+		if _, err := launchWorkspace(t, h, aCheckoutSpec(t), want); err != nil {
+			t.Fatalf("the launch after the fork with %s was ended: %v", name, err)
+		}
+
+		if res, err = resourcesOf(j); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
