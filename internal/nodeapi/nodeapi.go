@@ -186,7 +186,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 63
+	Version = 64
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -834,6 +834,19 @@ const (
 	// the field, and its guest is told no URLs, which an application learns from its own
 	// requests instead. Nothing else on the wire changes shape. MinVersion does not move.
 	VersionPreviewURLs = 63
+
+	// VersionStartOnStore is the version from which a workspace's start refused because
+	// its node is on another store, or cannot say which, answers that it cannot tell, or
+	// that its VMM is gone with the checkout kept when no instance is there, and never
+	// that nothing started (#1085): a node at VersionWorkspaceStore answered nothing
+	// started, and a create asked again after an earlier attempt had attached the
+	// checkout was failed and its checkout discarded.
+	//
+	// REFUSED, NEVER REPORTED: a workspace's launch, fork and resume go only to a process
+	// at this version, and a workspace is placed only on a host registered at it
+	// (alloc.WorkspaceWireVersion, which a test holds equal). Nothing on the wire changes
+	// shape. MinVersion does not move.
+	VersionStartOnStore = 64
 )
 
 // Range is the span of wire versions a build speaks, inclusive at both ends.
