@@ -17,6 +17,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 
 - **The engine is a seam and the invariants are not.**
 - **Every write transaction begins IMMEDIATE, and that is not tuning.**
+- **A PostgreSQL write begins READ COMMITTED in its BEGIN, whatever the server's default (#1052).**
 - **The writer slot is observed from inside `DB.Tx`, and the observer must return at once.**
 - **A ledger writer reaches no network.**
 - **A PostgreSQL recovery crosses its own fence with `OpenPostgresRecovery`, and the archive's PostgreSQL reads are peeks, not opens (`pgpeek.go`, #19).**

@@ -376,6 +376,13 @@ var isInterrupt = func(err error) bool {
 	return serr.Code()&0xff == sqliteInterrupt
 }
 
+// writeTxOptions is nil: SQLite has one isolation level, and BEGIN IMMEDIATE
+// takes the write lock at the BEGIN, before the transaction's first read, so its
+// snapshot is always taken under the lock and is never older than the writer it
+// waited behind. modernc.org/sqlite (v1.56.0) ignores an isolation level it is
+// handed, so stating one here would only look as if it did something.
+func (*sqliteBackend) writeTxOptions() *sql.TxOptions { return nil }
+
 // beginWrite has nothing to do, and that is a property of the DSN rather than an
 // omission: _txlock=immediate means BeginTx has already issued BEGIN IMMEDIATE
 // and taken SQLite's single write lock. There is no window between the BEGIN and

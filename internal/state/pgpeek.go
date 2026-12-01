@@ -399,9 +399,9 @@ func PostgresWriterBarrier(ctx context.Context, dsn DSN) error {
 }
 
 // holdWriterLock takes the writer's advisory lock in a transaction and rolls it
-// back, which is how the lock is given back.
+// back, which is how the lock is given back. It begins as a write does.
 func holdWriterLock(ctx context.Context, be *postgresBackend, w *sql.DB) error {
-	tx, err := w.BeginTx(ctx, nil)
+	tx, err := w.BeginTx(ctx, be.writeTxOptions())
 	if err != nil {
 		return err
 	}

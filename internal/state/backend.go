@@ -118,6 +118,11 @@ type backend interface {
 	// must survive being reported.
 	isCancellation(err error) bool
 
+	// writeTxOptions is how a write transaction begins, before beginWrite runs in
+	// it: nil for the engine's own BEGIN, or the options an engine must state
+	// rather than inherit from a server or session default.
+	writeTxOptions() *sql.TxOptions
+
 	// beginWrite runs inside a freshly begun write transaction, before anything
 	// else, and is what makes that transaction the only writer.
 	//
