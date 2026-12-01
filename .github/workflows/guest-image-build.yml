@@ -293,9 +293,11 @@ jobs:
       # mount of the tmpfs this job made, wherever a build bound it (a trial killed
       # before its traps leaves its bind, which outlives the mount it came from),
       # deepest first, and then its directory. Nothing this job did not make. What
-      # cannot be unmounted, or cannot be told to be, fails the step. findmnt lists a
-      # bind of a directory of the tmpfs under its source, and mountpoint answers 32
-      # for a directory that is not one (util-linux, ubuntu:24.04, 2026-11-30).
+      # cannot be unmounted, or cannot be told to be, fails the step: the mount table
+      # is read whole, and a read that fails is could-not-tell, never "none left".
+      # findmnt lists a bind of a directory of the tmpfs under its source, writes a
+      # space in a path as \x20, and mountpoint answers 32 for a directory that is not
+      # one (util-linux, ubuntu:24.04, 2026-11-30).
       - name: Remove the GitHub API token
         if: always()
         run: |
@@ -304,10 +306,20 @@ jobs:
           dir=${TOKEN_DIR:-}
           [ -n "$dir" ] || exit 0
           src=billet-guest-api-token-${dir##*.}
-          { findmnt -rn -o TARGET -S "$src" || true; } | sort -r | while IFS= read -r target; do
-            [ -z "$target" ] || sudo umount "$target" || true
+          # theirs prints the targets of SRC's mounts in TABLE, as findmnt -r wrote them.
+          theirs() { awk -v s="$src" '$2 == s || index($2, s "[") == 1 { print $1 }' <<<"$1"; }
+          if ! table=$(findmnt -rn -o TARGET,SOURCE); then
+            echo "could not read the mount table, so whether GitHub's API token is still mounted is not known" >&2
+            exit 1
+          fi
+          theirs "$table" | sort -r | while IFS= read -r target; do
+            sudo umount -- "$(printf '%b' "$target")" || true
           done
-          if findmnt -rn -S "$src" >/dev/null; then
+          if ! table=$(findmnt -rn -o TARGET,SOURCE); then
+            echo "could not read the mount table again, so whether GitHub's API token is still mounted is not known" >&2
+            exit 1
+          fi
+          if [ -n "$(theirs "$table")" ]; then
             echo "could not unmount every mount of $src, which hold GitHub's API token" >&2
             exit 1
           fi

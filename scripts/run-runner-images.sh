@@ -362,7 +362,8 @@ prepare_github_api_credentials() {
 environment_digest() {
 	local digest
 	digest=$(target exec cksum /etc/environment) || return 1
-	printf '%s\n' "$digest" | grep -Eqx '[0-9]+ [0-9]+ /etc/environment' || return 1
+	# THE WHOLE ANSWER, one line: grep -x would take any one line of several.
+	[[ $digest =~ ^[0-9]+\ [0-9]+\ /etc/environment$ ]] || return 1
 	printf '%s\n' "$digest"
 }
 

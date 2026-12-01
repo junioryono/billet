@@ -203,9 +203,11 @@ def dsc_whole(body):
     again rather than refused once."""
     if not signed_whole(body):
         return False
+    # DECODED AS IT IS, never with replacements: a byte that is not UTF-8 in a .dsc
+    # is a cut or a corruption, asked for again.
     try:
-        dsc_files(body.decode("utf-8", "replace"))
-    except Failure:
+        dsc_files(body.decode("utf-8"))
+    except (Failure, UnicodeDecodeError):
         return False
     return True
 
@@ -252,16 +254,24 @@ def file_sha256(path):
     return digest.hexdigest()
 
 
+SHA256_ROW = re.compile(r"^[ \t]+([0-9a-f]{64})[ \t]+([0-9]+)[ \t]+(\S+)[ \t]*$")
+
+
 def dsc_files(text):
-    """The (sha256, size, name) of each file a .dsc's Checksums-Sha256 names."""
+    """The (sha256, size, name) of each file a .dsc's Checksums-Sha256 names. A
+    field's continuation line starts with a space or a tab, as Debian's own parser
+    reads one, and each row is a digest, a length and a name, or the .dsc is not
+    one this can trust to say what its source is."""
     files, inside = [], False
     for line in text.splitlines():
         if line.startswith("Checksums-Sha256:"):
             inside = True
             continue
-        if inside and line.startswith(" "):
-            sha, size, name = line.split()
-            files.append((sha, int(size), name))
+        if inside and line[:1] in (" ", "\t"):
+            row = SHA256_ROW.match(line)
+            if not row:
+                raise Failure(f"the .dsc has a Checksums-Sha256 row this cannot read: {line.strip()[:80]!r}")
+            files.append((row.group(1), int(row.group(2)), row.group(3)))
             continue
         inside = False
     if not files:

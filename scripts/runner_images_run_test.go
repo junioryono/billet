@@ -68,6 +68,8 @@ exec)
 		# cut short after the length's first digit under BILLET_TEST_CKSUM=cut.
 		set -- $(cksum <"$BILLET_TEST_ROOT/etc/environment")
 		if [ "${BILLET_TEST_CKSUM:-}" = cut ]; then echo "$1 $(printf %s "$2" | head -c 1)"; exit 0; fi
+		# AND TWICE, as an answer one line of which is whole.
+		[ "${BILLET_TEST_CKSUM:-}" != twice ] || echo "$1 $2 /etc/environment"
 		echo "$1 $2 /etc/environment"
 		exit 0
 	fi

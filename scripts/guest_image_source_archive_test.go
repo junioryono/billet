@@ -46,7 +46,7 @@ type sourceServer struct {
 type onceAnswer struct {
 	status int
 	body   string
-	// held declares the body's length, sends it, and then holds the answer open.
+	// held declares the body's length and sends none of it, holding the answer open.
 	held bool
 }
 
@@ -95,21 +95,19 @@ func newSourceServer(t *testing.T) *sourceServer {
 			return
 		}
 		if answered {
-			length := len(first.body)
-			if first.held {
-				length *= 2
-			}
-			w.Header().Set("Content-Length", strconv.Itoa(length))
+			w.Header().Set("Content-Length", strconv.Itoa(len(first.body)))
 			w.WriteHeader(first.status)
-			fmt.Fprint(w, first.body)
-			if first.held {
-				if err := http.NewResponseController(w).Flush(); err != nil {
-					return
-				}
-				select {
-				case <-r.Context().Done():
-				case <-release:
-				}
+			if !first.held {
+				fmt.Fprint(w, first.body)
+
+				return
+			}
+			if err := http.NewResponseController(w).Flush(); err != nil {
+				return
+			}
+			select {
+			case <-r.Context().Done():
+			case <-release:
 			}
 
 			return
@@ -183,8 +181,8 @@ func (s *sourceServer) answerOnce(path string, status int, body string) {
 	s.once[path] = onceAnswer{status: status, body: body}
 }
 
-// answerOnceHeld makes PATH's next answer STATUS with the first half of a body it
-// declares whole, and then nothing until the client goes.
+// answerOnceHeld makes PATH's next answer STATUS, declaring BODY's length and
+// sending none of it until the client goes.
 func (s *sourceServer) answerOnceHeld(path string, status int, body string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1133,8 +1131,10 @@ func TestAPartIsRefusedBeforeItIsRead(t *testing.T) {
 	fx.srv.mu.Lock()
 	body := fx.srv.files[dsc]
 	fx.srv.mu.Unlock()
+	// NO BYTE OF EITHER BODY IS SENT: a read before the status was judged would wait
+	// out the socket's timeout, on the description's path and the tarball's alike.
 	fx.srv.answerOnceHeld(dsc, http.StatusPartialContent, body)
-	fx.srv.answerOnce(orig, http.StatusOK, "hello upst")
+	fx.srv.answerOnceHeld(orig, http.StatusPartialContent, "hello upstream")
 	began := time.Now()
 	out, output, ok := fx.runInto(t, "6.1.155", filepath.Join(t.TempDir(), "sources"), "BILLET_SOURCES_TIMEOUT=30")
 	// A GUARD, NOT THE CONDITION: a part read before its status was judged would sit
@@ -1152,6 +1152,67 @@ func TestAPartIsRefusedBeforeItIsRead(t *testing.T) {
 		if asked := fx.srv.timesAsked(path); asked != 2 {
 			t.Errorf("%s was asked for %d times, want 2", path, asked)
 		}
+	}
+}
+
+// A TARBALL SHORTER THAN ITS DESCRIPTION SAYS IS ASKED FOR AGAIN, rather than
+// refused by its digest once.
+func TestAShortTarballIsAskedForAgain(t *testing.T) {
+	t.Parallel()
+
+	fx := newSourceFixture(t)
+	orig := "/ubuntu/+archive/primary/+sourcefiles/hello/2.10-3/hello_2.10.orig.tar.gz"
+	fx.srv.answerOnce(orig, http.StatusOK, "hello upst")
+	out, output, ok := fx.runInto(t, "6.1.155", filepath.Join(t.TempDir(), "sources"))
+	if !ok {
+		t.Fatalf("the fetch failed:\n%s", output)
+	}
+	if got, err := os.ReadFile(filepath.Join(out, "hello_2.10-3", "hello_2.10.orig.tar.gz")); err != nil || string(got) != "hello upstream" {
+		t.Errorf("the tarball holds %q (%v)", got, err)
+	}
+	if asked := fx.srv.timesAsked(orig); asked != 2 {
+		t.Errorf("the short tarball was asked for %d times, want 2", asked)
+	}
+}
+
+// THE HARD STOP HOLDS THROUGH SAYING WHAT FAILED: every transfer ended, one source
+// failed at once, and its report goes to an output already full that nobody
+// drains; the run ends by the hard stop's own status all the same.
+func TestTheHardStopHoldsThroughTheFailureReport(t *testing.T) {
+	t.Parallel()
+
+	fx := newSourceFixture(t)
+	fx.srv.forget("/linux-6.1.155.tar.xz")
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	if err := w.SetWriteDeadline(time.Now().Add(200 * time.Millisecond)); err != nil {
+		t.Skipf("this platform's pipes take no deadline: %v", err)
+	}
+	for {
+		if _, err := w.Write(make([]byte, 4096)); err != nil {
+			break
+		}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "python3", "fetch-image-sources.py", fx.manifest, "6.1.155", fx.config,
+		filepath.Join(t.TempDir(), "sources"))
+	cmd.Env = append(os.Environ(), "BILLET_SOURCES_LAUNCHPAD="+fx.srv.URL, "BILLET_SOURCES_PGDG="+fx.srv.URL,
+		"BILLET_SOURCES_ADOPTIUM="+fx.srv.URL, "BILLET_SOURCES_KERNEL="+fx.srv.URL, "BILLET_SOURCES_PIN="+fx.pin,
+		"BILLET_SOURCES_REVIEWED="+fx.reviewed, "BILLET_SOURCES_DEADLINE=2", "BILLET_SOURCES_GRACE=1",
+		"BILLET_SOURCES_PROGRESS=3600")
+	cmd.Stdout, cmd.Stderr = w, w
+	err = cmd.Run()
+	if ctx.Err() != nil {
+		t.Fatalf("the fetch was still saying what failed a minute in, its output held")
+	}
+	exit := (*exec.ExitError)(nil)
+	if !errors.As(err, &exit) || exit.ExitCode() != 3 {
+		t.Errorf("the fetch ended %v, want the hard stop's status 3", err)
 	}
 }
 
@@ -1287,6 +1348,21 @@ func TestADescriptionThatIsNotWholeIsAskedForAgain(t *testing.T) {
 		"a signed .dsc with text after its signature": {
 			first:  func(_, signed string) (int, string) { return http.StatusOK, signed + "Files:\n" },
 			served: func(_, signed string) string { return signed },
+			asked:  2,
+		},
+		"a description whose second row is tab-indented": {
+			served: func(unsigned, _ string) string {
+				rows := strings.Index(unsigned, "Checksums-Sha256:\n") + len("Checksums-Sha256:\n")
+				second := rows + strings.Index(unsigned[rows:], "\n") + 1
+				return unsigned[:second] + "\t" + unsigned[second+1:]
+			},
+			asked: 1,
+		},
+		"a description with a row it cannot read": {
+			first: func(unsigned, _ string) (int, string) {
+				return http.StatusOK, strings.Replace(unsigned, "Checksums-Sha256:\n ", "Checksums-Sha256:\n not-a-digest ", 1)
+			},
+			served: func(unsigned, _ string) string { return unsigned },
 			asked:  2,
 		},
 		"an empty answer": {

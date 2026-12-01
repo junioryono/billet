@@ -1,10 +1,11 @@
 package scripts_test
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -501,7 +502,7 @@ func TestARetriedStepRunsAgainOnlyFromWhereItStarted(t *testing.T) {
 
 	// AN ANSWER OF NOTHING, OR ONE CUT SHORT, IS NO DIGEST: two of them would compare
 	// equal.
-	for _, answer := range []string{"empty", "cut"} {
+	for _, answer := range []string{"empty", "cut", "twice"} {
 		fx = retryFixture(t, "flaky.sh", flaky, true)
 		fx.env = append(fx.env, "BILLET_TEST_CKSUM="+answer)
 		output, _, err = runRunner(t, fx)
@@ -807,7 +808,11 @@ func TestTheGuestBuildKeepsItsTokenOnATmpfs(t *testing.T) {
 			t.Errorf("%s: the credential was written: %v, want %v", name, written, tc.written)
 		}
 		if tc.written {
-			for file, want := range map[string]string{"token": aToken + "\n", "netrc": "machine api.github.com login x-access-token password " + aToken + "\n"} {
+			for file, want := range map[string]string{
+				"token": aToken + "\n", "netrc": "machine api.github.com login x-access-token password " + aToken + "\n",
+				// FOR WHERE THE TRIAL'S COPY SEES IT, never the host's own path.
+				".curlrc": "netrc-file = \"/var/lib/billet-github-api/netrc\"\n",
+			} {
 				got, err := os.ReadFile(filepath.Join(kept, file))
 				if err != nil || string(got) != want {
 					t.Errorf("%s: %s holds %d bytes (%v), not what was given", name, file, len(got), err)
@@ -995,8 +1000,11 @@ func TestTheGuestBuildIsGivenItsTokenAndTheFetchADeadline(t *testing.T) {
 // build's copy mounted, as a build killed before its traps does; handed false runs
 // the removal as a job whose token step never ran.
 type tokenOptions struct {
-	mktemp, mount, fs, umount, mountpoint string
-	stray, handed                         bool
+	mktemp, mount, fs, umount, mountpoint, findmnt string
+	stray, handed                                  bool
+	// strayAt is where the stray bind is, under the job's root: work/trial/merged
+	// when empty.
+	strayAt string
 }
 
 // tokenRun is what the two steps answered and left.
@@ -1026,7 +1034,11 @@ func tokenSteps(t *testing.T, o tokenOptions) tokenRun {
 	r := tokenRun{root: root, dir: filepath.Join(root, "var", "lib", "billet-guest-api-token.x1y2z3"),
 		src: "billet-guest-api-token-x1y2z3", env: filepath.Join(root, "github_env"),
 		mounts: filepath.Join(root, "mounts"), argv: filepath.Join(root, "argv")}
-	r.bind = filepath.Join(root, "work", "trial", "merged") + r.dir + "/build.abc123"
+	merged := o.strayAt
+	if merged == "" {
+		merged = filepath.Join("work", "trial", "merged")
+	}
+	r.bind = filepath.Join(root, merged) + r.dir + "/build.abc123"
 	if err := os.MkdirAll(filepath.Dir(r.dir), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -1039,20 +1051,32 @@ func tokenSteps(t *testing.T, o tokenOptions) tokenRun {
 		// THE TEMPLATE ASKED FOR, or nothing: a stand-in that ignored it would pass a
 		// step that asked for something else.
 		"mktemp": "#!/bin/sh\n" + log + "[ \"$BILLET_TEST_MKTEMP\" = ok ] || exit 1\n" +
-			"[ \"$*\" = \"-d /var/lib/billet-guest-api-token.XXXXXX\" ] || { echo \"mktemp $*\" >&2; exit 1; }\n" +
+			"[ \"$#\" -eq 2 ] && [ \"$1\" = -d ] && [ \"$2\" = /var/lib/billet-guest-api-token.XXXXXX ] || { echo \"mktemp $*\" >&2; exit 1; }\n" +
 			"mkdir -m 0700 " + r.dir + " && echo " + r.dir + "\n",
 		"mount": "#!/bin/sh\n" + log + "[ \"$BILLET_TEST_MOUNT\" = ok ] || exit 32\n" +
 			"prev=; last=; for a; do prev=$last; last=$a; done\necho \"$last $prev\" >>" + r.mounts + "\n",
-		// THE LAST MOUNT ON A TARGET GOES; THE tmpfs, AND WHAT WAS ON IT, ONLY WITH ITS LAST MOUNT.
-		"umount": "#!/bin/sh\n" + log + "[ \"$BILLET_TEST_UMOUNT\" = ok ] || { echo \"umount: $1: target is busy\" >&2; exit 32; }\n" +
-			"awk -v d=\"$1\" '{ line[NR] = $0; if ($1 == d) last = NR } END { for (i = 1; i <= NR; i++) if (i != last) print line[i]; exit last ? 0 : 1 }' " +
+		// THE LAST MOUNT ON A TARGET GOES; THE tmpfs, AND WHAT WAS ON IT, ONLY WITH ITS
+		// LAST MOUNT. A path as umount is given it, decoded, is matched against the
+		// table as findmnt -r writes it, a space as \x20; ENVIRON, never awk -v, which
+		// would decode it again.
+		"umount": "#!/bin/sh\n" + log + `[ "$1" != -- ] || shift
+case $1 in *\\*) echo "umount: $1: no mount point specified" >&2; exit 32 ;; esac
+[ "$BILLET_TEST_UMOUNT" = ok ] || { echo "umount: $1: target is busy" >&2; exit 32; }
+d=$(printf '%s' "$1" | sed 's/ /\\x20/g')
+d=$d awk '{ line[NR] = $0; if ($1 == ENVIRON["d"]) last = NR } END { for (i = 1; i <= NR; i++) if (i != last) print line[i]; exit last ? 0 : 1 }' ` +
 			r.mounts + " >" + r.mounts + ".new || { rm -f " + r.mounts + ".new; exit 32; }\nmv " + r.mounts + ".new " + r.mounts + "\n" +
 			"grep -qF ' " + r.src + "' " + r.mounts + " || find " + r.dir + " -mindepth 1 -delete\n",
-		"mountpoint": "#!/bin/sh\n" + log + "[ \"$BILLET_TEST_MOUNTPOINT\" != error ] || exit 1\n" +
-			"awk -v d=\"$2\" '$1 == d { f = 1 } END { exit f ? 0 : 32 }' " + r.mounts + "\n",
-		"findmnt": "#!/bin/sh\n" + log + "src=; out=\nwhile [ $# -gt 0 ]; do case $1 in -S) src=$2; shift ;; -o) out=$2; shift ;; esac; shift; done\n" +
-			"awk -v s=\"$src\" -v o=\"$out\" '$2 == s || index($2, s \"[\") == 1 { f = 1; if (o == \"TARGET\") print $1 } END { exit f ? 0 : 1 }' " + r.mounts + "\n",
-		"stat": "#!/bin/sh\n" + log + "[ \"$*\" = \"-f -c %T " + r.dir + "\" ] || { echo \"stat $*\" >&2; exit 1; }\n" +
+		"mountpoint": "#!/bin/sh\n" + log + `[ "$BILLET_TEST_MOUNTPOINT" != error ] || exit 1
+[ "$#" -eq 2 ] && [ "$1" = -q ] || { echo "mountpoint $*" >&2; exit 1; }
+d=$2 awk '$1 == ENVIRON["d"] { f = 1 } END { exit f ? 0 : 32 }' ` + r.mounts + "\n",
+		// THE WHOLE TABLE, target and source, as the removal reads it; or a failure.
+		// fail fails every read; second, the read after the sweep alone.
+		"findmnt": "#!/bin/sh\n" + log + `[ "$BILLET_TEST_FINDMNT" != fail ] || exit 1
+echo read >>` + r.mounts + `.reads
+[ "$BILLET_TEST_FINDMNT" != second ] || [ "$(wc -l <` + r.mounts + `.reads)" -lt 2 ] || exit 1
+[ "$*" = "-rn -o TARGET,SOURCE" ] || { echo "findmnt $*" >&2; exit 1; }
+cat ` + r.mounts + "\n",
+		"stat": "#!/bin/sh\n" + log + "[ \"$#\" -eq 4 ] && [ \"$1 $2 $3\" = \"-f -c %T\" ] && [ \"$4\" = \"" + r.dir + "\" ] || { echo \"stat $*\" >&2; exit 1; }\n" +
 			"[ \"$BILLET_TEST_FS\" != fail ] || exit 1\necho \"$BILLET_TEST_FS\"\n",
 	} {
 		writeExecutable(t, filepath.Join(fakes, name), body)
@@ -1062,7 +1086,7 @@ func tokenSteps(t *testing.T, o tokenOptions) tokenRun {
 	}
 	env := append(os.Environ(), "PATH="+fakes+":"+os.Getenv("PATH"), "GITHUB_OUTPUT="+r.env,
 		"BILLET_TEST_MKTEMP="+o.mktemp, "BILLET_TEST_MOUNT="+o.mount, "BILLET_TEST_FS="+o.fs, "BILLET_TEST_UMOUNT="+o.umount,
-		"BILLET_TEST_MOUNTPOINT="+o.mountpoint)
+		"BILLET_TEST_MOUNTPOINT="+o.mountpoint, "BILLET_TEST_FINDMNT="+o.findmnt)
 	run := func(script string, extra ...string) (string, error) {
 		cmd := exec.CommandContext(t.Context(), "bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script)
 		cmd.Env = append(append([]string{}, env...), extra...)
@@ -1078,7 +1102,8 @@ func tokenSteps(t *testing.T, o tokenOptions) tokenRun {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := fmt.Fprintf(f, "%s %s[/build.abc123]\n", r.bind, r.src); err != nil {
+		// AS findmnt -r WRITES IT, a space as \x20.
+		if _, err := fmt.Fprintf(f, "%s %s[/build.abc123]\n", strings.ReplaceAll(r.bind, " ", `\x20`), r.src); err != nil {
 			t.Fatal(err)
 		}
 		if err := f.Close(); err != nil {
@@ -1089,14 +1114,20 @@ func tokenSteps(t *testing.T, o tokenOptions) tokenRun {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// BY LINE, as the runner reads $GITHUB_OUTPUT: NAME=VALUE, the value the rest of it.
 	r.outputs = map[string]string{}
-	for _, line := range strings.Fields(string(written)) {
+	for _, line := range strings.Split(strings.TrimSuffix(string(written), "\n"), "\n") {
 		if k, v, ok := strings.Cut(line, "="); ok {
 			r.outputs[k] = v
 		}
 	}
-	_, err = os.Stat(filepath.Join(r.dir, "token"))
-	r.tokenBefore = err == nil
+	// ABSENT ONLY ON ITS OWN ANSWER: any other error is no evidence either way.
+	switch _, err = os.Stat(filepath.Join(r.dir, "token")); {
+	case err == nil:
+		r.tokenBefore = true
+	case !errors.Is(err, fs.ErrNotExist):
+		t.Fatalf("could not tell whether the token was written: %v", err)
+	}
 	// THE REMOVAL IS TOLD THE DIRECTORY AS THE WORKFLOW TELLS IT, by the token step's
 	// output, and by nothing else in its environment.
 	r.remove, r.removeErr = run(steps["Remove the GitHub API token"].Run, "TOKEN_DIR="+r.outputs["dir"])
@@ -1163,13 +1194,22 @@ func TestTheGuestBuildsTokenStepsLeaveNothingBehind(t *testing.T) {
 	stray.stray = true
 	r = tokenSteps(t, stray)
 	gone("a stray bind", r)
-	argv, err = os.ReadFile(r.argv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	bindAt, dirAt := bytes.Index(argv, []byte("umount "+r.bind)), bytes.Index(argv, []byte("umount "+r.dir+" "))
-	if bindAt < 0 || dirAt < 0 || bindAt > dirAt {
-		t.Errorf("the stray bind was unmounted at %d and the tmpfs at %d, want the bind first:\n%s", bindAt, dirAt, argv)
+	spaced := stray
+	spaced.strayAt = filepath.Join("work dir", "trial", "merged")
+	gone("a stray bind under a path with a space", tokenSteps(t, spaced))
+
+	// A MOUNT TABLE THAT CANNOT BE READ IS NOT ONE WITH NOTHING LEFT IN IT, before the
+	// sweep or after it.
+	for knob, clause := range map[string]string{
+		"fail":   "could not read the mount table, so",
+		"second": "could not read the mount table again",
+	} {
+		unread := stray
+		unread.findmnt = knob
+		r = tokenSteps(t, unread)
+		if r.removeErr == nil || !strings.Contains(r.remove, clause) {
+			t.Errorf("a removal whose mount table read %s answered %v, want %q:\n%s", knob, r.removeErr, clause, r.remove)
+		}
 	}
 
 	for name, o := range map[string]tokenOptions{
