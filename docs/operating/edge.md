@@ -93,10 +93,11 @@ Behind a proxy that terminates TLS for the edge, leave `previews.tls` out and ro
 
 `billet ws attach <workspace>` opens a shell in one of the person's own running workspaces, as the runner account that owns its checkout and starting there, through the edge and the node's relay channel ([ADR-040](../reference/decisions/adr-040-relay-channel-and-preview-edge.md)): no node opens a port for it. It is `GET /api/v1/workspaces/{id}/attach`, a WebSocket speaking `billet.attach.v1`, and needs nothing configured beyond the edge, `server.edge.tokens` for the command line's sign-in, and a workspaces App the owner can be proved through.
 
-- **Only the owner**, by GitHub's id, and only while GitHub still lets them write to the repository: that is asked when the terminal opens and again at every `authorization_recheck`. A terminal is write access to the checkout.
+- **Only the owner**, by GitHub's id, and only while GitHub still lets them write to the repository and their sign-in stands: that is asked when the terminal opens and again at every `authorization_recheck`. A terminal is write access to the checkout. A recheck GitHub does not answer in 30 seconds ends the terminal, and the next attach asks again.
 - **What ends it**, and the code the command line is told: the shell's exit (1000); the control plane stopping (1001); sign-out, a revocation, a token's expiry or GitHub refusing the owner (4401, after which the command refreshes its token once and attaches again); the workspace suspended, moved or stopped (4409, after which it reads the workspace again and attaches only if it runs); the relay to the guest ending, as a snapshot's restore ends it (4502, joined again after a backoff).
 - **A guest from before this release** serves no workspace terminal, and attach answers that it is not offered.
 - A person holds at most 8 terminals at once, and the control plane 128.
+- **A command line's terminal lasts at most its access token's hour**: the token's expiry ends it (and the shell in it), and `billet ws attach` refreshes and attaches again with a new shell in the same checkout. A terminal opened from a signed-in session lasts as long as the session.
 
 ## Sessions and revoking them
 

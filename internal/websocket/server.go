@@ -1,10 +1,14 @@
 package websocket
 
 import (
+	"bufio"
 	"context"
+	"encoding/base64"
 	"errors"
+	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	ws "github.com/coder/websocket"
@@ -12,13 +16,14 @@ import (
 
 // MessageLimit is the most one message a server reads holds: one relay frame of
 // 64 KiB and its five-byte header (relay.MaxFrame, which a test holds this to). The
-// library's own default, 32 KiB, is smaller than a frame a client may send; a
-// client's Stream reads a message as a stream, and needs no limit.
+// library's own default, 32 KiB, is smaller than a frame a client may send, and a larger
+// message is closed by the library with 1009; a client's Stream reads a message as a
+// stream, and needs no limit.
 const MessageLimit = 64<<10 + 5
 
 // closeWait bounds a close's handshake: a peer that does not answer it has its
-// connection closed under it.
-const closeWait = 5 * time.Second
+// connection closed under it. A variable so a test may shorten it.
+var closeWait = 5 * time.Second
 
 // ErrText is a text message, which no billet stream carries.
 var ErrText = errors.New("websocket: a text message, where billet's streams carry only binary ones")
@@ -27,17 +32,49 @@ var ErrText = errors.New("websocket: a text message, where billet's streams carr
 // at a time.
 type Conn struct {
 	conn *ws.Conn
+	// raw is the connection the upgrade took over, closed under the library when a
+	// close's handshake outlasts closeWait: the library's own forced close waits for
+	// a close it has begun.
+	raw net.Conn
 }
 
-// Offers says r is an upgrade to a WebSocket that offers subprotocol: what the caller
-// asks before it opens anything for the stream, so every refusal is an ordinary
-// answer.
+// Offers says r is a WebSocket handshake Accept will take, offering exactly
+// subprotocol: HTTP/1.1, a GET, a connection upgrade to websocket, version 13 and one
+// well-formed key. What the caller asks before it opens anything for the stream, so
+// every refusal is an ordinary answer, never the library's own after the stream opened.
 func Offers(r *http.Request, subprotocol string) bool {
+	if !r.ProtoAtLeast(1, 1) || r.Method != http.MethodGet {
+		return false
+	}
+
 	if !headerHas(r.Header, "Connection", "upgrade") || !headerHas(r.Header, "Upgrade", "websocket") {
 		return false
 	}
 
-	return headerHas(r.Header, "Sec-WebSocket-Protocol", subprotocol)
+	if versions := r.Header.Values("Sec-WebSocket-Version"); len(versions) != 1 || versions[0] != "13" {
+		return false
+	}
+
+	keys := r.Header.Values("Sec-WebSocket-Key")
+	if len(keys) != 1 {
+		return false
+	}
+
+	if key, err := base64.StdEncoding.DecodeString(keys[0]); err != nil || len(key) != 16 {
+		return false
+	}
+
+	// THE SUBPROTOCOL EXACTLY: a token is compared as written, and the library names the
+	// one it took in the client's own spelling.
+	for _, v := range r.Header.Values("Sec-WebSocket-Protocol") {
+		for item := range strings.SplitSeq(v, ",") {
+			if strings.TrimSpace(item) == subprotocol {
+				return true
+			}
+		}
+	}
+
+	return false
 }
 
 // headerHas says one of h's values for name, a comma-separated list, holds token,
@@ -59,7 +96,9 @@ func headerHas(h http.Header, name, token string) bool {
 // THE ORIGIN: on the control plane a request's Host decides nothing, so the
 // library's own comparison of the two is off.
 func Accept(w http.ResponseWriter, r *http.Request, subprotocol string) (*Conn, error) {
-	conn, err := ws.Accept(w, r, &ws.AcceptOptions{Subprotocols: []string{subprotocol}, InsecureSkipVerify: true})
+	hw := &hijackKept{ResponseWriter: w}
+
+	conn, err := ws.Accept(hw, r, &ws.AcceptOptions{Subprotocols: []string{subprotocol}, InsecureSkipVerify: true})
 	if err != nil {
 		return nil, err
 	}
@@ -72,7 +111,35 @@ func Accept(w http.ResponseWriter, r *http.Request, subprotocol string) (*Conn, 
 
 	conn.SetReadLimit(MessageLimit)
 
-	return &Conn{conn: conn}, nil
+	return &Conn{conn: conn, raw: hw.taken()}, nil
+}
+
+// hijackKept is a response writer that keeps the connection its hijack hands over.
+type hijackKept struct {
+	http.ResponseWriter
+
+	mu   sync.Mutex
+	conn net.Conn
+}
+
+func (h *hijackKept) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, rw, err := http.NewResponseController(h.ResponseWriter).Hijack()
+	if err != nil {
+		return nil, nil, err
+	}
+
+	h.mu.Lock()
+	h.conn = conn
+	h.mu.Unlock()
+
+	return conn, rw, nil
+}
+
+func (h *hijackKept) taken() net.Conn {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	return h.conn
 }
 
 // ReadMessage is the next binary message; a text message is ErrText.
@@ -95,8 +162,8 @@ func (c *Conn) WriteMessage(ctx context.Context, p []byte) error {
 }
 
 // Close ends the stream with code and reason, which are billet's words, never a
-// peer's: within closeWait, after which the connection is closed under a peer that
-// did not answer.
+// peer's: within closeWait, after which the connection the upgrade took over is closed
+// under a peer that did not answer, and the handshake is joined.
 func (c *Conn) Close(code int, reason string) {
 	done := make(chan struct{})
 
@@ -111,9 +178,13 @@ func (c *Conn) Close(code int, reason string) {
 
 	select {
 	case <-done:
+		return
 	case <-wait.C:
-		_ = c.conn.CloseNow() //nolint:errcheck // the stream ends either way
-
-		<-done
 	}
+
+	if c.raw != nil {
+		_ = c.raw.Close()
+	}
+
+	<-done
 }

@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"time"
 
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/api"
 	"github.com/junioryono/billet/internal/edge"
+	"github.com/junioryono/billet/internal/github"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/nodeplane"
 	"github.com/junioryono/billet/internal/webauth"
@@ -58,7 +60,17 @@ var (
 		Message: "the workspace is not running"}
 	refuseAttachUnreached = &api.Refusal{Status: http.StatusServiceUnavailable, Code: api.CodeUnavailable,
 		Message: "the workspace's node could not be reached just now; try again"}
+	refuseAttachNoWire = &api.Refusal{Status: http.StatusNotImplemented, Code: api.CodeNotOffered,
+		Message: "this control plane serves no node wire, so it reaches no workspace's terminal"}
+	refuseAttachNotCovered = &api.Refusal{Status: http.StatusForbidden, Code: api.CodeForbidden,
+		Message: "no workspaces App of this deployment reaches this workspace's repository"}
+	refuseAttachMoved = &api.Refusal{Status: http.StatusConflict, Code: api.CodeConflict,
+		Message: "the workspace moved while its terminal opened; try again"}
 )
+
+// attachOpenWait bounds how long a terminal may take to open on its node: a relay open
+// waits for its answer as long as its context lives.
+const attachOpenWait = 30 * time.Second
 
 // Open is a terminal of workspace id for g, once the API decided g may attach to it
 // and the owner is proved again.
@@ -66,6 +78,12 @@ func (e *edgeAttach) Open(ctx context.Context, g *webauth.Grant, id string) (*ed
 	ws, refused := e.ops.Attachable(ctx, g, id)
 	if refused != nil {
 		return nil, refused
+	}
+
+	// NO NODE WIRE, NO TERMINAL: said once the person is known to own a running
+	// workspace, as the API says every other refusal.
+	if e.plane == nil {
+		return nil, refuseAttachNoWire
 	}
 
 	if refused := e.prove(ctx, ws); refused != nil {
@@ -77,18 +95,44 @@ func (e *edgeAttach) Open(ctx context.Context, g *webauth.Grant, id string) (*ed
 		return nil, refuseAttachUnread
 	}
 
-	// BOUND BEFORE IT IS OPENED, so a move while it opens ends it rather than leaving
-	// it on the compute the workspace left.
+	// BOUND BEFORE IT IS OPENED, and the open ended by the binding's end as well as its own
+	// bound, so a move while it opens never leaves a terminal on the compute the
+	// workspace left.
 	life, end := e.bindings.Bind(e.base, edge.PreviewTarget{Workspace: ws.ID, Compute: ws.CurrentCompute})
 
-	stream, err := e.plane.OpenNodeStream(ctx, compute.Node, nodeapi.StreamOpen{
+	open, cancel := context.WithTimeout(ctx, attachOpenWait)
+	defer cancel()
+
+	stopOpen := context.AfterFunc(life, cancel) //nolint:contextcheck // the binding is a second lifetime the open ends with, not its parent
+	defer stopOpen()
+
+	stream, err := e.plane.OpenNodeStream(open, compute.Node, nodeapi.StreamOpen{
 		Kind: nodeapi.StreamWorkspaceTerminal, Compute: ws.CurrentCompute,
 	})
-	if err != nil {
+
+	switch {
+	case err == nil && life.Err() != nil:
+		_ = stream.Close()
+
 		end()
+
+		return nil, refuseAttachMoved
+	case err != nil:
+		// ASKED BEFORE THE BINDING IS LET GO, which would end it too.
+		moved := life.Err() != nil
+
+		end()
+
+		if moved {
+			return nil, refuseAttachMoved
+		}
 
 		return nil, attachStreamRefusal(err)
 	}
+
+	// IN USE: a terminal is work in the workspace, as a preview's request is, so idle
+	// warnings see it (and again at every recheck, below).
+	e.bindings.Used(ctx, edge.PreviewTarget{Workspace: ws.ID, Compute: ws.CurrentCompute})
 
 	return &edge.Attachment{Stream: stream, Life: life, End: end}, nil
 }
@@ -101,10 +145,20 @@ func (e *edgeAttach) Recheck(ctx context.Context, g *webauth.Grant, id string) *
 		return refused
 	}
 
-	return e.prove(ctx, ws)
+	if refused := e.prove(ctx, ws); refused != nil {
+		return refused
+	}
+
+	if e.bindings != nil {
+		e.bindings.Used(ctx, edge.PreviewTarget{Workspace: ws.ID, Compute: ws.CurrentCompute})
+	}
+
+	return nil
 }
 
-// prove asks GitHub, by ws's recorded ids, whether its owner may still write to it.
+// prove asks GitHub, by ws's recorded ids, whether its owner may still write to it, and
+// words its answer as a create's is (workspaceRefusal): GitHub's no, or no App that
+// reaches the repository, is forbidden; GitHub not answering is could-not-tell.
 func (e *edgeAttach) prove(ctx context.Context, ws workspace.Workspace) *api.Refusal {
 	err := e.prover.ProveOwner(ctx, ws, "attach to")
 
@@ -113,8 +167,13 @@ func (e *edgeAttach) prove(ctx context.Context, ws workspace.Workspace) *api.Ref
 		return nil
 	case errors.Is(err, workspacectl.ErrNoWriteProof):
 		return refuseAttachNoProof
-	case errors.Is(err, workspacectl.ErrNotProved):
+	case errors.Is(err, workspacectl.ErrNotProved) && errors.Is(err, github.ErrNoWriteAccess):
 		return refuseAttachNotProved
+	case errors.Is(err, workspacectl.ErrNotProved) && (errors.Is(err, github.ErrNotCovered) ||
+		errors.Is(err, github.ErrOutsideTarget) || errors.Is(err, ErrNoWorkspacesApp)):
+		return refuseAttachNotCovered
+	case errors.Is(err, workspacectl.ErrNotProved):
+		return refuseAttachUnproved
 	case errors.Is(err, alloc.ErrWorkspaceRefused):
 		return refuseAttachUnrecorded
 	default:

@@ -227,7 +227,8 @@ func New(base context.Context, o Options) (*Server, error) {
 		live: map[string]*live{}, previews: previews{codes: map[string]*previewCode{},
 			sessions: map[string]*previewSession{}, slots: make(chan struct{}, previewStreamsAll),
 			authorizing: make(chan struct{}, previewAuthorizing), inflight: map[string]int{}},
-		attaches: attaches{byOwner: map[string]int{}, slots: make(chan struct{}, attachAll)}}, nil
+		attaches: attaches{byOwner: map[string]int{}, slots: make(chan struct{}, attachAll),
+			recheckWait: attachRecheckWait}}, nil
 }
 
 // Handler is the edge's routes, each behind the edge's headers and limits.
@@ -247,7 +248,8 @@ func (s *Server) Handler() http.Handler {
 	// ATTACH, AHEAD OF THE API, behind its authentication: an upgrade the API's
 	// document cannot describe, decided by the API's own rule (ADR-040).
 	if s.opts.Attach != nil {
-		mux.Handle("GET /api/v1/workspaces/{id}/attach", s.authenticated(http.HandlerFunc(s.attach), resourceAPI))
+		mux.Handle("/api/v1/workspaces/{id}/attach",
+			s.attachGate(s.authenticated(http.HandlerFunc(s.attach), resourceAPI)))
 	}
 
 	mux.Handle("GET /auth/github/start", approval(s.githubStart))

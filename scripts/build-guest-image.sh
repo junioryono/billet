@@ -1868,7 +1868,12 @@ if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
 		done
 		if [ "$guest_attach_read" -eq 0 ] && [ "$guest_attach" = 1 ]; then
 			attach_link=${BILLET_ATTACH_LINK:-/run/billet/checkout}
-			if mkdir -p "${attach_link%/*}" && ln -sfn "$workspace_checkout" "$attach_link" &&
+			# THE LINK, AND NOTHING ELSE, AT ITS PATH: a directory there would take the link
+			# inside it, and the terminal would start somewhere else; what the link names is
+			# read back before the terminal starts.
+			if mkdir -p "${attach_link%/*}" && { [ -L "$attach_link" ] || [ ! -e "$attach_link" ]; } &&
+				ln -sfn "$workspace_checkout" "$attach_link" &&
+				[ "$(readlink "$attach_link")" = "$workspace_checkout" ] &&
 				systemctl start --no-block billet-guest-attach-workspace.service 2>/dev/null; then
 				log "started the terminal server"
 			else

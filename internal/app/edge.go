@@ -108,11 +108,16 @@ func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, plan
 	// bound to the compute it runs on by one binding loop: a terminal always, wherever
 	// the node wire is served, and previews where they are configured.
 	var bindings *edgePreviews
+	attach := &edgeAttach{ops: served.Workspaces(), prover: workspaces.req, computes: a, base: ctx}
+
 	if plane != nil {
 		bindings = newEdgePreviews(a, plane, cfg.Server.Workspaces, log)
-		opts.Attach = &edgeAttach{ops: served.Workspaces(), prover: workspaces.req, computes: a, plane: plane,
-			bindings: bindings, base: ctx}
+		attach.plane, attach.bindings = plane, bindings
 	}
+
+	// ATTACH IS SERVED WHETHER OR NOT A NODE WIRE IS: one that is not answers not offered,
+	// once the person is known to own the workspace.
+	opts.Attach = attach
 
 	if e.Previews != nil {
 		if plane == nil {
@@ -163,6 +168,10 @@ func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, plan
 			if err := httpServer.Shutdown(shut); err != nil {
 				log.Warn("the edge did not drain in time; closing what it still serves", "error", err)
 			}
+
+			// THE TERMINALS TOO, which a shutdown does not wait for: each is closed with 1001
+			// as the edge's life ends, within the same bound.
+			srv.WaitAttaches(shut)
 		}()
 
 		if err := httpServer.Serve(limited); err != nil && !errors.Is(err, http.ErrServerClosed) {

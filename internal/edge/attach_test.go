@@ -27,6 +27,7 @@ type fakeAttach struct {
 	mu      sync.Mutex
 	refused *api.Refusal
 	recheck *api.Refusal
+	hang    chan struct{}
 	opened  int
 	ended   int
 	guest   net.Conn
@@ -61,9 +62,16 @@ func (f *fakeAttach) Open(context.Context, *webauth.Grant, string) (*Attachment,
 
 func (f *fakeAttach) Recheck(context.Context, *webauth.Grant, string) *api.Refusal {
 	f.mu.Lock()
-	defer f.mu.Unlock()
+	hang := f.hang
+	refused := f.recheck
+	f.mu.Unlock()
 
-	return f.recheck
+	// A RECHECK THAT NEVER ANSWERS, whatever its context says, until the test lets it go.
+	if hang != nil {
+		<-hang
+	}
+
+	return refused
 }
 
 // theGuest is the far end of the terminal opened last.
@@ -165,7 +173,7 @@ func TestAnAttachIsRefusedBeforeItIsUpgraded(t *testing.T) {
 		"no session": {header: func(h http.Header) { h.Del("Cookie") }, status: http.StatusUnauthorized},
 		"the owner's attaches": {prepare: func(ar *attachRig) {
 			ar.srv.attaches.mu.Lock()
-			ar.srv.attaches.byOwner["github/octocat"] = attachPerOwner
+			ar.srv.attaches.byOwner["github/1001"] = attachPerOwner
 			ar.srv.attaches.mu.Unlock()
 		}, status: http.StatusTooManyRequests, code: api.CodeUnavailable},
 		"every attach": {prepare: func(ar *attachRig) {
@@ -274,8 +282,10 @@ func TestAnAttachEndsWithTheCodeThatSaysWhy(t *testing.T) {
 
 	for name, tc := range map[string]struct {
 		recheck time.Duration
-		end     func(ar *attachRig, stream *websocket.Stream)
-		code    int
+		// wait is how long a recheck may take, attachRecheckWait when zero.
+		wait time.Duration
+		end  func(ar *attachRig, stream *websocket.Stream)
+		code int
 	}{
 		"the shell exited": {end: func(ar *attachRig, _ *websocket.Stream) {
 			_ = relay.WriteFrame(ar.source.theGuest(), relay.KindExit, []byte{0, 0, 0, 0}) //nolint:errcheck // the close the client reads is what is judged
@@ -288,6 +298,27 @@ func TestAnAttachEndsWithTheCodeThatSaysWhy(t *testing.T) {
 			ar.source.recheck = &api.Refusal{Status: http.StatusForbidden, Code: api.CodeForbidden}
 			ar.source.mu.Unlock()
 		}, code: websocket.CloseAuthorisationEnded},
+		"a recheck finds it not running": {recheck: 20 * time.Millisecond, end: func(ar *attachRig, _ *websocket.Stream) {
+			ar.source.mu.Lock()
+			ar.source.recheck = &api.Refusal{Status: http.StatusConflict, Code: api.CodeConflict}
+			ar.source.mu.Unlock()
+		}, code: websocket.CloseMoved},
+		"a recheck that never answers": {recheck: 20 * time.Millisecond, wait: 100 * time.Millisecond, end: func(ar *attachRig, _ *websocket.Stream) {
+			hang := make(chan struct{})
+			ar.t.Cleanup(func() { close(hang) })
+
+			ar.source.mu.Lock()
+			ar.source.hang = hang
+			ar.source.mu.Unlock()
+		}, code: websocket.CloseAuthorisationEnded},
+		"the session ended in the ledger": {recheck: 20 * time.Millisecond, end: func(ar *attachRig, _ *websocket.Stream) {
+			if _, err := ar.store.End(ar.t.Context(), ar.store.only().ID, EndRevoked, "a test"); err != nil {
+				ar.t.Fatal(err)
+			}
+		}, code: websocket.CloseAuthorisationEnded},
+		"a window's size that is not one": {end: func(_ *attachRig, stream *websocket.Stream) {
+			_ = relay.WriteFrame(stream, relay.KindResize, []byte{0, 1}) //nolint:errcheck // the close the client reads is what is judged
+		}, code: websocket.CloseUnsupported},
 		"the workspace moved": {end: func(ar *attachRig, _ *websocket.Stream) {
 			ar.source.mu.Lock()
 			move := ar.source.move
@@ -314,6 +345,9 @@ func TestAnAttachEndsWithTheCodeThatSaysWhy(t *testing.T) {
 			}
 
 			ar := newAttachRig(t, recheck)
+			if tc.wait != 0 {
+				ar.srv.attaches.recheckWait = tc.wait
+			}
 
 			stream, _, err := ar.dial(nil) //nolint:bodyclose // an upgrade's body is the connection, which the stream's Close ends //nolint:bodyclose // an upgrade's body is the connection, which the stream's Close ends
 			if err != nil {
@@ -405,7 +439,7 @@ func TestAnAttachsCauseIsAskedInOrder(t *testing.T) {
 		"the client gone":       {revoked: true, cause: attachEnd{clientGone: true}, code: 0},
 		"stopping, grant ended": {stopped: true, revoked: true, moved: true, code: websocket.CloseGoingAway},
 		"revoked, moved":        {revoked: true, moved: true, code: websocket.CloseAuthorisationEnded},
-		"a recheck refused":     {moved: true, cause: attachEnd{recheck: true}, code: websocket.CloseAuthorisationEnded},
+		"a recheck refused":     {moved: true, cause: attachEnd{authEnded: true}, code: websocket.CloseAuthorisationEnded},
 		"moved, no frame":       {moved: true, cause: attachEnd{notFrame: true}, code: websocket.CloseMoved},
 		"no frame":              {cause: attachEnd{notFrame: true}, code: websocket.CloseUnsupported},
 		"nothing but the relay": {code: websocket.CloseRelayLost},
@@ -471,5 +505,128 @@ func TestAnAttachOutlivesTheEdgesBounds(t *testing.T) {
 
 	if f, err := relay.ReadFrame(stream); err != nil || string(f.Payload) != "still here\n" {
 		t.Fatalf("after the edge's bounds the client read %q, %v", f.Payload, err)
+	}
+}
+
+// THE GATE REFUSES BEFORE ANYTHING ABOUT THE CALLER IS READ: another origin, a HEAD, a
+// handshake Accept would not take, and every person's terminals at their bound each answer
+// without a session being read, with or without one.
+func TestAnAttachsGateReadsNothing(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		edit    func(*http.Request)
+		prepare func(ar *attachRig)
+		status  int
+	}{
+		"another origin, no session": {edit: func(r *http.Request) {
+			r.Header.Del("Cookie")
+			r.Header.Set("Origin", "https://elsewhere.example")
+		}, status: http.StatusForbidden},
+		"a HEAD":          {edit: func(r *http.Request) { r.Method = http.MethodHead }, status: http.StatusMethodNotAllowed},
+		"another version": {edit: func(r *http.Request) { r.Header.Set("Sec-WebSocket-Version", "8") }, status: http.StatusBadRequest},
+		"every person's terminals": {prepare: func(ar *attachRig) {
+			for range attachAll {
+				ar.srv.attaches.slots <- struct{}{}
+			}
+		}, status: http.StatusServiceUnavailable},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			ar := newAttachRig(t, 5*time.Minute)
+			if tc.prepare != nil {
+				tc.prepare(ar)
+			}
+
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, ar.server.URL+"/api/v1/workspaces/"+
+				aWorkspace+"/attach", http.NoBody)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			ar.owner.send(req)
+			req.Header.Set("Connection", "Upgrade")
+			req.Header.Set("Upgrade", "websocket")
+			req.Header.Set("Sec-WebSocket-Version", "13")
+			req.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+			req.Header.Set("Sec-WebSocket-Protocol", AttachProtocol)
+
+			if tc.edit != nil {
+				tc.edit(req)
+			}
+
+			reads := ar.store.reads()
+
+			resp, err := ar.server.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = resp.Body.Close()
+
+			if resp.StatusCode != tc.status || ar.store.reads() != reads {
+				t.Errorf("%s: answered %d having read the session %d times, want %d and none", name, resp.StatusCode,
+					ar.store.reads()-reads, tc.status)
+			}
+
+			if opened, _ := ar.source.counts(); opened != 0 {
+				t.Errorf("%s: a terminal was opened", name)
+			}
+		})
+	}
+}
+
+// AN ATTACH GIVES ITS PLACES BACK WHEN IT ENDS, the person's and every person's.
+func TestAnAttachGivesBackItsPlaces(t *testing.T) {
+	t.Parallel()
+
+	ar := newAttachRig(t, 5*time.Minute)
+
+	stream, _, err := ar.dial(nil) //nolint:bodyclose // an upgrade's body is the connection, which the stream's Close ends
+	if err != nil {
+		t.Fatalf("attach: %v", err)
+	}
+
+	_ = stream.Close()
+
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		ar.srv.attaches.mu.Lock()
+		held := len(ar.srv.attaches.byOwner)
+		ar.srv.attaches.mu.Unlock()
+
+		if held == 0 && len(ar.srv.attaches.slots) == 0 {
+			break
+		}
+
+		if time.Now().After(deadline) {
+			t.Fatalf("an ended attach kept its places: %d people, %d slots", held, len(ar.srv.attaches.slots))
+		}
+	}
+}
+
+// A PERSON'S TERMINALS ARE COUNTED BY THEIR GITHUB ID, which a rename does not change.
+func TestAPersonsTerminalsAreCountedByTheirID(t *testing.T) {
+	t.Parallel()
+
+	s := &Server{attaches: attaches{byOwner: map[string]int{}, slots: make(chan struct{}, attachAll),
+		recheckWait: attachRecheckWait}}
+	grant := func(login string) *webauth.Grant {
+		return webauth.NewGrant(t.Context(), webauth.Principal{Kind: webauth.KindGitHub, Issuer: "github",
+			Subject: login, SubjectID: "1001"}, webauth.NewScope([]string{"acme"}, nil), time.Now().Add(time.Hour))
+	}
+
+	for i := range attachPerOwner {
+		login := "octocat"
+		if i%2 == 1 {
+			login = "renamed"
+		}
+
+		if _, ok := s.takeAttach(grant(login)); !ok {
+			t.Fatalf("terminal %d of the person's %d was refused", i, attachPerOwner)
+		}
+	}
+
+	if _, ok := s.takeAttach(grant("renamed-again")); ok {
+		t.Error("a renamed person held more terminals than they may")
 	}
 }

@@ -71,7 +71,14 @@ func attach(ctx context.Context, env cli.Env, args []string) error {
 			return fmt.Errorf("workspace %s is %s; attach reaches a running one", id, ws.State)
 		}
 
-		status, err := cl.attachOnce(ctx, id, tty, pump, env.Stdout)
+		status, reached, err := cl.attachOnce(ctx, id, tty, pump, env.Stdout)
+
+		// A SESSION THAT REACHED THE GUEST earns its reconnects again: a token's hour
+		// ending a terminal, or a relay that reset, is no worse for the session before it.
+		if reached {
+			refreshed, lost = false, 0
+		}
+
 		if err == nil {
 			if status != 0 {
 				return &cli.ExitError{Code: status & 0xff}
@@ -132,12 +139,12 @@ func attach(ctx context.Context, env cli.Env, args []string) error {
 }
 
 // attachOnce joins one session, answering the shell's status, or how the stream
-// ended.
+// ended, and whether it reached the guest.
 func (c *client) attachOnce(ctx context.Context, id string, tty *os.File, pump *inputPump, out io.Writer,
-) (int, error) {
+) (int, bool, error) {
 	tok, err := c.token(ctx)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 
 	header := http.Header{}
@@ -151,7 +158,7 @@ func (c *client) attachOnce(ctx context.Context, id string, tty *os.File, pump *
 
 	stream, resp, err := websocket.Dial(ctx, target, attachProtocol, header, c.http)
 	if err != nil {
-		return 0, c.refusedUpgrade(resp, err, header)
+		return 0, false, c.refusedUpgrade(resp, err, header)
 	}
 	defer stream.Close()
 
@@ -160,10 +167,10 @@ func (c *client) attachOnce(ctx context.Context, id string, tty *os.File, pump *
 
 	status, err := relayterm.Terminal(ctx, tty, in, out, stream)
 	if err != nil {
-		return 0, err
+		return 0, true, err
 	}
 
-	return status, nil
+	return status, true, nil
 }
 
 // refusedUpgrade is an upgrade the edge, or Access, refused, in their words.

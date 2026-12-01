@@ -573,8 +573,10 @@ func TestTheWorkspaceAgentStartsItsTerminalOnlyWhenAsked(t *testing.T) {
 		noBillet   bool
 		noCheckout bool
 		startFails bool
-		want       []string
-		linked     bool
+		// occupied is a directory already at the link's path.
+		occupied bool
+		want     []string
+		linked   bool
 	}{
 		{name: "asked", value: "1", linked: true,
 			want: []string{"fetch guest-attach", "systemctl start --no-block billet-guest-attach-workspace.service"}},
@@ -587,6 +589,7 @@ func TestTheWorkspaceAgentStartsItsTerminalOnlyWhenAsked(t *testing.T) {
 			"remint", "fetch guest-attach"}},
 		{name: "no billet in the guest", value: "1", noBillet: true},
 		{name: "no checkout mounted", value: "1", noCheckout: true},
+		{name: "a directory where the link goes", value: "1", occupied: true, want: []string{"fetch guest-attach"}},
 		{name: "a terminal that does not start", value: "1", startFails: true, linked: true,
 			want: []string{"fetch guest-attach", "systemctl start --no-block billet-guest-attach-workspace.service"}},
 	} {
@@ -612,6 +615,12 @@ func TestTheWorkspaceAgentStartsItsTerminalOnlyWhenAsked(t *testing.T) {
 			mounted := checkout
 			if tc.noCheckout {
 				mounted = ""
+			}
+
+			if tc.occupied {
+				if err := os.MkdirAll(link, 0o755); err != nil {
+					t.Fatal(err)
+				}
 			}
 
 			// systemctl IS A FUNCTION, so no program the test writes is run while others fork.
@@ -662,6 +671,15 @@ echo after >>"$CALLS"
 			got := strings.Split(strings.TrimSpace(string(raw)), "\n")
 			if want := append(slices.Clone(tc.want), "after"); !slices.Equal(got, want) {
 				t.Errorf("the block asked %v, want %v", got, want)
+			}
+
+			// A DIRECTORY LEFT AS IT WAS, with no link made inside it.
+			if tc.occupied {
+				if entries, err := os.ReadDir(link); err != nil || len(entries) != 0 {
+					t.Errorf("the directory at the link's path holds %v, %v, want it left empty", entries, err)
+				}
+
+				return
 			}
 
 			target, err := os.Readlink(link)

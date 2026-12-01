@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
 	"sync"
 	"time"
 
@@ -56,6 +57,29 @@ type attaches struct {
 	mu      sync.Mutex
 	byOwner map[string]int
 	slots   chan struct{}
+	// running is every terminal being served past its upgrade, which a server's
+	// shutdown does not wait for: WaitAttaches does.
+	running sync.WaitGroup
+	// recheckWait is attachRecheckWait, which a test shortens before it attaches.
+	recheckWait time.Duration
+}
+
+// WaitAttaches waits, until ctx ends, for every terminal being served to close: the
+// edge's stopping closes each with 1001, and a process that exits first would leave a
+// client no code.
+func (s *Server) WaitAttaches(ctx context.Context) {
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		s.attaches.running.Wait()
+	}()
+
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
 }
 
 // The reasons a stream is closed with: billet's words, never the guest's.
@@ -68,8 +92,47 @@ const (
 	reasonNotAFrame = "a message that is not one frame this terminal reads"
 )
 
-// attach serves GET /api/v1/workspaces/{id}/attach, which authenticated has let through
-// with its grant.
+// attachGate is what an attach is refused for before anything about its caller is read,
+// in ADR-040's order: anything but a GET, another origin, a handshake that is not a
+// WebSocket's offering exactly AttachProtocol, and every person's attaches at their
+// bound. Then it is authenticated (next) and served.
+func (s *Server) attachGate(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			api.WriteError(w, http.StatusMethodNotAllowed, api.CodeMethodNotAllowed, "attach is a GET")
+
+			return
+		}
+
+		if len(r.Header.Values("Origin")) > 0 && !webauth.OriginIs(r, s.opts.Origin) {
+			api.WriteError(w, http.StatusForbidden, api.CodeForbidden, webauth.ErrWrongOrigin.Error())
+
+			return
+		}
+
+		if !websocket.Offers(r, AttachProtocol) {
+			api.WriteError(w, http.StatusBadRequest, api.CodeBadRequest,
+				"attach is a WebSocket upgrade offering the "+AttachProtocol+" subprotocol")
+
+			return
+		}
+
+		select {
+		case s.attaches.slots <- struct{}{}:
+			defer func() { <-s.attaches.slots }()
+		default:
+			api.WriteError(w, http.StatusServiceUnavailable, api.CodeUnavailable,
+				"the control plane holds as many terminals open as it may; try again")
+
+			return
+		}
+
+		next.ServeHTTP(w, r)
+	})
+}
+
+// attach serves GET /api/v1/workspaces/{id}/attach, which attachGate and authenticated
+// have let through with its grant.
 func (s *Server) attach(w http.ResponseWriter, r *http.Request) {
 	grant, ok := webauth.GrantFrom(r.Context())
 	if !ok {
@@ -78,24 +141,10 @@ func (s *Server) attach(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// EVERYTHING THAT CAN REFUSE DOES SO BEFORE THE UPGRADE, so a client reads a refusal
-	// as the API's error, in the order ADR-040 states.
-	if len(r.Header.Values("Origin")) > 0 && !webauth.OriginIs(r, s.opts.Origin) {
-		api.WriteError(w, http.StatusForbidden, api.CodeForbidden, webauth.ErrWrongOrigin.Error())
-
-		return
-	}
-
-	if !websocket.Offers(r, AttachProtocol) {
-		api.WriteError(w, http.StatusBadRequest, api.CodeBadRequest,
-			"attach is a WebSocket upgrade offering the "+AttachProtocol+" subprotocol")
-
-		return
-	}
-
-	release, status := s.takeAttach(grant)
-	if status != 0 {
-		api.WriteError(w, status, api.CodeUnavailable, "as many terminals are open as may be; close one first")
+	release, ok := s.takeAttach(grant)
+	if !ok {
+		api.WriteError(w, http.StatusTooManyRequests, api.CodeUnavailable,
+			"you hold as many terminals open as you may; close one first")
 
 		return
 	}
@@ -110,6 +159,23 @@ func (s *Server) attach(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer att.End()
+
+	// ASKED AGAIN AT THE HANDOVER: a grant or a binding that ended while the terminal
+	// opened refuses here, before the upgrade, and the stream opened for it is closed.
+	switch {
+	case !grant.Holds():
+		_ = att.Stream.Close()
+
+		api.WriteError(w, http.StatusUnauthorized, api.CodeUnauthenticated, "the authorisation ended; sign in again")
+
+		return
+	case att.Life.Err() != nil:
+		_ = att.Stream.Close()
+
+		api.WriteError(w, http.StatusConflict, api.CodeConflict, "the workspace moved while its terminal opened; try again")
+
+		return
+	}
 
 	// A TERMINAL IS LONG: the edge's read and write bounds are for its own small
 	// requests, and a hijacked connection keeps them, so they are lifted here. What ends
@@ -126,33 +192,32 @@ func (s *Server) attach(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.relayAttach(r.Context(), conn, grant, id, att)
+	s.attaches.running.Add(1)
+	defer s.attaches.running.Done()
+
+	session, _ := s.cookies.SessionToken(r)
+	s.relayAttach(r.Context(), conn, grant, session, id, att)
 }
 
-// takeAttach holds a place for one more attach of g's person, and answers what gives it
-// back; or the status a refusal answers with when the person's or every person's
-// places are taken.
-func (s *Server) takeAttach(g *webauth.Grant) (func(), int) {
+// takeAttach holds a place for one more attach of g's person, by GitHub's numeric id,
+// which a rename does not change, and answers what gives it back; false when the
+// person's places are taken.
+func (s *Server) takeAttach(g *webauth.Grant) (func(), bool) {
 	owner := g.Principal.Issuer + "/" + g.Principal.Subject
+	if id, ok := g.Principal.GitHubID(); ok {
+		owner = "github/" + strconv.FormatInt(id, 10)
+	}
 
 	s.attaches.mu.Lock()
 	defer s.attaches.mu.Unlock()
 
 	if s.attaches.byOwner[owner] >= attachPerOwner {
-		return nil, http.StatusTooManyRequests
-	}
-
-	select {
-	case s.attaches.slots <- struct{}{}:
-	default:
-		return nil, http.StatusServiceUnavailable
+		return nil, false
 	}
 
 	s.attaches.byOwner[owner]++
 
 	return func() {
-		<-s.attaches.slots
-
 		s.attaches.mu.Lock()
 		defer s.attaches.mu.Unlock()
 
@@ -161,7 +226,7 @@ func (s *Server) takeAttach(g *webauth.Grant) (func(), int) {
 		if s.attaches.byOwner[owner] <= 0 {
 			delete(s.attaches.byOwner, owner)
 		}
-	}, 0
+	}, true
 }
 
 // attachEnd is why a stream ended, as the side that saw it says.
@@ -169,7 +234,8 @@ type attachEnd struct {
 	mu         sync.Mutex
 	exited     bool
 	notFrame   bool
-	recheck    bool
+	authEnded  bool
+	moved      bool
 	clientGone bool
 }
 
@@ -180,11 +246,16 @@ func (e *attachEnd) set(f func(*attachEnd)) {
 	f(e)
 }
 
+// attachRecheckWait bounds one recheck of an open terminal: one that does not answer in
+// time ends it, as could-not-tell ends a preview's stream.
+const attachRecheckWait = 30 * time.Second
+
 // relayAttach carries frames between the client and the guest until either ends, the
 // grant ends, the binding ends or the edge stops, and closes the stream with the code
-// that says which (ADR-040), each cause asked in the order the ADR gives.
-func (s *Server) relayAttach(req context.Context, conn *websocket.Conn, g *webauth.Grant, id string,
-	att *Attachment,
+// that says which (ADR-040), each cause asked in the order the ADR gives. session is the
+// session token the request was authenticated by, empty for a bearer token.
+func (s *Server) relayAttach(req context.Context, conn *websocket.Conn, g *webauth.Grant, session webauth.Secret,
+	id string, att *Attachment,
 ) {
 	ctx, cancel := g.Bind(req)
 	defer cancel()
@@ -201,7 +272,8 @@ func (s *Server) relayAttach(req context.Context, conn *websocket.Conn, g *webau
 	// close code. They end with the bounded close below instead.
 	wire := context.WithoutCancel(req)
 
-	// THE GUEST'S FRAMES, one a message; an Exit is sent on and ends the stream.
+	// THE GUEST'S FRAMES, one a message; an Exit is sent on and ends the stream. It is
+	// recorded before it is written, so no cause racing its delivery closes over it.
 	wg.Go(func() {
 		defer cancel()
 
@@ -216,13 +288,11 @@ func (s *Server) relayAttach(req context.Context, conn *websocket.Conn, g *webau
 				return
 			}
 
-			if err := conn.WriteMessage(wire, msg.Bytes()); err != nil {
-				return
-			}
-
 			if f.Kind == relay.KindExit {
 				end.set(func(e *attachEnd) { e.exited = true })
+			}
 
+			if err := conn.WriteMessage(wire, msg.Bytes()); err != nil || f.Kind == relay.KindExit {
 				return
 			}
 		}
@@ -259,7 +329,8 @@ func (s *Server) relayAttach(req context.Context, conn *websocket.Conn, g *webau
 		}
 	})
 
-	// THE OWNER IS PROVED AGAIN while the terminal is open, as a request would be.
+	// THE OWNER, AND THE SESSION, ASKED AGAIN while the terminal is open, as a request
+	// would be: GitHub's word on writing to the workspace, and on the person's sign-in.
 	wg.Go(func() {
 		tick := time.NewTicker(s.opts.Recheck)
 		defer tick.Stop()
@@ -271,8 +342,15 @@ func (s *Server) relayAttach(req context.Context, conn *websocket.Conn, g *webau
 			case <-tick.C:
 			}
 
-			if s.opts.Attach.Recheck(ctx, g, id) != nil {
-				end.set(func(e *attachEnd) { e.recheck = true })
+			moved, ended := s.recheckAttach(ctx, g, session, id)
+
+			// A RESULT ANOTHER CAUSE OUTRAN decides nothing: the stream already ended.
+			if ctx.Err() != nil {
+				return
+			}
+
+			if moved || ended {
+				end.set(func(e *attachEnd) { e.moved, e.authEnded = moved, ended })
 				cancel()
 
 				return
@@ -296,6 +374,49 @@ func (s *Server) relayAttach(req context.Context, conn *websocket.Conn, g *webau
 	wg.Wait()
 }
 
+// recheckAttach asks again whether an open terminal stands, within attachRecheckWait,
+// answering two causes: a workspace that no longer runs (moved), and everything else
+// that refuses, could-not-tell included (ended).
+func (s *Server) recheckAttach(ctx context.Context, g *webauth.Grant, session webauth.Secret, id string,
+) (bool, bool) {
+	check, cancel := context.WithTimeout(ctx, s.attaches.recheckWait)
+	defer cancel()
+
+	type answer struct{ moved, ended bool }
+
+	got := make(chan answer, 1)
+
+	go func() {
+		// THE SESSION FIRST, whose recheck asks GitHub whether the person's sign-in still
+		// stands; a bearer token's revocation reaches the grant itself.
+		if session != "" {
+			if _, _, refused := s.session(check, session); refused != nil {
+				got <- answer{ended: true}
+
+				return
+			}
+		}
+
+		refused := s.opts.Attach.Recheck(check, g, id)
+
+		switch {
+		case refused == nil:
+			got <- answer{}
+		case refused.Status == http.StatusConflict:
+			got <- answer{moved: true}
+		default:
+			got <- answer{ended: true}
+		}
+	}()
+
+	select {
+	case a := <-got:
+		return a.moved, a.ended
+	case <-check.Done():
+		return false, true
+	}
+}
+
 // attachClose is the code and reason a stream that ended is closed with, each cause
 // asked in ADR-040's order; 0 for a client that went away of its own accord.
 func (s *Server) attachClose(g *webauth.Grant, att *Attachment, end *attachEnd) (int, string) {
@@ -311,9 +432,9 @@ func (s *Server) attachClose(g *webauth.Grant, att *Attachment, end *attachEnd) 
 	// stopping edge has ended the grant too, and the client is told the edge stopped.
 	case s.base.Err() != nil:
 		return websocket.CloseGoingAway, reasonStopping
-	case end.recheck || !g.Holds():
+	case end.authEnded || !g.Holds():
 		return websocket.CloseAuthorisationEnded, reasonAuthEnded
-	case att.Life.Err() != nil:
+	case end.moved || att.Life.Err() != nil:
 		return websocket.CloseMoved, reasonMoved
 	case end.notFrame:
 		return websocket.CloseUnsupported, reasonNotAFrame
@@ -332,5 +453,15 @@ func clientFrame(msg []byte) bool {
 		return false
 	}
 
-	return f.Kind == relay.KindData || f.Kind == relay.KindResize
+	switch f.Kind {
+	case relay.KindData:
+		return true
+	case relay.KindResize:
+		// A WINDOW'S SIZE IS ITS FOUR BYTES, or it is no frame the guest reads.
+		_, _, err := relay.ParseResize(f.Payload)
+
+		return err == nil
+	default:
+		return false
+	}
 }

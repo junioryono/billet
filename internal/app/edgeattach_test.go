@@ -13,6 +13,7 @@ import (
 
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/api"
+	"github.com/junioryono/billet/internal/github"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/nodeplane"
 	"github.com/junioryono/billet/internal/webauth"
@@ -99,6 +100,17 @@ func TestAnAttachIsOpenedOnlyForAProvedOwner(t *testing.T) {
 		t.Errorf("the attach holds %d bindings, its life %v", held, att.Life.Err())
 	}
 
+	// IN USE: the workspace is marked active, as a preview's request marks it.
+	bindings.writes.Wait()
+
+	bindings.a.(*previewLedgerFake).mu.Lock()
+	touched := bindings.a.(*previewLedgerFake).touched
+	bindings.a.(*previewLedgerFake).mu.Unlock()
+
+	if touched != 1 {
+		t.Errorf("an open terminal marked its workspace in use %d times, want once", touched)
+	}
+
 	att.End()
 
 	bindings.mu.Lock()
@@ -109,15 +121,24 @@ func TestAnAttachIsOpenedOnlyForAProvedOwner(t *testing.T) {
 		t.Error("an ended attach kept its binding")
 	}
 
+	// EACH OF GITHUB'S ANSWERS AS Requests.ProveOwner WRAPS IT, so the words follow the
+	// answer and not the wrapping: a denial, no App reaching the repository, and GitHub
+	// not answering, which is could-not-tell.
+	proved := func(err error) error {
+		return fmt.Errorf("%w: %w: octocat may not attach to %s: %w", alloc.ErrWorkspaceRefused,
+			workspacectl.ErrNotProved, previewWS, err)
+	}
+
 	for name, tc := range map[string]struct {
 		prover attachProver
 		status int
 		code   string
 	}{
 		"no workspaces App":     {attachProver{fmt.Errorf("%w: %w", alloc.ErrWorkspaceRefused, workspacectl.ErrNoWriteProof)}, http.StatusNotImplemented, api.CodeNotOffered},
-		"GitHub refused":        {attachProver{fmt.Errorf("%w: %w: no", alloc.ErrWorkspaceRefused, workspacectl.ErrNotProved)}, http.StatusForbidden, api.CodeForbidden},
+		"GitHub refused":        {attachProver{proved(github.ErrNoWriteAccess)}, http.StatusForbidden, api.CodeForbidden},
+		"no App reaches it":     {attachProver{proved(github.ErrNotCovered)}, http.StatusForbidden, api.CodeForbidden},
 		"ids never recorded":    {attachProver{fmt.Errorf("%w: never recorded", alloc.ErrWorkspaceRefused)}, http.StatusForbidden, api.CodeForbidden},
-		"GitHub could not tell": {attachProver{errors.New("GitHub did not answer")}, http.StatusServiceUnavailable, api.CodeUnavailable},
+		"GitHub could not tell": {attachProver{proved(errors.New("GitHub did not answer"))}, http.StatusServiceUnavailable, api.CodeUnavailable},
 	} {
 		streams := &attachStreams{}
 		a, _ := anAttach(tc.prover, streams)
@@ -185,4 +206,69 @@ func TestAnAttachsRefusedOpenSaysWhy(t *testing.T) {
 			t.Errorf("%s: a refused open kept its binding", name)
 		}
 	}
+}
+
+// NO NODE WIRE, NO TERMINAL: said as not offered once the person is known to own the
+// workspace, and GitHub is asked nothing.
+func TestAnAttachWithNoNodeWireIsNotOffered(t *testing.T) {
+	t.Parallel()
+
+	a, _ := anAttach(attachProver{errors.New("asked")}, &attachStreams{})
+	a.plane, a.bindings = nil, nil
+
+	if _, refused := a.Open(t.Context(), theOwner(t), previewWS); refused == nil ||
+		refused.Status != http.StatusNotImplemented || refused.Code != api.CodeNotOffered {
+		t.Errorf("an attach with no node wire answered %+v, want 501 not_offered", refused)
+	}
+}
+
+// A MOVE WHILE A TERMINAL OPENS REFUSES IT, and closes the stream that opened late: no
+// terminal is handed over on the compute the workspace left.
+func TestAMoveWhileATerminalOpensRefusesIt(t *testing.T) {
+	t.Parallel()
+
+	streams := &movingStreams{}
+	a, bindings := anAttach(attachProver{}, nil)
+	a.plane = streams
+	streams.move = func() {
+		bindings.mu.Lock()
+		defer bindings.mu.Unlock()
+
+		for b := range bindings.bound {
+			b.cancel()
+		}
+	}
+
+	_, refused := a.Open(t.Context(), theOwner(t), previewWS)
+	if refused == nil || refused.Status != http.StatusConflict {
+		t.Fatalf("a terminal opened across a move answered %+v, want 409", refused)
+	}
+
+	if !streams.closed {
+		t.Error("the stream that opened late was left open")
+	}
+}
+
+// movingStreams opens a stream, moving the workspace while it does.
+type movingStreams struct {
+	move   func()
+	closed bool
+}
+
+func (s *movingStreams) OpenNodeStream(context.Context, string, nodeapi.StreamOpen) (io.ReadWriteCloser, error) {
+	s.move()
+
+	return &closeRecorder{s: s}, nil
+}
+
+type closeRecorder struct {
+	io.ReadWriter
+
+	s *movingStreams
+}
+
+func (c *closeRecorder) Close() error {
+	c.s.closed = true
+
+	return nil
 }
