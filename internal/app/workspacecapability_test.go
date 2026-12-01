@@ -67,7 +67,7 @@ func (b browsingHost) LaunchBrowser(context.Context, provider.Spec, string, prov
 	return nil, errors.New("not reached")
 }
 
-func (b browsingHost) DialBrowser(context.Context, string, int) (io.ReadWriteCloser, error) {
+func (b browsingHost) DialBrowser(context.Context, string, string, int) (io.ReadWriteCloser, error) {
 	return nil, errors.New("not reached")
 }
 

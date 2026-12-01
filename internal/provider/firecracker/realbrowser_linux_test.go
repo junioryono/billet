@@ -33,7 +33,7 @@ import (
 // session: a fork in a network namespace of its own, its egress watched, proved unique and
 // released before anything reaches it. The engine is then started over its control port,
 // learning the guest's own fields, and driven over CDP on its port 5154, each through the
-// VMM's vsock exactly as the node's relay streams reach them (DialGuest). It proves what
+// VMM's vsock exactly as the node's relay streams reach them (DialBrowser). It proves what
 // #1021's record left open: Chrome under billet's guest kernel and its sandbox, CDP over a
 // real guest's vsock, a page that loads from the network through the session's namespace,
 // and the time from a warm golden to a usable CDP endpoint, logged beside
@@ -173,7 +173,7 @@ func runRealBrowserSession(t *testing.T, p *Provider, env realHost, snapshot str
 
 	var started guestbrowser.Started
 
-	listening := realEngineCall(t, p, name, guestbrowser.ControlPort, func(conn net.Conn) error {
+	listening := realEngineCall(t, p, name, session, guestbrowser.ControlPort, func(conn net.Conn) error {
 		var err error
 		started, err = guestbrowser.StartLearning(t.Context(), conn, chosen, nil, 0)
 
@@ -196,9 +196,9 @@ func runRealBrowserSession(t *testing.T, p *Provider, env realHost, snapshot str
 	}
 
 	// CDP, OVER THE GUEST'S VSOCK ON THE ENGINE'S PORT, as a node's relay stream reaches it.
-	stream, err := p.DialGuest(t.Context(), name, guestbrowser.CDPPort)
+	stream, err := p.DialBrowser(t.Context(), name, session, guestbrowser.CDPPort)
 	if err != nil {
-		t.Fatalf("DialGuest CDP: %v", err)
+		t.Fatalf("DialBrowser CDP: %v", err)
 	}
 	defer stream.Close()
 
@@ -279,13 +279,13 @@ func runRealBrowserSession(t *testing.T, p *Provider, env realHost, snapshot str
 
 // realEngineCall runs call on a connection to the session's engine on port, asking again
 // while nothing listens there, within two minutes, and answers when it first listened.
-func realEngineCall(t *testing.T, p *Provider, name string, port int, call func(net.Conn) error) time.Time {
+func realEngineCall(t *testing.T, p *Provider, name, session string, port int, call func(net.Conn) error) time.Time {
 	t.Helper()
 
 	deadline := time.Now().Add(2 * time.Minute)
 
 	for {
-		stream, err := p.DialGuest(t.Context(), name, port)
+		stream, err := p.DialBrowser(t.Context(), name, session, port)
 		if err == nil {
 			listened := time.Now()
 

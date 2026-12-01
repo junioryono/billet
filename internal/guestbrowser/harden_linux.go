@@ -8,9 +8,13 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"syscall"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/junioryono/billet/internal/regularfile"
 )
 
 // A BILLET IMAGE KEEPS GITHUB'S MODES, WHICH NO ACCOUNT BUT ROOT'S CHROME MAY RUN UNDER.
@@ -33,11 +37,19 @@ var errNotRoots = errors.New("guestbrowser: a name on Chrome's path is not root'
 
 // Harden takes chrome's path for the engine, and answers nil only once the engine's own
 // check accepts it.
-func Harden(chrome string) error { return harden(chrome, 0) }
+func Harden(chrome string) error { return harden(chrome, 0, HardenedMarker) }
 
 // harden is Harden for names owned by owner, root in a guest and the test's own account in
-// its tests, as executable's owner is.
-func harden(chrome string, owner uint32) error {
+// its tests, as executable's owner is, its proof written at marker.
+//
+// THE PROOF GOES FIRST AND COMES BACK LAST: removed before the walk, and written only once
+// the whole path was taken and the engine's check accepts it, so a walk that stopped
+// part-way leaves none and the engine runs no Chrome.
+func harden(chrome string, owner uint32, marker string) error {
+	if err := os.Remove(marker); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("guestbrowser: remove the proof of an earlier taking: %w", err)
+	}
+
 	if !filepath.IsAbs(chrome) || filepath.Clean(chrome) != chrome || chrome == "/" {
 		return fmt.Errorf("guestbrowser: %s is not an absolute, clean path", chrome)
 	}
@@ -83,14 +95,14 @@ func harden(chrome string, owner uint32) error {
 
 	// CHROME'S OWN DIRECTORY AND EVERYTHING IN IT, its program and its libraries: no
 	// account but root may write any of it.
-	var top unix.Stat_t
-	if err := unix.Fstat(fd, &top); err != nil {
+	top, err := mountOf(fd)
+	if err != nil {
 		_ = unix.Close(fd)
 
-		return fmt.Errorf("guestbrowser: read Chrome's directory: %w", err)
+		return err
 	}
 
-	w := &unsharing{owner: owner, dev: top.Dev, left: maxHardened}
+	w := &unsharing{owner: owner, mount: top, left: maxHardened}
 	err = w.unshare(fd, ".")
 	_ = unix.Close(fd)
 
@@ -105,6 +117,34 @@ func harden(chrome string, owner uint32) error {
 		return fmt.Errorf("guestbrowser: Chrome's path is still not one the engine runs: %w", err)
 	case !ok:
 		return ErrChromeAbsent
+	}
+
+	return writeProof(marker)
+}
+
+// writeProof writes the proof Chrome's path was taken, whole or not at all: a file of its
+// own beside it, renamed over its name.
+func writeProof(marker string) error {
+	dir := filepath.Dir(marker)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("guestbrowser: make the proof's directory: %w", err)
+	}
+
+	tmp := filepath.Join(dir, "."+filepath.Base(marker)+".new")
+	// AN EARLIER ATTEMPT'S IS REMOVED, and its absence the exclusive open below holds.
+	_ = os.Remove(tmp)
+
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o644)
+	if err != nil {
+		return fmt.Errorf("guestbrowser: write the proof Chrome's path was taken: %w", err)
+	}
+
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("guestbrowser: write the proof Chrome's path was taken: %w", err)
+	}
+
+	if err := os.Rename(tmp, marker); err != nil {
+		return fmt.Errorf("guestbrowser: write the proof Chrome's path was taken: %w", err)
 	}
 
 	return nil
@@ -138,14 +178,35 @@ func stickyIfShared(fd int, owner uint32) error {
 // stays on, and how many more entries it takes.
 type unsharing struct {
 	owner uint32
-	dev   uint64
+	mount regularfile.Mount
 	left  int
+}
+
+// mountOf is the mount fd was reached through, as the kernel says it: its device, and its
+// mount's identity where statx reports one, so a bind mount from the same filesystem is
+// told apart too.
+func mountOf(fd int) (regularfile.Mount, error) {
+	var stx unix.Statx_t
+	if err := unix.Statx(fd, "", unix.AT_EMPTY_PATH, unix.STATX_MNT_ID, &stx); err != nil {
+		return regularfile.Mount{}, fmt.Errorf("guestbrowser: read which mount a name of Chrome's is on: %w", err)
+	}
+
+	m := regularfile.Mount{Dev: unix.Mkdev(stx.Dev_major, stx.Dev_minor)}
+	if stx.Mask&unix.STATX_MNT_ID != 0 {
+		m.Known, m.ID = true, stx.Mnt_id
+	}
+
+	return m, nil
 }
 
 // unshare takes group and other write from the directory fd, at rel below Chrome's
 // directory, and everything below it, each opened from its directory without following a
 // link.
 func (w *unsharing) unshare(fd int, rel string) error {
+	if err := w.onMount(fd); err != nil {
+		return err
+	}
+
 	if err := takeWrite(fd, w.owner); err != nil {
 		return err
 	}
@@ -196,7 +257,7 @@ func (w *unsharing) entry(fd int, rel, name string) error {
 		return fmt.Errorf("guestbrowser: read a name in Chrome's directory: %w", err)
 	}
 
-	if st.Dev != w.dev {
+	if !w.mount.Holds(regularfile.Mount{Dev: st.Dev}) {
 		return errors.New("guestbrowser: Chrome's directory holds another filesystem's mount")
 	}
 
@@ -226,11 +287,31 @@ func (w *unsharing) entry(fd int, rel, name string) error {
 		}
 		defer unix.Close(file)
 
+		if err := w.onMount(file); err != nil {
+			return err
+		}
+
 		return takeWrite(file, w.owner)
 	default:
 		return errors.New("guestbrowser: Chrome's directory holds a name that is neither a file, a directory " +
 			"nor a link")
 	}
+}
+
+// onMount refuses what fd holds unless it is on Chrome's directory's mount, judged on the
+// descriptor opened: a bind mount below the directory, even of the same filesystem, is not
+// Chrome's to take.
+func (w *unsharing) onMount(fd int) error {
+	m, err := mountOf(fd)
+	if err != nil {
+		return err
+	}
+
+	if !w.mount.Holds(m) {
+		return errors.New("guestbrowser: Chrome's directory holds another mount")
+	}
+
+	return nil
 }
 
 // maxLink bounds a link's target the walk reads.
@@ -254,8 +335,13 @@ func (w *unsharing) link(fd int, rel, name string, st unix.Stat_t) error {
 		return errors.New("guestbrowser: a link in Chrome's directory is longer than its bound")
 	}
 
+	// NO ".." AT ALL, never a lexical judgement of one: the kernel resolves a link on the
+	// way before the ".." after it, so "b/../x" with b a link to "." leaves the directory
+	// however clean its spelling. A target of plain names only goes down from its link's
+	// directory, every link it passes held to the same rule.
 	target := string(buf[:n])
-	if filepath.IsAbs(target) || !filepath.IsLocal(filepath.Join(rel, target)) {
+	if target == "" || filepath.IsAbs(target) || slices.Contains(strings.Split(target, "/"), "..") ||
+		!filepath.IsLocal(filepath.Join(rel, target)) {
 		return errors.New("guestbrowser: a link in Chrome's directory leads out of it")
 	}
 

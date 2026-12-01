@@ -5,3 +5,5 @@ StreamOpen.compute tag omitempty
 StreamOpen.compute string
 StreamOpen.port tag omitempty
 StreamOpen.port uint16
+StreamOpen.session tag omitempty
+StreamOpen.session string

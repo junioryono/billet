@@ -147,9 +147,9 @@ func (p *Provider) checkWorkspace(ctx context.Context, spec provider.Spec, snaps
 		return goldenNetwork{}, fmt.Errorf("firecracker: %s is a workspace with no network allowlist, and a "+
 			"workspace's egress is always a list", spec.Name)
 	case spec.Workload == provider.WorkloadBrowser && spec.Egress == nil:
-		// A BROWSER SESSION'S EGRESS IS A LIST OR WATCHED, never unnamed: open is
-		// egress.Observe, said on purpose. Either way its namespace refuses every
-		// internal range (workspacenet), whatever its policy admits.
+		// A BROWSER SESSION'S EGRESS IS WATCHED, never unnamed: open is egress.Observe,
+		// said on purpose (provider.CheckBrowser refuses a list). Its namespace refuses
+		// every internal range (workspacenet).
 		return goldenNetwork{}, fmt.Errorf("firecracker: %s is a browser session with no network policy", spec.Name)
 	case !p.pool.IsValid():
 		return goldenNetwork{}, fmt.Errorf("firecracker: %s is a workspace, and this node has no "+

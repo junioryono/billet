@@ -91,6 +91,12 @@ func testEngine(t *testing.T) (*Engine, string, string) {
 		PolicyDir: t.TempDir(), FontDirs: []string{}})
 	e.marker, e.markerOwner, e.stateOwner = marker, uint32(os.Getuid()), uint32(os.Getuid())
 
+	// CHROME'S PATH TAKEN, so these tests reach what they test.
+	e.hardened = filepath.Join(t.TempDir(), "hardened")
+	if err := os.WriteFile(e.hardened, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
 	return e, marker, ran
 }
 
@@ -1486,4 +1492,24 @@ func TestAProgramNamedAsADirectoryIsRefused(t *testing.T) {
 	if ok, err := executable(link, uint32(os.Getuid())); ok || err == nil {
 		t.Errorf("executable of a link to %s/ = %v, %v; want a refusal", program, ok, err)
 	}
+}
+
+// NO CHROME WITHOUT THE PROOF ITS WHOLE PATH WAS TAKEN (#1022): a start where the proof is
+// missing is answered as no Chrome, which ends its fork, and runs nothing.
+func TestAStartWithoutTheHardeningsProofRunsNoChrome(t *testing.T) {
+	e, marker, ran := testEngine(t)
+
+	if err := os.WriteFile(marker, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Remove(e.hardened); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := e.Start(t.Context(), validIdentity(), false, nil); !errors.Is(err, ErrChromeAbsent) {
+		t.Errorf("Start without the hardening's proof = %v, want ErrChromeAbsent", err)
+	}
+
+	notRun(t, ran, "without the hardening's proof")
 }

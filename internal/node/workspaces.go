@@ -734,6 +734,7 @@ func (r *Runner) workspaceDestroy(ctx context.Context, cmd nodeapi.WorkspaceComm
 
 	if !found {
 		out.Stopped = true
+		r.browsers.forget(cmd.Compute)
 
 		return nil
 	}

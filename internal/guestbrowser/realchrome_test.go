@@ -121,6 +121,13 @@ func newRealEngine(t *testing.T) *realEngine {
 		Log: slog.New(slog.NewTextHandler(lockedWriter{r.log, r.logMu}, &slog.HandlerOptions{Level: slog.LevelDebug})),
 	})
 	e.marker = marker
+
+	// THE CONTAINER'S CHROME IS ROOT'S ALONE, as a fork's is once its path is taken, which
+	// is what the proof stands for here.
+	e.hardened = filepath.Join(t.TempDir(), "hardened")
+	if err := os.WriteFile(e.hardened, []byte("test\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	e.observedBy = func(_ version, o observed, header string) {
 		select {
 		case r.observed <- o:

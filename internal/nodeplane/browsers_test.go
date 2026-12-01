@@ -18,7 +18,7 @@ const (
 )
 
 // aBrowserStart is a browser session's launch that should be queued: its session, an
-// identity and its egress said open.
+// identity and its egress said open with no network, the only egress a session has.
 func aBrowserStart() nodeapi.WorkspaceCommand {
 	return nodeapi.WorkspaceCommand{Compute: aCompute, Browser: &nodeapi.BrowserStart{
 		Session: aSession, Identity: `{"locale":"en-US"}`, Learn: true, Open: true}}

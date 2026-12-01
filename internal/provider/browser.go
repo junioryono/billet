@@ -36,14 +36,13 @@ type BrowserHost interface {
 	// fork it finds that was never released is ended and restored afresh.
 	LaunchBrowser(ctx context.Context, spec Spec, snapshot string, want SnapshotEvidence) (*Instance, error)
 
-	// DialBrowser connects to a port of a browser session's guest, only once its fork is
-	// recorded a browser session's, proved unique and released, judged under the same
-	// hold of the instance as a teardown and a restore, so no dial reaches a fork still
-	// held or another kind of guest under its name. ErrWorkspaceNotRunning is a session
-	// not yet released, ErrNotWorkspace an instance that is no browser session, and
-	// ErrNoGuestListener a guest with nothing on the port. What it returns carries the
-	// guest's bytes, which nothing on the host reads.
-	DialBrowser(ctx context.Context, instance string, port int) (io.ReadWriteCloser, error)
+	// DialBrowser connects to a port of session's guest, only once its fork is recorded as
+	// session's, proved unique and released, and only to the VMM that record is of: no dial
+	// reaches a fork still held, another session's, or another kind of guest under its
+	// name. ErrWorkspaceNotRunning is a session not yet released, ErrNotWorkspace an
+	// instance that is not session's, and ErrNoGuestListener a guest with nothing on the
+	// port. What it returns carries the guest's bytes, which nothing on the host reads.
+	DialBrowser(ctx context.Context, instance, session string, port int) (io.ReadWriteCloser, error)
 }
 
 // CheckBrowser refuses a browser session's spec that is not one: one naming no session
@@ -53,7 +52,7 @@ func CheckBrowser(spec Spec) error {
 	switch {
 	case spec.Workload != WorkloadBrowser:
 		return fmt.Errorf("provider: %s asks to run a %s as a browser session", spec.Name, spec.Workload)
-	case spec.Browser == nil:
+	case spec.Browser == nil || !SessionID(spec.Browser.SessionID):
 		return fmt.Errorf("provider: %s asks to run a browser session and names none", spec.Name)
 	case spec.Workspace == nil:
 		return fmt.Errorf("provider: %s is a browser session with no namespace of its own", spec.Name)
@@ -75,6 +74,22 @@ func CheckBrowser(spec Spec) error {
 	}
 
 	return nil
+}
+
+// SessionID reports whether id has the shape the control plane gives a browser session: 32
+// lower-case hex digits, as a compute lease's id. An empty one names nothing.
+func SessionID(id string) bool {
+	if len(id) != 32 {
+		return false
+	}
+
+	for _, r := range id {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
+			return false
+		}
+	}
+
+	return true
 }
 
 // boundedID keeps an id quoted in an error short.

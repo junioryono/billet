@@ -79,6 +79,10 @@ type StreamOpen struct {
 	Compute string `json:"compute,omitempty"`
 	// Port is the preview port (StreamWorkspacePort).
 	Port uint16 `json:"port,omitempty"`
+	// Session is the browser session a browser stream reaches (StreamBrowserCDP,
+	// StreamBrowserView, StreamBrowserInput), which its node holds the instance to: one
+	// recorded as another session's, or none, is not reached.
+	Session string `json:"session,omitempty"`
 }
 
 // The codes a node refuses a stream with. The vocabulary is closed; a reason beside

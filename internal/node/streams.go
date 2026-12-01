@@ -213,7 +213,11 @@ func (r *Runner) openBrowserStream(ctx context.Context, open nodeapi.StreamOpen)
 		return nil, refuse(nodeapi.StreamUnavailable, "this node's backend cannot reach a browser session's engine")
 	}
 
-	stream, err := host.DialBrowser(ctx, instance, port)
+	if err := workspace.CheckID(open.Session); err != nil {
+		return nil, refuse(nodeapi.StreamNotFound, "the open names no session")
+	}
+
+	stream, err := host.DialBrowser(ctx, instance, open.Session, port)
 	if err == nil {
 		return stream, nil
 	}

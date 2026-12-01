@@ -77,8 +77,15 @@ func TestHardenTakesChromesPathForTheEngine(t *testing.T) {
 		t.Fatal("the engine runs a Chrome every account may write, so this test proves nothing")
 	}
 
-	if err := harden(chrome, owner); err != nil {
+	proof := filepath.Join(t.TempDir(), "proof")
+
+	if err := harden(chrome, owner, proof); err != nil {
 		t.Fatalf("harden: %v", err)
+	}
+
+	// THE PROOF IS WRITTEN once the whole path was taken.
+	if info, err := os.Lstat(proof); err != nil || !info.Mode().IsRegular() {
+		t.Errorf("the proof Chrome's path was taken is %v, %v, want a regular file", info, err)
 	}
 
 	dir := filepath.Dir(chrome)
@@ -103,7 +110,7 @@ func TestHardenTakesChromesPathForTheEngine(t *testing.T) {
 	}
 
 	// TAKEN AGAIN, NOTHING CHANGES.
-	if err := harden(chrome, owner); err != nil {
+	if err := harden(chrome, owner, filepath.Join(t.TempDir(), "proof")); err != nil {
 		t.Errorf("harden asked again: %v", err)
 	}
 }
@@ -131,7 +138,7 @@ func TestHardenRefusesAPathItCannotTake(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		if err := harden(chrome, owner); err == nil {
+		if err := harden(chrome, owner, filepath.Join(t.TempDir(), "proof")); err == nil {
 			t.Error("a path through a link was taken")
 		}
 
@@ -158,8 +165,42 @@ func TestHardenRefusesAPathItCannotTake(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		if err := harden(chrome, owner); err == nil {
+		if err := harden(chrome, owner, filepath.Join(t.TempDir(), "proof")); err == nil {
 			t.Error("a directory holding a link out of it was taken")
+		}
+
+		if got := mode(t, outside); got != 0o666 {
+			t.Errorf("what the link leads to was changed to %v", got)
+		}
+	})
+
+	t.Run("a link out through a link to its own directory", func(t *testing.T) {
+		t.Parallel()
+
+		base, chrome := chromeTree(t)
+		dir := filepath.Dir(chrome)
+
+		outside := filepath.Join(filepath.Dir(dir), "outside.so")
+		if err := forkSafeWriteFile(outside, []byte("x"), 0o666); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := os.Chmod(outside, 0o666); err != nil {
+			t.Fatal(err)
+		}
+
+		// "here" IS THE DIRECTORY ITSELF, so "here/../outside.so" leaves it while its clean
+		// spelling, "outside.so", does not.
+		if err := os.Symlink(".", filepath.Join(dir, "here")); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := os.Symlink("here/../outside.so", filepath.Join(dir, "libout.so")); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := harden(chrome, owner, filepath.Join(base, "proof")); err == nil {
+			t.Error("a directory holding a link out through a link to itself was taken")
 		}
 
 		if got := mode(t, outside); got != 0o666 {
@@ -176,7 +217,7 @@ func TestHardenRefusesAPathItCannotTake(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		if err := harden(chrome, owner); err == nil {
+		if err := harden(chrome, owner, filepath.Join(t.TempDir(), "proof")); err == nil {
 			t.Error("a directory holding an absolute link was taken")
 		}
 	})
@@ -190,7 +231,7 @@ func TestHardenRefusesAPathItCannotTake(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		if err := harden(chrome, owner); err == nil {
+		if err := harden(chrome, owner, filepath.Join(t.TempDir(), "proof")); err == nil {
 			t.Error("a directory holding a FIFO was taken")
 		}
 	})
@@ -206,7 +247,7 @@ func TestHardenRefusesAPathItCannotTake(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			err := harden(path, owner)
+			err := harden(path, owner, filepath.Join(t.TempDir(), "proof"))
 			if err == nil || !strings.Contains(err.Error(), "is not an absolute, clean path") {
 				t.Errorf("%q = %v, want it refused as not absolute and clean", path, err)
 			}
@@ -229,7 +270,7 @@ func TestHardenRefusesAPathItCannotTake(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		if err := harden(chrome, owner); err == nil || !strings.Contains(err.Error(), "another name") {
+		if err := harden(chrome, owner, filepath.Join(t.TempDir(), "proof")); err == nil || !strings.Contains(err.Error(), "another name") {
 			t.Errorf("a directory holding a file with a second name = %v, want it refused", err)
 		}
 
@@ -247,7 +288,7 @@ func TestHardenRefusesAPathItCannotTake(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		if err := harden(chrome, owner); !errors.Is(err, ErrChromeAbsent) {
+		if err := harden(chrome, owner, filepath.Join(t.TempDir(), "proof")); !errors.Is(err, ErrChromeAbsent) {
 			t.Errorf("harden of a missing Chrome = %v, want ErrChromeAbsent", err)
 		}
 	})
@@ -262,5 +303,31 @@ func TestAnUntrustedPathIsNamedSo(t *testing.T) {
 
 	if _, err := executable(chrome, uint32(os.Getuid())); !errors.Is(err, errUntrustedPath) {
 		t.Errorf("executable of a Chrome every account may write = %v, want errUntrustedPath", err)
+	}
+}
+
+// A WALK THAT STOPPED PART-WAY LEAVES NO PROOF, and one from an earlier taking is removed
+// first: the engine runs no Chrome without it, whatever the program's own path is.
+func TestAWalkThatStoppedLeavesNoProof(t *testing.T) {
+	t.Parallel()
+
+	_, chrome := chromeTree(t)
+	owner := uint32(os.Getuid())
+	proof := filepath.Join(t.TempDir(), "proof")
+
+	if err := os.WriteFile(proof, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := syscall.Mkfifo(filepath.Join(filepath.Dir(chrome), "pipe"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := harden(chrome, owner, proof); err == nil {
+		t.Fatal("a directory holding a FIFO was taken")
+	}
+
+	if _, err := os.Lstat(proof); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a walk that stopped left the proof (%v)", err)
 	}
 }

@@ -175,7 +175,7 @@ func TestABrowserSessionsForkReachesNothingUntilProvedAndReleased(t *testing.T) 
 			t.Errorf("DialGuest to an unreleased session's port %d = %v, want it refused before any dial", port, err)
 		}
 
-		if _, err := h.p.DialBrowser(t.Context(), theInstance, port); !errors.Is(err, provider.ErrWorkspaceNotRunning) {
+		if _, err := h.p.DialBrowser(t.Context(), theInstance, theSession, port); !errors.Is(err, provider.ErrWorkspaceNotRunning) {
 			t.Errorf("DialBrowser to an unreleased session's port %d = %v, want it refused before any dial", port, err)
 		}
 	}
@@ -186,7 +186,7 @@ func TestABrowserSessionsForkReachesNothingUntilProvedAndReleased(t *testing.T) 
 		t.Fatal(err)
 	}
 
-	if _, err := h.p.DialBrowser(t.Context(), theInstance, guestbrowser.CDPPort); !errors.Is(err,
+	if _, err := h.p.DialBrowser(t.Context(), theInstance, theSession, guestbrowser.CDPPort); !errors.Is(err,
 		provider.ErrWorkspaceNotRunning) {
 		t.Errorf("DialBrowser to a session released without its proof = %v, want it refused", err)
 	}
@@ -221,9 +221,10 @@ func TestAnInstanceThatIsNoBrowserSessionIsLeftAlone(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			if _, err := h.p.DialBrowser(t.Context(), theInstance, guestbrowser.CDPPort); err == nil ||
-				(other == "" && !errors.Is(err, provider.ErrNotWorkspace)) {
-				t.Errorf("DialBrowser to %s = %v, want it refused", name, err)
+			// REFUSED AS NOT THIS SESSION'S, before any socket is reached.
+			if _, err := h.p.DialBrowser(t.Context(), theInstance, theSession, guestbrowser.CDPPort); !errors.Is(err,
+				provider.ErrNotWorkspace) {
+				t.Errorf("DialBrowser to %s = %v, want ErrNotWorkspace", name, err)
 			}
 
 			h.mu.Lock()

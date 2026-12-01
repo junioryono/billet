@@ -82,7 +82,10 @@ type Engine struct {
 	// is who must own the state directory and every directory above it: root.
 	marker      string
 	markerOwner uint32
-	stateOwner  uint32
+	// hardened is the proof Chrome's whole path was taken (HardenedMarker), owned as the
+	// barrier's marker is.
+	hardened   string
+	stateOwner uint32
 	// observedBy and exitedBy are the real tests' views: what a verification read, with
 	// the Accept-Language header Chrome sent for it, and
 	// a profile after its browser exited cleanly and before it is packed.
@@ -119,7 +122,7 @@ func NewEngine(cfg Config) *Engine {
 		cfg.Log = slog.New(slog.DiscardHandler)
 	}
 
-	return &Engine{cfg: cfg, marker: UniqueMarker, accountEnded: endAccount}
+	return &Engine{cfg: cfg, marker: UniqueMarker, hardened: HardenedMarker, accountEnded: endAccount}
 }
 
 // browser is one launch.
@@ -331,12 +334,12 @@ func executable(path string, owner uint32) (bool, error) {
 	// more than the account its credentials name: the kernel applies either at exec,
 	// after the engine has dropped to the account.
 	if info.Mode()&(fs.ModeSetuid|fs.ModeSetgid) != 0 {
-		return false, errors.New("guestbrowser: " + path + " is set-ID")
+		return false, fmt.Errorf("%w: %s is set-ID", errUntrustedPath, path)
 	}
 
 	if _, err := unix.Getxattr(resolved, "security.capability", nil); !errors.Is(err, unix.ENODATA) {
 		if err == nil {
-			return false, errors.New("guestbrowser: " + path + " carries file capabilities")
+			return false, fmt.Errorf("%w: %s carries file capabilities", errUntrustedPath, path)
 		}
 
 		if !errors.Is(err, unix.ENOTSUP) {
@@ -494,6 +497,14 @@ func (e *Engine) admit(id Identity, learn bool) (*browser, Addition, error) {
 
 	if err := validate(); err != nil {
 		return nil, Addition{}, err
+	}
+
+	// NO CHROME WHOSE WHOLE PATH WAS NOT TAKEN: the program's own path may be root's while
+	// a library beside it is not, which the check below never reads (#1022).
+	if err := proveUnique(e.hardened, e.markerOwner); err != nil {
+		e.cfg.Log.Warn("Chrome's path was not taken, so it is not run")
+
+		return nil, Addition{}, ErrChromeAbsent
 	}
 
 	switch ok, err := executable(e.cfg.Chrome, e.stateOwner); {

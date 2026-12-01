@@ -20,6 +20,9 @@ import (
 	"github.com/junioryono/billet/internal/workspace"
 )
 
+// aSession is the browser session a stream names.
+var aSession = strings.Repeat("f", workspace.IDLength)
+
 // browserReaching is a reachingProvider that runs browser sessions: its browser dial is
 // recorded beside its other dials and answers as theirs does.
 type browserReaching struct {
@@ -34,8 +37,10 @@ func (p browserReaching) LaunchBrowser(context.Context, provider.Spec, string, p
 	return nil, errUnused
 }
 
-func (p browserReaching) DialBrowser(_ context.Context, instance string, port int) (io.ReadWriteCloser, error) {
-	p.dials = append(p.dials, fmt.Sprintf("browser %s:%d", instance, port))
+func (p browserReaching) DialBrowser(_ context.Context, instance, session string, port int) (io.ReadWriteCloser,
+	error,
+) {
+	p.dials = append(p.dials, fmt.Sprintf("browser %s %s:%d", session, instance, port))
 
 	return p.answer()
 }
@@ -57,7 +62,7 @@ func TestABrowserSessionsStreamsReachItsEnginesPortsAndNothingElse(t *testing.T)
 		host, &fakeJIT{setID: 7}, browserReaching{p}, nil)
 
 	for _, kind := range kinds {
-		stream, err := r.OpenStream(t.Context(), nodeapi.StreamOpen{Kind: kind, Compute: session})
+		stream, err := r.OpenStream(t.Context(), nodeapi.StreamOpen{Kind: kind, Compute: session, Session: aSession})
 		if err != nil {
 			t.Fatalf("%s: %v", kind, err)
 		}
@@ -67,9 +72,9 @@ func TestABrowserSessionsStreamsReachItsEnginesPortsAndNothingElse(t *testing.T)
 
 	name := provider.InstanceName(session)
 	want := []string{
-		fmt.Sprintf("browser %s:%d", name, guestbrowser.CDPPort),
-		fmt.Sprintf("browser %s:%d", name, guestbrowser.ViewPort),
-		fmt.Sprintf("browser %s:%d", name, guestbrowser.InputPort),
+		fmt.Sprintf("browser %s %s:%d", aSession, name, guestbrowser.CDPPort),
+		fmt.Sprintf("browser %s %s:%d", aSession, name, guestbrowser.ViewPort),
+		fmt.Sprintf("browser %s %s:%d", aSession, name, guestbrowser.InputPort),
 	}
 
 	if !slices.Equal(p.dials, want) {
@@ -103,7 +108,7 @@ func TestABrowserSessionsStreamsReachItsEnginesPortsAndNothingElse(t *testing.T)
 				browserReaching{p}, nil)
 
 			for _, kind := range kinds {
-				_, err := r.OpenStream(t.Context(), nodeapi.StreamOpen{Kind: kind, Compute: session})
+				_, err := r.OpenStream(t.Context(), nodeapi.StreamOpen{Kind: kind, Compute: session, Session: aSession})
 				if got := refusalCode(t, err); got != tc.want {
 					t.Errorf("%s: refused %s, want %s", kind, got, tc.want)
 				}
@@ -141,7 +146,7 @@ func TestABrowserStreamBeforeItsForkIsProvedIsNotRunningYet(t *testing.T) {
 			r := New(workspaceLedger{Allocator: a, open: map[string]workspace.Kind{session: workspace.KindBrowserSession}},
 				host, &fakeJIT{setID: 7}, browserReaching{p}, nil)
 
-			_, err := r.OpenStream(t.Context(), nodeapi.StreamOpen{Kind: nodeapi.StreamBrowserCDP, Compute: session})
+			_, err := r.OpenStream(t.Context(), nodeapi.StreamOpen{Kind: nodeapi.StreamBrowserCDP, Compute: session, Session: aSession})
 			if got := refusalCode(t, err); got != tc.want || strings.Contains(err.Error(), "/srv") {
 				t.Errorf("refused %s (%v), want %s quoting nothing of the provider's", got, err, tc.want)
 			}
@@ -290,7 +295,7 @@ func (h *browsingHost) LaunchBrowser(_ context.Context, spec provider.Spec, _ st
 	return inst, nil
 }
 
-func (h *browsingHost) DialBrowser(ctx context.Context, _ string, port int) (io.ReadWriteCloser, error) {
+func (h *browsingHost) DialBrowser(ctx context.Context, _, _ string, port int) (io.ReadWriteCloser, error) {
 	h.mu.Lock()
 	h.dialed = append(h.dialed, port)
 
@@ -521,7 +526,11 @@ func TestABrowserWhoseEngineWillNeverStartEndsItsFork(t *testing.T) {
 				t.Fatal("a refused start answered OK")
 			}
 
-			ended := len(host.destroyed) == 1 || (tc.destroyErr != nil && len(host.live) == 1)
+			ended := len(host.destroyAttempts) == 1 && host.destroyAttempts[0] == provider.InstanceName(
+				strings.Repeat("b", workspace.IDLength))
+			if tc.destroyErr != nil && len(host.live) != 1 {
+				t.Errorf("a fork whose end failed is gone from the backend: %v", host.live)
+			}
 			if ended != tc.ended || res.Workspace.NothingStarted != tc.nothingStarted {
 				t.Errorf("destroyed %v and answered nothing started %t, want ended %t and %t", host.destroyed,
 					res.Workspace.NothingStarted, tc.ended, tc.nothingStarted)
@@ -631,4 +640,62 @@ func TestABrowserLaunchThatCannotStartSaysWhy(t *testing.T) {
 			t.Errorf("an absent golden answered %+v", res.Workspace)
 		}
 	})
+}
+
+// A BROWSER STREAM NAMES ITS SESSION, and the backend is asked for that one: an open naming
+// none reaches nothing.
+func TestABrowserStreamNamesItsSession(t *testing.T) {
+	t.Parallel()
+
+	compute := strings.Repeat("a", workspace.IDLength)
+	a, host := newAllocatorWithHost(t)
+	p := &reachingProvider{fakeProvider: &fakeProvider{kind: config.ProviderFirecracker}}
+	r := New(workspaceLedger{Allocator: a, open: map[string]workspace.Kind{compute: workspace.KindBrowserSession}},
+		host, &fakeJIT{setID: 7}, browserReaching{p}, nil)
+
+	_, err := r.OpenStream(t.Context(), nodeapi.StreamOpen{Kind: nodeapi.StreamBrowserCDP, Compute: compute})
+	if got := refusalCode(t, err); got != nodeapi.StreamNotFound || len(p.dials) != 0 {
+		t.Errorf("an open naming no session was refused %s after dials %v, want not_found and none", got, p.dials)
+	}
+}
+
+// A REPLAY IS MATCHED BY WHAT IT ASKS, NOT HOW IT IS SPELLED, and answered with the first
+// answer's own timings: an identity encoded another way is the same start.
+func TestAReplayIsMatchedByWhatItAsks(t *testing.T) {
+	t.Parallel()
+
+	engine := &fakeEngine{}
+	host := newBrowsingHost(t, engine)
+	r := browsingRunner(t, host)
+
+	first := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserLaunch, aBrowserLaunch(t), false)
+	if !first.OK {
+		t.Fatalf("the launch failed: %s", first.Error)
+	}
+
+	// THE SAME IDENTITY, SPELLED OTHERWISE: its defaults written out, its members reordered.
+	var fields map[string]any
+	if err := json.Unmarshal([]byte(aBrowserLaunch(t).Browser.Identity), &fields); err != nil {
+		t.Fatal(err)
+	}
+
+	fields["mode"], fields["device"], fields["rendering"] = "headful", "desktop", "software"
+
+	respelled, err := json.MarshalIndent(fields, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := aBrowserLaunch(t)
+	cmd.Browser.Identity = string(respelled)
+
+	again := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserLaunch, cmd, false)
+	if !again.OK || again.Workspace.Browser == nil || *again.Workspace.Browser != *first.Workspace.Browser {
+		t.Errorf("a replay spelled otherwise answered %+v (%s), want the first answer %+v", again.Workspace.Browser,
+			again.Error, first.Workspace.Browser)
+	}
+
+	if len(engine.started) != 1 {
+		t.Errorf("the engine was started %d times, want once", len(engine.started))
+	}
 }

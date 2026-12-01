@@ -210,28 +210,19 @@ func (p *Provider) destroyUnproved(ctx context.Context, name, session string) er
 	})
 }
 
-// DialBrowser connects to port of a browser session's guest, judged and dialled under the
-// lease's lock, so the record that admits the dial is the record of the VMM it reaches: a
-// fork recorded a browser session's, proved unique and released. The jail is found
-// wherever it is, and only this deployment's.
-func (p *Provider) DialBrowser(ctx context.Context, instance string, port int) (io.ReadWriteCloser, error) {
-	unlock, err := p.lockLease(ctx, instance)
+// DialBrowser connects to port of session's guest. The record is judged under the lease's
+// lock, and read again once the handshake is done: the dial stands only if the same VMM
+// (its claim's uid, which no other microVM is given while it holds it) is still the
+// session's, proved unique and released, so a VMM replaced meanwhile under the name is
+// never answered for. The lock is not held across the handshake, so a slow guest holds
+// up no teardown, restore or inventory. The jail is found wherever it is, and only this
+// deployment's.
+func (p *Provider) DialBrowser(ctx context.Context, instance, session string, port int) (io.ReadWriteCloser,
+	error,
+) {
+	j, res, err := p.browserRecord(ctx, instance, session)
 	if err != nil {
 		return nil, err
-	}
-	defer unlock()
-
-	j, res, _, err := p.workspaceJail(instance)
-	if err != nil {
-		return nil, err
-	}
-
-	switch {
-	case res.Browser == "":
-		return nil, fmt.Errorf("firecracker: %w: %s runs no browser session", provider.ErrNotWorkspace, instance)
-	case !res.Released || !res.Unique.proved():
-		return nil, fmt.Errorf("firecracker: %w: %s is not yet recorded proved unique and released",
-			provider.ErrWorkspaceNotRunning, instance)
 	}
 
 	var d net.Dialer
@@ -248,5 +239,43 @@ func (p *Provider) DialBrowser(ctx context.Context, instance string, port int) (
 		return nil, fmt.Errorf("firecracker: %s: %w", instance, err)
 	}
 
+	_, again, err := p.browserRecord(ctx, instance, session)
+	if err != nil || again.UID != res.UID {
+		_ = stream.Close()
+
+		return nil, fmt.Errorf("firecracker: %w: %s changed while it was dialled", provider.ErrWorkspaceNotRunning,
+			instance)
+	}
+
 	return stream, nil
+}
+
+// browserRecord is instance's jail and record, read under the lease's lock, when it is a
+// fork of session proved unique and released.
+func (p *Provider) browserRecord(ctx context.Context, instance, session string) (jail, resources, error) {
+	if !provider.SessionID(session) {
+		return jail{}, resources{}, fmt.Errorf("firecracker: %w: the dial names no session", provider.ErrNotWorkspace)
+	}
+
+	unlock, err := p.lockLease(ctx, instance)
+	if err != nil {
+		return jail{}, resources{}, err
+	}
+	defer unlock()
+
+	j, res, _, err := p.workspaceJail(instance)
+	if err != nil {
+		return jail{}, resources{}, err
+	}
+
+	switch {
+	case res.Browser != session:
+		return jail{}, resources{}, fmt.Errorf("firecracker: %w: %s runs no such browser session",
+			provider.ErrNotWorkspace, instance)
+	case !res.Released || !res.Unique.proved():
+		return jail{}, resources{}, fmt.Errorf("firecracker: %w: %s is not yet recorded proved unique and released",
+			provider.ErrWorkspaceNotRunning, instance)
+	}
+
+	return j, res, nil
 }
