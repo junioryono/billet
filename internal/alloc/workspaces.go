@@ -1953,8 +1953,11 @@ func readWorkspaceTx(ctx context.Context, q state.ReadOps, id string) (workspace
 	}
 
 	ws := workspaceFrom(row)
+	if err := withDestroyProof(ctx, q, &ws); err != nil {
+		return workspace.Workspace{}, err
+	}
 
-	return ws, withDestroyProof(ctx, q, &ws)
+	return ws, nil
 }
 
 // withDestroyProof adds to a destroyed workspace what its storage was settled on,
