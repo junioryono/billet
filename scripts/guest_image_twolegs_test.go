@@ -324,7 +324,7 @@ func TestTheLegsPublishTheNamesTheReaderAsksFor(t *testing.T) {
 	}
 
 	for job, want := range map[string]struct{ machine, runsOn, image, suffix string }{
-		"x64":   {"x86_64", "billet-image-builder-ubuntu-2404", "ubuntu-2404-x64", ""},
+		"x64":   {"x86_64", "billet-image-builder-ubuntu-2404-x64", "ubuntu-2404-x64", ""},
 		"arm64": {"aarch64", "billet-image-builder-ubuntu-2404-arm64", "ubuntu-2404-arm64", "-aarch64"},
 	} {
 		leg, ok := workflow.Jobs[job]
