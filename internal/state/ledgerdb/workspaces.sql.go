@@ -679,6 +679,42 @@ func (q *Queries) ListOpenWorkspaces(ctx context.Context) ([]Workspace, error) {
 	return items, nil
 }
 
+const listStoreHosts = `-- name: ListStoreHosts :many
+SELECT name, wire_version FROM nodes
+ WHERE live = 1 AND decommissioned_at = '' AND golden_store = $1
+ ORDER BY name
+`
+
+type ListStoreHostsRow struct {
+	Name        string
+	WireVersion int64
+}
+
+// The hosts in contact that say they are on a store, drained or not: any of them can
+// discard a checkout in it once every VMM that held it is proved gone.
+func (q *Queries) ListStoreHosts(ctx context.Context, storeID string) ([]ListStoreHostsRow, error) {
+	rows, err := q.db.QueryContext(ctx, listStoreHosts, storeID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListStoreHostsRow
+	for rows.Next() {
+		var i ListStoreHostsRow
+		if err := rows.Scan(&i.Name, &i.WireVersion); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listWorkspaceComputeStores = `-- name: ListWorkspaceComputeStores :many
 SELECT DISTINCT store_id FROM workspace_computes
  WHERE workspace_id = $1 AND store_id <> ''

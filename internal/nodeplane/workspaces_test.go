@@ -127,9 +127,9 @@ func TestAWorkspaceStartGoesOnlyToANodeThatReadsItsNetworkAndProvesItsFork(t *te
 
 	for _, kind := range []nodeapi.CommandKind{nodeapi.CommandWorkspaceLaunch, nodeapi.CommandWorkspaceFork,
 		nodeapi.CommandWorkspaceResume} {
-		// AT THE HELD NETWORK'S WIRE AND BELOW THE STORE'S: it holds the fork's network,
-		// and would claim its checkout in a store the ledger does not name (#1085).
-		register(nodeapi.VersionWorkspaceStore-1, "older-"+string(kind))
+		// AT THE STORE'S WIRE AND BELOW THE ONE THAT NEVER ANSWERS A START REFUSED FOR ITS
+		// STORE AS NOTHING STARTED (#1085).
+		register(nodeapi.VersionStartOnStore-1, "older-"+string(kind))
 		answered := send(kind)
 
 		if cmd, took, err := p.Poll(t.Context(), "n1", "older-"+string(kind)); err != nil || took {
@@ -144,7 +144,7 @@ func TestAWorkspaceStartGoesOnlyToANodeThatReadsItsNetworkAndProvesItsFork(t *te
 		// QUEUED UNDER A PROCESS AT THE BARRIER, polled by an older one that replaced it.
 		register(nodeapi.Version, "current-"+string(kind))
 		answered = send(kind)
-		register(nodeapi.VersionWorkspaceStore-1, "replacement-"+string(kind))
+		register(nodeapi.VersionStartOnStore-1, "replacement-"+string(kind))
 
 		if cmd, took, err := p.Poll(t.Context(), "n1", "replacement-"+string(kind)); err != nil || took {
 			t.Fatalf("an older process that replaced one at the barrier was handed %s, %t, %v", cmd.Kind, took, err)

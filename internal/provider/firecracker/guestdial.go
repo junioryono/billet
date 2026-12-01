@@ -42,7 +42,10 @@ var _ provider.GuestDialer = (*Provider)(nil)
 // lease's. A guest with nothing listening is provider.ErrNoGuestListener, which says nothing about
 // whether the guest is there.
 func (p *Provider) DialGuest(ctx context.Context, instance string, port int) (io.ReadWriteCloser, error) {
-	j := p.jailOf(instance)
+	j, err := p.jailOf(instance)
+	if err != nil {
+		return nil, err
+	}
 
 	res, err := resourcesOf(j)
 	if err != nil {

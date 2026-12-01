@@ -317,3 +317,10 @@ SELECT CAST(COUNT(*) AS BIGINT) FROM nodes n
    AND (n.golden_store = @store_id
         OR (n.golden_store = ''
             AND EXISTS (SELECT 1 FROM workspace_computes c WHERE c.node = n.name AND c.store_id = @store_id)));
+
+-- name: ListStoreHosts :many
+-- The hosts in contact that say they are on a store, drained or not: any of them can
+-- discard a checkout in it once every VMM that held it is proved gone.
+SELECT name, wire_version FROM nodes
+ WHERE live = 1 AND decommissioned_at = '' AND golden_store = @store_id
+ ORDER BY name;

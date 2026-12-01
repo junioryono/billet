@@ -2828,4 +2828,19 @@ func TestAForkUnderAnEarlierBinarysDirectoryIsReadThere(t *testing.T) {
 	if err := h.p.provedFork(theInstance); err != nil {
 		t.Errorf("a proved fork under an earlier binary's directory was refused: %v", err)
 	}
+
+	// ANOTHER DEPLOYMENT'S JAIL OF THAT NAME IS NOT READ, nor dialled.
+	if err := os.WriteFile(earlier.ownerFile(), []byte("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := h.p.provedFork(theInstance); err == nil {
+		t.Error("another deployment's jail was read as this fork's proof")
+	}
+
+	if conn, err := h.p.DialGuest(t.Context(), theInstance, 5152); err == nil {
+		_ = conn.Close()
+
+		t.Error("another deployment's jail was dialled")
+	}
 }
