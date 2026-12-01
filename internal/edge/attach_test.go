@@ -773,7 +773,7 @@ func TestAnExitHeldWhenTheRelayEndsIsDelivered(t *testing.T) {
 
 	var drained sync.Once
 
-	ar.srv.attaches.onDrain = func() { drained.Do(func() { close(release) }) }
+	ar.srv.attaches.onDrain = func(<-chan struct{}) { drained.Do(func() { close(release) }) }
 
 	stream, _, err := ar.dial(nil) //nolint:bodyclose // an upgrade's body is the connection, which the stream's Close ends
 	if err != nil {
@@ -820,18 +820,95 @@ func TestAnExitHeldWhenTheRelayEndsIsDelivered(t *testing.T) {
 	}
 }
 
-// A REVOCATION WHILE A LOST RELAY DRAINS ENDS THE DRAIN AT ONCE: nothing more is forwarded
-// to a person whose authorisation ended, and the close says so, long before the close's
-// own five seconds would have.
+// A REVOCATION WHILE A LOST RELAY DRAINS ENDS THE DRAIN, AND NOTHING THE GUEST SENDS AFTER
+// IT IS FORWARDED. The close's own bound is an hour here. With the guest silent, only the
+// revocation can end the wait; with its Exit released after the revocation, the closer is
+// held until the guest's reader has decided, which must be to forward nothing.
 func TestARevocationCutsALostRelaysDrainShort(t *testing.T) {
 	t.Parallel()
 
-	ar := newAttachRig(t, 5*time.Minute)
+	for name, releaseExit := range map[string]bool{"a silent guest": false, "an exit after it": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			ar := newAttachRig(t, 5*time.Minute)
+			release := make(chan struct{})
+			ar.source.lostAfterExit, ar.source.release = true, release
+			ar.srv.attaches.closeWait = time.Hour
+
+			var revoked sync.Once
+
+			ar.srv.attaches.onDrain = func(guestDone <-chan struct{}) {
+				revoked.Do(func() {
+					ar.srv.drop(ar.store.only().ID)
+
+					if !releaseExit {
+						return
+					}
+
+					close(release)
+
+					select {
+					case <-guestDone:
+					case <-time.After(10 * time.Second):
+					}
+				})
+			}
+
+			stream, _, err := ar.dial(nil) //nolint:bodyclose // an upgrade's body is the connection, which the stream's Close ends
+			if err != nil {
+				t.Fatalf("attach: %v", err)
+			}
+			defer func() { _ = stream.Close() }()
+
+			if err := relay.WriteFrame(stream, relay.KindData, []byte("ls\n")); err != nil {
+				t.Fatalf("the client's input: %v", err)
+			}
+
+			type ending struct {
+				exited bool
+				err    error
+			}
+
+			ended := make(chan ending, 1)
+
+			go func() {
+				exited := false
+
+				for {
+					f, err := relay.ReadFrame(stream)
+					if err != nil {
+						ended <- ending{exited: exited, err: err}
+
+						return
+					}
+
+					exited = exited || f.Kind == relay.KindExit
+				}
+			}()
+
+			select {
+			case got := <-ended:
+				if code := websocket.CloseCode(got.err); code != websocket.CloseAuthorisationEnded || got.exited {
+					t.Errorf("a drain cut short by a revocation closed %d (%v) having forwarded an exit %t, "+
+						"want 4401 and nothing after the revocation", code, got.err, got.exited)
+				}
+			case <-time.After(20 * time.Second):
+				t.Fatal("a revocation did not end a lost relay's drain")
+			}
+		})
+	}
+}
+
+// A LOST RELAY WHOSE OWNER STILL STANDS CLOSES AS A RELAY LOST, its rechecks answered
+// within the authority's life rather than the relay's, which has ended: a recheck asked in
+// the relay's life would read as could-not-tell and end the authorisation.
+func TestALostRelaysRechecksAnswerInTheAuthoritysLife(t *testing.T) {
+	t.Parallel()
+
+	ar := newAttachRig(t, 20*time.Millisecond)
 	ar.source.lostAfterExit, ar.source.release = true, make(chan struct{})
-
-	var revoked sync.Once
-
-	ar.srv.attaches.onDrain = func() { revoked.Do(func() { ar.srv.drop(ar.store.only().ID) }) }
+	ar.srv.attaches.closeWait = 500 * time.Millisecond
 
 	stream, _, err := ar.dial(nil) //nolint:bodyclose // an upgrade's body is the connection, which the stream's Close ends
 	if err != nil {
@@ -839,7 +916,53 @@ func TestARevocationCutsALostRelaysDrainShort(t *testing.T) {
 	}
 	defer func() { _ = stream.Close() }()
 
-	began := time.Now()
+	if err := relay.WriteFrame(stream, relay.KindData, []byte("ls\n")); err != nil {
+		t.Fatalf("the client's input: %v", err)
+	}
+
+	ended := make(chan error, 1)
+
+	go func() {
+		for {
+			if _, err := relay.ReadFrame(stream); err != nil {
+				ended <- err
+
+				return
+			}
+		}
+	}()
+
+	select {
+	case err := <-ended:
+		if code := websocket.CloseCode(err); code != websocket.CloseRelayLost {
+			t.Errorf("a lost relay whose owner stands closed %d (%v), want 4502", code, err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("the stream never ended")
+	}
+}
+
+// A RECHECK THAT REFUSES WHILE A LOST RELAY DRAINS IS STILL HEARD: the relay's end does not
+// end the rechecks, and a refusal ends the drain (whose own bound is an hour here) and
+// closes the stream 4401.
+func TestARefusalWhileALostRelayDrainsIsHeard(t *testing.T) {
+	t.Parallel()
+
+	ar := newAttachRig(t, 20*time.Millisecond)
+	ar.source.lostAfterExit, ar.source.release = true, make(chan struct{})
+	ar.srv.attaches.closeWait = time.Hour
+
+	ar.srv.attaches.onDrain = func(<-chan struct{}) {
+		ar.source.mu.Lock()
+		ar.source.recheck = &api.Refusal{Status: http.StatusForbidden, Code: api.CodeForbidden}
+		ar.source.mu.Unlock()
+	}
+
+	stream, _, err := ar.dial(nil) //nolint:bodyclose // an upgrade's body is the connection, which the stream's Close ends
+	if err != nil {
+		t.Fatalf("attach: %v", err)
+	}
+	defer func() { _ = stream.Close() }()
 
 	if err := relay.WriteFrame(stream, relay.KindData, []byte("ls\n")); err != nil {
 		t.Fatalf("the client's input: %v", err)
@@ -860,13 +983,9 @@ func TestARevocationCutsALostRelaysDrainShort(t *testing.T) {
 	select {
 	case err := <-ended:
 		if code := websocket.CloseCode(err); code != websocket.CloseAuthorisationEnded {
-			t.Errorf("a drain cut short by a revocation closed %d (%v), want 4401", code, err)
+			t.Errorf("a refusal during a lost relay's drain closed %d (%v), want 4401", code, err)
 		}
-
-		if took := time.Since(began); took > 2*time.Second {
-			t.Errorf("a revocation during a lost relay's drain closed after %v, want at once", took)
-		}
-	case <-time.After(30 * time.Second):
-		t.Fatal("the stream never ended")
+	case <-time.After(20 * time.Second):
+		t.Fatal("a refusal during a lost relay's drain was never heard")
 	}
 }

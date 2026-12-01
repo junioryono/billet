@@ -1485,6 +1485,9 @@ func (st *Stream) send(kind byte, payload []byte) error {
 	return err
 }
 
+// errStreamEnded is a half-close's own frame left unsent for a stream that ended first.
+var errStreamEnded = errors.New("mux: the stream ended before its half-close")
+
 // endedErr is writeErr once the whole stream has ended, and nil before.
 func (st *Stream) endedErr() error {
 	st.mu.Lock()
@@ -1525,6 +1528,9 @@ func (st *Stream) CloseWrite() error {
 		for st.admitted > 0 && st.err == nil {
 			st.cond.Wait()
 		}
+
+		// A STREAM THAT ENDED MEANWHILE has nothing to close.
+		over = st.err != nil
 	}
 	st.mu.Unlock()
 
@@ -1536,10 +1542,24 @@ func (st *Stream) CloseWrite() error {
 	case st.sendLock <- struct{}{}:
 	case <-st.s.done:
 		return st.s.Err()
+	case <-st.ended:
+		return nil
 	}
 	defer func() { <-st.sendLock }()
 
-	return st.s.writeFrame(typeClose, st.id, nil)
+	// NO CLOSE FOR A STREAM THAT ENDED while it waited for its turn on the connection.
+	err := st.s.writeFrameThen(st.ended, typeClose, st.id, nil, func() error {
+		if st.endedErr() != nil {
+			return errStreamEnded
+		}
+
+		return nil
+	})
+	if errors.Is(err, errStreamEnded) || errors.Is(err, context.Canceled) {
+		return nil
+	}
+
+	return err
 }
 
 // Close ends the stream both ways.

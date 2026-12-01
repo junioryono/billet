@@ -607,8 +607,14 @@ func TestAHalfCloseKeepsTheDataBeforeIt(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// THE WRITER HELD JUST AFTER ITS ADMISSION, before it asks for its turn.
+		// THE WRITER HELD JUST AFTER ITS ADMISSION, before it asks for its turn, and let go
+		// however the test ends.
 		admitted, proceed := make(chan struct{}), make(chan struct{})
+
+		var let sync.Once
+
+		letGo := func() { let.Do(func() { close(proceed) }) }
+		t.Cleanup(letGo)
 
 		st.mu.Lock()
 		st.afterAdmit = func() {
@@ -624,7 +630,13 @@ func TestAHalfCloseKeepsTheDataBeforeIt(t *testing.T) {
 			wrote <- err
 		}()
 
-		<-admitted
+		select {
+		case <-admitted:
+		case err := <-wrote:
+			t.Fatalf("the write returned before its admission: %v", err)
+		case <-time.After(10 * time.Second):
+			t.Fatal("the write was never admitted")
+		}
 
 		// THE HALF-CLOSE, which either sends its end at once or waits for the admitted data.
 		closed := make(chan error, 1)
@@ -636,7 +648,7 @@ func TestAHalfCloseKeepsTheDataBeforeIt(t *testing.T) {
 				"sync.(*Cond).Wait")
 		})
 
-		close(proceed)
+		letGo()
 		if err := <-wrote; err != nil {
 			t.Fatalf("data admitted before a half-close was refused: %v", err)
 		}
@@ -690,4 +702,37 @@ func goroutineIn(test string, frames ...string) bool {
 	}
 
 	return false
+}
+
+// A HALF-CLOSE WAITING FOR THE CONNECTION WHEN ITS STREAM IS RESET RETURNS, and sends no
+// close for a stream that ended: the connection stays another's throughout.
+func TestAHalfCloseWaitingAtAResetReturns(t *testing.T) {
+	t.Parallel()
+
+	opener, _ := pair(t, echoHandler)
+
+	st, err := opener.Open(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	opener.wlock <- struct{}{}
+	t.Cleanup(func() { <-opener.wlock })
+
+	closed := make(chan error, 1)
+
+	go func() { closed <- st.CloseWrite() }()
+
+	waitForTheConnection(t, "TestAHalfCloseWaitingAtAResetReturns")
+
+	st.Reset(ResetLost)
+
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Errorf("a half-close at its stream's reset answered %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("a half-close still waits for the connection after its stream's reset")
+	}
 }

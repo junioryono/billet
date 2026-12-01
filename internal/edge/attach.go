@@ -66,8 +66,10 @@ type attaches struct {
 	// recheckWait is attachRecheckWait, which a test shortens before it attaches.
 	recheckWait time.Duration
 	// onDrain, a test's, runs as a terminal whose relay ended waits for the guest's last
-	// frames.
-	onDrain func()
+	// frames, handed the guest reader's end; closeWait, a test's, replaces the close's
+	// bound when it is not zero.
+	onDrain   func(guestDone <-chan struct{})
+	closeWait time.Duration
 }
 
 // WaitAttaches waits, until ctx ends, for every terminal being served to close: the
@@ -292,11 +294,21 @@ const attachRecheckWait = 30 * time.Second
 func (s *Server) relayAttach(req context.Context, conn *websocket.Conn, g *webauth.Grant, session webauth.Secret,
 	id string, att *Attachment,
 ) {
-	ctx, cancel := g.Bind(req)
+	// THE AUTHORITY'S LIFE, the grant's and the binding's, which the rechecks run in and
+	// which the relay's own end does not end: a refusal that lands while the guest's last
+	// frames drain is still heard. The relay's life is a child of it.
+	authority, endAuthority := g.Bind(req)
+	defer endAuthority()
+
+	stopBinding := context.AfterFunc(att.Life, endAuthority) //nolint:contextcheck // the binding is a second lifetime the stream ends with
+	defer stopBinding()
+
+	ctx, cancel := context.WithCancel(authority)
 	defer cancel()
 
-	stopBinding := context.AfterFunc(att.Life, cancel) //nolint:contextcheck // the binding is a second lifetime the stream ends with
-	defer stopBinding()
+	// refused is closed once a recheck refuses, which the drain and the guest's reader
+	// both hear.
+	refused := make(chan struct{})
 
 	var end attachEnd
 
@@ -327,10 +339,16 @@ func (s *Server) relayAttach(req context.Context, conn *websocket.Conn, g *webau
 				return
 			}
 
+			// NOTHING MORE IS FORWARDED once the authority, the binding or the edge has
+			// ended, an Exit included: a frame the guest sent after them reaches nobody.
+			if s.forwardingEnded(g, att, &end) {
+				return
+			}
+
 			// AN EXIT ENDS THE STREAM AT ONCE, and its delivery and the close after it share
 			// one bound from now: a client that stopped reading holds nothing past it.
 			if f.Kind == relay.KindExit {
-				by := time.Now().Add(websocket.CloseWait())
+				by := time.Now().Add(s.closeWait())
 
 				end.set(func(e *attachEnd) {
 					if !e.closeBy.IsZero() && e.closeBy.Before(by) {
@@ -394,20 +412,23 @@ func (s *Server) relayAttach(req context.Context, conn *websocket.Conn, g *webau
 
 		for {
 			select {
-			case <-ctx.Done():
+			case <-authority.Done():
 				return
 			case <-tick.C:
 			}
 
-			moved, ended := s.recheckAttach(ctx, g, session, id)
+			moved, ended := s.recheckAttach(authority, g, session, id)
 
-			// A RESULT ANOTHER CAUSE OUTRAN decides nothing: the stream already ended.
-			if ctx.Err() != nil {
+			// A RESULT THE AUTHORITY'S OWN END OUTRAN decides nothing: that end is asked
+			// first. One that lands after the relay ended is still heard, since the guest's
+			// last frames may still be draining to the client.
+			if authority.Err() != nil {
 				return
 			}
 
 			if moved || ended {
 				end.set(func(e *attachEnd) { e.moved, e.authEnded = moved, ended })
+				close(refused)
 				cancel()
 
 				return
@@ -418,7 +439,7 @@ func (s *Server) relayAttach(req context.Context, conn *websocket.Conn, g *webau
 	<-ctx.Done()
 
 	code, reason := s.attachClose(g, att, &end)
-	closeBy := time.Now().Add(websocket.CloseWait())
+	closeBy := time.Now().Add(s.closeWait())
 
 	end.set(func(e *attachEnd) { e.closeBy = closeBy })
 
@@ -430,10 +451,12 @@ func (s *Server) relayAttach(req context.Context, conn *websocket.Conn, g *webau
 	// more is forwarded to a person who may no longer see it.
 	if code == websocket.CloseRelayLost {
 		if s.attaches.onDrain != nil {
-			s.attaches.onDrain()
+			s.attaches.onDrain(guestDone)
 		}
 
-		wait := time.NewTimer(time.Until(closeBy))
+		// HALF THE CLOSE'S BOUND, so the close itself still has the other half to be
+		// answered in and the client reads its code.
+		wait := time.NewTimer(time.Until(closeBy) / 2)
 
 		select {
 		case <-guestDone:
@@ -441,6 +464,7 @@ func (s *Server) relayAttach(req context.Context, conn *websocket.Conn, g *webau
 		case <-g.Done():
 		case <-att.Life.Done():
 		case <-s.base.Done():
+		case <-refused:
 		}
 
 		wait.Stop()
@@ -483,7 +507,28 @@ func (s *Server) relayAttach(req context.Context, conn *websocket.Conn, g *webau
 		conn.CloseBy(code, reason, closeBy)
 	}
 
+	// THE RECHECKS END WITH THE STREAM.
+	endAuthority()
 	wg.Wait()
+}
+
+// closeWait is the bound a close's handshake, and an Exit's delivery before it, take.
+func (s *Server) closeWait() time.Duration {
+	if s.attaches.closeWait != 0 {
+		return s.attaches.closeWait
+	}
+
+	return websocket.CloseWait()
+}
+
+// forwardingEnded says nothing more of the guest's may reach the client: the grant, the
+// binding or the edge ended, or a recheck refused.
+func (s *Server) forwardingEnded(g *webauth.Grant, att *Attachment, end *attachEnd) bool {
+	end.mu.Lock()
+	refused := end.authEnded || end.moved
+	end.mu.Unlock()
+
+	return refused || !g.Holds() || att.Life.Err() != nil || s.base.Err() != nil
 }
 
 // askWithin is ask's answer within recheckWait, whether or not ask honours its context:
