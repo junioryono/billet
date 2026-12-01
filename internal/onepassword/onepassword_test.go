@@ -469,9 +469,10 @@ func TestAGroupTheReadGivesUpOnIsLeftToASupervisor(t *testing.T) {
 	}
 
 	answered := make(chan answer, 1)
+	k := tok(t)
 
 	go func() {
-		got, err := r.Read(t.Context(), tok(t), field)
+		got, err := r.Read(t.Context(), k, field)
 		answered <- answer{bytes: got != nil, err: err}
 	}()
 
@@ -493,11 +494,18 @@ func TestAGroupTheReadGivesUpOnIsLeftToASupervisor(t *testing.T) {
 		t.Fatal("the read gave up on op's group and started no supervisor")
 	}
 
+	// STILL UNREAPED WHILE THE SUPERVISOR IS HELD: the read handed op over without
+	// reaping it, which would free its group's id while the supervisor may still
+	// signal it. An unreaped op, exited or not, answers a signal that sends nothing.
+	pid := waitForPid(t, dir+"/pid")
+	if err := syscall.Kill(pid, 0); err != nil {
+		t.Errorf("op %d was reaped before its supervisor had it: %v", pid, err)
+	}
+
 	release()
 
 	// REAPED, not merely killed: a zombie still answers a signal that sends nothing,
 	// and only its reap makes it ESRCH.
-	pid := waitForPid(t, dir+"/pid")
 	deadline := time.Now().Add(10 * time.Second)
 
 	for !errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
