@@ -1,0 +1,219 @@
+package fleetops
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/junioryono/billet/internal/alloc"
+	"github.com/junioryono/billet/internal/cli"
+	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/github"
+	"github.com/junioryono/billet/internal/webauth"
+)
+
+// acmeOwner resolves acme to its GitHub id, and refuses anybody else as GitHub
+// knowing no such account.
+func acmeOwner(_ context.Context, _ *config.Config, login string) (github.Account, error) {
+	if login != "acme" {
+		return github.Account{}, github.ErrNoAccount
+	}
+
+	return github.Account{ID: 4242, Login: "acme", Type: github.OwnerOrganization}, nil
+}
+
+// appsEnv is an env whose stdout, stderr and stdin a test reads and writes.
+func appsEnv(stdin string) (cli.Env, *bytes.Buffer, *bytes.Buffer) {
+	var out, errs bytes.Buffer
+
+	return cli.Env{Stdout: &out, Stderr: &errs, Stdin: strings.NewReader(stdin), Getenv: os.Getenv}, &out, &errs
+}
+
+// apps runs `billet applications` with args against cfg, failing the test on an
+// error, and answers what it printed.
+func apps(t *testing.T, cfg, stdin string, args ...string) (string, string) {
+	t.Helper()
+
+	env, out, errs := appsEnv(stdin)
+	if err := runApplications(t.Context(), env, append(args, "--config", cfg), acmeOwner); err != nil {
+		t.Fatalf("billet applications %s: %v\n%s", strings.Join(args, " "), err, errs)
+	}
+
+	return out.String(), errs.String()
+}
+
+// appsErr runs `billet applications` with args and answers its error.
+func appsErr(t *testing.T, cfg, stdin string, args ...string) error {
+	t.Helper()
+
+	env, _, _ := appsEnv(stdin)
+
+	return runApplications(t.Context(), env, append(args, "--config", cfg), acmeOwner)
+}
+
+// ledgerOf opens the ledger at cfg for a test to read what a command wrote.
+func ledgerOf(t *testing.T, cfg string) *alloc.Allocator {
+	t.Helper()
+
+	a, closeDB, err := ControlPlaneAllocator(t.Context(), cfg)
+	if err != nil {
+		t.Fatalf("open the ledger: %v", err)
+	}
+	t.Cleanup(closeDB)
+
+	return a
+}
+
+// AN OPERATOR REGISTERS AN APPLICATION OWNED BY A SERVED ACCOUNT BY GITHUB'S ID,
+// MAKES IT A KEY SHOWN ONCE, and the ledger keeps only the key's hash; the key is
+// listed by its prefix, never in full.
+func TestAnOperatorRegistersAnApplicationAndMakesItAKey(t *testing.T) {
+	cfg := writeJobsConfig(t, t.TempDir())
+
+	out, _ := apps(t, cfg, "", "create", "--name", "backend", "--owner", "acme", "--concurrent-sessions", "8",
+		"--json")
+	var created applicationJSON
+	if err := json.Unmarshal([]byte(out), &created); err != nil {
+		t.Fatalf("decode: %v\n%s", err, out)
+	}
+	if created.Name != "backend" || created.OwnerID != 4242 || created.OwnerType != "Organization" ||
+		created.ConcurrentSessions != 8 || created.Contexts != config.DefaultApplicationQuotas.Contexts {
+		t.Fatalf("registered %+v", created)
+	}
+
+	if err := appsErr(t, cfg, "", "create", "--name", "other", "--owner", "globex"); !errors.Is(err,
+		github.ErrNoAccount) {
+		t.Errorf("an owner GitHub does not know: %v", err)
+	}
+	if err := appsErr(t, cfg, "", "create", "--name", "greedy", "--owner", "acme", "--concurrent-sessions",
+		"1001"); err == nil || !strings.Contains(err.Error(), "ceiling") {
+		t.Errorf("past the ceiling: %v", err)
+	}
+
+	key, notes := apps(t, cfg, "", "keys", "create", "backend", "--scopes", "events:read,browser:sessions",
+		"--label", "production")
+	key = strings.TrimSpace(key)
+	if !strings.HasPrefix(key, webauth.ApplicationKeyPrefix) || strings.Contains(key, "\n") {
+		t.Fatalf("stdout carried %q; want the key alone", key)
+	}
+	if !strings.Contains(notes, "shown once") || strings.Contains(notes, key) {
+		t.Errorf("stderr said %q; want the warning and never the key", notes)
+	}
+
+	a := ledgerOf(t, cfg)
+	k, err := a.ApplicationKeyByHash(t.Context(), webauth.Secret(key).Hash())
+	if err != nil || k.ApplicationID != created.ID || strings.Join(k.Scopes, " ") != "browser:sessions events:read" ||
+		k.Label != "production" || k.Prefix != webauth.KeyDisplayPrefix(webauth.Secret(key)) {
+		t.Fatalf("the ledger holds %+v, %v", k, err)
+	}
+
+	listed, _ := apps(t, cfg, "", "keys", "list", created.ID)
+	if strings.Contains(listed, key) || !strings.Contains(listed, k.Prefix) || !strings.Contains(listed, "standing") {
+		t.Errorf("keys list printed:\n%s", listed)
+	}
+	shown, _ := apps(t, cfg, "", "show", "backend")
+	if strings.Contains(shown, key) || !strings.Contains(shown, "key_created") ||
+		!strings.Contains(shown, "application_created") {
+		t.Errorf("show printed:\n%s", shown)
+	}
+
+	if err := appsErr(t, cfg, "", "keys", "create", "backend", "--scopes", "workspaces"); err == nil {
+		t.Error("a key with a scope no application's key carries was made")
+	}
+}
+
+// A KEY IS REVOKED BY ITS ID, ITS LISTED PREFIX OR ITSELF ON STDIN, never as an
+// argument, and once.
+func TestAnOperatorRevokesAKeyWithoutNamingItInArgv(t *testing.T) {
+	cfg := writeJobsConfig(t, t.TempDir())
+	apps(t, cfg, "", "create", "--name", "backend", "--owner", "acme")
+
+	newKey := func() string {
+		t.Helper()
+		key, _ := apps(t, cfg, "", "keys", "create", "backend", "--scopes", "browser:sessions")
+
+		return strings.TrimSpace(key)
+	}
+	a := ledgerOf(t, cfg)
+	revoked := func(key string) bool {
+		t.Helper()
+		k, err := a.ApplicationKeyByHash(t.Context(), webauth.Secret(key).Hash())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return !k.RevokedAt.IsZero()
+	}
+
+	whole := newKey()
+	if err := appsErr(t, cfg, "", "keys", "revoke", whole); err == nil || !strings.Contains(err.Error(),
+		"never given as an argument") || revoked(whole) {
+		t.Errorf("a whole key as an argument: %v, revoked %v", err, revoked(whole))
+	}
+	apps(t, cfg, whole+"\n", "keys", "revoke", "--stdin")
+	if !revoked(whole) {
+		t.Error("the key piped to --stdin was not revoked")
+	}
+	if err := appsErr(t, cfg, whole+"\n", "keys", "revoke", "--stdin"); err == nil {
+		t.Error("a second revocation of one key succeeded")
+	}
+
+	byPrefix := newKey()
+	apps(t, cfg, "", "keys", "revoke", webauth.KeyDisplayPrefix(webauth.Secret(byPrefix)))
+	if !revoked(byPrefix) {
+		t.Error("the key named by its prefix was not revoked")
+	}
+
+	byID := newKey()
+	k, err := a.ApplicationKeyByHash(t.Context(), webauth.Secret(byID).Hash())
+	if err != nil {
+		t.Fatal(err)
+	}
+	apps(t, cfg, "", "keys", "revoke", k.ID[:10])
+	if !revoked(byID) {
+		t.Error("the key named by its id's start was not revoked")
+	}
+
+	if err := appsErr(t, cfg, "", "keys", "revoke", "short"); err == nil {
+		t.Error("a name too short to be a key's id was taken")
+	}
+}
+
+// QUOTAS ARE RAISED WITHIN THE CEILING, and a removal ends the application and
+// every key of it at once.
+func TestAnOperatorSetsQuotasAndRemovesAnApplication(t *testing.T) {
+	cfg := writeJobsConfig(t, t.TempDir())
+	apps(t, cfg, "", "create", "--name", "backend", "--owner", "acme")
+	key, _ := apps(t, cfg, "", "keys", "create", "backend", "--scopes", "browser:sessions")
+	key = strings.TrimSpace(key)
+
+	apps(t, cfg, "", "quota", "backend", "--sessions-per-minute", "120")
+	a := ledgerOf(t, cfg)
+	app, err := a.ApplicationNamed(t.Context(), "backend")
+	if err != nil || app.Quotas.SessionsPerMinute != 120 ||
+		app.Quotas.ConcurrentSessions != config.DefaultApplicationQuotas.ConcurrentSessions {
+		t.Fatalf("after the change: %+v, %v", app.Quotas, err)
+	}
+	if err := appsErr(t, cfg, "", "quota", "backend"); err == nil {
+		t.Error("a quota change naming no quota succeeded")
+	}
+	if err := appsErr(t, cfg, "", "quota", "backend", "--sessions-per-minute", "601"); err == nil {
+		t.Error("a quota past its ceiling was set")
+	}
+
+	out, _ := apps(t, cfg, "", "remove", "backend")
+	if !strings.Contains(out, "revoked its 1 standing keys") {
+		t.Errorf("remove said %q", out)
+	}
+	k, err := a.ApplicationKeyByHash(t.Context(), webauth.Secret(key).Hash())
+	if err != nil || k.RevokedAt.IsZero() || k.RevokedReason != alloc.ApplicationKeyApplicationRemoved {
+		t.Errorf("the key after its application's removal: %+v, %v", k, err)
+	}
+	if err := appsErr(t, cfg, "", "keys", "create", app.ID, "--scopes", "browser:sessions"); err == nil {
+		t.Error("a removed application was made a key")
+	}
+}

@@ -239,6 +239,9 @@ type Options struct {
 	// Tokens, when set, is the edge's authorisation server and MCP endpoint
 	// (#517); nil serves neither.
 	Tokens *TokenOptions
+	// Applications, when set, accepts applications' keys on the API (#1025); nil
+	// answers one as a bearer token nobody vouches for.
+	Applications *ApplicationOptions
 	// Now is the clock; Log where the edge says what it did.
 	Now func() time.Time
 	Log *slog.Logger
@@ -292,6 +295,13 @@ type Server struct {
 	codes    codeBook
 	devices  deviceBook
 	inflight inflight
+	// keys is the grants held under applications' keys (#1025), which the watch
+	// ends when a key is revoked; touched is when this process last recorded each
+	// key's use, and touching the slots of those writes.
+	keys     inflight
+	touchMu  sync.Mutex
+	touched  map[string]time.Time
+	touching chan struct{}
 	// lost is when GitHub last ended each person's access, by GitHub's id: a grant
 	// made, or an approval given, before it is refused, whether or not the ledger
 	// could be written then.
@@ -329,6 +339,8 @@ func New(base context.Context, o Options) (*Server, error) {
 		return nil, errors.New("edge: previews need a domain, a parse, an origin and a source")
 	case o.Tokens != nil && (o.Tokens.Store == nil || o.Tokens.RefreshLifetime <= 0 || o.GitHub == nil):
 		return nil, errors.New("edge: tokens need a store, a refresh lifetime and GitHub sign-in")
+	case o.Applications != nil && o.Applications.Store == nil:
+		return nil, errors.New("edge: applications' keys need a store")
 	}
 
 	key := make([]byte, 32)
@@ -337,8 +349,8 @@ func New(base context.Context, o Options) (*Server, error) {
 	}
 
 	return &Server{opts: o, cookies: webauth.Cookies{Secure: o.Secure}, base: base, sealKey: key,
-		settleEvery: 2 * time.Second,
-		live:        map[string]*live{}, previews: previews{codes: map[string]*previewCode{},
+		settleEvery: 2 * time.Second, touched: map[string]time.Time{}, touching: make(chan struct{}, touchesAtOnce),
+		live: map[string]*live{}, previews: previews{codes: map[string]*previewCode{},
 			sessions: map[string]*previewSession{}, slots: make(chan struct{}, previewStreamsAll),
 			authorizing: make(chan struct{}, previewAuthorizing), inflight: map[string]int{},
 			tickets: map[string]*brokerTicket{}, ticketsInflight: map[string]int{}},

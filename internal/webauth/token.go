@@ -17,6 +17,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"slices"
+	"strconv"
+	"strings"
 )
 
 // secretBytes is how much randomness a browser-held secret carries.
@@ -111,6 +114,80 @@ const (
 // ScopeWorkspaces is the one scope a billet-minted token is approved for: acting
 // on its person's own workspaces.
 const ScopeWorkspaces = "workspaces"
+
+// ApplicationKeyPrefix is how an application's API key begins (#1025), so the edge
+// tells it from every other credential without reading the ledger, and a key
+// pasted where it should not be says what it is.
+const ApplicationKeyPrefix = "bak_"
+
+// The scopes an application's key may carry (#1025, ADR-044): what it may do with
+// its own application's browser contexts (#1023) and sessions (#1022), the live
+// view a session's end user is given (#1026), and the application's events
+// (#1028). A key carries a subset, fixed when it is made.
+const (
+	ScopeBrowserContexts = "browser:contexts"
+	ScopeBrowserSessions = "browser:sessions"
+	ScopeBrowserLiveView = "browser:live-view"
+	ScopeEventsRead      = "events:read"
+)
+
+// ApplicationScopes is every scope an application's key may carry, sorted.
+func ApplicationScopes() []string {
+	return []string{ScopeBrowserContexts, ScopeBrowserLiveView, ScopeBrowserSessions, ScopeEventsRead}
+}
+
+// maxScopesText bounds the text a key's scopes are read from.
+const maxScopesText = 256
+
+// ParseApplicationScopes reads a key's scopes, separated by spaces or commas: at
+// least one, each one ApplicationScopes names, none twice. It answers them sorted,
+// the one form the ledger keeps.
+func ParseApplicationScopes(text string) ([]string, error) {
+	if len(text) > maxScopesText {
+		return nil, fmt.Errorf("webauth: a key's scopes are at most %d bytes", maxScopesText)
+	}
+
+	known := ApplicationScopes()
+	seen := map[string]bool{}
+	for _, s := range strings.FieldsFunc(text, func(r rune) bool { return r == ' ' || r == ',' }) {
+		switch {
+		case !slices.Contains(known, s):
+			return nil, fmt.Errorf("webauth: %s is not a scope a key may carry; the scopes are %s",
+				strconv.Quote(s), strings.Join(known, ", "))
+		case seen[s]:
+			return nil, fmt.Errorf("webauth: scope %s is named twice", s)
+		}
+		seen[s] = true
+	}
+	if len(seen) == 0 {
+		return nil, fmt.Errorf("webauth: a key carries at least one scope; the scopes are %s",
+			strings.Join(known, ", "))
+	}
+
+	out := make([]string, 0, len(seen))
+	for s := range seen {
+		out = append(out, s)
+	}
+	slices.Sort(out)
+
+	return out, nil
+}
+
+// keyDisplayChars is how much of a key's random part its listed prefix shows: 48
+// of its 256 bits, enough to tell one key from another and to match a leaked key
+// to its row, and the other 208 still out of reach.
+const keyDisplayChars = 8
+
+// KeyDisplayPrefix is how a key is listed: its prefix and the first characters
+// of its random part. Empty for anything that is not an application's key.
+func KeyDisplayPrefix(key Secret) string {
+	rest, ok := strings.CutPrefix(string(key), ApplicationKeyPrefix)
+	if !ok || len(rest) < keyDisplayChars {
+		return ""
+	}
+
+	return ApplicationKeyPrefix + rest[:keyDisplayChars]
+}
 
 // NewToken draws a fresh token with prefix, 256 bits after it.
 func NewToken(prefix string) (Secret, error) {

@@ -189,3 +189,7 @@ Three of ADR-017's five public endpoints are described here: the preview edge, a
 - A node holds one more connection to its controller. A channel keeps its permit on the wire's operational connection budget for its whole life, so the budget is 1024 rather than 512, which holds ADR-023's 256 hosts with room.
 - A controller restart ends every terminal and preview stream, and the nodes dial the next controller within seconds. A person reconnects; nothing the workspace runs is touched.
 - Previews and workspace attach work only where a backend runs workspaces. The whole chain, from sign-in at the edge through the hand-off and the node's relay channel to a guest's port, a suspend and a revocation ending an open stream, is proved end to end on billet's simulated backend; Firecracker's half (the namespace dial, #510) is measured on its own, and a real Firecracker workspace served through the edge is not yet.
+
+## Amendment, 2026-12-01: applications' keys
+
+An application's key (`bak_…`, [ADR-044](adr-044-applications.md), #1025) is billet's credential too, and is stripped with the others: every `Authorization` header is deleted when any of them carries one, under any scheme or none.

@@ -229,7 +229,15 @@ func edgeOptions(cfg *config.Config, a *alloc.Allocator, steering Steering, gete
 		return edge.Options{}, nil, nil, err
 	}
 
-	served, err := api.New(&edgeJobs{a: a, priors: newPriorsCache(a)}, workspaces, time.Now)
+	// AN APPLICATION'S KEYS ONLY WHEN server.edge.applications ASKS FOR THEM (#1025):
+	// without it a key is a bearer token nobody vouches for, and the API reads no
+	// application.
+	var apps api.Applications
+	if e.Applications != nil {
+		apps = edgeApplications{a: a}
+	}
+
+	served, err := api.New(&edgeJobs{a: a, priors: newPriorsCache(a)}, workspaces, apps, time.Now)
 	if err != nil {
 		return edge.Options{}, nil, nil, err
 	}
@@ -245,6 +253,10 @@ func edgeOptions(cfg *config.Config, a *alloc.Allocator, steering Steering, gete
 	if t := e.Tokens; t != nil {
 		opts.Tokens = &edge.TokenOptions{Store: edgeTokens{a: a}, RefreshLifetime: t.Lifetime(),
 			MCP: mcp.Handler(served.Workspaces(), version.Version())}
+	}
+
+	if e.Applications != nil {
+		opts.Applications = &edge.ApplicationOptions{Store: edgeApplications{a: a}}
 	}
 
 	if g := e.GitHub; g != nil {

@@ -446,6 +446,22 @@ linters:
             - $gostd
             - github.com/junioryono/billet/internal/config$
 
+        # AN APPLICATION'S WORDS ARE A LEAF (#1025). The ledger writer admits by its
+        # quotas, the API answers its refusal and #1022's sessions count against it,
+        # so whatever this imported each would; the standard library only.
+        application:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/application/**"
+          allow:
+            - $gostd
+            - github.com/junioryono/billet/internal/application$
+          deny:
+            - pkg: "net"
+              desc: "internal/application is words a ledger writer imports, and reaches no network (#1025)."
+            - pkg: "os/exec"
+              desc: "internal/application is words a ledger writer imports, and runs no program (#1025)."
+
         # A WORKSPACE SECRET'S WORDS AND RULES ARE A LEAF (#1008). The ledger writer
         # checks a declaration by them, and the guest checks a delivery by the same
         # ones, so whatever this imported both would; the standard library only.

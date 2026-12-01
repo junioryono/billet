@@ -12,6 +12,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -287,6 +288,104 @@ func TestResolveOwnerTypeReadsGitHubsAnswer(t *testing.T) {
 				t.Fatalf("got %q, %v; want %q", got, err, tc.want)
 			}
 		})
+	}
+}
+
+// accountTokens is a token source handing out one token, or failing.
+type accountTokens struct{ err error }
+
+func (s accountTokens) InstallationToken(context.Context) (Token, error) {
+	if s.err != nil {
+		return Token{}, s.err
+	}
+
+	return NewToken("ghs_account", time.Now().Add(time.Hour), nil), nil
+}
+
+// AN ACCOUNT IS NAMED BY GITHUB'S ID FOR IT, read by its login with the
+// installation's token, never through a redirect; an answer for another account
+// or without an id is could-not-tell, a login GitHub does not know is a refusal of
+// its own, and nothing GitHub wrote but its error's message is quoted.
+func TestAnAccountIsReadByItsLoginWithTheInstallationsToken(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		status   int
+		body     string
+		location string
+		want     Account
+		noAnswer bool
+		missing  bool
+	}{
+		"an organisation": {status: http.StatusOK, body: `{"id":42,"login":"Acme","type":"Organization"}`,
+			want: Account{ID: 42, Login: "Acme", Type: OwnerOrganization}},
+		"a user":        {status: http.StatusOK, body: `{"id":7,"login":"acme","type":"User"}`, want: Account{ID: 7, Login: "acme", Type: OwnerUser}},
+		"nobody":        {status: http.StatusNotFound, body: `{"message":"Not Found"}`, missing: true},
+		"another login": {status: http.StatusOK, body: `{"id":9,"login":"evil","type":"User"}`, noAnswer: true},
+		"no id":         {status: http.StatusOK, body: `{"login":"acme","type":"User"}`, noAnswer: true},
+		"a bot":         {status: http.StatusOK, body: `{"id":9,"login":"acme","type":"Bot"}`, noAnswer: true},
+		"not json":      {status: http.StatusOK, body: `<html>`, noAnswer: true},
+		"a redirect":    {status: http.StatusFound, location: "/elsewhere", noAnswer: true},
+		"an outage":     {status: http.StatusBadGateway, body: `secret-ish body`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var (
+				mu         sync.Mutex
+				asked      []string
+				authorised string
+			)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				asked = append(asked, r.URL.EscapedPath())
+				if r.URL.Path == "/users/acme" {
+					authorised = r.Header.Get("Authorization")
+				}
+				mu.Unlock()
+				if tc.location != "" && r.URL.Path == "/users/acme" {
+					w.Header().Set("Location", tc.location)
+				}
+				w.WriteHeader(tc.status)
+				fmt.Fprint(w, tc.body)
+			}))
+			t.Cleanup(srv.Close)
+
+			got, err := readAccount(t.Context(), srv.Client(), srv.URL, accountTokens{}, "acme")
+
+			mu.Lock()
+			defer mu.Unlock()
+			if len(asked) != 1 || asked[0] != "/users/acme" || authorised != "Bearer ghs_account" {
+				t.Errorf("asked %v with %q; want /users/acme once, with the installation's token", asked, authorised)
+			}
+
+			switch {
+			case tc.missing:
+				if !errors.Is(err, ErrNoAccount) {
+					t.Errorf("got %+v, %v; want ErrNoAccount", got, err)
+				}
+			case tc.noAnswer:
+				if !errors.Is(err, errNoAnswer) || errors.Is(err, ErrNoAccount) {
+					t.Errorf("got %+v, %v; want could-not-tell", got, err)
+				}
+			case tc.status != http.StatusOK:
+				if err == nil || strings.Contains(err.Error(), "secret-ish") || !strings.Contains(err.Error(), "502") {
+					t.Errorf("an outage: %v", err)
+				}
+			default:
+				if err != nil || got != tc.want {
+					t.Errorf("got %+v, %v; want %+v", got, err, tc.want)
+				}
+			}
+		})
+	}
+
+	if _, err := readAccount(t.Context(), nil, "http://127.0.0.1:1", accountTokens{err: ErrTokenUnavailable},
+		"acme"); !errors.Is(err, ErrTokenUnavailable) {
+		t.Errorf("no token: %v", err)
+	}
+	if _, err := readAccount(t.Context(), nil, "http://127.0.0.1:1", accountTokens{}, "a/b"); err == nil {
+		t.Error("a login with a slash was asked about")
 	}
 }
 

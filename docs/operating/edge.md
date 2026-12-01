@@ -18,7 +18,7 @@ The edge is the control plane's listener for browsers and programs: people sign 
 | `GET /healthz` | anyone | `ok` while this process serves the edge |
 | `GET`, `POST /api/v1/workspaces`, `GET`, `DELETE /api/v1/workspaces/<id>`, `POST /api/v1/workspaces/<id>/fork`, `/suspend`, `/resume` | a GitHub person's session, or a token approved for the API | the person's own workspaces, created, forked, suspended, resumed and removed ([Your own workspaces](workspaces.md#your-own-workspaces-billet-ws)) |
 
-With `server.edge.tokens`, the edge also serves its authorisation server and MCP ([Tokens for programs, and MCP](#tokens-for-programs-and-mcp)).
+With `server.edge.tokens`, the edge also serves its authorisation server and MCP ([Tokens for programs, and MCP](#tokens-for-programs-and-mcp)). With `server.edge.applications`, it takes an application's key (`Authorization: Bearer bak_…`) on the API, at `GET /api/v1/application` and the browser routes as they arrive; a person's routes refuse such a key ([Applications](applications.md)).
 
 A person sees the jobs of the repositories the deployment serves that they may see: through the sign-in App, the repositories GitHub lists for them; through an issuer, the issuer's grant. Everything else, a job whose repository was never recorded included, is answered as if it did not exist. A request GitHub, an issuer or the ledger could not answer is refused with 503, never answered with less.
 

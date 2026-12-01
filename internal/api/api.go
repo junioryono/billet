@@ -111,21 +111,25 @@ func Routes() []Route {
 			Summary:  "Record a request to resume one of the caller's suspended workspaces",
 			Response: WorkspaceResponse{}, PathParameter: "id", Status: http.StatusAccepted,
 			Refusals: []int{http.StatusNotFound, http.StatusConflict, http.StatusNotImplemented}},
+		{Method: http.MethodGet, Pattern: "/api/v1/application", OperationID: "getApplication",
+			Summary:  "The application whose key the request presented, its quotas, and that key",
+			Response: ApplicationResponse{}, Refusals: []int{http.StatusNotImplemented}},
 	}
 }
 
 // API serves the routes.
 type API struct {
-	jobs       Jobs
-	workspaces *WorkspaceOps
-	now        func() time.Time
+	jobs         Jobs
+	workspaces   *WorkspaceOps
+	applications Applications
+	now          func() time.Time
 	// cursors seals the list's cursors under a key this process drew.
 	cursors cipher.AEAD
 }
 
-// New is the API over jobs and, when ws is not nil, a person's own workspaces, on
-// clock now.
-func New(jobs Jobs, ws Workspaces, now func() time.Time) (*API, error) {
+// New is the API over jobs, a person's own workspaces when ws is not nil, and
+// applications when apps is not nil, on clock now.
+func New(jobs Jobs, ws Workspaces, apps Applications, now func() time.Time) (*API, error) {
 	key := make([]byte, 32)
 	if _, err := rand.Read(key); err != nil {
 		return nil, fmt.Errorf("api: draw the cursor key: %w", err)
@@ -141,7 +145,7 @@ func New(jobs Jobs, ws Workspaces, now func() time.Time) (*API, error) {
 		return nil, fmt.Errorf("api: the cursor key: %w", err)
 	}
 
-	return &API{jobs: jobs, workspaces: NewWorkspaceOps(ws), now: now, cursors: aead}, nil
+	return &API{jobs: jobs, workspaces: NewWorkspaceOps(ws), applications: apps, now: now, cursors: aead}, nil
 }
 
 // Workspaces is the operations on a person's own workspaces, which MCP's tools
@@ -165,16 +169,30 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /api/v1/session", func(w http.ResponseWriter, _ *http.Request) { a.session(w, grant) })
-	jobs := func(next func(http.ResponseWriter, *http.Request)) func(http.ResponseWriter, *http.Request) {
+	// A PERSON'S ROUTES REFUSE AN APPLICATION, which is nobody: it reads what it may
+	// do at GET /api/v1/application.
+	person := func(next func(http.ResponseWriter, *http.Request)) func(http.ResponseWriter, *http.Request) {
 		return func(w http.ResponseWriter, r *http.Request) {
+			if grant.IsApplication() {
+				a.writeRefusal(w, refuseApplicationOnPerson)
+
+				return
+			}
+			next(w, r)
+		}
+	}
+	mux.HandleFunc("GET /api/v1/session", person(func(w http.ResponseWriter, _ *http.Request) {
+		a.session(w, grant)
+	}))
+	jobs := func(next func(http.ResponseWriter, *http.Request)) func(http.ResponseWriter, *http.Request) {
+		return person(func(w http.ResponseWriter, r *http.Request) {
 			if grant.IsToken() {
 				a.writeRefusal(w, refuseTokenJobs)
 
 				return
 			}
 			next(w, r)
-		}
+		})
 	}
 	mux.HandleFunc("GET /api/v1/jobs", jobs(func(w http.ResponseWriter, r *http.Request) { a.listJobs(w, r, grant) }))
 	mux.HandleFunc("GET /api/v1/jobs/{lease}", jobs(func(w http.ResponseWriter, r *http.Request) {
@@ -192,6 +210,7 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	mux.HandleFunc("POST /api/v1/workspaces/{id}/fork", on(a.forkWorkspace))
 	mux.HandleFunc("POST /api/v1/workspaces/{id}/suspend", on(a.requestWorkspace(ops.Suspend)))
 	mux.HandleFunc("POST /api/v1/workspaces/{id}/resume", on(a.requestWorkspace(ops.Resume)))
+	mux.HandleFunc("GET /api/v1/application", on(a.application))
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		WriteError(w, http.StatusNotFound, CodeNotFound, apiwire.NoSuchRoute)
 	})

@@ -164,8 +164,9 @@ func Generate(d Document) ([]byte, error) {
 					"description": "a browser's session, from signing in at /auth/github/start or /auth/oidc/{name}/start"},
 				"bearer": map[string]any{"type": "http", "scheme": "bearer",
 					"description": "a token from an OpenID Connect issuer the control plane is configured to " +
-						"trust, or one its own authorisation server minted for /api/v1 (bat_...), which acts on its " +
-						"person's own workspaces only"},
+						"trust, one its own authorisation server minted for /api/v1 (bat_...), which acts on its " +
+						"person's own workspaces only, or an application's key (bak_...), which acts for that " +
+						"application within the scopes it carries"},
 			},
 		},
 		"security": []any{map[string]any{"session": []any{}}, map[string]any{"bearer": []any{}}},

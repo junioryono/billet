@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 )
 
 // Scope is which of GitHub's runner scopes a target is.
@@ -145,33 +146,18 @@ func resolveOwnerTypeAt(ctx context.Context, client *http.Client, base, owner st
 		return "", errors.New("github: owner is required to resolve its account type")
 	}
 
-	endpoint := fmt.Sprintf("%s/users/%s", base, url.PathEscape(owner))
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, http.NoBody)
+	status, body, err := readAccountAt(ctx, client, base, owner, "")
 	if err != nil {
-		return "", fmt.Errorf("github: build owner lookup: %w", err)
+		return "", err
 	}
 
-	setAPIHeaders(req)
-
-	resp, err := doWithTimeout(client, req)
-	if err != nil {
-		return "", fmt.Errorf("github: look up owner %q: %w", owner, err)
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return "", fmt.Errorf("github: read owner %q: %w", owner, err)
-	}
-
-	if resp.StatusCode == http.StatusNotFound {
+	if status == http.StatusNotFound {
 		return "", fmt.Errorf("github: no account named %q exists on GitHub, so nothing can own "+
 			"the repository this target names", owner)
 	}
 
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("github: look up owner %q: %w", owner, apiError(resp.StatusCode, body))
+	if status != http.StatusOK {
+		return "", fmt.Errorf("github: look up owner %q: %w", owner, apiError(status, body))
 	}
 
 	var account struct {
@@ -188,4 +174,98 @@ func resolveOwnerTypeAt(ctx context.Context, client *http.Client, base, owner st
 		return "", fmt.Errorf("github: owner %q has account type %q, which is neither a user nor "+
 			"an organization", owner, account.Type)
 	}
+}
+
+// readAccountAt is one read of `GET /users/{owner}`, the one reader of an account by
+// its login: with bearer when one is given, else unauthenticated. It answers the
+// status and at most a MiB of the body; a redirect is answered as its own status,
+// never followed, so a bearer never travels further than the URL it was sent to.
+func readAccountAt(ctx context.Context, client *http.Client, base, owner, bearer string) (int, []byte, error) {
+	endpoint := fmt.Sprintf("%s/users/%s", base, url.PathEscape(owner))
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, http.NoBody)
+	if err != nil {
+		return 0, nil, fmt.Errorf("github: build owner lookup: %w", err)
+	}
+
+	setAPIHeaders(req)
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+		if client == nil {
+			client = &http.Client{Timeout: requestTimout}
+		}
+		noRedirects := *client
+		noRedirects.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		client = &noRedirects
+	}
+
+	resp, err := doWithTimeout(client, req)
+	if err != nil {
+		return 0, nil, fmt.Errorf("github: look up owner %q: %w", owner, err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return 0, nil, fmt.Errorf("github: read owner %q: %w", owner, err)
+	}
+
+	return resp.StatusCode, body, nil
+}
+
+// Account is a GitHub account as GitHub named it: its numeric id, its login and
+// its type (User or Organization).
+type Account struct {
+	ID    int64
+	Login string
+	Type  OwnerType
+}
+
+// ErrNoAccount is a login GitHub knows no account by.
+var ErrNoAccount = errors.New("github: GitHub knows no account by that login")
+
+// ReadAccount names an account by GitHub's id for it, read by its login with a
+// token of the installation that serves it (an application's owner, #1025). A
+// login GitHub knows no account by is ErrNoAccount; an answer for another login,
+// without a positive id or of another type, and anything GitHub does not answer
+// in full, are could-not-tell, which quote nothing GitHub wrote but its error's
+// message.
+func ReadAccount(ctx context.Context, base string, tokens TokenSource, login string) (Account, error) {
+	return readAccount(ctx, nil, base, tokens, login)
+}
+
+func readAccount(ctx context.Context, client *http.Client, base string, tokens TokenSource, login string,
+) (Account, error) {
+	if login == "" || strings.ContainsAny(login, "/?#%") {
+		return Account{}, fmt.Errorf("github: %s is not a GitHub login", boundedText(login))
+	}
+
+	tok, err := tokens.InstallationToken(ctx)
+	if err != nil {
+		return Account{}, fmt.Errorf("github: a token to read account %s: %w", boundedText(login), err)
+	}
+
+	status, body, err := readAccountAt(ctx, client, base, login, tok.Bearer())
+	switch {
+	case err != nil:
+		return Account{}, fmt.Errorf("%w: %w", errNoAnswer, err)
+	case status == http.StatusNotFound:
+		return Account{}, fmt.Errorf("%w: %s", ErrNoAccount, boundedText(login))
+	case status != http.StatusOK:
+		return Account{}, notAnswered("read account "+boundedText(login), status, body)
+	}
+
+	var account struct {
+		ID    int64  `json:"id"`
+		Login string `json:"login"`
+		Type  string `json:"type"`
+	}
+	if err := json.Unmarshal(body, &account); err != nil || account.ID <= 0 ||
+		!strings.EqualFold(account.Login, login) ||
+		(account.Type != string(OwnerUser) && account.Type != string(OwnerOrganization)) {
+		return Account{}, fmt.Errorf("%w: GitHub's answer for account %s was not that account", errNoAnswer,
+			boundedText(login))
+	}
+
+	return Account{ID: account.ID, Login: account.Login, Type: OwnerType(account.Type)}, nil
 }

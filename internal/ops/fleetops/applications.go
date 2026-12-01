@@ -1,0 +1,772 @@
+package fleetops
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/junioryono/billet/internal/alloc"
+	"github.com/junioryono/billet/internal/app"
+	"github.com/junioryono/billet/internal/application"
+	"github.com/junioryono/billet/internal/cli"
+	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/github"
+	"github.com/junioryono/billet/internal/webauth"
+)
+
+// The bounds of what `billet applications` lists.
+const (
+	applicationsListed = 1000
+	keysListed         = 200
+	eventsShown        = 20
+)
+
+// maxKeyExpiry bounds a key's --expires-in.
+const maxKeyExpiry = 5 * 365 * 24 * time.Hour
+
+// ownerResolver names an application's owner by GitHub's id (app.ResolveServedOwner
+// in the binary).
+type ownerResolver func(ctx context.Context, cfg *config.Config, login string) (github.Account, error)
+
+const applicationsUsage = "usage: billet applications list [--json] | create --name <name> --owner <login> " +
+	"[--contexts N] [--concurrent-sessions N] [--sessions-per-minute N] | show <application> [--json] | " +
+	"quota <application> [--contexts N] [--concurrent-sessions N] [--sessions-per-minute N] | " +
+	"remove <application> | keys create <application> --scopes <scopes> [--label <text>] [--expires-in <duration>] " +
+	"[--json] | keys list <application> [--json] | keys revoke <key id or prefix> | keys revoke --stdin"
+
+// Applications is the operator's registry of applications (#1025, ADR-044): the
+// programs that call the control plane's API with keys of their own. Every write
+// is a ledger write the edge reads at each request, so a revoked key is refused on
+// its next request and the edge's watch ends what it was running.
+func Applications(ctx context.Context, env cli.Env, args []string) error {
+	return runApplications(ctx, env, args, app.ResolveServedOwner)
+}
+
+func runApplications(ctx context.Context, env cli.Env, args []string, resolve ownerResolver) error {
+	if len(args) == 0 {
+		return errors.New(applicationsUsage)
+	}
+
+	switch args[0] {
+	case "list":
+		return cmdApplicationsList(ctx, env, args[1:])
+	case "create":
+		return cmdApplicationsCreate(ctx, env, args[1:], resolve)
+	case "show":
+		return cmdApplicationsShow(ctx, env, args[1:])
+	case "quota":
+		return cmdApplicationsQuota(ctx, env, args[1:])
+	case "remove":
+		return cmdApplicationsRemove(ctx, env, args[1:])
+	case "keys":
+		return cmdApplicationKeys(ctx, env, args[1:])
+	}
+
+	return fmt.Errorf("unknown applications command %q; try list, create, show, quota, remove or keys", args[0])
+}
+
+// operatorBy is who an operator's write names.
+func operatorBy() string {
+	if name := alertMuter(); name != "" {
+		return "operator " + name
+	}
+
+	return "operator"
+}
+
+// openApplications opens the configuration and the ledger for an applications
+// command, and says when the edge does not yet take keys.
+func openApplications(ctx context.Context, env cli.Env, cfgPath string,
+) (*config.Config, *alloc.Allocator, func(), error) {
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	a, closeDB, err := ControlPlaneAllocator(ctx, cfgPath)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	if applicationsBlock(cfg) == nil {
+		fmt.Fprintln(env.Stderr, "note: server.edge.applications is not set, so the edge takes no application's "+
+			"key until it is")
+	}
+
+	return cfg, a, closeDB, nil
+}
+
+// applicationsBlock is server.edge.applications, nil when absent.
+func applicationsBlock(cfg *config.Config) *config.EdgeApplicationsConfig {
+	if cfg.Server == nil || cfg.Server.Edge == nil {
+		return nil
+	}
+
+	return cfg.Server.Edge.Applications
+}
+
+// quotasOf is a configuration's quotas as an application's.
+func quotasOf(q config.EdgeApplicationQuotas) application.Quotas {
+	return application.Quotas{Contexts: q.Contexts, ConcurrentSessions: q.ConcurrentSessions,
+		SessionsPerMinute: q.SessionsPerMinute}
+}
+
+// applicationNamed is the application an id, or a standing application's name,
+// names.
+func applicationNamed(ctx context.Context, a *alloc.Allocator, name string) (alloc.Application, error) {
+	if name == "" {
+		return alloc.Application{}, errors.New("name an application by its id or its name")
+	}
+
+	app, err := a.Application(ctx, name)
+	if errors.Is(err, alloc.ErrApplicationNotFound) {
+		app, err = a.ApplicationNamed(ctx, name)
+	}
+	if errors.Is(err, alloc.ErrApplicationNotFound) {
+		return alloc.Application{}, fmt.Errorf("no application has the id or the name %s; `billet applications "+
+			"list` shows them", strconv.Quote(name))
+	}
+
+	return app, err
+}
+
+// applicationJSON is one application in a --json answer.
+type applicationJSON struct {
+	ID                 string `json:"id"`
+	Name               string `json:"name"`
+	OwnerLogin         string `json:"owner_login"`
+	OwnerID            int64  `json:"owner_id"`
+	OwnerType          string `json:"owner_type"`
+	Contexts           int    `json:"contexts"`
+	ConcurrentSessions int    `json:"concurrent_sessions"`
+	SessionsPerMinute  int    `json:"sessions_per_minute"`
+	CreatedAt          string `json:"created_at"`
+	CreatedBy          string `json:"created_by"`
+	RemovedAt          string `json:"removed_at,omitempty"`
+	RemovedBy          string `json:"removed_by,omitempty"`
+}
+
+func applicationOut(a *alloc.Application) applicationJSON {
+	out := applicationJSON{ID: a.ID, Name: a.Name, OwnerLogin: a.Owner.Login, OwnerID: a.Owner.ID,
+		OwnerType: a.Owner.Type, Contexts: a.Quotas.Contexts, ConcurrentSessions: a.Quotas.ConcurrentSessions,
+		SessionsPerMinute: a.Quotas.SessionsPerMinute, CreatedAt: appStamp(a.CreatedAt), CreatedBy: a.CreatedBy}
+	if !a.Stands() {
+		out.RemovedAt, out.RemovedBy = appStamp(a.RemovedAt), a.RemovedBy
+	}
+
+	return out
+}
+
+// keyJSON is one key in a --json answer: never the key.
+type keyJSON struct {
+	ID            string   `json:"id"`
+	Prefix        string   `json:"prefix"`
+	Label         string   `json:"label"`
+	Scopes        []string `json:"scopes"`
+	CreatedAt     string   `json:"created_at"`
+	CreatedBy     string   `json:"created_by"`
+	ExpiresAt     string   `json:"expires_at,omitempty"`
+	LastUsedAt    string   `json:"last_used_at,omitempty"`
+	RevokedAt     string   `json:"revoked_at,omitempty"`
+	RevokedReason string   `json:"revoked_reason,omitempty"`
+	RevokedBy     string   `json:"revoked_by,omitempty"`
+	State         string   `json:"state"`
+}
+
+func keyOut(k *alloc.ApplicationKey, now time.Time) keyJSON {
+	return keyJSON{ID: k.ID, Prefix: k.Prefix, Label: k.Label, Scopes: k.Scopes, CreatedAt: appStamp(k.CreatedAt),
+		CreatedBy: k.CreatedBy, ExpiresAt: appStamp(k.ExpiresAt), LastUsedAt: appStamp(k.LastUsedAt),
+		RevokedAt: appStamp(k.RevokedAt), RevokedReason: string(k.RevokedReason), RevokedBy: k.RevokedBy,
+		State: keyState(k, now)}
+}
+
+// keyState is a key's state in one word.
+func keyState(k *alloc.ApplicationKey, now time.Time) string {
+	switch {
+	case !k.RevokedAt.IsZero(), !k.ApplicationRemovedAt.IsZero():
+		return "revoked"
+	case k.StandsAt(now):
+		return "standing"
+	}
+
+	return "expired"
+}
+
+// appStamp is a time as the applications commands print it, empty for none.
+func appStamp(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+
+	return t.UTC().Format(time.RFC3339)
+}
+
+// orDash is s, or a dash for nothing.
+func orDash(s string) string {
+	if s == "" {
+		return "-"
+	}
+
+	return s
+}
+
+// printJSON writes v as one indented JSON document.
+func printJSON(env cli.Env, what string, v any) error {
+	body, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode the %s: %w", what, err)
+	}
+	fmt.Fprintf(env.Stdout, "%s\n", body)
+
+	return nil
+}
+
+func cmdApplicationsList(ctx context.Context, env cli.Env, args []string) error {
+	fs := cli.NewFlagSet("billet applications list", env.Stdout)
+	cfgPath := cli.AddConfigFlag(fs)
+	asJSON := fs.Bool("json", false, "print the applications as one JSON array")
+	if err := cli.Parse(fs, args); err != nil {
+		return err
+	}
+
+	_, a, closeDB, err := openApplications(ctx, env, *cfgPath)
+	if err != nil {
+		return err
+	}
+	defer closeDB()
+
+	apps, err := a.Applications(ctx, applicationsListed)
+	if err != nil {
+		return err
+	}
+
+	if *asJSON {
+		out := make([]applicationJSON, 0, len(apps))
+		for i := range apps {
+			out = append(out, applicationOut(&apps[i]))
+		}
+
+		return printJSON(env, "applications", out)
+	}
+
+	if len(apps) == 0 {
+		fmt.Fprintln(env.Stdout, "No application is registered.")
+
+		return nil
+	}
+
+	// EVERY NAME AN OPERATOR OR GITHUB CHOSE IS QUOTED, so none can forge a line.
+	fmt.Fprintf(env.Stdout, "%-32s  %-8s  %-24s  %-20s  %s\n", "APPLICATION", "STATE", "NAME", "OWNER", "QUOTAS")
+	for i := range apps {
+		ap := &apps[i]
+		state := "standing"
+		if !ap.Stands() {
+			state = "removed"
+		}
+		fmt.Fprintf(env.Stdout, "%-32s  %-8s  %-24s  %-20s  %d contexts, %d at once, %d a minute\n", ap.ID, state,
+			strconv.Quote(ap.Name), strconv.Quote(ap.Owner.Login), ap.Quotas.Contexts, ap.Quotas.ConcurrentSessions,
+			ap.Quotas.SessionsPerMinute)
+	}
+	if len(apps) == applicationsListed {
+		fmt.Fprintf(env.Stdout, "(the first %d; there may be more)\n", applicationsListed)
+	}
+
+	return nil
+}
+
+// quotaFlags are the three quota flags a create or a quota change takes.
+type quotaFlags struct {
+	contexts, concurrent, perMinute *int
+}
+
+func addQuotaFlags(fs *flag.FlagSet, what string) quotaFlags {
+	return quotaFlags{
+		contexts:   fs.Int("contexts", 0, "how many browser contexts it may keep"+what),
+		concurrent: fs.Int("concurrent-sessions", 0, "how many browser sessions it may hold at once"+what),
+		perMinute:  fs.Int("sessions-per-minute", 0, "how many browser sessions it may start in a minute"+what),
+	}
+}
+
+// over is base with each quota flag given replacing its member.
+func (q quotaFlags) over(fs *flag.FlagSet, base application.Quotas) (application.Quotas, bool) {
+	given := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { given[f.Name] = true })
+
+	if given["contexts"] {
+		base.Contexts = *q.contexts
+	}
+	if given["concurrent-sessions"] {
+		base.ConcurrentSessions = *q.concurrent
+	}
+	if given["sessions-per-minute"] {
+		base.SessionsPerMinute = *q.perMinute
+	}
+
+	return base, given["contexts"] || given["concurrent-sessions"] || given["sessions-per-minute"]
+}
+
+func cmdApplicationsCreate(ctx context.Context, env cli.Env, args []string, resolve ownerResolver) error {
+	fs := cli.NewFlagSet("billet applications create", env.Stdout)
+	cfgPath := cli.AddConfigFlag(fs)
+	name := fs.String("name", "", "the application's name, unique among those standing")
+	owner := fs.String("owner", "", "the GitHub organisation or user this deployment serves that owns it")
+	asJSON := fs.Bool("json", false, "print the application as JSON")
+	quotas := addQuotaFlags(fs, "; absent, server.edge.applications.defaults")
+	if err := cli.Parse(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return errors.New("billet applications create takes --name and --owner, and no other argument")
+	}
+	if err := application.CheckName(*name, true); err != nil {
+		return fmt.Errorf("billet applications create --name: %w", err)
+	}
+	if *owner == "" {
+		return errors.New("billet applications create needs --owner, the account this deployment serves that owns it")
+	}
+
+	cfg, a, closeDB, err := openApplications(ctx, env, *cfgPath)
+	if err != nil {
+		return err
+	}
+	defer closeDB()
+
+	block := applicationsBlock(cfg)
+	q, _ := quotas.over(fs, quotasOf(block.EffectiveDefaults()))
+
+	// THE OWNER BY GITHUB'S ID, read through the installation that serves it, before
+	// anything is written.
+	account, err := resolve(ctx, cfg, *owner)
+	if err != nil {
+		return fmt.Errorf("billet applications create --owner %s: %w", strconv.Quote(*owner), err)
+	}
+
+	created, err := a.CreateApplication(ctx, alloc.NewApplication{Name: *name,
+		Owner:  alloc.ApplicationOwner{ID: account.ID, Login: account.Login, Type: string(account.Type)},
+		Quotas: q, Ceilings: quotasOf(block.EffectiveCeilings()), By: operatorBy()})
+	if err != nil {
+		return err
+	}
+
+	if *asJSON {
+		return printJSON(env, "application", applicationOut(&created))
+	}
+
+	fmt.Fprintf(env.Stdout, "Registered application %s, %s, owned by %s (%d). Make it a key with `billet "+
+		"applications keys create %s --scopes ...`.\n", created.ID, strconv.Quote(created.Name),
+		strconv.Quote(created.Owner.Login), created.Owner.ID, created.ID)
+
+	return nil
+}
+
+func cmdApplicationsShow(ctx context.Context, env cli.Env, args []string) error {
+	fs := cli.NewFlagSet("billet applications show", env.Stdout)
+	cfgPath := cli.AddConfigFlag(fs)
+	asJSON := fs.Bool("json", false, "print the application, its keys and its events as JSON")
+	named, err := cli.ParseWithName(fs, args)
+	if err != nil {
+		return err
+	}
+
+	_, a, closeDB, err := openApplications(ctx, env, *cfgPath)
+	if err != nil {
+		return err
+	}
+	defer closeDB()
+
+	ap, err := applicationNamed(ctx, a, named)
+	if err != nil {
+		return err
+	}
+	keys, err := a.ApplicationKeys(ctx, ap.ID, keysListed)
+	if err != nil {
+		return err
+	}
+	events, err := a.ApplicationEvents(ctx, ap.ID, eventsShown)
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+
+	if *asJSON {
+		type eventJSON struct {
+			At     string `json:"at"`
+			Kind   string `json:"kind"`
+			KeyID  string `json:"key_id,omitempty"`
+			Actor  string `json:"actor"`
+			Detail string `json:"detail"`
+		}
+		out := struct {
+			applicationJSON
+			Keys   []keyJSON   `json:"keys"`
+			Events []eventJSON `json:"events"`
+		}{applicationJSON: applicationOut(&ap), Keys: []keyJSON{}, Events: []eventJSON{}}
+		for i := range keys {
+			out.Keys = append(out.Keys, keyOut(&keys[i], now))
+		}
+		for _, e := range events {
+			out.Events = append(out.Events, eventJSON{At: appStamp(e.At), Kind: e.Kind, KeyID: e.KeyID, Actor: e.Actor,
+				Detail: e.Detail})
+		}
+
+		return printJSON(env, "application", out)
+	}
+
+	state := "standing"
+	if !ap.Stands() {
+		state = "removed " + appStamp(ap.RemovedAt) + " by " + strconv.Quote(ap.RemovedBy)
+	}
+	fmt.Fprintf(env.Stdout, "Application %s %s (%s)\n", ap.ID, strconv.Quote(ap.Name), state)
+	fmt.Fprintf(env.Stdout, "  owner:  %s, GitHub %s %d\n", strconv.Quote(ap.Owner.Login), ap.Owner.Type, ap.Owner.ID)
+	fmt.Fprintf(env.Stdout, "  quotas: %d contexts, %d sessions at once, %d sessions a minute\n",
+		ap.Quotas.Contexts, ap.Quotas.ConcurrentSessions, ap.Quotas.SessionsPerMinute)
+	fmt.Fprintf(env.Stdout, "  made:   %s by %s\n\n", appStamp(ap.CreatedAt), strconv.Quote(ap.CreatedBy))
+	printKeys(env, keys, now)
+
+	fmt.Fprintln(env.Stdout, "\nRecent events:")
+	for _, e := range events {
+		fmt.Fprintf(env.Stdout, "  %s  %-20s  %s  %s\n", appStamp(e.At), e.Kind, strconv.Quote(e.Actor),
+			strconv.Quote(e.Detail))
+	}
+
+	return nil
+}
+
+// printKeys lists keys as an operator reads them: never the key, which billet
+// does not keep.
+func printKeys(env cli.Env, keys []alloc.ApplicationKey, now time.Time) {
+	if len(keys) == 0 {
+		fmt.Fprintln(env.Stdout, "No key.")
+
+		return
+	}
+
+	fmt.Fprintf(env.Stdout, "%-32s  %-12s  %-8s  %-20s  %-20s  %-20s  %-30s  %s\n", "KEY", "PREFIX", "STATE",
+		"LAST USED", "EXPIRES", "CREATED", "SCOPES", "LABEL")
+	for i := range keys {
+		k := &keys[i]
+		fmt.Fprintf(env.Stdout, "%-32s  %-12s  %-8s  %-20s  %-20s  %-20s  %-30s  %s\n", k.ID, k.Prefix,
+			keyState(k, now), orDash(appStamp(k.LastUsedAt)), orDash(appStamp(k.ExpiresAt)), appStamp(k.CreatedAt),
+			strings.Join(k.Scopes, " "), strconv.Quote(k.Label))
+	}
+	if len(keys) == keysListed {
+		fmt.Fprintf(env.Stdout, "(the newest %d; there may be more)\n", keysListed)
+	}
+}
+
+func cmdApplicationsQuota(ctx context.Context, env cli.Env, args []string) error {
+	fs := cli.NewFlagSet("billet applications quota", env.Stdout)
+	cfgPath := cli.AddConfigFlag(fs)
+	quotas := addQuotaFlags(fs, "; absent, unchanged")
+	named, err := cli.ParseWithName(fs, args)
+	if err != nil {
+		return err
+	}
+
+	cfg, a, closeDB, err := openApplications(ctx, env, *cfgPath)
+	if err != nil {
+		return err
+	}
+	defer closeDB()
+
+	ap, err := applicationNamed(ctx, a, named)
+	if err != nil {
+		return err
+	}
+
+	q, changed := quotas.over(fs, ap.Quotas)
+	if !changed {
+		return errors.New("billet applications quota: give --contexts, --concurrent-sessions or " +
+			"--sessions-per-minute")
+	}
+
+	if err := a.SetApplicationQuotas(ctx, ap.ID, q, quotasOf(applicationsBlock(cfg).EffectiveCeilings()),
+		operatorBy()); err != nil {
+		return err
+	}
+
+	fmt.Fprintf(env.Stdout, "Application %s now holds at most %d contexts and %d sessions at once, and starts at "+
+		"most %d sessions a minute.\n", strconv.Quote(ap.Name), q.Contexts, q.ConcurrentSessions, q.SessionsPerMinute)
+
+	return nil
+}
+
+func cmdApplicationsRemove(ctx context.Context, env cli.Env, args []string) error {
+	fs := cli.NewFlagSet("billet applications remove", env.Stdout)
+	cfgPath := cli.AddConfigFlag(fs)
+	named, err := cli.ParseWithName(fs, args)
+	if err != nil {
+		return err
+	}
+
+	_, a, closeDB, err := openApplications(ctx, env, *cfgPath)
+	if err != nil {
+		return err
+	}
+	defer closeDB()
+
+	ap, err := applicationNamed(ctx, a, named)
+	if err != nil {
+		return err
+	}
+
+	revoked, err := a.RemoveApplication(ctx, ap.ID, operatorBy())
+	if err != nil {
+		return err
+	}
+
+	fmt.Fprintf(env.Stdout, "Removed application %s and revoked its %d standing keys. Each is refused on its next "+
+		"request, and the edge ends what it was running.\n", strconv.Quote(ap.Name), revoked)
+
+	return nil
+}
+
+func cmdApplicationKeys(ctx context.Context, env cli.Env, args []string) error {
+	if len(args) == 0 {
+		return errors.New(applicationsUsage)
+	}
+
+	switch args[0] {
+	case "create":
+		return cmdKeysCreate(ctx, env, args[1:])
+	case "list":
+		return cmdKeysList(ctx, env, args[1:])
+	case "revoke":
+		return cmdKeysRevoke(ctx, env, args[1:])
+	}
+
+	return fmt.Errorf("unknown applications keys command %q; try create, list or revoke", args[0])
+}
+
+func cmdKeysCreate(ctx context.Context, env cli.Env, args []string) error {
+	fs := cli.NewFlagSet("billet applications keys create", env.Stdout)
+	cfgPath := cli.AddConfigFlag(fs)
+	scopes := fs.String("scopes", "", "the scopes it carries, separated by commas or spaces: "+
+		strings.Join(webauth.ApplicationScopes(), ", "))
+	label := fs.String("label", "", "a label to tell the key by, such as where it is used")
+	expiresIn := fs.Duration("expires-in", 0, "how long until it expires, such as 720h; absent, it lasts until revoked")
+	asJSON := fs.Bool("json", false, "print the key and what it is as JSON")
+	named, err := cli.ParseWithName(fs, args)
+	if err != nil {
+		return err
+	}
+
+	parsed, err := webauth.ParseApplicationScopes(*scopes)
+	if err != nil {
+		return fmt.Errorf("billet applications keys create --scopes: %w", err)
+	}
+	if err := application.CheckName(*label, false); err != nil {
+		return fmt.Errorf("billet applications keys create --label: %w", err)
+	}
+	if *expiresIn < 0 || *expiresIn > maxKeyExpiry {
+		return fmt.Errorf("billet applications keys create --expires-in is %s; it is at most %s", *expiresIn,
+			maxKeyExpiry)
+	}
+
+	_, a, closeDB, err := openApplications(ctx, env, *cfgPath)
+	if err != nil {
+		return err
+	}
+	defer closeDB()
+
+	ap, err := applicationNamed(ctx, a, named)
+	if err != nil {
+		return err
+	}
+
+	key, err := webauth.NewToken(webauth.ApplicationKeyPrefix)
+	if err != nil {
+		return err
+	}
+
+	var expires time.Time
+	if *expiresIn > 0 {
+		expires = time.Now().Add(*expiresIn)
+	}
+
+	made, err := a.CreateApplicationKey(ctx, alloc.NewApplicationKey{ApplicationID: ap.ID, Hash: key.Hash(),
+		Prefix: webauth.KeyDisplayPrefix(key), Label: *label, Scopes: parsed, ExpiresAt: expires, By: operatorBy()})
+	if err != nil {
+		return err
+	}
+
+	// THE KEY ONCE, ON STDOUT ALONE, so it can be piped where it goes; what it is,
+	// and that it is never shown again, on stderr.
+	if *asJSON {
+		out := struct {
+			keyJSON
+			Key string `json:"key"`
+		}{keyJSON: keyOut(&made, time.Now()), Key: key.Reveal()}
+		if err := printJSON(env, "key", out); err != nil {
+			return err
+		}
+	} else {
+		fmt.Fprintln(env.Stdout, key.Reveal())
+	}
+
+	fmt.Fprintf(env.Stderr, "Made key %s (%s) of application %s, carrying %s.\n", made.ID, made.Prefix,
+		strconv.Quote(ap.Name), strings.Join(made.Scopes, ", "))
+	fmt.Fprintln(env.Stderr, "WARNING: this key is shown once and never again; billet keeps only its hash. Store it "+
+		"now where the application reads it.")
+
+	return nil
+}
+
+func cmdKeysList(ctx context.Context, env cli.Env, args []string) error {
+	fs := cli.NewFlagSet("billet applications keys list", env.Stdout)
+	cfgPath := cli.AddConfigFlag(fs)
+	asJSON := fs.Bool("json", false, "print the keys as one JSON array")
+	named, err := cli.ParseWithName(fs, args)
+	if err != nil {
+		return err
+	}
+
+	_, a, closeDB, err := openApplications(ctx, env, *cfgPath)
+	if err != nil {
+		return err
+	}
+	defer closeDB()
+
+	ap, err := applicationNamed(ctx, a, named)
+	if err != nil {
+		return err
+	}
+	keys, err := a.ApplicationKeys(ctx, ap.ID, keysListed)
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+
+	if *asJSON {
+		out := make([]keyJSON, 0, len(keys))
+		for i := range keys {
+			out = append(out, keyOut(&keys[i], now))
+		}
+
+		return printJSON(env, "keys", out)
+	}
+
+	printKeys(env, keys, now)
+
+	return nil
+}
+
+// maxKeyRead bounds what a revoke reads from stdin for a key.
+const maxKeyRead = 1024
+
+func cmdKeysRevoke(ctx context.Context, env cli.Env, args []string) error {
+	fs := cli.NewFlagSet("billet applications keys revoke", env.Stdout)
+	cfgPath := cli.AddConfigFlag(fs)
+	fromStdin := fs.Bool("stdin", false, "read the key itself from stdin, as for a key that leaked")
+	named, err := cli.ParseWithName(fs, args)
+	if err != nil {
+		return err
+	}
+
+	// A WHOLE KEY IS NEVER AN ARGUMENT, which every process on the host can read: one
+	// given there is refused, unread, and the operator is told how to give it.
+	switch {
+	case *fromStdin && named != "":
+		return errors.New("billet applications keys revoke: give a key's id or prefix, or --stdin, not both")
+	case !*fromStdin && named == "":
+		return errors.New("usage: billet applications keys revoke <key id or prefix> | --stdin")
+	case strings.HasPrefix(named, webauth.ApplicationKeyPrefix) &&
+		len(named) > len(webauth.ApplicationKeyPrefix)+len("12345678"):
+		return errors.New("billet applications keys revoke: that is a whole key, which is never given as an " +
+			"argument; give its id or its listed prefix, or pipe the key to --stdin")
+	}
+
+	_, a, closeDB, err := openApplications(ctx, env, *cfgPath)
+	if err != nil {
+		return err
+	}
+	defer closeDB()
+
+	var id string
+	if *fromStdin {
+		id, err = keyFromStdin(ctx, env, a)
+	} else {
+		id, err = keyNamed(ctx, a, named)
+	}
+	if err != nil {
+		return err
+	}
+
+	revoked, err := a.RevokeApplicationKey(ctx, id, alloc.ApplicationKeyRevoked, operatorBy())
+	if err != nil {
+		return err
+	}
+	if !revoked {
+		return fmt.Errorf("billet applications keys revoke: key %s had already been revoked, or there is no such key",
+			id)
+	}
+
+	fmt.Fprintf(env.Stdout, "Revoked key %s. It is refused on its next request, and the edge ends what it was "+
+		"running.\n", id)
+
+	return nil
+}
+
+// keyNamed is the one key not yet revoked an id, a prefix of 8 or more of an id's
+// digits, or a listed prefix names.
+func keyNamed(ctx context.Context, a *alloc.Allocator, name string) (string, error) {
+	isPrefix := strings.HasPrefix(name, webauth.ApplicationKeyPrefix)
+	if !isPrefix {
+		name = strings.ToLower(name)
+		if len(name) < minSessionPrefix || len(name) > sessionIDLength || strings.Trim(name, "0123456789abcdef") != "" {
+			return "", fmt.Errorf("billet applications keys revoke: %s is not a key's id, a prefix of %d or more of "+
+				"its digits, or its listed prefix; `billet applications keys list` shows them", strconv.Quote(name),
+				minSessionPrefix)
+		}
+	}
+
+	found, err := a.ApplicationKeysNamed(ctx, name)
+	if err != nil {
+		return "", err
+	}
+
+	switch len(found) {
+	case 0:
+		return "", fmt.Errorf("billet applications keys revoke: no key not yet revoked is named %s", name)
+	case 1:
+		return found[0], nil
+	}
+
+	return "", fmt.Errorf("billet applications keys revoke: more than one key is named %s; give more of its id",
+		name)
+}
+
+// keyFromStdin is the key whose whole self is on stdin, read by its hash.
+func keyFromStdin(ctx context.Context, env cli.Env, a *alloc.Allocator) (string, error) {
+	if env.Stdin == nil {
+		return "", errors.New("billet applications keys revoke --stdin: there is no stdin to read the key from")
+	}
+
+	line, err := bufio.NewReader(io.LimitReader(env.Stdin, maxKeyRead)).ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", fmt.Errorf("billet applications keys revoke --stdin: read the key: %w", err)
+	}
+
+	key := webauth.Secret(strings.TrimSpace(line))
+	if !strings.HasPrefix(key.Reveal(), webauth.ApplicationKeyPrefix) {
+		return "", errors.New("billet applications keys revoke --stdin: what stdin held is not an application's key")
+	}
+
+	k, err := a.ApplicationKeyByHash(ctx, key.Hash())
+	if errors.Is(err, alloc.ErrApplicationKeyNotFound) {
+		return "", errors.New("billet applications keys revoke --stdin: no key this control plane holds is that " +
+			"one, or it was forgotten long after it ended")
+	}
+	if err != nil {
+		return "", err
+	}
+
+	return k.ID, nil
+}

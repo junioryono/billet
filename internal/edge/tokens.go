@@ -197,30 +197,30 @@ var (
 // tokenBearer is a billet-minted access token's grant, bound to the resource it
 // was approved for. The grant's row is read at every request, so a revocation is
 // refused on the next one.
-func (s *Server) tokenBearer(ctx context.Context, raw, resource string) (*webauth.Grant, *refusal) {
+func (s *Server) tokenBearer(ctx context.Context, raw, resource string) (*webauth.Grant, func(), *refusal) {
 	if !s.tokensOn() {
-		return nil, refuseBearer
+		return nil, nil, refuseBearer
 	}
 
 	t, err := s.opts.Tokens.Store.ByAccess(ctx, webauth.HashOf(raw))
 	switch {
 	case errors.Is(err, ErrNoToken):
-		return nil, refuseBearer
+		return nil, nil, refuseBearer
 	case err != nil:
 		s.opts.Log.Warn("a token could not be read", "error", err)
 
-		return nil, refuseUnavailable
+		return nil, nil, refuseUnavailable
 	}
 
 	now := s.opts.Now()
 
 	switch {
 	case !t.standsAt(now), s.fenced(&t):
-		return nil, refuseBearer
+		return nil, nil, refuseBearer
 	case !now.Before(t.AccessExpiresAt):
-		return nil, refuseTokenExpired
+		return nil, nil, refuseTokenExpired
 	case t.Resource != resource:
-		return nil, refuseWrongResource
+		return nil, nil, refuseWrongResource
 	}
 
 	expires := t.AccessExpiresAt
@@ -233,17 +233,18 @@ func (s *Server) tokenBearer(ctx context.Context, raw, resource string) (*webaut
 
 	g := webauth.NewTokenGrant(s.base, p, t.Resource, strings.Fields(t.Scope), expires) //nolint:contextcheck // a grant lives as long as the edge, not the request that made it
 	s.inflight.add(t.ID, g)
+	release := func() { s.inflight.remove(t.ID, g) }
 
 	// ASKED AGAIN ONCE IT IS HELD: a fence set between the first look and the
 	// hold ended the grants held then, which did not yet include this one.
 	if s.fenced(&t) {
-		s.inflight.remove(t.ID, g)
+		release()
 		g.End()
 
-		return nil, refuseBearer
+		return nil, nil, refuseBearer
 	}
 
-	return g, nil
+	return g, release, nil
 }
 
 // tokenSource is the tokens as a held source: a row that does not stand, or that

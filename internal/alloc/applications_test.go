@@ -1,0 +1,401 @@
+package alloc
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/junioryono/billet/internal/application"
+)
+
+// appQuotas and appCeilings are the quotas the tests register with and hold them
+// to.
+var (
+	appQuotas   = application.Quotas{Contexts: 1000, ConcurrentSessions: 5, SessionsPerMinute: 30}
+	appCeilings = application.Quotas{Contexts: 100_000, ConcurrentSessions: 1000, SessionsPerMinute: 600}
+)
+
+// newApp registers an application named name for the organisation acme.
+func newApp(t *testing.T, a *Allocator, name string) Application {
+	t.Helper()
+
+	app, err := a.CreateApplication(t.Context(), NewApplication{Name: name,
+		Owner:  ApplicationOwner{ID: 4242, Login: "acme", Type: "Organization"},
+		Quotas: appQuotas, Ceilings: appCeilings, By: "operator ops"})
+	if err != nil {
+		t.Fatalf("CreateApplication %s: %v", name, err)
+	}
+
+	return app
+}
+
+// keyFor is a key of app whose secret is "key-"+n.
+func keyFor(app Application, n string, scopes ...string) NewApplicationKey {
+	if len(scopes) == 0 {
+		scopes = []string{"browser:sessions"}
+	}
+
+	return NewApplicationKey{ApplicationID: app.ID, Hash: hashOf("key-" + n), Prefix: prefixOf(n),
+		Label: "key " + n, Scopes: scopes, By: "operator ops"}
+}
+
+// prefixOf is the listed prefix keyFor gives n: its first eight characters, padded
+// with x.
+func prefixOf(n string) string {
+	return "bak_" + strings.ReplaceAll(fmt.Sprintf("%-8s", n)[:8], " ", "x")
+}
+
+// AN APPLICATION IS REGISTERED ONCE BY ITS NAME, read back by id or name, and
+// recorded; removing it ends it for good, revokes every key in the same write and
+// frees its name, and nothing more is written to it.
+func TestAnApplicationIsRegisteredOnceAndRemovedForGood(t *testing.T) {
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	a := quarantineFleet(t, &now)
+	ctx := t.Context()
+
+	app := newApp(t, a, "backend")
+	if _, err := a.CreateApplication(ctx, NewApplication{Name: "backend",
+		Owner:  ApplicationOwner{ID: 7, Login: "other", Type: "User"},
+		Quotas: appQuotas, Ceilings: appCeilings, By: "operator ops"}); !errors.Is(err, ErrApplicationNameTaken) {
+		t.Fatalf("a second application named backend: %v", err)
+	}
+
+	got, err := a.Application(ctx, app.ID)
+	if err != nil || got.Name != "backend" || got.Owner.ID != 4242 || got.Quotas != appQuotas || !got.Stands() ||
+		!got.CreatedAt.Equal(now) {
+		t.Fatalf("read back as %+v, %v", got, err)
+	}
+	if named, err := a.ApplicationNamed(ctx, "backend"); err != nil || named.ID != app.ID {
+		t.Errorf("named backend: %+v, %v", named, err)
+	}
+	if _, err := a.Application(ctx, strings.Repeat("0", 32)); !errors.Is(err, ErrApplicationNotFound) {
+		t.Errorf("an unknown application: %v", err)
+	}
+
+	k1 := keyFor(app, "one")
+	k1.Prefix = prefixOf("one")
+	k2 := keyFor(app, "two")
+	k2.Prefix = prefixOf("two")
+	// EACH WRITE A SECOND APART, so the events' order is the writes' order.
+	for _, k := range []NewApplicationKey{k1, k2} {
+		now = now.Add(time.Second)
+		if _, err := a.CreateApplicationKey(ctx, k); err != nil {
+			t.Fatalf("CreateApplicationKey: %v", err)
+		}
+	}
+
+	now = now.Add(time.Minute)
+	revoked, err := a.RemoveApplication(ctx, app.ID, "operator ops")
+	if err != nil || revoked != 2 {
+		t.Fatalf("RemoveApplication revoked %d, %v; want both keys", revoked, err)
+	}
+	if got, _ := a.Application(ctx, app.ID); got.Stands() || !got.RemovedAt.Equal(now) || got.RemovedBy != "operator ops" {
+		t.Errorf("a removed application reads as %+v", got)
+	}
+	keys, err := a.ApplicationKeys(ctx, app.ID, 10)
+	if err != nil || len(keys) != 2 {
+		t.Fatalf("keys after removal: %v, %v", keys, err)
+	}
+	for _, k := range keys {
+		if k.StandsAt(now) || k.RevokedReason != ApplicationKeyApplicationRemoved || k.ApplicationRemovedAt.IsZero() {
+			t.Errorf("a key outlived its application: %+v", k)
+		}
+	}
+
+	if _, err := a.RemoveApplication(ctx, app.ID, "operator ops"); !errors.Is(err, ErrApplicationRemoved) {
+		t.Errorf("a second removal: %v", err)
+	}
+	if err := a.SetApplicationQuotas(ctx, app.ID, appQuotas, appCeilings, "operator ops"); !errors.Is(err,
+		ErrApplicationRemoved) {
+		t.Errorf("quotas of a removed application: %v", err)
+	}
+	k3 := keyFor(app, "three")
+	k3.Prefix = prefixOf("three")
+	if _, err := a.CreateApplicationKey(ctx, k3); !errors.Is(err, ErrApplicationRemoved) {
+		t.Errorf("a key of a removed application: %v", err)
+	}
+	if _, err := a.ApplicationNamed(ctx, "backend"); !errors.Is(err, ErrApplicationNotFound) {
+		t.Errorf("a removed application is still named: %v", err)
+	}
+	again := newApp(t, a, "backend")
+	if again.ID == app.ID {
+		t.Error("the name's second application is the first")
+	}
+
+	events, err := a.ApplicationEvents(ctx, app.ID, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var kinds []string
+	for _, e := range events {
+		kinds = append(kinds, e.Kind)
+		if e.Actor != "operator ops" {
+			t.Errorf("event %s by %q", e.Kind, e.Actor)
+		}
+	}
+	want := []string{application.EventRemoved, application.EventKeyCreated, application.EventKeyCreated,
+		application.EventCreated}
+	if !slices.Equal(kinds, want) {
+		t.Errorf("events %v; want %v", kinds, want)
+	}
+}
+
+// A KEY IS KEPT AS ITS HASH, READ WITH ITS APPLICATION, AND REVOKED ONCE: the
+// watch reads it revoked, its use is recorded only ever later and never after its
+// revocation, an expired key stands no more, and the sweep forgets only what ended
+// before its bound.
+func TestAKeyIsKeptAsItsHashAndRevokedOnce(t *testing.T) {
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	a := quarantineFleet(t, &now)
+	ctx := t.Context()
+	app := newApp(t, a, "backend")
+
+	n := keyFor(app, "one", "browser:sessions", "events:read")
+	n.Prefix = prefixOf("one")
+	n.ExpiresAt = now.Add(48 * time.Hour)
+	made, err := a.CreateApplicationKey(ctx, n)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	k, err := a.ApplicationKeyByHash(ctx, hashOf("key-one"))
+	switch {
+	case err != nil:
+		t.Fatal(err)
+	case k.ID != made.ID || k.ApplicationID != app.ID || k.ApplicationName != "backend" || k.Prefix != prefixOf("one"),
+		strings.Join(k.Scopes, " ") != "browser:sessions events:read", !k.ExpiresAt.Equal(n.ExpiresAt),
+		!k.StandsAt(now), k.StandsAt(n.ExpiresAt):
+		t.Fatalf("the key reads as %+v", k)
+	}
+	if _, err := a.ApplicationKeyByHash(ctx, hashOf("key-none")); !errors.Is(err, ErrApplicationKeyNotFound) {
+		t.Errorf("an unknown key: %v", err)
+	}
+
+	used := now.Add(time.Minute)
+	if err := a.TouchApplicationKey(ctx, made.ID, used); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.TouchApplicationKey(ctx, made.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	if k, _ := a.ApplicationKey(ctx, made.ID); !k.LastUsedAt.Equal(used) {
+		t.Errorf("last used %v after a later and an earlier touch; want the later", k.LastUsedAt)
+	}
+
+	now = now.Add(2 * time.Minute)
+	if ok, err := a.RevokeApplicationKey(ctx, made.ID, ApplicationKeyRevoked, "operator ops"); !ok || err != nil {
+		t.Fatalf("the first revocation: %v, %v", ok, err)
+	}
+	if ok, err := a.RevokeApplicationKey(ctx, made.ID, ApplicationKeyRevoked, "someone else"); ok || err != nil {
+		t.Errorf("a second revocation: %v, %v", ok, err)
+	}
+	k, _ = a.ApplicationKey(ctx, made.ID)
+	if k.StandsAt(now) || !k.RevokedAt.Equal(now) || k.RevokedBy != "operator ops" {
+		t.Errorf("a revoked key reads as %+v", k)
+	}
+	if err := a.TouchApplicationKey(ctx, made.ID, now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if k, _ := a.ApplicationKey(ctx, made.ID); !k.LastUsedAt.Equal(used) {
+		t.Errorf("a revoked key's use was recorded: %v", k.LastUsedAt)
+	}
+
+	ended, err := a.ApplicationKeysEndedSince(ctx, now.Add(-time.Second), "", 10)
+	if err != nil || len(ended) != 1 || ended[0].ID != made.ID || !ended[0].RevokedAt.Equal(now) {
+		t.Errorf("ended since: %+v, %v", ended, err)
+	}
+	if ended, _ := a.ApplicationKeysEndedSince(ctx, now, made.ID, 10); len(ended) != 0 {
+		t.Errorf("past the cursor: %+v", ended)
+	}
+
+	// THE SWEEP: a key revoked before the bound goes, one standing stays, and an
+	// expired one goes once its expiry is before the bound.
+	standing := keyFor(app, "two")
+	standing.Prefix = prefixOf("two")
+	expiring := keyFor(app, "three")
+	expiring.Prefix = prefixOf("three")
+	expiring.ExpiresAt = now.Add(time.Hour)
+	for _, k := range []NewApplicationKey{standing, expiring} {
+		if _, err := a.CreateApplicationKey(ctx, k); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n, err := a.ForgetApplicationKeysBefore(ctx, now); err != nil || n != 0 {
+		t.Errorf("a sweep before anything ended forgot %d, %v", n, err)
+	}
+	if n, err := a.ForgetApplicationKeysBefore(ctx, now.Add(2*time.Hour)); err != nil || n != 2 {
+		t.Errorf("a sweep past the revocation and the expiry forgot %d, %v; want 2", n, err)
+	}
+	if keys, _ := a.ApplicationKeys(ctx, app.ID, 10); len(keys) != 1 || keys[0].Prefix != prefixOf("two") {
+		t.Errorf("after the sweep: %+v", keys)
+	}
+}
+
+// AN APPLICATION HOLDS AT MOST application.MaxStandingKeys, counted in the write:
+// keys made at once never pass it, and a revoked or expired key frees its place.
+func TestAnApplicationHoldsABoundedNumberOfKeys(t *testing.T) {
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	a := quarantineFleet(t, &now)
+	ctx := t.Context()
+	app := newApp(t, a, "backend")
+
+	const tries = application.MaxStandingKeys + 6
+	var (
+		wg      sync.WaitGroup
+		mu      sync.Mutex
+		made    []string
+		refused int
+	)
+	for i := range tries {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+
+			n := keyFor(app, fmt.Sprintf("k%07d", i))
+			k, err := a.CreateApplicationKey(ctx, n)
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case err == nil:
+				made = append(made, k.ID)
+			case errors.Is(err, ErrTooManyApplicationKeys):
+				refused++
+			default:
+				t.Errorf("key %d: %v", i, err)
+			}
+		}()
+	}
+	wg.Wait()
+	if len(made) != application.MaxStandingKeys || refused != tries-application.MaxStandingKeys {
+		t.Fatalf("%d made, %d refused; want %d and %d", len(made), refused, application.MaxStandingKeys,
+			tries-application.MaxStandingKeys)
+	}
+
+	if _, err := a.RevokeApplicationKey(ctx, made[0], ApplicationKeyRevoked, "operator ops"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.CreateApplicationKey(ctx, keyFor(app, "freed000")); err != nil {
+		t.Errorf("a key once one was revoked: %v", err)
+	}
+	if _, err := a.CreateApplicationKey(ctx, keyFor(app, "full0000")); !errors.Is(err, ErrTooManyApplicationKeys) {
+		t.Errorf("a key past the bound again: %v", err)
+	}
+}
+
+// QUOTAS ARE HELD TO THEIR CEILING, and a change is recorded.
+func TestAnApplicationsQuotasAreHeldToTheirCeiling(t *testing.T) {
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	a := quarantineFleet(t, &now)
+	ctx := t.Context()
+	app := newApp(t, a, "backend")
+
+	now = now.Add(time.Second)
+	raised := application.Quotas{Contexts: 5000, ConcurrentSessions: 50, SessionsPerMinute: 120}
+	if err := a.SetApplicationQuotas(ctx, app.ID, raised, appCeilings, "operator ops"); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := a.Application(ctx, app.ID); got.Quotas != raised {
+		t.Errorf("quotas read as %+v", got.Quotas)
+	}
+
+	past := raised
+	past.ConcurrentSessions = appCeilings.ConcurrentSessions + 1
+	if err := a.SetApplicationQuotas(ctx, app.ID, past, appCeilings, "operator ops"); err == nil {
+		t.Error("quotas past the ceiling were written")
+	}
+	if got, _ := a.Application(ctx, app.ID); got.Quotas != raised {
+		t.Errorf("a refused change wrote %+v", got.Quotas)
+	}
+	if _, err := a.CreateApplication(ctx, NewApplication{Name: "greedy",
+		Owner:  ApplicationOwner{ID: 1, Login: "acme", Type: "Organization"},
+		Quotas: past, Ceilings: appCeilings, By: "operator ops"}); err == nil {
+		t.Error("an application past the ceiling was registered")
+	}
+
+	events, _ := a.ApplicationEvents(ctx, app.ID, 1)
+	if len(events) != 1 || events[0].Kind != application.EventQuotasChanged ||
+		!strings.Contains(events[0].Detail, "concurrent sessions 50") {
+		t.Errorf("the change recorded %+v", events)
+	}
+}
+
+// A KEY IS NAMED BY ITS ID'S START OR ITS LISTED PREFIX, among those not revoked.
+func TestAKeyIsNamedByItsIDOrItsPrefix(t *testing.T) {
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	a := quarantineFleet(t, &now)
+	ctx := t.Context()
+	app := newApp(t, a, "backend")
+
+	n := keyFor(app, "one")
+	n.Prefix = prefixOf("one")
+	k, err := a.CreateApplicationKey(ctx, n)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, name := range []string{k.ID, k.ID[:8], prefixOf("one")} {
+		if ids, err := a.ApplicationKeysNamed(ctx, name); err != nil || !slices.Equal(ids, []string{k.ID}) {
+			t.Errorf("%s names %v, %v", name, ids, err)
+		}
+	}
+	if ids, _ := a.ApplicationKeysNamed(ctx, "bak_nothing"); len(ids) != 0 {
+		t.Errorf("an unknown prefix names %v", ids)
+	}
+	if _, err := a.RevokeApplicationKey(ctx, k.ID, ApplicationKeyRevoked, "operator ops"); err != nil {
+		t.Fatal(err)
+	}
+	if ids, _ := a.ApplicationKeysNamed(ctx, k.ID); len(ids) != 0 {
+		t.Errorf("a revoked key is still named: %v", ids)
+	}
+}
+
+// WHAT IS NOT THE SHAPE THE LEDGER KEEPS IS REFUSED BEFORE ANYTHING IS WRITTEN.
+func TestAnApplicationsWritesRefuseWhatTheyCannotKeep(t *testing.T) {
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	a := quarantineFleet(t, &now)
+	ctx := t.Context()
+	app := newApp(t, a, "backend")
+
+	owner := ApplicationOwner{ID: 1, Login: "acme", Type: "Organization"}
+	for name, n := range map[string]NewApplication{
+		"no name":        {Owner: owner, Quotas: appQuotas, Ceilings: appCeilings, By: "x"},
+		"a control name": {Name: "a\nb", Owner: owner, Quotas: appQuotas, Ceilings: appCeilings, By: "x"},
+		"no owner id":    {Name: "n", Owner: ApplicationOwner{Login: "acme", Type: "User"}, Quotas: appQuotas, Ceilings: appCeilings, By: "x"},
+		"an owner type":  {Name: "n", Owner: ApplicationOwner{ID: 1, Login: "acme", Type: "Bot"}, Quotas: appQuotas, Ceilings: appCeilings, By: "x"},
+		"no actor":       {Name: "n", Owner: owner, Quotas: appQuotas, Ceilings: appCeilings},
+		"a zero quota":   {Name: "n", Owner: owner, Quotas: application.Quotas{Contexts: 1}, Ceilings: appCeilings, By: "x"},
+	} {
+		if _, err := a.CreateApplication(ctx, n); err == nil {
+			t.Errorf("%s: registered", name)
+		}
+	}
+
+	good := keyFor(app, "good0000")
+	for name, mutate := range map[string]func(*NewApplicationKey){
+		"no hash":         func(k *NewApplicationKey) { k.Hash = "" },
+		"a prefix":        func(k *NewApplicationKey) { k.Prefix = "bat_abcdefgh" },
+		"no scope":        func(k *NewApplicationKey) { k.Scopes = nil },
+		"unsorted scopes": func(k *NewApplicationKey) { k.Scopes = []string{"events:read", "browser:sessions"} },
+		"a scope twice":   func(k *NewApplicationKey) { k.Scopes = []string{"browser:sessions", "browser:sessions"} },
+		"a spaced scope":  func(k *NewApplicationKey) { k.Scopes = []string{"browser:sessions events:read"} },
+		"a control label": func(k *NewApplicationKey) { k.Label = "a\tb" },
+		"an expiry past":  func(k *NewApplicationKey) { k.ExpiresAt = now },
+		"an unknown app":  func(k *NewApplicationKey) { k.ApplicationID = strings.Repeat("1", 32) },
+	} {
+		k := good
+		mutate(&k)
+		if _, err := a.CreateApplicationKey(ctx, k); err == nil {
+			t.Errorf("%s: made", name)
+		}
+	}
+	if keys, _ := a.ApplicationKeys(ctx, app.ID, 10); len(keys) != 0 {
+		t.Errorf("refused keys were written: %+v", keys)
+	}
+	if _, err := a.CreateApplicationKey(ctx, good); err != nil {
+		t.Errorf("the good key: %v", err)
+	}
+}

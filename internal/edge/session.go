@@ -102,8 +102,8 @@ func (s *Server) authenticated(next http.Handler, resource string) http.Handler 
 		if a.perRequest {
 			defer a.grant.End()
 		}
-		if a.grant.IsToken() {
-			defer s.inflight.remove(a.grant.Principal.TokenID, a.grant)
+		if a.release != nil {
+			defer a.release()
 		}
 
 		// A BROWSER CANNOT BE MADE TO SEND A COMMAND (ADR-017): any request a
@@ -190,6 +190,12 @@ type authentication struct {
 	// bearer says a bearer token was presented, which a refusal's challenge
 	// names as invalid.
 	bearer bool
+	// release gives back the hold a bearer token's grant was given under its
+	// token or key, which the watch ends on a revocation; nil for none.
+	release func()
+	// applicationKey says the bearer token was an application's key, which no
+	// OAuth challenge is answered to: an application does not ask a person.
+	applicationKey bool
 }
 
 // authenticate is the request's authentication for one of the edge's resources.
@@ -210,9 +216,10 @@ func (s *Server) authenticate(r *http.Request, resource string) authentication {
 		// one looks like: nothing is read for it.
 		return authentication{refused: refuseNoSession}
 	case len(bearer) > 0:
-		g, refused := s.bearer(r.Context(), bearer, resource)
+		g, release, refused := s.bearer(r.Context(), bearer, resource)
 
-		return authentication{grant: g, perRequest: true, refused: refused, bearer: true}
+		return authentication{grant: g, perRequest: true, refused: refused, bearer: true, release: release,
+			applicationKey: isApplicationKey(bearer)}
 	case hasSession:
 		g, csrf, until, refused := s.session(r, token)
 
@@ -226,7 +233,7 @@ func (s *Server) authenticate(r *http.Request, resource string) authentication {
 // learns how to get a token for this resource (RFC 9728 5.1), when the edge
 // mints them.
 func (s *Server) challenge(w http.ResponseWriter, a authentication, resource string) {
-	if !s.tokensOn() || a.refused == nil || a.refused.status != http.StatusUnauthorized {
+	if !s.tokensOn() || a.refused == nil || a.refused.status != http.StatusUnauthorized || a.applicationKey {
 		return
 	}
 	if resource == resourceMCP && s.opts.Tokens.MCP == nil {
@@ -240,12 +247,21 @@ func (s *Server) challenge(w http.ResponseWriter, a authentication, resource str
 	w.Header().Set("WWW-Authenticate", v)
 }
 
-// bearer is a bearer token's grant. A token naming an issuer this edge does not
-// trust is refused before anything is asked of anyone.
-func (s *Server) bearer(ctx context.Context, header []string, resource string) (*webauth.Grant, *refusal) {
+// isApplicationKey says a request's one bearer token is an application's key.
+func isApplicationKey(header []string) bool {
+	raw, ok := strings.CutPrefix(header[0], "Bearer ")
+
+	return len(header) == 1 && ok && strings.HasPrefix(raw, webauth.ApplicationKeyPrefix)
+}
+
+// bearer is a bearer token's grant, and how the hold it was given under its
+// token or key is given back (nil for none). A token naming an issuer this edge
+// does not trust is refused before anything is asked of anyone.
+func (s *Server) bearer(ctx context.Context, header []string, resource string,
+) (*webauth.Grant, func(), *refusal) {
 	raw, ok := strings.CutPrefix(header[0], "Bearer ")
 	if len(header) != 1 || !ok || raw == "" {
-		return nil, refuseBearer
+		return nil, nil, refuseBearer
 	}
 
 	// A TOKEN THIS CONTROL PLANE MINTED is read from the ledger by its hash, never
@@ -253,10 +269,25 @@ func (s *Server) bearer(ctx context.Context, header []string, resource string) (
 	if strings.HasPrefix(raw, webauth.AccessTokenPrefix) {
 		return s.tokenBearer(ctx, raw, s.resource(resource))
 	}
+	// AN APPLICATION'S KEY is read by its hash too, and is the API's alone.
+	if strings.HasPrefix(raw, webauth.ApplicationKeyPrefix) {
+		if resource != resourceAPI {
+			return nil, nil, refuseApplicationKeyAtMCP
+		}
+
+		return s.applicationBearer(ctx, raw)
+	}
 	if resource == resourceMCP {
-		return nil, refuseNotBilletToken
+		return nil, nil, refuseNotBilletToken
 	}
 
+	g, refused := s.issuerBearer(ctx, raw)
+
+	return g, nil, refused
+}
+
+// issuerBearer is an issuer's bearer token's grant.
+func (s *Server) issuerBearer(ctx context.Context, raw string) (*webauth.Grant, *refusal) {
 	iss, ok := oidc.IssuerOf(raw)
 	if !ok {
 		return nil, refuseBearer
@@ -1270,6 +1301,9 @@ func (s *Server) Watch(ctx context.Context) {
 	// grant is no session, and the sessions' reconciliation ends every held id
 	// that is not a standing session.
 	tokens := newHeldPhase(reconciled)
+	// AN APPLICATION'S KEYS' OWN, beside the tokens' and gated on applications
+	// alone, so an edge that mints no tokens still ends what a revoked key runs.
+	keys := newHeldPhase(reconciled)
 
 	for {
 		select {
@@ -1284,6 +1318,7 @@ func (s *Server) Watch(ctx context.Context) {
 		// after a burst of ends gives back what the burst took.
 		if now.Sub(pruned) >= pruneEvery {
 			s.pruneRecords()
+			s.pruneTouches(now)
 			pruned = now
 		}
 		if s.opts.Previews != nil {
@@ -1300,6 +1335,11 @@ func (s *Server) Watch(ctx context.Context) {
 			tick, endTick := context.WithTimeout(ctx, watchPhaseBudget)
 			s.retryEnds(tick)
 			s.tick(tick, s.tokenSource(), &tokens, now)
+			endTick()
+		}
+		if s.applicationsOn() {
+			tick, endTick := context.WithTimeout(ctx, watchPhaseBudget)
+			s.tick(tick, s.keySource(), &keys, now)
 			endTick()
 		}
 
@@ -1495,8 +1535,8 @@ func (s *Server) prune() bool {
 	return len(s.live) > 0
 }
 
-// Sweep forgets sessions that expired or ended more than thirty days ago, every
-// hour until ctx ends.
+// Sweep forgets sessions, tokens and applications' keys that expired or ended
+// more than thirty days ago, every hour until ctx ends.
 func (s *Server) Sweep(ctx context.Context) {
 	ticker := time.NewTicker(sweepEvery)
 	defer ticker.Stop()
@@ -1519,6 +1559,14 @@ func (s *Server) Sweep(ctx context.Context) {
 				s.opts.Log.Warn("old tokens could not be forgotten", "error", err)
 			} else if n > 0 {
 				s.opts.Log.Info("forgot old tokens", "count", n)
+			}
+		}
+
+		if s.applicationsOn() {
+			if n, err := s.opts.Applications.Store.Forget(ctx, s.opts.Now().Add(-sessionsKept)); err != nil {
+				s.opts.Log.Warn("old application keys could not be forgotten", "error", err)
+			} else if n > 0 {
+				s.opts.Log.Info("forgot old application keys", "count", n)
 			}
 		}
 	}
