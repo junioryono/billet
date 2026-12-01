@@ -594,11 +594,12 @@ func TestBilletsCredentialsNeverReachAGuest(t *testing.T) {
 	t.Parallel()
 
 	issuerToken := unsignedToken(`{"iss":"https://idp.example.com","sub":"u-1"}`)
-	// A BASIC CREDENTIAL ONLY THE URL-SAFE ALPHABET DECODES: its encoding holds a
-	// character the standard one does not.
-	urlBasic := base64.RawURLEncoding.EncodeToString([]byte("???:bak_" + strings.Repeat("A", 43)))
-	if !strings.ContainsAny(urlBasic, "-_") {
-		t.Fatalf("%q needs no URL-safe decoder", urlBasic)
+	// A BASIC CREDENTIAL ONLY THE UNPADDED URL-SAFE ALPHABET DECODES: its encoding
+	// holds a character the standard one does not, and its padded form differs.
+	basicText := []byte("????:bak_" + strings.Repeat("A", 43))
+	urlBasic := base64.RawURLEncoding.EncodeToString(basicText)
+	if !strings.ContainsAny(urlBasic, "-_") || urlBasic == base64.URLEncoding.EncodeToString(basicText) {
+		t.Fatalf("%q needs no unpadded URL-safe decoder", urlBasic)
 	}
 	wholeKey := "bak_" + strings.Repeat("Q", 43)
 
@@ -680,6 +681,12 @@ func TestBilletsCredentialsNeverReachAGuest(t *testing.T) {
 				req.Header.Set("X-Api-Key", wholeKey)
 				req.Header.Set("X-Original-Authorization", "Bearer bat_"+strings.Repeat("Z", 43))
 				req.Header.Set("X-App-Key", "mine-123")
+				// A COPY OF AN AUTHORIZATION IS READ AS ONE: Basic and a trusted issuer's
+				// token included, and an ordinary credential of the application's forwarded.
+				req.Header.Set("X-Upstream-Authorization", "Basic "+base64.StdEncoding.EncodeToString(
+					[]byte("app:"+wholeKey)))
+				req.Header.Set("X-Copied-Authorization", "Bearer "+issuerToken)
+				req.Header.Set("X-Client-Authorization", "Bearer app-token-123")
 				req.AddCookie(&http.Cookie{Name: "stolen", Value: wholeKey})
 				req.RemoteAddr = "192.0.2.7:4321"
 
@@ -699,10 +706,14 @@ func TestBilletsCredentialsNeverReachAGuest(t *testing.T) {
 
 			for _, h := range []string{"Cf-Access-Jwt-Assertion", "Cf-Access-Client-Id", "Cf-Access-Client-Secret",
 				"Cf-Access-Token", "X-Billet-Csrf", "X-Forwarded-User", "Forwarded", "X-Api-Key",
-				"X-Original-Authorization"} {
+				"X-Original-Authorization", "X-Upstream-Authorization", "X-Copied-Authorization"} {
 				if sent.Header.Get(h) != "" {
 					t.Errorf("the guest was sent %s", h)
 				}
+			}
+			if sent.Header.Get("X-Client-Authorization") != "Bearer app-token-123" {
+				t.Errorf("the application's own copied credential was not forwarded: %q",
+					sent.Header.Get("X-Client-Authorization"))
 			}
 			if sent.Header.Get("X-App-Key") != "mine-123" {
 				t.Errorf("the application's own key field was not forwarded: %q", sent.Header.Get("X-App-Key"))

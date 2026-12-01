@@ -163,9 +163,9 @@ const (
 )
 
 // touchKey records, off the request's path, that a key was used at now: at most
-// once a minute a key, so a key's use is not a ledger write a request. A write
-// that finds no free slot, or fails, is tried again a minute later; it decides
-// nothing.
+// once a minute a key, so a key's use is not a ledger write a request. A use that
+// finds no free slot is written at the key's next request, and a write that fails
+// a minute later; it decides nothing.
 func (s *Server) touchKey(id string, lastUsed, now time.Time) {
 	if now.Sub(lastUsed) < touchEvery {
 		return

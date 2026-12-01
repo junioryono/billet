@@ -4,7 +4,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -88,5 +95,97 @@ func TestAnApplicationsOwnerIsAServedAccount(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "not an account this deployment serves") ||
 		!strings.Contains(err.Error(), "acme") {
 		t.Errorf("an unserved owner = %v", err)
+	}
+}
+
+// AN OWNER IS PROVED THROUGH ANY INSTALLATION THAT SERVES IT: the first target
+// serving the login whose installation cannot be reached is passed over for the
+// next, so the configuration's order never decides whether it registers.
+func TestAnOwnerIsProvedThroughAnyInstallationServingIt(t *testing.T) {
+	dir := t.TempDir()
+	keyPath, otherKey := filepath.Join(dir, "app.pem"), filepath.Join(dir, "other.pem")
+	for _, p := range []string{keyPath, otherKey} {
+		if err := os.WriteFile(p, []byte(testPrivateKey(t)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfgPath := filepath.Join(dir, "billet.yaml")
+	body := `
+server:
+  listen: 127.0.0.1:7717
+  state_dir: ` + filepath.Join(dir, "state") + `
+  max_vcpu: 8
+  max_memory: 32GiB
+github:
+  repository: acme/widgets
+  app_id: 1
+  installation_id: 2
+  private_key_path: ` + keyPath + `
+targets:
+  - name: gadgets
+    repository: acme/gadgets
+    app_id: 5
+    installation_id: 3
+    private_key_path: ` + otherKey + `
+tiers:
+  - label: widgets-2vcpu
+    target: default
+    provider: docker
+    vcpu: 2
+    memory: 8GiB
+    image: ubuntu:24.04
+  - label: gadgets-2vcpu
+    target: gadgets
+    provider: docker
+    vcpu: 2
+    memory: 8GiB
+    image: ubuntu:24.04
+`
+	if err := os.WriteFile(cfgPath, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu    sync.Mutex
+		asked []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		asked = append(asked, r.URL.Path)
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/app/installations/2/access_tokens":
+			// THE FIRST TARGET'S INSTALLATION IS SUSPENDED.
+			w.WriteHeader(http.StatusForbidden)
+			fmt.Fprint(w, `{"message":"This installation has been suspended"}`)
+		case "/app/installations/3/access_tokens":
+			w.WriteHeader(http.StatusCreated)
+			fmt.Fprintf(w, `{"token":"ghs_ownertesttoken","expires_at":%q}`,
+				time.Now().Add(time.Hour).UTC().Format(time.RFC3339))
+		case "/users/acme":
+			fmt.Fprint(w, `{"id":4242,"login":"acme","type":"Organization"}`)
+		case "/installation/repositories":
+			fmt.Fprint(w, `{"total_count":1,"repositories":[{"owner":{"id":4242}}]}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	prev := GitHubAPIBase
+	GitHubAPIBase = srv.URL
+	t.Cleanup(func() { GitHubAPIBase = prev })
+
+	account, err := ResolveServedOwner(t.Context(), cfg, "acme")
+	if err != nil || account.ID != 4242 {
+		t.Fatalf("the owner through its second installation = %+v, %v", account, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Contains(asked, "/app/installations/2/access_tokens") {
+		t.Errorf("the first target's installation was never asked: %v", asked)
 	}
 }

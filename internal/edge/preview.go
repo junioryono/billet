@@ -1039,7 +1039,7 @@ func (s *Server) rewritePreview(pr *httputil.ProxyRequest) {
 	if s.billetCredential(h.Values("Authorization")) {
 		h.Del("Authorization")
 	}
-	stripMintedTokens(h)
+	s.stripMintedTokens(h)
 
 	// THE FORWARDING HEADERS ARE THE EDGE'S ALONE: whatever the browser or a hop before
 	// wrote is dropped, and the scheme is the preview origin's, not the relay's.
@@ -1061,13 +1061,21 @@ func (s *Server) rewritePreview(pr *httputil.ProxyRequest) {
 }
 
 // stripMintedTokens takes a whole billet token out of every field a guest would be
-// sent, not only Authorization: a client that sends its key as X-API-Key, or a hop
-// that copies the original Authorization into a field of its own, would otherwise
-// hand the guest the key. A field holding one is dropped; a cookie holding one is
-// dropped alone, so the application's other cookies still reach it.
-func stripMintedTokens(h http.Header) {
+// sent, not only Authorization: a client that sends its key as X-API-Key would
+// otherwise hand the guest the key. A field whose name says it carries an
+// authorization, as a hop's copy of the original (X-Original-Authorization) does,
+// is read as Authorization is, Basic and a trusted issuer's token included. A field
+// holding one is dropped; a cookie holding one is dropped alone, so the
+// application's other cookies still reach it.
+func (s *Server) stripMintedTokens(h http.Header) {
 	for name, values := range h {
-		if http.CanonicalHeaderKey(name) == "Cookie" {
+		canonical := http.CanonicalHeaderKey(name)
+		if canonical == "Cookie" {
+			continue
+		}
+		if strings.Contains(strings.ToLower(canonical), "authorization") && s.billetCredential(values) {
+			delete(h, name)
+
 			continue
 		}
 		for _, v := range values {
@@ -1133,11 +1141,14 @@ func holdsBilletToken(v string) bool {
 	return false
 }
 
-// tokenRun is how many base64url characters s begins with.
+// tokenRun is how many base64url characters s begins with, counted no further than
+// one past a minted token's length: the rule asks only fewer, exactly or more, and a
+// scan that walked a long run again at each prefix inside it would be quadratic.
 func tokenRun(s string) int {
 	n := 0
 	for _, c := range s {
-		if !strings.ContainsRune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_", c) {
+		if n > mintedTokenChars ||
+			!strings.ContainsRune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_", c) {
 			break
 		}
 		n++

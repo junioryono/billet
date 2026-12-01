@@ -541,7 +541,9 @@ func TestAUseWithNoSlotIsRecordedAtTheNext(t *testing.T) {
 		for range cap(r.srv.touching) {
 			r.srv.touching <- struct{}{}
 		}
-		r.do(http.MethodGet, "/api/v1/who", bearer(appKey))
+		if rec := r.do(http.MethodGet, "/api/v1/who", bearer(appKey)); rec.Code != http.StatusOK {
+			t.Fatalf("a use with every slot taken: %d %s", rec.Code, rec.Body)
+		}
 		synctest.Wait()
 		if n := r.keys.touched(); n != 0 {
 			t.Fatalf("a use with every slot taken was written %d times", n)
@@ -550,7 +552,9 @@ func TestAUseWithNoSlotIsRecordedAtTheNext(t *testing.T) {
 		for range cap(r.srv.touching) {
 			<-r.srv.touching
 		}
-		r.do(http.MethodGet, "/api/v1/who", bearer(appKey))
+		if rec := r.do(http.MethodGet, "/api/v1/who", bearer(appKey)); rec.Code != http.StatusOK {
+			t.Fatalf("the next use: %d %s", rec.Code, rec.Body)
+		}
 		synctest.Wait()
 		if n := r.keys.touched(); n != 1 {
 			t.Errorf("the next use once a slot freed was written %d times; want once", n)
