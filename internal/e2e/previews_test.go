@@ -46,8 +46,8 @@ const previewsDomain = "previews.example-preview.net"
 // the workspace is not running; a stream open when every session is revoked from the
 // controller's host ends too.
 func TestAWorkspacesPreviewReachesItsGuestOverTheRelay(t *testing.T) {
+	// OCTOCAT (1001) SIGNS IN, the owner grantedWriteAccess proves.
 	gh := newSignInGitHub(t, "acme/test")
-	gh.id = 583231 // the owner grantedWriteAccess proves
 
 	edgeCert, edgeKey, pool := edgeCertificate(t)
 	previewCert, previewKey := wildcardCertificate(t, pool, "*."+previewsDomain)
