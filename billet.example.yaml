@@ -260,7 +260,7 @@ server:
   #       cooldown: 4h
   #       notify: [oncall]
 
-  # The edge: sign-in and the HTTP API for the app, programs and, later, MCP
+  # The edge: sign-in and the HTTP API for the app, programs and MCP
   # (ADR-035, ADR-036). Absent, nothing is served. Served by the controller only.
   # A literal loopback address unless allow_remote is true, and then only over
   # the TLS named here; on loopback, tls may be left out for a proxy on this host
@@ -297,6 +297,12 @@ server:
   #   previews:
   #     domain: previews-acme.net
   #     tls: {cert_file: /etc/billet/previews.crt, key_file: /etc/billet/previews.key}
+  #   # The edge's own authorisation server and MCP endpoint (ADR-041): a person
+  #   # signed in with GitHub approves `billet ws` or an MCP client, which then acts
+  #   # on that person's own workspaces. Absent, none of its routes exist. Needs
+  #   # github above.
+  #   tokens:
+  #     refresh_lifetime: 720h
 
   # WORKSPACES (ADR-017): long-lived VMs restored from a golden snapshot, one per
   # task, which only an explicit request suspends or destroys. Absent, this control

@@ -11,6 +11,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
@@ -19,7 +20,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -39,14 +39,15 @@ type signInGitHub struct {
 	srv   *httptest.Server
 	mu    sync.Mutex
 	repos []string
-	// id is the person's GitHub id, 1001 unless a test names another.
-	id int64
+	// login and id are who signs in, octocat (1001) unless a test says otherwise.
+	login string
+	id    int64
 }
 
 func newSignInGitHub(t *testing.T, repos ...string) *signInGitHub {
 	t.Helper()
 
-	g := &signInGitHub{repos: repos, id: 1001}
+	g := &signInGitHub{repos: repos, login: "octocat", id: 1001}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /login/oauth/access_token", func(w http.ResponseWriter, r *http.Request) {
 		if err := r.ParseForm(); err != nil || r.PostForm.Get("code") != "a-code" ||
@@ -58,10 +59,8 @@ func newSignInGitHub(t *testing.T, repos ...string) *signInGitHub {
 	})
 	mux.HandleFunc("GET /user", func(w http.ResponseWriter, _ *http.Request) {
 		g.mu.Lock()
-		id := g.id
-		g.mu.Unlock()
-
-		answerWith(w, []byte(`{"login":"octocat","id":`+strconv.FormatInt(id, 10)+`,"name":"Mona"}`))
+		defer g.mu.Unlock()
+		answerWith(w, fmt.Appendf(nil, `{"login":%q,"id":%d,"name":"Mona"}`, g.login, g.id))
 	})
 	mux.HandleFunc("GET /user/installations", func(w http.ResponseWriter, _ *http.Request) {
 		answerWith(w, []byte(`{"total_count":1,"installations":[{"id":9}]}`))
@@ -81,6 +80,13 @@ func newSignInGitHub(t *testing.T, repos ...string) *signInGitHub {
 	t.Cleanup(g.srv.Close)
 
 	return g
+}
+
+// as makes the next sign-in another person's.
+func (g *signInGitHub) as(login string, id int64) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.login, g.id = login, id
 }
 
 func (g *signInGitHub) sees(repos ...string) {

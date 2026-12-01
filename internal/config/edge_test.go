@@ -287,3 +287,50 @@ func TestARefusalNeverQuotesACredential(t *testing.T) {
 		}
 	}
 }
+
+// THE AUTHORISATION SERVER IS ASKED FOR, BOUNDED, AND ONLY WITH GITHUB SIGN-IN
+// (#517): a token acts for a person by GitHub's id for them.
+func TestEdgeTokensAreBoundedAndNeedGitHubSignIn(t *testing.T) {
+	t.Parallel()
+
+	withTokens := func(block string) string { return goodEdge + block }
+
+	cfg, err := Load(writeConfig(t, edgeYAML(goodEdge)))
+	if err != nil || cfg.Server.Edge.Tokens != nil {
+		t.Fatalf("an edge that names no tokens has %+v, %v", cfg.Server.Edge.Tokens, err)
+	}
+
+	cfg, err = Load(writeConfig(t, edgeYAML(withTokens("tokens: {}\n"))))
+	if err != nil || cfg.Server.Edge.Tokens.Lifetime() != DefaultTokenRefreshLifetime {
+		t.Fatalf("tokens with no lifetime: %v, %v", cfg.Server.Edge.Tokens, err)
+	}
+
+	cfg, err = Load(writeConfig(t, edgeYAML(withTokens("tokens:\n  refresh_lifetime: 48h\n"))))
+	if err != nil || cfg.Server.Edge.Tokens.Lifetime() != 48*time.Hour {
+		t.Fatalf("tokens of 48h: %v, %v", cfg.Server.Edge.Tokens, err)
+	}
+
+	for _, tc := range []struct{ name, block, want string }{
+		{"under an hour", "tokens:\n  refresh_lifetime: 30m\n", "must be between 1h0m0s and 2160h0m0s"},
+		{"past ninety days", "tokens:\n  refresh_lifetime: 2161h\n", "must be between"},
+		{"not a duration", "tokens:\n  refresh_lifetime: a month\n", "is not a Go duration"},
+	} {
+		_, err := Load(writeConfig(t, edgeYAML(withTokens(tc.block))))
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err = %v; want one saying %q", tc.name, err, tc.want)
+		}
+	}
+
+	signIn := "github:\n  client_id: Iv23liExample\n  client_secret_file: /etc/billet/signin-client-secret\n"
+	if !strings.Contains(goodEdge, signIn) {
+		t.Fatal("the good block has changed, so this edit tests nothing")
+	}
+	issuerOnly := strings.Replace(goodEdge, signIn, "", 1)
+	if _, err := Load(writeConfig(t, edgeYAML(issuerOnly))); err != nil {
+		t.Fatalf("an edge with an issuer alone: %v", err)
+	}
+	if _, err := Load(writeConfig(t, edgeYAML(issuerOnly+"tokens: {}\n"))); err == nil ||
+		!strings.Contains(err.Error(), "server.edge.tokens needs server.edge.github") {
+		t.Errorf("tokens without GitHub sign-in: %v", err)
+	}
+}

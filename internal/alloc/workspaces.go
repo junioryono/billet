@@ -445,6 +445,15 @@ func (a *Allocator) RequestWorkspace(ctx context.Context, id string, req workspa
 			return err
 		}
 
+		// THE SAME REQUEST AGAIN IS THE SAME ACT while the workspace is carrying it
+		// out, and so is a destroy of a workspace already being destroyed: nothing
+		// more is recorded, so who asked first, and when, stands, and the epoch does
+		// not move. A request left on a workspace that can no longer carry it out (one
+		// that needs recovery) is no act, and asking again is refused below.
+		if carries(ws, req) {
+			return nil
+		}
+
 		allowed := false
 
 		switch req {
@@ -1472,6 +1481,35 @@ func (a *Allocator) Workspaces(ctx context.Context, includeEnded bool, limit int
 	return out, err
 }
 
+// WorkspacesOfOwner lists one person's workspaces by GitHub's id for them, newest
+// first: the open ones, and the ended ones when asked, at most limit. An id that is
+// not positive is nobody's, and lists nothing.
+func (a *Allocator) WorkspacesOfOwner(ctx context.Context, ownerID int64, includeEnded bool, limit int,
+) ([]workspace.Workspace, error) {
+	if ownerID <= 0 {
+		return nil, nil
+	}
+
+	var out []workspace.Workspace
+
+	err := a.db.View(ctx, func(tx querier) error {
+		rows, err := state.ReadQueries(tx).ListWorkspacesOfOwner(ctx, ledgerdb.ListWorkspacesOfOwnerParams{
+			OwnerID: ownerID, IncludeEnded: boolInt(includeEnded), MaxRows: int64(max(limit, 1)),
+		})
+		if err != nil {
+			return fmt.Errorf("alloc: list the workspaces of GitHub user %d: %w", ownerID, err)
+		}
+
+		for idx := range rows {
+			out = append(out, workspaceFrom(rows[idx]))
+		}
+
+		return nil
+	})
+
+	return out, err
+}
+
 // OpenWorkspaces is every open workspace, oldest first, unbounded: the controller's
 // work set.
 func (a *Allocator) OpenWorkspaces(ctx context.Context) ([]workspace.Workspace, error) {
@@ -1769,4 +1807,19 @@ func boundDetail(s string) string {
 	}
 
 	return s[:limit]
+}
+
+// carries says the workspace is carrying out req already: asked and in a state
+// that leads where req does, or, for a destroy, being destroyed.
+func carries(ws workspace.Workspace, req workspace.Request) bool {
+	switch req {
+	case workspace.RequestSuspend:
+		return ws.Request == req && (ws.State == workspace.StateRunning || ws.State == workspace.StateSuspending)
+	case workspace.RequestResume:
+		return ws.Request == req && (ws.State == workspace.StateSuspended || ws.State == workspace.StateResuming)
+	case workspace.RequestDestroy:
+		return !ws.State.Terminal() && (ws.Request == req || ws.State == workspace.StateDestroying)
+	default:
+		return false
+	}
 }

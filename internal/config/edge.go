@@ -47,6 +47,19 @@ type EdgeConfig struct {
 	// Previews is the domain workspaces' previews are served on, each port of each
 	// workspace an origin of its own (ADR-040). Absent, no preview is served.
 	Previews *EdgePreviewsConfig `yaml:"previews,omitempty"`
+	// Tokens turns on the edge's own authorisation server and its MCP endpoint
+	// (#517): a person signed in with GitHub approves a client (billet's command
+	// line, or an MCP client), which then holds bearer tokens billet minted that act
+	// on that person's own workspaces. Absent, none of its routes exist.
+	Tokens *EdgeTokensConfig `yaml:"tokens,omitempty"`
+}
+
+// EdgeTokensConfig is the edge's authorisation server.
+type EdgeTokensConfig struct {
+	// RefreshLifetime is how long a client's approval lasts before the person
+	// approves it again, a Go duration between 1h and 2160h; absent, 720h. An
+	// access token lives an hour whatever this says.
+	RefreshLifetime string `yaml:"refresh_lifetime,omitempty"`
 }
 
 // EdgeTLSConfig is the certificate and key files the edge serves.
@@ -108,7 +121,22 @@ const (
 	minSessionLifetime      = 5 * time.Minute
 	maxSessionLifetime      = 168 * time.Hour
 	minAuthorizationRecheck = 30 * time.Second
+
+	DefaultTokenRefreshLifetime = 720 * time.Hour
+	minTokenRefreshLifetime     = time.Hour
+	maxTokenRefreshLifetime     = 2160 * time.Hour
 )
+
+// Lifetime is how long a client's approval lasts, the default when none
+// is written. Valid only after Validate.
+func (t *EdgeTokensConfig) Lifetime() time.Duration {
+	d, err := durationOr(t.RefreshLifetime, DefaultTokenRefreshLifetime)
+	if err != nil {
+		return DefaultTokenRefreshLifetime
+	}
+
+	return d
+}
 
 // Lifetime is the session lifetime, the default when none is written. Valid
 // only after Validate.
@@ -215,6 +243,35 @@ func (c *Config) validateEdge() []error {
 
 	errs = append(errs, c.oidcErrors(e.OIDC)...)
 	errs = append(errs, e.previewErrors()...)
+	errs = append(errs, e.tokensErrors()...)
+
+	return errs
+}
+
+// tokensErrors checks server.edge.tokens: a lifetime in bounds, and the GitHub
+// sign-in it needs, since a token acts for a person by GitHub's id for them.
+func (e *EdgeConfig) tokensErrors() []error {
+	t := e.Tokens
+	if t == nil {
+		return nil
+	}
+
+	var errs []error
+
+	if e.GitHub == nil {
+		errs = append(errs, errors.New("server.edge.tokens needs server.edge.github: a token acts on its "+
+			"person's own workspaces, which are theirs by GitHub's id for them, and only GitHub sign-in proves "+
+			"one"))
+	}
+
+	lifetime, err := durationOr(t.RefreshLifetime, DefaultTokenRefreshLifetime)
+	switch {
+	case err != nil:
+		errs = append(errs, fmt.Errorf("server.edge.tokens.refresh_lifetime: %w", err))
+	case lifetime < minTokenRefreshLifetime || lifetime > maxTokenRefreshLifetime:
+		errs = append(errs, fmt.Errorf("server.edge.tokens.refresh_lifetime is %s; it must be between %s and %s",
+			lifetime, minTokenRefreshLifetime, maxTokenRefreshLifetime))
+	}
 
 	return errs
 }

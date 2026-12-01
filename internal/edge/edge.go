@@ -151,6 +151,9 @@ type Options struct {
 	// Previews serves workspaces' previews on a domain of their own (ADR-040); nil
 	// serves none.
 	Previews *PreviewOptions
+	// Tokens, when set, is the edge's authorisation server and MCP endpoint
+	// (#517); nil serves neither.
+	Tokens *TokenOptions
 	// Now is the clock; Log where the edge says what it did.
 	Now func() time.Time
 	Log *slog.Logger
@@ -173,6 +176,22 @@ type Server struct {
 	sf   singleflight.Group
 
 	previews previews
+	// codes and devices are the authorisation server's approvals waiting to be
+	// exchanged, and inflight the token grants of requests being served.
+	codes    codeBook
+	devices  deviceBook
+	inflight inflight
+	// lost is when GitHub last ended each person's access, by GitHub's id: a grant
+	// made, or an approval given, before it is refused, whether or not the ledger
+	// could be written then.
+	lostMu    sync.Mutex
+	lost      map[string]time.Time
+	endedHere map[string]time.Time
+
+	pendMu        sync.Mutex
+	pendingPeople map[string]pendingEnd
+	pendingGrants map[string]pendingEnd
+	grantsFirst   bool
 
 	// authenticatedHook, nil outside a test, runs after each authentication of a
 	// request, where a test stages a grant ending before the request is served.
@@ -191,6 +210,8 @@ func New(base context.Context, o Options) (*Server, error) {
 	case o.Previews != nil && (o.Previews.Domain == "" || o.Previews.Parse == nil || o.Previews.Origin == nil ||
 		o.Previews.Source == nil):
 		return nil, errors.New("edge: previews need a domain, a parse, an origin and a source")
+	case o.Tokens != nil && (o.Tokens.Store == nil || o.Tokens.RefreshLifetime <= 0 || o.GitHub == nil):
+		return nil, errors.New("edge: tokens need a store, a refresh lifetime and GitHub sign-in")
 	}
 
 	key := make([]byte, 32)
@@ -216,13 +237,41 @@ func (s *Server) Handler() http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		api.WriteBody(w, s.opts.Schema)
 	})
-	mux.Handle("/api/v1/", s.authenticated(s.opts.API))
+	mux.Handle("/api/v1/", s.authenticated(s.opts.API, resourceAPI))
 
-	mux.HandleFunc("GET /auth/github/start", s.githubStart)
-	mux.HandleFunc("GET /auth/github/callback", s.githubCallback)
-	mux.HandleFunc("GET /auth/oidc/{name}/start", s.oidcStart)
-	mux.HandleFunc("GET /auth/oidc/{name}/callback", s.oidcCallback)
+	mux.Handle("GET /auth/github/start", approval(s.githubStart))
+	mux.Handle("GET /auth/github/callback", approval(s.githubCallback))
+	mux.Handle("GET /auth/oidc/{name}/start", approval(s.oidcStart))
+	mux.Handle("GET /auth/oidc/{name}/callback", approval(s.oidcCallback))
 	mux.HandleFunc("POST /auth/sign-out", s.signOut)
+
+	// THE AUTHORISATION SERVER AND MCP ONLY WHEN ASKED FOR (server.edge.tokens):
+	// their anonymous routes never appear on an edge that did not configure them.
+	if s.tokensOn() {
+		// THE ROUTES A CLIENT CALLS WITHOUT A COOKIE answer any origin, for a client
+		// that runs in a browser: none reads a cookie or acts on one.
+		for pattern, h := range map[string]http.HandlerFunc{
+			"/.well-known/oauth-authorization-server": s.authServerMetadata,
+			"/.well-known/oauth-protected-resource/api/v1": s.resourceMetadata(resourceAPI,
+				"billet control plane API"),
+			"/oauth/register": s.register,
+			"/oauth/token":    s.tokenEndpoint,
+			"/oauth/revoke":   s.revokeToken,
+		} {
+			mux.Handle(pattern, anyOrigin(h))
+		}
+		mux.Handle("GET /oauth/authorize", approval(s.authorizeGet))
+		mux.Handle("POST /oauth/authorize", approval(s.authorizePost))
+		mux.HandleFunc("POST /oauth/device_authorization", s.deviceAuthorization)
+		mux.Handle("GET /oauth/device", approval(s.deviceGet))
+		mux.Handle("POST /oauth/device", approval(s.devicePost))
+
+		if s.opts.Tokens.MCP != nil {
+			mux.Handle("/.well-known/oauth-protected-resource/mcp",
+				anyOrigin(s.resourceMetadata(resourceMCP, "billet workspaces (MCP)")))
+			mux.Handle("/mcp", s.authenticated(s.opts.Tokens.MCP, resourceMCP))
+		}
+	}
 
 	if s.opts.Previews == nil {
 		return s.guarded(mux)
@@ -266,5 +315,24 @@ func (s *Server) guarded(next http.Handler) http.Handler {
 		r.Body = http.MaxBytesReader(w, r.Body, maxRequestBody)
 
 		next.ServeHTTP(w, r)
+	})
+}
+
+// approval is a page a person approves on, or the sign-in they pass through on
+// the way: it keeps its opener and sends its own origin, and every other route
+// keeps the edge's stricter headers.
+//
+// A browser posting a form under no-referrer writes Origin: null (the Fetch
+// standard's Origin header for a request not in cors mode), which the Origin
+// check refuses, so no approval could ever be posted; same-origin still sends
+// nothing to another site. And a client that opened the approval in a popup
+// keeps its handle on it.
+func approval(next http.HandlerFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("Referrer-Policy", "same-origin")
+		h.Set("Cross-Origin-Opener-Policy", "unsafe-none")
+
+		next(w, r)
 	})
 }

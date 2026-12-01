@@ -118,9 +118,10 @@ const (
 // dials ignore it.
 const previewAuthority = "workspace.preview.invalid"
 
-// billetTokenPrefixes are how billet's own tokens begin (#517): an API access token and a
-// refresh token, never forwarded to a guest.
-var billetTokenPrefixes = []string{"bat_", "brt_"}
+// billetTokenPrefixes are how every credential billet mints begins (#517), none of which
+// is forwarded to a guest.
+var billetTokenPrefixes = []string{webauth.AccessTokenPrefix, webauth.RefreshTokenPrefix, webauth.DeviceCodePrefix,
+	webauth.CodePrefix}
 
 // previewCode is a hand-off from a control-plane session to one preview origin, single
 // use, redeemable only by the browser holding the hand-off secret its proof is the hash
