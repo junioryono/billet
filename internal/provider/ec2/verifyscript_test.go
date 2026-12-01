@@ -57,17 +57,12 @@ func variableLine(line, suffix, drop, wrong string) string {
 	}
 }
 
-// writeFile writes a fixture file with a mode. It refuses an executable mode,
-// which writeExecutableFile writes under the fork lock.
+// writeFile writes a fixture file with a mode, through forkSafeWriteFile because
+// the mode is its caller's.
 func writeFile(t *testing.T, path, body string, mode os.FileMode) {
 	t.Helper()
 
-	if mode&0o111 != 0 {
-		t.Fatalf("write %s: mode %#o is executable; write it with writeExecutableFile", path, mode)
-	}
-
-	//billet:ignore forksafe // the mode is refused above when it has an execute bit, so this writes data only
-	if err := os.WriteFile(path, []byte(body), mode); err != nil {
+	if err := forkSafeWriteFile(path, []byte(body), mode); err != nil {
 		t.Fatalf("write %s: %v", path, err)
 	}
 }
@@ -78,7 +73,7 @@ func writeFile(t *testing.T, path, body string, mode os.FileMode) {
 func writeExecutableFile(t *testing.T, path, body string) {
 	t.Helper()
 
-	if err := forkSafeWriteFile(path, []byte(body)); err != nil {
+	if err := forkSafeWriteFile(path, []byte(body), 0o755); err != nil {
 		t.Fatalf("write %s: %v", path, err)
 	}
 }
@@ -521,7 +516,7 @@ func (p verifyProbe) run(t *testing.T) (report map[string]string, stdout string)
 		helper = guestassets.ExecEnvScript
 	}
 	helperFile := filepath.Join(root, "billet-exec-env")
-	if err := forkSafeWriteFile(helperFile, []byte(helper)); err != nil {
+	if err := forkSafeWriteFile(helperFile, []byte(helper), 0o755); err != nil {
 		t.Fatalf("write the helper: %v", err)
 	}
 	script = substitute(t, script, execEnvPath, helperFile)
@@ -537,7 +532,9 @@ func (p verifyProbe) run(t *testing.T) (report map[string]string, stdout string)
 		mode = 0o755
 	}
 	entryFile := filepath.Join(root, "billet-runner")
-	writeFile(t, entryFile, entry, mode)
+	if err := forkSafeWriteFile(entryFile, []byte(entry), mode); err != nil {
+		t.Fatalf("write %s: %v", entryFile, err)
+	}
 	script = substitute(t, script, entryPointPath, entryFile)
 	script = substitute(t, script, "/opt/actions-runner", runnerDir)
 	script = substitute(t, script, "/dev/console", console)

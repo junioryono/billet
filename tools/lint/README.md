@@ -61,20 +61,29 @@ Reports a test that **writes an executable without holding `syscall.ForkLock`**.
 
 Between the open and the close of `os.WriteFile`, a fork in any other parallel test inherits the write descriptor, and until that child execs, exec of the file fails with ETXTBSY, "text file busy" (Go issue 22315). A shell that meets it on a shebang answers 126; one that meets it on a command name carries on down `PATH` to the real binary, so the test fails for nothing or passes against something else. `syscall`'s forkExec, which every `os/exec` start goes through, holds `syscall.ForkLock` while it creates the child, so a write made under that lock is copied by no such child. Every package whose tests write an executable does it through its own `forkSafeWriteFile` (`forksafe_test.go` or `forksafe_ext_test.go`), and main's CI run 46410429126 (2026-11-30) failed on a test that did not (#995).
 
-In `_test.go` files, it reports a call to `os.WriteFile` or `os.OpenFile`, resolved by type, when:
+In `_test.go` files (by the file's own name, not a `//line` directive's), it reports a call to `os.WriteFile` or `os.OpenFile`, or to `os.Root`'s methods of those names, resolved by type, when:
 
-- its mode is a constant with any execute bit set (`0o700`, `0o744`, `os.ModePerm`, `fs.FileMode(0o755)`);
-- its mode is **not a constant**, because a helper that takes the mode as a parameter is how a bare executable write hides, and could-not-tell is never safe;
+- its mode is a constant with any execute bit set (`0o700`, `0o610`, `0o601`, `os.ModePerm`, `fs.FileMode(0o755)`);
+- its mode is **not a constant**, or not an argument of its own (`os.WriteFile(args())`), because a helper that takes the mode as a parameter is how a bare executable write hides (46 `0o755` writes in `internal/ops/host` and `scripts/` did), and could-not-tell is never safe;
 - either function is **taken as a value**, because its mode is then chosen wherever it is called.
 
-**The exemption is the lock, not a name.** A write passes when its innermost enclosing function has called `syscall.ForkLock.Lock()` in an earlier top-level statement with no plain `syscall.ForkLock.Unlock()` since (a deferred Unlock leaves it held). So `forkSafeWriteFile` passes because it locks, a helper of that name that forgot to lock is reported, and a stub writer of another name that locks, writes and unlocks passes. A function literal is its own function: a closure handed to `t.Cleanup` or a goroutine runs after its parent's lock is gone.
+An `os.OpenFile` whose constant flags are read-only makes no write descriptor and is not reported, whatever its mode.
 
-A helper that writes data with a variable mode refuses an execute bit at run time and carries `//billet:ignore forksafe // <why>` naming that refusal.
+**The exemption is the lock, not a name.** A write passes when its innermost enclosing function has called `syscall.ForkLock.Lock()` in an earlier top-level statement with no top-level `syscall.ForkLock.Unlock()` since (a deferred Unlock leaves it held). So `forkSafeWriteFile` passes because it locks, a helper of that name that forgot to lock is reported, and a stub writer of another name that locks, writes and unlocks passes.
+
+**Only the plain shape is credited.** Every mention of `syscall.ForkLock` in the function, closures included, must be one of those top-level statements, and the function must have no `goto`. An `Unlock()` inside an `if`, the lock through an alias or a closure, an `RLock()`, or a jump over the `Lock()` would each need a proof about which paths run, so a function that does any of them is credited nothing.
+
+**When the write runs, not where it is written.** A function literal is its own function, because a closure handed to `t.Cleanup` or a goroutine runs after its parent's lock is gone. A write that is itself the call of a `go` or `defer` statement is never under the lock either: the goroutine may start after the `Unlock()`, and a deferred write runs after a `defer syscall.ForkLock.Unlock()` declared later.
+
+**Never call `forkSafeWriteFile` while holding `syscall.ForkLock`.** The lock is not reentrant, so the test deadlocks. A function that already locks inline writes with `os.WriteFile` under it.
+
+In a package with a `forkSafeWriteFile`, a helper that takes the mode from its caller writes through it. In one without, a helper that writes data with a variable mode refuses an execute bit at run time and carries `//billet:ignore forksafe // <why>` naming that refusal.
 
 **Deliberately out of scope:**
 
 - Files other than `_test.go` ones, and generated files.
-- `os.Create` followed by `os.Chmod`. The same race holds, nothing in billet's tests does it, and following a path from the write to the chmod is not this analyzer.
+- A data-mode write over a file already made executable, such as `os.WriteFile(path, body, 0o600)` over a stub: the mode applies only when the file is created, so the descriptor is open on an executable all the same. Telling that apart means following a path from one call to another; a test that rewrites a stub writes it through `forkSafeWriteFile` again.
+- `os.Create` followed by `os.Chmod`, and `os.CopyFS` of an executable. The same race holds, nothing in billet's tests does it, and following a path from the write to the chmod is not this analyzer.
 - Whether an `os.OpenFile` under the lock keeps it until `Close`. The fix it points to is `forkSafeWriteFile`, which cannot get that wrong.
 - A raw or native fork that does not take `syscall.ForkLock`.
 

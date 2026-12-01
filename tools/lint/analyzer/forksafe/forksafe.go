@@ -12,39 +12,65 @@
 // executable does it through its own forkSafeWriteFile, in forksafe_test.go or
 // forksafe_ext_test.go, which holds the lock across the write (#233, #995).
 //
-// HOW IT DECIDES. A call to os.WriteFile or os.OpenFile, resolved through types
-// rather than by name, is reported when its mode has an execute bit, unless the
-// function it is written in holds syscall.ForkLock at that point:
+// HOW IT DECIDES. A call to os.WriteFile or os.OpenFile, or to the os.Root methods
+// of those names, resolved through types rather than by name, is reported when
+// its mode has an execute bit, unless the function it is written in holds
+// syscall.ForkLock at that point:
 //
 //   - The mode is read from its constant value, so 0o700, os.ModePerm and
 //     fs.FileMode(0o755) are all the same question: is any of 0o111 set.
-//   - A mode that is not a constant cannot be shown to be safe and is reported as
-//     such: a helper that takes the mode as a parameter is exactly how a bare
-//     executable write hides from a grep (ec2's writeFile was called with 0o755).
+//   - A mode that is not a constant, or not an argument of its own (a call
+//     spreading another function's results), cannot be shown to be safe and is
+//     reported as such: a helper that takes the mode as a parameter is exactly how
+//     a bare executable write hides from a grep (writeFile helpers in
+//     internal/ops/host and scripts/ were called with 0o755 46 times between them).
 //     Could-not-tell never collapses into no.
 //   - Either function taken as a value (`w := os.WriteFile`, a writer handed to
 //     the code under test) writes with a mode chosen wherever it is called, and
-//     is reported for the same reason.
+//     is reported for the same reason, wherever the value is taken.
+//   - An os.OpenFile whose constant flags open the file read-only makes no write
+//     descriptor for a fork to copy, and is not reported whatever its mode.
 //
 // THE LOCK, NOT A NAME. The exemption is a function whose own top-level
 // statements call syscall.ForkLock.Lock() before the statement holding the write,
-// with no plain syscall.ForkLock.Unlock() between them (a deferred Unlock leaves
-// it held). Checking the lock rather than the name forkSafeWriteFile is what
-// proves the mechanism is used: a helper of that name that forgot the lock is
-// reported, and a correct helper of another name (a stub writer that locks,
-// writes and unlocks) is not. The function is the innermost one, a function
-// literal included, because a closure handed to t.Cleanup or a goroutine runs
-// after its parent's lock is gone.
+// with no top-level syscall.ForkLock.Unlock() between them (a deferred Unlock
+// leaves it held). Checking the lock rather than the name forkSafeWriteFile is
+// what proves the mechanism is used: a helper of that name that forgot the lock
+// is reported, and a correct helper of another name (a stub writer that locks,
+// writes and unlocks) is not.
+//
+// ONLY THE PLAIN SHAPE IS CREDITED. A function holds the lock for this analyzer
+// only when every mention of syscall.ForkLock in it, closures included, is one of
+// those three top-level statements, and it has no goto. An Unlock inside an if, a
+// lock reached through an alias or a closure, an RLock, or a jump over the Lock
+// would each need a proof about which paths run, and a function that does any of
+// them is judged as holding nothing, which can only report more. Every helper in
+// billet takes the plain shape.
+//
+// WHEN THE WRITE RUNS, NOT WHERE IT IS WRITTEN. A function literal is its own
+// function and starts unlocked, because a closure handed to t.Cleanup or a
+// goroutine runs after its parent's lock is gone. For the same reason a write
+// that is itself the call of a go or defer statement is never under its
+// function's lock: a goroutine may start after the Unlock, and a deferred write
+// runs after a `defer syscall.ForkLock.Unlock()` declared later.
 //
 // # What it does not look at
 //
-//   - Files other than _test.go ones. The race is between parallel tests in one
+//   - Files other than _test.go ones, judged by the file's own name and not the
+//     one a //line directive gives it. The race is between parallel tests in one
 //     test binary; production code that writes an executable is a different
 //     question, and a test that runs one is not seen here.
 //   - Generated files, as go/ast reports them.
-//   - os.Create followed by os.Chmod, and any other way to make a file executable
-//     after writing it. The same race holds; nothing in billet's tests does it,
-//     and following a path from the write to the chmod is not this analyzer.
+//   - A write that opens an existing executable with a data mode, such as
+//     os.WriteFile(path, body, 0o600) over a stub made executable earlier: the mode
+//     applies only when the file is created, so the descriptor is open on an
+//     executable all the same. Telling that apart needs to follow the path from
+//     one call to another, which this analyzer does not do; a test that rewrites a
+//     stub writes it through forkSafeWriteFile again.
+//   - os.Create followed by os.Chmod, os.CopyFS of an executable, and any other way
+//     to make a file executable after writing it. The same race holds; nothing in
+//     billet's tests does it, and following a path from the write to the chmod is
+//     not this analyzer.
 //   - Whether an os.OpenFile under the lock keeps it until Close. The descriptor
 //     is open until then, so a lock released earlier protects nothing; the fix
 //     this analyzer points to is forkSafeWriteFile, which cannot get that wrong.
@@ -55,6 +81,7 @@ package forksafe
 import (
 	"go/ast"
 	"go/constant"
+	"go/token"
 	"go/types"
 
 	"golang.org/x/tools/go/analysis"
@@ -71,8 +98,8 @@ var Analyzer = &analysis.Analyzer{
 	Run:  run,
 }
 
-// writers are the os functions that create a file with a mode, and the index of
-// that mode among their arguments.
+// writers are the os functions and os.Root methods that create a file with a
+// mode, and the index of that mode among their arguments.
 var writers = map[string]int{
 	"WriteFile": 2,
 	"OpenFile":  2,
@@ -81,9 +108,15 @@ var writers = map[string]int{
 // execBits are the permission bits that make a file executable by anyone.
 const execBits = 0o111
 
+// accessMode is O_ACCMODE, the bits of an open's flags that say read, write or
+// both: 3 on linux and on darwin, where O_RDONLY is 0.
+const accessMode = 0o3
+
 func run(pass *analysis.Pass) (any, error) {
 	for _, file := range pass.Files {
-		name := pass.Fset.Position(file.Pos()).Filename
+		// THE FILE'S OWN NAME, not the one a //line directive gives it: a directive
+		// naming a .go file must not take a _test.go file out of scope.
+		name := pass.Fset.PositionFor(file.Pos(), false).Filename
 
 		if ast.IsGenerated(file) || !isTestFile(name) {
 			continue
@@ -102,7 +135,12 @@ func run(pass *analysis.Pass) (any, error) {
 			ignores = suppress.Index(pass, file, src)
 		}
 
-		c := &checker{pass: pass, ignores: ignores, called: map[*ast.Ident]bool{}}
+		c := &checker{
+			pass:    pass,
+			ignores: ignores,
+			called:  map[*ast.Ident]bool{},
+			judged:  map[*ast.CallExpr]bool{},
+		}
 
 		for _, decl := range file.Decls {
 			if fn, ok := decl.(*ast.FuncDecl); ok {
@@ -130,22 +168,22 @@ type checker struct {
 	// called marks the identifiers already judged as the callee of a call, so the
 	// identifier case does not report them again as a function value.
 	called map[*ast.Ident]bool
+	// judged marks the calls a go or defer statement already judged, so the call
+	// case does not judge them again under the lock.
+	judged map[*ast.CallExpr]bool
 }
 
 // walkBody judges one function's body, tracking whether it holds ForkLock across
 // its own top-level statements.
-//
-// TOP-LEVEL ONLY. A Lock inside an if or a loop is not counted as held after it,
-// which can only report more, never less: every helper in billet locks as its
-// first statement.
 func (c *checker) walkBody(body *ast.BlockStmt) {
+	plain := c.plainLockUse(body)
 	held := false
 
 	for _, stmt := range body.List {
 		switch {
-		case c.isForkLockCall(stmt, "Lock"):
-			held = true
-		case c.isForkLockCall(stmt, "Unlock"):
+		case c.isForkLockStmt(stmt, "Lock"):
+			held = plain
+		case c.isForkLockStmt(stmt, "Unlock"):
 			held = false
 		default:
 			c.inspect(stmt, held)
@@ -166,6 +204,12 @@ func (c *checker) inspect(n ast.Node, held bool) {
 
 			return false
 
+		case *ast.GoStmt:
+			c.judgeLater(n.Call)
+
+		case *ast.DeferStmt:
+			c.judgeLater(n.Call)
+
 		case *ast.CallExpr:
 			ident := calleeIdent(n.Fun)
 			if ident == nil {
@@ -179,11 +223,9 @@ func (c *checker) inspect(n ast.Node, held bool) {
 
 			c.called[ident] = true
 
-			if !held {
+			if !held && !c.judged[n] {
 				c.judgeCall(ident, n, at)
 			}
-
-			return true
 
 		case *ast.Ident:
 			if c.called[n] {
@@ -205,21 +247,43 @@ func (c *checker) inspect(n ast.Node, held bool) {
 	})
 }
 
-// judgeCall reports a write made outside the lock whose mode has, or may have, an
-// execute bit.
-func (c *checker) judgeCall(ident *ast.Ident, call *ast.CallExpr, at int) {
-	if len(call.Args) <= at {
+// judgeLater judges a write that is itself the call of a go or defer statement as
+// one made outside the lock: it runs after the statement, when nothing says the
+// lock is still held.
+func (c *checker) judgeLater(call *ast.CallExpr) {
+	ident := calleeIdent(call.Fun)
+	if ident == nil {
 		return
 	}
 
-	mode, known := constantMode(c.pass.TypesInfo.Types[call.Args[at]])
+	at, ok := c.writer(ident)
+	if !ok {
+		return
+	}
+
+	c.called[ident] = true
+	c.judged[call] = true
+	c.judgeCall(ident, call, at)
+}
+
+// judgeCall reports a write made outside the lock whose mode has, or may have, an
+// execute bit.
+func (c *checker) judgeCall(ident *ast.Ident, call *ast.CallExpr, at int) {
+	// ONE ARGUMENT SPREADING ANOTHER FUNCTION'S RESULTS, os.WriteFile(args()), is a
+	// mode with no expression of its own to read.
+	if len(call.Args) <= at {
+		c.cannotTell(ident)
+
+		return
+	}
+
+	if ident.Name == "OpenFile" && c.readOnly(call.Args[1]) {
+		return
+	}
+
+	mode, known := constantValue(c.pass.TypesInfo.Types[call.Args[at]])
 	if !known {
-		c.report(ident,
-			"os.%s's mode is not a constant, so this cannot be shown not to write an "+
-				"executable outside syscall.ForkLock. Pass a constant mode, write through "+
-				"this package's forkSafeWriteFile, or refuse an executable mode where it "+
-				"is chosen and write `//billet:ignore %s // <why>`",
-			ident.Name, analyzerName)
+		c.cannotTell(ident)
 
 		return
 	}
@@ -237,6 +301,23 @@ func (c *checker) judgeCall(ident *ast.Ident, call *ast.CallExpr, at int) {
 		ident.Name, mode)
 }
 
+func (c *checker) cannotTell(ident *ast.Ident) {
+	c.report(ident,
+		"os.%s's mode is not a constant here, so this cannot be shown not to write an "+
+			"executable outside syscall.ForkLock. Pass a constant mode, write through "+
+			"this package's forkSafeWriteFile, or refuse an executable mode where it "+
+			"is chosen and write `//billet:ignore %s // <why>`",
+		ident.Name, analyzerName)
+}
+
+// readOnly reports whether an open's flags are a constant that asks for neither
+// writing nor reading and writing, so the open makes no write descriptor.
+func (c *checker) readOnly(flags ast.Expr) bool {
+	v, known := constantValue(c.pass.TypesInfo.Types[flags])
+
+	return known && v&accessMode == 0
+}
+
 func (c *checker) report(ident *ast.Ident, format string, args ...any) {
 	if c.ignores.Skip(c.pass, ident.Pos(), analyzerName) {
 		return
@@ -245,8 +326,8 @@ func (c *checker) report(ident *ast.Ident, format string, args ...any) {
 	c.pass.Reportf(ident.Pos(), format, args...)
 }
 
-// writer reports whether ident uses os.WriteFile or os.OpenFile, and where its
-// mode sits among the arguments.
+// writer reports whether ident uses os.WriteFile or os.OpenFile, or os.Root's
+// methods of those names, and where its mode sits among the arguments.
 //
 // Uses, so a declaration of a local function of the same name is not one.
 func (c *checker) writer(ident *ast.Ident) (int, bool) {
@@ -255,24 +336,65 @@ func (c *checker) writer(ident *ast.Ident) (int, bool) {
 		return 0, false
 	}
 
-	if sig, ok := fn.Type().(*types.Signature); !ok || sig.Recv() != nil {
-		return 0, false
-	}
-
 	at, ok := writers[fn.Name()]
 
 	return at, ok
 }
 
-// isForkLockCall reports whether stmt is exactly `syscall.ForkLock.<method>()`.
-func (c *checker) isForkLockCall(stmt ast.Stmt, method string) bool {
+// plainLockUse reports whether every mention of syscall.ForkLock under body, in
+// closures too, is a top-level Lock, Unlock or deferred Unlock statement of body,
+// and body has no goto: the one shape whose lock walkBody can follow by position.
+func (c *checker) plainLockUse(body *ast.BlockStmt) bool {
+	plain := 0
+
+	for _, stmt := range body.List {
+		if c.isForkLockStmt(stmt, "Lock") || c.isForkLockStmt(stmt, "Unlock") {
+			plain++
+
+			continue
+		}
+
+		if d, ok := stmt.(*ast.DeferStmt); ok && c.isForkLockCall(d.Call, "Unlock") {
+			plain++
+		}
+	}
+
+	mentions := 0
+	jumps := false
+
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.Ident:
+			if c.isForkLock(n) {
+				mentions++
+			}
+		case *ast.BranchStmt:
+			if n.Tok == token.GOTO {
+				jumps = true
+			}
+		}
+
+		return true
+	})
+
+	return mentions == plain && !jumps
+}
+
+// isForkLockStmt reports whether stmt is exactly `syscall.ForkLock.<method>()`.
+func (c *checker) isForkLockStmt(stmt ast.Stmt, method string) bool {
 	expr, ok := stmt.(*ast.ExprStmt)
 	if !ok {
 		return false
 	}
 
 	call, ok := expr.X.(*ast.CallExpr)
-	if !ok || len(call.Args) != 0 {
+
+	return ok && c.isForkLockCall(call, method)
+}
+
+// isForkLockCall reports whether call is exactly `syscall.ForkLock.<method>()`.
+func (c *checker) isForkLockCall(call *ast.CallExpr, method string) bool {
+	if len(call.Args) != 0 {
 		return false
 	}
 
@@ -282,10 +404,12 @@ func (c *checker) isForkLockCall(stmt ast.Stmt, method string) bool {
 	}
 
 	ident := calleeIdent(sel.X)
-	if ident == nil {
-		return false
-	}
 
+	return ident != nil && c.isForkLock(ident)
+}
+
+// isForkLock reports whether ident uses the variable syscall.ForkLock.
+func (c *checker) isForkLock(ident *ast.Ident) bool {
 	v, ok := c.pass.TypesInfo.Uses[ident].(*types.Var)
 
 	return ok && v.Name() == "ForkLock" && v.Pkg() != nil && v.Pkg().Path() == "syscall"
@@ -304,8 +428,8 @@ func calleeIdent(expr ast.Expr) *ast.Ident {
 	}
 }
 
-// constantMode is the mode's value when the type checker knows it.
-func constantMode(tv types.TypeAndValue) (uint64, bool) {
+// constantValue is an argument's value when the type checker knows it.
+func constantValue(tv types.TypeAndValue) (uint64, bool) {
 	if tv.Value == nil {
 		return 0, false
 	}

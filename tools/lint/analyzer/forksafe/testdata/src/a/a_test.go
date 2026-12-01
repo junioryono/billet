@@ -24,6 +24,16 @@ func ownerExecutesOthersRead(path string) error {
 	return os.WriteFile(path, nil, 0o744) // want `writes an executable \(mode 0o744\)`
 }
 
+// THE GROUP'S OR OTHERS' EXECUTE BIT ALONE IS ENOUGH: every mode above has the
+// owner's, so these are what an analyzer testing only 0o100 would miss.
+func groupOrOthersExecute(path string) error {
+	if err := os.WriteFile(path, nil, 0o610); err != nil { // want `writes an executable \(mode 0o610\)`
+		return err
+	}
+
+	return os.WriteFile(path, nil, 0o601) // want `writes an executable \(mode 0o601\)`
+}
+
 // A NAMED OR TYPED CONSTANT IS THE SAME QUESTION, read from its value.
 func named(path string) error {
 	if err := os.WriteFile(path, nil, os.ModePerm); err != nil { // want `writes an executable \(mode 0o777\)`
@@ -47,6 +57,44 @@ func opened(path string) error {
 // a parameter is how a bare executable write hides from a grep.
 func writeFile(path string, mode os.FileMode) error {
 	return os.WriteFile(path, nil, mode) // want `os.WriteFile's mode is not a constant`
+}
+
+// A CALL SPREADING ANOTHER FUNCTION'S RESULTS has no mode expression of its own
+// to read, for either writer.
+func fixture() (string, []byte, os.FileMode) { return "x", nil, 0o755 }
+
+func openFixture() (string, int, os.FileMode) { return "x", os.O_CREATE | os.O_WRONLY, 0o755 }
+
+func spread() error {
+	if err := os.WriteFile(fixture()); err != nil { // want `os.WriteFile's mode is not a constant`
+		return err
+	}
+
+	f, err := os.OpenFile(openFixture()) // want `os.OpenFile's mode is not a constant`
+	if err != nil {
+		return err
+	}
+
+	return f.Close()
+}
+
+// os.Root's WriteFile AND OpenFile CREATE WITH A MODE TOO, at the same argument.
+func throughARoot(dir string) error {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+
+	if err := root.WriteFile("run.sh", nil, 0o755); err != nil { // want `os.WriteFile writes an executable \(mode 0o755\)`
+		return err
+	}
+
+	f, err := root.OpenFile("other.sh", os.O_CREATE|os.O_WRONLY, 0o700) // want `os.OpenFile writes an executable \(mode 0o700\)`
+	if err != nil {
+		return err
+	}
+
+	return f.Close()
 }
 
 // TAKEN AS A VALUE, its mode is chosen wherever it is called.
@@ -87,6 +135,64 @@ func beforeLock(path string) error {
 	defer syscall.ForkLock.Unlock()
 
 	return err
+}
+
+// A WRITE THAT IS THE CALL OF A go STATEMENT runs whenever the goroutine starts,
+// which may be after the Unlock.
+func inAGoroutine(path string) {
+	syscall.ForkLock.Lock()
+	defer syscall.ForkLock.Unlock()
+
+	go os.WriteFile(path, nil, 0o755) // want `writes an executable \(mode 0o755\)`
+}
+
+// A DEFERRED WRITE runs after a `defer syscall.ForkLock.Unlock()` declared later,
+// because defers run last in, first out.
+func deferredWrite(path string) {
+	syscall.ForkLock.Lock()
+	defer os.WriteFile(path, nil, 0o755) // want `writes an executable \(mode 0o755\)`
+	defer syscall.ForkLock.Unlock()
+}
+
+// AN UNLOCK INSIDE A BLOCK may have run, so nothing after it is credited.
+func conditionalUnlock(path string, early bool) error {
+	syscall.ForkLock.Lock()
+
+	if early {
+		syscall.ForkLock.Unlock()
+	}
+
+	return os.WriteFile(path, nil, 0o755) // want `writes an executable \(mode 0o755\)`
+}
+
+// A JUMP CAN SKIP THE LOCK, so a function with a goto is credited nothing.
+func jumpsOverTheLock(path string, skip bool) error {
+	if skip {
+		goto write
+	}
+
+	syscall.ForkLock.Lock()
+	defer syscall.ForkLock.Unlock()
+
+write:
+	return os.WriteFile(path, nil, 0o755) // want `writes an executable \(mode 0o755\)`
+}
+
+// THE LOCK THROUGH AN ALIAS is not the plain shape, and is credited nothing.
+func throughAnAlias(path string) error {
+	l := &syscall.ForkLock
+	l.Lock()
+	defer l.Unlock()
+
+	return os.WriteFile(path, nil, 0o755) // want `writes an executable \(mode 0o755\)`
+}
+
+// A READ LOCK excludes no fork: forkExec takes the read side itself.
+func readLocked(path string) error {
+	syscall.ForkLock.RLock()
+	defer syscall.ForkLock.RUnlock()
+
+	return os.WriteFile(path, nil, 0o755) // want `writes an executable \(mode 0o755\)`
 }
 
 // A HELPER NAMED LIKE THE CANONICAL ONE THAT FORGOT THE LOCK IS STILL REPORTED:
@@ -143,6 +249,16 @@ func nested(path string) error {
 	}
 
 	return nil
+}
+
+// AN OPEN FOR READING ONLY makes no write descriptor, whatever its mode says.
+func readOnly(path string, mode os.FileMode) error {
+	f, err := os.OpenFile(path, os.O_RDONLY, mode)
+	if err != nil {
+		return err
+	}
+
+	return f.Close()
 }
 
 // A REASONED SUPPRESSION IS ACCEPTED.
