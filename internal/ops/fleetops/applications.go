@@ -518,7 +518,8 @@ func printKeys(env cli.Env, keys []alloc.ApplicationKey, now time.Time) {
 			strings.Join(k.Scopes, " "), strconv.Quote(k.Label))
 	}
 	if len(keys) == keysListed {
-		fmt.Fprintf(env.Stdout, "(the newest %d; there may be more)\n", keysListed)
+		fmt.Fprintf(env.Stdout, "(the first %d, standing keys first and each set newest first; there may be more)\n",
+			keysListed)
 	}
 }
 
@@ -731,6 +732,10 @@ func cmdKeysList(ctx context.Context, env cli.Env, args []string) error {
 		out := make([]keyJSON, 0, len(keys))
 		for i := range keys {
 			out = append(out, keyOut(&keys[i], now))
+		}
+		if len(keys) == keysListed {
+			fmt.Fprintf(env.Stderr, "billet applications keys list: the first %d, standing keys first; there may be "+
+				"more\n", keysListed)
 		}
 
 		return printJSON(env, "keys", out)

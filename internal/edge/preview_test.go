@@ -689,9 +689,10 @@ func TestBilletsCredentialsNeverReachAGuest(t *testing.T) {
 				// edge's: its header and its cookie.
 				req.Header.Set("X-Goog-Iap-Jwt-Assertion", "iap-jwt")
 				req.AddCookie(&http.Cookie{Name: "GCP_IAP_UID", Value: "iap"})
-				// A TRUSTED ISSUER'S TOKEN A FRONT PROXY HANDS ON in a field or a cookie of
-				// its own.
-				req.Header.Set("X-Auth-Request-Access-Token", issuerToken)
+				// A TOKEN OF A TRUSTED ISSUER'S IN A FIELD OR A COOKIE OF THE APPLICATION'S
+				// OWN is the application's: one signed in at the same identity provider
+				// keeps its own token so (#1118 designs what a front proxy's copy needs).
+				req.Header.Set("X-App-Id-Token", issuerToken)
 				req.AddCookie(&http.Cookie{Name: "idp_token", Value: issuerToken})
 				// A COPY OF AN AUTHORIZATION IS READ AS ONE: Basic and a trusted issuer's
 				// token included, and an ordinary credential of the application's forwarded.
@@ -712,14 +713,18 @@ func TestBilletsCredentialsNeverReachAGuest(t *testing.T) {
 
 			sent := pr.guest.last()
 
-			if c := strings.Join(sent.Header.Values("Cookie"), "; "); c != "app=mine" {
+			if c := strings.Join(sent.Header.Values("Cookie"), "; "); c != "app=mine; idp_token="+issuerToken {
 				t.Errorf("the guest was sent the cookies %q, want the application's alone", c)
+			}
+			if sent.Header.Get("X-App-Id-Token") != issuerToken {
+				t.Errorf("the application's own token from a trusted issuer was not forwarded: %q",
+					sent.Header.Get("X-App-Id-Token"))
 			}
 
 			for _, h := range []string{"Cf-Access-Jwt-Assertion", "Cf-Access-Client-Id", "Cf-Access-Client-Secret",
 				"Cf-Access-Token", "X-Billet-Csrf", "X-Forwarded-User", "Forwarded", "X-Api-Key",
 				"X-Original-Authorization", "X-Upstream-Authorization", "X-Copied-Authorization",
-				"X-Goog-Iap-Jwt-Assertion", "X-Auth-Request-Access-Token"} {
+				"X-Goog-Iap-Jwt-Assertion"} {
 				if sent.Header.Get(h) != "" {
 					t.Errorf("the guest was sent %s", h)
 				}

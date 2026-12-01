@@ -1124,7 +1124,7 @@ func (s *Server) stripMintedTokens(h http.Header) {
 			continue
 		}
 		for _, v := range values {
-			if holdsBilletToken(v) || s.holdsIssuerToken(v) {
+			if holdsBilletToken(v) {
 				delete(h, name)
 
 				break
@@ -1132,33 +1132,7 @@ func (s *Server) stripMintedTokens(h http.Header) {
 		}
 	}
 
-	dropCookies(h, func(_, cookie string) bool {
-		_, value, _ := strings.Cut(cookie, "=")
-
-		return holdsBilletToken(cookie) || s.trustedIssuerToken(strings.Trim(strings.TrimSpace(value), `"`))
-	})
-}
-
-// holdsIssuerToken says a field's value is, or holds as one of its folded parts
-// with or without a scheme, a token of an issuer this control plane trusts: a
-// front proxy that hands the person's access token on in a field of its own
-// (X-Auth-Request-Access-Token, say) would otherwise give the guest a bearer the
-// edge accepts. Each part is read once, so the cost is linear in the field.
-func (s *Server) holdsIssuerToken(v string) bool {
-	if len(s.opts.Issuers) == 0 {
-		return false
-	}
-	for _, part := range strings.Split(v, ",") {
-		part = strings.Trim(part, " \t")
-		if s.trustedIssuerToken(part) {
-			return true
-		}
-		if end := strings.IndexAny(part, " \t"); end >= 0 && s.trustedIssuerToken(strings.Trim(part[end:], " \t")) {
-			return true
-		}
-	}
-
-	return false
+	dropCookies(h, func(_, cookie string) bool { return holdsBilletToken(cookie) })
 }
 
 // mintedTokenChars is how many characters follow a billet token's prefix: 256 bits
