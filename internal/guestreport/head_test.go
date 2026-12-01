@@ -47,8 +47,9 @@ func reportsForHead(tb testing.TB) map[string]Report {
 	escaped := merge(batchesThrough(3))
 	escaped.AgentVersion = "v<0>&  é"
 
-	// THE LARGEST HEAD THE ENCODER WRITES: every gap the report keeps, and the
-	// longest agent version, escaped to six bytes a character.
+	// A HEAD OF EVERY GAP A REPORT KEEPS AND THE LONGEST AGENT VERSION, escaped to
+	// six bytes a character. With every number of it at 2^53 as well, the largest
+	// head the encoder can write comes to about 4.5 KB, well inside maxHeadPrefix.
 	var gapped []Batch
 	for seq := uint64(1); seq <= 2*MaxReportGaps+1; seq += 2 {
 		b := batchAt(seq)
@@ -63,7 +64,7 @@ func reportsForHead(tb testing.TB) map[string]Report {
 		"no samples":    noSamples,
 		"head only":     headOnly,
 		"escaped agent": escaped,
-		"largest head":  merge(gapped),
+		"every gap":     merge(gapped),
 	}
 }
 
@@ -327,18 +328,19 @@ func TestDecodeHeadRefusesWhatDecodeRefusesInTheHead(t *testing.T) {
 func TestTheHeadsInflatedStreamIsUTF8AcrossReads(t *testing.T) {
 	t.Parallel()
 
-	// most is the most a reader may hand over before the fault: the bytes before it,
-	// and the start of a rune only a later read shows unfinished.
+	// least and most bound what a reader hands over before the fault: every whole
+	// rune before it, and at most the start of a rune only a later read shows
+	// unfinished.
 	for _, c := range []struct {
-		in   string
-		most int
+		in          string
+		least, most int
 	}{
-		{"h\xe2\x98\x83llo", -1},
-		{"h\xffllo", 1},
-		{"\xe2\x98\x83\xffxx", 3},
-		{"\xe2\x98\x83\xe2\x98x\xff", 5},
-		{"\xf0\x9f\x98\x80\xc3", 5},
-		{"ends inside a rune \xe2\x98", len("ends inside a rune \xe2\x98")},
+		{"h\xc3\xa9llo \xe2\x98\x83 \xf0\x9f\x98\x80", -1, -1},
+		{"h\xffllo", 1, 1},
+		{"\xe2\x98\x83\xffxx", 3, 3},
+		{"\xe2\x98\x83\xe2\x98x\xff", 3, 5},
+		{"\xf0\x9f\x98\x80\xc3", 4, 5},
+		{"ends inside a rune \xe2\x98", len("ends inside a rune "), len("ends inside a rune \xe2\x98")},
 	} {
 		for _, size := range []int{1, 2, 3, 7} {
 			for _, eofWithData := range []bool{false, true} {
@@ -355,8 +357,8 @@ func TestTheHeadsInflatedStreamIsUTF8AcrossReads(t *testing.T) {
 					t.Errorf("%s read back %q, %v", where, got, err)
 				case c.most >= 0 && !errors.Is(err, ErrInvalidUTF8):
 					t.Errorf("%s read with %v, want ErrInvalidUTF8", where, err)
-				case c.most >= 0 && (!strings.HasPrefix(c.in, string(got)) || len(got) > c.most):
-					t.Errorf("%s handed over %q, want a prefix of at most %d bytes", where, got, c.most)
+				case c.most >= 0 && (!strings.HasPrefix(c.in, string(got)) || len(got) < c.least || len(got) > c.most):
+					t.Errorf("%s handed over %q, want a prefix of %d to %d bytes", where, got, c.least, c.most)
 				case in.read != len(got):
 					t.Errorf("%s counted %d bytes read and handed over %d", where, in.read, len(got))
 				}
@@ -455,8 +457,13 @@ func TestTheHeadsBudgetLosesNoByte(t *testing.T) {
 	stream := append(bytes.Repeat([]byte("a"), maxHeadPrefix), "rest"...)
 	in := &checkedInflate{r: bytes.NewReader(stream), limit: MaxReportInflatedBytes, record: true}
 
+	// One byte first, so the budget is crossed from part way through it.
 	head := make([]byte, 0, maxHeadPrefix)
 	buf := make([]byte, 2*maxHeadPrefix)
+	if n, err := in.Read(buf[:1]); n != 1 || err != nil {
+		t.Fatalf("the first byte read %d, %v", n, err)
+	}
+	head = append(head, buf[0])
 	for len(head) < maxHeadPrefix {
 		n, err := in.Read(buf)
 		if err != nil {

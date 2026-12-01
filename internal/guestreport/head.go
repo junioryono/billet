@@ -632,12 +632,7 @@ func (c *checkedInflate) Read(p []byte) (int, error) {
 
 	var fault error
 
-	limit := c.limit
-	if c.record {
-		limit = min(limit, maxHeadPrefix)
-	}
-
-	if over := c.read + n - limit; over > 0 {
+	if over := c.read + n - c.limit; over > 0 {
 		good, fault = n-over, refuse(ErrTooLarge, "")
 	}
 
