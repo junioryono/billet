@@ -46,6 +46,9 @@ type Route struct {
 	// Refusals are the error statuses the route answers with besides the edge's
 	// own, which every route can (edgeRefusals).
 	Refusals []int
+	// BearerOnly says the route is reached only with a bearer token, and the
+	// operation offers only that scheme.
+	BearerOnly bool
 }
 
 // edgeRefusals are what the edge answers any route with before the route sees
@@ -132,6 +135,9 @@ func Generate(d Document) ([]byte, error) {
 		op := map[string]any{"operationId": r.OperationID, "summary": r.Summary, "responses": responses}
 		if params != nil {
 			op["parameters"] = params
+		}
+		if r.BearerOnly {
+			op["security"] = []any{map[string]any{"bearer": []any{}}}
 		}
 		if r.Request != nil {
 			op["requestBody"] = map[string]any{"required": true,

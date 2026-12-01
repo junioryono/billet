@@ -3162,6 +3162,11 @@
             "description": "who the caller is, what they may see, or what they asked for could not be read just now"
           }
         },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
         "summary": "The application whose key the request presented, its quotas, and that key"
       }
     },

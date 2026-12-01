@@ -20,8 +20,8 @@ import (
 // configuration never decides: an installation suspended or reaching no
 // repository is passed over, and the account is the one any other proved. An
 // answer that contradicts the login (another account at it than the installation
-// serves) refuses, wherever it comes, since no other installation's proof could
-// make the login that account.
+// serves, or no account at it at all) refuses, wherever it comes, since no other
+// installation's proof could make the login that account.
 func ResolveServedOwner(ctx context.Context, cfg *config.Config, login string) (github.Account, error) {
 	targets := cfg.GitHubTargets()
 
@@ -62,7 +62,9 @@ func ResolveServedOwner(ctx context.Context, cfg *config.Config, login string) (
 			if proved == nil {
 				proved = &account
 			}
-		case errors.Is(err, github.ErrNotInstallationAccount):
+		case errors.Is(err, github.ErrNotInstallationAccount), errors.Is(err, github.ErrNoAccount):
+			// GITHUB'S OWN WORD AGAINST THE LOGIN, another account at it or none, is
+			// never outvoted by another target's proof: the login moved between reads.
 			return github.Account{}, fmt.Errorf("target %s: %w", target.Name, err)
 		default:
 			failed = append(failed, fmt.Errorf("target %s: %w", target.Name, err))

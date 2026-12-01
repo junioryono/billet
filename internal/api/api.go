@@ -63,6 +63,10 @@ type Route struct {
 	Status int
 	// Request, when set, is a value of the type the route's JSON body is.
 	Request any
+	// BearerOnly says the route is an application's, reached only with its key as
+	// a bearer token: a person's session is refused there, so the document offers
+	// only the bearer scheme.
+	BearerOnly bool
 }
 
 // Parameter is one query parameter, and whether a request must give it.
@@ -149,7 +153,7 @@ func Routes() []Route {
 				http.StatusTooManyRequests}},
 		{Method: http.MethodGet, Pattern: "/api/v1/application", OperationID: "getApplication",
 			Summary:  "The application whose key the request presented, its quotas, and that key",
-			Response: ApplicationResponse{}, Refusals: []int{http.StatusNotImplemented}},
+			Response: ApplicationResponse{}, Refusals: []int{http.StatusNotImplemented}, BearerOnly: true},
 	}
 }
 

@@ -301,7 +301,7 @@ func TestARevocationEndsAKeysRequestInFlight(t *testing.T) {
 
 		done := make(chan int, 1)
 		go func() { done <- r.do(http.MethodGet, "/api/v1/wait", bearer(appKey)).Code }()
-		awaitEntered(t, r, done)
+		awaitEntered(t, r.api.entered, done)
 
 		time.Sleep(3 * watchEvery)
 		synctest.Wait()
@@ -342,7 +342,7 @@ func TestAKeysEndTheLookMissedIsReconciled(t *testing.T) {
 
 		done := make(chan int, 1)
 		go func() { done <- r.do(http.MethodGet, "/api/v1/wait", bearer(appKey)).Code }()
-		awaitEntered(t, r, done)
+		awaitEntered(t, r.api.entered, done)
 
 		r.keys.edit(func(k *ApplicationKey) { k.RevokedAt = time.Now().Add(-time.Hour) })
 		time.Sleep(2 * watchEvery)
@@ -382,7 +382,7 @@ func TestAStalledLookStillLetsAKeysEndBeReconciled(t *testing.T) {
 
 		done := make(chan int, 1)
 		go func() { done <- r.do(http.MethodGet, "/api/v1/wait", bearer(appKey)).Code }()
-		awaitEntered(t, r, done)
+		awaitEntered(t, r.api.entered, done)
 
 		r.keys.edit(func(k *ApplicationKey) { k.RevokedAt = time.Now() })
 		time.Sleep(reconcileEvery + 2*watchPhaseBudget + 2*watchEvery)
@@ -588,15 +588,15 @@ func TestTheSweepForgetsOldKeysWhenKeysAreOff(t *testing.T) {
 	})
 }
 
-// awaitEntered waits for the API to be entered, and fails at once if the request
+// awaitEntered waits for a handler to be entered, and fails at once if the request
 // ended first: an authentication that refused would otherwise leave the bubble's
 // watch ticking until the package timed out.
-func awaitEntered(t *testing.T, r *keyRig, done <-chan int) {
+func awaitEntered(t *testing.T, entered <-chan struct{}, done <-chan int) {
 	t.Helper()
 
 	select {
-	case <-r.api.entered:
+	case <-entered:
 	case code := <-done:
-		t.Fatalf("the request ended %d before the API was entered", code)
+		t.Fatalf("the request ended %d before its handler was entered", code)
 	}
 }

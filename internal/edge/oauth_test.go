@@ -1084,7 +1084,7 @@ func TestAStalledTokenPhaseStillReconciles(t *testing.T) {
 
 		done := make(chan int, 1)
 		go func() { done <- r.do(http.MethodPost, "/mcp?wait", bearer(tok.Access)).Code }()
-		<-r.mcp.entered
+		awaitEntered(t, r.mcp.entered, done)
 
 		// AN END THAT WAITS, and a ledger that answers neither it nor the look; the
 		// token's own row still reads, and says it ended.

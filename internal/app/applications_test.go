@@ -159,12 +159,22 @@ tiers:
 	}
 
 	// serves is the account each installation's first repository belongs to; zero
-	// is an installation suspended.
+	// is an installation suspended, and a negative one an installation GitHub
+	// answers no account at the login for (renamed between the two reads).
 	var (
 		mu     sync.Mutex
 		serves map[int]int64
 		asked  []string
 	)
+	tokenInst := func(r *http.Request) int {
+		auth := r.Header.Get("Authorization")
+		inst, err := strconv.Atoi(auth[strings.LastIndex(auth, "ghs_inst")+len("ghs_inst"):])
+		if err != nil {
+			t.Errorf("%s read without an installation's token", r.URL.Path)
+		}
+
+		return inst
+	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -186,14 +196,14 @@ tiers:
 			fmt.Fprintf(w, `{"token":"ghs_inst%d","expires_at":%q}`, inst,
 				time.Now().Add(time.Hour).UTC().Format(time.RFC3339))
 		case r.URL.Path == "/users/acme":
+			if serves[tokenInst(r)] < 0 {
+				w.WriteHeader(http.StatusNotFound)
+
+				return
+			}
 			fmt.Fprint(w, `{"id":4242,"login":"acme","type":"Organization"}`)
 		case r.URL.Path == "/installation/repositories":
-			auth := r.Header.Get("Authorization")
-			inst, err := strconv.Atoi(auth[strings.LastIndex(auth, "ghs_inst")+len("ghs_inst"):])
-			if err != nil {
-				t.Errorf("repositories read without an installation's token")
-			}
-			fmt.Fprintf(w, `{"total_count":1,"repositories":[{"owner":{"id":%d}}]}`, serves[inst])
+			fmt.Fprintf(w, `{"total_count":1,"repositories":[{"owner":{"id":%d}}]}`, serves[tokenInst(r)])
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -206,10 +216,12 @@ tiers:
 	for _, tc := range []struct {
 		name          string
 		serves        map[int]int64
-		contradiction bool
+		contradiction error
 	}{
-		{"one installation suspended", map[int]int64{2: 0, 3: 4242}, false},
-		{"one installation serving another account", map[int]int64{2: 9999, 3: 4242}, true},
+		{"one installation suspended", map[int]int64{2: 0, 3: 4242}, nil},
+		{"one installation serving another account", map[int]int64{2: 9999, 3: 4242},
+			github.ErrNotInstallationAccount},
+		{"one installation finding no account at the login", map[int]int64{2: -1, 3: 4242}, github.ErrNoAccount},
 	} {
 		for _, order := range [][2]int{{2, 3}, {3, 2}} {
 			mu.Lock()
@@ -218,13 +230,13 @@ tiers:
 
 			account, err := ResolveServedOwner(t.Context(), configWith(order[0], order[1]), "acme")
 			switch {
-			case tc.contradiction && !errors.Is(err, github.ErrNotInstallationAccount):
+			case tc.contradiction != nil && !errors.Is(err, tc.contradiction):
 				t.Errorf("%s, %v first: %+v, %v; want the contradiction refused", tc.name, order[0], account, err)
-			case !tc.contradiction && (err != nil || account.ID != 4242):
+			case tc.contradiction == nil && (err != nil || account.ID != 4242):
 				t.Errorf("%s, %v first: %+v, %v; want account 4242", tc.name, order[0], account, err)
 			}
 			mu.Lock()
-			if !tc.contradiction && (!slices.Contains(asked, "/app/installations/2/access_tokens") ||
+			if tc.contradiction == nil && (!slices.Contains(asked, "/app/installations/2/access_tokens") ||
 				!slices.Contains(asked, "/app/installations/3/access_tokens")) {
 				t.Errorf("%s, %v first: not every installation was asked: %v", tc.name, order[0], asked)
 			}

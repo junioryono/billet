@@ -689,6 +689,10 @@ func TestBilletsCredentialsNeverReachAGuest(t *testing.T) {
 				// edge's: its header and its cookie.
 				req.Header.Set("X-Goog-Iap-Jwt-Assertion", "iap-jwt")
 				req.AddCookie(&http.Cookie{Name: "GCP_IAP_UID", Value: "iap"})
+				// A TRUSTED ISSUER'S TOKEN A FRONT PROXY HANDS ON in a field or a cookie of
+				// its own.
+				req.Header.Set("X-Auth-Request-Access-Token", issuerToken)
+				req.AddCookie(&http.Cookie{Name: "idp_token", Value: issuerToken})
 				// A COPY OF AN AUTHORIZATION IS READ AS ONE: Basic and a trusted issuer's
 				// token included, and an ordinary credential of the application's forwarded.
 				req.Header.Set("X-Upstream-Authorization", "Basic "+base64.StdEncoding.EncodeToString(
@@ -708,14 +712,14 @@ func TestBilletsCredentialsNeverReachAGuest(t *testing.T) {
 
 			sent := pr.guest.last()
 
-			if c := sent.Header.Get("Cookie"); c != "app=mine" {
+			if c := strings.Join(sent.Header.Values("Cookie"), "; "); c != "app=mine" {
 				t.Errorf("the guest was sent the cookies %q, want the application's alone", c)
 			}
 
 			for _, h := range []string{"Cf-Access-Jwt-Assertion", "Cf-Access-Client-Id", "Cf-Access-Client-Secret",
 				"Cf-Access-Token", "X-Billet-Csrf", "X-Forwarded-User", "Forwarded", "X-Api-Key",
 				"X-Original-Authorization", "X-Upstream-Authorization", "X-Copied-Authorization",
-				"X-Goog-Iap-Jwt-Assertion"} {
+				"X-Goog-Iap-Jwt-Assertion", "X-Auth-Request-Access-Token"} {
 				if sent.Header.Get(h) != "" {
 					t.Errorf("the guest was sent %s", h)
 				}

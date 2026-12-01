@@ -245,3 +245,25 @@ func TestAQuotasRefusalSaysWhich(t *testing.T) {
 		t.Errorf("1.4 s left answered Retry-After %q; want 2", got)
 	}
 }
+
+// THE DOCUMENT OFFERS AN APPLICATION'S ROUTE ONLY THE BEARER SCHEME, since a
+// person's session is refused there, and every other route both.
+func TestTheApplicationsRouteOffersOnlyTheBearerScheme(t *testing.T) {
+	t.Parallel()
+
+	var doc struct {
+		Paths map[string]map[string]struct {
+			Security []map[string][]string `json:"security"`
+		} `json:"paths"`
+	}
+	if err := json.Unmarshal(schema(t), &doc); err != nil {
+		t.Fatal(err)
+	}
+	got := doc.Paths["/api/v1/application"]["get"].Security
+	if len(got) != 1 || len(got[0]) != 1 || got[0]["bearer"] == nil {
+		t.Errorf("GET /api/v1/application offers %v; want the bearer scheme alone", got)
+	}
+	if s := doc.Paths["/api/v1/jobs"]["get"].Security; s != nil {
+		t.Errorf("GET /api/v1/jobs overrides the document's schemes with %v", s)
+	}
+}
