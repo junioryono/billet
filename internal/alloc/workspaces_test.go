@@ -526,6 +526,34 @@ func TestAHostSuspendsOnlyWhereTheWireCouldSayIt(t *testing.T) {
 	}
 }
 
+// A NODE BELOW THE WIRE THAT KNOWS WORKSPACES IS REFUSED ON A HOST HOLDING ANY (#1070):
+// it would recover their VMMs as orphans. With none held, it registers.
+func TestANodeThatDoesNotKnowWorkspacesIsRefusedWhereTheyRun(t *testing.T) {
+	ctx := t.Context()
+
+	a, epoch := newWorkspaceAllocator(t)
+	g := publishedGolden(t, a, epoch)
+
+	older := testRegistration(wsHost, config.ProviderFirecracker)
+	older.VCPU, older.Memory = 8, 16*config.GiB
+	older.WireMax, older.WireVersion = WorkspacesWireVersion-1, WorkspacesWireVersion-1
+
+	runningWorkspace(t, a, g, "held")
+
+	if _, err := a.RegisterNode(ctx, older); !errors.Is(err, ErrWorkspacesHeld) {
+		t.Fatalf("a node below the workspaces wire on a host holding one registered: %v, want ErrWorkspacesHeld", err)
+	}
+
+	// A HOST HOLDING NONE takes it.
+	elsewhere := testRegistration("ws-empty", config.ProviderFirecracker)
+	elsewhere.VCPU, elsewhere.Memory = 8, 16*config.GiB
+	elsewhere.WireMax, elsewhere.WireVersion = WorkspacesWireVersion-1, WorkspacesWireVersion-1
+
+	if _, err := a.RegisterNode(ctx, elsewhere); err != nil {
+		t.Errorf("a node below the workspaces wire on a host holding none: %v", err)
+	}
+}
+
 // A FORK IS PLACED ONLY WHERE ITS COPY CAN BE MADE (#1070): with its source's host full,
 // a host with room that does not say it suspends is not given it.
 func TestAForkIsPlacedOnlyWhereItsCopyCanBeMade(t *testing.T) {

@@ -976,6 +976,43 @@ func TestAFailedLaunchNeverEndsAForkAnotherAttachedSince(t *testing.T) {
 	}
 }
 
+// A FORK FOUND NOT EXECUTING THAT NO GUEST WAS EVER GIVEN ITS CHECKOUT IS RESTORED AFRESH
+// in the same call (#1070): answered as an error, the plane would destroy a workspace
+// still being created.
+func TestAForkFoundNotExecutingBeforeItsCheckoutIsRestoredAfresh(t *testing.T) {
+	t.Parallel()
+
+	h, _ := checkoutHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	// RESTORED, NEVER GIVEN ITS CHECKOUT, AND ITS VMM ENDED.
+	vmm, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want)
+	if err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+
+	vmm.stop()
+
+	proofs := countEvents(h.hold.events(), "unique "+theInstance)
+
+	inst, err := launchWorkspace(t, h, aCheckoutSpec(t), want)
+	if err != nil || inst == nil {
+		t.Fatalf("a launch of a fork found not executing before its checkout = %v, want it restored afresh", err)
+	}
+
+	if got := countEvents(h.hold.events(), "unique "+theInstance); got != proofs+1 {
+		t.Errorf("the launch asked %d proofs, want the fresh fork's one", got-proofs)
+	}
+
+	if found, ok, err := h.p.Find(t.Context(), theInstance); err != nil || !ok || !found.Running {
+		t.Fatalf("after the launch the fork is found %t (%v), want it running", ok, err)
+	}
+
+	if res, err := resourcesOf(h.p.jailFor(theInstance)); err != nil || res.CheckoutDevice == "" {
+		t.Errorf("the fresh fork holds no checkout: %q (%v)", res.CheckoutDevice, err)
+	}
+}
+
 // A FORK FOUND NOT EXECUTING IS TORN DOWN, ITS CHECKOUT KEPT, rather than asked to launch
 // for ever: its end is proved, so the next ask finds nothing and nothing started.
 func TestAForkFoundNotExecutingIsTornDown(t *testing.T) {
@@ -1195,76 +1232,133 @@ func TestAForkFoundNotExecutingIsJudgedAgainUnderTheLock(t *testing.T) {
 	}
 }
 
-// A FORK NEVER RECORDED RELEASED FROM ITS HOLD IS NEVER FINISHED: a node that died
-// between the resume and the release leaves a VMM that runs and a guest that waits at
-// its hold for ever, so a re-ask ends it, never attached, and the next restores afresh.
+// A FORK NEVER RECORDED RELEASED FROM ITS HOLD, OR NEVER RECORDED PROVED UNIQUE, IS NEVER
+// FINISHED: a node that died between the resume and the release leaves a VMM that runs
+// and a guest that waits at its hold for ever, and one an earlier billet released holds
+// no proof. A launch ends it, never given its checkout, and restores afresh in the same
+// call (#1070): answered as an error, the plane would destroy a workspace being created.
 func TestAForkNeverRecordedReleasedIsRestoredAfresh(t *testing.T) {
 	t.Parallel()
 
-	h, _ := checkoutHarness(t)
-	want := publishWorkspaceGolden(t, h)
-	j := h.p.jailFor(theInstance)
+	for name, change := range map[string]func(*resources){
+		"never recorded released": func(res *resources) { res.Released = false },
+		"no proof":                func(res *resources) { res.Unique = nil },
+		"an empty proof":          func(res *resources) { res.Unique = &uniqueRecord{} },
+	} {
+		h, _ := checkoutHarness(t)
+		want := publishWorkspaceGolden(t, h)
+		j := h.p.jailFor(theInstance)
 
-	if _, err := launchWorkspace(t, h, aCheckoutSpec(t), want); err != nil {
-		t.Fatalf("LaunchWorkspace: %v", err)
-	}
+		// RESTORED, NEVER GIVEN ITS CHECKOUT: no volume marked, no checkout told.
+		if _, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want); err != nil {
+			t.Fatalf("%s: Restore: %v", name, err)
+		}
 
-	res, err := resourcesOf(j)
-	if err != nil || !res.Released {
-		t.Fatalf("a launched fork's record says released %t (%v), want it recorded", res.Released, err)
-	}
+		res, err := resourcesOf(j)
+		if err != nil || !res.Released || !res.Unique.proved() || res.CheckoutDevice != "" {
+			t.Fatalf("%s: the restored fork's record says released %t, proved %t, checkout %q (%v)", name,
+				res.Released, res.Unique.proved(), res.CheckoutDevice, err)
+		}
 
-	res.Released, res.CheckoutDevice, res.CheckoutMarked = false, "", false
-	if err := h.p.writeResources(j, res); err != nil {
-		t.Fatal(err)
-	}
+		if held, err := h.p.CheckoutMayHoldData(t.Context(), aCheckoutSpec(t).Workspace.Volume); err != nil || held {
+			t.Fatalf("%s: the checkout may hold data %t (%v) before any guest was given it", name, held, err)
+		}
 
-	if _, err := h.p.LaunchWorkspace(t.Context(), aCheckoutSpec(t), "gold-1", want); err == nil ||
-		!strings.Contains(err.Error(), "never recorded released") {
-		t.Fatalf("a re-ask of a fork never recorded released = %v, want it ended", err)
-	}
+		change(&res)
 
-	if _, found, err := h.p.Find(t.Context(), theInstance); err != nil || found {
-		t.Fatalf("after the re-ask the fork is found %t (%v), want it ended", found, err)
-	}
-
-	if _, err := launchWorkspace(t, h, aCheckoutSpec(t), want); err != nil {
-		t.Fatalf("the launch after the fork was ended: %v", err)
-	}
-
-	// RECORDED RELEASED WITH NO PROOF IT IS UNIQUE, as a node before #938 recorded one:
-	// ended and restored afresh too, never given a checkout.
-	res, err = resourcesOf(j)
-	if err != nil || res.Unique == nil {
-		t.Fatalf("a launched fork's record holds proof %v (%v), want it recorded", res.Unique, err)
-	}
-
-	for name, proof := range map[string]*uniqueRecord{"no proof": nil, "an empty proof": {}} {
-		res.Unique, res.CheckoutDevice, res.CheckoutMarked = proof, "", false
 		if err := h.p.writeResources(j, res); err != nil {
 			t.Fatal(err)
 		}
 
-		if _, err := h.p.LaunchWorkspace(t.Context(), aCheckoutSpec(t), "gold-1", want); err == nil ||
-			!errors.Is(err, errNeverProved) {
-			t.Fatalf("a re-ask of a fork recorded with %s = %v, want it ended", name, err)
+		proofs := countEvents(h.hold.events(), "unique "+theInstance)
+
+		vmm, err := launchWorkspace(t, h, aCheckoutSpec(t), want)
+		if err != nil || vmm == nil {
+			t.Fatalf("%s: a launch = %v, want the fork restored afresh", name, err)
 		}
 
-		if _, found, err := h.p.Find(t.Context(), theInstance); err != nil || found {
-			t.Fatalf("after the re-ask of a fork with %s it is found %t (%v), want it ended", name, found, err)
+		if got := countEvents(h.hold.events(), "unique "+theInstance); got != proofs+1 {
+			t.Errorf("%s: the launch asked %d proofs, want the fresh fork's one", name, got-proofs)
 		}
 
-		if after, err := resourcesOf(j); err != nil || after.CheckoutDevice != "" {
-			t.Errorf("a fork with %s was given its checkout: %q (%v)", name, after.CheckoutDevice, err)
+		after, err := resourcesOf(j)
+		if err != nil || !after.Released || !after.Unique.proved() || after.CheckoutDevice == "" {
+			t.Errorf("%s: the fresh fork's record says released %t, proved %t, checkout %q (%v), want all",
+				name, after.Released, after.Unique.proved(), after.CheckoutDevice, err)
 		}
 
-		if _, err := launchWorkspace(t, h, aCheckoutSpec(t), want); err != nil {
-			t.Fatalf("the launch after the fork with %s was ended: %v", name, err)
+		// ONLY THE FRESH FORK WAS TOLD ITS CHECKOUT.
+		told := 0
+
+		for _, put := range patched(vmm) {
+			if checkoutSignal(put) != "" {
+				told++
+			}
 		}
 
-		if res, err = resourcesOf(j); err != nil {
-			t.Fatal(err)
+		if told != 1 {
+			t.Errorf("%s: the fresh fork was told its checkout %d times, want once", name, told)
 		}
+	}
+}
+
+// A FORK ENDED FOR ITS MISSING PROOF IS ENDED ONLY WHILE IT STILL LACKS ONE: a launch
+// beside this one may have restored a proved, released fork under the same name since.
+func TestAForkProvedSinceIsNotEndedForItsMissingProof(t *testing.T) {
+	t.Parallel()
+
+	h, _ := checkoutHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	if _, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+
+	if err := h.p.destroyNeverAttached(t.Context(), theInstance, true); !errors.Is(err, errProvedSince) {
+		t.Fatalf("ending a proved, released fork for its missing proof = %v, want errProvedSince", err)
+	}
+
+	if inst, found, err := h.p.Find(t.Context(), theInstance); err != nil || !found || !inst.Running {
+		t.Fatalf("the proved fork is found %t (%v), want it running", found, err)
+	}
+
+	// ENDED FOR ANOTHER REASON, never given its checkout, it is.
+	if err := h.p.destroyNeverAttached(t.Context(), theInstance, false); err != nil {
+		t.Fatalf("ending a fork never given its checkout: %v", err)
+	}
+
+	if _, found, err := h.p.Find(t.Context(), theInstance); err != nil || found {
+		t.Fatalf("the ended fork is found %t (%v), want it gone", found, err)
+	}
+}
+
+// A FORK FOUND NOT EXECUTING WHOSE CHECKOUT CANNOT BE TOLD IS TORN DOWN NOT AT ALL: the
+// start is asked again, and a fork a guest may have written to is never answered as one
+// that started nothing.
+func TestAForkWhoseCheckoutCannotBeToldIsKept(t *testing.T) {
+	t.Parallel()
+
+	h, _ := checkoutHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	vmm, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want)
+	if err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+
+	vmm.stop()
+
+	h.disk.mu.Lock()
+	h.disk.attachedErr = errors.New("ceph: the metadata read did not answer")
+	h.disk.mu.Unlock()
+
+	if _, err := h.p.LaunchWorkspace(t.Context(), aCheckoutSpec(t), "gold-1", want); err == nil ||
+		!strings.Contains(err.Error(), "cannot be told") {
+		t.Fatalf("a launch whose checkout cannot be told = %v, want it refused", err)
+	}
+
+	if _, found, err := h.p.Find(t.Context(), theInstance); err != nil || !found {
+		t.Fatalf("the fork is found %t (%v), want it kept", found, err)
 	}
 }
 
@@ -1589,4 +1683,17 @@ func TestAForkWhoseDriveWasRefusedLeavesNoMark(t *testing.T) {
 	if _, found, err := h.p.Find(t.Context(), theInstance); err != nil || found {
 		t.Errorf("the fork whose drive was refused is found %t (%v), want it ended", found, err)
 	}
+}
+
+// countEvents counts the events that are want.
+func countEvents(events []string, want string) int {
+	n := 0
+
+	for _, e := range events {
+		if e == want {
+			n++
+		}
+	}
+
+	return n
 }
