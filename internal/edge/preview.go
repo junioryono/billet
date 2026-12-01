@@ -93,6 +93,8 @@ const (
 	// previewPerParent bounds the hand-off codes, and the preview sessions, one parent
 	// session holds at once: one person cannot take what every other's previews need.
 	previewPerParent = 32
+	// previewDialWait bounds how long a stream to a guest's port may take to open.
+	previewDialWait = 30 * time.Second
 	// previewBindTries bounds the reads a binding is made from, each raced by another
 	// binding, before the request is told to try again.
 	previewBindTries = 3
@@ -250,9 +252,7 @@ func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request, host stri
 		// A CODE A REFUSED REDEMPTION CARRIED IS SPENT, as any attempt's is: a document is
 		// about to commit at its URL.
 		if r.URL.Path == previewSessionPath {
-			if raw := r.URL.Query().Get("code"); raw != "" {
-				s.takeCode(webauth.Secret(raw).Hash())
-			}
+			s.spendCodes(w, r)
 		}
 
 		http.Error(w, "a preview is not driven from another origin", http.StatusForbidden)
@@ -423,8 +423,7 @@ func (s *Server) recheckWhileOpen(ctx context.Context, cancel context.CancelFunc
 func (s *Server) toAuthorize(w http.ResponseWriter, r *http.Request, host string) {
 	// A NAVIGATION ALONE BEGINS A HAND-OFF: a page's images and scripts, which a browser
 	// marks as no navigation, are refused rather than each given a hand-off of its own.
-	if (r.Method != http.MethodGet && r.Method != http.MethodHead) ||
-		(r.Header.Get("Sec-Fetch-Mode") != "" && r.Header.Get("Sec-Fetch-Mode") != "navigate") {
+	if !topLevelNavigation(r) {
 		http.Error(w, "sign in to this preview first", http.StatusUnauthorized)
 
 		return
@@ -443,6 +442,16 @@ func (s *Server) toAuthorize(w http.ResponseWriter, r *http.Request, host string
 	http.Redirect(w, r, s.opts.Origin+"/previews/authorize?"+q.Encode(), http.StatusSeeOther)
 }
 
+// topLevelNavigation says r is a browser's navigation of a window: a GET or HEAD that a
+// browser marks, when it marks it at all, as a navigation to a document, never a
+// subresource or a frame's.
+func topLevelNavigation(r *http.Request) bool {
+	mode, dest := r.Header.Get("Sec-Fetch-Mode"), r.Header.Get("Sec-Fetch-Dest")
+
+	return (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
+		(mode == "" || mode == "navigate") && (dest == "" || dest == "document")
+}
+
 // previewAuthorize hands a signed-in person's session off to one preview origin, on the
 // control plane's own origin: only the person's session cookie authorises it, never a
 // bearer token, which a browser following a redirect does not carry.
@@ -458,10 +467,11 @@ func (s *Server) previewAuthorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// MINTED ONLY FOR A NAVIGATION, or the preview's own workspace: a page elsewhere that
-	// sends the person's cookie here is refused before anything is read.
-	if !s.previewOriginAllowed(r, workspace) {
-		http.Error(w, "a preview is not opened from another origin", http.StatusForbidden)
+	// MINTED ONLY FOR A TOP-LEVEL NAVIGATION from no other origin, refused before anything
+	// is read: a page elsewhere that sends the person's cookie here, a subresource, and a
+	// frame, whose document a preview could read once the hand-off commits one, are not.
+	if !s.previewOriginAllowed(r, workspace) || !topLevelNavigation(r) {
+		http.Error(w, "a preview is opened by a navigation of its own", http.StatusForbidden)
 
 		return
 	}
@@ -576,14 +586,15 @@ func (s *Server) toSignIn(w http.ResponseWriter, r *http.Request) {
 // for, once, for the browser holding the hand-off secret the code is bound to: a code
 // seen by a guest's script or service worker redeems nothing elsewhere.
 func (s *Server) redeemPreview(w http.ResponseWriter, r *http.Request, host string) {
-	raw := r.URL.Query().Get("code")
-	if raw == "" || len(r.URL.Query()["code"]) != 1 {
+	// EVERY CODE THE URL CARRIES IS SPENT before it is judged, so none outlives a refusal.
+	codes := s.spendCodes(w, r)
+	if len(r.URL.Query()["code"]) != 1 {
 		http.Error(w, "no hand-off code", http.StatusBadRequest)
 
 		return
 	}
 
-	code, ok := s.takeCode(webauth.Secret(raw).Hash())
+	code, ok := codes[0], codes[0] != nil
 
 	now := s.opts.Now()
 
@@ -593,9 +604,8 @@ func (s *Server) redeemPreview(w http.ResponseWriter, r *http.Request, host stri
 	)
 
 	if ok {
-		// THIS HAND-OFF'S COOKIE ALONE is read and cleared: another tab's is left.
+		// THIS HAND-OFF'S COOKIE ALONE is read: another tab's is left.
 		secret, held = s.cookies.HandoffSecret(r, code.proof)
-		http.SetCookie(w, s.cookies.ClearHandoff(code.proof))
 	}
 
 	switch {
@@ -718,6 +728,11 @@ func (s *Server) bindPreview(ctx context.Context, ps *previewSession, g *webauth
 // generation, and false when another was installed since, so t may be stale.
 func (s *Server) install(ps *previewSession, t PreviewTarget, port uint16, generation uint64,
 ) (*previewBinding, int, bool) {
+	// THE BINDING REPLACED IS CLOSED ONCE THE LOCK IS LET GO: its connections' closes may
+	// wait, and no other request of the session, or the reaper, waits with them.
+	var replaced *previewBinding
+	defer func() { replaced.closeOutside() }()
+
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
 
@@ -727,7 +742,7 @@ func (s *Server) install(ps *previewSession, t PreviewTarget, port uint16, gener
 	case ps.generation != generation:
 		return nil, 0, false
 	case ps.binding != nil:
-		ps.binding.close()
+		replaced = ps.binding
 		ps.binding = nil
 	}
 
@@ -787,7 +802,9 @@ func (ps *previewSession) current(g *webauth.Grant, port uint16, now time.Time,
 // request that asked for it or the binding, whichever is first; the connection, once
 // open, ends with the binding alone, so one the transport pools is never reused past it.
 func (s *Server) dialPreview(dial context.Context, b *previewBinding, port uint16) (net.Conn, error) {
-	open, cancel := context.WithCancel(dial)
+	// BOUNDED: a relay open waits for its answer as long as its context lives, and the
+	// transport's dial context outlives the request that asked.
+	open, cancel := context.WithTimeout(dial, previewDialWait)
 	defer cancel()
 
 	stopOpen := context.AfterFunc(b.life, cancel) //nolint:contextcheck // the binding is a second lifetime the open ends with, not its parent
@@ -856,6 +873,13 @@ func (c *boundConn) CloseWrite() error {
 func (b *previewBinding) close() {
 	b.cancel()
 	b.transport.CloseIdleConnections()
+}
+
+// closeOutside closes b, if there is one, where no session's lock is held.
+func (b *previewBinding) closeOutside() {
+	if b != nil {
+		b.close()
+	}
 }
 
 // previewWriter is what a preview's response is written through: every header it writes,
@@ -1205,6 +1229,28 @@ func (s *Server) releaseHandOff(parent string) {
 	}
 }
 
+// spendCodes removes every hand-off code r's URL carries, and clears each one's hand-off
+// cookie: answered in the URL's order, nil for one this control plane does not hold.
+func (s *Server) spendCodes(w http.ResponseWriter, r *http.Request) []*previewCode {
+	raws := r.URL.Query()["code"]
+	codes := make([]*previewCode, 0, len(raws))
+
+	for _, raw := range raws {
+		var c *previewCode
+
+		if raw != "" {
+			if held, ok := s.takeCode(webauth.Secret(raw).Hash()); ok {
+				c = held
+				http.SetCookie(w, s.cookies.ClearHandoff(held.proof))
+			}
+		}
+
+		codes = append(codes, c)
+	}
+
+	return codes
+}
+
 // takeCode is a hand-off code, removed: a code is redeemed once.
 func (s *Server) takeCode(hash string) (*previewCode, bool) {
 	s.previews.mu.Lock()
@@ -1295,13 +1341,16 @@ func (s *Server) reapPreviews(now time.Time) {
 // idle closes the session's binding when nothing has used it for previewIdle; the next
 // request binds it again. A session whose lock is held is in use, and is left.
 func (ps *previewSession) idle(now time.Time) {
+	var idle *previewBinding
+	defer func() { idle.closeOutside() }()
+
 	if !ps.mu.TryLock() {
 		return
 	}
 	defer ps.mu.Unlock()
 
 	if ps.binding != nil && now.Sub(ps.lastUsed) >= previewIdle && len(ps.slots) == 0 {
-		ps.binding.close()
+		idle = ps.binding
 		ps.binding = nil
 	}
 }
@@ -1322,15 +1371,14 @@ func (s *Server) dropPreview(ps *previewSession) {
 // end ends the preview session for good: its binding and everything it opened, and any
 // binding a request still holding it would make.
 func (ps *previewSession) end() {
+	var ended *previewBinding
+	defer func() { ended.closeOutside() }()
+
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
 
 	ps.ended = true
-
-	if ps.binding != nil {
-		ps.binding.close()
-		ps.binding = nil
-	}
+	ended, ps.binding = ps.binding, nil
 }
 
 // hostOf is a request's host without its port, lowercased.

@@ -82,7 +82,7 @@ Behind a proxy that terminates TLS for the edge, leave `previews.tls` out and ro
 
 **How a person reaches a preview.**
 - They open its URL. The edge sends the browser to the control plane's origin, which checks the signed-in person against the workspace. The browser then comes back with a one-time code, which only that browser can redeem, and is given a cookie for that preview alone. A link holding a code works for nobody else.
-- The preview's session is bound to the person's control-plane session. Signing out, a revocation, a grant that no longer sees the workspace's repository, or the session's expiry ends it, and so does the workspace being suspended, moved or destroyed.
+- The preview's session is bound to the person's control-plane session. Signing out, a revocation, a grant that no longer sees the workspace's repository, or the session's expiry ends it. The workspace being suspended, moved or destroyed ends every stream the preview has open; a preview session still authorised binds again when the workspace runs again.
 - What reaches the application is the person's request without billet's credentials: its cookies, a billet token or a trusted issuer's bearer token, and a Cloudflare Access front end's headers and cookies. The application's own cookies and `Authorization` pass through, and so do requests from its other preview ports; a request from any other origin (another workspace's preview, another site) is refused, and a preview cannot register a service worker.
 - Every answer is sent `Cache-Control: private, no-store`, and a development server's CDN cache headers (`CDN-Cache-Control`, `Surrogate-Control`, `X-Accel-Expires` and the like) are dropped. Turn proxy caching off for the preview domain in any proxy in front of the edge.
 

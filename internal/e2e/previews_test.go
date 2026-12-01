@@ -273,6 +273,7 @@ func openStream(t *testing.T, client *http.Client, target string, preview *http.
 	t.Cleanup(cancel)
 
 	opening := time.AfterFunc(30*time.Second, cancel)
+	defer opening.Stop()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, http.NoBody)
 	if err != nil {

@@ -20,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/junioryono/billet/internal/webauth"
@@ -1604,12 +1605,15 @@ func TestAHandOffAtItsLimitReadsNothing(t *testing.T) {
 				pr.srv.previews.authorizing <- struct{}{}
 			}
 		},
-		"the store's": func(pr *previewRig, _ signedIn) {
+		"the store's, its last place in flight": func(pr *previewRig, _ signedIn) {
 			pr.srv.previews.mu.Lock()
-			defer pr.srv.previews.mu.Unlock()
-
-			for i := range previewHeld {
+			for i := range previewHeld - 1 {
 				pr.srv.previews.codes[strconv.Itoa(i)] = &previewCode{parentHash: "another " + strconv.Itoa(i)}
+			}
+			pr.srv.previews.mu.Unlock()
+
+			if !pr.srv.reserveHandOff("one more") {
+				pr.t.Fatal("the store's last place was refused")
 			}
 		},
 	} {
@@ -2090,16 +2094,24 @@ func TestABindingsStreamsAreBounded(t *testing.T) {
 		t.Fatalf("the first stream: %v", err)
 	}
 
-	// REFUSED AT ONCE, never waited for: a dial outlives its request. The bound below is a
-	// guard against a wait, which would take a place's lifetime, never a condition.
-	began := time.Now()
+	// REFUSED AT ONCE, never waited for: a dial outlives its request. Run beside the test, so
+	// a wait fails it rather than hanging it; the bound is a guard, never a condition.
+	refused := make(chan error, 1)
+	attempt, cancelAttempt := context.WithCancel(t.Context())
+	t.Cleanup(cancelAttempt)
 
-	if _, err := pr.srv.dialPreview(t.Context(), b, 3000); err == nil || pr.source.dialCount() != 1 {
-		t.Fatalf("a stream past the bound was dialled: %v, %d dials", err, pr.source.dialCount())
-	}
+	go func() {
+		_, err := pr.srv.dialPreview(attempt, b, 3000)
+		refused <- err
+	}()
 
-	if took := time.Since(began); took > 500*time.Millisecond {
-		t.Errorf("a stream past the bound was refused only after %s, want at once", took)
+	select {
+	case err := <-refused:
+		if err == nil || pr.source.dialCount() != 1 {
+			t.Fatalf("a stream past the bound was dialled: %v, %d dials", err, pr.source.dialCount())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a stream past the bound waited for a place")
 	}
 
 	if err := held.Close(); err != nil {
@@ -2267,4 +2279,114 @@ func (c *notingConn) Close() error {
 	c.note("closed")
 
 	return c.Conn.Close()
+}
+
+// ONLY A TOP-LEVEL NAVIGATION IS HANDED OFF, at either end: a subresource or a frame begins
+// no hand-off on the preview, and is minted no code on the control plane, before anything
+// is read.
+func TestOnlyATopLevelNavigationIsHandedOff(t *testing.T) {
+	t.Parallel()
+
+	for name, mark := range map[string]map[string]string{
+		"a subresource": {"Sec-Fetch-Mode": "no-cors", "Sec-Fetch-Dest": "image"},
+		"a frame":       {"Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "iframe"},
+		"a fetch":       {"Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			pr := newPreviewRig(t)
+			b := pr.signIn()
+			host := previewHostOf(3000, aWorkspace)
+
+			begun := pr.at(http.MethodGet, host, "/", func(req *http.Request) {
+				for k, v := range mark {
+					req.Header.Set(k, v)
+				}
+			})
+			if begun.Code != http.StatusUnauthorized || handoffOf(begun) != nil {
+				t.Errorf("%s began a hand-off: %d", name, begun.Code)
+			}
+
+			sessionReads := pr.store.reads()
+
+			minted := pr.do(http.MethodGet, "/previews/authorize?"+url.Values{"host": {host}, "proof": {aProof}}.Encode(),
+				func(req *http.Request) {
+					b.send(req)
+
+					for k, v := range mark {
+						req.Header.Set(k, v)
+					}
+				})
+			if minted.Code != http.StatusForbidden || pr.source.readCount() != 0 || pr.store.reads() != sessionReads {
+				t.Errorf("%s was minted a code: %d after %d workspace and %d session reads", name, minted.Code,
+					pr.source.readCount(), pr.store.reads()-sessionReads)
+			}
+		})
+	}
+}
+
+// EVERY CODE A REFUSED REDEMPTION CARRIES IS SPENT, and its hand-off cookie cleared: two in one
+// URL, and one sent from another origin.
+func TestEveryCodeARefusedRedemptionCarriesIsSpent(t *testing.T) {
+	t.Parallel()
+
+	pr := newPreviewRig(t)
+	b := pr.signIn()
+	host := previewHostOf(3000, aWorkspace)
+
+	firstCookie, first := pr.handOff(b, host)
+	secondCookie, second := pr.handOff(b, host)
+
+	both := pr.at(http.MethodGet, host, previewSessionPath+"?code="+url.QueryEscape(first.Query().Get("code"))+
+		"&code="+url.QueryEscape(second.Query().Get("code")), func(req *http.Request) {
+		req.AddCookie(firstCookie)
+		req.AddCookie(secondCookie)
+	})
+	if both.Code != http.StatusBadRequest {
+		t.Fatalf("a redemption carrying two codes answered %d", both.Code)
+	}
+
+	for _, c := range []*http.Cookie{firstCookie, secondCookie} {
+		if cleared := cookiesOf(both)[c.Name]; cleared == nil || cleared.MaxAge >= 0 {
+			t.Errorf("the hand-off cookie %s was left", c.Name)
+		}
+	}
+
+	for i, back := range []*url.URL{first, second} {
+		cookie := []*http.Cookie{firstCookie, secondCookie}[i]
+
+		if got := pr.at(http.MethodGet, host, back.RequestURI(), func(req *http.Request) { req.AddCookie(cookie) }); got.Code != http.StatusForbidden {
+			t.Errorf("code %d of a refused redemption redeemed afterwards: %d", i, got.Code)
+		}
+	}
+}
+
+// A STREAM THAT DOES NOT OPEN IN previewDialWait GIVES ITS PLACE BACK: a relay open waits as
+// long as its context lives, and the transport's outlives its request.
+func TestAStalledDialGivesBackItsPlace(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		srv := &Server{opts: Options{Previews: &PreviewOptions{Source: stalledSource{}}}}
+		b := &previewBinding{target: PreviewTarget{Workspace: aWorkspace}, life: t.Context(),
+			conns: make(chan struct{}, 1)}
+
+		if _, err := srv.dialPreview(t.Context(), b, 3000); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("a stalled dial answered %v, want its bound", err)
+		}
+
+		if len(b.conns) != 0 {
+			t.Error("a stalled dial kept its place")
+		}
+	})
+}
+
+// stalledSource is a source whose dials never answer until their context ends.
+type stalledSource struct{ PreviewSource }
+
+func (stalledSource) Dial(ctx context.Context, _ PreviewTarget, _ uint16) (net.Conn, error) {
+	<-ctx.Done()
+
+	return nil, ctx.Err()
 }
