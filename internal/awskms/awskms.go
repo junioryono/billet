@@ -1,0 +1,290 @@
+// Package awskms is billet's client for the three AWS KMS operations a sealing key
+// held in KMS needs (#1024): GenerateDataKey, Encrypt and Decrypt, with a symmetric
+// key, under an encryption context that binds each data key to where it belongs.
+//
+// THREE OPERATIONS AND NO OTHER. A deployment's role may be granted exactly these on
+// one key (Actions), so nothing here describes, lists, enables or schedules a key:
+// what a key is, billet proves by using it (GenerateDataKey, then Decrypt of what it
+// answered), never by asking about it.
+//
+// THE PLAINTEXT IS A KEY. GenerateDataKey and Decrypt answer a data key's bytes, and
+// Encrypt is asked to seal one: the bytes are held two pointers deep in Plaintext,
+// which redacts itself, and an error from a call whose request or answer carried them
+// says only AWS's code, never a message composed from either.
+//
+// THE ENCRYPTION CONTEXT IS NOT SECRET. AWS logs it in the clear in CloudTrail (read
+// 2026-12-01, docs.aws.amazon.com/kms/latest/developerguide/encrypt_context.html), so
+// a caller binds only names that are not secret, never a value.
+//
+// IT IS NOT REACHABLE FROM THE LEDGER'S WRITERS (depguard's `ledgerwriters`): a KMS
+// call inside a ledger transaction would hold the single writer slot across a network
+// round trip, which is why a data key is wrapped before the transaction that records
+// it begins (#1058).
+package awskms
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"slices"
+	"strings"
+
+	"github.com/junioryono/billet/internal/awscreds"
+	"github.com/junioryono/billet/internal/awsjson"
+)
+
+const (
+	service      = "kms"
+	targetPrefix = "TrentService."
+
+	// DataKeyLen is the length of every data key billet asks KMS for: AES-256.
+	DataKeyLen = 32
+)
+
+// Actions is every KMS action billet calls, and so the whole of the grant a key held
+// in KMS needs; the IAM billet renders for it is built from this list.
+var Actions = []string{"kms:Encrypt", "kms:Decrypt", "kms:GenerateDataKey"}
+
+var (
+	// ErrWrongCiphertext means KMS refused a ciphertext as not one the key sealed
+	// under this encryption context (InvalidCiphertextException), or the key named as
+	// not the one that sealed it (IncorrectKeyException): a proved no.
+	ErrWrongCiphertext = errors.New("awskms: the ciphertext is not one this key sealed for this place")
+	// ErrKeyUnusable means KMS refused because of the key itself: disabled, pending
+	// deletion or otherwise in a state the operation does not allow, not found, or not
+	// a key for encryption.
+	ErrKeyUnusable = errors.New("awskms: the key cannot be used")
+)
+
+// Client calls KMS in one region.
+//
+//nolint:recvcheck // The redaction methods take a value receiver for the reason awsjson.Client's do; every other method needs the pointer.
+type Client struct {
+	api      *awsjson.Client
+	endpoint string
+	region   string
+}
+
+// New builds a client for one region.
+//
+// THE ENDPOINT IS DERIVED AND NOT CONFIGURABLE, for awsssm's reason: an override
+// would be a way to send a deployment's data keys to a host of somebody's choosing.
+func New(region string, creds awscreds.Source) *Client {
+	return &Client{
+		api:      awsjson.New("awskms", region, creds),
+		endpoint: awsjson.EndpointFor(service, region),
+		region:   region,
+	}
+}
+
+// String covers %v and %s; the client holds a credential source in an unexported
+// field, which a rendering would otherwise walk into.
+func (c Client) String() string { return "awskms.Client{endpoint=" + c.endpoint + "}" }
+
+// GoString covers %#v.
+func (c Client) GoString() string { return c.String() }
+
+// Format catches every verb.
+func (c Client) Format(f fmt.State, _ rune) { fmt.Fprint(f, c.String()) }
+
+// MarshalJSON keeps a client out of anything that serializes it structurally.
+func (c Client) MarshalJSON() ([]byte, error) { return json.Marshal(c.String()) }
+
+// LogValue is the slog-safe rendering.
+func (c Client) LogValue() slog.Value { return slog.StringValue(c.String()) }
+
+// RegionOf is the region a key's ARN names, which is the region its client calls.
+// Only a key ARN is accepted, never an alias or a bare id: the ARN is what the ledger
+// records and what the role's grant names.
+func RegionOf(keyARN string) (string, error) {
+	parts := strings.SplitN(keyARN, ":", 6)
+	if len(parts) != 6 || parts[0] != "arn" || parts[1] == "" || parts[2] != service || parts[3] == "" ||
+		parts[4] == "" || !strings.HasPrefix(parts[5], "key/") || len(parts[5]) == len("key/") {
+		return "", fmt.Errorf("awskms: %q is not a KMS key ARN (arn:<partition>:kms:<region>:<account>:key/<id>)",
+			keyARN)
+	}
+
+	return parts[3], nil
+}
+
+// Plaintext is a data key's bytes as KMS answered them. It redacts itself on every
+// rendering path, and its bytes are two pointers deep, so a rendering with its
+// methods turned off shows an address (as sealing.Key's are, and for its reason).
+type Plaintext struct{ p **[]byte }
+
+func newPlaintext(b []byte) Plaintext {
+	c := slices.Clone(b)
+	p := &c
+
+	return Plaintext{p: &p}
+}
+
+// Reveal is a copy of the bytes.
+func (p Plaintext) Reveal() []byte {
+	if p.p == nil || *p.p == nil {
+		return nil
+	}
+
+	return slices.Clone(**p.p)
+}
+
+// Len is the number of bytes, which is not secret.
+func (p Plaintext) Len() int {
+	if p.p == nil || *p.p == nil {
+		return 0
+	}
+
+	return len(**p.p)
+}
+
+const redactedPlaintext = "[redacted data key]"
+
+// String covers %v and %s.
+func (Plaintext) String() string { return redactedPlaintext }
+
+// GoString covers %#v.
+func (Plaintext) GoString() string { return redactedPlaintext }
+
+// Format covers every other verb.
+func (Plaintext) Format(f fmt.State, _ rune) {
+	//nolint:errcheck // fmt.State has no error channel; a failed write is the caller's output problem.
+	io.WriteString(f, redactedPlaintext)
+}
+
+// MarshalJSON renders the redaction.
+func (Plaintext) MarshalJSON() ([]byte, error) { return json.Marshal(redactedPlaintext) }
+
+// MarshalText renders the redaction.
+func (Plaintext) MarshalText() ([]byte, error) { return []byte(redactedPlaintext), nil }
+
+// LogValue is the slog-safe rendering.
+func (Plaintext) LogValue() slog.Value { return slog.StringValue(redactedPlaintext) }
+
+// GenerateDataKey asks KMS for a new AES-256 data key under keyARN, bound to
+// encryptionContext, and answers its plaintext and the ciphertext KMS will open again.
+func (c *Client) GenerateDataKey(ctx context.Context, keyARN string, encryptionContext map[string]string) (
+	Plaintext, []byte, error,
+) {
+	var out struct {
+		CiphertextBlob []byte `json:"CiphertextBlob"`
+		Plaintext      []byte `json:"Plaintext"`
+		KeyID          string `json:"KeyId"`
+	}
+
+	in := map[string]any{"KeyId": keyARN, "KeySpec": "AES_256", "EncryptionContext": encryptionContext}
+
+	if err := c.call(ctx, "GenerateDataKey", keyARN, in, &out); err != nil {
+		return Plaintext{}, nil, err
+	}
+
+	plaintext := newPlaintext(out.Plaintext)
+	clear(out.Plaintext)
+
+	if plaintext.Len() != DataKeyLen || len(out.CiphertextBlob) == 0 {
+		return Plaintext{}, nil, fmt.Errorf("awskms: GenerateDataKey answered a %d-byte key and a %d-byte "+
+			"ciphertext, not a %d-byte key and its ciphertext", plaintext.Len(), len(out.CiphertextBlob), DataKeyLen)
+	}
+
+	if out.KeyID != keyARN {
+		return Plaintext{}, nil, fmt.Errorf("awskms: GenerateDataKey answered for key %q, not %q", out.KeyID, keyARN)
+	}
+
+	return plaintext, out.CiphertextBlob, nil
+}
+
+// Encrypt seals plaintext under keyARN, bound to encryptionContext.
+func (c *Client) Encrypt(ctx context.Context, keyARN string, plaintext Plaintext,
+	encryptionContext map[string]string,
+) ([]byte, error) {
+	var out struct {
+		CiphertextBlob []byte `json:"CiphertextBlob"`
+		KeyID          string `json:"KeyId"`
+	}
+
+	body := plaintext.Reveal()
+	defer clear(body)
+
+	in := map[string]any{"KeyId": keyARN, "Plaintext": body, "EncryptionContext": encryptionContext}
+
+	if err := c.call(ctx, "Encrypt", keyARN, in, &out); err != nil {
+		return nil, err
+	}
+
+	if len(out.CiphertextBlob) == 0 {
+		return nil, errors.New("awskms: Encrypt answered no ciphertext")
+	}
+
+	if out.KeyID != keyARN {
+		return nil, fmt.Errorf("awskms: Encrypt answered for key %q, not %q", out.KeyID, keyARN)
+	}
+
+	return out.CiphertextBlob, nil
+}
+
+// Decrypt opens ciphertext sealed under keyARN for encryptionContext. keyARN is
+// always named, so a ciphertext another key sealed is refused (IncorrectKeyException)
+// rather than opened by whichever key it names.
+func (c *Client) Decrypt(ctx context.Context, keyARN string, ciphertext []byte,
+	encryptionContext map[string]string,
+) (Plaintext, error) {
+	var out struct {
+		Plaintext []byte `json:"Plaintext"`
+		KeyID     string `json:"KeyId"`
+	}
+
+	in := map[string]any{"KeyId": keyARN, "CiphertextBlob": ciphertext, "EncryptionContext": encryptionContext}
+
+	if err := c.call(ctx, "Decrypt", keyARN, in, &out); err != nil {
+		return Plaintext{}, err
+	}
+
+	plaintext := newPlaintext(out.Plaintext)
+	clear(out.Plaintext)
+
+	if out.KeyID != keyARN {
+		return Plaintext{}, fmt.Errorf("awskms: Decrypt answered for key %q, not %q", out.KeyID, keyARN)
+	}
+
+	return plaintext, nil
+}
+
+// call invokes one action and reduces its error to what is safe to say and what it
+// means: a proved no (ErrWrongCiphertext), the key's own refusal (ErrKeyUnusable), or
+// anything else, which says nothing about the ciphertext or the key and is never read
+// as either (a denial, a throttle, a timeout, a 5xx).
+func (c *Client) call(ctx context.Context, action, keyARN string, in, out any) error {
+	err := c.api.Invoke(ctx, c.endpoint, service, targetPrefix+action, action, in, out, awsjson.Retryable)
+	if err == nil {
+		return nil
+	}
+
+	cause := redactedCause(err)
+
+	code, _ := awsjson.CodeOf(err)
+	switch code {
+	case "InvalidCiphertextException", "IncorrectKeyException":
+		return fmt.Errorf("%w: %s under %s: %w", ErrWrongCiphertext, action, keyARN, cause)
+	case "DisabledException", "KMSInvalidStateException", "NotFoundException", "InvalidKeyUsageException":
+		return fmt.Errorf("%w: %s under %s: %w", ErrKeyUnusable, action, keyARN, cause)
+	default:
+		return fmt.Errorf("awskms: %s under %s: %w", action, keyARN, cause)
+	}
+}
+
+// redactedCause reduces an error from a call whose request or answer carried a data
+// key to the parts that cannot have come from either: AWS's code and the status.
+func redactedCause(err error) error {
+	code, ok := awsjson.CodeOf(err)
+	if !ok {
+		// Not an API refusal: a transport failure, a refused redirect, a signature this
+		// client built. None is composed from the request body.
+		return err
+	}
+
+	status, _ := awsjson.StatusOf(err)
+
+	return &awsjson.APIError{Service: "awskms", Code: code, Status: status}
+}

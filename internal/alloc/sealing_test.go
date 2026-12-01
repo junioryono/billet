@@ -116,7 +116,7 @@ func rewrapAll(t *testing.T, a *Allocator, ring sealing.Ring, toID string) ([]Da
 	rewrapped := make(map[string]string, len(read))
 
 	for _, dk := range read {
-		to, err := ring.RewrapDataKey(placeOf(dk), dk.Wrapped, toID)
+		to, err := ring.RewrapDataKey(t.Context(), placeOf(dk), dk.Wrapped, toID)
 		if err != nil {
 			t.Fatalf("re-wrap %s: %v", dk.ID, err)
 		}
@@ -143,7 +143,7 @@ func prepared(t *testing.T, a *Allocator, ring sealing.Ring, domain, owner strin
 	}
 
 	p := DataKey{ID: id, Domain: domain, Owner: owner, KeyID: keyID}
-	p.Wrapped, err = ring.WrapNewDataKey(placeOf(p))
+	p.Wrapped, err = ring.WrapNewDataKey(t.Context(), placeOf(p))
 
 	return p, err
 }
@@ -178,7 +178,7 @@ func sealFor(t *testing.T, a *Allocator, ring sealing.Ring, domain, owner, value
 	place := sealing.ValuePlace{Domain: sealing.Domain(domain), Owner: owner, DataKeyID: dk.ID,
 		Fields: []sealing.Field{{Name: "name", Value: "v"}}}
 
-	sealed, err := ring.SealValue(placeOf(dk), dk.Wrapped, place, sealing.NewValue([]byte(value)))
+	sealed, err := ring.SealValue(t.Context(), placeOf(dk), dk.Wrapped, place, sealing.NewValue([]byte(value)))
 	if err != nil {
 		t.Fatalf("seal: %v", err)
 	}
@@ -191,7 +191,7 @@ func sealFor(t *testing.T, a *Allocator, ring sealing.Ring, domain, owner, value
 
 		place.DataKeyID = now.ID
 
-		v, err := ring.OpenValue(placeOf(now), now.Wrapped, place, sealed)
+		v, err := ring.OpenValue(t.Context(), placeOf(now), now.Wrapped, place, sealed)
 
 		return string(v.Reveal()), err
 	}

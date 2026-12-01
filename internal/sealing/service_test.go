@@ -1,0 +1,244 @@
+package sealing_test
+
+import (
+	"context"
+	"errors"
+	"maps"
+	"path/filepath"
+	"strconv"
+	"sync"
+	"testing"
+
+	"github.com/junioryono/billet/internal/sealing"
+)
+
+// fakeService is a key-management service that, like KMS, opens a wrapping only under
+// the key and for exactly the binding it was made for, and records every binding it is
+// handed.
+type fakeService struct {
+	mu       sync.Mutex
+	wrapped  map[string]serviceWrapping
+	bindings []map[string]string
+	refuse   error
+}
+
+type serviceWrapping struct {
+	ref     string
+	dek     sealing.Key
+	binding map[string]string
+}
+
+func newService() *fakeService { return &fakeService{wrapped: map[string]serviceWrapping{}} }
+
+func (f *fakeService) store(ref string, dek sealing.Key, binding map[string]string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.bindings = append(f.bindings, maps.Clone(binding))
+	token := "wrapped-" + strconv.Itoa(len(f.wrapped))
+	f.wrapped[token] = serviceWrapping{ref: ref, dek: dek, binding: maps.Clone(binding)}
+
+	return token
+}
+
+func (f *fakeService) NewDataKey(_ context.Context, ref string, binding map[string]string) (sealing.Key, string,
+	error,
+) {
+	if f.refuse != nil {
+		return sealing.Key{}, "", f.refuse
+	}
+
+	dek, err := sealing.NewKey()
+	if err != nil {
+		return sealing.Key{}, "", err
+	}
+
+	return dek, f.store(ref, dek, binding), nil
+}
+
+func (f *fakeService) Wrap(_ context.Context, ref string, dek sealing.Key, binding map[string]string) (string,
+	error,
+) {
+	if f.refuse != nil {
+		return "", f.refuse
+	}
+
+	return f.store(ref, dek, binding), nil
+}
+
+func (f *fakeService) Unwrap(_ context.Context, ref, wrapped string, binding map[string]string) (sealing.Key, error) {
+	if f.refuse != nil {
+		return sealing.Key{}, f.refuse
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.bindings = append(f.bindings, maps.Clone(binding))
+
+	w, ok := f.wrapped[wrapped]
+	if !ok || w.ref != ref || !maps.Equal(w.binding, binding) {
+		return sealing.Key{}, sealing.ErrWrongKey
+	}
+
+	return w.dek, nil
+}
+
+const remoteRef = "arn:aws:kms:us-west-2:000000000000:key/remote"
+
+// remoteRing is a ring over dir whose key remoteID is held in service, and every other
+// key in a file the ledger fingerprinted, with how many times its locator was asked.
+func remoteRing(dir, remoteID string, local map[string]sealing.Key, service sealing.KeyService) (sealing.Ring,
+	*int,
+) {
+	asked := 0
+	ring := sealing.NewRing(filepath.Dir(dir), deployment, recorded(local)).WithService(service,
+		func(id string) (string, bool, error) {
+			asked++
+
+			if id == remoteID {
+				return remoteRef, true, nil
+			}
+
+			return "", false, nil
+		})
+
+	return ring, &asked
+}
+
+// A KEY HELD IN A SERVICE WRAPS, SEALS AND OPENS THROUGH IT, binding the data key's
+// whole place, and a value moved to another place does not open.
+func TestAKeyHeldInAServiceSealsThroughIt(t *testing.T) {
+	t.Parallel()
+
+	service := newService()
+	remoteID := "cccccccccccccccccccccccccccccccc"
+	ring, asked := remoteRing(sealing.Dir(t.TempDir()), remoteID, nil, service)
+	dk := dataKeyOf(remoteID)
+
+	wrapped, err := ring.WrapNewDataKey(t.Context(), dk)
+	if err != nil {
+		t.Fatalf("WrapNewDataKey: %v", err)
+	}
+
+	want := map[string]string{
+		"billet": "sealed-dek/1", "deployment": deployment, "domain": string(dk.Domain), "owner": dk.Owner,
+		"data_key": dk.DataKeyID, "key": remoteID,
+	}
+
+	if !maps.Equal(service.bindings[0], want) {
+		t.Errorf("the service was handed %v, want %v", service.bindings[0], want)
+	}
+
+	sealed, err := ring.SealValue(t.Context(), dk, wrapped, place, sealing.NewValue([]byte("v")))
+	if err != nil {
+		t.Fatalf("SealValue: %v", err)
+	}
+
+	if got, err := ring.OpenValue(t.Context(), dk, wrapped, place, sealed); err != nil || string(got.Reveal()) != "v" {
+		t.Fatalf("OpenValue = %q, %v", got.Reveal(), err)
+	}
+
+	// EVERY FIELD OF THE PLACE IS BOUND: the service refuses a data key asked for
+	// under another owner, domain or id.
+	for name, moved := range map[string]func(sealing.DataKeyPlace) sealing.DataKeyPlace{
+		"another owner":  func(p sealing.DataKeyPlace) sealing.DataKeyPlace { p.Owner = "repository:43"; return p },
+		"another domain": func(p sealing.DataKeyPlace) sealing.DataKeyPlace { p.Domain = sealing.DomainBrowserContexts; return p },
+		"another id": func(p sealing.DataKeyPlace) sealing.DataKeyPlace {
+			p.DataKeyID = "dddddddddddddddddddddddddddddddd"
+			return p
+		},
+	} {
+		other := moved(dk)
+		otherPlace := place
+		otherPlace.Domain, otherPlace.Owner, otherPlace.DataKeyID = other.Domain, other.Owner, other.DataKeyID
+
+		if _, err := ring.OpenValue(t.Context(), other, wrapped, otherPlace, sealed); !errors.Is(err,
+			sealing.ErrWrongKey) {
+			t.Errorf("%s: %v, want ErrWrongKey", name, err)
+		}
+	}
+
+	// WHERE A KEY IS HELD IS ASKED ONCE: it never changes.
+	if *asked != 1 {
+		t.Errorf("the locator was asked %d times for one key, want once", *asked)
+	}
+}
+
+// A ROTATION MOVES A DATA KEY BETWEEN A FILE AND A SERVICE, either way, and what was
+// sealed opens after it.
+func TestARotationMovesADataKeyBetweenAFileAndAService(t *testing.T) {
+	t.Parallel()
+
+	dir, localID, k := installed(t)
+	service := newService()
+	remoteID := "cccccccccccccccccccccccccccccccc"
+	ring, _ := remoteRing(dir, remoteID, map[string]sealing.Key{localID: k}, service)
+
+	wrapped, err := ring.WrapNewDataKey(t.Context(), dataKeyOf(localID))
+	if err != nil {
+		t.Fatalf("WrapNewDataKey: %v", err)
+	}
+
+	sealed, err := ring.SealValue(t.Context(), dataKeyOf(localID), wrapped, place, sealing.NewValue([]byte("kept")))
+	if err != nil {
+		t.Fatalf("SealValue: %v", err)
+	}
+
+	toRemote, err := ring.RewrapDataKey(t.Context(), dataKeyOf(localID), wrapped, remoteID)
+	if err != nil {
+		t.Fatalf("re-wrap into the service: %v", err)
+	}
+
+	if got, err := ring.OpenValue(t.Context(), dataKeyOf(remoteID), toRemote, place, sealed); err != nil ||
+		string(got.Reveal()) != "kept" {
+		t.Errorf("after the rotation into the service: %q, %v", got.Reveal(), err)
+	}
+
+	back, err := ring.RewrapDataKey(t.Context(), dataKeyOf(remoteID), toRemote, localID)
+	if err != nil {
+		t.Fatalf("re-wrap out of the service: %v", err)
+	}
+
+	if got, err := ring.OpenValue(t.Context(), dataKeyOf(localID), back, place, sealed); err != nil ||
+		string(got.Reveal()) != "kept" {
+		t.Errorf("after the rotation out of the service: %q, %v", got.Reveal(), err)
+	}
+}
+
+// A SERVICE'S REFUSAL IS ITS OWN, never read as a key file's: a ring that refuses
+// local keys (the store identity backend) still opens through its service, and a key
+// the locator says is remote, with no service, is refused rather than read from a file.
+func TestAServiceIsAskedForItsKeysAndOnlyThose(t *testing.T) {
+	t.Parallel()
+
+	remoteID := "cccccccccccccccccccccccccccccccc"
+	service := newService()
+	why := errors.New("local keys are refused here")
+
+	refused := sealing.NewRefusedRing(t.TempDir(), deployment, why).WithService(service,
+		func(id string) (string, bool, error) { return remoteRef, id == remoteID, nil })
+
+	if _, err := refused.WrapNewDataKey(t.Context(), dataKeyOf(remoteID)); err != nil {
+		t.Errorf("a remote key on a ring that refuses local ones: %v", err)
+	}
+
+	if _, err := refused.WrapNewDataKey(t.Context(), dataKeyOf("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")); !errors.Is(err,
+		why) {
+		t.Errorf("a local key on a ring that refuses them: %v, want the refusal", err)
+	}
+
+	unserved := sealing.NewRing(t.TempDir(), deployment, nil).WithService(nil,
+		func(string) (string, bool, error) { return remoteRef, true, nil })
+
+	if _, err := unserved.WrapNewDataKey(t.Context(), dataKeyOf(remoteID)); !errors.Is(err, sealing.ErrKeyAbsent) {
+		t.Errorf("a remote key with no service: %v, want ErrKeyAbsent", err)
+	}
+
+	service.refuse = errors.New("the service cannot tell")
+
+	if _, err := refused.WrapNewDataKey(t.Context(), dataKeyOf(remoteID)); err == nil ||
+		errors.Is(err, sealing.ErrKeyAbsent) {
+		t.Errorf("a service that cannot tell: %v, want its own error, never absence", err)
+	}
+}

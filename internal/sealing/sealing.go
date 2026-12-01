@@ -28,6 +28,7 @@ package sealing
 
 import (
 	"bytes"
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/hmac"
@@ -64,6 +65,16 @@ const KeyLen = 32
 // one pointer to an array, slice, struct or map, and never a second (measured
 // 2026-12-01, the pinned toolchain).
 type Key struct{ b **[KeyLen]byte }
+
+// KeyFromBytes is a key of raw's 32 bytes, as a key-management service answered them;
+// raw is not kept.
+func KeyFromBytes(raw []byte) (Key, error) {
+	if len(raw) != KeyLen {
+		return Key{}, fmt.Errorf("sealing: a key is %d bytes, not %d", KeyLen, len(raw))
+	}
+
+	return keyFrom(raw), nil
+}
 
 // NewKey draws a key from the system's random source.
 func NewKey() (Key, error) {
@@ -684,6 +695,26 @@ func OpenValue(dek Key, deployment string, place ValuePlace, sealed string) (Val
 // (Fingerprint): what a ring holds every key file to before it uses the key.
 type Fingerprints func(id string) (string, error)
 
+// KeyService is a key-management service holding key-encryption keys billet never
+// sees (the AWS KMS provider), each named by its reference there. binding is a data
+// key's place as named fields (the service binds it as its encryption context), and
+// wrapped is the service's ciphertext as text. Every call may reach a network, so none
+// is made inside a ledger transaction.
+type KeyService interface {
+	// NewDataKey asks the service for a new data key under ref, bound to binding, and
+	// answers it and its wrapping.
+	NewDataKey(ctx context.Context, ref string, binding map[string]string) (Key, string, error)
+	// Wrap wraps dek under ref, bound to binding.
+	Wrap(ctx context.Context, ref string, dek Key, binding map[string]string) (string, error)
+	// Unwrap opens a data key wrapped under ref for binding.
+	Unwrap(ctx context.Context, ref, wrapped string, binding map[string]string) (Key, error)
+}
+
+// Locator answers where a key-encryption key is held: in a key service, by its
+// reference there (remote), or in a file under the identity directory. A key's place
+// never changes, so a ring asks once.
+type Locator func(id string) (ref string, remote bool, err error)
+
 // Ring is the key-encryption keys one process holds, read from an identity
 // directory's key files when first asked for.
 //
@@ -711,6 +742,18 @@ type ringState struct {
 	// refused, when set, is the answer to every key asked of the ring, before any
 	// file is read and whatever fingerprint was stated.
 	refused error
+
+	// service holds the keys the ledger records in a key-management service, found by
+	// locate; with no locate, every key is a file.
+	service KeyService
+	locate  Locator
+	located map[string]location
+}
+
+// location is where a key is held, as its locator answered.
+type location struct {
+	ref    string
+	remote bool
 }
 
 // NewRing is the ring of the keys under identityDir, for deployment, holding each
@@ -718,7 +761,49 @@ type ringState struct {
 // whose fingerprint was stated (Expect) is held: nothing is held to itself alone.
 func NewRing(identityDir, deployment string, expect Fingerprints) Ring {
 	return Ring{&ringState{deployment: deployment, dir: Dir(identityDir), expect: expect, keys: map[string]Key{},
-		stated: map[string]string{}}}
+		stated: map[string]string{}, located: map[string]location{}}}
+}
+
+// WithService gives the ring the key-management service that holds the keys locate
+// says are remote. A key file the ring would refuse (NewRefusedRing) stays refused;
+// a remote key is not a file, and is the service's to answer.
+func (r Ring) WithService(service KeyService, locate Locator) Ring {
+	r.mu.Lock()
+	r.service, r.locate = service, locate
+	r.mu.Unlock()
+
+	return r
+}
+
+// where is where a key is held: a file unless the ring was given a locator that says
+// otherwise.
+func (r Ring) where(id string) (location, error) {
+	r.mu.Lock()
+	at, ok := r.located[id]
+	locate := r.locate
+	r.mu.Unlock()
+
+	if ok || locate == nil {
+		return at, nil
+	}
+
+	ref, remote, err := locate(id)
+	if err != nil {
+		return location{}, fmt.Errorf("sealing: where key %s is held: %w", id, err)
+	}
+
+	at = location{ref: ref, remote: remote}
+
+	if remote && (ref == "" || r.service == nil) {
+		return location{}, fmt.Errorf("%w: key %s is held in a key-management service this ring was not given",
+			ErrKeyAbsent, id)
+	}
+
+	r.mu.Lock()
+	r.located[id] = at
+	r.mu.Unlock()
+
+	return at, nil
 }
 
 // NewRefusedRing is a ring that holds no key: every key asked of it is answered with
@@ -809,12 +894,24 @@ func (r Ring) read(id string) (Key, error) {
 // WrapNewDataKey draws a data key and wraps it under the key-encryption key the
 // place names, for the ring's deployment.
 //
-// THE KEY'S FILE IS READ AGAIN, never answered from what the ring holds: a new data
-// key is wrapped only under a key whose file is here now, so nothing new is sealed
-// under a key whose only copy went while the ring held it.
-func (r Ring) WrapNewDataKey(place DataKeyPlace) (string, error) {
+// A LOCAL KEY'S FILE IS READ AGAIN, never answered from what the ring holds: a new
+// data key is wrapped only under a key whose file is here now, so nothing new is
+// sealed under a key whose only copy went while the ring held it. A key in a service
+// is asked for a new data key, which it binds to the place.
+func (r Ring) WrapNewDataKey(ctx context.Context, place DataKeyPlace) (string, error) {
 	if err := CheckPlace(place.Domain, place.Owner); err != nil {
 		return "", err
+	}
+
+	at, err := r.where(place.KeyID)
+	if err != nil {
+		return "", err
+	}
+
+	if at.remote {
+		_, wrapped, err := r.service.NewDataKey(ctx, at.ref, dataKeyBinding(r.deployment, place))
+
+		return wrapped, err
 	}
 
 	kek, err := r.read(place.KeyID)
@@ -831,10 +928,10 @@ func (r Ring) WrapNewDataKey(place DataKeyPlace) (string, error) {
 }
 
 // RewrapDataKey opens a data key wrapped for place and wraps it again under the
-// key-encryption key toKeyID, which is all a rotation changes. The new key's file is
-// read again, as WrapNewDataKey's is.
-func (r Ring) RewrapDataKey(place DataKeyPlace, wrapped, toKeyID string) (string, error) {
-	dek, err := r.dataKey(place, wrapped)
+// key-encryption key toKeyID, which is all a rotation changes, between a file and a
+// service either way. A new local key's file is read again, as WrapNewDataKey's is.
+func (r Ring) RewrapDataKey(ctx context.Context, place DataKeyPlace, wrapped, toKeyID string) (string, error) {
+	dek, err := r.dataKey(ctx, place, wrapped)
 	if err != nil {
 		return "", err
 	}
@@ -842,32 +939,57 @@ func (r Ring) RewrapDataKey(place DataKeyPlace, wrapped, toKeyID string) (string
 	to := place
 	to.KeyID = toKeyID
 
-	kek, err := r.read(toKeyID)
+	return r.wrap(ctx, to, dek)
+}
+
+// wrap wraps dek under the key place names: through its service, or under its file
+// read again.
+func (r Ring) wrap(ctx context.Context, place DataKeyPlace, dek Key) (string, error) {
+	at, err := r.where(place.KeyID)
 	if err != nil {
 		return "", err
 	}
 
-	return WrapDataKey(kek, r.deployment, to, dek)
+	if at.remote {
+		return r.service.Wrap(ctx, at.ref, dek, dataKeyBinding(r.deployment, place))
+	}
+
+	kek, err := r.read(place.KeyID)
+	if err != nil {
+		return "", err
+	}
+
+	return WrapDataKey(kek, r.deployment, place, dek)
 }
 
 // SealValue seals v under the data key wrapped for dataKey, for the place.
 //
-// THE KEY-ENCRYPTION KEY'S FILE IS READ AGAIN, as WrapNewDataKey's is: a new value is
-// sealed only under a key whose file is here now and is the key the ledger recorded,
-// never under one the ring held after its only copy went.
-func (r Ring) SealValue(dataKey DataKeyPlace, wrapped string, place ValuePlace,
+// A LOCAL KEY'S FILE IS READ AGAIN, as WrapNewDataKey's is: a new value is sealed only
+// under a key whose file is here now and is the key the ledger recorded, never under
+// one the ring held after its only copy went. A key in a service is asked every time.
+func (r Ring) SealValue(ctx context.Context, dataKey DataKeyPlace, wrapped string, place ValuePlace,
 	v Value,
 ) (string, error) {
 	if !sameOwner(place, dataKey) {
 		return "", errors.New("sealing: a value is sealed only under its own owner's data key")
 	}
 
-	kek, err := r.read(dataKey.KeyID)
+	at, err := r.where(dataKey.KeyID)
 	if err != nil {
 		return "", err
 	}
 
-	dek, err := UnwrapDataKey(kek, r.deployment, dataKey, wrapped)
+	var dek Key
+
+	if at.remote {
+		dek, err = r.service.Unwrap(ctx, at.ref, wrapped, dataKeyBinding(r.deployment, dataKey))
+	} else {
+		var kek Key
+		if kek, err = r.read(dataKey.KeyID); err == nil {
+			dek, err = UnwrapDataKey(kek, r.deployment, dataKey, wrapped)
+		}
+	}
+
 	if err != nil {
 		return "", err
 	}
@@ -876,15 +998,17 @@ func (r Ring) SealValue(dataKey DataKeyPlace, wrapped string, place ValuePlace,
 }
 
 // OpenValue opens a value sealed under the data key wrapped for dataKey, for the
-// place.
-func (r Ring) OpenValue(dataKey DataKeyPlace, wrapped string, place ValuePlace,
+// place. A data key a service wraps is opened by the service every time, never from a
+// copy this process kept, so a key the service no longer opens opens nothing here at
+// once.
+func (r Ring) OpenValue(ctx context.Context, dataKey DataKeyPlace, wrapped string, place ValuePlace,
 	sealed string,
 ) (Value, error) {
 	if !sameOwner(place, dataKey) {
 		return Value{}, ErrWrongKey
 	}
 
-	dek, err := r.dataKey(dataKey, wrapped)
+	dek, err := r.dataKey(ctx, dataKey, wrapped)
 	if err != nil {
 		return Value{}, err
 	}
@@ -898,13 +1022,32 @@ func sameOwner(place ValuePlace, dataKey DataKeyPlace) bool {
 	return place.DataKeyID == dataKey.DataKeyID && place.Domain == dataKey.Domain && place.Owner == dataKey.Owner
 }
 
-func (r Ring) dataKey(place DataKeyPlace, wrapped string) (Key, error) {
+func (r Ring) dataKey(ctx context.Context, place DataKeyPlace, wrapped string) (Key, error) {
+	at, err := r.where(place.KeyID)
+	if err != nil {
+		return Key{}, err
+	}
+
+	if at.remote {
+		return r.service.Unwrap(ctx, at.ref, wrapped, dataKeyBinding(r.deployment, place))
+	}
+
 	kek, err := r.Key(place.KeyID)
 	if err != nil {
 		return Key{}, err
 	}
 
 	return UnwrapDataKey(kek, r.deployment, place, wrapped)
+}
+
+// dataKeyBinding is a data key's place as named fields, the same fields its local
+// wrapping binds (dataKeyAD), for a service to bind as its encryption context: names
+// and ids, none of them secret, because a service may log it in the clear.
+func dataKeyBinding(deployment string, p DataKeyPlace) map[string]string {
+	return map[string]string{
+		"billet": "sealed-dek/1", "deployment": deployment, "domain": string(p.Domain), "owner": p.Owner,
+		"data_key": p.DataKeyID, "key": p.KeyID,
+	}
 }
 
 // String names the ring by where it reads, never by a key.

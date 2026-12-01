@@ -366,19 +366,19 @@ func TestASealedValueOpensOnlyForThePlaceItWasSealedFor(t *testing.T) {
 	ring := sealing.NewRing(filepath.Dir(dir), deployment, recorded(map[string]sealing.Key{keyID: keyKEK}))
 	dk := dataKeyOf(keyID)
 
-	wrapped, err := ring.WrapNewDataKey(dk)
+	wrapped, err := ring.WrapNewDataKey(t.Context(), dk)
 	if err != nil {
 		t.Fatalf("wrap: %v", err)
 	}
 
 	value := sealing.NewValue([]byte("JWT_SECRET_KEY=abc\n"))
 
-	sealed, err := ring.SealValue(dk, wrapped, place, value)
+	sealed, err := ring.SealValue(t.Context(), dk, wrapped, place, value)
 	if err != nil {
 		t.Fatalf("seal: %v", err)
 	}
 
-	opened, err := ring.OpenValue(dk, wrapped, place, sealed)
+	opened, err := ring.OpenValue(t.Context(), dk, wrapped, place, sealed)
 	if err != nil || !bytes.Equal(opened.Reveal(), value.Reveal()) {
 		t.Fatalf("open what was sealed: %v", err)
 	}
@@ -403,7 +403,7 @@ func TestASealedValueOpensOnlyForThePlaceItWasSealedFor(t *testing.T) {
 	}
 
 	for name, p := range swapped {
-		if _, err := ring.OpenValue(dk, wrapped, p, sealed); !errors.Is(err, sealing.ErrWrongKey) {
+		if _, err := ring.OpenValue(t.Context(), dk, wrapped, p, sealed); !errors.Is(err, sealing.ErrWrongKey) {
 			t.Errorf("%s: %v, want ErrWrongKey", name, err)
 		}
 	}
@@ -416,12 +416,12 @@ func TestASealedValueOpensOnlyForThePlaceItWasSealedFor(t *testing.T) {
 	split := place
 	split.Fields = []sealing.Field{{Name: "ab", Value: "c"}}
 
-	sealedJoined, err := ring.SealValue(dk, wrapped, joined, value)
+	sealedJoined, err := ring.SealValue(t.Context(), dk, wrapped, joined, value)
 	if err != nil {
 		t.Fatalf("seal: %v", err)
 	}
 
-	if _, err := ring.OpenValue(dk, wrapped, split, sealedJoined); !errors.Is(err, sealing.ErrWrongKey) {
+	if _, err := ring.OpenValue(t.Context(), dk, wrapped, split, sealedJoined); !errors.Is(err, sealing.ErrWrongKey) {
 		t.Errorf("a field's boundary moved: %v, want ErrWrongKey", err)
 	}
 
@@ -434,16 +434,16 @@ func TestASealedValueOpensOnlyForThePlaceItWasSealedFor(t *testing.T) {
 	keyless := sealing.NewRing(t.TempDir(), deployment, nil)
 
 	for name, p := range map[string]sealing.ValuePlace{"another owner": otherOwner, "another domain": otherDomain} {
-		if _, err := ring.OpenValue(dk, wrapped, p, sealed); !errors.Is(err, sealing.ErrWrongKey) {
+		if _, err := ring.OpenValue(t.Context(), dk, wrapped, p, sealed); !errors.Is(err, sealing.ErrWrongKey) {
 			t.Errorf("%s: %v, want ErrWrongKey", name, err)
 		}
 
 		// Before any key is used: a ring holding no key answers the same.
-		if _, err := keyless.OpenValue(dk, wrapped, p, sealed); !errors.Is(err, sealing.ErrWrongKey) {
+		if _, err := keyless.OpenValue(t.Context(), dk, wrapped, p, sealed); !errors.Is(err, sealing.ErrWrongKey) {
 			t.Errorf("%s, by a ring holding no key: %v, want ErrWrongKey", name, err)
 		}
 
-		if got, err := ring.SealValue(dk, wrapped, p, value); err == nil ||
+		if got, err := ring.SealValue(t.Context(), dk, wrapped, p, value); err == nil ||
 			!strings.Contains(err.Error(), "own owner's data key") {
 			t.Errorf("sealing for %s under this data key: %q, %v, want it refused", name, got, err)
 		}
@@ -451,7 +451,7 @@ func TestASealedValueOpensOnlyForThePlaceItWasSealedFor(t *testing.T) {
 
 	// ANOTHER DEPLOYMENT's ring is refused the key file itself.
 	foreign := sealing.NewRing(filepath.Dir(dir), "fedcba9876543210fedcba9876543210", nil)
-	if _, err := foreign.OpenValue(dk, wrapped, place, sealed); !errors.Is(err, sealing.ErrNotThisDeployment) {
+	if _, err := foreign.OpenValue(t.Context(), dk, wrapped, place, sealed); !errors.Is(err, sealing.ErrNotThisDeployment) {
 		t.Errorf("another deployment's ring: %v, want ErrNotThisDeployment", err)
 	}
 
@@ -463,7 +463,7 @@ func TestASealedValueOpensOnlyForThePlaceItWasSealedFor(t *testing.T) {
 
 	raw[len(raw)/2] ^= 1
 
-	if _, err := ring.OpenValue(dk, wrapped, place, base64.StdEncoding.EncodeToString(raw)); !errors.Is(err,
+	if _, err := ring.OpenValue(t.Context(), dk, wrapped, place, base64.StdEncoding.EncodeToString(raw)); !errors.Is(err,
 		sealing.ErrWrongKey) {
 		t.Errorf("a tampered ciphertext: %v, want ErrWrongKey", err)
 	}
@@ -612,30 +612,30 @@ func TestARotationRewrapsTheDataKeyAndTheValueStillOpens(t *testing.T) {
 
 	from := dataKeyOf(oldID)
 
-	wrapped, err := ring.WrapNewDataKey(from)
+	wrapped, err := ring.WrapNewDataKey(t.Context(), from)
 	if err != nil {
 		t.Fatalf("wrap: %v", err)
 	}
 
-	sealed, err := ring.SealValue(from, wrapped, place, sealing.NewValue([]byte("v")))
+	sealed, err := ring.SealValue(t.Context(), from, wrapped, place, sealing.NewValue([]byte("v")))
 	if err != nil {
 		t.Fatalf("seal: %v", err)
 	}
 
-	rewrapped, err := ring.RewrapDataKey(from, wrapped, newID)
+	rewrapped, err := ring.RewrapDataKey(t.Context(), from, wrapped, newID)
 	if err != nil {
 		t.Fatalf("rewrap: %v", err)
 	}
 
 	to := dataKeyOf(newID)
 
-	opened, err := ring.OpenValue(to, rewrapped, place, sealed)
+	opened, err := ring.OpenValue(t.Context(), to, rewrapped, place, sealed)
 	if err != nil || string(opened.Reveal()) != "v" {
 		t.Fatalf("the value does not open under the rewrapped data key: %v", err)
 	}
 
 	// THE REWRAPPED DATA KEY NAMES ITS NEW KEY: read as the old one's, it refuses.
-	if _, err := ring.OpenValue(from, rewrapped, place, sealed); !errors.Is(err, sealing.ErrWrongKey) {
+	if _, err := ring.OpenValue(t.Context(), from, rewrapped, place, sealed); !errors.Is(err, sealing.ErrWrongKey) {
 		t.Errorf("the rewrapped data key opened as the old key's: %v", err)
 	}
 }
@@ -663,12 +663,12 @@ func TestARingFindsAKeyWrittenAfterItWasMade(t *testing.T) {
 		t.Fatalf("the ring did not read the key written after it was made: %v", err)
 	}
 
-	wrappedBefore, err := ring.WrapNewDataKey(dataKeyOf(id))
+	wrappedBefore, err := ring.WrapNewDataKey(t.Context(), dataKeyOf(id))
 	if err != nil {
 		t.Fatalf("wrap: %v", err)
 	}
 
-	sealedBefore, err := ring.SealValue(dataKeyOf(id), wrappedBefore, place, sealing.NewValue([]byte("before")))
+	sealedBefore, err := ring.SealValue(t.Context(), dataKeyOf(id), wrappedBefore, place, sealing.NewValue([]byte("before")))
 	if err != nil {
 		t.Fatalf("seal: %v", err)
 	}
@@ -684,15 +684,15 @@ func TestARingFindsAKeyWrittenAfterItWasMade(t *testing.T) {
 		t.Errorf("a key the ring held was read again: %v", err)
 	}
 
-	if _, err := ring.WrapNewDataKey(dataKeyOf(id)); !errors.Is(err, sealing.ErrKeyAbsent) {
+	if _, err := ring.WrapNewDataKey(t.Context(), dataKeyOf(id)); !errors.Is(err, sealing.ErrKeyAbsent) {
 		t.Errorf("a new data key under a key whose file has gone: %v, want ErrKeyAbsent", err)
 	}
 
-	if _, err := ring.OpenValue(dataKeyOf(id), wrappedBefore, place, sealedBefore); err != nil {
+	if _, err := ring.OpenValue(t.Context(), dataKeyOf(id), wrappedBefore, place, sealedBefore); err != nil {
 		t.Errorf("a value sealed before the file went: %v, want it opened", err)
 	}
 
-	if _, err := ring.SealValue(dataKeyOf(id), wrappedBefore, place,
+	if _, err := ring.SealValue(t.Context(), dataKeyOf(id), wrappedBefore, place,
 		sealing.NewValue([]byte("after"))); !errors.Is(err, sealing.ErrKeyAbsent) {
 		t.Errorf("a new value under a key whose file has gone: %v, want ErrKeyAbsent", err)
 	}
@@ -1139,7 +1139,7 @@ func TestARefusedRingHoldsNoKey(t *testing.T) {
 			t.Errorf("%s: Key = %v, want the refusal", name, err)
 		}
 
-		if _, err := r.WrapNewDataKey(dataKeyOf(id)); err == nil {
+		if _, err := r.WrapNewDataKey(t.Context(), dataKeyOf(id)); err == nil {
 			t.Errorf("%s: a new data key was wrapped", name)
 		}
 	}

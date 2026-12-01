@@ -201,7 +201,11 @@ type Client struct {
 
 	http   *http.Client
 	region string
-	creds  awscreds.Source
+	// creds is two pointers deep: fmt's refusal of a verb that does not fit prints the
+	// value it refused, following one pointer to a struct and never a second, so a
+	// client reached through an unexported field under %t once printed its source's
+	// secret and session token (measured 2026-12-01, the pinned toolchain).
+	creds **awscreds.Source
 
 	// Now is time.Now, replaceable so a test can pin a signature.
 	Now func() time.Time
@@ -246,7 +250,7 @@ func New(name, region string, creds awscreds.Source) *Client {
 		name:   name,
 		http:   &http.Client{Timeout: APITimeout},
 		region: region,
-		creds:  creds,
+		creds:  boxCreds(creds),
 	}
 }
 
@@ -267,10 +271,23 @@ func (c *Client) Region() string { return c.region }
 // one thing a caller has to check before the first signed call: a typed nil
 // satisfies the interface, passes a plain `== nil`, and dereferences on a path
 // that is already holding leases.
-func (c *Client) CredentialSource() awscreds.Source { return c.creds }
+func (c *Client) CredentialSource() awscreds.Source {
+	if c.creds == nil || *c.creds == nil {
+		return nil
+	}
+
+	return **c.creds
+}
 
 // SetCredentials replaces the credential source.
-func (c *Client) SetCredentials(src awscreds.Source) { c.creds = src }
+func (c *Client) SetCredentials(src awscreds.Source) { c.creds = boxCreds(src) }
+
+// boxCreds holds a credential source two pointers deep.
+func boxCreds(src awscreds.Source) **awscreds.Source {
+	p := &src
+
+	return &p
+}
 
 // Invoke issues one action against one endpoint and unmarshals the response.
 //
@@ -367,7 +384,12 @@ func (c *Client) attempt(
 	// value from being two separate derivations.
 	req.ContentLength = int64(len(body))
 
-	creds, err := c.creds.Credentials(ctx)
+	src := c.CredentialSource()
+	if src == nil {
+		return nil, errors.New(c.name + ": no credential source")
+	}
+
+	creds, err := src.Credentials(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("%s: resolve aws credentials: %w", c.name, err)
 	}

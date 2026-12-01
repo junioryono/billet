@@ -376,7 +376,7 @@ func TestARingUnderTheStoreIdentityBackendHoldsNoKey(t *testing.T) {
 			err)
 	}
 
-	if _, err := ring.WrapNewDataKey(sealing.DataKeyPlace{Domain: sealing.DomainBrowserContexts, Owner: "context:1",
+	if _, err := ring.WrapNewDataKey(t.Context(), sealing.DataKeyPlace{Domain: sealing.DomainBrowserContexts, Owner: "context:1",
 		DataKeyID: strings.Repeat("d", 32), KeyID: id}); !errors.Is(err, ErrSealingKeysNotHere) {
 		t.Errorf("a new data key under the store identity backend: %v, want ErrSealingKeysNotHere", err)
 	}

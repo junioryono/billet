@@ -124,3 +124,32 @@ func marshal(t *testing.T, v any) string {
 
 	return string(body)
 }
+
+// A VERB THAT DOES NOT FIT turns every method off, and fmt's refusal prints the value it
+// refused following one pointer to a struct: a client held in an unexported field, or
+// by pointer there, shows no credential, because the source is two pointers deep.
+func TestARefusedVerbShowsNoCredential(t *testing.T) {
+	c := New("codebuild", "us-west-2", storedCreds{secret: theSecret, token: theToken})
+
+	hidden := struct {
+		v Client
+		p *Client
+	}{*c, c}
+
+	for _, bad := range []string{"%t", "%p", "%w", "%z"} {
+		for name, got := range map[string]string{
+			"value": fmt.Sprintf(bad, *c), "pointer": fmt.Sprintf(bad, c), "unexported fields": fmt.Sprintf(bad, hidden),
+			"error": fmt.Errorf(bad, hidden).Error(),
+		} {
+			for _, secret := range []string{theSecret, theToken} {
+				if strings.Contains(got, secret) {
+					t.Errorf("%s of the %s leaked a credential: %s", bad, name, got)
+				}
+			}
+		}
+	}
+
+	if src, ok := c.CredentialSource().(storedCreds); !ok || src.secret != theSecret {
+		t.Errorf("the client no longer holds its source: %#v", c.CredentialSource())
+	}
+}

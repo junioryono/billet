@@ -345,7 +345,7 @@ func RotateSealingKey(ctx context.Context, a *alloc.Allocator, ring sealing.Ring
 	for i := range read {
 		dk := &read[i]
 
-		to, err := ring.RewrapDataKey(dataKeyPlace(*dk), dk.Wrapped, id)
+		to, err := ring.RewrapDataKey(ctx, dataKeyPlace(*dk), dk.Wrapped, id)
 		if err != nil {
 			return id, 0, []string{id}, unnamed(fmt.Errorf("re-wrap data key %s from key %s: %w", dk.ID, dk.KeyID,
 				err))
@@ -399,7 +399,7 @@ func DataKeyFor(ctx context.Context, a *alloc.Allocator, ring sealing.Ring, doma
 
 		p := alloc.DataKey{ID: id, Domain: string(domain), Owner: owner, KeyID: keyID}
 
-		if p.Wrapped, err = ring.WrapNewDataKey(dataKeyPlace(p)); err != nil {
+		if p.Wrapped, err = ring.WrapNewDataKey(ctx, dataKeyPlace(p)); err != nil {
 			return alloc.DataKey{}, fmt.Errorf("make %s %s's data key: %w", domain, owner, err)
 		}
 

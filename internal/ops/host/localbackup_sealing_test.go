@@ -68,7 +68,7 @@ func sealedSecret(t *testing.T, f backupFixture, value string) (string, sealedVa
 		t.Fatalf("DataKeyFor: %v", err)
 	}
 
-	sealed, err := ring.SealValue(dataKeyPlaceOf(dk), dk.Wrapped, sealedPlace(owner, dk.ID),
+	sealed, err := ring.SealValue(t.Context(), dataKeyPlaceOf(dk), dk.Wrapped, sealedPlace(owner, dk.ID),
 		sealing.NewValue([]byte(value)))
 	if err != nil {
 		t.Fatalf("seal: %v", err)
@@ -98,7 +98,7 @@ func openedOn(t *testing.T, cfgPath, deployment string, v sealedValue) (string, 
 		t.Fatalf("ExistingDataKey: %v", err)
 	}
 
-	opened, err := app.SealingRing(t.Context(), cfg, deployment, a).OpenValue(dataKeyPlaceOf(dk), dk.Wrapped,
+	opened, err := app.SealingRing(t.Context(), cfg, deployment, a).OpenValue(t.Context(), dataKeyPlaceOf(dk), dk.Wrapped,
 		sealedPlace(v.Owner, dk.ID), v.Sealed)
 
 	return string(opened.Reveal()), err
@@ -895,7 +895,7 @@ func TestAShredReachesAnEarlierBackupOnceItsKeyIsDestroyed(t *testing.T) {
 			t.Fatalf("DataKeyFor: %v", err)
 		}
 
-		sealed, err := ring.SealValue(dataKeyPlaceOf(dk), dk.Wrapped, sealedPlace("repository:8888", dk.ID),
+		sealed, err := ring.SealValue(t.Context(), dataKeyPlaceOf(dk), dk.Wrapped, sealedPlace("repository:8888", dk.ID),
 			sealing.NewValue([]byte("kept")))
 		if err != nil {
 			t.Fatalf("seal: %v", err)

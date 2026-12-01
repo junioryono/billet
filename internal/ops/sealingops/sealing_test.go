@@ -128,7 +128,7 @@ func sealOne(t *testing.T, cfgPath, value string) sealedValue {
 		t.Fatalf("DataKeyFor: %v", err)
 	}
 
-	sealed, err := ring.SealValue(dataKeyPlace(dk), dk.Wrapped, testPlace(owner, dk.ID),
+	sealed, err := ring.SealValue(t.Context(), dataKeyPlace(dk), dk.Wrapped, testPlace(owner, dk.ID),
 		sealing.NewValue([]byte(value)))
 	if err != nil {
 		t.Fatalf("seal: %v", err)
@@ -162,7 +162,7 @@ func openStored(t *testing.T, cfgPath string, v sealedValue) (string, error) {
 		t.Fatalf("ExistingDataKey: %v", err)
 	}
 
-	opened, err := app.SealingRing(t.Context(), cfg, keysDeployment, a).OpenValue(dataKeyPlace(dk), dk.Wrapped,
+	opened, err := app.SealingRing(t.Context(), cfg, keysDeployment, a).OpenValue(t.Context(), dataKeyPlace(dk), dk.Wrapped,
 		testPlace(v.Owner, dk.ID), v.Sealed)
 
 	return string(opened.Reveal()), err

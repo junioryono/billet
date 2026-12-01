@@ -1,0 +1,298 @@
+package awskms
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/junioryono/billet/internal/awsjson"
+	"github.com/junioryono/billet/internal/awssig"
+)
+
+const (
+	theSecret = "SECRET-ACCESS-KEY-DO-NOT-LEAK"
+	theToken  = "SESSION-TOKEN-DO-NOT-LEAK"
+	theKey    = "arn:aws:kms:us-west-2:000000000000:key/1234abcd-12ab-34cd-56ef-1234567890ab"
+)
+
+// theDataKey is a data key's bytes no rendering may show.
+var theDataKey = bytes.Repeat([]byte{0xd7}, DataKeyLen)
+
+type storedCreds struct{ secret, token string }
+
+func (c storedCreds) Credentials(context.Context) (awssig.Credentials, error) {
+	return awssig.Credentials{AccessKeyID: "AKIDEXAMPLE", SecretAccessKey: c.secret, SessionToken: c.token}, nil
+}
+
+// fakeKMS records what it was asked and answers what the test told it to.
+type fakeKMS struct {
+	t *testing.T
+
+	targets []string
+	bodies  []map[string]any
+
+	status int
+	reply  string
+}
+
+func (f *fakeKMS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		f.t.Errorf("read the request body: %v", err)
+	}
+
+	var decoded map[string]any
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		f.t.Errorf("the request body is not JSON: %v", err)
+	}
+
+	f.targets = append(f.targets, r.Header.Get("X-Amz-Target"))
+	f.bodies = append(f.bodies, decoded)
+
+	status := f.status
+	if status == 0 {
+		status = http.StatusOK
+	}
+
+	w.WriteHeader(status)
+
+	if _, err := io.WriteString(w, f.reply); err != nil {
+		f.t.Errorf("write the reply: %v", err)
+	}
+}
+
+func newFake(t *testing.T) (*fakeKMS, *Client) {
+	t.Helper()
+
+	f := &fakeKMS{t: t}
+	srv := httptest.NewServer(f)
+	t.Cleanup(srv.Close)
+
+	c := New("us-west-2", storedCreds{secret: theSecret, token: theToken})
+	c.endpoint = srv.URL + "/"
+
+	return f, c
+}
+
+func b64(b []byte) string { return base64.StdEncoding.EncodeToString(b) }
+
+var binding = map[string]string{"billet": "sealed-dek/1", "owner": "repository:7777"}
+
+// EACH CALL NAMES THE KEY AND BINDS THE CONTEXT, and answers what KMS answered.
+func TestEachCallNamesTheKeyAndBindsTheContext(t *testing.T) {
+	t.Parallel()
+
+	f, c := newFake(t)
+	blob := []byte("the-ciphertext")
+
+	f.reply = fmt.Sprintf(`{"CiphertextBlob":%q,"Plaintext":%q,"KeyId":%q}`, b64(blob), b64(theDataKey), theKey)
+
+	plaintext, got, err := c.GenerateDataKey(t.Context(), theKey, binding)
+	if err != nil || !bytes.Equal(plaintext.Reveal(), theDataKey) || !bytes.Equal(got, blob) {
+		t.Fatalf("GenerateDataKey = %d bytes, %q, %v", plaintext.Len(), got, err)
+	}
+
+	f.reply = fmt.Sprintf(`{"CiphertextBlob":%q,"KeyId":%q}`, b64(blob), theKey)
+
+	if got, err := c.Encrypt(t.Context(), theKey, plaintext, binding); err != nil || !bytes.Equal(got, blob) {
+		t.Fatalf("Encrypt = %q, %v", got, err)
+	}
+
+	f.reply = fmt.Sprintf(`{"Plaintext":%q,"KeyId":%q}`, b64(theDataKey), theKey)
+
+	opened, err := c.Decrypt(t.Context(), theKey, blob, binding)
+	if err != nil || !bytes.Equal(opened.Reveal(), theDataKey) {
+		t.Fatalf("Decrypt = %d bytes, %v", opened.Len(), err)
+	}
+
+	wantTargets := []string{"TrentService.GenerateDataKey", "TrentService.Encrypt", "TrentService.Decrypt"}
+	if strings.Join(f.targets, ",") != strings.Join(wantTargets, ",") {
+		t.Errorf("targets %v, want %v", f.targets, wantTargets)
+	}
+
+	for i, body := range f.bodies {
+		if body["KeyId"] != theKey {
+			t.Errorf("%s named key %v, want %s", wantTargets[i], body["KeyId"], theKey)
+		}
+
+		ec, ok := body["EncryptionContext"].(map[string]any)
+		if !ok || ec["owner"] != "repository:7777" || ec["billet"] != "sealed-dek/1" || len(ec) != len(binding) {
+			t.Errorf("%s bound %v, want %v", wantTargets[i], ec, binding)
+		}
+	}
+
+	if f.bodies[0]["KeySpec"] != "AES_256" {
+		t.Errorf("GenerateDataKey asked for %v, want AES_256", f.bodies[0]["KeySpec"])
+	}
+
+	if f.bodies[1]["Plaintext"] != b64(theDataKey) || f.bodies[2]["CiphertextBlob"] != b64(blob) {
+		t.Errorf("Encrypt sent %v and Decrypt %v", f.bodies[1]["Plaintext"], f.bodies[2]["CiphertextBlob"])
+	}
+}
+
+// AN ANSWER FOR ANOTHER KEY, OR A KEY OF ANOTHER LENGTH, IS REFUSED.
+func TestAnAnswerForAnotherKeyIsRefused(t *testing.T) {
+	t.Parallel()
+
+	other := strings.Replace(theKey, "1234abcd", "ffffffff", 1)
+
+	for name, c := range map[string]struct {
+		reply string
+		call  func(*Client) error
+	}{
+		"GenerateDataKey for another key": {
+			fmt.Sprintf(`{"CiphertextBlob":"YQ==","Plaintext":%q,"KeyId":%q}`, b64(theDataKey), other),
+			func(c *Client) error { _, _, err := c.GenerateDataKey(t.Context(), theKey, binding); return err },
+		},
+		"GenerateDataKey of a short key": {
+			fmt.Sprintf(`{"CiphertextBlob":"YQ==","Plaintext":%q,"KeyId":%q}`, b64(theDataKey[:16]), theKey),
+			func(c *Client) error { _, _, err := c.GenerateDataKey(t.Context(), theKey, binding); return err },
+		},
+		"GenerateDataKey with no ciphertext": {
+			fmt.Sprintf(`{"Plaintext":%q,"KeyId":%q}`, b64(theDataKey), theKey),
+			func(c *Client) error { _, _, err := c.GenerateDataKey(t.Context(), theKey, binding); return err },
+		},
+		"Encrypt for another key": {
+			fmt.Sprintf(`{"CiphertextBlob":"YQ==","KeyId":%q}`, other),
+			func(c *Client) error {
+				_, err := c.Encrypt(t.Context(), theKey, newPlaintext(theDataKey), binding)
+				return err
+			},
+		},
+		"Decrypt for another key": {
+			fmt.Sprintf(`{"Plaintext":%q,"KeyId":%q}`, b64(theDataKey), other),
+			func(c *Client) error { _, err := c.Decrypt(t.Context(), theKey, []byte("x"), binding); return err },
+		},
+	} {
+		f, client := newFake(t)
+		f.reply = c.reply
+
+		if err := c.call(client); err == nil {
+			t.Errorf("%s: answered, want it refused", name)
+		} else if strings.Contains(err.Error(), b64(theDataKey)) {
+			t.Errorf("%s: the refusal quoted the data key: %v", name, err)
+		}
+	}
+}
+
+// KMS'S REFUSALS ARE THREE ANSWERS: a proved no for the ciphertext, the key's own
+// refusal, and everything else, which says nothing of either and is never read as
+// one; and none quotes what AWS wrote.
+func TestKMSRefusalsAreThreeAnswers(t *testing.T) {
+	t.Parallel()
+
+	for code, want := range map[string]error{
+		"InvalidCiphertextException": ErrWrongCiphertext,
+		"IncorrectKeyException":      ErrWrongCiphertext,
+		"DisabledException":          ErrKeyUnusable,
+		"KMSInvalidStateException":   ErrKeyUnusable,
+		"NotFoundException":          ErrKeyUnusable,
+		"InvalidKeyUsageException":   ErrKeyUnusable,
+		"AccessDeniedException":      nil,
+		"ThrottlingException":        nil,
+		"KMSInternalException":       nil,
+	} {
+		f, c := newFake(t)
+		f.status = http.StatusBadRequest
+
+		if strings.HasPrefix(code, "KMSInternal") || strings.HasPrefix(code, "Throttling") {
+			f.status = http.StatusInternalServerError
+		}
+
+		f.reply = fmt.Sprintf(`{"__type":%q,"message":"ECHOED %s"}`, code, b64(theDataKey))
+
+		_, err := c.Decrypt(t.Context(), theKey, []byte("x"), binding)
+		if err == nil {
+			t.Fatalf("%s: Decrypt answered", code)
+		}
+
+		if got, ok := awsjson.CodeOf(err); !ok || got != code {
+			t.Errorf("%s: the refusal carries code %q, %v", code, got, ok)
+		}
+
+		switch {
+		case want != nil && !errors.Is(err, want):
+			t.Errorf("%s: %v, want %v", code, err, want)
+		case want == nil && (errors.Is(err, ErrWrongCiphertext) || errors.Is(err, ErrKeyUnusable)):
+			t.Errorf("%s: %v, want neither a proved no nor the key's refusal", code, err)
+		}
+
+		if strings.Contains(err.Error(), "ECHOED") || strings.Contains(err.Error(), b64(theDataKey)) {
+			t.Errorf("%s: the refusal quoted what AWS wrote: %v", code, err)
+		}
+	}
+}
+
+// A KEY IS NAMED BY ITS ARN, and its region is where the client calls.
+func TestAKeyIsNamedByItsARN(t *testing.T) {
+	t.Parallel()
+
+	if region, err := RegionOf(theKey); err != nil || region != "us-west-2" {
+		t.Errorf("RegionOf(%s) = %q, %v", theKey, region, err)
+	}
+
+	for _, bad := range []string{
+		"", "alias/billet", "1234abcd-12ab-34cd-56ef-1234567890ab", "arn:aws:kms:us-west-2:000000000000:alias/billet",
+		"arn:aws:s3:us-west-2:000000000000:key/x", "arn:aws:kms::000000000000:key/x", "arn:aws:kms:us-west-2:000000000000:key/",
+	} {
+		if _, err := RegionOf(bad); err == nil {
+			t.Errorf("RegionOf(%q) answered", bad)
+		}
+	}
+}
+
+// NO RENDERING SHOWS A DATA KEY OR A CREDENTIAL, a verb that does not fit and an
+// unexported field included.
+func TestNoRenderingShowsADataKeyOrACredential(t *testing.T) {
+	t.Parallel()
+
+	_, c := newFake(t)
+	p := newPlaintext(theDataKey)
+
+	hidden := struct {
+		p Plaintext
+		c Client
+	}{p, *c}
+
+	var logged bytes.Buffer
+	slog.New(slog.NewJSONHandler(&logged, nil)).Info("x", "plaintext", p, "client", *c)
+
+	marshalled, err := json.Marshal(struct {
+		P Plaintext
+		C Client
+	}{p, *c})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+
+	decimal := fmt.Sprintf("%v", theDataKey)
+
+	rendered := map[string]string{
+		"%v": fmt.Sprintf("[%v]", p), "%x": fmt.Sprintf("%x", p), "%#v": fmt.Sprintf("%#v", p),
+		"client %+v": fmt.Sprintf("%+v", *c), "json": string(marshalled), "slog": logged.String(),
+	}
+
+	for _, bad := range []string{"%p", "%t", "%w"} {
+		rendered[bad] = fmt.Sprintf(bad, p)
+		rendered[bad+" hidden"] = fmt.Sprintf(bad, hidden)
+		rendered[bad+" error"] = fmt.Errorf(bad, p).Error()
+	}
+
+	for name, out := range rendered {
+		for _, form := range []string{b64(theDataKey), fmt.Sprintf("%x", theDataKey), decimal[1 : len(decimal)-1],
+			theSecret, theToken} {
+			if strings.Contains(out, form) {
+				t.Errorf("%s rendered %q: %s", name, form, out)
+			}
+		}
+	}
+}
