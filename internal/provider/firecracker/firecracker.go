@@ -1386,6 +1386,32 @@ func (p *Provider) jailFor(name string) jail {
 	return jail{base: p.cfg.ChrootBase, execName: p.execName, id: name}
 }
 
+// jailOf is where an existing microVM's jail is, wherever a jailer put it: one started by
+// an earlier Firecracker binary is under that binary's directory, which jailFor does not
+// name. One found is this deployment's by its owner's marker, or refused; one found
+// nowhere is jailFor's, whose reads then find nothing and refuse.
+func (p *Provider) jailOf(name string) (jail, error) {
+	j, found, err := p.findJail(name)
+	if err != nil {
+		return jail{}, err
+	}
+
+	if !found {
+		return p.jailFor(name), nil
+	}
+
+	owner, err := ownerOf(j)
+	if err != nil {
+		return jail{}, fmt.Errorf("firecracker: read which deployment owns %s: %w", j.dir(), err)
+	}
+
+	if owner != p.owner {
+		return jail{}, fmt.Errorf("firecracker: %s is another deployment's", j.dir())
+	}
+
+	return j, nil
+}
+
 // configure places every resource the guest needs, while it is still stopped.
 //
 // THE ORDER IS NOT ARBITRARY. The metadata service has to be configured against a
@@ -1572,22 +1598,34 @@ func metadata(spec provider.Spec) (map[string]any, error) {
 			return nil, fmt.Errorf("firecracker: %w", err)
 		}
 
-		return map[string]any{
-			"latest": map[string]any{
-				"meta-data": map[string]any{
-					"billet": map[string]any{
-						"contract":     GuestContract,
-						"runner-name":  spec.Name,
-						"workload":     "workspace",
-						"workspace":    spec.Workspace.WorkspaceID,
-						"owner":        spec.Workspace.Owner,
-						"organisation": spec.Workspace.Organisation,
-						"repository":   spec.Workspace.Repository,
-						"checkout-dir": checkoutDir,
-					},
-				},
-			},
-		}, nil
+		billet := map[string]any{
+			"contract":     GuestContract,
+			"runner-name":  spec.Name,
+			"workload":     "workspace",
+			"workspace":    spec.Workspace.WorkspaceID,
+			"owner":        spec.Workspace.Owner,
+			"organisation": spec.Workspace.Organisation,
+			"repository":   spec.Workspace.Repository,
+			"checkout-dir": checkoutDir,
+			// A WORKSPACE'S TERMINAL, always (#511): its owner reaches it through the edge,
+			// as the owner alone may. An optional key: an image older than this reads no
+			// such key and serves none, which attach answers as not offered.
+			"guest-attach": "1",
+		}
+
+		// EACH PREVIEW'S URL (#511), which the guest writes where its application can read
+		// it. An optional key, encoded as one string as registry-mirrors is: an image
+		// older than this reads no such key, and its application is told nothing.
+		if len(spec.Workspace.PreviewURLs) > 0 {
+			previews, err := json.Marshal(spec.Workspace.PreviewURLs)
+			if err != nil {
+				return nil, fmt.Errorf("firecracker: encode the preview URLs of %s: %w", spec.Name, err)
+			}
+
+			billet["previews"] = string(previews)
+		}
+
+		return map[string]any{"latest": map[string]any{"meta-data": map[string]any{"billet": billet}}}, nil
 	}
 
 	command, err := json.Marshal(spec.Command)

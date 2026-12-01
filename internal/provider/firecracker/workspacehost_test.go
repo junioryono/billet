@@ -354,9 +354,10 @@ func TestAWorkspaceGetsItsOwnCheckoutAfterTheRestore(t *testing.T) {
 		t.Fatalf("the restore's metadata has no latest/meta-data/billet: %v", body)
 	}
 	if billet["workload"] != "workspace" || billet["workspace"] != theWorkspaceID ||
-		billet["repository"] != "acme/widgets" || billet["checkout-dir"] != "/work/acme/widgets" {
-		t.Errorf("the workspace's metadata is %v, want it named a workspace, for whom, and where its "+
-			"checkout is", billet)
+		billet["repository"] != "acme/widgets" || billet["checkout-dir"] != "/work/acme/widgets" ||
+		billet["guest-attach"] != "1" {
+		t.Errorf("the workspace's metadata is %v, want it named a workspace, for whom, where its checkout is, "+
+			"and its terminal asked for", billet)
 	}
 
 	for _, key := range []string{"jit-config", "command", "cache-token", checkoutBytesKey} {
@@ -1176,7 +1177,12 @@ func TestAForkFoundNotExecutingIsJudgedAgainUnderTheLock(t *testing.T) {
 
 			lease := stripePath(filepath.Join(h.p.cfg.ChrootBase, ".billet-lifecycle-leases"), theInstance)
 
-			var askedUnlocked bool
+			// infos counts the VMM's state asked, and lockedAtResume is whether the lease's lock
+			// was held when the teardown asked it, both under vmm.mu.
+			var (
+				infos          int
+				lockedAtResume bool
+			)
 
 			vmm.mu.Lock()
 			vmm.state = "Paused"
@@ -1184,16 +1190,20 @@ func TestAForkFoundNotExecutingIsJudgedAgainUnderTheLock(t *testing.T) {
 				vmm.state = strings.TrimSpace(tc.state)
 			}
 			if tc.resumed {
-				// FIND'S QUESTION IS ANSWERED PAUSED, and the first asked under the lease's
-				// lock running, as a launch elsewhere resumed it in between: one asked again without it stays paused, so a guard that
-				// asked before taking the lock would tear down what had resumed.
+				// FIND'S QUESTION, THE FIRST, IS ANSWERED PAUSED, AND THE TEARDOWN'S, THE
+				// SECOND, RUNNING, as a launch elsewhere resumed it in between: the second must
+				// be asked under the lease's lock, or a guard that asked before taking it would
+				// tear down what had resumed. The two are told apart by their order, and the lock
+				// is probed only at the second, where it must be held: a probe answers held
+				// whenever it is, and the first's answer is not what this test is about.
 				vmm.beforeInfo = func() {
-					if !lockedElsewhere(t, lease) {
-						askedUnlocked = true
+					infos++
 
+					if infos < 2 {
 						return
 					}
 
+					lockedAtResume = lockedElsewhere(t, lease)
 					vmm.state = "Running"
 					vmm.beforeInfo = nil
 				}
@@ -1224,9 +1234,14 @@ func TestAForkFoundNotExecutingIsJudgedAgainUnderTheLock(t *testing.T) {
 				return
 			}
 
-			if err != nil || !found || !askedUnlocked {
-				t.Fatalf("a fork resumed before the teardown's lock = %v, found %t (Find asked unlocked %t), "+
-					"want it finished", err, found, askedUnlocked)
+			vmm.mu.Lock()
+			asked, locked := infos, lockedAtResume
+			vmm.mu.Unlock()
+
+			if err != nil || !found || asked != 2 || !locked {
+				t.Fatalf("a fork resumed before the teardown's lock = %v, found %t (its state asked %d times, the "+
+					"teardown's under the lease's lock %t), want it finished, asked twice, the second under the lock",
+					err, found, asked, locked)
 			}
 		})
 	}
@@ -1700,8 +1715,9 @@ func countEvents(events []string, want string) int {
 
 // A RELEASED FORK LEFT HELD IS OPENED BY THE LAUNCH ASKED AGAIN, before it is given its
 // checkout (#1070): a launch whose open failed after the release, and whose unwind could
-// not end the fork, left it running held, and nothing else opens it while its DHCP is
-// served.
+// not end the fork, left it running held with its checkout never attached, and nothing
+// else opens it while its DHCP is served. The namespace is opened before the checkout's
+// first map.
 func TestALaunchAskedAgainOpensAReleasedForkLeftHeld(t *testing.T) {
 	t.Parallel()
 
@@ -1709,13 +1725,25 @@ func TestALaunchAskedAgainOpensAReleasedForkLeftHeld(t *testing.T) {
 	want := publishWorkspaceGolden(t, h)
 	spec := aCheckoutSpec(t)
 
-	if _, err := launchWorkspace(t, h, spec, want); err != nil {
-		t.Fatalf("LaunchWorkspace: %v", err)
+	// RELEASED, ITS CHECKOUT NEVER ATTACHED, ITS NAMESPACE HELD: restored as a launch
+	// restores it, before it is given its checkout.
+	restored := spec
+	bare := *spec.Workspace
+	bare.Volume = ""
+	restored.Workspace = &bare
+
+	if _, err := restoreWorkspace(t, h, restored, want); err != nil {
+		t.Fatalf("Restore: %v", err)
 	}
 
 	j, res, n, err := h.p.workspaceJail(spec.Name)
 	if err != nil {
 		t.Fatal(err)
+	}
+
+	if !res.Released || res.CheckoutDevice != "" {
+		t.Fatalf("the fork is recorded released %t with the checkout %q, want released and none", res.Released,
+			res.CheckoutDevice)
 	}
 
 	unreleased := res
@@ -1726,22 +1754,82 @@ func TestALaunchAskedAgainOpensAReleasedForkLeftHeld(t *testing.T) {
 		t.Fatalf("hold the released fork's namespace: %v", err)
 	}
 
-	last := func() string {
-		host.mu.Lock()
-		defer host.mu.Unlock()
+	var (
+		mu    sync.Mutex
+		order []string
+	)
 
-		return host.insideScripts[len(host.insideScripts)-1]
+	host.mu.Lock()
+	host.onInside = func(script string) {
+		mu.Lock()
+		defer mu.Unlock()
+
+		if wayOut(script) {
+			order = append(order, "open")
+		}
 	}
+	host.mu.Unlock()
 
-	if wayOut(last()) {
-		t.Fatal("the released fork was not left held")
+	h.disk.onMap = func() {
+		mu.Lock()
+		defer mu.Unlock()
+
+		order = append(order, "map")
 	}
 
 	if _, err := h.p.LaunchWorkspace(t.Context(), spec, "gold-1", want); err != nil {
 		t.Fatalf("LaunchWorkspace asked again: %v", err)
 	}
 
-	if !wayOut(last()) {
-		t.Error("the launch asked again left a released fork held")
+	mu.Lock()
+	defer mu.Unlock()
+
+	if len(order) < 2 || order[0] != "open" || !slices.Contains(order, "map") {
+		t.Errorf("the launch asked again did %v, want the namespace opened before the checkout's first map", order)
+	}
+}
+
+// A WORKSPACE'S GUEST IS TOLD ITS PREVIEW URLS, one string of JSON as registry-mirrors is,
+// and nothing when it has none.
+func TestAWorkspacesMetadataNamesItsPreviewURLs(t *testing.T) {
+	t.Parallel()
+
+	spec := provider.Spec{Name: "billet-ws", Workload: provider.WorkloadWorkspace,
+		Workspace: &provider.WorkspaceSpec{WorkspaceID: theWorkspaceID, Repository: "acme/widgets",
+			PreviewPorts: []uint16{3000}}}
+
+	billetOf := func(t *testing.T) map[string]any {
+		t.Helper()
+
+		md, err := metadata(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		latest, _ := md["latest"].(map[string]any)      //nolint:errcheck // a missing level fails below
+		meta, _ := latest["meta-data"].(map[string]any) //nolint:errcheck // a missing level fails below
+		billet, _ := meta["billet"].(map[string]any)    //nolint:errcheck // a missing level fails below
+
+		if billet == nil {
+			t.Fatalf("the metadata has no latest/meta-data/billet: %v", md)
+		}
+
+		return billet
+	}
+
+	if _, has := billetOf(t)["previews"]; has {
+		t.Error("a workspace with no preview URLs was told some")
+	}
+
+	spec.Workspace.PreviewURLs = []provider.PreviewURL{{Port: 3000, URL: "https://p3000-ws.previews.example"}}
+
+	raw, ok := billetOf(t)["previews"].(string)
+	if !ok {
+		t.Fatalf("the preview URLs are %v, want one string", billetOf(t)["previews"])
+	}
+
+	var got []provider.PreviewURL
+	if err := json.Unmarshal([]byte(raw), &got); err != nil || !slices.Equal(got, spec.Workspace.PreviewURLs) {
+		t.Errorf("the preview URLs read %+v (%v), want %+v", got, err, spec.Workspace.PreviewURLs)
 	}
 }

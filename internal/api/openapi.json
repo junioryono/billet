@@ -639,7 +639,11 @@
             "type": "string"
           },
           "state": {
-            "description": "State is creating, running, suspending, suspended, resuming, destroying, destroyed, failed or needs_recovery.",
+            "description": "State is creating, running, suspending, suspended, resuming, destroying, destroyed, failed or needs_recovery, or store_lost for one whose destroy ended without discarding its checkout, because an operator acknowledged its store lost (#1085): it is never shown destroyed.",
+            "type": "string"
+          },
+          "storage": {
+            "description": "Storage says what a destroyed workspace's checkout was settled on: discarded, none ever made, or the discard not performed because its store was acknowledged lost; empty for one not destroyed, or destroyed before it was recorded.",
             "type": "string"
           },
           "updated_at": {
@@ -663,6 +667,7 @@
           "requested_at",
           "requested_by",
           "state",
+          "storage",
           "updated_at"
         ],
         "type": "object"

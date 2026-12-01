@@ -311,6 +311,13 @@ type ReadOps interface {
 	ReadWorkspaceCompute(ctx context.Context, id string) (ledgerdb.WorkspaceCompute, error)
 	ReadWorkspaceGeneration(ctx context.Context, id string) (ledgerdb.WorkspaceGeneration, error)
 	ReadWorkspaceView(ctx context.Context, id string) (ledgerdb.WorkspaceView, error)
+	// How a destroyed workspace's storage was settled (migration 96, #1085).
+	ReadWorkspaceDispatch(ctx context.Context, workspaceID string) (ledgerdb.ReadWorkspaceDispatchRow, error)
+	ReadWorkspaceDestroyProof(ctx context.Context, workspaceID string) (ledgerdb.ReadWorkspaceDestroyProofRow, error)
+	ListWorkspaceComputeStores(ctx context.Context, workspaceID string) ([]string, error)
+	ReadOpenLostWorkspaceStore(ctx context.Context, storeID string) (ledgerdb.ReadOpenLostWorkspaceStoreRow, error)
+	CountStoreMembers(ctx context.Context, storeID string) (int64, error)
+	ListStoreHosts(ctx context.Context, storeID string) ([]ledgerdb.ListStoreHostsRow, error)
 	// Sealing (migration 90).
 	CountDataKeysUnder(ctx context.Context, keyID string) (int64, error)
 	CountDataKeysByKey(ctx context.Context) ([]ledgerdb.CountDataKeysByKeyRow, error)
@@ -567,6 +574,10 @@ type WriteOps interface {
 	RequestWorkspace(ctx context.Context, arg ledgerdb.RequestWorkspaceParams) (int64, error)
 	SetGoldenState(ctx context.Context, arg ledgerdb.SetGoldenStateParams) (int64, error)
 	SetWorkspaceComputePhase(ctx context.Context, arg ledgerdb.SetWorkspaceComputePhaseParams) (int64, error)
+	RecordWorkspaceDispatch(ctx context.Context, arg ledgerdb.RecordWorkspaceDispatchParams) error
+	InsertWorkspaceDestroyProof(ctx context.Context, arg ledgerdb.InsertWorkspaceDestroyProofParams) error
+	InsertLostWorkspaceStore(ctx context.Context, arg ledgerdb.InsertLostWorkspaceStoreParams) error
+	EndLostWorkspaceStores(ctx context.Context, arg ledgerdb.EndLostWorkspaceStoresParams) (int64, error)
 	SetWorkspaceGenerationState(ctx context.Context, arg ledgerdb.SetWorkspaceGenerationStateParams) (int64, error)
 	SetWorkspaceState(ctx context.Context, arg ledgerdb.SetWorkspaceStateParams) (int64, error)
 	SetWorkspaceViewState(ctx context.Context, arg ledgerdb.SetWorkspaceViewStateParams) (int64, error)

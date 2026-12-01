@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"regexp"
 	"slices"
+	"strconv"
 
 	"github.com/junioryono/billet/internal/config"
 )
@@ -33,6 +35,15 @@ type WorkspaceSpec struct {
 	// inside the workspace's own network namespace (#510), the only way any connection
 	// reaches the guest. Empty admits none.
 	PreviewPorts []uint16
+	// PreviewURLs is each preview port's URL as a browser opens it, which the guest is
+	// told so its application can name its own origin; empty tells it none.
+	PreviewURLs []PreviewURL
+}
+
+// PreviewURL is one preview port's URL.
+type PreviewURL struct {
+	Port uint16 `json:"port"`
+	URL  string `json:"url"`
 }
 
 // maxPreviewPorts bounds a workspace's preview ports, which are rendered into a rule:
@@ -58,6 +69,54 @@ func (w WorkspaceSpec) CheckPreviewPorts() error {
 	}
 
 	return nil
+}
+
+// maxPreviewURL bounds one preview URL's length.
+const maxPreviewURL = 512
+
+// CheckPreviewURLs refuses preview URLs the guest could be misled by: one for a port that
+// is not a preview port or named twice, or one that is not an http or https origin alone
+// (a host and port, no user, path, query or fragment) of printable characters a shell
+// reads as one word, which the guest writes into an environment file.
+func (w WorkspaceSpec) CheckPreviewURLs() error {
+	for i, p := range w.PreviewURLs {
+		if !w.Permits(p.Port) {
+			return fmt.Errorf("a preview URL names port %d, which is not a preview port", p.Port)
+		}
+
+		if slices.ContainsFunc(w.PreviewURLs[:i], func(q PreviewURL) bool { return q.Port == p.Port }) {
+			return fmt.Errorf("two preview URLs name port %d", p.Port)
+		}
+
+		if !previewOrigin(p.URL) {
+			return fmt.Errorf("the preview URL of port %d is not an http or https origin alone", p.Port)
+		}
+	}
+
+	return nil
+}
+
+// previewOriginGrammar is a preview's origin as the guest agent accepts one, written in the
+// same expression there (BILLET_GUEST_WORKSPACE_PREVIEWS), so a URL the node accepts is one
+// the guest writes: http or https, a host of ASCII letters, digits, dots and hyphens, and a
+// port; no user, path, query or fragment, and nothing a shell would expand.
+var previewOriginGrammar = regexp.MustCompile(
+	`^https?://[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::([1-9][0-9]{0,4}))?$`)
+
+// previewOrigin says raw is a preview's origin as the guest accepts one, its port in range.
+func previewOrigin(raw string) bool {
+	m := previewOriginGrammar.FindStringSubmatch(raw)
+	if len(raw) > maxPreviewURL || m == nil {
+		return false
+	}
+
+	if m[1] == "" {
+		return true
+	}
+
+	port, err := strconv.Atoi(m[1])
+
+	return err == nil && port <= 65535
 }
 
 // Permits reports whether port is one of the preview ports.

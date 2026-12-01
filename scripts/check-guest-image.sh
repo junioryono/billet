@@ -1557,6 +1557,16 @@ else
         debug.attach could not be attached to, and a held VM would serve nothing"
 fi
 
+GUEST_ATTACH_WORKSPACE_UNIT="$MNT/etc/systemd/system/billet-guest-attach-workspace.service"
+if [ -f "$GUEST_ATTACH_WORKSPACE_UNIT" ] &&
+	grep -Fxq 'ExecStart=/opt/billet/bin/billet guest attach-serve --dir /run/billet/checkout' \
+		"$GUEST_ATTACH_WORKSPACE_UNIT"; then
+	pass "a workspace's terminal server is a unit of its own, starting in its checkout"
+else
+	fail "no billet-guest-attach-workspace.service running billet guest attach-serve in the checkout;
+        a workspace could not be attached to"
+fi
+
 DOCKER_CACHE="$MNT/usr/local/bin/billet-docker-cache"
 if [ -x "$DOCKER_CACHE" ] && grep -Fq '[ "$status" = 100 ]' "$DOCKER_CACHE" &&
 	grep -Fq '/v1/docker-store' "$DOCKER_CACHE" &&

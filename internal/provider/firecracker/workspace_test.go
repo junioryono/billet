@@ -123,12 +123,20 @@ func applied(t *testing.T, path, emptied string) workspacenet.RuleCounts {
 
 	counts := workspacenet.ScriptRules(string(script))
 
+	// EVERY CHAIN IT DECLARES IS HELD, with no rules as well as with some.
+	for line := range strings.SplitSeq(string(script), "\n") {
+		if f := strings.Fields(line); len(f) > 4 && f[0] == "add" && f[1] == "chain" {
+			counts[strings.Join(f[2:5], " ")] += 0
+		}
+	}
+
+	// EMPTIED AS A FLUSH EMPTIES IT: the chain stays, its rules go.
 	if emptied != "" {
 		if _, ok := counts[emptied]; !ok {
 			t.Errorf("the ruleset has no chain %s to empty", emptied)
 		}
 
-		delete(counts, emptied)
+		counts[emptied] = 0
 	}
 
 	return counts
@@ -144,6 +152,8 @@ func listing(counts workspacenet.RuleCounts, table string) []byte {
 		}
 
 		f := strings.Fields(chain)
+		entries = append(entries, fmt.Sprintf(`{"chain":{"family":%q,"table":%q,"name":%q}}`, f[0], f[1], f[2]))
+
 		for range n {
 			entries = append(entries, fmt.Sprintf(`{"rule":{"family":%q,"table":%q,"chain":%q}}`, f[0], f[1], f[2]))
 		}
@@ -2788,5 +2798,49 @@ func TestAWorkspaceIsRefusedUntrustedByItsOwnRule(t *testing.T) {
 	_, err := h.p.checkWorkspace(t.Context(), spec, "gold-1", compatibility{Network: theGoldenNetwork()})
 	if err == nil || !strings.Contains(err.Error(), "only where it is trusted") {
 		t.Errorf("checkWorkspace with an untrusted spec = %v, want it refused", err)
+	}
+}
+
+// A FORK STARTED BY AN EARLIER FIRECRACKER BINARY IS PROVED FROM ITS OWN JAIL: its jail is
+// under that binary's directory, and its proof is read there, not refused for a jail the
+// current binary's directory does not hold.
+func TestAForkUnderAnEarlierBinarysDirectoryIsReadThere(t *testing.T) {
+	t.Parallel()
+
+	h, _, _ := workspaceHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	if _, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+
+	current := h.p.jailFor(theInstance)
+	earlier := jail{base: current.base, execName: "firecracker-v0.0.1", id: theInstance}
+
+	if err := os.MkdirAll(filepath.Dir(earlier.dir()), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Rename(current.dir(), earlier.dir()); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := h.p.provedFork(theInstance); err != nil {
+		t.Errorf("a proved fork under an earlier binary's directory was refused: %v", err)
+	}
+
+	// ANOTHER DEPLOYMENT'S JAIL OF THAT NAME IS NOT READ, nor dialled.
+	if err := os.WriteFile(earlier.ownerFile(), []byte("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := h.p.provedFork(theInstance); err == nil {
+		t.Error("another deployment's jail was read as this fork's proof")
+	}
+
+	if conn, err := h.p.DialGuest(t.Context(), theInstance, 5152); err == nil {
+		_ = conn.Close()
+
+		t.Error("another deployment's jail was dialled")
 	}
 }

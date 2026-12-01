@@ -278,6 +278,24 @@ func ListedRules(listing []byte) (RuleCounts, error) {
 	out := RuleCounts{}
 
 	for _, entry := range doc.Nftables {
+		// A CHAIN IS LISTED WITH NO RULES AS WELL AS WITH SOME, and a declared chain
+		// missing from the listing refuses nothing (Holds).
+		if raw, ok := entry["chain"]; ok {
+			var c struct {
+				Family string `json:"family"`
+				Table  string `json:"table"`
+				Name   string `json:"name"`
+			}
+
+			if err := json.Unmarshal(raw, &c); err != nil {
+				return nil, fmt.Errorf("workspacenet: a chain in nft's listing: %w", err)
+			}
+
+			out[c.Family+" "+c.Table+" "+c.Name] += 0
+
+			continue
+		}
+
 		raw, ok := entry["rule"]
 		if !ok {
 			continue
@@ -311,8 +329,15 @@ func (listed RuleCounts) Holds(script string) error {
 
 	for line := range strings.SplitSeq(script, "\n") {
 		if fields := strings.Fields(line); len(fields) > 4 && fields[0] == "add" && fields[1] == "chain" {
-			if chain := strings.Join(fields[2:5], " "); want[chain] == 0 {
+			chain := strings.Join(fields[2:5], " ")
+			if want[chain] == 0 {
 				want[chain] = 0
+			}
+
+			// A DECLARED CHAIN NOT LISTED AT ALL is no hook: a forward chain gone lets
+			// everything through, whatever count it was owed.
+			if _, listedChain := listed[chain]; !listedChain {
+				return fmt.Errorf("workspacenet: chain %s is not in force", chain)
 			}
 		}
 	}

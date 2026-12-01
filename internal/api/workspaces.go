@@ -117,7 +117,8 @@ func NewWorkspaceOps(ws Workspaces) *WorkspaceOps { return &WorkspaceOps{ws: ws}
 var (
 	refuseNotOffered = &Refusal{http.StatusNotImplemented, CodeNotOffered,
 		"this control plane's edge offers no workspaces"}
-	refuseNotGitHub = &Refusal{http.StatusForbidden, CodeForbidden,
+	refuseNotRunning = &Refusal{http.StatusConflict, CodeConflict, "the workspace is not running"}
+	refuseNotGitHub  = &Refusal{http.StatusForbidden, CodeForbidden,
 		"a workspace belongs to a GitHub user; sign in with GitHub"}
 	refuseNoScope = &Refusal{http.StatusForbidden, CodeForbidden,
 		"this token was not approved for workspaces"}
@@ -218,6 +219,28 @@ func (o *WorkspaceOps) Get(ctx context.Context, g *webauth.Grant, id string) (Wo
 	}
 
 	return workspaceResponse(&ws), nil
+}
+
+// Attachable is one of the grant's person's workspaces that runs now, which they may
+// attach a terminal to once their write access is proved again (#511, ADR-040): the
+// same decision every workspace route makes, and the one attach asks.
+func (o *WorkspaceOps) Attachable(ctx context.Context, g *webauth.Grant, id string,
+) (workspace.Workspace, *Refusal) {
+	owner, refused := o.owner(g)
+	if refused != nil {
+		return workspace.Workspace{}, refused
+	}
+
+	ws, refused := o.own(ctx, owner, id)
+	if refused != nil {
+		return workspace.Workspace{}, refused
+	}
+
+	if ws.State != workspace.StateRunning || ws.CurrentCompute == "" {
+		return workspace.Workspace{}, refuseNotRunning
+	}
+
+	return ws, nil
 }
 
 // Create records a workspace for the grant's person.
@@ -401,7 +424,8 @@ func (o *WorkspaceOps) request(ctx context.Context, g *webauth.Grant, id string,
 
 func workspaceResponse(ws *workspace.Workspace) WorkspaceResponse {
 	return WorkspaceResponse{ID: ws.ID, Name: ws.Name, Repository: ws.Repository, Organisation: ws.Organisation,
-		Owner: ws.Owner, Golden: ws.GoldenID, State: string(ws.State), Request: string(ws.Request),
+		Owner: ws.Owner, Golden: ws.GoldenID, State: ws.ShownState(), Storage: ws.DestroyProof.Describe(),
+		Request:     string(ws.Request),
 		RequestedBy: ws.RequestedBy, RequestedAt: stamp(ws.RequestedAt), Branch: ws.Branch,
 		ForkedFrom: ws.ForkedFrom, Recovery: ws.Recovery, IdleWarnedAt: stamp(ws.IdleWarnedAt),
 		CreatedAt: stamp(ws.CreatedAt), UpdatedAt: stamp(ws.UpdatedAt), DestroyedAt: stamp(ws.DestroyedAt)}

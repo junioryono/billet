@@ -123,6 +123,9 @@ type Controller struct {
 	absenceGrace time.Duration
 	absentSince  map[string]time.Time
 	lastFind     map[string]time.Time
+
+	// previewOrigin is each preview port's URL, nil when the edge serves no previews.
+	previewOrigin func(port uint16, workspace string) string
 }
 
 // Option configures a Controller.
@@ -134,6 +137,13 @@ func WithNotifier(n Notifier) Option { return func(c *Controller) { c.notify = n
 // WithWriteAccess is what proves an owner may write before a workspace is created
 // or forked. Without it both are refused.
 func WithWriteAccess(w WriteAccess) Option { return func(c *Controller) { c.access = w } }
+
+// WithPreviewOrigins names each preview port's URL as a browser opens it, the edge's own
+// spelling (config.EdgeConfig.PreviewOrigin), which a workspace's guest is told. Without
+// it the guest is told none.
+func WithPreviewOrigins(origin func(port uint16, workspace string) string) Option {
+	return func(c *Controller) { c.previewOrigin = origin }
+}
 
 // WithClock replaces the clock.
 func WithClock(now func() time.Time) Option { return func(c *Controller) { c.now = now } }
@@ -445,18 +455,35 @@ func (c *Requests) Resume(ctx context.Context, id, by string) error {
 		return err
 	}
 
-	proved := alloc.ProvedOwner{User: ws.OwnerID, Organisation: ws.OrganisationID, Repository: ws.RepositoryID}
-	if proved.User <= 0 || proved.Organisation <= 0 || proved.Repository <= 0 {
-		return fmt.Errorf("%w: workspace %s's owner was never recorded by GitHub's ids; an operator resumes it",
-			alloc.ErrWorkspaceRefused, ws.ID)
-	}
-
-	if err := c.access.ProveOwner(ctx, ws.Repository, proved); err != nil {
-		return fmt.Errorf("%w: %w: %s may not resume %s: %w", alloc.ErrWorkspaceRefused, ErrNotProved, ws.Owner,
-			ws.ID, err)
+	if err := c.ProveOwner(ctx, ws, "resume"); err != nil {
+		return err
 	}
 
 	return c.alloc.RequestWorkspace(ctx, id, workspace.RequestResume, by)
+}
+
+// ProveOwner proves ws's owner, by the ids it recorded, still able to write to its
+// repository, before what is done to it: a resume, or a terminal in it (#511), which
+// is write access to its checkout. Nothing proves an owner whose ids were never
+// recorded, or a control plane with no workspaces App to ask; ErrNotProved is GitHub's
+// refusal, and any other error could-not-tell.
+func (c *Requests) ProveOwner(ctx context.Context, ws workspace.Workspace, what string) error {
+	if c.access == nil {
+		return fmt.Errorf("%w: %w", alloc.ErrWorkspaceRefused, ErrNoWriteProof)
+	}
+
+	proved := alloc.ProvedOwner{User: ws.OwnerID, Organisation: ws.OrganisationID, Repository: ws.RepositoryID}
+	if proved.User <= 0 || proved.Organisation <= 0 || proved.Repository <= 0 {
+		return fmt.Errorf("%w: workspace %s's owner was never recorded by GitHub's ids; an operator may %s it",
+			alloc.ErrWorkspaceRefused, ws.ID, what)
+	}
+
+	if err := c.access.ProveOwner(ctx, ws.Repository, proved); err != nil {
+		return fmt.Errorf("%w: %w: %s may not %s %s: %w", alloc.ErrWorkspaceRefused, ErrNotProved, ws.Owner, what,
+			ws.ID, err)
+	}
+
+	return nil
 }
 
 // Configured says this control plane runs workspaces.
@@ -797,12 +824,14 @@ func (c *Controller) stop(ctx context.Context, cmp workspace.Compute) error {
 		return nil
 	}
 
-	// A WORKSPACE'S VMM IS TORN DOWN ONLY BY A PROCESS THAT LETS GO OF ITS CHECKOUT: an
-	// older one, a host downgraded under it, would stop the VMM, answer stopped and leave
-	// the checkout mapped, so the stop waits, charged, until the host speaks it.
+	// A WORKSPACE'S VMM IS TORN DOWN ONLY BY A PROCESS THAT LETS GO OF ITS CHECKOUT, AND
+	// WHOSE "GONE" IS A PROOF: an older one, a host downgraded under it, would stop the
+	// VMM, answer stopped and leave the checkout mapped, or answer absent a VMM under a
+	// chroot base it no longer searches (#1085), so the stop waits, charged, until the
+	// host speaks the store's wire.
 	dispatch := nodeplane.WorkspaceDispatch{}
 	if cmp.Kind == workspace.KindWorkspace {
-		dispatch.MinWire = nodeapi.VersionWorkspaceNetwork
+		dispatch.MinWire = nodeapi.VersionWorkspaceStore
 	}
 
 	res, _, err := c.ask(ctx, cmp.Node, nodeapi.CommandWorkspaceDestroy,

@@ -1148,7 +1148,9 @@ linters:
         # THE EDGE IS HANDED WHAT IT REACHES. It authenticates through the sign-in
         # App's client and the issuers, keeps sessions through a store the assembly
         # gives it over the ledger, and mounts the API: those, and nothing that could
-        # schedule, dispatch or open the ledger itself.
+        # schedule, dispatch or open the ledger itself. A terminal it serves (#511) is
+        # relay's frames over the one WebSocket package, both leaves: the stream under
+        # them is the assembly's to open.
         edge:
           list-mode: strict
           files:
@@ -1160,7 +1162,9 @@ linters:
             - github.com/junioryono/billet/internal/api$
             - github.com/junioryono/billet/internal/github$
             - github.com/junioryono/billet/internal/oidc$
+            - github.com/junioryono/billet/internal/relay$
             - github.com/junioryono/billet/internal/webauth$
+            - github.com/junioryono/billet/internal/websocket$
 
         # THE SCHEMA'S GENERATOR IS THE BUILD'S AND THE TESTS'. internal/openapi reads
         # Go source with go/parser to describe the API, and nothing in the binary may
@@ -1655,6 +1659,18 @@ linters:
       # vanish), so a nolint directive here would be reported unused on a
       # smaller build. Excluded by file and rule, like the resolver above.
       - path: (^|/)internal/ops/setup/githubapp\.go$
+        linters:
+          - gosec
+        text: G703
+
+      # A JAIL'S FILES ARE NAMED BY BILLET. resourcesOf reads billet-resources
+      # under node.firecracker.chroot_base, joined with the jailer's executable name
+      # and a provider.InstanceName billet generated for the lease, never a name
+      # from a request. gosec began reporting the os.ReadFile on main on 2026-12-01,
+      # with jail.go unchanged since #1068 (12:10Z) passed lint, once the package's
+      # call graph grew again; the same instability the cache files show above, so
+      # a nolint directive cannot hold it either. Excluded by file and rule.
+      - path: (^|/)internal/provider/firecracker/jail\.go$
         linters:
           - gosec
         text: G703

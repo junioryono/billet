@@ -2519,7 +2519,10 @@ func (a *Allocator) RegisterNode(ctx context.Context, reg NodeRegistration) (int
 			needs, floor := 0, WorkspacesWireVersion
 
 			for i := range held {
-				workspaceVMM := workspace.Kind(held[i].Kind) == workspace.KindWorkspace
+				// A PLACED ONE WAS NEVER ASKED OF THIS HOST, and its start goes only to a
+				// process at the floor, so there is nothing of it to recover.
+				workspaceVMM := workspace.Kind(held[i].Kind) == workspace.KindWorkspace &&
+					workspace.Phase(held[i].Phase) != workspace.PhasePlaced
 				if workspaceVMM {
 					floor = WorkspaceWireVersion
 				}
@@ -2875,6 +2878,17 @@ func (a *Allocator) RegisterNode(ctx context.Context, reg NodeRegistration) (int
 				reg.WireVersion >= SuspendsWireVersion),
 		}); err != nil {
 			return fmt.Errorf("alloc: record what node %s does with workspaces: %w", name, err)
+		}
+
+		// A STORE A HOST REGISTERS IS NOT LOST, whatever was acknowledged of it before
+		// (#1085): its open acknowledgement ends here, so it never settles a checkout made
+		// since it came back.
+		if store := strings.TrimSpace(reg.GoldenStore); store != "" {
+			if _, err := q.EndLostWorkspaceStores(ctx, ledgerdb.EndLostWorkspaceStoresParams{
+				StoreID: store, EndedAt: ts(a.now()), EndedBy: "registration of node " + name,
+			}); err != nil {
+				return fmt.Errorf("alloc: end what was acknowledged lost of store %s: %w", store, err)
+			}
 		}
 
 		epoch = registered

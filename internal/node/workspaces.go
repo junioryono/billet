@@ -453,8 +453,16 @@ func workspaceSpec(name string, cmd nodeapi.WorkspaceCommand) (provider.Spec, er
 		PreviewPorts: slices.Clone(cmd.Network.PreviewPorts),
 	}
 
+	for _, p := range cmd.Network.Previews {
+		ws.PreviewURLs = append(ws.PreviewURLs, provider.PreviewURL{Port: p.Port, URL: p.URL})
+	}
+
 	if err := ws.CheckPreviewPorts(); err != nil {
 		return provider.Spec{}, fmt.Errorf("the workspace's preview ports: %w", err)
+	}
+
+	if err := ws.CheckPreviewURLs(); err != nil {
+		return provider.Spec{}, fmt.Errorf("the workspace's preview URLs: %w", err)
 	}
 
 	return provider.Spec{
@@ -496,6 +504,21 @@ func (r *Runner) workspaceLaunch(
 	if !started {
 		if err := host.WorkspaceReady(ctx); err != nil {
 			out.NothingStarted, out.NotAttempted = true, true
+
+			return err
+		}
+	}
+
+	// ITS CHECKOUT ONLY IN THE STORE IT NAMES (#1085): a node now on another store would
+	// claim the checkout there while the ledger names the first, and a later discard
+	// would prove the wrong one gone. Nothing is started for it here, and the start
+	// NEVER ANSWERS THAT NOTHING STARTED: an earlier attempt may have attached the
+	// checkout and its guest written to it, and this node cannot read the mark that says
+	// so in a store it is not on. With no instance there its VMM is proved gone and the
+	// checkout is kept for a person to recover; with one, it cannot tell.
+	if cmd.Store != "" {
+		if err := r.onStore(ctx, cmd.Store, "claimed"); err != nil {
+			out.Stopped = !started
 
 			return err
 		}
@@ -750,7 +773,40 @@ func (r *Runner) workspaceDiscard(ctx context.Context, cmd nodeapi.WorkspaceComm
 		return err
 	}
 
+	// THE CHECKOUT'S OWN STORE, NAMED, OR NOTHING DISCARDED (#1085): a node now on
+	// another store would answer the volume gone from its own pool while it survives in
+	// the one named, and a discard naming none, from a plane below the store's wire,
+	// could not be told from that.
+	if cmd.Store == "" {
+		return errors.New("the discard names no store, so the checkout is not discarded here")
+	}
+
+	if err := r.onStore(ctx, cmd.Store, "discarded"); err != nil {
+		return err
+	}
+
 	return host.DiscardWorkspace(ctx, cmd.Workspace, cmd.Volume, cmd.Generations)
+}
+
+// onStore refuses unless this node's provider says it is on store: a checkout in one
+// store is never claimed, mapped or discarded from another (#1085).
+func (r *Runner) onStore(ctx context.Context, store, what string) error {
+	ids, err := capability[provider.GoldenStore](r.provider, "say which store it is on")
+	if err != nil {
+		return err
+	}
+
+	id, err := ids.StoreID(ctx)
+	if err != nil {
+		return fmt.Errorf("read which store this node is on, so the checkout in %s is not %s here: %w", store, what,
+			err)
+	}
+
+	if id != store {
+		return fmt.Errorf("this node is on store %s, and the checkout is in %s, so it is not %s here", id, store, what)
+	}
+
+	return nil
 }
 
 func wireSnapshotEvidence(e provider.SnapshotEvidence) nodeapi.SnapshotEvidence {

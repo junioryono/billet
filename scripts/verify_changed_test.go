@@ -251,6 +251,25 @@ func TestVerifyChecksTheChangedPackagesAndNothingElse(t *testing.T) {
 		}
 	})
 
+	// A CHANGE TO ANY PACKAGE RUNS THE TREE'S INDEXES, which read the whole tree: a
+	// stale ci-scope replay rule or fuzz matrix fails the run although scripts/ itself
+	// is unchanged, which is how #1034 and #1087 broke main.
+	t.Run("a package change runs the tree's indexes, and a stale one fails the run", func(t *testing.T) {
+		t.Parallel()
+
+		dir, bin := verifyFixture(t)
+		hookWrite(t, dir, "scripts/index_test.go", "package scripts\n\nimport \"testing\"\n\n"+
+			"func TestEveryFuzzTargetIsSearchedNightly(t *testing.T) { t.Fatal(\"fixture: a fuzz target is missing\") }\n")
+		hookGit(t, dir, "add", ".")
+		hookGit(t, dir, "commit", "-q", "-m", "a stale index on the base")
+		hookGit(t, dir, "update-ref", "refs/remotes/origin/main", "HEAD")
+		hookWrite(t, dir, "b/b.go", "package b\n\nfunc B() int { return 2 }\n")
+
+		code, out := runVerify(t, dir, bin)
+		wantVerify(t, out, code, 1, "TestEveryFuzzTargetIsSearchedNightly", "fixture: a fuzz target is missing",
+			"FAILED: the tree's indexes")
+	})
+
 	t.Run("a forksafe finding fails the run", func(t *testing.T) {
 		t.Parallel()
 

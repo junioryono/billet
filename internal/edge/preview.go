@@ -13,7 +13,6 @@ import (
 	"net/textproto"
 	"net/url"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -181,6 +180,13 @@ type previews struct {
 	// inflight is each parent session's hand-offs being authorised now, counted with its
 	// codes against previewPerParent.
 	inflight map[string]int
+	// tickets is the application sign-ins on their way through a provider, by the hash of
+	// the ticket each carries as its state; ticketsInflight each parent session's being
+	// started now, and ticketsReserved every session's, counted with the tickets against
+	// previewPerParent and previewHeld.
+	tickets         map[string]*brokerTicket
+	ticketsInflight map[string]int
+	ticketsReserved int
 }
 
 // underPreviewDomain says host is the preview domain or a name under it.
@@ -276,6 +282,13 @@ func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request, host stri
 	ps, ok := s.previewSessionFor(r, host)
 	if !ok {
 		s.toAuthorize(w, r, host)
+
+		return
+	}
+
+	// AN APPLICATION'S SIGN-IN STARTS HERE, the edge's own path, never the guest's.
+	if r.URL.Path == brokerStartPath {
+		s.brokerStart(w, r, ps, host, port, workspace)
 
 		return
 	}
@@ -415,7 +428,7 @@ func (s *Server) recheckWhileOpen(ctx context.Context, cancel context.CancelFunc
 
 		// COULD-NOT-TELL ENDS THE STREAM TOO, as it refuses a new request: the parent
 		// session is kept, and the person reconnects once it can be told.
-		if g, _, refused := s.sessionByHash(ctx, ps.parentHash); refused != nil || !mayPreview(g, b.target, port) {
+		if g, _, refused := s.sessionByHash(ctx, ps.parentHash); refused != nil || !s.mayPreview(g, b.target, port) {
 			cancel()
 
 			return
@@ -576,7 +589,8 @@ func hashShaped(v string) bool {
 }
 
 // toSignIn sends a person to sign in with GitHub and back to this request; a preview is
-// reached only by its owner, by their GitHub id, so there is nowhere else to sign in.
+// reached only by its owner, by their GitHub id, so GitHub is where a person with no
+// session signs in (one signed in through an issuer and linked brings their session).
 func (s *Server) toSignIn(w http.ResponseWriter, r *http.Request) {
 	if s.opts.GitHub == nil {
 		http.Error(w, "a preview is opened by its owner signed in with GitHub, which this control plane does not "+
@@ -670,7 +684,7 @@ func (s *Server) authorizePreview(ctx context.Context, g *webauth.Grant, port ui
 		s.opts.Log.Warn("a preview's workspace could not be read", "workspace", workspace, "error", err)
 
 		return PreviewTarget{}, http.StatusServiceUnavailable
-	case !mayPreview(g, t, port):
+	case !s.mayPreview(g, t, port):
 		return PreviewTarget{}, http.StatusNotFound
 	case errors.Is(err, ErrWorkspaceNotRunning):
 		return PreviewTarget{}, http.StatusConflict
@@ -679,15 +693,29 @@ func (s *Server) authorizePreview(ctx context.Context, g *webauth.Grant, port ui
 	return t, http.StatusOK
 }
 
-// mayPreview says g may reach port of t: its owner, by GitHub's numeric id, while the
-// grant still sees the workspace's repository, on a port the workspace lets a preview
-// reach. Nothing is a yes by default: no owner, no id, no repository or no ports refuse.
-func mayPreview(g *webauth.Grant, t PreviewTarget, port uint16) bool {
+// mayPreview says g may reach port of t: its owner, by GitHub's numeric id (a GitHub
+// sign-in's, or the GitHub account an issuer's subject linked), while the grant still sees
+// the workspace's repository, on a port the workspace lets a preview reach. Nothing is a
+// yes by default: no owner, no id, no repository or no ports refuse.
+//
+// NEVER A SESSION HELD TO A PROXY'S ASSERTION (#1077): a preview's own requests reach the
+// preview's origin, which the proxy's token is not sent to, so its parent session is read
+// without the assertion it is held to (sessionByHash). A session of an issuer that holds
+// its sessions to an assertion, or of one this edge no longer serves, previews nothing.
+func (s *Server) mayPreview(g *webauth.Grant, t PreviewTarget, port uint16) bool {
 	p := g.Principal
 
-	return p.Kind == webauth.KindGitHub && p.SubjectID != "" && t.OwnerID != 0 &&
-		p.SubjectID == strconv.FormatInt(t.OwnerID, 10) && t.Repository != "" &&
-		g.Scope().Sees(t.Repository) && slices.Contains(t.Ports, port)
+	if p.Kind == webauth.KindOIDC {
+		issuer, ok := s.issuerNamed(p.Issuer)
+		if !ok || issuer.Assertion != nil {
+			return false
+		}
+	}
+
+	id, ok := p.GitHubID()
+
+	return ok && t.OwnerID != 0 && id == t.OwnerID && t.Repository != "" && g.Scope().Sees(t.Repository) &&
+		slices.Contains(t.Ports, port)
 }
 
 // previewRefusal is the words a refused preview is answered with, which quote nothing.
@@ -714,7 +742,7 @@ func (s *Server) bindPreview(ctx context.Context, ps *previewSession, g *webauth
 	// still stands and no other binding was installed meanwhile, which may since have
 	// been ended by a move: a read that raced one is made again, never installed stale.
 	for range previewBindTries {
-		b, status, done, generation := ps.current(g, port, s.opts.Now())
+		b, status, done, generation := ps.current(g, port, s.opts.Now(), s.mayPreview)
 		if done {
 			return b, status
 		}
@@ -782,6 +810,7 @@ func (s *Server) install(ps *previewSession, t PreviewTarget, port uint16, gener
 // the generation its bindings have reached, when there is none and one must be made. An
 // ended session answers http.StatusUnauthorized.
 func (ps *previewSession) current(g *webauth.Grant, port uint16, now time.Time,
+	may func(*webauth.Grant, PreviewTarget, uint16) bool,
 ) (*previewBinding, int, bool, uint64) {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
@@ -799,7 +828,7 @@ func (ps *previewSession) current(g *webauth.Grant, port uint16, now time.Time,
 
 	// THE GRANT IS JUDGED AT EVERY REQUEST, the binding only when it ends: a narrowed
 	// scope or another person's session refuses at once.
-	if !mayPreview(g, b.target, port) {
+	if !may(g, b.target, port) {
 		return nil, http.StatusNotFound, true, 0
 	}
 
@@ -1335,6 +1364,12 @@ func (s *Server) reapPreviews(now time.Time) {
 	for h, c := range s.previews.codes {
 		if !now.Before(c.expires) {
 			delete(s.previews.codes, h)
+		}
+	}
+
+	for h, t := range s.previews.tickets {
+		if !now.Before(t.expires) {
+			delete(s.previews.tickets, h)
 		}
 	}
 

@@ -241,6 +241,58 @@ type Workspace struct {
 	CreatedAt      string
 	UpdatedAt      string
 	DestroyedAt    string
+	// DestroyProof is what a destroyed workspace's storage was settled on, empty for
+	// one destroyed before it was recorded (migration 96).
+	DestroyProof DestroyProof
+}
+
+// DestroyProof is what a destroyed workspace's storage was settled on (#1085). The zero
+// value proves nothing.
+type DestroyProof string
+
+const (
+	// DestroyDiscarded is a host of its checkout's store discarding the checkout.
+	DestroyDiscarded DestroyProof = "discarded"
+	// DestroyNeverDispatched is no start of any VMM of it ever handed to a host, so no
+	// checkout of it can exist.
+	DestroyNeverDispatched DestroyProof = "never_dispatched"
+	// DestroyStoreLost is its checkout's store acknowledged lost by an operator: the
+	// discard was never performed, and the workspace is never shown destroyed.
+	DestroyStoreLost DestroyProof = "store_lost"
+)
+
+// StoreLostState is the state a workspace destroyed on its store's loss is shown in:
+// never destroyed, since its checkout was never discarded.
+const StoreLostState = "store_lost"
+
+// ShownState is the state ws is shown in: StoreLostState for one destroyed on its
+// store's loss, its own otherwise.
+func (ws *Workspace) ShownState() string {
+	if ws.State == StateDestroyed && ws.DestroyProof == DestroyStoreLost {
+		return StoreLostState
+	}
+
+	return string(ws.State)
+}
+
+// Valid reports whether p is a proof at all.
+func (p DestroyProof) Valid() bool {
+	return p == DestroyDiscarded || p == DestroyNeverDispatched || p == DestroyStoreLost
+}
+
+// Describe is how a destroyed workspace's storage is shown, or "" when nothing was
+// recorded.
+func (p DestroyProof) Describe() string {
+	switch p {
+	case DestroyDiscarded:
+		return "its checkout discarded"
+	case DestroyNeverDispatched:
+		return "nothing of it was ever started, so it had no checkout"
+	case DestroyStoreLost:
+		return "discard not performed: store acknowledged lost"
+	}
+
+	return ""
 }
 
 // Compute is one compute lease: one VMM a workspace or a golden build ran.

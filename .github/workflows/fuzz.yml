@@ -50,6 +50,7 @@ jobs:
           - { package: ./internal/relay/mux, fuzz: FuzzAcceptAPeer }
           - { package: ./internal/guestbrowser, fuzz: FuzzUnpack }
           - { package: ./internal/guestbrowser, fuzz: FuzzReadReply }
+          - { package: ./internal/workspacesecret, fuzz: FuzzAParsedPathNeverEscapesItsRoot }
     steps:
       - uses: actions/checkout@v6
 

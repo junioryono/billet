@@ -127,7 +127,8 @@ func aLaunch() nodeapi.WorkspaceCommand {
 		Compute: strings.Repeat("b", workspace.IDLength), Provider: config.ProviderFirecracker,
 		Workspace: strings.Repeat("c", workspace.IDLength), Volume: "workspace-" + strings.Repeat("c", workspace.IDLength),
 		Image: "golden", VCPU: 2, Memory: config.GiB, Snapshot: "gold-1", Golden: &nodeapi.SnapshotEvidence{},
-		Network: &nodeapi.WorkspaceNetwork{Allow: []string{"registry.npmjs.org"}, PreviewPorts: []uint16{3000}},
+		Network: &nodeapi.WorkspaceNetwork{Allow: []string{"registry.npmjs.org"}, PreviewPorts: []uint16{3000},
+			Previews: []nodeapi.PreviewURL{{Port: 3000, URL: "https://p3000-ws.previews.example"}}},
 	}
 }
 
@@ -171,10 +172,22 @@ func TestAWorkspaceIsStartedWithItsNetworkOrNotAtAll(t *testing.T) {
 		t.Errorf("the spec's preview ports are %+v, want [3000]", spec.Workspace)
 	}
 
+	// AND ITS PREVIEWS' URLS, which its guest is told.
+	if spec.Workspace == nil || !slices.Equal(spec.Workspace.PreviewURLs,
+		[]provider.PreviewURL{{Port: 3000, URL: "https://p3000-ws.previews.example"}}) {
+		t.Errorf("the spec's preview URLs are %+v, want the command's", spec.Workspace)
+	}
+
 	for name, change := range map[string]func(*nodeapi.WorkspaceCommand){
 		"no network":         func(c *nodeapi.WorkspaceCommand) { c.Network = nil },
 		"an unread entry":    func(c *nodeapi.WorkspaceCommand) { c.Network.Allow = []string{"not a name!"} },
 		"a port named twice": func(c *nodeapi.WorkspaceCommand) { c.Network.PreviewPorts = []uint16{3000, 3000} },
+		"a URL that is no origin": func(c *nodeapi.WorkspaceCommand) {
+			c.Network.Previews = []nodeapi.PreviewURL{{Port: 3000, URL: "https://a.example/$(id)"}}
+		},
+		"a URL of no preview port": func(c *nodeapi.WorkspaceCommand) {
+			c.Network.Previews = []nodeapi.PreviewURL{{Port: 22, URL: "https://a.example"}}
+		},
 	} {
 		r, host := launchingRunner(t, nil)
 
@@ -465,5 +478,113 @@ func TestARefusedResumeClaimsNothingStartedOnlyOnAbsence(t *testing.T) {
 	res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceResume, cmd, false)
 	if res.OK || res.Workspace == nil || res.Workspace.NothingStarted || res.Workspace.NotAttempted {
 		t.Errorf("a refused resume with its instance there = %+v (%s), want neither", res.Workspace, res.Error)
+	}
+}
+
+// discardingHost is a launchingHost on a golden store, which records the discards it
+// carries out.
+type discardingHost struct {
+	*launchingHost
+
+	store     string
+	storeErr  error
+	discarded int
+}
+
+func (h *discardingHost) StoreID(context.Context) (string, error) { return h.store, h.storeErr }
+
+func (h *discardingHost) DiscardWorkspace(context.Context, string, string, []string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	h.discarded++
+
+	return nil
+}
+
+// A CHECKOUT IS DISCARDED ONLY BY A NODE ON THE STORE IT IS IN (#1085): one that has
+// moved to another store, or cannot say which it is on, discards nothing and says so,
+// since it would answer the volume gone from its own pool while it survives in the one
+// named, and so is a discard naming none, from a plane below the store's wire; one on
+// the named store is carried out.
+func TestACheckoutIsDiscardedOnlyByANodeOnItsStore(t *testing.T) {
+	t.Parallel()
+
+	const here, there = "ceph:fsid/pool-a", "ceph:fsid/pool-b"
+
+	for name, c := range map[string]struct {
+		store    string
+		storeErr error
+		named    string
+		discards bool
+		says     string
+	}{
+		"on the named store":     {here, nil, here, true, ""},
+		"naming none":            {there, nil, "", false, "names no store"},
+		"moved to another store": {there, nil, here, false, "is on store " + there},
+		"unable to say":          {"", errors.New("the cluster did not answer"), here, false, "read which store"},
+	} {
+		host := &discardingHost{launchingHost: &launchingHost{
+			fakeProvider: &fakeProvider{kind: config.ProviderFirecracker, live: map[string]*provider.Instance{}},
+		}, store: c.store, storeErr: c.storeErr}
+
+		a, node := newAllocatorWithHost(t)
+		r := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, host, nil)
+
+		cmd := aLaunch()
+		cmd.Store = c.named
+
+		err := r.workspaceDiscard(t.Context(), cmd)
+
+		switch {
+		case c.discards && (err != nil || host.discarded != 1):
+			t.Errorf("%s: discarded %d times, %v; want once", name, host.discarded, err)
+		case !c.discards && (err == nil || !strings.Contains(err.Error(), c.says) || host.discarded != 0):
+			t.Errorf("%s: discarded %d times, %v; want none and an error saying %q", name, host.discarded, err, c.says)
+		}
+	}
+}
+
+// A WORKSPACE IS STARTED ONLY ON THE STORE ITS START NAMES (#1085): a node now on another
+// store, or that cannot say which it is on, starts nothing, so its checkout is never
+// claimed where the ledger does not say it is, and never answers that nothing started:
+// an earlier attempt may have attached the checkout. With no instance there, its VMM is
+// gone and the checkout kept for recovery.
+func TestAWorkspaceIsStartedOnlyOnTheStoreItNames(t *testing.T) {
+	t.Parallel()
+
+	const here, there = "ceph:fsid/pool-a", "ceph:fsid/pool-b"
+
+	for name, c := range map[string]struct {
+		store    string
+		storeErr error
+		starts   bool
+	}{
+		"on the named store":     {here, nil, true},
+		"moved to another store": {there, nil, false},
+		"unable to say":          {"", errors.New("the cluster did not answer"), false},
+	} {
+		host := &discardingHost{launchingHost: &launchingHost{
+			fakeProvider: &fakeProvider{kind: config.ProviderFirecracker, live: map[string]*provider.Instance{}},
+		}, store: c.store, storeErr: c.storeErr}
+
+		a, node := newAllocatorWithHost(t)
+		r := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, host, nil)
+
+		cmd := aLaunch()
+		cmd.Store = here
+
+		var out nodeapi.WorkspaceResult
+
+		err := r.workspaceLaunch(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, &out)
+
+		switch {
+		case c.starts && (err != nil || len(host.specs()) != 1):
+			t.Errorf("%s: started %d, %v; want one", name, len(host.specs()), err)
+		case !c.starts && (err == nil || out.NothingStarted || out.NotAttempted || !out.Stopped ||
+			len(host.specs()) != 0):
+			t.Errorf("%s: started %d, nothing started %t, not attempted %t, stopped %t, %v; want none, gone with "+
+				"its checkout kept", name, len(host.specs()), out.NothingStarted, out.NotAttempted, out.Stopped, err)
+		}
 	}
 }

@@ -484,3 +484,45 @@ func TestDiscardIsOneUnambiguousTrue(t *testing.T) {
 			code, raw, ws.requests)
 	}
 }
+
+// A WORKSPACE DESTROYED ON ITS STORE'S LOSS IS NEVER SHOWN DESTROYED (#1085): its owner
+// is shown store_lost and that its discard was not performed, and one destroyed on a
+// discard is shown destroyed and its checkout discarded, each as the document says.
+func TestAWorkspaceOnALostStoreIsNeverShownDestroyed(t *testing.T) {
+	t.Parallel()
+
+	ws := backend()
+
+	lost := ws.rows[wsID(1)]
+	lost.State, lost.DestroyProof = workspace.StateDestroyed, workspace.DestroyStoreLost
+	ws.rows[wsID(1)] = lost
+
+	a := workspacesAPI(t, ws)
+
+	_, body := send(t, a, person(t, ""), http.MethodGet, "/api/v1/workspaces/{id}", "/api/v1/workspaces/"+wsID(1), "")
+
+	var got api.WorkspaceResponse
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatal(err)
+	}
+
+	if got.State != "store_lost" || got.Storage != "discard not performed: store acknowledged lost" {
+		t.Errorf("a workspace destroyed on its store's loss is shown %q, %q", got.State, got.Storage)
+	}
+
+	ws.mu.Lock()
+	discarded := ws.rows[wsID(1)]
+	discarded.DestroyProof = workspace.DestroyDiscarded
+	ws.rows[wsID(1)] = discarded
+	ws.mu.Unlock()
+
+	_, body = send(t, a, person(t, ""), http.MethodGet, "/api/v1/workspaces/{id}", "/api/v1/workspaces/"+wsID(1), "")
+
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatal(err)
+	}
+
+	if got.State != "destroyed" || got.Storage != "its checkout discarded" {
+		t.Errorf("a workspace destroyed on a discard is shown %q, %q", got.State, got.Storage)
+	}
+}

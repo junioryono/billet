@@ -5,6 +5,8 @@ import (
 	"errors"
 	"io"
 	"net"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -501,5 +503,236 @@ func TestTheControlQueueFollowsTheStreamLimit(t *testing.T) {
 	// PINNED APART FROM THE MULTIPLIER IT TESTS: four frames a stream.
 	if got, want := cap(s.control), 4*4*DefaultMaxStreams; got != want {
 		t.Errorf("a session holding up to %d streams queues %d control frames, want %d", 4*DefaultMaxStreams, got, want)
+	}
+}
+
+// A STREAM RESET AS LOST DELIVERS NOTHING IT HAD NOT DELIVERED: input queued for a guest
+// whose terminal was aborted never reaches it, where a normal reset still delivers what
+// came before it.
+func TestAStreamResetAsLostDeliversNothingQueued(t *testing.T) {
+	t.Parallel()
+
+	opener, acceptor := pair(t, echoHandler)
+
+	for _, tc := range []struct {
+		side *Session
+		end  error
+		want string
+	}{
+		{acceptor, &ResetError{Code: ResetLost}, ""},
+		{acceptor, &ResetError{Code: ResetCancelled}, ""},
+		{acceptor, io.EOF, "queued keys"},
+		// THE OPENER STILL READS WHAT THE FAR END SENT BEFORE ITS RESET: a guest's Exit.
+		{opener, &ResetError{Code: ResetLost}, "queued keys"},
+	} {
+		st := newStream(tc.side, 1<<20)
+		if err := st.received([]byte("queued keys")); err != nil {
+			t.Fatal(err)
+		}
+
+		st.end(tc.end)
+
+		got, err := io.ReadAll(st)
+		if string(got) != tc.want {
+			t.Errorf("a stream (opener %v) ended by %v read %q (%v), want %q", tc.side.opener, tc.end, got, err,
+				tc.want)
+		}
+	}
+}
+
+// DATA WAITING FOR THE CONNECTION WHEN ITS STREAM IS RESET IS NEVER SENT, and waits no
+// longer: the reset wakes it while the connection is still another's, so nothing typed
+// reaches a guest after its terminal was aborted and nothing holds the terminal's place.
+func TestDataWaitingAtAResetIsNeverSent(t *testing.T) {
+	t.Parallel()
+
+	opener, _ := pair(t, echoHandler)
+
+	st, err := opener.Open(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// THE CONNECTION IS ANOTHER'S while the data waits for it, until the test ends.
+	opener.wlock <- struct{}{}
+	t.Cleanup(func() { <-opener.wlock })
+
+	wrote := make(chan error, 1)
+
+	go func() {
+		_, err := st.Write([]byte("late keys"))
+		wrote <- err
+	}()
+
+	waitForTheConnection(t, "TestDataWaitingAtAResetIsNeverSent")
+
+	st.Reset(ResetLost)
+
+	select {
+	case err := <-wrote:
+		if !errors.Is(err, ErrStreamClosed) {
+			t.Errorf("data waiting at its stream's reset was written: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the write still waits for the connection after its stream's reset")
+	}
+}
+
+// A HALF-CLOSE WAITS BEHIND DATA ALREADY ADMITTED: data a Write took credit for before the
+// half-close reaches the far end, and then the end of what this side sends, never the end
+// first (which the peer would answer by dropping the data while the Write said it was
+// sent). The writer is held just after its admission, while the half-close either sends its
+// end or waits behind it.
+func TestAHalfCloseKeepsTheDataBeforeIt(t *testing.T) {
+	t.Parallel()
+
+	got := make(chan string, 1)
+
+	opener, _ := pair(t, func(context.Context, []byte) (io.ReadWriteCloser, error) {
+		near, far := halfClosingPipe()
+
+		go func() {
+			defer far.Close()
+
+			all, _ := io.ReadAll(far) //nolint:errcheck // the end is what is read for; what came before it is checked
+			got <- string(all)
+		}()
+
+		return near, nil
+	})
+
+	for range 3 {
+		st, err := opener.Open(t.Context(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// THE WRITER HELD JUST AFTER ITS ADMISSION, before it asks for its turn, and let go
+		// however the test ends.
+		admitted, proceed := make(chan struct{}), make(chan struct{})
+
+		var let sync.Once
+
+		letGo := func() { let.Do(func() { close(proceed) }) }
+		t.Cleanup(letGo)
+
+		st.mu.Lock()
+		st.afterAdmit = func() {
+			close(admitted)
+			<-proceed
+		}
+		st.mu.Unlock()
+
+		wrote := make(chan error, 1)
+
+		go func() {
+			_, err := st.Write([]byte("admitted"))
+			wrote <- err
+		}()
+
+		select {
+		case <-admitted:
+		case err := <-wrote:
+			t.Fatalf("the write returned before its admission: %v", err)
+		case <-time.After(10 * time.Second):
+			t.Fatal("the write was never admitted")
+		}
+
+		// THE HALF-CLOSE, which either sends its end at once or waits for the admitted data.
+		closed := make(chan error, 1)
+
+		go func() { closed <- st.CloseWrite() }()
+
+		waitFor(t, func() bool {
+			return len(closed) == 1 || goroutineIn("TestAHalfCloseKeepsTheDataBeforeIt", "(*Stream).CloseWrite",
+				"sync.(*Cond).Wait")
+		})
+
+		letGo()
+		if err := <-wrote; err != nil {
+			t.Fatalf("data admitted before a half-close was refused: %v", err)
+		}
+
+		if err := <-closed; err != nil {
+			t.Fatalf("the half-close: %v", err)
+		}
+
+		// THE FAR END READS THE DATA AND THEN THE HALF-CLOSE'S END, with the stream still
+		// open the other way.
+		select {
+		case s := <-got:
+			if s != "admitted" {
+				t.Fatalf("the far end read %q before the half-close's end, want the data written first", s)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("the far end never read the half-close's end")
+		}
+
+		_ = st.Close()
+	}
+}
+
+// waitForTheConnection waits until a goroutine the named test started waits for its turn on
+// a session's connection.
+func waitForTheConnection(t *testing.T, test string) {
+	t.Helper()
+
+	waitFor(t, func() bool { return goroutineIn(test, "(*Session).writeFrameThen") })
+}
+
+// goroutineIn says a goroutine the named test started is in every one of frames.
+func goroutineIn(test string, frames ...string) bool {
+	buf := make([]byte, 1<<20)
+	buf = buf[:runtime.Stack(buf, true)]
+
+	for g := range strings.SplitSeq(string(buf), "\n\n") {
+		if !strings.Contains(g, test) {
+			continue
+		}
+
+		in := true
+
+		for _, f := range frames {
+			in = in && strings.Contains(g, f)
+		}
+
+		if in {
+			return true
+		}
+	}
+
+	return false
+}
+
+// A HALF-CLOSE WAITING FOR THE CONNECTION WHEN ITS STREAM IS RESET RETURNS, and sends no
+// close for a stream that ended: the connection stays another's throughout.
+func TestAHalfCloseWaitingAtAResetReturns(t *testing.T) {
+	t.Parallel()
+
+	opener, _ := pair(t, echoHandler)
+
+	st, err := opener.Open(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	opener.wlock <- struct{}{}
+	t.Cleanup(func() { <-opener.wlock })
+
+	closed := make(chan error, 1)
+
+	go func() { closed <- st.CloseWrite() }()
+
+	waitForTheConnection(t, "TestAHalfCloseWaitingAtAResetReturns")
+
+	st.Reset(ResetLost)
+
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Errorf("a half-close at its stream's reset answered %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("a half-close still waits for the connection after its stream's reset")
 	}
 }

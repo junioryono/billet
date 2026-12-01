@@ -144,6 +144,10 @@ type WorkspaceCommand struct {
 	Branch        string `json:"branch,omitempty"`
 	// Generations are a destroyed workspace's generations to discard.
 	Generations []string `json:"generations,omitempty"`
+	// Store is the store a workspace's checkout is in, ceph:<fsid>/<pool>, on its start
+	// and its discard from VersionWorkspaceStore (#1085): a node on another refuses
+	// either.
+	Store string `json:"store,omitempty"`
 	// Builders are the golden families a reclaim removes.
 	Builders []string `json:"builders,omitempty"`
 	// Network is a workspace's egress list and preview ports, which every launch,
@@ -170,9 +174,19 @@ type WorkspaceDelivery struct {
 // WorkspaceNetwork is a workspace's network on the wire: what its guest may reach, in
 // a tier's egress grammar, and the ports the relay may open a connection to. Both are
 // always present, an empty list being one that reaches only GitHub's runner endpoints.
+// Previews, from VersionPreviewURLs, is each preview port's URL as a browser opens it,
+// which the guest is told so its application can name its own; absent when the control
+// plane serves no previews.
 type WorkspaceNetwork struct {
-	Allow        []string `json:"allow"`
-	PreviewPorts []uint16 `json:"preview_ports"`
+	Allow        []string     `json:"allow"`
+	PreviewPorts []uint16     `json:"preview_ports"`
+	Previews     []PreviewURL `json:"previews,omitempty"`
+}
+
+// PreviewURL is one preview port's URL.
+type PreviewURL struct {
+	Port uint16 `json:"port"`
+	URL  string `json:"url"`
 }
 
 // LaunchesWorkspace reports whether kind starts a workspace's VMM, and so must carry

@@ -328,6 +328,7 @@ func (p *Provider) recordLocked(spec provider.Spec, ws, volume string) (*provide
 	}
 	if spec.Workspace != nil {
 		r.previews = slices.Clone(spec.Workspace.PreviewPorts)
+		r.previewURLs = slices.Clone(spec.Workspace.PreviewURLs)
 	}
 	p.host.instances[spec.Name] = r
 
@@ -680,4 +681,19 @@ func (p *Provider) RestoredReleased(ctx context.Context, instance string) (bool,
 	i, ok := p.host.instances[instance]
 
 	return ok && i.owner == p.owner, nil
+}
+
+// PreviewURLs is what the guest of the running VMM of workspace was told its preview
+// URLs are, and whether one runs.
+func (h *Host) PreviewURLs(workspace string) ([]provider.PreviewURL, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	for _, r := range h.instances {
+		if r.workload == provider.WorkloadWorkspace && r.workspace == workspace {
+			return slices.Clone(r.previewURLs), true
+		}
+	}
+
+	return nil, false
 }

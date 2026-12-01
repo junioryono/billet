@@ -78,7 +78,7 @@ Guaranteed, each by a check that refuses rather than proceeds:
 
 Not guaranteed, and said so:
 - A writer of the live ledger is trusted for who receives what; a rollback of a value and its ciphertext together is not detected.
-- Stage 1 refuses nothing a user can reach: `server.workspaces` is refused by config, so the store is exercised by tests until stage 2's declarations.
+- Declarations and values reach the store from stage 2, through `billet workspaces secrets` and the edge's API; nothing delivers a value into a guest until stage 4.
 - A value set through the API passes through the edge's JSON decoder, whose copy of it is a Go string that is not cleared; it lives in the control plane's memory until it is collected.
 
 ### What this does not do, said plainly

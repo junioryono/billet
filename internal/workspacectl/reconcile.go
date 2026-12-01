@@ -216,7 +216,7 @@ func (c *Controller) remove(ctx context.Context, g workspace.Golden) error {
 		return nil
 	}
 
-	node, ok := c.storeNode(ctx, g.StoreID, false)
+	node, ok := c.storeNode(ctx, g.StoreID, false, nodeapi.VersionWorkspaces)
 	if !ok {
 		return nil
 	}
@@ -236,7 +236,7 @@ func (c *Controller) remove(ctx context.Context, g workspace.Golden) error {
 
 // storeNode is a host registered now whose golden store is store, and that runs
 // workspaces when runs is set (a workspace's storage is discarded only by one).
-func (c *Controller) storeNode(ctx context.Context, store string, runs bool) (string, bool) {
+func (c *Controller) storeNode(ctx context.Context, store string, runs bool, minWire int) (string, bool) {
 	if store == "" {
 		return "", false
 	}
@@ -247,7 +247,7 @@ func (c *Controller) storeNode(ctx context.Context, store string, runs bool) (st
 	}
 
 	for _, n := range nodes {
-		if n.Store != store || n.Wire < nodeapi.VersionWorkspaces || (runs && !n.Runs) {
+		if n.Store != store || n.Wire < minWire || (runs && !n.Runs) {
 			continue
 		}
 
@@ -257,6 +257,108 @@ func (c *Controller) storeNode(ctx context.Context, store string, runs bool) (st
 	}
 
 	return "", false
+}
+
+// settleWithoutDiscard finishes a destroy on a proof that needs no discard, when the
+// ledger holds one, and answers whether it did; a refusal leaves it to the discard.
+func (c *Controller) settleWithoutDiscard(ctx context.Context, ws workspace.Workspace, store string) (bool, error) {
+	var proof workspace.DestroyProof
+
+	dispatched, err := c.alloc.WorkspaceDispatched(ctx, ws.ID)
+	if err != nil {
+		return false, err
+	}
+
+	switch {
+	case !dispatched && ws.ForkedFrom == "":
+		proof = workspace.DestroyNeverDispatched
+	case store != "":
+		lost, err := c.alloc.StoreAcknowledgedLost(ctx, store)
+		if err != nil || !lost {
+			return false, err
+		}
+
+		proof = workspace.DestroyStoreLost
+	default:
+		return false, nil
+	}
+
+	err = c.alloc.FinishDestroy(ctx, ws.ID, ws.Epoch, proof)
+
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, alloc.ErrWorkspaceRefused):
+		// A HOST OF ITS STORE REMAINS, or a start of it was not store-checked: the
+		// discard settles it.
+		return false, nil
+	}
+
+	return false, err
+}
+
+// discardHost is a host in contact on store that can take a checkout's discard: at the
+// discard's wire, drained or not, since a drain refuses new work and not the end of old.
+func (c *Controller) discardHost(ctx context.Context, store string) (string, bool) {
+	if store == "" {
+		return "", false
+	}
+
+	hosts, err := c.alloc.StoreHosts(ctx, store)
+	if err != nil {
+		return "", false
+	}
+
+	for _, h := range hosts {
+		if h.Wire < nodeapi.VersionWorkspaceStore {
+			continue
+		}
+
+		if target, ok := c.wire.WorkspaceTargetOf(h.Name); ok && target.Wire >= nodeapi.VersionWorkspaceStore {
+			return h.Name, true
+		}
+	}
+
+	return "", false
+}
+
+// discardsElsewhere says whether a checkout's discard is asked of another host of its
+// store than node, the last that ran it: node now registers another store, or is not in
+// contact, or speaks a wire below the discard's. Once every VMM of the workspace is
+// proved gone, any host of the store discards, and the discard names the store, so the
+// host asked checks it.
+func (c *Controller) discardsElsewhere(ctx context.Context, node, store string) bool {
+	if moved, ok := c.nodeOnOtherStore(ctx, node, store); ok {
+		if moved {
+			return true
+		}
+	}
+
+	target, ok := c.wire.WorkspaceTargetOf(node)
+
+	return !ok || target.Wire < nodeapi.VersionWorkspaceStore
+}
+
+// nodeOnOtherStore says whether node, placeable now, registers a store other than
+// store; false with ok false when it is not placeable, which the discard's own check
+// answers for.
+func (c *Controller) nodeOnOtherStore(ctx context.Context, node, store string) (bool, bool) {
+	if node == "" || store == "" {
+		return false, false
+	}
+
+	nodes, err := c.alloc.WorkspaceNodes(ctx)
+	if err != nil {
+		return false, false
+	}
+
+	for _, n := range nodes {
+		if n.Name == node {
+			return n.Store != store, true
+		}
+	}
+
+	return false, false
 }
 
 // workspaces carries every open workspace's explicit request one step further.
@@ -443,9 +545,30 @@ func (c *Controller) destroy(ctx context.Context, ws workspace.Workspace) error 
 		byNode[g.Node] = append(byNode[g.Node], g.ID)
 	}
 
-	volumeNode := ""
+	volumeNode, store := "", ""
 	if len(computes) > 0 {
-		volumeNode = computes[len(computes)-1].Node
+		volumeNode, store = computes[len(computes)-1].Node, computes[len(computes)-1].StoreID
+	}
+
+	// SETTLED WITHOUT A DISCARD ONLY ON A PROOF THE LEDGER HOLDS (#1085), which
+	// FinishDestroy reads in its own transaction and refuses while a host of the store
+	// remains, which is then asked to discard: no start of it was ever handed to a host,
+	// so it has no checkout; or its store is acknowledged lost, and the discard is never
+	// performed. A generation is settled by a discard alone.
+	if len(gens) == 0 {
+		if settled, err := c.settleWithoutDiscard(ctx, ws, store); settled || err != nil {
+			return err
+		}
+	}
+
+	// THE CHECKOUT IS DISCARDED BY A HOST OF ITS STORE (#1085): one whose last host now
+	// registers another store is asked of a host of its own, and the discard names the
+	// store either way, so a host that moved since is refused rather than believed.
+	if c.discardsElsewhere(ctx, volumeNode, store) && len(byNode[volumeNode]) == 0 {
+		if other, ok := c.discardHost(ctx, store); ok {
+			delete(byNode, volumeNode)
+			volumeNode = other
+		}
 	}
 
 	if volumeNode != "" {
@@ -464,7 +587,7 @@ func (c *Controller) destroy(ctx context.Context, ws workspace.Workspace) error 
 				return err
 			}
 
-			other, ok := c.storeNode(ctx, computes[len(computes)-1].StoreID, true)
+			other, ok := c.discardHost(ctx, computes[len(computes)-1].StoreID)
 			if !ok {
 				return nil
 			}
@@ -473,8 +596,8 @@ func (c *Controller) destroy(ctx context.Context, ws workspace.Workspace) error 
 		}
 
 		res, _, err := c.ask(ctx, node, nodeapi.CommandWorkspaceDiscard, nodeapi.WorkspaceCommand{
-			Workspace: ws.ID, Volume: ws.Volume, Generations: ids,
-		}, nodeplane.WorkspaceDispatch{})
+			Workspace: ws.ID, Volume: ws.Volume, Generations: ids, Store: store,
+		}, nodeplane.WorkspaceDispatch{MinWire: nodeapi.VersionWorkspaceStore})
 		if err != nil {
 			return err
 		}
@@ -484,7 +607,7 @@ func (c *Controller) destroy(ctx context.Context, ws workspace.Workspace) error 
 		}
 	}
 
-	return c.alloc.FinishDestroy(ctx, ws.ID, ws.Epoch)
+	return c.alloc.FinishDestroy(ctx, ws.ID, ws.Epoch, workspace.DestroyDiscarded)
 }
 
 // computes starts every compute lease placed for a workspace, asks again of one
@@ -592,8 +715,9 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 
 	body := nodeapi.WorkspaceCommand{
 		Workspace: ws.ID, Volume: ws.Volume, Owner: ws.Owner, Organisation: ws.Organisation,
-		Repository: ws.Repository,
-		Network:    &nodeapi.WorkspaceNetwork{Allow: network.Allow, PreviewPorts: network.PreviewPorts},
+		Repository: ws.Repository, Store: cmp.StoreID,
+		Network: &nodeapi.WorkspaceNetwork{Allow: network.Allow, PreviewPorts: network.PreviewPorts,
+			Previews: c.previewURLs(ws.ID, network.PreviewPorts)},
 	}
 
 	var kind nodeapi.CommandKind
@@ -1018,4 +1142,22 @@ func (c *Controller) reclaimSweep(ctx context.Context) error {
 	}
 
 	return errors.Join(errs...)
+}
+
+// previewURLs is each of ports' preview URL for workspace id, as a browser opens it; none
+// when the edge serves no previews.
+func (c *Controller) previewURLs(id string, ports []uint16) []nodeapi.PreviewURL {
+	if c.previewOrigin == nil {
+		return nil
+	}
+
+	var out []nodeapi.PreviewURL
+
+	for _, port := range ports {
+		if u := c.previewOrigin(port, id); u != "" {
+			out = append(out, nodeapi.PreviewURL{Port: port, URL: u})
+		}
+	}
+
+	return out
 }
