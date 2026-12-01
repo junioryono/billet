@@ -12,3 +12,7 @@ const epermProvedLater = false
 // as it is delivered, so one kill reaches every member, and the group's end is
 // proved after the reap.
 func killUntilAlone(int, time.Time) bool { return true }
+
+// ownershipHonoured is macOS's question alone: Linux has no mount that ignores the
+// owners its files record.
+func ownershipHonoured(string) bool { return true }

@@ -611,8 +611,10 @@ func checkOp(path string) error {
 	for i, part := range parts {
 		at = filepath.Join(at, part)
 
+		// OWNERS MEAN SOMETHING ONLY WHERE THE VOLUME KEEPS THEM, asked of every entry,
+		// since a directory on the way may be another volume's mount.
 		fi, err := os.Lstat(at)
-		if err != nil || fi.Mode()&os.ModeSymlink != 0 {
+		if err != nil || fi.Mode()&os.ModeSymlink != 0 || !ownershipHonoured(at) {
 			return ErrUntrustedOp
 		}
 

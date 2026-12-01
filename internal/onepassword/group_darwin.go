@@ -49,3 +49,16 @@ func killUntilAlone(pgid int, deadline time.Time) bool {
 
 	return true
 }
+
+// ownershipHonoured reports whether the volume path is on keeps the owners its files
+// record: macOS can mount a volume ignoring them (MNT_IGNORE_OWNERSHIP, as it does
+// external drives), where every file reads as the viewer's own and an owner proves
+// nothing. A volume that cannot be asked says no.
+func ownershipHonoured(path string) bool {
+	var st unix.Statfs_t
+	if err := unix.Statfs(path, &st); err != nil {
+		return false
+	}
+
+	return st.Flags&unix.MNT_IGNORE_OWNERSHIP == 0
+}
