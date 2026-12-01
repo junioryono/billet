@@ -65,8 +65,19 @@ size=0
 if [ ! -f "$token_file" ] || ! size=$(wc -c <"$token_file") || [ "$size" -gt 4097 ]; then
 	fail "the token file is not a regular file of a token's size"
 fi
+# A NUMBER, as BSD wc pads it with spaces.
+size=$((size + 0))
 # NEVER EXPORTED, whatever the caller exported under the same name.
 declare +x token
+# THE FILE'S OWN BYTES, before the shell reads them: a command substitution drops a
+# NUL and every trailing newline, so a file holding either would otherwise pass as
+# the token without them. One line, of a token's characters, its newline optional.
+bad=$(LC_ALL=C tr -d 'A-Za-z0-9_.-' <"$token_file" | od -An -tx1 | tr -d ' \n') ||
+	fail "cannot read the token file"
+case "$bad" in
+'' | 0a) ;;
+*) fail "the token holds a character a GitHub token does not, or is more than one line (${size} bytes read)" ;;
+esac
 # NO MORE THAN A TOKEN'S SIZE, whatever the file became since it was measured.
 token=$(head -c 4098 -- "$token_file") || fail "cannot read the token file"
 # NEVER QUOTED: what is wrong with it is said by its length and its alphabet alone.

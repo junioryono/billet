@@ -551,10 +551,11 @@ trial_completion() {
 			mount --bind "/$sub" "$dir/merged/$sub"
 		done
 		# THE CREDENTIAL, AND ONLY IT, where the completer is told it is: it lives
-		# beside the token, on a mount nothing else bound here reaches.
+		# beside the token, on a mount nothing else bound here reaches, and is seen at
+		# a fixed path of the copy's own.
 		if [ -n "$GITHUB_CREDENTIALS" ]; then
-			mkdir -p "$dir/merged$GITHUB_CREDENTIALS"
-			mount --bind "$GITHUB_CREDENTIALS" "$dir/merged$GITHUB_CREDENTIALS"
+			mkdir -p "$dir/merged$TRIAL_GITHUB_DIR"
+			mount --bind "$GITHUB_CREDENTIALS" "$dir/merged$TRIAL_GITHUB_DIR"
 		fi
 		rm -f "$report"
 
@@ -562,7 +563,7 @@ trial_completion() {
 		# builder's address: through the token's configuration, which the copy has
 		# bound in, never through a file in the copy.
 		trial_env=(PATH="$TRIAL_PATH" BILLET_COMPLETION_REPORT="$report")
-		[ -z "$GITHUB_CREDENTIALS" ] || trial_env+=(CURL_HOME="$GITHUB_CREDENTIALS")
+		[ -z "$GITHUB_CREDENTIALS" ] || trial_env+=(CURL_HOME="$TRIAL_GITHUB_DIR")
 
 		before=$(fs_used "$dir")
 		peak=$before
@@ -738,6 +739,9 @@ on_signal() {
 # GITHUB_CREDENTIALS is the directory holding the GitHub API token and the curl
 # configuration that sends it to api.github.com alone, or empty; the traps read it.
 GITHUB_CREDENTIALS=""
+# Where a trial completion's copy sees that directory: a fixed path of the copy's
+# own, outside anything the completer cleans and whatever the token's own path is.
+TRIAL_GITHUB_DIR=/var/lib/billet-github-api
 
 # prepare_github_credentials copies the token into GITHUB_CREDENTIALS, a fresh
 # directory beside the token file, on the tmpfs its giver keeps it on, proved one:
@@ -753,6 +757,11 @@ prepare_github_credentials() {
 	fi
 	if [ ! -r "$GITHUB_API_TOKEN_FILE" ]; then
 		echo "BILLET_GITHUB_API_TOKEN_FILE names $GITHUB_API_TOKEN_FILE, which cannot be read" >&2
+		return 1
+	fi
+	# THE FILE ITSELF, never a link: the tmpfs proved below is its directory's.
+	if [ -L "$GITHUB_API_TOKEN_FILE" ]; then
+		echo "BILLET_GITHUB_API_TOKEN_FILE names $GITHUB_API_TOKEN_FILE, which is a symbolic link" >&2
 		return 1
 	fi
 	# A REGULAR FILE OF A TOKEN'S SIZE, before anything copies it: a FIFO would hold
@@ -781,7 +790,8 @@ prepare_github_credentials() {
 	# more than a token's size of it whatever the file became since it was measured.
 	(umask 077 && head -c 4098 -- "$GITHUB_API_TOKEN_FILE" >"$GITHUB_CREDENTIALS/token" &&
 		chmod 0600 "$GITHUB_CREDENTIALS/token") || return 1
-	"$SCRIPT_DIR/github-api-credentials.sh" "$GITHUB_CREDENTIALS/token" "$GITHUB_CREDENTIALS" "$GITHUB_CREDENTIALS"
+	# WRITTEN FOR WHERE THE TRIAL'S COPY SEES IT; the runner writes the template's own.
+	"$SCRIPT_DIR/github-api-credentials.sh" "$GITHUB_CREDENTIALS/token" "$GITHUB_CREDENTIALS" "$TRIAL_GITHUB_DIR"
 }
 
 # forget_github_credentials removes the token and its configuration once nothing

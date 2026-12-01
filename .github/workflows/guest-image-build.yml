@@ -245,20 +245,27 @@ jobs:
       # before #993, which ignores the path, never reads it and asks anonymously as it
       # always did. Every copy the build and the template's runner make lives beside
       # it, on the same mount, which nothing binds into a chroot of the image, so
-      # unmounting it ends them all. A tmpfs proved before a byte is written; written
-      # through stdin, so the token is in no argv; GitHub masks it in this log. A
-      # builder that cannot mount one builds anonymously, as before, and says so.
+      # unmounting it ends them all. The tmpfs is named for this job, so its cleanup
+      # finds it wherever a build bound it. A tmpfs proved before a byte is written;
+      # written through stdin, so the token is in no argv; GitHub masks it in this
+      # log. A builder that cannot make or mount one builds anonymously, as before,
+      # and says so.
       - name: Hand the build GitHub's API token
+        id: token
         run: |
           set -euo pipefail
           # THIS SHELL'S ALONE: nothing it runs inherits the token.
           export -n API_TOKEN
 
-          dir=$(sudo mktemp -d /var/lib/billet-guest-api-token.XXXXXX)
+          if ! dir=$(sudo mktemp -d /var/lib/billet-guest-api-token.XXXXXX); then
+            echo "::warning::could not make a directory for GitHub's API token; the template asks GitHub's API anonymously"
+            exit 0
+          fi
           # NAMED TO THE CLEANUP BEFORE ANYTHING IS MOUNTED ON IT, so what this step
-          # made is removed whatever happens next, and nothing else ever is.
-          echo "BILLET_GITHUB_API_TOKEN_DIR=$dir" >>"$GITHUB_ENV"
-          if ! sudo mount -t tmpfs -o size=1m,mode=0700 billet-guest-api-token "$dir"; then
+          # made is removed whatever happens next, and nothing else ever is: as this
+          # step's own output, which nothing a job inherits can stand in for.
+          echo "dir=$dir" >>"$GITHUB_OUTPUT"
+          if ! sudo mount -t tmpfs -o size=1m,mode=0700 "billet-guest-api-token-${dir##*.}" "$dir"; then
             echo "::warning::could not mount a tmpfs for GitHub's API token; the template asks GitHub's API anonymously"
             exit 0
           fi
@@ -268,7 +275,7 @@ jobs:
             exit 1
           fi
           printf '%s\n' "$API_TOKEN" | sudo sh -c 'umask 077 && cat >"$1/token"' sh "$dir"
-          echo "BILLET_GITHUB_API_TOKEN_FILE=$dir/token" >>"$GITHUB_ENV"
+          echo "file=$dir/token" >>"$GITHUB_OUTPUT"
         env:
           API_TOKEN: ${{ github.token }}
 
@@ -280,25 +287,39 @@ jobs:
             scripts/build-guest-image.sh
         env:
           RUNNER_VERSION: ${{ inputs.runner_version }}
+          BILLET_GITHUB_API_TOKEN_FILE: ${{ steps.token.outputs.file }}
 
-      # WHATEVER THE BUILD DID, the token leaves the builder with this step: the mount
-      # this job made, and with it every copy beside the token, unmounted for as long
-      # as it is still one, and then its directory. Nothing this job did not make.
+      # WHATEVER THE BUILD DID, the token leaves the builder with this step: every
+      # mount of the tmpfs this job made, wherever a build bound it (a trial killed
+      # before its traps leaves its bind, which outlives the mount it came from),
+      # deepest first, and then its directory. Nothing this job did not make. What
+      # cannot be unmounted, or cannot be told to be, fails the step. findmnt lists a
+      # bind of a directory of the tmpfs under its source, and mountpoint answers 32
+      # for a directory that is not one (util-linux, ubuntu:24.04, 2026-11-30).
       - name: Remove the GitHub API token
         if: always()
         run: |
           set -euo pipefail
 
-          dir=${BILLET_GITHUB_API_TOKEN_DIR:-}
+          dir=${TOKEN_DIR:-}
           [ -n "$dir" ] || exit 0
-          while mountpoint -q "$dir"; do
-            sudo umount "$dir" || break
+          src=billet-guest-api-token-${dir##*.}
+          { findmnt -rn -o TARGET -S "$src" || true; } | sort -r | while IFS= read -r target; do
+            [ -z "$target" ] || sudo umount "$target" || true
           done
-          if mountpoint -q "$dir"; then
-            echo "could not unmount $dir, which holds GitHub's API token" >&2
+          if findmnt -rn -S "$src" >/dev/null; then
+            echo "could not unmount every mount of $src, which hold GitHub's API token" >&2
+            exit 1
+          fi
+          status=0
+          mountpoint -q "$dir" || status=$?
+          if [ "$status" -ne 32 ]; then
+            echo "$dir is still a mountpoint, or could not be told not to be (mountpoint answered $status)" >&2
             exit 1
           fi
           sudo rmdir "$dir"
+        env:
+          TOKEN_DIR: ${{ steps.token.outputs.dir }}
 
       # COMPRESSED AFTER THE BUILD, NOT DURING. The digest a consumer checks is of
       # the published bytes, so the compressed file is the artifact and its hash is

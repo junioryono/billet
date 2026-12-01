@@ -41,7 +41,7 @@ func newTrialFixture(t *testing.T) trialFixture {
 	for file, body := range map[string]string{
 		// A TARGET ALREADY MOUNTED IS REFUSED, so a copy left mounted under the next
 		// one is seen rather than stacked over.
-		"mount":   "#!/bin/sh\nfor last; do :; done\necho \"$last\" >>" + dir + "/mount.log\ngrep -qxF -- \"$last\" " + fx.mounts + " 2>/dev/null && { echo \"already mounted: $last\" >&2; exit 32; }\necho \"$last\" >>" + fx.mounts + "\n",
+		"mount":   "#!/bin/sh\nfor last; do :; done\necho \"$*\" >>" + dir + "/mount.log\ngrep -qxF -- \"$last\" " + fx.mounts + " 2>/dev/null && { echo \"already mounted: $last\" >&2; exit 32; }\necho \"$last\" >>" + fx.mounts + "\n",
 		"umount":  "#!/bin/sh\nfor target; do :; done\n[ -e " + dir + "/stuck ] && grep -qxF -- \"$target\" " + dir + "/stuck && exit 1\ngrep -vxF -- \"$target\" " + fx.mounts + " >" + fx.mounts + ".new || true\nmv " + fx.mounts + ".new " + fx.mounts + "\n",
 		"findmnt": "#!/bin/sh\ncat " + fx.mounts + " 2>/dev/null || true\n",
 		"df":      "#!/bin/sh\necho Used\ncat " + fx.used + "\n",
@@ -84,7 +84,7 @@ func newTrialFixture(t *testing.T) trialFixture {
 	fx.script = "#!/usr/bin/env bash\nset -euo pipefail\n" +
 		"SCRIPT_DIR=" + scriptDir + "\nWORK=" + filepath.Join(dir, "work") + "\n" +
 		"COMPONENTS='android-sdk codeql '\nTRIAL_DIR=''\nTRIAL_PID=''\n" +
-		"GITHUB_CREDENTIALS=${BILLET_TEST_CREDENTIALS:-}\n" +
+		"GITHUB_CREDENTIALS=${BILLET_TEST_CREDENTIALS:-}\nTRIAL_GITHUB_DIR=/var/lib/billet-github-api\n" +
 		"TRIAL_TIMEOUT=1m\nTRIAL_POLL=0\nTRIAL_REPORT=" + fx.report + "\nTRIAL_PATH=" + fx.fakes + ":/usr/bin:/bin\n" +
 		guestImageFunction(t, "fs_used") + "\n" +
 		guestImageFunction(t, "unmount_under") + "\n" +
@@ -169,13 +169,15 @@ func TestATrialCompletionHandsTheGitHubCredentialToItsInstallers(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		bound := strings.Count(string(mounts), filepath.Join(fx.dir, "work", "trial", "merged")+credentials+"\n")
-		if credentials != "" && bound != 2 || credentials == "" && strings.Contains(string(mounts), "billet-guest-api-token") {
+		// THE CREDENTIAL DIRECTORY ITSELF, AT THE COPY'S OWN FIXED PATH, in each copy.
+		bind := "--bind " + credentials + " " + filepath.Join(fx.dir, "work", "trial", "merged") + "/var/lib/billet-github-api\n"
+		bound := strings.Count(string(mounts), bind)
+		if credentials != "" && bound != 2 || credentials == "" && strings.Contains(string(mounts), "billet-github-api") {
 			t.Errorf("with credentials %q, the credential directory was bound into %d copies, want one each:\n%s",
 				credentials, bound, mounts)
 		}
-		want := credentials
-		if want == "" {
+		want := "/var/lib/billet-github-api"
+		if credentials == "" {
 			want = "unset"
 		}
 		for _, component := range []string{"android-sdk", "codeql"} {

@@ -64,7 +64,12 @@ exec)
 		# BILLET_TEST_CKSUM=empty answers success with nothing, as a driver that lost
 		# the answer would.
 		[ "${BILLET_TEST_CKSUM:-}" != empty ] || exit 0
-		exec cksum <"$BILLET_TEST_ROOT/etc/environment"
+		# AS cksum ANSWERS FOR A FILE IT IS NAMED: the checksum, the length, the name;
+		# cut short after the length's first digit under BILLET_TEST_CKSUM=cut.
+		set -- $(cksum <"$BILLET_TEST_ROOT/etc/environment")
+		if [ "${BILLET_TEST_CKSUM:-}" = cut ]; then echo "$1 $(printf %s "$2" | head -c 1)"; exit 0; fi
+		echo "$1 $2 /etc/environment"
+		exit 0
 	fi
 	if [ "$1" = rm ]; then
 		case "$4" in "$BILLET_TEST_ROOT"/*) exec rm -rf -- "$4" ;; esac

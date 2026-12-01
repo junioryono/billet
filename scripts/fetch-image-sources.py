@@ -82,7 +82,9 @@ ATTEMPTS = 5
 DEADLINE = float(os.environ.get("BILLET_SOURCES_DEADLINE", "5400"))
 TIMEOUT = float(os.environ.get("BILLET_SOURCES_TIMEOUT", "60"))
 PROGRESS = float(os.environ.get("BILLET_SOURCES_PROGRESS", "300"))
-GRACE = int(os.environ.get("BILLET_SOURCES_GRACE", "60"))
+GRACE = float(os.environ.get("BILLET_SOURCES_GRACE", "60"))
+# THE HARD STOP'S STATUS, apart from the deadline's 1, so what ended a run is known.
+HARD_STOP = 3
 
 
 class Failure(Exception):
@@ -183,14 +185,29 @@ def get(url, complete=None):
 def signed_whole(body):
     """A .dsc signed in line is whole only through its signature's end: Launchpad's
     are (measured 2026-11-30, hello 2.10-3), and a cut one parses all the same.
-    Judged by whole lines, whatever their endings and blank lines around them: one
-    is signed when any line opens a signed message, and whole only when its last
-    line ends a signature that a line before it opened."""
-    lines = [line.strip() for line in body.splitlines() if line.strip()]
+    Judged by whole lines, whatever their endings and blank lines around them, and
+    never by an indented one, which is text: one is signed when any line opens a
+    signed message, and whole only when its last line ends a signature that a line
+    after the message's opening opened."""
+    lines = [line.rstrip() for line in body.splitlines() if line.strip()]
     if b"-----BEGIN PGP SIGNED MESSAGE-----" not in lines:
         return True
-    return (len(lines) >= 2 and lines[-1] == b"-----END PGP SIGNATURE-----"
-            and b"-----BEGIN PGP SIGNATURE-----" in lines[:-1])
+    opened = lines.index(b"-----BEGIN PGP SIGNED MESSAGE-----")
+    return (lines[-1] == b"-----END PGP SIGNATURE-----"
+            and b"-----BEGIN PGP SIGNATURE-----" in lines[opened + 1:-1])
+
+
+def dsc_whole(body):
+    """A .dsc is whole when its signature is, and it names at least one file: an
+    empty answer, or one cut before its checksums, names none, and is asked for
+    again rather than refused once."""
+    if not signed_whole(body):
+        return False
+    try:
+        dsc_files(body.decode("utf-8", "replace"))
+    except Failure:
+        return False
+    return True
 
 
 def save(directory, name, url, sha256, size=None):
@@ -212,6 +229,9 @@ def save(directory, name, url, sha256, size=None):
                 f.write(chunk)
                 IN_FLIGHT.received(len(chunk))
         whole_body(r)
+        # SHORTER THAN ITS DESCRIPTION SAID is a download cut short, asked for again.
+        if size is not None and length < size:
+            raise ConnectionError(f"{name} ended at {length} of its {size} bytes")
         return digest.hexdigest(), length
 
     got, length = retried(url, stream)
@@ -253,7 +273,7 @@ def debian_source(directory, base, source, version):
     """Fetch SOURCE at VERSION as its .dsc describes it, from the directory BASE."""
     upstream = version.split(":", 1)[-1]
     dsc_name = f"{source}_{upstream}.dsc"
-    dsc = get(base + urllib.parse.quote(dsc_name), signed_whole)
+    dsc = get(base + urllib.parse.quote(dsc_name), dsc_whole)
     with open(os.path.join(directory, dsc_name), "wb") as f:
         f.write(dsc)
     for sha, size, name in dsc_files(dsc.decode("utf-8", "replace")):
@@ -384,8 +404,11 @@ def main(argv):
     # A HARD STOP NOTHING CAN HOLD, a minute past the deadline: the watch below
     # prints before it exits, and a print into a pipe nobody drains blocks, where a
     # signal still ends the process.
-    signal.signal(signal.SIGALRM, lambda *_: os._exit(1))
-    signal.alarm(int(DEADLINE) + GRACE)
+    if DEADLINE <= 0 or GRACE < 0:
+        print("fetch-image-sources: the deadline must be positive and its grace not negative", file=sys.stderr)
+        return 2
+    signal.signal(signal.SIGALRM, lambda *_: os._exit(HARD_STOP))
+    signal.setitimer(signal.ITIMER_REAL, DEADLINE + GRACE)
     # NO `with`: leaving one joins every worker, and a worker blocked on a socket
     # would hold the deadline's exit for as long as it is blocked.
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=8)
@@ -429,14 +452,16 @@ def main(argv):
             # the deadline's watch, and the exit would then wait on the other workers.
             except Exception as e:  # noqa: BLE001
                 failures.append(f"{'linux' if source == 'guest-kernel' else source} {version}: {e}")
-    # THE NETWORK IS DONE: what follows reads only the disk.
-    signal.alarm(0)
     pool.shutdown(wait=False)
+    # THE HARD STOP HOLDS THROUGH SAYING WHAT FAILED, which a held output could block.
     if failures:
         for failure in sorted(failures):
             print(f"fetch-image-sources: {failure}", file=sys.stderr)
         print(f"fetch-image-sources: {len(failures)} of {len(jobs)} sources could not be fetched and verified", file=sys.stderr)
+        sys.stderr.flush()
         return 1
+    # THE NETWORK IS DONE: what follows reads only the disk.
+    signal.setitimer(signal.ITIMER_REAL, 0)
 
     total, files = 0, 0
     rows = [(s, v, "reviewed", "-", "-", "-") for s, v in reviewed]

@@ -46,6 +46,8 @@ type sourceServer struct {
 type onceAnswer struct {
 	status int
 	body   string
+	// held declares the body's length, sends it, and then holds the answer open.
+	held bool
 }
 
 func newSourceServer(t *testing.T) *sourceServer {
@@ -93,9 +95,22 @@ func newSourceServer(t *testing.T) *sourceServer {
 			return
 		}
 		if answered {
-			w.Header().Set("Content-Length", strconv.Itoa(len(first.body)))
+			length := len(first.body)
+			if first.held {
+				length *= 2
+			}
+			w.Header().Set("Content-Length", strconv.Itoa(length))
 			w.WriteHeader(first.status)
 			fmt.Fprint(w, first.body)
+			if first.held {
+				if err := http.NewResponseController(w).Flush(); err != nil {
+					return
+				}
+				select {
+				case <-r.Context().Done():
+				case <-release:
+				}
+			}
 
 			return
 		}
@@ -165,7 +180,15 @@ func (s *sourceServer) breakChunks(path string, n int) {
 func (s *sourceServer) answerOnce(path string, status int, body string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.once[path] = onceAnswer{status, body}
+	s.once[path] = onceAnswer{status: status, body: body}
+}
+
+// answerOnceHeld makes PATH's next answer STATUS with the first half of a body it
+// declares whole, and then nothing until the client goes.
+func (s *sourceServer) answerOnceHeld(path string, status int, body string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.once[path] = onceAnswer{status: status, body: body, held: true}
 }
 
 // timesAsked is how many times PATH was asked for.
@@ -453,7 +476,8 @@ func TestTheSourceArchiveRefusesWhatItCannotVerify(t *testing.T) {
 			stage: func(t *testing.T, fx *sourceFixture) {
 				t.Helper()
 
-				fx.srv.serve("/ubuntu/+archive/primary/+sourcefiles/hello/2.10-3/hello_2.10.orig.tar.gz", "tampered")
+				// AS LONG AS THE ONE IT STANDS FOR, so its digest, not its length, refuses it.
+				fx.srv.serve("/ubuntu/+archive/primary/+sourcefiles/hello/2.10-3/hello_2.10.orig.tar.gz", "tampered upstr")
 			},
 			want:   "hello 2.10-3: hello_2.10.orig.tar.gz: sha256",
 			absent: "hello_2.10-3/hello_2.10.orig.tar.gz",
@@ -1089,9 +1113,45 @@ func TestTheSourceFetchEndsWhenItsOutputIsHeld(t *testing.T) {
 	if ctx.Err() != nil {
 		t.Fatalf("the fetch was still running a minute in, its output held")
 	}
+	// THE HARD STOP'S OWN STATUS: the deadline's exit is 1, and it was held.
 	exit := (*exec.ExitError)(nil)
-	if !errors.As(err, &exit) || exit.ExitCode() != 1 {
-		t.Errorf("the fetch ended %v, want status 1", err)
+	if !errors.As(err, &exit) || exit.ExitCode() != 3 {
+		t.Errorf("the fetch ended %v, want the hard stop's status 3", err)
+	}
+}
+
+// AN ANSWER'S STATUS IS JUDGED BEFORE ITS BODY IS READ: a 206 whose body is held
+// open is refused at once and asked for again, rather than read until the socket's
+// timeout; and a tarball shorter than its description said is asked for again
+// rather than refused by its digest once.
+func TestAPartIsRefusedBeforeItIsRead(t *testing.T) {
+	t.Parallel()
+
+	fx := newSourceFixture(t)
+	dsc := "/ubuntu/+archive/primary/+sourcefiles/hello/2.10-3/hello_2.10-3.dsc"
+	orig := "/ubuntu/+archive/primary/+sourcefiles/hello/2.10-3/hello_2.10.orig.tar.gz"
+	fx.srv.mu.Lock()
+	body := fx.srv.files[dsc]
+	fx.srv.mu.Unlock()
+	fx.srv.answerOnceHeld(dsc, http.StatusPartialContent, body)
+	fx.srv.answerOnce(orig, http.StatusOK, "hello upst")
+	began := time.Now()
+	out, output, ok := fx.runInto(t, "6.1.155", filepath.Join(t.TempDir(), "sources"), "BILLET_SOURCES_TIMEOUT=30")
+	// A GUARD, NOT THE CONDITION: a part read before its status was judged would sit
+	// out the thirty-second timeout first.
+	if took := time.Since(began); took > 20*time.Second {
+		t.Errorf("a held 206 took %v to be refused", took)
+	}
+	if !ok {
+		t.Fatalf("the fetch failed:\n%s", output)
+	}
+	if got, err := os.ReadFile(filepath.Join(out, "hello_2.10-3", "hello_2.10.orig.tar.gz")); err != nil || string(got) != "hello upstream" {
+		t.Errorf("the tarball holds %q (%v)", got, err)
+	}
+	for _, path := range []string{dsc, orig} {
+		if asked := fx.srv.timesAsked(path); asked != 2 {
+			t.Errorf("%s was asked for %d times, want 2", path, asked)
+		}
 	}
 }
 
@@ -1209,6 +1269,30 @@ func TestADescriptionThatIsNotWholeIsAskedForAgain(t *testing.T) {
 		"a whole signed .dsc with CRLF endings": {
 			served: func(_, signed string) string { return strings.ReplaceAll(signed, "\n", "\r\n") },
 			asked:  1,
+		},
+		"a signed .dsc whose last line ends its signature indented": {
+			first: func(_, signed string) (int, string) {
+				return http.StatusOK, strings.Replace(signed, "\n-----END PGP SIGNATURE-----", "\n  -----END PGP SIGNATURE-----", 1)
+			},
+			served: func(_, signed string) string { return signed },
+			asked:  2,
+		},
+		"a signed .dsc ending a signature it never opened": {
+			first: func(_, signed string) (int, string) {
+				return http.StatusOK, strings.Replace(signed, "-----BEGIN PGP SIGNATURE-----\n", "", 1)
+			},
+			served: func(_, signed string) string { return signed },
+			asked:  2,
+		},
+		"a signed .dsc with text after its signature": {
+			first:  func(_, signed string) (int, string) { return http.StatusOK, signed + "Files:\n" },
+			served: func(_, signed string) string { return signed },
+			asked:  2,
+		},
+		"an empty answer": {
+			first:  func(_, _ string) (int, string) { return http.StatusOK, "" },
+			served: func(unsigned, _ string) string { return unsigned },
+			asked:  2,
 		},
 	} {
 		fx := newSourceFixture(t)

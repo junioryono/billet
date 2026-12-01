@@ -264,8 +264,9 @@ prepare_github_api_credentials() {
 		return 0
 	fi
 	local made status first fs parent answer code body verdict limit remaining reset value
-	# ONCE: a second would make a second directory, and only one is ever removed.
-	if [ -n "$github_staged" ]; then
+	# ONCE, EVER: a second would make a second directory, of which only one is ever
+	# removed, or put the token back after a step run as runner.
+	if [ -n "$github_dir" ]; then
 		echo "the GitHub API credential is already staged; it is prepared once, on the plan's first step" >&2
 		return 1
 	fi
@@ -355,15 +356,14 @@ prepare_github_api_credentials() {
 }
 
 # environment_digest prints cksum's answer for the target's /etc/environment, and
-# fails on an answer that is not one: two empty answers would compare equal and
+# fails on an answer that is not one whole line of it: a checksum, a length and the
+# file's name. Two empty answers, or two cut short alike, would compare equal and
 # prove nothing.
 environment_digest() {
 	local digest
 	digest=$(target exec cksum /etc/environment) || return 1
-	case "$digest" in
-	[0-9]*' '[0-9]*) printf '%s\n' "$digest" ;;
-	*) return 1 ;;
-	esac
+	printf '%s\n' "$digest" | grep -Eqx '[0-9]+ [0-9]+ /etc/environment' || return 1
+	printf '%s\n' "$digest"
 }
 
 # forget_github_credentials removes the credential from the target, before the
