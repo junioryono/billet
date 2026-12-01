@@ -37,6 +37,19 @@ func newKey(t *testing.T) (string, secretkeys.Key) {
 	return id, k
 }
 
+// recorded is the fingerprints a ledger would have recorded for keys, read when
+// asked, so a test may record a key after its ring was made.
+func recorded(keys map[string]secretkeys.Key) secretkeys.Fingerprints {
+	return func(id string) (string, error) {
+		k, ok := keys[id]
+		if !ok {
+			return "", errors.New("the ledger names no such key")
+		}
+
+		return secretkeys.Fingerprint(deployment, id, k), nil
+	}
+}
+
 func installed(t *testing.T) (dir, id string, k secretkeys.Key) {
 	t.Helper()
 
@@ -337,8 +350,8 @@ func dataKeyOf(keyID string) workspacesecret.DataKeyPlace {
 func TestASealedValueOpensOnlyForThePlaceItWasSealedFor(t *testing.T) {
 	t.Parallel()
 
-	dir, keyID, _ := installed(t)
-	ring := secretkeys.NewRing(filepath.Dir(dir), deployment, nil)
+	dir, keyID, keyKEK := installed(t)
+	ring := secretkeys.NewRing(filepath.Dir(dir), deployment, recorded(map[string]secretkeys.Key{keyID: keyKEK}))
 	dk := dataKeyOf(keyID)
 
 	wrapped, err := ring.WrapNewDataKey(dk)
@@ -525,10 +538,12 @@ func TestAWrappedDataKeyOpensOnlyUnderItsKeyForItsScope(t *testing.T) {
 func TestARotationRewrapsTheDataKeyAndTheValueStillOpens(t *testing.T) {
 	t.Parallel()
 
-	dir, oldID, _ := installed(t)
-	ring := secretkeys.NewRing(filepath.Dir(dir), deployment, nil)
+	dir, oldID, oldKEK := installed(t)
+	keys := map[string]secretkeys.Key{oldID: oldKEK}
+	ring := secretkeys.NewRing(filepath.Dir(dir), deployment, recorded(keys))
 
 	newID, newKEK := newKey(t)
+	keys[newID] = newKEK
 	if err := secretkeys.Install(durablefile.Installer{}, dir, deployment, newID, newKEK); err != nil {
 		t.Fatalf("install the new key: %v", err)
 	}
@@ -567,8 +582,10 @@ func TestARingFindsAKeyWrittenAfterItWasMade(t *testing.T) {
 	t.Parallel()
 
 	identity := t.TempDir()
-	ring := secretkeys.NewRing(identity, deployment, nil)
+	keys := map[string]secretkeys.Key{}
+	ring := secretkeys.NewRing(identity, deployment, recorded(keys))
 	id, k := newKey(t)
+	keys[id] = k
 
 	if _, err := ring.Key(id); !errors.Is(err, secretkeys.ErrKeyAbsent) {
 		t.Fatalf("a key not yet written: %v, want ErrKeyAbsent", err)
@@ -634,6 +651,13 @@ func TestARingRefusesAKeyFileTheLedgerDidNotRecord(t *testing.T) {
 		t.Errorf("a ledger that could not be asked: %v, want a refusal that is not absence", err)
 	}
 
+	// NO PROOF, NO KEY: a ring with no ledger to ask and nothing stated holds no file
+	// to itself alone.
+	if _, err := secretkeys.NewRing(identity, deployment, nil).Key(id); !errors.Is(err,
+		secretkeys.ErrKeyMismatch) {
+		t.Errorf("a key with no recorded or stated fingerprint: %v, want ErrKeyMismatch", err)
+	}
+
 	// A STATED FINGERPRINT HOLDS THE FILE AS THE LEDGER'S WOULD: a wrong one refuses.
 	stated := secretkeys.NewRing(identity, deployment, nil)
 	stated.Expect(id, secretkeys.Fingerprint(deployment, id, other))
@@ -653,7 +677,7 @@ func TestNoKeyIsRendered(t *testing.T) {
 	t.Parallel()
 
 	dir, id, k := installed(t)
-	ring := secretkeys.NewRing(filepath.Dir(dir), deployment, nil)
+	ring := secretkeys.NewRing(filepath.Dir(dir), deployment, recorded(map[string]secretkeys.Key{id: k}))
 
 	if _, err := ring.Key(id); err != nil {
 		t.Fatalf("load the key into the ring: %v", err)
@@ -702,6 +726,19 @@ func TestNoKeyIsRendered(t *testing.T) {
 
 		if !strings.Contains(rendered, "redacted") && !strings.Contains(rendered, "secretkeys.Ring{") {
 			t.Errorf("%s rendered %q, neither the redaction nor where the ring reads", verb, rendered)
+		}
+	}
+
+	// A VERB THAT DOES NOT FIT turns the key's methods off, and fmt prints it as it is:
+	// a pointer, never the bytes. (The formats are variables, or vet refuses them.)
+	for _, bad := range []string{"%p", "%w", "%t"} {
+		for name, rendered := range map[string]string{
+			"key": fmt.Sprintf(bad, k), "holder": fmt.Sprintf(bad, holder), "error": fmt.Errorf(bad, k).Error(),
+		} {
+			if strings.Contains(rendered, hexKey) || strings.Contains(rendered, decimal) ||
+				strings.Contains(rendered, fmt.Sprintf("%#v", raw)[8:]) {
+				t.Errorf("%s of the %s rendered the key: %s", bad, name, rendered)
+			}
 		}
 	}
 }
@@ -806,7 +843,19 @@ func TestARetirementCutShortIsFinishedAndTwoFilesAreRefused(t *testing.T) {
 		t.Errorf("the current key was moved or removed: %v", err)
 	}
 
+	// A KEY NO FILE HOLDS IS ABSENT, and its retirement makes nothing: no retired
+	// directory is left where none was.
+	bare, _, _ := installed(t)
 	missing, _ := newKey(t)
+	if err := secretkeys.Retire(durablefile.Installer{}, bare, deployment, missing,
+		strings.Repeat("e", 64)); !errors.Is(err, secretkeys.ErrKeyAbsent) {
+		t.Errorf("retiring a key no file holds: %v, want ErrKeyAbsent", err)
+	}
+
+	if _, err := os.Lstat(filepath.Join(bare, secretkeys.RetiredName)); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("retiring an absent key made the retired directory: %v", err)
+	}
+
 	if err := secretkeys.Retire(durablefile.Installer{}, two, deployment, missing, strings.Repeat("e", 64)); !errors.Is(err,
 		secretkeys.ErrKeyAbsent) {
 		t.Errorf("retiring a key no file holds: %v, want ErrKeyAbsent", err)
@@ -827,4 +876,29 @@ func sameKey(t *testing.T, a, b secretkeys.Key) bool {
 	}
 
 	return bytes.Equal(ea, eb)
+}
+
+// A KEY LISTING GOES THROUGH REAL DIRECTORIES, and a key file its owner cannot read is
+// refused, never read as absent.
+func TestAListingAndAReadHoldToWhatBilletWrites(t *testing.T) {
+	t.Parallel()
+
+	dir, _, _ := installed(t)
+
+	if err := os.Symlink(t.TempDir(), filepath.Join(dir, secretkeys.RetiredName)); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	if _, _, err := secretkeys.Present(dir); err == nil || !strings.Contains(err.Error(), "is a link") {
+		t.Errorf("a listing through a linked retired directory: %v, want the link refused", err)
+	}
+
+	other, oid, _ := installed(t)
+	if err := os.Chmod(filepath.Join(other, secretkeys.FileName(oid)), 0o200); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+
+	if _, err := secretkeys.Read(other, deployment, oid); err == nil || errors.Is(err, secretkeys.ErrKeyAbsent) {
+		t.Errorf("a key file its owner cannot read: %v, want it refused, not absent", err)
+	}
 }

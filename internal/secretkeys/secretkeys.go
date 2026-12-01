@@ -57,12 +57,14 @@ const KeyLen = 32
 // Key is a key's bytes: a key-encryption key or a data key.
 //
 // IT REDACTS ITSELF ON EVERY RENDERING, on a value receiver, like every type here
-// that holds a credential.
-type Key struct{ b [KeyLen]byte }
+// that holds a credential, and its bytes are behind a private pointer, as
+// workspacesecret.Value's are, so a rendering with its methods turned off shows a
+// pointer and never the key.
+type Key struct{ b *[KeyLen]byte }
 
 // NewKey draws a key from the system's random source.
 func NewKey() (Key, error) {
-	var k Key
+	k := Key{b: new([KeyLen]byte)}
 	if _, err := rand.Read(k.b[:]); err != nil {
 		return Key{}, fmt.Errorf("secretkeys: draw a key: %w", err)
 	}
@@ -70,8 +72,25 @@ func NewKey() (Key, error) {
 	return k, nil
 }
 
+// keyFrom is a key holding a copy of raw, which is KeyLen bytes.
+func keyFrom(raw []byte) Key {
+	k := Key{b: new([KeyLen]byte)}
+	copy(k.b[:], raw)
+
+	return k
+}
+
+// bytes is the key's bytes; a zero Key's are zeros.
+func (k Key) bytes() []byte {
+	if k.b == nil {
+		return make([]byte, KeyLen)
+	}
+
+	return k.b[:]
+}
+
 // zero reports whether k was never set: a zero key seals nothing.
-func (k Key) zero() bool { return k.b == [KeyLen]byte{} }
+func (k Key) zero() bool { return k.b == nil || *k.b == [KeyLen]byte{} }
 
 const redactedKey = "[redacted secret key]"
 
@@ -160,7 +179,7 @@ var (
 // key's file carries it, so a damaged file, or another key under the id, is refused
 // before anything is sealed under it or anything reports it held.
 func Fingerprint(deployment, id string, k Key) string {
-	m := hmac.New(sha256.New, k.b[:])
+	m := hmac.New(sha256.New, k.bytes())
 	m.Write(fields("billet-secret-key-fingerprint/1", deployment, id))
 
 	return hex.EncodeToString(m.Sum(nil))
@@ -197,7 +216,7 @@ func Encode(deployment, id string, k Key) ([]byte, error) {
 		return nil, errors.New("secretkeys: a zero key is no key")
 	}
 
-	return []byte(fileHeader + "\n" + deployment + "\n" + id + "\n" + hex.EncodeToString(k.b[:]) + "\n" +
+	return []byte(fileHeader + "\n" + deployment + "\n" + id + "\n" + hex.EncodeToString(k.bytes()) + "\n" +
 		Fingerprint(deployment, id, k) + "\n"), nil
 }
 
@@ -223,9 +242,7 @@ func Decode(body []byte, deployment, id string) (Key, error) {
 		return Key{}, errors.New("secretkeys: the key file's key is not 32 bytes of lowercase hexadecimal")
 	}
 
-	var k Key
-
-	copy(k.b[:], raw)
+	k := keyFrom(raw)
 
 	if k.zero() {
 		return Key{}, errors.New("secretkeys: the key file holds a zero key")
@@ -359,9 +376,9 @@ func readOne(path, deployment, id string) (Key, []byte, error) {
 	}
 	defer func() { _ = f.Close() }()
 
-	if info.Mode().Perm()&0o077 != 0 {
-		return Key{}, nil, fmt.Errorf("secretkeys: %s is mode %o; a key file is its owner's alone (0600)", path,
-			info.Mode().Perm())
+	if info.Mode().Perm()&0o077 != 0 || info.Mode().Perm()&0o400 == 0 {
+		return Key{}, nil, fmt.Errorf("secretkeys: %s is mode %o; a key file is its owner's alone, and readable "+
+			"by it (0600)", path, info.Mode().Perm())
 	}
 
 	body, err := regularfile.ReadAllLimited(f, path, maxKeyFile)
@@ -396,8 +413,10 @@ func Retire(inst durablefile.Installer, dir, deployment, id, fingerprint string)
 		return err
 	}
 
+	// THE RETIRED DIRECTORY IS MADE ONLY TO MOVE A KEY INTO IT, below: a refused or
+	// absent key leaves nothing new behind, a root-owned directory least of all.
 	retired := filepath.Join(dir, RetiredName)
-	if err := EnsureDir(inst, retired); err != nil {
+	if _, err := realDir(retired); err != nil {
 		return err
 	}
 
@@ -454,6 +473,10 @@ func Retire(inst durablefile.Installer, dir, deployment, id, fingerprint string)
 			return fmt.Errorf("secretkeys: commit the retired key %s: %w", id, err)
 		}
 	} else {
+		if err := EnsureDir(inst, retired); err != nil {
+			return err
+		}
+
 		if err := os.Link(from, to); err != nil {
 			return fmt.Errorf("secretkeys: retire key %s: %w", id, err)
 		}
@@ -485,6 +508,12 @@ func Present(dir string) ([]string, []string, error) {
 }
 
 func keyFilesIn(dir string) ([]string, error) {
+	// THROUGH A REAL DIRECTORY, as a read is: a link or a dangling one is no empty
+	// directory.
+	if present, err := realDir(dir); err != nil || !present {
+		return nil, err
+	}
+
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
@@ -535,7 +564,7 @@ func aead(k Key) (cipher.AEAD, error) {
 		return nil, errors.New("secretkeys: a zero key seals nothing")
 	}
 
-	block, err := aes.NewCipher(k.b[:])
+	block, err := aes.NewCipher(k.bytes())
 	if err != nil {
 		return nil, fmt.Errorf("secretkeys: %w", err)
 	}
@@ -579,7 +608,7 @@ func WrapDataKey(kek Key, deployment string, place workspacesecret.DataKeyPlace,
 		return "", errors.New("secretkeys: a zero data key is no key")
 	}
 
-	return seal(kek, dataKeyAD(deployment, place), dek.b[:])
+	return seal(kek, dataKeyAD(deployment, place), dek.bytes())
 }
 
 // UnwrapDataKey opens a wrapped data key, refusing one wrapped for another place or
@@ -594,11 +623,7 @@ func UnwrapDataKey(kek Key, deployment string, place workspacesecret.DataKeyPlac
 		return Key{}, errors.New("secretkeys: a wrapped data key is not 32 bytes")
 	}
 
-	var k Key
-
-	copy(k.b[:], raw)
-
-	return k, nil
+	return keyFrom(raw), nil
 }
 
 // SealValue seals a value under a data key, for the deployment and the place it
@@ -653,7 +678,8 @@ type ringState struct {
 }
 
 // NewRing is the ring of the keys under identityDir, for deployment, holding each
-// key file to the fingerprint expect answers for its id (nil: to its own alone).
+// key file to the fingerprint expect answers for its id. With a nil expect, only a key
+// whose fingerprint was stated (Expect) is held: nothing is held to itself alone.
 func NewRing(identityDir, deployment string, expect Fingerprints) Ring {
 	return Ring{&ringState{deployment: deployment, dir: Dir(identityDir), expect: expect, keys: map[string]Key{},
 		stated: map[string]string{}}}
@@ -708,8 +734,11 @@ func (r Ring) read(id string) (Key, error) {
 	r.mu.Unlock()
 
 	if !stated {
+		// NO PROOF, NO KEY: a ring given no ledger to ask and no stated fingerprint
+		// would hold a file only to itself, which another key under the id satisfies.
 		if r.expect == nil {
-			return k, nil
+			return Key{}, fmt.Errorf("%w: key %s: no fingerprint was recorded or stated to hold its file to",
+				ErrKeyMismatch, id)
 		}
 
 		if want, err = r.expect(id); err != nil {

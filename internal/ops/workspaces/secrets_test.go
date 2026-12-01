@@ -5,11 +5,14 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
+	"database/sql"
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -498,8 +501,8 @@ func TestASwappedKeyFileIsUsedByNothing(t *testing.T) {
 		t.Errorf("an export of a swapped key file: %v\n%s", err, out)
 	}
 
-	if entries, err := os.ReadDir(to); err == nil && len(entries) != 0 {
-		t.Errorf("a refused export wrote %v", entries)
+	if _, err := os.Lstat(to); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("a refused export made %s: %v", to, err)
 	}
 
 	if out, err := runKeys(t, "secrets", "key", "rotate", "--config", cfgPath); !errors.Is(err,
@@ -562,7 +565,7 @@ func TestAnImportOfAnotherKeyUnderTheLedgersIDIsRefused(t *testing.T) {
 	}
 }
 
-// AN EXPORT IS REFUSED WHERE A DEPLOYMENT ARCHIVE ALREADY LIES BELOW IT, and through a
+// AN EXPORT IS REFUSED INTO A DIRECTORY THAT HOLDS A DEPLOYMENT ARCHIVE, and through a
 // link that leads nowhere, which names whatever is made there next.
 func TestAKeyExportIsRefusedAboveALedgerArchiveOrThroughADanglingLink(t *testing.T) {
 	cfgPath, _ := keyHostConfig(t, "")
@@ -572,7 +575,7 @@ func TestAKeyExportIsRefusedAboveALedgerArchiveOrThroughADanglingLink(t *testing
 	}
 
 	above := t.TempDir()
-	deep := filepath.Join(above, "ledger", "2026-11-30")
+	deep := filepath.Join(above, "2026-11-30")
 
 	if err := os.MkdirAll(deep, 0o700); err != nil {
 		t.Fatalf("mkdir: %v", err)
@@ -589,12 +592,58 @@ func TestAKeyExportIsRefusedAboveALedgerArchiveOrThroughADanglingLink(t *testing
 	}
 
 	for name, to := range map[string]string{
-		"above a deployment archive two directories down": above,
-		"through a link that leads nowhere":               filepath.Join(dangling, "x"),
+		"into a directory that holds a deployment archive": above,
+		"through a link that leads nowhere":                filepath.Join(dangling, "x"),
 	} {
 		if out, err := runKeys(t, "secrets", "key", "export", "--config", cfgPath, "--to", to); !errors.Is(err,
 			app.ErrKeyArchivePlacement) {
 			t.Errorf("%s: %v\n%s", name, err, out)
 		}
+	}
+}
+
+// A FIRST KEY IS NEVER MINTED PAST A REGISTRY THAT NAMES KEYS AND NONE CURRENT, and the
+// refusal comes before any key file is written.
+func TestKeyInitWritesNothingPastARegistryWithNoneCurrent(t *testing.T) {
+	cfgPath, stateDir := keyHostConfig(t, "")
+
+	if out, err := runKeys(t, "secrets", "key", "init", "--config", cfgPath); err != nil {
+		t.Fatalf("key init: %v\n%s", err, out)
+	}
+
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+
+	_, db, closeDB, err := app.OpenOperatorWith(t.Context(), cfg)
+	if err != nil {
+		t.Fatalf("OpenOperatorWith: %v", err)
+	}
+
+	err = db.Tx(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `UPDATE secret_keys SET state = 'previous'`)
+
+		return err
+	})
+
+	closeDB()
+
+	if err != nil {
+		t.Fatalf("stage: %v", err)
+	}
+
+	before, _, err := secretkeys.Present(secretkeys.Dir(stateDir))
+	if err != nil {
+		t.Fatalf("present: %v", err)
+	}
+
+	if out, err := runKeys(t, "secrets", "key", "init", "--config", cfgPath); !errors.Is(err,
+		alloc.ErrSecretKeyRefused) {
+		t.Errorf("init past keys with none current: %v\n%s", err, out)
+	}
+
+	if after, _, err := secretkeys.Present(secretkeys.Dir(stateDir)); err != nil || !slices.Equal(after, before) {
+		t.Errorf("the refused init left key files %v (%v), not %v", after, err, before)
 	}
 }

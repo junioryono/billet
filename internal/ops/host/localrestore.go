@@ -341,17 +341,18 @@ func restoredSecretKeys(ctx context.Context, env cli.Env, cfg *config.Config, ac
 		importRestored(env, acc, stateDir, deployment, archive, app.LedgerKeysOf(keys))
 	}
 
+	// EACH KEY'S FINDING IS SAID EVEN WHEN THE KEY DIRECTORY COULD NOT BE LISTED: the
+	// listing only finds files the ledger does not name.
 	report, err := app.CompareSecretKeys(keys, stateDir, deployment)
-	if err != nil {
-		fmt.Fprintf(env.Stdout, "WARN     could not compare the restored ledger's keys with this host's: %v\n", err)
-
-		return
-	}
 
 	for _, k := range report.Blocking() {
 		fmt.Fprintf(env.Stdout, "WARN     the restored ledger names key %s (%s), which this host does not hold as "+
 			"recorded (%v): no value sealed under it opens here until an archive holding it is imported\n", k.Key.ID,
 			k.Key.State, k.Held)
+	}
+
+	if err != nil {
+		fmt.Fprintf(env.Stdout, "WARN     could not list this host's key files beside the restored ledger's: %v\n", err)
 	}
 }
 
@@ -364,7 +365,11 @@ func importRestored(env cli.Env, acc *hostauthority.Access, stateDir, deployment
 	got, err := app.ImportSecretKeys(stateDir, deployment, archive, ledger)
 
 	dirs, files := app.SecretKeyArtefacts(stateDir, got.Touched())
-	if herr := acc.HandBackNamed(dirs, files); herr != nil {
+
+	switch herr := acc.HandBackNamed(dirs, files); {
+	case errors.Is(herr, hostauthority.ErrNotHandedBack):
+		fmt.Fprintf(env.Stdout, "WARN     %v: the workspace secrets' keys are readable by root alone\n", herr)
+	case herr != nil:
 		fmt.Fprintf(env.Stdout, "WARN     the workspace secrets' keys could not all be given to the service account: "+
 			"%v\n", herr)
 	}

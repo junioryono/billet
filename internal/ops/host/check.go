@@ -1051,17 +1051,24 @@ func reportSecretKeys(ctx context.Context, env cli.Env, cfg *config.Config, a *a
 		return
 	}
 
+	// EACH KEY'S FINDING IS SAID EVEN WHEN THE KEY DIRECTORY COULD NOT BE LISTED: the
+	// listing only finds files the ledger does not name.
 	report, err := app.ReadSecretKeys(ctx, a, cfg.Server.IdentityDir, deployment)
 	if err != nil {
-		fmt.Fprintf(env.Stdout, "secrets  could not compare the ledger's keys with this host's: %v\n", err)
-
-		return
+		fmt.Fprintf(env.Stdout, "secrets  could not list this host's key files beside the ledger's: %v\n", err)
 	}
 
 	missing := report.Missing()
-	if len(missing) == 0 {
+	foreign := app.ForeignOwnedKeys(cfg.Server.IdentityDir, report.Keys)
+
+	if len(missing) == 0 && len(foreign) == 0 && len(report.Keys) > 0 {
 		fmt.Fprintf(env.Stdout, "secrets  this host holds every one of the ledger's %d workspace secret keys\n",
 			len(report.Keys))
+	}
+
+	for _, id := range foreign {
+		fmt.Fprintf(env.Stdout, "secrets  WARN key %s's file is owned by another account than its directory, so the "+
+			"control plane may not read it: give it to the directory's owner\n", id)
 	}
 
 	for _, k := range missing {
@@ -1089,12 +1096,12 @@ func reportSecretKeys(ctx context.Context, env cli.Env, cfg *config.Config, a *a
 // localBackupDir is where the packaged backup unit writes, one directory per
 // run; the unit's ExecStart is the one spelling of it. A variable so a test can
 // stand a directory in for it.
-var localBackupDir = "/var/lib/billet/backups"
+var localBackupDir = app.PackagedBackupDir
 
 // localSecretKeyBackupDir is where the packaged backup unit writes the archive of
 // workspace secrets' keys (#1008): beside the ledger's archives and never among them,
 // so no copy of that directory carries a ledger and its keys together.
-var localSecretKeyBackupDir = "/var/lib/billet/secret-key-backups"
+var localSecretKeyBackupDir = app.PackagedSecretKeyBackupDir
 
 // localBackupStale is two missed daily runs.
 const localBackupStale = 48 * time.Hour

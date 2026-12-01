@@ -393,9 +393,14 @@ var ErrNotHandedBack = errors.New("no service account is recorded on this host, 
 // with no record nothing is changed and ErrNotHandedBack says so, because what root
 // wrote then stays root's.
 func (a *Access) HandBackNamed(dirs, files []string) error {
-	if a == nil || os.Geteuid() != 0 || a.lock == nil || !retirement.SupportedHere() || a.dirMoved ||
-		len(dirs)+len(files) == 0 {
+	if a == nil || os.Geteuid() != 0 || a.lock == nil || a.dirMoved || len(dirs)+len(files) == 0 {
 		return nil
+	}
+
+	// ROOT ON A HOST WITH NO SERVICE-ACCOUNT RECORD AT ALL (macOS keeps none) leaves
+	// what it wrote root's, and says so rather than nothing.
+	if !retirement.SupportedHere() {
+		return fmt.Errorf("%w: %d entries under %s", ErrNotHandedBack, len(dirs)+len(files), a.dir)
 	}
 
 	acct, err := retirement.ReadServiceAccount()

@@ -56,39 +56,66 @@ func TestAKeyArchiveDestinationIsJudgedAsTheFilesystemResolvesIt(t *testing.T) {
 	}
 }
 
-// A DEPLOYMENT ARCHIVE BILLET CANNOT READ IS NOT TAKEN FOR NONE: a manifest there that
-// cannot be read refuses the destination that holds it.
-func TestADeploymentArchiveThatCannotBeReadIsNotTakenForNone(t *testing.T) {
+// THE ONE LOOK BEYOND THE GUARANTEE REFUSES ONLY WHAT IT IDENTIFIES: a destination
+// that directly holds a deployment archive is refused, and an entry the look cannot
+// read (a manifest that is a link, not JSON, not readable, or in a directory that
+// cannot be searched) is passed over, so a directory once written into as root never
+// stops a backup.
+func TestThePlacementLookRefusesOnlyWhatItIdentifies(t *testing.T) {
 	t.Parallel()
 
 	root := t.TempDir()
-	archive := filepath.Join(root, "2026-11-30")
 
+	archive := filepath.Join(root, "2026-11-30")
 	if err := os.Mkdir(archive, 0o700); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
 
-	manifest := filepath.Join(archive, "manifest.json")
-	if err := os.Symlink(filepath.Join(root, "elsewhere"), manifest); err != nil {
-		t.Fatalf("symlink: %v", err)
-	}
-
-	if err := CheckKeyArchiveDestination(filepath.Join(root, "keys"), t.TempDir()); !errors.Is(err,
-		ErrKeyArchivePlacement) {
-		t.Errorf("beside a manifest that cannot be read: %v, want ErrKeyArchivePlacement", err)
-	}
-
-	// A KEY ARCHIVE'S MANIFEST, OR ANY OTHER DOCUMENT'S, IS NO DEPLOYMENT ARCHIVE.
-	if err := os.Remove(manifest); err != nil {
-		t.Fatalf("remove: %v", err)
-	}
-
-	if err := os.WriteFile(manifest, []byte(`{"kind":"`+secretkeys.ArchiveKind+`"}`), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(archive, "manifest.json"), []byte(`{"kind":"billet-deployment-backup"}`),
+		0o600); err != nil {
 		t.Fatalf("write: %v", err)
 	}
 
-	if err := CheckKeyArchiveDestination(root, t.TempDir()); err != nil {
-		t.Errorf("a directory of key archives: %v", err)
+	if err := CheckKeyArchiveDestination(root, t.TempDir()); !errors.Is(err, ErrKeyArchivePlacement) {
+		t.Errorf("a destination holding a deployment archive: %v, want ErrKeyArchivePlacement", err)
+	}
+
+	odd := t.TempDir()
+
+	for name, write := range map[string]func(manifest string) error{
+		"a link":           func(m string) error { return os.Symlink(filepath.Join(odd, "elsewhere"), m) },
+		"no JSON":          func(m string) error { return os.WriteFile(m, []byte("not json"), 0o600) },
+		"a key archive's":  func(m string) error { return os.WriteFile(m, []byte(`{"kind":"`+secretkeys.ArchiveKind+`"}`), 0o600) },
+		"unreadable":       func(m string) error { return os.WriteFile(m, []byte(`{"kind":"billet-deployment-backup"}`), 0o000) },
+		"in a closed room": func(m string) error { return os.WriteFile(m, []byte(`{"kind":"billet-deployment-backup"}`), 0o600) },
+	} {
+		dir := filepath.Join(odd, name)
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+
+		if err := write(filepath.Join(dir, "manifest.json")); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+
+	closed := filepath.Join(odd, "in a closed room")
+	if err := os.Chmod(closed, 0o000); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+
+	t.Cleanup(func() {
+		if err := os.Chmod(closed, 0o700); err != nil {
+			t.Errorf("restore the directory's mode: %v", err)
+		}
+	})
+
+	if os.Geteuid() == 0 {
+		return
+	}
+
+	if err := CheckKeyArchiveDestination(odd, t.TempDir()); err != nil {
+		t.Errorf("a destination beside entries the look cannot read: %v, want them passed over", err)
 	}
 }
 
@@ -113,8 +140,10 @@ func TestAHandBackNamesOnlyWhatBilletMade(t *testing.T) {
 		t.Fatalf("mkfifo: %v", err)
 	}
 
-	if dirs, files := SecretKeyArtefacts(identity, nil); len(dirs)+len(files) != 0 {
-		t.Errorf("nothing touched named %v %v", dirs, files)
+	// THE KEY DIRECTORY ALWAYS, the FIFO never, and no file when none was touched.
+	if dirs, files := SecretKeyArtefacts(identity, nil); !slices.Equal(dirs, []string{secretkeys.DirName}) ||
+		len(files) != 0 {
+		t.Errorf("nothing touched named %v %v; want the key directory alone", dirs, files)
 	}
 
 	dirs, files := SecretKeyArtefacts(identity, []string{id, strings.Repeat("b", 32)})

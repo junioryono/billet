@@ -494,7 +494,7 @@ func TestNarrowestIsTheScopesWhateverTheRowOrder(t *testing.T) {
 	row := func(id, kind, scopeID string) ledgerdb.ResolveWorkspaceSecretsRow {
 		return ledgerdb.ResolveWorkspaceSecretsRow{ID: id, ScopeKind: kind, ScopeID: scopeID, TargetKind: "env",
 			Name: "TOKEN", Version: 1, DataKeyID: strings.Repeat("d", 32), SealedLength: 64, ValueState: "current",
-			KeyID: strings.Repeat("k", 32), Wrapped: "w"}
+			KeyID: strings.Repeat("k", 32), Wrapped: strings.Repeat("w", 80)}
 	}
 
 	org := row(strings.Repeat("1", 32), "organisation", "9919")
@@ -530,8 +530,8 @@ func TestAUnionPastItsBoundIsRefused(t *testing.T) {
 	for i := range 5 {
 		rows = append(rows, ledgerdb.ResolveWorkspaceSecretsRow{ID: strings.Repeat(string(rune('a'+i)), 32),
 			ScopeKind: "repository", ScopeID: "7777", TargetKind: "file", Name: "f" + string(rune('a'+i)), Version: 1,
-			DataKeyID: strings.Repeat("d", 32), SealedLength: (workspacesecret.MaxFileValue + 28) * 4 / 3,
-			ValueState: "current", KeyID: strings.Repeat("k", 32), Wrapped: "w"})
+			DataKeyID: strings.Repeat("d", 32), SealedLength: (workspacesecret.MaxFileValue + 28 + 2) / 3 * 4, SealedPadding: 1,
+			ValueState: "current", KeyID: strings.Repeat("k", 32), Wrapped: strings.Repeat("w", 80)})
 	}
 
 	if _, err := narrowest(rows[:4]); err != nil {
@@ -1079,6 +1079,11 @@ func TestANewValueIsNeverSealedUnderAKeyWhoseFileWent(t *testing.T) {
 	s := declare(t, a, DeclareSecretRequest{Scope: repoScope, Target: workspacesecret.TargetEnv, Name: "API_KEY"})
 	put(t, a, ring, s, "one")
 
+	// WARM: the ring holds the key, as a control plane that opened a value under it does.
+	if _, err := ring.Key(id); err != nil {
+		t.Fatalf("warm the ring: %v", err)
+	}
+
 	if err := os.Remove(filepath.Join(secretkeys.Dir(identity), secretkeys.FileName(id))); err != nil {
 		t.Fatalf("remove: %v", err)
 	}
@@ -1086,6 +1091,49 @@ func TestANewValueIsNeverSealedUnderAKeyWhoseFileWent(t *testing.T) {
 	if _, err := a.PutSecretValue(t.Context(), s.ID, workspacesecret.NewValue([]byte("two")), "test",
 		ring); !errors.Is(err, secretkeys.ErrKeyAbsent) {
 		t.Errorf("a value sealed after its key's file went: %v, want ErrKeyAbsent", err)
+	}
+
+	if now, err := a.WorkspaceSecret(t.Context(), s.ID); err != nil || now.Version != 1 {
+		t.Errorf("the refused write moved the value to version %d (%v), not leaving it at 1", now.Version, err)
+	}
+}
+
+// A WINNER IN A SHAPE BILLET NEVER WRITES IS REFUSED FOR ITS NAME BEFORE ANYTHING IS
+// FETCHED: an id the packed read could not carry, a ciphertext no value of its target
+// seals to, a wrapped data key of another length.
+func TestAWinnerInAShapeBilletNeverWritesIsRefused(t *testing.T) {
+	good := ledgerdb.ResolveWorkspaceSecretsRow{ID: strings.Repeat("1", 32), ScopeKind: "repository", ScopeID: "7777",
+		TargetKind: "env", Name: "TOKEN", Version: 1, DataKeyID: strings.Repeat("d", 32), SealedLength: 40,
+		ValueState: "current", KeyID: strings.Repeat("k", 32), Wrapped: strings.Repeat("w", 80)}
+
+	if got, err := narrowest([]ledgerdb.ResolveWorkspaceSecretsRow{good}); err != nil || len(got.Secrets) != 1 {
+		t.Fatalf("a row in billet's shape: %+v, %v", got, err)
+	}
+
+	for name, edit := range map[string]func(r *ledgerdb.ResolveWorkspaceSecretsRow){
+		"an id of another length":         func(r *ledgerdb.ResolveWorkspaceSecretsRow) { r.ID = "short" },
+		"an id in upper case":             func(r *ledgerdb.ResolveWorkspaceSecretsRow) { r.ID = strings.Repeat("A", 32) },
+		"a ciphertext of no whole quanta": func(r *ledgerdb.ResolveWorkspaceSecretsRow) { r.SealedLength = 41 },
+		"three characters of padding": func(r *ledgerdb.ResolveWorkspaceSecretsRow) {
+			r.SealedLength, r.SealedPadding = 400, 3
+		},
+		"a ciphertext shorter than its seal":  func(r *ledgerdb.ResolveWorkspaceSecretsRow) { r.SealedLength = 36 },
+		"an environment value past its bound": func(r *ledgerdb.ResolveWorkspaceSecretsRow) { r.SealedLength = 1 << 20 },
+		"a wrapped data key of another length": func(r *ledgerdb.ResolveWorkspaceSecretsRow) {
+			r.Wrapped = strings.Repeat("w", 81)
+		},
+	} {
+		bad := good
+		edit(&bad)
+
+		wider := good
+		wider.ID, wider.ScopeKind, wider.ScopeID = strings.Repeat("2", 32), "organisation", "9919"
+
+		got, err := narrowest([]ledgerdb.ResolveWorkspaceSecretsRow{wider, bad})
+		if err != nil || len(got.Secrets) != 0 || len(got.Refused) != 1 || got.Refused[0].Name != "TOKEN" {
+			t.Errorf("%s: delivered %+v, refused %+v, %v; want it refused for its name and the wider value held back",
+				name, got.Secrets, got.Refused, err)
+		}
 	}
 }
 

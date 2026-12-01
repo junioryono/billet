@@ -72,13 +72,34 @@ type ArchiveKey struct {
 // KeyFiles is key files' contents by id, read for an archive or from one.
 //
 // IT REDACTS ITSELF ON EVERY RENDERING, on a value receiver: a key file is the key in
-// hexadecimal.
-type KeyFiles struct{ files map[string][]byte }
+// hexadecimal. Its files are behind a private pointer, so a rendering with its
+// methods turned off (an Archive's unexported field, a verb that does not fit) shows a
+// pointer and never a file.
+type KeyFiles struct{ p *keyFiles }
+
+type keyFiles struct{ files map[string][]byte }
+
+func newKeyFiles(files map[string][]byte) KeyFiles { return KeyFiles{p: &keyFiles{files: files}} }
+
+// body is one key file's bytes, or nil.
+func (f KeyFiles) body(id string) []byte {
+	if f.p == nil {
+		return nil
+	}
+
+	return f.p.files[id]
+}
 
 // Len is how many key files it holds.
-func (f KeyFiles) Len() int { return len(f.files) }
+func (f KeyFiles) Len() int {
+	if f.p == nil {
+		return 0
+	}
 
-func (f KeyFiles) redacted() string { return fmt.Sprintf("[%d redacted key files]", len(f.files)) }
+	return len(f.p.files)
+}
+
+func (f KeyFiles) redacted() string { return fmt.Sprintf("[%d redacted key files]", f.Len()) }
 
 // String covers %v and %s.
 func (f KeyFiles) String() string { return f.redacted() }
@@ -209,7 +230,7 @@ func Collect(dir, deployment string, want []Want) (KeyFiles, []ArchiveKey, []str
 
 	slices.SortFunc(entries, func(a, b ArchiveKey) int { return strings.Compare(a.ID, b.ID) })
 
-	return KeyFiles{files: files}, entries, missing, nil
+	return newKeyFiles(files), entries, missing, nil
 }
 
 // WriteArchive writes the keys want names, read from dir, into an archive named for
@@ -233,6 +254,13 @@ func WriteArchive(inst durablefile.Installer, dir, deployment string, want []Wan
 		return "", false, missing, errors.New("secretkeys: no key to archive is held here")
 	}
 
+	// THE MANIFEST IS RENDERED AND BOUNDED BEFORE ANYTHING IS WRITTEN: one a reader
+	// would refuse must not leave a staged copy of every key behind each time.
+	manifest, err := renderManifest(deployment, entries, now)
+	if err != nil {
+		return "", false, missing, err
+	}
+
 	if err := EnsureDir(inst, parent); err != nil {
 		return "", false, missing, err
 	}
@@ -248,7 +276,7 @@ func WriteArchive(inst durablefile.Installer, dir, deployment string, want []Wan
 		return "", false, missing, fmt.Errorf("secretkeys: stage %s: %w", path, err)
 	}
 
-	if err := writeArchiveFiles(inst, staging, deployment, entries, files, now); err != nil {
+	if err := writeArchiveFiles(inst, staging, entries, files, manifest); err != nil {
 		return "", false, missing, err
 	}
 
@@ -309,11 +337,30 @@ func existingArchive(inst durablefile.Installer, parent, path, deployment string
 	return true, nil
 }
 
-func writeArchiveFiles(inst durablefile.Installer, dir, deployment string, entries []ArchiveKey, files KeyFiles,
-	now time.Time,
+// renderManifest is an archive's manifest, refused when a reader would refuse it.
+func renderManifest(deployment string, entries []ArchiveKey, now time.Time) ([]byte, error) {
+	manifest, err := json.MarshalIndent(ArchiveManifest{
+		Kind: ArchiveKind, Schema: archiveSchema, Deployment: deployment, CreatedAt: now.UTC(), Keys: entries,
+	}, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("secretkeys: render the manifest: %w", err)
+	}
+
+	manifest = append(manifest, '\n')
+
+	if len(manifest) > maxArchiveManifest {
+		return nil, fmt.Errorf("secretkeys: a manifest of %d keys is %d bytes, past the %d a reader reads",
+			len(entries), len(manifest), maxArchiveManifest)
+	}
+
+	return manifest, nil
+}
+
+func writeArchiveFiles(inst durablefile.Installer, dir string, entries []ArchiveKey, files KeyFiles,
+	manifest []byte,
 ) error {
 	for _, e := range entries {
-		body := files.files[e.ID]
+		body := files.body(e.ID)
 
 		if _, err := inst.InstallNew(dir, FileName(e.ID), fileMode, func(w io.Writer) error {
 			_, werr := w.Write(body)
@@ -324,20 +371,8 @@ func writeArchiveFiles(inst durablefile.Installer, dir, deployment string, entri
 		}
 	}
 
-	manifest, err := json.MarshalIndent(ArchiveManifest{
-		Kind: ArchiveKind, Schema: archiveSchema, Deployment: deployment, CreatedAt: now.UTC(), Keys: entries,
-	}, "", "  ")
-	if err != nil {
-		return fmt.Errorf("secretkeys: render the manifest: %w", err)
-	}
-
-	if len(manifest)+1 > maxArchiveManifest {
-		return fmt.Errorf("secretkeys: a manifest of %d keys is %d bytes, past the %d a reader reads", len(entries),
-			len(manifest)+1, maxArchiveManifest)
-	}
-
 	if _, err := inst.InstallNew(dir, ArchiveManifestName, fileMode, func(w io.Writer) error {
-		_, werr := w.Write(append(manifest, '\n'))
+		_, werr := w.Write(manifest)
 
 		return werr
 	}); err != nil {
@@ -397,7 +432,7 @@ func ReadArchive(src, deployment string) (Archive, error) {
 	shown.Keys = slices.Clone(m.Keys)
 
 	return Archive{Path: src, Manifest: shown, deployment: m.Deployment, keys: slices.Clone(m.Keys),
-		files: KeyFiles{files: files}}, nil
+		files: newKeyFiles(files)}, nil
 }
 
 func readArchiveMember(src, deployment string, k ArchiveKey) ([]byte, error) {
@@ -616,7 +651,7 @@ func Import(inst durablefile.Installer, dir, deployment string, a Archive, ledge
 	)
 
 	for _, k := range a.keys {
-		body := a.files.files[k.ID]
+		body := a.files.body(k.ID)
 
 		// THE BYTES ARE HELD TO THE LEDGER, not the manifest's word for them.
 		key, err := Decode(body, deployment, k.ID)
@@ -639,10 +674,31 @@ func Import(inst durablefile.Installer, dir, deployment string, a Archive, ledge
 			return ImportResult{}, fmt.Errorf("secretkeys: key %s is here and could not be read, so nothing is "+
 				"imported: %w", k.ID, err)
 		case !bytes.Equal(held, body):
-			return ImportResult{}, fmt.Errorf("secretkeys: key %s is here already with other bytes; nothing is "+
-				"imported, and neither is replaced", k.ID)
+			// ANOTHER FILE UNDER A KEY THE LEDGER NAMES is a mismatch, said as one.
+			refusal := errors.New("secretkeys: refused")
+			if _, named := ledger[k.ID]; named {
+				refusal = ErrKeyMismatch
+			}
+
+			return ImportResult{}, fmt.Errorf("%w: key %s is here already with other bytes; nothing is imported, "+
+				"and neither is replaced", refusal, k.ID)
 		default:
 			out.Already = append(out.Already, k.ID)
+		}
+	}
+
+	// A KEY FOUND ALREADY HERE MAY BE ONE AN EARLIER IMPORT PUBLISHED AND NEVER
+	// COMMITTED (its directory's sync failed): its directory is committed now, before
+	// the import answers it held.
+	if len(out.Already) > 0 {
+		for _, d := range []string{dir, filepath.Join(dir, RetiredName)} {
+			if present, err := realDir(d); err != nil {
+				return out, err
+			} else if present {
+				if err := inst.SyncDirectory(d); err != nil {
+					return out, fmt.Errorf("secretkeys: commit %s: %w", d, err)
+				}
+			}
 		}
 	}
 
@@ -660,7 +716,7 @@ func Import(inst durablefile.Installer, dir, deployment string, a Archive, ledge
 			return out, err
 		}
 
-		body := a.files.files[id]
+		body := a.files.body(id)
 
 		if _, err := inst.InstallNew(into, FileName(id), fileMode, func(w io.Writer) error {
 			_, werr := w.Write(body)

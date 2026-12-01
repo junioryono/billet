@@ -299,9 +299,11 @@ func keyRetire(ctx context.Context, env cli.Env, args []string) error {
 	return withKeys(ctx, env, *cfgPath, func(cfg *config.Config, deployment string, a *alloc.Allocator) (
 		[]string, error,
 	) {
+		// NO FILE IS NAMED FOR HAND-BACK: a retirement moves a key by a hard link, which
+		// keeps its owner, and the directory it may make is handed back with the others.
 		moved, err := app.RetireSecretKey(ctx, a, cfg.Server.IdentityDir, deployment, id, operatorName(*by))
 		if err != nil {
-			return []string{id}, err
+			return nil, err
 		}
 
 		if !moved {
@@ -315,7 +317,7 @@ func keyRetire(ctx context.Context, env cli.Env, args []string) error {
 			"file is moved aside under %s, never deleted.\n", id,
 			filepath.Join(secretkeys.Dir(cfg.Server.IdentityDir), secretkeys.RetiredName))
 
-		return []string{id}, nil
+		return nil, nil
 	})
 }
 
@@ -343,11 +345,7 @@ func keyExport(ctx context.Context, env cli.Env, args []string) error {
 		return err
 	}
 
-	if err := app.CheckKeyArchiveDestination(parent, cfg.Server.IdentityDir); err != nil {
-		return fmt.Errorf("--to: %w", err)
-	}
-
-	if err := app.HoldsNoDeploymentArchiveBelow(parent); err != nil {
+	if err := app.CheckKeyArchiveDestination(parent, cfg.Server.IdentityDir, app.PackagedBackupDir); err != nil {
 		return fmt.Errorf("--to: %w", err)
 	}
 
@@ -362,7 +360,12 @@ func keyExport(ctx context.Context, env cli.Env, args []string) error {
 	}
 	defer closeDB()
 
-	path, written, missing, err := app.ArchiveSecretKeys(ctx, a, cfg.Server.IdentityDir, deployment, parent,
+	keys, err := a.SecretKeys(ctx)
+	if err != nil {
+		return err
+	}
+
+	path, written, missing, err := app.ArchiveSecretKeys(keys, cfg.Server.IdentityDir, deployment, parent,
 		time.Now())
 
 	switch {

@@ -446,16 +446,30 @@ var ErrValueTooLarge = errors.New("workspacesecret: the value is past its bound"
 // IT REDACTS ITSELF ON EVERY RENDERING, on a value receiver, so a Value in any
 // struct, slice, log attribute or error renders as "[redacted secret value]". Reveal
 // is the one way to its bytes, and its callers are the sealer and the delivery.
-type Value struct{ b []byte }
+//
+// ITS BYTES ARE BEHIND A PRIVATE POINTER: fmt prints a value with its methods turned
+// off for a verb that does not fit it (%p on a struct, %w on what is no error) and
+// for an unexported field, and then shows a pointer, never what it points at.
+type Value struct{ p *valueBytes }
+
+type valueBytes struct{ b []byte }
 
 // NewValue holds a copy of b.
-func NewValue(b []byte) Value { return Value{b: slices.Clone(b)} }
+func NewValue(b []byte) Value { return Value{p: &valueBytes{b: slices.Clone(b)}} }
+
+func (v Value) bytes() []byte {
+	if v.p == nil {
+		return nil
+	}
+
+	return v.p.b
+}
 
 // Reveal is a copy of the value's bytes.
-func (v Value) Reveal() []byte { return slices.Clone(v.b) }
+func (v Value) Reveal() []byte { return slices.Clone(v.bytes()) }
 
 // Len is the value's length in bytes, which is not secret.
-func (v Value) Len() int { return len(v.b) }
+func (v Value) Len() int { return len(v.bytes()) }
 
 // Check refuses a value its target cannot hold: an environment variable's is at most
 // MaxEnvValue with no NUL, which no environment can carry; a file's at most
@@ -463,15 +477,15 @@ func (v Value) Len() int { return len(v.b) }
 func (v Value) Check(kind TargetKind) error {
 	switch kind {
 	case TargetEnv:
-		if len(v.b) > MaxEnvValue {
+		if len(v.bytes()) > MaxEnvValue {
 			return fmt.Errorf("%w: an environment variable's value is at most %d bytes", ErrValueTooLarge, MaxEnvValue)
 		}
 
-		if slices.Contains(v.b, 0) {
+		if slices.Contains(v.bytes(), 0) {
 			return errors.New("workspacesecret: an environment variable's value carries no NUL byte")
 		}
 	case TargetFile:
-		if len(v.b) > MaxFileValue {
+		if len(v.bytes()) > MaxFileValue {
 			return fmt.Errorf("%w: a file's contents are at most %d bytes", ErrValueTooLarge, MaxFileValue)
 		}
 	default:

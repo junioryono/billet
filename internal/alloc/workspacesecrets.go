@@ -1077,11 +1077,18 @@ func (a *Allocator) ResolveWorkspaceSecrets(ctx context.Context, workspaceID str
 			return nil
 		}
 
-		sealed, err := q.ReadSealedWorkspaceSecrets(ctx, ledgerdb.ReadSealedWorkspaceSecretsParams{
-			WorkspaceID: row.ID, Packed: packChosen(chosen.Secrets),
-		})
-		if err != nil {
-			return fmt.Errorf("alloc: read workspace %s's sealed values: %w", row.ID, err)
+		// IN BATCHES, so no one statement carries an unbounded parameter.
+		var sealed []ledgerdb.ReadSealedWorkspaceSecretsRow
+
+		for batch := range slices.Chunk(chosen.Secrets, sealedBatch) {
+			rows, err := q.ReadSealedWorkspaceSecrets(ctx, ledgerdb.ReadSealedWorkspaceSecretsParams{
+				WorkspaceID: row.ID, Packed: packChosen(batch),
+			})
+			if err != nil {
+				return fmt.Errorf("alloc: read workspace %s's sealed values: %w", row.ID, err)
+			}
+
+			sealed = append(sealed, rows...)
 		}
 
 		if err := fillSealed(chosen.Secrets, sealed); err != nil {
@@ -1095,6 +1102,9 @@ func (a *Allocator) ResolveWorkspaceSecrets(ctx context.Context, workspaceID str
 
 	return out, err
 }
+
+// sealedBatch is how many values one ReadSealedWorkspaceSecrets reads.
+const sealedBatch = 256
 
 // packChosen is the (id, version) records ReadSealedWorkspaceSecrets reads: 32
 // characters of id and the version in 20 digits, each.
@@ -1137,6 +1147,39 @@ func fillSealed(secrets []SealedSecret, sealed []ledgerdb.ReadSealedWorkspaceSec
 
 // sealOverhead is what sealing adds to a value: the nonce and the tag.
 const sealOverhead = 12 + 16
+
+// wrappedDataKeyLen is a wrapped data key's length: the base64 of a nonce, a 32-byte
+// key and a tag.
+const wrappedDataKeyLen = (12 + 32 + 16 + 2) / 3 * 4
+
+// isSecretID reports whether id is the shape billet draws a declaration's id in: 32
+// lowercase hexadecimal digits.
+func isSecretID(id string) bool {
+	if len(id) != 32 {
+		return false
+	}
+
+	for _, c := range id {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+
+	return true
+}
+
+// sealedShape reports whether a ciphertext of length characters, padding of them
+// '=', is one a value of target seals to: whole base64 quanta, at most two of padding,
+// and a plaintext within the target's bound.
+func sealedShape(length, padding int64, target workspacesecret.TargetKind) bool {
+	bound := int64(workspacesecret.MaxFileValue)
+	if target == workspacesecret.TargetEnv {
+		bound = workspacesecret.MaxEnvValue
+	}
+
+	return length > 0 && length%4 == 0 && padding >= 0 && padding <= 2 && length/4*3-padding >= sealOverhead &&
+		sealedPlaintext(length, padding) <= bound
+}
 
 // sealedPlaintext is the exact length of the value a base64 ciphertext of length
 // characters, padding of them '=', holds.
@@ -1193,6 +1236,12 @@ func narrowest(rows []ledgerdb.ResolveWorkspaceSecretsRow) (WorkspaceSecrets, er
 			c.broken = "its value is in a state billet does not write"
 		case r.KeyID == "" || r.Wrapped == "" || r.SealedLength == 0:
 			c.broken = "its value or the data key it is sealed under is missing"
+		case !isSecretID(r.ID) || len(r.Wrapped) != wrappedDataKeyLen || !sealedShape(r.SealedLength, r.SealedPadding,
+			target):
+			// THE SHAPES BILLET WRITES, held before anything is fetched: an id the
+			// packed read could not carry, or a ciphertext whose length is not one a
+			// value of its target seals to, is refused for its name and never read.
+			c.broken = "its row is not in the shape billet writes"
 		}
 
 		key := r.TargetKind + "\x00" + r.Name

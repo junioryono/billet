@@ -114,7 +114,15 @@ func TestABackupWritesTheSecretKeysApartFromTheLedger(t *testing.T) {
 		t.Fatalf("the ledger's archive does not open: %v", err)
 	}
 
-	// NOTHING IN THE LEDGER'S ARCHIVE IS A KEY FILE, or the keys' directory.
+	// NOTHING IN THE LEDGER'S ARCHIVE IS A KEY FILE, or the keys' directory, by name or
+	// by content: the key's hexadecimal is in no member, whatever its name.
+	keyFile, err := os.ReadFile(filepath.Join(secretkeys.Dir(f.stateDir), secretkeys.FileName(keyID)))
+	if err != nil {
+		t.Fatalf("read the key file: %v", err)
+	}
+
+	keyHex := strings.Split(string(keyFile), "\n")[3]
+
 	if err := filepath.WalkDir(dest, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -122,6 +130,17 @@ func TestABackupWritesTheSecretKeysApartFromTheLedger(t *testing.T) {
 
 		if d.Name() == secretkeys.FileName(keyID) || d.Name() == secretkeys.DirName {
 			t.Errorf("the ledger's archive holds %s", p)
+		}
+
+		if d.Type().IsRegular() {
+			body, rerr := os.ReadFile(p)
+			if rerr != nil {
+				return rerr
+			}
+
+			if bytes.Contains(body, []byte(keyHex)) {
+				t.Errorf("the ledger's archive member %s carries the key", p)
+			}
 		}
 
 		return nil
@@ -185,10 +204,11 @@ func TestABackupRefusesToPutTheKeysInsideTheLedgersArchive(t *testing.T) {
 		}
 	}
 
-	// A SIBLING WHOSE NAME BEGINS WITH TWO DOTS IS NOT INSIDE.
-	sibling, err := secretKeysDestination(filepath.Join(dest, "..", "..keys"), dest, f.stateDir)
-	if err != nil || sibling == "" {
-		t.Errorf("a directory beside the archive was refused: %q, %v", sibling, err)
+	// A DIRECTORY WHOSE NAME BEGINS WITH TWO DOTS IS NOT A PARENT: one beside the
+	// ledger's collection, not in it, is accepted.
+	beside, err := secretKeysDestination(filepath.Join(filepath.Dir(dest), "..", "..keys"), dest, f.stateDir)
+	if err != nil || beside == "" {
+		t.Errorf("a directory beside the ledger's collection was refused: %q, %v", beside, err)
 	}
 }
 
@@ -636,8 +656,8 @@ func TestABackupKeepsTheTwoKindsOfArchiveApartEitherWay(t *testing.T) {
 		t.Errorf("the refused backup wrote %s: %v", dest, err)
 	}
 
-	// SIBLINGS IN ONE DIRECTORY: only once the ledger's archive exists does the
-	// directory hold one, and the keys are refused then, after it is safe.
+	// SIBLINGS IN ONE DIRECTORY: the keys would be in the ledger's collection, and
+	// both are refused before either is written.
 	shared := t.TempDir()
 	ledgerOut := filepath.Join(shared, "ledger")
 	keysBeside := filepath.Join(shared, "keys")
@@ -648,12 +668,85 @@ func TestABackupKeepsTheTwoKindsOfArchiveApartEitherWay(t *testing.T) {
 		t.Errorf("keys beside the ledger's archive in one directory: %v, want ErrKeyArchivePlacement", err)
 	}
 
-	if _, err := deployarchive.Open(t.Context(), ledgerOut); err != nil {
-		t.Errorf("the ledger's archive was not written whole first: %v", err)
+	for _, refused := range []string{ledgerOut, keysBeside} {
+		if _, err := os.Lstat(refused); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("the refused backup wrote %s: %v", refused, err)
+		}
 	}
 
-	if _, err := os.Lstat(keysBeside); !errors.Is(err, fs.ErrNotExist) {
-		t.Errorf("the refused keys were written to %s: %v", keysBeside, err)
+	// A KEY ARCHIVE AN EARLIER EXPORT LEFT IN THE LEDGER'S COLLECTION refuses the
+	// ledger's archive before it is written there.
+	collection := filepath.Join(t.TempDir(), "collection")
+
+	if err := cmdLocalBackup(t.Context(), processEnv(), []string{"--config", f.configPath, "--out",
+		filepath.Join(t.TempDir(), "elsewhere"), "--no-upload", "--secret-keys-to", collection}); err != nil {
+		t.Fatalf("a backup with its keys where an export might put them: %v", err)
+	}
+
+	late := filepath.Join(collection, "2026-11-30")
+
+	if err := cmdLocalBackup(t.Context(), processEnv(), []string{"--config", f.configPath, "--out", late,
+		"--no-upload", "--secret-keys-to", filepath.Join(t.TempDir(), "k")}); !errors.Is(err,
+		app.ErrKeyArchivePlacement) {
+		t.Errorf("a ledger archive into a collection holding a key archive: %v", err)
+	}
+
+	if _, err := os.Lstat(late); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the refused backup wrote %s: %v", late, err)
+	}
+}
+
+// THE PACKAGED LAYOUT IS NEVER REFUSED: night after night, the ledger's archives in
+// one collection and the keys' in another, both under the directory that holds the
+// identity directory, and a ledger archive fetched beside the identity directory by
+// `local restore --from-backup` among them.
+func TestThePackagedLayoutBacksUpNightAfterNight(t *testing.T) {
+	f := newBackupFixture(t, true)
+	sealedSecret(t, f, "v")
+
+	root := filepath.Dir(f.stateDir)
+	backups := filepath.Join(root, "backups")
+	keys := filepath.Join(root, "secret-key-backups")
+
+	oldBackups, oldKeys := localBackupDir, localSecretKeyBackupDir
+	localBackupDir, localSecretKeyBackupDir = backups, keys
+
+	t.Cleanup(func() { localBackupDir, localSecretKeyBackupDir = oldBackups, oldKeys })
+
+	for _, night := range []string{"2026-11-29", "2026-11-30"} {
+		if err := cmdLocalBackup(t.Context(), processEnv(), []string{"--config", f.configPath, "--out",
+			filepath.Join(backups, night), "--no-upload", "--secret-keys-to", keys}); err != nil {
+			t.Fatalf("the packaged backup of %s: %v", night, err)
+		}
+	}
+
+	if err := os.Rename(filepath.Join(backups, "2026-11-29"), filepath.Join(root, "billet-backup-fetched")); err != nil {
+		t.Fatalf("stand in for a fetched archive: %v", err)
+	}
+
+	if err := cmdLocalBackup(t.Context(), processEnv(), []string{"--config", f.configPath, "--out",
+		filepath.Join(backups, "2026-12-01"), "--no-upload", "--secret-keys-to", keys}); err != nil {
+		t.Errorf("the packaged backup beside a fetched archive: %v", err)
+	}
+
+	// A LEDGER'S ARCHIVE INSIDE THE PACKAGED KEY COLLECTION is refused though no key
+	// archive is there to find: the collection is the key archives' by name.
+	empty := filepath.Join(t.TempDir(), "secret-key-backups")
+	if err := os.Mkdir(empty, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	localSecretKeyBackupDir = empty
+
+	into := filepath.Join(empty, "ledger")
+
+	if err := cmdLocalBackup(t.Context(), processEnv(), []string{"--config", f.configPath, "--out", into,
+		"--no-upload", "--secret-keys-to", keys}); !errors.Is(err, app.ErrKeyArchivePlacement) {
+		t.Errorf("a ledger archive inside the packaged key collection: %v, want ErrKeyArchivePlacement", err)
+	}
+
+	if _, err := os.Lstat(into); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the refused backup wrote %s: %v", into, err)
 	}
 }
 
@@ -712,5 +805,136 @@ func TestARestoreInstallsOnlyTheKeysTheRestoredLedgerRecorded(t *testing.T) {
 	if current, retired, err := secretkeys.Present(secretkeys.Dir(tgt.stateDir)); err != nil ||
 		len(current)+len(retired) != 0 {
 		t.Errorf("the restore installed %v %v from a forged archive (%v)", current, retired, err)
+	}
+}
+
+// A RESTORE READS THE RESTORED LEDGER'S KEYS WITHOUT CHANGING IT: the ledger the
+// control plane first starts on is, byte for byte, the one the archive carried, keys
+// imported or not.
+func TestARestoreLeavesTheRestoredLedgerAsTheArchiveCarriedIt(t *testing.T) {
+	stubLifecycleLock(t)
+
+	src := newBackupFixture(t, true)
+	sealedSecret(t, src, "v")
+
+	dest := filepath.Join(t.TempDir(), "backup")
+	keysTo := filepath.Join(t.TempDir(), "secret-key-backups")
+
+	if err := cmdLocalBackup(t.Context(), processEnv(), []string{"--config", src.configPath, "--out", dest,
+		"--no-upload", "--secret-keys-to", keysTo}); err != nil {
+		t.Fatalf("billet local backup: %v", err)
+	}
+
+	// THE ARCHIVE IS STILL WHOLE after its keys were read from the copy in it: the
+	// read made no file beside the ledger.
+	if _, err := deployarchive.Open(t.Context(), dest); err != nil {
+		t.Fatalf("the ledger's archive does not verify after its keys were read from it: %v", err)
+	}
+
+	for _, sidecar := range []string{"-wal", "-shm", "-journal"} {
+		if _, err := os.Lstat(filepath.Join(dest, filepath.FromSlash(deployarchive.EntryLedger)) + sidecar); err == nil {
+			t.Errorf("reading the archived ledger's keys left %s beside it", sidecar)
+		}
+	}
+
+	archived, err := os.ReadFile(filepath.Join(dest, filepath.FromSlash(deployarchive.EntryLedger)))
+	if err != nil {
+		t.Fatalf("read the archived ledger: %v", err)
+	}
+
+	entries, err := os.ReadDir(keysTo)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("the key archives: %d, %v", len(entries), err)
+	}
+
+	tgt := newBackupFixture(t, false)
+	clearAppKey(t, tgt)
+
+	if err := cmdLocalRestore(t.Context(), processEnv(), []string{"--config", tgt.configPath, "--from", dest,
+		"--old-controller-fenced", "--secret-keys", filepath.Join(keysTo, entries[0].Name())}); err != nil {
+		t.Fatalf("billet local restore: %v", err)
+	}
+
+	restored, err := os.ReadFile(state.LedgerPath(tgt.stateDir))
+	if err != nil {
+		t.Fatalf("read the restored ledger: %v", err)
+	}
+
+	// AND NO FILE BESIDE IT: a sidecar the peek made would be root's on a packaged
+	// host, and the service account could not open its own ledger.
+	for _, sidecar := range []string{"-wal", "-shm", "-journal"} {
+		if _, err := os.Lstat(state.LedgerPath(tgt.stateDir) + sidecar); err == nil {
+			t.Errorf("reading the restored ledger's keys left %s beside it", sidecar)
+		}
+	}
+
+	if !bytes.Equal(restored, archived) {
+		t.Error("the restore changed the restored ledger after putting it back: the control plane would not start " +
+			"on the ledger the archive carried")
+	}
+}
+
+// A BACKUP IS NEVER STOPPED BY WHAT ITS COLLECTION HOLDS THAT IT CANNOT READ: a
+// deployment that never made a key is backed up exactly as before, whatever lies
+// beside its archive, and one that has keys is not stopped by a sibling the placement
+// look cannot read, an archive an operator once wrote as root for one.
+func TestABackupIsNeverStoppedByWhatItCannotReadBesideIt(t *testing.T) {
+	collection := t.TempDir()
+
+	for _, name := range []string{"unreadable", "not-json", "closed"} {
+		if err := os.Mkdir(filepath.Join(collection, name), 0o700); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+	}
+
+	if err := os.WriteFile(filepath.Join(collection, "unreadable", "manifest.json"),
+		[]byte(`{"kind":"billet-secret-keys"}`), 0o000); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(collection, "not-json", "manifest.json"), []byte("{"), 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	if err := os.Chmod(filepath.Join(collection, "closed"), 0o000); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+
+	t.Cleanup(func() {
+		if err := os.Chmod(filepath.Join(collection, "closed"), 0o700); err != nil {
+			t.Errorf("restore the directory's mode: %v", err)
+		}
+	})
+
+	// A DEPLOYMENT THAT NEVER MADE A KEY, beside a key archive it could read and a
+	// link that leads nowhere: no placement is asked of it at all.
+	keyless := newBackupFixture(t, true)
+
+	if err := os.MkdirAll(filepath.Join(collection, "secret-keys-0123"), 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(collection, "secret-keys-0123", "manifest.json"),
+		[]byte(`{"kind":"billet-secret-keys"}`), 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	if err := cmdLocalBackup(t.Context(), processEnv(), []string{"--config", keyless.configPath, "--out",
+		filepath.Join(collection, "keyless"), "--no-upload"}); err != nil {
+		t.Errorf("a deployment with no key, backed up beside what it cannot judge: %v", err)
+	}
+
+	if err := os.RemoveAll(filepath.Join(collection, "secret-keys-0123")); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+
+	// A DEPLOYMENT WITH KEYS, beside entries the look cannot read.
+	keyed := newBackupFixture(t, true)
+	sealedSecret(t, keyed, "v")
+
+	if err := cmdLocalBackup(t.Context(), processEnv(), []string{"--config", keyed.configPath, "--out",
+		filepath.Join(collection, "keyed"), "--no-upload", "--secret-keys-to",
+		filepath.Join(t.TempDir(), "secret-key-backups")}); err != nil {
+		t.Errorf("a deployment with keys, backed up beside entries the look cannot read: %v", err)
 	}
 }

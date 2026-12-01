@@ -165,13 +165,13 @@ func TestAnInterruptedArchiveBlocksNothing(t *testing.T) {
 	dir, _, want := twoKeys(t)
 	parent := filepath.Join(t.TempDir(), "backups")
 
-	interrupted := durablefile.Installer{Rename: func(string, string) error {
-		return errors.New("the host went down")
-	}}
+	down := errors.New("the host went down")
+	interrupted := durablefile.Installer{Rename: func(string, string) error { return down }}
 
+	// INTERRUPTED AT THE PUBLICATION ITSELF, every member already written.
 	if _, written, _, err := secretkeys.WriteArchive(interrupted, dir, deployment, want, parent,
-		time.Now()); err == nil || written {
-		t.Fatalf("an interrupted archive: written %v, %v", written, err)
+		time.Now()); !errors.Is(err, down) || written {
+		t.Fatalf("an interrupted archive: written %v, %v; want the interruption at its publication", written, err)
 	}
 
 	entries, err := os.ReadDir(parent)
@@ -308,6 +308,18 @@ func TestAKeyArchiveThatIsNotThisDeploymentsOrIsAlteredIsRefused(t *testing.T) {
 	if _, err := secretkeys.ReadArchive(path, "fedcba9876543210fedcba9876543210"); !errors.Is(err,
 		secretkeys.ErrNotThisDeployment) {
 		t.Errorf("another deployment's archive: %v, want ErrNotThisDeployment", err)
+	}
+
+	// A FINGERPRINT CHANGED ALONE IS REFUSED AS A MISMATCH, by the check that names it.
+	fingerprintOnly := copyDir(t, path)
+	rewriteManifest(t, fingerprintOnly, func(m map[string]any) {
+		keys := manifestKeys(t, m)
+		keys[0]["fingerprint"] = strings.Repeat("e", 64)
+		m["keys"] = keys
+	})
+
+	if _, err := secretkeys.ReadArchive(fingerprintOnly, deployment); !errors.Is(err, secretkeys.ErrKeyMismatch) {
+		t.Errorf("a manifest whose fingerprint alone changed: %v, want ErrKeyMismatch", err)
 	}
 
 	refusals := map[string]func(dup string){
@@ -504,7 +516,7 @@ func TestAnImportInstallsWhatIsMissingAndNeverReplacesAKey(t *testing.T) {
 	}
 
 	if _, err := secretkeys.Import(durablefile.Installer{}, conflicted, deployment, a, nil); err == nil ||
-		!strings.Contains(err.Error(), "with other bytes") {
+		!strings.Contains(err.Error(), "with other bytes") || errors.Is(err, secretkeys.ErrKeyMismatch) {
 		t.Fatalf("an import over another key of the same id: %v, want it refused as other bytes", err)
 	}
 
@@ -521,6 +533,20 @@ func TestAnImportInstallsWhatIsMissingAndNeverReplacesAKey(t *testing.T) {
 	if _, err := secretkeys.Import(durablefile.Installer{}, unreadable, deployment, a, nil); err == nil ||
 		!strings.Contains(err.Error(), "could not be read") {
 		t.Errorf("an import beside a key file that cannot be read: %v, want it refused", err)
+	}
+
+	// A KEY THE LEDGER NAMES, HERE WITH OTHER BYTES, IS A MISMATCH, said as one.
+	// The ledger names the ARCHIVE's key, so the archive passes the ledger's check and
+	// the file already here, holding another, is what refuses.
+	archived := map[string]string{}
+	for _, w := range want {
+		archived[w.ID] = w.Fingerprint
+	}
+
+	named := map[string]secretkeys.LedgerKey{sorted[1]: {Fingerprint: archived[sorted[1]]}}
+	if _, err := secretkeys.Import(durablefile.Installer{}, conflicted, deployment, a, named); !errors.Is(err,
+		secretkeys.ErrKeyMismatch) {
+		t.Errorf("another file under a key the ledger names: %v, want ErrKeyMismatch", err)
 	}
 
 	// AND AN ARCHIVE READ FOR ANOTHER DEPLOYMENT IS NOT IMPORTED INTO THIS ONE.
@@ -628,6 +654,21 @@ func TestAnArchiveRendersNoKey(t *testing.T) {
 			t.Errorf("%s rendered %q, not the redaction", verb, rendered)
 		}
 	}
+
+	// A VERB THAT DOES NOT FIT turns every method off, the key files' inside the
+	// archive included: a pointer is printed, never a file. (The formats are variables,
+	// or vet refuses them.)
+	for _, bad := range []string{"%p", "%w", "%t"} {
+		for name, rendered := range map[string]string{
+			"archive": fmt.Sprintf(bad, a), "error": fmt.Errorf(bad, a).Error(),
+		} {
+			for _, form := range forms {
+				if strings.Contains(rendered, form) {
+					t.Errorf("%s of the %s rendered a key file: %s", bad, name, rendered)
+				}
+			}
+		}
+	}
 }
 
 func copyDir(t *testing.T, src string) string {
@@ -661,4 +702,38 @@ func sha256Hex(b []byte) string {
 	sum := sha256.Sum256(b)
 
 	return hex.EncodeToString(sum[:])
+}
+
+// AN IMPORT THAT FINDS EVERY KEY ALREADY HERE COMMITS THE DIRECTORIES THAT HOLD THEM
+// before it answers them held: an earlier import may have published them and failed
+// before its directory's commit.
+func TestAnImportOfKeysAlreadyHereCommitsTheirDirectories(t *testing.T) {
+	t.Parallel()
+
+	dir, _, want := twoKeys(t)
+	path, _ := writeArchive(t, dir, want)
+
+	a, err := secretkeys.ReadArchive(path, deployment)
+	if err != nil {
+		t.Fatalf("ReadArchive: %v", err)
+	}
+
+	var synced []string
+
+	counting := durablefile.Installer{SyncDir: func(d string) error {
+		synced = append(synced, d)
+
+		return nil
+	}}
+
+	got, err := secretkeys.Import(counting, dir, deployment, a, nil)
+	if err != nil || len(got.Installed) != 0 || len(got.Already) != 2 {
+		t.Fatalf("an import of keys already here: %+v, %v", got, err)
+	}
+
+	for _, d := range []string{dir, filepath.Join(dir, secretkeys.RetiredName)} {
+		if !slices.Contains(synced, d) {
+			t.Errorf("the import answered its keys held without committing %s (committed %v)", d, synced)
+		}
+	}
 }

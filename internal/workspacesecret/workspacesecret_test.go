@@ -266,6 +266,18 @@ func TestAValueIsNeverRendered(t *testing.T) {
 		}
 	}
 
+	// A VERB THAT DOES NOT FIT turns the value's methods off, and fmt prints it as it
+	// is: a pointer, never the bytes. (The formats are variables, or vet refuses them.)
+	for _, bad := range []string{"%p", "%w", "%t"} {
+		for name, rendered := range map[string]string{
+			"value": fmt.Sprintf(bad, v), "holder": fmt.Sprintf(bad, holder), "error": fmt.Errorf(bad, v).Error(),
+		} {
+			if strings.Contains(rendered, secret) || strings.Contains(rendered, fmt.Sprintf("%v", []byte(secret))[1:9]) {
+				t.Errorf("%s of the %s rendered the value: %s", bad, name, rendered)
+			}
+		}
+	}
+
 	if string(v.Reveal()) != secret || v.Len() != len(secret) {
 		t.Error("Reveal or Len does not answer the value")
 	}

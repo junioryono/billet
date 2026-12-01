@@ -96,15 +96,11 @@ func runLocalBackup(ctx context.Context, env cli.Env, o backupOptions) error {
 		return fmt.Errorf("resolve --out %s: %w", o.out, err)
 	}
 
-	// THE LEDGER'S ARCHIVE NEVER LANDS AMONG KEY ARCHIVES, nor theirs among the
-	// ledger's: each destination is checked against the other kind.
-	if err := app.CheckLedgerArchiveDestination(dest, localSecretKeyBackupDir); err != nil {
-		return fmt.Errorf("--out: %w", err)
-	}
-
-	keysTo, err := secretKeysDestination(o.secretKeysTo, dest, cfg.Server.IdentityDir)
-	if err != nil {
-		return err
+	keysTo := ""
+	if o.secretKeysTo != "" {
+		if keysTo, err = filepath.Abs(o.secretKeysTo); err != nil {
+			return fmt.Errorf("resolve --secret-keys-to %s: %w", o.secretKeysTo, err)
+		}
 	}
 
 	// THE BLANKET REFUSAL THAT USED TO BE HERE IS GONE, and deleting it is half of
@@ -215,6 +211,21 @@ func runLocalBackup(ctx context.Context, env cli.Env, o backupOptions) error {
 
 	defer func() { _ = db.Close() }()
 
+	// THE LEDGER'S ARCHIVE NEVER LANDS AMONG KEY ARCHIVES, nor theirs among the
+	// ledger's: both destinations are checked before either is written. Only for a
+	// ledger that names a key: with none, there is nothing to keep apart, and a
+	// deployment that never made one is backed up exactly as it always was.
+	namesKeys, err := ledgerNamesSecretKeys(ctx, cfg, db)
+	if err != nil {
+		return err
+	}
+
+	if namesKeys {
+		if err := archivePlacement(dest, keysTo, cfg.Server.IdentityDir); err != nil {
+			return err
+		}
+	}
+
 	host, err := os.Hostname()
 	if err != nil {
 		host = ""
@@ -284,14 +295,14 @@ func runLocalBackup(ctx context.Context, env cli.Env, o backupOptions) error {
 	// spelling of a directory) is compared with it as it is.
 	keysErr := error(nil)
 
-	if keysTo != "" {
+	if namesKeys && keysTo != "" {
 		if _, err := secretKeysDestination(keysTo, dest, cfg.Server.IdentityDir); err != nil {
 			keysErr = err
 		}
 	}
 
 	if keysErr == nil {
-		keysErr = backupSecretKeys(ctx, env, cfg, db, deployment, keysTo)
+		keysErr = backupSecretKeys(ctx, env, cfg, db, deployment, dest, keysTo)
 	}
 
 	// AFTER THE LOCAL ARCHIVE IS WRITTEN AND VERIFIED, and never instead of it.
@@ -308,6 +319,38 @@ func runLocalBackup(ctx context.Context, env cli.Env, o backupOptions) error {
 	return errors.Join(uploadArchive(ctx, env, cfg, dest, deployment), src.missingLedger(dest), keysErr)
 }
 
+// ledgerNamesSecretKeys reports whether the ledger being backed up names a workspace
+// secret key.
+func ledgerNamesSecretKeys(ctx context.Context, cfg *config.Config, db *state.DB) (bool, error) {
+	a, err := app.NewAllocator(cfg, db)
+	if err != nil {
+		return false, fmt.Errorf("read the workspace secrets' keys: %w", err)
+	}
+
+	keys, err := a.SecretKeys(ctx)
+	if err != nil {
+		return false, fmt.Errorf("read the workspace secrets' keys: %w", err)
+	}
+
+	return len(keys) > 0, nil
+}
+
+// archivePlacement refuses a backup whose two destinations a copy of one directory
+// would carry together: the keys' (when given) and the ledger's.
+func archivePlacement(dest, keysTo, identityDir string) error {
+	if keysTo != "" {
+		if _, err := secretKeysDestination(keysTo, dest, identityDir); err != nil {
+			return err
+		}
+	}
+
+	if err := app.CheckLedgerArchiveDestination(dest, localSecretKeyBackupDir, keysTo); err != nil {
+		return fmt.Errorf("--out: %w", err)
+	}
+
+	return nil
+}
+
 // secretKeysDestination resolves --secret-keys-to, refusing one a copy of the
 // ledger's archive, or of the identity directory, would carry: the ledger and the
 // keys that open its values never travel together (#1008).
@@ -321,7 +364,10 @@ func secretKeysDestination(given, dest, identityDir string) (string, error) {
 		return "", fmt.Errorf("resolve --secret-keys-to %s: %w", given, err)
 	}
 
-	if err := app.CheckKeyArchiveDestination(keysTo, identityDir, dest, localBackupDir); err != nil {
+	// THE LEDGER'S COLLECTION IS THE DIRECTORY ITS ARCHIVE IS WRITTEN INTO, and the
+	// keys' must be apart from it: two siblings in one directory are refused here,
+	// before either is written.
+	if err := app.CheckKeyArchiveDestination(keysTo, identityDir, filepath.Dir(dest), localBackupDir); err != nil {
 		return "", fmt.Errorf("--secret-keys-to: %w", err)
 	}
 
@@ -332,17 +378,29 @@ func secretKeysDestination(given, dest, identityDir string) (string, error) {
 // names under keysTo, and refuses (after the ledger's archive is written) a ledger
 // that names one when no keysTo was given: a backup that kept the ledger and lost
 // its keys restores values nothing opens.
-func backupSecretKeys(ctx context.Context, env cli.Env, cfg *config.Config, db *state.DB, deployment,
+//
+// THE KEYS OF THE LEDGER ARCHIVED, read from the copy in dest where it is a SQLite
+// file, so a key made after the snapshot is never required of it. A PostgreSQL ledger
+// travels as a dump nothing here reads, so its registry is read live, after the dump:
+// a registry only gains keys, so that set holds every key the dump names, and a key
+// retired since wraps nothing, by the rotation that re-wrapped every data key at once.
+func backupSecretKeys(ctx context.Context, env cli.Env, cfg *config.Config, db *state.DB, deployment, dest,
 	keysTo string,
 ) error {
-	a, err := app.NewAllocator(cfg, db)
+	keys, archived, err := app.PeekArchivedSecretKeys(ctx, dest)
 	if err != nil {
-		return fmt.Errorf("read the workspace secrets' keys: %w", err)
+		return fmt.Errorf("read the archived ledger's workspace secrets' keys: %w", err)
 	}
 
-	keys, err := a.SecretKeys(ctx)
-	if err != nil {
-		return fmt.Errorf("read the workspace secrets' keys: %w", err)
+	if !archived {
+		a, err := app.NewAllocator(cfg, db)
+		if err != nil {
+			return fmt.Errorf("read the workspace secrets' keys: %w", err)
+		}
+
+		if keys, err = a.SecretKeys(ctx); err != nil {
+			return fmt.Errorf("read the workspace secrets' keys: %w", err)
+		}
 	}
 
 	if len(keys) == 0 {
@@ -360,7 +418,7 @@ func backupSecretKeys(ctx context.Context, env cli.Env, cfg *config.Config, db *
 			"export`", len(keys))
 	}
 
-	path, written, missing, err := app.ArchiveSecretKeys(ctx, a, cfg.Server.IdentityDir, deployment, keysTo,
+	path, written, missing, err := app.ArchiveSecretKeys(keys, cfg.Server.IdentityDir, deployment, keysTo,
 		time.Now())
 	if err != nil {
 		return fmt.Errorf("archive the workspace secrets' keys: %w", err)
