@@ -246,7 +246,8 @@ func removeSource(ctx context.Context, env cli.Env, args []string) error {
 func syncSource(ctx context.Context, env cli.Env, args []string) error {
 	fs := cli.NewFlagSet("billet workspaces secrets sync", env.Stdout)
 	cfgPath := cli.AddConfigFlag(fs)
-	op := fs.String("op", "", "the absolute path of 1Password's op CLI, which billet runs and never looks up")
+	op := fs.String("op", "", "the absolute path, with no link in it, of 1Password's op CLI, which billet runs "+
+		"and never looks up; it and every directory above it must be root's or this user's alone")
 	timeout := fs.Duration("timeout", defaultOpTimeout, "how long one read of op may take")
 	by := fs.String("by", "", "who is asking, recorded in the audit record")
 

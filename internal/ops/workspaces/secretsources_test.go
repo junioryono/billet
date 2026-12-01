@@ -42,7 +42,12 @@ func opRef(field string) string { return "op://" + opVault + "/" + opItem + "/" 
 func fakeOpAt(t *testing.T, token string, values map[string]string) (string, string) {
 	t.Helper()
 
-	dir := t.TempDir()
+	// BY A PATH WITH NO LINK, as an op must be named (macOS's /var is one).
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	path := filepath.Join(dir, "op")
 
 	var cases strings.Builder

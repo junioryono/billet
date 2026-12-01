@@ -494,7 +494,13 @@ func TestASyncThatCouldNotSetUpRecordsNothing(t *testing.T) {
 	a, ring, db, src := sourceLedger(t)
 	s := declareReference(t, a, src, "API_KEY", opRef("credential"))
 
-	op := filepath.Join(t.TempDir(), "op")
+	// BY A PATH WITH NO LINK, as an op must be named (macOS's /var is one).
+	realDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	op := filepath.Join(realDir, "op")
 	if err := forkSafeWriteFile(op, []byte("#!/bin/sh\nprintf v1\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}

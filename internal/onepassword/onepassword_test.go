@@ -140,6 +140,19 @@ func forkSafeWriteFile(name string, data []byte, perm os.FileMode) error {
 	return os.WriteFile(name, data, perm)
 }
 
+// realTempDir is a test's own directory by a path with no link, as an op must be
+// named: macOS reaches its temporary directories through /var, itself a link.
+func realTempDir(t *testing.T) string {
+	t.Helper()
+
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return dir
+}
+
 // fakeOp writes an executable standing for `op` in a directory of its own: it
 // records its arguments, the NAMES of its environment (never a value), whether its
 // token, PATH and homes are the ones billet gives, its home and its standard input,
@@ -147,7 +160,7 @@ func forkSafeWriteFile(name string, data []byte, perm os.FileMode) error {
 func fakeOp(t *testing.T, body string) (string, string) {
 	t.Helper()
 
-	dir := t.TempDir()
+	dir := realTempDir(t)
 	path := filepath.Join(dir, "op")
 	script := "#!/bin/sh\n" +
 		"printf '%s\\n' \"$@\" > '" + dir + "/args'\n" +
@@ -617,7 +630,7 @@ func TestARunnerRefusesBeforeItRuns(t *testing.T) {
 func TestAnOpAnotherUserCouldReplaceIsNeverRun(t *testing.T) {
 	path, dir := fakeOp(t, `printf v`)
 
-	writable := filepath.Join(t.TempDir(), "open")
+	writable := filepath.Join(realTempDir(t), "open")
 	if err := os.Mkdir(writable, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -636,7 +649,7 @@ func TestAnOpAnotherUserCouldReplaceIsNeverRun(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	sticky := filepath.Join(t.TempDir(), "sticky")
+	sticky := filepath.Join(realTempDir(t), "sticky")
 	if err := os.Mkdir(sticky, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -650,13 +663,8 @@ func TestAnOpAnotherUserCouldReplaceIsNeverRun(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	notExecutable := filepath.Join(t.TempDir(), "op")
+	notExecutable := filepath.Join(realTempDir(t), "op")
 	if err := os.WriteFile(notExecutable, marking, 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	link := filepath.Join(writable, "link")
-	if err := os.Symlink(path, link); err != nil {
 		t.Fatal(err)
 	}
 
@@ -693,27 +701,55 @@ func TestAnOpAnotherUserCouldReplaceIsNeverRun(t *testing.T) {
 	}
 }
 
-// WHAT RUNS IS THE FILE THAT WAS CHECKED: a link is resolved once, for the check, and
-// the path it resolved to is what is started, never the link followed again.
-func TestTheOpCheckedIsTheOpRun(t *testing.T) {
-	path, dir := fakeOp(t, `printf '%s' "$0" > '$DIR/zero'; printf v`)
+// AN OP NAMED THROUGH A LINK IS NEVER RUN, wherever the link is and whatever it
+// leads to: what a link names is the link's owner's to change, so the path to run
+// holds none, and the operator names op by its real path.
+func TestAnOpNamedThroughALinkIsNeverRun(t *testing.T) {
+	path, dir := fakeOp(t, `printf v`)
 
-	link := filepath.Join(t.TempDir(), "op")
-	if err := os.Symlink(path, link); err != nil {
+	trusted := filepath.Join(realTempDir(t), "op")
+	if err := os.Symlink(path, trusted); err != nil {
 		t.Fatal(err)
 	}
 
-	if _, err := (Runner{Path: link, Max: 64}).Read(t.Context(), tok(t), field); err != nil {
-		t.Fatalf("Read through a link: %v", err)
-	}
-
-	want, err := filepath.EvalSymlinks(path)
-	if err != nil {
+	open := filepath.Join(realTempDir(t), "open")
+	if err := os.Mkdir(open, 0o700); err != nil {
 		t.Fatal(err)
 	}
 
-	if got := lines(t, dir+"/zero")[0]; got != want {
-		t.Errorf("op was started as %q, want the path its link resolved to, %q", got, want)
+	if err := os.Chmod(open, 0o777); err != nil {
+		t.Fatal(err)
+	}
+
+	inOpen := filepath.Join(open, "op")
+	if err := os.Symlink(path, inOpen); err != nil {
+		t.Fatal(err)
+	}
+
+	// A DIRECTORY ON THE WAY THAT IS A LINK, as macOS's /var is.
+	linkedDir := filepath.Join(realTempDir(t), "linked")
+	if err := os.Symlink(filepath.Dir(path), linkedDir); err != nil {
+		t.Fatal(err)
+	}
+
+	for name, op := range map[string]string{
+		"a link in a directory of its own":       trusted,
+		"a link in a directory others can write": inOpen,
+		"through a linked directory":             filepath.Join(linkedDir, "op"),
+		"unclean":                                filepath.Dir(path) + "/./op",
+	} {
+		if got, err := (Runner{Path: op, Max: 64}).Read(t.Context(), tok(t), field); !errors.Is(err, ErrUntrustedOp) ||
+			got != nil {
+			t.Errorf("%s: %q, %v; want ErrUntrustedOp", name, got, err)
+		}
+	}
+
+	if _, err := os.Stat(dir + "/args"); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("an op named through a link was started: %v", err)
+	}
+
+	if got, err := (Runner{Path: path, Max: 64}).Read(t.Context(), tok(t), field); err != nil || string(got) != "v" {
+		t.Errorf("the same op by its real path: %q, %v; want it run", got, err)
 	}
 }
 

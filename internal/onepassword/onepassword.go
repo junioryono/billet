@@ -53,12 +53,12 @@ var ErrBadToken = errors.New("onepassword: a service-account token is one line o
 // value.
 var ErrBadRunner = errors.New("onepassword: op is named by an absolute path, and a read is bounded")
 
-// ErrUntrustedOp is an `op` that another user could have replaced: not a regular
-// executable file owned by root or by billet's own user, or writable by another
-// user, or in a directory another user could write and is not sticky. 1Password was
-// never asked.
-var ErrUntrustedOp = errors.New("onepassword: op, or a directory it is in, is not one only root or this " +
-	"user can replace")
+// ErrUntrustedOp is an `op` that another user could have replaced, or named through
+// a link: not a regular executable file owned by root or by billet's own user, or
+// writable by another user, or in a directory another user could write and is not
+// sticky. 1Password was never asked.
+var ErrUntrustedOp = errors.New("onepassword: op is named by a path with no link, and it and every " +
+	"directory above it are root's or this user's alone")
 
 // ErrOpNotRun is an `op` that could not be started: 1Password was never asked.
 var ErrOpNotRun = errors.New("onepassword: op could not be run")
@@ -261,11 +261,9 @@ func (r Runner) Read(ctx context.Context, tok Token, ref Reference) ([]byte, err
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	// THE TOKEN GOES ONLY TO AN OP NO OTHER USER COULD HAVE PUT THERE, and it is that
-	// file, by the path its links resolved to when it was checked, that is run: a
-	// link followed again at the start could lead elsewhere.
-	op, err := checkOp(r.Path)
-	if err != nil {
+	// THE TOKEN GOES ONLY TO AN OP NO OTHER USER COULD HAVE PUT THERE, named by a path
+	// that holds no link and that no other user can change.
+	if err := checkOp(r.Path); err != nil {
 		return nil, err
 	}
 
@@ -279,7 +277,7 @@ func (r Runner) Read(ctx context.Context, tok Token, ref Reference) ([]byte, err
 		return nil, err
 	}
 
-	value, err := r.run(ctx, op, tok, ref, home.path)
+	value, err := r.run(ctx, tok, ref, home.path)
 
 	// A HOME THAT CANNOT BE PUT AWAY WITHHOLDS THE VALUE: op could have left the token
 	// in it, and nothing read beside that is trusted. An op that never ran stays one.
@@ -306,7 +304,7 @@ func (r Runner) Read(ctx context.Context, tok Token, ref Reference) ([]byte, err
 
 // run runs op once in home, answering what it wrote only when it, and everything it
 // started, ended before the read's time, and it exited 0 having written a value.
-func (r Runner) run(ctx context.Context, op string, tok Token, ref Reference, home string) ([]byte, error) {
+func (r Runner) run(ctx context.Context, tok Token, ref Reference, home string) ([]byte, error) {
 	args := []string{"read", "--no-newline", ref.String()}
 	if ref.Document() {
 		args = []string{"document", "get", ref.Item, "--vault", ref.Vault}
@@ -320,7 +318,8 @@ func (r Runner) run(ctx context.Context, op string, tok Token, ref Reference, ho
 	}
 	defer func() { _ = pr.Close() }()
 
-	cmd := exec.CommandContext(ctx, op, args...)
+	//nolint:gosec // G204: the absolute, link-free path checkOp proved no other user can change, with billet's own arguments over a reference its grammar admitted.
+	cmd := exec.CommandContext(ctx, r.Path, args...)
 	// A SESSION OF ITS OWN, so op leads its group and cannot move itself into another
 	// one of billet's session, out of the kill's reach.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
@@ -370,6 +369,14 @@ func (r Runner) run(ctx context.Context, op string, tok Token, ref Reference, ho
 	// STDIN AND STDERR ARE THE NULL DEVICE: nothing is given op, and nothing it says
 	// is read.
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = nil, pw, nil
+
+	// A READ WHOSE TIME RAN OUT BEFORE OP STARTED NEVER ASKED 1PASSWORD, its deadline
+	// asked as well as its context, which says so a moment later.
+	if deadline, _ := ctx.Deadline(); ctx.Err() != nil || !time.Now().Before(deadline) {
+		_ = pw.Close()
+
+		return nil, ErrOpNotRun
+	}
 
 	if err := cmd.Start(); err != nil {
 		_ = pw.Close()
@@ -576,40 +583,53 @@ func (b *bounded) clear() {
 	b.buf.Reset()
 }
 
-// checkOp refuses an op another user could have replaced, answering the path to run:
-// the one its links resolve to, every entry of which, the file and each directory
-// above it, is read without following anything and must be no link, owned by root
+// checkOp refuses an op another user could have replaced. Its path must hold no link,
+// and is read from the root down, without following anything, each directory
+// checked before its entry is looked up: every entry must be no link, owned by root
 // or by this process's user, and writable by no other user, a directory writable by
 // others only when sticky (as /tmp is), where no other user can rename an entry it
-// does not own. No other user then owns, or can replace, any entry on that path, so
-// starting it reaches the file that was checked; the link it was named by is never
-// followed again. Anything it cannot read is refused.
+// does not own. A directory so checked is one no other user can change, so what each
+// name holds cannot change under the walk, nor after it: the path checked is the
+// path run. Anything it cannot read is refused.
 //
 // macOS's ACLs are not read (they are not readable without cgo), so a write an
 // administrator granted another user by an ACL is not seen.
-func checkOp(path string) (string, error) {
-	resolved, err := filepath.EvalSymlinks(path)
-	if err != nil || !filepath.IsAbs(resolved) {
-		return "", ErrUntrustedOp
+func checkOp(path string) error {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return ErrUntrustedOp
 	}
 
-	fi, err := os.Lstat(resolved)
-	if err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm()&0o111 == 0 || !trustedEntry(fi, false) {
-		return "", ErrUntrustedOp
+	at := "/"
+
+	root, err := os.Lstat(at)
+	if err != nil || !root.IsDir() || !trustedEntry(root, true) {
+		return ErrUntrustedOp
 	}
 
-	for dir := filepath.Dir(resolved); ; dir = filepath.Dir(dir) {
-		di, err := os.Lstat(dir)
-		if err != nil || !di.IsDir() || !trustedEntry(di, true) {
-			return "", ErrUntrustedOp
+	parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
+
+	for i, part := range parts {
+		at = filepath.Join(at, part)
+
+		fi, err := os.Lstat(at)
+		if err != nil || fi.Mode()&os.ModeSymlink != 0 {
+			return ErrUntrustedOp
 		}
 
-		if dir == filepath.Dir(dir) {
-			break
+		if i < len(parts)-1 {
+			if !fi.IsDir() || !trustedEntry(fi, true) {
+				return ErrUntrustedOp
+			}
+
+			continue
+		}
+
+		if !fi.Mode().IsRegular() || fi.Mode().Perm()&0o111 == 0 || !trustedEntry(fi, false) {
+			return ErrUntrustedOp
 		}
 	}
 
-	return resolved, nil
+	return nil
 }
 
 // trustedEntry is a file or a directory owned by root or by this process's user
