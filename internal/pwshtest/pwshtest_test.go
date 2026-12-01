@@ -27,7 +27,7 @@ func TestNothingOutsideATestImportsThisPackage(t *testing.T) {
 func TestIsolateWrapsThePwshFoundOnPath(t *testing.T) {
 	stubs := t.TempDir()
 	stub := "#!/bin/sh\nprintf '%s\\n' \"$XDG_CACHE_HOME\"\n"
-	if err := os.WriteFile(filepath.Join(stubs, "pwsh"), []byte(stub), 0o755); err != nil {
+	if err := forkSafeWriteFile(filepath.Join(stubs, "pwsh"), []byte(stub), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
@@ -95,7 +95,7 @@ func TestEachStartHasACacheOfItsOwn(t *testing.T) {
 
 	target := filepath.Join(dir, "real pwsh")
 	stub := "#!/bin/sh\nprintf '%s\\n' \"$XDG_CACHE_HOME\"\nfor a in \"$@\"; do printf '[%s]\\n' \"$a\"; done\n"
-	if err := os.WriteFile(target, []byte(stub), 0o755); err != nil {
+	if err := forkSafeWriteFile(target, []byte(stub), 0o755); err != nil {
 		t.Fatal(err)
 	}
 

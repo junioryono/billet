@@ -108,7 +108,7 @@ func TestTheProbeScriptReportsWhatItFinds(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := os.WriteFile(filepath.Join(dir, "bin", "Runner.Listener"),
+	if err := forkSafeWriteFile(filepath.Join(dir, "bin", "Runner.Listener"),
 		[]byte("#!/bin/sh\necho 2.336.0\necho noise\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}

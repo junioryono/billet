@@ -540,7 +540,7 @@ func TestThePublicationGateRefusesAJobCompletedHookThatIsNotThisTrees(t *testing
 				t.Fatal(err)
 			}
 			if tc.hook != nil {
-				if err := os.WriteFile(filepath.Join(lib, "job-completed-hook.sh"), tc.hook, tc.mode); err != nil {
+				if err := forkSafeWriteFile(filepath.Join(lib, "job-completed-hook.sh"), tc.hook, tc.mode); err != nil {
 					t.Fatal(err)
 				}
 			}

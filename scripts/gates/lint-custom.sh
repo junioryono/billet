@@ -27,5 +27,5 @@ trap 'rm -rf "$work"' EXIT
 # Diagnostics go to stderr, and the binary exits non-zero on any finding.
 for target in darwin/arm64 linux/amd64; do
 	printf '  billetlint %s\n' "$target"
-	GOOS=${target%/*} GOARCH=${target#*/} "$work/billetlint" -parallelshared -rawsql ./...
+	GOOS=${target%/*} GOARCH=${target#*/} "$work/billetlint" -forksafe -parallelshared -rawsql ./...
 done
