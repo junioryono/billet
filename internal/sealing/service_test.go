@@ -313,7 +313,33 @@ func TestAKeyFileNamingAnotherKeyIsAMismatch(t *testing.T) {
 	}
 
 	if _, err := sealing.Decode(body, deployment, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"); !errors.Is(err,
-		sealing.ErrKeyMismatch) {
-		t.Errorf("a file naming another key: %v, want ErrKeyMismatch", err)
+		sealing.ErrKeyMismatch) || !strings.Contains(err.Error(), "holds another key than its name says") {
+		t.Errorf("a file naming another key: %v, want ErrKeyMismatch by the id rule", err)
+	}
+}
+
+// THE RING ASKS THE SERVICE IT CHECKED, never its service read again afterwards: one
+// taken away while a key was being located is not the one asked, and nothing panics.
+func TestTheRingAsksTheServiceItChecked(t *testing.T) {
+	t.Parallel()
+
+	remoteID := "cccccccccccccccccccccccccccccccc"
+	service := newService()
+
+	var ring sealing.Ring
+
+	ring = sealing.NewRing(t.TempDir(), deployment, nil).WithService(service, func(id string) (string, bool, error) {
+		// THE SERVICE IS TAKEN AWAY while the key is located, after the ring read it.
+		ring.WithService(nil, nil)
+
+		return remoteRef, id == remoteID, nil
+	})
+
+	if _, err := ring.WrapNewDataKey(t.Context(), dataKeyOf(remoteID)); err != nil {
+		t.Errorf("a key located while its service was taken away: %v, want the checked service asked", err)
+	}
+
+	if len(service.bindings) != 1 {
+		t.Errorf("the checked service was asked %d times, want once", len(service.bindings))
 	}
 }

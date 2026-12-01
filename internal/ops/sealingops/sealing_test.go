@@ -891,6 +891,11 @@ func TestAnExportRequiresWhatValuesWaitOn(t *testing.T) {
 		t.Errorf("an export of a ledger with a data key under an unregistered key: %v, want it refused\n%s", err, out)
 	}
 
+	if out, err := runKeys(t, "key", "status", "--config", cfgPath); err == nil ||
+		!strings.Contains(err.Error(), "does not register (ffffffffffffffffffffffffffffffff)") {
+		t.Errorf("key status of a ledger with a data key under an unregistered key: %v, want it failed\n%s", err, out)
+	}
+
 	// NOTHING WAITS ON THE RETIRED KEY ONCE NO DATA KEY NAMES IT: nothing to export, and
 	// said so, never as a ledger that names no key.
 	stage(`DELETE FROM sealing_data_keys`)

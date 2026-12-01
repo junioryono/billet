@@ -815,11 +815,21 @@ func TestARetiredKeyADataKeyStillNamesIsWaitedOn(t *testing.T) {
 	unused := retired
 	unused.Wraps = 0
 
-	// NOTED, NEVER REQUIRED: what refuses is only that nothing else is left to archive.
-	if _, _, missing, err := ArchiveSealingKeys([]alloc.SealingKey{unused}, t.TempDir(), kmsDeployment,
-		t.TempDir(), time.Now()); errors.Is(err, sealing.ErrKeyAbsent) || !slices.Equal(missing, []string{id}) {
-		t.Errorf("a retired key that wraps nothing and has no file: missing %v, %v; want it noted, never required",
+	// NOTED, NEVER REQUIRED, and nothing left to archive is no failure.
+	if path, _, missing, err := ArchiveSealingKeys([]alloc.SealingKey{unused}, t.TempDir(), kmsDeployment,
+		t.TempDir(), time.Now()); err != nil || path != "" || !slices.Equal(missing, []string{id}) {
+		t.Errorf("a retired key that wraps nothing and has no file: %q, missing %v, %v; want it noted", path,
 			missing, err)
+	}
+
+	// A CURRENT KEY IS REQUIRED THOUGH IT WRAPS NOTHING YET: the next value is sealed
+	// under it.
+	fresh := unused
+	fresh.State = alloc.SealingKeyCurrent
+
+	if _, _, _, err := ArchiveSealingKeys([]alloc.SealingKey{fresh}, t.TempDir(), kmsDeployment, t.TempDir(),
+		time.Now()); !errors.Is(err, sealing.ErrKeyAbsent) {
+		t.Errorf("a key archive without the current key, which wraps nothing yet: %v, want ErrKeyAbsent", err)
 	}
 
 	report := SealingKeysReport{Keys: []SealingKeyFile{
@@ -918,5 +928,40 @@ func TestAFirstKMSKeyThatLosesToAnUnusableWinnerSaysSo(t *testing.T) {
 	if id != winner || minted || !errors.Is(err, sealing.ErrKeyUnusable) || !errors.Is(err, ErrSealingKeyNotHeld) {
 		t.Errorf("a race lost to a key KMS refuses: %s, minted %v, %v; want the winner and its refusal", id, minted,
 			err)
+	}
+}
+
+// A REPORT CARRIES THE IDS DATA KEYS NAME AND THE REGISTRY DOES NOT.
+func TestAReportCarriesDanglingIDs(t *testing.T) {
+	db, err := state.Open(t.Context(), ledgertest.Dir(t))
+	if err != nil {
+		t.Fatalf("open the ledger: %v", err)
+	}
+
+	t.Cleanup(func() { _ = db.Close() })
+
+	if err := db.Tx(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `INSERT INTO sealing_data_keys (id, domain, owner, key_id, wrapped,
+			created_at) VALUES ('dddddddddddddddddddddddddddddddd', 'workspace-secrets', 'repository:9',
+			'ffffffffffffffffffffffffffffffff', 'x', '2026-12-01T00:00:00Z')`)
+
+		return err
+	}); err != nil {
+		t.Fatalf("stage a data key under an unregistered key: %v", err)
+	}
+
+	tier := config.Tier{Label: "t", Provider: config.ProviderDocker, GuestOS: config.GuestLinux, VCPU: 2,
+		Memory: 8 * config.GiB, Image: "ubuntu:24.04"}
+
+	a, err := alloc.New(db, alloc.Limits{MaxVCPU: 16, MaxMemory: 64 * config.GiB}, []config.Tier{tier})
+	if err != nil {
+		t.Fatalf("alloc.New: %v", err)
+	}
+
+	cfg := &config.Config{Server: &config.ServerConfig{IdentityDir: t.TempDir()}}
+
+	report, err := ReadSealingKeys(t.Context(), a, cfg.Server.IdentityDir, kmsDeployment, nil)
+	if err != nil || !slices.Equal(report.Dangling, []string{"ffffffffffffffffffffffffffffffff"}) {
+		t.Errorf("ReadSealingKeys: dangling %v, %v", report.Dangling, err)
 	}
 }

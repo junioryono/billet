@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -314,7 +315,8 @@ func TestARedirectIsRefusedNotFollowed(t *testing.T) {
 	const marker = "redirect-marker"
 
 	for name, location := range map[string]string{
-		"a redirect":            elsewhere.URL + "/" + marker,
+		"a redirect":            "http://" + marker + ".invalid/",
+		"a redirect it reaches": elsewhere.URL + "/" + marker,
 		"an unparsable address": "http://[" + marker,
 	} {
 		redirecting := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -331,7 +333,7 @@ func TestARedirectIsRefusedNotFollowed(t *testing.T) {
 			t.Errorf("%s: %v, want a refusal that does not say where it pointed", name, err)
 		}
 
-		if name == "a redirect" && !errors.Is(err, awsjson.ErrRedirected) {
+		if name != "an unparsable address" && !errors.Is(err, awsjson.ErrRedirected) {
 			t.Errorf("%s: %v, want ErrRedirected", name, err)
 		}
 	}
@@ -471,5 +473,51 @@ func TestACredentialFailureIsNeverAKMSRefusal(t *testing.T) {
 
 	if code, ok := awsjson.CodeOf(err); ok || strings.Contains(err.Error(), marker) {
 		t.Errorf("a credential source's code %q or message came through: %v", code, err)
+	}
+}
+
+// A CANCELLED CALL IS SAID CANCELLED, never a transport failure: the sentinel is the
+// one thing an answer's reduction keeps.
+func TestACancelledCallStaysCancelled(t *testing.T) {
+	t.Parallel()
+
+	// CANCELLED WHILE THE REQUEST IS IN FLIGHT, which net/http answers with a
+	// transport error the reduction must not take the sentinel from.
+	var once sync.Once
+
+	started, release := make(chan struct{}), make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		once.Do(func() { close(started) })
+
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	t.Cleanup(srv.Close)
+	// RUN BEFORE THE SERVER CLOSES, which waits for its handlers.
+	t.Cleanup(func() { close(release) })
+
+	c := New("us-west-2", storedCreds{secret: theSecret, token: theToken})
+	c.endpoint = srv.URL + "/"
+
+	ctx, cancel := context.WithCancel(t.Context())
+
+	go func() {
+		<-started
+		cancel()
+	}()
+
+	if _, err := c.Decrypt(ctx, theKey, []byte("x"), binding); !errors.Is(err, context.Canceled) {
+		t.Errorf("a Decrypt cancelled in flight: %v, want context.Canceled", err)
+	}
+
+	_, c = newFake(t)
+	c.api.SetCredentials(failingCreds{err: context.Canceled})
+
+	if _, err := c.Decrypt(t.Context(), theKey, []byte("x"), binding); !errors.Is(err, context.Canceled) ||
+		!errors.Is(err, awsjson.ErrCredentials) {
+		t.Errorf("a credential lookup cancelled: %v, want context.Canceled and ErrCredentials", err)
 	}
 }
