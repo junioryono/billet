@@ -1386,6 +1386,18 @@ func (p *Provider) jailFor(name string) jail {
 	return jail{base: p.cfg.ChrootBase, execName: p.execName, id: name}
 }
 
+// jailOf is where an existing microVM's jail is, wherever a jailer put it: one started by
+// an earlier Firecracker binary is under that binary's directory, which jailFor does not
+// name. One found nowhere, or that could not be looked for, is jailFor's, whose reads
+// then find nothing and refuse.
+func (p *Provider) jailOf(name string) jail {
+	if j, found, err := p.findJail(name); err == nil && found {
+		return j
+	}
+
+	return p.jailFor(name)
+}
+
 // configure places every resource the guest needs, while it is still stopped.
 //
 // THE ORDER IS NOT ARBITRARY. The metadata service has to be configured against a

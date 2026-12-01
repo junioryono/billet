@@ -511,12 +511,12 @@ func (r *Runner) workspaceLaunch(
 
 	// ITS CHECKOUT ONLY IN THE STORE IT NAMES (#1085): a node now on another store would
 	// claim the checkout there while the ledger names the first, and a later discard
-	// would prove the wrong one gone. Nothing is started for it here; one already running
-	// is left as it is, and the start answers that it cannot tell.
+	// would prove the wrong one gone. Nothing is started for it here, and the start
+	// answers that it cannot tell, NEVER THAT NOTHING STARTED: an earlier attempt may have
+	// attached the checkout and its guest written to it, and this node cannot read the
+	// mark that says so in a store it is not on.
 	if cmd.Store != "" {
 		if err := r.onStore(ctx, cmd.Store, "claimed"); err != nil {
-			out.NothingStarted = !started
-
 			return err
 		}
 	}

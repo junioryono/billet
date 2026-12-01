@@ -547,7 +547,8 @@ func TestACheckoutIsDiscardedOnlyByANodeOnItsStore(t *testing.T) {
 
 // A WORKSPACE IS STARTED ONLY ON THE STORE ITS START NAMES (#1085): a node now on another
 // store, or that cannot say which it is on, starts nothing, so its checkout is never
-// claimed where the ledger does not say it is, and answers that nothing started.
+// claimed where the ledger does not say it is, and answers that it cannot tell, never
+// that nothing started: an earlier attempt may have attached the checkout.
 func TestAWorkspaceIsStartedOnlyOnTheStoreItNames(t *testing.T) {
 	t.Parallel()
 
@@ -579,9 +580,9 @@ func TestAWorkspaceIsStartedOnlyOnTheStoreItNames(t *testing.T) {
 		switch {
 		case c.starts && (err != nil || len(host.specs()) != 1):
 			t.Errorf("%s: started %d, %v; want one", name, len(host.specs()), err)
-		case !c.starts && (err == nil || !out.NothingStarted || len(host.specs()) != 0):
-			t.Errorf("%s: started %d, nothing started %t, %v; want none, said so", name, len(host.specs()),
-				out.NothingStarted, err)
+		case !c.starts && (err == nil || out.NothingStarted || out.NotAttempted || len(host.specs()) != 0):
+			t.Errorf("%s: started %d, nothing started %t, not attempted %t, %v; want none, and could not tell",
+				name, len(host.specs()), out.NothingStarted, out.NotAttempted, err)
 		}
 	}
 }

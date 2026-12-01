@@ -2800,3 +2800,32 @@ func TestAWorkspaceIsRefusedUntrustedByItsOwnRule(t *testing.T) {
 		t.Errorf("checkWorkspace with an untrusted spec = %v, want it refused", err)
 	}
 }
+
+// A FORK STARTED BY AN EARLIER FIRECRACKER BINARY IS PROVED FROM ITS OWN JAIL: its jail is
+// under that binary's directory, and its proof is read there, not refused for a jail the
+// current binary's directory does not hold.
+func TestAForkUnderAnEarlierBinarysDirectoryIsReadThere(t *testing.T) {
+	t.Parallel()
+
+	h, _, _ := workspaceHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	if _, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+
+	current := h.p.jailFor(theInstance)
+	earlier := jail{base: current.base, execName: "firecracker-v0.0.1", id: theInstance}
+
+	if err := os.MkdirAll(filepath.Dir(earlier.dir()), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Rename(current.dir(), earlier.dir()); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := h.p.provedFork(theInstance); err != nil {
+		t.Errorf("a proved fork under an earlier binary's directory was refused: %v", err)
+	}
+}

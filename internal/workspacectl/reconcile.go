@@ -297,6 +297,23 @@ func (c *Controller) settleWithoutDiscard(ctx context.Context, ws workspace.Work
 	return false, err
 }
 
+// discardsElsewhere says whether a checkout's discard is asked of another host of its
+// store than node, the last that ran it: node now registers another store, or is not in
+// contact, or speaks a wire below the discard's. Once every VMM of the workspace is
+// proved gone, any host of the store discards, and the discard names the store, so the
+// host asked checks it.
+func (c *Controller) discardsElsewhere(ctx context.Context, node, store string) bool {
+	if moved, ok := c.nodeOnOtherStore(ctx, node, store); ok {
+		if moved {
+			return true
+		}
+	}
+
+	target, ok := c.wire.WorkspaceTargetOf(node)
+
+	return !ok || target.Wire < nodeapi.VersionWorkspaceStore
+}
+
 // nodeOnOtherStore says whether node, placeable now, registers a store other than
 // store; false with ok false when it is not placeable, which the discard's own check
 // answers for.
@@ -522,7 +539,7 @@ func (c *Controller) destroy(ctx context.Context, ws workspace.Workspace) error 
 	// THE CHECKOUT IS DISCARDED BY A HOST OF ITS STORE (#1085): one whose last host now
 	// registers another store is asked of a host of its own, and the discard names the
 	// store either way, so a host that moved since is refused rather than believed.
-	if moved, ok := c.nodeOnOtherStore(ctx, volumeNode, store); ok && moved && len(byNode[volumeNode]) == 0 {
+	if c.discardsElsewhere(ctx, volumeNode, store) && len(byNode[volumeNode]) == 0 {
 		if other, ok := c.storeNode(ctx, store, true, nodeapi.VersionWorkspaceStore); ok {
 			delete(byNode, volumeNode)
 			volumeNode = other

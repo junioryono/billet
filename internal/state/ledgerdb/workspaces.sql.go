@@ -126,12 +126,14 @@ const countStoreMembers = `-- name: CountStoreMembers :one
 SELECT CAST(COUNT(*) AS BIGINT) FROM nodes n
  WHERE n.decommissioned_at = ''
    AND (n.golden_store = $1
-        OR EXISTS (SELECT 1 FROM workspace_computes c WHERE c.node = n.name AND c.store_id = $1))
+        OR (n.golden_store = ''
+            AND EXISTS (SELECT 1 FROM workspace_computes c WHERE c.node = n.name AND c.store_id = $1)))
 `
 
 // How many hosts not decommissioned, live or not, drained or not, are on a store: one
-// that says so, or one a workspace's VMM was ever placed on there, whatever it says now
-// (a failed probe of its store registers none).
+// that says so, or one a workspace's VMM was ever placed on there that now says no store
+// at all (a failed probe of its store registers none). One that says another store
+// left this one.
 func (q *Queries) CountStoreMembers(ctx context.Context, storeID string) (int64, error) {
 	row := q.db.QueryRowContext(ctx, countStoreMembers, storeID)
 	var column_1 int64
