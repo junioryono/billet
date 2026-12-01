@@ -656,12 +656,28 @@ func (h *Host) HasVolume(volume string) bool {
 // The capabilities a workspace node assembles from, asserted where they are
 // declared so a change to either side fails the build here.
 var (
-	_ provider.GoldenCapturer    = (*Provider)(nil)
-	_ provider.GoldenSharer      = (*Provider)(nil)
-	_ provider.GoldenFetcher     = (*Provider)(nil)
-	_ provider.GoldenRemover     = (*Provider)(nil)
-	_ provider.GoldenReclaimer   = (*Provider)(nil)
-	_ provider.HostFingerprinter = (*Provider)(nil)
-	_ provider.GoldenStore       = (*Provider)(nil)
-	_ provider.WorkspaceHost     = (*Provider)(nil)
+	_ provider.GoldenCapturer     = (*Provider)(nil)
+	_ provider.GoldenSharer       = (*Provider)(nil)
+	_ provider.GoldenFetcher      = (*Provider)(nil)
+	_ provider.GoldenRemover      = (*Provider)(nil)
+	_ provider.GoldenReclaimer    = (*Provider)(nil)
+	_ provider.HostFingerprinter  = (*Provider)(nil)
+	_ provider.GoldenStore        = (*Provider)(nil)
+	_ provider.WorkspaceHost      = (*Provider)(nil)
+	_ provider.WorkspaceSuspender = (*Provider)(nil)
 )
+
+// RestoredReleased reports a resumed instance released once it runs: the simulated
+// backend restores no guest, so nothing in it waits to be proved unique.
+func (p *Provider) RestoredReleased(ctx context.Context, instance string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+
+	p.host.mu.Lock()
+	defer p.host.mu.Unlock()
+
+	i, ok := p.host.instances[instance]
+
+	return ok && i.owner == p.owner, nil
+}

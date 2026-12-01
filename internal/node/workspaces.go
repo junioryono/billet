@@ -196,6 +196,27 @@ func (r *Runner) alreadyStarted(ctx context.Context, name string) (bool, error) 
 	}
 }
 
+// resumeStarted reports whether a resume asked again finds the fork it started
+// released: running and released is started; absent is not; running and not yet
+// released, or not running, is neither, and the resume is asked again.
+func (r *Runner) resumeStarted(ctx context.Context, host provider.WorkspaceSuspender, name string) (bool, error) {
+	started, err := r.alreadyStarted(ctx, name)
+	if err != nil || !started {
+		return false, err
+	}
+
+	released, err := host.RestoredReleased(ctx, name)
+
+	switch {
+	case err != nil:
+		return false, fmt.Errorf("ask whether %s was released: %w", name, err)
+	case !released:
+		return false, fmt.Errorf("%s runs and is not yet proved unique and released", name)
+	default:
+		return true, nil
+	}
+}
+
 // answerFailedStart says what a failed start of a workspace proves, once the provider
 // positively finds no instance of it: nothing started only when its checkout proves no
 // guest was ever given it, and stopped (its compute gone, its checkout kept) when one
@@ -442,20 +463,6 @@ func workspaceSpec(name string, cmd nodeapi.WorkspaceCommand) (provider.Spec, er
 	}, nil
 }
 
-// workspaceHost is the provider as a WorkspaceHost that can start a workspace now.
-func (r *Runner) workspaceHost(ctx context.Context) (provider.WorkspaceHost, error) {
-	host, err := capability[provider.WorkspaceHost](r.provider, "run a workspace")
-	if err != nil {
-		return nil, err
-	}
-
-	if err := host.WorkspaceReady(ctx); err != nil {
-		return nil, err
-	}
-
-	return host, nil
-}
-
 func (r *Runner) workspaceLaunch(
 	ctx context.Context, kind nodeapi.CommandKind, cmd nodeapi.WorkspaceCommand, out *nodeapi.WorkspaceResult,
 ) error {
@@ -489,6 +496,18 @@ func (r *Runner) workspaceLaunch(
 	if !started {
 		if err := host.WorkspaceReady(ctx); err != nil {
 			out.NothingStarted, out.NotAttempted = true, true
+
+			return err
+		}
+	}
+
+	// A FORK ONLY WHERE ITS COPY CAN BE MADE, refused before anything is restored: a
+	// backend that cannot fork would restore a VMM that is never a workspace (#1070).
+	var copier provider.WorkspaceSuspender
+
+	if kind == nodeapi.CommandWorkspaceFork {
+		if copier, err = capability[provider.WorkspaceSuspender](r.provider, "fork a workspace"); err != nil {
+			out.NothingStarted, out.NotAttempted = !started, !started
 
 			return err
 		}
@@ -536,7 +555,7 @@ func (r *Runner) workspaceLaunch(
 		return errors.New("a fork names its view, the view's snapshot and its branch")
 	}
 
-	return host.ForkCheckout(ctx, name,
+	return copier.ForkCheckout(ctx, name,
 		provider.CheckoutView{ID: cmd.View, Workspace: cmd.ViewWorkspace, Snap: cmd.ViewSnap}, cmd.Branch)
 }
 
@@ -548,12 +567,24 @@ func (r *Runner) workspaceResume(ctx context.Context, cmd nodeapi.WorkspaceComma
 		return err
 	}
 
-	if started, err := r.alreadyStarted(ctx, name); err != nil || started {
+	host, err := capability[provider.WorkspaceSuspender](r.provider, "resume a workspace")
+	if err != nil {
+		// NOTHING STARTED ONLY WHERE NOTHING IS THERE: an instance found, or one the
+		// backend cannot say about, may be what an earlier process started.
+		absent := r.provablyAbsent(ctx, cmd.Compute)
+		out.NothingStarted, out.NotAttempted = absent, absent
+
 		return err
 	}
 
-	host, err := r.workspaceHost(ctx)
-	if err != nil {
+	// A RESUME ASKED AGAIN IS STARTED ONLY ONCE ITS FORK WAS RELEASED, never because its
+	// VMM runs: a restored fork runs before it is proved unique, and one that is never
+	// proved is never released (#938).
+	if started, err := r.resumeStarted(ctx, host, name); err != nil || started {
+		return err
+	}
+
+	if err := host.WorkspaceReady(ctx); err != nil {
 		out.NothingStarted, out.NotAttempted = true, true
 
 		return err
@@ -587,7 +618,7 @@ func (r *Runner) workspaceResume(ctx context.Context, cmd nodeapi.WorkspaceComma
 }
 
 func (r *Runner) workspaceSuspend(ctx context.Context, cmd nodeapi.WorkspaceCommand, out *nodeapi.WorkspaceResult) error {
-	host, err := capability[provider.WorkspaceHost](r.provider, "suspend a workspace")
+	host, err := capability[provider.WorkspaceSuspender](r.provider, "suspend a workspace")
 	if err != nil {
 		return err
 	}
@@ -620,7 +651,7 @@ func (r *Runner) workspaceSuspend(ctx context.Context, cmd nodeapi.WorkspaceComm
 }
 
 func (r *Runner) workspaceView(ctx context.Context, cmd nodeapi.WorkspaceCommand, out *nodeapi.WorkspaceResult) error {
-	host, err := capability[provider.WorkspaceHost](r.provider, "take a view of a workspace")
+	host, err := capability[provider.WorkspaceSuspender](r.provider, "take a view of a workspace")
 	if err != nil {
 		return err
 	}
@@ -641,7 +672,7 @@ func (r *Runner) workspaceView(ctx context.Context, cmd nodeapi.WorkspaceCommand
 }
 
 func (r *Runner) workspaceReleaseView(ctx context.Context, cmd nodeapi.WorkspaceCommand) error {
-	host, err := capability[provider.WorkspaceHost](r.provider, "release a view")
+	host, err := capability[provider.WorkspaceSuspender](r.provider, "release a view")
 	if err != nil {
 		return err
 	}
@@ -694,6 +725,21 @@ func (r *Runner) workspaceFind(ctx context.Context, cmd nodeapi.WorkspaceCommand
 
 	out.Found = found
 	out.Running = found && inst.Running
+
+	// RUNNING ONLY ONCE RELEASED, where the backend can say (#938, #1070): the plane
+	// finishes a resume whose answer was lost on this answer, and a restored fork runs
+	// before it is proved unique. Not yet released, or unreadable, is could-not-tell,
+	// and the plane asks again.
+	if suspender, ok := r.provider.(provider.WorkspaceSuspender); ok && out.Running {
+		released, err := suspender.RestoredReleased(ctx, name)
+
+		switch {
+		case err != nil:
+			return fmt.Errorf("ask whether %s was released: %w", name, err)
+		case !released:
+			return fmt.Errorf("%s runs and is not yet proved unique and released", name)
+		}
+	}
 
 	return nil
 }
