@@ -1563,7 +1563,8 @@ func (p *Plane) register(
 		// the database answers — and a node that treated it as permanent would stay
 		// down after the control plane recovered.
 		switch {
-		case errors.Is(err, alloc.ErrFleetHeld), errors.Is(err, alloc.ErrPoolHostReleased):
+		case errors.Is(err, alloc.ErrFleetHeld), errors.Is(err, alloc.ErrPoolHostReleased),
+			errors.Is(err, alloc.ErrWorkspacesHeld):
 			return nodeapi.RegisterResponse{}, fmt.Errorf("%w: %w", ErrRefused, err)
 
 		case err != nil:

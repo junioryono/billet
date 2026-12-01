@@ -172,6 +172,32 @@ func (p *Provider) LaunchWorkspace(
 		return nil, err
 	}
 
+	// RESTORED AFRESH, ONCE, IN THIS CALL, when the fork found was ended on proof no guest
+	// was ever given its checkout (#1070): answered as an error, the node would say
+	// nothing started and the plane would destroy a workspace still being created.
+	inst, err := p.launchWorkspaceOnce(ctx, spec, snapshot, want)
+	if errors.Is(err, errEndedAfresh) {
+		p.log.Info("a workspace's fork was ended before any guest was given its checkout; restoring it afresh",
+			"runner", spec.Name, "reason", err)
+
+		inst, err = p.launchWorkspaceOnce(ctx, spec, snapshot, want)
+		if errors.Is(err, errEndedAfresh) {
+			return nil, fmt.Errorf("firecracker: %s was restored afresh and ended again: %w", spec.Name, err)
+		}
+	}
+
+	return inst, err
+}
+
+// errEndedAfresh is a fork ended on proof no guest was ever given its checkout, which a
+// launch restores afresh rather than answer.
+var errEndedAfresh = errors.New("its fork was ended before any guest was given its checkout")
+
+// launchWorkspaceOnce is one attempt of LaunchWorkspace, answering errEndedAfresh for a
+// fork it ended on proof no guest was given its checkout.
+func (p *Provider) launchWorkspaceOnce(
+	ctx context.Context, spec provider.Spec, snapshot string, want provider.SnapshotEvidence,
+) (*Instance, error) {
 	inst, found, err := p.Find(ctx, spec.Name)
 	if err != nil {
 		return nil, err
@@ -203,6 +229,14 @@ func (p *Provider) LaunchWorkspace(
 			return nil, fmt.Errorf("firecracker: %s exists and is not running, and could not be torn down: %w",
 				spec.Name, err)
 		default:
+			// A CHECKOUT NO GUEST WAS EVER GIVEN is restored afresh; one a guest may have
+			// written to is answered, and the workspace goes to recovery.
+			held, herr := p.CheckoutMayHoldData(ctx, spec.Workspace.Volume)
+			if herr == nil && !held {
+				return nil, fmt.Errorf("firecracker: %s was not executing, and was torn down: %w", spec.Name,
+					errEndedAfresh)
+			}
+
 			return nil, fmt.Errorf("firecracker: %s was not executing, and was torn down, its checkout kept",
 				spec.Name)
 		}
@@ -212,6 +246,12 @@ func (p *Provider) LaunchWorkspace(
 		if derr := p.destroyNeverAttached(context.WithoutCancel(ctx), spec.Name); derr != nil {
 			return nil, errors.Join(err, fmt.Errorf("firecracker: %s may have its checkout attached, and "+
 				"finishing its launch failed, so it is left running: %w", spec.Name, derr))
+		}
+
+		// A FORK NEVER RELEASED OR NEVER PROVED, ended on proof its checkout was never
+		// attached, is restored afresh (#938, #1070).
+		if errors.Is(err, errNeverReleased) || errors.Is(err, errNeverProved) {
+			return nil, fmt.Errorf("firecracker: %s was ended: %w: %w", spec.Name, err, errEndedAfresh)
 		}
 
 		return nil, fmt.Errorf("firecracker: %s was ended, because its checkout could not be attached: %w",
