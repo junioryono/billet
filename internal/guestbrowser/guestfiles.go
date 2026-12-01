@@ -53,6 +53,9 @@ func proveUnique(path string, owner uint32) error {
 // root, would believe, remove or give away on its say. A world-writable directory with
 // its sticky bit set, as /tmp, may be on the way, since no one may replace another's
 // names in it, but never dir itself.
+// errUntrustedDir is trusted's refusal of what it read, apart from a read that failed.
+var errUntrustedDir = errors.New("not a directory the engine trusts")
+
 func trusted(dir string, owner uint32) error {
 	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
 		return errors.New("guestbrowser: the state directory is not a clean absolute path")
@@ -66,11 +69,12 @@ func trusted(dir string, owner uint32) error {
 
 		st, ok := info.Sys().(*syscall.Stat_t)
 		if !ok || !info.IsDir() || (st.Uid != owner && st.Uid != 0) {
-			return errors.New("guestbrowser: " + p + " is not a directory root or the engine's owner owns")
+			return fmt.Errorf("guestbrowser: %s is not a directory root or the engine's owner owns: %w", p,
+				errUntrustedDir)
 		}
 
 		if info.Mode().Perm()&0o022 != 0 && (p == dir || info.Mode()&fs.ModeSticky == 0) {
-			return errors.New("guestbrowser: " + p + " may be written by another account")
+			return fmt.Errorf("guestbrowser: %s may be written by another account: %w", p, errUntrustedDir)
 		}
 
 		if p == "/" {

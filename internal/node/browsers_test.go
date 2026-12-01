@@ -717,4 +717,21 @@ func TestAReplayIsMatchedByWhatItAsks(t *testing.T) {
 	if len(engine.started) != 1 {
 		t.Errorf("the engine was started %d times, want once", len(engine.started))
 	}
+
+	// A CHOSEN FIELD CHANGED IS ANOTHER START, refused with the browser left running.
+	fields["timezone"] = "Europe/Paris"
+
+	changed, err := json.Marshal(fields)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	other := aBrowserLaunch(t)
+	other.Browser.Identity = string(changed)
+
+	if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserLaunch, other, false); res.OK ||
+		len(engine.started) != 1 || len(engine.stopped) != 0 {
+		t.Errorf("a start with another timezone answered ok %t, started %d and stopped %v; want it refused, "+
+			"one start and no stop", res.OK, len(engine.started), engine.stopped)
+	}
 }

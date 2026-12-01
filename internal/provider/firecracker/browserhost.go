@@ -115,7 +115,7 @@ func (p *Provider) launchBrowserOnce(
 				return err
 			}
 
-			if res.Browser != session {
+			if !sessionsFork(res, session) {
 				return errNotThisSession
 			}
 
@@ -198,7 +198,7 @@ func (p *Provider) destroyUnproved(ctx context.Context, name, session string) er
 			return err
 		}
 
-		if res.Browser != session {
+		if !sessionsFork(res, session) {
 			return errNotThisSession
 		}
 
@@ -280,12 +280,18 @@ func (p *Provider) browserConn(ctx context.Context, instance, session string) (n
 	return conn, res, nil
 }
 
+// sessionsFork is whether res records a fork of session, in a namespace of its own and
+// given no checkout: the one record a browser session's launch, finish, end or dial acts on.
+func sessionsFork(res resources, session string) bool {
+	return res.Workspace != nil && res.Browser == session && res.Checkout == ""
+}
+
 // judgeBrowser is nil when res is a fork of session, with no checkout, proved unique and
 // released: errNotThisSession for a record of another session, none, or a workspace's
 // checkout, and errNeverReleased or errNeverProved for one not yet released.
 func judgeBrowser(res resources, session string) error {
 	switch {
-	case res.Workspace == nil || res.Browser != session || res.Checkout != "":
+	case !sessionsFork(res, session):
 		return errNotThisSession
 	case !res.Released:
 		return errNeverReleased

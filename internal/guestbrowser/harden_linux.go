@@ -403,19 +403,23 @@ func takeWrite(fd int, owner uint32) error {
 const maxProof = 4096
 
 // pathTaken answers whether the proof at marker says chrome's path was taken: a regular
-// file owner owns, in a directory the engine trusts, naming chrome. A proof that is not
-// there, or not one of those, is no; one that could not be read is an error, never no.
+// file owner owns, in a directory the engine trusts, naming chrome and nothing more. A
+// proof that is not there, or is shown to be none of those, is no; one that could not be
+// read is an error, never no.
 func pathTaken(marker string, owner uint32, chrome string) (bool, error) {
-	if trusted(filepath.Dir(marker), owner) != nil {
+	switch err := trusted(filepath.Dir(marker), owner); {
+	case errors.Is(err, errUntrustedDir), errors.Is(err, os.ErrNotExist):
 		return false, nil
+	case err != nil:
+		return false, err
 	}
 
 	f, info, err := regularfile.Open(marker, regularfile.Options{NoFollow: true})
-	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
-	}
 
-	if err != nil {
+	switch {
+	case errors.Is(err, os.ErrNotExist), errors.Is(err, regularfile.ErrNotRegular), errors.Is(err, syscall.ELOOP):
+		return false, nil
+	case err != nil:
 		return false, err
 	}
 	defer f.Close()
@@ -424,8 +428,12 @@ func pathTaken(marker string, owner uint32, chrome string) (bool, error) {
 		return false, nil
 	}
 
-	body, err := io.ReadAll(io.LimitReader(f, maxProof))
-	if err != nil {
+	body, err := regularfile.ReadAllLimited(f, marker, maxProof)
+
+	switch {
+	case errors.Is(err, regularfile.ErrTooLarge):
+		return false, nil
+	case err != nil:
 		return false, err
 	}
 

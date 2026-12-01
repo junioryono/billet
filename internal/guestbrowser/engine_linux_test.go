@@ -1533,3 +1533,66 @@ func TestAProofOfAnotherChromeAdmitsNone(t *testing.T) {
 
 	notRun(t, ran, "with a proof of another Chrome")
 }
+
+// A PROOF THAT IS SHOWN TO BE NONE ADMITS NO CHROME, AND ONE THAT COULD NOT BE READ IS
+// COULD-NOT-TELL: a directory at the proof's name, a proof longer than its bound or one
+// naming this Chrome with more after it is no Chrome, ended by the node; a proof's
+// directory that cannot be read is an internal failure, retried.
+func TestAProofIsJudgedThreeWays(t *testing.T) {
+	cases := []struct {
+		name  string
+		plant func(t *testing.T, e *Engine, chrome string)
+		want  error
+	}{
+		{"a directory at its name", func(t *testing.T, e *Engine, _ string) {
+			t.Helper()
+
+			if err := os.Mkdir(e.hardened, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}, ErrChromeAbsent},
+		{"this Chrome with more after it", func(t *testing.T, e *Engine, chrome string) {
+			t.Helper()
+
+			if err := os.WriteFile(e.hardened, append(proofOf(chrome), 'x'), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}, ErrChromeAbsent},
+		{"longer than its bound", func(t *testing.T, e *Engine, chrome string) {
+			t.Helper()
+
+			long := append(proofOf(chrome), bytes.Repeat([]byte{'x'}, maxProof)...)
+			if err := os.WriteFile(e.hardened, long, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}, ErrChromeAbsent},
+		{"in a directory that cannot be read", func(t *testing.T, e *Engine, _ string) {
+			t.Helper()
+
+			// A NAME TOO LONG FOR THE KERNEL is a read that failed, never an absence.
+			e.hardened = filepath.Join(filepath.Dir(e.hardened), strings.Repeat("d", 300), "proof")
+		}, ErrInternal},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e, marker, ran := testEngine(t)
+
+			if err := os.WriteFile(marker, nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := os.Remove(e.hardened); err != nil {
+				t.Fatal(err)
+			}
+
+			tc.plant(t, e, e.cfg.Chrome)
+
+			if _, err := e.Start(t.Context(), validIdentity(), false, nil); !errors.Is(err, tc.want) {
+				t.Errorf("Start with a proof %s = %v, want %v", tc.name, err, tc.want)
+			}
+
+			notRun(t, ran, "with a proof "+tc.name)
+		})
+	}
+}
