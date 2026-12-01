@@ -57,6 +57,12 @@ type fakeEdge struct {
 	// would: a 502 with a body of its own; failing, a 503 whose body names an
 	// OAuth error all the same; deviceFailing does that to a device sign-in.
 	proxied, failing, deviceFailing bool
+	// onExchange, when set, runs as a code is exchanged, before the answer;
+	// exchangeGate, when set, holds every exchange until it is closed.
+	onExchange   func()
+	exchangeGate chan struct{}
+	// namesNobody leaves billet_login out of every token answer.
+	namesNobody bool
 }
 
 func newFakeEdge(t *testing.T) *fakeEdge {
@@ -160,6 +166,29 @@ func newFakeEdge(t *testing.T) *fakeEdge {
 	return e
 }
 
+// refreshCount, revokedTokens and pollTimes are what the handlers recorded, read
+// under the lock they were written under.
+func (e *fakeEdge) refreshCount() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	return e.refreshes
+}
+
+func (e *fakeEdge) revokedTokens() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	return append([]string(nil), e.revoked...)
+}
+
+func (e *fakeEdge) pollTimes() []time.Time {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	return append([]time.Time(nil), e.polls...)
+}
+
 func (e *fakeEdge) authorised(w http.ResponseWriter, r *http.Request) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -182,6 +211,13 @@ func (e *fakeEdge) token(w http.ResponseWriter, r *http.Request) {
 	f := r.PostForm
 
 	e.mu.Lock()
+	gate := e.exchangeGate
+	e.mu.Unlock()
+	if gate != nil && f.Get("grant_type") == "authorization_code" {
+		<-gate
+	}
+
+	e.mu.Lock()
 	defer e.mu.Unlock()
 
 	if f.Get("client_id") != cliClientID {
@@ -192,6 +228,9 @@ func (e *fakeEdge) token(w http.ResponseWriter, r *http.Request) {
 
 	switch f.Get("grant_type") {
 	case "authorization_code":
+		if e.onExchange != nil {
+			e.onExchange()
+		}
 		if f.Get("code") != "the-code" ||
 			webauth.Challenge(webauth.Secret(f.Get("code_verifier"))) != e.challenge {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
@@ -236,8 +275,12 @@ func (e *fakeEdge) token(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{"access_token": e.access, "refresh_token": e.refresh,
-		"expires_in": 3600, "token_type": "Bearer", "billet_login": "octocat"})
+	answer := map[string]any{"access_token": e.access, "refresh_token": e.refresh, "expires_in": 3600,
+		"token_type": "Bearer", "billet_login": "octocat"}
+	if e.namesNobody {
+		delete(answer, "billet_login")
+	}
+	writeJSON(w, http.StatusOK, answer)
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -298,7 +341,27 @@ func (b *syncBuffer) String() string {
 	return b.buf.String()
 }
 
-var authorizeURL = regexp.MustCompile(`http://\S+/oauth/authorize\?\S+`)
+var startURL = regexp.MustCompile(`http://127\.0\.0\.1:\d+/start\?key=\S+`)
+
+// openStart opens a login's one-shot address as a browser would, once, and
+// answers the authorization request it sends the browser on to.
+func openStart(t *testing.T, start string) string {
+	t.Helper()
+
+	noFollow := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	resp, err := noFollow.Get(start) //nolint:noctx // a test's browser
+	if err != nil {
+		t.Fatalf("open the login's address: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("the login's address answered %d", resp.StatusCode)
+	}
+
+	return resp.Header.Get("Location")
+}
 
 // browse plays the person's browser: it opens the address login printed and
 // follows the edge's redirect back to the command's loopback.
@@ -312,11 +375,11 @@ func waitForAddress(t *testing.T, out *syncBuffer) string {
 		if time.Now().After(deadline) {
 			t.Fatalf("login printed no address: %s", out.String())
 		}
-		target = authorizeURL.FindString(out.String())
+		target = startURL.FindString(out.String())
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	return target
+	return openStart(t, target)
 }
 
 func browse(t *testing.T, out *syncBuffer) {
@@ -471,13 +534,13 @@ func TestADeviceSignInPollsUntilApproved(t *testing.T) { //nolint:paralleltest /
 	}
 
 	// pending at the first poll, slow_down at the second, the tokens at the third.
-	if len(e.polls) != 3 {
-		t.Fatalf("%d polls", len(e.polls))
+	if len(e.pollTimes()) != 3 {
+		t.Fatalf("%d polls", len(e.pollTimes()))
 	}
-	if gap := e.polls[1].Sub(e.polls[0]); gap < time.Second {
+	if gap := e.pollTimes()[1].Sub(e.pollTimes()[0]); gap < time.Second {
 		t.Errorf("the second poll came %s after the first; the edge said to wait a second", gap)
 	}
-	if gap := e.polls[2].Sub(e.polls[1]); gap < 6*time.Second {
+	if gap := e.pollTimes()[2].Sub(e.pollTimes()[1]); gap < 6*time.Second {
 		t.Errorf("the poll after slow_down came %s later; it should wait five seconds more", gap)
 	}
 }
@@ -508,8 +571,8 @@ func TestCommandsAtOnceRefreshOnce(t *testing.T) {
 			t.Errorf("a command: %v", err)
 		}
 	}
-	if e.refreshes != 1 {
-		t.Errorf("six commands refreshed %d times", e.refreshes)
+	if e.refreshCount() != 1 {
+		t.Errorf("six commands refreshed %d times", e.refreshCount())
 	}
 }
 
@@ -677,8 +740,8 @@ func TestLogoutRevokesThenForgets(t *testing.T) {
 	if err := Run(t.Context(), env, []string{"logout"}); err != nil {
 		t.Fatalf("logout: %v", err)
 	}
-	if len(e.revoked) != 1 || e.revoked[0] != "brt_first" {
-		t.Errorf("logout revoked %v", e.revoked)
+	if len(e.revokedTokens()) != 1 || e.revokedTokens()[0] != "brt_first" {
+		t.Errorf("logout revoked %v", e.revokedTokens())
 	}
 	if _, err := loadCredentials(dir); !errors.Is(err, errNotSignedIn) {
 		t.Errorf("logout kept the sign-in: %v", err)
@@ -709,14 +772,14 @@ func TestAForcedRefreshReplacesARejectedToken(t *testing.T) {
 	}
 
 	tok, err := first.refresh(t.Context(), "bat_first")
-	if err != nil || tok.Reveal() != "bat_1" || e.refreshes != 1 {
-		t.Fatalf("a forced refresh: %v, %v after %d refreshes", tok.Reveal(), err, e.refreshes)
+	if err != nil || tok.Reveal() != "bat_1" || e.refreshCount() != 1 {
+		t.Fatalf("a forced refresh: %v, %v after %d refreshes", tok.Reveal(), err, e.refreshCount())
 	}
 
 	again, err := second.refresh(t.Context(), "bat_first")
-	if err != nil || again.Reveal() != "bat_1" || e.refreshes != 1 {
+	if err != nil || again.Reveal() != "bat_1" || e.refreshCount() != 1 {
 		t.Errorf("another command's forced refresh of the same token: %v, %v after %d refreshes", again.Reveal(),
-			err, e.refreshes)
+			err, e.refreshCount())
 	}
 }
 
@@ -748,8 +811,8 @@ func TestACommandStopsWhenTheLoginChangesUnderIt(t *testing.T) {
 			if _, err := c.token(t.Context()); err == nil || !strings.Contains(err.Error(), "changed") {
 				t.Errorf("a request under another login: %v", err)
 			}
-			if e.refreshes != 0 {
-				t.Errorf("%d refreshes for another login", e.refreshes)
+			if e.refreshCount() != 0 {
+				t.Errorf("%d refreshes for another login", e.refreshCount())
 			}
 		})
 	}
@@ -841,8 +904,8 @@ func TestALoginEndsTheSignInItReplaces(t *testing.T) {
 	if err := loginWith(t, e, env, out); err != nil {
 		t.Fatalf("login: %v", err)
 	}
-	if len(e.revoked) != 1 || e.revoked[0] != "brt_old" {
-		t.Errorf("the replaced sign-in's refresh token was not revoked: %v", e.revoked)
+	if len(e.revokedTokens()) != 1 || e.revokedTokens()[0] != "brt_old" {
+		t.Errorf("the replaced sign-in's refresh token was not revoked: %v", e.revokedTokens())
 	}
 }
 
@@ -1186,13 +1249,13 @@ func TestTheSignInsLockHoldsAcrossProcesses(t *testing.T) { //nolint:paralleltes
 	case <-time.After(30 * time.Second):
 		t.Fatal("ls never waited on the lock")
 	}
-	if e.refreshes != 0 {
-		t.Fatalf("%d refreshes while another process held the lock", e.refreshes)
+	if e.refreshCount() != 0 {
+		t.Fatalf("%d refreshes while another process held the lock", e.refreshCount())
 	}
 
 	_ = stdin.Close()
-	if err := <-done; err != nil || e.refreshes != 1 {
-		t.Errorf("ls after the lock was released: %v after %d refreshes", err, e.refreshes)
+	if err := <-done; err != nil || e.refreshCount() != 1 {
+		t.Errorf("ls after the lock was released: %v after %d refreshes", err, e.refreshCount())
 	}
 }
 
@@ -1320,9 +1383,9 @@ func TestADeviceSignInAFailedServerAnsweredShowsNoCode(t *testing.T) {
 	}
 }
 
-// A SIGN-IN THAT CANNOT BE KEPT IS ENDED, not left standing with nothing holding
-// it.
-func TestASignInThatCannotBeKeptIsEnded(t *testing.T) {
+// A SIGN-IN THAT CANNOT BE KEPT IS FOUND BEFORE ANYTHING IS APPROVED: nothing is
+// opened, and no grant is made to be ended.
+func TestASignInThatCannotBeKeptIsFoundFirst(t *testing.T) {
 	t.Parallel()
 
 	e := newFakeEdge(t)
@@ -1332,14 +1395,36 @@ func TestASignInThatCannotBeKeptIsEnded(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err := loginWith(t, e, env, out)
-	if err == nil || !strings.Contains(err.Error(), "keep the sign-in") {
+	err := Run(t.Context(), env, []string{"login", "--server", e.srv.URL, "--no-browser"})
+	if err == nil || !strings.Contains(err.Error(), "cannot be kept") {
 		t.Fatalf("a login with nowhere to keep it: %v", err)
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if len(e.revoked) != 1 || e.revoked[0] != "brt_first" {
-		t.Errorf("the grant that could not be kept was not ended: %v", e.revoked)
+	if strings.Contains(out.String(), "/start") {
+		t.Errorf("an address was printed for a sign-in that could not be kept: %s", out)
+	}
+}
+
+// A SIGN-IN THAT COULD NOT BE KEPT AFTER ALL IS ENDED, not left standing with
+// nothing holding it.
+func TestASignInThatCannotBeKeptIsEnded(t *testing.T) {
+	t.Parallel()
+
+	e := newFakeEdge(t)
+	out := &syncBuffer{}
+	env := testEnv(t, out, nil)
+	dir := configDir(t, env)
+	e.onExchange = func() {
+		if err := os.MkdirAll(filepath.Join(dir, credentialsFile), 0o700); err != nil {
+			t.Error(err)
+		}
+	}
+
+	err := loginWith(t, e, env, out)
+	if err == nil || !strings.Contains(err.Error(), "keep the sign-in") {
+		t.Fatalf("a login whose sign-in could not be kept: %v", err)
+	}
+	if revoked := e.revokedTokens(); len(revoked) != 1 || revoked[0] != "brt_first" {
+		t.Errorf("the grant that could not be kept was not ended: %v", revoked)
 	}
 }
 
@@ -1448,7 +1533,125 @@ func TestARefreshUnderTheLockStopsAtAnotherLogin(t *testing.T) { //nolint:parall
 	if err := <-got; err == nil || !strings.Contains(err.Error(), "changed") {
 		t.Errorf("a refresh that found another login under the lock: %v", err)
 	}
-	if e.refreshes != 0 {
-		t.Errorf("%d refreshes for another login", e.refreshes)
+	if e.refreshCount() != 0 {
+		t.Errorf("%d refreshes for another login", e.refreshCount())
+	}
+}
+
+// THE ONE-SHOT ADDRESS OPENED AGAIN AFTER THE CODE CAME BACK still ends the
+// sign-in, and the grant the code got.
+func TestAnAddressOpenedAgainAfterTheCodeEndsTheGrant(t *testing.T) {
+	t.Parallel()
+
+	e := newFakeEdge(t)
+	e.exchangeGate = make(chan struct{})
+	out := &syncBuffer{}
+	env := testEnv(t, out, nil)
+
+	ended := make(chan error, 1)
+	go func() { ended <- Run(t.Context(), env, []string{"login", "--server", e.srv.URL, "--no-browser"}) }()
+
+	var start string
+	deadline := time.Now().Add(30 * time.Second)
+	for start == "" && time.Now().Before(deadline) {
+		start = startURL.FindString(out.String())
+		time.Sleep(10 * time.Millisecond)
+	}
+	if start == "" {
+		t.Fatalf("login printed no address: %s", out)
+	}
+	target := openStart(t, start)
+	resp, err := http.Get(target) //nolint:noctx // a test's browser, through the edge back to the command
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+
+	// The code is back and its exchange held: the address is opened again.
+	noFollow := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	if again, err := noFollow.Get(start); err == nil { //nolint:noctx // a test's other opener
+		_ = again.Body.Close()
+	}
+	close(e.exchangeGate)
+
+	select {
+	case err := <-ended:
+		if err == nil || !strings.Contains(err.Error(), "opened twice") {
+			t.Errorf("a sign-in whose address was opened again after its code: %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the login never ended")
+	}
+	if revoked := e.revokedTokens(); len(revoked) != 1 || revoked[0] != "brt_first" {
+		t.Errorf("the grant the code got was not ended: %v", revoked)
+	}
+	if _, err := loadCredentials(configDir(t, env)); !errors.Is(err, errNotSignedIn) {
+		t.Errorf("a sign-in opened twice was kept: %v", err)
+	}
+}
+
+// A CLIENT RENDERS NOTHING OF ITS SIGN-IN, however it is printed.
+func TestAClientRendersNothingOfItsSignIn(t *testing.T) {
+	t.Parallel()
+
+	const secret = "s3cret-value"
+	c := &client{creds: credentials{AccessToken: secret, RefreshToken: secret}}
+	for _, rendered := range []string{c.String(), fmt.Sprintf("%+v", c), fmt.Sprintf("%#v", c),
+		fmt.Sprintf("%+v", *c), fmt.Sprintf("%#v", *c)} {
+		if strings.Contains(rendered, secret) {
+			t.Errorf("a client rendered its sign-in: %s", rendered)
+		}
+	}
+}
+
+// AN EDGE THAT DOES NOT SAY WHOM A SIGN-IN ACTS FOR SIGNS NOTHING IN.
+func TestASignInThatNamesNobodyIsRefused(t *testing.T) {
+	t.Parallel()
+
+	e := newFakeEdge(t)
+	e.namesNobody = true
+	out := &syncBuffer{}
+	env := testEnv(t, out, nil)
+
+	if err := loginWith(t, e, env, out); err == nil || !strings.Contains(err.Error(), "whom") {
+		t.Errorf("a sign-in that names nobody: %v", err)
+	}
+	if _, err := loadCredentials(configDir(t, env)); !errors.Is(err, errNotSignedIn) {
+		t.Errorf("a sign-in that names nobody was kept: %v", err)
+	}
+}
+
+// A SAVE THAT FAILED WHILE ANOTHER SIGN-IN'S FILE STILL STANDS ends the new grant:
+// the file in place is not this login's, so nothing of this login was kept.
+func TestASaveThatFailedOverAnotherSignInEndsTheNewGrant(t *testing.T) {
+	t.Parallel()
+
+	e := newFakeEdge(t)
+	out := &syncBuffer{}
+	env := testEnv(t, out, nil)
+	dir := configDir(t, env)
+	if err := saveCredentials(dir, &credentials{Server: e.srv.URL, LoginID: "old", AccessToken: "bat_old",
+		AccessExpiresAt: time.Now().Add(time.Hour), RefreshToken: "brt_old"}); err != nil {
+		t.Fatal(err)
+	}
+	e.onExchange = func() {
+		if err := os.Chmod(dir, 0o500); err != nil {
+			t.Error(err)
+		}
+	}
+	t.Cleanup(func() {
+		if err := os.Chmod(dir, 0o700); err != nil {
+			t.Logf("give the directory back: %v", err)
+		}
+	})
+
+	err := loginWith(t, e, env, out)
+	if err == nil || !strings.Contains(err.Error(), "keep the sign-in") {
+		t.Fatalf("a login whose save failed over another sign-in: %v", err)
+	}
+	if revoked := e.revokedTokens(); len(revoked) != 1 || revoked[0] != "brt_first" {
+		t.Errorf("the new grant was not ended: %v", revoked)
 	}
 }

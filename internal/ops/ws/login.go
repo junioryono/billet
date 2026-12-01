@@ -10,7 +10,9 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -77,12 +79,11 @@ func login(ctx context.Context, env cli.Env, args []string) error {
 		AccessClientID: *accessClientID, AccessSecretFile: *accessSecretFile}
 
 	// THE SIGN-IN CAN BE KEPT BEFORE ANYTHING IS APPROVED: a directory it cannot be
-	// written to is found now, not once a grant stands with nowhere to put it.
-	unlockEarly, err := lockCredentials(ctx, dir)
-	if err != nil {
+	// written to, or a file in its place that is none, is found now, not once a grant
+	// stands with nowhere to put it.
+	if err := canKeep(ctx, dir); err != nil {
 		return err
 	}
-	unlockEarly()
 
 	hc, err := httpClient(creds.CAFile)
 	if err != nil {
@@ -128,23 +129,20 @@ func login(ctx context.Context, env cli.Env, args []string) error {
 		err = saveCredentials(dir, &creds)
 	}
 	if err != nil {
-		// A GRANT WITH NOWHERE TO BE KEPT IS ENDED, or it would stand, counted
-		// against its person, held by nobody.
-		if fresh, cerr := clientFor(ctx, env, dir, &creds); cerr == nil {
-			if rerr := fresh.revoke(ctx); rerr != nil {
-				fmt.Fprintf(env.Stderr, "the sign-in could not be kept, nor ended (%v); an operator ends it with "+
-					"`billet sessions revoke`\n", rerr)
-			}
+		// IN PLACE THOUGH THE WRITE SAID OTHERWISE (a rename done, the directory's
+		// sync not), the sign-in is kept and nothing is ended.
+		if kept, kerr := loadCredentials(dir); kerr == nil && kept.LoginID == creds.LoginID {
+			fmt.Fprintf(env.Stderr, "the sign-in was kept, but not proved durable (%v)\n", err)
+		} else {
+			// A GRANT WITH NOWHERE TO BE KEPT IS ENDED, or it would stand, counted
+			// against its person, held by nobody.
+			revokeAnswer(ctx, env, hc, accessCred, origin, &a)
+
+			return fmt.Errorf("keep the sign-in: %w", err)
 		}
-
-		return fmt.Errorf("keep the sign-in: %w", err)
 	}
 
-	who := ""
-	if a.Login != "" {
-		who = " as " + a.Login
-	}
-	fmt.Fprintf(env.Stdout, "Signed in to %s%s. `billet ws ls` lists your workspaces.\n", origin, who)
+	fmt.Fprintf(env.Stdout, "Signed in to %s as %s. `billet ws ls` lists your workspaces.\n", origin, a.Login)
 
 	// THE SIGN-IN THIS ONE REPLACED IS ENDED, or it would stand, counted against
 	// its person's approvals, with nothing left that holds it. Only on this server:
@@ -229,6 +227,7 @@ func loopbackLogin(ctx context.Context, env cli.Env, hc *http.Client, access *ac
 	var (
 		startMu sync.Mutex
 		opened  int
+		decided bool
 	)
 
 	srv := &http.Server{ReadHeaderTimeout: 10 * time.Second, Handler: http.HandlerFunc(
@@ -249,6 +248,12 @@ func loopbackLogin(ctx context.Context, env cli.Env, hc *http.Client, access *ac
 				}
 
 				startMu.Lock()
+				if decided {
+					startMu.Unlock()
+					http.Error(w, "billet: this sign-in has ended", http.StatusGone)
+
+					return
+				}
 				opened++
 				again := opened > 1
 				startMu.Unlock()
@@ -319,8 +324,10 @@ func loopbackLogin(ctx context.Context, env cli.Env, hc *http.Client, access *ac
 	}()
 	defer func() { _ = srv.Close() }()
 
+	// THE ONE-SHOT ADDRESS, printed as opened: the request it leads to is in neither
+	// the opener's arguments nor this command's output.
 	fmt.Fprintf(env.Stdout, "Open this address in a browser on this machine to approve billet's command line:\n\n"+
-		"  %s\n\n", target)
+		"  %s\n\n", start)
 
 	if !noBrowser {
 		openBrowser(ctx, start)
@@ -349,11 +356,14 @@ func loopbackLogin(ctx context.Context, env cli.Env, hc *http.Client, access *ac
 
 	// OPENED TWICE BY NOW, the code may be another's: whoever read the address
 	// first could approve as themselves. The grant is ended and nothing is kept.
+	// Closed as it is judged, so no later opening can be answered as though the
+	// sign-in were still to be decided.
 	startMu.Lock()
 	twice := opened > 1
+	decided = true
 	startMu.Unlock()
 	if twice {
-		revokeAnswer(ctx, hc, access, origin, &a)
+		revokeAnswer(ctx, env, hc, access, origin, &a)
 
 		return tokenAnswer{}, errors.New("the sign-in's address was opened twice, perhaps by another program " +
 			"on this machine; begin it again")
@@ -362,14 +372,44 @@ func loopbackLogin(ctx context.Context, env cli.Env, hc *http.Client, access *ac
 	return a, nil
 }
 
-// revokeAnswer ends the grant a token answer holds, at its best: a failure leaves
-// it to expire, or to an operator.
-func revokeAnswer(ctx context.Context, hc *http.Client, access *accessCredential, origin string, a *tokenAnswer) {
+// revokeAnswer ends the grant a token answer holds, through the client and Access
+// credential that just got it and under a deadline of its own, since the login's
+// may be what ended; one it could not end is said, for an operator to.
+func revokeAnswer(ctx context.Context, env cli.Env, hc *http.Client, access *accessCredential, origin string,
+	a *tokenAnswer,
+) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+
 	c := &client{creds: credentials{Server: origin, RefreshToken: webauth.Secret(a.RefreshToken)}, http: hc,
 		access: access}
 	if err := c.revoke(ctx); err != nil {
-		_ = err
+		fmt.Fprintf(env.Stderr, "the sign-in's grant could not be ended (%v); an operator ends it with "+
+			"`billet sessions revoke`\n", err)
 	}
+}
+
+// canKeep says a sign-in can be kept in dir: its lock taken, nothing but a file
+// where the sign-in goes, and a private file made and removed beside it.
+func canKeep(ctx context.Context, dir string) error {
+	unlock, err := lockCredentials(ctx, dir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	if info, err := os.Lstat(filepath.Join(dir, credentialsFile)); err == nil && !info.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a file, so a sign-in cannot be kept there", filepath.Join(dir, credentialsFile))
+	}
+
+	probe, err := os.CreateTemp(dir, ".ws-*.probe")
+	if err != nil {
+		return fmt.Errorf("a sign-in cannot be kept in %s: %w", dir, err)
+	}
+	name := probe.Name()
+	_ = probe.Close()
+
+	return os.Remove(name)
 }
 
 // openBrowser asks the desktop to open target. Failing is not an error: the

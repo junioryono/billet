@@ -46,7 +46,7 @@ type metadata struct {
 // client is one command's way to the edge: the person's sign-in, the HTTP client
 // that trusts the edge's certificate, and Cloudflare Access's credential if one is
 // needed.
-type client struct {
+type client struct { //nolint:recvcheck // the redacting renderers are value receivers, so a client formatted by value redacts too (billet-security's secrets rule); its other methods change it
 	env    cli.Env
 	dir    string
 	creds  credentials
@@ -199,6 +199,12 @@ func discover(ctx context.Context, hc *http.Client, access *accessCredential, se
 	return m, nil
 }
 
+// String, GoString and LogValue render nothing of a client's sign-in: fmt does
+// not call its secrets' own renderers through unexported fields.
+func (client) String() string       { return "[redacted]" }
+func (client) GoString() string     { return "[redacted]" }
+func (client) LogValue() slog.Value { return slog.StringValue("[redacted]") }
+
 // tokenAnswer is the token endpoint's answer.
 type tokenAnswer struct {
 	AccessToken  string `json:"access_token"`
@@ -249,6 +255,11 @@ func postToken(ctx context.Context, hc *http.Client, access *accessCredential, s
 	switch {
 	case resp.StatusCode == http.StatusOK && (a.Error != "" || a.AccessToken == "" || a.RefreshToken == ""):
 		return tokenAnswer{}, fmt.Errorf("%s's token endpoint answered no token", server)
+	case resp.StatusCode == http.StatusOK && a.Login == "":
+		// WHOM THE TOKENS ACT FOR IS SAID, or a person could not see a sign-in that
+		// is not theirs; an edge that does not say is older than this command.
+		return tokenAnswer{}, fmt.Errorf("%s did not say whom the sign-in acts for; it is older than this command",
+			server)
 	case resp.StatusCode >= http.StatusInternalServerError:
 		// WHATEVER IT SAYS: a server that failed, or a proxy in front of one, has not
 		// refused anything, however its body reads.

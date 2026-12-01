@@ -160,7 +160,27 @@ func (b *lockedBuffer) String() string {
 	return b.buf.String()
 }
 
-var printedAuthorize = regexp.MustCompile(`https://\S+/oauth/authorize\?\S+`)
+var printedStart = regexp.MustCompile(`http://127\.0\.0\.1:\d+/start\?key=\S+`)
+
+// openStart opens a login's one-shot address as a browser would, once, and
+// answers the authorization request it sends the browser on to.
+func openStart(t *testing.T, start string) string {
+	t.Helper()
+
+	noFollow := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	resp, err := noFollow.Get(start) //nolint:noctx // a test's browser
+	if err != nil {
+		t.Fatalf("open the login's address: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("the login's address answered %d", resp.StatusCode)
+	}
+
+	return resp.Header.Get("Location")
+}
 
 // wsEnv is the person's terminal: a configuration directory of its own.
 func wsEnv(t *testing.T, out io.Writer) cli.Env {
@@ -219,13 +239,13 @@ func TestAWorkspaceIsCreatedListedAndRemovedFromTheCLIAndMCP(t *testing.T) {
 			"--no-browser"})
 	}()
 
-	var authorize string
+	var start string
 	waitUntil(t, "login to print the address", func() bool {
-		authorize = printedAuthorize.FindString(out.String())
+		start = printedStart.FindString(out.String())
 
-		return authorize != ""
+		return start != ""
 	})
-	back := b.approve(authorize, session)
+	back := b.approve(openStart(t, start), session)
 	resp, err := http.Get(back) //nolint:noctx // the person's browser following the edge's redirect
 	if err != nil {
 		t.Fatalf("the browser returning to the command: %v", err)

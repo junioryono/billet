@@ -18,11 +18,13 @@ SELECT session_id, csrf_hash, kind, issuer, subject, subject_id, display_name, c
  WHERE token_hash = @token_hash;
 
 -- name: EdgeSessionStands :one
--- Whether a session by its id stands at @now: what a grant its approval led to is
--- written beside, so an approval outlives neither its session's end nor its
--- expiry, whatever the process that took it held in memory.
+-- Whether a session by its id stands at @now as a GitHub sign-in of the person
+-- @subject_id names: what a grant its approval led to is written beside, so an
+-- approval outlives neither its session's end nor its expiry, whatever the process
+-- that took it held in memory, and a grant acts only for the person who approved.
 SELECT CAST(COUNT(*) AS BIGINT) FROM edge_sessions
- WHERE session_id = @session_id AND ended_at = '' AND expires_at > CAST(@now AS TEXT);
+ WHERE session_id = @session_id AND kind = 'github' AND subject_id = @subject_id AND ended_at = ''
+   AND expires_at > CAST(@now AS TEXT);
 
 -- name: EndEdgeSession :execrows
 -- Ends one session, once: a session already ended keeps its first reason, and

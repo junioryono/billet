@@ -81,10 +81,11 @@ func attach(ctx context.Context, env cli.Env, args []string) error {
 		}
 
 		switch websocket.CloseCode(err) {
-		case websocket.CloseRelayLost, websocket.CloseMoved:
+		case websocket.CloseRelayLost, websocket.CloseMoved, websocket.CloseAuthorisationEnded:
 			// EVERY RECONNECT IS A BOUNDARY: what was typed before it, whether or not
 			// it reached the guest, is never sent on to the next session as though
 			// what came before it had arrived. It is dropped, and the person told.
+			// What is typed after it is the next session's.
 			pump.drop()
 			fmt.Fprintf(env.Stderr, "\r\nbillet: what was typed as the session ended may not have reached the "+
 				"workspace, and nothing waiting is sent on\r\n")
@@ -225,8 +226,6 @@ type inputPump struct {
 	queue  [][]byte
 	queued int
 	closed bool
-	// gen counts drops: a read that began before one adds nothing after it.
-	gen int
 	// ready is signalled when the queue gains a chunk or the input ends, room when
 	// a session takes from it.
 	ready chan struct{}
@@ -252,7 +251,6 @@ func (p *inputPump) drop() int {
 	p.mu.Lock()
 	n := p.queued
 	p.queue, p.queued = nil, 0
-	p.gen++
 	p.mu.Unlock()
 
 	signal(p.room)
@@ -266,7 +264,6 @@ func (p *inputPump) read() {
 	for {
 		p.mu.Lock()
 		room := maxQueued - p.queued
-		gen := p.gen
 		p.mu.Unlock()
 		if room <= 0 {
 			select {
@@ -283,7 +280,7 @@ func (p *inputPump) read() {
 		n, err := p.in.Read(buf[:min(len(buf), room)])
 
 		p.mu.Lock()
-		if n > 0 && gen == p.gen {
+		if n > 0 {
 			p.queue = append(p.queue, append([]byte(nil), buf[:n]...))
 			p.queued += n
 		}

@@ -118,8 +118,12 @@ func (a *Allocator) CreateEdgeToken(ctx context.Context, t NewEdgeToken, maxStan
 		// operator's revocation, or the session's expiry, committed before this
 		// write leaves its approvals minting nothing, however long the edge takes
 		// to hear of it.
+		// THE LEDGER'S OWN NOW, read once the writer is held: a session that
+		// expired while this write waited for it approves nothing.
+		now := a.now()
+
 		stands, err := q.EdgeSessionStands(ctx, ledgerdb.EdgeSessionStandsParams{
-			SessionID: t.ApprovedBy, Now: ts(t.CreatedAt),
+			SessionID: t.ApprovedBy, SubjectID: t.SubjectID, Now: ts(now),
 		})
 		if err != nil {
 			return fmt.Errorf("alloc: read session %s: %w", t.ApprovedBy, err)
@@ -131,7 +135,7 @@ func (a *Allocator) CreateEdgeToken(ctx context.Context, t NewEdgeToken, maxStan
 		// COUNTED IN THE TRANSACTION THAT WRITES, so two approvals exchanged at
 		// once cannot both pass a count of one short of the bound.
 		standing, err := q.CountStandingEdgeTokensOf(ctx, ledgerdb.CountStandingEdgeTokensOfParams{
-			SubjectID: t.SubjectID, Now: ts(t.CreatedAt),
+			SubjectID: t.SubjectID, Now: ts(now),
 		})
 		if err != nil {
 			return fmt.Errorf("alloc: count the tokens of GitHub user %s: %w", t.SubjectID, err)

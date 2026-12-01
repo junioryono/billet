@@ -646,6 +646,9 @@ const (
 	sessionsKept   = 30 * 24 * time.Hour
 )
 
+// watchPassBudget bounds one pass of the watch, every read in it together.
+const watchPassBudget = 20 * time.Second
+
 // Watch ends the grant of every session the store says ended, so the requests
 // and streams it authorised end too, until ctx ends. It reads the store only
 // while this process holds a grant: an idle edge reads nothing.
@@ -672,15 +675,20 @@ func (s *Server) Watch(ctx context.Context) {
 
 		now := s.opts.Now()
 
+		// ONE PASS'S READS ARE BOUNDED TOGETHER: a ledger that stalls one read makes
+		// the pass end and the next one try, the cursors kept, rather than hold every
+		// revocation behind it.
+		tick, endTick := context.WithTimeout(ctx, watchPassBudget)
+
 		if s.tokensOn() {
-			s.retryEnds(ctx)
+			s.retryEnds(tick)
 
 			if len(s.inflight.ids()) == 0 {
 				tSince, tAfter = now.Add(-watchOverlap), ""
 			} else {
-				tSince, tAfter = s.lookTokens(ctx, tSince, tAfter, now)
+				tSince, tAfter = s.lookTokens(tick, tSince, tAfter, now)
 				if now.Sub(tReconciled) >= reconcileEvery {
-					s.reconcileTokens(ctx, now)
+					s.reconcileTokens(tick, now)
 					tReconciled = s.opts.Now()
 				}
 			}
@@ -690,17 +698,18 @@ func (s *Server) Watch(ctx context.Context) {
 			// NOTHING HELD, NOTHING TO RECONCILE: a pass begun over grants that have
 			// all gone is dropped, and the next begins over what is held then.
 			since, after, pass = now.Add(-watchOverlap), "", nil
+			endTick()
 
 			continue
 		}
 
-		since, after = s.look(ctx, since, after, now)
+		since, after = s.look(tick, since, after, now)
 
 		if pass == nil && now.Sub(reconciled) >= reconcileEvery {
 			pass = s.newReconciliation()
 		}
 		if pass != nil {
-			switch s.reconcile(ctx, now, pass) {
+			switch s.reconcile(tick, now, pass) {
 			case reconcileDone, reconcileFailed:
 				// STAMPED WHEN IT ENDED, not when the look began: a pass whose reads
 				// were slow to fail would otherwise have spent the interval before
@@ -709,6 +718,7 @@ func (s *Server) Watch(ctx context.Context) {
 			case reconcileGoesOn:
 			}
 		}
+		endTick()
 	}
 }
 

@@ -33,6 +33,22 @@ func signedInAt(t *testing.T, a *Allocator, now time.Time) {
 	}
 }
 
+// otherApprover is GitHub user 2002's session, which approves their grants.
+const otherApprover = "ffffffffffffffffffffffffffffffff"
+
+// otherSignedInAt writes GitHub user 2002's session, signed in at now, and makes
+// n a grant of theirs it approved.
+func otherSignedInAt(t *testing.T, a *Allocator, now time.Time, n *NewEdgeToken) {
+	t.Helper()
+
+	s := sessionFor(otherApprover, "hubot", now)
+	s.SubjectID = "2002"
+	if err := a.CreateEdgeSession(t.Context(), s); err != nil {
+		t.Fatalf("CreateEdgeSession: %v", err)
+	}
+	n.Subject, n.SubjectID, n.ApprovedBy = "hubot", "2002", otherApprover
+}
+
 // A GRANT IS READ BY EITHER TOKEN'S HASH, AND A ROTATION IS FENCED ON THE REFRESH
 // TOKEN PRESENTED: the replaced one reads as not current, a second rotation with it
 // rotates nothing, and the replaced access token names nobody.
@@ -162,7 +178,7 @@ func TestGrantsAndRotationsAreBounded(t *testing.T) {
 		t.Errorf("the refused grant was written: %v", err)
 	}
 	other := tokenFor(sessionC, now)
-	other.SubjectID = "2002"
+	otherSignedInAt(t, a, now, &other)
 	if err := a.CreateEdgeToken(t.Context(), other, 2); err != nil {
 		t.Errorf("another person's grant: %v", err)
 	}
@@ -208,7 +224,7 @@ func TestAGrantEndsOnceAndThenRotatesNothing(t *testing.T) {
 		}
 	}
 	other := tokenFor(sessionC, now)
-	other.SubjectID, other.Subject = "2002", "hubot"
+	otherSignedInAt(t, a, now, &other)
 	if err := a.CreateEdgeToken(t.Context(), other, 100); err != nil {
 		t.Fatal(err)
 	}
@@ -366,10 +382,22 @@ func TestAGrantNeedsItsApprovingSessionStanding(t *testing.T) {
 		t.Fatalf("a grant of a standing session: %v", err)
 	}
 
-	late := tokenFor(sessionB, now.Add(30*24*time.Hour))
-	if err := a.CreateEdgeToken(t.Context(), late, 100); !errors.Is(err, ErrEdgeTokenApprovalEnded) {
-		t.Errorf("a grant made after its session's end: %v", err)
+	// ANOTHER PERSON'S GRANT ON THIS SESSION is refused: a grant acts only for the
+	// person who approved it.
+	theirs := tokenFor(sessionB, now)
+	theirs.Subject, theirs.SubjectID = "hubot", "2002"
+	if err := a.CreateEdgeToken(t.Context(), theirs, 100); !errors.Is(err, ErrEdgeTokenApprovalEnded) {
+		t.Errorf("another person's grant on this person's session: %v", err)
 	}
+
+	// THE LEDGER'S NOW, NOT THE GRANT'S: a session that expired while the write
+	// waited approves nothing, whatever time the grant was stamped with.
+	stamped := now
+	now = now.Add(2 * time.Hour)
+	if err := a.CreateEdgeToken(t.Context(), tokenFor(sessionB, stamped), 100); !errors.Is(err, ErrEdgeTokenApprovalEnded) {
+		t.Errorf("a grant written after its session's end: %v", err)
+	}
+	now = stamped
 
 	if _, err := a.EndEdgeSession(t.Context(), approver, EdgeRevoked, "root"); err != nil {
 		t.Fatal(err)

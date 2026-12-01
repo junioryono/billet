@@ -491,7 +491,9 @@ func (s *Server) pend(e pendingEnd) {
 		return
 	}
 
-	if len(s.pending) >= maxPendingEnds {
+	// A PERSON'S END IS NEVER DROPPED: there is one a person, and its rows would
+	// count against them; a grant's, whose client was answered 503, is bounded.
+	if e.id != "" && len(s.pending) >= maxPendingEnds {
 		s.opts.Log.Warn("an end the ledger did not take is not asked again: too many wait; this process "+
 			"refuses what it names until it restarts", "end", k)
 

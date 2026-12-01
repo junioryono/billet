@@ -138,8 +138,13 @@ func (s *Server) returned(w http.ResponseWriter, r *http.Request, flow string) (
 			"this sign-in was not begun here, or took too long; begin it again")
 	case len(q["state"]) != 1 || !webauth.SameHash(webauth.HashOf(q.Get("state")), webauth.HashOf(st.State)):
 		api.WriteError(w, http.StatusBadRequest, api.CodeBadRequest, "the sign-in's state does not match; begin it again")
-	case q.Get("error") != "":
+	case q.Get("error") == "access_denied":
 		api.WriteError(w, http.StatusForbidden, api.CodeForbidden, "the sign-in was declined")
+	case q.Get("error") != "":
+		// ANY OTHER ERROR IS THE PROVIDER'S, not the person's answer: could-not-tell,
+		// and nothing it wrote is quoted.
+		api.WriteError(w, http.StatusServiceUnavailable, api.CodeUnavailable,
+			"the sign-in could not be finished just now; try again")
 	case len(q["code"]) != 1 || q.Get("code") == "":
 		api.WriteError(w, http.StatusBadRequest, api.CodeBadRequest, "the sign-in came back with no code")
 	default:

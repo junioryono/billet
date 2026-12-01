@@ -36,7 +36,7 @@ type memTokens struct {
 	endErr error
 	// stands says whether a session stands at a time, as the ledger's
 	// transaction asks before it writes a grant; ends records each end's reason.
-	stands func(id string, at time.Time) bool
+	stands func(id, subjectID string, at time.Time) bool
 	ends   []string
 }
 
@@ -52,7 +52,7 @@ func newMemTokens() *memTokens { return &memTokens{byID: map[string]*tokenRow{}}
 func (m *memTokens) Create(_ context.Context, n NewToken, maxStanding int64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if n.ApprovedBy != "" && m.stands != nil && !m.stands(n.ApprovedBy, n.CreatedAt) {
+	if n.ApprovedBy != "" && m.stands != nil && !m.stands(n.ApprovedBy, n.SubjectID, n.CreatedAt) {
 		return ErrApprovalEnded
 	}
 	var standing int64
@@ -252,12 +252,13 @@ func newTokenRig(t *testing.T, now func() time.Time) *tokenRig {
 
 	r := &tokenRig{rig: newRig(t, now), tokens: newMemTokens(),
 		mcp: &mcpWho{entered: make(chan struct{}, 4), ended: make(chan struct{}, 4)}}
-	r.tokens.stands = func(id string, at time.Time) bool {
+	r.tokens.stands = func(id, subjectID string, at time.Time) bool {
 		r.store.mu.Lock()
 		defer r.store.mu.Unlock()
 		row, ok := r.store.byID[id]
 
-		return ok && row.EndedAt.IsZero() && at.Before(row.ExpiresAt)
+		return ok && row.Kind == webauth.KindGitHub && row.SubjectID == subjectID && row.EndedAt.IsZero() &&
+			at.Before(row.ExpiresAt)
 	}
 	if now == nil {
 		now = r.clock.Now
@@ -1451,6 +1452,9 @@ func TestARevokedSessionsWaitingApprovalMintsNothing(t *testing.T) {
 		time.Sleep(2 * watchEvery)
 		synctest.Wait()
 
+		if _, held := r.srv.provedAt(r.sessionOf(b)); held {
+			t.Fatal("the watch did not drop the revoked session")
+		}
 		if status, got := r.exchange(a, code); status != http.StatusBadRequest || got.Access != "" ||
 			!strings.Contains(got.Description, "sign-in that approved") {
 			t.Errorf("an approval of a revoked session: %d %+v", status, got)
@@ -1884,7 +1888,8 @@ func TestAnApprovalTheLedgerEndedMintsNothingBeforeTheWatchHears(t *testing.T) {
 }
 
 // AN END THE LEDGER STILL REFUSES IS KEPT TO ASK AGAIN, once per grant and once per
-// person at their latest fence, and a person's end is asked again as a grant's is.
+// person at their latest fence; asked again, the person's reaches exactly what its
+// fence covers, and the grant's exactly its grant.
 func TestEndsTheLedgerRefusedWaitOncePerGrantAndPerson(t *testing.T) {
 	t.Parallel()
 
@@ -1892,20 +1897,52 @@ func TestEndsTheLedgerRefusedWaitOncePerGrantAndPerson(t *testing.T) {
 	b := r.signIn()
 	client := r.register("x", "https://good.test/cb")
 	a := newAuthorization(t, client, "https://good.test/cb", "")
-	_, tok := r.exchange(a, r.approve(b, a))
+	_, revoked := r.exchange(a, r.approve(b, a))
+	r.clock.advance(time.Second)
+	_, covered := r.exchange(a, r.approve(b, a))
+
+	grantOf := func(access string) *tokenRow {
+		r.tokens.mu.Lock()
+		defer r.tokens.mu.Unlock()
+		for _, row := range r.tokens.byID {
+			if row.access == webauth.HashOf(access) {
+				c := *row
+
+				return &c
+			}
+		}
+		t.Fatalf("no grant holds that access token")
+
+		return nil
+	}
 
 	r.tokens.mu.Lock()
 	r.tokens.endErr = errors.New("ledger busy")
 	r.tokens.mu.Unlock()
 
 	for range 3 {
-		r.form("/oauth/revoke", url.Values{"token": {tok.Refresh}, "client_id": {client}}, nil)
+		r.form("/oauth/revoke", url.Values{"token": {revoked.Refresh}, "client_id": {client}}, nil)
 	}
+	r.clock.advance(time.Second)
 	first := r.srv.fenceTokensOf("1001")
 	r.srv.endTokensOf(t.Context(), "1001", first, "test")
 	r.clock.advance(time.Second)
 	later := r.srv.fenceTokensOf("1001")
 	r.srv.endTokensOf(t.Context(), "1001", later, "test")
+
+	// A GRANT MADE AFTER THE LATER FENCE, which no end reaches.
+	r.clock.advance(time.Second)
+	again := r.signIn()
+	r.tokens.mu.Lock()
+	r.tokens.endErr = nil
+	r.tokens.mu.Unlock()
+	_, after := r.exchange(a, r.approve(again, a))
+	if after.Access == "" {
+		t.Fatal("no grant after the fences")
+	}
+	r.tokens.mu.Lock()
+	r.tokens.endErr = errors.New("ledger busy")
+	r.tokens.mu.Unlock()
 
 	r.srv.pendMu.Lock()
 	waiting := len(r.srv.pending)
@@ -1932,9 +1969,14 @@ func TestEndsTheLedgerRefusedWaitOncePerGrantAndPerson(t *testing.T) {
 	r.srv.pendMu.Lock()
 	waiting = len(r.srv.pending)
 	r.srv.pendMu.Unlock()
-	if waiting != 0 || !r.tokens.endedInStore() {
-		t.Errorf("after the ledger came back %d ends wait, the grant ended in the store: %v", waiting,
-			r.tokens.endedInStore())
+	if waiting != 0 {
+		t.Errorf("after the ledger came back %d ends wait", waiting)
+	}
+	if grantOf(revoked.Access).EndedAt.IsZero() || grantOf(covered.Access).EndedAt.IsZero() {
+		t.Error("an end asked again did not reach a grant its fence covers")
+	}
+	if !grantOf(after.Access).EndedAt.IsZero() {
+		t.Error("the person's end asked again reached a grant made after its fence")
 	}
 }
 
@@ -1979,6 +2021,27 @@ func TestAVerifierIsWhatPKCEAllows(t *testing.T) {
 		code := r.approve(b, a)
 		if status, got := r.exchange(a, code); status != http.StatusBadRequest || got.Access != "" {
 			t.Errorf("an exchange with verifier %q: %d %+v", verifier, status, got)
+		}
+	}
+}
+
+// A PROVIDER'S FAILURE AT SIGN-IN IS COULD-NOT-TELL, never the person declining:
+// only access_denied is a no, and nothing the provider wrote is quoted.
+func TestAProvidersFailureAtSignInIsCouldNotTell(t *testing.T) {
+	t.Parallel()
+
+	r := newTokenRig(t, nil)
+	for _, tc := range []struct {
+		err    string
+		status int
+	}{{"access_denied", http.StatusForbidden}, {"server_error", http.StatusServiceUnavailable},
+		{"temporarily_unavailable", http.StatusServiceUnavailable}} {
+		start := r.do(http.MethodGet, "/auth/github/start?return=/jobs", nil)
+		state := mustQuery(t, start.Header().Get("Location")).Get("state")
+		cb := r.do(http.MethodGet, "/auth/github/callback?error="+tc.err+"&error_description=sekrit&state="+
+			url.QueryEscape(state), func(req *http.Request) { req.AddCookie(cookiesOf(start)["__Host-billet-signin"]) })
+		if cb.Code != tc.status || strings.Contains(cb.Body.String(), "sekrit") {
+			t.Errorf("a callback with error %s answered %d: %s", tc.err, cb.Code, cb.Body)
 		}
 	}
 }
