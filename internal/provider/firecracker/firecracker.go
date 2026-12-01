@@ -202,9 +202,9 @@ type Provider struct {
 	// holdDialer reaches a guest's hold for a test; nil is the guest's own vsock
 	// (dialHold).
 	holdDialer func(ctx context.Context, instance string) (io.ReadWriteCloser, error)
-	// holdBound and releaseBound bound waiting for a guest at its hold (holdTimeout,
-	// releaseTimeout); a test shortens them.
-	holdBound, releaseBound time.Duration
+	// holdBound, proveBound and releaseBound bound waiting for a guest at its hold
+	// (holdTimeout, proveTimeout, releaseTimeout); a test shortens them.
+	holdBound, proveBound, releaseBound time.Duration
 
 	// nodeName is the node this provider runs on, written on every golden it publishes
 	// (WithNodeName); empty writes none.
@@ -484,6 +484,7 @@ func New(owner string, cfg config.FirecrackerConfig, disk RootDisk, opts ...Opti
 		jailWrote:    jailWritten,
 		bootWait:     DefaultBootWait,
 		holdBound:    holdTimeout,
+		proveBound:   proveTimeout,
 		releaseBound: releaseTimeout,
 	}
 	p.removeCgroupFn = p.removeCgroup
@@ -1801,15 +1802,21 @@ func (p *Provider) startAndRestore(ctx context.Context, j jail, spec provider.Sp
 		return nil, err
 	}
 
-	inst, err := p.restoreInto(ctx, api, spec, res.Tap)
+	inst, err := p.restoreInto(ctx, api, j, spec, res)
 	if err != nil {
 		return nil, err
 	}
 
-	// UNDER THE LEASE'S LOCK THE START HOLDS, read again rather than taken from res.
-	recorded, err := resourcesOf(j)
+	// UNDER THE LEASE'S LOCK THE START HOLDS, read again rather than taken from res, and
+	// only the claim's record with this restore's proof in it: a fork is recorded released
+	// only as one proved unique (#938).
+	recorded, err := claimedResources(j, res)
 	if err != nil {
 		return nil, err
+	}
+
+	if !recorded.Unique.proved() {
+		return nil, fmt.Errorf("firecracker: %s's record holds no whole proof that it is unique", j.id)
 	}
 
 	recorded.Released = true

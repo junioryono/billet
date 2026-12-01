@@ -39,6 +39,7 @@ import (
 	"github.com/junioryono/billet/internal/guestattach"
 	"github.com/junioryono/billet/internal/guestbrowser"
 	"github.com/junioryono/billet/internal/guesthold"
+	"github.com/junioryono/billet/internal/guestunique"
 	"github.com/junioryono/billet/internal/version"
 )
 
@@ -122,7 +123,43 @@ func hold(ctx context.Context, env cli.Env, args []string) error {
 
 	log := slog.New(slog.NewTextHandler(env.Stderr, nil))
 
-	listener, err := guesthold.Serve(ctx, log)
+	// THE BARRIER IS MADE WHEN THE HOLD BEGINS, in the golden, so it holds the kernel
+	// log's point a fork's reseed must come after (#938). A guest that cannot make one
+	// is never released: Prove refuses, and the fork stays held.
+	barrier, err := guestunique.New(log)
+	if err != nil {
+		log.Warn("this guest cannot make a fork of it unique, so no fork of it will be released", "error", err)
+	} else {
+		// JUDGED ONCE BOOTED: nothing is answered until the boot has finished, so a
+		// golden is captured with what it runs, not with what had started by chance; one
+		// whose boot cannot be proved finished is unfit (guesthold.RefusedUnsettled).
+		barrier.Settle(ctx)
+	}
+
+	fork := &guesthold.Fork{
+		Unfit: func() string {
+			if barrier == nil {
+				return guesthold.RefusedUnsupported
+			}
+
+			// BOUNDED BELOW THE GREETING'S OWN DEADLINE: the hold answers one connection at a
+			// time, and an inventory that does not end would keep every other unanswered.
+			unfit, cancel := context.WithTimeout(ctx, guestunique.UnfitBound)
+			defer cancel()
+
+			return barrier.Unfit(unfit)
+		},
+		Prove: func(host, received time.Time) (guesthold.Identity, string) {
+			if barrier == nil {
+				return guesthold.Identity{}, guesthold.RefusedUnsupported
+			}
+
+			return barrier.Prove(ctx, host, received)
+		},
+		Stopping: func() bool { return ctx.Err() != nil },
+	}
+
+	listener, err := guesthold.Serve(ctx, fork, log)
 	if err != nil {
 		return fmt.Errorf("billet guest hold: the guest was not released: %w", err)
 	}

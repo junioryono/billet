@@ -489,6 +489,23 @@ type resources struct {
 	// at, recorded once the release was answered: a VMM that runs proves only that its
 	// load was resumed, and a node that died between the two leaves its guest held.
 	Released bool `json:"released,omitempty"`
+	// Unique is what a restored fork proved before it was released (#938), nil for a
+	// guest that booted, and for a fork that never proved it, which is never released.
+	Unique *uniqueRecord `json:"unique,omitempty"`
+}
+
+// uniqueRecord is a fork's proof that it is not its golden: the digests of its machine
+// id, SSH host keys, hostname and Docker identity, each its own (guesthold.Identity).
+type uniqueRecord struct {
+	MachineID string `json:"machine_id"`
+	HostKeys  string `json:"host_keys"`
+	Hostname  string `json:"hostname"`
+	Docker    string `json:"docker"`
+}
+
+// proved reports whether u is a whole proof: present, every digest in it.
+func (u *uniqueRecord) proved() bool {
+	return u != nil && u.MachineID != "" && u.HostKeys != "" && u.Hostname != "" && u.Docker != ""
 }
 
 // claimResources takes everything the host allocates for one microVM and records it

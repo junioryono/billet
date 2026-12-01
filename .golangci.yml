@@ -1234,6 +1234,19 @@ linters:
             - $gostd
             - golang.org/x/sys/unix$
 
+        # THE BARRIER A FORK PASSES BEFORE IT IS RELEASED RUNS INSIDE THE GUEST (#938), beside
+        # its hold, and answers in the hold's words: the standard library, x/sys/unix for the
+        # guest's kernel, and guesthold.
+        guestunique:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/guestunique/**"
+            - "!$test"
+          allow:
+            - $gostd
+            - golang.org/x/sys/unix$
+            - github.com/junioryono/billet/internal/guesthold$
+
         # THE BROWSER ENGINE IN A GUEST IS SPOKEN BY THE GUEST AND BY THE NODE THAT DRIVES
         # IT (#1021), so it carries nothing of either: the standard library, x/sys/unix
         # for its vsock listener and the processes it waits on, and the two leaves that

@@ -225,6 +225,9 @@ func (p *Provider) LaunchWorkspace(
 // recorded.
 var errNeverReleased = errors.New("its guest was never recorded released from its hold")
 
+// errNeverProved refuses to give a checkout to a fork never recorded proved unique.
+var errNeverProved = errors.New("its guest was never recorded proved unique")
+
 // errAttachedSince refuses the end of a fork whose guest may have been told its checkout,
 // by this launch or a concurrent one.
 var errAttachedSince = errors.New("its guest may have been told its checkout, so it is left running")
@@ -337,6 +340,10 @@ func (p *Provider) attachCheckout(ctx context.Context, name, volume string) erro
 		// A GUEST NEVER RECORDED RELEASED MAY WAIT AT ITS HOLD FOR EVER, and would never
 		// read what it is told; never attached, it is ended and restored afresh.
 		return errNeverReleased
+	case res.CheckoutDevice == "" && !res.Unique.proved():
+		// ONE NEVER RECORDED PROVED UNIQUE may hold its golden's identity (#938); never
+		// attached, it is ended and restored afresh.
+		return errNeverProved
 	}
 
 	device := res.CheckoutDevice

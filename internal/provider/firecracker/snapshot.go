@@ -98,7 +98,11 @@ func restore(ctx context.Context, api *vmmAPI, spec restoreSpec) error {
 		"network_overrides": []map[string]string{
 			{"iface_id": guestInterface, "host_dev_name": spec.Tap},
 		},
-		"clock_realtime": spec.ClockRealtime,
+	}
+
+	// ASKED FOR, OR NOT SENT: a restore leaves the clock to its barrier (#938).
+	if spec.ClockRealtime {
+		load["clock_realtime"] = true
 	}
 
 	if spec.Vsock != "" {
