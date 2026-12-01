@@ -17,13 +17,17 @@ import (
 	"github.com/junioryono/billet/internal/provider"
 )
 
-// ONE GOLDEN, RESTORED AS MANY FORKS AT ONCE (#508, item 4).
+// ONE GOLDEN, RESTORED AS MANY FORKS AT ONCE (#508, item 4), EACH MADE UNIQUE (#938).
 //
 // The other real tests restore one fork; this restores batches of 1, 5 and 10 from
 // one capture concurrently and asserts what each fork must have alone: it runs, in a
 // jail of its own with its own uid and tap, from the published memory file (the same
 // read-only inode, never chowned), on a clone of its own whose parent is the golden's
-// generation. It logs how long each batch took, beside the 2026-10-16 measurements in
+// generation; and it proved itself unique before it was released, its machine id, SSH
+// host keys, hostname and Docker identity each its own and none another fork's. Each
+// differing from the golden's is the guest's own check, which refuses a fork whose any
+// one came back the golden's, as it refuses one whose reseed it did not see or that runs
+// a service it cannot classify, so nothing of a lease ran in an unproved fork. It logs how long each batch took, beside the 2026-10-16 measurements in
 // docs/reference/records/workspace-snapshots.md. The load order, the empty data store
 // after a load and the refused fingerprint are the fake VMM's to assert, and
 // TestRealFirecrackerRestoresACapturedMicroVM refuses a real snapshot of another host.
@@ -147,6 +151,7 @@ func TestRealFirecrackerRestoresAGoldenAsManyForks(t *testing.T) {
 
 			uids := map[int]string{}
 			taps := map[string]string{}
+			identities := map[string]string{}
 
 			for _, name := range names {
 				j := p.jailFor(name)
@@ -184,6 +189,22 @@ func TestRealFirecrackerRestoresAGoldenAsManyForks(t *testing.T) {
 				}
 
 				uids[res.UID], taps[res.Tap] = name, name
+
+				// PROVED UNIQUE, AND NONE ANOTHER FORK'S.
+				if res.Unique == nil {
+					t.Errorf("%s was released with no proof it is unique", name)
+				} else {
+					for what, digest := range map[string]string{
+						"machine id": res.Unique.MachineID, "host keys": res.Unique.HostKeys,
+						"hostname": res.Unique.Hostname, "Docker identity": res.Unique.Docker,
+					} {
+						if other, taken := identities[what+" "+digest]; taken {
+							t.Errorf("%s and %s share a %s", name, other, what)
+						}
+
+						identities[what+" "+digest] = name
+					}
+				}
 
 				// A CLONE OF ITS OWN, whose parent is the golden's generation.
 				parent, err := rbdParent(t.Context(), env.disk, name)

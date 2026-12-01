@@ -201,9 +201,9 @@ type Provider struct {
 	// holdDialer reaches a guest's hold for a test; nil is the guest's own vsock
 	// (dialHold).
 	holdDialer func(ctx context.Context, instance string) (io.ReadWriteCloser, error)
-	// holdBound and releaseBound bound waiting for a guest at its hold (holdTimeout,
-	// releaseTimeout); a test shortens them.
-	holdBound, releaseBound time.Duration
+	// holdBound, proveBound and releaseBound bound waiting for a guest at its hold
+	// (holdTimeout, proveTimeout, releaseTimeout); a test shortens them.
+	holdBound, proveBound, releaseBound time.Duration
 
 	// nodeName is the node this provider runs on, written on every golden it publishes
 	// (WithNodeName); empty writes none.
@@ -480,6 +480,7 @@ func New(owner string, cfg config.FirecrackerConfig, disk RootDisk, opts ...Opti
 		jailWrote:    jailWritten,
 		bootWait:     DefaultBootWait,
 		holdBound:    holdTimeout,
+		proveBound:   proveTimeout,
 		releaseBound: releaseTimeout,
 	}
 	p.removeCgroupFn = p.removeCgroup
@@ -1757,7 +1758,7 @@ func (p *Provider) startAndRestore(ctx context.Context, j jail, spec provider.Sp
 		return nil, err
 	}
 
-	return p.restoreInto(ctx, api, spec, res.Tap)
+	return p.restoreInto(ctx, api, j, spec, res)
 }
 
 // startVMM runs the jailer, which chroots, drops privileges and execs the VMM, in the

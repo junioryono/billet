@@ -1057,6 +1057,19 @@ linters:
             - $gostd
             - golang.org/x/sys/unix$
 
+        # THE BARRIER A FORK PASSES BEFORE IT IS RELEASED RUNS INSIDE THE GUEST (#938), beside
+        # its hold, and answers in the hold's words: the standard library, x/sys/unix for the
+        # guest's kernel, and guesthold.
+        guestunique:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/guestunique/**"
+            - "!$test"
+          allow:
+            - $gostd
+            - golang.org/x/sys/unix$
+            - github.com/junioryono/billet/internal/guesthold$
+
         # A CHUNK OF A JOB'S LOG IS READ BY THE AGENT, THE NODE, THE INDEX AND THE LOGS
         # COMMAND, and is the standard library's alone so none of them imports another
         # through it. Measured at zero violations when it went in.

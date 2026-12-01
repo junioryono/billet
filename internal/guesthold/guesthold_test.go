@@ -6,28 +6,79 @@ import (
 	"io"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
-// THE TWO HALVES SPEAK ONE PROTOCOL: a node's release is the guest's, and leaves the
-// guest released.
-func TestANodesReleaseReleasesTheGuest(t *testing.T) {
-	t.Parallel()
+// aFork is a guest at its hold whose barrier passes with id, counting its runs and
+// keeping the node's time it was given.
+func aFork(id Identity) (*Fork, *atomic.Int32, *atomic.Int64) {
+	var runs atomic.Int32
+
+	var host atomic.Int64
+
+	return &Fork{Prove: func(h, _ time.Time) (Identity, string) {
+		runs.Add(1)
+		host.Store(h.UnixNano())
+
+		return id, ""
+	}}, &runs, &host
+}
+
+var anIdentity = Identity{MachineID: "0123456789abcdef", HostKeys: "1123456789abcdef", Hostname: "2123456789abcdef",
+	Docker: "3123456789abcdef"}
+
+// answer serves one connection as the guest does, on a pipe, and reports whether it
+// released the guest.
+func answer(t *testing.T, fork *Fork) (net.Conn, <-chan bool) {
+	t.Helper()
 
 	node, guest := net.Pipe()
-
 	released := make(chan bool, 1)
 
 	go func() {
 		defer guest.Close()
 
-		ok, err := Answer(guest)
-		if err != nil {
-			t.Errorf("Answer: %v", err)
-		}
-
-		released <- ok
+		ok, err := Answer(guest, fork)
+		released <- ok && err == nil
 	}()
+
+	return node, released
+}
+
+// A FORK IS RELEASED ONLY ONCE IT PROVED ITSELF UNIQUE, on a connection of its own: the
+// proof leaves it held, and the node's time reaches its barrier.
+func TestAForkIsReleasedOnlyOnceItProvedItselfUnique(t *testing.T) {
+	t.Parallel()
+
+	fork, runs, host := aFork(anIdentity)
+	now := time.Unix(1_800_000_000, 123)
+
+	node, released := answer(t, fork)
+
+	id, err := ProveUnique(node, func() time.Time { return now })
+	if err != nil {
+		t.Fatalf("ProveUnique: %v", err)
+	}
+
+	if err := node.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if id != anIdentity {
+		t.Errorf("proved %+v, want %+v", id, anIdentity)
+	}
+
+	if host.Load() != now.UnixNano() {
+		t.Errorf("the barrier was given %d, want the node's %d", host.Load(), now.UnixNano())
+	}
+
+	if <-released {
+		t.Fatal("the proof released the guest")
+	}
+
+	node, released = answer(t, fork)
 
 	if err := ReleaseHeld(node); err != nil {
 		t.Fatalf("ReleaseHeld: %v", err)
@@ -38,7 +89,179 @@ func TestANodesReleaseReleasesTheGuest(t *testing.T) {
 	}
 
 	if !<-released {
-		t.Error("the guest was not released by a node's release")
+		t.Error("a proved fork was not released")
+	}
+
+	if runs.Load() != 1 {
+		t.Errorf("the barrier ran %d times, want once", runs.Load())
+	}
+}
+
+// A RELEASE BEFORE A PROOF LEAVES THE GUEST HELD: a node that never asks, an older one
+// among them, never runs a fork that holds its golden's identity.
+func TestAReleaseBeforeAProofLeavesTheGuestHeld(t *testing.T) {
+	t.Parallel()
+
+	fork, runs, _ := aFork(anIdentity)
+	node, released := answer(t, fork)
+
+	r := bufio.NewReader(node)
+	if err := Expect(r, Held); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := io.WriteString(node, Release+"\n"); err != nil {
+		t.Fatal(err)
+	}
+
+	if line, err := ReadLine(r); err == nil {
+		t.Errorf("an unproved fork answered a release with %q", line)
+	}
+
+	if err := node.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if <-released {
+		t.Error("an unproved fork was released")
+	}
+
+	if runs.Load() != 0 {
+		t.Errorf("a release ran the barrier %d times", runs.Load())
+	}
+}
+
+// THE BARRIER RUNS ONCE, and a node that lost its proof asks again and reads the same
+// one, never a second identity.
+func TestTheBarrierRunsOnceAndAnswersTheSameProof(t *testing.T) {
+	t.Parallel()
+
+	fork, runs, _ := aFork(anIdentity)
+
+	for range 3 {
+		node, _ := answer(t, fork)
+
+		id, err := ProveUnique(node, time.Now)
+		if err != nil || id != anIdentity {
+			t.Fatalf("ProveUnique = %+v, %v", id, err)
+		}
+
+		if err := node.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if runs.Load() != 1 {
+		t.Errorf("three proofs ran the barrier %d times, want once", runs.Load())
+	}
+}
+
+// A FORK THAT CANNOT BE MADE UNIQUE IS REFUSED FOR GOOD, with its closed reason, and a
+// reason outside the set is read as unknown, never quoted.
+func TestAForkThatCannotBeMadeUniqueIsRefusedForGood(t *testing.T) {
+	t.Parallel()
+
+	for _, reason := range []string{RefusedReseed, RefusedClock, RefusedIdentity, RefusedServices} {
+		fork := &Fork{Prove: func(time.Time, time.Time) (Identity, string) { return Identity{}, reason }}
+		node, released := answer(t, fork)
+
+		_, err := ProveUnique(node, time.Now)
+
+		var refusal *RefusalError
+		if !errors.Is(err, ErrNotUnique) || !Final(err) || !errors.As(err, &refusal) || refusal.Reason != reason {
+			t.Errorf("a fork refused for %s = %v, want a final ErrNotUnique naming it", reason, err)
+		}
+
+		if err := node.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		if <-released {
+			t.Errorf("a fork refused for %s was released", reason)
+		}
+	}
+
+	_, err := ProveUnique(struct {
+		io.Reader
+		io.Writer
+	}{strings.NewReader("held\nnot-unique secret-token-1234\n"), io.Discard}, time.Now)
+
+	var refusal *RefusalError
+	if !errors.As(err, &refusal) || refusal.Reason != "unknown" || strings.Contains(err.Error(), "secret") {
+		t.Errorf("a reason outside the set = %v, want unknown and unquoted", err)
+	}
+}
+
+// AN UNFIT GOLDEN IS NEVER CAPTURED: it answers "unfit" rather than "held", which a
+// capture and a proof both read as final.
+func TestAnUnfitGoldenIsNeverCaptured(t *testing.T) {
+	t.Parallel()
+
+	fork, runs, _ := aFork(anIdentity)
+	fork.Unfit = func() string { return RefusedServices }
+
+	node, _ := answer(t, fork)
+
+	if err := AwaitHeld(node); !errors.Is(err, ErrUnfit) || !Final(err) {
+		t.Errorf("AwaitHeld of an unfit golden = %v, want a final ErrUnfit", err)
+	}
+
+	if err := node.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	node, _ = answer(t, fork)
+
+	if _, err := ProveUnique(node, time.Now); !errors.Is(err, ErrUnfit) {
+		t.Errorf("ProveUnique of an unfit guest = %v, want ErrUnfit", err)
+	}
+
+	if err := node.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if runs.Load() != 0 {
+		t.Errorf("an unfit guest ran its barrier %d times", runs.Load())
+	}
+}
+
+// A FORK ALREADY RELEASED CANNOT BE PROVED: no node released one before reading its
+// proof, so a fork asked for one and found released is final, never trusted.
+func TestAForkAlreadyReleasedCannotBeProved(t *testing.T) {
+	t.Parallel()
+
+	_, err := ProveUnique(struct {
+		io.Reader
+		io.Writer
+	}{strings.NewReader(Released + "\n"), io.Discard}, time.Now)
+	if !errors.Is(err, ErrReleasedUnproved) || !Final(err) {
+		t.Errorf("ProveUnique of a released fork = %v, want a final ErrReleasedUnproved", err)
+	}
+}
+
+// AN IDENTITY IS FOUR DIGESTS, and anything else in a proof is not a proof: asked again,
+// never final.
+func TestAProofThatIsNotOneIsAskedAgain(t *testing.T) {
+	t.Parallel()
+
+	for _, proof := range []string{
+		"unique 0123456789abcdef 1123456789abcdef 2123456789abcdef",
+		"unique 0123456789ABCDEF 1123456789abcdef 2123456789abcdef 3123456789abcdef",
+		"unique 0123456789abcde 1123456789abcdef 2123456789abcdef 3123456789abcdef",
+		"unique  0123456789abcdef 1123456789abcdef 2123456789abcdef 3123456789abcdef",
+		"released",
+	} {
+		_, err := ProveUnique(struct {
+			io.Reader
+			io.Writer
+		}{strings.NewReader("held\n" + proof + "\n"), io.Discard}, time.Now)
+		if err == nil || Final(err) {
+			t.Errorf("a proof %q = %v, want one asked again", proof, err)
+		}
+	}
+
+	if id, err := ParseIdentity(anIdentity.String()); err != nil || id != anIdentity {
+		t.Errorf("ParseIdentity(String) = %+v, %v", id, err)
 	}
 }
 
@@ -47,16 +270,8 @@ func TestANodesReleaseReleasesTheGuest(t *testing.T) {
 func TestACapturesQuestionLeavesTheGuestHeld(t *testing.T) {
 	t.Parallel()
 
-	node, guest := net.Pipe()
-
-	released := make(chan bool, 1)
-
-	go func() {
-		defer guest.Close()
-
-		ok, err := Answer(guest)
-		released <- ok && err == nil
-	}()
+	fork, _, _ := aFork(anIdentity)
+	node, released := answer(t, fork)
 
 	if err := AwaitHeld(node); err != nil {
 		t.Fatalf("AwaitHeld: %v", err)
@@ -72,7 +287,7 @@ func TestACapturesQuestionLeavesTheGuestHeld(t *testing.T) {
 }
 
 // ANY OTHER WORD IS NOT A GUEST AT ITS HOLD, and is never quoted back; a line with no
-// end is refused once it is longer than any word.
+// end is refused once it is longer than any line of the protocol.
 func TestAnythingButTheWordIsRefusedUnquoted(t *testing.T) {
 	t.Parallel()
 
@@ -87,7 +302,7 @@ func TestAnythingButTheWordIsRefusedUnquoted(t *testing.T) {
 	}
 
 	if _, err := ReadLine(bufio.NewReader(strings.NewReader(strings.Repeat("h", 200)))); err == nil {
-		t.Error("ReadLine accepted a line longer than any word")
+		t.Error("ReadLine accepted a line longer than any line of the protocol")
 	}
 
 	if err := AwaitHeld(strings.NewReader("hel")); !errors.Is(err, io.EOF) {
@@ -95,21 +310,23 @@ func TestAnythingButTheWordIsRefusedUnquoted(t *testing.T) {
 	}
 }
 
-// A GUEST TOLD ANYTHING BUT "release" STAYS HELD.
+// A PROVED GUEST TOLD ANYTHING BUT "release" STAYS HELD.
 func TestAGuestToldAnythingElseStaysHeld(t *testing.T) {
 	t.Parallel()
 
-	for _, said := range []string{"releasE\n", "release now\n", "\n"} {
-		node, guest := net.Pipe()
+	for _, said := range []string{"releasE\n", "release now\n", "\n", "unique soon\n"} {
+		fork, _, _ := aFork(anIdentity)
 
-		released := make(chan bool, 1)
+		node, _ := answer(t, fork)
+		if _, err := ProveUnique(node, time.Now); err != nil {
+			t.Fatal(err)
+		}
 
-		go func() {
-			defer guest.Close()
+		if err := node.Close(); err != nil {
+			t.Fatal(err)
+		}
 
-			ok, err := Answer(guest)
-			released <- ok && err == nil
-		}()
+		node, released := answer(t, fork)
 
 		r := bufio.NewReader(node)
 		if err := Expect(r, Held); err != nil {
@@ -120,12 +337,12 @@ func TestAGuestToldAnythingElseStaysHeld(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		if <-released {
-			t.Errorf("a guest told %q was released", said)
-		}
-
 		if err := node.Close(); err != nil {
 			t.Fatal(err)
+		}
+
+		if <-released {
+			t.Errorf("a guest told %q was released", said)
 		}
 	}
 }

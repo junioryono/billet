@@ -474,6 +474,18 @@ type resources struct {
 	// Workspace is a workspace's network, nil for a guest on a bridge. Recorded before
 	// any of it is made; its veth is named after Tap's index, which Tap's claim reserves.
 	Workspace *workspaceRecord `json:"workspace,omitempty"`
+	// Unique is what a restored fork proved before it was released (#938), nil for a
+	// guest that booted, and for a fork that never proved it, which is never released.
+	Unique *uniqueRecord `json:"unique,omitempty"`
+}
+
+// uniqueRecord is a fork's proof that it is not its golden: the digests of its machine
+// id, SSH host keys, hostname and Docker identity, each its own (guesthold.Identity).
+type uniqueRecord struct {
+	MachineID string `json:"machine_id"`
+	HostKeys  string `json:"host_keys"`
+	Hostname  string `json:"hostname"`
+	Docker    string `json:"docker"`
 }
 
 // claimResources takes everything the host allocates for one microVM and records it

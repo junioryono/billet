@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/junioryono/billet/internal/guesthold"
+
 	"golang.org/x/sys/unix"
 
 	"github.com/junioryono/billet/internal/provider"
@@ -244,8 +246,11 @@ func TestAForkIsReleasedOnlyOnceItRunsWithItsOwnMetadata(t *testing.T) {
 		t.Fatalf("Restore: %v", err)
 	}
 
-	if events := h.hold.events(); !slices.Equal(events, []string{"held " + theInstance, "released " + theInstance}) {
-		t.Fatalf("the restore asked the hold %v, want the fork released once", events)
+	// PROVED UNIQUE, THEN RELEASED ONCE (#938): the proof leaves the guest held, and the
+	// release is a connection of its own.
+	if events := h.hold.events(); !slices.Equal(events, []string{"held " + theInstance, "unique " + theInstance,
+		"held " + theInstance, "released " + theInstance}) {
+		t.Fatalf("the restore asked the hold %v, want the fork proved unique and then released once", events)
 	}
 
 	if stateAtRelease != stateRunning || !slices.ContainsFunc(atRelease, func(c string) bool {
@@ -490,6 +495,77 @@ func TestARemovalSweepsWhatAKilledFetchLeft(t *testing.T) {
 	}
 }
 
+// A FORK THAT CANNOT BE MADE UNIQUE IS NEVER RELEASED, and its refusal is final: the
+// node stops asking at once rather than at its bound, and unwinds the fork (#938).
+func TestAForkThatCannotBeMadeUniqueIsNeverReleased(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	publish(t, h, "gold-1", 0o444)
+	h.hold.mu.Lock()
+	h.hold.notUnique = guesthold.RefusedReseed
+	h.hold.mu.Unlock()
+	h.p.proveBound = time.Minute
+
+	began := time.Now()
+
+	_, _, err := h.restoreWith(t, "gold-1")
+	if !errors.Is(err, errNeverUnique) || !errors.Is(err, guesthold.ErrNotUnique) {
+		t.Fatalf("Restore of a fork that cannot be made unique = %v, want it refused as not unique", err)
+	}
+
+	if took := time.Since(began); took > 20*time.Second {
+		t.Errorf("a final refusal was asked about for %s, want it taken at once", took)
+	}
+
+	for _, event := range h.hold.events() {
+		if strings.HasPrefix(event, "released") || strings.HasPrefix(event, "release ") {
+			t.Errorf("a fork that is not unique was asked to release: %v", h.hold.events())
+		}
+	}
+
+	if _, err := os.Lstat(h.p.jailFor(theInstance).dir()); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a fork that is not unique left its jail: %v", err)
+	}
+}
+
+// A FORK'S PROOF IS RECORDED BEFORE ITS RELEASE, so a fork found released and running
+// is one this node proved, and its record names the identity it proved.
+func TestAForksProofIsRecordedBeforeItsRelease(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	publish(t, h, "gold-1", 0o444)
+
+	var atRelease *uniqueRecord
+
+	h.hold.mu.Lock()
+	h.hold.beforeRelease = func(instance string) {
+		if res, err := resourcesOf(h.p.jailFor(instance)); err == nil {
+			atRelease = res.Unique
+		}
+	}
+	h.hold.mu.Unlock()
+
+	if _, _, err := h.restoreWith(t, "gold-1"); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+
+	want := provedIdentity(theInstance)
+	if atRelease == nil || *atRelease != (uniqueRecord{MachineID: want.MachineID, HostKeys: want.HostKeys,
+		Hostname: want.Hostname, Docker: want.Docker}) {
+		t.Errorf("at its release the fork's record held %+v, want the identity it proved %+v", atRelease, want)
+	}
+
+	h.hold.mu.Lock()
+	hosts := slices.Clone(h.hold.hosts)
+	h.hold.mu.Unlock()
+
+	if len(hosts) != 1 || time.Since(hosts[0]) > time.Minute || time.Since(hosts[0]) < 0 {
+		t.Errorf("the fork was given the node's time %v, want the time it was asked", hosts)
+	}
+}
+
 // A FORK THAT IS NEVER RELEASED IS UNWOUND: it would run nothing, holding a jail, a
 // clone and a tap.
 func TestAForkThatIsNeverReleasedIsUnwound(t *testing.T) {
@@ -500,11 +576,12 @@ func TestAForkThatIsNeverReleasedIsUnwound(t *testing.T) {
 	h.hold.mu.Lock()
 	h.hold.silent = true
 	h.hold.mu.Unlock()
-	h.p.releaseBound = 300 * time.Millisecond
+	h.p.proveBound, h.p.releaseBound = 300*time.Millisecond, 300*time.Millisecond
 
+	// A GUEST THAT NEVER ANSWERS IS NEVER PROVED UNIQUE, so it is never released.
 	_, _, err := h.restoreWith(t, "gold-1")
-	if err == nil || !strings.Contains(err.Error(), "not released from its hold") {
-		t.Fatalf("Restore of a fork that is never released = %v, want it refused", err)
+	if !errors.Is(err, errNeverUnique) {
+		t.Fatalf("Restore of a fork that never answers = %v, want it refused as never proved unique", err)
 	}
 
 	if _, err := os.Lstat(h.p.jailFor(theInstance).dir()); !errors.Is(err, os.ErrNotExist) {

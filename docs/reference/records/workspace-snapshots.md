@@ -150,4 +150,24 @@ One run between them failed its cleanup: the forks' root disks and the reclaimed
 
 All three runs removed the local copy and reclaimed the golden from the cluster while the three forks ran, and the forks went on running. `GoldenHolds` reported each fork and its clone. `TestRealFirecrackerRestoresAGoldenAsManyForks`, now restoring from a golden build at its hold, restored and released 1, 5 and 10 forks in 0.42, 0.56 and 0.80 s as batches (medians 0.42, 0.56 and 0.70 s). `TestRealFirecrackerRestoresACapturedMicroVM` captured a 1 GiB golden build in 8.1 s.
 
-**What this does not establish.** The share and the fetch ran on one node, which is the path a second node of the cluster takes but not a second node. The guests ran no job after their release, so the time a fork now spends on the agent's per-lease setup, which a golden captured at its hold no longer has done, is unmeasured (#939). Making a fork unique before it runs is #938's.
+**What this does not establish.** The share and the fetch ran on one node, which is the path a second node of the cluster takes but not a second node. The guests ran no job after their release, so the time a fork now spends on the agent's per-lease setup, which a golden captured at its hold no longer has done, is unmeasured (#939). Making a fork unique before it runs is #938's, measured below.
+
+## The restore barrier (#938), measured 2026-12-01
+
+On the reference deployment's Firecracker node (`ubuntu-01`, Firecracker v1.16.1, guest kernel 6.1.155), with session generations of the production `ubuntu-2404-x64@g20261117014811` carrying this change's guest billet: main's agent for the tests, and a probe agent that reported each guest's state over vsock for the rest.
+
+| Question | Measured |
+|---|---|
+| The kernel's log after a restore | `random: crng reseeded due to virtual machine fork` was the first record after the sequence number the hold kept, in every fork (sequence 374 after 373, and 377 after 376) |
+| The fork's clock at its release, before the barrier | 34 s behind its node; the clock source was `tsc`, and NTP in the guest corrected it seconds later |
+| The fork's clock at its release, with the barrier | within the moment of the node's time |
+| What the image bakes that every guest shares | SSH host keys (ecdsa, ed25519, rsa) and Docker's `/var/lib/docker/engine-id`; `/etc/machine-id` is written at first boot, and `/var/lib/dbus/machine-id` links to it; the hostname is `billet-guest` in every guest |
+| Running services at the hold, 4 s after boot | billet-agent, cron, dbus, haveged, podman, polkit, rsyslog, systemd-hostnamed, journald, logind, networkd, resolved, timesyncd, udevd, udisks2 |
+| Running services once boot has finished (3.8 s, `degraded`) | the above and containerd, ModemManager, php8.3-fpm and systemd-timedated; snapd at one hold and not at another |
+| snapd's device key in the image | none: `/var/lib/snapd/device` absent, the device not registered |
+| dbus's `GetMachineId` from a client | refused (`Access denied`) |
+| After the barrier, in each fork | a machine id, hostname (`billet-` and its first twelve digits), host keys and Docker id of its own; journald writing under the new machine id; the marker in `/run/billet/unique` |
+| A fork from request to running | about 5 s (1 fork 5.2 to 5.4 s; 5 forks 4.8 to 6.0 s; 10 forks 5.0 to 7.7 s, batches 5.5 to 7.7 s), against 0.53 to 0.64 s before the barrier |
+| `TestRealFirecrackerRestoresAGoldenAsManyForks` | 1, 5 and 10 forks of one golden, each proved unique and no machine id, host keys, hostname or Docker identity shared between any two |
+
+**What this does not establish.** Only the reference runner image was classified; another image's services are refused until they are. The barrier's refusals were proved on fakes, not on a real guest that failed one: every real fork passed. An aged golden (hours to days) was not tried, and nor was arm64: if its 6.1 guest kernel's VMGenID driver does not bind there (not measured), an arm64 fork never sees the reseed and stays held, which is the barrier refusing what it cannot prove.

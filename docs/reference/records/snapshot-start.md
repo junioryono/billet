@@ -87,7 +87,7 @@ These checks were run at the terminal; their output is not kept beside the recor
 
 ## What it does not establish
 
-- **The guests were not unique.** The restore barrier [ADR-017](../decisions/adr-017-workspaces.md) requires is not implemented: forks of one golden shared its machine-id, `boot_id`, Docker daemon identity and anything else its userspace held. That is acceptable for a measurement, and is not how billet may run untrusted work.
+- **The guests were not unique.** When this was measured, the restore barrier [ADR-017](../decisions/adr-017-workspaces.md) requires was not implemented: forks of one golden shared its machine-id, `boot_id`, Docker daemon identity and anything else its userspace held. That is acceptable for a measurement, and is not how billet may run untrusted work. The barrier exists since #938 (2026-12-01): a fork is now proved unique before it is released, which adds about 4.5 s to a restore ([workspace snapshots record](workspace-snapshots.md)), so this comparison's restore times are before it.
 - **The comparison covers one host, one shape and one kind of job.** A 2 vCPU, 4 GiB guest ran a job that only sleeps, beside a production load average of 38 to 63. How a job that builds would compare, touching more of the snapshot's pages, is untested.
 - **Snapshot age was bounded.** Forks were restored up to about 14 minutes after the capture, within one golden's life, and a golden's age beyond that was not tried.
 - **Restore is not wired into scheduling.** Restoring runners for real jobs still needs a golden per tier and image, rebuilt when the image changes, and the restore barrier before untrusted work. This measures what that would buy.

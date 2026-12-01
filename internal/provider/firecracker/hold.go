@@ -26,11 +26,21 @@ const (
 	// holdRecheck bounds asking a guest once more, under its lease's lock, that it is
 	// still at the hold it answered at moments before.
 	holdRecheck = 10 * time.Second
+	// proveTimeout bounds a restore's wait for its fork to prove itself unique, and
+	// proveExchange one exchange of it: the fork waits for its reseed, steps its clock,
+	// makes new host keys and restarts what read the golden's identity, seconds on the
+	// reference node (#938).
+	proveTimeout  = 2 * time.Minute
+	proveExchange = time.Minute
 )
 
 // errNeverHeld is a golden build whose guest never answered at its hold: an image
 // whose agent cannot hold, or a guest that never reached it. Nothing was paused.
 var errNeverHeld = errors.New("the guest never reached its hold for capture")
+
+// errNeverUnique is a fork that did not prove itself unique: it said it could not, or
+// it never answered the proof. It is never released, so nothing of its lease ran.
+var errNeverUnique = errors.New("the fork was not proved unique")
 
 // dialHold reaches a guest's hold: through its vsock (DialGuest), or a test's.
 func (p *Provider) dialHold(ctx context.Context, instance string) (io.ReadWriteCloser, error) {
@@ -45,7 +55,7 @@ func (p *Provider) dialHold(ctx context.Context, instance string) (io.ReadWriteC
 // holdTimeout, so a capture pauses a guest that holds nothing per-lease and has
 // nothing of a lease's left to do.
 func (p *Provider) awaitHold(ctx context.Context, instance string) error {
-	if err := p.askHold(ctx, instance, p.holdBound, guesthold.AwaitHeld); err != nil {
+	if err := p.askHold(ctx, instance, p.holdBound, holdExchange, guesthold.AwaitHeld); err != nil {
 		return fmt.Errorf("firecracker: %w: %s did not answer at its hold (is its image's agent one that "+
 			"holds?): %w", errNeverHeld, instance, err)
 	}
@@ -53,9 +63,42 @@ func (p *Provider) awaitHold(ctx context.Context, instance string) error {
 	return nil
 }
 
+// proveUnique asks a restored fork, still held, to make itself unique against this
+// node's time, and answers the identity it proved (#938). A fork that says it cannot is
+// refused at once; one that never answers is asked again until proveBound, and then
+// refused: either way it is never released, so it runs nothing, and its caller unwinds
+// it.
+//
+// THE NODE'S TIME IS READ AS IT IS WRITTEN, so the fork sets its clock to within the
+// moment the line takes on vsock, rather than to a time its metadata was stamped with.
+func (p *Provider) proveUnique(ctx context.Context, instance string) (guesthold.Identity, error) {
+	var id guesthold.Identity
+
+	err := p.askHold(ctx, instance, p.proveBound, proveExchange, func(stream io.Reader) error {
+		rw, ok := stream.(io.ReadWriter)
+		if !ok {
+			return errors.New("the guest's stream cannot be written")
+		}
+
+		proved, err := guesthold.ProveUnique(rw, time.Now)
+		if err != nil {
+			return err
+		}
+
+		id = proved
+
+		return nil
+	})
+	if err != nil {
+		return guesthold.Identity{}, fmt.Errorf("firecracker: %w: %s: %w", errNeverUnique, instance, err)
+	}
+
+	return id, nil
+}
+
 // releaseHold releases a restored fork from the hold its golden was captured at, once
-// its own metadata is in place, so its agent reads the fork's registration and nothing
-// of the golden's.
+// its own metadata is in place and it proved itself unique, so its agent reads the
+// fork's registration and nothing of the golden's.
 //
 // ONLY A "released" IS A RELEASE. A fork that lost its answer is asked again, and a
 // released guest goes on answering "released" for a while (guesthold), so the release
@@ -66,7 +109,7 @@ func (p *Provider) awaitHold(ctx context.Context, instance string) error {
 // written, the caller's ending says nothing about whether the fork was released, and
 // unwinding a released fork would destroy a runner that may have registered.
 func (p *Provider) releaseHold(ctx context.Context, instance string) error {
-	if err := p.askHold(context.WithoutCancel(ctx), instance, p.releaseBound, func(stream io.Reader) error {
+	if err := p.askHold(context.WithoutCancel(ctx), instance, p.releaseBound, holdExchange, func(stream io.Reader) error {
 		rw, ok := stream.(io.ReadWriter)
 		if !ok {
 			return errors.New("the guest's stream cannot be written")
@@ -86,12 +129,13 @@ type deadliner interface {
 	SetDeadline(deadline time.Time) error
 }
 
-// askHold dials a guest's hold and runs exchange on it until one succeeds, asking
-// again every holdPoll until bound or ctx ends, and answers the last failure. A guest
-// not yet listening, a connection a resume cut, and a word that is not the protocol's
-// are each asked about again: none of them is the guest at its hold.
+// askHold dials a guest's hold and runs exchange on it, each bounded by per, until one
+// succeeds, asking again every holdPoll until bound or ctx ends, and answers the last
+// failure. A guest not yet listening, a connection a resume cut, and a word that is not
+// the protocol's are each asked about again: none of them is the guest at its hold. A
+// final answer (guesthold.Final) is not: asking again cannot change it.
 func (p *Provider) askHold(
-	ctx context.Context, instance string, bound time.Duration, exchange func(io.Reader) error,
+	ctx context.Context, instance string, bound, per time.Duration, exchange func(io.Reader) error,
 ) error {
 	ctx, cancel := context.WithTimeout(ctx, bound)
 	defer cancel()
@@ -99,9 +143,9 @@ func (p *Provider) askHold(
 	var last error
 
 	for {
-		last = p.askOnce(ctx, instance, exchange)
-		if last == nil {
-			return nil
+		last = p.askOnce(ctx, instance, per, exchange)
+		if last == nil || guesthold.Final(last) {
+			return last
 		}
 
 		wait := time.NewTimer(holdPoll)
@@ -116,8 +160,8 @@ func (p *Provider) askHold(
 	}
 }
 
-// askOnce is one connection to a guest's hold, its exchange bounded by holdExchange.
-func (p *Provider) askOnce(ctx context.Context, instance string, exchange func(io.Reader) error) error {
+// askOnce is one connection to a guest's hold, its exchange bounded by per.
+func (p *Provider) askOnce(ctx context.Context, instance string, per time.Duration, exchange func(io.Reader) error) error {
 	stream, err := p.dialHold(ctx, instance)
 	if err != nil {
 		return err
@@ -125,7 +169,7 @@ func (p *Provider) askOnce(ctx context.Context, instance string, exchange func(i
 	defer stream.Close()
 
 	if d, ok := stream.(deadliner); ok {
-		deadline := time.Now().Add(holdExchange)
+		deadline := time.Now().Add(per)
 		if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
 			deadline = ctxDeadline
 		}

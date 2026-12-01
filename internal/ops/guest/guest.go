@@ -33,6 +33,7 @@ import (
 	"github.com/junioryono/billet/internal/guestagent"
 	"github.com/junioryono/billet/internal/guestattach"
 	"github.com/junioryono/billet/internal/guesthold"
+	"github.com/junioryono/billet/internal/guestunique"
 	"github.com/junioryono/billet/internal/version"
 )
 
@@ -106,7 +107,36 @@ func hold(ctx context.Context, env cli.Env, args []string) error {
 
 	log := slog.New(slog.NewTextHandler(env.Stderr, nil))
 
-	listener, err := guesthold.Serve(ctx, log)
+	// THE BARRIER IS MADE WHEN THE HOLD BEGINS, in the golden, so it holds the kernel
+	// log's point a fork's reseed must come after (#938). A guest that cannot make one
+	// is never released: Prove refuses, and the fork stays held.
+	barrier, err := guestunique.New(log)
+	if err != nil {
+		log.Warn("this guest cannot make a fork of it unique, so no fork of it will be released", "error", err)
+	} else {
+		// JUDGED ONCE BOOTED: nothing is answered until the boot has finished, so a
+		// golden is captured with what it runs, not with what had started by chance.
+		barrier.Settle(ctx)
+	}
+
+	fork := &guesthold.Fork{
+		Unfit: func() string {
+			if barrier == nil {
+				return guesthold.RefusedUnsupported
+			}
+
+			return barrier.Unfit(ctx)
+		},
+		Prove: func(host, received time.Time) (guesthold.Identity, string) {
+			if barrier == nil {
+				return guesthold.Identity{}, guesthold.RefusedUnsupported
+			}
+
+			return barrier.Prove(ctx, host, received)
+		},
+	}
+
+	listener, err := guesthold.Serve(ctx, fork, log)
 	if err != nil {
 		return fmt.Errorf("billet guest hold: the guest was not released: %w", err)
 	}

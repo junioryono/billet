@@ -3,6 +3,8 @@ package firecracker
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -756,7 +758,8 @@ type harness struct {
 }
 
 // fakeHold is every guest's hold (guesthold), answered over a pipe: "held" to every
-// connection, and released by "release", unless silent says no guest listens.
+// connection, a proof of a unique identity to "unique", and released by "release" once
+// it proved one, unless silent says no guest listens.
 type fakeHold struct {
 	mu sync.Mutex
 	// silent makes every dial find nothing listening, as a guest whose agent cannot
@@ -776,6 +779,21 @@ type fakeHold struct {
 	vanishOnRelease bool
 	released        bool
 	vanished        bool
+	// notUnique is the reason a guest gives that it cannot make itself unique, and
+	// neverProves makes it hang up on the question without an answer; proved is every
+	// guest that proved itself, and hosts the node's time each was given.
+	notUnique   string
+	neverProves bool
+	proved      map[string]bool
+	hosts       []time.Time
+}
+
+// provedIdentity is the identity a fake guest proves: its own, from its name.
+func provedIdentity(instance string) guesthold.Identity {
+	sum := sha256.Sum256([]byte(instance))
+	h := hex.EncodeToString(sum[:])
+
+	return guesthold.Identity{MachineID: h[0:16], HostKeys: h[16:32], Hostname: h[32:48], Docker: h[48:64]}
 }
 
 func (f *fakeHold) dial(_ context.Context, instance string) (io.ReadWriteCloser, error) {
@@ -829,6 +847,13 @@ func (f *fakeHold) dial(_ context.Context, instance string) (io.ReadWriteCloser,
 
 		line, err := guesthold.ReadLine(bufio.NewReader(guest))
 
+		// THE PROOF, which leaves the guest held, as the real one does.
+		if word, rest, _ := strings.Cut(line, " "); err == nil && word == guesthold.Unique {
+			f.prove(guest, instance, rest)
+
+			return
+		}
+
 		// THE RELEASE WRITTEN AND READ, AND NEVER ACTED ON: the guest hangs up without
 		// an answer and listens no more, so nothing ever says it was released.
 		if vanish {
@@ -844,6 +869,17 @@ func (f *fakeHold) dial(_ context.Context, instance string) (io.ReadWriteCloser,
 		}
 
 		if err != nil || line != guesthold.Release {
+			return
+		}
+
+		// NO RELEASE BEFORE A PROOF: the guest stays held (guesthold.Answer).
+		f.mu.Lock()
+		proved := f.proved[instance]
+		f.mu.Unlock()
+
+		if !proved {
+			f.record("release refused " + instance)
+
 			return
 		}
 
@@ -872,6 +908,49 @@ func (f *fakeHold) dial(_ context.Context, instance string) (io.ReadWriteCloser,
 	}()
 
 	return node, nil
+}
+
+// prove answers a node's "unique" as a guest does: with its own identity, the refusal a
+// test set, or nothing at all.
+func (f *fakeHold) prove(guest io.Writer, instance, host string) {
+	ns, err := strconv.ParseInt(host, 10, 64)
+	if err != nil {
+		f.record("unique unreadable " + instance)
+
+		return
+	}
+
+	f.mu.Lock()
+	reason, silent := f.notUnique, f.neverProves
+	f.hosts = append(f.hosts, time.Unix(0, ns))
+	f.mu.Unlock()
+
+	if silent {
+		f.record("unique unanswered " + instance)
+
+		return
+	}
+
+	answer := guesthold.Unique + " " + provedIdentity(instance).String()
+	if reason != "" {
+		answer = guesthold.NotUnique + " " + reason
+	}
+
+	f.record("unique " + instance)
+
+	if reason == "" {
+		f.mu.Lock()
+		if f.proved == nil {
+			f.proved = map[string]bool{}
+		}
+
+		f.proved[instance] = true
+		f.mu.Unlock()
+	}
+
+	if _, err := io.WriteString(guest, answer+"\n"); err != nil {
+		f.record("unanswered " + instance)
+	}
 }
 
 func (f *fakeHold) record(event string) {

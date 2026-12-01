@@ -25,11 +25,11 @@ const (
 	acceptRetry = time.Second
 )
 
-// Serve holds the guest: it answers every connection on vsock Port "held", one at a
-// time, and once one says "release" returns the listener, still open, for its caller to
-// hand to ServeReleased. It returns ctx's error when ctx ends first, and never returns
-// early on what a connection said.
-func Serve(ctx context.Context, log *slog.Logger) (*os.File, error) {
+// Serve holds the guest: it answers every connection on vsock Port as fork says
+// (Answer), one at a time, and once one releases it returns the listener, still open,
+// for its caller to hand to ServeReleased. It returns ctx's error when ctx ends first,
+// and never returns early on what a connection said.
+func Serve(ctx context.Context, fork *Fork, log *slog.Logger) (*os.File, error) {
 	fd, err := unix.Socket(unix.AF_VSOCK, unix.SOCK_STREAM|unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK, 0)
 	if err != nil {
 		return nil, fmt.Errorf("guesthold: open a vsock socket: %w", err)
@@ -45,7 +45,7 @@ func Serve(ctx context.Context, log *slog.Logger) (*os.File, error) {
 		return nil, errors.Join(fmt.Errorf("guesthold: listen on vsock port %d: %w", Port, err), listener.Close())
 	}
 
-	released, err := accepting(ctx, fd, log, func(stream *os.File) bool { return answerOne(stream, log) })
+	released, err := accepting(ctx, fd, log, func(stream *os.File) bool { return answerOne(stream, fork, log) })
 	if err != nil || !released {
 		return nil, errors.Join(err, ctx.Err(), listener.Close())
 	}
@@ -123,7 +123,7 @@ func accepting(ctx context.Context, fd int, log *slog.Logger, answer func(*os.Fi
 
 // answerOne answers one connection, bounded, and reports whether it released the guest.
 // A connection the snapshot cut, or one that says anything else, leaves it held.
-func answerOne(stream *os.File, log *slog.Logger) bool {
+func answerOne(stream *os.File, fork *Fork, log *slog.Logger) bool {
 	defer stream.Close()
 
 	if err := stream.SetDeadline(time.Now().Add(answerBound)); err != nil {
@@ -132,7 +132,7 @@ func answerOne(stream *os.File, log *slog.Logger) bool {
 		return false
 	}
 
-	released, err := Answer(stream)
+	released, err := Answer(stream, fork)
 	if err != nil {
 		log.Info("a connection at the hold ended without a release", "error", err)
 	}

@@ -297,14 +297,15 @@ func samePublished(src, dst string) error {
 }
 
 // restoreInto loads the snapshot placed in this jail into its freshly started VMM,
-// resumes it with this lease's metadata, and releases it from the hold its golden was
-// captured at, so its agent reads that metadata and nothing of the golden's.
+// resumes it with this lease's metadata, asks it to make itself unique and records what
+// it proved, and only then releases it from the hold its golden was captured at, so its
+// agent reads that metadata, as a guest of its own, and nothing of the golden's.
 //
 // THE VSOCK IS THE JAIL'S OWN, named again (vsock_override) rather than taken from the
 // state file: the golden carries the device its capture asked the hold over, and a
 // fork's is reached only through its own jail, by this node.
 func (p *Provider) restoreInto(
-	ctx context.Context, api *vmmAPI, spec provider.Spec, tap string,
+	ctx context.Context, api *vmmAPI, j jail, spec provider.Spec, res resources,
 ) (*Instance, error) {
 	md, err := metadata(spec)
 	if err != nil {
@@ -315,7 +316,7 @@ func (p *Provider) restoreInto(
 		ID: spec.Name,
 		// PATHS INSIDE THE CHROOT, where placeSnapshot linked them.
 		Files: snapshotFiles{State: "/" + snapshotStateFile, Memory: "/" + snapshotMemoryFile},
-		Tap:   tap,
+		Tap:   res.Tap,
 		Vsock: "/" + guestVsockSocket,
 		// Metadata is this lease's, never the golden's: the data store is empty after
 		// a load, so nothing of the golden's survives into it.
@@ -329,6 +330,22 @@ func (p *Provider) restoreInto(
 		VCPUs:         spec.VCPU,
 		MemoryMiB:     int64(spec.Memory) >> 20,
 	}); err != nil {
+		return nil, err
+	}
+
+	// UNIQUE BEFORE IT IS RELEASED (#938): every fork comes back holding the golden's
+	// identity and random state, and one never proved unique is never released, so it
+	// runs nothing, and the unwind ends it. Recorded before the release, so a fork found
+	// released and running is one this node proved.
+	id, err := p.proveUnique(ctx, spec.Name)
+	if err != nil {
+		return nil, err
+	}
+
+	res.Unique = &uniqueRecord{MachineID: id.MachineID, HostKeys: id.HostKeys, Hostname: id.Hostname,
+		Docker: id.Docker}
+
+	if err := p.writeResources(j, res); err != nil {
 		return nil, err
 	}
 
