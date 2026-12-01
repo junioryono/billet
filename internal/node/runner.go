@@ -670,6 +670,7 @@ func (r *Runner) Launch(
 		GuestMonitor:            cacheToken != "" && r.cache.GuestMonitoring(),
 		GuestAttach:             tier.Attach,
 		GuestHold:               tier.HoldOnFailure,
+		GuestSSH:                guestSSH(tier),
 		ActionsProxy:            actionsProxy,
 		NpmProxy:                npmProxy,
 		ActionsCAPEM:            actionsCAPEM,
@@ -2108,4 +2109,15 @@ func (r *Runner) privatePoolMintable(label string) error {
 		return fmt.Errorf("node: tier %q runs untrusted work in a container, and nothing here can "+
 			"prove its pool private before a registration is minted", label)
 	}
+}
+
+// guestSSH is where a tier's triggering user reaches its job's VM, for the job's log, or
+// nil: only on a tier whose guest serves a terminal, and only what is a gateway's shape,
+// since it lands in the guest's metadata and a line of its log.
+func guestSSH(tier *nodeapi.TierSpec) *provider.GuestSSH {
+	if tier == nil || !tier.Attach || !tier.SSH.Valid() {
+		return nil
+	}
+
+	return &provider.GuestSSH{Host: tier.SSH.Host, Port: tier.SSH.Port, HostKey: tier.SSH.HostKey}
 }

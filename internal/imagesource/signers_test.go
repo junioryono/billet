@@ -24,9 +24,9 @@ func summary(san, repo string) certificate.Summary {
 
 // EACH HOME IS ACCEPTED ONLY WITH ITS OWN REPOSITORY (#963). A transfer changes a
 // certificate's SAN and source repository together (measured 2026-11-30), so the
-// policy accepts the old pair and the new pair and nothing that mixes them. The
-// identities come from the same function VerifySignature builds its verifier
-// from, and are judged by the library's own matcher.
+// policy accepts the new home's pair and the previous home's pair and nothing
+// that mixes them. The identities come from the same function VerifySignature
+// builds its verifier from, and are judged by the library's own matcher.
 func TestEachSignerIsAcceptedOnlyWithItsOwnRepository(t *testing.T) {
 	t.Parallel()
 
@@ -84,23 +84,24 @@ func TestPolicyForEitherOfBilletsIdentitiesIsBilletsPolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for _, identity := range []string{DefaultSigningIdentity, NextSigningIdentity} {
+	for _, identity := range []string{DefaultSigningIdentity, PreviousSigningIdentity} {
 		p, err := PolicyFor(src, identity, GitHubOIDCIssuer, false)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if p.SourceRepositoryURI != "https://github.com/"+DefaultRepo || len(p.Also) != 1 ||
-			p.Also[0].Identity != NextSigningIdentity ||
-			p.Also[0].SourceRepositoryURI != "https://github.com/"+NextRepo {
+			p.Also[0].Identity != PreviousSigningIdentity ||
+			p.Also[0].SourceRepositoryURI != "https://github.com/"+PreviousRepo {
 			t.Fatalf("PolicyFor(%q) = %+v, want billet's policy with both homes", identity, p)
 		}
 	}
 }
 
-// THE REAL SIGNATURE IS ACCEPTED THROUGH THE OLD PAIR, AND ONLY THROUGH IT. With
-// the second home alone the genuine signature from DefaultRepo is refused, so the
-// accepting test above is not passing because the verifier ignores the pairs.
-func TestARealSignatureNeedsItsOwnHomeInThePolicy(t *testing.T) {
+// THE REAL SIGNATURE, MADE AT THE PREVIOUS HOME, IS ACCEPTED THROUGH ITS OWN
+// PAIR AND ONLY THROUGH IT. It verifies under billet's policy, where the
+// previous home is the second signer, so a verifier that read only the first
+// signer would refuse every release and image published before the move.
+func TestARealSignatureFromThePreviousHomeStillVerifies(t *testing.T) {
 	t.Parallel()
 
 	manifest, err := os.ReadFile("testdata/signed-manifest.json")
@@ -112,72 +113,73 @@ func TestARealSignatureNeedsItsOwnHomeInThePolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	both := billetPolicy()
-	if err := VerifySignature(manifest, bundle, both); err != nil {
-		t.Fatalf("the genuine signature was refused by the policy that names both homes: %v", err)
+	if err := VerifySignature(manifest, bundle, billetPolicy()); err != nil {
+		t.Fatalf("a genuine signature from before the move was refused by billet's policy, "+
+			"so every release and image published before it would be too: %v", err)
 	}
 
-	nextOnly := Policy{
+	newOnly := Policy{
 		Required:            true,
-		Identity:            NextSigningIdentity,
+		Identity:            DefaultSigningIdentity,
 		Issuer:              GitHubOIDCIssuer,
-		SourceRepositoryURI: "https://github.com/" + NextRepo,
+		SourceRepositoryURI: "https://github.com/" + DefaultRepo,
 	}
-	if err := VerifySignature(manifest, bundle, nextOnly); err == nil {
-		t.Fatal("a signature from DefaultRepo satisfied a policy naming only NextRepo")
+	if err := VerifySignature(manifest, bundle, newOnly); err == nil {
+		t.Fatal("a signature from the previous home satisfied a policy naming only the new one")
 	}
 
 	crossed := Policy{
 		Required:            true,
 		Identity:            DefaultSigningIdentity,
 		Issuer:              GitHubOIDCIssuer,
-		SourceRepositoryURI: "https://github.com/" + NextRepo,
-	}
-	if err := VerifySignature(manifest, bundle, crossed); err == nil {
-		t.Fatal("a signature from DefaultRepo satisfied DefaultRepo's SAN paired with NextRepo")
-	}
-
-	// THE ALTERNATE IS WHAT VERIFIES HERE, so a verifier that read only the first
-	// signer would refuse it: after the transfer it is NextRepo's signatures that
-	// arrive through Also, and this is the same path with the homes swapped.
-	alternateOnly := Policy{
-		Required:            true,
-		Identity:            NextSigningIdentity,
-		Issuer:              GitHubOIDCIssuer,
-		SourceRepositoryURI: "https://github.com/" + NextRepo,
+		SourceRepositoryURI: "https://github.com/" + DefaultRepo,
 		Also: []Signer{{
-			Identity:            DefaultSigningIdentity,
+			Identity:            PreviousSigningIdentity,
 			SourceRepositoryURI: "https://github.com/" + DefaultRepo,
 		}},
 	}
-	if err := VerifySignature(manifest, bundle, alternateOnly); err != nil {
-		t.Fatalf("a genuine signature matching only the policy's second signer was refused, "+
-			"so signatures published after the move would be too: %v", err)
-	}
-
-	crossedAlternate := alternateOnly
-	crossedAlternate.Also = []Signer{{
-		Identity:            DefaultSigningIdentity,
-		SourceRepositoryURI: "https://github.com/" + NextRepo,
-	}}
-	if err := VerifySignature(manifest, bundle, crossedAlternate); err == nil {
-		t.Fatal("a second signer's SAN was accepted with the other home's repository")
+	if err := VerifySignature(manifest, bundle, crossed); err == nil {
+		t.Fatal("the previous home's SAN was accepted with the new home's repository")
 	}
 }
 
 // WHAT A PULL ANNOUNCES IS EVERY PAIR IT ENFORCES. Printing only the first SAN
-// tells an operator the old workflow is required while both are accepted.
+// tells an operator one workflow is required while both are accepted.
 func TestAcceptedNamesEverySignerWithItsRepository(t *testing.T) {
 	t.Parallel()
 
 	got := billetPolicy().Accepted()
 	for _, want := range []string{
 		DefaultSigningIdentity, "https://github.com/" + DefaultRepo,
-		NextSigningIdentity, "https://github.com/" + NextRepo,
+		PreviousSigningIdentity, "https://github.com/" + PreviousRepo,
 		GitHubOIDCIssuer,
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("Accepted() = %q, missing %q", got, want)
 		}
+	}
+}
+
+// A DATED RELEASE AT EITHER HOME IS BILLET'S OWN SOURCE. A deployment that pinned
+// an image by its download URL before the move keeps billet's policy, rather
+// than being asked to configure a signer for billet's own releases.
+func TestADatedReleaseAtEitherHomeIsOfficial(t *testing.T) {
+	t.Parallel()
+
+	for _, repo := range []string{DefaultRepo, PreviousRepo} {
+		src, err := ParseSource("https://github.com/" + repo + "/releases/download/guest-20261109-002634")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !src.IsDefault() {
+			t.Errorf("a dated release at %s is not billet's own source", repo)
+		}
+	}
+	other, err := ParseSource("https://github.com/someone/billet/releases/download/guest-20261109-002634")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if other.IsDefault() {
+		t.Error("a dated release at another owner's repository counted as billet's own source")
 	}
 }

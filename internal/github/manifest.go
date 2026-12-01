@@ -216,7 +216,7 @@ type HookAttributes struct {
 func NewManifest(name, redirectURL, setupURL string, scope Scope, actions ActionsAccess) Manifest {
 	return Manifest{
 		Name:        name,
-		URL:         "https://github.com/junioryono/billet",
+		URL:         "https://github.com/billet-dev/billet",
 		Description: "Self-hosted GitHub Actions runners on your own hardware.",
 		RedirectURL: redirectURL,
 		SetupURL:    setupURL,
@@ -259,7 +259,7 @@ func NewWorkspacesManifest(name, redirectURL, setupURL string) Manifest {
 // webhookPlaceholderURL satisfies GitHub's requirement that hook_attributes
 // carry a URL. Nothing is ever delivered to it: the hook is registered inactive,
 // and billet has no webhook receiver by design.
-const webhookPlaceholderURL = "https://github.com/junioryono/billet#billet-uses-no-webhooks"
+const webhookPlaceholderURL = "https://github.com/billet-dev/billet#billet-uses-no-webhooks"
 
 // RegistrationURL is where the browser POSTs the manifest form: an
 // organization's App registration page, or a user's own.

@@ -49,6 +49,7 @@
    operating/metrics
    operating/alerts
    operating/edge
+   operating/attaching
    operating/workspaces
    operating/measurement-validation
    operating/nodes
@@ -80,9 +81,9 @@
    reference/upstream-references
    reference/decisions/index
    reference/records/index
-   GitHub <https://github.com/junioryono/billet>
+   GitHub <https://github.com/billet-dev/billet>
    API Docs <https://pkg.go.dev/github.com/junioryono/billet>
-   Changelog <https://github.com/junioryono/billet/releases>
+   Changelog <https://github.com/billet-dev/billet/releases>
 
 billet
 ======
@@ -93,7 +94,7 @@ billet runs your GitHub Actions jobs on machines you control: a Linux server, a 
 
 .. code-block:: bash
 
-   curl -fsSL https://raw.githubusercontent.com/junioryono/billet/main/scripts/install.sh | sh
+   curl -fsSL https://raw.githubusercontent.com/billet-dev/billet/main/scripts/install.sh | sh
    billet init --org your-org --accept-shared-kernel --config ~/billet.yaml   # or --repository you/repo
    billet github-app create --org your-org --config ~/billet.yaml
    billet check --config ~/billet.yaml
@@ -124,4 +125,4 @@ billet is **pre-alpha**. Jobs run end to end through the Docker, Firecracker, Ta
 License
 -------
 
-Apache-2.0 (`LICENSE <https://github.com/junioryono/billet/blob/main/LICENSE>`_), except the ``ee/`` directory, which is under `the billet Enterprise License <https://github.com/junioryono/billet/blob/main/ee/LICENSE>`_: free to read, and to modify and run to develop, test or evaluate it, with any other use (running it in your own CI included) needing a subscription. Nothing outside ``ee/`` depends on it. The licenses cover the code, not the name: `TRADEMARKS.md <https://github.com/junioryono/billet/blob/main/TRADEMARKS.md>`_ says how forks, packages and services may use "billet".
+Apache-2.0 (`LICENSE <https://github.com/billet-dev/billet/blob/main/LICENSE>`_), except the ``ee/`` directory, which is under `the billet Enterprise License <https://github.com/billet-dev/billet/blob/main/ee/LICENSE>`_: free to read, and to modify and run to develop, test or evaluate it, with any other use (running it in your own CI included) needing a subscription. Nothing outside ``ee/`` depends on it. The licenses cover the code, not the name: `TRADEMARKS.md <https://github.com/billet-dev/billet/blob/main/TRADEMARKS.md>`_ says how forks, packages and services may use "billet".

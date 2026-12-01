@@ -1,7 +1,7 @@
 {{ ansible_managed | comment }}
 [Unit]
 Description=billet control-plane ledger ({{ billet_ledger_volume_id }})
-Documentation=https://github.com/junioryono/billet
+Documentation=https://github.com/billet-dev/billet
 # FAIL CLOSED: no nofail. A missing or wrong volume leaves this mount failed,
 # and billet-server.service (Requires= on this unit) then refuses to start —
 # instead of creating a fresh ledger, deployment identity and CA on the root

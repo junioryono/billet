@@ -159,6 +159,9 @@ type Plane struct {
 	// imagesAccept is the deployment's images.accept, which a registration's
 	// answer carries to the node from VersionImageAcceptance.
 	imagesAccept []string
+	// sshAttach is where a triggering user reaches a job's VM over SSH, which a launch
+	// on a tier that lets them carries to the job's log; nil with no gateway.
+	sshAttach *nodeapi.SSHAttachSpec
 	// logIndexID names the index of job logs this control plane holds, empty for none.
 	logIndexID string
 	// streams are the connections nodes dial back on command.
@@ -833,6 +836,27 @@ func WithTierCatalog(tiers []config.Tier) Option {
 			p.tiers[tiers[i].Label] = tiers[i]
 		}
 	}
+}
+
+// WithSSHAttach gives the plane its SSH gateway as a job's log prints it (#744): every
+// launch on a tier that sets debug.ssh carries it to a node that speaks VersionSSHAttach.
+// A spec that is not Valid is not carried.
+func WithSSHAttach(spec nodeapi.SSHAttachSpec) Option {
+	return func(p *Plane) {
+		if spec.Valid() {
+			p.sshAttach = &spec
+		}
+	}
+}
+
+// SSHGateway is the gateway a launch on an SSH tier carries to its job's log, false with
+// none.
+func (p *Plane) SSHGateway() (nodeapi.SSHAttachSpec, bool) {
+	if p.sshAttach == nil {
+		return nodeapi.SSHAttachSpec{}, false
+	}
+
+	return *p.sshAttach, true
 }
 
 // WithImageAcceptance gives the plane the licensed image components the

@@ -105,9 +105,11 @@ type Host struct {
 	stateDir string
 	run      runFunc
 	addrOf   func(iface string) (netip.Prefix, error)
-	locals   func() ([]netip.Addr, error)
-	forget   func(mark uint32) error
-	files    durablefile.Installer
+	// guestBridges are the node's guest bridges (WithGuestBridges).
+	guestBridges []string
+	locals       func() ([]netip.Addr, error)
+	forget       func(mark uint32) error
+	files        durablefile.Installer
 	// upstreamPort is where the host's resolver answers, upstreamDNSPort but in a test.
 	upstreamPort uint16
 
@@ -170,6 +172,13 @@ func WithConnectionForget(forget func(mark uint32) error) Option {
 // know what they are.
 func WithLocalAddresses(local func() ([]netip.Addr, error)) Option {
 	return func(h *Host) { h.locals = local }
+}
+
+// WithGuestBridges names the bridges this node's guests attach to, whose networks the
+// role's guard excludes from its storage rules; the storage proof reads them from the
+// bridges themselves.
+func WithGuestBridges(names ...string) Option {
+	return func(h *Host) { h.guestBridges = slices.Clone(names) }
 }
 
 // WithFirstMark starts the search for a free mark at slot, for a second process sharing
@@ -718,7 +727,7 @@ func (h *Host) verify(ctx context.Context) {
 // Its rules are replaced in one transaction, so a failure leaves them refusing it.
 // The caller holds the lifecycle lock.
 func (h *Host) reopenStorage(ctx context.Context, a *attached, local []netip.Addr) {
-	if err := checkStorageGuard(ctx, h.nft, a.Kind, a.policy.Storage(), a.gateway.Masked()); err != nil {
+	if err := h.checkGuard(ctx, a.Kind, a.policy.Storage(), a.gateway.Masked()); err != nil {
 		return
 	}
 
@@ -745,6 +754,28 @@ func (a *attached) binding(local []netip.Addr) binding {
 	}
 }
 
+// checkGuard is checkStorageGuard with the node's guest networks read from its
+// bridges' own addresses (WithGuestBridges); one that cannot be read is could-not-tell,
+// and refuses.
+func (h *Host) checkGuard(ctx context.Context, kind Kind, storage []netip.Prefix, guestNet netip.Prefix) error {
+	var guests []netip.Prefix
+
+	if kind != Routed && len(storage) > 0 {
+		for _, name := range h.guestBridges {
+			p, err := h.addrOf(name)
+			if err != nil {
+				return fmt.Errorf("egress: could not read the guest network of bridge %s, which the host's guard may "+
+					"exempt from its storage drop, so whether it keeps guests to their storage network is not "+
+					"known: %w", name, err)
+			}
+
+			guests = append(guests, p.Masked())
+		}
+	}
+
+	return checkStorageGuard(ctx, h.nft, kind, storage, guestNet, guests)
+}
+
 // storageHolds answers whether the host's guard still proves a running guest's
 // storage network. A guest's rules that go back by any path other than Attach (an
 // adoption, a restore, a reinstall) refuse the storage network on Ceph's ports when
@@ -757,7 +788,7 @@ func (h *Host) storageHolds(ctx context.Context, key string, kind Kind, storage 
 		return true
 	}
 
-	if err := checkStorageGuard(ctx, h.nft, kind, storage, guestNet); err != nil {
+	if err := h.checkGuard(ctx, kind, storage, guestNet); err != nil {
 		h.log.Error("the host's guard does not prove a running guest's storage network, so its rules go back "+
 			"refusing it and its home is unreachable until a sweep finds the host converged",
 			"guest", key, "error", err)
@@ -961,7 +992,7 @@ func (h *Host) Attach(ctx context.Context, a Attachment, p *Policy) error {
 			return fmt.Errorf("egress: find the network of %s, which a storage network must not reach: %w", a.Key, err)
 		}
 
-		if err := checkStorageGuard(ctx, h.nft, a.Kind, p.Storage(), gateway.Masked()); err != nil {
+		if err := h.checkGuard(ctx, a.Kind, p.Storage(), gateway.Masked()); err != nil {
 			return err
 		}
 	}

@@ -246,7 +246,7 @@ echo "ok   a candidate does not survive into the next play"
 # it actually publishes and rebuilds the name binary.yml would construct from
 # it. Fetched from 'latest' so it never goes stale, and only checksums.txt,
 # which is a kilobyte rather than the archive's ten megabytes.
-base=https://github.com/junioryono/billet/releases/latest/download
+base=https://github.com/billet-dev/billet/releases/latest/download
 if ! curl -fsSL --max-time 30 --retry 4 --retry-all-errors --retry-delay 3 \
         "$base/checksums.txt" -o "$work/checksums.txt" 2>/dev/null; then
     echo "SKIP release naming — could not reach $base/checksums.txt." \

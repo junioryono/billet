@@ -585,6 +585,33 @@ linters:
             - $gostd
             - github.com/junioryono/billet/internal/config$
 
+        # ONE SSH SERVER, IN ONE PACKAGE (#744, ADR-038). The gateway is a public
+        # listener a stranger reaches before authenticating, so the code that parses
+        # what they send lives in one place a review can hold whole, and nothing else
+        # grows a second way in. A test may dial it as a client. Measured at zero
+        # violations when it went in.
+        sshserver:
+          list-mode: lax
+          files:
+            - "$all"
+            - "!$test"
+            - "!${config-path}/internal/sshattach/**"
+          deny:
+            - pkg: "golang.org/x/crypto/ssh"
+              desc: "SSH is served only by internal/sshattach, the gateway (ADR-038)."
+
+        # THE GATEWAY DECIDES NOTHING OF WHO MAY ATTACH: an Authority the assembly
+        # gives it answers that, so it reaches no ledger, no GitHub client and no node
+        # plane, only the frames it speaks to a guest.
+        sshattach:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/sshattach/**"
+          allow:
+            - $gostd
+            - golang.org/x/crypto/ssh$
+            - github.com/junioryono/billet/internal/relay$
+
         # THE ASSEMBLY IS IMPORTED BY WHAT INVOKES IT, AND NOTHING IT ASSEMBLES.
         # internal/app builds the control plane and the node from a config, so a
         # package below it that imported it would import every role; the binary
@@ -1197,6 +1224,8 @@ linters:
           msg: "Build the rollout coordinator through internal/app (ADR-015)."
         - pattern: '^workspacectl\.New$'
           msg: "Build the workspace controller through internal/app (ADR-015)."
+        - pattern: '^sshattach\.New$'
+          msg: "Build the SSH gateway through internal/app, which gives it the authority that decides who may attach (ADR-015, ADR-038)."
         - pattern: '^alloc\.New$'
           msg: "Build the allocator through internal/app (app.NewAllocator), which charges the control plane's own limits (ADR-015)."
         - pattern: '^state\.Open'
@@ -1317,6 +1346,11 @@ linters:
         linters:
           - forbidigo
         text: 'forbidden because "Build the workspace controller through internal/app'
+
+      - path: (^|/)internal/(app|sshattach)/[^/]+\.go$
+        linters:
+          - forbidigo
+        text: 'forbidden because "Build the SSH gateway through internal/app'
 
       - path: (^|/)internal/(app|nodeclient)/[^/]+\.go$
         linters:

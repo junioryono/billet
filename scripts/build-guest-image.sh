@@ -1781,10 +1781,18 @@ fi
 # BILLET_GUEST_ATTACH_START_BEGIN
 guest_attach_started=""
 guest_attach_hold=""
+guest_attach_ssh_host=""
+guest_attach_ssh_port=""
+guest_attach_ssh_host_key=""
 if [ -x "$GUEST_BILLET" ] && guest_attach=$(fetch guest-attach 2>/dev/null) && [ "$guest_attach" = 1 ]; then
 	if systemctl start --no-block billet-guest-attach.service 2>/dev/null; then
 		guest_attach_started=1
 		guest_attach_hold=$(fetch guest-attach-hold 2>/dev/null) || guest_attach_hold=""
+		# WHERE THE JOB'S TRIGGERING USER REACHES THIS VM OVER SSH (#744), on a tier that
+		# lets them; absent on every other, which prints the operator's way in alone.
+		guest_attach_ssh_host=$(fetch guest-attach-ssh-host 2>/dev/null) || guest_attach_ssh_host=""
+		guest_attach_ssh_port=$(fetch guest-attach-ssh-port 2>/dev/null) || guest_attach_ssh_port=""
+		guest_attach_ssh_host_key=$(fetch guest-attach-ssh-host-key 2>/dev/null) || guest_attach_ssh_host_key=""
 		log "started the terminal server"
 	else
 		log "the terminal server did not start, so this job cannot be attached to"
@@ -2650,6 +2658,11 @@ if [ -n "$guest_attach_started" ] && [ -x "$GUEST_ATTACH_HOOK" ]; then
 	runner_env+=("ACTIONS_RUNNER_HOOK_JOB_STARTED=$GUEST_ATTACH_HOOK")
 	if [ -n "$guest_attach_hold" ]; then
 		runner_env+=("BILLET_ATTACH_HOLD=$guest_attach_hold")
+	fi
+	# ALL THREE OR NONE: a command missing its port or its key is one a user cannot check.
+	if [ -n "$guest_attach_ssh_host" ] && [ -n "$guest_attach_ssh_port" ] && [ -n "$guest_attach_ssh_host_key" ]; then
+		runner_env+=("BILLET_ATTACH_SSH_HOST=$guest_attach_ssh_host" "BILLET_ATTACH_SSH_PORT=$guest_attach_ssh_port"
+			"BILLET_ATTACH_SSH_HOST_KEY=$guest_attach_ssh_host_key")
 	fi
 fi
 # BILLET_GUEST_ATTACH_HOOK_END

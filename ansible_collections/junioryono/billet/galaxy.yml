@@ -8,8 +8,8 @@ authors:
 description: Provision Billet runner hosts and reusable development gateways.
 license:
   - Apache-2.0
-repository: https://github.com/junioryono/billet
-issues: https://github.com/junioryono/billet/issues
+repository: https://github.com/billet-dev/billet
+issues: https://github.com/billet-dev/billet/issues
 tags:
   - ci
   - github

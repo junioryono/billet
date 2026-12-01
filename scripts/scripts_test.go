@@ -646,7 +646,7 @@ func TestReleaseMetadataMustMatchTheTag(t *testing.T) {
 		// action the ref pins the collection a converge runs: a README inside an
 		// immutable tag still saying @main would run main's roles that day.
 		{name: "fleet action still pinned to main", tag: "v0.4.3", collectionVersion: "0.4.3", actionVersion: "v0.4.3", moduleRef: "v0.4.3", fleetRef: "main", wantOutput: "expected @v0.4.3"},
-		{name: "fleet action undocumented", tag: "v0.4.3", collectionVersion: "0.4.3", actionVersion: "v0.4.3", moduleRef: "v0.4.3", fleetRef: "", wantOutput: "no documented uses: junioryono/billet/actions/converge-fleet@"},
+		{name: "fleet action undocumented", tag: "v0.4.3", collectionVersion: "0.4.3", actionVersion: "v0.4.3", moduleRef: "v0.4.3", fleetRef: "", wantOutput: "no documented uses: billet-dev/billet/actions/converge-fleet@"},
 		// A QUOTED SPELLING IS THE SAME REFERENCE: YAML reads `uses: "x@main"` as
 		// x@main, so the gate must too, or a quoted line still naming main ships.
 		{name: "quoted fleet action still pinned to main", tag: "v0.4.3", collectionVersion: "0.4.3", actionVersion: "v0.4.3", moduleRef: "v0.4.3", fleetRef: `"main"`, wantOutput: "expected @v0.4.3"},
@@ -672,7 +672,7 @@ func TestReleaseMetadataMustMatchTheTag(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(collection, "galaxy.yml"), []byte("version: "+tc.collectionVersion+"\n"), 0o600); err != nil {
 				t.Fatalf("write galaxy metadata: %v", err)
 			}
-			actionBody := fmt.Sprintf("  uses: junioryono/billet/actions/one@%s\n  uses: junioryono/billet/actions/two@%s\n  uses: junioryono/billet/actions/three@%s\n", tc.actionVersion, tc.actionVersion, tc.actionVersion)
+			actionBody := fmt.Sprintf("  uses: billet-dev/billet/actions/one@%s\n  uses: billet-dev/billet/actions/two@%s\n  uses: billet-dev/billet/actions/three@%s\n", tc.actionVersion, tc.actionVersion, tc.actionVersion)
 			if err := os.WriteFile(filepath.Join(actions, "action.yml"), []byte(actionBody), 0o600); err != nil {
 				t.Fatalf("write action metadata: %v", err)
 			}
@@ -683,7 +683,7 @@ func TestReleaseMetadataMustMatchTheTag(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(module, "versions.tf"), []byte("terraform {}\n"), 0o600); err != nil {
 				t.Fatalf("write module versions: %v", err)
 			}
-			readme := fmt.Sprintf("  source = \"github.com/junioryono/billet//terraform/modules/billet?ref=%s\"\n", tc.moduleRef)
+			readme := fmt.Sprintf("  source = \"github.com/billet-dev/billet//terraform/modules/billet?ref=%s\"\n", tc.moduleRef)
 			if err := os.WriteFile(filepath.Join(module, "README.md"), []byte(readme), 0o600); err != nil {
 				t.Fatalf("write module readme: %v", err)
 			}
@@ -693,9 +693,9 @@ func TestReleaseMetadataMustMatchTheTag(t *testing.T) {
 					t.Fatalf("create fleet action directory: %v", err)
 				}
 				// A fleetRef wrapped in quotes renders the quoted YAML spelling.
-				usage := "- uses: junioryono/billet/actions/converge-fleet@" + tc.fleetRef + "\n"
+				usage := "- uses: billet-dev/billet/actions/converge-fleet@" + tc.fleetRef + "\n"
 				if strings.HasPrefix(tc.fleetRef, `"`) {
-					usage = `- uses: "junioryono/billet/actions/converge-fleet@` + strings.Trim(tc.fleetRef, `"`) + `"` + "\n"
+					usage = `- uses: "billet-dev/billet/actions/converge-fleet@` + strings.Trim(tc.fleetRef, `"`) + `"` + "\n"
 				}
 				if err := os.WriteFile(filepath.Join(fleet, "README.md"), []byte(usage), 0o600); err != nil {
 					t.Fatalf("write fleet action readme: %v", err)
