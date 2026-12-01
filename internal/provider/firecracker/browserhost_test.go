@@ -407,6 +407,7 @@ func TestARecordOfTwoOwnersIsNoSessions(t *testing.T) {
 		"another session":          {Browser: strings.Repeat("b", 32), Workspace: &workspaceRecord{WorkspaceID: session}},
 		"a namespace of another's": {Browser: session, Workspace: &workspaceRecord{WorkspaceID: strings.Repeat("b", 32)}},
 		"no namespace":             {Browser: session},
+		"a namespace of no one's":  {Browser: session, Workspace: &workspaceRecord{}},
 		"a checkout":               {Browser: session, Workspace: &workspaceRecord{WorkspaceID: session}, Checkout: "vol"},
 	} {
 		if sessionsFork(res, session) {

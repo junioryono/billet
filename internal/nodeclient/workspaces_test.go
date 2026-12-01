@@ -2,6 +2,7 @@ package nodeclient
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -175,7 +176,8 @@ func TestABrowserSessionIsStartedOnlyOnTheWireThatCarriesIt(t *testing.T) {
 
 	older := &workspaceCompute{}
 	if res := execute(t.Context(), older, launch, false, nodeapi.VersionBrowserSessions-1); res.OK ||
-		!strings.Contains(res.Error, "needs protocol") || len(older.asked) != 0 {
+		!strings.Contains(res.Error, fmt.Sprintf("needs protocol %d", nodeapi.VersionBrowserSessions)) ||
+		len(older.asked) != 0 {
 		t.Errorf("on wire %d a browser launch answered %+v after asking the runtime %v",
 			nodeapi.VersionBrowserSessions-1, res, older.asked)
 	}

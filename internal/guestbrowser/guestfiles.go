@@ -56,12 +56,6 @@ func proveUnique(path string, owner uint32) error {
 	return nil
 }
 
-// trusted answers whether dir is an absolute path whose every directory from / down,
-// links refused, root or owner owns (owner is root but in tests) and no other account
-// may write: a directory another account could write is one whose names the engine, as
-// root, would believe, remove or give away on its say. A world-writable directory with
-// its sticky bit set, as /tmp, may be on the way, since no one may replace another's
-// names in it, but never dir itself.
 // shownNoProof is whether a proof's open failed on what the name is, not on reading it:
 // nothing there, not a regular file, a link, or a pseudo-filesystem's.
 func shownNoProof(err error) bool {
@@ -72,6 +66,12 @@ func shownNoProof(err error) bool {
 // errUntrustedDir is trusted's refusal of what it read, apart from a read that failed.
 var errUntrustedDir = errors.New("not a directory the engine trusts")
 
+// trusted answers whether dir is an absolute path whose every directory from / down,
+// links refused, root or owner owns (owner is root but in tests) and no other account
+// may write: a directory another account could write is one whose names the engine, as
+// root, would believe, remove or give away on its say. A world-writable directory with
+// its sticky bit set, as /tmp, may be on the way, since no one may replace another's
+// names in it, but never dir itself.
 func trusted(dir string, owner uint32) error {
 	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
 		return errors.New("guestbrowser: the state directory is not a clean absolute path")
