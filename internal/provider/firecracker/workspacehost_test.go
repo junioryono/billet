@@ -1279,6 +1279,54 @@ func TestAForkNeverRecordedReleasedIsRestoredAfresh(t *testing.T) {
 	}
 }
 
+// A FORK ALREADY GIVEN ITS CHECKOUT AND NEVER RECORDED PROVED UNIQUE, as an earlier
+// billet left one, is refused its checkout again, and left running for recovery, since
+// its guest may have written to it.
+func TestAnAttachedForkNeverProvedIsRefusedAndLeftRunning(t *testing.T) {
+	t.Parallel()
+
+	h, _ := checkoutHarness(t)
+	want := publishWorkspaceGolden(t, h)
+	j := h.p.jailFor(theInstance)
+
+	if _, err := launchWorkspace(t, h, aCheckoutSpec(t), want); err != nil {
+		t.Fatalf("LaunchWorkspace: %v", err)
+	}
+
+	if res, err := resourcesOf(j); err != nil || res.CheckoutDevice == "" {
+		t.Fatalf("a launched fork's record holds no attachment (%v)", err)
+	}
+
+	for name, change := range map[string]func(*resources){
+		"never recorded proved":   func(res *resources) { res.Unique = nil },
+		"never recorded released": func(res *resources) { res.Released = false },
+	} {
+		res, err := resourcesOf(j)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		kept := res
+		change(&res)
+
+		if err := h.p.writeResources(j, res); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := h.p.LaunchWorkspace(t.Context(), aCheckoutSpec(t), "gold-1", want); !errors.Is(err, errNeverProved) {
+			t.Fatalf("a re-ask of an attached fork %s = %v, want it refused", name, err)
+		}
+
+		if inst, found, err := h.p.Find(t.Context(), theInstance); err != nil || !found || !inst.Running {
+			t.Fatalf("after the re-ask the attached fork %s is found %t (%v), want it left running", name, found, err)
+		}
+
+		if err := h.p.writeResources(j, kept); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // EVERY MAP AND UNMAP OF A CHECKOUT IS MADE UNDER ITS HOST-WIDE LOCK, so two leases'
 // unmaps of one image never both read one device number.
 func TestEveryMapAndUnmapOfACheckoutHoldsItsLock(t *testing.T) {

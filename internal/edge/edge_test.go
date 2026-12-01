@@ -52,14 +52,203 @@ type memStore struct {
 	readErr   error
 	createErr error
 	created   int
+	// links is each linked subject's GitHub account, by issuer and subject, and
+	// linkErr and linkReadErr make writing and reading one fail.
+	links       map[[2]string]GitHubLink
+	linkErr     error
+	linkReadErr error
+	// beforeWrite, when set, runs as a link or an unlink reaches the store, before
+	// it judges anything: what lands between the edge's checks and the ledger's.
+	beforeWrite func()
+	// afterRead, when set, runs once as the next read of a session returns: what
+	// lands between a request reading its row and building its grant.
+	afterRead func()
+	// onRead, when set, runs as every read of the session whose token hash it names
+	// returns.
+	onRead struct {
+		hash string
+		run  func()
+	}
+	// linkAppliedErr, when set, is answered by a link after it was applied, as a
+	// commit whose answer was lost is.
+	linkAppliedErr error
+	// endErr, when set, is answered by every End, and endFails by an End of the
+	// sessions it names.
+	endErr   error
+	endFails map[string]bool
+	// beforeEnd, when set, runs once as the next End begins, outside the lock: what
+	// lands while an end is being written.
+	beforeEnd func()
+	// unlinkAppliedErr, when set, is answered by an unlink after it was applied.
+	unlinkAppliedErr error
+	// duringCreate, when set, runs once as the next session write begins, with
+	// the store's lock held: what passes while the ledger writes.
+	duringCreate func()
+	// unlinks and linksAsked count the unlinks and links asked of the store.
+	unlinks, linksAsked int
 	// endHook, when set, runs as an end begins, outside the lock: where a test
 	// holds a ledger write open; createHook runs as a create returns, outside it.
 	endHook    func()
 	createHook func()
+	readCount  int
+}
+
+// reads is how many times a session was read.
+func (m *memStore) reads() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	return m.readCount
 }
 
 func newMemStore(now func() time.Time) *memStore {
-	return &memStore{byHash: map[string]*Session{}, byID: map[string]*Session{}, now: now}
+	return &memStore{byHash: map[string]*Session{}, byID: map[string]*Session{}, now: now,
+		links: map[[2]string]GitHubLink{}}
+}
+
+// CreateLinked answers as the ledger does: the session written carrying its
+// subject's link, read with it.
+func (m *memStore) CreateLinked(_ context.Context, n NewSession) (GitHubLink, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.linkReadErr != nil {
+		return GitHubLink{}, m.linkReadErr
+	}
+	link := m.links[[2]string{n.Issuer, n.Subject}]
+	if err := m.createLocked(n); err != nil {
+		return GitHubLink{}, err
+	}
+	m.byID[n.ID].Linked = link
+
+	return link, nil
+}
+
+// Link answers as the ledger does: one GitHub account to one subject of an
+// issuer, only from a standing session of that subject an issuer signed in, and
+// the subject's other sessions not carrying it ended.
+func (m *memStore) Link(_ context.Context, l NewLink) (int64, error) {
+	if m.beforeWrite != nil {
+		m.beforeWrite()
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.linksAsked++
+	if m.linkErr != nil {
+		return 0, m.linkErr
+	}
+	if !l.NotAfter.IsZero() && !m.now().Before(l.NotAfter) {
+		return 0, ErrLinkTooLate
+	}
+	// THE SESSION BEFORE THE HOLDER, as the ledger reads them: a session that no
+	// longer stands learns nothing of who holds the account.
+	s, ok := m.byID[l.SessionID]
+	if !ok || s.Kind != webauth.KindOIDC || s.Issuer != l.Issuer || s.Subject != l.Subject || !s.standsAt(m.now()) {
+		return 0, ErrNoSession
+	}
+	for k, v := range m.links {
+		if k[0] == l.Issuer && k[1] != l.Subject && v.ID == l.GitHub.ID {
+			if !l.NotAfter.IsZero() && !m.now().Before(l.NotAfter) {
+				return 0, ErrLinkTooLate
+			}
+
+			return 0, ErrLinkedElsewhere
+		}
+	}
+	// STILL VOUCHED FOR, by a clock read last, as the ledger's transaction ends.
+	if last := m.now(); (!l.NotAfter.IsZero() && !last.Before(l.NotAfter)) || !s.standsAt(last) {
+		if !s.standsAt(last) {
+			return 0, ErrNoSession
+		}
+
+		return 0, ErrLinkTooLate
+	}
+	s.Linked = l.GitHub
+	s.LinkVersion++
+	m.links[[2]string{l.Issuer, l.Subject}] = l.GitHub
+
+	now := m.now()
+	var ended int64
+	for _, o := range m.byID {
+		if o.ID != s.ID && o.Issuer == l.Issuer && o.Subject == l.Subject && o.standsAt(now) &&
+			o.Linked.ID != l.GitHub.ID {
+			o.EndedAt = now
+			ended++
+		}
+		if o.ID != s.ID && o.Issuer == l.Issuer && o.Subject == l.Subject && o.standsAt(now) &&
+			o.Linked.ID == l.GitHub.ID && o.Linked.Login != l.GitHub.Login {
+			o.Linked.Login = l.GitHub.Login
+			o.LinkVersion++
+		}
+	}
+	if m.linkAppliedErr != nil {
+		return 0, m.linkAppliedErr
+	}
+
+	return ended, nil
+}
+
+// Unlink answers as the ledger does: the link gone and every session of the
+// subject ended, or nothing done for a subject with none.
+func (m *memStore) Unlink(_ context.Context, issuer, subject, sessionID string, notAfter time.Time,
+	expect int64,
+) (bool, int64, error) {
+	if m.beforeWrite != nil {
+		m.beforeWrite()
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.unlinks++
+	if m.linkErr != nil {
+		return false, 0, m.linkErr
+	}
+	if expect <= 0 {
+		return false, 0, fmt.Errorf("an unlink names the account it removes, not %d", expect)
+	}
+	if !notAfter.IsZero() && !m.now().Before(notAfter) {
+		return false, 0, ErrLinkTooLate
+	}
+	from, ok := m.byID[sessionID]
+	if !ok || from.Kind != webauth.KindOIDC || from.Issuer != issuer || from.Subject != subject ||
+		!from.standsAt(m.now()) {
+		return false, 0, ErrNoSession
+	}
+	current, ok := m.links[[2]string{issuer, subject}]
+	switch {
+	case ok && current.ID != expect:
+		if !notAfter.IsZero() && !m.now().Before(notAfter) {
+			return false, 0, ErrLinkTooLate
+		}
+
+		return false, 0, ErrLinkChanged
+	case !ok:
+		// NOTHING TO REMOVE is answered only to a request still vouched for, judged
+		// last as the ledger judges it.
+		if !notAfter.IsZero() && !m.now().Before(notAfter) {
+			return false, 0, ErrLinkTooLate
+		}
+
+		return false, 0, nil
+	}
+	if last := m.now(); !notAfter.IsZero() && !last.Before(notAfter) {
+		return false, 0, ErrLinkTooLate
+	} else if !from.standsAt(last) {
+		return false, 0, ErrNoSession
+	}
+	delete(m.links, [2]string{issuer, subject})
+
+	var ended int64
+	for _, s := range m.byID {
+		if s.Issuer == issuer && s.Subject == subject && s.standsAt(m.now()) {
+			s.EndedAt = m.now()
+			ended++
+		}
+	}
+
+	if m.unlinkAppliedErr != nil {
+		return false, 0, m.unlinkAppliedErr
+	}
+
+	return true, ended, nil
 }
 
 func (m *memStore) Create(ctx context.Context, n NewSession) error {
@@ -79,11 +268,23 @@ func (m *memStore) Create(ctx context.Context, n NewSession) error {
 func (m *memStore) create(_ context.Context, n NewSession) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	return m.createLocked(n)
+}
+
+// createLocked writes a session with m.mu held.
+func (m *memStore) createLocked(n NewSession) error {
+	if m.duringCreate != nil {
+		during := m.duringCreate
+		m.duringCreate = nil
+		during()
+	}
 	if m.createErr != nil {
 		return m.createErr
 	}
 	s := &Session{ID: n.ID, CSRFHash: n.CSRFHash, Kind: n.Kind, Issuer: n.Issuer, Subject: n.Subject,
-		SubjectID: n.SubjectID, DisplayName: n.DisplayName, CreatedAt: n.CreatedAt, ExpiresAt: n.ExpiresAt}
+		SubjectID: n.SubjectID, DisplayName: n.DisplayName, CreatedAt: n.CreatedAt, ExpiresAt: n.ExpiresAt,
+		ByAssertion: n.ByAssertion}
 	m.byHash[n.TokenHash], m.byID[n.ID] = s, s
 	m.created++
 
@@ -92,28 +293,56 @@ func (m *memStore) create(_ context.Context, n NewSession) error {
 
 func (m *memStore) Read(_ context.Context, hash string) (Session, error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.readCount++
 	if m.readErr != nil {
+		m.mu.Unlock()
+
 		return Session{}, m.readErr
 	}
 	s, ok := m.byHash[hash]
+	var row Session
+	if ok {
+		row = *s
+	}
+	after := m.afterRead
+	m.afterRead = nil
+	every := m.onRead
+	m.mu.Unlock()
+
+	if after != nil {
+		after()
+	}
+	if every.run != nil && every.hash == hash {
+		every.run()
+	}
 	if !ok {
 		return Session{}, ErrNoSession
 	}
 
-	return *s, nil
+	return row, nil
 }
 
 func (m *memStore) End(_ context.Context, id, _, _ string) (bool, error) {
 	m.mu.Lock()
+	before := m.beforeEnd
+	m.beforeEnd = nil
 	hook := m.endHook
 	m.mu.Unlock()
+	if before != nil {
+		before()
+	}
 	if hook != nil {
 		hook()
 	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.endErr != nil {
+		return false, m.endErr
+	}
+	if m.endFails[id] {
+		return false, errors.New("the ledger is away for this session")
+	}
 	s, ok := m.byID[id]
 	if !ok || !s.EndedAt.IsZero() {
 		return false, nil
@@ -195,6 +424,9 @@ type fakeGitHub struct {
 	gate     chan struct{}
 	// listing, when set, is told each time a listing reaches the gate.
 	listing chan struct{}
+	// stall makes VisibleRepositories wait for its caller's context to end, and
+	// answer what ended it.
+	stall bool
 }
 
 func (f *fakeGitHub) AuthorizeURL(redirect, state, challenge string) string {
@@ -262,10 +494,18 @@ func (f *fakeGitHub) User(context.Context, github.UserToken) (github.SignInUser,
 
 // VisibleRepositories answers for the current access token alone, after the
 // gate opens when one is set.
-func (f *fakeGitHub) VisibleRepositories(_ context.Context, t github.UserToken) ([]string, error) {
+func (f *fakeGitHub) VisibleRepositories(ctx context.Context, t github.UserToken) ([]string, error) {
 	f.mu.Lock()
-	gate, listing := f.gate, f.listing
+	gate, listing, stall := f.gate, f.listing, f.stall
 	f.mu.Unlock()
+	if stall {
+		if listing != nil {
+			listing <- struct{}{}
+		}
+		<-ctx.Done()
+
+		return nil, fmt.Errorf("%w: %w", github.ErrSignInAgain, ctx.Err())
+	}
 	if gate != nil {
 		if listing != nil {
 			listing <- struct{}{}
@@ -355,10 +595,19 @@ func (f *fakeIssuer) Exchange(_ context.Context, code, _, _, nonce string, _ tim
 type whoAPI struct {
 	entered chan struct{}
 	ended   chan struct{}
+	// deadlines is the deadline each held-open request's context had as it
+	// entered, zero for none, and whether it was already over.
+	deadlines chan entry
+}
+
+// entry is what a held-open request's context said as it entered the API.
+type entry struct {
+	deadline time.Time
+	over     bool
 }
 
 func newWhoAPI() *whoAPI {
-	return &whoAPI{entered: make(chan struct{}, 4), ended: make(chan struct{}, 4)}
+	return &whoAPI{entered: make(chan struct{}, 4), ended: make(chan struct{}, 4), deadlines: make(chan entry, 4)}
 }
 
 func (a *whoAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -368,14 +617,21 @@ func (a *whoAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Path == "/api/v1/wait" {
+		deadline, _ := r.Context().Deadline()
+		select {
+		case a.deadlines <- entry{deadline: deadline, over: r.Context().Err() != nil}:
+		default:
+		}
 		a.entered <- struct{}{}
 		<-r.Context().Done()
 		a.ended <- struct{}{}
 
 		return
 	}
+	login, _ := g.Principal.GitHubLogin()
+	id, _ := g.Principal.GitHubID()
 	encodeAnswer(w, map[string]any{"subject": g.Principal.Subject, "kind": g.Principal.Kind,
-		"repositories": g.Scope().Repositories(), "owners": g.Scope().Owners()})
+		"repositories": g.Scope().Repositories(), "owners": g.Scope().Owners(), "github": login, "github_id": id})
 }
 
 type rig struct {
@@ -387,12 +643,19 @@ type rig struct {
 	api    *whoAPI
 	srv    *Server
 	h      http.Handler
+	// browsers are the browsers a test recorded by their session's id.
+	browsers map[string]signedIn
+	// proxy, when set, is an identity-aware proxy's issuer the edge also trusts,
+	// "access", whose people may link GitHub and so whose cookie is never read;
+	// elsewhere is a second, whose grant covers nothing served; plain a third,
+	// whose people do not link, read from the header or the cookie.
+	proxy, elsewhere, plain *tokenIssuer
 }
 
 func newRig(t *testing.T, now func() time.Time) *rig {
 	t.Helper()
 
-	r := &rig{t: t, gh: &fakeGitHub{repos: []string{"acme/api", "globex/x"}},
+	r := &rig{t: t, browsers: map[string]signedIn{}, gh: &fakeGitHub{repos: []string{"acme/api", "globex/x"}},
 		issuer: &fakeIssuer{name: "https://idp.example.com", claims: oidc.Claims{Subject: "u-1", Name: "Ursula"}},
 		api:    newWhoAPI()}
 	if now == nil {
@@ -408,10 +671,21 @@ func newRig(t *testing.T, now func() time.Time) *rig {
 // restart is a new edge over the same store, as a controller restart is: it holds
 // no grant the old one held.
 func (r *rig) restart(ctx context.Context, now func() time.Time) {
+	issuers := []Issuer{{Route: "corp", Verifier: r.issuer, Grant: webauth.NewScope(nil, []string{"acme/infra"})}}
+	if r.proxy != nil {
+		source := &AssertionSource{Header: proxyHeader, Cookie: proxyCookie}
+		issuers = append(issuers,
+			Issuer{Route: "access", Verifier: r.proxy, Grant: webauth.NewScope(nil, []string{"acme/infra"}),
+				Assertion: source, LinkGitHub: true},
+			Issuer{Route: "elsewhere", Verifier: r.elsewhere,
+				Grant: webauth.NewScope(nil, []string{"globex/x"}), Assertion: source},
+			Issuer{Route: "plain", Verifier: r.plain, Grant: webauth.NewScope(nil, []string{"acme/infra"}),
+				Assertion: source})
+	}
+
 	srv, err := New(ctx, Options{Origin: origin, Secure: true, Lifetime: 12 * time.Hour, Recheck: 5 * time.Minute,
-		Served: webauth.NewScope([]string{"acme"}, nil), Store: r.store, GitHub: r.gh,
-		Issuers: []Issuer{{Route: "corp", Verifier: r.issuer, Grant: webauth.NewScope(nil, []string{"acme/infra"})}},
-		API:     r.api, Schema: []byte(`{}`), Now: now, Log: slog.New(slog.DiscardHandler)})
+		Served: webauth.NewScope([]string{"acme"}, nil), Store: r.store, GitHub: r.gh, Issuers: issuers,
+		API: r.api, Schema: []byte(`{}`), Now: now, Log: slog.New(slog.DiscardHandler)})
 	if err != nil {
 		r.t.Fatalf("New: %v", err)
 	}
@@ -1429,7 +1703,7 @@ func TestARestartAsksAGitHubPersonToSignInAgain(t *testing.T) {
 	}
 
 	o := newRig(t, nil)
-	ob := o.signInOIDC(time.Hour)
+	ob := o.signInOIDC()
 	o.restart(t.Context(), o.clock.Now)
 	if rec := o.do(http.MethodGet, "/api/v1/x", ob.send); rec.Code != http.StatusOK ||
 		!strings.Contains(rec.Body.String(), `"acme/infra"`) {
@@ -1437,11 +1711,11 @@ func TestARestartAsksAGitHubPersonToSignInAgain(t *testing.T) {
 	}
 }
 
-func (r *rig) signInOIDC(tokenLife time.Duration) signedIn {
+func (r *rig) signInOIDC() signedIn {
 	r.t.Helper()
 
 	r.issuer.mu.Lock()
-	r.issuer.claims.Expiry = r.clock.Now().Add(tokenLife)
+	r.issuer.claims.Expiry = r.clock.Now().Add(time.Hour)
 	r.issuer.mu.Unlock()
 
 	start := r.do(http.MethodGet, "/auth/oidc/corp/start", nil)
@@ -1465,7 +1739,7 @@ func TestAnIssuersSessionEndsWithItsToken(t *testing.T) {
 	t.Parallel()
 
 	r := newRig(t, nil)
-	b := r.signInOIDC(time.Hour)
+	b := r.signInOIDC()
 	if s := r.store.only(); s.Kind != webauth.KindOIDC || s.Subject != "u-1" || s.Issuer != "https://idp.example.com" ||
 		!s.ExpiresAt.Equal(r.clock.Now().Add(time.Hour)) {
 		t.Errorf("session = %+v; want one ending with the token, in an hour", s)

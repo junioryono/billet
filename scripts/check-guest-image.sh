@@ -1720,7 +1720,7 @@ fi
 
 # NOTHING REACHES A WORKSPACE BUT THROUGH ITS DELIVERY STAGE (#976), first in its branch:
 # an agent without it would mount the checkout and leave what was delivered unread in the
-# metadata, with nothing to refuse it before the fork is made unique (#938).
+# metadata, with nothing to refuse a kind it does not receive.
 if grep -Fq 'if ! receive_deliveries; then' "$AGENT" && grep -Fq 'deliveries=$(fetch deliveries)' "$AGENT"; then
 	pass "the agent receives what is delivered to a workspace at its one stage"
 else

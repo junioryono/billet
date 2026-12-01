@@ -21,6 +21,7 @@ package e2e
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -545,6 +546,9 @@ type stackConfig struct {
 	// edgeListener is what the edge serves on: a test binds it first so its port
 	// is the test's alone.
 	edgeListener net.Listener
+	// edgeIssuerRoots is the only authority an OpenID Connect issuer's
+	// certificate is trusted under: a test's issuer over TLS.
+	edgeIssuerRoots *x509.CertPool
 	// noFirstNode starts no node for a wire stack: its first node is the test's to
 	// start, through whatever is in front of the wire.
 	noFirstNode bool
@@ -694,6 +698,11 @@ func withEdgeGitHub(url string) stackOpt {
 // withEdgeListener serves the edge on a listener the test bound.
 func withEdgeListener(ln net.Listener) stackOpt {
 	return func(c *stackConfig) { c.edgeListener = ln }
+}
+
+// withEdgeIssuerRoots trusts an issuer the test serves over TLS under pool alone.
+func withEdgeIssuerRoots(pool *x509.CertPool) stackOpt {
+	return func(c *stackConfig) { c.edgeIssuerRoots = pool }
 }
 
 // withRetryDisrupted sets retry.disrupted on every tier.
@@ -883,10 +892,11 @@ func newStackIn(t *testing.T, dir string, p *plane, opts ...stackOpt) *stack {
 	}
 
 	steering := &app.Steering{
-		Plane:        sc.plane,
-		Owner:        harnessOwner,
-		EdgeGitHub:   sc.edgeGitHub,
-		EdgeListener: sc.edgeListener,
+		Plane:           sc.plane,
+		Owner:           harnessOwner,
+		EdgeGitHub:      sc.edgeGitHub,
+		EdgeListener:    sc.edgeListener,
+		EdgeIssuerRoots: sc.edgeIssuerRoots,
 		Server: []server.ControlPlaneOption{
 			// Fast, because the sweep rides this tick and a test that waits a minute
 			// for it is a test nobody runs.

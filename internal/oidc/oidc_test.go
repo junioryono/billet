@@ -230,6 +230,118 @@ func TestATokenTheIssuerSignedIsAccepted(t *testing.T) {
 	}
 }
 
+// A TOKEN WITH NO NAME IS SHOWN BY ITS EMAIL, as an identity-aware proxy's is:
+// Cloudflare Access's application token names its person by email alone, its
+// audience a list (developers.cloudflare.com, read 2026-12-01). A name or a
+// preferred username comes first, and the email is kept as the issuer wrote it.
+func TestATokenWithNoNameIsShownByItsEmail(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeIssuer(t)
+	key := rsaKeyOf(t, 2048)
+	f.setKeys(rsaJWK("r1", &key.PublicKey))
+
+	now := time.Now()
+	i := issuerFor(f, Config{Audience: "the-aud-tag"})
+
+	accessShaped := func(edit func(jwt.MapClaims)) string {
+		c := jwt.MapClaims{"iss": f.srv.URL, "aud": []string{"the-aud-tag"}, "email": "mona@example.com",
+			"sub": "7335d417-61da-459d-899c-0a01c76a2f94", "type": "app", "exp": now.Add(time.Hour).Unix(),
+			"iat": now.Unix(), "nbf": now.Unix()}
+		edit(c)
+
+		return sign(t, jwt.SigningMethodRS256, "r1", c, key)
+	}
+
+	for name, tc := range map[string]struct {
+		edit      func(jwt.MapClaims)
+		wantName  string
+		wantEmail string
+	}{
+		"email alone":           {func(jwt.MapClaims) {}, "mona@example.com", "mona@example.com"},
+		"a preferred username":  {func(c jwt.MapClaims) { c["preferred_username"] = "mona" }, "mona", "mona@example.com"},
+		"a name":                {func(c jwt.MapClaims) { c["name"] = "Mona"; c["preferred_username"] = "mona" }, "Mona", "mona@example.com"},
+		"no email":              {func(c jwt.MapClaims) { delete(c, "email") }, "", ""},
+		"an email not a string": {func(c jwt.MapClaims) { c["email"] = 7 }, "", ""},
+		"a name not a string":   {func(c jwt.MapClaims) { c["name"] = []string{"Mona"} }, "mona@example.com", "mona@example.com"},
+	} {
+		c, err := i.Verify(t.Context(), accessShaped(tc.edit), now)
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		if c.Subject != "7335d417-61da-459d-899c-0a01c76a2f94" || c.Name != tc.wantName || c.Email != tc.wantEmail {
+			t.Errorf("%s: claims = %+v, want name %q and email %q", name, c, tc.wantName, tc.wantEmail)
+		}
+	}
+}
+
+// A SERVICE TOKEN NAMES NOBODY: Access writes "sub": "" and the token's client id
+// in common_name for one (developers.cloudflare.com, read 2026-12-01), and a
+// token without a subject is refused, never could-not-tell.
+func TestATokenWithAnEmptySubjectIsRefused(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeIssuer(t)
+	key := rsaKeyOf(t, 2048)
+	f.setKeys(rsaJWK("r1", &key.PublicKey))
+
+	now := time.Now()
+	i := issuerFor(f, Config{Audience: "the-aud-tag"})
+
+	raw := sign(t, jwt.SigningMethodRS256, "r1", jwt.MapClaims{"iss": f.srv.URL, "aud": []string{"the-aud-tag"},
+		"sub": "", "common_name": "e367826f93b8d71185e03fe518aff3b4.access", "type": "app",
+		"exp": now.Add(time.Hour).Unix(), "iat": now.Unix()}, key)
+
+	if _, err := i.Verify(t.Context(), raw, now); !errors.Is(err, ErrRefused) || errors.Is(err, ErrUnavailable) {
+		t.Fatalf("a service token's empty subject: %v, want ErrRefused alone", err)
+	}
+
+	// THE LONGEST SUBJECT AN ISSUER MAY MAKE is 255 characters, counted as SQL's
+	// length counts them, so a subject of several-byte characters is judged as the
+	// ledger's migration judges it: 255 accepted, 256 refused.
+	for sub, want := range map[string]bool{
+		strings.Repeat("s", 255): true, strings.Repeat("s", 256): false,
+		strings.Repeat("é", 255): true, strings.Repeat("é", 256): false,
+		"u-1\x00u-2": false,
+	} {
+		raw := sign(t, jwt.SigningMethodRS256, "r1", jwt.MapClaims{"iss": f.srv.URL, "aud": []string{"the-aud-tag"},
+			"sub": sub, "exp": now.Add(time.Hour).Unix(), "iat": now.Unix()}, key)
+		_, err := i.Verify(t.Context(), raw, now)
+		if (err == nil) != want || (err != nil && !errors.Is(err, ErrRefused)) {
+			t.Errorf("a subject of %d bytes: %v; want accepted %v", len(sub), err, want)
+		}
+	}
+}
+
+// AN ISSUER IS TRUSTED UNDER THE ROOTS IT IS GIVEN, AND ONLY THOSE: the client
+// New builds itself, not one a test swapped in, reaches an issuer whose
+// certificate the given pool holds, and the system's roots, which hold no test
+// certificate, make the same issuer could-not-tell.
+func TestAnIssuerIsTrustedUnderTheRootsItIsGiven(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeIssuer(t)
+	key := rsaKeyOf(t, 2048)
+	f.setKeys(rsaJWK("r1", &key.PublicKey))
+
+	now := time.Now()
+	raw := sign(t, jwt.SigningMethodRS256, "r1", claimsAt(f, now), key)
+
+	pool := x509.NewCertPool()
+	pool.AddCert(f.srv.Certificate())
+
+	trusted := New(Config{Issuer: f.srv.URL, Audience: "billet", RootCAs: pool})
+	if c, err := trusted.Verify(t.Context(), raw, now); err != nil || c.Subject != "octocat" {
+		t.Fatalf("under the roots it was given: %+v, %v", c, err)
+	}
+
+	system := New(Config{Issuer: f.srv.URL, Audience: "billet"})
+	if _, err := system.Verify(t.Context(), raw, now); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("under the system's roots: %v, want ErrUnavailable", err)
+	}
+}
+
 // EVERY TOKEN THIS ISSUER DOES NOT VOUCH FOR IS REFUSED, each for its own reason,
 // and never read as could-not-tell.
 func TestATokenTheIssuerDoesNotVouchForIsRefused(t *testing.T) {

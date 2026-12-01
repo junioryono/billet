@@ -290,6 +290,25 @@ server:
   #       client_secret_env: BILLET_OIDC_SECRET
   #       required_claim: {name: groups, value: ci-readers}
   #       grant: {owners: [acme], repositories: []}
+  #     # An identity-aware proxy in front of the edge, here Cloudflare Access:
+  #     # its team domain is the issuer and the application's AUD tag the
+  #     # audience. A person signs in at /auth/oidc/access/start from the token
+  #     # the proxy puts on every request, and each later request of the session
+  #     # must carry one for the same person. link_github lets them link their
+  #     # GitHub account once, through the sign-in App above.
+  #     - name: access
+  #       issuer: https://acme.cloudflareaccess.com
+  #       audience: 4714c1358e65fe4b408ad6d432a5f878f08194bdb4752441fd56faefa9b2b6f2
+  #       assertion: {header: Cf-Access-Jwt-Assertion}  # cookie: CF_Authorization only without link_github
+  #       link_github: true
+  #       grant: {owners: [acme]}
+  #   # A workspace's previews (ADR-040): each preview port of each workspace at
+  #   # p<port>-<workspace id>.<domain>, its owner's alone, on a domain that shares
+  #   # no site with public_url and belongs on the Public Suffix List, with its
+  #   # wildcard certificate. See docs/operating/edge.md.
+  #   previews:
+  #     domain: previews-acme.net
+  #     tls: {cert_file: /etc/billet/previews.crt, key_file: /etc/billet/previews.key}
   #   # The edge's own authorisation server and MCP endpoint (ADR-041): a person
   #   # signed in with GitHub approves `billet ws` or an MCP client, which then acts
   #   # on that person's own workspaces. Absent, none of its routes exist. Needs

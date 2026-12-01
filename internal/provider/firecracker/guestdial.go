@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/junioryono/billet/internal/guesthold"
 	"github.com/junioryono/billet/internal/provider"
 )
 
@@ -48,6 +49,12 @@ func (p *Provider) DialGuest(ctx context.Context, instance string, port int) (io
 		return nil, fmt.Errorf("firecracker: read what %s was allocated: %w", instance, err)
 	}
 
+	// A WORKSPACE'S FORK IS REACHED AT ITS HOLD ALONE until it is recorded proved unique
+	// and released (#938): before then whatever listens in it is its golden's, resumed.
+	if err := reachable(res, port); err != nil {
+		return nil, fmt.Errorf("firecracker: %s: %w", instance, err)
+	}
+
 	var d net.Dialer
 
 	conn, err := d.DialContext(ctx, "unix", j.vsockPath())
@@ -63,6 +70,18 @@ func (p *Provider) DialGuest(ctx context.Context, instance string, port int) (io
 	}
 
 	return stream, nil
+}
+
+// reachable refuses a port of a workspace's fork other than its hold's until the fork
+// is recorded proved unique and released. A guest that is no workspace's is not
+// restored by a workspace's launch, and is reached as it was.
+func reachable(res resources, port int) error {
+	if res.Workspace == nil || port == guesthold.Port || (res.Released && res.Unique.proved()) {
+		return nil
+	}
+
+	return fmt.Errorf("%w: a workspace's fork not yet recorded proved unique and released is reached at its "+
+		"hold only", provider.ErrWorkspaceNotRunning)
 }
 
 // vsockStream is a vsock connection once its handshake is done: what the handshake's buffer

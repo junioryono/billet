@@ -148,9 +148,11 @@ type WorkspaceCommand struct {
 	// Deliveries are what is handed to a workspace's guest at its delivery stage, the
 	// one place a credential or a secret reaches it (#976): a credential home and model
 	// credentials (#513), a repository token (#1001), workspace secrets (#1008). Each
-	// kind's issue adds its own fields to WorkspaceDelivery. A node refuses a start
-	// naming any until a fork is made unique before it runs (#938), since what one fork
-	// is given every fork of its golden could read; the controller sends none.
+	// kind's issue adds its own fields to WorkspaceDelivery, and its delivery to the
+	// guest only after the fork is recorded proved unique and released (#938), since what
+	// a fork is given before then every fork of its golden could read. No kind is defined
+	// yet: the plane, the node and the guest each refuse any, and the controller sends
+	// none.
 	Deliveries []WorkspaceDelivery `json:"deliveries,omitempty"`
 }
 

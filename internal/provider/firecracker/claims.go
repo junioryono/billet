@@ -13,6 +13,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/guesthold"
 )
 
 // A microVM needs things that are scarce on a host rather than derivable from its
@@ -503,9 +504,17 @@ type uniqueRecord struct {
 	Docker    string `json:"docker"`
 }
 
-// proved reports whether u is a whole proof: present, every digest in it.
+// proved reports whether u is a whole proof: present, every digest in it as the hold
+// writes one.
 func (u *uniqueRecord) proved() bool {
-	return u != nil && u.MachineID != "" && u.HostKeys != "" && u.Hostname != "" && u.Docker != ""
+	if u == nil {
+		return false
+	}
+
+	_, err := guesthold.ParseIdentity(guesthold.Identity{MachineID: u.MachineID, HostKeys: u.HostKeys,
+		Hostname: u.Hostname, Docker: u.Docker}.String())
+
+	return err == nil
 }
 
 // claimResources takes everything the host allocates for one microVM and records it

@@ -69,15 +69,16 @@ func (r *Runner) WorkspaceCommand(
 		return res
 	}
 
-	// NOTHING IS DELIVERED TO A FORK NOT MADE UNIQUE (#938): every fork of a golden
-	// resumes the same memory, so what one is given before it is made unique another
-	// could read. Refused when the command is taken, before any answer a start gives
-	// itself (a resume or a launch found running), and answered neither, since nothing
-	// was asked of the backend to say what is there. The guest's delivery stage refuses
-	// too.
+	// A DELIVERY OF A KIND NOTHING DEFINES is refused: each kind's issue defines its own,
+	// delivered only once the fork is recorded proved unique and released (#938), since
+	// every fork of a golden resumes the same memory and what one is given before then
+	// another could read; none is defined yet. Refused when the command is taken, before
+	// any answer a start gives itself (a resume or a launch found running), and answered
+	// neither, since nothing was asked of the backend to say what is there. The guest's
+	// delivery stage refuses too.
 	if len(cmd.Deliveries) > 0 {
-		res.Error = fmt.Sprintf("the command delivers %d things to the workspace, and nothing is delivered "+
-			"until a fork is made unique before it runs (#938)", len(cmd.Deliveries))
+		res.Error = fmt.Sprintf("the command delivers %d things to the workspace, of a kind no delivery is "+
+			"defined for yet", len(cmd.Deliveries))
 
 		return res
 	}

@@ -343,6 +343,95 @@ func TestPresentedCookiesAndTheOrigin(t *testing.T) {
 	}
 }
 
+// A PROXY'S ASSERTION IS ITS HEADER'S ONE VALUE, else the one cookie, never a
+// mix: the header wins over any cookie, the cookie is read only when no header
+// came, and two of either, or an empty one, is unreadable rather than resolved.
+func TestAProxysAssertionIsOneHeaderElseOneCookie(t *testing.T) {
+	t.Parallel()
+
+	const header, cookie = "Cf-Access-Jwt-Assertion", "CF_Authorization"
+
+	for name, tc := range map[string]struct {
+		headers []string
+		cookies string
+		named   string
+		want    string
+		found   AssertionFound
+	}{
+		"nothing":                       {nil, "", cookie, "", AssertionNone},
+		"the header":                    {[]string{"h.e.ader"}, "", cookie, "h.e.ader", AssertionOne},
+		"the header, padded":            {[]string{" h.e.ader "}, "", cookie, "h.e.ader", AssertionOne},
+		"the header twice":              {[]string{"h.1", "h.2"}, "", cookie, "", AssertionUnreadable},
+		"the header empty":              {[]string{" "}, "", cookie, "", AssertionUnreadable},
+		"the header twice, folded":      {[]string{"h.1, h.2"}, "", cookie, "", AssertionUnreadable},
+		"the header beside a cookie":    {[]string{"h.e.ader"}, "CF_Authorization=c.oo.kie", cookie, "h.e.ader", AssertionOne},
+		"the header twice, a cookie":    {[]string{"h.1", "h.2"}, "CF_Authorization=c.oo.kie", cookie, "", AssertionUnreadable},
+		"the cookie":                    {nil, "CF_Authorization=c.oo.kie", cookie, "c.oo.kie", AssertionOne},
+		"the cookie twice":              {nil, "CF_Authorization=c.1; CF_Authorization=c.2", cookie, "", AssertionUnreadable},
+		"the cookie malformed":          {nil, `CF_Authorization="c.1`, cookie, "", AssertionUnreadable},
+		"the cookie, none named":        {nil, "CF_Authorization=c.oo.kie", "", "", AssertionNone},
+		"another cookie":                {nil, "cf_authorization=c.oo.kie", cookie, "", AssertionNone},
+		"the header named in lowercase": {[]string{"h.e.ader"}, "", cookie, "h.e.ader", AssertionOne},
+	} {
+		r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", http.NoBody)
+		for _, h := range tc.headers {
+			r.Header.Add(header, h)
+		}
+		if tc.cookies != "" {
+			r.Header.Set("Cookie", tc.cookies)
+		}
+
+		named := header
+		if name == "the header named in lowercase" {
+			named = strings.ToLower(header)
+		}
+		got, found := Assertion(r, named, tc.named)
+		if got != tc.want || found != tc.found {
+			t.Errorf("%s: Assertion = %q, %v; want %q, %v", name, got, found, tc.want, tc.found)
+		}
+	}
+}
+
+// THE GITHUB PERSON A REQUEST COUNTS AS: a GitHub person themselves, an issuer's
+// subject by the account it linked, and nobody otherwise, never a guess. An id
+// is a positive decimal written plainly, and a GitHub person's row never lends
+// its link.
+func TestAPrincipalCountsAsOneGitHubPersonOrNone(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		p       Principal
+		id      int64
+		idOK    bool
+		login   string
+		loginOK bool
+	}{
+		"a GitHub person": {Principal{Kind: KindGitHub, Subject: "octocat", SubjectID: "1001"}, 1001, true,
+			"octocat", true},
+		"a GitHub person from before ids were kept": {Principal{Kind: KindGitHub, Subject: "octocat"}, 0, false,
+			"", false},
+		"a GitHub person with a link on the side": {Principal{Kind: KindGitHub, Subject: "octocat",
+			SubjectID: "1001", LinkedID: "2002", LinkedLogin: "hubot"}, 1001, true, "octocat", true},
+		"a linked issuer's subject": {Principal{Kind: KindOIDC, Subject: "u-1", LinkedID: "1001",
+			LinkedLogin: "octocat"}, 1001, true, "octocat", true},
+		"an unlinked issuer's subject": {Principal{Kind: KindOIDC, Subject: "u-1", SubjectID: "1001"}, 0, false,
+			"", false},
+		"a padded id":         {Principal{Kind: KindOIDC, LinkedID: "01001", LinkedLogin: "octocat"}, 0, false, "", false},
+		"a signed id":         {Principal{Kind: KindOIDC, LinkedID: "+1001", LinkedLogin: "octocat"}, 0, false, "", false},
+		"a zero id":           {Principal{Kind: KindOIDC, LinkedID: "0", LinkedLogin: "octocat"}, 0, false, "", false},
+		"a negative id":       {Principal{Kind: KindOIDC, LinkedID: "-7", LinkedLogin: "octocat"}, 0, false, "", false},
+		"an id with no login": {Principal{Kind: KindOIDC, LinkedID: "1001"}, 1001, true, "", false},
+		"nobody":              {Principal{}, 0, false, "", false},
+	} {
+		id, idOK := tc.p.GitHubID()
+		login, loginOK := tc.p.GitHubLogin()
+		if id != tc.id || idOK != tc.idOK || login != tc.login || loginOK != tc.loginOK {
+			t.Errorf("%s: GitHubID = %d, %v; GitHubLogin = %q, %v; want %d, %v and %q, %v", name, id, idOK, login,
+				loginOK, tc.id, tc.idOK, tc.login, tc.loginOK)
+		}
+	}
+}
+
 // secretFor is a new secret, the test failing if one cannot be drawn.
 func secretFor(t *testing.T) Secret {
 	t.Helper()
