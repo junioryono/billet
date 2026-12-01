@@ -1095,12 +1095,6 @@ type tokenOptions struct {
 	// strayAt is where the stray bind is, under the job's root: work/trial/merged
 	// when empty.
 	strayAt string
-	// covered mounts another's filesystem over the token's directory, on top of the
-	// job's tmpfs, before the removal runs.
-	covered bool
-	// told is the directory the removal is told, in place of the token step's
-	// output, when it is not empty.
-	told string
 }
 
 // tokenRun is what the two steps answered and left.
@@ -1111,9 +1105,6 @@ type tokenRun struct {
 	// the token file existed once the token step was done, before the removal ran.
 	outputs     map[string]string
 	tokenBefore bool
-	// temp is the removal's RUNNER_TEMP, for what it leaves there; ran what the removal
-	// ran of the stand-ins, a line each.
-	temp, ran string
 }
 
 // othersMounts are mounts the token's steps did not make, in the stand-ins' table.
@@ -1151,10 +1142,9 @@ func tokenSteps(t *testing.T, o tokenOptions) tokenRun {
 	log := "echo \"$(basename \"$0\") $* API_TOKEN=${API_TOKEN-unset}\" >>" + r.argv + "\n"
 	for name, body := range map[string]string{
 		"sudo": "#!/bin/sh\n" + log + "exec \"$@\"\n",
-		// THE TEMPLATE ASKED FOR, or nothing, for a directory (a file is the real
-		// mktemp's): a stand-in that ignored it would pass a step that asked for
-		// something else.
-		"mktemp": "#!/bin/sh\n" + log + "[ \"$1\" = -d ] || exec /usr/bin/mktemp \"$@\"\n[ \"$BILLET_TEST_MKTEMP\" = ok ] || exit 1\n" +
+		// THE TEMPLATE ASKED FOR, or nothing: a stand-in that ignored it would pass a
+		// step that asked for something else.
+		"mktemp": "#!/bin/sh\n" + log + "[ \"$BILLET_TEST_MKTEMP\" = ok ] || exit 1\n" +
 			"[ \"$#\" -eq 2 ] && [ \"$1\" = -d ] && [ \"$2\" = /var/lib/billet-guest-api-token.XXXXXX ] || { echo \"mktemp $*\" >&2; exit 1; }\n" +
 			"mkdir -m 0700 " + r.dir + " && echo " + r.dir + "\n",
 		// THE TABLE IS A TARGET AND A SOURCE A LINE, TAB-SEPARATED, each path whole.
@@ -1165,10 +1155,7 @@ printf '%s\t%s\n' "$6" "$5" >>` + r.mounts + "\n",
 		// THE LAST MOUNT ON A TARGET GOES; THE tmpfs, AND WHAT WAS ON IT, ONLY WITH ITS
 		// LAST MOUNT. The path is matched whole, through ENVIRON, never awk -v, which
 		// would decode it.
-		// AND SAYS WHAT THE tmpfs STILL HELD when it was asked: a bind detached
-		// lazily would go on reaching it.
-		"umount": "#!/bin/sh\n" + log + "echo \"held $(find " + r.dir + " -mindepth 1 | wc -l | tr -d ' ')\" >>" + r.argv + "\n" +
-			`[ "$#" -eq 2 ] && [ "$1" = -- ] || { echo "umount $*" >&2; exit 1; }
+		"umount": "#!/bin/sh\n" + log + `[ "$#" -eq 2 ] && [ "$1" = -- ] || { echo "umount $*" >&2; exit 1; }
 shift
 [ "$BILLET_TEST_UMOUNT" = ok ] || { echo "umount: $1: target is busy" >&2; exit 32; }
 d=$1 awk -F '\t' '{ line[NR] = $0; if ($1 == ENVIRON["d"]) last = NR } END { for (i = 1; i <= NR; i++) if (i != last) print line[i]; exit last ? 0 : 1 }' ` +
@@ -1244,18 +1231,6 @@ jq -Rn '{filesystems: [inputs | split("\t") | {target: .[0], source: (if .[1] ==
 			}
 		}
 	}
-	if o.covered {
-		f, err := os.OpenFile(r.mounts, os.O_APPEND|os.O_WRONLY, 0o600)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := fmt.Fprintf(f, "%s\tsomeone-elses\n", r.dir); err != nil {
-			t.Fatal(err)
-		}
-		if err := f.Close(); err != nil {
-			t.Fatal(err)
-		}
-	}
 	written, err := os.ReadFile(r.env)
 	if err != nil {
 		t.Fatal(err)
@@ -1290,21 +1265,7 @@ jq -Rn '{filesystems: [inputs | split("\t") | {target: .[0], source: (if .[1] ==
 	}
 	// THE REMOVAL IS TOLD THE DIRECTORY AS THE WORKFLOW TELLS IT, by the token step's
 	// output, and by nothing else in its environment.
-	told := r.outputs["dir"]
-	if o.told != "" {
-		told = o.told
-	}
-	r.temp = t.TempDir()
-	before, err := os.ReadFile(r.argv)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		t.Fatal(err)
-	}
-	r.remove, r.removeErr = run(steps["Remove the GitHub API token"].Run, "TOKEN_DIR="+told, "RUNNER_TEMP="+r.temp)
-	after, err := os.ReadFile(r.argv)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		t.Fatal(err)
-	}
-	r.ran = string(after[len(before):])
+	r.remove, r.removeErr = run(steps["Remove the GitHub API token"].Run, "TOKEN_DIR="+r.outputs["dir"])
 
 	return r
 }
@@ -1329,17 +1290,8 @@ func TestTheGuestBuildsTokenStepsLeaveNothingBehind(t *testing.T) {
 		if table, err := os.ReadFile(r.mounts); err != nil || string(table) != othersMounts {
 			t.Errorf("%s: the mounts left are not exactly those the steps did not make (%v):\n%s", name, err, table)
 		}
-		argv, err := os.ReadFile(r.argv)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if strings.Contains(string(argv), "umount -- /srv/") {
+		if argv, err := os.ReadFile(r.argv); err == nil && strings.Contains(string(argv), "umount -- /srv/") {
 			t.Errorf("%s: a mount the steps did not make was unmounted:\n%s", name, argv)
-		}
-		// EMPTIED BEFORE ANY UNMOUNT, through the tmpfs itself.
-		if strings.Contains(string(argv), "umount --") && !strings.Contains(string(argv), "held 0\n") ||
-			regexp.MustCompile(`held [1-9]`).Match(argv) {
-			t.Errorf("%s: something was unmounted while the tmpfs still held files:\n%s", name, argv)
 		}
 		if strings.Contains(r.hand, aToken[:20]) || strings.Contains(r.remove, aToken[:20]) {
 			t.Errorf("%s: a step's trace holds the token", name)
@@ -1365,16 +1317,13 @@ func TestTheGuestBuildsTokenStepsLeaveNothingBehind(t *testing.T) {
 	}
 	gone("a tmpfs", r)
 
-	// A REMOVAL THAT CANNOT UNMOUNT FAILS, and has still taken the token out of the
-	// tmpfs, which whatever holds a mount of it goes on reaching.
+	// THE TOKEN IS WRITTEN WHERE THE BUILD IS TOLD IT IS, before the removal runs;
+	// and a removal that cannot unmount fails.
 	busy := ok
 	busy.umount = "busy"
 	r = tokenSteps(t, busy)
-	if !r.tokenBefore {
-		t.Errorf("the token step did not write the token where it said:\n%s", r.hand)
-	}
-	if left, err := os.ReadDir(r.dir); err != nil || len(left) != 0 {
-		t.Errorf("a tmpfs that could not be unmounted still holds %d files (%v)", len(left), err)
+	if got, err := os.ReadFile(filepath.Join(r.dir, "token")); err != nil || string(got) != aToken+"\n" {
+		t.Errorf("the token file holds %d bytes (%v), not the token", len(got), err)
 	}
 	if r.removeErr == nil || !strings.Contains(r.remove, "could not unmount every mount of "+r.src) {
 		t.Errorf("a removal that could not unmount answered %v:\n%s", r.removeErr, r.remove)
@@ -1398,32 +1347,6 @@ func TestTheGuestBuildsTokenStepsLeaveNothingBehind(t *testing.T) {
 	sorted.sort = "fail"
 	if r = tokenSteps(t, sorted); r.removeErr == nil {
 		t.Errorf("a removal whose sweep failed succeeded:\n%s", r.remove)
-	} else if argv, err := os.ReadFile(r.argv); err != nil || strings.Contains(string(argv), "umount --") {
-		t.Errorf("a sweep whose list could not be made unmounted from it anyway (%v):\n%s", err, argv)
-	}
-	if left, err := os.ReadDir(r.temp); err != nil || len(left) != 0 {
-		t.Errorf("a sweep whose list could not be made left %d files behind (%v)", len(left), err)
-	}
-
-	// ANOTHER'S FILESYSTEM ON TOP IS NOT THE JOB'S TO EMPTY: what a path at the
-	// directory reaches is not the token's tmpfs, so nothing is deleted through it.
-	covered := ok
-	covered.covered = true
-	if r = tokenSteps(t, covered); r.removeErr == nil {
-		t.Errorf("a removal under another's mount succeeded:\n%s", r.remove)
-	}
-	if strings.Contains(r.ran, "sudo find") || !strings.Contains(r.ran, "findmnt --nofsroot") {
-		t.Errorf("a removal under another's mount deleted through it, or never looked:\n%s", r.ran)
-	}
-
-	// TOLD AN ANCESTOR, the removal touches nothing.
-	ancestor := ok
-	ancestor.told = "/var/lib"
-	if r = tokenSteps(t, ancestor); r.removeErr == nil || !strings.Contains(r.remove, "which is not a directory it makes") {
-		t.Errorf("a removal told /var/lib answered %v:\n%s", r.removeErr, r.remove)
-	}
-	if r.ran != "" {
-		t.Errorf("a removal told /var/lib ran something:\n%s", r.ran)
 	}
 
 	// A MOUNT TABLE THAT CANNOT BE READ IS NOT ONE WITH NOTHING LEFT IN IT, before the

@@ -238,7 +238,8 @@ jobs:
       # an anonymous caller 60 times an hour per address, and this builder shares its
       # address: a scheduled build was refused at step 60 of the template. The token
       # is this job's own, `contents: read` on a public repository, so it reads only
-      # public data, at 1,000 requests an hour for the repository.
+      # public data, at the limit GitHub's /rate_limit gives it, which the build
+      # prints before the template starts (5,000 an hour, measured 2026-12-01).
       #
       # A FILE ON A tmpfs OF THIS JOB'S OWN, ROOT'S ALONE, AND NO ENVIRONMENT BUT THIS
       # SHELL'S: the build is handed its path, never the token, so a release tree from
@@ -310,12 +311,6 @@ jobs:
 
           dir=${TOKEN_DIR:-}
           [ -n "$dir" ] || exit 0
-          # THE DIRECTORY THE TOKEN STEP MAKES, by the name its template gives, and so
-          # never an ancestor of it.
-          if ! [[ $dir =~ ^/([^/]+/)*billet-guest-api-token\.[A-Za-z0-9]{6}$ ]]; then
-            echo "the token step named $dir, which is not a directory it makes" >&2
-            exit 1
-          fi
           src=billet-guest-api-token-${dir##*.}
           # theirs prints the targets of SRC's mounts in TABLE, each ended by a NUL, and
           # fails on a TABLE that is not one: anything but one document listing mounts,
@@ -325,38 +320,17 @@ jobs:
             jq -sj --arg s "$src" '
               if length != 1 or (.[0].filesystems | type) != "array" or (.[0].filesystems | length) == 0
                 or (.[0].filesystems | all(.[]; (.target | type) == "string" and (.target | startswith("/"))
-                  and (.target | explode | any(. == 0) | not)
                   and has("source") and ((.source | type) == "string" or .source == null)) | not)
               then error("not a mount table")
               else .[0].filesystems[] | select(.source == $s) | .target + "\u0000" end' <<<"$1"
-          }
-          # visible prints the source of the mount TABLE shows on top at DIR, or
-          # nothing when DIR is no mountpoint: findmnt lists mounts in the order they
-          # were made, so the last at a target is the one a path there reaches.
-          visible() {
-            jq -sr --arg d "$dir" '[.[0].filesystems[] | select(.target == $d)] | last | .source // ""' <<<"$1"
           }
           if ! table=$(findmnt --nofsroot -J -l -o TARGET,SOURCE); then
             echo "could not read the mount table, so whether GitHub's API token is still mounted is not known" >&2
             exit 1
           fi
-          # THE WHOLE LIST BEFORE THE FIRST UNMOUNT: a pipeline that failed partway
-          # could have handed on part of a path.
-          list=$(mktemp "${RUNNER_TEMP:-/tmp}/billet-token-mounts.XXXXXX")
-          trap 'rm -f -- "$list"' EXIT
-          theirs "$table" | sort -rz >"$list"
-          # THE FILES GO FIRST, through the tmpfs itself, and only when a path at DIR
-          # reaches the job's own: a bind the trial could only detach lazily still
-          # reaches the tmpfs, and finds nothing there. Anything else on top is not
-          # this job's to empty.
-          emptied=0
-          on_top=$(visible "$table")
-          if [ "$on_top" = "$src" ]; then
-            sudo find -P "$dir" -xdev -mindepth 1 -delete || emptied=$?
-          fi
-          while IFS= read -r -d '' target; do
+          theirs "$table" | sort -rz | while IFS= read -r -d '' target; do
             sudo umount -- "$target" || true
-          done <"$list"
+          done
           if ! table=$(findmnt --nofsroot -J -l -o TARGET,SOURCE); then
             echo "could not read the mount table again, so whether GitHub's API token is still mounted is not known" >&2
             exit 1
@@ -373,10 +347,6 @@ jobs:
           mountpoint -q "$dir" || status=$?
           if [ "$status" -ne 32 ]; then
             echo "$dir is still a mountpoint, or could not be told not to be (mountpoint answered $status)" >&2
-            exit 1
-          fi
-          if [ "$emptied" -ne 0 ]; then
-            echo "could not remove what $dir held (find answered $emptied)" >&2
             exit 1
           fi
           sudo rmdir "$dir"

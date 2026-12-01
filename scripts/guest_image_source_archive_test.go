@@ -1188,6 +1188,10 @@ func TestTheDeadlineNamesASourceBetweenItsRetries(t *testing.T) {
 	if !strings.Contains(output, "fetch-image-sources:   guest-kernel 6.1.155: "+fx.srv.URL+held+", 3 bytes in") {
 		t.Errorf("the deadline did not name the transfer still held open:\n%s", output)
 	}
+	// BETWEEN ITS RETRIES, NOT YET BEGUN: both failed answers were served.
+	if asked := fx.srv.timesAsked(path); asked != 2 {
+		t.Errorf("the source was asked for %d times by its deadline, want 2", asked)
+	}
 }
 
 // THE FETCH ENDS EVEN WHEN NOTHING READS WHAT IT SAYS: its output is a pipe already
