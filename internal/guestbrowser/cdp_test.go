@@ -265,13 +265,24 @@ func TestACallToAChromeThatStoppedReadingEnds(t *testing.T) {
 		t.Fatal("a write nobody reads held the call")
 	}
 
-	// A CALL AFTER IS REFUSED AT ONCE, never written: bounded all the same, so a
+	// HALF A MESSAGE IN THE PIPE ENDS THE CONNECTION, whatever the next call would do.
+	c.mu.Lock()
+	closed := c.closed
+	c.mu.Unlock()
+
+	if !closed {
+		t.Fatal("a write cut short in the pipe left the connection open")
+	}
+
+	// AND A CALL AFTER IS REFUSED AT ONCE, never written: bounded all the same, so a
 	// connection left open fails here by name rather than waiting on a reply.
 	after, cancelAfter := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancelAfter()
 
-	if err := c.Call(after, "", "Browser.getVersion", nil, nil); !errors.Is(err, errCDPClosed) {
-		t.Errorf("a call after a write cut short in the pipe: %v, want errCDPClosed", err)
+	began := time.Now()
+
+	if err := c.Call(after, "", "Browser.getVersion", nil, nil); !errors.Is(err, errCDPClosed) || time.Since(began) > time.Second {
+		t.Errorf("a call after a write cut short in the pipe: %v after %v, want errCDPClosed at once", err, time.Since(began))
 	}
 }
 
