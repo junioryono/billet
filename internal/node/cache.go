@@ -175,6 +175,14 @@ type cacheSession struct {
 	// bindingWaited is whether a call has already waited out the plane's
 	// binding of the job, under authorityMu, so it is waited for only once.
 	bindingWaited bool
+	// runHint is the run the job's own Actions token names, read from its first
+	// cache call that carried one and never trusted: it only tells the control
+	// plane where to look (#948). Under authorityMu.
+	runHint int64
+	// writeWaited is whether a save holding only a provisional authority has
+	// already waited for one that can grant a write, under authorityMu, so it is
+	// waited for only once.
+	writeWaited bool
 	// hosts are the content-addressed cache volumes the node mounted for this
 	// session, and casAdmit bounds their concurrent transfers.
 	hosts    map[config.CacheKind]*hostVolume
