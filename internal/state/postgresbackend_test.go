@@ -552,16 +552,22 @@ func TestAPostgresWriteRunsAtReadCommittedWhateverTheDefault(t *testing.T) {
 // the advisory lock itself, before the lock is granted, and the fenced
 // controller reads its own epoch, passes, and writes.
 //
-// THE PLANE IS OBSERVED WAITING INSIDE THE LOCK STATEMENT BEFORE THE HOLDER
-// COMMITS, because that is the window: a commit before the plane asked would be
-// seen at any isolation, and the test would pass without the fix. Its writer's
-// lock_timeout is widened for the same reason, so the wait observed is the one
-// that wins the lock rather than an attempt the fifty-millisecond timeout ends.
+// THE PLANE IS OBSERVED WAITING INSIDE THE LOCK STATEMENT, BLOCKED BY THE
+// HOLDER, BEFORE THE HOLDER COMMITS, because that is the window: a commit
+// before the plane asked would be seen at any isolation, and the test would pass
+// without the fix. For the same reason the write must win the lock on the
+// attempt that was observed: its writer's lock_timeout is widened past the
+// scenario's own bound, and the observer must see no retry, since a retry begins
+// a new transaction whose snapshot could follow the commit.
 func TestAPostgresWriteSeesTheClaimItWaitedBehind(t *testing.T) {
 	for _, d := range isolationDefaults {
 		t.Run(d.name, func(t *testing.T) {
 			plane := openPostgresAtDefault(t, d.level)
-			ctx := t.Context()
+
+			// ONE BOUND FOR THE SCENARIO, so a stalled server fails the test
+			// rather than the package's timeout.
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			t.Cleanup(cancel)
 
 			if _, err := plane.w.ExecContext(ctx, `SET lock_timeout = '60s'`); err != nil {
 				t.Fatalf("widen the writer's lock_timeout: %v", err)
@@ -582,7 +588,12 @@ func TestAPostgresWriteSeesTheClaimItWaitedBehind(t *testing.T) {
 
 			t.Cleanup(func() { _ = successor.Close() })
 
-			holderCtx := context.WithoutCancel(ctx)
+			// NOT ctx: the cleanup below rolls the claim back after t.Context()
+			// is cancelled, and database/sql binds a transaction to the context
+			// it began on. Bounded all the same; database/sql rolls the
+			// transaction back when this one ends.
+			holderCtx, cancelHolder := context.WithTimeout(context.WithoutCancel(t.Context()), time.Minute)
+			t.Cleanup(cancelHolder)
 
 			claim, err := successor.BeginTx(holderCtx, nil)
 			if err != nil {
@@ -596,6 +607,11 @@ func TestAPostgresWriteSeesTheClaimItWaitedBehind(t *testing.T) {
 					t.Errorf("release the successor's claim: %v", err)
 				}
 			})
+
+			var holderPID int64
+			if err := claim.QueryRowContext(holderCtx, `SELECT pg_backend_pid()`).Scan(&holderPID); err != nil {
+				t.Fatalf("read the successor's backend pid: %v", err)
+			}
 
 			if err := plane.backend.beginWrite(holderCtx, claim); err != nil {
 				t.Fatalf("take the writer's lock for the successor: %v", err)
@@ -613,34 +629,53 @@ func TestAPostgresWriteSeesTheClaimItWaitedBehind(t *testing.T) {
 				t.Fatalf("the successor's epoch is %d, want 2", epoch)
 			}
 
-			var ran atomic.Bool
+			obs := &recordingObserver{}
+			plane.Observe(obs)
 
-			done := make(chan error, 1)
+			var (
+				ran      atomic.Bool
+				written  error
+				finished = make(chan struct{})
+			)
 
 			go func() {
-				done <- plane.Tx(ctx, func(*sql.Tx) error {
+				defer close(finished)
+
+				written = plane.Tx(ctx, func(*sql.Tx) error {
 					ran.Store(true)
 
 					return nil
 				})
 			}()
 
-			awaitAWaiterOnTheWriterLock(t, successor, writerPID)
+			// JOINED ON EVERY PATH, before the pools close: a Fatal below
+			// cancels the write and waits for it.
+			t.Cleanup(func() {
+				cancel()
+				<-finished
+			})
+
+			awaitTheWriterBlockedBy(ctx, t, successor, plane, writerPID, holderPID)
 
 			if err := claim.Commit(); err != nil {
 				t.Fatalf("commit the successor's claim: %v", err)
 			}
 
-			err = <-done
+			<-finished
 
 			if ran.Load() {
 				t.Fatalf("under a %s default the replaced controller's write passed its fence and "+
 					"ran (Tx returned %v): its snapshot was taken before the lock was granted, so it "+
-					"never saw the successor's claim it waited behind", d.level, err)
+					"never saw the successor's claim it waited behind", d.level, written)
 			}
 
-			if !errors.Is(err, ErrLeadershipLost) {
-				t.Fatalf("the replaced controller's write = %v, want ErrLeadershipLost", err)
+			if !errors.Is(written, ErrLeadershipLost) {
+				t.Fatalf("the replaced controller's write = %v, want ErrLeadershipLost", written)
+			}
+
+			if _, _, retries := obs.snapshot(); retries != 0 {
+				t.Fatalf("the write retried its BEGIN %d times, so the attempt that won the lock "+
+					"was not the one observed waiting and the test proved nothing", retries)
 			}
 		})
 	}
@@ -659,30 +694,35 @@ func postgresDSNOf(t *testing.T, plane *DB) DSN {
 	return be.dsn
 }
 
-// awaitAWaiterOnTheWriterLock blocks until the session pid is waiting for an
-// advisory lock, which is the proof the write under test is inside
-// pg_advisory_xact_lock, behind the holder, rather than not yet asking.
-func awaitAWaiterOnTheWriterLock(t *testing.T, observer *sql.DB, pid int64) {
+// awaitTheWriterBlockedBy blocks until the session writerPID is waiting for
+// plane's writer lock and the server names holderPID as what blocks it, which is
+// the proof the write under test is inside pg_advisory_xact_lock, behind the
+// holder, rather than not yet asking or waiting on something else. ctx bounds
+// the wait.
+func awaitTheWriterBlockedBy(
+	ctx context.Context, t *testing.T, observer *sql.DB, plane *DB, writerPID, holderPID int64,
+) {
 	t.Helper()
 
-	deadline := time.Now().Add(10 * time.Second)
+	// pg_locks shows the two int4 keys of pg_advisory_xact_lock(int4, int4) as
+	// the oids classid and objid, with objsubid 2.
+	class := int64(uint32(advisoryClassWriter))
+	key := int64(uint32(int32(postgresLockKey(t, plane))))
 
 	for {
-		var waiting int
+		var blocked bool
 
-		if err := observer.QueryRowContext(t.Context(),
-			`SELECT count(*) FROM pg_locks WHERE pid = $1 AND locktype = 'advisory' AND NOT granted`,
-			pid).Scan(&waiting); err != nil {
-			t.Fatalf("inspect pg_locks: %v", err)
+		if err := observer.QueryRowContext(ctx,
+			`SELECT EXISTS (SELECT 1 FROM pg_locks WHERE pid = $1 AND locktype = 'advisory' `+
+				`AND NOT granted AND classid::bigint = $2 AND objid::bigint = $3 AND objsubid = 2) `+
+				`AND $4::int = ANY (pg_blocking_pids($1))`,
+			writerPID, class, key, holderPID).Scan(&blocked); err != nil {
+			t.Fatalf("the write was never seen blocked on the writer's lock by the successor, so "+
+				"committing the successor would prove nothing about what it saw: %v", err)
 		}
 
-		if waiting > 0 {
+		if blocked {
 			return
-		}
-
-		if time.Now().After(deadline) {
-			t.Fatal("the write never waited on the writer's lock, so committing the holder " +
-				"would prove nothing about what it saw")
 		}
 
 		time.Sleep(10 * time.Millisecond)

@@ -428,9 +428,12 @@ func isPGState(err error, states ...string) bool {
 // one billet writer at a time: once it is granted nothing of billet's commits
 // until this transaction ends, so a snapshot per statement is SQLite's BEGIN
 // IMMEDIATE (the lock first, every read after it current). A stricter level
-// would add only 40001 from inside the caller's closure, which Tx cannot retry
-// (see beginWrite). In the BEGIN rather than a startup parameter, so no role,
-// database or session setting can change it.
+// is the stale snapshot above, which fails silently wherever the closure writes
+// nothing the previous writer touched (a fenced controller's write to another
+// row commits), and a 40001 from inside the closure where it does, which Tx
+// cannot retry (see beginWrite); handling 40001 would repair neither. In the
+// BEGIN rather than a startup parameter, so no role, database or session
+// setting can change it.
 func (*postgresBackend) writeTxOptions() *sql.TxOptions {
 	return &sql.TxOptions{Isolation: sql.LevelReadCommitted}
 }

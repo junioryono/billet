@@ -477,7 +477,9 @@ func DropTablesOutside(ctx context.Context, dsn DSN, into RestoreInto, keep []st
 
 	w.SetMaxOpenConns(1)
 
-	tx, err := w.BeginTx(ctx, nil)
+	// As a write begins, so the checks below read what is committed when each
+	// runs rather than a snapshot a server default froze at the first of them.
+	tx, err := w.BeginTx(ctx, be.writeTxOptions())
 	if err != nil {
 		return nil, fmt.Errorf("state: begin dropping what a restore replaces: %w", err)
 	}
