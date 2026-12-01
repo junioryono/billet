@@ -39,3 +39,45 @@ func TestARefundIsGivenBackInTheWindowItWasTaken(t *testing.T) {
 		t.Error("a refund from the last window was given to this one")
 	}
 }
+
+// A RESERVATION OUTSTANDING ACROSS A NEW WINDOW gives nothing back to it: the new
+// window's charges, the person's and everyone's, stay charged.
+func TestAReservationGivesNothingBackToALaterWindow(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	o := NewSecretOps(nil, func() time.Time { return now })
+	p := secretPerson{ID: 1001, Login: "octocat"}
+
+	old, err := o.ask(p, 100)
+	if err != nil {
+		t.Fatalf("ask: %v", err)
+	}
+
+	now = now.Add(time.Hour)
+
+	if _, err := o.ask(p, readsPerHour); err != nil {
+		t.Fatalf("the new window's charge: %v", err)
+	}
+
+	o.refund(old, 100)
+
+	if _, err := o.ask(p, 1); err == nil {
+		t.Error("an old reservation's refund was given to the person's new window")
+	}
+
+	// TWO OTHERS SPEND THE REST OF EVERYONE'S WINDOW: 200 and 100 of its 500.
+	other, third := secretPerson{ID: 2002, Login: "hubot"}, secretPerson{ID: 3003, Login: "monalisa"}
+
+	if _, err := o.ask(other, readsPerHour); err != nil {
+		t.Fatalf("another's charge: %v", err)
+	}
+
+	if _, err := o.ask(third, allReadsPerHour-2*readsPerHour); err != nil {
+		t.Fatalf("a third's charge: %v", err)
+	}
+
+	if _, err := o.ask(third, 1); err == nil {
+		t.Error("an old reservation's refund was given to everyone's new window")
+	}
+}

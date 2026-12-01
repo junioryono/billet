@@ -94,7 +94,8 @@ type Secrets interface {
 // record an hour; how many requests one person makes a minute; and how many reads of
 // GitHub their requests make an hour, and everyone's together, since each is a read
 // through the installation every workspace's token is minted through, which GitHub
-// allows 5,000 an hour, so every person's together keep to a fifth of it; and how
+// allows 5,000 an hour, so every person's together keep to a fifth of it: 500 a
+// window of this budget's, since GitHub's own hour may straddle two of them; and how
 // many people are counted at once.
 const (
 	maxOwnerRepositories = 16
@@ -102,7 +103,7 @@ const (
 	refusalsPerHour      = 30
 	requestsPerMinute    = 60
 	readsPerHour         = 200
-	allReadsPerHour      = 1000
+	allReadsPerHour      = 500
 	peopleCounted        = 4096
 )
 
@@ -724,7 +725,14 @@ func (o *SecretOps) add(ctx context.Context, p secretPerson, names []string, org
 			}
 		}
 
+		// ONE ENTRY A REPOSITORY, UNDER THE NAME THIS REQUEST PROVED: a kept entry's
+		// stored name may be one the person no longer sees, and the answer must name
+		// every repository the secret will reach, as it does one newly added.
 		if seen[ref.ID] {
+			if i := slices.IndexFunc(repos, func(r alloc.SecretRepository) bool { return r.ID == ref.ID }); i >= 0 {
+				repos[i].Name = ref.Name
+			}
+
 			continue
 		}
 

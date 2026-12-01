@@ -115,8 +115,8 @@ func TestAnOwnersDeclarationGivesBackWhatItDidNotAsk(t *testing.T) {
 		}
 	}
 
-	// NINE THAT END AT THEIR SECOND REPOSITORY: 5 asked of 8 reserved, each.
-	for range 9 {
+	// TWELVE THAT END AT THEIR SECOND REPOSITORY: 5 asked of 8 reserved, each.
+	for range 12 {
 		if code, resp := send(t, a, g, http.MethodPost, "/api/v1/secrets", "/api/v1/secrets",
 			`{"scope":"owner","repositories":["acme/r0","acme/nobody"],"env":"X"}`); code != http.StatusNotFound {
 			t.Fatalf("a declaration ending early: %d %s", code, resp)
@@ -135,8 +135,9 @@ func TestAnOwnersDeclarationGivesBackWhatItDidNotAsk(t *testing.T) {
 		t.Errorf("a request naming an unseen repository asked GitHub %d times", after-asked)
 	}
 
-	// 128 + 9 x 5 = 173 OF 200: exactly six questions of 4 still fit, and no seventh.
-	for i := range 6 {
+	// 128 + 12 x 5 = 188 OF 200: exactly three questions of 4 fit, and no fourth, so a
+	// single read charged to the refused request above would show.
+	for i := range 3 {
 		if code, resp := send(t, a, g, http.MethodPost, "/api/v1/secrets", "/api/v1/secrets",
 			fmt.Sprintf(`{"scope":"owner","repositories":["acme/r%d"],"env":"Z%d"}`, i+1, i)); code != http.StatusCreated {
 			t.Errorf("question %d within what was given back: %d %s", i+1, code, resp)
@@ -145,6 +146,43 @@ func TestAnOwnersDeclarationGivesBackWhatItDidNotAsk(t *testing.T) {
 
 	if code, _ := send(t, a, g, http.MethodPost, "/api/v1/secrets", "/api/v1/secrets",
 		`{"scope":"owner","repositories":["acme/r9"],"env":"PAST"}`); code != http.StatusTooManyRequests {
-		t.Errorf("a seventh question: %d, want 429", code)
+		t.Errorf("a fourth question: %d, want 429", code)
+	}
+}
+
+// A REPOSITORY KEPT AND ADDED IS ANSWERED, AND STORED, UNDER THE NAME THIS REQUEST
+// PROVED: whether or not the reach held it under a name the person no longer sees, the
+// answer and the reach are the same.
+func TestAKeptRepositoryAddedByNameIsAnsweredAsProved(t *testing.T) {
+	t.Parallel()
+
+	for _, held := range []bool{true, false} {
+		f := newFakeSecrets()
+		f.writers[me] = map[int64]bool{apiRepo: true}
+		a := secretsAPI(t, f)
+		g := seesAcme(t)
+
+		var reach []alloc.SecretRepository
+		if held {
+			reach = append(reach, alloc.SecretRepository{ID: apiRepo, Name: "Formerly/hidden"})
+		}
+
+		id := seed(f, alloc.WorkspaceSecret{Scope: workspacesecret.Owner(acmeOrg, me), Target: "env", Name: "MINE"},
+			reach...)
+
+		code, resp := send(t, a, g, http.MethodPut, "/api/v1/secrets/{id}/repositories",
+			"/api/v1/secrets/"+id+"/repositories", fmt.Sprintf(`{"keep":[%d],"add":["acme/api"]}`, apiRepo))
+		if code != http.StatusOK {
+			t.Fatalf("held %v: %d %s", held, code, resp)
+		}
+
+		d := declared(t, resp)
+		if len(d.Repositories) != 1 || d.Repositories[0].Name != "Acme/API" || d.Repositories[0].ID != apiRepo {
+			t.Errorf("held %v: answered %+v, want Acme/API", held, d.Repositories)
+		}
+
+		if got := f.reach[id]; len(got) != 1 || got[0].Name != "Acme/API" {
+			t.Errorf("held %v: stored %+v, want Acme/API", held, got)
+		}
 	}
 }

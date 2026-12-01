@@ -181,9 +181,10 @@ func TestOnePersonsReadsOfGitHubAreBounded(t *testing.T) {
 	}
 }
 
-// EVERYONE'S READS OF GITHUB TOGETHER ARE BOUNDED AN HOUR, at a fifth of what GitHub
-// allows an installation, whoever spends them, and a person refused by everyone's is
-// not charged for what was not asked.
+// EVERYONE'S READS OF GITHUB TOGETHER ARE BOUNDED, at 500 a window, so any hour of
+// GitHub's, straddling two, holds at most a fifth of what GitHub allows an
+// installation, whoever spends them; and a person refused by everyone's is not
+// charged for what was not asked.
 func TestEveryonesReadsOfGitHubAreBounded(t *testing.T) {
 	t.Parallel()
 
@@ -191,11 +192,11 @@ func TestEveryonesReadsOfGitHubAreBounded(t *testing.T) {
 	c := &stepClock{t: now}
 	a := secretsAPIAt(t, f, c)
 
-	// FIVE PEOPLE, THREE DECLARATIONS EACH: 960 of the hour's 1000.
-	for person := range int64(5) {
-		g := sixteen(t, f, 3000+person)
+	// THREE PEOPLE, SEVEN DECLARATIONS AMONG THEM: 448 of the window's 500.
+	for person, count := range []int{3, 3, 1} {
+		g := sixteen(t, f, int64(3000+person))
 
-		for _, name := range []string{"ONE", "TWO", "THREE"} {
+		for _, name := range []string{"ONE", "TWO", "THREE"}[:count] {
 			if code := declareSixteen(t, a, g, name); code != http.StatusCreated {
 				t.Fatalf("person %d's %s: %d", person, name, code)
 			}

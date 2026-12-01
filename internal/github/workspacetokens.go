@@ -362,13 +362,15 @@ func (w WorkspaceTokens) ProveRepositoryAdmin(ctx context.Context, req Workspace
 	adminFlag, adminOK := flagOf(role.rawAdmin)
 	pushFlag, pushOK := flagOf(role.rawPush)
 	pullFlag, pullOK := flagOf(role.rawPull)
+	maintainFlag, maintainOK := flagOf(role.rawMaintain)
+	triageFlag, triageOK := flagOf(role.rawTriage)
 
 	switch {
 	case !slices.Contains([]string{"admin", "write", "read", "none"}, role.permission):
 		return AdminProof{}, fmt.Errorf("%w: user %d's role is none the record measured", errNoAnswer, req.UserID)
 	case role.nullPermissions:
 		return AdminProof{}, fmt.Errorf("%w: user %d's permissions are null", errNoAnswer, req.UserID)
-	case !adminOK || !pushOK || !pullOK:
+	case !adminOK || !pushOK || !pullOK || !maintainOK || !triageOK:
 		return AdminProof{}, fmt.Errorf("%w: user %d's flags are not booleans", errNoAnswer, req.UserID)
 	case adminFlag != nil && *adminFlag != admin:
 		return AdminProof{}, fmt.Errorf("%w: user %d's role and its admin flag disagree", errNoAnswer, req.UserID)
@@ -376,6 +378,12 @@ func (w WorkspaceTokens) ProveRepositoryAdmin(ctx context.Context, req Workspace
 		return AdminProof{}, fmt.Errorf("%w: user %d's role reads nothing", errNoAnswer, req.UserID)
 	case pushFlag != nil && *pushFlag != writes:
 		return AdminProof{}, fmt.Errorf("%w: user %d's role and its push flag disagree", errNoAnswer, req.UserID)
+	// MAINTAIN IS ANSWERED AS WRITE, TRIAGE AS READ, and an admin holds both: a flag
+	// the role cannot have, or an admin without either, says nothing.
+	case maintainFlag != nil && (*maintainFlag && !writes || !*maintainFlag && admin),
+		triageFlag != nil && (*triageFlag && role.permission == "none" || !*triageFlag && admin):
+		return AdminProof{}, fmt.Errorf("%w: user %d's role and its maintain or triage flag disagree", errNoAnswer,
+			req.UserID)
 	case !admin:
 		return AdminProof{}, fmt.Errorf("%w: user %d is not an admin of repository %d", ErrNotAdmin, req.UserID,
 			req.RepositoryID)
@@ -1111,8 +1119,8 @@ type repositoryRole struct {
 	// rawPush and rawAdmin are the flags as GitHub wrote them, and nullPermissions
 	// a permissions object written as null, read only by the admin proof, so a
 	// malformed one changes nothing the write proof decides.
-	rawPush, rawPull, rawAdmin json.RawMessage
-	nullPermissions            bool
+	rawPush, rawPull, rawAdmin, rawMaintain, rawTriage json.RawMessage
+	nullPermissions                                    bool
 }
 
 // flagOf is a flag GitHub wrote: absent (nil and true), a boolean, or anything else,
@@ -1196,15 +1204,18 @@ func (w WorkspaceTokens) readRole(ctx context.Context, repositoryID int64, login
 		role.nullPermissions = true
 	} else if perms != "" {
 		var flags struct {
-			Push  json.RawMessage `json:"push"`
-			Pull  json.RawMessage `json:"pull"`
-			Admin json.RawMessage `json:"admin"`
+			Push     json.RawMessage `json:"push"`
+			Pull     json.RawMessage `json:"pull"`
+			Admin    json.RawMessage `json:"admin"`
+			Maintain json.RawMessage `json:"maintain"`
+			Triage   json.RawMessage `json:"triage"`
 		}
 		if err := json.Unmarshal(raw.User.Permissions, &flags); err != nil {
 			return repositoryRole{}, fmt.Errorf("%w: the permission's answer was not one billet can read", errNoAnswer)
 		}
 
 		role.rawPush, role.rawPull, role.rawAdmin = flags.Push, flags.Pull, flags.Admin
+		role.rawMaintain, role.rawTriage = flags.Maintain, flags.Triage
 	}
 
 	return role, nil

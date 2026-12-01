@@ -64,8 +64,13 @@ func TestTheEdgesSecretsActOnTheLedger(t *testing.T) {
 		t.Errorf("the change answered %v, the ledger holds %v, %v", reach, stored, err)
 	}
 
-	if _, got, err := e.Get(t.Context(), s.ID); err != nil || !slices.Equal(ids(got), ids(stored)) {
-		t.Errorf("a read answered the reach %v, %v", got, err)
+	row, err := a.WorkspaceSecret(t.Context(), s.ID)
+	if err != nil {
+		t.Fatalf("WorkspaceSecret: %v", err)
+	}
+
+	if read, got, err := e.Get(t.Context(), s.ID); err != nil || read != row || !slices.Equal(got, stored) {
+		t.Errorf("a read answered %+v with reach %v, %v; want %+v with %v", read, got, err, row, stored)
 	}
 
 	// A DECLARATION THAT REACHES NOTHING BY A LIST is read with no reach at all.
@@ -75,8 +80,19 @@ func TestTheEdgesSecretsActOnTheLedger(t *testing.T) {
 		t.Fatalf("Declare a repository's: %v", err)
 	}
 
-	if got, none, err := e.Get(t.Context(), repo.ID); err != nil || got.ID != repo.ID || none != nil {
-		t.Errorf("a repository's secret read back %+v with reach %v, %v", got, none, err)
+	if got, none, err := e.Get(t.Context(), repo.ID); err != nil || got != repo || none != nil {
+		t.Errorf("a repository's secret read back %+v with reach %v, %v; want %+v", got, none, err, repo)
+	}
+
+	// A REMOVED ONE IS READ AS ITS REMOVAL LEFT IT.
+	removed, err := e.Remove(t.Context(), repo.ID, by)
+	if err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+
+	if got, none, err := e.Get(t.Context(), repo.ID); err != nil || got != removed || got.RemovedAt == "" ||
+		none != nil {
+		t.Errorf("a removed secret read back %+v with reach %v, %v; want %+v", got, none, err, removed)
 	}
 
 	// A REACH NARROWED SINCE IT WAS READ is never restored.
