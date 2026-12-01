@@ -18,6 +18,9 @@
 // what state.Open in this binary produces, at the cost of one migration per test
 // binary.
 //
+// DirOneBehind seeds a second template, migrated through every migration but
+// the newest (state.WithSchemaThrough), for a test of what an open migrated.
+//
 // StageSuccessor is the other thing a test outside internal/state cannot do
 // for itself: write a successor's controller claim, so the controller holding
 // the ledger has its next write refused as a replaced one's is.
@@ -63,7 +66,7 @@ func (b *builder) get(build func() ([]byte, error)) ([]byte, error) {
 	return b.template, b.err
 }
 
-var ledger builder
+var ledger, behind builder
 
 // templateBudget is the startup budget the template's migration runs under: the
 // one internal/state's own tests give every open.
@@ -90,10 +93,41 @@ func Seed(tb testing.TB, dir string) {
 	}
 }
 
+// DirOneBehind is a fresh t.TempDir() holding a ledger migrated through every
+// migration but this binary's newest, so the state.Open a test then makes
+// applies exactly that one and reports {LatestSchemaVersion()-1,
+// LatestSchemaVersion()}: the ledger a test of what an open migrated needs,
+// without migrating the whole set inside the production startup budget (#1130).
+func DirOneBehind(tb testing.TB) string {
+	tb.Helper()
+
+	dir := tb.TempDir()
+	SeedOneBehind(tb, dir)
+
+	return dir
+}
+
+// SeedOneBehind is Seed with DirOneBehind's ledger, for a dir the test made.
+func SeedOneBehind(tb testing.TB, dir string) {
+	tb.Helper()
+
+	if err := seedFrom(tb, dir, &behind, state.LatestSchemaVersion()-1); err != nil {
+		tb.Fatalf("ledgertest: %v", err)
+	}
+}
+
 func seed(tb testing.TB, dir string) error {
 	tb.Helper()
 
-	template, err := ledger.get(func() ([]byte, error) { return build(tb) })
+	return seedFrom(tb, dir, &ledger, 0)
+}
+
+// seedFrom writes b's template, migrated through version (zero for every
+// migration), to dir's billet.db.
+func seedFrom(tb testing.TB, dir string, b *builder, through int) error {
+	tb.Helper()
+
+	template, err := b.get(func() ([]byte, error) { return build(tb, through) })
 	if err != nil {
 		return fmt.Errorf("build the template ledger: %w", err)
 	}
@@ -109,10 +143,11 @@ func seed(tb testing.TB, dir string) error {
 	return nil
 }
 
-// build migrates a ledger in a scratch directory with this binary's state.Open
-// and returns a consistent single-file copy of it. The scratch directory is the
-// first caller's, and nothing outlives the call but the bytes.
-func build(tb testing.TB) ([]byte, error) {
+// build migrates a ledger in a scratch directory with this binary's state.Open,
+// through version or, for zero, every migration, and returns a consistent
+// single-file copy of it. The scratch directory is the first caller's, and
+// nothing outlives the call but the bytes.
+func build(tb testing.TB, through int) ([]byte, error) {
 	tb.Helper()
 
 	// ABSOLUTE, because SnapshotInto refuses a relative destination and t.TempDir
@@ -125,7 +160,8 @@ func build(tb testing.TB) ([]byte, error) {
 	// UNDER A BUDGET NO LOADED MACHINE REACHES. The production thirty seconds
 	// guards a sick disk; one migration from empty under a full gate missed it, and
 	// every test sharing this binary failed with it (#188).
-	db, err := state.Open(tb.Context(), filepath.Join(work, "state"), state.WithStartupBudget(templateBudget))
+	db, err := state.Open(tb.Context(), filepath.Join(work, "state"), state.WithStartupBudget(templateBudget),
+		state.WithSchemaThrough(through))
 	if err != nil {
 		return nil, fmt.Errorf("migrate a ledger: %w", err)
 	}

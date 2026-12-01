@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/state/ledgertest"
 )
 
 // A REPORT ON A SQLITE LEDGER RUNS AS THE DIRECTORY'S OWNER AND AS NOBODY
@@ -96,7 +97,9 @@ func TestAReportOnASQLiteLedgerRunsOnlyAsItsOwner(t *testing.T) {
 
 // AND THE REPORT'S OPEN ASKS IT, before the ledger is opened.
 func TestOpenReportRefusesAnotherAccountBeforeOpening(t *testing.T) {
-	dir, conf := t.TempDir(), t.TempDir()
+	// A MIGRATED LEDGER, so the operator open below proves its own rules rather
+	// than migrating the whole set inside the production startup budget (#1130).
+	dir, conf := ledgertest.Dir(t), t.TempDir()
 	keyPath := filepath.Join(conf, "app.pem")
 	if err := os.WriteFile(keyPath, []byte("a key nothing here reads"), 0o600); err != nil {
 		t.Fatalf("write the key: %v", err)
@@ -131,8 +134,8 @@ tiers:
 		t.Errorf("OpenReport as another account gave %v; want the owner refusal", err)
 	}
 
-	// THE OPERATOR OPEN KEEPS ITS OWN RULES, which create the ledger in an empty
-	// directory.
+	// THE OPERATOR OPEN KEEPS ITS OWN RULES: the owner refusal is the report's
+	// alone.
 	_, _, closeDB, err := OpenOperator(t.Context(), cfgPath)
 	if err != nil {
 		t.Fatalf("the operator open as another account failed: %v", err)

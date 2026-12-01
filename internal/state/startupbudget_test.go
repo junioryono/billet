@@ -51,7 +51,7 @@ const (
 	// budgetDeclaration is the file that declares WithStartupBudget, whose
 	// declared name is the one mention of it that is not a use.
 	budgetDeclaration = "internal/state/state.go"
-	// budgetCaller is the one file allowed to use it.
+	// budgetCaller is the one file allowed to use it, and WithSchemaThrough.
 	budgetCaller = "internal/state/ledgertest/ledgertest.go"
 )
 
@@ -63,6 +63,120 @@ const (
 // package's own non-test files.
 func TestOnlyTheTestLedgerStretchesTheStartupBudget(t *testing.T) {
 	t.Parallel()
+
+	sources := guardedSources(t)
+
+	uses, inOpen := startupBudgetUses(t, sources)
+
+	if len(uses) != 1 || !strings.HasPrefix(uses[0], budgetCaller+":") {
+		t.Errorf("WithStartupBudget is named at %v; its one use is %s's template build", uses, budgetCaller)
+	}
+
+	if writes := startupBudgetWrites(t, sources); len(writes) != 0 {
+		t.Errorf("the startup budget is set at %v, outside WithStartupBudget and openDir's handle", writes)
+	}
+
+	if !inOpen {
+		t.Errorf("%s does not pass WithStartupBudget to state.Open, so the template is migrated under "+
+			"the production budget", budgetCaller)
+	}
+}
+
+// ONLY THE TEST LEDGER MIGRATES SHORT OF THE SCHEMA (#1130). WithSchemaThrough
+// leaves a ledger behind the binary that opened it, so a billet process passing
+// it would serve a schema its own queries do not fit. Its uses are ledgertest's,
+// by the same walk as the budget's, and nothing else sets the field it carries.
+func TestOnlyTheTestLedgerMigratesShortOfTheSchema(t *testing.T) {
+	t.Parallel()
+
+	sources := guardedSources(t)
+
+	uses := namedUses(t, sources, throughField.option)
+	if len(uses) == 0 {
+		t.Fatalf("WithSchemaThrough is named nowhere, so the walk proves nothing about its callers")
+	}
+
+	for _, use := range uses {
+		if !strings.HasPrefix(use, budgetCaller+":") {
+			t.Errorf("WithSchemaThrough is named at %s; only %s may pass it", use, budgetCaller)
+		}
+	}
+
+	if writes := fieldWrites(t, sources, throughField); len(writes) != 0 {
+		t.Errorf("the schema bound is set at %v, outside WithSchemaThrough and openDir's handle", writes)
+	}
+}
+
+// AND THE WALK SEES THE NEW FIELD'S WRITES as it sees the budget's: the
+// permitted two pass, and a write anywhere else is seen.
+func TestTheSchemaThroughScanSeesTheFieldSetDirectly(t *testing.T) {
+	t.Parallel()
+
+	permitted := []byte(`package state
+
+func WithSchemaThrough(version int) OpenOption {
+	return func(m *openMode) { m.schemaThrough = version }
+}
+
+func openDir() { db := &DB{schemaThrough: mode.schemaThrough} }
+`)
+
+	if writes := fieldWrites(t, map[string][]byte{budgetDeclaration: permitted}, throughField); len(writes) != 0 {
+		t.Errorf("the permitted writes scan as %v", writes)
+	}
+
+	// A LIST AS WIDE AS THE MODE IS NOT THE MODE: a []string naming its own type
+	// is judged by that type, not by its length.
+	list := []byte("package state\n\ntype openMode struct {\n\tadmin bool\n\tschemaThrough int\n}\n\n" +
+		"var names = []string{\"a\", \"b\"}\n")
+	if writes := fieldWrites(t, map[string][]byte{"internal/state/other.go": list}, throughField); len(writes) != 0 {
+		t.Errorf("a []string as wide as openMode scans as a write at %v", writes)
+	}
+
+	for name, src := range map[string]string{
+		"an assignment":               "package state\n\nfunc promote(db *DB) { db.schemaThrough = 3 }\n",
+		"a mode literal":              "package state\n\nfunc open() { _ = openMode{schemaThrough: 3} }\n",
+		"a handle literal in openDir": "package state\n\nfunc openDir() { _ = &DB{schemaThrough: 3} }\n",
+		"the budget's method":         "package state\n\nfunc openDir() { _ = &DB{schemaThrough: mode.budget()} }\n",
+		"an increment":                "package state\n\nfunc grow(db *DB) { db.schemaThrough++ }\n",
+		"another field of the mode":   "package state\n\nfunc openDir() { _ = &DB{schemaThrough: mode.startupBudget} }\n",
+		"the field's address":         "package state\n\nfunc open(m *openMode) { p := &m.schemaThrough; *p = 3 }\n",
+		"a parenthesised increment":   "package state\n\nfunc grow(m *openMode) { (m.schemaThrough)++ }\n",
+		"a parenthesised address":     "package state\n\nfunc open(m *openMode) { p := &(m.schemaThrough); *p = 3 }\n",
+		"a range target":              "package state\n\nfunc open(m *openMode) { for _, m.schemaThrough = range []int{3} {} }\n",
+		"an unkeyed mode literal":     "package state\n\nfunc open(m *openMode) { *m = openMode{false, 3} }\n",
+		"an unkeyed handle literal":   "package state\n\nfunc open() { _ = &DB{nil, 3} }\n",
+		"an alias of the mode":        "package state\n\ntype mode2 = openMode\n",
+		"a package-level option": "package state\n\n" +
+			"var Behind OpenOption = func(m *openMode) { m.schemaThrough = 3 }\n",
+		"an element of a slice literal": "package state\n\ntype openMode struct {\n\tadmin bool\n\tschemaThrough int\n}\n\n" +
+			"func open(m *openMode) { *m = []openMode{{false, 3}}[0] }\n",
+		"a converted shadow struct": "package state\n\ntype shadow struct {\n\tadmin bool\n\tschemaThrough int\n}\n\n" +
+			"func open(m *openMode) { *m = openMode(shadow{false, 3}) }\n",
+		"a converted anonymous struct": "package state\n\n" +
+			"func open(m *openMode) { *m = openMode(struct {\n\tadmin bool\n\tschemaThrough int\n}{false, 3}) }\n",
+		"the option's assignment, elsewhere": "package state\n\n" +
+			"func WithStartupBudget(d time.Duration) OpenOption { return func(m *openMode) { m.schemaThrough = 3 } }\n",
+	} {
+		if writes := fieldWrites(t, map[string][]byte{"internal/state/other.go": []byte(src)}, throughField); len(writes) == 0 {
+			t.Errorf("%s of the schema bound was not seen", name)
+		}
+	}
+
+	uses := namedUses(t, map[string][]byte{
+		budgetDeclaration:         []byte("package state\n\nfunc WithSchemaThrough(version int) OpenOption { return nil }\n"),
+		"internal/elsewhere/x.go": []byte("package elsewhere\n\nvar behind = state.WithSchemaThrough\n"),
+	}, throughField.option)
+	if len(uses) != 1 || !strings.HasPrefix(uses[0], "internal/elsewhere/x.go:") {
+		t.Errorf("a method value elsewhere scans as %v, want that one use and not the declaration", uses)
+	}
+}
+
+// guardedSources is every non-test file that imports this package, by
+// importcheck's walk, and this package's own non-test files, keyed by path from
+// the module root.
+func guardedSources(t *testing.T) map[string][]byte {
+	t.Helper()
 
 	files := importcheck.ProductionImporters(t, "github.com/junioryono/billet/internal/state")
 
@@ -94,20 +208,7 @@ func TestOnlyTheTestLedgerStretchesTheStartupBudget(t *testing.T) {
 		sources[filepath.ToSlash(rel)] = body
 	}
 
-	uses, inOpen := startupBudgetUses(t, sources)
-
-	if len(uses) != 1 || !strings.HasPrefix(uses[0], budgetCaller+":") {
-		t.Errorf("WithStartupBudget is named at %v; its one use is %s's template build", uses, budgetCaller)
-	}
-
-	if writes := startupBudgetWrites(t, sources); len(writes) != 0 {
-		t.Errorf("the startup budget is set at %v, outside WithStartupBudget and openDir's handle", writes)
-	}
-
-	if !inOpen {
-		t.Errorf("%s does not pass WithStartupBudget to state.Open, so the template is migrated under "+
-			"the production budget", budgetCaller)
-	}
+	return sources
 }
 
 // THE SCAN SEES EVERY WAY TO NAME IT: a wrapper of the same name, whose body the
@@ -233,13 +334,43 @@ func openDir() { db := &DB{startupBudget: mode.budget()} }
 // budgetTypes are the types that carry a startup budget.
 var budgetTypes = []string{"openMode", "DB"}
 
-// startupBudgetWrites lists, as file:line:column, every way the sources under
-// internal/state set a startupBudget field: an assignment or increment, its
-// address taken, a keyed literal that names it, an unkeyed literal of a type
-// that carries it, or an alias of such a type, in a function or a package-level
-// declaration alike. Only WithStartupBudget's own assignment and openDir's
-// `startupBudget: mode.budget()` are permitted.
+// guardedField is a field of openMode and DB that one test-only option sets:
+// the option whose body may assign it, and the openMode method openDir's handle
+// literal may take it from, or, with no method, the mode's own field of that
+// name.
+type guardedField struct {
+	field, option, modeMethod string
+}
+
+var (
+	budgetField  = guardedField{field: "startupBudget", option: "WithStartupBudget", modeMethod: "budget"}
+	throughField = guardedField{field: "schemaThrough", option: "WithSchemaThrough"}
+)
+
+// fromMode reports whether expr is what openDir's handle literal may set g's
+// field from.
+func (g guardedField) fromMode(expr ast.Expr) bool {
+	if g.modeMethod == "" {
+		return isSelector(expr, "mode", g.field)
+	}
+
+	return isMethodCall(expr, "mode", g.modeMethod)
+}
+
+// startupBudgetWrites is fieldWrites for the startup budget.
 func startupBudgetWrites(t *testing.T, sources map[string][]byte) []string {
+	t.Helper()
+
+	return fieldWrites(t, sources, budgetField)
+}
+
+// fieldWrites lists, as file:line:column, every way the sources under
+// internal/state set g's field: an assignment or increment, its address taken,
+// a keyed literal that names it, an unkeyed literal of a type that carries it,
+// or an alias of such a type, in a function or a package-level declaration
+// alike. Only g's option's own assignment and openDir's
+// `<field>: mode.<modeMethod>()` are permitted.
+func fieldWrites(t *testing.T, sources map[string][]byte, g guardedField) []string {
 	t.Helper()
 
 	fset := token.NewFileSet()
@@ -264,9 +395,10 @@ func startupBudgetWrites(t *testing.T, sources map[string][]byte) []string {
 	}
 
 	// HOW MANY FIELDS EACH BUDGET TYPE HAS, from its declaration: an unkeyed
-	// literal with that many elements is refused whatever its type is spelled as,
-	// since an element of a slice literal names no type at all.
+	// literal with that many elements and no type of its own is refused, since an
+	// element of a slice literal names no type at all.
 	widths := budgetTypeWidths(files)
+	own := budgetStructs(files)
 
 	for _, file := range files {
 		for _, decl := range file.Decls {
@@ -280,26 +412,25 @@ func startupBudgetWrites(t *testing.T, sources map[string][]byte) []string {
 				switch node := n.(type) {
 				case *ast.AssignStmt:
 					for _, lhs := range node.Lhs {
-						if isBudgetField(lhs) && within != "WithStartupBudget" {
+						if isField(lhs, g.field) && within != g.option {
 							write(lhs)
 						}
 					}
 				case *ast.RangeStmt:
-					if node.Tok == token.ASSIGN && (isBudgetField(node.Key) || isBudgetField(node.Value)) {
+					if node.Tok == token.ASSIGN && (isField(node.Key, g.field) || isField(node.Value, g.field)) {
 						write(node)
 					}
 				case *ast.IncDecStmt:
-					if isBudgetField(node.X) {
+					if isField(node.X, g.field) {
 						write(node)
 					}
 				case *ast.UnaryExpr:
-					if node.Op == token.AND && isBudgetField(node.X) {
+					if node.Op == token.AND && isField(node.X, g.field) {
 						write(node)
 					}
 				case *ast.KeyValueExpr:
 					key, ok := node.Key.(*ast.Ident)
-					if ok && key.Name == "startupBudget" &&
-						(within != "openDir" || !isMethodCall(node.Value, "mode", "budget")) {
+					if ok && key.Name == g.field && (within != "openDir" || !g.fromMode(node.Value)) {
 						write(node)
 					}
 				case *ast.CompositeLit:
@@ -314,13 +445,25 @@ func startupBudgetWrites(t *testing.T, sources map[string][]byte) []string {
 						return true
 					}
 
+					// A LITERAL THAT NAMES ITS TYPE IS JUDGED BY THE NAME; only one
+					// whose type is elided, an element of a slice or map literal, is
+					// judged by its width, which an unrelated []string of as many
+					// elements would otherwise match.
 					if id, ok := node.Type.(*ast.Ident); ok && slices.Contains(budgetTypes, id.Name) {
 						write(node)
-					} else if slices.Contains(widths, len(node.Elts)) {
+					} else if node.Type == nil && slices.Contains(widths, len(node.Elts)) {
 						write(node)
 					}
 				case *ast.TypeSpec:
 					if id, ok := node.Type.(*ast.Ident); ok && slices.Contains(budgetTypes, id.Name) {
+						write(node)
+					}
+				case *ast.StructType:
+					// ANOTHER STRUCT DECLARING THE FIELD, named or anonymous, is
+					// how an unkeyed literal of a type the rules above cannot name
+					// converts into the mode or the handle: a conversion needs the
+					// field names to match.
+					if !own[node] && declaresField(node, g.field) {
 						write(node)
 					}
 				}
@@ -333,11 +476,11 @@ func startupBudgetWrites(t *testing.T, sources map[string][]byte) []string {
 	return writes
 }
 
-// isBudgetField reports whether expr is x.startupBudget, parenthesised or not.
-func isBudgetField(expr ast.Expr) bool {
+// isField reports whether expr is x.<name>, parenthesised or not.
+func isField(expr ast.Expr, name string) bool {
 	sel, ok := ast.Unparen(expr).(*ast.SelectorExpr)
 
-	return ok && sel.Sel.Name == "startupBudget"
+	return ok && sel.Sel.Name == name
 }
 
 // budgetTypeWidths is how many fields each budget type declared in files has.
@@ -370,6 +513,42 @@ func budgetTypeWidths(files []*ast.File) []int {
 	return widths
 }
 
+// budgetStructs is the struct type of each budget type's own declaration in
+// files.
+func budgetStructs(files []*ast.File) map[*ast.StructType]bool {
+	own := map[*ast.StructType]bool{}
+
+	for _, file := range files {
+		ast.Inspect(file, func(n ast.Node) bool {
+			spec, ok := n.(*ast.TypeSpec)
+			if !ok || !slices.Contains(budgetTypes, spec.Name.Name) {
+				return true
+			}
+
+			if st, ok := spec.Type.(*ast.StructType); ok {
+				own[st] = true
+			}
+
+			return true
+		})
+	}
+
+	return own
+}
+
+// declaresField reports whether st has a field named name.
+func declaresField(st *ast.StructType, name string) bool {
+	for _, field := range st.Fields.List {
+		for _, id := range field.Names {
+			if id.Name == name {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
 // isMethodCall reports whether expr is recv.name() with no arguments.
 func isMethodCall(expr ast.Expr, recv, name string) bool {
 	call, ok := expr.(*ast.CallExpr)
@@ -377,46 +556,26 @@ func isMethodCall(expr ast.Expr, recv, name string) bool {
 	return ok && len(call.Args) == 0 && isSelector(call.Fun, recv, name)
 }
 
-// startupBudgetUses lists every place the sources name WithStartupBudget, as
-// file:line:column, except its declared name in budgetDeclaration, and reports
-// whether budgetCaller's build passes state.WithStartupBudget(templateBudget) to
-// state.Open. Every identifier counts, so a selector, a bare name under a dot
-// import, a method value and a same-named wrapper are each a use.
+// startupBudgetUses is namedUses for WithStartupBudget, and reports whether
+// budgetCaller's build passes state.WithStartupBudget(templateBudget) to
+// state.Open.
 func startupBudgetUses(t *testing.T, sources map[string][]byte) ([]string, bool) {
 	t.Helper()
 
-	fset := token.NewFileSet()
+	uses := namedUses(t, sources, budgetField.option)
 
-	var uses []string
+	fset := token.NewFileSet()
 
 	inOpen := false
 
 	for rel, body := range sources {
+		if rel != budgetCaller {
+			continue
+		}
+
 		file, err := parser.ParseFile(fset, rel, body, 0)
 		if err != nil {
 			t.Fatalf("parse %s: %v", rel, err)
-		}
-
-		var declared *ast.Ident
-
-		if rel == budgetDeclaration {
-			for _, decl := range file.Decls {
-				if fd, ok := decl.(*ast.FuncDecl); ok && fd.Recv == nil && fd.Name.Name == "WithStartupBudget" {
-					declared = fd.Name
-				}
-			}
-		}
-
-		ast.Inspect(file, func(n ast.Node) bool {
-			if id, ok := n.(*ast.Ident); ok && id.Name == "WithStartupBudget" && id != declared {
-				uses = append(uses, fset.Position(id.Pos()).String())
-			}
-
-			return true
-		})
-
-		if rel != budgetCaller {
-			continue
 		}
 
 		for _, decl := range file.Decls {
@@ -447,9 +606,48 @@ func startupBudgetUses(t *testing.T, sources map[string][]byte) ([]string, bool)
 		}
 	}
 
+	return uses, inOpen
+}
+
+// namedUses lists every place the sources name option, as file:line:column,
+// except its declared name in budgetDeclaration. Every identifier counts, so a
+// selector, a bare name under a dot import, a method value and a same-named
+// wrapper are each a use.
+func namedUses(t *testing.T, sources map[string][]byte, option string) []string {
+	t.Helper()
+
+	fset := token.NewFileSet()
+
+	var uses []string
+
+	for rel, body := range sources {
+		file, err := parser.ParseFile(fset, rel, body, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", rel, err)
+		}
+
+		var declared *ast.Ident
+
+		if rel == budgetDeclaration {
+			for _, decl := range file.Decls {
+				if fd, ok := decl.(*ast.FuncDecl); ok && fd.Recv == nil && fd.Name.Name == option {
+					declared = fd.Name
+				}
+			}
+		}
+
+		ast.Inspect(file, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok && id.Name == option && id != declared {
+				uses = append(uses, fset.Position(id.Pos()).String())
+			}
+
+			return true
+		})
+	}
+
 	slices.Sort(uses)
 
-	return uses, inOpen
+	return uses
 }
 
 func isSelector(expr ast.Expr, pkg, name string) bool {
