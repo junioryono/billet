@@ -3,6 +3,7 @@ package websocket
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"errors"
 	"net"
@@ -44,6 +45,11 @@ type Conn struct {
 // every refusal is an ordinary answer, never the library's own after the stream opened.
 func Offers(r *http.Request, subprotocol string) bool {
 	if !r.ProtoAtLeast(1, 1) || r.Method != http.MethodGet {
+		return false
+	}
+
+	// NO BODY: the hijack would wait on one before the stream began, past every bound.
+	if r.ContentLength != 0 || len(r.TransferEncoding) > 0 {
 		return false
 	}
 
@@ -98,7 +104,14 @@ func headerHas(h http.Header, name, token string) bool {
 func Accept(w http.ResponseWriter, r *http.Request, subprotocol string) (*Conn, error) {
 	hw := &hijackKept{ResponseWriter: w}
 
-	conn, err := ws.Accept(hw, r, &ws.AcceptOptions{Subprotocols: []string{subprotocol}, InsecureSkipVerify: true})
+	// THE SUBPROTOCOL AS BILLET SPELLS IT, alone: the library takes the first offer that
+	// matches without case and answers in its spelling, which Offers has already found
+	// exactly.
+	offered := r.Clone(r.Context())
+	offered.Header.Set("Sec-WebSocket-Protocol", subprotocol)
+
+	conn, err := ws.Accept(hw, offered, &ws.AcceptOptions{Subprotocols: []string{subprotocol},
+		InsecureSkipVerify: true})
 	if err != nil {
 		return nil, err
 	}
@@ -182,9 +195,20 @@ func (c *Conn) Close(code int, reason string) {
 	case <-wait.C:
 	}
 
-	if c.raw != nil {
-		_ = c.raw.Close()
+	// THE TRANSPORT UNDER TLS, which closes without writing TLS's own close to a peer that
+	// stopped reading.
+	raw := c.raw
+	if t, ok := raw.(*tls.Conn); ok {
+		raw = t.NetConn()
+	}
+
+	if raw != nil {
+		_ = raw.Close()
 	}
 
 	<-done
 }
+
+// CloseWait is how long a close's handshake may take before the connection is closed
+// under it.
+func CloseWait() time.Duration { return closeWait }

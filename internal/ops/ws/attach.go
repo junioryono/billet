@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/junioryono/billet/internal/api/apiwire"
@@ -165,12 +166,32 @@ func (c *client) attachOnce(ctx context.Context, id string, tty *os.File, pump *
 	in := pump.session()
 	defer in.end()
 
-	status, err := relayterm.Terminal(ctx, tty, in, out, stream)
+	// REACHED ONLY ONCE THE GUEST SENT SOMETHING: an upgrade closed before the guest's
+	// first frame earns no reconnects back.
+	heard := &heardFrom{ReadWriteCloser: stream}
+
+	status, err := relayterm.Terminal(ctx, tty, in, out, heard)
 	if err != nil {
-		return 0, true, err
+		return 0, heard.heard.Load(), err
 	}
 
-	return status, true, nil
+	return status, heard.heard.Load(), nil
+}
+
+// heardFrom is a stream that says whether anything was read from it.
+type heardFrom struct {
+	io.ReadWriteCloser
+
+	heard atomic.Bool
+}
+
+func (h *heardFrom) Read(p []byte) (int, error) {
+	n, err := h.ReadWriteCloser.Read(p)
+	if n > 0 {
+		h.heard.Store(true)
+	}
+
+	return n, err
 }
 
 // refusedUpgrade is an upgrade the edge, or Access, refused, in their words.

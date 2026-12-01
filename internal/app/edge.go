@@ -133,8 +133,16 @@ func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, plan
 		return nil, err
 	}
 
-	srv, err := edge.New(ctx, opts)
+	// THE EDGE'S OWN LIFE, which its stopping ends before it waits for its terminals: every
+	// grant, binding and terminal derives from it, so each terminal is told the edge is
+	// stopping rather than outliving the wait.
+	life, stop := context.WithCancel(ctx)
+	attach.base = life
+
+	srv, err := edge.New(life, opts)
 	if err != nil {
+		stop()
+
 		return nil, err
 	}
 
@@ -142,6 +150,8 @@ func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, plan
 	if ln == nil {
 		var lc net.ListenConfig
 		if ln, err = lc.Listen(ctx, "tcp", e.Listen); err != nil {
+			stop()
+
 			return nil, fmt.Errorf("server.edge.listen %s: %w", e.Listen, err)
 		}
 	}
@@ -154,7 +164,7 @@ func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, plan
 	httpServer := &http.Server{Handler: srv.Handler(), ReadHeaderTimeout: edgeReadHeaderTimeout,
 		ReadTimeout: edgeReadTimeout, WriteTimeout: edgeWriteTimeout, IdleTimeout: edgeIdleTimeout,
 		MaxHeaderBytes: edgeMaxHeaderBytes, ErrorLog: slog.NewLogLogger(log.Handler(), slog.LevelWarn),
-		BaseContext: func(net.Listener) context.Context { return ctx }}
+		BaseContext: func(net.Listener) context.Context { return life }}
 
 	background("edge", func(loop context.Context) {
 		stopped := make(chan struct{})
@@ -169,8 +179,9 @@ func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, plan
 				log.Warn("the edge did not drain in time; closing what it still serves", "error", err)
 			}
 
-			// THE TERMINALS TOO, which a shutdown does not wait for: each is closed with 1001
-			// as the edge's life ends, within the same bound.
+			// THE TERMINALS TOO, which a shutdown does not wait for: the edge's life ends, so
+			// each is closed with 1001, and they are waited for within the same bound.
+			stop()
 			srv.WaitAttaches(shut)
 		}()
 

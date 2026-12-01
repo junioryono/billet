@@ -106,7 +106,7 @@ A later front end is added to that list deliberately. The application's own cook
 |---|---|
 | Not a GET | 405 `method_not_allowed` |
 | A browser's `Origin` other than the public origin (none, as a command line sends, is accepted) | 403 `forbidden` |
-| Not a handshake the library would take: HTTP/1.1, an upgrade to websocket, version 13, one well-formed key, and the subprotocol exactly as written | 400 `bad_request` |
+| Not a handshake the library would take: HTTP/1.1, an upgrade to websocket, version 13, one well-formed key, no body, and the subprotocol exactly as written | 400 `bad_request` |
 | Every person's terminals (128) at their bound | 503 `unavailable` |
 | No grant | 401 |
 | The person's own terminals (8, by GitHub's id, which a rename does not change) at their bound | 429 `unavailable` |
@@ -117,8 +117,8 @@ A later front end is added to that list deliberately. The application's own cook
 | GitHub could not be asked, or the ledger could not tell | 503 `unavailable` |
 | No workspaces App at all | 501 `not_offered` |
 | A node older than the relay channel, or a guest that serves no terminal | 501 `not_offered` |
-| The node could not be reached, or did not open the terminal within 30 seconds | 503 `unavailable` |
-| The workspace moved while the terminal opened, or the grant ended meanwhile | 409, or 401 |
+| The node could not be reached, or did not open the terminal within 30 seconds (an open whose frame cannot be written to a stalled channel is bounded instead by the channel's own 45 seconds) | 503 `unavailable` |
+| The workspace moved or stopped while the terminal opened, read again from the ledger once it has, or the grant ended meanwhile | 409, 503 for a ledger that could not tell, or 401 |
 
 **What it carries.** Each binary message carries exactly one ADR-032 frame of a kind the client may send: data, or a window's size of exactly its four bytes. A text message, a frame of another kind, or a message that is not exactly one frame closes the stream with 1003; one larger than a frame is closed by the library with 1009. Each frame the guest sends is one message. The edge reads at most a frame and its header a message; the command line reads a message as a stream, and needs no bound.
 
@@ -133,11 +133,11 @@ A later front end is added to that list deliberately. The application's own cook
 | A message that is not one frame a client sends | 1003 |
 | The relay to the guest ended without an exit, a snapshot's restore included | 4502 |
 
-The command line's reader sees 1000 and 1001 alike as the stream's end; only the first follows the guest's exit. A close is sent within five seconds, after which the connection is closed under a client that did not answer it, and the edge, when it stops, waits as long for its terminals to close. A close's reason is billet's words, never the guest's. The stream is bound to the workspace's compute by the same binding the previews are (`edgePreviews.Bind`, with no port), so a suspend or a move ends it as it ends a preview.
+The command line's reader sees 1000 and 1001 alike as the stream's end; only the first follows the guest's exit. A close is sent within five seconds, after which the connection is closed under a client that did not answer it, and the edge, when it stops, ends its own life first, so each terminal is told so, and then waits as long for them to close. The node's stream is closed after the shell's exit and aborted for every other cause, so input the node has queued never reaches a guest whose terminal ended for its authority or its compute; an Exit is delivered before the close that follows it. A close's reason is billet's words, never the guest's. The stream is bound to the workspace's compute by the same binding the previews are (`edgePreviews.Bind`, with no port), so a suspend or a move ends it as it ends a preview.
 
 **Asked again while it is open.** At every `authorization_recheck` (5 minutes), within 30 seconds: a session's own recheck, which asks GitHub whether the person's sign-in still stands, then the API's decision and GitHub's proof again. Each recheck also marks the workspace in use, as a preview's request does, so idle warnings see a terminal. That is about three calls to GitHub a terminal every five minutes, which at the bound of 128 is within an installation's hourly limit with room for everything else.
 
-**A command line's terminal lasts at most its access token's hour.** A token's grant ends at its expiry, and the terminal with it (4401, which ends the shell the guest ran for it); the command line refreshes its token and attaches again, a new shell in the same checkout, and a session that reached the guest earns its reconnects again. A session cookie's terminal lasts as long as the session.
+**A command line's terminal lasts at most its access token's hour.** A token's grant ends at its expiry, and the terminal with it (4401, which ends the shell the guest ran for it); the command line refreshes its token and attaches again, a new shell in the same checkout, and a session in which the guest spoke earns its reconnects again; one closed before the guest said anything does not. A session cookie's terminal lasts as long as the session.
 
 **The guest's terminal.** A workspace's guest starts the terminal server once its deliveries are received and its checkout mounted, when its metadata asks with `guest-attach`, which a workspace's always does: the same `billet guest attach-serve` a job's guest runs, as the workspace's user, starting in its checkout. It never starts before a golden's capture, since a golden's build is no workspace. A guest from before this answers that nothing listens, which is answered as not offered.
 

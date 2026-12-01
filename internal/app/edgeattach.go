@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/junioryono/billet/internal/github"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/nodeplane"
+	"github.com/junioryono/billet/internal/relay/mux"
 	"github.com/junioryono/billet/internal/webauth"
 	"github.com/junioryono/billet/internal/workspace"
 	"github.com/junioryono/billet/internal/workspacectl"
@@ -110,31 +112,89 @@ func (e *edgeAttach) Open(ctx context.Context, g *webauth.Grant, id string) (*ed
 		Kind: nodeapi.StreamWorkspaceTerminal, Compute: ws.CurrentCompute,
 	})
 
-	switch {
-	case err == nil && life.Err() != nil:
-		_ = stream.Close()
+	if err != nil {
+		// ASKED BEFORE THE BINDING IS LET GO, which would end it too: an open its binding
+		// ended is answered for why the binding ended.
+		ended := life.Err() != nil
 
 		end()
 
-		return nil, refuseAttachMoved
-	case err != nil:
-		// ASKED BEFORE THE BINDING IS LET GO, which would end it too.
-		moved := life.Err() != nil
-
-		end()
-
-		if moved {
-			return nil, refuseAttachMoved
+		if ended {
+			return nil, e.whyMoved(ctx, g, id, ws.CurrentCompute)
 		}
 
 		return nil, attachStreamRefusal(err)
+	}
+
+	abort := abortOf(stream)
+
+	// ONE THAT OPENED LATE, or across a stop the binding has not seen yet, is no
+	// terminal: the workspace is read again, and must still run on the compute it opened
+	// on.
+	switch {
+	case open.Err() != nil && life.Err() == nil:
+		abort()
+		end()
+
+		return nil, refuseAttachUnreached
+	case life.Err() != nil:
+		abort()
+		end()
+
+		return nil, e.whyMoved(ctx, g, id, ws.CurrentCompute)
+	}
+
+	if refused := e.stillOn(ctx, g, id, ws.CurrentCompute); refused != nil {
+		abort()
+		end()
+
+		return nil, refused
 	}
 
 	// IN USE: a terminal is work in the workspace, as a preview's request is, so idle
 	// warnings see it (and again at every recheck, below).
 	e.bindings.Used(ctx, edge.PreviewTarget{Workspace: ws.ID, Compute: ws.CurrentCompute})
 
-	return &edge.Attachment{Stream: stream, Life: life, End: end}, nil
+	return &edge.Attachment{Stream: stream, Life: life, End: end, Abort: abort}, nil
+}
+
+// stillOn is nil when workspace id still runs on compute for g, read again from the
+// ledger; otherwise the refusal that says why not.
+func (e *edgeAttach) stillOn(ctx context.Context, g *webauth.Grant, id, compute string) *api.Refusal {
+	ws, refused := e.ops.Attachable(ctx, g, id)
+
+	switch {
+	case refused != nil:
+		return refused
+	case ws.CurrentCompute != compute:
+		return refuseAttachMoved
+	default:
+		return nil
+	}
+}
+
+// whyMoved is the refusal for an open whose binding ended: the ledger's own answer when it
+// has one (could-not-tell included), and moved otherwise.
+func (e *edgeAttach) whyMoved(ctx context.Context, g *webauth.Grant, id, compute string) *api.Refusal {
+	if refused := e.stillOn(ctx, g, id, compute); refused != nil {
+		return refused
+	}
+
+	return refuseAttachMoved
+}
+
+// abortOf is what ends stream at once, its pending input with it: a relay stream's reset as
+// lost, where a normal close would let the node deliver what was queued first.
+func abortOf(stream io.ReadWriteCloser) func() {
+	return func() {
+		if r, ok := stream.(interface{ Reset(code byte) }); ok {
+			r.Reset(mux.ResetLost)
+
+			return
+		}
+
+		_ = stream.Close()
+	}
 }
 
 // Recheck asks again whether g may still attach to workspace id, its owner proved

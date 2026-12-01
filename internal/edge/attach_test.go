@@ -30,6 +30,7 @@ type fakeAttach struct {
 	hang    chan struct{}
 	opened  int
 	ended   int
+	aborted int
 	guest   net.Conn
 	life    context.Context
 	move    context.CancelFunc
@@ -57,7 +58,21 @@ func (f *fakeAttach) Open(context.Context, *webauth.Grant, string) (*Attachment,
 
 		f.ended++
 		move()
+	}, Abort: func() {
+		f.mu.Lock()
+		f.aborted++
+		f.mu.Unlock()
+
+		_ = near.Close()
 	}}, nil
+}
+
+// abortedCount is how many terminals were aborted rather than closed.
+func (f *fakeAttach) abortedCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return f.aborted
 }
 
 func (f *fakeAttach) Recheck(context.Context, *webauth.Grant, string) *api.Refusal {
@@ -401,6 +416,13 @@ func TestAnAttachEndsWithTheCodeThatSaysWhy(t *testing.T) {
 				}
 			case <-time.After(10 * time.Second):
 				t.Fatalf("%s: the attach went on", name)
+			}
+
+			// ABORTED FOR EVERY CAUSE BUT THE SHELL'S EXIT, so no input queued at the node reaches
+			// a guest whose terminal ended for its authority or its compute.
+			if aborted := ar.source.abortedCount(); (aborted == 1) == (tc.code == websocket.CloseNormal) {
+				t.Errorf("%s: the terminal was aborted %d times; it is aborted for any cause but the exit", name,
+					aborted)
 			}
 
 			// LET GO, ONCE: the binding ended, and the guest's end of the terminal reads its close.

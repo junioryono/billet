@@ -38,11 +38,14 @@ type AttachSource interface {
 }
 
 // Attachment is an open terminal: the relay stream to the guest, and the life of the
-// workspace's binding to the compute it was opened on, which End lets go.
+// workspace's binding to the compute it was opened on, which End lets go. Abort ends the
+// stream at once, what the client sent and the node has not delivered with it, where
+// Close would let it be delivered first.
 type Attachment struct {
 	Stream io.ReadWriteCloser
 	Life   context.Context //nolint:containedctx // the workspace's binding, which the stream ends with
 	End    func()
+	Abort  func()
 }
 
 // The attach bounds: the attaches one person holds open, and every person's, taken
@@ -154,6 +157,14 @@ func (s *Server) attach(w http.ResponseWriter, r *http.Request) {
 
 	att, refused := s.opts.Attach.Open(r.Context(), grant, id)
 	if refused != nil {
+		// A GRANT THAT ENDED WHILE THE TERMINAL OPENED is why it was refused, whatever the
+		// open that it cancelled answered.
+		if !grant.Holds() {
+			api.WriteError(w, http.StatusUnauthorized, api.CodeUnauthenticated, "the authorisation ended; sign in again")
+
+			return
+		}
+
 		api.WriteError(w, refused.Status, refused.Code, refused.Message)
 
 		return
@@ -164,13 +175,13 @@ func (s *Server) attach(w http.ResponseWriter, r *http.Request) {
 	// opened refuses here, before the upgrade, and the stream opened for it is closed.
 	switch {
 	case !grant.Holds():
-		_ = att.Stream.Close()
+		att.Abort()
 
 		api.WriteError(w, http.StatusUnauthorized, api.CodeUnauthenticated, "the authorisation ended; sign in again")
 
 		return
 	case att.Life.Err() != nil:
-		_ = att.Stream.Close()
+		att.Abort()
 
 		api.WriteError(w, http.StatusConflict, api.CodeConflict, "the workspace moved while its terminal opened; try again")
 
@@ -185,15 +196,17 @@ func (s *Server) attach(w http.ResponseWriter, r *http.Request) {
 	_ = rc.SetReadDeadline(time.Time{})  //nolint:errcheck // a server without deadlines answers ErrNotSupported, and has none to lift
 	_ = rc.SetWriteDeadline(time.Time{}) //nolint:errcheck // a server without deadlines answers ErrNotSupported, and has none to lift
 
+	// COUNTED BEFORE THE UPGRADE: once the connection is hijacked the server's shutdown
+	// no longer sees it, and the edge's must.
+	s.attaches.running.Add(1)
+	defer s.attaches.running.Done()
+
 	conn, err := websocket.Accept(w, r, AttachProtocol)
 	if err != nil {
-		_ = att.Stream.Close()
+		att.Abort()
 
 		return
 	}
-
-	s.attaches.running.Add(1)
-	defer s.attaches.running.Done()
 
 	session, _ := s.cookies.SessionToken(r)
 	s.relayAttach(r.Context(), conn, grant, session, id, att)
@@ -273,8 +286,12 @@ func (s *Server) relayAttach(req context.Context, conn *websocket.Conn, g *webau
 	wire := context.WithoutCancel(req)
 
 	// THE GUEST'S FRAMES, one a message; an Exit is sent on and ends the stream. It is
-	// recorded before it is written, so no cause racing its delivery closes over it.
+	// recorded before it is written, so no cause racing its delivery closes over it, and the
+	// close waits for its write (guestDone).
+	guestDone := make(chan struct{})
+
 	wg.Go(func() {
+		defer close(guestDone)
 		defer cancel()
 
 		for {
@@ -362,8 +379,27 @@ func (s *Server) relayAttach(req context.Context, conn *websocket.Conn, g *webau
 
 	code, reason := s.attachClose(g, att, &end)
 
-	// THE GUEST'S STREAM FIRST, so its reader ends; then the client's, within its bound.
-	_ = att.Stream.Close()
+	// AN EXIT IS DELIVERED BEFORE THE CLOSE THAT FOLLOWS IT, within the close's own bound.
+	if code == websocket.CloseNormal {
+		wait := time.NewTimer(websocket.CloseWait())
+
+		select {
+		case <-guestDone:
+		case <-wait.C:
+		}
+
+		wait.Stop()
+	}
+
+	// THE GUEST'S STREAM FIRST, so its reader ends: closed after the shell's exit or the
+	// client leaving, which have nothing left to deliver, and aborted for every other
+	// cause, so input queued at the node never reaches a guest whose terminal ended for
+	// its authority or its compute. Then the client's, within its bound.
+	if code == websocket.CloseNormal || code == 0 {
+		_ = att.Stream.Close()
+	} else {
+		att.Abort()
+	}
 
 	if code == 0 {
 		conn.Close(websocket.CloseNormal, "")
@@ -411,6 +447,11 @@ func (s *Server) recheckAttach(ctx context.Context, g *webauth.Grant, session we
 
 	select {
 	case a := <-got:
+		// AN ANSWER AT THE BOUND IS NOT ONE WITHIN IT: both may be ready at once.
+		if check.Err() != nil && !a.moved && !a.ended {
+			return false, true
+		}
+
 		return a.moved, a.ended
 	case <-check.Done():
 		return false, true

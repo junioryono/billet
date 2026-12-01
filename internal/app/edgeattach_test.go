@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"sync"
 	"testing"
 	"time"
 
@@ -276,4 +277,49 @@ func (c *closeRecorder) Close() error {
 	c.s.closed = true
 
 	return nil
+}
+
+// A STOP THE BINDING HAS NOT SEEN YET STILL REFUSES THE TERMINAL: the workspace is read again
+// once the terminal has opened, and one that no longer runs where it opened is refused, its
+// stream ended at once.
+func TestAStopWhileATerminalOpensRefusesIt(t *testing.T) {
+	t.Parallel()
+
+	streams := &attachStreams{}
+	a, _ := anAttach(attachProver{}, streams)
+
+	running := aRunningPreviewWorkspace()
+	stopped := running
+	stopped.State = workspace.StateSuspending
+
+	a.ops = api.NewWorkspaceOps(&changingWorkspaces{reads: []workspace.Workspace{running, stopped}})
+
+	if _, refused := a.Open(t.Context(), theOwner(t), previewWS); refused == nil ||
+		refused.Status != http.StatusConflict {
+		t.Fatalf("a terminal opened across a stop answered %+v, want 409", refused)
+	}
+
+	if len(streams.opens) != 1 {
+		t.Fatalf("the terminal was opened %d times", len(streams.opens))
+	}
+}
+
+// changingWorkspaces answers each read with the next of reads, and the last after them.
+type changingWorkspaces struct {
+	api.Workspaces
+
+	mu    sync.Mutex
+	reads []workspace.Workspace
+}
+
+func (c *changingWorkspaces) Get(context.Context, string) (workspace.Workspace, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	ws := c.reads[0]
+	if len(c.reads) > 1 {
+		c.reads = c.reads[1:]
+	}
+
+	return ws, nil
 }

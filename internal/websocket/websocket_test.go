@@ -109,6 +109,9 @@ func TestOnlyAHandshakeAcceptWillTakeOffersTheSubprotocol(t *testing.T) {
 		"a key that is not base64":  {edit: func(r *http.Request) { r.Header.Set("Sec-WebSocket-Key", "not a key!") }},
 		"a key of another length":   {edit: func(r *http.Request) { r.Header.Set("Sec-WebSocket-Key", "c2hvcnQ=") }},
 		"two keys":                  {edit: func(r *http.Request) { r.Header.Add("Sec-WebSocket-Key", key) }},
+		"a body":                    {edit: func(r *http.Request) { r.ContentLength = 5 }},
+		"a body of unknown length":  {edit: func(r *http.Request) { r.ContentLength = -1 }},
+		"a chunked body":            {edit: func(r *http.Request) { r.TransferEncoding = []string{"chunked"} }},
 	} {
 		r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", http.NoBody)
 		r.Header.Set("Connection", "Upgrade")
@@ -163,5 +166,55 @@ func TestACloseNobodyAnswersEndsWithinItsBound(t *testing.T) {
 		}
 	case <-time.After(30 * time.Second):
 		t.Fatal("a close nobody answered never ended")
+	}
+}
+
+// THE SUBPROTOCOL BILLET SPELLS IS THE ONE TAKEN, even after a differently cased offer of it
+// that the library would otherwise take first and answer in its spelling: a handshake
+// written by hand, since a client of this package offers only the one.
+func TestTheSubprotocolTakenIsBilletsSpelling(t *testing.T) {
+	t.Parallel()
+
+	accepted := make(chan error, 1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, "billet.test")
+		accepted <- err
+
+		if err == nil {
+			conn.Close(websocket.CloseNormal, "")
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL, http.NoBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req.Header.Set("Connection", "Upgrade")
+	req.Header.Set("Upgrade", "websocket")
+	req.Header.Set("Sec-WebSocket-Version", "13")
+	req.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+	req.Header.Set("Sec-WebSocket-Protocol", "Billet.Test, billet.test")
+
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	select {
+	case err := <-accepted:
+		if err != nil {
+			t.Fatalf("an offer of the exact subprotocol after another spelling was refused: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the server never accepted")
+	}
+
+	if got := resp.Header.Get("Sec-WebSocket-Protocol"); resp.StatusCode != http.StatusSwitchingProtocols ||
+		got != "billet.test" {
+		t.Errorf("the server answered %d taking %q, want 101 and billet's spelling", resp.StatusCode, got)
 	}
 }
