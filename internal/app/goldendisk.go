@@ -23,10 +23,11 @@ type cephRootDisk struct{ *ceph.Client }
 
 // THE CAPABILITIES A FIRECRACKER NODE ASKS ITS DISK FOR, proved here where the two
 // meet: a drift on either side would leave a node that cannot capture or share a
-// golden and says only that its disk keeps none.
+// golden, or give a workspace its checkout, and says only that its disk keeps none.
 var (
-	_ firecracker.GoldenRootDisk  = cephRootDisk{}
-	_ firecracker.GoldenFileStore = cephRootDisk{}
+	_ firecracker.GoldenRootDisk   = cephRootDisk{}
+	_ firecracker.GoldenFileStore  = cephRootDisk{}
+	_ firecracker.WorkspaceVolumes = cephRootDisk{}
 )
 
 // ReclaimGolden reclaims builder's golden, answering the store's refusal of one still

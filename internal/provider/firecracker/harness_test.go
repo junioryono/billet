@@ -73,6 +73,9 @@ type fakeVMM struct {
 	// many PATCHes of a drive still to come fail.
 	onPatch          func()
 	failDrivePatches int
+	// beforeInfo runs as GET / is asked, before it is answered, holding mu, so a test
+	// can choose the state each question is answered with.
+	beforeInfo func()
 	// vcpus and memMiB are the guest shape it reports, as a loaded snapshot set it.
 	vcpus  int
 	memMiB int64
@@ -148,6 +151,10 @@ func (v *fakeVMM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if r.Method == http.MethodGet && r.URL.Path == "/" {
+		if v.beforeInfo != nil {
+			v.beforeInfo()
+		}
+
 		w.Header().Set("Content-Type", "application/json")
 		writeJSON(w, map[string]string{
 			"id": v.id, "state": v.state, "vmm_version": "1.16.1", "app_name": "Firecracker",
@@ -359,6 +366,26 @@ type fakeDisk struct {
 	onShare  func()
 	// fetchErr fails FetchGoldenFiles after it is recorded.
 	fetchErr error
+
+	// volumeCalls records every workspace volume call as "verb name [deployment size]";
+	// claimErr, mapErr, unmapErr and discardVolumeErr fail them, and onClaim, onMap and
+	// onUnmap run inside one, so a test can see what the host held at that moment.
+	volumeCalls      []string
+	claimErr         error
+	mapErr           error
+	unmapErr         error
+	discardVolumeErr error
+	onClaim          func()
+	onMap            func()
+	onUnmap          func()
+	onDiscardVolume  func()
+	// attached is the checkout's attachment mark, markErr fails a mark and
+	// attachedErr a read of it.
+	attached    bool
+	markErr     error
+	attachedErr error
+	// mapAnswers are the devices successive maps answer, theCheckoutDevice once spent.
+	mapAnswers []string
 }
 
 // fakeShare is one golden's files in the fake store.

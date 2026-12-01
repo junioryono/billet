@@ -16,10 +16,12 @@ import (
 // each owner's data key within its domain, wrapped under one of them, and the audit
 // record. Every write here records its audit event in its own transaction.
 //
-// NO KEY IS READ HERE. The ledger's writers reach no file that holds a key: they are
-// handed a Sealer, which wraps and re-wraps with keys already in memory or read by the
-// process that holds them, and a key the ledger names is never answered by minting
-// another.
+// NO KEY IS USED HERE. A data key is wrapped, and re-wrapped, before the transaction
+// that records it begins, by a caller holding the key-encryption keys (internal/app),
+// which may reach a key-management service; the transaction records the result only
+// if nothing it was prepared from has moved since. So no write here holds the single
+// writer slot across a key's use, a network's included, and the methods take wrapped
+// values, never anything that wraps.
 
 var (
 	// ErrNoSealingKey means the ledger has no current key-encryption key, so nothing
@@ -31,19 +33,11 @@ var (
 	// ErrNoDataKey means an owner has no data key: nothing was sealed for it, or its
 	// key was shredded.
 	ErrNoDataKey = errors.New("alloc: no data key is recorded for that owner")
+	// ErrSealingKeyMoved means the current key, or the data keys, changed between a
+	// wrapping prepared outside the ledger and the transaction that would record it:
+	// the caller prepares it again from what the ledger holds now.
+	ErrSealingKeyMoved = errors.New("alloc: the sealing keys changed since this was prepared")
 )
-
-// Sealer wraps data keys under keys this package never holds: a key ring
-// (sealing.Ring's LedgerSealer) satisfies it. Every call is computation over keys
-// already in memory, or a read of a key file another process wrote; none reaches a
-// network. It refuses a domain billet does not seal for, or an owner it cannot bind.
-type Sealer interface {
-	// WrapNewDataKey draws a data key for the owner and wraps it under keyID.
-	WrapNewDataKey(domain, owner, dataKeyID, keyID string) (string, error)
-	// RewrapDataKey opens the owner's data key, wrapped under fromKeyID, and wraps it
-	// under toKeyID.
-	RewrapDataKey(domain, owner, dataKeyID, fromKeyID, wrapped, toKeyID string) (string, error)
-}
 
 // SealingKeyState is where a key-encryption key is in its life.
 type SealingKeyState string
@@ -208,24 +202,57 @@ func (a *Allocator) RegisterSealingKey(ctx context.Context, id, fingerprint, by 
 	})
 }
 
+// SealingDataKeys is every data key as the ledger holds it now, oldest first: what a
+// rotation re-wraps, outside the ledger, before RotateSealingKey records it.
+func (a *Allocator) SealingDataKeys(ctx context.Context) ([]DataKey, error) {
+	var out []DataKey
+
+	err := a.db.View(ctx, func(tx querier) error {
+		rows, err := state.ReadQueries(tx).ListSealingDataKeys(ctx)
+		if err != nil {
+			return fmt.Errorf("alloc: list the data keys: %w", err)
+		}
+
+		for i := range rows {
+			r := &rows[i]
+			out = append(out, DataKey{ID: r.ID, Domain: r.Domain, Owner: r.Owner, KeyID: r.KeyID, Wrapped: r.Wrapped})
+		}
+
+		return nil
+	})
+
+	return out, err
+}
+
 // RotateSealingKey makes toID, a local key whose file the caller has already written
-// durably, the current key in place of fromID, and re-wraps every data key under it in
-// the same transaction; fromID becomes previous. Nothing sealed is touched. It
-// answers how many data keys were re-wrapped. fingerprint commits to the new key, as
+// durably, the current key in place of fromID, and records every data key re-wrapped
+// under it; fromID becomes previous. Nothing sealed is touched. It answers how many
+// data keys were re-wrapped. fingerprint commits to the new key, as
 // RegisterSealingKey's does.
+//
+// THE RE-WRAPPING WAS DONE BEFORE THIS BEGAN, from read (SealingDataKeys), into
+// rewrapped by data key id; the transaction records it only if the ledger still holds
+// exactly read, every data key under the key and with the bytes it was re-wrapped
+// from, and refuses with ErrSealingKeyMoved otherwise, so a data key made, shredded or
+// re-wrapped in between is never left under the old key or given another's bytes.
 //
 // fromID IS THE KEY THE CALLER PROVED IT HOLDS, and a rotation finding another key
 // current is refused: with no data key to unwrap, nothing else would notice that it
 // replaced a key the caller never saw.
-func (a *Allocator) RotateSealingKey(ctx context.Context, fromID, toID, fingerprint, by string,
-	sealer Sealer,
+func (a *Allocator) RotateSealingKey(ctx context.Context, fromID, toID, fingerprint, by string, read []DataKey,
+	rewrapped map[string]string,
 ) (int, error) {
 	if err := checkKeyIdentity(toID, fingerprint); err != nil {
 		return 0, err
 	}
 
-	if strings.TrimSpace(by) == "" || sealer == nil {
-		return 0, fmt.Errorf("%w: a rotation names who asked, and has a sealer", ErrSealingKeyRefused)
+	if strings.TrimSpace(by) == "" {
+		return 0, fmt.Errorf("%w: a rotation names who asked", ErrSealingKeyRefused)
+	}
+
+	if len(rewrapped) != len(read) {
+		return 0, fmt.Errorf("%w: %d data keys were read and %d re-wrapped", ErrSealingKeyRefused, len(read),
+			len(rewrapped))
 	}
 
 	var count int
@@ -245,7 +272,7 @@ func (a *Allocator) RotateSealingKey(ctx context.Context, fromID, toID, fingerpr
 
 		if current.ID != fromID {
 			return fmt.Errorf("%w: key %s is current now, not %s, which this rotation proved held",
-				ErrSealingKeyRefused, current.ID, fromID)
+				ErrSealingKeyMoved, current.ID, fromID)
 		}
 
 		keys, err := q.ListSealingKeys(ctx)
@@ -263,23 +290,39 @@ func (a *Allocator) RotateSealingKey(ctx context.Context, fromID, toID, fingerpr
 			return fmt.Errorf("alloc: list the data keys: %w", err)
 		}
 
+		if len(dataKeys) != len(read) {
+			return fmt.Errorf("%w: the ledger holds %d data keys, and %d were re-wrapped", ErrSealingKeyMoved,
+				len(dataKeys), len(read))
+		}
+
+		was := make(map[string]DataKey, len(read))
+		for i := range read {
+			was[read[i].ID] = read[i]
+		}
+
 		for i := range dataKeys {
 			dk := &dataKeys[i]
 
-			rewrapped, err := sealer.RewrapDataKey(dk.Domain, dk.Owner, dk.ID, dk.KeyID, dk.Wrapped, toID)
-			if err != nil {
-				return fmt.Errorf("alloc: re-wrap data key %s from key %s: %w", dk.ID, dk.KeyID, err)
+			before, ok := was[dk.ID]
+			if !ok || before.KeyID != dk.KeyID || before.Wrapped != dk.Wrapped || before.Domain != dk.Domain ||
+				before.Owner != dk.Owner {
+				return fmt.Errorf("%w: data key %s is not as it was re-wrapped from", ErrSealingKeyMoved, dk.ID)
+			}
+
+			to, ok := rewrapped[dk.ID]
+			if !ok || to == "" {
+				return fmt.Errorf("%w: data key %s was not re-wrapped", ErrSealingKeyRefused, dk.ID)
 			}
 
 			rows, err := q.RewrapSealingDataKey(ctx, ledgerdb.RewrapSealingDataKeyParams{
-				ID: dk.ID, FromKeyID: dk.KeyID, ToKeyID: toID, Wrapped: rewrapped, RewrappedAt: now,
+				ID: dk.ID, FromKeyID: dk.KeyID, ToKeyID: toID, Wrapped: to, RewrappedAt: now,
 			})
 			if err != nil {
 				return fmt.Errorf("alloc: record data key %s re-wrapped: %w", dk.ID, err)
 			}
 
 			if rows != 1 {
-				return fmt.Errorf("%w: data key %s moved while it was being re-wrapped", ErrSealingKeyRefused, dk.ID)
+				return fmt.Errorf("%w: data key %s moved while it was being re-wrapped", ErrSealingKeyMoved, dk.ID)
 			}
 
 			count++
@@ -301,8 +344,11 @@ func (a *Allocator) RotateSealingKey(ctx context.Context, fromID, toID, fingerpr
 		return a.recordSealingEventTx(ctx, q, SealingEvent{Kind: SealingEventKeyRotate, KeyID: toID, Actor: by,
 			Detail: fmt.Sprintf("key %s replaces %s; %d data keys re-wrapped", toID, current.ID, count)})
 	})
+	if err != nil {
+		return 0, err
+	}
 
-	return count, err
+	return count, nil
 }
 
 // RetireSealingKey retires a previous key, permitted only by the ledger's proof that
@@ -360,66 +406,67 @@ func (a *Allocator) RetireSealingKey(ctx context.Context, id, by string) error {
 	})
 }
 
-// DataKeyFor is the owner's data key within its domain, made and wrapped under the
-// current key when the owner has none, in one transaction.
-func (a *Allocator) DataKeyFor(ctx context.Context, domain, owner string, sealer Sealer) (DataKey, error) {
+// RecordDataKey records a data key wrapped outside the ledger (p, its id, domain,
+// owner, the key it is wrapped under and the wrapping) as its owner's, and answers the
+// owner's data key: p, or the one already recorded when another writer's won, whose
+// wrapping the caller then uses and p's it drops. The key p is wrapped under must still
+// be current, or ErrSealingKeyMoved: a data key is never recorded under a key a
+// rotation has replaced, which that rotation did not re-wrap.
+//
+// A PREPARED DATA KEY IS RECORDED ONCE, and its caller drops it afterwards: recorded
+// again after its owner's shred, it would put back the data key the shred destroyed.
+// app.DataKeyFor, the one caller, draws a new data key every time it prepares.
+func (a *Allocator) RecordDataKey(ctx context.Context, p DataKey) (DataKey, error) {
+	if err := checkHexID(p.ID); err != nil {
+		return DataKey{}, fmt.Errorf("%w: a data key's id: %w", ErrSealingKeyRefused, err)
+	}
+
+	if p.Domain == "" || p.Owner == "" || p.Wrapped == "" {
+		return DataKey{}, fmt.Errorf("%w: a data key names its domain, owner and wrapping", ErrSealingKeyRefused)
+	}
+
 	var out DataKey
 
 	err := a.db.Tx(ctx, func(tx *sql.Tx) error {
-		dk, err := a.dataKeyTx(ctx, state.WriteQueries(tx), domain, owner, sealer)
-		out = dk
+		q := state.WriteQueries(tx)
 
-		return err
+		dk, err := q.ReadSealingDataKey(ctx, ledgerdb.ReadSealingDataKeyParams{Domain: p.Domain, Owner: p.Owner})
+		if err == nil {
+			out = DataKey{ID: dk.ID, Domain: p.Domain, Owner: p.Owner, KeyID: dk.KeyID, Wrapped: dk.Wrapped}
+
+			return nil
+		}
+
+		if !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("alloc: read %s %s's data key: %w", p.Domain, p.Owner, err)
+		}
+
+		current, err := q.CurrentSealingKey(ctx)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNoSealingKey
+		}
+
+		if err != nil {
+			return fmt.Errorf("alloc: read the current sealing key: %w", err)
+		}
+
+		if current.ID != p.KeyID {
+			return fmt.Errorf("%w: key %s is current now, not %s, which %s %s's data key was wrapped under",
+				ErrSealingKeyMoved, current.ID, p.KeyID, p.Domain, p.Owner)
+		}
+
+		if err := q.InsertSealingDataKey(ctx, ledgerdb.InsertSealingDataKeyParams{
+			ID: p.ID, Domain: p.Domain, Owner: p.Owner, KeyID: p.KeyID, Wrapped: p.Wrapped, CreatedAt: ts(a.now()),
+		}); err != nil {
+			return fmt.Errorf("alloc: record %s %s's data key: %w", p.Domain, p.Owner, err)
+		}
+
+		out = p
+
+		return nil
 	})
 
 	return out, err
-}
-
-// dataKeyTx is DataKeyFor inside a write, for a writer sealing in the same
-// transaction.
-func (a *Allocator) dataKeyTx(ctx context.Context, q state.WriteOps, domain, owner string, sealer Sealer) (
-	DataKey, error,
-) {
-	dk, err := q.ReadSealingDataKey(ctx, ledgerdb.ReadSealingDataKeyParams{Domain: domain, Owner: owner})
-	if err == nil {
-		return DataKey{ID: dk.ID, Domain: domain, Owner: owner, KeyID: dk.KeyID, Wrapped: dk.Wrapped}, nil
-	}
-
-	if !errors.Is(err, sql.ErrNoRows) {
-		return DataKey{}, fmt.Errorf("alloc: read %s %s's data key: %w", domain, owner, err)
-	}
-
-	if sealer == nil {
-		return DataKey{}, fmt.Errorf("%w: %s %s has no data key, and no sealer was given to make one", ErrNoDataKey,
-			domain, owner)
-	}
-
-	current, err := q.CurrentSealingKey(ctx)
-	if errors.Is(err, sql.ErrNoRows) {
-		return DataKey{}, ErrNoSealingKey
-	}
-
-	if err != nil {
-		return DataKey{}, fmt.Errorf("alloc: read the current sealing key: %w", err)
-	}
-
-	id, err := newLeaseID()
-	if err != nil {
-		return DataKey{}, err
-	}
-
-	wrapped, err := sealer.WrapNewDataKey(domain, owner, id, current.ID)
-	if err != nil {
-		return DataKey{}, fmt.Errorf("alloc: make %s %s's data key: %w", domain, owner, err)
-	}
-
-	if err := q.InsertSealingDataKey(ctx, ledgerdb.InsertSealingDataKeyParams{
-		ID: id, Domain: domain, Owner: owner, KeyID: current.ID, Wrapped: wrapped, CreatedAt: ts(a.now()),
-	}); err != nil {
-		return DataKey{}, fmt.Errorf("alloc: record %s %s's data key: %w", domain, owner, err)
-	}
-
-	return DataKey{ID: id, Domain: domain, Owner: owner, KeyID: current.ID, Wrapped: wrapped}, nil
 }
 
 // ExistingDataKey is the owner's data key within its domain, or ErrNoDataKey: what

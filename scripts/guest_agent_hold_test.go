@@ -5,7 +5,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -30,7 +32,8 @@ func TestTheAgentReadsNothingPerLeaseUntilItsHoldIsReleased(t *testing.T) {
 		wantExit int
 	}{
 		{"a released golden build", "1", 0,
-			[]string{"fetch hold-for-capture", "billet guest hold", "mint", "contract", "after"}, 0},
+			[]string{"fetch hold-for-capture", "billet guest hold", "mint until-answered", "contract until-read",
+				"after"}, 0},
 		{"a hold that ends without a release", "1", 1,
 			[]string{"fetch hold-for-capture", "billet guest hold"}, 1},
 		{"a job's guest", "", 0, []string{"fetch hold-for-capture", "after"}, 0},
@@ -63,8 +66,8 @@ fetch() {
 	fi
 	return 3
 }
-mint_token() { echo mint >>"$CALLS"; }
-check_contract() { echo contract >>"$CALLS"; }
+mint_token() { echo "mint $*" >>"$CALLS"; }
+check_contract() { echo "contract $*" >>"$CALLS"; }
 ` + block + `
 echo after >>"$CALLS"
 `
@@ -138,8 +141,136 @@ func TestTheAgentHoldsBeforeAnythingPerLease(t *testing.T) {
 		t.Fatal("the agent no longer marks its hold")
 	}
 
-	before := body[:hold]
-	if reads := strings.Count(before, "$(fetch "); reads != 1 || !strings.Contains(before, "$(fetch contract)") {
-		t.Errorf("the agent reads %d keys before it holds, want only its contract", reads)
+	keys := map[string]bool{}
+	for _, read := range regexp.MustCompile(`\$\(fetch ([a-z-]+)`).FindAllStringSubmatch(body[:hold], -1) {
+		keys[read[1]] = true
+	}
+
+	if len(keys) != 1 || !keys["contract"] {
+		t.Errorf("the agent reads %v before it holds, want only its contract", keys)
+	}
+}
+
+// A GUEST RELEASED FROM ITS HOLD ASKS FOR ITS TOKEN AND ITS CONTRACT UNTIL ANSWERED: it is
+// never started again, so one that gave up would leave a workspace's checkout never
+// mounted. The agent's own mint_token and check_contract are executed: until-answered
+// waits out a service that does not answer, while the boot's call still gives up, and
+// until-read asks the contract again after a fresh token, while a contract absent or of
+// another number still refuses at once.
+func TestAReleasedGuestAsksForItsTokenAndContractUntilAnswered(t *testing.T) {
+	t.Parallel()
+
+	body := guestAgentBody(t)
+
+	cut := func(name string) string {
+		t.Helper()
+
+		_, rest, found := strings.Cut(body, "\n"+name+"() {\n")
+		if !found {
+			t.Fatalf("the agent no longer defines %s", name)
+		}
+
+		fn, _, found := strings.Cut(rest, "\n}\n")
+		if !found {
+			t.Fatalf("%s has no end", name)
+		}
+
+		return name + "() {\n" + fn + "\n}\n"
+	}
+
+	functions := cut("mint_token") + cut("check_contract") + `WANT_CONTRACT=10
+`
+
+	for _, tc := range []struct {
+		name, call string
+		// silent is how many asks the service leaves unanswered before it answers;
+		// contract is what it answers for the contract, "" for no such key.
+		silent   int
+		contract string
+		// gated refuses the contract while the token is not the fresh one, and says it
+		// absent after twenty such asks, so a loop without remint ends refused.
+		gated    bool
+		want     string
+		wantExit int
+	}{
+		{name: "a token after the service was silent", call: "mint_token until-answered", silent: 130,
+			want: "token=fresh"},
+		{name: "the boot's token gives up", call: "mint_token", silent: 130, wantExit: 1},
+		{name: "a contract after a read that got no answer", call: "check_contract until-read", silent: 3,
+			contract: "10", want: "contract read"},
+		// AN EXPIRED TOKEN: refused until remint replaces it, so a loop that asked again
+		// without one would never be answered.
+		{name: "a contract refused on its expired token", call: "check_contract until-read", contract: "10",
+			gated: true, want: "contract read"},
+		{name: "the boot's contract read gives up", call: "check_contract", silent: 3, contract: "10", wantExit: 1},
+		{name: "a contract of another number", call: "check_contract until-read", contract: "9", wantExit: 1},
+		{name: "no contract", call: "check_contract until-read", wantExit: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			bin := filepath.Join(dir, "bin")
+			count := filepath.Join(dir, "count")
+
+			if err := os.Mkdir(bin, 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			// ONE COUNTER FOR EVERY ASK, a curl's or a fetch's, so "silent" is how many
+			// asks go unanswered first.
+			answered := `n=$(cat "$COUNT" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" >"$COUNT"
+[ "$n" -gt "$SILENT" ]`
+			curl := "#!/bin/bash\n" + answered + " || exit 7\nprintf fresh\n"
+
+			if err := os.WriteFile(filepath.Join(bin, "curl"), []byte(curl), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			script := `set -euo pipefail
+log() { echo "billet-agent: $*" >&2; }
+sleep() { :; }
+MMDS=169.254.169.254
+token=old
+remint() { token=fresh; }
+fetch() {
+	` + answered + ` || return 1
+	if [ "$GATED" = 1 ] && [ "$token" != fresh ]; then
+		[ "$(cat "$COUNT")" -lt 20 ] || return 3
+		return 1
+	fi
+	if [ "$1" = contract ] && [ -n "$CONTRACT" ]; then
+		printf '%s' "$CONTRACT"
+		return 0
+	fi
+	return 3
+}
+` + functions + tc.call + `
+if [ "$CALL" = mint ]; then echo "token=$token"; else echo "contract read"; fi
+`
+
+			cmd := exec.CommandContext(t.Context(), "bash", "-c", script)
+			cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "COUNT="+count,
+				"SILENT="+strconv.Itoa(tc.silent), "CONTRACT="+tc.contract,
+				"GATED="+map[bool]string{false: "0", true: "1"}[tc.gated],
+				"CALL="+map[bool]string{false: "contract", true: "mint"}[strings.HasPrefix(tc.call, "mint_token")])
+
+			out, err := cmd.Output()
+
+			exit := 0
+			if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
+				exit = exitErr.ExitCode()
+			} else if err != nil {
+				t.Fatalf("run %s: %v", tc.call, err)
+			}
+
+			if exit != tc.wantExit {
+				t.Fatalf("%s exited %d, want %d", tc.call, exit, tc.wantExit)
+			}
+
+			if tc.wantExit == 0 && strings.TrimSpace(string(out)) != tc.want {
+				t.Errorf("%s left %q, want %q", tc.call, strings.TrimSpace(string(out)), tc.want)
+			}
+		})
 	}
 }

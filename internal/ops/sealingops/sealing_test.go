@@ -123,7 +123,7 @@ func sealOne(t *testing.T, cfgPath, value string) sealedValue {
 	ring := app.SealingRing(t.Context(), cfg, keysDeployment, a)
 	owner := "repository:7777"
 
-	dk, err := a.DataKeyFor(t.Context(), string(sealing.DomainWorkspaceSecrets), owner, ring.LedgerSealer())
+	dk, err := app.DataKeyFor(t.Context(), a, ring, sealing.DomainWorkspaceSecrets, owner)
 	if err != nil {
 		t.Fatalf("DataKeyFor: %v", err)
 	}

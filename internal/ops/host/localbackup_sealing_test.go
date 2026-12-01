@@ -63,7 +63,7 @@ func sealedSecret(t *testing.T, f backupFixture, value string) (string, sealedVa
 	ring := app.SealingRing(t.Context(), cfg, f.deployment, a)
 	owner := "repository:7777"
 
-	dk, err := a.DataKeyFor(t.Context(), string(sealing.DomainWorkspaceSecrets), owner, ring.LedgerSealer())
+	dk, err := app.DataKeyFor(t.Context(), a, ring, sealing.DomainWorkspaceSecrets, owner)
 	if err != nil {
 		t.Fatalf("DataKeyFor: %v", err)
 	}
@@ -890,7 +890,7 @@ func TestAShredReachesAnEarlierBackupOnceItsKeyIsDestroyed(t *testing.T) {
 	operator(func(a *alloc.Allocator) {
 		ring := app.SealingRing(t.Context(), cfg, src.deployment, a)
 
-		dk, err := a.DataKeyFor(t.Context(), domain, "repository:8888", ring.LedgerSealer())
+		dk, err := app.DataKeyFor(t.Context(), a, ring, sealing.Domain(domain), "repository:8888")
 		if err != nil {
 			t.Fatalf("DataKeyFor: %v", err)
 		}
