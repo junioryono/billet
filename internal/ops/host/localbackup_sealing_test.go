@@ -16,15 +16,30 @@ import (
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/deployarchive"
 	"github.com/junioryono/billet/internal/durablefile"
-	"github.com/junioryono/billet/internal/secretkeys"
+	"github.com/junioryono/billet/internal/sealing"
 	"github.com/junioryono/billet/internal/state"
-	"github.com/junioryono/billet/internal/workspacesecret"
 )
 
-// sealedSecret makes the fixture's first workspace secret key, as `billet workspaces
-// secrets key init` does, and seals one value under it: the key file's id, and the
-// secret's.
-func sealedSecret(t *testing.T, f backupFixture, value string) (string, string) {
+// sealedValue is a value sealed under an owner's data key, kept by the test as a
+// caller of sealing keeps what it seals: the ledger holds the wrapped data key, never
+// the value.
+type sealedValue struct {
+	Owner  string
+	Sealed string
+}
+
+func sealedPlace(owner, dataKeyID string) sealing.ValuePlace {
+	return sealing.ValuePlace{Domain: sealing.DomainWorkspaceSecrets, Owner: owner, DataKeyID: dataKeyID,
+		Fields: []sealing.Field{{Name: "name", Value: "api/.env"}}}
+}
+
+func dataKeyPlaceOf(dk alloc.DataKey) sealing.DataKeyPlace {
+	return sealing.DataKeyPlace{Domain: sealing.Domain(dk.Domain), Owner: dk.Owner, DataKeyID: dk.ID, KeyID: dk.KeyID}
+}
+
+// sealedSecret makes the fixture's first sealing key, as `billet sealing key init`
+// does, and seals one value under it: the key file's id, and the sealed value.
+func sealedSecret(t *testing.T, f backupFixture, value string) (string, sealedValue) {
 	t.Helper()
 
 	cfg, err := config.Load(f.configPath)
@@ -38,28 +53,31 @@ func sealedSecret(t *testing.T, f backupFixture, value string) (string, string) 
 	}
 	defer closeDB()
 
-	keyID, minted, _, err := app.MintSecretKey(t.Context(), a, f.stateDir, f.deployment, "operator test")
+	keyID, minted, _, err := app.MintSealingKey(t.Context(), a, f.stateDir, f.deployment, "operator test")
 	if err != nil || !minted {
-		t.Fatalf("MintSecretKey = %s, %v, %v", keyID, minted, err)
+		t.Fatalf("MintSealingKey = %s, %v, %v", keyID, minted, err)
 	}
 
-	s, err := a.DeclareSecret(t.Context(), alloc.DeclareSecretRequest{Scope: workspacesecret.Repository(7777),
-		Target: workspacesecret.TargetFile, Name: "api/.env", By: "operator test"})
+	ring := app.SealingRing(t.Context(), cfg, f.deployment, a)
+	owner := "repository:7777"
+
+	dk, err := a.DataKeyFor(t.Context(), string(sealing.DomainWorkspaceSecrets), owner, ring.LedgerSealer())
 	if err != nil {
-		t.Fatalf("DeclareSecret: %v", err)
+		t.Fatalf("DataKeyFor: %v", err)
 	}
 
-	if _, err := a.PutSecretValue(t.Context(), s.ID, workspacesecret.NewValue([]byte(value)), "operator test",
-		app.SecretKeyRing(t.Context(), cfg, f.deployment, a)); err != nil {
-		t.Fatalf("PutSecretValue: %v", err)
+	sealed, err := ring.SealValue(dataKeyPlaceOf(dk), dk.Wrapped, sealedPlace(owner, dk.ID),
+		sealing.NewValue([]byte(value)))
+	if err != nil {
+		t.Fatalf("seal: %v", err)
 	}
 
-	return keyID, s.ID
+	return keyID, sealedValue{Owner: owner, Sealed: sealed}
 }
 
-// openedOn opens the one sealed value on the host whose config is cfgPath, through
-// that host's own key files, reading the row from its ledger as a delivery would.
-func openedOn(t *testing.T, cfgPath, deployment, secretID string) (string, error) {
+// openedOn opens a sealed value on the host whose config is cfgPath, through that
+// host's own key files, reading the owner's data key from its ledger.
+func openedOn(t *testing.T, cfgPath, deployment string, v sealedValue) (string, error) {
 	t.Helper()
 
 	cfg, err := config.Load(cfgPath)
@@ -67,46 +85,34 @@ func openedOn(t *testing.T, cfgPath, deployment, secretID string) (string, error
 		t.Fatalf("load: %v", err)
 	}
 
-	a, db, closeDB, err := app.OpenOperatorWith(t.Context(), cfg)
+	a, _, closeDB, err := app.OpenOperatorWith(t.Context(), cfg)
 	if err != nil {
 		t.Fatalf("OpenOperatorWith: %v", err)
 	}
 	defer closeDB()
 
-	s, err := a.WorkspaceSecret(t.Context(), secretID)
+	dk, err := a.ExistingDataKey(t.Context(), string(sealing.DomainWorkspaceSecrets), v.Owner)
 	if err != nil {
-		t.Fatalf("WorkspaceSecret: %v", err)
+		t.Fatalf("ExistingDataKey: %v", err)
 	}
 
-	var keyID, wrapped, dataKeyID, sealed string
+	opened, err := app.SealingRing(t.Context(), cfg, deployment, a).OpenValue(dataKeyPlaceOf(dk), dk.Wrapped,
+		sealedPlace(v.Owner, dk.ID), v.Sealed)
 
-	if err := db.View(t.Context(), func(q state.Querier) error {
-		return q.QueryRowContext(t.Context(), `SELECT d.key_id, d.wrapped, d.id, s.sealed FROM workspace_secrets s
-			JOIN secret_data_keys d ON d.id = s.data_key_id WHERE s.id = $1`, secretID).Scan(&keyID, &wrapped,
-			&dataKeyID, &sealed)
-	}); err != nil {
-		t.Fatalf("read the sealed row: %v", err)
-	}
-
-	v, err := app.SecretKeyRing(t.Context(), cfg, deployment, a).OpenValue(
-		workspacesecret.DataKeyPlace{DataKeyID: dataKeyID, KeyID: keyID, Scope: s.Scope}, wrapped,
-		workspacesecret.ValuePlace{SecretID: s.ID, Scope: s.Scope, Target: s.Target, Name: s.Name,
-			Version: s.Version, DataKeyID: dataKeyID}, sealed)
-
-	return string(v.Reveal()), err
+	return string(opened.Reveal()), err
 }
 
 // THE LEDGER'S ARCHIVE CARRIES NO KEY, and the keys go to an archive of their own
-// beside it (#1008).
-func TestABackupWritesTheSecretKeysApartFromTheLedger(t *testing.T) {
+// beside it (#1024).
+func TestABackupWritesTheSealingKeysApartFromTheLedger(t *testing.T) {
 	f := newBackupFixture(t, true)
 	keyID, _ := sealedSecret(t, f, "JWT_SECRET_KEY=x\n")
 
 	dest := filepath.Join(t.TempDir(), "backup")
-	keysTo := filepath.Join(t.TempDir(), "secret-key-backups")
+	keysTo := filepath.Join(t.TempDir(), "sealing-key-backups")
 
 	if err := cmdLocalBackup(t.Context(), processEnv(), []string{"--config", f.configPath, "--out", dest,
-		"--no-upload", "--secret-keys-to", keysTo}); err != nil {
+		"--no-upload", "--sealing-keys-to", keysTo}); err != nil {
 		t.Fatalf("billet local backup: %v", err)
 	}
 
@@ -116,7 +122,7 @@ func TestABackupWritesTheSecretKeysApartFromTheLedger(t *testing.T) {
 
 	// NOTHING IN THE LEDGER'S ARCHIVE IS A KEY FILE, or the keys' directory, by name or
 	// by content: the key's hexadecimal is in no member, whatever its name.
-	keyFile, err := os.ReadFile(filepath.Join(secretkeys.Dir(f.stateDir), secretkeys.FileName(keyID)))
+	keyFile, err := os.ReadFile(filepath.Join(sealing.Dir(f.stateDir), sealing.FileName(keyID)))
 	if err != nil {
 		t.Fatalf("read the key file: %v", err)
 	}
@@ -128,7 +134,7 @@ func TestABackupWritesTheSecretKeysApartFromTheLedger(t *testing.T) {
 			return err
 		}
 
-		if d.Name() == secretkeys.FileName(keyID) || d.Name() == secretkeys.DirName {
+		if d.Name() == sealing.FileName(keyID) || d.Name() == sealing.DirName {
 			t.Errorf("the ledger's archive holds %s", p)
 		}
 
@@ -153,7 +159,7 @@ func TestABackupWritesTheSecretKeysApartFromTheLedger(t *testing.T) {
 		t.Fatalf("the key archives: %d, %v", len(entries), err)
 	}
 
-	a, err := secretkeys.ReadArchive(filepath.Join(keysTo, entries[0].Name()), f.deployment)
+	a, err := sealing.ReadArchive(filepath.Join(keysTo, entries[0].Name()), f.deployment)
 	if err != nil || len(a.Manifest.Keys) != 1 || a.Manifest.Keys[0].ID != keyID {
 		t.Errorf("the key archive holds %+v, %v; want key %s", a.Manifest, err, keyID)
 	}
@@ -168,8 +174,8 @@ func TestABackupOfALedgerNamingKeysFailsWithoutSomewhereForThem(t *testing.T) {
 	dest := filepath.Join(t.TempDir(), "backup")
 
 	err := cmdLocalBackup(t.Context(), processEnv(), []string{"--config", f.configPath, "--out", dest, "--no-upload"})
-	if err == nil || !strings.Contains(err.Error(), "--secret-keys-to") {
-		t.Fatalf("a backup with no place for the keys: %v, want a failure naming --secret-keys-to", err)
+	if err == nil || !strings.Contains(err.Error(), "--sealing-keys-to") {
+		t.Fatalf("a backup with no place for the keys: %v, want a failure naming --sealing-keys-to", err)
 	}
 
 	if _, err := deployarchive.Open(t.Context(), dest); err != nil {
@@ -194,9 +200,9 @@ func TestABackupRefusesToPutTheKeysInsideTheLedgersArchive(t *testing.T) {
 	for _, refused := range []string{dest, filepath.Join(dest, "keys"), backups, filepath.Join(linked, "backup", "k"),
 		filepath.Join(f.stateDir, "keys")} {
 		err := cmdLocalBackup(t.Context(), processEnv(), []string{"--config", f.configPath, "--out", dest,
-			"--no-upload", "--secret-keys-to", refused})
+			"--no-upload", "--sealing-keys-to", refused})
 		if !errors.Is(err, app.ErrKeyArchivePlacement) {
-			t.Errorf("--secret-keys-to %s: %v, want the refusal", refused, err)
+			t.Errorf("--sealing-keys-to %s: %v, want the refusal", refused, err)
 		}
 
 		if _, err := os.Lstat(dest); !errors.Is(err, fs.ErrNotExist) {
@@ -206,14 +212,14 @@ func TestABackupRefusesToPutTheKeysInsideTheLedgersArchive(t *testing.T) {
 
 	// A DIRECTORY WHOSE NAME BEGINS WITH TWO DOTS IS NOT A PARENT: one beside the
 	// ledger's collection, not in it, is accepted.
-	beside, err := secretKeysDestination(filepath.Join(filepath.Dir(dest), "..", "..keys"), dest, f.stateDir)
+	beside, err := sealingKeysDestination(filepath.Join(filepath.Dir(dest), "..", "..keys"), dest, f.stateDir)
 	if err != nil || beside == "" {
 		t.Errorf("a directory beside the ledger's collection was refused: %q, %v", beside, err)
 	}
 }
 
 // THE PACKAGED BACKUP UNIT ARCHIVES THE KEYS WHERE ITS SANDBOX LETS IT WRITE: its
-// ExecStart names --secret-keys-to as the directory the unit's paths declare, and its
+// ExecStart names --sealing-keys-to as the directory the unit's paths declare, and its
 // StateDirectory creates that directory.
 func TestThePackagedBackupUnitArchivesTheKeysApart(t *testing.T) {
 	unit, err := os.ReadFile(filepath.Join("..", "..", "..", "deploy", "billet-backup.service"))
@@ -222,8 +228,8 @@ func TestThePackagedBackupUnitArchivesTheKeysApart(t *testing.T) {
 	}
 
 	for _, want := range []string{
-		"--secret-keys-to " + localSecretKeyBackupDir + "'",
-		"StateDirectory=billet/backups billet/" + filepath.Base(localSecretKeyBackupDir) + "\n",
+		"--sealing-keys-to " + localSealingKeyBackupDir + "'",
+		"StateDirectory=billet/backups billet/" + filepath.Base(localSealingKeyBackupDir) + "\n",
 	} {
 		if !strings.Contains(string(unit), want) {
 			t.Errorf("the packaged backup unit does not say %q", want)
@@ -239,10 +245,10 @@ func TestARestoreWithAnOlderKeyArchiveNamesTheKeyItLacks(t *testing.T) {
 	src := newBackupFixture(t, true)
 	sealedSecret(t, src, "v")
 
-	keysTo := filepath.Join(t.TempDir(), "secret-key-backups")
+	keysTo := filepath.Join(t.TempDir(), "sealing-key-backups")
 
 	if err := cmdLocalBackup(t.Context(), processEnv(), []string{"--config", src.configPath, "--out",
-		filepath.Join(t.TempDir(), "first"), "--no-upload", "--secret-keys-to", keysTo}); err != nil {
+		filepath.Join(t.TempDir(), "first"), "--no-upload", "--sealing-keys-to", keysTo}); err != nil {
 		t.Fatalf("the first backup: %v", err)
 	}
 
@@ -264,19 +270,19 @@ func TestARestoreWithAnOlderKeyArchiveNamesTheKeyItLacks(t *testing.T) {
 		t.Fatalf("OpenOperatorWith: %v", err)
 	}
 
-	newKey, _, _, err := app.RotateSecretKey(t.Context(), a, app.SecretKeyRing(t.Context(), cfg, src.deployment, a),
+	newKey, _, _, err := app.RotateSealingKey(t.Context(), a, app.SealingRing(t.Context(), cfg, src.deployment, a),
 		src.stateDir, "operator test")
 
 	closeDB()
 
 	if err != nil {
-		t.Fatalf("RotateSecretKey: %v", err)
+		t.Fatalf("RotateSealingKey: %v", err)
 	}
 
 	dest := filepath.Join(t.TempDir(), "second")
 
 	if err := cmdLocalBackup(t.Context(), processEnv(), []string{"--config", src.configPath, "--out", dest,
-		"--no-upload", "--secret-keys-to", filepath.Join(t.TempDir(), "elsewhere")}); err != nil {
+		"--no-upload", "--sealing-keys-to", filepath.Join(t.TempDir(), "elsewhere")}); err != nil {
 		t.Fatalf("the second backup: %v", err)
 	}
 
@@ -287,7 +293,7 @@ func TestARestoreWithAnOlderKeyArchiveNamesTheKeyItLacks(t *testing.T) {
 
 	out := capture(t, func() {
 		restoreErr = cmdLocalRestore(t.Context(), processEnv(),
-			[]string{"--config", tgt.configPath, "--from", dest, "--old-controller-fenced", "--secret-keys", olderKeys})
+			[]string{"--config", tgt.configPath, "--from", dest, "--old-controller-fenced", "--sealing-keys", olderKeys})
 	})
 
 	if restoreErr != nil {
@@ -300,7 +306,7 @@ func TestARestoreWithAnOlderKeyArchiveNamesTheKeyItLacks(t *testing.T) {
 }
 
 // A BACKUP RESTORED WITHOUT THE KEY-ENCRYPTION KEY OPENS NO VALUE, and restored with
-// its key archive opens every one (#1008's done-when).
+// its key archive opens every one (#1024's done-when).
 func TestARestoredLedgerOpensItsValuesOnlyWithItsKeyArchive(t *testing.T) {
 	stubLifecycleLock(t)
 
@@ -308,10 +314,10 @@ func TestARestoredLedgerOpensItsValuesOnlyWithItsKeyArchive(t *testing.T) {
 	_, secretID := sealedSecret(t, src, "JWT_SECRET_KEY=restored\n")
 
 	dest := filepath.Join(t.TempDir(), "backup")
-	keysTo := filepath.Join(t.TempDir(), "secret-key-backups")
+	keysTo := filepath.Join(t.TempDir(), "sealing-key-backups")
 
 	if err := cmdLocalBackup(t.Context(), processEnv(), []string{"--config", src.configPath, "--out", dest,
-		"--no-upload", "--secret-keys-to", keysTo}); err != nil {
+		"--no-upload", "--sealing-keys-to", keysTo}); err != nil {
 		t.Fatalf("billet local backup: %v", err)
 	}
 
@@ -330,7 +336,7 @@ func TestARestoredLedgerOpensItsValuesOnlyWithItsKeyArchive(t *testing.T) {
 		t.Fatalf("restore without the keys: %v", err)
 	}
 
-	if got, err := openedOn(t, without.configPath, src.deployment, secretID); !errors.Is(err, secretkeys.ErrKeyAbsent) {
+	if got, err := openedOn(t, without.configPath, src.deployment, secretID); !errors.Is(err, sealing.ErrKeyAbsent) {
 		t.Errorf("a ledger restored without its keys opened %q (%v)", got, err)
 	}
 
@@ -338,7 +344,7 @@ func TestARestoredLedgerOpensItsValuesOnlyWithItsKeyArchive(t *testing.T) {
 	clearAppKey(t, with)
 
 	if err := cmdLocalRestore(t.Context(), processEnv(), []string{"--config", with.configPath, "--from", dest,
-		"--old-controller-fenced", "--secret-keys", keyArchive}); err != nil {
+		"--old-controller-fenced", "--sealing-keys", keyArchive}); err != nil {
 		t.Fatalf("restore with the keys: %v", err)
 	}
 
@@ -361,14 +367,14 @@ func TestARestoreGivenAnotherDeploymentsKeysInstallsNothing(t *testing.T) {
 	dest := filepath.Join(t.TempDir(), "backup")
 
 	if err := cmdLocalBackup(t.Context(), processEnv(), []string{"--config", src.configPath, "--out", dest,
-		"--no-upload", "--secret-keys-to", filepath.Join(t.TempDir(), "k")}); err != nil {
+		"--no-upload", "--sealing-keys-to", filepath.Join(t.TempDir(), "k")}); err != nil {
 		t.Fatalf("billet local backup: %v", err)
 	}
 
 	otherKeys := filepath.Join(t.TempDir(), "other-keys")
 
 	if err := cmdLocalBackup(t.Context(), processEnv(), []string{"--config", other.configPath, "--out",
-		filepath.Join(t.TempDir(), "b"), "--no-upload", "--secret-keys-to", otherKeys}); err != nil {
+		filepath.Join(t.TempDir(), "b"), "--no-upload", "--sealing-keys-to", otherKeys}); err != nil {
 		t.Fatalf("billet local backup of the other deployment: %v", err)
 	}
 
@@ -381,8 +387,8 @@ func TestARestoreGivenAnotherDeploymentsKeysInstallsNothing(t *testing.T) {
 	clearAppKey(t, tgt)
 
 	err = cmdLocalRestore(t.Context(), processEnv(), []string{"--config", tgt.configPath, "--from", dest,
-		"--old-controller-fenced", "--secret-keys", filepath.Join(otherKeys, entries[0].Name())})
-	if !errors.Is(err, secretkeys.ErrNotThisDeployment) {
+		"--old-controller-fenced", "--sealing-keys", filepath.Join(otherKeys, entries[0].Name())})
+	if !errors.Is(err, sealing.ErrNotThisDeployment) {
 		t.Fatalf("a restore given another deployment's keys: %v, want ErrNotThisDeployment", err)
 	}
 
@@ -393,7 +399,7 @@ func TestARestoreGivenAnotherDeploymentsKeysInstallsNothing(t *testing.T) {
 
 // BILLET CHECK SAYS WHETHER THIS HOST HOLDS EVERY KEY ITS LEDGER NAMES, and names one
 // it lacks: the state a promoted standby or a restore without its keys is in.
-func TestCheckNamesASecretKeyThisHostLacks(t *testing.T) {
+func TestCheckNamesASealingKeyThisHostLacks(t *testing.T) {
 	f := newBackupFixture(t, true)
 	keyID, _ := sealedSecret(t, f, "v")
 
@@ -412,11 +418,11 @@ func TestCheckNamesASecretKeyThisHostLacks(t *testing.T) {
 		})
 	}
 
-	if out := check(); !strings.Contains(out, "holds every one of the ledger's 1 workspace secret keys") {
+	if out := check(); !strings.Contains(out, "holds every one of the ledger's 1 sealing keys") {
 		t.Errorf("check does not say the one key is held:\n%s", out)
 	}
 
-	keyPath := filepath.Join(secretkeys.Dir(f.stateDir), secretkeys.FileName(keyID))
+	keyPath := filepath.Join(sealing.Dir(f.stateDir), sealing.FileName(keyID))
 	if err := os.Rename(keyPath, filepath.Join(t.TempDir(), "moved")); err != nil {
 		t.Fatalf("move the key away: %v", err)
 	}
@@ -428,13 +434,13 @@ func TestCheckNamesASecretKeyThisHostLacks(t *testing.T) {
 
 // A RECOVERY PUTS THE LEDGER BACK OVER ITSELF AND LEAVES THE KEYS WHERE THEY ARE: they
 // are not the archive's to replace, and the recovered ledger's values open under them.
-func TestRecoverLeavesTheSecretKeysAlone(t *testing.T) {
+func TestRecoverLeavesTheSealingKeysAlone(t *testing.T) {
 	stubLifecycleLock(t)
 
 	f := newBackupFixture(t, true)
 	keyID, secretID := sealedSecret(t, f, "kept-through-recovery")
 
-	keyPath := filepath.Join(secretkeys.Dir(f.stateDir), secretkeys.FileName(keyID))
+	keyPath := filepath.Join(sealing.Dir(f.stateDir), sealing.FileName(keyID))
 
 	before, err := os.ReadFile(keyPath)
 	if err != nil {
@@ -444,7 +450,7 @@ func TestRecoverLeavesTheSecretKeysAlone(t *testing.T) {
 	dest := filepath.Join(t.TempDir(), "backup")
 
 	if err := cmdLocalBackup(t.Context(), processEnv(), []string{"--config", f.configPath, "--out", dest,
-		"--no-upload", "--secret-keys-to", filepath.Join(t.TempDir(), "k")}); err != nil {
+		"--no-upload", "--sealing-keys-to", filepath.Join(t.TempDir(), "k")}); err != nil {
 		t.Fatalf("billet local backup: %v", err)
 	}
 
@@ -488,19 +494,19 @@ func TestCheckTellsAWrongKeyAndALostRetiredOne(t *testing.T) {
 		})
 	}
 
-	keyPath := filepath.Join(secretkeys.Dir(f.stateDir), secretkeys.FileName(keyID))
+	keyPath := filepath.Join(sealing.Dir(f.stateDir), sealing.FileName(keyID))
 
 	original, err := os.ReadFile(keyPath)
 	if err != nil {
 		t.Fatalf("read: %v", err)
 	}
 
-	other, err := secretkeys.NewKey()
+	other, err := sealing.NewKey()
 	if err != nil {
 		t.Fatalf("key: %v", err)
 	}
 
-	body, err := secretkeys.Encode(f.deployment, keyID, other)
+	body, err := sealing.Encode(f.deployment, keyID, other)
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}
@@ -529,9 +535,9 @@ func TestCheckTellsAWrongKeyAndALostRetiredOne(t *testing.T) {
 		t.Fatalf("OpenOperatorWith: %v", err)
 	}
 
-	_, _, _, rerr := app.RotateSecretKey(t.Context(), a, app.SecretKeyRing(t.Context(), cfg, f.deployment, a),
+	_, _, _, rerr := app.RotateSealingKey(t.Context(), a, app.SealingRing(t.Context(), cfg, f.deployment, a),
 		f.stateDir, "operator test")
-	_, terr := app.RetireSecretKey(t.Context(), a, f.stateDir, f.deployment, keyID, "operator test")
+	_, terr := app.RetireSealingKey(t.Context(), a, f.stateDir, f.deployment, keyID, "operator test")
 
 	closeDB()
 
@@ -539,8 +545,8 @@ func TestCheckTellsAWrongKeyAndALostRetiredOne(t *testing.T) {
 		t.Fatalf("rotate %v, retire %v", rerr, terr)
 	}
 
-	if err := os.Remove(filepath.Join(secretkeys.Dir(f.stateDir), secretkeys.RetiredName,
-		secretkeys.FileName(keyID))); err != nil {
+	if err := os.Remove(filepath.Join(sealing.Dir(f.stateDir), sealing.RetiredName,
+		sealing.FileName(keyID))); err != nil {
 		t.Fatalf("remove: %v", err)
 	}
 
@@ -564,10 +570,10 @@ func TestARestoreWhoseKeyImportIsRefusedCompletesAndSaysSo(t *testing.T) {
 	keyID, _ := sealedSecret(t, src, "v")
 
 	dest := filepath.Join(t.TempDir(), "backup")
-	keysTo := filepath.Join(t.TempDir(), "secret-key-backups")
+	keysTo := filepath.Join(t.TempDir(), "sealing-key-backups")
 
 	if err := cmdLocalBackup(t.Context(), processEnv(), []string{"--config", src.configPath, "--out", dest,
-		"--no-upload", "--secret-keys-to", keysTo}); err != nil {
+		"--no-upload", "--sealing-keys-to", keysTo}); err != nil {
 		t.Fatalf("billet local backup: %v", err)
 	}
 
@@ -581,12 +587,12 @@ func TestARestoreWhoseKeyImportIsRefusedCompletesAndSaysSo(t *testing.T) {
 
 	// ANOTHER KEY ALREADY ON THE TARGET UNDER THE ARCHIVED ID: the import refuses it,
 	// and replaces nothing.
-	other, err := secretkeys.NewKey()
+	other, err := sealing.NewKey()
 	if err != nil {
 		t.Fatalf("key: %v", err)
 	}
 
-	if err := secretkeys.Install(durablefile.Installer{}, secretkeys.Dir(tgt.stateDir), src.deployment, keyID,
+	if err := sealing.Install(durablefile.Installer{}, sealing.Dir(tgt.stateDir), src.deployment, keyID,
 		other); err != nil {
 		t.Fatalf("install: %v", err)
 	}
@@ -595,7 +601,7 @@ func TestARestoreWhoseKeyImportIsRefusedCompletesAndSaysSo(t *testing.T) {
 
 	out := capture(t, func() {
 		restoreErr = cmdLocalRestore(t.Context(), processEnv(), []string{"--config", tgt.configPath, "--from", dest,
-			"--old-controller-fenced", "--secret-keys", filepath.Join(keysTo, entries[0].Name())})
+			"--old-controller-fenced", "--sealing-keys", filepath.Join(keysTo, entries[0].Name())})
 	})
 
 	if restoreErr != nil {
@@ -618,10 +624,10 @@ func TestABackupKeepsTheTwoKindsOfArchiveApartEitherWay(t *testing.T) {
 	f := newBackupFixture(t, true)
 	sealedSecret(t, f, "v")
 
-	keysTo := filepath.Join(t.TempDir(), "secret-key-backups")
+	keysTo := filepath.Join(t.TempDir(), "sealing-key-backups")
 
 	if err := cmdLocalBackup(t.Context(), processEnv(), []string{"--config", f.configPath, "--out",
-		filepath.Join(t.TempDir(), "first"), "--no-upload", "--secret-keys-to", keysTo}); err != nil {
+		filepath.Join(t.TempDir(), "first"), "--no-upload", "--sealing-keys-to", keysTo}); err != nil {
 		t.Fatalf("the first backup: %v", err)
 	}
 
@@ -629,7 +635,7 @@ func TestABackupKeepsTheTwoKindsOfArchiveApartEitherWay(t *testing.T) {
 	among := filepath.Join(keysTo, "ledger")
 
 	if err := cmdLocalBackup(t.Context(), processEnv(), []string{"--config", f.configPath, "--out", among,
-		"--no-upload", "--secret-keys-to", filepath.Join(t.TempDir(), "k")}); !errors.Is(err,
+		"--no-upload", "--sealing-keys-to", filepath.Join(t.TempDir(), "k")}); !errors.Is(err,
 		app.ErrKeyArchivePlacement) {
 		t.Errorf("a ledger archive among key archives: %v, want ErrKeyArchivePlacement", err)
 	}
@@ -647,7 +653,7 @@ func TestABackupKeepsTheTwoKindsOfArchiveApartEitherWay(t *testing.T) {
 	}
 
 	if err := cmdLocalBackup(t.Context(), processEnv(), []string{"--config", f.configPath, "--out", dest,
-		"--no-upload", "--secret-keys-to", filepath.Join(link, "keys")}); !errors.Is(err,
+		"--no-upload", "--sealing-keys-to", filepath.Join(link, "keys")}); !errors.Is(err,
 		app.ErrKeyArchivePlacement) {
 		t.Errorf("keys through a link to the ledger's archive-to-be: %v, want ErrKeyArchivePlacement", err)
 	}
@@ -663,7 +669,7 @@ func TestABackupKeepsTheTwoKindsOfArchiveApartEitherWay(t *testing.T) {
 	keysBeside := filepath.Join(shared, "keys")
 
 	err := cmdLocalBackup(t.Context(), processEnv(), []string{"--config", f.configPath, "--out", ledgerOut,
-		"--no-upload", "--secret-keys-to", keysBeside})
+		"--no-upload", "--sealing-keys-to", keysBeside})
 	if !errors.Is(err, app.ErrKeyArchivePlacement) {
 		t.Errorf("keys beside the ledger's archive in one directory: %v, want ErrKeyArchivePlacement", err)
 	}
@@ -679,14 +685,14 @@ func TestABackupKeepsTheTwoKindsOfArchiveApartEitherWay(t *testing.T) {
 	collection := filepath.Join(t.TempDir(), "collection")
 
 	if err := cmdLocalBackup(t.Context(), processEnv(), []string{"--config", f.configPath, "--out",
-		filepath.Join(t.TempDir(), "elsewhere"), "--no-upload", "--secret-keys-to", collection}); err != nil {
+		filepath.Join(t.TempDir(), "elsewhere"), "--no-upload", "--sealing-keys-to", collection}); err != nil {
 		t.Fatalf("a backup with its keys where an export might put them: %v", err)
 	}
 
 	late := filepath.Join(collection, "2026-11-30")
 
 	if err := cmdLocalBackup(t.Context(), processEnv(), []string{"--config", f.configPath, "--out", late,
-		"--no-upload", "--secret-keys-to", filepath.Join(t.TempDir(), "k")}); !errors.Is(err,
+		"--no-upload", "--sealing-keys-to", filepath.Join(t.TempDir(), "k")}); !errors.Is(err,
 		app.ErrKeyArchivePlacement) {
 		t.Errorf("a ledger archive into a collection holding a key archive: %v", err)
 	}
@@ -706,16 +712,16 @@ func TestThePackagedLayoutBacksUpNightAfterNight(t *testing.T) {
 
 	root := filepath.Dir(f.stateDir)
 	backups := filepath.Join(root, "backups")
-	keys := filepath.Join(root, "secret-key-backups")
+	keys := filepath.Join(root, "sealing-key-backups")
 
-	oldBackups, oldKeys := localBackupDir, localSecretKeyBackupDir
-	localBackupDir, localSecretKeyBackupDir = backups, keys
+	oldBackups, oldKeys := localBackupDir, localSealingKeyBackupDir
+	localBackupDir, localSealingKeyBackupDir = backups, keys
 
-	t.Cleanup(func() { localBackupDir, localSecretKeyBackupDir = oldBackups, oldKeys })
+	t.Cleanup(func() { localBackupDir, localSealingKeyBackupDir = oldBackups, oldKeys })
 
 	for _, night := range []string{"2026-11-29", "2026-11-30"} {
 		if err := cmdLocalBackup(t.Context(), processEnv(), []string{"--config", f.configPath, "--out",
-			filepath.Join(backups, night), "--no-upload", "--secret-keys-to", keys}); err != nil {
+			filepath.Join(backups, night), "--no-upload", "--sealing-keys-to", keys}); err != nil {
 			t.Fatalf("the packaged backup of %s: %v", night, err)
 		}
 	}
@@ -725,23 +731,23 @@ func TestThePackagedLayoutBacksUpNightAfterNight(t *testing.T) {
 	}
 
 	if err := cmdLocalBackup(t.Context(), processEnv(), []string{"--config", f.configPath, "--out",
-		filepath.Join(backups, "2026-12-01"), "--no-upload", "--secret-keys-to", keys}); err != nil {
+		filepath.Join(backups, "2026-12-01"), "--no-upload", "--sealing-keys-to", keys}); err != nil {
 		t.Errorf("the packaged backup beside a fetched archive: %v", err)
 	}
 
 	// A LEDGER'S ARCHIVE INSIDE THE PACKAGED KEY COLLECTION is refused though no key
 	// archive is there to find: the collection is the key archives' by name.
-	empty := filepath.Join(t.TempDir(), "secret-key-backups")
+	empty := filepath.Join(t.TempDir(), "sealing-key-backups")
 	if err := os.Mkdir(empty, 0o700); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
 
-	localSecretKeyBackupDir = empty
+	localSealingKeyBackupDir = empty
 
 	into := filepath.Join(empty, "ledger")
 
 	if err := cmdLocalBackup(t.Context(), processEnv(), []string{"--config", f.configPath, "--out", into,
-		"--no-upload", "--secret-keys-to", keys}); !errors.Is(err, app.ErrKeyArchivePlacement) {
+		"--no-upload", "--sealing-keys-to", keys}); !errors.Is(err, app.ErrKeyArchivePlacement) {
 		t.Errorf("a ledger archive inside the packaged key collection: %v, want ErrKeyArchivePlacement", err)
 	}
 
@@ -762,23 +768,23 @@ func TestARestoreInstallsOnlyTheKeysTheRestoredLedgerRecorded(t *testing.T) {
 	dest := filepath.Join(t.TempDir(), "backup")
 
 	if err := cmdLocalBackup(t.Context(), processEnv(), []string{"--config", src.configPath, "--out", dest,
-		"--no-upload", "--secret-keys-to", filepath.Join(t.TempDir(), "k")}); err != nil {
+		"--no-upload", "--sealing-keys-to", filepath.Join(t.TempDir(), "k")}); err != nil {
 		t.Fatalf("billet local backup: %v", err)
 	}
 
-	forger := secretkeys.Dir(t.TempDir())
+	forger := sealing.Dir(t.TempDir())
 
-	other, err := secretkeys.NewKey()
+	other, err := sealing.NewKey()
 	if err != nil {
 		t.Fatalf("key: %v", err)
 	}
 
-	if err := secretkeys.Install(durablefile.Installer{}, forger, src.deployment, keyID, other); err != nil {
+	if err := sealing.Install(durablefile.Installer{}, forger, src.deployment, keyID, other); err != nil {
 		t.Fatalf("install: %v", err)
 	}
 
-	forged, _, _, err := secretkeys.WriteArchive(durablefile.Installer{}, forger, src.deployment,
-		[]secretkeys.Want{{ID: keyID, Fingerprint: secretkeys.Fingerprint(src.deployment, keyID, other),
+	forged, _, _, err := sealing.WriteArchive(durablefile.Installer{}, forger, src.deployment,
+		[]sealing.Want{{ID: keyID, Fingerprint: sealing.Fingerprint(src.deployment, keyID, other),
 			Required: true}}, filepath.Join(t.TempDir(), "forged"), time.Now())
 	if err != nil {
 		t.Fatalf("forge: %v", err)
@@ -791,7 +797,7 @@ func TestARestoreInstallsOnlyTheKeysTheRestoredLedgerRecorded(t *testing.T) {
 
 	out := capture(t, func() {
 		restoreErr = cmdLocalRestore(t.Context(), processEnv(), []string{"--config", tgt.configPath, "--from", dest,
-			"--old-controller-fenced", "--secret-keys", forged})
+			"--old-controller-fenced", "--sealing-keys", forged})
 	})
 
 	if restoreErr != nil {
@@ -802,7 +808,7 @@ func TestARestoreInstallsOnlyTheKeysTheRestoredLedgerRecorded(t *testing.T) {
 		t.Errorf("the restore did not refuse the forged key and name the one it lacks:\n%s", out)
 	}
 
-	if current, retired, err := secretkeys.Present(secretkeys.Dir(tgt.stateDir)); err != nil ||
+	if current, retired, err := sealing.Present(sealing.Dir(tgt.stateDir)); err != nil ||
 		len(current)+len(retired) != 0 {
 		t.Errorf("the restore installed %v %v from a forged archive (%v)", current, retired, err)
 	}
@@ -818,10 +824,10 @@ func TestARestoreLeavesTheRestoredLedgerAsTheArchiveCarriedIt(t *testing.T) {
 	sealedSecret(t, src, "v")
 
 	dest := filepath.Join(t.TempDir(), "backup")
-	keysTo := filepath.Join(t.TempDir(), "secret-key-backups")
+	keysTo := filepath.Join(t.TempDir(), "sealing-key-backups")
 
 	if err := cmdLocalBackup(t.Context(), processEnv(), []string{"--config", src.configPath, "--out", dest,
-		"--no-upload", "--secret-keys-to", keysTo}); err != nil {
+		"--no-upload", "--sealing-keys-to", keysTo}); err != nil {
 		t.Fatalf("billet local backup: %v", err)
 	}
 
@@ -851,7 +857,7 @@ func TestARestoreLeavesTheRestoredLedgerAsTheArchiveCarriedIt(t *testing.T) {
 	clearAppKey(t, tgt)
 
 	if err := cmdLocalRestore(t.Context(), processEnv(), []string{"--config", tgt.configPath, "--from", dest,
-		"--old-controller-fenced", "--secret-keys", filepath.Join(keysTo, entries[0].Name())}); err != nil {
+		"--old-controller-fenced", "--sealing-keys", filepath.Join(keysTo, entries[0].Name())}); err != nil {
 		t.Fatalf("billet local restore: %v", err)
 	}
 
@@ -888,7 +894,7 @@ func TestABackupIsNeverStoppedByWhatItCannotReadBesideIt(t *testing.T) {
 	}
 
 	if err := os.WriteFile(filepath.Join(collection, "unreadable", "manifest.json"),
-		[]byte(`{"kind":"billet-secret-keys"}`), 0o000); err != nil {
+		[]byte(`{"kind":"billet-sealing-keys"}`), 0o000); err != nil {
 		t.Fatalf("write: %v", err)
 	}
 
@@ -910,12 +916,12 @@ func TestABackupIsNeverStoppedByWhatItCannotReadBesideIt(t *testing.T) {
 	// link that leads nowhere: no placement is asked of it at all.
 	keyless := newBackupFixture(t, true)
 
-	if err := os.MkdirAll(filepath.Join(collection, "secret-keys-0123"), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Join(collection, "sealing-keys-0123"), 0o700); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
 
-	if err := os.WriteFile(filepath.Join(collection, "secret-keys-0123", "manifest.json"),
-		[]byte(`{"kind":"billet-secret-keys"}`), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(collection, "sealing-keys-0123", "manifest.json"),
+		[]byte(`{"kind":"billet-sealing-keys"}`), 0o600); err != nil {
 		t.Fatalf("write: %v", err)
 	}
 
@@ -924,7 +930,7 @@ func TestABackupIsNeverStoppedByWhatItCannotReadBesideIt(t *testing.T) {
 		t.Errorf("a deployment with no key, backed up beside what it cannot judge: %v", err)
 	}
 
-	if err := os.RemoveAll(filepath.Join(collection, "secret-keys-0123")); err != nil {
+	if err := os.RemoveAll(filepath.Join(collection, "sealing-keys-0123")); err != nil {
 		t.Fatalf("remove: %v", err)
 	}
 
@@ -933,8 +939,8 @@ func TestABackupIsNeverStoppedByWhatItCannotReadBesideIt(t *testing.T) {
 	sealedSecret(t, keyed, "v")
 
 	if err := cmdLocalBackup(t.Context(), processEnv(), []string{"--config", keyed.configPath, "--out",
-		filepath.Join(collection, "keyed"), "--no-upload", "--secret-keys-to",
-		filepath.Join(t.TempDir(), "secret-key-backups")}); err != nil {
+		filepath.Join(collection, "keyed"), "--no-upload", "--sealing-keys-to",
+		filepath.Join(t.TempDir(), "sealing-key-backups")}); err != nil {
 		t.Errorf("a deployment with keys, backed up beside entries the look cannot read: %v", err)
 	}
 }

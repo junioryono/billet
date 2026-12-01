@@ -60,7 +60,7 @@
    operating/egress
    operating/credential-homes
    operating/workspaces-app
-   operating/workspace-secrets
+   operating/sealing
    operating/compatibility
    operating/upgrades
    operating/backup-restore-recover

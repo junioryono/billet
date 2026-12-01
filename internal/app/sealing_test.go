@@ -9,7 +9,7 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/junioryono/billet/internal/secretkeys"
+	"github.com/junioryono/billet/internal/sealing"
 )
 
 // A KEY ARCHIVE'S DESTINATION IS JUDGED AS THE FILESYSTEM RESOLVES IT: a second
@@ -85,7 +85,7 @@ func TestThePlacementLookRefusesOnlyWhatItIdentifies(t *testing.T) {
 	for name, write := range map[string]func(manifest string) error{
 		"a link":           func(m string) error { return os.Symlink(filepath.Join(odd, "elsewhere"), m) },
 		"no JSON":          func(m string) error { return os.WriteFile(m, []byte("not json"), 0o600) },
-		"a key archive's":  func(m string) error { return os.WriteFile(m, []byte(`{"kind":"`+secretkeys.ArchiveKind+`"}`), 0o600) },
+		"a key archive's":  func(m string) error { return os.WriteFile(m, []byte(`{"kind":"`+sealing.ArchiveKind+`"}`), 0o600) },
 		"unreadable":       func(m string) error { return os.WriteFile(m, []byte(`{"kind":"billet-deployment-backup"}`), 0o000) },
 		"in a closed room": func(m string) error { return os.WriteFile(m, []byte(`{"kind":"billet-deployment-backup"}`), 0o600) },
 	} {
@@ -125,30 +125,30 @@ func TestAHandBackNamesOnlyWhatBilletMade(t *testing.T) {
 	t.Parallel()
 
 	identity := t.TempDir()
-	dir := secretkeys.Dir(identity)
+	dir := sealing.Dir(identity)
 
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
 
 	id := strings.Repeat("a", 32)
-	if err := os.WriteFile(filepath.Join(dir, secretkeys.FileName(id)), []byte("x"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, sealing.FileName(id)), []byte("x"), 0o600); err != nil {
 		t.Fatalf("write: %v", err)
 	}
 
-	if err := syscall.Mkfifo(filepath.Join(dir, secretkeys.RetiredName), 0o600); err != nil {
+	if err := syscall.Mkfifo(filepath.Join(dir, sealing.RetiredName), 0o600); err != nil {
 		t.Fatalf("mkfifo: %v", err)
 	}
 
 	// THE KEY DIRECTORY ALWAYS, the FIFO never, and no file when none was touched.
-	if dirs, files := SecretKeyArtefacts(identity, nil); !slices.Equal(dirs, []string{secretkeys.DirName}) ||
+	if dirs, files := SealingKeyArtefacts(identity, nil); !slices.Equal(dirs, []string{sealing.DirName}) ||
 		len(files) != 0 {
 		t.Errorf("nothing touched named %v %v; want the key directory alone", dirs, files)
 	}
 
-	dirs, files := SecretKeyArtefacts(identity, []string{id, strings.Repeat("b", 32)})
-	if !slices.Equal(dirs, []string{secretkeys.DirName}) ||
-		!slices.Equal(files, []string{filepath.Join(secretkeys.DirName, secretkeys.FileName(id))}) {
+	dirs, files := SealingKeyArtefacts(identity, []string{id, strings.Repeat("b", 32)})
+	if !slices.Equal(dirs, []string{sealing.DirName}) ||
+		!slices.Equal(files, []string{filepath.Join(sealing.DirName, sealing.FileName(id))}) {
 		t.Errorf("named %v and %v; want the key directory and the one key file there", dirs, files)
 	}
 }

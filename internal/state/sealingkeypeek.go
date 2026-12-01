@@ -10,15 +10,17 @@ import (
 	"github.com/junioryono/billet/internal/regularfile"
 )
 
-// SecretKeyRecord is what the ledger's registry of workspace secrets' keys says of one
-// key (#1008): its id, the fingerprint recorded when it was named, and its state.
-type SecretKeyRecord struct {
+// SealingKeyRecord is what the ledger's registry of sealing keys says of one
+// key (#1024): its id, the fingerprint recorded when it was named, and its state.
+type SealingKeyRecord struct {
 	ID          string
+	Provider    string
+	Ref         string
 	Fingerprint string
 	State       string
 }
 
-// PeekSecretKeys reads the registry of a SQLite ledger FILE without opening it as
+// PeekSealingKeys reads the registry of a SQLite ledger FILE without opening it as
 // anything that creates, locks, claims, migrates or writes (mode=ro at the VFS and
 // query_only, as the inspection open is, and never immutable=1): what a restore
 // compares the keys it installs against, before the restored ledger's first start,
@@ -26,7 +28,7 @@ type SecretKeyRecord struct {
 // watermark), and what a backup archives keys for, read from the copy it archived.
 // The file must exist and carry the registry; a ledger of an older schema is
 // refused, as a query against a table it lacks.
-func PeekSecretKeys(ctx context.Context, dbPath string) ([]SecretKeyRecord, error) {
+func PeekSealingKeys(ctx context.Context, dbPath string) ([]SealingKeyRecord, error) {
 	if err := requireRegularFile(dbPath); err != nil {
 		return nil, err
 	}
@@ -52,16 +54,16 @@ func PeekSecretKeys(ctx context.Context, dbPath string) ([]SecretKeyRecord, erro
 
 	defer func() { _ = db.Close() }()
 
-	return listSecretKeys(ctx, db)
+	return listSealingKeys(ctx, db)
 }
 
-// PeekPostgresSecretKeys is PeekSecretKeys for a PostgreSQL ledger: on the inspection
+// PeekPostgresSealingKeys is PeekSealingKeys for a PostgreSQL ledger: on the inspection
 // pool, in one read-only transaction.
-func PeekPostgresSecretKeys(ctx context.Context, dsn DSN) ([]SecretKeyRecord, error) {
-	var out []SecretKeyRecord
+func PeekPostgresSealingKeys(ctx context.Context, dsn DSN) ([]SealingKeyRecord, error) {
+	var out []SealingKeyRecord
 
 	err := peekPostgres(ctx, dsn, func(_ *postgresBackend, tx *sql.Tx) error {
-		rows, err := listSecretKeys(ctx, tx)
+		rows, err := listSealingKeys(ctx, tx)
 		out = rows
 
 		return err
@@ -70,15 +72,16 @@ func PeekPostgresSecretKeys(ctx context.Context, dsn DSN) ([]SecretKeyRecord, er
 	return out, err
 }
 
-func listSecretKeys(ctx context.Context, q Querier) ([]SecretKeyRecord, error) {
-	rows, err := ReadQueries(q).ListSecretKeys(ctx)
+func listSealingKeys(ctx context.Context, q Querier) ([]SealingKeyRecord, error) {
+	rows, err := ReadQueries(q).ListSealingKeys(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("state: read the ledger's secret keys: %w", err)
 	}
 
-	out := make([]SecretKeyRecord, 0, len(rows))
+	out := make([]SealingKeyRecord, 0, len(rows))
 	for i := range rows {
-		out = append(out, SecretKeyRecord{ID: rows[i].ID, Fingerprint: rows[i].Fingerprint, State: rows[i].State})
+		out = append(out, SealingKeyRecord{ID: rows[i].ID, Provider: rows[i].Provider, Ref: rows[i].Ref,
+			Fingerprint: rows[i].Fingerprint, State: rows[i].State})
 	}
 
 	return out, nil

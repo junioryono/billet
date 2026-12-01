@@ -15,14 +15,12 @@ import (
 // newestMigration is the version rewindNewest takes back off a ledger.
 const newestMigration = 89
 
-// undoWorkspaceSecrets is what migration 89 added, taken back with its record.
-// Dropping a table drops its indexes.
-var undoWorkspaceSecrets = []string{
-	`DROP TABLE secret_keys`,
-	`DROP TABLE secret_data_keys`,
-	`DROP TABLE workspace_secrets`,
-	`DROP TABLE workspace_secret_repositories`,
-	`DROP TABLE workspace_secret_events`,
+// undoSealing is what migration 89 added, taken back with its record. Dropping a
+// table drops its indexes.
+var undoSealing = []string{
+	`DROP TABLE sealing_keys`,
+	`DROP TABLE sealing_data_keys`,
+	`DROP TABLE sealing_events`,
 	`DELETE FROM schema_migrations WHERE version = 89`,
 }
 
@@ -123,7 +121,7 @@ func rewindNewest(t *testing.T, db *DB) {
 	}
 
 	if err := db.Tx(t.Context(), func(tx *sql.Tx) error {
-		for _, stmt := range undoWorkspaceSecrets {
+		for _, stmt := range undoSealing {
 			if _, err := tx.ExecContext(t.Context(), stmt); err != nil {
 				return fmt.Errorf("%s: %w", stmt, err)
 			}

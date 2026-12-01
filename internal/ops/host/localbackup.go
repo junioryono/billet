@@ -24,9 +24,9 @@ type backupOptions struct {
 	configPath string
 	out        string
 	noUpload   bool
-	// secretKeysTo is where the archive of the workspace secrets' keys goes, which
-	// is never the ledger's archive (#1008).
-	secretKeysTo string
+	// sealingKeysTo is where the archive of the sealing keys goes, which
+	// is never the ledger's archive (#1024).
+	sealingKeysTo string
 }
 
 // cmdLocalBackup captures this deployment as ONE unit.
@@ -54,9 +54,9 @@ func cmdLocalBackup(ctx context.Context, env cli.Env, args []string) error {
 	out := fs.String("out", "", "the directory to write the backup to (created, must be empty)")
 	noUpload := fs.Bool("no-upload", false,
 		"write the archive and do NOT copy it to backup.s3, even though the config names one")
-	secretKeysTo := fs.String("secret-keys-to", "",
-		"the directory to write the workspace secrets' key archive under, never the ledger's archive "+
-			"(required once the ledger names a secret key)")
+	sealingKeysTo := fs.String("sealing-keys-to", "",
+		"the directory to write the sealing key archive under, never the ledger's archive "+
+			"(required once the ledger names a sealing key)")
 
 	if err := cli.Parse(fs, args); err != nil {
 		return err
@@ -68,7 +68,7 @@ func cmdLocalBackup(ctx context.Context, env cli.Env, args []string) error {
 	}
 
 	return runLocalBackup(ctx, env, backupOptions{
-		configPath: *cfgPath, out: *out, noUpload: *noUpload, secretKeysTo: *secretKeysTo,
+		configPath: *cfgPath, out: *out, noUpload: *noUpload, sealingKeysTo: *sealingKeysTo,
 	})
 }
 
@@ -97,9 +97,9 @@ func runLocalBackup(ctx context.Context, env cli.Env, o backupOptions) error {
 	}
 
 	keysTo := ""
-	if o.secretKeysTo != "" {
-		if keysTo, err = filepath.Abs(o.secretKeysTo); err != nil {
-			return fmt.Errorf("resolve --secret-keys-to %s: %w", o.secretKeysTo, err)
+	if o.sealingKeysTo != "" {
+		if keysTo, err = filepath.Abs(o.sealingKeysTo); err != nil {
+			return fmt.Errorf("resolve --sealing-keys-to %s: %w", o.sealingKeysTo, err)
 		}
 	}
 
@@ -215,7 +215,7 @@ func runLocalBackup(ctx context.Context, env cli.Env, o backupOptions) error {
 	// ledger's: both destinations are checked before either is written. Only for a
 	// ledger that names a key: with none, there is nothing to keep apart, and a
 	// deployment that never made one is backed up exactly as it always was.
-	namesKeys, err := ledgerNamesSecretKeys(ctx, cfg, db)
+	namesKeys, err := ledgerNamesSealingKeys(ctx, cfg, db)
 	if err != nil {
 		return err
 	}
@@ -296,13 +296,13 @@ func runLocalBackup(ctx context.Context, env cli.Env, o backupOptions) error {
 	keysErr := error(nil)
 
 	if namesKeys && keysTo != "" {
-		if _, err := secretKeysDestination(keysTo, dest, cfg.Server.IdentityDir); err != nil {
+		if _, err := sealingKeysDestination(keysTo, dest, cfg.Server.IdentityDir); err != nil {
 			keysErr = err
 		}
 	}
 
 	if keysErr == nil {
-		keysErr = backupSecretKeys(ctx, env, cfg, db, deployment, dest, keysTo)
+		keysErr = backupSealingKeys(ctx, env, cfg, db, deployment, dest, keysTo)
 	}
 
 	// AFTER THE LOCAL ARCHIVE IS WRITTEN AND VERIFIED, and never instead of it.
@@ -319,17 +319,17 @@ func runLocalBackup(ctx context.Context, env cli.Env, o backupOptions) error {
 	return errors.Join(uploadArchive(ctx, env, cfg, dest, deployment), src.missingLedger(dest), keysErr)
 }
 
-// ledgerNamesSecretKeys reports whether the ledger being backed up names a workspace
-// secret key.
-func ledgerNamesSecretKeys(ctx context.Context, cfg *config.Config, db *state.DB) (bool, error) {
+// ledgerNamesSealingKeys reports whether the ledger being backed up names a workspace
+// sealing key.
+func ledgerNamesSealingKeys(ctx context.Context, cfg *config.Config, db *state.DB) (bool, error) {
 	a, err := app.NewAllocator(cfg, db)
 	if err != nil {
-		return false, fmt.Errorf("read the workspace secrets' keys: %w", err)
+		return false, fmt.Errorf("read the sealing keys: %w", err)
 	}
 
-	keys, err := a.SecretKeys(ctx)
+	keys, err := a.SealingKeys(ctx)
 	if err != nil {
-		return false, fmt.Errorf("read the workspace secrets' keys: %w", err)
+		return false, fmt.Errorf("read the sealing keys: %w", err)
 	}
 
 	return len(keys) > 0, nil
@@ -339,42 +339,42 @@ func ledgerNamesSecretKeys(ctx context.Context, cfg *config.Config, db *state.DB
 // would carry together: the keys' (when given) and the ledger's.
 func archivePlacement(dest, keysTo, identityDir string) error {
 	if keysTo != "" {
-		if _, err := secretKeysDestination(keysTo, dest, identityDir); err != nil {
+		if _, err := sealingKeysDestination(keysTo, dest, identityDir); err != nil {
 			return err
 		}
 	}
 
-	if err := app.CheckLedgerArchiveDestination(dest, localSecretKeyBackupDir, keysTo); err != nil {
+	if err := app.CheckLedgerArchiveDestination(dest, localSealingKeyBackupDir, keysTo); err != nil {
 		return fmt.Errorf("--out: %w", err)
 	}
 
 	return nil
 }
 
-// secretKeysDestination resolves --secret-keys-to, refusing one a copy of the
+// sealingKeysDestination resolves --sealing-keys-to, refusing one a copy of the
 // ledger's archive, or of the identity directory, would carry: the ledger and the
-// keys that open its values never travel together (#1008).
-func secretKeysDestination(given, dest, identityDir string) (string, error) {
+// keys that open its values never travel together (#1024).
+func sealingKeysDestination(given, dest, identityDir string) (string, error) {
 	if given == "" {
 		return "", nil
 	}
 
 	keysTo, err := filepath.Abs(given)
 	if err != nil {
-		return "", fmt.Errorf("resolve --secret-keys-to %s: %w", given, err)
+		return "", fmt.Errorf("resolve --sealing-keys-to %s: %w", given, err)
 	}
 
 	// THE LEDGER'S COLLECTION IS THE DIRECTORY ITS ARCHIVE IS WRITTEN INTO, and the
 	// keys' must be apart from it: two siblings in one directory are refused here,
 	// before either is written.
 	if err := app.CheckKeyArchiveDestination(keysTo, identityDir, filepath.Dir(dest), localBackupDir); err != nil {
-		return "", fmt.Errorf("--secret-keys-to: %w", err)
+		return "", fmt.Errorf("--sealing-keys-to: %w", err)
 	}
 
 	return keysTo, nil
 }
 
-// backupSecretKeys writes the archive of every workspace secret key the ledger
+// backupSealingKeys writes the archive of every sealing key the ledger
 // names under keysTo, and refuses (after the ledger's archive is written) a ledger
 // that names one when no keysTo was given: a backup that kept the ledger and lost
 // its keys restores values nothing opens.
@@ -384,22 +384,22 @@ func secretKeysDestination(given, dest, identityDir string) (string, error) {
 // travels as a dump nothing here reads, so its registry is read live, after the dump:
 // a registry only gains keys, so that set holds every key the dump names, and a key
 // retired since wraps nothing, by the rotation that re-wrapped every data key at once.
-func backupSecretKeys(ctx context.Context, env cli.Env, cfg *config.Config, db *state.DB, deployment, dest,
+func backupSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, db *state.DB, deployment, dest,
 	keysTo string,
 ) error {
-	keys, archived, err := app.PeekArchivedSecretKeys(ctx, dest)
+	keys, archived, err := app.PeekArchivedSealingKeys(ctx, dest)
 	if err != nil {
-		return fmt.Errorf("read the archived ledger's workspace secrets' keys: %w", err)
+		return fmt.Errorf("read the archived ledger's sealing keys: %w", err)
 	}
 
 	if !archived {
 		a, err := app.NewAllocator(cfg, db)
 		if err != nil {
-			return fmt.Errorf("read the workspace secrets' keys: %w", err)
+			return fmt.Errorf("read the sealing keys: %w", err)
 		}
 
-		if keys, err = a.SecretKeys(ctx); err != nil {
-			return fmt.Errorf("read the workspace secrets' keys: %w", err)
+		if keys, err = a.SealingKeys(ctx); err != nil {
+			return fmt.Errorf("read the sealing keys: %w", err)
 		}
 	}
 
@@ -410,18 +410,18 @@ func backupSecretKeys(ctx context.Context, env cli.Env, cfg *config.Config, db *
 	fmt.Fprintln(env.Stdout)
 
 	if keysTo == "" {
-		fmt.Fprintf(env.Stdout, "warn     the ledger names %d workspace secret keys, and no --secret-keys-to was "+
+		fmt.Fprintf(env.Stdout, "warn     the ledger names %d sealing keys, and no --sealing-keys-to was "+
 			"given\n", len(keys))
 
-		return fmt.Errorf("the ledger names %d workspace secret keys and this backup did not archive them: pass "+
-			"--secret-keys-to <dir>, apart from the ledger's archives, or run `billet workspaces secrets key "+
+		return fmt.Errorf("the ledger names %d sealing keys and this backup did not archive them: pass "+
+			"--sealing-keys-to <dir>, apart from the ledger's archives, or run `billet sealing key "+
 			"export`", len(keys))
 	}
 
-	path, written, missing, err := app.ArchiveSecretKeys(keys, cfg.Server.IdentityDir, deployment, keysTo,
+	path, written, missing, err := app.ArchiveSealingKeys(keys, cfg.Server.IdentityDir, deployment, keysTo,
 		time.Now())
 	if err != nil {
-		return fmt.Errorf("archive the workspace secrets' keys: %w", err)
+		return fmt.Errorf("archive the sealing keys: %w", err)
 	}
 
 	if written {

@@ -23,7 +23,7 @@ import (
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/github"
 	"github.com/junioryono/billet/internal/hostauthority"
-	"github.com/junioryono/billet/internal/secretkeys"
+	"github.com/junioryono/billet/internal/sealing"
 	"github.com/junioryono/billet/internal/state"
 	"github.com/junioryono/billet/internal/version"
 	"github.com/junioryono/billet/internal/wirecert"
@@ -374,7 +374,7 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 			return report, fmt.Errorf("capacity allocator: %w", err)
 		}
 
-		reportSecretKeys(ctx, env, cfg, a)
+		reportSealingKeys(ctx, env, cfg, a)
 
 		// NOT ON THE UPGRADE'S QUIESCENT PROBE, whose stopped-service window pays for
 		// every read, and which decides nothing from this.
@@ -1027,16 +1027,16 @@ func reportTimer(ctx context.Context, env cli.Env, label, timer, consequence str
 	}
 }
 
-// reportSecretKeys says whether this host holds every workspace secret key its
-// ledger names (#1008): a promoted standby or a restore without its keys runs on,
+// reportSealingKeys says whether this host holds every sealing key its
+// ledger names (#1024): a promoted standby or a restore without its keys runs on,
 // and opens no value sealed under a key it lacks. ADVISORY, as the backups are: a
 // control plane runs without its keys, and only the values wait for them.
-func reportSecretKeys(ctx context.Context, env cli.Env, cfg *config.Config, a *alloc.Allocator) {
-	keys, err := a.SecretKeys(ctx)
+func reportSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, a *alloc.Allocator) {
+	keys, err := a.SealingKeys(ctx)
 
 	switch {
 	case err != nil:
-		fmt.Fprintf(env.Stdout, "secrets  could not read the workspace secrets' keys from the ledger: %v\n", err)
+		fmt.Fprintf(env.Stdout, "secrets  could not read the sealing keys from the ledger: %v\n", err)
 
 		return
 	case len(keys) == 0:
@@ -1045,7 +1045,7 @@ func reportSecretKeys(ctx context.Context, env cli.Env, cfg *config.Config, a *a
 
 	deployment, found, err := state.PeekDeploymentID(cfg.Server.IdentityDir)
 	if err != nil || !found {
-		fmt.Fprintf(env.Stdout, "secrets  the ledger names %d workspace secret keys, and this host's identity "+
+		fmt.Fprintf(env.Stdout, "secrets  the ledger names %d sealing keys, and this host's identity "+
 			"could not be read to open them (%v)\n", len(keys), err)
 
 		return
@@ -1053,7 +1053,7 @@ func reportSecretKeys(ctx context.Context, env cli.Env, cfg *config.Config, a *a
 
 	// EACH KEY'S FINDING IS SAID EVEN WHEN THE KEY DIRECTORY COULD NOT BE LISTED: the
 	// listing only finds files the ledger does not name.
-	report, err := app.ReadSecretKeys(ctx, a, cfg.Server.IdentityDir, deployment)
+	report, err := app.ReadSealingKeys(ctx, a, cfg.Server.IdentityDir, deployment)
 	if err != nil {
 		fmt.Fprintf(env.Stdout, "secrets  could not list this host's key files beside the ledger's: %v\n", err)
 	}
@@ -1062,7 +1062,7 @@ func reportSecretKeys(ctx context.Context, env cli.Env, cfg *config.Config, a *a
 	foreign := app.ForeignOwnedKeys(cfg.Server.IdentityDir, report.Keys)
 
 	if len(missing) == 0 && len(foreign) == 0 && len(report.Keys) > 0 {
-		fmt.Fprintf(env.Stdout, "secrets  this host holds every one of the ledger's %d workspace secret keys\n",
+		fmt.Fprintf(env.Stdout, "secrets  this host holds every one of the ledger's %d sealing keys\n",
 			len(report.Keys))
 	}
 
@@ -1071,17 +1071,18 @@ func reportSecretKeys(ctx context.Context, env cli.Env, cfg *config.Config, a *a
 			"control plane may not read it: give it to the directory's owner\n", id)
 	}
 
-	for _, k := range missing {
+	for i := range missing {
+		k := &missing[i]
 		why := "unreadable: " + k.Held.Error()
 
 		switch {
-		case errors.Is(k.Held, secretkeys.ErrKeyAbsent):
+		case errors.Is(k.Held, sealing.ErrKeyAbsent):
 			why = "absent"
-		case errors.Is(k.Held, secretkeys.ErrKeyMismatch):
+		case errors.Is(k.Held, sealing.ErrKeyMismatch):
 			why = "not the key the ledger recorded (its file holds another)"
 		}
 
-		if k.Key.State == alloc.SecretKeyRetired {
+		if k.Key.State == alloc.SealingKeyRetired {
 			fmt.Fprintf(env.Stdout, "secrets  retired key %s is %s here; it wraps nothing, so nothing waits on it\n",
 				k.Key.ID, why)
 
@@ -1089,7 +1090,7 @@ func reportSecretKeys(ctx context.Context, env cli.Env, cfg *config.Config, a *a
 		}
 
 		fmt.Fprintf(env.Stdout, "secrets  WARN key %s (%s) is %s here: no value sealed under it opens on this "+
-			"host until `billet workspaces secrets key import --from <archive>`\n", k.Key.ID, k.Key.State, why)
+			"host until `billet sealing key import --from <archive>`\n", k.Key.ID, k.Key.State, why)
 	}
 }
 
@@ -1098,10 +1099,10 @@ func reportSecretKeys(ctx context.Context, env cli.Env, cfg *config.Config, a *a
 // stand a directory in for it.
 var localBackupDir = app.PackagedBackupDir
 
-// localSecretKeyBackupDir is where the packaged backup unit writes the archive of
-// workspace secrets' keys (#1008): beside the ledger's archives and never among them,
+// localSealingKeyBackupDir is where the packaged backup unit writes the archive of
+// sealing keys (#1024): beside the ledger's archives and never among them,
 // so no copy of that directory carries a ledger and its keys together.
-var localSecretKeyBackupDir = app.PackagedSecretKeyBackupDir
+var localSealingKeyBackupDir = app.PackagedSealingKeyBackupDir
 
 // localBackupStale is two missed daily runs.
 const localBackupStale = 48 * time.Hour

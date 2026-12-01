@@ -286,8 +286,21 @@ type Rollout struct {
 	TerminalReason  string
 }
 
-type SecretKey struct {
+type SealingEvent struct {
+	ID     string
+	At     string
+	Kind   string
+	KeyID  string
+	Domain string
+	Owner  string
+	Actor  string
+	Detail string
+}
+
+type SealingKey struct {
 	ID          string
+	Provider    string
+	Ref         string
 	Fingerprint string
 	State       string
 	CreatedBy   string
@@ -377,21 +390,6 @@ type WorkspaceGeneration struct {
 	CompletedAt   string
 	ClaimedAt     string
 	Detail        string
-}
-
-type WorkspaceSecretEvent struct {
-	ID          string
-	At          string
-	Kind        string
-	ScopeKind   string
-	ScopeID     string
-	SecretID    string
-	TargetKind  string
-	Name        string
-	Actor       string
-	WorkspaceID string
-	ComputeID   string
-	Detail      string
 }
 
 type WorkspaceView struct {

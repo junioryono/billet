@@ -20,6 +20,8 @@ import (
 	"github.com/junioryono/billet/internal/ops/setup"
 	opsworkspaces "github.com/junioryono/billet/internal/ops/workspaces"
 
+	"github.com/junioryono/billet/internal/ops/sealingops"
+
 	"github.com/junioryono/billet/internal/ops/fleetops"
 
 	opsimages "github.com/junioryono/billet/internal/ops/images"
@@ -64,6 +66,9 @@ func commands(lc *cli.Lifecycle) []cli.Command {
 		{Name: "workspaces", Summary: "show the workspaces and goldens this control plane runs, and record an operator's " +
 			"request to suspend, resume or destroy one",
 			Run: opsworkspaces.Run},
+		{Name: "sealing", Summary: "keep the keys that seal what billet holds at rest: status, init, rotate, retire, " +
+			"export and import",
+			Run: sealingops.Run},
 		{Name: "pool", Summary: "show the rented bare-metal hosts the pool ordered; close an uncertain order, release a held join or a host",
 			Run: fleetops.Pool},
 		{Name: "jobs", Summary: "show which GitHub job a lease, or every lease of a run, ran, how it lived and what it did to the host",

@@ -46,12 +46,10 @@ func Run(ctx context.Context, env cli.Env, args []string) error {
 		return forceGone(ctx, env, args[1:])
 	case "goldens":
 		return goldens(ctx, env, args[1:])
-	case "secrets":
-		return secrets(ctx, env, args[1:])
 	}
 
-	return fmt.Errorf("unknown workspaces command %q; try ls, show, suspend, resume, destroy, force-gone, "+
-		"goldens or secrets", args[0])
+	return fmt.Errorf("unknown workspaces command %q; try ls, show, suspend, resume, destroy, force-gone "+
+		"or goldens", args[0])
 }
 
 func list(ctx context.Context, env cli.Env, args []string) error {

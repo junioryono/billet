@@ -21,7 +21,7 @@ import (
 	"github.com/junioryono/billet/internal/hostauthority"
 	"github.com/junioryono/billet/internal/initconfig"
 	"github.com/junioryono/billet/internal/lifeops"
-	"github.com/junioryono/billet/internal/secretkeys"
+	"github.com/junioryono/billet/internal/sealing"
 	"github.com/junioryono/billet/internal/state"
 	"github.com/junioryono/billet/internal/wirecert"
 )
@@ -47,9 +47,9 @@ type restoreOptions struct {
 	fromBackup string
 	deployment string
 	into       string
-	// secretKeys is the archive of the workspace secrets' keys to import beside
-	// the deployment (#1008), which never travels in the deployment's archive.
-	secretKeys string
+	// sealingKeys is the archive of the sealing keys to import beside the
+	// deployment (#1024), which never travels in the deployment's archive.
+	sealingKeys string
 }
 
 // cmdLocalRestore puts a backup back, as one unit or not at all.
@@ -87,9 +87,9 @@ func cmdLocalRestore(ctx context.Context, env cli.Env, args []string) error {
 	ledgerAttached := fs.Bool("external-ledger-attached", false,
 		"assert that the external ledger this backup's identity belongs to has been restored "+
 			"and this host's config points at it")
-	secretKeys := fs.String("secret-keys", "",
-		"the archive of the workspace secrets' keys to import beside the deployment; without it, the "+
-			"restored ledger opens no workspace secret until they are imported")
+	sealingKeys := fs.String("sealing-keys", "",
+		"the archive of the sealing keys to import beside the deployment; without it, the "+
+			"restored ledger opens nothing sealed until they are imported")
 
 	if err := cli.Parse(fs, args); err != nil {
 		return err
@@ -119,7 +119,7 @@ func cmdLocalRestore(ctx context.Context, env cli.Env, args []string) error {
 	return runLocalRestore(ctx, env, restoreOptions{
 		configPath: *cfgPath, from: *from, dryRun: *dryRun,
 		fenced: *fenced, abandon: *abandon, ledgerAttached: *ledgerAttached,
-		fromBackup: *fromBackup, deployment: *deployment, into: *into, secretKeys: *secretKeys,
+		fromBackup: *fromBackup, deployment: *deployment, into: *into, sealingKeys: *sealingKeys,
 	})
 }
 
@@ -187,19 +187,19 @@ func runLocalRestore(ctx context.Context, env cli.Env, o restoreOptions) error {
 	// THE KEY ARCHIVE IS VERIFIED BEFORE ANYTHING IS INSTALLED, so one of another
 	// deployment, or altered, refuses the restore rather than failing after it; and
 	// the bytes verified here are the ones imported, never read again.
-	var keyArchive secretkeys.Archive
+	var keyArchive sealing.Archive
 
-	if o.secretKeys != "" {
-		if err := app.SecretKeysHere(cfg); err != nil {
-			return fmt.Errorf("--secret-keys: %w", err)
+	if o.sealingKeys != "" {
+		if err := app.SealingKeysHere(cfg); err != nil {
+			return fmt.Errorf("--sealing-keys: %w", err)
 		}
 
-		if keyArchive, err = secretkeys.ReadArchive(o.secretKeys, archive.Manifest.DeploymentID); err != nil {
-			return fmt.Errorf("--secret-keys %s: %w", o.secretKeys, err)
+		if keyArchive, err = sealing.ReadArchive(o.sealingKeys, archive.Manifest.DeploymentID); err != nil {
+			return fmt.Errorf("--sealing-keys %s: %w", o.sealingKeys, err)
 		}
 
-		fmt.Fprintf(env.Stdout, "\nkeys     %s holds %d workspace secret keys of this deployment, imported once "+
-			"the restore is complete\n", o.secretKeys, len(keyArchive.Manifest.Keys))
+		fmt.Fprintf(env.Stdout, "\nkeys     %s holds %d sealing keys of this deployment, imported once "+
+			"the restore is complete\n", o.sealingKeys, len(keyArchive.Manifest.Keys))
 	}
 
 	if len(plan.Refusals) > 0 {
@@ -270,7 +270,7 @@ func runLocalRestore(ctx context.Context, env cli.Env, o restoreOptions) error {
 	// their failure is kept apart from the restore's, which is finished and correct
 	// whatever happens here (--abandon is no answer to a key that did not import).
 	if err == nil {
-		restoredSecretKeys(ctx, env, cfg, acc, archive.Manifest.DeploymentID, keyArchive, o.secretKeys != "")
+		restoredSealingKeys(ctx, env, cfg, acc, archive.Manifest.DeploymentID, keyArchive, o.sealingKeys != "")
 	}
 
 	if rerr := acc.Release(); rerr != nil {
@@ -290,7 +290,7 @@ func runLocalRestore(ctx context.Context, env cli.Env, o restoreOptions) error {
 	return nil
 }
 
-// restoredSecretKeys follows a completed restore: given the key archive verified
+// restoredSealingKeys follows a completed restore: given the key archive verified
 // before it (imported is true), it installs those keys, each held to what the
 // restored ledger recorded, and hands what it touched to the service account; given
 // none, it only looks. Either way it says which keys the restored ledger names that
@@ -300,32 +300,32 @@ func runLocalRestore(ctx context.Context, env cli.Env, o restoreOptions) error {
 // is finished and correct, and a failure here read as a failed restore leads to
 // --abandon, which removes what the restore installed. What is left to do is said.
 //
-// IT CHANGES NOTHING OF THE LEDGER: the registry is peeked (app.PeekSecretKeys), never
+// IT CHANGES NOTHING OF THE LEDGER: the registry is peeked (app.PeekSealingKeys), never
 // read through an open that migrates or raises the release watermark, so the ledger
 // the control plane first starts on is the one the restore put back. A ledger of an
 // older schema is the control plane's to migrate, and its keys are compared, and
 // imported, after it.
-func restoredSecretKeys(ctx context.Context, env cli.Env, cfg *config.Config, acc *hostauthority.Access,
-	deployment string, archive secretkeys.Archive, imported bool,
+func restoredSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, acc *hostauthority.Access,
+	deployment string, archive sealing.Archive, imported bool,
 ) {
 	stateDir := cfg.Server.IdentityDir
 
-	later := "`billet workspaces secrets key status`"
+	later := "`billet sealing key status`"
 	if imported {
-		later = "`billet workspaces secrets key import --from " + archive.Path + "`"
+		later = "`billet sealing key import --from " + archive.Path + "`"
 	}
 
-	keys, behind, err := app.PeekSecretKeys(ctx, cfg)
+	keys, behind, err := app.PeekSealingKeys(ctx, cfg)
 
 	switch {
 	case err != nil:
-		fmt.Fprintf(env.Stdout, "\nWARN     the restore is COMPLETE; the restored ledger's workspace secret keys could "+
+		fmt.Fprintf(env.Stdout, "\nWARN     the restore is COMPLETE; the restored ledger's sealing keys could "+
 			"not be read to compare with this host's (%v). Run %s once the control plane has started\n", err, later)
 
 		return
 	case behind:
 		if imported {
-			fmt.Fprintf(env.Stdout, "\nWARN     the restore is COMPLETE; the workspace secrets' keys were not imported, "+
+			fmt.Fprintf(env.Stdout, "\nWARN     the restore is COMPLETE; the sealing keys were not imported, "+
 				"because the restored ledger is at an older schema, which the control plane migrates when it first "+
 				"starts. Run %s then\n", later)
 		}
@@ -343,9 +343,11 @@ func restoredSecretKeys(ctx context.Context, env cli.Env, cfg *config.Config, ac
 
 	// EACH KEY'S FINDING IS SAID EVEN WHEN THE KEY DIRECTORY COULD NOT BE LISTED: the
 	// listing only finds files the ledger does not name.
-	report, err := app.CompareSecretKeys(keys, stateDir, deployment)
+	report, err := app.CompareSealingKeys(keys, stateDir, deployment)
 
-	for _, k := range report.Blocking() {
+	blocking := report.Blocking()
+	for i := range blocking {
+		k := &blocking[i]
 		fmt.Fprintf(env.Stdout, "WARN     the restored ledger names key %s (%s), which this host does not hold as "+
 			"recorded (%v): no value sealed under it opens here until an archive holding it is imported\n", k.Key.ID,
 			k.Key.State, k.Held)
@@ -359,32 +361,32 @@ func restoredSecretKeys(ctx context.Context, env cli.Env, cfg *config.Config, ac
 // importRestored installs a verified key archive into a restored deployment and
 // hands what it touched to the service account, reporting, never returning, what
 // failed.
-func importRestored(env cli.Env, acc *hostauthority.Access, stateDir, deployment string, archive secretkeys.Archive,
-	ledger map[string]secretkeys.LedgerKey,
+func importRestored(env cli.Env, acc *hostauthority.Access, stateDir, deployment string, archive sealing.Archive,
+	ledger map[string]sealing.LedgerKey,
 ) {
-	got, err := app.ImportSecretKeys(stateDir, deployment, archive, ledger)
+	got, err := app.ImportSealingKeys(stateDir, deployment, archive, ledger)
 
-	dirs, files := app.SecretKeyArtefacts(stateDir, got.Touched())
+	dirs, files := app.SealingKeyArtefacts(stateDir, got.Touched())
 
 	switch herr := acc.HandBackNamed(dirs, files); {
 	case errors.Is(herr, hostauthority.ErrNotHandedBack):
-		fmt.Fprintf(env.Stdout, "WARN     %v: the workspace secrets' keys are readable by root alone\n", herr)
+		fmt.Fprintf(env.Stdout, "WARN     %v: the sealing keys are readable by root alone\n", herr)
 	case herr != nil:
-		fmt.Fprintf(env.Stdout, "WARN     the workspace secrets' keys could not all be given to the service account: "+
+		fmt.Fprintf(env.Stdout, "WARN     the sealing keys could not all be given to the service account: "+
 			"%v\n", herr)
 	}
 
 	for _, id := range got.Installed {
-		fmt.Fprintf(env.Stdout, "keys     imported workspace secret key %s\n", id)
+		fmt.Fprintf(env.Stdout, "keys     imported sealing key %s\n", id)
 	}
 
 	for _, id := range got.Already {
-		fmt.Fprintf(env.Stdout, "keys     workspace secret key %s was already here\n", id)
+		fmt.Fprintf(env.Stdout, "keys     sealing key %s was already here\n", id)
 	}
 
 	if err != nil {
-		fmt.Fprintf(env.Stdout, "WARN     the restore is COMPLETE; the workspace secrets' keys were not all imported: "+
-			"%v. Run `billet workspaces secrets key import --from %s` once the cause is fixed\n", err, archive.Path)
+		fmt.Fprintf(env.Stdout, "WARN     the restore is COMPLETE; the sealing keys were not all imported: "+
+			"%v. Run `billet sealing key import --from %s` once the cause is fixed\n", err, archive.Path)
 	}
 }
 

@@ -1,0 +1,69 @@
+# ADR-039: Sealing, envelope encryption under keys the ledger never holds
+
+Accepted, 2026-12-01. Issue #1024. Being implemented in stages: the sealing package with its local-file provider, rotation, crypto-shredding and the custody of its keys across backup, restore, a standby and a retirement are built; an AWS KMS provider comes next; workspace secrets (#1008) and browser contexts (#1023) are its users.
+
+## Context
+
+billet keeps some things at rest on someone's behalf: a workspace's secrets (#1008), an application's saved browser state (#1023). Each is worth more to an attacker than the ledger around it, and both have the same needs: a copy of the ledger (an archive, a replica, a dump) must open none of them; one owner's must not be passed off as another's; a deleted one must not open again; and the key that opens them must survive the control plane's own backup, restore, standby and retirement without travelling with the ledger. billet's rule is one of each, so they share one implementation instead of two.
+
+## Decision
+
+### Envelope encryption, every binding named
+
+Each value is sealed (AES-256-GCM, a fresh random nonce each time) under its owner's data key, and each data key is wrapped under a key-encryption key held outside the ledger. An owner belongs to a domain, one for each feature that seals (`workspace-secrets`, `browser-contexts`), closed in the package so a new one is a decision; within its domain an owner is the caller's name for it (a workspace secret's scope, one browser context), and has one data key.
+
+Everything sealed names where it belongs, each binding a named field, so the same binding can travel to a key-management service as its encryption context. A wrapped data key is bound to the deployment, its domain and owner, its own id and the key-encryption key's id; a sealed value to the deployment, its domain and owner, the data key's id, and the fields its caller names, in order (a row's id, its name, the version it is). A ledger writer therefore cannot move one owner's ciphertext into another's row, or carry a row into another deployment or domain. It can put back an older version together with its ciphertext: that is a rollback of the ledger, which nothing short of an outside record could tell, and this record names it as not prevented.
+
+**What the keys protect, and what they do not.** The keys protect copies of the ledger. They do not protect against a writer of the live ledger, which billet already trusts for who receives what; the bindings are defence in depth against a moved row, not a second authority over the ledger's own decisions.
+
+### The key registry, and a key never answered by minting another
+
+The ledger names each key-encryption key it was given (`sealing_keys`, migration 89): its id, where it is held (`local`, a file under the identity directory, `sealing-keys/<id>.key`, 0600 in a 0700 directory; a key-management service's key, by its reference, in the provider that follows), and for a local key a fingerprint that commits to it without revealing it (an HMAC of the deployment and the id under the key itself), which the key file carries too. So a key the ledger names and no file holds is refused as absent and never answered by minting another: the failure an empty CA directory taught, where a missing key read as no key would seal under a fresh one and orphan everything sealed before. A damaged file, or another key under the id, is refused as not the key the ledger recorded, before anything reports it held, archives it, imports it, retires it or seals under it. A key is held only to a fingerprint the ledger recorded or its writer stated, never to the file's own alone.
+
+At most one key is current, and a first key is made only into a registry that names none. A new data key, and a new value, are sealed only under a key whose file is read again at that moment and is the key the ledger recorded. Every type that holds a key, a key file or a value keeps its bytes behind a private pointer, so a rendering with its methods turned off (a verb that does not fit it, `%p` or `%w`, and an unexported field of anything that holds it) shows an address and never the bytes, measured with the toolchain this module pins on 2026-11-30.
+
+### Rotation and crypto-shredding
+
+A rotation proves the current key is held as recorded, writes a new key's file durably, then in one transaction, refused if another key has become current since the proof, re-wraps every data key under it and makes the old one previous; nothing sealed is touched. A key is retired only when the ledger proves no data key is wrapped under it, proved again on every retirement, and its file is moved aside, never deleted, because `billet local recover` can bring back a ledger that still names it; a retirement cut short between its link and its removal is finished by the next, and the retired keys' directory is made only to move a key into it.
+
+Crypto-shredding destroys an owner's data key: its row is deleted, in a transaction that records it, and nothing sealed under it opens from this ledger again. The caller chooses the owner, so it chooses what one shred destroys (a browser context's every version; a workspace secret scope's every value). A copy of the ledger taken before the shred still holds the wrapped data key, and with the key-encryption key opens what it sealed: a shred reaches backward only as far as the ledger copies do, which this record names.
+
+### Custody across backup, restore, a standby and a retirement
+
+- **Backup**: `billet local backup` writes the ledger's archive as before, with no key in it, and an archive of the keys the ledger names to a directory of its own (`--sealing-keys-to`; the packaged unit's is `/var/lib/billet/sealing-key-backups`). What keeps the two apart is a rule billet can prove, checked before either archive is written and only for a ledger that names a key (a deployment that never made one is backed up exactly as before): the directory key archives go into is not inside the identity directory, and it and every directory a ledger's archive goes into that billet knows of (the one `--out` is in; the packaged `/var/lib/billet/backups`) are disjoint, neither inside the other; and neither destination is inside an archive of the other kind. Paths are compared as the filesystem resolves them, each existing one by its identity, so a second spelling of a directory (a case alias on macOS) is the same directory, and a link that leads nowhere is refused, because what it names is whatever is made there next. Beyond the rule, one look: a key collection that directly holds a deployment archive, or a ledger's collection that directly holds a key archive (a staged one included), is refused too; that look refuses only what it identifies, and passes over an entry it cannot read, so a directory once written into as root never stops a nightly backup. `billet sealing key export` is held to the same. A key archive is the key files as billet wrote them and a manifest naming the deployment and each file's digest, size and fingerprint, every member spelt exactly and none null, rendered and bounded before anything is written, then written under a staging name with the manifest last and published by a rename, so a crash never leaves a half-written archive under the name a later backup of the same keys uses; it is written once per set of keys, and one already there is verified, never trusted by its name, never a link, and committed again. The keys archived are the registry of the ledger archived: read, read-only, from the SQLite copy in the archive itself (never a file in WAL mode, whose read-only open leaves sidecars it cannot remove); a PostgreSQL ledger travels as a dump nothing here reads, so its registry is read after the dump, which holds every key the dump names because a registry only gains keys. A retired key no file holds wraps nothing, so it is noted and left out rather than blocking the keys data keys still wait on. A backup of a ledger that names a key and was given nowhere to put it writes the ledger's archive and then fails, naming the flag. The off-site hop (`backup.s3`) does not carry key archives yet: an operator keeps them somewhere the ledger's archives are not.
+- **Restore**: `billet local restore --sealing-keys <archive>` verifies the key archive against the deployment before anything is installed, and imports exactly the bytes it verified once the restore is complete, under the restore's own exclusion, each key's bytes held to the fingerprint the restored ledger recorded and a key the ledger retired installed among the retired keys. The restored ledger's registry is peeked, never opened through an open that migrates it or raises its release watermark, so the ledger the control plane first starts on is the one the restore put back; a ledger of an older schema is the control plane's to migrate, and its keys are compared after its first start. After every completed restore, with `--sealing-keys` or without, the restore names any key the restored ledger needs that this host does not hold as recorded, an archive older than a later rotation's for instance. A failure there is reported over a complete restore and never returned as a failed one, whose remedy (`--abandon`) removes what the restore installed. An import judges every key before it writes any, never writes over a key with other bytes, and commits the directories of keys it found already there.
+- **Recover**: puts the ledger back over itself and leaves the keys where they are.
+- **A standby**: an active/passive pair shares one ledger and keeps an identity directory on each host. A standby opens what is sealed after its promotion only if it holds the keys, so `billet sealing key export` on the active host and `key import` on the standby carry them, as the App key and the CA are carried by hand under the file identity backend. A controller that is missing a key runs on and opens nothing sealed under it; `billet check` and `key status` name the key, and `billet check` warns of a key file owned by another account than its directory. `key init` and `key rotate` make a key on the host they run on, which may be a standby, and each says that the key exists there only until it is exported and imported on every other controller; tying them to the host that holds the controller claim is a follow-up. Under the store identity backend (`aws-ssm`) local keys are refused by name, as a workspaces App's key is (#991); a key-management service's key is the answer there.
+- **A retirement** archives the retiring host's identity directory whole into its root-only `retired/`, keys with the CA key; the survivor keeps its own copy.
+
+### What is guaranteed, and what is not
+
+Guaranteed, each by a check that refuses rather than proceeds:
+- Nothing sealed opens without a key the ledger does not hold, and no key opens what it was not sealed for (the bindings above).
+- A key the ledger names is never answered by minting another; a key file not the one the ledger fingerprinted is never reported held, archived, imported, retired or sealed under; could-not-tell is never read as absent.
+- No archive billet writes holds both a ledger and its keys, and the two destinations billet is given or knows of are never one inside the other, nor inside the identity directory.
+- No byte of a key, a key file or a value is rendered, by any formatting path the toolchain has.
+- A restore changes nothing of the ledger it put back.
+- A shredded data key opens nothing from the ledger it was shredded in.
+
+Not guaranteed, and said so:
+- Two archives an operator places by hand in directories billet is not told of, further apart than the one look sees, are the operator's to keep apart.
+- A writer of the live ledger is trusted for who receives what; a rollback of a value and its ciphertext together is not detected.
+- A shred does not reach a copy of the ledger taken before it.
+- A rotation re-wraps the data keys and does not replace them: whoever held an old key-encryption key and a copy of the ledger from before the rotation holds the data keys themselves, so a rotation is no remedy for a key that leaked with a ledger; re-sealing under new data keys is a follow-up.
+- The key commands act on the identity directory by pathname, under its exclusion, holding each directory to a real one, not a link, immediately before they act; no descriptor-relative install exists yet, so a writer as the service account racing root between that check and the act is not closed. The directory is the service account's own, which already holds every key.
+- On a host with no recorded service account, what a key command run as root writes stays root's, and the command says so.
+- A standby's `key init` and `key rotate` are warned about, not refused.
+- A key file found already present by an import keeps its place, current or retired, whatever the ledger now says of it; a retired key wraps nothing by the rotation that re-wrapped every data key, which is what lets a lost retired key be noted rather than block a backup.
+
+### One sealing, by rule
+
+`internal/sealing` is imported only by the assembly, the commands that keep its keys, and the features #1024 names (depguard's `sealingconsumers`), and AES-GCM is used nowhere else (`atrestcrypto`; the API's cursors, sealed under a key that lives as long as the process and is never kept, are the one exception, and are not at rest). The ledger's writers are handed a sealer and never import it.
+
+## Rejected
+
+**The key-encryption key in the ledger, or in the same archive.** A copy of either would open everything sealed.
+
+**Minting a key when its file is missing.** Everything sealed under the missing one would be orphaned, and the control plane would look healthy while it did.
+
+**One implementation for each feature.** Two sealings drift: a binding one adds, the other forgets.

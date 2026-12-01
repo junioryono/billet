@@ -17,44 +17,44 @@ import (
 	"github.com/junioryono/billet/internal/deployarchive"
 	"github.com/junioryono/billet/internal/durablefile"
 	"github.com/junioryono/billet/internal/regularfile"
-	"github.com/junioryono/billet/internal/secretkeys"
+	"github.com/junioryono/billet/internal/sealing"
 	"github.com/junioryono/billet/internal/state"
 )
 
-// The custody of workspace secrets' keys (#1008): the ledger names each
+// The custody of sealing keys (#1024): the ledger names each
 // key-encryption key by id and fingerprint, and the key itself is a file under the
 // identity directory. Every function here that writes a file runs under the identity
 // directory's exclusion, which its caller holds, writes the file durably BEFORE the
 // ledger names it, and answers the files it wrote, a failure's included, for the
 // caller to hand back to the service account.
 
-// ErrSecretKeysNotHere is a deployment whose identity lives in a store: its keys
+// ErrSealingKeysNotHere is a deployment whose identity lives in a store: its keys
 // are kept as files under the file identity backend only so far, as a workspaces
 // App's key is (#991).
-var ErrSecretKeysNotHere = errors.New("workspace secrets' keys are kept as files under the file identity " +
+var ErrSealingKeysNotHere = errors.New("sealing keys are kept as files under the file identity " +
 	"backend only so far (" + config.WorkspacesAppKeyFollowUp + "), and this deployment keeps its identity in a store")
 
-// ErrSecretKeyNotHeld is the ledger's current key not held here, or not as the
+// ErrSealingKeyNotHeld is the ledger's current key not held here, or not as the
 // ledger recorded it: nothing is minted or rotated over it, and it is imported.
-var ErrSecretKeyNotHeld = errors.New("the ledger's current workspace secret key is not held on this host")
+var ErrSealingKeyNotHeld = errors.New("the ledger's current sealing key is not held on this host")
 
-// SecretKeysHere refuses a deployment whose identity is not kept as files.
-func SecretKeysHere(cfg *config.Config) error {
+// SealingKeysHere refuses a deployment whose identity is not kept as files.
+func SealingKeysHere(cfg *config.Config) error {
 	if cfg.Server == nil {
-		return errors.New("workspace secrets' keys are the control plane's, and this config has no server section")
+		return errors.New("sealing keys are the control plane's, and this config has no server section")
 	}
 
 	if cfg.Server.IdentityBackendKind() != config.IdentityFile {
-		return ErrSecretKeysNotHere
+		return ErrSealingKeysNotHere
 	}
 
 	return nil
 }
 
-// SecretKeyRing is the ring of this deployment's keys, read from its identity
+// SealingRing is the ring of this deployment's keys, read from its identity
 // directory and each held to the fingerprint the ledger recorded for it.
-func SecretKeyRing(ctx context.Context, cfg *config.Config, deployment string, a *alloc.Allocator) secretkeys.Ring {
-	return secretkeys.NewRing(cfg.Server.IdentityDir, deployment, func(id string) (string, error) {
+func SealingRing(ctx context.Context, cfg *config.Config, deployment string, a *alloc.Allocator) sealing.Ring {
+	return sealing.NewRing(cfg.Server.IdentityDir, deployment, func(id string) (string, error) {
 		fingerprints, err := LedgerFingerprints(ctx, a)
 		if err != nil {
 			return "", err
@@ -75,14 +75,14 @@ func SecretKeyRing(ctx context.Context, cfg *config.Config, deployment string, a
 // the ledger through its reader pool, which is sound because a fingerprint, once
 // recorded, is never changed by any query billet has.
 func LedgerFingerprints(ctx context.Context, a *alloc.Allocator) (map[string]string, error) {
-	keys, err := a.SecretKeys(ctx)
+	keys, err := a.SealingKeys(ctx)
 	if err != nil {
 		return nil, err
 	}
 
 	out := make(map[string]string, len(keys))
-	for _, k := range keys {
-		out[k.ID] = k.Fingerprint
+	for i := range keys {
+		out[keys[i].ID] = keys[i].Fingerprint
 	}
 
 	return out, nil
@@ -90,8 +90,8 @@ func LedgerFingerprints(ctx context.Context, a *alloc.Allocator) (map[string]str
 
 // LedgerKeys is what the ledger recorded of every key it names, for an import: its
 // fingerprint, and whether it is retired.
-func LedgerKeys(ctx context.Context, a *alloc.Allocator) (map[string]secretkeys.LedgerKey, error) {
-	keys, err := a.SecretKeys(ctx)
+func LedgerKeys(ctx context.Context, a *alloc.Allocator) (map[string]sealing.LedgerKey, error) {
+	keys, err := a.SealingKeys(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -100,26 +100,27 @@ func LedgerKeys(ctx context.Context, a *alloc.Allocator) (map[string]secretkeys.
 }
 
 // LedgerKeysOf is LedgerKeys over a registry already read.
-func LedgerKeysOf(keys []alloc.SecretKey) map[string]secretkeys.LedgerKey {
-	out := make(map[string]secretkeys.LedgerKey, len(keys))
-	for _, k := range keys {
-		out[k.ID] = secretkeys.LedgerKey{Fingerprint: k.Fingerprint, Retired: k.State == alloc.SecretKeyRetired}
+func LedgerKeysOf(keys []alloc.SealingKey) map[string]sealing.LedgerKey {
+	out := make(map[string]sealing.LedgerKey, len(keys))
+	for i := range keys {
+		k := &keys[i]
+		out[k.ID] = sealing.LedgerKey{Fingerprint: k.Fingerprint, Retired: k.State == alloc.SealingKeyRetired}
 	}
 
 	return out
 }
 
-// PeekArchivedSecretKeys reads the key registry of the SQLite ledger a deployment
+// PeekArchivedSealingKeys reads the key registry of the SQLite ledger a deployment
 // archive at dir carries, found false when the archive carries none (a PostgreSQL
 // ledger travels as a dump, which is read by no one but pg_restore).
-func PeekArchivedSecretKeys(ctx context.Context, dir string) ([]alloc.SecretKey, bool, error) {
+func PeekArchivedSealingKeys(ctx context.Context, dir string) ([]alloc.SealingKey, bool, error) {
 	path := filepath.Join(dir, filepath.FromSlash(deployarchive.EntryLedger))
 
 	if _, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
 		return nil, false, nil
 	}
 
-	records, err := state.PeekSecretKeys(ctx, path)
+	records, err := state.PeekSealingKeys(ctx, path)
 	if err != nil {
 		return nil, false, err
 	}
@@ -127,24 +128,24 @@ func PeekArchivedSecretKeys(ctx context.Context, dir string) ([]alloc.SecretKey,
 	return keysOf(records), true, nil
 }
 
-func keysOf(records []state.SecretKeyRecord) []alloc.SecretKey {
-	keys := make([]alloc.SecretKey, 0, len(records))
+func keysOf(records []state.SealingKeyRecord) []alloc.SealingKey {
+	keys := make([]alloc.SealingKey, 0, len(records))
 	for _, r := range records {
-		keys = append(keys, alloc.SecretKey{ID: r.ID, Fingerprint: r.Fingerprint, State: alloc.SecretKeyState(r.State)})
+		keys = append(keys, alloc.SealingKey{ID: r.ID, Fingerprint: r.Fingerprint, State: alloc.SealingKeyState(r.State)})
 	}
 
 	return keys
 }
 
-// PeekSecretKeys reads the ledger's registry of keys without opening the ledger as
+// PeekSealingKeys reads the ledger's registry of keys without opening the ledger as
 // anything that creates, locks, claims, migrates or writes, for a restore that has just
 // put a ledger back and must not change it before its first start. behind is a ledger
 // of an older schema, which the control plane migrates at that start and whose
 // registry is not read here.
-func PeekSecretKeys(ctx context.Context, cfg *config.Config) ([]alloc.SecretKey, bool, error) {
+func PeekSealingKeys(ctx context.Context, cfg *config.Config) ([]alloc.SealingKey, bool, error) {
 	var (
 		applied []state.AppliedMigration
-		records []state.SecretKeyRecord
+		records []state.SealingKeyRecord
 	)
 
 	if cfg.Server.LedgerBackend() == config.StatePostgres {
@@ -162,7 +163,7 @@ func PeekSecretKeys(ctx context.Context, cfg *config.Config) ([]alloc.SecretKey,
 			return nil, true, nil
 		}
 
-		if records, err = state.PeekPostgresSecretKeys(ctx, dsn); err != nil {
+		if records, err = state.PeekPostgresSealingKeys(ctx, dsn); err != nil {
 			return nil, false, err
 		}
 	} else {
@@ -177,7 +178,7 @@ func PeekSecretKeys(ctx context.Context, cfg *config.Config) ([]alloc.SecretKey,
 			return nil, true, nil
 		}
 
-		if records, err = state.PeekSecretKeys(ctx, path); err != nil {
+		if records, err = state.PeekSealingKeys(ctx, path); err != nil {
 			return nil, false, err
 		}
 	}
@@ -197,50 +198,50 @@ func atSchema(applied []state.AppliedMigration) bool {
 
 // heldAsRecorded reads a key the ledger names and holds it to the ledger's
 // fingerprint.
-func heldAsRecorded(identityDir, deployment string, k alloc.SecretKey) error {
-	key, err := secretkeys.Read(secretkeys.Dir(identityDir), deployment, k.ID)
+func heldAsRecorded(identityDir, deployment string, k alloc.SealingKey) error {
+	key, err := sealing.Read(sealing.Dir(identityDir), deployment, k.ID)
 	if err != nil {
 		return err
 	}
 
-	if secretkeys.Fingerprint(deployment, k.ID, key) != k.Fingerprint {
-		return fmt.Errorf("%w: key %s", secretkeys.ErrKeyMismatch, k.ID)
+	if sealing.Fingerprint(deployment, k.ID, key) != k.Fingerprint {
+		return fmt.Errorf("%w: key %s", sealing.ErrKeyMismatch, k.ID)
 	}
 
 	return nil
 }
 
-func currentKey(ctx context.Context, a *alloc.Allocator) (alloc.SecretKey, error) {
-	keys, err := a.SecretKeys(ctx)
+func currentKey(ctx context.Context, a *alloc.Allocator) (alloc.SealingKey, error) {
+	keys, err := a.SealingKeys(ctx)
 	if err != nil {
-		return alloc.SecretKey{}, err
+		return alloc.SealingKey{}, err
 	}
 
-	for _, k := range keys {
-		if k.State == alloc.SecretKeyCurrent {
-			return k, nil
+	for i := range keys {
+		if keys[i].State == alloc.SealingKeyCurrent {
+			return keys[i], nil
 		}
 	}
 
 	// KEYS AND NONE CURRENT is a registry billet never writes, and no first key is made
 	// past it: said before any key file is written, not after.
 	if len(keys) > 0 {
-		return alloc.SecretKey{}, fmt.Errorf("%w: the ledger names %d secret keys and none is current",
-			alloc.ErrSecretKeyRefused, len(keys))
+		return alloc.SealingKey{}, fmt.Errorf("%w: the ledger names %d sealing keys and none is current",
+			alloc.ErrSealingKeyRefused, len(keys))
 	}
 
-	return alloc.SecretKey{}, alloc.ErrNoSecretKey
+	return alloc.SealingKey{}, alloc.ErrNoSealingKey
 }
 
-// MintSecretKey makes the ledger's first key-encryption key when it has none, and
+// MintSealingKey makes the ledger's first key-encryption key when it has none, and
 // answers the current key's id, whether this call made it, and the key files it
 // touched: written, or the current key's proved held here, whose ownership a
 // privileged caller repairs too (a run that died between naming a key and handing it
 // back left it root's). A current key this host does not hold as the ledger recorded
-// it is ErrSecretKeyNotHeld, never answered by minting. A registration that loses a
+// it is ErrSealingKeyNotHeld, never answered by minting. A registration that loses a
 // race to another leaves its file, unnamed and never removed, and answers the winner
 // only once the winner is proved held here too.
-func MintSecretKey(ctx context.Context, a *alloc.Allocator, identityDir, deployment, by string) (string, bool,
+func MintSealingKey(ctx context.Context, a *alloc.Allocator, identityDir, deployment, by string) (string, bool,
 	[]string, error,
 ) {
 	current, err := currentKey(ctx, a)
@@ -248,11 +249,11 @@ func MintSecretKey(ctx context.Context, a *alloc.Allocator, identityDir, deploym
 	switch {
 	case err == nil:
 		if herr := heldAsRecorded(identityDir, deployment, current); herr != nil {
-			return current.ID, false, nil, fmt.Errorf("%w: key %s: %w", ErrSecretKeyNotHeld, current.ID, herr)
+			return current.ID, false, nil, fmt.Errorf("%w: key %s: %w", ErrSealingKeyNotHeld, current.ID, herr)
 		}
 
 		return current.ID, false, []string{current.ID}, nil
-	case !errors.Is(err, alloc.ErrNoSecretKey):
+	case !errors.Is(err, alloc.ErrNoSealingKey):
 		return "", false, nil, err
 	}
 
@@ -263,10 +264,10 @@ func MintSecretKey(ctx context.Context, a *alloc.Allocator, identityDir, deploym
 
 	wrote := []string{id}
 
-	if err := a.RegisterSecretKey(ctx, id, fp, by); err != nil {
-		if winner, cerr := currentKey(ctx, a); errors.Is(err, alloc.ErrSecretKeyRefused) && cerr == nil {
+	if err := a.RegisterSealingKey(ctx, id, fp, by); err != nil {
+		if winner, cerr := currentKey(ctx, a); errors.Is(err, alloc.ErrSealingKeyRefused) && cerr == nil {
 			if herr := heldAsRecorded(identityDir, deployment, winner); herr != nil {
-				return winner.ID, false, wrote, fmt.Errorf("%w: key %s, made by another run: %w", ErrSecretKeyNotHeld,
+				return winner.ID, false, wrote, fmt.Errorf("%w: key %s, made by another run: %w", ErrSealingKeyNotHeld,
 					winner.ID, herr)
 			}
 
@@ -274,7 +275,7 @@ func MintSecretKey(ctx context.Context, a *alloc.Allocator, identityDir, deploym
 		}
 
 		return "", false, wrote, fmt.Errorf("key %s is written to %s and not named by the ledger: %w", id,
-			secretkeys.Dir(identityDir), err)
+			sealing.Dir(identityDir), err)
 	}
 
 	return id, true, wrote, nil
@@ -289,12 +290,12 @@ func touchedOnFailure(id string) []string {
 	return []string{id}
 }
 
-// RotateSecretKey makes a new key-encryption key current, re-wrapping every data key
+// RotateSealingKey makes a new key-encryption key current, re-wrapping every data key
 // under it, and answers its id, how many data keys moved and the key files it wrote.
 // The current key must be held here as the ledger recorded it first: a rotation is
 // no way past a key that is lost. The new file is durable before the ledger names
 // it; a rotation the ledger refuses leaves it unnamed.
-func RotateSecretKey(ctx context.Context, a *alloc.Allocator, ring secretkeys.Ring, identityDir, by string) (
+func RotateSealingKey(ctx context.Context, a *alloc.Allocator, ring sealing.Ring, identityDir, by string) (
 	string, int, []string, error,
 ) {
 	current, err := currentKey(ctx, a)
@@ -303,7 +304,7 @@ func RotateSecretKey(ctx context.Context, a *alloc.Allocator, ring secretkeys.Ri
 	}
 
 	if err := heldAsRecorded(identityDir, ring.Deployment(), current); err != nil {
-		return "", 0, nil, fmt.Errorf("%w: key %s: %w", ErrSecretKeyNotHeld, current.ID, err)
+		return "", 0, nil, fmt.Errorf("%w: key %s: %w", ErrSealingKeyNotHeld, current.ID, err)
 	}
 
 	id, fp, err := installNewKey(identityDir, ring.Deployment())
@@ -313,20 +314,20 @@ func RotateSecretKey(ctx context.Context, a *alloc.Allocator, ring secretkeys.Ri
 
 	ring.Expect(id, fp)
 
-	n, err := a.RotateSecretKey(ctx, current.ID, id, fp, by, ring)
+	n, err := a.RotateSealingKey(ctx, current.ID, id, fp, by, ring.LedgerSealer())
 	if err != nil {
 		return id, 0, []string{id}, fmt.Errorf("key %s is written to %s and not named by the ledger: %w", id,
-			secretkeys.Dir(identityDir), err)
+			sealing.Dir(identityDir), err)
 	}
 
 	return id, n, []string{id}, nil
 }
 
-// RetireSecretKey retires a key the ledger proves wraps nothing, then moves its file
+// RetireSealingKey retires a key the ledger proves wraps nothing, then moves its file
 // aside, never deleting it. A key whose file is not here at all is retired in the
 // ledger and answered moved false: it wraps nothing, so nothing waits on it.
-func RetireSecretKey(ctx context.Context, a *alloc.Allocator, identityDir, deployment, id, by string) (bool, error) {
-	if err := a.RetireSecretKey(ctx, id, by); err != nil {
+func RetireSealingKey(ctx context.Context, a *alloc.Allocator, identityDir, deployment, id, by string) (bool, error) {
+	if err := a.RetireSealingKey(ctx, id, by); err != nil {
 		return false, err
 	}
 
@@ -335,8 +336,8 @@ func RetireSecretKey(ctx context.Context, a *alloc.Allocator, identityDir, deplo
 		return false, err
 	}
 
-	err = secretkeys.Retire(durablefile.Installer{}, secretkeys.Dir(identityDir), deployment, id, fingerprints[id])
-	if errors.Is(err, secretkeys.ErrKeyAbsent) {
+	err = sealing.Retire(durablefile.Installer{}, sealing.Dir(identityDir), deployment, id, fingerprints[id])
+	if errors.Is(err, sealing.ErrKeyAbsent) {
 		return false, nil
 	}
 
@@ -347,42 +348,42 @@ func RetireSecretKey(ctx context.Context, a *alloc.Allocator, identityDir, deplo
 // answers the id still when the file was published before it failed, so the caller
 // hands it back.
 func installNewKey(identityDir, deployment string) (string, string, error) {
-	id, err := secretkeys.NewID()
+	id, err := sealing.NewID()
 	if err != nil {
 		return "", "", err
 	}
 
-	k, err := secretkeys.NewKey()
+	k, err := sealing.NewKey()
 	if err != nil {
 		return "", "", err
 	}
 
-	dir := secretkeys.Dir(identityDir)
+	dir := sealing.Dir(identityDir)
 
-	if err := secretkeys.Install(durablefile.Installer{}, dir, deployment, id, k); err != nil {
-		if body, eerr := secretkeys.Encode(deployment, id, k); eerr == nil && secretkeys.Published(dir, id, body) {
+	if err := sealing.Install(durablefile.Installer{}, dir, deployment, id, k); err != nil {
+		if body, eerr := sealing.Encode(deployment, id, k); eerr == nil && sealing.Published(dir, id, body) {
 			return id, "", err
 		}
 
 		return "", "", err
 	}
 
-	return id, secretkeys.Fingerprint(deployment, id, k), nil
+	return id, sealing.Fingerprint(deployment, id, k), nil
 }
 
-// SecretKeyFile is one registered key and what this host holds of it.
-type SecretKeyFile struct {
-	Key alloc.SecretKey
+// SealingKeyFile is one registered key and what this host holds of it.
+type SealingKeyFile struct {
+	Key alloc.SealingKey
 	// Held is nil when this host's file opens as the key the ledger recorded;
-	// otherwise why not: secretkeys.ErrKeyAbsent for a key no file holds,
-	// secretkeys.ErrKeyMismatch for a file holding another key, anything else a file
+	// otherwise why not: sealing.ErrKeyAbsent for a key no file holds,
+	// sealing.ErrKeyMismatch for a file holding another key, anything else a file
 	// that could not be read.
 	Held error
 }
 
-// SecretKeysReport compares the ledger's registry with this host's key files.
-type SecretKeysReport struct {
-	Keys []SecretKeyFile
+// SealingKeysReport compares the ledger's registry with this host's key files.
+type SealingKeysReport struct {
+	Keys []SealingKeyFile
 	// Unnamed are key files the ledger names in no row: a mint that lost its race,
 	// or a key imported for another ledger.
 	Unnamed []string
@@ -390,12 +391,12 @@ type SecretKeysReport struct {
 
 // Missing is the registered keys this host cannot open as recorded. A retired key
 // is listed too: it wraps nothing, so it is reported, and nothing waits on it.
-func (r SecretKeysReport) Missing() []SecretKeyFile {
-	var out []SecretKeyFile
+func (r SealingKeysReport) Missing() []SealingKeyFile {
+	var out []SealingKeyFile
 
-	for _, k := range r.Keys {
-		if k.Held != nil {
-			out = append(out, k)
+	for i := range r.Keys {
+		if r.Keys[i].Held != nil {
+			out = append(out, r.Keys[i])
 		}
 	}
 
@@ -404,44 +405,45 @@ func (r SecretKeysReport) Missing() []SecretKeyFile {
 
 // Blocking is the missing keys that still wrap data keys or are current: the ones
 // values wait on.
-func (r SecretKeysReport) Blocking() []SecretKeyFile {
-	var out []SecretKeyFile
+func (r SealingKeysReport) Blocking() []SealingKeyFile {
+	var out []SealingKeyFile
 
-	for _, k := range r.Missing() {
-		if k.Key.State != alloc.SecretKeyRetired {
-			out = append(out, k)
+	missing := r.Missing()
+	for i := range missing {
+		if missing[i].Key.State != alloc.SealingKeyRetired {
+			out = append(out, missing[i])
 		}
 	}
 
 	return out
 }
 
-// ReadSecretKeys reports, for every key the ledger names, whether this host holds it
+// ReadSealingKeys reports, for every key the ledger names, whether this host holds it
 // as the ledger recorded it, and every key file the ledger does not name. It reads as
 // an observer: no lock, nothing created.
-func ReadSecretKeys(ctx context.Context, a *alloc.Allocator, identityDir, deployment string) (SecretKeysReport,
+func ReadSealingKeys(ctx context.Context, a *alloc.Allocator, identityDir, deployment string) (SealingKeysReport,
 	error,
 ) {
-	keys, err := a.SecretKeys(ctx)
+	keys, err := a.SealingKeys(ctx)
 	if err != nil {
-		return SecretKeysReport{}, err
+		return SealingKeysReport{}, err
 	}
 
-	return CompareSecretKeys(keys, identityDir, deployment)
+	return CompareSealingKeys(keys, identityDir, deployment)
 }
 
-// CompareSecretKeys is ReadSecretKeys over a registry already read.
-func CompareSecretKeys(keys []alloc.SecretKey, identityDir, deployment string) (SecretKeysReport, error) {
-	var out SecretKeysReport
+// CompareSealingKeys is ReadSealingKeys over a registry already read.
+func CompareSealingKeys(keys []alloc.SealingKey, identityDir, deployment string) (SealingKeysReport, error) {
+	var out SealingKeysReport
 
 	named := map[string]bool{}
 
-	for _, k := range keys {
-		named[k.ID] = true
-		out.Keys = append(out.Keys, SecretKeyFile{Key: k, Held: heldAsRecorded(identityDir, deployment, k)})
+	for i := range keys {
+		named[keys[i].ID] = true
+		out.Keys = append(out.Keys, SealingKeyFile{Key: keys[i], Held: heldAsRecorded(identityDir, deployment, keys[i])})
 	}
 
-	current, retired, err := secretkeys.Present(secretkeys.Dir(identityDir))
+	current, retired, err := sealing.Present(sealing.Dir(identityDir))
 	if err != nil {
 		return out, err
 	}
@@ -461,18 +463,19 @@ func CompareSecretKeys(keys []alloc.SecretKey, identityDir, deployment string) (
 // directory that holds it: a file root wrote and never handed back, which root reads
 // and the service account, which owns the directory, cannot. A report run as root
 // says a key is held when it can read it; this says whether the control plane can.
-func ForeignOwnedKeys(identityDir string, keys []SecretKeyFile) []string {
+func ForeignOwnedKeys(identityDir string, keys []SealingKeyFile) []string {
 	var out []string
 
-	for _, k := range keys {
+	for i := range keys {
+		k := &keys[i]
 		if k.Held != nil {
 			continue
 		}
 
-		for _, under := range []string{secretkeys.Dir(identityDir), filepath.Join(secretkeys.Dir(identityDir),
-			secretkeys.RetiredName)} {
+		for _, under := range []string{sealing.Dir(identityDir), filepath.Join(sealing.Dir(identityDir),
+			sealing.RetiredName)} {
 			dir, derr := os.Lstat(under)
-			file, ferr := os.Lstat(filepath.Join(under, secretkeys.FileName(k.Key.ID)))
+			file, ferr := os.Lstat(filepath.Join(under, sealing.FileName(k.Key.ID)))
 
 			if derr != nil || ferr != nil {
 				continue
@@ -496,51 +499,52 @@ func ownerOf(info fs.FileInfo) int64 {
 	return -1
 }
 
-// ArchiveSecretKeys writes a key archive of every key keys names, the registry of the
+// ArchiveSealingKeys writes a key archive of every key keys names, the registry of the
 // ledger it is to open (a backup's, read from the copy it archived), under parent,
 // beside a backup and never in it, each held to that registry's fingerprint, and
 // answers its path, whether this run wrote it (false: the same set was already
 // archived there) and the retired keys it left out because no file holds them. A
 // registry that names no key has nothing to archive, answered as an empty path.
-func ArchiveSecretKeys(keys []alloc.SecretKey, identityDir, deployment, parent string, now time.Time) (string,
+func ArchiveSealingKeys(keys []alloc.SealingKey, identityDir, deployment, parent string, now time.Time) (string,
 	bool, []string, error,
 ) {
 	if len(keys) == 0 {
 		return "", false, nil, nil
 	}
 
-	want := make([]secretkeys.Want, 0, len(keys))
-	for _, k := range keys {
-		want = append(want, secretkeys.Want{ID: k.ID, Fingerprint: k.Fingerprint,
-			Required: k.State != alloc.SecretKeyRetired})
+	want := make([]sealing.Want, 0, len(keys))
+	for i := range keys {
+		k := &keys[i]
+		want = append(want, sealing.Want{ID: k.ID, Fingerprint: k.Fingerprint,
+			Required: k.State != alloc.SealingKeyRetired})
 	}
 
-	return secretkeys.WriteArchive(durablefile.Installer{}, secretkeys.Dir(identityDir), deployment, want, parent, now)
+	return sealing.WriteArchive(durablefile.Installer{}, sealing.Dir(identityDir), deployment, want, parent, now)
 }
 
-// ImportSecretKeys installs a verified key archive's keys under identityDir, each
+// ImportSealingKeys installs a verified key archive's keys under identityDir, each
 // held to the fingerprint the ledger recorded where the ledger names it and a retired
 // one among the retired keys, for a command that holds the identity directory's
 // exclusion.
-func ImportSecretKeys(identityDir, deployment string, archive secretkeys.Archive,
-	ledger map[string]secretkeys.LedgerKey,
-) (secretkeys.ImportResult, error) {
-	return secretkeys.Import(durablefile.Installer{}, secretkeys.Dir(identityDir), deployment, archive, ledger)
+func ImportSealingKeys(identityDir, deployment string, archive sealing.Archive,
+	ledger map[string]sealing.LedgerKey,
+) (sealing.ImportResult, error) {
+	return sealing.Import(durablefile.Installer{}, sealing.Dir(identityDir), deployment, archive, ledger)
 }
 
-// SecretKeyArtefacts names, relative to the identity directory, what a privileged key
+// SealingKeyArtefacts names, relative to the identity directory, what a privileged key
 // command hands back to the service account: the key directories that are real
 // directories, always, since a command may make one (the retired keys' directory) and
 // they are billet's own; and the regular files of ids, which the caller names only for
 // keys it wrote or proved the ledger's. Only a real directory and a regular file are
 // named, so a hand-back never opens what billet did not make (a FIFO where a
 // directory should be, for one).
-func SecretKeyArtefacts(identityDir string, ids []string) ([]string, []string) {
+func SealingKeyArtefacts(identityDir string, ids []string) ([]string, []string) {
 	var dirs, files []string
 
-	retired := filepath.Join(secretkeys.DirName, secretkeys.RetiredName)
+	retired := filepath.Join(sealing.DirName, sealing.RetiredName)
 
-	for _, under := range []string{secretkeys.DirName, retired} {
+	for _, under := range []string{sealing.DirName, retired} {
 		info, err := os.Lstat(filepath.Join(identityDir, under))
 		if err != nil || !info.IsDir() {
 			continue
@@ -549,7 +553,7 @@ func SecretKeyArtefacts(identityDir string, ids []string) ([]string, []string) {
 		dirs = append(dirs, under)
 
 		for _, id := range ids {
-			name := filepath.Join(under, secretkeys.FileName(id))
+			name := filepath.Join(under, sealing.FileName(id))
 			if fi, err := os.Lstat(filepath.Join(identityDir, name)); err == nil && fi.Mode().IsRegular() {
 				files = append(files, name)
 			}
@@ -563,11 +567,11 @@ func SecretKeyArtefacts(identityDir string, ids []string) ([]string, []string) {
 // a copy of one directory would carry a ledger and the keys that open it.
 var ErrKeyArchivePlacement = errors.New("a key archive never travels with the ledger it opens")
 
-// PackagedBackupDir and PackagedSecretKeyBackupDir are the packaged backup unit's two
+// PackagedBackupDir and PackagedSealingKeyBackupDir are the packaged backup unit's two
 // collections: the ledger's archives, and the archives of its keys, apart.
 const (
-	PackagedBackupDir          = "/var/lib/billet/backups"
-	PackagedSecretKeyBackupDir = "/var/lib/billet/secret-key-backups"
+	PackagedBackupDir           = "/var/lib/billet/backups"
+	PackagedSealingKeyBackupDir = "/var/lib/billet/sealing-key-backups"
 )
 
 // THE GUARANTEE is what billet can prove: the directory key archives are written into
@@ -627,11 +631,11 @@ func CheckLedgerArchiveDestination(dest string, keyCollections ...string) error 
 		return err
 	}
 
-	if err := notInsideKind(dest, resolved, secretkeys.ArchiveKind); err != nil {
+	if err := notInsideKind(dest, resolved, sealing.ArchiveKind); err != nil {
 		return err
 	}
 
-	return holdsNoneOf(dest, filepath.Dir(resolved), secretkeys.ArchiveKind)
+	return holdsNoneOf(dest, filepath.Dir(resolved), sealing.ArchiveKind)
 }
 
 // disjoint refuses resolved inside, or holding, any of others.
@@ -761,14 +765,14 @@ func resolveExisting(path string) (string, error) {
 
 // stagedKeyArchive begins the name a key archive is written under before its
 // manifest: the key files are there already, so it is a key archive for placement.
-const stagedKeyArchive = ".staging-secret-keys-"
+const stagedKeyArchive = ".staging-sealing-keys-"
 
 // archiveKindOf is the kind of archive dir positively is: deployarchive.Kind,
-// secretkeys.ArchiveKind (a staged one included), or empty for none, or for one whose
+// sealing.ArchiveKind (a staged one included), or empty for none, or for one whose
 // manifest cannot be read or is no JSON document, which a placement look passes over.
 func archiveKindOf(dir string) string {
 	if strings.HasPrefix(filepath.Base(dir), stagedKeyArchive) {
-		return secretkeys.ArchiveKind
+		return sealing.ArchiveKind
 	}
 
 	body, err := regularfile.ReadFile(filepath.Join(dir, deployarchive.EntryManifest), 1<<20,

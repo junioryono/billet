@@ -369,53 +369,56 @@ linters:
             - $gostd
             - github.com/junioryono/billet/internal/config$
 
-        # A WORKSPACE SECRET'S WORDS AND RULES ARE A LEAF (#1008). The ledger writer
-        # checks a declaration by them, and the guest checks a delivery by the same
-        # ones, so whatever this imported both would; the standard library only.
-        workspacesecret:
+        # SEALING IS ONE PACKAGE, and its keys are files (#1024): it reaches nothing but
+        # the file primitives it installs and reads them through. A ledger writer is
+        # handed a sealer, never this.
+        sealing:
           list-mode: strict
           files:
-            - "${config-path}/internal/workspacesecret/**"
-          allow:
-            - $gostd
-            - github.com/junioryono/billet/internal/workspacesecret$
-
-        # THE KEYS THAT SEAL WORKSPACE SECRETS ARE FILES, and their package reaches
-        # nothing but the file primitives it installs and reads them through and the
-        # words it seals for (#1008). A ledger writer is handed a sealer, never this.
-        secretkeys:
-          list-mode: strict
-          files:
-            - "${config-path}/internal/secretkeys/**"
+            - "${config-path}/internal/sealing/**"
           allow:
             - $gostd
             - github.com/junioryono/billet/internal/durablefile$
             - github.com/junioryono/billet/internal/regularfile$
-            - github.com/junioryono/billet/internal/secretkeys$
-            - github.com/junioryono/billet/internal/workspacesecret$
+            - github.com/junioryono/billet/internal/sealing$
           deny:
             - pkg: "net"
-              desc: "internal/secretkeys reads and writes key files and reaches no network (#1008)."
+              desc: "internal/sealing reads and writes key files and reaches no network (#1024)."
             - pkg: "os/exec"
-              desc: "internal/secretkeys reads and writes key files and runs no program (#1008)."
+              desc: "internal/sealing reads and writes key files and runs no program (#1024)."
 
         # THE KEYS ARE OPENED BY THE ASSEMBLY AND THE COMMANDS THAT KEEP THEM, never by
-        # a runtime package (#1008): the control plane is handed a ring by
-        # internal/app, `billet workspaces secrets key *` and the backup, restore and
-        # check commands of internal/ops/host keep the files. Measured at zero
-        # violations when it went in.
-        secretkeysconsumers:
+        # a runtime package (#1024): the control plane is handed a ring by
+        # internal/app, and `billet sealing key *` and the backup, restore and check
+        # commands of internal/ops/host keep the files. A feature that seals (#1008,
+        # #1023) is added here by name. Measured at zero violations when it went in.
+        sealingconsumers:
           list-mode: lax
           files:
             - "$all"
             - "!${config-path}/internal/app/**"
-            - "!${config-path}/internal/ops/workspaces/**"
+            - "!${config-path}/internal/ops/sealingops/**"
             - "!${config-path}/internal/ops/host/**"
-            - "!${config-path}/internal/secretkeys/**"
+            - "!${config-path}/internal/sealing/**"
             - "!$test"
           deny:
-            - pkg: "github.com/junioryono/billet/internal/secretkeys$"
-              desc: "internal/secretkeys holds the keys that seal workspace secrets; only internal/app and the commands that keep them import it (#1008)."
+            - pkg: "github.com/junioryono/billet/internal/sealing$"
+              desc: "internal/sealing holds the keys that seal what billet keeps at rest; only internal/app, the commands that keep them and the features #1024 names import it."
+
+        # ONE SEALING, NO SECOND ONE (#1024): AES-GCM is used only by internal/sealing,
+        # so nothing kept at rest is sealed any other way. internal/api's cursors are
+        # sealed under a key that lives as long as the process and is never kept, which
+        # is not at rest. Measured at zero violations when it went in.
+        atrestcrypto:
+          list-mode: lax
+          files:
+            - "$all"
+            - "!${config-path}/internal/sealing/**"
+            - "!${config-path}/internal/api/api.go"
+            - "!$test"
+          deny:
+            - pkg: "crypto/cipher"
+              desc: "What billet keeps sealed at rest is sealed through internal/sealing (#1024), never a second implementation."
 
         # THE WORKLOAD FORMAT IS A FORMAT, NOT A LAYER (#526). `billet jobs export`
         # writes it from the ledger and the replay harness reads it, so whatever it
@@ -1176,8 +1179,8 @@ linters:
               desc: "The ledger is a lower layer than a node's root disks; an rbd or dmsetup call inside a transaction holds the single writer slot."
             - pkg: "github.com/junioryono/billet/internal/tokenbroker"
               desc: "The ledger is a lower layer than the token broker; a token asked for inside a transaction holds the writer slot across a network round trip."
-            - pkg: "github.com/junioryono/billet/internal/secretkeys"
-              desc: "The ledger never holds a workspace secret's key: a writer is handed an alloc.SecretSealer, and the key files stay the identity directory's (#1008)."
+            - pkg: "github.com/junioryono/billet/internal/sealing"
+              desc: "The ledger never holds a sealing key: a writer is handed an alloc.Sealer, and the key files stay the identity directory's (#1024)."
             - pkg: "github.com/junioryono/billet/internal/github"
               desc: "The ledger is a lower layer than the GitHub client; a token mint inside a transaction holds the single writer slot across a network round trip."
             - pkg: "github.com/junioryono/billet/internal/scaleset"

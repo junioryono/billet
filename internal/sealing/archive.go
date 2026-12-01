@@ -1,4 +1,4 @@
-package secretkeys
+package sealing
 
 import (
 	"bytes"
@@ -36,7 +36,7 @@ import (
 // quoted.
 
 // ArchiveKind is stamped in a key archive's manifest, so nothing else is read as one.
-const ArchiveKind = "billet-secret-keys"
+const ArchiveKind = "billet-sealing-keys"
 
 // archiveSchema is the manifest's shape; a reader refuses any other.
 const archiveSchema = 1
@@ -180,7 +180,7 @@ func ArchiveName(keys []ArchiveKey) string {
 		fmt.Fprintf(h, "%s %s %d %s\n", k.ID, k.SHA256, k.Size, k.Fingerprint)
 	}
 
-	return "secret-keys-" + hex.EncodeToString(h.Sum(nil))[:16]
+	return "sealing-keys-" + hex.EncodeToString(h.Sum(nil))[:16]
 }
 
 // Collect reads every key want names from dir, or its retired keys, held to the
@@ -251,7 +251,7 @@ func WriteArchive(inst durablefile.Installer, dir, deployment string, want []Wan
 	}
 
 	if len(entries) == 0 {
-		return "", false, missing, errors.New("secretkeys: no key to archive is held here")
+		return "", false, missing, errors.New("sealing: no key to archive is held here")
 	}
 
 	// THE MANIFEST IS RENDERED AND BOUNDED BEFORE ANYTHING IS WRITTEN: one a reader
@@ -273,7 +273,7 @@ func WriteArchive(inst durablefile.Installer, dir, deployment string, want []Wan
 
 	staging, err := os.MkdirTemp(parent, stagingPrefix+filepath.Base(path)+"-")
 	if err != nil {
-		return "", false, missing, fmt.Errorf("secretkeys: stage %s: %w", path, err)
+		return "", false, missing, fmt.Errorf("sealing: stage %s: %w", path, err)
 	}
 
 	if err := writeArchiveFiles(inst, staging, entries, files, manifest); err != nil {
@@ -292,11 +292,11 @@ func WriteArchive(inst durablefile.Installer, dir, deployment string, want []Wan
 			return path, false, missing, verr
 		}
 
-		return "", false, missing, fmt.Errorf("secretkeys: publish %s: %w", path, err)
+		return "", false, missing, fmt.Errorf("sealing: publish %s: %w", path, err)
 	}
 
 	if err := inst.SyncDirectory(parent); err != nil {
-		return path, false, missing, fmt.Errorf("secretkeys: commit %s: %w", path, err)
+		return path, false, missing, fmt.Errorf("sealing: commit %s: %w", path, err)
 	}
 
 	return path, true, missing, nil
@@ -314,24 +314,24 @@ func existingArchive(inst durablefile.Installer, parent, path, deployment string
 	case errors.Is(err, fs.ErrNotExist):
 		return false, nil
 	case err != nil:
-		return true, fmt.Errorf("secretkeys: examine %s: %w", path, err)
+		return true, fmt.Errorf("sealing: examine %s: %w", path, err)
 	case !info.IsDir():
-		return true, fmt.Errorf("secretkeys: %s is already there and is not a directory (a link is not an archive)",
+		return true, fmt.Errorf("sealing: %s is already there and is not a directory (a link is not an archive)",
 			path)
 	}
 
 	a, err := ReadArchive(path, deployment)
 	if err != nil {
-		return true, fmt.Errorf("secretkeys: %s is already there and is not a whole archive of these keys "+
+		return true, fmt.Errorf("sealing: %s is already there and is not a whole archive of these keys "+
 			"(remove it after checking it holds nothing else, and run this again): %w", path, err)
 	}
 
 	if !slices.Equal(a.keys, entries) {
-		return true, fmt.Errorf("secretkeys: %s is already there and holds other keys", path)
+		return true, fmt.Errorf("sealing: %s is already there and holds other keys", path)
 	}
 
 	if err := inst.SyncDirectory(parent); err != nil {
-		return true, fmt.Errorf("secretkeys: commit %s: %w", path, err)
+		return true, fmt.Errorf("sealing: commit %s: %w", path, err)
 	}
 
 	return true, nil
@@ -343,13 +343,13 @@ func renderManifest(deployment string, entries []ArchiveKey, now time.Time) ([]b
 		Kind: ArchiveKind, Schema: archiveSchema, Deployment: deployment, CreatedAt: now.UTC(), Keys: entries,
 	}, "", "  ")
 	if err != nil {
-		return nil, fmt.Errorf("secretkeys: render the manifest: %w", err)
+		return nil, fmt.Errorf("sealing: render the manifest: %w", err)
 	}
 
 	manifest = append(manifest, '\n')
 
 	if len(manifest) > maxArchiveManifest {
-		return nil, fmt.Errorf("secretkeys: a manifest of %d keys is %d bytes, past the %d a reader reads",
+		return nil, fmt.Errorf("sealing: a manifest of %d keys is %d bytes, past the %d a reader reads",
 			len(entries), len(manifest), maxArchiveManifest)
 	}
 
@@ -367,7 +367,7 @@ func writeArchiveFiles(inst durablefile.Installer, dir string, entries []Archive
 
 			return werr
 		}); err != nil {
-			return fmt.Errorf("secretkeys: write key %s into %s: %w", e.ID, dir, err)
+			return fmt.Errorf("sealing: write key %s into %s: %w", e.ID, dir, err)
 		}
 	}
 
@@ -376,7 +376,7 @@ func writeArchiveFiles(inst durablefile.Installer, dir string, entries []Archive
 
 		return werr
 	}); err != nil {
-		return fmt.Errorf("secretkeys: write %s's manifest: %w", dir, err)
+		return fmt.Errorf("sealing: write %s's manifest: %w", dir, err)
 	}
 
 	return nil
@@ -390,34 +390,34 @@ func ReadArchive(src, deployment string) (Archive, error) {
 	body, err := regularfile.ReadFile(filepath.Join(src, ArchiveManifestName), maxArchiveManifest,
 		regularfile.Options{NoFollow: true})
 	if err != nil {
-		return Archive{}, fmt.Errorf("secretkeys: read %s's manifest: %w", src, err)
+		return Archive{}, fmt.Errorf("sealing: read %s's manifest: %w", src, err)
 	}
 
 	m, err := decodeManifest(body)
 	if err != nil {
-		return Archive{}, fmt.Errorf("secretkeys: %s: %w", src, err)
+		return Archive{}, fmt.Errorf("sealing: %s: %w", src, err)
 	}
 
 	switch {
 	case m.Kind != ArchiveKind:
-		return Archive{}, fmt.Errorf("secretkeys: %s is not a key archive", src)
+		return Archive{}, fmt.Errorf("sealing: %s is not a key archive", src)
 	case m.Schema != archiveSchema:
-		return Archive{}, fmt.Errorf("secretkeys: %s is a key archive of schema %d, and this billet reads schema %d",
+		return Archive{}, fmt.Errorf("sealing: %s is a key archive of schema %d, and this billet reads schema %d",
 			src, m.Schema, archiveSchema)
 	case CheckID(m.Deployment) != nil:
-		return Archive{}, fmt.Errorf("secretkeys: %s's manifest names no deployment billet can read", src)
+		return Archive{}, fmt.Errorf("sealing: %s's manifest names no deployment billet can read", src)
 	case m.Deployment != deployment:
 		return Archive{}, fmt.Errorf("%w: %s holds deployment %s's keys, and this is %s", ErrNotThisDeployment, src,
 			m.Deployment, deployment)
 	case len(m.Keys) == 0:
-		return Archive{}, fmt.Errorf("secretkeys: %s names no key", src)
+		return Archive{}, fmt.Errorf("sealing: %s names no key", src)
 	}
 
 	files := make(map[string][]byte, len(m.Keys))
 
 	for _, k := range m.Keys {
 		if CheckID(k.ID) != nil || files[k.ID] != nil {
-			return Archive{}, fmt.Errorf("secretkeys: %s names a key that is no key's id, or one twice", src)
+			return Archive{}, fmt.Errorf("sealing: %s names a key that is no key's id, or one twice", src)
 		}
 
 		body, err := readArchiveMember(src, deployment, k)
@@ -440,23 +440,23 @@ func readArchiveMember(src, deployment string, k ArchiveKey) ([]byte, error) {
 
 	f, info, err := regularfile.Open(path, regularfile.Options{NoFollow: true})
 	if err != nil {
-		return nil, fmt.Errorf("secretkeys: open %s: %w", path, err)
+		return nil, fmt.Errorf("sealing: open %s: %w", path, err)
 	}
 	defer func() { _ = f.Close() }()
 
 	if info.Mode().Perm()&0o077 != 0 {
-		return nil, fmt.Errorf("secretkeys: %s is mode %o; a key file is its owner's alone (0600)", path,
+		return nil, fmt.Errorf("sealing: %s is mode %o; a key file is its owner's alone (0600)", path,
 			info.Mode().Perm())
 	}
 
 	body, err := regularfile.ReadAllLimited(f, path, maxKeyFile)
 	if err != nil {
-		return nil, fmt.Errorf("secretkeys: read %s: %w", path, err)
+		return nil, fmt.Errorf("sealing: read %s: %w", path, err)
 	}
 
 	sum := sha256.Sum256(body)
 	if int64(len(body)) != k.Size || hex.EncodeToString(sum[:]) != k.SHA256 {
-		return nil, fmt.Errorf("secretkeys: %s is not the file the manifest names", path)
+		return nil, fmt.Errorf("sealing: %s is not the file the manifest names", path)
 	}
 
 	key, err := Decode(body, deployment, k.ID)
@@ -656,7 +656,7 @@ func Import(inst durablefile.Installer, dir, deployment string, a Archive, ledge
 		// THE BYTES ARE HELD TO THE LEDGER, not the manifest's word for them.
 		key, err := Decode(body, deployment, k.ID)
 		if err != nil {
-			return ImportResult{}, fmt.Errorf("secretkeys: the archive's key %s: %w", k.ID, err)
+			return ImportResult{}, fmt.Errorf("sealing: the archive's key %s: %w", k.ID, err)
 		}
 
 		if want, named := ledger[k.ID]; named && !hmac.Equal([]byte(want.Fingerprint),
@@ -671,11 +671,11 @@ func Import(inst durablefile.Installer, dir, deployment string, a Archive, ledge
 		case errors.Is(err, ErrKeyAbsent):
 			install = append(install, k.ID)
 		case err != nil:
-			return ImportResult{}, fmt.Errorf("secretkeys: key %s is here and could not be read, so nothing is "+
+			return ImportResult{}, fmt.Errorf("sealing: key %s is here and could not be read, so nothing is "+
 				"imported: %w", k.ID, err)
 		case !bytes.Equal(held, body):
 			// ANOTHER FILE UNDER A KEY THE LEDGER NAMES is a mismatch, said as one.
-			refusal := errors.New("secretkeys: refused")
+			refusal := errors.New("sealing: refused")
 			if _, named := ledger[k.ID]; named {
 				refusal = ErrKeyMismatch
 			}
@@ -696,7 +696,7 @@ func Import(inst durablefile.Installer, dir, deployment string, a Archive, ledge
 				return out, err
 			} else if present {
 				if err := inst.SyncDirectory(d); err != nil {
-					return out, fmt.Errorf("secretkeys: commit %s: %w", d, err)
+					return out, fmt.Errorf("sealing: commit %s: %w", d, err)
 				}
 			}
 		}
@@ -729,7 +729,7 @@ func Import(inst durablefile.Installer, dir, deployment string, a Archive, ledge
 				out.Installed = append(out.Installed, id)
 			}
 
-			return out, fmt.Errorf("secretkeys: install key %s: %w", id, err)
+			return out, fmt.Errorf("sealing: install key %s: %w", id, err)
 		}
 
 		out.Installed = append(out.Installed, id)

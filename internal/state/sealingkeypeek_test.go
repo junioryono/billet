@@ -10,19 +10,22 @@ import (
 	"github.com/junioryono/billet/internal/state/ledgerdb"
 )
 
-// recordSecretKeys writes two keys into the registry of db, as a rotation leaves it.
-func recordSecretKeys(t *testing.T, db *DB) []SecretKeyRecord {
+// recordSealingKeys writes two keys into the registry of db, as a rotation leaves it.
+func recordSealingKeys(t *testing.T, db *DB) []SealingKeyRecord {
 	t.Helper()
 
-	want := []SecretKeyRecord{
-		{ID: "11111111111111111111111111111111", Fingerprint: "aa", State: "previous"},
-		{ID: "22222222222222222222222222222222", Fingerprint: "bb", State: "current"},
+	want := []SealingKeyRecord{
+		{ID: "11111111111111111111111111111111", Provider: "local", Ref: "11111111111111111111111111111111",
+			Fingerprint: "aa", State: "previous"},
+		{ID: "22222222222222222222222222222222", Provider: "aws-kms", Ref: "arn:aws:kms:eu-west-1:000000000000:key/x",
+			State: "current"},
 	}
 
 	if err := db.Tx(t.Context(), func(tx *sql.Tx) error {
 		for _, k := range want {
-			if err := WriteQueries(tx).InsertSecretKey(t.Context(), ledgerdb.InsertSecretKeyParams{
-				ID: k.ID, Fingerprint: k.Fingerprint, State: k.State, CreatedBy: "test", CreatedAt: "2026-11-30",
+			if err := WriteQueries(tx).InsertSealingKey(t.Context(), ledgerdb.InsertSealingKeyParams{
+				ID: k.ID, Provider: k.Provider, Ref: k.Ref, Fingerprint: k.Fingerprint, State: k.State,
+				CreatedBy: "test", CreatedAt: "2026-11-30",
 			}); err != nil {
 				return err
 			}
@@ -50,7 +53,7 @@ func TestAPeekOfTheKeyRegistryAnswersWhatTheLedgerRecorded(t *testing.T) {
 		t.Fatalf("Open: %v", err)
 	}
 
-	want := recordSecretKeys(t, db)
+	want := recordSealingKeys(t, db)
 
 	if err := db.Close(); err != nil {
 		t.Fatalf("close: %v", err)
@@ -68,7 +71,7 @@ func TestAPeekOfTheKeyRegistryAnswersWhatTheLedgerRecorded(t *testing.T) {
 
 	noSidecar("before the peek")
 
-	if _, err := PeekSecretKeys(t.Context(), LedgerPath(dir)); err == nil ||
+	if _, err := PeekSealingKeys(t.Context(), LedgerPath(dir)); err == nil ||
 		!strings.Contains(err.Error(), "WAL mode") {
 		t.Errorf("a peek of a ledger in WAL mode: %v, want it refused", err)
 	}
@@ -89,14 +92,14 @@ func TestAPeekOfTheKeyRegistryAnswersWhatTheLedgerRecorded(t *testing.T) {
 		t.Fatalf("close: %v", err)
 	}
 
-	got, err := PeekSecretKeys(t.Context(), LedgerPath(dir))
+	got, err := PeekSealingKeys(t.Context(), LedgerPath(dir))
 	if err != nil || !slices.Equal(got, want) {
-		t.Errorf("PeekSecretKeys = %+v, %v; want %+v", got, err, want)
+		t.Errorf("PeekSealingKeys = %+v, %v; want %+v", got, err, want)
 	}
 
 	noSidecar("after the peek")
 
-	if _, err := PeekSecretKeys(t.Context(), LedgerPath(t.TempDir())); err == nil {
+	if _, err := PeekSealingKeys(t.Context(), LedgerPath(t.TempDir())); err == nil {
 		t.Error("a peek of a ledger that is not there answered")
 	}
 }
@@ -114,10 +117,10 @@ func TestAPeekOfAPostgresKeyRegistryAnswersWhatTheLedgerRecorded(t *testing.T) {
 
 	t.Cleanup(func() { _ = db.Close() })
 
-	want := recordSecretKeys(t, db)
+	want := recordSealingKeys(t, db)
 
-	got, err := PeekPostgresSecretKeys(t.Context(), dsn)
+	got, err := PeekPostgresSealingKeys(t.Context(), dsn)
 	if err != nil || !slices.Equal(got, want) {
-		t.Errorf("PeekPostgresSecretKeys = %+v, %v; want %+v", got, err, want)
+		t.Errorf("PeekPostgresSealingKeys = %+v, %v; want %+v", got, err, want)
 	}
 }
