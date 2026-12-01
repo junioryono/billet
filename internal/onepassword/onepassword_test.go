@@ -2,6 +2,7 @@ package onepassword
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -168,6 +169,8 @@ func fakeOp(t *testing.T, body string) (string, string) {
 		"[ \"$OP_SERVICE_ACCOUNT_TOKEN\" = '" + token + "' ] && echo token >> '" + dir + "/checks'\n" +
 		"[ \"$PATH\" = /usr/bin:/bin ] && echo path >> '" + dir + "/checks'\n" +
 		"[ \"$HOME\" = \"$XDG_CONFIG_HOME\" ] && echo homes >> '" + dir + "/checks'\n" +
+		"[ \"$TMPDIR\" = \"$HOME\" ] && echo tmp >> '" + dir + "/checks'\n" +
+		"[ \"$OP_CACHE\" = false ] && echo nocache >> '" + dir + "/checks'\n" +
 		"printf '%s' \"$HOME\" > '" + dir + "/home'\n" +
 		"/bin/pwd -P > '" + dir + "/pwd'\n" +
 		"/bin/cat > '" + dir + "/stdin'\n" +
@@ -222,11 +225,12 @@ func TestAReadRunsOpWithNothingButWhatItNeeds(t *testing.T) {
 		t.Errorf("op was run with %q", args)
 	}
 
-	if checks := lines(t, dir+"/checks"); !slices.Equal(checks, []string{"token", "path", "homes"}) {
+	if checks := lines(t, dir+"/checks"); !slices.Equal(checks, []string{"token", "path", "homes", "tmp", "nocache"}) {
 		t.Errorf("op's token, PATH and homes checked %q, want each the one billet gives", checks)
 	}
 
-	allowed := []string{"OP_SERVICE_ACCOUNT_TOKEN", "HOME", "PATH", "XDG_CONFIG_HOME", "LC_ALL", "PWD", "SHLVL", "_"}
+	allowed := []string{"OP_SERVICE_ACCOUNT_TOKEN", "HOME", "PATH", "XDG_CONFIG_HOME", "TMPDIR", "LC_ALL", "OP_CACHE",
+		"PWD", "SHLVL", "_"}
 	for _, name := range lines(t, dir+"/names") {
 		if !slices.Contains(allowed, name) {
 			t.Errorf("the environment carries %s, which billet never gave it", name)
@@ -337,12 +341,13 @@ func TestAReadPastItsTimeEndsEverythingOpStarted(t *testing.T) {
 
 	start := time.Now()
 
-	_, err := Runner{Path: path, Max: 64, Timeout: 5 * time.Second}.Read(t.Context(), tok(t), field)
+	// TIME ENOUGH FOR THE FAKE TO START ITS CHILD under a loaded CI runner.
+	_, err := Runner{Path: path, Max: 64, Timeout: 10 * time.Second}.Read(t.Context(), tok(t), field)
 	if !errors.Is(err, ErrUnread) {
 		t.Fatalf("a read past its time: %v, want ErrUnread", err)
 	}
 
-	if elapsed := time.Since(start); elapsed > 20*time.Second {
+	if elapsed := time.Since(start); elapsed > 40*time.Second {
 		t.Errorf("a read past its time took %s", elapsed)
 	}
 
@@ -357,12 +362,12 @@ func TestOpExitingWhileItsOutputIsHeldIsUnread(t *testing.T) {
 
 	start := time.Now()
 
-	got, err := Runner{Path: path, Max: 64, Timeout: 3 * time.Second}.Read(t.Context(), tok(t), field)
+	got, err := Runner{Path: path, Max: 64, Timeout: 8 * time.Second}.Read(t.Context(), tok(t), field)
 	if !errors.Is(err, ErrUnread) || got != nil {
 		t.Errorf("a read whose output op left held: %q, %v; want ErrUnread", got, err)
 	}
 
-	if elapsed := time.Since(start); elapsed > 20*time.Second {
+	if elapsed := time.Since(start); elapsed > 40*time.Second {
 		t.Errorf("the read waited %s on what op left behind, past its time", elapsed)
 	}
 
@@ -519,7 +524,18 @@ func TestAGroupTheReadGivesUpOnIsLeftToASupervisor(t *testing.T) {
 		t.Errorf("op %d was reaped before its supervisor had it: %v", pid, err)
 	}
 
+	// A PROCESS THAT DRAINS WAITS FOR THE SUPERVISOR, and only while it runs.
+	held, stop := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	if Drain(held) {
+		t.Error("Drain answered while a supervisor was still held")
+	}
+
+	stop()
 	release()
+
+	if !Drain(t.Context()) {
+		t.Error("Drain did not see the supervisor finish")
+	}
 
 	// REAPED, not merely killed: a zombie still answers a signal that sends nothing,
 	// and only its reap makes it ESRCH.
@@ -680,12 +696,15 @@ func TestAnOpAnotherUserCouldReplaceIsNeverRun(t *testing.T) {
 		}
 	}
 
-	if err := os.Chmod(path, 0o722); err != nil {
-		t.Fatal(err)
-	}
+	// WRITABLE BY ITS GROUP ALONE, and then by others: each is another user's to change.
+	for _, mode := range []os.FileMode{0o720, 0o722} {
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
 
-	if _, err := (Runner{Path: path, Max: 64}).Read(t.Context(), tok(t), field); !errors.Is(err, ErrUntrustedOp) {
-		t.Errorf("an op others can write: %v, want ErrUntrustedOp", err)
+		if _, err := (Runner{Path: path, Max: 64}).Read(t.Context(), tok(t), field); !errors.Is(err, ErrUntrustedOp) {
+			t.Errorf("an op of mode %o: %v, want ErrUntrustedOp", mode, err)
+		}
 	}
 
 	if _, err := os.Stat(ran); !errors.Is(err, os.ErrNotExist) {

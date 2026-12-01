@@ -4,8 +4,8 @@ package onepassword
 
 import "time"
 
-// epermProvedLater is macOS's alone: Linux answers a group whose one member is a
-// zombie with ESRCH, so EPERM from a group's kill is a member it could not reach.
+// epermProvedLater is macOS's alone: on Linux EPERM from a group's kill is a member
+// it could not reach, a zombie's group answering success or ESRCH.
 const epermProvedLater = false
 
 // killUntilAlone is macOS's alone: Linux delivers a group's kill to a process forked

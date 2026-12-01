@@ -346,8 +346,8 @@ func (r Runner) run(ctx context.Context, tok Token, ref Reference, home string) 
 		// member is op, exited and unreaped (measured 2026-12-01, macOS 27), and for
 		// one whose op is exiting; there it decides nothing, because the process
 		// table is asked next (killUntilAlone) and the group's end after the reap, and
-		// either withholds the value. Linux answers a zombie's group ESRCH, so EPERM
-		// there is a member this kill could not reach, and withholds the value.
+		// either withholds the value. On Linux, which may answer a zombie's group with
+		// success, EPERM is a member this kill could not reach, and withholds the value.
 		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		if err == nil || errors.Is(err, syscall.ESRCH) || (errors.Is(err, syscall.EPERM) && epermProvedLater) {
 			return nil
@@ -364,8 +364,11 @@ func (r Runner) run(ctx context.Context, tok Token, ref Reference, home string) 
 
 	cmd.Cancel = killGroup
 	cmd.Dir = home
-	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + home, "XDG_CONFIG_HOME=" + home, "LC_ALL=C",
-		"OP_SERVICE_ACCOUNT_TOKEN=" + tok.Reveal()}
+	// NO CACHE: op caches items and the keys to an account in a daemon of its own by
+	// default on Unix (1Password's CLI reference, read 2026-12-01), which would
+	// outlive the read. Its temporary files go in the home removed after it.
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + home, "XDG_CONFIG_HOME=" + home, "TMPDIR=" + home,
+		"LC_ALL=C", "OP_CACHE=false", "OP_SERVICE_ACCOUNT_TOKEN=" + tok.Reveal()}
 	// STDIN AND STDERR ARE THE NULL DEVICE: nothing is given op, and nothing it says
 	// is read.
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = nil, pw, nil
@@ -425,7 +428,12 @@ func (r Runner) run(ctx context.Context, tok Token, ref Reference, home string) 
 	// with op alone is not reaped here, which would free its id with a member in it:
 	// a supervisor of its own goes on killing it, and reaps op only once it is alone.
 	if !r.untilAlone(cmd.Process.Pid, cleanup) {
-		go supervise(cmd, r.superviseUntilAlone())
+		supervisors.Add(1)
+
+		go func() {
+			defer supervisors.Done()
+			supervise(cmd, r.superviseUntilAlone())
+		}()
 		out.clear()
 
 		return nil, ErrUnread
@@ -474,6 +482,32 @@ const reapGrace = 10 * time.Second
 // which it reaps op whatever the group holds: a member a kill has not reached in
 // that long is beyond it.
 const superviseFor = 10 * time.Minute
+
+// supervisors are the supervisors still running, which a process waits for before
+// it exits (Drain): one that died with it would leave what it was killing running.
+var supervisors sync.WaitGroup
+
+// Drain waits for every supervisor this process started to finish, at most until ctx
+// ends, and reports whether they all did. A process that ran a read calls it before
+// it exits: a supervisor is a goroutine, and dies with the process.
+func Drain(ctx context.Context) bool {
+	done := make(chan struct{})
+
+	go func() {
+		supervisors.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// SuperviseFor is the longest a supervisor runs, which bounds Drain's useful wait.
+const SuperviseFor = superviseFor
 
 // supervise goes on killing op's group until op is alone in it, or superviseFor has
 // passed, and then reaps op: the only waiter op has once a read gave up on it.

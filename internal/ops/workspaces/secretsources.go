@@ -271,6 +271,20 @@ func syncSource(ctx context.Context, env cli.Env, args []string) error {
 	runner := onepassword.Runner{Path: *op, Timeout: *timeout, Max: workspacesecret.MaxFileValue}
 
 	report, err := app.SyncSecretSource(ctx, a, app.SealingRing(ctx, cfg, deployment, a), runner, id, operatorName(*by))
+
+	// WHAT OP LEFT IS KILLED BEFORE THIS PROCESS EXITS: a read that could not prove
+	// op's group empty left it to a supervisor, a goroutine that would die with the
+	// process and leave the token in what it was killing.
+	drain, stop := context.WithTimeout(context.WithoutCancel(ctx), onepassword.SuperviseFor)
+	drained := onepassword.Drain(drain)
+
+	stop()
+
+	if !drained {
+		fmt.Fprintln(env.Stderr, "billet: op left processes that could not be killed; look for op still running "+
+			"as this user")
+	}
+
 	if errors.Is(err, alloc.ErrSourceMoved) {
 		return fmt.Errorf("%w; nothing was recorded", err)
 	}
