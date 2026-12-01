@@ -467,3 +467,66 @@ func TestARefusedResumeClaimsNothingStartedOnlyOnAbsence(t *testing.T) {
 		t.Errorf("a refused resume with its instance there = %+v (%s), want neither", res.Workspace, res.Error)
 	}
 }
+
+// discardingHost is a launchingHost on a golden store, which records the discards it
+// carries out.
+type discardingHost struct {
+	*launchingHost
+
+	store     string
+	storeErr  error
+	discarded int
+}
+
+func (h *discardingHost) StoreID(context.Context) (string, error) { return h.store, h.storeErr }
+
+func (h *discardingHost) DiscardWorkspace(context.Context, string, string, []string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	h.discarded++
+
+	return nil
+}
+
+// A CHECKOUT IS DISCARDED ONLY BY A NODE ON THE STORE IT IS IN (#1085): one that has
+// moved to another store, or cannot say which it is on, discards nothing and says so,
+// since it would answer the volume gone from its own pool while it survives in the one
+// named; one on the named store, or a discard naming none, is carried out.
+func TestACheckoutIsDiscardedOnlyByANodeOnItsStore(t *testing.T) {
+	t.Parallel()
+
+	const here, there = "ceph:fsid/pool-a", "ceph:fsid/pool-b"
+
+	for name, c := range map[string]struct {
+		store    string
+		storeErr error
+		named    string
+		discards bool
+		says     string
+	}{
+		"on the named store":     {here, nil, here, true, ""},
+		"naming none":            {there, nil, "", true, ""},
+		"moved to another store": {there, nil, here, false, "is on store " + there},
+		"unable to say":          {"", errors.New("the cluster did not answer"), here, false, "read which store"},
+	} {
+		host := &discardingHost{launchingHost: &launchingHost{
+			fakeProvider: &fakeProvider{kind: config.ProviderFirecracker, live: map[string]*provider.Instance{}},
+		}, store: c.store, storeErr: c.storeErr}
+
+		a, node := newAllocatorWithHost(t)
+		r := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, host, nil)
+
+		cmd := aLaunch()
+		cmd.Store = c.named
+
+		err := r.workspaceDiscard(t.Context(), cmd)
+
+		switch {
+		case c.discards && (err != nil || host.discarded != 1):
+			t.Errorf("%s: discarded %d times, %v; want once", name, host.discarded, err)
+		case !c.discards && (err == nil || !strings.Contains(err.Error(), c.says) || host.discarded != 0):
+			t.Errorf("%s: discarded %d times, %v; want none and an error saying %q", name, host.discarded, err, c.says)
+		}
+	}
+}

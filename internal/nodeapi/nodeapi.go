@@ -186,7 +186,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 61
+	Version = 62
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -812,6 +812,15 @@ const (
 	// placed only on a host registered at it (alloc.WorkspaceWireVersion, which a test
 	// holds equal). Nothing on the wire changes shape. MinVersion does not move.
 	VersionHeldNetwork = 61
+
+	// VersionDiscardStore is the version from which a workspace's discard names the
+	// store its checkout is in (WorkspaceCommand.Store, #1085), and a node on another
+	// refuses it rather than answer the volume gone from its own pool while it survives
+	// in the one named.
+	//
+	// REFUSED, NEVER REPORTED: the plane sends a discard only to a process at this
+	// version, since an older one would ignore the field. MinVersion does not move.
+	VersionDiscardStore = 62
 )
 
 // Range is the span of wire versions a build speaks, inclusive at both ends.

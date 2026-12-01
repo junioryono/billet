@@ -1,0 +1,60 @@
+{
+  "compute": "WorkspaceCommand.compute",
+  "provider": "WorkspaceCommand.provider",
+  "workspace": "WorkspaceCommand.workspace",
+  "volume": "WorkspaceCommand.volume",
+  "owner": "WorkspaceCommand.owner",
+  "organisation": "WorkspaceCommand.organisation",
+  "repository": "WorkspaceCommand.repository",
+  "image": "WorkspaceCommand.image",
+  "vcpu": 612099140,
+  "memory": 1424594549,
+  "snapshot": "WorkspaceCommand.snapshot",
+  "golden": {
+    "deployment": "WorkspaceCommand.golden.deployment",
+    "builder": "WorkspaceCommand.golden.builder",
+    "scope": "WorkspaceCommand.golden.scope",
+    "disk": "WorkspaceCommand.golden.disk",
+    "fingerprint": "WorkspaceCommand.golden.fingerprint",
+    "record": "WorkspaceCommand.golden.record",
+    "state": "WorkspaceCommand.golden.state",
+    "memory": "WorkspaceCommand.golden.memory"
+  },
+  "scope": "WorkspaceCommand.scope",
+  "generation": "WorkspaceCommand.generation",
+  "generation_evidence": {
+    "workspace": "WorkspaceCommand.generation_evidence.workspace",
+    "generation": "WorkspaceCommand.generation_evidence.generation",
+    "source": "WorkspaceCommand.generation_evidence.source",
+    "fingerprint": "WorkspaceCommand.generation_evidence.fingerprint",
+    "record": "WorkspaceCommand.generation_evidence.record",
+    "state": "WorkspaceCommand.generation_evidence.state",
+    "memory": "WorkspaceCommand.generation_evidence.memory",
+    "system_snap": "WorkspaceCommand.generation_evidence.system_snap",
+    "volume_snap": "WorkspaceCommand.generation_evidence.volume_snap"
+  },
+  "view": "WorkspaceCommand.view",
+  "view_workspace": "WorkspaceCommand.view_workspace",
+  "view_snap": "WorkspaceCommand.view_snap",
+  "branch": "WorkspaceCommand.branch",
+  "generations": [
+    "WorkspaceCommand.generations[0]"
+  ],
+  "store": "WorkspaceCommand.store",
+  "builders": [
+    "WorkspaceCommand.builders[0]"
+  ],
+  "network": {
+    "allow": [
+      "WorkspaceCommand.network.allow[0]"
+    ],
+    "preview_ports": [
+      43312
+    ]
+  },
+  "deliveries": [
+    {
+      "kind": "WorkspaceCommand.deliveries[0].kind"
+    }
+  ]
+}

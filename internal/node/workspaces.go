@@ -750,6 +750,26 @@ func (r *Runner) workspaceDiscard(ctx context.Context, cmd nodeapi.WorkspaceComm
 		return err
 	}
 
+	// THE CHECKOUT'S OWN STORE, OR NOTHING DISCARDED (#1085): a node now on another store
+	// would answer the volume gone from its own pool while it survives in the one named.
+	if cmd.Store != "" {
+		store, err := capability[provider.GoldenStore](r.provider, "say which store it is on")
+		if err != nil {
+			return err
+		}
+
+		id, err := store.StoreID(ctx)
+		if err != nil {
+			return fmt.Errorf("read which store this node is on, so the checkout in %s is not discarded: %w",
+				cmd.Store, err)
+		}
+
+		if id != cmd.Store {
+			return fmt.Errorf("this node is on store %s, and the checkout is in %s, so it is not discarded here", id,
+				cmd.Store)
+		}
+	}
+
 	return host.DiscardWorkspace(ctx, cmd.Workspace, cmd.Volume, cmd.Generations)
 }
 
