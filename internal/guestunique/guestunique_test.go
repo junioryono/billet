@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/junioryono/billet/internal/guestbrowser"
 	"github.com/junioryono/billet/internal/guesthold"
 )
 
@@ -1508,6 +1509,16 @@ func TestTheLastViewIsTheGuestsToo(t *testing.T) {
 
 	if refusal := g.prove(t); refusal != guesthold.RefusedServices {
 		t.Errorf("an empty last view: Prove = %q, want %q", refusal, guesthold.RefusedServices)
+	}
+}
+
+// THE MARKER IS WHERE THE BROWSER ENGINE LOOKS FOR IT: the engine names the path itself,
+// importing nothing of the barrier's, so the two are held equal here.
+func TestTheMarkerIsWhereTheBrowserEngineReadsIt(t *testing.T) {
+	t.Parallel()
+
+	if MarkerPath != guestbrowser.UniqueMarker {
+		t.Errorf("the barrier marks %s and the browser engine reads %s", MarkerPath, guestbrowser.UniqueMarker)
 	}
 }
 

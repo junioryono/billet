@@ -19,6 +19,7 @@ const Committed = "internal/api/openapi.json"
 // repository: their doc comments are the document's descriptions.
 var sources = map[string]string{
 	"github.com/junioryono/billet/internal/api":         "internal/api",
+	"github.com/junioryono/billet/internal/api/apiwire": "internal/api/apiwire",
 	"github.com/junioryono/billet/internal/jobrecord":   "internal/jobrecord",
 	"github.com/junioryono/billet/internal/lease":       "internal/lease",
 	"github.com/junioryono/billet/internal/guestreport": "internal/guestreport",
@@ -42,7 +43,7 @@ func Generate(root string) ([]byte, error) {
 		}
 		out = append(out, openapi.Route{Method: r.Method, Pattern: r.Pattern, OperationID: r.OperationID,
 			Summary: r.Summary, Response: r.Response, Withheld: r.Withheld, Parameters: params,
-			PathParameter: r.PathParameter, Refusals: r.Refusals})
+			PathParameter: r.PathParameter, Refusals: r.Refusals, Status: r.Status, Request: r.Request})
 	}
 
 	return openapi.Generate(openapi.Document{

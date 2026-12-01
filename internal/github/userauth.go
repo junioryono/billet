@@ -1,6 +1,7 @@
 package github
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,9 +10,12 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // A person signs in to the control plane's edge with the deployment's sign-in
@@ -42,6 +46,13 @@ func (c UserCredential) LogValue() slog.Value { return slog.StringValue("[redact
 // MarshalText is what encoding/json writes.
 func (c UserCredential) MarshalText() ([]byte, error) { return []byte("[redacted]"), nil }
 
+// Format renders [redacted] under every verb, fmt's diagnostics included.
+func (c UserCredential) Format(f fmt.State, _ rune) {
+	if _, err := io.WriteString(f, "[redacted]"); err != nil {
+		return
+	}
+}
+
 // ClientSecret is the sign-in App's client secret.
 type ClientSecret = UserCredential
 
@@ -70,6 +81,10 @@ var (
 	// past its refresh, or the App's authorisation withdrawn. The person signs in
 	// again; it is never read as having lost access to anything in particular.
 	ErrSignInAgain = errors.New("github: GitHub no longer accepts this person's token")
+	// ErrNoRefreshToken is a token that cannot be refreshed because this process
+	// holds no refresh token for it: the session signs in again, and nothing is
+	// said of the person, since GitHub was not asked.
+	ErrNoRefreshToken = errors.New("github: this session holds no refresh token")
 	// ErrTooManyRepositories is a person who sees more repositories through the
 	// sign-in App than one read takes. A partial list would be a scope that
 	// silently left some out, so it is refused rather than truncated.
@@ -85,12 +100,22 @@ const (
 
 // UserAuth is the sign-in App's user authorisation, on an HTTP client of its
 // own that follows no redirect.
-type UserAuth struct {
+type UserAuth struct { //nolint:recvcheck // the redacting renderers are value receivers so a UserAuth formatted by value redacts too; its other methods are the client's
 	clientID string
 	secret   ClientSecret
 	web, api string
 	client   *http.Client
 	request  time.Duration
+}
+
+// String, GoString and Format render nothing of the App's client secret: fmt
+// does not call the secret's own renderers through an unexported field.
+func (UserAuth) String() string   { return "[redacted]" }
+func (UserAuth) GoString() string { return "[redacted]" }
+func (UserAuth) Format(f fmt.State, _ rune) {
+	if _, err := io.WriteString(f, "[redacted]"); err != nil {
+		return
+	}
 }
 
 // NewUserAuth is the sign-in App's user authorisation on github.com.
@@ -142,7 +167,7 @@ func (u *UserAuth) Exchange(ctx context.Context, code, redirect, verifier string
 // ErrSignInAgain; anything else that fails is could-not-tell.
 func (u *UserAuth) Refresh(ctx context.Context, t UserToken, now time.Time) (UserToken, error) {
 	if t.Refresh == "" {
-		return UserToken{}, ErrSignInAgain
+		return UserToken{}, ErrNoRefreshToken
 	}
 
 	form := url.Values{}
@@ -163,6 +188,20 @@ type tokenAnswer struct {
 	RefreshTokenExpiresIn int64  `json:"refresh_token_expires_in"`
 	TokenType             string `json:"token_type"`
 	Error                 string `json:"error"`
+}
+
+// String, GoString and Format render nothing of an answer's tokens.
+func (tokenAnswer) String() string   { return "[redacted]" }
+func (tokenAnswer) GoString() string { return "[redacted]" }
+
+// LogValue and MarshalJSON render nothing of an answer's tokens either: a log line
+// or a serialised answer is as far from a person's eyes as fmt.
+func (tokenAnswer) LogValue() slog.Value         { return slog.StringValue("[redacted]") }
+func (tokenAnswer) MarshalJSON() ([]byte, error) { return []byte(`"[redacted]"`), nil }
+func (tokenAnswer) Format(f fmt.State, _ rune) {
+	if _, err := io.WriteString(f, "[redacted]"); err != nil {
+		return
+	}
 }
 
 // token posts one token request. refused is what an answer naming an error is.
@@ -200,6 +239,9 @@ func (u *UserAuth) token(ctx context.Context, form url.Values, now time.Time, re
 	// 400 without an error word, is could-not-tell.
 	var a tokenAnswer
 	decodeErr := json.Unmarshal(body, &a)
+	if decodeErr == nil && !uniqueKeys(body) {
+		decodeErr = errors.New("the token answer names a member twice")
+	}
 	switch {
 	case resp.StatusCode == http.StatusBadRequest && decodeErr == nil && a.Error != "":
 	case resp.StatusCode != http.StatusOK:
@@ -210,10 +252,18 @@ func (u *UserAuth) token(ctx context.Context, form url.Values, now time.Time, re
 	}
 
 	switch {
-	case a.Error != "":
-		// THE ERROR WORD ALONE, which is GitHub's fixed vocabulary; its
-		// description is not repeated.
+	case a.Error != "" && refusals(refused)[a.Error] == resp.StatusCode && a.AccessToken == "" &&
+		a.RefreshToken == "":
+		// THE ERROR WORD ALONE, one of the few named below; its description is not
+		// repeated.
 		return UserToken{}, fmt.Errorf("%w: %s", refused, strconv.Quote(a.Error))
+	case a.Error != "":
+		// ANY OTHER WORD IS NOT THE PERSON REFUSED, and is not repeated, since it is
+		// GitHub's text: an App's credentials or settings GitHub does not take say
+		// nothing of what the person may do, and on a refresh a refusal would end
+		// their sessions and every grant they approved.
+		return UserToken{}, fmt.Errorf("%w: GitHub refused the token request for a reason that is not the "+
+			"person's", errNoAnswer)
 	case a.AccessToken == "" || !strings.EqualFold(a.TokenType, "bearer"):
 		return UserToken{}, fmt.Errorf("%w: the token answer carries no bearer token", errNoAnswer)
 	}
@@ -229,6 +279,30 @@ func (u *UserAuth) token(ctx context.Context, form url.Values, now time.Time, re
 	return t, nil
 }
 
+// refreshRefusals are the refresh errors that refuse the person, as measured on
+// 2026-11-29 (the sign-in record): bad_refresh_token on a 200, whose description
+// reads "incorrect or expired". What a refresh answers after the person revoked
+// the App's authorisation is not measured yet; until it is, any other answer is
+// could-not-tell, since a refresh refused ends the person's sessions and every
+// grant they approved. exchangeRefusals are the exchange's: invalid_grant on a
+// 400, measured for a wrong PKCE verifier. Any other word an exchange gets is
+// could-not-tell too, until it is measured.
+var (
+	refreshRefusals  = map[string]int{"bad_refresh_token": http.StatusOK}
+	exchangeRefusals = map[string]int{"invalid_grant": http.StatusBadRequest}
+)
+
+// refusals is the words that refuse a token request answered with refused, each
+// with the status GitHub was measured to give it: a word on another status, or
+// beside a token, is not the refusal measured.
+func refusals(refused error) map[string]int {
+	if errors.Is(refused, ErrSignInAgain) {
+		return refreshRefusals
+	}
+
+	return exchangeRefusals
+}
+
 // User is who a token is for. A token GitHub refuses is ErrSignInAgain.
 func (u *UserAuth) User(ctx context.Context, t UserToken) (SignInUser, error) {
 	body, err := u.get(ctx, t, u.api+"/user")
@@ -241,7 +315,7 @@ func (u *UserAuth) User(ctx context.Context, t UserToken) (SignInUser, error) {
 		ID    int64  `json:"id"`
 		Name  string `json:"name"`
 	}
-	if err := json.Unmarshal(body, &got); err != nil || got.Login == "" || got.ID <= 0 {
+	if err := json.Unmarshal(body, &got); err != nil || !uniqueKeys(body) || got.Login == "" || got.ID <= 0 {
 		return SignInUser{}, fmt.Errorf("%w: GitHub's answer for the signed-in user names nobody", errNoAnswer)
 	}
 
@@ -256,6 +330,8 @@ func (u *UserAuth) User(ctx context.Context, t UserToken) (SignInUser, error) {
 func (u *UserAuth) VisibleRepositories(ctx context.Context, t UserToken) ([]string, error) {
 	var installations []int64
 
+	total := -1
+
 	for page := 1; ; page++ {
 		if page > maxInstallationPages {
 			return nil, ErrTooManyRepositories
@@ -268,20 +344,30 @@ func (u *UserAuth) VisibleRepositories(ctx context.Context, t UserToken) ([]stri
 
 		var got struct {
 			TotalCount    *int `json:"total_count"`
-			Installations []struct {
+			Installations *[]struct {
 				ID int64 `json:"id"`
 			} `json:"installations"`
 		}
-		if err := json.Unmarshal(body, &got); err != nil || got.TotalCount == nil {
+		// AN ANSWER WITHOUT ITS LIST, or whose total moved between pages, is not a
+		// list GitHub gave whole: could-not-tell, never an empty one.
+		if err := json.Unmarshal(body, &got); err != nil || !uniqueKeys(body) || got.TotalCount == nil ||
+			got.Installations == nil ||
+			(total >= 0 && *got.TotalCount != total) {
 			return nil, fmt.Errorf("%w: GitHub's list of the person's installations is not one", errNoAnswer)
 		}
-		for _, i := range got.Installations {
+		total = *got.TotalCount
+		for _, i := range *got.Installations {
 			if i.ID <= 0 {
 				return nil, fmt.Errorf("%w: GitHub listed an installation with no id", errNoAnswer)
 			}
+			// LISTED TWICE, the pages overlap, and a count that reaches the total may
+			// still have missed one: could-not-tell, never a shorter list.
+			if slices.Contains(installations, i.ID) {
+				return nil, fmt.Errorf("%w: GitHub listed one installation twice", errNoAnswer)
+			}
 			installations = append(installations, i.ID)
 		}
-		if done, err := listEnded(len(got.Installations), len(installations), *got.TotalCount); done {
+		if done, err := listEnded(len(*got.Installations), len(installations), total); done {
 			if err != nil {
 				return nil, err
 			}
@@ -292,21 +378,110 @@ func (u *UserAuth) VisibleRepositories(ctx context.Context, t UserToken) ([]stri
 
 	var repos []string
 
+	// ONE REPOSITORY ONCE across the whole read, without regard to case, as GitHub
+	// compares names, and judged as each page arrives: listed twice, the pages or
+	// the installations overlap, and a count that reaches its total may still have
+	// missed one.
+	seen := map[string]bool{}
 	for _, id := range installations {
-		seen, err := u.installationRepositories(ctx, t, id)
+		listed, err := u.installationRepositories(ctx, t, id, seen)
 		if err != nil {
 			return nil, err
 		}
-		repos = append(repos, seen...)
+		repos = append(repos, listed...)
 	}
 
 	return repos, nil
 }
 
+// repositoryName is the shape of a repository's full name, and no claim about
+// which characters GitHub allows in one: an owner and a name, neither empty, each
+// of printable ASCII other than a space and a slash, so nothing a later step trims
+// or folds (Unicode's spaces and case folds included) makes a malformed answer read
+// as a served repository. Neither part is . or .. either (validName).
+var repositoryName = regexp.MustCompile(`^[\x21-\x2e\x30-\x7e]+/[\x21-\x2e\x30-\x7e]+$`)
+
+// validName is a repository's full name of repositoryName's shape whose parts are
+// not . or ..: a path segment, never a repository.
+func validName(full string) bool {
+	if !repositoryName.MatchString(full) {
+		return false
+	}
+	owner, name, _ := strings.Cut(full, "/")
+
+	return owner != "." && owner != ".." && name != "." && name != ".."
+}
+
+// uniqueKeys says body is a JSON object in which no object, at any depth, names a
+// member twice, case aside, and every member's name is ASCII, so Go's decoder,
+// which folds Unicode's cases, reads no two into one field: an answer that does is
+// contradictory, and nothing is decided from it.
+func uniqueKeys(body []byte) bool {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return false
+	}
+	if !uniqueWithin(dec, json.Delim('{'), 1) {
+		return false
+	}
+	_, err := dec.Token()
+
+	return errors.Is(err, io.EOF)
+}
+
+// maxAnswerDepth bounds how deep uniqueWithin follows an answer: GitHub's are two
+// or three objects deep.
+const maxAnswerDepth = 16
+
+// uniqueWithin reads the rest of the object or array open began, to its close.
+func uniqueWithin(dec *json.Decoder, open json.Delim, depth int) bool {
+	if depth > maxAnswerDepth {
+		return false
+	}
+
+	seen := map[string]bool{}
+	for dec.More() {
+		if open == json.Delim('{') {
+			tok, err := dec.Token()
+			key, ok := tok.(string)
+			if err != nil || !ok || !isASCII(key) || seen[strings.ToLower(key)] {
+				return false
+			}
+			seen[strings.ToLower(key)] = true
+		}
+
+		tok, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		if d, ok := tok.(json.Delim); ok && !uniqueWithin(dec, d, depth+1) {
+			return false
+		}
+	}
+	_, err := dec.Token()
+
+	return err == nil
+}
+
+// isASCII says s is ASCII alone.
+func isASCII(s string) bool {
+	for i := range len(s) {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+
+	return true
+}
+
 // installationRepositories is the repositories of one installation the person
 // may see, whole.
-func (u *UserAuth) installationRepositories(ctx context.Context, t UserToken, id int64) ([]string, error) {
+func (u *UserAuth) installationRepositories(ctx context.Context, t UserToken, id int64, seen map[string]bool,
+) ([]string, error) {
 	var repos []string
+
+	total := -1
 
 	for page := 1; ; page++ {
 		if page > maxRepositoryPages {
@@ -321,20 +496,28 @@ func (u *UserAuth) installationRepositories(ctx context.Context, t UserToken, id
 
 		var got struct {
 			TotalCount   *int `json:"total_count"`
-			Repositories []struct {
+			Repositories *[]struct {
 				FullName string `json:"full_name"`
 			} `json:"repositories"`
 		}
-		if err := json.Unmarshal(body, &got); err != nil || got.TotalCount == nil {
+		if err := json.Unmarshal(body, &got); err != nil || !uniqueKeys(body) || got.TotalCount == nil ||
+			got.Repositories == nil ||
+			(total >= 0 && *got.TotalCount != total) {
 			return nil, fmt.Errorf("%w: GitHub's list of an installation's repositories is not one", errNoAnswer)
 		}
-		for _, r := range got.Repositories {
-			if _, _, ok := strings.Cut(r.FullName, "/"); !ok {
+		total = *got.TotalCount
+		for _, r := range *got.Repositories {
+			if !validName(r.FullName) {
 				return nil, fmt.Errorf("%w: GitHub listed a repository that is not owner/name", errNoAnswer)
 			}
+			key := strings.ToLower(r.FullName)
+			if seen[key] {
+				return nil, fmt.Errorf("%w: GitHub listed one repository twice", errNoAnswer)
+			}
+			seen[key] = true
 			repos = append(repos, r.FullName)
 		}
-		if done, err := listEnded(len(got.Repositories), len(repos), *got.TotalCount); done {
+		if done, err := listEnded(len(*got.Repositories), len(repos), total); done {
 			return repos, err
 		}
 	}

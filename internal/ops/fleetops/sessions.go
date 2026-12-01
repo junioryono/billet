@@ -24,7 +24,7 @@ const sessionsListed = 1000
 func Sessions(ctx context.Context, env cli.Env, args []string) error {
 	if len(args) == 0 {
 		return errors.New("usage: billet sessions list [--json] | " +
-			"billet sessions revoke <session id or a prefix of 8 or more> | --subject <login or sub> --issuer <issuer> | --all")
+			"billet sessions revoke <session or token id, or a prefix of 8 or more> | --subject <login or sub> --issuer <issuer> | --all")
 	}
 
 	switch args[0] {
@@ -39,8 +39,12 @@ func Sessions(ctx context.Context, env cli.Env, args []string) error {
 
 // sessionJSON is one standing session in `billet sessions list --json`.
 type sessionJSON struct {
-	ID          string `json:"id"`
-	Kind        string `json:"kind"`
+	ID   string `json:"id"`
+	Kind string `json:"kind"`
+	// Client and Resource are a token's: the client its person approved, and what
+	// for (#517).
+	Client      string `json:"client,omitempty"`
+	Resource    string `json:"resource,omitempty"`
 	Issuer      string `json:"issuer"`
 	Subject     string `json:"subject"`
 	SubjectID   string `json:"subject_id"`
@@ -68,6 +72,11 @@ func cmdSessionsList(ctx context.Context, env cli.Env, args []string) error {
 		return err
 	}
 
+	tokens, err := a.EdgeTokens(ctx, time.Now(), sessionsListed)
+	if err != nil {
+		return err
+	}
+
 	if *asJSON {
 		out := make([]sessionJSON, 0, len(standing))
 		for i := range standing {
@@ -75,6 +84,12 @@ func cmdSessionsList(ctx context.Context, env cli.Env, args []string) error {
 			out = append(out, sessionJSON{ID: s.ID, Kind: string(s.Kind), Issuer: s.Issuer, Subject: s.Subject,
 				SubjectID: s.SubjectID, DisplayName: s.DisplayName, CreatedAt: s.CreatedAt.UTC().Format(time.RFC3339),
 				ExpiresAt: s.ExpiresAt.UTC().Format(time.RFC3339)})
+		}
+		for i := range tokens {
+			t := &tokens[i]
+			out = append(out, sessionJSON{ID: t.ID, Kind: "token", Issuer: "github", Subject: t.Subject,
+				SubjectID: t.SubjectID, DisplayName: t.DisplayName, Client: t.ClientName, Resource: t.Resource,
+				CreatedAt: t.CreatedAt.UTC().Format(time.RFC3339), ExpiresAt: t.ExpiresAt.UTC().Format(time.RFC3339)})
 		}
 		body, err := json.MarshalIndent(out, "", "  ")
 		if err != nil {
@@ -85,8 +100,16 @@ func cmdSessionsList(ctx context.Context, env cli.Env, args []string) error {
 		return nil
 	}
 
-	if len(standing) == 0 {
+	if len(standing) == 0 && len(tokens) == 0 {
 		fmt.Fprintln(env.Stdout, "Nobody is signed in.")
+
+		return nil
+	}
+
+	defer printTokens(env, tokens)
+
+	if len(standing) == 0 {
+		fmt.Fprintln(env.Stdout, "No browser is signed in.")
 
 		return nil
 	}
@@ -104,6 +127,24 @@ func cmdSessionsList(ctx context.Context, env cli.Env, args []string) error {
 	}
 
 	return nil
+}
+
+// printTokens lists the clients people approved (#517), each name a person or a
+// client chose quoted, as the sessions' are.
+func printTokens(env cli.Env, tokens []alloc.EdgeToken) {
+	if len(tokens) == 0 {
+		return
+	}
+
+	fmt.Fprintf(env.Stdout, "\n%-32s  %-24s  %-20s  %-28s  %s\n", "TOKEN", "SUBJECT", "EXPIRES", "CLIENT", "RESOURCE")
+	for i := range tokens {
+		t := &tokens[i]
+		fmt.Fprintf(env.Stdout, "%-32s  %-24s  %-20s  %-28s  %s\n", t.ID, strconv.Quote(t.Subject),
+			t.ExpiresAt.UTC().Format(time.RFC3339), strconv.Quote(t.ClientName), strconv.Quote(t.Resource))
+	}
+	if len(tokens) == sessionsListed {
+		fmt.Fprintf(env.Stdout, "(the first %d tokens; there may be more)\n", sessionsListed)
+	}
 }
 
 // minSessionPrefix is the shortest prefix a revoke takes for an id: one that
@@ -155,14 +196,18 @@ func cmdSessionsRevoke(ctx context.Context, env cli.Env, args []string) error {
 		if err != nil {
 			return err
 		}
+		t, err := a.EndAllEdgeTokens(ctx, alloc.EdgeTokenRevoked, by)
+		if err != nil {
+			return err
+		}
 		// NOBODY SIGNED IN IS WHAT --all ASKS FOR, so finding nobody is no failure;
 		// it is said rather than counted as zero revocations.
-		if n == 0 {
+		if n == 0 && t == 0 {
 			fmt.Fprintln(env.Stdout, "Nobody was signed in; nothing was revoked.")
 
 			return nil
 		}
-		fmt.Fprintf(env.Stdout, "Revoked %d sessions. Each is refused on its next request.\n", n)
+		fmt.Fprintf(env.Stdout, "Revoked %d sessions and %d tokens. Each is refused on its next request.\n", n, t)
 	case given["subject"]:
 		// A GITHUB LOGIN IS KEPT LOWER-CASED, as GitHub compares it; an issuer's sub
 		// is the issuer's, compared exactly.
@@ -174,6 +219,15 @@ func cmdSessionsRevoke(ctx context.Context, env cli.Env, args []string) error {
 		if err != nil {
 			return err
 		}
+		// A GITHUB PERSON'S TOKENS GO WITH THEIR SESSIONS: an offboarding that left
+		// the clients they approved working would not be one.
+		if *issuer == "github" {
+			t, err := a.EndEdgeTokensOf(ctx, who, alloc.EdgeTokenRevoked, by)
+			if err != nil {
+				return err
+			}
+			n += t
+		}
 		// NOTHING ENDED IS NOT SUCCESS: an operator offboarding someone under a
 		// spelling no session has must not read that they were signed out.
 		if n == 0 {
@@ -181,7 +235,7 @@ func cmdSessionsRevoke(ctx context.Context, env cli.Env, args []string) error {
 				"`billet sessions list` shows each session's subject and issuer as they are kept",
 				strconv.Quote(who), strconv.Quote(*issuer))
 		}
-		fmt.Fprintf(env.Stdout, "Revoked %d sessions of %s. Each is refused on its next request.\n", n,
+		fmt.Fprintf(env.Stdout, "Revoked %d sessions and tokens of %s. Each is refused on its next request.\n", n,
 			strconv.Quote(who))
 	default:
 		id, err := sessionNamed(ctx, a, named)
@@ -192,10 +246,20 @@ func cmdSessionsRevoke(ctx context.Context, env cli.Env, args []string) error {
 		if err != nil {
 			return err
 		}
+		what := "session"
+		// A TOKEN IS NAMED THE SAME WAY, from the same list, and ids of the two never
+		// collide: each is 128 random bits.
 		if !ended {
-			return fmt.Errorf("billet sessions revoke: session %s had already ended, or there is none", id)
+			what = "token"
+			if ended, err = a.EndEdgeToken(ctx, id, alloc.EdgeTokenRevoked, by); err != nil {
+				return err
+			}
 		}
-		fmt.Fprintf(env.Stdout, "Revoked session %s. It is refused on its next request.\n", id)
+		if !ended {
+			return fmt.Errorf("billet sessions revoke: %s had already ended, or there is no session or token by "+
+				"that id", id)
+		}
+		fmt.Fprintf(env.Stdout, "Revoked %s %s. It is refused on its next request.\n", what, id)
 	}
 
 	return nil
@@ -222,13 +286,19 @@ func sessionNamed(ctx context.Context, a *alloc.Allocator, name string) (string,
 		return "", err
 	}
 
+	tokens, err := a.EdgeTokensWithPrefix(ctx, time.Now(), name)
+	if err != nil {
+		return "", err
+	}
+	found = append(found, tokens...)
+
 	switch len(found) {
 	case 0:
-		return "", fmt.Errorf("billet sessions revoke: no standing session's id starts with %s", name)
+		return "", fmt.Errorf("billet sessions revoke: no standing session's or token's id starts with %s", name)
 	case 1:
 		return found[0], nil
 	}
 
-	return "", fmt.Errorf("billet sessions revoke: more than one standing session's id starts with %s; "+
+	return "", fmt.Errorf("billet sessions revoke: more than one standing session's or token's id starts with %s; "+
 		"give more of it", name)
 }
