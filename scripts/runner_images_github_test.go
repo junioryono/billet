@@ -744,21 +744,28 @@ func TestTheGuestBuildKeepsItsTokenOnATmpfs(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, tc := range map[string]struct {
-		fs, clause                    string
-		file, unreadable, large, link bool
-		refused, written              bool
+		fs, clause                               string
+		file, unreadable, large, link, linkedDir bool
+		refused, written                         bool
 	}{
-		"a tmpfs":   {fs: "tmpfs", file: true, written: true},
-		"a disk":    {fs: "ext2/ext3", file: true, clause: "not a tmpfs; refusing to write copies of it to a disk", refused: true},
-		"no answer": {fs: "fail", file: true, clause: "could not tell what filesystem", refused: true},
-		"no file":   {fs: "tmpfs", file: true, unreadable: true, clause: "which cannot be read", refused: true},
+		"a tmpfs": {fs: "tmpfs", file: true, written: true},
+		// THE DIRECTORY AS IT IS: stat is asked about it, and the copy made in it,
+		// never through the link.
+		"through a linked directory": {fs: "tmpfs", file: true, linkedDir: true, written: true},
+		"a disk":                     {fs: "ext2/ext3", file: true, clause: "not a tmpfs; refusing to write copies of it to a disk", refused: true},
+		"no answer":                  {fs: "fail", file: true, clause: "could not tell what filesystem", refused: true},
+		"no file":                    {fs: "tmpfs", file: true, unreadable: true, clause: "which cannot be read", refused: true},
 		// THE BUILD'S OWN REFUSAL, before anything is copied: the writer would refuse
 		// the copy too, once it was on the tmpfs.
 		"too large": {fs: "tmpfs", file: true, large: true, clause: "which is not a regular file of a token's size", refused: true},
 		"no token":  {fs: "tmpfs", clause: "ask GitHub's API anonymously"},
 		"a link":    {fs: "tmpfs", file: true, link: true, clause: "which is a symbolic link", refused: true},
 	} {
-		given, fakes, kept := t.TempDir(), t.TempDir(), t.TempDir()
+		given, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		fakes, kept := t.TempDir(), t.TempDir()
 		writeExecutable(t, filepath.Join(fakes, "stat"), "#!/bin/sh\nfor last; do :; done\n"+
 			"[ \"$last\" = \""+given+"\" ] || { echo \"stat asked about $last\" >&2; exit 1; }\n"+
 			"[ \"$BILLET_TEST_FS\" != fail ] || exit 1\necho \"$BILLET_TEST_FS\"\n")
@@ -783,11 +790,18 @@ func TestTheGuestBuildKeepsItsTokenOnATmpfs(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			if tc.linkedDir {
+				linked := filepath.Join(t.TempDir(), "linked")
+				if err := os.Symlink(given, linked); err != nil {
+					t.Fatal(err)
+				}
+				tokenFile = filepath.Join(linked, "token")
+			}
 		}
 		script := "set -euo pipefail\nSCRIPT_DIR=" + scriptsDir + "\nGITHUB_CREDENTIALS=''\n" +
 			"TRIAL_GITHUB_DIR=/var/lib/billet-github-api\nGITHUB_API_TOKEN_FILE=$BILLET_TEST_TOKEN_FILE\n" +
 			guestImageFunction(t, "prepare_github_credentials") + "\n" + guestImageFunction(t, "forget_github_credentials") + "\n" +
-			"status=0\nprepare_github_credentials || status=$?\necho \"status=$status\"\n" +
+			"status=0\nprepare_github_credentials || status=$?\necho \"status=$status\"\necho \"credentials=$GITHUB_CREDENTIALS\"\n" +
 			"for f in \"" + given + "\"/build.*/* \"" + given + "\"/build.*/.curlrc; do [ ! -e \"$f\" ] || cp -p \"$f\" " + kept + "/; done\n" +
 			"forget_github_credentials\n"
 		cmd := exec.CommandContext(t.Context(), "bash", "-c", script)
@@ -801,6 +815,9 @@ func TestTheGuestBuildKeepsItsTokenOnATmpfs(t *testing.T) {
 		wantStatus := "status=0"
 		if tc.refused {
 			wantStatus = "status=1"
+		}
+		if tc.written && !strings.Contains(output, "credentials="+given+"/build.") {
+			t.Errorf("%s: the copy was not made in %s itself:\n%s", name, given, output)
 		}
 		if !strings.Contains(output, wantStatus) || !strings.Contains(output, tc.clause) {
 			t.Errorf("%s: answered %q, want %s saying %q", name, output, wantStatus, tc.clause)
@@ -1078,6 +1095,12 @@ type tokenOptions struct {
 	// strayAt is where the stray bind is, under the job's root: work/trial/merged
 	// when empty.
 	strayAt string
+	// covered mounts another's filesystem over the token's directory, on top of the
+	// job's tmpfs, before the removal runs.
+	covered bool
+	// told is the directory the removal is told, in place of the token step's
+	// output, when it is not empty.
+	told string
 }
 
 // tokenRun is what the two steps answered and left.
@@ -1088,6 +1111,9 @@ type tokenRun struct {
 	// the token file existed once the token step was done, before the removal ran.
 	outputs     map[string]string
 	tokenBefore bool
+	// temp is the removal's RUNNER_TEMP, for what it leaves there; ran what the removal
+	// ran of the stand-ins, a line each.
+	temp, ran string
 }
 
 // othersMounts are mounts the token's steps did not make, in the stand-ins' table.
@@ -1125,9 +1151,10 @@ func tokenSteps(t *testing.T, o tokenOptions) tokenRun {
 	log := "echo \"$(basename \"$0\") $* API_TOKEN=${API_TOKEN-unset}\" >>" + r.argv + "\n"
 	for name, body := range map[string]string{
 		"sudo": "#!/bin/sh\n" + log + "exec \"$@\"\n",
-		// THE TEMPLATE ASKED FOR, or nothing: a stand-in that ignored it would pass a
-		// step that asked for something else.
-		"mktemp": "#!/bin/sh\n" + log + "[ \"$#\" -ne 0 ] || exec /usr/bin/mktemp\n[ \"$BILLET_TEST_MKTEMP\" = ok ] || exit 1\n" +
+		// THE TEMPLATE ASKED FOR, or nothing, for a directory (a file is the real
+		// mktemp's): a stand-in that ignored it would pass a step that asked for
+		// something else.
+		"mktemp": "#!/bin/sh\n" + log + "[ \"$1\" = -d ] || exec /usr/bin/mktemp \"$@\"\n[ \"$BILLET_TEST_MKTEMP\" = ok ] || exit 1\n" +
 			"[ \"$#\" -eq 2 ] && [ \"$1\" = -d ] && [ \"$2\" = /var/lib/billet-guest-api-token.XXXXXX ] || { echo \"mktemp $*\" >&2; exit 1; }\n" +
 			"mkdir -m 0700 " + r.dir + " && echo " + r.dir + "\n",
 		// THE TABLE IS A TARGET AND A SOURCE A LINE, TAB-SEPARATED, each path whole.
@@ -1205,6 +1232,29 @@ jq -Rn '{filesystems: [inputs | split("\t") | {target: .[0], source: (if .[1] ==
 		if err := f.Close(); err != nil {
 			t.Fatal(err)
 		}
+		// AND THE BUILD'S OWN COPY ON THE tmpfs, which the bind shows its trial.
+		if _, err := os.Stat(r.dir); err == nil {
+			if err := os.MkdirAll(filepath.Join(r.dir, "build.abc123"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{"token", "netrc", ".curlrc"} {
+				if err := os.WriteFile(filepath.Join(r.dir, "build.abc123", name), []byte(aToken+"\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+	if o.covered {
+		f, err := os.OpenFile(r.mounts, os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fmt.Fprintf(f, "%s\tsomeone-elses\n", r.dir); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 	written, err := os.ReadFile(r.env)
 	if err != nil {
@@ -1223,16 +1273,38 @@ jq -Rn '{filesystems: [inputs | split("\t") | {target: .[0], source: (if .[1] ==
 			r.outputs[k] = v
 		}
 	}
-	// ABSENT ONLY ON ITS OWN ANSWER: any other error is no evidence either way.
-	switch _, err = os.Stat(filepath.Join(r.dir, "token")); {
+	// ABSENT ONLY ON ITS OWN ANSWER: any other error is no evidence either way; and
+	// present only as the token, exactly, its owner's alone.
+	switch info, err := os.Stat(filepath.Join(r.dir, "token")); {
 	case err == nil:
-		r.tokenBefore = true
+		got, err := os.ReadFile(filepath.Join(r.dir, "token"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.tokenBefore = string(got) == aToken+"\n" && info.Mode().Perm() == 0o600
+		if !r.tokenBefore {
+			t.Errorf("the token file holds %d bytes, mode %v, not the token, its owner's alone", len(got), info.Mode().Perm())
+		}
 	case !errors.Is(err, fs.ErrNotExist):
 		t.Fatalf("could not tell whether the token was written: %v", err)
 	}
 	// THE REMOVAL IS TOLD THE DIRECTORY AS THE WORKFLOW TELLS IT, by the token step's
 	// output, and by nothing else in its environment.
-	r.remove, r.removeErr = run(steps["Remove the GitHub API token"].Run, "TOKEN_DIR="+r.outputs["dir"])
+	told := r.outputs["dir"]
+	if o.told != "" {
+		told = o.told
+	}
+	r.temp = t.TempDir()
+	before, err := os.ReadFile(r.argv)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		t.Fatal(err)
+	}
+	r.remove, r.removeErr = run(steps["Remove the GitHub API token"].Run, "TOKEN_DIR="+told, "RUNNER_TEMP="+r.temp)
+	after, err := os.ReadFile(r.argv)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		t.Fatal(err)
+	}
+	r.ran = string(after[len(before):])
 
 	return r
 }
@@ -1328,6 +1400,30 @@ func TestTheGuestBuildsTokenStepsLeaveNothingBehind(t *testing.T) {
 		t.Errorf("a removal whose sweep failed succeeded:\n%s", r.remove)
 	} else if argv, err := os.ReadFile(r.argv); err != nil || strings.Contains(string(argv), "umount --") {
 		t.Errorf("a sweep whose list could not be made unmounted from it anyway (%v):\n%s", err, argv)
+	}
+	if left, err := os.ReadDir(r.temp); err != nil || len(left) != 0 {
+		t.Errorf("a sweep whose list could not be made left %d files behind (%v)", len(left), err)
+	}
+
+	// ANOTHER'S FILESYSTEM ON TOP IS NOT THE JOB'S TO EMPTY: what a path at the
+	// directory reaches is not the token's tmpfs, so nothing is deleted through it.
+	covered := ok
+	covered.covered = true
+	if r = tokenSteps(t, covered); r.removeErr == nil {
+		t.Errorf("a removal under another's mount succeeded:\n%s", r.remove)
+	}
+	if strings.Contains(r.ran, "sudo find") || !strings.Contains(r.ran, "findmnt --nofsroot") {
+		t.Errorf("a removal under another's mount deleted through it, or never looked:\n%s", r.ran)
+	}
+
+	// TOLD AN ANCESTOR, the removal touches nothing.
+	ancestor := ok
+	ancestor.told = "/var/lib"
+	if r = tokenSteps(t, ancestor); r.removeErr == nil || !strings.Contains(r.remove, "which is not a directory it makes") {
+		t.Errorf("a removal told /var/lib answered %v:\n%s", r.removeErr, r.remove)
+	}
+	if r.ran != "" {
+		t.Errorf("a removal told /var/lib ran something:\n%s", r.ran)
 	}
 
 	// A MOUNT TABLE THAT CANNOT BE READ IS NOT ONE WITH NOTHING LEFT IN IT, before the

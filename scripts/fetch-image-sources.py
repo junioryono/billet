@@ -49,6 +49,7 @@ Environment, for tests only:
 import concurrent.futures
 import hashlib
 import http.client
+import math
 import os
 import queue
 import re
@@ -80,10 +81,20 @@ TEMURIN_VERSION = re.compile(r"^([0-9]+)\.0\.([0-9]+)\.([0-9]+)\.[0-9]+\+([0-9]+
 SAFE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.+~_-]*$")
 ATTEMPTS = 5
 # TWICE THE SLOWEST WHOLE FETCH MEASURED (45 minutes, 2026-11-02, run 41388166734).
-DEADLINE = float(os.environ.get("BILLET_SOURCES_DEADLINE", "5400"))
-TIMEOUT = float(os.environ.get("BILLET_SOURCES_TIMEOUT", "60"))
-PROGRESS = float(os.environ.get("BILLET_SOURCES_PROGRESS", "300"))
-GRACE = float(os.environ.get("BILLET_SOURCES_GRACE", "60"))
+def seconds(name, default):
+    """A duration from the environment, or NaN for one that is not a number, which
+    main refuses under its hard stop: a refusal here, at import, would be said with
+    no timer armed."""
+    try:
+        return float(os.environ.get(name, default))
+    except ValueError:
+        return float("nan")
+
+
+DEADLINE = seconds("BILLET_SOURCES_DEADLINE", "5400")
+TIMEOUT = seconds("BILLET_SOURCES_TIMEOUT", "60")
+PROGRESS = seconds("BILLET_SOURCES_PROGRESS", "300")
+GRACE = seconds("BILLET_SOURCES_GRACE", "60")
 # THE HARD STOP'S STATUS, apart from the deadline's 1, so what ended a run is known.
 HARD_STOP = 3
 
@@ -116,12 +127,18 @@ class InFlight:
         with self.lock:
             self.transfers.pop(threading.get_ident(), None)
 
-    def describe(self):
+    def describe(self, waiting=()):
+        """A line for each transfer under way, and then one for each of WAITING, the
+        labels of the jobs not done, that has none: between its retries, or not yet
+        begun."""
         now = time.monotonic()
         with self.lock:
             rows = sorted(self.transfers.values())
-        return [f"{label}: {url}, {got} bytes in {now - began:.0f}s, the last {now - last:.0f}s ago"
-                for label, url, got, began, last in rows]
+        busy = {label for label, *_ in rows}
+        return ([f"{label}: {url}, {got} bytes in {now - began:.0f}s, the last {now - last:.0f}s ago"
+                 for label, url, got, began, last in rows] +
+                [f"{label}: nothing in flight, between its retries or not begun"
+                 for label in sorted(set(waiting) - busy)])
 
 
 IN_FLIGHT = InFlight()
@@ -323,6 +340,27 @@ def field_rows(text, name, row_re):
     return rows
 
 
+def paragraph(text):
+    """The control paragraph of a .dsc, signed or not, or a Failure when it is more
+    than one: the text between a signed message's header and its signature, or the
+    whole of an unsigned one, without the blank lines around it."""
+    lines = text.splitlines()
+    if lines and lines[0].rstrip() == "-----BEGIN PGP SIGNED MESSAGE-----":
+        try:
+            start = next(i for i, line in enumerate(lines) if not line.strip()) + 1
+            end = next(i for i, line in enumerate(lines) if line.rstrip() == "-----BEGIN PGP SIGNATURE-----")
+        except StopIteration:
+            raise Failure("the .dsc is signed and has no header or no signature") from None
+        lines = lines[start:end]
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    if any(not line.strip() for line in lines):
+        raise Failure("the .dsc is more than one paragraph")
+    return "\n".join(lines)
+
+
 def dsc_files(text):
     """The (sha256, size, name) of each file a .dsc's Checksums-Sha256 names. A
     field's continuation line starts with a space or a tab, as Debian's own parser
@@ -332,16 +370,14 @@ def dsc_files(text):
     AND THE SAME FILES AS ITS Files FIELD, which every .dsc carries: a field cut short
     (a blank line between its rows, say, which ends a field) names fewer files than
     the other, and two fields that agree are one source's, whole."""
-    # A ROW AFTER A BLANK LINE BELONGS TO NO FIELD: a break in both lists at the same
-    # place would otherwise leave two prefixes that agree.
-    lines = text.splitlines()
-    for before, line in zip(lines, lines[1:]):
-        if not before.strip() and line[:1] in (" ", "\t") and line.strip():
-            raise Failure(f"the .dsc has a row that follows a blank line: {line.strip()[:80]!r}")
-    sha256 = field_rows(text, "Checksums-Sha256", SHA256_ROW)
+    # ONE PARAGRAPH, as a .dsc is: a blank line inside it ends one, so a break in
+    # both lists at the same place, or a list on each side of a break, would
+    # otherwise leave two lists that agree and name too few files.
+    body = paragraph(text)
+    sha256 = field_rows(body, "Checksums-Sha256", SHA256_ROW)
     if not sha256:
         raise Failure("the .dsc names no file under Checksums-Sha256")
-    md5 = field_rows(text, "Files", MD5_ROW)
+    md5 = field_rows(body, "Files", MD5_ROW)
     if sorted((size, name) for _, size, name in sha256) != sorted((size, name) for _, size, name in md5):
         raise Failure("the .dsc's Checksums-Sha256 and Files fields do not name the same files")
     return sha256
@@ -469,13 +505,15 @@ def main(argv):
     # or a refusal before a transfer included, goes to an output nobody may drain,
     # and a print there blocks, where a signal still ends the run.
     signal.signal(signal.SIGALRM, lambda *_: os._exit(HARD_STOP))
-    if len(argv) != 5 or DEADLINE <= 0 or GRACE < 0 or PROGRESS <= 0:
+    # NOT `<=`: a setting that was not a number is NaN, which every comparison fails.
+    clocks = (DEADLINE > 0, TIMEOUT > 0, PROGRESS > 0, GRACE >= 0)
+    if len(argv) != 5 or not all(clocks) or not all(map(math.isfinite, (DEADLINE, TIMEOUT, PROGRESS, GRACE))):
         signal.setitimer(signal.ITIMER_REAL, 10)
         if len(argv) != 5:
             print(__doc__.split("\n\n")[1], file=sys.stderr)
         else:
-            print("fetch-image-sources: the deadline and the progress interval must be positive and the grace not "
-                  "negative", file=sys.stderr)
+            print("fetch-image-sources: the deadline, the timeout and the progress interval must be positive numbers "
+                  "and the grace not negative", file=sys.stderr)
         return 2
     manifest, kernel_version, kernel_config, out = argv[1:]
     # ONE CLOCK FOR BOTH: the deadline that names what is fetching and the hard stop
@@ -513,8 +551,7 @@ def main(argv):
                 print(f"fetch-image-sources: passed its deadline of {DEADLINE / 60:.0f} minutes with "
                       f"{len(jobs) - len(pending)} of {len(jobs)} sources done; still fetching:", file=sys.stderr)
                 # A SOURCE BETWEEN ITS RETRIES HAS NOTHING IN FLIGHT, and is named by its job.
-                for line in IN_FLIGHT.describe() or [f"{jobs[job][0]} {jobs[job][1]}: between its retries"
-                                                     for job in sorted(pending, key=lambda j: jobs[j])]:
+                for line in IN_FLIGHT.describe(f"{jobs[job][0]} {jobs[job][1]}" for job in pending):
                     print(f"fetch-image-sources:   {line}", file=sys.stderr)
                 sys.stdout.flush()
                 sys.stderr.flush()

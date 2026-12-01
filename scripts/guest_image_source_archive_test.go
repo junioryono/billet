@@ -53,6 +53,8 @@ type onceAnswer struct {
 	body   string
 	// held declares the body's length and sends none of it, holding the answer open.
 	held bool
+	// again is how many more requests are answered the same way after this one.
+	again int
 }
 
 func newSourceServer(t *testing.T) *sourceServer {
@@ -72,6 +74,9 @@ func newSourceServer(t *testing.T) *sourceServer {
 		}
 		first, answered := s.once[r.URL.Path]
 		delete(s.once, r.URL.Path)
+		if answered && first.again > 0 {
+			s.once[r.URL.Path] = onceAnswer{status: first.status, body: first.body, held: first.held, again: first.again - 1}
+		}
 		wait := s.late[r.URL.Path]
 		delete(s.late, r.URL.Path)
 		pause := s.slow[r.URL.Path]
@@ -209,6 +214,13 @@ func (s *sourceServer) answerOnce(path string, status int, body string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.once[path] = onceAnswer{status: status, body: body}
+}
+
+// answerTimes makes PATH's next N answers STATUS with BODY.
+func (s *sourceServer) answerTimes(path string, status int, body string, n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.once[path] = onceAnswer{status: status, body: body, again: n - 1}
 }
 
 // answerOnceHeld makes PATH's next answer STATUS, declaring BODY's length and
@@ -1131,7 +1143,7 @@ func TestTheFetchRefusesAClockThatCannotRun(t *testing.T) {
 
 	fx := newSourceFixture(t)
 	for _, setting := range []string{"BILLET_SOURCES_PROGRESS=0", "BILLET_SOURCES_PROGRESS=-1", "BILLET_SOURCES_DEADLINE=0",
-		"BILLET_SOURCES_GRACE=-1"} {
+		"BILLET_SOURCES_GRACE=-1", "BILLET_SOURCES_TIMEOUT=0", "BILLET_SOURCES_DEADLINE=soon", "BILLET_SOURCES_GRACE=inf"} {
 		said, err := os.CreateTemp(t.TempDir(), "said")
 		if err != nil {
 			t.Fatal(err)
@@ -1143,7 +1155,7 @@ func TestTheFetchRefusesAClockThatCannotRun(t *testing.T) {
 			t.Errorf("%s: the fetch ended %v, want status 2", setting, err)
 		}
 		if output, err := os.ReadFile(said.Name()); err != nil ||
-			!strings.Contains(string(output), "the deadline and the progress interval must be positive") {
+			!strings.Contains(string(output), "the deadline, the timeout and the progress interval must be positive numbers") {
 			t.Errorf("%s: the fetch said %q (%v), not why", setting, output, err)
 		}
 		if _, err := os.Stat(out); !os.IsNotExist(err) {
@@ -1153,22 +1165,28 @@ func TestTheFetchRefusesAClockThatCannotRun(t *testing.T) {
 	}
 }
 
-// A SOURCE BETWEEN ITS RETRIES IS NAMED AT THE DEADLINE TOO: its first answer
-// failed and it waits two seconds to ask again, with nothing in flight, when a
-// one-second deadline passes.
+// A SOURCE BETWEEN ITS RETRIES IS NAMED AT THE DEADLINE TOO: its first two answers
+// fail, and it waits two seconds and then four to ask again, with nothing in
+// flight, when a four-second deadline passes; and another source's transfer, held
+// open all the while, is named beside it rather than in its place.
 func TestTheDeadlineNamesASourceBetweenItsRetries(t *testing.T) {
 	t.Parallel()
 
 	fx := newSourceFixture(t)
 	path := "/ubuntu/+archive/primary/+sourcefiles/hello/2.10-3/hello_2.10.orig.tar.gz"
-	fx.srv.answerOnce(path, http.StatusInternalServerError, "")
+	fx.srv.answerTimes(path, http.StatusInternalServerError, "", 2)
+	held := "/linux-6.1.155.tar.xz"
+	fx.srv.hold(held, 3)
 	_, output, ok := fx.runInto(t, "6.1.155", filepath.Join(t.TempDir(), "sources"),
-		"BILLET_SOURCES_DEADLINE=1", "BILLET_SOURCES_PROGRESS=3600")
+		"BILLET_SOURCES_DEADLINE=4", "BILLET_SOURCES_PROGRESS=3600")
 	if ok || !strings.Contains(output, "passed its deadline") {
 		t.Fatalf("a fetch past its deadline did not say so:\n%s", output)
 	}
-	if !strings.Contains(output, "fetch-image-sources:   hello 2.10-3: between its retries") {
+	if !strings.Contains(output, "fetch-image-sources:   hello 2.10-3: nothing in flight, between its retries or not begun") {
 		t.Errorf("the deadline did not name the source between its retries:\n%s", output)
+	}
+	if !strings.Contains(output, "fetch-image-sources:   guest-kernel 6.1.155: "+fx.srv.URL+held+", 3 bytes in") {
+		t.Errorf("the deadline did not name the transfer still held open:\n%s", output)
 	}
 }
 
@@ -1702,6 +1720,13 @@ func TestADescriptionThatIsNotWholeIsAskedForAgain(t *testing.T) {
 				return strings.Replace(unsigned, "Files:\n", "X-Built_For.Billet: yes\nFiles:\n", 1)
 			},
 			asked: 1,
+		},
+		"a description of two paragraphs, a list in each": {
+			first: func(unsigned, _ string) (int, string) {
+				return http.StatusOK, strings.Replace(unsigned, "Files:\n", "\nFiles:\n", 1)
+			},
+			served: func(unsigned, _ string) string { return unsigned },
+			asked:  2,
 		},
 		"a description with the same blank line in both lists": {
 			first: func(unsigned, _ string) (int, string) {

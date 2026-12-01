@@ -773,7 +773,10 @@ prepare_github_credentials() {
 		return 1
 	fi
 	local parent fs
-	if ! parent=$(dirname -- "$GITHUB_API_TOKEN_FILE") || [ -z "$parent" ]; then
+	# THE DIRECTORY AS IT IS, NOT AS IT IS SPELLED: a link to it, inside WORK say,
+	# goes when WORK is cleared, and the copy made through it would be left behind.
+	if ! parent=$(dirname -- "$GITHUB_API_TOKEN_FILE") || [ -z "$parent" ] ||
+		! parent=$(realpath -- "$parent") || [ -z "$parent" ]; then
 		echo "could not tell which directory holds $GITHUB_API_TOKEN_FILE" >&2
 		return 1
 	fi
