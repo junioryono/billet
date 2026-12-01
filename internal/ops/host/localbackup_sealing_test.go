@@ -1584,3 +1584,42 @@ func TestABackupIsNeverStoppedByWhatItCannotReadBesideIt(t *testing.T) {
 		t.Errorf("a deployment with keys, backed up beside entries the look cannot read: %v", err)
 	}
 }
+
+// A LEDGER WHOSE KEYS ARE ALL IN KMS BACKS UP WITH NO KEY ARCHIVE: a key held in KMS is
+// no file, travels with nothing, and needs nowhere apart from the ledger's archives.
+func TestALedgerWhoseKeysAreInKMSNeedsNoKeyArchive(t *testing.T) {
+	f := newBackupFixture(t, true)
+
+	cfg, err := config.Load(f.configPath)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+
+	a, _, closeDB, err := app.OpenOperatorWith(t.Context(), cfg)
+	if err != nil {
+		t.Fatalf("OpenOperatorWith: %v", err)
+	}
+
+	id, err := sealing.NewID()
+	if err != nil {
+		t.Fatalf("NewID: %v", err)
+	}
+
+	err = a.RegisterKMSSealingKey(t.Context(), id, "arn:aws:kms:us-west-2:000000000000:key/1234abcd", "test")
+
+	closeDB()
+
+	if err != nil {
+		t.Fatalf("RegisterKMSSealingKey: %v", err)
+	}
+
+	dest := filepath.Join(t.TempDir(), "backup")
+	if err := cmdLocalBackup(t.Context(), processEnv(), []string{"--config", f.configPath, "--out", dest,
+		"--no-upload"}); err != nil {
+		t.Errorf("a backup of a ledger whose keys are all in KMS: %v", err)
+	}
+
+	if _, err := deployarchive.Open(t.Context(), dest); err != nil {
+		t.Errorf("the ledger's archive does not open: %v", err)
+	}
+}

@@ -115,6 +115,9 @@ func RegionOf(keyARN string) (string, error) {
 // methods turned off shows an address (as sealing.Key's are, and for its reason).
 type Plaintext struct{ p **[]byte }
 
+// NewPlaintext holds a copy of b, a data key a caller asks KMS to seal.
+func NewPlaintext(b []byte) Plaintext { return newPlaintext(b) }
+
 func newPlaintext(b []byte) Plaintext {
 	c := slices.Clone(b)
 	p := &c

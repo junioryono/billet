@@ -57,7 +57,58 @@ type SealingProvider string
 const (
 	// SealingLocal is a key held in a file under the identity directory.
 	SealingLocal SealingProvider = "local"
+	// SealingAWSKMS is a key held in AWS KMS, named by its key ARN; billet never holds
+	// its bytes, so the ledger records no fingerprint of it.
+	SealingAWSKMS SealingProvider = "aws-kms"
 )
+
+// newSealingKey is a key a registration or a rotation names: where it is held and
+// what commits to it.
+type newSealingKey struct {
+	id          string
+	provider    SealingProvider
+	ref         string
+	fingerprint string
+}
+
+// check refuses a key whose id, reference or fingerprint is not what its provider
+// records.
+func (k newSealingKey) check() error {
+	switch k.provider {
+	case SealingLocal:
+		if k.ref != k.id {
+			return fmt.Errorf("%w: a local key's reference is its own id", ErrSealingKeyRefused)
+		}
+
+		return checkKeyIdentity(k.id, k.fingerprint)
+	case SealingAWSKMS:
+		if err := checkHexID(k.id); err != nil {
+			return fmt.Errorf("%w: %w", ErrSealingKeyRefused, err)
+		}
+
+		if k.fingerprint != "" {
+			return fmt.Errorf("%w: a key held in KMS has no fingerprint billet could compute", ErrSealingKeyRefused)
+		}
+
+		return checkKMSKeyARN(k.ref)
+	default:
+		return fmt.Errorf("%w: %q is no provider billet holds keys in", ErrSealingKeyRefused, k.provider)
+	}
+}
+
+// checkKMSKeyARN refuses a reference that is not a KMS key's ARN: never an alias or a
+// bare id, because the ARN is what a role's grant names.
+func checkKMSKeyARN(ref string) error {
+	parts := strings.SplitN(ref, ":", 6)
+	if len(ref) > 2048 || len(parts) != 6 || parts[0] != "arn" || parts[1] == "" || parts[2] != "kms" ||
+		parts[3] == "" || parts[4] == "" || !strings.HasPrefix(parts[5], "key/") || len(parts[5]) == len("key/") ||
+		strings.ContainsFunc(ref, func(r rune) bool { return r <= ' ' || r == 0x7f }) {
+		return fmt.Errorf("%w: %q is not a KMS key ARN (arn:<partition>:kms:<region>:<account>:key/<id>)",
+			ErrSealingKeyRefused, ref)
+	}
+
+	return nil
+}
 
 // SealingKey is one key the ledger has named: its id, where it is held and what
 // commits to it, and where it is in its life, never the key.
@@ -162,9 +213,23 @@ func (a *Allocator) CurrentSealingKey(ctx context.Context) (string, error) {
 // past it. fingerprint commits to the key (sealing.Fingerprint), so a key file is
 // held to it before anything reports the key held or seals under it.
 func (a *Allocator) RegisterSealingKey(ctx context.Context, id, fingerprint, by string) error {
-	if err := checkKeyIdentity(id, fingerprint); err != nil {
+	return a.registerSealingKey(ctx, newSealingKey{id: id, provider: SealingLocal, ref: id, fingerprint: fingerprint},
+		by)
+}
+
+// RegisterKMSSealingKey records the deployment's first key, one held in AWS KMS under
+// keyARN, which the caller has already proved it can use, as the current one, refused
+// as RegisterSealingKey's is.
+func (a *Allocator) RegisterKMSSealingKey(ctx context.Context, id, keyARN, by string) error {
+	return a.registerSealingKey(ctx, newSealingKey{id: id, provider: SealingAWSKMS, ref: keyARN}, by)
+}
+
+func (a *Allocator) registerSealingKey(ctx context.Context, k newSealingKey, by string) error {
+	if err := k.check(); err != nil {
 		return err
 	}
+
+	id := k.id
 
 	if strings.TrimSpace(by) == "" {
 		return fmt.Errorf("%w: a key's registration names who made it", ErrSealingKeyRefused)
@@ -191,7 +256,7 @@ func (a *Allocator) RegisterSealingKey(ctx context.Context, id, fingerprint, by 
 		}
 
 		if err := q.InsertSealingKey(ctx, ledgerdb.InsertSealingKeyParams{
-			ID: id, Provider: string(SealingLocal), Ref: id, Fingerprint: fingerprint,
+			ID: id, Provider: string(k.provider), Ref: k.ref, Fingerprint: k.fingerprint,
 			State: string(SealingKeyCurrent), CreatedBy: by, CreatedAt: ts(a.now()),
 		}); err != nil {
 			return fmt.Errorf("alloc: record sealing key %s: %w", id, err)
@@ -242,9 +307,27 @@ func (a *Allocator) SealingDataKeys(ctx context.Context) ([]DataKey, error) {
 func (a *Allocator) RotateSealingKey(ctx context.Context, fromID, toID, fingerprint, by string, read []DataKey,
 	rewrapped map[string]string,
 ) (int, error) {
-	if err := checkKeyIdentity(toID, fingerprint); err != nil {
+	return a.rotateSealingKey(ctx, fromID, newSealingKey{id: toID, provider: SealingLocal, ref: toID,
+		fingerprint: fingerprint}, by, read, rewrapped)
+}
+
+// RotateToKMSSealingKey is RotateSealingKey to a key held in AWS KMS under keyARN,
+// which the caller has already proved it can use.
+func (a *Allocator) RotateToKMSSealingKey(ctx context.Context, fromID, toID, keyARN, by string, read []DataKey,
+	rewrapped map[string]string,
+) (int, error) {
+	return a.rotateSealingKey(ctx, fromID, newSealingKey{id: toID, provider: SealingAWSKMS, ref: keyARN}, by, read,
+		rewrapped)
+}
+
+func (a *Allocator) rotateSealingKey(ctx context.Context, fromID string, to newSealingKey, by string,
+	read []DataKey, rewrapped map[string]string,
+) (int, error) {
+	if err := to.check(); err != nil {
 		return 0, err
 	}
+
+	toID := to.id
 
 	if strings.TrimSpace(by) == "" {
 		return 0, fmt.Errorf("%w: a rotation names who asked", ErrSealingKeyRefused)
@@ -335,7 +418,7 @@ func (a *Allocator) RotateSealingKey(ctx context.Context, fromID, toID, fingerpr
 		}
 
 		if err := q.InsertSealingKey(ctx, ledgerdb.InsertSealingKeyParams{
-			ID: toID, Provider: string(SealingLocal), Ref: toID, Fingerprint: fingerprint,
+			ID: toID, Provider: string(to.provider), Ref: to.ref, Fingerprint: to.fingerprint,
 			State: string(SealingKeyCurrent), CreatedBy: by, CreatedAt: now,
 		}); err != nil {
 			return fmt.Errorf("alloc: record sealing key %s: %w", toID, err)

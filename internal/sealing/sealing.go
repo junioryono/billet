@@ -46,6 +46,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 
@@ -87,6 +88,10 @@ func NewKey() (Key, error) {
 
 	return k, nil
 }
+
+// Reveal is a copy of the key's bytes, for a key-management service's request (a data
+// key it wraps), and for nothing that renders or keeps them.
+func (k Key) Reveal() []byte { return slices.Clone(k.bytes()) }
 
 // keyFrom is a key holding a copy of raw, which is KeyLen bytes.
 func keyFrom(raw []byte) Key {
@@ -189,6 +194,10 @@ var (
 	// ErrKeyMismatch is a key file whose key is not the one the ledger recorded for its
 	// id: a damaged file, or another key under the name.
 	ErrKeyMismatch = errors.New("sealing: the key file does not hold the key the ledger recorded for it")
+	// ErrKeyUnusable means a key-management service refused because of the key itself:
+	// disabled, pending deletion, not found or not a key for encryption. Nothing sealed
+	// under it opens while that is so.
+	ErrKeyUnusable = errors.New("sealing: the key-management service will not use the key")
 )
 
 // Fingerprint commits to a key without revealing it: an HMAC of the deployment and
@@ -775,6 +784,15 @@ func (r Ring) WithService(service KeyService, locate Locator) Ring {
 	return r
 }
 
+// ExpectRemote states that a key this process is naming, which the ledger does not
+// name yet, is held in the ring's service under ref: a rotation's new key, inside the
+// transaction that names it, as Expect states a new key file's fingerprint.
+func (r Ring) ExpectRemote(id, ref string) {
+	r.mu.Lock()
+	r.located[id] = location{ref: ref, remote: true}
+	r.mu.Unlock()
+}
+
 // where is where a key is held: a file unless the ring was given a locator that says
 // otherwise.
 func (r Ring) where(id string) (location, error) {
@@ -820,10 +838,12 @@ func NewRefusedRing(identityDir, deployment string, why error) Ring {
 }
 
 // Expect states the fingerprint of a key this process wrote and the ledger does not
-// name yet, which the ring holds its file to in place of the ledger's.
+// name yet, which the ring holds its file to in place of the ledger's: a key file,
+// whatever the locator would say of an id the ledger does not name.
 func (r Ring) Expect(id, fingerprint string) {
 	r.mu.Lock()
 	r.stated[id] = fingerprint
+	r.located[id] = location{}
 	r.mu.Unlock()
 }
 

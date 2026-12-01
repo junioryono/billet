@@ -55,10 +55,35 @@ func SealingKeysHere(cfg *config.Config) error {
 // SealingRing is the ring of this deployment's keys, read from its identity
 // directory and each held to the fingerprint the ledger recorded for it.
 //
-// UNDER THE STORE IDENTITY BACKEND IT HOLDS NO KEY: every key it is asked for is
-// refused with ErrSealingKeysNotHere, so a key file left behind by a deployment that
-// moved its identity into a store is never sealed under.
+// UNDER THE STORE IDENTITY BACKEND IT HOLDS NO KEY FILE: every key file it is asked
+// for is refused with ErrSealingKeysNotHere, so one left behind by a deployment that
+// moved its identity into a store is never sealed under. A key the ledger records in
+// AWS KMS is the KMS service's, under either backend.
 func SealingRing(ctx context.Context, cfg *config.Config, deployment string, a *alloc.Allocator) sealing.Ring {
+	return fileRing(ctx, cfg, deployment, a).WithService(kmsKeyService(), func(id string) (string, bool, error) {
+		if a == nil {
+			// NO LEDGER TO ASK: every key is a file, held to what the ring is told.
+			return "", false, nil
+		}
+
+		keys, err := a.SealingKeys(ctx)
+		if err != nil {
+			return "", false, err
+		}
+
+		for i := range keys {
+			if keys[i].ID == id {
+				return keys[i].Ref, keys[i].Provider == alloc.SealingAWSKMS, nil
+			}
+		}
+
+		return "", false, fmt.Errorf("the ledger names no key %s", id)
+	})
+}
+
+// fileRing is the ring of the deployment's key files: refused, every one, under the
+// store identity backend, whose keys are a key-management service's.
+func fileRing(ctx context.Context, cfg *config.Config, deployment string, a *alloc.Allocator) sealing.Ring {
 	if err := SealingKeysHere(cfg); err != nil {
 		identityDir := ""
 		if cfg.Server != nil {
@@ -226,6 +251,16 @@ func heldAsRecorded(identityDir, deployment string, k alloc.SealingKey) error {
 	return nil
 }
 
+// keyHeld proves this host can use a key the ledger names: a file held to the
+// ledger's fingerprint, or a key in KMS that answers a probe.
+func keyHeld(ctx context.Context, identityDir, deployment string, k alloc.SealingKey) error {
+	if k.Provider == alloc.SealingAWSKMS {
+		return probeKMSKey(ctx, kmsKeyService(), k.Ref, deployment, k.ID)
+	}
+
+	return heldAsRecorded(identityDir, deployment, k)
+}
+
 func currentKey(ctx context.Context, a *alloc.Allocator) (alloc.SealingKey, error) {
 	keys, err := a.SealingKeys(ctx)
 	if err != nil {
@@ -263,8 +298,12 @@ func MintSealingKey(ctx context.Context, a *alloc.Allocator, identityDir, deploy
 
 	switch {
 	case err == nil:
-		if herr := heldAsRecorded(identityDir, deployment, current); herr != nil {
+		if herr := keyHeld(ctx, identityDir, deployment, current); herr != nil {
 			return current.ID, false, nil, fmt.Errorf("%w: key %s: %w", ErrSealingKeyNotHeld, current.ID, herr)
+		}
+
+		if current.Provider != alloc.SealingLocal {
+			return current.ID, false, nil, nil
 		}
 
 		return current.ID, false, []string{current.ID}, nil
@@ -281,7 +320,7 @@ func MintSealingKey(ctx context.Context, a *alloc.Allocator, identityDir, deploy
 
 	if err := a.RegisterSealingKey(ctx, id, fp, by); err != nil {
 		if winner, cerr := currentKey(ctx, a); errors.Is(err, alloc.ErrSealingKeyRefused) && cerr == nil {
-			if herr := heldAsRecorded(identityDir, deployment, winner); herr != nil {
+			if herr := keyHeld(ctx, identityDir, deployment, winner); herr != nil {
 				return winner.ID, false, wrote, fmt.Errorf("%w: key %s, made by another run: %w", ErrSealingKeyNotHeld,
 					winner.ID, herr)
 			}
@@ -318,7 +357,7 @@ func RotateSealingKey(ctx context.Context, a *alloc.Allocator, ring sealing.Ring
 		return "", 0, nil, err
 	}
 
-	if err := heldAsRecorded(identityDir, ring.Deployment(), current); err != nil {
+	if err := keyHeld(ctx, identityDir, ring.Deployment(), current); err != nil {
 		return "", 0, nil, fmt.Errorf("%w: key %s: %w", ErrSealingKeyNotHeld, current.ID, err)
 	}
 
@@ -329,15 +368,60 @@ func RotateSealingKey(ctx context.Context, a *alloc.Allocator, ring sealing.Ring
 
 	ring.Expect(id, fp)
 
-	// EVERY DATA KEY IS RE-WRAPPED BEFORE THE LEDGER'S TRANSACTION BEGINS, which records
-	// the set only if the ledger still holds exactly what was read.
-	unnamed := func(err error) error {
-		return fmt.Errorf("key %s is written to %s and not named by the ledger: %w", id, sealing.Dir(identityDir), err)
+	n, err := rewrapAndCommit(ctx, a, ring, id, func(read []alloc.DataKey, rewrapped map[string]string) (int, error) {
+		return a.RotateSealingKey(ctx, current.ID, id, fp, by, read, rewrapped)
+	})
+	if err != nil {
+		return id, 0, []string{id}, fmt.Errorf("key %s is written to %s and not named by the ledger: %w", id,
+			sealing.Dir(identityDir), err)
 	}
 
+	return id, n, []string{id}, nil
+}
+
+// RotateToKMSSealingKey makes a key held in AWS KMS under keyARN current, re-wrapping
+// every data key under it, and answers its id and how many data keys moved. The
+// current key must be held here as the ledger recorded it, and the new one must answer
+// a probe from this host, before the ledger names it.
+func RotateToKMSSealingKey(ctx context.Context, a *alloc.Allocator, ring sealing.Ring, identityDir, keyARN,
+	by string,
+) (string, int, error) {
+	current, err := currentKey(ctx, a)
+	if err != nil {
+		return "", 0, err
+	}
+
+	if err := keyHeld(ctx, identityDir, ring.Deployment(), current); err != nil {
+		return "", 0, fmt.Errorf("%w: key %s: %w", ErrSealingKeyNotHeld, current.ID, err)
+	}
+
+	id, err := sealing.NewID()
+	if err != nil {
+		return "", 0, err
+	}
+
+	if err := probeKMSKey(ctx, kmsKeyService(), keyARN, ring.Deployment(), id); err != nil {
+		return "", 0, err
+	}
+
+	ring.ExpectRemote(id, keyARN)
+
+	n, err := rewrapAndCommit(ctx, a, ring, id, func(read []alloc.DataKey, rewrapped map[string]string) (int, error) {
+		return a.RotateToKMSSealingKey(ctx, current.ID, id, keyARN, by, read, rewrapped)
+	})
+
+	return id, n, err
+}
+
+// rewrapAndCommit re-wraps every data key under toID through ring, outside any ledger
+// transaction, then commits the set, which the ledger records only if it still holds
+// exactly what was read.
+func rewrapAndCommit(ctx context.Context, a *alloc.Allocator, ring sealing.Ring, toID string,
+	commit func([]alloc.DataKey, map[string]string) (int, error),
+) (int, error) {
 	read, err := a.SealingDataKeys(ctx)
 	if err != nil {
-		return id, 0, []string{id}, unnamed(err)
+		return 0, err
 	}
 
 	rewrapped := make(map[string]string, len(read))
@@ -345,21 +429,51 @@ func RotateSealingKey(ctx context.Context, a *alloc.Allocator, ring sealing.Ring
 	for i := range read {
 		dk := &read[i]
 
-		to, err := ring.RewrapDataKey(ctx, dataKeyPlace(*dk), dk.Wrapped, id)
+		to, err := ring.RewrapDataKey(ctx, dataKeyPlace(*dk), dk.Wrapped, toID)
 		if err != nil {
-			return id, 0, []string{id}, unnamed(fmt.Errorf("re-wrap data key %s from key %s: %w", dk.ID, dk.KeyID,
-				err))
+			return 0, fmt.Errorf("re-wrap data key %s from key %s: %w", dk.ID, dk.KeyID, err)
 		}
 
 		rewrapped[dk.ID] = to
 	}
 
-	n, err := a.RotateSealingKey(ctx, current.ID, id, fp, by, read, rewrapped)
-	if err != nil {
-		return id, 0, []string{id}, unnamed(err)
+	return commit(read, rewrapped)
+}
+
+// MintKMSSealingKey makes a key held in AWS KMS under keyARN the ledger's first, once
+// it answers a probe from this host, and answers the current key's id and whether this
+// call made it. A ledger that already has a current key answers it, proved held here,
+// as MintSealingKey does.
+func MintKMSSealingKey(ctx context.Context, a *alloc.Allocator, identityDir, deployment, keyARN, by string) (
+	string, bool, error,
+) {
+	current, err := currentKey(ctx, a)
+
+	switch {
+	case err == nil:
+		if herr := keyHeld(ctx, identityDir, deployment, current); herr != nil {
+			return current.ID, false, fmt.Errorf("%w: key %s: %w", ErrSealingKeyNotHeld, current.ID, herr)
+		}
+
+		return current.ID, false, nil
+	case !errors.Is(err, alloc.ErrNoSealingKey):
+		return "", false, err
 	}
 
-	return id, n, []string{id}, nil
+	id, err := sealing.NewID()
+	if err != nil {
+		return "", false, err
+	}
+
+	if err := probeKMSKey(ctx, kmsKeyService(), keyARN, deployment, id); err != nil {
+		return "", false, err
+	}
+
+	if err := a.RegisterKMSSealingKey(ctx, id, keyARN, by); err != nil {
+		return "", false, err
+	}
+
+	return id, true, nil
 }
 
 // prepareAttempts bounds how often DataKeyFor prepares a data key again after a
@@ -426,6 +540,15 @@ func RetireSealingKey(ctx context.Context, a *alloc.Allocator, identityDir, depl
 		return false, err
 	}
 
+	// A KEY IN KMS HAS NO FILE HERE: the ledger's proof is the whole retirement, and
+	// disabling the key, or scheduling its deletion, is the operator's, in AWS.
+	if keys, err := a.SealingKeys(ctx); err != nil {
+		return false, err
+	} else if i := slices.IndexFunc(keys, func(k alloc.SealingKey) bool { return k.ID == id }); i >= 0 &&
+		keys[i].Provider != alloc.SealingLocal {
+		return false, nil
+	}
+
 	fingerprints, err := LedgerFingerprints(ctx, a)
 	if err != nil {
 		return false, err
@@ -472,8 +595,11 @@ type SealingKeyFile struct {
 	// Held is nil when this host's file opens as the key the ledger recorded;
 	// otherwise why not: sealing.ErrKeyAbsent for a key no file holds,
 	// sealing.ErrKeyMismatch for a file holding another key, anything else a file
-	// that could not be read.
+	// that could not be read. For a key held in KMS it is the answer to a probe, once
+	// ProbeRemoteSealingKeys has asked, and nil until then: no file is expected here.
 	Held error
+	// Remote is a key held in a key-management service, not in a file.
+	Remote bool
 }
 
 // SealingKeysReport compares the ledger's registry with this host's key files.
@@ -535,6 +661,13 @@ func CompareSealingKeys(keys []alloc.SealingKey, identityDir, deployment string)
 
 	for i := range keys {
 		named[keys[i].ID] = true
+
+		if keys[i].Provider == alloc.SealingAWSKMS {
+			out.Keys = append(out.Keys, SealingKeyFile{Key: keys[i], Remote: true})
+
+			continue
+		}
+
 		out.Keys = append(out.Keys, SealingKeyFile{Key: keys[i], Held: heldAsRecorded(identityDir, deployment, keys[i])})
 	}
 
@@ -554,6 +687,33 @@ func CompareSealingKeys(keys []alloc.SealingKey, identityDir, deployment string)
 	return out, nil
 }
 
+// ProbeRemoteSealingKeys asks KMS whether this host can use each key the report says
+// is held there, a key retired included, and records its answer: what `key status`
+// and `billet check` say of a key no file holds.
+func ProbeRemoteSealingKeys(ctx context.Context, deployment string, r *SealingKeysReport) {
+	service := kmsKeyService()
+
+	for i := range r.Keys {
+		if k := &r.Keys[i]; k.Remote {
+			k.Held = probeKMSKey(ctx, service, k.Key.Ref, deployment, k.Key.ID)
+		}
+	}
+}
+
+// LocalSealingKeys is the keys a registry names that are files, the only ones a key
+// archive carries or a host installs.
+func LocalSealingKeys(keys []alloc.SealingKey) []alloc.SealingKey {
+	var out []alloc.SealingKey
+
+	for i := range keys {
+		if keys[i].Provider == alloc.SealingLocal || keys[i].Provider == "" {
+			out = append(out, keys[i])
+		}
+	}
+
+	return out
+}
+
 // ForeignOwnedKeys is the keys whose file is owned by another account than the key
 // directory that holds it: a file root wrote and never handed back, which root reads
 // and the service account, which owns the directory, cannot. A report run as root
@@ -563,7 +723,7 @@ func ForeignOwnedKeys(identityDir string, keys []SealingKeyFile) []string {
 
 	for i := range keys {
 		k := &keys[i]
-		if k.Held != nil {
+		if k.Held != nil || k.Remote {
 			continue
 		}
 
@@ -596,13 +756,16 @@ func ownerOf(info fs.FileInfo) int64 {
 
 // ArchiveSealingKeys writes a key archive of every key keys names, the registry of the
 // ledger it is to open (a backup's, read from the copy it archived), under parent,
-// beside a backup and never in it, each held to that registry's fingerprint, and
+// beside a backup and never in it, each held to that registry's fingerprint (a key held
+// in KMS is no file and is left out: it travels with nothing), and
 // answers its path, whether this run wrote it (false: the same set was already
 // archived there) and the retired keys it left out because no file holds them. A
 // registry that names no key has nothing to archive, answered as an empty path.
 func ArchiveSealingKeys(keys []alloc.SealingKey, identityDir, deployment, parent string, now time.Time) (string,
 	bool, []string, error,
 ) {
+	keys = LocalSealingKeys(keys)
+
 	if len(keys) == 0 {
 		return "", false, nil, nil
 	}

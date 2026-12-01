@@ -658,3 +658,68 @@ func TestARotationIsRefusedWhenItsDataKeysMoved(t *testing.T) {
 		})
 	}
 }
+
+const kmsKeyARN = "arn:aws:kms:us-west-2:000000000000:key/1234abcd-12ab-34cd-56ef-1234567890ab"
+
+// A KEY HELD IN KMS IS RECORDED BY ITS ARN AND NO FINGERPRINT, as a first key and as a
+// rotation's, and a reference that is not a KMS key's ARN, or a fingerprint billet
+// could not have computed, is refused.
+func TestAKeyHeldInKMSIsRecordedByItsARN(t *testing.T) {
+	a, _ := newWorkspaceAllocator(t)
+
+	id, err := sealing.NewID()
+	if err != nil {
+		t.Fatalf("NewID: %v", err)
+	}
+
+	for name, ref := range map[string]string{
+		"an alias":         "alias/billet",
+		"a bare id":        "1234abcd-12ab-34cd-56ef-1234567890ab",
+		"an alias's ARN":   "arn:aws:kms:us-west-2:000000000000:alias/billet",
+		"another service":  "arn:aws:s3:us-west-2:000000000000:key/x",
+		"no region":        "arn:aws:kms::000000000000:key/x",
+		"a control letter": kmsKeyARN + "\n",
+	} {
+		if err := a.RegisterKMSSealingKey(t.Context(), id, ref, "test"); !errors.Is(err, ErrSealingKeyRefused) {
+			t.Errorf("%s (%q): %v, want ErrSealingKeyRefused", name, ref, err)
+		}
+	}
+
+	if err := a.registerSealingKey(t.Context(), newSealingKey{id: id, provider: SealingAWSKMS, ref: kmsKeyARN,
+		fingerprint: strings.Repeat("a", 64)}, "test"); !errors.Is(err, ErrSealingKeyRefused) {
+		t.Errorf("a KMS key with a fingerprint: %v, want ErrSealingKeyRefused", err)
+	}
+
+	if err := a.registerSealingKey(t.Context(), newSealingKey{id: id, provider: SealingLocal, ref: kmsKeyARN,
+		fingerprint: strings.Repeat("a", 64)}, "test"); !errors.Is(err, ErrSealingKeyRefused) {
+		t.Errorf("a local key whose reference is not its id: %v, want ErrSealingKeyRefused", err)
+	}
+
+	if err := a.RegisterKMSSealingKey(t.Context(), id, kmsKeyARN, "test"); err != nil {
+		t.Fatalf("RegisterKMSSealingKey: %v", err)
+	}
+
+	keys, err := a.SealingKeys(t.Context())
+	if err != nil || len(keys) != 1 || keys[0].Provider != SealingAWSKMS || keys[0].Ref != kmsKeyARN ||
+		keys[0].Fingerprint != "" || keys[0].State != SealingKeyCurrent {
+		t.Fatalf("the registry holds %+v, %v; want one current KMS key by its ARN", keys, err)
+	}
+
+	// A ROTATION TO ANOTHER KEY IN KMS records it the same way.
+	next, err := sealing.NewID()
+	if err != nil {
+		t.Fatalf("NewID: %v", err)
+	}
+
+	other := strings.Replace(kmsKeyARN, "1234abcd", "ffffffff", 1)
+
+	if _, err := a.RotateToKMSSealingKey(t.Context(), id, next, other, "test", nil, map[string]string{}); err != nil {
+		t.Fatalf("RotateToKMSSealingKey: %v", err)
+	}
+
+	keys, err = a.SealingKeys(t.Context())
+	if err != nil || len(keys) != 2 || keys[1].ID != next || keys[1].Provider != SealingAWSKMS ||
+		keys[1].Ref != other || keys[0].State != SealingKeyPrevious {
+		t.Errorf("after the rotation the registry holds %+v, %v", keys, err)
+	}
+}

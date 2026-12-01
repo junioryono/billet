@@ -1053,11 +1053,13 @@ func reportSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, a *
 		return
 	}
 
-	if err := app.SealingKeysHere(cfg); err != nil {
-		fmt.Fprintf(env.Stdout, "secrets  WARN the ledger names %d sealing keys, and none opens here: %v\n",
-			len(keys), err)
+	if local := app.LocalSealingKeys(keys); len(local) > 0 {
+		if err := app.SealingKeysHere(cfg); err != nil {
+			fmt.Fprintf(env.Stdout, "secrets  WARN the ledger names %d sealing key files, and none opens here: %v\n",
+				len(local), err)
 
-		return
+			return
+		}
 	}
 
 	deployment, found, err := state.PeekDeploymentID(cfg.Server.IdentityDir)
@@ -1075,6 +1077,9 @@ func reportSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, a *
 		fmt.Fprintf(env.Stdout, "secrets  could not list this host's key files beside the ledger's: %v\n", err)
 	}
 
+	// A KEY HELD IN KMS IS ASKED, never looked for as a file.
+	app.ProbeRemoteSealingKeys(ctx, deployment, &report)
+
 	missing := report.Missing()
 	foreign := app.ForeignOwnedKeys(cfg.Server.IdentityDir, report.Keys)
 
@@ -1090,6 +1095,14 @@ func reportSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, a *
 
 	for i := range missing {
 		k := &missing[i]
+
+		if k.Remote {
+			fmt.Fprintf(env.Stdout, "secrets  WARN key %s (%s), held in AWS KMS as %s, does not answer from this "+
+				"host, so nothing sealed under it opens here: %v\n", k.Key.ID, k.Key.State, k.Key.Ref, k.Held)
+
+			continue
+		}
+
 		why := "unreadable: " + k.Held.Error()
 
 		switch {
