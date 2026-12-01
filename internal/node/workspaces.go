@@ -453,8 +453,16 @@ func workspaceSpec(name string, cmd nodeapi.WorkspaceCommand) (provider.Spec, er
 		PreviewPorts: slices.Clone(cmd.Network.PreviewPorts),
 	}
 
+	for _, p := range cmd.Network.Previews {
+		ws.PreviewURLs = append(ws.PreviewURLs, provider.PreviewURL{Port: p.Port, URL: p.URL})
+	}
+
 	if err := ws.CheckPreviewPorts(); err != nil {
 		return provider.Spec{}, fmt.Errorf("the workspace's preview ports: %w", err)
+	}
+
+	if err := ws.CheckPreviewURLs(); err != nil {
+		return provider.Spec{}, fmt.Errorf("the workspace's preview URLs: %w", err)
 	}
 
 	return provider.Spec{

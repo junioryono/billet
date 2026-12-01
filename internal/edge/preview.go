@@ -181,6 +181,13 @@ type previews struct {
 	// inflight is each parent session's hand-offs being authorised now, counted with its
 	// codes against previewPerParent.
 	inflight map[string]int
+	// tickets is the application sign-ins on their way through a provider, by the hash of
+	// the ticket each carries as its state; ticketsInflight each parent session's being
+	// started now, and ticketsReserved every session's, counted with the tickets against
+	// previewPerParent and previewHeld.
+	tickets         map[string]*brokerTicket
+	ticketsInflight map[string]int
+	ticketsReserved int
 }
 
 // underPreviewDomain says host is the preview domain or a name under it.
@@ -276,6 +283,13 @@ func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request, host stri
 	ps, ok := s.previewSessionFor(r, host)
 	if !ok {
 		s.toAuthorize(w, r, host)
+
+		return
+	}
+
+	// AN APPLICATION'S SIGN-IN STARTS HERE, the edge's own path, never the guest's.
+	if r.URL.Path == brokerStartPath {
+		s.brokerStart(w, r, ps, host, port, workspace)
 
 		return
 	}
@@ -1335,6 +1349,12 @@ func (s *Server) reapPreviews(now time.Time) {
 	for h, c := range s.previews.codes {
 		if !now.Before(c.expires) {
 			delete(s.previews.codes, h)
+		}
+	}
+
+	for h, t := range s.previews.tickets {
+		if !now.Before(t.expires) {
+			delete(s.previews.tickets, h)
 		}
 	}
 

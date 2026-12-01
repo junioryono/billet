@@ -128,8 +128,10 @@ type record struct {
 	workspace, volume string
 	// image is what it booted, which its host's fingerprint is for.
 	image string
-	// previews are a workspace VMM's preview ports, the only ones DialWorkspace reaches.
-	previews []uint16
+	// previews are a workspace VMM's preview ports, the only ones DialWorkspace reaches,
+	// and previewURLs what its guest was told each one's URL is.
+	previews    []uint16
+	previewURLs []provider.PreviewURL
 }
 
 // Provider is the simulated backend for one deployment.
