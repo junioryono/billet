@@ -106,3 +106,15 @@ func TestOnMacOSTheOnlyZombieLeaderIsSeen(t *testing.T) {
 		t.Errorf("the sleeper exited 0, not by the kill")
 	}
 }
+
+// A VOLUME THAT KEEPS ITS OWNERS IS ONE THE CHECK OF OP TRUSTS, and one that cannot be
+// asked is not: the root volume keeps them, a path that is not there cannot say.
+func TestOnMacOSOnlyAVolumeThatKeepsItsOwnersIsTrusted(t *testing.T) {
+	if !ownershipHonoured("/") {
+		t.Error("the root volume was taken for one that ignores its owners")
+	}
+
+	if ownershipHonoured("/nonexistent/billet/op") {
+		t.Error("a volume that cannot be asked was trusted")
+	}
+}
