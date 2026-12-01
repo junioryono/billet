@@ -195,6 +195,32 @@ type Runner struct {
 	// Max bounds a value, and must be set, at most 64 MiB; a read past it is
 	// ErrTooLarge.
 	Max int
+
+	// hooks are this runner's alone, for a test; nil is the real cleanup.
+	hooks *hooks
+}
+
+// hooks let a test make one read give up on op's group, and hold the supervisor it
+// then starts as it begins.
+type hooks struct {
+	untilAlone  func(pgid int, deadline time.Time) bool
+	supervising func()
+}
+
+func (r Runner) untilAlone(pgid int, deadline time.Time) bool {
+	if r.hooks != nil && r.hooks.untilAlone != nil {
+		return r.hooks.untilAlone(pgid, deadline)
+	}
+
+	return killUntilAlone(pgid, deadline)
+}
+
+func (r Runner) supervising() func() {
+	if r.hooks != nil && r.hooks.supervising != nil {
+		return r.hooks.supervising
+	}
+
+	return func() {}
 }
 
 // defaultTimeout bounds one read of 1Password.
@@ -362,8 +388,8 @@ func (r Runner) run(ctx context.Context, tok Token, ref Reference, home string) 
 	// again while op's being unreaped keeps the group's id its own. A group not left
 	// with op alone is not reaped here, which would free its id with a member in it:
 	// a supervisor of its own goes on killing it, and reaps op only once it is alone.
-	if !untilAlone(cmd.Process.Pid, cleanup) {
-		go supervise(cmd)
+	if !r.untilAlone(cmd.Process.Pid, cleanup) {
+		go supervise(cmd, r.supervising())
 		out.clear()
 
 		return nil, ErrUnread
@@ -415,20 +441,12 @@ const superviseFor = 10 * time.Minute
 
 // supervise goes on killing op's group until op is alone in it, or superviseFor has
 // passed, and then reaps op: the only waiter op has once a read gave up on it.
-func supervise(cmd *exec.Cmd) {
+func supervise(cmd *exec.Cmd, supervising func()) {
 	supervising()
 	killUntilAlone(cmd.Process.Pid, time.Now().Add(superviseFor))
 
 	_ = cmd.Wait() //nolint:errcheck // nothing waits on this answer; the read already withheld its value.
 }
-
-// untilAlone is killUntilAlone, as the read calls it before the reap; a test makes
-// it give up, to prove the supervisor then owns op.
-var untilAlone = killUntilAlone
-
-// supervising is called as a supervisor begins; a test holds it there, to prove the
-// read returned without waiting on it.
-var supervising = func() {}
 
 // errUnreaped is an op the reap did not see end.
 var errUnreaped = errors.New("onepassword: op did not end once it was killed")

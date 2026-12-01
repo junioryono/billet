@@ -437,62 +437,51 @@ func TestOpLeadsASessionOfItsOwn(t *testing.T) {
 func TestAGroupTheReadGivesUpOnIsLeftToASupervisor(t *testing.T) {
 	path, dir := fakeOp(t, `echo $$ > '$DIR/pid'; printf value`)
 
-	var calls atomic.Int32
+	// THIS READ'S OWN HOOKS: it gives up on op's group once, and holds the supervisor
+	// it starts as it begins, released on every path, so no other read sees them.
+	var (
+		calls atomic.Int32
+		once  sync.Once
+	)
 
-	was := untilAlone
-	untilAlone = func(pgid int, deadline time.Time) bool {
-		if calls.Add(1) == 1 {
-			return false
-		}
-
-		return was(pgid, deadline)
-	}
-
-	// THE SUPERVISOR IS HELD AS IT BEGINS: the read must answer without waiting on it.
-	// Released on every path, the hooks are put back only once nothing can read them:
-	// after the read answered and, had it started one, the supervisor began.
-	hold, started, answered := make(chan struct{}), make(chan struct{}), make(chan error, 1)
-
-	var once sync.Once
-
+	hold, started := make(chan struct{}), make(chan struct{})
 	release := func() { once.Do(func() { close(hold) }) }
 
-	wasSupervising := supervising
-	supervising = func() {
-		close(started)
-		<-hold
+	t.Cleanup(release)
+
+	r := Runner{Path: path, Max: 64, hooks: &hooks{
+		untilAlone: func(pgid int, deadline time.Time) bool {
+			if calls.Add(1) == 1 {
+				return false
+			}
+
+			return killUntilAlone(pgid, deadline)
+		},
+		supervising: func() {
+			close(started)
+			<-hold
+		},
+	}}
+
+	type answer struct {
+		bytes bool
+		err   error
 	}
 
-	t.Cleanup(func() {
-		release()
-
-		select {
-		case <-started:
-			untilAlone, supervising = was, wasSupervising
-		case <-time.After(30 * time.Second):
-			// A HOOK THAT MAY STILL BE READ IS LEFT AS IT IS: the test has failed.
-		}
-	})
-
-	read := make(chan struct{})
+	answered := make(chan answer, 1)
 
 	go func() {
-		defer close(read)
-
-		got, err := Runner{Path: path, Max: 64}.Read(t.Context(), tok(t), field)
-		if err == nil && got != nil {
-			err = errors.New("a value was answered")
-		}
-
-		answered <- err
+		got, err := r.Read(t.Context(), tok(t), field)
+		answered <- answer{bytes: got != nil, err: err}
 	}()
 
 	limit := time.After(30 * time.Second)
 
 	select {
-	case err := <-answered:
-		if !errors.Is(err, ErrUnread) {
-			t.Fatalf("a read that gave up on op's group: %v; want ErrUnread", err)
+	case a := <-answered:
+		if a.bytes || !errors.Is(a.err, ErrUnread) {
+			t.Fatalf("a read that gave up on op's group answered bytes %v and %v; want no bytes and ErrUnread",
+				a.bytes, a.err)
 		}
 	case <-limit:
 		t.Fatal("the read waited on its supervisor")
@@ -504,7 +493,6 @@ func TestAGroupTheReadGivesUpOnIsLeftToASupervisor(t *testing.T) {
 		t.Fatal("the read gave up on op's group and started no supervisor")
 	}
 
-	<-read
 	release()
 
 	// REAPED, not merely killed: a zombie still answers a signal that sends nothing,
