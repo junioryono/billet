@@ -24,6 +24,8 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **The agent trusts a registry mirror's authority for that mirror alone (#543).**
 - **The guest carries billet itself, for the build caches (#226).**
 - **The browser engine's unit is in every image, wanted by nothing, and its Chrome is the licensed component (#1021, ADR-042).**
+- **The template's GitHub API lookups carry the build's token, to api.github.com alone, from a tmpfs that never reaches the image (#993).**
+- **A step the PowerShell Gallery can fail is retried, and only from where it started (#993).**
 
 ### The kernel and the gates: [references/kernel-and-gates.md](references/kernel-and-gates.md)
 
@@ -35,6 +37,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **The gate refuses an image that ships a tool without the license text the tool's license asks for (#584).**
 - **The source manifest is written while apt still has its lists, and the gate holds it to exactly what dpkg installed (#584).**
 - **Every guest release carries the corresponding source of what it redistributes under a GNU license, fetched at each exact version from where that version is kept (ADR-019).**
+- **The source fetch ends by a deadline, and names what it was still fetching (#993).**
 - **Two halves of a gate before an image is published.**
 
 ### Publication, verification and pulling: [references/publication-and-pull.md](references/publication-and-pull.md)
