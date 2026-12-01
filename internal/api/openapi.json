@@ -38,6 +38,45 @@
         ],
         "type": "object"
       },
+      "api.DeclareSecretBody": {
+        "additionalProperties": false,
+        "description": "DeclareSecretBody declares one name a scope's workspaces receive, with no value.",
+        "properties": {
+          "confirm": {
+            "description": "Confirm accepts a path a tool executes or reads on entry.",
+            "type": "boolean"
+          },
+          "env": {
+            "description": "Env or File, exactly one, is what the value becomes.",
+            "type": "string"
+          },
+          "file": {
+            "type": "string"
+          },
+          "repositories": {
+            "description": "Repositories are the repositories an owner's secret reaches, owner/name each, all in one organisation.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "repository": {
+            "description": "Repository names a repository secret's repository, owner/name.",
+            "type": "string"
+          },
+          "scope": {
+            "description": "Scope is owner (the caller's own) or repository.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "scope"
+        ],
+        "type": "object"
+      },
       "api.ErrorBody": {
         "additionalProperties": false,
         "description": "ErrorBody is what was refused and why. Code is one word a program reads; Message is billet's own words for a person, and never quotes what a request, GitHub or a guest wrote.",
@@ -222,6 +261,142 @@
         "required": [
           "owners",
           "repositories"
+        ],
+        "type": "object"
+      },
+      "api.SecretDeclaration": {
+        "additionalProperties": false,
+        "description": "SecretDeclaration is one declaration as the API answers it: what a workspace receives and the state of its value, never the value.",
+        "properties": {
+          "confirmed": {
+            "type": "boolean"
+          },
+          "declared_at": {
+            "type": "string"
+          },
+          "declared_by": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "removed_at": {
+            "type": "string"
+          },
+          "repositories": {
+            "description": "Repositories are the repositories an owner's secret reaches, on a read of one declaration.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "repository": {
+            "description": "Repository is a repository secret's owner/name, as GitHub spelled it when it was declared.",
+            "type": "string"
+          },
+          "scope": {
+            "description": "Scope is owner or repository.",
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "stale_reason": {
+            "type": "string"
+          },
+          "target": {
+            "description": "Target is env or file, and Name the variable or the path.",
+            "type": "string"
+          },
+          "value_at": {
+            "type": "string"
+          },
+          "value_state": {
+            "description": "ValueState is unset, current or stale.",
+            "type": "string"
+          },
+          "version": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "confirmed",
+          "declared_at",
+          "declared_by",
+          "id",
+          "name",
+          "scope",
+          "source",
+          "target",
+          "value_state",
+          "version"
+        ],
+        "type": "object"
+      },
+      "api.SecretList": {
+        "additionalProperties": false,
+        "description": "SecretList is the declarations the caller may see for one repository: their own in its organisation, and the repository's when GitHub says they are its admin.",
+        "properties": {
+          "repository_admin": {
+            "description": "RepositoryAdmin says GitHub proved the caller the repository's admin, so its own declarations are among Secrets.",
+            "type": "boolean"
+          },
+          "secrets": {
+            "items": {
+              "$ref": "#/components/schemas/api.SecretDeclaration"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "repository_admin",
+          "secrets"
+        ],
+        "type": "object"
+      },
+      "api.SecretRepositoriesBody": {
+        "additionalProperties": false,
+        "description": "SecretRepositoriesBody replaces the repositories an owner's secret reaches.",
+        "properties": {
+          "repositories": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "repositories"
+        ],
+        "type": "object"
+      },
+      "api.SecretValueBody": {
+        "additionalProperties": false,
+        "description": "SecretValueBody is a declaration's next value.",
+        "properties": {
+          "encoding": {
+            "description": "Encoding is text (the default) or base64, for a file whose bytes are not text.",
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "value"
         ],
         "type": "object"
       },
@@ -2959,6 +3134,591 @@
           }
         },
         "summary": "One job's record"
+      }
+    },
+    "/api/v1/secrets": {
+      "get": {
+        "operationId": "listSecrets",
+        "parameters": [
+          {
+            "description": "owner/name",
+            "in": "query",
+            "name": "repository",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.SecretList"
+                }
+              }
+            },
+            "description": "The workspace secrets the caller may see for a repository: their own in its organisation, and the repository's when GitHub says they are its admin; never a value"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not one this route understands"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request carries no authentication the control plane accepts"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not allowed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "nothing the caller may see is there"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "this control plane does not offer what was asked"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "who the caller is, what they may see, or what they asked for could not be read just now"
+          }
+        },
+        "summary": "The workspace secrets the caller may see for a repository: their own in its organisation, and the repository's when GitHub says they are its admin; never a value"
+      },
+      "post": {
+        "operationId": "declareSecret",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/api.DeclareSecretBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.SecretDeclaration"
+                }
+              }
+            },
+            "description": "Declare a name the caller's own workspaces, or a repository's, receive; with no value yet"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not one this route understands"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request carries no authentication the control plane accepts"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not allowed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "nothing the caller may see is there"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "what was asked conflicts with where the thing it names is, or with what the control plane holds"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "this control plane does not offer what was asked"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "who the caller is, what they may see, or what they asked for could not be read just now"
+          }
+        },
+        "summary": "Declare a name the caller's own workspaces, or a repository's, receive; with no value yet"
+      }
+    },
+    "/api/v1/secrets/{id}": {
+      "delete": {
+        "operationId": "removeSecret",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.SecretDeclaration"
+                }
+              }
+            },
+            "description": "Remove a workspace secret and erase its value"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not one this route understands"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request carries no authentication the control plane accepts"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not allowed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "nothing the caller may see is there"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "what was asked conflicts with where the thing it names is, or with what the control plane holds"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "this control plane does not offer what was asked"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "who the caller is, what they may see, or what they asked for could not be read just now"
+          }
+        },
+        "summary": "Remove a workspace secret and erase its value"
+      },
+      "get": {
+        "operationId": "getSecret",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.SecretDeclaration"
+                }
+              }
+            },
+            "description": "One workspace secret's declaration, never its value"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not one this route understands"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request carries no authentication the control plane accepts"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not allowed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "nothing the caller may see is there"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "this control plane does not offer what was asked"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "who the caller is, what they may see, or what they asked for could not be read just now"
+          }
+        },
+        "summary": "One workspace secret's declaration, never its value"
+      }
+    },
+    "/api/v1/secrets/{id}/repositories": {
+      "put": {
+        "operationId": "setSecretRepositories",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/api.SecretRepositoriesBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.SecretDeclaration"
+                }
+              }
+            },
+            "description": "Replace the repositories the caller's own secret reaches"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not one this route understands"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request carries no authentication the control plane accepts"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not allowed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "nothing the caller may see is there"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "what was asked conflicts with where the thing it names is, or with what the control plane holds"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "this control plane does not offer what was asked"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "who the caller is, what they may see, or what they asked for could not be read just now"
+          }
+        },
+        "summary": "Replace the repositories the caller's own secret reaches"
+      }
+    },
+    "/api/v1/secrets/{id}/value": {
+      "put": {
+        "operationId": "setSecretValue",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/api.SecretValueBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.SecretDeclaration"
+                }
+              }
+            },
+            "description": "Seal the next version of a workspace secret's value"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not one this route understands"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request carries no authentication the control plane accepts"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not allowed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "nothing the caller may see is there"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "what was asked conflicts with where the thing it names is, or with what the control plane holds"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "this control plane does not offer what was asked"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "who the caller is, what they may see, or what they asked for could not be read just now"
+          }
+        },
+        "summary": "Seal the next version of a workspace secret's value"
       }
     },
     "/api/v1/session": {

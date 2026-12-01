@@ -1129,6 +1129,7 @@ linters:
             - github.com/junioryono/billet/internal/jobrecord$
             - github.com/junioryono/billet/internal/webauth$
             - github.com/junioryono/billet/internal/workspace$
+            - github.com/junioryono/billet/internal/workspacesecret$
 
         # MCP'S TOOLS ARE THE API'S OPERATIONS (#517). internal/mcp turns a tool call
         # into a call of the API's WorkspaceOps for the request's grant, through the

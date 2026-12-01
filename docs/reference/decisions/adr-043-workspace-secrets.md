@@ -30,6 +30,13 @@ A workspace receives the union for its owner and repository, a narrower scope wi
 - **An organisation's admin: nobody yet.** Nothing the workspaces App holds proves one (measured 2026-11-30: the membership read is refused, the member check redirects, and the admin listing answers an empty list, which billet reads as could-not-tell and never as no). Organisation-scoped declarations are refused, naming that answer, until a proof exists. Adding `members: read` to the workspaces App's exact permission set was weighed and not taken.
 - **An operator** on the controller host may declare at an owner's or a repository's scope through `billet workspaces secrets`, recorded in the audit as `operator <name>` and said plainly to be unproved by GitHub. An operator already holds the ledger and the use of its sealing keys, so this adds no power; it is how a deployment that runs no edge loads its secrets.
 
+Through the edge's API (`/api/v1/secrets`), the person is the one GitHub's id in their session names, never a login the request carries, and every proof is by GitHub's ids:
+- **What grants is proved before it is recorded**, and could-not-tell refuses with 503: a repository's declaration, value and removal each prove its admin again; an owner's declaration proves every repository it reaches, and a change to its reach proves only the repositories it adds. One request names at most 16 repositories, so one person cannot spend an installation's rate limit on a single call.
+- **What only narrows an owner's own needs ownership alone**: removing it, or narrowing its reach. Setting an owner's value needs ownership alone too, because it reaches only the owner's own workspaces, each of which proves the owner may write to its repository when it is created or resumed, and again at every delivery (stage 4).
+- **A token billet minted is refused on every secret route.** It was approved for a person's workspaces, and a secret's writer runs code in every workspace that receives it.
+- **Another person's secret, and a repository's whose admin GitHub does not say the caller is, are answered as none.** A refusal GitHub's answer decided is recorded in the audit with the name and the scope the rules accepted; a request the rules refuse is refused before GitHub is asked and records nothing, so nobody can grow the record by naming arbitrary repositories.
+- **A repository is named as GitHub spells it** when it is declared, and resolved again by that name for every later proof; one renamed since answers could-not-tell until an operator removes its secrets with `billet workspaces secrets remove`.
+
 ### What is refused whoever declares
 
 One set of rules, in `internal/workspacesecret`, which a declaration and a delivery both apply:
@@ -67,6 +74,7 @@ Guaranteed, each by a check that refuses rather than proceeds:
 Not guaranteed, and said so:
 - A writer of the live ledger is trusted for who receives what; a rollback of a value and its ciphertext together is not detected.
 - Stage 1 refuses nothing a user can reach: `server.workspaces` is refused by config, so the store is exercised by tests until stage 2's declarations.
+- A value set through the API passes through the edge's JSON decoder, whose copy of it is a Go string that is not cleared; it lives in the control plane's memory until it is collected.
 
 ### What this does not do, said plainly
 

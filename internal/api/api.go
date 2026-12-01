@@ -111,6 +111,33 @@ func Routes() []Route {
 			Summary:  "Record a request to resume one of the caller's suspended workspaces",
 			Response: WorkspaceResponse{}, PathParameter: "id", Status: http.StatusAccepted,
 			Refusals: []int{http.StatusNotFound, http.StatusConflict, http.StatusNotImplemented}},
+		{Method: http.MethodGet, Pattern: "/api/v1/secrets", OperationID: "listSecrets",
+			Summary: "The workspace secrets the caller may see for a repository: their own in its organisation, " +
+				"and the repository's when GitHub says they are its admin; never a value",
+			Response: SecretList{}, Parameters: []Parameter{{Name: "repository", Description: "owner/name"}},
+			Refusals: []int{http.StatusBadRequest, http.StatusForbidden, http.StatusNotFound,
+				http.StatusNotImplemented}},
+		{Method: http.MethodPost, Pattern: "/api/v1/secrets", OperationID: "declareSecret",
+			Summary:  "Declare a name the caller's own workspaces, or a repository's, receive; with no value yet",
+			Response: SecretDeclaration{}, Status: http.StatusCreated, Request: DeclareSecretBody{},
+			Refusals: []int{http.StatusBadRequest, http.StatusForbidden, http.StatusNotFound, http.StatusConflict,
+				http.StatusNotImplemented}},
+		{Method: http.MethodGet, Pattern: "/api/v1/secrets/{id}", OperationID: "getSecret",
+			Summary: "One workspace secret's declaration, never its value", Response: SecretDeclaration{},
+			PathParameter: "id", Refusals: []int{http.StatusNotFound, http.StatusNotImplemented}},
+		{Method: http.MethodDelete, Pattern: "/api/v1/secrets/{id}", OperationID: "removeSecret",
+			Summary: "Remove a workspace secret and erase its value", Response: SecretDeclaration{},
+			PathParameter: "id", Refusals: []int{http.StatusNotFound, http.StatusConflict, http.StatusNotImplemented}},
+		{Method: http.MethodPut, Pattern: "/api/v1/secrets/{id}/value", OperationID: "setSecretValue",
+			Summary: "Seal the next version of a workspace secret's value", Response: SecretDeclaration{},
+			PathParameter: "id", Request: SecretValueBody{},
+			Refusals: []int{http.StatusBadRequest, http.StatusNotFound, http.StatusConflict,
+				http.StatusNotImplemented}},
+		{Method: http.MethodPut, Pattern: "/api/v1/secrets/{id}/repositories", OperationID: "setSecretRepositories",
+			Summary: "Replace the repositories the caller's own secret reaches", Response: SecretDeclaration{},
+			PathParameter: "id", Request: SecretRepositoriesBody{},
+			Refusals: []int{http.StatusBadRequest, http.StatusForbidden, http.StatusNotFound, http.StatusConflict,
+				http.StatusNotImplemented}},
 	}
 }
 
@@ -118,14 +145,15 @@ func Routes() []Route {
 type API struct {
 	jobs       Jobs
 	workspaces *WorkspaceOps
+	secrets    *SecretOps
 	now        func() time.Time
 	// cursors seals the list's cursors under a key this process drew.
 	cursors cipher.AEAD
 }
 
-// New is the API over jobs and, when ws is not nil, a person's own workspaces, on
-// clock now.
-func New(jobs Jobs, ws Workspaces, now func() time.Time) (*API, error) {
+// New is the API over jobs and, when ws is not nil, a person's own workspaces, and
+// when secrets is not nil, workspace secrets, on clock now.
+func New(jobs Jobs, ws Workspaces, secrets Secrets, now func() time.Time) (*API, error) {
 	key := make([]byte, 32)
 	if _, err := rand.Read(key); err != nil {
 		return nil, fmt.Errorf("api: draw the cursor key: %w", err)
@@ -141,7 +169,8 @@ func New(jobs Jobs, ws Workspaces, now func() time.Time) (*API, error) {
 		return nil, fmt.Errorf("api: the cursor key: %w", err)
 	}
 
-	return &API{jobs: jobs, workspaces: NewWorkspaceOps(ws), now: now, cursors: aead}, nil
+	return &API{jobs: jobs, workspaces: NewWorkspaceOps(ws), secrets: NewSecretOps(secrets), now: now,
+		cursors: aead}, nil
 }
 
 // Workspaces is the operations on a person's own workspaces, which MCP's tools
@@ -192,6 +221,12 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	mux.HandleFunc("POST /api/v1/workspaces/{id}/fork", on(a.forkWorkspace))
 	mux.HandleFunc("POST /api/v1/workspaces/{id}/suspend", on(a.requestWorkspace(ops.Suspend)))
 	mux.HandleFunc("POST /api/v1/workspaces/{id}/resume", on(a.requestWorkspace(ops.Resume)))
+	mux.HandleFunc("GET /api/v1/secrets", on(a.listSecrets))
+	mux.HandleFunc("POST /api/v1/secrets", on(a.declareSecret))
+	mux.HandleFunc("GET /api/v1/secrets/{id}", on(a.getSecret))
+	mux.HandleFunc("DELETE /api/v1/secrets/{id}", on(a.removeSecret))
+	mux.HandleFunc("PUT /api/v1/secrets/{id}/value", on(a.setSecretValue))
+	mux.HandleFunc("PUT /api/v1/secrets/{id}/repositories", on(a.setSecretRepositories))
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		WriteError(w, http.StatusNotFound, CodeNotFound, apiwire.NoSuchRoute)
 	})

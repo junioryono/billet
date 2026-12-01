@@ -165,6 +165,43 @@ func (a *WorkspaceAccess) ProveOwner(ctx context.Context, repository string, own
 	return err
 }
 
+// ResolveRef names a repository by GitHub's ids, read by its owner/name through the
+// App serving it. It proves nothing about anyone's access.
+func (a *WorkspaceAccess) ResolveRef(ctx context.Context, repository string) (github.RepositoryRef, error) {
+	tokens, err := a.tokensFor(repository)
+	if err != nil {
+		return github.RepositoryRef{}, err
+	}
+
+	return tokens.ResolveRepository(ctx, repository)
+}
+
+// ProveAdmin proves the user by GitHub's id an admin of the repository ref names.
+func (a *WorkspaceAccess) ProveAdmin(ctx context.Context, ref github.RepositoryRef, userID int64) error {
+	tokens, err := a.tokensFor(ref.FullName)
+	if err != nil {
+		return err
+	}
+
+	_, err = tokens.ProveRepositoryAdmin(ctx, github.WorkspaceRequest{Repository: ref.FullName,
+		RepositoryID: ref.ID, OrgID: ref.OwnerID, UserID: userID})
+
+	return err
+}
+
+// ProveWriter proves the user by GitHub's id may write to the repository ref names.
+func (a *WorkspaceAccess) ProveWriter(ctx context.Context, ref github.RepositoryRef, userID int64) error {
+	tokens, err := a.tokensFor(ref.FullName)
+	if err != nil {
+		return err
+	}
+
+	_, err = tokens.ProveWriteAccess(ctx, github.WorkspaceRequest{Repository: ref.FullName,
+		RepositoryID: ref.ID, OrgID: ref.OwnerID, UserID: userID})
+
+	return err
+}
+
 // Mint proves a workspace's owner may still write and mints its repository token,
 // what a launch puts in the guest's metadata and every renewal replaces there
 // before github.RepositoryTokenRenewal is left on the last.

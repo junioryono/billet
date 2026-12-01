@@ -417,7 +417,8 @@ func (s *Server) Handler() http.Handler {
 }
 
 // maxRequestBody bounds what the edge reads of a request: none of its routes
-// takes more than a small form.
+// takes more than a small form, but the few the API says read more
+// (api.BodyLimit: a workspace secret's value).
 const maxRequestBody = 64 << 10
 
 // guarded is every response's headers and every request's bound.
@@ -434,7 +435,12 @@ func (s *Server) guarded(next http.Handler) http.Handler {
 		if s.opts.Secure {
 			h.Set("Strict-Transport-Security", "max-age=31536000")
 		}
-		r.Body = http.MaxBytesReader(w, r.Body, maxRequestBody)
+		limit := int64(maxRequestBody)
+		if n := api.BodyLimit(r.Method, r.URL.Path); n > limit {
+			limit = n
+		}
+
+		r.Body = http.MaxBytesReader(w, r.Body, limit)
 
 		next.ServeHTTP(w, r)
 	})

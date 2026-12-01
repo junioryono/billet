@@ -192,7 +192,7 @@ func edgeOptions(cfg *config.Config, a *alloc.Allocator, steering Steering, gete
 		return edge.Options{}, err
 	}
 
-	served, err := api.New(&edgeJobs{a: a, priors: newPriorsCache(a)}, workspaces, time.Now)
+	served, err := api.New(&edgeJobs{a: a, priors: newPriorsCache(a)}, workspaces, newEdgeSecrets(cfg, a), time.Now)
 	if err != nil {
 		return edge.Options{}, err
 	}
