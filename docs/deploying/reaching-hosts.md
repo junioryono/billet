@@ -37,14 +37,14 @@ Because those defaults are easy to get wrong, they are provisioned as a module:
 
 ```hcl
 module "converge" {
-  source = "github.com/junioryono/billet//terraform/modules/converge-aws-ssm?ref=main"
+  source = "github.com/billet-dev/billet//terraform/modules/converge-aws-ssm?ref=main"
 
   name              = "billet-converge"
   github_repository = "your-org/your-infra-repo"
 }
 ```
 
-It creates the hybrid activation and its IAM role, the transfer bucket with versioning suspended and public access blocked, a policy limited to the operations the plugin performs on this deployment's nodes, and a GitHub OIDC role so CI needs no long-lived keys. The OIDC trust matches an exact subject (`repo:<repo>:ref:refs/heads/main` by default), because a wildcard would admit any pull-request job in the repository and this role reads the bucket the key transits; an environment subject does not close that, since GitHub emits it for any job that references an environment. Your hosts are not EC2 instances, so each registers its SSM agent against the hybrid activation; the [module's README](https://github.com/junioryono/billet/tree/main/terraform/modules/converge-aws-ssm) has the registration command and the inventory variables.
+It creates the hybrid activation and its IAM role, the transfer bucket with versioning suspended and public access blocked, a policy limited to the operations the plugin performs on this deployment's nodes, and a GitHub OIDC role so CI needs no long-lived keys. The OIDC trust matches an exact subject (`repo:<repo>:ref:refs/heads/main` by default), because a wildcard would admit any pull-request job in the repository and this role reads the bucket the key transits; an environment subject does not close that, since GitHub emits it for any job that references an environment. Your hosts are not EC2 instances, so each registers its SSM agent against the hybrid activation; the [module's README](https://github.com/billet-dev/billet/tree/main/terraform/modules/converge-aws-ssm) has the registration command and the inventory variables.
 
 ## Route C: Cloudflare Tunnel
 
@@ -54,7 +54,7 @@ You must own a domain on Cloudflare, because the tunnel is addressed by hostname
 
 ```hcl
 module "converge" {
-  source = "github.com/junioryono/billet//terraform/modules/converge-cloudflare?ref=main"
+  source = "github.com/billet-dev/billet//terraform/modules/converge-cloudflare?ref=main"
 
   account_id = var.cloudflare_account_id
   zone_id    = var.cloudflare_zone_id
@@ -74,7 +74,7 @@ Cloudflare documents the mechanism for headless Linux: `mdm.xml` with `auth_clie
 
 ```hcl
 module "converge" {
-  source = "github.com/junioryono/billet//terraform/modules/converge-cloudflare-warp?ref=main"
+  source = "github.com/billet-dev/billet//terraform/modules/converge-cloudflare-warp?ref=main"
 
   account_id     = var.cloudflare_account_id
   team_name      = "example"                      # the <team> in <team>.cloudflareaccess.com
@@ -83,7 +83,7 @@ module "converge" {
 }
 ```
 
-It creates the service token, a **Service Auth** policy that lets a device holding it enrol, and one **Gateway L4 allow rule** keyed on that principal admitting exactly those addresses. What it deliberately does not do is touch your WARP enrolment application: that application is the one thing between every employee and their own network, and adopting it into Terraform means pinning every live field, because in provider v5 an omitted optional plans to null on an adopted resource and `policies` is one of them. You attach the module's `enrollment_policy_id` to it yourself, once, and the [module's README](https://github.com/junioryono/billet/tree/main/terraform/modules/converge-cloudflare-warp) shows both ways.
+It creates the service token, a **Service Auth** policy that lets a device holding it enrol, and one **Gateway L4 allow rule** keyed on that principal admitting exactly those addresses. What it deliberately does not do is touch your WARP enrolment application: that application is the one thing between every employee and their own network, and adopting it into Terraform means pinning every live field, because in provider v5 an omitted optional plans to null on an adopted resource and `policies` is one of them. You attach the module's `enrollment_policy_id` to it yourself, once, and the [module's README](https://github.com/billet-dev/billet/tree/main/terraform/modules/converge-cloudflare-warp) shows both ways.
 
 The workflow installs the WARP client from a fingerprint-verified signing key, writes `mdm.xml` with `install -m 0600` from stdin so the secret never lands in argv or a world-readable file, restarts the daemon (the client reads the file once at startup), waits for *Connected*, and **proves each host with a TCP check before trusting the path**, because a device that enrolled and is then denied by Gateway looks identical to a connected one until the first SSH times out. Host keys are committed pins, never an `ssh-keyscan` at job time. At the end it deletes its registration. The host half, a machine at home joined as a WARP Connector, is the collection's `junioryono.billet.warp_connector` role: the token from `BILLET_WARP_CONNECTOR_TOKEN_<HOST>` in the environment, the client from a key verified against the pinned fingerprint, the forwarding sysctls, and `warp-cli connector new` exactly on the daemon's own *Registration Missing* and never again, because re-enrolling tears down the interface the play may be running over; a rotated connector token is a manual `registration delete` on the host over a path that does not depend on the mesh. The controller in the VPC runs the `cloudflared_connector` role above, advertising its own address.
 

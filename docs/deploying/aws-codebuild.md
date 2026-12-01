@@ -152,7 +152,7 @@ Billet never creates or deletes a fleet. It is yours, the Terraform module makes
 
 ## Getting started
 
-The Terraform module [`fleet-codebuild`](https://github.com/junioryono/billet/tree/main/terraform/modules/billet/modules/fleet-codebuild) creates or adopts the project, an optional reserved fleet, both roles, the log group, the VPC configuration, the parameter path and an optional KMS key, and outputs the non-secret facts your `billet.yaml` needs. Linux on demand is the inexpensive default; macOS reserved capacity is an explicit opt-in. Its README documents every input.
+The Terraform module [`fleet-codebuild`](https://github.com/billet-dev/billet/tree/main/terraform/modules/billet/modules/fleet-codebuild) creates or adopts the project, an optional reserved fleet, both roles, the log group, the VPC configuration, the parameter path and an optional KMS key, and outputs the non-secret facts your `billet.yaml` needs. Linux on demand is the inexpensive default; macOS reserved capacity is an explicit opt-in. Its README documents every input.
 
 Then generate the config. `billet init` writes a complete one, and every value it cannot know is a flag rather than a default:
 

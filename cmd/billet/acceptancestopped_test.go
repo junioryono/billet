@@ -51,7 +51,8 @@ func TestStoppedIsProvedByTheServicesOwnLocks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{state.DirectoryLockPath(cfg.Server.IdentityDir), nodeLock} {
+	for _, path := range []string{state.DirectoryLockPath(cfg.Server.IdentityDir), nodeLock,
+		state.NodeStateLockPath(cfg.Node.StateDir)} {
 		if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
 			t.Fatalf("asking created %s: %v", path, err)
 		}
@@ -79,6 +80,18 @@ func TestStoppedIsProvedByTheServicesOwnLocks(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// THE NODE'S STATE DIRECTORY LOCK ALONE IS A LIVE NODE (#982).
+	nodeState, err := state.LockNodeStateDir(cfg.Node.StateDir)
+	if err != nil {
+		t.Fatalf("hold the node's state directory lock: %v", err)
+	}
+	if err := acceptanceStopped(cfg, ws.DeploymentID); !errors.Is(err, errAcceptanceLive) {
+		t.Errorf("a node holding its state directory's lock answered %v, want it live", err)
+	}
+	if err := nodeState.Release(); err != nil {
+		t.Fatal(err)
+	}
+
 	if err := acceptanceStopped(cfg, ""); err == nil || errors.Is(err, errAcceptanceLive) {
 		t.Errorf("a workspace with no deployment id answered %v, want could not tell", err)
 	}
@@ -86,12 +99,26 @@ func TestStoppedIsProvedByTheServicesOwnLocks(t *testing.T) {
 		t.Errorf("once both locks are released: %v", err)
 	}
 
-	// A NODE ALLOWED TO RUN UNLOCKED is not proved stopped by a free lock.
+	// A NODE ALLOWED TO RUN UNLOCKED is not proved stopped by free locks: an older node
+	// never takes the state directory's and may hold no deployment lock. It is live while
+	// it holds its state directory's.
 	unlocked := *cfg.Node
 	unlocked.AllowUnlockedDeployment = true
 	loose := *cfg
 	loose.Node = &unlocked
 	if err := acceptanceStopped(&loose, ws.DeploymentID); err == nil || errors.Is(err, errAcceptanceLive) {
-		t.Errorf("a node allowed to run unlocked answered %v, want could not tell", err)
+		t.Errorf("a node allowed to run unlocked, its locks free, answered %v, want could not tell", err)
+	}
+	nodeState, err = state.LockNodeStateDir(cfg.Node.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := nodeState.Release(); err != nil {
+			t.Error(err)
+		}
+	}()
+	if err := acceptanceStopped(&loose, ws.DeploymentID); !errors.Is(err, errAcceptanceLive) {
+		t.Errorf("a node allowed to run unlocked, holding its state directory, answered %v, want it live", err)
 	}
 }

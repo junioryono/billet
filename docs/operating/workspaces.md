@@ -2,7 +2,7 @@
 
 A workspace is a long-lived microVM for one task: an ordinary git checkout on a fresh branch, the application's whole stack running, restored from a warm golden snapshot rather than booted ([ADR-017](../reference/decisions/adr-017-workspaces.md)). It is a resource of its own, not a job with a longer lease: it is never advertised to GitHub and never charged to a tier, and it lives until an explicit request removes it.
 
-**No backend runs workspaces yet.** This page describes the control plane's half, which billet's own tests prove on its simulated backend; Firecracker's side is [#976](https://github.com/junioryono/billet/issues/976). Until it lands, a configuration naming `server.workspaces` is refused, so the block below is what it will look like, not something a deployment can turn on today.
+**No backend runs workspaces yet.** This page describes the control plane's half, which billet's own tests prove on its simulated backend; Firecracker's side is [#976](https://github.com/billet-dev/billet/issues/976). Until it lands, a configuration naming `server.workspaces` is refused, so the block below is what it will look like, not something a deployment can turn on today.
 
 ```yaml
 server:
@@ -39,7 +39,7 @@ billet workspaces resume <workspace> --by alice
 billet workspaces destroy <workspace> --by alice
 ```
 
-Idle time produces a warning and a suspension recommendation, once per idle spell. What billet sees of a workspace being used is, for now, its start or resume and every request that names it; the guest's own activity (an attach, a preview, the agent) reaches the control plane with [#511](https://github.com/junioryono/billet/issues/511), and until then a workspace in steady use is warned once per `idle_warning` since its last start or request. The warning is recorded on the workspace (`IDLE WARNED` in the listing) and sent to every `server.alerts` destination as a `workspace-idle` notice. Nothing is stopped.
+Idle time produces a warning and a suspension recommendation, once per idle spell. What billet sees of a workspace being used is, for now, its start or resume and every request that names it; the guest's own activity (an attach, a preview, the agent) reaches the control plane with [#511](https://github.com/billet-dev/billet/issues/511) and [#517](https://github.com/billet-dev/billet/issues/517), and until then a workspace in steady use is warned once per `idle_warning` since its last start or request. The warning is recorded on the workspace (`IDLE WARNED` in the listing) and sent to every `server.alerts` destination as a `workspace-idle` notice. Nothing is stopped.
 
 A suspension writes one generation (the VM's memory and state, and snapshots of its system disk and its checkout volume), records it durably, and only then stops the VMM, keeping both disks. The generation may run only once its source VMM is proved gone, and it runs at most once: a resume claims it in the ledger before anything is loaded, a claim is never undone, and a resume is never sent twice. One whose answer was lost asks only whether its VMM runs: if it does, the resume ran; if not, the workspace needs recovery, never running. A resume nothing acted on (a host draining, or a command the plane never delivered) keeps its generation and is asked again, and a resume is placed only on the host holding the generation while that host still has its provider, store and fingerprint.
 
@@ -84,4 +84,4 @@ Never downgrade a node below protocol 52 while it holds a workspace: an older bi
 
 ## Firecracker
 
-Firecracker is the backend workspaces are designed for, and its side is not built: restoring a golden into a workspace with its own volume, suspending into a private generation, resuming one and the fork's copy are [#976](https://github.com/junioryono/billet/issues/976), and ADR-017 refuses a workspace without the network namespace ([#510](https://github.com/junioryono/billet/issues/510)) and restore barrier ([#938](https://github.com/junioryono/billet/issues/938)) a Firecracker host does not have yet. Building and capturing goldens on Firecracker comes with #508's provider half.
+Firecracker is the backend workspaces are designed for, and its side is not built: restoring a golden into a workspace with its own volume, suspending into a private generation, resuming one and the fork's copy are [#976](https://github.com/billet-dev/billet/issues/976), and ADR-017 refuses a workspace without the network namespace ([#510](https://github.com/billet-dev/billet/issues/510)) and restore barrier ([#938](https://github.com/billet-dev/billet/issues/938)) a Firecracker host does not have yet. Building and capturing goldens on Firecracker comes with #508's provider half.

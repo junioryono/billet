@@ -23,6 +23,7 @@ import (
 	"net/netip"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1467,9 +1468,29 @@ func (c *Client) CacheAuthority(ctx context.Context, leaseID string) (dispatch.C
 		return dispatch.CacheAuthority{}, nil
 	}
 
+	return c.CacheAuthorityFor(ctx, leaseID, 0)
+}
+
+// CacheAuthorityFor is CacheAuthority naming the run the job's own Actions token
+// names, which the plane reads GitHub's record of to answer a job it has not bound
+// yet, for reads only (#948). The run is named only from VersionCacheRunHint and
+// only when positive; below it, or with none, the question is CacheAuthority's.
+func (c *Client) CacheAuthorityFor(ctx context.Context, leaseID string, runHint int64,
+) (dispatch.CacheAuthority, error) {
+	if c.WireVersion() == 0 {
+		return dispatch.CacheAuthority{}, errUnregistered
+	}
+	if c.WireVersion() < nodeapi.VersionCacheAuthority {
+		return dispatch.CacheAuthority{}, nil
+	}
+
+	path := c.leasePath(leaseID, "/cache-authority")
+	if runHint > 0 && c.WireVersion() >= nodeapi.VersionCacheRunHint {
+		path += "?" + url.Values{nodeapi.CacheAuthorityRunParam: {strconv.FormatInt(runHint, 10)}}.Encode()
+	}
+
 	var response nodeapi.CacheAuthorityResponse
-	if err := c.do(ctx, http.MethodGet, c.leasePath(leaseID, "/cache-authority"), nil,
-		&response); err != nil {
+	if err := c.do(ctx, http.MethodGet, path, nil, &response); err != nil {
 		return dispatch.CacheAuthority{}, err
 	}
 

@@ -5,7 +5,7 @@ billet is one static binary. There is nothing else to install for a trial.
 ## The install script
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/junioryono/billet/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/billet-dev/billet/main/scripts/install.sh | sh
 ```
 
 It downloads the latest release for your platform, verifies the published checksum, records which signed release manifest produced the binary, and puts `billet` in `/usr/local/bin`. It does not create users, write config, or start anything.
@@ -23,13 +23,13 @@ Supported targets are `linux/amd64`, `linux/arm64` and `darwin/arm64`. A cross-t
 
 ```bash
 stage=$(mktemp -d)
-curl -fsSL https://raw.githubusercontent.com/junioryono/billet/main/scripts/install.sh | \
+curl -fsSL https://raw.githubusercontent.com/billet-dev/billet/main/scripts/install.sh | \
   BILLET_OS=linux BILLET_ARCH=amd64 BILLET_INSTALL_DIR="$stage" sh
 ```
 
 ## The Linux packages
 
-For a Linux machine that should run jobs across reboots, install the package instead: it ships the systemd units. Pick the file for your platform from the [latest release](https://github.com/junioryono/billet/releases/latest).
+For a Linux machine that should run jobs across reboots, install the package instead: it ships the systemd units. Pick the file for your platform from the [latest release](https://github.com/billet-dev/billet/releases/latest).
 
 ```bash
 sudo dpkg -i billet_*_linux_amd64.deb    # Debian, Ubuntu

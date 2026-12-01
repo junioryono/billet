@@ -72,11 +72,11 @@ check_shape() {
 
     # The source line is one string; anything else on it would be a second
     # source and a rewrite that matched nothing.
-    if ! grep -q 'source = "github.com/junioryono/billet//terraform/modules/billet?ref=' "$main"; then
+    if ! grep -q 'source = "github.com/billet-dev/billet//terraform/modules/billet?ref=' "$main"; then
         echo "hybrid-root-check: $shape root does not pin the billet module by ref" >&2
         exit 1
     fi
-    sed -i.bak "s#\"github.com/junioryono/billet//terraform/modules/billet?ref=[^\"]*\"#\"$module\"#" "$main"
+    sed -i.bak "s#\"github.com/billet-dev/billet//terraform/modules/billet?ref=[^\"]*\"#\"$module\"#" "$main"
     rm -f "$main.bak"
 
     if [ -f "$lock" ]; then

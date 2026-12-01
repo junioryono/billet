@@ -23,6 +23,7 @@ package nodeapi
 import (
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/lease"
@@ -185,7 +186,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 53
+	Version = 55
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -709,6 +710,29 @@ const (
 	// (alloc.DockerVerifiedWireVersion, which a test holds equal), and such a tier is
 	// refused to one at dispatch and again at delivery. MinVersion does not move.
 	VersionDockerVerified = 53
+	// VersionSSHAttach is the version from which a launch's tier may name where its
+	// job's triggering user reaches the VM over SSH (TierSpec.SSH), which the job's log
+	// prints (#744, ADR-038).
+	//
+	// REPORTED, NOT REFUSED, and CHECKED WHERE IT IS SENT: the plane sends it only to a
+	// node at this version, and an older node, which would ignore it anyway, starts a guest
+	// whose log names the operator's way in and not the user's. The gateway works the same
+	// either way; only the line in the log is missing. MinVersion does not move.
+	VersionSSHAttach = 54
+
+	// VersionCacheRunHint is the version from which a node may name, on its
+	// cache-authority request, the run its job's own Actions token names
+	// (CacheAuthorityRunParam), and the plane may answer a lease not yet bound with
+	// an authority for reads only (CacheAuthority.Provisional), proved from GitHub's
+	// record of that run (#948).
+	//
+	// REPORTED, NOT REFUSED, IN BOTH DIRECTIONS. A node gates the parameter where it
+	// sends it, so an older plane is never named a run; one that were would ignore a
+	// query parameter it does not read and answer as it always did. A plane answers
+	// provisionally only a request that named a run, which a node below this never
+	// sends, so an older node is never given an answer it would keep for writes.
+	// MinVersion does not move.
+	VersionCacheRunHint = 55
 )
 
 // Range is the span of wire versions a build speaks, inclusive at both ends.
@@ -1236,6 +1260,52 @@ type TierSpec struct {
 	// Egress is the tier's allowlist, nil for an open tier (VersionEgress). A node
 	// that cannot apply it refuses the launch.
 	Egress *config.TierEgress `json:"egress,omitempty"`
+	// SSH is where the job's triggering user reaches its VM, as the job's log prints it,
+	// nil for a tier that does not let them (VersionSSHAttach). The plane fills it in
+	// from its gateway; TierSpecOf leaves it nil.
+	SSH *SSHAttachSpec `json:"ssh,omitempty"`
+}
+
+// SSHAttachSpec is the SSH gateway a job's triggering user dials, as the job's log prints
+// it: the host and port, and the gateway's host key by its SHA256 fingerprint, which the
+// user checks the key their client is shown against.
+type SSHAttachSpec struct {
+	Host    string `json:"host"`
+	Port    int    `json:"port"`
+	HostKey string `json:"host_key"`
+}
+
+// Valid reports whether the spec is one a guest may be given: a host of a name's or an
+// address's characters, a port, and an OpenSSH SHA256 fingerprint. Each lands in the
+// guest's metadata and a line of its log, so nothing else is passed on.
+func (s *SSHAttachSpec) Valid() bool {
+	if s == nil || s.Port < 1 || s.Port > 65535 || s.Host == "" || len(s.Host) > 253 {
+		return false
+	}
+
+	for _, c := range []byte(s.Host) {
+		if !alphanumeric(c) && c != '.' && c != '-' && c != ':' {
+			return false
+		}
+	}
+
+	key, ok := strings.CutPrefix(s.HostKey, "SHA256:")
+	if !ok || len(key) != 43 {
+		return false
+	}
+
+	for _, c := range []byte(key) {
+		if !alphanumeric(c) && c != '+' && c != '/' {
+			return false
+		}
+	}
+
+	return true
+}
+
+// alphanumeric reports whether c is an ASCII letter or digit.
+func alphanumeric(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
 }
 
 // TierSpecOf renders the parts of a tier that travel to the selected provider's
@@ -1373,7 +1443,16 @@ type CacheAuthority struct {
 	Proven         bool   `json:"proven"`
 	WriteOwnRef    bool   `json:"write_own_ref"`
 	PublishDefault bool   `json:"publish_default"`
+	// Provisional is VersionCacheRunHint's: an answer for reads only, given before
+	// the job was bound, to a node that named its job's run. A plane below it
+	// never sends one, and a node below it never names a run to be given one.
+	Provisional bool `json:"provisional,omitempty"`
 }
+
+// CacheAuthorityRunParam is the cache-authority request's query parameter that
+// names the run the job's own Actions token names (VersionCacheRunHint). It is a
+// hint, never trusted: the plane proves the job from GitHub's record of that run.
+const CacheAuthorityRunParam = "run"
 
 // CacheAuthorityResponse answers a node asking what one of its leases' job may
 // do with a cache, while the job runs.

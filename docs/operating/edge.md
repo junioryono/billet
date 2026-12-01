@@ -114,7 +114,7 @@ A hosted assistant connects from its own cloud, so it must reach these routes: `
 
 ### Behind Cloudflare Access
 
-Access stops every request before billet sees it. A browser passes it with its own sign-in. `billet ws` passes it with `--access cloudflared` (the token your own `cloudflared access login <edge>` keeps) or `--access service-token` (a service token's id and secret, the secret from `BILLET_ACCESS_CLIENT_SECRET` or a file only you may read), beside billet's own token, never instead of it. A hosted assistant cannot carry an Access credential, so bypass Access for the six routes above, or keep `/mcp` and them out from behind it. Signing in to billet itself through Access is [#969](https://github.com/junioryono/billet/issues/969)'s.
+Access stops every request before billet sees it. A browser passes it with its own sign-in. `billet ws` passes it with `--access cloudflared` (the token your own `cloudflared access login <edge>` keeps) or `--access service-token` (a service token's id and secret, the secret from `BILLET_ACCESS_CLIENT_SECRET` or a file only you may read), beside billet's own token, never instead of it. A hosted assistant cannot carry an Access credential, so bypass Access for the six routes above, or keep `/mcp` and them out from behind it. Signing in to billet itself through Access is [#969](https://github.com/billet-dev/billet/issues/969)'s.
 
 ## Keeping it private
 

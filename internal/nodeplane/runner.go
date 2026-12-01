@@ -136,6 +136,11 @@ func (r *Runner) Launch(ctx context.Context, lease *alloc.Lease, job dispatch.Jo
 	}
 
 	spec := nodeapi.TierSpecOf(tier, selectedProvider)
+	// WHERE A TRIGGERING USER REACHES THE VM, for the job's log: only on a tier that lets
+	// them and only to a node that speaks it. An older one prints the operator's way in.
+	if r.plane.sshAttach != nil && tier.SSHAttachable() && wire >= nodeapi.VersionSSHAttach {
+		spec.SSH = new(*r.plane.sshAttach)
+	}
 	guestCaches := selectedProvider == config.ProviderEC2 && spec.Cache != nil &&
 		(spec.Intercept || spec.Cache.NeedsGuestCacheServices())
 	if guestCaches && wire < nodeapi.VersionEC2GuestCaches {
@@ -1039,7 +1044,7 @@ func WireCacheAuthority(a dispatch.CacheAuthority) *nodeapi.CacheAuthority {
 		LeaseID: a.LeaseID, JobID: a.JobID, RunID: a.RunID, Owner: a.Owner,
 		Repository: a.Repository, Event: a.Event, Ref: a.Ref, BaseRef: a.BaseRef,
 		DefaultRef: a.DefaultRef, Proven: a.Proven, WriteOwnRef: a.WriteOwnRef,
-		PublishDefault: a.PublishDefault,
+		PublishDefault: a.PublishDefault, Provisional: a.Provisional,
 	}
 }
 
