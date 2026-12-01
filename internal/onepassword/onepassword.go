@@ -29,6 +29,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -287,16 +288,18 @@ func (r Runner) run(ctx context.Context, tok Token, ref Reference, home string) 
 		groupKilled = true
 
 		// ESRCH is a group already empty. EPERM is macOS's answer for a group whose
-		// one member is op unreaped (measured 2026-12-01, macOS 27): a member of
-		// another user would be one op made setuid, which like one that left the group
-		// is beyond this kill, and the output's end, not the kill, proves the value
-		// whole. Any other answer could not tell.
+		// one member is op unreaped (measured 2026-12-01, macOS 27), taken as ESRCH
+		// there alone: a member of another user would be one op made setuid, which
+		// like one that left the group is beyond this kill, and the output's end, not
+		// the kill, proves the value whole. Linux answers that group ESRCH, so EPERM
+		// there is a member this kill could not reach, and withholds the value. Any
+		// other answer could not tell.
 		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		if err != nil && !errors.Is(err, syscall.ESRCH) && !errors.Is(err, syscall.EPERM) {
-			return err
+		if err == nil || errors.Is(err, syscall.ESRCH) || (darwin && errors.Is(err, syscall.EPERM)) {
+			return nil
 		}
 
-		return nil
+		return err
 	}
 
 	cmd.Cancel = killGroup
@@ -370,6 +373,10 @@ func (r Runner) run(ctx context.Context, tok Token, ref Reference, home string) 
 
 // maxRead bounds any runner's Max, well past the largest a secret holds.
 const maxRead = 64 << 20
+
+// darwin is whether this is macOS, whose answer to a kill of a zombie's group
+// differs from Linux's.
+const darwin = runtime.GOOS == "darwin"
 
 // privateHome is op's home for one read: a directory of its own, under an absolute
 // parent, removed after only if it is still the directory that was made.

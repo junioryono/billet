@@ -606,6 +606,10 @@ func TestASyncThatCouldNotReadKeepsEveryValueStale(t *testing.T) {
 			SecretID: "s3cret", DataKeyID: read.Token.DataKeyID},
 		"no data key": {SourceID: src.ID, Revision: read.Source.Revision, Failure: SyncUnread,
 			SecretID: s.ID},
+		"no declaration": {SourceID: src.ID, Revision: read.Source.Revision, Failure: SyncUnread,
+			DataKeyID: read.Token.DataKeyID},
+		"a token's naming one": {SourceID: src.ID, Revision: read.Source.Revision, Failure: SyncTokenUnopened,
+			SecretID: s.ID},
 	} {
 		if err := recordFailure(t, a, f, "test"); !errors.Is(err, ErrSecretRefused) ||
 			strings.Contains(err.Error(), "s3cret") {

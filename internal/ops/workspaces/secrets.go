@@ -275,13 +275,17 @@ func declareSecret(ctx context.Context, env cli.Env, args []string) error {
 	}
 
 	// A SOURCE IS NAMED BY ITS ID, held to that shape before the ledger is opened: what
-	// was given may be a credential pasted in its place.
-	if *source != "" && !isSecretID(*source) {
+	// was given may be a credential pasted in its place. A flag given empty is still
+	// given, and never read as billet's own value.
+	given := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { given[f.Name] = true })
+
+	if given["source"] != given["reference"] || (given["source"] && (!isSecretID(*source) || *reference == "")) {
 		return errors.New("usage: billet workspaces secrets declare: --source is a source's id, 32 lowercase " +
 			"hexadecimal digits (`billet workspaces secrets source ls`)")
 	}
 
-	if (*envName == "") == (*file == "") || (*source == "") != (*reference == "") {
+	if (*envName == "") == (*file == "") {
 		return errors.New("usage: billet workspaces secrets declare --scope S (--env NAME | --file PATH) [--source " +
 			"ID --reference REF] [--repo ID:OWNER/NAME ...] [--confirm] [--by NAME]")
 	}
@@ -297,7 +301,7 @@ func declareSecret(ctx context.Context, env cli.Env, args []string) error {
 		Policy: alloc.PolicySelected, Repositories: repos, By: operatorName(*by),
 	}
 
-	if *source != "" {
+	if given["source"] {
 		req.SourceID, req.Reference = *source, *reference
 
 		s, err := app.DeclareSecretReference(ctx, a, req)
@@ -420,7 +424,7 @@ func readSecretValue(env cli.Env, path string) ([]byte, error) {
 	if path != "" {
 		f, _, err := regularfile.Open(path, regularfile.Options{NoFollow: true})
 		if err != nil {
-			return nil, &unquoted{err: err, words: "the file given could not be opened as a regular file"}
+			return nil, fileError("the file given could not be opened as a regular file", err)
 		}
 		defer func() { _ = f.Close() }()
 
@@ -437,10 +441,25 @@ func readSecretValue(env cli.Env, path string) ([]byte, error) {
 	if err != nil {
 		clear(b)
 
-		return nil, &unquoted{err: err, words: "the value could not be read"}
+		return nil, fileError("the value could not be read", err)
 	}
 
 	return b, nil
+}
+
+// fileError is words for a file that could not be opened or read, keeping only
+// whether it was absent or refused: the error a file's operations answer carries
+// its name, and the name may be a credential pasted in its place, so no part of it
+// is kept, not even for a caller that unwraps.
+func fileError(words string, err error) error {
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return fmt.Errorf("%s: %w", words, os.ErrNotExist)
+	case errors.Is(err, os.ErrPermission):
+		return fmt.Errorf("%s: %w", words, os.ErrPermission)
+	}
+
+	return errors.New(words)
 }
 
 func removeSecret(ctx context.Context, env cli.Env, args []string) error {

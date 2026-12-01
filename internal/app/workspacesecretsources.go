@@ -230,8 +230,8 @@ func SyncSecretSource(ctx context.Context, a *alloc.Allocator, ring sealing.Ring
 
 	report := SyncReport{Source: snap.Source}
 
-	synced, failure, err := readSource(ctx, a, ring, r, snap, by)
-	report.Read = len(synced.Changed) + len(synced.Unchanged)
+	synced, read, failure, err := readSource(ctx, a, ring, r, snap, by)
+	report.Read = read
 
 	if err != nil {
 		return report, err
@@ -258,15 +258,17 @@ func SyncSecretSource(ctx context.Context, a *alloc.Allocator, ring sealing.Ring
 }
 
 // readSource reads every reference snap holds and seals each changed value,
-// answering the sync to record, or why, in billet's closed set of failures, it
-// could not: never a word op wrote, and never a value.
+// answering the sync to record and how many values it read, or why, in billet's
+// closed set of failures, it could not: never a word op wrote, and never a value.
 func readSource(ctx context.Context, a *alloc.Allocator, ring sealing.Ring, r SourceReader,
 	snap alloc.SourceSnapshot, by string,
-) (alloc.SyncedSource, *alloc.FailedSync, error) {
+) (alloc.SyncedSource, int, *alloc.FailedSync, error) {
 	out := alloc.SyncedSource{SourceID: snap.Source.ID, Revision: snap.Source.Revision,
 		DataKeyID: snap.Token.DataKeyID, By: by}
 
-	fail := func(f alloc.SyncFailure, secretID string) (alloc.SyncedSource, *alloc.FailedSync, error) {
+	read := 0
+
+	fail := func(f alloc.SyncFailure, secretID string) (alloc.SyncedSource, int, *alloc.FailedSync, error) {
 		failed := &alloc.FailedSync{SourceID: snap.Source.ID, Revision: snap.Source.Revision, Failure: f,
 			SecretID: secretID}
 
@@ -274,11 +276,11 @@ func readSource(ctx context.Context, a *alloc.Allocator, ring sealing.Ring, r So
 			failed.DataKeyID = snap.Token.DataKeyID
 		}
 
-		return out, failed, nil
+		return out, read, failed, nil
 	}
 
 	if snap.Source.Kind != alloc.SourceOnePassword {
-		return out, nil, fmt.Errorf("%w: %q is not a kind of source billet reads", alloc.ErrSecretRefused,
+		return out, read, nil, fmt.Errorf("%w: %q is not a kind of source billet reads", alloc.ErrSecretRefused,
 			snap.Source.Kind)
 	}
 
@@ -288,12 +290,12 @@ func readSource(ctx context.Context, a *alloc.Allocator, ring sealing.Ring, r So
 	case errors.Is(err, alloc.ErrNoDataKey) || err == nil && dk.ID != snap.Token.DataKeyID:
 		return fail(alloc.SyncTokenUnopened, "")
 	case err != nil:
-		return out, nil, fmt.Errorf("the data key of %s: %w", snap.Source.Scope, err)
+		return out, read, nil, fmt.Errorf("the data key of %s: %w", snap.Source.Scope, err)
 	}
 
 	tok, opened, err := openSourceToken(ctx, ring, dk, snap)
 	if err != nil {
-		return out, nil, err
+		return out, read, nil, err
 	}
 
 	if !opened {
@@ -314,13 +316,15 @@ func readSource(ctx context.Context, a *alloc.Allocator, ring sealing.Ring, r So
 		case ctx.Err() != nil:
 			clear(raw)
 
-			return out, nil, ctx.Err()
+			return out, read, nil, ctx.Err()
 		case errors.Is(err, onepassword.ErrTooLarge):
 			return fail(alloc.SyncTooLarge, d.SecretID)
 		case err != nil:
 			// ANYTHING BUT A VALUE COULD NOT TELL, never an absence: the value is kept.
 			return fail(alloc.SyncUnread, d.SecretID)
 		}
+
+		read++
 
 		v := workspacesecret.NewValue(raw)
 		clear(raw)
@@ -331,7 +335,7 @@ func readSource(ctx context.Context, a *alloc.Allocator, ring sealing.Ring, r So
 
 		same, err := sameAsCurrent(ctx, a, ring, dk, d, v)
 		if err != nil {
-			return out, nil, err
+			return out, read, nil, err
 		}
 
 		if same {
@@ -349,14 +353,14 @@ func readSource(ctx context.Context, a *alloc.Allocator, ring sealing.Ring, r So
 		sealed, err := ring.SealValue(ctx, dataKeyPlace(dk), dk.Wrapped,
 			SecretValuePlace(d.SecretID, d.Scope, d.Target, d.Name, next, dk.ID), held)
 		if err != nil {
-			return out, nil, fmt.Errorf("seal %s's value: %w", d.Name, err)
+			return out, read, nil, fmt.Errorf("seal %s's value: %w", d.Name, err)
 		}
 
 		out.Changed = append(out.Changed, alloc.SealedValue{SecretID: d.SecretID, Scope: d.Scope, Target: d.Target,
 			Name: d.Name, PriorVersion: d.Version, Version: next, DataKeyID: dk.ID, Sealed: sealed})
 	}
 
-	return out, nil, nil
+	return out, read, nil, nil
 }
 
 // openSourceToken opens a source's token, answering whether it opened: a token

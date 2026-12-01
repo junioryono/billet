@@ -100,11 +100,15 @@ func (f FailedSync) words() (string, error) {
 		of = " (secret " + f.SecretID + ")"
 	}
 
+	// EVERY REASON BUT THE TOKEN'S IS ONE DECLARATION'S, which the writing
+	// transaction holds to a standing one of the source's.
+	if (f.Failure == SyncTokenUnopened) != (f.SecretID == "") {
+		return "", fmt.Errorf("%w: a failure names the declaration it was reading, and a token's names none",
+			ErrSecretRefused)
+	}
+
 	switch f.Failure {
 	case SyncTokenUnopened:
-		if f.SecretID != "" {
-			return "", fmt.Errorf("%w: a token that does not open names no declaration", ErrSecretRefused)
-		}
 
 		return "the source's token does not open under its scope's data key", nil
 	case SyncBadReference:

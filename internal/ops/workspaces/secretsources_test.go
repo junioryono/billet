@@ -241,6 +241,7 @@ func TestASourceRefusesWhatIsNotOneBeforeAnythingRuns(t *testing.T) {
 		"a reference with no source":  {args: append(append([]string{}, declare...), "--reference", opRef("f")), usage: true},
 		"a token as the source":       {args: append(append([]string{}, declare...), "--source", cliToken, "--reference", opRef("f")), usage: true},
 		"a token as the source, by =": {args: append(append([]string{}, declare...), "--source="+cliToken, "--reference", opRef("f")), usage: true},
+		"a source given empty":        {args: append(append([]string{}, declare...), "--source=", "--reference="), usage: true},
 		"op by a relative path":       {args: []string{"sync", src, "--config", cfgPath, "--op", "op"}, usage: true},
 		"a read with no time":         {args: []string{"sync", src, "--config", cfgPath, "--op", "/bin/false", "--timeout", "0s"}, usage: true},
 		"a reference by names": {args: append(append([]string{}, declare...), "--source", src, "--reference",
@@ -249,6 +250,12 @@ func TestASourceRefusesWhatIsNotOneBeforeAnythingRuns(t *testing.T) {
 			"repository:7777", "--name", "other", "--token-file", cliToken}},
 	} {
 		out, err := quiet(t, cliToken+"\n", c.args...)
+
+		// NOTHING GIVEN SURVIVES IN THE ERROR'S CHAIN EITHER, for a caller that unwraps.
+		var pathErr *os.PathError
+		if errors.As(err, &pathErr) {
+			t.Errorf("%s: the error carries a path a caller can unwrap: %q", name, pathErr.Path)
+		}
 
 		switch {
 		case err == nil:

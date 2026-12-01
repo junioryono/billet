@@ -290,7 +290,8 @@ func gone(t *testing.T, pid int) {
 		stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
 		zombie := err == nil && bytes.Contains(stat, []byte(") Z "))
 
-		if syscall.Kill(pid, 0) != nil || zombie {
+		// ONLY ESRCH IS GONE: EPERM is a process that is there and another's.
+		if errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) || zombie {
 			return
 		}
 
@@ -367,21 +368,58 @@ func TestWhatOpLeftBehindEndsWithIt(t *testing.T) {
 // A HOME REPLACED WHILE OP RAN IS NOT THE ONE BILLET MADE: it is left where it is,
 // never removed in the made one's place, and the value is withheld.
 func TestAHomeReplacedWhileOpRanWithholdsTheValue(t *testing.T) {
-	path, dir := fakeOp(t, `/bin/rm -rf "$HOME" && /bin/mkdir "$HOME"; printf value`)
+	// THE FAKE DELETES NOTHING, and touches its home only when it is one the runner
+	// made under this test's own temporary directory: were the home's isolation ever
+	// lost, $HOME would be the developer's, and it is left alone.
+	parent := t.TempDir()
+	t.Setenv("TMPDIR", parent)
 
-	t.Cleanup(func() {
-		if b, err := os.ReadFile(dir + "/home"); err == nil && strings.Contains(string(b), "billet-op-") {
-			_ = os.RemoveAll(string(b))
-		}
-	})
+	path, dir := fakeOp(t, `case "$HOME" in '`+parent+`'/billet-op-*) /bin/mv "$HOME" "$HOME.made" && /bin/mkdir "$HOME" ;; esac; printf value`)
 
 	got, err := Runner{Path: path, Max: 64}.Read(t.Context(), tok(t), field)
 	if !errors.Is(err, ErrUnread) || got != nil {
 		t.Errorf("a read whose home was replaced: %q, %v; want ErrUnread", got, err)
 	}
 
-	if _, err := os.Stat(lines(t, dir+"/home")[0]); err != nil {
+	home := lines(t, dir+"/home")[0]
+	if filepath.Dir(home) != parent {
+		t.Fatalf("op's home %s is not under the test's own directory", home)
+	}
+
+	if _, err := os.Stat(home); err != nil {
 		t.Errorf("the replacement home was removed: %v", err)
+	}
+
+	if _, err := os.Stat(home + ".made"); err != nil {
+		t.Errorf("the home billet made is not where the fake moved it: %v", err)
+	}
+}
+
+// A VALUE OP WRITES SLOWLY, OR LARGE, IS READ WHOLE, so long as op ends within the
+// read's time: what proves it whole is the output's end, never a clock.
+func TestASlowOrLargeValueIsReadWhole(t *testing.T) {
+	slow, _ := fakeOp(t, `printf part; /bin/sleep 2; printf ', and the rest'`)
+
+	got, err := Runner{Path: slow, Max: 64, Timeout: 30 * time.Second}.Read(t.Context(), tok(t), field)
+	if err != nil || string(got) != "part, and the rest" {
+		t.Errorf("a value written over two seconds: %q, %v; want it whole", got, err)
+	}
+
+	big := make([]byte, 1<<20)
+	for i := range big {
+		big[i] = byte(i*7 + i/251)
+	}
+
+	src := filepath.Join(t.TempDir(), "value")
+	if err := os.WriteFile(src, big, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	large, _ := fakeOp(t, `/bin/cat '`+src+`'`)
+
+	got, err = Runner{Path: large, Max: 1 << 20, Timeout: 30 * time.Second}.Read(t.Context(), tok(t), field)
+	if err != nil || !bytes.Equal(got, big) {
+		t.Errorf("a value of 1 MiB: %d bytes, %v; want it byte for byte", len(got), err)
 	}
 }
 

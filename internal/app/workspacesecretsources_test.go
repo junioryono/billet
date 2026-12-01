@@ -173,12 +173,15 @@ func TestASyncThatCannotReadEveryValueKeepsThemAllStale(t *testing.T) {
 		errs   map[string]error
 		values map[string]string
 		want   string
+		read   int
 	}{
 		"op could not read": {errs: map[string]error{opRef("second"): errors.New("[ERROR] the-secret-word")},
-			want: "the source's CLI read no value"},
-		"past the bound":    {errs: map[string]error{opRef("second"): onepassword.ErrTooLarge}, want: "past the bound"},
-		"not a target's":    {values: map[string]string{opRef("second"): "a\x00b"}, want: "not one its target holds"},
-		"absent from vault": {values: map[string]string{}, want: "the source's CLI read no value"},
+			want: "the source's CLI read no value", read: 1},
+		"past the bound": {errs: map[string]error{opRef("second"): onepassword.ErrTooLarge}, want: "past the bound",
+			read: 1},
+		"not a target's": {values: map[string]string{opRef("second"): "a\x00b"}, want: "not one its target holds",
+			read: 2},
+		"absent from vault": {values: map[string]string{}, want: "the source's CLI read no value", read: 1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			a, ring, db, src := sourceLedger(t)
@@ -201,9 +204,14 @@ func TestASyncThatCannotReadEveryValueKeepsThemAllStale(t *testing.T) {
 				delete(op.values, opRef("second"))
 			}
 
-			_, err := SyncSecretSource(t.Context(), a, ring, op, src.ID, "test")
+			report, err := SyncSecretSource(t.Context(), a, ring, op, src.ID, "test")
 			if !errors.Is(err, ErrSyncFailed) || !strings.Contains(err.Error(), c.want) {
 				t.Fatalf("a sync that could not read: %v, want ErrSyncFailed saying %q", err, c.want)
+			}
+
+			if report.Read != c.read || report.Changed != 0 {
+				t.Errorf("the report says %d read and %d changed, want %d read and none changed", report.Read,
+					report.Changed, c.read)
 			}
 
 			if strings.Contains(err.Error(), "secret-word") || strings.Contains(err.Error(), "v1") {
