@@ -822,6 +822,15 @@ node:
     #
     # workspace_network: 10.231.0.0/18
 
+    # GIVE A GUEST'S FREED MEMORY BACK TO THE HOST (#753). Every guest this node
+    # boots gets a balloon left deflated, with free page reporting on, so memory a
+    # guest frees stops being resident here instead of staying until its VMM ends.
+    # Off by default until its cost to a job is measured. Needs Firecracker v1.14
+    # or later, which the node proves at its start. A fork restored from a golden
+    # built without it has none.
+    #
+    # free_page_reporting: true
+
     # ROOT DISKS ON A DRIVE OF THEIR OWN (ADR-033). Absent, each guest's root disk
     # is an RBD clone in the cache pool, as before. Present, it is a thin volume on
     # this node's dm-thin pool over a read-only clone of its generation, so a

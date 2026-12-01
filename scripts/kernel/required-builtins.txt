@@ -92,6 +92,11 @@ VIRTIO_VSOCKETS
 VSOCKETS
 VIRTIO_PCI_LEGACY
 
+# the balloon and free page reporting: how a guest gives the memory it frees back to the host, on a node with node.firecracker.free_page_reporting (#753). Firecracker reports a range only when the guest's kernel has PAGE_REPORTING; without it the device attaches and nothing comes back, which no launch would notice.
+MEMORY_BALLOON
+VIRTIO_BALLOON
+PAGE_REPORTING
+
 # apparmor: ubuntu's userspace expects it and docker's default profile needs it.
 SECURITY_APPARMOR
 
