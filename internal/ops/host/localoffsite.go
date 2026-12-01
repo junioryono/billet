@@ -316,12 +316,9 @@ func fetchFromBackup(ctx context.Context, env cli.Env, cfg *config.Config, o res
 			return "", fmt.Errorf("resolve --sealing-keys %s: %w", o.sealingKeys, err)
 		}
 
+		// The key archive's path is its physical one already (runLocalRestore), so its
+		// directory is where it really sits, however it was named.
 		keyCollections = []string{localSealingKeyBackupDir, keys, filepath.Dir(keys), cfg.Server.IdentityDir}
-
-		// AND WHERE IT REALLY SITS, when it is named through a link.
-		if resolved, err := filepath.EvalSymlinks(keys); err == nil {
-			keyCollections = append(keyCollections, filepath.Dir(resolved))
-		}
 	}
 
 	dir, err := fetchBackup(ctx, env, store, chosen, o.into, cfg.Server.IdentityDir, keyCollections...)

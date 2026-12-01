@@ -342,6 +342,60 @@ func TestARestoreNeverFetchesTheLedgerIntoItsKeyArchive(t *testing.T) {
 	}
 }
 
+// A KEY ARCHIVE NAMED BY A RELATIVE PATH IS PLACED WHERE IT IS READ FROM: from a
+// working directory reached through a link, whose $PWD spells it there, "../archive"
+// is the archive beside the real directory, and the fetch is held apart from that
+// one's collection.
+func TestARelativeKeyArchiveIsPlacedWhereItIsRead(t *testing.T) {
+	stubLifecycleLock(t)
+
+	withArchiveStore(t, newFakeArchiveStore())
+
+	src := newBackupFixture(t, true)
+	sealedSecret(t, src, "v")
+
+	base := t.TempDir()
+	keys := filepath.Join(base, "vault", "keys")
+
+	if err := cmdLocalBackup(t.Context(), processEnv(), []string{"--config", src.configPath, "--out",
+		filepath.Join(t.TempDir(), "backup"), "--sealing-keys-to", keys}); err != nil {
+		t.Fatalf("billet local backup: %v", err)
+	}
+
+	entries, err := os.ReadDir(keys)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("the key archives: %d, %v", len(entries), err)
+	}
+
+	for _, d := range []string{filepath.Join(keys, "work"), filepath.Join(keys, "incoming"),
+		filepath.Join(base, "aliases")} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+	}
+
+	work := filepath.Join(base, "aliases", "work")
+	if err := os.Symlink(filepath.Join(keys, "work"), work); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	t.Chdir(work)
+
+	tgt := newBackupFixture(t, false)
+	into := filepath.Join(keys, "incoming", "night")
+
+	err = cmdLocalRestore(t.Context(), processEnv(), []string{"--config", tgt.configPath, "--from-backup", "latest",
+		"--into", into, "--sealing-keys", filepath.Join("..", entries[0].Name()), "--old-controller-fenced",
+		"--dry-run"})
+	if !errors.Is(err, app.ErrKeyArchivePlacement) {
+		t.Errorf("a fetch into the collection of a key archive named relatively: %v, want the refusal", err)
+	}
+
+	if _, err := os.Lstat(into); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the refused fetch wrote %s: %v", into, err)
+	}
+}
+
 // A COLLECTION NOT MADE YET HOLDS NOTHING: the first backup of a restored host, whose
 // fetched archive sits beside the identity directory before the key collection is
 // made there, is not refused for what the collection's parent holds.

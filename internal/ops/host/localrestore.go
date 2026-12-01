@@ -134,6 +134,16 @@ func runLocalRestore(ctx context.Context, env cli.Env, o restoreOptions) error {
 			"Run this on the host that will run `billet server`", o.configPath)
 	}
 
+	// THE KEY ARCHIVE IS NAMED ONCE, BY WHERE IT REALLY IS: the fetch is placed against
+	// it and it is read from it, so a link switched between the two, or a relative path
+	// a logical working directory would spell elsewhere, never puts one archive in the
+	// rule and another in the restore.
+	if o.sealingKeys != "" {
+		if o.sealingKeys, err = physicalPath(o.sealingKeys); err != nil {
+			return fmt.Errorf("--sealing-keys: %w", err)
+		}
+	}
+
 	// THE FETCH HAPPENS FIRST AND CHANGES NOTHING ON THIS HOST. Everything below
 	// is the ordinary local restore, over a directory that is now on disk — one
 	// path through the planner, the refusals and the executor, whether the
@@ -1006,4 +1016,28 @@ func runRestoreAbandon(ctx context.Context, env cli.Env, a *deployarchive.Archiv
 	}
 
 	return nil
+}
+
+// physicalPath is p as the filesystem resolves it: a relative path joined to the
+// working directory's real path, never to the one $PWD spells, then every link
+// followed; a path that does not resolve is answered cleaned, for the read to refuse.
+func physicalPath(p string) (string, error) {
+	if !filepath.IsAbs(p) {
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+
+		if resolved, err := filepath.EvalSymlinks(wd); err == nil {
+			wd = resolved
+		}
+
+		p = filepath.Join(wd, p)
+	}
+
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		return resolved, nil
+	}
+
+	return filepath.Clean(p), nil
 }
