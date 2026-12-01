@@ -132,6 +132,18 @@ Behind a proxy that terminates TLS for the edge, leave `previews.tls` out and ro
 - A person holds at most 8 terminals at once, and the control plane 128.
 - **A command line's terminal lasts at most its access token's hour**: the token's expiry ends it (and the shell in it), and `billet ws attach` refreshes and attaches again with a new shell in the same checkout. A terminal opened from a signed-in session lasts as long as the session.
 
+## An application's sign-in in a workspace
+
+An application in a workspace often signs its person in with an OAuth provider (GitHub, Google, an identity provider of its own), and a provider redirects only to URLs registered with it in advance. A preview's origin is its workspace's alone, so no one URL could be registered for every workspace. The edge brokers the flow through one callback instead ([ADR-040](../reference/decisions/adr-040-relay-channel-and-preview-edge.md)).
+
+- **Register once** with the provider, for every workspace: `<public_url>/previews/oauth/callback`.
+- **Start the flow from the preview**, rather than sending the browser to the provider directly: `/__billet/oauth/start?to=<the provider's authorisation URL>&callback=<a path on the preview>`. The authorisation URL names the broker's callback as its `redirect_uri`. The edge swaps the application's `state` for a ticket bound to the person's session, the workspace and the compute it runs on. The provider's answer comes back to the application's callback path with the application's own `state`.
+- **Only the person who started it, in ten minutes, while the workspace runs where it did.** A ticket is used once. A sign-in started in one browser and finished in another, or across a suspend or a move, is refused, and the application starts it again.
+- The provider must answer in a redirect's query: a `response_mode` of `form_post` or `fragment` is refused, because a form posted from another site carries no session cookie.
+- The control plane's own sign-in is never a provider here, and its own authorisation server sends no code to the control plane's origin or to a preview.
+
+**An application's own URLs.** A workspace's guest is told each preview port's URL. The guest agent writes them at every start to `/run/billet/previews.json` and `/run/billet/previews.env`, as `BILLET_PREVIEW_URL_<port>=https://p<port>-<workspace id>.<previews domain>`, so an application can name its own origin for CORS or its redirects. A guest image from before this release, or a node below it, is told none.
+
 ## Sessions and revoking them
 
 A session lasts at most `session_lifetime` (12 hours by default). What a GitHub person may see is read again from GitHub every `authorization_recheck` (5 minutes): a repository they lose is gone from the first request after the next recheck, so within that interval, and a person who sees nothing served, or whose GitHub token is revoked, is signed out. The control plane keeps only hashes of what a browser holds, and the person's GitHub token only in memory, so after a restart or a failover a GitHub person signs in again; GitHub approves an App the person already authorised without asking, and asks again only if they revoked it ([the sign-in record](../reference/records/sign-in.md)).

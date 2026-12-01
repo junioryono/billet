@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"slices"
+	"strings"
 
 	"github.com/junioryono/billet/internal/config"
 )
@@ -33,6 +35,15 @@ type WorkspaceSpec struct {
 	// inside the workspace's own network namespace (#510), the only way any connection
 	// reaches the guest. Empty admits none.
 	PreviewPorts []uint16
+	// PreviewURLs is each preview port's URL as a browser opens it, which the guest is
+	// told so its application can name its own origin; empty tells it none.
+	PreviewURLs []PreviewURL
+}
+
+// PreviewURL is one preview port's URL.
+type PreviewURL struct {
+	Port uint16 `json:"port"`
+	URL  string `json:"url"`
 }
 
 // maxPreviewPorts bounds a workspace's preview ports, which are rendered into a rule:
@@ -58,6 +69,47 @@ func (w WorkspaceSpec) CheckPreviewPorts() error {
 	}
 
 	return nil
+}
+
+// maxPreviewURL bounds one preview URL's length.
+const maxPreviewURL = 512
+
+// CheckPreviewURLs refuses preview URLs the guest could be misled by: one for a port that
+// is not a preview port or named twice, or one that is not an http or https origin alone
+// (a host and port, no user, path, query or fragment) of printable characters a shell
+// reads as one word, which the guest writes into an environment file.
+func (w WorkspaceSpec) CheckPreviewURLs() error {
+	for i, p := range w.PreviewURLs {
+		if !w.Permits(p.Port) {
+			return fmt.Errorf("a preview URL names port %d, which is not a preview port", p.Port)
+		}
+
+		if slices.ContainsFunc(w.PreviewURLs[:i], func(q PreviewURL) bool { return q.Port == p.Port }) {
+			return fmt.Errorf("two preview URLs name port %d", p.Port)
+		}
+
+		if !previewOrigin(p.URL) {
+			return fmt.Errorf("the preview URL of port %d is not an http or https origin alone", p.Port)
+		}
+	}
+
+	return nil
+}
+
+// previewOrigin says raw is an http or https origin alone, short and of printable ASCII
+// with nothing a shell would expand or end a word at: url.Parse takes a host of any
+// script, a no-break space included. A query or a fragment is refused as no origin.
+func previewOrigin(raw string) bool {
+	if len(raw) > maxPreviewURL || strings.ContainsFunc(raw, func(r rune) bool {
+		return r <= ' ' || r >= 0x7f || strings.ContainsRune("'\"`$\\;&|<>(){}*!", r)
+	}) {
+		return false
+	}
+
+	u, err := url.Parse(raw)
+
+	return err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != "" && u.User == nil &&
+		u.Path == "" && u.RawQuery == "" && !u.ForceQuery && u.Fragment == "" && u.Opaque == ""
 }
 
 // Permits reports whether port is one of the preview ports.

@@ -37,6 +37,11 @@ func newWorkspaceController(cfg *config.Config, a *alloc.Allocator, plane *nodep
 		opts = append(opts, workspacectl.WithWriteAccess(NewWorkspaceAccess(cfg)))
 	}
 
+	// EACH PREVIEW'S URL, as the edge spells it, which a workspace's guest is told.
+	if cfg.Server != nil && cfg.Server.Edge != nil && cfg.Server.Edge.Previews != nil {
+		opts = append(opts, workspacectl.WithPreviewOrigins(cfg.Server.Edge.PreviewOrigin))
+	}
+
 	opts = append(opts, steering...)
 
 	return workspacectl.New(a, plane, block, deployment, slog.Default(), opts...)

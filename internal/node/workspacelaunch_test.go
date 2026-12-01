@@ -127,7 +127,8 @@ func aLaunch() nodeapi.WorkspaceCommand {
 		Compute: strings.Repeat("b", workspace.IDLength), Provider: config.ProviderFirecracker,
 		Workspace: strings.Repeat("c", workspace.IDLength), Volume: "workspace-" + strings.Repeat("c", workspace.IDLength),
 		Image: "golden", VCPU: 2, Memory: config.GiB, Snapshot: "gold-1", Golden: &nodeapi.SnapshotEvidence{},
-		Network: &nodeapi.WorkspaceNetwork{Allow: []string{"registry.npmjs.org"}, PreviewPorts: []uint16{3000}},
+		Network: &nodeapi.WorkspaceNetwork{Allow: []string{"registry.npmjs.org"}, PreviewPorts: []uint16{3000},
+			Previews: []nodeapi.PreviewURL{{Port: 3000, URL: "https://p3000-ws.previews.example"}}},
 	}
 }
 
@@ -171,10 +172,22 @@ func TestAWorkspaceIsStartedWithItsNetworkOrNotAtAll(t *testing.T) {
 		t.Errorf("the spec's preview ports are %+v, want [3000]", spec.Workspace)
 	}
 
+	// AND ITS PREVIEWS' URLS, which its guest is told.
+	if spec.Workspace == nil || !slices.Equal(spec.Workspace.PreviewURLs,
+		[]provider.PreviewURL{{Port: 3000, URL: "https://p3000-ws.previews.example"}}) {
+		t.Errorf("the spec's preview URLs are %+v, want the command's", spec.Workspace)
+	}
+
 	for name, change := range map[string]func(*nodeapi.WorkspaceCommand){
 		"no network":         func(c *nodeapi.WorkspaceCommand) { c.Network = nil },
 		"an unread entry":    func(c *nodeapi.WorkspaceCommand) { c.Network.Allow = []string{"not a name!"} },
 		"a port named twice": func(c *nodeapi.WorkspaceCommand) { c.Network.PreviewPorts = []uint16{3000, 3000} },
+		"a URL that is no origin": func(c *nodeapi.WorkspaceCommand) {
+			c.Network.Previews = []nodeapi.PreviewURL{{Port: 3000, URL: "https://a.example/$(id)"}}
+		},
+		"a URL of no preview port": func(c *nodeapi.WorkspaceCommand) {
+			c.Network.Previews = []nodeapi.PreviewURL{{Port: 22, URL: "https://a.example"}}
+		},
 	} {
 		r, host := launchingRunner(t, nil)
 

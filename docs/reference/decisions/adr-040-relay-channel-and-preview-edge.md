@@ -1,6 +1,6 @@
 # ADR-040: A relay channel the node dials, and a preview edge in front of it
 
-Proposed, 2026-11-30. Issue #511, building [ADR-017](adr-017-workspaces.md)'s "Access". It is built in parts. The relay channel (wire 57) is built: a node dials it after registering, and the plane opens a job's terminal, a workspace's terminal and a workspace's preview port on it. The preview edge is built, over #976's per-workspace network. Attach over the edge is built: `billet ws attach` reaches a terminal in its owner's running workspace. The OAuth callback broker follows, and each part's paragraphs below say whether it is built.
+Proposed, 2026-11-30. Issue #511, building [ADR-017](adr-017-workspaces.md)'s "Access". It is built in parts. The relay channel (wire 57) is built: a node dials it after registering, and the plane opens a job's terminal, a workspace's terminal and a workspace's preview port on it. The preview edge is built, over #976's per-workspace network. Attach over the edge is built: `billet ws attach` reaches a terminal in its owner's running workspace. The OAuth callback broker is built, and a workspace's guest is told its previews' URLs (wire 62). Every part below is built.
 
 ## Context
 
@@ -52,7 +52,7 @@ The vocabulary is closed. A kind the node does not know is refused by its own co
 - A node below 57 dials none. A job's terminal there still goes by `CommandAttach`, and a workspace's terminal or preview answers that it is not offered.
 - An older plane answers the route with a bare 404, so a node dials only at the version it negotiated.
 
-### The preview edge (built; its guest's URLs follow with the OAuth broker)
+### The preview edge (built)
 
 **Previews are served by the control plane's edge (ADR-035), on a domain of their own.**
 - `server.edge.previews` names a domain that serves nothing but previews, and its wildcard certificate.
@@ -90,7 +90,12 @@ A later front end is added to that list deliberately. The application's own cook
 - A preview session runs at most 64 requests at once, and every preview together at most 512, taken before anything is read, so previews' long connections never take what sign-in and the API are served with; a binding holds at most 64 streams, each taking its place before it is dialled, refused at once when none is free, opening within 30 seconds (an open whose frame cannot be written to a stalled channel is bounded instead by the channel's own 45 seconds), and giving it back only once it is closed, since a dial outlives the request that asked for it and an upgraded connection leaves the transport's count. A preview's response is not bound by the edge's own read and write timeouts: its authorisation and its binding end it, and when either does, a write or read blocked on a browser that stopped reading is interrupted, a WebSocket's connection closed, and the interruption is over before the request returns.
 - Every request a preview serves marks its workspace in use at most once a minute, beside the request, so idle warnings see a preview in use however its connections are reused.
 
-**What an application learns of its own URLs** (follows with the OAuth broker, which an application's sign-in needs beside it). Each preview's URL reaches the guest's metadata under `previews` with its port. The guest agent writes the URLs to `/run/billet/previews.json` and `/run/billet/previews.env`, so an application can set its own redirect URLs and CORS origins.
+**What an application learns of its own URLs** (built, wire 62).
+- The control plane names each preview port's URL in the workspace's network, spelled by the one function the edge serves previews under (`config.EdgeConfig.PreviewOrigin`). A fork is told its own, since its id is its own.
+- The node holds each URL to an http or https origin alone, on one of the workspace's preview ports, in printable ASCII with nothing a shell would expand. It refuses to start a workspace whose command names any other.
+- The guest's metadata carries them under `previews`, one JSON string as `registry-mirrors` is.
+- At every start the guest agent writes them to `/run/billet/previews.json` (the list) and `/run/billet/previews.env` (`BILLET_PREVIEW_URL_<port>=<url>`), so an application can set its own redirect URLs and CORS origins. It removes both files first: a fork restored from another workspace's snapshot holds that workspace's files in `/run` until then. A list that is not ports and origins alone is written nowhere.
+- A node below 62 ignores the field (reported, never refused), and its guest is told nothing.
 
 **On a loopback edge**, which serves plain HTTP for a browser on the same machine, the preview, hand-off and session cookies are set without `Secure` and without the `__Host-` prefix, as every edge cookie is there; everything else above holds.
 
@@ -143,13 +148,21 @@ The command line's reader sees 1000 and 1001 alike as the stream's end; only the
 
 The library is `github.com/coder/websocket`, behind one package, `internal/websocket`, which the edge and the command line share.
 
-### The OAuth callback broker (proposed)
+### The OAuth callback broker (built)
 
 **An application's OAuth provider redirects to a fixed callback on the edge.**
 - The callback is `<public origin>/previews/oauth/callback`, registered with the provider once for every workspace.
-- **The start.** The application starts its flow through its preview host. The edge replaces its `state` with a ticket that lasts ten minutes and is bound to the person's session, the workspace, its current compute, the preview host and the application's callback path.
-- **The return.** On the callback, the ticket is used once, the session cookie must be the ticket's, and the workspace must still run on the same compute.
-- **The forward.** Only then does the browser go to the workspace's own callback, with the provider's answer and the application's own `state`.
+- **The start.** The application sends the browser to `/__billet/oauth/start?to=<the provider's authorisation URL>&callback=<a path>` on its preview host, with its preview session.
+  - It must be a navigation.
+  - `to` must be an absolute https URL with no user and no fragment, off the control plane's origin and the preview domain. Its one `redirect_uri` must be the broker's callback, exactly. It may name at most one `state`, and no `response_mode` but `query`: a form post carries no session cookie across sites.
+  - `callback` must be a path on the preview, with no query, and nothing under `/__billet/`.
+  - The edge replaces the application's `state` with a ticket, one-use and held by its hash for ten minutes. The ticket is bound to the parent session, the workspace, the compute the preview is bound to now, the preview host, the callback path, and the application's own `state`.
+  - A session holds at most 32 tickets, and the control plane 10,000.
+- **The return.** On the callback, the ticket is spent before it is judged. The session cookie must be the ticket's, by its hash, and still stand (rechecked). The owner must still be authorised for the preview, and the workspace must still run on the same compute.
+- **The forward.** Only then does the browser go to `<the preview's origin><callback>`, with the provider's parameters and the application's own `state`, or none when it sent none.
+- Every refusal forwards nothing and quotes nothing the provider sent. A refusal for a missing session never sends the browser to sign in, which would carry the provider's code along. Both ends answer with `Referrer-Policy: no-referrer`.
+
+**The edge's own authorisation server sends no code to itself or a preview.** Dynamic registration accepts any https redirect. A client id carries its registration, so one can be made by hand. Without this refusal, a guest could send its owner's browser through the edge's consent with the broker's callback as the redirect and a ticket as `state`, and receive a billet code. So a redirect to the control plane's own origin (host and port) or into the preview domain is refused at registration, and again at authorize. A loopback client on another port is not the control plane.
 
 ### What revises #28's listener rule
 

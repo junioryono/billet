@@ -2003,6 +2003,49 @@ if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
 		fi
 	fi
 	# BILLET_GUEST_WORKSPACE_ATTACH_START_END
+	# BILLET_GUEST_WORKSPACE_PREVIEWS_BEGIN
+	# EACH PREVIEW'S URL (#511, ADR-040), as a browser opens it, written where the
+	# workspace's application can read it to name its own origin: previews.json, the list as
+	# the host gave it, and previews.env, a BILLET_PREVIEW_URL_<port>=<url> line for each.
+	# Written afresh at every start from this guest's own metadata, and removed first: a fork
+	# restored from another workspace's snapshot holds that workspace's files in /run until
+	# this runs, and one whose host names none keeps none. A list that is not ports and
+	# origins alone is written nowhere. A read that got no answer is asked again after a
+	# fresh token, as the terminal's is.
+	previews_dir=${BILLET_PREVIEWS_DIR:-/run/billet}
+	while :; do
+		previews_read=0
+		previews=$(fetch previews 2>/dev/null) || previews_read=$?
+		if [ "$previews_read" -eq 0 ] || [ "$previews_read" -eq 3 ]; then
+			break
+		fi
+		remint
+		sleep 5
+	done
+	rm -f "$previews_dir/previews.json" "$previews_dir/previews.env"
+	if [ "$previews_read" -eq 0 ]; then
+		if jq -e '
+			type == "array" and length <= 64 and
+			all(.[]; type == "object" and keys == ["port", "url"] and
+				(.port | type == "number" and . == floor and . >= 1 and . <= 65535) and
+				(.url | type == "string" and
+					test("^https?://[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::[1-9][0-9]{0,4})?$"))) and
+			([.[].port] | unique | length) == length
+		' >/dev/null 2>&1 <<<"$previews" &&
+			mkdir -p "$previews_dir" &&
+			jq -c . <<<"$previews" >"$previews_dir/.previews.json.tmp" &&
+			jq -r '.[] | "BILLET_PREVIEW_URL_\(.port)=\(.url)"' <<<"$previews" >"$previews_dir/.previews.env.tmp" &&
+			chmod 0644 "$previews_dir/.previews.json.tmp" "$previews_dir/.previews.env.tmp" &&
+			mv -f "$previews_dir/.previews.json.tmp" "$previews_dir/previews.json" &&
+			mv -f "$previews_dir/.previews.env.tmp" "$previews_dir/previews.env"; then
+			log "wrote the workspace's preview URLs"
+		else
+			rm -f "$previews_dir/.previews.json.tmp" "$previews_dir/.previews.env.tmp" \
+				"$previews_dir/previews.json" "$previews_dir/previews.env"
+			log "the workspace's preview URLs were not written"
+		fi
+	fi
+	# BILLET_GUEST_WORKSPACE_PREVIEWS_END
 	exit 0
 fi
 # BILLET_AGENT_WORKSPACE_END
