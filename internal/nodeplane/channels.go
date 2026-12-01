@@ -81,10 +81,12 @@ type admission func(ctx context.Context) error
 
 // channel is a node process's relay channel. dial is the process's own number for the
 // dial that made it: one older than a dial already taken never replaces that dial's
-// channel.
+// channel. open, when session is nil, starts the session once the book takes the channel,
+// so a dial it refuses carries nothing.
 type channel struct {
 	incarnation string
 	session     *mux.Session
+	open        func() *mux.Session
 	admit       admission
 	dial        uint64
 }
@@ -203,6 +205,12 @@ func (b *channelBook) take(ctx context.Context, key channelKey, c *channel, regi
 		return nil, false
 	}
 
+	// STARTED ONLY NOW THE DIAL IS TAKEN: mux.Open waits for nothing, and a refused dial
+	// never sends a frame.
+	if c.session == nil {
+		c.session = c.open()
+	}
+
 	if b.channels == nil {
 		b.channels = map[channelKey]*channel{}
 	}
@@ -314,6 +322,25 @@ func (b *channelBook) forget(key channelKey, c *channel) {
 // still running.
 func (b *channelBook) dropSuperseded(node string, registered registration) {
 	b.mu.Lock()
+
+	// A STOPPED BOOK HAS TAKEN EVERY CHANNEL OUT ALREADY: the registration waits for its
+	// node's to close, and reads nothing that takes the plane's mutex under the book's.
+	if b.closed {
+		var closing []*channel
+
+		for c, key := range b.leaving {
+			if key.node == node {
+				closing = append(closing, c)
+			}
+		}
+		b.mu.Unlock()
+
+		for _, c := range closing {
+			<-c.session.Done()
+		}
+
+		return
+	}
 
 	incarnation, version, ok := registered()
 	ineligible := func(c *channel) bool {
@@ -440,9 +467,14 @@ func (b *channelBook) stillCurrent(key channelKey, c *channel, registered regist
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
+	// A STOPPED BOOK ANSWERS BEFORE IT ASKS, as take does.
+	if b.closed {
+		return false
+	}
+
 	incarnation, version, ok := registered()
 
-	return !b.closed && ok && version >= nodeapi.VersionRelayChannel && incarnation == c.incarnation &&
+	return ok && version >= nodeapi.VersionRelayChannel && incarnation == c.incarnation &&
 		b.channels[key] == c && c.session.Err() == nil
 }
 
@@ -793,12 +825,19 @@ func (h *handler) channel(w http.ResponseWriter, r *http.Request) {
 	// INSTALLED ONLY IF THE PROCESS IS STILL THE REGISTERED ONE, judged again under the
 	// book's lock: a successor that registered while this connection was upgraded keeps its
 	// channel, and this one is closed.
+	//
+	// ITS SESSION STARTS ONLY ONCE IT IS TAKEN, so a dial the book refuses, one the node
+	// gave up on among them, is closed having carried nothing.
 	life := context.WithoutCancel(r.Context())
-	session := mux.Open(life, stream, opts)
+	c := &channel{incarnation: claimed, admit: admit, dial: dial,
+		open: func() *mux.Session { return mux.Open(life, stream, opts) }}
 
-	if !h.plane.channels.install(life, channelKey{node: node, class: class},
-		&channel{incarnation: claimed, session: session, admit: admit, dial: dial}, h.plane.registrationOf(node)) {
-		_ = session.Close()
+	if !h.plane.channels.install(life, channelKey{node: node, class: class}, c, h.plane.registrationOf(node)) {
+		if c.session != nil {
+			_ = c.session.Close()
+		} else {
+			_ = stream.Close()
+		}
 	}
 }
 

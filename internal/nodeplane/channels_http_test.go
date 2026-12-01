@@ -199,7 +199,7 @@ func TestTheNodesNumberDecidesWhichDialStandsOverTheWire(t *testing.T) {
 
 		conn := rawDial(t, base, c.Incarnation(), number)
 		if conn == nil {
-			return
+			t.Fatalf("dial %s was not upgraded: the plane learns it is stale only after", number)
 		}
 
 		if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
@@ -239,9 +239,24 @@ func TestTheNodesNumberDecidesWhichDialStandsOverTheWire(t *testing.T) {
 
 	echoNode(t, third)
 
-	// DIAL 2'S CHANNEL WAS REPLACED, and its terminal ended with it.
-	if _, err := io.ReadAll(first); !errors.Is(err, mux.ErrClosed) {
-		t.Fatalf("dial 2's terminal ended with %v once dial 3 was taken, want mux.ErrClosed", err)
+	// DIAL 2'S CHANNEL WAS REPLACED, and its terminal ended with it; bounded, since dial 2's
+	// node would otherwise answer pings for ever.
+	ended := make(chan error, 1)
+
+	go func() {
+		_, err := io.ReadAll(first)
+		ended <- err
+	}()
+
+	select {
+	case err := <-ended:
+		if !errors.Is(err, mux.ErrClosed) {
+			t.Fatalf("dial 2's terminal ended with %v once dial 3 was taken, want mux.ErrClosed", err)
+		}
+	case <-time.After(10 * time.Second):
+		_ = first.Close()
+
+		t.Fatal("dial 2's terminal went on after dial 3 was taken")
 	}
 
 	answers(terminal(), "dial 3's terminal")

@@ -1437,9 +1437,11 @@ type secondCloseWaits struct {
 }
 
 func (c *secondCloseWaits) Close() error {
+	// THE ORDINAL BEFORE THE CLOSE, so the close that wakes the handler is the first.
+	held := c.closes.Add(1) > 1
 	err := c.Conn.Close()
 
-	if c.closes.Add(1) > 1 {
+	if held {
 		<-c.release
 	}
 
@@ -1519,6 +1521,13 @@ func TestAStopCutsAConnectionStillBeingUpgraded(t *testing.T) {
 		default:
 		}
 
+		// THE HANDLER IS WHAT THE STOP WAITS FOR: its own close is the one held.
+		select {
+		case <-handled:
+			t.Fatal("the handler returned before its own close was released")
+		default:
+		}
+
 		release()
 		synctest.Wait()
 
@@ -1560,3 +1569,93 @@ func TestAStoppedBookTakesNoDialAndAsksNothing(t *testing.T) {
 // openMark marks an open's context, so a fake admission tells the open's check from the
 // periodic one.
 type openMark struct{}
+
+// A DIAL THE BOOK REFUSES CARRIES NOTHING BUT ITS UPGRADE: the session starts only once the
+// dial is taken, so one held while the book decides, across several keepalive ticks, and
+// then refused, is closed having sent no frame.
+func TestARefusedDialCarriesNothingButItsUpgrade(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		p := aPlaneWithNode()
+		p.channels.opts = mux.Options{PingEvery: time.Second, DeadAfter: time.Hour}
+
+		deciding := make(chan struct{})
+		decide := make(chan struct{})
+
+		var once sync.Once
+
+		release := func() { once.Do(func() { close(decide) }) }
+		t.Cleanup(release)
+
+		p.channels.claim = func(string, string, uint64) bool {
+			close(deciding)
+			<-decide
+
+			return false
+		}
+
+		near, far := net.Pipe()
+
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/nodes/n1/channels/interactive", nil)
+		req.SetPathValue("node", "n1")
+		req.SetPathValue("class", string(nodeapi.ChannelInteractive))
+		req.Header.Set("Upgrade", nodeapi.ChannelProtocol)
+		req.Header.Set(nodeapi.HeaderIncarnation, "incarnation-1")
+		req.Header.Set(nodeapi.HeaderChannelDial, "1")
+
+		read := make(chan []byte, 1)
+
+		go func() {
+			all, _ := io.ReadAll(far) //nolint:errcheck // what was read before the close is what is checked
+			read <- all
+		}()
+
+		handled := make(chan struct{})
+
+		go func() {
+			(&handler{plane: p}).channel(&hijackWriter{header: http.Header{}, conn: near}, req)
+			close(handled)
+		}()
+
+		<-deciding
+
+		// SEVERAL KEEPALIVE TICKS WHILE THE BOOK DECIDES.
+		time.Sleep(3 * time.Second)
+		synctest.Wait()
+
+		release()
+		<-handled
+
+		got := string(<-read)
+		want := "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: " + nodeapi.ChannelProtocol + "\r\n\r\n"
+
+		if got != want {
+			t.Fatalf("a refused dial carried %q, want its upgrade alone", got)
+		}
+	})
+}
+
+// A STOPPED BOOK ASKS NOTHING WHEN AN OPEN CHECKS ITS CHANNEL AGAIN, OR A REGISTRATION ARRIVES:
+// asking takes the plane's mutex, and a stop needs the book's lock to finish.
+func TestAStoppedBookAsksNothingOfALateOpenOrRegistration(t *testing.T) {
+	t.Parallel()
+
+	var b channelBook
+
+	c, _ := dialled(t, "incarnation-1")
+	b.install(t.Context(), interactive, c, registeredOne)
+	b.closeAll()
+
+	asked := func() (string, int, bool) {
+		t.Error("a stopped book asked who is registered")
+
+		return "incarnation-1", nodeapi.VersionRelayChannel, true
+	}
+
+	if b.stillCurrent(interactive, c, asked) {
+		t.Error("a stopped book called a channel current")
+	}
+
+	b.dropSuperseded("n1", asked)
+}

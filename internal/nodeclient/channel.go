@@ -63,6 +63,9 @@ func (c *Client) DialChannel(ctx context.Context, class nodeapi.ChannelClass) (i
 	// NEVER FOLLOWED ANYWHERE ELSE: whoever holds the channel opens streams on this node.
 	client := *at.http
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	// THE UPGRADE IS BOUNDED BY dialCtx ALONE: a client Timeout wraps the answer's body in
+	// one that cannot be written to, and the channel is that body.
+	client.Timeout = 0
 
 	resp, err := client.Do(req)
 	if err != nil {
