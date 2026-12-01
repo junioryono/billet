@@ -54,6 +54,9 @@ type scriptedWire struct {
 	stopUnproved bool
 	// onDeliver runs while a deliver is held by the node, before it is answered.
 	onDeliver func()
+	// echoToken answers every deliver, and every start carrying a token, as a refusal
+	// whose text quotes the token it carried: a node or backend that leaks.
+	echoToken bool
 
 	// others are hosts besides ctlNode the wire reaches, and wires what each speaks, the
 	// newest where it says none; a command whose floor is above it is not delivered.
@@ -138,6 +141,16 @@ func (w *scriptedWire) WorkspaceCommand(_ context.Context, node string, kind nod
 	if w.goldenAbsent && kind == nodeapi.CommandWorkspaceLaunch {
 		return nodeapi.CommandResult{Error: "the golden is not on this host",
 			Workspace: &nodeapi.WorkspaceResult{NothingStarted: true, Absent: true}}, incarnation, nil
+	}
+
+	if w.echoToken && len(body.Deliveries) > 0 && body.Deliveries[0].Token != nil {
+		quoted := "the backend said: bad token " + body.Deliveries[0].Token.Reveal()
+		if kind == nodeapi.CommandWorkspaceDeliver {
+			return nodeapi.CommandResult{Error: quoted}, incarnation, nil
+		}
+
+		return nodeapi.CommandResult{Error: quoted, Workspace: &nodeapi.WorkspaceResult{NothingStarted: true}},
+			incarnation, nil
 	}
 
 	if w.deliverFails && kind == nodeapi.CommandWorkspaceDeliver {

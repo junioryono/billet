@@ -58,6 +58,23 @@ func (r *Runner) WorkspaceCommand(
 	starts := kind == nodeapi.CommandWorkspaceLaunch || kind == nodeapi.CommandWorkspaceResume ||
 		kind == nodeapi.CommandWorkspaceFork || kind == nodeapi.CommandGoldenBuild
 
+	// A DELIVERY THIS NODE DOES NOT DEFINE, OR NOT WHOLE, is refused: each kind's issue
+	// defines its own, delivered only once the fork is recorded proved unique and
+	// released (#938), since every fork of a golden resumes the same memory and what one
+	// is given before then another could read. Refused when the command is taken, before
+	// anything is asked of the backend (a draining node's look for what is there
+	// included) and before any answer a start gives itself (a resume or a launch found
+	// running). The guest's delivery stage refuses a kind it does not receive too.
+	deliveries, err := deliveriesOf(kind, cmd)
+	if err != nil {
+		res.Error = err.Error()
+		// NOT ATTEMPTED, AND SAID SO: nothing was asked of the backend, so a start the
+		// plane had placed goes back to placed rather than read as one that may have run.
+		res.Workspace.NotAttempted = true
+
+		return res
+	}
+
 	// NO NEW VMM ON A NODE THAT IS STOPPING, as for a launch. The refusal proves
 	// nothing started only once the provider positively finds no instance: a start
 	// asked again after its answer was lost may have started one the first time.
@@ -67,23 +84,6 @@ func (r *Runner) WorkspaceCommand(
 		// provider cannot say about, may be what the first attempt started.
 		absent := r.provablyAbsent(ctx, cmd.Compute)
 		res.Workspace.NothingStarted, res.Workspace.NotAttempted = absent, absent
-
-		return res
-	}
-
-	// A DELIVERY THIS NODE DOES NOT DEFINE, OR NOT WHOLE, is refused: each kind's issue
-	// defines its own, delivered only once the fork is recorded proved unique and
-	// released (#938), since every fork of a golden resumes the same memory and what one
-	// is given before then another could read. Refused when the command is taken, before
-	// any answer a start gives itself (a resume or a launch found running), and answered
-	// neither, since nothing was asked of the backend to say what is there. The guest's
-	// delivery stage refuses a kind it does not receive too.
-	deliveries, err := deliveriesOf(kind, cmd)
-	if err != nil {
-		res.Error = err.Error()
-		// NOT ATTEMPTED, AND SAID SO: nothing was asked of the backend, so a start the
-		// plane had placed goes back to placed rather than read as one that may have run.
-		res.Workspace.NotAttempted = true
 
 		return res
 	}

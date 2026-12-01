@@ -104,6 +104,17 @@ type Host struct {
 	views       map[string]map[string]string
 	// serving is what each guest's ports answer (relay.go).
 	serving map[guestKey]Serve
+	// installed is every repository token a guest was handed, oldest first, so what a
+	// start carried can be read after a renewal replaced it (#1001).
+	installed []InstalledToken
+}
+
+// InstalledToken is one repository token a workspace's guest was handed, and whether its
+// start handed it, rather than a renewal.
+type InstalledToken struct {
+	Workspace string
+	Token     agentauth.RepositoryToken
+	ByStart   bool
 }
 
 // NewHost builds an empty host.

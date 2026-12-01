@@ -188,41 +188,84 @@ func TestARepositoryTokenReachesOnlyItsOwnWorkspace(t *testing.T) {
 	}
 }
 
-// A LAUNCH THAT PAIRS ONE WORKSPACE'S VMM WITH ANOTHER'S CHECKOUT MAPS NOTHING INTO IT
-// (#1001): the host's record of whose VMM it is is read before the network is opened or
-// any volume is touched, and the VMM, another workspace's, is left running, never ended.
-func TestALaunchNamingAnotherWorkspaceTouchesNothingOfThisOne(t *testing.T) {
+// A LAUNCH NAMING A VMM THE HOST RECORDED AS ANOTHER GUEST'S TOUCHES NOTHING OF IT (#1001):
+// another workspace's, running or paused, or a guest on a bridge, a job's. The jail's own
+// record is read before anything is torn down, opened or attached, and the VMM is left
+// as it was, never ended: a paused one would otherwise be torn down as one not executing,
+// and a job's ended as a fork whose checkout was never attached.
+func TestALaunchNamingAnotherGuestsVMMTouchesNothingOfIt(t *testing.T) {
 	t.Parallel()
 
-	h, _ := checkoutHarness(t)
-	want := publishWorkspaceGolden(t, h)
+	for name, tc := range map[string]struct {
+		paused, job bool
+	}{
+		"another workspace's, running": {},
+		"another workspace's, paused":  {paused: true},
+		"a guest on a bridge":          {job: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-	vmm, err := launchWorkspace(t, h, aCheckoutSpec(t), want)
-	if err != nil {
-		t.Fatalf("LaunchWorkspace: %v", err)
-	}
+			h, _ := checkoutHarness(t)
+			want := publishWorkspaceGolden(t, h)
 
-	before := len(patched(vmm))
-	disk := len(h.disk.calledVolumes())
+			vmm, err := launchWorkspace(t, h, aCheckoutSpec(t), want)
+			if err != nil {
+				t.Fatalf("LaunchWorkspace: %v", err)
+			}
 
-	other := strings.Repeat("e", 32)
-	spec := aTokenSpec(t)
-	spec.Workspace.WorkspaceID, spec.Workspace.Volume = other, workspaceVolumePrefix+other
+			j := h.p.jailFor(theInstance)
 
-	if _, err := h.p.LaunchWorkspace(t.Context(), spec, "gold-1", want); !errors.Is(err, errNotThisWorkspace) {
-		t.Fatalf("a launch naming another workspace on this VMM = %v, want it refused as another's", err)
-	}
+			res, err := resourcesOf(j)
+			if err != nil {
+				t.Fatal(err)
+			}
 
-	if got := patched(vmm)[before:]; len(got) != 0 {
-		t.Errorf("the other workspace's VMM was sent %v", got)
-	}
+			if tc.job {
+				res.Workspace, res.Checkout, res.CheckoutDevice, res.CheckoutMarked = nil, "", "", false
 
-	if got := h.disk.calledVolumes()[disk:]; len(got) != 0 {
-		t.Errorf("the store was asked %q for a VMM recorded as another workspace's", got)
-	}
+				if err := h.p.writeResources(j, res); err != nil {
+					t.Fatal(err)
+				}
+			}
 
-	if inst, found, err := h.p.Find(t.Context(), theInstance); err != nil || !found || !inst.Running {
-		t.Errorf("the other workspace's VMM is found %t (%v), want it left running", found, err)
+			if tc.paused {
+				vmm.mu.Lock()
+				vmm.state = "Paused"
+				vmm.mu.Unlock()
+			}
+
+			before := len(patched(vmm))
+			disk := len(h.disk.calledVolumes())
+			runs := len(h.commands())
+
+			other := strings.Repeat("e", 32)
+			spec := aTokenSpec(t)
+			spec.Workspace.WorkspaceID, spec.Workspace.Volume = other, workspaceVolumePrefix+other
+
+			if _, err := h.p.LaunchWorkspace(t.Context(), spec, "gold-1", want); !errors.Is(err,
+				errNotThisWorkspace) {
+				t.Fatalf("a launch naming another guest's VMM = %v, want it refused as another's", err)
+			}
+
+			if got := patched(vmm)[before:]; len(got) != 0 {
+				t.Errorf("another guest's VMM was sent %v", got)
+			}
+
+			if got := h.disk.calledVolumes()[disk:]; len(got) != 0 {
+				t.Errorf("the store was asked %q for a VMM recorded as another guest's", got)
+			}
+
+			if got := h.commands()[runs:]; len(got) != 0 {
+				t.Errorf("the host ran %v for a VMM recorded as another guest's", got)
+			}
+
+			if inst, found, err := h.p.Find(t.Context(), theInstance); err != nil || !found ||
+				inst.Running == tc.paused {
+				t.Errorf("another guest's VMM is found %t, running %t (%v), want it left as it was", found,
+					inst != nil && inst.Running, err)
+			}
+		})
 	}
 }
 

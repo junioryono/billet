@@ -618,6 +618,14 @@ func TestAMintedTokenReachingMoreThanAskedIsRevokedAndRefused(t *testing.T) {
 		{"no repository id", func(a map[string]any) {
 			a["repositories"] = []any{map[string]any{"full_name": "acme/widgets"}}
 		}, false},
+		// AND BEFORE WHAT ELSE IS WRONG WITH THE ANSWER: an expiry left out says nothing of
+		// the grant, and an empty list states a grant of no repository, not an answer that
+		// left its list out.
+		{"every repository, its expiry left out", func(a map[string]any) {
+			a["repository_selection"] = "all"
+			delete(a, "expires_at")
+		}, true},
+		{"an empty list of repositories", func(a map[string]any) { a["repositories"] = []any{} }, true},
 		{"a token no guest could hand git", func(a map[string]any) { a["token"] = mintedTok + " and more" }, false},
 		{"no repository name", func(a map[string]any) {
 			a["repositories"] = []any{map[string]any{"id": fakeRepoID}}

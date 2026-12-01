@@ -4,10 +4,65 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/provider"
 )
+
+// A WORKSPACE'S FIRST START IS REFUSED A TOKEN FOR ANOTHER REPOSITORY, before anything
+// starts, as the guest's document refuses it; one for its own is installed, and kept in
+// the host's history as the start's (#1001).
+func TestAFreshStartTakesOnlyItsOwnRepositorysToken(t *testing.T) {
+	t.Parallel()
+
+	p, _ := newProvider(t)
+	ctx := t.Context()
+
+	builder := provider.InstanceName(strings.Repeat("a", 32))
+	if _, err := p.Launch(ctx, provider.Spec{
+		Name: builder, Image: "img", VCPU: 2, Memory: config.GiB, Trust: provider.TrustTrusted,
+		Workload: provider.WorkloadGoldenBuild,
+	}); err != nil {
+		t.Fatalf("Launch the builder: %v", err)
+	}
+
+	ev, err := p.Capture(ctx, builder, "gold-1", "acme/web")
+	if err != nil {
+		t.Fatalf("Capture: %v", err)
+	}
+
+	id := strings.Repeat("c", 32)
+	spec := func(repository string) provider.Spec {
+		tok := agentauth.RepositoryToken{Repository: repository, Token: agentauth.Secret("ghs_fresh"),
+			Expiration: time.Now().Add(time.Hour)}
+
+		return provider.Spec{
+			Name: provider.InstanceName(strings.Repeat("b", 32)), Image: "img", VCPU: 2, Memory: config.GiB,
+			Trust: provider.TrustTrusted, Workload: provider.WorkloadWorkspace,
+			Workspace: &provider.WorkspaceSpec{WorkspaceID: id, Volume: "workspace-" + id, Repository: "acme/web",
+				Deliveries: provider.WorkspaceDeliveries{RepositoryToken: &tok}},
+		}
+	}
+
+	if _, err := p.LaunchWorkspace(ctx, spec("acme/other"), "gold-1", ev); err == nil {
+		t.Fatal("a first start carrying another repository's token was started")
+	}
+
+	if got := p.host.RepositoryTokensOf(id); len(got) != 0 {
+		t.Fatalf("a refused start installed %d tokens", len(got))
+	}
+
+	if _, err := p.LaunchWorkspace(ctx, spec("acme/web"), "gold-1", ev); err != nil {
+		t.Fatalf("LaunchWorkspace with its own repository's token: %v", err)
+	}
+
+	if got := p.host.RepositoryTokensOf(id); len(got) != 1 || !got[0].ByStart ||
+		got[0].Token.Token.Reveal() != "ghs_fresh" {
+		t.Errorf("the start installed %d tokens, want its own, by the start", len(got))
+	}
+}
 
 // A LAUNCH ASKED AGAIN IS THE SAME INSTANCE, WHATEVER HAS BECOME OF ITS GOLDEN OR THE
 // HOST'S READINESS SINCE (#976): the node asks a launch of a workspace that already runs,

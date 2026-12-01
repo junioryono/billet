@@ -13,6 +13,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"strings"
 	"time"
@@ -143,6 +144,12 @@ type Controller struct {
 	// renewNext is where the next pass's renewals begin, so a pass that ran out of time
 	// leaves none to wait behind the same ones again.
 	renewNext int
+	// startMints is the wall-clock time this pass has spent minting starts' tokens, and
+	// revokesLeft how many revocations it may still ask: each is the pass's whole
+	// allowance, so neither a backlog of starts nor two sweeps of the queue take the time
+	// a running guest's renewal needs.
+	startMints  time.Duration
+	revokesLeft int
 }
 
 // Option configures a Controller.
@@ -572,9 +579,31 @@ func (c *Controller) Run(ctx context.Context) {
 	}
 }
 
+// String, GoString, Format and LogValue render a Controller by name alone: it holds the
+// repository tokens it minted, which nothing but the wire may carry.
+func (c *Controller) String() string {
+	return "workspacectl.Controller{[redacted]}"
+}
+
+func (c *Controller) GoString() string {
+	return "workspacectl.Controller{[redacted]}"
+}
+
+func (c *Controller) Format(f fmt.State, _ rune) {
+	if _, err := io.WriteString(f, "workspacectl.Controller{[redacted]}"); err != nil {
+		return
+	}
+}
+
+func (c *Controller) LogValue() slog.Value {
+	return slog.StringValue("workspacectl.Controller{[redacted]}")
+}
+
 // Pass carries every workspace and golden one step further, and answers every
 // failure it met.
 func (c *Controller) Pass(ctx context.Context) error {
+	c.startMints, c.revokesLeft = 0, tokenRevokesAPass
+
 	// GOLDENS FIRST, so a golden published in this pass has its hosts' fingerprints
 	// asked in this pass too, and a workspace can be created from it at once.
 	errs := []error{
@@ -779,6 +808,10 @@ func (c *Controller) launch(ctx context.Context, cmp workspace.Compute, kind nod
 	if err != nil {
 		return false, err
 	}
+
+	// WHAT THE NODE SAID IS LOGGED AND RECORDED BELOW, and never with a token the start
+	// carried in it.
+	res.Error = scrubbed(res.Error, body.Deliveries)
 
 	switch {
 	case res.OK:

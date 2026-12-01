@@ -436,8 +436,10 @@ func TestAStartIsGivenItsTokenOrWaitsOrSaysWhyNot(t *testing.T) {
 }
 
 // A GRANT OTHER THAN THE ONE ASKED IS THE INSTALLATION'S, NOT A PASSING FAULT: the token
-// in the guest is kept and the mint backs off for the renewal's length, where a fault
-// GitHub could not answer through is asked again after thirty seconds.
+// in the guest is kept and the mint backs off for the renewal's length, but never past a
+// quarter of what the guest's token has left (five of its twenty minutes at the renewal
+// point), where a fault GitHub could not answer through is asked again after thirty
+// seconds.
 func TestAScopeMismatchBacksOffAndAPassingFaultDoesNot(t *testing.T) {
 	t.Parallel()
 
@@ -446,7 +448,7 @@ func TestAScopeMismatchBacksOffAndAPassingFaultDoesNot(t *testing.T) {
 		err   error
 		after time.Duration
 	}{
-		{"a scope mismatch", fmt.Errorf("%w: refused", github.ErrScopeMismatch), github.RepositoryTokenRenewal},
+		{"a scope mismatch", fmt.Errorf("%w: refused", github.ErrScopeMismatch), github.RepositoryTokenRenewal / 4},
 		{"a passing fault", errors.New("github: GitHub did not answer in full"), 30 * time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

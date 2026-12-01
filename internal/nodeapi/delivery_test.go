@@ -122,6 +122,15 @@ func TestADeliveryIsCheckedWhole(t *testing.T) {
 			d.Token = NewCredential(strings.Repeat("x", maxDeliveredToken+1))
 		},
 		"no expiry": func(d *WorkspaceDelivery) { d.ExpiresAt = time.Time{} },
+		"a token with a space": func(d *WorkspaceDelivery) {
+			d.Token = NewCredential(deliveredSecret + " x")
+		},
+		"a token with a newline": func(d *WorkspaceDelivery) {
+			d.Token = NewCredential(deliveredSecret + "\nquit=1")
+		},
+		"a token outside ASCII": func(d *WorkspaceDelivery) {
+			d.Token = NewCredential(deliveredSecret + "é")
+		},
 	} {
 		d := aDelivery()
 		change(&d)

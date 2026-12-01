@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -69,50 +70,6 @@ func TestAStoppingControllerRevokesEveryUndeliveredToken(t *testing.T) {
 	_, minted, revoked := access.counts()
 	if minted != 2 || !slices.Contains(revoked, "ghs_minted-1") || !slices.Contains(revoked, "ghs_minted-2") {
 		t.Errorf("%d tokens minted, never delivered, and %q revoked at the stop, want both", minted, revoked)
-	}
-}
-
-// A TOKEN PROVED DELIVERED IS NEVER REVOKED BY A STOP, whatever came of a later one: a
-// renewal whose compute moved on is revoked, and the token the guest holds is left.
-func TestAStoppingControllerLeavesTheTokenItsGuestHolds(t *testing.T) {
-	t.Parallel()
-
-	ctl, a, _, access, clock := tokenController(t)
-	ws := runningWorkspace(t, ctl, a)
-
-	moved := false
-
-	access.setOnMint(func() {
-		if moved {
-			return
-		}
-
-		moved = true
-
-		cmp, err := a.WorkspaceCompute(t.Context(), ws.CurrentCompute)
-		if err != nil {
-			t.Errorf("read the compute: %v", err)
-
-			return
-		}
-
-		// MOVED ON while the renewal was minted: its delivery is fenced.
-		if _, err := a.MarkComputeStopping(t.Context(), cmp.ID, cmp.Epoch); err != nil {
-			t.Errorf("stop the compute while it is minted for: %v", err)
-		}
-	})
-
-	clock.advance(time.Hour - github.RepositoryTokenRenewal)
-
-	runUntilStopped(t, ctl, "the renewal's mint", func() bool {
-		_, minted, _ := access.counts()
-
-		return minted >= 2
-	})
-
-	if _, _, revoked := access.counts(); slices.Contains(revoked, "ghs_minted-1") ||
-		!slices.Contains(revoked, "ghs_minted-2") {
-		t.Errorf("the stop revoked %q, want the renewal it never delivered and not the token the guest holds", revoked)
 	}
 }
 
@@ -264,6 +221,142 @@ func TestAStoppingVMMsTokensAreRevokedBeforeItsStopIsProved(t *testing.T) {
 	}
 }
 
+// A DELIVERY THE NODE ANSWERED IS CONFIRMED EVEN WHEN ITS PASS WAS CANCELLED MEANWHILE: a
+// stopping controller's cancellation is no word on the compute, and the token the guest
+// now holds is kept, not revoked and not left to look undelivered.
+func TestADeliveryAnsweredAsThePassIsCancelledIsKept(t *testing.T) {
+	t.Parallel()
+
+	ctl, a, wire, access, clock := tokenController(t)
+	runningWorkspace(t, ctl, a)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	wire.mu.Lock()
+	wire.onDeliver = cancel
+	wire.mu.Unlock()
+
+	clock.advance(time.Hour - github.RepositoryTokenRenewal)
+
+	if err := ctl.Pass(ctx); err == nil {
+		t.Log("the cancelled pass reported nothing")
+	}
+
+	if n := wire.count(nodeapi.CommandWorkspaceDeliver); n != 1 {
+		t.Fatalf("the renewal was delivered %d times, want once", n)
+	}
+
+	wire.mu.Lock()
+	wire.onDeliver = nil
+	wire.mu.Unlock()
+
+	// A STOP NOW REVOKES NOTHING: the renewal was confirmed delivered, and the first token
+	// was only replaced.
+	runUntilStopped(t, ctl, "its stop", func() bool { return true })
+
+	if _, _, revoked := access.counts(); len(revoked) != 0 {
+		t.Errorf("a delivery answered as its pass was cancelled left %q revoked, want none", revoked)
+	}
+}
+
+// A CLAIM READ THAT COULD NOT BE MADE DECIDES NOTHING: a renewal minted as its pass is
+// cancelled is kept, undelivered, and the next pass delivers that same token rather than
+// revoking it and minting another.
+func TestARenewalWhoseClaimCouldNotBeReadIsDeliveredLater(t *testing.T) {
+	t.Parallel()
+
+	ctl, a, wire, access, clock := tokenController(t)
+	runningWorkspace(t, ctl, a)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	access.setOnMint(cancel)
+	clock.advance(time.Hour - github.RepositoryTokenRenewal)
+
+	if err := ctl.Pass(ctx); err == nil {
+		t.Log("the cancelled pass reported nothing")
+	}
+
+	access.setOnMint(nil)
+
+	if _, minted, revoked := access.counts(); minted != 2 || len(revoked) != 0 {
+		t.Fatalf("the cancelled pass minted %d tokens and revoked %q, want the renewal minted and kept", minted,
+			revoked)
+	}
+
+	clock.advance(30 * time.Second)
+	passes(t, ctl, 1)
+
+	if got := wire.tokensSent(nodeapi.CommandWorkspaceDeliver); !slices.Equal(got, []string{"ghs_minted-2"}) {
+		t.Errorf("the next pass delivered %q, want the renewal minted before", got)
+	}
+
+	if _, minted, revoked := access.counts(); minted != 2 || len(revoked) != 0 {
+		t.Errorf("the next pass left %d minted and %q revoked, want the same renewal and nothing revoked", minted,
+			revoked)
+	}
+}
+
+// A NODE THAT QUOTES THE TOKEN IT WAS SENT NEVER PUTS IT IN THE LEDGER OR AN ERROR: a
+// start's refusal is recorded, and a delivery's failure returned, with the token scrubbed.
+func TestANodeQuotingItsTokenReachesNoLedgerAndNoError(t *testing.T) {
+	t.Parallel()
+
+	t.Run("a start", func(t *testing.T) {
+		t.Parallel()
+
+		ctl, a, wire, _, _ := tokenController(t)
+		g := publishedGoldenThrough(t, ctl, a)
+
+		wire.mu.Lock()
+		wire.echoToken = true
+		wire.mu.Unlock()
+
+		ws, err := ctl.Create(t.Context(), workspacectl.CreateRequest{Owner: "octocat", Organisation: "acme",
+			Repository: "acme/web", Name: "quoted", GoldenID: g.ID, By: "test"})
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+
+		err = ctl.Pass(t.Context())
+		if err != nil && strings.Contains(err.Error(), "ghs_minted-1") {
+			t.Errorf("the pass's error quotes the token: %v", err)
+		}
+
+		computes, err := a.WorkspaceComputesOf(t.Context(), ws.ID)
+		if err != nil || len(computes) == 0 {
+			t.Fatalf("the workspace's computes = %d (%v)", len(computes), err)
+		}
+
+		refused := computes[0]
+		if refused.Phase != workspace.PhaseRefused || !strings.Contains(refused.Detail, "[redacted]") ||
+			strings.Contains(refused.Detail, "ghs_minted-1") {
+			t.Errorf("the refused start is %s, recorded %q: want refused, the token scrubbed", refused.Phase,
+				refused.Detail)
+		}
+	})
+
+	t.Run("a delivery", func(t *testing.T) {
+		t.Parallel()
+
+		ctl, a, wire, _, clock := tokenController(t)
+		runningWorkspace(t, ctl, a)
+
+		wire.mu.Lock()
+		wire.echoToken = true
+		wire.mu.Unlock()
+
+		clock.advance(time.Hour - github.RepositoryTokenRenewal)
+
+		err := ctl.Pass(t.Context())
+		if err == nil || !strings.Contains(err.Error(), "[redacted]") || strings.Contains(err.Error(), "ghs_minted-2") {
+			t.Errorf("the failed delivery's error = %v, want the node's answer with the token scrubbed", err)
+		}
+	})
+}
+
 // A START WHOSE OWNER WAS RECORDED BY GITHUB'S IDS WAITS WHEN NO WORKSPACES APP IS LEFT TO
 // ASK, as it does when GitHub does not answer: it never starts without GitHub's word.
 func TestAStartWaitsWhenNoWorkspacesAppIsLeft(t *testing.T) {
@@ -322,7 +415,49 @@ func TestADeliveryAnsweredAfterItsComputeMovedOnIsRevoked(t *testing.T) {
 		t.Fatalf("the renewal was delivered %d times, want once", n)
 	}
 
-	if _, _, revoked := access.counts(); !slices.Contains(revoked, "ghs_minted-2") {
-		t.Errorf("a delivery answered after its compute moved on left %q revoked, want the renewal", revoked)
+	if _, _, revoked := access.counts(); !slices.Contains(revoked, "ghs_minted-2") ||
+		!slices.Contains(revoked, "ghs_minted-1") {
+		t.Errorf("a delivery answered after its compute moved on left %q revoked, want both its tokens", revoked)
+	}
+}
+
+// A RENEWAL MINTED AS ITS COMPUTE MOVES ON IS NEVER DELIVERED, AND EVERY TOKEN OF THE
+// COMPUTE GOES IN THAT PASS: the claim's read proves the VMM no longer its running
+// workspace's, so the token its guest holds is revoked with the renewal, not left for a
+// later pass a stopping controller may never run.
+func TestARenewalMintedAsItsComputeMovesOnRevokesEveryToken(t *testing.T) {
+	t.Parallel()
+
+	ctl, a, wire, access, clock := tokenController(t)
+	ws := runningWorkspace(t, ctl, a)
+
+	access.setOnMint(func() {
+		cmp, err := a.WorkspaceCompute(t.Context(), ws.CurrentCompute)
+		if err != nil {
+			t.Errorf("read the compute: %v", err)
+
+			return
+		}
+
+		if _, err := a.MarkComputeStopping(t.Context(), cmp.ID, cmp.Epoch); err != nil {
+			t.Errorf("stop the compute while it is minted for: %v", err)
+		}
+	})
+
+	clock.advance(time.Hour - github.RepositoryTokenRenewal)
+
+	if err := ctl.Pass(t.Context()); err == nil {
+		t.Error("the fenced renewal's pass reported nothing")
+	}
+
+	access.setOnMint(nil)
+
+	if n := wire.count(nodeapi.CommandWorkspaceDeliver); n != 0 {
+		t.Errorf("a renewal minted as its compute moved on was delivered %d times", n)
+	}
+
+	if _, _, revoked := access.counts(); !slices.Contains(revoked, "ghs_minted-1") ||
+		!slices.Contains(revoked, "ghs_minted-2") {
+		t.Errorf("the pass revoked %q, want the guest's token and the renewal", revoked)
 	}
 }

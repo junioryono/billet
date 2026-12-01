@@ -378,23 +378,32 @@ func TestADeliveryIsRefusedBeforeAnyStartAnswers(t *testing.T) {
 		name := provider.InstanceName(cmd.Compute)
 		cmd.Deliveries = deliveries
 
-		for _, kind := range []nodeapi.CommandKind{nodeapi.CommandWorkspaceLaunch, nodeapi.CommandWorkspaceFork,
-			nodeapi.CommandWorkspaceResume} {
-			r, host := launchingRunner(t, map[string]*provider.Instance{name: {ID: name, Name: name, Running: true}})
+		// A DRAINING NODE REFUSES IT THE SAME WAY, before it looks for what is there: an
+		// absent instance would otherwise answer the start as one that started nothing.
+		for _, draining := range []bool{false, true} {
+			for _, kind := range []nodeapi.CommandKind{nodeapi.CommandWorkspaceLaunch, nodeapi.CommandWorkspaceFork,
+				nodeapi.CommandWorkspaceResume} {
+				live := map[string]*provider.Instance{name: {ID: name, Name: name, Running: true}}
+				if draining {
+					live = nil
+				}
 
-			res := r.WorkspaceCommand(t.Context(), kind, cmd, false)
-			if res.OK || !strings.Contains(res.Error, "deliver") || res.Workspace == nil ||
-				res.Workspace.NothingStarted || res.Workspace.Stopped || !res.Workspace.NotAttempted {
-				t.Errorf("%s naming %s = %+v (%s), want it refused, answered neither", kind, why, res.Workspace,
-					res.Error)
-			}
+				r, host := launchingRunner(t, live)
 
-			if strings.Contains(res.Error, "ghs") {
-				t.Errorf("%s naming %s quoted the token: %s", kind, why, res.Error)
-			}
+				res := r.WorkspaceCommand(t.Context(), kind, cmd, draining)
+				if res.OK || !strings.Contains(res.Error, "deliver") || res.Workspace == nil ||
+					res.Workspace.NothingStarted || res.Workspace.Stopped || !res.Workspace.NotAttempted {
+					t.Errorf("%s naming %s, draining %t = %+v (%s), want it refused, answered not attempted", kind,
+						why, draining, res.Workspace, res.Error)
+				}
 
-			if len(host.specs()) != 0 {
-				t.Errorf("%s naming %s asked the backend %d times", kind, why, len(host.specs()))
+				if strings.Contains(res.Error, "ghs") {
+					t.Errorf("%s naming %s quoted the token: %s", kind, why, res.Error)
+				}
+
+				if len(host.specs()) != 0 {
+					t.Errorf("%s naming %s asked the backend %d times", kind, why, len(host.specs()))
+				}
 			}
 		}
 	}

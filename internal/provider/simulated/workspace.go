@@ -320,6 +320,13 @@ func (p *Provider) recordLocked(spec provider.Spec, ws, volume string) (*provide
 			spec.Name, existing.id)
 	}
 
+	// A TOKEN FOR ANOTHER REPOSITORY THAN THE WORKSPACE'S IS REFUSED BEFORE ANYTHING
+	// STARTS, as the guest's document refuses it.
+	if tok := deliveredToken(spec); tok != nil && !strings.EqualFold(tok.Repository, spec.Workspace.Repository) {
+		return nil, fmt.Errorf("simulated: %s is workspace %s's, for %s, and was handed a token for %s", spec.Name,
+			spec.Workspace.WorkspaceID, spec.Workspace.Repository, tok.Repository)
+	}
+
 	p.host.next++
 
 	r := &record{
@@ -332,8 +339,8 @@ func (p *Provider) recordLocked(spec provider.Spec, ws, volume string) (*provide
 		r.previewURLs = slices.Clone(spec.Workspace.PreviewURLs)
 		r.repository = spec.Workspace.Repository
 
-		if r.token = deliveredToken(spec); r.token != nil {
-			r.tokenVia = tokenByStart
+		if tok := deliveredToken(spec); tok != nil {
+			p.host.installLocked(r, tok, tokenByStart)
 		}
 	}
 	p.host.instances[spec.Name] = r
@@ -376,7 +383,7 @@ func (p *Provider) LaunchWorkspace(
 						existing.repository, tok.Repository)
 				}
 
-				existing.token, existing.tokenVia = tok, tokenByStart
+				p.host.installLocked(existing, tok, tokenByStart)
 			}
 
 			return p.render(existing), nil
@@ -500,7 +507,7 @@ func (p *Provider) ResumeWorkspace(
 					spec.Workspace.WorkspaceID, tok.Repository)
 			}
 
-			existing.token, existing.tokenVia = tok, tokenByStart
+			p.host.installLocked(existing, tok, tokenByStart)
 		}
 
 		return p.render(existing), nil
@@ -734,25 +741,32 @@ func (p *Provider) UpdateRepositoryToken(ctx context.Context, instance, workspac
 			instance, workspace, tok.Repository)
 	}
 
-	r.token, r.tokenVia = &tok, tokenByRenewal
+	p.host.installLocked(r, &tok, tokenByRenewal)
 
 	return nil
 }
 
-// RepositoryToken is the repository token the guest of the running VMM of workspace
-// was last handed, whether its start handed it (rather than a renewal), and whether one
-// runs and was handed one.
-func (h *Host) RepositoryToken(workspace string) (agentauth.RepositoryToken, bool, bool) {
+// installLocked hands r's guest tok, as via says, and keeps it in the host's history.
+func (h *Host) installLocked(r *record, tok *agentauth.RepositoryToken, via string) {
+	r.token, r.tokenVia = tok, via
+	h.installed = append(h.installed, InstalledToken{Workspace: r.workspace, Token: *tok, ByStart: via == tokenByStart})
+}
+
+// RepositoryTokensOf is every repository token a guest of workspace was handed, oldest
+// first.
+func (h *Host) RepositoryTokensOf(workspace string) []InstalledToken {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	for _, r := range h.instances {
-		if r.workload == provider.WorkloadWorkspace && r.workspace == workspace && r.token != nil {
-			return *r.token, r.tokenVia == tokenByStart, true
+	var out []InstalledToken
+
+	for _, it := range h.installed {
+		if it.Workspace == workspace {
+			out = append(out, it)
 		}
 	}
 
-	return agentauth.RepositoryToken{}, false, false
+	return out
 }
 
 // RestoredReleased reports a resumed instance released once it runs: the simulated

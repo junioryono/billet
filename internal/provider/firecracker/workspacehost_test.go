@@ -1265,10 +1265,7 @@ func TestAForkNeverRecordedReleasedIsRestoredAfresh(t *testing.T) {
 		j := h.p.jailFor(theInstance)
 
 		// RESTORED, NEVER GIVEN ITS CHECKOUT: no volume marked, no checkout told.
-		restored := aWorkspaceSpec(t)
-		restored.Workspace.WorkspaceID = aCheckoutSpec(t).Workspace.WorkspaceID
-
-		if _, err := restoreWorkspace(t, h, restored, want); err != nil {
+		if _, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want); err != nil {
 			t.Fatalf("%s: Restore: %v", name, err)
 		}
 

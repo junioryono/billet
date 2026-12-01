@@ -232,6 +232,9 @@ func (d WorkspaceDelivery) Check() error {
 			return errors.New("a repository token's delivery names no repository")
 		case d.Token == nil || *d.Token == "" || len(*d.Token) > maxDeliveredToken:
 			return errors.New("a repository token's delivery carries no token, or one longer than GitHub mints")
+		case !printableToken(string(*d.Token)):
+			return errors.New("a repository token's delivery carries a token with a space, a control character " +
+				"or a byte outside ASCII, which git could not be given")
 		case d.ExpiresAt.IsZero():
 			return errors.New("a repository token's delivery does not say when it expires")
 		}
@@ -246,6 +249,18 @@ func (d WorkspaceDelivery) Check() error {
 func (d WorkspaceDelivery) LogValue() slog.Value {
 	return slog.GroupValue(slog.String("kind", d.Kind), slog.String("repository", d.Repository),
 		slog.Time("expires_at", d.ExpiresAt))
+}
+
+// printableToken says a token is printable ASCII with no space, as git's credential
+// protocol carries one on a line of its own.
+func printableToken(tok string) bool {
+	for i := range len(tok) {
+		if tok[i] <= ' ' || tok[i] >= 0x7f {
+			return false
+		}
+	}
+
+	return true
 }
 
 // boundedKind is a kind as an error may name it: short, since it is the sender's.

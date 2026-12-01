@@ -476,6 +476,11 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 
 	// FIXED WORDS ONLY: a value from the answer could carry the token it came with.
 	switch {
+	case statesAnotherGrant(out.Selection, out.Permissions, out.Repositories, proof.RepositoryID):
+		// A GRANT STATED AND OTHER THAN THE ONE ASKED is the installation's configuration,
+		// checked before anything else the answer gets wrong or leaves out, so it is
+		// diagnosed as one and backed off from.
+		return refuseScope("it states a grant other than the one repository and two permissions asked")
 	case parseErr != nil || !expires.After(now.Add(RepositoryTokenRenewal)) ||
 		expires.After(now.Add(repositoryTokenLife+repositoryTokenSkew)):
 		// PAST ITS RENEWAL POINT ALREADY is as useless as expired: the loop would
@@ -485,10 +490,6 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 		// A TOKEN NO GUEST COULD HAND GIT is refused here, revoked, rather than refused by
 		// the node after a start was sent for it.
 		return refuse("its token is not printable ASCII on one line, at most 4096 bytes")
-	case statesAnotherGrant(out.Selection, out.Permissions, out.Repositories, proof.RepositoryID):
-		// A GRANT STATED AND OTHER THAN THE ONE ASKED is the installation's configuration,
-		// checked before anything the answer leaves out.
-		return refuseScope("it states a grant other than the one repository and two permissions asked")
 	case out.Repositories == nil || out.Selection == nil || out.Permissions == nil ||
 		len(*out.Repositories) != 1 || (*out.Repositories)[0].ID == nil:
 		// AN ANSWER MISSING ITS EVIDENCE is not a grant other than the one asked: refused as
@@ -522,8 +523,8 @@ func validBearer(bearer string) bool {
 
 // statesAnotherGrant reports whether a mint's answer states, in a field it gives, a grant
 // other than the one asked: a selection other than selected, permissions other than the
-// two, or a repository other than the one, or more than one. A field it leaves out states
-// nothing.
+// two, or a repository other than the one, none, or more than one. A field it leaves out
+// states nothing; a list it gives empty states no repository.
 func statesAnotherGrant(selection *string, permissions map[string]string, repositories *[]struct {
 	ID       *int64 `json:"id"`
 	FullName string `json:"full_name"`
@@ -541,7 +542,7 @@ func statesAnotherGrant(selection *string, permissions map[string]string, reposi
 		return false
 	}
 
-	if len(*repositories) > 1 {
+	if len(*repositories) != 1 {
 		return true
 	}
 

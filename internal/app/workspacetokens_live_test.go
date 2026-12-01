@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"net/http"
 	"os"
@@ -115,9 +116,13 @@ func TestLiveWorkspaceTokenRenewal(t *testing.T) {
 			for _, tok := range slices.Backward(tokens) {
 				status := githubCall(cleanup, tok, http.MethodDelete, "/repos/"+repo+"/git/refs/heads/"+branch, nil)
 
-				// 204 deleted it, and 422 is a ref that does not exist: a create whose answer
-				// was lost before it made one.
-				if status == http.StatusNoContent || status == http.StatusUnprocessableEntity {
+				// 204 deleted it. 422 is a ref the DELETE did not find, counted gone only once a
+				// read of it answers 404: a create whose answer was lost before it made one.
+				gone := status == http.StatusUnprocessableEntity &&
+					githubCall(cleanup, tok, http.MethodGet, "/repos/"+repo+"/git/ref/heads/"+branch, nil) ==
+						http.StatusNotFound
+
+				if status == http.StatusNoContent || gone {
 					report.Deleted = append(report.Deleted, branch)
 					deleted = true
 
@@ -185,7 +190,8 @@ func TestLiveWorkspaceTokenRenewal(t *testing.T) {
 	}
 
 	main := head.Object.SHA
-	stamp := strconv.FormatInt(time.Now().Unix(), 10)
+	// A NAMESPACE OF ITS OWN, so a run's cleanup can only ever delete a branch it named.
+	stamp := strconv.FormatInt(time.Now().Unix(), 10) + "-" + rand.Text()[:8]
 
 	// A BRANCH IS RESERVED FOR CLEANUP BEFORE IT IS ASKED FOR, so a create whose answer
 	// was lost, and that made the ref, is still deleted.

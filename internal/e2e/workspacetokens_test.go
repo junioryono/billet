@@ -23,12 +23,15 @@ func guestToken(t *testing.T, host *simulated.Host, ws string, what string, bySt
 
 	var got agentauth.RepositoryToken
 
+	// READ FROM WHAT THE HOST WAS EVER HANDED, not what it holds now, so a renewal that
+	// replaced the start's token before this looked does not hide it.
 	waitUntil(t, what, func() bool {
-		tok, viaStart, ok := host.RepositoryToken(ws)
-		if ok && viaStart == byStart && accept(tok) {
-			got = tok
+		for _, it := range host.RepositoryTokensOf(ws) {
+			if it.ByStart == byStart && accept(it.Token) {
+				got = it.Token
 
-			return true
+				return true
+			}
 		}
 
 		return false
