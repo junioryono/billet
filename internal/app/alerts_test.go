@@ -21,7 +21,7 @@ func TestAnAlertAddressIsReadFromWhereTheConfigSays(t *testing.T) {
 	dir := t.TempDir()
 	write := func(name, body string, mode os.FileMode) string {
 		path := filepath.Join(dir, name)
-		if err := os.WriteFile(path, []byte(body), mode); err != nil {
+		if err := forkSafeWriteFile(path, []byte(body), mode); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.Chmod(path, mode); err != nil {

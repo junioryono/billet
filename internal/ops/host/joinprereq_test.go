@@ -260,14 +260,14 @@ func TestJoinGrantsOnlyACellarSoftnet(t *testing.T) {
 
 	good := filepath.Join(dir, "Cellar", "softnet", "1", "bin", "softnet")
 	mustOK(t, os.MkdirAll(filepath.Dir(good), 0o755))
-	mustOK(t, os.WriteFile(good, nil, 0o755))
+	mustOK(t, forkSafeWriteFile(good, nil, 0o755))
 
 	elsewhere := filepath.Join(dir, "bin", "softnet")
 	mustOK(t, os.MkdirAll(filepath.Dir(elsewhere), 0o755))
-	mustOK(t, os.WriteFile(elsewhere, nil, 0o755))
+	mustOK(t, forkSafeWriteFile(elsewhere, nil, 0o755))
 
 	named := filepath.Join(dir, "Cellar", "softnet", "1", "bin", "sh")
-	mustOK(t, os.WriteFile(named, nil, 0o755))
+	mustOK(t, forkSafeWriteFile(named, nil, 0o755))
 
 	link := filepath.Join(dir, "Cellar", "softnet", "2", "bin", "softnet")
 	mustOK(t, os.MkdirAll(filepath.Dir(link), 0o755))
@@ -278,7 +278,7 @@ func TestJoinGrantsOnlyACellarSoftnet(t *testing.T) {
 
 	twice := filepath.Join(dir, "Cellar", "softnet", "4", "bin", "softnet")
 	mustOK(t, os.MkdirAll(filepath.Dir(twice), 0o755))
-	mustOK(t, os.WriteFile(twice, nil, 0o755))
+	mustOK(t, forkSafeWriteFile(twice, nil, 0o755))
 	mustOK(t, os.Link(twice, filepath.Join(dir, "second-name")))
 
 	if err := grantableSoftnet(good, me.Username); err != nil {

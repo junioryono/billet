@@ -94,7 +94,7 @@ func writeFile(t *testing.T, path, body string, mode os.FileMode) {
 		t.Fatal(err)
 	}
 
-	if err := os.WriteFile(path, []byte(body), mode); err != nil {
+	if err := forkSafeWriteFile(path, []byte(body), mode); err != nil {
 		t.Fatal(err)
 	}
 }

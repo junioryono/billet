@@ -16,12 +16,14 @@ package main
 import (
 	"golang.org/x/tools/go/analysis/multichecker"
 
+	"github.com/junioryono/billet/tools/lint/analyzer/forksafe"
 	"github.com/junioryono/billet/tools/lint/analyzer/parallelshared"
 	"github.com/junioryono/billet/tools/lint/analyzer/rawsql"
 )
 
 func main() {
 	multichecker.Main(
+		forksafe.Analyzer,
 		parallelshared.Analyzer,
 		rawsql.Analyzer,
 	)

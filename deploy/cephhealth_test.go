@@ -44,7 +44,7 @@ mail() { while [ $# -gt 0 ]; do if [ "$1" = -s ]; then printf '%s\n' "$2" >>"$MA
 hostname() { printf 'node-1\n'; }
 `
 	path := filepath.Join(t.TempDir(), "health.sh")
-	if err := os.WriteFile(path, []byte(stubs+script), 0o700); err != nil {
+	if err := forkSafeWriteFile(path, []byte(stubs+script), 0o700); err != nil {
 		t.Fatal(err)
 	}
 

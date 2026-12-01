@@ -67,7 +67,7 @@ func TestAnUnrecordedFailureSaysHowToRecover(t *testing.T) {
 
 			installed := filepath.Join(t.TempDir(), "billet")
 			if tc.installed {
-				if err := os.WriteFile(installed, []byte("binary"), 0o755); err != nil {
+				if err := forkSafeWriteFile(installed, []byte("binary"), 0o755); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -150,7 +150,7 @@ func TestAFullDiskElsewhereIsNotBlamedOnTheJournal(t *testing.T) {
 // "Application Support", and a path can hold a quote.
 func TestTheResumeCommandIsQuotedForAShell(t *testing.T) {
 	installed := filepath.Join(t.TempDir(), "billet")
-	if err := os.WriteFile(installed, []byte("binary"), 0o755); err != nil {
+	if err := forkSafeWriteFile(installed, []byte("binary"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	withInstalledBinary(t, installed)

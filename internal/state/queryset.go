@@ -288,6 +288,14 @@ type ReadOps interface {
 	ReadWorkspaceCompute(ctx context.Context, id string) (ledgerdb.WorkspaceCompute, error)
 	ReadWorkspaceGeneration(ctx context.Context, id string) (ledgerdb.WorkspaceGeneration, error)
 	ReadWorkspaceView(ctx context.Context, id string) (ledgerdb.WorkspaceView, error)
+	// Sealing (migration 90).
+	CountDataKeysUnder(ctx context.Context, keyID string) (int64, error)
+	CurrentSealingKey(ctx context.Context) (ledgerdb.CurrentSealingKeyRow, error)
+	ListSealingDataKeys(ctx context.Context) ([]ledgerdb.ListSealingDataKeysRow, error)
+	ListSealingEvents(ctx context.Context, maxRows int64) ([]ledgerdb.SealingEvent, error)
+	ListSealingKeys(ctx context.Context) ([]ledgerdb.SealingKey, error)
+	ReadSealingDataKey(ctx context.Context, arg ledgerdb.ReadSealingDataKeyParams) (ledgerdb.ReadSealingDataKeyRow,
+		error)
 }
 
 // WriteOps is ReadOps plus every generated query that mutates.
@@ -510,6 +518,14 @@ type WriteOps interface {
 	SetWorkspaceViewState(ctx context.Context, arg ledgerdb.SetWorkspaceViewStateParams) (int64, error)
 	UpsertGoldenCopy(ctx context.Context, arg ledgerdb.UpsertGoldenCopyParams) error
 	UpsertNodeFingerprint(ctx context.Context, arg ledgerdb.UpsertNodeFingerprintParams) error
+
+	// Sealing (migration 90).
+	InsertSealingDataKey(ctx context.Context, arg ledgerdb.InsertSealingDataKeyParams) error
+	InsertSealingEvent(ctx context.Context, arg ledgerdb.InsertSealingEventParams) error
+	InsertSealingKey(ctx context.Context, arg ledgerdb.InsertSealingKeyParams) error
+	RewrapSealingDataKey(ctx context.Context, arg ledgerdb.RewrapSealingDataKeyParams) (int64, error)
+	SetSealingKeyState(ctx context.Context, arg ledgerdb.SetSealingKeyStateParams) (int64, error)
+	ShredSealingDataKey(ctx context.Context, arg ledgerdb.ShredSealingDataKeyParams) (int64, error)
 }
 
 // The generated set must satisfy the whole contract. A query renamed or removed

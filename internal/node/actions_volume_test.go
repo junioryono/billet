@@ -19,7 +19,7 @@ func TestANewCacheVolumeIsFormattedWithoutADiscardPass(t *testing.T) {
 	bin := t.TempDir()
 	argv := filepath.Join(t.TempDir(), "argv")
 	fake := "#!/bin/sh\nprintf '%s\\n' \"$@\" > '" + argv + "'\nexit 1\n"
-	if err := os.WriteFile(filepath.Join(bin, "mkfs.ext4"), []byte(fake), 0o755); err != nil {
+	if err := forkSafeWriteFile(filepath.Join(bin, "mkfs.ext4"), []byte(fake), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -88,7 +88,7 @@ func TestAFailedMountIsUndoneWhenTheKernelHoldsIt(t *testing.T) {
 				"mountpoint": mountpoint,
 				"umount":     "#!/bin/sh\nrm -f '" + mountedFlag + "'\n: > '" + umounted + "'\n",
 			} {
-				if err := os.WriteFile(filepath.Join(bin, name), []byte(body), 0o755); err != nil {
+				if err := forkSafeWriteFile(filepath.Join(bin, name), []byte(body), 0o755); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -144,7 +144,7 @@ func TestUnmountReadsMountpointsExitStatus(t *testing.T) {
 		t.Run("exit "+tc.status, func(t *testing.T) {
 			bin := t.TempDir()
 			fake := "#!/bin/sh\nexit " + tc.status + "\n"
-			if err := os.WriteFile(filepath.Join(bin, "mountpoint"), []byte(fake), 0o755); err != nil {
+			if err := forkSafeWriteFile(filepath.Join(bin, "mountpoint"), []byte(fake), 0o755); err != nil {
 				t.Fatal(err)
 			}
 			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
