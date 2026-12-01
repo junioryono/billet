@@ -299,6 +299,16 @@ if [ "${#go_files[@]}" -gt 0 ]; then
 	fi
 fi
 
+# THE TREE'S OWN INDEXES, which a change to any package can make wrong without
+# touching scripts/: a package the replay harness now builds belongs in ci-scope.sh's
+# replay rule, and a new fuzz target belongs in the nightly matrix. The two tests read
+# the whole tree in about two seconds; #1034 and #1087 each broke main on one of them
+# because only the changed package's tests ran here.
+if [ "${#go_files[@]}" -gt 0 ] && ! contains scripts ${pkg_dirs[@]+"${pkg_dirs[@]}"}; then
+	run "the tree's indexes" go test -count=1 \
+		-run '^(TestCIScopeReplayRuleCoversTheReplayClosure|TestEveryFuzzTargetIsSearchedNightly)$' ./scripts
+fi
+
 # The modules to check: every one a changed package or a changed go.mod is in.
 modules=()
 for i in ${pkg_dirs[@]+"${!pkg_dirs[@]}"}; do
