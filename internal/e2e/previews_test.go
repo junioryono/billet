@@ -154,7 +154,13 @@ func TestAWorkspacesPreviewReachesItsGuestOverTheRelay(t *testing.T) {
 	// THE HAND-OFF: the preview sends the browser to be authorised, the control plane
 	// hands its session off by a code, and the preview redeems it for this browser alone.
 	first := fetch(t, client, previewOrigin+"/hello")
-	handoff := cookieNamed(first, "__Host-billet-preview-handoff")
+	var handoff *http.Cookie
+
+	for _, c := range first.cookies {
+		if strings.HasPrefix(c.Name, "__Host-billet-preview-handoff-") {
+			handoff = c
+		}
+	}
 
 	to := first.Header.Get("Location")
 	if first.StatusCode != http.StatusSeeOther || !strings.HasPrefix(to, origin+"/previews/authorize?") ||
@@ -193,6 +199,7 @@ func TestAWorkspacesPreviewReachesItsGuestOverTheRelay(t *testing.T) {
 	// A STREAM ENDS WITH ITS COMPUTE: suspended, the workspace's preview stream ends, and the
 	// next request is told it is not running.
 	ended := openStream(t, client, previewOrigin+"/events", preview, streaming)
+	stillOpen(t, ended)
 
 	if err := ctl.Request(t.Context(), ws.ID, workspace.RequestSuspend, "octocat"); err != nil {
 		t.Fatalf("suspend: %v", err)
@@ -219,6 +226,7 @@ func TestAWorkspacesPreviewReachesItsGuestOverTheRelay(t *testing.T) {
 	awaitWorkspace(t, s, ws.ID, workspace.StateRunning)
 
 	ended = openStream(t, client, previewOrigin+"/events", preview, streaming)
+	stillOpen(t, ended)
 
 	var out bytes.Buffer
 
@@ -255,12 +263,34 @@ func openStream(t *testing.T, client *http.Client, target string, preview *http.
 
 	streamer := &http.Client{Transport: client.Transport, CheckRedirect: client.CheckRedirect}
 
-	resp, err := streamer.Do(req) //nolint:bodyclose // closed by the goroutine below, which owns the stream
-	if err != nil {
-		t.Fatalf("open the stream: %v", err)
+	// ITS HEADERS ARE WAITED FOR WITHIN A BOUND; its body for as long as it streams.
+	type answer struct {
+		resp *http.Response
+		err  error
+	}
+
+	answered := make(chan answer, 1)
+
+	go func() {
+		resp, err := streamer.Do(req) //nolint:bodyclose // closed below, by whoever receives it
+		answered <- answer{resp, err}
+	}()
+
+	var resp *http.Response
+
+	select {
+	case a := <-answered:
+		if a.err != nil {
+			t.Fatalf("open the stream: %v", a.err)
+		}
+
+		resp = a.resp
+	case <-time.After(30 * time.Second):
+		t.Fatal("the stream's headers never came")
 	}
 
 	if resp.StatusCode != http.StatusOK {
+		_ = resp.Body.Close()
 		t.Fatalf("the stream answered %d", resp.StatusCode)
 	}
 
@@ -280,6 +310,18 @@ func openStream(t *testing.T, client *http.Client, target string, preview *http.
 	}()
 
 	return ended
+}
+
+// stillOpen fails the test when a stream has already ended: what ends it next must be
+// what the test does.
+func stillOpen(t *testing.T, ended <-chan struct{}) {
+	t.Helper()
+
+	select {
+	case <-ended:
+		t.Fatal("the stream ended before the test ended it")
+	default:
+	}
 }
 
 // fetch is one request a browser makes, carrying cookies, read whole.

@@ -79,13 +79,19 @@ func (e *EdgeConfig) previewErrors() []error {
 	// THE HOST AS A BROWSER COMPARES IT: an internationalised name in its ASCII form, so
 	// a preview domain written in one form is never taken for another site than a public
 	// host written in the other.
-	host, err := idna.Lookup.ToASCII(strings.ToLower(u.Hostname()))
-	if err != nil {
-		return []error{fmt.Errorf("%s: the public origin's host is not a name a browser can compare sites by, so "+
-			"no preview domain can be proved apart from it", field)}
-	}
+	// An address is compared as itself, and only a name in its ASCII form.
+	host := strings.ToLower(u.Hostname())
 
 	ip := net.ParseIP(host)
+	if ip == nil {
+		ascii, err := idna.Lookup.ToASCII(host)
+		if err != nil {
+			return []error{fmt.Errorf("%s: the public origin's host is not a name a browser can compare sites by, so "+
+				"no preview domain can be proved apart from it", field)}
+		}
+
+		host = ascii
+	}
 	loopbackOrigin := u.Scheme == "http"
 
 	switch {

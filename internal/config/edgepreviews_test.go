@@ -154,6 +154,12 @@ func TestALoopbackEdgeServesPreviewsUnderLocalhost(t *testing.T) {
 		t.Fatalf("a loopback edge with previews under localhost: %v", err)
 	}
 
+	// AN IPv6 LOOPBACK EDGE TOO: an address is compared as itself, never as a name.
+	v6 := strings.Replace(goodEdge, "public_url: https://Billet.Example.com\n", "public_url: http://[::1]:8443\n", 1)
+	if _, err := Load(writeConfig(t, edgeYAML(v6+"previews:\n  domain: previews.localhost\n"))); err != nil {
+		t.Fatalf("an IPv6 loopback edge with previews under localhost: %v", err)
+	}
+
 	for name, tc := range map[string]struct{ block, want string }{
 		"a public domain": {"previews:\n  domain: previews.example-preview.net\n", "under localhost"},
 		"a certificate":   {"previews:\n  domain: previews.localhost\n  tls: {cert_file: /a, key_file: /b}\n", "server.edge.tls is not"},

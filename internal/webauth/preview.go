@@ -45,23 +45,36 @@ func (c Cookies) PreviewToken(r *http.Request) (Secret, bool) {
 	return c.read(r, previewCookie)
 }
 
+// HandoffID is the name a hand-off's cookie is told apart by, from the hash of its secret:
+// each hand-off a browser begins is its own cookie, so one tab's redemption never clears
+// another's.
+func HandoffID(proof string) string {
+	if len(proof) < handoffIDLen {
+		return proof
+	}
+
+	return proof[:handoffIDLen]
+}
+
+const handoffIDLen = 16
+
 // Handoff is the cookie a preview origin sets on a browser it sends to be authorised,
-// holding a secret whose hash the hand-off code is bound to. HttpOnly, so a guest's script
-// or service worker, which can see the code in a URL, cannot read it.
+// holding a secret whose hash the hand-off code is bound to. HttpOnly, so a guest's script,
+// which can see the code in a URL, cannot read it.
 func (c Cookies) Handoff(secret Secret) *http.Cookie {
-	return &http.Cookie{Name: c.name(handoffCookie), Value: secret.Reveal(), Path: "/", //nolint:gosec // G124: Secure follows the public origin, http only on loopback, which config allows nowhere else
-		MaxAge: int(HandoffLife.Seconds()), Secure: c.Secure, HttpOnly: true, SameSite: http.SameSiteLaxMode}
+	return &http.Cookie{Name: c.name(handoffCookie + "-" + HandoffID(secret.Hash())), Value: secret.Reveal(), //nolint:gosec // G124: Secure follows the public origin, http only on loopback, which config allows nowhere else
+		Path: "/", MaxAge: int(HandoffLife.Seconds()), Secure: c.Secure, HttpOnly: true, SameSite: http.SameSiteLaxMode}
 }
 
-// ClearHandoff is the hand-off cookie, cleared.
-func (c Cookies) ClearHandoff() *http.Cookie {
-	return &http.Cookie{Name: c.name(handoffCookie), Value: "", Path: "/", MaxAge: -1, Secure: c.Secure, //nolint:gosec // G124: Secure follows the public origin, http only on loopback, which config allows nowhere else
-		HttpOnly: true, SameSite: http.SameSiteLaxMode}
+// ClearHandoff is the cookie of the hand-off whose proof is proof, cleared.
+func (c Cookies) ClearHandoff(proof string) *http.Cookie {
+	return &http.Cookie{Name: c.name(handoffCookie + "-" + HandoffID(proof)), Value: "", Path: "/", MaxAge: -1, //nolint:gosec // G124: Secure follows the public origin, http only on loopback, which config allows nowhere else
+		Secure: c.Secure, HttpOnly: true, SameSite: http.SameSiteLaxMode}
 }
 
-// HandoffSecret is the hand-off secret a request presents, false for none.
-func (c Cookies) HandoffSecret(r *http.Request) (Secret, bool) {
-	return c.read(r, handoffCookie)
+// HandoffSecret is the secret of the hand-off whose proof is proof, false for none.
+func (c Cookies) HandoffSecret(r *http.Request, proof string) (Secret, bool) {
+	return c.read(r, handoffCookie+"-"+HandoffID(proof))
 }
 
 // BilletCookie says name is a cookie of billet's own, in either form, or a front
@@ -72,6 +85,11 @@ func BilletCookie(name string) bool {
 		if name == base || name == hostPrefix+base {
 			return true
 		}
+	}
+
+	// A HAND-OFF'S COOKIE IS NAMED FOR ITS TRANSACTION, so it is known by its prefix.
+	if strings.HasPrefix(strings.TrimPrefix(name, hostPrefix), handoffCookie+"-") {
+		return true
 	}
 
 	for _, front := range FrontDoorCookies {

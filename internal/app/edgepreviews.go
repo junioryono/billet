@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -32,8 +33,12 @@ type edgePreviews struct {
 	mu      sync.Mutex
 	bound   map[*previewBound]struct{}
 	touched map[string]time.Time
-	// writes is the activity writes running beside their requests, which Run joins.
+	// writes is the activity writes running beside their requests, which Run joins once
+	// closed, under mu, admits no more.
 	writes sync.WaitGroup
+	closed bool
+	// reading holds the one read of the open workspaces running at once.
+	reading chan struct{}
 }
 
 // previewBound is one binding: the workspace, the compute and the ports it was authorised
@@ -75,7 +80,7 @@ func newEdgePreviews(a previewLedger, plane previewStreams, configured *config.W
 	log *slog.Logger,
 ) *edgePreviews {
 	p := &edgePreviews{a: a, plane: plane, log: log, now: time.Now, bound: map[*previewBound]struct{}{},
-		touched: map[string]time.Time{}}
+		touched: map[string]time.Time{}, reading: make(chan struct{}, 1)}
 	p.ports = func(ws workspace.Workspace) []uint16 { return previewPorts(ws, configured, log) }
 
 	return p
@@ -199,9 +204,12 @@ func (p *edgePreviews) Used(ctx context.Context, t edge.PreviewTarget) {
 		}
 	}
 
-	due := now.Sub(p.touched[t.Workspace]) >= previewTouchEvery
+	// ADMITTED UNDER THE LOCK Run closes, so no write starts after Run has waited for the
+	// last.
+	due := !p.closed && now.Sub(p.touched[t.Workspace]) >= previewTouchEvery
 	if due {
 		p.touched[t.Workspace] = now
+		p.writes.Add(1)
 	}
 	p.mu.Unlock()
 
@@ -209,21 +217,29 @@ func (p *edgePreviews) Used(ctx context.Context, t edge.PreviewTarget) {
 		return
 	}
 
-	p.writes.Go(func() {
+	go func() {
+		defer p.writes.Done()
+
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), previewTouchBudget)
 		defer cancel()
 
 		if err := p.a.RecordWorkspaceActivity(ctx, t.Workspace, now); err != nil {
 			p.log.Warn("a preview could not mark its workspace active", "workspace", t.Workspace, "error", err)
 		}
-	})
+	}()
 }
 
 // Run ends every binding whose workspace moved or stopped, reading the open workspaces
 // every previewBindEvery while any binding is held, until ctx ends. A read that fails
 // ends every binding: could-not-tell stops forwarding.
 func (p *edgePreviews) Run(ctx context.Context) {
-	defer p.writes.Wait()
+	defer func() {
+		p.mu.Lock()
+		p.closed = true
+		p.mu.Unlock()
+
+		p.writes.Wait()
+	}()
 
 	tick := time.NewTicker(previewBindEvery)
 	defer tick.Stop()
@@ -246,13 +262,7 @@ func (p *edgePreviews) Run(ctx context.Context) {
 			continue
 		}
 
-		// BOUNDED, so a ledger that stops answering stops forwarding rather than leaving
-		// every stream running unwatched.
-		read, cancel := context.WithTimeout(ctx, previewBindRead)
-		open, err := p.a.OpenWorkspaces(read)
-
-		cancel()
-
+		open, err := p.readOpen(ctx)
 		if err != nil {
 			p.log.Warn("the open workspaces could not be read; every preview stream ends", "error", err)
 
@@ -281,6 +291,43 @@ func (p *edgePreviews) Run(ctx context.Context) {
 				b.cancel()
 			}
 		}
+	}
+}
+
+// readOpen is the open workspaces, or an error when the read fails, takes longer than
+// previewBindRead, or the last one has not returned. BOUNDED BY ITS OWN CLOCK, not by the
+// ledger's answer to a cancelled read, so a ledger that stops answering stops forwarding
+// rather than leaving every stream running unwatched; an answer after the bound is
+// discarded.
+func (p *edgePreviews) readOpen(ctx context.Context) ([]workspace.Workspace, error) {
+	select {
+	case p.reading <- struct{}{}:
+	default:
+		return nil, errors.New("the last read of the open workspaces has not returned")
+	}
+
+	read, cancel := context.WithTimeout(ctx, previewBindRead)
+	defer cancel()
+
+	type answer struct {
+		open []workspace.Workspace
+		err  error
+	}
+
+	got := make(chan answer, 1)
+
+	go func() {
+		defer func() { <-p.reading }()
+
+		open, err := p.a.OpenWorkspaces(read)
+		got <- answer{open, err}
+	}()
+
+	select {
+	case a := <-got:
+		return a.open, a.err
+	case <-read.Done():
+		return nil, fmt.Errorf("the open workspaces were not read in %s: %w", previewBindRead, read.Err())
 	}
 }
 

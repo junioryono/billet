@@ -39,6 +39,8 @@ type previewLedgerFake struct {
 	// runs inside one, as what happens while it is read.
 	hang   bool
 	during func()
+	// stuck holds a read of the open workspaces, whatever its context, until closed.
+	stuck chan struct{}
 }
 
 func (l *previewLedgerFake) Workspace(context.Context, string) (workspace.Workspace, error) {
@@ -59,8 +61,14 @@ func (l *previewLedgerFake) Workspace(context.Context, string) (workspace.Worksp
 
 func (l *previewLedgerFake) OpenWorkspaces(ctx context.Context) ([]workspace.Workspace, error) {
 	l.mu.Lock()
-	hang, during := l.hang, l.during
+	hang, during, stuck := l.hang, l.during, l.stuck
 	l.mu.Unlock()
+
+	if stuck != nil {
+		<-stuck
+
+		return []workspace.Workspace{l.ws}, nil
+	}
 
 	if hang {
 		<-ctx.Done()
@@ -228,6 +236,9 @@ func TestAPreviewsBindingEndsWhenItsWorkspaceMovesOrStops(t *testing.T) {
 		"its port unlisted": func(l *previewLedgerFake) { l.ws.Network = `{"allow":[],"preview_ports":[8080]}` },
 		"could not be read": func(l *previewLedgerFake) { l.openErr = errors.New("the ledger did not answer") },
 		"never answered":    func(l *previewLedgerFake) { l.hang = true },
+		"stuck past its context": func(l *previewLedgerFake) {
+			l.stuck = make(chan struct{})
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -235,6 +246,13 @@ func TestAPreviewsBindingEndsWhenItsWorkspaceMovesOrStops(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ledger := &previewLedgerFake{ws: aRunningPreviewWorkspace(), found: true}
 				p := newEdgePreviews(ledger, &previewStreamsFake{}, previewsConfigured(3000, 8080), discard())
+
+				// A STUCK READ IS LET GO at the end, so the bubble ends.
+				defer ledger.set(func(l *previewLedgerFake) {
+					if l.stuck != nil {
+						close(l.stuck)
+					}
+				})
 
 				ctx, stop := context.WithCancel(t.Context())
 				defer stop()
@@ -378,5 +396,29 @@ func TestAPreviewInUseMarksItsWorkspaceActive(t *testing.T) {
 
 	if kept {
 		t.Error("a workspace no preview used for two minutes is still remembered")
+	}
+}
+
+// ONCE THE BINDING LOOP HAS STOPPED, A USE STARTS NO WRITE: the loop waited for the last
+// one, and nothing is left running past it.
+func TestAPreviewStartsNoWriteOnceStopped(t *testing.T) {
+	t.Parallel()
+
+	ledger := &previewLedgerFake{ws: aRunningPreviewWorkspace(), found: true}
+	p := newEdgePreviews(ledger, &previewStreamsFake{}, previewsConfigured(3000), discard())
+
+	ctx, stop := context.WithCancel(t.Context())
+	stop()
+	p.Run(ctx)
+
+	p.Used(t.Context(), edge.PreviewTarget{Workspace: previewWS, Compute: previewCompute})
+	p.writes.Wait()
+
+	ledger.mu.Lock()
+	touched := ledger.touched
+	ledger.mu.Unlock()
+
+	if touched != 0 {
+		t.Errorf("a use after the loop stopped wrote %d times", touched)
 	}
 }

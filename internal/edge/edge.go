@@ -200,7 +200,8 @@ func New(base context.Context, o Options) (*Server, error) {
 
 	return &Server{opts: o, cookies: webauth.Cookies{Secure: o.Secure}, base: base, sealKey: key,
 		live: map[string]*live{}, previews: previews{codes: map[string]*previewCode{},
-			sessions: map[string]*previewSession{}, slots: make(chan struct{}, previewStreamsAll)}}, nil
+			sessions: map[string]*previewSession{}, slots: make(chan struct{}, previewStreamsAll),
+			authorizing: make(chan struct{}, previewAuthorizing)}}, nil
 }
 
 // Handler is the edge's routes, each behind the edge's headers and limits.
