@@ -99,7 +99,8 @@ const (
 	previewHeaderBytes = 64 << 10
 	previewHeaderWait  = 5 * time.Minute
 	// previewInformational bounds the informational answers a guest sends before its
-	// final one, each with headers of its own: the header bound is per answer.
+	// final one, each with headers of its own: the header bound is per answer. The one
+	// that reaches it aborts the request.
 	previewInformational = 8
 	// previewAuthorizing bounds the hand-offs authorised at once, each reading the
 	// ledger.
@@ -165,6 +166,9 @@ type previews struct {
 	sessions    map[string]*previewSession
 	slots       chan struct{}
 	authorizing chan struct{}
+	// inflight is each parent session's hand-offs being authorised now, counted with its
+	// codes against previewPerParent.
+	inflight map[string]int
 }
 
 // underPreviewDomain says host is the preview domain or a name under it.
@@ -459,11 +463,13 @@ func (s *Server) previewAuthorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.codesHeld(token.Hash()) >= previewPerParent {
+	parent := token.Hash()
+	if !s.reserveHandOff(parent) {
 		http.Error(w, "this session holds as many preview hand-offs as it may", http.StatusServiceUnavailable)
 
 		return
 	}
+	defer s.releaseHandOff(parent)
 
 	grant, _, refused := s.session(r.Context(), token)
 	switch {
@@ -838,12 +844,17 @@ func (s *Server) rewritePreview(pr *httputil.ProxyRequest) {
 	pr.Out.URL.Host = previewAuthority
 	pr.Out.Host = pr.In.Host
 
+	// THE GUEST'S INFORMATIONAL ANSWERS ARE COUNTED, and the request aborted at the bound.
+	// The proxy forwards each answer to the browser just before this hook sees it, and a
+	// hook installed after the proxy's has its answer discarded (httptrace calls the newer
+	// first and returns the older's), so the bound is reached rather than passed: at most
+	// previewInformational reach the browser.
 	var informational atomic.Int32
 
 	pr.Out = pr.Out.WithContext(httptrace.WithClientTrace(pr.Out.Context(), &httptrace.ClientTrace{
 		Got1xxResponse: func(int, textproto.MIMEHeader) error {
-			if informational.Add(1) > previewInformational {
-				return errors.New("edge: the guest sent more informational answers than a preview may")
+			if informational.Add(1) >= previewInformational {
+				return errors.New("edge: the guest sent as many informational answers as a preview may")
 			}
 
 			return nil
@@ -1023,12 +1034,14 @@ func (s *Server) holdCode(hash string, c *previewCode) bool {
 	return true
 }
 
-// codesHeld is how many hand-off codes the parent session hashed as parent holds.
-func (s *Server) codesHeld(parent string) int {
+// reserveHandOff holds a place for one more hand-off of the parent session hashed as
+// parent, false when its codes and the hand-offs being authorised for it already fill
+// previewPerParent: concurrent authorisations are counted before any has read anything.
+func (s *Server) reserveHandOff(parent string) bool {
 	s.previews.mu.Lock()
 	defer s.previews.mu.Unlock()
 
-	n := 0
+	n := s.previews.inflight[parent]
 
 	for _, c := range s.previews.codes {
 		if c.parentHash == parent {
@@ -1036,7 +1049,25 @@ func (s *Server) codesHeld(parent string) int {
 		}
 	}
 
-	return n
+	if n >= previewPerParent {
+		return false
+	}
+
+	s.previews.inflight[parent]++
+
+	return true
+}
+
+// releaseHandOff gives back a place reserveHandOff held.
+func (s *Server) releaseHandOff(parent string) {
+	s.previews.mu.Lock()
+	defer s.previews.mu.Unlock()
+
+	s.previews.inflight[parent]--
+
+	if s.previews.inflight[parent] <= 0 {
+		delete(s.previews.inflight, parent)
+	}
 }
 
 // takeCode is a hand-off code, removed: a code is redeemed once.

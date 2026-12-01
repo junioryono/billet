@@ -10,6 +10,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
+	"net/textproto"
 	"net/url"
 	"os"
 	"slices"
@@ -912,7 +914,7 @@ func TestAPreviewIsNeverStoredByACache(t *testing.T) {
 	pr.source.setGuest(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Cache-Control", "public, max-age=31536000")
 		w.Header().Set("CDN-Cache-Control", "max-age=31536000")
-		w.Header().Set("Cloudflare-CDN-Cache-Control", "max-age=31536000")
+		w.Header().Set("Cloudflare-Cdn-Cache-Control", "max-age=31536000")
 		w.Header().Set("Surrogate-Control", "max-age=31536000")
 		_, _ = io.WriteString(w, "cacheable") //nolint:errcheck // the test reads what came back
 	}))
@@ -1607,6 +1609,34 @@ func TestAHandOffAtItsLimitReadsNothing(t *testing.T) {
 	}
 }
 
+// HAND-OFFS BEING AUTHORISED COUNT AGAINST THEIR SESSION'S BOUND, before any has read
+// anything, and give their places back when they end.
+func TestHandOffsInFlightCountAgainstTheirSession(t *testing.T) {
+	t.Parallel()
+
+	pr := newPreviewRig(t)
+
+	for i := range previewPerParent {
+		if !pr.srv.reserveHandOff("p") {
+			t.Fatalf("hand-off %d of a session's %d was refused", i, previewPerParent)
+		}
+	}
+
+	if pr.srv.reserveHandOff("p") {
+		t.Error("a session reserved more hand-offs than it may")
+	}
+
+	if !pr.srv.reserveHandOff("q") {
+		t.Error("one session's hand-offs refused another's")
+	}
+
+	pr.srv.releaseHandOff("p")
+
+	if !pr.srv.reserveHandOff("p") {
+		t.Error("a hand-off given back kept its place")
+	}
+}
+
 // A BINDING WATCHES THE ONE PORT ITS PREVIEW SERVES, not every port its workspace offers.
 func TestABindingWatchesItsOwnPort(t *testing.T) {
 	t.Parallel()
@@ -1659,8 +1689,8 @@ func TestAGuestsInformationalAnswersAreBounded(t *testing.T) {
 		hints int
 		want  int
 	}{
-		"an early hint":         {1, http.StatusOK},
-		"more than it may send": {previewInformational + 1, http.StatusBadGateway},
+		"an early hint":          {1, http.StatusOK},
+		"as many as it may send": {previewInformational, http.StatusBadGateway},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -1689,6 +1719,17 @@ func TestAGuestsInformationalAnswersAreBounded(t *testing.T) {
 			req.Host = previewHostOf(3000, aWorkspace)
 			req.AddCookie(cookie)
 
+			// WHAT REACHES THE BROWSER, counted there: never more than a preview may send.
+			var reached atomic.Int32
+
+			req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+				Got1xxResponse: func(int, textproto.MIMEHeader) error {
+					reached.Add(1)
+
+					return nil
+				},
+			}))
+
 			resp, err := srv.Client().Do(req)
 			if err != nil {
 				t.Fatal(err)
@@ -1697,6 +1738,10 @@ func TestAGuestsInformationalAnswersAreBounded(t *testing.T) {
 
 			if resp.StatusCode != tc.want {
 				t.Fatalf("%s: answered %d, want %d", name, resp.StatusCode, tc.want)
+			}
+
+			if n := reached.Load(); n > previewInformational || int(n) > tc.hints {
+				t.Errorf("%s: %d informational answers reached the browser", name, n)
 			}
 		})
 	}
@@ -1844,5 +1889,23 @@ func TestAParentsPreviewsAreBoundedAcrossHosts(t *testing.T) {
 
 	if !pr.srv.holdCode("after", &previewCode{parentHash: "q", expires: later}) {
 		t.Error("expired hand-off codes kept their places")
+	}
+}
+
+// A SESSION OPENS PREVIEWS AGAIN AND AGAIN: each hand-off, authorised and redeemed, gives
+// back its place, so more of them than the bound held at once all succeed.
+func TestAHandOffGivesBackItsPlace(t *testing.T) {
+	t.Parallel()
+
+	pr := newPreviewRig(t)
+	b := pr.signIn()
+	host := previewHostOf(3000, aWorkspace)
+
+	for i := range previewPerParent + 1 {
+		handoff, back := pr.handOff(b, host)
+
+		if got := pr.at(http.MethodGet, host, back.RequestURI(), func(req *http.Request) { req.AddCookie(handoff) }); got.Code != http.StatusSeeOther {
+			t.Fatalf("hand-off %d answered %d", i, got.Code)
+		}
 	}
 }
