@@ -532,6 +532,11 @@ func keyExport(ctx context.Context, env cli.Env, args []string) error {
 	switch {
 	case err != nil:
 		return err
+	case path == "" && len(missing) > 0:
+		fmt.Fprintf(env.Stdout, "No key archive is needed: every key file the ledger names is retired, wraps nothing, "+
+			"and is held by no file here (%s).\n", strings.Join(missing, ", "))
+
+		return nil
 	case path == "":
 		return errors.New("the ledger names no sealing key, so there is nothing to export")
 	case !written:

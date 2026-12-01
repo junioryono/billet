@@ -105,6 +105,16 @@ func (c *Client) Barrier(ctx context.Context) error {
 // fenceDir is the directory whose maintenance fence the copy honours, empty for
 // a caller that holds the fence itself (see state.ExportPostgresSnapshot).
 func (c *Client) Dump(ctx context.Context, fenceDir, dest string) (Dumped, error) {
+	return c.dump(ctx, fenceDir, dest, false)
+}
+
+// DumpWithSealingKeys is Dump for a backup: the dump's snapshot also reads the
+// ledger's sealing-key registry and each key's use (Dumped.SealingKeys).
+func (c *Client) DumpWithSealingKeys(ctx context.Context, fenceDir, dest string) (Dumped, error) {
+	return c.dump(ctx, fenceDir, dest, true)
+}
+
+func (c *Client) dump(ctx context.Context, fenceDir, dest string, sealingKeys bool) (Dumped, error) {
 	// pg_dump TRUNCATES an existing --file, so the no-clobber rule every archive
 	// write follows is held here: a caller writes a dump only to a name it has
 	// just made free.
@@ -122,7 +132,12 @@ func (c *Client) Dump(ctx context.Context, fenceDir, dest string) (Dumped, error
 
 	var out Dumped
 
-	err = state.ExportPostgresSnapshot(ctx, c.dsn, fenceDir, func(snap state.LedgerSnapshot) error {
+	export := state.ExportPostgresSnapshot
+	if sealingKeys {
+		export = state.ExportPostgresSnapshotWithSealingKeys
+	}
+
+	err = export(ctx, c.dsn, fenceDir, func(snap state.LedgerSnapshot) error {
 		// pg_dump REFUSES A NEWER SERVER, and says so only after connecting
 		// ("aborting because of server version mismatch", measured 2026-10-20 with
 		// pg_dump 17 against 18). Asked here first so the refusal names the

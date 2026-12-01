@@ -261,6 +261,22 @@ type LedgerSnapshot struct {
 func ExportPostgresSnapshot(ctx context.Context, dsn DSN, fenceDir string,
 	fn func(LedgerSnapshot) error,
 ) error {
+	return exportPostgresSnapshot(ctx, dsn, fenceDir, false, fn)
+}
+
+// ExportPostgresSnapshotWithSealingKeys is ExportPostgresSnapshot for a backup,
+// which also reads the sealing-key registry and each key's use in the snapshot
+// (LedgerSnapshot.SealingKeys). ONLY A BACKUP ASKS: a recovery's copy of the ledger it
+// replaces must not depend on tables a damaged ledger may have lost.
+func ExportPostgresSnapshotWithSealingKeys(ctx context.Context, dsn DSN, fenceDir string,
+	fn func(LedgerSnapshot) error,
+) error {
+	return exportPostgresSnapshot(ctx, dsn, fenceDir, true, fn)
+}
+
+func exportPostgresSnapshot(ctx context.Context, dsn DSN, fenceDir string, sealingKeys bool,
+	fn func(LedgerSnapshot) error,
+) error {
 	if fenceDir != "" {
 		if err := refuseMaintenance(fenceDir); err != nil {
 			return err
@@ -299,7 +315,7 @@ func ExportPostgresSnapshot(ctx context.Context, dsn DSN, fenceDir string,
 			return err
 		}
 
-		if slices.Contains(tables, "sealing_keys") {
+		if sealingKeys && slices.Contains(tables, "sealing_keys") {
 			if snap.SealingKeys, snap.SealingDangling, err = listSealingKeys(ctx, tx); err != nil {
 				return err
 			}

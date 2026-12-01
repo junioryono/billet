@@ -374,7 +374,7 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 			return report, fmt.Errorf("capacity allocator: %w", err)
 		}
 
-		reportSealingKeys(ctx, env, cfg, a)
+		reportSealingKeys(ctx, env, cfg, a, skipNetworkProbes)
 
 		// NOT ON THE UPGRADE'S QUIESCENT PROBE, whose stopped-service window pays for
 		// every read, and which decides nothing from this.
@@ -1041,15 +1041,27 @@ func reportTimer(ctx context.Context, env cli.Env, label, timer, consequence str
 // ledger names (#1024): a promoted standby or a restore without its keys runs on,
 // and opens no value sealed under a key it lacks. ADVISORY, as the backups are: a
 // control plane runs without its keys, and only the values wait for them.
-func reportSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, a *alloc.Allocator) {
-	keys, err := a.SealingKeys(ctx)
-
-	switch {
-	case err != nil:
+//
+// skipProbes is a check run where nothing may be asked of a network (a host upgrade's
+// maintenance probe): a key in KMS is then said not to have been asked.
+func reportSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, a *alloc.Allocator,
+	skipProbes bool,
+) {
+	keys, dangling, err := a.SealingKeysInUse(ctx)
+	if err != nil {
 		fmt.Fprintf(env.Stdout, "secrets  could not read the sealing keys from the ledger: %v\n", err)
 
 		return
-	case len(keys) == 0:
+	}
+
+	// SAID BEFORE ANYTHING ELSE, an empty registry included: a data key under a key
+	// the ledger does not register opens nowhere.
+	if len(dangling) > 0 {
+		fmt.Fprintf(env.Stdout, "secrets  WARN the ledger wraps data keys under %d keys it does not register (%s): "+
+			"nothing sealed under them opens anywhere\n", len(dangling), strings.Join(dangling, ", "))
+	}
+
+	if len(keys) == 0 {
 		return
 	}
 
@@ -1066,22 +1078,31 @@ func reportSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, a *
 	// A KEY HELD IN KMS IS ASKED, never looked for as a file; under the store identity
 	// backend every key file is reported refused without being read, and a key in KMS is
 	// still asked.
-	report, err := app.ReadSealingKeys(ctx, a, cfg.Server.IdentityDir, deployment, app.SealingKeysHere(cfg))
+	report, err := app.CompareSealingKeys(keys, cfg.Server.IdentityDir, deployment, app.SealingKeysHere(cfg))
 	if err != nil {
 		fmt.Fprintf(env.Stdout, "secrets  could not list this host's key files beside the ledger's: %v\n", err)
 	}
 
-	app.ProbeRemoteSealingKeys(ctx, deployment, &report)
+	unasked := 0
 
-	if len(report.Dangling) > 0 {
-		fmt.Fprintf(env.Stdout, "secrets  WARN the ledger wraps data keys under %d keys it does not register (%s): "+
-			"nothing sealed under them opens anywhere\n", len(report.Dangling), strings.Join(report.Dangling, ", "))
+	if skipProbes {
+		for i := range report.Keys {
+			if k := &report.Keys[i]; k.Remote {
+				unasked++
+
+				fmt.Fprintf(env.Stdout, "secrets  key %s (%s), held in AWS KMS as %s, not asked: network probes are "+
+					"skipped\n", k.Key.ID, k.Key.State, k.Key.Ref)
+			}
+		}
+	} else {
+		app.ProbeRemoteSealingKeys(ctx, deployment, &report)
 	}
 
 	missing := report.Missing()
 	foreign := app.ForeignOwnedKeys(cfg.Server.IdentityDir, report.Keys)
 
-	if len(missing) == 0 && len(foreign) == 0 && len(report.Keys) > 0 {
+	// EVERY ONE, never counting a key that was not asked.
+	if len(missing) == 0 && len(foreign) == 0 && unasked == 0 {
 		fmt.Fprintf(env.Stdout, "secrets  this host holds every one of the ledger's %d sealing keys\n",
 			len(report.Keys))
 	}
@@ -1109,6 +1130,15 @@ func reportSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, a *
 		case errors.Is(k.Held, app.ErrSealingKeysNotHere):
 			fmt.Fprintf(env.Stdout, "secrets  WARN key %s (%s) is a key file, which the store identity backend "+
 				"refuses: nothing sealed under it opens here\n", k.Key.ID, k.Key.State)
+
+			continue
+		}
+
+		// A FILE THAT COULD NOT BE READ PROVES NOTHING of the key, and an import does
+		// not mend a read.
+		if !app.ProvedUnusable(k.Held) {
+			fmt.Fprintf(env.Stdout, "secrets  WARN key %s (%s) could not be read here, so whether what is sealed "+
+				"under it opens is not known: %v\n", k.Key.ID, k.Key.State, k.Held)
 
 			continue
 		}

@@ -1,6 +1,7 @@
 package state
 
 import (
+	"context"
 	"database/sql"
 	"os"
 	"path/filepath"
@@ -147,8 +148,41 @@ func TestAPeekOfAPostgresKeyRegistryAnswersWhatTheLedgerRecorded(t *testing.T) {
 
 	want := recordSealingKeys(t, db)
 
-	got, _, err := PeekPostgresSealingKeys(t.Context(), dsn)
-	if err != nil || !slices.Equal(got, want) {
-		t.Errorf("PeekPostgresSealingKeys = %+v, %v; want %+v", got, err, want)
+	got, dangling, err := PeekPostgresSealingKeys(t.Context(), dsn)
+	if err != nil || !slices.Equal(got, want) || !slices.Equal(dangling, []string{unregisteredKey}) {
+		t.Errorf("PeekPostgresSealingKeys = %+v, %v, %v; want %+v and %s", got, dangling, err, want,
+			unregisteredKey)
+	}
+
+	// THE DUMP'S SNAPSHOT READS THE SAME, AND ONLY FOR A BACKUP: a recovery's copy of
+	// the ledger it replaces reads no sealing table.
+	for _, c := range []struct {
+		name   string
+		export func(context.Context, DSN, string, func(LedgerSnapshot) error) error
+		read   bool
+	}{
+		{"a recovery's copy", ExportPostgresSnapshot, false},
+		{"a backup's dump", ExportPostgresSnapshotWithSealingKeys, true},
+	} {
+		var snap LedgerSnapshot
+
+		if err := c.export(t.Context(), dsn, "", func(s LedgerSnapshot) error {
+			snap = s
+
+			return nil
+		}); err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+
+		switch {
+		case snap.SealingRead != c.read:
+			t.Errorf("%s read the sealing keys: %v, want %v", c.name, snap.SealingRead, c.read)
+		case c.read && (!slices.Equal(snap.SealingKeys, want) || !slices.Equal(snap.SealingDangling,
+			[]string{unregisteredKey})):
+			t.Errorf("%s read %+v and %v; want %+v and %s", c.name, snap.SealingKeys, snap.SealingDangling, want,
+				unregisteredKey)
+		case !c.read && len(snap.SealingKeys) != 0:
+			t.Errorf("%s carried keys it did not read: %+v", c.name, snap.SealingKeys)
+		}
 	}
 }

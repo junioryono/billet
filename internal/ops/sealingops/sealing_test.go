@@ -890,4 +890,13 @@ func TestAnExportRequiresWhatValuesWaitOn(t *testing.T) {
 		!strings.Contains(err.Error(), "ffffffffffffffffffffffffffffffff") {
 		t.Errorf("an export of a ledger with a data key under an unregistered key: %v, want it refused\n%s", err, out)
 	}
+
+	// NOTHING WAITS ON THE RETIRED KEY ONCE NO DATA KEY NAMES IT: nothing to export, and
+	// said so, never as a ledger that names no key.
+	stage(`DELETE FROM sealing_data_keys`)
+
+	if out, err := runKeys(t, "key", "export", "--config", cfgPath, "--to", t.TempDir()); err != nil ||
+		!strings.Contains(out, "No key archive is needed") || !strings.Contains(out, current[0]) {
+		t.Errorf("an export of retired key files that wrap nothing and are held by no file: %v\n%s", err, out)
+	}
 }

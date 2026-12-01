@@ -375,10 +375,8 @@ func sealingKeysDestination(given, dest, identityDir string) (string, error) {
 //
 // THE KEYS OF THE LEDGER ARCHIVED, read from the copy in dest where it is a SQLite
 // file, so a key made after the snapshot is never required of it. A PostgreSQL ledger
-// travels as a dump nothing here reads, so its registry is read live, after the dump:
-// a registry only gains keys, so that set holds every key the dump names, and a key
-// retired since is archived from among the retired keys, where its retirement moved
-// it; ADR-039 names the one left out, whose retired file was removed by hand.
+// travels as a dump, whose own snapshot read its registry and each key's use, so a
+// rotation or a retirement since the dump changes nothing this backup requires.
 //
 // dumped is what a PostgreSQL dump read of the keys in its own snapshot, nil for a
 // SQLite ledger, whose keys are read from its copy in the archive.
@@ -579,7 +577,7 @@ func ledgerSource(ctx context.Context, cfg *config.Config, db *state.DB) (ledger
 	dump := func(ctx context.Context, dest string) (deployarchive.LedgerDump, error) {
 		// THE IDENTITY DIRECTORY'S FENCE IS HONOURED, as SnapshotInto honours
 		// its handle's: a ledger an upgrade or a restore has closed is not copied.
-		d, err := client.Dump(ctx, cfg.Server.IdentityDir, dest)
+		d, err := client.DumpWithSealingKeys(ctx, cfg.Server.IdentityDir, dest)
 		if err != nil {
 			return deployarchive.LedgerDump{}, err
 		}

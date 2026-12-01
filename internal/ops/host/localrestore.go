@@ -370,6 +370,14 @@ func restoredSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, a
 	blocking := report.Blocking()
 	for i := range blocking {
 		k := &blocking[i]
+
+		if !app.ProvedUnusable(k.Held) {
+			fmt.Fprintf(env.Stdout, "WARN     the restored ledger names key %s (%s), which could not be read here "+
+				"(%v): whether what is sealed under it opens is not known\n", k.Key.ID, k.Key.State, k.Held)
+
+			continue
+		}
+
 		fmt.Fprintf(env.Stdout, "WARN     the restored ledger names key %s (%s), which this host does not hold as "+
 			"recorded (%v): no value sealed under it opens here until an archive holding it is imported\n", k.Key.ID,
 			k.Key.State, k.Held)
