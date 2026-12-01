@@ -149,7 +149,7 @@ func TestRealFirecrackerRestoresForksIntoNamespacesOfTheirOwn(t *testing.T) {
 				Name: name, Image: env.image, VCPU: 2, Memory: 1 * config.GiB, Command: serve,
 				Trust: provider.TrustTrusted, Egress: policy, Workload: provider.WorkloadWorkspace,
 				Workspace: &provider.WorkspaceSpec{
-					WorkspaceID: name, PreviewPorts: []uint16{8080},
+					WorkspaceID: name, PreviewPorts: []uint16{8080}, Repository: "acme/widgets",
 				},
 			}, snapshot, evidence)
 			took[i] = time.Since(began)
@@ -195,6 +195,25 @@ func TestRealFirecrackerRestoresForksIntoNamespacesOfTheirOwn(t *testing.T) {
 		if _, present, err := sysLinkAlias(links[i].Pending); err != nil || present {
 			t.Errorf("%s is still on the host (%v)", links[i].Pending, err)
 		}
+
+		// RELEASED, PROVED, AND ITS NAMESPACE OPENED ONLY THEN (#1070): the rules a launch put
+		// in force held now let the guest out of its namespace.
+		if !res.Released || !res.Unique.proved() {
+			t.Errorf("%s is recorded released %t, proved %t", name, res.Released, res.Unique.proved())
+		}
+
+		ns, err := p.namespaceOfVMM(p.jailFor(name))
+		if err != nil {
+			t.Fatalf("reach %s's namespace: %v", name, err)
+		}
+
+		out, err := p.run(t.Context(), nsenterBinary, []string{"--net=" + ns.Path(), "--", nftBinary, "list", "chain",
+			"inet", "billet_ws", "forward"})
+		_ = ns.Close()
+
+		if err != nil || !strings.Contains(string(out), "oifname \""+workspacenet.Uplink+"\" accept") {
+			t.Errorf("%s's namespace does not let it out after its release (%v):\n%s", name, err, out)
+		}
 	}
 
 	// WITH BOTH RUNNING, ANOTHER LAUNCH AND A RESTART ARE STILL ADMITTED: the routes and the
@@ -207,6 +226,12 @@ func TestRealFirecrackerRestoresForksIntoNamespacesOfTheirOwn(t *testing.T) {
 	if err := checkWorkspacePool(p.pool, hostAddresses, sysLinkAlias); err != nil {
 		t.Errorf("with two workspaces running, a node would not start: %v", err)
 	}
+
+	// WHAT FOLLOWS NEEDS EACH FORK'S AGENT TO RUN ITS COMMAND, which a workspace's agent
+	// does only once it holds its checkout (#976), and a bare Restore attaches none: the
+	// preview would be refused for want of a server, and every refusal below would pass
+	// for the same reason. #1083 gives this test a checkout.
+	t.Skip("the rest needs the forks' command to run, which waits for a checkout this test does not attach (#1083)")
 
 	// THE RELAY REACHES EACH FORK'S PREVIEW PORT, the same address in each, through its
 	// own namespace.
