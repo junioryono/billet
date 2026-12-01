@@ -186,7 +186,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 56
+	Version = 57
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -745,6 +745,20 @@ const (
 	// only from this version: an older plane has no such route. An unguarded node
 	// sends neither. MinVersion does not move.
 	VersionMemoryGuard = 56
+
+	// VersionRelayChannel is the version from which a node dials a relay channel
+	// (POST /v1/nodes/{node}/channels/{class}, upgraded to ChannelProtocol) after it
+	// registers, on which the plane opens a stream to a guest with no command for each
+	// one (StreamOpen, internal/relay/mux): a job's terminal, a workspace's terminal or
+	// a workspace's preview port (#511, ADR-040).
+	//
+	// A FEATURE AN OLDER PEER CANNOT OFFER, reported rather than refused. GATED BY THE
+	// NODE, which dials only at this version, because an older plane answers the route
+	// with a bare 404; and BY THE PLANE where a stream is wanted: a node below it has no
+	// channel, so a job's terminal goes on through CommandAttach and a workspace's
+	// terminal and previews answer that they are not offered. Nothing is added to any
+	// body the older peers exchange. MinVersion does not move.
+	VersionRelayChannel = 57
 )
 
 // Range is the span of wire versions a build speaks, inclusive at both ends.
@@ -1067,6 +1081,13 @@ type RegisterResponse struct {
 // registration is where an incarnation is CLAIMED; this is how each later
 // request proves it is still the process that claimed it.
 const HeaderIncarnation = "Billet-Incarnation"
+
+// HeaderChannelDial carries, on a relay channel's dial, the dialling process's own
+// number for it: one more than its last dial, from 1. THE NODE NUMBERS IT, before the
+// request leaves, because only the node knows which of two dials it gave up on; a
+// number the plane gave as each arrived would rank a dial that was stalled on the way
+// above the retry that replaced it (#511, VersionRelayChannel).
+const HeaderChannelDial = "Billet-Channel-Dial"
 
 // HeaderDestroysRunning carries, on a poll, the command ids of the destroys the
 // node holds: queued or running beside its loop. The plane gives back as lost only

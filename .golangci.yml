@@ -630,6 +630,18 @@ linters:
             - golang.org/x/sys/unix$
             - github.com/junioryono/billet/internal/config$
 
+        # THE RELAY CHANNEL'S MULTIPLEXER IS A LEAF (#511). Every terminal and
+        # preview a person opens crosses it, and NEITHER END READS A STREAM, so
+        # nothing it imports may be a place a stream's bytes could be decoded,
+        # logged or decided from: the standard library and the frames' own package.
+        relaymux:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/relay/mux/**"
+          allow:
+            - $gostd
+            - github.com/junioryono/billet/internal/relay$
+
         # THE IDLE POWER POLICY IS A LEAF. It writes a host's cpufreq ceiling as
         # root, so what it imports is what can reach that write: the standard
         # library and the two file primitives its record goes through.
