@@ -1114,9 +1114,9 @@ linters:
 
         # THE API DECIDES WHO MAY, AND ACTS ONLY THROUGH WHAT IT IS HANDED. It serves
         # the jobs the allocator lists and the record jobrecord builds, to whom the
-        # request's grant says may see them, and a person's own workspaces through
-        # the backend the assembly gives it (#517); it opens no ledger, reaches no
-        # network and writes nothing itself.
+        # request's grant says may see them, and a person's own workspaces (#517)
+        # and workspace secrets (#1008) through the backends the assembly gives it;
+        # it opens no ledger, reaches no network and writes nothing itself.
         api:
           list-mode: strict
           files:

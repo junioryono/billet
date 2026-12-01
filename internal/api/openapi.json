@@ -287,7 +287,7 @@
             "type": "string"
           },
           "repositories": {
-            "description": "Repositories are the repositories an owner's secret reaches, on a read of one declaration.",
+            "description": "Repositories are the repositories an owner's secret reaches, answered by a read of one declaration, a declaration and a change of its reach.",
             "items": {
               "type": "string"
             },
@@ -366,7 +366,7 @@
       },
       "api.SecretRepositoriesBody": {
         "additionalProperties": false,
-        "description": "SecretRepositoriesBody replaces the repositories an owner's secret reaches.",
+        "description": "SecretRepositoriesBody replaces the repositories an owner's secret reaches; an empty list reaches none.",
         "properties": {
           "repositories": {
             "items": {
@@ -385,14 +385,21 @@
       },
       "api.SecretValueBody": {
         "additionalProperties": false,
-        "description": "SecretValueBody is a declaration's next value.",
+        "description": "SecretValueBody is a declaration's next value. Value is required: an empty value is \"\", and a body without one, or with null, writes nothing.",
         "properties": {
           "encoding": {
-            "description": "Encoding is text (the default) or base64, for a file whose bytes are not text.",
+            "description": "Encoding is text (the default) or base64, standard and padded with no line breaks, for a file whose bytes are not text.",
             "type": "string"
           },
           "value": {
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -3144,7 +3151,7 @@
             "description": "owner/name",
             "in": "query",
             "name": "repository",
-            "required": false,
+            "required": true,
             "schema": {
               "type": "string"
             }
@@ -3200,6 +3207,16 @@
               }
             },
             "description": "nothing the caller may see is there"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": ""
           },
           "501": {
             "content": {
@@ -3296,6 +3313,16 @@
               }
             },
             "description": "what was asked conflicts with where the thing it names is, or with what the control plane holds"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": ""
           },
           "501": {
             "content": {
@@ -3395,6 +3422,16 @@
             },
             "description": "what was asked conflicts with where the thing it names is, or with what the control plane holds"
           },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": ""
+          },
           "501": {
             "content": {
               "application/json": {
@@ -3480,6 +3517,16 @@
               }
             },
             "description": "nothing the caller may see is there"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": ""
           },
           "501": {
             "content": {
@@ -3589,6 +3636,16 @@
             },
             "description": "what was asked conflicts with where the thing it names is, or with what the control plane holds"
           },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": ""
+          },
           "501": {
             "content": {
               "application/json": {
@@ -3696,6 +3753,16 @@
               }
             },
             "description": "what was asked conflicts with where the thing it names is, or with what the control plane holds"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": ""
           },
           "501": {
             "content": {

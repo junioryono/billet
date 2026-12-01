@@ -237,6 +237,12 @@ func declareSecret(ctx context.Context, env cli.Env, args []string) error {
 		return err
 	}
 
+	// A REPOSITORY'S SECRET NAMES ITS REPOSITORY AS owner/name: every later proof
+	// through the API resolves it by that name and compares GitHub's id with the scope.
+	if _, _, ok := config.SplitRepository(*scopeName); scope.Kind == workspacesecret.ScopeRepository && !ok {
+		return errors.New("a repository's secret needs --scope-name owner/name, the repository its id names")
+	}
+
 	target, name := workspacesecret.TargetEnv, *envName
 	if *file != "" {
 		target, name = workspacesecret.TargetFile, *file
@@ -481,14 +487,44 @@ func oneSecretID(fs *flag.FlagSet, args []string, usage string) (string, error) 
 		id, args = args[0], args[1:]
 	}
 
-	if err := cli.Parse(fs, args); err != nil {
+	// NOTHING GIVEN IS QUOTED BACK: a value written by mistake where the id or a flag
+	// belongs must not reach a terminal or a log, and the flag package prints an
+	// unknown flag's name, so it prints nothing here. The id may stand among the
+	// flags, so the flags after it are parsed too.
+	out := fs.Output()
+	fs.SetOutput(io.Discard)
+
+	parse := func(args []string) error {
+		err := fs.Parse(args)
+		if errors.Is(err, flag.ErrHelp) {
+			fs.SetOutput(out)
+			fmt.Fprintf(out, "usage: %s\n", usage)
+			fs.PrintDefaults()
+
+			return err
+		}
+
+		if err != nil {
+			return fmt.Errorf("usage: %s", usage)
+		}
+
+		return nil
+	}
+
+	if err := parse(args); err != nil {
 		return "", err
 	}
 
-	if id == "" && fs.NArg() == 1 {
+	if id == "" && fs.NArg() > 0 {
 		id = fs.Arg(0)
-	} else if fs.NArg() > 0 {
-		return "", fmt.Errorf("usage: %s", usage)
+
+		if err := parse(fs.Args()[1:]); err != nil {
+			return "", err
+		}
+	}
+
+	if fs.NArg() > 0 {
+		return "", fmt.Errorf("usage: %s (one id, and the value on standard input or in --from-file)", usage)
 	}
 
 	if len(id) != 32 || strings.Trim(id, "0123456789abcdef") != "" {

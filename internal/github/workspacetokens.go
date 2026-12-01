@@ -352,15 +352,28 @@ func (w WorkspaceTokens) ProveRepositoryAdmin(ctx context.Context, req Workspace
 		return AdminProof{}, err
 	}
 
-	// ADMIN ALONE, and its flags agreeing: a role of admin whose admin or push flag
-	// is false, or another role whose admin flag is true, says nothing either way.
+	// ADMIN ALONE, and its flags agreeing: a role whose push flag disagrees with
+	// whether it writes, or whose admin flag disagrees with whether it is admin, or
+	// whose admin flag is not a boolean, says nothing either way.
 	admin := role.permission == "admin"
+	writes := admin || role.permission == "write"
+
+	var adminFlag *bool
+
+	if len(role.admin) > 0 {
+		var flag bool
+		if err := json.Unmarshal(role.admin, &flag); err != nil {
+			return AdminProof{}, fmt.Errorf("%w: user %d's admin flag is not a boolean", errNoAnswer, req.UserID)
+		}
+
+		adminFlag = &flag
+	}
 
 	switch {
-	case role.admin != nil && *role.admin != admin:
+	case adminFlag != nil && *adminFlag != admin:
 		return AdminProof{}, fmt.Errorf("%w: user %d's role and its admin flag disagree", errNoAnswer, req.UserID)
-	case admin && role.push != nil && !*role.push:
-		return AdminProof{}, fmt.Errorf("%w: user %d's admin role has no push", errNoAnswer, req.UserID)
+	case role.push != nil && *role.push != writes:
+		return AdminProof{}, fmt.Errorf("%w: user %d's role and its push flag disagree", errNoAnswer, req.UserID)
 	case !admin:
 		return AdminProof{}, fmt.Errorf("%w: user %d is not an admin of repository %d", ErrNotAdmin, req.UserID,
 			req.RepositoryID)
@@ -1091,8 +1104,11 @@ func (w WorkspaceTokens) permission(ctx context.Context, repositoryID int64, log
 // repositoryRole is a user's base role on a repository as GitHub answered it, with
 // the flags it answered beside it, each absent when GitHub left it out.
 type repositoryRole struct {
-	permission  string
-	push, admin *bool
+	permission string
+	push       *bool
+	// admin is the admin flag as GitHub wrote it, read only by the admin proof, so a
+	// malformed one changes nothing the write proof decides.
+	admin json.RawMessage
 }
 
 // readRole is the collaborator permission, read by the repository's id, about the
@@ -1123,8 +1139,8 @@ func (w WorkspaceTokens) readRole(ctx context.Context, repositoryID int64, login
 		User       *struct {
 			ID          int64 `json:"id"`
 			Permissions *struct {
-				Push  *bool `json:"push"`
-				Admin *bool `json:"admin"`
+				Push  *bool           `json:"push"`
+				Admin json.RawMessage `json:"admin"`
 			} `json:"permissions"`
 		} `json:"user"`
 	}

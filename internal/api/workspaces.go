@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -462,7 +463,9 @@ func readBody(r *http.Request, into any) *Refusal {
 	if err := dec.Decode(into); err != nil {
 		return &Refusal{http.StatusBadRequest, CodeBadRequest, "the body is not the JSON object this route reads"}
 	}
-	if dec.More() {
+	// THE BODY ENDS WITH THE OBJECT: More answers false for a stray closing bracket and
+	// for a read that failed, so nothing but the end of the body is the end.
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return &Refusal{http.StatusBadRequest, CodeBadRequest, "the body holds more than one JSON value"}
 	}
 

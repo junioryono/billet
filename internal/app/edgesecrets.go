@@ -101,6 +101,9 @@ func secretError(err error) error {
 	case errors.Is(err, alloc.ErrSecretValueMoved):
 		return refuse(http.StatusConflict, api.CodeConflict,
 			"the workspace secret changed while its value was sealed; try again")
+	case errors.Is(err, alloc.ErrSecretReachMoved):
+		return refuse(http.StatusConflict, api.CodeConflict,
+			"the repositories the secret reaches changed while yours were proved; read it and try again")
 	case errors.Is(err, alloc.ErrSecretRefused):
 		return refuse(http.StatusConflict, api.CodeConflict, secretLedgerWords(err))
 	}
@@ -155,10 +158,10 @@ func (e *edgeSecrets) Remove(ctx context.Context, id, by string) error {
 	return secretError(e.a.RemoveSecret(ctx, id, by))
 }
 
-func (e *edgeSecrets) SetRepositories(ctx context.Context, id string, repos []alloc.SecretRepository,
+func (e *edgeSecrets) SetRepositories(ctx context.Context, id string, prior, repos []alloc.SecretRepository,
 	by string,
 ) error {
-	return secretError(e.a.SetSecretRepositories(ctx, id, alloc.PolicySelected, repos, by))
+	return secretError(e.a.ReplaceSecretRepositories(ctx, id, prior, repos, by))
 }
 
 func (e *edgeSecrets) RecordRefusal(ctx context.Context, scope workspacesecret.Scope,

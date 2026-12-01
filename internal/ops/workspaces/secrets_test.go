@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
+	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -196,7 +197,7 @@ func TestASecretSetByAnOperatorOpensToWhatItsTargetReceives(t *testing.T) {
 		t.Errorf("the environment value opened to %q at version %d, want %q at 1", got, version, "s3cret-env")
 	}
 
-	fileID := declare(t, cfgPath, "--scope", "repository:7777", "--file", "api/.env")
+	fileID := declare(t, cfgPath, "--scope", "repository:7777", "--scope-name", "acme/api", "--file", "api/.env")
 	body := "A=1\nB=2\n\n"
 
 	src := filepath.Join(t.TempDir(), "env")
@@ -253,11 +254,38 @@ func TestASecretValueIsNeitherAnArgumentNorPastItsBound(t *testing.T) {
 	cfgPath := secretsHost(t)
 	mintKey(t, cfgPath)
 
-	id := declare(t, cfgPath, "--scope", "repository:7777", "--env", "API_KEY")
+	id := declare(t, cfgPath, "--scope", "repository:7777", "--scope-name", "acme/api", "--env", "API_KEY")
 
-	if _, err := runSecrets(t, "", "set", id, "the-value", "--config", cfgPath); err == nil ||
-		!strings.Contains(err.Error(), "unexpected argument") {
-		t.Errorf("a value given as an argument: %v, want it refused", err)
+	// A VALUE WRITTEN WHERE AN ARGUMENT STANDS is refused and never quoted back.
+	for _, args := range [][]string{
+		{"set", id, "the-value-0001", "--config", cfgPath},
+		{"set", "--config", cfgPath, id, "the-value-0001"},
+		{"set", id, "--config", cfgPath, "the-value-0001"},
+		{"set", "the-value-0001", "--config", cfgPath},
+		{"set", id, "--the-value-0001", "--config", cfgPath},
+	} {
+		out, err := runSecrets(t, "", args...)
+		if err == nil || !strings.Contains(err.Error(), "usage") {
+			t.Errorf("%v: %v, want the usage", args, err)
+		}
+
+		if err != nil && strings.Contains(err.Error()+out, "the-value-0001") {
+			t.Errorf("%v: the value was quoted back: %v\n%s", args, err, out)
+		}
+	}
+
+	// HELP IS STILL HELP.
+	if out, err := runSecrets(t, "", "set", "-h"); !errors.Is(err, flag.ErrHelp) || !strings.Contains(out, "from-file") {
+		t.Errorf("set -h: %v\n%s", err, out)
+	}
+
+	// THE ID MAY STAND AFTER THE FLAGS.
+	if out, err := runSecrets(t, "flagged", "set", "--config", cfgPath, "--by", "ana", id); err != nil {
+		t.Errorf("an id after the flags: %v\n%s", err, out)
+	}
+
+	if got, version := openSecret(t, cfgPath, id); string(got) != "flagged" || version != 1 {
+		t.Errorf("the value set with the id after the flags opened to %q at %d", got, version)
 	}
 
 	big := strings.Repeat("x", workspacesecret.MaxEnvValue+1)
@@ -265,15 +293,15 @@ func TestASecretValueIsNeitherAnArgumentNorPastItsBound(t *testing.T) {
 		t.Errorf("an environment value past its bound: %v, want it refused", err)
 	}
 
-	fileID := declare(t, cfgPath, "--scope", "repository:7777", "--file", "big.bin")
+	fileID := declare(t, cfgPath, "--scope", "repository:7777", "--scope-name", "acme/api", "--file", "big.bin")
 
 	huge := strings.Repeat("y", workspacesecret.MaxFileValue+1)
 	if _, err := runSecrets(t, huge, "set", fileID, "--config", cfgPath); !errors.Is(err, alloc.ErrSecretRefused) {
 		t.Errorf("a file value past its bound: %v, want it refused", err)
 	}
 
-	if got, _ := openSecretState(t, cfgPath, id); got != alloc.SecretUnset {
-		t.Errorf("a refused value left the declaration %s", got)
+	if got, version := openSecretState(t, cfgPath, id); got != alloc.SecretCurrent || version != 1 {
+		t.Errorf("a refused value moved the declaration to %s at %d", got, version)
 	}
 }
 
@@ -298,7 +326,7 @@ func openSecretState(t *testing.T, cfgPath, id string) (alloc.SecretValueState, 
 // A LEDGER WITH NO SEALING KEY names the command that makes one, and records nothing.
 func TestASecretSetBeforeAnyKeyNamesTheCommandThatMakesOne(t *testing.T) {
 	cfgPath := secretsHost(t)
-	id := declare(t, cfgPath, "--scope", "repository:7777", "--env", "API_KEY")
+	id := declare(t, cfgPath, "--scope", "repository:7777", "--scope-name", "acme/api", "--env", "API_KEY")
 
 	_, err := runSecrets(t, "v", "set", id, "--config", cfgPath)
 	if !errors.Is(err, alloc.ErrNoSealingKey) || !strings.Contains(err.Error(), "billet sealing key init") {
@@ -330,12 +358,12 @@ func TestADeclarationsScopeIsByIDsAndNeverAnOrganisations(t *testing.T) {
 		}
 	}
 
-	if _, err := runSecrets(t, "", "declare", "--config", cfgPath, "--scope", "repository:7", "--env", "A",
+	if _, err := runSecrets(t, "", "declare", "--config", cfgPath, "--scope", "repository:7", "--scope-name", "acme/api", "--env", "A",
 		"--file", "a"); err == nil || !strings.Contains(err.Error(), "usage") {
 		t.Errorf("both an environment name and a file: %v, want the usage", err)
 	}
 
-	if _, err := runSecrets(t, "", "declare", "--config", cfgPath, "--scope", "repository:7", "--env",
+	if _, err := runSecrets(t, "", "declare", "--config", cfgPath, "--scope", "repository:7", "--scope-name", "acme/api", "--env",
 		"LD_PRELOAD"); !errors.Is(err, workspacesecret.ErrReservedName) {
 		t.Errorf("a reserved name: %v, want ErrReservedName", err)
 	}
@@ -352,6 +380,17 @@ func TestADeclarationsScopeIsByIDsAndNeverAnOrganisations(t *testing.T) {
 		t.Fatalf("access: %v", err)
 	}
 
+	// A REPOSITORY'S SECRET NAMES ITS REPOSITORY, and its reach is not changed.
+	if _, err := runSecrets(t, "", "declare", "--config", cfgPath, "--scope", "repository:7", "--env",
+		"NAMELESS"); err == nil || !strings.Contains(err.Error(), "--scope-name owner/name") {
+		t.Errorf("a repository's secret without its name: %v", err)
+	}
+
+	repo := declare(t, cfgPath, "--scope", "repository:7", "--scope-name", "acme/api", "--env", "REPOS")
+	if _, err := runSecrets(t, "", "access", repo, "--config", cfgPath); !errors.Is(err, alloc.ErrSecretRefused) {
+		t.Errorf("an access change of a repository's secret: %v, want it refused", err)
+	}
+
 	if out, err := runSecrets(t, "", "show", owner, "--config", cfgPath); err != nil ||
 		!strings.Contains(out, "8888 acme/web") {
 		t.Errorf("the access list was not replaced: %v\n%s", err, out)
@@ -363,7 +402,7 @@ func TestARemovedSecretTakesNoValue(t *testing.T) {
 	cfgPath := secretsHost(t)
 	mintKey(t, cfgPath)
 
-	id := declare(t, cfgPath, "--scope", "repository:7777", "--env", "API_KEY")
+	id := declare(t, cfgPath, "--scope", "repository:7777", "--scope-name", "acme/api", "--env", "API_KEY")
 
 	if out, err := runSecrets(t, "", "remove", id, "--config", cfgPath, "--by", "bo"); err != nil {
 		t.Fatalf("remove: %v\n%s", err, out)

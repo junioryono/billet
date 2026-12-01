@@ -37,6 +37,9 @@ var (
 	// under one data key, found the ledger holding another by the time it was recorded:
 	// nothing was written, and sealing it again against what holds now is the answer.
 	ErrSecretValueMoved = errors.New("alloc: the workspace secret changed while its value was sealed; seal it again")
+	// ErrSecretReachMoved is a reach replaced only if it was still what its caller
+	// proved the change against, and it was not.
+	ErrSecretReachMoved = errors.New("alloc: the workspace secret's repositories changed since they were read")
 )
 
 // SecretSource is where a declaration's value comes from.
@@ -488,6 +491,28 @@ func (a *Allocator) RemoveSecret(ctx context.Context, id, by string) error {
 func (a *Allocator) SetSecretRepositories(ctx context.Context, id string, policy RepositoryPolicy,
 	repos []SecretRepository, by string,
 ) error {
+	return a.setSecretRepositories(ctx, id, policy, repos, nil, by)
+}
+
+// ReplaceSecretRepositories replaces an owner's reach only while it is still prior,
+// what the caller proved the change against: a reach narrowed meanwhile, by another
+// request or an operator, is ErrSecretReachMoved, never restored.
+func (a *Allocator) ReplaceSecretRepositories(ctx context.Context, id string, prior, repos []SecretRepository,
+	by string,
+) error {
+	ids := make([]int64, 0, len(prior))
+	for _, r := range prior {
+		ids = append(ids, r.ID)
+	}
+
+	return a.setSecretRepositories(ctx, id, PolicySelected, repos, &ids, by)
+}
+
+// setSecretRepositories is a reach's replacement, checked against prior's ids when
+// prior is given.
+func (a *Allocator) setSecretRepositories(ctx context.Context, id string, policy RepositoryPolicy,
+	repos []SecretRepository, prior *[]int64, by string,
+) error {
 	if strings.TrimSpace(by) == "" {
 		return fmt.Errorf("%w: an access change names who made it", ErrSecretRefused)
 	}
@@ -505,8 +530,21 @@ func (a *Allocator) SetSecretRepositories(ctx context.Context, id string, policy
 			return err
 		}
 
+		// A REPOSITORY'S SECRET REACHES ITS REPOSITORY BY ITS SCOPE, whatever a list
+		// says, so a change to its list would be recorded and change nothing.
+		if s.Scope.Kind == workspacesecret.ScopeRepository {
+			return fmt.Errorf("%w: a repository's secret reaches that repository, and its reach is not changed",
+				ErrSecretRefused)
+		}
+
 		if err := checkReach(s.Scope.Kind, policy, repos); err != nil {
 			return err
+		}
+
+		if prior != nil {
+			if err := reachIs(ctx, state.ReadQueries(tx), s.ID, *prior); err != nil {
+				return err
+			}
 		}
 
 		if rows, err := q.SetWorkspaceSecretPolicy(ctx, ledgerdb.SetWorkspaceSecretPolicyParams{
@@ -632,6 +670,29 @@ func (a *Allocator) SecretRepositories(ctx context.Context, id string) ([]Secret
 	})
 
 	return out, err
+}
+
+// reachIs refuses a reach that is not prior's repositories, as a set.
+func reachIs(ctx context.Context, q state.ReadOps, id string, prior []int64) error {
+	rows, err := q.ListWorkspaceSecretRepositories(ctx, id)
+	if err != nil {
+		return fmt.Errorf("alloc: list %s's repositories: %w", id, err)
+	}
+
+	have := make([]int64, 0, len(rows))
+	for i := range rows {
+		have = append(have, rows[i].RepositoryID)
+	}
+
+	want := slices.Clone(prior)
+	slices.Sort(have)
+	slices.Sort(want)
+
+	if !slices.Equal(slices.Compact(have), slices.Compact(want)) {
+		return fmt.Errorf("%w: %s", ErrSecretReachMoved, id)
+	}
+
+	return nil
 }
 
 // SecretEvent is one audit event: names, never a value.

@@ -62,10 +62,11 @@ func refusalsOf(own []int) []int {
 	return slices.Compact(out)
 }
 
-// Parameter is one query parameter: its name, its words, and an OpenAPI format
-// for a string that is a date-time or an integer.
+// Parameter is one query parameter: its name, its words, an OpenAPI format for a
+// string that is a date-time or an integer, and whether a request must give it.
 type Parameter struct {
 	Name, Description, Format string
+	Required                  bool
 }
 
 // Document describes the API being written.
@@ -124,7 +125,7 @@ func Generate(d Document) ([]byte, error) {
 			case "int32":
 				schema = map[string]any{"type": "integer", "format": "int32"}
 			}
-			params = append(params, map[string]any{"name": p.Name, "in": "query", "required": false,
+			params = append(params, map[string]any{"name": p.Name, "in": "query", "required": p.Required,
 				"description": p.Description, "schema": schema})
 		}
 

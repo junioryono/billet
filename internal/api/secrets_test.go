@@ -29,18 +29,20 @@ const (
 )
 
 // fakeSecrets is the backend as the API reads it: GitHub's canonical names and the
-// proofs it answers, and a ledger, counting what was asked.
+// proofs it answers, and a ledger, recording every call. It judges nothing: List
+// answers every row, whoever's, so what the API keeps is the API's own decision.
 type fakeSecrets struct {
 	mu sync.Mutex
 	// repos is every repository GitHub knows, by the lowercase name asked.
 	repos map[string]api.SecretRepository
 	// admins and writers are the repository ids each user is proved for; proofErr,
-	// when set, is every proof's answer.
+	// when set, is every proof's answer; actErr every action's.
 	admins, writers map[int64]map[int64]bool
 	proofErr        error
+	actErr          error
 	rows            map[string]alloc.WorkspaceSecret
 	reach           map[string][]alloc.SecretRepository
-	// asked records every proof and act, in order; values every value set.
+	// asked records every call, in order; values every value set.
 	asked    []string
 	values   map[string][]byte
 	refusals []string
@@ -48,7 +50,7 @@ type fakeSecrets struct {
 }
 
 func newFakeSecrets() *fakeSecrets {
-	return &fakeSecrets{
+	f := &fakeSecrets{
 		repos: map[string]api.SecretRepository{
 			"acme/api":   {ID: apiRepo, OwnerID: acmeOrg, Name: "Acme/API"},
 			"acme/web":   {ID: webRepo, OwnerID: acmeOrg, Name: "Acme/web"},
@@ -61,6 +63,13 @@ func newFakeSecrets() *fakeSecrets {
 		reach:   map[string][]alloc.SecretRepository{},
 		values:  map[string][]byte{},
 	}
+
+	for i := range 20 {
+		f.repos[fmt.Sprintf("acme/r%d", i)] = api.SecretRepository{ID: int64(5000 + i), OwnerID: acmeOrg,
+			Name: fmt.Sprintf("Acme/r%d", i)}
+	}
+
+	return f
 }
 
 func (f *fakeSecrets) note(s string) {
@@ -117,6 +126,10 @@ func (f *fakeSecrets) ProveWriter(_ context.Context, r api.SecretRepository, use
 func (f *fakeSecrets) Declare(_ context.Context, req alloc.DeclareSecretRequest) (alloc.WorkspaceSecret, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.asked = append(f.asked, "declare "+req.Scope.String()+" "+req.ScopeName+" "+req.Name+" by "+req.By)
+	if f.actErr != nil {
+		return alloc.WorkspaceSecret{}, f.actErr
+	}
 	f.next++
 	id := fmt.Sprintf("%032x", f.next)
 	s := alloc.WorkspaceSecret{ID: id, Scope: req.Scope, ScopeName: req.ScopeName, Target: req.Target, Name: req.Name,
@@ -124,12 +137,12 @@ func (f *fakeSecrets) Declare(_ context.Context, req alloc.DeclareSecretRequest)
 		DeclaredAt: "2026-12-01T00:00:00Z"}
 	f.rows[id] = s
 	f.reach[id] = req.Repositories
-	f.asked = append(f.asked, "declare "+req.Scope.String()+" "+req.ScopeName+" "+req.Name+" by "+req.By)
 
 	return s, nil
 }
 
 func (f *fakeSecrets) Get(_ context.Context, id string) (alloc.WorkspaceSecret, error) {
+	f.note("get " + id)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	s, ok := f.rows[id]
@@ -141,13 +154,13 @@ func (f *fakeSecrets) Get(_ context.Context, id string) (alloc.WorkspaceSecret, 
 }
 
 func (f *fakeSecrets) Repositories(_ context.Context, id string) ([]alloc.SecretRepository, error) {
+	f.note("repositories " + id)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
 	return slices.Clone(f.reach[id]), nil
 }
 
-// List answers EVERY row, whoever's: the API must keep what the person may see.
 func (f *fakeSecrets) List(_ context.Context, scope workspacesecret.Scope, _ int) ([]alloc.WorkspaceSecret, error) {
 	f.note("list " + scope.String())
 	f.mu.Lock()
@@ -165,11 +178,20 @@ func (f *fakeSecrets) SetValue(_ context.Context, id string, v workspacesecret.V
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.asked = append(f.asked, "value "+id+" by "+by)
+	if f.actErr != nil {
+		return 0, f.actErr
+	}
 	f.values[id] = v.Reveal()
 	s := f.rows[id]
 	s.Version++
 	s.ValueState = alloc.SecretCurrent
 	f.rows[id] = s
+
+	// A LATER WRITER'S VERSION, as a read after this one would show: the answer must
+	// be this write's.
+	later := f.rows[id]
+	later.Version += 10
+	f.rows[id] = later
 
 	return s.Version, nil
 }
@@ -182,13 +204,27 @@ func (f *fakeSecrets) Remove(_ context.Context, id, by string) error {
 	s.RemovedAt = "2026-12-01T01:00:00Z"
 	f.rows[id] = s
 
-	return nil
+	return f.actErr
 }
 
-func (f *fakeSecrets) SetRepositories(_ context.Context, id string, repos []alloc.SecretRepository, by string) error {
+func ids(repos []alloc.SecretRepository) []int64 {
+	out := make([]int64, 0, len(repos))
+	for _, r := range repos {
+		out = append(out, r.ID)
+	}
+
+	return out
+}
+
+func (f *fakeSecrets) SetRepositories(_ context.Context, id string, prior, repos []alloc.SecretRepository,
+	by string,
+) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.asked = append(f.asked, "access "+id+" by "+by)
+	f.asked = append(f.asked, fmt.Sprintf("access %s from %v by %s", id, ids(prior), by))
+	if f.actErr != nil {
+		return f.actErr
+	}
 	f.reach[id] = repos
 
 	return nil
@@ -215,6 +251,25 @@ func secretsAPI(t *testing.T, s api.Secrets) *api.API {
 	return a
 }
 
+// octocat is a session of GitHub user 1001 that sees what owners and repos name.
+func octocat(t *testing.T, owners, repos []string) *webauth.Grant {
+	t.Helper()
+
+	p := webauth.Principal{Kind: webauth.KindGitHub, Issuer: "github", Subject: "octocat", SubjectID: "1001",
+		SessionID: lease(998)}
+	g := webauth.NewGrant(t.Context(), p, webauth.NewScope(owners, repos), now.Add(time.Hour))
+	t.Cleanup(g.End)
+
+	return g
+}
+
+// seesAcme is octocat seeing every repository of acme and of other.
+func seesAcme(t *testing.T) *webauth.Grant {
+	t.Helper()
+
+	return octocat(t, []string{"acme", "other"}, nil)
+}
+
 // declared decodes a declaration's answer.
 func declared(t *testing.T, body []byte) api.SecretDeclaration {
 	t.Helper()
@@ -227,36 +282,131 @@ func declared(t *testing.T, body []byte) api.SecretDeclaration {
 	return d
 }
 
-// A TOKEN BILLET MINTED TOUCHES NO SECRET, and an edge with no secrets offers none.
-func TestATokenGrantTouchesNoSecret(t *testing.T) {
+// seed records a declaration in the fake as the ledger holds it.
+func seed(f *fakeSecrets, s alloc.WorkspaceSecret, reach ...alloc.SecretRepository) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.next++
+	s.ID = fmt.Sprintf("%032x", f.next)
+	if s.ValueState == "" {
+		s.ValueState = alloc.SecretUnset
+	}
+	f.rows[s.ID] = s
+	f.reach[s.ID] = reach
+
+	return s.ID
+}
+
+func errorBody(t *testing.T, body []byte) api.ErrorBody {
+	t.Helper()
+
+	var e api.ErrorResponse
+	if err := json.Unmarshal(body, &e); err != nil {
+		t.Fatalf("decode %s: %v", body, err)
+	}
+
+	return e.Error
+}
+
+// secretRoutes is every secret route, for one id.
+func secretRoutes(id string) []struct{ method, pattern, target, body string } {
+	return []struct{ method, pattern, target, body string }{
+		{http.MethodGet, "/api/v1/secrets", "/api/v1/secrets?repository=acme/api", ""},
+		{http.MethodPost, "/api/v1/secrets", "/api/v1/secrets", `{"scope":"repository","repository":"acme/api","env":"A"}`},
+		{http.MethodGet, "/api/v1/secrets/{id}", "/api/v1/secrets/" + id, ""},
+		{http.MethodDelete, "/api/v1/secrets/{id}", "/api/v1/secrets/" + id, ""},
+		{http.MethodPut, "/api/v1/secrets/{id}/value", "/api/v1/secrets/" + id + "/value", `{"value":"v"}`},
+		{http.MethodPut, "/api/v1/secrets/{id}/repositories", "/api/v1/secrets/" + id + "/repositories",
+			`{"repositories":["acme/api"]}`},
+	}
+}
+
+// A TOKEN BILLET MINTED, AND A PERSON WITH NO GITHUB ACCOUNT, TOUCH NO SECRET: every
+// route refuses before the backend is asked anything; and an edge with no secrets
+// offers none.
+func TestOnlyAGitHubPersonsSessionTouchesASecret(t *testing.T) {
 	t.Parallel()
 
 	f := newFakeSecrets()
 	f.admins[me] = map[int64]bool{apiRepo: true}
 	a := secretsAPI(t, f)
+	id := seed(f, alloc.WorkspaceSecret{Scope: workspacesecret.Owner(acmeOrg, me), Target: "env", Name: "MINE"})
+
 	tok := person(t, lease(7), webauth.ScopeWorkspaces)
 
-	for _, r := range []struct{ method, pattern, target, body string }{
-		{http.MethodGet, "/api/v1/secrets", "/api/v1/secrets?repository=acme/api", ""},
-		{http.MethodPost, "/api/v1/secrets", "/api/v1/secrets", `{"scope":"repository","repository":"acme/api","env":"A"}`},
-		{http.MethodGet, "/api/v1/secrets/{id}", "/api/v1/secrets/" + strings.Repeat("a", 32), ""},
-		{http.MethodPut, "/api/v1/secrets/{id}/value", "/api/v1/secrets/" + strings.Repeat("a", 32) + "/value",
-			`{"value":"v"}`},
-	} {
-		code, body := send(t, a, tok, r.method, r.pattern, r.target, r.body)
-		if code != http.StatusForbidden || !strings.Contains(string(body), "session") {
-			t.Errorf("%s %s with a token: %d %s, want 403", r.method, r.target, code, body)
+	unlinked := webauth.NewGrant(t.Context(), webauth.Principal{Kind: webauth.KindOIDC, Issuer: "https://idp",
+		Subject: "u-1", SessionID: lease(997)}, webauth.NewScope([]string{"acme"}, nil), now.Add(time.Hour))
+	t.Cleanup(unlinked.End)
+
+	for _, c := range []struct {
+		g    *webauth.Grant
+		want string
+	}{{tok, "session"}, {unlinked, "sign in with GitHub"}} {
+		for _, r := range secretRoutes(id) {
+			code, body := send(t, a, c.g, r.method, r.pattern, r.target, r.body)
+			if code != http.StatusForbidden || !strings.Contains(errorBody(t, body).Message, c.want) {
+				t.Errorf("%s %s: %d %s, want 403 saying %q", r.method, r.target, code, body, c.want)
+			}
+		}
+	}
+
+	// ITS BODY IS NEVER READ: one that is no JSON at all is refused for the grant.
+	for _, r := range secretRoutes(id) {
+		if r.body == "" {
+			continue
+		}
+
+		if code, body := send(t, a, tok, r.method, r.pattern, r.target, "{"); code != http.StatusForbidden {
+			t.Errorf("%s %s with a token and a broken body: %d %s, want 403", r.method, r.target, code, body)
 		}
 	}
 
 	if got := f.saw(""); len(got) != 0 {
-		t.Errorf("a token's requests reached the backend: %v", got)
+		t.Errorf("a refused grant's requests reached the backend: %v", got)
 	}
 
-	code, _ := send(t, secretsAPI(t, nil), person(t, ""), http.MethodGet, "/api/v1/secrets",
+	code, _ := send(t, secretsAPI(t, nil), seesAcme(t), http.MethodGet, "/api/v1/secrets",
 		"/api/v1/secrets?repository=acme/api", "")
 	if code != http.StatusNotImplemented {
 		t.Errorf("an edge with no secrets answered %d, want 501", code)
+	}
+}
+
+// A REPOSITORY THE PERSON'S GRANT DOES NOT SEE IS NONE, before GitHub is asked about
+// it: the workspaces App reaches private repositories the person may not know of.
+func TestARepositoryThePersonDoesNotSeeIsNone(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeSecrets()
+	f.admins[me] = map[int64]bool{apiRepo: true, webRepo: true}
+	f.writers[me] = map[int64]bool{apiRepo: true, webRepo: true}
+	a := secretsAPI(t, f)
+	g := octocat(t, nil, []string{"acme/api"})
+	theirs := seed(f, alloc.WorkspaceSecret{Scope: workspacesecret.Repository(webRepo), ScopeName: "Acme/web",
+		Target: "env", Name: "W"})
+
+	for _, r := range []struct{ method, pattern, target, body string }{
+		{http.MethodGet, "/api/v1/secrets", "/api/v1/secrets?repository=acme/web", ""},
+		{http.MethodPost, "/api/v1/secrets", "/api/v1/secrets", `{"scope":"repository","repository":"acme/web","env":"A"}`},
+		{http.MethodPost, "/api/v1/secrets", "/api/v1/secrets",
+			`{"scope":"owner","repositories":["acme/api","acme/web"],"env":"A"}`},
+		{http.MethodGet, "/api/v1/secrets/{id}", "/api/v1/secrets/" + theirs, ""},
+	} {
+		code, body := send(t, a, g, r.method, r.pattern, r.target, r.body)
+		if code != http.StatusNotFound {
+			t.Errorf("%s %s %s: %d %s, want 404", r.method, r.target, r.body, code, body)
+		}
+	}
+
+	for _, unasked := range []string{"resolve acme/web", "resolve Acme/web", fmt.Sprintf("admin %d", webRepo),
+		fmt.Sprintf("writer %d", webRepo)} {
+		if got := f.saw(unasked); len(got) != 0 {
+			t.Errorf("GitHub was asked about a repository the person does not see: %v", got)
+		}
+	}
+
+	if got := f.saw("declare"); len(got) != 0 {
+		t.Errorf("declared %v", got)
 	}
 }
 
@@ -268,7 +418,7 @@ func TestARepositorysSecretIsDeclaredOnlyByAProvedAdmin(t *testing.T) {
 
 	f := newFakeSecrets()
 	a := secretsAPI(t, f)
-	g := person(t, "")
+	g := seesAcme(t)
 	body := `{"scope":"repository","repository":"acme/API","env":"API_KEY"}`
 
 	code, resp := send(t, a, g, http.MethodPost, "/api/v1/secrets", "/api/v1/secrets", body)
@@ -276,9 +426,9 @@ func TestARepositorysSecretIsDeclaredOnlyByAProvedAdmin(t *testing.T) {
 		t.Fatalf("a writer who is no admin: %d %s, declared %v", code, resp, f.saw("declare"))
 	}
 
-	if want := fmt.Sprintf("repository %d env API_KEY by github octocat (1001): ", apiRepo); len(f.refusals) != 1 ||
-		!strings.HasPrefix(f.refusals[0], want) {
-		t.Errorf("the refusal recorded %v, want one beginning %q", f.refusals, want)
+	if want := fmt.Sprintf("repository %d env API_KEY by github octocat (1001): GitHub does not say you are an "+
+		"admin of Acme/API", apiRepo); len(f.refusals) != 1 || f.refusals[0] != want {
+		t.Errorf("the refusal recorded %v, want %q", f.refusals, want)
 	}
 
 	f.proofErr = errors.New("GitHub did not answer")
@@ -297,7 +447,8 @@ func TestARepositorysSecretIsDeclaredOnlyByAProvedAdmin(t *testing.T) {
 	}
 
 	d := declared(t, resp)
-	if d.Scope != "repository" || d.Repository != "Acme/API" || d.Name != "API_KEY" || d.ValueState != "unset" {
+	if d.Scope != "repository" || d.Repository != "Acme/API" || d.Name != "API_KEY" || d.ValueState != "unset" ||
+		d.Confirmed {
 		t.Errorf("the declaration answered %+v", d)
 	}
 
@@ -306,26 +457,50 @@ func TestARepositorysSecretIsDeclaredOnlyByAProvedAdmin(t *testing.T) {
 		t.Errorf("declared %v, want %q", got, want)
 	}
 
-	if code, _ := send(t, a, g, http.MethodPost, "/api/v1/secrets", "/api/v1/secrets",
-		`{"scope":"repository","repository":"nobody/here","env":"A"}`); code != http.StatusNotFound {
-		t.Errorf("a repository nothing reaches answered %d, want 404", code)
+	code, resp = send(t, a, g, http.MethodPost, "/api/v1/secrets", "/api/v1/secrets",
+		`{"scope":"repository","repository":"acme/api","file":".envrc","confirm":true}`)
+	if code != http.StatusCreated || !declared(t, resp).Confirmed {
+		t.Errorf("a confirmed .envrc: %d %s, want it declared confirmed", code, resp)
 	}
 
-	if code, _ := send(t, a, g, http.MethodPost, "/api/v1/secrets", "/api/v1/secrets",
-		`{"scope":"organisation","repository":"acme/api","env":"A"}`); code != http.StatusForbidden {
-		t.Errorf("an organisation's secret answered %d, want 403", code)
+	for name, c := range map[string]struct {
+		body string
+		code int
+	}{
+		"nothing reaches it": {`{"scope":"repository","repository":"acme/nobody","env":"A"}`, http.StatusNotFound},
+		"an organisation's":  {`{"scope":"organisation","repository":"acme/api","env":"A"}`, http.StatusForbidden},
+		"naming others": {`{"scope":"repository","repository":"acme/api","repositories":["acme/web"],"env":"A"}`,
+			http.StatusBadRequest},
+		"no scope": {`{"repository":"acme/api","env":"A"}`, http.StatusBadRequest},
+		"a stray bracket after the object": {`{"scope":"repository","repository":"acme/api","env":"B"}}`,
+			http.StatusBadRequest},
+		"two objects": {`{"scope":"repository","repository":"acme/api","env":"B"}{}`, http.StatusBadRequest},
+	} {
+		code, resp := send(t, a, g, http.MethodPost, "/api/v1/secrets", "/api/v1/secrets", c.body)
+		if code != c.code {
+			t.Errorf("%s: %d %s, want %d", name, code, resp, c.code)
+		}
+
+		if strings.Contains(string(resp), "nobody") {
+			t.Errorf("%s: the refusal quotes the request: %s", name, resp)
+		}
+	}
+
+	if got := f.saw("declare"); len(got) != 2 {
+		t.Errorf("refused requests declared: %v", got)
 	}
 }
 
 // AN OWNER'S SECRET IS THE PERSON'S OWN, by GitHub's id for them, and reaches only
-// repositories of one organisation that GitHub says they may write to.
+// repositories of one organisation that GitHub says they may write to, recorded by
+// GitHub's ids.
 func TestAnOwnersSecretReachesOnlyWhatTheyMayWriteTo(t *testing.T) {
 	t.Parallel()
 
 	f := newFakeSecrets()
 	f.writers[me] = map[int64]bool{apiRepo: true}
 	a := secretsAPI(t, f)
-	g := person(t, "")
+	g := seesAcme(t)
 	body := `{"scope":"owner","repositories":["acme/api","acme/web"],"file":"api/.env"}`
 
 	if code, _ := send(t, a, g, http.MethodPost, "/api/v1/secrets", "/api/v1/secrets", body); code !=
@@ -345,21 +520,49 @@ func TestAnOwnersSecretReachesOnlyWhatTheyMayWriteTo(t *testing.T) {
 		t.Fatalf("a writer of both: %d %s", code, resp)
 	}
 
-	if d := declared(t, resp); d.Scope != "owner" || !slices.Equal(d.Repositories, []string{"Acme/API", "Acme/web"}) {
+	d := declared(t, resp)
+	if d.Scope != "owner" || !slices.Equal(d.Repositories, []string{"Acme/API", "Acme/web"}) {
 		t.Errorf("the declaration answered %+v", d)
 	}
 
-	if got := f.saw("declare"); len(got) != 1 || !strings.HasPrefix(got[0],
-		fmt.Sprintf("declare owner %d:%d octocat ", acmeOrg, me)) {
+	if got := ids(f.reach[d.ID]); !slices.Equal(got, []int64{apiRepo, webRepo}) {
+		t.Errorf("the reach recorded ids %v, want GitHub's %v", got, []int64{apiRepo, webRepo})
+	}
+
+	if got := f.saw("declare"); len(got) != 1 || got[0] != fmt.Sprintf("declare owner %d:%d octocat api/.env by "+
+		"github octocat (1001)", acmeOrg, me) {
 		t.Errorf("declared %v", got)
 	}
 
+	// ONE REPOSITORY NAMED TWICE is reached once and proved once.
+	before := len(f.saw("writer"))
+
+	code, resp = send(t, a, g, http.MethodPost, "/api/v1/secrets", "/api/v1/secrets",
+		`{"scope":"owner","repositories":["acme/api","Acme/API"],"env":"TWICE"}`)
+	if code != http.StatusCreated || len(f.reach[declared(t, resp).ID]) != 1 || len(f.saw("writer"))-before != 1 {
+		t.Errorf("a repository named twice: %d %s, reach %v, %d proofs", code, resp, f.reach[declared(t, resp).ID],
+			len(f.saw("writer"))-before)
+	}
+
+	// SIXTEEN REPOSITORIES ARE THE BOUND, and seventeen past it.
+	names := make([]string, 0, 17)
+	for i := range 17 {
+		f.writers[me][int64(5000+i)] = true
+		names = append(names, fmt.Sprintf(`"acme/r%d"`, i))
+	}
+
+	if code, resp := send(t, a, g, http.MethodPost, "/api/v1/secrets", "/api/v1/secrets",
+		`{"scope":"owner","env":"SIXTEEN","repositories":[`+strings.Join(names[:16], ",")+`]}`); code !=
+		http.StatusCreated {
+		t.Errorf("sixteen repositories: %d %s", code, resp)
+	}
+
 	for name, b := range map[string]string{
+		"seventeen":         `{"scope":"owner","env":"A","repositories":[` + strings.Join(names, ",") + `]}`,
 		"two organisations": `{"scope":"owner","repositories":["acme/api","other/repo"],"env":"A"}`,
 		"no repositories":   `{"scope":"owner","repositories":[],"env":"A"}`,
-		"too many": `{"scope":"owner","env":"A","repositories":["` +
-			strings.Repeat(`acme/api","`, 16) + `acme/api"]}`,
-		"one repository named": `{"scope":"owner","repository":"acme/api","repositories":["acme/api"],"env":"A"}`,
+		"one repository named": `{"scope":"owner","repository":"acme/api","repositories":["acme/api"],` +
+			`"env":"A"}`,
 	} {
 		if code, resp := send(t, a, g, http.MethodPost, "/api/v1/secrets", "/api/v1/secrets", b); code !=
 			http.StatusBadRequest {
@@ -368,26 +571,26 @@ func TestAnOwnersSecretReachesOnlyWhatTheyMayWriteTo(t *testing.T) {
 	}
 }
 
-// A NAME THE RULES REFUSE is refused before GitHub is asked, in words that quote
-// nothing the request wrote.
+// A NAME THE RULES REFUSE is refused before GitHub is asked, in billet's words for
+// the rule, quoting nothing the request wrote.
 func TestANameTheRulesRefuseIsRefusedBeforeGitHubIsAsked(t *testing.T) {
 	t.Parallel()
 
 	f := newFakeSecrets()
 	f.admins[me] = map[int64]bool{apiRepo: true}
 	a := secretsAPI(t, f)
-	g := person(t, "")
+	g := seesAcme(t)
 
-	for _, b := range []string{
-		`{"scope":"repository","repository":"acme/api","env":"LD_PRELOAD"}`,
-		`{"scope":"repository","repository":"acme/api","file":".git/hooks/pre-commit"}`,
-		`{"scope":"repository","repository":"acme/api","file":".envrc"}`,
-		`{"scope":"repository","repository":"acme/api","env":"A","file":"b"}`,
-		`{"scope":"repository","repository":"acme/api"}`,
+	for b, words := range map[string]string{
+		`{"scope":"repository","repository":"acme/api","env":"LD_PRELOAD"}`:             "reserved",
+		`{"scope":"repository","repository":"acme/api","file":".git/hooks/pre-commit"}`: "never in .git",
+		`{"scope":"repository","repository":"acme/api","file":".envrc"}`:                "declare it with confirm",
+		`{"scope":"repository","repository":"acme/api","env":"A","file":"b"}`:           "exactly one of env and file",
+		`{"scope":"repository","repository":"acme/api"}`:                                "exactly one of env and file",
 	} {
 		code, resp := send(t, a, g, http.MethodPost, "/api/v1/secrets", "/api/v1/secrets", b)
-		if code != http.StatusBadRequest {
-			t.Errorf("%s: %d %s, want 400", b, code, resp)
+		if code != http.StatusBadRequest || !strings.Contains(errorBody(t, resp).Message, words) {
+			t.Errorf("%s: %d %s, want 400 saying %q", b, code, resp, words)
 		}
 
 		for _, quoted := range []string{"LD_PRELOAD", ".git/hooks", ".envrc"} {
@@ -400,58 +603,59 @@ func TestANameTheRulesRefuseIsRefusedBeforeGitHubIsAsked(t *testing.T) {
 	if got := f.saw(""); len(got) != 0 {
 		t.Errorf("GitHub or the ledger was asked: %v", got)
 	}
-
-	if code, resp := send(t, a, g, http.MethodPost, "/api/v1/secrets", "/api/v1/secrets",
-		`{"scope":"repository","repository":"acme/api","file":".envrc","confirm":true}`); code != http.StatusCreated {
-		t.Errorf("a confirmed .envrc: %d %s", code, resp)
-	}
 }
 
-// seed records a declaration in the fake as the ledger holds it.
-func seed(f *fakeSecrets, s alloc.WorkspaceSecret, reach ...alloc.SecretRepository) string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.next++
-	s.ID = fmt.Sprintf("%032x", f.next)
-	if s.ValueState == "" {
-		s.ValueState = alloc.SecretUnset
-	}
-	f.rows[s.ID] = s
-	f.reach[s.ID] = reach
-
-	return s.ID
-}
-
-// ANOTHER PERSON'S SECRET, AND A REPOSITORY'S WHOSE ADMIN GITHUB DOES NOT SAY THEY
-// ARE, DO NOT EXIST; GitHub not answering is could-not-tell, never that.
+// ANOTHER PERSON'S SECRET, A REPOSITORY'S WHOSE ADMIN GITHUB DOES NOT SAY THEY ARE, ONE
+// WHOSE REPOSITORY NOTHING REACHES NOW, AND ONE OF A SCOPE NO PERSON HOLDS, DO NOT
+// EXIST; GitHub not answering is could-not-tell, never that. A write GitHub refused
+// on a repository's is recorded against it.
 func TestAnotherPersonsSecretDoesNotExist(t *testing.T) {
 	t.Parallel()
 
 	f := newFakeSecrets()
 	a := secretsAPI(t, f)
-	g := person(t, "")
+	g := seesAcme(t)
 
 	theirs := seed(f, alloc.WorkspaceSecret{Scope: workspacesecret.Owner(acmeOrg, 2002), Target: "env", Name: "A"})
 	repo := seed(f, alloc.WorkspaceSecret{Scope: workspacesecret.Repository(apiRepo), ScopeName: "Acme/API",
 		Target: "env", Name: "B"})
+	gone := seed(f, alloc.WorkspaceSecret{Scope: workspacesecret.Repository(42), ScopeName: "acme/gone",
+		Target: "env", Name: "C"})
+	org := seed(f, alloc.WorkspaceSecret{Scope: workspacesecret.Organisation(acmeOrg), Target: "env", Name: "D"})
 	renamed := seed(f, alloc.WorkspaceSecret{Scope: workspacesecret.Repository(elseRepo + 100),
-		ScopeName: "Acme/else", Target: "env", Name: "C"})
+		ScopeName: "Acme/else", Target: "env", Name: "E"})
 
-	for _, id := range []string{theirs, repo, strings.Repeat("f", 32), "not-an-id"} {
+	for _, id := range []string{theirs, repo, gone, org, strings.Repeat("f", 32)} {
 		for _, r := range []struct{ method, pattern, suffix, body string }{
 			{http.MethodGet, "/api/v1/secrets/{id}", "", ""},
 			{http.MethodDelete, "/api/v1/secrets/{id}", "", ""},
 			{http.MethodPut, "/api/v1/secrets/{id}/value", "/value", `{"value":"v"}`},
+			{http.MethodPut, "/api/v1/secrets/{id}/repositories", "/repositories", `{"repositories":[]}`},
 		} {
 			code, resp := send(t, a, g, r.method, r.pattern, "/api/v1/secrets/"+id+r.suffix, r.body)
-			if code != http.StatusNotFound || !strings.Contains(string(resp), "no such workspace secret") {
+			if code != http.StatusNotFound || errorBody(t, resp).Message != "no such workspace secret" {
 				t.Errorf("%s %s: %d %s, want 404", r.method, id, code, resp)
 			}
 		}
 	}
 
-	if got := append(f.saw("value"), f.saw("remove")...); len(got) != 0 {
+	if got := append(append(f.saw("value"), f.saw("remove")...), f.saw("access")...); len(got) != 0 {
 		t.Errorf("another's secret was acted on: %v", got)
+	}
+
+	// THE THREE WRITES ON THE REPOSITORY'S GITHUB REFUSED are recorded against it;
+	// the read is not.
+	want := fmt.Sprintf("repository %d env B by github octocat (1001): GitHub does not say you are an admin of "+
+		"Acme/API", apiRepo)
+	if len(f.refusals) != 3 || f.refusals[0] != want {
+		t.Errorf("recorded %v, want three of %q", f.refusals, want)
+	}
+
+	// AN ID THAT IS NO SECRET'S is never looked up.
+	before := len(f.saw("get"))
+	if code, _ := send(t, a, g, http.MethodGet, "/api/v1/secrets/{id}", "/api/v1/secrets/NOT-AN-ID", ""); code !=
+		http.StatusNotFound || len(f.saw("get")) != before {
+		t.Errorf("an id that is no secret's: %d, looked up %d times", code, len(f.saw("get"))-before)
 	}
 
 	// A REPOSITORY GITHUB NOW ANSWERS UNDER ANOTHER ID is not the one declared for.
@@ -468,15 +672,63 @@ func TestAnotherPersonsSecretDoesNotExist(t *testing.T) {
 	}
 }
 
-// A VALUE IS SET AS ITS BYTES, text or base64, and never answered; one past its
-// target's bound, or not one encoding, never reaches the backend.
+// ONE'S OWN SECRET IS READ WITH ITS REACH, AND REMOVED: the removal reaches the
+// backend in the person's name, and a removed secret takes no further write.
+func TestAnOwnSecretIsReadAndRemoved(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeSecrets()
+	a := secretsAPI(t, f)
+	g := seesAcme(t)
+	id := seed(f, alloc.WorkspaceSecret{Scope: workspacesecret.Owner(acmeOrg, me), ScopeName: "octocat",
+		Target: "env", Name: "MINE"}, alloc.SecretRepository{ID: apiRepo, Name: "Acme/API"})
+
+	code, resp := send(t, a, g, http.MethodGet, "/api/v1/secrets/{id}", "/api/v1/secrets/"+id, "")
+	if d := declared(t, resp); code != http.StatusOK || d.Name != "MINE" ||
+		!slices.Equal(d.Repositories, []string{"Acme/API"}) {
+		t.Errorf("read one's own: %d %s", code, resp)
+	}
+
+	code, resp = send(t, a, g, http.MethodDelete, "/api/v1/secrets/{id}", "/api/v1/secrets/"+id, "")
+	if code != http.StatusOK || declared(t, resp).RemovedAt == "" {
+		t.Errorf("remove one's own: %d %s, want it answered removed", code, resp)
+	}
+
+	if got := f.saw("remove"); !slices.Equal(got, []string{"remove " + id + " by github octocat (1001)"}) {
+		t.Errorf("removed %v", got)
+	}
+
+	if got := len(f.saw("admin")) + len(f.saw("writer")) + len(f.saw("resolve")); got != 0 {
+		t.Errorf("reading and removing one's own asked GitHub %d times", got)
+	}
+
+	for _, r := range []struct{ method, pattern, suffix, body string }{
+		{http.MethodDelete, "/api/v1/secrets/{id}", "", ""},
+		{http.MethodPut, "/api/v1/secrets/{id}/value", "/value", `{"value":"v"}`},
+		{http.MethodPut, "/api/v1/secrets/{id}/repositories", "/repositories", `{"repositories":[]}`},
+	} {
+		if code, _ := send(t, a, g, r.method, r.pattern, "/api/v1/secrets/"+id+r.suffix, r.body); code !=
+			http.StatusNotFound {
+			t.Errorf("%s on a removed secret: %d, want 404", r.method, code)
+		}
+	}
+
+	if code, _ := send(t, a, g, http.MethodGet, "/api/v1/secrets/{id}", "/api/v1/secrets/"+id, ""); code !=
+		http.StatusOK {
+		t.Errorf("reading a removed secret: %d, want it answered", code)
+	}
+}
+
+// A VALUE IS SET AS ITS BYTES, text or base64, never answered, and answered at the
+// version this request recorded; one past its target's bound, not one encoding, or
+// absent, never reaches the backend.
 func TestAValueIsSetAndNeverAnswered(t *testing.T) {
 	t.Parallel()
 
 	f := newFakeSecrets()
 	f.admins[me] = map[int64]bool{apiRepo: true}
 	a := secretsAPI(t, f)
-	g := person(t, "")
+	g := seesAcme(t)
 
 	env := seed(f, alloc.WorkspaceSecret{Scope: workspacesecret.Repository(apiRepo), ScopeName: "Acme/API",
 		Target: workspacesecret.TargetEnv, Name: "API_KEY"})
@@ -490,7 +742,7 @@ func TestAValueIsSetAndNeverAnswered(t *testing.T) {
 	}
 
 	if d := declared(t, resp); d.Version != 1 || d.ValueState != "current" {
-		t.Errorf("the answer is %+v, want version 1 current", d)
+		t.Errorf("the answer is %+v, want version 1, the one recorded, current", d)
 	}
 
 	bin := []byte{0, 1, 2, 0xff, '\n'}
@@ -516,6 +768,9 @@ func TestAValueIsSetAndNeverAnswered(t *testing.T) {
 		"bad base64":        `{"value":"@@@","encoding":"base64"}`,
 		"another encoding":  `{"value":"x","encoding":"hex"}`,
 		"another member":    `{"value":"x","name":"y"}`,
+		"no value":          `{}`,
+		"a null value":      `{"value":null}`,
+		"a null body":       `null`,
 	} {
 		if code, resp := send(t, a, g, http.MethodPut, "/api/v1/secrets/{id}/value", "/api/v1/secrets/"+env+"/value",
 			b); code != http.StatusBadRequest {
@@ -527,26 +782,45 @@ func TestAValueIsSetAndNeverAnswered(t *testing.T) {
 		t.Errorf("a refused value reached the backend: %v", got)
 	}
 
-	// BASE64 WITH BITS PAST ITS BYTES decodes leniently to a value nobody wrote.
-	if code, resp := send(t, a, g, http.MethodPut, "/api/v1/secrets/{id}/value", "/api/v1/secrets/"+file+"/value",
-		`{"value":"AAF=","encoding":"base64"}`); code != http.StatusBadRequest {
-		t.Errorf("non-canonical base64: %d %s, want 400", code, resp)
+	// BASE64 WITH BITS PAST ITS BYTES, OR LINE BREAKS, decodes leniently to a value
+	// nobody wrote.
+	for _, v := range []string{"AAF=", `AA\nE=`, `AA\r\nE=`} {
+		if code, resp := send(t, a, g, http.MethodPut, "/api/v1/secrets/{id}/value", "/api/v1/secrets/"+file+"/value",
+			`{"value":"`+v+`","encoding":"base64"}`); code != http.StatusBadRequest {
+			t.Errorf("base64 %q: %d %s, want 400", v, code, resp)
+		}
 	}
 
 	if got := f.saw("value " + file); len(got) != 1 {
 		t.Errorf("a refused file value reached the backend: %v", got)
 	}
+
+	// AN EMPTY VALUE IS ONE SOMEBODY CHOSE.
+	if code, resp := send(t, a, g, http.MethodPut, "/api/v1/secrets/{id}/value", "/api/v1/secrets/"+file+"/value",
+		`{"value":""}`); code != http.StatusOK {
+		t.Errorf("an empty value: %d %s", code, resp)
+	}
+
+	f.mu.Lock()
+	empty, ok := f.values[file]
+	f.mu.Unlock()
+
+	if !ok || len(empty) != 0 {
+		t.Errorf("the empty value reached the backend as %v (%v)", empty, ok)
+	}
 }
 
-// NARROWING OR WIDENING AN OWNER'S REACH proves only the repositories it adds, and a
-// removal of one's own asks GitHub nothing.
+// AN OWNER'S REACH CHANGES ONLY AGAINST WHAT WAS PROVED: what it reaches already is
+// kept without asking GitHub, an addition is proved and its refusal recorded, an
+// empty list reaches none, and the backend is told the reach the change was proved
+// against.
 func TestAnOwnersReachProvesOnlyWhatItAdds(t *testing.T) {
 	t.Parallel()
 
 	f := newFakeSecrets()
 	f.writers[me] = map[int64]bool{webRepo: true}
 	a := secretsAPI(t, f)
-	g := person(t, "")
+	g := seesAcme(t)
 
 	id := seed(f, alloc.WorkspaceSecret{Scope: workspacesecret.Owner(acmeOrg, me), ScopeName: "octocat",
 		Target: workspacesecret.TargetEnv, Name: "MINE"}, alloc.SecretRepository{ID: apiRepo, Name: "Acme/API"})
@@ -561,8 +835,21 @@ func TestAnOwnersReachProvesOnlyWhatItAdds(t *testing.T) {
 		t.Errorf("widening proved %v, want only the added repository", got)
 	}
 
+	if got := f.saw("resolve"); !slices.Equal(got, []string{"resolve acme/web"}) {
+		t.Errorf("widening resolved %v, want only the added repository", got)
+	}
+
 	if d := declared(t, resp); !slices.Equal(d.Repositories, []string{"Acme/API", "Acme/web"}) {
 		t.Errorf("the reach answered %v", d.Repositories)
+	}
+
+	if got := ids(f.reach[id]); !slices.Equal(got, []int64{apiRepo, webRepo}) {
+		t.Errorf("the reach recorded %v", got)
+	}
+
+	if got := f.saw("access"); !slices.Equal(got, []string{fmt.Sprintf("access %s from [%d] by github octocat (1001)",
+		id, apiRepo)}) {
+		t.Errorf("the change was recorded as %v, want it against the reach it was proved from", got)
 	}
 
 	if code, resp := send(t, a, g, http.MethodPut, "/api/v1/secrets/{id}/repositories",
@@ -570,33 +857,81 @@ func TestAnOwnersReachProvesOnlyWhatItAdds(t *testing.T) {
 		t.Errorf("a repository they may not write to: %d %s, want 403", code, resp)
 	}
 
+	if want := fmt.Sprintf("owner %d:%d env MINE by github octocat (1001): ", acmeOrg, me); len(f.refusals) != 1 ||
+		!strings.HasPrefix(f.refusals[0], want) {
+		t.Errorf("the refusal recorded %v, want one beginning %q", f.refusals, want)
+	}
+
 	if code, _ := send(t, a, g, http.MethodPut, "/api/v1/secrets/{id}/repositories",
 		"/api/v1/secrets/"+id+"/repositories", `{"repositories":["other/repo"]}`); code != http.StatusBadRequest {
 		t.Errorf("a repository of another organisation: %d, want 400", code)
 	}
 
-	before := len(f.saw("admin")) + len(f.saw("writer"))
+	// NARROWING TO NONE asks GitHub nothing, and a missing list is no list.
+	before := len(f.saw("resolve")) + len(f.saw("writer"))
 
-	if code, _ := send(t, a, g, http.MethodDelete, "/api/v1/secrets/{id}", "/api/v1/secrets/"+id, ""); code !=
-		http.StatusOK {
-		t.Errorf("remove one's own: %d", code)
+	if code, resp := send(t, a, g, http.MethodPut, "/api/v1/secrets/{id}/repositories",
+		"/api/v1/secrets/"+id+"/repositories", `{"repositories":[]}`); code != http.StatusOK || len(f.reach[id]) != 0 {
+		t.Errorf("narrow to none: %d %s, reach %v", code, resp, f.reach[id])
 	}
 
-	if after := len(f.saw("admin")) + len(f.saw("writer")); after != before {
-		t.Errorf("removing one's own asked GitHub %d times", after-before)
+	if after := len(f.saw("resolve")) + len(f.saw("writer")); after != before {
+		t.Errorf("narrowing asked GitHub %d times", after-before)
+	}
+
+	if code, _ := send(t, a, g, http.MethodPut, "/api/v1/secrets/{id}/repositories",
+		"/api/v1/secrets/"+id+"/repositories", `{}`); code != http.StatusBadRequest {
+		t.Errorf("no list: %d, want 400", code)
+	}
+
+	// A REPOSITORY'S SECRET HAS NO REACH TO CHANGE.
+	f.admins[me] = map[int64]bool{apiRepo: true}
+	repo := seed(f, alloc.WorkspaceSecret{Scope: workspacesecret.Repository(apiRepo), ScopeName: "Acme/API",
+		Target: "env", Name: "R"})
+
+	if code, _ := send(t, a, g, http.MethodPut, "/api/v1/secrets/{id}/repositories",
+		"/api/v1/secrets/"+repo+"/repositories", `{"repositories":["acme/web"]}`); code != http.StatusBadRequest {
+		t.Errorf("a repository's secret's reach: %d, want 400", code)
+	}
+}
+
+// THE BACKEND'S OWN REFUSALS ARE ANSWERED AS IT WORDED THEM, and anything else it
+// says is could-not-tell.
+func TestTheBackendsRefusalsAreAnsweredAsWorded(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeSecrets()
+	f.admins[me] = map[int64]bool{apiRepo: true}
+	a := secretsAPI(t, f)
+	g := seesAcme(t)
+	body := `{"scope":"repository","repository":"acme/api","env":"API_KEY"}`
+
+	f.actErr = &api.Refusal{Status: http.StatusConflict, Code: api.CodeConflict, Message: "API_KEY is declared"}
+
+	if code, resp := send(t, a, g, http.MethodPost, "/api/v1/secrets", "/api/v1/secrets", body); code !=
+		http.StatusConflict || errorBody(t, resp).Message != "API_KEY is declared" {
+		t.Errorf("a worded refusal: %d %s", code, resp)
+	}
+
+	f.actErr = errors.New("the ledger did not answer")
+
+	if code, _ := send(t, a, g, http.MethodPost, "/api/v1/secrets", "/api/v1/secrets", body); code !=
+		http.StatusServiceUnavailable {
+		t.Errorf("anything else: %d, want 503", code)
 	}
 }
 
 // A LISTING SHOWS THE PERSON'S OWN, and a repository's only to its proved admin,
-// whatever the backend answered.
+// whatever the backend answered, asking for exactly those two scopes.
 func TestAListingShowsOnlyWhatThePersonMaySee(t *testing.T) {
 	t.Parallel()
 
 	f := newFakeSecrets()
 	a := secretsAPI(t, f)
-	g := person(t, "")
+	g := seesAcme(t)
 
 	seed(f, alloc.WorkspaceSecret{Scope: workspacesecret.Owner(acmeOrg, me), Target: "env", Name: "MINE"})
+	seed(f, alloc.WorkspaceSecret{Scope: workspacesecret.Owner(otherOrg, me), Target: "env", Name: "ELSEWHERE"})
 	seed(f, alloc.WorkspaceSecret{Scope: workspacesecret.Owner(acmeOrg, 2002), Target: "env", Name: "THEIRS"})
 	seed(f, alloc.WorkspaceSecret{Scope: workspacesecret.Repository(apiRepo), ScopeName: "Acme/API", Target: "env",
 		Name: "REPOS"})
@@ -635,6 +970,13 @@ func TestAListingShowsOnlyWhatThePersonMaySee(t *testing.T) {
 		t.Errorf("an admin sees %v (admin %v), want their own and the repository's", got, admin)
 	}
 
+	if got := f.saw("list"); !slices.Equal(got, []string{
+		fmt.Sprintf("list owner %d:%d", acmeOrg, me),
+		fmt.Sprintf("list owner %d:%d", acmeOrg, me), fmt.Sprintf("list repository %d", apiRepo),
+	}) {
+		t.Errorf("listed %v", got)
+	}
+
 	f.proofErr = errors.New("GitHub did not answer")
 	if code, _ := send(t, a, g, http.MethodGet, "/api/v1/secrets", "/api/v1/secrets?repository=acme/api", ""); code !=
 		http.StatusServiceUnavailable {
@@ -649,8 +991,54 @@ func TestAListingShowsOnlyWhatThePersonMaySee(t *testing.T) {
 	}
 }
 
-// THE VALUE ROUTE ALONE READS PAST THE EDGE'S DEFAULT, and far enough for the
-// largest file value, base64'd.
+// ONE PERSON'S REQUESTS ARE BOUNDED A MINUTE, and the refusals they record an hour,
+// so one person can neither spend the installation's GitHub budget nor grow the
+// audit; another person is not held by the first's.
+func TestOnePersonsRequestsAndRecordedRefusalsAreBounded(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeSecrets()
+	a := secretsAPI(t, f)
+	g := seesAcme(t)
+	body := `{"scope":"repository","repository":"acme/api","env":"API_KEY"}`
+
+	refused := 0
+
+	for range 60 {
+		code, _ := send(t, a, g, http.MethodPost, "/api/v1/secrets", "/api/v1/secrets", body)
+		if code == http.StatusForbidden {
+			refused++
+		}
+	}
+
+	if refused != 60 {
+		t.Fatalf("sixty requests in a minute: %d answered", refused)
+	}
+
+	if len(f.refusals) != 30 {
+		t.Errorf("sixty refusals recorded %d, want the hour's 30", len(f.refusals))
+	}
+
+	asked := len(f.saw(""))
+
+	code, resp := send(t, a, g, http.MethodGet, "/api/v1/secrets", "/api/v1/secrets?repository=acme/api", "")
+	if code != http.StatusTooManyRequests || len(f.saw("")) != asked {
+		t.Errorf("the sixty-first: %d %s, asked the backend %d times", code, resp, len(f.saw(""))-asked)
+	}
+
+	other := webauth.NewGrant(t.Context(), webauth.Principal{Kind: webauth.KindGitHub, Issuer: "github",
+		Subject: "hubot", SubjectID: "2002", SessionID: lease(996)}, webauth.NewScope([]string{"acme"}, nil),
+		now.Add(time.Hour))
+	t.Cleanup(other.End)
+
+	if code, _ := send(t, a, other, http.MethodGet, "/api/v1/secrets", "/api/v1/secrets?repository=acme/api",
+		""); code != http.StatusOK {
+		t.Errorf("another person: %d, want 200", code)
+	}
+}
+
+// THE VALUE ROUTE ALONE READS PAST THE EDGE'S DEFAULT, for a secret's id, and far
+// enough for the largest file value, base64'd.
 func TestOnlyTheValueRouteReadsALargeBody(t *testing.T) {
 	t.Parallel()
 
@@ -668,7 +1056,10 @@ func TestOnlyTheValueRouteReadsALargeBody(t *testing.T) {
 		{http.MethodPost, "/api/v1/secrets/" + id + "/value"},
 		{http.MethodPut, "/api/v1/secrets/" + id + "/repositories"},
 		{http.MethodPut, "/api/v1/secrets//value"},
+		{http.MethodPut, "/api/v1/secrets/not-a-secret-id/value"},
+		{http.MethodPut, "/api/v1/secrets/" + strings.Repeat("A", 32) + "/value"},
 		{http.MethodPut, "/api/v1/secrets/" + id + "/value/x"},
+		{http.MethodPut, "x/api/v1/secrets/" + id + "/value"},
 		{http.MethodPut, "/api/v1/workspaces/" + id + "/value"},
 	} {
 		if got := api.BodyLimit(c.method, c.path); got != 0 {

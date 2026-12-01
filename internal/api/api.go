@@ -65,9 +65,10 @@ type Route struct {
 	Request any
 }
 
-// Parameter is one query parameter.
+// Parameter is one query parameter, and whether a request must give it.
 type Parameter struct {
 	Name, Description, Format string
+	Required                  bool
 }
 
 // Routes is every route of the API.
@@ -114,30 +115,37 @@ func Routes() []Route {
 		{Method: http.MethodGet, Pattern: "/api/v1/secrets", OperationID: "listSecrets",
 			Summary: "The workspace secrets the caller may see for a repository: their own in its organisation, " +
 				"and the repository's when GitHub says they are its admin; never a value",
-			Response: SecretList{}, Parameters: []Parameter{{Name: "repository", Description: "owner/name"}},
+			Response: SecretList{}, Parameters: []Parameter{{Name: "repository", Description: "owner/name",
+				Required: true}},
 			Refusals: []int{http.StatusBadRequest, http.StatusForbidden, http.StatusNotFound,
-				http.StatusNotImplemented}},
+				http.StatusNotImplemented,
+				http.StatusTooManyRequests}},
 		{Method: http.MethodPost, Pattern: "/api/v1/secrets", OperationID: "declareSecret",
 			Summary:  "Declare a name the caller's own workspaces, or a repository's, receive; with no value yet",
 			Response: SecretDeclaration{}, Status: http.StatusCreated, Request: DeclareSecretBody{},
 			Refusals: []int{http.StatusBadRequest, http.StatusForbidden, http.StatusNotFound, http.StatusConflict,
-				http.StatusNotImplemented}},
+				http.StatusNotImplemented,
+				http.StatusTooManyRequests}},
 		{Method: http.MethodGet, Pattern: "/api/v1/secrets/{id}", OperationID: "getSecret",
 			Summary: "One workspace secret's declaration, never its value", Response: SecretDeclaration{},
-			PathParameter: "id", Refusals: []int{http.StatusNotFound, http.StatusNotImplemented}},
+			PathParameter: "id", Refusals: []int{http.StatusNotFound, http.StatusNotImplemented,
+				http.StatusTooManyRequests}},
 		{Method: http.MethodDelete, Pattern: "/api/v1/secrets/{id}", OperationID: "removeSecret",
 			Summary: "Remove a workspace secret and erase its value", Response: SecretDeclaration{},
-			PathParameter: "id", Refusals: []int{http.StatusNotFound, http.StatusConflict, http.StatusNotImplemented}},
+			PathParameter: "id", Refusals: []int{http.StatusNotFound, http.StatusConflict, http.StatusNotImplemented,
+				http.StatusTooManyRequests}},
 		{Method: http.MethodPut, Pattern: "/api/v1/secrets/{id}/value", OperationID: "setSecretValue",
 			Summary: "Seal the next version of a workspace secret's value", Response: SecretDeclaration{},
 			PathParameter: "id", Request: SecretValueBody{},
 			Refusals: []int{http.StatusBadRequest, http.StatusNotFound, http.StatusConflict,
-				http.StatusNotImplemented}},
+				http.StatusNotImplemented,
+				http.StatusTooManyRequests}},
 		{Method: http.MethodPut, Pattern: "/api/v1/secrets/{id}/repositories", OperationID: "setSecretRepositories",
 			Summary: "Replace the repositories the caller's own secret reaches", Response: SecretDeclaration{},
 			PathParameter: "id", Request: SecretRepositoriesBody{},
 			Refusals: []int{http.StatusBadRequest, http.StatusForbidden, http.StatusNotFound, http.StatusConflict,
-				http.StatusNotImplemented}},
+				http.StatusNotImplemented,
+				http.StatusTooManyRequests}},
 	}
 }
 
@@ -169,7 +177,7 @@ func New(jobs Jobs, ws Workspaces, secrets Secrets, now func() time.Time) (*API,
 		return nil, fmt.Errorf("api: the cursor key: %w", err)
 	}
 
-	return &API{jobs: jobs, workspaces: NewWorkspaceOps(ws), secrets: NewSecretOps(secrets), now: now,
+	return &API{jobs: jobs, workspaces: NewWorkspaceOps(ws), secrets: NewSecretOps(secrets, now), now: now,
 		cursors: aead}, nil
 }
 

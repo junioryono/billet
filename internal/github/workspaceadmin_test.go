@@ -14,13 +14,15 @@ func TestOnlyAnAdminIsProvedAnAdmin(t *testing.T) {
 	f := newWorkspacesFake(t)
 	f.perm = map[string]any{"permission": "admin", "user": map[string]any{"id": fakeUserID,
 		"permissions": map[string]any{"push": true, "admin": true}}}
+	f.repo["full_name"] = "Acme/Widgets"
 
 	proof, err := f.tokens(t, OrganizationTarget("acme")).ProveRepositoryAdmin(t.Context(), adaOnWidgets)
 	if err != nil {
 		t.Fatalf("an admin: %v", err)
 	}
 
-	if proof != (AdminProof{RepositoryID: fakeRepoID, Repository: "acme/widgets", OrgID: fakeOrgID,
+	// THE REPOSITORY AS GITHUB SPELLS IT, never as the request did.
+	if proof != (AdminProof{RepositoryID: fakeRepoID, Repository: "Acme/Widgets", OrgID: fakeOrgID,
 		UserID: fakeUserID, Login: "ada"}) {
 		t.Errorf("the proof is %+v", proof)
 	}
@@ -33,7 +35,8 @@ func TestOnlyAnAdminIsProvedAnAdmin(t *testing.T) {
 		t.Errorf("an admin answered without flags: %v", err)
 	}
 
-	for role, push := range map[string]bool{"write": true, "read": false, "none": false, "maintain": true} {
+	// MAINTAIN IS ANSWERED AS WRITE, so write stands for it.
+	for role, push := range map[string]bool{"write": true, "read": false, "none": false} {
 		f := newWorkspacesFake(t)
 		f.perm = map[string]any{"permission": role, "user": map[string]any{"id": fakeUserID,
 			"permissions": map[string]any{"push": push, "admin": false}}}
@@ -59,6 +62,12 @@ func TestAnAdminAnswerThatContradictsItselfIsUndecided(t *testing.T) {
 			"permissions": map[string]any{"push": true, "admin": true}}},
 		"about another user": {"permission": "admin", "user": map[string]any{"id": fakeUserID + 1,
 			"permissions": map[string]any{"push": true, "admin": true}}},
+		"write without push": {"permission": "write", "user": map[string]any{"id": fakeUserID,
+			"permissions": map[string]any{"push": false, "admin": false}}},
+		"read with push": {"permission": "read", "user": map[string]any{"id": fakeUserID,
+			"permissions": map[string]any{"push": true, "admin": false}}},
+		"an admin flag that is no boolean": {"permission": "write", "user": map[string]any{"id": fakeUserID,
+			"permissions": map[string]any{"push": true, "admin": "yes"}}},
 	} {
 		f := newWorkspacesFake(t)
 		f.perm = perm
@@ -102,7 +111,21 @@ func TestAnAdminOfARepositoryElsewhereIsNotProved(t *testing.T) {
 	f.user["type"] = "Organization"
 
 	if _, err := f.tokens(t, OrganizationTarget("acme")).ProveRepositoryAdmin(t.Context(),
-		adaOnWidgets); err == nil || Undecided(err) {
-		t.Errorf("an account that is not a person: %v, want a refusal", err)
+		adaOnWidgets); !errors.Is(err, ErrNoWriteAccess) || Undecided(err) {
+		t.Errorf("an account that is not a person: %v, want ErrNoWriteAccess", err)
+	}
+}
+
+// THE WRITE PROOF NEVER READS THE ADMIN FLAG, so one that is malformed changes
+// nothing it decides.
+func TestAMalformedAdminFlagChangesNoWriteProof(t *testing.T) {
+	t.Parallel()
+
+	f := newWorkspacesFake(t)
+	f.perm = map[string]any{"permission": "write", "user": map[string]any{"id": fakeUserID,
+		"permissions": map[string]any{"push": true, "admin": "yes"}}}
+
+	if _, err := f.tokens(t, OrganizationTarget("acme")).ProveWriteAccess(t.Context(), adaOnWidgets); err != nil {
+		t.Errorf("a writer whose admin flag is malformed: %v", err)
 	}
 }
