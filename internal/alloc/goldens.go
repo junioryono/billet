@@ -567,6 +567,9 @@ type WorkspaceNode struct {
 	Builds   bool
 	Store    string
 	Wire     int
+	// Browsers is whether it runs an application's browser sessions (#1022), which a
+	// host may without running workspaces: a session takes no checkout.
+	Browsers bool
 }
 
 // WorkspaceNodes is every placeable host and its workspace capability.
@@ -583,7 +586,8 @@ func (a *Allocator) WorkspaceNodes(ctx context.Context) ([]WorkspaceNode, error)
 			r := &rows[i]
 			out = append(out, WorkspaceNode{
 				Name: r.Name, Provider: config.ProviderKind(r.Provider), Runs: r.RunsWorkspaces == 1,
-				Builds: r.BuildsGoldens == 1, Store: r.GoldenStore, Wire: int(r.WireVersion),
+				Browsers: r.RunsBrowsers == 1,
+				Builds:   r.BuildsGoldens == 1, Store: r.GoldenStore, Wire: int(r.WireVersion),
 			})
 		}
 

@@ -120,7 +120,7 @@ func startedSession(t *testing.T, a *Allocator, app Application, g workspace.Gol
 		t.Fatalf("CreateBrowserSession: %v", err)
 	}
 
-	epoch := launchedAndRunning(t, a, c.ID, c.Epoch, wsHolder)
+	epoch := launchedAndRunning(t, a, c.ID, c.Epoch)
 
 	if err := a.MarkBrowserStarted(ctx, s.ID, s.Epoch, BrowserStarted{Launch: "l1", Product: "Chrome/1",
 		Identity: `{"locale":"en-US"}`, RestoreMillis: 3000, StartMillis: 4000}); err != nil {
@@ -235,7 +235,7 @@ func TestAReleaseAskedWhileStartingIsCarriedOut(t *testing.T) {
 		t.Fatalf("a starting session asked to release reads %s with request %q", got.State, got.Request)
 	}
 
-	launchedAndRunning(t, a, c.ID, c.Epoch, wsHolder)
+	launchedAndRunning(t, a, c.ID, c.Epoch)
 
 	if err := a.MarkBrowserStarted(t.Context(), s.ID, sessionOf(t, a, s.ID).Epoch,
 		BrowserStarted{Launch: "l1"}); err != nil {
@@ -372,6 +372,31 @@ func TestASessionIsPlacedOnlyWhereItCanRun(t *testing.T) {
 		if _, _, err := a.CreateBrowserSession(t.Context(), aSessionRequest(app, g)); !errors.Is(err,
 			ErrNoCapacity) {
 			t.Errorf("a session on a host that runs none = %v, want ErrNoCapacity", err)
+		}
+	})
+
+	t.Run("a host that runs sessions and no workspace", func(t *testing.T) {
+		a, epoch := newBrowserAllocator(t, nil)
+		g := publishedBrowserGolden(t, a, epoch)
+		app := newApp(t, a)
+
+		reg := testRegistration(wsHost, config.ProviderFirecracker)
+		reg.VCPU, reg.Memory = 8, 16*config.GiB
+		reg.WireMax, reg.WireVersion = BrowserWireVersion, BrowserWireVersion
+		reg.BuildsGoldens, reg.GoldenStore, reg.RunsBrowsers = true, wsStore, true
+
+		next, err := a.RegisterNode(t.Context(), reg)
+		if err != nil {
+			t.Fatalf("RegisterNode: %v", err)
+		}
+
+		if err := a.RecordNodeFingerprint(t.Context(), wsHost, next, browserImage, wsFingerprint); err != nil {
+			t.Fatalf("RecordNodeFingerprint: %v", err)
+		}
+
+		// A SESSION TAKES NO CHECKOUT, so a host that runs no workspace may run one.
+		if _, _, err := a.CreateBrowserSession(t.Context(), aSessionRequest(app, g)); err != nil {
+			t.Errorf("a session on a host that runs sessions and no workspace = %v, want it placed", err)
 		}
 	})
 

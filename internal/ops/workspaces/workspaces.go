@@ -395,7 +395,9 @@ func listGoldens(ctx context.Context, env cli.Env, args []string) error {
 func buildGolden(ctx context.Context, env cli.Env, args []string) error {
 	fs := cli.NewFlagSet("billet workspaces goldens build", env.Stdout)
 	cfgPath := cli.AddConfigFlag(fs)
-	scope := fs.String("scope", "", "the repository the golden is for, owner/name (required)")
+	scope := fs.String("scope", "", "the repository the golden is for, owner/name (required, but for --browser)")
+	browser := fs.Bool("browser", false, "a browser golden, which application browser sessions are restored from "+
+		"and no workspace is: its image one server.browsers.golden_images names, and no --scope")
 	image := fs.String("image", "", "the image the golden boots, one server.workspaces.golden_images names (required)")
 	vcpu := fs.Int("vcpu", 0, "the golden's vCPUs, and every workspace's restored from it (required)")
 	memory := fs.String("memory", "", "the golden's memory, such as 8GiB (required)")
@@ -413,6 +415,10 @@ func buildGolden(ctx context.Context, env cli.Env, args []string) error {
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
 		return err
+	}
+
+	if *browser {
+		return buildBrowserGolden(ctx, env, cfg, *scope, *image, *vcpu, mem, operatorName(*by))
 	}
 
 	var block *config.WorkspacesConfig
@@ -454,6 +460,47 @@ func buildGolden(ctx context.Context, env cli.Env, args []string) error {
 
 	fmt.Fprintf(env.Stdout, "Recorded golden %s of %s on %s; the control plane builds and publishes it.\n",
 		g.ID, g.Scope, g.Node)
+
+	return nil
+}
+
+// buildBrowserGolden records a browser golden's build (#1022): an image server.browsers
+// names, at a shape within it, and no repository.
+func buildBrowserGolden(ctx context.Context, env cli.Env, cfg *config.Config, scope, image string, vcpu int,
+	mem config.ByteSize, by string,
+) error {
+	if scope != "" {
+		return errors.New("--scope names a repository, and a browser golden is no repository's")
+	}
+
+	var block *config.BrowsersConfig
+	if cfg.Server != nil {
+		block = cfg.Server.Browsers
+	}
+
+	if !block.AllowsGoldenImage(image) {
+		return fmt.Errorf("image %q is not in server.browsers.golden_images", image)
+	}
+
+	if err := block.FitsGoldenShape(vcpu, mem); err != nil {
+		return err
+	}
+
+	a, _, closeDB, err := app.OpenOperatorWith(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	defer closeDB()
+
+	g, _, err := a.RequestGoldenBuild(ctx, alloc.GoldenBuildRequest{
+		Kind: workspace.GoldenBrowser, Image: image, VCPU: vcpu, Memory: mem, RequestedBy: by,
+	})
+	if err != nil {
+		return err
+	}
+
+	fmt.Fprintf(env.Stdout, "Recorded browser golden %s of %s on %s; the control plane builds and publishes it.\n",
+		g.ID, g.Image, g.Node)
 
 	return nil
 }

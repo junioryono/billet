@@ -57,6 +57,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **`job_history.run_attempt` (migration 71) is a job's run attempt, zero being not recorded and never a first attempt.**
 - **The ledger is not authoritative for cache generation pointers.**
 - **Migration 90 carries sealing: a registry of key ids, each owner's wrapped data key, and the audit record, never a key (#1024).**
+- **Migration 100 carries browser sessions: a session beside its compute, the identity its start sends, and a golden's kind (#1022).**
 
 Measured facts for this area, dated: [references/measured-facts.md](references/measured-facts.md).
 

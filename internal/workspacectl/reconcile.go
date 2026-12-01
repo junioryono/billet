@@ -756,7 +756,7 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 		// started, or the golden absent, which refuses it), and an unshared golden has
 		// no copy in the store to fetch: neither may wait on a fetch that cannot happen.
 		if cmp.Phase == workspace.PhasePlaced && g.Shared {
-			if ready, err := c.ensureGolden(ctx, cmp.Node, g); err != nil || !ready {
+			if ready, err := c.EnsureGolden(ctx, cmp.Node, g); err != nil || !ready {
 				return err
 			}
 		}
@@ -858,36 +858,6 @@ func (c *Controller) resumeAnswerLost(ctx context.Context, ws workspace.Workspac
 	}
 
 	return c.alloc.FinishStart(ctx, ws.ID, ws.Epoch, cmp.ID)
-}
-
-// ensureGolden makes sure a host holds a golden before a restore of it is asked
-// there: published where it was captured, fetched elsewhere on the same store.
-func (c *Controller) ensureGolden(ctx context.Context, node string, g workspace.Golden) (bool, error) {
-	copies, err := c.alloc.GoldenCopies(ctx, g.ID)
-	if err != nil {
-		return false, err
-	}
-
-	if copies[node] == workspace.CopyPresent {
-		return true, nil
-	}
-
-	if _, ok := c.wire.WorkspaceTargetOf(node); !ok {
-		return false, nil
-	}
-
-	res, _, err := c.Ask(ctx, node, nodeapi.CommandGoldenFetch, nodeapi.WorkspaceCommand{
-		Snapshot: g.Snapshot, Golden: goldenEvidence(g),
-	}, nodeplane.WorkspaceDispatch{})
-	if err != nil {
-		return false, err
-	}
-
-	if !res.OK {
-		return false, fmt.Errorf("fetch golden %s to %s: %s", g.ID, node, res.Error)
-	}
-
-	return true, c.alloc.MarkGoldenCopy(ctx, g.ID, node, workspace.CopyPresent)
 }
 
 // forkView takes a fork's view of its source's checkout on the source's host, once.

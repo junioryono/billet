@@ -497,6 +497,7 @@ func (c *Config) Validate() error {
 	errs = append(errs, c.validateAlerts()...)
 	errs = append(errs, c.validateEdge()...)
 	errs = append(errs, c.validateWorkspaces()...)
+	errs = append(errs, c.validateBrowsers()...)
 	errs = append(errs, c.validateAgentAuth()...)
 	errs = append(errs, c.validateNoTestOnlyBackend()...)
 	errs = append(errs, c.validateNodes()...)

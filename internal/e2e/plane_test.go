@@ -39,6 +39,7 @@ import (
 
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/app"
+	"github.com/junioryono/billet/internal/browserctl"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/dispatch"
 	"github.com/junioryono/billet/internal/fakeactions"
@@ -946,6 +947,13 @@ func newStackIn(t *testing.T, dir string, p *plane, opts ...stackOpt) *stack {
 		workspacectl.WithWriteAccess(grantedWriteAccess{}))
 	if sc.writeAccess != nil {
 		steering.Workspaces = append(steering.Workspaces, workspacectl.WithWriteAccess(sc.writeAccess))
+	}
+	// AND FOR THE BROWSER SESSION CONTROLLER, on the stack's clock when it has one, so a
+	// session's timeouts are steered with the ledger's.
+	steering.Browsers = append(steering.Browsers, browserctl.WithInterval(100*time.Millisecond),
+		browserctl.WithAbsence(100*time.Millisecond, time.Second))
+	if sc.now != nil {
+		steering.Browsers = append(steering.Browsers, browserctl.WithClock(sc.now))
 	}
 	if sc.strandedAfter > 0 {
 		steering.Server = append(steering.Server, server.WithStrandedAfter(sc.strandedAfter))

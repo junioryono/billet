@@ -672,7 +672,14 @@ func (c *Controller) fingerprints(ctx context.Context) error {
 		}
 
 		for _, n := range nodes {
-			if !n.Runs || n.Store != g.StoreID || n.Provider != g.Provider || n.Wire < nodeapi.VersionWorkspaces {
+			// THE HOSTS THAT MAY RESTORE IT: a browser golden's run sessions, which a host
+			// may without running workspaces (#1022), and a repository's run workspaces.
+			restores := n.Runs
+			if g.Kind == workspace.GoldenBrowser {
+				restores = n.Browsers && n.Wire >= nodeapi.VersionBrowserSessions
+			}
+
+			if !restores || n.Store != g.StoreID || n.Provider != g.Provider || n.Wire < nodeapi.VersionWorkspaces {
 				continue
 			}
 

@@ -123,7 +123,7 @@ func (a *Allocator) CreateBrowserSession(ctx context.Context, req BrowserSession
 
 		node, site, cost, ok, err := a.placeWorkspaceCompute(ctx, tx, golden.VCPU, golden.Memory,
 			func(n nodeRow, c workspaceCaps) bool {
-				return c.runs && c.browsers && n.wire >= BrowserWireVersion &&
+				return c.browsers && n.wire >= BrowserWireVersion &&
 					n.provider == golden.Provider && c.store == golden.StoreID && matching[n.name] &&
 					(golden.Shared || present[n.name])
 			})

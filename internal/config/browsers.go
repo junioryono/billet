@@ -1,0 +1,196 @@
+package config
+
+import (
+	"fmt"
+	"strings"
+	"time"
+)
+
+// BrowsersConfig is `server.browsers`: application browser sessions (#1022), each a
+// fork of a browser golden in a network namespace of its own, started for an
+// application's run and destroyed after it. Absent, this control plane builds no
+// browser golden and starts no session, and still settles every session an earlier
+// configuration left, since a session's compute is released only on proof.
+type BrowsersConfig struct {
+	// GoldenImages are the images a browser golden may boot. A build of any other is
+	// refused, and an empty list refuses every build.
+	GoldenImages []string `yaml:"golden_images,omitempty"`
+	// MaxVCPU and MaxMemory bound one browser golden's shape, and so every session
+	// restored from it, which runs at exactly that shape.
+	MaxVCPU   int      `yaml:"max_vcpu,omitempty"`
+	MaxMemory ByteSize `yaml:"max_memory,omitempty"`
+	// IdleTimeout is how long a session may go without activity before its release is
+	// asked, when its request names none, and MaxIdleTimeout the most a request may
+	// name. Absent, 5m and 30m.
+	IdleTimeout    string `yaml:"idle_timeout,omitempty"`
+	MaxIdleTimeout string `yaml:"max_idle_timeout,omitempty"`
+	// Lifetime is how long a session may run at all before its release is asked, when
+	// its request names none, and MaxLifetime the most a request may name. Absent, 1h
+	// and 24h.
+	Lifetime    string `yaml:"lifetime,omitempty"`
+	MaxLifetime string `yaml:"max_lifetime,omitempty"`
+	// StartTimeout is how long a session's start may go unproved before its release is
+	// asked as a failed start. Absent, 3m.
+	StartTimeout string `yaml:"start_timeout,omitempty"`
+}
+
+// The browser sessions' timeouts when server.browsers names none.
+const (
+	DefaultBrowserIdleTimeout    = 5 * time.Minute
+	DefaultBrowserMaxIdleTimeout = 30 * time.Minute
+	DefaultBrowserLifetime       = time.Hour
+	DefaultBrowserMaxLifetime    = 24 * time.Hour
+	DefaultBrowserStartTimeout   = 3 * time.Minute
+)
+
+// minBrowserTimeout is the least any browser session timeout may be: less ends a
+// session before a start could be proved.
+const minBrowserTimeout = 30 * time.Second
+
+// BrowserTimeouts are the timeouts in force.
+type BrowserTimeouts struct {
+	Idle, MaxIdle, Lifetime, MaxLifetime, Start time.Duration
+}
+
+// Timeouts is the timeouts in force: each configured one, or its default. Validation
+// has refused a value that does not parse.
+func (b *BrowsersConfig) Timeouts() BrowserTimeouts {
+	if b == nil {
+		return BrowserTimeouts{Idle: DefaultBrowserIdleTimeout, MaxIdle: DefaultBrowserMaxIdleTimeout,
+			Lifetime: DefaultBrowserLifetime, MaxLifetime: DefaultBrowserMaxLifetime, Start: DefaultBrowserStartTimeout}
+	}
+
+	return BrowserTimeouts{
+		Idle:        orDefault(b.IdleTimeout, DefaultBrowserIdleTimeout),
+		MaxIdle:     orDefault(b.MaxIdleTimeout, DefaultBrowserMaxIdleTimeout),
+		Lifetime:    orDefault(b.Lifetime, DefaultBrowserLifetime),
+		MaxLifetime: orDefault(b.MaxLifetime, DefaultBrowserMaxLifetime),
+		Start:       orDefault(b.StartTimeout, DefaultBrowserStartTimeout),
+	}
+}
+
+func orDefault(raw string, def time.Duration) time.Duration {
+	if raw == "" {
+		return def
+	}
+
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return def
+	}
+
+	return d
+}
+
+// AllowsGoldenImage reports whether a browser golden may boot image.
+func (b *BrowsersConfig) AllowsGoldenImage(image string) bool {
+	if b == nil {
+		return false
+	}
+
+	for _, allowed := range b.GoldenImages {
+		if allowed == image {
+			return true
+		}
+	}
+
+	return false
+}
+
+// FitsGoldenShape reports why a browser golden of this shape is refused, or nil.
+func (b *BrowsersConfig) FitsGoldenShape(vcpu int, memory ByteSize) error {
+	if b == nil {
+		return fmt.Errorf("server.browsers is not configured, so this control plane builds no browser golden")
+	}
+
+	switch {
+	case vcpu <= 0 || memory <= 0:
+		return fmt.Errorf("a golden's vcpu and memory must both be positive, got %d and %s", vcpu, memory)
+	case b.MaxVCPU > 0 && vcpu > b.MaxVCPU:
+		return fmt.Errorf("a browser golden of %d vCPU is more than server.browsers.max_vcpu (%d)", vcpu, b.MaxVCPU)
+	case b.MaxMemory > 0 && memory > b.MaxMemory:
+		return fmt.Errorf("a browser golden of %s is more than server.browsers.max_memory (%s)", memory,
+			b.MaxMemory)
+	}
+
+	return nil
+}
+
+// validateBrowsers checks `server.browsers`.
+func (c *Config) validateBrowsers() []error {
+	if c.Server == nil || c.Server.Browsers == nil {
+		return nil
+	}
+
+	b := c.Server.Browsers
+
+	var errs []error
+
+	parsed := map[string]time.Duration{}
+
+	for _, f := range []struct {
+		key, raw string
+	}{
+		{"idle_timeout", b.IdleTimeout}, {"max_idle_timeout", b.MaxIdleTimeout}, {"lifetime", b.Lifetime},
+		{"max_lifetime", b.MaxLifetime}, {"start_timeout", b.StartTimeout},
+	} {
+		if f.raw == "" {
+			continue
+		}
+
+		d, err := time.ParseDuration(f.raw)
+
+		switch {
+		case err != nil:
+			errs = append(errs, fmt.Errorf("server.browsers.%s %q is not a Go duration such as 5m", f.key, f.raw))
+		case d < minBrowserTimeout:
+			errs = append(errs, fmt.Errorf("server.browsers.%s %s is under %s, which would end a session before "+
+				"its start could be proved", f.key, d, minBrowserTimeout))
+		default:
+			parsed[f.key] = d
+		}
+	}
+
+	// A DEFAULT WITHIN ITS CEILING, or every request that names none is refused.
+	if len(errs) == 0 {
+		t := b.Timeouts()
+
+		if t.Idle > t.MaxIdle {
+			errs = append(errs, fmt.Errorf("server.browsers.idle_timeout %s is more than max_idle_timeout %s",
+				t.Idle, t.MaxIdle))
+		}
+
+		if t.Lifetime > t.MaxLifetime {
+			errs = append(errs, fmt.Errorf("server.browsers.lifetime %s is more than max_lifetime %s", t.Lifetime,
+				t.MaxLifetime))
+		}
+	}
+
+	if b.MaxVCPU < 0 {
+		errs = append(errs, fmt.Errorf("server.browsers.max_vcpu must not be negative, got %d", b.MaxVCPU))
+	}
+
+	if b.MaxMemory < 0 {
+		errs = append(errs, fmt.Errorf("server.browsers.max_memory must not be negative, got %s", b.MaxMemory))
+	}
+
+	seen := make(map[string]bool, len(b.GoldenImages))
+
+	for i, image := range b.GoldenImages {
+		where := fmt.Sprintf("server.browsers.golden_images[%d]", i)
+
+		switch {
+		case strings.TrimSpace(image) == "":
+			errs = append(errs, fmt.Errorf("%s is empty", where))
+		case strings.TrimSpace(image) != image:
+			// AN IDENTITY IS REFUSED, NEVER NORMALISED.
+			errs = append(errs, fmt.Errorf("%s %q has surrounding whitespace", where, image))
+		case seen[image]:
+			errs = append(errs, fmt.Errorf("%s %q is listed twice", where, image))
+		}
+
+		seen[image] = true
+	}
+
+	return errs
+}
