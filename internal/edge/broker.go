@@ -1,6 +1,7 @@
 package edge
 
 import (
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -218,6 +219,13 @@ func (s *Server) brokerTarget(raw string) (*url.URL, string, bool, string) {
 func (s *Server) ownHost(u *url.URL) bool {
 	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
 
+	// A HOST A BROWSER READS AS AN ADDRESS (its last label a number) is compared only as the
+	// dotted quad a browser writes it: 127.1, 0x7f.0.0.1 and 2130706433 are 127.0.0.1 to a
+	// browser, and one that is not written that way is taken as the edge's own, and refused.
+	if endsInNumber(host) && !canonicalIPv4(host) {
+		return true
+	}
+
 	if s.opts.Previews != nil && s.underPreviewDomain(host) {
 		return true
 	}
@@ -233,6 +241,27 @@ func (s *Server) ownHost(u *url.URL) bool {
 
 	return strings.EqualFold(strings.TrimSuffix(origin.Hostname(), "."), host) &&
 		(ours == theirs || ours < 0 || theirs < 0)
+}
+
+// endsInNumber says host's last label is a number, decimal or hexadecimal, which a browser
+// then parses as an IPv4 address (the URL Standard's "ends in a number").
+func endsInNumber(host string) bool {
+	labels := strings.Split(host, ".")
+	last := labels[len(labels)-1]
+
+	if hex, ok := strings.CutPrefix(last, "0x"); ok {
+		return !strings.ContainsFunc(hex, func(r rune) bool { return !strings.ContainsRune("0123456789abcdef", r) })
+	}
+
+	return last != "" && !strings.ContainsFunc(last, func(r rune) bool { return r < '0' || r > '9' })
+}
+
+// canonicalIPv4 says host is an IPv4 address written as a browser writes one: four decimal
+// numbers of 0 to 255, none with a leading zero.
+func canonicalIPv4(host string) bool {
+	ip := net.ParseIP(host)
+
+	return ip != nil && ip.To4() != nil && ip.String() == host
 }
 
 // portOf is u's port as a number, its scheme's own when it names none, and -1 for one that
@@ -280,18 +309,26 @@ func brokerCallbackPath(p string) bool {
 func (s *Server) brokerCallback(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Referrer-Policy", "no-referrer")
 
-	// EVERY TICKET THE ANSWER NAMES IS SPENT BEFORE IT IS JUDGED, a malformed answer's
-	// included, so a refusal leaves none to try again.
-	q, err := url.ParseQuery(r.URL.RawQuery)
-
+	// EVERY TICKET THE ANSWER NAMES IS SPENT BEFORE IT IS JUDGED, read field by field from
+	// the raw query as a hand-off's codes are, so an answer the query parser refuses whole
+	// (one past its count of fields, or with a field that does not read) leaves none to try
+	// again.
 	var spent []*brokerTicket
 
-	for _, state := range q["state"] {
-		if t, ok := s.takeTicket(webauth.Secret(state).Hash()); ok {
-			spent = append(spent, t)
+	for field := range strings.SplitSeq(r.URL.RawQuery, "&") {
+		key, value, _ := strings.Cut(field, "=")
+		if k, err := url.QueryUnescape(key); err != nil || k != "state" {
+			continue
+		}
+
+		if state, err := url.QueryUnescape(value); err == nil && state != "" {
+			if t, ok := s.takeTicket(webauth.Secret(state).Hash()); ok {
+				spent = append(spent, t)
+			}
 		}
 	}
 
+	q, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil || len(q["state"]) != 1 {
 		http.Error(w, "that is not an answer to an application's sign-in", http.StatusBadRequest)
 

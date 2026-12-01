@@ -320,7 +320,8 @@ func TestTheEdgeSendsNoCodeToItself(t *testing.T) {
 
 	b := r.signIn()
 
-	for _, redirect := range []string{origin + BrokerCallbackPath, origin + ":443/x", origin + ":0443" + BrokerCallbackPath} {
+	for _, redirect := range []string{origin + BrokerCallbackPath, origin + ":443/x", origin + ":0443" + BrokerCallbackPath,
+		"https://127.1" + BrokerCallbackPath} {
 		body, err := json.Marshal(map[string]any{"client_name": "c", "redirect_uris": []string{redirect}})
 		if err != nil {
 			t.Fatal(err)
@@ -371,6 +372,12 @@ func TestAPreviewsHostIsTheEdgesOwn(t *testing.T) {
 		origin + ":443/x":                                    true,
 		origin + ":8443/x":                                   false,
 		"https://provider.example/cb":                        false,
+		// A BROWSER READS THESE AS 127.0.0.1, so none is told apart from an edge served there.
+		"https://127.1/cb":          true,
+		"https://0x7f.0.0.1/cb":     true,
+		"https://2130706433/cb":     true,
+		"https://127.000.000.1/cb":  true,
+		"http://127.0.0.1:53123/cb": false,
 	} {
 		u, err := url.Parse(raw)
 		if err != nil {
@@ -389,6 +396,8 @@ func TestAMalformedAnswerSpendsItsTicket(t *testing.T) {
 	t.Parallel()
 
 	for name, malformed := range map[string]func(ticket string) string{
+		// PAST THE QUERY PARSER'S COUNT OF FIELDS, which then answers no field at all.
+		"ten thousand separators": func(ticket string) string { return "state=" + ticket + strings.Repeat("&", 10000) },
 		"two states":              func(ticket string) string { return "state=" + ticket + "&state=" + ticket },
 		"a field that won't read": func(ticket string) string { return "state=" + ticket + "&code=%zz" },
 	} {

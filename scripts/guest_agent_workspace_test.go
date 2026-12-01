@@ -274,11 +274,11 @@ echo after >>"$CALLS"
 				t.Fatal(err)
 			}
 
-			// GONE WHATEVER BECAME OF THE BRANCH, a branch that failed included.
+			// GONE WHATEVER THE GUEST TURNED OUT TO RUN, a branch that failed and a guest that is
+			// no workspace's included: they are removed before the first read of the metadata.
 			for _, name := range []string{"previews.json", "previews.env"} {
-				if _, err := os.Stat(filepath.Join(previewsDir, name)); strings.HasSuffix(tc.workload, "workspace") &&
-					!errors.Is(err, os.ErrNotExist) {
-					t.Errorf("a workspace's branch left another's %s (%v)", name, err)
+				if _, err := os.Stat(filepath.Join(previewsDir, name)); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("the agent left another workspace's %s (%v)", name, err)
 				}
 			}
 

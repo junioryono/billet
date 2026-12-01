@@ -1912,6 +1912,11 @@ receive_deliveries() {
 	return 1
 }
 
+# NO PREVIEW URLS BUT THIS WORKSPACE'S, before the first read of the metadata, which may
+# wait: a fork restored from another workspace's snapshot holds that workspace's in /run,
+# which its application must never read as its own, and a guest that turns out to be no
+# workspace's keeps none (BILLET_GUEST_WORKSPACE_PREVIEWS writes them).
+rm -f "${BILLET_PREVIEWS_DIR:-/run/billet}/previews.json" "${BILLET_PREVIEWS_DIR:-/run/billet}/previews.env"
 workload_unread=0
 while :; do
 	workload_read=0
@@ -1933,10 +1938,6 @@ while :; do
 	sleep 5
 done
 if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
-	# NO PREVIEW URLS BUT THIS WORKSPACE'S, before anything here can end the branch: a fork
-	# restored from another workspace's snapshot holds that workspace's in /run, which its
-	# application must never read as its own (BILLET_GUEST_WORKSPACE_PREVIEWS writes them).
-	rm -f "${BILLET_PREVIEWS_DIR:-/run/billet}/previews.json" "${BILLET_PREVIEWS_DIR:-/run/billet}/previews.env"
 	if ! receive_deliveries; then
 		exit 1
 	fi
