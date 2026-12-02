@@ -158,19 +158,37 @@ func create(ctx context.Context, env cli.Env, args []string) error {
 	fs := cli.NewFlagSet("billet ws new", env.Stdout)
 	c := addCommon(fs)
 	addWait(fs, &c)
-	repository := fs.String("repository", "", "the repository, owner/name (required)")
+	repository := fs.String("repository", "", "the repository, owner/name (required, but with --resume, where "+
+		"absent is the conversation's own workspace's)")
 	name := fs.String("name", "", "the workspace's name, a lowercase DNS label (required)")
 	golden := fs.String("golden", "", "the golden to start from; absent, the newest of the repository")
 	ref := fs.String("ref", "", "the branch, tag or whole commit the checkout is cloned at; absent, the "+
-		"repository's default branch")
+		"repository's default branch, or with --resume the branch the conversation's workspace said it was on")
+	resume := fs.String("resume", "", "a conversation of yours, by its id, that the new workspace's agent "+
+		"resumes: one a removed workspace of yours held (billet ws show names it)")
 
 	if err := cli.Parse(fs, args); err != nil {
 		return err
 	}
 
-	if *repository == "" || *name == "" {
+	// A --resume GIVEN EMPTY, as an unset variable gives it, is a mistake, never a new
+	// conversation.
+	resumeGiven := false
+
+	fs.Visit(func(f *flag.Flag) { resumeGiven = resumeGiven || f.Name == "resume" })
+
+	if resumeGiven && *resume == "" {
+		return errors.New("--resume names a conversation, and it was given empty")
+	}
+
+	if (*repository == "" && *resume == "") || *name == "" {
 		return errors.New("usage: billet ws new --repository OWNER/NAME --name NAME [--golden ID] [--ref REF] " +
+			"[--wait], or billet ws new --resume CONVERSATION --name NAME [--repository OWNER/NAME] [--ref REF] " +
 			"[--wait]")
+	}
+
+	if *resume != "" && workspace.CheckConversation(*resume) != nil {
+		return errors.New("--resume is a conversation's id, a UUID in lower case")
 	}
 
 	cl, err := signedIn(ctx, env, *c.server)
@@ -180,17 +198,29 @@ func create(ctx context.Context, env cli.Env, args []string) error {
 
 	var ws apiwire.WorkspaceResponse
 	if err := cl.do(ctx, http.MethodPost, "/api/v1/workspaces",
-		apiwire.CreateWorkspaceRequest{Repository: *repository, Name: *name, Golden: *golden, Ref: *ref},
+		apiwire.CreateWorkspaceRequest{Repository: *repository, Name: *name, Golden: *golden, Ref: *ref,
+			Resume: optional(*resume)},
 		&ws); err != nil {
 		return err
 	}
-	if workspace.CheckID(ws.ID) != nil || ws.Name != *name || !strings.EqualFold(ws.Repository, *repository) {
+	if workspace.CheckID(ws.ID) != nil || ws.Name != *name ||
+		(*repository != "" && !strings.EqualFold(ws.Repository, *repository)) ||
+		(*resume != "" && (ws.Conversation != *resume || !ws.ConversationResumed)) {
 		return errors.New("the control plane's answer is not the workspace asked for; whether it was recorded is " +
 			"not known")
 	}
 
 	return cl.settle(ctx, env, c, ws, workspace.StateRunning, "Recorded workspace %s (%s); the control plane "+
 		"starts it.")
+}
+
+// optional is s as a field a request leaves out when it is empty.
+func optional(s string) *string {
+	if s == "" {
+		return nil
+	}
+
+	return &s
 }
 
 func fork(ctx context.Context, env cli.Env, args []string) error {
@@ -361,6 +391,13 @@ func (c *client) await(ctx context.Context, id string, want workspace.State, tim
 			// controller ends it, and the wait goes on.
 		case state == workspace.StateNeedsRecovery:
 			return ws, fmt.Errorf("workspace %s needs recovery (%s); an operator recovers it", id, dash(ws.Recovery))
+		case want == workspace.StateRunning && state == workspace.StateDestroying && ws.Recovery != "":
+			// ENDED BEFORE IT RAN, said as soon as its end is recorded: its storage may take
+			// longer to go than the wait lasts, and it will never run (#1037).
+			return ws, fmt.Errorf("workspace %s will not run: %s", id, ws.Recovery)
+		case state.Terminal() && ws.Recovery != "":
+			// ENDED BEFORE IT RAN, and why, as a resume a host could not be told of (#1037).
+			return ws, fmt.Errorf("workspace %s is %s, not %s: %s", id, state, want, ws.Recovery)
 		case state.Terminal():
 			return ws, fmt.Errorf("workspace %s is %s, not %s", id, state, want)
 		}
@@ -422,6 +459,22 @@ func printWorkspace(out io.Writer, ws apiwire.WorkspaceResponse, asJSON bool) er
 
 	if ws.RemovalRefusal != "" {
 		fmt.Fprintf(out, "  removal:     %s\n", ws.RemovalRefusal)
+	}
+	if ws.Conversation != "" {
+		verb := "a new one"
+		if ws.ConversationResumed {
+			verb = "resumed from an earlier workspace"
+		}
+
+		kept := "not proved in your home, so it may be on this workspace's own disk, which its removal destroys"
+		if ws.ConversationInHome {
+			kept = "in your home; billet ws new --resume takes this id once this workspace is removed"
+		}
+
+		fmt.Fprintf(out, "  conversation: %s (recorded for its agent, %s; kept %s)\n", ws.Conversation, verb, kept)
+	}
+	if ws.CheckoutBranch != "" {
+		fmt.Fprintf(out, "  branch:      %q, as its guest last said\n", ws.CheckoutBranch)
 	}
 	if ws.ForkedFrom != "" {
 		fmt.Fprintf(out, "  forked from: %s, on branch %s\n", ws.ForkedFrom, ws.Branch)

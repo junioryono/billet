@@ -7,12 +7,14 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"net"
 	"os"
 	"os/exec"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -105,37 +107,65 @@ func (g *homeShell) shown(text string) string {
 func openHomeShell(t *testing.T, p provider.Provider, instance string) *homeShell {
 	t.Helper()
 
+	return openHomeShellIn(t, t.Context(), p, instance)
+}
+
+// openHomeShellIn is openHomeShell for as long as ctx lasts, which a cleanup chooses past
+// the test's own context.
+func openHomeShellIn(t *testing.T, ctx context.Context, p provider.Provider, instance string) *homeShell {
+	t.Helper()
+
+	sh, closeShell, err := openHomeShellErr(ctx, p, instance, 3*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(closeShell)
+
+	return sh
+}
+
+// openHomeShellErr opens a terminal in the guest of instance on p, waiting at most wait
+// for its server, and answers how to close it; it fails nothing, so a cleanup can try the
+// next guest.
+func openHomeShellErr(ctx context.Context, p provider.Provider, instance string, wait time.Duration) (*homeShell,
+	func(), error,
+) {
 	fc, ok := p.(*firecracker.Provider)
 	if !ok {
-		t.Fatalf("the stack's provider is %T, not Firecracker's", p)
+		return nil, nil, fmt.Errorf("the stack's provider is %T, not Firecracker's", p)
 	}
 
 	planeEnd, nodeEnd := net.Pipe()
-	plane := mux.Open(t.Context(), planeEnd, mux.Options{})
-	nodeSide := mux.Accept(t.Context(), nodeEnd, mux.Options{},
+	plane := mux.Open(ctx, planeEnd, mux.Options{})
+	nodeSide := mux.Accept(ctx, nodeEnd, mux.Options{},
 		func(ctx context.Context, _ []byte) (io.ReadWriteCloser, error) {
 			return fc.DialGuest(ctx, instance, guestattach.Port)
 		})
 
-	t.Cleanup(func() {
+	closeShell := func() {
 		_ = plane.Close()
 		nodeSide.Wait()
-	})
+	}
 
-	deadline := time.Now().Add(3 * time.Minute)
+	deadline := time.Now().Add(wait)
 
 	for {
-		stream, err := plane.Open(t.Context(), []byte("terminal"))
+		stream, err := plane.Open(ctx, []byte("terminal"))
 		if err == nil {
 			if err := relay.WriteFrame(stream, relay.KindResize, relay.ResizePayload(50, 200)); err != nil {
-				t.Fatalf("size the terminal: %v", err)
+				closeShell()
+
+				return nil, nil, fmt.Errorf("size the terminal: %w", err)
 			}
 
-			return &homeShell{stream: stream}
+			return &homeShell{stream: stream}, closeShell, nil
 		}
 
-		if time.Now().After(deadline) {
-			t.Fatalf("the guest's terminal never answered: %v", err)
+		if time.Now().After(deadline) || ctx.Err() != nil {
+			closeShell()
+
+			return nil, nil, fmt.Errorf("the guest's terminal never answered: %w", err)
 		}
 
 		time.Sleep(2 * time.Second)
@@ -147,16 +177,26 @@ func openHomeShell(t *testing.T, p provider.Provider, instance string) *homeShel
 func (g *homeShell) run(t *testing.T, command string) (string, string) {
 	t.Helper()
 
+	out, status, err := g.runErr(command)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return out, status
+}
+
+// runErr is run, failing nothing, for a cleanup that tries the next guest.
+func (g *homeShell) runErr(command string) (string, string, error) {
 	nonce := make([]byte, 6)
 	if _, err := rand.Read(nonce); err != nil {
-		t.Fatal(err)
+		return "", "", err
 	}
 
 	begin, end := "BEGIN-"+hex.EncodeToString(nonce), "END-"+hex.EncodeToString(nonce)
 	line := "echo " + begin + "; ( " + command + " ) 2>&1; echo " + end + " $?\n"
 
 	if err := relay.WriteFrame(g.stream, relay.KindData, []byte(line)); err != nil {
-		t.Fatalf("type into the terminal: %v", err)
+		return "", "", fmt.Errorf("type into the terminal: %w", err)
 	}
 
 	var seen bytes.Buffer
@@ -199,7 +239,8 @@ func (g *homeShell) run(t *testing.T, command string) (string, string) {
 		_ = g.stream.Close()
 		<-done
 
-		t.Fatalf("%q never finished in the guest; it printed:\n%s", g.shown(command), g.shown(seen.String()))
+		return "", "", fmt.Errorf("%q never finished in the guest; it printed:\n%s", g.shown(command),
+			g.shown(seen.String()))
 	}
 
 	out := strings.ReplaceAll(seen.String(), "\r", "")
@@ -208,12 +249,12 @@ func (g *homeShell) run(t *testing.T, command string) (string, string) {
 	to := strings.LastIndex(out, end+" ")
 
 	if from < 0 || to < from {
-		t.Fatalf("could not read %q's output from:\n%s", g.shown(command), g.shown(out))
+		return "", "", fmt.Errorf("could not read %q's output from:\n%s", g.shown(command), g.shown(out))
 	}
 
 	status, _, _ := strings.Cut(out[to+len(end)+1:], "\n")
 
-	return g.shown(strings.TrimSpace(out[from+len(begin)+1 : to])), strings.TrimSpace(status)
+	return g.shown(strings.TrimSpace(out[from+len(begin)+1 : to])), strings.TrimSpace(status), nil
 }
 
 // A WORKSPACE OWNER'S HOME, THROUGH THE CONTROL PLANE, ON A REAL FIRECRACKER HOST (#513's
@@ -704,6 +745,14 @@ func holdForLogin(t *testing.T, p provider.Provider, instance string) {
 		return
 	}
 
+	holdTerminal(t, p, instance, hold)
+}
+
+// holdTerminal hands this test's terminal to the coding agent's own tmux session in
+// instance's guest for at most hold, or until it is detached.
+func holdTerminal(t *testing.T, p provider.Provider, instance string, hold time.Duration) {
+	t.Helper()
+
 	shell := openHomeShell(t, p, instance)
 	if err := relay.WriteFrame(shell.stream, relay.KindData, []byte(
 		"exec sudo -u runner tmux -S /run/billet/agent/tmux.sock attach -t =billet-agent\n")); err != nil {
@@ -715,9 +764,119 @@ func holdForLogin(t *testing.T, p provider.Provider, instance string) {
 
 	t.Logf("holding %s for the owner's /login in the agent's session (detach with ctrl-b d to end it)", hold)
 
-	status, err := relayterm.Run(ctx, os.Stdin, os.Stdout, shell.stream)
+	in := ownerKeys().hold()
+	defer in.end()
+
+	// THE TERMINAL IS THE OWNER'S, RAW AND SIZED, while what is typed comes through the
+	// run's one reader.
+	status, err := relayterm.Terminal(ctx, os.Stdin, in, os.Stdout, shell.stream)
 	t.Logf("the owner's terminal ended: status %d, %v", status, err)
 }
+
+// keys is the one reader of the owner's terminal for every hold of a run: a read of a
+// terminal cannot be interrupted, so a hold that ended would otherwise keep a reader that
+// takes the next hold's first keystrokes and loses them on its closed stream.
+type keys struct {
+	typed chan []byte
+
+	// reading is held by one hold's Read at a time, from its first check to its return, so
+	// a chunk an ended hold took is in pending before the next hold looks.
+	reading sync.Mutex
+
+	// pending is what a hold took after it ended, for the next.
+	mu      sync.Mutex
+	pending [][]byte
+}
+
+var (
+	ownerKeysOnce sync.Once
+	theOwnerKeys  *keys
+)
+
+// ownerKeys is the run's reader of standard input, begun at the first hold.
+func ownerKeys() *keys {
+	ownerKeysOnce.Do(func() {
+		theOwnerKeys = &keys{typed: make(chan []byte)}
+
+		go func() {
+			buf := make([]byte, 4096)
+
+			for {
+				n, err := os.Stdin.Read(buf)
+				if n > 0 {
+					theOwnerKeys.typed <- append([]byte(nil), buf[:n]...)
+				}
+
+				if err != nil {
+					close(theOwnerKeys.typed)
+
+					return
+				}
+			}
+		}()
+	})
+
+	return theOwnerKeys
+}
+
+// hold is one hold's input: what the owner types until the hold ends.
+func (k *keys) hold() *heldKeys { return &heldKeys{keys: k, done: make(chan struct{})} }
+
+type heldKeys struct {
+	keys *keys
+	done chan struct{}
+	once sync.Once
+}
+
+func (h *heldKeys) Read(p []byte) (int, error) {
+	h.keys.reading.Lock()
+	defer h.keys.reading.Unlock()
+
+	// A READ BEGUN ONCE THE HOLD ENDED takes nothing, and one begun before takes first what
+	// an ended hold left.
+	select {
+	case <-h.done:
+		return 0, io.EOF
+	default:
+	}
+
+	h.keys.mu.Lock()
+	if len(h.keys.pending) > 0 {
+		chunk := h.keys.pending[0]
+		h.keys.pending = h.keys.pending[1:]
+		h.keys.mu.Unlock()
+
+		return copy(p, chunk), nil
+	}
+	h.keys.mu.Unlock()
+
+	select {
+	case chunk, open := <-h.keys.typed:
+		if !open {
+			return 0, io.EOF
+		}
+
+		// A CHUNK TAKEN AS THE HOLD ENDED is the next hold's.
+		select {
+		case <-h.done:
+			h.keys.mu.Lock()
+			h.keys.pending = append(h.keys.pending, chunk)
+			h.keys.mu.Unlock()
+
+			return 0, io.EOF
+		default:
+		}
+
+		// A HOLD'S READ IS ONE CHUNK, read whole: a chunk longer than p is cut, as a
+		// terminal's keystrokes never are.
+		return copy(p, chunk), nil
+	case <-h.done:
+		return 0, io.EOF
+	}
+}
+
+// end stops the hold taking what is typed, so the next hold has it.
+func (h *heldKeys) end() { h.once.Do(func() { close(h.done) }) }
 
 // homePath is the path of owner's home, as Ensure reads it back for compute's key.
 func homePath(t *testing.T, homes realHomes, h *ceph.Homes, owner agentauth.Owner, compute string) string {

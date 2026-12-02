@@ -74,4 +74,17 @@ func TestACreatesCloneIsCarriedOutAndARefusedOneSaysWhy(t *testing.T) {
 		t.Errorf("a fork is recorded with its clone %q at %q; its checkout is its source's copy", fork.Clone,
 			fork.Ref)
 	}
+
+	// A FORK'S AGENT STARTS ON A CONVERSATION OF ITS OWN (#1037), never its source's: two
+	// agents on one conversation would write one transcript from two places.
+	if source := workspaceIn(t, s, cloned.ID); workspace.CheckConversation(fork.Conversation) != nil ||
+		fork.Conversation == source.Conversation || fork.ConversationResumed {
+		t.Errorf("the fork is on conversation %q (resumed %t), its source on %q; want one of its own, begun",
+			fork.Conversation, fork.ConversationResumed, source.Conversation)
+	}
+
+	if got, resume, found := host.AgentStart(fork.ID); !found || got != fork.Conversation || resume {
+		t.Errorf("the fork's agent was started on %q (resume %t, running %t), want %q begun", got, resume, found,
+			fork.Conversation)
+	}
 }
