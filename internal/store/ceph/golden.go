@@ -76,7 +76,7 @@ const maxGoldenMeta = 256
 // page cache, and Firecracker's default cache type never asks the host to flush
 // them, so the caller fsyncs the mapped device before this snapshots it.
 //
-// THE CALLER NAMES THE GENERATION (NameGeneration), AND RECORDS IT BEFORE ASKING
+// THE CALLER NAMES THE GENERATION (FreeGeneration), AND RECORDS IT BEFORE ASKING
 // (#1267): a `snap create` whose answer was lost, cut short by a context, a killed
 // process or a client that timed out after the cluster applied it, leaves a snapshot
 // on the builder's clone that only that record can name, so the builder's teardown

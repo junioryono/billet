@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -80,7 +81,7 @@ func TestARealCapturesGenerationIsRemovedByItsExactName(t *testing.T) {
 	}
 
 	generation := c.NameGeneration(time.Now())
-	must("snap", "create", image+"@"+generation)
+	must("--rbd_blocklist_on_break_lock", "false", "snap", "create", image+"@"+generation)
 
 	// A SECOND CREATE, THROUGH THE CLIENT, answers EEXIST by rbd's exit status.
 	if _, err := c.rbdCmd(t.Context(), false, noBlocklist("snap", "create", image+"@"+generation)...); err == nil ||
@@ -109,7 +110,7 @@ func TestARealCapturesGenerationIsRemovedByItsExactName(t *testing.T) {
 
 	// A CLONE MOVED TO THE TRASH CARRYING ONE: could-not-tell, and its delete refused with
 	// the status the purge reads as a child holding it.
-	must("snap", "create", image+"@"+generation)
+	must("--rbd_blocklist_on_break_lock", "false", "snap", "create", image+"@"+generation)
 	must("device", "unmap", device)
 	must("--rbd_blocklist_on_break_lock", "false", "trash", "mv", image)
 
@@ -161,18 +162,41 @@ func realRemoveClone(ctx context.Context, t *testing.T, bin string, cfg config.C
 		}
 	}
 
-	for _, args := range [][]string{{"device", "unmap", image}, {"snap", "purge", image}, {"rm", image}} {
-		if _, err := rbd(args...); err != nil && !strings.Contains(err.Error(), "No such file") &&
-			!strings.Contains(err.Error(), "not mapped") && !strings.Contains(err.Error(), "Invalid argument") {
+	// UNMAPPED FIRST, AND NOTHING FURTHER IF IT WILL NOT GO: a lock an interrupted unmap
+	// left would be broken by what follows, and breaking one blocklists the host's kernel
+	// client, which every mapped device on the host shares. Nothing here breaks a lock.
+	if _, err := rbd("device", "unmap", image); err != nil && !strings.Contains(err.Error(), "not mapped") &&
+		!strings.Contains(err.Error(), "Invalid argument") && !strings.Contains(err.Error(), "No such file") {
+		t.Errorf("cleanup: %s would not unmap, so it is left for a person: %v", image, err)
+
+		return
+	}
+
+	for _, args := range [][]string{{"snap", "purge", image}, {"rm", image}} {
+		if _, err := rbd(append([]string{"--rbd_blocklist_on_break_lock", "false"}, args...)...); err != nil &&
+			!strings.Contains(err.Error(), "No such file") {
 			t.Logf("cleanup: rbd %v: %v", args, err)
 		}
 	}
 
-	pool, err := rbd("--format", "json", "ls", cfg.CachePool)
-	trash, trashErr := rbd("--format", "json", "trash", "ls", cfg.CachePool)
+	// GONE, READ FROM BOTH LISTINGS WHOLE: a listing that does not decode proves nothing.
+	var (
+		pool  []string
+		trash []struct{ ID, Name string }
+	)
 
-	if err != nil || trashErr != nil || strings.Contains(string(pool), `"`+name+`"`) ||
-		strings.Contains(string(trash), `"`+name+`"`) {
+	poolOut, err := rbd("--format", "json", "ls", cfg.CachePool)
+	if err == nil {
+		err = json.Unmarshal(poolOut, &pool)
+	}
+
+	trashOut, trashErr := rbd("--format", "json", "trash", "ls", cfg.CachePool)
+	if trashErr == nil {
+		trashErr = json.Unmarshal(trashOut, &trash)
+	}
+
+	if err != nil || trashErr != nil || pool == nil || trash == nil || slices.Contains(pool, name) ||
+		slices.ContainsFunc(trash, func(e struct{ ID, Name string }) bool { return e.Name == name }) {
 		t.Errorf("cleanup: %s is still in the pool or the trash, or could not be told (%v, %v)", name, err, trashErr)
 	}
 }
