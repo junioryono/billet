@@ -2,6 +2,7 @@
 #
 # scripts/verify-changed.sh tests, for a changed file, the package it sits in, every package that embeds it and each package that imports one of those, and every package this file names for it. Each line is a path relative to the repository's root, or a directory ending in / for everything under it, a tab, and the directory of the package that reads it. scripts/verify_readers_test.go fails on a literal path a Go file reads outside its own package that no rule selects, and prints the line to add here; a path a test assembles from a variable is out of its reach and is declared by hand.
 
+.agents/	scripts
 .github/workflows/cache-conformance.yml	internal/ops/cache
 .github/workflows/ci.yml	actions
 .github/workflows/cut-release.yml	actions
@@ -41,6 +42,7 @@ ansible_collections/junioryono/billet/tests/fixtures/guard-status/	internal/ops/
 ansible_collections/junioryono/billet/tests/fixtures/guard-status/malformed-record.json	internal/ops/host
 ansible_collections/junioryono/billet/tests/gate-binaries.sh	scripts
 billet.example.yaml	internal/config
+deploy/	internal/ops/host
 deploy/billet.yaml	internal/config
 deploy/billet.yaml	internal/initconfig
 deploy/billet.yaml	internal/ops/host
@@ -52,12 +54,13 @@ docs/deploying/many-deployments.md	internal/e2e
 docs/operating/compatibility.md	scripts
 docs/reference/cli.md	cmd/billet
 docs/reference/usage-export.md	internal/ops/fleetops
-internal/api/	internal/guestclone
 internal/guestagent/testdata/diag/	internal/node
 internal/guestagent/testdata/junit/	internal/node
 internal/guestagent/testdata/proc/	internal/node
 internal/guestassets/actions-proxy.py	scripts
+internal/guestassets/container-hook.LICENSE	scripts/mknotices
 internal/guestassets/container-hook.NOTICE	scripts
+internal/guestassets/container-hook.NOTICE	scripts/mknotices
 internal/guestassets/container-hook.js	scripts
 internal/guestassets/container-hook.pin	scripts
 internal/guestassets/dns-upstreams.py	scripts
@@ -72,10 +75,10 @@ internal/guestassets/job-completed-hook.sh	scripts
 internal/guestassets/runner-service.sh	scripts
 internal/imagesource/testdata/signed-manifest.json	scripts/verifyguestset
 internal/imagesource/testdata/signed-manifest.sigstore.json	scripts/verifyguestset
+internal/imagesource/trustedroot/LICENSE	scripts/mknotices
 internal/nodeapi/testdata/wire/	internal/nodeplane
 internal/notices/THIRD_PARTY_NOTICES	scripts/mknotices
-internal/ops/	internal/app
-internal/ops/host/	internal/nodeclient
+internal/runnerimages/LICENSE	scripts/mknotices
 internal/state/queries/	internal/alloc
 internal/state/queries/forcedestroy_leases.sql	internal/alloc
 scripts/acceptance/matrix-host.sh	internal/app
@@ -83,9 +86,15 @@ scripts/acceptance/matrix/	cmd/billet
 scripts/boot-guest-image.sh	internal/provider/firecracker
 scripts/build-guest-image.sh	internal/provider/firecracker
 scripts/check-guest-image.sh	internal/provider/firecracker
+scripts/kernel/LICENSE	scripts/mknotices
+scripts/kernel/NOTICE	scripts/mknotices
+scripts/knownanswer/testdata/expectations/	scripts
 scripts/knownanswer/testdata/jobs-show/	internal/ops/fleetops
+scripts/knownanswer/testdata/power-log/power.csv	scripts
+scripts/mknotices/	scripts
 scripts/release-ref.sh	actions
 scripts/run-runner-images.sh	internal/provider/firecracker
+scripts/runner-images/LICENSE	scripts/mknotices
 scripts/runner-images/differences.tsv	internal/provider/firecracker
 scripts/runner-images/plan.json	internal/provider/firecracker
 terraform/modules/billet/	internal/tfclass
@@ -102,4 +111,3 @@ terraform/modules/billet/modules/fleet-ec2/policy/	internal/tfpolicy
 terraform/modules/billet/modules/fleet-ec2/policy/spot-actions.json	internal/tfpolicy
 terraform/modules/billet/modules/homes-efs/main.tf	internal/tfpolicy
 terraform/modules/billet/modules/homes-efs/policy/	internal/tfpolicy
-tools/	scripts

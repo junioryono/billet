@@ -1,27 +1,43 @@
 package scripts_test
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
 
 // readersFixture is verifyFixture with, on origin/main, a package s that embeds
-// s/x.sh; u, which imports s; v, which imports u; tt, which imports s in its test
-// alone; and w, whose test reads s/y.txt by a path, as scripts/verify-readers.tsv
-// declares. v's test fails, so a run that tested an importer's importer fails.
+// s/x.sh and the directory s/assets (a session's CLAUDE.md among its files), and
+// whose tests embed s/t.txt (package s) and s/xt.txt (package s_test); u, which
+// imports s; v, which imports u; tt, which imports s in its test alone; lx, which
+// imports s from a file built only on linux; and w, whose test reads s/y.txt by a
+// path, as scripts/verify-readers.tsv declares. v's test fails, so a run that
+// tested an importer's importer fails.
 func readersFixture(t *testing.T) (dir, bin string) {
 	t.Helper()
 
 	dir, bin = verifyFixture(t)
 
 	for rel, body := range map[string]string{
-		"s/s.go":  "package s\n\nimport _ \"embed\"\n\n//go:embed x.sh\nvar X string\n",
-		"s/x.sh":  "echo one\n",
-		"s/y.txt": "one\n",
-		"u/u.go":  "package u\n\nimport \"example.com/fixture/s\"\n\nfunc U() string { return s.X }\n",
+		"s/s.go": "package s\n\nimport \"embed\"\n\n//go:embed x.sh\nvar X string\n\n" +
+			"//go:embed assets\nvar Assets embed.FS\n",
+		"s/x.sh":             "echo one\n",
+		"s/y.txt":            "one\n",
+		"s/assets/a.txt":     "a\n",
+		"s/assets/b.txt":     "b\n",
+		"s/assets/CLAUDE.md": "# instructions, embedded all the same\n",
+		"s/s_test.go":        "package s\n\nimport _ \"embed\"\n\n//go:embed t.txt\nvar T string\n",
+		"s/t.txt":            "t\n",
+		"s/x_test.go":        "package s_test\n\nimport _ \"embed\"\n\n//go:embed xt.txt\nvar XT string\n",
+		"s/xt.txt":           "xt\n",
+		"lx/lx_linux.go":     "package lx\n\nimport \"example.com/fixture/s\"\n\nfunc L() string { return s.X }\n",
+		"lx/lx_linux_test.go": "package lx\n\nimport \"testing\"\n\n" +
+			"func TestL(t *testing.T) { t.Log(\"package lx was tested\") }\n",
+		"u/u.go": "package u\n\nimport \"example.com/fixture/s\"\n\nfunc U() string { return s.X }\n",
 		"u/u_test.go": "package u\n\nimport \"testing\"\n\n" +
 			"func TestU(t *testing.T) { t.Log(\"package u was tested\") }\n",
 		"v/v.go": "package v\n\nimport \"example.com/fixture/u\"\n\nfunc V() string { return u.U() }\n",
@@ -67,6 +83,118 @@ func TestVerifyTestsWhatReadsAChangedFile(t *testing.T) {
 		if strings.Contains(out, "./v") || strings.Contains(out, "./w") {
 			t.Errorf("a package that does not read s/x.sh was selected:\n%s", out)
 		}
+
+		// AN IMPORTER BUILT ONLY ON LINUX is tested where it builds, and named for
+		// CI where it does not.
+		lx := "./lx (s/x.sh changed, and lx imports s, which embeds it)"
+		if runtime.GOOS != "linux" {
+			lx = "s/x.sh changed, and lx imports s, which embeds it; CI tests them, not this check"
+		}
+
+		if !strings.Contains(out, lx) {
+			t.Errorf("the output does not say %q\n%s", lx, out)
+		}
+	})
+
+	for _, tc := range []struct{ name, path, rule string }{
+		{"a file a package's test embeds", "s/t.txt", "embeds it"},
+		{"a file an external test embeds", "s/xt.txt", "embeds it"},
+		{"a session's instructions inside an embedded directory", "s/assets/CLAUDE.md", "embeds it"},
+	} {
+		t.Run(tc.name+" selects the embedder's importers", func(t *testing.T) {
+			t.Parallel()
+
+			dir, bin := readersFixture(t)
+			hookWrite(t, dir, tc.path, "changed\n")
+
+			code, out := runVerify(t, dir, bin)
+			wantVerify(t, out, code, 0, "./u ("+tc.path+" changed, and u imports s, which "+tc.rule+")",
+				"ok  \texample.com/fixture/u")
+		})
+	}
+
+	t.Run("a file deleted from an embedded directory selects the embedder's importers", func(t *testing.T) {
+		t.Parallel()
+
+		dir, bin := readersFixture(t)
+		if err := os.Remove(filepath.Join(dir, "s", "assets", "a.txt")); err != nil {
+			t.Fatal(err)
+		}
+
+		code, out := runVerify(t, dir, bin)
+		wantVerify(t, out, code, 0,
+			"./u (s/assets/a.txt changed, and u imports s, which embeds what was beside it)")
+	})
+
+	t.Run("an embedder past the importers tested here leaves them to CI", func(t *testing.T) {
+		t.Parallel()
+
+		dir, bin := readersFixture(t)
+		hookWrite(t, dir, "s/x.sh", "echo two\n")
+
+		code, out := runVerify(t, dir, bin, "VERIFY_MAX_IMPORTERS=1")
+		wantVerify(t, out, code, 0, "import s, which embeds it, past the 1 tested here; CI tests them")
+
+		if strings.Contains(out, "./u (") || strings.Contains(out, "./tt (") {
+			t.Errorf("an importer past the bound was tested here:\n%s", out)
+		}
+	})
+
+	t.Run("a package error in a listing is could-not-tell", func(t *testing.T) {
+		t.Parallel()
+
+		dir, bin := readersFixture(t)
+		hookWrite(t, dir, "s/bad_linux.go", "package s\n\nimport _ \"embed\"\n\n//go:embed nothere.txt\nvar B string\n")
+
+		code, out := runSelectFor(t, dir, bin, "s/x.sh")
+		wantVerify(t, out, code, 2, "go list names an error in example.com/fixture/s",
+			"could not tell what the paths select")
+	})
+
+	t.Run("a path outside the checkout is refused", func(t *testing.T) {
+		t.Parallel()
+
+		dir, bin := readersFixture(t)
+
+		for _, p := range []string{"/etc/hosts", "../outside", "s/../../outside"} {
+			code, out := runSelectFor(t, dir, bin, p)
+			wantVerify(t, out, code, 2, "--select-for takes paths inside the checkout")
+		}
+	})
+
+	t.Run("a missing declaration fails the run", func(t *testing.T) {
+		t.Parallel()
+
+		dir, bin := readersFixture(t)
+		hookGit(t, dir, "rm", "-q", "scripts/verify-readers.tsv")
+		hookWrite(t, dir, "s/y.txt", "two\n")
+
+		code, out := runVerify(t, dir, bin)
+		wantVerify(t, out, code, 1, "scripts/verify-readers.tsv is missing",
+			"FAILED: scripts/verify-readers.tsv (missing)")
+	})
+
+	t.Run("a line of the declaration that is not two fields fails the run", func(t *testing.T) {
+		t.Parallel()
+
+		dir, bin := readersFixture(t)
+		hookWrite(t, dir, "scripts/verify-readers.tsv", "s/y.txt\tw\t# a comment the parser does not take\n")
+		hookWrite(t, dir, "s/y.txt", "two\n")
+
+		code, out := runVerify(t, dir, bin)
+		wantVerify(t, out, code, 1, "line 1 is not a path, a tab and a package directory",
+			"FAILED: scripts/verify-readers.tsv (line 1)")
+	})
+
+	t.Run("a directory in the declaration selects its reader for every file under it", func(t *testing.T) {
+		t.Parallel()
+
+		dir, bin := readersFixture(t)
+		hookWrite(t, dir, "scripts/verify-readers.tsv", "s/assets/\tw\n")
+		hookWrite(t, dir, "s/assets/b.txt", "changed\n")
+
+		code, out := runVerify(t, dir, bin)
+		wantVerify(t, out, code, 0, "./w (s/assets/b.txt is read by a path (scripts/verify-readers.tsv))")
 	})
 
 	t.Run("a file declared as read by a path selects its reader", func(t *testing.T) {
@@ -89,18 +217,9 @@ func TestVerifyTestsWhatReadsAChangedFile(t *testing.T) {
 
 		dir, bin := readersFixture(t)
 
-		script, err := filepath.Abs("verify-changed.sh")
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		cmd := exec.CommandContext(t.Context(), script, "--select-for", "s/x.sh", "./s/y.txt")
-		cmd.Dir = dir
-		cmd.Env = append(hookEnv(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-
-		got, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("--select-for: %v\n%s", err, got)
+		code, got := runSelectFor(t, dir, bin, "s/x.sh", "./s/y.txt")
+		if code != 0 {
+			t.Fatalf("--select-for exited %d\n%s", code, got)
 		}
 
 		for _, want := range []string{
@@ -109,12 +228,12 @@ func TestVerifyTestsWhatReadsAChangedFile(t *testing.T) {
 			"verify: select: s/y.txt -> w (s/y.txt is read by a path (scripts/verify-readers.tsv))",
 			"verify: select: s/y.txt -> s (s/y.txt changed beside it)",
 		} {
-			if !strings.Contains(string(got), want) {
+			if !strings.Contains(got, want) {
 				t.Errorf("--select-for does not say %q:\n%s", want, got)
 			}
 		}
 
-		if strings.Contains(string(got), "go test") || recorded(t, bin, "golangci-lint") != "" {
+		if strings.Contains(got, "go test") || recorded(t, bin, "golangci-lint") != "" {
 			t.Errorf("--select-for checked something:\n%s", got)
 		}
 	})
@@ -168,4 +287,30 @@ func TestVerifyTestsWhatReadsAChangedFile(t *testing.T) {
 			t.Errorf("a listing that failed still selected an importer:\n%s", out)
 		}
 	})
+}
+
+// runSelectFor runs verify-changed.sh --select-for paths in dir, with the
+// stand-ins first on PATH, and answers its exit status and combined output.
+func runSelectFor(t *testing.T, dir, bin string, paths ...string) (int, string) {
+	t.Helper()
+
+	script, err := filepath.Abs("verify-changed.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.CommandContext(t.Context(), script, append([]string{"--select-for"}, paths...)...)
+	cmd.Dir = dir
+	cmd.Env = append(hookEnv(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	got, err := cmd.CombinedOutput()
+	if exit, ok := errors.AsType[*exec.ExitError](err); ok {
+		return exit.ExitCode(), string(got)
+	}
+
+	if err != nil {
+		t.Fatalf("--select-for: %v\n%s", err, got)
+	}
+
+	return 0, string(got)
 }

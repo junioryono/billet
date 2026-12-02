@@ -24,14 +24,20 @@
 #     any testdata component cut off first, because the go tool ignores
 #     testdata. .claude/ and .github/ are read by the tests in
 #     scripts/, so they select it; a directory's CLAUDE.md or AGENTS.md selects
-#     nothing. A changed non-Go file also selects every package that embeds it
-#     and each package that imports one of those, read from `go list` for darwin
-#     and for linux (#1161: internal/provider/ec2 reads build-guest-image.sh
-#     through package scripts, which embeds it); and any changed path selects
-#     what scripts/verify-readers.tsv says reads it by a path, which the go tool
-#     cannot see. An importer's importers are CI's: for an embedded unit file
-#     they are 52 of the module's 160 packages (measured 2026-12-02). go test
-#     runs without -race, with the
+#     nothing. A changed file that is not Go also selects every package that
+#     embeds it, its tests' embeds included, and each package that imports one
+#     of those and builds on this host, read from `go list -test` for this host,
+#     darwin/arm64, linux/amd64 and linux/arm64 (#1161: internal/provider/ec2
+#     reads build-guest-image.sh through package scripts, which embeds it); a
+#     deleted file, every package that embeds a file beside it. Past
+#     VERIFY_MAX_IMPORTERS (10) importers of one embedder, they are CI's, as are
+#     an importer's importers: internal/state, which embeds the migrations, has
+#     26, and an embedded unit file reaches 52 of the module's 160 packages
+#     transitively (measured 2026-12-02). And it selects what
+#     scripts/verify-readers.tsv says reads it by a path, which the go tool
+#     cannot see; a session's instructions are never such a read, and a
+#     checkout without the file is a failure. A listing that fails or names a
+#     package error is could-not-tell. go test runs without -race, with the
 #     ordinary test cache, at -p 2 and GOMAXPROCS=4: -race made internal/alloc
 #     21 times slower (23 s against 491 s, measured 2026-10-15);
 #   - golangci-lint on the changed packages of the root module, for this
@@ -76,6 +82,13 @@ if [ "${1-}" = --select-for ]; then
 		cannot_tell "--select-for names no path"
 	fi
 	select_only=1
+	for path in "$@"; do
+		case "$path" in
+		/* | .. | ../* | */.. | */../*)
+			cannot_tell "--select-for takes paths inside the checkout, relative to its root: $path"
+			;;
+		esac
+	done
 	select_paths=("$@")
 elif [ "$#" -gt 0 ]; then
 	cannot_tell "unknown arguments: $* (the one option is --select-for PATH...)"
@@ -260,8 +273,18 @@ while IFS= read -r -d '' path; do
 	count=$((count + 1))
 	dir=$(outside_testdata "$(dirname "$path")")
 
+	# ONE PATH A LINE, A TAB BETWEEN FIELDS, below: a path that holds either cannot
+	# be carried, and is could-not-tell rather than a path nothing reads.
 	case "$path" in
-	CLAUDE.md | */CLAUDE.md | AGENTS.md | */AGENTS.md | *.go) ;;
+	*$'\t'* | *$'\n'*)
+		cannot_tell "a changed path holds a tab or a newline, which the selection cannot carry: $(printf '%q' "$path")"
+		;;
+	esac
+
+	# An instruction file is embedded or read like any other; only the nearest
+	# package's selection, below, passes it by.
+	case "$path" in
+	*.go) ;;
 	*) embed_paths+=("$path") ;;
 	esac
 
@@ -333,11 +356,23 @@ fi
 # a test that reads ../../scripts/build-guest-image.sh is invisible to the go tool.
 # Each line is a path, or a directory ending in /, a tab, and the directory of the
 # package that reads it. scripts/verify_readers_test.go holds the file to every
-# literal path a Go file in the module reads outside its own package.
+# literal path a Go file in the module reads outside its own package. A checkout
+# without the file cannot say what reads its files, which is could-not-tell.
 readers_map=scripts/verify-readers.tsv
-if [ "${#embed_paths[@]}" -gt 0 ] && [ -f "$readers_map" ]; then
-	printf '%s\n' "${embed_paths[@]}" >"$work/read-paths"
-	if ! awk -F '\t' '
+if [ "${#embed_paths[@]}" -gt 0 ]; then
+	if [ ! -f "$readers_map" ]; then
+		say "$readers_map is missing, so what reads a changed file by a path is not known"
+		fail "$readers_map (missing)"
+	elif ! for path in "${embed_paths[@]}"; do
+		# A SESSION'S INSTRUCTIONS ARE NO PACKAGE'S READ: a directory a structural
+		# test walks for its Go source holds them, and is read for nothing else.
+		case "$path" in
+		CLAUDE.md | */CLAUDE.md | AGENTS.md | */AGENTS.md) ;;
+		*) printf '%s\n' "$path" || exit 1 ;;
+		esac
+	done >"$work/read-paths"; then
+		cannot_tell "could not write the changed paths for $readers_map"
+	elif ! awk -F '\t' '
 		NR == FNR {
 			if ($0 ~ /^[ \t]*(#|$)/) next
 			if (NF != 2 || $1 == "" || $2 == "") { print "BAD\t" FNR; next }
@@ -351,43 +386,73 @@ if [ "${#embed_paths[@]}" -gt 0 ] && [ -f "$readers_map" ]; then
 			}
 		}' "$readers_map" "$work/read-paths" >"$work/readers"; then
 		cannot_tell "could not read $readers_map"
+	else
+		while IFS=$'\t' read -r path reader; do
+			if [ "$path" = BAD ]; then
+				say "$readers_map line $reader is not a path, a tab and a package directory"
+				fail "$readers_map (line $reader)"
+			elif has_go "$reader"; then
+				add_pkg "$reader" "$path is read by a path ($readers_map)" "$path"
+			else
+				say "$readers_map names $reader as reading $path, and $reader holds no Go file"
+				fail "$readers_map (names $reader)"
+			fi
+		done <"$work/readers"
 	fi
-	while IFS=$'\t' read -r path reader; do
-		if [ "$path" = BAD ]; then
-			say "$readers_map line $reader is not a path, a tab and a package directory"
-			fail "$readers_map (line $reader)"
-		elif has_go "$reader"; then
-			add_pkg "$reader" "$path is read by a path ($readers_map)" "$path"
-		else
-			say "$readers_map names $reader as reading $path, and $reader holds no Go file"
-			fail "$readers_map (names $reader)"
-		fi
-	done <"$work/readers"
 fi
 
-# WHAT EMBEDS A CHANGED FILE, AND WHAT IMPORTS THAT, read from the go tool for
-# both platforms billet builds (a file behind a linux tag imports and embeds too).
-# A listing that fails is could-not-tell, never "nothing embeds it". The
-# importers' own importers are CI's.
+# WHAT EMBEDS A CHANGED FILE, AND WHAT IMPORTS THAT, read from the go tool with
+# its tests (-test: a test's embeds are listed only then) for this host and every
+# platform billet builds, since a file behind a build tag embeds and imports too.
+# An importer that does not build here is named for CI rather than tested. A
+# deleted file is embedded, conservatively, by every package that embeds a file
+# beside it, as `//go:embed assets/*` did. A listing that fails, or that names a
+# package error other than a platform's having no files, is could-not-tell, never
+# "nothing embeds it"; and the importers' own importers are CI's.
 embed_modules=()
 for path in ${embed_paths[@]+"${embed_paths[@]}"}; do
 	if m=$(module_of "$(dirname "$path")"); then
 		contains "$m" ${embed_modules[@]+"${embed_modules[@]}"} || embed_modules+=("$m")
 	fi
 done
-listing='{{.ImportPath}}{{"\t"}}{{join .Imports " "}} {{join .TestImports " "}} {{join .XTestImports " "}}{{"\t"}}{{join .EmbedFiles " "}} {{join .TestEmbedFiles " "}} {{join .XTestEmbedFiles " "}}'
+if [ "${#embed_modules[@]}" -gt 0 ]; then
+	if ! host_platform=$(GOWORK=off go env GOHOSTOS GOHOSTARCH) || [ -z "$host_platform" ]; then
+		cannot_tell "go env could not name this host's platform"
+	fi
+	host_platform=${host_platform%%$'\n'*}/${host_platform#*$'\n'}
+	platforms=("$host_platform")
+	for platform in darwin/arm64 linux/amd64 linux/arm64; do
+		contains "$platform" "${platforms[@]}" || platforms+=("$platform")
+	done
+	: >"$work/embed-paths"
+	for path in "${embed_paths[@]}"; do
+		exists=0
+		[ -e "$path" ] || [ -L "$path" ] && exists=1
+		if ! printf '%s\t%s\n' "$path" "$exists" >>"$work/embed-paths"; then
+			cannot_tell "could not write the changed paths for the go tool's listing"
+		fi
+	done
+fi
+# Each package once a platform: its import path, every import its tests included,
+# its embeds and its tests' separated by US (\037, which no path billet keeps
+# holds), and its error, quoted so it stays on its line.
+listing='{{.ImportPath}}{{"\t"}}{{join .Imports " "}} {{join .TestImports " "}} {{join .XTestImports " "}}{{"\t"}}{{range .EmbedFiles}}{{.}}{{"\037"}}{{end}}{{range .TestEmbedFiles}}{{.}}{{"\037"}}{{end}}{{range .XTestEmbedFiles}}{{.}}{{"\037"}}{{end}}{{"\t"}}{{with .Error}}{{printf "%q" .Err}}{{end}}'
 for m in ${embed_modules[@]+"${embed_modules[@]}"}; do
 	label=$m
 	[ "$m" = . ] && label="the root module"
-	if ! modpath=$(cd "$m" && go list -m -f '{{.Path}}') || [ -z "$modpath" ]; then
+	if ! modpath=$(CDPATH='' cd -- "$m" && GOWORK=off go list -m -f '{{.Path}}') || [ -z "$modpath" ] ||
+		case "$modpath" in *$'\n'*) true ;; *) false ;; esac then
 		say "$label: go list -m could not name the module, so what embeds its changed files is not known"
 		fail "$label: what embeds the changed files"
 		continue
 	fi
 	: >"$work/listing"
 	listed=1
-	for goos in darwin linux; do
-		if ! (cd "$m" && GOOS=$goos go list -e -f "$listing" ./... >>"$work/listing"); then
+	for platform in "${platforms[@]}"; do
+		where=other
+		[ "$platform" = "$host_platform" ] && where=host
+		if ! (CDPATH='' cd -- "$m" && GOWORK=off GOOS=${platform%/*} GOARCH=${platform#*/} \
+			go list -e -test -f "$where"$'\t'"$listing" ./... >>"$work/listing"); then
 			listed=0
 		fi
 	done
@@ -396,44 +461,85 @@ for m in ${embed_modules[@]+"${embed_modules[@]}"}; do
 		fail "$label: what embeds the changed files"
 		continue
 	fi
-	printf '%s\n' "${embed_paths[@]}" >"$work/embed-paths"
-	if ! awk -F '\t' -v mod="$modpath" -v mdir="$m" '
+	if ! awk -F '\t' -v mod="$modpath" -v mdir="$m" -v max="${VERIFY_MAX_IMPORTERS:-10}" '
 		function dirof(ip, rest) {
 			if (ip == mod) return mdir
 			rest = substr(ip, length(mod) + 2)
 			return mdir == "." ? rest : mdir "/" rest
 		}
-		NR == FNR { want[$0] = 1; next }
-		index($1, mod) != 1 || (length($1) > length(mod) && substr($1, length(mod) + 1, 1) != "/") { next }
+		function parent(path, i) {
+			for (i = length(path); i > 0; i--) if (substr(path, i, 1) == "/") return substr(path, 1, i - 1)
+			return "."
+		}
+		NR == FNR { want[$1] = 1; exists[$1] = $2; next }
+		# A test variant (p [p.test]) and a test main (p.test) are the go tool'"'"'s,
+		# and their package is listed whole as itself.
+		$2 ~ /[ \[]/ || $2 ~ /\.test$/ { next }
+		index($2, mod) != 1 || (length($2) > length(mod) && substr($2, length(mod) + 1, 1) != "/") { next }
+		$5 != "" && $5 !~ /build constraints exclude all Go files/ { print "ERR\t" $2 "\t" $5; next }
 		{
-			dir[$1] = dirof($1)
-			imports[$1] = imports[$1] " " $2 " "
-			ne = split($3, e, " ")
+			ip = $2
+			dir[ip] = dirof(ip)
+			if ($1 == "host" && $5 == "") here[ip] = 1
+			imports[ip] = imports[ip] " " $3 " "
+			ne = split($4, e, "\037")
 			for (i = 1; i <= ne; i++) {
-				full = dir[$1] == "." ? e[i] : dir[$1] "/" e[i]
-				if (full in want && !((full, $1) in embeds)) {
-					embeds[full, $1] = 1
-					list[full] = list[full] " " $1
-				}
+				if (e[i] == "") continue
+				full = dir[ip] == "." ? e[i] : dir[ip] "/" e[i]
+				beside[parent(full), ip] = 1
+				if (full in want) embedded(full, ip)
 			}
 		}
+		function embedded(full, ip) {
+			if ((full, ip) in embeds) return
+			embeds[full, ip] = 1
+			list[full] = list[full] " " ip
+		}
 		END {
+			# PAST max IMPORTERS, THE IMPORTERS ARE LEFT TO CI: a migration is embedded by
+			# internal/state, which 26 packages import (the e2e suite and the
+			# composition root among them), and testing them all would make the
+			# narrow check a full one. scripts, which #1161 is about, has two.
+			for (full in want) {
+				if (exists[full] == 1) continue
+				for (key in beside) {
+					split(key, kp, SUBSEP)
+					if (kp[1] == parent(full)) embedded(full, kp[2])
+				}
+			}
 			for (full in list) {
 				ne = split(list[full], by, " ")
 				for (i = 1; i <= ne; i++) {
-					print full "\t" dir[by[i]] "\tembeds it"
+					rule = exists[full] == 1 ? "embeds it" : "embeds what was beside it"
+					print (by[i] in here ? "SEL" : "CI") "\t" full "\t" dir[by[i]] "\t" rule
+					n = 0
+					for (p in dir) if (p != by[i] && index(imports[p], " " by[i] " ") > 0) n++
+					if (n > max) {
+						print "CI\t" full "\t" n " packages\timport " dir[by[i]] ", which " rule ", past the " max " tested here"
+						continue
+					}
 					for (p in dir) {
 						if (p != by[i] && index(imports[p], " " by[i] " ") > 0) {
-							print full "\t" dir[p] "\timports " dir[by[i]] ", which embeds it"
+							print (p in here ? "SEL" : "CI") "\t" full "\t" dir[p] "\timports " dir[by[i]] ", which " rule
 						}
 					}
 				}
 			}
-		}' "$work/embed-paths" "$work/listing" | LC_ALL=C sort -u >"$work/embedders"; then
+		}' "$work/embed-paths" "$work/listing" >"$work/embedders.raw"; then
 		cannot_tell "could not read what go list said embeds the changed files"
 	fi
-	while IFS=$'\t' read -r path pkg rule; do
-		add_pkg "$pkg" "$path changed, and $pkg $rule" "$path"
+	if ! LC_ALL=C sort -u "$work/embedders.raw" >"$work/embedders"; then
+		cannot_tell "could not sort what embeds the changed files"
+	fi
+	while IFS=$'\t' read -r verdict path pkg rule; do
+		case "$verdict" in
+		ERR)
+			say "$label: go list names an error in $path, so what embeds its changed files is not known: $pkg"
+			fail "$label: what embeds the changed files"
+			;;
+		SEL) add_pkg "$pkg" "$path changed, and $pkg $rule" "$path" ;;
+		*) say "$path changed, and $pkg $rule; CI tests them, not this check" ;;
+		esac
 	done <"$work/embedders"
 done
 
