@@ -301,6 +301,11 @@ func TestAgentHomeRedactsACredentialItCannotBound(t *testing.T) {
 		`{"token":[{"v":["a"]},"opaque-first"]}`:                          `{"token":"<redacted>"`,
 		"{\"x-api-key\": [\n  \"a\",\n  \"opaque-first\"\n]}\nlater line": `{"x-api-key": "<redacted>"`,
 		`{"token":"bounded","next":"kept"}`:                               `{"token":"<redacted>","next":"kept"}`,
+		`{"body":"{\"token\":\"opaque-first\"}"}`:                         `{"body":"{\"token\":"<redacted>"`,
+		`{'token': 'opaque-first', 'next': 'kept'}`:                       `{'token': "<redacted>", 'next': 'kept'}`,
+		`{"Api Key":"opaque-first"}`:                                      `{"Api Key":"<redacted>"}`,
+		`{"aws:secret":"opaque-first"}`:                                   `{"aws:secret":"<redacted>"}`,
+		`{"to\u006ben":"opaque-first"}`:                                   `{"token":"<redacted>"}`,
 	} {
 		if got := redactText("before " + in); got != "before "+want {
 			t.Errorf("%q redacted as %q, want %q", in, got, "before "+want)
@@ -979,12 +984,32 @@ func TestAgentHomeRedactsWhatAGuestShowedOfACredential(t *testing.T) {
 		// PRINTED under a dotted name, which only the text's patterns see.
 		`{"db.password":"printedvalue52","refreshes":3}` + "\n" +
 		// LAST, since a credential's list or object takes the rest of the text with it.
-		`{"tokens":{"id_token":"eyJhbGc.eyJzdWI.c2ln","access_token":"opaque-at","refresh_token":"rt_1"}}` + "\n" +
-		`{"access-token":["printedvalue51"]}` + "\n" +
-		`{"db.credential":{"v":"printedvalue53}leak53"},"x-api-key":["leak54]x","printedvalue55"]}` + "\n"
+		`{"tokens":{"id_token":"eyJhbGc.eyJzdWI.c2ln","access_token":"opaque-at","refresh_token":"rt_1"}}` + "\n"
+
+	// EACH CONTAINER ALONE TOO, since in one text the first takes the others with it and so
+	// would hide a failure of theirs.
+	for _, alone := range []string{
+		`{"tokens":{"id_token":"eyJhbGc.eyJzdWI.c2ln","access_token":"opaque-at","refresh_token":"rt_1"}}`,
+		`{"access-token":["printedvalue51"]}`,
+		`{"db.credential":{"v":"printedvalue53}leak53"}}`,
+		`{"x-api-key":["leak54]x","printedvalue55"]}`,
+	} {
+		doc, err := json.Marshal(map[string]any{"output": alone})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		for _, form := range []string{redactText(alone), string(redactSecrets(doc))} {
+			for _, secret := range []string{"opaque-at", "rt_1", "eyJ", "printedvalue5", "leak5"} {
+				if strings.Contains(form, secret) {
+					t.Errorf("%q survived in %s", secret, form)
+				}
+			}
+		}
+	}
 
 	// AS THE HARNESS KEEPS IT: the guest's output inside a recorded JSON document.
-	recorded, err := json.Marshal(map[string]any{"a": map[string]any{"output": in, "exit": 0}, "request": "001.json"})
+	recorded, err := json.Marshal(map[string]any{"a": map[string]any{"output": in, "exit": 3}, "request": "001.json"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1016,7 +1041,7 @@ func TestAgentHomeRedactsWhatAGuestShowedOfACredential(t *testing.T) {
 		Request string `json:"request"`
 	}
 
-	if err := json.Unmarshal(redactSecrets(recorded), &back); err != nil || back.Request != "001.json" || back.A.Exit != 0 {
+	if err := json.Unmarshal(redactSecrets(recorded), &back); err != nil || back.Request != "001.json" || back.A.Exit != 3 {
 		t.Errorf("the redacted record does not parse as it was: %v %+v", err, back)
 	}
 

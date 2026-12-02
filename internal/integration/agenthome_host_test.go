@@ -60,14 +60,16 @@ var secretPatterns = []struct {
 }{
 	{regexp.MustCompile(`\bsecret=[^,\s"]*`), "secret=<redacted>"},
 	{
-		// ANY FIELD NAMED FOR A CREDENTIAL, under any prefix and spelling (session_token,
-		// secret_access_key, OPENAI_API_KEY, x-api-key, db.password): a string value whole,
-		// and a list or an object, or a string cut off, with everything after it to the end of
-		// the text. A container is never matched for its end, which nesting, a quoted bracket or
-		// a cut can each fool; what follows it in the guest's output is lost, which is the
-		// price, since the probe's own result lines are read before anything is redacted.
-		regexp.MustCompile(`(?i)("[a-z0-9_.\-]*(?:key|token|secret|password|credential)[a-z0-9_.\-]*"\s*:\s*)` +
-			`(?:"(?:[^"\\]|\\.)*"|["\[{][\s\S]*)`),
+		// ANY FIELD NAMED FOR A CREDENTIAL, under any spelling a name can have between its quotes
+		// (session_token, OPENAI_API_KEY, x-api-key, db.password, "Api Key", aws:secret), in
+		// double or single quotes, escaped or not: a plain quoted string value alone, and
+		// anything else that begins a value (a list, an object, an escaped string, a string cut
+		// off) with everything after it to the end of the text. A value is never matched for
+		// its end, which nesting, a quoted bracket, an escape or a cut can each fool; what
+		// follows it in the guest's output is lost, which is the price, since the probe's own
+		// result lines are read before anything is redacted.
+		regexp.MustCompile(`(?i)(["'][^"'\\\n]*?(?:key|token|secret|password|credential)[^"'\\\n]*\\?["']\s*:\s*)` +
+			`(?:"(?:[^"\\\n]|\\[^\n])*"|'(?:[^'\\\n]|\\[^\n])*'|["'\[{\\][\s\S]*)`),
 		`${1}"<redacted>"`,
 	},
 	{regexp.MustCompile(`(?im)^(\s*key\s*=\s*)\S+`), "${1}<redacted>"},
@@ -86,10 +88,24 @@ var credentialField = regexp.MustCompile(`(?i)^[a-z0-9_.]*(?:key|token|secret|pa
 // and which would otherwise sit between a field's name and its value.
 var ansiEscape = regexp.MustCompile(`\x1b\[[0-9;?]*[A-Za-z]`)
 
+// asciiEscape is a JSON escape of a printable ASCII character.
+var asciiEscape = regexp.MustCompile(`\\u00[2-7][0-9a-fA-F]`)
+
 // redactText replaces every credential secretPatterns finds in plain text, its terminal
 // sequences removed first.
 func redactText(s string) string {
 	s = ansiEscape.ReplaceAllString(s, "")
+
+	// A PRINTABLE CHARACTER WRITTEN AS AN ESCAPE is read as itself, so a name spelled
+	// "token" is the name it decodes to.
+	s = asciiEscape.ReplaceAllStringFunc(s, func(e string) string {
+		c, err := strconv.ParseUint(e[2:], 16, 8)
+		if err != nil {
+			return e
+		}
+
+		return string(rune(c))
+	})
 
 	for _, p := range secretPatterns {
 		s = p.re.ReplaceAllString(s, p.with)

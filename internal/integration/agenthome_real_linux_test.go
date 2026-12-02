@@ -1050,8 +1050,8 @@ func serveControl(t *testing.T, dir string, guests map[string]*agentHomeGuest, s
 
 		for _, e := range entries {
 			n := e.Name()
-			// A NUMBER ALREADY SERVED is taken too, to be answered that it was, rather than
-			// left for its client to read the earlier answer as its own.
+			// A NUMBER ALREADY SERVED is taken too, to be recorded as refused and removed,
+			// never answered, so the answer its first request was given stays as it was.
 			if requestName.MatchString(n) {
 				pending = append(pending, n)
 			}
