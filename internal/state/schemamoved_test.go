@@ -21,6 +21,7 @@ var undoWorkspaceConversation = []string{
 	`DROP INDEX workspaces_open_conversation_idx`,
 	`DROP INDEX workspaces_conversation_idx`,
 	`ALTER TABLE workspaces DROP COLUMN conversation_home`,
+	`ALTER TABLE workspaces DROP COLUMN resume_home`,
 	`ALTER TABLE workspaces DROP COLUMN conversation`,
 	`ALTER TABLE workspaces DROP COLUMN conversation_resumed`,
 	`ALTER TABLE workspaces DROP COLUMN checkout_branch`,

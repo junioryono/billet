@@ -87,7 +87,7 @@ func TestAConversationIsResumedOnlyFromItsOwnersHome(t *testing.T) {
 	}
 
 	if printed, err := wsRun(t, env, "new", "--resume", conversation, "--name", "third"); err == nil ||
-		!strings.Contains(err.Error(), "this deployment gives workspaces none") {
+		!strings.Contains(err.Error(), "no longer gives its workspaces") {
 		t.Fatalf("ws new --resume of a conversation kept in a home no more given: %v\n%s", err, printed)
 	}
 

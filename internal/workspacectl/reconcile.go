@@ -926,20 +926,28 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 	return c.alloc.FinishStart(ctx, ws.ID, current.Epoch, cmp.ID)
 }
 
-// homeBackend is the backend of the home deliveries carry, empty for none.
+// homeBackend is the home deliveries carry, as a conversation's proof names it, empty for
+// none.
 func homeBackend(deliveries nodeapi.WorkspaceDeliveries) string {
 	for _, d := range deliveries {
-		if d.Kind == nodeapi.DeliveryHome && d.Home != nil {
-			return d.Home.Backend
+		if d.Kind != nodeapi.DeliveryHome || d.Home == nil {
+			continue
 		}
+
+		if d.Home.EFS != nil {
+			return HomeIdentity(d.Home.Backend, d.Home.EFS.Region, d.Home.EFS.FileSystem)
+		}
+
+		return HomeIdentity(d.Home.Backend, "", "")
 	}
 
 	return ""
 }
 
-// resumeOnlyWhereTold holds back a create that resumes a conversation from a process that
-// cannot be told to (#1037): one older than VersionHomes starts its agent on a
-// conversation of its own, the end of the one resumed. A start no host was handed is
+// resumeOnlyWhereTold holds back a create that resumes a conversation from a start that
+// cannot resume it (#1037): one in a home other than the one the conversation is kept in,
+// since the deployment's homes changed since the create, or through a process older than
+// VersionHomes, which starts its agent on a conversation of its own. A start no host was handed is
 // ended, saying why, before anything is fetched or minted for it. One a host already
 // took went to a process that could be told, since this check comes before every send,
 // so the process there now replaced it, and may hold a home key the start was given that
@@ -953,13 +961,25 @@ func (c *Controller) resumeOnlyWhereTold(ctx context.Context, ws workspace.Works
 		return false, nil
 	}
 
-	target, ok := c.wire.WorkspaceTargetOf(cmp.Node)
-	if !ok || target.Wire >= nodeapi.VersionHomes {
-		return false, nil
+	// THE HOME ITS CONVERSATION IS KEPT IN, which the deployment may give no more since the
+	// create: a start that would mount another, or none, never resumes it.
+	var why error
+
+	if have := configuredHome(c.cfg.Homes); have != ws.ResumeHome {
+		why = fmt.Errorf("workspace %s resumes a conversation kept in the %s home, and this deployment now gives "+
+			"workspaces %s", ws.ID, ws.ResumeHome, homesGiven(c.cfg.Homes))
 	}
 
-	why := fmt.Errorf("workspace %s resumes a conversation, and its host %s speaks wire %d, older than %d, so "+
-		"its agent could not be told to resume it", ws.ID, cmp.Node, target.Wire, nodeapi.VersionHomes)
+	if why == nil {
+		target, ok := c.wire.WorkspaceTargetOf(cmp.Node)
+		if !ok || target.Wire >= nodeapi.VersionHomes {
+			return false, nil
+		}
+
+		// THE OWNER IS TOLD WHY, never which host: the host is the log's.
+		why = fmt.Errorf("workspace %s resumes a conversation, and its host speaks wire %d, older than %d, so its "+
+			"agent could not be told to resume it", ws.ID, target.Wire, nodeapi.VersionHomes)
+	}
 
 	if cmp.Phase == workspace.PhasePlaced {
 		return true, c.endStart(ctx, cmp, why)
@@ -969,8 +989,8 @@ func (c *Controller) resumeOnlyWhereTold(ctx context.Context, ws workspace.Works
 	if !c.heldResumes[cmp.ID] {
 		c.heldResumes[cmp.ID] = true
 
-		c.log.Warn("a start that resumes a conversation is held: the process on its host is older than the one "+
-			"that took it", "compute", cmp.ID, "node", cmp.Node, "reason", why)
+		c.log.Warn("a start that resumes a conversation, already handed to its host, is held, never stopped "+
+			"through a process or a home that cannot settle it", "compute", cmp.ID, "node", cmp.Node, "reason", why)
 	}
 
 	return true, nil

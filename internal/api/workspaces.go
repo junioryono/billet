@@ -430,9 +430,13 @@ func (o *WorkspaceOps) unsaved(ctx context.Context, ws *workspace.Workspace) *Re
 			"removed: remove it with discard to lose whatever it holds, or suspend it to keep everything"}
 	}
 	// WHAT BRANCH IT CLAIMS IS RECORDED WHATEVER IT HOLDS, for a create that resumes its
-	// conversation (#1037).
+	// conversation (#1037), under a bound of its own, so the record never costs the
+	// removal its deadline.
+	recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), branchReadBound)
+	defer cancel()
+
 	//nolint:errcheck // the branch is an observation for a later create, and a record that fails decides nothing about this removal.
-	o.ws.SetCheckoutBranch(ctx, ws.ID, c.Branch)
+	o.ws.SetCheckoutBranch(recordCtx, ws.ID, c.Branch)
 
 	if len(c.Uncommitted)+c.UncommittedMore == 0 && len(c.Unpushed)+c.UnpushedMore == 0 {
 		return nil

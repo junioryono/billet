@@ -14,11 +14,13 @@
 -- that resumes the workspace's conversation, which its owner may override. Empty is no
 -- branch claimed (detached, never read, or a read that failed).
 --
--- conversation_home is the backend of the owner's home (cephfs or efs) that a launch or
--- fork of the workspace, accepted by its node, carried beside the conversation, so its
--- agent kept the conversation there rather than on the workspace's own disk: PERMISSION
--- FROM PROOF for a later create to resume it, and only while the deployment's homes are
--- that backend still. Empty is never proved.
+-- conversation_home is the owner's home that a launch or fork of the workspace, accepted
+-- by its node, carried beside the conversation, so its agent kept the conversation there
+-- rather than on the workspace's own disk: `cephfs`, or `efs:<region>/<file system>`.
+-- PERMISSION FROM PROOF for a later create to resume it, and only while the deployment's
+-- homes are that home still. Empty is never proved. resume_home is the home a create that
+-- resumes a conversation needs, the one its source proved: its start goes ahead only
+-- while the deployment gives that home, whenever it comes.
 --
 -- ONE OPEN WORKSPACE OF AN OWNER HOLDS A CONVERSATION. Two live agents on one
 -- conversation in one home would write one transcript from two places, so an open row
@@ -45,6 +47,10 @@ ALTER TABLE workspaces ADD COLUMN checkout_branch TEXT NOT NULL DEFAULT ''
 
 -- +billet:statement
 ALTER TABLE workspaces ADD COLUMN conversation_home TEXT NOT NULL DEFAULT ''
+-- +billet:end
+
+-- +billet:statement
+ALTER TABLE workspaces ADD COLUMN resume_home TEXT NOT NULL DEFAULT ''
 -- +billet:end
 
 -- +billet:statement

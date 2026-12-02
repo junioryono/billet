@@ -19,6 +19,10 @@ ALTER TABLE workspaces ADD COLUMN conversation_home text NOT NULL DEFAULT '';
 -- +billet:end
 
 -- +billet:statement
+ALTER TABLE workspaces ADD COLUMN resume_home text NOT NULL DEFAULT '';
+-- +billet:end
+
+-- +billet:statement
 CREATE INDEX workspaces_conversation_idx ON workspaces(owner_id, conversation);
 -- +billet:end
 

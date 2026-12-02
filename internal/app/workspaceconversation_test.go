@@ -10,9 +10,17 @@ import (
 
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/github"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/workspace"
 	"github.com/junioryono/billet/internal/workspacectl"
+)
+
+// The EFS file system the fake homes deliver, and the home a conversation kept there is.
+const (
+	fakeEFSRegion     = "us-west-2"
+	fakeEFSFileSystem = "fs-0123456789abcdef0"
+	fakeEFSHome       = config.HomesEFS + ":" + fakeEFSRegion + "/" + fakeEFSFileSystem
 )
 
 // renamedAccess is grantedAccess whose proof names the repository by an id a test sets: a
@@ -22,6 +30,26 @@ type renamedAccess struct {
 
 	mu                       sync.Mutex
 	repository, organisation int64
+	// mints counts the repository tokens minted, by workspace id.
+	mints map[string]int
+}
+
+func (r *renamedAccess) Mint(ctx context.Context, ws workspace.Workspace) (github.RepositoryToken, error) {
+	r.mu.Lock()
+	if r.mints == nil {
+		r.mints = map[string]int{}
+	}
+	r.mints[ws.ID]++
+	r.mu.Unlock()
+
+	return r.grantedAccess.Mint(ctx, ws)
+}
+
+func (r *renamedAccess) minted(id string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	return r.mints[id]
 }
 
 func (r *renamedAccess) ProveNewOwner(context.Context, string, string, string) (alloc.ProvedOwner, error) {
@@ -55,13 +83,26 @@ func conversationController(t *testing.T, access *renamedAccess) (*workspacectl.
 ) {
 	t.Helper()
 
-	clock := &tokenClock{t: time.Date(2026, 12, 2, 9, 0, 0, 0, time.UTC)}
+	ctl, a, wire, _ := conversationControllerOf(t, access)
 
-	ctl, a, wire, _, _ := controllerOnLedger(t, &config.WorkspacesConfig{GoldenImages: []string{"img"},
+	return ctl, a, wire
+}
+
+// conversationControllerOf is conversationController and the configuration it reads,
+// which a test may change between passes as an operator's restart would.
+func conversationControllerOf(t *testing.T, access *renamedAccess) (*workspacectl.Controller, *alloc.Allocator,
+	*scriptedWire, *config.WorkspacesConfig,
+) {
+	t.Helper()
+
+	clock := &tokenClock{t: time.Date(2026, 12, 2, 9, 0, 0, 0, time.UTC)}
+	cfg := &config.WorkspacesConfig{GoldenImages: []string{"img"},
 		Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{}}},
-		Homes:   &config.HomesConfig{Backend: config.HomesEFS}},
-		workspacectl.WithClock(clock.now), workspacectl.WithHomes(&fakeHomes{clock: clock}),
-		workspacectl.WithWriteAccess(access))
+		Homes: &config.HomesConfig{Backend: config.HomesEFS, EFS: &config.EFSHomesConfig{Region: fakeEFSRegion,
+			FileSystemID: fakeEFSFileSystem}}}
+
+	ctl, a, wire, _, _ := controllerOnLedger(t, cfg, workspacectl.WithClock(clock.now),
+		workspacectl.WithHomes(&fakeHomes{clock: clock}), workspacectl.WithWriteAccess(access))
 
 	registerAt(t, a, wire, nodeapi.Version)
 
@@ -70,7 +111,7 @@ func conversationController(t *testing.T, access *renamedAccess) (*workspacectl.
 	wire.homes = []string{config.HomesEFS}
 	wire.mu.Unlock()
 
-	return ctl, a, wire
+	return ctl, a, wire, cfg
 }
 
 // registerAt registers the scripted node again in the ledger at version, which placement
@@ -136,7 +177,7 @@ func TestAResumeIsTheAskersOwnConversationInItsOwnRepository(t *testing.T) {
 			got.AgentConversation, got.AgentResume, got.Name, first.Conversation)
 	}
 
-	if row := workspaceRow(t, a, first.ID); row.ConversationHome != config.HomesEFS {
+	if row := workspaceRow(t, a, first.ID); row.ConversationHome != fakeEFSHome {
 		t.Fatal("a start that carried its owner's home did not record its conversation kept there")
 	}
 
@@ -295,7 +336,7 @@ func TestAConversationKeptInAnotherBackendsHomeIsNotResumed(t *testing.T) {
 
 	_, err := ctl.Create(ctx, workspacectl.CreateRequest{Owner: "octocat", Name: "resumed", By: "octocat",
 		GoldenID: first.GoldenID, OwnerID: provedOctocat.User, Resume: first.Conversation, Ref: "main"})
-	if !errors.Is(err, workspacectl.ErrConversationNotKept) || !strings.Contains(err.Error(), "kept in a cephfs home") {
+	if !errors.Is(err, workspacectl.ErrConversationElsewhere) || !strings.Contains(err.Error(), "kept in the cephfs home") {
 		t.Fatalf("a resume of a conversation kept in another backend's home answered %v", err)
 	}
 }
@@ -399,6 +440,131 @@ func TestAResumeIsNeverSentWhereItsAgentCannotBeTold(t *testing.T) {
 
 	if got, err := a.WorkspaceCompute(ctx, taken.CurrentCompute); err != nil || got.Phase != workspace.PhaseLaunching {
 		t.Fatalf("the taken start's compute is %s (%v), want it held launching", got.Phase, err)
+	}
+}
+
+// A RESUMED CREATE STARTS ONLY IN THE HOME ITS CONVERSATION IS KEPT IN (#1037): its
+// deployment's homes changed after the create (here, another EFS file system, as a
+// controller restarted on another configuration), so its start is ended before anything
+// is minted or sent, saying why and naming no host.
+func TestAResumedCreateStartsOnlyInTheHomeItsConversationIsKeptIn(t *testing.T) {
+	t.Parallel()
+
+	ctl, a, wire, cfg := conversationControllerOf(t, &renamedAccess{})
+	ctx := t.Context()
+
+	first := createdWorkspace(t, ctl, a, "first")
+	passes(t, ctl, 2)
+	removeWorkspace(t, ctl, a, first.ID)
+
+	resumed, err := ctl.Create(ctx, workspacectl.CreateRequest{Owner: "octocat", Name: "resumed", By: "octocat",
+		GoldenID: first.GoldenID, OwnerID: provedOctocat.User, Resume: first.Conversation, Ref: "main"})
+	if err != nil {
+		t.Fatalf("Create resuming: %v", err)
+	}
+
+	if resumed.ResumeHome != fakeEFSHome {
+		t.Fatalf("the resume needs the home %q, want %q", resumed.ResumeHome, fakeEFSHome)
+	}
+
+	cfg.Homes.EFS.FileSystemID = "fs-0fedcba9876543210"
+
+	before := wire.count(nodeapi.CommandWorkspaceLaunch)
+
+	passes(t, ctl, 2)
+
+	if got := wire.count(nodeapi.CommandWorkspaceLaunch); got != before {
+		t.Fatalf("a resume whose home the deployment no longer gives was sent (%d launches)", got-before)
+	}
+
+	cmp, err := a.WorkspaceCompute(ctx, resumed.CurrentCompute)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if cmp.Phase != workspace.PhaseRefused || !strings.Contains(cmp.Detail, "now gives workspaces") ||
+		strings.Contains(cmp.Detail, ctlNode) {
+		t.Fatalf("the resume's compute is %s (%q), want refused for its home, naming no host", cmp.Phase, cmp.Detail)
+	}
+}
+
+// THE PROCESS READ WHERE THE START IS BUILT DECIDES IT (#1037): one that went older
+// between the pass's first read and the one the start is built from holds the start, with
+// nothing minted, made or sent, for the next pass to judge.
+func TestAResumedStartHoldsForAProcessThatWentOlderInItsPass(t *testing.T) {
+	t.Parallel()
+
+	access := &renamedAccess{}
+	ctl, a, wire := conversationController(t, access)
+	ctx := t.Context()
+
+	first := createdWorkspace(t, ctl, a, "first")
+	passes(t, ctl, 2)
+	removeWorkspace(t, ctl, a, first.ID)
+
+	resumed, err := ctl.Create(ctx, workspacectl.CreateRequest{Owner: "octocat", Name: "resumed", By: "octocat",
+		GoldenID: first.GoldenID, OwnerID: provedOctocat.User, Resume: first.Conversation, Ref: "main"})
+	if err != nil {
+		t.Fatalf("Create resuming: %v", err)
+	}
+
+	launches := wire.count(nodeapi.CommandWorkspaceLaunch)
+
+	// EVERY READ OF ONE PASS BUT THE FIRST SAYS THE PROCESS IS OLDER.
+	wire.mu.Lock()
+	wire.wireReads = []int{nodeapi.Version, nodeapi.VersionHomes - 1, nodeapi.VersionHomes - 1,
+		nodeapi.VersionHomes - 1, nodeapi.VersionHomes - 1}
+	wire.mu.Unlock()
+
+	if err := ctl.Pass(ctx); err != nil {
+		t.Logf("the pass reported: %v", err)
+	}
+
+	if got := wire.count(nodeapi.CommandWorkspaceLaunch); got != launches {
+		t.Fatalf("a start whose process went older in its pass was sent (%d launches)", got-launches)
+	}
+
+	if cmp, err := a.WorkspaceCompute(ctx, resumed.CurrentCompute); err != nil || cmp.Phase != workspace.PhasePlaced {
+		t.Fatalf("the start's compute is %s (%v), want it still placed, held", cmp.Phase, err)
+	}
+
+	if got := wire.homesSent(nodeapi.CommandWorkspaceLaunch); len(got) != 1 {
+		t.Fatalf("homes were sent with %d launches, want only the first workspace's", len(got))
+	}
+
+	// NOTHING MINTED FOR IT: the hold comes before its token.
+	if n := access.minted(resumed.ID); n != 0 {
+		t.Fatalf("a start held for a process that went older in its pass minted %d tokens", n)
+	}
+}
+
+// A SUSPENDED WORKSPACE'S RESUME RESTORES THE AGENT IT RAN, and is told no conversation
+// (#1037): its guest starts no agent, and an id sent would claim a start that never was.
+func TestASuspendedWorkspacesResumeCarriesNoConversation(t *testing.T) {
+	t.Parallel()
+
+	ctl, a, wire := conversationController(t, &renamedAccess{})
+	ctx := t.Context()
+
+	ws := createdWorkspace(t, ctl, a, "suspended")
+	passes(t, ctl, 2)
+
+	if err := ctl.Request(ctx, ws.ID, workspace.RequestSuspend, "test"); err != nil {
+		t.Fatalf("request a suspend: %v", err)
+	}
+
+	passes(t, ctl, 3)
+
+	if err := ctl.Request(ctx, ws.ID, workspace.RequestResume, "test"); err != nil {
+		t.Fatalf("request a resume: %v", err)
+	}
+
+	passes(t, ctl, 3)
+
+	if got := lastStart(t, wire, nodeapi.CommandWorkspaceResume); got.AgentConversation != "" || got.AgentResume ||
+		got.Name != "suspended" {
+		t.Fatalf("a suspended workspace's resume carried conversation %q (resume %t) beside %q; want none",
+			got.AgentConversation, got.AgentResume, got.Name)
 	}
 }
 

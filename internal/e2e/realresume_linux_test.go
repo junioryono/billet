@@ -52,7 +52,6 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 		given       = map[string]agentauth.Owner{}
 		provisioner *ceph.Homes
 		signedOut   bool
-		lastShell   *homeShell
 	)
 
 	octocat := agentauth.Owner{Org: 9919, User: homeOwnerIDs["octocat"]}
@@ -69,8 +68,13 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Minute)
 		defer cancel()
 
-		// A LOGIN NOT REVOKED IS SAID, whatever else failed: the sign-out ran in a cleanup of
-		// its own, while the newest guest's terminal was still open.
+		// THE LOGIN MADE FOR THE RUN IS REVOKED BEFORE ANYTHING IS TORN DOWN, from a guest still
+		// running, through a terminal of its own whose lifetime is this cleanup's, whatever
+		// failed above; one that cannot be revoked is said.
+		if !signedOut && current != nil {
+			signedOut = signOutFrom(t, ctx, current, computes)
+		}
+
 		if !signedOut {
 			t.Errorf("cleanup: the run's sign-in may still be live; revoke its session at claude.ai")
 		}
@@ -96,7 +100,14 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 			env.purgeTrashed(t, ctx, provider.InstanceName(c))
 		}
 
-		for _, v := range volumes {
+		// A CHECKOUT ONLY ONCE ITS COMPUTE IS PROVED GONE, never one a VMM may still use.
+		for i, v := range volumes {
+			if !settled[computes[i]] {
+				t.Errorf("cleanup: the checkout %s is left: its compute %s is not proved gone", v, computes[i])
+
+				continue
+			}
+
 			env.tidy(t, ctx, "rm", env.ceph.CachePool+"/"+v)
 			env.purgeTrashed(t, ctx, v)
 		}
@@ -211,20 +222,6 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 		})
 
 		sh := openHomeShell(t, s.provider, provider.InstanceName(workspaceIn(t, s, ws.ID).CurrentCompute))
-		lastShell = sh
-
-		// THE LOGIN MADE FOR THE RUN IS REVOKED BEFORE THIS TERMINAL CLOSES, from the newest
-		// guest, whatever failed: registered after the terminal's own close, so it runs first,
-		// and alone, so a failure here stops no teardown.
-		t.Cleanup(func() {
-			if signedOut || lastShell != sh {
-				return
-			}
-
-			out, status := sh.run(t, signOut)
-			signedOut = status == "0"
-			t.Logf("cleanup: the agent's sign-out answered %s: %s", status, out)
-		})
 
 		// THE AGENT'S UNIT REPORTS ACTIVE ONCE ITS SESSION HAS STAYED UP, about 10 s.
 		waitUntilWithin(t, 2*time.Minute, "workspace "+ws.Name+"'s agent to run", func() bool {
@@ -318,13 +315,23 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 			"' </dev/null 2>&1 | tail -c 400")
 	}
 
-	// THE CONVERSATION CONTINUES IN B: it recalls what only A was told.
-	if out, status := claudeIn("--resume "+conversation, "Reply with only the word I asked you to remember."); status != "0" ||
-		!strings.Contains(out, marker) {
-		t.Errorf("the resumed conversation in B did not recall %s (%s): %s", marker, status, out)
-	} else {
-		t.Logf("MEASURED: B recalled A's word: %s", out)
+	// THE CONVERSATION CONTINUES IN B'S OWN AGENT, the one its unit started in its
+	// checkout from the home: asked in its tmux session, it recalls what only A was told.
+	const agentTmux = "sudo -u runner tmux -S /run/billet/agent/tmux.sock "
+	if _, status := shB.run(t, agentTmux+"send-keys -t =billet-agent -l 'Reply with only the word I asked you "+
+		"to remember.' && "+agentTmux+"send-keys -t =billet-agent Enter"); status != "0" {
+		t.Fatalf("could not ask B's agent (%s)", status)
 	}
+
+	// ITS ANSWER IS WHAT FOLLOWS THE QUESTION in the pane, never the word A was told.
+	waitUntilWithin(t, 3*time.Minute, "B's agent to recall A's word", func() bool {
+		pane, status := shB.run(t, agentTmux+"capture-pane -p -t =billet-agent -S -200")
+		asked := strings.LastIndex(pane, "Reply with only the word")
+
+		return status == "0" && asked >= 0 && strings.Contains(pane[asked:], marker)
+	})
+
+	t.Logf("MEASURED: B's own agent recalled A's word %s", marker)
 
 	// WHAT THE AGENT DOES WITH AN ID IT HOLDS, AN ID IT DOES NOT, AND A SECOND AGENT ON ONE
 	// CONVERSATION, each its own print run in B, bounded, recorded as measured.
@@ -360,4 +367,28 @@ func mustCheckoutDir(t *testing.T, repository string) string {
 	}
 
 	return dir
+}
+
+// signOutFrom signs the run's agent out from the newest of computes whose guest still
+// runs, through a terminal that lasts as long as ctx, and says whether it did.
+func signOutFrom(t *testing.T, ctx context.Context, p provider.Provider, computes []string) bool {
+	t.Helper()
+
+	for i := len(computes) - 1; i >= 0; i-- {
+		instance := provider.InstanceName(computes[i])
+
+		if _, found, err := p.Find(ctx, instance); err != nil || !found {
+			continue
+		}
+
+		sh := openHomeShellIn(t, ctx, p, instance)
+
+		out, status := sh.run(t, "sudo -u runner env CLAUDE_CONFIG_DIR=/var/lib/billet/home/claude "+
+			"timeout 60 /usr/local/bin/claude auth logout </dev/null")
+		t.Logf("cleanup: the agent's sign-out from %s answered %s: %s", instance, status, out)
+
+		return status == "0"
+	}
+
+	return false
 }

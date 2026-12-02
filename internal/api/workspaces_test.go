@@ -59,9 +59,10 @@ func (f *fakeWorkspaces) SetCheckoutBranch(ctx context.Context, id, branch strin
 	return nil
 }
 
-func (f *fakeWorkspaces) Checkout(ctx context.Context, _ workspace.Workspace) (api.Checkout, error) {
+func (f *fakeWorkspaces) Checkout(ctx context.Context, ws workspace.Workspace) (api.Checkout, error) {
 	f.mu.Lock()
 	f.checkouts++
+	f.events = append(f.events, "checkout "+ws.ID)
 	hang := f.hang
 	f.mu.Unlock()
 
@@ -564,9 +565,17 @@ func TestADiscardRecordsTheBranchItsGuestClaims(t *testing.T) {
 					ws.branches, tc.reads, tc.branches)
 			}
 
-			// THE REMOVAL IS RECORDED BEFORE ITS BRANCH IS ASKED.
-			if len(ws.events) == 0 || ws.events[0] != "remove "+wsID(1) {
-				t.Fatalf("the discard recorded %q; want its removal first", ws.events)
+			// THE REMOVAL IS RECORDED BEFORE ITS BRANCH IS ASKED, and the branch after.
+			want := []string{"remove " + wsID(1)}
+			if tc.reads > 0 {
+				want = append(want, "checkout "+wsID(1))
+			}
+			if len(tc.branches) > 0 {
+				want = append(want, "branch "+wsID(1))
+			}
+
+			if !slices.Equal(ws.events, want) {
+				t.Fatalf("the discard did %q; want %q", ws.events, want)
 			}
 		})
 	}
@@ -588,8 +597,9 @@ func TestADiscardWaitsOnItsBranchNoLongerThanItsBound(t *testing.T) {
 		t.Fatalf("the discard answered %d: %s", code, body)
 	}
 
-	if took := time.Since(start); took > 10*time.Second {
-		t.Fatalf("a discard whose guest never answered took %s", took)
+	// ITS BOUND, AND ITS RECORD'S, AND LITTLE MORE: the read is never waited on past it.
+	if took := time.Since(start); took > 3500*time.Millisecond {
+		t.Fatalf("a discard whose guest never answered took %s, past its bound", took)
 	}
 
 	if !slices.Equal(ws.branches, []string{wsID(1) + " "}) || len(ws.requests) != 1 {

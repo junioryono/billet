@@ -284,6 +284,9 @@ type CreateRequest struct {
 	// newest of their workspaces that held it; Repository, when given, must be the same.
 	Resume string
 
+	// resumeHome is the home the resumed conversation is kept in, which the create needs.
+	resumeHome string
+
 	// resumedRepository and resumedOrganisation are GitHub's ids for the repository and the
 	// organisation the resumed conversation's workspace was of, which the new proof must
 	// name again: a name renamed and given to another is not the conversation's.
@@ -296,10 +299,14 @@ type CreateRequest struct {
 var ErrConversationUnknown = errors.New("workspacectl: none of your workspaces held that conversation")
 
 // ErrConversationNotKept is a create that resumes a conversation no workspace of its
-// owner's proved it kept in their home, or kept in a home of a backend the deployment
-// gives no more: one kept on a workspace's own disk ended with it.
+// owner's proved it kept in their home: one kept on a workspace's own disk ended with it.
 var ErrConversationNotKept = errors.New("workspacectl: this conversation was never proved kept in your home, " +
 	"so it may have been on its workspace's own disk, which ended with it")
+
+// ErrConversationElsewhere is a create that resumes a conversation kept in a home the
+// deployment no longer gives its workspaces: another home holds no such conversation.
+var ErrConversationElsewhere = errors.New("workspacectl: this conversation is kept in a home this deployment " +
+	"no longer gives its workspaces")
 
 // homesGiven says what homes a deployment gives its workspaces, in words.
 func homesGiven(h *config.HomesConfig) string {
@@ -307,7 +314,32 @@ func homesGiven(h *config.HomesConfig) string {
 		return "none"
 	}
 
-	return h.Backend + " homes"
+	return "the " + configuredHome(h) + " home"
+}
+
+// HomeIdentity is a home as a conversation's proof names it (#1037): its backend, and for
+// EFS its file system, which the control plane names in the delivery. A CephFS home is
+// named by its node's node.ceph.homes, which the control plane does not see, and every
+// node of a deployment names the one volume an owner's home is on, so its backend is its
+// name here.
+func HomeIdentity(backend, region, fileSystem string) string {
+	if backend == config.HomesEFS {
+		return config.HomesEFS + ":" + region + "/" + fileSystem
+	}
+
+	return backend
+}
+
+// configuredHome is the home the deployment gives its workspaces now, empty for none.
+func configuredHome(h *config.HomesConfig) string {
+	switch {
+	case h == nil:
+		return ""
+	case h.Backend == config.HomesEFS && h.EFS != nil:
+		return HomeIdentity(h.Backend, h.EFS.Region, h.EFS.FileSystemID)
+	default:
+		return HomeIdentity(h.Backend, "", "")
+	}
 }
 
 // resumeWire is the oldest node wire a create resuming a conversation may be placed on,
@@ -362,12 +394,13 @@ func (c *Requests) resumeFrom(ctx context.Context, req *CreateRequest) error {
 	switch {
 	case kept == nil:
 		return fmt.Errorf("%w: %w (workspace %s)", alloc.ErrWorkspaceRefused, ErrConversationNotKept, latest.Name)
-	case c.cfg.Homes == nil || c.cfg.Homes.Backend != kept.ConversationHome:
-		return fmt.Errorf("%w: %w: it was kept in a %s home, and this deployment gives workspaces %s",
-			alloc.ErrWorkspaceRefused, ErrConversationNotKept, kept.ConversationHome, homesGiven(c.cfg.Homes))
+	case configuredHome(c.cfg.Homes) != kept.ConversationHome:
+		return fmt.Errorf("%w: %w: it is kept in the %s home, and this deployment gives workspaces %s",
+			alloc.ErrWorkspaceRefused, ErrConversationElsewhere, kept.ConversationHome, homesGiven(c.cfg.Homes))
 	}
 
 	newest := kept
+	req.resumeHome = kept.ConversationHome
 
 	req.resumedRepository, req.resumedOrganisation = newest.RepositoryID, newest.OrganisationID
 
@@ -540,6 +573,7 @@ func (c *Requests) Create(ctx context.Context, req CreateRequest) (workspace.Wor
 		Repository: req.Repository, RepositoryID: proved.Repository, Name: req.Name, GoldenID: req.GoldenID,
 		CreatedBy: req.By, MaxPerOwner: c.cfg.MaxPerOwner, Network: network, Ref: req.Ref,
 		Conversation: req.Resume, ConversationResumed: req.Resume != "", MinWire: resumeWire(req.Resume),
+		ResumeHome: req.resumeHome,
 	})
 
 	return ws, err

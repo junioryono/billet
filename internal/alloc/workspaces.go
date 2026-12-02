@@ -126,6 +126,9 @@ type CreateRequest struct {
 	// hold. Empty is a new one, made in the create's transaction.
 	Conversation        string
 	ConversationResumed bool
+	// ResumeHome is the home a create that resumes a conversation needs, its source's
+	// proof of where the conversation is kept (#1037).
+	ResumeHome string
 	// MinWire is the oldest node wire the workspace may be placed on, beyond what every
 	// workspace needs: a resumed conversation's agent is told of it only from
 	// VersionHomes (#1037). Zero adds nothing.
@@ -329,6 +332,7 @@ func (a *Allocator) createWorkspaceTx(ctx context.Context, tx *sql.Tx, req Creat
 			ForkedFrom: req.ForkedFrom, ForkView: req.View, Branch: req.Branch,
 			CreatedBy: req.CreatedBy, CreatedAt: now, UpdatedAt: now, Ref: req.Ref,
 			Conversation: req.Conversation, ConversationResumed: req.ConversationResumed,
+			ResumeHome: req.ResumeHome,
 		}
 
 		// A CREATE'S CHECKOUT IS CLONED; A FORK'S IS ITS SOURCE'S COPY (#1150).
@@ -344,6 +348,7 @@ func (a *Allocator) createWorkspaceTx(ctx context.Context, tx *sql.Tx, req Creat
 			OwnerID: ws.OwnerID, OrganisationID: ws.OrganisationID, RepositoryID: ws.RepositoryID,
 			Network: ws.Network, Ref: ws.Ref, CloneState: string(ws.Clone),
 			Conversation: ws.Conversation, ConversationResumed: boolInt(ws.ConversationResumed),
+			ResumeHome: ws.ResumeHome,
 		}); err != nil {
 			return fmt.Errorf("alloc: record workspace %s: %w", ws.Name, err)
 		}
@@ -2388,7 +2393,7 @@ func workspaceFrom(r ledgerdb.Workspace) workspace.Workspace {
 		Ref:            r.Ref, Clone: workspace.CloneState(r.CloneState),
 		CloneRefusal: workspace.CloneRefusal(r.CloneRefusal),
 		Conversation: r.Conversation, ConversationResumed: r.ConversationResumed == 1,
-		CheckoutBranch: r.CheckoutBranch, ConversationHome: r.ConversationHome,
+		CheckoutBranch: r.CheckoutBranch, ConversationHome: r.ConversationHome, ResumeHome: r.ResumeHome,
 	}
 }
 

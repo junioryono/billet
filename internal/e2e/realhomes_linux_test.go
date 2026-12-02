@@ -105,14 +105,22 @@ func (g *homeShell) shown(text string) string {
 func openHomeShell(t *testing.T, p provider.Provider, instance string) *homeShell {
 	t.Helper()
 
+	return openHomeShellIn(t, t.Context(), p, instance)
+}
+
+// openHomeShellIn is openHomeShell for as long as ctx lasts, which a cleanup chooses past
+// the test's own context.
+func openHomeShellIn(t *testing.T, ctx context.Context, p provider.Provider, instance string) *homeShell {
+	t.Helper()
+
 	fc, ok := p.(*firecracker.Provider)
 	if !ok {
 		t.Fatalf("the stack's provider is %T, not Firecracker's", p)
 	}
 
 	planeEnd, nodeEnd := net.Pipe()
-	plane := mux.Open(t.Context(), planeEnd, mux.Options{})
-	nodeSide := mux.Accept(t.Context(), nodeEnd, mux.Options{},
+	plane := mux.Open(ctx, planeEnd, mux.Options{})
+	nodeSide := mux.Accept(ctx, nodeEnd, mux.Options{},
 		func(ctx context.Context, _ []byte) (io.ReadWriteCloser, error) {
 			return fc.DialGuest(ctx, instance, guestattach.Port)
 		})
@@ -125,7 +133,7 @@ func openHomeShell(t *testing.T, p provider.Provider, instance string) *homeShel
 	deadline := time.Now().Add(3 * time.Minute)
 
 	for {
-		stream, err := plane.Open(t.Context(), []byte("terminal"))
+		stream, err := plane.Open(ctx, []byte("terminal"))
 		if err == nil {
 			if err := relay.WriteFrame(stream, relay.KindResize, relay.ResizePayload(50, 200)); err != nil {
 				t.Fatalf("size the terminal: %v", err)

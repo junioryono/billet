@@ -171,6 +171,16 @@ func create(ctx context.Context, env cli.Env, args []string) error {
 		return err
 	}
 
+	// A --resume GIVEN EMPTY, as an unset variable gives it, is a mistake, never a new
+	// conversation.
+	resumeGiven := false
+
+	fs.Visit(func(f *flag.Flag) { resumeGiven = resumeGiven || f.Name == "resume" })
+
+	if resumeGiven && *resume == "" {
+		return errors.New("--resume names a conversation, and it was given empty")
+	}
+
 	if (*repository == "" && *resume == "") || *name == "" {
 		return errors.New("usage: billet ws new --repository OWNER/NAME --name NAME [--golden ID] [--ref REF] " +
 			"[--wait], or billet ws new --resume CONVERSATION --name NAME [--repository OWNER/NAME] [--ref REF] " +
