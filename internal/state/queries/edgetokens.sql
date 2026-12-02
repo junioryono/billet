@@ -54,6 +54,22 @@ SELECT token_id, access_expires_at, client_id, client_name, redirect_origin, gra
   FROM edge_tokens
  WHERE token_id = @token_id;
 
+-- name: ReadEdgeTokensByID :many
+-- The grants of a batch of public ids, in one statement whatever the batch's size
+-- (#1114): the watch's reconciliation of the tokens requests are using. The caller
+-- packs the ids end to end (internal/alloc packEdgeIDs: each 32 characters), and
+-- the recursive list cuts one off the front at each step, as RetireJobDetail's
+-- does; an id that names no grant answers no row.
+WITH RECURSIVE ids (id, rest) AS (
+    SELECT SUBSTR(CAST(@packed AS TEXT), 1, 32), SUBSTR(CAST(@packed AS TEXT), 33)
+    UNION ALL
+    SELECT SUBSTR(rest, 1, 32), SUBSTR(rest, 33) FROM ids WHERE rest != ''
+)
+SELECT token_id, access_expires_at, client_id, client_name, redirect_origin, grant_type, resource,
+       scope, subject, subject_id, display_name, created_at, expires_at, ended_at, ended_reason
+  FROM edge_tokens
+ WHERE token_id IN (SELECT id FROM ids);
+
 -- name: RotateEdgeToken :execrows
 -- Replaces both tokens of a standing grant, fenced on the refresh token the
 -- rotation was asked with: two rotations racing on one refresh token rotate once,

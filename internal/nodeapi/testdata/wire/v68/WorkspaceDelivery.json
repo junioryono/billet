@@ -15,12 +15,5 @@
         }
       }
     ]
-  },
-  "home": {
-    "backend": "WorkspaceDelivery.home.backend",
-    "owner": {
-      "org": 2035784743,
-      "user": 1879623324
-    }
   }
 }

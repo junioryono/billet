@@ -1,0 +1,19 @@
+{
+  "kind": "WorkspaceDelivery.kind",
+  "repository": "WorkspaceDelivery.repository",
+  "token": "WorkspaceDelivery.token",
+  "expires_at": "2031-04-07T05:42:12Z",
+  "secrets": {
+    "epoch": 792957851,
+    "sequence": 1797474653,
+    "entries": [
+      {
+        "target": "WorkspaceDelivery.secrets.entries[0].target",
+        "name": "WorkspaceDelivery.secrets.entries[0].name",
+        "value": {
+          "b": "V29ya3NwYWNlRGVsaXZlcnkuc2VjcmV0cy5lbnRyaWVzWzBdLnZhbHVlLmI="
+        }
+      }
+    ]
+  }
+}

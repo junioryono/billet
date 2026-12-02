@@ -535,6 +535,80 @@ func (q *Queries) ReadEdgeTokenByRefresh(ctx context.Context, refreshHash string
 	return i, err
 }
 
+const readEdgeTokensByID = `-- name: ReadEdgeTokensByID :many
+WITH RECURSIVE ids (id, rest) AS (
+    SELECT SUBSTR(CAST($1 AS TEXT), 1, 32), SUBSTR(CAST($1 AS TEXT), 33)
+    UNION ALL
+    SELECT SUBSTR(rest, 1, 32), SUBSTR(rest, 33) FROM ids WHERE rest != ''
+)
+SELECT token_id, access_expires_at, client_id, client_name, redirect_origin, grant_type, resource,
+       scope, subject, subject_id, display_name, created_at, expires_at, ended_at, ended_reason
+  FROM edge_tokens
+ WHERE token_id IN (SELECT id FROM ids)
+`
+
+type ReadEdgeTokensByIDRow struct {
+	TokenID         string
+	AccessExpiresAt string
+	ClientID        string
+	ClientName      string
+	RedirectOrigin  string
+	GrantType       string
+	Resource        string
+	Scope           string
+	Subject         string
+	SubjectID       string
+	DisplayName     string
+	CreatedAt       string
+	ExpiresAt       string
+	EndedAt         string
+	EndedReason     string
+}
+
+// The grants of a batch of public ids, in one statement whatever the batch's size
+// (#1114): the watch's reconciliation of the tokens requests are using. The caller
+// packs the ids end to end (internal/alloc packEdgeIDs: each 32 characters), and
+// the recursive list cuts one off the front at each step, as RetireJobDetail's
+// does; an id that names no grant answers no row.
+func (q *Queries) ReadEdgeTokensByID(ctx context.Context, packed string) ([]ReadEdgeTokensByIDRow, error) {
+	rows, err := q.db.QueryContext(ctx, readEdgeTokensByID, packed)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ReadEdgeTokensByIDRow
+	for rows.Next() {
+		var i ReadEdgeTokensByIDRow
+		if err := rows.Scan(
+			&i.TokenID,
+			&i.AccessExpiresAt,
+			&i.ClientID,
+			&i.ClientName,
+			&i.RedirectOrigin,
+			&i.GrantType,
+			&i.Resource,
+			&i.Scope,
+			&i.Subject,
+			&i.SubjectID,
+			&i.DisplayName,
+			&i.CreatedAt,
+			&i.ExpiresAt,
+			&i.EndedAt,
+			&i.EndedReason,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const readRetiredEdgeToken = `-- name: ReadRetiredEdgeToken :one
 SELECT token_id FROM edge_token_retired WHERE refresh_hash = $1
 `

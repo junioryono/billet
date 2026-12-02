@@ -56,25 +56,15 @@
             }
           }
         ]
-      },
-      "home": {
-        "backend": "",
-        "owner": {
-          "org": 0,
-          "user": 0
-        }
       }
     }
   ],
-  "home": {
-    "backend": "",
-    "owner": {
-      "org": 0,
-      "user": 0
-    }
-  },
   "browser": {
     "session": "",
-    "identity": ""
+    "identity": "",
+    "profile": {
+      "size": 0,
+      "digest": ""
+    }
   }
 }

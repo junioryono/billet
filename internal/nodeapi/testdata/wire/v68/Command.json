@@ -231,31 +231,20 @@
               }
             }
           ]
-        },
-        "home": {
-          "backend": "Command.workspace.deliveries[0].home.backend",
-          "owner": {
-            "org": 981548621,
-            "user": 1693238214
-          }
         }
       }
     ],
-    "name": "Command.workspace.name",
-    "agent_conversation": "Command.workspace.agent_conversation",
-    "agent_resume": true,
-    "home": {
-      "backend": "Command.workspace.home.backend",
-      "owner": {
-        "org": 1930622849,
-        "user": 174005505
-      }
-    },
     "browser": {
       "session": "Command.workspace.browser.session",
       "identity": "Command.workspace.browser.identity",
       "learn": true,
-      "open": true
+      "open": true,
+      "profile": {
+        "size": 1825597008,
+        "digest": "Command.workspace.browser.profile.digest"
+      },
+      "launch": "Command.workspace.browser.launch",
+      "save_within_ms": 1406290299
     }
   }
 }

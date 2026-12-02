@@ -375,6 +375,9 @@ func (c *Controller) workspaces(ctx context.Context) error {
 		var err error
 
 		switch {
+		case ws.GuardedRemoval() && ws.State != workspace.StateDestroying:
+			// ITS OWNER'S REMOVAL WITHOUT DISCARD, begun only on a saved checkout (#1039).
+			err = c.removeSaved(ctx, *ws)
 		case ws.Request == workspace.RequestDestroy && ws.State != workspace.StateDestroying:
 			err = c.alloc.BeginDestroy(ctx, ws.ID, ws.Epoch)
 		case ws.State == workspace.StateDestroying:
@@ -672,7 +675,12 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 	// A SUSPENDING WORKSPACE'S VMM IS THE SUSPEND'S TO PROVE GONE: its generation is
 	// made eligible by the proof the suspend's own answer carries, and an absence
 	// proved here would invalidate a generation written but not yet acknowledged.
-	if cmp.Phase == workspace.PhaseRunning && ws.State != workspace.StateSuspending {
+	// AND A GUARDED REMOVAL'S VMM IS ITS REMOVAL'S TO PROVE GONE (#1039): its node answers
+	// whether it stopped it on a saved checkout, which an absence proved here would record
+	// as a VMM ended for no reason, the workspace then needing recovery. (Presence asks only
+	// a node registered here, as the removal does; a host that never comes back is ended by
+	// an operator's assertion, as any workspace's is.)
+	if cmp.Phase == workspace.PhaseRunning && ws.State != workspace.StateSuspending && !ws.GuardedRemoval() {
 		if gone, err := c.Presence(ctx, cmp); err != nil || gone {
 			return err
 		}
@@ -720,26 +728,11 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 		return c.endStart(ctx, cmp, fmt.Errorf("workspace %s cannot be started: %w", ws.ID, err))
 	}
 
-	// ITS OWNER'S HOME, WHERE THE CONFIGURATION GIVES ONE, OR NO START (#513): a home is
-	// named by GitHub's ids, so a workspace whose owner's were never recorded has none, and
-	// a workspace never starts without its home.
-	home := homeDelivery(c.homesBackend, ws)
-	if c.homesBackend != "" && home == nil {
-		return c.endStart(ctx, cmp, fmt.Errorf("workspace %s cannot be started: its owner was never recorded by "+
-			"GitHub's ids, and a workspace's home is named by them", ws.ID))
-	}
-
 	body := nodeapi.WorkspaceCommand{
 		Workspace: ws.ID, Volume: ws.Volume, Owner: ws.Owner, Organisation: ws.Organisation,
 		Repository: ws.Repository, Store: cmp.StoreID,
 		Network: &nodeapi.WorkspaceNetwork{Allow: network.Allow, PreviewPorts: network.PreviewPorts,
 			Previews: c.previewURLs(ws.ID, network.PreviewPorts)},
-	}
-
-	// THE AGENT'S START (#1151), at the wire that carries it: its Remote Control session
-	// titled by the workspace's name, on a new conversation.
-	if target, ok := c.wire.WorkspaceTargetOf(cmp.Node); ok && target.Wire >= nodeapi.VersionHomes {
-		body.Name = ws.Name
 	}
 
 	var kind nodeapi.CommandKind
@@ -822,11 +815,37 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 		deliveries = append(deliveries, *secrets)
 	}
 
+	// ITS OWNER'S HOME, MADE ONLY NOW (#513): a workspace never starts without it, so a
+	// home that cannot be made now holds the start, and one that can never be made ends it.
+	home, homeMade, ready, err := c.startHome(ctx, ws, cmp, target)
+
+	switch {
+	case err != nil && kind == nodeapi.CommandWorkspaceResume:
+		// A RESUME HOLDS ITS GENERATION, which ending it would leave claimed by a start
+		// that never ran: it waits, and goes on once its home can be made.
+		c.log.Warn("a resume waits: its owner's home cannot be given", "workspace", ws.ID, "compute", cmp.ID,
+			"reason", err)
+
+		return nil
+	case err != nil:
+		return c.endStart(ctx, cmp, err)
+	}
+
+	if !ready {
+		return nil
+	}
+
 	if home != nil {
-		deliveries = append(deliveries, nodeapi.WorkspaceDelivery{Kind: nodeapi.DeliveryHome, Home: home})
+		deliveries = append(deliveries, *home)
 	}
 
 	body.Deliveries = deliveries
+
+	// ITS NAME, FOR ITS AGENT'S REMOTE CONTROL TITLE, only to a process that reads it: one
+	// a version behind takes the start as it did.
+	if target.Wire >= nodeapi.VersionHomes {
+		body.Name = ws.Name
+	}
 
 	res, started, err := c.Start(ctx, cmp, kind, body)
 	if err != nil || !started {
@@ -834,6 +853,7 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 	}
 
 	c.startedWithToken(ctx, ws, cmp, deliveries, res)
+	c.startedWithHome(cmp, deliveries, homeMade, target.Incarnation)
 
 	current, err := c.alloc.Workspace(ctx, ws.ID)
 	if err != nil {

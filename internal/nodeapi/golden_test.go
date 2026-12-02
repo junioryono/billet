@@ -38,6 +38,9 @@ var wireTypes = map[string]any{
 	"BindRequest":                   BindRequest{},
 	"BrowserStart":                  BrowserStart{},
 	"BrowserStarted":                BrowserStarted{},
+	"BrowserProfile":                BrowserProfile{},
+	"BrowserSaved":                  BrowserSaved{},
+	"ProfileTransfer":               ProfileTransfer{},
 	"CAResponse":                    CAResponse{},
 	"CacheAuthority":                CacheAuthority{},
 	"CacheAuthorityResponse":        CacheAuthorityResponse{},
@@ -102,6 +105,7 @@ var wireTypes = map[string]any{
 	"SecretSetIdentity":             SecretSetIdentity{},
 	"HomeDelivery":                  HomeDelivery{},
 	"HomeOwner":                     HomeOwner{},
+	"EFSHomeDelivery":               EFSHomeDelivery{},
 	"HomeBackend":                   HomeBackend{},
 	"PreviewURL":                    PreviewURL{},
 	"OpenWorkspaceCompute":          OpenWorkspaceCompute{},
@@ -1291,7 +1295,8 @@ func TestEveryTopLevelBodyHasADirection(t *testing.T) {
 		"LogReadResult", "LogReadSpec", "AttachSpec", "WorkspaceCommand", "WorkspaceResult", "WorkspaceCapability",
 		"SnapshotEvidence", "GenerationEvidence", "GoldenDisk", "OpenWorkspaceCompute", "SSHAttachSpec", "MemoryGuard",
 		"WorkspaceNetwork", "WorkspaceDelivery", "PreviewURL", "BrowserStart", "BrowserStarted", "SecretSet",
-		"SecretEntry", "SecretSetIdentity", "HomeDelivery", "HomeOwner", "HomeBackend"}
+		"SecretEntry", "SecretSetIdentity", "BrowserProfile", "BrowserSaved", "ProfileTransfer", "HomeDelivery",
+		"HomeOwner", "EFSHomeDelivery", "HomeBackend"}
 
 	for _, name := range nested {
 		if directionOf(name) != insideOther {

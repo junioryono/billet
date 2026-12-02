@@ -26,6 +26,7 @@ import (
 	"github.com/junioryono/billet/internal/provider/firecracker"
 	"github.com/junioryono/billet/internal/relay"
 	"github.com/junioryono/billet/internal/relay/mux"
+	"github.com/junioryono/billet/internal/relayterm"
 	"github.com/junioryono/billet/internal/store/ceph"
 	"github.com/junioryono/billet/internal/workspace"
 	"github.com/junioryono/billet/internal/workspacectl"
@@ -267,7 +268,7 @@ func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.
 				// 2026-12-02): without it the agent exits as it starts.
 				Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{"example.com",
 					"api.anthropic.com", "claude.ai", "claude.com", "platform.claude.com"}}},
-				Homes:   &config.HomesConfig{Backend: config.HomesBackendCephFS},
+				Homes: &config.HomesConfig{Backend: config.HomesBackendCephFS},
 			}
 		}))
 	stop := s.run(t)
@@ -521,6 +522,36 @@ func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.
 		"/var/lib/billet/home/claude/probe2"); status != "0" {
 		t.Errorf("revoking A's key cut the owner's other workspace's home (%s)", status)
 	}
+
+	holdForLogin(t, s.provider, provider.InstanceName(workspaceIn(t, s, a2.ID).CurrentCompute))
+}
+
+// holdForLogin, where BILLET_TEST_LOGIN_HOLD names a duration and this test runs on a
+// terminal, hands that terminal to the coding agent's own tmux session in instance's guest
+// for that long or until it is detached: a person signs the owner's home into claude.ai
+// with /login there (#1151), which no test can do for them, and the workspace's session
+// then shows in their claude.ai/code list under its name.
+func holdForLogin(t *testing.T, p provider.Provider, instance string) {
+	t.Helper()
+
+	hold, err := time.ParseDuration(os.Getenv("BILLET_TEST_LOGIN_HOLD"))
+	if err != nil || hold <= 0 {
+		return
+	}
+
+	shell := openGuestShell(t, p, instance)
+	if err := relay.WriteFrame(shell.stream, relay.KindData, []byte(
+		"exec sudo -u runner tmux -S /run/billet/agent/tmux.sock attach -t =billet-agent\n")); err != nil {
+		t.Fatalf("attach to the agent's session: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), hold)
+	defer cancel()
+
+	t.Logf("holding %s for the owner's /login in the agent's session (detach with ctrl-b d to end it)", hold)
+
+	status, err := relayterm.Run(ctx, os.Stdin, os.Stdout, shell.stream)
+	t.Logf("the owner's terminal ended: status %d, %v", status, err)
 }
 
 // homePath is the path of owner's home, as Ensure reads it back for compute's key.

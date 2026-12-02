@@ -38,9 +38,9 @@ type Computes struct {
 	absentSince map[string]time.Time
 	lastFind    map[string]time.Time
 
-	// homesBackend is the backend a workspace's home lives on, "" for none (#513): a
-	// workspace's destroy names its home on it, so its node lets go of the compute's key.
-	homesBackend string
+	// homes names the home a workspace's destroy lets go of, nil for a deployment that
+	// gives none (homes.go).
+	homes Homes
 }
 
 // NewComputes carries computes over wire, recording in a, asking a running compute's
@@ -63,29 +63,6 @@ func NewComputes(a *alloc.Allocator, wire Wire, log *slog.Logger, now func() tim
 
 	return &Computes{ledger: a, wire: wire, log: log, now: now, findEvery: findEvery, absenceGrace: grace,
 		absentSince: map[string]time.Time{}, lastFind: map[string]time.Time{}}, nil
-}
-
-// homeOf is the home a workspace's VMMs were started with, nil for an owner GitHub's ids
-// were never recorded for, who has none.
-func (c *Computes) homeOf(ctx context.Context, workspaceID string) (*nodeapi.HomeDelivery, error) {
-	ws, err := c.ledger.Workspace(ctx, workspaceID)
-	if err != nil {
-		return nil, fmt.Errorf("workspacectl: read workspace %s's owner, whose home its destroy names: %w",
-			workspaceID, err)
-	}
-
-	return homeDelivery(c.homesBackend, ws), nil
-}
-
-// homeDelivery is ws's owner's home on backend, nil with none: no backend, or an owner
-// GitHub's ids were never recorded for.
-func homeDelivery(backend string, ws workspace.Workspace) *nodeapi.HomeDelivery {
-	if backend == "" || ws.OwnerID <= 0 || ws.OrganisationID <= 0 {
-		return nil
-	}
-
-	return &nodeapi.HomeDelivery{Backend: backend,
-		Owner: nodeapi.HomeOwner{Org: ws.OrganisationID, User: ws.OwnerID}}
 }
 
 // GoldenEvidence is a golden's ledger record as a restore carries it back to its node.
@@ -137,6 +114,15 @@ func (c *Computes) Launch(ctx context.Context, cmp workspace.Compute, kind nodea
 func (c *Computes) Start(ctx context.Context, cmp workspace.Compute, kind nodeapi.CommandKind,
 	body nodeapi.WorkspaceCommand,
 ) (*nodeapi.WorkspaceResult, bool, error) {
+	return c.StartAt(ctx, cmp, kind, body, 0)
+}
+
+// StartAt is Start held to a process at minWire at least, whatever the body says: a start
+// whose later commands only that wire carries (a browser context's save) never runs on a
+// process that could not take them.
+func (c *Computes) StartAt(ctx context.Context, cmp workspace.Compute, kind nodeapi.CommandKind,
+	body nodeapi.WorkspaceCommand, minWire int,
+) (*nodeapi.WorkspaceResult, bool, error) {
 	target, ok := c.wire.WorkspaceTargetOf(cmp.Node)
 	if !ok {
 		return nil, false, nil
@@ -150,7 +136,7 @@ func (c *Computes) Start(ctx context.Context, cmp workspace.Compute, kind nodeap
 	body.Compute, body.Provider = cmp.ID, cmp.Provider
 
 	res, _, err := c.Ask(ctx, cmp.Node, kind, body, nodeplane.WorkspaceDispatch{
-		Incarnation: target.Incarnation, Provider: cmp.Provider,
+		Incarnation: target.Incarnation, Provider: cmp.Provider, MinWire: minWire,
 	})
 	if err != nil {
 		return nil, false, err
@@ -229,8 +215,20 @@ func (c *Computes) Stop(ctx context.Context, cmp workspace.Compute) error {
 		return err
 	}
 
-	if _, ok := c.wire.WorkspaceTargetOf(cmp.Node); !ok {
+	target, ok := c.wire.WorkspaceTargetOf(cmp.Node)
+	if !ok {
 		return nil
+	}
+
+	// THE HOME ITS NODE LETS GO OF once the VMM is proved gone (#513): read before the
+	// destroy is asked, which waits when it cannot be told.
+	// A HINT, SO A DESTROY IS NEVER HELD FOR IT: one that cannot be named now goes without.
+	home, err := c.namedHome(ctx, cmp, target.Wire)
+	if err != nil {
+		c.log.Warn("a destroy goes without naming its home, which could not be read", "compute", cmp.ID,
+			"error", err)
+
+		home = nil
 	}
 
 	// A WORKSPACE'S VMM IS TORN DOWN ONLY BY A PROCESS THAT LETS GO OF ITS CHECKOUT, AND
@@ -249,21 +247,8 @@ func (c *Computes) Stop(ctx context.Context, cmp workspace.Compute) error {
 		dispatch.MinWire = nodeapi.VersionBrowserSessions
 	}
 
-	body := nodeapi.WorkspaceCommand{Compute: cmp.ID, Provider: cmp.Provider}
-
-	// A WORKSPACE'S HOME IS LET GO OF WITH ITS VMM (#513): the destroy names it, and the
-	// node revokes the key it made this compute once the VMM is proved gone, answering
-	// stopped only then. Only a VMM whose owner GitHub's ids name was ever given one.
-	if cmp.Kind == workspace.KindWorkspace && c.homesBackend != "" {
-		home, err := c.homeOf(ctx, cmp.WorkspaceID)
-		if err != nil {
-			return err
-		}
-
-		body.Home = home
-	}
-
-	res, _, err := c.Ask(ctx, cmp.Node, nodeapi.CommandWorkspaceDestroy, body, dispatch)
+	res, _, err := c.Ask(ctx, cmp.Node, nodeapi.CommandWorkspaceDestroy,
+		nodeapi.WorkspaceCommand{Compute: cmp.ID, Provider: cmp.Provider, Home: home}, dispatch)
 	if err != nil {
 		return err
 	}

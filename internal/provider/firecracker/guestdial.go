@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/junioryono/billet/internal/guestcheckout"
 	"github.com/junioryono/billet/internal/guesthold"
 	"github.com/junioryono/billet/internal/guestsecrets"
 	"github.com/junioryono/billet/internal/provider"
@@ -58,6 +59,13 @@ func (p *Provider) DialGuest(ctx context.Context, instance string, port int) (io
 	// plane ever reaches it.
 	if port == guestsecrets.Port {
 		return nil, fmt.Errorf("firecracker: %s: port %d is the secrets' receiver, which no stream reaches", instance,
+			port)
+	}
+
+	// AND THE CHECKOUT SERVICE IS REACHED ONLY THROUGH OpenCheckoutReport (#1039), which
+	// asks for a report alone: a freeze is the provider's, held only by DestroySaved.
+	if port == guestcheckout.Port {
+		return nil, fmt.Errorf("firecracker: %s: port %d is the checkout service, which no stream reaches", instance,
 			port)
 	}
 

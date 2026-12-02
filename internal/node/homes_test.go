@@ -152,7 +152,7 @@ func (h *recordingHomes) seen() ([]string, []string) {
 
 func aHomeDelivery() nodeapi.WorkspaceDelivery {
 	return nodeapi.WorkspaceDelivery{Kind: nodeapi.DeliveryHome, Home: &nodeapi.HomeDelivery{
-		Backend: nodeapi.HomeBackendCephFS, Owner: nodeapi.HomeOwner{Org: 42, User: 7}}}
+		Backend: config.HomesCephFS, Owner: nodeapi.HomeOwner{Org: 42, User: 7}}}
 }
 
 // homesRunner is a launching runner that provisions homes through homes, recording
@@ -181,7 +181,7 @@ func homesRunnerAt(t *testing.T, live map[string]*provider.Instance, homes *reco
 		homes.records = records
 		homes.mu.Unlock()
 
-		opts = []Option{WithHomes(map[string]HomeAttacher{nodeapi.HomeBackendCephFS: homes}, records)}
+		opts = []Option{WithHomes(map[string]HomeAttacher{config.HomesCephFS: homes}, records)}
 	}
 
 	return New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, host, nil, opts...), host
@@ -374,7 +374,7 @@ func TestADestroyLetsGoOfWhatItsRecordNames(t *testing.T) {
 
 	compute := strings.Repeat("c", workspace.IDLength)
 	name := provider.InstanceName(compute)
-	req := agentauth.HomeRequest{Backend: nodeapi.HomeBackendCephFS, Owner: agentauth.Owner{Org: 42, User: 7}}
+	req := agentauth.HomeRequest{Backend: config.HomesCephFS, Owner: agentauth.Owner{Org: 42, User: 7}}
 	destroy := nodeapi.WorkspaceCommand{Compute: compute, Provider: config.ProviderFirecracker}
 
 	for label, c := range map[string]struct {
@@ -417,7 +417,7 @@ func TestADestroyLetsGoOfWhatItsRecordNames(t *testing.T) {
 			cmd := destroy
 			if c.carries {
 				// A HINT NAMING ANOTHER OWNER THAN THE RECORD: what is let go of is the record's.
-				cmd.Home = &nodeapi.HomeDelivery{Backend: nodeapi.HomeBackendCephFS,
+				cmd.Home = &nodeapi.HomeDelivery{Backend: config.HomesCephFS,
 					Owner: nodeapi.HomeOwner{Org: 42, User: 7}}
 				if c.recorded {
 					cmd.Home.Owner = nodeapi.HomeOwner{Org: 43, User: 8}
@@ -476,7 +476,7 @@ func TestAStartRecordsItsHomeBeforeAttaching(t *testing.T) {
 		t.Fatalf("a start whose attach failed and was not let go of left no record (%v): its key could be lost", err)
 	}
 
-	if rec.Org != 42 || rec.User != 7 || rec.Backend != nodeapi.HomeBackendCephFS || rec.Where != "cephfs homes/billet" ||
+	if rec.Org != 42 || rec.User != 7 || rec.Backend != config.HomesCephFS || rec.Where != "cephfs homes/billet" ||
 		rec.Compute != cmd.Compute {
 		t.Errorf("the record is %+v", rec)
 	}
@@ -605,7 +605,7 @@ func TestAFailedStartLetsGoOfAnEarlierAttemptsHome(t *testing.T) {
 	homes := &recordingHomes{}
 	r, host := homesRunner(t, nil, homes)
 
-	req := agentauth.HomeRequest{Backend: nodeapi.HomeBackendCephFS, Owner: agentauth.Owner{Org: 42, User: 7}}
+	req := agentauth.HomeRequest{Backend: config.HomesCephFS, Owner: agentauth.Owner{Org: 42, User: 7}}
 	if err := r.recordHome(cmd.Compute, req, "cephfs homes/billet"); err != nil {
 		t.Fatal(err)
 	}
@@ -643,7 +643,7 @@ func TestAResumeWhoseHomeCannotBeAttachedIsAskedAgain(t *testing.T) {
 		live: map[string]*provider.Instance{}}}}
 	a, node := newAllocatorWithHost(t)
 	r := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, host, nil,
-		WithHomes(map[string]HomeAttacher{nodeapi.HomeBackendCephFS: homes}, records))
+		WithHomes(map[string]HomeAttacher{config.HomesCephFS: homes}, records))
 
 	res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceResume, cmd, false)
 	if res.OK || !res.Workspace.NotAttempted || !strings.Contains(res.Error, "attach the owner's home") {
@@ -681,7 +681,7 @@ func TestAComputeGivenAHomeIsGivenNoOther(t *testing.T) {
 			homes := &recordingHomes{}
 			r, _ := homesRunner(t, map[string]*provider.Instance{name: {ID: name, Name: name, Running: true}}, homes)
 
-			first := agentauth.HomeRequest{Backend: nodeapi.HomeBackendCephFS, Owner: agentauth.Owner{Org: c.org, User: 7}}
+			first := agentauth.HomeRequest{Backend: config.HomesCephFS, Owner: agentauth.Owner{Org: c.org, User: 7}}
 			if err := r.recordHome(cmd.Compute, first, c.where); err != nil {
 				t.Fatal(err)
 			}
@@ -743,7 +743,7 @@ func TestTheSweepLetsGoOfAHomeNoComputeHolds(t *testing.T) {
 	homes := &recordingHomes{}
 	r, _ := homesRunner(t, nil, homes)
 
-	req := agentauth.HomeRequest{Backend: nodeapi.HomeBackendCephFS, Owner: agentauth.Owner{Org: 42, User: 7}}
+	req := agentauth.HomeRequest{Backend: config.HomesCephFS, Owner: agentauth.Owner{Org: 42, User: 7}}
 	for _, compute := range []string{gone, listed, charged} {
 		if err := r.recordHome(compute, req, "cephfs homes/billet"); err != nil {
 			t.Fatal(err)
@@ -868,7 +868,7 @@ func TestASweepLetsGoOfOnlyItsOwnUnheldHomes(t *testing.T) {
 	homes := &recordingHomes{}
 	r, _ := homesRunner(t, nil, homes)
 
-	req := agentauth.HomeRequest{Backend: nodeapi.HomeBackendCephFS, Owner: agentauth.Owner{Org: 42, User: 7}}
+	req := agentauth.HomeRequest{Backend: config.HomesCephFS, Owner: agentauth.Owner{Org: 42, User: 7}}
 	if err := r.recordHome(mine, req, "cephfs homes/billet"); err != nil {
 		t.Fatal(err)
 	}
@@ -896,7 +896,7 @@ func TestADestroysMalformedHomeLeavesTheRecordToDecide(t *testing.T) {
 	homes := &recordingHomes{}
 	r, _ := homesRunner(t, nil, homes)
 
-	req := agentauth.HomeRequest{Backend: nodeapi.HomeBackendCephFS, Owner: agentauth.Owner{Org: 42, User: 7}}
+	req := agentauth.HomeRequest{Backend: config.HomesCephFS, Owner: agentauth.Owner{Org: 42, User: 7}}
 	if err := r.recordHome(compute, req, "cephfs homes/billet"); err != nil {
 		t.Fatal(err)
 	}
@@ -918,7 +918,7 @@ func TestASweepIsHeldBackByNoOneRecord(t *testing.T) {
 	t.Parallel()
 
 	stuck, next := strings.Repeat("d", workspace.IDLength), strings.Repeat("e", workspace.IDLength)
-	req := agentauth.HomeRequest{Backend: nodeapi.HomeBackendCephFS, Owner: agentauth.Owner{Org: 42, User: 7}}
+	req := agentauth.HomeRequest{Backend: config.HomesCephFS, Owner: agentauth.Owner{Org: 42, User: 7}}
 
 	homes := &recordingHomes{failDetach: map[string]bool{stuck: true}}
 	r, _ := homesRunner(t, nil, homes)
@@ -972,7 +972,7 @@ func TestARecordIsKeptWhenItsStoreMovedDuringTheRevoke(t *testing.T) {
 	homes := &recordingHomes{whereAfterDetach: "cephfs elsewhere/billet"}
 	r, _ := homesRunner(t, nil, homes)
 
-	req := agentauth.HomeRequest{Backend: nodeapi.HomeBackendCephFS, Owner: agentauth.Owner{Org: 42, User: 7}}
+	req := agentauth.HomeRequest{Backend: config.HomesCephFS, Owner: agentauth.Owner{Org: 42, User: 7}}
 	if err := r.recordHome(compute, req, "cephfs homes/billet"); err != nil {
 		t.Fatal(err)
 	}
@@ -1051,7 +1051,7 @@ func TestARecordOthersCouldWriteIsCouldNotTell(t *testing.T) {
 			homes := &recordingHomes{}
 			r, _ := homesRunner(t, nil, homes)
 
-			req := agentauth.HomeRequest{Backend: nodeapi.HomeBackendCephFS, Owner: agentauth.Owner{Org: 42, User: 7}}
+			req := agentauth.HomeRequest{Backend: config.HomesCephFS, Owner: agentauth.Owner{Org: 42, User: 7}}
 			if err := r.recordHome(compute, req, "cephfs homes/billet"); err != nil {
 				t.Fatal(err)
 			}
@@ -1106,7 +1106,7 @@ func TestASweepStopsAfterAFewFailedReleases(t *testing.T) {
 	homes := &recordingHomes{failDetach: map[string]bool{}}
 	r, _ := homesRunner(t, nil, homes)
 
-	req := agentauth.HomeRequest{Backend: nodeapi.HomeBackendCephFS, Owner: agentauth.Owner{Org: 42, User: 7}}
+	req := agentauth.HomeRequest{Backend: config.HomesCephFS, Owner: agentauth.Owner{Org: 42, User: 7}}
 	for _, c := range "abcdef" {
 		compute := strings.Repeat(string(c), workspace.IDLength)
 		homes.failDetach[compute] = true

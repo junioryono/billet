@@ -132,6 +132,104 @@
         ],
         "type": "object"
       },
+      "api.BrowserSessionList": {
+        "additionalProperties": false,
+        "description": "BrowserSessionList is an application's sessions, newest first.",
+        "properties": {
+          "sessions": {
+            "items": {
+              "$ref": "#/components/schemas/api.BrowserSessionResponse"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "sessions"
+        ],
+        "type": "object"
+      },
+      "api.BrowserSessionResponse": {
+        "additionalProperties": false,
+        "description": "BrowserSessionResponse is one session.",
+        "properties": {
+          "cdp_url": {
+            "description": "CDPURL is the session's CDP endpoint, a WebSocket reached with one of the application's keys as a bearer token, while it runs.",
+            "type": "string"
+          },
+          "created_at": {
+            "description": "CreatedAt, StartedAt, EndedAt and ExpiresAt are RFC 3339; ExpiresAt is when the session's release is asked whatever its activity.",
+            "type": "string"
+          },
+          "ended_at": {
+            "type": "string"
+          },
+          "expires_at": {
+            "type": "string"
+          },
+          "guest_report": {
+            "additionalProperties": {},
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "identity": {
+            "additionalProperties": {},
+            "description": "Identity is the identity the browser was given; GuestReport is what the guest reported of its own fields (chrome, user_agent, cpus, device_memory, webgl_renderer, fonts): the guest's word, as its engine read it.",
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "idle_timeout_s": {
+            "description": "IdleTimeoutSeconds is how long it may go without activity.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "interactive": {
+            "type": "boolean"
+          },
+          "product": {
+            "description": "Product is the browser's own report of itself, as Chrome/\u003cbuild\u003e.",
+            "type": "string"
+          },
+          "release_reason": {
+            "description": "ReleaseReason is why its release was asked: explicit, idle_timeout, absolute_timeout, application_removed, failed_start or operator.",
+            "type": "string"
+          },
+          "restore_ms": {
+            "description": "RestoreMillis and StartMillis are its start's measured times.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "start_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "started_at": {
+            "type": "string"
+          },
+          "state": {
+            "description": "State is starting, running, releasing, released or failed.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "created_at",
+          "expires_at",
+          "id",
+          "idle_timeout_s",
+          "interactive",
+          "state"
+        ],
+        "type": "object"
+      },
       "api.CacheSummary": {
         "additionalProperties": false,
         "description": "CacheSummary is what each cache did for the job, as the node observed it; an empty token was not observed.",
@@ -619,6 +717,38 @@
         ],
         "type": "object"
       },
+      "api.StartBrowserSessionRequest": {
+        "additionalProperties": false,
+        "description": "StartBrowserSessionRequest asks for a session.",
+        "properties": {
+          "context_id": {
+            "description": "ContextID and Persist start from, and keep, a context (#1023), which is not offered yet: either is refused 409 context_not_ready.",
+            "type": "string"
+          },
+          "identity": {
+            "additionalProperties": {},
+            "description": "Identity is the browser's chosen fields (locale, languages, timezone, screen, window, scale, device, viewport, touch_points, mode, rendering); absent is the control plane's default. The guest's own fields are read from the guest, never given.",
+            "type": "object"
+          },
+          "idle_timeout_s": {
+            "description": "IdleTimeoutSeconds and LifetimeSeconds bound the session; zero is the control plane's default, and more than its maximum is refused.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "interactive": {
+            "description": "Interactive is a session a person will watch or drive through its live view.",
+            "type": "boolean"
+          },
+          "lifetime_s": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "persist": {
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
       "api.UsageSummary": {
         "additionalProperties": false,
         "description": "UsageSummary is the part of a job's usage report a list shows. Unmeasured names the groups the host could not read, whose figures are not zeros.",
@@ -759,6 +889,14 @@
             "description": "Recovery says why a workspace needs recovery, which only an operator gives it.",
             "type": "string"
           },
+          "removal_guarded": {
+            "description": "RemovalGuarded says the removal Request names is carried out only once its guest, its checkout's writes held, reports nothing unsaved, and is refused otherwise (#1039). False for a removal asked with discard, or of a workspace with nothing to lose.",
+            "type": "boolean"
+          },
+          "removal_refusal": {
+            "description": "RemovalRefusal says why the last removal asked without discard was refused when it was carried out: its checkout held work that is nowhere else, or could not be read with its writes held, or it was not running (#1039). The workspace runs on. Empty when none was refused, or a removal was asked since.",
+            "type": "string"
+          },
           "repository": {
             "description": "Repository is owner/name, and Organisation its owner.",
             "type": "string"
@@ -805,6 +943,8 @@
           "organisation",
           "owner",
           "recovery",
+          "removal_guarded",
+          "removal_refusal",
           "repository",
           "request",
           "requested_at",
@@ -3183,6 +3323,377 @@
           }
         ],
         "summary": "The application whose key the request presented, its quotas, and that key"
+      }
+    },
+    "/api/v1/browser/sessions": {
+      "get": {
+        "operationId": "listBrowserSessions",
+        "parameters": [
+          {
+            "description": "true includes released and failed sessions",
+            "in": "query",
+            "name": "all",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.BrowserSessionList"
+                }
+              }
+            },
+            "description": "The application's browser sessions, newest first"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not one this route understands"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request carries no authentication the control plane accepts"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not allowed"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "this control plane does not offer what was asked"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "who the caller is, what they may see, or what they asked for could not be read just now"
+          }
+        },
+        "security": [
+          {
+            "applicationKey": []
+          }
+        ],
+        "summary": "The application's browser sessions, newest first"
+      },
+      "post": {
+        "operationId": "startBrowserSession",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/api.StartBrowserSessionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.BrowserSessionResponse"
+                }
+              }
+            },
+            "description": "Record a browser session for the application; the control plane starts it"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not one this route understands"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request carries no authentication the control plane accepts"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not allowed"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "what was asked conflicts with where the thing it names is, or with what the control plane holds"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": ""
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "this control plane does not offer what was asked"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "who the caller is, what they may see, or what they asked for could not be read just now"
+          }
+        },
+        "security": [
+          {
+            "applicationKey": []
+          }
+        ],
+        "summary": "Record a browser session for the application; the control plane starts it"
+      }
+    },
+    "/api/v1/browser/sessions/{id}": {
+      "get": {
+        "operationId": "getBrowserSession",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.BrowserSessionResponse"
+                }
+              }
+            },
+            "description": "One of the application's browser sessions"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not one this route understands"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request carries no authentication the control plane accepts"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not allowed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "nothing the caller may see is there"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "this control plane does not offer what was asked"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "who the caller is, what they may see, or what they asked for could not be read just now"
+          }
+        },
+        "security": [
+          {
+            "applicationKey": []
+          }
+        ],
+        "summary": "One of the application's browser sessions"
+      }
+    },
+    "/api/v1/browser/sessions/{id}/release": {
+      "post": {
+        "operationId": "releaseBrowserSession",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.BrowserSessionResponse"
+                }
+              }
+            },
+            "description": "Record a request to release one of the application's browser sessions; its browser is destroyed"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not one this route understands"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request carries no authentication the control plane accepts"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not allowed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "nothing the caller may see is there"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "this control plane does not offer what was asked"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "who the caller is, what they may see, or what they asked for could not be read just now"
+          }
+        },
+        "security": [
+          {
+            "applicationKey": []
+          }
+        ],
+        "summary": "Record a request to release one of the application's browser sessions; its browser is destroyed"
       }
     },
     "/api/v1/jobs": {

@@ -1199,10 +1199,10 @@ func startNodeLoop(t *testing.T, log *slog.Logger, addr string, np nodeProcess) 
 
 	// THE CLIENT IS BOTH LEDGER AND MINT, exactly as `billet node` wires it. The
 	// runner has no idea it became remote.
-	var (
-		runnerOpts []node.Option
-		guestCache *node.CacheService
-	)
+	// A PROFILE SPOOL OF ITS OWN, as `billet node` keeps one under its state directory.
+	runnerOpts := []node.Option{node.WithBrowserProfiles(filepath.Join(t.TempDir(), "browser-profiles"))}
+
+	var guestCache *node.CacheService
 
 	if np.guestReports {
 		guestCache = guestCacheService(t, np.host, np.deployment, nc)

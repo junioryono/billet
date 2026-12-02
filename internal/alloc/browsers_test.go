@@ -474,7 +474,11 @@ func TestOnlyASessionBilletOffersIsRecorded(t *testing.T) {
 	app := newApp(t, a)
 
 	for name, edit := range map[string]func(*BrowserSessionRequest){
-		"a context":           func(r *BrowserSessionRequest) { r.ContextID = strings.Repeat("c", 32) },
+		"a context by name":    func(r *BrowserSessionRequest) { r.ContextID = "user-1" },
+		"a persist of nothing": func(r *BrowserSessionRequest) { r.Persist, r.SaveTimeout = true, time.Minute },
+		"an unbounded save": func(r *BrowserSessionRequest) {
+			r.ContextID, r.Persist = strings.Repeat("c", 32), true
+		},
 		"no identity":         func(r *BrowserSessionRequest) { r.Asked = "" },
 		"no idle timeout":     func(r *BrowserSessionRequest) { r.IdleTimeout = 0 },
 		"no start bound":      func(r *BrowserSessionRequest) { r.StartWithin = 0 },
@@ -493,8 +497,8 @@ func TestOnlyASessionBilletOffersIsRecorded(t *testing.T) {
 	}
 
 	if _, _, err := a.CreateBrowserSession(t.Context(), aSessionRequest(app, g)); !errors.Is(err,
-		ErrBrowserRefused) {
-		t.Errorf("a session of a removed application = %v, want ErrBrowserRefused", err)
+		ErrApplicationRemoved) {
+		t.Errorf("a session of a removed application = %v, want ErrApplicationRemoved", err)
 	}
 
 	if got := usedOf(t, a); got.VCPU != 0 {

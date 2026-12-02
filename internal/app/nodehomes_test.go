@@ -15,7 +15,7 @@ import (
 func TestANodeSaysWhichHomesItProvisions(t *testing.T) {
 	t.Parallel()
 
-	homes := map[string]node.HomeAttacher{nodeapi.HomeBackendCephFS: cephHomes{}}
+	homes := map[string]node.HomeAttacher{config.HomesCephFS: cephHomes{}}
 
 	runs := &nodeapi.WorkspaceCapability{Runs: true, Store: "ceph:fsid/pool"}
 	if got := WorkspaceCapabilityWithHomes(runs, homes); !reflect.DeepEqual(got.Homes, []nodeapi.HomeBackend{{Kind: "cephfs"}}) ||

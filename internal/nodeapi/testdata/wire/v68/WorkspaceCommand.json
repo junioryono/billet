@@ -76,30 +76,19 @@
             }
           }
         ]
-      },
-      "home": {
-        "backend": "WorkspaceCommand.deliveries[0].home.backend",
-        "owner": {
-          "org": 184154287,
-          "user": 942652575
-        }
       }
     }
   ],
-  "name": "WorkspaceCommand.name",
-  "agent_conversation": "WorkspaceCommand.agent_conversation",
-  "agent_resume": true,
-  "home": {
-    "backend": "WorkspaceCommand.home.backend",
-    "owner": {
-      "org": 1578109030,
-      "user": 103001207
-    }
-  },
   "browser": {
     "session": "WorkspaceCommand.browser.session",
     "identity": "WorkspaceCommand.browser.identity",
     "learn": true,
-    "open": true
+    "open": true,
+    "profile": {
+      "size": 2000854698,
+      "digest": "WorkspaceCommand.browser.profile.digest"
+    },
+    "launch": "WorkspaceCommand.browser.launch",
+    "save_within_ms": 1037492808
   }
 }

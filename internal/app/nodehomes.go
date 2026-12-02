@@ -57,7 +57,7 @@ func NodeHomes(cfg *config.Config, deployment string) (map[string]node.HomeAttac
 		return nil, fmt.Errorf("node.ceph.homes: %w", err)
 	}
 
-	return map[string]node.HomeAttacher{nodeapi.HomeBackendCephFS: cephHomes{homes: homes}}, nil
+	return map[string]node.HomeAttacher{config.HomesCephFS: cephHomes{homes: homes}}, nil
 }
 
 // NodeHomeRecords is the directory a node records each compute's home in, under its
@@ -95,7 +95,7 @@ func homeBackends(homes map[string]node.HomeAttacher) []nodeapi.HomeBackend {
 
 	var out []nodeapi.HomeBackend
 
-	for _, kind := range []string{nodeapi.HomeBackendCephFS} {
+	for _, kind := range []string{config.HomesCephFS} {
 		if _, ok := homes[kind]; ok {
 			out = append(out, nodeapi.HomeBackend{Kind: kind})
 		}

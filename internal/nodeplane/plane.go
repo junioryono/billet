@@ -163,11 +163,11 @@ type Plane struct {
 	// imagesAccept is the deployment's images.accept, which a registration's
 	// answer carries to the node from VersionImageAcceptance.
 	imagesAccept []string
-	// homesBackend is the backend every workspace's home lives on, "" for none (#513).
-	homesBackend string
 	// sshAttach is where a triggering user reaches a job's VM over SSH, which a launch
 	// on a tier that lets them carries to the job's log; nil with no gateway.
 	sshAttach *nodeapi.SSHAttachSpec
+	// homes is the deployment's credential homes backend (WithHomes), "" for none.
+	homes string
 	// logIndexID names the index of job logs this control plane holds, empty for none.
 	logIndexID string
 	// streams are the connections nodes below VersionRelayChannel dial back on command.
@@ -289,6 +289,9 @@ type node struct {
 	// inventory command to a host whose wire has none, and that choice is made
 	// here, while the queue is held.
 	wireVersion int
+	// homes are the homes backends this registration listed, none below VersionHomes:
+	// a home and its credential go only to a process that said it attaches its backend.
+	homes []string
 	// architectures is what this registration reported its provider launches,
 	// none below VersionArchitectures. Dispatch and delivery hold a launch of a
 	// tier naming an architecture to it: placement chose the node from the ledger
@@ -423,6 +426,9 @@ type pending struct {
 	// may update the node object before this command is queued; dispatch refuses
 	// that stale choice rather than sending one backend's launch shape to another.
 	expectedProvider config.ProviderKind
+	// saveBy is a save's bound, which its delivery is held to and its SaveWithin is set from
+	// (WorkspaceDispatch.SaveBy). Zero is none.
+	saveBy time.Time
 	// minWire is the oldest wire the taking process may speak, checked again
 	// at delivery: a process that re-registered under the same name after
 	// dispatch on an older wire must not take a command it cannot honour.
@@ -430,6 +436,10 @@ type pending struct {
 	// arch is the architecture the taking process must have reported, checked
 	// again at delivery for the same reason. Empty means the command does not care.
 	arch config.Arch
+	// home is the homes backend the taking process must have listed, checked again at
+	// delivery: a command carrying a home and its credential goes only to a process
+	// that said it attaches that backend. Empty means the command carries no home.
+	home string
 	// expectedIncarnation fences a bound destroy to the process that adopted its
 	// lease. A replacement sharing the node name must never take that command.
 	expectedIncarnation string
@@ -986,18 +996,19 @@ func WithImageAcceptance(accepted []config.ImageComponent) Option {
 	}
 }
 
-// WithHomesBackend gives the plane the backend every workspace's home lives on
-// (server.workspaces.homes, #513), or "" for none: a node that does not provision it is
-// recorded as running no workspace, and a start's home must name it.
-func WithHomesBackend(backend string) Option {
-	return func(p *Plane) { p.homesBackend = backend }
-}
-
 // WithMacOSLimits gives the plane the limit it places each node's macOS guests against,
 // which every registration's answer carries, so a verification beside the node counts
 // its probe against the same number (ADR-021).
 func WithMacOSLimits(limit func(node string) int) Option {
 	return func(p *Plane) { p.macOSLimit = limit }
+}
+
+// WithHomes gives the plane the deployment's credential homes backend
+// (server.workspaces.homes.backend, #513): a node whose registration does not list it is
+// recorded as running no workspace, so none is placed where its owner's home could not be
+// attached. Empty gives no workspace a home and places them as before.
+func WithHomes(backend string) Option {
+	return func(p *Plane) { p.homes = backend }
 }
 
 // tierFor reports a tier from the catalogue.
@@ -1567,11 +1578,20 @@ func (p *Plane) register(
 		// node the plane will never send one.
 		capability := negotiatedWorkspaces(req.Workspaces, negotiated)
 		reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = capability.Runs, capability.Builds, capability.Store
-		// A NODE THAT CANNOT GIVE A WORKSPACE ITS HOME RUNS NONE (#513): a workspace never
-		// starts without its owner's home, so one is never placed where it would.
-		reg.RunsWorkspaces = runsWorkspacesWithHomes(capability, p.homesBackend)
 		reg.SuspendsWorkspaces = capability.Suspends
 		reg.RunsBrowsers = capability.Browsers
+
+		// A WORKSPACE NEVER RUNS WITHOUT ITS OWNER'S HOME (#513): on a deployment whose
+		// workspaces have homes, a node that does not list its backend runs none, so
+		// placement never picks it. A browser session has no home and is unchanged.
+		if p.homes != "" && (!capability.ServesHome(p.homes) || req.Incarnation == "") {
+			if reg.RunsWorkspaces {
+				p.log.Warn("a node that runs workspaces attaches no home of this deployment's backend, so it "+
+					"is placed none", "node", req.Node, "homes", p.homes)
+			}
+
+			reg.RunsWorkspaces = false
+		}
 
 		var err error
 
@@ -1711,6 +1731,18 @@ func (p *Plane) register(
 	}
 	n.provider = req.Provider
 	n.guestOS = req.GuestOS
+	// WHAT A NAMED PROCESS ATTACHES, said by that process: a registration claiming no
+	// incarnation keeps the name's process and so does not replace what it attaches, and
+	// one below the homes' wire clears it, the direction that refuses rather than sends.
+	if req.Incarnation != "" || negotiated < nodeapi.VersionHomes {
+		n.homes = nil
+
+		if req.Incarnation != "" {
+			for _, h := range negotiatedWorkspaces(req.Workspaces, negotiated).Homes {
+				n.homes = append(n.homes, h.Kind)
+			}
+		}
+	}
 	if p.firstRegistered.IsZero() {
 		p.firstRegistered = p.now()
 	}
@@ -2918,6 +2950,16 @@ func (p *Plane) takeLocked(n *node, incarnation string, holding []string) (nodea
 			continue
 		}
 
+		if pend.home != "" && !slices.Contains(n.homes, pend.home) {
+			p.answerLocked(pend, nodeapi.CommandResult{
+				ID: pend.cmd.ID,
+				Error: fmt.Sprintf("node %q now attaches no %s home, and this command carries one; it was not "+
+					"delivered", n.name, pend.home),
+			})
+
+			continue
+		}
+
 		if pend.expectedProvider != "" && pend.expectedProvider != n.provider {
 			p.answerLocked(pend, nodeapi.CommandResult{
 				ID: pend.cmd.ID,
@@ -2926,6 +2968,27 @@ func (p *Plane) takeLocked(n *node, incarnation string, holding []string) (nodea
 			})
 
 			continue
+		}
+
+		// A SAVE IS GIVEN THE TIME LEFT TO ITS BOUND AS IT IS TAKEN, and one past it is not
+		// taken at all: its session is released without it meanwhile.
+		if !pend.saveBy.IsZero() {
+			left := pend.saveBy.Sub(p.now())
+			if left <= 0 || pend.cmd.Workspace == nil || pend.cmd.Workspace.Browser == nil {
+				p.answerLocked(pend, nodeapi.CommandResult{
+					ID:    pend.cmd.ID,
+					Error: "the save's bound passed before a node process took it; it was not delivered",
+				})
+
+				continue
+			}
+
+			browser := *pend.cmd.Workspace.Browser
+			browser.SaveWithin = max(left.Milliseconds(), 1)
+
+			ws := *pend.cmd.Workspace
+			ws.Browser = &browser
+			pend.cmd.Workspace = &ws
 		}
 
 		pend.delivered = true

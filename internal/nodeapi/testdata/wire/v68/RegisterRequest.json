@@ -40,12 +40,7 @@
     "builds": true,
     "store": "RegisterRequest.workspaces.store",
     "suspends": true,
-    "browsers": true,
-    "homes": [
-      {
-        "kind": "RegisterRequest.workspaces.homes[0].kind"
-      }
-    ]
+    "browsers": true
   },
   "deployment": "RegisterRequest.deployment",
   "incarnation": "RegisterRequest.incarnation"

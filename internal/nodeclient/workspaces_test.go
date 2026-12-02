@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/nodeapi"
 )
 
@@ -149,11 +150,13 @@ func TestABegunWorkspaceStartRunsUnderTheLaunchContext(t *testing.T) {
 		nodeapi.CommandWorkspaceSuspend: "launch",
 		nodeapi.CommandWorkspaceDestroy: "poll",
 		nodeapi.CommandWorkspaceFind:    "poll",
+		// A REMOVAL ON A SAVED CHECKOUT is a destroy, and runs where a destroy runs.
+		nodeapi.CommandWorkspaceDestroySaved: "poll",
 	} {
 		compute := &workspaceCompute{}
 		cmd := nodeapi.Command{ID: "c1", Kind: kind, Workspace: &nodeapi.WorkspaceCommand{Compute: strings.Repeat("a", 32)}}
 
-		executePolled(poll, launch, nil, compute, cmd, false, time.Second, nodeapi.VersionWorkspaces)
+		executePolled(poll, launch, nil, compute, cmd, false, time.Second, nodeapi.Version)
 
 		if len(compute.ctxs) != 1 {
 			t.Fatalf("%s reached the runtime %d times, want once", kind, len(compute.ctxs))
@@ -173,7 +176,7 @@ func TestAHomeAndAnAgentsStartAreTakenOnlyOnTheirWire(t *testing.T) {
 	t.Parallel()
 
 	compute := strings.Repeat("a", 32)
-	home := &nodeapi.HomeDelivery{Backend: nodeapi.HomeBackendCephFS, Owner: nodeapi.HomeOwner{Org: 42, User: 7}}
+	home := &nodeapi.HomeDelivery{Backend: config.HomesCephFS, Owner: nodeapi.HomeOwner{Org: 42, User: 7}}
 
 	for label, c := range map[string]struct {
 		cmd       nodeapi.Command
@@ -214,6 +217,31 @@ func TestAHomeAndAnAgentsStartAreTakenOnlyOnTheirWire(t *testing.T) {
 	}
 }
 
+// A REMOVAL ON A SAVED CHECKOUT IS CARRIED OUT ONLY ON THE WIRE THAT CARRIES IT (#1039):
+// from a pairing below VersionWorkspaceCheckout it is refused by name and never reaches the
+// runtime, and at it, it does.
+func TestARemovalOnASavedCheckoutGoesOnlyOnTheWireThatCarriesIt(t *testing.T) {
+	t.Parallel()
+
+	remove := nodeapi.Command{ID: "r1", Kind: nodeapi.CommandWorkspaceDestroySaved,
+		Workspace: &nodeapi.WorkspaceCommand{Compute: strings.Repeat("a", 32)}}
+
+	older := &workspaceCompute{}
+	if res := execute(t.Context(), older, remove, false, nodeapi.VersionWorkspaceCheckout-1); res.OK ||
+		!strings.Contains(res.Error, fmt.Sprintf("needs protocol %d", nodeapi.VersionWorkspaceCheckout)) ||
+		len(older.asked) != 0 {
+		t.Errorf("on wire %d a removal answered %+v after asking the runtime %v",
+			nodeapi.VersionWorkspaceCheckout-1, res, older.asked)
+	}
+
+	current := &workspaceCompute{}
+	if res := execute(t.Context(), current, remove, false, nodeapi.VersionWorkspaceCheckout); !res.OK ||
+		len(current.asked) != 1 {
+		t.Errorf("on wire %d a removal answered %+v after asking the runtime %v",
+			nodeapi.VersionWorkspaceCheckout, res, current.asked)
+	}
+}
+
 // A BROWSER SESSION IS STARTED ONLY ON THE WIRE THAT CARRIES IT (#1022): a browser
 // launch from a pairing that negotiated below VersionBrowserSessions is refused by name
 // and never reaches the runtime, and one at it does.
@@ -236,5 +264,45 @@ func TestABrowserSessionIsStartedOnlyOnTheWireThatCarriesIt(t *testing.T) {
 		len(current.asked) != 1 {
 		t.Errorf("on wire %d a browser launch answered %+v after asking the runtime %v",
 			nodeapi.VersionBrowserSessions, res, current.asked)
+	}
+}
+
+// A BROWSER CONTEXT IS CARRIED ONLY ON THE WIRE THAT CARRIES IT (#1023): a save, and a
+// launch restoring a profile, from a pairing below VersionBrowserContexts are refused by
+// name and never reach the runtime; a launch with no profile goes on as before; and each
+// reaches the runtime at it.
+func TestABrowserContextIsCarriedOnlyOnTheWireThatCarriesIt(t *testing.T) {
+	t.Parallel()
+
+	compute := strings.Repeat("a", 32)
+	save := nodeapi.Command{ID: "s1", Kind: nodeapi.CommandBrowserSave,
+		Workspace: &nodeapi.WorkspaceCommand{Compute: compute, Browser: &nodeapi.BrowserStart{}}}
+	restore := nodeapi.Command{ID: "r1", Kind: nodeapi.CommandBrowserLaunch,
+		Workspace: &nodeapi.WorkspaceCommand{Compute: compute, Browser: &nodeapi.BrowserStart{
+			Profile: &nodeapi.BrowserProfile{Size: 1, Digest: strings.Repeat("b", 64)}}}}
+	fresh := nodeapi.Command{ID: "f1", Kind: nodeapi.CommandBrowserLaunch,
+		Workspace: &nodeapi.WorkspaceCommand{Compute: compute, Browser: &nodeapi.BrowserStart{}}}
+
+	for _, cmd := range []nodeapi.Command{save, restore} {
+		older := &workspaceCompute{}
+		if res := execute(t.Context(), older, cmd, false, nodeapi.VersionBrowserContexts-1); res.OK ||
+			!strings.Contains(res.Error, fmt.Sprintf("carries a browser context, which needs protocol %d",
+				nodeapi.VersionBrowserContexts)) || len(older.asked) != 0 {
+			t.Errorf("on wire %d a %s answered %+v after asking the runtime %v", nodeapi.VersionBrowserContexts-1,
+				cmd.ID, res, older.asked)
+		}
+
+		current := &workspaceCompute{}
+		if res := execute(t.Context(), current, cmd, false, nodeapi.VersionBrowserContexts); !res.OK ||
+			len(current.asked) != 1 {
+			t.Errorf("on wire %d a %s answered %+v after asking the runtime %v", nodeapi.VersionBrowserContexts,
+				cmd.ID, res, current.asked)
+		}
+	}
+
+	older := &workspaceCompute{}
+	if res := execute(t.Context(), older, fresh, false, nodeapi.VersionBrowserContexts-1); !res.OK ||
+		len(older.asked) != 1 {
+		t.Errorf("on wire %d a launch with no profile answered %+v", nodeapi.VersionBrowserContexts-1, res)
 	}
 }

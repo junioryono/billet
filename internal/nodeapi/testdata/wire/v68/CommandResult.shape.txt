@@ -88,6 +88,16 @@ CommandResult.workspace.browser.restore_ms tag omitempty
 CommandResult.workspace.browser.restore_ms int64
 CommandResult.workspace.browser.start_ms tag omitempty
 CommandResult.workspace.browser.start_ms int64
+CommandResult.workspace.saved tag omitempty
+CommandResult.workspace.saved pointer
+CommandResult.workspace.saved.profile tag omitempty
+CommandResult.workspace.saved.profile pointer
+CommandResult.workspace.saved.profile.size int64
+CommandResult.workspace.saved.profile.digest string
+CommandResult.workspace.saved.nothing_kept tag omitempty
+CommandResult.workspace.saved.nothing_kept bool
+CommandResult.workspace.profile_absent tag omitempty
+CommandResult.workspace.profile_absent bool
 CommandResult.workspace.secrets_not_received tag omitempty
 CommandResult.workspace.secrets_not_received bool
 CommandResult.workspace.secrets_held tag omitempty

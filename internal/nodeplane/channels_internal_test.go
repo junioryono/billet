@@ -524,6 +524,44 @@ func TestAWorkspacesStreamGoesOnlyToAProcessThatProvesItsForks(t *testing.T) {
 	}
 }
 
+// A WORKSPACE'S CHECKOUT IS READ ONLY FROM A PROCESS THAT READS ONE (VersionWorkspaceCheckout,
+// #1039): one below it, at the restore barrier and the browser sessions' wire, is refused
+// before anything is opened; one at it is opened.
+func TestACheckoutStreamGoesOnlyToAProcessThatReadsOne(t *testing.T) {
+	t.Parallel()
+
+	open := nodeapi.StreamOpen{Kind: nodeapi.StreamWorkspaceCheckout, Compute: "compute-1"}
+
+	p := aPlaneWithNode()
+	p.nodes["n1"].wireVersion = nodeapi.VersionWorkspaceCheckout - 1
+	p.publishRegistration(p.nodes["n1"])
+
+	c, _ := dialled(t, "incarnation-1")
+	p.channels.install(t.Context(), interactive, c, p.registrationOf("n1"))
+
+	if _, err := p.OpenNodeStream(t.Context(), "n1", open); !errors.Is(err, ErrChannelTooOld) {
+		t.Errorf("a checkout's stream to a process below its wire answered %v, want ErrChannelTooOld", err)
+	}
+
+	p = aPlaneWithNode()
+	p.nodes["n1"].wireVersion = nodeapi.VersionWorkspaceCheckout
+	p.publishRegistration(p.nodes["n1"])
+
+	c, _ = dialled(t, "incarnation-1")
+	p.channels.install(t.Context(), interactive, c, p.registrationOf("n1"))
+
+	stream, err := p.OpenNodeStream(t.Context(), "n1", open)
+	if err != nil {
+		t.Fatalf("a checkout's stream to a process at its wire: %v", err)
+	}
+
+	_ = stream.Close()
+
+	if got := nodeapi.StreamClass(nodeapi.StreamWorkspaceCheckout); got != nodeapi.ChannelInteractive {
+		t.Errorf("a checkout's stream is opened on the %s channel, want interactive", got)
+	}
+}
+
 // A CHANNEL'S CERTIFICATE IS ASKED ABOUT AT EVERY OPEN: one revoked since the channel was
 // dialled closes it and opens nothing, and a revocation list that cannot be read opens
 // nothing as could-not-tell, leaving the channel for the next open.

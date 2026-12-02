@@ -28,8 +28,9 @@ type WorkspacesConfig struct {
 	// Network is every workspace's egress list and preview ports when its request
 	// names none, and the most a request may name (WorkspaceNetwork). Required.
 	Network *WorkspaceNetwork `yaml:"network"`
-	// Homes is where each owner's credential home lives (HomesConfig); absent, a
-	// workspace starts with none.
+	// Homes is where each workspace's owner's credential home lives (#513): set, every
+	// workspace start carries its owner's home, and a workspace is placed only on a node
+	// that serves that backend. Absent, no workspace is given a home. See homes.go.
 	Homes *HomesConfig `yaml:"homes,omitempty"`
 }
 
@@ -118,8 +119,6 @@ func (c *Config) validateWorkspaces() []error {
 				"often says nothing about a workspace anyone left", d))
 		}
 	}
-
-	errs = append(errs, validateHomes(w.Homes)...)
 
 	if w.MaxPerOwner < 0 {
 		errs = append(errs, fmt.Errorf("server.workspaces.max_per_owner must not be negative, got %d; zero is no bound",
