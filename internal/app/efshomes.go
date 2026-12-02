@@ -38,7 +38,6 @@ type efsAPI interface {
 type efsHomesLedger interface {
 	ReadEFSHomeUID(ctx context.Context, org, user int64) (int64, bool, error)
 	EFSHomeUID(ctx context.Context, org, user int64, req alloc.EFSUIDRequest) (int64, error)
-	EFSCheckUID(ctx context.Context, req alloc.EFSUIDRequest) (int64, error)
 	ReadEFSHomeAccessPoint(ctx context.Context, fileSystem string, org, user int64) (alloc.EFSHomeAccessPoint, bool,
 		error)
 	RecordEFSHomeAccessPoint(ctx context.Context, fileSystem string, org, user int64, ap alloc.EFSHomeAccessPoint) error
@@ -248,12 +247,7 @@ func (h *EFSHomes) proveFileSystem(ctx context.Context) (efsProof, error) {
 		return efsProof{}, fmt.Errorf("app: could not list %s's access points: %w", h.cfg.FileSystemID, err)
 	}
 
-	checkUID, err := h.adoptCheckUID(ctx, aps)
-	if err != nil {
-		return efsProof{}, err
-	}
-
-	if errs := JudgeEFSAccessPoints(aps, h.deployment, h.cfg.FileSystemID, checkUID); len(errs) > 0 {
+	if errs := JudgeEFSAccessPoints(aps, h.deployment, h.cfg.FileSystemID); len(errs) > 0 {
 		// THE FIRST FEW AND A COUNT: a file system another deployment filled has thousands,
 		// and this is said for every start and renewal it holds.
 		shown := errs[:min(len(errs), 5)]
@@ -336,10 +330,10 @@ func JudgeEFSFileSystem(cfg config.EFSHomesConfig, fs awsefs.FileSystem, policy 
 // own could each give the same uid, so a file system holding another's access points is
 // refused, not shared.
 //
-// THE CHECK ACCESS POINT FORCES THE UID THE LEDGER RECORDED FOR IT (checkUID, 0 for none
-// recorded), and none is accepted with none recorded: one forcing an owner's uid would
-// stand on that owner's home once theirs was gone.
-func JudgeEFSAccessPoints(aps []efshome.AccessPoint, deployment, fileSystem string, checkUID int64) []error {
+// config.EFSCheckUID IS THE CHECK ACCESS POINT'S ALONE: the one at the check's root forces
+// it and nothing else, and no other access point may, whether or not the check's is in the
+// same listing, so the check's credential is never any owner's identity.
+func JudgeEFSAccessPoints(aps []efshome.AccessPoint, deployment, fileSystem string) []error {
 	var errs []error
 
 	named := deployment != ""
@@ -349,19 +343,14 @@ func JudgeEFSAccessPoints(aps []efshome.AccessPoint, deployment, fileSystem stri
 		tag := ap.Tags[efshome.TagDeployment]
 		owner, ok := efshome.ParseHomeTag(ap.Tags[efshome.TagHome])
 
-		// BILLET'S OWN CHECK ACCESS POINT (#1184), its uid allocated and recorded as no
-		// owner's, is judged as the owner nobody is: rooted at the check's root, and with the
-		// deployment named, made under the check's own token.
+		// BILLET'S OWN CHECK ACCESS POINT (#1184) is judged as the owner nobody is: rooted at
+		// the check's root, forcing config.EFSCheckUID, and with the deployment named, made
+		// under one of the check's own tokens.
 		if ap.RootPath == efshome.CheckRoot && ap.Tags[efshome.TagHome] == "" {
 			switch {
-			case checkUID <= 0:
-				errs = append(errs, fmt.Errorf("access point %s is at billet's check root, and the ledger records "+
-					"no uid for billet's check access point", ap.ID))
-
-				continue
-			case ap.PosixUser != nil && ap.PosixUser.UID != checkUID:
+			case ap.PosixUser != nil && ap.PosixUser.UID != config.EFSCheckUID:
 				errs = append(errs, fmt.Errorf("access point %s is at billet's check root and forces uid %d, not "+
-					"%d, the one the ledger records for it", ap.ID, ap.PosixUser.UID, checkUID))
+					"%d, the check's", ap.ID, ap.PosixUser.UID, config.EFSCheckUID))
 
 				continue
 			case named && !efshome.IsCheckToken(ap.ClientToken, deployment, fileSystem):
@@ -392,6 +381,11 @@ func JudgeEFSAccessPoints(aps []efshome.AccessPoint, deployment, fileSystem stri
 			continue
 		case named && owner != (agentauth.Owner{}) && !efshome.TokenOwnedBy(ap.ClientToken, deployment, fileSystem, owner):
 			errs = append(errs, fmt.Errorf("access point %s was not made under its owner's client token", ap.ID))
+
+			continue
+		case owner != (agentauth.Owner{}) && ap.PosixUser.UID == config.EFSCheckUID:
+			errs = append(errs, fmt.Errorf("access point %s forces uid %d, billet's check access point's, which no "+
+				"owner may", ap.ID, config.EFSCheckUID))
 
 			continue
 		}
@@ -597,15 +591,7 @@ func (h *EFSHomes) listJudged(ctx context.Context) ([]efshome.AccessPoint, error
 		return nil, err
 	}
 
-	checkUID, err := h.adoptCheckUID(ctx, aps)
-	if err != nil {
-		// A LISTING NOT JUDGED IS NOT ONE THAT AGREES: the proof goes with it.
-		h.dropProof()
-
-		return nil, err
-	}
-
-	if errs := JudgeEFSAccessPoints(aps, h.deployment, h.cfg.FileSystemID, checkUID); len(errs) > 0 {
+	if errs := JudgeEFSAccessPoints(aps, h.deployment, h.cfg.FileSystemID); len(errs) > 0 {
 		h.dropProof()
 
 		return nil, fmt.Errorf("%d access points are no home of this deployment's: %w", len(errs),
@@ -690,7 +676,7 @@ func (h *EFSHomes) prove(spec efshome.Spec, ap efshome.AccessPoint, owner agenta
 	// FIRST, AS THE FILE SYSTEM'S JUDGE WOULD HAVE IT, read now, whatever its state: a
 	// description that contradicts the proof (its deployment's tag changed, say) drops it,
 	// and the start waits until the file system is proved again.
-	if errs := JudgeEFSAccessPoints([]efshome.AccessPoint{ap}, h.deployment, h.cfg.FileSystemID, 0); len(errs) > 0 {
+	if errs := JudgeEFSAccessPoints([]efshome.AccessPoint{ap}, h.deployment, h.cfg.FileSystemID); len(errs) > 0 {
 		h.dropProof()
 
 		return fmt.Errorf("app: owner %s's access point %s is no home of this deployment's: %w", owner, ap.ID,
@@ -876,7 +862,7 @@ func (h *EFSHomes) owned(ap efshome.AccessPoint, token string, owner agentauth.O
 			workspacectl.ErrHomeRefused, ap.ID, owner)
 	}
 
-	if errs := JudgeEFSAccessPoints([]efshome.AccessPoint{ap}, h.deployment, h.cfg.FileSystemID, 0); len(errs) > 0 {
+	if errs := JudgeEFSAccessPoints([]efshome.AccessPoint{ap}, h.deployment, h.cfg.FileSystemID); len(errs) > 0 {
 		h.dropProof()
 
 		return fmt.Errorf("app: owner %s's access point %s is no home of this deployment's: %w", owner, ap.ID,

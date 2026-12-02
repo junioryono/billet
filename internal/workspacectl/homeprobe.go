@@ -112,6 +112,11 @@ func (c *Controller) probeHomes(ctx context.Context) error {
 		return nil
 	}
 
+	// NOTHING SENT ONCE THE CONTROLLER IS STOPPING: a credential a parked poll would take.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	// EVERY DUE NODE AT ONCE, so one whose command loop is busy holds nobody else's answer.
 	answers := make([]error, len(due))
 

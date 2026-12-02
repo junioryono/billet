@@ -22,10 +22,6 @@ type probeLedger struct {
 	probesErr error
 }
 
-func (probeLedger) ReadEFSHomeUID(context.Context, int64, int64) (int64, bool, error) {
-	return 0, false, nil
-}
-
 func (probeLedger) WorkspaceNodes(context.Context) ([]alloc.WorkspaceNode, error) {
 	return []alloc.WorkspaceNode{{Name: "node-a", Runs: true, Wire: nodeapi.VersionHomesProbe}}, nil
 }
@@ -153,7 +149,7 @@ func TestTheCheckJudgesEachNodesTunnelByItsLastAnswer(t *testing.T) {
 			"did not ask mount target 10.2.1.10"},
 		"an answer from the future": {[]alloc.WorkspaceNode{node("node-a", nodeapi.VersionHomesProbe)},
 			[]alloc.EFSHomeProbe{probe("node-a", fs, -10*time.Minute, nodeapi.ProbeReached, nodeapi.ProbeReached)},
-			"later than this host's clock"},
+			"later than this clock"},
 	} {
 		if _, err := run(c.nodes, c.probes); err == nil || !strings.Contains(err.Error(), c.says) {
 			t.Errorf("%s: the check answered %v, want it refused saying %q", name, err, c.says)

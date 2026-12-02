@@ -54,29 +54,32 @@ func TestAnOwnersUIDIsGivenOnceAndKept(t *testing.T) {
 	}
 }
 
-// THE CHECK'S UID IS GIVEN AND RECORDED LIKE AN OWNER'S, so no owner is ever given it
-// whatever the range becomes; a full range refuses with the reason; a widened one gives the
-// next free uid; and a narrowed one the lowest free inside it, never one already given.
+// THE CHECK'S UID IS NEVER AN OWNER'S, from a range that holds it or as a survivor's;
+// a full range refuses with the reason; a widened one gives the next free uid; and a
+// narrowed one the lowest free inside it, never one already given.
 func TestTheChecksUIDIsNeverAnOwnersAndAFullRangeRefuses(t *testing.T) {
 	t.Parallel()
 
 	a := homesAllocator(t)
-	r := config.UIDRange{First: 100, Last: 102}
 
-	check, err := a.EFSCheckUID(t.Context(), in(r))
-	if err != nil || check != 100 {
-		t.Fatalf("the check's uid = %d, %v", check, err)
+	// A RANGE CONFIG WOULD REFUSE, starting at the check's uid: the next is given.
+	around := config.UIDRange{First: config.EFSCheckUID, Last: config.EFSCheckUID + 5}
+
+	if uid, err := a.EFSHomeUID(t.Context(), 2, 1, in(around)); err != nil || uid != config.EFSCheckUID+1 {
+		t.Fatalf("an owner in a range starting at the check's uid = %d, %v; want %d", uid, err,
+			config.EFSCheckUID+1)
 	}
 
-	if again, err := a.EFSCheckUID(t.Context(), in(config.UIDRange{First: 500, Last: 600})); err != nil ||
-		again != check {
-		t.Fatalf("the check's uid asked again in another range = %d, %v; want %d", again, err, check)
+	if uid, err := a.EFSHomeUID(t.Context(), 2, 2, EFSUIDRequest{Range: around, Prefer: config.EFSCheckUID,
+		InUse: []int64{config.EFSCheckUID}}); !errors.Is(err, ErrEFSHomeUIDConflict) {
+		t.Fatalf("a survivor forcing the check's uid = %d, %v; want ErrEFSHomeUIDConflict", uid, err)
 	}
+
+	r := config.UIDRange{First: 100, Last: 101}
 
 	for _, user := range []int64{1, 2} {
-		uid, err := a.EFSHomeUID(t.Context(), 1, user, in(r))
-		if err != nil || uid == check {
-			t.Fatalf("owner %d = %d, %v; want a uid that is not the check's", user, uid, err)
+		if _, err := a.EFSHomeUID(t.Context(), 1, user, in(r)); err != nil {
+			t.Fatalf("owner %d: %v", user, err)
 		}
 	}
 
@@ -85,8 +88,8 @@ func TestTheChecksUIDIsNeverAnOwnersAndAFullRangeRefuses(t *testing.T) {
 	}
 
 	if uid, err := a.EFSHomeUID(t.Context(), 1, 3, in(config.UIDRange{First: 100, Last: 200})); err != nil ||
-		uid != 103 {
-		t.Fatalf("a third owner in the widened range = %d, %v; want 103", uid, err)
+		uid != 102 {
+		t.Fatalf("a third owner in the widened range = %d, %v; want 102", uid, err)
 	}
 
 	if uid, err := a.EFSHomeUID(t.Context(), 1, 4, in(config.UIDRange{First: 99, Last: 101})); err != nil || uid != 99 {
@@ -187,7 +190,7 @@ func TestAnUnownedOrAnEmptyRangeIsRefused(t *testing.T) {
 			return err
 		},
 		"empty range": func() error {
-			_, err := a.EFSHomeUID(t.Context(), 1, 1, in(config.UIDRange{First: 5, Last: 5}))
+			_, err := a.EFSHomeUID(t.Context(), 1, 1, in(config.UIDRange{First: 6, Last: 5}))
 
 			return err
 		},

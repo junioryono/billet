@@ -72,7 +72,7 @@ func (t *Tunnel) Probe(ctx context.Context) ([]ProbeResult, error) {
 		return nil, err
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, probeBound)
+	bounded, cancel := context.WithTimeout(ctx, t.probeBound)
 	defer cancel()
 
 	out := make([]ProbeResult, len(targets))
@@ -81,11 +81,17 @@ func (t *Tunnel) Probe(ctx context.Context) ([]ProbeResult, error) {
 
 	for i, target := range targets {
 		wg.Go(func() {
-			out[i] = ProbeResult{Target: target, Reason: t.probeOne(ctx, target, conf)}
+			out[i] = ProbeResult{Target: target, Reason: t.probeOne(bounded, target, conf)}
 		})
 	}
 
 	wg.Wait()
+
+	// A PROBE ITS CALLER GAVE UP ON IS NO OBSERVATION: what ran out were the caller's, not
+	// the targets', and its timeouts would replace an answer that was.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	return out, nil
 }

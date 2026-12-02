@@ -140,12 +140,12 @@ func TestAProbeTellsAnUnreachableTargetFromATLSFailure(t *testing.T) {
 		_, _ = io.Copy(io.Discard, c) //nolint:errcheck // silent until the probe gives up
 	})
 
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	defer cancel()
+	quiet := probeTunnel(t, silent, unreachable)
+	quiet.probeBound = time.Second
 
 	began := time.Now()
 
-	got, err = probeTunnel(t, silent, unreachable).Probe(ctx)
+	got, err = quiet.Probe(t.Context())
 	if err != nil {
 		t.Fatalf("Probe: %v", err)
 	}
@@ -222,6 +222,23 @@ func TestATargetThatRanOutOfItsDialBoundSaysWhereItStopped(t *testing.T) {
 	got, err := tun.Probe(ctx)
 	if err != nil || len(got) != 2 || got[0].Reason != ProbeUnreachable || got[1].Reason != ProbeTimeout {
 		t.Errorf("the probe answered %+v (%v), want %s unreachable and %s timed out", got, err, dropped, silent)
+	}
+}
+
+// A PROBE ITS CALLER GAVE UP ON ANSWERS NOTHING: its timeouts would be the caller's, and
+// would replace an answer that was the targets'.
+func TestAProbeItsCallerGaveUpOnAnswersNothing(t *testing.T) {
+	t.Parallel()
+
+	silent := newMountTargetAnswering(t, identity().ServerName(), func(c net.Conn) {
+		_, _ = io.Copy(io.Discard, c) //nolint:errcheck // silent until the probe gives up
+	})
+
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+
+	if got, err := probeTunnel(t, silent, netip.MustParseAddr("10.2.1.10")).Probe(ctx); err == nil {
+		t.Errorf("a probe its caller gave up on answered %+v", got)
 	}
 }
 
