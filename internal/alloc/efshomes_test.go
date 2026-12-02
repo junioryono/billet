@@ -8,72 +8,118 @@ import (
 	"github.com/junioryono/billet/internal/config"
 )
 
+func homesAllocator(t *testing.T) *Allocator {
+	t.Helper()
+
+	return newBareAllocator(t, Limits{MaxVCPU: 8, MaxMemory: 16 * config.GiB}, nil)
+}
+
+func in(r config.UIDRange) EFSUIDRequest { return EFSUIDRequest{Range: r} }
+
 func TestAnOwnersUIDIsGivenOnceAndKept(t *testing.T) {
 	t.Parallel()
 
-	a := newBareAllocator(t, Limits{MaxVCPU: 8, MaxMemory: 16 * config.GiB}, nil)
+	a := homesAllocator(t)
 	r := config.UIDRange{First: 1000, Last: 1010}
 
-	first, err := a.EFSHomeUID(t.Context(), 42, 7, r)
+	if _, known, err := a.ReadEFSHomeUID(t.Context(), 42, 7); err != nil || known {
+		t.Fatalf("an owner given nothing reads as known=%v, %v", known, err)
+	}
+
+	first, err := a.EFSHomeUID(t.Context(), 42, 7, in(r))
 	if err != nil || first != 1000 {
 		t.Fatalf("the first owner's uid = %d, %v; want the range's first", first, err)
 	}
 
-	again, err := a.EFSHomeUID(t.Context(), 42, 7, r)
+	if got, known, err := a.ReadEFSHomeUID(t.Context(), 42, 7); err != nil || !known || got != first {
+		t.Fatalf("the owner's uid reads %d, %v, %v", got, known, err)
+	}
+
+	again, err := a.EFSHomeUID(t.Context(), 42, 7, in(r))
 	if err != nil || again != first {
 		t.Fatalf("asked again = %d, %v; want %d, the owner's own", again, err, first)
 	}
 
-	second, err := a.EFSHomeUID(t.Context(), 42, 8, r)
+	second, err := a.EFSHomeUID(t.Context(), 42, 8, in(r))
 	if err != nil || second != 1001 {
 		t.Fatalf("the second owner's uid = %d, %v; want 1001", second, err)
 	}
 
-	// THE OWNER'S UID IS THEIRS WHATEVER RANGE IS ASKED LATER: a range moved above it
+	// THE OWNER'S UID IS THEIRS WHATEVER IS ASKED LATER: a range moved, or a uid preferred,
 	// gives the owner the uid they hold, never a second one.
-	moved, err := a.EFSHomeUID(t.Context(), 42, 7, config.UIDRange{First: 5000, Last: 6000})
+	moved, err := a.EFSHomeUID(t.Context(), 42, 7, EFSUIDRequest{Range: config.UIDRange{First: 5000, Last: 6000},
+		Prefer: 5500})
 	if err != nil || moved != first {
 		t.Fatalf("after the range moved = %d, %v; want %d", moved, err, first)
 	}
 }
 
-// THE CHECK'S UID IS ALLOCATED AND RECORDED LIKE AN OWNER'S, so no owner is ever given it
-// whatever the range becomes, widened or narrowed; and a full range refuses with the
-// reason.
+// THE CHECK'S UID IS GIVEN AND RECORDED LIKE AN OWNER'S, so no owner is ever given it
+// whatever the range becomes; a full range refuses with the reason; a widened one gives the
+// next free uid; and a narrowed one the lowest free inside it, never one already given.
 func TestTheChecksUIDIsNeverAnOwnersAndAFullRangeRefuses(t *testing.T) {
 	t.Parallel()
 
-	a := newBareAllocator(t, Limits{MaxVCPU: 8, MaxMemory: 16 * config.GiB}, nil)
+	a := homesAllocator(t)
 	r := config.UIDRange{First: 100, Last: 102}
 
-	check, err := a.EFSCheckUID(t.Context(), r)
+	check, err := a.EFSCheckUID(t.Context(), in(r))
 	if err != nil || check != 100 {
 		t.Fatalf("the check's uid = %d, %v", check, err)
 	}
 
-	if again, err := a.EFSCheckUID(t.Context(), config.UIDRange{First: 500, Last: 600}); err != nil || again != check {
+	if again, err := a.EFSCheckUID(t.Context(), in(config.UIDRange{First: 500, Last: 600})); err != nil ||
+		again != check {
 		t.Fatalf("the check's uid asked again in another range = %d, %v; want %d", again, err, check)
 	}
 
 	for _, user := range []int64{1, 2} {
-		uid, err := a.EFSHomeUID(t.Context(), 1, user, r)
+		uid, err := a.EFSHomeUID(t.Context(), 1, user, in(r))
 		if err != nil || uid == check {
 			t.Fatalf("owner %d = %d, %v; want a uid that is not the check's", user, uid, err)
 		}
 	}
 
-	if uid, err := a.EFSHomeUID(t.Context(), 1, 3, r); !errors.Is(err, ErrEFSHomeUIDsExhausted) {
+	if uid, err := a.EFSHomeUID(t.Context(), 1, 3, in(r)); !errors.Is(err, ErrEFSHomeUIDsExhausted) {
 		t.Fatalf("a third owner in a full range = %d, %v; want ErrEFSHomeUIDsExhausted", uid, err)
 	}
 
-	// WIDENED, the range gives the next uid above every one given, never the check's.
-	if uid, err := a.EFSHomeUID(t.Context(), 1, 3, config.UIDRange{First: 100, Last: 200}); err != nil || uid != 103 {
+	if uid, err := a.EFSHomeUID(t.Context(), 1, 3, in(config.UIDRange{First: 100, Last: 200})); err != nil ||
+		uid != 103 {
 		t.Fatalf("a third owner in the widened range = %d, %v; want 103", uid, err)
 	}
 
-	// NARROWED to below what was given, a new owner is never given one already given.
-	if uid, err := a.EFSHomeUID(t.Context(), 1, 4, config.UIDRange{First: 99, Last: 101}); err == nil {
-		t.Fatalf("a narrowed range gave owner 4 uid %d, which is another's", uid)
+	if uid, err := a.EFSHomeUID(t.Context(), 1, 4, in(config.UIDRange{First: 99, Last: 101})); err != nil || uid != 99 {
+		t.Fatalf("a fourth owner in a range narrowed around given uids = %d, %v; want 99, the one free", uid, err)
+	}
+}
+
+// WHAT EFS HOLDS IS NEVER GIVEN AGAIN: a uid an access point already forces is skipped, an
+// owner whose access point survived is given its uid back, and one another owner holds
+// in the ledger refuses rather than shares it.
+func TestAUIDEFSHoldsIsNeverGivenToAnotherOwner(t *testing.T) {
+	t.Parallel()
+
+	a := homesAllocator(t)
+	r := config.UIDRange{First: 100, Last: 110}
+
+	uid, err := a.EFSHomeUID(t.Context(), 1, 1, EFSUIDRequest{Range: r, InUse: []int64{100, 101, 103}})
+	if err != nil || uid != 102 {
+		t.Fatalf("an owner beside uids EFS holds = %d, %v; want 102", uid, err)
+	}
+
+	back, err := a.EFSHomeUID(t.Context(), 1, 2, EFSUIDRequest{Range: r, Prefer: 101, InUse: []int64{100, 101}})
+	if err != nil || back != 101 {
+		t.Fatalf("an owner whose access point forces 101 = %d, %v; want 101 back", back, err)
+	}
+
+	if got, err := a.EFSHomeUID(t.Context(), 1, 3, EFSUIDRequest{Range: r, Prefer: 102}); !errors.Is(err,
+		ErrEFSHomeUIDConflict) {
+		t.Fatalf("an owner preferring another owner's uid = %d, %v; want ErrEFSHomeUIDConflict", got, err)
+	}
+
+	if _, known, _ := a.ReadEFSHomeUID(t.Context(), 1, 3); known {
+		t.Error("a conflict gave the owner a uid")
 	}
 }
 
@@ -81,7 +127,7 @@ func TestTheChecksUIDIsNeverAnOwnersAndAFullRangeRefuses(t *testing.T) {
 func TestOwnersAskingAtOnceAreGivenUIDsOfTheirOwn(t *testing.T) {
 	t.Parallel()
 
-	a := newBareAllocator(t, Limits{MaxVCPU: 8, MaxMemory: 16 * config.GiB}, nil)
+	a := homesAllocator(t)
 	r := config.UIDRange{First: 1, Last: 1000}
 
 	const owners = 16
@@ -92,7 +138,7 @@ func TestOwnersAskingAtOnceAreGivenUIDsOfTheirOwn(t *testing.T) {
 
 	for i := range owners {
 		wg.Go(func() {
-			uid, err := a.EFSHomeUID(t.Context(), 9, int64(i+1), r)
+			uid, err := a.EFSHomeUID(t.Context(), 9, int64(i+1), in(r))
 			if err != nil {
 				t.Errorf("owner %d: %v", i+1, err)
 			}
@@ -117,17 +163,27 @@ func TestOwnersAskingAtOnceAreGivenUIDsOfTheirOwn(t *testing.T) {
 func TestAnUnownedOrAnEmptyRangeIsRefused(t *testing.T) {
 	t.Parallel()
 
-	a := newBareAllocator(t, Limits{MaxVCPU: 8, MaxMemory: 16 * config.GiB}, nil)
+	a := homesAllocator(t)
 
 	for name, call := range map[string]func() error{
-		"no org":  func() error { _, err := a.EFSHomeUID(t.Context(), 0, 1, config.DefaultEFSHomeUIDs); return err },
-		"no user": func() error { _, err := a.EFSHomeUID(t.Context(), 1, -1, config.DefaultEFSHomeUIDs); return err },
+		"no org": func() error {
+			_, err := a.EFSHomeUID(t.Context(), 0, 1, in(config.DefaultEFSHomeUIDs))
+
+			return err
+		},
+		"no user": func() error {
+			_, err := a.EFSHomeUID(t.Context(), 1, -1, in(config.DefaultEFSHomeUIDs))
+
+			return err
+		},
 		"empty range": func() error {
-			_, err := a.EFSHomeUID(t.Context(), 1, 1, config.UIDRange{First: 5, Last: 5})
+			_, err := a.EFSHomeUID(t.Context(), 1, 1, in(config.UIDRange{First: 5, Last: 5}))
+
 			return err
 		},
 		"root": func() error {
-			_, err := a.EFSHomeUID(t.Context(), 1, 1, config.UIDRange{First: 0, Last: 5})
+			_, err := a.EFSHomeUID(t.Context(), 1, 1, in(config.UIDRange{First: 0, Last: 5}))
+
 			return err
 		},
 	} {
@@ -140,7 +196,7 @@ func TestAnUnownedOrAnEmptyRangeIsRefused(t *testing.T) {
 func TestAnAccessPointIsRecordedPerFileSystem(t *testing.T) {
 	t.Parallel()
 
-	a := newBareAllocator(t, Limits{MaxVCPU: 8, MaxMemory: 16 * config.GiB}, nil)
+	a := homesAllocator(t)
 
 	if _, found, err := a.ReadEFSHomeAccessPoint(t.Context(), "fs-1", 42, 7); err != nil || found {
 		t.Fatalf("before any record: found=%v, %v", found, err)
@@ -169,7 +225,8 @@ func TestAnAccessPointIsRecordedPerFileSystem(t *testing.T) {
 		t.Errorf("a record made again is %+v, not %+v", got, replaced)
 	}
 
-	if err := a.RecordEFSHomeAccessPoint(t.Context(), "fs-1", 42, 8, EFSHomeAccessPoint{ID: "fsap-2", ARN: "x"}); err == nil {
+	if err := a.RecordEFSHomeAccessPoint(t.Context(), "fs-1", 42, 8, EFSHomeAccessPoint{ID: "fsap-2",
+		ARN: "x"}); err == nil {
 		t.Error("one access point was recorded as two owners' homes")
 	}
 }
