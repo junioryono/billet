@@ -1090,8 +1090,9 @@ run_runner_images_build() {
 	# WHAT THE GUEST MECHANISM NEEDS THAT GITHUB'S IMAGE DOES NOT CARRY: dnsmasq-base
 	# for the cache's DNS remap, networkd, resolved and netplan for the network the
 	# agent reaches the metadata service over, libicu74 for the .NET runner,
-	# e2fsprogs because the host grows this filesystem, and the two a hosted runner
-	# has that CI jobs here installed every run. apt skips any GitHub already put in.
+	# e2fsprogs because the host grows this filesystem, the two a hosted runner has
+	# that CI jobs here installed every run, and tmux, which a workspace's coding agent
+	# runs in so its owner can attach to it (#1151). apt skips any GitHub already put in.
 	# IN THE BOOTED MACHINE, where the network is: a chroot has no resolver once
 	# the image's own is back.
 	#
@@ -1108,7 +1109,7 @@ run_runner_images_build() {
 		python3 /var/tmp/billet-source-manifest.py /opt/billet/IMAGE_SOURCES.tsv
 		apt-get clean
 		rm -rf /var/lib/apt/lists/*' bash \
-		dnsmasq-base systemd-resolved netplan.io libicu74 e2fsprogs apparmor python3-apt
+		dnsmasq-base systemd-resolved netplan.io libicu74 e2fsprogs apparmor python3-apt tmux
 	rm -f "$rootfs/var/tmp/billet-source-manifest.py"
 
 	stop_runner_images
@@ -1937,6 +1938,103 @@ receive_deliveries() {
 	return 1
 }
 
+# BILLET_GUEST_WORKSPACE_HOME_BEGIN
+# THE OWNER'S HOME (#513, ADR-017), which this guest's receiver mounted at
+# /var/lib/billet/home when its host pushed it, once the fork was proved unique and before
+# the host named the checkout's size, so it is there by the time the checkout is. The host
+# says one comes by its kind (home), never its key. A home the host said comes that is not
+# mounted starts no coding agent: one whose configuration landed on the guest's own disk
+# would sign its owner in where no other workspace sees it. A read that got no answer is
+# asked again after a fresh token, as the terminal's is.
+# workspace_home is empty for a workspace with no home, 1 for one whose home is mounted,
+# and missing for one whose home is not.
+workspace_home=
+check_home() {
+	local home home_read fstype
+	while :; do
+		home_read=0
+		home=$(fetch home 2>/dev/null) || home_read=$?
+		if [ "$home_read" -eq 0 ] || [ "$home_read" -eq 3 ]; then
+			break
+		fi
+		remint
+		sleep 5
+	done
+	if [ "$home_read" -eq 3 ]; then
+		return 0
+	fi
+	# THE MOUNT'S OWN FILESYSTEM, as the kernel names it: a directory of the guest's disk
+	# is not the owner's home, whatever is in it.
+	fstype=$(stat -f -c %T "${BILLET_HOME_MOUNT:-/var/lib/billet/home}" 2>/dev/null) || fstype=
+	if [ "$home" = cephfs ] && [ "$fstype" = ceph ]; then
+		workspace_home=1
+		log "the owner's home is mounted"
+	else
+		workspace_home=missing
+		log "the host said this workspace has a home, and it is not mounted, so no coding agent starts"
+	fi
+}
+# BILLET_GUEST_WORKSPACE_HOME_END
+
+# BILLET_GUEST_WORKSPACE_AGENT_BEGIN
+# THE CODING AGENT (#1151, ADR-017), last of what a workspace starts, so one that fails
+# costs its owner nothing else: in tmux, as the runner account, in the checkout, under
+# Remote Control titled by the workspace's name, on the conversation the host names or a
+# new one, its configuration in the owner's home where one is mounted. Only where the
+# image carries it (the claude-code component its deployment accepted), only with a name
+# from the host, and never where a home was said to come and is not mounted. The guest's
+# billet checks the name and the conversation and starts it; a failure is said, and the
+# workspace goes on.
+start_agent() {
+	local billet=${GUEST_BILLET:-/usr/libexec/billet/billet} name name_read conversation conversation_read
+	local -a args
+	if [ ! -x "$billet" ] || [ -z "$workspace_checkout" ]; then
+		return 0
+	fi
+	if [ ! -x "${BILLET_AGENT_CLAUDE:-/usr/local/bin/claude}" ]; then
+		log "this image carries no coding agent (its deployment accepts no claude-code component), so none starts"
+		return 0
+	fi
+	if [ "$workspace_home" = missing ]; then
+		return 0
+	fi
+	while :; do
+		name_read=0
+		name=$(fetch workspace-name 2>/dev/null) || name_read=$?
+		if [ "$name_read" -eq 0 ] || [ "$name_read" -eq 3 ]; then
+			break
+		fi
+		remint
+		sleep 5
+	done
+	if [ "$name_read" -eq 3 ]; then
+		log "the host named no workspace for the coding agent's session, so none starts"
+		return 0
+	fi
+	while :; do
+		conversation_read=0
+		conversation=$(fetch agent-conversation 2>/dev/null) || conversation_read=$?
+		if [ "$conversation_read" -eq 0 ] || [ "$conversation_read" -eq 3 ]; then
+			break
+		fi
+		remint
+		sleep 5
+	done
+	args=(guest agent start --checkout "$workspace_checkout" --name "$name")
+	if [ "$workspace_home" = 1 ]; then
+		args+=(--home)
+	fi
+	if [ "$conversation_read" -eq 0 ]; then
+		args+=(--conversation "$conversation")
+	fi
+	if "$billet" "${args[@]}"; then
+		log "started the coding agent"
+	else
+		log "the coding agent did not start"
+	fi
+}
+# BILLET_GUEST_WORKSPACE_AGENT_END
+
 # BILLET_GUEST_SECRETS_PLACE_BEGIN
 # place_secrets places the links to the workspace's secret files once its checkout is
 # mounted (#1008, ADR-043), before the browser engine and the terminal, the first things
@@ -2064,6 +2162,7 @@ if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
 	if ! mount_checkout; then
 		exit 1
 	fi
+	check_home
 	place_secrets
 	start_browser_engine
 	# BILLET_GUEST_WORKSPACE_ATTACH_START_BEGIN
@@ -2150,6 +2249,7 @@ if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
 		fi
 	fi
 	# BILLET_GUEST_WORKSPACE_PREVIEWS_END
+	start_agent
 	exit 0
 fi
 # BILLET_AGENT_WORKSPACE_END
@@ -3336,6 +3436,48 @@ TimeoutStartSec=15s
 StandardOutput=journal
 StandardError=journal
 UNIT
+
+	# A WORKSPACE OWNER'S HOME (#513, ADR-017): the directory the receiver mounts it on, root's
+	# and empty in every image, since a home is never mounted over files; and the coding
+	# agents' configuration directories in it, which every login shell of the runner account
+	# names once the home is mounted (the directories are its, 0700, and nobody else's test
+	# finds them), so the agent a person starts from the terminal shares the home too.
+	install -d -m 0755 "$rootfs/var/lib/billet/home"
+	install -m 0644 /dev/stdin "$rootfs/etc/profile.d/billet-agent-home.sh" <<'PROFILE'
+# billet: a workspace's coding agents keep their configuration in the owner's home (#513).
+if [ -d /var/lib/billet/home/claude ]; then
+	export CLAUDE_CONFIG_DIR=/var/lib/billet/home/claude
+fi
+if [ -d /var/lib/billet/home/codex ]; then
+	export CODEX_HOME=/var/lib/billet/home/codex
+fi
+PROFILE
+
+	# THE CODING AGENT'S MANAGED SETTINGS (#1151, #519), which no user or project setting
+	# overrides: the binary stays as its component's checksum proved it, never updated in
+	# place, and its hooks tell billet's guest command what state it is in (working, waiting
+	# for the person, finished), the guest's own word, which decides nothing in billet and
+	# never fails the hook. Read at /etc/claude-code/managed-settings.json on Linux
+	# (code.claude.com/docs/en/managed-settings, read 2026-12-02).
+	install -d -m 0755 "$rootfs/etc/claude-code"
+	install -m 0644 /dev/stdin "$rootfs/etc/claude-code/managed-settings.json" <<'SETTINGS'
+{
+  "env": {
+    "DISABLE_AUTOUPDATER": "1"
+  },
+  "hooks": {
+    "UserPromptSubmit": [
+      {"hooks": [{"type": "command", "command": "/usr/libexec/billet/billet guest agent report working"}]}
+    ],
+    "Notification": [
+      {"hooks": [{"type": "command", "command": "/usr/libexec/billet/billet guest agent report waiting"}]}
+    ],
+    "Stop": [
+      {"hooks": [{"type": "command", "command": "/usr/libexec/billet/billet guest agent report finished"}]}
+    ]
+  }
+}
+SETTINGS
 
 	# THE BROWSER ENGINE (#1021), NOT ENABLED EITHER: the agent starts it where the node
 	# asks, and only on a fork its hold has made unique, so no browser runs in a golden
