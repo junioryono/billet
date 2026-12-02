@@ -52,6 +52,8 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 		given       = map[string]agentauth.Owner{}
 		provisioner *ceph.Homes
 		signedOut   bool
+		// keeper is the compute of the workspace kept on the home for the sign-out.
+		keeper string
 		// signedIn says the owner's sign-in was asked for, before which no login can be live.
 		signedIn bool
 	)
@@ -181,7 +183,7 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Minute)
 		defer cancel()
 
-		signedOut = signOutFrom(t, ctx, current, computes)
+		signedOut = signOutFrom(t, ctx, current, []string{keeper}, computes)
 	})
 
 	ctl := s.scheduler.Workspaces()
@@ -273,7 +275,8 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 
 	// A KEEPER ON THE SAME HOME, on a conversation of its own, from which the run's login can
 	// be revoked whatever fails between A's removal and B's start.
-	started(workspacectl.CreateRequest{Repository: "acme/test", Name: "resume-keeper"})
+	kept, _ := started(workspacectl.CreateRequest{Repository: "acme/test", Name: "resume-keeper"})
+	keeper = kept.CurrentCompute
 
 	signedIn = true
 	t.Logf("SIGN IN with /login, then tell the agent: \"My codename for this session is %s.\" and wait for its "+
@@ -351,9 +354,12 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 
 	// AND ITS TURN IS IN A'S TRANSCRIPT: the conversation it continued is A's, not a memory
 	// of it.
-	transcript := strings.Fields(where)[0] + "/" + conversation + ".jsonl"
-	if out, status := shB.run(t, "grep -c -F '"+nonce+"' '"+transcript+"'"); status != "0" || out == "0" {
-		t.Fatalf("B's question %s is not in A's transcript %s (%s): %s", nonce, transcript, status, out)
+	// THE PATH IS FOUND IN THE GUEST, never carried through shell text: one transcript of
+	// the conversation, and B's question in it.
+	if out, status := shB.run(t, "set -o pipefail; n=$(find /var/lib/billet/home/claude/projects -name '"+
+		conversation+".jsonl' | wc -l) && [ \"$n\" = 1 ] && find /var/lib/billet/home/claude/projects -name '"+
+		conversation+".jsonl' -exec grep -c -F -- '"+nonce+"' {} +"); status != "0" || out == "0" {
+		t.Fatalf("B's question %s is not in A's one transcript (%s): %s", nonce, status, out)
 	}
 
 	t.Logf("MEASURED: B's own agent recalled A's word %s, its turn appended to A's transcript", marker)
@@ -394,25 +400,48 @@ func mustCheckoutDir(t *testing.T, repository string) string {
 	return dir
 }
 
-// signOutFrom signs the run's agent out from the newest of computes whose guest still
-// runs, through a terminal that lasts as long as ctx, and says whether it did.
-func signOutFrom(t *testing.T, ctx context.Context, p provider.Provider, computes []string) bool {
+// signOutFrom signs the run's agent out from a guest still running on the home, trying
+// first the guests it names and then every other, newest first, each through a terminal of
+// its own that lasts as long as ctx: one whose terminal or sign-out fails passes to the
+// next. It says whether one did.
+func signOutFrom(t *testing.T, ctx context.Context, p provider.Provider, first, computes []string) bool {
 	t.Helper()
 
+	order := append([]string{}, first...)
 	for i := len(computes) - 1; i >= 0; i-- {
-		instance := provider.InstanceName(computes[i])
+		order = append(order, computes[i])
+	}
 
-		if _, found, err := p.Find(ctx, instance); err != nil || !found {
+	tried := map[string]bool{}
+
+	for _, c := range order {
+		if c == "" || tried[c] {
 			continue
 		}
 
-		sh := openHomeShellIn(t, ctx, p, instance)
+		tried[c] = true
+		instance := provider.InstanceName(c)
 
-		out, status := sh.run(t, "sudo -u runner env CLAUDE_CONFIG_DIR=/var/lib/billet/home/claude "+
+		if in, found, err := p.Find(ctx, instance); err != nil || !found || in == nil || !in.Running {
+			continue
+		}
+
+		sh, closeShell, err := openHomeShellErr(ctx, p, instance, time.Minute)
+		if err != nil {
+			t.Logf("cleanup: no terminal in %s: %v", instance, err)
+
+			continue
+		}
+
+		out, status, err := sh.runErr("sudo -u runner env CLAUDE_CONFIG_DIR=/var/lib/billet/home/claude " +
 			"timeout 60 /usr/local/bin/claude auth logout </dev/null")
-		t.Logf("cleanup: the agent's sign-out from %s answered %s: %s", instance, status, out)
+		closeShell()
 
-		return status == "0"
+		t.Logf("cleanup: the agent's sign-out from %s answered %s (%v): %s", instance, status, err, out)
+
+		if err == nil && status == "0" {
+			return true
+		}
 	}
 
 	return false

@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -113,9 +114,25 @@ func openHomeShell(t *testing.T, p provider.Provider, instance string) *homeShel
 func openHomeShellIn(t *testing.T, ctx context.Context, p provider.Provider, instance string) *homeShell {
 	t.Helper()
 
+	sh, closeShell, err := openHomeShellErr(ctx, p, instance, 3*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(closeShell)
+
+	return sh
+}
+
+// openHomeShellErr opens a terminal in the guest of instance on p, waiting at most wait
+// for its server, and answers how to close it; it fails nothing, so a cleanup can try the
+// next guest.
+func openHomeShellErr(ctx context.Context, p provider.Provider, instance string, wait time.Duration) (*homeShell,
+	func(), error,
+) {
 	fc, ok := p.(*firecracker.Provider)
 	if !ok {
-		t.Fatalf("the stack's provider is %T, not Firecracker's", p)
+		return nil, nil, fmt.Errorf("the stack's provider is %T, not Firecracker's", p)
 	}
 
 	planeEnd, nodeEnd := net.Pipe()
@@ -125,25 +142,29 @@ func openHomeShellIn(t *testing.T, ctx context.Context, p provider.Provider, ins
 			return fc.DialGuest(ctx, instance, guestattach.Port)
 		})
 
-	t.Cleanup(func() {
+	closeShell := func() {
 		_ = plane.Close()
 		nodeSide.Wait()
-	})
+	}
 
-	deadline := time.Now().Add(3 * time.Minute)
+	deadline := time.Now().Add(wait)
 
 	for {
 		stream, err := plane.Open(ctx, []byte("terminal"))
 		if err == nil {
 			if err := relay.WriteFrame(stream, relay.KindResize, relay.ResizePayload(50, 200)); err != nil {
-				t.Fatalf("size the terminal: %v", err)
+				closeShell()
+
+				return nil, nil, fmt.Errorf("size the terminal: %w", err)
 			}
 
-			return &homeShell{stream: stream}
+			return &homeShell{stream: stream}, closeShell, nil
 		}
 
-		if time.Now().After(deadline) {
-			t.Fatalf("the guest's terminal never answered: %v", err)
+		if time.Now().After(deadline) || ctx.Err() != nil {
+			closeShell()
+
+			return nil, nil, fmt.Errorf("the guest's terminal never answered: %w", err)
 		}
 
 		time.Sleep(2 * time.Second)
@@ -155,16 +176,26 @@ func openHomeShellIn(t *testing.T, ctx context.Context, p provider.Provider, ins
 func (g *homeShell) run(t *testing.T, command string) (string, string) {
 	t.Helper()
 
+	out, status, err := g.runErr(command)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return out, status
+}
+
+// runErr is run, failing nothing, for a cleanup that tries the next guest.
+func (g *homeShell) runErr(command string) (string, string, error) {
 	nonce := make([]byte, 6)
 	if _, err := rand.Read(nonce); err != nil {
-		t.Fatal(err)
+		return "", "", err
 	}
 
 	begin, end := "BEGIN-"+hex.EncodeToString(nonce), "END-"+hex.EncodeToString(nonce)
 	line := "echo " + begin + "; ( " + command + " ) 2>&1; echo " + end + " $?\n"
 
 	if err := relay.WriteFrame(g.stream, relay.KindData, []byte(line)); err != nil {
-		t.Fatalf("type into the terminal: %v", err)
+		return "", "", fmt.Errorf("type into the terminal: %w", err)
 	}
 
 	var seen bytes.Buffer
@@ -207,7 +238,8 @@ func (g *homeShell) run(t *testing.T, command string) (string, string) {
 		_ = g.stream.Close()
 		<-done
 
-		t.Fatalf("%q never finished in the guest; it printed:\n%s", g.shown(command), g.shown(seen.String()))
+		return "", "", fmt.Errorf("%q never finished in the guest; it printed:\n%s", g.shown(command),
+			g.shown(seen.String()))
 	}
 
 	out := strings.ReplaceAll(seen.String(), "\r", "")
@@ -216,12 +248,12 @@ func (g *homeShell) run(t *testing.T, command string) (string, string) {
 	to := strings.LastIndex(out, end+" ")
 
 	if from < 0 || to < from {
-		t.Fatalf("could not read %q's output from:\n%s", g.shown(command), g.shown(out))
+		return "", "", fmt.Errorf("could not read %q's output from:\n%s", g.shown(command), g.shown(out))
 	}
 
 	status, _, _ := strings.Cut(out[to+len(end)+1:], "\n")
 
-	return g.shown(strings.TrimSpace(out[from+len(begin)+1 : to])), strings.TrimSpace(status)
+	return g.shown(strings.TrimSpace(out[from+len(begin)+1 : to])), strings.TrimSpace(status), nil
 }
 
 // A WORKSPACE OWNER'S HOME, THROUGH THE CONTROL PLANE, ON A REAL FIRECRACKER HOST (#513's
