@@ -212,7 +212,6 @@ func Clone(ctx context.Context, req Request, checkout string, opts Options) Outc
 	return outcome
 }
 
-
 // The states a checkout's root is found in before a clone.
 type rootState int
 
