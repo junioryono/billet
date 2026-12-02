@@ -66,7 +66,7 @@ func TestTheCertificateCarriesEFSUtilsExtensions(t *testing.T) {
 func readCert(t *testing.T, path string) *x509.Certificate {
 	t.Helper()
 
-	raw, err := os.ReadFile(path) //nolint:gosec // a test's named input
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,7 +87,7 @@ func readCert(t *testing.T, path string) *x509.Certificate {
 func readKey(t *testing.T, path string) *rsa.PrivateKey {
 	t.Helper()
 
-	raw, err := os.ReadFile(path) //nolint:gosec // a test's named input
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
