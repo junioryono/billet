@@ -24,6 +24,11 @@ type BrowsersConfig struct {
 	// name. Absent, 5m and 30m.
 	IdleTimeout    string `yaml:"idle_timeout,omitempty"`
 	MaxIdleTimeout string `yaml:"max_idle_timeout,omitempty"`
+	// InteractiveIdleTimeout and MaxInteractiveIdleTimeout are the same for an
+	// interactive session, one a person signs in through its live view and whose viewer
+	// keeps it in use: a person is slower than a program. Absent, 15m and 2h.
+	InteractiveIdleTimeout    string `yaml:"interactive_idle_timeout,omitempty"`
+	MaxInteractiveIdleTimeout string `yaml:"max_interactive_idle_timeout,omitempty"`
 	// Lifetime is how long a session may run at all before its release is asked, when
 	// its request names none, and MaxLifetime the most a request may name. Absent, 1h
 	// and 24h.
@@ -36,11 +41,13 @@ type BrowsersConfig struct {
 
 // The browser sessions' timeouts when server.browsers names none.
 const (
-	DefaultBrowserIdleTimeout    = 5 * time.Minute
-	DefaultBrowserMaxIdleTimeout = 30 * time.Minute
-	DefaultBrowserLifetime       = time.Hour
-	DefaultBrowserMaxLifetime    = 24 * time.Hour
-	DefaultBrowserStartTimeout   = 3 * time.Minute
+	DefaultBrowserIdleTimeout               = 5 * time.Minute
+	DefaultBrowserMaxIdleTimeout            = 30 * time.Minute
+	DefaultBrowserInteractiveIdleTimeout    = 15 * time.Minute
+	DefaultBrowserMaxInteractiveIdleTimeout = 2 * time.Hour
+	DefaultBrowserLifetime                  = time.Hour
+	DefaultBrowserMaxLifetime               = 24 * time.Hour
+	DefaultBrowserStartTimeout              = 3 * time.Minute
 )
 
 // MinBrowserTimeout is the least any browser session timeout may be, configured or
@@ -49,7 +56,17 @@ const MinBrowserTimeout = 30 * time.Second
 
 // BrowserTimeouts are the timeouts in force.
 type BrowserTimeouts struct {
-	Idle, MaxIdle, Lifetime, MaxLifetime, Start time.Duration
+	Idle, MaxIdle, InteractiveIdle, MaxInteractiveIdle, Lifetime, MaxLifetime, Start time.Duration
+}
+
+// IdleFor is the idle timeout a session takes when its request names none, and the
+// most it may name: an interactive session's, or any other's.
+func (t BrowserTimeouts) IdleFor(interactive bool) (def, maxIdle time.Duration) {
+	if interactive {
+		return t.InteractiveIdle, t.MaxInteractiveIdle
+	}
+
+	return t.Idle, t.MaxIdle
 }
 
 // Timeouts is the timeouts in force: each configured one, or its default. Validation
@@ -57,15 +74,18 @@ type BrowserTimeouts struct {
 func (b *BrowsersConfig) Timeouts() BrowserTimeouts {
 	if b == nil {
 		return BrowserTimeouts{Idle: DefaultBrowserIdleTimeout, MaxIdle: DefaultBrowserMaxIdleTimeout,
+			InteractiveIdle: DefaultBrowserInteractiveIdleTimeout, MaxInteractiveIdle: DefaultBrowserMaxInteractiveIdleTimeout,
 			Lifetime: DefaultBrowserLifetime, MaxLifetime: DefaultBrowserMaxLifetime, Start: DefaultBrowserStartTimeout}
 	}
 
 	return BrowserTimeouts{
-		Idle:        orDefault(b.IdleTimeout, DefaultBrowserIdleTimeout),
-		MaxIdle:     orDefault(b.MaxIdleTimeout, DefaultBrowserMaxIdleTimeout),
-		Lifetime:    orDefault(b.Lifetime, DefaultBrowserLifetime),
-		MaxLifetime: orDefault(b.MaxLifetime, DefaultBrowserMaxLifetime),
-		Start:       orDefault(b.StartTimeout, DefaultBrowserStartTimeout),
+		Idle:               orDefault(b.IdleTimeout, DefaultBrowserIdleTimeout),
+		MaxIdle:            orDefault(b.MaxIdleTimeout, DefaultBrowserMaxIdleTimeout),
+		InteractiveIdle:    orDefault(b.InteractiveIdleTimeout, DefaultBrowserInteractiveIdleTimeout),
+		MaxInteractiveIdle: orDefault(b.MaxInteractiveIdleTimeout, DefaultBrowserMaxInteractiveIdleTimeout),
+		Lifetime:           orDefault(b.Lifetime, DefaultBrowserLifetime),
+		MaxLifetime:        orDefault(b.MaxLifetime, DefaultBrowserMaxLifetime),
+		Start:              orDefault(b.StartTimeout, DefaultBrowserStartTimeout),
 	}
 }
 
@@ -151,7 +171,9 @@ func (c *Config) validateBrowsers() []error {
 	for _, f := range []struct {
 		key, raw string
 	}{
-		{"idle_timeout", b.IdleTimeout}, {"max_idle_timeout", b.MaxIdleTimeout}, {"lifetime", b.Lifetime},
+		{"idle_timeout", b.IdleTimeout}, {"max_idle_timeout", b.MaxIdleTimeout},
+		{"interactive_idle_timeout", b.InteractiveIdleTimeout},
+		{"max_interactive_idle_timeout", b.MaxInteractiveIdleTimeout}, {"lifetime", b.Lifetime},
 		{"max_lifetime", b.MaxLifetime}, {"start_timeout", b.StartTimeout},
 	} {
 		if f.raw == "" {
@@ -178,6 +200,11 @@ func (c *Config) validateBrowsers() []error {
 		if t.Idle > t.MaxIdle {
 			errs = append(errs, fmt.Errorf("server.browsers.idle_timeout %s is more than max_idle_timeout %s",
 				t.Idle, t.MaxIdle))
+		}
+
+		if t.InteractiveIdle > t.MaxInteractiveIdle {
+			errs = append(errs, fmt.Errorf("server.browsers.interactive_idle_timeout %s is more than "+
+				"max_interactive_idle_timeout %s", t.InteractiveIdle, t.MaxInteractiveIdle))
 		}
 
 		if t.Lifetime > t.MaxLifetime {
