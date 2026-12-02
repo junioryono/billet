@@ -56,10 +56,12 @@ func TestTheAgentCopiesWhatItsHostAskedFromAViewMountedReadOnly(t *testing.T) {
 		// let go.
 		mountedBefore bool
 		stuck         bool
-		// unreadable is a mountpoint that answers neither yes nor no, and leftover an earlier
-		// run's directory that is no mount point.
+		// unreadable is a mountpoint that answers neither yes nor no, leftover an earlier run's
+		// directory that is no mount point, and killed a mount whose command failed after the
+		// kernel attached the device.
 		unreadable bool
 		leftover   bool
+		killed     bool
 		wantCopy   bool
 		says       string
 	}{
@@ -74,6 +76,8 @@ func TestTheAgentCopiesWhatItsHostAskedFromAViewMountedReadOnly(t *testing.T) {
 			answers: []string{"0 " + request}, leftover: true, wantCopy: true},
 		{name: "a view whose mount cannot be told apart", checkout: "/work/acme/web",
 			answers: []string{"0 " + request}, unreadable: true, says: "nothing is copied now"},
+		{name: "a mount killed after the kernel attached the view", checkout: "/work/acme/web",
+			answers: []string{"0 " + request}, mountFails: true, killed: true, wantCopy: true},
 		{name: "a view that will not mount", checkout: "/work/acme/web", answers: []string{"0 " + request},
 			mountFails: true, wantCopy: true, says: "did not mount"},
 		{name: "not asked", checkout: "/work/acme/web", answers: []string{"3"}},
@@ -109,8 +113,9 @@ func TestTheAgentCopiesWhatItsHostAskedFromAViewMountedReadOnly(t *testing.T) {
 				"remint() { echo remint >>\"$CALLS\"; }\n" +
 				"sleep() { :; }\n" +
 				"systemctl() { echo \"systemctl $*\" >>\"$CALLS\"; }\n" +
-				"mount() { echo \"mount $*\" >>\"$CALLS\"; if [ " + mountStatus + " = 0 ]; then : >\"$MOUNTED\"; fi; " +
-				"return " + mountStatus + "; }\n" +
+				// A MOUNT KILLED AFTER THE KERNEL ATTACHED THE DEVICE leaves it mounted and fails.
+				"mount() { echo \"mount $*\" >>\"$CALLS\"; if [ " + mountStatus + " = 0 ] || " +
+				"[ \"${KILLED:-}\" = 1 ]; then : >\"$MOUNTED\"; fi; return " + mountStatus + "; }\n" +
 				"umount() { echo \"umount $*\" >>\"$CALLS\"; if [ \"${STUCK:-}\" = 1 ]; then return 1; fi; " +
 				"rm -f \"$MOUNTED\"; }\n" +
 				// AS util-linux 2.39.3 ANSWERS: 1 for a path it cannot read, 0 for a mount point, 32
@@ -148,8 +153,13 @@ func TestTheAgentCopiesWhatItsHostAskedFromAViewMountedReadOnly(t *testing.T) {
 				unreadable = "1"
 			}
 
+			killed := "0"
+			if tc.killed {
+				killed = "1"
+			}
+
 			cmd.Env = append(os.Environ(), "CALLS="+calls, "ANSWERS="+answers, "MOUNTED="+mounted, "STUCK="+stuck,
-				"UNREADABLE="+unreadable)
+				"UNREADABLE="+unreadable, "KILLED="+killed)
 
 			if out, err := cmd.CombinedOutput(); err != nil {
 				t.Fatalf("the block failed: %v\n%s", err, out)
@@ -200,13 +210,25 @@ func TestTheAgentCopiesWhatItsHostAskedFromAViewMountedReadOnly(t *testing.T) {
 				t.Errorf("billet was not handed the request on stdin alone: %s", text)
 			}
 
+			// A MOUNT KILLED AFTER IT ATTACHED THE DEVICE is let go of before the copy says anything.
+			if tc.killed {
+				if first := strings.Index(text, "umount "+viewRoot+"/view\n"); first < 0 || first > ran {
+					t.Errorf("a mount that failed after attaching the view was unmounted at %d, the copy run at %d: %s",
+						first, ran, text)
+				}
+
+				if _, err := os.Stat(mounted); err == nil {
+					t.Errorf("the view is still mounted after the run: %s", text)
+				}
+			}
+
 			// A VIEW THAT MOUNTED IS LET GO OF ONCE THE COPY ENDS; ONE THAT DID NOT IS NEVER
 			// HANDED TO IT: the copy is given a path that names nothing.
-			if tc.mountFails {
+			if tc.mountFails && !tc.killed {
 				if _, err := os.Stat(view); unmounted >= 0 || err == nil {
 					t.Errorf("a view that did not mount was unmounted, or handed to the copy (%v): %s", err, text)
 				}
-			} else if unmounted < ran || !strings.Contains(text, "view there") {
+			} else if !tc.mountFails && (unmounted < ran || !strings.Contains(text, "view there")) {
 				t.Errorf("the view was unmounted at %d, the copy run at %d: %s", unmounted, ran, text)
 			}
 

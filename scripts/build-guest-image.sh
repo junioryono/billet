@@ -2203,10 +2203,22 @@ fork_checkout() {
 		return 0
 	fi
 	# THE VIEW, PROVED NOT MOUNTED, mounted now; one that will not mount hands the copy a path
-	# that names nothing, so it says it could not read the view.
+	# that names nothing, so it says it could not read the view, but only once the directory is
+	# proved no mount point again: a mount that failed may still have left the device mounted
+	# (its command killed after the kernel attached it), and is let go of first.
 	if mount -t ext4 -o ro,noload,nosuid,nodev,noexec "$view_device" "$view_root/view" 2>/dev/null; then
 		view="$view_root/view"
 	else
+		mounted=0
+		mountpoint -q "$view_root/view" 2>/dev/null || mounted=$?
+		if [ "$mounted" -eq 0 ] && umount "$view_root/view" 2>/dev/null; then
+			mounted=0
+			mountpoint -q "$view_root/view" 2>/dev/null || mounted=$?
+		fi
+		if [ "$mounted" -ne 32 ]; then
+			log "the fork's view did not mount and could not be proved let go of, so nothing is copied now"
+			return 0
+		fi
 		log "the fork's view did not mount, so nothing is copied from it"
 	fi
 	log "copying the source's checkout into the fork's; the terminal starts once it ends"
