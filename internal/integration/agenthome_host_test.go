@@ -75,7 +75,7 @@ var credentialName = regexp.MustCompile(`(?i)(?:"[^"\\\n]*?(?:key|token|secret|p
 
 // scalarValue is a value that is a JSON number, true, false or null, and ends there: what a
 // field named for a credential holds when it counts or flags one (input_tokens, has_key).
-var scalarValue = regexp.MustCompile(`^(?:-?\d[0-9.eE+\-]*|true|false|null)(?:[\s,}\]]|$)`)
+var scalarValue = regexp.MustCompile(`^(?:-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+\-]?\d+)?|true|false|null)(?:[\s,}\]]|$)`)
 
 // redactCredentialFields takes, after the first field named for a credential whose value is
 // not a scalar, everything to the end of the text. A value is never matched for its end, which

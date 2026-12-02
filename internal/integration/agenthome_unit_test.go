@@ -318,8 +318,10 @@ func TestAgentHomeRedactsACredentialItCannotBound(t *testing.T) {
 		// is judged on its own.
 		`{"input_tokens":123,"output_tokens":4.5e2,"has_key":true,"api_key":null,"model":"m"}`: `{"input_tokens":123,"output_tokens":4.5e2,"has_key":true,"api_key":null,"model":"m"}`,
 		`{"input_tokens": 12, "token":"opaque-first"} after`:                                   `{"input_tokens": 12, "token":"<redacted>"`,
-		`{"token":123abc}`: `{"token":"<redacted>"`,
-		`{"token":-1}`:     `{"token":-1}`,
+		`{"token":123abc}`:                    `{"token":"<redacted>"`,
+		`{"token":1e+,"next":"opaque-first"}`: `{"token":"<redacted>"`,
+		`{"token":1-2}`:                       `{"token":"<redacted>"`,
+		`{"token":-1}`:                        `{"token":-1}`,
 	} {
 		if got := redactText("before " + in); got != "before "+want {
 			t.Errorf("%q redacted as %q, want %q", in, got, "before "+want)
