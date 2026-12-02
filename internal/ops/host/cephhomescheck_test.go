@@ -213,9 +213,9 @@ func TestTheControlPlanesCheckAsksAboutCephFSHomes(t *testing.T) {
 
 	// THE OWED KEYS ARE SAID BEFORE EITHER STORE IS ASKED, each of which returns early on what
 	// it could not prove: a store this host cannot reach is when the count matters most.
-	owed := strings.Index(string(body), "reportOwedHomeKeys(ctx, env, a)")
+	owed := bytes.Index(body, []byte("reportOwedHomeKeys(ctx, env, a)"))
 	for _, probe := range []string{"checkEFSHomes(ctx, env, cfg, a, skipNetworkProbes)", "checkCephHomes(ctx, env, "} {
-		if at := strings.Index(string(body), probe); owed < 0 || at < 0 || owed > at {
+		if at := bytes.Index(body, []byte(probe)); owed < 0 || at < 0 || owed > at {
 			t.Errorf("check.go says the owed keys at %d, after %s at %d", owed, probe, at)
 		}
 	}
