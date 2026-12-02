@@ -57,6 +57,13 @@ type WorkspaceResponse struct {
 	// to rebuild, or together they are past what a workspace receives (#1008). Empty when
 	// a set was applied or none was sent.
 	SecretsRefusal string `json:"secrets_refusal"`
+	// Ref is the ref its checkout was asked to be cloned at, empty for the repository's
+	// default branch; Clone is what became of that clone (pending, cloned or refused,
+	// empty when none was asked, as for a fork), and CloneRefusal why a refused one was,
+	// labelled where it is the guest's word (#1150).
+	Ref          string `json:"ref"`
+	Clone        string `json:"clone"`
+	CloneRefusal string `json:"clone_refusal"`
 	// IdleWarnedAt is when its owner was warned it had been idle; a suspension is
 	// recommended, and nothing is stopped.
 	IdleWarnedAt string `json:"idle_warned_at"`
@@ -80,6 +87,10 @@ type CreateWorkspaceRequest struct {
 	// Golden is the golden to restore from; empty is the newest published golden of
 	// the repository.
 	Golden string `json:"golden,omitempty"`
+	// Ref is the branch, tag or whole commit its checkout is cloned at (#1150); empty is
+	// the repository's default branch. A branch is checked out as a local branch
+	// tracking origin's, and a tag or a commit leaves HEAD detached.
+	Ref string `json:"ref,omitempty"`
 }
 
 // ForkWorkspaceRequest asks for a fork of a running workspace.

@@ -161,13 +161,16 @@ func create(ctx context.Context, env cli.Env, args []string) error {
 	repository := fs.String("repository", "", "the repository, owner/name (required)")
 	name := fs.String("name", "", "the workspace's name, a lowercase DNS label (required)")
 	golden := fs.String("golden", "", "the golden to start from; absent, the newest of the repository")
+	ref := fs.String("ref", "", "the branch, tag or whole commit the checkout is cloned at; absent, the "+
+		"repository's default branch")
 
 	if err := cli.Parse(fs, args); err != nil {
 		return err
 	}
 
 	if *repository == "" || *name == "" {
-		return errors.New("usage: billet ws new --repository OWNER/NAME --name NAME [--golden ID] [--wait]")
+		return errors.New("usage: billet ws new --repository OWNER/NAME --name NAME [--golden ID] [--ref REF] " +
+			"[--wait]")
 	}
 
 	cl, err := signedIn(ctx, env, *c.server)
@@ -177,7 +180,8 @@ func create(ctx context.Context, env cli.Env, args []string) error {
 
 	var ws apiwire.WorkspaceResponse
 	if err := cl.do(ctx, http.MethodPost, "/api/v1/workspaces",
-		apiwire.CreateWorkspaceRequest{Repository: *repository, Name: *name, Golden: *golden}, &ws); err != nil {
+		apiwire.CreateWorkspaceRequest{Repository: *repository, Name: *name, Golden: *golden, Ref: *ref},
+		&ws); err != nil {
 		return err
 	}
 	if workspace.CheckID(ws.ID) != nil || ws.Name != *name || !strings.EqualFold(ws.Repository, *repository) {
@@ -394,6 +398,10 @@ func printWorkspace(out io.Writer, ws apiwire.WorkspaceResponse, asJSON bool) er
 	}
 	if ws.SecretsRefusal != "" {
 		fmt.Fprintf(out, "  secrets:     %s\n", ws.SecretsRefusal)
+	}
+	if line := workspace.DescribeClone(ws.Repository, ws.Ref, workspace.CloneState(ws.Clone),
+		ws.CloneRefusal); line != "" {
+		fmt.Fprintf(out, "  checkout:    %s\n", line)
 	}
 	if ws.ForkedFrom != "" {
 		fmt.Fprintf(out, "  forked from: %s, on branch %s\n", ws.ForkedFrom, ws.Branch)

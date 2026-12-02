@@ -34,8 +34,8 @@ import (
 	"time"
 
 	"github.com/junioryono/billet/internal/agentauth"
-	"github.com/junioryono/billet/internal/guestclone"
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/guestclone"
 	"github.com/junioryono/billet/internal/guestsecrets"
 	"github.com/junioryono/billet/internal/provider"
 )

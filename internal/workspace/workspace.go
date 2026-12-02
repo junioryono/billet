@@ -346,6 +346,27 @@ func (r CloneRefusal) Valid() bool {
 	}
 }
 
+// DescribeClone is a workspace's checkout as its owner and an operator are shown it: the
+// clone pending or made, or refused, the refusal as Describe words it; "" when no clone
+// was asked.
+func DescribeClone(repository, ref string, state CloneState, refusal string) string {
+	at := repository + "@" + ref
+	if ref == "" {
+		at = repository + " at its default branch"
+	}
+
+	switch state {
+	case ClonePending:
+		return "cloning " + at + " (not yet said to have ended)"
+	case CloneCloned:
+		return "cloned " + at
+	case CloneRefused:
+		return refusal
+	}
+
+	return ""
+}
+
 // Describe is how a refused clone is shown to its owner and an operator, naming what to
 // clone by hand, or "" for none. A reason the guest gave is labelled as its own.
 func (r CloneRefusal) Describe(repository, ref, golden string) string {

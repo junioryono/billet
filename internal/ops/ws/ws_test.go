@@ -85,8 +85,10 @@ type fakeEdge struct {
 	// suspended; createAnswer a create's answer; trailing answers a refresh with an
 	// invalid_grant and a second document after it; revokePage answers a revocation
 	// with a page. reads and creates count those requests.
-	pollID         string
-	createAnswer   *apiwire.WorkspaceResponse
+	pollID       string
+	createAnswer *apiwire.WorkspaceResponse
+	// created is the last create's body as the edge read it.
+	created        apiwire.CreateWorkspaceRequest
 	trailing       bool
 	revokePage     bool
 	revokeBlank    bool
@@ -260,8 +262,15 @@ func newFakeEdge(t *testing.T) *fakeEdge {
 		if !e.authorised(w, r) {
 			return
 		}
+		var body apiwire.CreateWorkspaceRequest
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, "unreadable", http.StatusBadRequest)
+
+			return
+		}
 		e.mu.Lock()
 		e.creates++
+		e.created = body
 		answer := e.createAnswer
 		e.mu.Unlock()
 		if answer == nil {
@@ -2385,6 +2394,17 @@ func TestANewWorkspaceAnsweredWithNoneIsNotRecorded(t *testing.T) {
 		strings.Contains(out.String(), "Recorded") {
 		t.Errorf("a new workspace answered with none: %v, %q", err, out.String())
 	}
+
+	// THE REF IT NAMES REACHES THE EDGE, so its checkout is cloned there (#1150).
+	if err := Run(t.Context(), env, []string{"new", "--repository", "acme/api", "--name", "feature", "--ref",
+		"release/1"}); err == nil {
+		t.Error("a new workspace answered with none was recorded")
+	}
+	e.mu.Lock()
+	if e.created.Ref != "release/1" || e.created.Repository != "acme/api" {
+		t.Errorf("the edge was asked %+v, want the ref release/1", e.created)
+	}
+	e.mu.Unlock()
 
 	// ANOTHER REPOSITORY'S, OR THE ONE ASKED FOR.
 	for name, a := range map[string]apiwire.WorkspaceResponse{

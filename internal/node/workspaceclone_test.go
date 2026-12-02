@@ -71,8 +71,8 @@ func TestACloneThatIsNotACreatesIsRefusedUnasked(t *testing.T) {
 		kind nodeapi.CommandKind
 		ref  string
 	}{
-		"a fork's":                   {nodeapi.CommandWorkspaceFork, "main"},
-		"a resume's":                 {nodeapi.CommandWorkspaceResume, "main"},
+		"a fork's":                  {nodeapi.CommandWorkspaceFork, "main"},
+		"a resume's":                {nodeapi.CommandWorkspaceResume, "main"},
 		"a ref git reads as a flag": {nodeapi.CommandWorkspaceLaunch, "--upload-pack=x"},
 	} {
 		r, host := launchingRunner(t, nil)

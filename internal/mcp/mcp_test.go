@@ -74,9 +74,9 @@ func (b *backend) Get(ctx context.Context, id string) (workspace.Workspace, erro
 	return workspace.Workspace{}, api.ErrNoWorkspace
 }
 
-func (b *backend) Create(_ context.Context, o api.WorkspaceOwner, repo, name, _ string) (workspace.Workspace, error) {
+func (b *backend) Create(_ context.Context, o api.WorkspaceOwner, repo, name, _, ref string) (workspace.Workspace, error) {
 	return workspace.Workspace{ID: strings.Repeat("c", 32), OwnerID: o.ID, Owner: o.Login, Repository: repo, Name: name,
-		State: workspace.StateCreating}, nil
+		State: workspace.StateCreating, Ref: ref, Clone: workspace.ClonePending}, nil
 }
 
 func (b *backend) Fork(context.Context, api.WorkspaceOwner, string, string, string) (workspace.Workspace, error) {
@@ -285,8 +285,9 @@ func TestEachCallActsForItsOwnPerson(t *testing.T) {
 	}
 
 	var created api.WorkspaceResponse
-	structured(t, call(t, me, "create_workspace", map[string]any{"repository": "acme/api", "name": "new-one"}), &created)
-	if created.Owner != "p1001" || created.Name != "new-one" {
+	structured(t, call(t, me, "create_workspace", map[string]any{"repository": "acme/api", "name": "new-one",
+		"ref": "release/1"}), &created)
+	if created.Owner != "p1001" || created.Name != "new-one" || created.Ref != "release/1" || created.Clone != "pending" {
 		t.Errorf("a create made %+v", created)
 	}
 

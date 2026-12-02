@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/junioryono/billet/internal/api/apiwire"
+	"github.com/junioryono/billet/internal/guestclone"
 	"github.com/junioryono/billet/internal/webauth"
 	"github.com/junioryono/billet/internal/workspace"
 )
@@ -51,8 +52,9 @@ type Workspaces interface {
 	Get(ctx context.Context, id string) (workspace.Workspace, error)
 	// Create records a workspace of repository for owner, from golden or, empty,
 	// the newest published golden of the repository, once the owner is proved able
-	// to write to it.
-	Create(ctx context.Context, owner WorkspaceOwner, repository, name, golden string) (workspace.Workspace, error)
+	// to write to it, its checkout cloned at ref, empty for the default branch.
+	Create(ctx context.Context, owner WorkspaceOwner, repository, name, golden, ref string) (workspace.Workspace,
+		error)
 	// Fork records a fork of the source for its owner, once proved.
 	Fork(ctx context.Context, owner WorkspaceOwner, sourceID, name, branch string) (workspace.Workspace, error)
 	// Resume records a resume, once the owner is proved.
@@ -268,8 +270,12 @@ func (o *WorkspaceOps) Create(ctx context.Context, g *webauth.Grant, req CreateW
 		return WorkspaceResponse{}, &Refusal{http.StatusBadRequest, CodeBadRequest,
 			"repository is owner/name"}
 	}
+	if guestclone.CheckRef(req.Ref) != nil {
+		return WorkspaceResponse{}, &Refusal{http.StatusBadRequest, CodeBadRequest,
+			"ref is a branch, a tag or a whole commit, as git names one, of at most 255 printable characters"}
+	}
 
-	ws, err := o.ws.Create(ctx, owner, req.Repository, req.Name, req.Golden)
+	ws, err := o.ws.Create(ctx, owner, req.Repository, req.Name, req.Golden, req.Ref)
 	if err != nil {
 		return WorkspaceResponse{}, asRefusal(err)
 	}
@@ -433,7 +439,9 @@ func workspaceResponse(ws *workspace.Workspace) WorkspaceResponse {
 		RequestedBy: ws.RequestedBy, RequestedAt: stamp(ws.RequestedAt), Branch: ws.Branch,
 		ForkedFrom: ws.ForkedFrom, Recovery: ws.Recovery, IdleWarnedAt: stamp(ws.IdleWarnedAt),
 		TokenRefusal: ws.TokenRefusal.Describe(), SecretsRefusal: ws.SecretsRefusal.Describe(ws.GoldenID),
-		CreatedAt: stamp(ws.CreatedAt), UpdatedAt: stamp(ws.UpdatedAt), DestroyedAt: stamp(ws.DestroyedAt)}
+		Ref: ws.Ref, Clone: string(ws.Clone),
+		CloneRefusal: ws.CloneRefusal.Describe(ws.Repository, ws.Ref, ws.GoldenID),
+		CreatedAt:    stamp(ws.CreatedAt), UpdatedAt: stamp(ws.UpdatedAt), DestroyedAt: stamp(ws.DestroyedAt)}
 }
 
 // stamp is a ledger time as RFC 3339 in UTC, or as the ledger wrote it when it does
