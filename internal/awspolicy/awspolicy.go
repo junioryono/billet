@@ -1565,6 +1565,13 @@ func backupStatements(partition, suffix, region string, b Backup) ([]Statement, 
 // objects under its prefix, and a customer-managed key through S3 alone.
 func browserContextStatements(partition, suffix, region, owner string, b BrowserContexts) ([]Statement, error) {
 	if b.Region != "" {
+		// A BUCKET IN ANOTHER PARTITION is none this policy can grant: its ARN would name it in
+		// the compute's partition, which no bucket there is.
+		if got := PartitionForRegion(b.Region); got != partition {
+			return nil, fmt.Errorf("awspolicy: the browser context bucket's region %q is in partition %s, and this "+
+				"policy is for %s", b.Region, got, partition)
+		}
+
 		region = b.Region
 	}
 
@@ -1606,6 +1613,12 @@ func browserContextStatements(partition, suffix, region, owner string, b Browser
 
 		if err := requireARN(b.KMSKeyARN, "kms", "key/", partition, region); err != nil {
 			return nil, fmt.Errorf("browser context KMS key: %w", err)
+		}
+
+		// ONE LITERAL KEY, as the sealing key's grant requires: no empty id and no policy
+		// variable, which IAM would read otherwise than S3 is sent.
+		if !config.ValidKMSKeyARN(b.KMSKeyARN) {
+			return nil, fmt.Errorf("awspolicy: the browser context KMS key %q is not one key's literal ARN", b.KMSKeyARN)
 		}
 
 		stmts = append(stmts, Statement{

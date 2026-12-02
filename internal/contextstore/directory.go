@@ -12,7 +12,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 
 	"github.com/junioryono/billet/internal/durablefile"
 	"github.com/junioryono/billet/internal/regularfile"
@@ -20,13 +19,10 @@ import (
 
 // directorySlots bounds the operations a directory store has out at once. A DISK THAT
 // STALLS HOLDS AN OPERATION'S GOROUTINE, NEVER ITS CALLER, and each such goroutine holds an
-// OS thread in its syscall: past this many, an operation is refused at once rather than
-// started, so an hours-long stall costs threads it can count.
+// OS thread in its syscall: past this many, an operation waits for a slot no longer than
+// its caller's bound, so an hours-long stall costs threads it can count and a burst on a
+// healthy disk only waits.
 const directorySlots = 32
-
-// ErrStoreBusy is a directory store with every slot held by an operation still out, which
-// a stalled disk keeps: could-not-tell, asked again later.
-var ErrStoreBusy = errors.New("contextstore: the directory store has too many operations still out")
 
 // Directory is a store in a directory on the control plane's own host: each object a
 // file named for its key, installed durably and never replaced.
@@ -35,9 +31,11 @@ type Directory struct {
 	inst durablefile.Installer
 
 	slots chan struct{}
-	// keys serialises the put and the delete of one key, striped: a delete waits for a put of
-	// its key still out, and so never proves absent an object a put will link after it.
-	keys [64]sync.Mutex
+	// keys serialises the put and the delete of one key, striped, each stripe a one-slot
+	// channel: a delete waits for a put of its key still out, and so never proves absent an
+	// object a put will link after it. A WAIT FOR A STRIPE HEEDS ITS CALLER AND HOLDS NO I/O
+	// SLOT, so one stuck key never takes the store's slots from every other key.
+	keys [64]chan struct{}
 }
 
 // NewDirectory is the store under root, which must be a clean absolute path. It is
@@ -48,6 +46,9 @@ func NewDirectory(root string) (*Directory, error) {
 	}
 
 	d := &Directory{root: root, slots: make(chan struct{}, directorySlots)}
+	for i := range d.keys {
+		d.keys[i] = make(chan struct{}, 1)
+	}
 	if err := d.inst.MkdirAll(root, 0o700); err != nil {
 		return nil, fmt.Errorf("contextstore: create %s: %w", root, err)
 	}
@@ -70,12 +71,38 @@ func (d *Directory) path(key string) (string, error) {
 	return filepath.Join(d.root, filepath.FromSlash(key)), nil
 }
 
-// keyLock is key's stripe of the put and delete lock.
-func (d *Directory) keyLock(key string) *sync.Mutex {
+// withKey runs op holding key's stripe and an I/O slot, and answers its error or ctx's once
+// ctx ends first: the stripe is taken first, on the caller's goroutine and within its bound, and both are let go only
+// when op returns, whether or not its caller is still there.
+func (d *Directory) withKey(ctx context.Context, key string, op func() error) error {
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(key))
+	stripe := d.keys[h.Sum32()%uint32(len(d.keys))]
 
-	return &d.keys[h.Sum32()%uint32(len(d.keys))]
+	select {
+	case stripe <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+
+	done := make(chan error, 1)
+
+	if err := d.start(ctx, func() {
+		defer func() { <-stripe }()
+
+		done <- op()
+	}); err != nil {
+		<-stripe
+
+		return err
+	}
+
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // ErrNotADirectory is a directory between the root and an object that is a link or not
@@ -114,12 +141,12 @@ func (d *Directory) checkTree(path string) error {
 }
 
 // start runs op on a goroutine of its own, holding a slot until op returns, whether or not
-// its caller is still there; ErrStoreBusy when every slot is held.
-func (d *Directory) start(op func()) error {
+// its caller is still there; it waits for a slot until ctx ends.
+func (d *Directory) start(ctx context.Context, op func()) error {
 	select {
 	case d.slots <- struct{}{}:
-	default:
-		return ErrStoreBusy
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 
 	go func() {
@@ -131,35 +158,12 @@ func (d *Directory) start(op func()) error {
 	return nil
 }
 
-// untilDone answers op's error, or ctx's once ctx ends first, op running on a slot of its
-// own (start).
-func (d *Directory) untilDone(ctx context.Context, op func() error) error {
-	done := make(chan error, 1)
-
-	if err := d.start(func() { done <- op() }); err != nil {
-		return err
-	}
-
-	select {
-	case err := <-done:
-		return err
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
 // Put installs body at key, once: the digest it was given is checked as it is copied,
 // and a file already at key is ErrObjectExists, its directory synced first so the name a
 // retry finds is one a crash keeps. A put its caller left still holds its key, so the key's
 // delete waits for it (keyLock).
 func (d *Directory) Put(ctx context.Context, key string, body *os.File, size int64, sha256hex string) error {
-	return d.untilDone(ctx, func() error {
-		lock := d.keyLock(key)
-		lock.Lock()
-		defer lock.Unlock()
-
-		return d.put(ctx, key, body, size, sha256hex)
-	})
+	return d.withKey(ctx, key, func() error { return d.put(ctx, key, body, size, sha256hex) })
 }
 
 // put is Put on the caller's goroutine.
@@ -238,7 +242,7 @@ func (d *Directory) Get(ctx context.Context, key string) (io.ReadCloser, int64, 
 
 	done := make(chan opened, 1)
 
-	if err := d.start(func() {
+	if err := d.start(ctx, func() {
 		f, size, err := d.open(path, key)
 		done <- opened{f, size, err}
 	}); err != nil {
@@ -331,7 +335,7 @@ func (h *heedingFile) Read(p []byte) (int, error) {
 	buf := make([]byte, len(p))
 	done := make(chan read, 1)
 
-	if err := h.d.start(func() {
+	if err := h.d.start(h.ctx, func() {
 		n, err := h.f.Read(buf)
 		done <- read{n, err}
 	}); err != nil {
@@ -346,16 +350,24 @@ func (h *heedingFile) Read(p []byte) (int, error) {
 	}
 }
 
-func (h *heedingFile) Close() error { return h.f.Close() }
+// Close lets the file go off its caller: a read-only descriptor has nothing to flush, and a
+// close a stalled disk holds would hold its caller.
+func (h *heedingFile) Close() error {
+	go func() { _ = h.f.Close() }()
+
+	return nil
+}
 
 // Delete removes key's file; one already gone is gone. The emptied directories above it
 // are left, since a context's next version may be written there. It waits for a put of its
 // key still out (keyLock), so a removal it answers is never undone by that put's link.
 func (d *Directory) Delete(ctx context.Context, key string) error {
-	return d.untilDone(ctx, func() error {
-		lock := d.keyLock(key)
-		lock.Lock()
-		defer lock.Unlock()
+	return d.withKey(ctx, key, func() error {
+		// A DELETE ITS CALLER LEFT IS NOT MADE: it was answered could-not-tell, and a later
+		// sweep asks again.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 
 		return d.remove(key)
 	})

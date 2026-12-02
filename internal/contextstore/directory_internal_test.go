@@ -390,10 +390,46 @@ func TestADeleteWaitsForAPutOfItsKey(t *testing.T) {
 		t.Errorf("a delete beside a put of its key still out: %v, want its bound, never gone", err)
 	}
 
+	// MANY DELETES WAITING ON THAT ONE KEY HOLD NO SLOT: only the put does, and another key
+	// is reached.
+	for range 2 * directorySlots {
+		short, stop := context.WithTimeout(t.Context(), time.Millisecond)
+		err := d.Delete(short, testKey)
+
+		stop()
+
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("a delete waiting on a stuck key: %v, want its bound", err)
+		}
+	}
+
+	if held := len(d.slots); held != 1 {
+		t.Errorf("deletes waiting on a stuck key hold %d slots, want the put's alone", held)
+	}
+
+	other := strings.Replace(testKey, "dddd", "eeee", 1)
+	if _, _, err := d.Get(t.Context(), other); !errors.Is(err, ErrNoSuchObject) {
+		t.Errorf("another key beside a stuck one: %v, want it reached", err)
+	}
+
 	close(release)
 
 	if err := <-put; err != nil {
 		t.Fatalf("put: %v", err)
+	}
+
+	// THE DELETE THAT GAVE UP REMOVED NOTHING once the key was free: once every operation
+	// still out has returned, the object is there.
+	for deadline := time.Now().Add(30 * time.Second); len(d.slots) > 0; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the delete that gave up never returned")
+		}
+	}
+
+	if r, _, err := d.Get(t.Context(), testKey); err != nil {
+		t.Fatalf("after a delete that gave up, the put's object reads %v", err)
+	} else {
+		_ = r.Close()
 	}
 
 	if err := d.Delete(t.Context(), testKey); err != nil {
@@ -405,9 +441,10 @@ func TestADeleteWaitsForAPutOfItsKey(t *testing.T) {
 	}
 }
 
-// A STORE WHOSE EVERY SLOT IS HELD REFUSES AT ONCE, starting nothing: could-not-tell, never
-// another goroutine left in a stalled syscall.
-func TestAStoreWithEverySlotHeldRefusesAtOnce(t *testing.T) {
+// A STORE WHOSE EVERY SLOT IS HELD STARTS NOTHING MORE: an operation waits for a slot no
+// longer than its caller's bound, never another goroutine left in a stalled syscall, and
+// one asked once a slot frees is carried out.
+func TestAStoreWithEverySlotHeldWaitsOnlyItsBound(t *testing.T) {
 	t.Parallel()
 
 	d, err := NewDirectory(filepath.Join(t.TempDir(), "contexts"))
@@ -419,12 +456,22 @@ func TestAStoreWithEverySlotHeldRefusesAtOnce(t *testing.T) {
 		d.slots <- struct{}{}
 	}
 
-	if _, _, err := d.Get(t.Context(), testKey); !errors.Is(err, ErrStoreBusy) {
-		t.Errorf("a read on a full store: %v, want ErrStoreBusy", err)
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+
+	if _, _, err := d.Get(ctx, testKey); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("a read on a full store: %v, want its bound", err)
 	}
 
-	if err := d.Delete(t.Context(), testKey); !errors.Is(err, ErrStoreBusy) {
-		t.Errorf("a delete on a full store: %v, want ErrStoreBusy", err)
+	if err := d.Delete(ctx, testKey); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("a delete on a full store: %v, want its bound", err)
+	}
+
+	// ONCE A SLOT FREES, an operation asked is carried out.
+	<-d.slots
+
+	if _, _, err := d.Get(t.Context(), testKey); !errors.Is(err, ErrNoSuchObject) {
+		t.Errorf("a read once a slot freed: %v, want it carried out", err)
 	}
 }
 

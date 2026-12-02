@@ -95,6 +95,10 @@ func (r *Runner) browserSave(ctx context.Context, cmd nodeapi.WorkspaceCommand, 
 	// HELD TO WHAT THE PLANE HAD LEFT OF ITS BOUND WHEN THIS PROCESS TOOK IT, from here on,
 	// every lookup included: past it the plane has released the session without its save, and
 	// a stop still waiting would hold this node's command loop for nothing.
+	if cmd.Browser.SaveWithin < 0 {
+		return errors.New("the save's bound passed while it waited to run")
+	}
+
 	if within := cmd.Browser.SaveWithin; within > 0 {
 		var cancel context.CancelFunc
 
@@ -344,12 +348,15 @@ func (r *Runner) sweepProfiles(ctx context.Context) {
 		return
 	}
 
-	computes, err := r.workspaceComputesOrUnknown(ctx)
+	// LISTED BEFORE THE LEDGER IS ASKED: a spool written after the listing is not judged here,
+	// and one listed belongs to a compute the ledger already charged when it was written, so a
+	// push for a session placed meanwhile is never taken for one no session holds.
+	entries, err := os.ReadDir(r.profiles)
 	if err != nil {
 		return
 	}
 
-	entries, err := os.ReadDir(r.profiles)
+	computes, err := r.workspaceComputesOrUnknown(ctx)
 	if err != nil {
 		return
 	}

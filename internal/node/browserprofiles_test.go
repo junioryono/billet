@@ -570,3 +570,69 @@ func TestASaveIsHeldToItsBound(t *testing.T) {
 		t.Fatal("a save whose engine never answered held the node past its bound")
 	}
 }
+
+// A SAVE WHOSE BOUND WAS SPENT WHILE IT WAITED IS ANSWERED AT ONCE, touching nothing: no
+// engine is stopped and no spool is read, and the answer is could-not-tell.
+func TestASpentSaveTouchesNothing(t *testing.T) {
+	t.Parallel()
+
+	engine := &fakeEngine{pack: []byte("a profile")}
+	r, launch := profilingRunner(t, newBrowsingHost(t, engine))
+
+	if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserLaunch, launch, false); !res.OK {
+		t.Fatalf("the launch failed: %s", res.Error)
+	}
+
+	save := saveOf(launch)
+	save.Browser.SaveWithin = -1
+
+	res := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserSave, save, false)
+	if res.OK || (res.Workspace != nil && res.Workspace.Saved != nil) ||
+		!strings.Contains(res.Error, "bound passed while it waited") {
+		t.Errorf("a spent save answered %+v (%s), want could-not-tell", res.Workspace, res.Error)
+	}
+
+	engine.mu.Lock()
+	stopped := len(engine.stopped)
+	engine.mu.Unlock()
+
+	if stopped != 0 {
+		t.Errorf("a spent save stopped the engine %d times", stopped)
+	}
+}
+
+// A NODE'S PERIODIC SWEEP REMOVES A SPOOL NO SESSION HOLDS, not only its recovery: a removal
+// that failed once, of what may be an end user's profile in plaintext, is tried again on a
+// node that may not register again for days.
+func TestThePeriodicSweepRemovesASpoolNoSessionHolds(t *testing.T) {
+	t.Parallel()
+
+	held := strings.Repeat("a", workspace.IDLength)
+	gone := strings.Repeat("b", workspace.IDLength)
+	session := strings.Repeat("c", workspace.IDLength)
+	dir := t.TempDir()
+
+	a, node := newAllocatorWithHost(t)
+	r := New(workspaceLedger{Allocator: a, open: map[string]workspace.Kind{held: workspace.KindBrowserSession}},
+		node, &fakeJIT{setID: 7}, newBrowsingHost(t, &fakeEngine{}), nil, WithBrowserProfiles(dir))
+
+	heldSpool, goneSpool := held+"-"+session+profileSaved, gone+"-"+session+profileLoaded
+
+	for _, name := range []string{heldSpool, goneSpool} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := r.Sweep(t.Context()); err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+
+	if _, err := os.Stat(filepath.Join(dir, goneSpool)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("after a periodic sweep the spool no session holds reads %v, want it gone", err)
+	}
+
+	if _, err := os.Stat(filepath.Join(dir, heldSpool)); err != nil {
+		t.Errorf("a periodic sweep removed a session's own spool: %v", err)
+	}
+}

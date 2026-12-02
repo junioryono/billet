@@ -1856,8 +1856,9 @@ func serve(ctx context.Context, c *Client, compute Compute, log *slog.Logger, op
 	}
 }
 
-// saveLeft is cmd with waited taken off its save's bound, at least a millisecond, so a save
-// whose bound passed while it waited answers at once; any other command is cmd.
+// saveLeft is cmd with waited taken off its save's bound; a save whose bound passed while
+// it waited is marked spent (-1), which its runtime answers at once, touching nothing. Any
+// other command is cmd.
 func saveLeft(cmd nodeapi.Command, waited time.Duration) nodeapi.Command {
 	if cmd.Kind != nodeapi.CommandBrowserSave || cmd.Workspace == nil || cmd.Workspace.Browser == nil ||
 		cmd.Workspace.Browser.SaveWithin <= 0 {
@@ -1865,7 +1866,9 @@ func saveLeft(cmd nodeapi.Command, waited time.Duration) nodeapi.Command {
 	}
 
 	browser := *cmd.Workspace.Browser
-	browser.SaveWithin = max(browser.SaveWithin-waited.Milliseconds(), 1)
+	if browser.SaveWithin -= waited.Milliseconds(); browser.SaveWithin <= 0 {
+		browser.SaveWithin = -1
+	}
 
 	ws := *cmd.Workspace
 	ws.Browser = &browser

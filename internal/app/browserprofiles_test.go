@@ -338,6 +338,15 @@ func (f *flakyGets) Get(ctx context.Context, key string) (io.ReadCloser, int64, 
 	return f.Store.Get(ctx, key)
 }
 
+// paddedGets answers each object whole beside a size one byte larger than it is.
+type paddedGets struct{ contextstore.Store }
+
+func (s *paddedGets) Get(ctx context.Context, key string) (io.ReadCloser, int64, error) {
+	r, size, err := s.Store.Get(ctx, key)
+
+	return r, size + 1, err
+}
+
 // shortGets answers half of each object, ending cleanly, beside the object's whole size.
 type shortGets struct{ contextstore.Store }
 
@@ -402,6 +411,25 @@ func TestAReadThatCouldNotTellRemovesNothing(t *testing.T) {
 
 	if _, err := os.Stat(at); err != nil {
 		t.Fatalf("a read that failed removed the object: %v", err)
+	}
+
+	// A WHOLE, AUTHENTICATED OBJECT THAT OPENS TO ANOTHER PACK is proof only once every byte
+	// its store said it holds was read: said one byte longer than it is, it proves nothing.
+	other := v
+	other.PlainDigest = strings.Repeat("0", 64)
+
+	f.profiles.store = &paddedGets{Store: store}
+
+	if _, err := f.profiles.verify(t.Context(), other, mustVersionKey(t, f, v)); err == nil ||
+		errors.Is(err, browserctl.ErrNotThePack) {
+		t.Errorf("another pack read from an object said longer than it is: %v, want could-not-tell", err)
+	}
+
+	f.profiles.store = store
+
+	if _, err := f.profiles.verify(t.Context(), other, mustVersionKey(t, f, v)); !errors.Is(err,
+		browserctl.ErrNotThePack) {
+		t.Errorf("another pack read whole: %v, want browserctl.ErrNotThePack", err)
 	}
 
 	// AN OBJECT AT NO VERSION'S SIZE IS PROOF, unlike any read that failed.

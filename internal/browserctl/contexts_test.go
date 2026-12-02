@@ -40,9 +40,13 @@ type fakeProfiles struct {
 	pullBy, pushBy []time.Time
 }
 
-// deadlineOf is ctx's deadline, the zero time for a context with none.
+// deadlineOf is ctx's deadline, the zero time for a context with none or one already past as
+// the call is made, which no bound a call is given may be.
 func deadlineOf(ctx context.Context) time.Time {
-	d, _ := ctx.Deadline()
+	d, ok := ctx.Deadline()
+	if !ok || !d.After(time.Now()) {
+		return time.Time{}
+	}
 
 	return d
 }

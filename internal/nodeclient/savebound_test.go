@@ -137,8 +137,9 @@ func TestASaveTakenBehindADestroyRunsWithWhatIsLeftOfItsBound(t *testing.T) {
 	}
 
 	got := compute.savedWith()
-	if len(got) != 1 || got[0] <= 0 || got[0] > within-waited.Milliseconds() {
-		t.Errorf("the save taken behind a destroy ran with %v ms of its %d, want at most %d", got, within,
-			within-waited.Milliseconds())
+	// WHAT IS LEFT, to within the second the loop may take between the hook and its clock.
+	if left := within - waited.Milliseconds(); len(got) != 1 || got[0] > left || got[0] < left-1000 {
+		t.Errorf("the save taken behind a destroy ran with %v ms of its %d, want %d less at most a second", got,
+			within, left)
 	}
 }

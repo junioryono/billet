@@ -1869,6 +1869,10 @@ func (r *Runner) Sweep(ctx context.Context) error {
 	r.reconcileEgress(ctx, instances)
 	r.keepWorkspaces(ctx, instances)
 
+	// A SPOOL A REMOVAL FAILED ON IS TRIED AGAIN HERE, not only at a registration a healthy
+	// node may not make for days: it may be an end user's profile, in plaintext.
+	r.sweepProfiles(ctx)
+
 	r.purgeDiscarded(ctx)
 
 	r.noteStopped(instances)
