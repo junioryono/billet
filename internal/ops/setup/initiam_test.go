@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/config"
 )
 
@@ -940,5 +941,80 @@ node:
 
 	if !strings.Contains(err.Error(), "sqs.cn-north-1.amazonaws.com.cn,") {
 		t.Errorf("the refusal does not name the host cn-north-1's partition serves: %v", err)
+	}
+}
+
+// OWNERS' HOMES ON EFS ARE GRANTED WHERE THE CONFIG NAMES THEM (#1176, #1177): the file
+// system, in the client role's account, and the one client role; a cephfs deployment's
+// homes need no grant, and a role naming no account is refused.
+func TestInitIAMGrantsTheHomesFileSystem(t *testing.T) {
+	path := plainEC2NodeConfig(t)
+
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+
+	efs := &config.EFSHomesConfig{Region: "us-west-2", FileSystemID: "fs-0123456789abcdef0",
+		ClientRoleARN: "arn:aws:iam::123456789012:role/billet-homes-client"}
+	cfg.Server = &config.ServerConfig{Workspaces: &config.WorkspacesConfig{
+		Homes: &config.HomesConfig{Backend: config.HomesEFS, EFS: efs}}}
+
+	in, err := iamInputsFromConfig(cfg, false, "", "", "")
+	if err != nil {
+		t.Fatalf("inputs: %v", err)
+	}
+
+	if in.Homes == nil ||
+		in.Homes.FileSystemARN != "arn:aws:elasticfilesystem:us-west-2:123456789012:file-system/fs-0123456789abcdef0" ||
+		in.Homes.ClientRoleARN != efs.ClientRoleARN {
+		t.Errorf("the homes' grant is %+v", in.Homes)
+	}
+
+	efs.ClientRoleARN = "billet-homes-client"
+	if _, err := iamInputsFromConfig(cfg, false, "", "", ""); err == nil || !strings.Contains(err.Error(), "names no account") {
+		t.Errorf("a role naming no account: %v, want a refusal", err)
+	}
+
+	cfg.Server.Workspaces.Homes = &config.HomesConfig{Backend: config.HomesCephFS}
+
+	if in, err := iamInputsFromConfig(cfg, false, "", "", ""); err != nil || in.Homes != nil {
+		t.Errorf("a cephfs deployment's homes = %+v, %v; want no grant", in.Homes, err)
+	}
+}
+
+// --homes-client PRINTS THE CLIENT ROLE'S POLICY ALONE: mounting and writing the homes
+// file system only through an access point of its account. It takes no other flag, and
+// a deployment whose homes are not on EFS has no client role.
+func TestInitIAMPrintsTheHomesClientsPolicy(t *testing.T) {
+	cfg := &config.Config{Server: &config.ServerConfig{Workspaces: &config.WorkspacesConfig{
+		Homes: &config.HomesConfig{Backend: config.HomesEFS, EFS: &config.EFSHomesConfig{Region: "us-west-2",
+			FileSystemID: "fs-0123456789abcdef0", ClientRoleARN: "arn:aws:iam::123456789012:role/billet-homes-client"}},
+	}}}
+
+	var out strings.Builder
+
+	if err := printHomesClientIAM(cli.Env{Stdout: &out}, cfg); err != nil {
+		t.Fatalf("printHomesClientIAM: %v", err)
+	}
+
+	for _, want := range []string{`"elasticfilesystem:ClientMount"`, `"elasticfilesystem:ClientWrite"`,
+		`"arn:aws:elasticfilesystem:us-west-2:123456789012:file-system/fs-0123456789abcdef0"`,
+		`"elasticfilesystem:AccessPointArn": "arn:aws:elasticfilesystem:us-west-2:123456789012:access-point/*"`} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("the client policy lacks %s:\n%s", want, out.String())
+		}
+	}
+
+	path := plainEC2NodeConfig(t)
+
+	if err := Init(t.Context(), processEnv(), []string{"iam", "--config", path, "--homes-client"}); err == nil ||
+		!strings.Contains(err.Error(), "needs server.workspaces.homes on efs") {
+		t.Errorf("--homes-client without EFS homes = %v, want a refusal", err)
+	}
+
+	if err := Init(t.Context(), processEnv(), []string{"iam", "--config", path, "--homes-client", "--builder"}); err == nil ||
+		!strings.Contains(err.Error(), "takes no other flag") {
+		t.Errorf("--homes-client beside --builder = %v, want a refusal", err)
 	}
 }

@@ -85,6 +85,11 @@ func cmdInitIAM(_ context.Context, env cli.Env, args []string) error {
 			"--role-arn names the role inside aws_metal.instance_profile, and --kms-key-arn a "+
 			"customer-managed key the hosts' volumes are encrypted under")
 
+	homesClient := fs.Bool("homes-client", false,
+		"print the policy the homes CLIENT role (server.workspaces.homes.efs.client_role_arn) carries "+
+			"instead of a node's: mount and write the homes file system only through an access point, "+
+			"which every workspace's credential narrows again to its owner's (#1177)")
+
 	if err := cli.Parse(fs, args); err != nil {
 		return err
 	}
@@ -92,6 +97,16 @@ func cmdInitIAM(_ context.Context, env cli.Env, args []string) error {
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
 		return fmt.Errorf("load %s: %w", *cfgPath, err)
+	}
+
+	if *homesClient {
+		if *pool || *builder || *payloadBucket != "" || *builderSubnet != "" || *builderGroup != "" ||
+			*roleARN != "" || len(kmsKeys) > 0 || *deployment != "" || *accountWide || *account != "" ||
+			*buildRole || *controllerSweep {
+			return errors.New("--homes-client prints the homes client role's policy alone, and takes no other flag")
+		}
+
+		return printHomesClientIAM(env, cfg)
 	}
 
 	if *pool {
@@ -521,7 +536,59 @@ func iamInputsFromConfig(
 		}
 	}
 
+	// OWNERS' HOMES ON EFS (#1176, #1177): a control-plane grant, since only a controller
+	// makes an access point and mints a credential; a node holds only what it is handed.
+	if cfg.HomesBackend() == config.HomesEFS {
+		arn, err := homesFileSystemARN(*cfg.Server.Workspaces.Homes.EFS)
+		if err != nil {
+			return awspolicy.Inputs{}, err
+		}
+
+		in.Homes = &awspolicy.Homes{FileSystemARN: arn, ClientRoleARN: cfg.Server.Workspaces.Homes.EFS.ClientRoleARN}
+	}
+
 	return in, nil
+}
+
+// printHomesClientIAM prints the homes client role's own policy, for the file system the
+// config names.
+func printHomesClientIAM(env cli.Env, cfg *config.Config) error {
+	if cfg.HomesBackend() != config.HomesEFS {
+		return errors.New("--homes-client needs server.workspaces.homes on efs")
+	}
+
+	arn, err := homesFileSystemARN(*cfg.Server.Workspaces.Homes.EFS)
+	if err != nil {
+		return err
+	}
+
+	policy, err := awspolicy.HomesClientPolicy(arn)
+	if err != nil {
+		return err
+	}
+
+	body, err := policy.JSON()
+	if err != nil {
+		return fmt.Errorf("render the policy: %w", err)
+	}
+
+	fmt.Fprintln(env.Stdout, string(body))
+
+	return nil
+}
+
+// homesFileSystemARN is the homes file system's ARN, in the client role's account. ITS
+// ACCOUNT IS THE ROLE'S: billet's file-system policy denies and never allows, so a role
+// in another account could never mount it, and a file system there is none billet
+// serves.
+func homesFileSystemARN(e config.EFSHomesConfig) (string, error) {
+	fields := strings.SplitN(e.ClientRoleARN, ":", 6)
+	if len(fields) != 6 || !awsAccountID.MatchString(fields[4]) {
+		return "", fmt.Errorf("server.workspaces.homes.efs.client_role_arn %q names no account", e.ClientRoleARN)
+	}
+
+	return fmt.Sprintf("arn:%s:elasticfilesystem:%s:%s:file-system/%s", fields[1], e.Region, fields[4],
+		e.FileSystemID), nil
 }
 
 // awsAccountID matches a 12-digit AWS account id; sqsQueueName matches the SQS
