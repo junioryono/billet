@@ -114,6 +114,14 @@ type Report struct {
 	// the ledger, because nothing in the ledger records a decline.
 	DeclinedThenRun int
 	Declined        map[string]int
+	// DeadlinesMissed counts the assignments the scripted GitHub cancelled at their
+	// pickup deadline with no runner (Options.PickupDeadline), and MissedPerJob how
+	// many each job missed: a job that missed two is one GitHub can stop offering
+	// (#911). Both zero with no deadline modelled.
+	DeadlinesMissed int
+	MissedPerJob    map[int64]int
+	// PickupDeadline is the Options.PickupDeadline the replay ran under.
+	PickupDeadline time.Duration
 	// Horizon is the replay's Options.Until, zero when it replayed every event.
 	Horizon time.Time
 	// StillQueued are the jobs that had arrived by the horizon and not started:
@@ -166,11 +174,20 @@ func (c charge) open() bool { return c.to.IsZero() }
 const historyBound = 4096
 
 // byJobID finds the trace job a GitHub job id names: "job-<seq>", the id the
-// plane gives every job it sends.
+// plane gives every job it sends, or "job-<seq>-r<n>", its nth assignment again
+// after a missed deadline.
 func byJobID(byRequest map[int64]*Arrival, jobID string) (*Arrival, bool) {
 	digits, ok := strings.CutPrefix(jobID, "job-")
 	if !ok {
 		return nil, false
+	}
+
+	if base, again, reassigned := strings.Cut(digits, "-r"); reassigned {
+		if n, err := strconv.Atoi(again); err != nil || n < 1 {
+			return nil, false
+		}
+
+		digits = base
 	}
 
 	seq, err := strconv.ParseInt(digits, 10, 64)
@@ -745,6 +762,20 @@ func (r *Report) HostsUsed() int {
 type Percentiles struct {
 	Count                          int
 	P50, P90, P95, P99, P9999, Max time.Duration
+}
+
+// TotalQueueWait is every started job's queue wait added up, the waiting the fleet's
+// jobs did in all (#950 measured 3,355 job-hours a week on the reference deployment).
+func (r *Report) TotalQueueWait() time.Duration {
+	var total time.Duration
+
+	for i := range r.Records {
+		if !r.Records[i].StartedAt.IsZero() {
+			total += time.Duration(r.Records[i].QueueWait)
+		}
+	}
+
+	return total
 }
 
 // QueueWaitBy groups the started records by a key and reports each group's

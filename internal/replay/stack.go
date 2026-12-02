@@ -228,16 +228,25 @@ func buildStack(t *testing.T, log *slog.Logger, fleet Fleet, tiers []config.Tier
 	// on 2026-11-09).
 	ledgertest.Seed(t, cfg.Server.IdentityDir)
 
+	serverOpts := []server.ControlPlaneOption{
+		// NEVER, for a replay: a jumped clock would expire every lease between two
+		// heartbeats. The startup reap still runs, on an empty ledger.
+		server.WithReapInterval(24 * time.Hour),
+		server.WithDrainTimeout(time.Hour),
+	}
+
+	// UNDER A DEADLINE THE LISTENERS TELL TIME BY THE REPLAY'S CLOCK, because a kept
+	// assignment's turn is counted on it and the deadline it races is the replay's.
+	// Without one they keep the wall clock, as every replay before #950 did.
+	if actions.deadline > 0 {
+		serverOpts = append(serverOpts, server.WithListenerClock(clock.Now))
+	}
+
 	cp, err := app.OpenControlPlane(t.Context(), cfg, harnessHost(), targets, app.ControlPlaneOptions{
 		Steering: &app.Steering{
 			Allocator: []alloc.Option{alloc.WithClock(clock.Now)},
 			Plane:     []nodeplane.Option{nodeplane.WithPollTimeout(planePoll)},
-			Server: []server.ControlPlaneOption{
-				// NEVER, for a replay: a jumped clock would expire every lease between two
-				// heartbeats. The startup reap still runs, on an empty ledger.
-				server.WithReapInterval(24 * time.Hour),
-				server.WithDrainTimeout(time.Hour),
-			},
+			Server:    serverOpts,
 			// THE CLI'S OWN ADAPTER, KEPT CONCRETE in the wrapper, so every
 			// capability the scheduler finds by asserting it still is.
 			Provisioner: func(p server.Provisioner) server.Provisioner {

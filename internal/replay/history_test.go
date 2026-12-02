@@ -946,6 +946,17 @@ func TestComparePolicies(t *testing.T) {
 		t.Fatalf("BILLET_REPLAY_PROTOCOL=%q; want direct or offer", os.Getenv("BILLET_REPLAY_PROTOCOL"))
 	}
 
+	// BILLET_REPLAY_DEADLINE models GitHub.com's pickup deadline (#950), 5m as
+	// measured; unset models none, as every record before #950 did.
+	if d := os.Getenv("BILLET_REPLAY_DEADLINE"); d != "" {
+		deadline, err := time.ParseDuration(d)
+		if err != nil || deadline <= 0 {
+			t.Fatalf("BILLET_REPLAY_DEADLINE=%q is not a positive duration", d)
+		}
+
+		opts.PickupDeadline = deadline
+	}
+
 	opts.Log = discardLogger()
 
 	// BILLET_REPLAY_POLICY replays one policy alone, so the policies of a long

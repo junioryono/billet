@@ -383,6 +383,11 @@ func WithMaxCapacity(ceiling int) Option {
 	return func(l *Listener) { l.maxCapacity = &ceiling }
 }
 
+// WithClock sets the listener's clock (see WithListenerClock); nil is the wall clock.
+func WithClock(now func() time.Time) Option {
+	return func(l *Listener) { l.now = now }
+}
+
 // WithAdmissionQueue shares one control plane's admission order between its
 // listeners. See admissionQueue: it decides who buys, never who advertises.
 func WithAdmissionQueue(q *admissionQueue) Option {

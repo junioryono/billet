@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/junioryono/billet/internal/alloc"
+	"github.com/junioryono/billet/internal/server"
 )
 
 // Options vary a replay beyond its fleet and trace.
@@ -57,7 +58,19 @@ type Options struct {
 	// not quiet, so with this on two runs are not comparable, and only what a run did
 	// not lose can be asserted.
 	BackgroundLaunches bool
+	// PickupDeadline models GitHub.com's pickup deadline under DirectAssignment, as
+	// measured (docs/reference/records/assignment-protocol.md): an assignment no
+	// runner has taken within it, less pairingAllowance, is cancelled and the job
+	// assigned again under a new job id, and a runner takes the oldest assignment
+	// waiting rather than its launch's own (U8). Zero models no deadline, as replays
+	// before #950 did, so their records still reproduce.
+	PickupDeadline time.Duration
 }
+
+// pairingAllowance is how long before an assignment's deadline a runner must
+// register to be given it: GitHub took a median 37 s from a runner's registration
+// to giving it a job on the reference deployment's week to 2026-11-30 (#950).
+const pairingAllowance = 37 * time.Second
 
 func (o Options) settleWithin() time.Duration {
 	if o.SettleWithin > 0 {
@@ -102,6 +115,21 @@ func Run(t *testing.T, fleet Fleet, trace Trace, opts Options) *Report {
 	actions := newPlane(t, clock, fleet, trace)
 	actions.direct = opts.DirectAssignment
 	actions.backgroundLaunches = opts.BackgroundLaunches
+
+	if opts.PickupDeadline > 0 {
+		if !opts.DirectAssignment {
+			t.Fatalf("replay: a pickup deadline is GitHub.com's, and needs DirectAssignment")
+		}
+
+		if opts.PickupDeadline <= pairingAllowance {
+			t.Fatalf("replay: a pickup deadline of %s leaves no time past the %s pairing allowance",
+				opts.PickupDeadline, pairingAllowance)
+		}
+
+		actions.deadline = opts.PickupDeadline - pairingAllowance
+		actions.wakeAfter = server.KeptAssignmentUrgency
+	}
+
 	st := buildStack(t, log, fleet, tiers, clock, actions)
 	stop := st.run(t)
 
@@ -269,6 +297,9 @@ func Run(t *testing.T, fleet Fleet, trace Trace, opts Options) *Report {
 	actions.mu.Lock()
 	report.DeclinedThenRun = actions.declinedThenRun
 	report.Declined = maps.Clone(actions.declined)
+	report.DeadlinesMissed = actions.deadlinesMissed
+	report.MissedPerJob = maps.Clone(actions.missed)
+	report.PickupDeadline = opts.PickupDeadline
 	actions.mu.Unlock()
 
 	report.noteLostCompletions(completionsSent)
@@ -286,6 +317,10 @@ func describe(ev event) string {
 		return "the start of job " + itoa(ev.seq)
 	case eventCompleted:
 		return "the completion of job " + itoa(ev.seq)
+	case eventDeadline:
+		return "the pickup deadline of job " + itoa(ev.seq)
+	case eventWake:
+		return "a wake for job " + itoa(ev.seq)
 	case eventPoolTick:
 		return "a pool step at " + ev.at.Format(time.RFC3339)
 	case eventPoolReady:

@@ -28,6 +28,14 @@ const (
 	eventArrival eventKind = iota
 	eventStarted
 	eventCompleted
+	// eventDeadline is GitHub's pickup deadline for one assignment of a job
+	// (Options.PickupDeadline): if no runner has taken it by then, GitHub cancels
+	// it and assigns the job again under a new job id.
+	eventDeadline
+	// eventWake is a tier's listener waking on its own, as a deployment's does on
+	// its long poll or its own timers: it delivers nothing, and the run loop's
+	// pass after it lets every tier with work waiting reconcile at that instant.
+	eventWake
 	// eventPoolReady is a host the pool ordered becoming a node, at its order's time
 	// and its lead time; before a tick at the same instant, so the step sees it.
 	eventPoolReady
@@ -42,6 +50,9 @@ type event struct {
 	kind   eventKind
 	seq    int64
 	runner *runner
+	// cycle is the assignment an eventDeadline is for, counted from 0 for the
+	// job's first.
+	cycle int
 }
 
 // eventHeap orders events by time, then kind, then job, so two runs of one
@@ -61,7 +72,11 @@ func (h *eventHeap) Less(i, j int) bool {
 		return a.kind < b.kind
 	}
 
-	return a.seq < b.seq
+	if a.seq != b.seq {
+		return a.seq < b.seq
+	}
+
+	return a.cycle < b.cycle
 }
 
 func (h *eventHeap) Swap(i, j int) { (*h)[i], (*h)[j] = (*h)[j], (*h)[i] }
@@ -167,6 +182,10 @@ type plane struct {
 	direct bool
 	// backgroundLaunches is Options.BackgroundLaunches, read when the stack is built.
 	backgroundLaunches bool
+	// deadline is Options.PickupDeadline less the pairing allowance, the latest a
+	// runner may register and still be given an assignment; zero models none.
+	// wakeAfter is when after its assignment an unrun assignment's tier is woken.
+	deadline, wakeAfter time.Duration
 	// order is the tier labels in the order their sessions may open.
 	order []string
 
@@ -201,6 +220,16 @@ type plane struct {
 	booting   map[int64]bool
 	started   map[int64]bool
 	completed map[int64]bool
+
+	// cycle is each job's current assignment, counted from 0, which names the job
+	// id it is sent under; assignedAt is when that assignment was sent. Both move
+	// only under a deadline.
+	cycle      map[int64]int
+	assignedAt map[int64]time.Time
+	// missed counts, per job, the assignments GitHub cancelled at their deadline
+	// with no runner, and deadlinesMissed all of them.
+	missed          map[int64]int
+	deadlinesMissed int
 }
 
 var (
@@ -231,6 +260,9 @@ func newPlane(t *testing.T, clock *Clock, fleet Fleet, trace Trace) *plane {
 		booting:     map[int64]bool{},
 		started:     map[int64]bool{},
 		completed:   map[int64]bool{},
+		cycle:       map[int64]int{},
+		assignedAt:  map[int64]time.Time{},
+		missed:      map[int64]int{},
 	}
 	p.cond = sync.NewCond(&p.mu)
 
@@ -590,12 +622,19 @@ func (p *plane) mint(w http.ResponseWriter, r *http.Request, s *scaleSet) {
 	p.runners[rn.name] = rn
 	p.runnersByID[rn.id] = rn
 
+	// UNDER A DEADLINE, THE OLDEST WAITING ASSIGNMENT FIRST, as GitHub.com was measured
+	// to pair a runner registered while two waited (U8, six of six): whichever
+	// assignment its launch was for. Without one, the launch's own, as before.
+	oldestFirst := p.deadline > 0 && len(s.unpaired) > 0
+
 	switch {
-	case len(s.inflight) > 0:
+	case !oldestFirst && len(s.inflight) > 0:
 		rn.job, s.inflight = s.inflight[0], s.inflight[1:]
 	case len(s.unpaired) > 0:
 		rn.job, s.unpaired = s.unpaired[0], s.unpaired[1:]
 		p.declinedThenRun++
+	case len(s.inflight) > 0:
+		rn.job, s.inflight = s.inflight[0], s.inflight[1:]
 	default:
 		p.t.Logf("replay: runner %q was minted with no assigned job on %s to take", rn.name, s.name)
 	}
@@ -893,10 +932,48 @@ func (p *plane) assignLocked(s *scaleSet, capacity int) bool {
 	for _, id := range ids {
 		delete(s.available, id)
 		s.assigned[id] = struct{}{}
+		p.assignedAt[id] = p.clock.Now()
 		jobs = append(jobs, p.jobJSON("JobAssigned", p.jobs[id], fakeactions.JobFields{}))
 	}
 
 	p.pushLocked(s, ids, nil, jobs...)
+
+	return true
+}
+
+// missDeadlineLocked is GitHub's pickup deadline for one assignment of a job: if no
+// runner has taken that assignment, it is cancelled as GitHub cancels one (a
+// JobCompleted with result canceled, no runner and the assignment's job id), and
+// the job is assigned again under a new job id as soon as the set advertises room
+// for it (measured, assignment-protocol.md U4 and C1). It reports whether it did.
+func (p *plane) missDeadlineLocked(seq int64, cycle int) bool {
+	if p.cycle[seq] != cycle {
+		return false
+	}
+
+	a := p.jobs[seq]
+
+	s := p.byName[a.Tier]
+	if s == nil {
+		return false
+	}
+
+	i := slices.Index(s.unpaired, seq)
+	if i < 0 {
+		return false
+	}
+
+	s.unpaired = slices.Delete(s.unpaired, i, i+1)
+	delete(s.assigned, seq)
+
+	p.missed[seq]++
+	p.deadlinesMissed++
+
+	p.pushLocked(s, nil, nil, p.jobJSON("JobCompleted", a, fakeactions.JobFields{Result: "canceled"}))
+
+	p.cycle[seq]++
+	s.available[seq] = struct{}{}
+	p.assignLocked(s, s.lastCap)
 
 	return true
 }
@@ -1023,6 +1100,19 @@ func (p *plane) ack(w http.ResponseWriter, s *scaleSet, msgID int) {
 		}
 	}
 
+	// EACH ASSIGNMENT NOTHING TOOK RUNS AGAINST ITS DEADLINE from when it was sent, and
+	// its tier wakes when billet would buy for it out of turn.
+	if p.deadline > 0 {
+		for _, id := range s.inflight {
+			sent := p.assignedAt[id]
+			heap.Push(&p.events, event{at: sent.Add(p.deadline), kind: eventDeadline, seq: id, cycle: p.cycle[id]})
+
+			if p.wakeAfter > 0 && p.wakeAfter < p.deadline {
+				heap.Push(&p.events, event{at: sent.Add(p.wakeAfter), kind: eventWake, seq: id, cycle: p.cycle[id]})
+			}
+		}
+	}
+
 	s.unpaired = append(s.unpaired, s.inflight...)
 	s.inflight = nil
 	s.queue = s.queue[1:]
@@ -1061,10 +1151,17 @@ func (p *plane) jobJSON(kind string, a Arrival, fields fakeactions.JobFields) ma
 
 	// UNDER DIRECT ASSIGNMENT NO RUNNER REQUEST ID, as on GitHub.com: the job
 	// is named by its own id, and billet gives it an identity of its own.
+	//
+	// A REASSIGNMENT IS A NEW JOB ID, as GitHub's is (C1): "job-<seq>-r<n>" for the
+	// job's nth assignment after its first, which byJobID reads back.
 	request := a.Seq
 	if p.direct {
 		request = 0
 		fields.JobID = "job-" + itoa(a.Seq)
+
+		if n := p.cycle[a.Seq]; n > 0 {
+			fields.JobID += "-r" + strconv.Itoa(n)
+		}
 	}
 
 	job := fields.Apply(fakeactions.JobJSON(kind, request, "push", a.Tier))
@@ -1134,6 +1231,12 @@ func (p *plane) deliver(ev event) {
 		p.pushLocked(ev.runner.set, nil, nil, p.jobJSON("JobStarted", a, fakeactions.JobFields{
 			RunnerID: ev.runner.id, RunnerName: ev.runner.name,
 		}))
+
+	case eventDeadline:
+		p.missDeadlineLocked(ev.seq, ev.cycle)
+
+	case eventWake:
+		// NOTHING IS SENT: the run loop's pass after this event is the wake.
 
 	case eventCompleted:
 		p.completed[a.Seq] = true
