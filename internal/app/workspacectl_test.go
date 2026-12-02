@@ -125,7 +125,7 @@ func (w *scriptedWire) WorkspaceCommand(_ context.Context, node string, kind nod
 
 	res := nodeapi.CommandResult{OK: true, Workspace: &nodeapi.WorkspaceResult{}}
 
-	if w.secretsNotReceived && body.Deliveries.Has(nodeapi.DeliveryWorkspaceSecrets) {
+	if w.secretsNotReceived && setOf(body.Deliveries) != nil && len(setOf(body.Deliveries).Entries) > 0 {
 		res.Workspace.SecretsNotReceived = true
 	}
 
@@ -1436,4 +1436,15 @@ func TestACheckoutIsDiscardedByADrainedHostOfItsStore(t *testing.T) {
 	if len(to) != 1 || to[0] != "ctl-drained" {
 		t.Errorf("the discard was asked of %v, want the drained host of its store", to)
 	}
+}
+
+// setOf is the set deliveries carry, nil for none.
+func setOf(deliveries nodeapi.WorkspaceDeliveries) *nodeapi.SecretSet {
+	for _, d := range deliveries {
+		if d.Kind == nodeapi.DeliveryWorkspaceSecrets {
+			return d.Secrets
+		}
+	}
+
+	return nil
 }

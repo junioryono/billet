@@ -448,3 +448,48 @@ func TestTheLargestSetIsHeldWhole(t *testing.T) {
 		t.Errorf("the manifest read back %d of %d files, %v", len(m.Files), len(set.Entries), err)
 	}
 }
+
+// WHAT THE STORE MAKES IS THE WORKSPACE USER'S, given through descriptors: every value,
+// every link, and every directory made for one. Only root can give a file away, so this
+// runs as root alone, measured on the shared host.
+func TestWhatTheStoreMakesIsTheWorkspaceUsers(t *testing.T) {
+	t.Parallel()
+
+	if os.Geteuid() != 0 {
+		t.Skip("only root gives a file to another account")
+	}
+
+	s, checkout := testStore(t)
+	s.UID, s.GID = 65534, 65534
+
+	if err := os.MkdirAll(filepath.Join(checkout, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := s.Place(checkout); err != nil {
+		t.Fatal(err)
+	}
+
+	if a := s.Apply(set(1, 1, file("~/.billet/secrets/deep/k", "v"), file("api/.env", "A=1"), env("A", "1"))); a.Outcome != Applied || a.Unplaced != 0 {
+		t.Fatalf("answered %+v", a)
+	}
+
+	for _, p := range []string{
+		filepath.Join(s.Home, ".billet"), filepath.Join(s.Home, ".billet/secrets"),
+		filepath.Join(s.Home, ".billet/secrets/deep"), filepath.Join(s.Home, ".billet/secrets/deep/k"),
+		filepath.Join(checkout, "api"), filepath.Join(checkout, "api/.env"), filepath.Join(checkout, ".git/info"),
+		filepath.Join(checkout, ".git/info/exclude"), filepath.Join(s.Root, setName, envName),
+		filepath.Join(s.Root, setName, filesName, fileID(workspacesecret.RootCheckout, "api/.env")),
+	} {
+		var st unix.Stat_t
+		if err := unix.Lstat(p, &st); err != nil {
+			t.Errorf("%s: %v", p, err)
+
+			continue
+		}
+
+		if st.Uid != 65534 || st.Gid != 65534 {
+			t.Errorf("%s is %d:%d, want the workspace user's", p, st.Uid, st.Gid)
+		}
+	}
+}

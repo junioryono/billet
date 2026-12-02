@@ -385,6 +385,15 @@ func TestASetTheGuestsRulesRefuseIsNotReceived(t *testing.T) {
 		t.Errorf("a set the guest's rules refuse = %+v, %v; want NotReceived", out, err)
 	}
 
+	// THE EMPTY SET REFUSED is no older golden's word, since every rule takes it: it is
+	// could-not-tell, never a set not received.
+	empty := guestsecrets.Set{Epoch: 3, Sequence: 3}
+
+	if out, err := h.p.DeliverWorkspaceSecrets(t.Context(), theInstance, theWorkspaceID, empty); !errors.Is(err,
+		errSecretsUnanswered) || out.NotReceived {
+		t.Errorf("the empty set refused by the guest's rules = %+v, %v; want errSecretsUnanswered", out, err)
+	}
+
 	r.mu.Lock()
 	r.answer = func(guestsecrets.Set) guestsecrets.Answer {
 		return guestsecrets.Answer{Outcome: guestsecrets.Refused, Reason: guestsecrets.ReasonStore}

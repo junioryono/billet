@@ -116,6 +116,8 @@ type computeTokens struct {
 	// once the guest is proved cleared or GitHub proves the owner again, never by an
 	// answer GitHub did not give (#1008).
 	withdrawOwed bool
+	// seeded says withdrawOwed was read from the ledger's record of a refusal once.
+	seeded bool
 }
 
 // pendingRevocation is a token GitHub has not confirmed revoked, asked again at
@@ -290,12 +292,21 @@ func scrubbed(text string, deliveries nodeapi.WorkspaceDeliveries) string {
 		}
 
 		// A SECRET'S VALUE TOO, defence in depth: a node composes its own words, and a value
-		// too short to tell from them is left, since replacing it would garble the text.
+		// too short to tell from them is left, since replacing it would garble the text. The
+		// longest first, so one that holds another is never cut by the shorter's replacement.
 		if d.Secrets != nil {
+			var values []string
+
 			for _, e := range d.Secrets.Entries {
 				if e.Value != nil && len(*e.Value) >= minScrubbed {
-					text = strings.ReplaceAll(text, string(*e.Value), "[redacted]")
+					values = append(values, string(*e.Value))
 				}
+			}
+
+			slices.SortFunc(values, func(a, b string) int { return len(b) - len(a) })
+
+			for _, v := range values {
+				text = strings.ReplaceAll(text, v, "[redacted]")
 			}
 		}
 	}
@@ -861,6 +872,17 @@ func (c *Controller) renewToken(ctx context.Context, cmp workspace.Compute) erro
 		return nil
 	}
 
+	// A REFUSAL THE LEDGER RECORDS IS OWED ITS REMOVAL BY A CONTROLLER THAT STARTED SINCE,
+	// which knows nothing of its own of what the guest holds: it is cleared only by GitHub
+	// proving the owner again or the guest proved cleared.
+	if !st.seeded {
+		st.seeded = true
+
+		if ws.TokenRefusal != "" {
+			st.withdrawOwed = true
+		}
+	}
+
 	// AN OWNER GITHUB'S LATEST WORD REFUSED KEEPS NO SECRETS (#1008): removed until its
 	// guest is proved cleared, at a pace of its own, whatever GitHub answers meanwhile short
 	// of proving the owner again.
@@ -978,10 +1000,9 @@ func (c *Controller) renewToken(ctx context.Context, cmp workspace.Compute) erro
 	c.recordRefusal(ctx, ws, "")
 	c.secretsDelivered(ctx, ws, cmp, st, deliveries, res.Workspace)
 
-	// THE OWNER PROVED AGAIN, and their set delivered with the token: nothing is owed.
-	if deliveries.Has(nodeapi.DeliveryWorkspaceSecrets) {
-		st.withdrawOwed = false
-	}
+	// THE OWNER PROVED AGAIN: nothing is owed, whether a set rode with the token or the
+	// guest keeps the one it holds.
+	st.withdrawOwed = false
 
 	return nil
 }

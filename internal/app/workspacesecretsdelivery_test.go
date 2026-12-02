@@ -432,3 +432,68 @@ func TestARefusedOwnersRemovalOutlivesALaterNonAnswer(t *testing.T) {
 			sent[asked:])
 	}
 }
+
+// A GUEST WHOSE OLDER RULES REFUSED A SET MAY STILL HOLD AN EARLIER ONE (#1008), so it is
+// never taken as cleared: a refusal of its owner afterwards still sends the empty set.
+func TestARulesRefusalStillOwesARefusedOwnersRemoval(t *testing.T) {
+	t.Parallel()
+
+	f := secretsController(t)
+	_ = runningWorkspace(t, f.ctl, f.a)
+
+	// THE NEXT SET, REFUSED BY THE GUEST'S OLDER RULES, answered as not received.
+	f.wire.mu.Lock()
+	f.wire.secretsNotReceived = true
+	f.wire.mu.Unlock()
+
+	f.clock.advance(time.Hour - github.RepositoryTokenRenewal + time.Second)
+	passes(t, f.ctl, 2)
+
+	asked := len(f.wire.setsSent(nodeapi.CommandWorkspaceDeliver))
+	if asked == 0 {
+		t.Fatal("no renewal carried the next set")
+	}
+
+	f.access.set(fmt.Errorf("github: proved acme/web: %w", github.ErrNoWriteAccess))
+	f.clock.advance(time.Hour - github.RepositoryTokenRenewal + time.Second)
+	passes(t, f.ctl, 2)
+
+	sent := f.wire.setsSent(nodeapi.CommandWorkspaceDeliver)
+	if len(sent) <= asked || sent[len(sent)-1] == nil || len(sent[len(sent)-1].Entries) != 0 {
+		t.Errorf("a refused owner whose guest may hold an earlier set was sent %v, want the empty set", sent[asked:])
+	}
+}
+
+// A CONTROLLER THAT STARTED SINCE OWES THE REMOVAL THE LEDGER'S REFUSAL RECORDS, whatever
+// GitHub answers it first short of proving the owner (#1008).
+func TestASuccessorOwesTheRemovalTheLedgerRecords(t *testing.T) {
+	t.Parallel()
+
+	f := secretsController(t)
+	ws := runningWorkspace(t, f.ctl, f.a)
+
+	if err := f.a.SetWorkspaceTokenRefusal(t.Context(), ws.ID, workspace.TokenNoWriteAccess); err != nil {
+		t.Fatal(err)
+	}
+
+	// A SUCCESSOR, knowing nothing of its own, whose first ask GitHub does not answer.
+	f.access.set(errors.New("github: the installation's token could not be minted: timeout"))
+
+	successor, err := workspacectl.New(f.a, f.wire, &config.WorkspacesConfig{GoldenImages: []string{"img"},
+		Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{}}}}, ctlDeployment, nil,
+		workspacectl.WithInterval(time.Hour, time.Nanosecond), workspacectl.WithWriteAccess(f.access),
+		workspacectl.WithClock(f.clock.now), workspacectl.WithSecrets(f.sets))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	asked := len(f.wire.setsSent(nodeapi.CommandWorkspaceDeliver))
+
+	passes(t, successor, 2)
+
+	sent := f.wire.setsSent(nodeapi.CommandWorkspaceDeliver)
+	if len(sent) <= asked || sent[len(sent)-1] == nil || len(sent[len(sent)-1].Entries) != 0 {
+		t.Errorf("a successor was sent %v for a workspace the ledger records refused, want the empty set",
+			sent[asked:])
+	}
+}

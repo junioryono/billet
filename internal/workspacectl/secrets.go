@@ -22,6 +22,10 @@ type SecretSets interface {
 	OpenWorkspaceSecrets(ctx context.Context, workspaceID string) ([]workspacesecret.Delivered, error)
 }
 
+// maxSequenceHeal bounds how far a guest's word moves this process's count of its sets:
+// the guest is root in its own VM, and a count it moved to the top would overflow.
+const maxSequenceHeal = 1 << 20
+
 // WithSecrets delivers each workspace its secrets, beside its repository token. Without
 // it no workspace is delivered any.
 func WithSecrets(s SecretSets) Option { return func(c *Controller) { c.secrets = s } }
@@ -116,10 +120,11 @@ func (c *Controller) secretsDelivered(ctx context.Context, ws workspace.Workspac
 
 		switch {
 		case res != nil && res.SecretsNotReceived:
-			// THE GUEST RUNS NO RECEIVER: it holds none, its owner is shown why, naming the
-			// golden to rebuild, and an operator is told once.
-			st.secretsCleared = true
-
+			// THE GUEST DID NOT TAKE THE SET, its golden older than the receiver or than the
+			// rules: its owner is shown why, naming the golden to rebuild, and an operator is
+			// told once. NEVER PROVED CLEARED by it: a guest whose older rules refused this set
+			// may still hold an earlier one, so a refused owner's removal is still sent, which
+			// a guest that runs no receiver answers without being asked.
 			c.recordSecretsRefusal(ctx, ws, workspace.SecretsGoldenPredates)
 
 			if !st.secretsUnreceived {
@@ -135,8 +140,9 @@ func (c *Controller) secretsDelivered(ctx context.Context, ws workspace.Workspac
 			// A SET OF THIS CLAIM'S, NEWER, numbers the next after it: this process's count
 			// was behind its own earlier sets (a restart under the same claim never happens,
 			// but a sequence lost is healed rather than refused again).
-			if res.SecretsHeld.Epoch == d.Secrets.Epoch {
-				st.secretsSequence = max(st.secretsSequence, res.SecretsHeld.Sequence)
+			if held := res.SecretsHeld.Sequence; res.SecretsHeld.Epoch == d.Secrets.Epoch &&
+				held > st.secretsSequence && held-st.secretsSequence <= maxSequenceHeal {
+				st.secretsSequence = held
 			}
 
 			if res.SecretsHeld.Epoch > d.Secrets.Epoch {

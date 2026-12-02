@@ -494,15 +494,19 @@ func (s *Store) place() (int, error) {
 
 	var had []placement
 
+	// A RECORD OF PLACED LINKS THAT CANNOT BE READ IS PLACED AFRESH: a link is named by its
+	// path's digest, so one forgotten only reaches nothing once its value is gone.
 	raw, err = readSmall(filepath.Join(s.Root, placedName), maxRecord)
 
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 	case err != nil:
-		return 0, fmt.Errorf("read the record of placed links: %w", err)
+		s.Log.Warn("could not read the record of placed links; placing afresh", "error", err)
 	default:
 		if err := json.Unmarshal(raw, &had); err != nil {
-			return 0, fmt.Errorf("the record of placed links is not one: %w", err)
+			s.Log.Warn("the record of placed links is not one; placing afresh", "error", err)
+
+			had = nil
 		}
 	}
 
@@ -525,7 +529,9 @@ func (s *Store) place() (int, error) {
 		}
 
 		if dirs[p.Root] == "" {
-			kept = append(kept, p)
+			if len(kept) < workspacesecret.MaxEntries {
+				kept = append(kept, p)
+			}
 
 			continue
 		}
@@ -533,7 +539,11 @@ func (s *Store) place() (int, error) {
 		if err := removeLink(dirs[p.Root], p.Rel, s.target(p.ID)); err != nil {
 			s.Log.Warn("could not remove a link to a value no longer held", "path", p.Rel, "error", err)
 
-			kept = append(kept, p)
+			// BOUNDED, so links that will never come away cannot grow the record past what it
+			// is read back to: one forgotten reaches nothing once its value is gone.
+			if len(kept) < workspacesecret.MaxEntries {
+				kept = append(kept, p)
+			}
 		}
 	}
 

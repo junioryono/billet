@@ -94,7 +94,9 @@ const (
 	// guest holds one numbered after anything its controller could have sent, which the
 	// controller is told (a ledger restored behind its guests).
 	Superseded Outcome = "superseded"
-	// Refused is a set the guest would not hold, its old one kept whole.
+	// Refused is a set the guest would not hold, its old one kept whole; or, for a store
+	// that could not read back what it had just written, a set held whose links were not
+	// placed, which the node reads as could-not-tell either way.
 	Refused Outcome = "refused"
 )
 

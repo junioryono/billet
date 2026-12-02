@@ -279,7 +279,8 @@ func (r SecretsRefusal) Valid() bool { return r == SecretsGoldenPredates || r ==
 func (r SecretsRefusal) Describe(golden string) string {
 	switch r {
 	case SecretsGoldenPredates:
-		return "secrets not delivered: the golden " + golden + " predates them; rebuild it from a newer image"
+		return "secrets not delivered: the golden " + golden + " predates them; rebuild it from a newer image " +
+			"and start the workspace from the new golden"
 	case SecretsRefusedWhole:
 		return "secrets not delivered: together they are past what a workspace receives (its size, its count " +
 			"or its environment's bound)"
