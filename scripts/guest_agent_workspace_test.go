@@ -666,7 +666,7 @@ func TestTheBrowserStartsOnlyInAWorkspaceAfterItsCheckoutOrInABrowserSession(t *
 	hardened := strings.Index(engine, `guest browser harden; then`)
 	unit := strings.Index(engine, "systemctl start --no-block billet-guest-browser.service")
 
-	if hardened < 0 || unit < hardened || !strings.Contains(engine, "if ! \"${GUEST_BILLET:-/opt/billet/bin/billet}\" "+
+	if hardened < 0 || unit < hardened || !strings.Contains(engine, "if ! \"${GUEST_BILLET:-/usr/libexec/billet/billet}\" "+
 		"guest browser harden; then") || strings.Contains(engine, "--no-block billet-guest-browser.service &") {
 		t.Errorf("Chrome's path is not taken, and waited for, before the engine starts:\n%s", engine)
 	}

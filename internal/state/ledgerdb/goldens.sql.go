@@ -11,7 +11,7 @@ import (
 
 const countGoldenHolders = `-- name: CountGoldenHolders :one
 SELECT CAST((SELECT COUNT(*) FROM workspace_computes c
-              WHERE c.golden_id = $1 AND c.kind = 'workspace'
+              WHERE c.golden_id = $1 AND c.kind IN ('workspace', 'browser_session')
                 AND c.phase NOT IN ('gone', 'refused')) AS BIGINT) AS computes,
        CAST((SELECT COUNT(*) FROM workspaces w
               WHERE w.golden_id = $1 AND w.state = 'creating') AS BIGINT) AS creating,
@@ -27,10 +27,11 @@ type CountGoldenHoldersRow struct {
 	Generations int64
 }
 
-// What still needs a golden: a workspace compute restored from it, or resumed from a
-// generation of a workspace restored from it, that is still charged; a workspace that
-// names it and has not started; and a generation of such a workspace that may still
-// run (ADR-017: a suspension pins what it was taken on, through a resume).
+// What still needs a golden: a workspace's or a browser session's compute restored
+// from it, or resumed from a generation of a workspace restored from it, that is still
+// charged; a workspace that names it and has not started; and a generation of such a
+// workspace that may still run (ADR-017: a suspension pins what it was taken on,
+// through a resume).
 func (q *Queries) CountGoldenHolders(ctx context.Context, goldenID string) (CountGoldenHoldersRow, error) {
 	row := q.db.QueryRowContext(ctx, countGoldenHolders, goldenID)
 	var i CountGoldenHoldersRow
@@ -42,9 +43,9 @@ const insertGolden = `-- name: InsertGolden :exec
 
 INSERT INTO goldens
    (id, scope, image, vcpu, memory, provider, builder_compute, node, store_id, snapshot,
-    state, requested_by, created_at, repository_id)
+    state, requested_by, created_at, repository_id, kind)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9,
-        $10, 'building', $11, $12, $13)
+        $10, 'building', $11, $12, $13, $14)
 `
 
 type InsertGoldenParams struct {
@@ -61,6 +62,7 @@ type InsertGoldenParams struct {
 	RequestedBy    string
 	CreatedAt      string
 	RepositoryID   int64
+	Kind           string
 }
 
 // Goldens: the ledger's record of each golden snapshot, the manifest every restore
@@ -80,6 +82,7 @@ func (q *Queries) InsertGolden(ctx context.Context, arg InsertGoldenParams) erro
 		arg.RequestedBy,
 		arg.CreatedAt,
 		arg.RepositoryID,
+		arg.Kind,
 	)
 	return err
 }
@@ -158,7 +161,7 @@ func (q *Queries) ListGoldenCopies(ctx context.Context, goldenID string) ([]Gold
 const listGoldens = `-- name: ListGoldens :many
 SELECT id, scope, image, vcpu, memory, provider, builder_compute, node, store_id, snapshot,
        deployment, disk, fingerprint, record_digest, state_digest, memory_digest, state, shared,
-       requested_by, created_at, published_at, retired_at, removed_at, detail, repository_id
+       requested_by, created_at, published_at, retired_at, removed_at, detail, repository_id, kind
   FROM goldens
  WHERE (CAST($1 AS BIGINT) = 1 OR state NOT IN ('removed', 'failed'))
  ORDER BY created_at DESC, id
@@ -205,6 +208,7 @@ func (q *Queries) ListGoldens(ctx context.Context, arg ListGoldensParams) ([]Gol
 			&i.RemovedAt,
 			&i.Detail,
 			&i.RepositoryID,
+			&i.Kind,
 		); err != nil {
 			return nil, err
 		}
@@ -222,7 +226,7 @@ func (q *Queries) ListGoldens(ctx context.Context, arg ListGoldensParams) ([]Gol
 const listPublishedGoldens = `-- name: ListPublishedGoldens :many
 SELECT id, scope, image, vcpu, memory, provider, builder_compute, node, store_id, snapshot,
        deployment, disk, fingerprint, record_digest, state_digest, memory_digest, state, shared,
-       requested_by, created_at, published_at, retired_at, removed_at, detail, repository_id
+       requested_by, created_at, published_at, retired_at, removed_at, detail, repository_id, kind
   FROM goldens
  WHERE state = 'published'
  ORDER BY created_at, id
@@ -265,6 +269,7 @@ func (q *Queries) ListPublishedGoldens(ctx context.Context) ([]Golden, error) {
 			&i.RemovedAt,
 			&i.Detail,
 			&i.RepositoryID,
+			&i.Kind,
 		); err != nil {
 			return nil, err
 		}
@@ -282,7 +287,7 @@ func (q *Queries) ListPublishedGoldens(ctx context.Context) ([]Golden, error) {
 const listUnsettledGoldens = `-- name: ListUnsettledGoldens :many
 SELECT id, scope, image, vcpu, memory, provider, builder_compute, node, store_id, snapshot,
        deployment, disk, fingerprint, record_digest, state_digest, memory_digest, state, shared,
-       requested_by, created_at, published_at, retired_at, removed_at, detail, repository_id
+       requested_by, created_at, published_at, retired_at, removed_at, detail, repository_id, kind
   FROM goldens
  WHERE state IN ('building', 'publishing', 'retired', 'removing')
  ORDER BY created_at, id
@@ -324,6 +329,7 @@ func (q *Queries) ListUnsettledGoldens(ctx context.Context) ([]Golden, error) {
 			&i.RemovedAt,
 			&i.Detail,
 			&i.RepositoryID,
+			&i.Kind,
 		); err != nil {
 			return nil, err
 		}
@@ -352,7 +358,7 @@ func (q *Queries) MarkGoldenShared(ctx context.Context, id string) error {
 const readGolden = `-- name: ReadGolden :one
 SELECT id, scope, image, vcpu, memory, provider, builder_compute, node, store_id, snapshot,
        deployment, disk, fingerprint, record_digest, state_digest, memory_digest, state, shared,
-       requested_by, created_at, published_at, retired_at, removed_at, detail, repository_id
+       requested_by, created_at, published_at, retired_at, removed_at, detail, repository_id, kind
   FROM goldens WHERE id = $1
 `
 
@@ -385,6 +391,7 @@ func (q *Queries) ReadGolden(ctx context.Context, id string) (Golden, error) {
 		&i.RemovedAt,
 		&i.Detail,
 		&i.RepositoryID,
+		&i.Kind,
 	)
 	return i, err
 }

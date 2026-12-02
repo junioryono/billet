@@ -656,7 +656,7 @@ func TestTheGateNamesEveryBinaryItCouldNotRead(t *testing.T) {
 		t.Fatalf("FAILED=%s, want 1:\n%s", failed, out)
 	}
 
-	for _, path := range []string{"/usr/bin/env", "/opt/billet/bin/billet", "/home/runner/runner/bin/Runner.Listener"} {
+	for _, path := range []string{"/usr/bin/env", "/usr/libexec/billet/billet", "/home/runner/runner/bin/Runner.Listener"} {
 		if !strings.Contains(out, "could not read "+path) {
 			t.Errorf("the gate did not name %s:\n%s", path, out)
 		}
@@ -868,7 +868,7 @@ func machineImage(t *testing.T, machine uint16) string {
 		t.Fatal(err)
 	}
 
-	for _, path := range []string{"opt/billet/bin/billet", "home/runner/runner/bin/Runner.Listener"} {
+	for _, path := range []string{"usr/libexec/billet/billet", "home/runner/runner/bin/Runner.Listener"} {
 		writeFile(t, filepath.Join(root, path), string(elfHeader(machine)), 0o755)
 	}
 
@@ -902,22 +902,22 @@ func TestTheGateRefusesAnImageOfAnotherMachine(t *testing.T) {
 		"every binary the other":    {guest: "aarch64", elf: arm, image: x86, manifest: "aarch64", failed: "1", says: "e_machine 62"},
 		"a manifest of the other":   {guest: "aarch64", elf: arm, image: arm, manifest: "x86_64", failed: "1", says: "the manifest says this image is x86_64"},
 		"the base's":                {guest: "x86_64", elf: x86, image: x86, manifest: "x86_64", edit: rewriteBinary("usr/lib/coreutils/env", arm), failed: "1", says: "/usr/bin/env has e_machine 183"},
-		"billet's":                  {guest: "aarch64", elf: arm, image: arm, manifest: "aarch64", edit: rewriteBinary("opt/billet/bin/billet", x86), failed: "1", says: "/opt/billet/bin/billet has e_machine 62"},
+		"billet's":                  {guest: "aarch64", elf: arm, image: arm, manifest: "aarch64", edit: rewriteBinary("usr/libexec/billet/billet", x86), failed: "1", says: "/usr/libexec/billet/billet has e_machine 62"},
 		"the runner's":              {guest: "aarch64", elf: arm, image: arm, manifest: "aarch64", edit: rewriteBinary("home/runner/runner/bin/Runner.Listener", x86), failed: "1", says: "Runner.Listener has e_machine 62"},
 		"a binary that is gone": {guest: "x86_64", elf: x86, image: x86, manifest: "x86_64", edit: func(t *testing.T, root string) {
 			t.Helper()
-			removeAll(t, filepath.Join(root, "opt", "billet", "bin", "billet"))
-		}, failed: "1", says: "/opt/billet/bin/billet is not a file in the image"},
+			removeAll(t, filepath.Join(root, "usr", "libexec", "billet", "billet"))
+		}, failed: "1", says: "/usr/libexec/billet/billet is not a file in the image"},
 		"a script, not a binary": {guest: "x86_64", elf: x86, image: x86, manifest: "x86_64", edit: func(t *testing.T, root string) {
 			t.Helper()
-			writeFile(t, filepath.Join(root, "opt", "billet", "bin", "billet"), "#!/bin/sh\n# long enough to have an offset 18\nexit 0\n", 0o755)
-		}, failed: "1", says: "/opt/billet/bin/billet is not a 64-bit little-endian ELF"},
+			writeFile(t, filepath.Join(root, "usr", "libexec", "billet", "billet"), "#!/bin/sh\n# long enough to have an offset 18\nexit 0\n", 0o755)
+		}, failed: "1", says: "/usr/libexec/billet/billet is not a 64-bit little-endian ELF"},
 		// TOO SHORT FOR OFFSET 18, which od cannot skip to, and with no manifest named: a
 		// read that failed names the file, and the gate goes on to the next one.
 		"a file too short to say": {guest: "x86_64", elf: x86, image: x86, edit: func(t *testing.T, root string) {
 			t.Helper()
-			writeFile(t, filepath.Join(root, "opt", "billet", "bin", "billet"), "#!/bin/sh\n", 0o755)
-		}, failed: "1", says: "could not read /opt/billet/bin/billet"},
+			writeFile(t, filepath.Join(root, "usr", "libexec", "billet", "billet"), "#!/bin/sh\n", 0o755)
+		}, failed: "1", says: "could not read /usr/libexec/billet/billet"},
 		// THE RIGHT TWO BYTES AT OFFSET 18 IN WHAT IS NO BINARY: only the header says so.
 		"the machine's bytes in no ELF": {guest: "x86_64", elf: x86, image: x86, manifest: "x86_64", edit: func(t *testing.T, root string) {
 			t.Helper()

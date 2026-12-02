@@ -247,7 +247,7 @@ SELECT id, workspace_id, compute_id, node, store_id, snap, for_workspace, state,
 -- The hosts a workspace or a golden build may be placed on: in contact, taking
 -- work, and saying what they can do with workspaces.
 SELECT name, provider, site, total_vcpu, total_memory, wire_version, architectures,
-       runs_workspaces, builds_goldens, golden_store, suspends_workspaces
+       runs_workspaces, builds_goldens, golden_store, suspends_workspaces, runs_browsers
   FROM nodes
  WHERE live = 1 AND drained = 0
  ORDER BY name;

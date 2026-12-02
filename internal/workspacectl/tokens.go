@@ -771,7 +771,7 @@ func (c *Controller) deliver(ctx context.Context, ws workspace.Workspace, cmp wo
 	deliverCtx, cancel := context.WithTimeout(ctx, tokenDeliverBound)
 	defer cancel()
 
-	res, _, err := c.ask(deliverCtx, cmp.Node, nodeapi.CommandWorkspaceDeliver, nodeapi.WorkspaceCommand{
+	res, _, err := c.Ask(deliverCtx, cmp.Node, nodeapi.CommandWorkspaceDeliver, nodeapi.WorkspaceCommand{
 		Compute: cmp.ID, Provider: cmp.Provider, Workspace: ws.ID, Repository: ws.Repository,
 		Deliveries: deliveries,
 	}, nodeplane.WorkspaceDispatch{Provider: cmp.Provider, MinWire: deliveryWire(deliveries)})
