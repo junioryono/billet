@@ -63,7 +63,7 @@ func TestRealFirecrackerKeepsASignInAcrossSessions(t *testing.T) {
 
 	var learned guestbrowser.Started
 
-	realEngineCall(t, p, first.name, first.session, func(conn net.Conn) error {
+	realEngineCall(t.Context(), t, p, first.name, first.session, func(conn net.Conn) error {
 		var err error
 		learned, err = guestbrowser.StartLearning(t.Context(), conn, chosen, nil, 0)
 
@@ -82,7 +82,7 @@ func TestRealFirecrackerKeepsASignInAcrossSessions(t *testing.T) {
 
 	saving := time.Now()
 
-	realEngineCall(t, p, first.name, first.session, func(conn net.Conn) error {
+	realEngineCall(t.Context(), t, p, first.name, first.session, func(conn net.Conn) error {
 		var err error
 		saved, err = guestbrowser.Stop(t.Context(), conn, learned.Launch, true, &pack)
 
@@ -107,7 +107,7 @@ func TestRealFirecrackerKeepsASignInAcrossSessions(t *testing.T) {
 
 	restoring := time.Now()
 
-	realEngineCall(t, p, second.name, second.session, func(conn net.Conn) error {
+	realEngineCall(t.Context(), t, p, second.name, second.session, func(conn net.Conn) error {
 		var err error
 		restored, err = guestbrowser.Start(t.Context(), conn, learned.Identity, bytes.NewReader(pack.Bytes()),
 			int64(pack.Len()))
@@ -174,7 +174,10 @@ func restoreRealSession(ctx context.Context, t *testing.T, p *Provider, env real
 			return
 		}
 
-		if err := settleRealSession(context.WithoutCancel(t.Context()), p, s.name); err != nil {
+		ctx, cancel := teardownContext(t)
+		defer cancel()
+
+		if err := settleRealSession(ctx, p, s.name); err != nil {
 			t.Errorf("cleanup the session %s: %v", s.name, err)
 		}
 	})
@@ -219,6 +222,17 @@ func settleRealSession(ctx context.Context, p *Provider, instance string) error 
 
 	if _, found, err := p.Find(ctx, instance); err != nil || found {
 		return fmt.Errorf("the destroyed session %s is found %t (%w)", instance, found, err)
+	}
+
+	// NO WORKSPACE LINK STAYS: the host was empty of them before the test, so one now is
+	// the session's, which its destroy kept for an owner it could not prove.
+	link, left, err := leftWorkspaceLink()
+
+	switch {
+	case err != nil:
+		return err
+	case left:
+		return fmt.Errorf("the destroyed session %s left a workspace link %q on the host", instance, link)
 	}
 
 	for detaches := 0; ; detaches++ {
@@ -418,4 +432,20 @@ func rulesName(ctx context.Context, instance string) (bool, error) {
 	}
 
 	return strings.Contains(string(ruleset), instance), nil
+}
+
+// leftWorkspaceLink is a workspace veth, or one pending, in this network namespace.
+func leftWorkspaceLink() (string, bool, error) {
+	links, err := net.Interfaces()
+	if err != nil {
+		return "", false, fmt.Errorf("list this namespace's links: %w", err)
+	}
+
+	for _, l := range links {
+		if strings.HasPrefix(l.Name, workspacenet.LinkPrefix) || strings.HasPrefix(l.Name, workspacenet.PendingPrefix) {
+			return l.Name, true, nil
+		}
+	}
+
+	return "", false, nil
 }

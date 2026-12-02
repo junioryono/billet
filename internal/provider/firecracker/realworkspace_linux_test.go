@@ -689,7 +689,9 @@ func keepWorkspaceTables(t *testing.T) {
 
 	t.Cleanup(func() {
 		if link, ok := workspaceLink(t); ok {
-			t.Logf("a workspace veth %s is still on the host, so its tables are left as they are", link)
+			// THE HOST HAD NONE WHEN THE TEST BEGAN, so this one is the test's, and its tables
+			// are left as they are, never put back under it: the test says so and fails.
+			t.Errorf("a workspace veth %s is still on the host, so its tables are left as they are", link)
 
 			return
 		}

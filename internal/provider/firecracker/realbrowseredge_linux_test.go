@@ -102,7 +102,7 @@ func TestRealFirecrackerBrowserSessionThroughTheEdge(t *testing.T) {
 
 	var started guestbrowser.Started
 
-	realEngineCall(t, p, sess.name, sess.session, func(conn net.Conn) error {
+	realEngineCall(work, t, p, sess.name, sess.session, func(conn net.Conn) error {
 		var err error
 		started, err = guestbrowser.StartLearning(work, conn, chosen, nil, 0)
 
@@ -187,7 +187,8 @@ func TestRealFirecrackerBrowserSessionThroughTheEdge(t *testing.T) {
 	driving, stopDriving := context.WithDeadline(work, by)
 	t.Cleanup(stopDriving)
 
-	cmd := exec.CommandContext(driving, "node", driver.script, route+"/cdp", typed, strconv.Itoa(int(hold.Seconds())))
+	cmd := exec.CommandContext(driving, "node", driver.script, route+"/cdp", typed,
+		strconv.FormatInt(hold.Milliseconds(), 10))
 	cmd.Dir = filepath.Dir(driver.script)
 	// THE KEY IN AN ENVIRONMENT BUILT FROM NOTHING, never argv, beside no setting of the
 	// test's own that could have Node report its environment.
@@ -195,12 +196,23 @@ func TestRealFirecrackerBrowserSessionThroughTheEdge(t *testing.T) {
 		"BILLET_APPLICATION_KEY=" + key.Reveal()}
 	// AS AN ACCOUNT OF NO PRIVILEGE, never as the root the test runs as: what it imports
 	// is an installation outside billet's tree.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: driver.uid, Gid: driver.gid}}
+	// IN A PROCESS GROUP OF ITS OWN, ended whole when the drive ends, its pipes let go of
+	// soon after, so nothing it started holds the test past its cleanup.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: driver.uid, Gid: driver.gid},
+		Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = 10 * time.Second
 
-	var stderr strings.Builder
-	cmd.Stderr = &stderr
+	stderr := &cappedBuffer{limit: 64 << 10}
+	cmd.Stderr = stderr
 
 	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// THE DRIVER WAITS AT THE HOLD'S END until this says go on.
+	goOn, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -215,8 +227,14 @@ func TestRealFirecrackerBrowserSessionThroughTheEdge(t *testing.T) {
 		sc := bufio.NewScanner(out)
 		for sc.Scan() {
 			var s driveStep
-			if json.Unmarshal(sc.Bytes(), &s) == nil {
-				steps <- s
+			if json.Unmarshal(sc.Bytes(), &s) != nil {
+				continue
+			}
+
+			select {
+			case steps <- s:
+			case <-driving.Done():
+				return
 			}
 		}
 	})
@@ -236,8 +254,8 @@ func TestRealFirecrackerBrowserSessionThroughTheEdge(t *testing.T) {
 
 	reap := func() {
 		waitOnce.Do(func() {
-			readers.Wait()
 			waited = cmd.Wait()
+			readers.Wait()
 		})
 	}
 
@@ -275,7 +293,7 @@ func TestRealFirecrackerBrowserSessionThroughTheEdge(t *testing.T) {
 	connectedAt := time.Now()
 
 	if loaded := step("loaded"); !strings.Contains(loaded.Title, "Example") {
-		t.Errorf("the page from the network titled itself %q", loaded.Title)
+		t.Errorf("the page from the network titled itself %q", childSaid(loaded.Title, key.Reveal(), token.Reveal()))
 	}
 
 	step("focused")
@@ -336,19 +354,20 @@ func TestRealFirecrackerBrowserSessionThroughTheEdge(t *testing.T) {
 	}
 
 	// AT THE HOLD'S END THE PAGE IS A NEW DOCUMENT, red, and a frame of it must come
-	// through the same viewer, showing it: a frame names its document, so one of a page
-	// seen before the hold ended, however late it is read, is not it, and one that came
-	// before this asked still counts.
+	// through the same viewer, showing it. The documents seen are taken before the driver
+	// is told to go on, so none of the next is among them; a frame names its document, so
+	// one of a page before, however late it is read, is not it.
 	seen := watch.docsSeen()
+
+	if _, err := io.WriteString(goOn, "go\n"); err != nil {
+		t.Fatalf("tell the driver to go on: %v", err)
+	}
 
 	step("changed")
 
-	picture, ok := watch.awaitNewDoc(seen, time.Minute)
-	if !ok {
-		t.Errorf("no frame of the page's next document came through the view held %s (it ended: %v)", hold,
-			watch.ended())
-	} else if err := showsRed(picture); err != nil {
-		t.Errorf("the next document's frame does not show its red page: %v", err)
+	if err := watch.awaitRedDocBeside(seen, time.Minute); err != nil {
+		t.Errorf("no frame of the page's next document showed it through the view held %s: %v (it ended: %v)",
+			hold, err, watch.ended())
 	}
 
 	reap()
@@ -368,6 +387,32 @@ func TestRealFirecrackerBrowserSessionThroughTheEdge(t *testing.T) {
 
 	// DESTROYED, AND GONE.
 	sess.destroy(t, p)
+}
+
+// cappedBuffer keeps the first limit bytes written to it, and takes the rest without
+// keeping them.
+type cappedBuffer struct {
+	mu    sync.Mutex
+	b     []byte
+	limit int
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if room := c.limit - len(c.b); room > 0 {
+		c.b = append(c.b, p[:min(room, len(p))]...)
+	}
+
+	return len(p), nil
+}
+
+func (c *cappedBuffer) String() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return string(c.b)
 }
 
 // childSaid is at most 2 KiB of what a child process wrote, with every secret in it cut.
@@ -574,7 +619,8 @@ type realViewer struct {
 	// more is closed and replaced at each frame counted, and docs is every document a
 	// frame named; err is why the reading ended, and stopped is closed then.
 	more    chan struct{}
-	docs    map[uint64][]byte
+	docs    map[uint64]bool
+	latest  []byte
 	done    bool
 	err     error
 	stopped chan struct{}
@@ -587,7 +633,7 @@ type frameMeta struct {
 }
 
 func newRealViewer(r io.Reader) *realViewer {
-	v := &realViewer{got: make(chan struct{}), more: make(chan struct{}), docs: map[uint64][]byte{},
+	v := &realViewer{got: make(chan struct{}), more: make(chan struct{}), docs: map[uint64]bool{},
 		stopped: make(chan struct{})}
 
 	go func() {
@@ -641,7 +687,8 @@ func (v *realViewer) read(r io.Reader) error {
 		v.frames++
 		v.bytes += len(body)
 		v.meta = &m
-		v.docs[m.Doc] = picture
+		v.docs[m.Doc] = true
+		v.latest = picture
 		close(v.more)
 		v.more = make(chan struct{})
 		v.mu.Unlock()
@@ -665,33 +712,28 @@ func (v *realViewer) docsSeen() map[uint64]bool {
 	return seen
 }
 
-// awaitNewDoc is the latest picture of a document not in seen, whether its frame came
-// before this asked or within d.
-func (v *realViewer) awaitNewDoc(seen map[uint64]bool, d time.Duration) ([]byte, bool) {
+// awaitRedDocBeside waits, within d, for the latest frame to be of a document not in seen
+// and to show red, asking again at each frame, so a paint of the document before its red
+// one does not decide it.
+func (v *realViewer) awaitRedDocBeside(seen map[uint64]bool, d time.Duration) error {
 	deadline := time.After(d)
+	last := errors.New("no frame of a new document came")
 
 	for {
 		v.mu.Lock()
-
-		var picture []byte
-
-		for doc, latest := range v.docs {
-			if !seen[doc] {
-				picture = latest
-			}
-		}
-
-		more := v.more
+		doc, picture, more := v.meta.Doc, v.latest, v.more
 		v.mu.Unlock()
 
-		if picture != nil {
-			return picture, true
+		if !seen[doc] {
+			if last = showsRed(picture); last == nil {
+				return nil
+			}
 		}
 
 		select {
 		case <-more:
 		case <-deadline:
-			return nil, false
+			return last
 		}
 	}
 }
@@ -699,6 +741,16 @@ func (v *realViewer) awaitNewDoc(seen map[uint64]bool, d time.Duration) ([]byte,
 // showsRed decodes a frame's JPEG and says whether the middle of its lower half is the
 // red the driver's last page is painted, as a decoder of JPEG reads it.
 func showsRed(picture []byte) error {
+	// NO LARGER THAN THE ENGINE CASTS, read before a pixel is decoded.
+	cfg, err := jpeg.DecodeConfig(bytes.NewReader(picture))
+	if err != nil {
+		return fmt.Errorf("read the frame's size: %w", err)
+	}
+
+	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > 4096 || cfg.Height > 4096 {
+		return fmt.Errorf("the frame is %dx%d", cfg.Width, cfg.Height)
+	}
+
 	img, err := jpeg.Decode(bytes.NewReader(picture))
 	if err != nil {
 		return fmt.Errorf("decode the frame: %w", err)

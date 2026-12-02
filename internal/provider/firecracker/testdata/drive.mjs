@@ -2,12 +2,12 @@
 // application would: connectOverCDP with the application's key, a page from the
 // network, then a form whose field a person fills through the live view.
 //
-// Usage: BILLET_APPLICATION_KEY=<key> node drive.mjs <cdp_url> <expected text> <hold seconds>
+// Usage: BILLET_APPLICATION_KEY=<key> node drive.mjs <cdp_url> <expected text> <hold milliseconds>
 // The key is read from the environment, never argv. It prints one line a step, as JSON,
 // for TestRealFirecrackerBrowserSessionThroughTheEdge to read.
 import { chromium } from "playwright-core";
 
-const [cdpURL, expected, holdSeconds] = process.argv.slice(2);
+const [cdpURL, expected, holdMillis] = process.argv.slice(2);
 const key = process.env.BILLET_APPLICATION_KEY;
 delete process.env.BILLET_APPLICATION_KEY;
 const say = (step, extra = {}) => console.log(JSON.stringify({ step, ...extra }));
@@ -46,8 +46,14 @@ await page.waitForFunction((want) => document.querySelector("#who").value === wa
 say("typed", { ms: Date.now() - typing });
 
 // HELD while the viewer watches.
-await new Promise((resolve) => setTimeout(resolve, Number(holdSeconds) * 1000));
-say("held", { seconds: Number(holdSeconds), title: await page.title() });
+await new Promise((resolve) => setTimeout(resolve, Number(holdMillis)));
+say("held", { title: await page.title() });
+
+// THE TEST SAYS GO ON once it has counted the hold, so nothing of what follows is in it.
+await new Promise((resolve, reject) => {
+  process.stdin.once("data", resolve);
+  process.stdin.once("end", () => reject(new Error("the test ended before it said go on")));
+});
 
 // A NEW DOCUMENT AT THE HOLD'S END, whose frame the test waits for through the same
 // viewer, then a moment for it to come.
