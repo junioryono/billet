@@ -49,6 +49,9 @@ type fakeEFS struct {
 	burned   map[string]string
 	// listFails fails every listing of the access points, as a page cut short does.
 	listFails bool
+	// describesLeft, when not nil, is how many more describes answer; every one after it
+	// fails.
+	describesLeft *int
 }
 
 func newFakeEFS() *fakeEFS {
@@ -162,6 +165,14 @@ func (f *fakeEFS) DescribeAccessPoint(_ context.Context, id string) (efshome.Acc
 	defer f.mu.Unlock()
 
 	f.describes++
+
+	if f.describesLeft != nil {
+		if *f.describesLeft <= 0 {
+			return efshome.AccessPoint{}, errors.New("efs: the describe did not answer")
+		}
+
+		*f.describesLeft--
+	}
 
 	ap, ok := f.points[id]
 	if !ok {
@@ -1055,5 +1066,38 @@ func TestADeletingDescriptionTheJudgeRefusesDropsTheProof(t *testing.T) {
 
 	if h.hasProof() {
 		t.Error("the cached proof outlived a description the judge refuses")
+	}
+}
+
+// AN ACCESS POINT STILL BEING MADE THAT IS ALREADY NO HOME OF THIS DEPLOYMENT'S DROPS THE
+// PROOF, though the next description of it fails: the first one is judged before its wait.
+func TestACreatingDescriptionTheJudgeRefusesDropsTheProof(t *testing.T) {
+	t.Parallel()
+
+	h, efs, _, _ := testEFSHomes(t)
+
+	if _, err := h.Home(t.Context(), ownedWorkspace(42, 8), workspace.Compute{}); err != nil {
+		t.Fatalf("Home: %v", err)
+	}
+
+	// THE READ-BACK AFTER ITS CREATE ANSWERS, AND NOTHING AFTER.
+	one := 1
+
+	efs.mu.Lock()
+	efs.creating = true
+	efs.describesLeft = &one
+	efs.widen = func(ap *efshome.AccessPoint) {
+		if ap.Tags[efshome.TagHome] == efshome.HomeTag(agentauth.Owner{Org: 42, User: 9}) {
+			ap.Tags = map[string]string{efshome.TagHome: ap.Tags[efshome.TagHome]}
+		}
+	}
+	efs.mu.Unlock()
+
+	if _, err := h.Home(t.Context(), ownedWorkspace(42, 9), workspace.Compute{}); err == nil {
+		t.Fatal("a home was made on an access point still being made")
+	}
+
+	if h.hasProof() {
+		t.Error("the cached proof outlived a description of a creating access point the judge refuses")
 	}
 }

@@ -801,6 +801,12 @@ func (h *EFSHomes) settled(ctx context.Context, owner agentauth.Owner, spec efsh
 
 	var err error
 
+	// EVERY DESCRIPTION IS JUDGED BEFORE ITS STATE IS: one still being made that is already
+	// no home of this deployment's drops the proof whether or not its wait ends.
+	if err := h.owned(ap, token, owner); err != nil {
+		return efshome.AccessPoint{}, err
+	}
+
 	for ap.LifeCycleState == "creating" {
 		poll.Reset(h.poll)
 
@@ -816,15 +822,10 @@ func (h *EFSHomes) settled(ctx context.Context, owner agentauth.Owner, spec efsh
 		if ap, err = h.efs.DescribeAccessPoint(ctx, ap.ID); err != nil {
 			return efshome.AccessPoint{}, err
 		}
-	}
 
-	// THE OWNER'S OWN TOKEN, NAMED: one made under another (or under none) is not the one
-	// this create made, whatever its fields.
-	if ap.ClientToken != token {
-		h.dropProof()
-
-		return efshome.AccessPoint{}, fmt.Errorf("%w: EFS answered access point %s, not made under owner %s's "+
-			"client token", workspacectl.ErrHomeRefused, ap.ID, owner)
+		if err := h.owned(ap, token, owner); err != nil {
+			return efshome.AccessPoint{}, err
+		}
 	}
 
 	if err := h.prove(spec, ap, owner); err != nil {
@@ -832,6 +833,28 @@ func (h *EFSHomes) settled(ctx context.Context, owner agentauth.Owner, spec efsh
 	}
 
 	return ap, nil
+}
+
+// owned refuses a description of the access point a create made under token that is not
+// that one (THE OWNER'S OWN TOKEN, NAMED: one made under another, or under none, is not the
+// one this create made, whatever its fields), and holds one the file system's judge
+// refuses; either drops the proof.
+func (h *EFSHomes) owned(ap efshome.AccessPoint, token string, owner agentauth.Owner) error {
+	if ap.ClientToken != token {
+		h.dropProof()
+
+		return fmt.Errorf("%w: EFS answered access point %s, not made under owner %s's client token",
+			workspacectl.ErrHomeRefused, ap.ID, owner)
+	}
+
+	if errs := JudgeEFSAccessPoints([]efshome.AccessPoint{ap}, h.deployment, h.cfg.FileSystemID, 0); len(errs) > 0 {
+		h.dropProof()
+
+		return fmt.Errorf("app: owner %s's access point %s is no home of this deployment's: %w", owner, ap.ID,
+			errors.Join(errs...))
+	}
+
+	return nil
 }
 
 // byClientToken is the access point made under token: the one EFS named, or the one on
