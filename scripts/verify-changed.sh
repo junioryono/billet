@@ -24,7 +24,14 @@
 #     any testdata component cut off first, because the go tool ignores
 #     testdata. .claude/ and .github/ are read by the tests in
 #     scripts/, so they select it; a directory's CLAUDE.md or AGENTS.md selects
-#     nothing. go test runs without -race, with the
+#     nothing. A changed non-Go file also selects every package that embeds it
+#     and each package that imports one of those, read from `go list` for darwin
+#     and for linux (#1161: internal/provider/ec2 reads build-guest-image.sh
+#     through package scripts, which embeds it); and any changed path selects
+#     what scripts/verify-readers.tsv says reads it by a path, which the go tool
+#     cannot see. An importer's importers are CI's: for an embedded unit file
+#     they are 52 of the module's 160 packages (measured 2026-12-02). go test
+#     runs without -race, with the
 #     ordinary test cache, at -p 2 and GOMAXPROCS=4: -race made internal/alloc
 #     21 times slower (23 s against 491 s, measured 2026-10-15);
 #   - golangci-lint on the changed packages of the root module, for this
@@ -41,6 +48,11 @@
 # changed .tf file runs `terraform fmt -check` on it when terraform is on PATH
 # and names the terraform gates CI runs.
 #
+# --select-for PATH... checks nothing: it prints, for the paths given (relative
+# to the checkout's root) rather than for what changed, one line for each
+# package a path selects and the rule that selected it, and exits 0, or 2 when
+# the selection could not be read. scripts/verify_readers_test.go asks it.
+#
 # Exit status: 0 when every check that ran passed, 1 when one failed, 2 when the
 # change could not be read. A required tool that is missing is a failure. Every
 # step runs even after an earlier one failed, so one run reports everything.
@@ -56,6 +68,19 @@ cannot_tell() {
 	exit 2
 }
 
+select_only=0
+select_paths=()
+if [ "${1-}" = --select-for ]; then
+	shift
+	if [ "$#" -eq 0 ]; then
+		cannot_tell "--select-for names no path"
+	fi
+	select_only=1
+	select_paths=("$@")
+elif [ "$#" -gt 0 ]; then
+	cannot_tell "unknown arguments: $* (the one option is --select-for PATH...)"
+fi
+
 if ! root=$(git rev-parse --show-toplevel 2>/dev/null); then
 	cannot_tell "this is not a git checkout"
 fi
@@ -64,7 +89,8 @@ if ! cd "$root"; then
 fi
 
 base_ref=${VERIFY_BASE:-origin/main}
-if ! base=$(git merge-base "$base_ref" HEAD 2>/dev/null); then
+base=
+if [ "$select_only" -eq 0 ] && ! base=$(git merge-base "$base_ref" HEAD 2>/dev/null); then
 	cannot_tell "no merge base between $base_ref and HEAD; run \`git fetch origin main\`, or name the base in VERIFY_BASE"
 fi
 
@@ -82,12 +108,16 @@ fi
 list=$work/changed
 sorted=$work/changed.sorted
 
+if [ "$select_only" -eq 1 ]; then
+	: >"$list"
+	for path in "${select_paths[@]}"; do
+		printf '%s\0' "${path#./}" >>"$list"
+	done
 # --no-renames lists both sides of a rename, so a file moved out of a package
 # still selects the package it left.
-if ! git diff --name-only -z --no-renames "$base" -- >"$list"; then
+elif ! git diff --name-only -z --no-renames "$base" -- >"$list"; then
 	cannot_tell "git diff against $base failed"
-fi
-if ! git ls-files --others --exclude-standard -z >>"$list"; then
+elif ! git ls-files --others --exclude-standard -z >>"$list"; then
 	cannot_tell "git ls-files could not list the untracked files"
 fi
 # Sorted into a file of its own, with its status read, rather than through a
@@ -207,8 +237,13 @@ docs_files=()
 tf_files=()
 notes=()
 
+# add_pkg DIR WHY PATH selects the package in DIR for the changed PATH, and under
+# --select-for says so.
 add_pkg() {
-	local dir=$1 why=$2
+	local dir=$1 why=$2 path=$3
+	if [ "$select_only" -eq 1 ]; then
+		printf 'verify: select: %s -> %s (%s)\n' "$path" "$dir" "$why"
+	fi
 	if contains "$dir" ${pkg_dirs[@]+"${pkg_dirs[@]}"}; then
 		return
 	fi
@@ -216,10 +251,19 @@ add_pkg() {
 	pkg_why+=("$why")
 }
 
+# The changed files that are not Go, which a package may embed or read by a path.
+# Go source another package's test reads is tested in its own package, and by CI.
+embed_paths=()
+
 count=0
 while IFS= read -r -d '' path; do
 	count=$((count + 1))
 	dir=$(outside_testdata "$(dirname "$path")")
+
+	case "$path" in
+	CLAUDE.md | */CLAUDE.md | AGENTS.md | */AGENTS.md | *.go) ;;
+	*) embed_paths+=("$path") ;;
+	esac
 
 	case "$path" in
 	go.mod | go.sum | */go.mod | */go.sum)
@@ -234,7 +278,7 @@ while IFS= read -r -d '' path; do
 			go_files+=("$path")
 		fi
 		if has_go "$dir"; then
-			add_pkg "$dir" "$path changed"
+			add_pkg "$dir" "$path changed" "$path"
 		else
 			# A package that is gone still has importers to build.
 			notes+=("$dir holds no Go file any more; go build ./... covers what imported it")
@@ -260,7 +304,7 @@ while IFS= read -r -d '' path; do
 		;;
 	.claude/* | .github/*)
 		if has_go scripts; then
-			add_pkg scripts "$path changed, and scripts/ tests what it says"
+			add_pkg scripts "$path changed, and scripts/ tests what it says" "$path"
 		fi
 		continue
 		;;
@@ -270,7 +314,7 @@ while IFS= read -r -d '' path; do
 	d=$dir
 	while [ "$d" != . ]; do
 		if has_go "$d"; then
-			add_pkg "$d" "$path changed beside it"
+			add_pkg "$d" "$path changed beside it" "$path"
 			break
 		fi
 		d=$(dirname "$d")
@@ -281,7 +325,125 @@ if [ "$count" -eq 0 ]; then
 	say "nothing changed against $base_ref ($base); nothing to verify"
 	exit 0
 fi
-say "changed paths: $count, against $base_ref ($base); Go runs with GOMAXPROCS=$GOMAXPROCS"
+if [ "$select_only" -eq 0 ]; then
+	say "changed paths: $count, against $base_ref ($base); Go runs with GOMAXPROCS=$GOMAXPROCS"
+fi
+
+# WHAT READS A CHANGED FILE BY A PATH, as scripts/verify-readers.tsv declares it:
+# a test that reads ../../scripts/build-guest-image.sh is invisible to the go tool.
+# Each line is a path, or a directory ending in /, a tab, and the directory of the
+# package that reads it. scripts/verify_readers_test.go holds the file to every
+# literal path a Go file in the module reads outside its own package.
+readers_map=scripts/verify-readers.tsv
+if [ "${#embed_paths[@]}" -gt 0 ] && [ -f "$readers_map" ]; then
+	printf '%s\n' "${embed_paths[@]}" >"$work/read-paths"
+	if ! awk -F '\t' '
+		NR == FNR {
+			if ($0 ~ /^[ \t]*(#|$)/) next
+			if (NF != 2 || $1 == "" || $2 == "") { print "BAD\t" FNR; next }
+			n++; key[n] = $1; reader[n] = $2
+			next
+		}
+		{
+			for (i = 1; i <= n; i++) {
+				k = key[i]
+				if ($0 == k || (substr(k, length(k)) == "/" && index($0, k) == 1)) print $0 "\t" reader[i]
+			}
+		}' "$readers_map" "$work/read-paths" >"$work/readers"; then
+		cannot_tell "could not read $readers_map"
+	fi
+	while IFS=$'\t' read -r path reader; do
+		if [ "$path" = BAD ]; then
+			say "$readers_map line $reader is not a path, a tab and a package directory"
+			fail "$readers_map (line $reader)"
+		elif has_go "$reader"; then
+			add_pkg "$reader" "$path is read by a path ($readers_map)" "$path"
+		else
+			say "$readers_map names $reader as reading $path, and $reader holds no Go file"
+			fail "$readers_map (names $reader)"
+		fi
+	done <"$work/readers"
+fi
+
+# WHAT EMBEDS A CHANGED FILE, AND WHAT IMPORTS THAT, read from the go tool for
+# both platforms billet builds (a file behind a linux tag imports and embeds too).
+# A listing that fails is could-not-tell, never "nothing embeds it". The
+# importers' own importers are CI's.
+embed_modules=()
+for path in ${embed_paths[@]+"${embed_paths[@]}"}; do
+	if m=$(module_of "$(dirname "$path")"); then
+		contains "$m" ${embed_modules[@]+"${embed_modules[@]}"} || embed_modules+=("$m")
+	fi
+done
+listing='{{.ImportPath}}{{"\t"}}{{join .Imports " "}} {{join .TestImports " "}} {{join .XTestImports " "}}{{"\t"}}{{join .EmbedFiles " "}} {{join .TestEmbedFiles " "}} {{join .XTestEmbedFiles " "}}'
+for m in ${embed_modules[@]+"${embed_modules[@]}"}; do
+	label=$m
+	[ "$m" = . ] && label="the root module"
+	if ! modpath=$(cd "$m" && go list -m -f '{{.Path}}') || [ -z "$modpath" ]; then
+		say "$label: go list -m could not name the module, so what embeds its changed files is not known"
+		fail "$label: what embeds the changed files"
+		continue
+	fi
+	: >"$work/listing"
+	listed=1
+	for goos in darwin linux; do
+		if ! (cd "$m" && GOOS=$goos go list -e -f "$listing" ./... >>"$work/listing"); then
+			listed=0
+		fi
+	done
+	if [ "$listed" -eq 0 ]; then
+		say "$label: go list could not list the packages, so what embeds its changed files is not known"
+		fail "$label: what embeds the changed files"
+		continue
+	fi
+	printf '%s\n' "${embed_paths[@]}" >"$work/embed-paths"
+	if ! awk -F '\t' -v mod="$modpath" -v mdir="$m" '
+		function dirof(ip, rest) {
+			if (ip == mod) return mdir
+			rest = substr(ip, length(mod) + 2)
+			return mdir == "." ? rest : mdir "/" rest
+		}
+		NR == FNR { want[$0] = 1; next }
+		index($1, mod) != 1 || (length($1) > length(mod) && substr($1, length(mod) + 1, 1) != "/") { next }
+		{
+			dir[$1] = dirof($1)
+			imports[$1] = imports[$1] " " $2 " "
+			ne = split($3, e, " ")
+			for (i = 1; i <= ne; i++) {
+				full = dir[$1] == "." ? e[i] : dir[$1] "/" e[i]
+				if (full in want && !((full, $1) in embeds)) {
+					embeds[full, $1] = 1
+					list[full] = list[full] " " $1
+				}
+			}
+		}
+		END {
+			for (full in list) {
+				ne = split(list[full], by, " ")
+				for (i = 1; i <= ne; i++) {
+					print full "\t" dir[by[i]] "\tembeds it"
+					for (p in dir) {
+						if (p != by[i] && index(imports[p], " " by[i] " ") > 0) {
+							print full "\t" dir[p] "\timports " dir[by[i]] ", which embeds it"
+						}
+					}
+				}
+			}
+		}' "$work/embed-paths" "$work/listing" | LC_ALL=C sort -u >"$work/embedders"; then
+		cannot_tell "could not read what go list said embeds the changed files"
+	fi
+	while IFS=$'\t' read -r path pkg rule; do
+		add_pkg "$pkg" "$path changed, and $pkg $rule" "$path"
+	done <"$work/embedders"
+done
+
+if [ "$select_only" -eq 1 ]; then
+	if [ "${#failed[@]}" -gt 0 ]; then
+		printf 'verify: could not tell what the paths select: %s\n' "${failed[*]}" >&2
+		exit 2
+	fi
+	exit 0
+fi
 
 for note in ${notes[@]+"${notes[@]}"}; do
 	say "$note"
