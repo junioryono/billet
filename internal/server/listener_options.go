@@ -64,6 +64,13 @@ func WithGitHubTarget(path string) Option {
 	return func(l *Listener) { l.githubTarget = path }
 }
 
+// WithScaleSetID names GitHub's id for this tier's scale set, which keys the
+// assignments it keeps (migration 108) beside WithGitHubTarget's path: an assignment
+// is the scale set's, and a tier can come to answer to another one.
+func WithScaleSetID(id int) Option {
+	return func(l *Listener) { l.scaleSetID = int64(id) }
+}
+
 func WithRunnerRegistry(registry RunnerRegistry) Option {
 	return func(l *Listener) { l.registry = registry }
 }
@@ -381,6 +388,11 @@ func WithLogger(log *slog.Logger) Option {
 // caller computed something wrong, and turning it into 0 hides that.
 func WithMaxCapacity(ceiling int) Option {
 	return func(l *Listener) { l.maxCapacity = &ceiling }
+}
+
+// WithClock sets the listener's clock (see WithListenerClock); nil is the wall clock.
+func WithClock(now func() time.Time) Option {
+	return func(l *Listener) { l.now = now }
 }
 
 // WithAdmissionQueue shares one control plane's admission order between its

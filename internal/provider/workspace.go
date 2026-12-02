@@ -434,32 +434,13 @@ type WorkspaceHost interface {
 	CheckoutMayHoldData(ctx context.Context, volume string) (bool, error)
 }
 
-// WorkspaceSuspender is a WorkspaceHost that also suspends and resumes a workspace,
-// takes views of its checkout and forks one: what a node says it can do with its
-// `suspends` capability (nodeapi.VersionWorkspaceSuspends), computed from this
-// interface and nothing else, so a backend without it is never sent one and a
-// workspace on it can never be stranded by a suspend or a fork it cannot do (#1070).
-//
-// A RESUME IS A RESTORE, and a restored fork runs nothing of a lease until it is proved
-// unique and released (#938): RestoredReleased is how a node asked again for a resume
-// finds out whether the one it started finished, never from the VMM running alone. It
-// is part of this interface so no backend can suspend without answering it.
-type WorkspaceSuspender interface {
+// WorkspaceForker is a WorkspaceHost that also takes views of a workspace's checkout and
+// forks one from a view: what a node says it can do with its `forks` capability
+// (nodeapi.VersionWorkspaceForks), computed from this interface and nothing else, so a
+// backend without it is never sent a view or a fork, and a workspace on it can never be
+// stranded by a fork it cannot do (#1150).
+type WorkspaceForker interface {
 	WorkspaceHost
-
-	// SuspendWorkspace captures one generation of a running workspace behind the
-	// guest's barrier, records it durably, and only then stops the VMM, keeping
-	// its disks. It answers the generation's evidence and how far the stop got;
-	// ErrSuspendAborted is a failure that was undone, and any other error is
-	// could-not-tell.
-	SuspendWorkspace(ctx context.Context, instance, generation string) (GenerationEvidence, Teardown, error)
-
-	// ResumeWorkspace runs the generation want names in a new VMM for spec, refusing
-	// before anything is claimed when the generation is not that one, and refusing,
-	// durably and across a restart of the node, a generation it has ever begun to load:
-	// a generation runs at most once (ADR-017), and the control plane never sends a
-	// resume twice but a node must not rely on that alone.
-	ResumeWorkspace(ctx context.Context, spec Spec, want GenerationEvidence) (*Instance, error)
 
 	// TakeView captures an immutable view of a running workspace's checkout, every
 	// writer quiesced while it is taken, and answers its snapshot.
@@ -475,6 +456,34 @@ type WorkspaceSuspender interface {
 	// aimed at the source. Nothing the checkout controls runs before the copy is
 	// published.
 	ForkCheckout(ctx context.Context, instance string, from CheckoutView, branch string) error
+}
+
+// WorkspaceSuspender is a WorkspaceForker that also suspends and resumes a workspace:
+// what a node says it can do with its `suspends` capability
+// (nodeapi.VersionWorkspaceSuspends), computed from this interface and nothing else, so
+// a backend without it is never sent one and a workspace on it can never be stranded by
+// a suspend it cannot do (#1070). A backend that suspends forks too.
+//
+// A RESUME IS A RESTORE, and a restored fork runs nothing of a lease until it is proved
+// unique and released (#938): RestoredReleased is how a node asked again for a resume
+// finds out whether the one it started finished, never from the VMM running alone. It
+// is part of this interface so no backend can suspend without answering it.
+type WorkspaceSuspender interface {
+	WorkspaceForker
+
+	// SuspendWorkspace captures one generation of a running workspace behind the
+	// guest's barrier, records it durably, and only then stops the VMM, keeping
+	// its disks. It answers the generation's evidence and how far the stop got;
+	// ErrSuspendAborted is a failure that was undone, and any other error is
+	// could-not-tell.
+	SuspendWorkspace(ctx context.Context, instance, generation string) (GenerationEvidence, Teardown, error)
+
+	// ResumeWorkspace runs the generation want names in a new VMM for spec, refusing
+	// before anything is claimed when the generation is not that one, and refusing,
+	// durably and across a restart of the node, a generation it has ever begun to load:
+	// a generation runs at most once (ADR-017), and the control plane never sends a
+	// resume twice but a node must not rely on that alone.
+	ResumeWorkspace(ctx context.Context, spec Spec, want GenerationEvidence) (*Instance, error)
 
 	// RestoredReleased reports whether instance, a VMM this backend restored for a
 	// resume, was proved unique and released from its hold: false while it is still

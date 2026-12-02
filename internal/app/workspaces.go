@@ -149,6 +149,12 @@ func NodeWorkspaceCapability(ctx context.Context, p provider.Provider, log *slog
 	_, suspends := p.(provider.WorkspaceSuspender)
 	c.Suspends = c.Runs && suspends
 
+	// FORKING IS THE INTERFACE TOO (#1150), said apart only by a provider that forks and
+	// does not suspend: one that suspends forks too, which the plane takes from its
+	// Suspends at every wire, so it sends what it did before, which an older plane reads.
+	_, forks := p.(provider.WorkspaceForker)
+	c.Forks = c.Runs && forks && !c.Suspends
+
 	// A BROWSER SESSION IS A RESTORE OF A GOLDEN THIS HOST CAN FINGERPRINT, in a
 	// namespace its network can make now (#1022).
 	if host, ok := p.(provider.BrowserHost); ok {

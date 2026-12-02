@@ -94,7 +94,7 @@ func loggedListeners(t *testing.T, tiers []config.Tier, vcpu int, order config.A
 	return a, lines, listeners
 }
 
-const declineMessage = "assigned a request with no escrow to back it; declining it"
+const declineMessage = "assigned a request with no escrow to back it; keeping it for its tier's turn"
 
 // A DECLINE THE ORDER CAUSED NAMES THE WAITER THAT HOLDS THE LINE.
 //

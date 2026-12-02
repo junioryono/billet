@@ -45,7 +45,8 @@ import (
 //	BILLET_LIVE_DISPATCH_TOKEN_FILE=/path/token \
 //	go test ./internal/integration/ -run TestLiveAssignmentProtocol -v -count=1 -timeout 4h
 //
-// U8's jobs are queued by whoever runs it, so it needs no dispatch variables.
+// U8's and U9's jobs are queued by whoever runs them, so they need no dispatch
+// variables.
 //
 // The workflow takes a `runs_on` input naming the scale set and a
 // `sleep_seconds` input, and its one job sleeps. U2 also needs
@@ -58,7 +59,7 @@ import (
 func TestLiveAssignmentProtocol(t *testing.T) {
 	measure := strings.ToUpper(os.Getenv("BILLET_LIVE_MEASURE"))
 	if measure == "" {
-		t.Skip("BILLET_LIVE_MEASURE is unset; this measurement is opt-in (U2, U3, U4, U4-DROP, U6, U7, U8, C1, C2, C3)")
+		t.Skip("BILLET_LIVE_MEASURE is unset; this measurement is opt-in (U2, U3, U4, U4-DROP, U6, U7, U8, U9, C1, C2, C3)")
 	}
 
 	client, set := liveScaleSet(t)
@@ -70,7 +71,7 @@ func TestLiveAssignmentProtocol(t *testing.T) {
 			ScaleSetID: set.ID, StartedAt: time.Now().UTC(), Findings: map[string]any{},
 		},
 	}
-	if measure != "U8" {
+	if measure != "U8" && measure != "U9" {
 		p.dispatch = liveDispatcher(t)
 		p.dispatch.label = set.Name
 	}
@@ -92,6 +93,8 @@ func TestLiveAssignmentProtocol(t *testing.T) {
 		p.measureU7()
 	case "U8":
 		p.measureU8()
+	case "U9":
+		p.measureU9()
 	case "C1":
 		p.measureC1()
 	case "C2":
@@ -268,7 +271,28 @@ func (p *protocolProbe) elapsed() string { return time.Since(p.start).Round(time
 func (p *protocolProbe) open() {
 	p.t.Helper()
 
-	session, err := p.client.Session(probeCtx(p.t), p.set.ID, envOr("BILLET_LIVE_OWNER", "billet-measure"))
+	// A SESSION GITHUB OPENS THAT CANNOT BE POLLED IS OPENED AGAIN, as billet's own
+	// openSession does: the broker handed those out within the 03:00 UTC hour on several
+	// days (#943), and one stopped a U9 run at 03:02 on 2026-12-02.
+	var (
+		session server.Session
+		err     error
+	)
+
+	for range 10 {
+		session, err = p.client.Session(probeCtx(p.t), p.set.ID, envOr("BILLET_LIVE_OWNER", "billet-measure"))
+		if !errors.Is(err, server.ErrSessionUnusable) {
+			break
+		}
+
+		p.record(protocolEvent{Error: fmt.Sprintf("open the message session: %v; opening another", err)})
+
+		select {
+		case <-time.After(30 * time.Second):
+		case <-p.t.Context().Done():
+		}
+	}
+
 	if err != nil {
 		p.t.Fatalf("open the message session: %v", err)
 	}
@@ -703,6 +727,249 @@ func (p *protocolProbe) measureU8() {
 	}
 
 	p.find("u8_started", "nothing in the window")
+}
+
+// measureU9 asks what becomes of an assignment billet keeps with no runner when
+// something happens to the scale set's session or the scale set itself, and how
+// late in its five minutes a runner can still take it (#950). Whoever runs it
+// queues one job on the scale set. The probe advertises 1, acknowledges the
+// assignment with no runner, as billet does for an assignment it keeps, and then,
+// by BILLET_LIVE_U9:
+//
+//   - close: closes the session cleanly BILLET_LIVE_U9_AFTER (default 1m) after
+//     the assignment and opens another at once;
+//   - abandon: drops the session at that moment without closing it, and opens
+//     another as soon as GitHub allows, recording each refusal until then;
+//   - delete: closes the session and deletes the scale set at that moment, waits
+//     BILLET_LIVE_U9_GONE (default 1m), creates a scale set of the same name and
+//     label and opens a session on it;
+//   - late: starts one runner BILLET_LIVE_RUNNER_DELAY (default 4m) after the
+//     assignment and keeps the session.
+//
+// Then it polls at 1 until the window (15 minutes from the assignment by default)
+// ends, recording every assignment, start and completion as the first job or
+// another, with its time since the first assignment.
+func (p *protocolProbe) measureU9() {
+	variant := strings.ToLower(os.Getenv("BILLET_LIVE_U9"))
+	if !slices.Contains([]string{"close", "abandon", "delete", "late"}, variant) {
+		p.t.Fatalf("BILLET_LIVE_U9=%q names no variant (close, abandon, delete, late)", variant)
+	}
+
+	p.find("u9_variant", variant)
+
+	image := ""
+	if variant == "late" {
+		image = required(p.t, "BILLET_LIVE_RUNNER_IMAGE")
+	}
+
+	after := durationOr("BILLET_LIVE_U9_AFTER", time.Minute)
+	window := durationOr("BILLET_LIVE_WINDOW", 15*time.Minute)
+
+	p.open()
+
+	var first string
+	var assignedAt time.Time
+
+	for deadline := time.Now().Add(15 * time.Minute); first == ""; {
+		if time.Now().After(deadline) || p.t.Context().Err() != nil {
+			p.t.Fatalf("nothing was assigned to %s within 15 minutes; queue one job on its label", p.set.Name)
+		}
+
+		if msg := p.poll(1); msg != nil && len(msg.Assigned) > 0 {
+			first, assignedAt = msg.Assigned[0].JobID, time.Now()
+		}
+	}
+
+	p.find("u9_first_job", first)
+
+	var timeline []string
+	note := func(m *server.Message) {
+		for _, j := range jobsOf(m) {
+			which := "another job"
+			if j.JobID == first {
+				which = "the first job"
+			}
+
+			timeline = append(timeline, fmt.Sprintf("%s %s %s %s", time.Since(assignedAt).Round(time.Second),
+				j.Kind, which, j.Result))
+		}
+	}
+
+	// A LATE RUNNER STARTS ON ITS OWN TIMER, beside the poll: a long poll holds for up
+	// to a minute, and a runner started when it returned measured nothing at the delay
+	// asked for (2026-12-02, a 4m30s run whose runner started at 5m01s).
+	// THE TIMER IS JOINED BEFORE THE PROBE'S CLEANUP, which removes the containers it
+	// knows of: a callback still starting one would leave it on the host. Its result is
+	// dated when it happened, not when the poll loop reads it.
+	runnerStarted := make(chan string, 1)
+	joinRunner := func() {}
+
+	if variant == "late" {
+		done := make(chan struct{})
+		timer := time.AfterFunc(time.Until(assignedAt.Add(p.actAfter(variant, after))), func() {
+			defer close(done)
+
+			result := p.startRunnerNow(image)
+			runnerStarted <- fmt.Sprintf("%s %s", time.Since(assignedAt).Round(time.Second), result)
+		})
+		// ONCE: a second call after the first stopped the timer would wait for a
+		// callback that never ran.
+		joinRunner = sync.OnceFunc(func() {
+			if !timer.Stop() {
+				<-done
+			}
+		})
+	}
+
+	// JOINED ON EVERY WAY OUT, a failed poll's fatal included, and on the way out of the
+	// window before the timeline is written, with its result in it.
+	defer joinRunner()
+
+	acted := variant == "late"
+	act := func() {
+		select {
+		case started := <-runnerStarted:
+			timeline = append(timeline, started)
+		default:
+		}
+
+		if acted || time.Since(assignedAt) < p.actAfter(variant, after) {
+			return
+		}
+
+		acted = true
+		at := time.Since(assignedAt).Round(time.Second).String()
+
+		switch variant {
+		case "close":
+			p.closeSession()
+			p.open()
+			timeline = append(timeline, at+" closed the session and opened another")
+		case "abandon":
+			p.mu.Lock()
+			p.session = nil
+			p.mu.Unlock()
+			timeline = append(timeline, at+" abandoned the session", p.reopenAfterAbandon(assignedAt))
+		case "delete":
+			timeline = append(timeline, at+" "+p.deleteAndRecreate(durationOr("BILLET_LIVE_U9_GONE", time.Minute)))
+		}
+
+		p.mu.Lock()
+		stats := p.session.Statistics()
+		p.mu.Unlock()
+		p.find("u9_statistics_after_action", stats)
+	}
+
+	for time.Since(assignedAt) < window && p.t.Context().Err() == nil {
+		act()
+
+		if msg := p.poll(1); msg != nil {
+			note(msg)
+		}
+	}
+
+	joinRunner()
+
+	select {
+	case started := <-runnerStarted:
+		timeline = append(timeline, started)
+	default:
+	}
+
+	p.find("u9_timeline", timeline)
+}
+
+// startRunnerNow is startRunner for a goroutine of the probe's own, which says what
+// happened rather than failing the test from off its goroutine.
+func (p *protocolProbe) startRunnerNow(image string) string {
+	name := fmt.Sprintf("%s-runner-%d", p.set.Name, time.Now().Unix())
+
+	jit, err := p.client.JITConfig(probeCtx(p.t), p.set.ID, name, "")
+	if err != nil {
+		return fmt.Sprintf("could not generate a runner registration: %v", err)
+	}
+
+	out, err := exec.CommandContext(p.t.Context(), "docker", "run", "-d", "--name", name, image,
+		"./run.sh", "--jitconfig", jit.Config()).CombinedOutput()
+	if err != nil {
+		return fmt.Sprintf("could not start the runner container: %v: %s", err, out)
+	}
+
+	p.mu.Lock()
+	p.runners = append(p.runners, name)
+	p.mu.Unlock()
+
+	p.record(protocolEvent{Error: "started runner " + name})
+
+	return "started runner " + name
+}
+
+// actAfter is when, after the first assignment, a U9 variant acts: a late runner
+// at its own delay, everything else at after.
+func (p *protocolProbe) actAfter(variant string, after time.Duration) time.Duration {
+	if variant == "late" {
+		return durationOr("BILLET_LIVE_RUNNER_DELAY", 4*time.Minute)
+	}
+
+	return after
+}
+
+// reopenAfterAbandon opens a session on the scale set as soon as GitHub allows,
+// trying every 15 seconds, and says how long the refusals lasted.
+func (p *protocolProbe) reopenAfterAbandon(assignedAt time.Time) string {
+	refusals := 0
+
+	for p.t.Context().Err() == nil {
+		session, err := p.client.Session(probeCtx(p.t), p.set.ID, envOr("BILLET_LIVE_OWNER", "billet-measure"))
+		if err == nil {
+			p.mu.Lock()
+			p.session, p.lastID = session, 0
+			p.mu.Unlock()
+
+			return fmt.Sprintf("%s opened a successor after %d refusal(s)",
+				time.Since(assignedAt).Round(time.Second), refusals)
+		}
+
+		refusals++
+		p.record(protocolEvent{Error: fmt.Sprintf("open a successor: %v", err)})
+
+		select {
+		case <-time.After(15 * time.Second):
+		case <-p.t.Context().Done():
+		}
+	}
+
+	return "the test ended before a successor opened"
+}
+
+// deleteAndRecreate closes the session, deletes the scale set, waits gone, and
+// creates one of the same name and label with a session on it.
+func (p *protocolProbe) deleteAndRecreate(gone time.Duration) string {
+	p.closeSession()
+
+	deleted, err := p.client.DeleteScaleSet(probeCtx(p.t), p.set.Name, "", []string{p.set.Name}, false)
+	if err != nil || !deleted {
+		p.t.Fatalf("delete scale set %s: deleted %v, %v; the variant measures nothing without it", p.set.Name,
+			deleted, err)
+	}
+
+	select {
+	case <-time.After(gone):
+	case <-p.t.Context().Done():
+		return "the test ended while the scale set was gone"
+	}
+
+	set, err := p.client.EnsureScaleSet(probeCtx(p.t), p.set.Name, "", []string{p.set.Name})
+	if err != nil {
+		p.t.Fatalf("create scale set %s again: %v", p.set.Name, err)
+	}
+
+	old := p.set.ID
+	p.set = set
+	p.open()
+
+	return fmt.Sprintf("deleted scale set %d (acknowledged %v), waited %s, created %d and opened a session",
+		old, deleted, gone, set.ID)
 }
 
 // measureU3 asks whether lowering the advertised capacity takes an assignment

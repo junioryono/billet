@@ -89,6 +89,8 @@ type Server struct {
 	foregroundLaunches bool
 	// listenerTimings is set by WithListenerTimings.
 	listenerTimings *ListenerTimings
+	// listenerClock is set by WithListenerClock; nil is the wall clock.
+	listenerClock func() time.Time
 	// restartHandoff makes an unsealed stop a handoff; see WithRestartHandoff.
 	restartHandoff bool
 
@@ -335,6 +337,14 @@ func WithForegroundLaunches() ControlPlaneOption {
 // WithListenerTimings has every listener report how long its loop's steps take.
 func WithListenerTimings(t *ListenerTimings) ControlPlaneOption {
 	return func(s *Server) { s.listenerTimings = t }
+}
+
+// WithListenerClock sets every listener's clock, which dates what a listener times
+// itself (a kept assignment's turn, the offline watch, a reinstated member's
+// recheck and when GitHub last answered). Only a harness steering time sets it; nil
+// is the wall clock. The admission order stays on the wall clock either way.
+func WithListenerClock(now func() time.Time) ControlPlaneOption {
+	return func(s *Server) { s.listenerClock = now }
 }
 
 // WithStopHandoff makes every listener hand over to the next control plane, rather
@@ -853,6 +863,10 @@ func (s *Server) runTier(ctx context.Context, t *config.Tier, set *ScaleSet, pro
 		opts = append(opts, WithGitHubTarget(target.Config.Path()))
 	}
 
+	if set != nil {
+		opts = append(opts, WithScaleSetID(set.ID))
+	}
+
 	return NewListener(s.alloc, t.Label, nil, opts...).Run(ctx)
 }
 
@@ -960,6 +974,10 @@ func (s *Server) listenerOpts(prov Provisioner) []Option {
 
 	if s.listenerTimings != nil {
 		opts = append(opts, WithTimings(s.listenerTimings))
+	}
+
+	if s.listenerClock != nil {
+		opts = append(opts, WithClock(s.listenerClock))
 	}
 
 	if s.runner != nil {

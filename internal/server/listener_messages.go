@@ -101,6 +101,20 @@ func (l *Listener) handle(ctx context.Context, msg *Message) error {
 		return err
 	}
 
+	// EVERY DIRECT ASSIGNMENT IS KEPT BEFORE THE MESSAGE IS ACKNOWLEDGED, because billet
+	// owes it a runner from then and GitHub takes none back (#950); THEN WHAT THE
+	// MESSAGE'S STARTS AND COMPLETIONS NAME IS ENDED, in that order, since one message
+	// can assign a job and cancel it (C1).
+	l.loadKept(ctx)
+
+	if err := l.keepAssignments(ctx, resolved.assigned); err != nil {
+		return err
+	}
+
+	if err := l.endKept(ctx, msg); err != nil {
+		return err
+	}
+
 	// Completion precedes acquisition so its replacement can use released escrow.
 	// Both acquisition filters use resolveActualJob's rule, including redelivery
 	// after a completion has retired or been superseded by a newer delivery.

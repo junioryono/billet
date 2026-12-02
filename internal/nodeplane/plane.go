@@ -289,6 +289,9 @@ type node struct {
 	// inventory command to a host whose wire has none, and that choice is made
 	// here, while the queue is held.
 	wireVersion int
+	// forks is whether this registration said it forks a workspace (or suspends one, which
+	// forks too): a view, a release or a fork goes only to a process that said it.
+	forks bool
 	// homes are the homes backends this registration listed, none below VersionHomes:
 	// a home and its credential go only to a process that said it attaches its backend.
 	homes []string
@@ -440,6 +443,10 @@ type pending struct {
 	// delivery: a command carrying a home and its credential goes only to a process
 	// that said it attaches that backend. Empty means the command carries no home.
 	home string
+	// needsForks holds a view, a release or a fork to a process that said it forks,
+	// checked again at delivery: an older replacement of a host that forks and does not
+	// suspend would be asked of a backend that never said it can.
+	needsForks bool
 	// expectedIncarnation fences a bound destroy to the process that adopted its
 	// lease. A replacement sharing the node name must never take that command.
 	expectedIncarnation string
@@ -1578,7 +1585,7 @@ func (p *Plane) register(
 		// node the plane will never send one.
 		capability := negotiatedWorkspaces(req.Workspaces, negotiated)
 		reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = capability.Runs, capability.Builds, capability.Store
-		reg.SuspendsWorkspaces = capability.Suspends
+		reg.SuspendsWorkspaces, reg.ForksWorkspaces = capability.Suspends, capability.Forks
 		reg.RunsBrowsers = capability.Browsers
 
 		// A WORKSPACE NEVER RUNS WITHOUT ITS OWNER'S HOME (#513): on a deployment whose
@@ -1734,6 +1741,10 @@ func (p *Plane) register(
 	// WHAT A NAMED PROCESS ATTACHES, said by that process: a registration claiming no
 	// incarnation keeps the name's process and so does not replace what it attaches, and
 	// one below the homes' wire clears it, the direction that refuses rather than sends.
+	// WHETHER IT FORKS, said by every registration, named or not: a capability, not a
+	// credential, and the one placement read from the same registration.
+	n.forks = negotiatedWorkspaces(req.Workspaces, negotiated).Forks
+
 	if req.Incarnation != "" || negotiated < nodeapi.VersionHomes {
 		n.homes = nil
 
@@ -2945,6 +2956,16 @@ func (p *Plane) takeLocked(n *node, incarnation string, holding []string) (nodea
 				ID: pend.cmd.ID,
 				Error: fmt.Sprintf("node %q now reports launching %v, and this command needs %s; "+
 					"it was not delivered", n.name, n.architectures, pend.arch),
+			})
+
+			continue
+		}
+
+		if pend.needsForks && !n.forks {
+			p.answerLocked(pend, nodeapi.CommandResult{
+				ID:        pend.cmd.ID,
+				Error:     fmt.Sprintf("node %q's process does not fork a workspace, and this command needs it; it was not delivered", n.name),
+				Workspace: &nodeapi.WorkspaceResult{NotAttempted: true},
 			})
 
 			continue

@@ -611,10 +611,10 @@ func (r *Runner) workspaceLaunch(
 
 	// A FORK ONLY WHERE ITS COPY CAN BE MADE, refused before anything is restored: a
 	// backend that cannot fork would restore a VMM that is never a workspace (#1070).
-	var copier provider.WorkspaceSuspender
+	var copier provider.WorkspaceForker
 
 	if kind == nodeapi.CommandWorkspaceFork {
-		if copier, err = capability[provider.WorkspaceSuspender](r.provider, "fork a workspace"); err != nil {
+		if copier, err = capability[provider.WorkspaceForker](r.provider, "fork a workspace"); err != nil {
 			out.NothingStarted, out.NotAttempted = !started, !started
 
 			return err
@@ -798,7 +798,7 @@ func (r *Runner) workspaceSuspend(ctx context.Context, cmd nodeapi.WorkspaceComm
 }
 
 func (r *Runner) workspaceView(ctx context.Context, cmd nodeapi.WorkspaceCommand, out *nodeapi.WorkspaceResult) error {
-	host, err := capability[provider.WorkspaceSuspender](r.provider, "take a view of a workspace")
+	host, err := capability[provider.WorkspaceForker](r.provider, "take a view of a workspace")
 	if err != nil {
 		return err
 	}
@@ -819,7 +819,7 @@ func (r *Runner) workspaceView(ctx context.Context, cmd nodeapi.WorkspaceCommand
 }
 
 func (r *Runner) workspaceReleaseView(ctx context.Context, cmd nodeapi.WorkspaceCommand) error {
-	host, err := capability[provider.WorkspaceSuspender](r.provider, "release a view")
+	host, err := capability[provider.WorkspaceForker](r.provider, "release a view")
 	if err != nil {
 		return err
 	}
