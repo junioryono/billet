@@ -123,48 +123,54 @@ func (c *Config) validateBackup() []error {
 // server on the far side decides what it accepts, and Ceph RGW and MinIO
 // deployments legitimately use names AWS never issued.
 func CheckBackupS3(b BackupS3Config) []error {
+	return checkS3Bucket("backup.s3", b.Bucket, b.Region, b.Prefix, b.Endpoint)
+}
+
+// checkS3Bucket is the one rule for a bucket billet signs requests to, where naming the
+// block it is configured in: backup.s3, or a browser context store's.
+func checkS3Bucket(where, bucket, region, prefix, endpoint string) []error {
 	var errs []error
 
 	switch {
-	case b.Endpoint == "":
-		if err := CheckEC2Region(b.Region); err != nil {
-			errs = append(errs, errors.New("backup.s3.region is required and must look like an "+
-				"aws region (something like us-west-2): with no backup.s3.endpoint it selects "+
+	case endpoint == "":
+		if err := CheckEC2Region(region); err != nil {
+			errs = append(errs, errors.New(where+".region is required and must look like an "+
+				"aws region (something like us-west-2): with no "+where+".endpoint it selects "+
 				"the host billet dials, and it is signed into every request"))
 		}
-	case b.Region == "" || strings.ContainsAny(b.Region, " \t\r\n\x00"):
-		errs = append(errs, errors.New("backup.s3.region is required even with an endpoint: "+
+	case region == "" || strings.ContainsAny(region, " \t\r\n\x00"):
+		errs = append(errs, errors.New(where+".region is required even with an endpoint: "+
 			"SigV4 signs a region into every request, and the store on the far side compares "+
 			"it. Use the one that store expects, conventionally us-east-1"))
 	}
 
-	if err := CheckBackupEndpoint(b.Endpoint); err != nil {
+	if err := checkSignedEndpoint(where+".endpoint", endpoint); err != nil {
 		errs = append(errs, err)
 	}
 
 	// THE SAME BUCKET RULE THE CACHE STORE USES. A dot in the name breaks TLS
 	// against the virtual-host address, which is the one billet builds when no
 	// endpoint overrides it.
-	if !s3BucketName.MatchString(b.Bucket) || strings.Contains(b.Bucket, ".") ||
-		net.ParseIP(b.Bucket) != nil || strings.Contains(b.Bucket, "..") ||
-		strings.Contains(b.Bucket, ".-") || strings.Contains(b.Bucket, "-.") {
+	if !s3BucketName.MatchString(bucket) || strings.Contains(bucket, ".") ||
+		net.ParseIP(bucket) != nil || strings.Contains(bucket, "..") ||
+		strings.Contains(bucket, ".-") || strings.Contains(bucket, "-.") {
 		errs = append(errs, fmt.Errorf(
-			"backup.s3.bucket %q is not a TLS-compatible S3 bucket name without dots", b.Bucket))
+			"%s.bucket %q is not a TLS-compatible S3 bucket name without dots", where, bucket))
 	}
 
 	// A LITERAL PREFIX, because it is what an IAM policy is scoped to. A wildcard
-	// there widens the grant to every sibling prefix in the bucket — which is
-	// every other deployment's archives, each of which is two private keys.
-	if strings.HasPrefix(b.Prefix, "/") || strings.HasSuffix(b.Prefix, "/") ||
-		strings.ContainsRune(b.Prefix, 0) || strings.ContainsAny(b.Prefix, "*?") {
-		errs = append(errs, errors.New("backup.s3.prefix must be a relative object prefix with "+
+	// there widens the grant to every sibling prefix in the bucket, which is every
+	// other deployment's objects.
+	if strings.HasPrefix(prefix, "/") || strings.HasSuffix(prefix, "/") ||
+		strings.ContainsRune(prefix, 0) || strings.ContainsAny(prefix, "*?") {
+		errs = append(errs, errors.New(where+".prefix must be a relative object prefix with "+
 			"no leading or trailing slash, no NUL and no wildcard"))
 	}
 
-	for segment := range strings.SplitSeq(b.Prefix, "/") {
+	for segment := range strings.SplitSeq(prefix, "/") {
 		if segment == "" || segment == "." || segment == ".." {
 			errs = append(errs,
-				errors.New("backup.s3.prefix contains an empty, dot, or dot-dot segment"))
+				errors.New(where+".prefix contains an empty, dot, or dot-dot segment"))
 
 			break
 		}

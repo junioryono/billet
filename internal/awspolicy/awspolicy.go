@@ -183,6 +183,7 @@ import (
 	"github.com/junioryono/billet/internal/archivestore"
 	"github.com/junioryono/billet/internal/awskms"
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/contextstore"
 	"github.com/junioryono/billet/internal/provider/codebuild"
 	"github.com/junioryono/billet/internal/provider/ec2"
 	"github.com/junioryono/billet/internal/store/ebss3"
@@ -241,6 +242,20 @@ type Backup struct {
 	// KMSKeyARN, when set, is the customer-managed key the bucket encrypts with.
 	// A full key ARN, not an alias or a bare id: IAM resource scoping needs one,
 	// and a bare `*` would grant every key in the account.
+	KMSKeyARN string
+}
+
+// BrowserContexts describes the bucket a control plane keeps browser contexts' sealed
+// versions in (#1023).
+//
+// A DELETE IS GRANTED, unlike Backup's: removing a deleted context's versions and a
+// superseded one is the store's own work. What makes a deleted context unopenable is
+// its shredded data key, which lives in the ledger and is reached by no grant here.
+type BrowserContexts struct {
+	// Bucket and Prefix land in an IAM Resource ARN, so both must be literal.
+	Bucket string
+	Prefix string
+	// KMSKeyARN, when set, is the customer-managed key the bucket encrypts with.
 	KMSKeyARN string
 }
 
@@ -444,6 +459,10 @@ type Inputs struct {
 	// instance profile to the co-located controller, so one role carries both;
 	// a standalone controller gets a policy with this and nothing else.
 	Backup *Backup
+	// BrowserContexts, when non-nil, adds the statements the CONTROL PLANE needs to keep
+	// an application's browser contexts in their bucket (#1023): only a controller seals
+	// and keeps a version, and a node holds none.
+	BrowserContexts *BrowserContexts
 	// Identity, when non-nil, adds the statements a CONTROL PLANE needs to read
 	// and publish this deployment's identity material. Only a controller ever gets
 	// these: a node holds no App key and no certificate authority.
@@ -713,6 +732,15 @@ func (in Inputs) Build() (Policy, error) {
 
 	if in.Backup != nil {
 		stmts, err := backupStatements(partition, suffix, in.Region, *in.Backup)
+		if err != nil {
+			return Policy{}, err
+		}
+
+		p.Statement = append(p.Statement, stmts...)
+	}
+
+	if in.BrowserContexts != nil {
+		stmts, err := browserContextStatements(partition, suffix, in.Region, *in.BrowserContexts)
 		if err != nil {
 			return Policy{}, err
 		}
@@ -1523,6 +1551,51 @@ func backupStatements(partition, suffix, region string, b Backup) ([]Statement, 
 				"StringEquals": map[string]any{
 					"kms:ViaService": fmt.Sprintf("s3.%s.%s", region, suffix),
 				},
+			},
+		})
+	}
+
+	return stmts, nil
+}
+
+// browserContextStatements are what a control plane keeps browser contexts with: the
+// objects under its prefix, and a customer-managed key through S3 alone.
+func browserContextStatements(partition, suffix, region string, b BrowserContexts) ([]Statement, error) {
+	if b.Bucket == "" || b.Prefix == "" {
+		return nil, errors.New("awspolicy: a browser context store needs its S3 bucket and prefix")
+	}
+
+	if err := literalARNComponent("browser context bucket", b.Bucket); err != nil {
+		return nil, err
+	}
+
+	if err := literalARNComponent("browser context prefix", b.Prefix); err != nil {
+		return nil, err
+	}
+
+	prefix := strings.TrimSuffix(b.Prefix, "/")
+
+	stmts := []Statement{{
+		Sid: "BilletBrowserContextObjects", Effect: "Allow",
+		Action:   contextstore.ObjectIAMActions(),
+		Resource: []string{fmt.Sprintf("arn:%s:s3:::%s/%s/*", partition, b.Bucket, prefix)},
+	}}
+
+	if b.KMSKeyARN != "" {
+		if region == "" {
+			return nil, errors.New("awspolicy: a KMS-encrypted browser context bucket needs the region for the " +
+				"kms:ViaService condition")
+		}
+
+		if err := requireARN(b.KMSKeyARN, "kms", "key/", partition, region); err != nil {
+			return nil, fmt.Errorf("browser context KMS key: %w", err)
+		}
+
+		stmts = append(stmts, Statement{
+			Sid: "BilletBrowserContextKMSUse", Effect: "Allow",
+			Action: contextstore.KMSCryptoIAMActions(), Resource: []string{b.KMSKeyARN},
+			Condition: map[string]any{
+				"StringEquals": map[string]any{"kms:ViaService": fmt.Sprintf("s3.%s.%s", region, suffix)},
 			},
 		})
 	}

@@ -94,7 +94,12 @@ type Session struct {
 	// KeyID is the application key that started it, which a stream to it is held to.
 	KeyID string
 	// ContextID is the context it was started from (#1023), empty for a fresh profile.
-	ContextID   string
+	ContextID string
+	// Persist is a session that saves its context when it is released, its context's
+	// one writer while it is open; FromVersion is the READY version it started from,
+	// empty for a context with none.
+	Persist     bool
+	FromVersion string
 	Interactive bool
 	GoldenID    string
 	State       State

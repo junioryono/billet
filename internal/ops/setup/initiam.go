@@ -507,6 +507,24 @@ func iamInputsFromConfig(
 		}
 	}
 
+	// THE BROWSER CONTEXT STORE, WHEN IT IS A BUCKET (#1023): a control-plane grant
+	// like the identity store's, since only a controller seals and keeps a version.
+	if cfg.Server != nil && cfg.Server.Browsers != nil {
+		if s3 := cfg.Server.Browsers.Contexts.ContextStoreS3(); s3 != nil && s3.Endpoint == "" {
+			if s3.KMSKeyID != "" && !strings.HasPrefix(s3.KMSKeyID, "arn:") {
+				return awspolicy.Inputs{}, fmt.Errorf("server.browsers.contexts.store.s3.kms_key_id is %q, which "+
+					"is not a key ARN; IAM resource scoping needs the full ARN", s3.KMSKeyID)
+			}
+
+			in.BrowserContexts = &awspolicy.BrowserContexts{Bucket: s3.Bucket, Prefix: s3.Prefix,
+				KMSKeyARN: s3.KMSKeyID}
+
+			if s3.KMSKeyID != "" && in.Region == "" {
+				in.Region = s3.Region
+			}
+		}
+	}
+
 	return in, nil
 }
 

@@ -64,3 +64,52 @@ func TestAnUnsignedPayloadIsOnlySentOverHTTPS(t *testing.T) {
 		t.Fatalf("x-amz-content-sha256 = %q", got)
 	}
 }
+
+// A BODY HASHED BY ITS WRITER IS SIGNED AS SIGN SIGNS IT HELD: the same digest header and
+// the same signature, so S3 checks it the same; and a digest that is not one is refused
+// before anything is signed.
+func TestAHashedPayloadIsSignedAsTheBodyItself(t *testing.T) {
+	t.Parallel()
+
+	creds := Credentials{AccessKeyID: "AKIDEXAMPLE", SecretAccessKey: "secret"}
+	body := []byte("a sealed context version")
+	at := time.Unix(1_800_000_000, 0)
+
+	request := func() *http.Request {
+		r, err := http.NewRequestWithContext(t.Context(), http.MethodPut, "http://127.0.0.1:9000/bucket/key",
+			bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		r.ContentLength = int64(len(body))
+
+		return r
+	}
+
+	held := request()
+	held.Header.Set("X-Amz-Content-Sha256", SHA256Hex(body))
+
+	if err := Sign(held, body, creds, "us-west-2", "s3", at); err != nil {
+		t.Fatalf("Sign: %v", err)
+	}
+
+	hashed := request()
+	if err := SignHashed(hashed, SHA256Hex(body), creds, "us-west-2", "s3", at); err != nil {
+		t.Fatalf("SignHashed: %v", err)
+	}
+
+	if held.Header.Get("Authorization") != hashed.Header.Get("Authorization") ||
+		hashed.Header.Get("X-Amz-Content-Sha256") != SHA256Hex(body) {
+		t.Errorf("a hashed payload's signature %q is not the held body's %q", hashed.Header.Get("Authorization"),
+			held.Header.Get("Authorization"))
+	}
+
+	for _, digest := range []string{"", UnsignedPayload, strings.ToUpper(SHA256Hex(body)), SHA256Hex(body)[1:]} {
+		r := request()
+		if err := SignHashed(r, digest, creds, "us-west-2", "s3", at); err == nil ||
+			r.Header.Get("Authorization") != "" {
+			t.Errorf("a digest of %q was signed", digest)
+		}
+	}
+}

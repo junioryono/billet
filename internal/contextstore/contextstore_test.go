@@ -1,0 +1,436 @@
+package contextstore_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/junioryono/billet/internal/awscreds"
+	"github.com/junioryono/billet/internal/awssig"
+	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/contextstore"
+)
+
+const (
+	deployment = "0123456789abcdef0123456789abcdef"
+	contextID  = "cccccccccccccccccccccccccccccccc"
+	versionID  = "dddddddddddddddddddddddddddddddd"
+)
+
+func key(t *testing.T) string {
+	t.Helper()
+
+	k, err := contextstore.Key(deployment, contextID, versionID)
+	if err != nil {
+		t.Fatalf("key: %v", err)
+	}
+
+	return k
+}
+
+// spooled is body in a file of its own, with its digest, as the controller hands a
+// sealed version to the store.
+func spooled(t *testing.T, body []byte) (*os.File, string) {
+	t.Helper()
+
+	f, err := os.CreateTemp(t.TempDir(), "sealed")
+	if err != nil {
+		t.Fatalf("spool: %v", err)
+	}
+
+	t.Cleanup(func() { _ = f.Close() })
+
+	if _, err := f.Write(body); err != nil {
+		t.Fatalf("spool: %v", err)
+	}
+
+	sum := sha256.Sum256(body)
+
+	return f, hex.EncodeToString(sum[:])
+}
+
+func TestAKeyIsMadeOnlyOfIds(t *testing.T) {
+	t.Parallel()
+
+	if got := key(t); got != deployment+"/browser-contexts/"+contextID+"/"+versionID {
+		t.Errorf("key = %q", got)
+	}
+
+	for _, bad := range [][3]string{
+		{"../" + deployment[3:], contextID, versionID}, {deployment, "C" + contextID[1:], versionID},
+		{deployment, contextID, versionID + "/x"}, {deployment, contextID, ""},
+	} {
+		if _, err := contextstore.Key(bad[0], bad[1], bad[2]); err == nil {
+			t.Errorf("a key was made of %q", bad)
+		}
+	}
+}
+
+func TestADirectoryKeepsAVersionOnceAndForgetsItOnDelete(t *testing.T) {
+	t.Parallel()
+
+	root := filepath.Join(t.TempDir(), "contexts")
+
+	d, err := contextstore.NewDirectory(root)
+	if err != nil {
+		t.Fatalf("new: %v", err)
+	}
+
+	k := key(t)
+	body := []byte("a sealed version")
+	f, digest := spooled(t, body)
+
+	if _, _, err := d.Get(t.Context(), k); !errors.Is(err, contextstore.ErrNoSuchObject) {
+		t.Fatalf("an object never written: %v, want ErrNoSuchObject", err)
+	}
+
+	if err := d.Put(t.Context(), k, f, int64(len(body)), digest); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+
+	info, err := os.Stat(filepath.Join(root, filepath.FromSlash(k)))
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Errorf("the object is %v, %v; want a file only its owner reads", info, err)
+	}
+
+	// WRITTEN ONCE: a second put of the key is refused and the first bytes stay.
+	other, otherDigest := spooled(t, []byte("another version"))
+	if err := d.Put(t.Context(), k, other, int64(len("another version")), otherDigest); !errors.Is(err,
+		contextstore.ErrObjectExists) {
+		t.Errorf("a second put: %v, want ErrObjectExists", err)
+	}
+
+	r, size, err := d.Get(t.Context(), k)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+
+	got, err := io.ReadAll(r)
+	_ = r.Close()
+
+	if err != nil || !bytes.Equal(got, body) || size != int64(len(body)) {
+		t.Errorf("read back %q (%d bytes), %v; want %q", got, size, err, body)
+	}
+
+	if err := d.Delete(t.Context(), k); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+
+	if _, _, err := d.Get(t.Context(), k); !errors.Is(err, contextstore.ErrNoSuchObject) {
+		t.Errorf("a deleted object: %v, want ErrNoSuchObject", err)
+	}
+
+	// A DELETE OF WHAT IS GONE IS PROOF IT IS GONE.
+	if err := d.Delete(t.Context(), k); err != nil {
+		t.Errorf("a second delete: %v", err)
+	}
+}
+
+func TestADirectoryRefusesBytesThatAreNotTheDigestItWasGiven(t *testing.T) {
+	t.Parallel()
+
+	d, err := contextstore.NewDirectory(filepath.Join(t.TempDir(), "contexts"))
+	if err != nil {
+		t.Fatalf("new: %v", err)
+	}
+
+	body := []byte("a sealed version")
+	f, digest := spooled(t, body)
+
+	for name, tc := range map[string]struct {
+		size   int64
+		digest string
+	}{
+		"another digest": {int64(len(body)), strings.Repeat("0", 64)},
+		"a shorter size": {int64(len(body)) - 1, digest},
+	} {
+		if err := d.Put(t.Context(), key(t), f, tc.size, tc.digest); err == nil {
+			t.Errorf("%s: put accepted it", name)
+		}
+	}
+
+	if _, _, err := d.Get(t.Context(), key(t)); !errors.Is(err, contextstore.ErrNoSuchObject) {
+		t.Errorf("a refused put left something behind: %v", err)
+	}
+
+	if err := d.Put(t.Context(), "../../etc/passwd", f, int64(len(body)), digest); err == nil {
+		t.Error("a key billet does not make was written")
+	}
+}
+
+func TestADirectoryReadsNoLinkAtAKey(t *testing.T) {
+	t.Parallel()
+
+	root := filepath.Join(t.TempDir(), "contexts")
+
+	d, err := contextstore.NewDirectory(root)
+	if err != nil {
+		t.Fatalf("new: %v", err)
+	}
+
+	k := key(t)
+	path := filepath.Join(root, filepath.FromSlash(k))
+
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	elsewhere := filepath.Join(t.TempDir(), "elsewhere")
+	if err := os.WriteFile(elsewhere, []byte("not a version"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Symlink(elsewhere, path); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, err := d.Get(t.Context(), k); err == nil || errors.Is(err, contextstore.ErrNoSuchObject) {
+		t.Errorf("a link at the key: %v, want a refusal that is not absence", err)
+	}
+}
+
+// fakeS3 is a bucket that checks what billet's store must send: a signature, the
+// payload's digest, and If-None-Match on a put.
+type fakeS3 struct {
+	mu      sync.Mutex
+	objects map[string][]byte
+	// answer, when set, answers every request in place of the bucket.
+	answer func(w http.ResponseWriter, r *http.Request) bool
+	seen   []string
+}
+
+func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.seen = append(f.seen, r.Method+" "+r.URL.Path)
+
+	if f.answer != nil && f.answer(w, r) {
+		return
+	}
+
+	if !strings.HasPrefix(r.Header.Get("Authorization"), "AWS4-HMAC-SHA256 ") {
+		http.Error(w, "unsigned", http.StatusForbidden)
+
+		return
+	}
+
+	switch r.Method {
+	case http.MethodPut:
+		body, _ := io.ReadAll(r.Body)
+		sum := sha256.Sum256(body)
+
+		if r.Header.Get("X-Amz-Content-Sha256") != hex.EncodeToString(sum[:]) {
+			writeError(w, http.StatusBadRequest, "XAmzContentSHA256Mismatch")
+
+			return
+		}
+
+		if r.Header.Get("If-None-Match") != "*" {
+			http.Error(w, "a put without If-None-Match", http.StatusBadRequest)
+
+			return
+		}
+
+		if _, ok := f.objects[r.URL.Path]; ok {
+			writeError(w, http.StatusPreconditionFailed, "PreconditionFailed")
+
+			return
+		}
+
+		f.objects[r.URL.Path] = body
+	case http.MethodGet:
+		body, ok := f.objects[r.URL.Path]
+		if !ok {
+			writeError(w, http.StatusNotFound, "NoSuchKey")
+
+			return
+		}
+
+		w.Header().Set("Content-Length", fmt.Sprint(len(body)))
+		_, _ = w.Write(body)
+	case http.MethodDelete:
+		delete(f.objects, r.URL.Path)
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+func writeError(w http.ResponseWriter, status int, code string) {
+	w.Header().Set("Content-Type", "application/xml")
+	w.WriteHeader(status)
+	_, _ = fmt.Fprintf(w, "<Error><Code>%s</Code><Message>m</Message></Error>", code)
+}
+
+func newS3(t *testing.T, f *fakeS3) *contextstore.S3 {
+	t.Helper()
+
+	server := httptest.NewServer(f)
+	t.Cleanup(server.Close)
+
+	creds := awscreds.SourceFunc(func(context.Context) (awssig.Credentials, error) {
+		return awssig.Credentials{AccessKeyID: "AKIDEXAMPLE", SecretAccessKey: "secret-access-key"}, nil
+	})
+
+	s, err := contextstore.NewS3(config.ObjectStoreS3{Bucket: "billet-contexts", Region: "us-east-1",
+		Endpoint: server.URL}, creds)
+	if err != nil {
+		t.Fatalf("new: %v", err)
+	}
+
+	return s
+}
+
+func TestABucketKeepsAVersionOnceAndForgetsItOnDelete(t *testing.T) {
+	t.Parallel()
+
+	f := &fakeS3{objects: map[string][]byte{}}
+	s := newS3(t, f)
+	k := key(t)
+
+	if _, _, err := s.Get(t.Context(), k); !errors.Is(err, contextstore.ErrNoSuchObject) {
+		t.Fatalf("an object never written: %v, want ErrNoSuchObject", err)
+	}
+
+	body := bytes.Repeat([]byte("sealed"), 1000)
+	file, digest := spooled(t, body)
+
+	if err := s.Put(t.Context(), k, file, int64(len(body)), digest); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+
+	if _, ok := f.objects["/billet-contexts/"+config.DefaultBrowserContextsPrefix+"/"+k]; !ok {
+		t.Errorf("the object is not under the bucket's prefix: %v", f.seen)
+	}
+
+	if err := s.Put(t.Context(), k, file, int64(len(body)), digest); !errors.Is(err, contextstore.ErrObjectExists) {
+		t.Errorf("a second put: %v, want ErrObjectExists", err)
+	}
+
+	r, size, err := s.Get(t.Context(), k)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+
+	got, err := io.ReadAll(r)
+	_ = r.Close()
+
+	if err != nil || !bytes.Equal(got, body) || size != int64(len(body)) {
+		t.Errorf("read back %d bytes (%d), %v", len(got), size, err)
+	}
+
+	if err := s.Delete(t.Context(), k); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+
+	if _, _, err := s.Get(t.Context(), k); !errors.Is(err, contextstore.ErrNoSuchObject) {
+		t.Errorf("a deleted object: %v, want ErrNoSuchObject", err)
+	}
+}
+
+// A BODY THAT IS NOT ITS DIGEST IS REFUSED BY THE BUCKET, since the signature names it.
+func TestABucketPutIsSignedWithItsBodysDigest(t *testing.T) {
+	t.Parallel()
+
+	f := &fakeS3{objects: map[string][]byte{}}
+	s := newS3(t, f)
+
+	body := []byte("a sealed version")
+	file, _ := spooled(t, body)
+
+	if err := s.Put(t.Context(), key(t), file, int64(len(body)), strings.Repeat("a", 64)); err == nil ||
+		!strings.Contains(err.Error(), "XAmzContentSHA256Mismatch") {
+		t.Errorf("a put under another digest: %v, want the bucket's refusal", err)
+	}
+}
+
+// ONLY NoSuchKey IS ABSENCE: a bucket that does not exist, or a 404 naming nothing, is
+// never a version that is gone.
+func TestOnlyNoSuchKeyIsAnAbsentVersion(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		status int
+		code   string
+		want   string
+	}{
+		"no bucket":        {http.StatusNotFound, "NoSuchBucket", "does not exist"},
+		"a bare 404":       {http.StatusNotFound, "", "returned"},
+		"a denial":         {http.StatusForbidden, "AccessDenied", "AccessDenied"},
+		"a server's fault": {http.StatusServiceUnavailable, "SlowDown", "SlowDown"},
+	} {
+		f := &fakeS3{objects: map[string][]byte{}, answer: func(w http.ResponseWriter, _ *http.Request) bool {
+			if tc.code == "" {
+				w.WriteHeader(tc.status)
+
+				return true
+			}
+
+			writeError(w, tc.status, tc.code)
+
+			return true
+		}}
+		s := newS3(t, f)
+
+		_, _, err := s.Get(t.Context(), key(t))
+		if err == nil || errors.Is(err, contextstore.ErrNoSuchObject) || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: get = %v, want a refusal naming %q that is not absence", name, err, tc.want)
+		}
+
+		if err := s.Delete(t.Context(), key(t)); err == nil {
+			t.Errorf("%s: a delete was answered gone", name)
+		}
+	}
+}
+
+func TestABucketStoreNeverRendersItsCredential(t *testing.T) {
+	t.Parallel()
+
+	s := newS3(t, &fakeS3{objects: map[string][]byte{}})
+
+	var log bytes.Buffer
+	slog.New(slog.NewJSONHandler(&log, nil)).Info("store", "s", *s)
+
+	encoded, err := json.Marshal(*s)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, out := range []string{fmt.Sprint(*s), fmt.Sprintf("%+v", *s), fmt.Sprintf("%#v", *s), fmt.Sprintf("%p", s),
+		string(encoded), log.String()} {
+		if strings.Contains(out, "secret-access-key") || strings.Contains(out, "AKIDEXAMPLE") {
+			t.Errorf("a rendering shows the credential: %s", out)
+		}
+	}
+}
+
+func TestABucketStoreRefusesAConfigurationTheFileCouldNotName(t *testing.T) {
+	t.Parallel()
+
+	creds := awscreds.SourceFunc(func(context.Context) (awssig.Credentials, error) {
+		return awssig.Credentials{}, nil
+	})
+
+	if _, err := contextstore.NewS3(config.ObjectStoreS3{Bucket: "billet.contexts", Region: "us-east-1"},
+		creds); err == nil {
+		t.Error("a bucket with a dot was accepted")
+	}
+
+	var none *awscreds.SourceFunc
+	if _, err := contextstore.NewS3(config.ObjectStoreS3{Bucket: "billet-contexts", Region: "us-east-1"},
+		none); err == nil {
+		t.Error("a typed nil credential source was accepted")
+	}
+}

@@ -840,6 +840,61 @@ func TestABackupPolicyRefusesAWideningResource(t *testing.T) {
 	}
 }
 
+// A BROWSER CONTEXT STORE IS GRANTED ITS OWN PREFIX'S OBJECTS AND NOTHING WIDER: get,
+// put and delete under the prefix, a customer-managed key only through S3, and a
+// resource that is not literal refused.
+func TestABrowserContextPolicyIsScopedToItsPrefix(t *testing.T) {
+	key := "arn:aws:kms:us-west-2:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab"
+
+	p, err := Inputs{
+		Region: "us-west-2", NoCompute: true,
+		BrowserContexts: &BrowserContexts{Bucket: "billet-contexts", Prefix: "billet-browser-contexts", KMSKeyARN: key},
+	}.Build()
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+
+	var objects, kms *Statement
+
+	for i := range p.Statement {
+		switch p.Statement[i].Sid {
+		case "BilletBrowserContextObjects":
+			objects = &p.Statement[i]
+		case "BilletBrowserContextKMSUse":
+			kms = &p.Statement[i]
+		}
+	}
+
+	if objects == nil || kms == nil {
+		t.Fatalf("the policy has no browser context statements: %+v", p.Statement)
+	}
+
+	if want := []string{"arn:aws:s3:::billet-contexts/billet-browser-contexts/*"}; !slices.Equal(objects.Resource,
+		want) {
+		t.Errorf("the objects' resource is %v, want %v", objects.Resource, want)
+	}
+
+	if want := []string{"s3:GetObject", "s3:PutObject", "s3:DeleteObject"}; !slices.Equal(objects.Action, want) {
+		t.Errorf("the objects' actions are %v, want %v", objects.Action, want)
+	}
+
+	if !slices.Equal(kms.Resource, []string{key}) || kms.Condition == nil {
+		t.Errorf("the key's statement is %+v, want the one key through S3 alone", kms)
+	}
+
+	for name, b := range map[string]BrowserContexts{
+		"a wildcard bucket": {Bucket: "billet-*", Prefix: "contexts"},
+		"a wildcard prefix": {Bucket: "billet-contexts", Prefix: "*"},
+		"no prefix":         {Bucket: "billet-contexts"},
+		"a key that is none": {Bucket: "billet-contexts", Prefix: "contexts",
+			KMSKeyARN: "alias/billet"},
+	} {
+		if _, err := (Inputs{Region: "us-west-2", NoCompute: true, BrowserContexts: &b}).Build(); err == nil {
+			t.Errorf("%s: the generator accepted a resource that widens the grant", name)
+		}
+	}
+}
+
 // THE GENERATOR MATCHES ITS COMMITTED RENDERING. billet init iam, this drift test,
 // and the Terraform module all consume the same policy; if the generator's output
 // ever changes, this fails until the committed rendering is regenerated on purpose

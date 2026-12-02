@@ -1,0 +1,305 @@
+package sealing_test
+
+import (
+	"bytes"
+	"crypto/rand"
+	"errors"
+	"io"
+	"path/filepath"
+	"testing"
+
+	"github.com/junioryono/billet/internal/sealing"
+)
+
+var streamPlace = sealing.ValuePlace{
+	Domain: sealing.DomainBrowserContexts, Owner: "cccccccccccccccccccccccccccccccc",
+	DataKeyID: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+	Fields:    []sealing.Field{{Name: "version", Value: "dddddddddddddddddddddddddddddddd"}},
+}
+
+func sealedStream(t *testing.T, dek sealing.Key, p sealing.ValuePlace, plain []byte) []byte {
+	t.Helper()
+
+	var out bytes.Buffer
+
+	w, err := sealing.SealStream(dek, deployment, p, &out)
+	if err != nil {
+		t.Fatalf("seal: %v", err)
+	}
+
+	// IN UNEVEN WRITES, so a segment is filled across several.
+	for rest := plain; len(rest) > 0; {
+		n := min(len(rest), 7919)
+		if _, err := w.Write(rest[:n]); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+
+		rest = rest[n:]
+	}
+
+	if err := w.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	return out.Bytes()
+}
+
+func openedStream(dek sealing.Key, p sealing.ValuePlace, sealed []byte) ([]byte, error) {
+	r, err := sealing.OpenStream(dek, deployment, p, bytes.NewReader(sealed))
+	if err != nil {
+		return nil, err
+	}
+
+	return io.ReadAll(r)
+}
+
+func randomBytes(t *testing.T, n int) []byte {
+	t.Helper()
+
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		t.Fatalf("draw: %v", err)
+	}
+
+	return b
+}
+
+func TestASealedStreamOpensWholeAtEverySize(t *testing.T) {
+	t.Parallel()
+
+	_, dek := newKey(t)
+
+	for _, n := range []int{1, 100, sealing.StreamSegment - 1, sealing.StreamSegment, sealing.StreamSegment + 1,
+		3 * sealing.StreamSegment, 3*sealing.StreamSegment + 17} {
+		plain := randomBytes(t, n)
+		sealed := sealedStream(t, dek, streamPlace, plain)
+
+		if got, want := int64(len(sealed)), int64(n)+sealing.StreamOverhead(int64(n)); got != want {
+			t.Errorf("%d bytes sealed to %d, want %d", n, got, want)
+		}
+
+		opened, err := openedStream(dek, streamPlace, sealed)
+		if err != nil {
+			t.Fatalf("%d bytes: open: %v", n, err)
+		}
+
+		if !bytes.Equal(opened, plain) {
+			t.Errorf("%d bytes: the stream did not open to what was sealed", n)
+		}
+	}
+}
+
+func TestAnEmptyStreamIsRefused(t *testing.T) {
+	t.Parallel()
+
+	_, dek := newKey(t)
+
+	w, err := sealing.SealStream(dek, deployment, streamPlace, io.Discard)
+	if err != nil {
+		t.Fatalf("seal: %v", err)
+	}
+
+	if err := w.Close(); !errors.Is(err, sealing.ErrStreamEmpty) {
+		t.Errorf("closing an empty stream: %v, want ErrStreamEmpty", err)
+	}
+}
+
+func TestAStreamCutShortAnywhereNeverOpensWhole(t *testing.T) {
+	t.Parallel()
+
+	_, dek := newKey(t)
+	plain := randomBytes(t, 2*sealing.StreamSegment+5)
+	sealed := sealedStream(t, dek, streamPlace, plain)
+
+	header := int(sealing.StreamOverhead(1)) - 16
+	segment := sealing.StreamSegment + 16
+
+	// EVERY CUT AT A SEGMENT'S BOUNDARY, where a stream that trusted its length would end
+	// cleanly, and some within one.
+	cuts := []int{header, header + 1, header + segment, header + segment + 1, header + 2*segment,
+		header + 2*segment + 3, len(sealed) - 1}
+
+	for _, cut := range cuts {
+		_, err := openedStream(dek, streamPlace, sealed[:cut])
+		if !errors.Is(err, sealing.ErrWrongKey) {
+			t.Errorf("a stream cut at %d of %d: %v, want ErrWrongKey", cut, len(sealed), err)
+		}
+	}
+
+	// CUT INSIDE ITS HEADER, it is no stream of billet's at all.
+	if _, err := openedStream(dek, streamPlace, sealed[:header-1]); !errors.Is(err, sealing.ErrStreamMalformed) {
+		t.Errorf("a stream cut in its header: %v, want ErrStreamMalformed", err)
+	}
+}
+
+func TestAStreamWithAnythingAfterItsLastSegmentIsRefused(t *testing.T) {
+	t.Parallel()
+
+	_, dek := newKey(t)
+	sealed := sealedStream(t, dek, streamPlace, randomBytes(t, sealing.StreamSegment))
+
+	for _, extra := range [][]byte{{0}, randomBytes(t, 16), randomBytes(t, sealing.StreamSegment+16)} {
+		if _, err := openedStream(dek, streamPlace, append(bytes.Clone(sealed), extra...)); !errors.Is(err,
+			sealing.ErrWrongKey) {
+			t.Errorf("a stream with %d bytes after it: %v, want ErrWrongKey", len(extra), err)
+		}
+	}
+}
+
+func TestAStreamsSegmentsOpenOnlyInTheirOwnPlace(t *testing.T) {
+	t.Parallel()
+
+	_, dek := newKey(t)
+	plain := randomBytes(t, 3*sealing.StreamSegment)
+	sealed := sealedStream(t, dek, streamPlace, plain)
+
+	header := int(sealing.StreamOverhead(1)) - 16
+	segment := sealing.StreamSegment + 16
+	first := sealed[header : header+segment]
+	second := sealed[header+segment : header+2*segment]
+
+	// THE FIRST TWO SEGMENTS SWAPPED, each whole and authentic where it was.
+	swapped := append(append(append(bytes.Clone(sealed[:header]), second...), first...), sealed[header+2*segment:]...)
+	if _, err := openedStream(dek, streamPlace, swapped); !errors.Is(err, sealing.ErrWrongKey) {
+		t.Errorf("swapped segments: %v, want ErrWrongKey", err)
+	}
+
+	// A SEGMENT DROPPED, the stream's length a segment shorter.
+	dropped := append(bytes.Clone(sealed[:header+segment]), sealed[header+2*segment:]...)
+	if _, err := openedStream(dek, streamPlace, dropped); !errors.Is(err, sealing.ErrWrongKey) {
+		t.Errorf("a dropped segment: %v, want ErrWrongKey", err)
+	}
+
+	// ANOTHER STREAM'S SEGMENT, sealed under the same data key for the same place.
+	other := sealedStream(t, dek, streamPlace, plain)
+	spliced := append(append(bytes.Clone(sealed[:header+segment]), other[header+segment:header+2*segment]...),
+		sealed[header+2*segment:]...)
+
+	if _, err := openedStream(dek, streamPlace, spliced); !errors.Is(err, sealing.ErrWrongKey) {
+		t.Errorf("another stream's segment: %v, want ErrWrongKey", err)
+	}
+
+	// A FLIPPED BIT ANYWHERE in a segment or the header.
+	for _, at := range []int{len("billet-sealed-stream/1"), header - 1, header, header + segment + 5, len(sealed) - 1} {
+		flipped := bytes.Clone(sealed)
+		flipped[at] ^= 0x01
+
+		if _, err := openedStream(dek, streamPlace, flipped); !errors.Is(err, sealing.ErrWrongKey) {
+			t.Errorf("a bit flipped at %d: %v, want ErrWrongKey", at, err)
+		}
+	}
+}
+
+func TestAStreamOpensOnlyForThePlaceAndKeyItWasSealedFor(t *testing.T) {
+	t.Parallel()
+
+	_, dek := newKey(t)
+	_, other := newKey(t)
+	sealed := sealedStream(t, dek, streamPlace, []byte("a profile"))
+
+	elsewhere := map[string]sealing.ValuePlace{}
+
+	p := streamPlace
+	p.Owner = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+	elsewhere["another owner"] = p
+
+	p = streamPlace
+	p.Domain = sealing.DomainWorkspaceSecrets
+	elsewhere["another domain"] = p
+
+	p = streamPlace
+	p.DataKeyID = "ffffffffffffffffffffffffffffffff"
+	elsewhere["another data key"] = p
+
+	p = streamPlace
+	p.Fields = []sealing.Field{{Name: "version", Value: "00000000000000000000000000000000"}}
+	elsewhere["another version"] = p
+
+	for name, p := range elsewhere {
+		if _, err := openedStream(dek, p, sealed); !errors.Is(err, sealing.ErrWrongKey) {
+			t.Errorf("%s: %v, want ErrWrongKey", name, err)
+		}
+	}
+
+	if _, err := openedStream(other, streamPlace, sealed); !errors.Is(err, sealing.ErrWrongKey) {
+		t.Errorf("another data key's bytes: %v, want ErrWrongKey", err)
+	}
+
+	r, err := sealing.OpenStream(dek, "fedcba9876543210fedcba9876543210", streamPlace, bytes.NewReader(sealed))
+	if err == nil {
+		_, err = io.ReadAll(r)
+	}
+
+	if !errors.Is(err, sealing.ErrWrongKey) {
+		t.Errorf("another deployment: %v, want ErrWrongKey", err)
+	}
+}
+
+func TestTwoStreamsOfTheSameBytesShareNoCiphertext(t *testing.T) {
+	t.Parallel()
+
+	_, dek := newKey(t)
+	plain := bytes.Repeat([]byte{'x'}, 2*sealing.StreamSegment)
+
+	a := sealedStream(t, dek, streamPlace, plain)
+	b := sealedStream(t, dek, streamPlace, plain)
+
+	header := int(sealing.StreamOverhead(1)) - 16
+	if bytes.Equal(a[header:header+64], b[header:header+64]) {
+		t.Error("two streams of the same bytes under one data key share their first segment's ciphertext")
+	}
+}
+
+func TestTheRingSealsAndOpensAStreamUnderItsOwnersDataKey(t *testing.T) {
+	t.Parallel()
+
+	dir, keyID, kek := installed(t)
+	ring := sealing.NewRing(filepath.Dir(dir), deployment, recorded(map[string]sealing.Key{keyID: kek}))
+
+	dk := sealing.DataKeyPlace{Domain: streamPlace.Domain, Owner: streamPlace.Owner,
+		DataKeyID: streamPlace.DataKeyID, KeyID: keyID}
+
+	wrapped, err := ring.WrapNewDataKey(t.Context(), dk)
+	if err != nil {
+		t.Fatalf("wrap: %v", err)
+	}
+
+	var out bytes.Buffer
+
+	w, err := ring.SealStream(t.Context(), dk, wrapped, streamPlace, &out)
+	if err != nil {
+		t.Fatalf("seal: %v", err)
+	}
+
+	plain := randomBytes(t, sealing.StreamSegment+1)
+	if _, err := w.Write(plain); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	if err := w.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	r, err := ring.OpenStream(t.Context(), dk, wrapped, streamPlace, bytes.NewReader(out.Bytes()))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+
+	opened, err := io.ReadAll(r)
+	if err != nil || !bytes.Equal(opened, plain) {
+		t.Fatalf("the ring's stream did not open whole: %v", err)
+	}
+
+	// ANOTHER OWNER'S DATA KEY seals nothing for this place, and opens nothing of it.
+	foreign := dk
+	foreign.Owner = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+
+	if _, err := ring.SealStream(t.Context(), foreign, wrapped, streamPlace, io.Discard); err == nil {
+		t.Error("a stream was sealed under another owner's data key")
+	}
+
+	if _, err := ring.OpenStream(t.Context(), foreign, wrapped, streamPlace, bytes.NewReader(out.Bytes())); !errors.Is(err,
+		sealing.ErrWrongKey) {
+		t.Errorf("opened under another owner's data key: %v, want ErrWrongKey", err)
+	}
+}

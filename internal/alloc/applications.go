@@ -474,6 +474,12 @@ func (a *Allocator) RemoveApplication(ctx context.Context, id, by string) (int64
 			return fmt.Errorf("alloc: revoke application %s's keys: %w", id, err)
 		}
 
+		// ITS CONTEXTS END WITH IT (ADR-044): deleted, and every one's data key shredded,
+		// so nothing it kept opens from any copy of the store again.
+		if err := a.deleteApplicationContextsTx(ctx, q, id, by); err != nil {
+			return err
+		}
+
 		return a.recordApplicationEventTx(ctx, q, id, application.EventRemoved, "", by,
 			strconv.FormatInt(revoked, 10)+" keys revoked")
 	})
