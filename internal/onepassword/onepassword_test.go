@@ -556,7 +556,7 @@ func TestAHomeReplacedWhileOpRanWithholdsTheValue(t *testing.T) {
 	// THE FAKE DELETES NOTHING, and touches its home only when it is one the runner
 	// made under this test's own temporary directory: were the home's isolation ever
 	// lost, $HOME would be the developer's, and it is left alone.
-	parent := t.TempDir()
+	parent := realTempDir(t)
 	t.Setenv("TMPDIR", parent)
 
 	path, dir := fakeOp(t, `case "$HOME" in '`+parent+`'/billet-op-*) /bin/mv "$HOME" "$HOME.made" && /bin/mkdir "$HOME" ;; esac; printf value`)
@@ -871,6 +871,20 @@ func TestOpsHomeIsNeverMadeWhereAnotherUserCouldReplaceIt(t *testing.T) {
 	if h, err := newHome(); !errors.Is(err, ErrOpNotRun) || h != nil {
 		t.Errorf("a home under a directory others may write: %v, %v; want ErrOpNotRun", h, err)
 	}
+
+	// NOR BENEATH A DIRECTORY ANOTHER USER COULD RENAME IT IN, however private the parent.
+	private := filepath.Join(open, "private")
+	if err := os.Mkdir(private, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("TMPDIR", private)
+
+	if h, err := newHome(); !errors.Is(err, ErrOpNotRun) || h != nil {
+		t.Errorf("a home beneath a directory others may write: %v, %v; want ErrOpNotRun", h, err)
+	}
+
+	t.Setenv("TMPDIR", open)
 
 	if err := os.Chmod(open, 0o777|os.ModeSticky); err != nil {
 		t.Fatal(err)

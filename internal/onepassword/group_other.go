@@ -37,3 +37,9 @@ func ownershipHonoured(path string) bool {
 
 	return !remoteFilesystems[int64(st.Type)] //nolint:unconvert,nolintlint // Statfs_t.Type is int32 on 32-bit
 }
+
+// noAllowingACL is macOS's question alone. On Linux a POSIX ACL that grants a named
+// user or group anything shows its mask in the mode's group bits (POSIX.1e), so an
+// entry granting another user write leaves the group write bit set, which the mode
+// check refuses.
+func noAllowingACL(string) bool { return true }
