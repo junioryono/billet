@@ -568,46 +568,33 @@ func awaitEntered(t *testing.T, entered <-chan struct{}, done <-chan int) {
 }
 
 // A RECONCILIATION READS THE KEYS IN USE A BATCH AT A TIME (#1114): six hundred
-// keys held cost three reads, never six hundred, so a pass, and the bound on
+// keys held on a server built as the edge is cost three reads, never six hundred,
+// when its watch's tick finds a reconciliation due, so a pass, and the bound on
 // ending a stream the look missed, do not grow a row at a time with how many are
-// held; and every key the batches do not answer as standing is ended.
+// held; and a revoked key's grant is ended while the standing ones are kept.
 func TestAReconciliationReadsTheKeysInUseByBatch(t *testing.T) {
 	t.Parallel()
 
 	r := newKeyRig(t, nil, false)
-	ids := make([]string, 0, 600)
-	for i := range 600 {
-		ids = append(ids, fmt.Sprintf("%032x", i+1))
-	}
-	ids[0] = keyID
+	held := heldKeys(t, r, 599)
+	revoked := strings.Repeat("a", 32)
+	gone := keyGrant(t, revoked)
+	defer r.srv.holdForKey(revoked, gone)()
 
-	// A GRANT HELD UNDER THE STANDING KEY, AND ONE UNDER A KEY NO BATCH ANSWERS.
-	grant := func() *webauth.Grant {
-		g := webauth.NewApplicationGrant(t.Context(), webauth.Principal{Kind: webauth.KindApplication,
-			Issuer: webauth.IssuerApplication, Subject: "backend", ApplicationID: appID, KeyID: keyID},
-			[]string{webauth.ScopeBrowserSessions}, time.Time{})
-		t.Cleanup(g.End)
-
-		return g
-	}
-	standing, gone := grant(), grant()
-	defer r.srv.holdForKey(keyID, standing)()
-	defer r.srv.holdForKey(ids[599], gone)()
-
-	if left, _ := r.srv.reconcileHeld(t.Context(), r.srv.keySource(), r.clock.Now(), ids, heldBatch); left != nil {
-		t.Fatalf("a pass left %v", left)
-	}
+	now := r.clock.Now()
+	p := heldPhase{since: now, reconciled: now.Add(-reconcileEvery)}
+	r.srv.tick(t.Context(), r.srv.keySource(), &p, now)
 
 	r.keys.mu.Lock()
 	batches := slices.Clone(r.keys.batches)
 	r.keys.mu.Unlock()
-	if !slices.Equal(batches, []int{heldBatch, heldBatch, 600 - 2*heldBatch}) {
-		t.Errorf("six hundred keys in use were read in batches of %v; want %d, %d and %d", batches, heldBatch,
-			heldBatch, 600-2*heldBatch)
+	if !slices.Equal(batches, []int{heldBatch, heldBatch, 600 - 2*heldBatch}) || p.pass.underway() {
+		t.Errorf("six hundred keys in use were read in batches of %v (underway %t); want %d, %d and %d", batches,
+			p.pass.underway(), heldBatch, heldBatch, 600-2*heldBatch)
 	}
-	if !standing.Holds() || gone.Holds() {
-		t.Errorf("after the pass the standing key's grant holds %t, the unanswered one's %t; want only the "+
-			"standing one held", standing.Holds(), gone.Holds())
+	if gone.Holds() || !allHold(held) {
+		t.Errorf("after the tick the revoked grant holds %t, every standing one %t; want only the revoked one "+
+			"ended", gone.Holds(), allHold(held))
 	}
 }
 
@@ -810,36 +797,23 @@ func TestAFailedPairIsReadOneAtATimeNext(t *testing.T) {
 	}
 }
 
-// A PASS BEGUN AGAIN AFTER FAILURES READS AT FULL WIDTH: a singleton that failed on
-// three ticks takes the pass to maxCuts, and once the ledger answers again the
-// pass, begun again, reads what it takes up in one batch, never one at a time for
-// the rest of it.
-func TestAPassBegunAgainAfterFailuresReadsAtFullWidth(t *testing.T) {
+// A LEDGER THAT ANSWERS ONLY NARROW READS IS NARROWED UNTIL IT ANSWERS, across the
+// pass beginning again: 64 keys in use, reads of 16 or more refused, are read at
+// 64, 32 and 16, then at 8 until done, and the revoked key's grant ended while the
+// standing ones are kept.
+func TestALedgerThatAnswersOnlyNarrowReadsIsNarrowedUntilItAnswers(t *testing.T) {
 	t.Parallel()
 
 	r := newKeyRig(t, nil, false)
-	grant := func(id string) *webauth.Grant {
-		g := webauth.NewApplicationGrant(t.Context(), webauth.Principal{Kind: webauth.KindApplication,
-			Issuer: webauth.IssuerApplication, Subject: "backend", ApplicationID: appID, KeyID: id},
-			[]string{webauth.ScopeBrowserSessions}, time.Time{})
-		t.Cleanup(g.End)
+	held := heldKeys(t, r, 63)
+	revoked := strings.Repeat("a", 32)
+	gone := keyGrant(t, revoked)
+	defer r.srv.holdForKey(revoked, gone)()
 
-		return g
-	}
-	for i := range 256 {
-		defer r.srv.holdForKey(fmt.Sprintf("%032x", i+1), grant(keyID))()
-	}
-	standing := grant(keyID)
-	defer r.srv.holdForKey(keyID, standing)()
-
-	// THE FIRST THREE READS OF A BATCH OF ONE FAIL: whichever id is left alone.
-	failures := 3
 	r.keys.mu.Lock()
 	r.keys.fail = func(ids []string) error {
-		if len(ids) == 1 && failures > 0 {
-			failures--
-
-			return errors.New("ledger busy")
+		if len(ids) >= 16 {
+			return errors.New("canceling statement due to statement timeout")
 		}
 
 		return nil
@@ -848,7 +822,7 @@ func TestAPassBegunAgainAfterFailuresReadsAtFullWidth(t *testing.T) {
 
 	var pass tokenPass
 	done := false
-	for range 6 {
+	for range 8 {
 		left, failed := r.srv.reconcileHeld(t.Context(), r.srv.keySource(), r.clock.Now(),
 			pass.next(r.srv.keys.ids(), r.clock.Now()), pass.batchOr(heldBatch))
 		if pass.after(left, failed) {
@@ -861,10 +835,106 @@ func TestAPassBegunAgainAfterFailuresReadsAtFullWidth(t *testing.T) {
 	r.keys.mu.Lock()
 	widths := slices.Clone(r.keys.batches)
 	r.keys.mu.Unlock()
-	// 256 AND THE SINGLETON, WHICH FAILS THREE TIMES; THEN, BEGUN AGAIN, the singleton
-	// and what it takes up again read in one batch at full width, never one by one.
-	if !done || !slices.Equal(widths, []int{heldBatch, 1, 1, 1, 2}) || !standing.Holds() {
-		t.Errorf("the pass done %t, read in batches of %v; want 256, the singleton three times, then the pass "+
-			"begun again in one batch of 2", done, widths)
+	if !done || len(widths) < 4 || !slices.Equal(widths[:3], []int{64, 32, 16}) || slices.Max(widths[3:]) > 8 ||
+		gone.Holds() || !allHold(held) {
+		t.Errorf("done %t, read in batches of %v, the revoked grant holding %t; want 64, 32, 16, then 8 until "+
+			"done, only the revoked one ended", done, widths, gone.Holds())
 	}
+}
+
+// A RECOVERED LEDGER IS READ AT FULL WIDTH AGAIN: a singleton that failed three
+// times narrows the pass to one id a read, kept as it begins again; the first tick
+// whose reads all succeed, cut short by its budget, has the rest read in one batch.
+func TestARecoveredLedgerIsReadAtFullWidthAgain(t *testing.T) {
+	t.Parallel()
+
+	r := newKeyRig(t, nil, false)
+	held := heldKeys(t, r, 257)
+
+	ctx, cut := context.WithCancel(t.Context())
+	defer cut()
+	failures, succeeded := 3, 0
+	r.keys.mu.Lock()
+	r.keys.fail = func(ids []string) error {
+		switch {
+		case len(ids) == 1 && failures > 0:
+			failures--
+
+			return errors.New("ledger busy")
+		case failures == 0 && len(ids) == 1:
+			// RECOVERED: five reads of one, then the tick's budget ends.
+			if succeeded++; succeeded == 5 {
+				cut()
+			}
+		}
+
+		return nil
+	}
+	r.keys.mu.Unlock()
+
+	var pass tokenPass
+	done := false
+	for range 6 {
+		tick := t.Context()
+		if failures == 0 && succeeded < 5 {
+			tick = ctx
+		}
+		left, failed := r.srv.reconcileHeld(tick, r.srv.keySource(), r.clock.Now(),
+			pass.next(r.srv.keys.ids(), r.clock.Now()), pass.batchOr(heldBatch))
+		if pass.after(left, failed) {
+			done = true
+
+			break
+		}
+	}
+
+	r.keys.mu.Lock()
+	widths := slices.Clone(r.keys.batches)
+	r.keys.mu.Unlock()
+	want := []int{heldBatch, 1, 1, 1, 1, 1, 1, 1, 1, 257 - 5}
+	if !done || !slices.Equal(widths, want) || !allHold(held) {
+		t.Errorf("done %t, read in batches of %v; want %v: 256, the singleton failing three times, five reads of "+
+			"one as the pass begins again, then the rest in one batch", done, widths, want)
+	}
+}
+
+// heldKeys makes n standing keys the store knows, each holding a grant, and
+// answers the grants.
+func heldKeys(t *testing.T, r *keyRig, n int) []*webauth.Grant {
+	t.Helper()
+
+	grants := make([]*webauth.Grant, 0, n)
+	for i := range n {
+		id := fmt.Sprintf("%032x", i+1)
+		r.keys.add(fmt.Sprintf("bak_held-%d", i), ApplicationKey{ID: id, ApplicationID: appID,
+			ApplicationName: "backend", CreatedAt: time.Unix(1, 0), Scopes: []string{webauth.ScopeBrowserSessions}})
+		g := keyGrant(t, id)
+		t.Cleanup(r.srv.holdForKey(id, g))
+		grants = append(grants, g)
+	}
+
+	return grants
+}
+
+// keyGrant is a grant of the application's key id.
+func keyGrant(t *testing.T, id string) *webauth.Grant {
+	t.Helper()
+
+	g := webauth.NewApplicationGrant(t.Context(), webauth.Principal{Kind: webauth.KindApplication,
+		Issuer: webauth.IssuerApplication, Subject: "backend", ApplicationID: appID, KeyID: id},
+		[]string{webauth.ScopeBrowserSessions}, time.Time{})
+	t.Cleanup(g.End)
+
+	return g
+}
+
+// allHold says every grant still holds.
+func allHold(grants []*webauth.Grant) bool {
+	for _, g := range grants {
+		if !g.Holds() {
+			return false
+		}
+	}
+
+	return true
 }
