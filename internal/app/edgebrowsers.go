@@ -5,15 +5,22 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/api"
 	"github.com/junioryono/billet/internal/browser"
 	"github.com/junioryono/billet/internal/browserctl"
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/edge"
 	"github.com/junioryono/billet/internal/guestbrowser"
+	"github.com/junioryono/billet/internal/nodeapi"
+	"github.com/junioryono/billet/internal/nodeplane"
+	"github.com/junioryono/billet/internal/webauth"
 )
 
 // edgeBrowsers is where the API starts, reads and releases an application's browser
@@ -162,4 +169,136 @@ func emptyValue(v any) bool {
 	}
 
 	return false
+}
+
+// edgeBrowserCDP is where the edge's CDP route opens a running browser session's CDP
+// stream (#1022): the session read from the ledger, the stream opened on its node's
+// relay channel, and the stream ended once the session no longer runs.
+type edgeBrowserCDP struct {
+	a     *alloc.Allocator
+	plane previewStreams
+	// base is the edge's life, which every stream's watch runs under.
+	base context.Context //nolint:containedctx // the edge's own life, which every stream's watch derives from
+	// every is how often an open stream's session is read again, and its use recorded.
+	every time.Duration
+	log   *slog.Logger
+}
+
+var _ edge.CDPSource = (*edgeBrowserCDP)(nil)
+
+// The refusals the CDP route answers with: billet's words, never the node's or the
+// guest's.
+var (
+	refuseCDPNotFound = &api.Refusal{Status: http.StatusNotFound, Code: api.CodeNotFound,
+		Message: "no such browser session"}
+	refuseCDPNotRunning = &api.Refusal{Status: http.StatusConflict, Code: api.CodeConflict,
+		Message: "the browser session is not running"}
+	refuseCDPUnread = &api.Refusal{Status: http.StatusServiceUnavailable, Code: api.CodeUnavailable,
+		Message: "the browser session could not be read just now; try again"}
+	refuseCDPUnreached = &api.Refusal{Status: http.StatusServiceUnavailable, Code: api.CodeUnavailable,
+		Message: "the browser session's node could not be reached just now; try again"}
+	refuseCDPNoWire = &api.Refusal{Status: http.StatusNotImplemented, Code: api.CodeNotOffered,
+		Message: "this control plane serves no node wire, so it reaches no browser session"}
+)
+
+// cdpOpenWait bounds how long a CDP stream may take to open on its node.
+const cdpOpenWait = 30 * time.Second
+
+// OpenCDP is the CDP stream of session id for g, once the session is g's application's
+// and runs.
+func (e *edgeBrowserCDP) OpenCDP(ctx context.Context, g *webauth.Grant, id string) (*edge.CDPStream,
+	*api.Refusal,
+) {
+	s, err := e.a.BrowserSession(ctx, id)
+
+	switch {
+	case errors.Is(err, alloc.ErrBrowserSessionNotFound):
+		return nil, refuseCDPNotFound
+	case err != nil:
+		return nil, refuseCDPUnread
+	case s.ApplicationID != g.Principal.ApplicationID:
+		// ANOTHER APPLICATION'S IS ONE THAT DOES NOT EXIST.
+		return nil, refuseCDPNotFound
+	case s.State != browser.StateRunning:
+		return nil, refuseCDPNotRunning
+	case e.plane == nil:
+		return nil, refuseCDPNoWire
+	}
+
+	cmp, err := e.a.WorkspaceCompute(ctx, s.ComputeID)
+	if err != nil {
+		return nil, refuseCDPUnread
+	}
+
+	open, cancel := context.WithTimeout(ctx, cdpOpenWait)
+	defer cancel()
+
+	stream, err := e.plane.OpenNodeStream(open, cmp.Node, nodeapi.StreamOpen{
+		Kind: nodeapi.StreamBrowserCDP, Compute: cmp.ID, Session: s.ID,
+	})
+	if err != nil {
+		return nil, cdpStreamRefusal(err)
+	}
+
+	life, end := context.WithCancel(e.base)
+
+	// IN USE FROM ITS OPENING, and while it stays open: an open CDP stream is the
+	// session's activity, which its idle timeout runs from.
+	e.used(ctx, id)
+
+	go e.watch(life, end, id) //nolint:contextcheck // the watch lives as long as the stream, under the edge's life, not the request's
+
+	return &edge.CDPStream{Stream: stream, Life: life, End: func() {
+		end()
+		// AND AT ITS CLOSE, so the idle timeout runs from the last use: within the edge's
+		// life, since the request that opened it is ending.
+		e.used(e.base, id)
+	}}, nil
+}
+
+// watch reads an open stream's session every e.every, recording its use, and ends the
+// stream's life once the session no longer runs or cannot be found; a read that fails
+// ends nothing.
+func (e *edgeBrowserCDP) watch(life context.Context, end func(), id string) {
+	tick := time.NewTicker(e.every)
+	defer tick.Stop()
+
+	for {
+		select {
+		case <-life.Done():
+			return
+		case <-tick.C:
+		}
+
+		s, err := e.a.BrowserSession(life, id)
+
+		switch {
+		case errors.Is(err, alloc.ErrBrowserSessionNotFound), err == nil && s.State != browser.StateRunning:
+			end()
+
+			return
+		case err == nil:
+			e.used(life, id)
+		}
+	}
+}
+
+// used records that session id was used now; a record that fails is logged, and the
+// next one is a moment away.
+func (e *edgeBrowserCDP) used(ctx context.Context, id string) {
+	if err := e.a.RecordBrowserActivity(ctx, id, time.Now()); err != nil && ctx.Err() == nil {
+		e.log.Warn("a browser session's use could not be recorded", "session", id, "error", err)
+	}
+}
+
+// cdpStreamRefusal is the node's answer to a CDP stream's open, in billet's words: a
+// session the node holds no running instance of is not running, and anything else is
+// could-not-tell.
+func cdpStreamRefusal(err error) *api.Refusal {
+	switch {
+	case errors.Is(err, nodeplane.ErrStreamNotFound), errors.Is(err, nodeplane.ErrStreamNotRunning):
+		return refuseCDPNotRunning
+	default:
+		return refuseCDPUnreached
+	}
 }

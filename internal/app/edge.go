@@ -122,6 +122,17 @@ func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, plan
 	// once the person is known to own the workspace.
 	opts.Attach = attach
 
+	// A BROWSER SESSION'S CDP where the API serves sessions (#1022): the same session, read
+	// again, on its node's relay channel.
+	if e.Applications != nil && cfg.Server.Browsers != nil {
+		cdp := &edgeBrowserCDP{a: a, base: ctx, every: 30 * time.Second, log: log}
+		if plane != nil {
+			cdp.plane = plane
+		}
+
+		opts.Browsers = cdp
+	}
+
 	if e.Previews != nil {
 		if plane == nil {
 			return nil, errors.New("server.edge.previews: no node wire is served to reach a workspace through")
