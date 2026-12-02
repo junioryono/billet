@@ -348,7 +348,9 @@ func TestAnOpenThroughAVersionStopsThere(t *testing.T) {
 // newest migration was recorded with other SQL is refused, as an open without
 // the bound refuses it, and so is one where an unrecorded version lies between
 // the bound and that record, which a bounded open that stopped at the first
-// version past the bound would never reach.
+// version past the bound would never reach. And not only the newest record, and
+// not only a checksum's shape: an earlier record past a gap carrying the newest
+// one's valid checksum is refused by name.
 func TestAnOpenThroughAVersionVerifiesWhatIsPastIt(t *testing.T) {
 	t.Parallel()
 
@@ -357,9 +359,15 @@ func TestAnOpenThroughAVersionVerifiesWhatIsPastIt(t *testing.T) {
 	for name, c := range map[string]struct {
 		bound   int
 		dropped []int
+		// edited is the version recorded with other SQL, and copied the version
+		// whose own, valid checksum it is given, or zero for a made-up one.
+		edited, copied int
 	}{
-		"contiguous": {bound: latest - 1},
-		"past a gap": {bound: latest - 2, dropped: []int{latest - 1}},
+		"contiguous": {bound: latest - 1, edited: latest},
+		"past a gap": {bound: latest - 2, dropped: []int{latest - 1}, edited: latest},
+		"an earlier record past a gap, with another's checksum": {
+			bound: latest - 3, dropped: []int{latest - 2}, edited: latest - 1, copied: latest,
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -405,8 +413,10 @@ func TestAnOpenThroughAVersionVerifiesWhatIsPastIt(t *testing.T) {
 				t.Errorf("an open through %d over a ledger past it reports %v, want no move", c.bound, moved)
 			}
 
-			if _, ok := applied[latest]; !ok {
-				t.Errorf("migration %d's record is gone after an open through %d", latest, c.bound)
+			for v := c.edited; v <= latest; v++ {
+				if _, ok := applied[v]; !ok {
+					t.Errorf("migration %d's record is gone after an open through %d", v, c.bound)
+				}
 			}
 
 			for _, v := range c.dropped {
@@ -415,13 +425,18 @@ func TestAnOpenThroughAVersionVerifiesWhatIsPastIt(t *testing.T) {
 				}
 			}
 
+			checksum := "edited"
+			if c.copied != 0 {
+				checksum = applied[c.copied].checksum
+			}
+
 			if err := intact.Tx(t.Context(), func(tx *sql.Tx) error {
 				_, err := tx.ExecContext(t.Context(),
-					`UPDATE schema_migrations SET checksum = 'edited' WHERE version = ?`, latest)
+					`UPDATE schema_migrations SET checksum = ? WHERE version = ?`, checksum, c.edited)
 
 				return err
 			}); err != nil {
-				t.Fatalf("record migration %d with other SQL: %v", latest, err)
+				t.Fatalf("record migration %d with other SQL: %v", c.edited, err)
 			}
 
 			if err := intact.Close(); err != nil {
@@ -433,12 +448,12 @@ func TestAnOpenThroughAVersionVerifiesWhatIsPastIt(t *testing.T) {
 				_ = bounded.Close()
 
 				t.Fatalf("an open through %d accepted a ledger whose migration %d was recorded with "+
-					"other SQL", c.bound, latest)
+					"other SQL", c.bound, c.edited)
 			}
 
-			if !strings.Contains(err.Error(), fmt.Sprintf("migration %d", latest)) ||
+			if !strings.Contains(err.Error(), fmt.Sprintf("migration %d ", c.edited)) ||
 				!strings.Contains(err.Error(), "applied with different SQL") {
-				t.Fatalf("the bounded open's refusal = %v, want migration %d's checksum", err, latest)
+				t.Fatalf("the bounded open's refusal = %v, want migration %d's checksum", err, c.edited)
 			}
 		})
 	}

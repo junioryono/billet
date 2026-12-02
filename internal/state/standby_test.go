@@ -389,7 +389,21 @@ func TestABoundedStandbyPromotesToTheNewestSchema(t *testing.T) {
 
 	t.Cleanup(func() { _ = standby.Close() })
 
-	if _, err := standby.AwaitController(promoteCtx(t), "standby", testDeployment, nil); err != nil {
+	// THE OPEN MIGRATED NOTHING, so what the ledger holds after is the
+	// promotion's doing.
+	exists, err := standby.backend.bookkeepingTableExists(t.Context(), standby.Reader())
+	if err != nil {
+		t.Fatalf("inspect the ledger's schema: %v", err)
+	}
+
+	if exists {
+		t.Fatal("a bounded standby migrated a ledger it holds no exclusion for")
+	}
+
+	// THE CLAIM DIRECTLY, on the test's own context: nothing holds the claim, and
+	// the promotion's migration is the whole set, which promoteCtx's twenty
+	// seconds are not for.
+	if _, err := standby.ClaimController(t.Context(), "standby", testDeployment); err != nil {
 		t.Fatalf("the standby could not promote: %v", err)
 	}
 

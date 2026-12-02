@@ -102,6 +102,13 @@ func TestOnlyTheTestLedgerMigratesShortOfTheSchema(t *testing.T) {
 		}
 	}
 
+	// AND THE BOUND LIVES NO LONGER THAN THE OPEN: migrate's production calls are
+	// exactly openDir's, with its own mode, and the promotion's, with an empty
+	// one, so a mode kept from the open cannot bound a promotion.
+	if calls := migrateCalls(t, sources); !slices.Equal(calls, wantMigrateCalls) {
+		t.Errorf("migrate is called as %v, want exactly %v", calls, wantMigrateCalls)
+	}
+
 	if writes := fieldWrites(t, sources, throughField); len(writes) != 0 {
 		t.Errorf("the schema bound is set at %v, outside WithSchemaThrough", writes)
 	}
@@ -221,6 +228,104 @@ func lineDirectiveFile(t *testing.T, rel string, src []byte) string {
 	last := file.Decls[len(file.Decls)-1]
 
 	return filepath.ToSlash(filepath.Clean(fset.PositionFor(last.Pos(), true).Filename))
+}
+
+// wantMigrateCalls is migrate's production calls, as migrateCalls lists them.
+var wantMigrateCalls = []string{"ClaimController: openMode{}", "openDir: mode"}
+
+// migrateCalls lists every call of a method named migrate in the sources under
+// internal/state, as "<enclosing function>: <its mode argument>", where the
+// argument is the bare identifier it names, `openMode{}` for an empty mode
+// literal, or `other` for anything else, sorted.
+func migrateCalls(t *testing.T, sources map[string][]byte) []string {
+	t.Helper()
+
+	fset := token.NewFileSet()
+
+	var calls []string
+
+	for rel, body := range sources {
+		if filepath.ToSlash(filepath.Dir(rel)) != "internal/state" {
+			continue
+		}
+
+		file, err := parser.ParseFile(fset, rel, body, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", rel, err)
+		}
+
+		for _, decl := range file.Decls {
+			within := ""
+			if fd, ok := decl.(*ast.FuncDecl); ok {
+				within = fd.Name.Name
+			}
+
+			ast.Inspect(decl, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+
+				sel, ok := call.Fun.(*ast.SelectorExpr)
+				if !ok || sel.Sel.Name != "migrate" {
+					return true
+				}
+
+				arg := "other"
+
+				if len(call.Args) == 2 {
+					switch a := ast.Unparen(call.Args[1]).(type) {
+					case *ast.Ident:
+						arg = a.Name
+					case *ast.CompositeLit:
+						if id, ok := a.Type.(*ast.Ident); ok && id.Name == "openMode" && len(a.Elts) == 0 {
+							arg = "openMode{}"
+						}
+					}
+				}
+
+				calls = append(calls, within+": "+arg)
+
+				return true
+			})
+		}
+	}
+
+	slices.Sort(calls)
+
+	return calls
+}
+
+// THE CALL SCAN TELLS A PROMOTION GIVEN A KEPT MODE FROM ONE GIVEN AN EMPTY ONE.
+func TestTheMigrateCallScanSeesAKeptMode(t *testing.T) {
+	t.Parallel()
+
+	permitted := []byte(`package state
+
+func openDir() { moved, err := db.migrate(startupCtx, mode) }
+
+func (db *DB) ClaimController() { promoted, err := db.migrate(ctx, openMode{}) }
+`)
+
+	if calls := migrateCalls(t, map[string][]byte{budgetDeclaration: permitted}); !slices.Equal(calls,
+		wantMigrateCalls) {
+		t.Errorf("the permitted calls scan as %v, want %v", calls, wantMigrateCalls)
+	}
+
+	for name, src := range map[string]string{
+		"a kept mode at promotion": "package state\n\nfunc openDir() { db.migrate(ctx, mode) }\n\n" +
+			"func (db *DB) ClaimController() { db.migrate(ctx, db.openedWith) }\n",
+		"a bounded mode at promotion": "package state\n\nfunc openDir() { db.migrate(ctx, mode) }\n\n" +
+			"func (db *DB) ClaimController() { db.migrate(ctx, openMode{schemaThrough: 3}) }\n",
+		"a third call": "package state\n\nfunc openDir() { db.migrate(ctx, mode) }\n\n" +
+			"func (db *DB) ClaimController() { db.migrate(ctx, openMode{}) }\n\n" +
+			"func elsewhere() { db.migrate(ctx, openMode{}) }\n",
+	} {
+		if calls := migrateCalls(t, map[string][]byte{budgetDeclaration: []byte(src)}); slices.Equal(calls,
+			wantMigrateCalls) {
+			t.Errorf("%s scans as the permitted calls %v", name, calls)
+		}
+	}
 }
 
 // guardedSources is every non-test file that imports this package, by
