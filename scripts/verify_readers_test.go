@@ -561,6 +561,8 @@ func TestTheRepositorysReadersAreSelected(t *testing.T) {
 	// of the declaration, since one file of it selecting the package proves
 	// nothing of the rest. A failure prints the lines to add.
 	t.Run("every literal read", func(t *testing.T) {
+		t.Parallel()
+
 		// THE WALK FINDS WHAT IT IS FOR, or every read passes for want of any: a
 		// read across packages by "..", and one into a package nested inside the
 		// reader's.
@@ -614,6 +616,8 @@ func TestTheRepositorysReadersAreSelected(t *testing.T) {
 	// declaration; and a fixture under a package nested in scripts selects
 	// scripts, whose test compares it.
 	t.Run("the change that broke main", func(t *testing.T) {
+		t.Parallel()
+
 		for _, want := range breaking {
 			if !slices.Contains(selected[want[0]], want[1]) {
 				t.Errorf("a change to %s does not select %s; it selects %v", want[0], want[1], selected[want[0]])
@@ -624,6 +628,8 @@ func TestTheRepositorysReadersAreSelected(t *testing.T) {
 	// EVERY PATH scripts/mknotices's TESTS READ THROUGH copies.json SELECTS IT: a
 	// path no parser sees, which its tests stat and the notices are written from.
 	t.Run("every path copies.json names", func(t *testing.T) {
+		t.Parallel()
+
 		if len(copied) == 0 {
 			t.Fatal("copies.json names no path")
 		}
