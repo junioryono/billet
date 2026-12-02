@@ -44,7 +44,7 @@ const (
 	// defaultAgentState is where the agent's hooks record its state (agentReport).
 	defaultAgentState = "/run/billet/agent"
 	// agentStartBound bounds the tmux calls a start makes.
-	agentStartBound = 30 * time.Second
+	agentStartBound = time.Minute
 	// agentPath is the agent's PATH, the terminal's (guestattach).
 	agentPath = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 )
@@ -222,12 +222,13 @@ func scatterPID(ctx context.Context, dir string) (string, error) {
 
 // forkThrowaways forks n processes that exit at once, each taking the next pid.
 func forkThrowaways(ctx context.Context, n int) error {
+	// EACH REAPED AS IT GOES, so the unit's task limit never holds more than one of them.
 	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", `i=0
 while [ "$i" -lt "$1" ]; do
 	: &
+	wait "$!"
 	i=$((i + 1))
-done
-wait`, "billet-scatter", strconv.Itoa(n))
+done`, "billet-scatter", strconv.Itoa(n))
 	cmd.Env = []string{"PATH=/usr/bin:/bin"}
 
 	if err := cmd.Run(); err != nil {
@@ -437,6 +438,65 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 		return err
 	}
 
+	// A PID OF ITS OWN: Claude Code names a live session's files in the shared home by its
+	// pid, and forks of one golden would otherwise start their agents at the same one and
+	// share those files. Bounded on its own, and a failure is said and the agent still
+	// starts.
+	scatterCtx, cancelScatter := context.WithTimeout(ctx, scatterBound)
+	how, err := scatterPID(scatterCtx, procSysKernel)
+
+	cancelScatter()
+
+	if err != nil {
+		_, _ = fmt.Fprintf(env.Stderr, "the agent's pid is not scattered, so it may share a session file with "+
+			"another workspace's: %v\n", err)
+	} else {
+		_, _ = fmt.Fprintf(env.Stdout, "scattered the agent's pid by %s\n", how)
+	}
+
+	if err := startAgentSession(ctx, c, account, environment); err != nil {
+		return err
+	}
+
+	// STILL RUNNING A MOMENT LATER, OR ASKED THE OTHER WAY ONCE: a conversation begun
+	// under an id an earlier start of this workspace already began, or resumed under one
+	// never written, ends the agent at once and its session with it. The same id is asked
+	// the other way, never another, and a session that ends again is said, not reported
+	// started.
+	alive, err := agentStaysUp(ctx, c, account, environment)
+	if err == nil && !alive && c.conversation != "" {
+		c.resume = !c.resume
+		_, _ = fmt.Fprintf(env.Stderr, "the agent ended as it started; asking conversation %s the other way\n",
+			c.conversation)
+
+		if err = startAgentSession(ctx, c, account, environment); err == nil {
+			alive, err = agentStaysUp(ctx, c, account, environment)
+		}
+	}
+
+	switch {
+	case err != nil:
+		return err
+	case !alive:
+		return errors.New("the agent's session ended as it started")
+	}
+
+	_, _ = fmt.Fprintf(env.Stdout, "started the agent in tmux session %s, in %s\n", agentSession, c.checkout)
+
+	return nil
+}
+
+// agentWatch is how long a started agent must stay up to be reported started, and how
+// often its session is asked.
+const (
+	agentWatch      = 10 * time.Second
+	agentWatchEvery = 500 * time.Millisecond
+	// scatterBound bounds the pid's scatter inside the start's own bound.
+	scatterBound = 15 * time.Second
+)
+
+// startAgentSession starts the agent's tmux session, through the prelude, as the account.
+func startAgentSession(ctx context.Context, c agentStartConfig, account agentUser, environment []string) error {
 	// UMASK 077, so whatever the agent writes, into its home or anywhere, is its account's
 	// alone: on a home whose server forces one owner for every file, that ownership and
 	// the mode are all that keep it the owner's (#1176).
@@ -445,16 +505,6 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 	// the session, and give the agent that server's environment and umask, not this one's.
 	shellArgs := append([]string{"-c", agentPrelude, "billet-agent", c.codexShared(), c.codexHome(account), c.tmux,
 		"-S", c.socket(), "new-session", "-d", "-s", agentSession, "-c", c.checkout, "--"}, c.argv()...)
-
-	// A PID OF ITS OWN: Claude Code names a live session's files in the shared home by its
-	// pid, and forks of one golden would otherwise start their agents at the same one and
-	// share those files. A failure is said and the agent still starts.
-	if how, err := scatterPID(ctx, procSysKernel); err != nil {
-		_, _ = fmt.Fprintf(env.Stderr, "the agent's pid is not scattered, so it may share a session file with "+
-			"another workspace's: %v\n", err)
-	} else {
-		_, _ = fmt.Fprintf(env.Stdout, "scattered the agent's pid by %s\n", how)
-	}
 
 	cmd := exec.CommandContext(ctx, "/bin/sh", shellArgs...)
 	cmd.Dir = c.checkout
@@ -467,9 +517,30 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 		return fmt.Errorf("start the agent's tmux session: %w", err)
 	}
 
-	_, _ = fmt.Fprintf(env.Stdout, "started the agent in tmux session %s, in %s\n", agentSession, c.checkout)
-
 	return nil
+}
+
+// agentStaysUp reports whether the agent's session is still there after agentWatch,
+// asked every agentWatchEvery: false as soon as it is gone, an error when it cannot tell.
+func agentStaysUp(ctx context.Context, c agentStartConfig, account agentUser, environment []string) (bool, error) {
+	deadline := time.Now().Add(agentWatch)
+
+	for {
+		running, err := agentRunning(ctx, c, account, environment)
+		if err != nil || !running {
+			return false, err
+		}
+
+		if !time.Now().Before(deadline) {
+			return true, nil
+		}
+
+		select {
+		case <-ctx.Done():
+			return false, fmt.Errorf("could not tell whether the agent stayed up: %w", ctx.Err())
+		case <-time.After(agentWatchEvery):
+		}
+	}
 }
 
 // agentRunning reports whether the agent's tmux session is there, asked as the account

@@ -543,16 +543,25 @@ func TestAKernelWithoutNsLastPIDIsScatteredByForks(t *testing.T) {
 		return before, next(t), took
 	}
 
-	before, after, _ := scatter(t, 600)
-	if moved := after - before; moved < 600 && moved > 0 {
-		t.Errorf("the next pid moved %d after 600 throwaway processes, want at least 600", moved)
+	// THE NEXT PID MOVES BY AT LEAST THE COUNT DRAWN (other processes can only move it
+	// further; a pid space that wrapped meanwhile proves nothing either way).
+	moved := func(count uint16) int {
+		before, after, _ := scatter(t, count)
+		if after < before {
+			t.Skipf("the pid space wrapped between %d and %d", before, after)
+		}
+
+		return after - before
 	}
 
-	_, first, _ := scatter(t, 100)
-	_, second, _ := scatter(t, 1000)
+	if got := moved(600); got < 600 {
+		t.Errorf("the next pid moved %d after 600 throwaway processes, want at least 600", got)
+	}
 
-	if first == second {
-		t.Errorf("two starts drawing different counts ended at the same pid %d", first)
+	// TWO STARTS DRAWING DIFFERENT COUNTS MOVE BY DIFFERENT AMOUNTS: the drawn count, not a
+	// constant, is what is forked.
+	if small, large := moved(100), moved(1000); large-small < 800 {
+		t.Errorf("drawing 100 moved the next pid %d and drawing 1000 moved it %d", small, large)
 	}
 
 	// THE MOST IT FORKS, BOUNDED: a failure guard on time, never a condition.
@@ -578,7 +587,8 @@ func TestTheAgentsStartScattersItsPIDFirst(t *testing.T) {
 
 	body, _, _ = strings.Cut(body, "\n}\n")
 
-	scatter, start := strings.Index(body, "scatterPID(ctx, procSysKernel)"), strings.Index(body, `exec.CommandContext(ctx, "/bin/sh"`)
+	scatter, start := strings.Index(body, "scatterPID(scatterCtx, procSysKernel)"),
+		strings.Index(body, "startAgentSession(ctx, c, account, environment)")
 	if scatter < 0 || start < 0 || scatter > start {
 		t.Errorf("agentStart does not scatter its pid before it starts the agent (at %d, start at %d)", scatter, start)
 	}
