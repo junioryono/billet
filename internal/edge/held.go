@@ -153,10 +153,9 @@ func (s *Server) reconcileHeld(ctx context.Context, src heldSource, now time.Tim
 ) ([]string, bool) {
 	size = max(size, 1)
 	batchFailed := false
-	// left is what the tick answers having read up to ids[next], with the row at
-	// slow, if any, behind the rest.
-	left := func(next int, slow []string) []string {
-		return append(append([]string(nil), ids[next:]...), slow...)
+	// left is what the tick answers having read up to ids[next].
+	left := func(next int) []string {
+		return append([]string(nil), ids[next:]...)
 	}
 	// row reads one id; it answers whether the tick goes on.
 	row := func(at int) bool {
@@ -179,7 +178,7 @@ func (s *Server) reconcileHeld(ctx context.Context, src heldSource, now time.Tim
 
 	for start := 0; start < len(ids); start += size {
 		if ctx.Err() != nil {
-			return left(start, nil), batchFailed
+			return left(start), batchFailed
 		}
 		batch := ids[start:min(start+size, len(ids))]
 
@@ -189,7 +188,7 @@ func (s *Server) reconcileHeld(ctx context.Context, src heldSource, now time.Tim
 			case err != nil && ctx.Err() != nil:
 				// A BATCH THAT FAILED AS THE PHASE ENDED FAILED STILL: the pass reads its
 				// rows next, rather than try the same batch on every tick.
-				return left(start, nil), true
+				return left(start), true
 			case err == nil:
 				for _, id := range batch {
 					if !standing[id] {
@@ -208,11 +207,11 @@ func (s *Server) reconcileHeld(ctx context.Context, src heldSource, now time.Tim
 		// any batch once one failed.
 		for at := start; at < start+len(batch); at++ {
 			if ctx.Err() != nil {
-				return left(at, nil), batchFailed
+				return left(at), batchFailed
 			}
 			if !row(at) {
 				if ctx.Err() != nil {
-					return left(at, nil), batchFailed
+					return left(at), batchFailed
 				}
 				s.opts.Log.Warn("a " + src.what + " in use took too long to read; the others go first")
 

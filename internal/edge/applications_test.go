@@ -864,7 +864,8 @@ func TestTheIDsATickLeftUnreadAreReadFirstNext(t *testing.T) {
 		if len(ids) > 64 {
 			return errors.New("canceling statement due to statement timeout")
 		}
-		if answeredThisTick++; answeredThisTick == 5 {
+		answeredThisTick++
+		if answeredThisTick == 5 {
 			cut()
 		}
 
