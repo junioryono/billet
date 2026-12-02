@@ -179,6 +179,10 @@ func (i *Issuer) Name() string { return i.cfg.Issuer }
 // CanSignIn says the issuer was given a client to sign people in through.
 func (i *Issuer) CanSignIn() bool { return i.cfg.ClientID != "" }
 
+// Audience is the audience a bearer or an assertion of this issuer must hold
+// for the edge to take it.
+func (i *Issuer) Audience() string { return i.cfg.Audience }
+
 // IssuerOf is the iss a token claims, read without verifying anything, so the
 // edge can choose which configured issuer to ask. A token too large, or not
 // three base64url parts whose middle names an issuer, claims nothing.
@@ -325,6 +329,39 @@ func numericTime(v any) (time.Time, bool) {
 }
 
 // audienceHolds says aud, a string or a list of strings, names want.
+// AudienceOf says whether a JWT's aud holds want, read WITHOUT VERIFYING it, by the
+// rule Verify judges an audience by: what a guest should not be handed is what the
+// edge would take, whether or not its signature holds. readable is false for a
+// value that is no JWT, or one whose aud is absent or neither a string nor a list,
+// which the caller treats as could-not-tell.
+func AudienceOf(raw, want string) (holds, readable bool) {
+	if len(raw) > maxTokenBytes {
+		return false, false
+	}
+
+	parts := strings.Split(raw, ".")
+	if len(parts) != 3 {
+		return false, false
+	}
+
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return false, false
+	}
+
+	var claims map[string]any
+	if json.Unmarshal(payload, &claims) != nil {
+		return false, false
+	}
+
+	switch claims["aud"].(type) {
+	case string, []any:
+		return audienceHolds(claims["aud"], want), true
+	}
+
+	return false, false
+}
+
 func audienceHolds(aud any, want string) bool {
 	switch a := aud.(type) {
 	case string:

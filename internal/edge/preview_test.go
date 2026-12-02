@@ -1,12 +1,14 @@
 package edge
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/base64"
 	"errors"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -648,6 +650,17 @@ func TestBilletsCredentialsNeverReachAGuest(t *testing.T) {
 		"a trusted issuer's token folded before a space": {[]string{"Bearer app-token-123, " + issuerToken + " , Basic eA=="}, false},
 		"a whole key as a quoted parameter":              {[]string{`Digest username="bak_` + strings.Repeat("A", 43) + `"`}, false},
 		"a trusted issuer's token under another scheme":  {[]string{"DPoP " + issuerToken}, false},
+		// AN ISSUER'S TOKEN IS THE EDGE'S BY ITS AUDIENCE (ADR-045): one for the edge's
+		// own audience is dropped, one whose audience cannot be read is too, and one
+		// for the application's own client reaches its guest.
+		"a trusted issuer's token for the edge's audience": {[]string{"Bearer " +
+			unsignedToken(`{"iss":"https://idp.example.com","aud":"billet-edge"}`)}, false},
+		"a trusted issuer's token naming the edge among its audiences": {[]string{"Bearer " +
+			unsignedToken(`{"iss":"https://idp.example.com","aud":["app","billet-edge"]}`)}, false},
+		"the application's own token from the same issuer": {[]string{"Bearer " +
+			unsignedToken(`{"iss":"https://idp.example.com","aud":"the-application"}`)}, true},
+		"the application's own token, among its audiences": {[]string{"Bearer " +
+			unsignedToken(`{"iss":"https://idp.example.com","aud":["the-application","its-api"]}`)}, true},
 		"a trusted issuer's token folded with no scheme": {[]string{"Bearer app-token-123, " + issuerToken}, false},
 		"a billet token in a second field":               {[]string{"Bearer app-token-123", "Bearer bat_abcdef"}, false},
 	} {
@@ -2605,5 +2618,129 @@ func TestALinkedIssuersPersonOpensTheirOwnPreview(t *testing.T) {
 	got := pr.at(http.MethodGet, host, "/page", func(req *http.Request) { req.AddCookie(cookie) })
 	if got.Code != http.StatusOK || got.Body.String() != "guest /page" {
 		t.Fatalf("a linked owner's preview answered %d %q, want the guest's page", got.Code, got.Body)
+	}
+}
+
+// breachCounts is a PreviewObserver that counts each reason it is told.
+type breachCounts struct {
+	mu     sync.Mutex
+	counts map[string]int
+}
+
+func (b *breachCounts) PreviewStripped(reason string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	b.counts[reason]++
+}
+
+func (b *breachCounts) snapshot() map[string]int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return maps.Clone(b.counts)
+}
+
+// lockedLog is a log a test reads while the edge writes it.
+type lockedLog struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *lockedLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	return l.buf.Write(p)
+}
+
+func (l *lockedLog) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	return l.buf.String()
+}
+
+// A BREACH OF THE PREVIEW CONTRACT IS COUNTED AND SAID (ADR-045): what a front end
+// covering the preview domain adds (Cloudflare Access's fields and cookies, a
+// configured issuer's assertion, a trusted issuer's token for the edge's audience)
+// is counted by reason at every request and warned of once a binding, naming the
+// fields and never their values; what an application or a client put there itself
+// is neither, and the request is served either way.
+func TestABreachOfThePreviewContractIsCountedAndSaid(t *testing.T) {
+	t.Parallel()
+
+	pr := newPreviewRig(t)
+	counts := &breachCounts{counts: map[string]int{}}
+	logs := &lockedLog{}
+	pr.srv.opts.Previews.Observer = counts
+	pr.srv.opts.Log = slog.New(slog.NewTextHandler(logs, nil))
+	pr.srv.opts.Issuers = append(slices.Clone(pr.srv.opts.Issuers), Issuer{Route: "iap",
+		Verifier: pr.issuer, Assertion: &AssertionSource{Header: "X-Goog-Iap-Jwt-Assertion",
+			Cookie: "GCP_IAP_UID"}})
+	b := pr.signIn()
+	cookie := pr.openPreview(b)
+	host := previewHostOf(3000, aWorkspace)
+
+	// THE APPLICATION'S OWN: its token from the same issuer for its own client, its
+	// cookies, and a key its client chose to send.
+	own := pr.at(http.MethodGet, host, "/own", func(req *http.Request) {
+		req.AddCookie(cookie)
+		req.AddCookie(&http.Cookie{Name: "app", Value: "mine"})
+		req.Header.Set("Authorization", "Bearer "+
+			unsignedToken(`{"iss":"https://idp.example.com","aud":"the-application"}`))
+		req.Header.Set("X-Api-Key", "bak_"+strings.Repeat("Q", 43))
+		req.Header.Set("X-Original-Authorization", "Bearer bat_"+strings.Repeat("Z", 43))
+	})
+	if own.Code != http.StatusOK || len(counts.snapshot()) != 0 || strings.Contains(logs.String(), "ADR-045") {
+		t.Fatalf("the application's own request answered %d, counted %v, and logged %q; want served, none "+
+			"counted and nothing said", own.Code, counts.snapshot(), logs.String())
+	}
+
+	const secret = "front-door-secret-value"
+	breach := func(req *http.Request) {
+		req.AddCookie(cookie)
+		req.AddCookie(&http.Cookie{Name: "GCP_IAP_UID", Value: secret})
+		req.AddCookie(&http.Cookie{Name: "CF_Authorization", Value: secret})
+		req.Header.Set("Cf-Access-Jwt-Assertion", secret)
+		req.Header.Set("X-Goog-Iap-Jwt-Assertion", secret)
+		req.Header.Set("Authorization", "Bearer "+
+			unsignedToken(`{"iss":"https://idp.example.com","aud":"billet-edge","s":"`+secret+`"}`))
+	}
+	for range 2 {
+		if got := pr.at(http.MethodGet, host, "/breach", breach); got.Code != http.StatusOK {
+			t.Fatalf("a breaching request answered %d: %s; want it served, stripped", got.Code, got.Body)
+		}
+	}
+
+	want := map[string]int{BreachCloudflareAccess: 2, BreachAssertion: 2, BreachIssuerToken: 2}
+	if got := counts.snapshot(); !maps.Equal(got, want) {
+		t.Errorf("two breaching requests counted %v; want %v", got, want)
+	}
+
+	said := logs.String()
+	if n := strings.Count(said, "ADR-045"); n != 1 {
+		t.Errorf("two breaching requests of one binding warned %d times; want once: %q", n, said)
+	}
+	for _, field := range []string{"Cf-Access-Jwt-Assertion", "X-Goog-Iap-Jwt-Assertion", "cookie GCP_IAP_UID",
+		"cookie CF_Authorization", "Authorization", aWorkspace} {
+		if !strings.Contains(said, field) {
+			t.Errorf("the warning does not name %q: %q", field, said)
+		}
+	}
+	if strings.Contains(said, secret) {
+		t.Errorf("the warning quotes what a field held: %q", said)
+	}
+
+	// THE GUEST WAS SENT NONE OF IT.
+	pr.guest.mu.Lock()
+	last := pr.guest.reqs[len(pr.guest.reqs)-1]
+	pr.guest.mu.Unlock()
+	for name, values := range last.Header {
+		for _, v := range values {
+			if strings.Contains(v, secret) {
+				t.Errorf("the guest was sent %s holding a front end's value", name)
+			}
+		}
 	}
 }

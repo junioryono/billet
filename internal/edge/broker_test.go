@@ -83,7 +83,11 @@ func TestAnApplicationsSignInIsBrokeredToItsCallback(t *testing.T) {
 		t.Error("the start's redirect may send the preview's URL as a referrer")
 	}
 
-	answer := BrokerCallbackPath + "?" + url.Values{"code": {"provider-code"}, "state": {ticket}}.Encode()
+	// THE CODE FLOW'S ANSWER AND NOTHING ELSE (ADR-045): a token in the query, or a
+	// parameter the code flow does not define, never reaches the guest's callback.
+	answer := BrokerCallbackPath + "?" + url.Values{"code": {"provider-code"}, "state": {ticket},
+		"iss": {"https://provider.example"}, "access_token": {"provider-token"}, "id_token": {"a.b.c"},
+		"session_state": {"s"}}.Encode()
 
 	back := pr.do(http.MethodGet, answer, b.send)
 	if back.Code != http.StatusSeeOther {
@@ -98,6 +102,9 @@ func TestAnApplicationsSignInIsBrokeredToItsCallback(t *testing.T) {
 	if got.Scheme+"://"+got.Host != "https://"+previewHostOf(3000, aWorkspace) || got.Path != "/auth/callback" ||
 		got.Query().Get("code") != "provider-code" || got.Query().Get("state") != "app-state" {
 		t.Fatalf("the callback forwarded to %q, want the application's callback with its own state", got)
+	}
+	if forwarded := got.Query(); forwarded.Get("iss") != "https://provider.example" || len(forwarded) != 3 {
+		t.Errorf("the callback forwarded %v; want code, state and iss alone", forwarded)
 	}
 
 	// ONCE: the ticket is spent.

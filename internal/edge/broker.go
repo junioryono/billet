@@ -392,9 +392,13 @@ func (s *Server) brokerCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// THE CODE FLOW'S ANSWER AND NOTHING ELSE (#1118, ADR-045): a provider that
+	// answers with a token in the query, or any parameter the authorization code
+	// flow does not define, never puts it in a guest's request target. The
+	// application's state is its own, set below from the ticket.
 	forward := url.Values{}
-	for k, vs := range q {
-		if k != "state" {
+	for _, k := range brokeredParameters {
+		if vs, ok := q[k]; ok {
 			forward[k] = vs
 		}
 	}
@@ -410,6 +414,11 @@ func (s *Server) brokerCallback(w http.ResponseWriter, r *http.Request) {
 
 	http.Redirect(w, r, to, http.StatusSeeOther)
 }
+
+// brokeredParameters are what a provider's answer to the code flow carries to an
+// application's callback (RFC 6749 section 4.1.2 and 4.1.2.1, and RFC 9207's iss),
+// besides the state the edge sets from the ticket.
+var brokeredParameters = []string{"code", "error", "error_description", "error_uri", "iss"}
 
 // reserveTicket takes a place for one more of parent's tickets, false when parent's or
 // every session's are at their bound.

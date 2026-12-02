@@ -823,3 +823,33 @@ func TestEachKeyOfASetIsUsableIgnoredOrMalformed(t *testing.T) {
 		}
 	}
 }
+
+// AN AUDIENCE IS READ AS VERIFY JUDGES ONE, WITHOUT VERIFYING: a string or a list
+// holding the audience holds it, one naming another does not, and a value with no
+// audience, one of another shape, or no JWT at all cannot be read.
+func TestAnAudienceIsReadAsVerifyJudgesOne(t *testing.T) {
+	t.Parallel()
+
+	jwt := func(payload string) string {
+		enc := base64.RawURLEncoding
+
+		return enc.EncodeToString([]byte(`{"alg":"RS256"}`)) + "." + enc.EncodeToString([]byte(payload)) + ".sig"
+	}
+	for _, c := range []struct {
+		raw             string
+		holds, readable bool
+	}{
+		{jwt(`{"aud":"edge"}`), true, true},
+		{jwt(`{"aud":["app","edge"]}`), true, true},
+		{jwt(`{"aud":"app"}`), false, true},
+		{jwt(`{"aud":["app",7]}`), false, true},
+		{jwt(`{"iss":"x"}`), false, false},
+		{jwt(`{"aud":7}`), false, false},
+		{"not.a-jwt", false, false},
+		{"bat_" + strings.Repeat("A", 43), false, false},
+	} {
+		if holds, readable := AudienceOf(c.raw, "edge"); holds != c.holds || readable != c.readable {
+			t.Errorf("AudienceOf(%.40q) = %t, %t; want %t, %t", c.raw, holds, readable, c.holds, c.readable)
+		}
+	}
+}

@@ -73,6 +73,9 @@ type PreviewOptions struct {
 	Parse  func(host string) (port uint16, workspace string, ok bool)
 	Origin func(port uint16, workspace string) string
 	Source PreviewSource
+	// Observer is told of each breach of the preview contract a request showed
+	// (ADR-045); nil counts none.
+	Observer PreviewObserver
 }
 
 // The preview's bounds.
@@ -169,6 +172,10 @@ type previewBinding struct {
 	// conns is a place for each stream the binding holds open, an upgraded one's
 	// included, which the transport stops counting once it hands it over.
 	conns chan struct{}
+	// breachWarned says a breach of the preview contract was logged for this
+	// binding: once a binding, so a front end covering the preview domain is said
+	// without a line a request.
+	breachWarned atomic.Bool
 }
 
 // previews is the edge's preview state, on its own lock.
@@ -991,7 +998,7 @@ func (w *previewWriter) endWith(ctx context.Context) func() {
 // previewProxy is the reverse proxy a request is sent to its guest through.
 func (s *Server) previewProxy(b *previewBinding) *httputil.ReverseProxy {
 	return &httputil.ReverseProxy{
-		Rewrite:        s.rewritePreview,
+		Rewrite:        func(pr *httputil.ProxyRequest) { s.rewritePreview(pr, b) },
 		Transport:      b.transport,
 		FlushInterval:  -1,
 		ModifyResponse: modifyPreviewResponse,
@@ -1008,7 +1015,7 @@ func (s *Server) previewProxy(b *previewBinding) *httputil.ReverseProxy {
 // sent, but billet's own cookies and credentials, and a front end's, taken out (ADR-040),
 // and forwarding headers written fresh from what the edge knows. The Host is the
 // preview's, as the browser wrote it.
-func (s *Server) rewritePreview(pr *httputil.ProxyRequest) {
+func (s *Server) rewritePreview(pr *httputil.ProxyRequest, b *previewBinding) {
 	// ONE AUTHORITY FOR THE TRANSPORT, whatever port the browser wrote, so a binding's
 	// connections are counted together; the guest is sent the Host the browser wrote.
 	pr.Out.URL.Scheme = "http"
@@ -1033,6 +1040,9 @@ func (s *Server) rewritePreview(pr *httputil.ProxyRequest) {
 	}))
 
 	h := pr.Out.Header
+	// A BREACH OF THE PREVIEW CONTRACT IS COUNTED AND SAID, read before anything is
+	// taken out (ADR-045): the request is still served, stripped.
+	s.reportBreaches(h, b)
 	webauth.StripCookies(h)
 	webauth.StripFrontDoor(h)
 	s.stripAssertions(h)
@@ -1059,6 +1069,102 @@ func (s *Server) rewritePreview(pr *httputil.ProxyRequest) {
 	}
 
 	h.Set("X-Forwarded-Proto", proto)
+}
+
+// The reasons a preview request is counted as breaching the preview contract
+// (ADR-045): what a front end covering the preview domain adds, which the edge took
+// out before the guest was sent the request.
+const (
+	BreachCloudflareAccess = "cloudflare_access"
+	BreachAssertion        = "assertion"
+	BreachIssuerToken      = "issuer_token"
+)
+
+// PreviewBreaches is every reason a breach is counted by, for a counter to report
+// from the start.
+func PreviewBreaches() []string {
+	return []string{BreachAssertion, BreachCloudflareAccess, BreachIssuerToken}
+}
+
+// PreviewObserver is told of each breach of the preview contract a request showed,
+// by reason; internal/metrics satisfies it without importing the edge.
+type PreviewObserver interface {
+	PreviewStripped(reason string)
+}
+
+// reportBreaches counts what h carries that a front end covering the preview domain
+// adds, and warns once for b, naming the fields and cookies, never what they hold.
+func (s *Server) reportBreaches(h http.Header, b *previewBinding) {
+	var reasons, names []string
+	add := func(reason, name string) {
+		if !slices.Contains(reasons, reason) {
+			reasons = append(reasons, reason)
+		}
+		if !slices.Contains(names, name) {
+			names = append(names, name)
+		}
+	}
+
+	cookies := cookieNames(h)
+	for name := range h {
+		canonical := http.CanonicalHeaderKey(name)
+		for _, prefix := range webauth.FrontDoorHeaderPrefixes {
+			if strings.HasPrefix(canonical, prefix) {
+				add(BreachCloudflareAccess, canonical)
+			}
+		}
+		if strings.Contains(strings.ToLower(canonical), "authorization") {
+			if _, issued := s.credentialIn(h.Values(name)); issued {
+				add(BreachIssuerToken, canonical)
+			}
+		}
+	}
+	for _, c := range webauth.FrontDoorCookies {
+		if slices.Contains(cookies, c) {
+			add(BreachCloudflareAccess, "cookie "+c)
+		}
+	}
+	for _, issuer := range s.opts.Issuers {
+		a := issuer.Assertion
+		if a == nil {
+			continue
+		}
+		if a.Header != "" && len(h.Values(a.Header)) > 0 {
+			add(BreachAssertion, http.CanonicalHeaderKey(a.Header))
+		}
+		if a.Cookie != "" && slices.Contains(cookies, a.Cookie) {
+			add(BreachAssertion, "cookie "+a.Cookie)
+		}
+	}
+
+	if len(reasons) == 0 {
+		return
+	}
+	if o := s.opts.Previews.Observer; o != nil {
+		for _, r := range reasons {
+			o.PreviewStripped(r)
+		}
+	}
+	if b != nil && b.breachWarned.CompareAndSwap(false, true) {
+		s.opts.Log.Warn("a preview request carried what a front end adds; it was taken out before the guest "+
+			"was sent the request, and the preview contract is not kept: no identity front end may cover the "+
+			"preview domain (ADR-045)", "workspace", b.target.Workspace, "fields", strings.Join(names, ", "))
+	}
+}
+
+// cookieNames is the name of every cookie h carries, as dropCookies reads one.
+func cookieNames(h http.Header) []string {
+	var names []string
+	for _, line := range h.Values("Cookie") {
+		for _, cookie := range strings.Split(line, ";") {
+			name, _, _ := strings.Cut(strings.TrimSpace(cookie), "=")
+			if name = strings.Trim(name, " \t"); name != "" {
+				names = append(names, name)
+			}
+		}
+	}
+
+	return names
 }
 
 // stripAssertions takes out the header and the cookie each configured issuer reads
@@ -1218,10 +1324,18 @@ func startsBilletToken(credential string) bool {
 // password each; and a value a hop folded from two fields is read as each. Anything else
 // is the application's, and is forwarded.
 func (s *Server) billetCredential(values []string) bool {
+	minted, issued := s.credentialIn(values)
+
+	return minted || issued
+}
+
+// credentialIn is billetCredential's reading, saying which it found: a credential of
+// billet's own minting, or a trusted issuer's token for the edge's audience.
+func (s *Server) credentialIn(values []string) (minted, issued bool) {
 	var parts []string
 	for _, v := range values {
 		if holdsBilletToken(v) {
-			return true
+			return true, false
 		}
 		parts = append(parts, strings.Split(v, ",")...)
 	}
@@ -1238,8 +1352,11 @@ func (s *Server) billetCredential(values []string) bool {
 		// A BILLET TOKEN IS BILLET'S UNDER ANY SCHEME, or none: the edge accepts it only as a
 		// bearer token, and a guest is sent it under no other either. So is a trusted
 		// issuer's token, which the edge accepts as a bearer token and a guest could replay.
-		if startsBilletToken(credential) || s.trustedIssuerToken(credential) {
-			return true
+		if startsBilletToken(credential) {
+			return true, false
+		}
+		if s.trustedIssuerToken(credential) {
+			return false, true
 		}
 
 		// A BASIC CREDENTIAL IS READ AS WHAT IT ENCODES: a key given as its user or its
@@ -1251,26 +1368,38 @@ func (s *Server) billetCredential(values []string) bool {
 				continue
 			}
 			user, password, _ := strings.Cut(decoded, ":")
-			if holdsBilletToken(decoded) ||
-				s.trustedIssuerToken(user) || s.trustedIssuerToken(password) {
-				return true
+			if holdsBilletToken(decoded) {
+				return true, false
+			}
+			if s.trustedIssuerToken(user) || s.trustedIssuerToken(password) {
+				return false, true
 			}
 		}
 	}
 
-	return false
+	return false, false
 }
 
 // trustedIssuerToken says a credential is a token naming an issuer this control
 // plane trusts.
+//
+// ONLY ONE FOR THE EDGE'S OWN AUDIENCE (#1118, ADR-045), read unverified by the
+// audience the issuer's verifier takes: an application signing its people in at
+// the same identity provider holds a token for its own client, which the edge
+// would refuse, and its guest is handed it. One whose audience cannot be read is
+// could-not-tell, and is the edge's.
 func (s *Server) trustedIssuerToken(credential string) bool {
 	iss, ok := oidc.IssuerOf(credential)
 	if !ok {
 		return false
 	}
-	_, trusted := s.issuerNamed(iss)
+	issuer, trusted := s.issuerNamed(iss)
+	if !trusted {
+		return false
+	}
+	holds, readable := oidc.AudienceOf(credential, issuer.Verifier.Audience())
 
-	return trusted
+	return holds || !readable
 }
 
 // modifyPreviewResponse is a guest's answer as a browser is sent it: kept out of every

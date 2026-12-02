@@ -49,6 +49,7 @@ adr-041-workspaces-for-their-owners
 adr-042-browser-engine
 adr-043-workspace-secrets
 adr-044-applications
+adr-045-preview-contract
 ```
 
 | Record | Decides |
@@ -97,3 +98,4 @@ adr-044-applications
 | [ADR-042](adr-042-browser-engine.md) | why every browser feature runs one engine in the guest, reached over four vsock ports and started only on a fork made unique; why its identity is applied by Chrome's own switches and verified from a page, never emulated, headful on Xvfb so the user agent is Chrome's own; why CDP is Chrome's own port behind the engine's proxy; and why a profile is packed by allowlist under a policy that stores no password or autofill entry |
 | [ADR-043](adr-043-workspace-secrets.md) | why workspace secrets are one store whose names and paths are declared in billet by someone proved to write the scope, a narrower scope winning by name; what is refused whoever declares; why each value is sealed through billet's one sealing for its declaration and version, before the ledger's transaction and recorded only if nothing moved; and why delivery goes through the workspace's one delivery stage, never MMDS |
 | [ADR-044](adr-044-applications.md) | why a program that calls the API is a principal of its own, registered by an operator and owned by a served account by GitHub's id; why its keys are shown once, kept as hashes, listed by prefix, scoped to a closed set and the API's alone; how a revoked key ends what it is running through the watch that ends a revoked token's; and why its quotas are admitted by one rule in the transaction that writes and refused with 429 naming which |
+| [ADR-045](adr-045-preview-contract.md) | why a preview keeps the edge's credentials from its guest by where it is served (no identity front end over the preview domain, no other service's cookies on it, the edge's audience issued to no guest's application) rather than by what is stripped; why the stripping stays as defence in depth, reading an issuer's token as the edge's only by its audience; why the sign-in broker hands a callback only the code flow's answer; and why a front end's breach is counted and said, never refused |
