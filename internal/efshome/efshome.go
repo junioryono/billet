@@ -206,7 +206,7 @@ func (s Spec) Validate() error {
 }
 
 var (
-	homeRootRe      = regexp.MustCompile(`^/homes/[1-9][0-9]{0,18}/[1-9][0-9]{0,18}$`)
+	homeRootRe      = regexp.MustCompile(`^/homes/[1-9]\d{0,18}/[1-9]\d{0,18}$`)
 	fileSystemIDRe  = regexp.MustCompile(`^fs-[0-9a-f]{8,40}$`)
 	errNotThisPoint = errors.New("efshome: the access point is not the one this home is")
 )
@@ -258,5 +258,5 @@ func (s Spec) Prove(ap AccessPoint) error {
 func arnNamesAccessPoint(arn, id string) bool {
 	m := accessPointARNRe.FindStringSubmatch(arn)
 
-	return m != nil && m[4] == id
+	return len(m) > 4 && m[4] == id
 }

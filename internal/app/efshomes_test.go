@@ -44,11 +44,11 @@ type fakeEFS struct {
 	creating bool
 	// foreignToken answers every access point as made under another client token.
 	foreignToken bool
-	// named409 names the access point in a 409, as EFS does (measured 2026-12-02), and
-	// keepTokens keeps a removed access point's token bound to it, so a create under it
-	// names an access point that no longer exists.
-	named409, keepTokens bool
-	burned               map[string]string
+	// named409 names the access point in a 409, as EFS does (measured 2026-12-02).
+	named409 bool
+	burned   map[string]string
+	// listFails fails every listing of the access points, as a page cut short does.
+	listFails bool
 }
 
 func newFakeEFS() *fakeEFS {
@@ -172,6 +172,14 @@ func (f *fakeEFS) DescribeAccessPoint(_ context.Context, id string) (efshome.Acc
 }
 
 func (f *fakeEFS) AccessPoints(context.Context, string) ([]efshome.AccessPoint, error) {
+	f.mu.Lock()
+	fails := f.listFails
+	f.mu.Unlock()
+
+	if fails {
+		return nil, errors.New("efs: the second page did not answer")
+	}
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -514,8 +522,8 @@ func TestWhatAnAccessPointMustBeBeforeItIsRecorded(t *testing.T) {
 		t.Fatalf("an access point still being made = %v, want could-not-tell", err)
 	}
 
-	if _, found, _ := a.ReadEFSHomeAccessPoint(t.Context(), efsTestFS, 42, 7); found {
-		t.Fatal("an access point still being made was recorded")
+	if _, found, err := a.ReadEFSHomeAccessPoint(t.Context(), efsTestFS, 42, 7); err != nil || found {
+		t.Fatalf("an access point still being made was recorded (%v)", err)
 	}
 
 	efs.creating, efs.foreignToken = false, true
@@ -887,5 +895,104 @@ func TestAListingTheJudgeRefusesDropsTheProof(t *testing.T) {
 
 	if proved {
 		t.Error("the cached proof outlived a listing that contradicts it")
+	}
+}
+
+func (h *EFSHomes) hasProof() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	return !h.proved.at.IsZero()
+}
+
+// A LISTING CUT SHORT DROPS THE PROOF: what it showed before it failed may be what the
+// judge refuses.
+func TestAListingCutShortDropsTheProof(t *testing.T) {
+	t.Parallel()
+
+	h, efs, _, _ := testEFSHomes(t)
+
+	if _, err := h.Home(t.Context(), ownedWorkspace(42, 8), workspace.Compute{}); err != nil {
+		t.Fatalf("Home: %v", err)
+	}
+
+	efs.mu.Lock()
+	efs.listFails = true
+	efs.mu.Unlock()
+
+	if _, err := h.Home(t.Context(), ownedWorkspace(42, 9), workspace.Compute{}); err == nil {
+		t.Fatal("a new owner's home was made on a listing cut short")
+	}
+
+	if h.hasProof() {
+		t.Error("the cached proof outlived a listing cut short")
+	}
+}
+
+// AN ACCESS POINT DESCRIBED AS NO HOME OF THIS DEPLOYMENT'S HOLDS ITS HOME AND DROPS THE
+// PROOF, though its fields are still the owner's home: no credential is minted for it.
+func TestADescriptionTheJudgeRefusesHoldsTheHome(t *testing.T) {
+	t.Parallel()
+
+	h, efs, sts, _ := testEFSHomes(t)
+
+	if _, err := h.Home(t.Context(), ownedWorkspace(42, 8), workspace.Compute{}); err != nil {
+		t.Fatalf("Home: %v", err)
+	}
+
+	efs.mu.Lock()
+	efs.widen = func(ap *efshome.AccessPoint) {
+		ap.Tags = map[string]string{efshome.TagDeployment: "d2", efshome.TagHome: ap.Tags[efshome.TagHome]}
+	}
+	efs.mu.Unlock()
+
+	minted := len(sts.policies)
+
+	_, err := h.Home(t.Context(), ownedWorkspace(42, 8), workspace.Compute{})
+	if err == nil || errors.Is(err, workspacectl.ErrHomeRefused) {
+		t.Fatalf("a home whose access point is described as another deployment's = %v, want held", err)
+	}
+
+	if len(sts.policies) != minted {
+		t.Errorf("%d credentials minted for an access point the judge refuses", len(sts.policies)-minted)
+	}
+
+	if h.hasProof() {
+		t.Error("the cached proof outlived a description that contradicts it")
+	}
+}
+
+// A HOME IS CURRENT ONLY UNDER THE PROOF IT WAS MINTED UNDER: one lapsed, dropped or
+// replaced since makes it again.
+func TestAHomeIsCurrentOnlyUnderTheProofItWasMintedUnder(t *testing.T) {
+	t.Parallel()
+
+	h, _, _, _ := testEFSHomes(t)
+
+	home, err := h.Home(t.Context(), ownedWorkspace(42, 8), workspace.Compute{})
+	if err != nil {
+		t.Fatalf("Home: %v", err)
+	}
+
+	if err := h.Current(t.Context(), home); err != nil {
+		t.Fatalf("a home just minted is not current: %v", err)
+	}
+
+	h.dropProof()
+
+	if err := h.Current(t.Context(), home); err == nil {
+		t.Fatal("a home whose proof was dropped is current")
+	}
+
+	if _, err := h.proveFileSystem(t.Context()); err != nil {
+		t.Fatalf("proveFileSystem: %v", err)
+	}
+
+	if err := h.Current(t.Context(), home); err == nil {
+		t.Error("a home minted under a proof since replaced is current")
+	}
+
+	if err := h.Current(t.Context(), nodeapi.HomeDelivery{Backend: config.HomesEFS}); err == nil {
+		t.Error("a home naming no access point is current")
 	}
 }

@@ -294,7 +294,10 @@ func decodeError(status int, body []byte) *APIError {
 		AccessPointID string `json:"AccessPointId"`
 	}
 
-	_ = json.Unmarshal(body, &doc)
+	// AN ANSWER THAT IS NOT JSON is an error with its status and no code, which refuses.
+	if err := json.Unmarshal(body, &doc); err != nil {
+		doc.ErrorCode, doc.Code, doc.Message, doc.LowerMessage, doc.AccessPointID = "", "", "", "", ""
+	}
 
 	e := &APIError{Status: status, Code: first(doc.ErrorCode, doc.Code), Message: first(doc.Message, doc.LowerMessage),
 		AccessPointID: doc.AccessPointID}

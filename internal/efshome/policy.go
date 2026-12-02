@@ -217,7 +217,8 @@ func JudgePolicy(policy, fileSystemARN string) error {
 
 	var errs []error
 
-	for i, st := range statements {
+	for i := range statements {
+		st := &statements[i]
 		if !strings.EqualFold(st.Effect, "Deny") {
 			errs = append(errs, fmt.Errorf("efshome: statement %s allows, and a homes file system's policy only "+
 				"denies: access is the client role's, through one access point", nameOf(st, i)))
@@ -234,7 +235,7 @@ func JudgePolicy(policy, fileSystemARN string) error {
 	return errors.Join(errs...)
 }
 
-func nameOf(st judgedStatement, i int) string {
+func nameOf(st *judgedStatement, i int) string {
 	if st.Sid != "" {
 		return fmt.Sprintf("%q", st.Sid)
 	}

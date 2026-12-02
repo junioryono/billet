@@ -63,7 +63,7 @@ func TestCreateAccessPointSendsTheSpecAndReturnsTheDescription(t *testing.T) {
 			t.Errorf("the body is not JSON: %v", err)
 		}
 
-		_, _ = io.WriteString(w, describedPoint)
+		_, _ = io.WriteString(w, describedPoint) //nolint:errcheck // the client's answer is the assertion
 	}))
 	t.Cleanup(srv.Close)
 
@@ -117,7 +117,7 @@ func TestRefusalsAreReadByTheirCode(t *testing.T) {
 
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.WriteHeader(tc.status)
-				_, _ = io.WriteString(w, tc.body)
+				_, _ = io.WriteString(w, tc.body) //nolint:errcheck // the client's answer is the assertion
 			}))
 			t.Cleanup(srv.Close)
 
@@ -126,8 +126,8 @@ func TestRefusalsAreReadByTheirCode(t *testing.T) {
 				t.Fatalf("err = %v, want %v", err, tc.want)
 			}
 
-			var api *APIError
-			if errors.As(err, &api) && tc.want == ErrAlreadyExists && api.AccessPointID != "fsap-0123456789abcdef0" {
+			if api, ok := errors.AsType[*APIError](err); ok && errors.Is(tc.want, ErrAlreadyExists) &&
+				api.AccessPointID != "fsap-0123456789abcdef0" {
 				t.Errorf("the access point EFS named was not kept: %+v", api)
 			}
 
@@ -209,20 +209,20 @@ func TestListingsFollowEveryPage(t *testing.T) {
 		switch r.URL.Path {
 		case "/2015-02-01/access-points":
 			if q.Get("NextToken") == "" {
-				_, _ = io.WriteString(w, `{"AccessPoints":[`+describedPoint+`],"NextToken":"p2"}`)
+				_, _ = io.WriteString(w, `{"AccessPoints":[`+describedPoint+`],"NextToken":"p2"}`) //nolint:errcheck // the client's answer is the assertion
 
 				return
 			}
 
-			_, _ = io.WriteString(w, `{"AccessPoints":[`+strings.Replace(describedPoint, "abcdef0\"", "abcdef1\"", 1)+`]}`)
+			_, _ = io.WriteString(w, `{"AccessPoints":[`+strings.Replace(describedPoint, "abcdef0\"", "abcdef1\"", 1)+`]}`) //nolint:errcheck // the client's answer is the assertion
 		case "/2015-02-01/mount-targets":
 			if q.Get("Marker") == "" {
-				_, _ = io.WriteString(w, `{"MountTargets":[{"MountTargetId":"fsmt-1","FileSystemId":"fs-0123456789abcdef0","IpAddress":"10.2.1.10","LifeCycleState":"available","AvailabilityZoneName":"us-west-2a"}],"NextMarker":"m2"}`)
+				_, _ = io.WriteString(w, `{"MountTargets":[{"MountTargetId":"fsmt-1","FileSystemId":"fs-0123456789abcdef0","IpAddress":"10.2.1.10","LifeCycleState":"available","AvailabilityZoneName":"us-west-2a"}],"NextMarker":"m2"}`) //nolint:errcheck // the client's answer is the assertion
 
 				return
 			}
 
-			_, _ = io.WriteString(w, `{"MountTargets":[{"MountTargetId":"fsmt-2","FileSystemId":"fs-0123456789abcdef0","IpAddress":"10.2.2.10","LifeCycleState":"available","AvailabilityZoneName":"us-west-2b"}]}`)
+			_, _ = io.WriteString(w, `{"MountTargets":[{"MountTargetId":"fsmt-2","FileSystemId":"fs-0123456789abcdef0","IpAddress":"10.2.2.10","LifeCycleState":"available","AvailabilityZoneName":"us-west-2b"}]}`) //nolint:errcheck // the client's answer is the assertion
 		default:
 			t.Errorf("unexpected %s", r.URL.Path)
 		}
@@ -248,9 +248,9 @@ func TestDescribeRefusesAnAnswerAboutAnotherResource(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/2015-02-01/file-systems":
-			_, _ = io.WriteString(w, `{"FileSystems":[{"FileSystemId":"fs-11111111111111111","Encrypted":true}]}`)
+			_, _ = io.WriteString(w, `{"FileSystems":[{"FileSystemId":"fs-11111111111111111","Encrypted":true}]}`) //nolint:errcheck // the client's answer is the assertion
 		default:
-			_, _ = io.WriteString(w, `{"AccessPoints":[]}`)
+			_, _ = io.WriteString(w, `{"AccessPoints":[]}`) //nolint:errcheck // the client's answer is the assertion
 		}
 	}))
 	t.Cleanup(srv.Close)
@@ -277,7 +277,7 @@ func TestNothingRendersTheCallersSecret(t *testing.T) {
 	)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(403)
+		w.WriteHeader(http.StatusForbidden)
 
 		// THE TOKEN AS JSON MAY SPELL IT, every character escaped, which a byte search of
 		// the body does not find and the decoder restores.
@@ -321,7 +321,7 @@ func TestAListingWithoutItsListIsRefused(t *testing.T) {
 		"another file system's": `{"AccessPoints":[` + strings.Replace(describedPoint, testFS, "fs-11111111111111111", 1) + `]}`,
 	} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			_, _ = io.WriteString(w, body)
+			_, _ = io.WriteString(w, body) //nolint:errcheck // the client's answer is the assertion
 		}))
 
 		_, err := newTestClient(srv).AccessPoints(t.Context(), testFS)
@@ -339,8 +339,8 @@ func TestARefusalNamingNoAccessPointIsKeptNamingNone(t *testing.T) {
 	t.Parallel()
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(409)
-		_, _ = io.WriteString(w, `{"ErrorCode":"AccessPointAlreadyExists","Message":"m","AccessPointId":"../x anything"}`)
+		w.WriteHeader(http.StatusConflict)
+		_, _ = io.WriteString(w, `{"ErrorCode":"AccessPointAlreadyExists","Message":"m","AccessPointId":"../x anything"}`) //nolint:errcheck // the client's answer is the assertion
 	}))
 	t.Cleanup(srv.Close)
 
@@ -362,7 +362,7 @@ func TestAMountTargetListingThatIsNotOneIsRefused(t *testing.T) {
 		"another file system's": `{"MountTargets":[{"MountTargetId":"fsmt-1","FileSystemId":"fs-11111111111111111","IpAddress":"10.2.1.10","LifeCycleState":"available"}]}`,
 	} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			_, _ = io.WriteString(w, body)
+			_, _ = io.WriteString(w, body) //nolint:errcheck // the client's answer is the assertion
 		}))
 
 		_, err := newTestClient(srv).MountTargets(t.Context(), testFS)

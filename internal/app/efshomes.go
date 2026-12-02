@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/netip"
 	"slices"
 	"strings"
@@ -73,6 +74,10 @@ type EFSHomes struct {
 	mu      sync.Mutex
 	proved  efsProof
 	missing map[string]time.Time
+	// seq counts the proofs this process made, and mintedUnder is the proof each access
+	// point was last minted for under.
+	seq         int64
+	mintedUnder map[string]int64
 }
 
 // efsProof is the file system as last proved: its ARN and its usable mount targets.
@@ -80,6 +85,9 @@ type efsProof struct {
 	arn     string
 	targets []string
 	at      time.Time
+	// seq names this proof among those this process made, so a home is bound to the one
+	// it was minted under.
+	seq int64
 }
 
 var _ workspacectl.Homes = (*EFSHomes)(nil)
@@ -120,8 +128,7 @@ func (h *EFSHomes) Home(ctx context.Context, ws workspace.Workspace, _ workspace
 
 	// THE FILE SYSTEM FIRST: no credential is minted for a file system whose own policy no
 	// longer denies what billet's does, whatever its access point says.
-	fs, err := h.proveFileSystem(ctx)
-	if err != nil {
+	if _, err := h.proveFileSystem(ctx); err != nil {
 		return nodeapi.HomeDelivery{}, err
 	}
 
@@ -139,7 +146,8 @@ func (h *EFSHomes) Home(ctx context.Context, ws workspace.Workspace, _ workspace
 
 	// AGAIN JUST BEFORE THE MINT: the proof may have outlived its life while the access
 	// point was made or proved.
-	if fs, err = h.proveFileSystem(ctx); err != nil {
+	fs, err := h.proveFileSystem(ctx)
+	if err != nil {
 		return nodeapi.HomeDelivery{}, err
 	}
 
@@ -148,6 +156,14 @@ func (h *EFSHomes) Home(ctx context.Context, ws workspace.Workspace, _ workspace
 	if err != nil {
 		return nodeapi.HomeDelivery{}, err
 	}
+
+	h.mu.Lock()
+	if h.mintedUnder == nil {
+		h.mintedUnder = map[string]int64{}
+	}
+
+	h.mintedUnder[ap.ID] = fs.seq
+	h.mu.Unlock()
 
 	return nodeapi.HomeDelivery{
 		Backend: config.HomesEFS, Owner: nodeapi.HomeOwner{Org: owner.Org, User: owner.User},
@@ -244,7 +260,8 @@ func (h *EFSHomes) proveFileSystem(ctx context.Context) (efsProof, error) {
 		return efsProof{}, fmt.Errorf("app: %s has no available mount target with an IPv4 address", h.cfg.FileSystemID)
 	}
 
-	h.proved = efsProof{arn: fs.ARN, targets: targets, at: observed}
+	h.seq++
+	h.proved = efsProof{arn: fs.ARN, targets: targets, at: observed, seq: h.seq}
 
 	return h.proved, nil
 }
@@ -543,6 +560,9 @@ func (h *EFSHomes) uid(ctx context.Context, owner agentauth.Owner) (int64, error
 func (h *EFSHomes) listJudged(ctx context.Context) ([]efshome.AccessPoint, error) {
 	aps, err := h.efs.AccessPoints(ctx, h.cfg.FileSystemID)
 	if err != nil {
+		// A LISTING CUT SHORT MAY HAVE SHOWN WHAT THE JUDGE REFUSES before it failed.
+		h.dropProof()
+
 		return nil, err
 	}
 
@@ -572,12 +592,29 @@ func (h *EFSHomes) dropProof() {
 	h.proved = efsProof{}
 }
 
-// Current says whether the file system is still proved, proving it again past its life: a
-// home made for a start and sent again later is sent only while it is.
-func (h *EFSHomes) Current(ctx context.Context) error {
-	_, err := h.proveFileSystem(ctx)
+// Current is nil while the proof home was minted under is still this process's live proof,
+// and its access point was last minted for under it. It proves nothing again: a proof
+// lapsed, dropped or replaced since is an error, and the home is made again, which proves
+// the file system and the access point afresh.
+func (h *EFSHomes) Current(_ context.Context, home nodeapi.HomeDelivery) error {
+	if home.EFS == nil {
+		return errors.New("app: the home names no EFS access point")
+	}
 
-	return err
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	seq, ok := h.mintedUnder[home.EFS.AccessPoint]
+
+	switch {
+	case h.proved.at.IsZero() || !h.now().Before(h.proved.at.Add(fileSystemProofLife)):
+		return fmt.Errorf("app: the proof of %s that home was made under has lapsed", h.cfg.FileSystemID)
+	case !ok || seq != h.proved.seq:
+		return fmt.Errorf("app: %s was proved again since access point %s's home was made", h.cfg.FileSystemID,
+			home.EFS.AccessPoint)
+	}
+
+	return nil
 }
 
 // uidFreeHere refuses an owner's uid that an access point on the file system not made
@@ -637,6 +674,16 @@ func (h *EFSHomes) prove(spec efshome.Spec, ap efshome.AccessPoint, owner agenta
 			owner, err)
 	}
 
+	// AND AS THE FILE SYSTEM'S JUDGE WOULD HAVE IT, read now: a description that
+	// contradicts the proof (its deployment's tag changed, say) drops it, and the start
+	// waits until the file system is proved again.
+	if errs := JudgeEFSAccessPoints([]efshome.AccessPoint{ap}, h.deployment, h.cfg.FileSystemID, 0); len(errs) > 0 {
+		h.dropProof()
+
+		return fmt.Errorf("app: owner %s's access point %s is no home of this deployment's: %w", owner, ap.ID,
+			errors.Join(errs...))
+	}
+
 	return nil
 }
 
@@ -651,16 +698,16 @@ func (h *EFSHomes) create(ctx context.Context, owner agentauth.Owner, spec efsho
 			efshome.TagHome: efshome.HomeTag(owner),
 		})
 
-		var api *awsefs.APIError
+		api, isAPI := errors.AsType[*awsefs.APIError](err)
 
 		fresh := err == nil
 
 		switch {
-		case errors.As(err, &api) && api.Status == 403 && api.Code == awsefs.ErrAccessPointLimit.Code:
+		case isAPI && api.Status == http.StatusForbidden && api.Code == awsefs.ErrAccessPointLimit.Code:
 			return efshome.AccessPoint{}, fmt.Errorf("%w: %s holds as many access points as EFS allows, one an "+
 				"owner, so owner %s is given none until the limit is raised", workspacectl.ErrHomeRefused,
 				h.cfg.FileSystemID, owner)
-		case errors.As(err, &api) && api.Status == 409 && api.Code == awsefs.ErrAlreadyExists.Code:
+		case isAPI && api.Status == http.StatusConflict && api.Code == awsefs.ErrAlreadyExists.Code:
 			// MADE BEFORE UNDER THIS TOKEN, its answer lost: EFS names it (measured 2026-12-02,
 			// 409 with AccessPointId), or it is found by its token on the file system, never
 			// by a tag anyone may write.
@@ -725,9 +772,9 @@ func (h *EFSHomes) goneLongEnough(id string) bool {
 // notFound reports whether err is EFS saying, with a 404, that an access point does not
 // exist: what is decided from it moves a home to its next token, so nothing else counts.
 func notFound(err error) bool {
-	var api *awsefs.APIError
+	api, ok := errors.AsType[*awsefs.APIError](err)
 
-	return errors.As(err, &api) && api.Status == 404 && api.Code == awsefs.ErrAccessPointNotFound.Code
+	return ok && api.Status == http.StatusNotFound && api.Code == awsefs.ErrAccessPointNotFound.Code
 }
 
 // found forgets that id was ever not found: an absence counts only while it lasts.
@@ -746,16 +793,21 @@ func (h *EFSHomes) settled(ctx context.Context, owner agentauth.Owner, spec efsh
 	settled := time.NewTimer(h.settle)
 	defer settled.Stop()
 
+	poll := time.NewTimer(h.poll)
+	defer poll.Stop()
+
 	var err error
 
 	for ap.LifeCycleState == "creating" {
+		poll.Reset(h.poll)
+
 		select {
 		case <-ctx.Done():
 			return efshome.AccessPoint{}, ctx.Err()
 		case <-settled.C:
 			return efshome.AccessPoint{}, fmt.Errorf("app: owner %s's access point %s is still being made, and "+
 				"is asked again", owner, ap.ID)
-		case <-time.After(h.poll):
+		case <-poll.C:
 		}
 
 		if ap, err = h.efs.DescribeAccessPoint(ctx, ap.ID); err != nil {
@@ -811,7 +863,7 @@ func (CephFSHomes) Backend() string { return config.HomesCephFS }
 func (CephFSHomes) RenewAfter() time.Duration { return 0 }
 
 // Current is always nil: nothing of a cephfs home is proved on the control plane.
-func (CephFSHomes) Current(context.Context) error { return nil }
+func (CephFSHomes) Current(context.Context, nodeapi.HomeDelivery) error { return nil }
 
 // Named is ws's owner's cephfs home, by GitHub's ids, as a destroy names it.
 func (CephFSHomes) Named(_ context.Context, ws workspace.Workspace) (nodeapi.HomeDelivery, bool, error) {

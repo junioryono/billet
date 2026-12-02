@@ -429,7 +429,7 @@ func (e EFSHomeDelivery) check() error {
 func accessPointARNNames(arn, id, region string) bool {
 	m := homeAccessPointARNRe.FindStringSubmatch(arn)
 
-	return m != nil && m[4] == id && m[2] == region
+	return len(m) > 4 && m[4] == id && m[2] == region
 }
 
 // CheckNamed refuses a home a destroy may not name: one Check would refuse but for its

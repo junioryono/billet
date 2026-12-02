@@ -126,7 +126,11 @@ func putFileSystemPolicy(t *testing.T, region, fs, policy string) error {
 
 	defer func() { _ = resp.Body.Close() }()
 
-	answer, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+	answer, err := io.ReadAll(io.LimitReader(resp.Body, 8192))
+	if err != nil {
+		return fmt.Errorf("%s, its body unread: %w", resp.Status, err)
+	}
+
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("%s: %s", resp.Status, answer)
 	}

@@ -173,8 +173,17 @@ func editPolicy(t *testing.T, sid string, edit func(st map[string]any)) string {
 
 	found := false
 
-	for _, raw := range doc["Statement"].([]any) {
-		st := raw.(map[string]any)
+	statements, ok := doc["Statement"].([]any)
+	if !ok {
+		t.Fatal("the policy has no statement list")
+	}
+
+	for _, raw := range statements {
+		st, ok := raw.(map[string]any)
+		if !ok {
+			t.Fatal("a statement is not an object")
+		}
+
 		if st["Sid"] == sid {
 			edit(st)
 
@@ -206,7 +215,7 @@ func TestAPolicyMissingADenialIsRefusedNamingIt(t *testing.T) {
 		{"TLS removed", "BilletDenyWithoutTLS", func(st map[string]any) { st["Sid"] = "x"; st["Effect"] = "Deny"; st["Action"] = []any{"s3:*"} }},
 		{"TLS denial narrowed to mounts", "BilletDenyWithoutTLS", func(st map[string]any) { st["Action"] = []any{"elasticfilesystem:ClientMount"} }},
 		{"TLS denial with a second condition", "BilletDenyWithoutTLS", func(st map[string]any) {
-			st["Condition"].(map[string]any)["StringEquals"] = map[string]any{"aws:SourceVpc": "vpc-1"}
+			st["Condition"].(map[string]any)["StringEquals"] = map[string]any{"aws:SourceVpc": "vpc-1"} //nolint:errcheck,forcetypeassert // billet's own policy, a panic fails the test
 		}},
 		{"TLS denial on true", "BilletDenyWithoutTLS", func(st map[string]any) {
 			st["Condition"] = map[string]any{"Bool": map[string]any{"aws:SecureTransport": "true"}}
@@ -481,7 +490,7 @@ func TestACredentialNeverRenders(t *testing.T) {
 		refused += fmt.Sprintf(verb, c)
 	}
 
-	for _, out := range []string{fmt.Sprint(c), fmt.Sprintf("%v %+v %#v %s %q %x", c, c, c, c, c, c), refused,
+	for _, out := range []string{c.String(), fmt.Sprintf("%v %+v %#v %s %q %x", c, c, c, c, c, c), refused,
 		fmt.Sprintf("%v", struct{ C *Credential }{&c}),
 		fmt.Sprintf("%+v", struct{ C Credential }{c}), string(js), logged.String()} {
 		if strings.Contains(out, "SECRET-DO-NOT-LEAK") || strings.Contains(out, "TOKEN-DO-NOT-LEAK") {

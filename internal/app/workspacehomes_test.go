@@ -30,7 +30,7 @@ func (f *fakeHomes) Backend() string { return config.HomesEFS }
 
 func (f *fakeHomes) RenewAfter() time.Duration { return f.renew }
 
-func (f *fakeHomes) Current(context.Context) error {
+func (f *fakeHomes) Current(context.Context, nodeapi.HomeDelivery) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 

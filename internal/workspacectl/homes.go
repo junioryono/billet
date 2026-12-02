@@ -32,9 +32,9 @@ type Homes interface {
 	// RenewAfter is how long after its delivery a home is made and delivered again: an EFS
 	// credential's, zero for a home that never lapses.
 	RenewAfter() time.Duration
-	// Current is nil while what a home made earlier rests on still holds (an EFS file
-	// system's proof), so a home made for a start may be sent again; an error holds it.
-	Current(ctx context.Context) error
+	// Current is nil while what home, made earlier, rests on still holds (the EFS file
+	// system's proof it was minted under), so it may be sent again; an error makes it again.
+	Current(ctx context.Context, home nodeapi.HomeDelivery) error
 	// Named is ws's home as a destroy names it, with no credential: its backend, its owner
 	// and, for EFS, its access point, so its node lets go of what it attached. ok false is a
 	// workspace never given one (an owner not recorded by GitHub's ids, or no access point
@@ -55,7 +55,7 @@ func WithHomes(h Homes) Option { return func(c *Controller) { c.homes = h } }
 // for it.
 func (c *Computes) namedHome(ctx context.Context, cmp workspace.Compute, wire int) (*nodeapi.HomeDelivery, error) {
 	if c.homes == nil || cmp.Kind != workspace.KindWorkspace || wire < nodeapi.VersionHomes {
-		return nil, nil
+		return nil, nil //nolint:nilnil // no home named is a state, not an error
 	}
 
 	ws, err := c.ledger.Workspace(ctx, cmp.WorkspaceID)
@@ -162,24 +162,14 @@ func (c *Controller) startHome(ctx context.Context, ws workspace.Workspace, cmp 
 	// keeps going undelivered does not mint every pass; and it spends nothing of the pass.
 	if cached, ok := c.startHomes[cmp.ID]; ok && c.homes.RenewAfter() > 0 &&
 		made.Before(cached.made.Add(min(homeStartCache, c.homes.RenewAfter()/2))) {
-		// ONLY WHILE WHAT IT WAS MADE ON STILL HOLDS: a file system no longer proved holds
-		// the start, and the home is made again once it is.
-		checkCtx, cancel := context.WithTimeout(ctx, homeMakeBound)
-		err := c.homes.Current(checkCtx)
+		// ONLY WHILE WHAT IT WAS MADE ON STILL HOLDS; otherwise it is made again below.
+		if err := c.homes.Current(ctx, cached.home); err == nil {
+			home := cached.home
 
-		cancel()
-
-		if err != nil {
-			delete(c.startHomes, cmp.ID)
-			c.log.Warn("a workspace's start waits: what its home was made on no longer holds", "workspace",
-				ws.ID, "compute", cmp.ID, "error", err)
-
-			return nil, time.Time{}, false, nil
+			return &nodeapi.WorkspaceDelivery{Kind: nodeapi.DeliveryHome, Home: &home}, cached.made, true, nil
 		}
 
-		home := cached.home
-
-		return &nodeapi.WorkspaceDelivery{Kind: nodeapi.DeliveryHome, Home: &home}, cached.made, true, nil
+		delete(c.startHomes, cmp.ID)
 	}
 
 	// A START WHOSE HOME FAILED WAITS ITS TURN, so two that stall cannot spend every pass's

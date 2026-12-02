@@ -101,9 +101,7 @@ func TestAUIDEFSHoldsIsNeverGivenToAnotherOwner(t *testing.T) {
 	t.Parallel()
 
 	a := homesAllocator(t)
-	r := config.UIDRange{First: 100, Last: 110}
-
-	r = config.UIDRange{First: 1000000100, Last: 1000000110}
+	r := config.UIDRange{First: 1000000100, Last: 1000000110}
 
 	uid, err := a.EFSHomeUID(t.Context(), 1, 1, EFSUIDRequest{Range: r,
 		InUse: []int64{1000000100, 1000000101, 1000000103}})
@@ -130,8 +128,8 @@ func TestAUIDEFSHoldsIsNeverGivenToAnotherOwner(t *testing.T) {
 		}
 	}
 
-	if _, known, _ := a.ReadEFSHomeUID(t.Context(), 1, 3); known {
-		t.Error("a conflict gave the owner a uid")
+	if _, known, err := a.ReadEFSHomeUID(t.Context(), 1, 3); err != nil || known {
+		t.Errorf("a conflict gave the owner a uid (%v)", err)
 	}
 }
 
@@ -233,8 +231,8 @@ func TestAnAccessPointIsRecordedPerFileSystem(t *testing.T) {
 		t.Fatalf("Record again: %v", err)
 	}
 
-	if got, _, _ := a.ReadEFSHomeAccessPoint(t.Context(), "fs-1", 42, 7); got != replaced {
-		t.Errorf("a record made again is %+v, not %+v", got, replaced)
+	if got, _, err := a.ReadEFSHomeAccessPoint(t.Context(), "fs-1", 42, 7); err != nil || got != replaced {
+		t.Errorf("a record made again is %+v (%v), not %+v", got, err, replaced)
 	}
 
 	if err := a.RecordEFSHomeAccessPoint(t.Context(), "fs-1", 42, 8, EFSHomeAccessPoint{ID: "fsap-2",

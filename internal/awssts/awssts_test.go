@@ -205,7 +205,7 @@ func TestAssumeRoleWithPolicyRefusesNoPolicy(t *testing.T) {
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		asked.Store(true)
-		_, _ = io.WriteString(w, assumeOK)
+		_, _ = io.WriteString(w, assumeOK) //nolint:errcheck // the client's answer is the assertion
 	}))
 	t.Cleanup(srv.Close)
 
@@ -232,7 +232,7 @@ func TestARefusalQuotesNoneOfTheCallersCredential(t *testing.T) {
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
-		_, _ = io.WriteString(w, "<ErrorResponse><Error><Code>AccessDenied</Code><Message>"+
+		_, _ = io.WriteString(w, "<ErrorResponse><Error><Code>AccessDenied</Code><Message>"+ //nolint:errcheck // the client's answer is the assertion
 			r.Header.Get("X-Amz-Security-Token")+" "+secret+"</Message></Error></ErrorResponse>")
 	}))
 	t.Cleanup(srv.Close)

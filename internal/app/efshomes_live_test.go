@@ -192,12 +192,12 @@ func TestLiveEFSHomes(t *testing.T) {
 func deleteAccessPoint(t *testing.T, region, id string) error {
 	t.Helper()
 
-	creds, err := awscreds.Default().Credentials(context.Background())
+	creds, err := awscreds.Default().Credentials(t.Context())
 	if err != nil {
 		return err
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodDelete,
@@ -218,7 +218,10 @@ func deleteAccessPoint(t *testing.T, region, id string) error {
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		if err != nil {
+			return fmt.Errorf("%s, its body unread: %w", resp.Status, err)
+		}
 
 		return fmt.Errorf("%s: %s", resp.Status, body)
 	}
