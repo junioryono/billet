@@ -134,47 +134,48 @@ func (s *Server) lookHeld(ctx context.Context, src heldSource, since time.Time, 
 // size ids a statement, and ends those that no longer stand: an end committed
 // later than the watch's overlap, or stamped by a clock further behind, is still
 // seen. A read that fails ends nothing. It answers the ids its budget left unread,
-// in the order it would have read them, then the single ids whose reads failed,
+// in the order it would have read them, then the ids whose own reads failed,
 // which the next pass reads first; or nil when it read them all.
 //
 // ONE READ A BATCH, never one a row (#1114): a pass costs a read for every size
 // ids in use, so its time, and the bound on ending a stream the look missed, do
-// not grow a row at a time with how many are held. A BATCH THAT FAILS IS SPLIT IN
-// TWO AND BOTH HALVES READ NEXT, within the tick, down to single ids, so a ledger
+// not grow a row at a time with how many are held. A BATCH THAT FAILS IS READ A ROW
+// AT A TIME, within the tick, as every pass was read before batches: a ledger
 // that refuses a wide read, or a pair that cannot be read together, never keeps
-// the ids it shares a batch with from being read; a single id that fails goes
-// behind every other. Nothing of a width is kept between ticks: each begins at
-// size, with the ids left unread at its front, so those are always the next read.
+// an id from being read when its own row can be, and a failure costs what a pass
+// of rows always cost, never more. A row that fails goes behind every other.
+// Nothing is kept between ticks but the ids left, at the front, so those are
+// always the next read.
 func (s *Server) reconcileHeld(ctx context.Context, src heldSource, now time.Time, ids []string, size int,
 ) []string {
 	size = max(size, 1)
-	var queue [][]string
-	for start := 0; start < len(ids); start += size {
-		queue = append(queue, ids[start:min(start+size, len(ids))])
-	}
-
 	var failed []string
-	for len(queue) > 0 {
+	for start := 0; start < len(ids); start += size {
 		if ctx.Err() != nil {
-			return unread(queue, failed)
+			return append(append([]string(nil), ids[start:]...), failed...)
 		}
-		batch := queue[0]
+		batch := ids[start:min(start+size, len(ids))]
 
-		read, cancel := context.WithTimeout(ctx, retryCallBudget)
-		standing, err := src.standing(read, batch, now)
-		cancel()
+		standing, err := s.readHeld(ctx, src, batch, now)
 		switch {
 		case err != nil && ctx.Err() != nil:
-			return unread(queue, failed)
+			return append(append([]string(nil), ids[start:]...), failed...)
 		case err != nil && len(batch) > 1:
-			s.opts.Log.Warn("the "+src.what+"s in use could not be read together; reading them in halves",
+			s.opts.Log.Warn("the "+src.what+"s in use could not be read together; reading them a row at a time",
 				"count", len(batch), "error", err)
-			half := len(batch) / 2
-			queue = append([][]string{batch[:half], batch[half:]}, queue[1:]...)
-
-			continue
+			for i, id := range batch {
+				row, err := s.readHeld(ctx, src, []string{id}, now)
+				switch {
+				case err != nil && ctx.Err() != nil:
+					return append(append(append([]string(nil), batch[i:]...), ids[start+len(batch):]...),
+						failed...)
+				case err != nil:
+					failed = append(failed, id)
+				case !row[id]:
+					src.set.end(id)
+				}
+			}
 		case err != nil:
-			s.opts.Log.Warn("a "+src.what+" in use could not be read", "error", err)
 			failed = append(failed, batch...)
 		default:
 			for _, id := range batch {
@@ -183,27 +184,27 @@ func (s *Server) reconcileHeld(ctx context.Context, src heldSource, now time.Tim
 				}
 			}
 		}
-		queue = queue[1:]
 	}
 
-	// A SINGLE ID THAT FAILED IS CARRIED, even when nothing else is left: the pass
-	// is done only when every id in use was read.
+	// A ROW THAT FAILED IS CARRIED, even when nothing else is left: the pass is done
+	// only when every id in use was read.
 	if len(failed) > 0 {
+		s.opts.Log.Warn("some "+src.what+"s in use could not be read; they are read first next", "count",
+			len(failed))
+
 		return failed
 	}
 
 	return nil
 }
 
-// unread is the ids of the batches not yet read, in order, then the single ids
-// whose reads failed.
-func unread(queue [][]string, failed []string) []string {
-	var out []string
-	for _, batch := range queue {
-		out = append(out, batch...)
-	}
+// readHeld is one read of ids' rows, within retryCallBudget.
+func (s *Server) readHeld(ctx context.Context, src heldSource, ids []string, now time.Time,
+) (map[string]bool, error) {
+	read, cancel := context.WithTimeout(ctx, retryCallBudget)
+	defer cancel()
 
-	return append(out, failed...)
+	return src.standing(read, ids, now)
 }
 
 // heldPhase is one held source's watch: its ended-since cursor, and its

@@ -34,8 +34,12 @@ type memKeys struct {
 	// many of the next batches wait out their reader's budget.
 	batches      []int
 	stallBatches int
-	// fail, when set, refuses a batch it answers an error for, at once.
-	fail func(ids []string) error
+	// stallWidth, when set, stalls every read of at least that many ids.
+	stallWidth int
+	// fail, when set, refuses a batch it answers an error for, at once; answered is
+	// every id a read answered.
+	fail     func(ids []string) error
+	answered map[string]bool
 }
 
 func newMemKeys() *memKeys {
@@ -76,8 +80,8 @@ func (m *memKeys) ByHash(_ context.Context, hash string) (ApplicationKey, error)
 
 func (m *memKeys) ByIDs(ctx context.Context, ids []string) ([]ApplicationKey, error) {
 	m.mu.Lock()
-	stall := m.stallBatches > 0
-	if stall {
+	stall := m.stallBatches > 0 || (m.stallWidth > 0 && len(ids) >= m.stallWidth)
+	if m.stallBatches > 0 {
 		m.stallBatches--
 	}
 	m.mu.Unlock()
@@ -98,6 +102,12 @@ func (m *memKeys) ByIDs(ctx context.Context, ids []string) ([]ApplicationKey, er
 		if err := m.fail(ids); err != nil {
 			return nil, err
 		}
+	}
+	if m.answered == nil {
+		m.answered = map[string]bool{}
+	}
+	for _, id := range ids {
+		m.answered[id] = true
 	}
 	var out []ApplicationKey
 	for _, id := range ids {
@@ -638,8 +648,9 @@ func TestABatchThatTimesOutIsReadInHalvesWithinTheTick(t *testing.T) {
 
 // A BATCH TOO SLOW TO READ WHOLE NEVER KEEPS THE IDS IT SHARES A BATCH WITH FROM
 // BEING READ: a ledger that refuses a read of more than 128 ids, as a statement
-// timeout would, has 257 keys in use read as 256 (refused), then 128, 128 and the
-// 257th, in one tick, and the revoked one's grant ended, the standing ones kept.
+// timeout would, has 257 keys in use read as 256 (refused), then those 256 a row
+// at a time and the 257th, in one tick, and the revoked one's grant ended, the
+// standing ones kept.
 func TestABatchTooSlowToReadWholeIsReadInHalves(t *testing.T) {
 	t.Parallel()
 
@@ -666,9 +677,10 @@ func TestABatchTooSlowToReadWholeIsReadInHalves(t *testing.T) {
 	r.keys.mu.Lock()
 	widths := slices.Clone(r.keys.batches)
 	r.keys.mu.Unlock()
-	if left != nil || !slices.Equal(widths, []int{256, 128, 128, 1}) || gone.Holds() || !allHold(held) {
-		t.Errorf("left %v, read in batches of %v, the revoked grant holding %t; want 256, 128, 128 and 1 in one "+
-			"tick, only the revoked one ended", left, widths, gone.Holds())
+	want := append([]int{256}, slices.Repeat([]int{1}, 257)...)
+	if left != nil || !slices.Equal(widths, want) || gone.Holds() || !allHold(held) {
+		t.Errorf("left %v, read in batches of %v, the revoked grant holding %t; want 256, then each of 257 alone "+
+			"in one tick, only the revoked one ended", left, widths, gone.Holds())
 	}
 }
 
@@ -846,10 +858,48 @@ func TestTheIDsATickLeftUnreadAreReadFirstNext(t *testing.T) {
 		}
 	}
 
-	if gone.Holds() || !allHold(held) || ticks > 3 {
-		t.Errorf("after %d ticks the revoked grant holds %t and every standing one %t; want only the revoked one "+
-			"ended, within three ticks", ticks, gone.Holds(), allHold(held))
+	r.keys.mu.Lock()
+	answered := len(r.keys.answered)
+	r.keys.mu.Unlock()
+	if gone.Holds() || !allHold(held) || ticks > 3 || answered != 704 {
+		t.Errorf("after %d ticks the revoked grant holds %t, every standing one %t, %d keys answered; want only "+
+			"the revoked one ended and all 704 read, within three ticks", ticks, gone.Holds(), allHold(held),
+			answered)
 	}
+}
+
+// A TICK WHOSE WIDE READS RUN OUT THEIR TIME STILL READS ITS IDS A ROW AT A TIME:
+// 64 keys in use on a ledger where a read of four or more runs past its two seconds
+// but a row answers at once are all decided in one ten-second tick, the revoked
+// one's grant ended, rather than the tick spending itself on ever narrower reads
+// and the next beginning wide again.
+func TestATickWhoseWideReadsRunOutStillReadsItsRows(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		r := newKeyRig(t, time.Now, false)
+		held := heldKeys(t, r, 63)
+		revoked := strings.Repeat("a", 32)
+		gone := keyGrant(t, revoked)
+		defer r.srv.holdForKey(revoked, gone)()
+		r.keys.mu.Lock()
+		r.keys.stallWidth = 4
+		r.keys.mu.Unlock()
+
+		tick, cancel := context.WithTimeout(t.Context(), watchPhaseBudget)
+		defer cancel()
+		var pass tokenPass
+		left := r.srv.reconcileHeld(tick, r.srv.keySource(), time.Now(), pass.next(r.srv.keys.ids(), time.Now()),
+			heldBatch)
+
+		r.keys.mu.Lock()
+		answered := len(r.keys.answered)
+		r.keys.mu.Unlock()
+		if left != nil || answered != 64 || gone.Holds() || !allHold(held) {
+			t.Errorf("left %d, %d keys answered, the revoked grant holding %t; want all 64 read in the tick, only "+
+				"the revoked one ended", len(left), answered, gone.Holds())
+		}
+	})
 }
 
 // heldKeys makes n standing keys the store knows, each holding a grant, and
