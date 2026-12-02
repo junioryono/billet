@@ -2,6 +2,7 @@ package ledgertest
 
 import (
 	"errors"
+	"fmt"
 	"net/url"
 	"strings"
 	"testing"
@@ -34,7 +35,7 @@ func TestACopysDSNNamesTheCopyAlone(t *testing.T) {
 	// A KEYWORD/VALUE DSN, OR ANY OTHER SCHEME, IS REFUSED, and its text is not
 	// quoted, since it may hold a password.
 	for _, dsn := range []string{"host=db user=billet password=s3cret dbname=admin", "mysql://u:s3cret@db/x",
-		"postgres:admin?password=s3cret"} {
+		"postgres:admin?password=s3cret", "postgres:/admin"} {
 		if _, err := databaseDSN(dsn, "billet_t_1"); err == nil || strings.Contains(err.Error(), "s3cret") {
 			t.Errorf("databaseDSN(%q) = %v, want a refusal that does not quote the DSN", dsn, err)
 		}
@@ -51,34 +52,44 @@ func TestACopysDSNNamesTheCopyAlone(t *testing.T) {
 	}
 }
 
-// AN ERROR CARRIES NO PASSWORD, from the URL's user part or its query.
+// serverSaid is an error the server answered, with its SQLSTATE.
+type serverSaid struct{ code string }
+
+func (e serverSaid) Error() string    { return "ERROR: database exists (SQLSTATE " + e.code + ")" }
+func (e serverSaid) SQLState() string { return e.code }
+
+// AN ERROR CARRIES NO PASSWORD: the server's own answer is kept, since it never
+// quotes the DSN, and anything else the driver says is a fixed diagnostic,
+// whatever escaping the driver gave the DSN it quotes.
 func TestAnErrorCarriesNoPassword(t *testing.T) {
 	t.Parallel()
 
-	for _, dsn := range []string{"postgres://billet:s3cret@db/admin", "postgres://billet@db/admin?password=s3cret"} {
-		err := scrub(errors.New("cannot connect with s3cret to db"), dsn)
-		if strings.Contains(err.Error(), "s3cret") || !strings.Contains(err.Error(), "cannot connect with xxxxx") {
-			t.Errorf("scrub over %s = %q, want the password replaced", dsn, err)
-		}
+	if err := safe(fmt.Errorf("create: %w", serverSaid{"42P04"})); !strings.Contains(err.Error(), "SQLSTATE 42P04") {
+		t.Errorf("the server's answer was not kept: %v", err)
 	}
 
-	if err := scrub(errors.New("s3cret"), "::not a url"); strings.Contains(err.Error(), "s3cret") {
-		t.Errorf("scrub over a DSN that is not a URL kept the error's text: %v", err)
+	if err := safe(errors.New("cannot parse `postgres://runner-a+b%3Ac:a+b:c@db`")); !errors.Is(err,
+		errPostgresUnreached) || strings.Contains(err.Error(), "a+b") {
+		t.Errorf("the driver's text was kept: %v", err)
 	}
 
-	// THE DRIVER'S OWN WORDS: a DSN it cannot parse is quoted as it was given, so
-	// an escaped password is in its error as written, not decoded. No server is
-	// asked: the parse fails first.
-	dsn := "postgres://billet:a%2Fb@127.0.0.1:1/admin?sslmode=not-a-mode&password=c%2Fd"
+	// THE DRIVER'S OWN WORDS, from a DSN it refuses to parse before it dials
+	// anything: a password that is also in the user name, in two escapings.
+	dsn := "postgres://runner-a%2Bb%3Ac:a%2Bb%3Ac@127.0.0.1:1/admin?connect_timeout=invalid&password=c%2Fd"
 
 	err := adminExec(t.Context(), dsn, "SELECT 1")
-	if err == nil {
-		t.Fatal("a DSN the driver cannot parse was taken")
+	if !errors.Is(err, errPostgresUnreached) {
+		t.Fatalf("a DSN the driver cannot parse answered %v, want the fixed diagnostic", err)
 	}
 
-	for _, secret := range []string{"a/b", "a%2Fb", "c/d", "c%2Fd"} {
+	for _, secret := range []string{"a+b", "a%2Bb", "c/d", "c%2Fd"} {
 		if strings.Contains(err.Error(), secret) {
 			t.Errorf("the driver's error carries %q: %v", secret, err)
 		}
+	}
+
+	// A NAME THE SERVER SAYS IS TAKEN is read from its code, never its text.
+	if got := sqlState(fmt.Errorf("x: %w", serverSaid{"23505"})); got != "23505" {
+		t.Errorf("sqlState read %q through a wrap, want the server's 23505", got)
 	}
 }

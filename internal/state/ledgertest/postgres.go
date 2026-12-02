@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"net/url"
 	"os"
-	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -179,20 +178,21 @@ func buildPostgresTemplate(ctx context.Context, adminDSN string) (string, string
 
 	name := fmt.Sprintf("billet_tpl_%d_%s", os.Getpid(), token())
 
+	// A CREATE THE SERVER REFUSED BECAUSE THE NAME IS ANOTHER'S leaves nothing of
+	// this package's; any other failed create may have made the database, its
+	// answer lost, and every failure after a create made it: each is dropped.
 	err = adminExec(ctx, adminDSN, `CREATE DATABASE `+quote(name)+` TEMPLATE template0`)
-	if err == nil {
-		err = migrateTemplate(ctx, adminDSN, name)
-	} else {
-		err = fmt.Errorf("create the template database (a database needs CREATEDB): %w", err)
+	if errors.Is(err, errNameTaken) {
+		return "", "", fmt.Errorf("create the template database: %w", err)
 	}
 
-	// A CREATE WHOSE ANSWER WAS LOST MAY HAVE MADE THE DATABASE, so the name is
-	// dropped if it exists unless the server said it was another's.
 	if err != nil {
-		if errors.Is(err, errNameTaken) {
-			return "", "", err
-		}
+		err = fmt.Errorf("create the template database (a database needs CREATEDB): %w", err)
+	} else {
+		err = migrateTemplate(ctx, adminDSN, name)
+	}
 
+	if err != nil {
 		dropCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), dropBudget)
 		defer cancel()
 
@@ -211,7 +211,7 @@ func buildPostgresTemplate(ctx context.Context, adminDSN string) (string, string
 func serverVersion(ctx context.Context, adminDSN string) (int, error) {
 	admin, err := sql.Open("pgx", adminDSN)
 	if err != nil {
-		return 0, scrub(err, adminDSN)
+		return 0, safe(err)
 	}
 
 	defer func() { _ = admin.Close() }()
@@ -219,7 +219,7 @@ func serverVersion(ctx context.Context, adminDSN string) (int, error) {
 	var version int
 	//billet:ignore rawsql // SHOW reads a server setting; sqlc has no catalogue entry for one
 	if err := admin.QueryRowContext(ctx, `SHOW server_version_num`).Scan(&version); err != nil {
-		return 0, scrub(err, adminDSN)
+		return 0, safe(err)
 	}
 
 	return version, nil
@@ -233,7 +233,7 @@ func migrateTemplate(ctx context.Context, adminDSN, name string) error {
 		return err
 	}
 
-	if err := createSchema(ctx, dsn, name, adminDSN); err != nil {
+	if err := createSchema(ctx, dsn, name); err != nil {
 		return err
 	}
 
@@ -246,11 +246,11 @@ func migrateTemplate(ctx context.Context, adminDSN, name string) error {
 
 	db, err := state.OpenPostgres(ctx, stateDir, state.DSN(dsn))
 	if err != nil {
-		return fmt.Errorf("migrate the template ledger: %w", scrub(err, adminDSN))
+		return fmt.Errorf("migrate the template ledger: %w", err)
 	}
 
 	if err := db.Close(); err != nil {
-		return fmt.Errorf("close the template ledger: %w", scrub(err, adminDSN))
+		return fmt.Errorf("close the template ledger: %w", err)
 	}
 
 	if err := adminExec(ctx, adminDSN, `ALTER DATABASE `+quote(name)+` WITH ALLOW_CONNECTIONS false`); err != nil {
@@ -263,10 +263,10 @@ func migrateTemplate(ctx context.Context, adminDSN, name string) error {
 // createSchema makes the ledger's schema in the database dsn names, once the
 // server says that is the database name, over a connection closed before it
 // returns.
-func createSchema(ctx context.Context, dsn, name, adminDSN string) error {
+func createSchema(ctx context.Context, dsn, name string) error {
 	db, err := sql.Open("pgx", dsn)
 	if err != nil {
-		return fmt.Errorf("open the template database: %w", scrub(err, adminDSN))
+		return fmt.Errorf("open the template database: %w", safe(err))
 	}
 
 	defer func() { _ = db.Close() }()
@@ -274,7 +274,7 @@ func createSchema(ctx context.Context, dsn, name, adminDSN string) error {
 	var current string
 	//billet:ignore rawsql // asks the server which database a DSN reached, not a query over billet's tables
 	if err := db.QueryRowContext(ctx, `SELECT current_database()`).Scan(&current); err != nil {
-		return fmt.Errorf("ask the template database its name: %w", scrub(err, adminDSN))
+		return fmt.Errorf("ask the template database its name: %w", safe(err))
 	}
 
 	if current != name {
@@ -283,7 +283,7 @@ func createSchema(ctx context.Context, dsn, name, adminDSN string) error {
 
 	//billet:ignore rawsql // schema for a test's ledger, made before the migrations sqlc is told about
 	if _, err := db.ExecContext(ctx, `CREATE SCHEMA `+quote(pgSchema)); err != nil {
-		return fmt.Errorf("create the template's schema: %w", scrub(err, adminDSN))
+		return fmt.Errorf("create the template's schema: %w", safe(err))
 	}
 
 	return nil
@@ -295,13 +295,13 @@ func dropDatabase(ctx context.Context, adminDSN, name string) error {
 }
 
 // adminExec runs one statement on the admin DSN's database, over a connection
-// closed before it returns, with the DSN's password kept out of its error. A
-// server that says the database's name is taken answers errNameTaken, read
-// from the server's own words before anything is scrubbed from them.
+// closed before it returns, with its error made safe to show. A server that
+// says the database's name is taken answers errNameTaken, read from the
+// server's code and never from its text.
 func adminExec(ctx context.Context, adminDSN, stmt string) error {
 	admin, err := sql.Open("pgx", adminDSN)
 	if err != nil {
-		return scrub(err, adminDSN)
+		return safe(err)
 	}
 
 	defer func() { _ = admin.Close() }()
@@ -309,12 +309,12 @@ func adminExec(ctx context.Context, adminDSN, stmt string) error {
 	//billet:ignore rawsql // creates, closes or drops a test's database, a server operation and not a query over billet's tables
 	if _, err := admin.ExecContext(ctx, stmt); err != nil {
 		// 42P04 a database by the name exists; 23505 another create of the name
-		// committed first.
-		if raw := err.Error(); strings.Contains(raw, "(SQLSTATE 42P04)") || strings.Contains(raw, "(SQLSTATE 23505)") {
-			return fmt.Errorf("%w: %w", errNameTaken, scrub(err, adminDSN))
+		// committed first. The server's code, never its text.
+		if code := sqlState(err); code == "42P04" || code == "23505" {
+			return fmt.Errorf("%w: %w", errNameTaken, safe(err))
 		}
 
-		return scrub(err, adminDSN)
+		return safe(err)
 	}
 
 	return nil
@@ -329,7 +329,8 @@ var errNameTaken = errors.New("the database's name is taken")
 // database parameter, which the driver reads after the path, is removed.
 func databaseDSN(adminDSN, name string) (string, error) {
 	u, err := url.Parse(adminDSN)
-	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") || u.Opaque != "" {
+	if err != nil || (!strings.HasPrefix(adminDSN, "postgres://") && !strings.HasPrefix(adminDSN, "postgresql://")) ||
+		u.Opaque != "" {
 		return "", errors.New("the PostgreSQL DSN is not a postgres:// URL this package can point at " +
 			"another database (its text is not shown, since it may hold a password)")
 	}
@@ -346,56 +347,41 @@ func databaseDSN(adminDSN, name string) (string, error) {
 	return u.String(), nil
 }
 
-// scrub is err with the DSN's password replaced wherever its text carries it:
-// the DSN whole, its user part and its query as written, the password decoded
-// and in either escaping, and any password= parameter, since the driver quotes
-// a DSN it cannot parse as it was given.
-func scrub(err error, dsn string) error {
-	u, parseErr := url.Parse(dsn)
-	if parseErr != nil {
-		return errors.New("a PostgreSQL error, not shown, since the DSN it may quote is not a URL")
-	}
-
-	secrets := []string{dsn, u.RawQuery}
-	if u.User != nil {
-		secrets = append(secrets, u.User.String())
-	}
-
-	for _, pw := range []string{userPassword(u), u.Query().Get("password")} {
-		if pw != "" {
-			secrets = append(secrets, pw, url.QueryEscape(pw), url.PathEscape(pw))
-		}
-	}
-
-	text := err.Error()
-
-	for _, secret := range secrets {
-		if secret != "" {
-			text = strings.ReplaceAll(text, secret, "xxxxx")
-		}
-	}
-
-	text = passwordParam.ReplaceAllString(text, "${1}xxxxx")
-
-	if text == err.Error() {
+// safe is the driver's error, when the server said it (a SQLSTATE, which never
+// quotes the DSN), or one whether it ran out of time, and otherwise a fixed
+// diagnostic: the driver quotes a DSN it cannot parse or dial as it was given,
+// in an escaping of its own, so no scrubbing of its text can be trusted to have
+// taken the password out.
+func safe(err error) error {
+	switch {
+	case sqlState(err) != "":
 		return err
+	case errors.Is(err, context.DeadlineExceeded):
+		return fmt.Errorf("the PostgreSQL server did not answer in time: %w", context.DeadlineExceeded)
+	case errors.Is(err, context.Canceled):
+		return fmt.Errorf("the PostgreSQL server's answer was not waited for: %w", context.Canceled)
 	}
 
-	return errors.New(text)
+	return errPostgresUnreached
 }
 
-// passwordParam is a password parameter in a DSN's text, in either form.
-var passwordParam = regexp.MustCompile(`(?i)(password\s*=\s*)[^&\s"']*`)
+// errPostgresUnreached is a driver error the server did not say.
+var errPostgresUnreached = errors.New("the PostgreSQL DSN could not be parsed or its server reached; " +
+	"the driver's text is not shown, since it quotes the DSN")
 
-// userPassword is the password in a URL's user part, or "".
-func userPassword(u *url.URL) string {
-	if u.User == nil {
-		return ""
+// serverError is an error the PostgreSQL server answered with.
+type serverError interface {
+	error
+	SQLState() string
+}
+
+// sqlState is the server's SQLSTATE in err, or "".
+func sqlState(err error) string {
+	if server, ok := errors.AsType[serverError](err); ok {
+		return server.SQLState()
 	}
 
-	pw, _ := u.User.Password()
-
-	return pw
+	return ""
 }
 
 // quote is a PostgreSQL identifier, quoted.
