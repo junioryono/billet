@@ -89,13 +89,16 @@ func (h *launchingHost) ResumeWorkspace(context.Context, provider.Spec, provider
 	return nil, errUnused
 }
 
-func (h *launchingHost) TakeView(context.Context, string, string) (string, error) {
+// forkingHost is a launchingHost that takes views and forks, and does not suspend.
+type forkingHost struct{ *launchingHost }
+
+func (h forkingHost) TakeView(context.Context, string, string) (string, error) {
 	return "", errUnused
 }
 
-func (h *launchingHost) ReleaseView(context.Context, provider.CheckoutView) error { return errUnused }
+func (h forkingHost) ReleaseView(context.Context, provider.CheckoutView) error { return errUnused }
 
-func (h *launchingHost) ForkCheckout(context.Context, string, provider.CheckoutView, string) error {
+func (h forkingHost) ForkCheckout(context.Context, string, provider.CheckoutView, string) error {
 	return errUnused
 }
 
@@ -110,6 +113,16 @@ type suspendingHost struct {
 
 	released bool
 	resumed  int
+}
+
+func (h *suspendingHost) TakeView(context.Context, string, string) (string, error) {
+	return "", errUnused
+}
+
+func (h *suspendingHost) ReleaseView(context.Context, provider.CheckoutView) error { return errUnused }
+
+func (h *suspendingHost) ForkCheckout(context.Context, string, provider.CheckoutView, string) error {
+	return errUnused
 }
 
 func (h *suspendingHost) RestoredReleased(context.Context, string) (bool, error) {
@@ -544,15 +557,16 @@ func TestADeliverRenewsTheTokenThroughTheBackend(t *testing.T) {
 	}
 }
 
-// A BACKEND THAT DOES NOT SUSPEND IS ASKED NO SUSPEND, RESUME, VIEW OR FORK (#1070): each
-// is refused, a resume and a fork as not attempted, and a fork restores nothing.
+// A BACKEND THAT NEITHER SUSPENDS NOR FORKS IS ASKED NO SUSPEND, RESUME, VIEW OR FORK
+// (#1070, #1150): each is refused, a resume and a fork as not attempted, and a fork
+// restores nothing.
 func TestABackendThatDoesNotSuspendIsAskedNothingOfIt(t *testing.T) {
 	t.Parallel()
 
 	r, host := launchingRunner(t, nil)
 
-	if _, suspends := any(host).(provider.WorkspaceSuspender); suspends {
-		t.Fatal("the test's host suspends; it must not")
+	if _, forks := any(host).(provider.WorkspaceForker); forks {
+		t.Fatal("the test's host forks; it must not")
 	}
 
 	cmd := aLaunch()
@@ -818,6 +832,42 @@ func TestAWorkspaceIsStartedOnlyOnTheStoreItNames(t *testing.T) {
 			len(host.specs()) != 0):
 			t.Errorf("%s: started %d, nothing started %t, not attempted %t, stopped %t, %v; want none, gone with "+
 				"its checkout kept", name, len(host.specs()), out.NothingStarted, out.NotAttempted, out.Stopped, err)
+		}
+	}
+}
+
+// A BACKEND THAT FORKS AND DOES NOT SUSPEND IS ASKED VIEWS AND FORKS, AND NO SUSPEND OR
+// RESUME (#1150): the two are capabilities apart, each asked of the interface that says it.
+func TestABackendThatForksIsAskedForksAndNoSuspend(t *testing.T) {
+	t.Parallel()
+
+	host := forkingHost{&launchingHost{fakeProvider: &fakeProvider{kind: config.ProviderFirecracker}}}
+	if _, suspends := any(host).(provider.WorkspaceSuspender); suspends {
+		t.Fatal("the test's forking host suspends; it must not")
+	}
+
+	a, node := newAllocatorWithHost(t)
+	r := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, host, nil)
+
+	cmd := aLaunch()
+	cmd.Generation, cmd.View, cmd.ViewSnap, cmd.Branch = strings.Repeat("d", workspace.IDLength),
+		strings.Repeat("e", workspace.IDLength), "snap", "billet/fork"
+	cmd.GenerationEvidence = &nodeapi.GenerationEvidence{}
+
+	for _, kind := range []nodeapi.CommandKind{nodeapi.CommandWorkspaceSuspend, nodeapi.CommandWorkspaceResume} {
+		if res := r.WorkspaceCommand(t.Context(), kind, cmd, false); res.OK || !strings.Contains(res.Error, "cannot") {
+			t.Errorf("%s on a backend that forks and does not suspend = %+v (%s), want it refused", kind,
+				res.Workspace, res.Error)
+		}
+	}
+
+	// ASKED OF THE BACKEND, which answers the stand-in's own error: never refused for want
+	// of the capability.
+	for _, kind := range []nodeapi.CommandKind{nodeapi.CommandWorkspaceView, nodeapi.CommandWorkspaceReleaseView} {
+		if res := r.WorkspaceCommand(t.Context(), kind, cmd, false); strings.Contains(res.Error, "cannot") ||
+			!strings.Contains(res.Error, errUnused.Error()) {
+			t.Errorf("%s on a backend that forks = %+v (%s), want it asked of the backend", kind, res.Workspace,
+				res.Error)
 		}
 	}
 }
