@@ -376,7 +376,9 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 	}
 
 	t.Logf("CONFIRM that B's agent continues the conversation from A, then detach (ctrl-b d)")
-	holdForLogin(t, s.provider, provider.InstanceName(workspaceIn(t, s, b.ID).CurrentCompute))
+	// A SHORTER HOLD TO CONFIRM, so the guard's window stays bounded.
+	holdTerminal(t, s.provider, provider.InstanceName(workspaceIn(t, s, b.ID).CurrentCompute),
+		min(hold, 5*time.Minute))
 
 	// SIGNED OUT, so the login the run made is revoked with its token.
 	out, status := shB.run(t, signOut)

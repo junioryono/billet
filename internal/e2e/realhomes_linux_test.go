@@ -744,6 +744,14 @@ func holdForLogin(t *testing.T, p provider.Provider, instance string) {
 		return
 	}
 
+	holdTerminal(t, p, instance, hold)
+}
+
+// holdTerminal hands this test's terminal to the coding agent's own tmux session in
+// instance's guest for at most hold, or until it is detached.
+func holdTerminal(t *testing.T, p provider.Provider, instance string, hold time.Duration) {
+	t.Helper()
+
 	shell := openHomeShell(t, p, instance)
 	if err := relay.WriteFrame(shell.stream, relay.KindData, []byte(
 		"exec sudo -u runner tmux -S /run/billet/agent/tmux.sock attach -t =billet-agent\n")); err != nil {
