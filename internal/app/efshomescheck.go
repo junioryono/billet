@@ -261,6 +261,6 @@ func (h *EFSHomes) proveCheck(spec efshome.Spec, ap efshome.AccessPoint) error {
 }
 
 // Probe is nothing for a cephfs home: its node proves its own cluster.
-func (CephFSHomes) Probe(context.Context) (*nodeapi.HomeProbe, error) {
+func (*CephFSHomes) Probe(context.Context) (*nodeapi.HomeProbe, error) {
 	return nil, nil //nolint:nilnil // no probe is a state, not an error
 }

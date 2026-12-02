@@ -64,7 +64,7 @@ func (f *fakeCephHomes) RenewAfter() time.Duration                         { ret
 func (*fakeCephHomes) Current(context.Context, nodeapi.HomeDelivery) error { return nil }
 
 func (*fakeCephHomes) Probe(context.Context) (*nodeapi.HomeProbe, error) {
-	return nil, nil //nolint:nilnil // no probe is a state, not an error
+	return nil, nil
 }
 
 func (*fakeCephHomes) Named(_ context.Context, ws workspace.Workspace) (nodeapi.HomeDelivery, bool, error) {
