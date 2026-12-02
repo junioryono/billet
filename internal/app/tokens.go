@@ -58,8 +58,9 @@ func targetTokens(client *tokenbroker.Client, target config.GitHubTarget) github
 // authenticate as one another.
 type TargetCredential struct {
 	// Key is the App key, set only for an organisation target on a deployment
-	// holding its key: a client that mints with the App's own JWT takes it.
-	Key []byte
+	// holding its key: a client that mints with the App's own JWT takes it. Its
+	// type redacts it wherever the credential is printed.
+	Key github.AppKey
 	// Tokens is the target's installation tokens, always set: the broker's, or
 	// minted on the key and narrowed by KeyTokenScope. A client that takes Key when
 	// it is set takes these otherwise.

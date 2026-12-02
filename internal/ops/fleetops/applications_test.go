@@ -442,10 +442,11 @@ func TestAnOperatorSetsQuotasAndRemovesAnApplication(t *testing.T) {
 	}
 }
 
-// A LIST CONTINUES AFTER AN APPLICATION (#1113): `list --after <id>` prints the
-// applications that follow it in the order, the earlier ones not again, and an id
-// that names none is refused.
-func TestAListContinuesAfterAnApplication(t *testing.T) {
+// A LIST CONTINUES AT A PAGE'S CURSOR (#1113): `list --after <cursor>` prints the
+// applications that follow its place, the earlier ones not again, even when the
+// application at the cursor was removed since; a cursor that is not one is
+// refused, and a page past the last says no more follow.
+func TestAListContinuesAtAPagesCursor(t *testing.T) {
 	cfg := writeJobsConfig(t, t.TempDir())
 	for _, name := range []string{"first", "second", "third"} {
 		apps(t, cfg, "", "create", "--name", name, "--owner", "acme")
@@ -453,25 +454,44 @@ func TestAListContinuesAfterAnApplication(t *testing.T) {
 
 	all, _ := apps(t, cfg, "", "list", "--json")
 	var listed []struct {
-		ID   string `json:"id"`
-		Name string `json:"name"`
+		ID string `json:"id"`
 	}
 	if err := json.Unmarshal([]byte(all), &listed); err != nil || len(listed) != 3 {
 		t.Fatalf("the whole list read as %q, %v", all, err)
 	}
 
-	rest, _ := apps(t, cfg, "", "list", "--json", "--after", listed[0].ID)
+	at, err := ledgerOf(t, cfg).Application(t.Context(), listed[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cursor := applicationCursorText(alloc.CursorAfter(&at))
+	// THE APPLICATION AT THE CURSOR IS REMOVED BETWEEN THE PAGES.
+	apps(t, cfg, "", "remove", listed[0].ID)
+
+	rest, _ := apps(t, cfg, "", "list", "--json", "--after", cursor)
 	var after []struct {
-		ID string `json:"id"`
+		ID    string `json:"id"`
+		State string `json:"state"`
 	}
 	if err := json.Unmarshal([]byte(rest), &after); err != nil {
 		t.Fatal(err)
 	}
-	if len(after) != 2 || after[0].ID != listed[1].ID || after[1].ID != listed[2].ID {
-		t.Errorf("after %s listed %+v; want %s and %s", listed[0].Name, after, listed[1].ID, listed[2].ID)
+	if len(after) < 2 || after[0].ID != listed[1].ID || after[1].ID != listed[2].ID {
+		t.Errorf("after the first, removed since, listed %+v; want %s and %s next", after, listed[1].ID,
+			listed[2].ID)
 	}
 
-	if err := appsErr(t, cfg, "", "list", "--after", strings.Repeat("0", 32)); err == nil {
-		t.Error("--after an application that does not exist was taken")
+	if err := appsErr(t, cfg, "", "list", "--after", listed[0].ID); err == nil ||
+		!strings.Contains(err.Error(), "cursor") {
+		t.Errorf("--after a bare id: %v; want the cursor's shape named", err)
+	}
+
+	last, err := ledgerOf(t, cfg).Application(t.Context(), listed[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	end, _ := apps(t, cfg, "", "list", "--after", applicationCursorText(alloc.CursorAfter(&last)))
+	if !strings.Contains(end, "No more applications follow") {
+		t.Errorf("a page past the last printed %q", end)
 	}
 }

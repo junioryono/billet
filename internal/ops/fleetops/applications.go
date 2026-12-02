@@ -266,8 +266,7 @@ func cmdApplicationsList(ctx context.Context, env cli.Env, args []string) error 
 	fs := cli.NewFlagSet("billet applications list", env.Stdout)
 	cfgPath := cli.AddConfigFlag(fs)
 	asJSON := fs.Bool("json", false, "print the applications as one JSON array")
-	after := fs.String("after", "", "list the page after this application's id, as a full page's last line "+
-		"names it")
+	after := fs.String("after", "", "list the page after this cursor, as a full page names it")
 	if err := cli.Parse(fs, args); err != nil {
 		return err
 	}
@@ -278,13 +277,14 @@ func cmdApplicationsList(ctx context.Context, env cli.Env, args []string) error 
 	}
 	defer closeDB()
 
-	// A PAGE BEGINS AFTER AN APPLICATION'S PLACE IN THE ORDER (#1113), read by its
-	// id whether it stands or was removed, so every application can be listed.
-	var cursor *alloc.Application
+	// A PAGE BEGINS AT THE PLACE THE LAST ONE ENDED (#1113), carried whole in the
+	// cursor that page printed, never looked up again: an application removed since
+	// would otherwise move the place, and the standing ones after it be skipped.
+	var cursor *alloc.ApplicationCursor
 	if *after != "" {
-		at, err := a.Application(ctx, *after)
+		at, err := parseApplicationCursor(*after)
 		if err != nil {
-			return fmt.Errorf("billet applications list --after: %w", err)
+			return err
 		}
 		cursor = &at
 	}
@@ -295,7 +295,7 @@ func cmdApplicationsList(ctx context.Context, env cli.Env, args []string) error 
 	}
 	more := ""
 	if len(apps) == applicationsListed {
-		more = apps[len(apps)-1].ID
+		more = applicationCursorText(alloc.CursorAfter(&apps[len(apps)-1]))
 	}
 
 	if *asJSON {
@@ -312,7 +312,12 @@ func cmdApplicationsList(ctx context.Context, env cli.Env, args []string) error 
 		return printJSON(env, "applications", out)
 	}
 
-	if len(apps) == 0 {
+	switch {
+	case len(apps) == 0 && cursor != nil:
+		fmt.Fprintln(env.Stdout, "No more applications follow.")
+
+		return nil
+	case len(apps) == 0:
 		fmt.Fprintln(env.Stdout, "No application is registered.")
 
 		return nil
@@ -336,6 +341,30 @@ func cmdApplicationsList(ctx context.Context, env cli.Env, args []string) error 
 	}
 
 	return nil
+}
+
+// applicationCursorText is a page's place as `list --after` takes it: whether the
+// application there stood, when it was made in nanoseconds, and its id.
+func applicationCursorText(c alloc.ApplicationCursor) string {
+	state := "standing"
+	if c.Removed {
+		state = "removed"
+	}
+
+	return fmt.Sprintf("%s.%d.%s", state, c.CreatedAt.UnixNano(), c.ID)
+}
+
+// parseApplicationCursor reads a cursor applicationCursorText wrote.
+func parseApplicationCursor(text string) (alloc.ApplicationCursor, error) {
+	state, rest, ok := strings.Cut(text, ".")
+	nanos, id, ok2 := strings.Cut(rest, ".")
+	n, err := strconv.ParseInt(nanos, 10, 64)
+	if !ok || !ok2 || err != nil || (state != "standing" && state != "removed") || len(id) != 32 {
+		return alloc.ApplicationCursor{}, errors.New("billet applications list --after takes the cursor a full " +
+			"page printed, as standing.<nanoseconds>.<id>")
+	}
+
+	return alloc.ApplicationCursor{Removed: state == "removed", CreatedAt: time.Unix(0, n).UTC(), ID: id}, nil
 }
 
 // quotaFlags are the three quota flags a create or a quota change takes.

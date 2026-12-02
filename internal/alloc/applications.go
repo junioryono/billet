@@ -326,18 +326,39 @@ func (a *Allocator) Applications(ctx context.Context, limit int) ([]Application,
 	return a.ApplicationsAfter(ctx, nil, limit)
 }
 
+// ApplicationCursor is a place in Applications' order (#1113): whether the
+// application there stood when its page was read, when it was made, and its id.
+// It is the place itself, never a lookup of the application, so a page continues
+// where the last one ended even when that application was removed since: an
+// application removed between pages moves to the removed ones, which follow, and
+// is never skipped.
+type ApplicationCursor struct {
+	Removed   bool
+	CreatedAt time.Time
+	ID        string
+}
+
+// CursorAfter is the place of ap, as its page read it.
+func CursorAfter(ap *Application) ApplicationCursor {
+	return ApplicationCursor{Removed: !ap.RemovedAt.IsZero(), CreatedAt: ap.CreatedAt, ID: ap.ID}
+}
+
 // ApplicationsAfter is the page of at most limit applications that follows after
 // in Applications' order (#1113): standing ones first, each set newest first. A nil
 // after is the first page; a page of limit rows may have more after its last.
-func (a *Allocator) ApplicationsAfter(ctx context.Context, after *Application, limit int) ([]Application, error) {
+func (a *Allocator) ApplicationsAfter(ctx context.Context, after *ApplicationCursor, limit int,
+) ([]Application, error) {
 	if limit <= 0 {
 		return nil, errors.New("alloc: a list of applications holds at least one")
 	}
 
 	cursor := ledgerdb.ListApplicationsParams{AfterStanding: -1, MaxRows: int64(limit)}
 	if after != nil {
+		if !edgeSessionID.MatchString(after.ID) {
+			return nil, errors.New("alloc: a cursor names an application by its id")
+		}
 		cursor.AfterStanding = 0
-		if !after.RemovedAt.IsZero() {
+		if after.Removed {
 			cursor.AfterStanding = 1
 		}
 		cursor.AfterCreated, cursor.AfterID = ts(after.CreatedAt), after.ID

@@ -78,6 +78,10 @@ func TestLiveOwnerProofOfARepositoryTarget(t *testing.T) {
 		TotalCount   int `json:"total_count"`
 		Repositories []struct {
 			FullName string `json:"full_name"`
+			Owner    struct {
+				ID    int64  `json:"id"`
+				Login string `json:"login"`
+			} `json:"owner"`
 		} `json:"repositories"`
 	}
 	if err := json.Unmarshal(body, &page); err != nil {
@@ -90,8 +94,14 @@ func TestLiveOwnerProofOfARepositoryTarget(t *testing.T) {
 	t.Logf("RECORDED: GET /installation/repositories under the narrowed token: %d, total_count %d, %v", status,
 		page.TotalCount, names)
 	if page.TotalCount != 1 || len(names) != 1 || !strings.EqualFold(names[0], repository) {
-		t.Errorf("the narrowed token reaches %v; the proof reads the owner of the first, so it must be %s alone",
+		t.Fatalf("the narrowed token reaches %v; the proof reads the owner of the first, so it must be %s alone",
 			names, repository)
+	}
+	// THE PROOF'S ANSWER IS THE REPOSITORY'S OWNER, by id and login.
+	if got := page.Repositories[0].Owner; got.ID != account.ID || !strings.EqualFold(got.Login, account.Login) ||
+		!strings.EqualFold(account.Login, owner) {
+		t.Errorf("the proof answered account %d (%s); the repository's owner is %d (%s), and the login asked %s",
+			account.ID, account.Login, got.ID, got.Login, owner)
 	}
 
 	if user := os.Getenv("BILLET_LIVE_OWNER_USER"); user != "" {

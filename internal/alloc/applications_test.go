@@ -687,20 +687,57 @@ func TestEveryApplicationIsListedByPages(t *testing.T) {
 		want = append(want, m.id)
 	}
 
-	var got []string
-	var after *Application
-	for range 10 {
-		page := mustRead[[]Application](t)(a.ApplicationsAfter(ctx, after, 2))
-		for _, ap := range page {
-			got = append(got, ap.ID)
+	// PAGES OF ONE AND OF TWO: a page of one splits every same-instant pair across a
+	// page boundary, so the id's place in the order is what continues it.
+	for _, size := range []int{1, 2} {
+		var got []string
+		var after *ApplicationCursor
+		for range 20 {
+			page := mustRead[[]Application](t)(a.ApplicationsAfter(ctx, after, size))
+			for _, ap := range page {
+				got = append(got, ap.ID)
+			}
+			if len(page) < size {
+				break
+			}
+			at := CursorAfter(&page[len(page)-1])
+			after = &at
 		}
-		if len(page) < 2 {
-			break
+
+		if strings.Join(got, " ") != strings.Join(want, " ") {
+			t.Errorf("pages of %d listed %v; want %v, standing first and each newest first", size, got, want)
 		}
-		after = &page[len(page)-1]
+	}
+}
+
+// A PAGE CONTINUES WHERE THE LAST ENDED EVEN WHEN ITS LAST APPLICATION WAS REMOVED
+// SINCE: the cursor is the place the page read, so the standing applications after
+// it are listed next, never skipped for the removed ones.
+func TestAPageContinuesPastAnApplicationRemovedSince(t *testing.T) {
+	now := time.Date(2026, 12, 2, 9, 0, 0, 0, time.UTC)
+	a := quarantineFleet(t, &now)
+	ctx := t.Context()
+
+	for i := range 3 {
+		now = now.Add(time.Minute)
+		if _, err := a.CreateApplication(ctx, NewApplication{Name: fmt.Sprintf("app-%d", i),
+			Owner:  ApplicationOwner{ID: 4242, Login: "acme", Type: "Organization"},
+			Quotas: appQuotas, Ceilings: appCeilings, By: "operator ops"}); err != nil {
+			t.Fatal(err)
+		}
 	}
 
-	if strings.Join(got, " ") != strings.Join(want, " ") {
-		t.Errorf("pages of two listed %v; want %v, standing first and each newest first", got, want)
+	first := mustRead[[]Application](t)(a.ApplicationsAfter(ctx, nil, 2))
+	if len(first) != 2 {
+		t.Fatalf("the first page read %d", len(first))
+	}
+	at := CursorAfter(&first[1])
+	if _, err := a.RemoveApplication(ctx, first[1].ID, "operator ops"); err != nil {
+		t.Fatal(err)
+	}
+
+	next := mustRead[[]Application](t)(a.ApplicationsAfter(ctx, &at, 2))
+	if len(next) < 1 || !next[0].RemovedAt.IsZero() {
+		t.Errorf("the page after an application removed since read %+v; want the standing one after it first", next)
 	}
 }

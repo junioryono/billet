@@ -261,6 +261,7 @@ func TestTheApplicationsRouteOffersOnlyAnApplicationsKey(t *testing.T) {
 				Type, Scheme, Description string
 			} `json:"securitySchemes"`
 		} `json:"components"`
+		Security []map[string][]string `json:"security"`
 	}
 	if err := json.Unmarshal(schema(t), &doc); err != nil {
 		t.Fatal(err)
@@ -279,5 +280,16 @@ func TestTheApplicationsRouteOffersOnlyAnApplicationsKey(t *testing.T) {
 	}
 	if s := doc.Paths["/api/v1/jobs"]["get"].Security; s != nil {
 		t.Errorf("GET /api/v1/jobs overrides the document's schemes with %v", s)
+	}
+	// A PERSON'S ROUTES ARE OFFERED A PERSON'S CREDENTIALS ALONE: the document's
+	// alternatives are the session and the person's bearer, never a key.
+	var root []string
+	for _, alt := range doc.Security {
+		for name := range alt {
+			root = append(root, name)
+		}
+	}
+	if strings.Join(root, " ") != "session bearer" {
+		t.Errorf("the document offers %v; want the session, then the person's bearer", root)
 	}
 }
