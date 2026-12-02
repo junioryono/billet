@@ -425,8 +425,10 @@ func TestAStartNamesItsWorkspaceAndADestroyNamesItsHome(t *testing.T) {
 			t.Errorf("the destroy named home %+v, want one naming no credential", c.Workspace.Home)
 		}
 
-		if wire.askedFloors[idx] < nodeapi.VersionHomes {
-			t.Errorf("the destroy naming a home went with floor %d", wire.askedFloors[idx])
+		// A HINT, WHICH RAISES NOTHING: a node below the homes' wire never attached one.
+		if wire.askedFloors[idx] >= nodeapi.VersionHomes {
+			t.Errorf("the destroy naming a home went with floor %d, which would hold it from an older node",
+				wire.askedFloors[idx])
 		}
 	}
 

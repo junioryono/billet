@@ -183,9 +183,11 @@ func (p *Plane) WorkspaceCommand(
 		}
 	}
 
-	// A WORKSPACE'S NAME, ITS AGENT'S CONVERSATION OR A DESTROY'S HOME, only to a process
-	// that reads them (VersionHomes): the controller sends none below it.
-	if body.Name != "" || body.AgentConversation != "" || body.Home != nil {
+	// A WORKSPACE'S NAME OR ITS AGENT'S CONVERSATION, only to a process that reads them
+	// (VersionHomes): the controller sends neither below it. A DESTROY'S HOME IS A HINT and
+	// raises nothing: a node lets go of what its own record says it attached, and a node
+	// below the homes' wire never attached one, so holding its destroys would strand them.
+	if body.Name != "" || body.AgentConversation != "" {
 		pend.minWire = max(pend.minWire, nodeapi.VersionHomes)
 	}
 
@@ -283,6 +285,10 @@ func checkBrowserStart(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) 
 // carries, "" for none: a destroy alone names a home, and that home names no credential;
 // a workspace's start alone names the workspace and its conversation.
 func refusedHomeFields(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) string {
+	if (body.Name != "" || body.AgentConversation != "") && !nodeapi.LaunchesWorkspace(kind) {
+		return "names a workspace or its conversation, and only a workspace's start does"
+	}
+
 	switch {
 	case body.Home != nil && kind != nodeapi.CommandWorkspaceDestroy:
 		return "names a home, and only a destroy does"
@@ -290,8 +296,6 @@ func refusedHomeFields(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) 
 		if err := body.Home.CheckNamed(); err != nil {
 			return fmt.Sprintf("names a home that is refused: %v", err)
 		}
-	case (body.Name != "" || body.AgentConversation != "") && !nodeapi.LaunchesWorkspace(kind):
-		return "names a workspace or its conversation, and only a workspace's start does"
 	}
 
 	return ""

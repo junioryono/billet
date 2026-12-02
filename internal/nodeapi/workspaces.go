@@ -447,9 +447,13 @@ func (h HomeDelivery) CheckNamed() error {
 
 		return nil
 	case config.HomesEFS:
+		// AN EFS HOME A DESTROY NAMES MAY NAME NO ACCESS POINT: its node lets go of what it
+		// attached to the compute, whichever access point that was.
+		if h.EFS == nil {
+			return nil
+		}
+
 		switch {
-		case h.EFS == nil:
-			return errors.New("an EFS home names no access point")
 		case h.EFS.AccessKeyID != "" || h.EFS.SecretAccessKey != nil || h.EFS.SessionToken != nil ||
 			!h.EFS.ExpiresAt.IsZero():
 			return errors.New("a home a destroy names carries a credential")

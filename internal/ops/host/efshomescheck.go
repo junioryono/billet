@@ -103,6 +103,9 @@ func reportEFSHomes(ctx context.Context, env cli.Env, e config.EFSHomesConfig, s
 	if aps, err := efs.AccessPoints(ctx, e.FileSystemID); err != nil {
 		errs = append(errs, fmt.Errorf("could not list %s's access points: %w", e.FileSystemID, err))
 	} else {
+		// EVERY ACCESS POINT A HOME OF ONE DEPLOYMENT, AS EVERY MINT REQUIRES.
+		errs = append(errs, app.JudgeEFSAccessPoints(aps, "")...)
+
 		fmt.Fprintf(env.Stdout, "         %d access points of EFS's %d a file system\n", len(aps),
 			efsAccessPointLimit)
 	}

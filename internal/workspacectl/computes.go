@@ -234,11 +234,6 @@ func (c *Computes) Stop(ctx context.Context, cmp workspace.Compute) error {
 		dispatch.MinWire = nodeapi.VersionBrowserSessions
 	}
 
-	// A DESTROY NAMING A HOME, only to a process that reads it (VersionHomes).
-	if home != nil {
-		dispatch.MinWire = max(dispatch.MinWire, nodeapi.VersionHomes)
-	}
-
 	res, _, err := c.Ask(ctx, cmp.Node, nodeapi.CommandWorkspaceDestroy,
 		nodeapi.WorkspaceCommand{Compute: cmp.ID, Provider: cmp.Provider, Home: home}, dispatch)
 	if err != nil {

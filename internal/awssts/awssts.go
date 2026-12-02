@@ -156,12 +156,12 @@ func (c *Client) Whoami(ctx context.Context) (Identity, error) {
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return Identity{}, fmt.Errorf("awssts: %w", err)
+		return Identity{}, transportFailure(err)
 	}
 
 	defer func() { _ = resp.Body.Close() }()
 
-	payload, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
+	payload, err := readBounded(resp.Body)
 	if err != nil {
 		return Identity{}, fmt.Errorf("awssts: read response: %w", err)
 	}
@@ -268,12 +268,12 @@ func (c *Client) assume(ctx context.Context, roleARN, sessionName, externalID, p
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return awssig.Credentials{}, time.Time{}, fmt.Errorf("awssts: %w", err)
+		return awssig.Credentials{}, time.Time{}, transportFailure(err)
 	}
 
 	defer func() { _ = resp.Body.Close() }()
 
-	payload, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
+	payload, err := readBounded(resp.Body)
 	if err != nil {
 		return awssig.Credentials{}, time.Time{}, fmt.Errorf("awssts: read response: %w", err)
 	}
@@ -333,4 +333,35 @@ func scrub(body []byte, creds awssig.Credentials) []byte {
 // wrote, which could carry anything it echoed.
 func statusText(code int) string {
 	return strconv.Itoa(code) + " " + http.StatusText(code)
+}
+
+// transportFailure is a request that failed before STS answered, in fixed words: what the
+// HTTP client says can quote a redirect's Location, which whatever answered chose. A
+// cancellation and an elapsed deadline keep their sentinels.
+func transportFailure(err error) error {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return fmt.Errorf("awssts: the request was cancelled: %w", context.Canceled)
+	case errors.Is(err, context.DeadlineExceeded):
+		return fmt.Errorf("awssts: the request ran out of time: %w", context.DeadlineExceeded)
+	case errors.Is(err, errRedirected):
+		return errRedirected
+	default:
+		return errors.New("awssts: the request failed before STS answered")
+	}
+}
+
+// readBounded reads an answer of at most maxBody, refusing a longer one whole rather than
+// cut it: a cut could leave part of an echoed credential no scrub matches.
+func readBounded(body io.Reader) ([]byte, error) {
+	payload, err := io.ReadAll(io.LimitReader(body, maxBody+1))
+	if err != nil {
+		return nil, err
+	}
+
+	if len(payload) > maxBody {
+		return nil, fmt.Errorf("awssts: the answer is over %d bytes", maxBody)
+	}
+
+	return payload, nil
 }

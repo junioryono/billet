@@ -189,6 +189,8 @@ func TestHomeFieldsOnTheWrongCommandAreRefusedUnqueued(t *testing.T) {
 		"a credential on destroy":  {nodeapi.CommandWorkspaceDestroy, nodeapi.WorkspaceCommand{Home: &withKeys}},
 		"a name on a destroy":      {nodeapi.CommandWorkspaceDestroy, nodeapi.WorkspaceCommand{Name: "w"}},
 		"a conversation on a find": {nodeapi.CommandWorkspaceFind, nodeapi.WorkspaceCommand{AgentConversation: "c"}},
+		"a name beside a destroy's home": {nodeapi.CommandWorkspaceDestroy,
+			nodeapi.WorkspaceCommand{Home: named, Name: "w"}},
 	} {
 		if why := refusedHomeFields(tc.kind, tc.body); why == "" {
 			t.Errorf("%s was accepted", name)

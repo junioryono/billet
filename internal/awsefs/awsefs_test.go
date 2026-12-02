@@ -217,12 +217,12 @@ func TestListingsFollowEveryPage(t *testing.T) {
 			_, _ = io.WriteString(w, `{"AccessPoints":[`+strings.Replace(describedPoint, "abcdef0\"", "abcdef1\"", 1)+`]}`)
 		case "/2015-02-01/mount-targets":
 			if q.Get("Marker") == "" {
-				_, _ = io.WriteString(w, `{"MountTargets":[{"MountTargetId":"fsmt-1","IpAddress":"10.2.1.10","LifeCycleState":"available","AvailabilityZoneName":"us-west-2a"}],"NextMarker":"m2"}`)
+				_, _ = io.WriteString(w, `{"MountTargets":[{"MountTargetId":"fsmt-1","FileSystemId":"fs-0123456789abcdef0","IpAddress":"10.2.1.10","LifeCycleState":"available","AvailabilityZoneName":"us-west-2a"}],"NextMarker":"m2"}`)
 
 				return
 			}
 
-			_, _ = io.WriteString(w, `{"MountTargets":[{"MountTargetId":"fsmt-2","IpAddress":"10.2.2.10","LifeCycleState":"available","AvailabilityZoneName":"us-west-2b"}]}`)
+			_, _ = io.WriteString(w, `{"MountTargets":[{"MountTargetId":"fsmt-2","FileSystemId":"fs-0123456789abcdef0","IpAddress":"10.2.2.10","LifeCycleState":"available","AvailabilityZoneName":"us-west-2b"}]}`)
 		default:
 			t.Errorf("unexpected %s", r.URL.Path)
 		}
@@ -329,6 +329,47 @@ func TestAListingWithoutItsListIsRefused(t *testing.T) {
 
 		if err == nil {
 			t.Errorf("%s: a listing was answered", name)
+		}
+	}
+}
+
+// A REFUSAL'S ACCESS POINT ID IS KEPT ONLY WHEN IT IS ONE, since it is asked about and
+// printed after.
+func TestARefusalNamingNoAccessPointIsKeptNamingNone(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(409)
+		_, _ = io.WriteString(w, `{"ErrorCode":"AccessPointAlreadyExists","Message":"m","AccessPointId":"../x anything"}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	_, err := newTestClient(srv).CreateAccessPoint(t.Context(), efshome.HomeSpec(testFS, agentauth.Owner{Org: 1, User: 2},
+		1000000001), "tok", nil)
+
+	var api *APIError
+	if !errors.As(err, &api) || api.Code != "AccessPointAlreadyExists" || api.AccessPointID != "" {
+		t.Fatalf("a 409 naming no access point = %+v, want one naming none", err)
+	}
+}
+
+// A MOUNT TARGET LISTING WITHOUT ITS LIST, OR NAMING ANOTHER FILE SYSTEM'S, IS REFUSED.
+func TestAMountTargetListingThatIsNotOneIsRefused(t *testing.T) {
+	t.Parallel()
+
+	for name, body := range map[string]string{
+		"no list":               `{}`,
+		"another file system's": `{"MountTargets":[{"MountTargetId":"fsmt-1","FileSystemId":"fs-11111111111111111","IpAddress":"10.2.1.10","LifeCycleState":"available"}]}`,
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, body)
+		}))
+
+		_, err := newTestClient(srv).MountTargets(t.Context(), testFS)
+		srv.Close()
+
+		if err == nil {
+			t.Errorf("%s: answered", name)
 		}
 	}
 }

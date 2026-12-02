@@ -47,7 +47,9 @@ var ErrHomeRefused = errors.New("workspacectl: the workspace cannot be given its
 func WithHomes(h Homes) Option { return func(c *Controller) { c.homes = h } }
 
 // namedHome is the home a destroy of cmp names, nil for none: only a workspace's VMM on a
-// deployment with homes, to a process at the homes' wire.
+// deployment with homes, to a process at the homes' wire. A HINT: the node lets go of what
+// its own record says it attached, whatever the destroy names, so a destroy is never held
+// for it.
 func (c *Computes) namedHome(ctx context.Context, cmp workspace.Compute, wire int) (*nodeapi.HomeDelivery, error) {
 	if c.homes == nil || cmp.Kind != workspace.KindWorkspace || wire < nodeapi.VersionHomes {
 		return nil, nil
@@ -183,15 +185,16 @@ func (c *Controller) startHome(ctx context.Context, ws workspace.Workspace, cmp 
 
 	switch {
 	case errors.Is(err, ErrHomeRefused):
+		// BACKED OFF TOO: a refused resume waits rather than end, and is asked again only
+		// after the wait.
+		c.backOffStartHome(cmp.ID)
+
 		return nil, time.Time{}, false, err
 	case err != nil:
 		c.log.Warn("a workspace's home could not be made, so its start waits", "workspace", ws.ID,
 			"compute", cmp.ID, "error", err)
 
-		retry := c.startHomeRetry[cmp.ID]
-		retry.failures++
-		retry.at = c.now().Add(min(homeRetry<<min(retry.failures-1, 4), homeRetryMax))
-		c.startHomeRetry[cmp.ID] = retry
+		c.backOffStartHome(cmp.ID)
 
 		return nil, time.Time{}, false, nil
 	}
@@ -203,6 +206,15 @@ func (c *Controller) startHome(ctx context.Context, ws workspace.Workspace, cmp 
 	}
 
 	return &nodeapi.WorkspaceDelivery{Kind: nodeapi.DeliveryHome, Home: &home}, made, true, nil
+}
+
+// backOffStartHome waits a start whose home failed before it is made again: homeRetry,
+// doubled for each failure in a row, up to homeRetryMax.
+func (c *Controller) backOffStartHome(compute string) {
+	retry := c.startHomeRetry[compute]
+	retry.failures++
+	retry.at = c.now().Add(min(homeRetry<<min(retry.failures-1, 4), homeRetryMax))
+	c.startHomeRetry[compute] = retry
 }
 
 // startRetry is when a start whose home failed is asked again, and how many failed in a
@@ -280,8 +292,10 @@ func (c *Controller) renewHomes(ctx context.Context) error {
 		}
 	}
 
-	for id := range c.startHomes {
-		if !ids[id] {
+	// A START'S HOME IS KEPT ONLY WHILE IT MAY STILL BE SENT: a compute that ended, or a home
+	// past the time it is sent again, is forgotten, its credential with it.
+	for id, made := range c.startHomes {
+		if !ids[id] || !c.now().Before(made.made.Add(homeStartCache)) {
 			delete(c.startHomes, id)
 		}
 	}

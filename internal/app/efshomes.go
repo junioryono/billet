@@ -170,15 +170,22 @@ func (h *EFSHomes) Named(ctx context.Context, ws workspace.Workspace) (nodeapi.H
 		return nodeapi.HomeDelivery{}, false, nil
 	}
 
+	home := nodeapi.HomeDelivery{Backend: config.HomesEFS,
+		Owner: nodeapi.HomeOwner{Org: ws.OrganisationID, User: ws.OwnerID}}
+
+	// THE OWNER WHATEVER THE LEDGER RECORDS OF THEIR ACCESS POINT: the node lets go of what
+	// it attached to the compute, and the access point only says which it was.
 	ap, found, err := h.ledger.ReadEFSHomeAccessPoint(ctx, h.cfg.FileSystemID, ws.OrganisationID, ws.OwnerID)
-	if err != nil || !found {
+	if err != nil {
 		return nodeapi.HomeDelivery{}, false, err
 	}
 
-	return nodeapi.HomeDelivery{Backend: config.HomesEFS,
-		Owner: nodeapi.HomeOwner{Org: ws.OrganisationID, User: ws.OwnerID},
-		EFS: &nodeapi.EFSHomeDelivery{FileSystem: h.cfg.FileSystemID, Region: h.cfg.Region, AccessPoint: ap.ID,
-			AccessPointARN: ap.ARN}}, true, nil
+	if found {
+		home.EFS = &nodeapi.EFSHomeDelivery{FileSystem: h.cfg.FileSystemID, Region: h.cfg.Region,
+			AccessPoint: ap.ID, AccessPointARN: ap.ARN}
+	}
+
+	return home, true, nil
 }
 
 // proveFileSystem is the file system as proved within fileSystemProofLife, read and judged
@@ -206,6 +213,16 @@ func (h *EFSHomes) proveFileSystem(ctx context.Context) (efsProof, error) {
 	if errs := JudgeEFSFileSystem(h.cfg, fs, policy, policyErr); len(errs) > 0 {
 		return efsProof{}, fmt.Errorf("app: %s is not proved to confine a home to its owner: %w", h.cfg.FileSystemID,
 			errors.Join(errs...))
+	}
+
+	aps, err := h.efs.AccessPoints(ctx, h.cfg.FileSystemID)
+	if err != nil {
+		return efsProof{}, fmt.Errorf("app: could not list %s's access points: %w", h.cfg.FileSystemID, err)
+	}
+
+	if errs := JudgeEFSAccessPoints(aps, h.deployment); len(errs) > 0 {
+		return efsProof{}, fmt.Errorf("app: %s holds access points no home of this deployment's is: %w",
+			h.cfg.FileSystemID, errors.Join(errs...))
 	}
 
 	mts, err := h.efs.MountTargets(ctx, h.cfg.FileSystemID)
@@ -267,6 +284,52 @@ func JudgeEFSFileSystem(cfg config.EFSHomesConfig, fs awsefs.FileSystem, policy 
 	return errs
 }
 
+// JudgeEFSAccessPoints holds every access point on a homes file system to being a home
+// billet made: each forces a uid (one that does not mounts as the client's own uid, which
+// the access point boundary rests on no client choosing), each carries the deployment's
+// tag, and no two of different owners force one uid. deployment "" (billet check, which
+// names none) requires every access point to carry one deployment's tag, whichever.
+//
+// ONE PROVISIONER A FILE SYSTEM: two deployments allocating uids from ledgers of their
+// own could each give the same uid, so a file system holding another's access points is
+// refused, not shared.
+func JudgeEFSAccessPoints(aps []efshome.AccessPoint, deployment string) []error {
+	var errs []error
+
+	owners := map[int64]string{}
+
+	for _, ap := range aps {
+		tag := ap.Tags[efshome.TagDeployment]
+
+		switch {
+		case ap.PosixUser == nil || ap.PosixUser.UID <= 0:
+			errs = append(errs, fmt.Errorf("access point %s forces no uid, so a client through it acts as its "+
+				"own", ap.ID))
+
+			continue
+		case tag == "" || (deployment != "" && tag != deployment):
+			errs = append(errs, fmt.Errorf("access point %s is not this deployment's home (its %s tag is %q): a "+
+				"homes file system is one deployment's alone", ap.ID, efshome.TagDeployment, tag))
+
+			continue
+		}
+
+		if deployment == "" {
+			deployment = tag
+		}
+
+		who := ap.Tags[efshome.TagHome]
+		if prev, seen := owners[ap.PosixUser.UID]; seen && prev != who {
+			errs = append(errs, fmt.Errorf("access point %s forces uid %d, which another owner's access point "+
+				"forces too", ap.ID, ap.PosixUser.UID))
+		}
+
+		owners[ap.PosixUser.UID] = who
+	}
+
+	return errs
+}
+
 // EFSMountTargetAddrs are the mount targets a node's tunnel can be sent to: available,
 // with an IPv4 address, sorted. billet check and every home use this one choice.
 func EFSMountTargetAddrs(mts []awsefs.MountTarget) []string {
@@ -315,6 +378,8 @@ func (h *EFSHomes) Ensure(ctx context.Context, owner agentauth.Owner) (alloc.EFS
 
 		switch {
 		case err == nil:
+			h.found(ap.ID)
+
 			if err := h.prove(spec, ap, owner); err != nil {
 				return alloc.EFSHomeAccessPoint{}, 0, err
 			}
@@ -329,12 +394,24 @@ func (h *EFSHomes) Ensure(ctx context.Context, owner agentauth.Owner) (alloc.EFS
 	// NO OTHER ACCESS POINT ON THIS FILE SYSTEM FORCES THE OWNER'S UID: one given on another
 	// file system, or before a ledger was restored, may be forced here by an access point
 	// that is not theirs, and two owners would share one identity.
-	if err := h.uidFreeHere(ctx, owner, uid); err != nil {
+	existing, err := h.uidFreeHere(ctx, owner, uid)
+	if err != nil {
 		return alloc.EFSHomeAccessPoint{}, 0, err
 	}
 
-	ap, err := h.create(ctx, owner, spec)
-	if err != nil {
+	var ap efshome.AccessPoint
+
+	// ONE MADE BEFORE UNDER THE OWNER'S OWN TOKEN IS THEIRS, and is proved and recorded
+	// rather than made again beside it.
+	if existing != "" {
+		if ap, err = h.efs.DescribeAccessPoint(ctx, existing); err != nil {
+			return alloc.EFSHomeAccessPoint{}, 0, err
+		}
+
+		if err := h.prove(spec, ap, owner); err != nil {
+			return alloc.EFSHomeAccessPoint{}, 0, err
+		}
+	} else if ap, err = h.create(ctx, owner, spec); err != nil {
 		return alloc.EFSHomeAccessPoint{}, 0, err
 	}
 
@@ -391,22 +468,38 @@ func (h *EFSHomes) uid(ctx context.Context, owner agentauth.Owner) (int64, error
 }
 
 // uidFreeHere refuses an owner's uid that an access point on the file system not made
-// under one of the owner's own tokens forces.
-func (h *EFSHomes) uidFreeHere(ctx context.Context, owner agentauth.Owner, uid int64) error {
+// under one of the owner's own tokens forces, and answers the id of the one access point
+// made under the owner's tokens, "" for none; more than one is refused.
+func (h *EFSHomes) uidFreeHere(ctx context.Context, owner agentauth.Owner, uid int64) (string, error) {
 	aps, err := h.efs.AccessPoints(ctx, h.cfg.FileSystemID)
 	if err != nil {
-		return fmt.Errorf("app: list %s's access points before making owner %s's: %w", h.cfg.FileSystemID, owner, err)
+		return "", fmt.Errorf("app: list %s's access points before making owner %s's: %w", h.cfg.FileSystemID,
+			owner, err)
 	}
 
+	var theirs []string
+
 	for _, ap := range aps {
-		if ap.PosixUser != nil && ap.PosixUser.UID == uid &&
-			!efshome.TokenOwnedBy(ap.ClientToken, h.deployment, h.cfg.FileSystemID, owner) {
-			return fmt.Errorf("%w: access point %s on %s already forces owner %s's uid %d, and is not theirs",
+		owned := efshome.TokenOwnedBy(ap.ClientToken, h.deployment, h.cfg.FileSystemID, owner)
+		if owned {
+			theirs = append(theirs, ap.ID)
+		}
+
+		if ap.PosixUser != nil && ap.PosixUser.UID == uid && !owned {
+			return "", fmt.Errorf("%w: access point %s on %s already forces owner %s's uid %d, and is not theirs",
 				workspacectl.ErrHomeRefused, ap.ID, h.cfg.FileSystemID, owner, uid)
 		}
 	}
 
-	return nil
+	switch len(theirs) {
+	case 0:
+		return "", nil
+	case 1:
+		return theirs[0], nil
+	default:
+		return "", fmt.Errorf("%w: %s holds %d access points made under owner %s's tokens, and a home is one",
+			workspacectl.ErrHomeRefused, h.cfg.FileSystemID, len(theirs), owner)
+	}
 }
 
 // prove holds an access point EFS described to owner's spec: a state that passes is
@@ -476,6 +569,8 @@ func (h *EFSHomes) create(ctx context.Context, owner agentauth.Owner, spec efsho
 			return efshome.AccessPoint{}, err
 		}
 
+		h.found(ap.ID)
+
 		return h.settled(ctx, owner, spec, token, ap)
 	}
 
@@ -505,6 +600,14 @@ func (h *EFSHomes) goneLongEnough(id string) bool {
 	}
 
 	return !h.now().Before(first.Add(goneSettle))
+}
+
+// found forgets that id was ever not found: an absence counts only while it lasts.
+func (h *EFSHomes) found(id string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	delete(h.missing, id)
 }
 
 // settled waits for an access point made under token to become available, and proves it.

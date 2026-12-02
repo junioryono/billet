@@ -105,7 +105,7 @@ func (f *fakeEFS) FileSystemPolicy(context.Context, string) (string, error) {
 	return f.policy, nil
 }
 
-func (f *fakeEFS) CreateAccessPoint(_ context.Context, spec efshome.Spec, token string, _ map[string]string,
+func (f *fakeEFS) CreateAccessPoint(_ context.Context, spec efshome.Spec, token string, tags map[string]string,
 ) (efshome.AccessPoint, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -130,7 +130,7 @@ func (f *fakeEFS) CreateAccessPoint(_ context.Context, spec efshome.Spec, token 
 	id := "fsap-" + strings.Repeat("0", 16) + string(rune('a'+f.created))
 	ap := efshome.AccessPoint{
 		ID: id, ARN: "arn:aws:elasticfilesystem:us-west-2:123456789012:access-point/" + id, FileSystemID: spec.FileSystemID,
-		ClientToken: token, LifeCycleState: efshome.LifeCycleAvailable,
+		ClientToken: token, LifeCycleState: efshome.LifeCycleAvailable, Tags: tags,
 		PosixUser: &efshome.PosixUser{UID: spec.UID, GID: spec.UID}, RootPath: spec.Root,
 		CreationInfo: &efshome.CreationInfo{OwnerUID: spec.UID, OwnerGID: spec.UID, Permissions: efshome.HomeMode},
 	}
@@ -559,7 +559,8 @@ func TestAUIDAnotherAccessPointForcesHereRefusesTheHome(t *testing.T) {
 	efs.mu.Lock()
 	efs.points["fsap-00000000000000099"] = efshome.AccessPoint{ID: "fsap-00000000000000099", FileSystemID: efsTestFS,
 		ClientToken: "someone-elses", LifeCycleState: "available",
-		PosixUser: &efshome.PosixUser{UID: 1000000005, GID: 1000000005}, RootPath: "/homes/9/9"}
+		PosixUser: &efshome.PosixUser{UID: 1000000005, GID: 1000000005}, RootPath: "/homes/9/9",
+		Tags: map[string]string{efshome.TagDeployment: "d1", efshome.TagHome: "9-9"}}
 	efs.mu.Unlock()
 
 	// THE OWNER'S UID WAS GIVEN ELSEWHERE, as on another file system.
@@ -600,4 +601,62 @@ type invisibleEFS struct{ *fakeEFS }
 
 func (*invisibleEFS) DescribeAccessPoint(context.Context, string) (efshome.AccessPoint, error) {
 	return efshome.AccessPoint{}, &awsefs.APIError{Status: 404, Code: "AccessPointNotFound"}
+}
+
+// A FILE SYSTEM HOLDING AN ACCESS POINT THAT FORCES NO UID, OR ANOTHER DEPLOYMENT'S, IS NOT
+// PROVED, and no credential is minted on it: a client through the first acts as its own
+// uid, and another deployment allocates uids from a ledger of its own.
+func TestAFileSystemWithAnAccessPointNotThisDeploymentsHomeIsNotProved(t *testing.T) {
+	t.Parallel()
+
+	for name, ap := range map[string]efshome.AccessPoint{
+		"forcing no uid": {ID: "fsap-00000000000000098", FileSystemID: efsTestFS, LifeCycleState: "available",
+			Tags: map[string]string{efshome.TagDeployment: "d1"}},
+		"another deployment's": {ID: "fsap-00000000000000097", FileSystemID: efsTestFS, LifeCycleState: "available",
+			PosixUser: &efshome.PosixUser{UID: 1000000009, GID: 1000000009},
+			Tags:      map[string]string{efshome.TagDeployment: "d2"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			h, efs, sts, _ := testEFSHomes(t)
+
+			efs.mu.Lock()
+			efs.points[ap.ID] = ap
+			efs.mu.Unlock()
+
+			_, err := h.Home(t.Context(), ownedWorkspace(42, 7), workspace.Compute{})
+			if err == nil || errors.Is(err, workspacectl.ErrHomeRefused) {
+				t.Fatalf("a home on that file system = %v, want could-not-tell", err)
+			}
+
+			if len(sts.policies) != 0 || efs.created != 0 {
+				t.Errorf("%d credentials minted and %d access points made on it", len(sts.policies), efs.created)
+			}
+		})
+	}
+}
+
+// AN ACCESS POINT SURVIVING UNDER THE OWNER'S TOKEN IS ADOPTED, never made again beside it.
+func TestASurvivingAccessPointIsAdoptedNotMadeAgain(t *testing.T) {
+	t.Parallel()
+
+	h, efs, _, _ := testEFSHomes(t)
+
+	first, err := h.Home(t.Context(), ownedWorkspace(42, 7), workspace.Compute{})
+	if err != nil {
+		t.Fatalf("Home: %v", err)
+	}
+
+	// THE LEDGER FORGETS IT; EFS KEEPS IT.
+	h.ledger = newHomesAllocator(t)
+
+	again, err := h.Home(t.Context(), ownedWorkspace(42, 7), workspace.Compute{})
+	if err != nil || again.EFS.AccessPoint != first.EFS.AccessPoint || again.EFS.UID != first.EFS.UID {
+		t.Fatalf("after the ledger forgot = %+v, %v; want the surviving access point and uid", again.EFS, err)
+	}
+
+	if efs.created != 1 {
+		t.Errorf("%d access points made, want the one", efs.created)
+	}
 }

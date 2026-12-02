@@ -95,7 +95,7 @@ func TokenOwnedBy(token, deployment, fileSystem string, owner agentauth.Owner) b
 
 	n, err := strconv.Atoi(gen)
 
-	return err == nil && n > 0 && strconv.Itoa(n) == gen
+	return err == nil && n > 0 && n <= MaxTokenGenerations && strconv.Itoa(n) == gen
 }
 
 // MaxTokenGenerations bounds how many times an owner's home is made again after being

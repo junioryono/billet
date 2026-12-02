@@ -23,6 +23,7 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -272,6 +273,11 @@ func (c *Client) once(ctx context.Context, method, target string, payload []byte
 	apiErr.Code = bounded(string(ScrubCredentials([]byte(apiErr.Code), creds)), 64)
 	apiErr.Message = bounded(string(ScrubCredentials([]byte(apiErr.Message), creds)), 512)
 
+	// AN ID IS KEPT ONLY IF IT IS ONE: it is asked about and printed after.
+	if !accessPointIDRe.MatchString(apiErr.AccessPointID) {
+		apiErr.AccessPointID = ""
+	}
+
 	return resp.StatusCode, nil, apiErr, nil
 }
 
@@ -322,6 +328,9 @@ func bounded(s string, most int) string {
 
 	return s
 }
+
+// accessPointIDRe is an access point's id as EFS writes it.
+var accessPointIDRe = regexp.MustCompile(`^fsap-[0-9a-f]{8,40}$`)
 
 // The wire shapes.
 
@@ -552,8 +561,9 @@ func (c *Client) MountTargets(ctx context.Context, fileSystem string) ([]MountTa
 		}
 
 		var out struct {
-			MountTargets []struct {
+			MountTargets *[]struct {
 				MountTargetID        string `json:"MountTargetId"`
+				FileSystemID         string `json:"FileSystemId"`
 				IPAddress            string `json:"IpAddress"`
 				AvailabilityZoneName string `json:"AvailabilityZoneName"`
 				LifeCycleState       string `json:"LifeCycleState"`
@@ -564,7 +574,18 @@ func (c *Client) MountTargets(ctx context.Context, fileSystem string) ([]MountTa
 			return nil, err
 		}
 
-		for _, mt := range out.MountTargets {
+		// A PAGE WITHOUT ITS LIST, OR NAMING ANOTHER FILE SYSTEM'S TARGET, IS COULD-NOT-TELL:
+		// a node is sent to what this answers.
+		if out.MountTargets == nil {
+			return nil, fmt.Errorf("awsefs: a page of %s's mount targets carried no list", fileSystem)
+		}
+
+		for _, mt := range *out.MountTargets {
+			if mt.FileSystemID != fileSystem {
+				return nil, fmt.Errorf("awsefs: a page of %s's mount targets named one of another file system",
+					fileSystem)
+			}
+
 			all = append(all, MountTarget{ID: mt.MountTargetID, IP: mt.IPAddress,
 				AvailabilityZone: mt.AvailabilityZoneName, LifeCycleState: mt.LifeCycleState})
 		}

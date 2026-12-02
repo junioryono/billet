@@ -55,7 +55,8 @@ func TestRootPathAndTheClientTokenAreTheOwnersIDs(t *testing.T) {
 		}
 	}
 
-	for _, token := range []string{b, a + "-0", a + "-01", a + "-x", a + "x", ClientToken("d1", testFS, testOwner, 1) + "-1"} {
+	for _, token := range []string{b, a + "-0", a + "-01", a + "-x", a + "x", ClientToken("d1", testFS, testOwner, 1) + "-1",
+		ClientToken("d1", testFS, testOwner, MaxTokenGenerations+1)} {
 		if TokenOwnedBy(token, "d1", testFS, testOwner) {
 			t.Errorf("%q read as the owner's", token)
 		}
