@@ -37,14 +37,26 @@ type recordingHomes struct {
 	unrecorded []string
 	// owners is the owner each detach was asked for.
 	owners []agentauth.Owner
+	// failDetach fails the detach of the computes it names; whereAfterDetach, when set, is
+	// what Where answers once a detach has run; wheres counts Where's answers.
+	failDetach       map[string]bool
+	whereAfterDetach string
+	detachedOnce     bool
+	wheres           int
 }
 
 func (h *recordingHomes) Where(context.Context) (string, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
+	h.wheres++
+
 	if h.whereErr != nil {
 		return "", h.whereErr
+	}
+
+	if h.detachedOnce && h.whereAfterDetach != "" {
+		return h.whereAfterDetach, nil
 	}
 
 	if h.where == "" {
@@ -89,6 +101,11 @@ func (h *recordingHomes) Detach(_ context.Context, compute string, req agentauth
 		return h.detachErr
 	}
 
+	if h.failDetach[compute] {
+		return errors.New("the key could not be read back")
+	}
+
+	h.detachedOnce = true
 	h.detached = append(h.detached, compute+"/"+req.Backend)
 	h.owners = append(h.owners, req.Owner)
 
@@ -855,5 +872,97 @@ func TestADestroysMalformedHomeLeavesTheRecordToDecide(t *testing.T) {
 
 	if _, detached := homes.seen(); !slices.Equal(detached, []string{compute + "/cephfs"}) {
 		t.Errorf("detached %v, want the record's home", detached)
+	}
+}
+
+// A SWEEP PASSES OVER A RECORD IT CANNOT LET GO OF, never the ones after it; and a store
+// that cannot say where it is ends the pass, asked once, not once a record.
+func TestASweepIsHeldBackByNoOneRecord(t *testing.T) {
+	t.Parallel()
+
+	stuck, next := strings.Repeat("d", workspace.IDLength), strings.Repeat("e", workspace.IDLength)
+	req := agentauth.HomeRequest{Backend: nodeapi.HomeBackendCephFS, Owner: agentauth.Owner{Org: 42, User: 7}}
+
+	homes := &recordingHomes{failDetach: map[string]bool{stuck: true}}
+	r, _ := homesRunner(t, nil, homes)
+
+	for _, compute := range []string{stuck, next} {
+		if err := r.recordHome(compute, req, "cephfs homes/billet"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	r.releaseUnchargedHomes(t.Context(), nil)
+
+	if _, detached := homes.seen(); !slices.Equal(detached, []string{next + "/cephfs"}) {
+		t.Errorf("the sweep let go of %v, want the record after the stuck one", detached)
+	}
+
+	if _, found, err := r.readHomeRecord(stuck); err != nil || !found {
+		t.Errorf("the stuck record is gone (%v)", err)
+	}
+
+	unknown := &recordingHomes{}
+	r2, _ := homesRunner(t, nil, unknown)
+
+	for _, compute := range []string{stuck, next} {
+		if err := r2.recordHome(compute, req, "cephfs homes/billet"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	unknown.mu.Lock()
+	unknown.whereErr, unknown.wheres = errors.New("the monitors did not answer"), 0
+	unknown.mu.Unlock()
+
+	r2.releaseUnchargedHomes(t.Context(), nil)
+
+	unknown.mu.Lock()
+	wheres := unknown.wheres
+	unknown.mu.Unlock()
+
+	if wheres != 1 {
+		t.Errorf("a store that cannot say where it is was asked %d times in one pass, want once", wheres)
+	}
+}
+
+// A STORE THAT MOVED WHILE A KEY WAS REVOKED KEEPS THE RECORD: the revoke proved the key's
+// absence somewhere it may never have been.
+func TestARecordIsKeptWhenItsStoreMovedDuringTheRevoke(t *testing.T) {
+	t.Parallel()
+
+	compute := strings.Repeat("c", workspace.IDLength)
+	homes := &recordingHomes{whereAfterDetach: "cephfs elsewhere/billet"}
+	r, _ := homesRunner(t, nil, homes)
+
+	req := agentauth.HomeRequest{Backend: nodeapi.HomeBackendCephFS, Owner: agentauth.Owner{Org: 42, User: 7}}
+	if err := r.recordHome(compute, req, "cephfs homes/billet"); err != nil {
+		t.Fatal(err)
+	}
+
+	res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceDestroy,
+		nodeapi.WorkspaceCommand{Compute: compute, Provider: config.ProviderFirecracker}, false)
+	if res.OK || res.Workspace.Stopped {
+		t.Errorf("a destroy whose store moved during the revoke answered %+v", res)
+	}
+
+	if _, found, err := r.readHomeRecord(compute); err != nil || !found {
+		t.Errorf("the record of a revoke proved elsewhere is gone (%v)", err)
+	}
+}
+
+// A FAILED START OF A COMPUTE THAT IS NOT ONE KEEPS ITS PROOF: nothing was recorded for it,
+// so nothing is asked, and the answer that nothing started stands.
+func TestAFailedStartOfNoComputeKeepsItsAnswer(t *testing.T) {
+	t.Parallel()
+
+	cmd := aLaunch()
+	cmd.Compute = "../not-a-compute"
+
+	r, _ := homesRunner(t, nil, &recordingHomes{})
+
+	res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, false)
+	if res.OK || !res.Workspace.NothingStarted {
+		t.Errorf("a start of a compute that is not one answered %+v", res)
 	}
 }

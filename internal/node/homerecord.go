@@ -48,7 +48,11 @@ func (h homeRecord) request() agentauth.HomeRequest {
 }
 
 // releaseSweepBudget bounds one sweep's release of the homes no compute holds.
-const releaseSweepBudget = 45 * time.Second
+const releaseSweepBudget = 2 * time.Minute
+
+// errStoreUnknown is a release whose store could not say where it is: the store did not
+// answer, and the sweep asks it nothing more this pass.
+var errStoreUnknown = errors.New("where this node's homes are could not be told")
 
 // maxHomeRecord bounds a record's file.
 const maxHomeRecord = 4 << 10
@@ -99,9 +103,10 @@ func (r *Runner) recordHome(compute string, req agentauth.HomeRequest, where str
 
 		return nil
 	case found:
-		return fmt.Errorf("record %s's home: it was given a home on %s for %d/%d at %s, and is asked for one on %s for "+
-			"%d/%d at %s; what the first gave is let go of before another is given", compute, have.Backend, have.Org,
-			have.User, have.Where, want.Backend, want.Org, want.User, want.Where)
+		return fmt.Errorf("record %s's home: it was given a home on %s for %d/%d at %s by node %s, and is asked for one "+
+			"on %s for %d/%d at %s by node %s; what the first gave is let go of before another is given", compute,
+			have.Backend, have.Org, have.User, have.Where, have.Node, want.Backend, want.Org, want.User, want.Where,
+			want.Node)
 	}
 
 	raw, err := json.Marshal(want)
@@ -274,9 +279,10 @@ func (r *Runner) releaseUnchargedHomes(ctx context.Context, instances []*provide
 		listed[inst.Name] = true
 	}
 
-	// BOUNDED, AND ENDED BY THE FIRST COULD-NOT-TELL: the sweep runs on the node's loop, and
-	// a cluster that does not answer would hold it a timeout for every record; what is left
-	// is asked at the next sweep.
+	// BOUNDED, AND ENDED BY A STORE THAT DOES NOT ANSWER: the sweep runs on the node's loop,
+	// and a cluster that does not answer would hold it a timeout for every record. A record
+	// whose own release fails is passed over, never the ones after it, which would otherwise
+	// wait behind it at every sweep; what is left is asked at the next.
 	ctx, cancel := context.WithTimeout(ctx, releaseSweepBudget)
 	defer cancel()
 
@@ -291,17 +297,32 @@ func (r *Runner) releaseUnchargedHomes(ctx context.Context, instances []*provide
 		}
 
 		rec, found, err := r.readHomeRecord(compute)
-		if err != nil || !found || rec.Node != r.node {
-			// ANOTHER NODE'S RECORD, OR ONE THAT CANNOT BE READ, is let go of only by a
-			// destroy naming its compute here.
+
+		switch {
+		case err != nil:
+			r.log.Warn("could not read the home record of a compute the ledger no longer charges; its key is let "+
+				"go of only once it can be", "compute", compute, "error", err)
+
+			continue
+		case !found:
+			continue
+		case rec.Node != r.node:
+			// ANOTHER NODE'S RECORD is let go of only by a destroy naming its compute here.
+			r.log.Warn("a home record here names another node; it is let go of only by a destroy of its compute "+
+				"on this node", "compute", compute, "node", rec.Node)
+
 			continue
 		}
 
 		if err := r.releaseHome(ctx, compute, nil); err != nil {
-			r.log.Warn("could not let go of the home of a compute the ledger no longer charges; the rest are "+
-				"asked at the next sweep", "compute", compute, "error", err)
+			r.log.Warn("could not let go of the home of a compute the ledger no longer charges; asked again at the "+
+				"next sweep", "compute", compute, "error", err)
 
-			return
+			if errors.Is(err, errStoreUnknown) || ctx.Err() != nil {
+				return
+			}
+
+			continue
 		}
 
 		r.log.Info("let go of the home of a compute whose VMM ended without a destroy", "compute", compute)
@@ -344,7 +365,7 @@ func (r *Runner) releaseHome(ctx context.Context, compute string, hint *agentaut
 
 	where, err := a.Where(ctx)
 	if err != nil {
-		return fmt.Errorf("detach %s's home: where this node's homes are could not be told: %w", compute, err)
+		return fmt.Errorf("detach %s's home: %w: %w", compute, errStoreUnknown, err)
 	}
 
 	if where != rec.Where {

@@ -308,7 +308,13 @@ func TestThePreludeLaysOutCodexsHomeAsRuled(t *testing.T) {
 				t.Helper()
 				mustMkdir(t, local)
 
-				if err := os.Symlink("/elsewhere/auth.json", filepath.Join(local, "auth.json")); err != nil {
+				// A LINK TO A FILE THAT IS THERE, so only its being a link says it is replaced.
+				elsewhere := filepath.Join(filepath.Dir(local), "elsewhere.json")
+				if err := os.WriteFile(elsewhere, []byte("{}"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				if err := os.Symlink(elsewhere, filepath.Join(local, "auth.json")); err != nil {
 					t.Fatal(err)
 				}
 			}},

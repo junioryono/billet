@@ -263,11 +263,13 @@ func TestWhereTheHomesAreIsTheClustersOwnIdentity(t *testing.T) {
 	}
 
 	// A MAP NAMING NO FSID IS NO PLACE, and two of them must never compare equal.
-	f = newHomesFake()
-	f.answer["mon dump"] = reply{out: []byte(`{"mons": []}`)}
+	for _, dump := range []string{`{"mons": []}`, `{"fsid": "not-a-uuid", "mons": []}`} {
+		f = newHomesFake()
+		f.answer["mon dump"] = reply{out: []byte(dump)}
 
-	if got, err := newTestHomes(t, f).Where(t.Context()); err == nil {
-		t.Errorf("a monitor map naming no fsid is at %q", got)
+		if got, err := newTestHomes(t, f).Where(t.Context()); err == nil {
+			t.Errorf("a monitor map %s is at %q", dump, got)
+		}
 	}
 
 	// A MONITOR A GUEST COULD NOT REACH DOES NOT MOVE THE CLUSTER: where it is holds no
