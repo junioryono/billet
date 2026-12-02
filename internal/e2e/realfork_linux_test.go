@@ -142,7 +142,13 @@ func TestRealFirecrackerForkHoldsItsSourcesCheckout(t *testing.T) {
 		"git config remote.origin.push refs/heads/main:refs/heads/main && " +
 		"git config branch.main.remote origin && git config branch.main.merge refs/heads/main")
 	src.run("echo two > a.txt && echo draft > notes.txt && mkdir -p deep/er && echo nested > deep/er/c.txt && " +
-		"ln -s a.txt link && sync")
+		"ln -s a.txt link")
+
+	// A WRITER THAT NEVER PAUSES, one whole line a write, across the view: nothing is
+	// synced first, so only the view's hold and write-back can put what came before it in
+	// the fork, and a copy of a write torn by the snapshot would break the count.
+	src.run("(i=0; while [ $i -lt 2400 ]; do echo $i >> busy.log; i=$((i+1)); sleep 0.05; done) " +
+		">/dev/null 2>&1 &")
 
 	began := time.Now()
 
@@ -183,8 +189,10 @@ func TestRealFirecrackerForkHoldsItsSourcesCheckout(t *testing.T) {
 	dup.run(`test "$(cat a.txt)" = two && test "$(cat notes.txt)" = draft && test "$(cat deep/er/c.txt)" = nested`)
 	dup.run(`test "$(readlink link)" = a.txt && test "$(git status --porcelain=v1 -- a.txt)" = " M a.txt"`)
 	dup.run(`test "$(git status --porcelain=v1 -- notes.txt)" = "?? notes.txt"`)
-	dup.run(`! git config --get remote.origin.push && ! git config --get branch.s0/forked.remote && ` +
-		`! git config --get branch.s0/forked.merge && git fsck --connectivity-only -q`)
+	dup.run(`! git config --get remote.origin.push && ! git config --get branch.main.remote && ` +
+		`! git config --get branch.main.merge && ! git config --get branch.s0/forked.remote && ` +
+		`git fsck --connectivity-only -q`)
+	dup.run(`test -s busy.log && awk 'NR-1 != $0 { exit 1 }' busy.log`)
 	dup.run(`test "$(stat -c %U .git)" = "$(stat -c %U .)" && ! test -e .billet-clone`)
 
 	// NEITHER SEES WHAT THE OTHER WRITES AFTER.
