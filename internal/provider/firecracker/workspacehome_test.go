@@ -349,6 +349,17 @@ func TestAHomeNotMountedLeavesTheForkRunningAndAsksAgain(t *testing.T) {
 			}
 		}
 
+		// ASKED AGAIN WITHOUT THE HOME, NOTHING GOES ON: the guest may hold it, whatever it
+		// answered.
+		homeless := aHomeSpec(t)
+		bare := *homeless.Workspace
+		bare.Deliveries.Home = nil
+		homeless.Workspace = &bare
+
+		if _, err := launch(homeless); err == nil || !strings.Contains(err.Error(), "not started without it") {
+			t.Errorf("%s: the launch asked again without its home answered %v, want refused", name, err)
+		}
+
 		// ASKED AGAIN, AND MOUNTED THIS TIME, THE LAUNCH FINISHES.
 		r.homeAnswer = nil
 

@@ -278,8 +278,8 @@ func (r *Runner) homeHeldForOperator(compute string) error {
 // key may be and the recovery in its order.
 func heldForOperator(rec homeRecord) error {
 	return fmt.Errorf("%s's home was given at %s, and its record says %s, so it is held for an operator: with node "+
-		"%s stopped, an operator revokes it at both, removes its record, then starts that node", rec.Compute,
-		rec.Given, rec.Where, rec.Node)
+		"%s (which wrote the record) and the node holding it stopped, an operator revokes it at both, removes its "+
+		"record, then starts them", rec.Compute, rec.Given, rec.Where, rec.Node)
 }
 
 // rememberHeld holds rec's compute in this process, from a record read whose Given is set,

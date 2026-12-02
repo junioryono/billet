@@ -491,10 +491,10 @@ type resources struct {
 	// answered the mark, so a re-ask of an attached checkout tells its guest again
 	// without asking the store.
 	CheckoutMarked bool `json:"checkout_marked,omitempty"`
-	// MountedHome names the home a workspace's guest answered mounted (#513), by its
-	// non-secret identity (mountedHomeOf), recorded before its checkout is marked: past the
-	// mark no key is pushed, so a launch asked again with a home is started only when it is
-	// this one.
+	// MountedHome names the home a workspace's guest may hold (#513), by its non-secret
+	// identity (mountedHomeOf), recorded before it is pushed and so before its checkout is
+	// marked: a launch asked again is started only with this home, never without it or with
+	// another, whether or not the push was answered.
 	MountedHome string `json:"mounted_home,omitempty"`
 	// CloneAsked is a workspace's guest asked to clone its repository into its checkout
 	// (#1150), recorded once the request is in its metadata and before the checkout is

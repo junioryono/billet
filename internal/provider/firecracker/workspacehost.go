@@ -551,18 +551,26 @@ func (p *Provider) attachCheckout(ctx context.Context, name, volume, workspaceID
 
 	switch {
 	case deliveries.Home != nil && !res.CheckoutMarked:
-		if err := p.pushHomeLocked(ctx, j, res, workspaceID, *deliveries.Home); err != nil {
-			return err
-		}
-
-		if mounted := mountedHomeOf(*deliveries.Home); res.MountedHome != mounted {
+		// RECORDED BEFORE IT IS PUSHED, as the home its guest may hold: a mount whose answer
+		// was lost is still this one, so a launch asked again without it, or with another, is
+		// refused below rather than started past a home the guest may have mounted.
+		switch mounted := mountedHomeOf(*deliveries.Home); res.MountedHome {
+		case mounted:
+		case "":
 			res.MountedHome = mounted
 
-			// A RECORD NOT WRITTEN IS A HOME NOT ANSWERED: the checkout is not marked, so the
-			// fork is held and the launch asked again pushes again.
+			// A RECORD NOT WRITTEN IS A HOME NOT ANSWERED: nothing was pushed, the checkout is
+			// not marked, so the fork is held and the launch asked again records it again.
 			if err := p.writeResources(j, res); err != nil {
-				return fmt.Errorf("firecracker: record that %s mounted its home: %w: %w", name, errHomeUnanswered, err)
+				return fmt.Errorf("firecracker: record that %s is given its home: %w: %w", name, errHomeUnanswered, err)
 			}
+		default:
+			return fmt.Errorf("firecracker: %s's guest may hold another home than this launch carries, so it is "+
+				"not given this one", name)
+		}
+
+		if err := p.pushHomeLocked(ctx, j, res, workspaceID, *deliveries.Home); err != nil {
+			return err
 		}
 	case deliveries.Home != nil && res.MountedHome != mountedHomeOf(*deliveries.Home):
 		// NONE RECORDED, OR ANOTHER: a guest first launched without a home, or with another
