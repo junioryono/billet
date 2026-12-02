@@ -207,8 +207,9 @@ func (s *fakeSTS) AssumeRoleWithPolicy(_ context.Context, _, session, policy str
 	s.policies = append(s.policies, policy)
 	s.sessions = append(s.sessions, session)
 
-	return awssig.Credentials{AccessKeyID: "ASIAEXAMPLEEXAMPLE12", SecretAccessKey: "s", SessionToken: "t"},
-		s.now().Add(d), nil
+	// A KEY ID OF ITS OWN EACH MINT, as STS gives.
+	return awssig.Credentials{AccessKeyID: fmt.Sprintf("ASIAEXAMPLEEXAMPLE%02d", len(s.policies)),
+		SecretAccessKey: "s", SessionToken: "t"}, s.now().Add(d), nil
 }
 
 func testEFSHomes(t *testing.T) (*EFSHomes, *fakeEFS, *fakeSTS, *alloc.Allocator) {
@@ -994,5 +995,65 @@ func TestAHomeIsCurrentOnlyUnderTheProofItWasMintedUnder(t *testing.T) {
 
 	if err := h.Current(t.Context(), nodeapi.HomeDelivery{Backend: config.HomesEFS}); err == nil {
 		t.Error("a home naming no access point is current")
+	}
+}
+
+// A HOME IS BOUND TO THE MINT THAT MADE IT: another mint for the same access point under a
+// newer proof does not make an older home current.
+func TestAnotherMintDoesNotMakeAnOlderHomeCurrent(t *testing.T) {
+	t.Parallel()
+
+	h, _, _, _ := testEFSHomes(t)
+
+	older, err := h.Home(t.Context(), ownedWorkspace(42, 8), workspace.Compute{})
+	if err != nil {
+		t.Fatalf("Home: %v", err)
+	}
+
+	h.dropProof()
+
+	newer, err := h.Home(t.Context(), ownedWorkspace(42, 8), workspace.Compute{})
+	if err != nil {
+		t.Fatalf("Home: %v", err)
+	}
+
+	if older.EFS.AccessPoint != newer.EFS.AccessPoint || older.EFS.AccessKeyID == newer.EFS.AccessKeyID {
+		t.Fatalf("the two mints are %s/%s and %s/%s, want one access point and two credentials",
+			older.EFS.AccessPoint, older.EFS.AccessKeyID, newer.EFS.AccessPoint, newer.EFS.AccessKeyID)
+	}
+
+	if err := h.Current(t.Context(), newer); err != nil {
+		t.Fatalf("the newer home is not current: %v", err)
+	}
+
+	if err := h.Current(t.Context(), older); err == nil {
+		t.Error("a home minted under a proof since replaced is current beside a newer mint")
+	}
+}
+
+// AN ACCESS POINT DESCRIBED AS ANOTHER DEPLOYMENT'S WHILE IT IS BEING DELETED IS JUDGED
+// BEFORE ITS STATE IS: the proof goes.
+func TestADeletingDescriptionTheJudgeRefusesDropsTheProof(t *testing.T) {
+	t.Parallel()
+
+	h, efs, _, _ := testEFSHomes(t)
+
+	if _, err := h.Home(t.Context(), ownedWorkspace(42, 8), workspace.Compute{}); err != nil {
+		t.Fatalf("Home: %v", err)
+	}
+
+	efs.mu.Lock()
+	efs.widen = func(ap *efshome.AccessPoint) {
+		ap.LifeCycleState = "deleting"
+		ap.Tags = map[string]string{efshome.TagHome: ap.Tags[efshome.TagHome]}
+	}
+	efs.mu.Unlock()
+
+	if _, err := h.Home(t.Context(), ownedWorkspace(42, 8), workspace.Compute{}); err == nil {
+		t.Fatal("a home was made on an access point being deleted")
+	}
+
+	if h.hasProof() {
+		t.Error("the cached proof outlived a description the judge refuses")
 	}
 }

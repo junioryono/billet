@@ -192,13 +192,14 @@ func TestLiveEFSHomes(t *testing.T) {
 func deleteAccessPoint(t *testing.T, region, id string) error {
 	t.Helper()
 
-	creds, err := awscreds.Default().Credentials(t.Context())
+	// ITS OWN BOUND, NEVER t.Context(): a cleanup runs after the test's context is cancelled.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 30*time.Second)
+	defer cancel()
+
+	creds, err := awscreds.Default().Credentials(ctx)
 	if err != nil {
 		return err
 	}
-
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodDelete,
 		awsefs.Endpoint(region)+"/2015-02-01/access-points/"+id, http.NoBody)

@@ -74,8 +74,9 @@ type EFSHomes struct {
 	mu      sync.Mutex
 	proved  efsProof
 	missing map[string]time.Time
-	// seq counts the proofs this process made, and mintedUnder is the proof each access
-	// point was last minted for under.
+	// seq counts the proofs this process made, and mintedUnder is the proof each credential
+	// minted under the live one was minted under, by its access key id: every entry goes
+	// when the proof does.
 	seq         int64
 	mintedUnder map[string]int64
 }
@@ -162,7 +163,7 @@ func (h *EFSHomes) Home(ctx context.Context, ws workspace.Workspace, _ workspace
 		h.mintedUnder = map[string]int64{}
 	}
 
-	h.mintedUnder[ap.ID] = fs.seq
+	h.mintedUnder[cred.Credentials.AccessKeyID] = fs.seq
 	h.mu.Unlock()
 
 	return nodeapi.HomeDelivery{
@@ -262,6 +263,7 @@ func (h *EFSHomes) proveFileSystem(ctx context.Context) (efsProof, error) {
 
 	h.seq++
 	h.proved = efsProof{arn: fs.ARN, targets: targets, at: observed, seq: h.seq}
+	h.mintedUnder = nil
 
 	return h.proved, nil
 }
@@ -590,12 +592,13 @@ func (h *EFSHomes) dropProof() {
 	defer h.mu.Unlock()
 
 	h.proved = efsProof{}
+	h.mintedUnder = nil
 }
 
-// Current is nil while the proof home was minted under is still this process's live proof,
-// and its access point was last minted for under it. It proves nothing again: a proof
-// lapsed, dropped or replaced since is an error, and the home is made again, which proves
-// the file system and the access point afresh.
+// Current is nil while the proof home's own credential was minted under is still this
+// process's live proof. It proves nothing again: a proof lapsed, dropped or replaced since
+// is an error, and the home is made again, which proves the file system and the access
+// point afresh.
 func (h *EFSHomes) Current(_ context.Context, home nodeapi.HomeDelivery) error {
 	if home.EFS == nil {
 		return errors.New("app: the home names no EFS access point")
@@ -604,14 +607,14 @@ func (h *EFSHomes) Current(_ context.Context, home nodeapi.HomeDelivery) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	seq, ok := h.mintedUnder[home.EFS.AccessPoint]
+	seq, ok := h.mintedUnder[home.EFS.AccessKeyID]
 
 	switch {
 	case h.proved.at.IsZero() || !h.now().Before(h.proved.at.Add(fileSystemProofLife)):
 		return fmt.Errorf("app: the proof of %s that home was made under has lapsed", h.cfg.FileSystemID)
 	case !ok || seq != h.proved.seq:
-		return fmt.Errorf("app: %s was proved again since access point %s's home was made", h.cfg.FileSystemID,
-			home.EFS.AccessPoint)
+		return fmt.Errorf("app: %s was proved again since the home on access point %s was made",
+			h.cfg.FileSystemID, home.EFS.AccessPoint)
 	}
 
 	return nil
@@ -655,6 +658,16 @@ func (h *EFSHomes) uidFreeHere(ctx context.Context, owner agentauth.Owner, uid i
 // prove holds an access point EFS described to owner's spec: a state that passes is
 // could-not-tell, and anything else not the spec refuses the home.
 func (h *EFSHomes) prove(spec efshome.Spec, ap efshome.AccessPoint, owner agentauth.Owner) error {
+	// FIRST, AS THE FILE SYSTEM'S JUDGE WOULD HAVE IT, read now, whatever its state: a
+	// description that contradicts the proof (its deployment's tag changed, say) drops it,
+	// and the start waits until the file system is proved again.
+	if errs := JudgeEFSAccessPoints([]efshome.AccessPoint{ap}, h.deployment, h.cfg.FileSystemID, 0); len(errs) > 0 {
+		h.dropProof()
+
+		return fmt.Errorf("app: owner %s's access point %s is no home of this deployment's: %w", owner, ap.ID,
+			errors.Join(errs...))
+	}
+
 	// AN ACCESS POINT EFS SAYS FAILED never becomes available: refused, so an operator
 	// removes it and the home is made again.
 	if ap.LifeCycleState == "error" {
@@ -672,16 +685,6 @@ func (h *EFSHomes) prove(spec efshome.Spec, ap efshome.AccessPoint, owner agenta
 	if err := spec.Prove(ap); err != nil {
 		return fmt.Errorf("%w: the access point %s is not owner %s's home: %w", workspacectl.ErrHomeRefused, ap.ID,
 			owner, err)
-	}
-
-	// AND AS THE FILE SYSTEM'S JUDGE WOULD HAVE IT, read now: a description that
-	// contradicts the proof (its deployment's tag changed, say) drops it, and the start
-	// waits until the file system is proved again.
-	if errs := JudgeEFSAccessPoints([]efshome.AccessPoint{ap}, h.deployment, h.cfg.FileSystemID, 0); len(errs) > 0 {
-		h.dropProof()
-
-		return fmt.Errorf("app: owner %s's access point %s is no home of this deployment's: %w", owner, ap.ID,
-			errors.Join(errs...))
 	}
 
 	return nil
@@ -818,6 +821,8 @@ func (h *EFSHomes) settled(ctx context.Context, owner agentauth.Owner, spec efsh
 	// THE OWNER'S OWN TOKEN, NAMED: one made under another (or under none) is not the one
 	// this create made, whatever its fields.
 	if ap.ClientToken != token {
+		h.dropProof()
+
 		return efshome.AccessPoint{}, fmt.Errorf("%w: EFS answered access point %s, not made under owner %s's "+
 			"client token", workspacectl.ErrHomeRefused, ap.ID, owner)
 	}
