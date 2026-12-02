@@ -45,6 +45,18 @@ SELECT id, application_id, key_id, context_id, interactive, golden_id, state, ep
  ORDER BY created_at DESC, id
  LIMIT CAST(@max_rows AS BIGINT);
 
+-- name: ListBrowserSessionsOfApplication :many
+-- One application's newest sessions first, ended ones only when asked for.
+SELECT id, application_id, key_id, context_id, interactive, golden_id, state, epoch, compute_id,
+       asked, learn, identity, launch, product, idle_timeout_s, deadline, start_by,
+       last_activity_at, request, release_reason, requested_by, requested_at, restore_ms,
+       start_ms, created_at, started_at, ended_at, detail
+  FROM browser_sessions
+ WHERE application_id = @application_id
+   AND (CAST(@include_ended AS BIGINT) = 1 OR state NOT IN ('released', 'failed'))
+ ORDER BY created_at DESC, id
+ LIMIT CAST(@max_rows AS BIGINT);
+
 -- name: CountOpenBrowserSessionsOfApplication :one
 -- An application's sessions that still count against its concurrency quota: every one
 -- not ended, which a session is only once its compute is proved gone.

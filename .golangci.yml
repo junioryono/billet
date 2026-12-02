@@ -1190,6 +1190,7 @@ linters:
             - github.com/junioryono/billet/internal/alloc$
             - github.com/junioryono/billet/internal/api/apiwire$
             - github.com/junioryono/billet/internal/application$
+            - github.com/junioryono/billet/internal/browser$
             - github.com/junioryono/billet/internal/jobrecord$
             - github.com/junioryono/billet/internal/webauth$
             - github.com/junioryono/billet/internal/workspace$

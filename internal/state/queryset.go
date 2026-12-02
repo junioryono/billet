@@ -369,6 +369,8 @@ type ReadOps interface {
 	ReadBrowserSessionOfCompute(ctx context.Context, computeID string) (ledgerdb.BrowserSession, error)
 	ListOpenBrowserSessions(ctx context.Context) ([]ledgerdb.BrowserSession, error)
 	ListBrowserSessions(ctx context.Context, arg ledgerdb.ListBrowserSessionsParams) ([]ledgerdb.BrowserSession, error)
+	ListBrowserSessionsOfApplication(ctx context.Context,
+		arg ledgerdb.ListBrowserSessionsOfApplicationParams) ([]ledgerdb.BrowserSession, error)
 	CountOpenBrowserSessionsOfApplication(ctx context.Context, applicationID string) (int64, error)
 	ListBrowserSessionStartsSince(ctx context.Context, arg ledgerdb.ListBrowserSessionStartsSinceParams) ([]string,
 		error)
