@@ -1,14 +1,14 @@
 # Credential homes and the agent's own authentication
 
-A workspace's agent signs in as its user, never as billet. A user with a subscription signs in through the agent's own flow, once, and the agent keeps that login in the user's credential home: a CephFS directory that only that user's workspaces mount, and that billet never reads. A user with an API key or a Bedrock role is given a credential through the guest's metadata, which a key helper in the guest prints. The decision is [ADR-017](../reference/decisions/adr-017-workspaces.md); what it rests on was measured in [Credential homes](../reference/records/credential-homes.md).
+A workspace's agent signs in as its user, never as billet. A user with a subscription signs in through the agent's own flow, once, and the agent keeps that login in the user's credential home: a CephFS directory that only that user's workspaces mount, and that billet never reads. A user with an API key or a setup token keeps it as a workspace secret (`ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`), which reaches the agent's environment over the secrets' channel, never the guest's metadata; a Bedrock credential minted per workspace is [#1218](https://github.com/billet-dev/billet/issues/1218). The decision is [ADR-017](../reference/decisions/adr-017-workspaces.md); what it rests on was measured in [Credential homes](../reference/records/credential-homes.md).
 
 Workspaces themselves are not here yet (#509). What this page sets up is what a node needs before one can mount a home, and `billet check` proves it today.
 
 ## How a home is kept apart
 
-Each home is a CephFS subvolume of its own, in its own RADOS namespace, and each has its own cephx key. The cluster must run Ceph 20 or later: its volumes module puts a home's group in the namespace's name, and on 19 one group's identity could be given a key to another group's home (measured; `billet check` refuses an older manager and the node refuses such a home). The key's caps name that subvolume's path for the MDS and that namespace for the OSDs, and nothing else. The guest holds the key, and guest root can speak to the cluster directly, so the storage service is what refuses one user another's home, through the filesystem and through objects alike. Before a node hands a key to a guest, it reads the key's caps back and refuses one that is not exactly those three.
+Each home is a CephFS subvolume of its own, in its own RADOS namespace, and each workspace VMM that mounts it has a cephx key of its own (#513). The cluster must run Ceph 20 or later: its volumes module puts a home's group in the namespace's name, and on 19 one group's identity could be given a key to another group's home (measured; `billet check` refuses an older manager and the node refuses such a home). The key's caps name that subvolume's path for the MDS and that namespace for the OSDs, and nothing else. The guest holds the key, and guest root can speak to the cluster directly, so the storage service is what refuses one user another's home, through the filesystem and through objects alike. Before a node hands a key to a guest, it reads the key's caps back and refuses one that is not exactly those three.
 
-The key never leaves the node except into that one guest's metadata. It is not in the ledger, on the node wire, in argv or in a file.
+The key never leaves the node except to that one guest's root receiver, over vsock, which mounts it. It is not in the ledger, on the node wire, in the guest's metadata, in argv or in a file.
 
 A home's name comes from the deployment and the user's GitHub ids, never from a login, so a renamed account does not take its old home along.
 
@@ -66,10 +66,10 @@ It fails when the volume or the group cannot be read, when a pool of the volume 
 
 ## Revoking a key
 
-Revoking an owner's key removes it, evicts the sessions mounted at the home's root, and then proves the key is gone. It does not end a session whose guest mounted a directory inside the home (the volumes module evicts by the root a client reported), nor the tickets a RADOS client already holds, which lapse within an hour; fencing those takes an MDS-capable identity a node does not hold. A workspace's destruction ends its sessions, so an owner's key is revoked after their workspaces are destroyed.
+Revoking a compute's key removes it, evicts the sessions mounted at the home's root, and then proves the key is gone. It does not end a session whose guest mounted a directory inside the home (the volumes module evicts by the root a client reported), nor the tickets a RADOS client already holds, which lapse within an hour; fencing those takes an MDS-capable identity a node does not hold. A workspace's destruction ends its sessions, so a compute's key is revoked once its VMM is proved gone, by its node, from the node's own record of what it gave ([Workspaces](workspaces.md)).
 
 ## Model credentials
 
 A control plane with `server.agent_auth.bedrock` mints a Bedrock credential for a workspace by assuming the role its owner names, for an hour at most, with an external id billet derives from the deployment and the owner. The owner's role trusts the control plane's AWS principal and requires that id, so naming someone else's role fails at that role. [Credential homes](../reference/records/credential-homes.md) has the trust policy.
 
-In the guest, the agent's key helper is `billet guest model-credential --format api-key` for an API key, and `--format aws-json` or `--format credential-process` for a Bedrock credential. It reads the metadata fresh on every call, so a credential the node replaced before it expired is the one printed, and it fails rather than printing one that has expired.
+In the guest, an API key or a setup token is a workspace secret, which the coding agent's start puts in the agent's environment (`billet guest agent start`). The metadata key helper that #984 shipped is gone (ADR-043). Delivering a Bedrock credential to a running agent, renewed before it expires, is [#1218](https://github.com/billet-dev/billet/issues/1218).
