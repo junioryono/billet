@@ -137,19 +137,19 @@ func browserRoutes() []Route {
 			Summary:  "Record a browser session for the application; the control plane starts it",
 			Response: BrowserSessionResponse{}, Status: http.StatusCreated, Request: StartBrowserSessionRequest{},
 			Refusals: []int{http.StatusBadRequest, http.StatusConflict, http.StatusTooManyRequests,
-				http.StatusNotImplemented}, BearerOnly: true},
+				http.StatusNotImplemented}, ApplicationKey: true},
 		{Method: http.MethodGet, Pattern: "/api/v1/browser/sessions", OperationID: "listBrowserSessions",
 			Summary: "The application's browser sessions, newest first", Response: BrowserSessionList{},
 			Parameters: []Parameter{{Name: "all", Description: "true includes released and failed sessions"}},
-			Refusals:   []int{http.StatusBadRequest, http.StatusNotImplemented}, BearerOnly: true},
+			Refusals:   []int{http.StatusBadRequest, http.StatusNotImplemented}, ApplicationKey: true},
 		{Method: http.MethodGet, Pattern: "/api/v1/browser/sessions/{id}", OperationID: "getBrowserSession",
 			Summary: "One of the application's browser sessions", Response: BrowserSessionResponse{},
-			PathParameter: "id", Refusals: refusals, BearerOnly: true},
+			PathParameter: "id", Refusals: refusals, ApplicationKey: true},
 		{Method: http.MethodPost, Pattern: "/api/v1/browser/sessions/{id}/release",
 			OperationID: "releaseBrowserSession",
 			Summary:     "Record a request to release one of the application's browser sessions; its browser is destroyed",
 			Response:    BrowserSessionResponse{}, PathParameter: "id", Status: http.StatusAccepted, Refusals: refusals,
-			BearerOnly: true},
+			ApplicationKey: true},
 	}
 }
 

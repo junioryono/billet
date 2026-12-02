@@ -3393,7 +3393,7 @@
         },
         "security": [
           {
-            "bearer": []
+            "applicationKey": []
           }
         ],
         "summary": "The application's browser sessions, newest first"
@@ -3494,7 +3494,7 @@
         },
         "security": [
           {
-            "bearer": []
+            "applicationKey": []
           }
         ],
         "summary": "Record a browser session for the application; the control plane starts it"
@@ -3587,7 +3587,7 @@
         },
         "security": [
           {
-            "bearer": []
+            "applicationKey": []
           }
         ],
         "summary": "One of the application's browser sessions"
@@ -3680,7 +3680,7 @@
         },
         "security": [
           {
-            "bearer": []
+            "applicationKey": []
           }
         ],
         "summary": "Record a request to release one of the application's browser sessions; its browser is destroyed"
