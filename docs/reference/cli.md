@@ -91,10 +91,20 @@ Print the IAM policy this config's node role needs, derived from the config: cac
 | `--build-role` | print the CodeBuild build service role's policy instead of the node's |
 | `--controller-sweep` | print the control plane's grant for sweeping staged registrations under this node's parameter path |
 | `--pool` | print the control plane's grant over `server.pool.aws_metal`'s hosts instead, from a config with no `node:` block: describe instances, launch only into the pool's subnet, groups and images with the instance and its volumes tagged with nothing but `Name`, `sh.billet.pool-owner=<deployment>` and `sh.billet.pool-order`, and terminate and read the console of only an instance carrying that pool owner; `--role-arn` names the role inside `aws_metal.instance_profile`, and `--kms-key-arn`, repeated for each, a customer-managed key the hosts' volumes are encrypted under (each image's, or the account's EBS default), used and granted only through EC2 in the pool's region; AWS's own `aws/ebs` key needs none |
+| `--homes-client` | print the homes client role's policy instead, the role `server.workspaces.homes.efs.client_role_arn` names: mount and write the homes file system only through an access point of its account, which every workspace's credential narrows again to its owner's; takes no other flag. A control plane whose `server.workspaces.homes` is on EFS is granted its homes in the node policy this command prints: making, describing and tagging access points and reading the file system, its policy and its mount targets, on the one file system in the client role's account, and assuming the client role, with nothing that deletes |
 | `--account <id>` | the 12-digit account (codebuild) |
 | `--deployment <id>` | scope to this deployment (defaults to the state directory's id) |
 | `--account-wide` | scope by tag presence instead of deployment id; only safe for a single deployment per account |
 | `--role-arn`, `--kms-key-arn` | the profile's role for `PassRole` scoping; the full key ARN when the configured key is a bare id or alias |
+
+### `billet init homes --backend cephfs|efs [--terraform-output FILE]`
+
+Print `server.workspaces.homes` for where workspace owners' credential homes live, to merge under `server.workspaces` in `billet.yaml` (it writes nothing). `efs` is filled from the outputs of billet's Terraform module applied with `enable_homes = true` (`homes_file_system_id`, `homes_region`, `homes_client_role_arn`), so no id is copied by hand, and checked as `billet.yaml` is before it is printed; an apply with the homes off, or a root that composes none, is refused, saying which. See [EFS homes](../deploying/efs-homes.md).
+
+| Flag | Meaning |
+|---|---|
+| `--backend` | `cephfs` (each workspace node's `node.ceph.homes`) or `efs` (one EFS file system the control plane provisions) |
+| `--terraform-output <file>` | `efs`: the file `terraform output -json` wrote after the apply; refused for `cephfs` |
 
 ### `billet migrate workflows [--path DIR] [--repo OWNER/NAME] [--map LABEL=TIER]... [--rightsize FILE] [--public] [--write] [--open-pr]`
 
