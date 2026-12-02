@@ -2065,6 +2065,26 @@ if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
 		exit 1
 	fi
 	place_secrets
+	# BILLET_GUEST_WORKSPACE_CHECKOUT_START_BEGIN
+	# WHAT THE CHECKOUT HOLDS (#1039): the service that answers the host what the checkout
+	# holds that is nowhere else, which a removal its owner asks without discard is refused or
+	# carried out on, and that holds the checkout's writes while the host stops the VM. Root;
+	# its unit names the fixed link the terminal's unit names, which this block points at the
+	# checkout as the terminal's does, so nothing the metadata says is written into a unit.
+	# Started whatever guest-attach says, only once the checkout is mounted, and --no-block;
+	# one that does not start leaves every removal without discard refused, never the branch.
+	if [ -x "${GUEST_BILLET:-/usr/libexec/billet/billet}" ] && [ -n "$workspace_checkout" ]; then
+		checkout_link=${BILLET_ATTACH_LINK:-/run/billet/checkout}
+		if mkdir -p "${checkout_link%/*}" && { [ -L "$checkout_link" ] || [ ! -e "$checkout_link" ]; } &&
+			ln -sfn "$workspace_checkout" "$checkout_link" &&
+			[ "$(readlink "$checkout_link")" = "$workspace_checkout" ] &&
+			systemctl start --no-block billet-guest-checkout.service 2>/dev/null; then
+			log "started the checkout service"
+		else
+			log "the checkout service did not start, so a removal without discard is refused"
+		fi
+	fi
+	# BILLET_GUEST_WORKSPACE_CHECKOUT_START_END
 	start_browser_engine
 	# BILLET_GUEST_WORKSPACE_ATTACH_START_BEGIN
 	# THE TERMINAL (#511, ADR-040), when the host asks with guest-attach=1, which a
@@ -3313,6 +3333,24 @@ Description=billet: serve a terminal in this workspace's VM over vsock
 Type=exec
 ExecStart=/usr/libexec/billet/billet guest attach-serve --dir /run/billet/checkout --secrets /run/billet/secrets
 Restart=on-failure
+StandardOutput=journal
+StandardError=journal
+UNIT
+
+	# THE CHECKOUT SERVICE (#1039), NOT ENABLED EITHER: a workspace's agent starts it once
+	# the checkout is mounted, with the link it names pointed at the checkout. Root, which
+	# alone may bind its vsock port below 1024 and hold the checkout's writes; it runs git as
+	# the checkout's owner, never as root. Restarted whenever it ends, and it lets go at its
+	# start of any freeze one that ended left.
+	install -m 0644 /dev/stdin "$rootfs/etc/systemd/system/billet-guest-checkout.service" <<'UNIT'
+[Unit]
+Description=billet: say what this workspace's checkout holds to its host over vsock
+
+[Service]
+Type=exec
+ExecStart=/usr/libexec/billet/billet guest checkout serve --checkout /run/billet/checkout
+Restart=always
+RestartSec=1
 StandardOutput=journal
 StandardError=journal
 UNIT

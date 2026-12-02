@@ -1582,6 +1582,23 @@ else
         and enabled nowhere; a fork of a golden built from this image would never be released"
 fi
 
+# THE CHECKOUT SERVICE (#1039): a unit of its own, root's, which only a workspace's agent
+# starts once its checkout is mounted, so it is wanted by no target; a guest without it
+# answers no host what its checkout holds, and every removal without discard of a
+# workspace from a golden of this image is refused.
+GUEST_CHECKOUT_UNIT="$MNT/etc/systemd/system/billet-guest-checkout.service"
+if [ -f "$GUEST_CHECKOUT_UNIT" ] && [ ! -L "$GUEST_CHECKOUT_UNIT" ] &&
+	grep -Fxq 'ExecStart=/usr/libexec/billet/billet guest checkout serve --checkout /run/billet/checkout' \
+		"$GUEST_CHECKOUT_UNIT" &&
+	grep -Fxq 'Restart=always' "$GUEST_CHECKOUT_UNIT" && ! grep -q '^\[Install\]' "$GUEST_CHECKOUT_UNIT" &&
+	! grep -q '^User=' "$GUEST_CHECKOUT_UNIT" &&
+	[ -z "$(find "$MNT/etc/systemd" "$MNT/usr/lib/systemd" -name 'billet-guest-checkout.service' -path '*.wants/*' 2>/dev/null)" ]; then
+	pass "a workspace's checkout has a service of its own, root's, which only its agent starts"
+else
+	fail "no billet-guest-checkout.service of its own running billet guest checkout serve, restarted
+        and enabled nowhere; every removal without discard of a workspace of this image is refused"
+fi
+
 DOCKER_CACHE="$MNT/usr/local/bin/billet-docker-cache"
 if [ -x "$DOCKER_CACHE" ] && grep -Fq '[ "$status" = 100 ]' "$DOCKER_CACHE" &&
 	grep -Fq '/v1/docker-store' "$DOCKER_CACHE" &&
