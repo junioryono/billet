@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -339,6 +340,10 @@ func TestRealFirecrackerWorkspaceLivesUntilItsOwnerDestroysIt(t *testing.T) {
 	// capture that published its disk and stalled is still removed.
 	golden = g
 
+	// WHERE A BUILD STANDS IS LOGGED AS IT MOVES, so one that never publishes says where it
+	// stopped.
+	var seen string
+
 	waitUntilWithin(t, 5*time.Minute, "golden "+g.ID+" to be published", func() bool {
 		got, err := s.alloc.Golden(t.Context(), g.ID)
 		if err != nil {
@@ -346,6 +351,22 @@ func TestRealFirecrackerWorkspaceLivesUntilItsOwnerDestroysIt(t *testing.T) {
 		}
 
 		golden = got
+		now := string(got.State)
+
+		if got.BuilderCompute != "" {
+			cmp, err := s.alloc.WorkspaceCompute(t.Context(), got.BuilderCompute)
+			now += fmt.Sprintf(", builder %s on %q: %s %q (%v)", got.BuilderCompute, cmp.Node, cmp.Phase, cmp.Detail, err)
+		}
+
+		if now != seen {
+			t.Logf("golden %s: %s", got.ID, now)
+			seen = now
+		}
+
+		// A FAILED BUILD NEVER PUBLISHES: its reason is above.
+		if got.State == workspace.GoldenFailed {
+			t.Fatalf("golden %s failed", got.ID)
+		}
 
 		return got.State == workspace.GoldenPublished
 	})

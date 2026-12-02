@@ -32,7 +32,12 @@ func realMount(t *testing.T) (*Mount, string) {
 		t.Fatal("BILLET_TEST_LOOP_EXT4=1 asks for a real freeze, which needs root")
 	}
 
-	git := gitBinary(t)
+	// NOT gitBinary, which skips as root: these fixtures are handed to nobody below.
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("no git on this machine")
+	}
+
 	work := t.TempDir()
 
 	// TRAVERSABLE BY THE OWNER, as /work is in a guest: a test's directories are 0700.
@@ -57,7 +62,7 @@ func realMount(t *testing.T) (*Mount, string) {
 	}
 
 	for _, args := range [][]string{{"mkfs.ext4", "-q", "-F", image}, {"mount", "-o", "loop,noatime", image, dir}} {
-		if out, err := exec.Command(args[0], args[1:]...).CombinedOutput(); err != nil {
+		if out, err := exec.CommandContext(t.Context(), args[0], args[1:]...).CombinedOutput(); err != nil {
 			t.Fatalf("%v: %v\n%s", args, err, out)
 		}
 	}
@@ -73,16 +78,29 @@ func realMount(t *testing.T) (*Mount, string) {
 	r := &repo{t: t, bin: git, dir: dir, remote: filepath.Join(work, "remote.git")}
 	r.git("init", "-q", "-b", "main")
 	r.run(r.remote, "init", "-q", "--bare", "-b", "main")
-	r.git("remote", "add", "origin", r.remote)
+	// A NETWORK REMOTE, as a clone's is, pushed to through a path here.
+	r.git("remote", "add", "origin", "https://example.com/acme/test.git")
+	r.git("config", "remote.origin.pushurl", r.remote)
 	r.write("a.txt", "a\n")
 	r.commit("first")
 	r.git("push", "-q", "origin", "main")
 
-	if out, err := exec.Command("chown", "-R", "65534:65534", dir+"/.git", dir+"/a.txt", dir).CombinedOutput(); err != nil {
+	if out, err := exec.CommandContext(t.Context(), "chown", "-R", "65534:65534", dir+"/.git", dir+"/a.txt",
+		dir).CombinedOutput(); err != nil {
 		t.Fatalf("chown: %v\n%s", err, out)
 	}
 
-	return &Mount{Git: Git{Dir: dir, Binary: git}}, dir
+	m := &Mount{Git: Git{Dir: dir, Binary: git}}
+
+	// THE WATCHDOG, run before the unmount: a test that fails while the checkout is frozen
+	// must not leave the shared host's writes to it blocked in the kernel.
+	t.Cleanup(func() {
+		if err := m.Thaw(); err != nil {
+			t.Errorf("thaw the test's checkout: %v", err)
+		}
+	})
+
+	return m, dir
 }
 
 // writeIn writes name in dir from a goroutine of its own, and answers when it landed.
@@ -198,7 +216,9 @@ func TestTheServiceHoldsARealFreezeUntilItsAskerLetsGo(t *testing.T) {
 		t.Fatal("a write landed while the freeze was held")
 	}
 
-	_ = near.Close()
+	if err := near.Close(); err != nil {
+		t.Fatal(err)
+	}
 
 	if err := <-done; err != nil {
 		t.Fatal(err)
@@ -211,5 +231,28 @@ func TestTheServiceHoldsARealFreezeUntilItsAskerLetsGo(t *testing.T) {
 	var st syscall.Stat_t
 	if err := syscall.Stat(filepath.Join(dir, "while-held.txt"), &st); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A FREEZE WHOSE HOLDER WENT AWAY IS LET GO AT THE SERVICE'S NEXT START: a service killed
+// while it held one never thawed it, and its restart's thaw does.
+func TestAStartLetsGoOfAFreezeItsLastRunLeft(t *testing.T) {
+	m, dir := realMount(t)
+
+	if _, err := m.Freeze(); err != nil {
+		t.Fatalf("freeze: %v", err)
+	}
+
+	held := writeIn(t, dir, "after-a-crash.txt")
+	if landed(held, 500*time.Millisecond) {
+		t.Fatal("a write landed in a frozen checkout")
+	}
+
+	if err := m.Thaw(); err != nil {
+		t.Fatalf("the start's thaw of a checkout left frozen: %v", err)
+	}
+
+	if !landed(held, 10*time.Second) {
+		t.Fatal("the write never landed once the start let the freeze go")
 	}
 }

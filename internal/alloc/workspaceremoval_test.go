@@ -204,3 +204,88 @@ func TestASavedRemovalBeginsTheDestroyAndReleasesItsVMMOnTheProof(t *testing.T) 
 		t.Fatalf("a saved removal's VMM is still charged: %+v, was %+v", now, empty)
 	}
 }
+
+// A GUARDED REMOVAL'S FENCES: a proof read at an older workspace epoch, or about a compute
+// the workspace does not run, begins nothing; a refusal is not recorded against a workspace
+// already being destroyed; and no move but its proof begins its destroy.
+func TestAGuardedRemovalIsBegunOnlyOnItsOwnProof(t *testing.T) {
+	ctx := t.Context()
+
+	a, epoch := newWorkspaceAllocator(t)
+	g := publishedGolden(t, a, epoch)
+	ws, c := runningWorkspace(t, a, g, "fenced")
+	other, otherCompute := runningWorkspace(t, a, g, "other")
+
+	if err := a.RequestRemoval(ctx, ws.ID, "octocat", true); err != nil {
+		t.Fatalf("RequestRemoval: %v", err)
+	}
+
+	guarded := wsOf(t, a, ws.ID)
+
+	if err := a.DestroySavedStopped(ctx, ws.ID, guarded.Epoch-1, c.ID, c.Epoch); !errors.Is(err, ErrFenced) {
+		t.Fatalf("a proof read at an older workspace epoch answered %v, want ErrFenced", err)
+	}
+
+	if err := a.DestroySavedStopped(ctx, ws.ID, guarded.Epoch, otherCompute.ID, otherCompute.Epoch); !errors.Is(err,
+		ErrWorkspaceRefused) {
+		t.Fatalf("a proof about another workspace's compute answered %v, want a refusal", err)
+	}
+
+	if err := a.MoveWorkspace(ctx, WorkspaceChange{ID: ws.ID, Epoch: guarded.Epoch,
+		To: workspace.StateDestroying}); !errors.Is(err, ErrWorkspaceRefused) {
+		t.Fatalf("a plain move of a guarded removal to destroying answered %v, want a refusal", err)
+	}
+
+	if got := wsOf(t, a, ws.ID); got.State != workspace.StateRunning || got.Epoch != guarded.Epoch {
+		t.Fatalf("a refused proof or move left the workspace %s at epoch %d", got.State, got.Epoch)
+	}
+
+	if got := wsOf(t, a, other.ID); got.State != workspace.StateRunning {
+		t.Fatalf("a proof about its compute moved the other workspace to %s", got.State)
+	}
+
+	if err := a.DestroySavedStopped(ctx, ws.ID, guarded.Epoch, c.ID, c.Epoch); err != nil {
+		t.Fatalf("DestroySavedStopped: %v", err)
+	}
+
+	destroying := wsOf(t, a, ws.ID)
+
+	if err := a.RefuseRemoval(ctx, ws.ID, destroying.Epoch, workspace.RemovalUnsaved); !errors.Is(err,
+		ErrWorkspaceRefused) {
+		t.Fatalf("refusing a removal under way answered %v, want a refusal", err)
+	}
+
+	// A REMOVAL WITH DISCARD OF ONE UNDER WAY is the one already under way.
+	if err := a.RequestRemoval(ctx, ws.ID, "octocat", false); err != nil {
+		t.Fatalf("a removal with discard of one under way: %v", err)
+	}
+
+	if got := wsOf(t, a, ws.ID); got.Epoch != destroying.Epoch {
+		t.Fatalf("a removal with discard of one under way moved the epoch %d to %d", destroying.Epoch, got.Epoch)
+	}
+}
+
+// A GUARDED REMOVAL OF A WORKSPACE NOT RUNNING IS COULD-NOT-TELL, said apart from a removal
+// refused for a request outstanding.
+func TestAGuardedRemovalOfAWorkspaceNotRunningCannotBeRead(t *testing.T) {
+	ctx := t.Context()
+
+	a, epoch := newWorkspaceAllocator(t)
+	g := publishedGolden(t, a, epoch)
+	starting, _ := createWorkspace(t, a, g, "starting")
+
+	err := a.RequestRemoval(ctx, starting.ID, "octocat", true)
+	if !errors.Is(err, ErrRemovalUnread) || !errors.Is(err, ErrWorkspaceRefused) {
+		t.Fatalf("a guarded removal of a workspace still starting answered %v, want ErrRemovalUnread", err)
+	}
+
+	asked, _ := runningWorkspace(t, a, g, "asked")
+	if err := a.RequestWorkspace(ctx, asked.ID, workspace.RequestSuspend, "octocat"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := a.RequestRemoval(ctx, asked.ID, "octocat", true); errors.Is(err, ErrRemovalUnread) ||
+		!errors.Is(err, ErrWorkspaceRefused) {
+		t.Fatalf("a guarded removal over a suspend answered %v, want a refusal that is not could-not-tell", err)
+	}
+}

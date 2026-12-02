@@ -62,6 +62,11 @@ type WorkspaceResponse struct {
 	// with its writes held, or it was not running (#1039). The workspace runs on. Empty
 	// when none was refused, or a removal was asked since.
 	RemovalRefusal string `json:"removal_refusal"`
+	// RemovalGuarded says the removal Request names is carried out only once its guest,
+	// its checkout's writes held, reports nothing unsaved, and is refused otherwise
+	// (#1039). False for a removal asked with discard, or of a workspace with nothing to
+	// lose.
+	RemovalGuarded bool `json:"removal_guarded"`
 	// IdleWarnedAt is when its owner was warned it had been idle; a suspension is
 	// recommended, and nothing is stopped.
 	IdleWarnedAt string `json:"idle_warned_at"`

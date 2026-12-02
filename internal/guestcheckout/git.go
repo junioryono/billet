@@ -10,9 +10,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -23,13 +23,20 @@ import (
 // NOTHING THE REPOSITORY CONFIGURES RUNS: core.fsmonitor and core.hooksPath are set off
 // on the command line, which outranks every file; log.showSignature is off, so no gpg
 // runs; every filter driver the repository's configuration names is given an empty
-// command, which git reads as none; the system and global files are not read; and a
-// repository holding submodules is not read at all (WhySubmodules), since git would run
-// itself under each submodule's own configuration. git is run with
+// command, which git reads as none; no protocol is allowed, so nothing is fetched (a
+// partial clone's missing objects included); the system and global files are not read;
+// and a repository holding submodules is not read at all (WhySubmodules), since git would
+// run itself under each submodule's own configuration. git is run with
 // --no-optional-locks, so a report writes nothing, and a frozen checkout's report waits
 // on nothing (measured 2026-12-01, git 2.43.0: the index unchanged across a report under
 // FIFREEZE). Whatever still ran would run as the owner, with nothing of this process's,
 // killed with its process group at the report's bound.
+//
+// WHAT GIT CANNOT VOUCH FOR IS UNREAD, never saved: a `.git` that is not a directory of
+// the checkout's own (a linked worktree's, whose refs and index live elsewhere), an entry
+// git is told not to look at (assume-unchanged, skip-worktree), and any run that wrote a
+// diagnostic (a directory it could not read among them) or whose output could not be read
+// whole.
 type Git struct {
 	// Dir is the checkout, a directory or a link to one.
 	Dir string
@@ -37,14 +44,34 @@ type Git struct {
 	Binary string
 }
 
-// The names a checkout's root holds that are not the owner's: the directory ext4 makes.
-var notOwners = []string{"lost+found"}
+// lostFound is the directory ext4 makes at a filesystem's root, which is not the owner's
+// while it is root's and empty.
+const lostFound = "lost+found"
 
 // maxDrivers bounds the filter drivers one repository may name before it is unread.
 const maxDrivers = 64
 
-// errSubmodules is a repository whose index holds a gitlink.
-var errSubmodules = errors.New("the repository holds submodules")
+// dirBatch is how many entries of a checkout with no repository are read at once.
+const dirBatch = 256
+
+var (
+	// errSubmodules is a repository whose index holds a gitlink.
+	errSubmodules = errors.New("the repository holds submodules")
+	// errHidden is a repository whose index marks an entry git is told not to look at.
+	errHidden = errors.New("the repository marks entries git does not look at")
+	// errLayout is a checkout whose repository is not a directory of its own.
+	errLayout = errors.New("the checkout's repository is not a directory of its own")
+	// errDiagnostics is a git run that wrote a diagnostic: what it answered is not whole.
+	errDiagnostics = errors.New("git said something on its standard error")
+	// errTruncated is a record longer than can be read whole where it must be.
+	errTruncated = errors.New("git wrote a record too long to read whole")
+	// errNoCheckout is a checkout that could not be read at all.
+	errNoCheckout = errors.New("the checkout could not be read")
+)
+
+// maxNested bounds the repositories a checkout with none at its root may hold one level
+// down before it is unread.
+const maxNested = 16
 
 // Report is what the checkout holds that is nowhere else, as its git says: unread for
 // anything it cannot tell.
@@ -64,63 +91,160 @@ func (g *Git) Report(ctx context.Context) Report {
 		return unread(WhyOwner)
 	}
 
+	exempt := emptyRootDir(filepath.Join(dir, lostFound))
+
 	// A CHECKOUT WITH NO REPOSITORY AT ITS ROOT holds whatever is in it, all of it
 	// nowhere else: nothing, or every entry named.
-	if _, err := os.Lstat(filepath.Join(dir, ".git")); errors.Is(err, os.ErrNotExist) {
-		return entriesOf(dir)
-	} else if err != nil {
+	repo, err := os.Lstat(filepath.Join(dir, ".git"))
+
+	binary := g.Binary
+	if binary == "" {
+		binary = "/usr/bin/git"
+	}
+
+	read := func(repoDir string, exemptLostFound bool) (Report, error) {
+		return (&gitRun{binary: binary, dir: repoDir, owner: owner}).report(ctx, exemptLostFound)
+	}
+
+	var rep Report
+
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		rep, err = entriesOf(ctx, dir, exempt, read)
+	case err != nil:
 		return unread(WhyGit)
+	case !repo.IsDir():
+		return unread(WhyLayout)
+	default:
+		rep, err = read(dir, exempt)
 	}
 
-	run := &gitRun{binary: g.Binary, dir: dir, owner: owner}
-	if run.binary == "" {
-		run.binary = "/usr/bin/git"
-	}
-
-	rep, err := run.report(ctx)
-	if errors.Is(err, errSubmodules) {
+	switch {
+	case err == nil:
+		return rep
+	case errors.Is(err, errSubmodules):
 		return unread(WhySubmodules)
-	}
-
-	if err != nil {
+	case errors.Is(err, errHidden):
+		return unread(WhyHidden)
+	case errors.Is(err, errLayout):
+		return unread(WhyLayout)
+	case errors.Is(err, errNoCheckout):
+		return unread(WhyNoCheckout)
+	default:
 		return unread(WhyGit)
 	}
+}
 
-	return rep
+// emptyRootDir reports whether path is a directory root owns that holds nothing: the
+// lost+found ext4 made, as it made it.
+func emptyRootDir(path string) bool {
+	info, err := os.Lstat(path)
+	if err != nil || !info.IsDir() {
+		return false
+	}
+
+	if st, ok := info.Sys().(*syscall.Stat_t); !ok || st.Uid != 0 {
+		return false
+	}
+
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+
+	_, err = f.Readdirnames(1)
+
+	return errors.Is(err, io.EOF)
 }
 
 // entriesOf is a checkout with no repository at its root: saved when it holds nothing
-// of its owner's, and otherwise unsaved, every entry named.
-func entriesOf(dir string) Report {
-	entries, err := os.ReadDir(dir)
+// of its owner's, and otherwise unsaved, every entry named but a repository one level
+// down, which is read as the root's would be, its names under its own. ext4's lost+found
+// keeps `git clone <url> .` out of a checkout's root, so a clone lands one level down.
+// Read in batches, so a checkout of many entries costs no more than the names a report
+// gives.
+func entriesOf(ctx context.Context, dir string, exempt bool,
+	read func(repoDir string, exemptLostFound bool) (Report, error),
+) (Report, error) {
+	f, err := os.Open(dir)
 	if err != nil {
-		return unread(WhyNoCheckout)
+		return Report{}, errNoCheckout
 	}
+	defer f.Close()
 
-	var names namer
+	var uncommitted, unpushed namer
 
-	for _, e := range entries {
-		if slices.Contains(notOwners, e.Name()) {
-			continue
+	nested := 0
+
+	for {
+		if ctx.Err() != nil {
+			return Report{}, ctx.Err()
 		}
 
-		name := e.Name()
-		if e.IsDir() {
-			name += "/"
+		entries, err := f.ReadDir(dirBatch)
+
+		for _, e := range entries {
+			name := e.Name()
+
+			switch {
+			case name == lostFound && exempt:
+				continue
+			case e.IsDir() && isRepository(filepath.Join(dir, name)):
+				nested++
+				if nested > maxNested {
+					return Report{}, errLayout
+				}
+
+				rep, err := read(filepath.Join(dir, name), false)
+				if err != nil {
+					return Report{}, err
+				}
+
+				for _, n := range rep.Uncommitted {
+					uncommitted.add(name + "/" + n)
+				}
+
+				for _, n := range rep.Unpushed {
+					unpushed.add(name + ": " + n)
+				}
+
+				uncommitted.more = min(uncommitted.more+rep.UncommittedMore, MaxCount)
+				unpushed.more = min(unpushed.more+rep.UnpushedMore, MaxCount)
+			case e.IsDir():
+				uncommitted.add(name + "/")
+			default:
+				uncommitted.add(name)
+			}
 		}
 
-		names.add(name)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+
+		if err != nil {
+			return Report{}, errNoCheckout
+		}
 	}
 
-	if names.count() == 0 {
-		return Report{State: Saved}
+	if uncommitted.count() == 0 && unpushed.count() == 0 {
+		return Report{State: Saved}, nil
 	}
 
-	return Report{State: Unsaved, Uncommitted: names.names, UncommittedMore: names.more}
+	return Report{State: Unsaved, Uncommitted: uncommitted.names, UncommittedMore: uncommitted.more,
+		Unpushed: unpushed.names, UnpushedMore: unpushed.more}, nil
+}
+
+// isRepository reports whether dir holds a repository of its own: a `.git` directory.
+// One whose `.git` is a file (a linked worktree's) is not, and is named as an entry.
+func isRepository(dir string) bool {
+	info, err := os.Lstat(filepath.Join(dir, ".git"))
+
+	return err == nil && info.IsDir()
 }
 
 // namer keeps the first MaxNamed names it is given, each as Name makes it, and counts
-// the rest.
+// the rest, at most MaxCount.
 type namer struct {
 	names []string
 	more  int
@@ -135,7 +259,7 @@ func (n *namer) add(s string) {
 		}
 	}
 
-	n.more++
+	n.more = min(n.more+1, MaxCount)
 }
 
 func (n *namer) count() int { return len(n.names) + n.more }
@@ -149,9 +273,9 @@ type gitRun struct {
 	overrides []string
 }
 
-// report reads the checkout: its filter drivers, whether it holds submodules, what is
-// not committed and what is on no remote.
-func (r *gitRun) report(ctx context.Context) (Report, error) {
+// report reads the checkout: its filter drivers, whether its index holds submodules or
+// entries git does not look at, what is not committed and what is on no remote.
+func (r *gitRun) report(ctx context.Context, exemptLostFound bool) (Report, error) {
 	drivers, err := r.drivers(ctx)
 	if err != nil {
 		return Report{}, err
@@ -162,18 +286,28 @@ func (r *gitRun) report(ctx context.Context) (Report, error) {
 			"filter."+d+".process", "", "filter."+d+".required", "false")
 	}
 
-	// A GITLINK IN THE INDEX IS A SUBMODULE, whatever .gitmodules says.
-	submodules := false
-	if err := r.records(ctx, func(rec []byte) {
-		if bytes.HasPrefix(rec, []byte("160000 ")) {
-			submodules = true
+	// EACH ENTRY'S TAG AND MODE: a gitlink is a submodule, whatever .gitmodules says; a
+	// tag in lower case is an entry assumed unchanged, and S one skipped in the worktree,
+	// whose edits status would not show.
+	submodules, hidden := false, false
+
+	if err := r.records(ctx, true, func(rec []byte) {
+		if len(rec) < 2 {
+			return
 		}
-	}, "ls-files", "--stage", "-z"); err != nil {
+
+		tag := rec[0]
+		hidden = hidden || (tag >= 'a' && tag <= 'z') || tag == 'S'
+		submodules = submodules || bytes.HasPrefix(rec[2:], []byte("160000 "))
+	}, "ls-files", "-v", "--stage", "-z"); err != nil {
 		return Report{}, err
 	}
 
-	if submodules {
+	switch {
+	case submodules:
 		return Report{}, errSubmodules
+	case hidden:
+		return Report{}, errHidden
 	}
 
 	var uncommitted namer
@@ -181,8 +315,15 @@ func (r *gitRun) report(ctx context.Context) (Report, error) {
 	renamed := false
 
 	// --ignore-submodules=all though none is in the index: one added since must not be
-	// read under its own configuration either.
-	if err := r.records(ctx, func(rec []byte) {
+	// read under its own configuration either. lost+found is left out only while it is
+	// the empty directory root's ext4 made, which git, as the owner, could not read.
+	status := []string{"status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=all",
+		"--", "."}
+	if exemptLostFound {
+		status = append(status, ":(exclude)"+lostFound)
+	}
+
+	if err := r.records(ctx, false, func(rec []byte) {
 		// A RENAME OR A COPY IS TWO RECORDS, the new path then the old, which is one change.
 		if renamed {
 			renamed = false
@@ -198,20 +339,37 @@ func (r *gitRun) report(ctx context.Context) (Report, error) {
 
 		renamed = bytes.ContainsAny(rec[:2], "RC")
 		uncommitted.add(string(rec[3:]))
-	}, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=all", "--",
-		".", ":(exclude)lost+found"); err != nil {
+	}, status...); err != nil {
+		return Report{}, err
+	}
+
+	remotes, err := r.networkRemotes(ctx)
+	if err != nil {
 		return Report{}, err
 	}
 
 	var unpushed namer
 
-	// EVERY LOCAL REF, judged against this repository's own remote-tracking refs as they
-	// last were, with nothing fetched: a commit a remote holds that this checkout never
-	// fetched reads as unpushed, which refuses a removal and never loses one. A stash and
-	// a tag's commits are local refs too.
-	if err := r.records(ctx, func(rec []byte) {
+	// EVERY LOCAL REF, judged against the remote-tracking refs of this repository's
+	// remotes reached over a network, as they last were, with nothing fetched. A remote
+	// that is a path in the guest is on the disk the removal destroys, so what only it
+	// holds is unpushed. A commit a remote holds that this checkout never fetched reads as
+	// unpushed, which refuses a removal; a remote branch rewritten since the last fetch
+	// still counts what it held, which this guest cannot know. A stash and a tag's commits
+	// are local refs too.
+	logArgs := []string{"log", "--all"}
+	if len(remotes) > 0 {
+		logArgs = append(logArgs, "--not")
+		for _, name := range remotes {
+			logArgs = append(logArgs, "--remotes="+name)
+		}
+	}
+
+	logArgs = append(logArgs, "--format=%h %s", "-z")
+
+	if err := r.records(ctx, false, func(rec []byte) {
 		unpushed.add(string(rec))
-	}, "log", "--all", "--not", "--remotes", "--format=%h %s", "-z"); err != nil {
+	}, logArgs...); err != nil {
 		return Report{}, err
 	}
 
@@ -223,45 +381,116 @@ func (r *gitRun) report(ctx context.Context) (Report, error) {
 		Unpushed: unpushed.names, UnpushedMore: unpushed.more}, nil
 }
 
+// maxRemotes bounds the remotes one repository may name before it is unread.
+const maxRemotes = 64
+
+// networkRemotes are the names of this repository's remotes whose URL reaches a network:
+// a URL with a scheme other than file, or scp's host:path. A path, a file URL, a remote
+// with no URL and a name a ref pattern would read as a glob are not.
+func (r *gitRun) networkRemotes(ctx context.Context) ([]string, error) {
+	var names []string
+
+	tooMany := false
+
+	err := r.records(ctx, true, func(rec []byte) {
+		key, url, ok := strings.Cut(string(rec), "\n")
+		name, found := strings.CutSuffix(strings.TrimPrefix(key, "remote."), ".url")
+
+		switch {
+		case !ok || !found || name == "" || strings.ContainsAny(name, "*?[\\"):
+			return
+		case !networkURL(url):
+			return
+		case len(names) == maxRemotes:
+			tooMany = true
+		default:
+			names = append(names, name)
+		}
+	}, "config", "-z", "--get-regexp", `^remote\..+\.url$`)
+
+	exit, isExit := errors.AsType[*exec.ExitError](err)
+
+	switch {
+	case isExit && exit.ExitCode() == 1 && len(names) == 0:
+		// NONE NAMED: every commit is on no network remote.
+		return nil, nil
+	case err != nil:
+		return nil, err
+	case tooMany:
+		return nil, fmt.Errorf("the repository names more than %d remotes", maxRemotes)
+	}
+
+	return names, nil
+}
+
+// networkURL reports whether url reaches a network: a scheme other than file, or scp's
+// [user@]host:path with no slash before its colon.
+func networkURL(url string) bool {
+	if scheme, _, found := strings.Cut(url, "://"); found {
+		return scheme != "" && !strings.EqualFold(scheme, "file")
+	}
+
+	colon := strings.IndexByte(url, ':')
+	slash := strings.IndexByte(url, '/')
+
+	return colon > 0 && (slash < 0 || colon < slash)
+}
+
 // drivers are the filter drivers this repository's configuration names, read without
-// running any: git config reads files.
+// running any: git config reads files. More than maxDrivers is an error, found without
+// keeping the rest.
 func (r *gitRun) drivers(ctx context.Context) ([]string, error) {
 	var drivers []string
 
 	seen := map[string]bool{}
+	tooMany := false
 
-	err := r.records(ctx, func(rec []byte) {
-		name := strings.TrimPrefix(strings.TrimSpace(string(rec)), "filter.")
+	err := r.records(ctx, true, func(rec []byte) {
+		name := strings.TrimPrefix(string(rec), "filter.")
 
-		if i := strings.LastIndexByte(name, '.'); i > 0 && !seen[name[:i]] {
-			seen[name[:i]] = true
-			drivers = append(drivers, name[:i])
+		i := strings.LastIndexByte(name, '.')
+		if i <= 0 || seen[name[:i]] || tooMany {
+			return
 		}
+
+		if len(drivers) == maxDrivers {
+			tooMany = true
+
+			return
+		}
+
+		seen[name[:i]] = true
+		drivers = append(drivers, name[:i])
 	}, "config", "-z", "--name-only", "--get-regexp", `^filter\.`)
 
-	var exit *exec.ExitError
+	exit, isExit := errors.AsType[*exec.ExitError](err)
 
 	switch {
-	case errors.As(err, &exit) && exit.ExitCode() == 1:
+	case isExit && exit.ExitCode() == 1 && len(drivers) == 0:
 		// NONE NAMED: git config answers 1 for a key it does not find.
 		return nil, nil
 	case err != nil:
 		return nil, err
-	case len(drivers) > maxDrivers:
-		return nil, fmt.Errorf("the repository names %d filter drivers, more than %d", len(drivers), maxDrivers)
+	case tooMany:
+		return nil, fmt.Errorf("the repository names more than %d filter drivers", maxDrivers)
 	}
 
 	return drivers, nil
 }
 
-// records runs git with args in the checkout, handing each NUL-terminated record of
-// its output to each, and answers its exit: an error for any status but zero.
-func (r *gitRun) records(ctx context.Context, each func([]byte), args ...string) error {
+// records runs git with args in the checkout, handing each NUL-terminated record of its
+// output to each, and answers an error for any exit status but zero, for anything it
+// wrote on its standard error, for output that could not be read, and, when strict, for a
+// record too long to read whole.
+func (r *gitRun) records(ctx context.Context, strict bool, each func([]byte), args ...string) error {
+	diagnostics := &said{}
+
+	//nolint:gosec // G204: the binary is the absolute path the service was started with, and args are billet's own.
 	cmd := exec.CommandContext(ctx, r.binary, append(r.flags(), args...)...)
 	cmd.Dir = r.dir
 	cmd.Env = r.env()
 	cmd.Stdin = nil
-	cmd.Stderr = nil
+	cmd.Stderr = diagnostics
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Credential: r.owner}
 	// THE WHOLE GROUP, so nothing git started outlives the report's bound.
 	cmd.Cancel = func() error {
@@ -282,19 +511,56 @@ func (r *gitRun) records(ctx context.Context, each func([]byte), args ...string)
 		return err
 	}
 
-	readRecords(bufio.NewReader(out), each)
+	readErr := readRecords(bufio.NewReader(out), strict, each)
 
 	// WHAT WAS NOT READ IS READ AWAY, so a git still writing is never left blocked on a
 	// pipe until the bound kills it.
 	_, _ = io.Copy(io.Discard, out)
 
-	return cmd.Wait()
+	if err := cmd.Wait(); err != nil {
+		return err
+	}
+
+	if readErr != nil {
+		return readErr
+	}
+
+	if diagnostics.any() {
+		return errDiagnostics
+	}
+
+	return nil
+}
+
+// said records whether anything was written to it, and keeps none of it: git's
+// diagnostics are its own words about the owner's files, never quoted.
+type said struct {
+	mu    sync.Mutex
+	wrote bool
+}
+
+func (s *said) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.wrote = s.wrote || len(p) > 0
+
+	return len(p), nil
+}
+
+func (s *said) any() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.wrote
 }
 
 // readRecords hands each NUL-terminated record of r to each, a last one without its NUL
-// too, until r ends or fails. A record longer than r's buffer is one record, given as
-// far as the buffer holds.
-func readRecords(r *bufio.Reader, each func([]byte)) {
+// too, until r ends. A record longer than r's buffer is errTruncated when strict, and is
+// otherwise one record given as far as the buffer holds; a read that fails is its error.
+func readRecords(r *bufio.Reader, strict bool, each func([]byte)) error {
+	var truncated error
+
 	for {
 		rec, err := r.ReadSlice(0)
 
@@ -302,37 +568,49 @@ func readRecords(r *bufio.Reader, each func([]byte)) {
 		case err == nil:
 			each(rec[:len(rec)-1])
 		case errors.Is(err, bufio.ErrBufferFull):
-			each(rec)
+			if strict {
+				truncated = errTruncated
+			} else {
+				each(rec)
+			}
 
 			for errors.Is(err, bufio.ErrBufferFull) {
 				_, err = r.ReadSlice(0)
 			}
 
-			if err != nil {
-				return
+			if errors.Is(err, io.EOF) {
+				return truncated
 			}
-		default:
+
+			if err != nil {
+				return err
+			}
+		case errors.Is(err, io.EOF):
 			if len(rec) > 0 {
 				each(rec)
 			}
 
-			return
+			return truncated
+		default:
+			return err
 		}
 	}
 }
 
-// flags are what every git run is given first: nothing the repository configures runs.
+// flags are what every git run is given first: nothing the repository configures runs,
+// and nothing is fetched.
 func (r *gitRun) flags() []string {
 	return []string{"--no-pager", "--no-optional-locks",
 		"-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.untrackedCache=false",
-		"-c", "log.showSignature=false", "-c", "core.quotePath=false"}
+		"-c", "log.showSignature=false", "-c", "core.quotePath=false", "-c", "protocol.allow=never"}
 }
 
 // env is git's environment, built from nothing, and the filter drivers' empty commands,
 // which every git it runs inherits.
 func (r *gitRun) env() []string {
 	env := []string{"PATH=/usr/bin:/bin", "HOME=/nonexistent", "LC_ALL=C", "GIT_CONFIG_NOSYSTEM=1",
-		"GIT_CONFIG_GLOBAL=/dev/null", "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "GIT_NO_REPLACE_OBJECTS=1"}
+		"GIT_CONFIG_GLOBAL=/dev/null", "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "GIT_NO_REPLACE_OBJECTS=1",
+		"GIT_NO_LAZY_FETCH=1"}
 
 	if n := len(r.overrides) / 2; n > 0 {
 		env = append(env, "GIT_CONFIG_COUNT="+strconv.Itoa(n))
@@ -346,11 +624,12 @@ func (r *gitRun) env() []string {
 }
 
 // ownerOf is the credential git runs under for a checkout of info: its owner's, never
-// root's; nil when this process already is the owner; and false when it cannot be,
-// a checkout root owns or one this process may not switch to.
+// root's, with its group, never root's either; nil when this process already is the
+// owner; and false when it cannot be, a checkout root's user or group owns or one this
+// process may not switch to.
 func ownerOf(info os.FileInfo) (*syscall.Credential, bool) {
 	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || st.Uid == 0 {
+	if !ok || st.Uid == 0 || st.Gid == 0 {
 		return nil, false
 	}
 

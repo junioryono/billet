@@ -33,6 +33,10 @@ var (
 	// ErrWorkspaceRefused means a request the workspace's state does not allow, or
 	// one that names what it may not.
 	ErrWorkspaceRefused = errors.New("alloc: the workspace refuses that request")
+	// ErrRemovalUnread is a removal without discard of a workspace whose checkout cannot be
+	// read now, because it is not running (#1039): could-not-tell, wrapped in
+	// ErrWorkspaceRefused.
+	ErrRemovalUnread = errors.New("alloc: what the workspace's checkout holds cannot be read now")
 	// ErrEvidenceRefused means a golden's or a generation's evidence did not come from
 	// what may report it, or does not describe what it claims to.
 	ErrEvidenceRefused = errors.New("alloc: evidence refused")
@@ -497,8 +501,8 @@ func (a *Allocator) requestWorkspace(ctx context.Context, id string, req workspa
 		if guarded {
 			switch {
 			case ws.State != workspace.StateRunning:
-				return fmt.Errorf("%w: workspace %s is %s, so what its checkout holds cannot be read; remove it "+
-					"with discard", ErrWorkspaceRefused, ws.ID, ws.ShownState())
+				return fmt.Errorf("%w: %w: workspace %s is %s; remove it with discard", ErrWorkspaceRefused,
+					ErrRemovalUnread, ws.ID, ws.ShownState())
 			case ws.Request != workspace.RequestNone:
 				return fmt.Errorf("%w: workspace %s has a %s request outstanding; wait for it, or remove it with "+
 					"discard", ErrWorkspaceRefused, ws.ID, ws.Request)
@@ -583,6 +587,10 @@ type WorkspaceChange struct {
 	CurrentCompute *string
 	VolumeHolder   *string
 	Recovery       *string
+
+	// saved is the proof a guarded removal's destroy is begun on (DestroySavedStopped):
+	// without it, no move begins one.
+	saved bool
 }
 
 // MoveWorkspace moves a workspace, fenced on the epoch it was read at, along the
@@ -605,6 +613,13 @@ func (a *Allocator) moveWorkspaceTx(ctx context.Context, q state.WriteOps, ch Wo
 
 	if ws.State != ch.To && !workspaceMayMove(ws.State, ch.To) {
 		return fmt.Errorf("%w: workspace %s: %s -> %s", ErrBadTransition, ws.ID, ws.State, ch.To)
+	}
+
+	// A GUARDED REMOVAL IS BEGUN ONLY ON ITS PROOF (#1039), whatever asks for the move: its
+	// VMM is stopped only once its checkout is proved saved.
+	if ch.To == workspace.StateDestroying && ws.State != workspace.StateDestroying && ws.GuardedRemoval() && !ch.saved {
+		return fmt.Errorf("%w: workspace %s's removal is carried out only on a saved checkout",
+			ErrWorkspaceRefused, ws.ID)
 	}
 
 	p := setStateParams(ws, ch.To, a.now())
@@ -1388,21 +1403,21 @@ func (a *Allocator) BeginDestroy(ctx context.Context, id string, epoch int64) er
 				ErrWorkspaceRefused, ws.ID)
 		}
 
-		return a.beginDestroyTx(ctx, q, ws, epoch)
+		return a.beginDestroyTx(ctx, q, ws, epoch, false)
 	})
 }
 
 // beginDestroyTx moves ws, which carries a destroy request, to destroying, and makes its
 // generations ones nothing loads again.
 func (a *Allocator) beginDestroyTx(ctx context.Context, q state.WriteOps, ws workspace.Workspace,
-	epoch int64,
+	epoch int64, saved bool,
 ) error {
 	if ws.Request != workspace.RequestDestroy {
 		return fmt.Errorf("%w: workspace %s has no destroy request", ErrWorkspaceRefused, ws.ID)
 	}
 
 	if err := a.moveWorkspaceTx(ctx, q, WorkspaceChange{ID: ws.ID, Epoch: epoch,
-		To: workspace.StateDestroying}); err != nil {
+		To: workspace.StateDestroying, saved: saved}); err != nil {
 		return err
 	}
 
@@ -1494,7 +1509,7 @@ func (a *Allocator) DestroySavedStopped(ctx context.Context, id string, epoch in
 			return fmt.Errorf("%w: compute %s is at epoch %d, not %d", ErrFenced, c.ID, c.Epoch, computeEpoch)
 		}
 
-		if err := a.beginDestroyTx(ctx, q, ws, epoch); err != nil {
+		if err := a.beginDestroyTx(ctx, q, ws, epoch, true); err != nil {
 			return err
 		}
 

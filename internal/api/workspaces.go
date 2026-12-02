@@ -478,7 +478,7 @@ func workspaceResponse(ws *workspace.Workspace) WorkspaceResponse {
 		RequestedBy: ws.RequestedBy, RequestedAt: stamp(ws.RequestedAt), Branch: ws.Branch,
 		ForkedFrom: ws.ForkedFrom, Recovery: ws.Recovery, IdleWarnedAt: stamp(ws.IdleWarnedAt),
 		TokenRefusal: ws.TokenRefusal.Describe(), SecretsRefusal: ws.SecretsRefusal.Describe(ws.GoldenID),
-		RemovalRefusal: ws.RemovalRefusal.Describe(),
+		RemovalRefusal: ws.RemovalRefusal.Describe(), RemovalGuarded: ws.GuardedRemoval(),
 		CreatedAt: stamp(ws.CreatedAt), UpdatedAt: stamp(ws.UpdatedAt), DestroyedAt: stamp(ws.DestroyedAt)}
 }
 

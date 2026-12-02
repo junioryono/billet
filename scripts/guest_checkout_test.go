@@ -28,7 +28,7 @@ func TestTheCheckoutServiceShipsAsAUnitOnlyTheAgentStarts(t *testing.T) {
 
 	unit, _, _ := strings.Cut(rest, "\nUNIT\n")
 
-	for _, want := range []string{"Restart=always",
+	for _, want := range []string{"Restart=always", "StartLimitIntervalSec=0",
 		"ExecStart=/usr/libexec/billet/billet guest checkout serve --checkout /run/billet/checkout"} {
 		if !strings.Contains(unit, "\n"+want+"\n") {
 			t.Errorf("the checkout service's unit lacks %s:\n%s", want, unit)
@@ -50,18 +50,9 @@ func TestTheCheckoutServiceShipsAsAUnitOnlyTheAgentStarts(t *testing.T) {
 		t.Errorf("the build starts the checkout service %d times, want once", n)
 	}
 
-	gate, err := os.ReadFile("check-guest-image.sh")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	for _, want := range []string{"billet-guest-checkout.service",
-		"'ExecStart=/usr/libexec/billet/billet guest checkout serve --checkout /run/billet/checkout'",
-		"'Restart=always'", "-path '*.wants/*'"} {
-		if !strings.Contains(string(gate), want) {
-			t.Errorf("check-guest-image.sh does not hold the checkout service's unit as the build writes it: no %s",
-				want)
-		}
+	// THE GATE PASSES THE UNIT AS THE BUILD WRITES IT, executed against it.
+	if got := runCheckoutGate(t, "\n"+unit+"\n", nil); got != "PASS" {
+		t.Errorf("the image gate answers %q for the unit the build writes, want PASS", got)
 	}
 
 	// ONLY IN A WORKSPACE'S BRANCH, after its checkout is mounted and before the branch
@@ -74,6 +65,106 @@ func TestTheCheckoutServiceShipsAsAUnitOnlyTheAgentStarts(t *testing.T) {
 	if mounted < 0 || started < 0 || ended < 0 || mounted >= started || started >= ended {
 		t.Errorf("the checkout service is started at %d of the workspace's branch, want after its checkout (%d) "+
 			"and before it ends (%d)", started, mounted, ended)
+	}
+}
+
+// runCheckoutGate executes check-guest-image.sh's checkout-service block against an image
+// root holding unit (nil content for none) and, for each of links, an enabling link, and
+// answers what it said: PASS or FAIL. A link named "no-lib" removes usr/lib/systemd, so the
+// search for what enables the unit fails.
+func runCheckoutGate(t *testing.T, unit string, links []string) string {
+	t.Helper()
+
+	raw, err := os.ReadFile("check-guest-image.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, rest, found := strings.Cut(string(raw), "# BILLET_GUEST_CHECKOUT_GATE_BEGIN\n")
+	block, _, ended := strings.Cut(rest, "# BILLET_GUEST_CHECKOUT_GATE_END")
+
+	if !found || !ended {
+		t.Fatal("check-guest-image.sh no longer marks the checkout service's gate")
+	}
+
+	mnt := t.TempDir()
+	system := filepath.Join(mnt, "etc", "systemd", "system")
+
+	for _, d := range []string{system, filepath.Join(mnt, "usr", "lib", "systemd", "system")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if unit != "" {
+		if err := os.WriteFile(filepath.Join(system, "billet-guest-checkout.service"), []byte(unit), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, link := range links {
+		if link == "no-lib" {
+			if err := os.RemoveAll(filepath.Join(mnt, "usr", "lib", "systemd")); err != nil {
+				t.Fatal(err)
+			}
+
+			continue
+		}
+
+		dir := filepath.Join(system, link)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := os.Symlink("../billet-guest-checkout.service", filepath.Join(dir, "billet-guest-checkout.service")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	script := "set -uo pipefail\npass() { echo PASS; }\nfail() { echo FAIL; }\nMNT=\"$1\"\n" + block
+
+	out, err := exec.CommandContext(t.Context(), "bash", "-c", script, "gate", mnt).Output()
+	if err != nil {
+		t.Fatalf("the gate's block failed to run: %v", err)
+	}
+
+	return strings.TrimSpace(string(out))
+}
+
+// THE IMAGE GATE REFUSES EVERY UNIT THAT IS NOT THE ONE THE BUILD WRITES, every enabling
+// link, and a search for one that failed: executed, not read.
+func TestTheImageGateRefusesACheckoutServiceItCannotVouchFor(t *testing.T) {
+	t.Parallel()
+
+	good := "[Unit]\nDescription=x\nStartLimitIntervalSec=0\n\n[Service]\nType=exec\n" +
+		"ExecStart=/usr/libexec/billet/billet guest checkout serve --checkout /run/billet/checkout\n" +
+		"Restart=always\nRestartSec=1\n"
+
+	for name, tc := range map[string]struct {
+		unit  string
+		links []string
+	}{
+		"no unit":               {unit: ""},
+		"another command":       {unit: strings.Replace(good, "--checkout /run/billet/checkout", "", 1)},
+		"not always started":    {unit: strings.Replace(good, "Restart=always", "Restart=no", 1)},
+		"a start limit":         {unit: strings.Replace(good, "StartLimitIntervalSec=0\n", "", 1)},
+		"an account of its own": {unit: good + "User=runner\n"},
+		"installed":             {unit: good + "\n[Install]\nWantedBy=multi-user.target\n"},
+		"wanted by a target":    {unit: good, links: []string{"multi-user.target.wants"}},
+		"required by a target":  {unit: good, links: []string{"workspace.target.requires"}},
+		"a search that failed":  {unit: good, links: []string{"no-lib"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := runCheckoutGate(t, tc.unit, tc.links); got != "FAIL" {
+				t.Errorf("the image gate answers %q, want FAIL", got)
+			}
+		})
+	}
+
+	if got := runCheckoutGate(t, good, nil); got != "PASS" {
+		t.Errorf("the image gate answers %q for a good unit, want PASS", got)
 	}
 }
 

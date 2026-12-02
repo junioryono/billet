@@ -2,10 +2,13 @@ package guestcheckout
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"io"
 	"net"
+	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -33,8 +36,7 @@ func TestAReportThisPackageWritesReadsBack(t *testing.T) {
 			t.Fatalf("%s: read back: %v", name, err)
 		}
 
-		if got.State != rep.State || len(got.Uncommitted) != len(rep.Uncommitted) ||
-			got.UncommittedMore != rep.UncommittedMore || got.UnpushedMore != rep.UnpushedMore || got.Why != rep.Why {
+		if !reflect.DeepEqual(got, rep) {
 			t.Fatalf("%s: read back %+v, want %+v", name, got, rep)
 		}
 	}
@@ -72,7 +74,12 @@ func TestAnAnswerThisPackageWouldNotWriteIsRefused(t *testing.T) {
 		"a count below zero":      `{"state":"unsaved","uncommitted":["a"],"unpushed_more":-1}`,
 		"not JSON":                secret,
 		"too many names":          `{"state":"unsaved","unpushed":[` + strings.Repeat(`"a",`, MaxNamed) + `"a"]}`,
-		"a line past the bound":   `{"state":"saved","why":"` + strings.Repeat("a", maxAnswer) + `"}`,
+		// VALID BUT FOR ITS LENGTH, so the bound is what refuses it.
+		"a line past the bound":    `{"state":"saved"` + strings.Repeat(" ", maxAnswer) + `}`,
+		"a member twice":           `{"state":"unsaved","uncommitted":["a"],"state":"saved"}`,
+		"a member in another case": `{"State":"saved"}`,
+		"a count past the bound":   `{"state":"unsaved","uncommitted_more":1073741825}`,
+		"counts that would wrap":   `{"state":"saved","uncommitted_more":4611686018427387904,"unpushed_more":4611686018427387904}`,
 	} {
 		_, err := ReadReport(strings.NewReader(line + "\n"))
 		if !errors.Is(err, ErrMalformed) {
@@ -124,11 +131,19 @@ type fakeCheckout struct {
 	// wrote to a frozen checkout.
 	block bool
 	thaw  chan struct{}
+	// deadline is the bound the last report was given.
+	deadline time.Time
 }
 
 func (f *fakeCheckout) Report(ctx context.Context) Report {
 	if f.reportRan != nil {
 		f.reportRan <- struct{}{}
+	}
+
+	if d, ok := ctx.Deadline(); ok {
+		f.mu.Lock()
+		f.deadline = d
+		f.mu.Unlock()
 	}
 
 	if f.block {
@@ -299,7 +314,8 @@ func TestAFreezeIsLetGoAtItsBoundWhateverTheAskerDoes(t *testing.T) {
 }
 
 // A REPORT THAT WAITS ON THE FROZEN CHECKOUT (a git that wrote, which no signal ends
-// until the thaw) is let go by the bound's thaw, never by its own end.
+// until the thaw) is let go by the bound's thaw, never by its own end, and its connection
+// is closed with no answer before the checkout is let go.
 func TestAReportWaitingOnTheFrozenCheckoutIsLetGoAtTheBound(t *testing.T) {
 	t.Parallel()
 
@@ -310,8 +326,12 @@ func TestAReportWaitingOnTheFrozenCheckoutIsLetGoAtTheBound(t *testing.T) {
 
 		start := time.Now()
 
-		if rep := ask(t, conn, RequestFreeze); rep.State != Unread {
-			t.Fatalf("answered %+v", rep)
+		if _, err := io.WriteString(conn, RequestFreeze+"\n"); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := ReadReport(bufio.NewReader(conn)); err == nil {
+			t.Fatal("a freeze let go at its bound answered a report")
 		}
 
 		if held := time.Since(start); held != FreezeBound {
@@ -319,9 +339,14 @@ func TestAReportWaitingOnTheFrozenCheckoutIsLetGoAtTheBound(t *testing.T) {
 		}
 
 		<-done
+
+		if _, thawed := c.counts(); thawed != 1 {
+			t.Fatalf("thawed %d times, want once", thawed)
+		}
 	})
 }
 
+// A FREEZE THAT IS NOT SAVED IS LET GO AS IT IS ANSWERED, at once.
 func TestAnUnsavedFreezeIsLetGoAsItIsAnswered(t *testing.T) {
 	t.Parallel()
 
@@ -329,23 +354,30 @@ func TestAnUnsavedFreezeIsLetGoAsItIsAnswered(t *testing.T) {
 		{State: Unsaved, Unpushed: []string{"abc123 wip"}},
 		{State: Unread, Why: WhyGit},
 	} {
-		c := &fakeCheckout{report: rep}
-		conn, done := serve(t, t.Context(), &Server{Checkout: c})
+		synctest.Test(t, func(t *testing.T) {
+			c := &fakeCheckout{report: rep}
+			conn, done := serve(t, t.Context(), &Server{Checkout: c})
+			defer conn.Close()
 
-		if got := ask(t, conn, RequestFreeze); got.State != rep.State {
-			t.Fatalf("answered %+v, want %+v", got, rep)
-		}
+			start := time.Now()
 
-		// LET GO WITHOUT THE ASKER CLOSING: Answer returns with the connection still open.
-		if err := <-done; err != nil {
-			t.Fatal(err)
-		}
+			if got := ask(t, conn, RequestFreeze); got.State != rep.State {
+				t.Fatalf("answered %+v, want %+v", got, rep)
+			}
 
-		if _, thawed := c.counts(); thawed != 1 {
-			t.Fatalf("%s: thawed %d times, want once", rep.State, thawed)
-		}
+			// LET GO WITHOUT THE ASKER CLOSING, and without waiting for anything.
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
 
-		_ = conn.Close()
+			if held := time.Since(start); held != 0 {
+				t.Fatalf("%s: held %s, want none", rep.State, held)
+			}
+
+			if _, thawed := c.counts(); thawed != 1 {
+				t.Fatalf("%s: thawed %d times, want once", rep.State, thawed)
+			}
+		})
 	}
 }
 
@@ -359,19 +391,23 @@ func TestAFreezeRefusedIsUnreadAndHoldsNothing(t *testing.T) {
 		t.Fatalf("a refused freeze answered %+v", rep)
 	}
 
-	if err := <-done; err == nil {
-		t.Fatal("a refused freeze was not said")
+	if err := <-done; err == nil || !strings.Contains(err.Error(), "freeze the checkout") {
+		t.Fatalf("a refused freeze answered %v, want it said", err)
 	}
 }
 
-func TestAServiceStoppingLetsGoOfItsFreeze(t *testing.T) {
+// A SERVICE ASKED TO STOP HOLDS A SAVED FREEZE UNTIL ITS BOUND: its node may be stopping
+// the VM on that answer, and knows of the bound, never of the service's stop.
+func TestAServiceStoppingHoldsASavedFreezeToItsBound(t *testing.T) {
 	t.Parallel()
 
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		c := &fakeCheckout{report: Report{State: Saved}}
-		conn, _ := serve(t, ctx, &Server{Checkout: c})
+		conn, done := serve(t, ctx, &Server{Checkout: c})
 		defer conn.Close()
+
+		start := time.Now()
 
 		if rep := ask(t, conn, RequestFreeze); rep.State != Saved {
 			t.Fatalf("answered %+v", rep)
@@ -380,10 +416,101 @@ func TestAServiceStoppingLetsGoOfItsFreeze(t *testing.T) {
 		cancel()
 		synctest.Wait()
 
-		if _, thawed := c.counts(); thawed != 1 {
-			t.Fatalf("thawed %d times once the service stopped, want once", thawed)
+		if _, thawed := c.counts(); thawed != 0 {
+			t.Fatal("a service asked to stop let go of a saved freeze its node may be stopping the VM on")
+		}
+
+		<-done
+
+		if held := time.Since(start); held != FreezeBound {
+			t.Fatalf("held %s, want its bound %s", held, FreezeBound)
 		}
 	})
+}
+
+// streamEvents records, in order, when the server closes its end and when the checkout is
+// let go.
+type streamEvents struct {
+	net.Conn
+
+	mu     sync.Mutex
+	events []string
+}
+
+func (s *streamEvents) Close() error {
+	s.add("closed")
+
+	return s.Conn.Close()
+}
+
+func (s *streamEvents) add(e string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.events = append(s.events, e)
+}
+
+// THE CONNECTION IS CLOSED BEFORE THE CHECKOUT IS LET GO, on every path out of a saved
+// freeze: a node reads the close as the freeze let go, so it must come first.
+func TestTheConnectionIsClosedBeforeTheCheckoutIsLetGo(t *testing.T) {
+	t.Parallel()
+
+	for name, end := range map[string]func(net.Conn){
+		"the asker closes": func(c net.Conn) { _ = c.Close() },
+		"its bound passes": func(net.Conn) { time.Sleep(FreezeBound) },
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			near, far := net.Pipe()
+			defer near.Close()
+
+			events := &streamEvents{Conn: far}
+			srv := &Server{Checkout: &fakeCheckout{report: Report{State: Saved}}, Thawed: func() { events.add("thawed") }}
+			done := make(chan error, 1)
+
+			go func() { done <- srv.Answer(t.Context(), events) }()
+
+			if rep := ask(t, near, RequestFreeze); rep.State != Saved {
+				t.Fatalf("%s: answered %+v", name, rep)
+			}
+
+			end(near)
+			<-done
+
+			events.mu.Lock()
+			got := slices.Clone(events.events)
+			events.mu.Unlock()
+
+			if !slices.Equal(got, []string{"closed", "thawed"}) {
+				t.Fatalf("%s: %v, want the connection closed and then the checkout let go", name, got)
+			}
+		})
+	}
+}
+
+// GIT IS BOUND BY GitBound, a report's and a freeze's alike.
+func TestAReportIsBoundByTheGitBound(t *testing.T) {
+	t.Parallel()
+
+	for _, request := range []string{RequestReport, RequestFreeze} {
+		synctest.Test(t, func(t *testing.T) {
+			c := &fakeCheckout{report: Report{State: Unsaved, Uncommitted: []string{"a"}}}
+			conn, done := serve(t, t.Context(), &Server{Checkout: c})
+			defer conn.Close()
+
+			start := time.Now()
+
+			ask(t, conn, request)
+			<-done
+
+			c.mu.Lock()
+			deadline := c.deadline
+			c.mu.Unlock()
+
+			if want := start.Add(GitBound); !deadline.Equal(want) {
+				t.Fatalf("%s: the report was bound at %s, want %s", request, deadline.Sub(start), GitBound)
+			}
+		})
+	}
 }
 
 // ONE FREEZE AT A TIME: a second, while the first holds, is unread and freezes nothing.
@@ -435,7 +562,12 @@ func TestAskWritesTheRequestAndReadsTheAnswer(t *testing.T) {
 	_ = conn.Close()
 	<-done
 
-	if _, err := Ask(conn, "anything"); err == nil {
-		t.Fatal("Ask wrote a request outside the set")
+	var wrote bytes.Buffer
+	if _, err := Ask(&struct {
+		io.Reader
+		io.Writer
+	}{strings.NewReader(""), &wrote}, "anything"); err == nil || !strings.Contains(err.Error(), "is not a request") ||
+		wrote.Len() != 0 {
+		t.Fatalf("Ask of a request outside the set answered %v after writing %q", err, wrote.String())
 	}
 }

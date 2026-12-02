@@ -289,7 +289,7 @@ type Workspace struct {
 
 // GuardedRemoval reports whether the workspace carries its owner's removal without
 // discard, which only a saved checkout lets go ahead.
-func (w *Workspace) GuardedRemoval() bool { return w.Request == RequestDestroy && w.RequestGuarded }
+func (ws *Workspace) GuardedRemoval() bool { return ws.Request == RequestDestroy && ws.RequestGuarded }
 
 // RemovalRefusal is why a guarded removal was refused when it was carried out (#1039): a
 // closed set, never what the guest said. The zero value is no refusal.

@@ -13,7 +13,6 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
-	"time"
 )
 
 // NOTHING IS DESTROYED UNTIL THE VMM IS PROVABLY STOPPED.
@@ -369,7 +368,7 @@ func TestStopVMMRechecksCancellationBeforeItsFirstSignal(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
-	if err := h.p.stopVMM(ctx, j, true, time.Time{}); !errors.Is(err, context.Canceled) {
+	if err := h.p.stopVMM(ctx, j, true); !errors.Is(err, context.Canceled) {
 		t.Fatalf("stopVMM error = %v, want context cancellation", err)
 	}
 	if owns, err := pidIsVMM(pid, theInstance); err != nil || !owns {
@@ -405,7 +404,7 @@ func TestStopVMMRechecksCancellationBeforeSIGKILL(t *testing.T) {
 		t.Fatalf("write the pid file: %v", err)
 	}
 
-	if err := h.p.stopVMM(ctx, j, true, time.Time{}); !errors.Is(err, context.Canceled) {
+	if err := h.p.stopVMM(ctx, j, true); !errors.Is(err, context.Canceled) {
 		t.Fatalf("stopVMM error = %v, want cancellation before SIGKILL", err)
 	}
 	if checks != 2 {

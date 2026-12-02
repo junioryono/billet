@@ -170,6 +170,12 @@ func workspaceRefusal(err error, repository string) error {
 	case errors.Is(err, alloc.ErrNoCapacity):
 		return refuse(http.StatusConflict, api.CodeConflict,
 			"no host that runs workspaces has room for this one now; try again later")
+	case errors.Is(err, alloc.ErrRemovalUnread):
+		// COULD-NOT-TELL, as a read that failed is: the workspace stopped running after its
+		// checkout was read and before its removal was recorded (#1039).
+		return refuse(http.StatusServiceUnavailable, api.CodeUnavailable, "the workspace is not running now, so "+
+			"what its checkout holds cannot be read, and it was not removed: remove it with discard to lose whatever "+
+			"it holds, or resume it and ask again")
 	case errors.Is(err, alloc.ErrWorkspaceRefused):
 		return refuse(http.StatusConflict, api.CodeConflict, ledgerWords(err))
 	}

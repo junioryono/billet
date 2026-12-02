@@ -17,7 +17,9 @@ var errNotLinux = errors.New("guestcheckout: the checkout service runs inside a 
 // Mount is a guest's checkout, served only in a Linux guest.
 type Mount struct {
 	Git
-	Log *slog.Logger
+	Device string
+	Log    *slog.Logger
+	Failed func(error)
 }
 
 var _ Checkout = (*Mount)(nil)

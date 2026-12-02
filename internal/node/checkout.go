@@ -24,20 +24,33 @@ import (
 type savedStops struct {
 	mu  sync.Mutex
 	ids map[string]struct{}
+	// order is the computes in the order they were added, the oldest first.
+	order []string
 }
 
-// maxSavedStops bounds the computes remembered: forgetting one costs a refused removal.
+// maxSavedStops bounds the computes remembered, the oldest forgotten first: forgetting one
+// costs a refused removal.
 const maxSavedStops = 1024
 
 func (s *savedStops) add(compute string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.ids == nil || len(s.ids) >= maxSavedStops {
+	if s.ids == nil {
 		s.ids = map[string]struct{}{}
 	}
 
+	if _, ok := s.ids[compute]; ok {
+		return
+	}
+
+	if len(s.order) >= maxSavedStops {
+		delete(s.ids, s.order[0])
+		s.order = s.order[1:]
+	}
+
 	s.ids[compute] = struct{}{}
+	s.order = append(s.order, compute)
 }
 
 func (s *savedStops) has(compute string) bool {

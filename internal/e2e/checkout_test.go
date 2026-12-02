@@ -73,7 +73,11 @@ func (o *ownerStack) serveCheckout(t *testing.T, id string, g *guestCheckout) {
 	o.host.ServeGuest(id, guestcheckout.Port, func(conn net.Conn) {
 		defer conn.Close()
 
-		_ = (&guestcheckout.Server{Checkout: g}).Answer(t.Context(), conn)
+		// ITS ERROR IS THE ASKER'S CLOSE, which every exchange ends on: what the test
+		// asserts is what g counted.
+		if err := (&guestcheckout.Server{Checkout: g}).Answer(t.Context(), conn); err != nil {
+			t.Logf("the guest's checkout answered: %v", err)
+		}
 	})
 }
 
@@ -139,9 +143,12 @@ func TestARemovalIsBoundToTheCheckoutItsGuestReports(t *testing.T) {
 		t.Fatalf("ws rm of a pushed checkout: %v\n%s", err, printed)
 	}
 
-	if frozen, thawed := g.counts(); frozen != 1 || thawed != 1 {
-		t.Fatalf("the removal froze the checkout %d times and let it go %d times, want once each", frozen, thawed)
-	}
+	// THE THAW FOLLOWS THE CONNECTION'S CLOSE, which the guest sees on its own time.
+	waitUntil(t, "the removal's freeze let go", func() bool {
+		frozen, thawed := g.counts()
+
+		return frozen == 1 && thawed == 1
+	})
 
 	// REFUSED WHEN THE GUEST DOES NOT ANSWER.
 	silent := newWorkspace("silent")
@@ -169,9 +176,11 @@ func TestARemovalIsBoundToTheCheckoutItsGuestReports(t *testing.T) {
 			row.RemovalRefusal)
 	}
 
-	if frozen, thawed := r.counts(); frozen != 1 || thawed != 1 {
-		t.Fatalf("the refused removal froze the checkout %d times and let it go %d times", frozen, thawed)
-	}
+	waitUntil(t, "the refused removal's freeze let go", func() bool {
+		frozen, thawed := r.counts()
+
+		return frozen == 1 && thawed == 1
+	})
 
 	if printed, err := wsRun(t, env, "rm", raced.ID, "--discard", "--wait", "--timeout", "2m"); err != nil ||
 		!strings.Contains(printed, "destroyed") {

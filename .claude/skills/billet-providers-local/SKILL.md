@@ -50,7 +50,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **A running workspace's secrets are pushed over vsock to the receiver its hold started, before `checkout-bytes`, and never through a relayed stream (#1008).**
 - **A workspace's repository token is merged only after its fork is recorded proved unique and released, and before its guest is told its checkout (#1001).**
 - **A browser session is a workspace's restore without a workspace's data (#1022, `browserhost.go`).**
-- **A workspace's removal without discard freezes its checkout through its guest and signals the VMM before the freeze's deadline, or not at all (#1039, `checkout.go`).**
+- **A workspace's removal without discard freezes its checkout through its guest, pauses the VMM while the freeze is proved held, and only then stops it, or resumes it (#1039, `checkout.go`).**
 
 ### Tart: [references/tart.md](references/tart.md)
 

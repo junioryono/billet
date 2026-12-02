@@ -119,6 +119,11 @@ func TestACheckoutIsReadFromItsGuestThroughItsNode(t *testing.T) {
 					t.Fatalf("read answered %+v, %v; want unread saying %q", got, err, tc.unread)
 				}
 
+				// A WORKSPACE NOT RUNNING HAS NO GUEST TO ASK, and none is asked.
+				if tc.ws.State != workspace.StateRunning && len(tc.plane.opens) != 0 {
+					t.Fatalf("a %s workspace's checkout was asked: %v", tc.ws.State, tc.plane.opens)
+				}
+
 				return
 			}
 

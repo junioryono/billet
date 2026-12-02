@@ -904,11 +904,13 @@ const (
 	// once the guest, every write to its checkout held, reports it saved, and answers
 	// WorkspaceResult.CheckoutUnsaved or CheckoutUnread otherwise.
 	//
-	// REFUSED, NEVER REPORTED: an older node refuses the stream's kind (StreamUnknownKind),
-	// which the API answers as could-not-tell, and is never sent the command, which it would
-	// refuse by name; a removal whose node is below it is refused rather than carried out
-	// unread (alloc's guarded destroy, workspacectl). The command is a kind of its own, not
-	// a field of CommandWorkspaceDestroy, so no older node could read it as a plain destroy.
+	// REFUSED, NEVER REPORTED: the plane opens the stream only on a channel negotiated at
+	// this version (nodeplane's minStreamWire), so a read from an older node is refused
+	// before it is asked and the API answers could-not-tell; and it sends the command only
+	// with MinWire at this version, so a removal whose node is below it is refused rather
+	// than carried out unread (workspacectl). An older node that was sent either anyway
+	// would refuse it as a kind it does not know. The command is a kind of its own, not a
+	// field of CommandWorkspaceDestroy, so no older node could read it as a plain destroy.
 	// MinVersion does not move.
 	VersionWorkspaceCheckout = 68
 )

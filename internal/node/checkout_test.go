@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"testing"
 
 	"github.com/junioryono/billet/internal/config"
@@ -20,10 +21,12 @@ import (
 type checkoutProvider struct {
 	*fakeProvider
 
-	saved    error
-	openErr  error
-	destroys []string
-	opened   []string
+	saved error
+	// requested answers a stop asked and not proved.
+	requested bool
+	openErr   error
+	destroys  []string
+	opened    []string
 }
 
 func (p *checkoutProvider) OpenCheckoutReport(_ context.Context, instance string) (io.ReadWriteCloser, error) {
@@ -46,6 +49,10 @@ func (p *checkoutProvider) DestroySaved(_ context.Context, instance string) (pro
 		return provider.TeardownRequested, p.saved
 	}
 
+	if p.requested {
+		return provider.TeardownRequested, nil
+	}
+
 	delete(p.live, instance)
 
 	return provider.TeardownStopped, nil
@@ -66,6 +73,7 @@ func TestARemovalIsCarriedOutOnlyOnASavedCheckout(t *testing.T) {
 
 	for name, tc := range map[string]struct {
 		saved      error
+		requested  bool
 		noKeeper   bool
 		ok         bool
 		stopped    bool
@@ -78,12 +86,14 @@ func TestARemovalIsCarriedOutOnlyOnASavedCheckout(t *testing.T) {
 		"unread":          {saved: errors.Join(provider.ErrCheckoutUnread, errors.New("no service")), ok: true, unread: true, stillThere: true},
 		"could not tell":  {saved: errors.New("the VMM's pid could not be proved"), stillThere: true},
 		"no such backend": {noKeeper: true, ok: true, unread: true, stillThere: true},
+		// A STOP ASKED AND NOT PROVED is answered as asked, and remembered as no stop.
+		"a stop not proved": {requested: true, ok: true, stillThere: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
 			fake, compute := aWorkspaceVMM()
-			cp := &checkoutProvider{fakeProvider: fake, saved: tc.saved}
+			cp := &checkoutProvider{fakeProvider: fake, saved: tc.saved, requested: tc.requested}
 
 			var p provider.Provider = cp
 			if tc.noKeeper {
@@ -104,6 +114,10 @@ func TestARemovalIsCarriedOutOnlyOnASavedCheckout(t *testing.T) {
 
 			if _, there := fake.live[provider.InstanceName(compute)]; there != tc.stillThere || len(fake.destroyed) != 0 {
 				t.Fatalf("the VMM is there %v, want %v; plain destroys %v", there, tc.stillThere, fake.destroyed)
+			}
+
+			if r.savedStops.has(compute) != tc.stopped {
+				t.Fatalf("the stop is remembered %v, want %v", r.savedStops.has(compute), tc.stopped)
 			}
 		})
 	}
@@ -197,6 +211,11 @@ func TestACheckoutStreamReachesOnlyAWorkspaceHere(t *testing.T) {
 				t.Fatalf("refused %s, want %s", got, tc.want)
 			}
 
+			// BILLET'S OWN WORDS, never the backend's.
+			if strings.Contains(err.Error(), "/srv/jail") {
+				t.Fatalf("the refusal quotes the backend: %v", err)
+			}
+
 			if tc.compute == golden && len(cp.opened) != 0 {
 				t.Fatalf("a golden build's checkout was asked: %v", cp.opened)
 			}
@@ -208,4 +227,26 @@ func aWorkspaceCompute() string {
 	_, compute := aWorkspaceVMM()
 
 	return compute
+}
+
+// THE STOPS REMEMBERED ARE FORGOTTEN OLDEST FIRST, one at a time, so the one just made is
+// never what a full memory forgets.
+func TestTheOldestStopRememberedIsForgottenFirst(t *testing.T) {
+	t.Parallel()
+
+	var s savedStops
+
+	for i := range maxSavedStops + 1 {
+		s.add(fmt.Sprintf("compute-%d", i))
+	}
+
+	if s.has("compute-0") {
+		t.Fatal("the oldest stop is still remembered past the bound")
+	}
+
+	for _, kept := range []string{"compute-1", fmt.Sprintf("compute-%d", maxSavedStops)} {
+		if !s.has(kept) {
+			t.Fatalf("%s was forgotten", kept)
+		}
+	}
 }

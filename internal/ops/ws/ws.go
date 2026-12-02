@@ -282,8 +282,9 @@ func request(ctx context.Context, env cli.Env, fs *flag.FlagSet, args []string, 
 	words := map[string]string{"suspend": "Recorded a suspend of %s (%s); the control plane carries it out.",
 		"resume": "Recorded a resume of %s (%s); the control plane carries it out.",
 		"rm":     "Recorded the removal of %s (%s); the control plane destroys it."}[verb]
-	if verb == "rm" && (discard == nil || !*discard) {
-		// THE READ IS ASKED AGAIN WHEN IT IS CARRIED OUT, its writes held (#1039).
+	if verb == "rm" && ws.RemovalGuarded {
+		// THE READ IS ASKED AGAIN WHEN IT IS CARRIED OUT, its writes held (#1039): what the
+		// control plane recorded says so, never the flag this command was given.
 		words = "Recorded the removal of %s (%s); the control plane destroys it once its guest, its checkout " +
 			"frozen, still reports nothing unsaved, and refuses it otherwise."
 	}

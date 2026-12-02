@@ -55,6 +55,8 @@ func openGuestShell(t *testing.T, s *stack, compute string) *guestShell {
 
 	g := &guestShell{t: t, stream: stream, frames: make(chan relay.Frame, 256)}
 
+	// ENDS WITH THE TEST: the cleanup closes the stream, and a frame nobody reads any
+	// more is dropped rather than held.
 	go func() {
 		defer close(g.frames)
 
@@ -64,7 +66,11 @@ func openGuestShell(t *testing.T, s *stack, compute string) *guestShell {
 				return
 			}
 
-			g.frames <- f
+			select {
+			case g.frames <- f:
+			case <-t.Context().Done():
+				return
+			}
 		}
 	}()
 
@@ -127,6 +133,14 @@ func guestReport(t *testing.T, s *stack, compute string) (guestcheckout.Report, 
 		return guestcheckout.Report{}, err
 	}
 	defer stream.Close()
+
+	// BOUNDED AS THE EDGE'S READ IS: a guest that never answers ends the read, by closing
+	// its stream, rather than the test's whole budget.
+	ctx, cancel := context.WithTimeout(t.Context(), guestcheckout.AnswerBound)
+	defer cancel()
+
+	stop := context.AfterFunc(ctx, func() { _ = stream.Close() })
+	defer stop()
 
 	return guestcheckout.ReadReport(bufio.NewReader(stream))
 }
@@ -239,11 +253,14 @@ func TestRealFirecrackerRemovalIsBoundToItsCheckout(t *testing.T) {
 	})
 
 	// WORK THAT IS NOWHERE ELSE, made by its owner in their checkout: a commit pushed to a
-	// remote, then a commit not pushed and a file not committed.
+	// remote, then a commit not pushed and a file not committed. The remote is a network
+	// URL, as a clone's is, pushed to through a bare repository in the guest: a remote that
+	// is only a path in the guest is no remote.
 	sh := openGuestShell(t, s, compute)
 	sh.run("cd /run/billet/checkout && git init -q -b main && git config user.email octocat@example.com && " +
 		"git config user.name octocat && echo one > a.txt && git add a.txt && git commit -qm first && " +
-		"git init -q --bare /tmp/remote.git && git remote add origin /tmp/remote.git && git push -q origin main")
+		"git init -q --bare /tmp/remote.git && git remote add origin https://example.com/acme/test.git && " +
+		"git config remote.origin.pushurl /tmp/remote.git && git push -q origin main")
 	sh.run("echo two > b.txt && git add b.txt && git commit -qm 'work not pushed' && echo draft > notes.txt")
 
 	waitUntilWithin(t, 2*time.Minute, "the guest's checkout service to answer", func() bool {
@@ -290,7 +307,8 @@ func TestRealFirecrackerRemovalIsBoundToItsCheckout(t *testing.T) {
 		t.Fatalf("a removal of a checkout holding work left %s, refusal %q", got.State, got.RemovalRefusal)
 	}
 
-	sh.run("echo still-writable >> notes.txt")
+	// BOUNDED: a checkout left frozen blocks the write in the kernel, and the shell with it.
+	sh.run("timeout 5 sh -c 'echo still-writable >> notes.txt'")
 
 	// REFUSED WHEN THE GUEST DOES NOT ANSWER.
 	sh.run("sudo systemctl stop billet-guest-checkout.service")

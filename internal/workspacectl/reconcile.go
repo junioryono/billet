@@ -675,7 +675,10 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 	// A SUSPENDING WORKSPACE'S VMM IS THE SUSPEND'S TO PROVE GONE: its generation is
 	// made eligible by the proof the suspend's own answer carries, and an absence
 	// proved here would invalidate a generation written but not yet acknowledged.
-	if cmp.Phase == workspace.PhaseRunning && ws.State != workspace.StateSuspending {
+	// AND A GUARDED REMOVAL'S VMM IS ITS REMOVAL'S TO PROVE GONE (#1039): its node answers
+	// whether it stopped it on a saved checkout, which an absence proved here would record
+	// as a VMM ended for no reason, the workspace then needing recovery.
+	if cmp.Phase == workspace.PhaseRunning && ws.State != workspace.StateSuspending && !ws.GuardedRemoval() {
 		if gone, err := c.Presence(ctx, cmp); err != nil || gone {
 			return err
 		}

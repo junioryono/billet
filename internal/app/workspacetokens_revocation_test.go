@@ -629,6 +629,47 @@ func TestAPendingSuspendOrDestroyIsMintedNothingNew(t *testing.T) {
 	}
 }
 
+// A REMOVAL ASKED WITHOUT DISCARD IS KEPT UP AS ANY RUNNING WORKSPACE IS (#1039): its
+// checkout may refuse it when it is carried out, the workspace running on, and a token let
+// lapse meanwhile would leave it unable to push the very work that refused it.
+func TestAGuardedRemovalPendingIsStillRenewed(t *testing.T) {
+	t.Parallel()
+
+	ctl, a, wire, access, clock := tokenController(t)
+	ws := runningWorkspace(t, ctl, a)
+
+	if err := a.RequestRemoval(t.Context(), ws.ID, "octocat", true); err != nil {
+		t.Fatalf("RequestRemoval: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	wire.mu.Lock()
+	wire.onAsk = func(kind nodeapi.CommandKind) {
+		if kind != nodeapi.CommandWorkspaceDeliver {
+			cancel()
+		}
+	}
+	wire.mu.Unlock()
+
+	clock.advance(time.Hour - github.RepositoryTokenRenewal)
+
+	_, before, _ := access.counts()
+
+	if err := ctl.Pass(ctx); err == nil {
+		t.Log("the cut-short pass reported nothing")
+	}
+
+	if _, minted, _ := access.counts(); minted == before {
+		t.Error("a workspace with a guarded removal pending was minted nothing")
+	}
+
+	if n := wire.count(nodeapi.CommandWorkspaceDeliver); n != 1 {
+		t.Errorf("a workspace with a guarded removal pending was delivered %d renewals, want 1", n)
+	}
+}
+
 // A START WHOSE OWNER WAS RECORDED BY GITHUB'S IDS WAITS WHEN NO WORKSPACES APP IS LEFT TO
 // ASK, as it does when GitHub does not answer: it never starts without GitHub's word.
 func TestAStartWaitsWhenNoWorkspacesAppIsLeft(t *testing.T) {

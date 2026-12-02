@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"time"
 
 	"github.com/junioryono/billet/internal/guestcheckout"
@@ -87,8 +88,30 @@ func (p *Provider) DestroySaved(ctx context.Context, instance string) (provider.
 	case !time.Now().Before(sent.Add(guestcheckout.StopWithin)):
 		return provider.TeardownRequested, fmt.Errorf("simulated: %s: %w: answered too late", instance,
 			provider.ErrCheckoutUnread)
+	case !stillHeld(stream):
+		// LET GO BEFORE THE STOP: the guest closes its connection before every thaw, so a
+		// write may have landed since its answer.
+		return provider.TeardownRequested, fmt.Errorf("simulated: %s: %w: its guest let go of the freeze", instance,
+			provider.ErrCheckoutUnread)
 	}
 
 	// STOPPED WHILE THE FREEZE IS HELD: the connection closes after.
 	return p.Destroy(ctx, id)
+}
+
+// heldProbe bounds the look at whether a guest still holds a freeze's connection.
+const heldProbe = 20 * time.Millisecond
+
+// stillHeld reports whether stream is still open with nothing more written on it.
+func stillHeld(stream io.Reader) bool {
+	d, ok := stream.(interface{ SetReadDeadline(t time.Time) error })
+	if !ok || d.SetReadDeadline(time.Now().Add(heldProbe)) != nil {
+		return false
+	}
+
+	var b [1]byte
+
+	n, err := stream.Read(b[:])
+
+	return n == 0 && errors.Is(err, os.ErrDeadlineExceeded)
 }

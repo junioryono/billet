@@ -20,8 +20,18 @@ import (
 // (wire below VersionWorkspaceCheckout, or a backend without the capability): that would
 // be the very removal the owner did not ask for.
 func (c *Controller) removeSaved(ctx context.Context, ws workspace.Workspace) error {
+	// A REFUSAL IS RECORDED THOUGH THE PASS WAS CANCELLED: the node's answer is the
+	// owner's to read, and a pass ended after it would otherwise lose it, the removal asked
+	// again with the guest frozen again. The claim and the epoch fence it.
+	refuse := func(why workspace.RemovalRefusal) error {
+		recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unattemptedRecordBudget)
+		defer cancel()
+
+		return c.alloc.RefuseRemoval(recordCtx, ws.ID, ws.Epoch, why)
+	}
+
 	if ws.State != workspace.StateRunning || ws.CurrentCompute == "" {
-		return c.alloc.RefuseRemoval(ctx, ws.ID, ws.Epoch, workspace.RemovalNotRunning)
+		return refuse(workspace.RemovalNotRunning)
 	}
 
 	cmp, err := c.alloc.WorkspaceCompute(ctx, ws.CurrentCompute)
@@ -40,7 +50,7 @@ func (c *Controller) removeSaved(ctx context.Context, ws workspace.Workspace) er
 		c.log.Warn("a removal was refused: its host's billet cannot read a workspace's checkout",
 			"workspace", ws.ID, "node", cmp.Node, "wire", target.Wire)
 
-		return c.alloc.RefuseRemoval(ctx, ws.ID, ws.Epoch, workspace.RemovalUnread)
+		return refuse(workspace.RemovalUnread)
 	}
 
 	res, _, err := c.Ask(ctx, cmp.Node, nodeapi.CommandWorkspaceDestroySaved,
@@ -58,9 +68,9 @@ func (c *Controller) removeSaved(ctx context.Context, ws workspace.Workspace) er
 
 	switch {
 	case res.Workspace.CheckoutUnsaved:
-		return c.alloc.RefuseRemoval(ctx, ws.ID, ws.Epoch, workspace.RemovalUnsaved)
+		return refuse(workspace.RemovalUnsaved)
 	case res.Workspace.CheckoutUnread:
-		return c.alloc.RefuseRemoval(ctx, ws.ID, ws.Epoch, workspace.RemovalUnread)
+		return refuse(workspace.RemovalUnread)
 	case !res.Workspace.Stopped:
 		// A STOP REQUESTED IS NOT A STOP PROVED: asked again, which finds the VMM and
 		// freezes its checkout afresh, or finds it gone on this node's own stop.

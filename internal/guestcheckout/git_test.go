@@ -23,7 +23,139 @@ func gitBinary(t *testing.T) string {
 		t.Skip("no git on this machine")
 	}
 
+	// THE FIXTURES ARE THE TEST ACCOUNT'S: run as root they are root's, which a report
+	// refuses to read (serve_linux_test.go reads one as its owner).
+	if os.Geteuid() == 0 {
+		t.Skip("the git fixtures are the test account's own, and root's are never read")
+	}
+
 	return bin
+}
+
+// A CLONE ONE LEVEL DOWN, where ext4's lost+found sends `git clone`, is read as the root's
+// would be, its names under its own.
+func TestARepositoryOneLevelDownIsRead(t *testing.T) {
+	t.Parallel()
+
+	r := newRepo(t)
+	r.write("a.txt", "a\n")
+	r.commit("first")
+	r.git("push", "-q", "origin", "main")
+
+	root := t.TempDir()
+	if err := os.Rename(r.dir, filepath.Join(root, "test")); err != nil {
+		t.Fatal(err)
+	}
+
+	r.dir = filepath.Join(root, "test")
+	g := &Git{Dir: root, Binary: r.bin}
+
+	if rep := g.Report(t.Context()); rep.State != Saved {
+		t.Fatalf("a pushed clone one level down answered %+v, want saved", rep)
+	}
+
+	r.write("draft.txt", "d\n")
+	r.write("b.txt", "b\n")
+	r.git("add", "b.txt")
+	r.git("commit", "-q", "-m", "local")
+
+	rep := g.Report(t.Context())
+	if rep.State != Unsaved || !slices.Equal(rep.Uncommitted, []string{"test/draft.txt"}) ||
+		len(rep.Unpushed) != 1 || !strings.HasPrefix(rep.Unpushed[0], "test: ") {
+		t.Fatalf("a clone one level down holding work answered %+v", rep)
+	}
+}
+
+// A COMMIT ONLY A REMOTE ON A PATH HOLDS IS UNPUSHED: that remote is on the disk a removal
+// destroys.
+func TestACommitOnlyALocalRemoteHoldsIsUnpushed(t *testing.T) {
+	t.Parallel()
+
+	r := newRepo(t)
+	r.write("a.txt", "a\n")
+	r.commit("first")
+	r.git("push", "-q", "origin", "main")
+
+	backup := filepath.Join(t.TempDir(), "backup.git")
+	r.run(backup, "init", "-q", "--bare", "-b", "main")
+	r.git("remote", "add", "backup", backup)
+	r.write("b.txt", "b\n")
+	r.commit("only in the backup")
+	r.git("push", "-q", "backup", "main")
+
+	if rep := r.report(); rep.State != Unsaved || len(rep.Unpushed) != 1 ||
+		!strings.HasSuffix(rep.Unpushed[0], " only in the backup") {
+		t.Fatalf("a commit only a remote on a path holds answered %+v, want it unpushed", rep)
+	}
+
+	for url, network := range map[string]bool{
+		"https://github.com/acme/test.git": true, "ssh://git@github.com/acme/test": true,
+		"git@github.com:acme/test.git": true, "/home/runner/backup.git": false, "file:///srv/x.git": false,
+		"../sibling.git": false, "./x": false, "relative": false, "FILE:///x": false,
+	} {
+		if got := networkURL(url); got != network {
+			t.Errorf("networkURL(%q) = %v, want %v", url, got, network)
+		}
+	}
+}
+
+// WHAT GIT IS TOLD NOT TO LOOK AT, OR CANNOT LOOK AT, IS UNREAD, never saved: an entry
+// assumed unchanged or skipped in the worktree, a linked worktree whose repository lives
+// elsewhere, and a directory git could not read.
+func TestWhatGitCannotVouchForIsUnread(t *testing.T) {
+	t.Parallel()
+
+	hidden := newRepo(t)
+	hidden.write("a.txt", "a\n")
+	hidden.commit("first")
+	hidden.git("push", "-q", "origin", "main")
+	hidden.git("update-index", "--assume-unchanged", "a.txt")
+	hidden.write("a.txt", "edited but hidden\n")
+
+	if rep := hidden.report(); rep.State != Unread || rep.Why != WhyHidden {
+		t.Fatalf("an entry assumed unchanged answered %+v, want unread", rep)
+	}
+
+	skipped := newRepo(t)
+	skipped.write("a.txt", "a\n")
+	skipped.commit("first")
+	skipped.git("push", "-q", "origin", "main")
+	skipped.git("update-index", "--skip-worktree", "a.txt")
+
+	if rep := skipped.report(); rep.State != Unread || rep.Why != WhyHidden {
+		t.Fatalf("an entry skipped in the worktree answered %+v, want unread", rep)
+	}
+
+	linked := newRepo(t)
+	linked.write("a.txt", "a\n")
+	linked.commit("first")
+	worktree := filepath.Join(t.TempDir(), "linked")
+	linked.git("worktree", "add", "-q", worktree)
+
+	if rep := (&Git{Dir: worktree, Binary: linked.bin}).Report(t.Context()); rep.State != Unread ||
+		rep.Why != WhyLayout {
+		t.Fatalf("a linked worktree answered %+v, want unread", rep)
+	}
+
+	unreadable := newRepo(t)
+	unreadable.write("a.txt", "a\n")
+	unreadable.commit("first")
+	unreadable.git("push", "-q", "origin", "main")
+	unreadable.write("locked/notes.txt", "n\n")
+
+	if err := os.Chmod(filepath.Join(unreadable.dir, "locked"), 0); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		if err := os.Chmod(filepath.Join(unreadable.dir, "locked"), 0o755); err != nil {
+			t.Logf("restore the directory's mode: %v", err)
+		}
+	})
+
+	if rep := unreadable.report(); rep.State != Unread || rep.Why != WhyGit {
+		t.Fatalf("a directory git could not read answered %+v, want unread", rep)
+	}
 }
 
 // repo is a checkout a test makes with the real git, and the bare remote it pushes to.
@@ -40,7 +172,11 @@ func newRepo(t *testing.T) *repo {
 	r := &repo{t: t, bin: gitBinary(t), dir: t.TempDir(), remote: filepath.Join(t.TempDir(), "remote.git")}
 	r.git("init", "-q", "-b", "main")
 	r.run(r.remote, "init", "-q", "--bare", "-b", "main")
-	r.git("remote", "add", "origin", r.remote)
+	// A REMOTE REACHED OVER A NETWORK, as GitHub is, its pushes made to a bare repository
+	// here: a remote that is a path is on the disk a removal destroys, and counts for
+	// nothing.
+	r.git("remote", "add", "origin", "https://example.invalid/acme/test.git")
+	r.git("config", "remote.origin.pushurl", r.remote)
 
 	return r
 }
@@ -56,7 +192,7 @@ func (r *repo) run(dir string, args ...string) string {
 		}
 	}
 
-	cmd := exec.Command(r.bin, append([]string{"-c", "user.name=t", "-c", "user.email=t@example.com",
+	cmd := exec.CommandContext(r.t.Context(), r.bin, append([]string{"-c", "user.name=t", "-c", "user.email=t@example.com",
 		"-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"}, args...)...)
 	cmd.Dir = dir
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + r.t.TempDir(), "GIT_CONFIG_NOSYSTEM=1",
@@ -103,14 +239,24 @@ func TestACheckoutWithNoRepositoryNamesWhatItHolds(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
+	g := &Git{Dir: dir, Binary: gitBinary(t)}
+
+	if rep := g.Report(t.Context()); rep.State != Saved {
+		t.Fatalf("an empty checkout answered %+v, want saved", rep)
+	}
+
+	// A lost+found NOT ROOT'S, or not empty, is the owner's like any other entry: only the
+	// one ext4 made is exempt (serve_linux_test.go holds that one).
 	if err := os.Mkdir(filepath.Join(dir, "lost+found"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 
-	g := &Git{Dir: dir, Binary: gitBinary(t)}
+	if rep := g.Report(t.Context()); rep.State != Unsaved || !slices.Equal(rep.Uncommitted, []string{"lost+found/"}) {
+		t.Fatalf("a lost+found the owner made answered %+v, want it named", rep)
+	}
 
-	if rep := g.Report(t.Context()); rep.State != Saved {
-		t.Fatalf("a checkout holding only lost+found answered %+v, want saved", rep)
+	if err := os.Remove(filepath.Join(dir, "lost+found")); err != nil {
+		t.Fatal(err)
 	}
 
 	if err := os.WriteFile(filepath.Join(dir, "notes.txt"), []byte("x"), 0o644); err != nil {
@@ -122,7 +268,7 @@ func TestACheckoutWithNoRepositoryNamesWhatItHolds(t *testing.T) {
 	}
 
 	rep := g.Report(t.Context())
-	if rep.State != Unsaved || !slices.Equal(rep.Uncommitted, []string{"clone/", "notes.txt"}) {
+	if rep.State != Unsaved || !slices.Equal(slices.Sorted(slices.Values(rep.Uncommitted)), []string{"clone/", "notes.txt"}) {
 		t.Fatalf("a checkout holding files and no repository answered %+v", rep)
 	}
 }
@@ -287,11 +433,15 @@ func TestNothingTheRepositoryConfiguresRuns(t *testing.T) {
 	}
 
 	// THE CONTROL: without the overrides, the same status runs both.
-	cmd := exec.Command(r.bin, "status", "--porcelain")
+	cmd := exec.CommandContext(t.Context(), r.bin, "status", "--porcelain")
 	cmd.Dir = r.dir
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + t.TempDir(), "GIT_CONFIG_NOSYSTEM=1",
 		"GIT_CONFIG_GLOBAL=/dev/null"}
-	_ = cmd.Run()
+
+	// ITS STATUS SAYS NOTHING: what it ran is what the markers show.
+	if err := cmd.Run(); err != nil {
+		t.Logf("the control's status: %v", err)
+	}
 
 	if ran := entries(t, markers); !slices.Contains(ran, "fsmonitor") || !slices.Contains(ran, "filter") {
 		t.Fatalf("the control ran %q, so the scenario proves nothing about the filter and fsmonitor", ran)
@@ -374,12 +524,21 @@ func TestGitRunsAsTheCheckoutsOwnerAndNeverAsRoot(t *testing.T) {
 
 	euid := uint32(os.Geteuid())
 
-	if _, ok := ownerOf(ownerInfo{st: &syscall.Stat_t{Uid: 0}}); ok {
+	if _, ok := ownerOf(ownerInfo{st: &syscall.Stat_t{Uid: 0, Gid: 7}}); ok {
 		t.Fatal("a checkout root owns is read as root")
 	}
 
-	if cred, ok := ownerOf(ownerInfo{st: &syscall.Stat_t{Uid: euid}}); euid != 0 && (!ok || cred != nil) {
+	if _, ok := ownerOf(ownerInfo{st: &syscall.Stat_t{Uid: euid + 1, Gid: 0}}); ok {
+		t.Fatal("a checkout root's group owns is read with root's group")
+	}
+
+	if cred, ok := ownerOf(ownerInfo{st: &syscall.Stat_t{Uid: euid, Gid: 7}}); euid != 0 && (!ok || cred != nil) {
 		t.Fatalf("a checkout this process owns answered %+v, %v; want no switch", cred, ok)
+	}
+
+	// THROUGH Report: a checkout root owns is never read, by root or anybody else.
+	if rep := (&Git{Dir: "/", Binary: gitBinary(t)}).Report(t.Context()); rep.State != Unread || rep.Why != WhyOwner {
+		t.Fatalf("a checkout root owns answered %+v, want unread for its owner", rep)
 	}
 
 	other := euid + 1

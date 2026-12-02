@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"os/signal"
 	"path/filepath"
 	"syscall"
@@ -17,6 +18,10 @@ import (
 // mounted, which the terminal's unit names too: no path the metadata says is written into
 // a unit.
 const defaultCheckoutLink = "/run/billet/checkout"
+
+// defaultCheckoutDevice is the block device a workspace's agent mounts its checkout from:
+// a checkout mounted from any other is never frozen.
+const defaultCheckoutDevice = "/dev/vdb"
 
 // checkout is `billet guest checkout`.
 func checkout(ctx context.Context, env cli.Env, args []string) error {
@@ -34,6 +39,7 @@ func checkout(ctx context.Context, env cli.Env, args []string) error {
 func checkoutServe(ctx context.Context, env cli.Env, args []string) error {
 	fs := cli.NewFlagSet("billet guest checkout serve", env.Stdout)
 	dir := fs.String("checkout", defaultCheckoutLink, "the workspace's checkout, or the link to it")
+	device := fs.String("device", defaultCheckoutDevice, "the block device the checkout is mounted from")
 	git := fs.String("git", "/usr/bin/git", "git, by an absolute path")
 
 	if err := cli.Parse(fs, args); err != nil {
@@ -47,19 +53,36 @@ func checkoutServe(ctx context.Context, env cli.Env, args []string) error {
 	ctx, stop := signal.NotifyContext(ctx, syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 
+	// A FREEZE THAT COULD NOT BE LET GO ENDS THE SERVICE, whose next start lets go of it.
+	ctx, fail := context.WithCancelCause(ctx)
+	defer fail(nil)
+
 	log := slog.New(slog.NewTextHandler(env.Stderr, nil))
-	m := &guestcheckout.Mount{Git: guestcheckout.Git{Dir: *dir, Binary: *git}, Log: log}
+	m := &guestcheckout.Mount{Git: guestcheckout.Git{Dir: *dir, Binary: *git}, Device: *device, Log: log,
+		Failed: fail}
 
-	// A FREEZE AN EARLIER SERVICE LEFT, killed while it held one, is let go first: nothing
-	// else ever would.
-	if err := m.Thaw(); err != nil {
-		log.Warn("could not let go of a freeze an earlier service may have left", "error", err)
-	}
-
+	// THE PORT FIRST: a second service that cannot take it never lets go of the first's
+	// freeze.
 	listener, err := guestcheckout.Listen()
 	if err != nil {
 		return fmt.Errorf("billet guest checkout serve: %w", err)
 	}
 
-	return guestcheckout.Serve(ctx, listener, &guestcheckout.Server{Checkout: m}, log)
+	// A FREEZE AN EARLIER SERVICE LEFT, killed while it held one, is let go before anything
+	// is answered: nothing else ever would. A checkout not mounted yet has none.
+	if err := m.Thaw(); err != nil && !errors.Is(err, os.ErrNotExist) {
+		_ = listener.Close()
+
+		return fmt.Errorf("billet guest checkout serve: let go of an earlier freeze: %w", err)
+	}
+
+	if err := guestcheckout.Serve(ctx, listener, &guestcheckout.Server{Checkout: m}, log); err != nil {
+		return fmt.Errorf("billet guest checkout serve: %w", err)
+	}
+
+	if cause := context.Cause(ctx); cause != nil && !errors.Is(cause, context.Canceled) {
+		return fmt.Errorf("billet guest checkout serve: %w", cause)
+	}
+
+	return nil
 }

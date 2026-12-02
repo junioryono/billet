@@ -148,8 +148,21 @@ func fromHost(peer unix.Sockaddr) bool {
 // are held by its filesystem's freeze.
 type Mount struct {
 	Git
-	Log *slog.Logger
+	// Device is the block device the checkout must be mounted from, its agent's
+	// /dev/vdb; empty takes any but the guest root's.
+	Device string
+	Log    *slog.Logger
+	// Failed is told a freeze could not be let go: the service ends, and its next start
+	// lets go of it.
+	Failed func(error)
 }
+
+// thawTries is how many times a thaw is asked before the freeze is given up on, and
+// thawPause how long apart.
+const (
+	thawTries = 5
+	thawPause = 100 * time.Millisecond
+)
 
 var _ Checkout = (*Mount)(nil)
 
@@ -159,6 +172,9 @@ var errNotMounted = errors.New("the checkout is not the root of a filesystem of 
 
 // errNotExt4 is a checkout on a filesystem other than the ext4 its guest made.
 var errNotExt4 = errors.New("the checkout is not on ext4")
+
+// errNotTheDevice is a checkout not mounted from its device, or on the guest root's.
+var errNotTheDevice = errors.New("the checkout is not mounted from its own device")
 
 // Freeze holds every write to the checkout's filesystem: only one whose root it is, on
 // ext4. What it answers lets them go, once, whatever calls it.
@@ -176,13 +192,39 @@ func (m *Mount) Freeze() (func(), error) {
 
 	return func() {
 		once.Do(func() {
-			if err := unix.IoctlSetInt(int(f.Fd()), ioctlThaw, 0); err != nil && m.Log != nil {
-				m.Log.Error("could not thaw the checkout", "error", err)
+			defer f.Close()
+
+			err := thawFD(int(f.Fd()))
+			if err == nil {
+				return
 			}
 
-			_ = f.Close()
+			if m.Log != nil {
+				m.Log.Error("could not thaw the checkout; the service ends so its next start can", "error", err)
+			}
+
+			if m.Failed != nil {
+				m.Failed(err)
+			}
 		})
 	}, nil
+}
+
+// thawFD lets go of the freeze on fd's filesystem, asking again a few times: EINVAL is a
+// filesystem not frozen, which is let go already.
+func thawFD(fd int) error {
+	var err error
+
+	for range thawTries {
+		err = unix.IoctlSetInt(fd, ioctlThaw, 0)
+		if err == nil || errors.Is(err, unix.EINVAL) {
+			return nil
+		}
+
+		time.Sleep(thawPause)
+	}
+
+	return fmt.Errorf("guestcheckout: thaw the checkout: %w", err)
 }
 
 // Thaw lets go of a freeze the service left when it ended, at its start: a checkout that
@@ -194,11 +236,7 @@ func (m *Mount) Thaw() error {
 	}
 	defer f.Close()
 
-	if err := unix.IoctlSetInt(int(f.Fd()), ioctlThaw, 0); err != nil && !errors.Is(err, unix.EINVAL) {
-		return fmt.Errorf("guestcheckout: thaw the checkout: %w", err)
-	}
-
-	return nil
+	return thawFD(int(f.Fd()))
 }
 
 // open opens the checkout's root, refusing one that is not a filesystem's root, or one
@@ -214,19 +252,32 @@ func (m *Mount) open() (*os.File, error) {
 		return nil, fmt.Errorf("guestcheckout: open the checkout: %w", err)
 	}
 
-	var st, parent unix.Stat_t
+	var st, parent, root unix.Stat_t
 
 	var fs unix.Statfs_t
 
 	switch {
 	case unix.Fstat(int(f.Fd()), &st) != nil,
 		unix.Fstatat(int(f.Fd()), "..", &parent, unix.AT_SYMLINK_NOFOLLOW) != nil,
+		unix.Stat("/", &root) != nil,
 		unix.Fstatfs(int(f.Fd()), &fs) != nil:
 		return nil, errors.Join(errors.New("guestcheckout: the checkout's filesystem could not be read"), f.Close())
 	case st.Dev == parent.Dev:
 		return nil, errors.Join(errNotMounted, f.Close())
+	case st.Dev == root.Dev:
+		// THE GUEST'S OWN ROOT, bind-mounted where the checkout would be: freezing it would
+		// freeze the guest.
+		return nil, errors.Join(errNotTheDevice, f.Close())
 	case fs.Type != unix.EXT4_SUPER_MAGIC:
 		return nil, errors.Join(errNotExt4, f.Close())
+	}
+
+	if m.Device != "" {
+		var dev unix.Stat_t
+
+		if err := unix.Stat(m.Device, &dev); err != nil || dev.Mode&unix.S_IFMT != unix.S_IFBLK || dev.Rdev != st.Dev {
+			return nil, errors.Join(errNotTheDevice, f.Close())
+		}
 	}
 
 	return f, nil

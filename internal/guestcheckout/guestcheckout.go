@@ -77,11 +77,17 @@ const (
 	WhyBusy = "busy"
 	// WhyRequest is a request the guest does not know.
 	WhyRequest = "request"
+	// WhyLayout is a checkout whose repository is not a directory of its own: a linked
+	// worktree's, whose index and refs live where no freeze of the checkout holds them.
+	WhyLayout = "layout"
+	// WhyHidden is a repository whose index marks entries git is told not to look at
+	// (assume-unchanged, skip-worktree), whose edits status would not show.
+	WhyHidden = "hidden"
 )
 
 var whys = map[string]bool{
 	WhyNoCheckout: true, WhyOwner: true, WhyGit: true, WhySubmodules: true, WhyFreeze: true, WhyBusy: true,
-	WhyRequest: true,
+	WhyRequest: true, WhyLayout: true, WhyHidden: true,
 }
 
 // The bounds, sized from what was measured on 2026-12-01 on the shared Linux host
@@ -109,6 +115,8 @@ const (
 	MaxNamed = 50
 	// MaxName is the most bytes a name is given.
 	MaxName = 200
+	// MaxCount is the most a report counts of each kind beyond what it names.
+	MaxCount = 1 << 30
 	// maxAnswer bounds an answer's line: every name at its longest with JSON's escapes
 	// around it, well past what MaxNamed and MaxName allow.
 	maxAnswer = 64 << 10
@@ -139,11 +147,12 @@ var ErrMalformed = errors.New("guestcheckout: the guest's answer is not a report
 // name too long or not printable UTF-8, a count below zero, or a reason outside the set.
 // Its words quote nothing of the report.
 func (r Report) Check() error {
-	named := len(r.Uncommitted) + len(r.Unpushed) + r.UncommittedMore + r.UnpushedMore
+	// EACH COUNT JUDGED ON ITS OWN, so no sum of a guest's numbers can wrap to nothing.
+	named := len(r.Uncommitted) > 0 || len(r.Unpushed) > 0 || r.UncommittedMore > 0 || r.UnpushedMore > 0
 
 	switch {
-	case r.UncommittedMore < 0 || r.UnpushedMore < 0:
-		return fmt.Errorf("%w: a count below zero", ErrMalformed)
+	case r.UncommittedMore < 0 || r.UnpushedMore < 0 || r.UncommittedMore > MaxCount || r.UnpushedMore > MaxCount:
+		return fmt.Errorf("%w: a count below zero or past %d", ErrMalformed, MaxCount)
 	case len(r.Uncommitted) > MaxNamed || len(r.Unpushed) > MaxNamed:
 		return fmt.Errorf("%w: more than %d names of a kind", ErrMalformed, MaxNamed)
 	}
@@ -159,15 +168,15 @@ func (r Report) Check() error {
 
 	switch r.State {
 	case Saved:
-		if named != 0 || r.Why != "" {
+		if named || r.Why != "" {
 			return fmt.Errorf("%w: a saved checkout that names something", ErrMalformed)
 		}
 	case Unsaved:
-		if named == 0 || r.Why != "" {
+		if !named || r.Why != "" {
 			return fmt.Errorf("%w: an unsaved checkout that names nothing", ErrMalformed)
 		}
 	case Unread:
-		if named != 0 || !whys[r.Why] {
+		if named || !whys[r.Why] {
 			return fmt.Errorf("%w: an unread checkout without one reason of the set", ErrMalformed)
 		}
 	default:
@@ -238,14 +247,25 @@ func Encode(r Report) ([]byte, error) {
 	return b.Bytes(), nil
 }
 
+// reportMembers are a report's members, as its JSON names them.
+var reportMembers = map[string]bool{
+	"state": true, "uncommitted": true, "uncommitted_more": true, "unpushed": true, "unpushed_more": true,
+	"why": true,
+}
+
 // ReadReport reads one answer from r: one line of at most maxAnswer bytes, one JSON
-// object naming only a report's members, that Check accepts. Anything else is
-// ErrMalformed, and its words quote nothing the guest wrote. The caller bounds the
-// time.
+// object naming only a report's members, each once and exactly as they are spelled (the
+// decoder would match one in another case, and keep the last of two), that Check accepts.
+// Anything else is ErrMalformed, and its words quote nothing the guest wrote. The caller
+// bounds the time.
 func ReadReport(r io.Reader) (Report, error) {
 	line, err := readLine(bufio.NewReader(r), maxAnswer)
 	if err != nil {
 		return Report{}, err
+	}
+
+	if !exactMembers(line) {
+		return Report{}, fmt.Errorf("%w: it names a member it does not have, or one twice", ErrMalformed)
 	}
 
 	dec := json.NewDecoder(bytes.NewReader(line))
@@ -265,6 +285,36 @@ func ReadReport(r io.Reader) (Report, error) {
 	}
 
 	return rep, nil
+}
+
+// exactMembers reports whether line is a JSON object whose members are each one of a
+// report's, spelled exactly, once.
+func exactMembers(line []byte) bool {
+	dec := json.NewDecoder(bytes.NewReader(line))
+
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return false
+	}
+
+	seen := map[string]bool{}
+
+	for dec.More() {
+		tok, err := dec.Token()
+
+		key, ok := tok.(string)
+		if err != nil || !ok || seen[key] || !reportMembers[key] {
+			return false
+		}
+
+		seen[key] = true
+
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return false
+		}
+	}
+
+	return true
 }
 
 // readLine reads one line of at most limit bytes, without its newline.
@@ -329,13 +379,19 @@ const requestBound = 5 * time.Second
 
 // deadliner is a stream that can be given deadlines: a vsock connection, a pipe.
 type deadliner interface {
-	SetReadDeadline(time.Time) error
-	SetWriteDeadline(time.Time) error
+	SetReadDeadline(t time.Time) error
+	SetWriteDeadline(t time.Time) error
 }
 
 // Answer answers one connection: it reads the request, and answers it. A freeze is let
 // go on every path out of here: an answer that is not "saved", a failed write, the
-// connection closing or sending anything, FreezeBound passing, or ctx ending.
+// connection closing or sending anything, or FreezeBound passing, and the connection is
+// closed before it is.
+//
+// NOT BY ctx ENDING ONCE "saved" IS ANSWERED: the node may be stopping the VM on that
+// answer, so a service asked to stop goes on holding the freeze until the node lets go or
+// the bound passes, both of which the node knows of. ctx ends a report git is still
+// running, which answers unread and lets the freeze go.
 func (s *Server) Answer(ctx context.Context, stream io.ReadWriter) error {
 	freezeBound, gitBound := s.FreezeBound, s.GitBound
 	if freezeBound <= 0 {
@@ -392,8 +448,18 @@ func (s *Server) freeze(ctx context.Context, stream io.ReadWriter, r *bufio.Read
 
 	var once sync.Once
 
+	// THE CONNECTION IS CLOSED BEFORE EVERY THAW, whatever lets the freeze go (its bound,
+	// the service stopping, the asker): a node holding it reads its close as the freeze let
+	// go, and signals no VMM after it, so a write that lands after a thaw is never one a
+	// removal it allowed could lose.
+	closer, _ := stream.(io.Closer)
+
 	thaw := func() {
 		once.Do(func() {
+			if closer != nil {
+				_ = closer.Close()
+			}
+
 			thawCheckout()
 
 			if s.Thawed != nil {
@@ -409,9 +475,6 @@ func (s *Server) freeze(ctx context.Context, stream io.ReadWriter, r *bufio.Read
 	// may be what lets the freeze go.
 	timer := time.AfterFunc(freezeBound, thaw)
 	defer timer.Stop()
-
-	stop := context.AfterFunc(ctx, thaw)
-	defer stop()
 
 	report, cancel := context.WithTimeout(ctx, gitBound)
 	rep := s.Checkout.Report(report)

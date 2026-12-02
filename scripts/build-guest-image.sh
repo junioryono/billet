@@ -3345,6 +3345,9 @@ UNIT
 	install -m 0644 /dev/stdin "$rootfs/etc/systemd/system/billet-guest-checkout.service" <<'UNIT'
 [Unit]
 Description=billet: say what this workspace's checkout holds to its host over vsock
+# ALWAYS STARTED AGAIN, however often it ends: a service that ended holding a freeze lets
+# go of it only at its next start.
+StartLimitIntervalSec=0
 
 [Service]
 Type=exec

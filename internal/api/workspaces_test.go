@@ -470,14 +470,25 @@ func TestARemovalWithoutDiscardIsRecordedGuarded(t *testing.T) {
 	a := workspacesAPI(t, ws)
 	target := "/api/v1/workspaces/" + wsID(1)
 
-	remove := func(query string) {
+	remove := func(query string) api.WorkspaceResponse {
 		code, raw := send(t, a, person(t, ""), http.MethodDelete, "/api/v1/workspaces/{id}", target+query, "")
 		if code != http.StatusAccepted {
 			t.Fatalf("a removal%s answered %d: %s", query, code, raw)
 		}
+
+		var answered api.WorkspaceResponse
+		if err := json.Unmarshal([]byte(raw), &answered); err != nil {
+			t.Fatalf("decode the removal's answer: %v", err)
+		}
+
+		return answered
 	}
 
-	remove("")
+	// THE ANSWER SAYS WHAT WAS RECORDED, so the command line says whether it may yet be
+	// refused.
+	if answered := remove(""); !answered.RemovalGuarded {
+		t.Fatalf("a guarded removal answered %+v, want it said guarded", answered)
+	}
 
 	if len(ws.guards) != 1 || !ws.guards[0] {
 		t.Fatalf("a removal without discard recorded guards %v, want one guarded", ws.guards)
@@ -489,7 +500,9 @@ func TestARemovalWithoutDiscardIsRecordedGuarded(t *testing.T) {
 		t.Fatalf("a removal without discard asked again recorded %v, want nothing more", ws.guards)
 	}
 
-	remove("?discard=true")
+	if answered := remove("?discard=true"); answered.RemovalGuarded {
+		t.Fatalf("discard over a guarded removal answered %+v, want it said unguarded", answered)
+	}
 
 	if len(ws.guards) != 2 || ws.guards[1] {
 		t.Fatalf("discard over a guarded removal recorded %v, want it lifted", ws.guards)
