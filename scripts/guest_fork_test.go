@@ -56,8 +56,10 @@ func TestTheAgentCopiesWhatItsHostAskedFromAViewMountedReadOnly(t *testing.T) {
 		// let go.
 		mountedBefore bool
 		stuck         bool
-		// unreadable is a mountpoint that answers neither yes nor no.
+		// unreadable is a mountpoint that answers neither yes nor no, and leftover an earlier
+		// run's directory that is no mount point.
 		unreadable bool
+		leftover   bool
 		wantCopy   bool
 		says       string
 	}{
@@ -68,6 +70,8 @@ func TestTheAgentCopiesWhatItsHostAskedFromAViewMountedReadOnly(t *testing.T) {
 			mountedBefore: true, wantCopy: true},
 		{name: "a view an earlier run left mounted that will not let go", checkout: "/work/acme/web",
 			answers: []string{"0 " + request}, mountedBefore: true, stuck: true, says: "nothing is copied now"},
+		{name: "an earlier run's directory that is no mount point", checkout: "/work/acme/web",
+			answers: []string{"0 " + request}, leftover: true, wantCopy: true},
 		{name: "a view whose mount cannot be told apart", checkout: "/work/acme/web",
 			answers: []string{"0 " + request}, unreadable: true, says: "nothing is copied now"},
 		{name: "a view that will not mount", checkout: "/work/acme/web", answers: []string{"0 " + request},
@@ -109,7 +113,8 @@ func TestTheAgentCopiesWhatItsHostAskedFromAViewMountedReadOnly(t *testing.T) {
 				"return " + mountStatus + "; }\n" +
 				"umount() { echo \"umount $*\" >>\"$CALLS\"; if [ \"${STUCK:-}\" = 1 ]; then return 1; fi; " +
 				"rm -f \"$MOUNTED\"; }\n" +
-				"mountpoint() { if [ \"${UNREADABLE:-}\" = 1 ]; then return 32; fi; [ -e \"$MOUNTED\" ]; }\n" +
+				"mountpoint() { if [ \"${UNREADABLE:-}\" = 1 ]; then return 1; fi; " +
+				"if [ -e \"$MOUNTED\" ]; then return 0; fi; return 32; }\n" +
 				"fetch() { echo \"fetch $1\" >>\"$CALLS\"; local line; line=$(head -n1 \"$ANSWERS\"); " +
 				"sed -i.bak 1d \"$ANSWERS\"; local code=${line%% *}; " +
 				"if [ \"$code\" = 0 ]; then printf '%s' \"${line#* }\"; fi; return \"$code\"; }\n" +
@@ -120,6 +125,13 @@ func TestTheAgentCopiesWhatItsHostAskedFromAViewMountedReadOnly(t *testing.T) {
 			mounted := filepath.Join(dir, "mounted")
 			if tc.mountedBefore {
 				if err := os.WriteFile(mounted, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// AN EARLIER RUN'S DIRECTORY, mounted or not, or one whose state cannot be read.
+			if tc.mountedBefore || tc.unreadable || tc.leftover {
+				if err := os.MkdirAll(filepath.Join(viewRoot, "view"), 0o700); err != nil {
 					t.Fatal(err)
 				}
 			}

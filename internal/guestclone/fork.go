@@ -335,6 +335,15 @@ func viewRepository(src int) Reason {
 		return ViewUnsafe
 	}
 
+	// A WORKTREE CONFIGURATION THAT IS NO REGULAR FILE: a link may name what is read only once
+	// the copy is published, and a FIFO or a socket would be left out of the copy unseen.
+	switch regular, err := regularIfAny(src, ".git", "config.worktree"); {
+	case err != nil:
+		return ViewUnreadable
+	case !regular:
+		return ViewUnsafe
+	}
+
 	return ""
 }
 

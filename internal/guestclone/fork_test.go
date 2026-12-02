@@ -587,23 +587,48 @@ func TestAPromisorIsReadAsGitReadsItsBoolean(t *testing.T) {
 	}
 }
 
-// A WORKTREE CONFIGURATION THAT IS A LINK may name what is read only once the copy is
-// published, and refuses the view.
+// A WORKTREE CONFIGURATION THAT IS NO REGULAR FILE refuses the view: a link may name what is
+// read only once the copy is published, and a FIFO would be left out of the copy unseen.
 func TestAWorktreeConfigurationThatIsALinkRefusesTheView(t *testing.T) {
 	t.Parallel()
 
-	view, _ := sourceView(t)
+	for name, make := range map[string]func(path string) error{
+		"a link": func(path string) error { return os.Symlink("../../pushes", path) },
+		"a FIFO": func(path string) error { return unix.Mkfifo(path, 0o600) },
+	} {
+		view, _ := sourceView(t)
 
-	if err := os.Symlink("../../pushes", filepath.Join(view, ".git", "config.worktree")); err != nil {
-		t.Fatal(err)
+		if err := make(filepath.Join(view, ".git", "config.worktree")); err != nil {
+			t.Fatal(err)
+		}
+
+		dir := ownedCheckout(t)
+
+		if out := Fork(t.Context(), ForkRequest{Branch: "billet/fork"}, view, dir, gitOptions()); out.State != Refused ||
+			out.Reason != ViewUnsafe {
+			t.Errorf("a view whose worktree configuration is %s answered %+v, want unsafe", name, out)
+		}
+
+		if names, err := os.ReadDir(dir); err != nil || len(names) != 0 {
+			t.Errorf("a view whose worktree configuration is %s left %v, %v", name, names, err)
+		}
 	}
+}
+
+// ownedCheckout is checkout, given an owner who is not root when the test runs as root, as a
+// workspace's checkout always has.
+func ownedCheckout(t *testing.T) string {
+	t.Helper()
 
 	dir := checkout(t)
 
-	if out := Fork(t.Context(), ForkRequest{Branch: "billet/fork"}, view, dir, gitOptions()); out.State != Refused ||
-		out.Reason != ViewUnsafe {
-		t.Fatalf("a view whose worktree configuration is a link answered %+v, want unsafe", out)
+	if os.Geteuid() == 0 {
+		if err := os.Chown(dir, forkOwner, forkOwner); err != nil {
+			t.Fatal(err)
+		}
 	}
+
+	return dir
 }
 
 // A PROMISOR IS READ FROM GIT'S NUL-DELIMITED LISTING, a remote whose name holds a space
@@ -623,7 +648,36 @@ func TestAPromisorOfARemoteWithASpaceIsRead(t *testing.T) {
 	}
 }
 
-// AN ANSWER THAT FILLS THE BOUND EXACTLY IS WHOLE; one byte past it is not.
+// AN ANSWER THAT FILLS THE BOUND EXACTLY IS WHOLE; one byte past it is not, through the
+// git a fork reads its repository's configuration with.
+func TestAnAnswerOfExactlyTheBoundIsWholeAndOnePastItIsNot(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	gitIn(t, dir, "init", "--quiet")
+
+	// git config --get answers the value and a newline.
+	gitIn(t, dir, "config", "billet.exact", strings.Repeat("a", maxStderr-1))
+	gitIn(t, dir, "config", "billet.past", strings.Repeat("a", maxStderr))
+
+	var st unix.Stat_t
+	if err := unix.Stat(dir, &st); err != nil {
+		t.Fatal(err)
+	}
+
+	r := runner{opts: gitOptions(), uid: st.Uid, gid: st.Gid}.at(dir)
+
+	if got, err := r.quietOutput(t.Context(), dir, "config", "--get", "billet.exact"); err != nil ||
+		len(got) != maxStderr-1 {
+		t.Errorf("an answer of exactly the bound read as %d bytes, %v; want it whole", len(got), err)
+	}
+
+	if got, err := r.quietOutput(t.Context(), dir, "config", "--get", "billet.past"); err == nil {
+		t.Errorf("an answer one byte past the bound read as %d bytes, want it refused", len(got))
+	}
+}
+
+// THE BUFFER ITSELF tells the two apart.
 func TestABoundedBufferTellsAFullAnswerFromOneCutShort(t *testing.T) {
 	t.Parallel()
 

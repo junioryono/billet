@@ -2184,16 +2184,20 @@ fork_checkout() {
 	# AN EARLIER RUN'S MOUNT, from an agent that ended before it let go, is let go of first; one
 	# that will not let go stops this run, the copy left pending, since any outcome said now
 	# would have its device taken from under that mount.
-	# WHETHER IT IS MOUNTED, three ways: a mount point is let go of, none is nothing, and an
-	# answer of neither stops the run as one that will not let go.
-	mounted=0
-	mountpoint -q "$view_root/view" 2>/dev/null || mounted=$?
-	if [ "$mounted" -eq 0 ] && ! umount "$view_root/view" 2>/dev/null; then
-		mounted=2
-	fi
-	if [ "$mounted" -ne 0 ] && [ "$mounted" -ne 1 ]; then
-		log "an earlier run's view could not be unmounted, or told apart from one, so nothing is copied now"
-		return 0
+	# WHETHER IT IS MOUNTED, three ways, asked only of a directory that is there: mountpoint
+	# answers 0 for a mount point, which is let go of, 32 for a directory that is none, and
+	# anything else (1 for a path it could not read) for neither, which stops the run as a
+	# mount that will not let go (util-linux 2.39.3, measured 2026-12-02).
+	if [ -e "$view_root/view" ]; then
+		mounted=0
+		mountpoint -q "$view_root/view" 2>/dev/null || mounted=$?
+		if [ "$mounted" -eq 0 ] && ! umount "$view_root/view" 2>/dev/null; then
+			mounted=1
+		fi
+		if [ "$mounted" -ne 0 ] && [ "$mounted" -ne 32 ]; then
+			log "an earlier run's view could not be unmounted, or told apart from one, so nothing is copied now"
+			return 0
+		fi
 	fi
 	rmdir "$view_root/view" 2>/dev/null || :
 	if mkdir -p -m 0700 "$view_root" && chmod 0700 "$view_root" && mkdir "$view_root/view" &&
@@ -2208,7 +2212,7 @@ fork_checkout() {
 	fi
 	# THE COPY LETS GO OF THE VIEW BEFORE IT SAYS WHAT BECAME OF IT; one it could not is let
 	# go of here.
-	if [ "$view" = "$view_root/view" ] && mountpoint -q "$view" 2>/dev/null && ! umount "$view"; then
+	if [ "$view" = "$view_root/view" ] && mountpoint -q "$view" 2>/dev/null && ! umount "$view" 2>/dev/null; then
 		log "the fork's view could not be unmounted"
 	fi
 	if ! systemctl start --no-block billet-guest-clone.service 2>/dev/null; then
