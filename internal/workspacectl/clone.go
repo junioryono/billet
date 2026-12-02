@@ -113,6 +113,14 @@ func (c *Controller) clones(ctx context.Context) error {
 		if err := c.clone(budget, ws); err != nil && ctx.Err() == nil && budget.Err() == nil {
 			errs = append(errs, fmt.Errorf("workspace %s's clone: %w", ws.ID, err))
 		}
+
+		// AN ASK THE BUDGET CUT SHORT GOES FIRST NEXT PASS, so the same compute is never the
+		// one left the budget's remainder pass after pass.
+		if budget.Err() != nil {
+			c.cloneNext = start + i
+
+			return errors.Join(errs...)
+		}
 	}
 
 	c.cloneNext = start + len(pending)

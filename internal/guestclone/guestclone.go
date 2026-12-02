@@ -293,7 +293,7 @@ func (o Outcome) encode() ([]byte, error) {
 
 // oneOfEachKey refuses a JSON object that names one key twice, which encoding/json reads
 // as its last value, or a key that is not one of names spelled exactly, which it matches
-// to a field whatever its case: an answer saying two things is neither of them.
+// to a field whatever its case, or a null, which it reads as the field's zero value: an answer saying two things is neither of them.
 func oneOfEachKey(raw []byte, names ...string) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 
@@ -323,6 +323,10 @@ func oneOfEachKey(raw []byte, names ...string) error {
 		var value json.RawMessage
 		if err := dec.Decode(&value); err != nil {
 			return errors.New("guestclone: not one JSON object")
+		}
+
+		if string(value) == "null" {
+			return errors.New("guestclone: a JSON object whose field is null")
 		}
 	}
 

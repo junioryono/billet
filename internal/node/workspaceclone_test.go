@@ -87,9 +87,14 @@ func TestACloneThatIsNotACreatesIsRefusedUnasked(t *testing.T) {
 			cmd.Repository, cmd.Deliveries = "acme/web", nodeapi.WorkspaceDeliveries{aDelivered()}
 		}
 
-		res := r.WorkspaceCommand(t.Context(), c.kind, cmd, false)
-		if res.OK || !res.Workspace.NotAttempted || !strings.Contains(res.Error, map[bool]string{false: "clone", true: "no repository token"}[c.noToken]) {
-			t.Errorf("%s: %+v, want it refused for its clone, not attempted", name, res)
+		want := map[bool]string{false: "clone", true: "no repository token"}[c.noToken]
+
+		// REFUSED FOR ITS CLONE ON A DRAINING NODE TOO, before its look for what is there.
+		for _, draining := range []bool{false, true} {
+			res := r.WorkspaceCommand(t.Context(), c.kind, cmd, draining)
+			if res.OK || !res.Workspace.NotAttempted || !strings.Contains(res.Error, want) {
+				t.Errorf("%s (draining %t): %+v, want it refused for its clone, not attempted", name, draining, res)
+			}
 		}
 
 		host.mu.Lock()

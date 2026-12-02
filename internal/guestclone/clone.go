@@ -127,6 +127,12 @@ func Clone(ctx context.Context, req Request, checkout string, opts Options) Outc
 	case err != nil:
 		return Outcome{State: Refused, Reason: Failed}
 	case state == holdsRepository:
+		// A STAGED .git LEFT BEHIND is a move that never reached its end, whatever .git the
+		// root now holds: both halves stay, read as interrupted.
+		if staged, err := stagedRepository(root); err != nil || staged {
+			return Outcome{State: Refused, Reason: Interrupted}
+		}
+
 		// A MOVE THAT ENDED AFTER ITS LAST RENAME leaves its staging directory empty, and
 		// only an empty one is removed; one that holds anything, or none, stays as it is.
 		_ = unix.Unlinkat(root, stagingName, unix.AT_REMOVEDIR) //nolint:errcheck // whatever it holds stays
@@ -137,7 +143,12 @@ func Clone(ctx context.Context, req Request, checkout string, opts Options) Outc
 			return Outcome{State: Refused, Reason: Interrupted}
 		}
 
-		return r.cloned(ctx, checkout)
+		out := r.cloned(ctx, checkout)
+		if out.State == Refused && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			out.Reason = TimedOut
+		}
+
+		return out
 	case state == holdsStaging:
 		return Outcome{State: Refused, Reason: Interrupted}
 	case state == holdsOther:
@@ -204,6 +215,11 @@ func Clone(ctx context.Context, req Request, checkout string, opts Options) Outc
 	// a crash of the guest holds the files it names, never only their names.
 	if err := syncFilesystem(root); err != nil {
 		return refuse(Failed)
+	}
+
+	// NOTHING IS PUBLISHED PAST THE BOUND: a write-back that outlived it is refused whole.
+	if ctx.Err() != nil {
+		return refuse(TimedOut)
 	}
 
 	if moved, err := moveIntoPlace(root); err != nil {
@@ -383,6 +399,31 @@ func moveIntoPlace(root int) (int, error) {
 	_ = unix.Unlinkat(root, stagingName, unix.AT_REMOVEDIR) //nolint:errcheck // removed by the next run
 
 	return len(ordered), nil
+}
+
+// stagedRepository reports whether the staging directory, if any, still holds a .git: a
+// move that stopped before its last rename.
+func stagedRepository(root int) (bool, error) {
+	staging, err := openDir(root, stagingName)
+	if errors.Is(err, unix.ENOENT) {
+		return false, nil
+	}
+
+	if err != nil {
+		return false, err
+	}
+	defer unix.Close(staging)
+
+	var st unix.Stat_t
+
+	switch err := unix.Fstatat(staging, ".git", &st, unix.AT_SYMLINK_NOFOLLOW); {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, unix.ENOENT):
+		return false, nil
+	default:
+		return false, err
+	}
 }
 
 // renameEntry is the rename moveIntoPlace makes, a seam only its tests replace.

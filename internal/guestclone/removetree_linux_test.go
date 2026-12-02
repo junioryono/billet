@@ -1,6 +1,7 @@
 package guestclone
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -31,6 +32,13 @@ func TestARemovalNeverReachesThroughABindMount(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// AN ORDINARY ENTRY BESIDE THE MOUNT, which the removal reaches and removes, so the test
+	// proves it walked the staging directory to the mount and stopped there.
+	ordinary := filepath.Join(root, stagingName, "ordinary")
+	if err := os.WriteFile(ordinary, []byte("clone"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	if err := unix.Mount(source, inner, "", unix.MS_BIND, ""); err != nil {
 		t.Skipf("bind %s: %v", source, err)
 	}
@@ -52,8 +60,12 @@ func TestARemovalNeverReachesThroughABindMount(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := removeTree(fd, stagingName, devOf(&st)); err == nil {
-		t.Error("a staging directory holding a mount was removed whole")
+	if err := removeTree(fd, stagingName, devOf(&st)); !errors.Is(err, unix.EXDEV) {
+		t.Errorf("the removal of a staging directory holding a mount = %v, want it refused at the mount (EXDEV)", err)
+	}
+
+	if _, err := os.Stat(ordinary); !os.IsNotExist(err) {
+		t.Errorf("the entry beside the mount was not removed: %v", err)
 	}
 
 	if body, err := os.ReadFile(precious); err != nil || string(body) != "kept" {

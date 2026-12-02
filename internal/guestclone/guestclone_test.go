@@ -259,6 +259,8 @@ func TestAnOutcomeNamesItsFieldsExactly(t *testing.T) {
 		`{"state":"refused","reason":"failed","State":"cloned"}`,
 		`{"State":"cloned"}`,
 		`{"state":"refused","Reason":"failed"}`,
+		`{"state":"cloned","commit":null}`,
+		`{"state":null}`,
 	} {
 		if o, err := decodeOutcome([]byte(raw)); err == nil {
 			t.Errorf("decodeOutcome(%s) = %+v, want it refused", raw, o)

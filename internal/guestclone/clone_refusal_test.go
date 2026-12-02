@@ -2,6 +2,7 @@ package guestclone
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -274,5 +275,42 @@ func TestAMoveRefusedPartwayLeavesBothHalves(t *testing.T) {
 	if got := Clone(t.Context(), Request{Repository: "acme/api"}, dir, s.options(t, tokenHelper)); got !=
 		(Outcome{State: Refused, Reason: Interrupted}) {
 		t.Errorf("the run after a move refused partway = %+v, want refused interrupted", got)
+	}
+}
+
+// A REPOSITORY MADE IN THE ROOT BEFORE THE LAST RENAME IS NEVER READ AS THE CLONE (#1150):
+// the rename of .git refuses it, and the staged .git left behind keeps the checkout
+// interrupted on every later run, whatever .git the root now holds. Not parallel: it
+// replaces the package's rename.
+func TestARepositoryMadeBeforeTheLastRenameIsNeverTheClone(t *testing.T) {
+	s, _ := newGitServer(t)
+	dir := checkout(t)
+
+	renameEntry = func(from int, fromName string, to int, toName string) error {
+		if fromName == ".git" {
+			if out, err := exec.Command("git", "init", "-q", dir).CombinedOutput(); err != nil {
+				t.Errorf("git init the root: %v\n%s", err, out)
+			}
+		}
+
+		return renameNoReplace(from, fromName, to, toName)
+	}
+
+	t.Cleanup(func() { renameEntry = renameNoReplace })
+
+	if got := Clone(t.Context(), Request{Repository: "acme/api"}, dir, s.options(t, tokenHelper)); got !=
+		(Outcome{State: Refused, Reason: Interrupted}) {
+		t.Fatalf("a clone whose .git rename met another = %+v, want refused interrupted", got)
+	}
+
+	renameEntry = renameNoReplace
+
+	if got := Clone(t.Context(), Request{Repository: "acme/api"}, dir, s.options(t, tokenHelper)); got !=
+		(Outcome{State: Refused, Reason: Interrupted}) {
+		t.Errorf("the run after it = %+v, want refused interrupted", got)
+	}
+
+	if _, err := os.Stat(filepath.Join(dir, stagingName, ".git")); err != nil {
+		t.Errorf("the staged .git is gone: %v", err)
 	}
 }

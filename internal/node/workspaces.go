@@ -92,6 +92,16 @@ func (r *Runner) WorkspaceCommand(
 		return res
 	}
 
+	// A CLONE ONLY ON A CREATE'S LAUNCH, at a ref the guest takes and beside its token
+	// (#1150), refused as the deliveries are, before anything is asked of the backend (a
+	// draining node's look for what is there included), as the plane refuses it.
+	if err := checkClone(kind, cmd); err != nil {
+		res.Error = err.Error()
+		res.Workspace.NotAttempted = true
+
+		return res
+	}
+
 	// NO NEW VMM ON A NODE THAT IS STOPPING, as for a launch. The refusal proves
 	// nothing started only once the provider positively finds no instance: a start
 	// asked again after its answer was lost may have started one the first time.
@@ -109,15 +119,6 @@ func (r *Runner) WorkspaceCommand(
 	// other command carrying one is not what it says.
 	if cmd.Browser != nil && kind != nodeapi.CommandBrowserLaunch {
 		res.Error = fmt.Sprintf("the %s carries a browser session's start, which only a browser launch does", kind)
-
-		return res
-	}
-
-	// A CLONE ONLY ON A CREATE'S LAUNCH, at a ref the guest takes (#1150), refused before
-	// the backend is asked anything, as the plane refuses it.
-	if err := checkClone(kind, cmd); err != nil {
-		res.Error = err.Error()
-		res.Workspace.NotAttempted = true
 
 		return res
 	}
