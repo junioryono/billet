@@ -522,7 +522,13 @@ func (m *Mount) openFrozenAt() (*os.File, string, error) {
 	if m.Device != "" {
 		var dev unix.Stat_t
 
-		if err := unix.Stat(m.Device, &dev); err != nil || dev.Mode&unix.S_IFMT != unix.S_IFBLK || dev.Rdev != st.Dev {
+		// ONLY A DEVICE READ AND PROVED ANOTHER IS errNotTheDevice: one that cannot be read is
+		// could-not-tell, which a start does not take for a checkout not its own.
+		if err := unix.Stat(m.Device, &dev); err != nil {
+			return nil, "", errors.Join(fmt.Errorf("guestcheckout: read the checkout's device: %w", err), f.Close())
+		}
+
+		if dev.Mode&unix.S_IFMT != unix.S_IFBLK || dev.Rdev != st.Dev {
 			return nil, "", errors.Join(errNotTheDevice, f.Close())
 		}
 	}

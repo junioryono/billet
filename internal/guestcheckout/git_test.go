@@ -104,6 +104,11 @@ func TestACommitOnlyALocalRemoteHoldsIsUnpushed(t *testing.T) {
 		"ssh://a@b@localhost/x": false, "a@b@localhost:x": false,
 		"https://localhost?@example.com/r": false, "https://127.0.0.1#@example.com/r": false,
 		"https://_localdnsstub/x": false, "https://example.com/r?a=b": true,
+		"ssh://example.com?@localhost/x": false, "ssh://example.com#@127.0.0.1/x": false,
+		"git+ssh://e.com?@localhost/x":     false,
+		"ssh://example.com%2f@localhost/x": false, "ssh://localhost.localdomain/x": false,
+		"https://a.localhost.localdomain./x": false, "https://ｌocalhost/x": false, "SSH://example.com/x": false,
+		"git@ｌocalhost:x": false,
 		// A SCHEME IS ANCHORED, and only a network transport's.
 		"/srv/a://b.git": false, "foo://host/x": false, "https:///x": false,
 	} {
@@ -648,6 +653,11 @@ func TestARepositoryConfiguredBeyondJudgingIsUnread(t *testing.T) {
 		"a remote reached through a helper": func(r *repo) {
 			r.git("config", "remote.origin.vcs", "testgit")
 		},
+		"linked worktrees": func(r *repo) {
+			if err := os.MkdirAll(filepath.Join(r.dir, ".git", "worktrees", "wt"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		},
 		"refs shared with another repository": func(r *repo) {
 			if err := os.WriteFile(filepath.Join(r.dir, ".git", "commondir"), []byte("../elsewhere\n"), 0o644); err != nil {
 				t.Fatal(err)
@@ -969,7 +979,7 @@ func TestASubmodulesKeptRepositoryIsUnread(t *testing.T) {
 func TestANameTheHostsFileMapsToTheGuestIsNoRemote(t *testing.T) {
 	hosts := filepath.Join(t.TempDir(), "hosts")
 	if err := os.WriteFile(hosts, []byte("127.0.0.1 localhost\n127.0.1.1 mirror.example. backup # a comment\n"+
-		"203.0.113.9 elsewhere.example\n"), 0o644); err != nil {
+		"203.0.113.9 elsewhere.example\nnot-an-address unreadable.example\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -980,7 +990,7 @@ func TestANameTheHostsFileMapsToTheGuestIsNoRemote(t *testing.T) {
 
 	for url, network := range map[string]bool{
 		"https://mirror.example/x.git": false, "https://mirror.example./x.git": false, "git@backup:x.git": false,
-		"https://elsewhere.example/x.git": true,
+		"https://elsewhere.example/x.git": true, "https://unreadable.example/x.git": false,
 	} {
 		if got := networkURL(url); got != network {
 			t.Errorf("networkURL(%q) = %v, want %v", url, got, network)

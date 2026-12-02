@@ -288,6 +288,15 @@ func (p *Provider) pauseHeld(ctx context.Context, j jail, stream io.Reader, sent
 			return errors.Join(why, err)
 		}
 
+		// A PAUSE THE VMM REFUSED, ITS VMM CONFIRMED RUNNING, is answered unread, so its owner
+		// is told and it is not asked again for ever; its intent is kept all the same, for the
+		// next ask to forget.
+		if errors.Is(why, errVMMRefused) {
+			if info, err := api.info(context.WithoutCancel(ctx)); err == nil && info.ID == j.id && info.State == stateRunning {
+				return fmt.Errorf("firecracker: %s: %w: its pause was refused: %w", j.id, provider.ErrCheckoutUnread, why)
+			}
+		}
+
 		return fmt.Errorf("firecracker: %s: its pause may yet land, and is undone by the next ask: %w", j.id, why)
 	}
 

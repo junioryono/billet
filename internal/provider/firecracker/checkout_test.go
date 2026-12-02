@@ -328,7 +328,7 @@ func TestAnythingButASavedCheckoutLeavesItsVMMRunning(t *testing.T) {
 
 // A FREEZE NOT PROVED HELD TO THE PAUSE RESUMES THE VMM, unread, each judged once the
 // pause is confirmed: a guest that lets go of its freeze while the VMM is being paused, a
-// pause that comes too late for the guest's own bound, a pause whose answer was lost
+// pause that comes too late for the guest's own bound,
 // though it landed, and a VMM that says it is not paused.
 func TestAFreezeNotProvedHeldToThePauseResumesTheVMM(t *testing.T) {
 	t.Parallel()
@@ -340,7 +340,6 @@ func TestAFreezeNotProvedHeldToThePauseResumesTheVMM(t *testing.T) {
 		// within, when set, is the bound a pause must land in; the default otherwise, so
 		// what else a case proves never rests on how fast the host runs.
 		within time.Duration
-		lost   bool
 		stays  bool
 		why    string
 	}{
@@ -367,7 +366,7 @@ func TestAFreezeNotProvedHeldToThePauseResumesTheVMM(t *testing.T) {
 			h.p.checkoutStopWithin = tc.within
 
 			vmm.v.mu.Lock()
-			vmm.v.losePauseAnswer, vmm.v.ignorePause = tc.lost, tc.stays
+			vmm.v.ignorePause = tc.stays
 
 			if tc.during != nil {
 				vmm.v.onPatch = func() { tc.during(h, g, vmm.v) }
@@ -733,15 +732,19 @@ func TestFinishingASavedStopNeverStopsARunningVMM(t *testing.T) {
 }
 
 // A PAUSE THAT FAILED MAY YET HAVE LANDED, whether its answer never arrived or refused it
-// after it paused: the VMM is resumed if it paused, its intent kept so a pause that lands
-// later is still this removal's to undo, and the removal is could-not-tell, asked again,
-// never unread.
+// after it paused: the VMM is resumed if it paused, and its intent kept so a pause that
+// lands later is still this removal's to undo.
 func TestAFailedPauseKeepsItsIntent(t *testing.T) {
 	t.Parallel()
 
-	for name, configure := range map[string]func(*fakeVMM){
-		"its answer never arrived":    func(v *fakeVMM) { v.dropPauseAnswer = true },
-		"refused after it had paused": func(v *fakeVMM) { v.losePauseAnswer = true },
+	for name, tc := range map[string]struct {
+		configure func(*fakeVMM)
+		// unread is whether the removal is answered unread: a refusal, its VMM confirmed
+		// running again, is; an answer that never arrived is could-not-tell.
+		unread bool
+	}{
+		"its answer never arrived":    {configure: func(v *fakeVMM) { v.dropPauseAnswer = true }},
+		"refused after it had paused": {configure: func(v *fakeVMM) { v.losePauseAnswer = true }, unread: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -749,13 +752,13 @@ func TestAFailedPauseKeepsItsIntent(t *testing.T) {
 			h, _, vmm := checkoutGuestHarness(t, guestcheckout.Report{State: guestcheckout.Saved})
 
 			vmm.v.mu.Lock()
-			configure(vmm.v)
+			tc.configure(vmm.v)
 			vmm.v.mu.Unlock()
 
 			teardown, err := h.p.DestroySaved(t.Context(), theInstance)
-			if couldNotTell := err != nil && teardown == provider.TeardownRequested &&
-				!errors.Is(err, provider.ErrCheckoutUnread) && !errors.Is(err, provider.ErrCheckoutUnsaved); !couldNotTell {
-				t.Fatalf("answered %v, %v; want could-not-tell", teardown, err)
+			if err == nil || teardown != provider.TeardownRequested || errors.Is(err, provider.ErrCheckoutUnsaved) ||
+				errors.Is(err, provider.ErrCheckoutUnread) != tc.unread {
+				t.Fatalf("answered %v, %v; want unread %v", teardown, err, tc.unread)
 			}
 
 			if states := vmm.since(); !slices.Equal(states, []string{"Paused", "Resumed"}) {
@@ -800,5 +803,30 @@ func TestAVMMInAStateUnknownIsNeverResumed(t *testing.T) {
 
 	if !recorded(t, h.p.jailFor(theInstance), savedPauseFile) {
 		t.Fatal("the intent was forgotten")
+	}
+}
+
+// A PAUSE THE VMM REFUSED WHILE IT RAN ON is answered unread, so its owner is told, and
+// nothing more is asked of the VMM; its intent is kept for the next ask to forget.
+func TestAPauseRefusedWhileItRanOnIsUnread(t *testing.T) {
+	t.Parallel()
+
+	h, _, vmm := checkoutGuestHarness(t, guestcheckout.Report{State: guestcheckout.Saved})
+
+	vmm.v.mu.Lock()
+	vmm.v.refuse = map[string]string{"/vm": "the VMM is busy"}
+	vmm.v.mu.Unlock()
+
+	teardown, err := h.p.DestroySaved(t.Context(), theInstance)
+	if !errors.Is(err, provider.ErrCheckoutUnread) || teardown == provider.TeardownStopped {
+		t.Fatalf("answered %v, %v; want unread", teardown, err)
+	}
+
+	if vmm.v.currentState() != stateRunning {
+		t.Fatalf("the VMM is %s, want running", vmm.v.currentState())
+	}
+
+	if j := h.p.jailFor(theInstance); !recorded(t, j, savedPauseFile) || recorded(t, j, savedStopFile) {
+		t.Fatal("a refused pause lost its intent, or was marked")
 	}
 }

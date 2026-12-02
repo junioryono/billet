@@ -392,6 +392,12 @@ func (r *gitRun) report(ctx context.Context, exemptLostFound bool) (Report, erro
 		return Report{}, errSubmodules
 	}
 
+	// A LINKED WORKTREE'S INDEX AND REFS are kept under .git/worktrees, in the checkout and
+	// nowhere else, and neither this status nor this log reads them.
+	if linked, err := holdsAny(filepath.Join(r.dir, ".git", "worktrees")); linked || err != nil {
+		return Report{}, fmt.Errorf("%w: the repository has linked worktrees", errLayout)
+	}
+
 	// ITS CONFIGURATION IS A FILE OF ITS OWN, on the frozen checkout: one linked elsewhere
 	// can change between the runs that read it.
 	for _, own := range []string{"config", "config.worktree"} {
@@ -559,7 +565,7 @@ func (r *gitRun) networkRemotes(ctx context.Context) ([]string, error) {
 			(strings.HasPrefix(lower, "http.") && strings.HasSuffix(lower, ".curloptresolve")) ||
 			(strings.HasSuffix(lower, ".proxy") && value != "" &&
 				(strings.HasPrefix(lower, "http.") || strings.HasPrefix(lower, "remote."))):
-			layout = errors.New("the repository's configuration chooses how ssh is run")
+			layout = errors.New("the repository's configuration chooses how its transport connects")
 
 			return
 		case lower == "core.worktree" ||
@@ -686,18 +692,27 @@ func networkURL(url string) bool {
 		return false
 	}
 
-	if scheme, rest, found := strings.Cut(url, "://"); found {
-		// THE AUTHORITY ENDS WHERE ANY READER OF THE URL ENDS IT: curl at ? and # too.
-		host := rest
-		if end := strings.IndexAny(rest, "/?#"); end >= 0 {
-			host = rest[:end]
-		}
+	// AN ESCAPE OR A CHARACTER BEYOND ASCII ANYWHERE BEFORE THE PATH may be decoded into
+	// another host by the transport that reads it, so it is no remote's.
+	if before, _, _ := strings.Cut(url, "/"); strings.Contains(before, "%") {
+		return false
+	}
 
-		if strings.ContainsAny(host, "\\ \t") {
+	if scheme, rest, found := strings.Cut(url, "://"); found {
+		host, _, _ := strings.Cut(rest, "/")
+
+		if strings.Contains(host, "%") || !ascii(host) {
 			return false
 		}
 
-		return networkSchemes[strings.ToLower(scheme)] && host != "" && !loopback(host)
+		// AN AUTHORITY ITS READERS READ APART: curl ends it at ? or #, git's ssh only at /.
+		// One that holds either, or white space or a backslash, is no remote.
+		if strings.ContainsAny(host, "?#\\ \t") {
+			return false
+		}
+
+		// SPELLED AS GIT DISPATCHES IT: a scheme in another case is a helper's.
+		return networkSchemes[scheme] && host != "" && !loopback(host)
 	}
 
 	// SCP'S [user@]host:path, its host bracketed when it is an IPv6 address.
@@ -730,7 +745,18 @@ func networkURL(url string) bool {
 		host = authority[:colon]
 	}
 
-	return host != "" && !loopback(host)
+	return host != "" && ascii(host) && !loopback(host)
+}
+
+// ascii reports whether s is ASCII alone.
+func ascii(s string) bool {
+	for i := range len(s) {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+
+	return true
 }
 
 // networkSchemes are the transports that reach another machine: anything else (a path
@@ -760,7 +786,8 @@ func loopback(authority string) bool {
 	host = strings.ToLower(strings.TrimSuffix(host, "."))
 
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") || host == "ip6-localhost" ||
-		host == "ip6-loopback" || host == "_outbound" || host == "_localdnsstub" || host == "_localdnsproxy" {
+		host == "ip6-loopback" || host == "_outbound" || host == "_localdnsstub" || host == "_localdnsproxy" ||
+		host == "localhost.localdomain" || strings.HasSuffix(host, ".localhost.localdomain") {
 		return true
 	}
 
