@@ -337,6 +337,38 @@ func TestTheBranchACheckoutIsOnIsReported(t *testing.T) {
 	}
 }
 
+// A BRANCH THAT CANNOT BE READ IS NONE CLAIMED, never an unread report (#1037): the
+// branch decides nothing about a removal, so a git that answers everything but it still
+// reads the checkout.
+func TestABranchThatCannotBeReadIsNoneClaimed(t *testing.T) {
+	t.Parallel()
+
+	r := newRepo(t)
+	r.write("a.txt", "a\n")
+	r.commit("first")
+	r.pushed()
+
+	// THE REAL GIT FOR EVERYTHING BUT `branch`, which fails as a git too old to know
+	// --show-current does.
+	stub := filepath.Join(t.TempDir(), "git")
+	script := "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = branch ] && { echo 'unknown option' >&2; exit 129; }; done\n" +
+		"exec " + r.bin + " \"$@\"\n"
+
+	if err := forkSafeWriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if rep := (&Git{Dir: r.dir, Binary: stub}).Report(t.Context()); rep.State != Saved || rep.Branch != "" {
+		t.Fatalf("a checkout whose branch cannot be read answered %+v; want saved, no branch claimed", rep)
+	}
+
+	r.write("b.txt", "b\n")
+
+	if rep := (&Git{Dir: r.dir, Binary: stub}).Report(t.Context()); rep.State != Unsaved || rep.Branch != "" {
+		t.Fatalf("an unsaved checkout whose branch cannot be read answered %+v", rep)
+	}
+}
+
 func TestARepositoryWhoseWorkIsOnItsRemoteIsSaved(t *testing.T) {
 	t.Parallel()
 

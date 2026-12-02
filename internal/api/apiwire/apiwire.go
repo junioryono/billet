@@ -100,8 +100,9 @@ type WorkspaceList struct {
 // CreateWorkspaceRequest asks for a workspace.
 type CreateWorkspaceRequest struct {
 	// Repository is owner/name, a repository the deployment serves and its owner's
-	// workspaces App reaches.
-	Repository string `json:"repository"`
+	// workspaces App reaches; required but with Resume, where empty is the conversation's
+	// own workspace's repository.
+	Repository string `json:"repository,omitempty"`
 	// Name is a lowercase DNS label, unique among the owner's open workspaces.
 	Name string `json:"name"`
 	// Golden is the golden to restore from; empty is the newest published golden of

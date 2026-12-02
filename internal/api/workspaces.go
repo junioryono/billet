@@ -426,8 +426,9 @@ func (o *WorkspaceOps) unsaved(ctx context.Context, ws *workspace.Workspace) *Re
 			"removed: remove it with discard to lose whatever it holds, or suspend it to keep everything"}
 	}
 	// WHAT BRANCH IT CLAIMS IS RECORDED WHATEVER IT HOLDS, for a create that resumes its
-	// conversation (#1037); a record that fails decides nothing here.
-	_ = o.ws.SetCheckoutBranch(ctx, ws.ID, c.Branch)
+	// conversation (#1037).
+	//nolint:errcheck // the branch is an observation for a later create, and a record that fails decides nothing about this removal.
+	o.ws.SetCheckoutBranch(ctx, ws.ID, c.Branch)
 
 	if len(c.Uncommitted)+c.UncommittedMore == 0 && len(c.Unpushed)+c.UnpushedMore == 0 {
 		return nil
@@ -446,25 +447,38 @@ func (o *WorkspaceOps) unsaved(ctx context.Context, ws *workspace.Workspace) *Re
 		"remove the workspace with discard to lose it, or suspend it to keep everything"}
 }
 
-// claimBranch records the branch a running workspace's guest says its checkout is on, as
-// its removal with discard is recorded (#1037): asked once, bounded, and never a reason
-// to refuse or hold the removal. Anything but an answer is recorded as no branch claimed.
+// claimBranch records the branch a workspace's guest says its checkout is on, as its
+// removal with discard is recorded (#1037): asked once, bounded, only of a running
+// workspace, and never a reason to refuse or hold the removal. Anything but an answer is
+// recorded as no branch claimed, but for a discard lifting a guarded removal, whose own
+// read of the checkout, moments before, recorded what the guest said then.
 func (o *WorkspaceOps) claimBranch(ctx context.Context, ws *workspace.Workspace) {
-	if ws.State != workspace.StateRunning {
-		return
+	var c Checkout
+
+	err := errCheckoutNotRunning
+
+	if ws.State == workspace.StateRunning {
+		readCtx, cancel := context.WithTimeout(ctx, branchReadBound)
+		c, err = o.ws.Checkout(readCtx, *ws)
+
+		cancel()
 	}
 
-	readCtx, cancel := context.WithTimeout(ctx, branchReadBound)
-	c, err := o.ws.Checkout(readCtx, *ws)
-
-	cancel()
-
 	if err != nil {
+		if ws.GuardedRemoval() {
+			return
+		}
+
 		c.Branch = ""
 	}
 
-	_ = o.ws.SetCheckoutBranch(ctx, ws.ID, c.Branch)
+	//nolint:errcheck // the branch is an observation for a later create, and a record that fails decides nothing about this removal.
+	o.ws.SetCheckoutBranch(ctx, ws.ID, c.Branch)
 }
+
+// errCheckoutNotRunning is a discard's branch read of a workspace that is not running:
+// its guest cannot be asked, so no branch is claimed.
+var errCheckoutNotRunning = errors.New("the workspace is not running")
 
 // named is some of a guest's names, each quoted and bounded, and how many more: those
 // past what is shown here, and the more the guest counted and did not name.

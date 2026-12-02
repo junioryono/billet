@@ -898,7 +898,7 @@ func (p *Provider) RestoredReleased(ctx context.Context, instance string) (bool,
 
 // AgentStart is the conversation the running VMM of workspace started its agent on, and
 // whether it resumed it rather than began it (#1037); found is whether one runs.
-func (h *Host) AgentStart(workspace string) (conversation string, resume, found bool) {
+func (h *Host) AgentStart(workspace string) (string, bool, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 

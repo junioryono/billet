@@ -92,7 +92,12 @@ func (e *edgeWorkspaces) Create(ctx context.Context, owner api.WorkspaceOwner, r
 		Repository: repository, Name: name, GoldenID: golden, By: owner.Login, OwnerID: owner.ID, Ref: ref,
 		Resume: resume})
 
-	return ws, workspaceRefusal(err, repository)
+	named := repository
+	if named == "" {
+		named = "the conversation's repository"
+	}
+
+	return ws, workspaceRefusal(err, named)
 }
 
 func (e *edgeWorkspaces) Fork(ctx context.Context, owner api.WorkspaceOwner, sourceID, name, branch string,

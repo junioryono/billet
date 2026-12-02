@@ -2398,8 +2398,8 @@ func conversationFreeTx(ctx context.Context, q state.ReadOps, owner int64, conve
 		return fmt.Errorf("alloc: read the workspaces of conversation %s: %w", conversation, err)
 	}
 
-	for _, row := range rows {
-		if held := workspaceFrom(row); held.HoldsConversation() {
+	for i := range rows {
+		if held := workspaceFrom(rows[i]); held.HoldsConversation() {
 			return fmt.Errorf("%w: %w: workspace %s (%s) is %s; remove it first", ErrWorkspaceRefused,
 				ErrConversationHeld, held.Name, held.ID, held.State)
 		}
@@ -2427,8 +2427,8 @@ func (a *Allocator) WorkspacesOfConversation(ctx context.Context, owner int64, c
 			return fmt.Errorf("alloc: read the workspaces of conversation %s: %w", conversation, err)
 		}
 
-		for _, row := range rows {
-			out = append(out, workspaceFrom(row))
+		for i := range rows {
+			out = append(out, workspaceFrom(rows[i]))
 		}
 
 		return nil

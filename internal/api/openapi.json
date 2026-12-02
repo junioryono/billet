@@ -1062,7 +1062,7 @@
             "type": "string"
           },
           "repository": {
-            "description": "Repository is owner/name, a repository the deployment serves and its owner's workspaces App reaches.",
+            "description": "Repository is owner/name, a repository the deployment serves and its owner's workspaces App reaches; required but with Resume, where empty is the conversation's own workspace's repository.",
             "type": "string"
           },
           "resume": {
@@ -1071,8 +1071,7 @@
           }
         },
         "required": [
-          "name",
-          "repository"
+          "name"
         ],
         "type": "object"
       },

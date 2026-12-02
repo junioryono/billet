@@ -95,7 +95,6 @@ func TestAConversationIsHeldByOneOpenWorkspaceOfItsOwner(t *testing.T) {
 	if err != nil || len(held) != 3 || held[0].Name != "after-failed" {
 		t.Fatalf("octocat's workspaces of the conversation: %d, %v (newest %v)", len(held), err, names(held))
 	}
-
 }
 
 // THE INDEX REFUSES WHAT THE CHECK COULD MISS: a second open row of one owner's on one

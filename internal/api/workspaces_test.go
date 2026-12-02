@@ -495,6 +495,56 @@ func TestARemovalWaitsOnTheCheckoutUnlessDiscarded(t *testing.T) {
 	}
 }
 
+// A DISCARD RECORDS THE BRANCH ITS GUEST CLAIMS, AND NOTHING ELSE DECIDES IT (#1037): the
+// branch read is recorded; a workspace not running is asked nothing and claims none; and a
+// read that fails is none, but for a discard lifting a guarded removal, whose own read
+// moments before recorded what the guest said then.
+func TestADiscardRecordsTheBranchItsGuestClaims(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		state    workspace.State
+		guarded  bool
+		checkout api.Checkout
+		err      error
+		reads    int
+		branches []string
+	}{
+		"read": {state: workspace.StateRunning, checkout: api.Checkout{Branch: "feat"}, reads: 1,
+			branches: []string{wsID(1) + " feat"}},
+		"not running": {state: workspace.StateSuspended, checkout: api.Checkout{Branch: "feat"},
+			branches: []string{wsID(1) + " "}},
+		"unread": {state: workspace.StateRunning, err: errors.New("the guest did not answer"), reads: 1,
+			branches: []string{wsID(1) + " "}},
+		"unread, lifting a guard": {state: workspace.StateRunning, guarded: true,
+			err: errors.New("the guest did not answer"), reads: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			ws := backend()
+			row := ws.rows[wsID(1)]
+			row.State = tc.state
+			if tc.guarded {
+				row.Request, row.RequestGuarded = workspace.RequestDestroy, true
+			}
+			ws.rows[wsID(1)] = row
+			ws.checkout, ws.checkoutErr = tc.checkout, tc.err
+
+			code, body := send(t, workspacesAPI(t, ws), person(t, ""), http.MethodDelete, "/api/v1/workspaces/{id}",
+				"/api/v1/workspaces/"+wsID(1)+"?discard=true", "")
+			if code != http.StatusAccepted {
+				t.Fatalf("the discard answered %d: %s", code, body)
+			}
+
+			if ws.checkouts != tc.reads || !slices.Equal(ws.branches, tc.branches) {
+				t.Fatalf("the discard read the checkout %d times and recorded %q; want %d and %q", ws.checkouts,
+					ws.branches, tc.reads, tc.branches)
+			}
+		})
+	}
+}
+
 // A REMOVAL WITHOUT DISCARD IS RECORDED GUARDED (#1039): carried out only on a second,
 // frozen report. Discard records it unguarded, and lifts the guard of one asked before
 // and not yet under way; one asked again without discard records nothing.

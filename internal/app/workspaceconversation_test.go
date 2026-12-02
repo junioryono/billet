@@ -146,7 +146,7 @@ func TestAResumeIsTheAskersOwnConversationInItsOwnRepository(t *testing.T) {
 func TestAResumeIsNeverSentWhereItsAgentCannotBeTold(t *testing.T) {
 	t.Parallel()
 
-	ctl, a, wire, _ := cloneController(t)
+	ctl, a, wire, access, _ := cloneControllerWithAccess(t)
 	golden := publishedGoldenFor(t, ctl, a)
 	ctx := t.Context()
 
@@ -170,6 +170,7 @@ func TestAResumeIsNeverSentWhereItsAgentCannotBeTold(t *testing.T) {
 	removeWorkspace(t, ctl, a, first.ID)
 
 	before := wire.count(nodeapi.CommandWorkspaceLaunch)
+	_, mintedBefore, _ := access.counts()
 
 	resumed, err := ctl.Create(ctx, workspacectl.CreateRequest{Owner: "octocat", Name: "resumed", By: "octocat",
 		GoldenID: golden, OwnerID: provedOctocat.User, Resume: first.Conversation, Ref: "main"})
@@ -183,8 +184,18 @@ func TestAResumeIsNeverSentWhereItsAgentCannotBeTold(t *testing.T) {
 		t.Fatalf("a resume was sent to a process older than VersionHomes (%d launches, %d before)", got, before)
 	}
 
-	if got := workspaceRow(t, a, resumed.ID); !got.State.Terminal() && got.State != workspace.StateDestroying {
-		t.Fatalf("a resume no host could be told of is %s; want its start ended", got.State)
+	// ENDED BEFORE ANYTHING WAS MADE FOR IT: no token minted, and the reason recorded.
+	if _, minted, _ := access.counts(); minted != mintedBefore {
+		t.Fatalf("a resume ended for its host's wire minted %d tokens", minted-mintedBefore)
+	}
+
+	cmp, err := a.WorkspaceCompute(ctx, resumed.CurrentCompute)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if cmp.Phase != workspace.PhaseRefused || !strings.Contains(cmp.Detail, "could not be told to resume it") {
+		t.Fatalf("the resume's compute is %s (%q), want refused for its host's wire", cmp.Phase, cmp.Detail)
 	}
 }
 
