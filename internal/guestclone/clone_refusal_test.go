@@ -290,7 +290,7 @@ func TestARepositoryMadeBeforeTheLastRenameIsNeverTheClone(t *testing.T) {
 
 	renameEntry = func(from int, fromName string, to int, toName string) error {
 		if fromName == ".git" {
-			if out, err := exec.CommandContext(t.Context(), "git", "init", "-q", dir).CombinedOutput(); err != nil {
+			if out, err := gitInit(t, dir); err != nil {
 				t.Errorf("git init the root: %v\n%s", err, out)
 			}
 		}
@@ -327,7 +327,7 @@ func TestARepositoryMadeBeforeAnEmptyClonesRenameIsNeverTheClone(t *testing.T) {
 
 	renameEntry = func(from int, fromName string, to int, toName string) error {
 		if fromName == ".git" {
-			if out, err := exec.CommandContext(t.Context(), "git", "init", "-q", dir).CombinedOutput(); err != nil {
+			if out, err := gitInit(t, dir); err != nil {
 				t.Errorf("git init the root: %v\n%s", err, out)
 			}
 		}
@@ -431,6 +431,17 @@ func TestAMoveItsBoundEndsOnceBegunFinishesWhole(t *testing.T) {
 		t.Fatalf("a move its context ended once begun = %+v, want cloned at %s", got, repo.main)
 	}
 
+	if calls != 2 || ctx.Err() == nil {
+		t.Fatalf("the move made %d renames with its context %v, want both of acme/api's after it ended", calls,
+			ctx.Err())
+	}
+
+	for _, name := range []string{"README", ".git/HEAD"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+			t.Errorf("the published checkout has no %s: %v", name, err)
+		}
+	}
+
 	if _, err := os.Stat(filepath.Join(dir, stagingName)); !os.IsNotExist(err) {
 		t.Errorf("the staging directory is still there after a whole move: %v", err)
 	}
@@ -476,6 +487,10 @@ func TestAFileOfTheStagingNameAfterACloneKeepsItCloned(t *testing.T) {
 		(Outcome{State: Cloned, Commit: repo.main}) {
 		t.Fatalf("a cloned checkout holding a file of the staging name = %+v, want cloned at %s", got, repo.main)
 	}
+
+	if body, err := os.ReadFile(filepath.Join(dir, stagingName)); err != nil || string(body) != "the owner's" {
+		t.Errorf("the owner's file of the staging name reads %q (%v)", body, err)
+	}
 }
 
 // A REFUSAL NEVER CLEANS A STAGED CLONE AWAY FROM A ROOT ANOTHER REPOSITORY NOW HOLDS
@@ -492,7 +507,7 @@ func TestARefusalBesideARepositoryMadeMeanwhileKeepsItsStaging(t *testing.T) {
 
 	hook := func() {
 		once.Do(func() {
-			if out, err := exec.CommandContext(t.Context(), "git", "init", "-q", dir).CombinedOutput(); err != nil {
+			if out, err := gitInit(t, dir); err != nil {
 				t.Errorf("git init the root: %v\n%s", err, out)
 			}
 		})
@@ -545,7 +560,145 @@ func TestABrokenDetachedHeadIsNoEmptyClone(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if got := Clone(t.Context(), Request{Repository: "acme/api"}, dir, opts); got.State == Cloned {
-		t.Fatalf("a checkout whose HEAD names a missing commit = %+v, want it refused", got)
+	if got := Clone(t.Context(), Request{Repository: "acme/api"}, dir, opts); got !=
+		(Outcome{State: Refused, Reason: Failed}) {
+		t.Fatalf("a checkout whose HEAD names a missing commit = %+v, want refused failed", got)
+	}
+}
+
+// gitInit makes dir a repository with git's own defaults, as the suite's git runs.
+func gitInit(t *testing.T, dir string) ([]byte, error) {
+	t.Helper()
+
+	cmd := exec.CommandContext(t.Context(), "git", "init", "-q", dir)
+	cmd.Env = gitEnviron()
+
+	return cmd.CombinedOutput()
+}
+
+// A FAILED CLONE OF A MISSING BRANCH BESIDE A REPOSITORY MADE MEANWHILE STAYS INTERRUPTED
+// (#1150): git empties the staging directory it did not make when its clone fails, so the
+// refusal marks the staging as a move staged, and no later run reads the other repository
+// as the clone.
+func TestAFailedBranchCloneBesideARepositoryMadeMeanwhileStaysInterrupted(t *testing.T) {
+	t.Parallel()
+
+	s, _ := newGitServer(t)
+	dir := checkout(t)
+
+	var once sync.Once
+
+	hook := func() {
+		once.Do(func() {
+			if out, err := gitInit(t, dir); err != nil {
+				t.Errorf("git init the root: %v\n%s", err, out)
+			}
+		})
+	}
+	s.onRequest.Store(&hook)
+
+	for _, run := range []string{"the clone", "the run after it"} {
+		if got := Clone(t.Context(), Request{Repository: "acme/api", Ref: "no-such-branch"}, dir,
+			s.options(t, tokenHelper)); got != (Outcome{State: Refused, Reason: Interrupted}) {
+			t.Fatalf("%s = %+v, want refused interrupted", run, got)
+		}
+	}
+}
+
+// A STAGING DIRECTORY SWAPPED FOR ANOTHER IS NEVER REMOVED BY THE REFUSAL (#1150): only the
+// directory the clone made, by its inode, is the clone's to remove; another of the name is
+// left as it is, read as interrupted. Not parallel: it replaces the package's rename, which
+// swaps the directory once git has ended and refuses the move before anything moved.
+func TestARefusalNeverRemovesAStagingDirectorySwappedIn(t *testing.T) {
+	s, _ := newGitServer(t)
+	dir := checkout(t)
+
+	renameEntry = func(int, string, int, string) error {
+		if err := os.Rename(filepath.Join(dir, stagingName), filepath.Join(dir, "moved")); err != nil {
+			t.Error(err)
+		}
+
+		if err := os.Mkdir(filepath.Join(dir, stagingName), 0o700); err != nil {
+			t.Error(err)
+		}
+
+		if err := os.WriteFile(filepath.Join(dir, stagingName, "kept"), []byte("kept"), 0o600); err != nil {
+			t.Error(err)
+		}
+
+		return unix.EIO
+	}
+
+	t.Cleanup(func() { renameEntry = renameNoReplace })
+
+	if got := Clone(t.Context(), Request{Repository: "acme/api"}, dir, s.options(t, tokenHelper)); got !=
+		(Outcome{State: Refused, Reason: Interrupted}) {
+		t.Fatalf("a refusal over a staging directory swapped in = %+v, want refused interrupted", got)
+	}
+
+	if body, err := os.ReadFile(filepath.Join(dir, stagingName, "kept")); err != nil || string(body) != "kept" {
+		t.Fatalf("the swapped-in directory's file reads %q (%v), want it kept", body, err)
+	}
+}
+
+// AN UNBORN HEAD NAMING NO BRANCH IS NO EMPTY CLONE (#1150): a HEAD naming a tag, with no
+// ref, is refused rather than read as a clone of an empty repository.
+func TestAHeadNamingATagIsNoEmptyClone(t *testing.T) {
+	t.Parallel()
+
+	s, _ := newGitServer(t)
+	dir := checkout(t)
+	opts := s.options(t, tokenHelper)
+
+	if got := Clone(t.Context(), Request{Repository: "acme/empty"}, dir, opts); got != (Outcome{State: Cloned}) {
+		t.Fatalf("the empty repository's clone = %+v", got)
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, ".git", "HEAD"), []byte("ref: refs/tags/missing\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := Clone(t.Context(), Request{Repository: "acme/empty"}, dir, opts); got !=
+		(Outcome{State: Refused, Reason: Failed}) {
+		t.Fatalf("a checkout whose HEAD names a tag = %+v, want refused failed", got)
+	}
+}
+
+// THE PREFLIGHT REFUSES A CLASH ON ANY NAME BEFORE ANYTHING MOVES (#1150): not one rename
+// is made, whatever order the staging directory lists its names in. Not parallel: it
+// replaces the package's rename.
+func TestThePreflightRefusesAnyClashBeforeAnythingMoves(t *testing.T) {
+	root := t.TempDir()
+	staging := filepath.Join(root, stagingName)
+
+	if err := os.MkdirAll(filepath.Join(staging, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	for name, body := range map[string]string{filepath.Join(staging, "a"): "clone", filepath.Join(staging, "m"): "clone",
+		filepath.Join(staging, "z"): "clone", filepath.Join(root, "m"): "the owner's"} {
+		if err := os.WriteFile(name, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	renamed := 0
+	renameEntry = func(from int, fromName string, to int, toName string) error {
+		renamed++
+
+		return renameNoReplace(from, fromName, to, toName)
+	}
+
+	t.Cleanup(func() { renameEntry = renameNoReplace })
+
+	fd, err := openDir(unix.AT_FDCWD, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fd)
+
+	if moved, err := moveIntoPlace(t.Context(), fd); err == nil || moved != 0 || renamed != 0 {
+		t.Fatalf("a move onto a name the checkout holds moved %d with %d renames (%v), want none asked", moved,
+			renamed, err)
 	}
 }

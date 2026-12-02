@@ -167,12 +167,30 @@ func Clone(ctx context.Context, req Request, checkout string, opts Options) Outc
 		return Outcome{State: Refused, Reason: Failed}
 	}
 
+	// WHICH DIRECTORY THIS CLONE MADE, by its inode, so a refusal removes only that one.
+	var made unix.Stat_t
+	if err := unix.Fstatat(root, stagingName, &made, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return Outcome{State: Refused, Reason: Interrupted}
+	}
+
 	// A REFUSAL AFTER THIS REMOVES THE STAGING DIRECTORY, and one whose removal failed leaves
 	// it, which reads as an interrupted clone, never as one that never began.
 	refuse := func(reason Reason) Outcome {
 		// A .git IN THE ROOT NOW, which held none when the clone began, is another
-		// repository's: the staged clone stays beside it, so no later run reads it as cloned.
+		// repository's: the staging directory stays beside it, marked as a move staged
+		// (a failed git clone empties what it did not make), so no later run reads the
+		// other repository as the clone.
 		if rootHoldsGit(root) {
+			markStaged(root)
+
+			return Outcome{State: Refused, Reason: Interrupted}
+		}
+
+		// ONLY THE DIRECTORY THIS CLONE MADE IS REMOVED: one of the name that is not it is
+		// left, and read as interrupted.
+		var now unix.Stat_t
+		if err := unix.Fstatat(root, stagingName, &now, unix.AT_SYMLINK_NOFOLLOW); err != nil ||
+			now.Ino != made.Ino || devOf(&now) != devOf(&made) {
 			return Outcome{State: Refused, Reason: Interrupted}
 		}
 
@@ -434,6 +452,27 @@ func moveIntoPlace(ctx context.Context, root int) (int, error) {
 	return len(ordered), nil
 }
 
+// markStaged leaves the staging directory, made again if it is gone, holding a .git, so
+// every later run reads the checkout as a move staged and never finished; it is written
+// back, and what fails of it leaves the checkout no worse than it was.
+func markStaged(root int) {
+	if err := unix.Mkdirat(root, stagingName, 0o700); err != nil && !errors.Is(err, unix.EEXIST) {
+		return
+	}
+
+	staging, err := openDir(root, stagingName)
+	if err != nil {
+		return
+	}
+	defer unix.Close(staging)
+
+	if err := unix.Mkdirat(staging, ".git", 0o700); err != nil && !errors.Is(err, unix.EEXIST) {
+		return
+	}
+
+	_ = syncFilesystem(root) //nolint:errcheck // the refusal is interrupted either way
+}
+
 // rootHoldsGit reports whether the checkout's root holds a .git of any kind, or cannot
 // say, which is read as holding one.
 func rootHoldsGit(root int) bool {
@@ -564,7 +603,11 @@ func (r runner) cloned(ctx context.Context, checkout string) Outcome {
 		return Outcome{State: Cloned, Commit: commit}
 	}
 
-	if _, err := r.output(ctx, checkout, "symbolic-ref", "-q", "HEAD"); err != nil {
+	// AN EMPTY CLONE'S HEAD NAMES A BRANCH NOT YET BORN: one naming anything else (a tag,
+	// a ref outside refs/heads/), or nothing, is no clone of an empty repository.
+	if target, err := r.output(ctx, checkout, "symbolic-ref", "-q", "HEAD"); err != nil ||
+		!strings.HasPrefix(target, "refs/heads/") || len(target) == len("refs/heads/") ||
+		strings.ContainsAny(target, " \t\n") {
 		return Outcome{State: Refused, Reason: Failed}
 	}
 
@@ -654,7 +697,9 @@ func (r runner) home() (string, func(), error) {
 	// REMOVED AS THE STAGING DIRECTORY IS, by descriptor, following no link and crossing no
 	// mount: the owner's git wrote in it, and root removes it.
 	remove := func() error {
-		parent, err := openDir(unix.AT_FDCWD, filepath.Dir(dir))
+		// THE SYSTEM'S TEMPORARY DIRECTORY, opened as it is configured (a link included, as
+		// MkdirTemp followed it); nothing below it is followed.
+		parent, err := unix.Open(filepath.Dir(dir), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 		if err != nil {
 			return err
 		}

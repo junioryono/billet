@@ -182,7 +182,9 @@ func (c *Controller) clone(ctx context.Context, ws workspace.Workspace) (bool, e
 
 	cmp, err := c.alloc.WorkspaceCompute(ctx, ws.CurrentCompute)
 	if err != nil {
-		return false, err
+		// A READ THE STEP'S BUDGET CUT SHORT is the budget's, and its compute goes first next
+		// pass.
+		return ctx.Err() != nil, err
 	}
 
 	if cmp.Phase != workspace.PhaseRunning {
@@ -196,7 +198,7 @@ func (c *Controller) clone(ctx context.Context, ws workspace.Workspace) (bool, e
 		return false, nil
 	}
 
-	c.cloneAsked[ws.CurrentCompute] = now
+	c.cloneAsked[ws.CurrentCompute] = c.now()
 
 	askCtx, cancel := context.WithTimeout(ctx, cloneAskBound)
 	defer cancel()
@@ -205,7 +207,7 @@ func (c *Controller) clone(ctx context.Context, ws workspace.Workspace) (bool, e
 		nodeapi.WorkspaceCommand{Compute: cmp.ID, Provider: cmp.Provider, Workspace: ws.ID},
 		nodeplane.WorkspaceDispatch{Provider: cmp.Provider})
 	// AN ASK THE STEP'S OWN BUDGET CUT SHORT is charged to nobody: asked again next pass.
-	if (err != nil || !res.OK) && ctx.Err() != nil {
+	if err != nil && ctx.Err() != nil {
 		delete(c.cloneAsked, ws.CurrentCompute)
 
 		return true, nil
