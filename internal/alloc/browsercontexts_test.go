@@ -2,6 +2,7 @@ package alloc
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -475,6 +476,17 @@ func TestAReadyVersionSupersedesTheLastAndPinsItsContext(t *testing.T) {
 	if second.FromVersion != v1.ID || second.Learn || second.Asked != pinnedIdentity {
 		t.Fatalf("a session from a pinned context reads from %q learning %v asking %q", second.FromVersion,
 			second.Learn, second.Asked)
+	}
+
+	// AN APPLICATION'S LIST OF ITS SESSIONS READS THEM WHOLE, its context's words included.
+	listed, err := a.BrowserSessionsOf(t.Context(), app.ID, false, 10)
+	if err != nil {
+		t.Fatalf("BrowserSessionsOf: %v", err)
+	}
+
+	if i := slices.IndexFunc(listed, func(s browser.Session) bool { return s.ID == second.ID }); i < 0 ||
+		!listed[i].Persist || listed[i].FromVersion != v1.ID {
+		t.Errorf("the application's list reads %+v, want the session persisting from %s", listed, v1.ID)
 	}
 
 	v2 := savedVersion(t, a, second, dk.ID)

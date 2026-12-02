@@ -1069,6 +1069,38 @@ func (r Ring) OpenValue(ctx context.Context, dataKey DataKeyPlace, wrapped strin
 	return OpenValue(dek, r.deployment, place, sealed)
 }
 
+// OpenValues opens every value sealed under the data key wrapped for dataKey, each for
+// its place, the key unwrapped once for the call: a set of many values under one key asks
+// a service once, never once a value. Nothing of the key is kept past the call, so a key
+// the service no longer opens opens nothing at the next. An error is the key's, and
+// opens none; otherwise each value's own error stands beside it, nil for one opened.
+func (r Ring) OpenValues(ctx context.Context, dataKey DataKeyPlace, wrapped string, places []ValuePlace,
+	sealed []string,
+) ([]Value, []error, error) {
+	if len(places) != len(sealed) {
+		return nil, nil, errors.New("sealing: a place for every sealed value")
+	}
+
+	dek, err := r.dataKey(ctx, dataKey, wrapped)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	values, errs := make([]Value, len(places)), make([]error, len(places))
+
+	for i := range places {
+		if !sameOwner(places[i], dataKey) {
+			errs[i] = ErrWrongKey
+
+			continue
+		}
+
+		values[i], errs[i] = OpenValue(dek, r.deployment, places[i], sealed[i])
+	}
+
+	return values, errs, nil
+}
+
 // sameOwner reports whether a value's place is its data key's: the same key, domain
 // and owner.
 func sameOwner(place ValuePlace, dataKey DataKeyPlace) bool {

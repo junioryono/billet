@@ -186,6 +186,79 @@ func (q *Queries) ListBrowserSessions(ctx context.Context, arg ListBrowserSessio
 	return items, nil
 }
 
+const listBrowserSessionsOfApplication = `-- name: ListBrowserSessionsOfApplication :many
+SELECT id, application_id, key_id, context_id, interactive, golden_id, state, epoch, compute_id,
+       asked, learn, identity, launch, product, idle_timeout_s, deadline, start_by,
+       last_activity_at, request, release_reason, requested_by, requested_at, restore_ms,
+       start_ms, created_at, started_at, ended_at, detail, persist, from_version
+  FROM browser_sessions
+ WHERE application_id = $1
+   AND (CAST($2 AS BIGINT) = 1 OR state NOT IN ('released', 'failed'))
+ ORDER BY created_at DESC, id
+ LIMIT CAST($3 AS BIGINT)
+`
+
+type ListBrowserSessionsOfApplicationParams struct {
+	ApplicationID string
+	IncludeEnded  int64
+	MaxRows       int64
+}
+
+// One application's newest sessions first, ended ones only when asked for.
+func (q *Queries) ListBrowserSessionsOfApplication(ctx context.Context, arg ListBrowserSessionsOfApplicationParams) ([]BrowserSession, error) {
+	rows, err := q.db.QueryContext(ctx, listBrowserSessionsOfApplication, arg.ApplicationID, arg.IncludeEnded, arg.MaxRows)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []BrowserSession
+	for rows.Next() {
+		var i BrowserSession
+		if err := rows.Scan(
+			&i.ID,
+			&i.ApplicationID,
+			&i.KeyID,
+			&i.ContextID,
+			&i.Interactive,
+			&i.GoldenID,
+			&i.State,
+			&i.Epoch,
+			&i.ComputeID,
+			&i.Asked,
+			&i.Learn,
+			&i.Identity,
+			&i.Launch,
+			&i.Product,
+			&i.IdleTimeoutS,
+			&i.Deadline,
+			&i.StartBy,
+			&i.LastActivityAt,
+			&i.Request,
+			&i.ReleaseReason,
+			&i.RequestedBy,
+			&i.RequestedAt,
+			&i.RestoreMs,
+			&i.StartMs,
+			&i.CreatedAt,
+			&i.StartedAt,
+			&i.EndedAt,
+			&i.Detail,
+			&i.Persist,
+			&i.FromVersion,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listOpenBrowserSessions = `-- name: ListOpenBrowserSessions :many
 SELECT id, application_id, key_id, context_id, interactive, golden_id, state, epoch, compute_id,
        asked, learn, identity, launch, product, idle_timeout_s, deadline, start_by,

@@ -10,6 +10,7 @@ import (
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/nodeapi"
+	"github.com/junioryono/billet/internal/workspace"
 )
 
 type placementRegistrar struct {
@@ -18,6 +19,16 @@ type placementRegistrar struct {
 	err     error
 	lookup  func(context.Context, string) (*alloc.Lease, error)
 	resolve func(context.Context, string, []string, int64) (int, error)
+	// compute is the workspace compute every id is, when set.
+	compute *workspace.Compute
+}
+
+func (r placementRegistrar) WorkspaceCompute(context.Context, string) (workspace.Compute, error) {
+	if r.compute == nil {
+		return workspace.Compute{}, alloc.ErrComputeNotFound
+	}
+
+	return *r.compute, nil
 }
 
 func (r placementRegistrar) Lease(ctx context.Context, id string) (*alloc.Lease, error) {
@@ -38,21 +49,28 @@ func TestInProcessRegistrationChecksInventoryPlacement(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
-		name  string
-		lease *alloc.Lease
-		err   error
-		want  bool
+		name    string
+		lease   *alloc.Lease
+		err     error
+		compute *workspace.Compute
+		want    bool
 	}{
 		{name: "own", lease: &alloc.Lease{ID: "l1", Node: "n1"}, want: true},
 		{name: "foreign", lease: &alloc.Lease{ID: "l1", Node: "n2"}},
 		{name: "unreadable", err: errors.New("ledger unavailable")},
 		{name: "ended", err: alloc.ErrLeaseNotFound, want: true},
+		// A WORKSPACE'S VMM CHARGED TO ANOTHER NAME (#1081): the same host registering
+		// under a new name lists it, and must not take it as an orphan.
+		{name: "foreign-compute", err: alloc.ErrLeaseNotFound, compute: &workspace.Compute{
+			ID: "l1", Kind: workspace.KindBrowserSession, Phase: workspace.PhaseLaunching, Node: "n2"}},
+		{name: "own-compute", err: alloc.ErrLeaseNotFound, want: true, compute: &workspace.Compute{
+			ID: "l1", Kind: workspace.KindWorkspace, Phase: workspace.PhaseRunning, Node: "n1"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
 			p := New(slog.New(slog.DiscardHandler), deployment, time.Minute,
-				WithRegistrar(placementRegistrar{lease: tc.lease, err: tc.err}))
+				WithRegistrar(placementRegistrar{lease: tc.lease, err: tc.err, compute: tc.compute}))
 			_, err := p.Register(t.Context(), nodeapi.RegisterRequest{
 				Version: nodeapi.Version, Node: "n1", Incarnation: "first",
 				Provider: config.ProviderDocker, Deployment: deployment,
@@ -62,10 +80,10 @@ func TestInProcessRegistrationChecksInventoryPlacement(t *testing.T) {
 			if (err == nil) != tc.want || owned != tc.want {
 				t.Fatalf("inventory err=%v owned=%v, want admitted=%v", err, owned, tc.want)
 			}
-			if tc.name == "foreign" && !errors.Is(err, ErrRefused) {
+			if (tc.name == "foreign" || tc.name == "foreign-compute") && !errors.Is(err, ErrRefused) {
 				t.Fatalf("foreign inventory did not receive a placement refusal: %v", err)
 			}
-			if tc.err != nil && !tc.want && !errors.Is(err, tc.err) {
+			if tc.name == "unreadable" && !errors.Is(err, tc.err) {
 				t.Fatalf("inventory lost its failed ledger read: %v", err)
 			}
 		})

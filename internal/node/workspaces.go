@@ -20,7 +20,9 @@ import (
 // VMM is not a job: it has no request, no runner, no TTL and no custody, and only
 // an explicit request the control plane carries stops it. So nothing here renews
 // it, and the sweep and recovery never destroy or adopt an instance whose id is a
-// workspace compute the ledger still charges (workspaceComputes).
+// workspace compute the ledger still charges (workspaceComputes). One charged to
+// another node is held by the plane: the sweep and recovery destroy an orphan only
+// once it accepted their list, and it refuses a list naming one (#1081).
 
 // WorkspaceComputeReader answers which workspace computes the ledger charges to this
 // node. The wire's client and the in-process allocator both answer it, and an error

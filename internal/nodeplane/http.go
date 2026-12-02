@@ -21,6 +21,7 @@ import (
 	"github.com/junioryono/billet/internal/provider"
 	"github.com/junioryono/billet/internal/server"
 	"github.com/junioryono/billet/internal/wirecert"
+	"github.com/junioryono/billet/internal/workspace"
 )
 
 // JITSource mints runner registrations. Held by the control plane alone.
@@ -110,6 +111,9 @@ type LeaseStore interface {
 		vcpu int, memory config.ByteSize) error
 	Release(ctx context.Context, leaseID string, epoch int64, outcome alloc.Phase) error
 	Lease(ctx context.Context, leaseID string) (*alloc.Lease, error)
+	// WorkspaceCompute is one workspace compute, which a reported inventory is held
+	// to as it is to a lease (Registrar.WorkspaceCompute).
+	WorkspaceCompute(ctx context.Context, id string) (workspace.Compute, error)
 	// RecordCacheObservation writes what the node saw the cache do for a lease's
 	// job, from alloc's closed vocabularies, fenced on the epoch.
 	RecordCacheObservation(ctx context.Context, leaseID string, epoch int64,
@@ -1435,7 +1439,7 @@ func (h *handler) register(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if req.InventoryKnown {
-		if err := checkInventoryPlacement(r.Context(), req.Node, req.Instances, h.store.Lease); err != nil {
+		if err := checkInventoryPlacement(r.Context(), req.Node, req.Instances, h.store); err != nil {
 			writeStoreErr(w, err)
 
 			return
@@ -2139,6 +2143,17 @@ func (h *handler) reconcile(w http.ResponseWriter, r *http.Request) {
 	var req nodeapi.ReconcileRequest
 	if !decode(w, r, &req) {
 		return
+	}
+
+	// A PLANE WITH NO REGISTRAR JUDGES NOTHING ITSELF, and its node destroys orphans on
+	// this answer (#1081), so the list is judged against the store, as a registration
+	// is; a plane with one judges it there.
+	if h.plane.registrar == nil {
+		if err := checkInventoryPlacement(r.Context(), node, req.Instances, h.store); err != nil {
+			writeStoreErr(w, err)
+
+			return
+		}
 	}
 
 	freed, err := h.plane.ReconcileInventory(

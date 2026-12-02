@@ -441,3 +441,113 @@ func TestAnOperatorSetsQuotasAndRemovesAnApplication(t *testing.T) {
 		t.Error("a removed application was made a key")
 	}
 }
+
+// A LIST CONTINUES AT A PAGE'S CURSOR (#1113): `list --after <cursor>` prints the
+// applications that follow its place, the earlier ones not again, even when the
+// application at the cursor was removed since; a cursor that is not one is
+// refused, and a page past the last says no more follow.
+func TestAListContinuesAtAPagesCursor(t *testing.T) {
+	cfg := writeJobsConfig(t, t.TempDir())
+	for _, name := range []string{"first", "second", "third"} {
+		apps(t, cfg, "", "create", "--name", name, "--owner", "acme")
+	}
+
+	all, _ := apps(t, cfg, "", "list", "--json")
+	var listed []struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal([]byte(all), &listed); err != nil || len(listed) != 3 {
+		t.Fatalf("the whole list read as %q, %v", all, err)
+	}
+
+	at, err := ledgerOf(t, cfg).Application(t.Context(), listed[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cursor := applicationCursorText(alloc.CursorAfter(&at))
+	// THE APPLICATION AT THE CURSOR IS REMOVED BETWEEN THE PAGES.
+	apps(t, cfg, "", "remove", listed[0].ID)
+
+	rest, _ := apps(t, cfg, "", "list", "--json", "--after", cursor)
+	var after []struct {
+		ID    string `json:"id"`
+		State string `json:"state"`
+	}
+	if err := json.Unmarshal([]byte(rest), &after); err != nil {
+		t.Fatal(err)
+	}
+	if len(after) < 2 || after[0].ID != listed[1].ID || after[1].ID != listed[2].ID {
+		t.Errorf("after the first, removed since, listed %+v; want %s and %s next", after, listed[1].ID,
+			listed[2].ID)
+	}
+
+	if err := appsErr(t, cfg, "", "list", "--after", listed[0].ID); err == nil ||
+		!strings.Contains(err.Error(), "cursor") {
+		t.Errorf("--after a bare id: %v; want the cursor's shape named", err)
+	}
+
+	last, err := ledgerOf(t, cfg).Application(t.Context(), listed[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	end, _ := apps(t, cfg, "", "list", "--after", applicationCursorText(alloc.CursorAfter(&last)))
+	if !strings.Contains(end, "No more applications follow") {
+		t.Errorf("a page past the last printed %q", end)
+	}
+	if err := appsErr(t, cfg, "", "list", "--after", ""); err == nil {
+		t.Error("an empty --after was taken for the first page")
+	}
+}
+
+// A FULL PAGE PRINTS THE CURSOR ITS NEXT BEGINS AT, and that very cursor lists
+// the rest: on stdout in text, on stderr with --json.
+func TestAFullPagesPrintedCursorListsTheRest(t *testing.T) {
+	prev := applicationsListed
+	applicationsListed = 2
+	t.Cleanup(func() { applicationsListed = prev })
+
+	cfg := writeJobsConfig(t, t.TempDir())
+	for _, name := range []string{"first", "second", "third"} {
+		apps(t, cfg, "", "create", "--name", name, "--owner", "acme")
+	}
+	// THE NEWEST FIRST: third, second, then first after the cursor.
+	third := ledgerOfName(t, cfg, "third")
+	first := ledgerOfName(t, cfg, "first")
+
+	for _, asJSON := range []bool{false, true} {
+		args := []string{"list"}
+		if asJSON {
+			args = append(args, "--json")
+		}
+		out, errs := apps(t, cfg, "", args...)
+		said := out
+		if asJSON {
+			said = errs
+		}
+		_, after, ok := strings.Cut(said, "--after ")
+		cursor := strings.TrimRight(strings.Fields(after + " ")[0], ")")
+		if !ok || !strings.HasPrefix(cursor, "standing.") || !strings.Contains(out, third) {
+			t.Fatalf("json %t: a full page printed %q / %q; want its cursor", asJSON, out, errs)
+		}
+
+		next, _ := apps(t, cfg, "", "list", "--json", "--after", cursor)
+		var rest []struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal([]byte(next), &rest); err != nil || len(rest) != 1 || rest[0].ID != first {
+			t.Errorf("json %t: the printed cursor listed %q, %v; want %s alone", asJSON, next, err, first)
+		}
+	}
+}
+
+// ledgerOfName is the id of the standing application named name.
+func ledgerOfName(t *testing.T, cfg, name string) string {
+	t.Helper()
+
+	ap, err := ledgerOf(t, cfg).ApplicationNamed(t.Context(), name)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return ap.ID
+}

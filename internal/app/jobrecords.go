@@ -31,31 +31,20 @@ func OpenJobRecords(ctx context.Context, cfgPath, tier, repository string) (gith
 	if err != nil {
 		return nil, err
 	}
-	if cfg.Server != nil && cfg.Server.TokenBroker != nil {
-		broker, err := NewBrokerClient(cfg)
-		if err != nil {
-			return nil, fmt.Errorf("target %s: %w", target.Name, err)
-		}
-
-		return github.NewJobRecordsWith(GitHubAPIBase, GitHubTargetOf(target), target.AppID,
-			target.InstallationID, TargetTokens(broker, target)), nil
-	}
-
-	key, err := ResolveAppKey(ctx, cfg, target)
+	cred, err := TargetCredentialOf(ctx, cfg, target)
 	if err != nil {
-		return nil, fmt.Errorf("target %s: %w", target.Name, err)
+		return nil, err
 	}
 
 	// A REPOSITORY TARGET READS WITH THE TOKENS THE CONTROL PLANE MINTS FOR IT,
 	// never a write another target sharing its App put on the installation.
-	if target.IsRepository() {
-		return github.NewJobRecordsWith(GitHubAPIBase, GitHubTargetOf(target), target.AppID, target.InstallationID,
-			github.NewAppKeyTokens(GitHubAPIBase, target.AppID, target.InstallationID, key,
-				KeyTokenScope(cfg, target))), nil
+	if cred.Key == nil {
+		return github.NewJobRecordsWith(GitHubAPIBase, GitHubTargetOf(target), target.AppID,
+			target.InstallationID, cred.Tokens), nil
 	}
 
 	return github.NewJobRecordsAt(GitHubAPIBase, GitHubTargetOf(target), target.AppID,
-		target.InstallationID, key), nil
+		target.InstallationID, cred.Key), nil
 }
 
 // jobTarget is the target that served a job of tier in repository.

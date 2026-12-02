@@ -60,6 +60,11 @@ type gatedProvider struct {
 	// requested counts those answers.
 	requestOnlyOn atomic.Bool
 	requested     atomic.Int64
+
+	// failLists is how many Lists from now fail, a host whose backend could not be
+	// read; failedLists counts those that did.
+	failLists   atomic.Int64
+	failedLists atomic.Int64
 }
 
 // requestOnly makes Destroy answer TeardownRequested, removing nothing, until it is
@@ -122,6 +127,14 @@ func (g *gatedProvider) holdDestroys() (entered <-chan struct{}, release func())
 }
 
 func (g *gatedProvider) List(ctx context.Context) ([]*provider.Instance, error) {
+	for n := g.failLists.Load(); n > 0; n = g.failLists.Load() {
+		if g.failLists.CompareAndSwap(n, n-1) {
+			g.failedLists.Add(1)
+
+			return nil, errors.New("the simulated host could not be listed")
+		}
+	}
+
 	instances, err := g.Provider.List(ctx)
 	if err != nil {
 		return nil, err

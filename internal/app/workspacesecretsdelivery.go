@@ -16,7 +16,7 @@ import (
 )
 
 // openSecretsBound bounds opening one workspace's set: every value under its scope's
-// data key, a key service asked at most once per scope by the ring's own cache.
+// data key, a key service asked once for each data key in the set.
 const openSecretsBound = 20 * time.Second
 
 // workspaceSecretSets opens each workspace's secrets for the controller's deliveries
@@ -63,29 +63,71 @@ func (s *workspaceSecretSets) OpenWorkspaceSecrets(ctx context.Context, workspac
 	}
 
 	ring := SealingRing(ctx, s.cfg, s.deployment, s.a)
-	out := make([]workspacesecret.Delivered, 0, len(union.Secrets))
+
+	// EACH DATA KEY UNWRAPPED ONCE FOR THE SET (an owner's and a repository's), never once
+	// a value: a service asked for every value of a large union would not answer within
+	// the bound. The union's order is kept.
+	byKey := map[string][]int{}
+
+	var order []string
 
 	for i := range union.Secrets {
-		sec := &union.Secrets[i]
-		dk := alloc.DataKey{ID: sec.DataKeyID, Domain: string(sealing.DomainWorkspaceSecrets),
-			Owner: sec.Scope.SealingOwner(), KeyID: sec.KeyID, Wrapped: sec.Wrapped}
-
-		v, err := ring.OpenValue(ctx, dataKeyPlace(dk), dk.Wrapped,
-			SecretValuePlace(sec.ID, sec.Scope, sec.Target, sec.Name, sec.Version, sec.DataKeyID), sec.Sealed)
-		if errors.Is(err, sealing.ErrWrongKey) {
-			s.refuse(ctx, sec)
-
-			continue
+		id := union.Secrets[i].DataKeyID
+		if _, ok := byKey[id]; !ok {
+			order = append(order, id)
 		}
 
-		if err != nil {
-			return nil, fmt.Errorf("open %s's value: %w", sec.Name, err)
+		byKey[id] = append(byKey[id], i)
+	}
+
+	opened := make([]*workspacesecret.Delivered, len(union.Secrets))
+
+	for _, id := range order {
+		idx := byKey[id]
+		first := &union.Secrets[idx[0]]
+		dk := alloc.DataKey{ID: first.DataKeyID, Domain: string(sealing.DomainWorkspaceSecrets),
+			Owner: first.Scope.SealingOwner(), KeyID: first.KeyID, Wrapped: first.Wrapped}
+
+		places, sealed := make([]sealing.ValuePlace, len(idx)), make([]string, len(idx))
+
+		for j, i := range idx {
+			sec := &union.Secrets[i]
+			places[j] = SecretValuePlace(sec.ID, sec.Scope, sec.Target, sec.Name, sec.Version, sec.DataKeyID)
+			sealed[j] = sec.Sealed
 		}
 
-		plain := v.Reveal()
-		out = append(out, workspacesecret.Delivered{Target: sec.Target, Name: sec.Name,
-			Value: workspacesecret.NewValue(plain)})
-		clear(plain)
+		values, errs, err := ring.OpenValues(ctx, dataKeyPlace(dk), dk.Wrapped, places, sealed)
+
+		for j, i := range idx {
+			sec := &union.Secrets[i]
+
+			e := err
+			if e == nil {
+				e = errs[j]
+			}
+
+			switch {
+			case errors.Is(e, sealing.ErrWrongKey):
+				s.refuse(ctx, sec)
+
+				continue
+			case e != nil:
+				return nil, fmt.Errorf("open %s's value: %w", sec.Name, e)
+			}
+
+			plain := values[j].Reveal()
+			opened[i] = &workspacesecret.Delivered{Target: sec.Target, Name: sec.Name,
+				Value: workspacesecret.NewValue(plain)}
+			clear(plain)
+		}
+	}
+
+	out := make([]workspacesecret.Delivered, 0, len(union.Secrets))
+
+	for _, d := range opened {
+		if d != nil {
+			out = append(out, *d)
+		}
 	}
 
 	return out, nil

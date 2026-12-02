@@ -1097,6 +1097,10 @@ type nodeProcess struct {
 	// the test starts, and its loop ending with ErrSuperseded is the scenario
 	// rather than a failure.
 	supersedable bool
+	// refusable means the control plane may refuse this process, and its loop
+	// ending with ErrRefused is the scenario rather than a failure; nodeLoop.ended
+	// says what it ended with.
+	refusable bool
 	// drainTimeout is the node's drain_timeout: when a drain starts SAYING it is
 	// long, and nothing else. Zero leaves nodeclient's own default, which is
 	// hours — fine for every scenario that never reaches it, and useless to one
@@ -1123,6 +1127,22 @@ type nodeLoop struct {
 	stop        func()
 	done        <-chan struct{}
 	guestCache  *node.CacheService
+	// endErr is what the loop returned, written before done is closed.
+	endErr *error
+}
+
+// ended waits for the loop to end on its own and answers what it returned.
+func (l *nodeLoop) ended(t *testing.T) error {
+	t.Helper()
+
+	select {
+	case <-l.done:
+		return *l.endErr
+	case <-time.After(30 * time.Second):
+		t.Fatal("the node loop did not end")
+
+		return nil
+	}
 }
 
 // startNodeLoop runs one node process against the wire at addr.
@@ -1177,6 +1197,7 @@ func startNodeLoop(t *testing.T, log *slog.Logger, addr string, np nodeProcess) 
 	loop.Add(1)
 
 	done := make(chan struct{})
+	endErr := new(error)
 
 	go func() {
 		defer loop.Done()
@@ -1210,8 +1231,11 @@ func startNodeLoop(t *testing.T, log *slog.Logger, addr string, np nodeProcess) 
 			// completion the harness never sends.
 			Hurry: np.hurry,
 		})
+		*endErr = err
+
 		if err != nil && !errors.Is(err, context.Canceled) &&
-			(!np.supersedable || !errors.Is(err, nodeclient.ErrSuperseded)) {
+			(!np.supersedable || !errors.Is(err, nodeclient.ErrSuperseded)) &&
+			(!np.refusable || !errors.Is(err, nodeclient.ErrRefused)) {
 			t.Errorf("the node loop stopped for a reason other than shutdown: %v", err)
 		}
 	}()
@@ -1224,7 +1248,7 @@ func startNodeLoop(t *testing.T, log *slog.Logger, addr string, np nodeProcess) 
 	t.Cleanup(stopNode)
 
 	return &nodeLoop{runner: runner, incarnation: nc.Incarnation(), stop: stopNode, done: done,
-		guestCache: guestCache}
+		guestCache: guestCache, endErr: endErr}
 }
 
 // run starts the control plane and returns a stop function.
