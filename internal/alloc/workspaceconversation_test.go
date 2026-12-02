@@ -3,6 +3,7 @@ package alloc
 import (
 	"database/sql"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/junioryono/billet/internal/workspace"
@@ -56,6 +57,17 @@ func TestAConversationIsHeldByOneOpenWorkspaceOfItsOwner(t *testing.T) {
 
 	if _, err := resume("destroying", 583231); !errors.Is(err, ErrConversationHeld) {
 		t.Fatalf("a resume of a conversation a destroying workspace holds answered %v", err)
+	}
+
+	// AND IN EVERY OTHER OPEN STATE, its VMM or its checkout still there: the index and
+	// the check alike.
+	for _, s := range []workspace.State{workspace.StateNeedsRecovery, workspace.StateSuspended,
+		workspace.StateCreating, workspace.StateSuspending, workspace.StateResuming} {
+		setState(t, a, holder.ID, s)
+
+		if _, err := resume("held-"+strings.ReplaceAll(string(s), "_", "-"), 583231); !errors.Is(err, ErrConversationHeld) {
+			t.Fatalf("a resume of a conversation a %s workspace holds answered %v", s, err)
+		}
 	}
 
 	// ANOTHER PERSON'S HOLD IS NOTHING TO THEM, and nothing of theirs is told.

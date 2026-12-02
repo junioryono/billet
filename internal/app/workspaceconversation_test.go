@@ -20,8 +20,8 @@ import (
 type renamedAccess struct {
 	grantedAccess
 
-	mu         sync.Mutex
-	repository int64
+	mu                       sync.Mutex
+	repository, organisation int64
 }
 
 func (r *renamedAccess) ProveNewOwner(context.Context, string, string, string) (alloc.ProvedOwner, error) {
@@ -33,14 +33,18 @@ func (r *renamedAccess) ProveNewOwner(context.Context, string, string, string) (
 		proved.Repository = r.repository
 	}
 
+	if r.organisation != 0 {
+		proved.Organisation = r.organisation
+	}
+
 	return proved, nil
 }
 
-func (r *renamedAccess) set(repository int64) {
+func (r *renamedAccess) set(repository, organisation int64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	r.repository = repository
+	r.repository, r.organisation = repository, organisation
 }
 
 // conversationController is a controller whose node speaks this build's wire and attaches
@@ -191,13 +195,17 @@ func TestAResumeIsTheAskersOwnConversationInItsOwnRepository(t *testing.T) {
 	}
 
 	// A REPOSITORY RENAMED AND ITS NAME GIVEN TO ANOTHER is not the conversation's.
-	access.set(provedOctocat.Repository + 1)
+	for name, ids := range map[string][2]int64{
+		"its repository": {provedOctocat.Repository + 1, 0}, "its organisation": {0, provedOctocat.Organisation + 1},
+	} {
+		access.set(ids[0], ids[1])
 
-	if _, err := resume("renamed", nil); err == nil || !strings.Contains(err.Error(), "by GitHub's ids") {
-		t.Errorf("a resume whose repository GitHub now names by another id answered %v", err)
+		if _, err := resume("renamed", nil); err == nil || !strings.Contains(err.Error(), "by GitHub's ids") {
+			t.Errorf("a resume whose GitHub proof names %s by another id answered %v", name, err)
+		}
 	}
 
-	access.set(0)
+	access.set(0, 0)
 
 	if open, err := a.OpenWorkspaces(ctx); err != nil || len(open) != 0 {
 		t.Fatalf("refused resumes recorded %d workspaces (%v)", len(open), err)

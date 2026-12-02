@@ -38,20 +38,35 @@ type fakeWorkspaces struct {
 	checkouts   int
 	// branches are the checkout branches recorded, by workspace, in order.
 	branches []string
+	// events are the removals and branches recorded, in one order; hang makes every
+	// checkout read wait for its context to end.
+	events []string
+	hang   bool
 }
 
 func (f *fakeWorkspaces) SetCheckoutBranch(_ context.Context, id, branch string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.branches = append(f.branches, id+" "+branch)
+	f.events = append(f.events, "branch "+id)
 
 	return nil
 }
 
-func (f *fakeWorkspaces) Checkout(context.Context, workspace.Workspace) (api.Checkout, error) {
+func (f *fakeWorkspaces) Checkout(ctx context.Context, _ workspace.Workspace) (api.Checkout, error) {
+	f.mu.Lock()
+	f.checkouts++
+	hang := f.hang
+	f.mu.Unlock()
+
+	if hang {
+		<-ctx.Done()
+
+		return api.Checkout{}, ctx.Err()
+	}
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.checkouts++
 
 	return f.checkout, f.checkoutErr
 }
@@ -149,6 +164,7 @@ func (f *fakeWorkspaces) Request(_ context.Context, id string, req workspace.Req
 func (f *fakeWorkspaces) Remove(ctx context.Context, id, by string, guarded bool) error {
 	f.mu.Lock()
 	f.guards = append(f.guards, guarded)
+	f.events = append(f.events, "remove "+id)
 	f.mu.Unlock()
 
 	if err := f.Request(ctx, id, workspace.RequestDestroy, by); err != nil {
@@ -541,7 +557,38 @@ func TestADiscardRecordsTheBranchItsGuestClaims(t *testing.T) {
 				t.Fatalf("the discard read the checkout %d times and recorded %q; want %d and %q", ws.checkouts,
 					ws.branches, tc.reads, tc.branches)
 			}
+
+			// THE REMOVAL IS RECORDED BEFORE ITS BRANCH IS ASKED.
+			if len(ws.events) == 0 || ws.events[0] != "remove "+wsID(1) {
+				t.Fatalf("the discard recorded %q; want its removal first", ws.events)
+			}
 		})
+	}
+}
+
+// A GUEST THAT NEVER ANSWERS COSTS A DISCARD AT MOST ITS BOUND (#1037): the removal is
+// recorded, and no branch is claimed.
+func TestADiscardWaitsOnItsBranchNoLongerThanItsBound(t *testing.T) {
+	t.Parallel()
+
+	ws := backend()
+	ws.hang = true
+
+	start := time.Now()
+
+	code, body := send(t, workspacesAPI(t, ws), person(t, ""), http.MethodDelete, "/api/v1/workspaces/{id}",
+		"/api/v1/workspaces/"+wsID(1)+"?discard=true", "")
+	if code != http.StatusAccepted {
+		t.Fatalf("the discard answered %d: %s", code, body)
+	}
+
+	if took := time.Since(start); took > 10*time.Second {
+		t.Fatalf("a discard whose guest never answered took %s", took)
+	}
+
+	if !slices.Equal(ws.branches, []string{wsID(1) + " "}) || len(ws.requests) != 1 {
+		t.Fatalf("the discard recorded branches %q and requests %q; want no branch claimed and its removal",
+			ws.branches, ws.requests)
 	}
 }
 

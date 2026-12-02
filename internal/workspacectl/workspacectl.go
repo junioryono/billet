@@ -165,6 +165,9 @@ type Controller struct {
 	homeStartSpent time.Duration
 	homeRenewSpent time.Duration
 	startHomes     map[string]startHomeMade
+	// heldResumes are the starts resuming a conversation held for their host's older
+	// process, each said once (#1037).
+	heldResumes    map[string]bool
 	startHomeRetry map[string]startRetry
 	// cloneAsked is when each running compute's host was last asked what became of its
 	// workspace's clone (clone.go), so a host is asked at most once each findEvery. Only
@@ -239,6 +242,7 @@ func New(a *alloc.Allocator, wire Wire, cfg *config.WorkspacesConfig, deployment
 		tokens:         map[string]*computeTokens{},
 		homesState:     map[string]*computeHome{},
 		startHomes:     map[string]startHomeMade{},
+		heldResumes:    map[string]bool{},
 		startHomeRetry: map[string]startRetry{},
 		cloneAsked:     map[string]time.Time{}, cloneUnanswered: map[string]int{},
 	}

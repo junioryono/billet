@@ -800,6 +800,13 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 		return nil
 	}
 
+	// THE PROCESS READ NOW DECIDES THE START, as it decides what the start carries: one that
+	// went older since the check above holds the start for the next pass to judge, before
+	// anything is minted for it.
+	if ws.ConversationResumed && ws.State == workspace.StateCreating && target.Wire < nodeapi.VersionHomes {
+		return nil
+	}
+
 	deliveries, ready := c.startToken(ctx, ws, cmp, target)
 	if !ready {
 		return nil
@@ -852,8 +859,10 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 	}
 
 	// ITS CONVERSATION (#1037), beside its name, which the node requires with it: begun
-	// under billet's id, or resumed.
-	if target.Wire >= nodeapi.VersionHomes && ws.Conversation != "" && ws.Name != "" {
+	// under billet's id, or resumed, by a launch or a fork, whose guest starts its agent. A
+	// suspended workspace's resume restores the agent it ran, and is told nothing of it.
+	if target.Wire >= nodeapi.VersionHomes && ws.Conversation != "" && ws.Name != "" &&
+		kind != nodeapi.CommandWorkspaceResume {
 		body.AgentConversation, body.AgentResume = ws.Conversation, ws.ConversationResumed
 	}
 
@@ -943,8 +952,13 @@ func (c *Controller) resumeOnlyWhereTold(ctx context.Context, ws workspace.Works
 		return true, c.endStart(ctx, cmp, why)
 	}
 
-	c.log.Warn("a start that resumes a conversation is held: the process on its host is older than the one "+
-		"that took it", "compute", cmp.ID, "node", cmp.Node, "reason", why)
+	// SAID ONCE A COMPUTE, not at every pass it stays held.
+	if !c.heldResumes[cmp.ID] {
+		c.heldResumes[cmp.ID] = true
+
+		c.log.Warn("a start that resumes a conversation is held: the process on its host is older than the one "+
+			"that took it", "compute", cmp.ID, "node", cmp.Node, "reason", why)
+	}
 
 	return true, nil
 }
