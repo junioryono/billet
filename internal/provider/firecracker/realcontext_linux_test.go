@@ -10,9 +10,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net"
-	"os"
 	"os/exec"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -326,106 +324,6 @@ func (pg *realPage) eval(t *testing.T, expression string) string {
 }
 
 func (pg *realPage) close() { _ = pg.conn.Close() }
-
-// requireNoWorkspaces skips on a host with a workspace's veth: a browser session's restore
-// makes the host's workspace rules again for the test's range alone.
-func requireNoWorkspaces(t *testing.T) {
-	t.Helper()
-
-	if link, ok := workspaceLink(t); ok {
-		t.Skipf("this host runs workspaces (%s): the test would make their host rules again", link)
-	}
-}
-
-// A TEST PUTS BACK THE HOST'S WORKSPACE TABLES AS THEY STOOD, and removes only one it made:
-// a table another session left is listed before the test and is the same listing after,
-// whatever the test made of it, and one that was not there is gone again.
-//
-// It changes nftables, so it runs only as root, only when BILLET_TEST_NFT_NETNS=1 says it
-// was started in a network namespace of its own (unshare -n), and never in the namespace
-// the machine's first process runs in.
-func TestAHostsWorkspaceTablesAreKeptAsTheyStood(t *testing.T) {
-	if os.Geteuid() != 0 || os.Getenv("BILLET_TEST_NFT_NETNS") != "1" {
-		t.Skip("set BILLET_TEST_NFT_NETNS=1 and run as root under unshare -n to run this")
-	}
-
-	own, err := os.Readlink("/proc/self/ns/net")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if first, err := os.Readlink("/proc/1/ns/net"); err != nil || first == own {
-		t.Fatalf("this is the machine's own network namespace (%s, %v): run it under unshare -n", own, err)
-	}
-
-	tables := workspacenet.HostTables()
-	stood, made := tables[0], tables[1]
-
-	another := "table " + stood + " {\n\tchain forward {\n\t\ttype filter hook forward priority filter; policy accept;\n" +
-		"\t\tip daddr 10.224.0.0/18 counter packets 5 bytes 300 drop\n\t}\n}\n"
-
-	load := exec.Command("nft", "-f", "-") //nolint:noctx // a short command this test composes
-	load.Stdin = strings.NewReader(another)
-
-	if out, err := load.CombinedOutput(); err != nil {
-		t.Fatalf("load another session's table: %v: %s", err, out)
-	}
-
-	family, name, _ := strings.Cut(stood, " ")
-
-	before, err := exec.Command("nft", "-s", "list", "table", family, name).Output() //nolint:noctx // a short command this test composes
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	madeFamily, madeName, _ := strings.Cut(made, " ")
-
-	remade := false
-
-	t.Run("a test that remakes them", func(t *testing.T) {
-		keepWorkspaceTables(t)
-
-		remake := exec.Command("nft", "-f", "-") //nolint:noctx // a short command this test composes
-		remake.Stdin = strings.NewReader("flush table " + stood + "\ntable " + made + " {\n\tchain postrouting {\n" +
-			"\t\ttype nat hook postrouting priority srcnat; policy accept;\n\t\tip saddr 10.222.64.0/18 masquerade\n\t}\n}\n")
-
-		if out, err := remake.CombinedOutput(); err != nil {
-			t.Fatalf("remake the tables: %v: %s", err, out)
-		}
-
-		// THE CHANGE IS MADE, so what the parent reads after is the cleanup's work.
-		if out, err := exec.Command("nft", "list", "table", madeFamily, madeName).Output(); err != nil { //nolint:noctx // a short command this test composes
-			t.Fatalf("the remade table is not there: %v: %s", err, out)
-		}
-
-		remade = true
-	})
-
-	if !remade {
-		t.Fatal("the test that remakes the tables did not run to its end, so its cleanup was not exercised")
-	}
-
-	after, err := exec.Command("nft", "-s", "list", "table", family, name).Output() //nolint:noctx // a short command this test composes
-	if err != nil || !bytes.Equal(after, before) {
-		t.Errorf("another session's table is not as it stood (%v):\n%s\nwant:\n%s", err, after, before)
-	}
-
-	// ITS COUNTERS AS THEY STOOD, which a listing without them would not show lost.
-	counted, err := exec.Command("nft", "list", "table", family, name).Output() //nolint:noctx // a short command this test composes
-	if err != nil || !strings.Contains(string(counted), "counter packets 5 bytes 300") {
-		t.Errorf("another session's counter was not kept (%v):\n%s", err, counted)
-	}
-
-	// THE TABLE THE TEST MADE IS GONE, read from the inventory.
-	inventory, err := exec.Command("nft", "list", "tables").Output() //nolint:noctx // a short command this test composes
-	if err != nil {
-		t.Fatalf("list the tables: %v", err)
-	}
-
-	if slices.Contains(strings.Split(string(inventory), "\n"), "table "+madeFamily+" "+madeName) {
-		t.Errorf("the table the test made is still there:\n%s", inventory)
-	}
-}
 
 // rulesName says whether any of the host's rules names instance.
 func rulesName(ctx context.Context, instance string) (bool, error) {

@@ -92,6 +92,12 @@ Read what the job was refused in `billet jobs show <lease>`: a name in `refused`
 
 **A shared address is shared.** If a listed name resolves to a CDN's address, that address is open to the job for any site it serves, and the list cannot tell them apart. See [what a list does not do](../reference/decisions/adr-028-host-enforced-egress.md#what-this-does-not-do).
 
+## One node per network namespace
+
+The tables a list is enforced in belong to a host's network namespace, not to a deployment, so one node process at a time owns them ([ADR-049](../reference/decisions/adr-049-one-egress-owner.md)). It holds an exclusion under `/run/billet/locks` from before it reads the tables until it ends. A second node on the same host, of another deployment, touches nothing: it applies no list and starts no workspace while the first runs, logs who owns the tables (its pid and state directory), and takes them over at its next sweep once that node has stopped. A node's own restart never meets this, since the next process starts only once the last has ended.
+
+`billet check`'s `egress` line says who owns them now: this node, another (failing the check if a tier here has a list), nobody, or that it could not tell. It also names any guest whose rules hold an interface this node keeps no record of. A node attaching a guest to such an interface takes those rules off only when no device holds the name; otherwise it refuses the attach, says so in its log and counts it in `billet_node_egress_foreign_rules_refusals_total`, since the rules may be another deployment's running guest's.
+
 ## If something removes the rules
 
 `nft flush ruleset`, or a firewall service that does the same, opens a listed guest until the node notices. It checks that each listed guest's rules are in force at every sweep (5 minutes), at every registration and when it starts, puts back what has gone, and logs an error naming the guest. The job's report then reads `complete: no`. What the guest's names had admitted is forgotten, so it has to ask again. If the rules cannot be put back the node says so and tries again at each of those. Converge the host as well, since the same flush removes the role's guard.

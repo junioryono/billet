@@ -225,11 +225,18 @@ func (f *fakeNft) allScripts() []string {
 	return slices.Clone(f.scripts)
 }
 
-// aHost is a Host on f, with its gateway on loopback so its resolver really binds.
-func aHost(t *testing.T, f *fakeNft) *Host {
+// aHost is a Host on f, with its gateway on loopback so its resolver really binds, the
+// exclusion it owns its tables through a file of its own, and no device holding any
+// interface.
+func aHost(t *testing.T, f *fakeNft, opts ...Option) *Host {
 	t.Helper()
 
-	h := NewHost(filepath.Join(t.TempDir(), "egress"), slog.Default(), WithRunner(f.run),
+	opts = append([]Option{
+		WithExclusionFile(filepath.Join(t.TempDir(), "egress.lock")),
+		WithLinkProbe(func(string) (bool, error) { return false, nil }),
+	}, opts...)
+
+	h := NewHost(filepath.Join(t.TempDir(), "egress"), slog.Default(), append(opts, WithRunner(f.run),
 		WithGateway(func(string) (netip.Prefix, error) { return netip.MustParsePrefix("127.0.0.1/8"), nil }),
 		WithLocalAddresses(func() ([]netip.Addr, error) { return []netip.Addr{netip.MustParseAddr("10.9.0.5")}, nil }),
 		WithConnectionForget(func(mark uint32) error {
@@ -239,7 +246,7 @@ func aHost(t *testing.T, f *fakeNft) *Host {
 			f.forgotten = append(f.forgotten, mark)
 
 			return nil
-		}))
+		}))...)
 	t.Cleanup(h.Close)
 
 	return h

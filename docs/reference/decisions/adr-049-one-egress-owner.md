@@ -1,0 +1,28 @@
+# ADR-049: One egress owner per network namespace
+
+Accepted, 2026-12-02. Issues #1197, #1254 and #1257, building on [ADR-028](adr-028-host-enforced-egress.md) (a guest's network policy on its interface, with a resolver of its own). Built: the exclusion a node's egress host takes before it reads the kernel, the refusal of an attach over rules another process left, and the real Firecracker tests' sandbox (`internal/realsandbox`).
+
+## Context
+
+A node's egress host keeps its guests' network policy in nftables tables named namespace-wide (`bridge billet_egress`, `inet billet_egress_routed`, `ip billet_egress_nat`), dispatching by interface name and by a mark from one range, and at its start it books every guest those tables hold. Nothing stopped two node processes from sharing a namespace's tables: another deployment's node on the same host, a second instance configured by mistake, or a real test's egress host beside a production node. Each knows the marks only as the kernel held them when it started, so they collide, and each books the other's guests: an attach on an interface name the other's guest holds cleared that guest's rules, leaving it running open (#1197). Reconcile already removed only rules a node's own state directory had a record of, so a recovery did not strip them; a name reused did.
+
+The same sharing hurt production from the other side. A real test that restored a workspace on a host a production node shared made billet-aliased `bw-*` veths in the host's namespace, and a production node that started, restarted or was rolled back while one was there refused, by design, to start: on 2026-12-02 at 09:22 UTC an upgrade's check failed on one and its rollback could not start the node, which cordoned the host (#1254). The test's stopgaps (a statement that the host was held, a look for workspaces at its start, putting the host's workspace tables back at its end) were statements and snapshots, not exclusions (#1257).
+
+## Decision
+
+**One owner per network namespace, refused rather than scoped.** A node's egress host takes an exclusive flock on `/run/billet/locks/egress-<netns dev>-<netns inode>.lock` before it reads anything from the kernel, and holds it until it closes; it writes its pid and state directory into the file. The path is fixed, never `node.lock_dir`, so two configurations cannot each own one namespace, and it is named for the namespace, which is the tables' and the marks' real scope: a test in a namespace of its own owns its own. A process that cannot take it touches nothing (no listing, no recovery, no attach of a list) and is not ready, naming the holder; its listed jobs and its workspaces are refused, its open jobs run unwatched, and every sweep's recovery asks again, so it owns the tables once their owner has gone. `billet check` names the owner without taking the lock (the kernel's table of locks and the holder's record), and fails where a tier has a list and another node owns the tables.
+
+Scoping the tables per deployment was the alternative. It needs disjoint mark ranges too, since a mark is read by every table's hooks, and it leaves two deployments' guests on one kernel each judged by rules the other cannot see; refusing is one rule that holds for every provider that will share these tables, and a second deployment on a host still runs its unlisted jobs.
+
+**A name is taken from rules another process left only on proof.** Once a node owns the tables, rules it found there whose guest its state directory has no record of are another process's, perhaps a running guest of another deployment that owned them before. An attach on their interface removes them only when the kernel proves no device holds that name (they then carry nothing); otherwise, or when the device cannot be told, the attach is refused, logged, counted (`billet_node_egress_foreign_rules_refusals_total`) and named by `billet check`.
+
+**A closed host changes nothing.** `Close` releases the exclusion last, and an attach, a detach, a recovery or a handover after it changes nothing, since the tables may by then be another process's; rules a late detach would have removed are the next owner's recovery's, which has their file.
+
+**A real Firecracker test runs in a namespace of its own.** `internal/realsandbox` builds a network namespace with its own bridge, dnsmasq, guard and uplink (masqueraded by a table of its own in the host's namespace), a chroot base and jail-uid range apart from production's, and reruns the test inside it; rbd runs in the host's namespace, because `rbd device map` elsewhere never returns (measured 2026-12-02). A workspace's veth, the workspace tables and the egress tables a test makes are then the sandbox's, and go with it.
+
+## Consequences
+
+- A file lock is held by whoever shares `/run` and the namespace's identity: a process with a private `/run` in the same namespace would not meet it. billet's units share the host's `/run`, and an abstract unix socket, which a namespace scopes exactly, was rejected because any local user could bind its name first, where `/run/billet/locks` is root's.
+- A second deployment's Firecracker node on one host applies no list and runs no workspace while another owns the tables, and says so.
+- A node's successor never meets its predecessor's exclusion: it takes the node state directory's own lock first, which the predecessor holds until after its egress host has closed and let the exclusion go, and a killed predecessor's flock goes with its process.
+- A node whose state directory was wiped finds its own earlier rules as another's: a name they hold with its device gone is cleared, one whose device is still there refuses its launches until the guest ends.

@@ -213,7 +213,15 @@ func TestRealFirecrackerBrowserSessionThroughTheEdge(t *testing.T) {
 	// is an installation outside billet's tree. It is killed when the drive ends, by the
 	// process handle Go holds, never by a number another process could have taken since,
 	// and its pipes are let go of soon after, so nothing it started holds the test.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: driver.uid, Gid: driver.gid}}
+	//
+	// AND AS THE FIRST PROCESS OF A PID NAMESPACE OF ITS OWN (#1257): when it ends, the
+	// kernel ends every process in the namespace, so a helper Playwright starts cannot
+	// outlive it; and it ends with the test's own process if that goes first.
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Credential: &syscall.Credential{Uid: driver.uid, Gid: driver.gid},
+		Cloneflags: syscall.CLONE_NEWPID,
+		Pdeathsig:  syscall.SIGKILL,
+	}
 	cmd.WaitDelay = 10 * time.Second
 
 	stderr := &cappedBuffer{limit: 64 << 10}

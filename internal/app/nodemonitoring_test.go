@@ -553,7 +553,7 @@ func TestAFirecrackerNodeAssemblesItsNetworkPolicy(t *testing.T) {
 		t.Fatal("a firecracker node's provider has no egress host, so every listed tier is refused")
 	}
 
-	opts, stop := nodeEgressOptions(t.Context(), cfg, p)
+	opts, stop := nodeEgressOptions(t.Context(), cfg, p, nil)
 	defer stop()
 
 	if len(opts) != 1 {
@@ -565,7 +565,7 @@ func TestAFirecrackerNodeAssemblesItsNetworkPolicy(t *testing.T) {
 		t.Fatalf("simulated.New: %v", err)
 	}
 
-	other, stopOther := nodeEgressOptions(t.Context(), cfg, sim)
+	other, stopOther := nodeEgressOptions(t.Context(), cfg, sim, nil)
 	defer stopOther()
 
 	if len(other) != 0 {
@@ -605,7 +605,7 @@ func TestTheEgressHostIsToldTheNodesGuestBridges(t *testing.T) {
 	end := strings.Index(body[max(start, 0):], "\n}\n")
 
 	if start < 0 || end < 0 || !strings.Contains(body[start:start+end],
-		"egress.NewHost(filepath.Join(cfg.Node.StateDir, egressStateDir), slog.Default(),\n\t\t\tegress.WithGuestBridges(guestBridges(cfg)...))") {
+		"egress.NewHost(EgressStateDir(cfg), slog.Default(),\n\t\t\tegress.WithGuestBridges(guestBridges(cfg)...))") {
 		t.Fatal("FirecrackerOptions does not give its egress host the node's guest bridges")
 	}
 }

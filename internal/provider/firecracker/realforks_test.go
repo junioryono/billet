@@ -232,7 +232,7 @@ func TestRealFirecrackerRestoresAGoldenAsManyForks(t *testing.T) {
 
 // rbdParent is the image@snapshot a root disk in the cache pool was cloned from.
 func rbdParent(ctx context.Context, d rbdDisk, name string) (string, error) {
-	out, err := exec.CommandContext(ctx, "rbd", d.args("info", "--format", "json", d.cache+"/"+name)...).Output()
+	out, err := exec.CommandContext(ctx, d.bin, d.args("info", "--format", "json", d.cache+"/"+name)...).Output()
 	if err != nil {
 		return "", err
 	}

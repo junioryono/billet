@@ -54,6 +54,8 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **A workspace's removal without discard freezes its checkout through its guest, pauses the VMM while the freeze is proved held, and only then stops it, or resumes it (#1039, `checkout.go`).**
 - **The claims lock is waited for within its caller's context, never past it (#1266).**
 - **A capture names its generation, and records it in the builder's jail, before it asks for it (#1267).**
+- **One node process owns a network namespace's egress tables, and one that cannot take them touches nothing (#1197, ADR-049).**
+- **A real Firecracker test runs in a sandbox of its own and never makes a workspace's veth in the host's namespace (#1254, #1257).**
 
 ### Tart: [references/tart.md](references/tart.md)
 

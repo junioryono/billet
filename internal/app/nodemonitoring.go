@@ -28,7 +28,7 @@ func FirecrackerOptions(cfg *config.Config) []firecracker.Option {
 	opts := []firecracker.Option{
 		firecracker.WithLogger(slog.Default()),
 		firecracker.WithNodeName(cfg.Node.Name),
-		firecracker.WithEgress(egress.NewHost(filepath.Join(cfg.Node.StateDir, egressStateDir), slog.Default(),
+		firecracker.WithEgress(egress.NewHost(EgressStateDir(cfg), slog.Default(),
 			egress.WithGuestBridges(guestBridges(cfg)...))),
 	}
 	if cfg.Node.Monitoring != nil {
@@ -273,6 +273,35 @@ func startFlows(ctx context.Context, root string, interval time.Duration) (*flow
 	return watcher, nil
 }
 
+// EgressMetrics is the node's egress host as metrics: each guest's network attach it
+// refused for rules another process left on the interface (#1197), told by the host as
+// it refuses. A node that is not Firecracker counts none.
+func (n *Node) EgressMetrics() MetricsSource {
+	return MetricsSource{
+		name: "egress",
+		attach: func(reg *metrics.Registry) error {
+			o, err := reg.EgressObserver()
+			if err != nil {
+				return err
+			}
+			n.egressObserved = o
+
+			return nil
+		},
+	}
+}
+
+// EgressStateDir is where cfg's node keeps each guest's policy for the next process, and
+// the state directory its egress host names as the owner of its network namespace's
+// tables; empty for a config with no node.
+func EgressStateDir(cfg *config.Config) string {
+	if cfg == nil || cfg.Node == nil {
+		return ""
+	}
+
+	return filepath.Join(cfg.Node.StateDir, egressStateDir)
+}
+
 // egressStateDir is where, under the node's state directory, each guest's policy is
 // kept for the next node process.
 const egressStateDir = "egress"
@@ -282,14 +311,24 @@ const egressStateDir = "egress"
 // but firecracker) has nothing to ready, and refuses a listed tier.
 //
 // A HOST THAT IS NOT READY STILL STARTS: this node may never be sent a list, so the
-// refusal belongs to the launch that needs one, and it names why. Prepare has said so.
-func nodeEgressOptions(ctx context.Context, cfg *config.Config, p provider.Provider) ([]node.Option, func()) {
+// refusal belongs to the launch that needs one, and it names why. Prepare has said so,
+// and so does one that another node's ownership of this namespace's tables refused
+// (#1197), which every sweep's recovery asks about again. observed, nil for none, hears
+// each attach refused for rules another process left.
+func nodeEgressOptions(ctx context.Context, cfg *config.Config, p provider.Provider,
+	observed *metrics.EgressObserver,
+) ([]node.Option, func()) {
 	fc, ok := p.(*firecracker.Provider)
 	if !ok || fc.EgressHost() == nil {
 		return nil, func() {}
 	}
 
 	host := fc.EgressHost()
+
+	if observed != nil {
+		host.OnForeignRulesRefused(observed.ForeignRulesRefused)
+	}
+
 	host.Prepare(ctx)
 
 	observe := cfg.Node.Monitoring != nil && cfg.Node.Monitoring.Flows
