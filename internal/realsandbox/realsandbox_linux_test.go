@@ -35,6 +35,9 @@ func TestAProcessIsTheSandboxsOnlyByAJailUnderItsBase(t *testing.T) {
 		"a jailer started under another base": {[]string{"--chroot-base-dir", "/srv/jailer"}, false},
 		"a process that names no jail at all": {nil, false},
 		"an id that would escape the base":    {[]string{"--id", "../" + filepath.Base(base)}, false},
+		"an id of the base's own directory":   {[]string{"--id", "."}, false},
+		"an id of its parent":                 {[]string{"--id", ".."}, false},
+		"an id a glob would widen":            {[]string{"--id", "billet-*"}, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

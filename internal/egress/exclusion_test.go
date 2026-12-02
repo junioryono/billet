@@ -722,3 +722,121 @@ func TestALookWithNoLockReadsTheRecordBesideIt(t *testing.T) {
 		t.Fatalf("a look over a record that cannot be read = %+v, want could-not-tell", state)
 	}
 }
+
+// A ROUTED GUEST IS REFUSED ON A HOST NOT READY AND ON A CLOSED ONE TOO (#1197): neither can
+// watch it, so it would run with no resolver and no claim; nothing is written for it.
+func TestARoutedGuestIsRefusedOnAHostThatCannotWatchIt(t *testing.T) {
+	t.Parallel()
+
+	routed := Attachment{Key: guestKey, Interface: "bw-3", Network: "billet-ws", Kind: Routed,
+		Gateway: netip.MustParsePrefix("127.0.0.1/8")}
+
+	for name, host := range map[string]func(t *testing.T, f *fakeNft) *Host{
+		"not ready, another owning the tables": func(t *testing.T, f *fakeNft) *Host {
+			t.Helper()
+
+			lock := filepath.Join(t.TempDir(), "egress.lock")
+			owner := aHost(t, f, WithExclusionFile(lock))
+			owner.Prepare(t.Context())
+
+			h := aHost(t, f, WithExclusionFile(lock))
+			h.Prepare(t.Context())
+
+			return h
+		},
+		"closed": func(t *testing.T, f *fakeNft) *Host {
+			t.Helper()
+
+			h := aHost(t, f)
+			h.Prepare(t.Context())
+			h.Close()
+
+			return h
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			f := newFakeNft()
+			h := host(t, f)
+			before := len(f.allScripts())
+
+			if err := h.Attach(t.Context(), routed, Observe()); err == nil {
+				t.Fatal("a routed guest was attached on a host that cannot watch it")
+			}
+
+			if _, err := h.readFile(guestKey); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("a refused routed guest left a file: %v", err)
+			}
+
+			if ran := f.allScripts()[before:]; len(ran) != 0 {
+				t.Errorf("a refused routed guest changed the tables: %q", ran)
+			}
+		})
+	}
+}
+
+// THE RECORD NAMES THE STATE DIRECTORY ABSOLUTELY (#1197), whatever directory the taker
+// started in, so its next start takes its own record back; and the same directory by
+// another path is still its own.
+func TestTheRecordNamesTheStateDirectoryAbsolutely(t *testing.T) { //nolint:paralleltest // it changes the working directory
+	dir := t.TempDir()
+	t.Chdir(dir)
+
+	lock := filepath.Join(dir, "egress.lock")
+
+	e := exclusion{path: lock}
+	if err := e.take("rel/egress", func(string) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+
+	e.release()
+
+	holder, err := readHolderFile(HolderPath(lock))
+	if err != nil || holder.StateDir != filepath.Join(dir, "rel", "egress") {
+		t.Fatalf("the record = %+v, %v, want %s", holder, err, filepath.Join(dir, "rel", "egress"))
+	}
+
+	var asked atomic.Bool
+
+	again := exclusion{path: lock}
+	if err := again.take("rel/egress", func(string) error {
+		asked.Store(true)
+
+		return nil
+	}); err != nil {
+		t.Fatalf("the same node's next start could not take its own record back: %v", err)
+	}
+
+	again.release()
+
+	if asked.Load() {
+		t.Error("the same node's own record was asked about as another's")
+	}
+
+	// THE SAME DIRECTORY THROUGH A LINK IS ITS OWN.
+	if err := os.MkdirAll(filepath.Join(dir, "rel", "egress"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Symlink(filepath.Join(dir, "rel", "egress"), filepath.Join(dir, "linked")); err != nil {
+		t.Fatal(err)
+	}
+
+	asked.Store(false)
+
+	linked := exclusion{path: lock}
+	if err := linked.take(filepath.Join(dir, "linked"), func(string) error {
+		asked.Store(true)
+
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	linked.release()
+
+	if asked.Load() {
+		t.Error("the same directory through a link was asked about as another node's")
+	}
+}

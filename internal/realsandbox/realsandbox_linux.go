@@ -41,6 +41,9 @@ const (
 // sandboxName is a sandbox's namespace name, whole: nothing a path could escape through.
 var sandboxName = regexp.MustCompile(`^billet-selftest-[0-9a-f]{6}$`)
 
+// instanceName is a microVM's name, as the provider makes it: what a jail is named for.
+var instanceName = regexp.MustCompile(`^billet-[0-9a-f]{32}$`)
+
 // plainPath is a path that is safe to write into a shell script as it is.
 var plainPath = regexp.MustCompile(`^/[A-Za-z0-9/._+-]+$`)
 
@@ -481,8 +484,9 @@ func teardown(t *testing.T, s Sandbox, n sandboxNet, m *made) {
 	}
 
 	// NOTHING LEFT RUNNING IN IT: a process an inner run that timed out left behind, in the
-	// sandbox's namespace or rooted in its chroot base (a workspace's VMM is in a
-	// namespace of its own), would keep its devices, jails and maps once its name is gone.
+	// sandbox's namespace or jailed under its chroot base (a workspace's VMM is in a
+	// namespace of its own; jailedUnder), would keep its devices, jails and maps once its
+	// name is gone.
 	ended := true
 
 	if m.netns || m.chroot {
@@ -590,16 +594,16 @@ func teardown(t *testing.T, s Sandbox, n sandboxNet, m *made) {
 	}
 }
 
-// endEveryProcessOf kills every process in the sandbox's namespace or rooted in its chroot
-// base, and waits, within ctx, until none is left, answering whether none is. Each is
+// endEveryProcessOf kills every process in the sandbox's namespace or jailed under its
+// chroot base (jailedUnder), and waits, within ctx, until none is left, answering whether none is. Each is
 // signalled through a pidfd opened before it is judged, so a pid reused since it was read
 // is never signalled.
 func endEveryProcessOf(ctx context.Context, t *testing.T, s Sandbox, m *made) bool {
 	t.Helper()
 
 	// THE NAMESPACE IT MADE, by the identity read when it was made, never by its name now;
-	// and a jailed VMM, in a namespace of its own and pivoted into its jail, by its uid,
-	// which only this sandbox's jails are given.
+	// and a jailed VMM, in a namespace of its own and pivoted into its jail, by a jail under
+	// the chroot base this run made (jailedUnder).
 	ours := func(pid int) bool {
 		var ns syscall.Stat_t
 		if m.netns && syscall.Stat(fmt.Sprintf("/proc/%d/ns/net", pid), &ns) == nil &&
@@ -685,13 +689,25 @@ func jailedUnder(pid int, base string) bool {
 				return true
 			}
 		case "--id":
+			// AN INSTANCE'S NAME, AND NOTHING A PATH COULD MAKE MORE OF: never "." or "..".
 			id := args[i+1]
-			if id == "" || strings.ContainsAny(id, "/*?[") {
+			if !instanceName.MatchString(id) {
 				continue
 			}
 
-			if jails, err := filepath.Glob(filepath.Join(base, "*firecracker*", id)); err == nil && len(jails) > 0 {
-				return true
+			dirs, err := os.ReadDir(base)
+			if err != nil {
+				continue
+			}
+
+			for _, d := range dirs {
+				if !d.IsDir() || !strings.Contains(d.Name(), "firecracker") {
+					continue
+				}
+
+				if _, err := os.Lstat(filepath.Join(base, d.Name(), id)); err == nil { //nolint:gosec // G703: an id held to instanceName
+					return true
+				}
 			}
 		}
 	}

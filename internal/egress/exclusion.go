@@ -163,7 +163,7 @@ func (e *exclusion) take(stateDir string, mayTakeOver func(previous string) erro
 		return errors.Join(fmt.Errorf("egress: read who held %s last: %w", path, err), f.Close())
 	}
 
-	if prev.StateDir != stateDir {
+	if prev.StateDir != stateDir && !sameDir(prev.StateDir, stateDir) {
 		if err := mayTakeOver(prev.StateDir); err != nil {
 			return errors.Join(err, f.Close())
 		}
@@ -204,6 +204,19 @@ func (e *exclusion) release() {
 		_ = e.held.Close()
 		e.held = nil
 	}
+}
+
+// sameDir says whether two paths name one directory, as a state directory moved to a link
+// or a bind mount of itself does; could-not-tell is no.
+func sameDir(a, b string) bool {
+	ia, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+
+	ib, err := os.Stat(b)
+
+	return err == nil && os.SameFile(ia, ib)
 }
 
 // sameFile says whether path still names f's file.
