@@ -65,6 +65,18 @@ func newFakeEFS() *fakeEFS {
 }
 
 func (f *fakeEFS) answer(ap efshome.AccessPoint) efshome.AccessPoint {
+	ap = f.answerListed(ap)
+
+	if f.foreignToken {
+		ap.ClientToken = "billet-someone-else"
+	}
+
+	return ap
+}
+
+// answerListed is answer as a listing says it: foreignToken is a describe's alone, so a
+// test of what a describe answers is not refused by the listing before it.
+func (f *fakeEFS) answerListed(ap efshome.AccessPoint) efshome.AccessPoint {
 	// A COPY, so a widening changes what EFS answers this time and nothing it holds.
 	if ap.PosixUser != nil {
 		pu := *ap.PosixUser
@@ -82,10 +94,6 @@ func (f *fakeEFS) answer(ap efshome.AccessPoint) efshome.AccessPoint {
 
 	if f.creating {
 		ap.LifeCycleState = "creating"
-	}
-
-	if f.foreignToken {
-		ap.ClientToken = "billet-someone-else"
 	}
 
 	return ap
@@ -169,7 +177,7 @@ func (f *fakeEFS) AccessPoints(context.Context, string) ([]efshome.AccessPoint, 
 
 	var out []efshome.AccessPoint
 	for _, ap := range f.points {
-		out = append(out, f.answer(ap))
+		out = append(out, f.answerListed(ap))
 	}
 
 	return out, nil
@@ -816,8 +824,9 @@ func TestASurvivorIsProvedBeforeItsUIDIsGiven(t *testing.T) {
 	}
 }
 
-// AN ACCESS POINT UNDER THE OWNER'S TOKEN THAT FORCES NO UID REFUSES THEIR HOME BEFORE ANY
-// UID IS GIVEN.
+// AN ACCESS POINT UNDER THE OWNER'S TOKEN THAT FORCES NO UID HOLDS THEIR HOME BEFORE ANY UID
+// IS GIVEN: it is no home of this deployment's, so the file system is not proved, and every
+// start waits as could-not-tell until an operator removes it.
 func TestAnOwnersAccessPointForcingNoUIDRefusesBeforeAUIDIsGiven(t *testing.T) {
 	t.Parallel()
 
@@ -836,12 +845,47 @@ func TestAnOwnersAccessPointForcingNoUIDRefusesBeforeAUIDIsGiven(t *testing.T) {
 		Tags:     map[string]string{efshome.TagDeployment: "d1", efshome.TagHome: efshome.HomeTag(owner)}}
 	efs.mu.Unlock()
 
-	if _, err := h.Home(t.Context(), ownedWorkspace(42, 7), workspace.Compute{}); !errors.Is(err,
-		workspacectl.ErrHomeRefused) {
-		t.Fatalf("a home whose access point forces no uid = %v, want refused", err)
+	if _, err := h.Home(t.Context(), ownedWorkspace(42, 7), workspace.Compute{}); err == nil ||
+		!strings.Contains(err.Error(), "forces no uid") {
+		t.Fatalf("a home whose access point forces no uid = %v, want held, saying so", err)
 	}
 
 	if uid, known, err := a.ReadEFSHomeUID(t.Context(), 42, 7); err != nil || known {
 		t.Errorf("the owner was given uid %d (%v, %v)", uid, known, err)
+	}
+}
+
+// A FRESH LISTING THE JUDGE REFUSES DROPS THE CACHED PROOF: nothing is minted on what was
+// proved before it.
+func TestAListingTheJudgeRefusesDropsTheProof(t *testing.T) {
+	t.Parallel()
+
+	h, efs, sts, _ := testEFSHomes(t)
+
+	if _, err := h.Home(t.Context(), ownedWorkspace(42, 8), workspace.Compute{}); err != nil {
+		t.Fatalf("Home: %v", err)
+	}
+
+	efs.mu.Lock()
+	efs.points["fsap-00000000000000070"] = efshome.AccessPoint{ID: "fsap-00000000000000070", FileSystemID: efsTestFS,
+		LifeCycleState: "available", Tags: map[string]string{efshome.TagDeployment: "d1"}}
+	efs.mu.Unlock()
+
+	minted := len(sts.policies)
+
+	if _, err := h.Home(t.Context(), ownedWorkspace(42, 9), workspace.Compute{}); err == nil {
+		t.Fatal("a home was made beside an access point forcing no uid")
+	}
+
+	if len(sts.policies) != minted {
+		t.Errorf("%d credentials minted on a listing the judge refused", len(sts.policies)-minted)
+	}
+
+	h.mu.Lock()
+	proved := !h.proved.at.IsZero()
+	h.mu.Unlock()
+
+	if proved {
+		t.Error("the cached proof outlived a listing that contradicts it")
 	}
 }

@@ -471,7 +471,7 @@ func (h *EFSHomes) uid(ctx context.Context, owner agentauth.Owner) (int64, error
 		return uid, err
 	}
 
-	aps, err := h.efs.AccessPoints(ctx, h.cfg.FileSystemID)
+	aps, err := h.listJudged(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("app: list %s's access points before giving owner %s a uid: %w", h.cfg.FileSystemID,
 			owner, err)
@@ -537,11 +537,37 @@ func (h *EFSHomes) uid(ctx context.Context, owner agentauth.Owner) (int64, error
 	return uid, nil
 }
 
+// listJudged is the file system's access points, listed now and held to the same judgement
+// as its proof: a listing the judge refuses drops the cached proof, so nothing is minted on
+// what was proved before it, and is could-not-tell.
+func (h *EFSHomes) listJudged(ctx context.Context) ([]efshome.AccessPoint, error) {
+	aps, err := h.efs.AccessPoints(ctx, h.cfg.FileSystemID)
+	if err != nil {
+		return nil, err
+	}
+
+	checkUID, _, err := h.ledger.ReadEFSHomeUID(ctx, 0, 0)
+	if err != nil {
+		return nil, err
+	}
+
+	if errs := JudgeEFSAccessPoints(aps, h.deployment, h.cfg.FileSystemID, checkUID); len(errs) > 0 {
+		h.mu.Lock()
+		h.proved = efsProof{}
+		h.mu.Unlock()
+
+		return nil, fmt.Errorf("%d access points are no home of this deployment's: %w", len(errs),
+			errors.Join(errs[:min(len(errs), 5)]...))
+	}
+
+	return aps, nil
+}
+
 // uidFreeHere refuses an owner's uid that an access point on the file system not made
 // under one of the owner's own tokens forces, and answers the id of the one access point
 // made under the owner's tokens, "" for none; more than one is refused.
 func (h *EFSHomes) uidFreeHere(ctx context.Context, owner agentauth.Owner, uid int64) (string, error) {
-	aps, err := h.efs.AccessPoints(ctx, h.cfg.FileSystemID)
+	aps, err := h.listJudged(ctx)
 	if err != nil {
 		return "", fmt.Errorf("app: list %s's access points before making owner %s's: %w", h.cfg.FileSystemID,
 			owner, err)
