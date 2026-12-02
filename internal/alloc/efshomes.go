@@ -177,6 +177,27 @@ func (a *Allocator) nextEFSUID(ctx context.Context, q state.WriteOps, req EFSUID
 	return 0, fmt.Errorf("%w: %d to %d", ErrEFSHomeUIDsExhausted, r.First, r.Last)
 }
 
+// EFSHomeUIDGiven reports whether the ledger gives uid to any owner: config.EFSCheckUID
+// may be one a range main once accepted gave, which the check access point must not take.
+func (a *Allocator) EFSHomeUIDGiven(ctx context.Context, uid int64) (bool, error) {
+	given := false
+
+	err := a.db.View(ctx, func(tx querier) error {
+		_, err := state.ReadQueries(tx).ReadEFSHomeUIDOwner(ctx, uid)
+
+		switch {
+		case err == nil:
+			given = true
+		case !errors.Is(err, sql.ErrNoRows):
+			return fmt.Errorf("alloc: read whose uid %d is: %w", uid, err)
+		}
+
+		return nil
+	})
+
+	return given, err
+}
+
 // EFSHomeAccessPoint is the access point recorded as an owner's proved home on one
 // file system.
 type EFSHomeAccessPoint struct {

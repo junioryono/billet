@@ -18,8 +18,10 @@ var efsTunnelFamily = metrics.Family{Name: familyEFSHomeTunnel, Labels: []string
 	Help: "Each node that runs workspaces, by its EFS tunnel's last probe: reached and not_reached count the " +
 		"mount targets its current process last reached over TLS or did not, and unchecked is 1 for a node " +
 		"whose tunnel could not be told (no answer since it registered, one older than 30 minutes or of " +
-		"another file system, or an older wire), with both counts 0. Reached over TLS is not a credential " +
-		"proved. Absent where homes are not on EFS."}
+		"another file system, or an older wire), with both counts 0. It counts the mount targets the controller " +
+		"last asked, so one EFS lists since shows only once the next probe asks it; billet check also holds " +
+		"the answer to the targets EFS lists now. Reached over TLS is not a credential proved. Absent where " +
+		"homes are not on EFS."}
 
 // efsTunnelStates are the family's closed set of states.
 var efsTunnelStates = []string{"reached", "not_reached", "unchecked"}

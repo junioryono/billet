@@ -29,11 +29,23 @@ import (
 // NOT RECORDED AS ANY HOME'S CREDENTIAL: Current never takes it for one, and it is sent to
 // no guest.
 func (h *EFSHomes) Probe(ctx context.Context) (*nodeapi.HomeProbe, error) {
-	if _, err := h.proveFileSystem(ctx); err != nil {
+	proof, err := h.proveFileSystem(ctx)
+	if err != nil {
 		return nil, err
 	}
 
-	ap, err := h.ensureCheck(ctx)
+	// NO OWNER HOLDS THE CHECK'S UID: a range main once accepted may have given it, and the
+	// check's credential would then be that owner's identity wherever their files survive.
+	if given, err := h.ledger.EFSHomeUIDGiven(ctx, config.EFSCheckUID); err != nil || given {
+		if err == nil {
+			err = fmt.Errorf("app: the ledger gives uid %d, billet's check access point's, to an owner, so no "+
+				"probe is minted until that owner's files are moved to a uid of their own", config.EFSCheckUID)
+		}
+
+		return nil, err
+	}
+
+	ap, err := h.ensureCheck(ctx, proof.checks)
 	if err != nil {
 		return nil, err
 	}
@@ -42,6 +54,13 @@ func (h *EFSHomes) Probe(ctx context.Context) (*nodeapi.HomeProbe, error) {
 	fs, err := h.proveFileSystem(ctx)
 	if err != nil {
 		return nil, err
+	}
+
+	// THE LISTING JUST BEFORE THE MINT SHOWS THIS CHECK ACCESS POINT ALONE: one a lagging
+	// listing hid is the operator's to tell apart, as two in the first listing are.
+	if len(fs.checks) > 1 || (len(fs.checks) == 1 && fs.checks[0] != ap.ID) {
+		return nil, fmt.Errorf("app: %s lists access points %v at billet's check root under its client tokens, "+
+			"and which is billet's is the operator's to say", h.cfg.FileSystemID, fs.checks)
 	}
 
 	cred, err := efshome.Mint(ctx, h.sts, efshome.MintRequest{RoleARN: h.cfg.ClientRoleARN, AccessPointARN: ap.ARN,
@@ -71,37 +90,35 @@ func (h *EFSHomes) Probe(ctx context.Context) (*nodeapi.HomeProbe, error) {
 	}}, nil
 }
 
-// ensureCheck is billet's check access point: the one a judged listing shows at the
-// check's root under one of this deployment's check client tokens, or, with none, one made
-// under the first of those tokens that names none removed; read back, waited on until
-// available and proved. Two are the operator's to tell apart.
-func (h *EFSHomes) ensureCheck(ctx context.Context) (efshome.AccessPoint, error) {
-	aps, err := h.listJudged(ctx)
-	if err != nil {
-		return efshome.AccessPoint{}, fmt.Errorf("app: list %s's access points for billet's check access point: %w",
-			h.cfg.FileSystemID, err)
-	}
-
-	var own []string
-
-	for _, ap := range aps {
-		if ap.RootPath == efshome.CheckRoot && efshome.IsCheckToken(ap.ClientToken, h.deployment, h.cfg.FileSystemID) {
-			// A SIGHTING IN A LISTING IS ONE: its absence settle starts again.
-			h.found(ap.ID)
-
-			own = append(own, ap.ID)
-		}
+// ensureCheck is billet's check access point: the one the file system's judged listing
+// showed (own, from its proof) at the check's root under one of this deployment's check
+// client tokens, or, with none, one made under the first of those tokens that names none
+// removed; read back, waited on until available and proved. Two are the operator's to
+// tell apart. Nothing is listed again: at EFS's ten thousand access points a listing is
+// a hundred pages.
+func (h *EFSHomes) ensureCheck(ctx context.Context, own []string) (efshome.AccessPoint, error) {
+	for _, id := range own {
+		// A SIGHTING IN A LISTING IS ONE: its absence settle starts again.
+		h.found(id)
 	}
 
 	spec := efshome.CheckSpec(h.cfg.FileSystemID, config.EFSCheckUID)
 
-	var ap efshome.AccessPoint
+	var (
+		ap  efshome.AccessPoint
+		err error
+	)
 
 	switch len(own) {
 	case 0:
 		ap, err = h.createCheck(ctx, spec)
 	case 1:
 		ap, err = h.settledCheck(ctx, own[0])
+		if notFound(err) {
+			// LISTED, AND GONE SINCE: the proof that listed it goes, and the next probe
+			// lists again.
+			h.dropProof()
+		}
 	default:
 		return efshome.AccessPoint{}, fmt.Errorf("app: %d access points at billet's check root were made under its "+
 			"client tokens, and which is billet's is the operator's to say", len(own))

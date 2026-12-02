@@ -193,7 +193,7 @@ func reportEFSHomeProbes(env cli.Env, fileSystem string, targets []string, nodes
 
 		if !failed {
 			fmt.Fprintf(env.Stdout, "         node %s reached %s over TLS, %s ago\n", n.Name,
-				strings.Join(reached, ", "), now.Sub(p.ProbedAt).Round(time.Second))
+				strings.Join(reached, ", "), max(now.Sub(p.ProbedAt), 0).Round(time.Second))
 		}
 	}
 

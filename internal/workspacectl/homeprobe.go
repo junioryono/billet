@@ -35,10 +35,13 @@ const homeProbeBudget = 20 * time.Second
 
 // homeProbeMintBudget bounds making the pass's probe (the file system proved again, the
 // check access point read and the credential minted) apart from the asks, so a slow mint
-// never takes a node's time to answer, which is longest when it fails. With the asks and
-// the record, the probe holds the controller's serial pass for 35 s at most; a check
-// access point still being made past it is waited on again by a later pass.
-const homeProbeMintBudget = 10 * time.Second
+// never takes a node's time to answer, which is longest when it fails. Room for one
+// listing of a file system EFS has filled, ten thousand access points a hundred a page,
+// which the file system's proof makes at most once in its life and the probe never makes
+// again; with the asks and the record the probe holds the controller's serial pass for
+// 55 s at the worst, and a check access point still being made past it is waited on again
+// by a later pass.
+const homeProbeMintBudget = 30 * time.Second
 
 // homeProbeRecordBudget bounds recording an answer, which a pass's ended asks never cut.
 const homeProbeRecordBudget = 5 * time.Second

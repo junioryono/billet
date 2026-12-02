@@ -37,6 +37,7 @@ type efsAPI interface {
 // efsHomesLedger is what the EFS homes record: the allocator, or a test's.
 type efsHomesLedger interface {
 	ReadEFSHomeUID(ctx context.Context, org, user int64) (int64, bool, error)
+	EFSHomeUIDGiven(ctx context.Context, uid int64) (bool, error)
 	EFSHomeUID(ctx context.Context, org, user int64, req alloc.EFSUIDRequest) (int64, error)
 	ReadEFSHomeAccessPoint(ctx context.Context, fileSystem string, org, user int64) (alloc.EFSHomeAccessPoint, bool,
 		error)
@@ -85,7 +86,11 @@ type EFSHomes struct {
 type efsProof struct {
 	arn     string
 	targets []string
-	at      time.Time
+	// checks are the access points the judged listing showed at the check's root under
+	// one of the check's client tokens: billet's check access point, found without listing
+	// again.
+	checks []string
+	at     time.Time
 	// seq names this proof among those this process made, so a home is bound to the one
 	// it was minted under.
 	seq int64
@@ -266,8 +271,16 @@ func (h *EFSHomes) proveFileSystem(ctx context.Context) (efsProof, error) {
 		return efsProof{}, fmt.Errorf("app: %s has no available mount target with an IPv4 address", h.cfg.FileSystemID)
 	}
 
+	var checks []string
+
+	for _, ap := range aps {
+		if ap.RootPath == efshome.CheckRoot && efshome.IsCheckToken(ap.ClientToken, h.deployment, h.cfg.FileSystemID) {
+			checks = append(checks, ap.ID)
+		}
+	}
+
 	h.seq++
-	h.proved = efsProof{arn: fs.ARN, targets: targets, at: observed, seq: h.seq}
+	h.proved = efsProof{arn: fs.ARN, targets: targets, checks: checks, at: observed, seq: h.seq}
 	h.mintedUnder = nil
 
 	return h.proved, nil
@@ -346,7 +359,7 @@ func JudgeEFSAccessPoints(aps []efshome.AccessPoint, deployment, fileSystem stri
 		// BILLET'S OWN CHECK ACCESS POINT (#1184) is judged as the owner nobody is: rooted at
 		// the check's root, forcing config.EFSCheckUID, and with the deployment named, made
 		// under one of the check's own tokens.
-		if ap.RootPath == efshome.CheckRoot && ap.Tags[efshome.TagHome] == "" {
+		if _, homeTagged := ap.Tags[efshome.TagHome]; ap.RootPath == efshome.CheckRoot && !homeTagged {
 			switch {
 			case ap.PosixUser != nil && ap.PosixUser.UID != config.EFSCheckUID:
 				errs = append(errs, fmt.Errorf("access point %s is at billet's check root and forces uid %d, not "+
@@ -885,6 +898,9 @@ func (h *EFSHomes) byClientToken(ctx context.Context, token, named string) (efsh
 	}
 
 	if i := slices.IndexFunc(aps, func(ap efshome.AccessPoint) bool { return ap.ClientToken == token }); i >= 0 {
+		// A SIGHTING IN A LISTING IS ONE: its absence settle starts again.
+		h.found(aps[i].ID)
+
 		return aps[i], nil
 	}
 

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -150,6 +151,9 @@ func TestARemovedCheckAccessPointIsMadeAgainUnderItsNextToken(t *testing.T) {
 	delete(efs.points, probe.EFS.AccessPoint)
 	efs.mu.Unlock()
 
+	// THE FILE SYSTEM PROVED AGAIN, as it is once its proof's life passes.
+	h.dropProof()
+
 	if _, err := h.Probe(t.Context()); err == nil || efs.created != 1 {
 		t.Fatalf("a check token naming an access point just not found = %v, %d made; want could-not-tell", err,
 			efs.created)
@@ -189,6 +193,12 @@ func TestACheckAccessPointThatIsNotTheChecksIsRefused(t *testing.T) {
 	delete(efs.points, probe.EFS.AccessPoint)
 	efs.mu.Unlock()
 
+	// THE PROOF STILL NAMES IT: the probe that finds it gone mints nothing and drops the
+	// proof, and the next lists again and makes it.
+	if _, err := h.Probe(t.Context()); err == nil {
+		t.Fatal("a probe of a check access point removed since its listing was minted")
+	}
+
 	again, err := h.Probe(t.Context())
 	if err != nil || again.EFS.AccessPoint == probe.EFS.AccessPoint {
 		t.Fatalf("a removed check access point was not made again: %+v, %v", again, err)
@@ -225,11 +235,84 @@ func TestTwoCheckAccessPointsAreTheOperatorsToTellApart(t *testing.T) {
 		Tags: map[string]string{efshome.TagDeployment: "d1"}}
 	efs.mu.Unlock()
 
+	// THE FILE SYSTEM PROVED AGAIN, as it is once its proof's life passes.
+	h.dropProof()
+
 	minted := len(sts.sessions)
 
 	if _, err := h.Probe(t.Context()); err == nil || !strings.Contains(err.Error(), "operator's to say") ||
 		len(sts.sessions) != minted || efs.created != 1 {
 		t.Errorf("two check access points = %v after %d more mints and %d made", err, len(sts.sessions)-minted,
 			efs.created)
+	}
+}
+
+// givenCheckUID is a ledger that gives config.EFSCheckUID to an owner, as one a range main
+// once accepted may have.
+type givenCheckUID struct{ efsHomesLedger }
+
+func (givenCheckUID) EFSHomeUIDGiven(_ context.Context, uid int64) (bool, error) {
+	return uid == config.EFSCheckUID, nil
+}
+
+// NO PROBE IS MINTED WHILE THE LEDGER GIVES THE CHECK'S UID TO AN OWNER: the check's
+// credential would be that owner's identity wherever their files survive.
+func TestNoProbeIsMintedWhileAnOwnerHoldsTheChecksUID(t *testing.T) {
+	t.Parallel()
+
+	h, efs, sts, _ := testEFSHomes(t)
+	h.ledger = givenCheckUID{h.ledger}
+
+	if _, err := h.Probe(t.Context()); err == nil || !strings.Contains(err.Error(), "to an owner") ||
+		len(sts.sessions) != 0 || efs.created != 0 {
+		t.Errorf("a probe while an owner holds the check's uid = %v after %d mints and %d made", err,
+			len(sts.sessions), efs.created)
+	}
+}
+
+// revealingEFS lists what it hides once a create is asked, as a listing that lagged and
+// caught up does.
+type revealingEFS struct{ *fakeEFS }
+
+func (r revealingEFS) CreateAccessPoint(ctx context.Context, spec efshome.Spec, token string, tags map[string]string,
+) (efshome.AccessPoint, error) {
+	r.mu.Lock()
+	r.unlisted = nil
+	r.mu.Unlock()
+
+	return r.fakeEFS.CreateAccessPoint(ctx, spec, token, tags)
+}
+
+// THE LISTING JUST BEFORE THE MINT IS HELD TO THE CHECK ACCESS POINT ALONE: one that lagged
+// sent the probe to make it, and the listing after shows two, which is the operator's to
+// tell apart, so nothing is minted.
+func TestTheListingBeforeTheMintShowsTheCheckAlone(t *testing.T) {
+	t.Parallel()
+
+	h, efs, sts, _ := testEFSHomes(t)
+
+	if _, err := h.Probe(t.Context()); err != nil {
+		t.Fatalf("Probe: %v", err)
+	}
+
+	uid := config.EFSCheckUID
+
+	efs.mu.Lock()
+	efs.points["fsap-00000000000000072"] = efshome.AccessPoint{ID: "fsap-00000000000000072", FileSystemID: efsTestFS,
+		LifeCycleState: "available", ClientToken: efshome.CheckClientTokenAt("d1", efsTestFS, 2),
+		RootPath: efshome.CheckRoot, PosixUser: &efshome.PosixUser{UID: uid, GID: uid},
+		Tags: map[string]string{efshome.TagDeployment: "d1"}}
+	efs.unlisted = func(ap efshome.AccessPoint) bool { return ap.RootPath == efshome.CheckRoot }
+	efs.mu.Unlock()
+
+	h.efs = revealingEFS{efs}
+	h.dropProof()
+
+	minted := len(sts.sessions)
+
+	if _, err := h.Probe(t.Context()); err == nil || !strings.Contains(err.Error(), "operator's to say") ||
+		len(sts.sessions) != minted {
+		t.Errorf("a probe whose last listing shows two check access points = %v after %d more mints", err,
+			len(sts.sessions)-minted)
 	}
 }

@@ -143,7 +143,7 @@ func TestTheCheckJudgesEachNodesTunnelByItsLastAnswer(t *testing.T) {
 			"did not reach mount target 10.2.1.10: no TCP connection"},
 		"a target refused at TLS": {[]alloc.WorkspaceNode{node("node-a", nodeapi.VersionHomesProbe)},
 			[]alloc.EFSHomeProbe{probe("node-a", fs, time.Minute, nodeapi.ProbeTLS, nodeapi.ProbeReached)},
-			"its TLS handshake failed"},
+			"did not reach mount target 10.2.0.10: its TLS handshake failed"},
 		"a mount target added since": {[]alloc.WorkspaceNode{node("node-a", nodeapi.VersionHomesProbe)},
 			[]alloc.EFSHomeProbe{probe("node-a", fs, time.Minute, nodeapi.ProbeReached)},
 			"did not ask mount target 10.2.1.10"},
@@ -153,6 +153,16 @@ func TestTheCheckJudgesEachNodesTunnelByItsLastAnswer(t *testing.T) {
 	} {
 		if _, err := run(c.nodes, c.probes); err == nil || !strings.Contains(err.Error(), c.says) {
 			t.Errorf("%s: the check answered %v, want it refused saying %q", name, err, c.says)
+		}
+
+		// EACH IN ITS OWN ANSWER: only a target a node did not reach is NOT REACHED, and
+		// everything else could not be told.
+		notReached, unchecked := reportEFSHomeProbes(cli.Env{Stdout: &bytes.Buffer{}}, fs, targets, c.nodes,
+			c.probes, now)
+
+		wantNotReached := strings.HasPrefix(c.says, "did not reach")
+		if (notReached != nil) != wantNotReached || (unchecked != nil) == wantNotReached {
+			t.Errorf("%s: answered not reached %v and unchecked %v", name, notReached, unchecked)
 		}
 	}
 }

@@ -1,6 +1,7 @@
 package alloc
 
 import (
+	"database/sql"
 	"net/netip"
 	"reflect"
 	"testing"
@@ -91,6 +92,49 @@ func TestANodesEFSHomeProbeIsKeptWhole(t *testing.T) {
 
 	if got, err := a.EFSHomeProbes(t.Context()); err != nil || len(got) != 1 || got[0].Node != "node-b" {
 		t.Errorf("after node-a registered again the probes are %+v, %v, want node-b's alone", got, err)
+	}
+}
+
+// A ROW A LATER BILLET WROTE, WHICH THIS ONE CANNOT READ, IS THAT NODE'S COULD-NOT-TELL,
+// never an error that hides every other node's answer, and never one of fewer targets.
+func TestAnUnreadableProbeRowIsItsNodesAlone(t *testing.T) {
+	t.Parallel()
+
+	a := homesAllocator(t)
+
+	for _, n := range []string{"node-a", "node-b"} {
+		mustRegister(t, a, NodeRegistration{Name: n, Provider: config.ProviderFirecracker, VCPU: 4,
+			Memory: 8 * config.GiB, Incarnation: n + "-1"})
+	}
+
+	good := EFSHomeProbe{Node: "node-a", Incarnation: "node-a-1", FileSystem: "fs-0123456789abcdef0",
+		Targets: []EFSHomeProbeTarget{{Target: netip.MustParseAddr("10.2.0.10"), Outcome: "reached"}}}
+
+	if err := a.RecordEFSHomeProbe(t.Context(), good); err != nil {
+		t.Fatalf("RecordEFSHomeProbe: %v", err)
+	}
+
+	if err := a.db.Tx(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `INSERT INTO efs_home_probes (node, incarnation, file_system_id, `+
+			`outcomes, probed_at) VALUES ('node-b', 'node-b-1', 'fs-0123456789abcdef0', '10.2.0.10 refused-credential', `+
+			`'2026-12-02T09:00:00Z')`)
+
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := a.EFSHomeProbes(t.Context())
+	if err != nil || len(got) != 2 {
+		t.Fatalf("the probes are %+v, %v; want both nodes'", got, err)
+	}
+
+	if got[0].Node != "node-a" || got[0].Unreadable != "" || len(got[0].Targets) != 1 {
+		t.Errorf("the readable row read as %+v", got[0])
+	}
+
+	if got[1].Node != "node-b" || got[1].Unreadable == "" || len(got[1].Targets) != 0 || got[1].FileSystem != "" {
+		t.Errorf("the unreadable row read as %+v, want it marked unreadable and nothing else of it", got[1])
 	}
 }
 

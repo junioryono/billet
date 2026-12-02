@@ -34,8 +34,8 @@ import (
 const HomesRoot = "/homes"
 
 // CheckRoot is the root of billet's own check access point (#1184): an empty 0700
-// directory owned by the uid the ledger allocated it, which no owner is ever given, and
-// which a node's probe mounts read-only.
+// directory owned by the uid reserved for it (config.EFSCheckUID, which this leaf does not
+// import), which no owner is ever given, and which a node's probe mounts read-only.
 // A '.' starts it, which no owner's org id does.
 const CheckRoot = HomesRoot + "/.check"
 
@@ -216,7 +216,7 @@ func HomeSpec(fileSystem string, owner agentauth.Owner, uid int64) Spec {
 	return Spec{FileSystemID: fileSystem, UID: uid, Root: RootPath(owner)}
 }
 
-// CheckSpec is billet's check access point, at the uid the ledger allocated it.
+// CheckSpec is billet's check access point, at the uid reserved for it.
 func CheckSpec(fileSystem string, uid int64) Spec {
 	return Spec{FileSystemID: fileSystem, UID: uid, Root: CheckRoot}
 }

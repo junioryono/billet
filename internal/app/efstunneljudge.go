@@ -40,6 +40,9 @@ func JudgeEFSTunnel(n alloc.WorkspaceNode, p alloc.EFSHomeProbe, answered bool, 
 	case !answered:
 		return EFSTunnelVerdict{Unchecked: "it has not answered a probe since it registered: is node.efs_homes " +
 			"set, and is the controller running?"}
+	case p.Unreadable != "":
+		return EFSTunnelVerdict{Unchecked: "its last answer does not read back (" + p.Unreadable + "), as one " +
+			"a later billet wrote would not"}
 	case p.FileSystem != fileSystem:
 		return EFSTunnelVerdict{Unchecked: fmt.Sprintf("it was last probed against %s, not %s", p.FileSystem,
 			fileSystem)}

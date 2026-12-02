@@ -25,6 +25,10 @@ type EFSHomeProbe struct {
 	FileSystem  string
 	ProbedAt    time.Time
 	Targets     []EFSHomeProbeTarget
+	// Unreadable is why the row did not read back (one written by a later billet, say),
+	// with nothing else of it read but the node: that node's tunnel is could-not-tell,
+	// and every other node's is still read.
+	Unreadable string
 }
 
 // EFSHomeProbeTarget is one mount target's outcome.
@@ -76,14 +80,20 @@ func (a *Allocator) EFSHomeProbes(ctx context.Context) ([]EFSHomeProbe, error) {
 		}
 
 		for _, r := range rows {
+			// A ROW THAT DOES NOT READ BACK IS NO ANSWER, never one of fewer targets, and one
+			// node's says nothing of another's.
 			targets, err := unpackProbeTargets(r.Outcomes)
 			if err != nil {
-				return fmt.Errorf("alloc: node %s's EFS home probe: %w", r.Node, err)
+				out = append(out, EFSHomeProbe{Node: r.Node, Unreadable: "its targets do not read: " + err.Error()})
+
+				continue
 			}
 
 			at, err := time.Parse(timestampFormat, r.ProbedAt)
 			if err != nil {
-				return fmt.Errorf("alloc: node %s's EFS home probe's time: %w", r.Node, err)
+				out = append(out, EFSHomeProbe{Node: r.Node, Unreadable: "its time does not read"})
+
+				continue
 			}
 
 			out = append(out, EFSHomeProbe{Node: r.Node, FileSystem: r.FileSystemID, ProbedAt: at, Targets: targets})
