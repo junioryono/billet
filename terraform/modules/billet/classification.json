@@ -320,5 +320,64 @@
     "class": "draining",
     "reason": "what lets the host read the ledger credential and assemble BILLET_STATE_DSN. IAM is evaluated per request rather than frozen when the role was assumed, so removing it takes effect on a running controller's next fetch — the same reason every other role policy here is draining rather than in_place.",
     "remedy": "billet drain --wait"
+  },
+  "aws_efs_file_system.homes": {
+    "class": "destructive",
+    "reason": "every workspace owner's credential home: their agent's configuration and conversations. Replacing it is losing them; prevent_destroy keeps a destroy from doing it."
+  },
+  "aws_efs_file_system_policy.homes": {
+    "class": "draining",
+    "reason": "billet's deny-only policy, which keeps each owner's home to their own access point. A running workspace's next mount or renewal is judged against it, and billet refuses every home while the file system is not proved to carry it.",
+    "remedy": "billet drain --wait on every workspace node, so no running workspace mounts a home while it changes"
+  },
+  "aws_efs_mount_target.homes": {
+    "class": "draining",
+    "reason": "where every running workspace's tunnel carries its home's NFS. Replacing it changes its address, and a mounted home stops answering until its workspace is started again.",
+    "remedy": "billet drain --wait on every workspace node, so no running workspace mounts a home while it changes"
+  },
+  "aws_security_group.homes": {
+    "class": "draining",
+    "reason": "the mount targets' only admission of NFS. Replacing it, or the rule below, cuts every running workspace's home.",
+    "remedy": "billet drain --wait on every workspace node, so no running workspace mounts a home while it changes"
+  },
+  "aws_vpc_security_group_ingress_rule.homes_nfs": {
+    "class": "draining",
+    "reason": "the CIDRs a workspace node's tunnel reaches the mount targets from. Removing one cuts every running workspace's home on the nodes behind it.",
+    "remedy": "billet drain --wait on every workspace node, so no running workspace mounts a home while it changes"
+  },
+  "aws_iam_role.client": {
+    "class": "draining",
+    "reason": "the role every workspace's home credential is minted from, named in server.workspaces.homes.efs.client_role_arn. Replaced, its ARN changes and no renewal can be minted until the config names the new one, so a running workspace's home lapses within the hour.",
+    "remedy": "billet drain --wait on every workspace node, so no running workspace mounts a home while it changes, then update client_role_arn"
+  },
+  "aws_iam_role_policy.client": {
+    "class": "draining",
+    "reason": "what a home credential may do: mount and write through an access point. Narrowed, a running workspace's next renewal mounts nothing.",
+    "remedy": "billet drain --wait on every workspace node, so no running workspace mounts a home while it changes"
+  },
+  "aws_iam_role_policy.control_plane": {
+    "class": "draining",
+    "reason": "the control plane's grant to make and prove owners' access points and mint their credentials. Without it every workspace start and renewal waits.",
+    "remedy": "billet drain --wait on every workspace node, so no running workspace mounts a home while it changes"
+  },
+  "aws_backup_vault.homes": {
+    "class": "destructive",
+    "reason": "the homes' recovery points. Replacing the vault loses every one of them."
+  },
+  "aws_backup_plan.homes": {
+    "class": "in_place",
+    "reason": "when the homes are backed up and how long a recovery point is kept. Nothing running depends on it."
+  },
+  "aws_backup_selection.homes": {
+    "class": "replacement",
+    "reason": "which file system the plan backs up. Replaced, no backup runs until it exists again; nothing running depends on it."
+  },
+  "aws_iam_role.backup": {
+    "class": "replacement",
+    "reason": "the role AWS Backup takes the homes' recovery points as. Nothing running depends on it."
+  },
+  "aws_iam_role_policy_attachment.backup": {
+    "class": "replacement",
+    "reason": "AWS Backup's own managed policy on that role. Nothing running depends on it."
   }
 }

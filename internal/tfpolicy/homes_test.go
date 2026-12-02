@@ -1,0 +1,135 @@
+package tfpolicy
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/junioryono/billet/internal/awspolicy"
+	"github.com/junioryono/billet/internal/efshome"
+)
+
+const homesPolicyDir = "../../terraform/modules/billet/modules/homes-efs/policy/"
+
+// The homes module's sentinels: uppercase, which no partition, region, account id, file
+// system id or role name the module substitutes can contain. The deny-only policy names
+// no ARN but the file system's, so it carries a real-looking placeholder ARN, which the
+// module replaces whole: efshome's builder takes only a well-formed one.
+const (
+	homesSentinelFS   = "arn:TFPARTITION:elasticfilesystem:TFREGION:TFACCOUNT:file-system/fs-TFFILESYSTEM"
+	homesSentinelRole = "arn:TFPARTITION:iam::TFACCOUNT:role/TFCLIENTROLE"
+	homesPlaceholder  = "arn:aws:elasticfilesystem:us-west-2:000000000000:file-system/fs-00000000000000000"
+)
+
+// homesRenderings are the homes module's committed policies, each as its generator makes
+// it: the control plane's grant, the client role's own, and the file system's.
+func homesRenderings(t *testing.T) map[string][]byte {
+	t.Helper()
+
+	render := func(p awspolicy.Policy, err error) []byte {
+		t.Helper()
+
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		body, err := p.JSON()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return append(body, '\n')
+	}
+
+	deny, err := efshome.DenyOnlyPolicy(homesPlaceholder)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return map[string][]byte{
+		"control-plane-homes-policy.json": render(awspolicy.Inputs{Partition: "TFPARTITION", NoCompute: true,
+			Homes: &awspolicy.Homes{FileSystemARN: homesSentinelFS, ClientRoleARN: homesSentinelRole}}.Build()),
+		"homes-client-policy.json": render(awspolicy.HomesClientPolicy(homesSentinelFS)),
+		"deny-only-policy.json":    append([]byte(deny), '\n'),
+	}
+}
+
+// THE HOMES MODULE GRANTS AND DENIES EXACTLY WHAT BILLET'S GENERATORS SAY: the control
+// plane's grant and the client role's are internal/awspolicy's, and the file system's
+// policy is the deny-only one internal/efshome builds and billet check judges.
+func TestTerraformHomesPoliciesMatchTheirGenerators(t *testing.T) {
+	for name, got := range homesRenderings(t) {
+		t.Run(name, func(t *testing.T) {
+			path := homesPolicyDir + name
+			if os.Getenv("UPDATE_TF_POLICY") == "1" {
+				if err := os.WriteFile(path, got, 0o644); err != nil {
+					t.Fatalf("write: %v", err)
+				}
+
+				return
+			}
+
+			want, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatalf("read %s: %v (regenerate with UPDATE_TF_POLICY=1)", path, err)
+			}
+
+			if !bytes.Equal(got, want) {
+				t.Errorf("the homes module's %s no longer matches its generator. If intended, regenerate with "+
+					"UPDATE_TF_POLICY=1 and review the diff.\nGot:\n%s", name, got)
+			}
+		})
+	}
+}
+
+// NONE OF THE HOMES' GRANTS DELETES OR LAUNCHES ANYTHING, and the file system's policy
+// allows nothing: an owner's home outlives their workspaces, and access is the client
+// role's, through one access point.
+func TestTheHomesPoliciesNeverDeleteAndTheFileSystemsNeverAllows(t *testing.T) {
+	for name := range homesRenderings(t) {
+		t.Run(name, func(t *testing.T) {
+			body, err := os.ReadFile(homesPolicyDir + name)
+			if err != nil {
+				t.Fatalf("read: %v (regenerate with UPDATE_TF_POLICY=1)", err)
+			}
+
+			var doc struct {
+				Statement []struct {
+					Sid    string
+					Effect string
+					Action any
+				}
+			}
+
+			if err := json.Unmarshal(body, &doc); err != nil {
+				t.Fatalf("parse: %v", err)
+			}
+
+			if len(doc.Statement) == 0 {
+				t.Fatal("the committed policy is empty, so the checks below prove nothing")
+			}
+
+			for _, s := range doc.Statement {
+				actions, err := json.Marshal(s.Action)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				if name == "deny-only-policy.json" {
+					if s.Effect != "Deny" {
+						t.Errorf("the file system's policy %s %ss", s.Sid, s.Effect)
+					}
+
+					continue
+				}
+
+				if lower := strings.ToLower(string(actions)); strings.Contains(lower, "delete") ||
+					strings.Contains(lower, "ec2:") {
+					t.Errorf("%s grants %s", s.Sid, actions)
+				}
+			}
+		})
+	}
+}

@@ -1,0 +1,31 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "BilletHomesAccessPoints",
+      "Effect": "Allow",
+      "Action": [
+        "elasticfilesystem:CreateAccessPoint",
+        "elasticfilesystem:DescribeAccessPoints",
+        "elasticfilesystem:DescribeFileSystemPolicy",
+        "elasticfilesystem:DescribeFileSystems",
+        "elasticfilesystem:DescribeMountTargets",
+        "elasticfilesystem:TagResource"
+      ],
+      "Resource": [
+        "arn:TFPARTITION:elasticfilesystem:TFREGION:TFACCOUNT:file-system/fs-TFFILESYSTEM",
+        "arn:TFPARTITION:elasticfilesystem:TFREGION:TFACCOUNT:access-point/*"
+      ]
+    },
+    {
+      "Sid": "BilletHomesMint",
+      "Effect": "Allow",
+      "Action": [
+        "sts:AssumeRole"
+      ],
+      "Resource": [
+        "arn:TFPARTITION:iam::TFACCOUNT:role/TFCLIENTROLE"
+      ]
+    }
+  ]
+}

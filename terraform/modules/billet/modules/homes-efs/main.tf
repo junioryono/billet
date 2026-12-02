@@ -1,0 +1,195 @@
+# Workspace owners' credential homes on EFS (#1176, #1184): one encrypted file system,
+# its mount targets, billet's deny-only file-system policy, the client role every
+# workspace's credential is minted from, and the control plane's grant to make each
+# owner's access point and mint.
+#
+# THE CONTROL PLANE MAKES EVERY ACCESS POINT, never this module: one per owner, with a
+# uid the ledger allocates, at that owner's first workspace. Terraform makes the place
+# they live and the policy that keeps them apart, and nothing that names an owner.
+#
+# BOTH POLICIES ARE THE GENERATOR'S, committed under policy/ and held equal to
+# internal/awspolicy and internal/efshome by internal/tfpolicy's drift test, so what the
+# module grants and what billet calls and checks cannot disagree.
+
+data "aws_partition" "this" {}
+
+data "aws_region" "this" {}
+
+data "aws_caller_identity" "this" {}
+
+locals {
+  partition = data.aws_partition.this.partition
+  region    = data.aws_region.this.region
+  account   = data.aws_caller_identity.this.account_id
+
+  tags = merge(var.tags, {
+    "sh.billet.module" = "terraform-aws-billet"
+    "Name"             = "${var.name}-homes"
+  })
+
+  # THE ROLE'S ARN, composed: the control plane's role is named, not made, here.
+  control_plane_role_arn = "arn:${local.partition}:iam::${local.account}:role/${var.control_plane_role_name}"
+  client_role_name       = "${var.name}-homes-client"
+
+  # The file-system ARN's placeholder is replaced WHOLE, before the partition, region
+  # and account sentinels are: the deny-only policy names no ARN but the file system's.
+  deny_only_policy = replace(file("${path.module}/policy/deny-only-policy.json"),
+    "arn:aws:elasticfilesystem:us-west-2:000000000000:file-system/fs-00000000000000000",
+  aws_efs_file_system.homes.arn)
+
+  client_policy = replace(replace(replace(replace(
+    file("${path.module}/policy/homes-client-policy.json"),
+    "fs-TFFILESYSTEM", aws_efs_file_system.homes.id),
+    "TFPARTITION", local.partition),
+    "TFREGION", local.region),
+  "TFACCOUNT", local.account)
+
+  control_plane_policy = replace(replace(replace(replace(replace(
+    file("${path.module}/policy/control-plane-homes-policy.json"),
+    "fs-TFFILESYSTEM", aws_efs_file_system.homes.id),
+    "TFCLIENTROLE", local.client_role_name),
+    "TFPARTITION", local.partition),
+    "TFREGION", local.region),
+  "TFACCOUNT", local.account)
+}
+
+resource "aws_efs_file_system" "homes" {
+  creation_token   = "${var.name}-homes"
+  encrypted        = true
+  kms_key_id       = var.kms_key_arn != "" ? var.kms_key_arn : null
+  performance_mode = "generalPurpose"
+  throughput_mode  = "elastic"
+
+  # OWNERS' HOMES OUTLIVE THE STACK. A `terraform destroy` that took them would remove
+  # every owner's agent configuration and conversations; an operator who means it
+  # removes this guard first.
+  lifecycle {
+    prevent_destroy = true
+  }
+
+  tags = local.tags
+}
+
+# DENIES ONLY: without TLS, without an access point, as root, not through a mount target,
+# and through EFS's own endpoints. Access is the client role's, through one access point
+# its credential's session policy names; a file system with no policy admits any client
+# that reaches a mount target (read 2026-12-02), which billet check refuses.
+resource "aws_efs_file_system_policy" "homes" {
+  file_system_id = aws_efs_file_system.homes.id
+  policy         = local.deny_only_policy
+}
+
+resource "aws_security_group" "homes" {
+  name        = "${var.name}-homes"
+  description = "NFS to the billet homes' mount targets, from the workspace nodes' tunnels alone."
+  vpc_id      = var.vpc_id
+  tags        = local.tags
+}
+
+resource "aws_vpc_security_group_ingress_rule" "homes_nfs" {
+  for_each = toset(var.client_cidrs)
+
+  security_group_id = aws_security_group.homes.id
+  description       = "NFS from a workspace node's tunnel."
+  ip_protocol       = "tcp"
+  from_port         = 2049
+  to_port           = 2049
+  cidr_ipv4         = each.value
+  tags              = local.tags
+}
+
+resource "aws_efs_mount_target" "homes" {
+  for_each = toset(var.subnet_ids)
+
+  file_system_id  = aws_efs_file_system.homes.id
+  subnet_id       = each.value
+  security_groups = [aws_security_group.homes.id]
+}
+
+# THE CLIENT ROLE, TRUSTING THE CONTROL PLANE'S ROLE ALONE: every workspace's credential
+# is minted from it under a session policy naming one owner's access point, so its own
+# wider grant (every access point of the file system) never leaves the control plane.
+resource "aws_iam_role" "client" {
+  name                 = local.client_role_name
+  max_session_duration = 3600
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Action    = "sts:AssumeRole"
+      Principal = { AWS = local.control_plane_role_arn }
+    }]
+  })
+  tags = local.tags
+}
+
+resource "aws_iam_role_policy" "client" {
+  name   = "${var.name}-homes-client"
+  role   = aws_iam_role.client.id
+  policy = local.client_policy
+}
+
+resource "aws_iam_role_policy" "control_plane" {
+  name   = "${var.name}-control-plane-homes"
+  role   = var.control_plane_role_name
+  policy = local.control_plane_policy
+}
+
+# A DAILY RECOVERY POINT OF EVERY OWNER'S HOME, kept backup_retention_days: an agent's
+# configuration and conversations are an owner's own work.
+resource "aws_backup_vault" "homes" {
+  count = var.backup ? 1 : 0
+
+  name        = "${var.name}-homes"
+  kms_key_arn = var.kms_key_arn != "" ? var.kms_key_arn : null
+  tags        = local.tags
+}
+
+resource "aws_backup_plan" "homes" {
+  count = var.backup ? 1 : 0
+
+  name = "${var.name}-homes"
+
+  rule {
+    rule_name         = "daily"
+    target_vault_name = aws_backup_vault.homes[0].name
+    schedule          = "cron(0 5 * * ? *)"
+
+    lifecycle {
+      delete_after = var.backup_retention_days
+    }
+  }
+
+  tags = local.tags
+}
+
+resource "aws_iam_role" "backup" {
+  count = var.backup ? 1 : 0
+
+  name = "${var.name}-homes-backup"
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Action    = "sts:AssumeRole"
+      Principal = { Service = "backup.${data.aws_partition.this.dns_suffix}" }
+    }]
+  })
+  tags = local.tags
+}
+
+resource "aws_iam_role_policy_attachment" "backup" {
+  count = var.backup ? 1 : 0
+
+  role       = aws_iam_role.backup[0].name
+  policy_arn = "arn:${local.partition}:iam::aws:policy/service-role/AWSBackupServiceRolePolicyForBackup"
+}
+
+resource "aws_backup_selection" "homes" {
+  count = var.backup ? 1 : 0
+
+  name         = "${var.name}-homes"
+  plan_id      = aws_backup_plan.homes[0].id
+  iam_role_arn = aws_iam_role.backup[0].arn
+  resources    = [aws_efs_file_system.homes.arn]
+}

@@ -91,6 +91,22 @@ module "fleet" {
   tags                          = var.tags
 }
 
+# OWNERS' HOMES, held by the co-located controller's role, which is the fleet's node
+# role: the control plane alone makes an access point and mints a credential.
+module "homes" {
+  source = "./modules/homes-efs"
+  count  = var.enable_homes ? 1 : 0
+
+  name                    = var.name
+  vpc_id                  = local.vpc_id
+  subnet_ids              = [local.subnet_id]
+  client_cidrs            = distinct(concat([local.vpc_cidr], var.homes_client_cidrs))
+  control_plane_role_name = module.fleet.node_role_name
+  kms_key_arn             = var.homes_kms_key_arn
+  backup_retention_days   = var.homes_backup_retention_days
+  tags                    = var.tags
+}
+
 module "control_plane" {
   source = "./modules/control-plane-ec2-sqlite"
 

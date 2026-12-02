@@ -172,6 +172,30 @@ variable "key_name" {
 
 # THE CACHE STORE. EBS carries encrypted block generations and S3 the fenced
 # pointer. Created only when enable_cache is true.
+variable "enable_homes" {
+  description = "Keep workspace owners' credential homes on EFS (#1176): an encrypted file system with billet's deny-only policy, a mount target in the deployment's subnet, the client role each workspace's credential is minted from, and the control plane's grant to make each owner's access point. Off, a deployment's homes are on its nodes' CephFS or none."
+  type        = bool
+  default     = false
+}
+
+variable "homes_client_cidrs" {
+  description = "Where workspace nodes' tunnels reach the homes' mount targets from, beside the VPC's own range: a WARP or cloudflared connector's range when nodes outside AWS arrive through one."
+  type        = list(string)
+  default     = []
+}
+
+variable "homes_kms_key_arn" {
+  description = "A customer-managed KMS key for the homes file system and its backups; empty uses EFS's and AWS Backup's own keys."
+  type        = string
+  default     = ""
+}
+
+variable "homes_backup_retention_days" {
+  description = "How many days each daily AWS Backup recovery point of the homes is kept."
+  type        = number
+  default     = 35
+}
+
 variable "enable_cache" {
   description = "Create the S3 cache bucket (and optional KMS key) an EBS-S3 site uses."
   type        = bool

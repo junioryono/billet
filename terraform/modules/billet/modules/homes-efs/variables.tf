@@ -1,0 +1,71 @@
+variable "name" {
+  description = "Prefix for every named resource this module creates."
+  type        = string
+
+  validation {
+    # THE ROOT'S EXACT RULE: this child is an exported entry point of its own.
+    condition     = can(regex("^[a-z][a-z0-9-]{1,30}$", var.name))
+    error_message = "name must be 2-31 lowercase letters, digits or hyphens starting with a letter."
+  }
+}
+
+variable "vpc_id" {
+  description = "The VPC the homes' mount targets and their security group live in. This child never creates a network."
+  type        = string
+}
+
+variable "subnet_ids" {
+  description = "One subnet in each Availability Zone the homes are mounted from: a mount target is made in each, and a node's tunnel tries them in turn."
+  type        = list(string)
+
+  validation {
+    condition     = length(var.subnet_ids) > 0 && length(var.subnet_ids) == length(distinct(var.subnet_ids))
+    error_message = "subnet_ids must name at least one subnet, each once."
+  }
+}
+
+variable "client_cidrs" {
+  description = "Where a workspace node's tunnel reaches the mount targets from, the only sources the security group admits NFS (TCP 2049) from: the VPC's own range, and a WARP or cloudflared connector's when nodes outside AWS arrive through one. Never 0.0.0.0/0."
+  type        = list(string)
+
+  validation {
+    condition = length(var.client_cidrs) > 0 && alltrue([
+      for c in var.client_cidrs : can(cidrnetmask(c)) && c != "0.0.0.0/0"
+    ])
+    error_message = "client_cidrs must name at least one IPv4 CIDR, and never 0.0.0.0/0."
+  }
+}
+
+variable "control_plane_role_name" {
+  description = "The role the control plane runs as: it is granted the homes' access points and may assume the client role, which trusts it alone. On the co-located topology it is the fleet's node role."
+  type        = string
+}
+
+variable "kms_key_arn" {
+  description = "A customer-managed KMS key to encrypt the file system with; empty uses EFS's own key. Either way the file system is encrypted at rest."
+  type        = string
+  default     = ""
+}
+
+variable "backup" {
+  description = "Back the homes up with AWS Backup, a daily recovery point kept for backup_retention_days."
+  type        = bool
+  default     = true
+}
+
+variable "backup_retention_days" {
+  description = "How many days each daily recovery point of the homes is kept."
+  type        = number
+  default     = 35
+
+  validation {
+    condition     = var.backup_retention_days >= 1
+    error_message = "backup_retention_days must be at least 1."
+  }
+}
+
+variable "tags" {
+  description = "Tags added to every resource this module creates."
+  type        = map(string)
+  default     = {}
+}
