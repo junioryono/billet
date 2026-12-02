@@ -1294,8 +1294,16 @@ func TestReconcileHandsARunningOpenGuestBackToTheResolver(t *testing.T) {
 		t.Fatalf("an open guest's removal names a list's objects, which fails whole:\n%s", script)
 	}
 
+	// ITS FILE STAYS WHILE IT RUNS, its claim on its interface (#1197), and goes once it
+	// has ended.
+	if _, err := h.readFile(guestKey); err != nil {
+		t.Fatalf("the file of an open guest still running was not kept: %v", err)
+	}
+
+	h.Reconcile(t.Context(), map[string]bool{})
+
 	if _, err := h.readFile(guestKey); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("its file was left: %v", err)
+		t.Fatalf("the file of an open guest that has ended was left: %v", err)
 	}
 }
 

@@ -560,3 +560,28 @@ func TestTheExclusionsHolderIsReadAsItWasWritten(t *testing.T) {
 		}
 	}
 }
+
+// AN OPEN GUEST'S CLAIM GOES WITH ITS DETACH (#1197): a file kept while it ran with nothing
+// of it booked is this node's own, and its detach removes it, owner or not.
+func TestADetachRemovesAnOpenGuestsKeptClaim(t *testing.T) {
+	t.Parallel()
+
+	for name, prepared := range map[string]bool{"an owner": true, "a node that never prepared": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			h := aHost(t, newFakeNft())
+			keepFile(t, h, aGuest(), Observe())
+
+			if prepared {
+				h.Prepare(t.Context())
+			}
+
+			h.Detach(t.Context(), guestKey)
+
+			if _, err := h.readFile(guestKey); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("a detached open guest's claim was kept: %v", err)
+			}
+		})
+	}
+}

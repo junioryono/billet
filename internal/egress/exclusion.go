@@ -146,7 +146,14 @@ func (e *exclusion) take(stateDir string, mayTakeOver func(previous string) erro
 		return errors.Join(fmt.Errorf("egress: take %s: %w", path, err), f.Close())
 	}
 
-	if prev, err := readHolderFile(HolderPath(path)); err != nil || prev.StateDir != stateDir {
+	// NO RECORD ONLY WHEN THERE IS NONE: one that cannot be read is could-not-tell, since
+	// it may name an owner whose guests still run.
+	prev, err := readHolderFile(HolderPath(path))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return errors.Join(fmt.Errorf("egress: read who held %s last: %w", path, err), f.Close())
+	}
+
+	if prev.StateDir != stateDir {
 		if err := mayTakeOver(prev.StateDir); err != nil {
 			return errors.Join(err, f.Close())
 		}
@@ -329,13 +336,22 @@ func lookAt(path string) (ExclusionState, error) {
 
 	if !held {
 		last, err := readHolderFile(HolderPath(path))
-		if err != nil {
+
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
 			last = Holder{}
+		case err != nil:
+			return ExclusionState{}, fmt.Errorf("egress: read who held %s last: %w", path, err)
 		}
 
 		// STILL FREE ONCE THE RECORD IS READ, or the record may be a new holder's.
-		if _, heldNow, err := lockedByAnyone(f); err != nil || heldNow {
-			return ExclusionState{}, fmt.Errorf("egress: %s was taken while it was looked at (%w)", path, err)
+		_, heldNow, err := lockedByAnyone(f)
+
+		switch {
+		case err != nil:
+			return ExclusionState{}, err
+		case heldNow:
+			return ExclusionState{}, fmt.Errorf("egress: %s was taken while it was looked at", path)
 		}
 
 		return ExclusionState{Last: last}, nil

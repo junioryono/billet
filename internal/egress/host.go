@@ -1617,6 +1617,12 @@ func (h *Host) Detach(ctx context.Context, key string) {
 	h.mu.Unlock()
 
 	if a == nil {
+		// AN OPEN GUEST'S CLAIM, kept while it ran with nothing of it booked, goes with it: the
+		// file is this node's own, whoever owns the tables.
+		if file, err := h.readFile(key); err == nil && !file.Listed && !unrestored {
+			h.removeFile(key)
+		}
+
 		// RULES THAT NEVER CAME BACK ARE STILL A JOB WITH A LIST: its report says it does not
 		// have the whole story, rather than saying nothing was watching.
 		if unrestored {
@@ -1954,8 +1960,14 @@ func (h *Host) reconcileOne(ctx context.Context, a *attached, running bool) {
 	case err == nil && file.Listed:
 		h.adopt(ctx, a, file)
 	case err == nil:
+		// AN OPEN GUEST STILL RUNNING has its rules handed back and keeps its file, its claim
+		// on its interface until it has ended, as a handover leaves it (#1197).
 		if h.takeFound(a) {
-			h.removeOrKeep(ctx, a)
+			if err := h.removeRules(ctx, a); err != nil {
+				h.log.Warn("could not remove the network rules an earlier process left", "guest", a.Key,
+					"error", err)
+				h.keepForLater(a)
+			}
 		}
 	case h.hasDenyChain(ctx, a):
 		h.log.Error("a running guest's network rules have no record of their policy, so it stays as "+

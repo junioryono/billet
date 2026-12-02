@@ -214,7 +214,10 @@ type sandboxNet struct {
 // made is what a Build has made, each recorded once it is made and taken down by name.
 type made struct {
 	netns, uplink, table, etc, leases, chroot bool
-	dnsmasq                                   *exec.Cmd
+	// uids says the jails' uid block is the one this sandbox derived from its tag, never
+	// an operator's, so teardown may end what runs under it.
+	uids    bool
+	dnsmasq *exec.Cmd
 	// ns is the namespace `ip netns add` made, by device and inode, read once it was made:
 	// what teardown judges processes by, and what the name must still pin to be removed.
 	ns syscall.Stat_t
@@ -253,9 +256,9 @@ func Build(t *testing.T) Sandbox {
 
 	// ITS OWN BLOCK OF JAIL UIDS, from its tag unless an operator named one, so what
 	// teardown ends by uid is this sandbox's.
-	uidMin := DefaultJailUIDMin + (int(raw[1]&0x3f)<<8|int(raw[2]))*DefaultJailUIDCount
+	uidMin, derived := DefaultJailUIDMin+(int(raw[1]&0x3f)<<8|int(raw[2]))*DefaultJailUIDCount, true
 	if os.Getenv(EnvJailUIDMin) != "" {
-		uidMin = jailUIDMin(t)
+		uidMin, derived = jailUIDMin(t), false
 	}
 
 	s := Sandbox{
@@ -268,7 +271,7 @@ func Build(t *testing.T) Sandbox {
 		inside:  fmt.Sprintf("198.19.%d.%d", raw[0], raw[1]&0xfc|2),
 		subnet:  fmt.Sprintf("10.250.%d", raw[2])}
 
-	var m made
+	m := made{uids: derived}
 
 	t.Cleanup(func() { teardown(t, s, n, &m) })
 
@@ -590,9 +593,12 @@ func endEveryProcessOf(ctx context.Context, t *testing.T, s Sandbox, m *made) bo
 			return true
 		}
 
+		// BY UID ONLY WITHIN THE BLOCK THIS SANDBOX DERIVED, AND ONLY FOR A JAILED VMM OF ITS
+		// OWN CHROOT BASE: the jailer gives that uid only to what it starts there, which its
+		// command line names (--chroot-base-dir), so another's process in the block is left.
 		var st syscall.Stat_t
-		if syscall.Stat(fmt.Sprintf("/proc/%d", pid), &st) == nil &&
-			int(st.Uid) >= s.JailUIDMin && int(st.Uid) < s.JailUIDMin+s.JailUIDCount {
+		if m.uids && syscall.Stat(fmt.Sprintf("/proc/%d", pid), &st) == nil &&
+			int(st.Uid) >= s.JailUIDMin && int(st.Uid) < s.JailUIDMin+s.JailUIDCount && jailedUnder(pid, s.ChrootBase) {
 			return true
 		}
 
@@ -652,6 +658,39 @@ func endEveryProcessOf(ctx context.Context, t *testing.T, s Sandbox, m *made) bo
 		case <-wait.C:
 		}
 	}
+}
+
+// jailedUnder says whether pid is a microVM, or its jailer, whose jail is under base: the
+// jailer's command line names base (--chroot-base-dir), and once it has exec'd the VMM,
+// pivoted into the jail so its root link need not show base, the VMM's --id names a jail
+// directory that is there under base. A production node's jails are under its own base.
+func jailedUnder(pid int, base string) bool {
+	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+	if err != nil {
+		return false
+	}
+
+	args := strings.Split(strings.TrimRight(string(raw), "\x00"), "\x00")
+
+	for i := 0; i+1 < len(args); i++ {
+		switch args[i] {
+		case "--chroot-base-dir":
+			if args[i+1] == base {
+				return true
+			}
+		case "--id":
+			id := args[i+1]
+			if id == "" || strings.ContainsAny(id, "/*?[") {
+				continue
+			}
+
+			if jails, err := filepath.Glob(filepath.Join(base, "*firecracker*", id)); err == nil && len(jails) > 0 {
+				return true
+			}
+		}
+	}
+
+	return false
 }
 
 // removeExclusionOf removes the egress exclusion a node in the namespace st names took,
