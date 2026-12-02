@@ -280,6 +280,14 @@ func TestAResumeIsTheAskersOwnConversationInItsOwnRepository(t *testing.T) {
 			got.AgentResume, got.Name, conversation)
 	}
 
+	// CLONED, AT THE REF IT WAS CREATED ON, BESIDE ITS TOKEN: the conversation goes on in its
+	// repository.
+	if got := lastStart(t, wire, nodeapi.CommandWorkspaceLaunch); got.Clone == nil || got.Clone.Ref != resumed.Ref ||
+		resumed.Ref == "" || !got.Deliveries.Has(nodeapi.DeliveryRepositoryToken) {
+		t.Fatalf("the resume's start carried clone %+v (ref %q) and a token %t; want its ref cloned beside one",
+			got.Clone, resumed.Ref, got.Deliveries.Has(nodeapi.DeliveryRepositoryToken))
+	}
+
 	// HELD TO ResumeWire AT ITS DISPATCH, whatever its body says: a process that registered
 	// older since the controller's read takes nothing.
 	wire.mu.Lock()
@@ -368,7 +376,7 @@ func TestAConversationKeptInAnotherBackendsHomeIsNotResumed(t *testing.T) {
 func TestAResumeIsNeverSentWhereItsAgentCannotBeTold(t *testing.T) {
 	t.Parallel()
 
-	ctl, a, wire := conversationController(t, &renamedAccess{})
+	ctl, a, wire, cfg := conversationControllerOf(t, &renamedAccess{})
 	ctx := t.Context()
 
 	first := createdWorkspace(t, ctl, a, "first")
@@ -475,14 +483,30 @@ func TestAResumeIsNeverSentWhereItsAgentCannotBeTold(t *testing.T) {
 		t.Fatalf("the taken start's compute is %s (%v), want launching", got.Phase, err)
 	}
 
+	// ITS HOST'S PROCESS OLDER, THEN NONE REGISTERED, while the deployment's network narrowed,
+	// which would end any other start: the resume is judged first, and held.
 	wire.mu.Lock()
 	wire.wires = map[string]int{ctlNode: nodeapi.VersionWorkspaceClone - 1}
 	wire.mu.Unlock()
+
+	cfg.Network.Egress = nil
 
 	stops := wire.count(nodeapi.CommandWorkspaceDestroy)
 	launches := wire.count(nodeapi.CommandWorkspaceLaunch)
 
 	passes(t, ctl, 2)
+
+	wire.mu.Lock()
+	wire.offline = map[string]bool{ctlNode: true}
+	wire.mu.Unlock()
+
+	passes(t, ctl, 2)
+
+	wire.mu.Lock()
+	wire.offline = nil
+	wire.mu.Unlock()
+
+	passes(t, ctl, 1)
 
 	if got := wire.count(nodeapi.CommandWorkspaceDestroy); got != stops {
 		t.Fatalf("a taken start was stopped through a process older than ResumeWire (%d destroys)", got-stops)
@@ -555,6 +579,85 @@ func TestAResumeWithoutATokenIsNeverStarted(t *testing.T) {
 
 	if got := wire.count(nodeapi.CommandWorkspaceLaunch); got != before+1 {
 		t.Fatalf("an ordinary create without a token was not sent (%d launches, %d before)", got, before)
+	}
+}
+
+// A RESUMED START OUTSTANDING UNDER A CONTROLLER WITH NO WORKSPACES CONFIGURATION (#1037):
+// one no host took is ended, saying its home is not given, and one a host took is held,
+// never stopped; the controller settles both and never fails for want of a home.
+func TestAResumedStartUnderNoConfigurationIsSettled(t *testing.T) {
+	t.Parallel()
+
+	ctl, a, wire := conversationController(t, &renamedAccess{})
+	ctx := t.Context()
+
+	first := createdWorkspace(t, ctl, a, "first")
+	passes(t, ctl, 2)
+	removeWorkspace(t, ctl, a, first.ID)
+
+	unconfigured, err := workspacectl.New(a, wire, nil, ctlDeployment, nil,
+		workspacectl.WithInterval(time.Hour, time.Nanosecond), workspacectl.WithWriteAccess(grantedAccess{}))
+	if err != nil {
+		t.Fatalf("workspacectl.New with no configuration: %v", err)
+	}
+
+	resume := func(name string) workspace.Workspace {
+		ws, err := ctl.Create(ctx, workspacectl.CreateRequest{Owner: "octocat", Name: name, By: "octocat",
+			GoldenID: first.GoldenID, OwnerID: provedOctocat.User, Resume: first.Conversation, Ref: "main"})
+		if err != nil {
+			t.Fatalf("Create resuming: %v", err)
+		}
+
+		return ws
+	}
+
+	settle := func() {
+		for range 2 {
+			if err := unconfigured.Pass(ctx); err != nil {
+				t.Logf("the pass reported: %v", err)
+			}
+		}
+	}
+
+	placed := resume("placed")
+	settle()
+
+	if cmp, err := a.WorkspaceCompute(ctx, placed.CurrentCompute); err != nil || cmp.Phase != workspace.PhaseRefused ||
+		!strings.Contains(cmp.Detail, "gives its workspaces none") {
+		t.Fatalf("the placed resume's compute is %s (%q, %v), want refused for its home", cmp.Phase, cmp.Detail, err)
+	}
+
+	for range 6 {
+		if workspaceRow(t, a, placed.ID).State.Terminal() {
+			break
+		}
+
+		passes(t, ctl, 1)
+	}
+
+	wire.mu.Lock()
+	wire.loseLaunch = true
+	wire.mu.Unlock()
+
+	taken := resume("taken")
+	passes(t, ctl, 1)
+
+	if got, err := a.WorkspaceCompute(ctx, taken.CurrentCompute); err != nil || got.Phase != workspace.PhaseLaunching {
+		t.Fatalf("the taken resume's compute is %s (%v), want launching", got.Phase, err)
+	}
+
+	stops := wire.count(nodeapi.CommandWorkspaceDestroy)
+	launches := wire.count(nodeapi.CommandWorkspaceLaunch)
+
+	settle()
+
+	if got := wire.count(nodeapi.CommandWorkspaceDestroy) + wire.count(nodeapi.CommandWorkspaceLaunch); got !=
+		stops+launches {
+		t.Fatalf("a taken resume was stopped or sent again by a controller with no configuration")
+	}
+
+	if got, err := a.WorkspaceCompute(ctx, taken.CurrentCompute); err != nil || got.Phase != workspace.PhaseLaunching {
+		t.Fatalf("the taken resume's compute is %s (%v), want it held launching", got.Phase, err)
 	}
 }
 

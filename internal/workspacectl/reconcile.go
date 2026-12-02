@@ -821,8 +821,7 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 
 	// A RESUMED CONVERSATION IS NEVER CONTINUED BESIDE NOTHING OF ITS REPOSITORY: a create
 	// that resumes one is cloned only beside a token, so one GitHub refused its owner is
-	// ended, saying why, while no host was handed it, and held once one was, as a start
-	// whose process went older is.
+	// ended, saying why.
 	if ws.ConversationResumed && ws.State == workspace.StateCreating && !proved {
 		return c.resumeWithoutClone(ctx, ws, cmp)
 	}
@@ -988,17 +987,25 @@ func (c *Controller) resumeOnlyWhereTold(ctx context.Context, ws workspace.Works
 	var why error
 
 	// NONE NEEDED MATCHES NONE GIVEN NEVER: a resume names its home.
-	if have := configuredHome(c.cfg.Homes); ws.ResumeHome == "" || have != ws.ResumeHome {
+	if have := configuredHome(homesOf(c.cfg)); ws.ResumeHome == "" || have != ws.ResumeHome {
 		why = fmt.Errorf("workspace %s resumes a conversation kept in a %s home, and this deployment now gives its "+
-			"workspaces %s", ws.ID, homeKind(ws.ResumeHome), homesGiven(c.cfg.Homes))
+			"workspaces %s", ws.ID, homeKind(ws.ResumeHome), homesGiven(homesOf(c.cfg)))
 
 		c.log.Warn("a resumed start's home is not the deployment's", "workspace", ws.ID, "needs", ws.ResumeHome,
-			"gives", configuredHome(c.cfg.Homes))
+			"gives", configuredHome(homesOf(c.cfg)))
 	}
 
 	if why == nil {
 		target, ok := c.wire.WorkspaceTargetOf(cmp.Node)
-		if !ok || target.Wire >= ResumeWire {
+
+		// A HOST WITH NO PROCESS REGISTERED holds a start it took, since nothing else may end
+		// it meanwhile, and the next process to register is judged when it does; one no host
+		// took is sent nothing anyway.
+		if !ok {
+			return cmp.Phase != workspace.PhasePlaced, nil
+		}
+
+		if target.Wire >= ResumeWire {
 			return false, nil
 		}
 
@@ -1022,23 +1029,13 @@ func (c *Controller) resumeOnlyWhereTold(ctx context.Context, ws workspace.Works
 	return true, nil
 }
 
-// resumeWithoutClone settles a resumed create's start that would carry no clone, since
-// GitHub gave its owner no repository token (#1037): ended while no host was handed it,
-// and held, said once, once one was, never stopped through a send.
+// resumeWithoutClone ends a resumed create's start that would carry no clone, since GitHub
+// gave its owner no repository token (#1037): refused while no host was handed it, and
+// stopped once one was, through a process resumeOnlyWhereTold has just read at
+// ResumeWire, which can let go of what it was given.
 func (c *Controller) resumeWithoutClone(ctx context.Context, ws workspace.Workspace, cmp workspace.Compute) error {
-	if cmp.Phase == workspace.PhasePlaced {
-		return c.endStart(ctx, cmp, fmt.Errorf("workspace %s resumes a conversation, and GitHub gave its owner no "+
-			"token for its repository, so its checkout could not be cloned for the conversation to go on in", ws.ID))
-	}
-
-	if !c.heldResumes[cmp.ID] {
-		c.heldResumes[cmp.ID] = true
-
-		c.log.Warn("a start that resumes a conversation, already handed to its host, is held until GitHub gives "+
-			"its owner a repository token", "workspace", ws.ID, "compute", cmp.ID)
-	}
-
-	return nil
+	return c.endStart(ctx, cmp, fmt.Errorf("workspace %s resumes a conversation, and GitHub gave its owner no "+
+		"token for its repository, so its checkout could not be cloned for the conversation to go on in", ws.ID))
 }
 
 // endStart ends a start that must not go ahead (a workspace whose recorded network the

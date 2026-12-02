@@ -339,6 +339,16 @@ func HomeIdentity(backend, region, fileSystem string) string {
 }
 
 // configuredHome is the home the deployment gives its workspaces now, empty for none.
+// homesOf is the homes cfg gives, none for a controller with no workspaces
+// configuration, which settles what is outstanding and starts nothing.
+func homesOf(cfg *config.WorkspacesConfig) *config.HomesConfig {
+	if cfg == nil {
+		return nil
+	}
+
+	return cfg.Homes
+}
+
 func configuredHome(h *config.HomesConfig) string {
 	switch {
 	case h == nil:
@@ -408,10 +418,10 @@ func (c *Requests) resumeFrom(ctx context.Context, req *CreateRequest) error {
 	switch {
 	case kept == nil:
 		return fmt.Errorf("%w: %w (workspace %s)", alloc.ErrWorkspaceRefused, ErrConversationNotKept, latest.Name)
-	case configuredHome(c.cfg.Homes) != kept.ConversationHome:
+	case configuredHome(homesOf(c.cfg)) != kept.ConversationHome:
 		return fmt.Errorf("%w: %w (it is kept in a %s home, and this deployment gives its workspaces %s)",
 			alloc.ErrWorkspaceRefused, ErrConversationElsewhere, homeKind(kept.ConversationHome),
-			homesGiven(c.cfg.Homes))
+			homesGiven(homesOf(c.cfg)))
 	}
 
 	newest := kept

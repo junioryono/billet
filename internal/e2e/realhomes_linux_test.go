@@ -776,7 +776,13 @@ func holdTerminal(t *testing.T, p provider.Provider, instance string, hold time.
 // keys is the one reader of the owner's terminal for every hold of a run: a read of a
 // terminal cannot be interrupted, so a hold that ended would otherwise keep a reader that
 // takes the next hold's first keystrokes and loses them on its closed stream.
-type keys struct{ typed chan []byte }
+type keys struct {
+	typed chan []byte
+
+	// pending is what a hold took after it ended, for the next.
+	mu      sync.Mutex
+	pending [][]byte
+}
 
 var (
 	ownerKeysOnce sync.Once
@@ -819,17 +825,39 @@ type heldKeys struct {
 }
 
 func (h *heldKeys) Read(p []byte) (int, error) {
-	// A READ BEGUN ONCE THE HOLD ENDED takes nothing, though a chunk waits for the next.
+	// A READ BEGUN ONCE THE HOLD ENDED takes nothing, and one begun before takes first what
+	// an ended hold left.
 	select {
 	case <-h.done:
 		return 0, io.EOF
 	default:
 	}
 
+	h.keys.mu.Lock()
+	if len(h.keys.pending) > 0 {
+		chunk := h.keys.pending[0]
+		h.keys.pending = h.keys.pending[1:]
+		h.keys.mu.Unlock()
+
+		return copy(p, chunk), nil
+	}
+	h.keys.mu.Unlock()
+
 	select {
 	case chunk, open := <-h.keys.typed:
 		if !open {
 			return 0, io.EOF
+		}
+
+		// A CHUNK TAKEN AS THE HOLD ENDED is the next hold's.
+		select {
+		case <-h.done:
+			h.keys.mu.Lock()
+			h.keys.pending = append(h.keys.pending, chunk)
+			h.keys.mu.Unlock()
+
+			return 0, io.EOF
+		default:
 		}
 
 		// A HOLD'S READ IS ONE CHUNK, read whole: a chunk longer than p is cut, as a

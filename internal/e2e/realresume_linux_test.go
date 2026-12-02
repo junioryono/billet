@@ -299,8 +299,8 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 	// counted and hashed in the guest, the path never carried through shell text.
 	held, status := shA.run(t, "set -o pipefail; f=$(find /var/lib/billet/home/claude/projects -name '"+
 		conversation+".jsonl') && [ \"$(printf '%s\\n' \"$f\" | wc -l)\" = 1 ] && n=$(wc -l <\"$f\") && "+
-		"head -n \"$n\" \"$f\" | grep -q -F -- '"+marker+"' && printf '%s %s\\n' \"$n\" "+
-		"\"$(head -n \"$n\" \"$f\" | sha256sum | cut -c1-64)\"")
+		"head -n \"$n\" \"$f\" | grep -F -- '"+marker+"' >/dev/null && "+
+		"d=$(head -n \"$n\" \"$f\" | sha256sum | cut -c1-64) && printf '%s %s\\n' \"$n\" \"$d\"")
 	heldLines, heldSum, cut := strings.Cut(strings.TrimSpace(held), " ")
 	if lines, err := strconv.Atoi(heldLines); status != "0" || !cut || err != nil || lines < 1 || len(heldSum) != 64 {
 		t.Fatalf("A's one transcript does not hold A's word %s (%s): %q", marker, status, held)
