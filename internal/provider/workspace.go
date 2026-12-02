@@ -428,6 +428,39 @@ type WorkspaceDialer interface {
 	DialWorkspace(ctx context.Context, instance string, port uint16) (net.Conn, error)
 }
 
+var (
+	// ErrCheckoutUnsaved is a removal refused because the workspace's guest, every write to
+	// its checkout held, reported work that is nowhere else: its VMM was not touched.
+	ErrCheckoutUnsaved = errors.New("provider: the workspace's checkout holds work that is nowhere else")
+	// ErrCheckoutUnread is a removal refused because what the workspace's checkout holds
+	// could not be read with its writes held (no VMM to ask, a guest that did not answer,
+	// could not freeze or answered what cannot be read): its VMM was not touched.
+	ErrCheckoutUnread = errors.New("provider: what the workspace's checkout holds could not be read")
+)
+
+// CheckoutKeeper is a backend that asks a running workspace's guest what its checkout
+// holds that is nowhere else, and carries out its owner's removal without discard only
+// on the guest's word that there is none (#1039, internal/guestcheckout).
+//
+// AN OPTIONAL CAPABILITY WHOSE ABSENCE REFUSES: a backend without it reads no checkout,
+// so every removal without discard of a workspace on it is refused as unread.
+type CheckoutKeeper interface {
+	// OpenCheckoutReport reaches instance's guest's checkout service, asks it for a
+	// report, which changes nothing, and answers the connection the guest's answer comes
+	// on, unread. Only a workspace's VMM proved unique and released is reached.
+	OpenCheckoutReport(ctx context.Context, instance string) (io.ReadWriteCloser, error)
+	// DestroySaved stops instance's VMM only once its guest, every write to its checkout
+	// held, reports the checkout saved, and signals it while the writes are still held:
+	// TeardownStopped and nil is a VMM proved gone on that report. ErrCheckoutUnsaved and
+	// ErrCheckoutUnread leave the VMM running and untouched; any other error is
+	// could-not-tell, the guest's writes let go and its VMM perhaps stopped.
+	DestroySaved(ctx context.Context, instance string) (Teardown, error)
+	// FinishSaved finishes the teardown of instance, whose VMM the caller proved stopped
+	// on a saved checkout, whatever of it is left: nil once nothing of it remains. A VMM
+	// it finds executing is never stopped, and is an error.
+	FinishSaved(ctx context.Context, instance string) error
+}
+
 // WorkspaceKeeper is a backend that serves what a running workspace's namespace
 // needs from the node process (its guest's DHCP), and is given what List found after
 // a restart so it can serve again what an earlier process did.
