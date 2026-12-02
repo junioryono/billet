@@ -343,3 +343,63 @@ func TestTheRingAsksTheServiceItChecked(t *testing.T) {
 		t.Errorf("the checked service was asked %d times, want once", len(service.bindings))
 	}
 }
+
+// MANY VALUES UNDER ONE KEY ASK ITS SERVICE ONCE, each opening for its own place and
+// none for another's; a second call asks again, since nothing of the key is kept.
+func TestValuesUnderOneKeyAskItsServiceOnce(t *testing.T) {
+	t.Parallel()
+
+	service := newService()
+	remoteID := "cccccccccccccccccccccccccccccccc"
+	ring, _ := remoteRing(sealing.Dir(t.TempDir()), remoteID, nil, service)
+	dk := dataKeyOf(remoteID)
+
+	wrapped, err := ring.WrapNewDataKey(t.Context(), dk)
+	if err != nil {
+		t.Fatalf("WrapNewDataKey: %v", err)
+	}
+
+	places := make([]sealing.ValuePlace, 0, 8)
+	sealed := make([]string, 0, 8)
+
+	for i := range 8 {
+		p := withField(2, "name-"+strconv.Itoa(i))
+
+		v, err := ring.SealValue(t.Context(), dk, wrapped, p, sealing.NewValue([]byte("v"+strconv.Itoa(i))))
+		if err != nil {
+			t.Fatalf("SealValue: %v", err)
+		}
+
+		places, sealed = append(places, p), append(sealed, v)
+	}
+
+	// THE LAST ONE MOVED to another's place opens for none.
+	places[7] = withField(2, "another")
+
+	before := len(service.bindings)
+
+	values, errs, err := ring.OpenValues(t.Context(), dk, wrapped, places, sealed)
+	if err != nil {
+		t.Fatalf("OpenValues: %v", err)
+	}
+
+	if asked := len(service.bindings) - before; asked != 1 {
+		t.Errorf("eight values under one key asked the service %d times, want once", asked)
+	}
+
+	for i := range 7 {
+		if errs[i] != nil || string(values[i].Reveal()) != "v"+strconv.Itoa(i) {
+			t.Errorf("value %d opened as %q, %v", i, values[i].Reveal(), errs[i])
+		}
+	}
+
+	if errs[7] == nil {
+		t.Error("a value moved to another's place opened")
+	}
+
+	if _, _, err := ring.OpenValues(t.Context(), dk, wrapped, places[:1], sealed[:1]); err != nil ||
+		len(service.bindings)-before != 2 {
+		t.Errorf("a second call asked the service %d times in all, %v; want twice: no key is kept",
+			len(service.bindings)-before, err)
+	}
+}

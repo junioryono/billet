@@ -555,7 +555,9 @@ func reap(cmd *exec.Cmd, deadline time.Time) (bool, error) {
 		return cmd.ProcessState != nil, err
 	case <-timer.C:
 		// THE WAITER GOES ON, and Drain waits for it: an op no kill reached still holds
-		// the token, and a process that exits before it is reaped never says so.
+		// the token. However it ends, its cleanup is never proved: its group is not asked
+		// after the reap, whose id is free by then, so Drain reports it.
+		gaveUp.Add(1)
 		supervisors.Add(1)
 
 		go func() {
@@ -597,10 +599,12 @@ func newHome() (*privateHome, error) {
 		return nil, fmt.Errorf("%w: a home for op", ErrOpNotRun)
 	}
 
-	// A PARENT NO OTHER USER CAN RENAME BILLET'S HOME IN: writable by no other user, or
-	// sticky, so the home made there is the one used and removed.
-	pfi, err := os.Lstat(parent)
-	if err != nil || !pfi.IsDir() || !trustedEntry(pfi, true) {
+	// A PARENT NO OTHER USER CAN RENAME BILLET'S HOME IN, NOR ANY DIRECTORY ABOVE IT:
+	// every one writable by no other user, or sticky, where no other user renames an
+	// entry it does not own, so the home made there is the one used and removed. Its
+	// links are resolved first, as macOS's /var is one.
+	if parent, err = filepath.EvalSymlinks(parent); err != nil ||
+		!trustedDirs(parent, func(string) bool { return true }) {
 		return nil, fmt.Errorf("%w: the temporary directory is one another user could replace op's home in",
 			ErrOpNotRun)
 	}
@@ -655,59 +659,70 @@ func (b *bounded) clear() {
 // checkOp refuses an op another user could have replaced. Its path must hold no link,
 // and is read from the root down, without following anything, each directory
 // checked before its entry is looked up: every entry must be no link, owned by root
-// or by this process's user, and writable by no other user, a directory writable by
-// others only when sticky (as /tmp is), where no other user can rename an entry it
-// does not own. A directory so checked is one no other user can change, so what each
-// name holds cannot change under the walk, nor after it: the path checked is the
-// path run. Anything it cannot read is refused.
-//
-// macOS's ACLs are not read (they are not readable without cgo), so a write an
-// administrator granted another user by an ACL is not seen.
+// or by this process's user, on a file system that keeps its owners, carrying no ACL
+// that allows anything, and writable by no other user, a directory above op's own
+// writable by others only when sticky (as /tmp is), where no other user can rename an
+// entry it does not own. A directory so checked is one no other user can change, so
+// what each name holds cannot change under the walk, nor after it: the path checked
+// is the path run. Anything it cannot read is refused.
 func checkOp(path string) error {
-	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/" {
 		return ErrUntrustedOp
+	}
+
+	// OP'S OWN DIRECTORY IS WRITABLE BY NO OTHER USER, sticky or not: a sticky one lets
+	// another user take op's name in the moment its owner replaces op, which an update
+	// does, between this check and the exec. A sticky directory higher up (/tmp) is
+	// accepted: the same opening there needs op's owner to remove or rename a directory
+	// of its own on the path, which no update of op does.
+	dir := filepath.Dir(path)
+	if !trustedDirs(dir, func(at string) bool { return at != dir }) {
+		return ErrUntrustedOp
+	}
+
+	// ONE NAME FOR THE FILE: a hard link another user made, in a directory they could
+	// create entries in, would carry root's file under their name.
+	fi, err := os.Lstat(path)
+	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !ownershipHonoured(path) || !noAllowingACL(path) ||
+		!fi.Mode().IsRegular() || fi.Mode().Perm()&0o111 == 0 || !trustedEntry(fi, false) || links(fi) != 1 {
+		return ErrUntrustedOp
+	}
+
+	return nil
+}
+
+// trustedDirs reports whether dir, an absolute path holding no link, and every
+// directory above it are directories no other user can change, read from the root
+// down without following anything: each owned by root or by this process's user, on a
+// file system that keeps its owners, carrying no ACL that allows anything, and
+// writable by no other user, or writable by others and sticky where sticky says.
+func trustedDirs(dir string, sticky func(at string) bool) bool {
+	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
+		return false
 	}
 
 	at := "/"
 
-	root, err := os.Lstat(at)
-	if err != nil || !root.IsDir() || !trustedEntry(root, true) {
-		return ErrUntrustedOp
+	parts := []string{}
+	if dir != "/" {
+		parts = strings.Split(strings.TrimPrefix(dir, "/"), "/")
 	}
 
-	parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
-
-	for i, part := range parts {
-		at = filepath.Join(at, part)
+	for i := -1; i < len(parts); i++ {
+		if i >= 0 {
+			at = filepath.Join(at, parts[i])
+		}
 
 		// OWNERS MEAN SOMETHING ONLY WHERE THE VOLUME KEEPS THEM, asked of every entry,
 		// since a directory on the way may be another volume's mount.
 		fi, err := os.Lstat(at)
-		if err != nil || fi.Mode()&os.ModeSymlink != 0 || !ownershipHonoured(at) {
-			return ErrUntrustedOp
-		}
-
-		if i < len(parts)-1 {
-			// OP'S OWN DIRECTORY IS WRITABLE BY NO OTHER USER, sticky or not: a sticky one lets
-			// another user take op's name in the moment its owner replaces op, which an update
-			// does, between this check and the exec. A sticky directory higher up (/tmp) is
-			// accepted: the same opening there needs op's owner to remove or rename a
-			// directory of its own on the path, which no update of op does.
-			if !fi.IsDir() || !trustedEntry(fi, i < len(parts)-2) {
-				return ErrUntrustedOp
-			}
-
-			continue
-		}
-
-		// ONE NAME FOR THE FILE: a hard link another user made, in a directory they
-		// could create entries in, would carry root's file under their name.
-		if !fi.Mode().IsRegular() || fi.Mode().Perm()&0o111 == 0 || !trustedEntry(fi, false) || links(fi) != 1 {
-			return ErrUntrustedOp
+		if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() || !ownershipHonoured(at) ||
+			!noAllowingACL(at) || !trustedEntry(fi, sticky(at)) {
+			return false
 		}
 	}
 
-	return nil
+	return true
 }
 
 // links is how many names fi has, zero when it cannot be read.

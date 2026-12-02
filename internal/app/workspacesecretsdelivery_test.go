@@ -1,9 +1,12 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -601,5 +604,83 @@ func TestASuccessorWhoseOwnerGitHubProvesSendsNoRemoval(t *testing.T) {
 		if set == nil || len(set.Entries) == 0 {
 			t.Errorf("a successor whose owner GitHub proves sent %v, want only the owner's set", set)
 		}
+	}
+}
+
+// AN OWNER GITHUB PROVED, THOUGH ITS TOKEN CAME BACK WITH ANOTHER GRANT, OWES NO REMOVAL
+// (#1008): a successor whose ledger records a refusal sends no empty set, and the
+// refusal is cleared at the proof, with no token delivered.
+func TestAnOwnerProvedThroughAScopeMismatchOwesNoRemoval(t *testing.T) {
+	t.Parallel()
+
+	f := secretsController(t)
+	ws := runningWorkspace(t, f.ctl, f.a)
+
+	if err := f.a.SetWorkspaceTokenRefusal(t.Context(), ws.ID, workspace.TokenNoWriteAccess); err != nil {
+		t.Fatal(err)
+	}
+
+	f.access.set(fmt.Errorf("%w: the token reaches every repository", github.ErrScopeMismatch))
+
+	successor, err := workspacectl.New(f.a, f.wire, &config.WorkspacesConfig{GoldenImages: []string{"img"},
+		Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{}}}}, ctlDeployment, nil,
+		workspacectl.WithInterval(time.Hour, time.Nanosecond), workspacectl.WithWriteAccess(f.access),
+		workspacectl.WithClock(f.clock.now), workspacectl.WithSecrets(f.sets))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	asked := len(f.wire.setsSent(nodeapi.CommandWorkspaceDeliver))
+
+	passes(t, successor, 2)
+
+	for _, set := range f.wire.setsSent(nodeapi.CommandWorkspaceDeliver)[asked:] {
+		if set != nil && len(set.Entries) == 0 {
+			t.Errorf("an owner proved through a scope mismatch was sent the empty set")
+		}
+	}
+
+	back, err := f.a.Workspace(t.Context(), ws.ID)
+	if err != nil || back.TokenRefusal != "" {
+		t.Errorf("the ledger still records %q after the owner was proved, %v; want it cleared at the proof",
+			back.TokenRefusal, err)
+	}
+}
+
+// A REFUSED OWNER'S REMOVAL NO NODE CAN CARRY IS SAID, AND STAYS OWED (#1008): a node
+// rolled back below the secrets' wire may still run a guest holding a set, which it
+// cannot be asked to clear, so the controller says so as an error rather than nothing.
+func TestARemovalAnOldNodeCannotCarryIsSaid(t *testing.T) {
+	t.Parallel()
+
+	f := secretsController(t)
+	ws := runningWorkspace(t, f.ctl, f.a)
+
+	f.wire.mu.Lock()
+	f.wire.wires = map[string]int{ctlNode: nodeapi.VersionWorkspaceSecrets - 1}
+	f.wire.mu.Unlock()
+
+	f.access.set(fmt.Errorf("github: proved acme/web: %w", github.ErrNoWriteAccess))
+
+	var logged bytes.Buffer
+
+	ctl, err := workspacectl.New(f.a, f.wire, &config.WorkspacesConfig{GoldenImages: []string{"img"},
+		Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{}}}}, ctlDeployment,
+		slog.New(slog.NewTextHandler(&logged, nil)), workspacectl.WithInterval(time.Hour, time.Nanosecond),
+		workspacectl.WithWriteAccess(f.access), workspacectl.WithClock(f.clock.now), workspacectl.WithSecrets(f.sets))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	passes(t, ctl, 1)
+
+	if !strings.Contains(logged.String(), "too old to be asked to remove its secrets") ||
+		!strings.Contains(logged.String(), "workspace="+ws.ID) {
+		t.Errorf("a refused owner on a node below the secrets' wire said nothing of its removal:\n%s", logged.String())
+	}
+
+	if got := f.wire.setsSent(nodeapi.CommandWorkspaceDeliver); slices.ContainsFunc(got,
+		func(s *nodeapi.SecretSet) bool { return s != nil }) {
+		t.Errorf("a node below the secrets' wire was sent a set: %v", got)
 	}
 }

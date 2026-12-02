@@ -16,7 +16,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -109,17 +108,31 @@ func (s *Store) Apply(set Set) Answer {
 		return Answer{Outcome: Refused, Reason: ReasonStore}
 	}
 
+	// NOTHING OF AN EARLIER SET REMAINS BESIDE THE ONE HELD before any answer is applied,
+	// the same set asked again included: what a wipe could not finish is overwritten
+	// again, and while any of it remains every set is refused, never answered as held.
+	if err := s.sweep(); err != nil {
+		s.Log.Warn("could not overwrite what an earlier set left", "error", err)
+
+		return Answer{Outcome: Refused, Reason: ReasonStore}
+	}
+
+	same := has && held.Same(set) && s.heldDigest() == digest(set)
+
 	switch {
-	case has && held.Newer(set):
+	case same:
+		// THE SAME SET ASKED AGAIN, its answer lost: held already, its links placed again.
+	case has && held.Newer(set) && len(set.Entries) > 0:
 		return Answer{Outcome: Superseded, Held: Set{Epoch: held.Epoch, Sequence: held.Sequence}}
-	case has && held.Same(set) && s.heldDigest() != digest(set):
+	case has && held.Same(set) && len(set.Entries) > 0:
 		// THE SAME IDENTITY, OTHER CONTENTS: a controller numbering from a ledger restored
 		// behind this guest. Never answered as held: refused, so the controller asks again
 		// with the next number.
 		return Answer{Outcome: Refused, Reason: ReasonConflict}
-	case has && held.Same(set):
-		// THE SAME SET ASKED AGAIN, its answer lost: held already, its links placed again.
 	default:
+		// THE EMPTY SET IS TAKEN WHATEVER ITS NUMBER: clearing a guest is never the wrong
+		// side, and a controller numbering from a ledger restored behind it could otherwise
+		// never withdraw what it holds. It holds the empty set's number after.
 		if err := s.write(set); err != nil {
 			s.Log.Warn("could not hold the set", "error", err, "set", set)
 
@@ -280,19 +293,6 @@ func (s *Store) identity() (Set, bool, error) {
 // one overwritten and removed.
 func (s *Store) write(set Set) error {
 	next := filepath.Join(s.Root, nextName)
-
-	// WHAT AN EARLIER WIPE LEFT is overwritten again, and never blocks this set: one that
-	// still cannot be is moved aside under a name of its own, and said.
-	s.wipeAside()
-
-	if err := wipe(next); err != nil {
-		aside := filepath.Join(s.Root, asideName+strconv.FormatInt(time.Now().UnixNano(), 10))
-		if rerr := os.Rename(next, aside); rerr != nil {
-			return errors.Join(err, rerr)
-		}
-
-		s.Log.Warn("could not overwrite a set; it is moved aside and overwritten again later", "error", err)
-	}
 
 	if err := os.Mkdir(next, 0o711); err != nil {
 		return fmt.Errorf("guestsecrets: make the next set: %w", err)
@@ -479,6 +479,12 @@ func wipe(dir string) error {
 		return errors.New("guestsecrets: a set to overwrite is not a directory")
 	}
 
+	// ROOT'S ALONE BEFORE ANYTHING ELSE: no value in it is opened by its path again, so a
+	// wipe that cannot finish leaves nothing the workspace user can newly read.
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return fmt.Errorf("guestsecrets: close a set to overwrite: %w", err)
+	}
+
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return fmt.Errorf("guestsecrets: open a set to overwrite: %w", err)
@@ -555,24 +561,24 @@ const maxWiped = max(workspacesecret.MaxFileValue, workspacesecret.MaxEnvironmen
 // asideName prefixes a set an earlier wipe could not finish, moved aside.
 const asideName = "aside."
 
-// wipeAside overwrites and removes every set moved aside, saying what it still cannot.
-func (s *Store) wipeAside() {
+// sweep overwrites and removes every set the store holds beside the one held: the next
+// set a failed write left, the old one a move left, and any moved aside by an earlier
+// billet. An error is something that remains.
+func (s *Store) sweep() error {
 	entries, err := os.ReadDir(s.Root)
 	if err != nil {
-		s.Log.Warn("could not read the store for sets moved aside", "error", err)
-
-		return
+		return fmt.Errorf("guestsecrets: read the store: %w", err)
 	}
+
+	var errs []error
 
 	for _, e := range entries {
-		if !strings.HasPrefix(e.Name(), asideName) {
-			continue
-		}
-
-		if err := wipe(filepath.Join(s.Root, e.Name())); err != nil {
-			s.Log.Warn("could not overwrite a set moved aside", "error", err)
+		if name := e.Name(); name == nextName || name == oldName || strings.HasPrefix(name, asideName) {
+			errs = append(errs, wipe(filepath.Join(s.Root, name)))
 		}
 	}
+
+	return errors.Join(errs...)
 }
 
 // readSmall reads a file of the store's own, refusing one past most bytes.
@@ -1054,7 +1060,7 @@ func (s *Store) exclude(checkout string, rels []string) error {
 		return fmt.Errorf("read .git/info/exclude: %w", err)
 	}
 
-	out := withBlock(string(raw), rels)
+	out := withBlock(string(raw), append(rels, s.stillStanding(root, string(raw), rels)...))
 	if out == string(raw) {
 		return nil
 	}
@@ -1068,6 +1074,105 @@ func (s *Store) exclude(checkout string, rels []string) error {
 	}
 
 	return nil
+}
+
+// stillStanding is every path the block in text lists that rels no longer does, and at
+// which something other than billet's own link stands, or might: most often the value
+// an editor saved over a link in plaintext, which `git add -A` must not take once its
+// secret is withdrawn. A path where nothing stands, or only billet's link, leaves the
+// block; the owner removes the file to remove the line. Bounded as a set is.
+func (s *Store) stillStanding(checkout int, text string, rels []string) []string {
+	var out []string
+
+	for _, rel := range blockRels(text) {
+		if len(out) >= workspacesecret.MaxEntries {
+			break
+		}
+
+		if slices.Contains(rels, rel) || slices.Contains(out, rel) {
+			continue
+		}
+
+		if s.standsOther(checkout, rel) {
+			out = append(out, rel)
+		}
+	}
+
+	return out
+}
+
+// standsOther reports whether something other than billet's link stands at rel beneath
+// the checkout, or might: anything it cannot read says yes.
+func (s *Store) standsOther(checkout int, rel string) bool {
+	dir, base := filepath.Split(rel)
+
+	parent := checkout
+	if dir != "" {
+		fd, err := unix.Openat2(checkout, strings.TrimSuffix(dir, "/"), &unix.OpenHow{
+			Flags: unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC, Resolve: beneath,
+		})
+		if errors.Is(err, unix.ENOENT) {
+			return false
+		}
+
+		if err != nil {
+			return true
+		}
+		defer unix.Close(fd)
+
+		parent = fd
+	}
+
+	ours, present := isLinkTo(parent, base, s.target(fileID(workspacesecret.RootCheckout, rel)))
+
+	return present && !ours
+}
+
+// blockRels is the paths the block in text lists, as their patterns were written.
+func blockRels(text string) []string {
+	begin := strings.Index(text, excludeBegin)
+	if begin < 0 {
+		return nil
+	}
+
+	body := text[begin+len(excludeBegin):]
+
+	end := strings.Index(body, excludeEnd)
+	if end < 0 {
+		return nil
+	}
+
+	var out []string
+
+	for line := range strings.Lines(body[:end]) {
+		pattern, ok := strings.CutPrefix(strings.TrimSuffix(line, "\n"), "/")
+		if !ok || pattern == "" {
+			continue
+		}
+
+		var b strings.Builder
+
+		escaped := false
+
+		for _, r := range pattern {
+			if r == '\\' && !escaped {
+				escaped = true
+
+				continue
+			}
+
+			escaped = false
+
+			b.WriteRune(r)
+		}
+
+		if p, err := workspacesecret.ParsePath(b.String()); err == nil && p.Root == workspacesecret.RootCheckout &&
+			p.Rel == b.String() {
+			out = append(out, b.String())
+		}
+	}
+
+	return out
 }
 
 // withBlock is text with billet's block replaced by one listing rels, or removed when
