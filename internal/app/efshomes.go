@@ -548,19 +548,36 @@ func (h *EFSHomes) listJudged(ctx context.Context) ([]efshome.AccessPoint, error
 
 	checkUID, _, err := h.ledger.ReadEFSHomeUID(ctx, 0, 0)
 	if err != nil {
+		// A LISTING NOT JUDGED IS NOT ONE THAT AGREES: the proof goes with it.
+		h.dropProof()
+
 		return nil, err
 	}
 
 	if errs := JudgeEFSAccessPoints(aps, h.deployment, h.cfg.FileSystemID, checkUID); len(errs) > 0 {
-		h.mu.Lock()
-		h.proved = efsProof{}
-		h.mu.Unlock()
+		h.dropProof()
 
 		return nil, fmt.Errorf("%d access points are no home of this deployment's: %w", len(errs),
 			errors.Join(errs[:min(len(errs), 5)]...))
 	}
 
 	return aps, nil
+}
+
+// dropProof forgets the file system's proof, so the next mint proves it again.
+func (h *EFSHomes) dropProof() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	h.proved = efsProof{}
+}
+
+// Current says whether the file system is still proved, proving it again past its life: a
+// home made for a start and sent again later is sent only while it is.
+func (h *EFSHomes) Current(ctx context.Context) error {
+	_, err := h.proveFileSystem(ctx)
+
+	return err
 }
 
 // uidFreeHere refuses an owner's uid that an access point on the file system not made
@@ -767,7 +784,7 @@ func (h *EFSHomes) byClientToken(ctx context.Context, token, named string) (efsh
 		return efshome.AccessPoint{ID: named}, nil
 	}
 
-	aps, err := h.efs.AccessPoints(ctx, h.cfg.FileSystemID)
+	aps, err := h.listJudged(ctx)
 	if err != nil {
 		return efshome.AccessPoint{}, err
 	}
@@ -792,6 +809,9 @@ func (CephFSHomes) Backend() string { return config.HomesCephFS }
 
 // RenewAfter is zero: a cephfs home's key does not lapse.
 func (CephFSHomes) RenewAfter() time.Duration { return 0 }
+
+// Current is always nil: nothing of a cephfs home is proved on the control plane.
+func (CephFSHomes) Current(context.Context) error { return nil }
 
 // Named is ws's owner's cephfs home, by GitHub's ids, as a destroy names it.
 func (CephFSHomes) Named(_ context.Context, ws workspace.Workspace) (nodeapi.HomeDelivery, bool, error) {

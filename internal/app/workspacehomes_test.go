@@ -30,6 +30,13 @@ func (f *fakeHomes) Backend() string { return config.HomesEFS }
 
 func (f *fakeHomes) RenewAfter() time.Duration { return f.renew }
 
+func (f *fakeHomes) Current(context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return f.err
+}
+
 func (f *fakeHomes) Named(_ context.Context, ws workspace.Workspace) (nodeapi.HomeDelivery, bool, error) {
 	return nodeapi.HomeDelivery{Backend: config.HomesEFS, Owner: nodeapi.HomeOwner{Org: 42, User: 7},
 		EFS: &nodeapi.EFSHomeDelivery{FileSystem: "fs-0123456789abcdef0", Region: "us-west-2",
@@ -478,5 +485,32 @@ func TestAResumeWhoseHomeIsRefusedWaitsAndKeepsItsGeneration(t *testing.T) {
 
 	if got := wire.homesSent(nodeapi.CommandWorkspaceResume); len(got) != 1 {
 		t.Fatalf("once its home could be made, %d resumes carried one, want the one", len(got))
+	}
+}
+
+// A HOME MADE FOR A START THAT WAS NOT ATTEMPTED IS SENT AGAIN ONLY WHILE WHAT IT WAS MADE
+// ON STILL HOLDS: once the backend says it no longer does, the start waits and sends nothing.
+func TestAnUnattemptedStartsHomeIsSentAgainOnlyWhileItStillHolds(t *testing.T) {
+	t.Parallel()
+
+	ctl, wire, homes, _, a := homesController(t, 30*time.Minute)
+
+	wire.mu.Lock()
+	wire.unattempted = true
+	wire.mu.Unlock()
+
+	createdWorkspace(t, ctl, a, "again")
+	passes(t, ctl, 1)
+
+	sent := wire.count(nodeapi.CommandWorkspaceLaunch)
+	if sent == 0 {
+		t.Fatal("no start was sent")
+	}
+
+	homes.fail(errors.New("the file system is no longer proved"))
+	passes(t, ctl, 3)
+
+	if n := wire.count(nodeapi.CommandWorkspaceLaunch); n != sent {
+		t.Errorf("%d starts sent on a home whose file system is no longer proved", n-sent)
 	}
 }

@@ -32,6 +32,9 @@ type Homes interface {
 	// RenewAfter is how long after its delivery a home is made and delivered again: an EFS
 	// credential's, zero for a home that never lapses.
 	RenewAfter() time.Duration
+	// Current is nil while what a home made earlier rests on still holds (an EFS file
+	// system's proof), so a home made for a start may be sent again; an error holds it.
+	Current(ctx context.Context) error
 	// Named is ws's home as a destroy names it, with no credential: its backend, its owner
 	// and, for EFS, its access point, so its node lets go of what it attached. ok false is a
 	// workspace never given one (an owner not recorded by GitHub's ids, or no access point
@@ -159,6 +162,21 @@ func (c *Controller) startHome(ctx context.Context, ws workspace.Workspace, cmp 
 	// keeps going undelivered does not mint every pass; and it spends nothing of the pass.
 	if cached, ok := c.startHomes[cmp.ID]; ok && c.homes.RenewAfter() > 0 &&
 		made.Before(cached.made.Add(min(homeStartCache, c.homes.RenewAfter()/2))) {
+		// ONLY WHILE WHAT IT WAS MADE ON STILL HOLDS: a file system no longer proved holds
+		// the start, and the home is made again once it is.
+		checkCtx, cancel := context.WithTimeout(ctx, homeMakeBound)
+		err := c.homes.Current(checkCtx)
+
+		cancel()
+
+		if err != nil {
+			delete(c.startHomes, cmp.ID)
+			c.log.Warn("a workspace's start waits: what its home was made on no longer holds", "workspace",
+				ws.ID, "compute", cmp.ID, "error", err)
+
+			return nil, time.Time{}, false, nil
+		}
+
 		home := cached.home
 
 		return &nodeapi.WorkspaceDelivery{Kind: nodeapi.DeliveryHome, Home: &home}, cached.made, true, nil
