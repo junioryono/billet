@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/app"
 	"github.com/junioryono/billet/internal/awscreds"
 	"github.com/junioryono/billet/internal/awsefs"
@@ -14,6 +15,7 @@ import (
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/efshome"
+	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/state"
 )
 
@@ -67,24 +69,162 @@ func checkEFSHomes(ctx context.Context, env cli.Env, cfg *config.Config, uids ef
 		deployment = ""
 	}
 
-	// THE CHECK ACCESS POINT'S UID AS THE LEDGER RECORDED IT, which every mint holds it to.
-	checkUID, _, err := uids.ReadEFSHomeUID(ctx, 0, 0)
-	if err != nil {
-		return fmt.Errorf("server.workspaces.homes.efs: could not read the check access point's uid: %w", err)
+	targets, reportErr := reportEFSHomes(ctx, env, e, deployment, skipNetwork,
+		awsefs.New(e.Region, e.EFSEndpoint, creds, nil), awssts.New(e.Region, e.STSEndpoint, creds, nil))
+
+	// THE NODES' TUNNELS ARE REPORTED, NEVER REFUSED, as a backup's age is: they are the
+	// fleet's state, not this control plane's, and only its own running controller asks
+	// them again. A check that refused them would refuse the converge that upgrades the
+	// plane before its nodes, and the one that starts a controller stopped long enough for
+	// every answer to age. Neither of its two answers is ever "reached".
+	notReached, unchecked := checkEFSHomeProbes(ctx, env, e.FileSystemID, targets, uids)
+
+	// TWO ANSWERS, NEVER ONE: a target a node did not reach, and a node whose tunnel could
+	// not be told (no answer, an old one, an older wire, a row that does not read).
+	if notReached != nil {
+		fmt.Fprintf(env.Stdout, "         NOT REACHED: %v\n", notReached)
 	}
 
-	return reportEFSHomes(ctx, env, e, deployment, checkUID, skipNetwork,
-		awsefs.New(e.Region, e.EFSEndpoint, creds, nil), awssts.New(e.Region, e.STSEndpoint, creds, nil))
+	if unchecked != nil {
+		fmt.Fprintf(env.Stdout, "         UNCHECKED: %v\n", unchecked)
+	}
+
+	if notReached != nil || unchecked != nil {
+		fmt.Fprintln(env.Stdout, "         (reported, not refused: the running controller asks each node again "+
+			"every ten minutes and at each registration)")
+	}
+
+	return reportErr
 }
 
-// efsUIDs reads a uid the ledger recorded: the allocator, or a test's.
+// checkEFSHomeProbes reads the nodes' tunnels from the ledger alone, which maintenance does
+// not take away, and judges them: what no node reached, and what could not be told.
+func checkEFSHomeProbes(ctx context.Context, env cli.Env, fileSystem string, targets []string, uids efsUIDs,
+) (error, error) {
+	nodes, err := uids.WorkspaceNodes(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("could not list the nodes that run workspaces, whose tunnels are judged: %w", err)
+	}
+
+	probes, err := uids.EFSHomeProbes(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("could not read the nodes' tunnel probes: %w", err)
+	}
+
+	return reportEFSHomeProbes(env, fileSystem, targets, nodes, probes, time.Now())
+}
+
+// efsUIDs reads what the ledger recorded of the EFS homes: the allocator, or a test's.
 type efsUIDs interface {
-	ReadEFSHomeUID(ctx context.Context, org, user int64) (int64, bool, error)
+	WorkspaceNodes(ctx context.Context) ([]alloc.WorkspaceNode, error)
+	EFSHomeProbes(ctx context.Context) ([]alloc.EFSHomeProbe, error)
 }
 
-func reportEFSHomes(ctx context.Context, env cli.Env, e config.EFSHomesConfig, deployment string, checkUID int64,
-	skipNetwork bool, efs efsHomesAPI, sts efshome.Assumer,
-) error {
+// reportEFSHomeProbes judges each node that runs workspaces by its last probe of the EFS
+// homes (#1184) through app.JudgeEFSTunnel, the rule the control plane's gauge reads too,
+// and holds the answer to every mount target EFS lists now. A target a node did not reach
+// is notReached; a node whose tunnel could not be told, or whose answer did not ask a
+// target EFS lists now, is unchecked, never reached. targets is the mount targets EFS
+// lists now, nil when they were not read (maintenance, or a failed read already reported).
+//
+// "REACHED OVER TLS", NEVER MORE: an NFS NULL call answers before any operation is
+// authorised, so whether the tunnel's credential would be refused on another owner's
+// access point is not what a probe shows.
+func reportEFSHomeProbes(env cli.Env, fileSystem string, targets []string, nodes []alloc.WorkspaceNode,
+	probes []alloc.EFSHomeProbe, now time.Time,
+) (error, error) {
+	byNode := map[string]alloc.EFSHomeProbe{}
+
+	for _, p := range probes {
+		byNode[p.Node] = p
+	}
+
+	var (
+		errs    []error
+		unknown []error
+		asked   int
+	)
+
+	for _, n := range nodes {
+		if !n.Runs {
+			continue
+		}
+
+		asked++
+
+		p, answered := byNode[n.Name]
+
+		v := app.JudgeEFSTunnel(n, p, answered, fileSystem, now)
+		if v.Unchecked != "" {
+			unknown = append(unknown, fmt.Errorf("node %s: %s", n.Name, v.Unchecked))
+
+			continue
+		}
+
+		failed := len(v.NotReached) > 0
+
+		for _, t := range v.NotReached {
+			errs = append(errs, fmt.Errorf("node %s did not reach mount target %s: %s", n.Name, t.Target,
+				probeMeaning(t.Outcome)))
+		}
+
+		named := map[string]bool{}
+
+		var reached []string
+
+		for _, t := range v.Reached {
+			named[t.Target.String()] = true
+			reached = append(reached, t.Target.String())
+		}
+
+		for _, t := range v.NotReached {
+			named[t.Target.String()] = true
+		}
+
+		// EVERY MOUNT TARGET EFS LISTS NOW: one added since the answer was never asked.
+		for _, t := range targets {
+			if !named[t] {
+				failed = true
+
+				unknown = append(unknown, fmt.Errorf("node %s's last answer did not ask mount target %s, so "+
+					"whether it reaches it could not be told", n.Name, t))
+			}
+		}
+
+		if !failed {
+			fmt.Fprintf(env.Stdout, "         node %s reached %s over TLS, %s ago\n", n.Name,
+				strings.Join(reached, ", "), max(now.Sub(p.ProbedAt), 0).Round(time.Second))
+		}
+	}
+
+	if asked == 0 {
+		fmt.Fprintln(env.Stdout, "         no node runs workspaces yet, so no tunnel has been probed")
+	}
+
+	return errors.Join(errs...), errors.Join(unknown...)
+}
+
+// probeMeaning is a mount target's outcome in an operator's words.
+func probeMeaning(outcome string) string {
+	switch outcome {
+	case nodeapi.ProbeUnreachable:
+		return "no TCP connection to port 2049 (a route, a security group, or a connector's range)"
+	case nodeapi.ProbeTLS:
+		return "its TLS handshake failed (its name, Amazon's roots, or the client certificate)"
+	case nodeapi.ProbeRefused:
+		return "it refused the NFS NULL call"
+	case nodeapi.ProbeTimeout:
+		return "it did not answer within the probe's bound"
+	default:
+		return "an outcome billet does not define"
+	}
+}
+
+// reportEFSHomes judges the file system as every mint does, and answers the mount targets
+// EFS listed, nil when they were not read.
+func reportEFSHomes(ctx context.Context, env cli.Env, e config.EFSHomesConfig, deployment string, skipNetwork bool,
+	efs efsHomesAPI, sts efshome.Assumer,
+) ([]string, error) {
 	uids := e.EffectiveUIDs()
 
 	fmt.Fprintf(env.Stdout, "homes    efs %s in %s, owners' uids from %d to %d\n", e.FileSystemID, e.Region,
@@ -93,7 +233,7 @@ func reportEFSHomes(ctx context.Context, env cli.Env, e config.EFSHomesConfig, d
 	if skipNetwork {
 		fmt.Fprintln(env.Stdout, "         (the file system is not asked during maintenance)")
 
-		return nil
+		return nil, nil
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
@@ -101,7 +241,7 @@ func reportEFSHomes(ctx context.Context, env cli.Env, e config.EFSHomesConfig, d
 
 	fs, err := efs.DescribeFileSystem(ctx, e.FileSystemID)
 	if err != nil {
-		return fmt.Errorf("server.workspaces.homes.efs: could not read %s: %w", e.FileSystemID, err)
+		return nil, fmt.Errorf("server.workspaces.homes.efs: could not read %s: %w", e.FileSystemID, err)
 	}
 
 	policy, policyErr := efs.FileSystemPolicy(ctx, e.FileSystemID)
@@ -114,8 +254,10 @@ func reportEFSHomes(ctx context.Context, env cli.Env, e config.EFSHomesConfig, d
 	}
 
 	if len(errs) > 0 && errors.Is(errs[0], app.ErrEFSNoOwnARN) {
-		return fmt.Errorf("server.workspaces.homes.efs: %w", errs[0])
+		return nil, fmt.Errorf("server.workspaces.homes.efs: %w", errs[0])
 	}
+
+	var targets []string
 
 	if mts, err := efs.MountTargets(ctx, e.FileSystemID); err != nil {
 		errs = append(errs, fmt.Errorf("could not list %s's mount targets: %w", e.FileSystemID, err))
@@ -123,6 +265,7 @@ func reportEFSHomes(ctx context.Context, env cli.Env, e config.EFSHomesConfig, d
 		errs = append(errs, fmt.Errorf("%s has no available mount target with an IPv4 address, so no node could "+
 			"mount a home", e.FileSystemID))
 	} else {
+		targets = up
 		fmt.Fprintf(env.Stdout, "         mount targets %s\n", strings.Join(up, ", "))
 	}
 
@@ -130,7 +273,7 @@ func reportEFSHomes(ctx context.Context, env cli.Env, e config.EFSHomesConfig, d
 		errs = append(errs, fmt.Errorf("could not list %s's access points: %w", e.FileSystemID, err))
 	} else {
 		// EVERY ACCESS POINT A HOME OF ONE DEPLOYMENT, AS EVERY MINT REQUIRES.
-		errs = append(errs, app.JudgeEFSAccessPoints(aps, deployment, e.FileSystemID, checkUID)...)
+		errs = append(errs, app.JudgeEFSAccessPoints(aps, deployment, e.FileSystemID)...)
 
 		fmt.Fprintf(env.Stdout, "         %d access points of EFS's %d a file system\n", len(aps),
 			efsAccessPointLimit)
@@ -147,9 +290,9 @@ func reportEFSHomes(ctx context.Context, env cli.Env, e config.EFSHomesConfig, d
 	}
 
 	if err := errors.Join(errs...); err != nil {
-		return fmt.Errorf("server.workspaces.homes.efs: this control plane cannot prove an owner's home would be "+
-			"confined to them: %w", err)
+		return targets, fmt.Errorf("server.workspaces.homes.efs: this control plane cannot prove an owner's home "+
+			"would be confined to them: %w", err)
 	}
 
-	return nil
+	return targets, nil
 }
