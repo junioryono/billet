@@ -81,10 +81,10 @@ func (q *Queries) InsertBrowserContext(ctx context.Context, arg InsertBrowserCon
 
 const insertBrowserContextVersion = `-- name: InsertBrowserContextVersion :exec
 INSERT INTO browser_context_versions
-   (id, context_id, session_id, state, golden_id, chrome, identity, object_key, data_key_id,
+   (id, context_id, session_id, state, golden_id, chrome, identity, object_key, store, data_key_id,
     save_by, created_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8,
-        $9, $10, $11)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9,
+        $10, $11, $12)
 `
 
 type InsertBrowserContextVersionParams struct {
@@ -96,6 +96,7 @@ type InsertBrowserContextVersionParams struct {
 	Chrome    string
 	Identity  string
 	ObjectKey string
+	Store     string
 	DataKeyID string
 	SaveBy    string
 	CreatedAt string
@@ -111,6 +112,7 @@ func (q *Queries) InsertBrowserContextVersion(ctx context.Context, arg InsertBro
 		arg.Chrome,
 		arg.Identity,
 		arg.ObjectKey,
+		arg.Store,
 		arg.DataKeyID,
 		arg.SaveBy,
 		arg.CreatedAt,
@@ -119,19 +121,21 @@ func (q *Queries) InsertBrowserContextVersion(ctx context.Context, arg InsertBro
 }
 
 const listBrowserContextBlobsToRemove = `-- name: ListBrowserContextBlobsToRemove :many
-SELECT v.id, v.object_key FROM browser_context_versions v
+SELECT v.id, v.object_key, v.store FROM browser_context_versions v
   JOIN browser_contexts c ON c.id = v.context_id
- WHERE v.blob_gone_at = '' AND v.state <> 'saving'
+ WHERE v.blob_gone_at = '' AND v.state <> 'saving' AND v.store = $1
    AND NOT EXISTS (SELECT 1 FROM browser_sessions s
                     WHERE s.from_version = v.id AND s.state NOT IN ('released', 'failed'))
    AND ((v.state = 'superseded')
-     OR (v.state = 'failed' AND v.settled_at < $1)
-     OR (c.deleted_at <> '' AND (v.state <> 'failed' OR v.settled_at < $1)))
+     OR (v.state = 'failed' AND v.settled_at < $2 AND v.save_by < $2)
+     OR (c.deleted_at <> '' AND (v.state <> 'failed'
+                                 OR (v.settled_at < $2 AND v.save_by < $2))))
  ORDER BY v.created_at, v.id
- LIMIT CAST($2 AS BIGINT)
+ LIMIT CAST($3 AS BIGINT)
 `
 
 type ListBrowserContextBlobsToRemoveParams struct {
+	Store        string
 	FailedBefore string
 	MaxRows      int64
 }
@@ -139,13 +143,14 @@ type ListBrowserContextBlobsToRemoveParams struct {
 type ListBrowserContextBlobsToRemoveRow struct {
 	ID        string
 	ObjectKey string
+	Store     string
 }
 
-// The versions whose objects nothing needs: a superseded version no open session started
+// The versions kept in a store whose objects nothing needs: a superseded version no open session started
 // from, a version failed before failed_before, and every settled version of a deleted
 // context, none of them proved gone yet.
 func (q *Queries) ListBrowserContextBlobsToRemove(ctx context.Context, arg ListBrowserContextBlobsToRemoveParams) ([]ListBrowserContextBlobsToRemoveRow, error) {
-	rows, err := q.db.QueryContext(ctx, listBrowserContextBlobsToRemove, arg.FailedBefore, arg.MaxRows)
+	rows, err := q.db.QueryContext(ctx, listBrowserContextBlobsToRemove, arg.Store, arg.FailedBefore, arg.MaxRows)
 	if err != nil {
 		return nil, err
 	}
@@ -153,7 +158,7 @@ func (q *Queries) ListBrowserContextBlobsToRemove(ctx context.Context, arg ListB
 	var items []ListBrowserContextBlobsToRemoveRow
 	for rows.Next() {
 		var i ListBrowserContextBlobsToRemoveRow
-		if err := rows.Scan(&i.ID, &i.ObjectKey); err != nil {
+		if err := rows.Scan(&i.ID, &i.ObjectKey, &i.Store); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -367,7 +372,7 @@ func (q *Queries) ReadBrowserContextByExternalID(ctx context.Context, arg ReadBr
 }
 
 const readBrowserContextVersion = `-- name: ReadBrowserContextVersion :one
-SELECT id, context_id, session_id, state, golden_id, chrome, identity, object_key, data_key_id,
+SELECT id, context_id, session_id, state, golden_id, chrome, identity, object_key, store, data_key_id,
        plain_size, plain_digest, sealed_size, reason, save_by, created_at, settled_at,
        blob_gone_at
   FROM browser_context_versions WHERE id = $1
@@ -385,6 +390,7 @@ func (q *Queries) ReadBrowserContextVersion(ctx context.Context, id string) (Bro
 		&i.Chrome,
 		&i.Identity,
 		&i.ObjectKey,
+		&i.Store,
 		&i.DataKeyID,
 		&i.PlainSize,
 		&i.PlainDigest,
@@ -399,7 +405,7 @@ func (q *Queries) ReadBrowserContextVersion(ctx context.Context, id string) (Bro
 }
 
 const readBrowserContextVersionOfSession = `-- name: ReadBrowserContextVersionOfSession :one
-SELECT id, context_id, session_id, state, golden_id, chrome, identity, object_key, data_key_id,
+SELECT id, context_id, session_id, state, golden_id, chrome, identity, object_key, store, data_key_id,
        plain_size, plain_digest, sealed_size, reason, save_by, created_at, settled_at,
        blob_gone_at
   FROM browser_context_versions WHERE session_id = $1
@@ -418,6 +424,7 @@ func (q *Queries) ReadBrowserContextVersionOfSession(ctx context.Context, sessio
 		&i.Chrome,
 		&i.Identity,
 		&i.ObjectKey,
+		&i.Store,
 		&i.DataKeyID,
 		&i.PlainSize,
 		&i.PlainDigest,
@@ -432,7 +439,7 @@ func (q *Queries) ReadBrowserContextVersionOfSession(ctx context.Context, sessio
 }
 
 const readNewestBrowserContextVersion = `-- name: ReadNewestBrowserContextVersion :one
-SELECT id, context_id, session_id, state, golden_id, chrome, identity, object_key, data_key_id,
+SELECT id, context_id, session_id, state, golden_id, chrome, identity, object_key, store, data_key_id,
        plain_size, plain_digest, sealed_size, reason, save_by, created_at, settled_at,
        blob_gone_at
   FROM browser_context_versions
@@ -454,6 +461,7 @@ func (q *Queries) ReadNewestBrowserContextVersion(ctx context.Context, contextID
 		&i.Chrome,
 		&i.Identity,
 		&i.ObjectKey,
+		&i.Store,
 		&i.DataKeyID,
 		&i.PlainSize,
 		&i.PlainDigest,

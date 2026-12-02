@@ -23,13 +23,14 @@ func newBrowserController(cfg *config.Config, a *alloc.Allocator, plane *nodepla
 
 	// A CONTEXT'S PROFILES ARE CARRIED WHERE server.browsers.contexts NAMES A STORE
 	// (#1023), before the harness's own steering, which may replace them.
-	profiles, err := newBrowserProfiles(cfg, a, plane, deployment, nil)
-	if err != nil {
-		return nil, err
-	}
-
 	opts := steering
-	if profiles != nil {
+
+	if contextsKept(cfg) {
+		profiles, err := newBrowserProfiles(cfg, a, plane, deployment, nil)
+		if err != nil {
+			return nil, err
+		}
+
 		opts = append([]browserctl.Option{browserctl.WithProfiles(profiles)}, steering...)
 	}
 

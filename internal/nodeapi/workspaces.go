@@ -219,6 +219,11 @@ type BrowserStart struct {
 	// verified profile of this size and digest for the session refuses the start
 	// (BrowserProfileAbsent), and the plane pushes it again.
 	Profile *BrowserProfile `json:"profile,omitempty"`
+	// Launch is the engine's launch a save stops (CommandBrowserSave, from
+	// VersionBrowserContexts), as the session's start recorded it: a node process that
+	// replaced the one that started it asks the engine for that launch's pack, which a stop
+	// already made keeps for it. Only a save carries it.
+	Launch string `json:"launch,omitempty"`
 }
 
 // BrowserProfile is a saved browser profile on the wire: a pack's size and its SHA-256,

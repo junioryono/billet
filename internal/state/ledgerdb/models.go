@@ -77,6 +77,7 @@ type BrowserContextVersion struct {
 	Chrome      string
 	Identity    string
 	ObjectKey   string
+	Store       string
 	DataKeyID   string
 	PlainSize   int64
 	PlainDigest string

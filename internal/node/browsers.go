@@ -93,7 +93,13 @@ func askedOf(b *nodeapi.BrowserStart, id guestbrowser.Identity) (string, error) 
 		return "", fmt.Errorf("encode the browser session's identity: %w", err)
 	}
 
-	return b.Session + "\x00" + strconv.FormatBool(b.Learn) + "\x00" + string(identity), nil
+	// AND THE PROFILE IT RESTORES: a start from another pack is another start.
+	var profile string
+	if b.Profile != nil {
+		profile = strconv.FormatInt(b.Profile.Size, 10) + ":" + b.Profile.Digest
+	}
+
+	return b.Session + "\x00" + strconv.FormatBool(b.Learn) + "\x00" + string(identity) + "\x00" + profile, nil
 }
 
 // browserSpec is the spec a browser session's VMM is started from: its namespace, with no
@@ -148,6 +154,10 @@ func (r *Runner) browserLaunch(ctx context.Context, cmd nodeapi.WorkspaceCommand
 	refuse := func(err error) error {
 		out.NothingStarted = r.nothingStarted(ctx, name)
 
+		if out.NothingStarted {
+			r.forgetProfiles(cmd.Compute)
+		}
+
 		return err
 	}
 
@@ -178,21 +188,29 @@ func (r *Runner) browserLaunch(ctx context.Context, cmd nodeapi.WorkspaceCommand
 		return refuse(err)
 	}
 
-	// A PROFILE THE START RESTORES IS HERE, VERIFIED, BEFORE ANYTHING IS ASKED (#1023): one
-	// this process already answered is answered again without it, and one absent is said
-	// so, nothing done, for the plane to push again.
+	if cmd.Browser.Launch != "" {
+		return refuse(errors.New("a browser session's start names a launch, which only a save stops"))
+	}
+
+	// A PROFILE THE START RESTORES IS HERE, VERIFIED, BEFORE ANYTHING IS ASKED (#1023),
+	// whenever its spool holds it. One absent is said so, nothing done, for the plane to
+	// push again, unless this process answered the start already, which it answers again
+	// without it while its engine runs that launch.
 	var pack *os.File
 
 	if p := cmd.Browser.Profile; p != nil {
-		if _, answered := r.browsers.get(cmd.Compute); !answered {
-			if pack, err = r.loadedProfile(cmd.Compute, cmd.Browser.Session, *p); err != nil {
-				if errors.Is(err, errProfileAbsent) {
-					out.ProfileAbsent, out.NotAttempted = true, true
-				}
+		pack, err = r.loadedProfile(cmd.Compute, cmd.Browser.Session, *p)
 
-				return err
-			}
+		_, answered := r.browsers.get(cmd.Compute)
 
+		switch {
+		case errors.Is(err, errProfileAbsent) && !answered:
+			out.ProfileAbsent, out.NotAttempted = true, true
+
+			return err
+		case err != nil && !errors.Is(err, errProfileAbsent):
+			return err
+		case pack != nil:
 			defer func() { _ = pack.Close() }()
 		}
 	}
@@ -220,6 +238,12 @@ func (r *Runner) browserLaunch(ctx context.Context, cmd nodeapi.WorkspaceCommand
 		out.Absent = errors.Is(err, provider.ErrGoldenAbsent)
 		out.NothingStarted = r.nothingStarted(ctx, name)
 
+		// A START THAT PROVED NOTHING STARTED IS ENDED, and no destroy follows it: its
+		// profile goes now, never left on the node.
+		if out.NothingStarted {
+			r.forgetProfiles(cmd.Compute)
+		}
+
 		return fmt.Errorf("start browser session %s: %w", cmd.Browser.Session, err)
 	}
 
@@ -244,7 +268,7 @@ func (r *Runner) browserLaunch(ctx context.Context, cmd nodeapi.WorkspaceCommand
 	}
 
 	// A START ASKED AGAIN AFTER THIS PROCESS ANSWERED IT, whose engine no longer runs it,
-	// needs its profile again: the plane pushes it.
+	// needs its profile again, which the plane pushes before it asks again.
 	if cmd.Browser.Profile != nil && pack == nil {
 		out.ProfileAbsent = true
 

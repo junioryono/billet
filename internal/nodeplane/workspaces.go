@@ -230,7 +230,7 @@ func checkBrowserStart(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) 
 		case b == nil || workspace.CheckID(b.Session) != nil || workspace.CheckID(body.Compute) != nil:
 			return fmt.Errorf("nodeplane: a %s names its session and its compute by their ids", kind)
 		case b.Identity != "" || b.Learn || b.Open || b.Profile != nil:
-			return fmt.Errorf("nodeplane: a %s names its session alone", kind)
+			return fmt.Errorf("nodeplane: a %s names its session and its launch alone", kind)
 		}
 
 		return nil
@@ -261,6 +261,8 @@ func checkBrowserStart(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) 
 	case body.Volume != "" || body.Workspace != "":
 		return fmt.Errorf("nodeplane: a %s names a workspace or its checkout, which a browser session has none of",
 			kind)
+	case b.Launch != "":
+		return fmt.Errorf("nodeplane: a %s names no launch, which only a save stops", kind)
 	case b.Profile != nil && !nodeapi.ValidProfile(*b.Profile):
 		return fmt.Errorf("nodeplane: a %s names a profile by a size and a SHA-256, and this one does not", kind)
 	}

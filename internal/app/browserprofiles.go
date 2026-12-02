@@ -62,13 +62,18 @@ func NewContextStore(block *config.BrowserContextsConfig) (contextstore.Store, e
 	return contextstore.NewDirectory(block.Store.Directory)
 }
 
-// newBrowserProfiles carries contexts' profiles for this control plane, nil when
-// server.browsers.contexts is absent.
+// contextsKept says server.browsers.contexts names a store.
+func contextsKept(cfg *config.Config) bool {
+	return cfg.Server != nil && cfg.Server.Browsers != nil && cfg.Server.Browsers.Contexts != nil
+}
+
+// newBrowserProfiles carries contexts' profiles for this control plane, which keeps them
+// (contextsKept).
 func newBrowserProfiles(cfg *config.Config, a *alloc.Allocator, streams ProfileStreams, deployment string,
 	store contextstore.Store,
 ) (*browserProfiles, error) {
-	if cfg.Server == nil || cfg.Server.Browsers == nil || cfg.Server.Browsers.Contexts == nil {
-		return nil, nil
+	if !contextsKept(cfg) {
+		return nil, errors.New("server.browsers.contexts is not configured, so no context is kept")
 	}
 
 	if store == nil {
@@ -84,6 +89,23 @@ func newBrowserProfiles(cfg *config.Config, a *alloc.Allocator, streams ProfileS
 		ring:  func(ctx context.Context) sealing.Ring { return SealingRing(ctx, cfg, deployment, a) },
 	}, nil
 }
+
+// Store is the identity of the store this control plane keeps versions in.
+func (p *browserProfiles) Store() string { return p.store.Identity() }
+
+// inStore refuses a version kept in another store than this one: it is read and removed
+// only through the store it was kept in, never one a later configuration names.
+func (p *browserProfiles) inStore(v browser.Version) error {
+	if v.Store != p.store.Identity() {
+		return fmt.Errorf("%w: version %s was kept in %s, and this control plane keeps contexts in %s",
+			ErrAnotherStore, v.ID, v.Store, p.store.Identity())
+	}
+
+	return nil
+}
+
+// ErrAnotherStore is a version kept in a store this control plane is not configured with.
+var ErrAnotherStore = errors.New("the version is kept in another store")
 
 // ObjectKey is where a context's version is kept.
 func (p *browserProfiles) ObjectKey(contextID, versionID string) (string, error) {
@@ -155,9 +177,18 @@ func versionPlace(dk alloc.DataKey, v browser.Version) sealing.ValuePlace {
 		Fields: []sealing.Field{{Name: "version", Value: v.ID}}}
 }
 
+// ErrNotThePack is an object that authenticates under no key here as v's, or opens to
+// another pack than the one v recorded: a proof it is not v's, and the one ground an object
+// is removed on before its version is settled.
+var ErrNotThePack = errors.New("the object is not the version's pack")
+
 // Pull reads session s's saved pack from node, seals it into a staged file as it
 // arrives, puts it at v's object, and answers the object's size only once it was read
 // back, opened and found to be the pack v recorded.
+//
+// AN OBJECT ALREADY AT v'S KEY IS JUDGED FIRST: one an earlier asking kept is answered
+// without the node, whose spool may be gone; one proved not v's is removed and kept anew;
+// and one that could not be read leaves everything as it is, to be asked again.
 func (p *browserProfiles) Pull(ctx context.Context, node string, s browser.Session, v browser.Version) (int64,
 	error,
 ) {
@@ -165,9 +196,26 @@ func (p *browserProfiles) Pull(ctx context.Context, node string, s browser.Sessi
 		return 0, fmt.Errorf("version %s records no saved profile", v.ID)
 	}
 
+	if err := p.inStore(v); err != nil {
+		return 0, err
+	}
+
 	dk, err := p.versionKey(ctx, v)
 	if err != nil {
 		return 0, err
+	}
+
+	size, err := p.verify(ctx, v, dk)
+
+	switch {
+	case err == nil:
+		return size, nil
+	case errors.Is(err, ErrNotThePack):
+		if err := p.store.Delete(ctx, v.ObjectKey); err != nil {
+			return 0, fmt.Errorf("remove version %s's object, which is not its pack: %w", v.ID, err)
+		}
+	case !errors.Is(err, contextstore.ErrNoSuchObject):
+		return 0, fmt.Errorf("read version %s back: %w", v.ID, err)
 	}
 
 	staged, sealedDigest, sealedSize, err := p.sealFromNode(ctx, node, s, v, dk)
@@ -175,10 +223,7 @@ func (p *browserProfiles) Pull(ctx context.Context, node string, s browser.Sessi
 		return 0, err
 	}
 
-	defer func() {
-		_ = staged.Close()
-		_ = os.Remove(staged.Name())
-	}()
+	defer func() { _ = staged.Close() }()
 
 	// A PUT ASKED AGAIN FINDS ITS OBJECT, which the read-back below judges.
 	if err := p.store.Put(ctx, v.ObjectKey, staged, sealedSize, sealedDigest); err != nil &&
@@ -186,11 +231,13 @@ func (p *browserProfiles) Pull(ctx context.Context, node string, s browser.Sessi
 		return 0, fmt.Errorf("keep version %s: %w", v.ID, err)
 	}
 
-	size, err := p.verify(ctx, v, dk)
-	if err != nil {
-		// AN OBJECT THAT IS NOT THE PACK IS REMOVED, so the next asking puts it again.
-		if rerr := p.store.Delete(ctx, v.ObjectKey); rerr != nil {
-			err = errors.Join(err, rerr)
+	if size, err = p.verify(ctx, v, dk); err != nil {
+		// ONLY A PROOF REMOVES IT: an object that could not be read back is left, and judged
+		// when the save is asked again.
+		if errors.Is(err, ErrNotThePack) {
+			if rerr := p.store.Delete(ctx, v.ObjectKey); rerr != nil {
+				err = errors.Join(err, rerr)
+			}
 		}
 
 		return 0, fmt.Errorf("verify version %s: %w", v.ID, err)
@@ -201,6 +248,7 @@ func (p *browserProfiles) Pull(ctx context.Context, node string, s browser.Sessi
 
 // sealFromNode reads s's saved pack from node and seals it into a staged file, answering
 // the file, its SHA-256 and its size; a pack that is not the one v recorded is refused.
+// THE STAGED FILE HAS NO NAME once it is made, so nothing is left of it after a crash.
 func (p *browserProfiles) sealFromNode(ctx context.Context, node string, s browser.Session, v browser.Version,
 	dk alloc.DataKey,
 ) (*os.File, string, int64, error) {
@@ -212,7 +260,8 @@ func (p *browserProfiles) sealFromNode(ctx context.Context, node string, s brows
 		return nil, "", 0, fmt.Errorf("open session %s's saved profile on %s: %w", s.ID, node, err)
 	}
 
-	defer func() { _ = stream.Close() }()
+	stop := closeWithContext(ctx, stream)
+	defer stop()
 
 	if err := (durablefile.Installer{}).MkdirAll(p.spool, 0o700); err != nil {
 		return nil, "", 0, fmt.Errorf("make the contexts' spool: %w", err)
@@ -223,11 +272,16 @@ func (p *browserProfiles) sealFromNode(ctx context.Context, node string, s brows
 		return nil, "", 0, fmt.Errorf("stage version %s: %w", v.ID, err)
 	}
 
-	fail := func(err error) (*os.File, string, int64, error) {
+	if err := os.Remove(staged.Name()); err != nil {
 		_ = staged.Close()
-		_ = os.Remove(staged.Name())
 
-		return nil, "", 0, err
+		return nil, "", 0, fmt.Errorf("unname version %s's staged object: %w", v.ID, err)
+	}
+
+	fail := func(err error) error {
+		_ = staged.Close()
+
+		return err
 	}
 
 	sealedHash := sha256.New()
@@ -235,38 +289,51 @@ func (p *browserProfiles) sealFromNode(ctx context.Context, node string, s brows
 	sealer, err := p.ring(ctx).SealStream(ctx, dataKeyPlace(dk), dk.Wrapped, versionPlace(dk, v),
 		io.MultiWriter(staged, sealedHash))
 	if err != nil {
-		return fail(fmt.Errorf("seal version %s: %w", v.ID, err))
+		return nil, "", 0, fail(fmt.Errorf("seal version %s: %w", v.ID, err))
 	}
 
 	plainHash := sha256.New()
 
 	n, err := io.Copy(io.MultiWriter(sealer, plainHash), io.LimitReader(stream, v.PlainSize+1))
 	if err != nil {
-		return fail(fmt.Errorf("read session %s's saved profile: %w", s.ID, err))
+		return nil, "", 0, fail(fmt.Errorf("read session %s's saved profile: %w", s.ID, err))
 	}
 
 	if n != v.PlainSize || hex.EncodeToString(plainHash.Sum(nil)) != v.PlainDigest {
-		return fail(fmt.Errorf("session %s's saved profile is not the pack its save answered", s.ID))
+		return nil, "", 0, fail(fmt.Errorf("session %s's saved profile is not the pack its save answered", s.ID))
 	}
 
 	if err := sealer.Close(); err != nil {
-		return fail(fmt.Errorf("seal version %s: %w", v.ID, err))
+		return nil, "", 0, fail(fmt.Errorf("seal version %s: %w", v.ID, err))
 	}
 
 	info, err := staged.Stat()
 	if err != nil {
-		return fail(err)
+		return nil, "", 0, fail(err)
 	}
 
 	if want := n + sealing.StreamOverhead(n); info.Size() != want {
-		return fail(fmt.Errorf("version %s sealed to %d bytes, not %d", v.ID, info.Size(), want))
+		return nil, "", 0, fail(fmt.Errorf("version %s sealed to %d bytes, not %d", v.ID, info.Size(), want))
 	}
 
 	return staged, hex.EncodeToString(sealedHash.Sum(nil)), info.Size(), nil
 }
 
+// closeWithContext closes stream when ctx ends, since a relay stream's reads and writes
+// heed no context once it is open, and answers the close for the caller to defer.
+func closeWithContext(ctx context.Context, stream io.Closer) func() {
+	stop := context.AfterFunc(ctx, func() { _ = stream.Close() })
+
+	return func() {
+		stop()
+
+		_ = stream.Close()
+	}
+}
+
 // verify reads v's object back and opens it whole, and answers its size only when what it
-// opens to is the pack v recorded.
+// opens to is the pack v recorded, every byte of the object read. ErrNotThePack is a proof
+// it is not; anything else, the store's absence included, is said as it is.
 func (p *browserProfiles) verify(ctx context.Context, v browser.Version, dk alloc.DataKey) (int64, error) {
 	r, size, err := p.store.Get(ctx, v.ObjectKey)
 	if err != nil {
@@ -275,23 +342,48 @@ func (p *browserProfiles) verify(ctx context.Context, v browser.Version, dk allo
 
 	defer func() { _ = r.Close() }()
 
-	opened, err := p.ring(ctx).OpenStream(ctx, dataKeyPlace(dk), dk.Wrapped, versionPlace(dk, v), r)
-	if err != nil {
+	counted := &countingReader{r: r}
+
+	opened, err := p.ring(ctx).OpenStream(ctx, dataKeyPlace(dk), dk.Wrapped, versionPlace(dk, v), counted)
+
+	switch {
+	case errors.Is(err, sealing.ErrWrongKey), errors.Is(err, sealing.ErrStreamMalformed):
+		return 0, fmt.Errorf("%w: %w", ErrNotThePack, err)
+	case err != nil:
 		return 0, err
 	}
 
 	h := sha256.New()
 
 	n, err := io.Copy(h, io.LimitReader(opened, v.PlainSize+1))
-	if err != nil {
-		return 0, err
-	}
 
-	if n != v.PlainSize || hex.EncodeToString(h.Sum(nil)) != v.PlainDigest {
-		return 0, errors.New("the object opens to another pack than the one saved")
+	switch {
+	case errors.Is(err, sealing.ErrWrongKey):
+		return 0, fmt.Errorf("%w: %w", ErrNotThePack, err)
+	case err != nil:
+		return 0, err
+	case n != v.PlainSize || hex.EncodeToString(h.Sum(nil)) != v.PlainDigest:
+		return 0, fmt.Errorf("%w: it opens to another pack than the one saved", ErrNotThePack)
+	case counted.n != size || size != n+sealing.StreamOverhead(n):
+		// EVERY BYTE THE STORE ANSWERED WAS READ, and is the sealed size of the pack.
+		return 0, fmt.Errorf("version %s's object is %d bytes, read %d, of a pack sealing to %d", v.ID, size,
+			counted.n, n+sealing.StreamOverhead(n))
 	}
 
 	return size, nil
+}
+
+// countingReader counts what it reads.
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+
+	return n, err
 }
 
 // Push opens the READY version v and writes it to the node that runs session s, and
@@ -302,6 +394,10 @@ func (p *browserProfiles) Push(ctx context.Context, node string, s browser.Sessi
 	want := nodeapi.BrowserProfile{Size: v.PlainSize, Digest: v.PlainDigest}
 	if !nodeapi.ValidProfile(want) || v.State == browser.VersionSaving || v.State == browser.VersionFailed {
 		return nodeapi.BrowserProfile{}, fmt.Errorf("version %s is %s, with no profile to restore", v.ID, v.State)
+	}
+
+	if err := p.inStore(v); err != nil {
+		return nodeapi.BrowserProfile{}, err
 	}
 
 	dk, err := p.versionKey(ctx, v)
@@ -329,7 +425,8 @@ func (p *browserProfiles) Push(ctx context.Context, node string, s browser.Sessi
 		return nodeapi.BrowserProfile{}, fmt.Errorf("open session %s's profile on %s: %w", s.ID, node, err)
 	}
 
-	defer func() { _ = stream.Close() }()
+	stop := closeWithContext(ctx, stream)
+	defer stop()
 
 	// WHOLE OR NOT AT ALL: the node holds what it is sent to its size and SHA-256, so a
 	// version that stops authenticating part-way is never one it keeps.
@@ -356,12 +453,16 @@ func (p *browserProfiles) Push(ctx context.Context, node string, s browser.Sessi
 		return nodeapi.BrowserProfile{}, fmt.Errorf("hear %s keep version %s: %w", node, v.ID, err)
 	}
 
-	if verdict := strings.TrimSuffix(line, "\n"); verdict != nodeapi.ProfileLoaded {
-		// A CLOSED CODE OF BILLET'S OWN, never the guest's: quoted as that.
-		return nodeapi.BrowserProfile{}, fmt.Errorf("%s did not keep version %s: %q", node, v.ID, verdict)
+	switch verdict := strings.TrimSuffix(line, "\n"); verdict {
+	case nodeapi.ProfileLoaded:
+		return want, nil
+	case nodeapi.StreamNotPermitted, nodeapi.StreamUnavailable:
+		return nodeapi.BrowserProfile{}, fmt.Errorf("%s did not keep version %s: %s", node, v.ID, verdict)
+	default:
+		// NOT A CODE OF BILLET'S OWN: never quoted.
+		return nodeapi.BrowserProfile{}, fmt.Errorf("%s answered version %s with no verdict billet knows", node,
+			v.ID)
 	}
-
-	return want, nil
 }
 
 // Remove proves a version's object gone.

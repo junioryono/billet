@@ -75,6 +75,17 @@ func (s S3) String() string {
 // GoString covers %#v.
 func (s S3) GoString() string { return s.String() }
 
+// Identity is the bucket, where it is reached and its prefix, which a version records it
+// was kept in.
+func (s S3) Identity() string {
+	where := s.cfg.Region
+	if s.cfg.Endpoint != "" {
+		where = s.cfg.Endpoint
+	}
+
+	return "s3:" + where + "/" + s.cfg.Bucket + "/" + s.cfg.Prefix
+}
+
 // Format covers every other verb.
 func (s S3) Format(f fmt.State, _ rune) {
 	if _, err := io.WriteString(f, s.String()); err != nil {
@@ -183,7 +194,9 @@ func (s S3) Put(ctx context.Context, key string, body *os.File, size int64, sha2
 	defer func() { _ = response.Body.Close() }()
 
 	switch {
-	case response.StatusCode == http.StatusPreconditionFailed || response.StatusCode == http.StatusConflict:
+	// ONLY A FAILED PRECONDITION IS AN OBJECT THERE: a 409 is a conflicting write still in
+	// flight, which can leave the key absent, and is asked again.
+	case response.StatusCode == http.StatusPreconditionFailed:
 		return fmt.Errorf("%w: %s", ErrObjectExists, key)
 	case response.StatusCode != http.StatusOK:
 		return s.refusalError("PUT", key, awss3.ReadRefusal(response), response)

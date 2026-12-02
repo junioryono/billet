@@ -74,13 +74,16 @@ const (
 	ReleaseFailedStart ReleaseReason = "failed_start"
 	// ReleaseOperator is an operator asking, through billet's own command line.
 	ReleaseOperator ReleaseReason = "operator"
+	// ReleaseContextDeleted is a session whose context was deleted before its start could
+	// restore it (#1023): no asking again ever can.
+	ReleaseContextDeleted ReleaseReason = "context_deleted"
 )
 
 // Valid reports whether r is one of the closed vocabulary.
 func (r ReleaseReason) Valid() bool {
 	switch r {
 	case ReleaseExplicit, ReleaseIdleTimeout, ReleaseAbsoluteTimeout, ReleaseApplicationRemoved,
-		ReleaseFailedStart, ReleaseOperator:
+		ReleaseFailedStart, ReleaseOperator, ReleaseContextDeleted:
 		return true
 	default:
 		return false

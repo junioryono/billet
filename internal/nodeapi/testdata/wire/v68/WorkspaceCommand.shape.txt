@@ -103,3 +103,5 @@ WorkspaceCommand.browser.profile tag omitempty
 WorkspaceCommand.browser.profile pointer
 WorkspaceCommand.browser.profile.size int64
 WorkspaceCommand.browser.profile.digest string
+WorkspaceCommand.browser.launch tag omitempty
+WorkspaceCommand.browser.launch string

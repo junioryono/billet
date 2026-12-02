@@ -230,7 +230,13 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	switch r.Method {
 	case http.MethodPut:
-		body, _ := io.ReadAll(r.Body)
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, "unread", http.StatusBadRequest)
+
+			return
+		}
+
 		sum := sha256.Sum256(body)
 
 		if r.Header.Get("X-Amz-Content-Sha256") != hex.EncodeToString(sum[:]) {
@@ -261,7 +267,9 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 
 		w.Header().Set("Content-Length", fmt.Sprint(len(body)))
-		_, _ = w.Write(body)
+		if _, err := w.Write(body); err != nil {
+			return
+		}
 	case http.MethodDelete:
 		delete(f.objects, r.URL.Path)
 		w.WriteHeader(http.StatusNoContent)
@@ -356,6 +364,35 @@ func TestABucketPutIsSignedWithItsBodysDigest(t *testing.T) {
 	}
 }
 
+// ONLY A FAILED PRECONDITION IS AN OBJECT ALREADY THERE: a 409 is a conflicting write
+// that may have left the key absent, and is no answer that it was written.
+func TestAConflictIsNotAnObjectAlreadyWritten(t *testing.T) {
+	t.Parallel()
+
+	f := &fakeS3{objects: map[string][]byte{}, answer: func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method != http.MethodPut {
+			return false
+		}
+
+		writeError(w, http.StatusConflict, "OperationAborted")
+
+		return true
+	}}
+	s := newS3(t, f)
+
+	body := []byte("a sealed version")
+	file, digest := spooled(t, body)
+
+	if err := s.Put(t.Context(), key(t), file, int64(len(body)), digest); err == nil ||
+		errors.Is(err, contextstore.ErrObjectExists) {
+		t.Errorf("a 409 put: %v, want a refusal that is not ErrObjectExists", err)
+	}
+
+	if s.Identity() == "" || !strings.Contains(s.Identity(), "billet-contexts") {
+		t.Errorf("the bucket's identity is %q", s.Identity())
+	}
+}
+
 // ONLY NoSuchKey IS ABSENCE: a bucket that does not exist, or a 404 naming nothing, is
 // never a version that is gone.
 func TestOnlyNoSuchKeyIsAnAbsentVersion(t *testing.T) {
@@ -395,10 +432,22 @@ func TestOnlyNoSuchKeyIsAnAbsentVersion(t *testing.T) {
 	}
 }
 
+// plainSource holds its credential in plain fields, as no source of billet's does, so a
+// rendering of a store that held it unredacted would show it.
+type plainSource struct{ key, secret string }
+
+func (p plainSource) Credentials(context.Context) (awssig.Credentials, error) {
+	return awssig.Credentials{AccessKeyID: p.key, SecretAccessKey: p.secret}, nil
+}
+
 func TestABucketStoreNeverRendersItsCredential(t *testing.T) {
 	t.Parallel()
 
-	s := newS3(t, &fakeS3{objects: map[string][]byte{}})
+	s, err := contextstore.NewS3(config.ObjectStoreS3{Bucket: "billet-contexts", Region: "us-east-1"},
+		plainSource{key: "AKIDEXAMPLE", secret: "secret-access-key"})
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	var log bytes.Buffer
 	slog.New(slog.NewJSONHandler(&log, nil)).Info("store", "s", *s)
@@ -408,7 +457,7 @@ func TestABucketStoreNeverRendersItsCredential(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for _, out := range []string{fmt.Sprint(*s), fmt.Sprintf("%+v", *s), fmt.Sprintf("%#v", *s), fmt.Sprintf("%p", s),
+	for _, out := range []string{fmt.Sprintf("%v", *s), fmt.Sprintf("%+v", *s), fmt.Sprintf("%#v", *s), fmt.Sprintf("%p", s),
 		string(encoded), log.String()} {
 		if strings.Contains(out, "secret-access-key") || strings.Contains(out, "AKIDEXAMPLE") {
 			t.Errorf("a rendering shows the credential: %s", out)

@@ -78,27 +78,27 @@ SELECT id, request, requested_at FROM browser_sessions
 
 -- name: InsertBrowserContextVersion :exec
 INSERT INTO browser_context_versions
-   (id, context_id, session_id, state, golden_id, chrome, identity, object_key, data_key_id,
+   (id, context_id, session_id, state, golden_id, chrome, identity, object_key, store, data_key_id,
     save_by, created_at)
-VALUES (@id, @context_id, @session_id, @state, @golden_id, @chrome, @identity, @object_key,
+VALUES (@id, @context_id, @session_id, @state, @golden_id, @chrome, @identity, @object_key, @store,
         @data_key_id, @save_by, @created_at);
 
 -- name: ReadBrowserContextVersion :one
-SELECT id, context_id, session_id, state, golden_id, chrome, identity, object_key, data_key_id,
+SELECT id, context_id, session_id, state, golden_id, chrome, identity, object_key, store, data_key_id,
        plain_size, plain_digest, sealed_size, reason, save_by, created_at, settled_at,
        blob_gone_at
   FROM browser_context_versions WHERE id = @id;
 
 -- name: ReadBrowserContextVersionOfSession :one
 -- The version a persisting session saves: one a session.
-SELECT id, context_id, session_id, state, golden_id, chrome, identity, object_key, data_key_id,
+SELECT id, context_id, session_id, state, golden_id, chrome, identity, object_key, store, data_key_id,
        plain_size, plain_digest, sealed_size, reason, save_by, created_at, settled_at,
        blob_gone_at
   FROM browser_context_versions WHERE session_id = @session_id;
 
 -- name: ReadNewestBrowserContextVersion :one
 -- A context's newest version, whose state its status reads.
-SELECT id, context_id, session_id, state, golden_id, chrome, identity, object_key, data_key_id,
+SELECT id, context_id, session_id, state, golden_id, chrome, identity, object_key, store, data_key_id,
        plain_size, plain_digest, sealed_size, reason, save_by, created_at, settled_at,
        blob_gone_at
   FROM browser_context_versions
@@ -131,17 +131,18 @@ UPDATE browser_context_versions
  WHERE id = @id AND state = 'ready';
 
 -- name: ListBrowserContextBlobsToRemove :many
--- The versions whose objects nothing needs: a superseded version no open session started
+-- The versions kept in a store whose objects nothing needs: a superseded version no open session started
 -- from, a version failed before failed_before, and every settled version of a deleted
 -- context, none of them proved gone yet.
-SELECT v.id, v.object_key FROM browser_context_versions v
+SELECT v.id, v.object_key, v.store FROM browser_context_versions v
   JOIN browser_contexts c ON c.id = v.context_id
- WHERE v.blob_gone_at = '' AND v.state <> 'saving'
+ WHERE v.blob_gone_at = '' AND v.state <> 'saving' AND v.store = @store
    AND NOT EXISTS (SELECT 1 FROM browser_sessions s
                     WHERE s.from_version = v.id AND s.state NOT IN ('released', 'failed'))
    AND ((v.state = 'superseded')
-     OR (v.state = 'failed' AND v.settled_at < @failed_before)
-     OR (c.deleted_at <> '' AND (v.state <> 'failed' OR v.settled_at < @failed_before)))
+     OR (v.state = 'failed' AND v.settled_at < @failed_before AND v.save_by < @failed_before)
+     OR (c.deleted_at <> '' AND (v.state <> 'failed'
+                                 OR (v.settled_at < @failed_before AND v.save_by < @failed_before))))
  ORDER BY v.created_at, v.id
  LIMIT CAST(@max_rows AS BIGINT);
 

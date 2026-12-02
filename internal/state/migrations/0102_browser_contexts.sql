@@ -19,11 +19,12 @@
 --
 -- browser_context_versions is one save: the persisting session that wrote it (one save a
 -- session), its state (saving, ready, failed, superseded), the golden and Chrome build it
--- was written on and the identity its engine verified, where its object is (object_key)
--- and the data key it is sealed under (data_key_id), what the node's spool said of the
--- plaintext (plain_size, plain_digest) and the sealed object's size, why it failed, the
--- bound on its save (save_by), and when its object was proved gone (blob_gone_at), which
--- only a store's proof of absence writes.
+-- was written on and the identity its engine verified, where its object is (object_key,
+-- in the store named by store, which a later configuration naming another never reads or
+-- sweeps it through) and the data key it is sealed under (data_key_id), what the node's
+-- spool said of the plaintext (plain_size, plain_digest) and the sealed object's size,
+-- why it failed, the bound on its save (save_by), and when its object was proved gone
+-- (blob_gone_at), which only a store's proof of absence writes.
 --
 -- browser_sessions gains persist, a session that saves its context when it is released,
 -- and from_version, the READY version it was started from, which keeps that version's
@@ -75,6 +76,7 @@ CREATE TABLE browser_context_versions (
     chrome TEXT NOT NULL DEFAULT '',
     identity TEXT NOT NULL DEFAULT '',
     object_key TEXT NOT NULL,
+    store TEXT NOT NULL,
     data_key_id TEXT NOT NULL,
     plain_size INTEGER NOT NULL DEFAULT 0 CHECK (plain_size >= 0),
     plain_digest TEXT NOT NULL DEFAULT '',

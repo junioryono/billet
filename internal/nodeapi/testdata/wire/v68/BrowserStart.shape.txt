@@ -8,3 +8,5 @@ BrowserStart.profile tag omitempty
 BrowserStart.profile pointer
 BrowserStart.profile.size int64
 BrowserStart.profile.digest string
+BrowserStart.launch tag omitempty
+BrowserStart.launch string

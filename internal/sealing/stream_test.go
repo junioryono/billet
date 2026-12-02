@@ -89,6 +89,65 @@ func TestASealedStreamOpensWholeAtEverySize(t *testing.T) {
 	}
 }
 
+// cutReader is a sealed stream whose source fails where it is cut, as an HTTP body cut
+// before its length does, with its own io.ErrUnexpectedEOF.
+type cutReader struct {
+	r   *bytes.Reader
+	err error
+}
+
+func (c *cutReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	if errors.Is(err, io.EOF) {
+		return n, c.err
+	}
+
+	return n, err
+}
+
+// A SOURCE'S OWN FAILURE IS NEVER THE STREAM'S END: a body cut exactly where a segment
+// ends, failing with io.ErrUnexpectedEOF, is that failure, never a whole stream; and what
+// a reader hands out before any failure is whole authenticated segments, never a byte of
+// one that did not authenticate.
+func TestASourcesFailureIsNeverTheStreamsEnd(t *testing.T) {
+	t.Parallel()
+
+	_, dek := newKey(t)
+	plain := randomBytes(t, 2*sealing.StreamSegment+9)
+	sealed := sealedStream(t, dek, streamPlace, plain)
+
+	header := int(sealing.StreamOverhead(1)) - 16
+	segment := sealing.StreamSegment + 16
+
+	for _, cut := range []int{header + segment, header + 2*segment, len(sealed)} {
+		r, err := sealing.OpenStream(dek, deployment, streamPlace,
+			&cutReader{r: bytes.NewReader(sealed[:cut]), err: io.ErrUnexpectedEOF})
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+
+		got, err := io.ReadAll(r)
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Errorf("a source cut at %d failing as cut: %v, want its own failure", cut, err)
+		}
+
+		// WHAT CAME BEFORE THE FAILURE is whole segments, each authenticated.
+		if len(got)%sealing.StreamSegment != 0 || !bytes.Equal(got, plain[:len(got)]) {
+			t.Errorf("a source cut at %d handed out %d bytes before failing, not whole authenticated segments", cut,
+				len(got))
+		}
+	}
+
+	// A FLIPPED BIT IN THE SECOND SEGMENT hands out the first and nothing of the second.
+	flipped := bytes.Clone(sealed)
+	flipped[header+segment+3] ^= 1
+
+	got, err := openedStream(dek, streamPlace, flipped)
+	if !errors.Is(err, sealing.ErrWrongKey) || !bytes.Equal(got, plain[:sealing.StreamSegment]) {
+		t.Errorf("a damaged second segment handed out %d bytes (%v), want the first segment alone", len(got), err)
+	}
+}
+
 func TestAnEmptyStreamIsRefused(t *testing.T) {
 	t.Parallel()
 

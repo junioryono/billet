@@ -87,6 +87,7 @@
     "profile": {
       "size": 2000854698,
       "digest": "WorkspaceCommand.browser.profile.digest"
-    }
+    },
+    "launch": "WorkspaceCommand.browser.launch"
   }
 }

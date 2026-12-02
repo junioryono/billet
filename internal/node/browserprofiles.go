@@ -1,7 +1,6 @@
 package node
 
 import (
-	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -12,7 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"strings"
+	"regexp"
 	"sync"
 
 	"github.com/junioryono/billet/internal/durablefile"
@@ -123,7 +122,7 @@ func (r *Runner) browserSave(ctx context.Context, cmd nodeapi.WorkspaceCommand, 
 		return nil
 	}
 
-	launch, err := r.launchOf(ctx, host, cmd.Compute, name, session)
+	launch, err := r.launchOf(ctx, host, cmd.Compute, name, session, cmd.Browser.Launch)
 	if err != nil {
 		return err
 	}
@@ -150,8 +149,14 @@ func (r *Runner) browserSave(ctx context.Context, cmd nodeapi.WorkspaceCommand, 
 
 // launchOf is the launch a session's engine runs: the start this process answered, or the
 // one the engine reports.
-func (r *Runner) launchOf(ctx context.Context, host provider.BrowserHost, compute, name, session string,
+func (r *Runner) launchOf(ctx context.Context, host provider.BrowserHost, compute, name, session, recorded string,
 ) (string, error) {
+	// THE LAUNCH ITS START RECORDED FIRST: a process that replaced the one that started it
+	// asks the engine for that launch, whose pack a stop already made is kept for it.
+	if recorded != "" {
+		return recorded, nil
+	}
+
 	if known, ok := r.browsers.get(compute); ok {
 		return known.launch, nil
 	}
@@ -213,8 +218,7 @@ func (r *Runner) keepSave(ctx context.Context, host provider.BrowserHost, name, 
 // nothingKept says a save's refusal is the engine's proof it kept nothing new: a browser
 // that exited on its own, or a pack it could not make whole.
 func nothingKept(err error) bool {
-	for _, never := range []error{guestbrowser.ErrUncleanExit, guestbrowser.ErrInternal, guestbrowser.ErrPackInvalid,
-		guestbrowser.ErrPackTooLarge} {
+	for _, never := range []error{guestbrowser.ErrUncleanExit, guestbrowser.ErrPackInvalid, guestbrowser.ErrPackTooLarge} {
 		if errors.Is(err, never) {
 			return true
 		}
@@ -232,42 +236,53 @@ func profileOf(path string) (nodeapi.BrowserProfile, error) {
 
 	defer func() { _ = f.Close() }()
 
-	if info.Size() <= 0 || info.Size() > nodeapi.MaxProfile {
-		return nodeapi.BrowserProfile{}, fmt.Errorf("the profile at %s is %d bytes, which no pack is",
-			filepath.Base(path), info.Size())
+	return profileOfFile(f, info.Size(), filepath.Base(path))
+}
+
+// profileOfFile is the size and SHA-256 of the size bytes of f from its start.
+func profileOfFile(f *os.File, size int64, name string) (nodeapi.BrowserProfile, error) {
+	if size <= 0 || size > nodeapi.MaxProfile {
+		return nodeapi.BrowserProfile{}, fmt.Errorf("the profile at %s is %d bytes, which no pack is", name, size)
 	}
 
 	h := sha256.New()
-	if _, err := io.Copy(h, io.LimitReader(f, nodeapi.MaxProfile)); err != nil {
+	if _, err := io.Copy(h, io.NewSectionReader(f, 0, size)); err != nil {
 		return nodeapi.BrowserProfile{}, err
 	}
 
-	return nodeapi.BrowserProfile{Size: info.Size(), Digest: hex.EncodeToString(h.Sum(nil))}, nil
+	return nodeapi.BrowserProfile{Size: size, Digest: hex.EncodeToString(h.Sum(nil))}, nil
 }
 
 // loadedProfile opens the verified pack a start restores: the compute's session's load
 // spool, which must be the pack the start names. Absent or another pack is
-// errProfileAbsent, which the plane answers by pushing it again.
+// errProfileAbsent, which the plane answers by pushing it again. THE DESCRIPTOR VERIFIED IS
+// THE ONE RESTORED FROM: a push that replaces the spool meanwhile changes neither.
 func (r *Runner) loadedProfile(compute, session string, want nodeapi.BrowserProfile) (*os.File, error) {
 	path, err := r.profilePath(compute, session, profileLoaded)
 	if err != nil {
 		return nil, err
 	}
 
-	got, err := profileOf(path)
+	f, info, err := regularfile.Open(path, regularfile.Options{NoFollow: true})
 
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		return nil, errProfileAbsent
 	case err != nil:
-		return nil, fmt.Errorf("read the profile to restore: %w", err)
-	case got != want:
-		return nil, errProfileAbsent
+		return nil, fmt.Errorf("open the profile to restore: %w", err)
 	}
 
-	f, _, err := regularfile.Open(path, regularfile.Options{NoFollow: true})
-	if err != nil {
-		return nil, fmt.Errorf("open the profile to restore: %w", err)
+	got, err := profileOfFile(f, info.Size(), filepath.Base(path))
+
+	switch {
+	case err != nil:
+		_ = f.Close()
+
+		return nil, fmt.Errorf("read the profile to restore: %w", err)
+	case got != want:
+		_ = f.Close()
+
+		return nil, errProfileAbsent
 	}
 
 	return f, nil
@@ -276,8 +291,12 @@ func (r *Runner) loadedProfile(compute, session string, want nodeapi.BrowserProf
 // errProfileAbsent is a start whose profile this node holds no verified pack of.
 var errProfileAbsent = errors.New("this node holds no verified pack of the profile the start restores")
 
+// spoolName is a spool's own name, <compute>-<session>.save or .load, and nothing else.
+var spoolName = regexp.MustCompile(`^([0-9a-f]{32})-[0-9a-f]{32}\.(save|load)$`)
+
 // forgetProfiles removes a compute's spool files, of every session, once its VMM is
-// proved gone. A file that cannot be removed is logged and left for the next sweep.
+// proved gone or never started. A file that cannot be removed is logged and left for the
+// next sweep.
 func (r *Runner) forgetProfiles(compute string) {
 	if r.profiles == "" || workspace.CheckID(compute) != nil {
 		return
@@ -293,7 +312,7 @@ func (r *Runner) forgetProfiles(compute string) {
 	}
 
 	for _, e := range entries {
-		if !strings.HasPrefix(e.Name(), compute+"-") {
+		if m := spoolName.FindStringSubmatch(e.Name()); len(m) != 3 || m[1] != compute {
 			continue
 		}
 
@@ -304,8 +323,11 @@ func (r *Runner) forgetProfiles(compute string) {
 }
 
 // sweepProfiles removes every spool file whose compute the ledger no longer charges to
-// this node, and every staged file left by a write that never finished. A ledger that
-// cannot say removes nothing.
+// this node as a browser session, and on this process's first sweep, before it has taken
+// any command, every staged file an earlier process left; a staged file of this process's
+// own may be a save or a push still being written, and is never touched. Nothing but a
+// spool's or a staged file's name is removed, and a ledger that cannot say removes
+// nothing.
 func (r *Runner) sweepProfiles(ctx context.Context) {
 	if r.profiles == "" {
 		return
@@ -321,10 +343,15 @@ func (r *Runner) sweepProfiles(ctx context.Context) {
 		return
 	}
 
-	for _, e := range entries {
-		compute, _, ok := strings.Cut(e.Name(), "-")
+	first := r.profilesSwept.CompareAndSwap(false, true)
 
-		if ok && computes[compute] == workspace.KindBrowserSession && !durablefile.IsStagingName(e.Name()) {
+	for _, e := range entries {
+		m := spoolName.FindStringSubmatch(e.Name())
+
+		switch {
+		case len(m) == 3 && computes[m[1]] == workspace.KindBrowserSession:
+			continue
+		case len(m) != 3 && (!first || !durablefile.IsStagingName(e.Name())):
 			continue
 		}
 
@@ -450,9 +477,13 @@ func (r *Runner) receivedProfile(compute, session string, want nodeapi.BrowserPr
 			verdict = nodeapi.StreamUnavailable
 		}
 
-		w := bufio.NewWriter(answerW)
-		_, _ = w.WriteString(verdict + "\n")
-		_ = w.Flush()
+		// A VERDICT THAT CANNOT BE WRITTEN ENDS THE ANSWER, which the plane reads as no verdict.
+		if _, werr := io.WriteString(answerW, verdict+"\n"); werr != nil {
+			_ = answerW.CloseWithError(werr)
+
+			return
+		}
+
 		_ = answerW.Close()
 	}()
 

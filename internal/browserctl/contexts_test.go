@@ -57,6 +57,8 @@ func (p *fakeProfiles) DataKey(ctx context.Context, contextID string) (string, e
 	return dk.ID, err
 }
 
+func (p *fakeProfiles) Store() string { return "test-store" }
+
 func (p *fakeProfiles) ObjectKey(contextID, versionID string) (string, error) {
 	return "objects/" + contextID + "/" + versionID, nil
 }
@@ -142,8 +144,13 @@ func newContextHarness(t *testing.T) *contextHarness {
 
 	h.c = c
 
+	chosen, err := ContextIdentity(nil)
+	if err != nil {
+		t.Fatalf("ContextIdentity: %v", err)
+	}
+
 	ctx, err := h.a.CreateBrowserContext(t.Context(), alloc.BrowserContextRequest{ApplicationID: h.app.ID,
-		ExternalID: "user-1", Chosen: `{"locale":"en-US"}`})
+		ExternalID: "user-1", Chosen: chosen})
 	if err != nil {
 		t.Fatalf("CreateBrowserContext: %v", err)
 	}
@@ -180,7 +187,7 @@ func TestAPersistingReleaseSavesBeforeItsStopAndTheNextStartsFromIt(t *testing.T
 	h.pass(t)
 
 	launch, _, _ := h.wire.lastOf(nodeapi.CommandBrowserLaunch)
-	if launch.Browser.Profile != nil || !launch.Browser.Learn || launch.Browser.Identity != `{"locale":"en-US"}` {
+	if launch.Browser.Profile != nil || !launch.Browser.Learn || launch.Browser.Identity != h.context.Chosen {
 		t.Fatalf("a context's first start carried %+v, want its own identity, learning, from no profile",
 			launch.Browser)
 	}
@@ -243,7 +250,7 @@ func TestAPersistingReleaseSavesBeforeItsStopAndTheNextStartsFromIt(t *testing.T
 
 	launch, fence, _ = h.wire.lastOf(nodeapi.CommandBrowserLaunch)
 	if launch.Browser.Profile == nil || launch.Browser.Profile.Digest != savedDigest || launch.Browser.Learn ||
-		launch.Browser.Identity != v.Context.Pinned || fence.MinWire > nodeapi.VersionBrowserContexts {
+		launch.Browser.Identity != v.Context.Pinned || fence.MinWire != nodeapi.VersionBrowserContexts {
 		t.Errorf("the next start carried %+v", launch.Browser)
 	}
 
@@ -361,7 +368,9 @@ func TestASaveFailsOnTheNodesProofAndAFailedPullIsAskedAgain(t *testing.T) {
 			t.Fatalf("Release: %v", err)
 		}
 
-		_ = h.passed(t)
+		if err := h.passed(t); err == nil {
+			t.Fatal("a pass whose pull failed met nothing")
+		}
 
 		h.profiles.mu.Lock()
 		h.profiles.pullErr = nil
@@ -414,11 +423,11 @@ func TestASweepRemovesTheObjectsNothingNeeds(t *testing.T) {
 
 	h := newContextHarness(t)
 
-	saveOnce := func(persist bool) browser.Session {
+	saveOnce := func() {
 		t.Helper()
 
 		s, err := h.c.Start(t.Context(), StartRequest{ApplicationID: h.app.ID, ContextID: h.context.ID,
-			Persist: persist})
+			Persist: true})
 		if err != nil {
 			t.Fatalf("Start: %v", err)
 		}
@@ -430,14 +439,12 @@ func TestASweepRemovesTheObjectsNothingNeeds(t *testing.T) {
 		}
 
 		h.pass(t)
-
-		return s
 	}
 
-	saveOnce(true)
+	saveOnce()
 	first := h.view(t).Ready
 
-	saveOnce(true)
+	saveOnce()
 
 	if h.view(t).Ready.ID == first.ID {
 		t.Fatal("the second save did not become READY")

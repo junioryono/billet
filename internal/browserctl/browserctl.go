@@ -371,6 +371,8 @@ type Controller struct {
 	// runs, under mu.
 	swept    time.Time
 	sweeping bool
+	// busySessions is the context sessions whose own worker is still carrying a step.
+	busySessions map[string]bool
 }
 
 // New builds the controller. cfg nil is a control plane that starts no session: every
@@ -397,6 +399,7 @@ func New(a *alloc.Allocator, wire workspacectl.Wire, cfg *config.BrowsersConfig,
 	return &Controller{
 		Requests: &Requests{alloc: a, cfg: cfg, now: o.now, kick: o.kick, profiles: o.profiles},
 		computes: computes, wire: wire, log: log, every: o.every, busy: map[string]bool{},
+		busySessions: map[string]bool{},
 	}, nil
 }
 
@@ -528,6 +531,16 @@ func (c *Controller) work(ctx context.Context, node string, work []sessionAndCom
 
 	for i := range work {
 		w := &work[i]
+
+		// A CONTEXT'S SESSION ON A WORKER OF ITS OWN: its push and its save each move up to a
+		// whole profile, and are held to its save's bound, which no other session on its
+		// host waits behind.
+		if w.s.ContextID != "" {
+			c.startSessionWorker(ctx, node, w.s.ID, w.cmp.ID)
+
+			continue
+		}
+
 		if err := c.freshStep(ctx, w.s.ID, w.cmp.ID); err != nil && ctx.Err() == nil {
 			c.log.Warn("a browser session's step did not finish; a later pass asks again", "session", w.s.ID,
 				"node", node, "error", err)
@@ -547,6 +560,44 @@ func (c *Controller) work(ctx context.Context, node string, work []sessionAndCom
 	if over := len(c.failures) - maxFailures; over > 0 {
 		c.failures = slices.Delete(c.failures, 0, over)
 	}
+}
+
+// startSessionWorker carries one session a step on a worker of its own, unless one still
+// carries it, which a later pass leaves to it.
+func (c *Controller) startSessionWorker(ctx context.Context, node, session, compute string) {
+	c.mu.Lock()
+	if c.busySessions[session] {
+		c.mu.Unlock()
+
+		return
+	}
+
+	c.busySessions[session] = true
+	c.mu.Unlock()
+
+	c.workers.Add(1)
+
+	go func() {
+		defer c.workers.Done()
+
+		err := c.freshStep(ctx, session, compute)
+		if err != nil && ctx.Err() == nil {
+			c.log.Warn("a browser session's step did not finish; a later pass asks again", "session", session,
+				"node", node, "error", err)
+		}
+
+		c.mu.Lock()
+		defer c.mu.Unlock()
+
+		delete(c.busySessions, session)
+
+		if err != nil && ctx.Err() == nil {
+			c.failures = append(c.failures, fmt.Errorf("session %s: %w", session, err))
+			if over := len(c.failures) - maxFailures; over > 0 {
+				c.failures = slices.Delete(c.failures, 0, over)
+			}
+		}
+	}()
 }
 
 // maxFailures bounds what workers met that Wait answers.
@@ -687,12 +738,13 @@ func (c *Controller) start(ctx context.Context, s browser.Session, cmp workspace
 
 	// A CONTEXT'S PROFILE IS ON ITS NODE, VERIFIED, BEFORE EVERY ASKING OF ITS START
 	// (#1023): a node that holds none answers its start without asking its backend.
-	profile, err := c.pushProfile(ctx, s, cmp)
+	profile, err := c.profileOf(ctx, s, cmp)
 	if err != nil {
 		return err
 	}
 
-	res, started, err := c.computes.Start(ctx, cmp, nodeapi.CommandBrowserLaunch, c.launchBody(s, g, profile))
+	res, started, err := c.computes.StartAt(ctx, cmp, nodeapi.CommandBrowserLaunch, c.launchBody(s, g, profile),
+		launchWire(s))
 	if err != nil || !started {
 		return err
 	}
@@ -723,7 +775,7 @@ func (c *Controller) answeredAgain(ctx context.Context, s browser.Session, cmp w
 	}
 
 	// ITS PROFILE AGAIN, for a process that must start its browser anew.
-	profile, err := c.pushProfile(ctx, s, cmp)
+	profile, err := c.profileOf(ctx, s, cmp)
 	if err != nil {
 		return err
 	}
@@ -735,7 +787,7 @@ func (c *Controller) answeredAgain(ctx context.Context, s browser.Session, cmp w
 	// answers a start it took with its first answer, and one a replaced process took by
 	// what its engine runs (#1022).
 	res, _, err := c.computes.Ask(ctx, cmp.Node, nodeapi.CommandBrowserLaunch, body,
-		nodeplane.WorkspaceDispatch{Provider: cmp.Provider})
+		nodeplane.WorkspaceDispatch{Provider: cmp.Provider, MinWire: launchWire(s)})
 	if err != nil || !res.OK {
 		return workspacectl.ResultErr(res, err)
 	}

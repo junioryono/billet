@@ -41,6 +41,9 @@ func NewDirectory(root string) (*Directory, error) {
 // String names the directory.
 func (d *Directory) String() string { return "contextstore.Directory{" + d.root + "}" }
 
+// Identity is the directory's own name, which a version records it was kept in.
+func (d *Directory) Identity() string { return "directory:" + d.root }
+
 // path is where key's object is, after checking key is one billet makes.
 func (d *Directory) path(key string) (string, error) {
 	if err := checkKey(key); err != nil {
@@ -50,9 +53,45 @@ func (d *Directory) path(key string) (string, error) {
 	return filepath.Join(d.root, filepath.FromSlash(key)), nil
 }
 
+// ErrNotADirectory is a directory between the root and an object that is a link or not
+// a directory at all: nothing is read, written or removed through it.
+var ErrNotADirectory = errors.New("contextstore: a directory of the store is not one")
+
+// checkTree refuses a link, or anything but a directory, among the directories between
+// the root and path; one not there yet is no refusal. The root and every directory under
+// it are this service's own, so a link among them is not one billet made.
+func (d *Directory) checkTree(path string) error {
+	rel, err := filepath.Rel(d.root, filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+
+	at := d.root
+
+	for _, part := range append([]string{""}, strings.Split(rel, string(filepath.Separator))...) {
+		if part != "" {
+			at = filepath.Join(at, part)
+		}
+
+		info, err := os.Lstat(at)
+
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			return nil
+		case err != nil:
+			return fmt.Errorf("contextstore: inspect %s: %w", at, err)
+		case !info.IsDir():
+			return fmt.Errorf("%w: %s", ErrNotADirectory, at)
+		}
+	}
+
+	return nil
+}
+
 // Put installs body at key, once: the digest it was given is checked as it is copied,
-// and a file already at key is ErrObjectExists.
-func (d *Directory) Put(_ context.Context, key string, body *os.File, size int64, sha256hex string) error {
+// and a file already at key is ErrObjectExists, its directory synced first so the name a
+// retry finds is one a crash keeps.
+func (d *Directory) Put(ctx context.Context, key string, body *os.File, size int64, sha256hex string) error {
 	path, err := d.path(key)
 	if err != nil {
 		return err
@@ -62,9 +101,22 @@ func (d *Directory) Put(_ context.Context, key string, body *os.File, size int64
 		return fmt.Errorf("contextstore: an object of %d bytes is outside 1 to %d", size, MaxObject)
 	}
 
+	// A PUT PAST ITS CALLER'S BOUND IS NOT MADE: a save failed meanwhile sweeps this key.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	if err := d.checkTree(path); err != nil {
+		return err
+	}
+
 	dir := filepath.Dir(path)
 	if err := d.inst.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("contextstore: create %s: %w", dir, err)
+	}
+
+	if err := d.checkTree(path); err != nil {
+		return err
 	}
 
 	_, err = d.inst.InstallNew(dir, filepath.Base(path), 0o600, func(w io.Writer) error {
@@ -84,6 +136,12 @@ func (d *Directory) Put(_ context.Context, key string, body *os.File, size int64
 	})
 
 	if errors.Is(err, fs.ErrExist) {
+		// AN EARLIER PUT'S NAME IS MADE DURABLE before it is answered: its link may be
+		// visible and its directory's sync never done.
+		if err := d.inst.SyncDirectory(dir); err != nil {
+			return fmt.Errorf("contextstore: sync %s: %w", dir, err)
+		}
+
 		return fmt.Errorf("%w: %s", ErrObjectExists, key)
 	}
 
@@ -94,6 +152,10 @@ func (d *Directory) Put(_ context.Context, key string, body *os.File, size int64
 func (d *Directory) Get(_ context.Context, key string) (io.ReadCloser, int64, error) {
 	path, err := d.path(key)
 	if err != nil {
+		return nil, 0, err
+	}
+
+	if err := d.checkTree(path); err != nil {
 		return nil, 0, err
 	}
 
@@ -121,13 +183,21 @@ func (d *Directory) Delete(_ context.Context, key string) error {
 		return err
 	}
 
+	if err := d.checkTree(path); err != nil {
+		return err
+	}
+
+	dir := filepath.Dir(path)
 	err = os.Remove(path)
 
 	switch {
-	case err == nil:
-		// THE REMOVAL ITSELF IS MADE DURABLE, so a crash cannot bring the file back.
-		return d.inst.SyncDirectory(filepath.Dir(path))
-	case errors.Is(err, fs.ErrNotExist):
+	case err == nil, errors.Is(err, fs.ErrNotExist):
+		// THE REMOVAL IS MADE DURABLE, an earlier one's too, whose unlink a retry finds
+		// done and whose sync may not be: until then a crash can bring the file back.
+		if err := d.inst.SyncDirectory(dir); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("contextstore: sync %s: %w", dir, err)
+		}
+
 		return nil
 	default:
 		return fmt.Errorf("contextstore: remove %s: %w", strings.TrimPrefix(path, d.root+"/"), err)

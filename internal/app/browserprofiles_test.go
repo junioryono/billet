@@ -26,6 +26,8 @@ import (
 // saved pack, and keeps what a load writes, answering as a node does once it is whole.
 type fakeNodeProfiles struct {
 	saved []byte
+	// verdict, when set, is what every load is answered with, whatever it was sent.
+	verdict string
 
 	mu     sync.Mutex
 	loaded []byte
@@ -67,7 +69,11 @@ func (l *loadingEnd) CloseWrite() error {
 	sum := sha256.Sum256(l.got.Bytes())
 
 	verdict := nodeapi.StreamNotPermitted
-	if int64(l.got.Len()) == l.want.Size && hex.EncodeToString(sum[:]) == l.want.Digest {
+
+	switch {
+	case l.f.verdict != "":
+		verdict = l.f.verdict
+	case int64(l.got.Len()) == l.want.Size && hex.EncodeToString(sum[:]) == l.want.Digest:
 		verdict = nodeapi.ProfileLoaded
 
 		l.f.mu.Lock()
@@ -168,6 +174,7 @@ func (f *contextFixture) version(t *testing.T, pack []byte) (browser.Version, br
 	sum := sha256.Sum256(pack)
 
 	return browser.Version{ID: id, ContextID: f.context.ID, State: browser.VersionSaving, ObjectKey: key,
+			Store:     f.profiles.Store(),
 			DataKeyID: dataKey, PlainSize: int64(len(pack)), PlainDigest: hex.EncodeToString(sum[:])},
 		browser.Session{ID: strings.Repeat("5", 32), ComputeID: strings.Repeat("6", 32), ContextID: f.context.ID}
 }
@@ -198,8 +205,9 @@ func TestAContextsPackIsSealedKeptVerifiedAndRestored(t *testing.T) {
 	}
 
 	// ITS SPOOL IS EMPTY AGAIN: the staged ciphertext goes once it is put.
-	if left, _ := os.ReadDir(filepath.Join(f.cfg.Server.IdentityDir, browserContextsSpool)); len(left) != 0 {
-		t.Errorf("the spool kept %d files", len(left))
+	left, err := os.ReadDir(filepath.Join(f.cfg.Server.IdentityDir, browserContextsSpool))
+	if err != nil || len(left) != 0 {
+		t.Errorf("the spool kept %d files (%v)", len(left), err)
 	}
 
 	v.State = browser.VersionReady
@@ -228,19 +236,119 @@ func TestAPackThatIsNotTheSavedOneIsNeverKept(t *testing.T) {
 	f := newContextFixture(t, []byte("another profile"))
 	v, s := f.version(t, pack)
 
-	if _, err := f.profiles.Pull(t.Context(), "node-a", s, v); err == nil {
-		t.Fatal("a pack that is not the saved one was kept")
+	if _, err := f.profiles.Pull(t.Context(), "node-a", s, v); err == nil ||
+		!strings.Contains(err.Error(), "is not the pack its save answered") {
+		t.Fatalf("a pack that is not the saved one: %v, want it refused as that", err)
 	}
 
 	if _, _, err := (mustStore(t, f)).Get(t.Context(), v.ObjectKey); !errors.Is(err, contextstore.ErrNoSuchObject) {
 		t.Errorf("a refused pack left an object: %v", err)
 	}
 
-	v.DataKeyID = strings.Repeat("e", 32)
+	other := v
+	other.DataKeyID = strings.Repeat("e", 32)
 	f.node.saved = pack
 
-	if _, err := f.profiles.Pull(t.Context(), "node-a", s, v); err == nil {
-		t.Error("a version naming another data key was kept")
+	if _, err := f.profiles.Pull(t.Context(), "node-a", s, other); err == nil ||
+		!strings.Contains(err.Error(), "is not the one version") {
+		t.Errorf("a version naming another data key: %v, want it refused as that", err)
+	}
+
+	// A VERSION KEPT IN ANOTHER STORE IS NEITHER KEPT NOR RESTORED THROUGH THIS ONE.
+	elsewhere := v
+	elsewhere.Store = "directory:/somewhere/else"
+
+	if _, err := f.profiles.Pull(t.Context(), "node-a", s, elsewhere); !errors.Is(err, ErrAnotherStore) {
+		t.Errorf("a version of another store pulled: %v, want ErrAnotherStore", err)
+	}
+
+	elsewhere.State = browser.VersionReady
+
+	if _, err := f.profiles.Push(t.Context(), "node-b", s, elsewhere); !errors.Is(err, ErrAnotherStore) {
+		t.Errorf("a version of another store pushed: %v, want ErrAnotherStore", err)
+	}
+}
+
+// AN OBJECT AT A VERSION'S KEY IS JUDGED BEFORE THE NODE IS ASKED: one that is not the
+// version's pack (another stream sealed for another version, here) is proved so, removed
+// and kept anew from the node; one that is the pack is answered without the node.
+func TestAnObjectAlreadyAtTheKeyIsJudgedFirst(t *testing.T) {
+	t.Parallel()
+
+	pack := bytes.Repeat([]byte("signed in;"), 3000)
+	f := newContextFixture(t, pack)
+	v, s := f.version(t, pack)
+
+	// ANOTHER VERSION'S OBJECT, sealed under the same data key and put at v's key.
+	stray := v
+	stray.ID = strings.Repeat("9", 32)
+
+	strayKey, err := f.profiles.ObjectKey(f.context.ID, stray.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stray.ObjectKey = strayKey
+
+	if _, err := f.profiles.Pull(t.Context(), "node-a", s, stray); err != nil {
+		t.Fatalf("Pull the stray version: %v", err)
+	}
+
+	if err := os.MkdirAll(filepath.Dir(filepath.Join(f.store, filepath.FromSlash(v.ObjectKey))), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Rename(filepath.Join(f.store, filepath.FromSlash(strayKey)),
+		filepath.Join(f.store, filepath.FromSlash(v.ObjectKey))); err != nil {
+		t.Fatal(err)
+	}
+
+	opens := len(f.node.opens)
+
+	if _, err := f.profiles.Pull(t.Context(), "node-a", s, v); err != nil {
+		t.Fatalf("Pull over another version's object: %v", err)
+	}
+
+	if len(f.node.opens) != opens+1 {
+		t.Errorf("the node was asked %d times, want once after the stray object was proved not v's",
+			len(f.node.opens)-opens)
+	}
+
+	// NOW THE OBJECT IS v'S, a pull asked again asks the node nothing.
+	if _, err := f.profiles.Pull(t.Context(), "node-a", s, v); err != nil {
+		t.Fatalf("Pull again: %v", err)
+	}
+
+	if len(f.node.opens) != opens+1 {
+		t.Errorf("a pull of a kept version asked the node again")
+	}
+}
+
+// A NODE THAT DOES NOT KEEP THE PACK FAILS THE PUSH, by its closed code, and one that
+// answers anything else is no verdict.
+func TestAPushTheNodeRefusedFails(t *testing.T) {
+	t.Parallel()
+
+	pack := []byte("a signed-in profile")
+	f := newContextFixture(t, pack)
+	v, s := f.version(t, pack)
+
+	if _, err := f.profiles.Pull(t.Context(), "node-a", s, v); err != nil {
+		t.Fatalf("Pull: %v", err)
+	}
+
+	v.State = browser.VersionReady
+
+	for verdict, want := range map[string]string{
+		nodeapi.StreamNotPermitted: "did not keep version",
+		"<script>a guest's words":  "with no verdict billet knows",
+	} {
+		f.node.verdict = verdict
+
+		_, err := f.profiles.Push(t.Context(), "node-b", s, v)
+		if err == nil || !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), "script") {
+			t.Errorf("a push answered %q: %v, want a refusal naming %q and quoting nothing else", verdict, err, want)
+		}
 	}
 }
 
@@ -292,7 +400,7 @@ func TestADeletedContextOpensFromNoCopyOfItsObjects(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	v.State = browser.VersionReady
+	v.State, v.Store = browser.VersionReady, restored.Store()
 
 	if _, err := restored.Push(t.Context(), "node-b", s, v); !errors.Is(err, alloc.ErrNoDataKey) {
 		t.Errorf("a push of a deleted context from a copy of its objects = %v, want ErrNoDataKey", err)

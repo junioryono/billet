@@ -39,6 +39,10 @@ type Store interface {
 	Delete(ctx context.Context, key string) error
 	// String names where the store is, never a credential.
 	String() string
+	// Identity names the store durably (its kind and where it is, never a credential): a
+	// version records the store it was kept in, and is read or removed only through that
+	// one, never through another a later configuration names.
+	Identity() string
 }
 
 // The store's sentinels.

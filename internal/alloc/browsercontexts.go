@@ -255,12 +255,14 @@ func (a *Allocator) BrowserContextByExternalID(ctx context.Context, applicationI
 func contextViewTx(ctx context.Context, q state.ReadOps, c browser.Context) (BrowserContextView, error) {
 	out := BrowserContextView{Context: c}
 
-	writer, err := contextWriterTx(ctx, q, c.ID)
+	writer, held, err := contextWriterTx(ctx, q, c.ID)
 	if err != nil {
 		return out, err
 	}
 
-	out.Writer = writer
+	if held {
+		out.Writer = &writer
+	}
 
 	newest, err := q.ReadNewestBrowserContextVersion(ctx, c.ID)
 
@@ -287,22 +289,23 @@ func contextViewTx(ctx context.Context, q state.ReadOps, c browser.Context) (Bro
 	return out, nil
 }
 
-// contextWriterTx is a context's open persisting session, nil for none. Two would be a
-// ledger no admission of billet's wrote, and is answered as an error, never as either.
-func contextWriterTx(ctx context.Context, q state.ReadOps, contextID string) (*browser.Writer, error) {
+// contextWriterTx is a context's open persisting session, and whether it has one. Two
+// would be a ledger no admission of billet's wrote, and is answered as an error, never as
+// either.
+func contextWriterTx(ctx context.Context, q state.ReadOps, contextID string) (browser.Writer, bool, error) {
 	rows, err := q.ListContextWriters(ctx, contextID)
 	if err != nil {
-		return nil, fmt.Errorf("alloc: read browser context %s's writer: %w", contextID, err)
+		return browser.Writer{}, false, fmt.Errorf("alloc: read browser context %s's writer: %w", contextID, err)
 	}
 
 	switch len(rows) {
 	case 0:
-		return nil, nil
+		return browser.Writer{}, false, nil
 	case 1:
-		return &browser.Writer{SessionID: rows[0].ID, Releasing: browser.Request(rows[0].Request) ==
-			browser.RequestRelease, RequestedAt: parseStamp(rows[0].RequestedAt)}, nil
+		return browser.Writer{SessionID: rows[0].ID, Releasing: browser.Request(rows[0].Request) ==
+			browser.RequestRelease, RequestedAt: parseStamp(rows[0].RequestedAt)}, true, nil
 	default:
-		return nil, fmt.Errorf("alloc: browser context %s has %d writers, and admits one", contextID, len(rows))
+		return browser.Writer{}, false, fmt.Errorf("alloc: browser context %s has %d writers, and admits one", contextID, len(rows))
 	}
 }
 
@@ -450,12 +453,12 @@ func (a *Allocator) DeleteBrowserContext(ctx context.Context, id, by string) err
 			return ErrBrowserContextNotFound
 		}
 
-		writer, err := contextWriterTx(ctx, q, id)
+		_, held, err := contextWriterTx(ctx, q, id)
 		if err != nil {
 			return err
 		}
 
-		if writer != nil {
+		if held {
 			return ErrContextLocked
 		}
 
@@ -541,13 +544,13 @@ func admitContextSessionTx(ctx context.Context, q state.WriteOps, req BrowserSes
 		return row.ReadyVersion, nil
 	}
 
-	writer, err := contextWriterTx(ctx, q, req.ContextID)
+	writer, held, err := contextWriterTx(ctx, q, req.ContextID)
 	if err != nil {
 		return "", err
 	}
 
 	switch {
-	case writer == nil:
+	case !held:
 		return row.ReadyVersion, nil
 	case !writer.Releasing:
 		return "", ErrContextLocked
@@ -605,8 +608,8 @@ func pinHeldTx(ctx context.Context, q state.ReadOps, c *ledgerdb.BrowserContext,
 // ContextSave begins a persisting session's save: the version it writes, where its
 // object is kept, the data key it is sealed under and the bound on the save.
 type ContextSave struct {
-	SessionID, VersionID, ObjectKey, DataKeyID string
-	SaveBy                                     time.Time
+	SessionID, VersionID, ObjectKey, Store, DataKeyID string
+	SaveBy                                            time.Time
 }
 
 // BeginContextSave records a persisting session's save as a saving version, once: asked
@@ -616,7 +619,7 @@ type ContextSave struct {
 func (a *Allocator) BeginContextSave(ctx context.Context, save ContextSave) (browser.Version, error) {
 	switch {
 	case !edgeSessionID.MatchString(save.SessionID), !edgeSessionID.MatchString(save.VersionID),
-		save.ObjectKey == "", checkHexID(save.DataKeyID) != nil, save.SaveBy.IsZero():
+		save.ObjectKey == "", save.Store == "", checkHexID(save.DataKeyID) != nil, save.SaveBy.IsZero():
 		return browser.Version{}, fmt.Errorf("%w: a save names its session, version, object, data key and bound",
 			ErrBrowserContextRefused)
 	}
@@ -671,7 +674,7 @@ func (a *Allocator) BeginContextSave(ctx context.Context, save ContextSave) (bro
 
 		if err := q.InsertBrowserContextVersion(ctx, ledgerdb.InsertBrowserContextVersionParams{
 			ID: save.VersionID, ContextID: s.ContextID, SessionID: s.ID, State: string(browser.VersionSaving),
-			GoldenID: s.GoldenID, Chrome: chrome, Identity: s.Identity, ObjectKey: save.ObjectKey,
+			GoldenID: s.GoldenID, Chrome: chrome, Identity: s.Identity, ObjectKey: save.ObjectKey, Store: save.Store,
 			DataKeyID: save.DataKeyID, SaveBy: ts(save.SaveBy), CreatedAt: at,
 		}); err != nil {
 			return fmt.Errorf("alloc: record session %s's save: %w", s.ID, err)
@@ -760,7 +763,7 @@ func (a *Allocator) MarkContextVersionReady(ctx context.Context, versionID strin
 			return fmt.Errorf("%w: version %s's profile was never recorded", ErrBadTransition, versionID)
 		}
 
-		why, err := readyRefusalTx(ctx, q, v, dataKeyID)
+		why, err := readyRefusalTx(ctx, q, v, dataKeyID, a.now())
 		if err != nil {
 			return err
 		}
@@ -816,7 +819,14 @@ func (a *Allocator) MarkContextVersionReady(ctx context.Context, versionID strin
 }
 
 // readyRefusalTx is why a saving version may not be made READY, empty when it may.
-func readyRefusalTx(ctx context.Context, q state.WriteOps, v browser.Version, dataKeyID string) (string, error) {
+func readyRefusalTx(ctx context.Context, q state.WriteOps, v browser.Version, dataKeyID string, now time.Time,
+) (string, error) {
+	// PAST ITS BOUND A SAVE IS NOT KEPT: its session may be released without it, and a
+	// save made READY after that would be one its writer was told it lost.
+	if !now.Before(v.SaveBy) {
+		return "it was not kept within its bound", nil
+	}
+
 	c, err := q.ReadBrowserContext(ctx, v.ContextID)
 
 	switch {
@@ -843,9 +853,10 @@ func readyRefusalTx(ctx context.Context, q state.WriteOps, v browser.Version, da
 	// NEVER BACK TO AN OLDER CHROME: Chrome cannot open a profile a newer build wrote, so
 	// a pin moved to an older one would strand every version after it.
 	if c.PinnedChrome != "" {
-		order, err := browser.CompareBuilds(v.Chrome, c.PinnedChrome)
-		if err != nil {
-			return "its Chrome build cannot be compared with its context's", nil
+		order, cmpErr := browser.CompareBuilds(v.Chrome, c.PinnedChrome)
+		if cmpErr != nil {
+			// A BUILD THAT CANNOT BE ORDERED IS NO PROOF IT IS NEWER: the version is refused.
+			return "its Chrome build cannot be compared with its context's: " + cmpErr.Error(), nil
 		}
 
 		if order < 0 {
@@ -895,6 +906,29 @@ func (a *Allocator) FailContextVersion(ctx context.Context, versionID, reason st
 	})
 }
 
+// ReleasedWithoutSave records on a persisting session, when nothing else says it already,
+// that it is released without its save, and why: a save never begun (its context
+// deleted, contexts no longer kept, its bound passed before a data key could be had), so
+// no version records it.
+func (a *Allocator) ReleasedWithoutSave(ctx context.Context, sessionID, reason string) error {
+	if strings.TrimSpace(reason) == "" {
+		return fmt.Errorf("%w: a session released without its save says why", ErrBrowserContextRefused)
+	}
+
+	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+		q := state.WriteQueries(tx)
+
+		s, err := readSessionTx(ctx, q, sessionID)
+		if err != nil || s.Detail != "" || !s.Persist {
+			return err
+		}
+
+		s.Detail = "released without its save: " + reason
+
+		return setSessionTx(ctx, q, s)
+	})
+}
+
 // failSaveOfSessionTx settles a persisting session's save failed when its compute was
 // proved gone before the save was kept, in the transaction that recorded the proof.
 func (a *Allocator) failSaveOfSessionTx(ctx context.Context, q state.WriteOps, sessionID string) (bool, error) {
@@ -912,25 +946,25 @@ func (a *Allocator) failSaveOfSessionTx(ctx context.Context, q state.WriteOps, s
 const saveLostWithCompute = "its session's compute ended before its save was kept"
 
 // ContextBlob is a version whose object nothing needs.
-type ContextBlob struct{ VersionID, ObjectKey string }
+type ContextBlob struct{ VersionID, ObjectKey, Store string }
 
-// ContextBlobsToRemove is at most limit versions whose objects nothing needs: superseded
+// ContextBlobsToRemove is at most limit versions kept in store whose objects nothing needs: superseded
 // versions no open session started from, failed ones past FailedBlobGrace, and the
 // settled versions of deleted contexts.
-func (a *Allocator) ContextBlobsToRemove(ctx context.Context, limit int) ([]ContextBlob, error) {
+func (a *Allocator) ContextBlobsToRemove(ctx context.Context, store string, limit int) ([]ContextBlob, error) {
 	var out []ContextBlob
 
 	err := a.db.View(ctx, func(tx querier) error {
 		rows, err := state.ReadQueries(tx).ListBrowserContextBlobsToRemove(ctx,
 			ledgerdb.ListBrowserContextBlobsToRemoveParams{
-				FailedBefore: ts(a.now().Add(-FailedBlobGrace)), MaxRows: int64(max(limit, 1)),
+				Store: store, FailedBefore: ts(a.now().Add(-FailedBlobGrace)), MaxRows: int64(max(limit, 1)),
 			})
 		if err != nil {
 			return fmt.Errorf("alloc: list the browser context objects to remove: %w", err)
 		}
 
 		for _, r := range rows {
-			out = append(out, ContextBlob{VersionID: r.ID, ObjectKey: r.ObjectKey})
+			out = append(out, ContextBlob{VersionID: r.ID, ObjectKey: r.ObjectKey, Store: r.Store})
 		}
 
 		return nil
@@ -997,7 +1031,8 @@ func contextFrom(r *ledgerdb.BrowserContext) browser.Context {
 func versionFrom(r *ledgerdb.BrowserContextVersion) browser.Version {
 	return browser.Version{
 		ID: r.ID, ContextID: r.ContextID, SessionID: r.SessionID, State: browser.VersionState(r.State),
-		GoldenID: r.GoldenID, Chrome: r.Chrome, Identity: r.Identity, ObjectKey: r.ObjectKey, DataKeyID: r.DataKeyID,
+		GoldenID: r.GoldenID, Chrome: r.Chrome, Identity: r.Identity, ObjectKey: r.ObjectKey, Store: r.Store,
+		DataKeyID: r.DataKeyID,
 		PlainSize: r.PlainSize, PlainDigest: r.PlainDigest, SealedSize: r.SealedSize, Reason: r.Reason,
 		SaveBy: parseStamp(r.SaveBy), CreatedAt: parseStamp(r.CreatedAt), SettledAt: parseStamp(r.SettledAt),
 		BlobGoneAt: endedStamp(r.BlobGoneAt),

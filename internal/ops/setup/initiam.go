@@ -516,12 +516,8 @@ func iamInputsFromConfig(
 					"is not a key ARN; IAM resource scoping needs the full ARN", s3.KMSKeyID)
 			}
 
-			in.BrowserContexts = &awspolicy.BrowserContexts{Bucket: s3.Bucket, Prefix: s3.Prefix,
+			in.BrowserContexts = &awspolicy.BrowserContexts{Bucket: s3.Bucket, Prefix: s3.Prefix, Region: s3.Region,
 				KMSKeyARN: s3.KMSKeyID}
-
-			if s3.KMSKeyID != "" && in.Region == "" {
-				in.Region = s3.Region
-			}
 		}
 	}
 

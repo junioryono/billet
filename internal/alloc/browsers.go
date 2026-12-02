@@ -90,12 +90,10 @@ func (a *Allocator) CreateBrowserSession(ctx context.Context, req BrowserSession
 		q := state.WriteQueries(tx)
 		now := a.now()
 
-		if err := a.admitSessionTx(ctx, q, req.ApplicationID, now); err != nil {
-			return err
-		}
-
 		// A CONTEXT'S WRITER AND ITS PIN ARE DECIDED WHERE THE SESSION IS RECORDED, as its
-		// quotas are, so two persisting starts cannot each find the context free.
+		// quotas are, so two persisting starts cannot each find the context free; and BEFORE
+		// THE QUOTAS, so a writer that holds the application's last session still answers
+		// which of the two waits is for, and how long.
 		var fromVersion string
 
 		if req.ContextID != "" {
@@ -103,6 +101,10 @@ func (a *Allocator) CreateBrowserSession(ctx context.Context, req BrowserSession
 			if fromVersion, err = admitContextSessionTx(ctx, q, req, now); err != nil {
 				return err
 			}
+		}
+
+		if err := a.admitSessionTx(ctx, q, req.ApplicationID, now); err != nil {
+			return err
 		}
 
 		golden, err := readGoldenTx(ctx, q, req.GoldenID)

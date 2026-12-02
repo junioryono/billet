@@ -135,6 +135,9 @@ type Runner struct {
 	// profiles is where browser contexts' profiles are spooled (#1023, WithBrowserProfiles),
 	// empty for a node that keeps none.
 	profiles string
+	// profilesSwept is set by the first sweep of the profiles, the one that may remove what
+	// an earlier process left staged.
+	profilesSwept atomic.Bool
 	// purging is set while a background purge of discarded storage runs, so a
 	// sweep starts at most one.
 	purging atomic.Bool

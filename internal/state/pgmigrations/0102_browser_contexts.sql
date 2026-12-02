@@ -45,6 +45,7 @@ CREATE TABLE browser_context_versions (
     chrome text NOT NULL DEFAULT '',
     identity text NOT NULL DEFAULT '',
     object_key text NOT NULL,
+    store text NOT NULL,
     data_key_id text NOT NULL,
     plain_size bigint NOT NULL DEFAULT 0 CHECK (plain_size >= 0),
     plain_digest text NOT NULL DEFAULT '',

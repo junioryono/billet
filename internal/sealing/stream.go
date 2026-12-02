@@ -285,19 +285,15 @@ func (o *streamOpener) next() error {
 
 	// ONE BYTE PAST A FULL SEGMENT says whether another follows: a stream ends exactly
 	// where its last segment does, so a full segment with nothing after it is the last.
-	n, err := io.ReadFull(o.src, o.seg[o.held:])
-	o.held += n
-
-	switch {
-	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
-	case err != nil:
+	if err := o.fill(); err != nil {
 		return err
 	}
 
 	last := o.held <= full
 	size := min(o.held, full)
 
-	if size < o.aead.Overhead() || o.index == streamSegments {
+	// A SEGMENT CARRIES AT LEAST ONE BYTE, as the sealer writes every one.
+	if size <= o.aead.Overhead() || o.index == streamSegments {
 		return ErrWrongKey
 	}
 
@@ -314,6 +310,26 @@ func (o *streamOpener) next() error {
 
 	if last {
 		o.done = true
+	}
+
+	return nil
+}
+
+// fill reads until the segment buffer is full or its source ends. ONLY io.EOF IS AN END:
+// any other error, a source's own io.ErrUnexpectedEOF included (a body cut before its
+// length), is the source's failure and never the stream's end, so a stream cut where a
+// segment happens to end is never taken for a whole one.
+func (o *streamOpener) fill() error {
+	for o.held < len(o.seg) {
+		n, err := o.src.Read(o.seg[o.held:])
+		o.held += n
+
+		switch {
+		case errors.Is(err, io.EOF):
+			return nil
+		case err != nil:
+			return err
+		}
 	}
 
 	return nil

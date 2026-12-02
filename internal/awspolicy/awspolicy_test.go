@@ -2,6 +2,7 @@ package awspolicy
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"slices"
 	"strings"
@@ -846,9 +847,13 @@ func TestABackupPolicyRefusesAWideningResource(t *testing.T) {
 func TestABrowserContextPolicyIsScopedToItsPrefix(t *testing.T) {
 	key := "arn:aws:kms:us-west-2:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab"
 
+	key = "arn:aws:kms:eu-west-1:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab"
+
+	// THE BUCKET IN ANOTHER REGION THAN THE COMPUTE'S, its key in its own.
 	p, err := Inputs{
-		Region: "us-west-2", NoCompute: true,
-		BrowserContexts: &BrowserContexts{Bucket: "billet-contexts", Prefix: "billet-browser-contexts", KMSKeyARN: key},
+		Region: "us-west-2", NoCompute: true, Owner: "0f1e2d3c4b5a69788796a5b4c3d2e1f0",
+		BrowserContexts: &BrowserContexts{Bucket: "billet-contexts", Prefix: "billet-browser-contexts",
+			Region: "eu-west-1", KMSKeyARN: key},
 	}.Build()
 	if err != nil {
 		t.Fatalf("Build: %v", err)
@@ -869,8 +874,8 @@ func TestABrowserContextPolicyIsScopedToItsPrefix(t *testing.T) {
 		t.Fatalf("the policy has no browser context statements: %+v", p.Statement)
 	}
 
-	if want := []string{"arn:aws:s3:::billet-contexts/billet-browser-contexts/*"}; !slices.Equal(objects.Resource,
-		want) {
+	if want := []string{"arn:aws:s3:::billet-contexts/billet-browser-contexts/0f1e2d3c4b5a69788796a5b4c3d2e1f0/" +
+		"browser-contexts/*"}; !slices.Equal(objects.Resource, want) {
 		t.Errorf("the objects' resource is %v, want %v", objects.Resource, want)
 	}
 
@@ -878,8 +883,29 @@ func TestABrowserContextPolicyIsScopedToItsPrefix(t *testing.T) {
 		t.Errorf("the objects' actions are %v, want %v", objects.Action, want)
 	}
 
-	if !slices.Equal(kms.Resource, []string{key}) || kms.Condition == nil {
-		t.Errorf("the key's statement is %+v, want the one key through S3 alone", kms)
+	condition, err := json.Marshal(kms.Condition)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !slices.Equal(kms.Resource, []string{key}) ||
+		string(condition) != `{"StringEquals":{"kms:ViaService":"s3.eu-west-1.amazonaws.com"}}` {
+		t.Errorf("the key's statement is %+v (%s), want the one key through the bucket's S3 alone", kms, condition)
+	}
+
+	// AN ACCOUNT-WIDE POLICY, which names no deployment, reaches every deployment's versions
+	// under the prefix and nothing beside them.
+	wide, err := Inputs{Region: "us-west-2", NoCompute: true,
+		BrowserContexts: &BrowserContexts{Bucket: "billet-contexts", Prefix: "billet-browser-contexts"}}.Build()
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+
+	for _, s := range wide.Statement {
+		if s.Sid == "BilletBrowserContextObjects" && !slices.Equal(s.Resource,
+			[]string{"arn:aws:s3:::billet-contexts/billet-browser-contexts/*/browser-contexts/*"}) {
+			t.Errorf("an account-wide policy's objects are %v", s.Resource)
+		}
 	}
 
 	for name, b := range map[string]BrowserContexts{

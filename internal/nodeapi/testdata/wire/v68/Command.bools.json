@@ -235,7 +235,8 @@
         "profile": {
           "size": 1825597008,
           "digest": "Command.workspace.browser.profile.digest"
-        }
+        },
+        "launch": "Command.workspace.browser.launch"
       }
     }
   },
@@ -476,7 +477,8 @@
         "profile": {
           "size": 1825597008,
           "digest": "Command.workspace.browser.profile.digest"
-        }
+        },
+        "launch": "Command.workspace.browser.launch"
       }
     }
   },
@@ -716,7 +718,8 @@
         "profile": {
           "size": 1825597008,
           "digest": "Command.workspace.browser.profile.digest"
-        }
+        },
+        "launch": "Command.workspace.browser.launch"
       }
     }
   },
@@ -956,7 +959,8 @@
         "profile": {
           "size": 1825597008,
           "digest": "Command.workspace.browser.profile.digest"
-        }
+        },
+        "launch": "Command.workspace.browser.launch"
       }
     }
   },
@@ -1196,7 +1200,8 @@
         "profile": {
           "size": 1825597008,
           "digest": "Command.workspace.browser.profile.digest"
-        }
+        },
+        "launch": "Command.workspace.browser.launch"
       }
     }
   },
@@ -1436,7 +1441,8 @@
         "profile": {
           "size": 1825597008,
           "digest": "Command.workspace.browser.profile.digest"
-        }
+        },
+        "launch": "Command.workspace.browser.launch"
       }
     }
   },
@@ -1677,7 +1683,8 @@
         "profile": {
           "size": 1825597008,
           "digest": "Command.workspace.browser.profile.digest"
-        }
+        },
+        "launch": "Command.workspace.browser.launch"
       }
     }
   },
@@ -1917,7 +1924,8 @@
         "profile": {
           "size": 1825597008,
           "digest": "Command.workspace.browser.profile.digest"
-        }
+        },
+        "launch": "Command.workspace.browser.launch"
       }
     }
   },
@@ -2157,7 +2165,8 @@
         "profile": {
           "size": 1825597008,
           "digest": "Command.workspace.browser.profile.digest"
-        }
+        },
+        "launch": "Command.workspace.browser.launch"
       }
     }
   },
@@ -2397,7 +2406,8 @@
         "profile": {
           "size": 1825597008,
           "digest": "Command.workspace.browser.profile.digest"
-        }
+        },
+        "launch": "Command.workspace.browser.launch"
       }
     }
   },
@@ -2637,7 +2647,8 @@
         "profile": {
           "size": 1825597008,
           "digest": "Command.workspace.browser.profile.digest"
-        }
+        },
+        "launch": "Command.workspace.browser.launch"
       }
     }
   },
@@ -2877,7 +2888,8 @@
         "profile": {
           "size": 1825597008,
           "digest": "Command.workspace.browser.profile.digest"
-        }
+        },
+        "launch": "Command.workspace.browser.launch"
       }
     }
   },
@@ -3118,7 +3130,8 @@
         "profile": {
           "size": 1825597008,
           "digest": "Command.workspace.browser.profile.digest"
-        }
+        },
+        "launch": "Command.workspace.browser.launch"
       }
     }
   },
@@ -3359,7 +3372,8 @@
         "profile": {
           "size": 1825597008,
           "digest": "Command.workspace.browser.profile.digest"
-        }
+        },
+        "launch": "Command.workspace.browser.launch"
       }
     }
   },
@@ -3600,7 +3614,8 @@
         "profile": {
           "size": 1825597008,
           "digest": "Command.workspace.browser.profile.digest"
-        }
+        },
+        "launch": "Command.workspace.browser.launch"
       }
     }
   },
@@ -3840,7 +3855,8 @@
         "profile": {
           "size": 1825597008,
           "digest": "Command.workspace.browser.profile.digest"
-        }
+        },
+        "launch": "Command.workspace.browser.launch"
       }
     }
   },
@@ -4081,7 +4097,8 @@
         "profile": {
           "size": 1825597008,
           "digest": "Command.workspace.browser.profile.digest"
-        }
+        },
+        "launch": "Command.workspace.browser.launch"
       }
     }
   },
@@ -4322,7 +4339,8 @@
         "profile": {
           "size": 1825597008,
           "digest": "Command.workspace.browser.profile.digest"
-        }
+        },
+        "launch": "Command.workspace.browser.launch"
       }
     }
   },
@@ -4563,7 +4581,8 @@
         "profile": {
           "size": 1825597008,
           "digest": "Command.workspace.browser.profile.digest"
-        }
+        },
+        "launch": "Command.workspace.browser.launch"
       }
     }
   }

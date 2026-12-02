@@ -366,7 +366,8 @@ server:
   #
   #   # An application's saved browser state (#1023): a context is kept between its
   #   # sessions, each save sealed on this control plane under the context's own data
-  #   # key and kept in exactly one store, a bucket or a directory on this host
+  #   # key and kept in exactly one store, a bucket or a directory on this host under
+  #   # the server's state directory, the one the packaged unit lets it write
   #   # (refused with a PostgreSQL ledger, whose standby may be another host). A
   #   # persisting session's save may take save_timeout from its release, at least
   #   # 1m; past it the session is released without it. Absent, no context is kept.
@@ -375,7 +376,7 @@ server:
   #       s3:
   #         bucket: billet-browser-contexts
   #         region: us-west-2
-  #       # or: directory: /var/lib/billet/browser-contexts
+  #       # or: directory: /var/lib/billet/server/browser-contexts
   #     save_timeout: 10m
 
   # A workspace agent's Bedrock credential, for an owner who brings no

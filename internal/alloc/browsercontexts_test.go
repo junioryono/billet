@@ -20,6 +20,7 @@ const (
 	pinnedIdentity = `{"chrome":"158.0.7600.12","locale":"en-US","cpus":2}`
 	chrome158      = "Chrome/158.0.7600.12"
 	aDigest        = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	testStore      = "directory:/contexts"
 )
 
 // newContextAllocator is newBrowserAllocator's host registered at the contexts' wire.
@@ -172,7 +173,7 @@ func savedVersion(t *testing.T, a *Allocator, s browser.Session, dataKeyID strin
 	}
 
 	v, err := a.BeginContextSave(t.Context(), ContextSave{SessionID: s.ID, VersionID: versionID,
-		ObjectKey: "objects/" + versionID, DataKeyID: dataKeyID, SaveBy: time.Now().Add(10 * time.Minute)})
+		ObjectKey: "objects/" + versionID, Store: testStore, DataKeyID: dataKeyID, SaveBy: time.Now().Add(10 * time.Minute)})
 	if err != nil {
 		t.Fatalf("BeginContextSave: %v", err)
 	}
@@ -354,7 +355,7 @@ func TestAPersistingStartMidSaveWaitsAndOneThatDoesNotStartsFromTheReadyVersion(
 	}
 
 	v, err := a.BeginContextSave(t.Context(), ContextSave{SessionID: first.ID, VersionID: versionID,
-		ObjectKey: "objects/" + versionID, DataKeyID: dk.ID, SaveBy: now.Add(5 * time.Second)})
+		ObjectKey: "objects/" + versionID, Store: testStore, DataKeyID: dk.ID, SaveBy: now.Add(5 * time.Second)})
 	if err != nil {
 		t.Fatalf("BeginContextSave: %v", err)
 	}
@@ -365,11 +366,11 @@ func TestAPersistingStartMidSaveWaitsAndOneThatDoesNotStartsFromTheReadyVersion(
 		t.Fatalf("a persisting start during a begun save = %v, want ContextNotReady of 5s", err)
 	}
 
-	now = now.Add(time.Minute)
+	now = now.Add(4500 * time.Millisecond)
 
 	_, _, err = a.CreateBrowserSession(t.Context(), contextSessionRequest(t, a, app, g, c.ID, true))
 	if !errors.As(err, &notReady) || notReady.RetryAfter != time.Second {
-		t.Fatalf("a persisting start past the save's bound = %v, want ContextNotReady of 1s", err)
+		t.Fatalf("a persisting start half a second from the save's bound = %v, want ContextNotReady of 1s", err)
 	}
 
 	// ONE THAT DOES NOT PERSIST STARTS AT ONCE, from no READY version: there is none yet.
@@ -409,7 +410,7 @@ func TestAReadyVersionSupersedesTheLastAndPinsItsContext(t *testing.T) {
 
 	// A RUNNING WRITER SAVES NOTHING until its release is asked.
 	if _, err := a.BeginContextSave(t.Context(), ContextSave{SessionID: first.ID,
-		VersionID: strings.Repeat("e", 32), ObjectKey: "o", DataKeyID: dk.ID, SaveBy: time.Now()}); !errors.Is(err,
+		VersionID: strings.Repeat("e", 32), ObjectKey: "o", Store: testStore, DataKeyID: dk.ID, SaveBy: time.Now()}); !errors.Is(err,
 		ErrBadTransition) {
 		t.Fatalf("a save of a running session = %v, want ErrBadTransition", err)
 	}
@@ -418,7 +419,7 @@ func TestAReadyVersionSupersedesTheLastAndPinsItsContext(t *testing.T) {
 
 	// ASKED AGAIN, THE SAME SAVE.
 	again, err := a.BeginContextSave(t.Context(), ContextSave{SessionID: first.ID, VersionID: strings.Repeat("f", 32),
-		ObjectKey: "other", DataKeyID: dk.ID, SaveBy: time.Now()})
+		ObjectKey: "other", Store: testStore, DataKeyID: dk.ID, SaveBy: time.Now()})
 	if err != nil || again.ID != v1.ID {
 		t.Fatalf("a save asked again = %+v, %v; want version %s", again, err, v1.ID)
 	}
@@ -471,7 +472,7 @@ func TestAReadyVersionSupersedesTheLastAndPinsItsContext(t *testing.T) {
 	v2 := savedVersion(t, a, second, dk.ID)
 
 	// THE VERSION BEFORE IS KEPT WHILE A SESSION STARTED FROM IT IS OPEN.
-	blobs, err := a.ContextBlobsToRemove(t.Context(), 10)
+	blobs, err := a.ContextBlobsToRemove(t.Context(), testStore, 10)
 	if err != nil || len(blobs) != 0 {
 		t.Fatalf("objects to remove before the second is ready: %v, %v", blobs, err)
 	}
@@ -484,13 +485,13 @@ func TestAReadyVersionSupersedesTheLastAndPinsItsContext(t *testing.T) {
 		t.Fatalf("the version before reads %s, %v; want superseded", old.State, err)
 	}
 
-	if blobs, err = a.ContextBlobsToRemove(t.Context(), 10); err != nil || len(blobs) != 0 {
+	if blobs, err = a.ContextBlobsToRemove(t.Context(), testStore, 10); err != nil || len(blobs) != 0 {
 		t.Fatalf("a superseded version's object listed while a session from it is open: %v, %v", blobs, err)
 	}
 
 	endedSession(t, a, second)
 
-	blobs, err = a.ContextBlobsToRemove(t.Context(), 10)
+	blobs, err = a.ContextBlobsToRemove(t.Context(), testStore, 10)
 	if err != nil || len(blobs) != 1 || blobs[0].VersionID != v1.ID {
 		t.Fatalf("objects to remove once no session reads the old version: %v, %v; want %s's", blobs, err, v1.ID)
 	}
@@ -595,7 +596,7 @@ func TestASaveWhoseComputeIsGoneFails(t *testing.T) {
 	}
 
 	// A FAILED SAVE'S OBJECT IS LEFT FOR AN HOUR, so a put in flight never lands after it.
-	if blobs, err := a.ContextBlobsToRemove(t.Context(), 10); err != nil || len(blobs) != 0 {
+	if blobs, err := a.ContextBlobsToRemove(t.Context(), testStore, 10); err != nil || len(blobs) != 0 {
 		t.Errorf("a failed version's object listed at once: %v, %v", blobs, err)
 	}
 
@@ -714,7 +715,7 @@ func TestADeletedContextsObjectsAndRowsAreRemoved(t *testing.T) {
 		t.Fatalf("a deleted context's data key: %v, want shredded", err)
 	}
 
-	blobs, err := a.ContextBlobsToRemove(t.Context(), 10)
+	blobs, err := a.ContextBlobsToRemove(t.Context(), testStore, 10)
 	if err != nil || len(blobs) != 1 || blobs[0].VersionID != v.ID || blobs[0].ObjectKey != v.ObjectKey {
 		t.Fatalf("a deleted context's objects to remove: %v, %v", blobs, err)
 	}

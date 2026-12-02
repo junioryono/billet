@@ -255,6 +255,9 @@ type BrowserContexts struct {
 	// Bucket and Prefix land in an IAM Resource ARN, so both must be literal.
 	Bucket string
 	Prefix string
+	// Region is the bucket's, which a customer-managed key's ARN and its kms:ViaService
+	// condition name; empty is the policy's own region.
+	Region string
 	// KMSKeyARN, when set, is the customer-managed key the bucket encrypts with.
 	KMSKeyARN string
 }
@@ -740,7 +743,7 @@ func (in Inputs) Build() (Policy, error) {
 	}
 
 	if in.BrowserContexts != nil {
-		stmts, err := browserContextStatements(partition, suffix, in.Region, *in.BrowserContexts)
+		stmts, err := browserContextStatements(partition, suffix, in.Region, in.Owner, *in.BrowserContexts)
 		if err != nil {
 			return Policy{}, err
 		}
@@ -1560,7 +1563,11 @@ func backupStatements(partition, suffix, region string, b Backup) ([]Statement, 
 
 // browserContextStatements are what a control plane keeps browser contexts with: the
 // objects under its prefix, and a customer-managed key through S3 alone.
-func browserContextStatements(partition, suffix, region string, b BrowserContexts) ([]Statement, error) {
+func browserContextStatements(partition, suffix, region, owner string, b BrowserContexts) ([]Statement, error) {
+	if b.Region != "" {
+		region = b.Region
+	}
+
 	if b.Bucket == "" || b.Prefix == "" {
 		return nil, errors.New("awspolicy: a browser context store needs its S3 bucket and prefix")
 	}
@@ -1575,10 +1582,20 @@ func browserContextStatements(partition, suffix, region string, b BrowserContext
 
 	prefix := strings.TrimSuffix(b.Prefix, "/")
 
+	// ONE DEPLOYMENT'S OWN VERSIONS, under its id, when the policy is a deployment's: two
+	// sharing a bucket and its prefix never reach each other's, a delete included.
+	deployment := owner
+	if deployment == "" {
+		deployment = "*"
+	} else if err := literalARNComponent("deployment", deployment); err != nil {
+		return nil, err
+	}
+
 	stmts := []Statement{{
 		Sid: "BilletBrowserContextObjects", Effect: "Allow",
 		Action:   contextstore.ObjectIAMActions(),
-		Resource: []string{fmt.Sprintf("arn:%s:s3:::%s/%s/*", partition, b.Bucket, prefix)},
+		Resource: []string{fmt.Sprintf("arn:%s:s3:::%s/%s/%s/browser-contexts/*", partition, b.Bucket, prefix,
+			deployment)},
 	}}
 
 	if b.KMSKeyARN != "" {

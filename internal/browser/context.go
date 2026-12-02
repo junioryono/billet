@@ -113,9 +113,10 @@ type Version struct {
 	GoldenID string
 	Chrome   string
 	Identity string
-	// ObjectKey is where its sealed object is, and DataKeyID the data key it is sealed
-	// under.
+	// ObjectKey is where its sealed object is, in the store Store names, and DataKeyID the
+	// data key it is sealed under.
 	ObjectKey string
+	Store     string
 	DataKeyID string
 	// PlainSize and PlainDigest are what its writer's node said of the profile it
 	// saved; SealedSize is its object's size.

@@ -103,8 +103,8 @@ func TestASaveTheEngineKeptNothingOfIsSaidSo(t *testing.T) {
 
 	for name, stopErr := range map[string]error{
 		"an unclean exit":  guestbrowser.ErrUncleanExit,
-		"an internal fail": guestbrowser.ErrInternal,
 		"a pack too large": guestbrowser.ErrPackTooLarge,
+		"a pack not one":   guestbrowser.ErrPackInvalid,
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -135,22 +135,26 @@ func TestASaveTheEngineKeptNothingOfIsSaidSo(t *testing.T) {
 		}
 	})
 
-	// A BUSY ENGINE IS NOT A NO: asked again later.
-	t.Run("a busy engine", func(t *testing.T) {
-		t.Parallel()
+	// A BUSY ENGINE, OR ONE THAT KEPT ITS PROFILE FOR A SAVE ASKED AGAIN, IS NOT A NO: asked
+	// again later.
+	for name, stopErr := range map[string]error{"a busy engine": guestbrowser.ErrBusy,
+		"a profile kept for another asking": guestbrowser.ErrInternal} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-		engine := &fakeEngine{stopErr: guestbrowser.ErrBusy}
-		r, launch := profilingRunner(t, newBrowsingHost(t, engine))
+			engine := &fakeEngine{stopErr: stopErr}
+			r, launch := profilingRunner(t, newBrowsingHost(t, engine))
 
-		if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserLaunch, launch, false); !res.OK {
-			t.Fatalf("the launch failed: %s", res.Error)
-		}
+			if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserLaunch, launch, false); !res.OK {
+				t.Fatalf("the launch failed: %s", res.Error)
+			}
 
-		res := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserSave, saveOf(launch), false)
-		if res.OK || res.Workspace.Saved != nil {
-			t.Errorf("the save of a busy engine answered %+v, want could-not-tell", res.Workspace.Saved)
-		}
-	})
+			res := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserSave, saveOf(launch), false)
+			if res.OK || res.Workspace.Saved != nil {
+				t.Errorf("the save answered %+v, want could-not-tell", res.Workspace.Saved)
+			}
+		})
+	}
 }
 
 // openProfile opens a profile stream of launch's session.
@@ -217,7 +221,9 @@ func TestAProfileStreamCarriesThePackBothWays(t *testing.T) {
 	}
 
 	got, err := io.ReadAll(served)
-	_ = served.Close()
+	if cerr := served.Close(); cerr != nil && err == nil {
+		err = cerr
+	}
 
 	if err != nil || !bytes.Equal(got, pack) {
 		t.Fatalf("the saved pack read back %d bytes, %v; want %d", len(got), err, len(pack))
@@ -341,40 +347,89 @@ func TestAProfileStreamReachesOnlyABrowserSessionsSpool(t *testing.T) {
 	}
 }
 
-// A NODE'S SWEEP REMOVES THE PROFILES NO SESSION HERE HOLDS, and a write left staged,
-// and keeps a session's own.
-func TestASweepRemovesProfilesNoSessionHolds(t *testing.T) {
+// A NODE'S RECOVERY REMOVES THE PROFILES NO SESSION HERE HOLDS AND KEEPS A SESSION'S OWN:
+// on its first recovery, before it has taken any command, what an earlier process left
+// staged goes too; on a later one, a staged file may be a save of this process's own still
+// being written, and stays; a file that is no spool of billet's stays always; and a ledger
+// that cannot say removes nothing.
+func TestARecoveryRemovesProfilesNoSessionHolds(t *testing.T) {
 	t.Parallel()
 
 	held := strings.Repeat("a", workspace.IDLength)
 	gone := strings.Repeat("b", workspace.IDLength)
 	session := strings.Repeat("c", workspace.IDLength)
-	dir := t.TempDir()
+	heldSpool, goneSpool := held+"-"+session+profileSaved, gone+"-"+session+profileLoaded
 
-	a, node := newAllocatorWithHost(t)
-	r := New(workspaceLedger{Allocator: a, open: map[string]workspace.Kind{held: workspace.KindBrowserSession}},
-		node, &fakeJIT{setID: 7}, newBrowsingHost(t, &fakeEngine{}), nil, WithBrowserProfiles(dir))
+	listed := func(t *testing.T, dir string) []string {
+		t.Helper()
 
-	for _, name := range []string{held + "-" + session + profileSaved, gone + "-" + session + profileSaved,
-		".load-staged"} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o600); err != nil {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
 			t.Fatal(err)
+		}
+
+		var names []string
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+
+		return names
+	}
+
+	write := func(t *testing.T, dir string, names ...string) {
+		t.Helper()
+
+		for _, name := range names {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o600); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 
-	r.sweepProfiles(t.Context())
+	t.Run("a ledger that answers", func(t *testing.T) {
+		t.Parallel()
 
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
+		dir := t.TempDir()
+		a, node := newAllocatorWithHost(t)
+		r := New(workspaceLedger{Allocator: a, open: map[string]workspace.Kind{held: workspace.KindBrowserSession}},
+			node, &fakeJIT{setID: 7}, newBrowsingHost(t, &fakeEngine{}), nil, WithBrowserProfiles(dir))
 
-	var left []string
-	for _, e := range entries {
-		left = append(left, e.Name())
-	}
+		write(t, dir, heldSpool, goneSpool, ".durable-1", "notes.txt")
 
-	if want := []string{held + "-" + session + profileSaved}; !slices.Equal(left, want) {
-		t.Errorf("after the sweep %v are left, want %v", left, want)
-	}
+		if err := r.Recover(t.Context()); err != nil {
+			t.Fatalf("Recover: %v", err)
+		}
+
+		if got, want := listed(t, dir), []string{heldSpool, "notes.txt"}; !slices.Equal(got, want) {
+			t.Fatalf("after the first recovery %v are left, want %v", got, want)
+		}
+
+		// A LATER RECOVERY LEAVES WHAT IS STAGED, which may be this process's own save.
+		write(t, dir, goneSpool, ".durable-2")
+
+		if err := r.Recover(t.Context()); err != nil {
+			t.Fatalf("Recover: %v", err)
+		}
+
+		if got, want := listed(t, dir), []string{".durable-2", heldSpool, "notes.txt"}; !slices.Equal(got, want) {
+			t.Errorf("after a later recovery %v are left, want %v", got, want)
+		}
+	})
+
+	t.Run("a ledger that cannot say", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		a, node := newAllocatorWithHost(t)
+		r := New(workspaceLedger{Allocator: a, err: errors.New("no answer")}, node, &fakeJIT{setID: 7},
+			newBrowsingHost(t, &fakeEngine{}), nil, WithBrowserProfiles(dir))
+
+		write(t, dir, heldSpool, goneSpool, ".durable-1")
+
+		r.sweepProfiles(t.Context())
+
+		if got := listed(t, dir); len(got) != 3 {
+			t.Errorf("a sweep whose ledger could not say left %v, want everything", got)
+		}
+	})
 }

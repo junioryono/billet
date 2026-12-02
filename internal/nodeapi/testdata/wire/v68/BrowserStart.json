@@ -6,5 +6,6 @@
   "profile": {
     "size": 549167551,
     "digest": "BrowserStart.profile.digest"
-  }
+  },
+  "launch": "BrowserStart.launch"
 }
