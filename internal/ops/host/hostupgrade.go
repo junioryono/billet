@@ -2651,27 +2651,49 @@ func (p *probeOutput) String() string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	said, _, _ := p.split()
+
+	return said
+}
+
+// split is everything the candidate said without the mark cli.Main writes before
+// its error, and what it said after the mark, when it wrote one. Held under p.mu.
+func (p *probeOutput) split() (string, string, bool) {
+	data := p.buf.String()
 	if p.mark == "" {
-		return p.buf.String()
+		return data, "", false
 	}
 
-	return strings.ReplaceAll(p.buf.String(), p.mark+"\n", "")
+	frame := "\n" + p.mark + "\n"
+
+	at := strings.LastIndex(data, frame)
+	if at < 0 {
+		return data, "", false
+	}
+
+	before, after := data[:at], data[at+len(frame):]
+	if before != "" && !strings.HasSuffix(before, "\n") {
+		before += "\n"
+	}
+
+	return before + after, strings.TrimRight(after, "\n"), true
 }
 
 // refusal is what the candidate said as its own error, or empty when it wrote
-// none: everything after the mark cli.Main writes before the error, or, from a
-// candidate that writes no mark, from the last line beginning cli.ErrorPrefix to
-// the end (#1255).
-func (p *probeOutput) refusal() string {
+// none: everything after the mark cli.Main writes before the error or, when
+// lastLine allows it, from a candidate that writes no mark, from its last line
+// beginning cli.ErrorPrefix to the end (#1255).
+func (p *probeOutput) refusal(lastLine bool) string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	data := p.buf.String()
+	data, refusal, marked := p.split()
 
-	if p.mark != "" {
-		if at := strings.LastIndex(data, p.mark+"\n"); at >= 0 && (at == 0 || data[at-1] == '\n') {
-			return strings.TrimRight(data[at+len(p.mark)+1:], "\n")
-		}
+	switch {
+	case marked:
+		return refusal
+	case !lastLine:
+		return ""
 	}
 
 	at := strings.LastIndex(data, "\n"+cli.ErrorPrefix)
@@ -3041,11 +3063,21 @@ func judgeExit(ctx context.Context, what string, err error, out *probeOutput, re
 
 	// ITS OWN REFUSAL FIRST, then everything it said, so the reason is what a
 	// reader of the journal, the log or a bounded rollout refusal meets first.
-	if refusal := out.refusal(); refusal != "" {
+	// A candidate killed by a signal wrote no refusal, so no line of its report is
+	// taken for one.
+	if refusal := out.refusal(exitedByItself(err)); refusal != "" {
 		return fmt.Errorf("%s: %w: %s\n--- its whole output ---\n%s", what, err, refusal, out)
 	}
 
 	return fmt.Errorf("%s: %w: %s", what, err, out)
+}
+
+// exitedByItself reports whether a candidate's error is an exit it made, rather
+// than a death by a signal.
+func exitedByItself(err error) bool {
+	exit, ok := errors.AsType[*exec.ExitError](err)
+
+	return ok && exit.Exited()
 }
 
 // signalHandle signals the candidate through its process handle, before it has

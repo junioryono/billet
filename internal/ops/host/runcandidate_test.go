@@ -1,7 +1,9 @@
 package host
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -13,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/hostupgrade"
 )
 
@@ -572,10 +575,10 @@ func TestTheCandidateIsNeverRunUnderExecsOwnDeadline(t *testing.T) {
 	}
 }
 
-// mainsRefusal is the shell for what cli.Main writes for a failed command: the
-// mark it was handed, on a line of its own, then the error.
+// mainsRefusal is the shell for what cli.Main writes for a failed command: a
+// newline, the mark it was handed and a newline, then the error.
 func mainsRefusal(lines ...string) string {
-	body := "[ -n \"$BILLET_REFUSAL_MARK\" ] && echo \"$BILLET_REFUSAL_MARK\" >&2\n"
+	body := "[ -n \"$BILLET_REFUSAL_MARK\" ] && printf '\\n%s\\n' \"$BILLET_REFUSAL_MARK\" >&2\n"
 	for _, line := range lines {
 		body += "echo '" + line + "' >&2\n"
 	}
@@ -616,6 +619,37 @@ func TestRunCandidateLeadsWithTheCandidatesOwnRefusal(t *testing.T) {
 	}
 }
 
+// A REPORT WHOSE LAST LINE HAS NO NEWLINE still leaves the mark on a line of its
+// own, since cli.Main writes one before it, and the line keeps its words.
+func TestRunCandidateFindsTheMarkAfterAnUnfinishedLine(t *testing.T) {
+	fixedCandidate(t, "printf 'listen   127.0.0.1:8443'\n"+
+		mainsRefusal("billet: server state: the ledger refused the probe",
+			"billet: the identity artefacts could not be handed back")+"exit 1")
+
+	err := (&ledgerHost{}).runCandidate(t.Context(), "check")
+
+	const refusal = "billet: server state: the ledger refused the probe\n" +
+		"billet: the identity artefacts could not be handed back"
+
+	want := "check: exit status 1: " + refusal + "\n--- its whole output ---\nlisten   127.0.0.1:8443\n" + refusal + "\n"
+	if err == nil || err.Error() != want {
+		t.Fatalf("got %v\nwant %q", err, want)
+	}
+}
+
+// A CANDIDATE KILLED BY A SIGNAL WROTE NO REFUSAL, so a line of its report that
+// begins "billet: " is not taken for one: it is quoted as it said it.
+func TestRunCandidateTakesNoReportLineForTheRefusalOfOneKilledByASignal(t *testing.T) {
+	fixedCandidate(t, "echo 'billet: a report line that only looks like a refusal'\nkill -9 $$")
+
+	err := (&ledgerHost{}).runCandidate(t.Context(), "check")
+
+	if want := "check: signal: killed: billet: a report line that only looks like a refusal\n"; err == nil ||
+		err.Error() != want {
+		t.Fatalf("got %v\nwant %q", err, want)
+	}
+}
+
 // A CANDIDATE THAT WRITES NO MARK, a release before it, is read by its last line
 // beginning "billet: ", which is where cli.Main has always written its error,
 // whether or not the output ends in a newline.
@@ -634,7 +668,39 @@ func TestRunCandidateReadsAnOlderCandidatesRefusalFromItsLastLine(t *testing.T) 
 	}
 }
 
-// AND A CANDIDATE THAT WROTE NO REFUSAL OF ITS OWN is quoted as it said it.
+// WHAT cli.Main REALLY WRITES, read the way runCandidate reads it: a joined
+// error whose later member begins "billet: " is the refusal whole, the report
+// before it is not, and the mark is gone from what the candidate said.
+func TestTheRefusalIsWhatCliMainWritesAfterItsMark(t *testing.T) {
+	t.Parallel()
+
+	out := &probeOutput{mark: cli.NewRefusalMark(), ready: make(chan struct{})}
+
+	failed := errors.Join(errors.New("server state: the ledger refused the probe"),
+		errors.New("billet: the identity artefacts could not be handed back"))
+	tree := func(*cli.Lifecycle) []cli.Command {
+		return []cli.Command{{Name: "check", Run: func(_ context.Context, env cli.Env, _ []string) error {
+			fmt.Fprint(env.Stdout, "config   /etc/billet/billet.yaml\nbillet: a report line\nlisten   unfinished")
+
+			return failed
+		}}}
+	}
+
+	cli.Main([]string{"check"}, cli.Env{Stdout: out, Stderr: out, RefusalMark: out.mark}, tree, func(int) {})
+
+	const refusal = "billet: server state: the ledger refused the probe\n" +
+		"billet: the identity artefacts could not be handed back"
+	if got := out.refusal(true); got != refusal {
+		t.Errorf("the refusal is %q, want %q", got, refusal)
+	}
+
+	if want := "config   /etc/billet/billet.yaml\nbillet: a report line\nlisten   unfinished\n" + refusal + "\n"; out.String() != want {
+		t.Errorf("what the candidate said is %q, want %q", out.String(), want)
+	}
+}
+
+// AND A CANDIDATE THAT WROTE NO REFUSAL OF ITS OWN is quoted as it said it, and
+// an older one whose refusal is its first line is read from there.
 func TestRunCandidateQuotesAFailureWithoutARefusalAsItSaidIt(t *testing.T) {
 	fixedCandidate(t, "echo 'config   /etc/billet/billet.yaml'\necho 'killed by something else' >&2\nexit 2")
 
@@ -645,5 +711,13 @@ func TestRunCandidateQuotesAFailureWithoutARefusalAsItSaidIt(t *testing.T) {
 
 	if want := "check: exit status 2: config   /etc/billet/billet.yaml\nkilled by something else\n"; err.Error() != want {
 		t.Fatalf("got %q, want %q", err.Error(), want)
+	}
+
+	fixedCandidate(t, "echo 'billet: config: no such file' >&2\nexit 1")
+
+	err = (&ledgerHost{}).runCandidate(t.Context(), "check")
+	if want := "check: exit status 1: billet: config: no such file\n--- its whole output ---\n" +
+		"billet: config: no such file\n"; err == nil || err.Error() != want {
+		t.Fatalf("got %v, want %q", err, want)
 	}
 }

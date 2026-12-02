@@ -97,8 +97,8 @@ func TestAnUpgradesProbeDoesNotAskWhichManifestProducedIt(t *testing.T) {
 			t.Errorf("an upgrade's probe asked which manifest produced the candidate (record answers %v)", answer)
 		}
 
-		want := "manifest not asked: this run is an upgrade's probe, which records the manifest that " +
-			"produced this v0.54.0 binary only once the upgrade commits\n"
+		want := "manifest not asked: this run is an upgrade's probe, and billet host-upgrade records the " +
+			"manifest that produced this v0.54.0 binary only once it commits\n"
 		if out.String() != want {
 			t.Errorf("got %q, want %q", out.String(), want)
 		}
@@ -125,7 +125,9 @@ func TestTheCheckAsksWhichManifestProducedItExceptOnAnUpgradesProbe(t *testing.T
 		{"an operator's check", "", false, true, "manifest THE RECORD NAMES OTHER BYTES THAN THIS BINARY"},
 		{"an operator's check under BILLET_MAINTENANCE", "1", false, true,
 			"manifest THE RECORD NAMES OTHER BYTES THAN THIS BINARY"},
-		{"an upgrade's probe", "1", true, false, "manifest not asked: this run is an upgrade's probe"},
+		{"an upgrade's probe", "", true, false, "manifest not asked: this run is an upgrade's probe"},
+		{"an upgrade's probe under BILLET_MAINTENANCE", "1", true, false,
+			"manifest not asked: this run is an upgrade's probe"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("BILLET_MAINTENANCE", tc.env)
@@ -141,9 +143,15 @@ func TestTheCheckAsksWhichManifestProducedItExceptOnAnUpgradesProbe(t *testing.T
 
 			// THE CHECK'S OWN VERDICT IS NOT THE SUBJECT: a host without the
 			// node's prerequisites may refuse further on, after this line.
-			out := capture(t, func() {
-				_, _ = runCheck(t.Context(), processEnv(), checkOptions{configPath: cfgPath, maintenanceProbe: tc.probe})
-			})
+			args := []string{"--config", cfgPath}
+			if tc.probe {
+				args = append(args, "--maintenance-probe")
+			}
+
+			var checked error
+
+			out := capture(t, func() { checked = Check(t.Context(), processEnv(), args) })
+			t.Logf("the check ended with %v", checked)
 
 			if got := asked > 0; got != tc.asked {
 				t.Errorf("the record was asked %d times, want asked=%v", asked, tc.asked)

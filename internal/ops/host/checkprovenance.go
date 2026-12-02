@@ -25,18 +25,19 @@ var checkRelease = version.Version
 // record that cannot be read is said to be. It decides nothing, and a build of
 // a commit, which no release manifest names, says nothing.
 //
-// NOT ASKED ON AN UPGRADE'S PROBE (upgradeProbe): the transaction runs the
+// NOT ASKED ON AN UPGRADE'S PROBE (upgradeProbe): billet host-upgrade runs the
 // candidate's check before it records which manifest produced it, so the record
 // still names the binary being replaced, and the answer would be a false alarm
-// (#1255).
+// (#1255). The Ansible role records first, so its probe loses a true answer,
+// which decides nothing.
 func reportInstalledProvenance(w io.Writer, release string, upgradeProbe bool) {
 	if !version.IsRelease(release) {
 		return
 	}
 
 	if upgradeProbe {
-		_, _ = fmt.Fprintf(w, "manifest not asked: this run is an upgrade's probe, which records the "+
-			"manifest that produced this %s binary only once the upgrade commits\n", release)
+		_, _ = fmt.Fprintf(w, "manifest not asked: this run is an upgrade's probe, and billet "+
+			"host-upgrade records the manifest that produced this %s binary only once it commits\n", release)
 
 		return
 	}

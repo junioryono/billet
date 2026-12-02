@@ -122,8 +122,8 @@ func Check(ctx context.Context, env cli.Env, args []string) error {
 	maintenanceProbe := fs.Bool("maintenance-probe", false,
 		"this run is the host-upgrade transaction's quiescent probe: open the ledger "+
 			"through the maintenance fence, skip the App verification and every AWS call, "+
-			"and do not compare the installed manifest's record, which the upgrade writes only "+
-			"once it commits (local and cluster checks still run)")
+			"and do not compare the installed manifest's record, which billet host-upgrade writes "+
+			"only once it commits (local and cluster checks still run)")
 	if err := cli.Parse(fs, args); err != nil {
 		return err
 	}

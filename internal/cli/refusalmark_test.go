@@ -4,13 +4,15 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"regexp"
 	"strings"
 	"testing"
 )
 
 // A FAILED COMMAND'S ERROR FOLLOWS THE MARK ITS PARENT HANDED IT (#1255), on a
-// line of its own, so a parent that keeps everything a billet says can tell the
-// error from what came before it; a value that is not a mark is never printed,
+// line of its own after a newline of its own, so a parent that keeps everything
+// a billet says can tell the error from what came before it, even a last line
+// with no newline; a value NewRefusalMark could not have made is never printed,
 // and nothing is printed without one.
 func TestMainWritesTheRefusalMarkBeforeAFailedCommandsError(t *testing.T) {
 	t.Parallel()
@@ -25,31 +27,33 @@ func TestMainWritesTheRefusalMarkBeforeAFailedCommandsError(t *testing.T) {
 		t.Fatalf("two marks were the same: %q", mark)
 	}
 
-	for _, tc := range []struct {
-		name   string
-		getenv func(string) string
-		want   string
-	}{
-		{"a mark", func(name string) string {
-			if name == RefusalMarkEnv {
-				return mark
-			}
+	// THE SHAPE IS A CONTRACT BETWEEN RELEASES: the one running an upgrade makes
+	// the mark, and the candidate checks it.
+	if !regexp.MustCompile(`^billet-refusal-[0-9a-f]{32}$`).MatchString(mark) {
+		t.Fatalf("a mark is %q, not billet-refusal- and 32 lowercase hex digits", mark)
+	}
 
-			return ""
-		}, mark + "\nbillet: " + failed.Error() + "\n"},
-		{"a value that is not a mark", func(string) string { return "echo-this-instead" },
-			"billet: " + failed.Error() + "\n"},
-		{"a mark's prefix with a short token", func(string) string { return "billet-refusal-abc" },
-			"billet: " + failed.Error() + "\n"},
-		{"no mark", func(string) string { return "" }, "billet: " + failed.Error() + "\n"},
-		{"no environment", nil, "billet: " + failed.Error() + "\n"},
+	refusal := "billet: " + failed.Error() + "\n"
+
+	for _, tc := range []struct {
+		name string
+		mark string
+		want string
+	}{
+		{"a mark", mark, "\n" + mark + "\n" + refusal},
+		{"a value that is not a mark", "echo-this-instead", refusal},
+		{"a mark's prefix with a short token", "billet-refusal-abc", refusal},
+		{"a mark in capitals", strings.ToUpper(mark[:len("billet-refusal-")]) + mark[len("billet-refusal-"):], refusal},
+		{"a token in capitals", "billet-refusal-" + strings.ToUpper(mark[len("billet-refusal-"):]), refusal},
+		{"a token of the right length that is not hex", "billet-refusal-" + strings.Repeat("g", 32), refusal},
+		{"no mark", "", refusal},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
 			var stdout, stderr bytes.Buffer
 
-			if code := Main([]string{"check"}, Env{Stdout: &stdout, Stderr: &stderr, Getenv: tc.getenv}, tree,
+			if code := Main([]string{"check"}, Env{Stdout: &stdout, Stderr: &stderr, RefusalMark: tc.mark}, tree,
 				func(int) {}); code != 1 {
 				t.Errorf("Main answered %d, want 1", code)
 			}
@@ -67,8 +71,7 @@ func TestMainWritesTheRefusalMarkBeforeAFailedCommandsError(t *testing.T) {
 		return []Command{{Name: "check", Run: func(context.Context, Env, []string) error { return nil }}}
 	}
 
-	Main([]string{"check"}, Env{Stdout: &stdout, Stderr: &stderr, Getenv: func(string) string { return mark }}, ok,
-		func(int) {})
+	Main([]string{"check"}, Env{Stdout: &stdout, Stderr: &stderr, RefusalMark: mark}, ok, func(int) {})
 
 	if strings.Contains(stdout.String()+stderr.String(), mark) {
 		t.Errorf("a command that succeeded printed the mark: %q %q", stdout.String(), stderr.String())

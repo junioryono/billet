@@ -29,6 +29,9 @@ type Env struct {
 	Stderr io.Writer
 	Stdin  io.Reader
 	Getenv func(string) string
+	// RefusalMark is the RefusalMarkEnv this process was handed, taken out of its
+	// environment before any command ran, so no billet it starts inherits it.
+	RefusalMark string
 }
 
 // Command is one entry of the command tree. Run is handed the env the
@@ -48,12 +51,16 @@ type Tree func(lc *Lifecycle) []Command
 const ErrorPrefix = "billet: "
 
 // RefusalMarkEnv names the mark a parent that runs another billet, and keeps all
-// it says, hands it: Main writes the mark on a line of its own just before a
-// failed command's error, so the parent can tell the error from everything said
-// before it, a line beginning ErrorPrefix included (#1255). A value that is not
-// a mark NewRefusalMark could have made is ignored.
+// it says, hands it: Main writes the mark on a line of its own, after a newline
+// of its own, just before a failed command's error, so the parent can tell the
+// error from everything said before it, a line beginning ErrorPrefix included
+// (#1255). A value that is not a mark NewRefusalMark could have made is ignored.
 const RefusalMarkEnv = "BILLET_REFUSAL_MARK"
 
+// refusalMarkPrefix and the 32 lowercase hex digits that follow it are a contract
+// between releases: the release running an upgrade makes the mark and the
+// candidate it upgrades to checks it, so a change to either shape makes every
+// candidate's refusal be read by its last line instead.
 const refusalMarkPrefix = "billet-refusal-"
 
 // NewRefusalMark is a fresh mark for RefusalMarkEnv, unguessable so nothing a
@@ -67,24 +74,15 @@ func NewRefusalMark() string {
 	return refusalMarkPrefix + hex.EncodeToString(token[:])
 }
 
-// refusalMark is the mark env was handed, or empty.
+// refusalMark is the mark env was handed, or empty for anything NewRefusalMark
+// could not have made.
 func refusalMark(env Env) string {
-	if env.Getenv == nil {
+	token, ok := strings.CutPrefix(env.RefusalMark, refusalMarkPrefix)
+	if !ok || len(token) != 32 || strings.Trim(token, "0123456789abcdef") != "" {
 		return ""
 	}
 
-	mark := env.Getenv(RefusalMarkEnv)
-
-	token, ok := strings.CutPrefix(mark, refusalMarkPrefix)
-	if !ok || len(token) != 32 {
-		return ""
-	}
-
-	if _, err := hex.DecodeString(token); err != nil {
-		return ""
-	}
-
-	return mark
+	return env.RefusalMark
 }
 
 // Main runs the command args name and returns the status the process exits
@@ -105,11 +103,13 @@ func Main(args []string, env Env, tree Tree, exit func(int)) int {
 		return coded.Code
 	}
 
+	// ONE WRITE WITH THE MARK, so nothing another goroutine writes lands between
+	// the mark and the error it marks.
 	if mark := refusalMark(env); mark != "" {
-		fmt.Fprintln(env.Stderr, mark)
+		fmt.Fprintf(env.Stderr, "\n%s\n%s%v\n", mark, ErrorPrefix, err)
+	} else {
+		fmt.Fprintf(env.Stderr, "%s%v\n", ErrorPrefix, err)
 	}
-
-	fmt.Fprintf(env.Stderr, "%s%v\n", ErrorPrefix, err)
 
 	return ExitStatus(err)
 }
