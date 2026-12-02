@@ -34,10 +34,20 @@ func TestACopysDSNNamesTheCopyAlone(t *testing.T) {
 	// A KEYWORD/VALUE DSN, OR ANY OTHER SCHEME, IS REFUSED, and its text is not
 	// quoted, since it may hold a password.
 	for _, dsn := range []string{"host=db user=billet password=s3cret dbname=admin", "mysql://u:s3cret@db/x",
-		"postgres:///admin?password=s3cret"} {
+		"postgres:admin?password=s3cret"} {
 		if _, err := databaseDSN(dsn, "billet_t_1"); err == nil || strings.Contains(err.Error(), "s3cret") {
 			t.Errorf("databaseDSN(%q) = %v, want a refusal that does not quote the DSN", dsn, err)
 		}
+	}
+
+	// A SOCKET'S URL HAS NO HOST, and keeps the directory its query names.
+	got, err = databaseDSN("postgres:///admin?host=/var/run/postgresql", "billet_t_1")
+	if err != nil {
+		t.Fatalf("a socket's URL was refused: %v", err)
+	}
+
+	if u, err := url.Parse(got); err != nil || u.Path != "/billet_t_1" || u.Query().Get("host") != "/var/run/postgresql" {
+		t.Errorf("a socket's URL became %q", got)
 	}
 }
 
@@ -54,5 +64,21 @@ func TestAnErrorCarriesNoPassword(t *testing.T) {
 
 	if err := scrub(errors.New("s3cret"), "::not a url"); strings.Contains(err.Error(), "s3cret") {
 		t.Errorf("scrub over a DSN that is not a URL kept the error's text: %v", err)
+	}
+
+	// THE DRIVER'S OWN WORDS: a DSN it cannot parse is quoted as it was given, so
+	// an escaped password is in its error as written, not decoded. No server is
+	// asked: the parse fails first.
+	dsn := "postgres://billet:a%2Fb@127.0.0.1:1/admin?sslmode=not-a-mode&password=c%2Fd"
+
+	err := adminExec(t.Context(), dsn, "SELECT 1")
+	if err == nil {
+		t.Fatal("a DSN the driver cannot parse was taken")
+	}
+
+	for _, secret := range []string{"a/b", "a%2Fb", "c/d", "c%2Fd"} {
+		if strings.Contains(err.Error(), secret) {
+			t.Errorf("the driver's error carries %q: %v", secret, err)
+		}
 	}
 }

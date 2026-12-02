@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -97,7 +98,7 @@ func PostgresDSN(tb testing.TB, adminDSN string) state.DSN {
 
 	err = adminExec(tb.Context(), adminDSN, `CREATE DATABASE `+quote(name)+` TEMPLATE `+quote(template)+strategy)
 	if err != nil {
-		theirs = strings.Contains(err.Error(), "SQLSTATE 42P04")
+		theirs = errors.Is(err, errNameTaken)
 
 		tb.Fatalf("ledgertest: copy the PostgreSQL template ledger (a copy needs CREATEDB): %v", err)
 	}
@@ -158,7 +159,14 @@ func (p *pgTemplate) get(ctx context.Context, adminDSN string) (string, string, 
 // once kept a tail of 1.5 s against WAL_LOG's 3 to 4 s (measured 2026-12-02),
 // and one at a time they cost the same. A server before 15 has no STRATEGY and
 // copies files whatever it is told, and billet supports PostgreSQL from 13.
+//
+// THE BUILD HAS A DEADLINE OF ITS OWN, templateBudget, so a server that stops
+// answering fails every test waiting on the template rather than the binary's
+// whole timeout.
 func buildPostgresTemplate(ctx context.Context, adminDSN string) (string, string, error) {
+	ctx, cancel := context.WithTimeout(ctx, templateBudget)
+	defer cancel()
+
 	version, err := serverVersion(ctx, adminDSN)
 	if err != nil {
 		return "", "", fmt.Errorf("ask the server its version: %w", err)
@@ -171,11 +179,20 @@ func buildPostgresTemplate(ctx context.Context, adminDSN string) (string, string
 
 	name := fmt.Sprintf("billet_tpl_%d_%s", os.Getpid(), token())
 
-	if err := adminExec(ctx, adminDSN, `CREATE DATABASE `+quote(name)+` TEMPLATE template0`); err != nil {
-		return "", "", fmt.Errorf("create the template database (a database needs CREATEDB): %w", err)
+	err = adminExec(ctx, adminDSN, `CREATE DATABASE `+quote(name)+` TEMPLATE template0`)
+	if err == nil {
+		err = migrateTemplate(ctx, adminDSN, name)
+	} else {
+		err = fmt.Errorf("create the template database (a database needs CREATEDB): %w", err)
 	}
 
-	if err := migrateTemplate(ctx, adminDSN, name); err != nil {
+	// A CREATE WHOSE ANSWER WAS LOST MAY HAVE MADE THE DATABASE, so the name is
+	// dropped if it exists unless the server said it was another's.
+	if err != nil {
+		if errors.Is(err, errNameTaken) {
+			return "", "", err
+		}
+
 		dropCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), dropBudget)
 		defer cancel()
 
@@ -278,7 +295,9 @@ func dropDatabase(ctx context.Context, adminDSN, name string) error {
 }
 
 // adminExec runs one statement on the admin DSN's database, over a connection
-// closed before it returns, with the DSN's password kept out of its error.
+// closed before it returns, with the DSN's password kept out of its error. A
+// server that says the database's name is taken answers errNameTaken, read
+// from the server's own words before anything is scrubbed from them.
 func adminExec(ctx context.Context, adminDSN, stmt string) error {
 	admin, err := sql.Open("pgx", adminDSN)
 	if err != nil {
@@ -289,18 +308,28 @@ func adminExec(ctx context.Context, adminDSN, stmt string) error {
 
 	//billet:ignore rawsql // creates, closes or drops a test's database, a server operation and not a query over billet's tables
 	if _, err := admin.ExecContext(ctx, stmt); err != nil {
+		// 42P04 a database by the name exists; 23505 another create of the name
+		// committed first.
+		if raw := err.Error(); strings.Contains(raw, "(SQLSTATE 42P04)") || strings.Contains(raw, "(SQLSTATE 23505)") {
+			return fmt.Errorf("%w: %w", errNameTaken, scrub(err, adminDSN))
+		}
+
 		return scrub(err, adminDSN)
 	}
 
 	return nil
 }
 
+// errNameTaken is a create the server refused because the name is another
+// database's, which is then not this package's to drop.
+var errNameTaken = errors.New("the database's name is taken")
+
 // databaseDSN is adminDSN pointed at another database, with the ledger's schema
 // first on the search path. The database is the URL's path alone: a dbname or
 // database parameter, which the driver reads after the path, is removed.
 func databaseDSN(adminDSN, name string) (string, error) {
 	u, err := url.Parse(adminDSN)
-	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") || u.Host == "" {
+	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") || u.Opaque != "" {
 		return "", errors.New("the PostgreSQL DSN is not a postgres:// URL this package can point at " +
 			"another database (its text is not shown, since it may hold a password)")
 	}
@@ -317,21 +346,36 @@ func databaseDSN(adminDSN, name string) (string, error) {
 	return u.String(), nil
 }
 
-// scrub is err with the DSN's password, from its user part or its query, replaced
-// wherever its text carries it.
+// scrub is err with the DSN's password replaced wherever its text carries it:
+// the DSN whole, its user part and its query as written, the password decoded
+// and in either escaping, and any password= parameter, since the driver quotes
+// a DSN it cannot parse as it was given.
 func scrub(err error, dsn string) error {
 	u, parseErr := url.Parse(dsn)
 	if parseErr != nil {
 		return errors.New("a PostgreSQL error, not shown, since the DSN it may quote is not a URL")
 	}
 
+	secrets := []string{dsn, u.RawQuery}
+	if u.User != nil {
+		secrets = append(secrets, u.User.String())
+	}
+
+	for _, pw := range []string{userPassword(u), u.Query().Get("password")} {
+		if pw != "" {
+			secrets = append(secrets, pw, url.QueryEscape(pw), url.PathEscape(pw))
+		}
+	}
+
 	text := err.Error()
 
-	for _, secret := range []string{userPassword(u), u.Query().Get("password")} {
+	for _, secret := range secrets {
 		if secret != "" {
 			text = strings.ReplaceAll(text, secret, "xxxxx")
 		}
 	}
+
+	text = passwordParam.ReplaceAllString(text, "${1}xxxxx")
 
 	if text == err.Error() {
 		return err
@@ -339,6 +383,9 @@ func scrub(err error, dsn string) error {
 
 	return errors.New(text)
 }
+
+// passwordParam is a password parameter in a DSN's text, in either form.
+var passwordParam = regexp.MustCompile(`(?i)(password\s*=\s*)[^&\s"']*`)
 
 // userPassword is the password in a URL's user part, or "".
 func userPassword(u *url.URL) string {
