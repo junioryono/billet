@@ -57,7 +57,8 @@ func newEdgeBrowsers(block *config.BrowsersConfig, a *alloc.Allocator, steering 
 
 func (e *edgeBrowsers) Start(ctx context.Context, req api.BrowserStart) (api.BrowserSessionView, error) {
 	s, err := e.requests.Start(ctx, browserctl.StartRequest{
-		ApplicationID: req.ApplicationID, KeyID: req.KeyID, Interactive: req.Interactive, Identity: req.Identity,
+		ApplicationID: req.ApplicationID, KeyID: req.KeyID, ContextID: req.ContextID, Persist: req.Persist,
+		Interactive: req.Interactive, Identity: req.Identity,
 		IdleTimeout: req.IdleTimeout, Lifetime: req.Lifetime,
 	})
 
@@ -77,6 +78,19 @@ func startRefusal(err error) error {
 	// anything else is said of what it asked.
 	case errors.Is(err, alloc.ErrApplicationNotFound), errors.Is(err, alloc.ErrApplicationRemoved):
 		return api.ErrNoApplication
+	case errors.Is(err, browserctl.ErrContextsNotConfigured):
+		return api.ErrContextsNotOffered
+	case errors.Is(err, alloc.ErrBrowserContextNotFound):
+		return api.ErrNoContext
+	case errors.Is(err, alloc.ErrContextLocked):
+		return api.ErrContextLocked
+	case errors.Is(err, alloc.ErrContextNotReady):
+		// ITS SAVE'S OWN WAIT, which the API answers as a Retry-After.
+		if notReady, ok := errors.AsType[*alloc.ContextNotReady](err); ok {
+			return &api.ContextNotReady{RetryAfter: notReady.RetryAfter}
+		}
+
+		return &api.ContextNotReady{}
 	case errors.Is(err, browserctl.ErrNoGolden), errors.Is(err, alloc.ErrNoCapacity):
 		return fmt.Errorf("%w: %w", api.ErrNoBrowserRoom, err)
 	case errors.Is(err, alloc.ErrBrowserRefused):
@@ -110,7 +124,8 @@ func (e *edgeBrowsers) MintLiveView(ctx context.Context, req api.LiveViewMint) (
 	token := webauth.Secret(webauth.LiveViewTokenPrefix + secret.Reveal())
 
 	v, err := e.views.MintBrowserLiveView(ctx, alloc.NewBrowserLiveView{SessionID: req.SessionID,
-		ApplicationID: req.ApplicationID, KeyID: req.KeyID, Mode: req.Mode, Hash: token.Hash(), TTL: req.TTL})
+		ApplicationID: req.ApplicationID, KeyID: req.KeyID, Mode: req.Mode, Hash: token.Hash(), TTL: req.TTL,
+		Contexts: req.Contexts})
 
 	if err != nil {
 		return api.LiveViewMinted{}, mintRefusal(err)
@@ -130,6 +145,8 @@ func mintRefusal(err error) error {
 		return api.ErrTooManyLiveViews
 	case errors.Is(err, alloc.ErrBrowserLiveViewsHeld):
 		return api.ErrLiveViewsHeld
+	case errors.Is(err, alloc.ErrBrowserLiveViewOfContext):
+		return api.ErrLiveViewOfContext
 	case errors.Is(err, alloc.ErrApplicationNotFound), errors.Is(err, alloc.ErrApplicationRemoved):
 		return api.ErrNoApplication
 	case errors.Is(err, alloc.ErrBrowserRefused):
@@ -289,6 +306,11 @@ var (
 		Message: "this control plane serves no node wire, so it reaches no browser session"}
 )
 
+// refuseCDPOfContext is CDP to a session of a context by a key without browser:contexts.
+var refuseCDPOfContext = &api.Refusal{Status: http.StatusForbidden, Code: api.CodeForbidden,
+	Message: "this key does not carry the scope " + webauth.ScopeBrowserContexts +
+		", which CDP to a session of a context needs"}
+
 // cdpOpenWait bounds how long a CDP stream may take to open on its node.
 const cdpOpenWait = 30 * time.Second
 
@@ -307,6 +329,9 @@ func (e *edgeBrowserCDP) OpenCDP(ctx context.Context, g *webauth.Grant, id strin
 	case s.ApplicationID != g.Principal.ApplicationID:
 		// ANOTHER APPLICATION'S IS ONE THAT DOES NOT EXIST.
 		return nil, refuseCDPNotFound
+	case s.ContextID != "" && !g.Permits(webauth.ScopeBrowserContexts):
+		// A SESSION OF A CONTEXT HOLDS ITS SIGN-IN, which CDP reads and writes whole.
+		return nil, refuseCDPOfContext
 	case s.State != browser.StateRunning:
 		return nil, refuseCDPNotRunning
 	case e.plane == nil:

@@ -29,6 +29,9 @@ type LiveViewMint struct {
 	ApplicationID, KeyID, SessionID string
 	Mode                            browser.ViewMode
 	TTL                             time.Duration
+	// Contexts says the key carries browser:contexts, which a view of a session of a
+	// context needs (#1023).
+	Contexts bool
 }
 
 // LiveViewMinted is a minted token: its record, and the token itself, answered once.
@@ -43,6 +46,9 @@ var (
 	ErrTooManyLiveViews     = errors.New("api: the browser session holds as many live views as it may")
 	ErrLiveViewsHeld        = errors.New("api: the browser session holds as many live view tokens as it may keep")
 	ErrNoLiveView           = errors.New("api: no such live view")
+	// ErrLiveViewOfContext is a view of a session of a context asked by a key without
+	// browser:contexts.
+	ErrLiveViewOfContext = errors.New("api: a live view of a context's session needs browser:contexts")
 )
 
 // StartLiveViewRequest asks for a live view's token.
@@ -163,7 +169,8 @@ func (a *API) mintLiveView(w http.ResponseWriter, r *http.Request, g *webauth.Gr
 	}
 
 	minted, err := a.browsers.MintLiveView(r.Context(), LiveViewMint{ApplicationID: g.Principal.ApplicationID,
-		KeyID: g.Principal.KeyID, SessionID: r.PathValue("id"), Mode: mode, TTL: ttl})
+		KeyID: g.Principal.KeyID, SessionID: r.PathValue("id"), Mode: mode, TTL: ttl,
+		Contexts: g.Permits(webauth.ScopeBrowserContexts)})
 	if err != nil {
 		a.writeRefusal(w, liveViewRefusal(err))
 
@@ -198,6 +205,9 @@ func liveViewRefusal(err error) *Refusal {
 		return refuseTooManyLiveViews
 	case errors.Is(err, ErrLiveViewsHeld):
 		return refuseLiveViewsHeld
+	case errors.Is(err, ErrLiveViewOfContext):
+		return &Refusal{http.StatusForbidden, CodeForbidden, "this key does not carry the scope " +
+			webauth.ScopeBrowserContexts + ", which a view of a session of a context needs"}
 	case errors.Is(err, ErrBrowserRefused):
 		reason := "the live view request is not one this control plane offers"
 		if refusal, ok := errors.AsType[*BrowserRefusal](err); ok && refusal.Reason != "" {

@@ -9,11 +9,14 @@
 # request passes, so it is where a missing one is caught, before the merge rather
 # than in an audit after it.
 #
-# WHO IS CHECKED. A pull request opened by the repository's owner, or by a bot,
-# is not: the owner holds the copyright already, and a bot's commits are
-# generated. The exemption reads the pull request's author as GitHub records it
-# (DCO_PR_AUTHOR), never a commit's author field, which anyone can set to any
-# name and address.
+# WHO IS CHECKED. A pull request opened by the repository's owner, by a login
+# DCO_COPYRIGHT_HOLDERS names, or by a bot, is not: the owner and the copyright
+# holders hold the copyright already, and a bot's commits are generated. The
+# holders are a list because an organisation owns the repository while a person
+# holds the copyright (NOTICE); the workflow names them only for billet's own
+# repository, so in a fork the same login is a contributor. The exemption reads
+# the pull request's author as GitHub records it (DCO_PR_AUTHOR), never a
+# commit's author field, which anyone can set to any name and address.
 #
 # WHAT IS CHECKED. Every commit the pull request adds and its base lacks must
 # carry a sign-off naming that commit's own author, merges included: a merge can
@@ -30,7 +33,8 @@
 # either is caught by the maintainer's review of the diff, not by the check.
 #
 # Environment: DCO_EVENT (github.event_name), DCO_PR_AUTHOR (the pull request
-# author's login), DCO_OWNER (github.repository_owner).
+# author's login), DCO_OWNER (github.repository_owner), DCO_COPYRIGHT_HOLDERS
+# (logins separated by spaces, compared whole; optional).
 set -euo pipefail
 
 if [[ "${DCO_EVENT:-}" != pull_request ]]; then
@@ -49,6 +53,14 @@ if [[ $author == "$owner" || $author == *'[bot]' ]]; then
 	echo "dco: opened by $author, who is not asked to sign off"
 	exit 0
 fi
+# Split on whitespace only, never globbed: a holder is a login, compared whole.
+read -r -a holders <<<"${DCO_COPYRIGHT_HOLDERS:-}"
+for holder in ${holders[@]+"${holders[@]}"}; do
+	if [[ $author == "$holder" ]]; then
+		echo "dco: opened by $author, a copyright holder, who is not asked to sign off"
+		exit 0
+	fi
+done
 
 if [[ $(git rev-parse --is-shallow-repository) != false ]]; then
 	echo "dco: the clone is shallow, so the pull request's commits below the cut are unseen" >&2
