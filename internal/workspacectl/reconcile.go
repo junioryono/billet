@@ -809,7 +809,7 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 
 	body.Deliveries = deliveries
 
-	res, started, err := c.Computes.Start(ctx, cmp, kind, body)
+	res, started, err := c.Start(ctx, cmp, kind, body)
 	if err != nil || !started {
 		return err
 	}
