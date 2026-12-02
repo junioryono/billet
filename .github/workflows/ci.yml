@@ -1698,7 +1698,8 @@ jobs:
   # A CONTRIBUTOR'S COMMITS ARE SIGNED OFF under the Developer Certificate of
   # Origin (scripts/dco.sh). KEPT rather than a family: whether a commit is signed
   # off has nothing to do with the paths it touches. A push, and a pull request the
-  # owner or a bot opened, pass at once, so the job costs only a clone there.
+  # owner, a copyright holder or a bot opened, pass at once, so the job costs only
+  # a clone there.
   dco:
     runs-on: billet-1vcpu-ubuntu-2404
     steps:
@@ -1712,6 +1713,10 @@ jobs:
           DCO_EVENT: ${{ github.event_name }}
           DCO_PR_AUTHOR: ${{ github.event.pull_request.user.login }}
           DCO_OWNER: ${{ github.repository_owner }}
+          # The copyright holder NOTICE names, who opens pull requests in the
+          # billet-dev organisation's repository. Only there: in a fork, the
+          # same login is a contributor like any other.
+          DCO_COPYRIGHT_HOLDERS: ${{ github.repository == 'billet-dev/billet' && 'junioryono' || '' }}
           # Named in the repair a refusal prints: billet's own repository and
           # this pull request's base, never the contributor's origin.
           DCO_UPSTREAM: ${{ github.server_url }}/${{ github.repository }}
