@@ -78,33 +78,43 @@ func checkEFSHomes(ctx context.Context, env cli.Env, cfg *config.Config, uids ef
 	targets, reportErr := reportEFSHomes(ctx, env, e, deployment, checkUID, skipNetwork,
 		awsefs.New(e.Region, e.EFSEndpoint, creds, nil), awssts.New(e.Region, e.STSEndpoint, creds, nil))
 
-	probeErr := checkEFSHomeProbes(ctx, env, e.FileSystemID, targets, uids)
+	// THE NODES' TUNNELS ARE REPORTED, NEVER REFUSED, as a backup's age is: they are the
+	// fleet's state, not this control plane's, and only its own running controller asks
+	// them again. A check that refused them would refuse the converge that upgrades the
+	// plane before its nodes, and the one that starts a controller stopped long enough for
+	// every answer to age. Neither of its two answers is ever "reached".
+	notReached, unchecked := checkEFSHomeProbes(ctx, env, e.FileSystemID, targets, uids)
 
-	// ADVISORY DURING MAINTENANCE, a read that failed included: an upgrade's own check runs
-	// before the controller that asks the nodes is the new one, and a node's answer is old,
-	// older than the probe's wire or unreadable until it is; refusing the upgrade would
-	// refuse what makes them answer.
-	if probeErr != nil && skipNetwork {
-		fmt.Fprintf(env.Stdout, "         (during maintenance this is reported, not refused: %v)\n", probeErr)
-
-		probeErr = nil
+	// TWO ANSWERS, NEVER ONE: a target a node did not reach, and a node whose tunnel could
+	// not be told (no answer, an old one, an older wire, a row that does not read).
+	if notReached != nil {
+		fmt.Fprintf(env.Stdout, "         NOT REACHED: %v\n", notReached)
 	}
 
-	return errors.Join(reportErr, probeErr)
+	if unchecked != nil {
+		fmt.Fprintf(env.Stdout, "         UNCHECKED: %v\n", unchecked)
+	}
+
+	if notReached != nil || unchecked != nil {
+		fmt.Fprintln(env.Stdout, "         (reported, not refused: the running controller asks each node again "+
+			"every ten minutes and at each registration)")
+	}
+
+	return reportErr
 }
 
 // checkEFSHomeProbes reads the nodes' tunnels from the ledger alone, which maintenance does
-// not take away, and judges them.
-func checkEFSHomeProbes(ctx context.Context, env cli.Env, fileSystem string, targets []string, uids efsUIDs) error {
+// not take away, and judges them: what no node reached, and what could not be told.
+func checkEFSHomeProbes(ctx context.Context, env cli.Env, fileSystem string, targets []string, uids efsUIDs,
+) (error, error) {
 	nodes, err := uids.WorkspaceNodes(ctx)
 	if err != nil {
-		return fmt.Errorf("server.workspaces.homes.efs: could not list the nodes that run workspaces, whose "+
-			"tunnels are judged: %w", err)
+		return nil, fmt.Errorf("could not list the nodes that run workspaces, whose tunnels are judged: %w", err)
 	}
 
 	probes, err := uids.EFSHomeProbes(ctx)
 	if err != nil {
-		return fmt.Errorf("server.workspaces.homes.efs: could not read the nodes' tunnel probes: %w", err)
+		return nil, fmt.Errorf("could not read the nodes' tunnel probes: %w", err)
 	}
 
 	return reportEFSHomeProbes(env, fileSystem, targets, nodes, probes, time.Now())
@@ -127,9 +137,9 @@ const efsProbeStale = 30 * time.Minute
 
 // reportEFSHomeProbes judges each node that runs workspaces by its last probe of the EFS
 // homes (#1184): every mount target reached over the tunnel's TLS, from this file system,
-// within efsProbeStale. A node with no answer, an old one, one of another file system or
-// one older than the probe's wire is could-not-tell, which fails as no does (during an
-// upgrade's own check its caller reports it instead). targets is
+// within efsProbeStale. A target a node did not reach is notReached; a node with no answer,
+// an old one, one of another file system or one older than the probe's wire is unchecked,
+// could-not-tell, never reached. targets is
 // the mount targets EFS lists now, nil when they were not read (maintenance, or a failed
 // read already reported): each must be one the answer reached.
 //
@@ -138,7 +148,7 @@ const efsProbeStale = 30 * time.Minute
 // access point is not what a probe shows.
 func reportEFSHomeProbes(env cli.Env, fileSystem string, targets []string, nodes []alloc.WorkspaceNode,
 	probes []alloc.EFSHomeProbe, now time.Time,
-) error {
+) (error, error) {
 	byNode := map[string]alloc.EFSHomeProbe{}
 
 	for _, p := range probes {
@@ -146,8 +156,9 @@ func reportEFSHomeProbes(env cli.Env, fileSystem string, targets []string, nodes
 	}
 
 	var (
-		errs  []error
-		asked int
+		errs    []error
+		unknown []error
+		asked   int
 	)
 
 	for _, n := range nodes {
@@ -161,26 +172,23 @@ func reportEFSHomeProbes(env cli.Env, fileSystem string, targets []string, nodes
 
 		switch {
 		case n.Wire < nodeapi.VersionHomesProbe:
-			// COULD-NOT-TELL, which refuses as no does: the control plane's own upgrade check
-			// reports it rather than refuse it, and a node's never reads the homes, so the
-			// order nodes are upgraded in is not refused.
-			errs = append(errs, fmt.Errorf("node %s speaks wire %d, older than the probe's %d, so whether it "+
+			unknown = append(unknown, fmt.Errorf("node %s speaks wire %d, older than the probe's %d, so whether it "+
 				"reaches the homes could not be told: upgrade it", n.Name, n.Wire, nodeapi.VersionHomesProbe))
 
 			continue
 		case !ok:
-			errs = append(errs, fmt.Errorf("node %s has not answered a probe of its tunnel yet, so whether it "+
+			unknown = append(unknown, fmt.Errorf("node %s has not answered a probe of its tunnel yet, so whether it "+
 				"reaches the homes could not be told: is it registered, with node.efs_homes set, and is the "+
 				"controller running?", n.Name))
 
 			continue
 		case p.FileSystem != fileSystem:
-			errs = append(errs, fmt.Errorf("node %s was last probed against %s, not %s", n.Name, p.FileSystem,
+			unknown = append(unknown, fmt.Errorf("node %s was last probed against %s, not %s", n.Name, p.FileSystem,
 				fileSystem))
 
 			continue
 		case now.Sub(p.ProbedAt) > efsProbeStale:
-			errs = append(errs, fmt.Errorf("node %s last answered a probe at %s, more than %s ago, so whether it "+
+			unknown = append(unknown, fmt.Errorf("node %s last answered a probe at %s, more than %s ago, so whether it "+
 				"reaches the homes now could not be told: is the controller running?", n.Name,
 				p.ProbedAt.UTC().Format(time.RFC3339), efsProbeStale))
 
@@ -188,7 +196,7 @@ func reportEFSHomeProbes(env cli.Env, fileSystem string, targets []string, nodes
 		case p.ProbedAt.After(now.Add(efsProbeSkew)):
 			// LATER THAN NOW: this host's clock and the controller's disagree, and how old the
 			// answer is could not be told.
-			errs = append(errs, fmt.Errorf("node %s's last answer is dated %s, later than this host's clock, so "+
+			unknown = append(unknown, fmt.Errorf("node %s's last answer is dated %s, later than this host's clock, so "+
 				"how old it is could not be told", n.Name, p.ProbedAt.UTC().Format(time.RFC3339)))
 
 			continue
@@ -220,7 +228,7 @@ func reportEFSHomeProbes(env cli.Env, fileSystem string, targets []string, nodes
 			if !named[t] {
 				failed = true
 
-				errs = append(errs, fmt.Errorf("node %s's last answer did not ask mount target %s, so whether it "+
+				unknown = append(unknown, fmt.Errorf("node %s's last answer did not ask mount target %s, so whether it "+
 					"reaches it could not be told", n.Name, t))
 			}
 		}
@@ -235,11 +243,7 @@ func reportEFSHomeProbes(env cli.Env, fileSystem string, targets []string, nodes
 		fmt.Fprintln(env.Stdout, "         no node runs workspaces yet, so no tunnel has been probed")
 	}
 
-	if err := errors.Join(errs...); err != nil {
-		return fmt.Errorf("server.workspaces.homes.efs: a node's tunnel to the homes is not proved: %w", err)
-	}
-
-	return nil
+	return errors.Join(errs...), errors.Join(unknown...)
 }
 
 // probeMeaning is a mount target's outcome in an operator's words.

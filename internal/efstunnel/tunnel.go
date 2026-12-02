@@ -71,6 +71,9 @@ type Tunnel struct {
 	// noAccessPoint makes every certificate name no access point: the live test's, to show
 	// the file system refuses one. A tunnel never sets it.
 	noAccessPoint bool
+	// dialBound is how long one mount target is given to connect and complete TLS: the
+	// package's, which a test shortens.
+	dialBound time.Duration
 
 	mu      sync.Mutex
 	id      Identity
@@ -128,7 +131,8 @@ func New(id Identity, targets []netip.Addr, opts ...Option) (*Tunnel, error) {
 
 	d := &net.Dialer{}
 	t := &Tunnel{key: key, targets: slices.Clone(targets), dial: d.DialContext, now: time.Now, id: id,
-		reserved: fromReservedPort, conns: map[net.Conn]carried{}, anchors: amazonRootKeys, done: make(chan struct{})}
+		reserved: fromReservedPort, conns: map[net.Conn]carried{}, anchors: amazonRootKeys, done: make(chan struct{}),
+		dialBound: dialBound}
 
 	for _, o := range opts {
 		o(t)
@@ -629,7 +633,7 @@ func (t *Tunnel) clientConfig(id Identity) (*tls.Config, error) {
 }
 
 func (t *Tunnel) dialOne(ctx context.Context, target netip.Addr, conf *tls.Config) (*tls.Conn, error) {
-	ctx, cancel := context.WithTimeout(ctx, dialBound)
+	ctx, cancel := context.WithTimeout(ctx, t.dialBound)
 	defer cancel()
 
 	raw, err := t.dial(ctx, "tcp", net.JoinHostPort(target.String(), strconv.Itoa(Port)))

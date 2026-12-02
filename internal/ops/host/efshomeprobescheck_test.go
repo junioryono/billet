@@ -34,10 +34,11 @@ func (l probeLedger) EFSHomeProbes(context.Context) ([]alloc.EFSHomeProbe, error
 	return nil, l.probesErr
 }
 
-// DURING MAINTENANCE A NODE'S UNPROVED TUNNEL IS REPORTED AND NEVER REFUSED: an upgrade's
-// own check runs before the controller that asks the nodes is the new one, so refusing
-// would refuse the upgrade that makes them answer. Outside maintenance it refuses.
-func TestTheNodesTunnelsAreAdvisoryDuringMaintenance(t *testing.T) {
+// A NODE'S UNPROVED TUNNEL IS REPORTED AND NEVER REFUSED, in maintenance or out: the
+// converge that upgrades a control plane before its nodes, and the one that starts a
+// controller stopped long enough for every answer to age, run billet check before the
+// controller that asks them is running. An unreadable probe the same.
+func TestTheNodesTunnelsAreReportedNeverRefused(t *testing.T) {
 	t.Parallel()
 
 	e := checkEFSConfig()
@@ -47,25 +48,29 @@ func TestTheNodesTunnelsAreAdvisoryDuringMaintenance(t *testing.T) {
 	var out bytes.Buffer
 
 	if err := checkEFSHomes(t.Context(), cli.Env{Stdout: &out}, cfg, probeLedger{}, true); err != nil {
-		t.Fatalf("during maintenance a node's unproved tunnel refused the check: %v", err)
+		t.Fatalf("a node's unproved tunnel refused the check: %v", err)
 	}
 
-	if !strings.Contains(out.String(), "reported, not refused") || !strings.Contains(out.String(), "node-a") {
-		t.Errorf("during maintenance the check said %q, without the node's tunnel", out.String())
+	if !strings.Contains(out.String(), "UNCHECKED") || !strings.Contains(out.String(), "node-a") ||
+		strings.Contains(out.String(), "proved") || strings.Contains(out.String(), "NOT REACHED") {
+		t.Errorf("the check said %q, without the node's unproved tunnel", out.String())
 	}
 
-	// AN UNREADABLE PROBE THE SAME during maintenance, and refused outside it.
+	// AN UNREADABLE PROBE THE SAME: said, and never read as reached.
 	unreadable := probeLedger{probesErr: errors.New("alloc: node node-a's EFS home probe: a malformed outcome")}
 
 	out.Reset()
 
 	if err := checkEFSHomes(t.Context(), cli.Env{Stdout: &out}, cfg, unreadable, true); err != nil ||
-		!strings.Contains(out.String(), "reported, not refused") {
-		t.Errorf("during maintenance an unreadable probe = %v, said %q", err, out.String())
+		!strings.Contains(out.String(), "UNCHECKED") || !strings.Contains(out.String(), "could not read") ||
+		strings.Contains(out.String(), "proved") {
+		t.Errorf("an unreadable probe = %v, said %q", err, out.String())
 	}
 
-	if err := checkEFSHomeProbes(t.Context(), cli.Env{Stdout: &out}, e.FileSystemID, nil, unreadable); err == nil {
-		t.Error("outside maintenance an unreadable probe passed")
+	if notReached, unchecked := checkEFSHomeProbes(t.Context(), cli.Env{Stdout: &out}, e.FileSystemID, nil,
+		unreadable); notReached != nil || unchecked == nil {
+		t.Errorf("an unreadable probe was judged %v not reached and %v unchecked, want could-not-tell", notReached,
+			unchecked)
 	}
 }
 
@@ -98,9 +103,9 @@ func TestTheCheckJudgesEachNodesTunnelByItsLastAnswer(t *testing.T) {
 	run := func(nodes []alloc.WorkspaceNode, probes []alloc.EFSHomeProbe) (string, error) {
 		var out bytes.Buffer
 
-		err := reportEFSHomeProbes(cli.Env{Stdout: &out}, fs, targets, nodes, probes, now)
+		notReached, unchecked := reportEFSHomeProbes(cli.Env{Stdout: &out}, fs, targets, nodes, probes, now)
 
-		return out.String(), err
+		return out.String(), errors.Join(notReached, unchecked)
 	}
 
 	// PASSES: every target reached, recently, of this file system; a node that runs no

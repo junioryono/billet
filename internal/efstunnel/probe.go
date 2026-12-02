@@ -94,12 +94,15 @@ func (t *Tunnel) Probe(ctx context.Context) ([]ProbeResult, error) {
 func (t *Tunnel) probeOne(ctx context.Context, target netip.Addr, conf *tls.Config) string {
 	// A GUEST'S CONNECTION IS GIVEN dialBound TO CONNECT AND SHAKE HANDS, and a target that
 	// takes longer is one its tunnel would pass over, so the probe's is no longer.
-	dialCtx, cancel := context.WithTimeout(ctx, dialBound)
+	dialCtx, cancel := context.WithTimeout(ctx, t.dialBound)
 	defer cancel()
 
+	// A CONNECTION NEVER MADE IS UNREACHABLE, however long it was tried for: a security group
+	// that drops the SYN is the commonest way not to reach a target, and that is what an
+	// operator is told. Only the probe's own bound passing makes it a timeout.
 	raw, err := t.dial(dialCtx, "tcp", net.JoinHostPort(target.String(), fmt.Sprint(Port)))
 	if err != nil {
-		return timedOut(dialCtx, ProbeUnreachable)
+		return timedOut(ctx, ProbeUnreachable)
 	}
 	defer raw.Close()
 

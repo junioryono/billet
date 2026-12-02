@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"sync"
 	"testing"
 	"time"
 )
@@ -152,10 +153,32 @@ func TestAProbeTellsAnUnreachableTargetFromATLSFailure(t *testing.T) {
 	if len(got) != 1 || got[0].Reason != ProbeTimeout || time.Since(began) > probeBound {
 		t.Errorf("a silent target answered %+v after %s, want a timeout within the bound", got, time.Since(began))
 	}
+}
 
-	// ONE THAT TAKES THE CONNECTION AND NEVER SHAKES HANDS times out too, never a TLS
-	// failure: its silence says nothing about its certificate.
+// WITHIN THE PROBE'S BOUND, A TARGET GIVEN ITS DIAL BOUND IS TOLD APART BY WHERE IT STOPPED:
+// a connection never made is unreachable however long it was tried, as a security group
+// that drops the SYN leaves it, and one taken but never shaken hands on is a timeout, never
+// a TLS failure, since its silence says nothing about its certificate.
+func TestATargetThatRanOutOfItsDialBoundSaysWhereItStopped(t *testing.T) {
+	t.Parallel()
+
+	m := newMountTargetAnswering(t, identity().ServerName(), nullAnswer(acceptSuccess, false, false))
+
 	mute := listenTest(t)
+
+	var (
+		mu       sync.Mutex
+		accepted []net.Conn
+	)
+
+	t.Cleanup(func() {
+		mu.Lock()
+		defer mu.Unlock()
+
+		for _, c := range accepted {
+			_ = c.Close()
+		}
+	})
 
 	go func() {
 		for {
@@ -164,25 +187,41 @@ func TestAProbeTellsAnUnreachableTargetFromATLSFailure(t *testing.T) {
 				return
 			}
 
-			t.Cleanup(func() { _ = c.Close() })
+			mu.Lock()
+			accepted = append(accepted, c)
+			mu.Unlock()
 		}
 	}()
 
-	quiet, err := New(identity(), []netip.Addr{unreachable}, WithRoots(m.roots),
-		WithDialer(func(ctx context.Context, network, _ string) (net.Conn, error) {
+	var d net.Dialer
+
+	dropped, silent := netip.MustParseAddr("10.2.1.10"), netip.MustParseAddr("10.2.1.11")
+
+	tun, err := New(identity(), []netip.Addr{dropped, silent}, WithRoots(m.roots),
+		WithDialer(func(ctx context.Context, network, to string) (net.Conn, error) {
+			if to == net.JoinHostPort(dropped.String(), "2049") {
+				// A SYN NOTHING ANSWERS: the dial waits until it is given up.
+				<-ctx.Done()
+
+				return nil, ctx.Err()
+			}
+
 			return d.DialContext(ctx, network, mute.Addr().String())
 		}))
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	t.Cleanup(func() { _ = quiet.Close() })
+	t.Cleanup(func() { _ = tun.Close() })
 
-	ctx, cancel = context.WithTimeout(t.Context(), time.Second)
+	tun.dialBound = 200 * time.Millisecond
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 
-	if got, err := quiet.Probe(ctx); err != nil || len(got) != 1 || got[0].Reason != ProbeTimeout {
-		t.Errorf("a target that never shook hands answered %+v (%v), want a timeout", got, err)
+	got, err := tun.Probe(ctx)
+	if err != nil || len(got) != 2 || got[0].Reason != ProbeUnreachable || got[1].Reason != ProbeTimeout {
+		t.Errorf("the probe answered %+v (%v), want %s unreachable and %s timed out", got, err, dropped, silent)
 	}
 }
 
