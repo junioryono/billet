@@ -156,9 +156,20 @@ func (h *recordingHomes) seen() ([]string, []string) {
 	return slices.Clone(h.attached), slices.Clone(h.detached)
 }
 
+// aHomeDelivery is a cephfs home as the control plane hands one over (#1157): its owner,
+// and the subvolume and key it authorized for the compute.
 func aHomeDelivery() nodeapi.WorkspaceDelivery {
 	return nodeapi.WorkspaceDelivery{Kind: nodeapi.DeliveryHome, Home: &nodeapi.HomeDelivery{
-		Backend: config.HomesCephFS, Owner: nodeapi.HomeOwner{Org: 42, User: 7}}}
+		Backend: config.HomesCephFS, Owner: nodeapi.HomeOwner{Org: 42, User: 7},
+		Ceph: &nodeapi.CephHomeDelivery{FSID: "3ca15a40-d93c-4e23-8289-ff75d0d39b85",
+			Monitors: []string{"10.20.0.5:3300"}, FS: "homes", Path: "/volumes/billet/h1/x",
+			Entity: "billet-home-homes-billet-h1-c1", Key: nodeapi.NewCredential("AQBzZWNyZXR0aRAAMDEyMzQ1Njc4OWFiY2RlZg==")},
+	}}
+}
+
+// aNamedHome is the home a destroy or a removal names: its backend and owner, no key.
+func aNamedHome() *nodeapi.HomeDelivery {
+	return &nodeapi.HomeDelivery{Backend: config.HomesCephFS, Owner: nodeapi.HomeOwner{Org: 42, User: 7}}
 }
 
 // homesRunner is a launching runner that provisions homes through homes, recording
@@ -339,7 +350,7 @@ func TestADestroyDetachesTheHomeOnceTheVMMIsGone(t *testing.T) {
 
 	compute := strings.Repeat("b", workspace.IDLength)
 	name := provider.InstanceName(compute)
-	home := aHomeDelivery().Home
+	home := aNamedHome()
 
 	homes := &recordingHomes{}
 	r, _ := homesRunner(t, map[string]*provider.Instance{name: {ID: name, Name: name, Running: true}}, homes)
@@ -509,7 +520,7 @@ func TestADestroyNotProvedLetsGoOfNoHome(t *testing.T) {
 	host.asyncTeardown = true
 
 	res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceDestroy,
-		nodeapi.WorkspaceCommand{Compute: compute, Provider: config.ProviderFirecracker, Home: aHomeDelivery().Home}, false)
+		nodeapi.WorkspaceCommand{Compute: compute, Provider: config.ProviderFirecracker, Home: aNamedHome()}, false)
 	if !res.OK || res.Workspace.Stopped {
 		t.Fatalf("an asynchronous destroy answered %+v", res)
 	}
@@ -538,7 +549,7 @@ func TestAHomeAndAnAgentsStartAreCheckedWhole(t *testing.T) {
 			c.Deliveries = nodeapi.WorkspaceDeliveries{aHomeDelivery()}
 		}, "never lapses"},
 		"a destroy's home on a launch": {nodeapi.CommandWorkspaceLaunch, func(c *nodeapi.WorkspaceCommand) {
-			c.Home = aHomeDelivery().Home
+			c.Home = aNamedHome()
 		}, "only a workspace's destroy"},
 		"a name on a destroy": {nodeapi.CommandWorkspaceDestroy, func(c *nodeapi.WorkspaceCommand) {
 			c.Name = "feature-x"
@@ -1291,7 +1302,7 @@ func TestADestroysHintIsAskedWithNoRecord(t *testing.T) {
 
 			res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceDestroy,
 				nodeapi.WorkspaceCommand{Compute: compute, Provider: config.ProviderFirecracker,
-					Home: aHomeDelivery().Home}, false)
+					Home: aNamedHome()}, false)
 			if !res.OK || !res.Workspace.Stopped {
 				t.Fatalf("a destroy of a VMM already gone answered %+v (%s)", res.Workspace, res.Error)
 			}
@@ -1348,7 +1359,7 @@ func TestAHomeGivenElsewhereIsHeldThoughItsRecordCouldNotSaySo(t *testing.T) {
 
 	res = r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceDestroy,
 		nodeapi.WorkspaceCommand{Compute: cmd.Compute, Provider: config.ProviderFirecracker,
-			Home: aHomeDelivery().Home}, false)
+			Home: aNamedHome()}, false)
 	if res.Workspace.Stopped || !strings.Contains(res.Error, "an operator revokes it") {
 		t.Errorf("a destroy of the held home answered %+v (%s)", res.Workspace, res.Error)
 	}
@@ -1492,7 +1503,7 @@ func TestARestartedNodeHoldsEveryMarkedRecord(t *testing.T) {
 	}
 
 	res := next.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceDestroy,
-		nodeapi.WorkspaceCommand{Compute: own, Provider: config.ProviderFirecracker, Home: aHomeDelivery().Home}, false)
+		nodeapi.WorkspaceCommand{Compute: own, Provider: config.ProviderFirecracker, Home: aNamedHome()}, false)
 	if res.Workspace.Stopped || !strings.Contains(res.Error, "held for an operator") {
 		t.Errorf("a destroy of a held compute whose record was lost answered %+v (%s)", res.Workspace, res.Error)
 	}

@@ -1,13 +1,15 @@
 ---
-# A node that provisions workspace owners' credential homes (node.ceph.homes, #513):
+# A control plane that provisions workspace owners' credential homes
+# (server.workspaces.homes.cephfs, #513, #1157), on a host that administers its Ceph:
 # the CephFS volume they live in with an active MDS, a quota on every data pool the
 # volume has, the subvolume group, and the provisioning identity with exactly the caps
 # internal/store/ceph's ProvisioningCaps names (TestTheRoleGrantsTheProvisioningCaps
-# holds the two together). `billet check` proves each of these again on the node.
-- name: Name this node's homes
+# holds the two together). `billet check` proves each of these again on the control
+# plane's host, the one host that holds the identity's keyring: no workspace node holds it.
+- name: Name this deployment's homes
   ansible.builtin.set_fact:
-    billet_homes_fs: "{{ billet_effective_config.node.ceph.homes.fs | default('', true) }}"
-    billet_homes_group: "{{ billet_effective_config.node.ceph.homes.group | default('', true) }}"
+    billet_homes_fs: "{{ billet_effective_config.server.workspaces.homes.cephfs.fs | default('', true) }}"
+    billet_homes_group: "{{ billet_effective_config.server.workspaces.homes.cephfs.group | default('', true) }}"
 
 # ONE PROVISIONING IDENTITY PER VOLUME AND GROUP, config's default (DefaultHomesUser):
 # two deployments naming one identity would have the second refused by get-or-create
@@ -15,7 +17,7 @@
 - name: Name the provisioning identity
   ansible.builtin.set_fact:
     billet_homes_user: >-
-      {{ billet_effective_config.node.ceph.homes.user
+      {{ billet_effective_config.server.workspaces.homes.cephfs.user
          | default('billet-homes-' ~ billet_homes_fs ~ '-' ~ billet_homes_group, true) }}
 
 # THE VOLUME AND THE GROUP ARE REQUIRED AND HOLD NEITHER '-' NOR '_': each ends its
@@ -33,8 +35,8 @@
       - billet_homes_user != billet_ceph_user
       - not (billet_homes_user is match('^client[.]'))
     fail_msg: >-
-      node.ceph.homes.fs and node.ceph.homes.group are required, one volume per deployment, each of letters,
-      digits and '.', with neither '-' nor '_'; and node.ceph.homes.user ({{ billet_homes_user }}) is neither
+      server.workspaces.homes.cephfs.fs and its group are required, one volume per deployment, each of letters,
+      digits and '.', with neither '-' nor '_'; and server.workspaces.homes.cephfs.user ({{ billet_homes_user }}) is neither
       admin nor the node's rbd identity, and carries no client. prefix.
 
 # EXACTLY ProvisioningCaps' (TestTheRoleGrantsTheProvisioningCaps renders these and
@@ -46,7 +48,7 @@
 - name: Name the provisioning identity's keyring and caps
   ansible.builtin.set_fact:
     billet_homes_keyring: >-
-      {{ billet_effective_config.node.ceph.homes.keyring_path
+      {{ billet_effective_config.server.workspaces.homes.cephfs.keyring_path
          | default('/etc/ceph/ceph.client.' ~ billet_homes_user ~ '.keyring', true) }}
     billet_homes_mon_caps: >-
       allow r, allow command "auth get" with entity prefix client.billet-home-{{ billet_homes_fs }}-{{ billet_homes_group }}-
@@ -69,7 +71,7 @@
     that:
       - (billet_ceph_homes_pool_quota_gib | int) > 0
     fail_msg: >-
-      node.ceph.homes is set, so set billet_ceph_homes_pool_quota_gib: the most every credential home
+      server.workspaces.homes.cephfs is set, so set billet_ceph_homes_pool_quota_gib: the most every credential home
       together may hold, which Ceph enforces on the volume's data pool.
 
 - name: Read the CephFS volumes
@@ -225,7 +227,7 @@
     fail_msg: >-
       ceph auth get-or-create client.{{ billet_homes_user }} answered {{ billet_homes_created_identity.rc }}:
       {{ billet_homes_created_identity.stderr | default('') }}. An identity of that name with other caps is not
-      changed: name an identity of this deployment's own in node.ceph.homes.user, or, if that one is this
+      changed: name an identity of this deployment's own in server.workspaces.homes.cephfs.user, or, if that one is this
       deployment's, remove it and converge again.
 
 - name: Read the provisioning identity's keyring
@@ -246,13 +248,15 @@
       ceph auth get client.{{ billet_homes_user }} answered {{ billet_homes_identity.rc }}:
       {{ billet_homes_identity.stderr | default('') }}
 
+# READ BY THE CONTROL PLANE, which runs as the service account and never as root: the
+# service group reads it and nothing else does.
 - name: Install the provisioning identity's keyring
   ansible.builtin.copy:
     content: "{{ billet_homes_identity.stdout | trim }}\n"
     dest: "{{ billet_homes_keyring }}"
     owner: root
-    group: root
-    mode: "0600"
+    group: "{{ billet_service_group }}"
+    mode: "0640"
   no_log: true
   become: true
 

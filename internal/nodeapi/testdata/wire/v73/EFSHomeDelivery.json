@@ -1,0 +1,14 @@
+{
+  "file_system": "EFSHomeDelivery.file_system",
+  "region": "EFSHomeDelivery.region",
+  "access_point": "EFSHomeDelivery.access_point",
+  "access_point_arn": "EFSHomeDelivery.access_point_arn",
+  "mount_targets": [
+    "EFSHomeDelivery.mount_targets[0]"
+  ],
+  "uid": 1533083201,
+  "access_key_id": "EFSHomeDelivery.access_key_id",
+  "secret_access_key": "EFSHomeDelivery.secret_access_key",
+  "session_token": "EFSHomeDelivery.session_token",
+  "expires_at": "2044-08-19T05:53:54Z"
+}

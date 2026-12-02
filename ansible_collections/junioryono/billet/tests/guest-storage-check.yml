@@ -30,7 +30,7 @@
           ceph:
             image_pool: i
             cache_pool: c
-            homes: {fs: homes, public_network: [10.20.0.0/24, 10.21.0.0/24]}
+            homes: {public_network: [10.20.0.0/24, 10.21.0.0/24]}
     # The rule internal/egress pins too (TestTheRolesGuardAdmitsTheStorageMark), by the
     # mark, the ports and the comment checkStorageGuard looks for.
     billet_gate_rule: >-

@@ -1201,6 +1201,29 @@ func homeRequest(d nodeapi.HomeDelivery) (agentauth.HomeRequest, error) {
 		req.EFS = &home
 	}
 
+	// A CEPHFS HOME'S KEY, which the control plane authorized for this compute (#1157):
+	// handed to the guest's receiver and held nowhere else.
+	if d.Ceph != nil {
+		c := d.Ceph
+		home := agentauth.Home{FSID: c.FSID, FS: c.FS, Path: c.Path, Entity: c.Entity,
+			Key: agentauth.Secret(c.Key.Reveal())}
+
+		for _, m := range c.Monitors {
+			addr, err := netip.ParseAddrPort(m)
+			if err != nil {
+				return agentauth.HomeRequest{}, errors.New("a cephfs home's monitor is not an address and port")
+			}
+
+			home.Monitors = append(home.Monitors, addr)
+		}
+
+		if err := home.Validate(); err != nil {
+			return agentauth.HomeRequest{}, err
+		}
+
+		req.Ceph = &home
+	}
+
 	return req, req.Validate()
 }
 

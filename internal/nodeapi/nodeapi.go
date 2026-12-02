@@ -187,7 +187,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 72
+	Version = 73
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -966,6 +966,20 @@ const (
 	// VersionWorkspaceSuspends always meant. The view, release and fork commands keep
 	// VersionWorkspaceSuspends as their floor. MinVersion does not move.
 	VersionWorkspaceForks = 72
+
+	// VersionPlaneHomes is the version from which a cephfs home is provisioned by the
+	// control plane (#1157, #1214): a start's home delivery carries the subvolume and the
+	// key the plane authorized for that one compute (HomeDelivery.Ceph), and a node that
+	// lists cephfs holds no provisioning identity and hands the key to its guest. The
+	// plane, which alone holds the identity, revokes each compute's key once the compute
+	// is proved gone, whatever its node did or could not do.
+	//
+	// REFUSED, NEVER REPORTED. A node below it provisions homes itself and would ignore a
+	// delivered key, so the plane reads a registration's cephfs only at this version
+	// (negotiatedWorkspaces) and sends a cephfs home only to a process at it; a cephfs
+	// home that carries no key is refused by a node at it, so an older plane's start waits.
+	// A destroy still names its home without a key. MinVersion does not move.
+	VersionPlaneHomes = 73
 )
 
 // Range is the span of wire versions a build speaks, inclusive at both ends.

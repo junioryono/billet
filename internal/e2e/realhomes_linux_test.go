@@ -46,7 +46,10 @@ func (ownersWriteAccess) ProveNewOwner(_ context.Context, owner, _, _ string) (a
 // realHomes is the CephFS volume a real run keeps homes on, read from the environment
 // ceph's own real homes test reads.
 type realHomes struct {
-	cfg config.CephConfig
+	// cfg is the control plane's homes block, which provisions every home (#1157), and
+	// network the public network each node's node.ceph.homes carries its guests to.
+	cfg     config.CephFSHomesConfig
+	network []string
 	// admin is a keyring that may read any entity, for the test's own checks and its
 	// cleanup's removal of the owners' homes.
 	adminKeyring string
@@ -74,11 +77,9 @@ func requireRealHomes(t *testing.T) realHomes {
 	}
 
 	return realHomes{
-		cfg: config.CephConfig{ConfPath: conf, User: "billet", ImagePool: "unused-images", CachePool: "unused-cache",
-			Homes: &config.CephHomesConfig{
-				FS: fs, Group: group, User: user, KeyringPath: os.Getenv("BILLET_TEST_CEPHFS_KEYRING"),
-				Size: 100 * config.MiB, PublicNetwork: strings.Fields(os.Getenv("BILLET_TEST_CEPHFS_NETWORK")),
-			}},
+		cfg: config.CephFSHomesConfig{ConfPath: conf, FS: fs, Group: group, User: user,
+			KeyringPath: os.Getenv("BILLET_TEST_CEPHFS_KEYRING"), Size: 100 * config.MiB},
+		network:      strings.Fields(os.Getenv("BILLET_TEST_CEPHFS_NETWORK")),
 		adminKeyring: os.Getenv("BILLET_TEST_CEPHFS_ADMIN_KEYRING"),
 	}
 }
@@ -303,8 +304,8 @@ func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.
 				}
 
 				out, err := exec.CommandContext(ctx, "ceph", "--conf", homes.cfg.ConfPath, "--keyring",
-					homes.adminKeyring, "fs", "subvolume", "rm", homes.cfg.Homes.FS, name, "--group_name",
-					homes.cfg.Homes.Group, "--force").CombinedOutput()
+					homes.adminKeyring, "fs", "subvolume", "rm", homes.cfg.FS, name, "--group_name",
+					homes.cfg.Group, "--force").CombinedOutput()
 				if err != nil {
 					t.Errorf("cleanup: remove the home %s: %v: %s", name, err, bytes.TrimSpace(out))
 				}
@@ -327,7 +328,10 @@ func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.
 	nodeHomes := func(t *testing.T, deployment string) map[string]node.HomeAttacher {
 		t.Helper()
 
-		attachers, err := app.NodeHomes(&config.Config{Node: &config.NodeConfig{Ceph: &homes.cfg}}, deployment)
+		// THE NODE CARRIES ITS GUESTS TO THE CLUSTER AND HOLDS NO IDENTITY (#1157); the test's
+		// own provisioner, the control plane's identity, only reads keys back and cleans up.
+		attachers, err := app.NodeHomes(&config.Config{Node: &config.NodeConfig{Ceph: &config.CephConfig{
+			User: "billet", Homes: &config.CephHomesConfig{PublicNetwork: homes.network}}}})
 		if err != nil {
 			t.Fatalf("app.NodeHomes: %v", err)
 		}
@@ -347,7 +351,7 @@ func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.
 				// 2026-12-02): without it the agent exits as it starts.
 				Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{"example.com",
 					"api.anthropic.com", "claude.ai", "claude.com", "platform.claude.com"}}},
-				Homes: &config.HomesConfig{Backend: config.HomesCephFS},
+				Homes: &config.HomesConfig{Backend: config.HomesCephFS, CephFS: &homes.cfg},
 			}
 		}))
 	stop := s.run(t)
@@ -616,7 +620,11 @@ func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.
 		}
 	}
 
-	// DESTROYING A REVOKES A'S COMPUTE'S KEY AND NOTHING ELSE: A2's mount still writes.
+	// DESTROYING A REVOKES A'S COMPUTE'S KEY AND NOTHING ELSE: A2's mount still writes. THE
+	// CONTROL PLANE REVOKES IT (#1157, #1214), once the destroy proved its VMM gone, and
+	// records it revoked.
+	aCompute := workspaceIn(t, s, a.ID).CurrentCompute
+
 	if err := ctl.Request(t.Context(), a.ID, workspace.RequestDestroy, "octocat"); err != nil {
 		t.Fatalf("request destroy: %v", err)
 	}
@@ -625,9 +633,9 @@ func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.
 		return workspaceIn(t, s, a.ID).State == workspace.StateDestroyed
 	})
 
-	if keyThere(t, homes, entities[a.ID]) {
-		t.Errorf("A's compute's key, client.%s, outlived its destroy", entities[a.ID])
-	}
+	waitUntilWithin(t, time.Minute, "A's compute's key, client."+entities[a.ID]+", to be revoked", func() bool {
+		return !keyThere(t, homes, entities[a.ID]) && keysRevoked(t, s, aCompute)
+	})
 
 	for _, ws := range []workspace.Workspace{b, a2} {
 		if !keyThere(t, homes, entities[ws.ID]) {
@@ -643,12 +651,14 @@ func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.
 	holdForLogin(t, s.provider, provider.InstanceName(workspaceIn(t, s, a2.ID).CurrentCompute))
 
 	// THE OTHER TWO DESTROYED AS A IS, through the controller while it runs, so each compute's
-	// key is revoked by its node rather than left to the cluster's teardown.
+	// key is revoked by the control plane rather than left to the cluster's teardown.
 	remaining := []workspace.Workspace{b, a2}
 
 	for i, ws := range []struct {
 		id, owner string
 	}{{b.ID, "hubot"}, {a2.ID, "octocat"}} {
+		compute := workspaceIn(t, s, ws.id).CurrentCompute
+
 		if err := ctl.Request(t.Context(), ws.id, workspace.RequestDestroy, ws.owner); err != nil {
 			t.Fatalf("request destroy: %v", err)
 		}
@@ -657,9 +667,8 @@ func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.
 			return workspaceIn(t, s, ws.id).State == workspace.StateDestroyed
 		})
 
-		if keyThere(t, homes, entities[ws.id]) {
-			t.Errorf("workspace %s's key, client.%s, outlived its destroy", ws.id, entities[ws.id])
-		}
+		waitUntilWithin(t, time.Minute, "workspace "+ws.id+"'s key, client."+entities[ws.id]+", to be revoked",
+			func() bool { return !keyThere(t, homes, entities[ws.id]) && keysRevoked(t, s, compute) })
 
 		// AND ONLY ITS OWN: every workspace not yet destroyed keeps its key.
 		for _, other := range remaining[i+1:] {
@@ -668,6 +677,25 @@ func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.
 			}
 		}
 	}
+}
+
+// keysRevoked reports whether the ledger records every place compute's key was owed at
+// revoked, and at least one.
+func keysRevoked(t *testing.T, s *stack, compute string) bool {
+	t.Helper()
+
+	homes, err := s.alloc.ComputeHomes(t.Context(), compute)
+	if err != nil {
+		t.Fatalf("ComputeHomes: %v", err)
+	}
+
+	for _, h := range homes {
+		if !h.Revoked {
+			return false
+		}
+	}
+
+	return len(homes) > 0
 }
 
 // keyThere reports whether the cluster holds entity's key, read with the admin's keyring:

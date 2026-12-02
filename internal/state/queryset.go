@@ -327,6 +327,10 @@ type ReadOps interface {
 	ReadEFSHomeUIDOwner(ctx context.Context, uid int64) (ledgerdb.ReadEFSHomeUIDOwnerRow, error)
 	ReadEFSHomeAccessPoint(ctx context.Context,
 		arg ledgerdb.ReadEFSHomeAccessPointParams) (ledgerdb.ReadEFSHomeAccessPointRow, error)
+	// Workspace compute homes (migration 109, #1157, #1214).
+	ListComputeHomes(ctx context.Context, computeID string) ([]ledgerdb.WorkspaceComputeHome, error)
+	ListOwedClosedComputeHomes(ctx context.Context) ([]ledgerdb.WorkspaceComputeHome, error)
+	CountOwedComputeHomes(ctx context.Context) (int64, error)
 	// Sealing (migration 90).
 	CountDataKeysUnder(ctx context.Context, keyID string) (int64, error)
 	CountDataKeysByKey(ctx context.Context) ([]ledgerdb.CountDataKeysByKeyRow, error)
@@ -659,6 +663,10 @@ type WriteOps interface {
 	// EFS homes (migration 104, #1176).
 	InsertEFSHomeOwner(ctx context.Context, arg ledgerdb.InsertEFSHomeOwnerParams) error
 	UpsertEFSHomeAccessPoint(ctx context.Context, arg ledgerdb.UpsertEFSHomeAccessPointParams) error
+
+	// Workspace compute homes (migration 109, #1157, #1214).
+	InsertComputeHome(ctx context.Context, arg ledgerdb.InsertComputeHomeParams) error
+	MarkComputeHomeRevoked(ctx context.Context, arg ledgerdb.MarkComputeHomeRevokedParams) (int64, error)
 
 	// Sealing (migration 90).
 	InsertSealingDataKey(ctx context.Context, arg ledgerdb.InsertSealingDataKeyParams) error

@@ -558,26 +558,6 @@ func TestWhatAnAccessPointMustBeBeforeItIsRecorded(t *testing.T) {
 	}
 }
 
-// A CEPHFS HOME CARRIES ITS OWNER AND NOTHING THAT LAPSES.
-func TestACephFSHomeCarriesItsOwnerAlone(t *testing.T) {
-	t.Parallel()
-
-	home, err := CephFSHomes{}.Home(t.Context(), ownedWorkspace(42, 7), workspace.Compute{})
-	if err != nil || home.Backend != config.HomesCephFS || home.Owner != (nodeapi.HomeOwner{Org: 42, User: 7}) ||
-		home.EFS != nil || (CephFSHomes{}).RenewAfter() != 0 {
-		t.Fatalf("a cephfs home = %+v, %v", home, err)
-	}
-
-	if err := (nodeapi.WorkspaceDelivery{Kind: nodeapi.DeliveryHome, Home: &home}).Check(); err != nil {
-		t.Errorf("the wire refuses a cephfs home: %v", err)
-	}
-
-	if _, err := (CephFSHomes{}).Home(t.Context(), ownedWorkspace(0, 7), workspace.Compute{}); !errors.Is(err,
-		workspacectl.ErrHomeRefused) {
-		t.Errorf("an owner without ids = %v, want refused", err)
-	}
-}
-
 // AN OWNER'S UID AN ACCESS POINT NOT THEIRS ALREADY FORCES ON THIS FILE SYSTEM refuses their
 // home here: given on another file system, it would make two owners one identity.
 func TestAUIDAnotherAccessPointForcesHereRefusesTheHome(t *testing.T) {

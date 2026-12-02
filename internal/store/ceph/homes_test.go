@@ -155,12 +155,9 @@ func (f *homesFake) commands() []string {
 	return out
 }
 
-func homesConfig() config.CephConfig {
-	return config.CephConfig{User: "billet", ImagePool: "billet-images", CachePool: "billet-cache",
-		ConfPath: "/etc/ceph/site.conf",
-		Homes: &config.CephHomesConfig{FS: "homes", Group: "billet", User: "billet-homes",
-			KeyringPath: "/etc/ceph/ceph.client.billet-homes.keyring", Size: config.GiB,
-			PublicNetwork: []string{"10.20.0.0/24"}}}
+func homesConfig() config.CephFSHomesConfig {
+	return config.CephFSHomesConfig{ConfPath: "/etc/ceph/site.conf", FS: "homes", Group: "billet",
+		User: "billet-homes", KeyringPath: "/etc/ceph/ceph.client.billet-homes.keyring", Size: config.GiB}
 }
 
 func newTestHomes(t *testing.T, f *homesFake) *Homes {
@@ -272,14 +269,14 @@ func TestWhereTheHomesAreIsTheClustersOwnIdentity(t *testing.T) {
 		}
 	}
 
-	// A MONITOR A GUEST COULD NOT REACH DOES NOT MOVE THE CLUSTER: where it is holds no
+	// A MONITOR MAP THAT CHANGED DOES NOT MOVE THE CLUSTER: where it is holds no
 	// revocation hostage to the mon map.
 	f = newHomesFake()
 	f.mons = `[{"name": "a", "public_addrs": {"addrvec": [{"type": "v2", "addr": "192.0.2.9:3300", "nonce": 0}]}}]`
 
 	if got, err := newTestHomes(t, f).Where(t.Context()); err != nil ||
 		got != "cephfs 3ca15a40-d93c-4e23-8289-ff75d0d39b85 homes/billet" {
-		t.Errorf("a cluster with a monitor outside the guests' network is at %q, %v", got, err)
+		t.Errorf("a cluster with another monitor is at %q, %v", got, err)
 	}
 }
 
@@ -292,7 +289,7 @@ func TestTheLongestNamesConfigAdmitsMakeAKeyAGuestMounts(t *testing.T) {
 	fs, group := strings.Repeat("f", config.MaxCephHomesNames/2), strings.Repeat("g", config.MaxCephHomesNames/2)
 
 	cfg := homesConfig()
-	cfg.Homes.FS, cfg.Homes.Group, cfg.Homes.User = fs, group, "billet-homes"
+	cfg.FS, cfg.Group, cfg.User = fs, group, "billet-homes"
 
 	h, err := NewHomes(cfg, homesDeployment, withHomesRunner(newHomesFake().run))
 	if err != nil {
@@ -311,10 +308,10 @@ func TestTheLongestNamesConfigAdmitsMakeAKeyAGuestMounts(t *testing.T) {
 		t.Errorf("a guest refuses the longest key's name config admits: %v", err)
 	}
 
-	longer := *cfg.Homes
+	longer := cfg
 	longer.FS += "f"
 
-	if errs := config.CheckCephHomes(longer, "billet"); len(errs) != 1 ||
+	if errs := config.CheckCephFSHomes(longer, "billet"); len(errs) != 1 ||
 		!strings.Contains(errs[0].Error(), "a home key's name leaves them") {
 		t.Errorf("config admits one character more than a key's name leaves the two: %v", errs)
 	}
@@ -503,15 +500,23 @@ func TestEnsureRefusesAKeyItCouldNotRead(t *testing.T) {
 	}
 }
 
-// A MONITOR A GUEST COULD NOT REACH, OR COULD NOT REACH OVER msgr2, IS REFUSED.
+// A MONITOR A GUEST COULD NOT REACH OVER msgr2 IS REFUSED; one outside a node's public
+// network is that node's to refuse, since the control plane serves nodes at every site.
 func TestEnsureRefusesAMonitorAGuestCannotReach(t *testing.T) {
 	t.Parallel()
+
+	f := newHomesFake()
+	f.monAddr = "10.30.0.5:3300"
+
+	if home, err := newTestHomes(t, f).Ensure(t.Context(), homeOwner, homeCompute); err != nil ||
+		len(home.Monitors) != 1 || home.Monitors[0].String() != "10.30.0.5:3300" {
+		t.Errorf("a monitor on another network was not handed on as it is: %v, %v", home.Monitors, err)
+	}
 
 	for label, tc := range map[string]struct {
 		edit func(*homesFake)
 		want string
 	}{
-		"outside public_network": {func(f *homesFake) { f.monAddr = "10.30.0.5:3300" }, "outside node.ceph.homes.public_network"},
 		// ONE GOOD MONITOR BESIDE IT, so the list is not empty and only msgr2's guard refuses.
 		"no msgr2": {func(f *homesFake) {
 			f.mons = `[{"name": "a", "public_addrs": {"addrvec": [{"type": "v2", "addr": "10.20.0.5:3300"}]}}, ` +
@@ -643,10 +648,10 @@ func TestCheckFailsWhatAHomeCannotRestOn(t *testing.T) {
 		"no pool quota": {func(f *homesFake) { f.poolQuota = "0" }, "has no quota"},
 		"an administrator": {func(f *homesFake) {
 			f.answer["auth get client.admin"] = reply{out: []byte(`[{"key":"` + adminKey + `"}]`)}
-		}, "can read client.admin's key, so a node holding it"},
+		}, "can read client.admin's key, so a host holding it"},
 		"auth ls answers": {func(f *homesFake) {
 			f.answer["auth ls"] = reply{out: []byte(`[]`)}
-		}, "can list every entity, so a node holding it"},
+		}, "can list every entity, so a host holding it"},
 		// mgr "allow *", or an authorize cap without its prefix: the manager reaches
 		// the command and answers that the subvolume does not exist.
 		"authorize unprefixed": {func(f *homesFake) {
@@ -681,7 +686,7 @@ func TestCheckFailsWhatAHomeCannotRestOn(t *testing.T) {
 		}, "could not list the groups"},
 		"every volume answers": {func(f *homesFake) {
 			f.answer["fs volume ls"] = reply{out: []byte(`[]`)}
-		}, "can list every volume, so a node holding it"},
+		}, "can list every volume, so a host holding it"},
 		"could not tell": {func(f *homesFake) {
 			f.answer["auth get client.admin"] = reply{err: errors.New("timed out")}
 		}, "could not tell"},
@@ -691,7 +696,6 @@ func TestCheckFailsWhatAHomeCannotRestOn(t *testing.T) {
 		"no volume": {func(f *homesFake) {
 			f.answer["fs ls"] = reply{out: []byte(`[]`)}
 		}, "no CephFS volume homes"},
-		"a monitor outside": {func(f *homesFake) { f.monAddr = "10.30.0.5:3300" }, "outside node.ceph.homes.public_network"},
 		// 19.2.3's volumes module leaves the group out of a home's namespace (measured).
 		"an older release": {func(f *homesFake) { f.release = "19.2.3" }, "credential homes need Ceph 20 or later"},
 		"no release":       {func(f *homesFake) { f.answer["versions"] = reply{out: []byte(`{}`)} }, "did not say which release"},
@@ -750,18 +754,16 @@ func TestNewHomesRefusesWhatItCannotUse(t *testing.T) {
 
 	run := withHomesRunner(newHomesFake().run)
 
-	cfg := homesConfig()
-	cfg.Homes = nil
-
-	if _, err := NewHomes(cfg, homesDeployment, run); err == nil || !strings.Contains(err.Error(), "node.ceph.homes is not set") {
-		t.Errorf("a ceph block without homes: %v", err)
+	if _, err := NewHomes(config.CephFSHomesConfig{}, homesDeployment, run); err == nil ||
+		!strings.Contains(err.Error(), "never the administrator") {
+		t.Errorf("a homes block that names no identity: %v", err)
 	}
 
-	cfg = homesConfig()
-	cfg.Homes.User = "billet"
+	cfg := homesConfig()
+	cfg.User = "admin"
 
-	if _, err := NewHomes(cfg, homesDeployment, run); err == nil || !strings.Contains(err.Error(), "the same identity as node.ceph.user") {
-		t.Errorf("a homes identity shared with the rbd identity: %v", err)
+	if _, err := NewHomes(cfg, homesDeployment, run); err == nil || !strings.Contains(err.Error(), "never the administrator") {
+		t.Errorf("the administrator as the homes identity: %v", err)
 	}
 
 	if _, err := NewHomes(homesConfig(), "not-a-deployment", run); err == nil || !strings.Contains(err.Error(), "deployment identity") {

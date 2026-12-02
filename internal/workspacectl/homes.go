@@ -42,6 +42,23 @@ type Homes interface {
 	Named(ctx context.Context, ws workspace.Workspace) (home nodeapi.HomeDelivery, ok bool, err error)
 }
 
+// HomeRevoker is a Homes whose keys stay valid until the control plane revokes them: a
+// cephfs home's, a key per compute that the control plane authorized (#1157). Each
+// compute's key is recorded owed in the ledger before it is made (alloc.RecordComputeHome),
+// and revoked by the control plane once its compute is proved gone (#1214), whatever its
+// node did or could not do: no node is relied on to revoke.
+type HomeRevoker interface {
+	// Where is where a key made now would be given, as its obligation is recorded; an
+	// error is could-not-tell, on which nothing is made.
+	Where(ctx context.Context) (string, error)
+	// Given is where the home Home made was given, in Where's terms.
+	Given(home nodeapi.HomeDelivery) (string, error)
+	// Revoke ends compute's key to owner's home at place: nil only on proof the key is
+	// gone there. A place this control plane does not reach now is an error, and the key
+	// stays owed.
+	Revoke(ctx context.Context, owner nodeapi.HomeOwner, compute, place string) error
+}
+
 // ErrHomeRefused is a workspace that can never be given its home as things stand.
 var ErrHomeRefused = errors.New("workspacectl: the workspace cannot be given its owner's home")
 
@@ -52,7 +69,10 @@ func WithHomes(h Homes) Option { return func(c *Controller) { c.homes = h } }
 // namedHome is the home a destroy of cmp names, nil for none: only a workspace's VMM on a
 // deployment with homes, to a process at the homes' wire. A HINT: the node lets go of what
 // its own record says it attached, whatever the destroy names, so a destroy is never held
-// for it.
+// for it, nor for its node's homes (#1215). NO NODE IS RELIED ON TO REVOKE: a cephfs key
+// is the control plane's to revoke once the compute is proved gone (revokeHomes), and an
+// EFS credential lives only in the memory of the process that attached it and lapses
+// within its hour.
 func (c *Computes) namedHome(ctx context.Context, cmp workspace.Compute, wire int) (*nodeapi.HomeDelivery, error) {
 	if c.homes == nil || cmp.Kind != workspace.KindWorkspace || wire < nodeapi.VersionHomes {
 		return nil, nil //nolint:nilnil // no home named is a state, not an error
@@ -194,7 +214,7 @@ func (c *Controller) startHome(ctx context.Context, ws workspace.Workspace, cmp 
 	defer cancel()
 
 	began := time.Now()
-	home, err := c.homes.Home(makeCtx, ws, cmp)
+	home, err := c.makeStartHome(makeCtx, ws, cmp)
 	c.homeStartSpent += time.Since(began)
 
 	switch {
@@ -229,6 +249,166 @@ func (c *Controller) backOffStartHome(compute string) {
 	retry.failures++
 	retry.at = c.now().Add(min(homeRetry<<min(retry.failures-1, 4), homeRetryMax))
 	c.startHomeRetry[compute] = retry
+}
+
+// errHomeElsewhere is a key made somewhere other than its obligation was recorded: owed
+// there too, and never delivered.
+var errHomeElsewhere = errors.New("workspacectl: the home's key was given somewhere other than its record says")
+
+// makeStartHome is the home a start of ws's compute carries. A home whose key the control
+// plane revokes (HomeRevoker) is recorded owed in the ledger first, where it would be
+// given, so no key exists that no row names; one given anywhere else is recorded owed
+// there too, and is could-not-tell, delivered to no guest.
+func (c *Controller) makeStartHome(ctx context.Context, ws workspace.Workspace, cmp workspace.Compute) (
+	nodeapi.HomeDelivery, error,
+) {
+	r, revokes := c.homes.(HomeRevoker)
+	if !revokes {
+		return c.homes.Home(ctx, ws, cmp)
+	}
+
+	// BY GITHUB'S IDS ONLY, as Home holds it: an owner the ledger has none for has no home,
+	// and no key is recorded for one.
+	if ws.OrganisationID <= 0 || ws.OwnerID <= 0 {
+		return nodeapi.HomeDelivery{}, fmt.Errorf("%w: its owner was not recorded by GitHub's ids, and a home is "+
+			"kept by them", ErrHomeRefused)
+	}
+
+	place, err := r.Where(ctx)
+	if err != nil {
+		return nodeapi.HomeDelivery{}, fmt.Errorf("where the home's key would be given could not be told: %w", err)
+	}
+
+	// THE OBLIGATION BEFORE THE KEY: a record that fails makes no key.
+	if err := c.alloc.RecordComputeHome(ctx, cmp.ID, place, ws.OrganisationID, ws.OwnerID); err != nil {
+		return nodeapi.HomeDelivery{}, fmt.Errorf("record the home's key owed its revocation: %w", err)
+	}
+
+	home, err := c.homes.Home(ctx, ws, cmp)
+	if err != nil {
+		return nodeapi.HomeDelivery{}, err
+	}
+
+	// WHERE THE KEY WAS GIVEN, by what the home says and by the store's answer after: a
+	// store that moved while the key was made may have given it elsewhere, which is
+	// recorded owed there and delivered nowhere.
+	given, givenErr := r.Given(home)
+	if givenErr == nil && given != place {
+		if err := c.alloc.RecordComputeHome(context.WithoutCancel(ctx), cmp.ID, given, ws.OrganisationID,
+			ws.OwnerID); err != nil {
+			return nodeapi.HomeDelivery{}, errors.Join(fmt.Errorf("%w: at %s, and it was recorded at %s",
+				errHomeElsewhere, given, place), err)
+		}
+
+		return nodeapi.HomeDelivery{}, fmt.Errorf("%w: at %s, and it was recorded at %s; it is owed its revocation "+
+			"at both", errHomeElsewhere, given, place)
+	}
+
+	after, afterErr := r.Where(ctx)
+
+	switch {
+	case givenErr != nil:
+		return nodeapi.HomeDelivery{}, fmt.Errorf("where the home's key was given could not be told: %w", givenErr)
+	case afterErr != nil || after != place:
+		return nodeapi.HomeDelivery{}, fmt.Errorf("%w: its store changed or could not be told while it was made",
+			errors.Join(errHomeElsewhere, afterErr))
+	}
+
+	return home, nil
+}
+
+const (
+	// homeRevokeBudget bounds the revocations one pass makes, by the wall clock; what is
+	// left is taken first on the next.
+	homeRevokeBudget = time.Minute
+	// homeRevokeBound bounds one revocation.
+	homeRevokeBound = 30 * time.Second
+)
+
+// revokeHomes revokes every home key owed its revocation whose compute is proved gone
+// (#1214): a teardown's confirmation, two absences, an operator's assertion for a
+// decommissioned host, or a start that proved nothing began. ON THE COMPUTE'S PROOF ALONE,
+// never a timer, and whatever its node did: a node lost, wiped or replaced by a build that
+// revokes nothing leaves a key no one else would. A revocation that fails is asked again
+// after a backoff; a place this control plane does not reach now holds the key owed.
+func (c *Controller) revokeHomes(ctx context.Context) error {
+	owed, err := c.alloc.OwedClosedComputeHomes(ctx)
+	if err != nil {
+		return err
+	}
+
+	keys := make(map[string]bool, len(owed))
+	for _, h := range owed {
+		keys[h.Compute+"\x00"+h.Place] = true
+	}
+
+	for key := range c.homeRevokeRetry {
+		if !keys[key] {
+			delete(c.homeRevokeRetry, key)
+		}
+	}
+
+	if len(owed) == 0 {
+		return nil
+	}
+
+	r, ok := c.homes.(HomeRevoker)
+	if !ok {
+		// NOTHING HERE CAN REVOKE THEM: homes turned off, or another backend. Said every
+		// pass, since each is a key that still works.
+		return fmt.Errorf("%d home keys of computes proved gone are owed their revocation, and this control plane "+
+			"provisions no cephfs home to revoke them with; set server.workspaces.homes.cephfs back, or revoke each "+
+			"by hand (docs/operating/credential-homes.md)", len(owed))
+	}
+
+	var errs []error
+
+	for _, h := range owed {
+		key := h.Compute + "\x00" + h.Place
+
+		if until, ok := c.homeRevokeRetry[key]; ok && c.now().Before(until.at) {
+			continue
+		}
+
+		left := homeRevokeBudget - c.homeRevokeSpent
+		if left <= 0 {
+			break
+		}
+
+		began := time.Now()
+		revokeCtx, cancel := context.WithTimeout(ctx, min(left, homeRevokeBound))
+		err := r.Revoke(revokeCtx, nodeapi.HomeOwner{Org: h.Org, User: h.User}, h.Compute, h.Place)
+
+		cancel()
+
+		c.homeRevokeSpent += time.Since(began)
+
+		if err == nil {
+			// RECORDED THOUGH THE PASS WAS CANCELLED: the key is gone, and asking again only
+			// costs the store a wait.
+			recordCtx, cancelRecord := context.WithTimeout(context.WithoutCancel(ctx), unattemptedRecordBudget)
+			err = c.alloc.MarkComputeHomeRevoked(recordCtx, h.Compute, h.Place)
+
+			cancelRecord()
+		}
+
+		if err != nil {
+			retry := c.homeRevokeRetry[key]
+			retry.failures++
+			retry.at = c.now().Add(min(homeRetry<<min(retry.failures-1, 4), homeRetryMax))
+			c.homeRevokeRetry[key] = retry
+
+			errs = append(errs, fmt.Errorf("revoke compute %s's home key at %s: %w", h.Compute, h.Place, err))
+
+			continue
+		}
+
+		delete(c.homeRevokeRetry, key)
+		c.log.Info("revoked the home key of a compute proved gone", "compute", h.Compute, "workspace", h.Workspace,
+			"place", h.Place)
+	}
+
+	return errors.Join(errs...)
 }
 
 // startRetry is when a start whose home failed is asked again, and how many failed in a

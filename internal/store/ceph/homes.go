@@ -38,11 +38,14 @@ import (
 // 19.2.3 and 20.2.0 on 2026-11-30 (docs/reference/records/credential-homes.md): it
 // cannot create, list or export any other entity, `authorize` refuses an entity the
 // module did not create, and a group or volume its caps do not name is refused.
+//
+// THE CONTROL PLANE'S ALONE (#1157): it is built from server.workspaces.homes.cephfs, on
+// the controller's host, so no workspace node holds an identity that could create, read
+// or revoke another owner's home. A node is handed one compute's key and checks the
+// monitors it names against its own public network.
 type Homes struct {
-	cfg        config.CephHomesConfig
-	conf       string
+	cfg        config.CephFSHomesConfig
 	deployment string
-	network    []netip.Prefix
 	ceph       string
 	run        runner
 	wait       time.Duration
@@ -72,13 +75,10 @@ const (
 // it. The key is never handed out.
 var ErrIsolationUnproved = errors.New("ceph: the home's key is not proved confined to its own subvolume")
 
-// NewHomes builds the homes client for a node's ceph block and its deployment.
-func NewHomes(cfg config.CephConfig, deployment string, opts ...HomesOption) (*Homes, error) {
-	if cfg.Homes == nil {
-		return nil, errors.New("ceph: node.ceph.homes is not set, so this node provisions no credential homes")
-	}
-
-	if errs := config.CheckCephHomes(*cfg.Homes, cfg.User); len(errs) > 0 {
+// NewHomes builds the homes client for a control plane's CephFS homes block and its
+// deployment.
+func NewHomes(cfg config.CephFSHomesConfig, deployment string, opts ...HomesOption) (*Homes, error) {
+	if errs := config.CheckCephFSHomes(cfg, ""); len(errs) > 0 {
 		return nil, fmt.Errorf("ceph: %w", errors.Join(errs...))
 	}
 
@@ -86,13 +86,7 @@ func NewHomes(cfg config.CephConfig, deployment string, opts ...HomesOption) (*H
 		return nil, fmt.Errorf("ceph: %w", err)
 	}
 
-	network, err := config.CephPublicNetwork(cfg.Homes.PublicNetwork)
-	if err != nil {
-		return nil, fmt.Errorf("ceph: %w", err)
-	}
-
-	h := &Homes{cfg: *cfg.Homes, conf: cfg.ConfPath, deployment: deployment, network: network, run: execRunner,
-		wait: DefaultTimeout}
+	h := &Homes{cfg: cfg, deployment: deployment, run: execRunner, wait: DefaultTimeout}
 	for _, opt := range opts {
 		opt(h)
 	}
@@ -100,8 +94,8 @@ func NewHomes(cfg config.CephConfig, deployment string, opts ...HomesOption) (*H
 	if h.ceph == "" {
 		bin, err := exec.LookPath("ceph")
 		if err != nil {
-			return nil, fmt.Errorf("%w: billet drives the volumes module through it, so a node with "+
-				"credential homes needs the ceph client package installed: %w", ErrNoClient, err)
+			return nil, fmt.Errorf("%w: billet drives the volumes module through it, so a control plane "+
+				"whose homes are on cephfs needs the ceph client package installed: %w", ErrNoClient, err)
 		}
 
 		h.ceph = bin
@@ -111,7 +105,7 @@ func NewHomes(cfg config.CephConfig, deployment string, opts ...HomesOption) (*H
 }
 
 // Name is the subvolume an owner's home is: from the deployment and the owner's
-// ids, so it is the same on every node and in no other deployment, and names no
+// ids, so it is the same wherever it is asked and in no other deployment, and names no
 // one in the cluster's own listings.
 func (h *Homes) Name(owner agentauth.Owner) string {
 	sum := sha256.Sum256([]byte("billet-home\x00" + h.deployment + "\x00" + strconv.FormatInt(owner.Org, 10) +
@@ -149,16 +143,13 @@ func EntityPrefix(fs, group string) string {
 	return "billet-home-" + fs + "-" + group + "-"
 }
 
-// Network is the public network a guest carrying one of these homes may reach.
-func (h *Homes) Network() []netip.Prefix { return slices.Clone(h.network) }
-
 func (h *Homes) cmd(ctx context.Context, command ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, h.wait)
 	defer cancel()
 
 	args := []string{"--id", h.cfg.User}
-	if h.conf != "" {
-		args = append(args, "--conf", h.conf)
+	if h.cfg.ConfPath != "" {
+		args = append(args, "--conf", h.cfg.ConfPath)
 	}
 
 	if h.cfg.KeyringPath != "" {
@@ -331,7 +322,7 @@ func (h *Homes) provedKey(ctx context.Context, entity string, info subvolumeInfo
 
 // monitors reads the cluster's fsid and its monitors' msgr2 addresses, refusing a
 // monitor a guest could not reach.
-// Where is the cluster, volume and group this node's homes are in, by the cluster's own
+// Where is the cluster, volume and group these homes are in, by the cluster's own
 // fsid as its monitors answer it, never by the path of a configuration that could name
 // another cluster tomorrow. The fsid alone: whether a guest could reach the monitors is
 // Ensure's question, and a monitor map that changed since a key was given must not hold
@@ -399,13 +390,9 @@ func (h *Homes) monitors(ctx context.Context) (string, []netip.AddrPort, error) 
 				return "", nil, fmt.Errorf("ceph: monitor %s's address is not an address and port", mon.Name)
 			}
 
-			// A GUEST REACHES ONLY public_network, so a monitor outside it is one the
-			// mount would try and never reach: refused here, naming the setting.
-			if !h.inNetwork(addr.Addr()) {
-				return "", nil, fmt.Errorf("ceph: monitor %s at %s is outside node.ceph.homes.public_network %v, "+
-					"so a guest could not reach it", mon.Name, addr, h.cfg.PublicNetwork)
-			}
-
+			// WHETHER A GUEST REACHES IT IS ITS NODE'S QUESTION, asked of the home it is
+			// handed against its own node.ceph.homes.public_network: the control plane
+			// serves nodes at every site.
 			monitors = append(monitors, addr)
 			found = true
 		}
@@ -424,16 +411,6 @@ func (h *Homes) monitors(ctx context.Context) (string, []netip.AddrPort, error) 
 	return dump.FSID, monitors, nil
 }
 
-func (h *Homes) inNetwork(a netip.Addr) bool {
-	for _, p := range h.network {
-		if p.Contains(a) {
-			return true
-		}
-	}
-
-	return false
-}
-
 // Revoke ends the key compute mounted an owner's home with: the key is removed, its
 // sessions are evicted, and the key's absence is then proved. The owner's other keys,
 // their other workspaces', are untouched.
@@ -450,7 +427,7 @@ func (h *Homes) inNetwork(a netip.Addr) bool {
 // client reported is the subvolume's own path, so a guest that mounted a directory
 // inside its home keeps that session, and a RADOS client keeps the tickets it holds,
 // until they lapse (an hour by default) or its guest is gone. Fencing those needs an
-// MDS-capable identity this node does not hold; a workspace's own destruction ends
+// MDS-capable identity the control plane does not hold; a workspace's own destruction ends
 // them, so a compute's key is revoked once its VMM is proved gone.
 func (h *Homes) Revoke(ctx context.Context, owner agentauth.Owner, compute string) error {
 	if err := owner.Validate(); err != nil {
@@ -532,9 +509,9 @@ type HomesReport struct {
 	Monitors  []netip.AddrPort
 }
 
-// Check proves what a node needs before it provisions a home: the volume and the
-// group are there, every data pool carries a quota, every monitor is inside
-// public_network, and the provisioning identity cannot read another entity's key.
+// Check proves what the control plane needs before it provisions a home: the volume and the
+// group are there, every data pool carries a quota, the monitors speak msgr2, and the
+// provisioning identity cannot read another entity's key.
 //
 // A FAILED READ IS NOT A PASS. Every question here is yes, no or could not tell,
 // and the last fails the check the way no does.
@@ -597,12 +574,12 @@ func (h *Homes) Check(ctx context.Context) (HomesReport, error) {
 // pools carry the marker) and holds this deployment's group and nothing else: no
 // other group and no subvolume outside a group.
 //
-// THE VOLUME IS THE BOUNDARY AGAINST THIS NODE'S OWN IDENTITY. Its caps cannot
+// THE VOLUME IS THE BOUNDARY AGAINST THE PROVISIONING IDENTITY ITSELF. Its caps cannot
 // require `--namespace-isolated` (a cap naming namespace_isolated=true refused even
-// an isolated create, measured), so a node that lost its provisioning key could
+// an isolated create, measured), so a host that lost the provisioning key could
 // create an unisolated subvolume in its group, authorize a key under its prefix and
 // be given a pool-wide OSD cap: every object in the volume's data pool. That is
-// only this deployment's homes, whose keys the node can read already, as long as
+// only this deployment's homes, whose keys that identity can read already, as long as
 // the volume holds nothing else.
 func (h *Homes) checkVolumeAlone(ctx context.Context) error {
 	if err := h.checkMarked(ctx); err != nil {
@@ -625,7 +602,7 @@ func (h *Homes) checkVolumeAlone(ctx context.Context) error {
 	for _, g := range groups {
 		if g.Name != h.cfg.Group {
 			return fmt.Errorf("ceph: the volume %s holds the group %q beside %s; credential homes need a volume "+
-				"of their own, because this node's provisioning identity could reach every object in it",
+				"of their own, because the provisioning identity could reach every object in it",
 				h.cfg.FS, g.Name, h.cfg.Group)
 		}
 	}
@@ -835,7 +812,7 @@ func (h *Homes) checkNarrow(ctx context.Context) []error {
 		switch {
 		case err == nil:
 			// THE ANSWER CARRIED SOMEONE ELSE'S KEY, and it is dropped unread.
-			errs = append(errs, fmt.Errorf("ceph: %s can %s, so a node holding it holds every home's key and "+
+			errs = append(errs, fmt.Errorf("ceph: %s can %s, so a host holding it holds every home's key and "+
 				"more; give it only the caps `billet check` and the operating page name", h.cfg.User, probe.what))
 		case exitedWith(err, exitEACCES):
 		default:
@@ -846,7 +823,7 @@ func (h *Homes) checkNarrow(ctx context.Context) []error {
 	return errs
 }
 
-// provisioningCommands are the volumes module's commands a node runs: Ensure's,
+// provisioningCommands are the volumes module's commands the control plane runs: Ensure's,
 // Revoke's and Check's, and no other, so it can neither remove a home nor list them.
 var provisioningCommands = []string{"fs subvolume create", "fs subvolume info", "fs subvolume authorize",
 	"fs subvolume deauthorize", "fs subvolume evict", "fs subvolumegroup getpath"}

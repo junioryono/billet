@@ -10,9 +10,13 @@ import (
 // HomesConfig is where a deployment's workspace owners' credential homes live
 // (#513): one backend for the whole deployment.
 type HomesConfig struct {
-	// Backend is HomesCephFS, each workspace node's CephFS (node.ceph.homes), or
-	// HomesEFS, one EFS file system the control plane provisions (#1176). Required.
+	// Backend is HomesCephFS, one CephFS volume the control plane provisions (#513,
+	// #1157), or HomesEFS, one EFS file system the control plane provisions (#1176).
+	// Required.
 	Backend string `yaml:"backend"`
+	// CephFS is the CephFS volume and the identity the control plane provisions homes
+	// with, required for HomesCephFS and refused otherwise.
+	CephFS *CephFSHomesConfig `yaml:"cephfs,omitempty"`
 	// EFS is the EFS file system and the role a workspace's credential is minted from,
 	// required for HomesEFS and refused otherwise.
 	EFS *EFSHomesConfig `yaml:"efs,omitempty"`
@@ -138,6 +142,7 @@ func (h *HomesConfig) normalize() {
 	}
 
 	h.Backend = strings.TrimSpace(h.Backend)
+	h.CephFS.normalize()
 
 	if h.EFS == nil {
 		return
@@ -161,18 +166,33 @@ func (c *Config) validateHomes() []error {
 
 	switch h.Backend {
 	case HomesEFS:
-		if h.EFS == nil {
+		switch {
+		case h.EFS == nil:
 			return []error{errors.New("server.workspaces.homes.backend is efs, and its efs block is missing")}
+		case h.CephFS != nil:
+			return []error{errors.New("server.workspaces.homes.backend is efs, and a cephfs block is written " +
+				"beside it: remove it, or set backend: cephfs")}
 		}
 
 		return CheckEFSHomes(*h.EFS)
 	case HomesCephFS:
-		if h.EFS != nil {
+		switch {
+		case h.EFS != nil:
 			return []error{errors.New("server.workspaces.homes.backend is cephfs, and an efs block is written " +
 				"beside it: remove it, or set backend: efs")}
+		case h.CephFS == nil:
+			return []error{errors.New("server.workspaces.homes.backend is cephfs, and its cephfs block is " +
+				"missing: the control plane provisions every home, with the identity it names")}
 		}
 
-		return nil
+		// A NODE'S RBD IDENTITY IN THE SAME FILE, the single-host shape, stays apart from
+		// this one: neither key may do the other's work.
+		rbdUser := ""
+		if c.Node != nil && c.Node.Ceph != nil {
+			rbdUser = c.Node.Ceph.User
+		}
+
+		return CheckCephFSHomes(*h.CephFS, rbdUser)
 	default:
 		return []error{fmt.Errorf("server.workspaces.homes.backend %q is not a homes backend: %s or %s",
 			h.Backend, HomesCephFS, HomesEFS)}

@@ -1,0 +1,128 @@
+package alloc
+
+import (
+	"errors"
+	"testing"
+
+	"github.com/junioryono/billet/internal/workspace"
+)
+
+const homePlace = "cephfs 3ca15a40-d93c-4e23-8289-ff75d0d39b85 homes/billet"
+
+// A HOME'S KEY IS OWED UNTIL ITS COMPUTE IS PROVED GONE (#1214): recorded while the
+// compute is charged, listed for revocation only once a proof closes it, and recorded
+// revoked only then; a second record or a second revocation changes nothing.
+func TestAComputesHomeKeyIsOwedUntilItsComputeIsProvedGone(t *testing.T) {
+	a, epoch := newWorkspaceAllocator(t)
+	g := publishedGolden(t, a, epoch)
+	_, c := runningWorkspace(t, a, g, "homed")
+	ctx := t.Context()
+
+	if err := a.RecordComputeHome(ctx, c.ID, homePlace, 9919, 583231); err != nil {
+		t.Fatalf("RecordComputeHome: %v", err)
+	}
+
+	// THE SAME RECORD AGAIN, and a second place beside it.
+	if err := a.RecordComputeHome(ctx, c.ID, homePlace, 9919, 583231); err != nil {
+		t.Fatalf("RecordComputeHome again: %v", err)
+	}
+
+	if err := a.RecordComputeHome(ctx, c.ID, "cephfs another homes/billet", 9919, 583231); err != nil {
+		t.Fatalf("RecordComputeHome at another place: %v", err)
+	}
+
+	// ANOTHER OWNER AT A PLACE ALREADY RECORDED IS REFUSED: its key would be named for the
+	// first owner, and revoked by that name.
+	if err := a.RecordComputeHome(ctx, c.ID, homePlace, 1, 2); !errors.Is(err, ErrComputeHomeRefused) {
+		t.Fatalf("another owner at the same place answered %v, want ErrComputeHomeRefused", err)
+	}
+
+	homes, err := a.ComputeHomes(ctx, c.ID)
+	if err != nil || len(homes) != 2 || homes[0].Revoked || homes[0].Org != 9919 || homes[0].User != 583231 ||
+		homes[0].Workspace != c.WorkspaceID {
+		t.Fatalf("ComputeHomes = %+v, %v, want two owed places for the workspace's owner", homes, err)
+	}
+
+	// NOTHING IS OWED A REVOCATION WHILE ITS COMPUTE RUNS, and none is recorded.
+	if owed, err := a.OwedClosedComputeHomes(ctx); err != nil || len(owed) != 0 {
+		t.Fatalf("a running compute's key is listed for revocation: %+v, %v", owed, err)
+	}
+
+	if err := a.MarkComputeHomeRevoked(ctx, c.ID, homePlace); !errors.Is(err, ErrNoProof) {
+		t.Fatalf("a running compute's key recorded revoked: %v, want ErrNoProof", err)
+	}
+
+	if n, err := a.OwedComputeHomes(ctx); err != nil || n != 2 {
+		t.Fatalf("OwedComputeHomes = %d, %v, want 2", n, err)
+	}
+
+	c, err = a.WorkspaceCompute(ctx, c.ID)
+	if err != nil {
+		t.Fatalf("WorkspaceCompute: %v", err)
+	}
+
+	if err := a.MarkComputeGone(ctx, c.ID, c.Epoch, workspace.ProofInventoryAbsent, ""); err != nil {
+		t.Fatalf("MarkComputeGone: %v", err)
+	}
+
+	owed, err := a.OwedClosedComputeHomes(ctx)
+	if err != nil || len(owed) != 2 {
+		t.Fatalf("after its compute's proof, owed = %+v, %v, want both places", owed, err)
+	}
+
+	if err := a.MarkComputeHomeRevoked(ctx, c.ID, homePlace); err != nil {
+		t.Fatalf("MarkComputeHomeRevoked: %v", err)
+	}
+
+	if err := a.MarkComputeHomeRevoked(ctx, c.ID, homePlace); err != nil {
+		t.Fatalf("a second revocation: %v", err)
+	}
+
+	owed, err = a.OwedClosedComputeHomes(ctx)
+	if err != nil || len(owed) != 1 || owed[0].Place != "cephfs another homes/billet" {
+		t.Fatalf("after one revocation, owed = %+v, %v, want the other place alone", owed, err)
+	}
+
+	// A REVOKED KEY IS NEVER OWED AGAIN, and no key is recorded for a compute proved gone.
+	if err := a.RecordComputeHome(ctx, c.ID, homePlace, 9919, 583231); !errors.Is(err, ErrComputeHomeRefused) {
+		t.Fatalf("a record for a compute proved gone answered %v, want ErrComputeHomeRefused", err)
+	}
+
+	homes, err = a.ComputeHomes(ctx, c.ID)
+	if err != nil || len(homes) != 2 || homes[0].Place != "cephfs another homes/billet" || homes[0].Revoked ||
+		!homes[1].Revoked || homes[1].RevokedAt == "" {
+		t.Fatalf("ComputeHomes = %+v, %v, want one revoked and one owed", homes, err)
+	}
+}
+
+// A KEY IS RECORDED ONLY FOR A CHARGED WORKSPACE VMM, NAMING A PLACE AND ITS OWNER.
+func TestAComputeHomeIsRecordedOnlyForAWorkspacesVMM(t *testing.T) {
+	a, epoch := newWorkspaceAllocator(t)
+	g := publishedGolden(t, a, epoch)
+	_, c := createWorkspace(t, a, g, "placed")
+	ctx := t.Context()
+
+	for name, rec := range map[string]struct {
+		compute, place string
+		org, user      int64
+	}{
+		"no place":         {c.ID, " ", 9919, 583231},
+		"no owner":         {c.ID, homePlace, 0, 583231},
+		"a golden builder": {g.BuilderCompute, homePlace, 9919, 583231},
+	} {
+		if err := a.RecordComputeHome(ctx, rec.compute, rec.place, rec.org, rec.user); !errors.Is(err,
+			ErrComputeHomeRefused) {
+			t.Errorf("%s: %v, want ErrComputeHomeRefused", name, err)
+		}
+	}
+
+	if err := a.RecordComputeHome(ctx, "0123456789abcdef0123456789abcdef", homePlace, 9919,
+		583231); !errors.Is(err, ErrComputeNotFound) {
+		t.Errorf("a compute that is not one: %v, want ErrComputeNotFound", err)
+	}
+
+	// A PLACED COMPUTE IS CHARGED, and its start's key is recorded before it is asked.
+	if err := a.RecordComputeHome(ctx, c.ID, homePlace, 9919, 583231); err != nil {
+		t.Fatalf("a placed workspace VMM: %v", err)
+	}
+}

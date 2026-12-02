@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -20,10 +21,15 @@ type homesAnswer struct {
 
 func (a homesAnswer) Check(context.Context) (ceph.HomesReport, error) { return a.report, a.err }
 
+// homesFSConfig is a control plane's cephfs homes block.
+func homesFSConfig() config.CephFSHomesConfig {
+	return config.CephFSHomesConfig{FS: "homes", Group: "billet", User: "billet-homes", Size: config.GiB}
+}
+
+// homesCephConfig is a node's ceph block that carries its guests to their homes.
 func homesCephConfig() *config.CephConfig {
 	return &config.CephConfig{User: "billet", ImagePool: "billet-images", CachePool: "billet-cache",
-		Homes: &config.CephHomesConfig{FS: "homes", Group: "billet", User: "billet-homes", Size: config.GiB,
-			PublicNetwork: []string{"10.20.0.0/24"}}}
+		Homes: &config.CephHomesConfig{PublicNetwork: []string{"10.20.0.0/24"}}}
 }
 
 // WHAT THE HOMES CHECK FOUND IS PRINTED EITHER WAY, AND WHAT IT COULD NOT PROVE FAILS
@@ -38,7 +44,7 @@ func TestTheHomesCheckPrintsWhatItFoundAndFailsWhatItCouldNotProve(t *testing.T)
 	var out bytes.Buffer
 	env := cli.Env{Stdout: &out, Stderr: &out}
 
-	err := reportCephHomes(t.Context(), env, homesCephConfig(), homesAnswer{report: report,
+	err := reportCephHomes(t.Context(), env, homesFSConfig(), homesAnswer{report: report,
 		err: errors.New("the homes data pool cephfs.homes.data has no quota")})
 	if err == nil || !strings.Contains(err.Error(), "no quota") {
 		t.Errorf("a pool without a quota passed the check: %v", err)
@@ -54,7 +60,7 @@ func TestTheHomesCheckPrintsWhatItFoundAndFailsWhatItCouldNotProve(t *testing.T)
 	out.Reset()
 
 	report.PoolQuota["cephfs.homes.data"] = 4 << 30
-	if err := reportCephHomes(t.Context(), env, homesCephConfig(), homesAnswer{report: report}); err != nil {
+	if err := reportCephHomes(t.Context(), env, homesFSConfig(), homesAnswer{report: report}); err != nil {
 		t.Errorf("a proved homes setup failed the check: %v", err)
 	}
 
@@ -63,12 +69,13 @@ func TestTheHomesCheckPrintsWhatItFoundAndFailsWhatItCouldNotProve(t *testing.T)
 	}
 }
 
-// A HOMES BLOCK THE CLIENT CANNOT USE FAILS THE CHECK, naming the block.
+// A HOMES BLOCK THE CLIENT CANNOT USE FAILS THE CHECK, naming the block; and a keyring this
+// account cannot read is said as that, not as a cluster's refusal.
 func TestTheHomesCheckRefusesABlockItCannotUse(t *testing.T) {
-	t.Parallel()
+	stubCluster(t, "mimic")
 
-	cfg := homesCephConfig()
-	cfg.Homes.User = "admin"
+	cfg := homesFSConfig()
+	cfg.User = "admin"
 
 	var out bytes.Buffer
 
@@ -76,11 +83,36 @@ func TestTheHomesCheckRefusesABlockItCannotUse(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "never the administrator") {
 		t.Errorf("an administrator's identity passed: %v", err)
 	}
+
+	cfg = homesFSConfig()
+	cfg.KeyringPath = filepath.Join(t.TempDir(), "absent.keyring")
+
+	err = checkCephHomes(t.Context(), cli.Env{Stdout: &out, Stderr: &out}, cfg)
+	if err == nil || !strings.Contains(err.Error(), "keyring cannot be read by this account") {
+		t.Errorf("a keyring that is not there passed: %v", err)
+	}
 }
 
-// `billet check` REACHES THE HOMES CHECK FROM THE CLUSTER'S: a node.ceph block with
-// homes is checked for them, and one the homes client refuses fails the check.
-func TestTheClusterCheckAsksAboutHomes(t *testing.T) {
+// THE CONTROL PLANE'S CHECK ASKS THE CLUSTER, THROUGH THE REAL CLIENT AND THE REPORT: the
+// stub cluster answers no CephFS volume, which the homes check reports and fails on.
+func TestTheControlPlanesHomesCheckAsksTheCluster(t *testing.T) {
+	stubCluster(t, "mimic")
+
+	var out bytes.Buffer
+
+	err := checkCephHomes(t.Context(), cli.Env{Stdout: &out, Stderr: &out}, homesFSConfig())
+	if err == nil || !strings.Contains(err.Error(), "cannot prove a credential home") {
+		t.Fatalf("the homes check passed a cluster with no homes volume: %v\n%s", err, out.String())
+	}
+
+	if !strings.Contains(out.String(), "homes    client.billet-homes -> volume homes, group billet") {
+		t.Errorf("the homes report was not printed:\n%s", out.String())
+	}
+}
+
+// A NODE'S CLUSTER CHECK SAYS ITS HOMES' REACH AND PROVES NO PROVISIONING (#1157): the
+// node holds no identity that provisions a home.
+func TestTheNodesClusterCheckSaysItsHomesReachAlone(t *testing.T) {
 	stubCluster(t, "mimic")
 
 	cfg := homesCephConfig()
@@ -90,19 +122,15 @@ func TestTheClusterCheckAsksAboutHomes(t *testing.T) {
 
 	env := cli.Env{Stdout: &out, Stderr: &out, Getenv: func(string) string { return "" }}
 
-	// THROUGH THE REAL CLIENT AND THE REPORT: the stub cluster answers no CephFS volume,
-	// which the homes check reports and fails on.
-	err := checkCephCluster(t.Context(), env, cfg)
-	if err == nil || !strings.Contains(err.Error(), "cannot prove a credential home") {
-		t.Fatalf("the cluster check passed without asking about homes: %v\n%s", err, out.String())
-	}
-
-	if !strings.Contains(out.String(), "homes    client.billet-homes -> volume homes, group billet") {
-		t.Errorf("the homes report was not printed:\n%s", out.String())
-	}
-
-	cfg.Homes = nil
 	if err := checkCephCluster(t.Context(), env, cfg); err != nil {
-		t.Errorf("a node without homes failed for them: %v", err)
+		t.Fatalf("a node carrying homes failed its cluster check: %v\n%s", err, out.String())
+	}
+
+	if !strings.Contains(out.String(), "reaches [10.20.0.0/24]; the control plane provisions every home") {
+		t.Errorf("the node's homes reach was not printed:\n%s", out.String())
+	}
+
+	if strings.Contains(out.String(), "client.billet-homes") {
+		t.Errorf("a node's check asked about a provisioning identity:\n%s", out.String())
 	}
 }

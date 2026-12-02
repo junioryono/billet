@@ -99,7 +99,7 @@ func (c *Config) validateCephNode() []error {
 
 	errs := CheckCeph(*c.Node.Ceph)
 	if c.Node.Ceph.Homes != nil {
-		errs = append(errs, CheckCephHomes(*c.Node.Ceph.Homes, c.Node.Ceph.User)...)
+		errs = append(errs, CheckCephHomes(*c.Node.Ceph.Homes)...)
 	}
 
 	return errs

@@ -487,6 +487,18 @@ type WorkspaceCompute struct {
 	Detail            string
 }
 
+type WorkspaceComputeHome struct {
+	ComputeID   string
+	Place       string
+	WorkspaceID string
+	Backend     string
+	OwnerOrg    int64
+	OwnerUser   int64
+	State       string
+	RecordedAt  string
+	RevokedAt   string
+}
+
 type WorkspaceGeneration struct {
 	ID            string
 	WorkspaceID   string

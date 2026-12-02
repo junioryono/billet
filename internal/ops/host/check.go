@@ -385,6 +385,19 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 			return report, err
 		}
 
+		// AND ON CEPHFS (#1157): the identity that provisions every home lives here, so its
+		// client, its keyring and the cluster's answers are proved on this host. Not on the
+		// upgrade's quiescent probe, which asks no remote service.
+		switch {
+		case cfg.HomesBackend() != config.HomesCephFS:
+		case skipNetworkProbes:
+			fmt.Fprintln(env.Stdout, "homes    the cephfs homes' cluster is not asked during maintenance")
+		default:
+			if err := checkCephHomes(ctx, env, *cfg.Server.Workspaces.Homes.CephFS); err != nil {
+				return report, err
+			}
+		}
+
 		// NOT ON THE UPGRADE'S QUIESCENT PROBE, whose stopped-service window pays for
 		// every read, and which decides nothing from this.
 		if !opts.maintenanceProbe {

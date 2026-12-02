@@ -28,8 +28,8 @@ import (
 // Opt-in: BILLET_TEST_CEPHFS_CONF names a ceph.conf, BILLET_TEST_CEPHFS_KEYRING the
 // provisioning identity's keyring (its user is BILLET_TEST_CEPHFS_USER, default
 // billet-homes, with the caps ProvisioningCaps names), and BILLET_TEST_CEPHFS_FS,
-// BILLET_TEST_CEPHFS_GROUP and BILLET_TEST_CEPHFS_NETWORK the volume, an existing
-// group and the public network. It creates two subvolumes and two keys and revokes
+// and BILLET_TEST_CEPHFS_GROUP the volume and an existing
+// group. It creates two subvolumes and two keys and revokes
 // both keys at the end; the subvolumes are left for the cluster's owner to remove,
 // because the provisioning identity cannot.
 func TestAnOwnersHomeIsClosedToAnotherOwner(t *testing.T) {
@@ -43,12 +43,10 @@ func TestAnOwnersHomeIsClosedToAnotherOwner(t *testing.T) {
 		user = config.DefaultHomesUser(os.Getenv("BILLET_TEST_CEPHFS_FS"), os.Getenv("BILLET_TEST_CEPHFS_GROUP"))
 	}
 
-	cfg := config.CephConfig{ConfPath: conf, User: "billet", ImagePool: "unused-images", CachePool: "unused-cache",
-		Homes: &config.CephHomesConfig{
-			FS: os.Getenv("BILLET_TEST_CEPHFS_FS"), Group: os.Getenv("BILLET_TEST_CEPHFS_GROUP"), User: user,
-			KeyringPath: os.Getenv("BILLET_TEST_CEPHFS_KEYRING"), Size: 100 * config.MiB,
-			PublicNetwork: strings.Fields(os.Getenv("BILLET_TEST_CEPHFS_NETWORK")),
-		}}
+	cfg := config.CephFSHomesConfig{ConfPath: conf,
+		FS: os.Getenv("BILLET_TEST_CEPHFS_FS"), Group: os.Getenv("BILLET_TEST_CEPHFS_GROUP"), User: user,
+		KeyringPath: os.Getenv("BILLET_TEST_CEPHFS_KEYRING"), Size: 100 * config.MiB,
+	}
 
 	// A deployment of this run's own, so its homes are named apart from any other's.
 	deployment := strings.Repeat("0", 16) + strings.Repeat("a", 6) + time.Now().UTC().Format("0601021504")
@@ -135,7 +133,7 @@ func TestAnOwnersHomeIsClosedToAnotherOwner(t *testing.T) {
 		{"list every entity", "ceph", []string{"auth", "ls"}, "access denied"},
 		{"read the admin key", "ceph", []string{"auth", "get", "client.admin"}, "access denied"},
 		{"read B's key", "ceph", []string{"auth", "get", "client." + homeB.Entity}, "access denied"},
-		{"list the homes", "ceph", []string{"fs", "subvolume", "ls", cfg.Homes.FS, "--group_name", cfg.Homes.Group},
+		{"list the homes", "ceph", []string{"fs", "subvolume", "ls", cfg.FS, "--group_name", cfg.Group},
 			"access denied"},
 	} {
 		out, err := asA(refused.bin, refused.args...)

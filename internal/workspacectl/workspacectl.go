@@ -165,6 +165,10 @@ type Controller struct {
 	homeRenewSpent time.Duration
 	startHomes     map[string]startHomeMade
 	startHomeRetry map[string]startRetry
+	// homeRevokeSpent is the wall-clock time this pass has spent revoking keys owed their
+	// revocation, and homeRevokeRetry when each that failed is asked again (homes.go).
+	homeRevokeSpent time.Duration
+	homeRevokeRetry map[string]startRetry
 	// cloneAsked is when each running compute's host was last asked what became of its
 	// workspace's clone (clone.go), so a host is asked at most once each findEvery. Only
 	// the pass reads or writes it.
@@ -235,11 +239,12 @@ func New(a *alloc.Allocator, wire Wire, cfg *config.WorkspacesConfig, deployment
 		Requests: &Requests{alloc: a, cfg: cfg}, wire: wire, deployment: deployment, log: log, now: time.Now,
 		every: 5 * time.Second, sweepEvery: 10 * time.Minute,
 		findEvery: 30 * time.Second, absenceGrace: 2 * time.Minute,
-		tokens:         map[string]*computeTokens{},
-		homesState:     map[string]*computeHome{},
-		startHomes:     map[string]startHomeMade{},
-		startHomeRetry: map[string]startRetry{},
-		cloneAsked:     map[string]time.Time{}, cloneUnanswered: map[string]int{},
+		tokens:          map[string]*computeTokens{},
+		homesState:      map[string]*computeHome{},
+		startHomes:      map[string]startHomeMade{},
+		startHomeRetry:  map[string]startRetry{},
+		homeRevokeRetry: map[string]startRetry{},
+		cloneAsked:      map[string]time.Time{}, cloneUnanswered: map[string]int{},
 	}
 
 	for _, opt := range opts {
@@ -658,7 +663,7 @@ func (c *Controller) LogValue() slog.Value {
 // failure it met.
 func (c *Controller) Pass(ctx context.Context) error {
 	c.startMints, c.renewSpent, c.revokesLeft = 0, 0, tokenRevokesAPass
-	c.homeStartSpent, c.homeRenewSpent = 0, 0
+	c.homeStartSpent, c.homeRenewSpent, c.homeRevokeSpent = 0, 0, 0
 
 	// GOLDENS FIRST, so a golden published in this pass has its hosts' fingerprints
 	// asked in this pass too, and a workspace can be created from it at once.
@@ -666,10 +671,12 @@ func (c *Controller) Pass(ctx context.Context) error {
 	// TOKENS BEFORE ANYTHING ELSE, AND AGAIN AFTER THE COMPUTES: the first renews what is due
 	// before any other node is asked anything, so a host that stalls a command cannot hold a
 	// running guest past its token's hour; the second revokes, in this pass, the tokens of a
-	// compute proved gone or stopped by it.
+	// compute proved gone or stopped by it. A HOME'S KEY IS REVOKED AFTER THE COMPUTES, so
+	// one proved gone in this pass has its key revoked in this pass too (#1214).
 	errs := []error{
 		c.renewTokens(ctx), c.renewHomes(ctx), c.goldens(ctx), c.fingerprints(ctx), c.workspaces(ctx),
-		c.computes(ctx), c.renewTokens(ctx), c.renewHomes(ctx), c.clones(ctx), c.views(ctx), c.idle(ctx),
+		c.computes(ctx), c.renewTokens(ctx), c.renewHomes(ctx), c.revokeHomes(ctx), c.clones(ctx), c.views(ctx),
+		c.idle(ctx),
 	}
 
 	// THE SWEEP RUNS ON ITS OWN INTERVAL WHETHER OR NOT EVERY STORE ANSWERED, so a
