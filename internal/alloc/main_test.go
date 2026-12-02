@@ -1,6 +1,7 @@
 package alloc
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"testing"
@@ -13,7 +14,7 @@ import (
 func TestMain(m *testing.M) {
 	code := m.Run()
 
-	if err := ledgertest.DropPostgresTemplate(); err != nil {
+	if err := ledgertest.DropPostgresTemplate(context.Background()); err != nil {
 		fmt.Fprintf(os.Stderr, "drop the PostgreSQL template ledger: %v\n", err)
 
 		if code == 0 {
