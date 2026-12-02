@@ -489,6 +489,23 @@ func TestOnlyACheckoutHoldingNothingIsClonedInto(t *testing.T) {
 			},
 			want: Outcome{State: Refused, Reason: NotEmpty},
 		},
+		// A .git LINKED TO A REPOSITORY is read as a link, never followed: a repository
+		// elsewhere is never this checkout's clone.
+		"a .git that is a link to a repository": {
+			make: func(t *testing.T, dir string) {
+				t.Helper()
+
+				elsewhere := t.TempDir()
+				if out, err := exec.CommandContext(t.Context(), "git", "init", "-q", elsewhere).CombinedOutput(); err != nil {
+					t.Fatalf("git init: %v\n%s", err, out)
+				}
+
+				if err := os.Symlink(filepath.Join(elsewhere, ".git"), filepath.Join(dir, ".git")); err != nil {
+					t.Fatal(err)
+				}
+			},
+			want: Outcome{State: Refused, Reason: NotEmpty},
+		},
 	}
 
 	for name, c := range cases {

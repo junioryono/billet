@@ -122,23 +122,30 @@ func (c *Controller) clones(ctx context.Context) error {
 	for i := range pending {
 		ws := pending[(start+i)%len(pending)]
 
+		// NOT REACHED THIS PASS: the next begins here, its first ask not yet cut short.
 		if budget.Err() != nil {
-			c.cloneNext, c.cloneFirst = start+i, ws.CurrentCompute
+			c.cloneNext = start + i
 
 			return errors.Join(errs...)
 		}
 
 		// AN ERROR THE BUDGET'S END CAUSED is the step's own lateness, never a failure.
-		if err := c.clone(budget, ws); err != nil && ctx.Err() == nil && budget.Err() == nil {
+		cut, err := c.clone(budget, ws)
+		if err != nil && ctx.Err() == nil && budget.Err() == nil {
 			errs = append(errs, fmt.Errorf("workspace %s's clone: %w", ws.ID, err))
 		}
 
-		if budget.Err() != nil {
-			if i == 0 && ws.CurrentCompute == retried {
-				c.cloneNext = start + 1
-			} else {
-				c.cloneNext, c.cloneFirst = start+i, ws.CurrentCompute
-			}
+		switch {
+		case cut && i == 0 && ws.CurrentCompute == retried:
+			c.cloneNext = start + 1
+
+			return errors.Join(errs...)
+		case cut:
+			c.cloneNext, c.cloneFirst = start+i, ws.CurrentCompute
+
+			return errors.Join(errs...)
+		case budget.Err() != nil:
+			c.cloneNext = start + i + 1
 
 			return errors.Join(errs...)
 		}
@@ -165,27 +172,28 @@ func (c *Controller) cloneInterval(compute string) time.Duration {
 	return interval
 }
 
-// clone asks one running workspace's host what became of its clone.
-func (c *Controller) clone(ctx context.Context, ws workspace.Workspace) error {
+// clone asks one running workspace's host what became of its clone, and reports whether
+// the step's budget cut its ask short.
+func (c *Controller) clone(ctx context.Context, ws workspace.Workspace) (bool, error) {
 	now := c.now()
 	if last, ok := c.cloneAsked[ws.CurrentCompute]; ok && now.Sub(last) < c.cloneInterval(ws.CurrentCompute) {
-		return nil
+		return false, nil
 	}
 
 	cmp, err := c.alloc.WorkspaceCompute(ctx, ws.CurrentCompute)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	if cmp.Phase != workspace.PhaseRunning {
-		return nil
+		return false, nil
 	}
 
 	// A HOST BELOW THE CLONE'S WIRE IS ASKED NOTHING, and the clone waits for one that can
 	// say: an earlier process of it may have asked the guest for the clone.
 	target, ok := c.wire.WorkspaceTargetOf(cmp.Node)
 	if !ok || target.Wire < nodeapi.VersionWorkspaceClone {
-		return nil
+		return false, nil
 	}
 
 	c.cloneAsked[ws.CurrentCompute] = now
@@ -200,7 +208,7 @@ func (c *Controller) clone(ctx context.Context, ws workspace.Workspace) error {
 	if (err != nil || !res.OK) && ctx.Err() != nil {
 		delete(c.cloneAsked, ws.CurrentCompute)
 
-		return nil
+		return true, nil
 	}
 
 	if err != nil {
@@ -212,10 +220,10 @@ func (c *Controller) clone(ctx context.Context, ws workspace.Workspace) error {
 			c.log.Debug("a host did not answer what became of a workspace's clone in time; it is asked again",
 				"workspace", ws.ID, "compute", cmp.ID, "node", cmp.Node)
 
-			return nil
+			return false, nil
 		}
 
-		return err
+		return false, err
 	}
 
 	// COULD-NOT-TELL IS A CLONE STILL PENDING, never a failed one: asked again later, and
@@ -226,7 +234,7 @@ func (c *Controller) clone(ctx context.Context, ws workspace.Workspace) error {
 		c.log.Debug("what became of a workspace's clone could not be told; it is asked again", "workspace", ws.ID,
 			"compute", cmp.ID, "node", cmp.Node, "reason", res.Error)
 
-		return nil
+		return false, nil
 	}
 
 	// ONLY AN ANSWER IN A FORM A HOST GIVES puts the asks back at the find interval: one
@@ -235,13 +243,13 @@ func (c *Controller) clone(ctx context.Context, ws workspace.Workspace) error {
 	if !settled && !clonePending(*res.Workspace.Clone) {
 		c.cloneUnanswered[ws.CurrentCompute]++
 
-		return nil
+		return false, nil
 	}
 
 	delete(c.cloneUnanswered, ws.CurrentCompute)
 
 	if !settled {
-		return nil
+		return false, nil
 	}
 
 	if state == workspace.CloneRefused {
@@ -254,11 +262,17 @@ func (c *Controller) clone(ctx context.Context, ws workspace.Workspace) error {
 	recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unattemptedRecordBudget)
 	defer cancel()
 
+	// A RECORD THAT FAILED IS SAID, whatever became of the budget, and asked again next pass.
 	if err := c.alloc.SetWorkspaceClone(recordCtx, ws.ID, state, why); err != nil {
-		return fmt.Errorf("record what became of the clone: %w", err)
+		delete(c.cloneAsked, ws.CurrentCompute)
+
+		c.log.Warn("could not record what became of a workspace's clone; it is asked again", "workspace", ws.ID,
+			"error", err)
+
+		return false, fmt.Errorf("record what became of the clone: %w", err)
 	}
 
-	return nil
+	return false, nil
 }
 
 // clonePending reports whether a host's answer is the guest's well-formed word that its

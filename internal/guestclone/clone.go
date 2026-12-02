@@ -402,12 +402,13 @@ func moveIntoPlace(ctx context.Context, root int) (int, error) {
 		}
 	}
 
-	for i, name := range ordered {
-		// NOTHING MOVED PAST THE BOUND: what moved before it stays, read as interrupted.
-		if err := ctx.Err(); err != nil {
-			return i, fmt.Errorf("guestclone: move %s into place: %w", bounded(name), err)
-		}
+	// NOTHING BEGINS TO MOVE PAST THE BOUND, and a move that has begun finishes: its renames
+	// take microseconds, and one stopped between two would leave a checkout split for good.
+	if err := ctx.Err(); err != nil {
+		return 0, fmt.Errorf("guestclone: move the clone into place: %w", err)
+	}
 
+	for i, name := range ordered {
 		if err := renameEntry(staging, name, root, name); err != nil {
 			return i, fmt.Errorf("guestclone: move %s into place: %w", bounded(name), err)
 		}

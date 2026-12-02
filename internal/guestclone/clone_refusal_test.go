@@ -377,6 +377,10 @@ func TestAGitFileThatRefusedTheLastRenameKeepsTheCheckoutInterrupted(t *testing.
 
 		renameEntry = renameNoReplace
 	}
+
+	if _, err := os.Stat(filepath.Join(dir, stagingName, ".git")); err != nil {
+		t.Errorf("the staged .git is gone: %v", err)
+	}
 }
 
 // A FILE OF THE STAGING DIRECTORY'S NAME IS NO STAGING (#1150): billet makes only a
@@ -398,11 +402,12 @@ func TestAFileOfTheStagingNameIsNoStaging(t *testing.T) {
 	}
 }
 
-// A MOVE ITS BOUND ENDS PARTWAY MOVES NOTHING MORE (#1150): what moved stays, the rest
-// stays staged with .git among it, read as interrupted, never as cloned. Not parallel: it
-// replaces the package's rename.
-func TestAMoveItsBoundEndsPartwayMovesNothingMore(t *testing.T) {
-	s, _ := newGitServer(t)
+// A MOVE ITS BOUND ENDS ONCE BEGUN FINISHES WHOLE (#1150): its renames take microseconds,
+// and one stopped between two would leave a checkout split for good, so a move that has
+// begun publishes the whole clone, and only one not begun is held to the bound. Not
+// parallel: it replaces the package's rename.
+func TestAMoveItsBoundEndsOnceBegunFinishesWhole(t *testing.T) {
+	s, repo := newGitServer(t)
 	dir := checkout(t)
 
 	ctx, cancel := context.WithCancel(t.Context())
@@ -421,15 +426,53 @@ func TestAMoveItsBoundEndsPartwayMovesNothingMore(t *testing.T) {
 	t.Cleanup(func() { renameEntry = renameNoReplace })
 
 	if got := Clone(ctx, Request{Repository: "acme/api"}, dir, s.options(t, tokenHelper)); got !=
-		(Outcome{State: Refused, Reason: Interrupted}) {
-		t.Fatalf("a move its context ended after one rename = %+v, want refused interrupted", got)
+		(Outcome{State: Cloned, Commit: repo.main}) {
+		t.Fatalf("a move its context ended once begun = %+v, want cloned at %s", got, repo.main)
 	}
 
-	if calls != 1 {
-		t.Errorf("the move made %d renames after its context ended, want only the one before", calls-1)
+	if _, err := os.Stat(filepath.Join(dir, stagingName)); !os.IsNotExist(err) {
+		t.Errorf("the staging directory is still there after a whole move: %v", err)
+	}
+}
+
+// A LINK OF THE STAGING DIRECTORY'S NAME IS NO STAGING, whatever it names (#1150): it is
+// read as itself, never followed to a directory, so a checkout holding one holds something.
+func TestALinkOfTheStagingNameIsNoStaging(t *testing.T) {
+	t.Parallel()
+
+	s, _ := newGitServer(t)
+	dir := checkout(t)
+
+	if err := os.Symlink(t.TempDir(), filepath.Join(dir, stagingName)); err != nil {
+		t.Fatal(err)
 	}
 
-	if _, err := os.Stat(filepath.Join(dir, stagingName, ".git")); err != nil {
-		t.Errorf("the staged .git is gone: %v", err)
+	if got := Clone(t.Context(), Request{Repository: "acme/api"}, dir, s.options(t, tokenHelper)); got !=
+		(Outcome{State: Refused, Reason: NotEmpty}) {
+		t.Fatalf("a checkout holding a link of the staging name = %+v, want refused not_empty", got)
+	}
+}
+
+// A FILE THE OWNER MADE OF THE STAGING NAME AFTER A CLONE KEEPS IT CLONED (#1150): billet
+// makes only a directory there, and a repository tracking the name is never published, so
+// the file is the owner's and hides no staged move.
+func TestAFileOfTheStagingNameAfterACloneKeepsItCloned(t *testing.T) {
+	t.Parallel()
+
+	s, repo := newGitServer(t)
+	dir := checkout(t)
+	opts := s.options(t, tokenHelper)
+
+	if got := Clone(t.Context(), Request{Repository: "acme/api"}, dir, opts); got.State != Cloned {
+		t.Fatalf("the first clone = %+v", got)
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, stagingName), []byte("the owner's"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := Clone(t.Context(), Request{Repository: "acme/api"}, dir, opts); got !=
+		(Outcome{State: Cloned, Commit: repo.main}) {
+		t.Fatalf("a cloned checkout holding a file of the staging name = %+v, want cloned at %s", got, repo.main)
 	}
 }
