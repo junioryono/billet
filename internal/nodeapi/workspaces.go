@@ -390,8 +390,8 @@ func NewSecretBytes(value []byte) *SecretBytes {
 }
 
 // Reveal is a copy of the value's bytes, nil for a value never made.
-func (s *SecretBytes) Reveal() []byte {
-	if s == nil || s.B == nil {
+func (s SecretBytes) Reveal() []byte {
+	if s.B == nil {
 		return nil
 	}
 
@@ -399,8 +399,8 @@ func (s *SecretBytes) Reveal() []byte {
 }
 
 // Len is the value's length, which is not secret.
-func (s *SecretBytes) Len() int {
-	if s == nil || s.B == nil {
+func (s SecretBytes) Len() int {
+	if s.B == nil {
 		return 0
 	}
 

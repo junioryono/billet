@@ -301,7 +301,7 @@ func scrubbed(text string, deliveries nodeapi.WorkspaceDeliveries) string {
 			var values []string
 
 			for _, e := range d.Secrets.Entries {
-				if e.Value.Len() >= minScrubbed {
+				if e.Value != nil && e.Value.Len() >= minScrubbed {
 					values = append(values, string(e.Value.Reveal()))
 				}
 			}

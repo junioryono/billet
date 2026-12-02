@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -190,7 +191,12 @@ func TestDeliveriesSayWhatTheyHold(t *testing.T) {
 // leaks reports whether out holds the delivered value in any representation a rendering
 // could take: as it is, in hex, in base64, or as the decimal bytes fmt prints a slice as.
 func leaks(out string) bool {
-	decimal := strings.Trim(fmt.Sprint([]byte(deliveredValue)), "[]")
+	digits := make([]string, 0, len(deliveredValue))
+	for _, b := range []byte(deliveredValue) {
+		digits = append(digits, strconv.Itoa(int(b)))
+	}
+
+	decimal := strings.Join(digits, " ")
 
 	return strings.Contains(out, deliveredValue) || strings.Contains(out, fmt.Sprintf("%x", deliveredValue)) ||
 		strings.Contains(out, base64.StdEncoding.EncodeToString([]byte(deliveredValue))) ||
