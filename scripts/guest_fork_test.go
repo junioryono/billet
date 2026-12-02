@@ -109,7 +109,7 @@ func TestTheAgentCopiesWhatItsHostAskedFromAViewMountedReadOnly(t *testing.T) {
 			billet := filepath.Join(dir, "billet")
 			viewRoot := filepath.Join(dir, "fork-view")
 
-			if err := forkSafeWriteFile(billet, []byte("#!/bin/sh\nif [ \"$3\" = outcome ]; then "+
+			if err := forkSafeWriteFile(billet, []byte("#!/bin/sh\nif [ \"$3\" = outcome ]; then [ \"$#\" = 3 ] && [ \"$1 $2\" = \"guest clone\" ] || exit 2; "+
 				"if [ -n \"$OUTCOME_STATE\" ]; then echo \"$OUTCOME_STATE\"; exit 0; fi; exit 1; fi\n"+
 				"echo \"billet $*\" >>\""+calls+"\"\necho \"stdin $(cat)\" >>\""+calls+"\"\n[ -d \""+viewRoot+
 				"/view\" ] && echo \"view there\" >>\""+calls+"\"\nexit 0\n"), 0o755); err != nil {
@@ -220,7 +220,8 @@ func TestTheAgentCopiesWhatItsHostAskedFromAViewMountedReadOnly(t *testing.T) {
 			unmounted := strings.LastIndex(text, "umount "+viewRoot+"/view\n")
 
 			if !tc.wantCopy {
-				if (mountedAt >= 0 && !tc.stale) || ran >= 0 ||
+				// ONLY A MOUNT KILLED AFTER IT ATTACHED is tried before the run stops.
+				if (mountedAt >= 0 && !tc.killed) || (mountedAt < 0 && tc.killed) || ran >= 0 ||
 					(!tc.stuck && !tc.unreadable && !tc.stale && tc.ended == "" && !tc.outcomeUnread && started >= 0) {
 					t.Errorf("%s started the service, mounted or copied: %s", tc.name, text)
 				}
