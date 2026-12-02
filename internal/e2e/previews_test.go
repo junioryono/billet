@@ -86,6 +86,7 @@ func TestAWorkspacesPreviewReachesItsGuestOverTheRelay(t *testing.T) {
 				Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: workspaceAllow},
 					PreviewPorts: workspacePorts},
 			}
+			c.Server.Metrics = &config.MetricsConfig{Listen: "127.0.0.1:0"}
 			c.Server.Edge = &config.EdgeConfig{Listen: addr, PublicURL: origin,
 				TLS:    &config.EdgeTLSConfig{CertFile: edgeCert, KeyFile: edgeKey},
 				GitHub: &config.EdgeGitHubConfig{ClientID: "Iv23liE2E", ClientSecretFile: secret},
@@ -206,6 +207,21 @@ func TestAWorkspacesPreviewReachesItsGuestOverTheRelay(t *testing.T) {
 	page := fetch(t, client, previewOrigin+"/hello", preview)
 	if page.StatusCode != http.StatusOK || string(page.Body) != "workspace "+ws.ID+" says /hello" {
 		t.Fatalf("the preview answered %d %q, want the guest's page", page.StatusCode, page.Body)
+	}
+
+	// A BREACH OF THE PREVIEW CONTRACT IS SERVED, STRIPPED, AND COUNTED ON THE CONTROL
+	// PLANE'S OWN ENDPOINT (ADR-045): a front end's cookie, as Cloudflare Access sets one.
+	const stripped = `billet_edge_preview_stripped_total{reason="cloudflare_access"}`
+	if before := scrapeMetric(t, s.assembled.metrics.Addr().String(), stripped); before != "0" {
+		t.Fatalf("before any breach the endpoint said %s %s, want 0", stripped, before)
+	}
+	breached := fetch(t, client, previewOrigin+"/hello", preview, &http.Cookie{Name: "CF_Authorization",
+		Value: "front-door"})
+	if breached.StatusCode != http.StatusOK {
+		t.Fatalf("a request carrying a front end's cookie answered %d, want it served", breached.StatusCode)
+	}
+	if after := scrapeMetric(t, s.assembled.metrics.Addr().String(), stripped); after != "1" {
+		t.Errorf("after one breach the endpoint said %s %s, want 1", stripped, after)
 	}
 
 	// A PORT THE WORKSPACE DOES NOT LIST PREVIEWS NOTHING, however the guest serves it.
@@ -473,4 +489,33 @@ func wildcardCertificate(t *testing.T, pool *x509.CertPool, name string) (string
 	pool.AppendCertsFromPEM(certPEM)
 
 	return certPath, keyPath
+}
+
+// scrapeMetric is the value the metrics endpoint at addr reports for the sample named
+// series, its labels included, or "absent".
+func scrapeMetric(t *testing.T, addr, series string) string {
+	t.Helper()
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+addr+"/metrics", http.NoBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("scrape %s: %v", addr, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	lines := bufio.NewScanner(resp.Body)
+	for lines.Scan() {
+		if value, ok := strings.CutPrefix(lines.Text(), series+" "); ok {
+			return value
+		}
+	}
+	if err := lines.Err(); err != nil {
+		t.Fatalf("read the scrape of %s: %v", addr, err)
+	}
+
+	return "absent"
 }

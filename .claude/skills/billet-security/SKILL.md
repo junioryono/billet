@@ -83,6 +83,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **Every credential renders `[redacted]`.**
 - **A shared read recovers its own panic, and backs off from it.**
 - **A preview is its owner's, on an origin of its own, and carries none of billet's credentials to its guest (ADR-040).**
+- **A preview's guarantee is where it is served, its stripping defence in depth, and a front end's breach is counted and said, never refused (ADR-045).**
 - **A terminal in a workspace is its owner's, proved again by GitHub's ids when it opens and at every recheck, and refused before its upgrade (ADR-040).**
 - **An application's sign-in is brokered only to the session that started it, and the edge sends no code of its own to itself or a preview (ADR-040).**
 - **A guest's preview URLs are origins alone, and its own.**
