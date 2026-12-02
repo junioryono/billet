@@ -540,10 +540,25 @@ func (p *Provider) attachCheckout(ctx context.Context, name, volume, workspaceID
 	// ONLY BEFORE THE CHECKOUT IS MARKED: a mark comes after a home's push on every path,
 	// and past it the guest may have been told and the owner's code may run as root in
 	// it, so a launch asked again then pushes no key to it.
-	if deliveries.Home != nil && !res.CheckoutMarked {
+	// A MARKED CHECKOUT ASKED AGAIN WITH A HOME is started only if its guest is recorded to
+	// have mounted one: one first launched without (homes turned on since, or a golden that
+	// mounts none) never will, and is not answered started with a home it lacks.
+	switch {
+	case deliveries.Home != nil && !res.CheckoutMarked:
 		if err := p.pushHomeLocked(ctx, j, res, workspaceID, *deliveries.Home); err != nil {
 			return err
 		}
+
+		if !res.HomeMounted {
+			res.HomeMounted = true
+
+			if err := p.writeResources(j, res); err != nil {
+				return err
+			}
+		}
+	case deliveries.Home != nil && !res.HomeMounted:
+		return fmt.Errorf("firecracker: %s's checkout was attached before its guest mounted a home, so it is not "+
+			"started with one", name)
 	}
 
 	device := res.CheckoutDevice

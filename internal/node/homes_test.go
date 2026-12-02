@@ -1276,7 +1276,7 @@ func TestAHomeGivenElsewhereIsHeldThoughItsRecordCouldNotSaySo(t *testing.T) {
 	r, host := homesRunner(t, nil, homes)
 
 	// THE RECORD'S PLACE TAKEN BY A DIRECTORY as the home is given, so no record can be
-	// read or written there.
+	// read or written there, until the end of the test: only the process's hold refuses.
 	blocked := filepath.Join(r.homeRecords, cmd.Compute+".json")
 	homes.onAttach = func(string) {
 		if err := os.Remove(blocked); err != nil {
@@ -1297,10 +1297,6 @@ func TestAHomeGivenElsewhereIsHeldThoughItsRecordCouldNotSaySo(t *testing.T) {
 	homes.givenWhere, homes.onAttach = "", nil
 	homes.mu.Unlock()
 
-	if err := os.Remove(blocked); err != nil {
-		t.Fatal(err)
-	}
-
 	res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, false)
 	if res.OK || !strings.Contains(res.Error, "held for an operator") {
 		t.Errorf("the start asked again answered %+v (%s)", res.Workspace, res.Error)
@@ -1310,17 +1306,52 @@ func TestAHomeGivenElsewhereIsHeldThoughItsRecordCouldNotSaySo(t *testing.T) {
 		t.Errorf("a home held for an operator was given again (%v) or delivered (%d)", attached, len(host.specs()))
 	}
 
-	if rec, found, err := r.readHomeRecord(cmd.Compute); err != nil || !found || rec.Given != "cephfs other-cluster homes/billet" {
-		t.Errorf("the held home's record is %+v, %v (%v)", rec, found, err)
-	}
-
 	res = r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceDestroy,
-		nodeapi.WorkspaceCommand{Compute: cmd.Compute, Provider: config.ProviderFirecracker}, false)
+		nodeapi.WorkspaceCommand{Compute: cmd.Compute, Provider: config.ProviderFirecracker,
+			Home: aHomeDelivery().Home}, false)
 	if res.Workspace.Stopped || !strings.Contains(res.Error, "an operator revokes it") {
 		t.Errorf("a destroy of the held home answered %+v (%s)", res.Workspace, res.Error)
 	}
 
-	if _, detached := homes.seen(); len(detached) != 0 {
-		t.Errorf("a destroy let go of the held home: %v", detached)
+	homes.mu.Lock()
+	attempts := homes.attempts
+	homes.mu.Unlock()
+
+	if _, detached := homes.seen(); len(detached) != 0 || attempts != 0 {
+		t.Errorf("a destroy let go of the held home: %v, %d asked", detached, attempts)
+	}
+
+	// ONCE THE PLACE IS FREE, the next sweep writes the record so, with no command about
+	// the compute to carry it.
+	if err := os.Remove(blocked); err != nil {
+		t.Fatal(err)
+	}
+
+	r.releaseUnchargedHomes(t.Context(), nil)
+
+	if rec, found, err := r.readHomeRecord(cmd.Compute); err != nil || !found || rec.Given != "cephfs other-cluster homes/billet" {
+		t.Errorf("the held home's record is %+v, %v (%v)", rec, found, err)
+	}
+
+	// NOR DOES A START WITHOUT A HOME go on, in this process or the next, which knows the
+	// hold by its record alone: homes turned off since change nothing about the key.
+	bare := cmd
+	bare.Deliveries = nil
+
+	next, nextHost := homesRunnerAt(t, nil, homes, r.homeRecords)
+
+	for name, c := range map[string]struct {
+		runner *Runner
+		host   *launchingHost
+	}{"this process": {r, host}, "the next": {next, nextHost}} {
+		res := c.runner.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceLaunch, bare, false)
+		if res.OK || !strings.Contains(res.Error, "held for an operator") || res.Workspace.NothingStarted ||
+			res.Workspace.NotAttempted || res.Workspace.Stopped {
+			t.Errorf("%s: a start without a home of a held compute answered %+v (%s)", name, res.Workspace, res.Error)
+		}
+
+		if n := len(c.host.specs()); n != 0 {
+			t.Errorf("%s: a held compute was launched %d times", name, n)
+		}
 	}
 }

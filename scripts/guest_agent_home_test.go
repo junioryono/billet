@@ -251,7 +251,7 @@ func TestTheCodingAgentStartsLastInTheWorkspacesBranch(t *testing.T) {
 		t.Fatal("the guest agent no longer branches on a workspace's workload")
 	}
 
-	order := []string{"mount_checkout", "check_home", "place_secrets", "start_browser_engine",
+	order := []string{"mount_checkout", "check_home", "clone_checkout", "place_secrets", "start_browser_engine",
 		"BILLET_GUEST_WORKSPACE_PREVIEWS", "start_agent", "exit 0"}
 
 	var calls []string
@@ -265,7 +265,8 @@ func TestTheCodingAgentStartsLastInTheWorkspacesBranch(t *testing.T) {
 		}
 	}
 
-	want := []string{"mount_checkout", "place_secrets", "start_browser_engine", "start_agent", "exit 0"}
+	want := []string{"mount_checkout", "clone_checkout", "place_secrets", "start_browser_engine", "start_agent",
+		"exit 0"}
 	if !slices.Equal(calls, want) {
 		t.Errorf("the workspace's branch calls %v, want %v", calls, want)
 	}
@@ -278,13 +279,13 @@ func TestTheCodingAgentStartsLastInTheWorkspacesBranch(t *testing.T) {
 		t.Error("the coding agent is not started after the preview URLs are written")
 	}
 
-	// A REQUEST LEFT FROM BEFORE IS CLEARED before the terminal or the secrets, the first
-	// things of the owner's the branch starts.
+	// A REQUEST LEFT FROM BEFORE IS CLEARED before the clone, the first thing of the
+	// owner's the branch runs.
 	cleared := strings.Index(workspace, `rm -f "${BILLET_AGENT_REQUEST:-/run/billet/agent-start.json}"`)
-	secrets := strings.Index(workspace, "\nplace_secrets")
+	cloned := strings.Index(workspace, "\nclone_checkout")
 
-	if cleared < 0 || secrets < 0 || cleared > secrets {
-		t.Error("the workspace's branch does not clear an earlier agent request before it places the secrets")
+	if cleared < 0 || cloned < 0 || cleared > cloned {
+		t.Error("the workspace's branch does not clear an earlier agent request before it clones the checkout")
 	}
 }
 

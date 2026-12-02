@@ -109,6 +109,17 @@ func (r *Runner) WorkspaceCommand(
 		return res
 	}
 
+	// NO START OF A COMPUTE WHOSE HOME IS HELD FOR AN OPERATOR (#513), with or without a
+	// home of its own, before anything else answers it: its key may be where no record says,
+	// and nothing about it is to be read as settled, so the answer is could-not-tell.
+	if nodeapi.LaunchesWorkspace(kind) {
+		if err := r.homeHeldForOperator(cmd.Compute); err != nil {
+			res.Error = err.Error()
+
+			return res
+		}
+	}
+
 	// NO NEW VMM ON A NODE THAT IS STOPPING, as for a launch. The refusal proves
 	// nothing started only once the provider positively finds no instance: a start
 	// asked again after its answer was lost may have started one the first time.

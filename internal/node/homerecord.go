@@ -246,6 +246,32 @@ func (r *Runner) readHomeRecord(compute string) (homeRecord, bool, error) {
 	return rec, true, nil
 }
 
+// homeHeldForOperator refuses compute while its home is held as given elsewhere, by this
+// process or by its record, and refuses could-not-tell a record it cannot read.
+func (r *Runner) homeHeldForOperator(compute string) error {
+	if marked, held := r.heldElsewhere(compute); held {
+		return errors.Join(fmt.Errorf("%s's home was given at %s, where its record does not say, and is held for an "+
+			"operator", compute, marked.Given), r.markHomeGiven(marked))
+	}
+
+	// A NAME NO RECORD CAN HAVE holds no home; the start's own checks answer it.
+	if !homeRecordName.MatchString(compute) {
+		return nil
+	}
+
+	rec, found, err := r.readHomeRecord(compute)
+
+	switch {
+	case err != nil:
+		return fmt.Errorf("whether %s's home is held for an operator: %w", compute, err)
+	case found && rec.Given != "":
+		return fmt.Errorf("%s's home was given at %s, where its record does not say, and is held for an operator",
+			compute, rec.Given)
+	}
+
+	return nil
+}
+
 // heldElsewhere answers the record this process holds compute's home by as given
 // elsewhere, and whether it holds it at all: anything it holds is held.
 func (r *Runner) heldElsewhere(compute string) (homeRecord, bool) {
@@ -324,6 +350,25 @@ func (r *Runner) releaseUnchargedHomes(ctx context.Context, instances []*provide
 	if r.homeRecords == "" {
 		return
 	}
+
+	// EVERY HOME THIS PROCESS HOLDS AS GIVEN ELSEWHERE IS WRITTEN SO AGAIN, whatever its
+	// compute's charge, so a hold whose first write failed reaches its record once it can,
+	// with no command about that compute to carry it.
+	r.givenElsewhere.Range(func(key, _ any) bool {
+		compute, ok := key.(string)
+		if !ok {
+			return true
+		}
+
+		if marked, held := r.heldElsewhere(compute); held {
+			if err := r.markHomeGiven(marked); err != nil {
+				r.log.Warn("could not write where a home held for an operator was given", "compute", compute,
+					"error", err)
+			}
+		}
+
+		return true
+	})
 
 	// BOUNDED FROM THE START, the ledger's read included, and ended by a store that does
 	// not answer: the sweep runs on the node's loop, and a cluster that does not answer
@@ -441,8 +486,8 @@ func (r *Runner) releaseHome(ctx context.Context, compute string, hint *agentaut
 	// says or whether it is there, and its record is written so again.
 	if marked, held := r.heldElsewhere(compute); held {
 		return errors.Join(fmt.Errorf("detach %s's home: it was given at %s and recorded at %s, so whether its key "+
-			"is revoked cannot be told here; an operator revokes it at both and removes %s's record", compute,
-			marked.Given, marked.Where, compute), r.markHomeGiven(marked))
+			"is revoked cannot be told here; with this node stopped, an operator revokes it at both and removes "+
+			"%s's record, then starts the node", compute, marked.Given, marked.Where, compute), r.markHomeGiven(marked))
 	}
 
 	rec, found, err := r.readHomeRecord(compute)
@@ -481,8 +526,8 @@ func (r *Runner) releaseHome(ctx context.Context, compute string, hint *agentaut
 
 	if rec.Given != "" {
 		return fmt.Errorf("detach %s's home: it was given at %s and recorded at %s, so whether its key is revoked "+
-			"cannot be told here; an operator revokes it at both and removes %s's record", compute, rec.Given, rec.Where,
-			compute)
+			"cannot be told here; with this node stopped, an operator revokes it at both and removes %s's record, "+
+			"then starts the node", compute, rec.Given, rec.Where, compute)
 	}
 
 	a, err := r.homeAttacher(rec.request())

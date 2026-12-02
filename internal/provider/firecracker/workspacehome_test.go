@@ -186,13 +186,47 @@ func TestAHomeIsNeverPushedAgainOnceTheCheckoutIsMarked(t *testing.T) {
 	}
 }
 
+// A LAUNCH ASKED AGAIN WITH A HOME, ITS CHECKOUT MARKED BY ONE WITHOUT, IS NOT STARTED: no key
+// goes past the mark, and nothing says its guest mounted one, so answering it started would
+// start the owner's workspace without the home it carries.
+func TestAMarkedCheckoutWithoutAHomeIsNotStartedWithOne(t *testing.T) {
+	t.Parallel()
+
+	_, r, launch := homeHarness(t)
+
+	spec := aHomeSpec(t)
+	homeless := spec
+	ws := *spec.Workspace
+	ws.Deliveries.Home = nil
+	homeless.Workspace = &ws
+
+	if _, err := launch(homeless); err != nil {
+		t.Fatalf("LaunchWorkspace without a home: %v", err)
+	}
+
+	if _, err := launch(spec); err == nil || !strings.Contains(err.Error(), "before its guest mounted a home") {
+		t.Errorf("a marked checkout asked again with a home answered %v, want refused", err)
+	}
+
+	r.mu.Lock()
+	pushed := len(r.homes)
+	r.mu.Unlock()
+
+	if pushed != 0 {
+		t.Errorf("a marked checkout was handed a home %d times", pushed)
+	}
+}
+
 // A GUEST WHOSE PROOF SAYS ITS RECEIVER MOUNTS NO HOME IS PUSHED NOTHING, AND ITS START
 // FAILS NAMING THE GOLDEN TO BUILD AGAIN: a workspace whose home is configured never
 // starts without it (#513), and asking again of the same golden changes nothing.
 func TestAGuestThatMountsNoHomeFailsItsStart(t *testing.T) {
 	t.Parallel()
 
-	for name, revision := range map[string]int{"secrets alone": guesthold.SecretsRevision, "neither": guesthold.MinBarrierRevision} {
+	for name, revision := range map[string]int{
+		"secrets alone": guesthold.SecretsRevision, "neither": guesthold.MinBarrierRevision,
+		"a clone, no home": guesthold.CloneRevision,
+	} {
 		h, r, launch := homeHarness(t)
 		h.hold.mu.Lock()
 		h.hold.revision = revision

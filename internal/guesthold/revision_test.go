@@ -68,8 +68,14 @@ func TestOnlyAGuestOfTheHomesRevisionMountsAHome(t *testing.T) {
 			BarrierRevision, HomesRevision)
 	}
 
+	// A GUEST THAT CLONES AND MOUNTS NO HOME (#1150's revision) is handed no key.
+	if HomesRevision <= CloneRevision {
+		t.Fatalf("the homes' revision %d is not past the clone's %d, whose guests mount no home", HomesRevision,
+			CloneRevision)
+	}
+
 	for revision, mounts := range map[int]bool{MinBarrierRevision: false, SecretsRevision: false,
-		HomesRevision: true, HomesRevision + 1: true} {
+		CloneRevision: false, HomesRevision: true, HomesRevision + 1: true} {
 		if ReceivesHome(revision) != mounts {
 			t.Errorf("a guest of revision %d mounts a home: %t, want %t", revision, ReceivesHome(revision), mounts)
 		}

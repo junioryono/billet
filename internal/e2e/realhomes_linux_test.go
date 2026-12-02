@@ -248,6 +248,10 @@ func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Minute)
 		defer cancel()
 
+		// settled is each compute whose VMM is proved gone and whose key is revoked: an owner's
+		// home is removed only once every compute of theirs is.
+		settled := map[string]bool{}
+
 		for _, c := range computes {
 			if current != nil {
 				if _, err := current.Destroy(ctx, provider.InstanceName(c)); err != nil {
@@ -261,6 +265,8 @@ func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.
 				if owner, ok := given[c]; ok && provisioner != nil && err == nil && !found {
 					if err := provisioner.Revoke(ctx, owner, c); err != nil {
 						t.Logf("cleanup: revoke %s's key: %v", c, err)
+					} else {
+						settled[c] = true
 					}
 				} else if ok {
 					t.Logf("cleanup: %s's key is left, its VMM not proved gone (found %v, %v)", c, found, err)
@@ -279,11 +285,23 @@ func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.
 		// VMM of theirs is gone: the conversations and any login a hold made in them go too.
 		if provisioner != nil {
 			names := map[string]bool{}
-			for _, owner := range given {
-				names[provisioner.Name(owner)] = true
+			for c, owner := range given {
+				name := provisioner.Name(owner)
+				if _, seen := names[name]; !seen {
+					names[name] = true
+				}
+
+				names[name] = names[name] && settled[c]
 			}
 
-			for name := range names {
+			for name, removable := range names {
+				if !removable {
+					t.Errorf("cleanup: the home %s is left: a VMM of its owner is not proved gone, or its key "+
+						"not revoked", name)
+
+					continue
+				}
+
 				out, err := exec.CommandContext(ctx, "ceph", "--conf", homes.cfg.ConfPath, "--keyring",
 					homes.adminKeyring, "fs", "subvolume", "rm", homes.cfg.Homes.FS, name, "--group_name",
 					homes.cfg.Homes.Group, "--force").CombinedOutput()
@@ -437,7 +455,12 @@ func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.
 
 	// GUEST ROOT IN A, HOLDING A'S OWN KEY, IS REFUSED B'S HOME through the filesystem and
 	// through objects, and given A's: the control proves the command and the key work.
-	keyA, err := provisioner.Ensure(t.Context(), owners["home-a"], workspaceIn(t, s, a.ID).CurrentCompute)
+	computeA := workspaceIn(t, s, a.ID).CurrentCompute
+	if entity := provisioner.Entity(provisioner.Name(owners["home-a"]), computeA); !keyThere(t, homes, entity) {
+		t.Fatalf("A's key, client.%s, is not there", entity)
+	}
+
+	keyA, err := provisioner.Ensure(t.Context(), owners["home-a"], computeA)
 	if err != nil {
 		t.Fatalf("read A's key back: %v", err)
 	}
@@ -445,7 +468,7 @@ func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.
 	// A'S KEY IS TYPED INTO A'S GUEST BELOW, and never printed by what fails there.
 	shells["home-a"].secrets = append(shells["home-a"].secrets, keyA.Key.Reveal())
 
-	pathB := homePath(t, provisioner, owners["home-b"], workspaceIn(t, s, b.ID).CurrentCompute)
+	pathB := homePath(t, homes, provisioner, owners["home-b"], workspaceIn(t, s, b.ID).CurrentCompute)
 
 	monitors := make([]string, 0, len(keyA.Monitors))
 	for _, m := range keyA.Monitors {
@@ -697,8 +720,14 @@ func holdForLogin(t *testing.T, p provider.Provider, instance string) {
 }
 
 // homePath is the path of owner's home, as Ensure reads it back for compute's key.
-func homePath(t *testing.T, h *ceph.Homes, owner agentauth.Owner, compute string) string {
+func homePath(t *testing.T, homes realHomes, h *ceph.Homes, owner agentauth.Owner, compute string) string {
 	t.Helper()
+
+	// THERE ALREADY, read without changing anything: Ensure would make a key revoked too
+	// soon, and hide the revocation.
+	if entity := h.Entity(h.Name(owner), compute); !keyThere(t, homes, entity) {
+		t.Fatalf("client.%s's key is not there", entity)
+	}
 
 	home, err := h.Ensure(t.Context(), owner, compute)
 	if err != nil {
