@@ -69,7 +69,14 @@ type LiveViewResponse struct {
 	// ExpiresAt is when the token stops opening views, to the nanosecond the ledger
 	// keeps.
 	ExpiresAt string `json:"expires_at"`
-	RevokedAt string `json:"revoked_at,omitempty"`
+}
+
+// RevokedLiveViewResponse is a token revoked: its record, and when it was revoked, its
+// first revocation's on a repeat.
+type RevokedLiveViewResponse struct {
+	LiveViewResponse
+
+	RevokedAt string `json:"revoked_at"`
 }
 
 // MintedLiveViewResponse is a token minted: its record, and the token itself, answered
@@ -89,7 +96,7 @@ func liveViewRoutes() []Route {
 			PathParameter: "id", Refusals: []int{http.StatusBadRequest, http.StatusNotFound, http.StatusConflict,
 				http.StatusNotImplemented}, ApplicationKey: true},
 		{Method: http.MethodDelete, Pattern: "/api/v1/browser/live-views/{id}", OperationID: "revokeLiveView",
-			Summary: "Revoke a live view's token; a view it opened ends", Response: LiveViewResponse{},
+			Summary: "Revoke a live view's token; a view it opened ends", Response: RevokedLiveViewResponse{},
 			PathParameter: "id",
 			Refusals:      []int{http.StatusNotFound, http.StatusNotImplemented}, ApplicationKey: true},
 	}
@@ -176,7 +183,8 @@ func (a *API) revokeLiveView(w http.ResponseWriter, r *http.Request, g *webauth.
 		return
 	}
 
-	WriteJSON(w, http.StatusOK, a.liveViewResponse(v))
+	WriteJSON(w, http.StatusOK, RevokedLiveViewResponse{LiveViewResponse: a.liveViewResponse(v),
+		RevokedAt: v.RevokedAt.UTC().Format(time.RFC3339Nano)})
 }
 
 // liveViewRefusal is a live view's error in billet's words.
@@ -205,8 +213,7 @@ func liveViewRefusal(err error) *Refusal {
 // liveViewResponse is v as the API answers it, without its token.
 func (a *API) liveViewResponse(v browser.LiveView) LiveViewResponse {
 	out := LiveViewResponse{ID: v.ID, SessionID: v.SessionID, Mode: string(v.Mode), Subprotocol: LiveViewSubprotocol,
-		CreatedAt: timeStamp(v.CreatedAt), ExpiresAt: v.ExpiresAt.UTC().Format(time.RFC3339Nano),
-		RevokedAt: timeStamp(v.RevokedAt)}
+		CreatedAt: timeStamp(v.CreatedAt), ExpiresAt: v.ExpiresAt.UTC().Format(time.RFC3339Nano)}
 
 	if a.cdpOrigin != "" {
 		out.URL = a.cdpOrigin + "/api/v1/browser/sessions/" + v.SessionID + "/view"

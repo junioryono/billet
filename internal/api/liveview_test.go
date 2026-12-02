@@ -49,7 +49,7 @@ func (l *liveViews) RevokeLiveView(_ context.Context, applicationID, keyID, id, 
 	}
 
 	return browser.LiveView{ID: id, SessionID: wsID(20), ApplicationID: applicationID, Mode: browser.ViewWatch,
-		CreatedAt: now, ExpiresAt: now.Add(time.Minute), RevokedAt: now}, nil
+		CreatedAt: now.Add(-time.Hour), ExpiresAt: now.Add(time.Minute), RevokedAt: now.Add(1500 * time.Millisecond)}, nil
 }
 
 func (l *liveViews) mints() []api.LiveViewMint {
@@ -168,8 +168,8 @@ func TestALiveViewIsRevokedByItsApplication(t *testing.T) {
 	}
 
 	revokedAt, _ := got["revoked_at"].(string) //nolint:errcheck // a missing or other value is the empty string, which fails below
-	if at, err := time.Parse(time.RFC3339, revokedAt); err != nil || !at.Equal(now) {
-		t.Errorf("a revoke answered revoked_at %q (%v), want %s", revokedAt, err, now.Format(time.RFC3339))
+	if at, err := time.Parse(time.RFC3339Nano, revokedAt); err != nil || !at.Equal(now.Add(1500*time.Millisecond)) {
+		t.Errorf("a revoke answered revoked_at %q (%v), want when it was revoked", revokedAt, err)
 	}
 
 	// THE CALLER'S OWN APPLICATION AND KEY, which the revoke requires to stand.
