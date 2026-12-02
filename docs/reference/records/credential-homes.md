@@ -152,4 +152,14 @@ Before any mount target is reached, the node's tunnel (#1178) was held to efs-ut
 - **So are the key identifier and the validity:** the SHA-1 of the subject public key's bits, and 15 minutes before the instant to 3 hours after.
 - **The test can fail:** with the signed request's `X-Amz-Expires` changed by one second it does.
 
-Not measured here, and measured by the node's tunnel (#1178) once a mount target is reachable: whether a credential minted for one owner's access point is refused on another's and with none, and the guest's view of a home whose files are owned by the access point's uid.
+## EFS homes: an owner's home mounted through the tunnel (2026-12-02, a development AWS account, us-west-2)
+
+`TestLiveEFSHomeForTunnel` (internal/app) and `TestLiveAnOwnersHomeIsTheirsAlone` (internal/efstunnel), against an encrypted file system made for the run, with billet's deny-only policy, one mount target in the development VPC, a security group admitting TCP 2049 from that VPC's range alone, and a client role. Owner A's credential was minted by billet's `EFSHomes` on the operator's machine and handed to the tunnel's test only through the environment of one run as root on ubuntu-01, a host outside AWS that reaches the VPC over Cloudflare WARP. Everything was removed by id afterwards.
+
+- **A's home mounts through the tunnel and is A's:** the kernel's NFS 4.1 client, through `mount(2)` with no mount helper installed, mounted it through billet's tunnel on loopback; its root was mode 0700 and owned by the uid A's access point forces, and a file made in it was that uid's.
+- **Refused, each in under 1.5 seconds and never by a timeout:** A's credential on owner B's access point, a certificate naming no access point, and a mount straight to the mount target without TLS.
+- **The mount target's TLS:** 1.3, `TLS_AES_256_GCM_SHA384`, a certificate for `*.efs.us-west-2.amazonaws.com` chaining to Amazon Root CA 1, accepted with the file system's own name as the server name.
+- **WARP:** the host's socket left from its WARP address, and the security group admitting the VPC's range alone let it in, so the connector's traffic arrives with a source inside the VPC.
+- **A mount-target listing** carries `FileSystemId`.
+
+Not measured yet: whether EFS keeps a deleted access point's client token bound to it, and a home seen from inside a workspace's guest, through its namespace's listener, which follows the node's attacher.

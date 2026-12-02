@@ -4,12 +4,12 @@ package efstunnel
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
 	"net/netip"
 	"os"
-	"os/exec"
 	"strconv"
 	"strings"
 	"syscall"
@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/junioryono/billet/internal/awssig"
+	"golang.org/x/sys/unix"
 )
 
 // liveEnv is the live test's environment: a file system whose policy is billet's
@@ -98,30 +99,37 @@ func liveTunnel(t *testing.T, e liveEnv, id Identity, noAccessPoint bool) int {
 	return addr.Port
 }
 
-// mountNFS mounts server:/ at dir with the kernel's NFS 4.1 client, as a guest's mount
-// is made, bounded so a refusal is an answer: an error, and what mount said.
+// mountNFS mounts server:/ at dir with the kernel's NFS 4.1 client, through mount(2) with
+// the options a mount helper would give it (no helper is needed, and none is installed on
+// a host without nfs-common), bounded so a refusal is an answer: an error, or a mount that
+// never answered, which proves nothing.
 func mountNFS(ctx context.Context, server string, port int, dir string) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
-	defer cancel()
+	opts := fmt.Sprintf("vers=4.1,proto=tcp,port=%d,addr=%s,soft,timeo=100,retrans=1,rsize=1048576,"+
+		"wsize=1048576", port, server)
 
-	opts := fmt.Sprintf("vers=4.1,proto=tcp,port=%d,soft,timeo=100,retrans=1,rsize=1048576,wsize=1048576", port)
+	done := make(chan error, 1)
 
-	out, err := exec.CommandContext(ctx, "mount", "-t", "nfs4", "-o", opts, server+":/", dir).CombinedOutput()
-	if ctx.Err() != nil {
-		return string(out), fmt.Errorf("mount did not answer: %w", ctx.Err())
+	go func() { done <- unix.Mount(server+":/", dir, "nfs4", 0, opts) }()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			return opts, fmt.Errorf("mount(2): %w", err)
+		}
+
+		return opts, nil
+	case <-time.After(90 * time.Second):
+		return opts, fmt.Errorf("mount did not answer: %w", context.DeadlineExceeded)
+	case <-ctx.Done():
+		return opts, fmt.Errorf("mount did not answer: %w", ctx.Err())
 	}
-
-	return string(out), err
 }
 
 func unmount(t *testing.T, dir string) {
 	t.Helper()
 
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 60*time.Second)
-	defer cancel()
-
-	if out, err := exec.CommandContext(ctx, "umount", "-f", dir).CombinedOutput(); err != nil {
-		t.Errorf("unmount %s: %v: %s", dir, err, out)
+	if err := unix.Unmount(dir, unix.MNT_FORCE); err != nil {
+		t.Errorf("unmount %s: %v", dir, err)
 	}
 }
 
@@ -134,6 +142,32 @@ func TestLiveAnOwnersHomeIsTheirsAlone(t *testing.T) {
 	e := readLiveEnv(t)
 
 	idA := Identity{FileSystem: e.fs, AccessPoint: e.apA, Region: e.region, Credentials: e.credA}
+
+	// WHAT A MOUNT TARGET'S TLS IS, measured: its version, its certificate's names and the
+	// root its chain verified to.
+	t.Run("the mount target's TLS", func(t *testing.T) {
+		tun, err := New(idA, []netip.Addr{e.target})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		defer func() { _ = tun.Close() }()
+
+		conn, err := tun.Dial(t.Context())
+		if err != nil {
+			t.Fatalf("Dial: %v", err)
+		}
+
+		defer func() { _ = conn.Close() }()
+
+		cs := conn.ConnectionState()
+		leaf := cs.PeerCertificates[0]
+		chain := cs.VerifiedChains[0]
+
+		t.Logf("TLS %s, %s; certificate %q names %v; chain ends at %q, local address %s",
+			tls.VersionName(cs.Version), tls.CipherSuiteName(cs.CipherSuite), leaf.Subject.CommonName,
+			leaf.DNSNames, chain[len(chain)-1].Subject.CommonName, conn.LocalAddr())
+	})
 
 	t.Run("their own home", func(t *testing.T) {
 		dir := t.TempDir()
@@ -181,7 +215,7 @@ func TestLiveAnOwnersHomeIsTheirsAlone(t *testing.T) {
 			t.Fatalf("%s did not answer, which proves nothing: %s", what, out)
 		}
 
-		t.Logf("%s was refused: %s", what, strings.TrimSpace(out))
+		t.Logf("%s was refused: %v (%s)", what, err, strings.TrimSpace(out))
 	}
 
 	t.Run("another owner's access point", func(t *testing.T) {
