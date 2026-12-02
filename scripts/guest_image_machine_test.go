@@ -752,15 +752,16 @@ func offered(t *testing.T, plan string) (string, int) {
 }
 
 // WHAT AN IMAGE LEAVES OUT IS WHAT ITS TEMPLATE INSTALLS, from the real plans: every
-// one of the five on x64, and Firefox alone on arm64 (ADR-022), and a plan that cannot
-// be read is could-not-tell, never a plan that offers nothing, which would publish an
-// image whose manifest declares nothing to complete.
+// one of the five on x64, and Firefox alone on arm64 (ADR-022), with billet's own coding
+// agents on both (#1151), whatever the plan; and a plan that cannot be read is
+// could-not-tell, never a plan that offers nothing, which would publish an image whose
+// manifest declares nothing to complete.
 func TestAPlanOffersTheComponentsItInstalls(t *testing.T) {
 	t.Parallel()
 
 	for plan, want := range map[string]string{
-		"runner-images/plan.json":       "android-sdk codeql firefox google-chrome microsoft-edge",
-		"runner-images/plan-arm64.json": "firefox",
+		"runner-images/plan.json":       "android-sdk claude-code codeql codex firefox google-chrome microsoft-edge",
+		"runner-images/plan-arm64.json": "claude-code codex firefox",
 	} {
 		out, status := offered(t, plan)
 		if status != 0 || strings.Join(strings.Fields(out), " ") != want {
@@ -776,8 +777,8 @@ func TestAPlanOffersTheComponentsItInstalls(t *testing.T) {
 		body, want string
 		status     int
 	}{
-		"installing none":    {`[{"id":"install-nothing.sh"}]`, "", 0},
-		"compact JSON":       {`[{"id":"install-firefox.sh"}]`, "firefox\n", 0},
+		"installing none":    {`[{"id":"install-nothing.sh"}]`, "claude-code\ncodex\n", 0},
+		"compact JSON":       {`[{"id":"install-firefox.sh"}]`, "claude-code\ncodex\nfirefox\n", 0},
 		"not JSON":           {"this is not a plan\n", "could not read", 2},
 		"JSON, but no plan":  {`{"id":"install-firefox.sh"}`, "could not read", 2},
 		"truncated, at last": {`[{"id":"install-firefox.sh"}`, "could not read", 2},
@@ -803,13 +804,14 @@ func TestAPlanOffersTheComponentsItInstalls(t *testing.T) {
 	}
 }
 
-// THE GATE HOLDS AN arm64 MANIFEST TO FIREFOX ALONE. A node completes only what the
-// manifest declares, and the five would send it after four installers GitHub's arm64
-// template does not have.
+// THE GATE HOLDS AN arm64 MANIFEST TO FIREFOX AND BILLET'S OWN AGENTS. A node completes
+// only what the manifest declares, and the five would send it after four installers
+// GitHub's arm64 template does not have.
 func TestTheGateHoldsAnArm64ManifestToWhatItsTemplateInstalls(t *testing.T) {
 	t.Parallel()
 
-	const firefox = `{"name":"firefox","space":1048576}`
+	const firefox = `{"name":"firefox","space":1048576},{"name":"claude-code","space":1048576},` +
+		`{"name":"codex","space":1048576}`
 
 	all := firefox + `,{"name":"android-sdk","space":1048576},{"name":"codeql","space":1048576},` +
 		`{"name":"google-chrome","space":1048576},{"name":"microsoft-edge","space":1048576}`
@@ -818,7 +820,7 @@ func TestTheGateHoldsAnArm64ManifestToWhatItsTemplateInstalls(t *testing.T) {
 		plan, components, failed, says string
 	}{
 		"arm64 with firefox":  {"plan-arm64.json", firefox, "0", "declares every component"},
-		"arm64 with all five": {"plan-arm64.json", all, "1", "the image leaves out [firefox]"},
+		"arm64 with all five": {"plan-arm64.json", all, "1", "the image leaves out [claude-code codex firefox]"},
 		"x64 with firefox":    {"plan.json", firefox, "1", "the image leaves out"},
 		"x64 with all five":   {"plan.json", all, "0", "declares every component"},
 	} {

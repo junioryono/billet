@@ -124,6 +124,11 @@ func checkWorkspaceLaunch(spec provider.Spec) error {
 		return fmt.Errorf("firecracker: workspace %s names volume %s, and a workspace's checkout is %s%s",
 			spec.Workspace.WorkspaceID, bounded(spec.Workspace.Volume), workspaceVolumePrefix,
 			spec.Workspace.WorkspaceID)
+	case spec.Workspace.Deliveries.Home != nil && len(spec.Egress.Storage()) == 0:
+		// A HOME ITS GUEST COULD NOT REACH would be a receiver's mount that never answers:
+		// the node gives a workspace with a home its storage network (#513).
+		return fmt.Errorf("firecracker: workspace %s carries a home and its egress reaches no storage network",
+			spec.Workspace.WorkspaceID)
 	}
 
 	return nil
@@ -275,13 +280,13 @@ func (p *Provider) launchWorkspaceOnce(
 	if err := p.attachCheckout(ctx, spec.Name, spec.Workspace.Volume, spec.Workspace.WorkspaceID,
 		spec.Workspace.Deliveries, clone, &secrets); err != nil {
 		// ANOTHER WORKSPACE'S VMM IS NOT THIS LAUNCH'S TO END: it is refused and left as it is.
-		// NOR IS A FORK WHOSE SECRETS WERE NOT ANSWERED (#1008): released, proved and held at
-		// its checkout, it is asked again, never ended and answered as one that started
-		// nothing, which would end the workspace's create over a receiver's hiccup.
-		// NOR ONE WHOSE CLONE COULD NOT BE ASKED FOR (#1150): its checkout is not yet marked, and
-		// it is asked again, as one whose secrets were not answered is.
+		// NOR IS A FORK WHOSE SECRETS OR HOME WERE NOT ANSWERED (#1008, #513): released,
+		// proved and held at its checkout, it is asked again, never ended and answered as one
+		// that started nothing, which would end the workspace's create over a receiver's
+		// hiccup. NOR ONE WHOSE CLONE COULD NOT BE ASKED FOR (#1150): its checkout is not yet
+		// marked, and it is asked again, as one whose secrets were not answered is.
 		if errors.Is(err, errNotThisWorkspace) || errors.Is(err, errSecretsUnanswered) ||
-			errors.Is(err, errCloneUnasked) {
+			errors.Is(err, errHomeUnanswered) || errors.Is(err, errCloneUnasked) {
 			return nil, err
 		}
 
@@ -525,6 +530,57 @@ func (p *Provider) attachCheckout(ctx context.Context, name, volume, workspaceID
 		}
 
 		*secrets = out
+	}
+
+	// THE OWNER'S HOME, LIKEWISE BEFORE THE GUEST IS TOLD ITS CHECKOUT, ON EVERY PATH
+	// (#513): its agent starts the coding agent only after the checkout, so the home is
+	// mounted before anything of the owner's could read the agent's configuration. A home
+	// not mounted leaves the fork running, held at its checkout, and the launch is asked
+	// again (errHomeUnanswered); a guest that mounts none is ended (errHomeUnsupported).
+	// ONLY BEFORE THE CHECKOUT IS MARKED: a mark comes after a home's push on every path,
+	// and past it the guest may have been told and the owner's code may run as root in
+	// it, so a launch asked again then pushes no key to it.
+	// A MARKED CHECKOUT ASKED AGAIN WITH A HOME is started only if its guest is recorded to
+	// have mounted one: one first launched without (homes turned on since, or a golden that
+	// mounts none) never will, and is not answered started with a home it lacks.
+	if deliveries.Home != nil {
+		if err := deliveries.Home.Validate(); err != nil {
+			return fmt.Errorf("firecracker: %s's home is not one a guest mounts: %w", name, err)
+		}
+	}
+
+	switch {
+	case deliveries.Home != nil && !res.CheckoutMarked:
+		// RECORDED BEFORE IT IS PUSHED, as the home its guest may hold: a mount whose answer
+		// was lost is still this one, so a launch asked again without it, or with another, is
+		// refused below rather than started past a home the guest may have mounted.
+		switch mounted := mountedHomeOf(*deliveries.Home); res.MountedHome {
+		case mounted:
+		case "":
+			res.MountedHome = mounted
+
+			// A RECORD NOT WRITTEN IS A HOME NOT ANSWERED: nothing was pushed, the checkout is
+			// not marked, so the fork is held and the launch asked again records it again.
+			if err := p.writeResources(j, res); err != nil {
+				return fmt.Errorf("firecracker: record that %s is given its home: %w: %w", name, errHomeUnanswered, err)
+			}
+		default:
+			return fmt.Errorf("firecracker: %s's guest may hold another home than this launch carries, so it is "+
+				"not given this one", name)
+		}
+
+		if err := p.pushHomeLocked(ctx, j, res, workspaceID, *deliveries.Home); err != nil {
+			return err
+		}
+	case deliveries.Home != nil && res.MountedHome != mountedHomeOf(*deliveries.Home):
+		// NONE RECORDED, OR ANOTHER: a guest first launched without a home, or with another
+		// one (a store that moved since), is not answered started with this one.
+		return fmt.Errorf("firecracker: %s's checkout was attached before its guest was recorded to mount this home, "+
+			"so it is not started with it", name)
+	case deliveries.Home == nil && res.MountedHome != "":
+		// AND NOT WITHOUT ONE: its guest holds a home mounted that the launch does not name.
+		return fmt.Errorf("firecracker: %s's guest mounted a home that this launch does not carry, so it is not "+
+			"started without it", name)
 	}
 
 	device := res.CheckoutDevice

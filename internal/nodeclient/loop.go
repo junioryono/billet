@@ -2117,6 +2117,13 @@ func execute(
 			// answer carries what a plane below it cannot read.
 			res.Error = fmt.Sprintf("command %q needs protocol %d, and this registration negotiated %d",
 				cmd.Kind, nodeapi.VersionWorkspaceCheckout, negotiated)
+		case (cmd.Workspace.Deliveries.Has(nodeapi.DeliveryHome) || cmd.Workspace.Name != "" ||
+			cmd.Workspace.AgentConversation != "" || cmd.Workspace.AgentResume) && negotiated < nodeapi.VersionHomes:
+			// A HOME AND AN AGENT'S START ONLY ON THE WIRE THAT CARRIES THEM (#513), for the
+			// same reason. A destroy's home is not refused: this node lets go of what its own
+			// record names, and the field is only a hint.
+			res.Error = fmt.Sprintf("command %q carries a home or an agent's start, which needs protocol %d, and "+
+				"this registration negotiated %d", cmd.Kind, nodeapi.VersionHomes, negotiated)
 		case (cmd.Kind == nodeapi.CommandWorkspaceClone || cmd.Workspace.Clone != nil) &&
 			negotiated < nodeapi.VersionWorkspaceClone:
 			// A CLONE, AND WHAT BECAME OF ONE, ONLY ON THE WIRE THAT CARRIES THEM (#1150): a

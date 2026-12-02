@@ -491,6 +491,11 @@ type resources struct {
 	// answered the mark, so a re-ask of an attached checkout tells its guest again
 	// without asking the store.
 	CheckoutMarked bool `json:"checkout_marked,omitempty"`
+	// MountedHome names the home a workspace's guest may hold (#513), by its non-secret
+	// identity (mountedHomeOf), recorded before it is pushed and so before its checkout is
+	// marked: a launch asked again is started only with this home, never without it or with
+	// another, whether or not the push was answered.
+	MountedHome string `json:"mounted_home,omitempty"`
 	// CloneAsked is a workspace's guest asked to clone its repository into its checkout
 	// (#1150), recorded once the request is in its metadata and before the checkout is
 	// marked: a guest never asked by then is never asked, and says nothing of a clone. A
@@ -531,6 +536,12 @@ type uniqueRecord struct {
 // a workspace's secrets.
 func (u *uniqueRecord) receivesSecrets() bool {
 	return u != nil && guesthold.ReceivesSecrets(u.Barrier)
+}
+
+// receivesHome reports whether the fork's proof says its guest's receiver mounts its
+// owner's home.
+func (u *uniqueRecord) receivesHome() bool {
+	return u != nil && guesthold.ReceivesHome(u.Barrier)
 }
 
 // proved reports whether u is a whole proof: present, every digest in it as the hold

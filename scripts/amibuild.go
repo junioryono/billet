@@ -57,6 +57,8 @@ var amiBuildExecutables = []string{
 	"check-guest-component.sh",
 	"github-api-credentials.sh",
 	"run-runner-images.sh",
+	"runner-images/completer/install-claude-code.sh",
+	"runner-images/completer/install-codex.sh",
 	"runner-images/completer/run",
 	"runner-images/install-completer.sh",
 	"runner-images/upstream/images/ubuntu/scripts/build/install-copilot-cli.sh",

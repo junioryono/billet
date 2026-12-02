@@ -294,7 +294,18 @@ echo after >>"$CALLS"
 				}
 			}
 
+			// AN EARLIER AGENT'S REQUEST, in the test's own directory, never the host's.
+			request := filepath.Join(dir, "run", "billet", "agent-start.json")
+			for _, name := range []string{request, request + ".tmp"} {
+				if err := os.WriteFile(name, []byte("{}"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// NO CODING AGENT IN THIS GUEST, whatever the machine running the test holds: its
+			// start is its own test's (guest_agent_home_test.go).
 			cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "CALLS="+calls,
+				"BILLET_AGENT_CLAUDE="+filepath.Join(dir, "no-claude"), "BILLET_AGENT_REQUEST="+request,
 				"BILLET_PREVIEWS_DIR="+filepath.Join(dir, "run", "billet"),
 				"WORKLOAD="+tc.workload, "BYTES="+tc.bytes, "BLKID="+map[int]string{0: "0", 2: "2", 8: "8"}[tc.blkid],
 				"FS="+tc.fs, "WITHIN="+within, "DELIVERIES="+tc.deliveries, "CHECKOUT_DIR="+checkoutDir,
@@ -327,6 +338,15 @@ echo after >>"$CALLS"
 			for _, name := range []string{"previews.json", "previews.env"} {
 				if _, err := os.Stat(filepath.Join(previewsDir, name)); !errors.Is(err, os.ErrNotExist) {
 					t.Errorf("the agent left another workspace's %s (%v)", name, err)
+				}
+			}
+
+			// AN EARLIER AGENT'S REQUEST IS GONE from a workspace that mounted its checkout.
+			if tc.exit == 0 && tc.workload == "workspace" {
+				for _, name := range []string{request, request + ".tmp"} {
+					if _, err := os.Stat(name); !errors.Is(err, os.ErrNotExist) {
+						t.Errorf("the workspace's branch left an earlier agent request %s (%v)", filepath.Base(name), err)
+					}
 				}
 			}
 

@@ -68,6 +68,12 @@ func (c *Computes) namedHome(ctx context.Context, cmp workspace.Compute, wire in
 		return nil, err
 	}
 
+	// A HINT THE PLANE WOULD REFUSE IS NONE, so a destroy or a removal is never held for it:
+	// its node decides by its own record.
+	if err := home.CheckNamed(); err != nil {
+		return nil, fmt.Errorf("the workspace's home is not one a destroy names: %w", err)
+	}
+
 	return &home, nil
 }
 

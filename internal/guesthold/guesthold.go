@@ -97,16 +97,24 @@ const ClockTolerance = time.Second
 // the guest says. Raised whenever the barrier comes to prove more, or the guest's billet
 // comes to do more a node must know of before it is released: 2, its receiver of a
 // workspace's secrets (ReceivesSecrets); 3, its agent's clone of a new workspace's
-// repository and the service that says what became of it (ClonesCheckout).
-const BarrierRevision = 3
+// repository and the service that says what became of it (ClonesCheckout); 4, that
+// receiver mounting its owner's home (ReceivesHome).
+const BarrierRevision = 4
 
 // SecretsRevision is the first revision whose guest starts the receiver of a workspace's
 // secrets at the end of its barrier, before it answers its proof (#1008).
 const SecretsRevision = 2
 
+// HomesRevision is the first revision whose receiver mounts the owner's home it is handed
+// and answers whether it did (#513).
+const HomesRevision = 4
+
 // ReceivesSecrets reports whether a fork whose barrier ran revision runs the receiver of
 // a workspace's secrets.
 func ReceivesSecrets(revision int) bool { return revision >= SecretsRevision }
+
+// ReceivesHome reports whether a fork whose barrier ran revision mounts its owner's home.
+func ReceivesHome(revision int) bool { return revision >= HomesRevision }
 
 // CloneRevision is the first revision whose guest's agent clones a new workspace's
 // repository into its checkout when its node asks (`checkout-clone`), and runs the

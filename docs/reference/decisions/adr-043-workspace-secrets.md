@@ -151,4 +151,4 @@ Not guaranteed, and said so:
 
 **Sealing inside the ledger's transaction.** A key held in KMS is a network call, and a write transaction holds the single writer slot (#1058).
 
-**MMDS for delivery.** 51,200 bytes, and readable by any process in the guest.
+**MMDS for delivery.** 51,200 bytes, and readable by any process in the guest. For the same reason, the path that put a model credential into a workspace guest's metadata was removed (#513, 2026-12-02): an API key or a setup token is a workspace secret, and a credential home's key goes to the same root receiver.

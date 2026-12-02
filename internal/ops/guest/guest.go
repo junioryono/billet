@@ -9,11 +9,12 @@
 // runs on a guest its node asks for one; it fails like any server, since its node acts
 // on whether it answers.
 //
-// `billet guest home` mounts and unmounts a workspace owner's credential home,
-// `billet guest model-credential` is the key helper an agent runs for its model
-// credential (#513), and `billet guest repository-token` is git's credential helper
-// for the workspace's repository (#512). Those do fail, because what calls them acts
-// on the answer.
+// `billet guest home unmount` drains and unmounts a workspace owner's credential home,
+// which the secrets' receiver mounted (#513); `billet guest agent start` starts the
+// workspace's coding agent and `billet guest agent report` records what its hooks say
+// (#1151); and `billet guest repository-token` is git's credential helper for the
+// workspace's repository (#512). Those do fail, because what calls them acts on the
+// answer, except `agent report`, which a hook runs and which never stops the agent.
 package guest
 
 import (
@@ -25,7 +26,6 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -95,9 +95,9 @@ func Run(ctx context.Context, env cli.Env, args []string) error {
 		case "hold-released":
 			return holdReleased(ctx, env, args[1:])
 		case "home":
-			return home(ctx, env, args[1:])
-		case "model-credential":
-			return modelCredential(ctx, env, args[1:])
+			return home(env, args[1:])
+		case "agent":
+			return agent(ctx, env, args[1:])
 		case "repository-token":
 			return repositoryToken(ctx, env, args[1:])
 		case "secrets":
@@ -105,7 +105,7 @@ func Run(ctx context.Context, env cli.Env, args []string) error {
 		}
 	}
 
-	return errors.New("usage: billet guest <monitor|flush|attach-serve|browser|checkout|clone|hold|home|model-credential|" +
+	return errors.New("usage: billet guest <monitor|flush|attach-serve|browser|checkout|clone|hold|home|agent|" +
 		"repository-token|secrets> [flags] (run inside a job's or a workspace's VM)")
 }
 
@@ -262,125 +262,26 @@ func serveReleased(ctx context.Context, env cli.Env, fd int, linger time.Duratio
 		slog.New(slog.NewTextHandler(env.Stderr, nil)))
 }
 
-// home is `billet guest home mount|unmount`.
-func home(ctx context.Context, env cli.Env, args []string) error {
-	if len(args) > 0 {
-		switch args[0] {
-		case "mount":
-			return homeMount(ctx, env, args[1:])
-		case "unmount":
-			return homeUnmount(env, args[1:])
-		}
+// home is `billet guest home unmount`. A home is mounted by the secrets' receiver,
+// which is handed it (mountHome), never by a command that reads it from anywhere.
+func home(env cli.Env, args []string) error {
+	if len(args) > 0 && args[0] == "unmount" {
+		return homeUnmount(env, args[1:])
 	}
 
-	return errors.New("usage: billet guest home <mount|unmount> --target DIR")
+	return errors.New("usage: billet guest home unmount [--target DIR]")
 }
 
-// errNoTarget is a home command run without --target. NEVER A DEFAULT: where an
-// agent keeps its login is the workspace image's to say, and a guess mounts over
-// somebody else's directory.
-var errNoTarget = errors.New("--target is required: the directory the home is mounted at")
-
-// homeUnmount is `billet guest home unmount`.
+// homeUnmount is `billet guest home unmount`, the step a suspension's barrier takes.
 func homeUnmount(env cli.Env, args []string) error {
 	fs := cli.NewFlagSet("billet guest home unmount", env.Stdout)
-	target := fs.String("target", "", "the directory the home is mounted at (required)")
+	target := fs.String("target", agentauth.HomeMount, "the directory the home is mounted at")
 
 	if err := cli.Parse(fs, args); err != nil {
 		return err
-	}
-
-	if *target == "" {
-		return errNoTarget
 	}
 
 	return agentguest.Unmount(*target)
-}
-
-// homeMount is `billet guest home mount`.
-func homeMount(ctx context.Context, env cli.Env, args []string) error {
-	fs := cli.NewFlagSet("billet guest home mount", env.Stdout)
-	target := fs.String("target", "", "the directory the home is mounted at (required)")
-	metadata := fs.String("metadata-url", agentguest.DefaultMMDS, "where the guest's metadata service answers")
-	owner := fs.String("owner", "", "UID[:GID] the home's root is given to (GID defaults to UID); "+
-		"empty leaves it root's")
-
-	if err := cli.Parse(fs, args); err != nil {
-		return err
-	}
-
-	if *target == "" {
-		return errNoTarget
-	}
-
-	doc, err := agentguest.MMDS{Base: *metadata}.Read(ctx, agentauth.MetadataHome)
-	if err != nil {
-		return fmt.Errorf("read this guest's home: %w", err)
-	}
-
-	h, err := agentauth.ParseHome(doc)
-	if err != nil {
-		return err
-	}
-
-	uid, gid, err := parseOwner(*owner)
-	if err != nil {
-		return err
-	}
-
-	return agentguest.Mount(h, *target, uid, gid)
-}
-
-// parseOwner reads --owner: empty for root's, UID, or UID:GID.
-func parseOwner(s string) (int, int, error) {
-	if s == "" {
-		return -1, -1, nil
-	}
-
-	uidText, gidText, hasGID := strings.Cut(s, ":")
-	if !hasGID {
-		gidText = uidText
-	}
-
-	uid, err1 := strconv.Atoi(uidText)
-	gid, err2 := strconv.Atoi(gidText)
-
-	if err1 != nil || err2 != nil || uid < 0 || gid < 0 {
-		return 0, 0, fmt.Errorf("--owner %q is not UID or UID:GID", s)
-	}
-
-	return uid, gid, nil
-}
-
-// modelCredential is `billet guest model-credential`, the agent's key helper: the
-// credential on stdout and nothing else, read fresh from the metadata service on
-// every call, so a credential its node replaced is the one printed.
-func modelCredential(ctx context.Context, env cli.Env, args []string) error {
-	fs := cli.NewFlagSet("billet guest model-credential", env.Stdout)
-	format := fs.String("format", "", "how to print it: "+agentguest.FormatAPIKey+", "+agentguest.FormatAWSJSON+
-		" or "+agentguest.FormatCredentialProcess+" (required)")
-	metadata := fs.String("metadata-url", agentguest.DefaultMMDS, "where the guest's metadata service answers")
-
-	if err := cli.Parse(fs, args); err != nil {
-		return err
-	}
-
-	if *format == "" {
-		return errors.New("--format is required: " + agentguest.FormatAPIKey + ", " + agentguest.FormatAWSJSON +
-			" or " + agentguest.FormatCredentialProcess)
-	}
-
-	doc, err := agentguest.MMDS{Base: *metadata}.Read(ctx, agentauth.MetadataModelCredential)
-	if err != nil {
-		return fmt.Errorf("read this guest's model credential: %w", err)
-	}
-
-	cred, err := agentauth.ParseModelCredential(doc)
-	if err != nil {
-		return err
-	}
-
-	return agentguest.Print(env.Stdout, cred, *format, time.Now())
 }
 
 // The two shapes `billet guest repository-token` prints in.

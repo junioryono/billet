@@ -1,0 +1,790 @@
+package guest
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	iofs "io/fs"
+	"log/slog"
+	"math/big"
+	"os"
+	"os/exec"
+	"os/user"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+	"unicode/utf8"
+
+	"github.com/junioryono/billet/internal/agentauth"
+	"github.com/junioryono/billet/internal/agentguest"
+	"github.com/junioryono/billet/internal/cli"
+	"github.com/junioryono/billet/internal/durablefile"
+	"github.com/junioryono/billet/internal/guestsecrets"
+	"github.com/junioryono/billet/internal/regularfile"
+)
+
+// THE WORKSPACE'S CODING AGENT (#1151, ADR-017). The image carries it only where its
+// deployment accepted the claude-code component, unmodified as Anthropic publishes it;
+// billet starts it, once per guest, in the checkout, as the workspace's account, with its
+// configuration in its owner's home, and reads nothing it writes there.
+const (
+	// agentSession is the tmux session the agent runs in, which its owner attaches to.
+	agentSession = "billet-agent"
+	// defaultClaude is where the claude-code component installs the agent.
+	defaultClaude = "/usr/local/bin/claude"
+	// defaultTmux is the image's tmux.
+	defaultTmux = "/usr/bin/tmux"
+	// defaultAgentState is where the agent's hooks record its state (agentReport).
+	defaultAgentState = "/run/billet/agent"
+	// agentStartBound bounds the tmux calls a start makes.
+	agentStartBound = time.Minute
+	// agentPath is the agent's PATH, the terminal's (guestattach).
+	agentPath = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+)
+
+var (
+	// agentNameRe is a workspace's name as the control plane accepts one
+	// (workspace.CheckName): what the agent's Remote Control session is titled.
+	agentNameRe = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
+	// conversationRe is a conversation's id as the agent prints one: a UUID, lower case.
+	conversationRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+)
+
+// mountHome is the receiver's handler of a home (#513): the document parsed strictly,
+// the home mounted at agentauth.HomeMount with the agents' directories in it, given to
+// owner. Its answers are the guest's own word; nothing of the document is logged.
+func mountHome(owner agentguest.HomeOwner, log *slog.Logger) func([]byte) guestsecrets.HomeAnswer {
+	return func(document []byte) guestsecrets.HomeAnswer {
+		home, err := agentauth.ParseGuestHome(document)
+		if err != nil {
+			log.Warn("the host handed a home this guest refuses", "error", err)
+
+			return guestsecrets.HomeAnswer{Outcome: guestsecrets.HomeRefused, Reason: guestsecrets.HomeReasonRules}
+		}
+
+		if err := agentguest.MountHome(home, agentauth.HomeMount, owner); err != nil {
+			log.Warn("the owner's home could not be mounted", "home", home, "error", err)
+
+			return guestsecrets.HomeAnswer{Outcome: guestsecrets.HomeRefused, Reason: guestsecrets.HomeReasonMount}
+		}
+
+		log.Info("mounted the owner's home", "home", home, "at", agentauth.HomeMount)
+
+		return guestsecrets.HomeAnswer{Outcome: guestsecrets.Mounted}
+	}
+}
+
+// agent is `billet guest agent start|report`.
+func agent(ctx context.Context, env cli.Env, args []string) error {
+	if len(args) > 0 {
+		switch args[0] {
+		case "start":
+			return agentStart(ctx, env, args[1:])
+		case "report":
+			return agentReport(env, args[1:])
+		}
+	}
+
+	return errors.New("usage: billet guest agent <start|report> [flags] (run inside a workspace's VM)")
+}
+
+// agentStartConfig is what one start of the agent is.
+type agentStartConfig struct {
+	checkout, name, conversation, user, claude, tmux, secrets, state string
+	home, resume                                                     bool
+}
+
+// check refuses a start that is not one: a checkout that is no absolute directory, a
+// name or a conversation the control plane would not have sent, or an agent that is
+// not installed.
+func (c agentStartConfig) check() error {
+	switch {
+	case !filepath.IsAbs(c.checkout) || filepath.Clean(c.checkout) != c.checkout:
+		return errors.New("--checkout is the checkout's absolute, clean path")
+	case !agentNameRe.MatchString(c.name):
+		return errors.New("--name is the workspace's name as the control plane spells one")
+	case c.conversation != "" && !conversationRe.MatchString(c.conversation):
+		return errors.New("--conversation is a conversation's id, a lower-case UUID")
+	case c.resume && c.conversation == "":
+		return errors.New("--resume resumes the conversation --conversation names, and none is named")
+	}
+
+	if st, err := os.Stat(c.checkout); err != nil || !st.IsDir() {
+		return fmt.Errorf("the checkout %s is not a directory", c.checkout)
+	}
+
+	if st, err := os.Stat(c.claude); err != nil || !st.Mode().IsRegular() || st.Mode()&0o111 == 0 {
+		return fmt.Errorf("the agent is not installed at %s: its deployment accepts no claude-code component, so "+
+			"this workspace runs no agent", c.claude)
+	}
+
+	return nil
+}
+
+// THE AGENTS' LAYOUT (ruled 2026-12-02 on l9-ab's measurements at 80 ms round trip,
+// 1% loss, Claude Code 2.1.334, Codex 0.173.0). Claude's configuration directory is the
+// shared home's claude/, whole: a split by links broke three ways (a linked
+// settings.json is refused, a refresh renames over a linked .credentials.json, and the
+// locks go per VM), and the whole directory costs 7-9 s once at start. Codex's is the
+// workspace's own (~/.codex on the VM's disk), with auth.json and config.toml links into
+// the shared home's codex/: its seven SQLite databases take a lock per transaction, a
+// round trip to the MDS each (codex exec 101 s on the home, 4 s local), and it resolves a
+// linked auth.json and writes beside the target (storage_file.rs resolve_auth_file,
+// rust-v0.173.0, read), so a refresh keeps the link. Its sessions stay the VM's, and so
+// does auth.lock, so a refresh relies on Codex's compare-and-save and reload on a 401
+// (read from its source, not measured).
+
+// agentPrelude runs as the workspace's account before the agent's tmux: umask 077, and,
+// with a home ($1 the shared codex/, $2 the local CODEX_HOME), Codex's local home made
+// and its two shared files linked into it. As the account, never root, so nothing the
+// account made in its own home turns a link root's.
+const agentPrelude = `umask 077 || exit 1
+shared=$1 codex=$2
+shift 2
+if [ -n "$shared" ]; then
+	mkdir -p -- "$codex" || exit 1
+	for f in auth.json config.toml; do
+		# A FILE OR DIRECTORY THE ACCOUNT MADE THERE IS KEPT, never replaced: a login made
+		# in this workspace before the agent started stays this workspace's.
+		if [ -L "$codex/$f" ]; then
+			ln -sfn -- "$shared/$f" "$codex/$f" || exit 1
+		elif [ ! -e "$codex/$f" ]; then
+			# NEVER OVER WHAT APPEARED MEANWHILE: a login made in the terminal between the
+			# test and the link wins, and is kept.
+			ln -s -- "$shared/$f" "$codex/$f" 2>/dev/null || [ -e "$codex/$f" ] || [ -L "$codex/$f" ] || exit 1
+		fi
+	done
+fi
+exec "$@"`
+
+// codexShared is the shared home's codex/ directory, empty without a home.
+func (c agentStartConfig) codexShared() string {
+	if !c.home {
+		return ""
+	}
+
+	return filepath.Join(agentauth.HomeMount, agentauth.HomeCodexDir)
+}
+
+// codexHome is Codex's own home in the workspace, on the VM's disk.
+func (c agentStartConfig) codexHome(account agentUser) string {
+	return filepath.Join(account.home, ".codex")
+}
+
+// procSysKernel is where the kernel's pid settings are read and written; a variable so a
+// test steers it.
+var procSysKernel = "/proc/sys/kernel"
+
+// The bounds of a scattered pid: above the kernel's reserved ones, and far enough below
+// pid_max that what the start forks after it does not wrap.
+const (
+	scatterLow      = 300
+	scatterHeadroom = 4096
+)
+
+// scatterForks bounds the throwaway processes a kernel with no ns_last_pid is scattered by.
+const scatterForks = 4096
+
+// scatterPID moves the guest's next pids to a place drawn from a strong random source, so
+// the agent's is not the one every fork of its golden would start it at (2026-12-02: Claude
+// Code names sessions/<pid>.json and <pid>.<hash>.key in its configuration directory,
+// which every workspace of an owner shares). Where the kernel has ns_last_pid
+// (CONFIG_CHECKPOINT_RESTORE), it is set to a pid between scatterLow and pid_max less
+// scatterHeadroom; where it has none, which every guest kernel billet ships today, a count
+// in [0, scatterForks) of throwaway processes is forked, about 0.4 s, which makes two
+// agents of one golden sharing a pid about a 1-in-4096 event. It answers which it did.
+func scatterPID(ctx context.Context, dir string) (string, error) {
+	switch _, err := os.Stat(filepath.Join(dir, "ns_last_pid")); {
+	case err == nil:
+		return "ns_last_pid", setLastPID(dir)
+	case !errors.Is(err, os.ErrNotExist):
+		return "", fmt.Errorf("read ns_last_pid: %w", err)
+	}
+
+	n, err := rand.Int(scatterSource, big.NewInt(scatterForks))
+	if err != nil {
+		return "", fmt.Errorf("draw a count: %w", err)
+	}
+
+	if err := forkThrowaways(ctx, int(n.Int64())); err != nil {
+		return "", err
+	}
+
+	return n.String() + " throwaway processes (this kernel has no ns_last_pid)", nil
+}
+
+// forkThrowaways forks n processes that exit at once, each taking the next pid.
+func forkThrowaways(ctx context.Context, n int) error {
+	// EACH REAPED AS IT GOES, so the unit's task limit never holds more than one of them.
+	//nolint:gosec // a fixed script and an absolute shell; its one argument is a decimal count.
+	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", `i=0
+while [ "$i" -lt "$1" ]; do
+	: &
+	wait "$!"
+	i=$((i + 1))
+done`, "billet-scatter", strconv.Itoa(n))
+	cmd.Env = []string{"PATH=/usr/bin:/bin"}
+
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("fork %d throwaway processes: %w", n, err)
+	}
+
+	return nil
+}
+
+// setLastPID sets the kernel's ns_last_pid in dir to a pid drawn between scatterLow and
+// pid_max less scatterHeadroom.
+func setLastPID(dir string) error {
+	raw, err := os.ReadFile(filepath.Join(dir, "pid_max"))
+	if err != nil {
+		return fmt.Errorf("read pid_max: %w", err)
+	}
+
+	limit, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || limit < scatterLow+2*scatterHeadroom {
+		return fmt.Errorf("pid_max is %q, too small to scatter in", bounded(strings.TrimSpace(string(raw)), 32))
+	}
+
+	n, err := rand.Int(scatterSource, big.NewInt(int64(limit-scatterHeadroom-scatterLow)))
+	if err != nil {
+		return fmt.Errorf("draw a pid: %w", err)
+	}
+
+	last := strconv.FormatInt(n.Int64()+scatterLow, 10)
+
+	// THE KERNEL'S OWN FILE, NEVER ONE MADE HERE: a kernel without checkpoint and restore
+	// (CONFIG_CHECKPOINT_RESTORE) has no ns_last_pid, and a file written in its place would
+	// scatter nothing and say it had.
+	f, err := os.OpenFile(filepath.Join(dir, "ns_last_pid"), os.O_WRONLY, 0)
+	if err != nil {
+		return fmt.Errorf("set ns_last_pid, which this kernel may not have (CONFIG_CHECKPOINT_RESTORE): %w", err)
+	}
+
+	_, werr := f.WriteString(last)
+	if err := errors.Join(werr, f.Close()); err != nil {
+		return fmt.Errorf("set ns_last_pid: %w", err)
+	}
+
+	return nil
+}
+
+// scatterSource is where a scattered pid is drawn from; a variable so a test draws known
+// values.
+var scatterSource = rand.Reader
+
+// socket is the agent's own tmux server's socket, which its owner attaches with
+// `tmux -S /run/billet/agent/tmux.sock attach -t billet-agent`.
+func (c agentStartConfig) socket() string { return filepath.Join(c.state, "tmux.sock") }
+
+// argv is the agent's own command line: in Remote Control under the workspace's name,
+// resuming the conversation named, beginning one under the id named, or a new one the
+// agent names. NEVER --continue: a workspace starts on the conversation it was asked for,
+// never whichever ran last in its directory.
+func (c agentStartConfig) argv() []string {
+	argv := []string{c.claude, "--remote-control", c.name}
+
+	switch {
+	case c.conversation != "" && c.resume:
+		argv = append(argv, "--resume", c.conversation)
+	case c.conversation != "":
+		// A NEW CONVERSATION UNDER THE ID BILLET CHOSE, which it records against the
+		// workspace and resumes elsewhere by (#1037).
+		argv = append(argv, "--session-id", c.conversation)
+	}
+
+	return argv
+}
+
+// agentRequest is what the guest's agent asks a start for, written by root to a file of
+// root's (/run/billet/agent-start.json, the unit's --request) for the unit that runs the
+// start: no secret is in it.
+type agentRequest struct {
+	Checkout     string `json:"checkout"`
+	Name         string `json:"name"`
+	Conversation string `json:"conversation,omitempty"`
+	Resume       bool   `json:"resume,omitempty"`
+	Home         bool   `json:"home,omitempty"`
+}
+
+// maxAgentRequest bounds a request's file.
+const maxAgentRequest = 8 << 10
+
+// readAgentRequest reads a start's request into c, refusing a file that is not root's
+// alone or not one request.
+func readAgentRequest(path string, c *agentStartConfig) error {
+	// A REGULAR FILE, NO LINK FOLLOWED, opened without waiting on a FIFO.
+	f, st, err := regularfile.Open(path, regularfile.Options{NoFollow: true})
+	if err != nil {
+		return fmt.Errorf("read the agent's start request: %w", err)
+	}
+	defer f.Close()
+
+	sys, ok := st.Sys().(*syscall.Stat_t)
+	if !ok || !requestIsRoots(sys.Uid, st.Mode()) {
+		return fmt.Errorf("the agent's start request %s is not a file root alone may write", path)
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(f, maxAgentRequest+1))
+	if err != nil || len(raw) > maxAgentRequest {
+		return fmt.Errorf("read the agent's start request: %w", errors.Join(err, errors.New("it is too large")))
+	}
+
+	req, err := parseAgentRequest(raw)
+	if err != nil {
+		return err
+	}
+
+	c.checkout, c.name, c.conversation, c.resume, c.home = req.Checkout, req.Name, req.Conversation, req.Resume, req.Home
+
+	return nil
+}
+
+// requestIsRoots reports whether a request file of uid and mode is root's alone to write.
+func requestIsRoots(uid uint32, mode iofs.FileMode) bool {
+	return uid == 0 && mode.IsRegular() && mode.Perm()&0o022 == 0
+}
+
+// parseAgentRequest is one request, of known fields, and nothing after it.
+func parseAgentRequest(raw []byte) (agentRequest, error) {
+	var req agentRequest
+
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+
+	if err := dec.Decode(&req); err != nil || dec.Decode(new(json.RawMessage)) != io.EOF {
+		return agentRequest{}, errors.New("the agent's start request is not one")
+	}
+
+	return req, nil
+}
+
+// agentStart is `billet guest agent start`, run as root once the workspace's checkout,
+// secrets and home are in place, by the unit the guest's agent starts
+// (billet-guest-coding-agent.service): it starts the agent in a tmux session as the
+// workspace's account, in the checkout, and returns. Its tmux server outlives it in the
+// unit's own cgroup, which a oneshot unit that remains keeps, never the guest's agent's,
+// which systemd ends with the agent. A session already there is the agent already
+// started, and is left as it is.
+func agentStart(ctx context.Context, env cli.Env, args []string) error {
+	fs := cli.NewFlagSet("billet guest agent start", env.Stdout)
+
+	var c agentStartConfig
+
+	request := fs.String("request", "", "read the checkout, name, conversation and home from this file of root's")
+	fs.StringVar(&c.checkout, "checkout", "", "the workspace's checkout, where the agent starts (required)")
+	fs.StringVar(&c.name, "name", "", "the workspace's name, the agent's Remote Control session's (required)")
+	fs.StringVar(&c.conversation, "conversation", "", "the conversation the agent starts on; empty lets it choose")
+	fs.BoolVar(&c.resume, "resume", false, "resume the conversation rather than begin it")
+	fs.BoolVar(&c.home, "home", false, "the owner's home is mounted, and the agent's configuration is in it")
+	fs.StringVar(&c.user, "user", defaultSecretsUser, "the workspace's account, which the agent runs as")
+	fs.StringVar(&c.claude, "claude", defaultClaude, "the agent's executable")
+	fs.StringVar(&c.tmux, "tmux", defaultTmux, "tmux's executable")
+	fs.StringVar(&c.secrets, "secrets", guestsecrets.DefaultRoot, "the store of the workspace's secrets")
+	fs.StringVar(&c.state, "state", defaultAgentState, "where the agent's hooks record its state, and its tmux socket")
+
+	if err := cli.Parse(fs, args); err != nil {
+		return err
+	}
+
+	if *request != "" {
+		if err := readAgentRequest(*request, &c); err != nil {
+			return err
+		}
+	}
+
+	if err := c.check(); err != nil {
+		return err
+	}
+
+	account, err := agentAccount(c.user)
+	if err != nil {
+		return err
+	}
+
+	environment, err := agentEnvironment(c, account)
+	if err != nil {
+		return err
+	}
+
+	// THE HOOKS' DIRECTORY IS THE ACCOUNT'S ALONE, so what they write (a notification's
+	// text among it) is the guest's word in a place nothing of billet's decides from, and
+	// its tmux socket is reached by that account and root.
+	if err := os.MkdirAll(c.state, 0o700); err != nil {
+		return fmt.Errorf("make %s: %w", c.state, err)
+	}
+
+	if err := os.Chown(c.state, account.uid, account.gid); err != nil {
+		return fmt.Errorf("give %s to %s: %w", c.state, c.user, err)
+	}
+
+	if err := os.Chmod(c.state, 0o700); err != nil {
+		return fmt.Errorf("hold %s to 0700: %w", c.state, err)
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, agentStartBound)
+	defer cancel()
+
+	if running, err := agentRunning(ctx, c, account, environment); err != nil || running {
+		if running {
+			_, _ = fmt.Fprintln(env.Stdout, "the agent's session is already running")
+		}
+
+		return err
+	}
+
+	// A PID OF ITS OWN: Claude Code names a live session's files in the shared home by its
+	// pid, and forks of one golden would otherwise start their agents at the same one and
+	// share those files. Bounded on its own, and a failure is said and the agent still
+	// starts.
+	scatterCtx, cancelScatter := context.WithTimeout(ctx, scatterBound)
+	how, err := scatterPID(scatterCtx, procSysKernel)
+
+	cancelScatter()
+
+	if err != nil {
+		_, _ = fmt.Fprintf(env.Stderr, "the agent's pid is not scattered, so it may share a session file with "+
+			"another workspace's: %v\n", err)
+	} else {
+		_, _ = fmt.Fprintf(env.Stdout, "scattered the agent's pid by %s\n", how)
+	}
+
+	if err := startAndWatch(c, func(c agentStartConfig) error {
+		return startAgentSession(ctx, c, account, environment)
+	}, func(c agentStartConfig) (bool, error) {
+		return agentStaysUp(ctx, c, account, environment)
+	}, env.Stderr); err != nil {
+		return err
+	}
+
+	_, _ = fmt.Fprintf(env.Stdout, "started the agent in tmux session %s, in %s\n", agentSession, c.checkout)
+
+	return nil
+}
+
+// startAndWatch starts the agent and holds the start to its staying up.
+//
+// STILL RUNNING A MOMENT LATER, OR A BEGIN ASKED AS A RESUME ONCE: a conversation begun
+// under an id an earlier start of this workspace already began ends the agent at once, and
+// the same id is resumed instead. NEVER THE OTHER WAY: a resume that ends is said, never
+// turned into a new, empty conversation under the id its owner asked to go on with; and a
+// session that ends again is said, not reported started.
+func startAndWatch(c agentStartConfig, start func(agentStartConfig) error,
+	staysUp func(agentStartConfig) (bool, error), stderr io.Writer,
+) error {
+	if err := start(c); err != nil {
+		return err
+	}
+
+	alive, err := staysUp(c)
+	if err == nil && !alive && c.conversation != "" && !c.resume {
+		c.resume = true
+		_, _ = fmt.Fprintf(stderr, "the agent ended as it began conversation %s; resuming it instead\n", c.conversation)
+
+		if err = start(c); err == nil {
+			alive, err = staysUp(c)
+		}
+	}
+
+	switch {
+	case err != nil:
+		return err
+	case !alive:
+		return errors.New("the agent's session ended as it started")
+	}
+
+	return nil
+}
+
+// agentWatch is how long a started agent must stay up to be reported started, and how
+// often its session is asked.
+const (
+	agentWatch      = 10 * time.Second
+	agentWatchEvery = 500 * time.Millisecond
+	// scatterBound bounds the pid's scatter inside the start's own bound.
+	scatterBound = 15 * time.Second
+)
+
+// startAgentSession starts the agent's tmux session, through the prelude, as the account.
+func startAgentSession(ctx context.Context, c agentStartConfig, account agentUser, environment []string) error {
+	// UMASK 077, so whatever the agent writes, into its home or anywhere, is its account's
+	// alone: on a home whose server forces one owner for every file, that ownership and
+	// the mode are all that keep it the owner's (#1176).
+	// A TMUX SERVER OF ITS OWN, on a socket in the agent's state directory: a server the
+	// owner started from the terminal on the account's default socket would otherwise take
+	// the session, and give the agent that server's environment and umask, not this one's.
+	shellArgs := append([]string{"-c", agentPrelude, "billet-agent", c.codexShared(), c.codexHome(account), c.tmux,
+		"-S", c.socket(), "new-session", "-d", "-s", agentSession, "-c", c.checkout, "--"}, c.argv()...)
+
+	cmd := exec.CommandContext(ctx, "/bin/sh", shellArgs...)
+	cmd.Dir = c.checkout
+	cmd.Env = environment
+	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: account.credential(), Setsid: true}
+
+	// NOTHING TMUX SAYS IS READ: it runs with the workspace's secrets in its environment,
+	// so its status alone is reported.
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("start the agent's tmux session: %w", err)
+	}
+
+	return nil
+}
+
+// agentStaysUp reports whether the agent's session is still there after agentWatch,
+// asked every agentWatchEvery: false as soon as it is gone, an error when it cannot tell.
+func agentStaysUp(ctx context.Context, c agentStartConfig, account agentUser, environment []string) (bool, error) {
+	deadline := time.Now().Add(agentWatch)
+
+	tick := time.NewTicker(agentWatchEvery)
+	defer tick.Stop()
+
+	for {
+		running, err := agentRunning(ctx, c, account, environment)
+		if err != nil || !running {
+			return false, err
+		}
+
+		if !time.Now().Before(deadline) {
+			return true, nil
+		}
+
+		select {
+		case <-ctx.Done():
+			return false, fmt.Errorf("could not tell whether the agent stayed up: %w", ctx.Err())
+		case <-tick.C:
+		}
+	}
+}
+
+// agentRunning reports whether the agent's tmux session is there, asked as the account
+// whose tmux server it is: 0 is yes, 1 is no, anything else could not tell.
+func agentRunning(ctx context.Context, c agentStartConfig, account agentUser, environment []string) (bool, error) {
+	// AN EXACT NAME (=), never tmux's prefix or pattern match, which would read a session
+	// the owner named billet-agent-x as this one.
+	//nolint:gosec // G204: the image's own tmux, its socket and a fixed session name.
+	cmd := exec.CommandContext(ctx, c.tmux, "-S", c.socket(), "has-session", "-t", "="+agentSession)
+	cmd.Env = environment
+	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: account.credential()}
+
+	err := cmd.Run()
+
+	exit, isExit := errors.AsType[*exec.ExitError](err)
+
+	switch {
+	case err == nil:
+		return true, nil
+	case isExit && exit.ExitCode() == 1:
+		return false, nil
+	default:
+		return false, fmt.Errorf("could not tell whether the agent's session is running: %w", err)
+	}
+}
+
+// agentUser is the account the agent runs as.
+type agentUser struct {
+	name, home string
+	uid, gid   int
+	groups     []uint32
+}
+
+func (u agentUser) credential() *syscall.Credential {
+	return &syscall.Credential{Uid: uint32(u.uid), Gid: uint32(u.gid), Groups: u.groups}
+}
+
+// agentAccount reads the account the agent runs as, refusing root's.
+func agentAccount(name string) (agentUser, error) {
+	u, err := user.Lookup(name)
+	if err != nil {
+		return agentUser{}, fmt.Errorf("find the workspace's account %s: %w", name, err)
+	}
+
+	uid, uerr := strconv.Atoi(u.Uid)
+	gid, gerr := strconv.Atoi(u.Gid)
+
+	if uerr != nil || gerr != nil || uid <= 0 || gid <= 0 || uid > 1<<31-1 || gid > 1<<31-1 || u.HomeDir == "" {
+		return agentUser{}, fmt.Errorf("the workspace's account %s is not one the agent may run as", name)
+	}
+
+	ids, err := u.GroupIds()
+	if err != nil {
+		return agentUser{}, fmt.Errorf("read the groups of %s: %w", name, err)
+	}
+
+	groups := make([]uint32, 0, len(ids))
+
+	for _, id := range ids {
+		g, err := strconv.ParseUint(id, 10, 31)
+		if err != nil {
+			return agentUser{}, fmt.Errorf("read the groups of %s: %w", name, err)
+		}
+
+		groups = append(groups, uint32(g))
+	}
+
+	return agentUser{name: u.Username, home: u.HomeDir, uid: uid, gid: gid, groups: groups}, nil
+}
+
+// agentEnvironment is the agent's environment, built from nothing: the workspace's
+// secrets first (an owner's ANTHROPIC_API_KEY, CLAUDE_CODE_OAUTH_TOKEN or OPENAI_API_KEY
+// among them), then what billet sets, which wins over a secret of the same name. A store
+// that cannot be read starts no agent, rather than one missing what its owner declared.
+// agentOwnNames are the environment's names the agent's start sets, or leaves unset,
+// itself: never a workspace secret's.
+var agentOwnNames = map[string]bool{
+	"HOME": true, "USER": true, "LOGNAME": true, "SHELL": true, "TERM": true, "LANG": true, "PATH": true,
+	"DISABLE_AUTOUPDATER": true, "CLAUDE_CONFIG_DIR": true, "CODEX_HOME": true,
+}
+
+// secretsForAgent is the workspace's secrets without the names the start sets itself: a
+// secret never says where the agent's configuration is (which would send its sign-in off
+// the owner's home, or onto the guest's disk where none is mounted), nor anything else
+// the start sets.
+func secretsForAgent(secrets []string) []string {
+	var kept []string
+
+	for _, kv := range secrets {
+		if name, _, _ := strings.Cut(kv, "="); !agentOwnNames[name] {
+			kept = append(kept, kv)
+		}
+	}
+
+	return kept
+}
+
+func agentEnvironment(c agentStartConfig, account agentUser) ([]string, error) {
+	var environment []string
+
+	if c.secrets != "" {
+		secrets, err := guestsecrets.ReadEnvironment(c.secrets)
+		if err != nil {
+			return nil, fmt.Errorf("read the workspace's secrets: %w", err)
+		}
+
+		environment = secretsForAgent(secrets)
+	}
+
+	environment = append(environment, "HOME="+account.home, "USER="+account.name, "LOGNAME="+account.name,
+		"SHELL=/bin/bash", "TERM=xterm-256color", "LANG=C.UTF-8", agentPath,
+		// THE BINARY STAYS AS PUBLISHED AND PINNED: an update would replace what the
+		// component's checksum proved with what nothing did.
+		"DISABLE_AUTOUPDATER=1")
+
+	// THE AGENTS' CONFIGURATION IS THE OWNER'S HOME'S, where one is mounted (#513), so a
+	// sign-in, a conversation and memory follow the owner into every workspace.
+	if c.home {
+		environment = append(environment,
+			"CLAUDE_CONFIG_DIR="+filepath.Join(agentauth.HomeMount, agentauth.HomeClaudeDir),
+			"CODEX_HOME="+c.codexHome(account))
+	}
+
+	return environment, nil
+}
+
+// The states an agent's hooks report (#519): what the dashboard shows of it, labelled
+// as the guest's report.
+var agentStates = map[string]bool{"working": true, "waiting": true, "finished": true}
+
+const (
+	// maxHookInput bounds what a hook's stdin is read to.
+	maxHookInput = 64 << 10
+	// maxAgentMessage bounds the message a report keeps.
+	maxAgentMessage = 512
+)
+
+// agentReport is `billet guest agent report <state>`, which the image's managed
+// settings run on the agent's hooks: it records the state and the event's short message
+// in <state>/state.json, the guest's own word, which decides nothing in billet. IT NEVER
+// FAILS THE HOOK: whatever goes wrong is said on stderr and the command exits 0, so a
+// report never stops the agent.
+func agentReport(env cli.Env, args []string) error {
+	if len(args) == 0 || !agentStates[args[0]] {
+		_, _ = fmt.Fprintln(env.Stderr, "billet guest agent report: the state is working, waiting or finished")
+
+		return nil
+	}
+
+	state := args[0]
+
+	fs := cli.NewFlagSet("billet guest agent report", env.Stderr)
+	dir := fs.String("state", defaultAgentState, "where the state is recorded")
+
+	if err := cli.Parse(fs, args[1:]); err != nil {
+		_, _ = fmt.Fprintln(env.Stderr, "billet guest agent report:", err)
+
+		return nil
+	}
+
+	if err := writeAgentState(*dir, state, env.Stdin, time.Now()); err != nil {
+		_, _ = fmt.Fprintln(env.Stderr, "billet guest agent report:", err)
+	}
+
+	return nil
+}
+
+// agentState is what a report records.
+type agentState struct {
+	State   string    `json:"state"`
+	Event   string    `json:"event,omitempty"`
+	Message string    `json:"message,omitempty"`
+	At      time.Time `json:"at"`
+}
+
+// writeAgentState records state, with the event and message the hook's input names,
+// replacing the last record whole.
+func writeAgentState(dir, state string, stdin io.Reader, now time.Time) error {
+	record := agentState{State: state, At: now.UTC()}
+
+	if stdin != nil {
+		raw, err := io.ReadAll(io.LimitReader(stdin, maxHookInput+1))
+		if err == nil && len(raw) <= maxHookInput {
+			var input struct {
+				Event   string `json:"hook_event_name"`
+				Message string `json:"message"`
+			}
+
+			if json.Unmarshal(raw, &input) == nil {
+				record.Event = boundedText(input.Event, 64)
+				record.Message = boundedText(input.Message, maxAgentMessage)
+			}
+		}
+	}
+
+	out, err := json.Marshal(record)
+	if err != nil {
+		return err
+	}
+
+	_, err = durablefile.Installer{}.Install(dir, "state.json", 0o600, func(w io.Writer) error {
+		_, err := w.Write(append(out, '\n'))
+
+		return err
+	})
+
+	return err
+}
+
+// boundedText is s cut to at most n bytes on a rune's boundary, with its control
+// characters dropped.
+func boundedText(s string, n int) string {
+	var b strings.Builder
+
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || r == utf8.RuneError {
+			continue
+		}
+
+		if b.Len()+utf8.RuneLen(r) > n {
+			break
+		}
+
+		b.WriteRune(r)
+	}
+
+	return b.String()
+}

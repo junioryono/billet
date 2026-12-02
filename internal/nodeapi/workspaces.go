@@ -226,9 +226,9 @@ type WorkspaceCommand struct {
 	Name              string `json:"name,omitempty"`
 	AgentConversation string `json:"agent_conversation,omitempty"`
 	AgentResume       bool   `json:"agent_resume,omitempty"`
-	// Home is the home a destroy's node lets go of once the VMM is proved gone, from
-	// VersionHomes: its backend, its owner and, for EFS, its access point, never a
-	// credential (HomeDelivery.CheckNamed). On a destroy only.
+	// Home is the home a destroy's or a removal's node lets go of once the VMM is proved
+	// gone, from VersionHomes: its backend, its owner and, for EFS, its access point, never
+	// a credential (HomeDelivery.CheckNamed). On a destroy or a removal without discard only.
 	Home *HomeDelivery `json:"home,omitempty"`
 	// Clone is a workspace's launch asking its guest to clone the workspace's repository
 	// into its checkout at its owner's ref (VersionWorkspaceClone, #1150): only a create's
@@ -518,8 +518,8 @@ func accessPointARNNames(arn, id, region string) bool {
 	return len(m) > 4 && m[4] == id && m[2] == region
 }
 
-// CheckNamed refuses a home a destroy may not name: one Check would refuse but for its
-// credential, or one that carries any of a credential, which a destroy never does.
+// CheckNamed refuses a home a destroy or a removal may not name: one Check would refuse
+// but for its credential, or one that carries any of a credential, which neither ever does.
 func (h HomeDelivery) CheckNamed() error {
 	if h.Owner.Org <= 0 || h.Owner.User <= 0 {
 		return errors.New("a home's owner is not a GitHub organisation and user by positive ids")

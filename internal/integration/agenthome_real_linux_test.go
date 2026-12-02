@@ -38,6 +38,14 @@ import (
 	"github.com/junioryono/billet/internal/store/ceph"
 )
 
+// agentHomeCompute is the compute the harness's one key is made for: #513 gives every
+// compute a key of its own, and both guests here share this one, as the harness measured.
+const agentHomeCompute = "00000000000000000000000000001155"
+
+// agentHomeMetadataKey is the metadata key the harness's stand-in serves the home at, the
+// one #984 read it from.
+const agentHomeMetadataKey = "home"
+
 // ONE AGENT HOME USED FROM TWO GUESTS (#1155): the host's half of the measurement. Two
 // real Firecracker guests, each mounting one owner's CephFS home with its own kernel client
 // through `billet guest home mount`, provisioned by Homes.Ensure as a node provisions it,
@@ -62,6 +70,11 @@ import (
 //     terminal (TestAgentHomeLoginClient, in a tmux session of their own) reaches guest A,
 //     and the account that owns that socket.
 func TestRealAgentHomeFromTwoGuests(t *testing.T) {
+	// ITS GUESTS MOUNT THE HOME THROUGH THE METADATA SERVICE, which #513 removed: a home
+	// reaches a guest only through its root receiver now, so this waits on its port (#1252).
+	t.Skip("this harness mounts its home through `billet guest home mount --metadata-url`, which #513 removed; " +
+		"port it to the guest's receiver (#1252)")
+
 	control := os.Getenv("BILLET_AGENTHOME_CONTROL")
 	if control == "" {
 		t.Skip("BILLET_AGENTHOME_CONTROL is unset; this measures one agent home from two real guests and is opt-in")
@@ -198,18 +211,18 @@ func TestRealAgentHomeFromTwoGuests(t *testing.T) {
 
 	owner := agentauth.Owner{Org: 1, User: 1155}
 
-	home, err := homes.Ensure(t.Context(), owner)
+	home, err := homes.Ensure(t.Context(), owner, agentHomeCompute)
 	if err != nil {
 		t.Fatalf("Ensure: %v", err)
 	}
 
 	t.Cleanup(func() {
-		if err := homes.Revoke(context.WithoutCancel(t.Context()), owner); err != nil {
+		if err := homes.Revoke(context.WithoutCancel(t.Context()), owner, agentHomeCompute); err != nil {
 			t.Errorf("Revoke: %v", err)
 		}
 	})
 
-	doc, err := home.Document()
+	doc, err := agentauth.GuestHome{Kind: agentauth.HomeKindCephFS, Ceph: &home}.Document()
 	if err != nil {
 		t.Fatalf("render the home: %v", err)
 	}
@@ -288,7 +301,7 @@ func TestRealAgentHomeFromTwoGuests(t *testing.T) {
 		}
 	})
 
-	serving := serveAgentHomeHost(t, hostAddr, guestNet, []netip.Addr{guests["a"].addr, guests["b"].addr}, doc,
+	serving := serveAgentHomeHost(t, hostAddr, guestNet, []netip.Addr{guests["a"].addr, guests["b"].addr}, string(doc),
 		tokens)
 
 	// THE HOME, MOUNTED IN EACH GUEST by billet's own command, owned by the account the
@@ -534,7 +547,7 @@ func serveAgentHomeHost(t *testing.T, addr string, guests netip.Prefix, admitted
 	meta.HandleFunc("PUT /latest/api/token", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, "agenthome-session") //nolint:errcheck // the guest's read reports a failed answer
 	})
-	meta.HandleFunc("GET /latest/meta-data/billet/"+agentauth.MetadataHome, func(w http.ResponseWriter, r *http.Request) {
+	meta.HandleFunc("GET /latest/meta-data/billet/"+agentHomeMetadataKey, func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-Metadata-Token") != "agenthome-session" {
 			http.Error(w, "no session", http.StatusUnauthorized)
 

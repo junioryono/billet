@@ -10,22 +10,6 @@ import (
 	"github.com/junioryono/billet/internal/provider"
 )
 
-// UpdateModelCredential replaces the model credential a running workspace's guest
-// reads, and nothing else in its metadata (#513).
-//
-// A BEDROCK CREDENTIAL LASTS AN HOUR, and a workspace lives for days, so whoever
-// runs the workspace (#509's loop) mints the next one before the last expires and
-// hands it here. The guest's key helper reads MMDS on every call, so the next call
-// prints the new one.
-func (p *Provider) UpdateModelCredential(ctx context.Context, id string, cred agentauth.ModelCredential) error {
-	doc, err := cred.Document()
-	if err != nil {
-		return fmt.Errorf("firecracker: %w", err)
-	}
-
-	return p.mergeMetadata(ctx, id, agentauth.MetadataModelCredential, doc, "model credential")
-}
-
 // Renewal reaches a running workspace's token here; this fails the build if it stops.
 var _ provider.RepositoryTokenHolder = (*Provider)(nil)
 
@@ -92,7 +76,10 @@ func (p *Provider) repositoryTokenLocked(ctx context.Context, j jail, res resour
 //
 // A MERGE, MEASURED: on Firecracker v1.16.1 (2026-11-30) a PATCH of /mmds replaced
 // the one key it named and kept every sibling (the command, the runner's
-// registration, the home), so nothing else the guest was given is lost or resent.
+// registration), so nothing else the guest was given is lost or resent. NO MODEL
+// CREDENTIAL AND NO HOME GOES THIS WAY (ADR-043): any process in the guest reads its
+// metadata, so an API key is a workspace secret and a home's key goes to the guest's
+// root receiver.
 //
 // THE VMM IS ASKED WHO IT IS before it is given anything: through newVMMAPIAs, so
 // the socket's far end is the jail's account, and by its id, so a credential never
