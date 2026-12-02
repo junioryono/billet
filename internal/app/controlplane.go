@@ -757,7 +757,7 @@ func (c *Controller) Schedule(
 	// out, and a dry run starts none.
 	var browsers *browserctl.Controller
 	if !opts.DryRun {
-		browsers, err = newBrowserController(cp.cfg, cp.allocator, wire.nodes, cp.steering.Browsers)
+		browsers, err = newBrowserController(cp.cfg, cp.allocator, wire.nodes, cp.deployment, cp.steering.Browsers)
 		if err != nil {
 			return nil, err
 		}

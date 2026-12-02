@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/junioryono/billet/internal/config"
@@ -66,6 +67,15 @@ const (
 	// and found by CommandWorkspaceDestroy and CommandWorkspaceFind, which name a compute
 	// lease of any kind.
 	CommandBrowserLaunch CommandKind = "browser_launch"
+	// CommandBrowserSave stops a persisting browser session's browser with its profile
+	// saved, and keeps the pack on the node for the plane to read over a
+	// StreamBrowserProfile stream (#1023, VersionBrowserContexts). It never destroys the
+	// session's VMM, which the plane stops afterwards.
+	CommandBrowserSave CommandKind = "browser_save"
+	// CommandWorkspaceDestroySaved stops a running workspace's VMM only once its guest, every
+	// write to its checkout held, reports the checkout holds nothing that is nowhere else
+	// (#1039, VersionWorkspaceCheckout): the removal its owner asked without discard.
+	CommandWorkspaceDestroySaved CommandKind = "workspace_destroy_saved"
 	// CommandWorkspaceClone asks a running workspace's host what became of the clone of
 	// its repository into its checkout (VersionWorkspaceClone, #1150), as its guest says,
 	// and does nothing to it.
@@ -80,7 +90,8 @@ func IsWorkspaceCommand(k CommandKind) bool {
 		CommandWorkspaceReleaseView, CommandWorkspaceFork, CommandWorkspaceDestroy, CommandWorkspaceDiscard,
 		CommandGoldenBuild, CommandGoldenCapture, CommandGoldenShare, CommandGoldenFetch,
 		CommandGoldenRemove, CommandGoldenDisks, CommandGoldenReclaim, CommandNodeFingerprint,
-		CommandWorkspaceFind, CommandWorkspaceDeliver, CommandBrowserLaunch, CommandWorkspaceClone:
+		CommandWorkspaceFind, CommandWorkspaceDeliver, CommandBrowserLaunch, CommandBrowserSave,
+		CommandWorkspaceDestroySaved, CommandWorkspaceClone:
 		return true
 	default:
 		return false
@@ -234,6 +245,51 @@ type BrowserStart struct {
 	// adds GitHub's runner endpoints, and a launch naming a Network is refused. Its
 	// namespace refuses every internal range either way.
 	Open bool `json:"open,omitempty"`
+	// Profile is a saved profile the start restores (#1023, VersionBrowserContexts),
+	// which the plane pushed to the node first over a StreamBrowserProfile stream and the
+	// node verified: absent, the browser starts from a fresh one. A node holding no
+	// verified profile of this size and digest for the session refuses the start
+	// (BrowserProfileAbsent), and the plane pushes it again.
+	Profile *BrowserProfile `json:"profile,omitempty"`
+	// Launch is the engine's launch a save stops (CommandBrowserSave, from
+	// VersionBrowserContexts), as the session's start recorded it: a node process that
+	// replaced the one that started it asks the engine for that launch's pack, which a stop
+	// already made keeps for it. Only a save carries it.
+	Launch string `json:"launch,omitempty"`
+	// SaveWithin is the time, in milliseconds, left to a save's bound when the plane sent it
+	// (CommandBrowserSave, from VersionBrowserContexts): the node holds the engine's stop to
+	// it, so a save the plane will have given up on never holds the node's command loop. Only
+	// a save carries it; zero is no bound of the plane's.
+	SaveWithin int64 `json:"save_within_ms,omitempty"`
+}
+
+// BrowserProfile is a saved browser profile on the wire: a pack's size and its SHA-256,
+// never its bytes, which travel over a StreamBrowserProfile stream.
+type BrowserProfile struct {
+	Size   int64  `json:"size"`
+	Digest string `json:"digest"`
+}
+
+// MaxProfile is the largest pack a profile is, the guest engine's own bound
+// (guestbrowser.MaxPack, held equal by a test).
+const MaxProfile = 256 << 20
+
+// ValidProfile says p names a pack the engine could have made: 1 to MaxProfile bytes,
+// and a SHA-256 of 64 lowercase hexadecimal digits.
+func ValidProfile(p BrowserProfile) bool {
+	return p.Size > 0 && p.Size <= MaxProfile && len(p.Digest) == 64 &&
+		strings.Trim(p.Digest, "0123456789abcdef") == ""
+}
+
+// BrowserSaved is what a browser session's save answers (CommandBrowserSave): the pack
+// the node keeps for the plane to read, or that the engine kept nothing new.
+type BrowserSaved struct {
+	// Profile is the pack's size and SHA-256, absent when NothingKept.
+	Profile *BrowserProfile `json:"profile,omitempty"`
+	// NothingKept says the engine proved its save kept nothing new (a browser that exited
+	// on its own, a pack that could not be made whole): asking again changes nothing, and
+	// the context's READY version is kept.
+	NothingKept bool `json:"nothing_kept,omitempty"`
 }
 
 // BrowserStarted is what a browser session's start answers.
@@ -652,6 +708,12 @@ type WorkspaceResult struct {
 	Reclaimed []string `json:"reclaimed,omitempty"`
 	// Browser is a browser session's start (CommandBrowserLaunch).
 	Browser *BrowserStarted `json:"browser,omitempty"`
+	// Saved is a browser session's save (CommandBrowserSave), from VersionBrowserContexts.
+	Saved *BrowserSaved `json:"saved,omitempty"`
+	// ProfileAbsent, from VersionBrowserContexts, is a browser start whose profile the
+	// node holds no verified pack of: nothing was asked of the backend, and the plane
+	// pushes the profile again.
+	ProfileAbsent bool `json:"profile_absent,omitempty"`
 	// SecretsNotReceived, from VersionWorkspaceSecrets, is a start or a deliver whose
 	// set of secrets was not empty and whose guest runs no receiver: its golden predates
 	// them, and the workspace goes on without them (#1008).
@@ -659,6 +721,15 @@ type WorkspaceResult struct {
 	// SecretsHeld, from VersionWorkspaceSecrets, is the identity of a newer set the
 	// guest holds and kept in place of the one this command carried.
 	SecretsHeld *SecretSetIdentity `json:"secrets_held,omitempty"`
+	// CheckoutUnsaved, from VersionWorkspaceCheckout, is a CommandWorkspaceDestroySaved
+	// whose guest reported its checkout holds work that is nowhere else: nothing was
+	// stopped, and the removal is refused. Only that command answers it.
+	CheckoutUnsaved bool `json:"checkout_unsaved,omitempty"`
+	// CheckoutUnread, from VersionWorkspaceCheckout, is a CommandWorkspaceDestroySaved
+	// whose checkout could not be read with its writes held: no VMM to ask, a guest that
+	// did not answer, could not freeze or answered what cannot be read. Nothing was
+	// stopped, and the removal is refused. Only that command answers it.
+	CheckoutUnread bool `json:"checkout_unread,omitempty"`
 	// Clone, from VersionWorkspaceClone, is what became of a workspace's clone, which
 	// only CommandWorkspaceClone answers.
 	Clone *CloneOutcome `json:"clone,omitempty"`

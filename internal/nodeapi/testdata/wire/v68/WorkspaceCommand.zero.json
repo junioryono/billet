@@ -59,11 +59,12 @@
       }
     }
   ],
-  "clone": {
-    "ref": ""
-  },
   "browser": {
     "session": "",
-    "identity": ""
+    "identity": "",
+    "profile": {
+      "size": 0,
+      "digest": ""
+    }
   }
 }

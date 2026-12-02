@@ -187,7 +187,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 68
+	Version = 70
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -897,6 +897,37 @@ const (
 	// its secrets. MinVersion does not move.
 	VersionWorkspaceSecrets = 67
 
+	// VersionBrowserContexts is the version from which a node carries an application's
+	// browser context (#1023): it saves a persisting session's profile into a spool of its
+	// own (CommandBrowserSave, WorkspaceResult.Saved), serves and receives a pack over a
+	// profile stream (StreamBrowserProfile, on the bulk channel), and restores a pushed
+	// pack when a start names it (BrowserStart.Profile, WorkspaceResult.ProfileAbsent).
+	//
+	// REFUSED, NEVER REPORTED: an older node would decode a start naming a profile
+	// leniently, ignore it and start a fresh browser the session would take for its
+	// context, and would refuse the save and the stream by kind; so the plane sends a save
+	// or a start naming a profile, and opens a profile stream, only to a process at this
+	// version, and a session of a context is placed only on a host registered at it
+	// (alloc.ContextWireVersion, held equal). MinVersion does not move.
+	VersionBrowserContexts = 68
+
+	// VersionWorkspaceCheckout is the version from which a node asks a workspace's guest
+	// what its checkout holds that is nowhere else (#1039): the plane opens a
+	// StreamWorkspaceCheckout to read it for a removal its owner asked without discard, and
+	// sends CommandWorkspaceDestroySaved to carry that removal out, which stops the VMM only
+	// once the guest, every write to its checkout held, reports it saved, and answers
+	// WorkspaceResult.CheckoutUnsaved or CheckoutUnread otherwise.
+	//
+	// REFUSED, NEVER REPORTED: the plane opens the stream only on a channel negotiated at
+	// this version (nodeplane's minStreamWire), so a read from an older node is refused
+	// before it is asked and the API answers could-not-tell; and it sends the command only
+	// with MinWire at this version, so a removal whose node is below it is refused rather
+	// than carried out unread (workspacectl). An older node that was sent either anyway
+	// would refuse it as a kind it does not know. The command is a kind of its own, not a
+	// field of CommandWorkspaceDestroy, so no older node could read it as a plain destroy.
+	// MinVersion does not move.
+	VersionWorkspaceCheckout = 69
+
 	// VersionWorkspaceClone is the version from which a workspace's launch may ask its
 	// guest to clone the workspace's repository into its checkout (WorkspaceCommand.Clone,
 	// #1150), at the ref its owner asked for, and from which a node answers what became
@@ -907,7 +938,7 @@ const (
 	// only of a process at this version; a create whose host is older is started without
 	// one, and its workspace says its host predates the clone. MinVersion does not move,
 	// and a workspace is placed as before.
-	VersionWorkspaceClone = 68
+	VersionWorkspaceClone = 70
 )
 
 // Range is the span of wire versions a build speaks, inclusive at both ends.

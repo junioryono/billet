@@ -234,14 +234,17 @@
         }
       }
     ],
-    "clone": {
-      "ref": "Command.workspace.clone.ref"
-    },
     "browser": {
       "session": "Command.workspace.browser.session",
       "identity": "Command.workspace.browser.identity",
       "learn": true,
-      "open": true
+      "open": true,
+      "profile": {
+        "size": 1825597008,
+        "digest": "Command.workspace.browser.profile.digest"
+      },
+      "launch": "Command.workspace.browser.launch",
+      "save_within_ms": 1406290299
     }
   }
 }

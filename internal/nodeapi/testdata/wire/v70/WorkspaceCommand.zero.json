@@ -1,0 +1,73 @@
+{
+  "golden": {
+    "deployment": "",
+    "builder": "",
+    "scope": "",
+    "disk": "",
+    "fingerprint": "",
+    "record": "",
+    "state": "",
+    "memory": ""
+  },
+  "generation_evidence": {
+    "workspace": "",
+    "generation": "",
+    "source": "",
+    "fingerprint": "",
+    "record": "",
+    "state": "",
+    "memory": "",
+    "system_snap": "",
+    "volume_snap": ""
+  },
+  "generations": [
+    ""
+  ],
+  "builders": [
+    ""
+  ],
+  "network": {
+    "allow": [
+      ""
+    ],
+    "preview_ports": [
+      0
+    ],
+    "previews": [
+      {
+        "port": 0,
+        "url": ""
+      }
+    ]
+  },
+  "deliveries": [
+    {
+      "kind": "",
+      "token": "",
+      "secrets": {
+        "epoch": 0,
+        "sequence": 0,
+        "entries": [
+          {
+            "target": "",
+            "name": "",
+            "value": {
+              "b": ""
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "clone": {
+    "ref": ""
+  },
+  "browser": {
+    "session": "",
+    "identity": "",
+    "profile": {
+      "size": 0,
+      "digest": ""
+    }
+  }
+}

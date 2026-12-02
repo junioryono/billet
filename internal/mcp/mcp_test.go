@@ -96,6 +96,10 @@ func (b *backend) Request(_ context.Context, id string, req workspace.Request, _
 	return nil
 }
 
+func (b *backend) Remove(ctx context.Context, id, by string, _ bool) error {
+	return b.Request(ctx, id, workspace.RequestDestroy, by)
+}
+
 var (
 	mine   = strings.Repeat("1", 32)
 	theirs = strings.Repeat("2", 32)

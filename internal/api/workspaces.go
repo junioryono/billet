@@ -59,19 +59,35 @@ type Workspaces interface {
 	Fork(ctx context.Context, owner WorkspaceOwner, sourceID, name, branch string) (workspace.Workspace, error)
 	// Resume records a resume, once the owner is proved.
 	Resume(ctx context.Context, id, by string) error
-	// Request records a suspend or a destroy.
+	// Request records a suspend.
 	Request(ctx context.Context, id string, req workspace.Request, by string) error
+	// Remove records a removal, guarded when its owner asked it without discard: one
+	// carried out only once its guest, every write to its checkout held, reports the
+	// checkout saved (#1039).
+	Remove(ctx context.Context, id, by string, guarded bool) error
 	// Checkout is what a workspace's checkout holds that a removal would lose, as
-	// its guest reports it; an error is could-not-tell.
+	// its guest reports it; an error is could-not-tell, a *CheckoutUnread one that
+	// says why.
 	Checkout(ctx context.Context, ws workspace.Workspace) (Checkout, error)
 }
 
 // Checkout is the work a workspace's checkout holds that is nowhere else: changes
-// not committed and commits not on the remote, as the guest reports them.
+// not committed and commits not on the remote, as the guest reports them, and how
+// many more of each than it named.
 type Checkout struct {
-	Uncommitted []string
-	Unpushed    []string
+	Uncommitted     []string
+	UncommittedMore int
+	Unpushed        []string
+	UnpushedMore    int
 }
+
+// CheckoutUnread is a checkout whose contents could not be read, and why, in billet's
+// words: never the guest's.
+type CheckoutUnread struct {
+	Why string
+}
+
+func (e *CheckoutUnread) Error() string { return "the checkout could not be read: " + e.Why }
 
 // maxNamed bounds how much of a guest's report one refusal names.
 const maxNamed = 10
@@ -325,6 +341,11 @@ func (o *WorkspaceOps) Resume(ctx context.Context, g *webauth.Grant, id string) 
 // refused while the checkout holds work that is nowhere else, or while what it
 // holds cannot be read: a removed workspace's disks are gone (the owner's decision
 // of 2026-12-01 on #517), and suspend keeps everything.
+//
+// A CLEAN ANSWER IS BOUND TO THE DESTROY IT ALLOWS (#1039, the review of #517 in
+// #1062): a removal without discard is recorded guarded, and carried out only once
+// the guest, every write to its checkout held, reports it saved again, so a write
+// between this read and the destroy refuses the removal rather than being lost.
 func (o *WorkspaceOps) Remove(ctx context.Context, g *webauth.Grant, id string, discard bool,
 ) (WorkspaceResponse, *Refusal) {
 	owner, refused := o.owner(g)
@@ -338,8 +359,12 @@ func (o *WorkspaceOps) Remove(ctx context.Context, g *webauth.Grant, id string, 
 	}
 
 	// ALREADY ASKED FOR, OR UNDER WAY: the removal stands as it was accepted, and
-	// asking again neither reads the checkout nor records anything.
-	if !ws.State.Terminal() && (ws.Request == workspace.RequestDestroy || ws.State == workspace.StateDestroying) {
+	// asking again neither reads the checkout nor records anything; but discard over
+	// a guarded removal not yet under way lifts its guard.
+	underWay := ws.State == workspace.StateDestroying
+	lifts := discard && ws.GuardedRemoval() && !underWay
+
+	if !ws.State.Terminal() && (ws.Request == workspace.RequestDestroy || underWay) && !lifts {
 		return workspaceResponse(&ws), nil
 	}
 
@@ -349,7 +374,16 @@ func (o *WorkspaceOps) Remove(ctx context.Context, g *webauth.Grant, id string, 
 		}
 	}
 
-	return o.request(ctx, g, id, workspace.RequestDestroy)
+	if err := o.ws.Remove(ctx, id, owner.Login, !discard); err != nil {
+		return WorkspaceResponse{}, asRefusal(err)
+	}
+
+	ws, refused = o.own(ctx, owner, id)
+	if refused != nil {
+		return WorkspaceResponse{}, refused
+	}
+
+	return workspaceResponse(&ws), nil
 }
 
 // unsaved refuses the removal of a workspace whose checkout holds work that is
@@ -363,29 +397,35 @@ func (o *WorkspaceOps) unsaved(ctx context.Context, ws *workspace.Workspace) *Re
 
 	c, err := o.ws.Checkout(ctx, *ws)
 	if err != nil {
+		why := ""
+		if u, ok := errors.AsType[*CheckoutUnread](err); ok && u.Why != "" {
+			why = " (" + u.Why + ")"
+		}
+
 		return &Refusal{Status: http.StatusServiceUnavailable, Code: CodeUnavailable, Message: "whether workspace " +
-			ws.ID + "'s checkout holds work that is nowhere else could not be read, so it was not removed: remove " +
-			"it with discard to lose whatever it holds, or suspend it to keep everything"}
+			ws.ID + "'s checkout holds work that is nowhere else could not be read" + why + ", so it was not " +
+			"removed: remove it with discard to lose whatever it holds, or suspend it to keep everything"}
 	}
-	if len(c.Uncommitted) == 0 && len(c.Unpushed) == 0 {
+	if len(c.Uncommitted)+c.UncommittedMore == 0 && len(c.Unpushed)+c.UnpushedMore == 0 {
 		return nil
 	}
 
 	words := "workspace " + ws.ID + "'s checkout holds work that is nowhere else, so it was not removed. As " +
 		"its guest reports it:"
-	if len(c.Uncommitted) > 0 {
-		words += " changes not committed: " + named(c.Uncommitted) + "."
+	if len(c.Uncommitted)+c.UncommittedMore > 0 {
+		words += " changes not committed: " + named(c.Uncommitted, c.UncommittedMore) + "."
 	}
-	if len(c.Unpushed) > 0 {
-		words += " commits not on the remote: " + named(c.Unpushed) + "."
+	if len(c.Unpushed)+c.UnpushedMore > 0 {
+		words += " commits not on the remote: " + named(c.Unpushed, c.UnpushedMore) + "."
 	}
 
 	return &Refusal{Status: http.StatusConflict, Code: CodeConflict, Message: words + " Push or commit it, " +
 		"remove the workspace with discard to lose it, or suspend it to keep everything"}
 }
 
-// named is some of a guest's names, each quoted and bounded, and how many more.
-func named(names []string) string {
+// named is some of a guest's names, each quoted and bounded, and how many more: those
+// past what is shown here, and the more the guest counted and did not name.
+func named(names []string, more int) string {
 	shown := make([]string, 0, min(len(names), maxNamed))
 	for _, n := range names[:min(len(names), maxNamed)] {
 		if len(n) > 200 {
@@ -393,8 +433,13 @@ func named(names []string) string {
 		}
 		shown = append(shown, strconv.Quote(n))
 	}
+
 	words := strings.Join(shown, ", ")
-	if more := len(names) - len(shown); more > 0 {
+	if more += len(names) - len(shown); more > 0 {
+		if words == "" {
+			return fmt.Sprintf("%d, not named", more)
+		}
+
 		words += fmt.Sprintf(" and %d more", more)
 	}
 
@@ -439,6 +484,7 @@ func workspaceResponse(ws *workspace.Workspace) WorkspaceResponse {
 		RequestedBy: ws.RequestedBy, RequestedAt: stamp(ws.RequestedAt), Branch: ws.Branch,
 		ForkedFrom: ws.ForkedFrom, Recovery: ws.Recovery, IdleWarnedAt: stamp(ws.IdleWarnedAt),
 		TokenRefusal: ws.TokenRefusal.Describe(), SecretsRefusal: ws.SecretsRefusal.Describe(ws.GoldenID),
+		RemovalRefusal: ws.RemovalRefusal.Describe(), RemovalGuarded: ws.GuardedRemoval(),
 		Ref: ws.Ref, Clone: string(ws.Clone),
 		CloneRefusal: ws.CloneRefusal.Describe(ws.Repository, ws.Ref, ws.GoldenID),
 		CreatedAt:    stamp(ws.CreatedAt), UpdatedAt: stamp(ws.UpdatedAt), DestroyedAt: stamp(ws.DestroyedAt)}

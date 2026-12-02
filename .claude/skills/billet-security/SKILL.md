@@ -23,6 +23,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **Untrusted work needs a real boundary and a network of its own, and each backend answers differently.**
 - **A guest's network policy is keyed by its interface and its own resolver socket, never by anything it wrote.**
 - **A workspace is reached only by a socket the node makes inside its namespace, to a preview port, and the host proves both refusals before the VMM starts (#510).**
+- **A workspace's checkout is read by git as its owner, never root, running nothing its repository configures, and only the node's provider may freeze it (#1039).**
 - **A guest reaches its storage network only by a mark its own rules set and the role's guard admits, and only a listed guest has one (#513).**
 - **A Bedrock role is assumed with an external id billet derives from the deployment and the owner, never one the caller chose (#513).**
 - **A registration proves who you are; only a command proves what you may do.**
@@ -55,6 +56,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **A 1Password service-account token is sealed under its scope's data key, opened only by a sync, and reaches only `op`'s environment (#1008).**
 - **A credential the node wire carries renders redacted everywhere but on the wire, and nothing logs a command whole (#1001).**
 - **What billet keeps at rest is sealed for its owner and row under a key the ledger never holds, and a key the ledger names is never answered by minting another (#1024).**
+- **A browser context's profile is sealed on the plane as it arrives, a node and a store each hold none of its keys, and a deleted context never has a data key again (#1023).**
 
 ### Cache credentials: [references/cache-credentials.md](references/cache-credentials.md)
 

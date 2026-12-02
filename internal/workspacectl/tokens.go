@@ -898,9 +898,12 @@ func (c *Controller) renewToken(ctx context.Context, cmp workspace.Compute) erro
 		return nil
 	case ws.State != workspace.StateRunning:
 		return nil
-	case ws.Request == workspace.RequestSuspend || ws.Request == workspace.RequestDestroy:
+	case ws.Request == workspace.RequestSuspend || (ws.Request == workspace.RequestDestroy && !ws.RequestGuarded):
 		// A SUSPEND OR A DESTROY ASKED FOR AND NOT YET BEGUN: the VMM is about to stop, and
-		// is minted and handed nothing new; its tokens go when the request begins.
+		// is minted and handed nothing new; its tokens go when the request begins. NOT A
+		// REMOVAL ITS OWNER ASKED WITHOUT DISCARD (#1039), which its checkout may refuse when
+		// it is carried out, the workspace running on: until it is begun, the workspace's
+		// access is kept up as any running one's, an owner GitHub refused losing it.
 		return nil
 	}
 

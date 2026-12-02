@@ -28,11 +28,11 @@ type edgeWorkspaces struct {
 	checkout func(ctx context.Context, ws workspace.Workspace) (api.Checkout, error)
 }
 
-// errCheckoutUnread is every checkout this control plane cannot ask a workspace's
-// guest about: nothing yet carries the question to the guest (the guest's side of
-// a workspace is #976's, and its relay #511's), so a removal without discard is
+// errCheckoutUnread is every checkout a control plane that serves no node wire is
+// asked about: nothing carries the question to a guest, so a removal without discard is
 // refused as could-not-tell.
-var errCheckoutUnread = errors.New("this control plane cannot yet ask a workspace's guest what its checkout holds")
+var errCheckoutUnread = &api.CheckoutUnread{Why: "this control plane serves no node wire to ask a workspace's " +
+	"guest through"}
 
 // newEdgeWorkspaces is the edge's workspaces: its own request side, built before
 // scheduling as the edge is, and given what proves an owner may write wherever a
@@ -124,6 +124,10 @@ func (e *edgeWorkspaces) Request(ctx context.Context, id string, req workspace.R
 	return workspaceRefusal(e.req.Request(ctx, id, req, by), "")
 }
 
+func (e *edgeWorkspaces) Remove(ctx context.Context, id, by string, guarded bool) error {
+	return workspaceRefusal(e.req.Remove(ctx, id, by, guarded), "")
+}
+
 // workspaceRefusal is a request's error as the person is told it. A refusal of
 // GitHub's is said in billet's words and names the repository the person asked
 // about; GitHub not answering is could-not-tell; a refusal of the ledger's is its
@@ -166,6 +170,12 @@ func workspaceRefusal(err error, repository string) error {
 	case errors.Is(err, alloc.ErrNoCapacity):
 		return refuse(http.StatusConflict, api.CodeConflict,
 			"no host that runs workspaces has room for this one now; try again later")
+	case errors.Is(err, alloc.ErrRemovalUnread):
+		// COULD-NOT-TELL, as a read that failed is: the workspace stopped running after its
+		// checkout was read and before its removal was recorded (#1039).
+		return refuse(http.StatusServiceUnavailable, api.CodeUnavailable, "the workspace is not running now, so "+
+			"what its checkout holds cannot be read, and it was not removed: remove it with discard to lose whatever "+
+			"it holds, or resume it and ask again")
 	case errors.Is(err, alloc.ErrWorkspaceRefused):
 		return refuse(http.StatusConflict, api.CodeConflict, ledgerWords(err))
 	}

@@ -1,0 +1,65 @@
+{
+  "id": "",
+  "ok": false,
+  "instances": [
+    ""
+  ],
+  "log": {
+    "held": false,
+    "lines": [
+      {
+        "line": 0,
+        "text": ""
+      }
+    ]
+  },
+  "workspace": {
+    "evidence": {
+      "deployment": "",
+      "builder": "",
+      "scope": "",
+      "disk": "",
+      "fingerprint": "",
+      "record": "",
+      "state": "",
+      "memory": ""
+    },
+    "generation": {
+      "workspace": "",
+      "generation": "",
+      "source": "",
+      "fingerprint": "",
+      "record": "",
+      "state": "",
+      "memory": "",
+      "system_snap": "",
+      "volume_snap": ""
+    },
+    "disks": [
+      {
+        "builder": ""
+      }
+    ],
+    "reclaimed": [
+      ""
+    ],
+    "browser": {
+      "launch": "",
+      "product": "",
+      "identity": ""
+    },
+    "saved": {
+      "profile": {
+        "size": 0,
+        "digest": ""
+      }
+    },
+    "secrets_held": {
+      "epoch": 0,
+      "sequence": 0
+    },
+    "clone": {
+      "state": ""
+    }
+  }
+}

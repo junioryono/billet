@@ -57,6 +57,16 @@ type WorkspaceResponse struct {
 	// to rebuild, or together they are past what a workspace receives (#1008). Empty when
 	// a set was applied or none was sent.
 	SecretsRefusal string `json:"secrets_refusal"`
+	// RemovalRefusal says why the last removal asked without discard was refused when it
+	// was carried out: its checkout held work that is nowhere else, or could not be read
+	// with its writes held, or it was not running (#1039). The workspace runs on. Empty
+	// when none was refused, or a removal was asked since.
+	RemovalRefusal string `json:"removal_refusal"`
+	// RemovalGuarded says the removal Request names is carried out only once its guest,
+	// its checkout's writes held, reports nothing unsaved, and is refused otherwise
+	// (#1039). False for a removal asked with discard, or of a workspace with nothing to
+	// lose.
+	RemovalGuarded bool `json:"removal_guarded"`
 	// Ref is the ref its checkout was asked to be cloned at, empty for the repository's
 	// default branch; Clone is what became of that clone (pending, cloned or refused,
 	// empty when none was asked, as for a fork), and CloneRefusal why a refused one was,

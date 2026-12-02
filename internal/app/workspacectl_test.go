@@ -52,6 +52,10 @@ type scriptedWire struct {
 	deliverFails bool
 	// stopUnproved answers every destroy as a stop only requested, its VMM not proved gone.
 	stopUnproved bool
+	// removal is what a removal on a saved checkout answers (#1039), nil for a VMM stopped
+	// on a saved one, and removalFails answers it with no answer at all.
+	removal      *nodeapi.WorkspaceResult
+	removalFails bool
 	// onAsk runs while a command is held by the node, before it is answered.
 	onAsk func(nodeapi.CommandKind)
 	// echoToken answers every deliver, and every start carrying a token, as a refusal
@@ -87,9 +91,11 @@ func (w *scriptedWire) WorkspaceTargetOf(name string) (nodeplane.WorkspaceTarget
 		return nodeplane.WorkspaceTarget{}, false
 	}
 
+	// THE NEWEST WIRE WHERE A TEST SAYS NONE, as the commands' own default is: a process
+	// registered here speaks what this build speaks.
 	wire, said := w.wires[name]
 	if !said {
-		wire = alloc.WorkspaceWireVersion
+		wire = nodeapi.Version
 	}
 
 	return nodeplane.WorkspaceTarget{Node: name, Incarnation: w.incarnation, LedgerEpoch: w.epoch,
@@ -198,6 +204,16 @@ func (w *scriptedWire) WorkspaceCommand(_ context.Context, node string, kind nod
 		res.Workspace.Fingerprint = "sha256:fp"
 	case nodeapi.CommandWorkspaceDestroy:
 		res.Workspace.Stopped = !w.stopUnproved
+	case nodeapi.CommandWorkspaceDestroySaved:
+		switch {
+		case w.removalFails:
+			return nodeapi.CommandResult{Error: "the VMM's pid could not be proved"}, incarnation, nil
+		case w.removal != nil:
+			answer := *w.removal
+			res.Workspace = &answer
+		default:
+			res.Workspace.Stopped = true
+		}
 	case nodeapi.CommandWorkspaceClone:
 		res.Workspace.Clone = w.clone
 	}

@@ -1596,6 +1596,31 @@ else
         and enabled nowhere; a fork of a golden built from this image would never be released"
 fi
 
+# BILLET_GUEST_CHECKOUT_GATE_BEGIN
+# THE CHECKOUT SERVICE (#1039): a unit of its own, root's, always started again, which
+# only a workspace's agent starts once its checkout is mounted, so no target wants or
+# requires it; a guest without it answers no host what its checkout holds, and every
+# removal without discard of a workspace from a golden of this image is refused. A search
+# for what enables it that fails is no proof that nothing does.
+GUEST_CHECKOUT_UNIT="$MNT/etc/systemd/system/billet-guest-checkout.service"
+guest_checkout_searched=0
+if guest_checkout_enabled=$(find "$MNT/etc/systemd" "$MNT/usr/lib/systemd" \( -path '*.wants/*' -o \
+	-path '*.requires/*' \) -name 'billet-guest-checkout.service'); then
+	guest_checkout_searched=1
+fi
+if [ -f "$GUEST_CHECKOUT_UNIT" ] && [ ! -L "$GUEST_CHECKOUT_UNIT" ] &&
+	grep -Fxq 'ExecStart=/usr/libexec/billet/billet guest checkout serve --checkout /run/billet/checkout' \
+		"$GUEST_CHECKOUT_UNIT" &&
+	grep -Fxq 'Restart=always' "$GUEST_CHECKOUT_UNIT" && grep -Fxq 'StartLimitIntervalSec=0' "$GUEST_CHECKOUT_UNIT" &&
+	! grep -q '^\[Install\]' "$GUEST_CHECKOUT_UNIT" && ! grep -q '^User=' "$GUEST_CHECKOUT_UNIT" &&
+	[ "$guest_checkout_searched" = 1 ] && [ -z "$guest_checkout_enabled" ]; then
+	pass "a workspace's checkout has a service of its own, root's, which only its agent starts"
+else
+	fail "no billet-guest-checkout.service of its own running billet guest checkout serve, always started
+        again and enabled nowhere; every removal without discard of a workspace of this image is refused"
+fi
+# BILLET_GUEST_CHECKOUT_GATE_END
+
 DOCKER_CACHE="$MNT/usr/local/bin/billet-docker-cache"
 if [ -x "$DOCKER_CACHE" ] && grep -Fq '[ "$status" = 100 ]' "$DOCKER_CACHE" &&
 	grep -Fq '/v1/docker-store' "$DOCKER_CACHE" &&

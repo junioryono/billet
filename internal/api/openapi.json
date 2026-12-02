@@ -903,6 +903,14 @@
             "description": "Ref is the ref its checkout was asked to be cloned at, empty for the repository's default branch; Clone is what became of that clone (pending, cloned or refused, empty when none was asked, as for a fork), and CloneRefusal why a refused one was, labelled where it is the guest's word (#1150).",
             "type": "string"
           },
+          "removal_guarded": {
+            "description": "RemovalGuarded says the removal Request names is carried out only once its guest, its checkout's writes held, reports nothing unsaved, and is refused otherwise (#1039). False for a removal asked with discard, or of a workspace with nothing to lose.",
+            "type": "boolean"
+          },
+          "removal_refusal": {
+            "description": "RemovalRefusal says why the last removal asked without discard was refused when it was carried out: its checkout held work that is nowhere else, or could not be read with its writes held, or it was not running (#1039). The workspace runs on. Empty when none was refused, or a removal was asked since.",
+            "type": "string"
+          },
           "repository": {
             "description": "Repository is owner/name, and Organisation its owner.",
             "type": "string"
@@ -952,6 +960,8 @@
           "owner",
           "recovery",
           "ref",
+          "removal_guarded",
+          "removal_refusal",
           "repository",
           "request",
           "requested_at",

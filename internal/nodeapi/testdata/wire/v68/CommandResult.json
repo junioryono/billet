@@ -70,17 +70,18 @@
       "restore_ms": 1763809836,
       "start_ms": 1652642483
     },
+    "saved": {
+      "profile": {
+        "size": 555827399,
+        "digest": "CommandResult.workspace.saved.profile.digest"
+      },
+      "nothing_kept": true
+    },
+    "profile_absent": true,
     "secrets_not_received": true,
     "secrets_held": {
       "epoch": 2134452322,
       "sequence": 1934863907
-    },
-    "clone": {
-      "state": "CommandResult.workspace.clone.state",
-      "reason": "CommandResult.workspace.clone.reason",
-      "commit": "CommandResult.workspace.clone.commit",
-      "golden_predates": true,
-      "not_asked": true
     }
   }
 }

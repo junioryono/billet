@@ -91,9 +91,6 @@ WorkspaceCommand.deliveries[].secrets.entries[].name string
 WorkspaceCommand.deliveries[].secrets.entries[].value pointer
 WorkspaceCommand.deliveries[].secrets.entries[].value.b pointer
 WorkspaceCommand.deliveries[].secrets.entries[].value.b bytes
-WorkspaceCommand.clone tag omitempty
-WorkspaceCommand.clone pointer
-WorkspaceCommand.clone.ref string
 WorkspaceCommand.browser tag omitempty
 WorkspaceCommand.browser pointer
 WorkspaceCommand.browser.session string
@@ -102,3 +99,11 @@ WorkspaceCommand.browser.learn tag omitempty
 WorkspaceCommand.browser.learn bool
 WorkspaceCommand.browser.open tag omitempty
 WorkspaceCommand.browser.open bool
+WorkspaceCommand.browser.profile tag omitempty
+WorkspaceCommand.browser.profile pointer
+WorkspaceCommand.browser.profile.size int64
+WorkspaceCommand.browser.profile.digest string
+WorkspaceCommand.browser.launch tag omitempty
+WorkspaceCommand.browser.launch string
+WorkspaceCommand.browser.save_within_ms tag omitempty
+WorkspaceCommand.browser.save_within_ms int64

@@ -375,6 +375,9 @@ func (c *Controller) workspaces(ctx context.Context) error {
 		var err error
 
 		switch {
+		case ws.GuardedRemoval() && ws.State != workspace.StateDestroying:
+			// ITS OWNER'S REMOVAL WITHOUT DISCARD, begun only on a saved checkout (#1039).
+			err = c.removeSaved(ctx, *ws)
 		case ws.Request == workspace.RequestDestroy && ws.State != workspace.StateDestroying:
 			err = c.alloc.BeginDestroy(ctx, ws.ID, ws.Epoch)
 		case ws.State == workspace.StateDestroying:
@@ -672,7 +675,12 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 	// A SUSPENDING WORKSPACE'S VMM IS THE SUSPEND'S TO PROVE GONE: its generation is
 	// made eligible by the proof the suspend's own answer carries, and an absence
 	// proved here would invalidate a generation written but not yet acknowledged.
-	if cmp.Phase == workspace.PhaseRunning && ws.State != workspace.StateSuspending {
+	// AND A GUARDED REMOVAL'S VMM IS ITS REMOVAL'S TO PROVE GONE (#1039): its node answers
+	// whether it stopped it on a saved checkout, which an absence proved here would record
+	// as a VMM ended for no reason, the workspace then needing recovery. (Presence asks only
+	// a node registered here, as the removal does; a host that never comes back is ended by
+	// an operator's assertion, as any workspace's is.)
+	if cmp.Phase == workspace.PhaseRunning && ws.State != workspace.StateSuspending && !ws.GuardedRemoval() {
 		if gone, err := c.Presence(ctx, cmp); err != nil || gone {
 			return err
 		}

@@ -173,7 +173,9 @@ func tools(ops *api.WorkspaceOps) []tool {
 		add(sdk.Tool{Name: "remove_workspace", Description: "Ask to remove one of your workspaces for good: its VM is " +
 			"stopped and its checkout discarded, and the workspace's state and storage say how its removal ended. " +
 			"Refused while the checkout holds uncommitted changes or commits not on the " +
-			"remote, or while what it holds cannot be read, unless discard is true; suspend_workspace keeps everything.",
+			"remote, or while what it holds cannot be read, unless discard is true; suspend_workspace keeps everything. " +
+			"Without discard the checkout is read again, its writes held, when the removal is carried out, and the " +
+			"removal is refused if it changed: get_workspace's removal_refusal then says why, and the workspace runs on.",
 			Annotations: &sdk.ToolAnnotations{Title: "Remove a workspace", DestructiveHint: boolPtr(true),
 				IdempotentHint: true, OpenWorldHint: boolPtr(false)}},
 			func(ctx context.Context, g *webauth.Grant, in removeArgs) (api.WorkspaceResponse, *api.Refusal) {

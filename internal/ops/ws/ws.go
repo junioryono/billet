@@ -283,9 +283,21 @@ func request(ctx context.Context, env cli.Env, fs *flag.FlagSet, args []string, 
 		return fmt.Errorf("the control plane's answer to %s names %q; whether it was recorded is not known", verb, ws.ID)
 	}
 
+	// A REMOVAL REFUSED BEFORE ITS ANSWER WAS WRITTEN: the controller carried it out, and
+	// its checkout refused it, before the control plane read the workspace back.
+	if verb == "rm" && ws.Request == "" && ws.RemovalRefusal != "" && ws.State != string(workspace.StateDestroyed) {
+		return fmt.Errorf("workspace %s was not removed: %s", id, ws.RemovalRefusal)
+	}
+
 	words := map[string]string{"suspend": "Recorded a suspend of %s (%s); the control plane carries it out.",
 		"resume": "Recorded a resume of %s (%s); the control plane carries it out.",
 		"rm":     "Recorded the removal of %s (%s); the control plane destroys it."}[verb]
+	if verb == "rm" && ws.RemovalGuarded {
+		// THE READ IS ASKED AGAIN WHEN IT IS CARRIED OUT, its writes held (#1039): what the
+		// control plane recorded says so, never the flag this command was given.
+		words = "Recorded the removal of %s (%s); the control plane destroys it once its guest, its checkout " +
+			"frozen, still reports nothing unsaved, and refuses it otherwise."
+	}
 
 	return cl.settle(ctx, env, c, ws, want, words)
 }
@@ -339,6 +351,10 @@ func (c *client) await(ctx context.Context, id string, want workspace.State, tim
 			return ws, nil
 		case ws.State == workspace.StoreLostState:
 			return ws, fmt.Errorf("workspace %s is %s (%s), not %s", id, ws.State, ws.Storage, want)
+		case want == workspace.StateDestroyed && ws.Request == "" && ws.RemovalRefusal != "":
+			// REFUSED WHEN IT WAS CARRIED OUT (#1039): the checkout changed, or could not be
+			// read, after the removal was accepted, and the workspace goes on.
+			return ws, fmt.Errorf("workspace %s was not removed: %s", id, ws.RemovalRefusal)
 		case state == workspace.StateNeedsRecovery && want == workspace.StateDestroyed &&
 			workspace.Request(ws.Request) == workspace.RequestDestroy:
 			// A REMOVAL OF ONE THAT NEEDS RECOVERY, recorded and not yet carried out: the
@@ -402,6 +418,10 @@ func printWorkspace(out io.Writer, ws apiwire.WorkspaceResponse, asJSON bool) er
 	if line := workspace.DescribeClone(ws.Repository, ws.Ref, workspace.CloneState(ws.Clone),
 		ws.CloneRefusal); line != "" {
 		fmt.Fprintf(out, "  checkout:    %s\n", line)
+	}
+
+	if ws.RemovalRefusal != "" {
+		fmt.Fprintf(out, "  removal:     %s\n", ws.RemovalRefusal)
 	}
 	if ws.ForkedFrom != "" {
 		fmt.Fprintf(out, "  forked from: %s, on branch %s\n", ws.ForkedFrom, ws.Branch)

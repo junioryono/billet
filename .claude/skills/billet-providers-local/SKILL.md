@@ -51,6 +51,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **A create's clone is asked in the guest's metadata before its checkout is marked, of the repository the jail recorded, and what became of it is read from the guest's own service, never relayed (#1150).**
 - **A workspace's repository token is merged only after its fork is recorded proved unique and released, and before its guest is told its checkout (#1001).**
 - **A browser session is a workspace's restore without a workspace's data (#1022, `browserhost.go`).**
+- **A workspace's removal without discard freezes its checkout through its guest, pauses the VMM while the freeze is proved held, and only then stops it, or resumes it (#1039, `checkout.go`).**
 
 ### Tart: [references/tart.md](references/tart.md)
 

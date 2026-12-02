@@ -16,6 +16,7 @@ ledger-write-budget
 workspace-snapshots
 sealing-kms
 workspace-secrets
+workspace-checkout
 workspace-clone
 snapshot-start
 shared-node-queue-wait
@@ -64,6 +65,7 @@ docker-toolset-image
 | [The stale rollout that downgraded a control plane](stale-rollout-downgrade.md) | the day a real control plane was moved backwards by its own updater: the three defects that had to line up, what each guard should have said, and what an operator does to a host left that way |
 | [The ledger's write budget](ledger-write-budget.md) | what a renewal, a purchase and a placement cost against the ledger's one writer slot on both engines, on a laptop and then at the target fleet on server hardware with SQLite and a PostgreSQL on its own machine, each on network block storage and on NVMe; why a listener renews its leases in one commit a pass, and how placement stopped growing with the fleet squared |
 | [A sealing key held in AWS KMS](sealing-kms.md) | what billet's sealing did with a key-encryption key held in AWS KMS, under a role granted only Encrypt, Decrypt and GenerateDataKey on one key: the commands, a denied fourth action, the encryption context KMS accepts, a rotation out to a key file and back, and a backup from before a shred opening nothing once the key's deletion was pending |
+| [A workspace's checkout](workspace-checkout.md) | what reading a workspace's checkout and a removal bound to it did on a real ext4 and a real Firecracker host: git under FIFREEZE, a write blocked uninterruptibly until the thaw, and the read, the pause and the stop each measured, which sized the freeze's bounds (#1039) |
 | [Workspace secrets](workspace-secrets.md) | what GitHub answered the workspaces App's `metadata: read` token for the proof of who may declare a workspace secret: a repository's admin proved by the collaborator-permission endpoint, and an organisation's by nothing the App holds |
 | [A new workspace's clone](workspace-clone.md) | a create's clone of its repository on a real Firecracker host: a branch cloned in the guest at the head GitHub names, and a missing ref refused for it while its workspace ran on |
 | [Workspace snapshots](workspace-snapshots.md) | what Firecracker did when one warm guest was snapshotted and restored many times: millisecond restores, per-fork memory, VMGenID driver binding, differing kernel random samples and duplicated userspace RNG state, MMDS and logging order, clone networking, vsock and the clock across a snapshot, and the memory file under the jailer |

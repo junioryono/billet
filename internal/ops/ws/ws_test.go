@@ -100,6 +100,13 @@ type fakeEdge struct {
 	readState, readStorage string
 	readStates             []string
 	readRequest            string
+	// readRemovalRefusal is what a read answers the last removal's refusal with.
+	readRemovalRefusal string
+	// removalGuarded is whether a removal's answer says it is carried out only on a saved
+	// checkout.
+	removalGuarded bool
+	// removalRefusedAlready, when set, is the refusal a removal's answer already carries.
+	removalRefusedAlready string
 	// clientStatus, when set, is the status clientRefused answers with.
 	clientStatus int
 	deviceStatus int
@@ -221,6 +228,7 @@ func newFakeEdge(t *testing.T) *fakeEdge {
 		e.mu.Lock()
 		id, poll, pad := e.answerID, e.pollID, e.padRead
 		readState, readStorage, readRequest := e.readState, e.readStorage, e.readRequest
+		removalRefusal := e.readRemovalRefusal
 		if len(e.readStates) > 0 {
 			readState = e.readStates[0]
 			if len(e.readStates) > 1 {
@@ -249,14 +257,23 @@ func newFakeEdge(t *testing.T) *fakeEdge {
 			state = readState
 		}
 		writeJSON(w, http.StatusOK, apiwire.WorkspaceResponse{ID: id, Name: "feature-one", State: state,
-			Storage: readStorage, Request: readRequest})
+			Storage: readStorage, Request: readRequest, RemovalRefusal: removalRefusal})
 	})
 	mux.HandleFunc("DELETE /api/v1/workspaces/{id}", func(w http.ResponseWriter, r *http.Request) {
 		if !e.authorised(w, r) {
 			return
 		}
+		e.mu.Lock()
+		guarded, refusedAlready := e.removalGuarded, e.removalRefusedAlready
+		e.mu.Unlock()
+		if refusedAlready != "" {
+			writeJSON(w, http.StatusAccepted, apiwire.WorkspaceResponse{ID: r.PathValue("id"), Name: "feature-one",
+				State: "running", RemovalRefusal: refusedAlready})
+
+			return
+		}
 		writeJSON(w, http.StatusAccepted, apiwire.WorkspaceResponse{ID: r.PathValue("id"), Name: "feature-one",
-			State: "destroying", Request: "destroy"})
+			State: "destroying", Request: "destroy", RemovalGuarded: guarded})
 	})
 	mux.HandleFunc("POST /api/v1/workspaces", func(w http.ResponseWriter, r *http.Request) {
 		if !e.authorised(w, r) {
@@ -2610,6 +2627,35 @@ func TestARemovalEndedOnALostStoreIsShownAsWhatItIs(t *testing.T) {
 	}
 }
 
+// A REMOVAL REFUSED WHEN IT WAS CARRIED OUT ENDS ITS WAIT (#1039): the workspace runs on
+// with no request and the refusal on it, and the wait says so rather than waiting out its
+// bound.
+func TestAWaitForARemovalEndsOnItsRefusal(t *testing.T) {
+	t.Parallel()
+
+	e := newFakeEdge(t)
+	e.readStates = []string{string(workspace.StateRunning)}
+	e.readRemovalRefusal = "removal refused: when it was carried out, its checkout held work that is nowhere else"
+	out := &syncBuffer{}
+	env := testEnv(t, out, nil)
+	if err := saveCredentials(configDir(t, env), &credentials{Server: e.srv.URL, LoginID: "one",
+		AccessToken: "bat_first", AccessExpiresAt: time.Now().Add(time.Hour), RefreshToken: "brt_first"}); err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+
+	err := Run(t.Context(), env, []string{"rm", strings.Repeat("1", 32), "--wait", "--timeout", "1m"})
+	if err == nil || !strings.Contains(err.Error(), "was not removed") ||
+		!strings.Contains(err.Error(), "held work that is nowhere else") {
+		t.Fatalf("a refused removal's wait answered %v", err)
+	}
+
+	if took := time.Since(start); took > 30*time.Second {
+		t.Fatalf("a refused removal's wait took %s", took)
+	}
+}
+
 // A WAIT FOR A REMOVAL GOES ON THROUGH NEEDS_RECOVERY WHILE THE REMOVAL IS RECORDED: the
 // controller ends one that needs recovery, and the wait reports what it ended as.
 func TestAWaitForARemovalGoesOnWhileItIsPending(t *testing.T) {
@@ -2628,5 +2674,56 @@ func TestAWaitForARemovalGoesOnWhileItIsPending(t *testing.T) {
 	if err := Run(t.Context(), env, []string{"rm", strings.Repeat("1", 32), "--wait", "--timeout", "10s"}); err != nil ||
 		!strings.Contains(out.String(), "destroyed") {
 		t.Errorf("a wait for a pending removal of one needing recovery: %v, %q", err, out.String())
+	}
+}
+
+// WHAT A REMOVAL SAYS IS WHAT THE CONTROL PLANE RECORDED (#1039): a guarded one may still
+// be refused when it is carried out, and one recorded unguarded, asked without --discard of
+// a workspace with nothing to lose, is said to be destroyed.
+func TestARemovalSaysWhatWasRecorded(t *testing.T) {
+	t.Parallel()
+
+	for name, guarded := range map[string]bool{"guarded": true, "unguarded": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			e := newFakeEdge(t)
+			e.removalGuarded = guarded
+			out := &syncBuffer{}
+			env := testEnv(t, out, nil)
+			if err := saveCredentials(configDir(t, env), &credentials{Server: e.srv.URL, LoginID: "one",
+				AccessToken: "bat_first", AccessExpiresAt: time.Now().Add(time.Hour),
+				RefreshToken: "brt_first"}); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := Run(t.Context(), env, []string{"rm", strings.Repeat("1", 32)}); err != nil {
+				t.Fatalf("rm: %v", err)
+			}
+
+			if says := strings.Contains(out.String(), "refuses it otherwise"); says != guarded {
+				t.Fatalf("a removal recorded guarded %v said %q", guarded, out.String())
+			}
+		})
+	}
+}
+
+// A REMOVAL REFUSED BEFORE ITS ANSWER WAS WRITTEN IS SAID SO, never announced as recorded:
+// the workspace the answer names runs on with the refusal on it.
+func TestARemovalRefusedBeforeItsAnswerIsSaidSo(t *testing.T) {
+	t.Parallel()
+
+	e := newFakeEdge(t)
+	e.removalRefusedAlready = "removal refused: when it was carried out, its checkout held work that is nowhere else"
+	out := &syncBuffer{}
+	env := testEnv(t, out, nil)
+	if err := saveCredentials(configDir(t, env), &credentials{Server: e.srv.URL, LoginID: "one",
+		AccessToken: "bat_first", AccessExpiresAt: time.Now().Add(time.Hour), RefreshToken: "brt_first"}); err != nil {
+		t.Fatal(err)
+	}
+
+	err := Run(t.Context(), env, []string{"rm", strings.Repeat("1", 32)})
+	if err == nil || !strings.Contains(err.Error(), "was not removed") || strings.Contains(out.String(), "Recorded") {
+		t.Fatalf("a removal refused before its answer: %v, %q", err, out.String())
 	}
 }

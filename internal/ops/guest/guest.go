@@ -84,6 +84,8 @@ func Run(ctx context.Context, env cli.Env, args []string) error {
 			return flush(ctx, env, args[1:])
 		case "attach-serve":
 			return attachServe(ctx, env, args[1:])
+		case "checkout":
+			return checkout(ctx, env, args[1:])
 		case "clone":
 			return clone(ctx, env, args[1:])
 		case "browser":
@@ -103,7 +105,7 @@ func Run(ctx context.Context, env cli.Env, args []string) error {
 		}
 	}
 
-	return errors.New("usage: billet guest <monitor|flush|attach-serve|browser|clone|hold|home|model-credential|" +
+	return errors.New("usage: billet guest <monitor|flush|attach-serve|browser|checkout|clone|hold|home|model-credential|" +
 		"repository-token|secrets> [flags] (run inside a job's or a workspace's VM)")
 }
 

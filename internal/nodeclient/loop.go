@@ -1832,11 +1832,18 @@ func serve(ctx context.Context, c *Client, compute Compute, log *slog.Logger, op
 
 		// EVERYTHING ELSE WAITS FOR THE LAUNCHES AND DESTROYS IN FLIGHT, so it acts
 		// on the node as it would have when commands ran one at a time.
+		taken := time.Now()
+
 		if opts.inLine != nil {
 			opts.inLine(cmd.Kind)
 		}
 		launches.wait()
 		destroys.wait()
+
+		// A SAVE'S BOUND RUNS FROM WHEN THIS PROCESS TOOK IT, not from when it runs: what it
+		// waited behind the launches and destroys in flight is taken off it, so the stop its
+		// plane sends once the bound has passed is not held behind a save still running.
+		cmd = saveLeft(cmd, time.Since(taken))
 		if err := launches.failed(); err != nil {
 			return err
 		}
@@ -1848,6 +1855,27 @@ func serve(ctx context.Context, c *Client, compute Compute, log *slog.Logger, op
 			return err
 		}
 	}
+}
+
+// saveLeft is cmd with waited taken off its save's bound; a save whose bound passed while
+// it waited is marked spent (-1), which its runtime answers at once, touching nothing. Any
+// other command is cmd.
+func saveLeft(cmd nodeapi.Command, waited time.Duration) nodeapi.Command {
+	if cmd.Kind != nodeapi.CommandBrowserSave || cmd.Workspace == nil || cmd.Workspace.Browser == nil ||
+		cmd.Workspace.Browser.SaveWithin <= 0 {
+		return cmd
+	}
+
+	browser := *cmd.Workspace.Browser
+	if browser.SaveWithin -= waited.Milliseconds(); browser.SaveWithin <= 0 {
+		browser.SaveWithin = -1
+	}
+
+	ws := *cmd.Workspace
+	ws.Browser = &browser
+	cmd.Workspace = &ws
+
+	return cmd
 }
 
 // launchContext is what a launch runs under once it has begun: ctx's values
@@ -2040,7 +2068,8 @@ func executePolled(
 func finishedOnceBegun(kind nodeapi.CommandKind) bool {
 	switch kind {
 	case nodeapi.CommandGoldenBuild, nodeapi.CommandWorkspaceLaunch, nodeapi.CommandWorkspaceResume,
-		nodeapi.CommandWorkspaceFork, nodeapi.CommandWorkspaceSuspend, nodeapi.CommandBrowserLaunch:
+		nodeapi.CommandWorkspaceFork, nodeapi.CommandWorkspaceSuspend, nodeapi.CommandBrowserLaunch,
+		nodeapi.CommandBrowserSave:
 		return true
 	default:
 		return false
@@ -2083,6 +2112,11 @@ func execute(
 			// SECRETS ONLY ON THE WIRE THAT CARRIES THEM (#1008), for the same reason.
 			res.Error = fmt.Sprintf("command %q delivers secrets to a workspace, which needs protocol %d, and "+
 				"this registration negotiated %d", cmd.Kind, nodeapi.VersionWorkspaceSecrets, negotiated)
+		case cmd.Kind == nodeapi.CommandWorkspaceDestroySaved && negotiated < nodeapi.VersionWorkspaceCheckout:
+			// A REMOVAL ON A SAVED CHECKOUT ONLY ON THE WIRE THAT CARRIES IT (#1039): its
+			// answer carries what a plane below it cannot read.
+			res.Error = fmt.Sprintf("command %q needs protocol %d, and this registration negotiated %d",
+				cmd.Kind, nodeapi.VersionWorkspaceCheckout, negotiated)
 		case (cmd.Kind == nodeapi.CommandWorkspaceClone || cmd.Workspace.Clone != nil) &&
 			negotiated < nodeapi.VersionWorkspaceClone:
 			// A CLONE, AND WHAT BECAME OF ONE, ONLY ON THE WIRE THAT CARRIES THEM (#1150): a
@@ -2094,6 +2128,12 @@ func execute(
 			// never sends one, and its answer would carry what that plane cannot read.
 			res.Error = fmt.Sprintf("command %q needs protocol %d, and this registration negotiated %d",
 				cmd.Kind, nodeapi.VersionBrowserSessions, negotiated)
+		case (cmd.Kind == nodeapi.CommandBrowserSave || (cmd.Workspace.Browser != nil &&
+			cmd.Workspace.Browser.Profile != nil)) && negotiated < nodeapi.VersionBrowserContexts:
+			// A CONTEXT ONLY ON THE WIRE THAT CARRIES IT (#1023): a plane below it never sends
+			// a save or a profile, and the answer would carry what that plane cannot read.
+			res.Error = fmt.Sprintf("command %q carries a browser context, which needs protocol %d, and this "+
+				"registration negotiated %d", cmd.Kind, nodeapi.VersionBrowserContexts, negotiated)
 		default:
 			out := runner.WorkspaceCommand(ctx, cmd.Kind, *cmd.Workspace, draining)
 			out.ID = cmd.ID
