@@ -985,8 +985,9 @@ func TestASpoolMarkerIsReadAsANodeNameOrNotAtAll(t *testing.T) {
 
 	marker := filepath.Join(dir, spoolNameFile)
 
+	// A LINK TO A FILE HOLDING THE VERY NAME: only refusing the link keeps it from being read.
 	secret := filepath.Join(root, "secret")
-	if err := os.WriteFile(secret, []byte("a secret"), 0o600); err != nil {
+	if err := os.WriteFile(secret, []byte("the-old-name"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -994,8 +995,8 @@ func TestASpoolMarkerIsReadAsANodeNameOrNotAtAll(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if got, err := nameOfSpools(dir); err == nil && got != "(unrecorded)" {
-		t.Errorf("a marker that is a link read as %q, want it refused or unrecorded", got)
+	if got, err := nameOfSpools(dir); err != nil || got != "(unrecorded)" {
+		t.Errorf("a marker that is a link read as %q, %v; want unrecorded", got, err)
 	}
 
 	if err := os.Remove(marker); err != nil {

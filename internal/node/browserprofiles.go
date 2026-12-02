@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/durablefile"
 	"github.com/junioryono/billet/internal/guestbrowser"
 	"github.com/junioryono/billet/internal/nodeapi"
@@ -85,6 +86,10 @@ func (r *Runner) ensureProfiles() error {
 	// THE NAME BESIDE ITS SPOOLS, which a host renamed reads to say whose they are: installed
 	// whole or not at all, once, and BEST EFFORT, since what it serves is a warning and never a
 	// save or a push.
+	if _, err := os.Lstat(filepath.Join(r.profiles, spoolNameFile)); !errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+
 	_, err := (durablefile.Installer{}).InstallNew(r.profiles, spoolNameFile, 0o600, func(w io.Writer) error {
 		_, err := io.WriteString(w, r.node)
 
@@ -478,32 +483,32 @@ func (r *Runner) noteOtherNamesSpools() {
 			r.log.Warn("could not read another node name's browser profiles", "directory", dir, "error", err)
 
 			continue
-		case len(held) == 0 || (len(held) == 1 && held[0].Name() == spoolNameFile):
-			continue
 		}
 
-		// ONCE A PROCESS A DIRECTORY, named by the node name its marker says.
-		if _, said := r.notedSpools.Load(dir); said {
-			continue
-		}
-
-		name, err := nameOfSpools(dir)
-		if err != nil {
-			// A MARKER THAT COULD NOT BE READ IS ASKED AGAIN at the next sweep.
-			r.log.Warn("could not read the node name another name's browser profiles were kept under",
-				"directory", dir, "error", err)
-
-			continue
-		}
-
-		r.notedSpools.Store(dir, true)
-
+		// SPOOLS ALONE ARE SAID: a profile, or one an earlier process was staging.
 		spools := 0
 
 		for _, e := range held {
-			if e.Name() != spoolNameFile {
+			if e.Type().IsRegular() && (spoolName.MatchString(e.Name()) || durablefile.IsStagingName(e.Name())) {
 				spools++
 			}
+		}
+
+		if spools == 0 {
+			continue
+		}
+
+		// A NAME THAT COULD NOT BE READ HIDES NOTHING: the spools are said all the same, and
+		// the name is asked again at every sweep.
+		name, err := nameOfSpools(dir)
+		if err != nil {
+			name = "(could not be read: " + err.Error() + ")"
+		}
+
+		// ONCE A PROCESS A DIRECTORY AND A NAME, swapped in one step: a marker mended since,
+		// or read at last, is said once more by its name, and two sweeps at once say it once.
+		if said, ok := r.notedSpools.Swap(dir, name); ok && said == name {
+			continue
 		}
 
 		r.log.Warn("browser profiles another node name wrote are kept on this host, and no sweep of this "+
@@ -513,11 +518,24 @@ func (r *Runner) noteOtherNamesSpools() {
 }
 
 // nameOfSpools is the node name recorded in spool directory dir, or "(unrecorded)" when no
-// marker is there or it names no node whose directory dir is. READ AS A REGULAR FILE ONLY, no
-// link followed and no FIFO waited on, and no more than a name holds: what is logged is a
-// node name and never another file's contents.
+// marker is there, it is no regular file, or it holds no node name whose directory dir is.
+// NOTHING BUT A REGULAR FILE IS OPENED, no link followed and no device or FIFO touched, and no
+// more is read than a name holds: what is logged is a node name and never another file's.
 func nameOfSpools(dir string) (string, error) {
-	f, _, err := regularfile.Open(filepath.Join(dir, spoolNameFile), regularfile.Options{NoFollow: true})
+	marker := filepath.Join(dir, spoolNameFile)
+
+	info, err := os.Lstat(marker)
+
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return "(unrecorded)", nil
+	case err != nil:
+		return "", err
+	case !info.Mode().IsRegular():
+		return "(unrecorded)", nil
+	}
+
+	f, _, err := regularfile.Open(marker, regularfile.Options{NoFollow: true})
 
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
@@ -533,7 +551,8 @@ func nameOfSpools(dir string) (string, error) {
 		return "", err
 	}
 
-	if spoolDirOf(string(name)) != filepath.Base(dir) {
+	// A NODE NAME AND THIS DIRECTORY'S, or none: no other bytes are said.
+	if config.ValidateNodeName("node.name", string(name)) != nil || spoolDirOf(string(name)) != filepath.Base(dir) {
 		return "(unrecorded)", nil
 	}
 
