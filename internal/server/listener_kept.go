@@ -40,13 +40,9 @@ type keptBook struct {
 // loadKept reads the tier's kept assignments once, which is how a restart or a promoted
 // standby honours those an earlier process kept. A read that fails is said and tried
 // again on the next use.
-func (l *Listener) loadKept(ctx context.Context) bool {
-	if l.kept.loaded {
-		return true
-	}
-
-	if l.alloc == nil {
-		return false
+func (l *Listener) loadKept(ctx context.Context) {
+	if l.kept.loaded || l.alloc == nil {
+		return
 	}
 
 	rows, err := l.alloc.KeptAssignments(ctx, l.tier)
@@ -54,12 +50,10 @@ func (l *Listener) loadKept(ctx context.Context) bool {
 		l.log.Warn("could not read this tier's kept assignments; none buys out of turn until they "+
 			"are read", "tier", l.tier, "error", err)
 
-		return false
+		return
 	}
 
 	l.kept.rows, l.kept.loaded = rows, true
-
-	return true
 }
 
 // keepAssignments records the direct assignments of a message before it is

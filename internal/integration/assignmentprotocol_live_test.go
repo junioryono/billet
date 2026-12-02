@@ -271,7 +271,28 @@ func (p *protocolProbe) elapsed() string { return time.Since(p.start).Round(time
 func (p *protocolProbe) open() {
 	p.t.Helper()
 
-	session, err := p.client.Session(probeCtx(p.t), p.set.ID, envOr("BILLET_LIVE_OWNER", "billet-measure"))
+	// A SESSION GITHUB OPENS THAT CANNOT BE POLLED IS OPENED AGAIN, as billet's own
+	// openSession does: the broker handed those out within the 03:00 UTC hour on several
+	// days (#943), and one stopped a U9 run at 03:02 on 2026-12-02.
+	var (
+		session server.Session
+		err     error
+	)
+
+	for range 10 {
+		session, err = p.client.Session(probeCtx(p.t), p.set.ID, envOr("BILLET_LIVE_OWNER", "billet-measure"))
+		if !errors.Is(err, server.ErrSessionUnusable) {
+			break
+		}
+
+		p.record(protocolEvent{Error: fmt.Sprintf("open the message session: %v; opening another", err)})
+
+		select {
+		case <-time.After(30 * time.Second):
+		case <-p.t.Context().Done():
+		}
+	}
+
 	if err != nil {
 		p.t.Fatalf("open the message session: %v", err)
 	}
@@ -774,8 +795,25 @@ func (p *protocolProbe) measureU9() {
 		}
 	}
 
-	acted := false
+	// A LATE RUNNER STARTS ON ITS OWN TIMER, beside the poll: a long poll holds for up
+	// to a minute, and a runner started when it returned measured nothing at the delay
+	// asked for (2026-12-02, a 4m30s run whose runner started at 5m01s).
+	runnerStarted := make(chan string, 1)
+	if variant == "late" {
+		timer := time.AfterFunc(time.Until(assignedAt.Add(p.actAfter(variant, after))), func() {
+			runnerStarted <- p.startRunnerNow(image)
+		})
+		defer timer.Stop()
+	}
+
+	acted := variant == "late"
 	act := func() {
+		select {
+		case started := <-runnerStarted:
+			timeline = append(timeline, fmt.Sprintf("%s %s", time.Since(assignedAt).Round(time.Second), started))
+		default:
+		}
+
 		if acted || time.Since(assignedAt) < p.actAfter(variant, after) {
 			return
 		}
@@ -792,13 +830,9 @@ func (p *protocolProbe) measureU9() {
 			p.mu.Lock()
 			p.session = nil
 			p.mu.Unlock()
-			timeline = append(timeline, at+" abandoned the session")
-			timeline = append(timeline, p.reopenAfterAbandon(assignedAt))
+			timeline = append(timeline, at+" abandoned the session", p.reopenAfterAbandon(assignedAt))
 		case "delete":
 			timeline = append(timeline, at+" "+p.deleteAndRecreate(durationOr("BILLET_LIVE_U9_GONE", time.Minute)))
-		case "late":
-			p.startRunner(image)
-			timeline = append(timeline, at+" started a runner")
 		}
 
 		p.mu.Lock()
@@ -816,6 +850,31 @@ func (p *protocolProbe) measureU9() {
 	}
 
 	p.find("u9_timeline", timeline)
+}
+
+// startRunnerNow is startRunner for a goroutine of the probe's own, which says what
+// happened rather than failing the test from off its goroutine.
+func (p *protocolProbe) startRunnerNow(image string) string {
+	name := fmt.Sprintf("%s-runner-%d", p.set.Name, time.Now().Unix())
+
+	jit, err := p.client.JITConfig(probeCtx(p.t), p.set.ID, name, "")
+	if err != nil {
+		return fmt.Sprintf("could not generate a runner registration: %v", err)
+	}
+
+	out, err := exec.CommandContext(p.t.Context(), "docker", "run", "-d", "--name", name, image,
+		"./run.sh", "--jitconfig", jit.Config()).CombinedOutput()
+	if err != nil {
+		return fmt.Sprintf("could not start the runner container: %v: %s", err, out)
+	}
+
+	p.mu.Lock()
+	p.runners = append(p.runners, name)
+	p.mu.Unlock()
+
+	p.record(protocolEvent{Error: "started runner " + name})
+
+	return "started runner " + name
 }
 
 // actAfter is when, after the first assignment, a U9 variant acts: a late runner

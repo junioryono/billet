@@ -1062,11 +1062,12 @@ func dropRemoteOnlyTiers(doc *jobtrace.Fleet, trace *Trace) ([]string, int) {
 	doc.Tiers = kept
 
 	arrivals := trace.Arrivals[:0:0]
-	for _, a := range trace.Arrivals {
-		if remote[a.Tier] {
+	for i := range trace.Arrivals {
+		if remote[trace.Arrivals[i].Tier] {
 			continue
 		}
 
+		a := trace.Arrivals[i]
 		a.Seq = int64(len(arrivals) + 1)
 		arrivals = append(arrivals, a)
 	}
