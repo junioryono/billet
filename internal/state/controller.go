@@ -297,6 +297,11 @@ func (db *DB) ClaimController(
 	return ControllerClaim{Holder: holder, Epoch: epoch}, nil
 }
 
+// ClaimedEpoch is the controller generation this process claimed, 0 before it claimed
+// one: above every epoch an earlier controller held, so what it numbers by it comes
+// after everything they numbered (#1008).
+func (db *DB) ClaimedEpoch() int64 { return db.claimedEpoch.Load() }
+
 // AwaitController waits until this process can become the deployment's
 // controller, and then becomes it.
 //

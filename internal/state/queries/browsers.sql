@@ -1,5 +1,5 @@
 -- Browser sessions: an application's run of a browser, a fork of a browser golden its
--- compute lease runs (migration 100, #1022).
+-- compute lease runs (migration 101, #1022).
 
 -- name: InsertBrowserSession :exec
 INSERT INTO browser_sessions

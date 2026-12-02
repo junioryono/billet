@@ -274,6 +274,40 @@ type Workspace struct {
 	// TokenRefusal is why its running VMM has no repository token, empty when none was
 	// refused (migration 97, #1001).
 	TokenRefusal TokenRefusal
+	// SecretsRefusal is why its running VMM holds none of its secrets, empty when a set
+	// was applied or none was sent (migration 100, #1008).
+	SecretsRefusal SecretsRefusal
+}
+
+// SecretsRefusal is why a running workspace holds none of its secrets (#1008): a closed
+// set of reasons, never a value or a name. The zero value is no refusal.
+type SecretsRefusal string
+
+const (
+	// SecretsGoldenPredates is a guest whose golden was built from an image that
+	// predates the receiver of secrets, which is given none.
+	SecretsGoldenPredates SecretsRefusal = "golden_predates"
+	// SecretsRefusedWhole is a union the rules refuse whole (past its size, its count
+	// or the environment's bound), delivered as the empty set.
+	SecretsRefusedWhole SecretsRefusal = "refused_whole"
+)
+
+// Valid reports whether r is one of the reasons.
+func (r SecretsRefusal) Valid() bool { return r == SecretsGoldenPredates || r == SecretsRefusedWhole }
+
+// Describe is how a refusal is shown to the owner and an operator, naming the
+// workspace's golden, or "" for none.
+func (r SecretsRefusal) Describe(golden string) string {
+	switch r {
+	case SecretsGoldenPredates:
+		return "secrets not delivered: the golden " + golden + " predates them; rebuild it from a newer image " +
+			"and start the workspace from the new golden"
+	case SecretsRefusedWhole:
+		return "secrets not delivered: together they are past what a workspace receives (its size, its count " +
+			"or its environment's bound)"
+	}
+
+	return ""
 }
 
 // TokenRefusal is why a running workspace was given no repository token (#1001): a

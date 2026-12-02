@@ -152,6 +152,10 @@ func printWorkspace(out io.Writer, ws workspace.Workspace, computes []workspace.
 		fmt.Fprintf(out, "  repository token: none: %s\n", why)
 	}
 
+	if why := ws.SecretsRefusal.Describe(ws.GoldenID); why != "" {
+		fmt.Fprintf(out, "  secrets:     %s\n", why)
+	}
+
 	if ws.ForkedFrom != "" {
 		fmt.Fprintf(out, "  forked from: %s, on branch %s\n", ws.ForkedFrom, ws.Branch)
 	}

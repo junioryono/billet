@@ -1,4 +1,4 @@
--- migration 100: browser sessions
+-- migration 101: browser sessions
 --
 -- APPLICATION BROWSER SESSIONS (#1022): an application's run of a browser, a fork of a
 -- browser golden in a network namespace of its own, started from nothing kept (#1023's

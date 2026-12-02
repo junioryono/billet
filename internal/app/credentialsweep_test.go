@@ -18,6 +18,7 @@ import (
 	"github.com/junioryono/billet/internal/provider"
 	"github.com/junioryono/billet/internal/provider/codebuild"
 	"github.com/junioryono/billet/internal/state"
+	"github.com/junioryono/billet/internal/state/ledgertest"
 )
 
 // fakeParameterStore is a Parameter Store that lists one level under a path and
@@ -151,7 +152,7 @@ func sweepTestTier() config.Tier {
 // built. Both passes are recorded, the failing one with its reason, and the pass on
 // the first path is not skipped because the second failed.
 func TestTheControllerSweepRecordsEveryPathAndContinuesPastAFailingOne(t *testing.T) {
-	db, err := state.Open(t.Context(), t.TempDir())
+	db, err := state.Open(t.Context(), ledgertest.Dir(t))
 	if err != nil {
 		t.Fatalf("state.Open: %v", err)
 	}

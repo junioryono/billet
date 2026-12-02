@@ -133,6 +133,9 @@ type Controller struct {
 	// previewOrigin is each preview port's URL, nil when the edge serves no previews.
 	previewOrigin func(port uint16, workspace string) string
 
+	// secrets opens each workspace's secrets, nil for a controller that delivers none.
+	secrets SecretSets
+
 	// tokens is every workspace compute's repository tokens, by compute id, and
 	// revoking the tokens whose revocation GitHub did not confirm (tokens.go). Only the
 	// pass reads or writes them, and passes are serial.

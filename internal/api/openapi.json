@@ -773,6 +773,10 @@
           "requested_by": {
             "type": "string"
           },
+          "secrets_refusal": {
+            "description": "SecretsRefusal says why its running VMM holds none of its secrets, so its application finds them missing: its golden predates the receiver, naming the golden to rebuild, or together they are past what a workspace receives (#1008). Empty when a set was applied or none was sent.",
+            "type": "string"
+          },
           "state": {
             "description": "State is creating, running, suspending, suspended, resuming, destroying, destroyed, failed or needs_recovery, or store_lost for one whose destroy ended without discarding its checkout, because an operator acknowledged its store lost (#1085): it is never shown destroyed.",
             "type": "string"
@@ -805,6 +809,7 @@
           "request",
           "requested_at",
           "requested_by",
+          "secrets_refusal",
           "state",
           "storage",
           "token_refusal",

@@ -793,14 +793,28 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 		return nil
 	}
 
+	// ITS SECRETS RIDE ITS TOKEN (#1008): the set when GitHub proved the owner and a token
+	// goes with it, the empty set when the start goes ahead without one, and the start
+	// waits when the set cannot be made now.
+	proved := deliveries.Has(nodeapi.DeliveryRepositoryToken)
+
+	secrets, ready := c.secretsDelivery(ctx, ws, target, c.tokensOf(cmp.ID), proved)
+	if !ready {
+		return nil
+	}
+
+	if secrets != nil {
+		deliveries = append(deliveries, *secrets)
+	}
+
 	body.Deliveries = deliveries
 
-	started, err := c.Launch(ctx, cmp, kind, body)
+	res, started, err := c.Computes.Start(ctx, cmp, kind, body)
 	if err != nil || !started {
 		return err
 	}
 
-	c.startedWithToken(ctx, ws, cmp, deliveries)
+	c.startedWithToken(ctx, ws, cmp, deliveries, res)
 
 	current, err := c.alloc.Workspace(ctx, ws.ID)
 	if err != nil {

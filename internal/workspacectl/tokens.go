@@ -100,6 +100,24 @@ type computeTokens struct {
 	refused bool
 	refusal workspace.TokenRefusal
 	known   bool
+	// secretsSequence numbers the sets of secrets this process sent the compute, under
+	// its claim's epoch; secretsCleared says the guest is proved to hold none, so a
+	// refused owner's are removed once, and false for a guest this process has not heard
+	// from, which may hold some; secretsUnreceived says its guest runs no receiver, and
+	// was said so; withdrawAt is when a removal that failed is asked again (#1008).
+	secretsSequence   int64
+	secretsCleared    bool
+	secretsUnreceived bool
+	withdrawAt        time.Time
+	// secretsRefusedWhole says the last set made for the compute was the empty set in
+	// place of a union the rules refuse whole, which its owner is shown.
+	secretsRefusedWhole bool
+	// withdrawOwed says a refusal of the owner owes its guest the empty set: cleared only
+	// once the guest is proved cleared or GitHub proves the owner again, never by an
+	// answer GitHub did not give (#1008).
+	withdrawOwed bool
+	// seeded says withdrawOwed was read from the ledger's record of a refusal once.
+	seeded bool
 }
 
 // pendingRevocation is a token GitHub has not confirmed revoked, asked again at
@@ -267,17 +285,37 @@ func tokenDelivery(tok github.RepositoryToken) nodeapi.WorkspaceDelivery {
 // would otherwise reach a log, an error or the ledger through the controller.
 func scrubbed(text string, deliveries nodeapi.WorkspaceDeliveries) string {
 	for _, d := range deliveries {
-		if d.Token == nil {
-			continue
+		if d.Token != nil {
+			if bearer := d.Token.Reveal(); bearer != "" {
+				text = strings.ReplaceAll(text, bearer, "[redacted]")
+			}
 		}
 
-		if bearer := d.Token.Reveal(); bearer != "" {
-			text = strings.ReplaceAll(text, bearer, "[redacted]")
+		// A SECRET'S VALUE TOO, defence in depth: a node composes its own words, and a value
+		// too short to tell from them is left, since replacing it would garble the text. The
+		// longest first, so one that holds another is never cut by the shorter's replacement.
+		if d.Secrets != nil {
+			var values []string
+
+			for _, e := range d.Secrets.Entries {
+				if e.Value != nil && len(*e.Value) >= minScrubbed {
+					values = append(values, string(*e.Value))
+				}
+			}
+
+			slices.SortFunc(values, func(a, b string) int { return len(b) - len(a) })
+
+			for _, v := range values {
+				text = strings.ReplaceAll(text, v, "[redacted]")
+			}
 		}
 	}
 
 	return text
 }
+
+// minScrubbed is the shortest value scrubbed from a node's words.
+const minScrubbed = 8
 
 // refusalOf is GitHub's definite refusal err carries, or "" for none: anything else,
 // a scope mismatch included, is could-not-tell.
@@ -383,6 +421,19 @@ func (c *Controller) recordRefusal(ctx context.Context, ws workspace.Workspace, 
 
 	if err := c.alloc.SetWorkspaceTokenRefusal(ctx, ws.ID, why); err != nil {
 		c.log.Warn("could not record why a workspace has no repository token; it is written again next pass",
+			"workspace", ws.ID, "error", err)
+	}
+}
+
+// recordSecretsRefusal records why ws holds none of its secrets, or clears it, when the
+// ledger says otherwise: best effort, as recordRefusal is.
+func (c *Controller) recordSecretsRefusal(ctx context.Context, ws workspace.Workspace, why workspace.SecretsRefusal) {
+	if ws.SecretsRefusal == why {
+		return
+	}
+
+	if err := c.alloc.SetWorkspaceSecretsRefusal(ctx, ws.ID, why); err != nil {
+		c.log.Warn("could not record why a workspace holds none of its secrets; it is written again next time",
 			"workspace", ws.ID, "error", err)
 	}
 }
@@ -644,22 +695,56 @@ func (c *Controller) startToken(ctx context.Context, ws workspace.Workspace, cmp
 	}
 }
 
-// startedWithToken records that a start carrying deliveries was answered OK: its token
-// is in the guest, and its workspace runs with one.
+// startedWithToken records that a start carrying deliveries was answered OK with res:
+// its token is in the guest, and its workspace runs with one, and its secrets are
+// recorded as the answer says.
 func (c *Controller) startedWithToken(ctx context.Context, ws workspace.Workspace, cmp workspace.Compute,
-	deliveries nodeapi.WorkspaceDeliveries,
+	deliveries nodeapi.WorkspaceDeliveries, res *nodeapi.WorkspaceResult,
 ) {
 	if len(deliveries) == 0 {
 		return
 	}
 
 	st := c.tokensOf(cmp.ID)
-	if n := len(st.live); n > 0 && st.live[n-1].tok.Bearer() == deliveries[0].Token.Reveal() {
-		st.live[n-1].delivered = true
+	c.secretsDelivered(ctx, ws, cmp, st, deliveries, res)
+
+	for _, d := range deliveries {
+		if d.Kind != nodeapi.DeliveryRepositoryToken || d.Token == nil {
+			continue
+		}
+
+		if n := len(st.live); n > 0 && st.live[n-1].tok.Bearer() == d.Token.Reveal() {
+			st.live[n-1].delivered = true
+		}
+
+		st.refused, st.refusal, st.known = false, "", true
+		c.recordRefusal(ctx, ws, "")
+	}
+}
+
+// deliver hands a running workspace's guest what deliveries carry, bounded.
+func (c *Controller) deliver(ctx context.Context, ws workspace.Workspace, cmp workspace.Compute,
+	deliveries nodeapi.WorkspaceDeliveries,
+) (nodeapi.CommandResult, error) {
+	deliverCtx, cancel := context.WithTimeout(ctx, tokenDeliverBound)
+	defer cancel()
+
+	res, _, err := c.Ask(deliverCtx, cmp.Node, nodeapi.CommandWorkspaceDeliver, nodeapi.WorkspaceCommand{
+		Compute: cmp.ID, Provider: cmp.Provider, Workspace: ws.ID, Repository: ws.Repository,
+		Deliveries: deliveries,
+	}, nodeplane.WorkspaceDispatch{Provider: cmp.Provider, MinWire: deliveryWire(deliveries)})
+
+	return res, err
+}
+
+// deliveryWire is the oldest wire a command carrying deliveries goes to: the token's,
+// and the secrets' for one that carries a set.
+func deliveryWire(deliveries nodeapi.WorkspaceDeliveries) int {
+	if deliveries.Has(nodeapi.DeliveryWorkspaceSecrets) {
+		return nodeapi.VersionWorkspaceSecrets
 	}
 
-	st.refused, st.refusal, st.known = false, "", true
-	c.recordRefusal(ctx, ws, "")
+	return nodeapi.VersionRepositoryToken
 }
 
 // renewTokens carries every workspace compute's tokens one step further. It first
@@ -779,9 +864,32 @@ func (c *Controller) renewToken(ctx context.Context, cmp workspace.Compute) erro
 		c.recordRefusal(ctx, ws, st.refusal)
 	}
 
+	// A RUNNING GUEST ON A NODE A VERSION OR TWO BEHIND IS STILL RENEWED, its token alone: a
+	// set goes only to a node at the secrets' wire (secretsDelivery), and a fork proved by
+	// an older one records no receiver anyway.
 	target, ok := c.wire.WorkspaceTargetOf(cmp.Node)
 	if !ok || target.Wire < nodeapi.VersionRepositoryToken {
 		return nil
+	}
+
+	// A REFUSAL THE LEDGER RECORDS IS OWED ITS REMOVAL BY A CONTROLLER THAT STARTED SINCE,
+	// which knows nothing of its own of what the guest holds: it is cleared only by GitHub
+	// proving the owner again or the guest proved cleared.
+	if !st.seeded {
+		st.seeded = true
+
+		if ws.TokenRefusal != "" {
+			st.withdrawOwed = true
+		}
+	}
+
+	// AN OWNER GITHUB'S LATEST WORD REFUSED KEEPS NO SECRETS (#1008): removed until its
+	// guest is proved cleared, at a pace of its own, whatever GitHub answers meanwhile short
+	// of proving the owner again.
+	if st.refused || st.withdrawOwed {
+		if err := c.withdrawSecrets(ctx, ws, cmp, target, st); err != nil {
+			return err
+		}
 	}
 
 	now := c.now()
@@ -802,7 +910,12 @@ func (c *Controller) renewToken(ctx context.Context, cmp workspace.Compute) erro
 
 	if !has || !now.Before(newest.tok.RenewBy()) {
 		next, outcome := c.mint(ctx, ws, cmp, st)
-		if outcome != mintMinted {
+
+		switch outcome {
+		case mintMinted:
+		case mintRefused:
+			return c.withdrawSecrets(ctx, ws, cmp, target, st)
+		default:
 			return nil
 		}
 
@@ -830,15 +943,15 @@ func (c *Controller) renewToken(ctx context.Context, cmp workspace.Compute) erro
 		return fmt.Errorf("deliver %s's repository token: %w", ws.ID, err)
 	}
 
+	// THE SECRETS RIDE THE TOKEN (#1008): GitHub proved the owner may write when this token
+	// was minted, within its renewal period, so the set goes with it; a set that cannot be
+	// made now leaves the token to go alone, and the guest keeps the set it holds.
 	deliveries := nodeapi.WorkspaceDeliveries{tokenDelivery(tok)}
-	deliverCtx, cancel := context.WithTimeout(ctx, tokenDeliverBound)
-	res, _, err := c.Ask(deliverCtx, cmp.Node, nodeapi.CommandWorkspaceDeliver, nodeapi.WorkspaceCommand{
-		Compute: cmp.ID, Provider: cmp.Provider, Workspace: ws.ID, Repository: ws.Repository,
-		Deliveries: deliveries,
-	}, nodeplane.WorkspaceDispatch{Provider: cmp.Provider, MinWire: nodeapi.VersionRepositoryToken})
+	if d, ready := c.secretsDelivery(ctx, ws, target, st, true); ready && d != nil {
+		deliveries = append(deliveries, *d)
+	}
 
-	cancel()
-
+	res, err := c.deliver(ctx, ws, cmp, deliveries)
 	if err == nil && !res.OK {
 		err = errors.New(scrubbed(res.Error, deliveries))
 	}
@@ -885,6 +998,11 @@ func (c *Controller) renewToken(ctx context.Context, cmp workspace.Compute) erro
 	st.refused, st.refusal, st.known = false, "", true
 	st.retryAt, st.failures = time.Time{}, 0
 	c.recordRefusal(ctx, ws, "")
+	c.secretsDelivered(ctx, ws, cmp, st, deliveries, res.Workspace)
+
+	// THE OWNER PROVED AGAIN: nothing is owed, whether a set rode with the token or the
+	// guest keeps the one it holds.
+	st.withdrawOwed = false
 
 	return nil
 }

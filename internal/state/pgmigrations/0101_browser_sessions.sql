@@ -1,6 +1,6 @@
--- migration 100: browser sessions
+-- migration 101: browser sessions
 --
--- The twin of internal/state/migrations/0100_browser_sessions.sql; the reasoning is there.
+-- The twin of internal/state/migrations/0101_browser_sessions.sql; the reasoning is there.
 --
 -- Everything between the markers below is PUBLISHED BYTES; the prose is not.
 -- Reformat one tab and every ledger that applied this migration refuses to open.

@@ -14,12 +14,13 @@ import (
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/retirement"
 	"github.com/junioryono/billet/internal/state"
+	"github.com/junioryono/billet/internal/state/ledgertest"
 )
 
 // EACH LEDGER MODE IS THE OPEN ITS NAME SAYS, told apart by what each does: on a
 // state directory with no ledger the decision read answers ErrNoLedgerYet and
 // the report state.ErrNoLedger, neither creating one; the operator open
-// creates and migrates one and, holding no directory lock, admits a second
+// migrates the ledger it finds and, holding no directory lock, admits a second
 // operator beside it where the control plane's or the maintenance open would
 // be refused; the report's handle refuses to write. And OpenLedgerWith takes
 // only the report, with the caller's connection string rather than the
@@ -59,12 +60,26 @@ func TestEachLedgerModeIsTheOpenItsNameSays(t *testing.T) {
 		t.Fatalf("the decision read or the report created a ledger: %v", err)
 	}
 
+	// A LEDGER ONE MIGRATION BEHIND, not the empty directory: the operator open
+	// migrates what it finds, and migrating one version proves that without the
+	// whole set inside the production startup budget (#1130). Creating a ledger
+	// from empty is internal/state's to prove.
+	ledgertest.SeedOneBehind(t, dir)
+
 	first, err := OpenLedger(t.Context(), cfg, LedgerOperator)
 	if err != nil {
-		t.Fatalf("the operator open of an empty directory: %v", err)
+		t.Fatalf("the operator open of a ledger one migration behind: %v", err)
 	}
 
 	t.Cleanup(func() { _ = first.Close() })
+
+	latest := state.LatestSchemaVersion()
+
+	moved, ok := errors.AsType[*state.SchemaMoved](first.UnclaimedMove())
+	if !ok || moved.From != latest-1 || moved.To != latest || moved.Unknown {
+		t.Errorf("the operator open reports %v, want the move {%d, %d}: it did not migrate the ledger it found",
+			first.UnclaimedMove(), latest-1, latest)
+	}
 
 	// A SECOND OPERATOR BESIDE THE FIRST: the operator open proceeds without the
 	// directory lock another holds, which the control plane's open and the

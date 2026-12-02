@@ -444,7 +444,82 @@ const (
 	MaxFileValue = 1 << 20
 	// MaxUnion is everything one workspace receives together.
 	MaxUnion = 4 << 20
+	// MaxEntries is how many names one workspace receives together, whatever their
+	// sizes, counted after precedence.
+	MaxEntries = 1024
+	// MaxEnvironment is one workspace's environment values together, each counted as
+	// NAME=value and its terminator, as an exec's environment holds it: Linux refuses an
+	// exec whose environment passes a quarter of the stack limit (2 MiB at the default
+	// 8 MiB), so a larger one would break every exec in the workspace, and the rest of
+	// that room is a process's own (ADR-043, stage 4).
+	MaxEnvironment = 256 << 10
 )
+
+// Delivered is one secret of a set a workspace is delivered: its target, its name or
+// declared path, and its value.
+type Delivered struct {
+	Target TargetKind
+	Name   string
+	Value  Value
+}
+
+// CheckDelivered is the one check of a whole delivered set, which the wire, the plane
+// and the guest each make: every target one a declaration may name (a path that needs
+// confirming was confirmed when it was declared, which a set carries no word of), no
+// target named twice, each value within its bound, and the set within MaxEntries,
+// MaxUnion and MaxEnvironment. Its words name a secret by its place, never by its value.
+func CheckDelivered(set []Delivered) error {
+	if len(set) > MaxEntries {
+		return fmt.Errorf("workspacesecret: a set of %d secrets, more than the %d a workspace receives", len(set),
+			MaxEntries)
+	}
+
+	seen := make(map[string]bool, len(set))
+	union, env := 0, 0
+
+	for i, d := range set {
+		confirmed := false
+
+		if d.Target == TargetFile {
+			p, err := ParsePath(d.Name)
+			if err != nil {
+				return fmt.Errorf("secret %d: %w", i, err)
+			}
+
+			confirmed = p.ConfirmRequired
+		}
+
+		if err := CheckTarget(d.Target, d.Name, confirmed); err != nil {
+			return fmt.Errorf("secret %d: %w", i, err)
+		}
+
+		key := string(d.Target) + "\x00" + d.Name
+		if seen[key] {
+			return fmt.Errorf("workspacesecret: secret %d names a target an earlier one names", i)
+		}
+
+		seen[key] = true
+
+		if err := d.Value.Check(d.Target); err != nil {
+			return fmt.Errorf("secret %d: %w", i, err)
+		}
+
+		union += d.Value.Len()
+		if d.Target == TargetEnv {
+			env += len(d.Name) + 1 + d.Value.Len() + 1
+		}
+	}
+
+	switch {
+	case union > MaxUnion:
+		return fmt.Errorf("%w: a set of %d bytes, past the %d a workspace receives", ErrValueTooLarge, union, MaxUnion)
+	case env > MaxEnvironment:
+		return fmt.Errorf("%w: an environment of %d bytes, past the %d a workspace's processes are given",
+			ErrValueTooLarge, env, MaxEnvironment)
+	}
+
+	return nil
+}
 
 // ErrValueTooLarge is a value past its bound.
 var ErrValueTooLarge = errors.New("workspacesecret: the value is past its bound")

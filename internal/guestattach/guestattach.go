@@ -19,4 +19,8 @@ type Config struct {
 	Shell string
 	// Dir is where the shell starts: the runner's work directory.
 	Dir string
+	// Secrets is the store a workspace's secrets are held in (guestsecrets), whose
+	// environment each session's shell starts with, read when the session starts; ""
+	// for a job's guest, which holds none.
+	Secrets string
 }

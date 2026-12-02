@@ -879,6 +879,9 @@ type fakeHold struct {
 	// silentUntilClosed makes it answer nothing until the node hangs up.
 	whileProving      func(instance string)
 	silentUntilClosed bool
+	// revision is the barrier's revision a guest's proof names, this billet's when 0: an
+	// older guest's is 1, which runs no receiver of secrets.
+	revision int
 }
 
 // restored is a snapshot loaded into instance's VMM: a guest at its hold again, held
@@ -1058,9 +1061,13 @@ func (f *fakeHold) prove(r *bufio.Reader, guest io.Writer, instance, host string
 	}
 
 	f.mu.Lock()
-	reason, silent := f.notUnique, f.neverProves
+	reason, silent, revision := f.notUnique, f.neverProves, f.revision
 	f.hosts = append(f.hosts, time.Unix(0, ns))
 	f.mu.Unlock()
+
+	if revision == 0 {
+		revision = guesthold.BarrierRevision
+	}
 
 	if silent {
 		f.record("unique unanswered " + instance)
@@ -1068,8 +1075,7 @@ func (f *fakeHold) prove(r *bufio.Reader, guest io.Writer, instance, host string
 		return
 	}
 
-	answer := guesthold.Unique + " " + provedIdentity(instance).String() + " barrier " +
-		strconv.Itoa(guesthold.BarrierRevision)
+	answer := guesthold.Unique + " " + provedIdentity(instance).String() + " barrier " + strconv.Itoa(revision)
 	if reason != "" {
 		answer = guesthold.NotUnique + " " + reason
 	}

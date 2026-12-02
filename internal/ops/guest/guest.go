@@ -96,11 +96,13 @@ func Run(ctx context.Context, env cli.Env, args []string) error {
 			return modelCredential(ctx, env, args[1:])
 		case "repository-token":
 			return repositoryToken(ctx, env, args[1:])
+		case "secrets":
+			return secrets(ctx, env, args[1:])
 		}
 	}
 
 	return errors.New("usage: billet guest <monitor|flush|attach-serve|browser|hold|home|model-credential|" +
-		"repository-token> [flags] (run inside a job's or a workspace's VM)")
+		"repository-token|secrets> [flags] (run inside a job's or a workspace's VM)")
 }
 
 // hold is `billet guest hold`, which a golden build's agent runs before it reads
@@ -154,7 +156,27 @@ func hold(ctx context.Context, env cli.Env, args []string) error {
 				return guesthold.Identity{}, guesthold.RefusedUnsupported
 			}
 
-			return barrier.Prove(ctx, host, received)
+			id, refusal := barrier.Prove(ctx, host, received)
+			if refusal != "" {
+				return id, refusal
+			}
+
+			// THE SECRETS' RECEIVER, ONCE THE FORK IS ITS OWN AND BEFORE ITS PROOF IS ANSWERED
+			// (#1008): the proof's revision tells the node this guest receives secrets, so a
+			// fork whose receiver did not start is not proved, and is never released.
+			if err := startSecretsReceiver(ctx); err != nil {
+				log.Warn("the secrets' receiver did not start, so the fork is not released", "error", err)
+
+				// NOT MARKED UNIQUE ANY MORE: the barrier marked it, and what reads the mark
+				// reads a fork that was released.
+				if rerr := os.Remove(guestunique.MarkerPath); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+					log.Warn("could not remove the mark that this fork is unique", "error", rerr)
+				}
+
+				return guesthold.Identity{}, guesthold.RefusedServices
+			}
+
+			return id, ""
 		},
 		Stopping: func() bool { return ctx.Err() != nil },
 	}
@@ -471,12 +493,13 @@ func attachServe(ctx context.Context, env cli.Env, args []string) error {
 	user := fs.String("user", defaultAttachUser, "the account a session's shell runs as")
 	shell := fs.String("shell", defaultAttachShell, "the shell a session runs")
 	dir := fs.String("dir", defaultAttachDir, "where a session's shell starts")
+	secretsRoot := fs.String("secrets", "", "the store of a workspace's secrets, whose environment a session starts with")
 
 	if err := cli.Parse(fs, args); err != nil {
 		return err
 	}
 
-	return guestattach.Serve(ctx, guestattach.Config{User: *user, Shell: *shell, Dir: *dir},
+	return guestattach.Serve(ctx, guestattach.Config{User: *user, Shell: *shell, Dir: *dir, Secrets: *secretsRoot},
 		slog.New(slog.NewTextHandler(env.Stderr, nil)))
 }
 

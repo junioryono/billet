@@ -1,0 +1,495 @@
+//go:build linux
+
+package guestsecrets
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/junioryono/billet/internal/workspacesecret"
+)
+
+// testStore is a store in a directory of the test's own, its values the test's own
+// account's, and a checkout and a home beside it.
+func testStore(t *testing.T) (*Store, string) {
+	t.Helper()
+
+	dir := t.TempDir()
+	home := filepath.Join(dir, "home")
+	checkout := filepath.Join(dir, "work", "o", "r")
+
+	for _, d := range []string{home, checkout} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	return &Store{Root: filepath.Join(dir, "secrets"), UID: os.Getuid(), GID: os.Getgid(), Home: home,
+		Log: slog.New(slog.NewTextHandler(io.Discard, nil))}, checkout
+}
+
+func set(epoch, sequence int64, entries ...workspacesecret.Delivered) Set {
+	return Set{Epoch: epoch, Sequence: sequence, Entries: entries}
+}
+
+func env(name, value string) workspacesecret.Delivered {
+	return workspacesecret.Delivered{Target: workspacesecret.TargetEnv, Name: name,
+		Value: workspacesecret.NewValue([]byte(value))}
+}
+
+func file(path, value string) workspacesecret.Delivered {
+	return workspacesecret.Delivered{Target: workspacesecret.TargetFile, Name: path,
+		Value: workspacesecret.NewValue([]byte(value))}
+}
+
+// A SET IS HELD WHOLE: its environment as NUL-separated records and each file a value of
+// the workspace user's alone, read-only, beside a record of its identity.
+func TestASetIsHeldWholeReadOnly(t *testing.T) {
+	t.Parallel()
+
+	s, _ := testStore(t)
+
+	if a := s.Apply(set(1, 1, env("A", "one"), env("B", "two=2"), file("~/.billet/secrets/k", "key"))); a.Outcome != Applied {
+		t.Fatalf("answered %+v", a)
+	}
+
+	got, err := ReadEnvironment(s.Root)
+	if err != nil || strings.Join(got, "|") != "A=one|B=two=2" {
+		t.Errorf("the environment read back as %q, %v", got, err)
+	}
+
+	id := fileID(workspacesecret.RootHome, ".billet/secrets/k")
+	path := filepath.Join(s.Root, setName, filesName, id)
+
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if info.Mode().Perm() != 0o400 {
+		t.Errorf("a value is %v, want 0400", info.Mode().Perm())
+	}
+
+	if raw, _ := os.ReadFile(path); string(raw) != "key" {
+		t.Errorf("a value read back as %q", raw)
+	}
+
+	if held, has, err := s.identity(); err != nil || !has || !held.Same(set(1, 1)) {
+		t.Errorf("the store holds %+v, %v, %v; want 1.1", held, has, err)
+	}
+}
+
+// AN OLDER SET IS KEPT OUT, its answer the identity held; the same set asked again is
+// applied again, unchanged; a newer one replaces the set whole, and what the old one held
+// is gone.
+func TestOnlyANewerSetReplacesTheOneHeld(t *testing.T) {
+	t.Parallel()
+
+	s, _ := testStore(t)
+	_ = s.Apply(set(2, 5, env("OLD", "old"), file("~/.billet/secrets/gone", "x")))
+
+	if a := s.Apply(set(2, 4, env("NEW", "new"))); a.Outcome != Superseded || !a.Held.Same(set(2, 5)) {
+		t.Errorf("an older set answered %+v, want superseded by 2.5", a)
+	}
+
+	if a := s.Apply(set(1, 99, env("NEW", "new"))); a.Outcome != Superseded {
+		t.Errorf("a set of an older epoch answered %+v, want superseded", a)
+	}
+
+	if a := s.Apply(set(2, 5, env("OLD", "old"), file("~/.billet/secrets/gone", "x"))); a.Outcome != Applied {
+		t.Errorf("the same set asked again answered %+v, want applied", a)
+	}
+
+	if a := s.Apply(set(3, 1, env("NEW", "new"))); a.Outcome != Applied {
+		t.Fatalf("a newer set answered %+v", a)
+	}
+
+	if got, _ := ReadEnvironment(s.Root); strings.Join(got, "|") != "NEW=new" {
+		t.Errorf("the environment is %q after the newer set, want NEW alone", got)
+	}
+
+	old := filepath.Join(s.Root, setName, filesName, fileID(workspacesecret.RootHome, ".billet/secrets/gone"))
+	if _, err := os.Lstat(old); !os.IsNotExist(err) {
+		t.Errorf("a file the newer set does not hold is still held: %v", err)
+	}
+
+	for _, leftover := range []string{nextName, oldName} {
+		if _, err := os.Lstat(filepath.Join(s.Root, leftover)); !os.IsNotExist(err) {
+			t.Errorf("%s is left in the store: %v", leftover, err)
+		}
+	}
+}
+
+// AN EMPTY SET REMOVES EVERYTHING: the environment empty, every file gone, every link
+// billet placed removed.
+func TestAnEmptySetRemovesEverything(t *testing.T) {
+	t.Parallel()
+
+	s, _ := testStore(t)
+	_ = s.Apply(set(1, 1, env("A", "1"), file("~/.billet/secrets/a", "x")))
+
+	link := filepath.Join(s.Home, ".billet/secrets/a")
+	if _, err := os.Readlink(link); err != nil {
+		t.Fatalf("no link was placed: %v", err)
+	}
+
+	if a := s.Apply(set(1, 2)); a.Outcome != Applied {
+		t.Fatalf("the empty set answered %+v", a)
+	}
+
+	if got, _ := ReadEnvironment(s.Root); len(got) != 0 {
+		t.Errorf("the environment holds %q after the empty set", got)
+	}
+
+	if _, err := os.Lstat(link); !os.IsNotExist(err) {
+		t.Errorf("the link is still there after the empty set: %v", err)
+	}
+}
+
+// A FILE IS A LINK TO ITS VALUE, never the value; it stands only where nothing else does,
+// and what else stands there is counted and left alone.
+func TestAFileIsALinkPlacedOnlyWhereNothingElseStands(t *testing.T) {
+	t.Parallel()
+
+	s, _ := testStore(t)
+
+	mine := filepath.Join(s.Home, ".billet/secrets/mine")
+	if err := os.MkdirAll(filepath.Dir(mine), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(mine, []byte("the owner's own"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	a := s.Apply(set(1, 1, file("~/.billet/secrets/mine", "billet's"), file("~/.billet/secrets/deep/er/one", "v")))
+	if a.Outcome != Applied || a.Unplaced != 1 {
+		t.Fatalf("answered %+v, want applied with one unplaced", a)
+	}
+
+	if raw, _ := os.ReadFile(mine); string(raw) != "the owner's own" {
+		t.Errorf("the owner's file was replaced: %q", raw)
+	}
+
+	deep := filepath.Join(s.Home, ".billet/secrets/deep/er/one")
+
+	target, err := os.Readlink(deep)
+	if err != nil {
+		t.Fatalf("no link at a path whose parents were missing: %v", err)
+	}
+
+	if target != s.target(fileID(workspacesecret.RootHome, ".billet/secrets/deep/er/one")) {
+		t.Errorf("the link names %s", target)
+	}
+
+	if raw, _ := os.ReadFile(deep); string(raw) != "v" {
+		t.Errorf("the link reads %q, want the value", raw)
+	}
+}
+
+// A LINK IS NEVER PLACED THROUGH A LINK, one that leaves its root or one that stays in
+// it: the checkout's `x` made a link to its .git/hooks would otherwise turn a declared
+// x/pre-commit into a hook git runs.
+func TestALinkIsNeverPlacedThroughALink(t *testing.T) {
+	t.Parallel()
+
+	// Each case is where the link's target is and what the link says: an absolute path
+	// out of the root, and a relative one beside it, which RESOLVE_BENEATH alone
+	// would follow.
+	for name, link := range map[string]func(s *Store) (string, string){
+		"out of the root": func(*Store) (string, string) { dir := t.TempDir(); return dir, dir },
+		"within the root": func(s *Store) (string, string) { return filepath.Join(s.Home, ".billet/hooks"), "hooks" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			s, _ := testStore(t)
+			elsewhere, says := link(s)
+
+			for _, d := range []string{elsewhere, filepath.Join(s.Home, ".billet")} {
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			if err := os.Symlink(says, filepath.Join(s.Home, ".billet/secrets")); err != nil {
+				t.Fatal(err)
+			}
+
+			if a := s.Apply(set(1, 1, file("~/.billet/secrets/x", "v"))); a.Outcome != Applied || a.Unplaced != 1 {
+				t.Errorf("answered %+v, want applied with the file unplaced", a)
+			}
+
+			if entries, _ := os.ReadDir(elsewhere); len(entries) != 0 {
+				t.Errorf("something was placed through the link: %v", entries)
+			}
+		})
+	}
+}
+
+// A SECRET NO LONGER HELD LOSES ITS LINK, and only billet's own: a link the owner made
+// at the same path is left.
+func TestOnlyBilletsOwnLinkIsRemoved(t *testing.T) {
+	t.Parallel()
+
+	s, _ := testStore(t)
+	_ = s.Apply(set(1, 1, file("~/.billet/secrets/a", "1"), file("~/.billet/secrets/b", "2")))
+
+	b := filepath.Join(s.Home, ".billet/secrets/b")
+	if err := os.Remove(b); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Symlink("/etc/hostname", b); err != nil {
+		t.Fatal(err)
+	}
+
+	_ = s.Apply(set(1, 2))
+
+	if _, err := os.Lstat(filepath.Join(s.Home, ".billet/secrets/a")); !os.IsNotExist(err) {
+		t.Errorf("billet's link was left: %v", err)
+	}
+
+	if target, err := os.Readlink(b); err != nil || target != "/etc/hostname" {
+		t.Errorf("the owner's link was touched: %q, %v", target, err)
+	}
+}
+
+// THE CHECKOUT'S LINKS WAIT FOR ITS REPOSITORY: none in a checkout with no .git, and
+// placed, and listed in its exclude file, once one is there and Place is asked.
+func TestTheCheckoutsLinksWaitForItsRepository(t *testing.T) {
+	t.Parallel()
+
+	s, checkout := testStore(t)
+	_ = s.Apply(set(1, 1, file("api/.env", "A=1"), file("a b/*x?", "y")))
+
+	if n, err := s.Place(checkout); err != nil || n != 0 {
+		t.Fatalf("placing in a checkout with no repository: %d unplaced, %v", n, err)
+	}
+
+	if _, err := os.Lstat(filepath.Join(checkout, "api")); !os.IsNotExist(err) {
+		t.Fatalf("something was placed in a checkout with no repository: %v", err)
+	}
+
+	if err := os.MkdirAll(filepath.Join(checkout, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if n, err := s.Place(checkout); err != nil || n != 0 {
+		t.Fatalf("placing in a repository: %d unplaced, %v", n, err)
+	}
+
+	if raw, err := os.ReadFile(filepath.Join(checkout, "api/.env")); err != nil || string(raw) != "A=1" {
+		t.Errorf("the checkout's link reads %q, %v", raw, err)
+	}
+
+	exclude, err := os.ReadFile(filepath.Join(checkout, ".git/info/exclude"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := excludeBegin + "/api/.env\n/a\\ b/\\*x\\?\n" + excludeEnd
+	if string(exclude) != want {
+		t.Errorf("the exclude file is\n%s\nwant\n%s", exclude, want)
+	}
+
+	// THE BLOCK GOES WITH THE LAST LINK, and the owner's own lines stay.
+	if err := os.WriteFile(filepath.Join(checkout, ".git/info/exclude"), []byte("mine\n"+string(exclude)),
+		0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	_ = s.Apply(set(1, 2))
+
+	if raw, _ := os.ReadFile(filepath.Join(checkout, ".git/info/exclude")); string(raw) != "mine\n" {
+		t.Errorf("the exclude file is %q after the last link went, want the owner's line alone", raw)
+	}
+}
+
+// AN EXCLUDE FILE WITH A SECOND NAME IS NEVER WRITTEN: a hard link the owner made to
+// another file would have the receiver write that file.
+func TestAnExcludeFileWithASecondNameIsNeverWritten(t *testing.T) {
+	t.Parallel()
+
+	s, checkout := testStore(t)
+	other := filepath.Join(t.TempDir(), "other")
+
+	if err := os.WriteFile(other, []byte("untouched\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.MkdirAll(filepath.Join(checkout, ".git/info"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Link(other, filepath.Join(checkout, ".git/info/exclude")); err != nil {
+		t.Skipf("no hard link across the test's directories here: %v", err)
+	}
+
+	_ = s.Apply(set(1, 1, file("api/.env", "A=1")))
+
+	if _, err := s.Place(checkout); err != nil {
+		t.Fatal(err)
+	}
+
+	if raw, _ := os.ReadFile(other); string(raw) != "untouched\n" {
+		t.Errorf("a file the exclude file was a second name of was written: %q", raw)
+	}
+}
+
+// A SET REMOVED IS OVERWRITTEN FIRST: a reader that held a value open sees zeros once
+// the set is gone, since the guest's kernel zeroes no freed page.
+func TestARemovedSetIsOverwrittenFirst(t *testing.T) {
+	t.Parallel()
+
+	s, _ := testStore(t)
+	_ = s.Apply(set(1, 1, file("~/.billet/secrets/k", "the-value")))
+
+	held, err := os.Open(filepath.Join(s.Root, setName, filesName, fileID(workspacesecret.RootHome,
+		".billet/secrets/k")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+
+	_ = s.Apply(set(1, 2))
+
+	raw, err := io.ReadAll(held)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !bytes.Equal(raw, make([]byte, len("the-value"))) {
+		t.Errorf("a removed value still reads %q through a descriptor held open", raw)
+	}
+}
+
+// THE ENVIRONMENT A SESSION IS GIVEN IS ONLY NAMES THE RULES ALLOW, whatever the file
+// holds, and a file past its bound is refused.
+func TestTheEnvironmentReadIsHeldToTheRules(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, setName), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	path := filepath.Join(root, setName, envName)
+	if err := os.WriteFile(path, []byte("OK=1\x00PATH=/evil\x00LD_PRELOAD=x\x00no-equals\x00B=2\x00"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := ReadEnvironment(root)
+	if err != nil || strings.Join(got, "|") != "OK=1|B=2" {
+		t.Errorf("read %q, %v; want OK and B alone", got, err)
+	}
+
+	if err := os.WriteFile(path, bytes.Repeat([]byte("A"), workspacesecret.MaxEnvironment+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := ReadEnvironment(root); err == nil {
+		t.Error("an environment past its bound was read")
+	}
+}
+
+// THE STORE'S PLACEMENT IS ITS OWN: a store whose root is not a directory is refused
+// before anything is written.
+func TestAStoreWhoseRootIsNoDirectoryIsRefused(t *testing.T) {
+	t.Parallel()
+
+	s, _ := testStore(t)
+	if err := os.Symlink(t.TempDir(), s.Root); err != nil {
+		t.Fatal(err)
+	}
+
+	if a := s.Apply(set(1, 1, env("A", "1"))); a.Outcome != Refused || a.Reason != ReasonStore {
+		t.Errorf("a store whose root is a link answered %+v, want refused store", a)
+	}
+
+	var st unix.Stat_t
+	if err := unix.Lstat(s.Root, &st); err != nil || st.Mode&unix.S_IFMT != unix.S_IFLNK {
+		t.Errorf("the link at the store's root changed: %v", err)
+	}
+}
+
+// THE LARGEST SET THE RULES ALLOW IS HELD AND ITS MANIFEST READ BACK: names of the
+// characters JSON writes longest fit the records the store reads its own back to.
+func TestTheLargestSetIsHeldWhole(t *testing.T) {
+	t.Parallel()
+
+	s, checkout := testStore(t)
+
+	if err := os.MkdirAll(filepath.Join(checkout, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := s.Place(checkout); err != nil {
+		t.Fatal(err)
+	}
+
+	set := largest()
+	if a := s.Apply(set); a.Outcome != Applied || a.Unplaced != 0 {
+		t.Fatalf("the largest set answered %+v", a)
+	}
+
+	var m manifest
+
+	raw, err := readSmall(filepath.Join(s.Root, setName, manifestName), maxRecord)
+	if err != nil || json.Unmarshal(raw, &m) != nil || len(m.Files) != len(set.Entries) {
+		t.Errorf("the manifest read back %d of %d files, %v", len(m.Files), len(set.Entries), err)
+	}
+}
+
+// WHAT THE STORE MAKES IS THE WORKSPACE USER'S, given through descriptors: every value,
+// every link, and every directory made for one. Only root can give a file away, so this
+// runs as root alone, measured on the shared host.
+func TestWhatTheStoreMakesIsTheWorkspaceUsers(t *testing.T) {
+	t.Parallel()
+
+	if os.Geteuid() != 0 {
+		t.Skip("only root gives a file to another account")
+	}
+
+	s, checkout := testStore(t)
+	s.UID, s.GID = 65534, 65534
+
+	if err := os.MkdirAll(filepath.Join(checkout, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := s.Place(checkout); err != nil {
+		t.Fatal(err)
+	}
+
+	if a := s.Apply(set(1, 1, file("~/.billet/secrets/deep/k", "v"), file("api/.env", "A=1"), env("A", "1"))); a.Outcome != Applied || a.Unplaced != 0 {
+		t.Fatalf("answered %+v", a)
+	}
+
+	for _, p := range []string{
+		filepath.Join(s.Home, ".billet"), filepath.Join(s.Home, ".billet/secrets"),
+		filepath.Join(s.Home, ".billet/secrets/deep"), filepath.Join(s.Home, ".billet/secrets/deep/k"),
+		filepath.Join(checkout, "api"), filepath.Join(checkout, "api/.env"), filepath.Join(checkout, ".git/info"),
+		filepath.Join(checkout, ".git/info/exclude"), filepath.Join(s.Root, setName, envName),
+		filepath.Join(s.Root, setName, filesName, fileID(workspacesecret.RootCheckout, "api/.env")),
+	} {
+		var st unix.Stat_t
+		if err := unix.Lstat(p, &st); err != nil {
+			t.Errorf("%s: %v", p, err)
+
+			continue
+		}
+
+		if st.Uid != 65534 || st.Gid != 65534 {
+			t.Errorf("%s is %d:%d, want the workspace user's", p, st.Uid, st.Gid)
+		}
+	}
+}

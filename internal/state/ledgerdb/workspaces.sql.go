@@ -619,7 +619,8 @@ const listOpenWorkspaces = `-- name: ListOpenWorkspaces :many
 SELECT id, owner, organisation, repository, name, golden_id, volume, volume_holder, state,
        epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
-       updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal
+       updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
+       secrets_refusal
   FROM workspaces
  WHERE state NOT IN ('destroyed', 'failed')
  ORDER BY created_at, id
@@ -666,6 +667,7 @@ func (q *Queries) ListOpenWorkspaces(ctx context.Context) ([]Workspace, error) {
 			&i.RepositoryID,
 			&i.Network,
 			&i.TokenRefusal,
+			&i.SecretsRefusal,
 		); err != nil {
 			return nil, err
 		}
@@ -916,7 +918,8 @@ const listWorkspaces = `-- name: ListWorkspaces :many
 SELECT id, owner, organisation, repository, name, golden_id, volume, volume_holder, state,
        epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
-       updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal
+       updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
+       secrets_refusal
   FROM workspaces
  WHERE (CAST($1 AS BIGINT) = 1 OR state NOT IN ('destroyed', 'failed'))
  ORDER BY created_at DESC, id
@@ -969,6 +972,7 @@ func (q *Queries) ListWorkspaces(ctx context.Context, arg ListWorkspacesParams) 
 			&i.RepositoryID,
 			&i.Network,
 			&i.TokenRefusal,
+			&i.SecretsRefusal,
 		); err != nil {
 			return nil, err
 		}
@@ -987,7 +991,8 @@ const listWorkspacesOfOwner = `-- name: ListWorkspacesOfOwner :many
 SELECT id, owner, organisation, repository, name, golden_id, volume, volume_holder, state,
        epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
-       updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal
+       updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
+       secrets_refusal
   FROM workspaces
  WHERE owner_id = $1 AND owner_id > 0
    AND (CAST($2 AS BIGINT) = 1 OR state NOT IN ('destroyed', 'failed'))
@@ -1043,6 +1048,7 @@ func (q *Queries) ListWorkspacesOfOwner(ctx context.Context, arg ListWorkspacesO
 			&i.RepositoryID,
 			&i.Network,
 			&i.TokenRefusal,
+			&i.SecretsRefusal,
 		); err != nil {
 			return nil, err
 		}
@@ -1119,7 +1125,8 @@ const readWorkspace = `-- name: ReadWorkspace :one
 SELECT id, owner, organisation, repository, name, golden_id, volume, volume_holder, state,
        epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
-       updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal
+       updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
+       secrets_refusal
   FROM workspaces WHERE id = $1
 `
 
@@ -1156,6 +1163,7 @@ func (q *Queries) ReadWorkspace(ctx context.Context, id string) (Workspace, erro
 		&i.RepositoryID,
 		&i.Network,
 		&i.TokenRefusal,
+		&i.SecretsRefusal,
 	)
 	return i, err
 }
@@ -1447,6 +1455,27 @@ func (q *Queries) SetWorkspaceGenerationState(ctx context.Context, arg SetWorksp
 		arg.ID,
 		arg.FromState,
 	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const setWorkspaceSecretsRefusal = `-- name: SetWorkspaceSecretsRefusal :execrows
+UPDATE workspaces SET secrets_refusal = $1
+ WHERE id = $2 AND secrets_refusal <> $1
+`
+
+type SetWorkspaceSecretsRefusalParams struct {
+	SecretsRefusal string
+	ID             string
+}
+
+// Why a running workspace holds none of its secrets (#1008), a closed reason code, or
+// empty once a set is applied. An observation, as the token's refusal is: it moves no
+// epoch, and it is written only when it changes.
+func (q *Queries) SetWorkspaceSecretsRefusal(ctx context.Context, arg SetWorkspaceSecretsRefusalParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, setWorkspaceSecretsRefusal, arg.SecretsRefusal, arg.ID)
 	if err != nil {
 		return 0, err
 	}

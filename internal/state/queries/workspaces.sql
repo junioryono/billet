@@ -17,7 +17,8 @@ VALUES (@id, @owner, @organisation, @repository, @name, @golden_id, @volume, @vo
 SELECT id, owner, organisation, repository, name, golden_id, volume, volume_holder, state,
        epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
-       updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal
+       updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
+       secrets_refusal
   FROM workspaces WHERE id = @id;
 
 -- name: ListWorkspaces :many
@@ -26,7 +27,8 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
 SELECT id, owner, organisation, repository, name, golden_id, volume, volume_holder, state,
        epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
-       updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal
+       updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
+       secrets_refusal
   FROM workspaces
  WHERE (CAST(@include_ended AS BIGINT) = 1 OR state NOT IN ('destroyed', 'failed'))
  ORDER BY created_at DESC, id
@@ -39,7 +41,8 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
 SELECT id, owner, organisation, repository, name, golden_id, volume, volume_holder, state,
        epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
-       updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal
+       updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
+       secrets_refusal
   FROM workspaces
  WHERE owner_id = @owner_id AND owner_id > 0
    AND (CAST(@include_ended AS BIGINT) = 1 OR state NOT IN ('destroyed', 'failed'))
@@ -52,7 +55,8 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
 SELECT id, owner, organisation, repository, name, golden_id, volume, volume_holder, state,
        epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
-       updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal
+       updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
+       secrets_refusal
   FROM workspaces
  WHERE state NOT IN ('destroyed', 'failed')
  ORDER BY created_at, id;
@@ -84,6 +88,13 @@ UPDATE workspaces
 -- when it changes.
 UPDATE workspaces SET token_refusal = @token_refusal
  WHERE id = @id AND token_refusal <> @token_refusal;
+
+-- name: SetWorkspaceSecretsRefusal :execrows
+-- Why a running workspace holds none of its secrets (#1008), a closed reason code, or
+-- empty once a set is applied. An observation, as the token's refusal is: it moves no
+-- epoch, and it is written only when it changes.
+UPDATE workspaces SET secrets_refusal = @secrets_refusal
+ WHERE id = @id AND secrets_refusal <> @secrets_refusal;
 
 -- name: RequestWorkspace :execrows
 -- Record an explicit request that names a workspace. Only an open workspace with no

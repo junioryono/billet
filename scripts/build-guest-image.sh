@@ -1878,8 +1878,10 @@ mount_checkout() {
 # leave its checkout unmounted for the workspace's whole life, and a job's that waits
 # runs nothing either way. Said once a run, and asked every five seconds.
 # THE DELIVERY STAGE: the one place anything is handed to a workspace's guest (#976), a
-# credential home and model credentials (#513), a repository token (#1001), workspace
-# secrets (#1008), each a kind of `deliveries`. It runs first in the workspace's branch,
+# credential home and model credentials (#513) and a repository token (#1001), each a
+# kind of `deliveries`; a workspace's secrets (#1008) are pushed to the receiver its hold
+# started (billet-guest-secrets.service), never named here, so an agent that predates
+# them reads the same list it always did. It runs first in the workspace's branch,
 # after the hold's release, which comes only once the fork's barrier made it unique
 # (#938, /run/billet/unique), and the workload check, before the checkout or anything of
 # the workspace runs. Each kind's issue adds its own here, received only on a fork its
@@ -1926,6 +1928,26 @@ receive_deliveries() {
 	log "this workspace was sent deliveries of a kind this guest does not receive"
 	return 1
 }
+
+# BILLET_GUEST_SECRETS_PLACE_BEGIN
+# place_secrets places the links to the workspace's secret files once its checkout is
+# mounted (#1008, ADR-043), before the browser engine and the terminal, the first things
+# of the owner's a workspace runs: the values are already held in memory, pushed by the
+# node before it named the checkout's size, and each file of the checkout is a link to
+# its value, never the value. A guest without billet, or a branch with no checkout
+# mounted, places nothing; one that could not place every file says so and goes on, its
+# files missing rather than its workspace.
+place_secrets() {
+	if [ ! -x "${GUEST_BILLET:-/opt/billet/bin/billet}" ] || [ -z "$workspace_checkout" ]; then
+		return 0
+	fi
+	if "${GUEST_BILLET:-/opt/billet/bin/billet}" guest secrets place --checkout "$workspace_checkout"; then
+		log "placed the workspace's secret files"
+	else
+		log "the workspace's secret files were not all placed"
+	fi
+}
+# BILLET_GUEST_SECRETS_PLACE_END
 
 # BILLET_GUEST_BROWSER_START_BEGIN
 # THE BROWSER ENGINE (#1021, ADR-042), when the host asks for it with guest-browser=1,
@@ -2034,6 +2056,7 @@ if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
 	if ! mount_checkout; then
 		exit 1
 	fi
+	place_secrets
 	start_browser_engine
 	# BILLET_GUEST_WORKSPACE_ATTACH_START_BEGIN
 	# THE TERMINAL (#511, ADR-040), when the host asks with guest-attach=1, which a
@@ -3274,8 +3297,28 @@ Description=billet: serve a terminal in this workspace's VM over vsock
 
 [Service]
 Type=exec
-ExecStart=/opt/billet/bin/billet guest attach-serve --dir /run/billet/checkout
+ExecStart=/opt/billet/bin/billet guest attach-serve --dir /run/billet/checkout --secrets /run/billet/secrets
 Restart=on-failure
+StandardOutput=journal
+StandardError=journal
+UNIT
+
+	# THE SECRETS' RECEIVER (#1008, ADR-043), NOT ENABLED EITHER: a fork's hold starts it
+	# once the fork is proved unique and before it answers its proof, and waits for it to
+	# listen (Type=notify), so the proof says a receiver is there. Root, which alone may
+	# bind its vsock port below 1024, restarted whenever it ends, and with no private mount
+	# namespace, so the ramfs it holds a workspace's secrets in is the guest's own.
+	install -m 0644 /dev/stdin "$rootfs/etc/systemd/system/billet-guest-secrets.service" <<'UNIT'
+[Unit]
+Description=billet: receive this workspace's secrets from its host over vsock
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/opt/billet/bin/billet guest secrets serve
+Restart=always
+RestartSec=1
+TimeoutStartSec=15s
 StandardOutput=journal
 StandardError=journal
 UNIT

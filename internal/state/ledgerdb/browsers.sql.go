@@ -52,7 +52,7 @@ type InsertBrowserSessionParams struct {
 }
 
 // Browser sessions: an application's run of a browser, a fork of a browser golden its
-// compute lease runs (migration 100, #1022).
+// compute lease runs (migration 101, #1022).
 func (q *Queries) InsertBrowserSession(ctx context.Context, arg InsertBrowserSessionParams) error {
 	_, err := q.db.ExecContext(ctx, insertBrowserSession,
 		arg.ID,

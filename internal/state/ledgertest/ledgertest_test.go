@@ -53,6 +53,45 @@ func TestASeededLedgerCarriesEveryMigration(t *testing.T) {
 	}
 }
 
+// A LEDGER ONE BEHIND CARRIES EVERY MIGRATION BUT THE NEWEST, and the real open
+// applies that one and says so (#1130): the move a test of what an open
+// migrated asserts, from a ledger no older binary has to have made.
+func TestALedgerOneBehindLacksOnlyTheNewestMigration(t *testing.T) {
+	t.Parallel()
+
+	dir := DirOneBehind(t)
+	latest := state.LatestSchemaVersion()
+
+	applied := peekAll(t, dir)
+	if len(applied) != latest-1 {
+		t.Fatalf("the ledger one behind records %d migrations before any open, want %d", len(applied), latest-1)
+	}
+
+	for i, m := range applied {
+		if m.Version != i+1 || m.Checksum == "" {
+			t.Fatalf("migration record %d of the ledger one behind is %+v", i+1, m)
+		}
+	}
+
+	db, err := state.Open(t.Context(), dir)
+	if err != nil {
+		t.Fatalf("open the ledger one behind: %v", err)
+	}
+
+	t.Cleanup(func() { _ = db.Close() })
+
+	moved, ok := errors.AsType[*state.SchemaMoved](db.UnclaimedMove())
+	if !ok || moved.From != latest-1 || moved.To != latest || moved.Unknown {
+		t.Errorf("the open of the ledger one behind reports %v, want {%d, %d}", db.UnclaimedMove(), latest-1, latest)
+	}
+
+	// AND THE FULL TEMPLATE IS NOT THE ONE BEHIND: the two builders are two
+	// templates, whichever a test binary asked for first.
+	if got := len(peekAll(t, Dir(t))); got != latest {
+		t.Errorf("a seed after a ledger one behind records %d migrations, want %d", got, latest)
+	}
+}
+
 // TWO TESTS GET TWO LEDGERS: a write to one is not seen in the other or in the
 // template, which a seed that linked rather than copied would break.
 func TestEachSeedIsItsOwnFile(t *testing.T) {
@@ -142,7 +181,7 @@ func TestARelativeTemporaryDirectoryStillBuilds(t *testing.T) {
 			t.Fatalf("t.TempDir is %s under a temporary root of %s, so this case stages nothing", dir, rel)
 		}
 
-		body, err := build(t)
+		body, err := build(t, 0)
 		if err != nil {
 			t.Fatalf("build under a relative temporary root: %v", err)
 		}

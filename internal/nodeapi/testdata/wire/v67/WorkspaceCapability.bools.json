@@ -1,0 +1,18 @@
+{
+  "WorkspaceCapability.browsers": {
+    "store": "WorkspaceCapability.store",
+    "browsers": true
+  },
+  "WorkspaceCapability.builds": {
+    "builds": true,
+    "store": "WorkspaceCapability.store"
+  },
+  "WorkspaceCapability.runs": {
+    "runs": true,
+    "store": "WorkspaceCapability.store"
+  },
+  "WorkspaceCapability.suspends": {
+    "store": "WorkspaceCapability.store",
+    "suspends": true
+  }
+}

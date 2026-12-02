@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/workspacesecret"
 )
 
 // The workspace and golden commands (VersionWorkspaces, ADR-017). Each names a
@@ -242,6 +243,17 @@ func (ds WorkspaceDeliveries) Kinds() []string {
 // LogValue renders the deliveries by their kinds alone.
 func (ds WorkspaceDeliveries) LogValue() slog.Value { return slog.AnyValue(ds.Kinds()) }
 
+// Has reports whether one of ds is of kind.
+func (ds WorkspaceDeliveries) Has(kind string) bool {
+	for _, d := range ds {
+		if d.Kind == kind {
+			return true
+		}
+	}
+
+	return false
+}
+
 // LogValue renders a workspace command by the ids it names and the kinds it delivers,
 // never what it delivers: slog's JSON handler encodes a struct with encoding/json, which
 // writes a delivery's credential as the wire does.
@@ -255,6 +267,11 @@ func (c WorkspaceCommand) LogValue() slog.Value {
 // guest's credential helper hands git. Repository, Token and ExpiresAt carry it.
 const DeliveryRepositoryToken = "repository-token"
 
+// DeliveryWorkspaceSecrets is a workspace's secrets (#1008, ADR-043): the set its
+// controller resolved for it, which the node pushes to the guest's receiver over vsock
+// once the fork is recorded proved unique and released. Secrets carries it.
+const DeliveryWorkspaceSecrets = "workspace-secrets"
+
 // WorkspaceDelivery is one thing handed to a workspace's guest at its delivery stage:
 // its kind, which says how the guest receives it and which issue defines it, and the
 // fields that kind reads.
@@ -265,7 +282,121 @@ type WorkspaceDelivery struct {
 	Repository string      `json:"repository,omitempty"`
 	Token      *Credential `json:"token,omitempty"`
 	ExpiresAt  time.Time   `json:"expires_at,omitzero"`
+	// Secrets is a workspace's secrets (DeliveryWorkspaceSecrets), from
+	// VersionWorkspaceSecrets: the whole set the guest holds once it is applied, an empty
+	// one removing what it held.
+	Secrets *SecretSet `json:"secrets,omitempty"`
 }
+
+// SecretSet is a workspace's whole set of secrets as one delivery carries it.
+//
+// IDENTIFIED BY THE CONTROLLER CLAIM'S EPOCH AND A SEQUENCE the controller allocates per
+// compute after the set's read, so a set read later always carries the higher identity,
+// a successor's above every set its predecessor sent, and a guest never applies a set
+// over a newer one (Newer).
+type SecretSet struct {
+	Epoch    int64         `json:"epoch"`
+	Sequence int64         `json:"sequence"`
+	Entries  []SecretEntry `json:"entries"`
+}
+
+// SecretEntry is one secret of a set: an environment variable by its name, or a file
+// by its declared path (workspacesecret.ParsePath's grammar), and its value.
+type SecretEntry struct {
+	Target string       `json:"target"`
+	Name   string       `json:"name"`
+	Value  *SecretBytes `json:"value"`
+}
+
+// Newer reports whether s is identified after other.
+func (s SecretSet) Newer(other SecretSet) bool {
+	if s.Epoch != other.Epoch {
+		return s.Epoch > other.Epoch
+	}
+
+	return s.Sequence > other.Sequence
+}
+
+// LogValue renders a set by its identity and how many entries it holds, never a name's
+// value.
+func (s SecretSet) LogValue() slog.Value {
+	return slog.GroupValue(slog.Int64("epoch", s.Epoch), slog.Int64("sequence", s.Sequence),
+		slog.Int("entries", len(s.Entries)))
+}
+
+// LogValue renders an entry by its target and name alone.
+func (e SecretEntry) LogValue() slog.Value {
+	return slog.GroupValue(slog.String("target", e.Target), slog.String("name", e.Name))
+}
+
+// Check refuses a set a guest would refuse: an identity that is not one, or entries
+// workspacesecret.CheckDelivered refuses. Its words name an entry by its place, never by
+// what it holds.
+func (s SecretSet) Check() error {
+	if s.Epoch <= 0 || s.Sequence <= 0 {
+		return errors.New("a set of secrets with no identity")
+	}
+
+	set, err := s.Delivered()
+	if err != nil {
+		return err
+	}
+
+	return workspacesecret.CheckDelivered(set)
+}
+
+// Delivered is s's entries as workspacesecret judges and the guest receives them.
+func (s SecretSet) Delivered() ([]workspacesecret.Delivered, error) {
+	if len(s.Entries) > workspacesecret.MaxEntries {
+		return nil, fmt.Errorf("a set of %d secrets, more than the %d a workspace receives", len(s.Entries),
+			workspacesecret.MaxEntries)
+	}
+
+	set := make([]workspacesecret.Delivered, 0, len(s.Entries))
+
+	for i, e := range s.Entries {
+		if e.Value == nil {
+			return nil, fmt.Errorf("secret %d carries no value", i)
+		}
+
+		set = append(set, workspacesecret.Delivered{Target: workspacesecret.TargetKind(e.Target), Name: e.Name,
+			Value: workspacesecret.NewValue(*e.Value)})
+	}
+
+	return set, nil
+}
+
+// SecretBytes is a secret's value as the wire carries it, base64 in JSON.
+//
+// EVERY RENDERING BUT THE WIRE'S IS REDACTED, and it is held by pointer, as Credential
+// is and for Credential's reasons.
+type SecretBytes []byte
+
+// NewSecretBytes is value as the wire carries it.
+func NewSecretBytes(value []byte) *SecretBytes {
+	b := SecretBytes(value)
+
+	return &b
+}
+
+// String covers %v and %s.
+func (SecretBytes) String() string { return redactedSecret }
+
+// GoString covers %#v.
+func (SecretBytes) GoString() string { return redactedSecret }
+
+// Format catches every other verb fmt consults a method for.
+func (SecretBytes) Format(f fmt.State, _ rune) {
+	if _, err := io.WriteString(f, redactedSecret); err != nil {
+		return
+	}
+}
+
+// LogValue is the slog-safe rendering.
+func (SecretBytes) LogValue() slog.Value { return slog.StringValue(redactedSecret) }
+
+// redactedSecret is how a secret's value renders anywhere but the wire.
+const redactedSecret = "[redacted]"
 
 // maxDeliveredToken bounds a delivered token, as the guest's document does.
 const maxDeliveredToken = 4096
@@ -286,9 +417,20 @@ func (d WorkspaceDelivery) Check() error {
 				"or a byte outside ASCII, which git could not be given")
 		case d.ExpiresAt.IsZero():
 			return errors.New("a repository token's delivery does not say when it expires")
+		case d.Secrets != nil:
+			return errors.New("a repository token's delivery carries a set of secrets")
 		}
 
 		return nil
+	case DeliveryWorkspaceSecrets:
+		switch {
+		case d.Secrets == nil:
+			return errors.New("a secrets delivery carries no set")
+		case d.Repository != "" || d.Token != nil || !d.ExpiresAt.IsZero():
+			return errors.New("a secrets delivery carries a repository token's fields")
+		}
+
+		return d.Secrets.Check()
 	default:
 		return fmt.Errorf("a delivery of kind %q, which nothing defines", boundedKind(d.Kind))
 	}
@@ -455,6 +597,19 @@ type WorkspaceResult struct {
 	Reclaimed []string `json:"reclaimed,omitempty"`
 	// Browser is a browser session's start (CommandBrowserLaunch).
 	Browser *BrowserStarted `json:"browser,omitempty"`
+	// SecretsNotReceived, from VersionWorkspaceSecrets, is a start or a deliver whose
+	// set of secrets was not empty and whose guest runs no receiver: its golden predates
+	// them, and the workspace goes on without them (#1008).
+	SecretsNotReceived bool `json:"secrets_not_received,omitempty"`
+	// SecretsHeld, from VersionWorkspaceSecrets, is the identity of a newer set the
+	// guest holds and kept in place of the one this command carried.
+	SecretsHeld *SecretSetIdentity `json:"secrets_held,omitempty"`
+}
+
+// SecretSetIdentity is a set of secrets' identity alone.
+type SecretSetIdentity struct {
+	Epoch    int64 `json:"epoch"`
+	Sequence int64 `json:"sequence"`
 }
 
 // OpenWorkspaceComputesResponse answers a node asking which workspace computes the
