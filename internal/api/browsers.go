@@ -1,0 +1,378 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/junioryono/billet/internal/application"
+	"github.com/junioryono/billet/internal/browser"
+	"github.com/junioryono/billet/internal/webauth"
+)
+
+// AN APPLICATION'S BROWSER SESSIONS (#1022): a session started for an application's
+// run, from a fresh profile, reached over CDP through the edge, and destroyed when it
+// is released. Every route is an application's, scoped by the key's application alone:
+// another application's session is one that does not exist.
+
+// Browsers is where the API starts, reads and releases an application's browser
+// sessions: the control plane's browser session controller, in a deployment.
+type Browsers interface {
+	// Start records a session for the controller to start. Its refusals are
+	// ErrBrowsersNotOffered, ErrBrowserRefused (the request is not one billet offers),
+	// ErrNoBrowserRoom (no golden, or no host with room, now), ErrNoApplication, and an
+	// *application.Exceeded; any other error is could-not-tell.
+	Start(ctx context.Context, req BrowserStart) (BrowserSessionView, error)
+	// Session reads one session: ErrNoBrowserSession for none.
+	Session(ctx context.Context, id string) (BrowserSessionView, error)
+	// Sessions is an application's newest sessions, at most limit, the ended ones only
+	// when asked for.
+	Sessions(ctx context.Context, applicationID string, includeEnded bool, limit int) ([]BrowserSessionView, error)
+	// Release records that a session's release was asked by by; it ends nothing itself.
+	Release(ctx context.Context, id, by string) error
+}
+
+// BrowserStart is a session's start as the API asks it.
+type BrowserStart struct {
+	ApplicationID, KeyID string
+	Interactive          bool
+	// Identity is the identity the session's browser chooses, as one JSON object; nil
+	// is the controller's default.
+	Identity              []byte
+	IdleTimeout, Lifetime time.Duration
+}
+
+// BrowserSessionView is a session and its identity, split into what was chosen and
+// what its guest reported of its own fields.
+type BrowserSessionView struct {
+	Session browser.Session
+	// Identity is the identity the browser runs with, its chosen fields; GuestReport is
+	// the guest's own fields as its engine read them from its page: the guest's word,
+	// never billet's.
+	Identity, GuestReport map[string]any
+}
+
+// The refusals a Browsers answers with.
+var (
+	ErrBrowsersNotOffered = errors.New("api: this control plane runs no browser sessions")
+	ErrBrowserRefused     = errors.New("api: the browser session request is refused")
+	ErrNoBrowserRoom      = errors.New("api: no browser session can be started now")
+	ErrNoBrowserSession   = errors.New("api: no such browser session")
+)
+
+// CodeContextNotReady is a session asked of a context, which billet does not offer yet
+// (#1023).
+const CodeContextNotReady = "context_not_ready"
+
+// browserSessionsListed bounds a list of one application's sessions.
+const browserSessionsListed = 200
+
+// StartBrowserSessionRequest asks for a session.
+type StartBrowserSessionRequest struct {
+	// ContextID and Persist start from, and keep, a context (#1023), which is not
+	// offered yet: either is refused 409 context_not_ready.
+	ContextID string `json:"context_id,omitempty"`
+	Persist   bool   `json:"persist,omitempty"`
+	// Interactive is a session a person will watch or drive through its live view.
+	Interactive bool `json:"interactive,omitempty"`
+	// IdleTimeoutSeconds and LifetimeSeconds bound the session; zero is the control
+	// plane's default, and more than its maximum is refused.
+	IdleTimeoutSeconds int64 `json:"idle_timeout_s,omitempty"`
+	LifetimeSeconds    int64 `json:"lifetime_s,omitempty"`
+	// Identity is the browser's chosen fields (locale, languages, timezone, screen,
+	// window, scale, device, viewport, touch_points, mode, rendering); absent is the
+	// control plane's default. The guest's own fields are read from the guest, never
+	// given.
+	Identity map[string]any `json:"identity,omitempty"`
+}
+
+// BrowserSessionResponse is one session.
+type BrowserSessionResponse struct {
+	ID string `json:"id"`
+	// State is starting, running, releasing, released or failed.
+	State       string `json:"state"`
+	Interactive bool   `json:"interactive"`
+	// CDPURL is the session's CDP endpoint, a WebSocket reached with one of the
+	// application's keys as a bearer token, while it runs.
+	CDPURL string `json:"cdp_url,omitempty"`
+	// CreatedAt, StartedAt, EndedAt and ExpiresAt are RFC 3339; ExpiresAt is when the
+	// session's release is asked whatever its activity.
+	CreatedAt string `json:"created_at"`
+	StartedAt string `json:"started_at,omitempty"`
+	EndedAt   string `json:"ended_at,omitempty"`
+	ExpiresAt string `json:"expires_at"`
+	// IdleTimeoutSeconds is how long it may go without activity.
+	IdleTimeoutSeconds int64 `json:"idle_timeout_s"`
+	// ReleaseReason is why its release was asked: explicit, idle_timeout,
+	// absolute_timeout, application_removed, failed_start or operator.
+	ReleaseReason string `json:"release_reason,omitempty"`
+	// Product is the browser's own report of itself, as Chrome/<build>.
+	Product string `json:"product,omitempty"`
+	// Identity is the identity the browser was given; GuestReport is what the guest
+	// reported of its own fields (chrome, user_agent, cpus, device_memory,
+	// webgl_renderer, fonts): the guest's word, as its engine read it.
+	Identity    map[string]any `json:"identity,omitempty"`
+	GuestReport map[string]any `json:"guest_report,omitempty"`
+	// RestoreMillis and StartMillis are its start's measured times.
+	RestoreMillis int64 `json:"restore_ms,omitempty"`
+	StartMillis   int64 `json:"start_ms,omitempty"`
+}
+
+// BrowserSessionList is an application's sessions, newest first.
+type BrowserSessionList struct {
+	Sessions []BrowserSessionResponse `json:"sessions"`
+}
+
+// browserRoutes are the routes of an application's browser sessions.
+func browserRoutes() []Route {
+	refusals := []int{http.StatusNotFound, http.StatusNotImplemented}
+
+	return []Route{
+		{Method: http.MethodPost, Pattern: "/api/v1/browser/sessions", OperationID: "startBrowserSession",
+			Summary:  "Record a browser session for the application; the control plane starts it",
+			Response: BrowserSessionResponse{}, Status: http.StatusCreated, Request: StartBrowserSessionRequest{},
+			Refusals: []int{http.StatusBadRequest, http.StatusConflict, http.StatusTooManyRequests,
+				http.StatusNotImplemented}, BearerOnly: true},
+		{Method: http.MethodGet, Pattern: "/api/v1/browser/sessions", OperationID: "listBrowserSessions",
+			Summary: "The application's browser sessions, newest first", Response: BrowserSessionList{},
+			Parameters: []Parameter{{Name: "all", Description: "true includes released and failed sessions"}},
+			Refusals:   []int{http.StatusBadRequest, http.StatusNotImplemented}, BearerOnly: true},
+		{Method: http.MethodGet, Pattern: "/api/v1/browser/sessions/{id}", OperationID: "getBrowserSession",
+			Summary: "One of the application's browser sessions", Response: BrowserSessionResponse{},
+			PathParameter: "id", Refusals: refusals, BearerOnly: true},
+		{Method: http.MethodPost, Pattern: "/api/v1/browser/sessions/{id}/release",
+			OperationID: "releaseBrowserSession",
+			Summary:     "Record a request to release one of the application's browser sessions; its browser is destroyed",
+			Response:    BrowserSessionResponse{}, PathParameter: "id", Status: http.StatusAccepted, Refusals: refusals,
+			BearerOnly: true},
+	}
+}
+
+var (
+	refuseBrowsersNotOffered = &Refusal{http.StatusNotImplemented, CodeNotOffered,
+		"this control plane runs no browser sessions"}
+	refuseBrowserNotFound = &Refusal{http.StatusNotFound, CodeNotFound, "no such browser session"}
+	refuseBrowserUnread   = &Refusal{http.StatusServiceUnavailable, CodeUnavailable,
+		"the browser session could not be read just now; try again"}
+	refuseNoBrowserRoom = &Refusal{http.StatusServiceUnavailable, CodeUnavailable,
+		"no browser session can be started now: no host has room, or no browser golden is published; try again"}
+	refuseContextNotReady = &Refusal{http.StatusConflict, CodeContextNotReady,
+		"a session starts from a fresh profile; contexts are not offered yet"}
+)
+
+// browserRoute is a browser session route: offered only where sessions run, to an
+// application's key carrying browser:sessions.
+func (a *API) browserRoute(h func(http.ResponseWriter, *http.Request, *webauth.Grant),
+) func(http.ResponseWriter, *http.Request, *webauth.Grant) {
+	return func(w http.ResponseWriter, r *http.Request, g *webauth.Grant) {
+		// NOT OFFERED, TO EVERYONE ALIKE, where no session runs.
+		if a.browsers == nil {
+			a.writeRefusal(w, refuseBrowsersNotOffered)
+
+			return
+		}
+
+		if refused := RequireApplication(g, webauth.ScopeBrowserSessions); refused != nil {
+			a.writeRefusal(w, refused)
+
+			return
+		}
+
+		h(w, r, g)
+	}
+}
+
+func (a *API) startBrowserSession(w http.ResponseWriter, r *http.Request, g *webauth.Grant) {
+	var req StartBrowserSessionRequest
+	if refused := readBody(r, &req); refused != nil {
+		a.writeRefusal(w, refused)
+
+		return
+	}
+
+	if req.ContextID != "" || req.Persist {
+		a.writeRefusal(w, refuseContextNotReady)
+
+		return
+	}
+
+	if req.IdleTimeoutSeconds < 0 || req.LifetimeSeconds < 0 ||
+		req.IdleTimeoutSeconds > maxBrowserSeconds || req.LifetimeSeconds > maxBrowserSeconds {
+		a.writeRefusal(w, &Refusal{http.StatusBadRequest, CodeBadRequest,
+			"idle_timeout_s and lifetime_s are whole seconds, zero for the control plane's default"})
+
+		return
+	}
+
+	start := BrowserStart{ApplicationID: g.Principal.ApplicationID, KeyID: g.Principal.KeyID,
+		Interactive: req.Interactive, IdleTimeout: time.Duration(req.IdleTimeoutSeconds) * time.Second,
+		Lifetime: time.Duration(req.LifetimeSeconds) * time.Second}
+
+	if req.Identity != nil {
+		raw, err := json.Marshal(req.Identity)
+		if err != nil {
+			a.writeRefusal(w, &Refusal{http.StatusBadRequest, CodeBadRequest, "identity is one JSON object"})
+
+			return
+		}
+
+		start.Identity = raw
+	}
+
+	v, err := a.browsers.Start(r.Context(), start)
+
+	if exceeded, ok := errors.AsType[*application.Exceeded](err); ok {
+		WriteQuotaRefusal(w, exceeded)
+
+		return
+	}
+
+	switch {
+	case errors.Is(err, ErrBrowserRefused):
+		a.writeRefusal(w, &Refusal{http.StatusBadRequest, CodeBadRequest, refusedBecause(err)})
+
+		return
+	case err != nil:
+		a.writeRefusal(w, browserRefusal(err))
+
+		return
+	}
+
+	WriteJSON(w, http.StatusCreated, a.browserResponse(v))
+}
+
+// maxBrowserSeconds bounds a timeout a request names, past any a control plane allows.
+const maxBrowserSeconds = 30 * 24 * 60 * 60
+
+// refusedBecause is a refusal's own words after its sentinel's, which billet wrote:
+// the request is never quoted in them.
+func refusedBecause(err error) string {
+	msg := err.Error()
+	if i := strings.Index(msg, ": "); i >= 0 && strings.HasPrefix(msg, ErrBrowserRefused.Error()) {
+		return msg[i+2:]
+	}
+
+	return "the browser session request is not one this control plane offers"
+}
+
+func (a *API) listBrowserSessions(w http.ResponseWriter, r *http.Request, g *webauth.Grant) {
+	all := r.URL.Query().Get("all")
+	if all != "" && all != "true" && all != "false" {
+		WriteError(w, http.StatusBadRequest, CodeBadRequest, "all is true or false")
+
+		return
+	}
+
+	views, err := a.browsers.Sessions(r.Context(), g.Principal.ApplicationID, all == "true", browserSessionsListed)
+	if err != nil {
+		a.writeRefusal(w, browserRefusal(err))
+
+		return
+	}
+
+	out := BrowserSessionList{Sessions: make([]BrowserSessionResponse, 0, len(views))}
+	for i := range views {
+		out.Sessions = append(out.Sessions, a.browserResponse(views[i]))
+	}
+
+	WriteJSON(w, http.StatusOK, out)
+}
+
+func (a *API) getBrowserSession(w http.ResponseWriter, r *http.Request, g *webauth.Grant) {
+	v, refused := a.ownBrowserSession(r.Context(), g, r.PathValue("id"))
+	if refused != nil {
+		a.writeRefusal(w, refused)
+
+		return
+	}
+
+	WriteJSON(w, http.StatusOK, a.browserResponse(v))
+}
+
+func (a *API) releaseBrowserSession(w http.ResponseWriter, r *http.Request, g *webauth.Grant) {
+	id := r.PathValue("id")
+
+	if _, refused := a.ownBrowserSession(r.Context(), g, id); refused != nil {
+		a.writeRefusal(w, refused)
+
+		return
+	}
+
+	if err := a.browsers.Release(r.Context(), id, "application "+g.Principal.ApplicationID+" key "+
+		g.Principal.KeyID); err != nil {
+		a.writeRefusal(w, browserRefusal(err))
+
+		return
+	}
+
+	v, refused := a.ownBrowserSession(r.Context(), g, id)
+	if refused != nil {
+		a.writeRefusal(w, refused)
+
+		return
+	}
+
+	WriteJSON(w, http.StatusAccepted, a.browserResponse(v))
+}
+
+// ownBrowserSession is session id when it is g's application's: another application's
+// is one that does not exist.
+func (a *API) ownBrowserSession(ctx context.Context, g *webauth.Grant, id string) (BrowserSessionView, *Refusal) {
+	v, err := a.browsers.Session(ctx, id)
+
+	switch {
+	case errors.Is(err, ErrNoBrowserSession):
+		return BrowserSessionView{}, refuseBrowserNotFound
+	case err != nil:
+		return BrowserSessionView{}, refuseBrowserUnread
+	case v.Session.ApplicationID != g.Principal.ApplicationID:
+		return BrowserSessionView{}, refuseBrowserNotFound
+	}
+
+	return v, nil
+}
+
+// browserRefusal is a Browsers error in billet's words.
+func browserRefusal(err error) *Refusal {
+	switch {
+	case errors.Is(err, ErrBrowsersNotOffered):
+		return refuseBrowsersNotOffered
+	case errors.Is(err, ErrNoBrowserSession):
+		return refuseBrowserNotFound
+	case errors.Is(err, ErrNoBrowserRoom):
+		return refuseNoBrowserRoom
+	case errors.Is(err, ErrNoApplication):
+		return refuseApplicationGone
+	default:
+		return refuseBrowserUnread
+	}
+}
+
+// browserResponse is v as the API answers it.
+func (a *API) browserResponse(v BrowserSessionView) BrowserSessionResponse {
+	s := v.Session
+
+	out := BrowserSessionResponse{ID: s.ID, State: string(s.State), Interactive: s.Interactive,
+		CreatedAt: timeStamp(s.CreatedAt), StartedAt: timeStamp(s.StartedAt), EndedAt: timeStamp(s.EndedAt),
+		ExpiresAt: timeStamp(s.Deadline), IdleTimeoutSeconds: int64(s.IdleTimeout / time.Second),
+		ReleaseReason: string(s.Reason), Product: s.Product, Identity: v.Identity, GuestReport: v.GuestReport,
+		RestoreMillis: s.RestoreMillis, StartMillis: s.StartMillis}
+
+	if s.State == browser.StateRunning && a.cdpOrigin != "" {
+		out.CDPURL = a.cdpOrigin + "/api/v1/browser/sessions/" + s.ID + "/cdp"
+	}
+
+	return out
+}
+
+// timeStamp is t in RFC 3339, empty for the zero time.
+func timeStamp(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+
+	return t.UTC().Format(time.RFC3339)
+}

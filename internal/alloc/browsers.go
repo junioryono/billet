@@ -389,6 +389,29 @@ func (a *Allocator) BrowserSessions(ctx context.Context, includeEnded bool, limi
 	return out, err
 }
 
+// BrowserSessionsOf is one application's newest sessions, at most limit, the ended ones
+// only when asked for.
+func (a *Allocator) BrowserSessionsOf(ctx context.Context, applicationID string, includeEnded bool, limit int,
+) ([]browser.Session, error) {
+	var out []browser.Session
+
+	err := a.db.View(ctx, func(q querier) error {
+		rows, err := state.ReadQueries(q).ListBrowserSessionsOfApplication(ctx,
+			ledgerdb.ListBrowserSessionsOfApplicationParams{
+				ApplicationID: applicationID, IncludeEnded: boolInt(includeEnded), MaxRows: int64(max(limit, 1)),
+			})
+		if err != nil {
+			return fmt.Errorf("alloc: list application %s's browser sessions: %w", applicationID, err)
+		}
+
+		out = sessionsFrom(rows)
+
+		return nil
+	})
+
+	return out, err
+}
+
 // moveSession changes a session in one transaction, fenced on the epoch the caller
 // read: edit sees the session as the ledger holds it and changes it in place.
 func (a *Allocator) moveSession(ctx context.Context, id string, epoch int64,

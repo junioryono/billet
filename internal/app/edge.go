@@ -237,8 +237,20 @@ func edgeOptions(cfg *config.Config, a *alloc.Allocator, steering Steering, gete
 		apps = edgeApplications{a: a, now: time.Now}
 	}
 
+	// AN APPLICATION'S BROWSER SESSIONS where server.browsers runs them and the edge takes
+	// its keys (#1022): a session is an application's, and a person has none.
+	var apiOpts []api.Option
+	if e.Applications != nil && cfg.Server.Browsers != nil {
+		browsers, err := newEdgeBrowsers(cfg.Server.Browsers, a, steering.Browsers)
+		if err != nil {
+			return edge.Options{}, nil, nil, err
+		}
+
+		apiOpts = append(apiOpts, api.WithBrowsers(browsers, e.Origin()))
+	}
+
 	served, err := api.New(&edgeJobs{a: a, priors: newPriorsCache(a)}, workspaces, newEdgeSecrets(cfg, a), apps,
-		time.Now)
+		time.Now, apiOpts...)
 	if err != nil {
 		return edge.Options{}, nil, nil, err
 	}
