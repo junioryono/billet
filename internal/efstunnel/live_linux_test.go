@@ -16,8 +16,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/junioryono/billet/internal/awssig"
 	"golang.org/x/sys/unix"
+
+	"github.com/junioryono/billet/internal/awssig"
 )
 
 // liveEnv is the live test's environment: a file system whose policy is billet's
