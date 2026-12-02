@@ -411,13 +411,6 @@ func (c *Requests) resumeFrom(ctx context.Context, req *CreateRequest) error {
 	newest := kept
 	req.resumeHome = kept.ConversationHome
 
-	// THE BRANCH THE CONVERSATION WAS LAST ON is the newest holder's claim, where it made
-	// one: a later holder whose home proof was never recorded still ran the agent on it, in
-	// the same repository and home.
-	if latest.CheckoutBranch != "" {
-		newest.CheckoutBranch = latest.CheckoutBranch
-	}
-
 	req.resumedRepository, req.resumedOrganisation = newest.RepositoryID, newest.OrganisationID
 
 	switch {
@@ -432,13 +425,17 @@ func (c *Requests) resumeFrom(ctx context.Context, req *CreateRequest) error {
 		req.Organisation = newest.Organisation
 	}
 
+	// THE BRANCH THE CONVERSATION WAS LAST ON is its newest holder's own claim, and only
+	// that: one that claimed none (a detached checkout, a read that did not answer, a resume
+	// ended before it ran) may have moved it, so an older holder's claim is never taken for
+	// it, and the person names the ref.
 	if req.Ref == "" {
-		if newest.CheckoutBranch == "" {
+		if latest.CheckoutBranch == "" {
 			return fmt.Errorf("%w: %w (workspace %s); give --ref to resume the conversation", alloc.ErrWorkspaceRefused,
-				ErrResumeNeedsRef, newest.Name)
+				ErrResumeNeedsRef, latest.Name)
 		}
 
-		req.Ref = newest.CheckoutBranch
+		req.Ref = latest.CheckoutBranch
 	}
 
 	return nil

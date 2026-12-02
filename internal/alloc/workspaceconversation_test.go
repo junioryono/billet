@@ -160,7 +160,7 @@ func TestTheLedgerRefusesTwoOpenWorkspacesOnOneConversation(t *testing.T) {
 // A REMOVAL FORGETS THE BRANCH CLAIMED BEFORE, in the transaction accepting it, guarded or
 // not, but a discard lifting a guarded removal keeps the claim that removal's read recorded
 // (#1037).
-func TestADiscardForgetsTheBranchClaimedBefore(t *testing.T) {
+func TestARemovalForgetsTheBranchClaimedBefore(t *testing.T) {
 	ctx := t.Context()
 
 	a, epoch := newWorkspaceAllocator(t)

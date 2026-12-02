@@ -461,9 +461,9 @@ func printWorkspace(out io.Writer, ws apiwire.WorkspaceResponse, asJSON bool) er
 		fmt.Fprintf(out, "  removal:     %s\n", ws.RemovalRefusal)
 	}
 	if ws.Conversation != "" {
-		verb := "begin"
+		verb := "a new one"
 		if ws.ConversationResumed {
-			verb = "resume"
+			verb = "resumed from an earlier workspace"
 		}
 
 		kept := "not proved in your home, so it may be on this workspace's own disk, which its removal destroys"
@@ -471,7 +471,7 @@ func printWorkspace(out io.Writer, ws apiwire.WorkspaceResponse, asJSON bool) er
 			kept = "in your home; billet ws new --resume takes this id once this workspace is removed"
 		}
 
-		fmt.Fprintf(out, "  conversation: %s (its agent was asked to %s it; kept %s)\n", ws.Conversation, verb, kept)
+		fmt.Fprintf(out, "  conversation: %s (recorded for its agent, %s; kept %s)\n", ws.Conversation, verb, kept)
 	}
 	if ws.CheckoutBranch != "" {
 		fmt.Fprintf(out, "  branch:      %q, as its guest last said\n", ws.CheckoutBranch)

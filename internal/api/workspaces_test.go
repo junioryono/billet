@@ -42,6 +42,9 @@ type fakeWorkspaces struct {
 	// checkout read wait for its context to end.
 	events []string
 	hang   bool
+	// recordDeadlines is whether each branch record was given a deadline of its own that
+	// had not passed.
+	recordDeadlines []bool
 }
 
 func (f *fakeWorkspaces) SetCheckoutBranch(ctx context.Context, id, branch string) error {
@@ -51,8 +54,11 @@ func (f *fakeWorkspaces) SetCheckoutBranch(ctx context.Context, id, branch strin
 		return err
 	}
 
+	deadline, bounded := ctx.Deadline()
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.recordDeadlines = append(f.recordDeadlines, bounded && time.Until(deadline) > time.Second)
 	f.branches = append(f.branches, id+" "+branch)
 	f.events = append(f.events, "branch "+id)
 
@@ -626,6 +632,11 @@ func TestADiscardWaitsOnItsBranchNoLongerThanItsBound(t *testing.T) {
 	if !slices.Equal(ws.branches, []string{wsID(1) + " "}) || len(ws.requests) != 1 {
 		t.Fatalf("the discard recorded branches %q and requests %q; want no branch claimed and its removal",
 			ws.branches, ws.requests)
+	}
+
+	// THE RECORD HAS A BOUND OF ITS OWN, fresh after the read spent its whole.
+	if !slices.Equal(ws.recordDeadlines, []bool{true}) {
+		t.Fatalf("the branch record's deadlines were %v; want one of its own, not yet near", ws.recordDeadlines)
 	}
 }
 

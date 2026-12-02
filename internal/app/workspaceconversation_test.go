@@ -662,6 +662,13 @@ func TestAResumeTakesTheNewestHoldersBranch(t *testing.T) {
 
 	removeWorkspace(t, ctl, a, second.ID)
 
+	// A NEWER HOLDER THAT CLAIMED NO BRANCH is never covered by an older one's claim.
+	if _, err := ctl.Create(ctx, workspacectl.CreateRequest{Owner: "octocat", Name: "unbranched", By: "octocat",
+		GoldenID: first.GoldenID, OwnerID: provedOctocat.User, Resume: first.Conversation}); !errors.Is(err,
+		workspacectl.ErrResumeNeedsRef) || !strings.Contains(err.Error(), "second") {
+		t.Fatalf("a resume after a holder that claimed no branch answered %v; want --ref asked for, naming it", err)
+	}
+
 	if err := a.SetCheckoutBranch(ctx, second.ID, "feature/b"); err != nil {
 		t.Fatal(err)
 	}
