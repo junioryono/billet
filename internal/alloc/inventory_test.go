@@ -1,6 +1,7 @@
 package alloc
 
 import (
+	"database/sql"
 	"errors"
 	"strings"
 	"testing"
@@ -81,9 +82,25 @@ func TestALostClaimIsNotAQuarantineLeftUnresolved(t *testing.T) {
 		t.Fatalf("a resolution under the claim: %v", err)
 	}
 
-	ledgertest.StageSuccessor(t, admin, "successor")
+	// THE CLEANUP FAILS INSIDE THE TRANSACTION, the claim checked: the table its record
+	// of the inventory goes to is gone, as a damaged ledger would leave it.
+	if err := a.db.Tx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `DROP TABLE node_inventory`)
+
+		return err
+	}); err != nil {
+		t.Fatalf("make the inventory record unwritable: %v", err)
+	}
 
 	freed, err := a.ResolveQuarantineFor(ctx, "host-a", nil, epoch)
+	if !errors.Is(err, ErrQuarantineUnresolved) || freed != 0 {
+		t.Fatalf("a resolution whose own transaction failed answered %d, %v; want ErrQuarantineUnresolved",
+			freed, err)
+	}
+
+	ledgertest.StageSuccessor(t, admin, "successor")
+
+	freed, err = a.ResolveQuarantineFor(ctx, "host-a", nil, epoch)
 	if !errors.Is(err, state.ErrLeadershipLost) || errors.Is(err, ErrQuarantineUnresolved) || freed != 0 {
 		t.Fatalf("a resolution after the claim was lost answered %d, %v; want ErrLeadershipLost alone", freed, err)
 	}

@@ -194,6 +194,11 @@ func TestANameAlreadyRecordedNeedsNoWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	before, err := os.Stat(filepath.Join(stateDir, jailNameFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	if err := os.Chmod(stateDir, 0o500); err != nil {
 		t.Fatal(err)
 	}
@@ -202,6 +207,13 @@ func TestANameAlreadyRecordedNeedsNoWrite(t *testing.T) {
 
 	if err := recordJailName(stateDir, "epyc-1"); err != nil {
 		t.Fatalf("recording the name the record already holds: %v", err)
+	}
+
+	// THE SAME FILE, whoever runs this: root writes through 0500, so an error alone
+	// would not show a rewrite.
+	after, err := os.Stat(filepath.Join(stateDir, jailNameFile))
+	if err != nil || !os.SameFile(before, after) {
+		t.Fatalf("recording the name the record already holds replaced the record (%v)", err)
 	}
 
 	// AND A CHANGE OF NAME STILL HAS TO BE WRITTEN, so it still fails there.
@@ -255,7 +267,7 @@ func TestOnlyTheRecorderWritesTheName(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var callers []string
+	var callers, recorders []string
 
 	for _, file := range files {
 		if strings.HasSuffix(file, "_test.go") {
@@ -278,6 +290,10 @@ func TestOnlyTheRecorderWritesTheName(t *testing.T) {
 					if ident, ok := call.Fun.(*ast.Ident); ok && ident.Name == "recordJailName" {
 						callers = append(callers, fn.Name.Name)
 					}
+
+					if ident, ok := call.Fun.(*ast.Ident); ok && ident.Name == "jailNameRecorder" {
+						recorders = append(recorders, fn.Name.Name)
+					}
 				}
 
 				return true
@@ -287,6 +303,12 @@ func TestOnlyTheRecorderWritesTheName(t *testing.T) {
 
 	if len(callers) != 1 || callers[0] != "jailNameRecorder" {
 		t.Fatalf("recordJailName is called from %v, want jailNameRecorder alone", callers)
+	}
+
+	// AND THE RECORDER IS BUILT ONCE, in Node.Run, for its loop's Recovered
+	// (TestTheNodeRecordsItsNameOnAnAcceptedRecovery holds which option it is).
+	if len(recorders) != 1 || recorders[0] != "Run" {
+		t.Fatalf("jailNameRecorder is built in %v, want Node.Run alone", recorders)
 	}
 }
 

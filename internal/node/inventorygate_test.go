@@ -97,6 +97,35 @@ func TestAnOrphanHeldForWantOfAnAnswerIsDestroyedOnceThePlaneAccepts(t *testing.
 	}
 }
 
+// A RECOVERY OF A HOST LISTING NOTHING IS STILL THE PLANE'S ACCEPTANCE (#1081): it
+// reports the empty list, and one the plane did not answer is a recovery not finished,
+// since what a recovery that succeeds stands for is recorded on its strength.
+func TestAnEmptyRecoveryStillAsksItsPlane(t *testing.T) {
+	t.Parallel()
+
+	p := &fakeProvider{kind: config.ProviderDocker}
+	a, host := newAllocatorWithHost(t)
+	ledger := &answeringLedger{Allocator: a}
+	ledger.down.Store(true)
+
+	r := New(ledger, host, &fakeJIT{setID: 7}, p, nil)
+
+	if err := r.Recover(t.Context()); !errors.Is(err, errUnanswered) {
+		t.Fatalf("an empty recovery its plane did not answer returned %v, want the unanswered report", err)
+	}
+
+	if ledger.asked.Load() != 1 || r.recovered.Load() {
+		t.Fatalf("an empty recovery asked its plane %d times and recovered %v, want once and not",
+			ledger.asked.Load(), r.recovered.Load())
+	}
+
+	ledger.down.Store(false)
+
+	if err := r.Recover(t.Context()); err != nil || !r.recovered.Load() {
+		t.Fatalf("an empty recovery its plane accepted returned %v (recovered %v)", err, r.recovered.Load())
+	}
+}
+
 // A RECOVERY DESTROYS NOTHING FROM A LIST ITS PLANE DID NOT ACCEPT (#1081). The
 // registration before it may have carried no list, so the recovery asks about its own:
 // refused, because it names another node's job, or unanswered, it still adopts the job

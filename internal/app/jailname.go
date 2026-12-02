@@ -91,15 +91,21 @@ func checkJailName(stateDir, base, deployment, name string) error {
 // recordJailName records the name a Firecracker node runs as, once the plane has
 // accepted what its host lists under that name (checkJailName).
 //
-// A RECORD THAT ALREADY NAMES IT IS LEFT AS IT IS: a write that changes nothing
+// A RECORD THAT ALREADY NAMES IT IS NOT WRITTEN AGAIN: a write that changes nothing
 // protects nothing, and its failure (a full disk) would otherwise keep a node the
-// record already holds to its name from taking work.
+// record already holds to its name from taking work. Its directory is flushed all the
+// same, since an earlier write's rename can have landed with its flush failed.
 func recordJailName(stateDir, name string) error {
 	raw, err := regularfile.ReadFile(filepath.Join(stateDir, jailNameFile), 4096,
 		regularfile.Options{NoFollow: true})
 	if err == nil {
 		var rec jailNameRecord
 		if json.Unmarshal(raw, &rec) == nil && rec.Schema == jailNameSchema && rec.Node == name {
+			if err := (durablefile.Installer{}).SyncDirectory(stateDir); err != nil {
+				return fmt.Errorf("billet: flush the record of the node name this host's microVMs run as "+
+					"in %s: %w", stateDir, err)
+			}
+
 			return nil
 		}
 	}
