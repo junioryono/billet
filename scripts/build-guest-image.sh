@@ -2142,7 +2142,7 @@ clone_checkout() {
 fork_checkout() {
 	local billet=${GUEST_BILLET:-/usr/libexec/billet/billet} fork fork_read unread=0
 	local view_root=${GUEST_FORK_VIEW:-/run/billet/fork-view} view_device=${GUEST_FORK_DEVICE:-/dev/vdc} waited=0
-	local view mounted
+	local outcome=${GUEST_CLONE_OUTCOME:-/run/billet/clone/outcome.json} view mounted
 	if [ ! -x "$billet" ] || [ -z "$workspace_checkout" ]; then
 		return 0
 	fi
@@ -2168,6 +2168,19 @@ fork_checkout() {
 	fi
 	if ! systemctl start --no-block billet-guest-clone.service 2>/dev/null; then
 		log "the clone's status service did not start, so its host cannot be told what became of the fork's copy"
+	fi
+	# A COPY THAT ALREADY ENDED IN THIS BOOT (an agent run again) is said as it is and the view
+	# never mounted again: its host may be taking the view's device away on that answer. Only
+	# a record that is absent or pending goes on; one that cannot be read stops the run.
+	if [ -e "$outcome" ]; then
+		if ! [ -r "$outcome" ]; then
+			log "what became of an earlier copy cannot be read, so the view is not mounted again"
+			return 0
+		fi
+		if ! grep -q '"state":"pending"' "$outcome"; then
+			log "the fork's copy already ended in this boot, so the view is not mounted again"
+			return 0
+		fi
 	fi
 	# THE VIEW'S DEVICE, which the host swapped into the slot before it asked, given a moment
 	# for the guest's kernel to see its size: the slot is the golden's from boot, an empty

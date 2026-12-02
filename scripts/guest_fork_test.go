@@ -62,8 +62,12 @@ func TestTheAgentCopiesWhatItsHostAskedFromAViewMountedReadOnly(t *testing.T) {
 		unreadable bool
 		leftover   bool
 		killed     bool
-		wantCopy   bool
-		says       string
+		// stale is an unmount that answers success and leaves the view mounted, and ended an
+		// outcome an earlier run in this boot recorded.
+		stale    bool
+		ended    string
+		wantCopy bool
+		says     string
 	}{
 		{name: "asked", checkout: "/work/acme/web", answers: []string{"0 " + request}, wantCopy: true},
 		{name: "asked after a read that got no answer", checkout: "/work/acme/web",
@@ -78,6 +82,13 @@ func TestTheAgentCopiesWhatItsHostAskedFromAViewMountedReadOnly(t *testing.T) {
 			answers: []string{"0 " + request}, unreadable: true, says: "nothing is copied now"},
 		{name: "a mount killed after the kernel attached the view", checkout: "/work/acme/web",
 			answers: []string{"0 " + request}, mountFails: true, killed: true, wantCopy: true},
+		{name: "a mount killed after attaching that stays mounted", checkout: "/work/acme/web",
+			answers: []string{"0 " + request}, mountFails: true, killed: true, stale: true,
+			says: "could not be proved let go of"},
+		{name: "a copy that already ended in this boot", checkout: "/work/acme/web", answers: []string{"0 " + request},
+			ended: `{"state":"cloned"}`, says: "already ended"},
+		{name: "a copy still pending in this boot", checkout: "/work/acme/web", answers: []string{"0 " + request},
+			ended: `{"state":"pending"}`, wantCopy: true},
 		{name: "a view that will not mount", checkout: "/work/acme/web", answers: []string{"0 " + request},
 			mountFails: true, wantCopy: true, says: "did not mount"},
 		{name: "not asked", checkout: "/work/acme/web", answers: []string{"3"}},
@@ -117,7 +128,7 @@ func TestTheAgentCopiesWhatItsHostAskedFromAViewMountedReadOnly(t *testing.T) {
 				"mount() { echo \"mount $*\" >>\"$CALLS\"; if [ " + mountStatus + " = 0 ] || " +
 				"[ \"${KILLED:-}\" = 1 ]; then : >\"$MOUNTED\"; fi; return " + mountStatus + "; }\n" +
 				"umount() { echo \"umount $*\" >>\"$CALLS\"; if [ \"${STUCK:-}\" = 1 ]; then return 1; fi; " +
-				"rm -f \"$MOUNTED\"; }\n" +
+				"if [ \"${STALE:-}\" != 1 ]; then rm -f \"$MOUNTED\"; fi; }\n" +
 				// AS util-linux 2.39.3 ANSWERS: 1 for a path it cannot read, 0 for a mount point, 32
 				// for a directory that is none.
 				"mountpoint() { if [ \"${UNREADABLE:-}\" = 1 ] || [ ! -e \"$2\" ]; then return 1; fi; " +
@@ -158,8 +169,20 @@ func TestTheAgentCopiesWhatItsHostAskedFromAViewMountedReadOnly(t *testing.T) {
 				killed = "1"
 			}
 
+			stale := "0"
+			if tc.stale {
+				stale = "1"
+			}
+
+			outcome := filepath.Join(dir, "outcome.json")
+			if tc.ended != "" {
+				if err := os.WriteFile(outcome, []byte(tc.ended+"\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
 			cmd.Env = append(os.Environ(), "CALLS="+calls, "ANSWERS="+answers, "MOUNTED="+mounted, "STUCK="+stuck,
-				"UNREADABLE="+unreadable, "KILLED="+killed)
+				"UNREADABLE="+unreadable, "KILLED="+killed, "STALE="+stale, "GUEST_CLONE_OUTCOME="+outcome)
 
 			if out, err := cmd.CombinedOutput(); err != nil {
 				t.Fatalf("the block failed: %v\n%s", err, out)
@@ -186,7 +209,8 @@ func TestTheAgentCopiesWhatItsHostAskedFromAViewMountedReadOnly(t *testing.T) {
 			unmounted := strings.LastIndex(text, "umount "+viewRoot+"/view\n")
 
 			if !tc.wantCopy {
-				if mountedAt >= 0 || ran >= 0 || (!tc.stuck && !tc.unreadable && started >= 0) {
+				if (mountedAt >= 0 && !tc.stale) || ran >= 0 ||
+					(!tc.stuck && !tc.unreadable && !tc.stale && tc.ended == "" && started >= 0) {
 					t.Errorf("%s started the service, mounted or copied: %s", tc.name, text)
 				}
 
