@@ -2241,9 +2241,10 @@ fi
 # against fixtures.
 GUEST_BILLET="${GUEST_BILLET:-/usr/libexec/billet/billet}"
 # THE SAME PROGRAM BY THE NAME A JOB SEES IT UNDER, for what the job's own account
-# runs: the link in /opt/billet/bin, which the container hook mounts at that same
-# path in a job's container, so GOCACHEPROG names a program there too. Root never
-# runs billet by this name; /opt is every account's.
+# runs (GOCACHEPROG, Bazel's credential helper, git's): the link in /opt/billet/bin,
+# which the container hook mounts at that same path in a job's container, so what
+# the job's configuration names is a program there too. Root never runs billet by
+# this name; /opt is every account's.
 JOB_BILLET="${JOB_BILLET:-/opt/billet/bin/billet}"
 EXEC_ENV="${EXEC_ENV:-/usr/local/bin/billet-exec-env}"
 
@@ -3059,7 +3060,7 @@ if [ -n "$guest_bazel" ]; then
 	bazel_host=${bazel_host%%:*}
 	{
 		printf '%s\n' "build --remote_cache=${cache_endpoint%/}/v1/cas/bazel"
-		printf '%s\n' "build --credential_helper=$bazel_host=${GUEST_BILLET%/*}/bazel-credential-helper"
+		printf '%s\n' "build --credential_helper=$bazel_host=${JOB_BILLET%/*}/bazel-credential-helper"
 	} >>"$BAZELRC_FILE"
 fi
 if [ -n "$guest_git" ]; then
@@ -3076,7 +3077,7 @@ if [ -n "$guest_git" ]; then
 		printf '%s\n' '[url "https://github.com/"]'
 		printf '\t%s\n' "pushInsteadOf = https://github.com/"
 		printf '%s\n' "[credential \"$git_origin\"]"
-		printf '\t%s\n' "helper = $GUEST_BILLET cache git-credential"
+		printf '\t%s\n' "helper = $JOB_BILLET cache git-credential"
 		printf '\t%s\n' "useHttpPath = true"
 	} >>"$GITCONFIG_FILE"
 fi

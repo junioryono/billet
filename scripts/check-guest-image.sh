@@ -1695,11 +1695,12 @@ GUEST_BILLET="$MNT/usr/libexec/billet/billet"
 if [ -x "$GUEST_BILLET" ] && [ -s "$GUEST_BILLET" ] && [ ! -L "$GUEST_BILLET" ] &&
 	grep -Fq 'exec /usr/libexec/billet/billet cache credential-helper "$@"' \
 		"$MNT/usr/libexec/billet/bazel-credential-helper" &&
+	[ -x "$MNT/usr/libexec/billet/bazel-credential-helper" ] &&
 	[ "$(readlink "$MNT/opt/billet/bin/billet")" = /usr/libexec/billet/billet ] &&
 	[ "$(readlink "$MNT/opt/billet/bin/bazel-credential-helper")" = /usr/libexec/billet/bazel-credential-helper ] &&
 	grep -Fq 'runner_env+=("GOCACHEPROG=$JOB_BILLET cache gocacheprog")' "$AGENT" &&
 	grep -Fq 'build --credential_helper=' "$AGENT" &&
-	grep -Fq 'helper = $GUEST_BILLET cache git-credential' "$AGENT"; then
+	grep -Fq 'helper = $JOB_BILLET cache git-credential' "$AGENT"; then
 	pass "billet is in the guest for the go, bazel and git caches"
 else
 	fail "no billet at /usr/libexec/billet/billet, no bazel credential helper beside it, no

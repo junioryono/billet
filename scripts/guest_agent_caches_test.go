@@ -29,6 +29,8 @@ func TestTheGoCacheProgramIsThePathTheContainerHookMounts(t *testing.T) {
 	for _, want := range []string{
 		`JOB_BILLET="${JOB_BILLET:-` + string(mounted[1]) + `}"`,
 		`runner_env+=("GOCACHEPROG=$JOB_BILLET cache gocacheprog")`,
+		`"build --credential_helper=$bazel_host=${JOB_BILLET%/*}/bazel-credential-helper"`,
+		`"helper = $JOB_BILLET cache git-credential"`,
 		`ln -sfn /usr/libexec/billet/billet "$rootfs` + string(mounted[1]) + `"`,
 	} {
 		if !strings.Contains(build, want) {
@@ -76,7 +78,7 @@ func TestTheAgentConfiguresOnlyTheBuildCachesTheNodeOffers(t *testing.T) {
 			token: "token", binary: billet, wantNoEnv: []string{"GOCACHEPROG=", "GOFLAGS="},
 			wantBazelrc: []string{
 				"build --remote_cache=" + endpoint + "/v1/cas/bazel",
-				"build --credential_helper=172.31.0.1=" + filepath.Dir(billet) + "/bazel-credential-helper",
+				"build --credential_helper=172.31.0.1=" + filepath.Dir(jobBillet) + "/bazel-credential-helper",
 			},
 		},
 		{
@@ -88,7 +90,7 @@ func TestTheAgentConfiguresOnlyTheBuildCachesTheNodeOffers(t *testing.T) {
 				`[url "https://github.com/"]`,
 				"\tpushInsteadOf = https://github.com/",
 				`[credential "` + endpoint + `"]`,
-				"\thelper = " + billet + " cache git-credential",
+				"\thelper = " + jobBillet + " cache git-credential",
 				"\tuseHttpPath = true",
 			},
 		},

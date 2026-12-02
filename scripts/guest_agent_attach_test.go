@@ -188,7 +188,8 @@ func TestTheImageInstallsTheTerminalServer(t *testing.T) {
 	}
 
 	for _, want := range []string{
-		"ExecStart=/usr/libexec/billet/billet guest attach-serve",
+		// THE WHOLE LINE: without its end, this is a prefix of the workspace unit's.
+		"\nExecStart=/usr/libexec/billet/billet guest attach-serve\n",
 		"/etc/systemd/system/billet-guest-attach.service",
 		"internal/guestassets/job-started-hook.sh",
 		"/etc/systemd/system/billet-guest-attach-workspace.service",
