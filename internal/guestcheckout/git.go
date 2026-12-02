@@ -692,60 +692,88 @@ func networkURL(url string) bool {
 		return false
 	}
 
-	// AN ESCAPE OR A CHARACTER BEYOND ASCII ANYWHERE BEFORE THE PATH may be decoded into
-	// another host by the transport that reads it, so it is no remote's.
-	if before, _, _ := strings.Cut(url, "/"); strings.Contains(before, "%") {
+	if scheme, rest, found := strings.Cut(url, "://"); found {
+		authority, _, _ := strings.Cut(rest, "/")
+
+		// SPELLED AS GIT DISPATCHES IT: a scheme in another case is a helper's.
+		return networkSchemes[scheme] && networkAuthority(authority, true)
+	}
+
+	// SCP'S [user@]host:path. LOCAL WHEREVER GIT READS IT SO: a slash before the first
+	// colon is a path, a bundle's among them.
+	colon := strings.IndexByte(url, ':')
+	if slash := strings.IndexByte(url, '/'); colon <= 0 || (slash >= 0 && slash < colon) {
 		return false
 	}
 
-	if scheme, rest, found := strings.Cut(url, "://"); found {
-		host, _, _ := strings.Cut(rest, "/")
-
-		if strings.Contains(host, "%") || !ascii(host) {
+	// THE AUTHORITY ENDS AT THE COLON AFTER ITS HOST, a bracketed one's after its ].
+	authority := url[:colon]
+	if open := strings.IndexByte(url, '['); open >= 0 && open < colon {
+		end := strings.IndexByte(url, ']')
+		if end < 0 || end+1 >= len(url) || url[end+1] != ':' {
 			return false
 		}
 
-		// AN AUTHORITY ITS READERS READ APART: curl ends it at ? or #, git's ssh only at /.
-		// One that holds either, or white space or a backslash, is no remote.
-		if strings.ContainsAny(host, "?#\\ \t") {
-			return false
-		}
-
-		// SPELLED AS GIT DISPATCHES IT: a scheme in another case is a helper's.
-		return networkSchemes[scheme] && host != "" && !loopback(host)
+		authority = url[:end+1]
 	}
 
-	// SCP'S [user@]host:path, its host bracketed when it is an IPv6 address.
-	// THE HOST FOLLOWS THE LAST @ before the path, as ssh reads it.
-	authority := url
-	if end := strings.IndexAny(url, ":/"); end > 0 {
-		if at := strings.LastIndexByte(url[:end], '@'); at >= 0 {
-			authority = url[at+1:]
-		}
+	return networkAuthority(authority, false)
+}
+
+// networkAuthority reports whether a URL's authority, [user@]host[:port], names another
+// machine, read only where every reader of it reads the same host: no escape, nothing
+// beyond ASCII, nothing a reader ends it at (?, #) and no white space or backslash; a
+// bracketed host an IPv6 literal with nothing after it but a port; and the host not the
+// guest itself. withPort is whether a :port may follow the host.
+func networkAuthority(authority string, withPort bool) bool {
+	if authority == "" || !ascii(authority) || strings.ContainsAny(authority, "%?#\\ \t") {
+		return false
 	}
 
-	var host string
+	// THE HOST FOLLOWS THE LAST @, as ssh reads it; what precedes it names no host.
+	user, host := "", authority
+	if at := strings.LastIndexByte(authority, '@'); at >= 0 {
+		user, host = authority[:at], authority[at+1:]
+	}
 
-	if strings.HasPrefix(authority, "[") {
-		inside, after, found := strings.Cut(authority[1:], "]")
-		if !found || !strings.HasPrefix(after, ":") {
+	if strings.ContainsAny(user, "[]") {
+		return false
+	}
+
+	if strings.HasPrefix(host, "[") {
+		inside, after, found := strings.Cut(host[1:], "]")
+		if !found || net.ParseIP(inside) == nil || !validPort(after, withPort) {
 			return false
 		}
 
-		// BRACKETED AGAIN, as loopback reads an authority.
-		host = "[" + inside + "]"
-	} else {
-		colon := strings.IndexByte(authority, ':')
-		slash := strings.IndexByte(authority, '/')
-
-		if colon <= 0 || (slash >= 0 && slash < colon) {
-			return false
-		}
-
-		host = authority[:colon]
+		return !loopback("[" + inside + "]")
 	}
 
-	return host != "" && ascii(host) && !loopback(host)
+	if strings.ContainsAny(host, "[]") {
+		return false
+	}
+
+	name, port, _ := strings.Cut(host, ":")
+	if port != "" && !validPort(":"+port, withPort) {
+		return false
+	}
+
+	return name != "" && !loopback(name)
+}
+
+// validPort reports whether after, what follows a host, is nothing or, where a port may
+// follow, a colon and its digits.
+func validPort(after string, withPort bool) bool {
+	if after == "" {
+		return true
+	}
+
+	digits, found := strings.CutPrefix(after, ":")
+	if !withPort || !found || digits == "" {
+		return false
+	}
+
+	return strings.Trim(digits, "0123456789") == ""
 }
 
 // ascii reports whether s is ASCII alone.

@@ -830,3 +830,29 @@ func TestAPauseRefusedWhileItRanOnIsUnread(t *testing.T) {
 		t.Fatal("a refused pause lost its intent, or was marked")
 	}
 }
+
+// A REFUSED PAUSE WHOSE RESUME DID NOT TAKE is could-not-tell, never unread: the VMM is
+// still paused, so its intent stays for the next ask to resume.
+func TestARefusedPauseWhoseResumeDidNotTakeIsCouldNotTell(t *testing.T) {
+	t.Parallel()
+
+	h, _, vmm := checkoutGuestHarness(t, guestcheckout.Report{State: guestcheckout.Saved})
+
+	vmm.v.mu.Lock()
+	vmm.v.losePauseAnswer, vmm.v.stayPausedOnResume = true, true
+	vmm.v.mu.Unlock()
+
+	teardown, err := h.p.DestroySaved(t.Context(), theInstance)
+	if err == nil || teardown != provider.TeardownRequested || errors.Is(err, provider.ErrCheckoutUnread) ||
+		errors.Is(err, provider.ErrCheckoutUnsaved) {
+		t.Fatalf("answered %v, %v; want could-not-tell", teardown, err)
+	}
+
+	if vmm.v.currentState() != "Paused" {
+		t.Fatalf("the VMM is %s, want still paused", vmm.v.currentState())
+	}
+
+	if j := h.p.jailFor(theInstance); !recorded(t, j, savedPauseFile) || recorded(t, j, savedStopFile) {
+		t.Fatal("a pause left in place lost its intent, or was marked")
+	}
+}

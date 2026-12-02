@@ -460,8 +460,7 @@ func (m *Mount) Thaw(ctx context.Context) error {
 
 		return nil
 	case err != nil:
-		m.logForget()
-
+		// COULD-NOT-TELL KEEPS THE RECORD, and the start fails, so the next one asks again.
 		return err
 	}
 	defer f.Close()
@@ -524,8 +523,11 @@ func (m *Mount) openFrozenAt() (*os.File, string, error) {
 
 		// ONLY A DEVICE READ AND PROVED ANOTHER IS errNotTheDevice: one that cannot be read is
 		// could-not-tell, which a start does not take for a checkout not its own.
+		// NEVER "NO CHECKOUT YET", which a start tolerates: a device not there now is could-
+		// not-tell, kept as such by its words and never by its cause.
 		if err := unix.Stat(m.Device, &dev); err != nil {
-			return nil, "", errors.Join(fmt.Errorf("guestcheckout: read the checkout's device: %w", err), f.Close())
+			return nil, "", errors.Join(fmt.Errorf("guestcheckout: read the checkout's device: %s", err.Error()),
+				f.Close())
 		}
 
 		if dev.Mode&unix.S_IFMT != unix.S_IFBLK || dev.Rdev != st.Dev {
