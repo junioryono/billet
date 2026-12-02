@@ -759,6 +759,10 @@
             "description": "Recovery says why a workspace needs recovery, which only an operator gives it.",
             "type": "string"
           },
+          "removal_refusal": {
+            "description": "RemovalRefusal says why the last removal asked without discard was refused when it was carried out: its checkout held work that is nowhere else, or could not be read with its writes held, or it was not running (#1039). The workspace runs on. Empty when none was refused, or a removal was asked since.",
+            "type": "string"
+          },
           "repository": {
             "description": "Repository is owner/name, and Organisation its owner.",
             "type": "string"
@@ -805,6 +809,7 @@
           "organisation",
           "owner",
           "recovery",
+          "removal_refusal",
           "repository",
           "request",
           "requested_at",

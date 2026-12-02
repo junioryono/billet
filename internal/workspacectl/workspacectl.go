@@ -469,6 +469,13 @@ func (c *Requests) Request(ctx context.Context, id string, req workspace.Request
 	return c.alloc.RequestWorkspace(ctx, id, req, by)
 }
 
+// Remove records a removal, guarded when it is its owner's without discard (#1039): the
+// controller carries a guarded one out only once its guest, every write to its checkout
+// held, reports the checkout saved.
+func (c *Requests) Remove(ctx context.Context, id, by string, guarded bool) error {
+	return c.alloc.RequestRemoval(ctx, id, by, guarded)
+}
+
 // Resume records a resume of a suspended workspace once its owner is proved, by the
 // ids it recorded, still able to write: a resume mints the guest a fresh repository
 // token, so it grants access again, as a create does (#517). A workspace from

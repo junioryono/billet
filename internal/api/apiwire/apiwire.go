@@ -57,6 +57,11 @@ type WorkspaceResponse struct {
 	// to rebuild, or together they are past what a workspace receives (#1008). Empty when
 	// a set was applied or none was sent.
 	SecretsRefusal string `json:"secrets_refusal"`
+	// RemovalRefusal says why the last removal asked without discard was refused when it
+	// was carried out: its checkout held work that is nowhere else, or could not be read
+	// with its writes held, or it was not running (#1039). The workspace runs on. Empty
+	// when none was refused, or a removal was asked since.
+	RemovalRefusal string `json:"removal_refusal"`
 	// IdleWarnedAt is when its owner was warned it had been idle; a suspension is
 	// recommended, and nothing is stopped.
 	IdleWarnedAt string `json:"idle_warned_at"`

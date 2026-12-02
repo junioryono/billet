@@ -116,6 +116,9 @@ func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, plan
 	if plane != nil {
 		bindings = newEdgePreviews(a, plane, cfg.Server.Workspaces, log)
 		attach.plane, attach.bindings = plane, bindings
+		// WHAT A WORKSPACE'S CHECKOUT HOLDS, read over the same relay (#1039), so a removal
+		// without discard is refused or recorded on its guest's word.
+		workspaces.checkout = (&checkoutReader{computes: a, plane: plane}).read
 	}
 
 	// ATTACH IS SERVED WHETHER OR NOT A NODE WIRE IS: one that is not answers not offered,

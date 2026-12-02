@@ -98,6 +98,8 @@ type fakeEdge struct {
 	readState, readStorage string
 	readStates             []string
 	readRequest            string
+	// readRemovalRefusal is what a read answers the last removal's refusal with.
+	readRemovalRefusal string
 	// clientStatus, when set, is the status clientRefused answers with.
 	clientStatus int
 	deviceStatus int
@@ -219,6 +221,7 @@ func newFakeEdge(t *testing.T) *fakeEdge {
 		e.mu.Lock()
 		id, poll, pad := e.answerID, e.pollID, e.padRead
 		readState, readStorage, readRequest := e.readState, e.readStorage, e.readRequest
+		removalRefusal := e.readRemovalRefusal
 		if len(e.readStates) > 0 {
 			readState = e.readStates[0]
 			if len(e.readStates) > 1 {
@@ -247,7 +250,7 @@ func newFakeEdge(t *testing.T) *fakeEdge {
 			state = readState
 		}
 		writeJSON(w, http.StatusOK, apiwire.WorkspaceResponse{ID: id, Name: "feature-one", State: state,
-			Storage: readStorage, Request: readRequest})
+			Storage: readStorage, Request: readRequest, RemovalRefusal: removalRefusal})
 	})
 	mux.HandleFunc("DELETE /api/v1/workspaces/{id}", func(w http.ResponseWriter, r *http.Request) {
 		if !e.authorised(w, r) {
@@ -2587,6 +2590,35 @@ func TestARemovalEndedOnALostStoreIsShownAsWhatItIs(t *testing.T) {
 		!strings.Contains(out.String(), "discard not performed: store acknowledged lost") ||
 		strings.Contains(out.String(), "destroyed") {
 		t.Errorf("a removal that ended on a lost store: %v, %q", err, out.String())
+	}
+}
+
+// A REMOVAL REFUSED WHEN IT WAS CARRIED OUT ENDS ITS WAIT (#1039): the workspace runs on
+// with no request and the refusal on it, and the wait says so rather than waiting out its
+// bound.
+func TestAWaitForARemovalEndsOnItsRefusal(t *testing.T) {
+	t.Parallel()
+
+	e := newFakeEdge(t)
+	e.readStates = []string{string(workspace.StateRunning)}
+	e.readRemovalRefusal = "removal refused: when it was carried out, its checkout held work that is nowhere else"
+	out := &syncBuffer{}
+	env := testEnv(t, out, nil)
+	if err := saveCredentials(configDir(t, env), &credentials{Server: e.srv.URL, LoginID: "one",
+		AccessToken: "bat_first", AccessExpiresAt: time.Now().Add(time.Hour), RefreshToken: "brt_first"}); err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+
+	err := Run(t.Context(), env, []string{"rm", strings.Repeat("1", 32), "--wait", "--timeout", "1m"})
+	if err == nil || !strings.Contains(err.Error(), "was not removed") ||
+		!strings.Contains(err.Error(), "held work that is nowhere else") {
+		t.Fatalf("a refused removal's wait answered %v", err)
+	}
+
+	if took := time.Since(start); took > 30*time.Second {
+		t.Fatalf("a refused removal's wait took %s", took)
 	}
 }
 

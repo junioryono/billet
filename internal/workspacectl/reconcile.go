@@ -375,6 +375,9 @@ func (c *Controller) workspaces(ctx context.Context) error {
 		var err error
 
 		switch {
+		case ws.GuardedRemoval() && ws.State != workspace.StateDestroying:
+			// ITS OWNER'S REMOVAL WITHOUT DISCARD, begun only on a saved checkout (#1039).
+			err = c.removeSaved(ctx, *ws)
 		case ws.Request == workspace.RequestDestroy && ws.State != workspace.StateDestroying:
 			err = c.alloc.BeginDestroy(ctx, ws.ID, ws.Epoch)
 		case ws.State == workspace.StateDestroying:
