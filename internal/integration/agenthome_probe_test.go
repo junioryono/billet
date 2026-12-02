@@ -138,6 +138,16 @@ type dirLockOptions struct {
 // errLockBusy is a lock still held after every retry.
 var errLockBusy = errors.New("agenthome: the lock is held elsewhere")
 
+// lockBusy is errLockBusy with what trying cost, so a refresher that gave up is measured too.
+type lockBusy struct {
+	attempts int
+	waited   time.Duration
+}
+
+func (lockBusy) Error() string { return errLockBusy.Error() }
+
+func (lockBusy) Is(target error) bool { return target == errLockBusy }
+
 // dirLock is one held lock: its renewals run until it is released or compromised.
 type dirLock struct {
 	path string
@@ -167,12 +177,15 @@ func acquireDirLock(path string, opts dirLockOptions) (*dirLock, error) {
 
 	held := func() (*dirLock, error) {
 		l := &dirLock{path: path, opts: opts, stop: make(chan struct{}), done: make(chan struct{}), steals: steals,
-			attempts: attempts, waited: time.Since(began)}
+			attempts: attempts}
 		if err := l.stamp(); err != nil {
 			_ = os.Remove(path)
 
 			return nil, err
 		}
+
+		// THE WAIT RUNS TO HOLDING IT, its stamp included.
+		l.waited = time.Since(began)
 
 		go l.renew()
 
@@ -202,7 +215,7 @@ func acquireDirLock(path string, opts dirLockOptions) (*dirLock, error) {
 		}
 
 		if retry >= opts.Retries {
-			return nil, errLockBusy
+			return nil, lockBusy{attempts: attempts, waited: time.Since(began)}
 		}
 
 		time.Sleep(backoff)
@@ -262,8 +275,13 @@ func tryDirLock(path string, opts dirLockOptions, checkStale bool) error {
 // shows (`utimensat` to the next whole second plus 5 ms right after each `mkdir`): the time
 // is the holder's clock rounded up, and what it remembers is the mtime read back.
 func (l *dirLock) stamp() error {
-	now := l.opts.Now()
-	at := now.Truncate(time.Second).Add(time.Second + 5*time.Millisecond)
+	// THE CEILING OF THE SECOND, as Math.ceil gives it: a time already on a second stays there.
+	at := l.opts.Now().Truncate(time.Second)
+	if at.Before(l.opts.Now()) {
+		at = at.Add(time.Second)
+	}
+
+	at = at.Add(5 * time.Millisecond)
 
 	if err := os.Chtimes(l.path, at, at); err != nil {
 		return fmt.Errorf("agenthome: stamp the lock: %w", err)
@@ -275,7 +293,7 @@ func (l *dirLock) stamp() error {
 	}
 
 	l.mu.Lock()
-	l.mtime, l.lastUpdate = st.ModTime(), now
+	l.mtime, l.lastUpdate = st.ModTime(), l.opts.Now()
 	l.mu.Unlock()
 
 	return nil
@@ -354,6 +372,14 @@ func (l *dirLock) renew() {
 		}
 
 		if err := l.touch(); err != nil {
+			// A LOCK GONE WHEN ITS STAMP IS WRITTEN is lost at once, as proper-lockfile
+			// treats ENOENT from its utimes.
+			if errors.Is(err, fs.ErrNotExist) {
+				l.compromise("the lock was removed")
+
+				return
+			}
+
 			if last.Add(l.opts.Stale).Before(l.opts.Now()) {
 				l.compromise("the lock could not be renewed within the stale threshold")
 
@@ -423,7 +449,12 @@ func (l *dirLock) release() error {
 		return nil
 	}
 
-	if err := os.Remove(l.path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	// A LIMIT, as in proper-lockfile's own unlock: the check above and this removal are two
+	// operations, so a lock taken over between them is removed. The stand-in only narrows the
+	// window upstream leaves open; it cannot close it with a directory lock.
+	if err := os.Remove(l.path); errors.Is(err, fs.ErrNotExist) {
+		l.compromise("the lock was removed")
+	} else if err != nil {
 		return fmt.Errorf("agenthome: release the lock: %w", err)
 	}
 
@@ -448,13 +479,12 @@ type standInTokens struct {
 	granted int
 	logouts int
 	unknown int
-	// arrived counts, per trial, the guests at the barrier, and open is closed once both are.
-	arrived map[int]int
-	open    map[int]chan struct{}
+	// gates are the barriers, one per batch and trial.
+	gates map[gateKey]*gate
 }
 
 func newStandInTokens() *standInTokens {
-	return &standInTokens{spent: map[string]bool{}, arrived: map[int]int{}, open: map[int]chan struct{}{}}
+	return &standInTokens{spent: map[string]bool{}, gates: map[gateKey]*gate{}}
 }
 
 // reset starts a new login and answers its first refresh token.
@@ -513,27 +543,69 @@ func (s *standInTokens) counts() (int, int) {
 
 // barrier waits until guests guests have arrived for trial, or limit passes, so a trial's
 // attempts start together however far one guest's earlier trials ran over.
-func (s *standInTokens) barrier(trial, guests int, limit time.Duration) bool {
+//
+// A GATE IS ONE BATCH'S ONE TRIAL, its number of guests fixed when the first arrives: a
+// guest counts once however often it asks, a guest asking for another number is refused, and
+// a gate that expired before every guest arrived fails for all of them, a late one included,
+// so no trial is ever certified as contended that was not.
+func (s *standInTokens) barrier(batch string, trial int, guest string, guests int, limit time.Duration) bool {
+	key := gateKey{batch, trial}
+
 	s.mu.Lock()
 
-	ch, ok := s.open[trial]
+	g, ok := s.gates[key]
 	if !ok {
-		ch = make(chan struct{})
-		s.open[trial] = ch
+		g = &gate{want: guests, names: map[string]bool{}, open: make(chan struct{})}
+		s.gates[key] = g
 	}
 
-	s.arrived[trial]++
-	if s.arrived[trial] == guests {
-		close(ch)
+	if g.want != guests || g.expired {
+		s.mu.Unlock()
+
+		return false
+	}
+
+	g.names[guest] = true
+	if len(g.names) == g.want && !g.opened {
+		g.opened = true
+		close(g.open)
 	}
 	s.mu.Unlock()
 
+	timer := time.NewTimer(limit)
+	defer timer.Stop()
+
 	select {
-	case <-ch:
+	case <-g.open:
 		return true
-	case <-time.After(limit):
-		return false
+	case <-timer.C:
 	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if g.opened {
+		return true
+	}
+
+	g.expired = true
+
+	return false
+}
+
+// gateKey names a barrier: a batch (the trials one start time began) and a trial in it.
+type gateKey struct {
+	batch string
+	trial int
+}
+
+// gate is one barrier's state.
+type gate struct {
+	want    int
+	names   map[string]bool
+	open    chan struct{}
+	opened  bool
+	expired bool
 }
 
 // ServeHTTP is the endpoint: POST /reset, POST /token with refresh_token, POST
@@ -541,7 +613,9 @@ func (s *standInTokens) barrier(trial, guests int, limit time.Duration) bool {
 func (s *standInTokens) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.Method == http.MethodPost && r.URL.Path == "/reset":
-		writeJSON(w, http.StatusOK, map[string]string{"refresh_token": s.reset()})
+		// A STAND-IN'S SEED, NAMED SO, which what the harness records does not redact as a
+		// credential: it is none, and a seed redacted would seed nothing.
+		writeJSON(w, http.StatusOK, map[string]string{"seed": s.reset()})
 	case r.Method == http.MethodPost && r.URL.Path == "/token":
 		if err := r.ParseForm(); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_request"})
@@ -558,16 +632,17 @@ func (s *standInTokens) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_request"})
 		}
 	case r.Method == http.MethodPost && r.URL.Path == "/barrier":
-		trial, err1 := strconv.Atoi(r.URL.Query().Get("trial"))
-		guests, err2 := strconv.Atoi(r.URL.Query().Get("guests"))
+		q := r.URL.Query()
+		trial, err1 := strconv.Atoi(q.Get("trial"))
+		guests, err2 := strconv.Atoi(q.Get("guests"))
 
-		if err1 != nil || err2 != nil || guests < 1 {
+		if err1 != nil || err2 != nil || guests < 1 || q.Get("batch") == "" || q.Get("guest") == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_request"})
 
 			return
 		}
 
-		if !s.barrier(trial, guests, 4*time.Minute) {
+		if !s.barrier(q.Get("batch"), trial, q.Get("guest"), guests, 4*time.Minute) {
 			writeJSON(w, http.StatusRequestTimeout, map[string]string{"error": "the other guest never arrived"})
 
 			return
@@ -620,7 +695,7 @@ const (
 	outcomeAhead       = "other_guest_ahead"
 )
 
-func runRefreshProbe(t *testing.T, dir, _ string, emit func(probeLine)) {
+func runRefreshProbe(t *testing.T, dir, guest string, emit func(probeLine)) {
 	t.Helper()
 
 	endpoint := probeEnv(t, "BILLET_AGENTHOME_TOKEN_URL")
@@ -642,7 +717,13 @@ func runRefreshProbe(t *testing.T, dir, _ string, emit func(probeLine)) {
 
 	creds := filepath.Join(dir, ".credentials.json")
 	client := &http.Client{Timeout: 30 * time.Second}
-	guests := probeInt(t, "BILLET_AGENTHOME_GUESTS", 0)
+	// THE BARRIER IS ASKED FOR, NEVER LEFT OUT BY OMISSION: 1 runs a guest alone, and more
+	// than 1 holds every trial until they all reach it.
+	guests, err := strconv.Atoi(probeEnv(t, "BILLET_AGENTHOME_GUESTS"))
+	if err != nil || guests < 1 {
+		t.Fatalf("BILLET_AGENTHOME_GUESTS is %q; how many guests run these trials", os.Getenv("BILLET_AGENTHOME_GUESTS"))
+	}
+
 	indeterminate := 0
 
 	for k := 1; k <= trials; k++ {
@@ -653,7 +734,7 @@ func runRefreshProbe(t *testing.T, dir, _ string, emit func(probeLine)) {
 		// AND, WITH A BARRIER, NOT BEFORE THE OTHER GUEST IS READY FOR THE SAME TRIAL: a
 		// schedule alone lets a guest whose trials ran long drift a trial behind, and two
 		// guests a trial apart never contend.
-		if guests > 1 && !standInBarrier(t.Context(), endpoint, k, guests) {
+		if guests > 1 && !standInBarrier(t.Context(), endpoint, strconv.FormatInt(start.UnixMilli(), 10), k, guest, guests) {
 			emit(probeLine{Trial: k, Outcome: outcomeCouldNotTel, Detail: "the other guest never reached the trial"})
 
 			indeterminate++
@@ -693,11 +774,11 @@ func runRefreshProbe(t *testing.T, dir, _ string, emit func(probeLine)) {
 //
 // ITS OWN CLIENT, longer than the endpoint's own wait: the other guest's trial before may run
 // for tens of seconds at a long round trip.
-func standInBarrier(ctx context.Context, endpoint string, trial, guests int) bool {
+func standInBarrier(ctx context.Context, endpoint, batch string, trial int, guest string, guests int) bool {
 	client := &http.Client{Timeout: 5 * time.Minute}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		fmt.Sprintf("%s/barrier?trial=%d&guests=%d", endpoint, trial, guests), http.NoBody)
+		fmt.Sprintf("%s/barrier?%s", endpoint, url.Values{"batch": {batch}, "trial": {strconv.Itoa(trial)}, "guest": {guest}, "guests": {strconv.Itoa(guests)}}.Encode()), http.NoBody)
 	if err != nil {
 		return false
 	}
@@ -720,8 +801,9 @@ func refreshTrial(ctx context.Context, client *http.Client, endpoint, creds stri
 	stall time.Duration, write string,
 ) trialResult {
 	lock, err := acquireDirLock(creds+".lock", opts)
-	if errors.Is(err, errLockBusy) {
-		return trialResult{outcome: outcomeBusy}
+	var busy lockBusy
+	if errors.As(err, &busy) {
+		return trialResult{outcome: outcomeBusy, attempts: busy.attempts, waited: busy.waited}
 	}
 
 	if err != nil {
@@ -963,12 +1045,20 @@ func appendOnce(path string, line []byte, fsync bool) error {
 		if err := f.Sync(); err != nil {
 			_ = f.Close()
 
-			return err
+			return fmt.Errorf("%w: fsync: %w", errAfterWrite, err)
 		}
 	}
 
-	return f.Close()
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("%w: close: %w", errAfterWrite, err)
+	}
+
+	return nil
 }
+
+// errAfterWrite is a failure once the line was written: the bytes may be in the file, so
+// whether the append landed is unknown, not refused.
+var errAfterWrite = errors.New("agenthome: failed after the write")
 
 // percentiles summarises samples in milliseconds: p50, p95, p99 and the maximum.
 func percentiles(samples []time.Duration) map[string]float64 {
@@ -1008,7 +1098,7 @@ func runRewriteProbe(t *testing.T, dir, guest string, emit func(probeLine)) {
 		MaxBackoff: time.Second, Now: time.Now,
 	}
 
-	corrupt, lost, busy, written := 0, 0, 0, 0
+	corrupt, lost, busy, written, compromised, unknown := 0, 0, 0, 0, 0, 0
 
 	for round := 1; round <= rounds; round++ {
 		var lock *dirLock
@@ -1034,13 +1124,20 @@ func runRewriteProbe(t *testing.T, dir, guest string, emit func(probeLine)) {
 		case errors.Is(readErr, errNotJSON):
 			corrupt++
 			doc = map[string]int{}
+		case errors.Is(readErr, errNoDocument) && written > 0:
+			// GONE AFTER WE WROTE IT is no lost update the other writer made; it is something
+			// this probe cannot account for.
+			unknown++
+			doc = map[string]int{}
+		case errors.Is(readErr, errNoDocument):
+			doc = map[string]int{}
 		case readErr != nil:
 			t.Fatalf("read the document: %v", readErr)
 		}
 
 		// OUR OWN LAST WRITE IS IN WHAT WE READ, or the other writer's rewrite lost it: the
 		// round we last wrote, not the round before, since a round refused the lock wrote none.
-		if written > 0 && doc[guest] != written {
+		if written > 0 && readErr == nil && doc[guest] != written {
 			lost++
 		}
 
@@ -1060,14 +1157,29 @@ func runRewriteProbe(t *testing.T, dir, guest string, emit func(probeLine)) {
 			if err := lock.release(); err != nil {
 				t.Fatalf("release the lock: %v", err)
 			}
+
+			switch lock.Compromised() {
+			case "":
+			case couldNotTellLock:
+				unknown++
+			default:
+				compromised++
+			}
 		}
 	}
 
 	emit(probeLine{Outcome: "ok", Values: map[string]float64{
 		"rounds": float64(rounds), "corrupt_reads": float64(corrupt), "lost_own_writes": float64(lost),
-		"lock_busy": float64(busy),
+		"lock_busy": float64(busy), "lock_compromised": float64(compromised), "lock_unknown": float64(unknown),
 	}})
+
+	if unknown > 0 {
+		t.Errorf("%d rounds could not tell whether their lock was still theirs, or found the document gone", unknown)
+	}
 }
+
+// errNoDocument is a document not there, which before the first write is an empty one.
+var errNoDocument = errors.New("agenthome: the document is not there")
 
 // errNotJSON is a document that was read whole and does not parse.
 var errNotJSON = errors.New("agenthome: the document does not parse")
@@ -1076,7 +1188,7 @@ var errNotJSON = errors.New("agenthome: the document does not parse")
 func readDocument(path string) (map[string]int, error) {
 	raw, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
-		return map[string]int{}, nil
+		return map[string]int{}, errNoDocument
 	}
 
 	if err != nil {
@@ -1129,6 +1241,8 @@ func runLinkCutProbe(t *testing.T, dir, guest string, emit func(probeLine)) {
 		outcome := "acknowledged"
 
 		switch {
+		case errors.Is(d.err, errAfterWrite):
+			outcome = "durability_unknown"
 		case d.err != nil:
 			outcome = "refused"
 		case d.took > 30*time.Second:
@@ -1162,6 +1276,17 @@ func runLinkCutProbe(t *testing.T, dir, guest string, emit func(probeLine)) {
 				case d := <-results:
 					record(d)
 				case <-wait:
+					// WHAT HAD ANSWERED BY THE DEADLINE is taken first, so a completion queued
+					// beside the deadline is not called unacknowledged.
+					for drained := false; !drained; {
+						select {
+						case d := <-results:
+							record(d)
+						default:
+							drained = true
+						}
+					}
+
 					for s, began := range pending {
 						counts["unacknowledged"]++
 

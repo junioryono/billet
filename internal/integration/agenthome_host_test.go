@@ -21,12 +21,18 @@ import (
 // as requests, or removes from its control directory.
 var requestName = regexp.MustCompile(`^\d+\.json$`)
 
-// onlyGuests answers only a caller whose address is in the guests' prefix and is not the
-// host's own, which is the address any process on the host would connect from.
-func onlyGuests(host netip.Addr, guests netip.Prefix, h http.Handler) http.Handler {
+// resultName is an answer's file name, NNN.result.json.
+var resultName = regexp.MustCompile(`^\d+\.result\.json$`)
+
+// onlyGuests answers only a caller that is one of the run's guests: an address admitted (the
+// guests' own leases), in the guests' prefix, and not the host's own, which is the address any
+// process on the host would connect from.
+func onlyGuests(host netip.Addr, guests netip.Prefix, admitted []netip.Addr, h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		peer, err := netip.ParseAddrPort(r.RemoteAddr)
-		if err != nil || peer.Addr().Unmap() == host.Unmap() || !guests.Contains(peer.Addr().Unmap()) {
+		addr := peer.Addr().Unmap()
+
+		if err != nil || addr == host.Unmap() || !guests.Contains(addr) || !slices.Contains(admitted, addr) {
 			http.Error(w, "not a guest of this run", http.StatusForbidden)
 
 			return
@@ -36,26 +42,81 @@ func onlyGuests(host netip.Addr, guests netip.Prefix, h http.Handler) http.Handl
 	})
 }
 
-// secretPatterns are what a guest's output may show of a credential: a Ceph key in mount
-// options, a token or key field of a JSON document (raw, or escaped inside a JSON string), and
-// an Anthropic key.
+// secretPatterns are what a guest's output may show of a credential, in plain text: a Ceph key
+// in mount options, a token or key field of a JSON document, an Authorization header's bearer,
+// a JWT, and an Anthropic or OpenAI key.
 var secretPatterns = []struct {
 	re   *regexp.Regexp
 	with string
 }{
-	{regexp.MustCompile(`secret=[^,\s"\\]*`), "secret=<redacted>"},
-	{regexp.MustCompile(`(?i)((?:access|refresh|id)_?token|\bkey)(\\?"\s*:\s*\\?")[^"\\]*`), "${1}${2}<redacted>"},
-	{regexp.MustCompile(`sk-ant-[A-Za-z0-9_-]+`), "<redacted>"},
+	{regexp.MustCompile(`\bsecret=[^,\s"]*`), "secret=<redacted>"},
+	{
+		// ANY FIELD NAMED FOR A KEY, A TOKEN OR A SECRET whose value is a string, under any
+		// prefix (session_token, secret_access_key, OPENAI_API_KEY).
+		regexp.MustCompile(`(?i)("[a-z0-9_]*(?:key|token|secret)[a-z0-9_]*"\s*:\s*")(?:[^"\\]|\\.)*"`),
+		`${1}<redacted>"`,
+	},
+	{regexp.MustCompile(`(?im)^(\s*key\s*=\s*)\S+`), "${1}<redacted>"},
+	{regexp.MustCompile(`\bAQ[A-Za-z0-9+/]{38}==`), "<redacted>"},
+	{regexp.MustCompile(`(?i)\b(authorization:\s*bearer)\s+\S+`), "${1} <redacted>"},
+	{regexp.MustCompile(`\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*`), "<redacted>"},
+	{regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{16,}`), "<redacted>"},
 }
 
-// redactSecrets replaces every credential secretPatterns finds, so what is kept of a guest's
-// output carries none.
-func redactSecrets(b []byte) []byte {
+// ansiEscape is a terminal's colour or cursor sequence, which jq and others print on a pty
+// and which would otherwise sit between a field's name and its value.
+var ansiEscape = regexp.MustCompile(`\x1b\[[0-9;?]*[A-Za-z]`)
+
+// redactText replaces every credential secretPatterns finds in plain text, its terminal
+// sequences removed first.
+func redactText(s string) string {
+	s = ansiEscape.ReplaceAllString(s, "")
+
 	for _, p := range secretPatterns {
-		b = p.re.ReplaceAll(b, []byte(p.with))
+		s = p.re.ReplaceAllString(s, p.with)
 	}
 
-	return b
+	return s
+}
+
+// redactSecrets is a JSON document with every string in it redacted as plain text, so a
+// credential a guest printed is found however the document escaped it, and the document still
+// parses. Bytes that are not a JSON document are redacted as text.
+func redactSecrets(b []byte) []byte {
+	var doc any
+	if err := json.Unmarshal(b, &doc); err != nil {
+		return []byte(redactText(string(b)))
+	}
+
+	out, err := json.Marshal(redactValue(doc))
+	if err != nil {
+		return []byte(redactText(string(b)))
+	}
+
+	return out
+}
+
+// redactValue redacts every string within a decoded JSON value, keys included.
+func redactValue(v any) any {
+	switch v := v.(type) {
+	case string:
+		return redactText(v)
+	case []any:
+		for i := range v {
+			v[i] = redactValue(v[i])
+		}
+
+		return v
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		for k, x := range v {
+			out[redactText(k)] = redactValue(x)
+		}
+
+		return out
+	default:
+		return v
+	}
 }
 
 // onlyNew is the one name in after that is not in before.
@@ -85,6 +146,7 @@ func onlyNew(before, after []string) (string, error) {
 func scriptCommand(script, tag string, limitSeconds int) string {
 	enc := base64.StdEncoding.EncodeToString([]byte(script))
 	file := "/tmp/agenthome-" + tag + ".sh"
+	size := strconv.Itoa(len(enc))
 
 	var b strings.Builder
 
@@ -98,9 +160,14 @@ func scriptCommand(script, tag string, limitSeconds int) string {
 
 	limit := strconv.Itoa(max(limitSeconds, 1)) + "s"
 
-	// ONE CHAIN, so a script whose upload did not decode is not run as an empty one, and one
-	// that cannot be bounded is not run at all (125, timeout(1)'s own "could not run").
-	b.WriteString("if ! command -v timeout >/dev/null; then (exit 125); else base64 -d < " + file + ".b64 > " + file +
+	// ONE CHAIN, so a script is run only whole and bounded:
+	//   - an upload that lost a chunk still decodes, so its length is checked first (a lost
+	//     line is 1000 characters short), and a short one ends 65, sysexits' EX_DATAERR;
+	//   - one that did not decode is not run as an empty one;
+	//   - one that cannot be bounded is not run at all (125, timeout(1)'s own "could not run").
+	b.WriteString("if ! command -v timeout >/dev/null; then (exit 125); " +
+		"elif [ \"$(wc -c < " + file + ".b64 | tr -d ' ')\" != " + size + " ]; then (exit 65); " +
+		"else base64 -d < " + file + ".b64 > " + file +
 		" && timeout -s KILL " + limit + " bash " + file + " </dev/null; fi; " +
 		"printf '\\n@@" + tag + ":%d@@\\n' $?; rm -f " + file + " " + file + ".b64\n")
 

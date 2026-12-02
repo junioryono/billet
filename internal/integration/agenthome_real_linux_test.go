@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -69,6 +70,13 @@ func TestRealAgentHomeFromTwoGuests(t *testing.T) {
 		t.Skip("not root: the jailer chroots, makes a device node and attaches a tap")
 	}
 
+	// A RUN THAT HAS TIME TO MEASURE ANYTHING: it serves requests until a stop, and stops ten
+	// minutes before its deadline so its cleanups can run, so go test's default would end it
+	// before it began.
+	if d, ok := t.Deadline(); ok && time.Until(d) < time.Hour {
+		t.Fatalf("the test's deadline is %v away; run it with -test.timeout of hours", time.Until(d).Round(time.Second))
+	}
+
 	image := requiredEnv(t, "BILLET_TEST_GOLDEN_IMAGE", "a session image written image@generation")
 	cachePool := requiredEnv(t, "BILLET_TEST_CACHE_POOL", "the per-job clone pool")
 	imagePool := requiredEnv(t, "BILLET_TEST_IMAGE_POOL", "the golden-image pool")
@@ -79,8 +87,8 @@ func TestRealAgentHomeFromTwoGuests(t *testing.T) {
 	results := requiredEnv(t, "BILLET_AGENTHOME_OUT", "the results file")
 	homesConf := requiredEnv(t, "BILLET_TEST_CEPHFS_CONF", "the homes cluster's ceph.conf")
 	guestNet, err := netip.ParsePrefix(requiredEnv(t, "BILLET_AGENTHOME_GUEST_NET", "the session bridge's prefix"))
-	if err != nil {
-		t.Fatalf("BILLET_AGENTHOME_GUEST_NET: %v", err)
+	if err != nil || guestNet.Addr().Is4In6() {
+		t.Fatalf("BILLET_AGENTHOME_GUEST_NET is not an IPv4 or IPv6 prefix of its own family: %v", err)
 	}
 
 	ifbPrefix := requiredEnv(t, "BILLET_AGENTHOME_IFB_PREFIX", "a prefix of the run's own for its ifb devices")
@@ -112,6 +120,10 @@ func TestRealAgentHomeFromTwoGuests(t *testing.T) {
 		t.Fatalf("open the results file: %v", err)
 	}
 	defer out.Close()
+
+	if err := rootsFile(out); err != nil {
+		t.Fatalf("the results file: %v", err)
+	}
 
 	record := func(v any) {
 		b, err := json.Marshal(v)
@@ -175,7 +187,6 @@ func TestRealAgentHomeFromTwoGuests(t *testing.T) {
 	}
 
 	tokens := newStandInTokens()
-	serving := serveAgentHomeHost(t, hostAddr, guestNet, doc, tokens)
 
 	// TWO GUESTS, each a job's VM held open by a command that never ends, with a terminal.
 	cephCfg := config.CephConfig{
@@ -226,7 +237,18 @@ func TestRealAgentHomeFromTwoGuests(t *testing.T) {
 
 		guests[g] = &agentHomeGuest{name: g, instance: name, tap: tap, ifb: ifbPrefix + g}
 		guests[g].shell = openGuestShell(t, p, name)
-		record(map[string]string{"event": "launched", "guest": g, "tap": tap})
+
+		// ITS ADDRESS, the one the stand-ins will answer: a guest's lease on the run's bridge.
+		res := guests[g].shell.run(t.Context(), "ip -4 -o addr show dev eth0 | awk '{print $4}' | cut -d/ -f1",
+			time.Minute)
+
+		addr, err := netip.ParseAddr(strings.TrimSpace(res.output))
+		if res.exit != 0 || err != nil || !guestNet.Contains(addr) {
+			t.Fatalf("guest %s has no address of BILLET_AGENTHOME_GUEST_NET (status %d)", g, res.exit)
+		}
+
+		guests[g].addr = addr
+		record(map[string]string{"event": "launched", "guest": g, "tap": tap, "addr": addr.String()})
 	}
 
 	t.Cleanup(func() {
@@ -237,6 +259,9 @@ func TestRealAgentHomeFromTwoGuests(t *testing.T) {
 		}
 	})
 
+	serving := serveAgentHomeHost(t, hostAddr, guestNet, []netip.Addr{guests["a"].addr, guests["b"].addr}, doc,
+		tokens)
+
 	// THE HOME, MOUNTED IN EACH GUEST by billet's own command, owned by the account the
 	// agents run as.
 	for _, g := range []string{"a", "b"} {
@@ -245,6 +270,21 @@ func TestRealAgentHomeFromTwoGuests(t *testing.T) {
 
 		if res.exit != 0 {
 			t.Fatalf("guest %s could not mount its home (status %d); the results file has its output", g, res.exit)
+		}
+	}
+
+	// THE LINK CUT'S COMPARISON, asked for by BILLET_AGENTHOME_SECOND_MOUNT: guest B mounts the
+	// home a second time with these options while the home's document is still served.
+	if extra := os.Getenv("BILLET_AGENTHOME_SECOND_MOUNT"); extra != "" {
+		if !regexp.MustCompile(`^[a-z_]+(=[a-z0-9_]+)?(,[a-z_]+(=[a-z0-9_]+)?)*$`).MatchString(extra) {
+			t.Fatalf("BILLET_AGENTHOME_SECOND_MOUNT %q is not a list of mount options", extra)
+		}
+
+		res := guests["b"].shell.run(t.Context(), secondMountScript(serving, extra), 3*time.Minute)
+		record(map[string]any{"event": "second mount", "guest": "b", "exit": res.exit, "output": res.output})
+
+		if res.exit != 0 {
+			t.Fatalf("guest b could not mount its home a second time (status %d)", res.exit)
 		}
 	}
 
@@ -311,10 +351,14 @@ func TestRealAgentHomeLeavesAProductionGuestsReachAlone(t *testing.T) {
 	// connect answers 0 for a connection made, 1 for one refused, 124 for one that got no
 	// answer in 5 s (dropped), and anything else for a probe that did not run.
 	connect := func(target string) int {
-		host, port, ok := strings.Cut(target, ":")
-		if _, err := strconv.Atoi(port); !ok || host == "" || err != nil {
-			t.Fatalf("%q is not host:port", target)
+		// AN ADDRESS, NEVER A NAME: a name that does not resolve also fails to connect, and
+		// would read as the guard's refusal.
+		addrPort, err := netip.ParseAddrPort(target)
+		if err != nil {
+			t.Fatalf("%q is not an address:port: %v", target, err)
 		}
+
+		host, port := addrPort.Addr().String(), strconv.Itoa(int(addrPort.Port()))
 
 		return shell.run(t.Context(), "timeout 5 bash -c 'exec 3<>/dev/tcp/"+host+"/"+port+"'", time.Minute).exit
 	}
@@ -351,8 +395,43 @@ func TestRealAgentHomeLeavesAProductionGuestsReachAlone(t *testing.T) {
 
 // onlyRootWrites says whether dir is a directory, not a link, that root owns and no one else
 // may write, so nothing in it by name is anyone else's.
+//
+// EVERY ANCESTOR TOO, since a directory another may rename can be swapped for one of theirs
+// between this check and a later use: each is root's, and writable by no one else unless it
+// is sticky (as /var/tmp is), where no one else may rename root's entries.
 func onlyRootWrites(dir string) error {
-	st, err := os.Lstat(dir)
+	if !filepath.IsAbs(dir) {
+		return fmt.Errorf("%s is not an absolute path", dir)
+	}
+
+	for p, first := filepath.Clean(dir), true; ; p, first = filepath.Dir(p), false {
+		st, err := os.Lstat(p)
+		if err != nil {
+			return err
+		}
+
+		sys, ok := st.Sys().(*syscall.Stat_t)
+		othersWrite := st.Mode().Perm()&0o022 != 0
+
+		switch {
+		case !st.IsDir():
+			return fmt.Errorf("%s is not a directory", p)
+		case !ok || sys.Uid != 0:
+			return fmt.Errorf("%s is not root's", p)
+		case othersWrite && (first || st.Mode()&os.ModeSticky == 0):
+			return fmt.Errorf("%s is writable by others than root (%v)", p, st.Mode())
+		}
+
+		if p == filepath.Dir(p) {
+			return nil
+		}
+	}
+}
+
+// rootsFile says whether an open file is a regular file of root's that no one else may read
+// or write: a results file that existed before the run keeps the mode it had.
+func rootsFile(f *os.File) error {
+	st, err := f.Stat()
 	if err != nil {
 		return err
 	}
@@ -360,12 +439,12 @@ func onlyRootWrites(dir string) error {
 	sys, ok := st.Sys().(*syscall.Stat_t)
 
 	switch {
-	case !st.IsDir():
-		return fmt.Errorf("%s is not a directory", dir)
+	case !st.Mode().IsRegular():
+		return errors.New("not a regular file")
 	case !ok || sys.Uid != 0:
-		return fmt.Errorf("%s is not root's", dir)
-	case st.Mode().Perm()&0o022 != 0:
-		return fmt.Errorf("%s is writable by others than root (%v)", dir, st.Mode().Perm())
+		return errors.New("not root's")
+	case st.Mode().Perm()&0o077 != 0:
+		return fmt.Errorf("open to others than root (%v)", st.Mode().Perm())
 	}
 
 	return nil
@@ -378,9 +457,11 @@ type agentHomeGuest struct {
 	tap      string
 	ifb      string
 	shell    *guestShell
-	// shaped is whether this run has made the tap's shaping and the ifb, and so may remove
-	// them: an ifb of that name it never made is someone else's.
-	shaped bool
+	addr     netip.Addr
+	// shaped is whether this run has shaped the tap, and ifbMade whether it made the ifb, which
+	// only it then removes: an ifb of that name it never made is someone else's.
+	shaped  bool
+	ifbMade bool
 }
 
 // agentHomeServing is where the guests reach the host's stand-ins.
@@ -399,7 +480,8 @@ type agentHomeServing struct {
 // constant, so what admits a caller is its address. A guest connects from the bridge's
 // prefix; a process on this host connects from the host's own address, which is refused, and
 // cannot take another of the prefix's without root.
-func serveAgentHomeHost(t *testing.T, addr string, guests netip.Prefix, doc string, tokens *standInTokens,
+func serveAgentHomeHost(t *testing.T, addr string, guests netip.Prefix, admitted []netip.Addr, doc string,
+	tokens *standInTokens,
 ) agentHomeServing {
 	t.Helper()
 
@@ -431,7 +513,7 @@ func serveAgentHomeHost(t *testing.T, addr string, guests netip.Prefix, doc stri
 			t.Fatalf("listen on the session bridge: %v", err)
 		}
 
-		srv := &http.Server{Handler: onlyGuests(host, guests, h), ReadHeaderTimeout: 10 * time.Second}
+		srv := &http.Server{Handler: onlyGuests(host, guests, admitted, h), ReadHeaderTimeout: 10 * time.Second}
 		served := make(chan error, 1)
 
 		go func() { served <- srv.Serve(ln) }()
@@ -460,14 +542,44 @@ func serveAgentHomeHost(t *testing.T, addr string, guests netip.Prefix, doc stri
 
 // mountHomeScript is what a guest runs, as root, to mount the home where the agents keep
 // their configuration and give it to the runner account.
+//
+// THE MOUNT IS PROVED, not assumed: the mountpoint itself must be CephFS, under pipefail, so a
+// findmnt that failed is not passed over by what read its output.
 func mountHomeScript(s agentHomeServing) string {
 	return strings.Join([]string{
-		"set -e",
+		"set -eo pipefail",
 		"install -d -m 0700 -o runner -g runner /home/runner/agenthome",
 		"/usr/libexec/billet/billet guest home mount --target /home/runner/agenthome --metadata-url " + s.metadata +
 			" --owner $(id -u runner):$(id -g runner)",
+		"[ \"$(findmnt -n -o FSTYPE --mountpoint /home/runner/agenthome)\" = ceph ]",
 		"install -d -m 0700 -o runner -g runner /home/runner/agenthome/claude /home/runner/agenthome/codex",
-		"findmnt -no FSTYPE,OPTIONS /home/runner/agenthome | sed 's/secret=[^,]*/secret=<hidden>/'",
+		"findmnt -n -o FSTYPE,OPTIONS --mountpoint /home/runner/agenthome",
+	}, "\n")
+}
+
+// secondMountScript mounts the same home again at /mnt/agenthome-rs with billet's options
+// plus extra (such as recover_session=clean), for the link cut's comparison. It reads the
+// home's document from the metadata URL and calls mount(2) itself, so the key goes from that
+// answer to the kernel and nowhere else, as agentguest.Mount sends it; no helper and no argv
+// carries it.
+func secondMountScript(s agentHomeServing, extra string) string {
+	return strings.Join([]string{
+		"set -eo pipefail",
+		"install -d -m 0755 /mnt/agenthome-rs",
+		"python3 -I - '" + s.metadata + "' '" + extra + "' <<'PY'",
+		"import ctypes, json, sys, urllib.request",
+		"base, extra = sys.argv[1], sys.argv[2]",
+		"tok = urllib.request.urlopen(urllib.request.Request(base + '/latest/api/token', method='PUT')).read().decode()",
+		"doc = json.loads(urllib.request.urlopen(urllib.request.Request(base + '/latest/meta-data/billet/home',",
+		"      headers={'X-Metadata-Token': tok})).read())",
+		"src = '%s@%s.%s=%s' % (doc['entity'], doc['fsid'], doc['fs'], doc['path'])",
+		"data = 'mon_addr=%s,secret=%s,ms_mode=secure,noshare,%s' % ('/'.join(doc['monitors']), doc['key'], extra)",
+		"libc = ctypes.CDLL('libc.so.6', use_errno=True)",
+		"if libc.mount(src.encode(), b'/mnt/agenthome-rs', b'ceph', 0, data.encode()) != 0:",
+		"    raise SystemExit('mount: errno %d' % ctypes.get_errno())",
+		"PY",
+		"[ \"$(findmnt -n -o FSTYPE --mountpoint /mnt/agenthome-rs)\" = ceph ]",
+		"findmnt -n -o FSTYPE,OPTIONS --mountpoint /mnt/agenthome-rs",
 	}, "\n")
 }
 
@@ -661,14 +773,36 @@ func (s *guestShell) run(ctx context.Context, script string, limit time.Duration
 
 	// THE GUEST KILLS THE SCRIPT AT limit, and this waits a little past it for the marker
 	// that says so, so a script that hung still ends with its status and frees the shell.
-	for _, chunk := range frameChunks(scriptCommand(script, tag, int(limit/time.Second)), relay.MaxFrame/2) {
-		if err := relay.WriteFrame(s.stream, relay.KindData, []byte(chunk)); err != nil {
-			return gaveUp("the terminal refused the script: " + err.Error())
-		}
-	}
-
+	// THE DEADLINE RUNS FROM THE FIRST FRAME, so a guest that stops reading what is typed
+	// cannot hold the run before the wait for its marker begins.
 	deadline := time.NewTimer(limit + 15*time.Second)
 	defer deadline.Stop()
+
+	typed := make(chan error, 1)
+
+	go func() {
+		for _, chunk := range frameChunks(scriptCommand(script, tag, int(limit/time.Second)), relay.MaxFrame/2) {
+			if err := relay.WriteFrame(s.stream, relay.KindData, []byte(chunk)); err != nil {
+				typed <- err
+
+				return
+			}
+		}
+
+		typed <- nil
+	}()
+
+	select {
+	case err := <-typed:
+		if err != nil {
+			return gaveUp("the terminal refused the script: " + err.Error())
+		}
+	case <-deadline.C:
+		// THE STREAM IS ENDED, so the writer blocked on it returns rather than outliving this.
+		_ = s.stream.Close()
+
+		return gaveUp("the guest did not take the script within its limit")
+	}
 
 	for {
 		s.mu.Lock()
@@ -705,15 +839,23 @@ func shape(ctx context.Context, g *agentHomeGuest, cluster string, rttMillis int
 		return nil
 	}
 
+	// THE TAP IS THIS RUN'S GUEST'S, so its qdiscs are this run's to replace and remove.
 	g.shaped = true
 
-	for _, c := range shapeCommands(g.tap, g.ifb, cluster, rttMillis, lossPct, cut) {
-		if out, err := exec.CommandContext(ctx, c[0], c[1:]...).CombinedOutput(); err != nil {
+	for i, c := range shapeCommands(g.tap, g.ifb, cluster, rttMillis, lossPct, cut) {
+		out, err := exec.CommandContext(ctx, c[0], c[1:]...).CombinedOutput()
+		if err != nil {
 			// NOTHING HALF-APPLIED is left for the next measurement to run under.
 			undo := unshape(ctx, g)
 
 			return errors.Join(fmt.Errorf("%s: %w: %s", strings.Join(c, " "), err, strings.TrimSpace(string(out))),
 				undo)
+		}
+
+		// THE IFB IS THIS RUN'S ONLY ONCE ITS ADD SUCCEEDED: a name already in use is
+		// someone else's, which a rollback must not remove.
+		if i == 0 {
+			g.ifbMade = true
 		}
 	}
 
@@ -728,11 +870,12 @@ func unshape(ctx context.Context, g *agentHomeGuest) error {
 		return nil
 	}
 
-	for _, c := range [][]string{
-		{"tc", "qdisc", "del", "dev", g.tap, "root"},
-		{"tc", "qdisc", "del", "dev", g.tap, "ingress"},
-		{"ip", "link", "del", g.ifb},
-	} {
+	removals := [][]string{{"tc", "qdisc", "del", "dev", g.tap, "root"}, {"tc", "qdisc", "del", "dev", g.tap, "ingress"}}
+	if g.ifbMade {
+		removals = append(removals, []string{"ip", "link", "del", g.ifb})
+	}
+
+	for _, c := range removals {
 		// EACH MAY FIND NOTHING TO REMOVE; what is left is judged below, not here.
 		_ = exec.CommandContext(ctx, c[0], c[1:]...).Run() //nolint:errcheck // the verification below decides
 	}
@@ -742,12 +885,24 @@ func unshape(ctx context.Context, g *agentHomeGuest) error {
 		return fmt.Errorf("could not tell whether %s is still shaped: %w", g.tap, err)
 	}
 
-	if strings.Contains(string(out), "netem") || strings.Contains(string(out), "ingress") {
-		return fmt.Errorf("%s is still shaped after its shaping was removed", g.tap)
+	for _, kind := range []string{"netem", "ingress", "prio"} {
+		if strings.Contains(string(out), "qdisc "+kind) {
+			return fmt.Errorf("%s still carries a %s qdisc after its shaping was removed", g.tap, kind)
+		}
 	}
 
-	if err := exec.CommandContext(ctx, "ip", "link", "show", g.ifb).Run(); err == nil {
-		return fmt.Errorf("%s is still there after it was removed", g.ifb)
+	if g.ifbMade {
+		// GONE ONLY ON THE KERNEL'S WORD: any other failure of the listing is could-not-tell.
+		out, err := exec.CommandContext(ctx, "ip", "link", "show", g.ifb).CombinedOutput()
+
+		switch {
+		case err == nil:
+			return fmt.Errorf("%s is still there after it was removed", g.ifb)
+		case !strings.Contains(string(out), "does not exist"):
+			return fmt.Errorf("could not tell whether %s was removed: %w", g.ifb, err)
+		}
+
+		g.ifbMade = false
 	}
 
 	g.shaped = false
@@ -783,22 +938,24 @@ func serveControl(t *testing.T, dir string, guests map[string]*agentHomeGuest, s
 ) {
 	t.Helper()
 
-	// A REQUEST LEFT FROM AN EARLIER RUN IS NEVER REPLAYED: only names this run has not
-	// answered before are taken, so a directory holding an earlier run's requests starts
-	// with every one of them done.
-	if entries, err := os.ReadDir(dir); err == nil {
-		for _, e := range entries {
-			if n := e.Name(); requestName.MatchString(n) {
-				_ = os.Remove(filepath.Join(dir, n))
+	// NOTHING OF AN EARLIER RUN IS READ AS THIS ONE'S: its requests are never replayed, and
+	// its answers and its ready marker are gone before this run says it is ready. A directory
+	// that cannot be cleared is refused rather than half-trusted.
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read the control directory: %v", err)
+	}
+
+	for _, e := range entries {
+		if n := e.Name(); requestName.MatchString(n) || resultName.MatchString(n) || n == "ready" {
+			if err := os.Remove(filepath.Join(dir, n)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("clear %s from the control directory: %v", n, err)
 			}
 		}
 	}
 
 	record(map[string]string{"event": "ready", "tokens": serving.tokens})
-
-	if err := os.WriteFile(filepath.Join(dir, "ready"), []byte(serving.tokens+"\n"), 0o600); err != nil {
-		t.Fatalf("say ready: %v", err)
-	}
+	writeControlFile(t, dir, "ready", []byte(serving.tokens+"\n"))
 
 	done := map[string]bool{}
 
@@ -897,7 +1054,7 @@ func serveControl(t *testing.T, dir string, guests map[string]*agentHomeGuest, s
 
 			answer(t, dir, name, record, map[string]any{"login": "taken back"})
 		case req.Tokens == "reset":
-			answer(t, dir, name, record, map[string]any{"refresh_token": tokens.reset()})
+			answer(t, dir, name, record, map[string]any{"seed": tokens.reset()})
 		case req.Tokens == "counts":
 			refreshes, logouts := tokens.counts()
 			answer(t, dir, name, record, map[string]any{"refreshes": refreshes, "logouts": logouts})
@@ -956,8 +1113,21 @@ func answer(t *testing.T, dir, name string, record func(any), v map[string]any) 
 
 	b = redactSecrets(b)
 
-	if err := os.WriteFile(filepath.Join(dir, strings.TrimSuffix(name, ".json")+".result.json"), b, 0o600); err != nil {
-		t.Fatalf("write an answer: %v", err)
+	writeControlFile(t, dir, strings.TrimSuffix(name, ".json")+".result.json", b)
+}
+
+// writeControlFile publishes a file in the control directory whole: written beside its name
+// and renamed onto it, so a reader polling for it never reads half of one.
+func writeControlFile(t *testing.T, dir, name string, data []byte) {
+	t.Helper()
+
+	tmp := filepath.Join(dir, "."+name+".tmp")
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		t.Fatalf("write %s: %v", name, err)
+	}
+
+	if err := os.Rename(tmp, filepath.Join(dir, name)); err != nil {
+		t.Fatalf("publish %s: %v", name, err)
 	}
 }
 

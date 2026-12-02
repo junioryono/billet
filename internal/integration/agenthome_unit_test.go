@@ -177,6 +177,14 @@ func TestAgentHomeTakesOnlyNumberedRequests(t *testing.T) {
 			t.Errorf("%q: %v, want %v", name, got, want)
 		}
 	}
+
+	for name, want := range map[string]bool{
+		"001.result.json": true, "001.json": false, "ready": false, "x.result.json": false, ".001.result.json.tmp": false,
+	} {
+		if got := resultName.MatchString(name); got != want {
+			t.Errorf("as an answer, %q: %v, want %v", name, got, want)
+		}
+	}
 }
 
 func TestAgentHomeTokensRotateAndCountAReuseAsALogout(t *testing.T) {
@@ -217,20 +225,57 @@ func TestAgentHomeTheBarrierWaitsForEveryGuest(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := newStandInTokens()
 
-		if s.barrier(1, 2, time.Minute) {
-			t.Fatal("the barrier opened for one guest of two")
-		}
-
-		opened := make(chan bool, 2)
-		for range 2 {
-			go func() { opened <- s.barrier(2, 2, time.Minute) }()
-		}
-
-		for range 2 {
-			if !<-opened {
-				t.Fatal("the barrier did not open when both guests arrived")
+		// BOTH GUESTS, ONCE EACH.
+		both := func(batch string, trial int) []bool {
+			opened := make(chan bool, 2)
+			for _, g := range []string{"a", "b"} {
+				go func() { opened <- s.barrier(batch, trial, g, 2, time.Minute) }()
 			}
+
+			return []bool{<-opened, <-opened}
 		}
+
+		if got := both("batch1", 1); !got[0] || !got[1] {
+			t.Fatalf("the barrier did not open when both guests arrived: %v", got)
+		}
+
+		// A GUEST ASKING TWICE IS STILL ONE GUEST.
+		twice := make(chan bool, 2)
+		for range 2 {
+			go func() { twice <- s.barrier("batch1", 2, "a", 2, time.Minute) }()
+		}
+
+		first, second := <-twice, <-twice
+		if first || second {
+			t.Fatal("one guest asking twice opened a barrier for two")
+		}
+
+		// A LATE GUEST FINDS ITS TRIAL EXPIRED, rather than passing alone.
+		if s.barrier("batch1", 2, "b", 2, time.Minute) {
+			t.Fatal("a guest arriving after its partner's gate expired passed it")
+		}
+
+		// A SECOND BATCH'S TRIAL 1 IS A GATE OF ITS OWN, not the first batch's already open.
+		if s.barrier("batch2", 1, "a", 2, time.Minute) {
+			t.Fatal("a new batch's trial passed on an earlier batch's open gate")
+		}
+
+		if got := both("batch3", 1); !got[0] || !got[1] {
+			t.Fatalf("a fresh batch's barrier did not open for both: %v", got)
+		}
+
+		// A GUEST ASKING FOR ANOTHER NUMBER OF GUESTS IS REFUSED.
+		go func() { _ = s.barrier("batch4", 1, "a", 2, time.Minute) }()
+
+		synctest.Wait()
+
+		if s.barrier("batch4", 1, "b", 3, time.Minute) {
+			t.Fatal("a guest asking for three passed a gate made for two")
+		}
+
+		// THE FIRST GUEST'S WAIT ENDS, so nothing outlives the bubble.
+		time.Sleep(2 * time.Minute)
+		synctest.Wait()
 	})
 }
 
@@ -464,6 +509,29 @@ func TestAgentHomeShapingIsTheClustersTrafficOnly(t *testing.T) {
 		}
 	}
 
+	// THE IFB IS MADE FIRST, which is what lets a failed shaping know whether it made it.
+	if got := strings.Join(cmds[0], " "); got != "ip link add l9ab-ifb-a type ifb" {
+		t.Errorf("the first command is %q, not the ifb's add", got)
+	}
+
+	// ONLY THE CLUSTER'S TRAFFIC IS DELAYED: netem sits under band 3, which only the filter
+	// sends to, and every priority's default is band 2.
+	for _, c := range cmds {
+		line := strings.Join(c, " ")
+
+		if slices.Contains(c, "netem") && !strings.Contains(line, "parent 1:3 ") {
+			t.Errorf("netem is not under band 3: %s", line)
+		}
+
+		if i := slices.Index(c, "priomap"); i >= 0 {
+			for _, band := range c[i+1:] {
+				if band != "1" {
+					t.Errorf("a priority defaults to band %s, not the unshaped band: %s", band, line)
+				}
+			}
+		}
+	}
+
 	// THE GUEST'S OWN PACKETS REACH THE IFB, or its leg shapes nothing.
 	redirected := false
 
@@ -523,6 +591,107 @@ func TestAgentHomeTypedLinesFitRelayFrames(t *testing.T) {
 
 	if strings.Join(chunks, "") != typed {
 		t.Error("the chunks are not what was typed")
+	}
+}
+
+// AN UPLOAD THAT LOST A LINE IS NOT RUN, though what is left still decodes.
+func TestAgentHomeATruncatedUploadIsNotRun(t *testing.T) {
+	t.Parallel()
+
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("no bash")
+	}
+
+	if _, err := exec.LookPath("timeout"); err != nil {
+		t.Skip("no timeout(1) here, and a script is run only bounded")
+	}
+
+	tag := freshLease(t)[:16]
+	typed := scriptCommand("echo ran\n"+strings.Repeat("# padding\n", 200), tag, 30)
+
+	var kept []string
+
+	dropped := false
+
+	for _, line := range strings.SplitAfter(typed, "\n") {
+		if !dropped && strings.HasPrefix(line, "printf %s '") && strings.Contains(typed[strings.Index(typed, line)+len(line):],
+			"printf %s '") {
+			dropped = true
+
+			continue
+		}
+
+		kept = append(kept, line)
+	}
+
+	if !dropped {
+		t.Fatal("the fixture has a single upload line to lose")
+	}
+
+	cmd := exec.CommandContext(t.Context(), bash, "--norc", "--noprofile")
+	cmd.Stdin = strings.NewReader(strings.Join(kept, ""))
+
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("run the typed lines: %v: %s", err, out)
+	}
+
+	body, status, ok := parseMarker(string(out), tag)
+	if !ok || status != 65 || strings.Contains(body, "ran") {
+		t.Errorf("a truncated upload: status %d, ran %v, marker %v; want 65 and not run", status,
+			strings.Contains(body, "ran"), ok)
+	}
+}
+
+// A FILE ALREADY REFRESHED FOR A LATER TRIAL IS THE OTHER GUEST AHEAD, never an adoption.
+func TestAgentHomeARefreshAheadIsNotAnAdoption(t *testing.T) {
+	t.Parallel()
+
+	tokens := newStandInTokens()
+	creds := seedCredentials(t, t.TempDir(), tokens)
+	client := &http.Client{Transport: handlerTransport{tokens}}
+	opts := lockOptions(time.Hour, time.Now)
+
+	if r := refreshTrial(t.Context(), client, "http://tokens", creds, 5, opts, 0, "rename"); r.outcome != outcomeRefreshed {
+		t.Fatalf("trial 5: %+v", r)
+	}
+
+	if r := refreshTrial(t.Context(), client, "http://tokens", creds, 4, opts, 0, "rename"); r.outcome != outcomeAhead {
+		t.Fatalf("trial 4 after trial 5's refresh: %+v, want the other guest ahead", r)
+	}
+}
+
+// A NEW LOCK IS STAMPED AS proper-lockfile's PRECISION PROBE STAMPS IT: the next whole second
+// plus 5 ms, and a time already on a second stays on it.
+func TestAgentHomeANewLockIsStampedAsProperLockfileDoes(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		now, want time.Time
+	}{
+		{time.Date(2026, 12, 2, 7, 8, 1, 984_000_000, time.UTC), time.Date(2026, 12, 2, 7, 8, 2, 5_000_000, time.UTC)},
+		{time.Date(2026, 12, 2, 7, 8, 2, 0, time.UTC), time.Date(2026, 12, 2, 7, 8, 2, 5_000_000, time.UTC)},
+	} {
+		path := filepath.Join(t.TempDir(), "x.lock")
+
+		l, err := acquireDirLock(path, lockOptions(time.Hour, func() time.Time { return tc.now }))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		st, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if !st.ModTime().Equal(tc.want) {
+			t.Errorf("at %v the lock was stamped %v, want %v", tc.now, st.ModTime().UTC(), tc.want)
+		}
+
+		if err := l.release(); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -614,29 +783,51 @@ func TestAgentHomeRedactsWhatAGuestShowedOfACredential(t *testing.T) {
 	t.Parallel()
 
 	in := `ceph rw,name=billet-home-x,secret=AQBxyz==,ms_mode=secure` + "\n" +
-		`{"claudeAiOauth":{"accessToken":"sk-ant-oat01-abc","refreshToken":"sk-ant-ort01-def","expiresAt":1}}` + "\n" +
-		`{"tokens":{"id_token":"eyJ.a.b","access_token":"eyJ.c.d","refresh_token":"rt_1"}}` + "\n" +
-		`{"fsid":"f","key":"AQBkey=="}`
+		`{"claudeAiOauth":{"accessToken":"sk-ant-oat01-abcdefghijklmnop","refreshToken":"rt-with-\"quote\"-def",` +
+		`"expiresAt":1}}` + "\n" +
+		`{"tokens":{"id_token":"eyJhbGc.eyJzdWI.c2ln","access_token":"opaque-at","refresh_token":"rt_1"}}` + "\n" +
+		`{"OPENAI_API_KEY":"sk-proj-abcdefghijklmnopqrst","fsid":"f","key":"AQBkey=="}` + "\n" +
+		`Authorization: Bearer tok-in-a-header` + "\n" +
+		`a bare eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig in a log line` + "\n" +
+		"\x1b[1;34m\"session_token\"\x1b[0m\x1b[1;39m: \x1b[0;32m\"colour-tok\"\x1b[0m" + "\n" +
+		"[client.billet-home-x]\n\tkey = AQBkeyringvalueAAAAAAAAAAAAAAAAAAAAAAAAAA==\n" +
+		`{"aws":{"secret_access_key":"wJalrXUt"}}`
 
-	escaped, err := json.Marshal(map[string]string{"output": in})
+	// AS THE HARNESS KEEPS IT: the guest's output inside a recorded JSON document.
+	recorded, err := json.Marshal(map[string]any{"a": map[string]any{"output": in, "exit": 0}, "request": "001.json"})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	for _, form := range [][]byte{[]byte(in), escaped} {
+	for _, form := range [][]byte{[]byte(in), recorded} {
 		got := string(redactSecrets(form))
 
-		for _, secret := range []string{"AQBxyz", "sk-ant", "def", "eyJ", "rt_1", "AQBkey"} {
+		for _, secret := range []string{
+			"AQBxyz", "sk-ant", "quote", "def", "eyJ", "opaque-at", "rt_1", "AQBkey", "sk-proj", "tok-in-a-header",
+			"colour-tok", "AQBkeyring", "wJalrXUt",
+		} {
 			if strings.Contains(got, secret) {
 				t.Errorf("%q survived in %s", secret, got)
 			}
 		}
 
-		for _, kept := range []string{"ms_mode=secure", "expiresAt", `fsid`} {
+		for _, kept := range []string{"ms_mode=secure", "expiresAt", `fsid`, "in a log line"} {
 			if !strings.Contains(got, kept) {
 				t.Errorf("%q, which is no credential, was lost: %s", kept, got)
 			}
 		}
+	}
+
+	// THE RECORD STILL PARSES, its other fields as they were.
+	var back struct {
+		A struct {
+			Exit int `json:"exit"`
+		} `json:"a"`
+		Request string `json:"request"`
+	}
+
+	if err := json.Unmarshal(redactSecrets(recorded), &back); err != nil || back.Request != "001.json" || back.A.Exit != 0 {
+		t.Errorf("the redacted record does not parse as it was: %v %+v", err, back)
 	}
 }
 
@@ -644,7 +835,8 @@ func TestAgentHomeStandInsAnswerOnlyTheGuests(t *testing.T) {
 	t.Parallel()
 
 	host := netip.MustParseAddr("10.252.0.1")
-	h := onlyGuests(host, netip.MustParsePrefix("10.252.0.0/24"),
+	admitted := []netip.Addr{netip.MustParseAddr("10.252.0.54"), netip.MustParseAddr("10.252.0.56")}
+	h := onlyGuests(host, netip.MustParsePrefix("10.252.0.0/24"), admitted,
 		http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusTeapot) }))
 
 	for _, tc := range []struct {
@@ -652,7 +844,10 @@ func TestAgentHomeStandInsAnswerOnlyTheGuests(t *testing.T) {
 		want int
 	}{
 		{"10.252.0.54:40000", http.StatusTeapot},
+		{"10.252.0.56:40000", http.StatusTeapot},
+		{"10.252.0.55:40000", http.StatusForbidden},
 		{"10.252.0.1:40000", http.StatusForbidden},
+		{"[::ffff:10.252.0.1]:40000", http.StatusForbidden},
 		{"192.168.1.126:40000", http.StatusForbidden},
 		{"[::ffff:10.252.0.54]:40000", http.StatusTeapot},
 		{"not an address", http.StatusForbidden},

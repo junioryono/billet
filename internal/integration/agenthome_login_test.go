@@ -5,6 +5,8 @@ import (
 	"os"
 	"testing"
 
+	"golang.org/x/term"
+
 	"github.com/junioryono/billet/internal/relayterm"
 )
 
@@ -21,6 +23,12 @@ func TestAgentHomeLoginClient(t *testing.T) {
 	socket := os.Getenv("BILLET_AGENTHOME_LOGIN_CLIENT")
 	if socket == "" {
 		t.Skip("BILLET_AGENTHOME_LOGIN_CLIENT is unset; this is the owner's terminal for TestRealAgentHomeFromTwoGuests")
+	}
+
+	// A TERMINAL BOTH WAYS OR NOTHING: what the guest shows while the owner signs in (a
+	// device code, a sign-in page's URL) must reach their screen and no file or log.
+	if !term.IsTerminal(int(os.Stdin.Fd())) || !term.IsTerminal(int(os.Stdout.Fd())) {
+		t.Fatal("run this in a terminal, never with its input or output redirected")
 	}
 
 	conn, err := (&net.Dialer{}).DialContext(t.Context(), "unix", socket)
