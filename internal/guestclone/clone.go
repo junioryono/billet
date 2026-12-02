@@ -959,6 +959,42 @@ func plainGitDir(root int) (bool, error) {
 // empty clone holds a handful of directories, and anything past this many is no empty clone.
 const maxRefEntries = 4096
 
+// boundedNames reads dir's names a batch at a time, at most budget of them: nil, with no
+// error, when dir holds more, so a directory wider than the budget is never read whole.
+// ctx is checked before each batch.
+func boundedNames(ctx context.Context, dir int, budget int) ([]string, error) {
+	fd, err := openDir(dir, ".")
+	if err != nil {
+		return nil, err
+	}
+
+	f := os.NewFile(uintptr(fd), "refs")
+	defer f.Close()
+
+	names := []string{}
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		batch, err := f.Readdirnames(64)
+		names = append(names, batch...)
+
+		if len(names) > budget {
+			return nil, nil
+		}
+
+		if errors.Is(err, io.EOF) {
+			return names, nil
+		}
+
+		if err != nil {
+			return nil, err
+		}
+	}
+}
+
 // holdsNoRef reports whether the repository in checkout holds no ref of the files backend:
 // no entry but a directory beneath .git/refs, and no ref line in .git/packed-refs, which is
 // read only as a regular file. It reads at most maxRefEntries entries and stops with ctx.
@@ -980,17 +1016,14 @@ func holdsNoRef(ctx context.Context, checkout string) (bool, error) {
 	var walk func(dir int) (bool, error)
 
 	walk = func(dir int) (bool, error) {
-		names, err := dirNames(dir)
-		if err != nil {
+		names, err := boundedNames(ctx, dir, maxRefEntries-seen)
+		if err != nil || names == nil {
 			return false, err
 		}
 
-		for _, name := range names {
-			seen++
-			if seen > maxRefEntries {
-				return false, nil
-			}
+		seen += len(names)
 
+		for _, name := range names {
 			if err := ctx.Err(); err != nil {
 				return false, err
 			}
@@ -1026,17 +1059,20 @@ func holdsNoRef(ctx context.Context, checkout string) (bool, error) {
 		return none, err
 	}
 
-	// NEVER WAITED ON: opened without blocking, and read only once it is proved a regular
-	// file, so a FIFO or a device of the name holds nothing up.
-	packed, err := unix.Openat(git, "packed-refs", unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
-	if errors.Is(err, unix.ENOENT) {
-		return true, nil
-	}
+	// NEVER WAITED ON, NOR A DEVICE OPENED: typed before it is opened, opened without
+	// blocking, and read only once the descriptor is proved the same regular file.
+	var before unix.Stat_t
 
-	if errors.Is(err, unix.ELOOP) {
+	switch err := unix.Fstatat(git, "packed-refs", &before, unix.AT_SYMLINK_NOFOLLOW); {
+	case errors.Is(err, unix.ENOENT):
+		return true, nil
+	case err != nil:
+		return false, err
+	case uint32(before.Mode)&unix.S_IFMT != unix.S_IFREG:
 		return false, nil
 	}
 
+	packed, err := unix.Openat(git, "packed-refs", unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return false, err
 	}
@@ -1049,7 +1085,7 @@ func holdsNoRef(ctx context.Context, checkout string) (bool, error) {
 		return false, err
 	}
 
-	if uint32(st.Mode)&unix.S_IFMT != unix.S_IFREG {
+	if uint32(st.Mode)&unix.S_IFMT != unix.S_IFREG || st.Ino != before.Ino || devOf(&st) != devOf(&before) {
 		return false, nil
 	}
 

@@ -1146,3 +1146,70 @@ func TestAnEmptyClonesRefCheckEnds(t *testing.T) {
 		}
 	}
 }
+
+// THE REF CHECK ITSELF ANSWERS, WITH TIME TO SPARE, WHATEVER THE REFS HOLD (#1150): a
+// packed-refs that is a FIFO, with no writer or an idle one, or a directory wider than its
+// budget, is a repository holding something, answered at once rather than waited on.
+func TestTheRefCheckAnswersAtOnce(t *testing.T) {
+	t.Parallel()
+
+	for name, spoil := range map[string]func(t *testing.T, gitDir string){
+		"a packed-refs FIFO with no writer": func(t *testing.T, gitDir string) {
+			t.Helper()
+
+			if err := unix.Mkfifo(filepath.Join(gitDir, "packed-refs"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"a packed-refs FIFO with an idle writer": func(t *testing.T, gitDir string) {
+			t.Helper()
+
+			fifo := filepath.Join(gitDir, "packed-refs")
+			if err := unix.Mkfifo(fifo, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			writer, err := os.OpenFile(fifo, os.O_RDWR, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			t.Cleanup(func() { writer.Close() })
+		},
+		"a directory wider than the budget": func(t *testing.T, gitDir string) {
+			t.Helper()
+
+			for i := range maxRefEntries + 1 {
+				if err := os.Mkdir(filepath.Join(gitDir, "refs", "heads", "d"+strconv.Itoa(i)), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+		},
+	} {
+		dir := t.TempDir()
+		gitDir := filepath.Join(dir, ".git")
+
+		if err := os.MkdirAll(filepath.Join(gitDir, "refs", "heads"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		if none, err := holdsNoRef(t.Context(), dir); err != nil || !none {
+			t.Fatalf("%s: an empty refs tree = %t, %v; want no ref", name, none, err)
+		}
+
+		spoil(t, gitDir)
+
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+		none, err := holdsNoRef(ctx, dir)
+
+		if ctx.Err() != nil {
+			t.Errorf("%s: the check ran out its time", name)
+		}
+
+		cancel()
+
+		if err != nil || none {
+			t.Errorf("%s: = %t, %v; want a ref held, answered", name, none, err)
+		}
+	}
+}
