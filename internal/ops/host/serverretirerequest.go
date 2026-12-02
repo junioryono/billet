@@ -1195,8 +1195,8 @@ func judgeNodes(m retireMode, in *retireInput, identity string, registrations []
 	}
 
 	known := map[string]rollout.Registration{}
-	for _, reg := range registrations {
-		known[reg.Name] = reg
+	for i := range registrations {
+		known[registrations[i].Name] = registrations[i]
 	}
 
 	for name := range byName {

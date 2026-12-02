@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/junioryono/billet/internal/upgradeclaim"
 	"github.com/junioryono/billet/internal/version"
 )
 
@@ -40,6 +41,10 @@ type Host struct {
 	Wire int
 	// Live is whether this deployment is currently in contact with it.
 	Live bool
+	// UpgradeClaim is what this host's node reported claims its upgrade root under
+	// its current registration (#1256): a host whose claim is held refuses every
+	// upgrade, so it is not told to move, and the claim is recorded as the refusal.
+	UpgradeClaim upgradeclaim.Claim
 	// Epoch is the fencing token this host's CURRENT registration holds.
 	//
 	// THE ONLY THING THAT PROVABLY POSTDATES AN INSTRUCTION. Release and Live are
@@ -218,8 +223,23 @@ func (c *Coordinator) Tick(ctx context.Context) error {
 	}
 
 	byName := make(map[string]Host, len(hosts))
-	for _, h := range hosts {
-		byName[h.Name] = h
+	for i := range hosts {
+		byName[hosts[i].Name] = hosts[i]
+	}
+
+	// WHAT CLAIMS EACH HOST'S UPGRADE ROOT, from the same ledger: a fleet that
+	// reports none is one whose nodes predate the report, and refuses nothing.
+	registrations, err := c.store.Registrations(ctx)
+	if err != nil {
+		return fmt.Errorf("rollout: read the fleet's upgrade claims: %w", err)
+	}
+
+	for i := range registrations {
+		r := &registrations[i]
+		if h, ok := byName[r.Name]; ok && h.Epoch == r.Epoch {
+			h.UpgradeClaim = r.UpgradeClaim
+			byName[r.Name] = h
+		}
 	}
 
 	nodes, err := c.store.Nodes(ctx, current.ID)
@@ -472,6 +492,24 @@ func (c *Coordinator) dispatchPending(ctx context.Context, current *Rollout, nod
 			if err == nil && c.now().Before(when) {
 				continue
 			}
+		}
+
+		// A HOST THAT KEEPS AN UPGRADE CLAIM REFUSES EVERY UPGRADE, so it is not
+		// told to move: the claim and what clears it are recorded as its refusal,
+		// here rather than by the host's own refusal of a dispatch, and it is
+		// asked again after the backoff, by which time a resume may have released
+		// it.
+		if host.UpgradeClaim.Held() {
+			if err := c.store.Advance(ctx, AdvanceRequest{
+				RolloutID: current.ID, Node: n.Node, To: PhasePending,
+				Backoff: retryAfter,
+				Refusal: fmt.Sprintf("%v: %s. To clear it: %s", ErrClaimKept, host.UpgradeClaim.Describe(),
+					host.UpgradeClaim.Remedy(n.Node)),
+			}); err != nil {
+				problems = append(problems, fmt.Errorf("rollout: record %s's kept upgrade claim: %w", n.Node, err))
+			}
+
+			continue
 		}
 
 		if err := c.dispatchUpgrade(ctx, current, n, host, &inFlight, budget); err != nil {

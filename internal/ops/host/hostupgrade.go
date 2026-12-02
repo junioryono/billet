@@ -31,6 +31,7 @@ import (
 	"github.com/junioryono/billet/internal/releasesource"
 	"github.com/junioryono/billet/internal/rollout"
 	"github.com/junioryono/billet/internal/state"
+	"github.com/junioryono/billet/internal/upgradeclaim"
 	"github.com/junioryono/billet/internal/version"
 )
 
@@ -52,7 +53,7 @@ var upgradeRoot = hostPathsFor(cli.HostOS).upgradeRoot
 // O_EXCL would do as well; a hard link additionally leaves the journal reachable
 // from a stable path, so a second run finds the transaction rather than only
 // learning that one exists.
-const activePointer = "active"
+const activePointer = upgradeclaim.ActivePointer
 
 // cmdHostUpgrade replaces billet on this machine, transactionally.
 //

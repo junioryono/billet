@@ -18,6 +18,7 @@ import (
 	"github.com/junioryono/billet/internal/releasesource"
 	"github.com/junioryono/billet/internal/rollout"
 	"github.com/junioryono/billet/internal/state"
+	"github.com/junioryono/billet/internal/upgradeclaim"
 	"github.com/junioryono/billet/internal/version"
 )
 
@@ -363,7 +364,11 @@ func cmdRolloutStatus(ctx context.Context, env cli.Env, args []string) error {
 			return err
 		}
 
-		return reportLastRollout(ctx, env, store)
+		if err := reportLastRollout(ctx, env, store); err != nil {
+			return err
+		}
+
+		return printKeptClaims(ctx, env, store)
 	}
 
 	fmt.Fprintf(env.Stdout, "rollout   %s  %s -> %s\n", current.ID, current.PriorVersion,
@@ -386,6 +391,38 @@ func cmdRolloutStatus(ctx context.Context, env cli.Env, args []string) error {
 	}
 
 	printRolloutNodes(env, nodes)
+
+	return printKeptClaims(ctx, env, store)
+}
+
+// printKeptClaims names every host whose node reports its upgrade root claimed
+// (#1256), with what keeps the claim and the commands that clear it: such a host
+// refuses every upgrade, and `billet rollout retry` is refused for it here until
+// the claim is released. A read that fails is the command's error.
+func printKeptClaims(ctx context.Context, env cli.Env, store *rollout.Store) error {
+	registrations, err := store.Registrations(ctx)
+	if err != nil {
+		return err
+	}
+
+	said := false
+
+	for i := range registrations {
+		r := &registrations[i]
+		if !r.UpgradeClaim.Held() {
+			continue
+		}
+
+		if !said {
+			fmt.Fprintf(env.Stdout, "\nupgrade claims kept; each host refuses every upgrade until its claim is released:\n")
+
+			said = true
+		}
+
+		// A NODE'S REPORT IS A FOREIGN PROCESS'S TEXT and each is one line.
+		fmt.Fprintf(env.Stdout, "  %s  %s\n    to clear it: %s\n", r.Name, escapeControl(r.UpgradeClaim.Describe()),
+			escapeControl(r.UpgradeClaim.Remedy(r.Name)))
+	}
 
 	return nil
 }
@@ -786,16 +823,56 @@ func cmdRolloutNodePhase(ctx context.Context, env cli.Env, args []string, to rol
 		}
 	}
 
+	// A RETRY A HOST WOULD REFUSE IS REFUSED HERE (#1256): its node reports its
+	// upgrade root claimed, read in the advance's own transaction, and the refusal
+	// names what clears it.
 	if err := store.Advance(ctx, rollout.AdvanceRequest{
-		RolloutID:    current.ID,
-		Node:         node,
-		To:           to,
-		ExemptReason: *reason,
+		RolloutID:       current.ID,
+		Node:            node,
+		To:              to,
+		ExemptReason:    *reason,
+		RefuseKeptClaim: verb == "retry",
 	}); err != nil {
 		return err
 	}
 
 	fmt.Fprintf(env.Stdout, "Recorded %s as %s in rollout %s.\n", node, to, current.ID)
 
+	if verb == "retry" {
+		noteUnreportedClaim(ctx, env, store, node)
+	}
+
 	return nil
+}
+
+// noteUnreportedClaim says so when a retried host's node has not reported its
+// upgrade claim: the host still refuses an upgrade a kept claim holds, and the
+// rollout then records that refusal, but nothing here could check beforehand.
+func noteUnreportedClaim(ctx context.Context, env cli.Env, store *rollout.Store, node string) {
+	registrations, err := store.Registrations(ctx)
+	if err != nil {
+		fmt.Fprintf(env.Stdout, "Whether %s keeps an upgrade claim could not be read: %v\n", node, err)
+
+		return
+	}
+
+	for i := range registrations {
+		if registrations[i].Name != node {
+			continue
+		}
+
+		switch claim := registrations[i].UpgradeClaim; claim.State {
+		case upgradeclaim.StateNone, upgradeclaim.StateHeld:
+			return
+		case upgradeclaim.StateUnreadable:
+			fmt.Fprintf(env.Stdout, "%s's node could not read its upgrade claim (%s); if the host keeps one, "+
+				"it refuses the upgrade itself and the rollout records why.\n", node, escapeControl(claim.Reason))
+
+			return
+		}
+	}
+
+	fmt.Fprintf(env.Stdout, "%s's node has not reported its upgrade claim (a node below wire %d, or one that "+
+		"has just registered); if the host keeps one, it refuses the upgrade itself and the rollout records "+
+		"why.\n", node, nodeapi.VersionUpgradeClaim)
 }

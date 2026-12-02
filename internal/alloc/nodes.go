@@ -161,6 +161,40 @@ func (a *Allocator) NodeWireVersions(ctx context.Context) ([]NodeWire, error) {
 	return out, nil
 }
 
+// ErrUpgradeClaimStale means a report of a host's upgrade claim named a
+// registration this ledger no longer holds: the host registered again since, or
+// was never registered. Nothing was changed.
+var ErrUpgradeClaimStale = errors.New(
+	"alloc: that upgrade claim names a registration this ledger does not hold")
+
+// RecordUpgradeClaim keeps the upgrade claim a host's node reported (#1256), as
+// internal/upgradeclaim encodes it, under the registration epoch it was reported
+// by. A report from a registration the host has since replaced changes nothing
+// and answers ErrUpgradeClaimStale. It decides nothing: a rollout reads it, and
+// only in the direction that refuses.
+func (a *Allocator) RecordUpgradeClaim(ctx context.Context, name string, epoch int64, claim string) error {
+	if name == "" {
+		return errors.New("alloc: an upgrade claim must name a host")
+	}
+
+	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+		matched, err := state.WriteQueries(tx).RecordNodeUpgradeClaim(ctx, ledgerdb.RecordNodeUpgradeClaimParams{
+			UpgradeClaim: claim,
+			Name:         name,
+			Epoch:        epoch,
+		})
+		if err != nil {
+			return fmt.Errorf("alloc: record node %s's upgrade claim: %w", name, err)
+		}
+
+		if matched == 0 {
+			return fmt.Errorf("%w: node %s at epoch %d", ErrUpgradeClaimStale, name, epoch)
+		}
+
+		return nil
+	})
+}
+
 // ErrWithdrawalStale means a withdrawal named a registration this ledger does
 // not hold: the host has registered again since, a different process holds its
 // name, or it was never registered at all. Nothing was changed.

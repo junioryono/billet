@@ -147,6 +147,16 @@ A spent failure budget stops billet **starting** on more hosts. It does not stop
 
 **If the rollback itself could not be proved, the host is `blocked` instead, and that is a different situation.** Nothing about it is known: it may be on either release, its ledger may be either schema, and its compute may or may not exist. Its recovery journal is left in `/var/lib/billet/upgrades/` and the claim pointer is deliberately *not* released, so nothing starts a second transaction on top of the first. Go and look at the journal before doing anything else on that machine.
 
+**A host that keeps its claim says so, and a retry of it is refused here (#1256).** A rollback that restored the old release but could not prove the services came back up also keeps the claim, and the control plane cannot tell that from a clean rollback: both come back on the old release, so the rollout shows the host `rolled_back`, which reads as retryable, while the host refuses every upgrade until the claim is released. So from wire 73 each node reports what claims its host's upgrade root, as soon as it registers and every 30 seconds after. A held claim is shown with what holds it and what clears it, under `upgrade claims kept` in `billet rollout status`, and in `--json` as each registration's `upgrade_claim`. `billet rollout retry` is refused for that host, and an automatic rollout records the claim as the host's refusal instead of telling it to move. The recovery is on the host, then here:
+
+```
+billet host-upgrade --status    # on that machine, as root on Linux: read what the transaction reached and why
+billet host-upgrade --resume    # finish or unwind it, which releases the claim
+billet rollout retry <node>     # here, once the host's node has reported the claim released
+```
+
+A node below wire 73, or one that registered in the last few seconds, has not reported its claim, and the retry goes ahead with a note saying so; the host still refuses for itself, as it always has, and the rollout records why. On 2026-12-02 a Firecracker node's v0.53.0 to v0.54.0 upgrade failed and its rollback's node start failed too, leaving it in exactly this state; it took `--resume` on the host and `rollout retry` here.
+
 ## When an updater refuses
 
 A node does not run the upgrade itself: it starts a separate `billet host-upgrade` that outlives it, because the updater's whole job is to stop the service that started it. That means everything the updater refuses — a digest that disagrees with the rollout's decision, a candidate incompatible with this deployment, an instruction from a rollout the fleet has moved past, a claim another upgrade already holds — happens *after* the node has let go.

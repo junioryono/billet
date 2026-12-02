@@ -70,6 +70,10 @@ type fakeRegistrar struct {
 	// presented; withdrawErr makes the ledger refuse to.
 	withdrawn   []withdrawal
 	withdrawErr error
+	// claims is every upgrade claim the plane handed the ledger; claimErr makes
+	// the ledger refuse one.
+	claims   []keptClaim
+	claimErr error
 }
 
 func (f *fakeRegistrar) Lease(context.Context, string) (*alloc.Lease, error) {
@@ -125,6 +129,35 @@ func (f *fakeRegistrar) drainings() []withdrawal {
 	defer f.mu.Unlock()
 
 	return slices.Clone(f.drained)
+}
+
+// RecordUpgradeClaim keeps each claim the plane handed the ledger, with the epoch
+// it was fenced on, or answers claimErr.
+func (f *fakeRegistrar) RecordUpgradeClaim(_ context.Context, name string, epoch int64, claim string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if f.claimErr != nil {
+		return f.claimErr
+	}
+
+	f.claims = append(f.claims, keptClaim{name: name, epoch: epoch, claim: claim})
+
+	return nil
+}
+
+func (f *fakeRegistrar) keptClaims() []keptClaim {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return slices.Clone(f.claims)
+}
+
+// keptClaim is one upgrade claim as the ledger was handed it.
+type keptClaim struct {
+	name  string
+	epoch int64
+	claim string
 }
 
 // NodeWithdrawn records the fence a withdrawal presented, so a wire test can

@@ -7,6 +7,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/junioryono/billet/internal/cli"
+	"github.com/junioryono/billet/internal/upgradeclaim"
 )
 
 // hostPaths is where a host keeps the binary the services run and the
@@ -34,13 +35,13 @@ func hostPathsFor(goos string) hostPaths {
 	if goos == "darwin" {
 		return hostPaths{
 			binary:      "/usr/local/bin/billet",
-			upgradeRoot: "/usr/local/var/lib/billet/upgrades",
+			upgradeRoot: upgradeclaim.RootFor(goos),
 		}
 	}
 
 	return hostPaths{
 		binary:      "/usr/bin/billet",
-		upgradeRoot: "/var/lib/billet/upgrades",
+		upgradeRoot: upgradeclaim.RootFor(goos),
 	}
 }
 

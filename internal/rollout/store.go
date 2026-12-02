@@ -14,6 +14,7 @@ import (
 
 	"github.com/junioryono/billet/internal/state"
 	"github.com/junioryono/billet/internal/state/ledgerdb"
+	"github.com/junioryono/billet/internal/upgradeclaim"
 )
 
 // ErrOpen means a rollout is already running.
@@ -34,6 +35,13 @@ var ErrOpen = errors.New("rollout: a rollout is already running")
 // swallowed both — and a Finish failing for a real reason was retried forever,
 // reported as a successful pass, and visible nowhere.
 var ErrOutstanding = errors.New("rollout: this rollout has not converged")
+
+// ErrClaimKept means the host's node reports its upgrade root claimed (#1256): a
+// transaction that could not prove its rollback keeps the claim, and the host
+// refuses every upgrade until a person resumes that transaction there, so a retry
+// recorded now would only be refused by the host.
+var ErrClaimKept = errors.New("rollout: the host keeps an upgrade claim, and refuses every " +
+	"upgrade until it is released")
 
 // ErrNoRollout means nothing is running.
 var ErrNoRollout = errors.New("rollout: no rollout is running")
@@ -171,6 +179,27 @@ type Registration struct {
 	Release        string
 	Digest         string
 	HighestRelease string
+	// UpgradeClaim is what the host's node reported claims its upgrade root under
+	// this registration (#1256); the unknown claim for one that has not reported.
+	UpgradeClaim upgradeclaim.Claim
+}
+
+// claimOf is the upgrade claim a registration at epoch reports, from what the
+// ledger keeps: the unknown claim for none, or for a report a registration
+// before this one made; and an unreadable one, with the reason, for a report this
+// release cannot read, which refuses nothing.
+func claimOf(epoch int64, kept string, keptEpoch int64) upgradeclaim.Claim {
+	if kept == "" || keptEpoch != epoch {
+		return upgradeclaim.Claim{}
+	}
+
+	claim, err := upgradeclaim.Decode(kept)
+	if err != nil {
+		return upgradeclaim.Claim{State: upgradeclaim.StateUnreadable,
+			Reason: "the ledger holds a report of the claim this release cannot read: " + err.Error()}.Bounded()
+	}
+
+	return claim
 }
 
 // Store is the durable half of a rollout.
@@ -412,6 +441,7 @@ func registrationsIn(ctx context.Context, reads state.ReadOps) ([]Registration, 
 			Release:        row.NodeRelease,
 			Digest:         row.NodeDigest,
 			HighestRelease: row.HighestRelease,
+			UpgradeClaim:   claimOf(row.Epoch, row.UpgradeClaim, row.UpgradeClaimEpoch),
 		})
 	}
 
@@ -601,6 +631,10 @@ type AdvanceRequest struct {
 	// leaves the record as it is. See Node.LastRefusal.
 	Refusal      string
 	ClearRefusal bool
+	// RefuseKeptClaim refuses the advance with ErrClaimKept when the host's current
+	// registration reports its upgrade claim held, read in the same transaction
+	// (#1256). An operator's retry sets it; a claim not reported refuses nothing.
+	RefuseKeptClaim bool
 }
 
 // maxRefusalBytes bounds what a refusal record may hold, marker included: a
@@ -681,6 +715,12 @@ func (s *Store) Advance(ctx context.Context, req AdvanceRequest) error {
 			return fmt.Errorf("%w (node %s)", err, req.Node)
 		}
 
+		if req.RefuseKeptClaim {
+			if err := refuseKeptClaim(ctx, state.ReadQueries(tx), req.Node); err != nil {
+				return err
+			}
+		}
+
 		attempts, next := row.Attempts, ""
 		if req.Backoff > 0 {
 			attempts++
@@ -717,6 +757,26 @@ func (s *Store) Advance(ctx context.Context, req AdvanceRequest) error {
 
 		return nil
 	})
+}
+
+// refuseKeptClaim answers ErrClaimKept, with what keeps the claim and what clears
+// it, when node's current registration reports its upgrade root claimed.
+func refuseKeptClaim(ctx context.Context, reads state.ReadOps, node string) error {
+	row, err := reads.ReadNodeUpgradeClaim(ctx, node)
+
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return nil
+	case err != nil:
+		return fmt.Errorf("rollout: read %s's upgrade claim: %w", node, err)
+	}
+
+	claim := claimOf(row.Epoch, row.UpgradeClaim, row.UpgradeClaimEpoch)
+	if !claim.Held() {
+		return nil
+	}
+
+	return fmt.Errorf("%w: on %s, %s. To clear it: %s", ErrClaimKept, node, claim.Describe(), claim.Remedy(node))
 }
 
 func (s *Store) advanceController(
