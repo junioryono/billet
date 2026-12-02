@@ -29,7 +29,8 @@
 #     of those and builds on this host, read from `go list -test` for this host,
 #     darwin/arm64, linux/amd64 and linux/arm64 (#1161: internal/provider/ec2
 #     reads build-guest-image.sh through package scripts, which embeds it); a
-#     deleted file, every package that embeds a file beside it. Past
+#     deleted file, every package whose embed pattern matches it or a
+#     directory above it. Past
 #     VERIFY_MAX_IMPORTERS (10) importers of one embedder, they are CI's, as are
 #     an importer's importers: internal/state, which embeds the migrations, has
 #     26, and an embedded unit file reaches 52 of the module's 160 packages
@@ -56,8 +57,10 @@
 #
 # --select-for PATH... checks nothing: it prints, for the paths given (relative
 # to the checkout's root) rather than for what changed, one line for each
-# package a path selects and the rule that selected it, and exits 0, or 2 when
-# the selection could not be read. scripts/verify_readers_test.go asks it.
+# package a path selects and the rule that selected it, `verify: select:` for
+# one this check would test and `verify: ci:` for one it leaves to CI, and exits
+# 0, or 2 when the selection could not be read. scripts/verify_readers_test.go
+# asks it.
 #
 # Exit status: 0 when every check that ran passed, 1 when one failed, 2 when the
 # change could not be read. A required tool that is missing is a failure. Every
@@ -269,12 +272,14 @@ notes=()
 sel_path=()
 sel_dir=()
 sel_why=()
+sel_ci=()
 add_pkg() {
 	local dir=$1 why=$2 path=$3
 	if [ "$select_only" -eq 1 ]; then
 		sel_path+=("$path")
 		sel_dir+=("$dir")
 		sel_why+=("$why")
+		sel_ci+=(0)
 	fi
 	if contains "$dir" ${pkg_dirs[@]+"${pkg_dirs[@]}"}; then
 		return
@@ -387,7 +392,7 @@ if [ "${#embed_paths[@]}" -gt 0 ]; then
 		# test walks for its Go source holds them, and is read for nothing else.
 		case "$path" in
 		CLAUDE.md | */CLAUDE.md | AGENTS.md | */AGENTS.md) ;;
-		*) printf '%s\n' "$path" || exit 1 ;;
+		*) printf '%s\n' "$path" || cannot_tell "could not write the changed paths for $readers_map" ;;
 		esac
 	done >"$work/read-paths"; then
 		cannot_tell "could not write the changed paths for $readers_map"
@@ -582,7 +587,8 @@ for m in ${embed_modules[@]+"${embed_modules[@]}"}; do
 			# PAST max IMPORTERS, THE IMPORTERS ARE LEFT TO CI: a migration is embedded by
 			# internal/state, which 26 packages import (the e2e suite and the
 			# composition root among them), and testing them all would make the
-			# narrow check a full one. scripts, which #1161 is about, has two.
+			# narrow check a full one. scripts, which #1161 is about, has one,
+			# internal/provider/ec2.
 			for (full in list) {
 				ne = split(list[full], by, " ")
 				for (i = 1; i <= ne; i++) {
@@ -612,7 +618,15 @@ for m in ${embed_modules[@]+"${embed_modules[@]}"}; do
 			;;
 		NOTHERE) not_here+=("$path") ;;
 		SEL) add_pkg "$pkg" "$path changed, and $pkg $rule" "$path" ;;
-		*) say "$path changed, and $pkg $rule; CI tests it, not this check" ;;
+		*)
+			say "$path changed, and $pkg $rule; CI tests it, not this check"
+			if [ "$select_only" -eq 1 ]; then
+				sel_path+=("$path")
+				sel_dir+=("$pkg")
+				sel_why+=("$path changed, and $pkg $rule")
+				sel_ci+=(1)
+			fi
+			;;
 		esac
 	done <"$work/embedders"
 done
@@ -639,7 +653,7 @@ if [ "$select_only" -eq 1 ]; then
 	# WHAT IS CHECKED, AND WHAT IS LEFT TO CI, after the host's filter: a package
 	# the filter dropped is never reported as selected.
 	for i in ${sel_dir[@]+"${!sel_dir[@]}"}; do
-		if contains "${sel_dir[$i]}" ${pkg_dirs[@]+"${pkg_dirs[@]}"}; then
+		if [ "${sel_ci[$i]}" -eq 0 ] && contains "${sel_dir[$i]}" ${pkg_dirs[@]+"${pkg_dirs[@]}"}; then
 			printf 'verify: select: %s -> %s (%s)\n' "${sel_path[$i]}" "${sel_dir[$i]}" "${sel_why[$i]}"
 		else
 			printf 'verify: ci: %s -> %s (%s)\n' "${sel_path[$i]}" "${sel_dir[$i]}" "${sel_why[$i]}"
