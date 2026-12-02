@@ -76,7 +76,7 @@ A request past a quota is refused with `429 Too Many Requests`, the code `quota_
 
 ## Browser sessions
 
-Where `server.browsers` is set ([configuration](../reference/configuration.md)) and nodes run browser sessions, a key carrying `browser:sessions` starts, reads and releases its application's sessions. A session is a fork of a browser golden in a network namespace of its own, starting from a fresh profile or from one of its application's contexts, and destroyed after its run; it is charged to its application's quotas until its compute is proved gone.
+Where `server.browsers` is set ([configuration](../reference/configuration.md)) and nodes run browser sessions, a key carrying `browser:sessions` starts, reads and releases its application's sessions. A session is a fork of a browser golden in a network namespace of its own, starting from a fresh profile or from one of its application's contexts, and destroyed after its run; it is charged to its application's quotas until its compute is proved gone. [Browser sessions](browsers.md) is the operator's side, and [ADR-047](../reference/decisions/adr-047-browser-sessions.md) why sessions work as they do.
 
 | Route | What |
 |---|---|

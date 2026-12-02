@@ -51,6 +51,7 @@ adr-043-workspace-secrets
 adr-044-applications
 adr-045-preview-contract
 adr-046-browser-contexts
+adr-047-browser-sessions
 ```
 
 | Record | Decides |
@@ -101,3 +102,4 @@ adr-046-browser-contexts
 | [ADR-044](adr-044-applications.md) | why a program that calls the API is a principal of its own, registered by an operator and owned by a served account by GitHub's id; why its keys are shown once, kept as hashes, listed by prefix, scoped to a closed set and the API's alone; how a revoked key ends what it is running through the watch that ends a revoked token's; and why its quotas are admitted by one rule in the transaction that writes and refused with 429 naming which |
 | [ADR-045](adr-045-preview-contract.md) | why a preview keeps the edge's credentials from its guest by where it is served (no identity front end over the preview domain, no other service's cookies on it, the edge's audience issued to no guest's application) rather than by what is stripped; why the stripping stays as defence in depth, reading an issuer's token as the edge's only by its audience; why the sign-in broker hands a callback only the code flow's answer; and why a front end's breach is counted and said, never refused |
 | [ADR-046](adr-046-browser-contexts.md) | why an application's browser state is a context keyed by its own id, whose version is ready only once its sealed object reads back whole; why the control plane seals and stores it and a node holds no key or store credential; why a context has one writer, its open persisting session, refusing another with 409; why its identity is pinned and moves forward only; and why deletion destroys its data key |
+| [ADR-047](adr-047-browser-sessions.md) | why an application's browser session is a workspace compute of its own kind rather than a lease, released only on its VMM's proof while every timeout only asks; why a session is ephemeral, a context being the seam; why its start learns the guest's own fields, explicitly; why it is reached only through the edge; and why a live view is a token bound to one session and mode, carried in the WebSocket's subprotocols and kept as a hash |
