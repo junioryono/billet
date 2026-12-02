@@ -506,7 +506,7 @@ func negotiatedWorkspaces(capability *nodeapi.WorkspaceCapability, negotiated in
 		out.Forks = false
 	}
 
-	out.Forks = out.Forks || out.Suspends
+	out.Forks = out.Runs && (out.Forks || out.Suspends)
 
 	// HOMES ONLY AT THE WIRE THAT CARRIES THEM (VersionHomes): below it, a node is taken to
 	// attach none, and is never sent one.

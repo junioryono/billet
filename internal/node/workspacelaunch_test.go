@@ -89,16 +89,36 @@ func (h *launchingHost) ResumeWorkspace(context.Context, provider.Spec, provider
 	return nil, errUnused
 }
 
-// forkingHost is a launchingHost that takes views and forks, and does not suspend.
-type forkingHost struct{ *launchingHost }
+// forkingHost is a launchingHost that takes views and forks, and does not suspend; calls
+// records which of its forking methods ran, in order.
+type forkingHost struct {
+	*launchingHost
+
+	calls *[]string
+}
+
+func (h forkingHost) record(method string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	*h.calls = append(*h.calls, method)
+}
 
 func (h forkingHost) TakeView(context.Context, string, string) (string, error) {
+	h.record("TakeView")
+
 	return "", errUnused
 }
 
-func (h forkingHost) ReleaseView(context.Context, provider.CheckoutView) error { return errUnused }
+func (h forkingHost) ReleaseView(context.Context, provider.CheckoutView) error {
+	h.record("ReleaseView")
+
+	return errUnused
+}
 
 func (h forkingHost) ForkCheckout(context.Context, string, provider.CheckoutView, string) error {
+	h.record("ForkCheckout")
+
 	return errUnused
 }
 
@@ -841,7 +861,8 @@ func TestAWorkspaceIsStartedOnlyOnTheStoreItNames(t *testing.T) {
 func TestABackendThatForksIsAskedForksAndNoSuspend(t *testing.T) {
 	t.Parallel()
 
-	host := forkingHost{&launchingHost{fakeProvider: &fakeProvider{kind: config.ProviderFirecracker}}}
+	host := forkingHost{launchingHost: &launchingHost{fakeProvider: &fakeProvider{kind: config.ProviderFirecracker}},
+		calls: &[]string{}}
 	if _, suspends := any(host).(provider.WorkspaceSuspender); suspends {
 		t.Fatal("the test's forking host suspends; it must not")
 	}
@@ -874,5 +895,13 @@ func TestABackendThatForksIsAskedForksAndNoSuspend(t *testing.T) {
 
 	if specs := host.specs(); len(specs) != 1 {
 		t.Errorf("a fork on a backend that forks restored %d VMMs, want one before its copy", len(specs))
+	}
+
+	host.mu.Lock()
+	calls := slices.Clone(*host.calls)
+	host.mu.Unlock()
+
+	if want := []string{"TakeView", "ReleaseView", "ForkCheckout"}; !slices.Equal(calls, want) {
+		t.Errorf("the backend was asked %v, want %v", calls, want)
 	}
 }

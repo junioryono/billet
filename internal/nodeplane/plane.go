@@ -1741,9 +1741,9 @@ func (p *Plane) register(
 	// WHAT A NAMED PROCESS ATTACHES, said by that process: a registration claiming no
 	// incarnation keeps the name's process and so does not replace what it attaches, and
 	// one below the homes' wire clears it, the direction that refuses rather than sends.
-	if req.Incarnation != "" {
-		n.forks = negotiatedWorkspaces(req.Workspaces, negotiated).Forks
-	}
+	// WHETHER IT FORKS, said by every registration, named or not: a capability, not a
+	// credential, and the one placement read from the same registration.
+	n.forks = negotiatedWorkspaces(req.Workspaces, negotiated).Forks
 
 	if req.Incarnation != "" || negotiated < nodeapi.VersionHomes {
 		n.homes = nil

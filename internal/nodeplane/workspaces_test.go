@@ -535,77 +535,87 @@ func TestATokensDeliveryGoesOnlyToAProcessThatTakesIt(t *testing.T) {
 	}
 }
 
-// A VIEW, A RELEASE OR A FORK GOES ONLY TO A PROCESS THAT SAID IT FORKS (#1150): a host
-// that forks and does not suspend, replaced by a process at the same wire floor that says
-// neither, is never handed one, which is answered as nothing attempted.
+// A VIEW, A RELEASE OR A FORK GOES ONLY TO A PROCESS THAT SAID IT FORKS (#1150), checked
+// at delivery: one queued while a process that forks held the host, and taken by a
+// replacement that does not, is never handed over, and is answered as nothing attempted.
 func TestAViewGoesOnlyToAProcessThatForks(t *testing.T) {
 	t.Parallel()
 
-	p := New(slog.New(slog.DiscardHandler), deployment, time.Minute, WithRegistrar(&recordingRegistrar{}),
-		WithCommandTimeout(5*time.Second))
-	p.SetPollWindowForTest(50 * time.Millisecond)
+	for _, kind := range []nodeapi.CommandKind{nodeapi.CommandWorkspaceView, nodeapi.CommandWorkspaceReleaseView,
+		nodeapi.CommandWorkspaceFork} {
+		p := New(slog.New(slog.DiscardHandler), deployment, time.Minute, WithRegistrar(&recordingRegistrar{}),
+			WithCommandTimeout(5*time.Second))
+		p.SetPollWindowForTest(50 * time.Millisecond)
 
-	register := func(forks bool, incarnation string) {
-		t.Helper()
+		register := func(forks bool, incarnation string) {
+			t.Helper()
 
-		node := releasedNode()
-		node.Provider = config.ProviderFirecracker
-		node.Version, node.MinVersion, node.Incarnation = nodeapi.VersionWorkspaceForks, nodeapi.MinVersion, incarnation
-		node.Workspaces = &nodeapi.WorkspaceCapability{Runs: true, Forks: forks}
+			node := releasedNode()
+			node.Provider = config.ProviderFirecracker
+			node.Version, node.MinVersion, node.Incarnation = nodeapi.VersionWorkspaceForks, nodeapi.MinVersion,
+				incarnation
+			node.Workspaces = &nodeapi.WorkspaceCapability{Runs: true, Forks: forks}
 
-		if _, err := p.Register(t.Context(), node); err != nil {
-			t.Fatalf("register %s: %v", incarnation, err)
-		}
-	}
-
-	view := nodeapi.WorkspaceCommand{Compute: "c1", Workspace: strings.Repeat("a", 32), View: strings.Repeat("b", 32),
-		ViewWorkspace: strings.Repeat("a", 32)}
-
-	send := func() chan nodeapi.CommandResult {
-		answered := make(chan nodeapi.CommandResult, 1)
-
-		go func() {
-			res, _, err := p.WorkspaceCommand(t.Context(), "n1", nodeapi.CommandWorkspaceView, view, WorkspaceDispatch{})
-			if err != nil {
-				res.Error = err.Error()
+			if _, err := p.Register(t.Context(), node); err != nil {
+				t.Fatalf("register %s: %v", incarnation, err)
 			}
+		}
 
-			answered <- res
-		}()
+		body := nodeapi.WorkspaceCommand{Compute: "c1", Workspace: strings.Repeat("a", 32), View: strings.Repeat("b", 32),
+			ViewWorkspace: strings.Repeat("a", 32), ViewSnap: "snap", Branch: "billet/fork",
+			Network: &nodeapi.WorkspaceNetwork{Allow: []string{}, PreviewPorts: []uint16{}}}
 
-		waitForQueued(t, p, "n1")
+		send := func() chan nodeapi.CommandResult {
+			answered := make(chan nodeapi.CommandResult, 1)
 
-		return answered
-	}
+			go func() {
+				res, _, err := p.WorkspaceCommand(t.Context(), "n1", kind, body, WorkspaceDispatch{})
+				if err != nil {
+					res.Error = err.Error()
+				}
 
-	register(false, "neither")
+				answered <- res
+			}()
 
-	answered := send()
+			waitForQueued(t, p, "n1")
 
-	if cmd, took, err := p.Poll(t.Context(), "n1", "neither"); err != nil || took {
-		t.Fatalf("a process that does not fork was handed %s, %t, %v", cmd.Kind, took, err)
-	}
+			return answered
+		}
 
-	if res := <-answered; res.OK || res.Workspace == nil || !res.Workspace.NotAttempted ||
-		!strings.Contains(res.Error, "not delivered") {
-		t.Fatalf("a view a process that does not fork was not handed answered %+v, want not attempted", res)
-	}
+		// QUEUED FOR A PROCESS THAT FORKS, TAKEN BY ONE THAT DOES NOT.
+		register(true, "forks")
 
-	register(true, "forks")
+		answered := send()
 
-	answered = send()
+		register(false, "neither")
 
-	cmd, took, err := p.Poll(t.Context(), "n1", "forks")
-	if err != nil || !took || cmd.Kind != nodeapi.CommandWorkspaceView {
-		t.Fatalf("a process that forks polled %+v, %t, %v, want the view", cmd, took, err)
-	}
+		if cmd, took, err := p.Poll(t.Context(), "n1", "neither"); err != nil || took {
+			t.Fatalf("%s: a replacement that does not fork was handed %s, %t, %v", kind, cmd.Kind, took, err)
+		}
 
-	if err := p.Result("n1", "forks", nodeapi.CommandResult{ID: cmd.ID, OK: true}); err != nil {
-		t.Fatalf("result: %v", err)
-	}
+		if res := <-answered; res.OK || res.Workspace == nil || !res.Workspace.NotAttempted ||
+			!strings.Contains(res.Error, "not delivered") {
+			t.Fatalf("%s: one a replacement that does not fork was not handed answered %+v, want not attempted",
+				kind, res)
+		}
 
-	if res := <-answered; !res.OK {
-		t.Fatalf("the view a process that forks took answered %+v", res)
+		// AND A PROCESS THAT FORKS TAKES IT.
+		register(true, "forks-again")
+
+		answered = send()
+
+		cmd, took, err := p.Poll(t.Context(), "n1", "forks-again")
+		if err != nil || !took || cmd.Kind != kind {
+			t.Fatalf("%s: a process that forks polled %+v, %t, %v", kind, cmd, took, err)
+		}
+
+		if err := p.Result("n1", "forks-again", nodeapi.CommandResult{ID: cmd.ID, OK: true}); err != nil {
+			t.Fatalf("%s: result: %v", kind, err)
+		}
+
+		if res := <-answered; !res.OK {
+			t.Fatalf("%s: the one a process that forks took answered %+v", kind, res)
+		}
 	}
 }
 
@@ -616,14 +626,16 @@ func TestARegistrationCarriesForkingAsTheWireSaysIt(t *testing.T) {
 	t.Parallel()
 
 	for name, c := range map[string]struct {
-		version         int
-		forks, suspends bool
-		want            bool
+		version                     int
+		forks, suspends, notRunning bool
+		want                        bool
 	}{
-		"forking below the forking wire": {nodeapi.VersionWorkspaceForks - 1, true, false, false},
-		"forking at the forking wire":    {nodeapi.VersionWorkspaceForks, true, false, true},
-		"suspending at its own wire":     {nodeapi.VersionWorkspaceSuspends, false, true, true},
-		"neither":                        {nodeapi.VersionWorkspaceForks, false, false, false},
+		"forking and running nothing":    {nodeapi.VersionWorkspaceForks, true, false, true, false},
+		"suspending and running nothing": {nodeapi.VersionWorkspaceSuspends, false, true, true, false},
+		"forking below the forking wire": {nodeapi.VersionWorkspaceForks - 1, true, false, false, false},
+		"forking at the forking wire":    {nodeapi.VersionWorkspaceForks, true, false, false, true},
+		"suspending at its own wire":     {nodeapi.VersionWorkspaceSuspends, false, true, false, true},
+		"neither":                        {nodeapi.VersionWorkspaceForks, false, false, false, false},
 	} {
 		reg := &recordingRegistrar{}
 		p := New(slog.New(slog.DiscardHandler), deployment, time.Minute, WithRegistrar(reg))
@@ -631,7 +643,7 @@ func TestARegistrationCarriesForkingAsTheWireSaysIt(t *testing.T) {
 		node := releasedNode()
 		node.Provider = config.ProviderFirecracker
 		node.Version, node.MinVersion = c.version, nodeapi.MinVersion
-		node.Workspaces = &nodeapi.WorkspaceCapability{Runs: true, Forks: c.forks, Suspends: c.suspends}
+		node.Workspaces = &nodeapi.WorkspaceCapability{Runs: !c.notRunning, Forks: c.forks, Suspends: c.suspends}
 
 		if _, err := p.Register(t.Context(), node); err != nil {
 			t.Fatalf("%s: register: %v", name, err)
