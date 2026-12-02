@@ -1,0 +1,380 @@
+package node
+
+import (
+	"bufio"
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/junioryono/billet/internal/guestbrowser"
+	"github.com/junioryono/billet/internal/nodeapi"
+	"github.com/junioryono/billet/internal/workspace"
+)
+
+// profileOfBytes is a pack's size and SHA-256.
+func profileOfBytes(b []byte) nodeapi.BrowserProfile {
+	sum := sha256.Sum256(b)
+
+	return nodeapi.BrowserProfile{Size: int64(len(b)), Digest: hex.EncodeToString(sum[:])}
+}
+
+// profilingRunner is browsingRunner keeping profiles, its ledger charging the launch's
+// compute here as a browser session.
+func profilingRunner(t *testing.T, host *browsingHost) (*Runner, nodeapi.WorkspaceCommand) {
+	t.Helper()
+
+	launch := aBrowserLaunch(t)
+
+	a, node := newAllocatorWithHost(t)
+	r := New(workspaceLedger{Allocator: a, open: map[string]workspace.Kind{launch.Compute: workspace.KindBrowserSession}},
+		node, &fakeJIT{setID: 7}, host, nil, WithBrowserProfiles(filepath.Join(t.TempDir(), "browser-profiles")))
+
+	return r, launch
+}
+
+// saveOf is the save of launch's session.
+func saveOf(launch nodeapi.WorkspaceCommand) nodeapi.WorkspaceCommand {
+	return nodeapi.WorkspaceCommand{Compute: launch.Compute, Provider: launch.Provider,
+		Browser: &nodeapi.BrowserStart{Session: launch.Browser.Session}}
+}
+
+// A SAVE KEEPS THE PACK IN ITS OWN SPOOL AND ANSWERS IT AGAIN: the engine is stopped with
+// its profile saved once, the pack is kept private to the node, and a save asked again
+// answers the pack it kept and stops nothing more.
+func TestASaveKeepsThePackAndAnswersItAgain(t *testing.T) {
+	t.Parallel()
+
+	pack := bytes.Repeat([]byte("profile"), 1000)
+	engine := &fakeEngine{pack: pack}
+	r, launch := profilingRunner(t, newBrowsingHost(t, engine))
+
+	if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserLaunch, launch, false); !res.OK {
+		t.Fatalf("the launch failed: %s", res.Error)
+	}
+
+	first := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserSave, saveOf(launch), false)
+	if !first.OK || first.Workspace.Saved == nil || first.Workspace.Saved.Profile == nil ||
+		*first.Workspace.Saved.Profile != profileOfBytes(pack) {
+		t.Fatalf("the save answered %+v (%s), want the pack", first.Workspace.Saved, first.Error)
+	}
+
+	path, err := r.profilePath(launch.Compute, launch.Browser.Session, profileSaved)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	info, err := os.Stat(path)
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("the spool is %v, %v; want a file only the node reads", info, err)
+	}
+
+	again := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserSave, saveOf(launch), false)
+	if !again.OK || again.Workspace.Saved == nil || *again.Workspace.Saved.Profile != profileOfBytes(pack) {
+		t.Fatalf("the save asked again answered %+v (%s)", again.Workspace.Saved, again.Error)
+	}
+
+	if len(engine.stopped) != 1 {
+		t.Errorf("the engine was stopped %d times, want once", len(engine.stopped))
+	}
+
+	// THE SPOOL GOES WITH ITS COMPUTE.
+	if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceDestroy,
+		nodeapi.WorkspaceCommand{Compute: launch.Compute, Provider: launch.Provider}, false); !res.OK {
+		t.Fatalf("the destroy failed: %s", res.Error)
+	}
+
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("after its compute was destroyed the spool is still there: %v", err)
+	}
+}
+
+// A SAVE THE ENGINE KEPT NOTHING OF IS SAID SO: a browser that exited on its own, or a
+// pack it could not make whole, is a definitive answer, never a pack and never an error
+// the plane would ask again; a VMM proved gone is the same answer.
+func TestASaveTheEngineKeptNothingOfIsSaidSo(t *testing.T) {
+	t.Parallel()
+
+	for name, stopErr := range map[string]error{
+		"an unclean exit":  guestbrowser.ErrUncleanExit,
+		"an internal fail": guestbrowser.ErrInternal,
+		"a pack too large": guestbrowser.ErrPackTooLarge,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			engine := &fakeEngine{stopErr: stopErr}
+			r, launch := profilingRunner(t, newBrowsingHost(t, engine))
+
+			if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserLaunch, launch, false); !res.OK {
+				t.Fatalf("the launch failed: %s", res.Error)
+			}
+
+			res := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserSave, saveOf(launch), false)
+			if !res.OK || res.Workspace.Saved == nil || !res.Workspace.Saved.NothingKept {
+				t.Errorf("the save answered %+v (%s), want nothing kept", res.Workspace.Saved, res.Error)
+			}
+		})
+	}
+
+	t.Run("a VMM gone", func(t *testing.T) {
+		t.Parallel()
+
+		r, launch := profilingRunner(t, newBrowsingHost(t, &fakeEngine{}))
+
+		res := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserSave, saveOf(launch), false)
+		if !res.OK || res.Workspace.Saved == nil || !res.Workspace.Saved.NothingKept {
+			t.Errorf("the save of a VMM proved gone answered %+v (%s), want nothing kept", res.Workspace.Saved,
+				res.Error)
+		}
+	})
+
+	// A BUSY ENGINE IS NOT A NO: asked again later.
+	t.Run("a busy engine", func(t *testing.T) {
+		t.Parallel()
+
+		engine := &fakeEngine{stopErr: guestbrowser.ErrBusy}
+		r, launch := profilingRunner(t, newBrowsingHost(t, engine))
+
+		if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserLaunch, launch, false); !res.OK {
+			t.Fatalf("the launch failed: %s", res.Error)
+		}
+
+		res := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserSave, saveOf(launch), false)
+		if res.OK || res.Workspace.Saved != nil {
+			t.Errorf("the save of a busy engine answered %+v, want could-not-tell", res.Workspace.Saved)
+		}
+	})
+}
+
+// openProfile opens a profile stream of launch's session.
+func openProfile(t *testing.T, r *Runner, launch nodeapi.WorkspaceCommand, direction string,
+	p nodeapi.BrowserProfile,
+) (io.ReadWriteCloser, error) {
+	t.Helper()
+
+	return r.OpenStream(t.Context(), nodeapi.StreamOpen{Kind: nodeapi.StreamBrowserProfile, Compute: launch.Compute,
+		Session: launch.Browser.Session,
+		Profile: &nodeapi.ProfileTransfer{Direction: direction, Size: p.Size, Digest: p.Digest}})
+}
+
+// loadOver writes pack to a load stream, ends its half, and answers the node's verdict.
+func loadOver(t *testing.T, stream io.ReadWriteCloser, pack []byte) string {
+	t.Helper()
+
+	defer func() { _ = stream.Close() }()
+
+	if _, err := stream.Write(pack); err != nil {
+		t.Fatalf("write the pack: %v", err)
+	}
+
+	closer, ok := stream.(interface{ CloseWrite() error })
+	if !ok {
+		t.Fatal("a load stream cannot be half-closed")
+	}
+
+	if err := closer.CloseWrite(); err != nil {
+		t.Fatalf("end the pack: %v", err)
+	}
+
+	line, err := bufio.NewReader(stream).ReadString('\n')
+	if err != nil {
+		t.Fatalf("read the verdict: %v", err)
+	}
+
+	return strings.TrimSuffix(line, "\n")
+}
+
+// A PROFILE STREAM SERVES THE SAVED PACK AND TAKES THE PACK A START RESTORES: the saved
+// pack reads back whole; a pushed pack is kept only once it is the pack its open names,
+// and a start naming it restores it and removes the spool; a start naming a pack the node
+// does not hold asks nothing of its backend and says so.
+func TestAProfileStreamCarriesThePackBothWays(t *testing.T) {
+	t.Parallel()
+
+	pack := bytes.Repeat([]byte("saved"), 5000)
+	engine := &fakeEngine{pack: pack}
+	host := newBrowsingHost(t, engine)
+	r, launch := profilingRunner(t, host)
+
+	if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserLaunch, launch, false); !res.OK {
+		t.Fatalf("the launch failed: %s", res.Error)
+	}
+
+	if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserSave, saveOf(launch), false); !res.OK {
+		t.Fatalf("the save failed: %s", res.Error)
+	}
+
+	served, err := openProfile(t, r, launch, nodeapi.ProfileSave, profileOfBytes(pack))
+	if err != nil {
+		t.Fatalf("open the saved pack: %v", err)
+	}
+
+	got, err := io.ReadAll(served)
+	_ = served.Close()
+
+	if err != nil || !bytes.Equal(got, pack) {
+		t.Fatalf("the saved pack read back %d bytes, %v; want %d", len(got), err, len(pack))
+	}
+
+	// A NEW SESSION ON ANOTHER COMPUTE RESTORES IT.
+	next := aBrowserLaunch(t)
+	next.Compute = strings.Repeat("e", workspace.IDLength)
+	next.Browser.Session = strings.Repeat("7", workspace.IDLength)
+	next.Browser.Profile = &nodeapi.BrowserProfile{}
+	*next.Browser.Profile = profileOfBytes(pack)
+
+	r.alloc = workspaceLedger{Allocator: r.alloc.(workspaceLedger).Allocator, open: map[string]workspace.Kind{
+		launch.Compute: workspace.KindBrowserSession, next.Compute: workspace.KindBrowserSession}}
+
+	// NOT YET PUSHED: nothing asked of the backend, and said so.
+	launched := len(host.launched)
+
+	absent := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserLaunch, next, false)
+	if absent.OK || !absent.Workspace.ProfileAbsent || !absent.Workspace.NotAttempted || len(host.launched) != launched {
+		t.Fatalf("a start of a profile not pushed answered %+v (%s), launching %d", absent.Workspace, absent.Error,
+			len(host.launched)-launched)
+	}
+
+	// A PACK THAT IS NOT THE ONE ITS OPEN NAMES IS REFUSED, and kept nowhere.
+	wrong, err := openProfile(t, r, next, nodeapi.ProfileLoad, profileOfBytes(pack))
+	if err != nil {
+		t.Fatalf("open a load: %v", err)
+	}
+
+	tampered := slices.Clone(pack)
+	tampered[0] ^= 1
+
+	if verdict := loadOver(t, wrong, tampered); verdict != nodeapi.StreamNotPermitted {
+		t.Fatalf("a tampered pack was answered %q, want %q", verdict, nodeapi.StreamNotPermitted)
+	}
+
+	if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserLaunch, next, false); !res.Workspace.ProfileAbsent {
+		t.Fatalf("after a refused pack the start answered %+v (%s)", res.Workspace, res.Error)
+	}
+
+	load, err := openProfile(t, r, next, nodeapi.ProfileLoad, profileOfBytes(pack))
+	if err != nil {
+		t.Fatalf("open a load: %v", err)
+	}
+
+	if verdict := loadOver(t, load, pack); verdict != nodeapi.ProfileLoaded {
+		t.Fatalf("the pack was answered %q, want %q", verdict, nodeapi.ProfileLoaded)
+	}
+
+	res := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserLaunch, next, false)
+	if !res.OK || res.Workspace.Browser == nil {
+		t.Fatalf("the start of the pushed profile answered %+v (%s)", res.Workspace, res.Error)
+	}
+
+	if last := engine.restored[len(engine.restored)-1]; !bytes.Equal(last, pack) {
+		t.Errorf("the engine restored %d bytes, want the %d pushed", len(last), len(pack))
+	}
+
+	path, err := r.profilePath(next.Compute, next.Browser.Session, profileLoaded)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("after its start the pushed profile's spool is still there: %v", err)
+	}
+
+	// ASKED AGAIN, THE START IS ANSWERED WITHOUT ITS PROFILE, which the engine holds now.
+	if again := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserLaunch, next, false); !again.OK {
+		t.Errorf("the start asked again answered %+v (%s)", again.Workspace, again.Error)
+	}
+}
+
+// A PROFILE STREAM REACHES ONLY A BROWSER SESSION'S OWN SPOOL: a compute that is not one,
+// a session it does not hold, and an open naming no profile are each refused by their
+// closed codes, and a ledger that cannot say is could-not-tell.
+func TestAProfileStreamReachesOnlyABrowserSessionsSpool(t *testing.T) {
+	t.Parallel()
+
+	pack := []byte("a pack")
+	launch := aBrowserLaunch(t)
+
+	for name, tc := range map[string]struct {
+		open map[string]workspace.Kind
+		err  error
+		edit func(*nodeapi.StreamOpen)
+		want string
+	}{
+		"a workspace": {open: map[string]workspace.Kind{launch.Compute: workspace.KindWorkspace},
+			want: nodeapi.StreamNotFound},
+		"a ledger that cannot say": {err: errors.New("no answer"), want: nodeapi.StreamUnavailable},
+		"no profile": {open: map[string]workspace.Kind{launch.Compute: workspace.KindBrowserSession},
+			edit: func(o *nodeapi.StreamOpen) { o.Profile = nil }, want: nodeapi.StreamNotPermitted},
+		"no direction": {open: map[string]workspace.Kind{launch.Compute: workspace.KindBrowserSession},
+			edit: func(o *nodeapi.StreamOpen) { o.Profile.Direction = "both" }, want: nodeapi.StreamNotPermitted},
+		"a pack never saved": {open: map[string]workspace.Kind{launch.Compute: workspace.KindBrowserSession},
+			want: nodeapi.StreamNotFound},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			a, node := newAllocatorWithHost(t)
+			r := New(workspaceLedger{Allocator: a, open: tc.open, err: tc.err}, node, &fakeJIT{setID: 7},
+				newBrowsingHost(t, &fakeEngine{}), nil, WithBrowserProfiles(t.TempDir()))
+
+			p := profileOfBytes(pack)
+			open := nodeapi.StreamOpen{Kind: nodeapi.StreamBrowserProfile, Compute: launch.Compute,
+				Session: launch.Browser.Session,
+				Profile: &nodeapi.ProfileTransfer{Direction: nodeapi.ProfileSave, Size: p.Size, Digest: p.Digest}}
+
+			if tc.edit != nil {
+				tc.edit(&open)
+			}
+
+			_, err := r.OpenStream(t.Context(), open)
+			if got := refusalCode(t, err); got != tc.want {
+				t.Errorf("refused %s (%v), want %s", got, err, tc.want)
+			}
+		})
+	}
+}
+
+// A NODE'S SWEEP REMOVES THE PROFILES NO SESSION HERE HOLDS, and a write left staged,
+// and keeps a session's own.
+func TestASweepRemovesProfilesNoSessionHolds(t *testing.T) {
+	t.Parallel()
+
+	held := strings.Repeat("a", workspace.IDLength)
+	gone := strings.Repeat("b", workspace.IDLength)
+	session := strings.Repeat("c", workspace.IDLength)
+	dir := t.TempDir()
+
+	a, node := newAllocatorWithHost(t)
+	r := New(workspaceLedger{Allocator: a, open: map[string]workspace.Kind{held: workspace.KindBrowserSession}},
+		node, &fakeJIT{setID: 7}, newBrowsingHost(t, &fakeEngine{}), nil, WithBrowserProfiles(dir))
+
+	for _, name := range []string{held + "-" + session + profileSaved, gone + "-" + session + profileSaved,
+		".load-staged"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	r.sweepProfiles(t.Context())
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var left []string
+	for _, e := range entries {
+		left = append(left, e.Name())
+	}
+
+	if want := []string{held + "-" + session + profileSaved}; !slices.Equal(left, want) {
+		t.Errorf("after the sweep %v are left, want %v", left, want)
+	}
+}

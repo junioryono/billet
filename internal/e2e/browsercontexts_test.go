@@ -1,0 +1,201 @@
+package e2e
+
+import (
+	"bytes"
+	"errors"
+	"path/filepath"
+	"testing"
+
+	"github.com/junioryono/billet/internal/alloc"
+	"github.com/junioryono/billet/internal/app"
+	sessions "github.com/junioryono/billet/internal/browser"
+	"github.com/junioryono/billet/internal/browserctl"
+	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/guestbrowser"
+	"github.com/junioryono/billet/internal/provider/simulated"
+)
+
+// A SIGN-IN SAVED FROM ONE SESSION IS PRESENT IN THE NEXT, ON ANOTHER HOST (#1023's
+// done-when, over the real plane, wire and two nodes): a persisting session's profile is
+// saved by its node, sealed and kept by the plane, and restored byte for byte by a session
+// on the other node, whose own spool never held it; the second session runs with the
+// identity the first pinned, learning nothing; a second persisting session is refused
+// while the first holds the context, and one started mid-save is told to wait.
+func TestASignInSavedFromOneSessionIsPresentInTheNextOnAnotherHost(t *testing.T) {
+	host := simulated.NewHost()
+	engines := newSessionEngines(t)
+	host.ServeBrowsers(engines.serve)
+
+	contexts := filepath.Join(t.TempDir(), "contexts")
+	gate := &gatedProvider{}
+
+	s := newStack(t, browserStackOpts(host, gate, withConfigure(func(c *config.Config) {
+		c.Server.Browsers = &config.BrowsersConfig{
+			GoldenImages: []string{workspaceImage}, MaxVCPU: workspaceVCPU, MaxMemory: workspaceMemory,
+			Contexts: &config.BrowserContextsConfig{Store: config.BrowserContextStore{Directory: contexts}},
+		}
+	}))...)
+	stop := s.run(t)
+	defer stop()
+
+	deployment := s.assembled.ctl.Deployment()
+
+	if _, _, _, err := app.MintSealingKey(t.Context(), s.alloc, s.dir, deployment, "e2e"); err != nil {
+		t.Fatalf("MintSealingKey: %v", err)
+	}
+
+	buildBrowserGolden(t, s)
+
+	// A SECOND HOST, the simulated backend's own on the same simulated machine, which its
+	// goldens are shared through.
+	second, err := simulated.New(deployment, simulated.OnHost(host), simulated.WithLogger(testLogger(t)))
+	if err != nil {
+		t.Fatalf("simulated.New: %v", err)
+	}
+
+	const hostB = "e2e-host-b"
+
+	gateB := &gatedProvider{Provider: second}
+
+	b := startNodeLoop(t, testLogger(t), s.wireAddr, nodeProcess{host: hostB, deployment: deployment,
+		provider: gateB, kind: config.ProviderSimulated, hurry: s.hurry})
+
+	waitUntil(t, hostB+" to register running browser sessions", func() bool {
+		nodes, err := s.alloc.WorkspaceNodes(t.Context())
+		if err != nil {
+			t.Fatalf("WorkspaceNodes: %v", err)
+		}
+
+		for _, n := range nodes {
+			if n.Name == hostB && n.Browsers {
+				return true
+			}
+		}
+
+		return false
+	})
+
+	application := anApplication(t, s)
+
+	chosen, err := browserctl.ContextIdentity(nil)
+	if err != nil {
+		t.Fatalf("ContextIdentity: %v", err)
+	}
+
+	c, err := s.alloc.CreateBrowserContext(t.Context(), alloc.BrowserContextRequest{ApplicationID: application.ID,
+		ExternalID: "end-user-1", Chosen: chosen})
+	if err != nil {
+		t.Fatalf("CreateBrowserContext: %v", err)
+	}
+
+	browsers := s.scheduler.Browsers()
+
+	first, err := browsers.Start(t.Context(), browserctl.StartRequest{ApplicationID: application.ID,
+		ContextID: c.ID, Persist: true})
+	if err != nil {
+		t.Fatalf("Start the persisting session: %v", err)
+	}
+
+	first = awaitSession(t, s, first.ID, sessions.StateRunning)
+
+	// ONE WRITER: a second persisting session is refused while the first holds the context.
+	if _, err := browsers.Start(t.Context(), browserctl.StartRequest{ApplicationID: application.ID, ContextID: c.ID,
+		Persist: true}); !errors.Is(err, alloc.ErrContextLocked) {
+		t.Fatalf("a second persisting session = %v, want ErrContextLocked", err)
+	}
+
+	// ITS SAVE HELD AT THE HOST'S TEARDOWN, so a start mid-save is seen.
+	enteredA, releaseA := gate.holdDestroys()
+	enteredB, releaseB := gateB.holdDestroys()
+	release := func() { releaseA(); releaseB() }
+
+	if err := browsers.Release(t.Context(), first.ID, sessions.ReleaseExplicit, "application"); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+
+	if _, err := browsers.Start(t.Context(), browserctl.StartRequest{ApplicationID: application.ID, ContextID: c.ID,
+		Persist: true}); !errors.Is(err, alloc.ErrContextNotReady) {
+		release()
+		t.Fatalf("a persisting session mid-save = %v, want ErrContextNotReady", err)
+	}
+
+	waitUntil(t, "the context's save to be READY", func() bool {
+		v, err := s.alloc.BrowserContext(t.Context(), c.ID)
+		if err != nil {
+			t.Fatalf("BrowserContext: %v", err)
+		}
+
+		return v.Context.ReadyVersion != ""
+	})
+
+	select {
+	case <-enteredA:
+	case <-enteredB:
+	}
+
+	release()
+
+	awaitSession(t, s, first.ID, sessions.StateReleased)
+
+	view, err := s.alloc.BrowserContext(t.Context(), c.ID)
+	if err != nil {
+		t.Fatalf("BrowserContext: %v", err)
+	}
+
+	if view.Status != sessions.StatusReady || view.Context.Pinned == "" {
+		t.Fatalf("after its save the context reads %s, pinned %q", view.Status, view.Context.Pinned)
+	}
+
+	// THE NEXT SESSION ON THE OTHER HOST: the one the first ran on stops taking work.
+	firstCompute, err := s.alloc.WorkspaceCompute(t.Context(), first.ComputeID)
+	if err != nil {
+		t.Fatalf("WorkspaceCompute: %v", err)
+	}
+
+	if firstCompute.Node == hostB {
+		b.stop()
+	} else {
+		s.stopNode()
+	}
+
+	next, err := browsers.Start(t.Context(), browserctl.StartRequest{ApplicationID: application.ID, ContextID: c.ID})
+	if err != nil {
+		t.Fatalf("Start from the saved context: %v", err)
+	}
+
+	next = awaitSession(t, s, next.ID, sessions.StateRunning)
+
+	nextCompute, err := s.alloc.WorkspaceCompute(t.Context(), next.ComputeID)
+	if err != nil {
+		t.Fatalf("WorkspaceCompute: %v", err)
+	}
+
+	if nextCompute.Node == firstCompute.Node {
+		t.Fatalf("the next session ran on %s, the first's host", nextCompute.Node)
+	}
+
+	saved, restored := engines.of(first.ID), engines.of(next.ID)
+
+	saved.mu.Lock()
+	pack := bytes.Clone(saved.pack)
+	saved.mu.Unlock()
+
+	restored.mu.Lock()
+	got, learned, identity := bytes.Clone(restored.restored), restored.learned, restored.identity
+	restored.mu.Unlock()
+
+	if !bytes.Equal(got, pack) {
+		t.Errorf("the next session restored %d bytes, want the %d the first saved", len(got), len(pack))
+	}
+
+	pinned, err := guestbrowser.DecodeIdentity([]byte(view.Context.Pinned))
+	if err != nil {
+		t.Fatalf("the pinned identity: %v", err)
+	}
+
+	if learned || identity.Chrome != pinned.Chrome || !guestbrowser.SameChoices(identity, pinned) ||
+		next.FromVersion != view.Context.ReadyVersion {
+		t.Errorf("the next session started learning %v from %q with %+v, want the pinned identity from %q", learned,
+			next.FromVersion, identity, view.Context.ReadyVersion)
+	}
+}

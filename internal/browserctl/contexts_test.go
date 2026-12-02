@@ -1,0 +1,452 @@
+package browserctl
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/junioryono/billet/internal/alloc"
+	"github.com/junioryono/billet/internal/browser"
+	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/nodeapi"
+)
+
+const (
+	savedDigest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	savedSize   = 4096
+	sealingKey  = "11111111111111111111111111111111"
+)
+
+// fakeProfiles carries profiles as the assembly does, recording what it was asked; a
+// context's data key is recorded in the ledger under a registered key, as the assembly
+// records one, its wrapping nothing that opens.
+type fakeProfiles struct {
+	a *alloc.Allocator
+
+	mu       sync.Mutex
+	pushed   []string
+	pulled   []string
+	removed  []string
+	pullErr  error
+	pushErr  error
+	dataKeys int
+}
+
+func (p *fakeProfiles) DataKey(ctx context.Context, contextID string) (string, error) {
+	dk, err := p.a.ExistingDataKey(ctx, "browser-contexts", contextID)
+	if err == nil {
+		return dk.ID, nil
+	}
+
+	id, err := newID()
+	if err != nil {
+		return "", err
+	}
+
+	dk, err = p.a.RecordBrowserContextDataKey(ctx, contextID, alloc.DataKey{ID: id, Domain: "browser-contexts",
+		Owner: contextID, KeyID: sealingKey, Wrapped: "wrapped"})
+	if err == nil {
+		p.mu.Lock()
+		p.dataKeys++
+		p.mu.Unlock()
+	}
+
+	return dk.ID, err
+}
+
+func (p *fakeProfiles) ObjectKey(contextID, versionID string) (string, error) {
+	return "objects/" + contextID + "/" + versionID, nil
+}
+
+func (p *fakeProfiles) Push(_ context.Context, _ string, _ browser.Session, v browser.Version) (
+	nodeapi.BrowserProfile, error,
+) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if p.pushErr != nil {
+		return nodeapi.BrowserProfile{}, p.pushErr
+	}
+
+	p.pushed = append(p.pushed, v.ID)
+
+	return nodeapi.BrowserProfile{Size: v.PlainSize, Digest: v.PlainDigest}, nil
+}
+
+func (p *fakeProfiles) Pull(_ context.Context, _ string, _ browser.Session, v browser.Version) (int64, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if p.pullErr != nil {
+		return 0, p.pullErr
+	}
+
+	p.pulled = append(p.pulled, v.ID)
+
+	return v.PlainSize + 100, nil
+}
+
+func (p *fakeProfiles) Remove(_ context.Context, objectKey string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.removed = append(p.removed, objectKey)
+
+	return nil
+}
+
+func (p *fakeProfiles) calls() (pushed, pulled, removed []string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	return append([]string(nil), p.pushed...), append([]string(nil), p.pulled...), append([]string(nil), p.removed...)
+}
+
+// aSavedProfile answers a save as the node kept its pack.
+func aSavedProfile(nodeapi.WorkspaceCommand) nodeapi.CommandResult {
+	return nodeapi.CommandResult{OK: true, Workspace: &nodeapi.WorkspaceResult{Saved: &nodeapi.BrowserSaved{
+		Profile: &nodeapi.BrowserProfile{Size: savedSize, Digest: savedDigest}}}}
+}
+
+// contextHarness is the harness's controller keeping contexts, with a context of its
+// application.
+type contextHarness struct {
+	*harness
+
+	profiles *fakeProfiles
+	context  browser.Context
+}
+
+func newContextHarness(t *testing.T) *contextHarness {
+	t.Helper()
+
+	h := newHarness(t)
+	h.wire.answer[nodeapi.CommandBrowserSave] = aSavedProfile
+
+	if err := h.a.RegisterSealingKey(t.Context(), sealingKey, strings.Repeat("a", 64), "operator test"); err != nil {
+		t.Fatalf("RegisterSealingKey: %v", err)
+	}
+
+	profiles := &fakeProfiles{a: h.a}
+	cfg := &config.BrowsersConfig{GoldenImages: []string{image}, Contexts: &config.BrowserContextsConfig{
+		Store: config.BrowserContextStore{Directory: "/unused"}, SaveTimeout: "2m"}}
+
+	c, err := New(h.a, h.wire, cfg, nil, WithClock(h.clock), WithAbsence(time.Minute, 2*time.Minute),
+		WithProfiles(profiles))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	h.c = c
+
+	ctx, err := h.a.CreateBrowserContext(t.Context(), alloc.BrowserContextRequest{ApplicationID: h.app.ID,
+		ExternalID: "user-1", Chosen: `{"locale":"en-US"}`})
+	if err != nil {
+		t.Fatalf("CreateBrowserContext: %v", err)
+	}
+
+	return &contextHarness{harness: h, profiles: profiles, context: ctx}
+}
+
+func (h *contextHarness) view(t *testing.T) alloc.BrowserContextView {
+	t.Helper()
+
+	v, err := h.a.BrowserContext(t.Context(), h.context.ID)
+	if err != nil {
+		t.Fatalf("BrowserContext: %v", err)
+	}
+
+	return v
+}
+
+// A PERSISTING SESSION SAVES BEFORE ITS STOP, AND THE NEXT STARTS FROM WHAT IT SAVED: the
+// first learns from its context's own identity and starts fresh; its release asks its node
+// to save, keeps the pack, makes it READY and only then destroys its VMM; the second is
+// pushed the READY version before its start, and starts from it on the pinned golden,
+// sending the pinned identity whole and learning nothing.
+func TestAPersistingReleaseSavesBeforeItsStopAndTheNextStartsFromIt(t *testing.T) {
+	t.Parallel()
+
+	h := newContextHarness(t)
+
+	s, err := h.c.Start(t.Context(), StartRequest{ApplicationID: h.app.ID, ContextID: h.context.ID, Persist: true})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	h.pass(t)
+
+	launch, _, _ := h.wire.lastOf(nodeapi.CommandBrowserLaunch)
+	if launch.Browser.Profile != nil || !launch.Browser.Learn || launch.Browser.Identity != `{"locale":"en-US"}` {
+		t.Fatalf("a context's first start carried %+v, want its own identity, learning, from no profile",
+			launch.Browser)
+	}
+
+	if err := h.c.Release(t.Context(), s.ID, browser.ReleaseExplicit, "application"); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+
+	h.pass(t)
+
+	save, fence, asked := h.wire.lastOf(nodeapi.CommandBrowserSave)
+	if !asked || save.Browser == nil || save.Browser.Session != s.ID || fence.MinWire != nodeapi.VersionBrowserContexts {
+		t.Fatalf("the release asked a save of %+v at wire %d", save.Browser, fence.MinWire)
+	}
+
+	// THE SAVE WAS ASKED, AND KEPT, BEFORE THE STOP.
+	h.wire.mu.Lock()
+	order := append([]nodeapi.CommandKind(nil), h.wire.asked...)
+	h.wire.mu.Unlock()
+
+	saveAt, destroyAt := -1, -1
+
+	for i, k := range order {
+		switch k {
+		case nodeapi.CommandBrowserSave:
+			saveAt = i
+		case nodeapi.CommandWorkspaceDestroy:
+			destroyAt = i
+		}
+	}
+
+	if saveAt < 0 || destroyAt < saveAt {
+		t.Fatalf("the commands were %v, want the save before the destroy", order)
+	}
+
+	v := h.view(t)
+	if v.Status != browser.StatusReady || v.Ready == nil || v.Ready.PlainDigest != savedDigest ||
+		v.Context.PinnedGoldenID != h.golden || v.Context.PinnedChrome != "157.0.8103.78" {
+		t.Fatalf("after the save the context reads %s, %+v", v.Status, v.Context)
+	}
+
+	if _, pulled, _ := h.profiles.calls(); len(pulled) != 1 || pulled[0] != v.Ready.ID {
+		t.Errorf("the controller kept %v, want the READY version once", pulled)
+	}
+
+	if got := h.session(t, s.ID); got.State != browser.StateReleased {
+		t.Errorf("the saved session reads %s, want released", got.State)
+	}
+
+	next, err := h.c.Start(t.Context(), StartRequest{ApplicationID: h.app.ID, ContextID: h.context.ID})
+	if err != nil {
+		t.Fatalf("Start from the saved context: %v", err)
+	}
+
+	h.pass(t)
+
+	if pushed, _, _ := h.profiles.calls(); len(pushed) != 1 || pushed[0] != v.Ready.ID {
+		t.Errorf("the next start was pushed %v, want the READY version", pushed)
+	}
+
+	launch, fence, _ = h.wire.lastOf(nodeapi.CommandBrowserLaunch)
+	if launch.Browser.Profile == nil || launch.Browser.Profile.Digest != savedDigest || launch.Browser.Learn ||
+		launch.Browser.Identity != v.Context.Pinned || fence.MinWire > nodeapi.VersionBrowserContexts {
+		t.Errorf("the next start carried %+v", launch.Browser)
+	}
+
+	if got := h.session(t, next.ID); got.State != browser.StateRunning || got.FromVersion != v.Ready.ID {
+		t.Errorf("the next session reads %s from %q", got.State, got.FromVersion)
+	}
+}
+
+// A SAVE THAT NEVER SETTLES NEVER HOLDS THE SESSION: until its bound the stop waits for
+// it, and past it the version fails, the session says it was released without its save,
+// and its VMM is destroyed all the same.
+func TestASaveThatNeverSettlesReleasesWithoutIt(t *testing.T) {
+	t.Parallel()
+
+	h := newContextHarness(t)
+	h.profiles.pullErr = errors.New("the store did not answer")
+
+	s, err := h.c.Start(t.Context(), StartRequest{ApplicationID: h.app.ID, ContextID: h.context.ID, Persist: true})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	h.pass(t)
+
+	if err := h.c.Release(t.Context(), s.ID, browser.ReleaseExplicit, "application"); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+
+	if err := h.passed(t); err == nil {
+		t.Fatal("a pass whose save could not be kept met nothing")
+	}
+
+	if n := h.wire.count(nodeapi.CommandWorkspaceDestroy); n != 0 {
+		t.Fatalf("the VMM was destroyed %d times while its save was in flight", n)
+	}
+
+	if v := h.view(t); v.Status != browser.StatusSaving {
+		t.Fatalf("a context mid-save reads %s", v.Status)
+	}
+
+	h.advance(2*time.Minute + time.Second)
+	h.pass(t)
+
+	if n := h.wire.count(nodeapi.CommandWorkspaceDestroy); n != 1 {
+		t.Fatalf("past its bound the VMM was destroyed %d times, want once", n)
+	}
+
+	got := h.session(t, s.ID)
+	if got.State != browser.StateReleased || !strings.Contains(got.Detail, "released without its save") {
+		t.Errorf("the session reads %s (%q)", got.State, got.Detail)
+	}
+
+	v := h.view(t)
+	if v.Status != browser.StatusFailed || v.Context.ReadyVersion != "" || v.Newest == nil ||
+		!strings.Contains(v.Newest.Reason, "save_timeout") {
+		t.Errorf("the context reads %s with %+v", v.Status, v.Newest)
+	}
+}
+
+// A SAVE THE NODE PROVED KEPT NOTHING FAILS AT ONCE, and the stop follows in the same
+// pass; a pull that failed is asked again on the next pass, and its stop waits for it.
+func TestASaveFailsOnTheNodesProofAndAFailedPullIsAskedAgain(t *testing.T) {
+	t.Parallel()
+
+	t.Run("nothing kept", func(t *testing.T) {
+		t.Parallel()
+
+		h := newContextHarness(t)
+		h.wire.answer[nodeapi.CommandBrowserSave] = func(nodeapi.WorkspaceCommand) nodeapi.CommandResult {
+			return nodeapi.CommandResult{OK: true, Workspace: &nodeapi.WorkspaceResult{
+				Saved: &nodeapi.BrowserSaved{NothingKept: true}}}
+		}
+
+		s, err := h.c.Start(t.Context(), StartRequest{ApplicationID: h.app.ID, ContextID: h.context.ID, Persist: true})
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+
+		h.pass(t)
+
+		if err := h.c.Release(t.Context(), s.ID, browser.ReleaseExplicit, "application"); err != nil {
+			t.Fatalf("Release: %v", err)
+		}
+
+		h.pass(t)
+
+		if n := h.wire.count(nodeapi.CommandWorkspaceDestroy); n != 1 {
+			t.Errorf("a save that kept nothing left the VMM destroyed %d times, want once", n)
+		}
+
+		if v := h.view(t); v.Newest == nil || v.Newest.State != browser.VersionFailed ||
+			!strings.Contains(v.Newest.Reason, "kept nothing new") {
+			t.Errorf("the version reads %+v", v.Newest)
+		}
+
+		if _, pulled, _ := h.profiles.calls(); len(pulled) != 0 {
+			t.Errorf("a save that kept nothing was pulled: %v", pulled)
+		}
+	})
+
+	t.Run("a pull asked again", func(t *testing.T) {
+		t.Parallel()
+
+		h := newContextHarness(t)
+		h.profiles.pullErr = errors.New("the store did not answer")
+
+		s, err := h.c.Start(t.Context(), StartRequest{ApplicationID: h.app.ID, ContextID: h.context.ID, Persist: true})
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+
+		h.pass(t)
+
+		if err := h.c.Release(t.Context(), s.ID, browser.ReleaseExplicit, "application"); err != nil {
+			t.Fatalf("Release: %v", err)
+		}
+
+		_ = h.passed(t)
+
+		h.profiles.mu.Lock()
+		h.profiles.pullErr = nil
+		h.profiles.mu.Unlock()
+
+		h.pass(t)
+
+		if v := h.view(t); v.Status != browser.StatusReady {
+			t.Errorf("after its pull was asked again the context reads %s", v.Status)
+		}
+
+		// THE NODE WAS ASKED TO SAVE ONCE: its answer was recorded, and only the pull was
+		// asked again.
+		if n := h.wire.count(nodeapi.CommandBrowserSave); n != 1 {
+			t.Errorf("the node was asked to save %d times, want once", n)
+		}
+	})
+}
+
+// A CONTEXT'S SESSION TAKES ITS CONTEXT'S IDENTITY, AND A CONTROL PLANE THAT KEEPS NO
+// CONTEXTS STARTS NONE: an identity beside a context is refused, and a persist without
+// one.
+func TestAContextsSessionIsAskedOnlyAsBilletOffersIt(t *testing.T) {
+	t.Parallel()
+
+	h := newContextHarness(t)
+
+	if _, err := h.c.Start(t.Context(), StartRequest{ApplicationID: h.app.ID, ContextID: h.context.ID,
+		Identity: []byte(`{"locale":"fr-FR"}`)}); !errors.Is(err, alloc.ErrBrowserRefused) {
+		t.Errorf("a context's session with an identity of its own = %v, want ErrBrowserRefused", err)
+	}
+
+	if _, err := h.c.Start(t.Context(), StartRequest{ApplicationID: h.app.ID, Persist: true}); !errors.Is(err,
+		alloc.ErrBrowserRefused) {
+		t.Errorf("a persist of no context = %v, want ErrBrowserRefused", err)
+	}
+
+	plain := newHarness(t)
+
+	if _, err := plain.c.Start(t.Context(), StartRequest{ApplicationID: plain.app.ID,
+		ContextID: h.context.ID}); !errors.Is(err, ErrContextsNotConfigured) {
+		t.Errorf("a context's session where none are kept = %v, want ErrContextsNotConfigured", err)
+	}
+}
+
+// A SUPERSEDED VERSION'S OBJECT IS REMOVED BY A SWEEP once no session started from it is
+// open, and only then.
+func TestASweepRemovesTheObjectsNothingNeeds(t *testing.T) {
+	t.Parallel()
+
+	h := newContextHarness(t)
+
+	saveOnce := func(persist bool) browser.Session {
+		t.Helper()
+
+		s, err := h.c.Start(t.Context(), StartRequest{ApplicationID: h.app.ID, ContextID: h.context.ID,
+			Persist: persist})
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+
+		h.pass(t)
+
+		if err := h.c.Release(t.Context(), s.ID, browser.ReleaseExplicit, "application"); err != nil {
+			t.Fatalf("Release: %v", err)
+		}
+
+		h.pass(t)
+
+		return s
+	}
+
+	saveOnce(true)
+	first := h.view(t).Ready
+
+	saveOnce(true)
+
+	if h.view(t).Ready.ID == first.ID {
+		t.Fatal("the second save did not become READY")
+	}
+
+	h.advance(time.Minute)
+	h.pass(t)
+
+	if _, _, removed := h.profiles.calls(); len(removed) != 1 || removed[0] != first.ObjectKey {
+		t.Fatalf("the sweep removed %v, want the superseded version's object", removed)
+	}
+}

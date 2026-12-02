@@ -66,6 +66,12 @@ type Profiles interface {
 // is refused and a save fails at once.
 func WithProfiles(p Profiles) Option { return func(o *options) { o.profiles = p } }
 
+// ContextIdentity is the identity a context records as its choices: raw's chosen fields,
+// as one JSON object, with the defaults a session's own identity is given filled; nil is
+// DefaultIdentity's. A field no browser can be given is refused as alloc.ErrBrowserRefused,
+// naming it.
+func ContextIdentity(raw []byte) (string, error) { return askedIdentity(raw) }
+
 // startAttempts bounds how often a start reads its context again after it moved.
 const startAttempts = 4
 
@@ -174,7 +180,8 @@ func (r *Requests) contextStartOnce(ctx context.Context, req StartRequest, c bro
 // pinned identity's chosen fields, or the context's own while it has no pin.
 func contextChoices(c browser.Context) (string, error) {
 	if c.Pinned == "" {
-		return c.Chosen, nil
+		// AS A SESSION'S OWN IS ASKED: its choices, the defaults filled.
+		return askedIdentity([]byte(c.Chosen))
 	}
 
 	id, err := guestbrowser.DecodeIdentity([]byte(c.Pinned))
