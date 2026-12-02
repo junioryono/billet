@@ -306,12 +306,16 @@ func (a *Allocator) RequestBrowserRelease(ctx context.Context, id string, reason
 		}
 
 		err = a.moveSession(ctx, id, s.Epoch, func(_ state.WriteOps, s *browser.Session) error {
-			// A TIMEOUT ASKS ONLY WHILE IT IS DUE, judged from the row this transaction holds:
-			// activity committed since the caller read the session moves it on.
+			// A TIMEOUT ASKS ONLY WHILE ONE IS DUE, judged from the row this transaction holds:
+			// activity committed since the caller read the session moves it on, and the
+			// timeout recorded is the one due now, which may have changed meanwhile.
 			if timeoutReason(reason) {
-				if due, ok := s.Due(a.now()); !ok || due != reason {
+				due, ok := s.Due(a.now())
+				if !ok {
 					return errNoLongerDue
 				}
+
+				reason = due
 			}
 
 			s.Request, s.Reason, s.RequestedBy, s.RequestedAt = browser.RequestRelease, reason, by, a.now()

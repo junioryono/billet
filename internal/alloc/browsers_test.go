@@ -608,3 +608,34 @@ func TestABrowserGoldensImageFitsItsScope(t *testing.T) {
 		t.Errorf("a browser golden of an image too long for its scope = %v, want ErrWorkspaceRefused", err)
 	}
 }
+
+// THE TIMEOUT RECORDED IS THE ONE DUE WHEN IT IS RECORDED: a release asked for one that
+// has since given way to another records the other, and never nothing.
+func TestTheTimeoutRecordedIsTheOneDueNow(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	a, epoch := newBrowserAllocator(t, clock)
+	g := publishedBrowserGolden(t, a, epoch)
+	app := newApp(t, a)
+
+	req := aSessionRequest(app, g)
+	req.Lifetime, req.StartWithin = 30*time.Second, 31*time.Second
+
+	s, _, err := a.CreateBrowserSession(t.Context(), req)
+	if err != nil {
+		t.Fatalf("CreateBrowserSession: %v", err)
+	}
+
+	// ASKED FOR ITS LIFETIME AT 30.5s, RECORDED AT 31s, when its start bound is due first.
+	now = now.Add(31 * time.Second)
+
+	if err := a.RequestBrowserRelease(t.Context(), s.ID, browser.ReleaseAbsoluteTimeout, "controller"); err != nil {
+		t.Fatalf("RequestBrowserRelease: %v", err)
+	}
+
+	if got := sessionOf(t, a, s.ID); got.Request != browser.RequestRelease || got.Reason != browser.ReleaseFailedStart {
+		t.Errorf("a release asked as one timeout gave way to another reads %q for %q, want release for failed_start",
+			got.Request, got.Reason)
+	}
+}
