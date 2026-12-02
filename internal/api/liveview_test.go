@@ -20,7 +20,7 @@ import (
 type liveViews struct {
 	mu      sync.Mutex
 	minted  []api.LiveViewMint
-	revoked []string
+	revoked []string // each as application/key/view
 	err     error
 }
 
@@ -33,16 +33,17 @@ func (l *liveViews) MintLiveView(_ context.Context, req api.LiveViewMint) (api.L
 		return api.LiveViewMinted{}, l.err
 	}
 
+	// AN EXPIRY OF A FRACTION OF A SECOND, which the answer must keep.
 	return api.LiveViewMinted{View: browser.LiveView{ID: wsID(60), SessionID: req.SessionID,
 		ApplicationID: req.ApplicationID, KeyID: req.KeyID, Mode: req.Mode, CreatedAt: now,
-		ExpiresAt: now.Add(req.TTL)}, Token: webauth.Secret(webauth.LiveViewTokenPrefix + "secret")}, nil
+		ExpiresAt: now.Add(req.TTL + 250*time.Millisecond)}, Token: webauth.Secret(webauth.LiveViewTokenPrefix + "secret")}, nil
 }
 
-func (l *liveViews) RevokeLiveView(_ context.Context, applicationID, _, id, _ string) (browser.LiveView, error) {
+func (l *liveViews) RevokeLiveView(_ context.Context, applicationID, keyID, id, _ string) (browser.LiveView, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	l.revoked = append(l.revoked, id)
+	l.revoked = append(l.revoked, applicationID+"/"+keyID+"/"+id)
 	if l.err != nil {
 		return browser.LiveView{}, l.err
 	}
@@ -73,9 +74,14 @@ func TestALiveViewIsMintedWithItsScope(t *testing.T) {
 		t.Fatalf("a mint answered %d %s", code, body)
 	}
 
-	var got api.LiveViewResponse
+	var got api.MintedLiveViewResponse
 	if err := json.Unmarshal(body, &got); err != nil {
 		t.Fatal(err)
+	}
+
+	if expires, err := time.Parse(time.RFC3339Nano, got.ExpiresAt); err != nil ||
+		!expires.Equal(now.Add(2*time.Minute+250*time.Millisecond)) {
+		t.Errorf("the token's expiry reads %q, want it to the fraction of a second", got.ExpiresAt)
 	}
 
 	if !strings.HasPrefix(got.Token, webauth.LiveViewTokenPrefix) || got.Mode != "input" ||
@@ -115,6 +121,7 @@ func TestALiveViewMintIsRefusedAsItShouldBe(t *testing.T) {
 		"no such session":   {g, api.ErrNoBrowserSession, `{"mode": "view"}`, http.StatusNotFound, api.CodeNotFound, true},
 		"an ending session": {g, api.ErrBrowserSessionEnding, `{"mode": "view"}`, http.StatusConflict, api.CodeConflict, true},
 		"too many":          {g, api.ErrTooManyLiveViews, `{"mode": "view"}`, http.StatusConflict, api.CodeConflict, true},
+		"too many kept":     {g, api.ErrLiveViewsHeld, `{"mode": "view"}`, http.StatusConflict, api.CodeConflict, true},
 		"its key gone": {g, api.ErrNoApplication, `{"mode": "view"}`, http.StatusUnauthorized,
 			api.CodeUnauthenticated, true},
 		"could not tell": {g, errors.New("the ledger"), `{"mode": "view"}`, http.StatusServiceUnavailable,
@@ -151,9 +158,18 @@ func TestALiveViewIsRevokedByItsApplication(t *testing.T) {
 		t.Fatalf("a revoke answered %d %s", code, body)
 	}
 
-	var got api.LiveViewResponse
-	if err := json.Unmarshal(body, &got); err != nil || got.Token != "" || got.RevokedAt == "" {
+	var got map[string]any
+	if err := json.Unmarshal(body, &got); err != nil || got["token"] != nil || got["revoked_at"] == "" {
 		t.Errorf("a revoke answered %s (%v)", body, err)
+	}
+
+	// THE CALLER'S OWN APPLICATION AND KEY, which the revoke requires to stand.
+	b.liveViews.mu.Lock()
+	revoked := append([]string(nil), b.liveViews.revoked...)
+	b.liveViews.mu.Unlock()
+
+	if len(revoked) != 1 || revoked[0] != wsID(7)+"/"+wsID(8)+"/"+wsID(60) {
+		t.Errorf("the revoke asked %v", revoked)
 	}
 
 	b.liveViews.err = api.ErrNoApplication

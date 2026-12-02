@@ -24,6 +24,10 @@ var ErrBrowserSessionEnding = errors.New("alloc: the browser session is ending")
 // may still open a view.
 var ErrTooManyBrowserLiveViews = errors.New("alloc: the browser session holds as many live views as it may")
 
+// ErrBrowserLiveViewsHeld is a session holding browser.MaxSessionViews tokens in all,
+// revoked ones among them until an hour after their revocation.
+var ErrBrowserLiveViewsHeld = errors.New("alloc: the browser session holds as many live view tokens as it may keep")
+
 // liveViewsKept is how long a revoked token is kept, so the edge's watch reads its
 // revocation, before a mint for its session forgets it.
 const liveViewsKept = time.Hour
@@ -68,6 +72,13 @@ func (a *Allocator) MintBrowserLiveView(ctx context.Context, n NewBrowserLiveVie
 		q := state.WriteQueries(tx)
 		now := a.now()
 
+		// THE KEY MINTING IT STANDS NOW, in this transaction and before anything is read for
+		// it: a key revoked since the edge read it learns nothing of the session, as a
+		// removed application's keys are revoked with it.
+		if err := keyStandsTx(ctx, q, n.KeyID, n.ApplicationID, now); err != nil {
+			return err
+		}
+
 		s, err := readSessionTx(ctx, q, n.SessionID)
 
 		switch {
@@ -80,12 +91,6 @@ func (a *Allocator) MintBrowserLiveView(ctx context.Context, n NewBrowserLiveVie
 		case s.State != browser.StateStarting && s.State != browser.StateRunning:
 			// A STATE BILLET CANNOT READ is could-not-tell, never a credential.
 			return fmt.Errorf("alloc: session %s reads a state billet does not know, %q", n.SessionID, s.State)
-		}
-
-		// THE KEY MINTING IT STANDS NOW, in this transaction: one revoked since the edge read
-		// it mints nothing, as a removed application's keys are revoked with it.
-		if err := keyStandsTx(ctx, q, n.KeyID, n.ApplicationID, now); err != nil {
-			return err
 		}
 
 		if _, err := q.DeleteRevokedBrowserLiveViewsOfSession(ctx,
@@ -101,8 +106,7 @@ func (a *Allocator) MintBrowserLiveView(ctx context.Context, n NewBrowserLiveVie
 		}
 
 		if held >= browser.MaxSessionViews {
-			return fmt.Errorf("%w: it holds %d, revoked or expired among them; it is released to forget them",
-				ErrTooManyBrowserLiveViews, held)
+			return fmt.Errorf("%w: it holds %d", ErrBrowserLiveViewsHeld, held)
 		}
 
 		// COUNTED IN THE TRANSACTION THAT WRITES, so two mints at once cannot both pass a
@@ -139,15 +143,18 @@ func (a *Allocator) MintBrowserLiveView(ctx context.Context, n NewBrowserLiveVie
 // keyStandsTx refuses with ErrApplicationNotFound a key that is not the application's,
 // was revoked, has expired at now, or whose application was removed.
 func keyStandsTx(ctx context.Context, q state.ReadOps, keyID, applicationID string, now time.Time) error {
-	key, err := q.ReadApplicationKey(ctx, keyID)
+	row, err := q.ReadApplicationKey(ctx, keyID)
 
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return ErrApplicationNotFound
 	case err != nil:
 		return fmt.Errorf("alloc: read key %s: %w", keyID, err)
-	case key.ApplicationID != applicationID || key.RevokedAt != "" || key.ApplicationRemovedAt != "" ||
-		(key.ExpiresAt != "" && !now.Before(parseStamp(key.ExpiresAt))):
+	}
+
+	// THE EDGE'S OWN JUDGEMENT of a key, so the two never disagree on one.
+	key := applicationKeyFrom((*ledgerdb.ReadApplicationKeyRow)(&row))
+	if key.ApplicationID != applicationID || !key.StandsAt(now) {
 		return ErrApplicationNotFound
 	}
 

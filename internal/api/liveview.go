@@ -41,6 +41,7 @@ type LiveViewMinted struct {
 var (
 	ErrBrowserSessionEnding = errors.New("api: the browser session is ending")
 	ErrTooManyLiveViews     = errors.New("api: the browser session holds as many live views as it may")
+	ErrLiveViewsHeld        = errors.New("api: the browser session holds as many live view tokens as it may keep")
 	ErrNoLiveView           = errors.New("api: no such live view")
 )
 
@@ -55,20 +56,28 @@ type StartLiveViewRequest struct {
 	TTLSeconds int64 `json:"ttl_s,omitempty"`
 }
 
-// LiveViewResponse is one live view's token: never the token itself but at its mint.
+// LiveViewResponse is one live view's token as it is kept: never the token itself.
 type LiveViewResponse struct {
 	ID        string `json:"id"`
 	SessionID string `json:"session_id"`
 	Mode      string `json:"mode"`
-	// Token is the token, answered once, at its mint; billet keeps only its hash.
-	Token string `json:"token,omitempty"`
 	// URL is the session's view, a WebSocket. The token goes in its subprotocols, never
 	// in the URL: offer Subprotocol and "billet.token." followed by the token.
 	URL         string `json:"url,omitempty"`
 	Subprotocol string `json:"subprotocol"`
 	CreatedAt   string `json:"created_at"`
-	ExpiresAt   string `json:"expires_at"`
-	RevokedAt   string `json:"revoked_at,omitempty"`
+	// ExpiresAt is when the token stops opening views, to the nanosecond the ledger
+	// keeps.
+	ExpiresAt string `json:"expires_at"`
+	RevokedAt string `json:"revoked_at,omitempty"`
+}
+
+// MintedLiveViewResponse is a token minted: its record, and the token itself, answered
+// this once; billet keeps only its hash.
+type MintedLiveViewResponse struct {
+	LiveViewResponse
+
+	Token string `json:"token"`
 }
 
 // liveViewRoutes are the routes of a session's live views.
@@ -76,13 +85,13 @@ func liveViewRoutes() []Route {
 	return []Route{
 		{Method: http.MethodPost, Pattern: "/api/v1/browser/sessions/{id}/live-view", OperationID: "mintLiveView",
 			Summary:  "Mint a short-lived token that opens one of the application's browser sessions' live view",
-			Response: LiveViewResponse{}, Status: http.StatusCreated, Request: StartLiveViewRequest{},
+			Response: MintedLiveViewResponse{}, Status: http.StatusCreated, Request: StartLiveViewRequest{},
 			PathParameter: "id", Refusals: []int{http.StatusBadRequest, http.StatusNotFound, http.StatusConflict,
 				http.StatusNotImplemented}, ApplicationKey: true},
 		{Method: http.MethodDelete, Pattern: "/api/v1/browser/live-views/{id}", OperationID: "revokeLiveView",
 			Summary: "Revoke a live view's token; a view it opened ends", Response: LiveViewResponse{},
-			Withheld: []string{"token"}, PathParameter: "id",
-			Refusals: []int{http.StatusNotFound, http.StatusNotImplemented}, ApplicationKey: true},
+			PathParameter: "id",
+			Refusals:      []int{http.StatusNotFound, http.StatusNotImplemented}, ApplicationKey: true},
 	}
 }
 
@@ -92,6 +101,9 @@ var (
 		"the browser session is ending, so nothing opens its view"}
 	refuseTooManyLiveViews = &Refusal{http.StatusConflict, CodeConflict,
 		"the browser session holds as many live views as it may; revoke one first"}
+	refuseLiveViewsHeld = &Refusal{http.StatusConflict, CodeConflict,
+		"the browser session holds as many live view tokens as it may keep; a revoked one is kept an hour " +
+			"after its revocation, and every one until the session ends"}
 )
 
 // liveViewRoute is a live view route: offered only where sessions run, to an
@@ -151,10 +163,8 @@ func (a *API) mintLiveView(w http.ResponseWriter, r *http.Request, g *webauth.Gr
 		return
 	}
 
-	out := a.liveViewResponse(minted.View)
-	out.Token = minted.Token.Reveal()
-
-	WriteJSON(w, http.StatusCreated, out)
+	WriteJSON(w, http.StatusCreated, MintedLiveViewResponse{LiveViewResponse: a.liveViewResponse(minted.View),
+		Token: minted.Token.Reveal()})
 }
 
 func (a *API) revokeLiveView(w http.ResponseWriter, r *http.Request, g *webauth.Grant) {
@@ -178,6 +188,8 @@ func liveViewRefusal(err error) *Refusal {
 		return refuseSessionEnding
 	case errors.Is(err, ErrTooManyLiveViews):
 		return refuseTooManyLiveViews
+	case errors.Is(err, ErrLiveViewsHeld):
+		return refuseLiveViewsHeld
 	case errors.Is(err, ErrBrowserRefused):
 		reason := "the live view request is not one this control plane offers"
 		if refusal, ok := errors.AsType[*BrowserRefusal](err); ok && refusal.Reason != "" {
@@ -193,7 +205,8 @@ func liveViewRefusal(err error) *Refusal {
 // liveViewResponse is v as the API answers it, without its token.
 func (a *API) liveViewResponse(v browser.LiveView) LiveViewResponse {
 	out := LiveViewResponse{ID: v.ID, SessionID: v.SessionID, Mode: string(v.Mode), Subprotocol: LiveViewSubprotocol,
-		CreatedAt: timeStamp(v.CreatedAt), ExpiresAt: timeStamp(v.ExpiresAt), RevokedAt: timeStamp(v.RevokedAt)}
+		CreatedAt: timeStamp(v.CreatedAt), ExpiresAt: v.ExpiresAt.UTC().Format(time.RFC3339Nano),
+		RevokedAt: timeStamp(v.RevokedAt)}
 
 	if a.cdpOrigin != "" {
 		out.URL = a.cdpOrigin + "/api/v1/browser/sessions/" + v.SessionID + "/view"

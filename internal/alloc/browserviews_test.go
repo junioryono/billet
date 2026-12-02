@@ -74,8 +74,13 @@ func TestALiveViewIsMintedForOneSessionOfItsApplication(t *testing.T) {
 
 	other := newApp2(t, r.a)
 
+	otherKey, err := r.a.CreateApplicationKey(t.Context(), keyFor(other, "other", "browser:live-view"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	_, err = r.a.MintBrowserLiveView(t.Context(), NewBrowserLiveView{SessionID: r.session.ID,
-		ApplicationID: other.ID, KeyID: r.key.ID, Mode: browser.ViewWatch, Hash: hashOf("view-2"),
+		ApplicationID: other.ID, KeyID: otherKey.ID, Mode: browser.ViewWatch, Hash: hashOf("view-2"),
 		TTL: browser.DefaultViewTTL})
 	if !errors.Is(err, ErrBrowserSessionNotFound) {
 		t.Errorf("a token of another application's session = %v, want ErrBrowserSessionNotFound", err)
@@ -118,6 +123,14 @@ func TestALiveViewIsMintedOnlyByAKeyThatStands(t *testing.T) {
 
 	if _, err := r.mint(t, hashOf("view-1"), browser.ViewWatch); !errors.Is(err, ErrApplicationNotFound) {
 		t.Errorf("a token minted by a revoked key = %v, want ErrApplicationNotFound", err)
+	}
+
+	// A REVOKED KEY LEARNS NOTHING OF A SESSION: one that does not exist answers as one
+	// that does.
+	if _, err := r.a.MintBrowserLiveView(t.Context(), NewBrowserLiveView{SessionID: r.app.ID,
+		ApplicationID: r.app.ID, KeyID: r.key.ID, Mode: browser.ViewWatch, Hash: hashOf("view-2"),
+		TTL: browser.DefaultViewTTL}); !errors.Is(err, ErrApplicationNotFound) {
+		t.Errorf("a revoked key's token for a session that does not exist = %v, want ErrApplicationNotFound", err)
 	}
 }
 
@@ -391,7 +404,7 @@ func TestASessionsTokensAreBoundedInAll(t *testing.T) {
 		}
 	}
 
-	if _, err := r.mint(t, hashOf("view-over"), browser.ViewWatch); !errors.Is(err, ErrTooManyBrowserLiveViews) {
-		t.Errorf("a token past every one the session may hold = %v, want ErrTooManyBrowserLiveViews", err)
+	if _, err := r.mint(t, hashOf("view-over"), browser.ViewWatch); !errors.Is(err, ErrBrowserLiveViewsHeld) {
+		t.Errorf("a token past every one the session may hold = %v, want ErrBrowserLiveViewsHeld", err)
 	}
 }

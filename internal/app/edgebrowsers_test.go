@@ -96,6 +96,7 @@ func TestALiveViewMintsRefusalIsTheAPIsWord(t *testing.T) {
 		alloc.ErrBrowserSessionNotFound:                                                api.ErrNoBrowserSession,
 		fmt.Errorf("x: %w", alloc.ErrBrowserSessionEnding):                             api.ErrBrowserSessionEnding,
 		fmt.Errorf("x: %w", alloc.ErrTooManyBrowserLiveViews):                          api.ErrTooManyLiveViews,
+		fmt.Errorf("x: %w", alloc.ErrBrowserLiveViewsHeld):                             api.ErrLiveViewsHeld,
 		alloc.ErrApplicationNotFound:                                                   api.ErrNoApplication,
 		fmt.Errorf("%w: application a1", alloc.ErrApplicationRemoved):                  api.ErrNoApplication,
 		fmt.Errorf("%w: a live view opens for 30s to 1h0m0s", alloc.ErrBrowserRefused): api.ErrBrowserRefused,
@@ -114,6 +115,7 @@ func TestALiveViewMintsRefusalIsTheAPIsWord(t *testing.T) {
 // viewLedgerFake records the live view a mint asked the ledger to keep.
 type viewLedgerFake struct {
 	asked     alloc.NewBrowserLiveView
+	revoked   []string // each as view/application/key
 	revokeErr error
 }
 
@@ -123,8 +125,10 @@ func (v *viewLedgerFake) MintBrowserLiveView(_ context.Context, n alloc.NewBrows
 	return browser.LiveView{ID: "v1", SessionID: n.SessionID, Mode: n.Mode}, nil
 }
 
-func (v *viewLedgerFake) RevokeBrowserLiveView(context.Context, string, string, string, string,
+func (v *viewLedgerFake) RevokeBrowserLiveView(_ context.Context, id, applicationID, keyID, _ string,
 ) (browser.LiveView, error) {
+	v.revoked = append(v.revoked, id+"/"+applicationID+"/"+keyID)
+
 	return browser.LiveView{}, v.revokeErr
 }
 
@@ -137,10 +141,16 @@ func TestALiveViewRevokesRefusalIsTheAPIsWord(t *testing.T) {
 		alloc.ErrBrowserLiveViewNotFound: api.ErrNoLiveView,
 		alloc.ErrApplicationNotFound:     api.ErrNoApplication,
 	} {
-		e := &edgeBrowsers{views: &viewLedgerFake{revokeErr: err}}
+		ledger := &viewLedgerFake{revokeErr: err}
+		e := &edgeBrowsers{views: ledger}
 
 		if _, got := e.RevokeLiveView(t.Context(), "a1", "k1", "v1", "application"); !errors.Is(got, want) {
 			t.Errorf("a revoke the ledger refused with %v = %v, want %v", err, got, want)
+		}
+
+		if len(ledger.revoked) != 1 || ledger.revoked[0] != "v1/a1/k1" {
+			t.Errorf("the revoke asked the ledger %v, want the view, its application and the caller's key",
+				ledger.revoked)
 		}
 	}
 }

@@ -128,6 +128,8 @@ func mintRefusal(err error) error {
 		return api.ErrBrowserSessionEnding
 	case errors.Is(err, alloc.ErrTooManyBrowserLiveViews):
 		return api.ErrTooManyLiveViews
+	case errors.Is(err, alloc.ErrBrowserLiveViewsHeld):
+		return api.ErrLiveViewsHeld
 	case errors.Is(err, alloc.ErrApplicationNotFound), errors.Is(err, alloc.ErrApplicationRemoved):
 		return api.ErrNoApplication
 	case errors.Is(err, alloc.ErrBrowserRefused):
