@@ -38,6 +38,7 @@ var wireTypes = map[string]any{
 	"BindRequest":                   BindRequest{},
 	"BrowserStart":                  BrowserStart{},
 	"BrowserStarted":                BrowserStarted{},
+	"CloneOutcome":                  CloneOutcome{},
 	"CAResponse":                    CAResponse{},
 	"CacheAuthority":                CacheAuthority{},
 	"CacheAuthorityResponse":        CacheAuthorityResponse{},
@@ -100,6 +101,7 @@ var wireTypes = map[string]any{
 	"SecretSet":                     SecretSet{},
 	"SecretEntry":                   SecretEntry{},
 	"SecretSetIdentity":             SecretSetIdentity{},
+	"WorkspaceClone":                WorkspaceClone{},
 	"PreviewURL":                    PreviewURL{},
 	"OpenWorkspaceCompute":          OpenWorkspaceCompute{},
 	"OpenWorkspaceComputesResponse": OpenWorkspaceComputesResponse{},
@@ -1288,7 +1290,7 @@ func TestEveryTopLevelBodyHasADirection(t *testing.T) {
 		"LogReadResult", "LogReadSpec", "AttachSpec", "WorkspaceCommand", "WorkspaceResult", "WorkspaceCapability",
 		"SnapshotEvidence", "GenerationEvidence", "GoldenDisk", "OpenWorkspaceCompute", "SSHAttachSpec", "MemoryGuard",
 		"WorkspaceNetwork", "WorkspaceDelivery", "PreviewURL", "BrowserStart", "BrowserStarted", "SecretSet",
-		"SecretEntry", "SecretSetIdentity"}
+		"SecretEntry", "SecretSetIdentity", "WorkspaceClone", "CloneOutcome"}
 
 	for _, name := range nested {
 		if directionOf(name) != insideOther {

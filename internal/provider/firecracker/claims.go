@@ -491,6 +491,10 @@ type resources struct {
 	// answered the mark, so a re-ask of an attached checkout tells its guest again
 	// without asking the store.
 	CheckoutMarked bool `json:"checkout_marked,omitempty"`
+	// CloneAsked is a workspace's guest asked to clone its repository into its checkout
+	// (#1150), recorded once the request is in its metadata and before the checkout is
+	// marked: a guest never asked by then is never asked, and says nothing of a clone.
+	CloneAsked bool `json:"clone_asked,omitempty"`
 	// Released is a restore's guest released from the hold its golden was captured
 	// at, recorded once the release was answered: a VMM that runs proves only that its
 	// load was resumed, and a node that died between the two leaves its guest held.

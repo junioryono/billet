@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/junioryono/billet/internal/guestclone"
 	"github.com/junioryono/billet/internal/guesthold"
 	"github.com/junioryono/billet/internal/guestsecrets"
 	"github.com/junioryono/billet/internal/provider"
@@ -59,6 +60,11 @@ func (p *Provider) DialGuest(ctx context.Context, instance string, port int) (io
 	if port == guestsecrets.Port {
 		return nil, fmt.Errorf("firecracker: %s: port %d is the secrets' receiver, which no stream reaches", instance,
 			port)
+	}
+
+	// NOR THE CLONE'S STATUS SERVICE (#1150): what it says is the provider's to ask.
+	if port == guestclone.Port {
+		return nil, fmt.Errorf("firecracker: %s: port %d is %w", instance, port, errCloneStatusPort)
 	}
 
 	return p.dialJail(ctx, j, res, port)

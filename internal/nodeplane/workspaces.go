@@ -9,6 +9,7 @@ import (
 
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/guestclone"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/workspace"
 )
@@ -102,6 +103,10 @@ func (p *Plane) WorkspaceCommand(
 		return nodeapi.CommandResult{}, "", err
 	}
 
+	if err := checkClone(kind, body); err != nil {
+		return nodeapi.CommandResult{}, "", err
+	}
+
 	id, err := commandID()
 	if err != nil {
 		return nodeapi.CommandResult{}, "", err
@@ -175,6 +180,13 @@ func (p *Plane) WorkspaceCommand(
 		pend.minWire = max(pend.minWire, nodeapi.VersionBrowserSessions)
 	}
 
+	// A CLONE, AND THE QUESTION OF WHAT BECAME OF ONE, ONLY TO A PROCESS THAT KNOWS THEM
+	// (VersionWorkspaceClone, #1150): an older one would start the workspace leniently
+	// without its clone, and answer as if it had been asked for none.
+	if body.Clone != nil || kind == nodeapi.CommandWorkspaceClone {
+		pend.minWire = max(pend.minWire, nodeapi.VersionWorkspaceClone)
+	}
+
 	if fence.MinWire > pend.minWire {
 		pend.minWire = fence.MinWire
 	}
@@ -241,6 +253,24 @@ func checkBrowserStart(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) 
 	case body.Volume != "" || body.Workspace != "":
 		return fmt.Errorf("nodeplane: a %s names a workspace or its checkout, which a browser session has none of",
 			kind)
+	}
+
+	return nil
+}
+
+// checkClone refuses, before anything is queued, a clone on any command but a
+// workspace's launch, and a ref the guest's grammar refuses (#1150).
+func checkClone(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) error {
+	if body.Clone == nil {
+		return nil
+	}
+
+	if kind != nodeapi.CommandWorkspaceLaunch {
+		return fmt.Errorf("nodeplane: a %s carries a clone, which only a %s does", kind, nodeapi.CommandWorkspaceLaunch)
+	}
+
+	if err := guestclone.CheckRef(body.Clone.Ref); err != nil {
+		return fmt.Errorf("nodeplane: a %s's clone: %w", kind, err)
 	}
 
 	return nil

@@ -1,0 +1,35 @@
+{
+  "evidence": {
+    "deployment": "",
+    "builder": "",
+    "scope": "",
+    "disk": "",
+    "fingerprint": "",
+    "record": "",
+    "state": "",
+    "memory": ""
+  },
+  "generation": {
+    "workspace": "",
+    "generation": "",
+    "source": "",
+    "fingerprint": "",
+    "record": "",
+    "state": "",
+    "memory": "",
+    "system_snap": "",
+    "volume_snap": ""
+  },
+  "browser": {
+    "launch": "",
+    "product": "",
+    "identity": ""
+  },
+  "secrets_held": {
+    "epoch": 0,
+    "sequence": 0
+  },
+  "clone": {
+    "state": ""
+  }
+}
