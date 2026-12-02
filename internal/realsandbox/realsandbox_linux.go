@@ -182,6 +182,9 @@ func runInside(t *testing.T, s Sandbox) {
 		EnvChrootBase+"="+s.ChrootBase, fmt.Sprintf("%s=%d", EnvJailUIDMin, s.JailUIDMin))
 	cmd.Stdout, cmd.Stderr = t.Output(), t.Output()
 
+	// A PROCESS THE INNER RUN LEFT HOLDING ITS OUTPUT does not hold this run past its end.
+	cmd.WaitDelay = 10 * time.Second
+
 	t.Logf("realsandbox: running %s inside %s", t.Name(), s.Name)
 
 	if err := cmd.Run(); err != nil {
@@ -418,13 +421,18 @@ func teardown(t *testing.T, s Sandbox, n sandboxNet, m *made) {
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), time.Minute)
-	defer cancel()
+	// EACH STEP ITS OWN BOUND, so one that hangs (a process in D state) leaves the rest to
+	// be removed rather than failing them all at once.
+	bounded := func() (context.Context, context.CancelFunc) {
+		return context.WithTimeout(context.WithoutCancel(t.Context()), time.Minute)
+	}
 
 	if m.netns {
 		// NOTHING LEFT RUNNING IN IT: a process an inner run that timed out left behind
 		// would keep the namespace, its devices and its maps alive once its name is gone.
+		ctx, cancel := bounded()
 		endEveryProcessIn(ctx, t, s.Name)
+		cancel()
 
 		// THE SANDBOX'S OWN EXCLUSION, named for its namespace, in the host's /run.
 		removeExclusionOf(t, s.Name)
@@ -445,10 +453,18 @@ func teardown(t *testing.T, s Sandbox, n sandboxNet, m *made) {
 	}
 
 	for _, step := range steps {
-		if out, err := command(ctx, step[0], step[1:]...).CombinedOutput(); err != nil && !absent(string(out)) {
+		ctx, cancel := bounded()
+		out, err := command(ctx, step[0], step[1:]...).CombinedOutput()
+
+		cancel()
+
+		if err != nil && !absent(string(out)) {
 			t.Errorf("realsandbox: %v: %v: %s", step, err, out)
 		}
 	}
+
+	ctx, cancel := bounded()
+	defer cancel()
 
 	for dir, ok := range map[string]bool{
 		filepath.Join(netnsEtc, s.Name): m.etc, filepath.Join(config.DHCPLeaseDir, s.Bridge): m.leases,

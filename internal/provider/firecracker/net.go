@@ -110,20 +110,21 @@ func (p *Provider) EgressReady() error {
 	return p.egress.Ready()
 }
 
-// ownedElsewhere is the reason this node's egress host does not own its network
-// namespace's tables, when that is the reason it is not ready: another node owns them, or
-// another node's running guest still holds them. Anything namespace-wide is then not this
-// node's to rewrite. Nil otherwise, including when it is not ready for any other reason.
+// ownedElsewhere says why this node may not change what is namespace-wide: its egress
+// host does not hold the network namespace's exclusion, whether another node does,
+// another node's running guest keeps it from it, or that could not be told. Nil when it
+// holds it, a host not ready for any other reason (a flushed guard) among them; and
+// without an egress host, which shares nothing.
 func (p *Provider) ownedElsewhere() error {
-	if p.egress == nil {
+	if p.egress == nil || p.egress.Owns() {
 		return nil
 	}
 
-	if err := p.egress.Ready(); errors.Is(err, egress.ErrExclusionHeld) || errors.Is(err, egress.ErrTablesInUse) {
+	if err := p.egress.Ready(); err != nil {
 		return err
 	}
 
-	return nil
+	return errors.New("its egress host does not hold this network namespace's exclusion")
 }
 
 // attachEgress puts a guest's policy on its tap's name. A spec with no policy still

@@ -2108,6 +2108,38 @@ func TestASweepLeavesTheHostRulesToTheNodeThatOwnsTheTables(t *testing.T) {
 	if w.at("host rules") >= 0 {
 		t.Errorf("a sweep on a node that does not own the tables rewrote the host's rules: %q", w.events)
 	}
+
+	// NOR WHEN WHETHER IT MAY OWN THEM COULD NOT BE TOLD: tables another node owned last,
+	// whose guest's device could not be read.
+	owner.Close()
+
+	unknown := egress.NewHost(t.TempDir(), slog.Default(), egress.WithRunner(w.kernel.run),
+		egress.WithExclusionFile(lock),
+		egress.WithLinkProbe(func(string) (bool, error) { return false, errors.New("netlink: no answer") }))
+	t.Cleanup(unknown.Close)
+
+	w.kernel.mu.Lock()
+	w.kernel.guests = `{"nftables":[{"map":{"elem":[["bt-9",{"jump":{"target":"job_billet-fedcba9876543210"}}]]}}]}`
+	w.kernel.mu.Unlock()
+
+	unknown.Prepare(t.Context())
+
+	if unknown.Owns() || unknown.Ready() == nil {
+		t.Fatalf("an egress host that could not tell whether it may own the tables owns them: %v", unknown.Ready())
+	}
+
+	h.p.egress = unknown
+
+	w.mu.Lock()
+	w.host, w.events = nil, nil
+	w.mu.Unlock()
+
+	h.p.KeepWorkspaces(t.Context(), []*provider.Instance{{Name: theInstance, Running: true}})
+
+	if w.at("host rules") >= 0 {
+		t.Errorf("a sweep on a node that could not tell whether it owns the tables rewrote the host's rules: %q",
+			w.events)
+	}
 }
 
 // A WORKSPACE A NODE UPGRADED FIRECRACKER UNDER IS STILL SERVED AND REACHED: its jail is

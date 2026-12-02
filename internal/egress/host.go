@@ -466,6 +466,13 @@ func (h *Host) mayTakeOver(ctx context.Context) error {
 	return nil
 }
 
+// Owns says whether this host holds its network namespace's exclusion now: whether what
+// is namespace-wide is its to change. False whenever it could not tell, so a caller never
+// takes could-not-tell for ownership.
+func (h *Host) Owns() bool {
+	return h.owner.holds()
+}
+
 // Check answers whether this host could enforce a policy, changing nothing: nil, or
 // why not, which includes not being able to tell.
 func Check(ctx context.Context) error {

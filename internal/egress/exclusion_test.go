@@ -165,7 +165,7 @@ func TestTablesAnotherNodeLeftAreTakenOnlyOnceItsGuestsHaveEnded(t *testing.T) {
 	}
 
 	// LET GO: another open of the lock takes it.
-	probeLock, err := os.OpenFile(lock, os.O_RDWR, 0) //nolint:gosec // G304: the test's own lock
+	probeLock, err := os.OpenFile(lock, os.O_RDWR, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -252,7 +252,7 @@ func TestANodesFirstStartWithTheExclusionOwnsItsOwnRunningGuests(t *testing.T) {
 
 // readHolderAt reads the record of the exclusion at path.
 func readHolderAt(path string) (Holder, error) {
-	f, err := os.Open(path) //nolint:gosec // G304: the test's own lock
+	f, err := os.Open(path)
 	if err != nil {
 		return Holder{}, err
 	}

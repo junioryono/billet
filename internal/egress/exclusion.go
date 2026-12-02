@@ -133,6 +133,12 @@ func (e *exclusion) take(stateDir string, mayTakeOver func() error) error {
 		return fmt.Errorf("%w: %s, through %s", ErrExclusionHeld, holder, path)
 	}
 
+	// THE NAME STILL NAMES WHAT WAS LOCKED: a file unlinked under its holder and made again
+	// would otherwise give the namespace a second owner.
+	if err := sameFile(f, path); err != nil {
+		return errors.Join(fmt.Errorf("egress: take %s: %w", path, err), f.Close())
+	}
+
 	if prev, err := readHolder(f); err != nil || prev.StateDir != stateDir {
 		if err := mayTakeOver(); err != nil {
 			return errors.Join(err, f.Close())
@@ -155,6 +161,14 @@ func (e *exclusion) take(stateDir string, mayTakeOver func() error) error {
 	return nil
 }
 
+// holds says whether this process holds the exclusion now.
+func (e *exclusion) holds() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	return e.held != nil
+}
+
 // release lets the exclusion go. The record stays: the next holder writes its own.
 func (e *exclusion) release() {
 	e.mu.Lock()
@@ -164,6 +178,25 @@ func (e *exclusion) release() {
 		_ = e.held.Close()
 		e.held = nil
 	}
+}
+
+// sameFile says whether path still names f's file.
+func sameFile(f *os.File, path string) error {
+	held, err := f.Stat()
+	if err != nil {
+		return err
+	}
+
+	named, err := os.Lstat(path)
+	if err != nil {
+		return fmt.Errorf("the lock's name could not be read again: %w", err)
+	}
+
+	if !os.SameFile(held, named) {
+		return errors.New("the lock's name was replaced while it was taken")
+	}
+
+	return nil
 }
 
 // openLock opens the lock file for writing without following a link at its name, and
