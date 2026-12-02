@@ -2181,27 +2181,30 @@ fork_checkout() {
 	# short of that hands the copy a path that names nothing, so it says it could not read
 	# the view, and never copies what a directory happened to hold.
 	view=/nonexistent/billet-fork-view
-	# AN EARLIER RUN'S MOUNT, from an agent that ended before it let go, is let go of first; one
-	# that will not let go stops this run, the copy left pending, since any outcome said now
-	# would have its device taken from under that mount.
-	# WHETHER IT IS MOUNTED, three ways, asked only of a directory that is there: mountpoint
+	# THE VIEW'S DIRECTORY, MADE FIRST under a root only root reaches: one that cannot be made
+	# stops the run, the copy left pending.
+	if ! mkdir -p -m 0700 "$view_root" || ! chmod 0700 "$view_root" || ! mkdir -p "$view_root/view"; then
+		log "the fork's view has nowhere to be mounted, so nothing is copied now"
+		return 0
+	fi
+	# AN EARLIER RUN'S MOUNT, from an agent that ended before it let go, is let go of first.
+	# WHETHER IT IS MOUNTED, three ways, always asked of the directory itself: mountpoint
 	# answers 0 for a mount point, which is let go of, 32 for a directory that is none, and
 	# anything else (1 for a path it could not read) for neither, which stops the run as a
-	# mount that will not let go (util-linux 2.39.3, measured 2026-12-02).
-	if [ -e "$view_root/view" ]; then
-		mounted=0
-		mountpoint -q "$view_root/view" 2>/dev/null || mounted=$?
-		if [ "$mounted" -eq 0 ] && ! umount "$view_root/view" 2>/dev/null; then
-			mounted=1
-		fi
-		if [ "$mounted" -ne 0 ] && [ "$mounted" -ne 32 ]; then
-			log "an earlier run's view could not be unmounted, or told apart from one, so nothing is copied now"
-			return 0
-		fi
+	# mount that will not let go, the copy left pending, since any outcome said now would have
+	# its device taken from under that mount (util-linux 2.39.3, measured 2026-12-02).
+	mounted=0
+	mountpoint -q "$view_root/view" 2>/dev/null || mounted=$?
+	if [ "$mounted" -eq 0 ] && ! umount "$view_root/view" 2>/dev/null; then
+		mounted=1
 	fi
-	rmdir "$view_root/view" 2>/dev/null || :
-	if mkdir -p -m 0700 "$view_root" && chmod 0700 "$view_root" && mkdir "$view_root/view" &&
-		mount -t ext4 -o ro,noload,nosuid,nodev,noexec "$view_device" "$view_root/view" 2>/dev/null; then
+	if [ "$mounted" -ne 0 ] && [ "$mounted" -ne 32 ]; then
+		log "an earlier run's view could not be unmounted, or told apart from one, so nothing is copied now"
+		return 0
+	fi
+	# THE VIEW, PROVED NOT MOUNTED, mounted now; one that will not mount hands the copy a path
+	# that names nothing, so it says it could not read the view.
+	if mount -t ext4 -o ro,noload,nosuid,nodev,noexec "$view_device" "$view_root/view" 2>/dev/null; then
 		view="$view_root/view"
 	else
 		log "the fork's view did not mount, so nothing is copied from it"

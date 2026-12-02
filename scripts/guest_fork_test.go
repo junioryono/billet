@@ -113,7 +113,9 @@ func TestTheAgentCopiesWhatItsHostAskedFromAViewMountedReadOnly(t *testing.T) {
 				"return " + mountStatus + "; }\n" +
 				"umount() { echo \"umount $*\" >>\"$CALLS\"; if [ \"${STUCK:-}\" = 1 ]; then return 1; fi; " +
 				"rm -f \"$MOUNTED\"; }\n" +
-				"mountpoint() { if [ \"${UNREADABLE:-}\" = 1 ]; then return 1; fi; " +
+				// AS util-linux 2.39.3 ANSWERS: 1 for a path it cannot read, 0 for a mount point, 32
+				// for a directory that is none.
+				"mountpoint() { if [ \"${UNREADABLE:-}\" = 1 ] || [ ! -e \"$2\" ]; then return 1; fi; " +
 				"if [ -e \"$MOUNTED\" ]; then return 0; fi; return 32; }\n" +
 				"fetch() { echo \"fetch $1\" >>\"$CALLS\"; local line; line=$(head -n1 \"$ANSWERS\"); " +
 				"sed -i.bak 1d \"$ANSWERS\"; local code=${line%% *}; " +
