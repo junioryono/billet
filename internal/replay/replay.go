@@ -290,7 +290,10 @@ func Run(t *testing.T, fleet Fleet, trace Trace, opts Options) *Report {
 		read.Hosts = append(slices.Clone(fleet.Hosts), hosts.joinedHosts()...)
 	}
 
-	report, err := readReport(t.Context(), st.db, read, trace, opts.DirectAssignment, opts.BackgroundLaunches,
+	// UNDER A DEADLINE A RUNNER MAY PREDATE ITS JOB TOO: one minted too late for every
+	// assignment waits idle and takes the next (plane.giveIdleLocked).
+	report, err := readReport(t.Context(), st.db, read, trace, opts.DirectAssignment,
+		opts.BackgroundLaunches || opts.PickupDeadline > 0,
 		opts.Until, actions.waitingJobs(), startsSent)
 	if err != nil {
 		t.Fatalf("replay: read the ledger back: %v", err)

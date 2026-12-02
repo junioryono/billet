@@ -216,6 +216,10 @@ type plane struct {
 	// declinedThenRun counts assignments acknowledged with no runner minted for
 	// them that a later runner took: work billet declined and ran once it could.
 	declinedThenRun int
+	// runRecordsRead counts reads of a run's REST record, which the replay does not
+	// model: answered not found, which billet reads as could-not-tell and decides
+	// nothing from.
+	runRecordsRead int
 	// declined counts, per tier, the jobs billet refused to buy for at least
 	// once: an offer it acknowledged without acquiring, or a direct assignment
 	// it acknowledged with no runner minted for it. Counted once a job, not
@@ -345,6 +349,15 @@ func (p *plane) route(w http.ResponseWriter, r *http.Request) {
 
 	case strings.Contains(path, "/runnerscalesets"):
 		p.scaleSets(w, r)
+
+	// A RUN'S REST RECORD IS NOT MODELLED. billet reads one only after GitHub cancelled
+	// a job no runner took (#911), which only a modelled deadline makes happen; not
+	// found, it can tell nothing and decides nothing, in every arm alike.
+	case r.Method == http.MethodGet && strings.Contains(path, "/actions/runs/"):
+		p.mu.Lock()
+		p.runRecordsRead++
+		p.mu.Unlock()
+		w.WriteHeader(http.StatusNotFound)
 
 	default:
 		p.t.Errorf("replay: unexpected call %s %s", r.Method, path)
