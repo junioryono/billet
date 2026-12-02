@@ -19,6 +19,7 @@ import (
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/nodeclient"
 	"github.com/junioryono/billet/internal/nodeplane"
+	"github.com/junioryono/billet/internal/workspace"
 )
 
 // A registered host in these tests is deliberately larger than any budget they
@@ -376,6 +377,10 @@ func (stubStore) RecordCacheStoreState(context.Context, string, string, alloc.Ca
 	return nil
 }
 func (stubStore) Lease(context.Context, string) (*alloc.Lease, error) { return nil, nil }
+
+func (stubStore) WorkspaceCompute(context.Context, string) (workspace.Compute, error) {
+	return workspace.Compute{}, alloc.ErrComputeNotFound
+}
 func (stubStore) QuarantinedLeaseIDs(context.Context, string) (map[string]bool, error) {
 	return map[string]bool{}, nil
 }
