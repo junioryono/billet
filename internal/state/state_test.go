@@ -1132,6 +1132,8 @@ func TestADatabaseWrittenByAnEarlierBilletUpgrades(t *testing.T) {
 	if err := db.Tx(t.Context(), func(tx *sql.Tx) error {
 		for _, stmt := range []string{
 			`DROP TABLE browser_live_views`,
+			`DROP TABLE browser_context_versions`,
+			`DROP TABLE browser_contexts`,
 			`DROP TABLE browser_sessions`,
 			`ALTER TABLE nodes DROP COLUMN runs_browsers`,
 			`DROP TABLE workspace_secret_sources`,

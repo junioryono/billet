@@ -74,13 +74,19 @@ const (
 	ReleaseFailedStart ReleaseReason = "failed_start"
 	// ReleaseOperator is an operator asking, through billet's own command line.
 	ReleaseOperator ReleaseReason = "operator"
+	// ReleaseContextDeleted is a session whose context was deleted before its start could
+	// restore it (#1023): no asking again ever can.
+	ReleaseContextDeleted ReleaseReason = "context_deleted"
+	// ReleaseContextUnavailable is a session that starts from a version kept in a store this
+	// control plane is not configured with (#1023): none of its asking again restores it.
+	ReleaseContextUnavailable ReleaseReason = "context_unavailable"
 )
 
 // Valid reports whether r is one of the closed vocabulary.
 func (r ReleaseReason) Valid() bool {
 	switch r {
 	case ReleaseExplicit, ReleaseIdleTimeout, ReleaseAbsoluteTimeout, ReleaseApplicationRemoved,
-		ReleaseFailedStart, ReleaseOperator:
+		ReleaseFailedStart, ReleaseOperator, ReleaseContextDeleted, ReleaseContextUnavailable:
 		return true
 	default:
 		return false
@@ -94,7 +100,12 @@ type Session struct {
 	// KeyID is the application key that started it, which a stream to it is held to.
 	KeyID string
 	// ContextID is the context it was started from (#1023), empty for a fresh profile.
-	ContextID   string
+	ContextID string
+	// Persist is a session that saves its context when it is released, its context's
+	// one writer while it is open; FromVersion is the READY version it started from,
+	// empty for a context with none.
+	Persist     bool
+	FromVersion string
 	Interactive bool
 	GoldenID    string
 	State       State

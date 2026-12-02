@@ -1,4 +1,4 @@
--- migration 102: browser live views
+-- migration 103: browser live views
 --
 -- A BROWSER SESSION'S LIVE VIEW (#1022, its backend; #1026 builds what a person sees):
 -- a short-lived token an application mints for one of its sessions and hands its end

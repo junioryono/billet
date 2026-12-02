@@ -44,6 +44,12 @@ const WorkspaceRecoveryWireVersion = 64
 // started, and could neither dial its CDP nor tell its VMM from a workspace's.
 const BrowserWireVersion = 66
 
+// ContextWireVersion is the oldest wire a browser session started from a context is
+// placed on (nodeapi.VersionBrowserContexts, mirrored and held equal by the same test):
+// an older node is never sent the profile its start restores, nor the save its release
+// asks, so its session would start fresh and its context would never be kept (#1023).
+const ContextWireVersion = 68
+
 // SuspendsWireVersion is the oldest wire a registration says it suspends at
 // (nodeapi.VersionWorkspaceSuspends, mirrored for the same reason and held equal by the
 // same test): a claim from a pairing below it, or from a node that runs no workspace,

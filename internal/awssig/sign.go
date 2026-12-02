@@ -100,6 +100,26 @@ func SignStream(
 	return sign(req, UnsignedPayload, creds, region, service, now)
 }
 
+// SignHashed signs a request whose body is read as it is sent and whose SHA-256 the
+// caller already knows (a file it wrote and hashed), so the far side checks the body
+// against the signature as Sign's would, without the body held in memory. The caller
+// sets req.ContentLength first, because the signature covers it.
+func SignHashed(
+	req *http.Request,
+	payloadSHA256 string,
+	creds Credentials,
+	region, service string,
+	now time.Time,
+) error {
+	if len(payloadSHA256) != 64 || strings.Trim(payloadSHA256, "0123456789abcdef") != "" {
+		return errors.New("aws: a payload's digest is 64 lowercase hexadecimal digits")
+	}
+
+	req.Header.Set("X-Amz-Content-Sha256", payloadSHA256)
+
+	return sign(req, payloadSHA256, creds, region, service, now)
+}
+
 func sign(
 	req *http.Request,
 	payloadHash string,
