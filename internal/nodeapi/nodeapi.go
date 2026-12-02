@@ -187,7 +187,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 72
+	Version = 73
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -966,6 +966,19 @@ const (
 	// VersionWorkspaceSuspends always meant. The view, release and fork commands keep
 	// VersionWorkspaceSuspends as their floor. MinVersion does not move.
 	VersionWorkspaceForks = 72
+
+	// VersionForkRefusals is the version from which a workspace's command names its
+	// owner's GitHub id (WorkspaceCommand.OwnerID), which a host records with the VMM it
+	// starts and stamps on every view it takes of its checkout, so a fork is given only a
+	// view of its own owner's; and from which a view or a fork the host refuses for a
+	// reason that will not pass is answered with it (WorkspaceResult.ForkRefused, a closed
+	// set), so the control plane ends the fork rather than ask again for good (#1150).
+	//
+	// REPORTED, NEVER REFUSED: an older node ignores the id, and starts what it starts with
+	// none recorded, whose views the host then refuses (source_predates); an older plane's
+	// strict decoder would refuse the refusal, so the node answers it as an error below
+	// this version, which the plane asks again. MinVersion does not move.
+	VersionForkRefusals = 73
 )
 
 // Range is the span of wire versions a build speaks, inclusive at both ends.

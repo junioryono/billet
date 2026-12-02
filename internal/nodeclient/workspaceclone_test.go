@@ -1,12 +1,43 @@
 package nodeclient
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/junioryono/billet/internal/nodeapi"
 )
+
+// refusingCompute answers every workspace command as a fork refused for good.
+type refusingCompute struct{ workspaceCompute }
+
+func (r *refusingCompute) WorkspaceCommand(context.Context, nodeapi.CommandKind, nodeapi.WorkspaceCommand,
+	bool,
+) nodeapi.CommandResult {
+	return nodeapi.CommandResult{Error: "the fork cannot be made",
+		Workspace: &nodeapi.WorkspaceResult{ForkRefused: nodeapi.ForkNotSameOwner}}
+}
+
+// A FORK REFUSED FOR GOOD SAYS WHY ONLY ON THE WIRE THAT CARRIES IT (#1150): a plane below
+// it would refuse the whole answer, so it is given the error alone, which it asks again;
+// at it, the reason.
+func TestAForkRefusalIsSaidOnlyOnTheWireThatCarriesIt(t *testing.T) {
+	t.Parallel()
+
+	cmd := nodeapi.Command{ID: "f1", Kind: nodeapi.CommandWorkspaceFork,
+		Workspace: &nodeapi.WorkspaceCommand{Compute: strings.Repeat("a", 32)}}
+
+	for wire, want := range map[int]nodeapi.ForkRefusal{
+		nodeapi.VersionForkRefusals - 1: "", nodeapi.VersionForkRefusals: nodeapi.ForkNotSameOwner,
+	} {
+		res := execute(t.Context(), &refusingCompute{}, cmd, false, wire)
+		if res.OK || res.Error == "" || res.Workspace == nil || res.Workspace.ForkRefused != want {
+			t.Errorf("a refused fork on wire %d answered %+v (%s), want refused for %q", wire, res.Workspace,
+				res.Error, want)
+		}
+	}
+}
 
 // A CLONE, AND THE QUESTION OF WHAT BECAME OF ONE, ARE TAKEN ONLY ON THE WIRE THAT CARRIES
 // THEM (#1150): from a pairing that negotiated below VersionWorkspaceClone each is refused
