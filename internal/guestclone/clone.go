@@ -685,9 +685,9 @@ func (r runner) command(ctx context.Context, home string, args ...string) *exec.
 		allowed = r.scheme()
 	}
 
-	full := append(flags, args...)
+	flags = append(flags, args...)
 
-	cmd := exec.CommandContext(ctx, r.opts.git(), full...) //nolint:gosec // G204: git, with arguments this package composes from a checked request
+	cmd := exec.CommandContext(ctx, r.opts.git(), flags...) //nolint:gosec // G204: git, with arguments this package composes from a checked request
 	cmd.Env = []string{
 		"PATH=/usr/local/bin:/usr/bin:/bin",
 		"HOME=" + home,
