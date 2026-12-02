@@ -379,6 +379,43 @@ func TestAnOpenThroughAVersionVerifiesWhatIsPastIt(t *testing.T) {
 					}
 				}
 
+				return nil
+			}); err != nil {
+				t.Fatalf("drop the gap's records: %v", err)
+			}
+
+			if err := db.Close(); err != nil {
+				t.Fatalf("close: %v", err)
+			}
+
+			// FIRST WITH THE RECORD AS IT WAS WRITTEN, so a bounded open that
+			// refused every record past its bound would fail here: it is
+			// accepted, nothing moves, and the gap stays a gap.
+			intact, err := Open(t.Context(), dir, WithSchemaThrough(c.bound))
+			if err != nil {
+				t.Fatalf("an open through %d refused a ledger whose records are as written: %v", c.bound, err)
+			}
+
+			applied, err := readAppliedMigrations(t.Context(), ReadQueries(intact.Reader()))
+			if err != nil {
+				t.Fatalf("read schema_migrations: %v", err)
+			}
+
+			if moved := intact.UnclaimedMove(); moved != nil {
+				t.Errorf("an open through %d over a ledger past it reports %v, want no move", c.bound, moved)
+			}
+
+			if _, ok := applied[latest]; !ok {
+				t.Errorf("migration %d's record is gone after an open through %d", latest, c.bound)
+			}
+
+			for _, v := range c.dropped {
+				if _, ok := applied[v]; ok {
+					t.Errorf("an open through %d applied migration %d, past its bound", c.bound, v)
+				}
+			}
+
+			if err := intact.Tx(t.Context(), func(tx *sql.Tx) error {
 				_, err := tx.ExecContext(t.Context(),
 					`UPDATE schema_migrations SET checksum = 'edited' WHERE version = ?`, latest)
 
@@ -387,7 +424,7 @@ func TestAnOpenThroughAVersionVerifiesWhatIsPastIt(t *testing.T) {
 				t.Fatalf("record migration %d with other SQL: %v", latest, err)
 			}
 
-			if err := db.Close(); err != nil {
+			if err := intact.Close(); err != nil {
 				t.Fatalf("close: %v", err)
 			}
 
@@ -454,7 +491,7 @@ func TestAMigrationReportsWhatItMoved(t *testing.T) {
 
 	db := &DB{w: w, backend: newSQLiteBackend(dir)}
 
-	moved, err := db.migrate(t.Context(), 0)
+	moved, err := db.migrate(t.Context(), openMode{})
 	if err != nil {
 		t.Fatalf("migrate the rewound ledger: %v", err)
 	}
@@ -464,7 +501,7 @@ func TestAMigrationReportsWhatItMoved(t *testing.T) {
 		t.Fatalf("migrating a ledger one version behind reported %+v, want %+v", moved, want)
 	}
 
-	if moved, err := db.migrate(t.Context(), 0); err != nil || moved != nil {
+	if moved, err := db.migrate(t.Context(), openMode{}); err != nil || moved != nil {
 		t.Errorf("migrating a current ledger reported (%+v, %v), want nothing moved", moved, err)
 	}
 }
@@ -555,7 +592,7 @@ func TestAMigrationWhoseCommitWasNotAnsweredIsReportedAsUnknown(t *testing.T) {
 
 	db := &DB{w: w, backend: newSQLiteBackend(dir)}
 
-	moved, err := db.migrate(t.Context(), 0)
+	moved, err := db.migrate(t.Context(), openMode{})
 	if !errors.Is(err, errReplyLost) {
 		t.Fatalf("a commit whose reply was lost reported %v", err)
 	}
@@ -637,7 +674,7 @@ func TestAMigrationStoppedBeforeItsCommitMovedNothing(t *testing.T) {
 
 	db := &DB{w: w, backend: newSQLiteBackend(dir)}
 
-	moved, err := db.migrate(ctx, 0)
+	moved, err := db.migrate(ctx, openMode{})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("a migration stopped before its commit reported %v", err)
 	}

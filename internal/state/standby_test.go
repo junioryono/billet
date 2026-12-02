@@ -373,6 +373,37 @@ func TestAStandbyMigratesOnlyAtPromotion(t *testing.T) {
 	}
 }
 
+// A STANDBY OPENED WITH A SCHEMA BOUND STILL PROMOTES TO THE NEWEST SCHEMA. The
+// bound is the open's and never the handle's, so the migration a promotion runs
+// is the whole of this binary's whatever the open was given; a handle that
+// carried it would promote a controller onto a schema its own queries do not
+// fit.
+func TestABoundedStandbyPromotesToTheNewestSchema(t *testing.T) {
+	dsn := requirePostgres(t)
+	latest := LatestSchemaVersion()
+
+	standby, err := OpenPostgresStandby(t.Context(), t.TempDir(), dsn, WithSchemaThrough(latest-1))
+	if err != nil {
+		t.Fatalf("OpenPostgresStandby through %d: %v", latest-1, err)
+	}
+
+	t.Cleanup(func() { _ = standby.Close() })
+
+	if _, err := standby.AwaitController(promoteCtx(t), "standby", testDeployment, nil); err != nil {
+		t.Fatalf("the standby could not promote: %v", err)
+	}
+
+	applied, err := readAppliedMigrations(t.Context(), ReadQueries(standby.Reader()))
+	if err != nil {
+		t.Fatalf("read schema_migrations: %v", err)
+	}
+
+	if _, ok := applied[latest]; !ok || len(applied) != latest {
+		t.Fatalf("the promoted standby recorded %d migrations and migration %d %v; a promotion takes "+
+			"the ledger to the newest schema whatever its open was bounded to", len(applied), latest, ok)
+	}
+}
+
 // A LEDGER AHEAD OF THIS BINARY IS REFUSED AT OPEN, NOT AT THE FAILOVER.
 //
 // The two schema questions are not the same question. "The ledger carries a

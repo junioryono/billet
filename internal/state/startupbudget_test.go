@@ -103,7 +103,7 @@ func TestOnlyTheTestLedgerMigratesShortOfTheSchema(t *testing.T) {
 	}
 
 	if writes := fieldWrites(t, sources, throughField); len(writes) != 0 {
-		t.Errorf("the schema bound is set at %v, outside WithSchemaThrough and openDir's handle", writes)
+		t.Errorf("the schema bound is set at %v, outside WithSchemaThrough", writes)
 	}
 }
 
@@ -120,7 +120,7 @@ func WithSchemaThrough(version int) OpenOption {
 	return func(m *openMode) { m.schemaThrough = version }
 }
 
-func openDir() { moved, err := db.migrate(startupCtx, mode.schemaThrough) }
+func openDir() { moved, err := db.migrate(startupCtx, mode) }
 `)
 
 	if writes := fieldWrites(t, map[string][]byte{budgetDeclaration: permitted}, throughField); len(writes) != 0 {
@@ -180,22 +180,47 @@ func openDir() { moved, err := db.migrate(startupCtx, mode.schemaThrough) }
 	}
 
 	// A //line DIRECTIVE NAMES NO FILE BUT ITS OWN: a use elsewhere that claims to
-	// be ledgertest's is placed where it is.
-	remapped := namedUses(t, map[string][]byte{
-		"internal/elsewhere/x.go": []byte("package elsewhere\n\n//line internal/state/ledgertest/ledgertest.go:1\n" +
-			"var behind = state.WithSchemaThrough\n"),
-	}, throughField.option)
+	// be ledgertest's is placed where it is. The directive's name is relative to
+	// its file's directory, as Go resolves it, and the fixture is checked to name
+	// the permitted file, so the case stages what it says.
+	useSrc := []byte("package elsewhere\n\n//line ../state/ledgertest/ledgertest.go:1\n" +
+		"var behind = state.WithSchemaThrough\n")
+	if adjusted := lineDirectiveFile(t, "internal/elsewhere/x.go", useSrc); adjusted != budgetCaller {
+		t.Fatalf("the use's //line directive names %s, not %s, so the case stages nothing", adjusted, budgetCaller)
+	}
+
+	remapped := namedUses(t, map[string][]byte{"internal/elsewhere/x.go": useSrc}, throughField.option)
 	if len(remapped) != 1 || !strings.HasPrefix(remapped[0], "internal/elsewhere/x.go:") {
 		t.Errorf("a use under a //line directive scans as %v, want it in internal/elsewhere/x.go", remapped)
 	}
 
-	remappedWrite := fieldWrites(t, map[string][]byte{
-		"internal/state/other.go": []byte("package state\n\n//line internal/state/state.go:1\n" +
-			"func promote(m *openMode) { m.schemaThrough = 3 }\n"),
-	}, throughField)
+	writeSrc := []byte("package state\n\n//line state.go:1\nfunc promote(m *openMode) { m.schemaThrough = 3 }\n")
+	if adjusted := lineDirectiveFile(t, "internal/state/other.go", writeSrc); adjusted != budgetDeclaration {
+		t.Fatalf("the write's //line directive names %s, not %s, so the case stages nothing", adjusted,
+			budgetDeclaration)
+	}
+
+	remappedWrite := fieldWrites(t, map[string][]byte{"internal/state/other.go": writeSrc}, throughField)
 	if len(remappedWrite) != 1 || !strings.HasPrefix(remappedWrite[0], "internal/state/other.go:") {
 		t.Errorf("a write under a //line directive scans as %v, want it in internal/state/other.go", remappedWrite)
 	}
+}
+
+// lineDirectiveFile is the file name the last declaration of src is placed in
+// once its //line directives are honoured, as a path from the module root.
+func lineDirectiveFile(t *testing.T, rel string, src []byte) string {
+	t.Helper()
+
+	fset := token.NewFileSet()
+
+	file, err := parser.ParseFile(fset, rel, src, parser.ParseComments)
+	if err != nil {
+		t.Fatalf("parse %s: %v", rel, err)
+	}
+
+	last := file.Decls[len(file.Decls)-1]
+
+	return filepath.ToSlash(filepath.Clean(fset.PositionFor(last.Pos(), true).Filename))
 }
 
 // guardedSources is every non-test file that imports this package, by

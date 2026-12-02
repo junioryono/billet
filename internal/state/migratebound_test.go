@@ -111,7 +111,7 @@ func TestAMigrationStoppedByItsDeadlineSaysSoOnSQLite(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 	defer cancel()
 
-	moved, err := db.migrate(ctx, 0)
+	moved, err := db.migrate(ctx, openMode{})
 	if err == nil {
 		t.Fatal("a migration whose BEGIN never returned reported success")
 	}
