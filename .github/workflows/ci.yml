@@ -455,6 +455,24 @@ jobs:
           version=$(/usr/lib/postgresql/18/bin/pg_dump --version)
           case "$version" in *'(PostgreSQL) 18.'*) ;; *) echo "installed $version, want 18" >&2; exit 1 ;; esac
           echo /usr/lib/postgresql/18/bin >>"$GITHUB_PATH"
+      # ROOM IN THE LOCK TABLE. Each test opens a ledger of its own and migrates
+      # it in parallel; a migration's transaction holds a lock per object it
+      # creates, and with the image's default max_locks_per_transaction (64) the
+      # shared lock table ran out: "out of shared memory (SQLSTATE 53200)" while
+      # applying migrations 86, 95, 96, 101, 104 and 105 on main on 2026-12-02
+      # (runs 46859366763 and 46893185056; #1241). A service container takes no
+      # command line, so the setting is written and the container restarted, and
+      # the step proves the server came back with it.
+      - name: Give PostgreSQL room for the suites' parallel migrations
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          set -euo pipefail
+          psql "$BILLET_TEST_POSTGRES_DSN" -v ON_ERROR_STOP=1 -c 'ALTER SYSTEM SET max_locks_per_transaction = 1024'
+          docker restart "$PG_CONTAINER" >/dev/null
+          for _ in $(seq 60); do pg_isready -q -h 127.0.0.1 -U billet && break; sleep 1; done
+          got=$(psql "$BILLET_TEST_POSTGRES_DSN" -tAc 'SHOW max_locks_per_transaction')
+          [ "$got" = 1024 ] || { echo "max_locks_per_transaction is $got after the restart, want 1024" >&2; exit 1; }
       - name: Test the ledger backend against PostgreSQL
         run: go test -race -count=1 -timeout 35m -vet=off ./internal/state/
       - name: Test the capacity suite against PostgreSQL
@@ -566,6 +584,17 @@ jobs:
           version=$(/usr/lib/postgresql/18/bin/pg_dump --version)
           case "$version" in *'(PostgreSQL) 18.'*) ;; *) echo "installed $version, want 18" >&2; exit 1 ;; esac
           echo /usr/lib/postgresql/18/bin >>"$GITHUB_PATH"
+      # See test-postgres's step of the same name.
+      - name: Give PostgreSQL room for the suites' parallel migrations
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          set -euo pipefail
+          psql "$BILLET_TEST_POSTGRES_DSN" -v ON_ERROR_STOP=1 -c 'ALTER SYSTEM SET max_locks_per_transaction = 1024'
+          docker restart "$PG_CONTAINER" >/dev/null
+          for _ in $(seq 60); do pg_isready -q -h 127.0.0.1 -U billet && break; sleep 1; done
+          got=$(psql "$BILLET_TEST_POSTGRES_DSN" -tAc 'SHOW max_locks_per_transaction')
+          [ "$got" = 1024 ] || { echo "max_locks_per_transaction is $got after the restart, want 1024" >&2; exit 1; }
       - name: Test the command suite against PostgreSQL
         run: |
           set -o pipefail
