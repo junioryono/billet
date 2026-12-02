@@ -220,7 +220,12 @@ func (h *EFSHomes) proveFileSystem(ctx context.Context) (efsProof, error) {
 		return efsProof{}, fmt.Errorf("app: could not list %s's access points: %w", h.cfg.FileSystemID, err)
 	}
 
-	if errs := JudgeEFSAccessPoints(aps, h.deployment, h.cfg.FileSystemID); len(errs) > 0 {
+	checkUID, _, err := h.ledger.ReadEFSHomeUID(ctx, 0, 0)
+	if err != nil {
+		return efsProof{}, err
+	}
+
+	if errs := JudgeEFSAccessPoints(aps, h.deployment, h.cfg.FileSystemID, checkUID); len(errs) > 0 {
 		// THE FIRST FEW AND A COUNT: a file system another deployment filled has thousands,
 		// and this is said for every start and renewal it holds.
 		shown := errs[:min(len(errs), 5)]
@@ -300,7 +305,11 @@ func JudgeEFSFileSystem(cfg config.EFSHomesConfig, fs awsefs.FileSystem, policy 
 // ONE PROVISIONER A FILE SYSTEM: two deployments allocating uids from ledgers of their
 // own could each give the same uid, so a file system holding another's access points is
 // refused, not shared.
-func JudgeEFSAccessPoints(aps []efshome.AccessPoint, deployment, fileSystem string) []error {
+//
+// THE CHECK ACCESS POINT FORCES THE UID THE LEDGER RECORDED FOR IT (checkUID, 0 for none
+// recorded), and none is accepted with none recorded: one forcing an owner's uid would
+// stand on that owner's home once theirs was gone.
+func JudgeEFSAccessPoints(aps []efshome.AccessPoint, deployment, fileSystem string, checkUID int64) []error {
 	var errs []error
 
 	named := deployment != ""
@@ -314,7 +323,7 @@ func JudgeEFSAccessPoints(aps []efshome.AccessPoint, deployment, fileSystem stri
 		// owner's, is judged as the owner nobody is: rooted at the check's root, and with the
 		// deployment named, made under the check's own token.
 		if ap.RootPath == efshome.CheckRoot && ap.Tags[efshome.TagHome] == "" {
-			owner, ok = agentauth.Owner{}, ap.PosixUser != nil &&
+			owner, ok = agentauth.Owner{}, ap.PosixUser != nil && checkUID > 0 && ap.PosixUser.UID == checkUID &&
 				(!named || ap.ClientToken == efshome.CheckClientToken(deployment, fileSystem))
 		}
 
@@ -474,13 +483,22 @@ func (h *EFSHomes) uid(ctx context.Context, owner agentauth.Owner) (int64, error
 	var survivor efshome.AccessPoint
 
 	for _, ap := range aps {
+		owned := efshome.TokenOwnedBy(ap.ClientToken, h.deployment, h.cfg.FileSystemID, owner)
+
+		// ONE UNDER THE OWNER'S TOKEN THAT FORCES NO UID IS NO HOME, and is refused before
+		// any uid is given, which would outlive it.
 		if ap.PosixUser == nil {
+			if owned {
+				return 0, fmt.Errorf("%w: access point %s, made under owner %s's token, forces no uid",
+					workspacectl.ErrHomeRefused, ap.ID, owner)
+			}
+
 			continue
 		}
 
 		req.InUse = append(req.InUse, ap.PosixUser.UID)
 
-		if efshome.TokenOwnedBy(ap.ClientToken, h.deployment, h.cfg.FileSystemID, owner) {
+		if owned {
 			req.Prefer = ap.PosixUser.UID
 			survivor = ap
 			preferred++

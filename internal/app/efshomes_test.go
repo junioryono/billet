@@ -724,7 +724,7 @@ func TestTheAccessPointJudge(t *testing.T) {
 		{"two deployments', named by none", "", []efshome.AccessPoint{point("a", 1, "d2", a, 0),
 			point("b", 2, "d3", b, 0)}, true},
 	} {
-		if got := len(JudgeEFSAccessPoints(tc.aps, tc.deployment, fs)) > 0; got != tc.refused {
+		if got := len(JudgeEFSAccessPoints(tc.aps, tc.deployment, fs, 0)) > 0; got != tc.refused {
 			t.Errorf("%s: refused = %v, want %v", tc.name, got, tc.refused)
 		}
 	}
@@ -768,19 +768,26 @@ func TestTheCheckAccessPointPassesTheJudge(t *testing.T) {
 		ClientToken: efshome.CheckClientToken("d1", efsTestFS), PosixUser: &efshome.PosixUser{UID: 5, GID: 5},
 		Tags: map[string]string{efshome.TagDeployment: "d1"}}
 
-	if errs := JudgeEFSAccessPoints([]efshome.AccessPoint{check}, "d1", efsTestFS); len(errs) > 0 {
+	if errs := JudgeEFSAccessPoints([]efshome.AccessPoint{check}, "d1", efsTestFS, 5); len(errs) > 0 {
 		t.Fatalf("billet's own check access point was refused: %v", errs)
 	}
 
-	if errs := JudgeEFSAccessPoints([]efshome.AccessPoint{check}, "", efsTestFS); len(errs) > 0 {
+	if errs := JudgeEFSAccessPoints([]efshome.AccessPoint{check}, "", efsTestFS, 5); len(errs) > 0 {
 		t.Fatalf("billet's own check access point was refused with no deployment named: %v", errs)
 	}
 
 	forged := check
 	forged.ClientToken = "someone-elses"
 
-	if errs := JudgeEFSAccessPoints([]efshome.AccessPoint{forged}, "d1", efsTestFS); len(errs) == 0 {
+	if errs := JudgeEFSAccessPoints([]efshome.AccessPoint{forged}, "d1", efsTestFS, 5); len(errs) == 0 {
 		t.Error("an access point at the check's root under another token passed")
+	}
+
+	// AT ANOTHER UID THAN THE LEDGER RECORDED FOR THE CHECK, or with none recorded.
+	for name, uid := range map[string]int64{"another uid": 6, "none recorded": 0} {
+		if errs := JudgeEFSAccessPoints([]efshome.AccessPoint{check}, "d1", efsTestFS, uid); len(errs) == 0 {
+			t.Errorf("%s: the check access point passed", name)
+		}
 	}
 }
 
@@ -806,5 +813,35 @@ func TestASurvivorIsProvedBeforeItsUIDIsGiven(t *testing.T) {
 
 	if uid, known, err := a.ReadEFSHomeUID(t.Context(), 42, 7); err != nil || known {
 		t.Errorf("the owner was given uid %d (%v, %v) from a survivor not proved", uid, known, err)
+	}
+}
+
+// AN ACCESS POINT UNDER THE OWNER'S TOKEN THAT FORCES NO UID REFUSES THEIR HOME BEFORE ANY
+// UID IS GIVEN.
+func TestAnOwnersAccessPointForcingNoUIDRefusesBeforeAUIDIsGiven(t *testing.T) {
+	t.Parallel()
+
+	h, efs, _, a := testEFSHomes(t)
+	owner := agentauth.Owner{Org: 42, User: 7}
+
+	// PROVED FIRST, so the file system's proof is cached when the stray appears.
+	if _, err := h.Home(t.Context(), ownedWorkspace(42, 8), workspace.Compute{}); err != nil {
+		t.Fatalf("Home: %v", err)
+	}
+
+	efs.mu.Lock()
+	efs.points["fsap-00000000000000080"] = efshome.AccessPoint{ID: "fsap-00000000000000080", FileSystemID: efsTestFS,
+		LifeCycleState: "available", ClientToken: efshome.ClientToken("d1", efsTestFS, owner, 0),
+		RootPath: efshome.RootPath(owner),
+		Tags:     map[string]string{efshome.TagDeployment: "d1", efshome.TagHome: efshome.HomeTag(owner)}}
+	efs.mu.Unlock()
+
+	if _, err := h.Home(t.Context(), ownedWorkspace(42, 7), workspace.Compute{}); !errors.Is(err,
+		workspacectl.ErrHomeRefused) {
+		t.Fatalf("a home whose access point forces no uid = %v, want refused", err)
+	}
+
+	if uid, known, err := a.ReadEFSHomeUID(t.Context(), 42, 7); err != nil || known {
+		t.Errorf("the owner was given uid %d (%v, %v)", uid, known, err)
 	}
 }

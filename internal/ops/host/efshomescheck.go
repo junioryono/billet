@@ -45,7 +45,7 @@ const checkProbeAccessPoint = "fsap-00000000000000000"
 // A FILE SYSTEM WITH NO POLICY FAILS: EFS then admits any client that reaches a mount
 // target, anonymous or not. A FAILED READ IS NOT A PASS: each question here is yes, no
 // or could not tell, and the last fails the check the way no does.
-func checkEFSHomes(ctx context.Context, env cli.Env, cfg *config.Config, skipNetwork bool) error {
+func checkEFSHomes(ctx context.Context, env cli.Env, cfg *config.Config, uids efsUIDs, skipNetwork bool) error {
 	if cfg.HomesBackend() != config.HomesEFS {
 		return nil
 	}
@@ -67,12 +67,23 @@ func checkEFSHomes(ctx context.Context, env cli.Env, cfg *config.Config, skipNet
 		deployment = ""
 	}
 
-	return reportEFSHomes(ctx, env, e, deployment, skipNetwork, awsefs.New(e.Region, e.EFSEndpoint, creds, nil),
-		awssts.New(e.Region, e.STSEndpoint, creds, nil))
+	// THE CHECK ACCESS POINT'S UID AS THE LEDGER RECORDED IT, which every mint holds it to.
+	checkUID, _, err := uids.ReadEFSHomeUID(ctx, 0, 0)
+	if err != nil {
+		return fmt.Errorf("server.workspaces.homes.efs: could not read the check access point's uid: %w", err)
+	}
+
+	return reportEFSHomes(ctx, env, e, deployment, checkUID, skipNetwork,
+		awsefs.New(e.Region, e.EFSEndpoint, creds, nil), awssts.New(e.Region, e.STSEndpoint, creds, nil))
 }
 
-func reportEFSHomes(ctx context.Context, env cli.Env, e config.EFSHomesConfig, deployment string, skipNetwork bool,
-	efs efsHomesAPI, sts efshome.Assumer,
+// efsUIDs reads a uid the ledger recorded: the allocator, or a test's.
+type efsUIDs interface {
+	ReadEFSHomeUID(ctx context.Context, org, user int64) (int64, bool, error)
+}
+
+func reportEFSHomes(ctx context.Context, env cli.Env, e config.EFSHomesConfig, deployment string, checkUID int64,
+	skipNetwork bool, efs efsHomesAPI, sts efshome.Assumer,
 ) error {
 	uids := e.EffectiveUIDs()
 
@@ -119,7 +130,7 @@ func reportEFSHomes(ctx context.Context, env cli.Env, e config.EFSHomesConfig, d
 		errs = append(errs, fmt.Errorf("could not list %s's access points: %w", e.FileSystemID, err))
 	} else {
 		// EVERY ACCESS POINT A HOME OF ONE DEPLOYMENT, AS EVERY MINT REQUIRES.
-		errs = append(errs, app.JudgeEFSAccessPoints(aps, deployment, e.FileSystemID)...)
+		errs = append(errs, app.JudgeEFSAccessPoints(aps, deployment, e.FileSystemID, checkUID)...)
 
 		fmt.Fprintf(env.Stdout, "         %d access points of EFS's %d a file system\n", len(aps),
 			efsAccessPointLimit)
