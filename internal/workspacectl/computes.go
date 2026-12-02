@@ -213,9 +213,13 @@ func (c *Computes) Stop(ctx context.Context, cmp workspace.Compute) error {
 
 	// THE HOME ITS NODE LETS GO OF once the VMM is proved gone (#513): read before the
 	// destroy is asked, which waits when it cannot be told.
+	// A HINT, SO A DESTROY IS NEVER HELD FOR IT: one that cannot be named now goes without.
 	home, err := c.namedHome(ctx, cmp, target.Wire)
 	if err != nil {
-		return fmt.Errorf("name the home a destroy of %s lets go of: %w", cmp.ID, err)
+		c.log.Warn("a destroy goes without naming its home, which could not be read", "compute", cmp.ID,
+			"error", err)
+
+		home = nil
 	}
 
 	// A WORKSPACE'S VMM IS TORN DOWN ONLY BY A PROCESS THAT LETS GO OF ITS CHECKOUT, AND

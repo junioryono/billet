@@ -45,7 +45,7 @@ func TestLiveEFSHomesCheck(t *testing.T) {
 	check := func() (string, error) {
 		var out bytes.Buffer
 
-		err := reportEFSHomes(t.Context(), cli.Env{Stdout: &out}, cfg, false, efs, sts)
+		err := reportEFSHomes(t.Context(), cli.Env{Stdout: &out}, cfg, "", false, efs, sts)
 		t.Logf("billet check:\n%s%v", out.String(), err)
 
 		return out.String(), err

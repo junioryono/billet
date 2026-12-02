@@ -26,6 +26,7 @@ type checkEFS struct {
 	policy    string
 	policyErr error
 	targets   []awsefs.MountTarget
+	points    []efshome.AccessPoint
 }
 
 func (c *checkEFS) DescribeFileSystem(context.Context, string) (awsefs.FileSystem, error) {
@@ -41,7 +42,7 @@ func (c *checkEFS) MountTargets(context.Context, string) ([]awsefs.MountTarget, 
 }
 
 func (c *checkEFS) AccessPoints(context.Context, string) ([]efshome.AccessPoint, error) {
-	return nil, nil
+	return c.points, nil
 }
 
 type checkSTS struct {
@@ -83,7 +84,7 @@ func TestAProvedEFSHomesFileSystemPasses(t *testing.T) {
 	var out bytes.Buffer
 
 	sts := &checkSTS{}
-	if err := reportEFSHomes(t.Context(), cli.Env{Stdout: &out}, checkEFSConfig(), false, goodCheckEFS(t),
+	if err := reportEFSHomes(t.Context(), cli.Env{Stdout: &out}, checkEFSConfig(), "d1", false, goodCheckEFS(t),
 		sts); err != nil {
 		t.Fatalf("a proved file system failed: %v\n%s", err, out.String())
 	}
@@ -129,6 +130,14 @@ func TestAnEFSHomesFileSystemBilletCannotProveFails(t *testing.T) {
 			"could not read"},
 		{"a role it cannot assume", func(_ *checkEFS, s *checkSTS) { s.err = errors.New("AccessDenied") },
 			"could not mint"},
+		{"another deployment's access point", func(c *checkEFS, _ *checkSTS) {
+			c.points = []efshome.AccessPoint{{ID: "fsap-00000000000000001", PosixUser: &efshome.PosixUser{UID: 1000000001},
+				Tags: map[string]string{efshome.TagDeployment: "d2"}}}
+		}, "not this deployment's home"},
+		{"an access point forcing no uid", func(c *checkEFS, _ *checkSTS) {
+			c.points = []efshome.AccessPoint{{ID: "fsap-00000000000000001",
+				Tags: map[string]string{efshome.TagDeployment: "d1"}}}
+		}, "forces no uid"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -138,7 +147,7 @@ func TestAnEFSHomesFileSystemBilletCannotProveFails(t *testing.T) {
 
 			var out bytes.Buffer
 
-			err := reportEFSHomes(t.Context(), cli.Env{Stdout: &out}, checkEFSConfig(), false, efs, sts)
+			err := reportEFSHomes(t.Context(), cli.Env{Stdout: &out}, checkEFSConfig(), "d1", false, efs, sts)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Errorf("err = %v, want one saying %q", err, tc.want)
 			}
@@ -155,7 +164,7 @@ func TestTheEFSHomesCheckAsksNothingDuringMaintenance(t *testing.T) {
 
 	var out bytes.Buffer
 
-	if err := reportEFSHomes(t.Context(), cli.Env{Stdout: &out}, checkEFSConfig(), true, efs, &checkSTS{}); err != nil ||
+	if err := reportEFSHomes(t.Context(), cli.Env{Stdout: &out}, checkEFSConfig(), "d1", true, efs, &checkSTS{}); err != nil ||
 		!strings.Contains(out.String(), "not asked during maintenance") {
 		t.Errorf("maintenance = %v, %q", err, out.String())
 	}

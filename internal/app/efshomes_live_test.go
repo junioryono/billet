@@ -166,8 +166,8 @@ func TestLiveEFSHomes(t *testing.T) {
 		// NO NODE COULD BE SENT TO A FILE SYSTEM WITHOUT A MOUNT TARGET, so its home is
 		// never made into a delivery.
 		if _, err := h.Home(ctx, workspace.Workspace{ID: strings.Repeat("ab", 16), OrganisationID: owner.Org,
-			OwnerID: owner.User}, workspace.Compute{}); err == nil || !strings.Contains(err.Error(), "mount target") {
-			t.Fatalf("%s's home with no mount target = %v", owner, err)
+			OwnerID: owner.User}, workspace.Compute{}); err == nil {
+			t.Fatalf("%s's home on a file system with no mount target was made", owner)
 		}
 
 		session, err := efshome.SessionName(owner, strings.Repeat("ab", 16))

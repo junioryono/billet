@@ -648,6 +648,14 @@ func TestASurvivingAccessPointIsAdoptedNotMadeAgain(t *testing.T) {
 		t.Fatalf("Home: %v", err)
 	}
 
+	// MADE UNDER THE OWNER'S SECOND GENERATION, as a home made again would be, so a create
+	// under the first would make a second access point beside it rather than find it.
+	efs.mu.Lock()
+	ap := efs.points[first.EFS.AccessPoint]
+	ap.ClientToken = efshome.ClientToken(h.deployment, efsTestFS, agentauth.Owner{Org: 42, User: 7}, 1)
+	efs.points[ap.ID] = ap
+	efs.mu.Unlock()
+
 	// THE LEDGER FORGETS IT; EFS KEEPS IT.
 	h.ledger = newHomesAllocator(t)
 
@@ -658,5 +666,49 @@ func TestASurvivingAccessPointIsAdoptedNotMadeAgain(t *testing.T) {
 
 	if efs.created != 1 {
 		t.Errorf("%d access points made, want the one", efs.created)
+	}
+}
+
+func TestTheAccessPointJudge(t *testing.T) {
+	t.Parallel()
+
+	point := func(id string, uid int64, deployment, home string) efshome.AccessPoint {
+		ap := efshome.AccessPoint{ID: id, Tags: map[string]string{}}
+		if uid > 0 {
+			ap.PosixUser = &efshome.PosixUser{UID: uid, GID: uid}
+		}
+
+		if deployment != "" {
+			ap.Tags[efshome.TagDeployment] = deployment
+		}
+
+		if home != "" {
+			ap.Tags[efshome.TagHome] = home
+		}
+
+		return ap
+	}
+
+	for _, tc := range []struct {
+		name       string
+		deployment string
+		aps        []efshome.AccessPoint
+		refused    bool
+	}{
+		{"two owners' homes", "d1", []efshome.AccessPoint{point("a", 1, "d1", "1-1"), point("b", 2, "d1", "1-2")}, false},
+		{"one owner's two generations on one uid", "d1",
+			[]efshome.AccessPoint{point("a", 1, "d1", "1-1"), point("b", 1, "d1", "1-1")}, false},
+		{"two owners on one uid", "d1", []efshome.AccessPoint{point("a", 1, "d1", "1-1"), point("b", 1, "d1", "1-2")}, true},
+		{"one forcing no uid", "d1", []efshome.AccessPoint{point("a", 0, "d1", "1-1")}, true},
+		{"another deployment's", "d1", []efshome.AccessPoint{point("a", 1, "d2", "1-1")}, true},
+		{"one untagged", "d1", []efshome.AccessPoint{point("a", 1, "", "1-1")}, true},
+		{"one deployment's, named by none", "", []efshome.AccessPoint{point("a", 1, "d2", "1-1"),
+			point("b", 2, "d2", "1-2")}, false},
+		{"two deployments', named by none", "", []efshome.AccessPoint{point("a", 1, "d2", "1-1"),
+			point("b", 2, "d3", "1-2")}, true},
+	} {
+		if got := len(JudgeEFSAccessPoints(tc.aps, tc.deployment)) > 0; got != tc.refused {
+			t.Errorf("%s: refused = %v, want %v", tc.name, got, tc.refused)
+		}
 	}
 }

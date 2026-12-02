@@ -221,8 +221,12 @@ func (h *EFSHomes) proveFileSystem(ctx context.Context) (efsProof, error) {
 	}
 
 	if errs := JudgeEFSAccessPoints(aps, h.deployment); len(errs) > 0 {
-		return efsProof{}, fmt.Errorf("app: %s holds access points no home of this deployment's is: %w",
-			h.cfg.FileSystemID, errors.Join(errs...))
+		// THE FIRST FEW AND A COUNT: a file system another deployment filled has thousands,
+		// and this is said for every start and renewal it holds.
+		shown := errs[:min(len(errs), 5)]
+
+		return efsProof{}, fmt.Errorf("app: %s holds %d access points no home of this deployment's is: %w",
+			h.cfg.FileSystemID, len(errs), errors.Join(shown...))
 	}
 
 	mts, err := h.efs.MountTargets(ctx, h.cfg.FileSystemID)
@@ -505,6 +509,13 @@ func (h *EFSHomes) uidFreeHere(ctx context.Context, owner agentauth.Owner, uid i
 // prove holds an access point EFS described to owner's spec: a state that passes is
 // could-not-tell, and anything else not the spec refuses the home.
 func (h *EFSHomes) prove(spec efshome.Spec, ap efshome.AccessPoint, owner agentauth.Owner) error {
+	// AN ACCESS POINT EFS SAYS FAILED never becomes available: refused, so an operator
+	// removes it and the home is made again.
+	if ap.LifeCycleState == "error" {
+		return fmt.Errorf("%w: owner %s's access point %s is in error; remove it, and the home is made again",
+			workspacectl.ErrHomeRefused, owner, ap.ID)
+	}
+
 	if ap.LifeCycleState != efshome.LifeCycleAvailable {
 		return fmt.Errorf("app: owner %s's access point %s is %q, and is asked again", owner, ap.ID, ap.LifeCycleState)
 	}

@@ -26,6 +26,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -346,9 +347,19 @@ func transportFailure(err error) error {
 		return fmt.Errorf("awssts: the request ran out of time: %w", context.DeadlineExceeded)
 	case errors.Is(err, errRedirected):
 		return errRedirected
-	default:
-		return errors.New("awssts: the request failed before STS answered")
 	}
+
+	// THE KIND OF FAILURE, NEVER WHERE: a name that did not resolve and a connection that
+	// failed say so, without the URL or anything an answer chose.
+	if dnsErr, ok := errors.AsType[*net.DNSError](err); ok && dnsErr != nil {
+		return errors.New("awssts: STS's host did not resolve")
+	}
+
+	if opErr, ok := errors.AsType[*net.OpError](err); ok && opErr != nil {
+		return fmt.Errorf("awssts: the %s to STS failed before it answered", opErr.Op)
+	}
+
+	return errors.New("awssts: the request failed before STS answered")
 }
 
 // readBounded reads an answer of at most maxBody, refusing a longer one whole rather than

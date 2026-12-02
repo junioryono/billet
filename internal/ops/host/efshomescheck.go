@@ -14,6 +14,7 @@ import (
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/efshome"
+	"github.com/junioryono/billet/internal/state"
 )
 
 // efsHomesAPI is what checkEFSHomes asks EFS: internal/awsefs's Client, or a test's.
@@ -52,12 +53,19 @@ func checkEFSHomes(ctx context.Context, env cli.Env, cfg *config.Config, skipNet
 	e := *cfg.Server.Workspaces.Homes.EFS
 	creds := awscreds.Default()
 
-	return reportEFSHomes(ctx, env, e, skipNetwork, awsefs.New(e.Region, e.EFSEndpoint, creds, nil),
+	// THE DEPLOYMENT EVERY MINT JUDGES THE FILE SYSTEM'S ACCESS POINTS BY: this host's own
+	// identity. One that cannot be read judges them as one deployment's, whichever.
+	deployment, found, err := state.PeekDeploymentID(cfg.Server.IdentityDir)
+	if err != nil || !found {
+		deployment = ""
+	}
+
+	return reportEFSHomes(ctx, env, e, deployment, skipNetwork, awsefs.New(e.Region, e.EFSEndpoint, creds, nil),
 		awssts.New(e.Region, e.STSEndpoint, creds, nil))
 }
 
-func reportEFSHomes(ctx context.Context, env cli.Env, e config.EFSHomesConfig, skipNetwork bool, efs efsHomesAPI,
-	sts efshome.Assumer,
+func reportEFSHomes(ctx context.Context, env cli.Env, e config.EFSHomesConfig, deployment string, skipNetwork bool,
+	efs efsHomesAPI, sts efshome.Assumer,
 ) error {
 	uids := e.EffectiveUIDs()
 
@@ -104,7 +112,7 @@ func reportEFSHomes(ctx context.Context, env cli.Env, e config.EFSHomesConfig, s
 		errs = append(errs, fmt.Errorf("could not list %s's access points: %w", e.FileSystemID, err))
 	} else {
 		// EVERY ACCESS POINT A HOME OF ONE DEPLOYMENT, AS EVERY MINT REQUIRES.
-		errs = append(errs, app.JudgeEFSAccessPoints(aps, "")...)
+		errs = append(errs, app.JudgeEFSAccessPoints(aps, deployment)...)
 
 		fmt.Fprintf(env.Stdout, "         %d access points of EFS's %d a file system\n", len(aps),
 			efsAccessPointLimit)
