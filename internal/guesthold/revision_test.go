@@ -48,3 +48,22 @@ func TestAProofAnswersItsBarriersRevision(t *testing.T) {
 		}
 	}
 }
+
+// A HOME IS MOUNTED ONLY BY A GUEST WHOSE BARRIER SAYS ITS RECEIVER DOES (#513): a golden
+// captured by a billet before then has a receiver that refuses a home it does not know,
+// and its node refuses the start rather than wait on it.
+func TestOnlyAGuestOfTheHomesRevisionMountsAHome(t *testing.T) {
+	t.Parallel()
+
+	if BarrierRevision < HomesRevision {
+		t.Fatalf("this billet's barrier is revision %d, below the homes' %d, which its receiver mounts",
+			BarrierRevision, HomesRevision)
+	}
+
+	for revision, mounts := range map[int]bool{MinBarrierRevision: false, SecretsRevision: false,
+		HomesRevision: true, HomesRevision + 1: true} {
+		if ReceivesHome(revision) != mounts {
+			t.Errorf("a guest of revision %d mounts a home: %t, want %t", revision, ReceivesHome(revision), mounts)
+		}
+	}
+}

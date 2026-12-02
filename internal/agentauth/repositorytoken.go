@@ -12,7 +12,7 @@ import (
 )
 
 // MetadataRepositoryToken is the key a workspace guest reads its repository token
-// at, beside its home and its model credential (#512).
+// at, under its metadata's latest/meta-data/billet (#512).
 const MetadataRepositoryToken = "repository-token"
 
 // RepositoryToken is the token a workspace's git and its agent push and open a pull

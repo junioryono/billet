@@ -182,7 +182,7 @@ func encode(s Set) ([]byte, error) {
 	}
 
 	frame := make([]byte, 0, len(body)+32)
-	frame = append(frame, "set "+strconv.Itoa(len(body))+"\n"...)
+	frame = append(frame, frameSet+" "+strconv.Itoa(len(body))+"\n"...)
 
 	return append(frame, body...), nil
 }
@@ -204,26 +204,48 @@ func marshal(v any) ([]byte, error) {
 	return bytes.TrimSuffix(b.Bytes(), []byte("\n")), nil
 }
 
-// decode reads one frame from r: its header and its JSON, strictly, bounded.
+// decode reads one set's frame from r: its header and its JSON, strictly, bounded.
 func decode(r *bufio.Reader) (Set, error) {
 	header, err := readLine(r)
 	if err != nil {
 		return Set{}, err
 	}
 
-	size, ok := strings.CutPrefix(header, "set ")
-	if !ok {
+	if !strings.HasPrefix(header, frameSet+" ") {
 		return Set{}, errors.New("guestsecrets: the exchange did not begin with a set")
 	}
 
+	return decodeSet(r, header)
+}
+
+// readBody reads the body a frame's header announces, "<kind> <length>", its length at
+// most limit.
+func readBody(r *bufio.Reader, header, kind string, limit int) ([]byte, error) {
+	size, ok := strings.CutPrefix(header, kind+" ")
+	if !ok {
+		return nil, fmt.Errorf("guestsecrets: the frame is not a %s", kind)
+	}
+
 	n, err := strconv.Atoi(size)
-	if err != nil || n <= 0 || n > maxFrame || strconv.Itoa(n) != size {
-		return Set{}, errors.New("guestsecrets: a set's length is not one a receiver reads")
+	if err != nil || n <= 0 || n > limit || strconv.Itoa(n) != size {
+		return nil, fmt.Errorf("guestsecrets: a %s's length is not one a receiver reads", kind)
 	}
 
 	body := make([]byte, n)
 	if _, err := io.ReadFull(r, body); err != nil {
-		return Set{}, fmt.Errorf("guestsecrets: read the set: %w", err)
+		clear(body)
+
+		return nil, fmt.Errorf("guestsecrets: read the %s: %w", kind, err)
+	}
+
+	return body, nil
+}
+
+// decodeSet reads a set's body, its header already read, strictly.
+func decodeSet(r *bufio.Reader, header string) (Set, error) {
+	body, err := readBody(r, header, frameSet, maxFrame)
+	if err != nil {
+		return Set{}, err
 	}
 
 	dec := json.NewDecoder(bytes.NewReader(body))
@@ -354,11 +376,29 @@ func Push(ctx context.Context, stream io.ReadWriter, set Set) (Answer, error) {
 	return parseAnswer(line)
 }
 
-// Receive reads one set from stream and writes apply's answer to it: the receiver's
-// half of one exchange. A set it cannot read or the rules refuse is refused without
-// apply being asked.
-func Receive(stream io.ReadWriter, apply func(Set) Answer) error {
-	set, err := decode(bufio.NewReaderSize(stream, 64<<10))
+// Handlers are what a receiver does with each kind of exchange: Set applies a
+// workspace's secrets, and Home mounts its owner's home (#513). A nil Home refuses
+// every home as one this guest does not take.
+type Handlers struct {
+	Set  func(Set) Answer
+	Home func(document []byte) HomeAnswer
+}
+
+// Receive reads one exchange from stream and writes its handler's answer to it: the
+// receiver's half. A set it cannot read or the rules refuse is refused without its
+// handler being asked, and a frame of neither kind is answered as a malformed set.
+func Receive(stream io.ReadWriter, h Handlers) error {
+	r := bufio.NewReaderSize(stream, 64<<10)
+
+	header, err := readLine(r)
+	if err == nil && strings.HasPrefix(header, frameHome+" ") {
+		return receiveHome(stream, r, header, h.Home)
+	}
+
+	var set Set
+	if err == nil {
+		set, err = decodeSet(r, header)
+	}
 
 	var answer Answer
 
@@ -368,7 +408,7 @@ func Receive(stream io.ReadWriter, apply func(Set) Answer) error {
 	case set.Check() != nil:
 		answer = Answer{Outcome: Refused, Reason: ReasonRules}
 	default:
-		answer = apply(set)
+		answer = h.Set(set)
 	}
 
 	if _, werr := io.WriteString(stream, answer.line()); werr != nil {

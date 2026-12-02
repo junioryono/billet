@@ -624,3 +624,69 @@ func parseMountIDs(raw []byte, fstype string) (map[uint64]string, error) {
 
 	return ids, nil
 }
+
+// makeAgentDirs makes each agent's directory in the home mounted at target, 0700, and
+// gives it to owner when chown says the home keeps the ownership its client gives.
+//
+// THROUGH THE MOUNTED ROOT'S DESCRIPTOR, NO LINK FOLLOWED: a directory the agent or
+// anything of the owner's replaced with a link since is refused rather than followed,
+// so nothing billet does as root lands outside the home. One already there is kept,
+// held to 0700 and its owner.
+func makeAgentDirs(target string, owner HomeOwner, chown bool) error {
+	parent, name, err := pinParent(target)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = unix.Close(parent) }()
+
+	root, err := unix.Openat(parent, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("agentguest: open the home at %s: %w", target, err)
+	}
+	defer func() { _ = unix.Close(root) }()
+
+	for _, dir := range []string{agentauth.HomeClaudeDir, agentauth.HomeCodexDir} {
+		if err := unix.Mkdirat(root, dir, 0o700); err != nil && !errors.Is(err, unix.EEXIST) {
+			return fmt.Errorf("agentguest: make %s in the home: %w", dir, err)
+		}
+
+		if err := holdAgentDir(root, dir, owner, chown); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// holdAgentDir holds one agent directory under root to 0700 and, when chown, to owner.
+func holdAgentDir(root int, dir string, owner HomeOwner, chown bool) error {
+	fd, err := unix.Openat(root, dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("agentguest: open %s in the home as a directory: %w", dir, err)
+	}
+	defer func() { _ = unix.Close(fd) }()
+
+	if chown {
+		if err := unix.Fchown(fd, owner.UID, owner.GID); err != nil {
+			return fmt.Errorf("agentguest: give %s in the home to %d:%d: %w", dir, owner.UID, owner.GID, err)
+		}
+	}
+
+	if err := unix.Fchmod(fd, 0o700); err != nil {
+		return fmt.Errorf("agentguest: hold %s in the home to 0700: %w", dir, err)
+	}
+
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return fmt.Errorf("agentguest: stat %s in the home: %w", dir, err)
+	}
+
+	switch {
+	case st.Mode&0o7777 != 0o700:
+		return fmt.Errorf("agentguest: %s in the home is %#o, not 0700", dir, st.Mode&0o7777)
+	case chown && (int(st.Uid) != owner.UID || int(st.Gid) != owner.GID):
+		return fmt.Errorf("agentguest: %s in the home is %d:%d, not %d:%d", dir, st.Uid, st.Gid, owner.UID, owner.GID)
+	}
+
+	return nil
+}

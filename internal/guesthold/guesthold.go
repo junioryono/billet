@@ -96,16 +96,24 @@ const ClockTolerance = time.Second
 // tells a barrier that proves less than it requires (MinBarrierRevision) only by what
 // the guest says. Raised whenever the barrier comes to prove more, or the guest's billet
 // comes to do more a node must know of before it is released: 2, its receiver of a
-// workspace's secrets (ReceivesSecrets).
-const BarrierRevision = 2
+// workspace's secrets (ReceivesSecrets); 3, that receiver mounting its owner's home
+// (ReceivesHome).
+const BarrierRevision = 3
 
 // SecretsRevision is the first revision whose guest starts the receiver of a workspace's
 // secrets at the end of its barrier, before it answers its proof (#1008).
 const SecretsRevision = 2
 
+// HomesRevision is the first revision whose receiver mounts the owner's home it is handed
+// and answers whether it did (#513).
+const HomesRevision = 3
+
 // ReceivesSecrets reports whether a fork whose barrier ran revision runs the receiver of
 // a workspace's secrets.
 func ReceivesSecrets(revision int) bool { return revision >= SecretsRevision }
+
+// ReceivesHome reports whether a fork whose barrier ran revision mounts its owner's home.
+func ReceivesHome(revision int) bool { return revision >= HomesRevision }
 
 // MinBarrierRevision is the least a node accepts: a fork whose barrier proves less is
 // refused for good (RefusedUnsupported), and its golden must be captured again.

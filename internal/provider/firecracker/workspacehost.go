@@ -124,6 +124,11 @@ func checkWorkspaceLaunch(spec provider.Spec) error {
 		return fmt.Errorf("firecracker: workspace %s names volume %s, and a workspace's checkout is %s%s",
 			spec.Workspace.WorkspaceID, bounded(spec.Workspace.Volume), workspaceVolumePrefix,
 			spec.Workspace.WorkspaceID)
+	case spec.Workspace.Deliveries.Home != nil && len(spec.Egress.Storage()) == 0:
+		// A HOME ITS GUEST COULD NOT REACH would be a receiver's mount that never answers:
+		// the node gives a workspace with a home its storage network (#513).
+		return fmt.Errorf("firecracker: workspace %s carries a home and its egress reaches no storage network",
+			spec.Workspace.WorkspaceID)
 	}
 
 	return nil
@@ -268,10 +273,12 @@ func (p *Provider) launchWorkspaceOnce(
 	if err := p.attachCheckout(ctx, spec.Name, spec.Workspace.Volume, spec.Workspace.WorkspaceID,
 		spec.Workspace.Deliveries, &secrets); err != nil {
 		// ANOTHER WORKSPACE'S VMM IS NOT THIS LAUNCH'S TO END: it is refused and left as it is.
-		// NOR IS A FORK WHOSE SECRETS WERE NOT ANSWERED (#1008): released, proved and held at
-		// its checkout, it is asked again, never ended and answered as one that started
-		// nothing, which would end the workspace's create over a receiver's hiccup.
-		if errors.Is(err, errNotThisWorkspace) || errors.Is(err, errSecretsUnanswered) {
+		// NOR IS A FORK WHOSE SECRETS OR HOME WERE NOT ANSWERED (#1008, #513): released,
+		// proved and held at its checkout, it is asked again, never ended and answered as one
+		// that started nothing, which would end the workspace's create over a receiver's
+		// hiccup.
+		if errors.Is(err, errNotThisWorkspace) || errors.Is(err, errSecretsUnanswered) ||
+			errors.Is(err, errHomeUnanswered) {
 			return nil, err
 		}
 
@@ -514,6 +521,17 @@ func (p *Provider) attachCheckout(ctx context.Context, name, volume, workspaceID
 		}
 
 		*secrets = out
+	}
+
+	// THE OWNER'S HOME, LIKEWISE BEFORE THE GUEST IS TOLD ITS CHECKOUT, ON EVERY PATH
+	// (#513): its agent starts the coding agent only after the checkout, so the home is
+	// mounted before anything of the owner's could read the agent's configuration. A home
+	// not mounted leaves the fork running, held at its checkout, and the launch is asked
+	// again (errHomeUnanswered); a guest that mounts none is ended (errHomeUnsupported).
+	if deliveries.Home != nil {
+		if err := p.pushHomeLocked(ctx, j, res, workspaceID, *deliveries.Home); err != nil {
+			return err
+		}
 	}
 
 	device := res.CheckoutDevice

@@ -6,8 +6,9 @@ import (
 	"strings"
 )
 
-// ImageComponent is a part of GitHub's runner image that billet's published guest
-// image leaves out, because its license forbids billet redistributing it (#584). A
+// ImageComponent is a part of GitHub's runner image, or a tool billet's workspaces run,
+// that billet's published guest image leaves out, because its license forbids billet
+// redistributing it (#584). A
 // deployment that accepts it in images.accept has it installed from its vendor
 // into each new generation, inside a completion microVM, before the generation is
 // imported.
@@ -16,7 +17,11 @@ type ImageComponent string
 // The components a deployment may accept. Each name is the one a published
 // manifest declares and the one a generation records.
 const (
-	ComponentAndroidSDK    ImageComponent = "android-sdk"
+	ComponentAndroidSDK ImageComponent = "android-sdk"
+	// ComponentClaudeCode is the coding agent a workspace starts (#1151), installed by
+	// billet's own completer from Anthropic's published release, never GitHub's
+	// template, whose use is subject to Anthropic's terms.
+	ComponentClaudeCode    ImageComponent = "claude-code"
 	ComponentCodeQL        ImageComponent = "codeql"
 	ComponentFirefox       ImageComponent = "firefox"
 	ComponentGoogleChrome  ImageComponent = "google-chrome"
@@ -27,6 +32,7 @@ const (
 func ImageComponents() []ImageComponent {
 	return []ImageComponent{
 		ComponentAndroidSDK,
+		ComponentClaudeCode,
 		ComponentCodeQL,
 		ComponentFirefox,
 		ComponentGoogleChrome,

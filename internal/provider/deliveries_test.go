@@ -3,6 +3,7 @@ package provider
 import (
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -20,6 +21,12 @@ func deliveries() WorkspaceDeliveries {
 			Target: workspacesecret.TargetEnv, Name: "API_KEY",
 			Value: workspacesecret.NewValue([]byte("VALUE-DO-NOT-LEAK")),
 		}}},
+		Home: &agentauth.GuestHome{Kind: agentauth.HomeKindCephFS, Ceph: &agentauth.Home{
+			FSID:     "3ca15a40-d93c-4e23-8289-ff75d0d39b85",
+			Monitors: []netip.AddrPort{netip.MustParseAddrPort("10.20.0.5:3300")},
+			FS:       "homes", Path: "/volumes/billet/h0/x", Entity: "billet-home-homes-billet-h0",
+			Key: "AQC44AxriskDMBAAnzoEW5Htmi1EyFHMfKpYcA==",
+		}},
 	}
 }
 
@@ -53,6 +60,15 @@ func TestARestoreIsHandedNoSecret(t *testing.T) {
 	if withheld.RepositoryToken == nil || withheld.RepositoryToken.Token != "" {
 		t.Error("a restore's deliveries do not withhold the token as before")
 	}
+
+	// A HOME'S KIND STAYS, so the restore's metadata says one comes, and its key goes.
+	if withheld.Home == nil || withheld.Home.Kind != agentauth.HomeKindCephFS || withheld.Home.Ceph != nil {
+		t.Errorf("a restore's deliveries hold the home as %v, want its kind alone", withheld.Home)
+	}
+
+	if d := deliveries(); d.Home.Ceph == nil {
+		t.Error("withholding changed the deliveries it was asked of")
+	}
 }
 
 // THE DELIVERIES RENDER BY THEIR KINDS AND COUNT, never a value.
@@ -67,11 +83,12 @@ func TestDeliveriesRenderNoValue(t *testing.T) {
 	}
 
 	for _, out := range []string{fmt.Sprintf("%v %+v %#v %s", d, d, d, d), string(raw)} {
-		if strings.Contains(out, "VALUE-DO-NOT-LEAK") || strings.Contains(out, "ghs_TOKEN") {
+		if strings.Contains(out, "VALUE-DO-NOT-LEAK") || strings.Contains(out, "ghs_TOKEN") ||
+			strings.Contains(out, "AQC44AxriskDMBAAnzoEW5Htmi1EyFHMfKpYcA==") {
 			t.Errorf("the deliveries rendered a value: %s", out)
 		}
 
-		if !strings.Contains(out, "secrets:1") {
+		if !strings.Contains(out, "secrets:1,home:cephfs") {
 			t.Errorf("the deliveries do not say they carry a set: %s", out)
 		}
 	}

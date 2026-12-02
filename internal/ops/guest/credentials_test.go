@@ -1,17 +1,22 @@
 package guest
 
 import (
+	"bytes"
+	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/junioryono/billet/internal/agentauth"
-	"github.com/junioryono/billet/internal/awssig"
+	"github.com/junioryono/billet/internal/agentguest"
+	"github.com/junioryono/billet/internal/guestsecrets"
 )
-
-const helperSecret = "sk-HELPER-DO-NOT-LEAK"
 
 // metadataServing answers as a V2 metadata service holding values under billet/.
 func metadataServing(t *testing.T, values map[string]string) string {
@@ -42,116 +47,211 @@ func metadataServing(t *testing.T, values map[string]string) string {
 	return srv.URL
 }
 
-func credentialDocument(t *testing.T, c agentauth.ModelCredential) string {
+// A HOME IS UNMOUNTED BY ITS COMMAND, AND MOUNTED BY NOTHING BUT THE RECEIVER: the
+// command that read one from the metadata service is gone (ADR-043).
+func TestHomeOnlyUnmounts(t *testing.T) {
+	t.Parallel()
+
+	for _, args := range [][]string{{"home"}, {"home", "mount", "--target", t.TempDir()}} {
+		env, _, _ := testEnv()
+		if err := Run(t.Context(), env, args); err == nil || !strings.Contains(err.Error(), "home unmount") {
+			t.Errorf("billet guest %v answered %v, want its usage", args, err)
+		}
+	}
+
+	for _, args := range [][]string{{"model-credential", "--format", "api-key"}} {
+		env, _, _ := testEnv()
+		if err := Run(t.Context(), env, args); err == nil || !strings.Contains(err.Error(), "usage: billet guest") {
+			t.Errorf("billet guest %v answered %v; the MMDS key helper is gone", args, err)
+		}
+	}
+}
+
+// THE RECEIVER'S HOME HANDLER REFUSES A DOCUMENT THE RULES REFUSE BEFORE ANYTHING IS
+// MOUNTED, and says so without quoting it.
+func TestTheHomeHandlerRefusesWhatTheRulesRefuse(t *testing.T) {
+	t.Parallel()
+
+	var logged bytes.Buffer
+
+	handle := mountHome(agentguest.HomeOwner{UID: 1001, GID: 1001}, slog.New(slog.NewTextHandler(&logged, nil)))
+
+	for name, doc := range map[string]string{
+		"not json":      "{",
+		"no kind":       `{"cephfs":{"fsid":"x"}}`,
+		"an empty home": `{"kind":"cephfs"}`,
+		"a bad key":     `{"kind":"cephfs","cephfs":{"fsid":"3ca15a40-d93c-4e23-8289-ff75d0d39b85","monitors":["10.0.0.1:3300"],"fs":"homes","path":"/volumes/g/h/x","entity":"e","key":"SECRET-NOT-A-KEY"}}`,
+	} {
+		got := handle([]byte(doc))
+		if got.Outcome != guestsecrets.HomeRefused || got.Reason != guestsecrets.HomeReasonRules {
+			t.Errorf("%s: answered %+v, want refused for its rules", name, got)
+		}
+	}
+
+	if strings.Contains(logged.String(), "SECRET-NOT-A-KEY") {
+		t.Errorf("the refusal logged the document: %s", logged.String())
+	}
+}
+
+func installedAgent(t *testing.T) string {
 	t.Helper()
 
-	doc, err := c.Document()
+	claude := filepath.Join(t.TempDir(), "claude")
+	if err := os.WriteFile(claude, []byte("#!/bin/sh\n"), 0o755); err != nil { //nolint:gosec // G306: an executable stand-in, never run.
+		t.Fatal(err)
+	}
+
+	return claude
+}
+
+// A START IS REFUSED UNLESS IT IS ONE: a checkout, a name and a conversation the plane
+// would have sent, and an agent installed.
+func TestAnAgentStartIsCheckedBeforeAnythingRuns(t *testing.T) {
+	t.Parallel()
+
+	good := agentStartConfig{checkout: t.TempDir(), name: "feature-x", claude: installedAgent(t)}
+	if err := good.check(); err != nil {
+		t.Fatalf("a whole start was refused: %v", err)
+	}
+
+	for name, tc := range map[string]struct {
+		mutate func(*agentStartConfig)
+		want   string
+	}{
+		"a relative checkout":   {func(c *agentStartConfig) { c.checkout = "work/x" }, "absolute, clean"},
+		"a climbing checkout":   {func(c *agentStartConfig) { c.checkout += "/../x" }, "absolute, clean"},
+		"a missing checkout":    {func(c *agentStartConfig) { c.checkout += "-gone" }, "not a directory"},
+		"an upper-case name":    {func(c *agentStartConfig) { c.name = "Feature" }, "--name"},
+		"a name with a space":   {func(c *agentStartConfig) { c.name = "a b" }, "--name"},
+		"no name":               {func(c *agentStartConfig) { c.name = "" }, "--name"},
+		"a conversation":        {func(c *agentStartConfig) { c.conversation = "last" }, "--conversation"},
+		"an upper conversation": {func(c *agentStartConfig) { c.conversation = "550E8400-E29B-41D4-A716-446655440000" }, "--conversation"},
+		"no agent":              {func(c *agentStartConfig) { c.claude += "-gone" }, "accepts no claude-code"},
+	} {
+		c := good
+		tc.mutate(&c)
+
+		if err := c.check(); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: %v, want it to say %q", name, err, tc.want)
+		}
+	}
+}
+
+// THE AGENT STARTS IN REMOTE CONTROL UNDER THE WORKSPACE'S NAME, ON THE CONVERSATION IT
+// WAS ASKED FOR OR A NEW ONE, AND NEVER ON WHICHEVER RAN LAST.
+func TestTheAgentStartsOnAnExplicitConversation(t *testing.T) {
+	t.Parallel()
+
+	c := agentStartConfig{claude: "/usr/local/bin/claude", name: "feature-x"}
+	if got := c.argv(); !slices.Equal(got, []string{"/usr/local/bin/claude", "--remote-control", "feature-x"}) {
+		t.Errorf("a new conversation's argv = %q", got)
+	}
+
+	c.conversation = "550e8400-e29b-41d4-a716-446655440000"
+	if got := c.argv(); !slices.Equal(got, []string{"/usr/local/bin/claude", "--remote-control", "feature-x",
+		"--resume", c.conversation}) {
+		t.Errorf("a resumed conversation's argv = %q", got)
+	}
+
+	for _, arg := range c.argv() {
+		if arg == "--continue" || arg == "-c" {
+			t.Errorf("the agent was started with %s", arg)
+		}
+	}
+}
+
+// THE AGENT'S ENVIRONMENT IS BUILT FROM NOTHING: its configuration in the home only when
+// one is mounted, updates off, and what billet sets after the owner's secrets so it wins.
+func TestTheAgentsEnvironmentIsBilletsOwn(t *testing.T) {
+	t.Setenv("BILLET_LEAK_CHECK", "from-the-starters-environment")
+
+	account := agentUser{name: "runner", home: "/home/runner", uid: 1001, gid: 1001}
+
+	without, err := agentEnvironment(agentStartConfig{}, account)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	return doc
-}
-
-// THE KEY HELPER PRINTS THE CREDENTIAL ON STDOUT AND NOTHING ELSE ANYWHERE.
-func TestTheKeyHelperPrintsTheCredentialAndNothingElse(t *testing.T) {
-	t.Parallel()
-
-	url := metadataServing(t, map[string]string{agentauth.MetadataModelCredential: credentialDocument(t,
-		agentauth.ModelCredential{Kind: agentauth.KindAPIKey, APIKey: helperSecret})})
-
-	env, stdout, stderr := testEnv()
-	if err := Run(t.Context(), env, []string{"model-credential", "--format", "api-key", "--metadata-url", url}); err != nil {
-		t.Fatalf("model-credential: %v", err)
+	with, err := agentEnvironment(agentStartConfig{home: true}, account)
+	if err != nil {
+		t.Fatal(err)
 	}
 
-	if stdout.String() != helperSecret+"\n" || stderr.Len() != 0 {
-		t.Errorf("stdout %q, stderr %q", stdout.String(), stderr.String())
+	for _, want := range []string{"HOME=/home/runner", "USER=runner", "DISABLE_AUTOUPDATER=1", agentPath} {
+		if !slices.Contains(without, want) || !slices.Contains(with, want) {
+			t.Errorf("the environment lacks %s: %q", want, with)
+		}
 	}
 
-	bedrock := agentauth.ModelCredential{Kind: agentauth.KindBedrock, Bedrock: agentauth.BedrockCredential{
-		Credentials: awssig.Credentials{AccessKeyID: "ASIAEXAMPLEEXAMPLE12", SecretAccessKey: helperSecret, SessionToken: "T"},
-		Region:      "us-west-2",
-		Expiration:  time.Now().Add(time.Hour),
-	}}
-	url = metadataServing(t, map[string]string{agentauth.MetadataModelCredential: credentialDocument(t, bedrock)})
-
-	env, stdout, _ = testEnv()
-	if err := Run(t.Context(), env, []string{"model-credential", "--format", "aws-json", "--metadata-url", url}); err != nil {
-		t.Fatalf("model-credential aws-json: %v", err)
-	}
-
-	if !strings.Contains(stdout.String(), `"SecretAccessKey":"`+helperSecret+`"`) {
-		t.Errorf("aws-json printed %q", stdout.String())
-	}
-}
-
-// EVERY WAY THE HELPER CANNOT ANSWER IS A FAILURE, WITH NOTHING ON STDOUT, so an agent
-// never reads a partial or wrong credential as its key.
-func TestTheKeyHelperFailsRatherThanPrintingSomethingElse(t *testing.T) {
-	t.Parallel()
-
-	empty := metadataServing(t, map[string]string{})
-	garbled := metadataServing(t, map[string]string{agentauth.MetadataModelCredential: `{"kind":"api-key","api_key":"a b"}`})
-	// A VALID CREDENTIAL BEHIND EVERY CASE THAT IS NOT ABOUT THE DOCUMENT, so only the
-	// guard the case names can refuse it.
-	valid := metadataServing(t, map[string]string{agentauth.MetadataModelCredential: credentialDocument(t,
-		agentauth.ModelCredential{Kind: agentauth.KindAPIKey, APIKey: helperSecret})})
-
-	for name, tc := range map[string]struct {
-		args []string
-		want string
-	}{
-		"no format":      {[]string{"model-credential", "--metadata-url", valid}, "--format is required"},
-		"nothing sent":   {[]string{"model-credential", "--format", "api-key", "--metadata-url", empty}, "no such key"},
-		"not a document": {[]string{"model-credential", "--format", "api-key", "--metadata-url", garbled}, "printable ASCII"},
-		"an argument":    {[]string{"model-credential", "--format", "api-key", "--metadata-url", valid, "extra"}, "unexpected argument"},
-	} {
-		env, stdout, _ := testEnv()
-
-		err := Run(t.Context(), env, tc.args)
-		if err == nil || !strings.Contains(err.Error(), tc.want) {
-			t.Errorf("%s: %v, want it to say %q", name, err, tc.want)
+	homeVars := []string{"CLAUDE_CONFIG_DIR=/var/lib/billet/home/claude", "CODEX_HOME=/var/lib/billet/home/codex"}
+	for _, v := range homeVars {
+		if !slices.Contains(with, v) {
+			t.Errorf("a start with a home lacks %s: %q", v, with)
 		}
 
-		if stdout.Len() != 0 {
-			t.Errorf("%s: printed %q", name, stdout.String())
+		if slices.Contains(without, v) {
+			t.Errorf("a start with no home names %s, a directory nothing mounted", v)
+		}
+	}
+
+	for _, kv := range with {
+		if strings.Contains(kv, "BILLET_LEAK_CHECK") {
+			t.Errorf("the starter's own environment reached the agent: %s", kv)
 		}
 	}
 }
 
-// A HOME IS MOUNTED ONLY WHERE THE CALLER SAYS, AND ONLY FROM A DOCUMENT BILLET WROTE.
-func TestHomeNeedsATargetAndADocument(t *testing.T) {
+// A REPORT RECORDS THE STATE AND THE HOOK'S SHORT MESSAGE, BOUNDED, AND NEVER FAILS THE
+// HOOK, whatever it was handed.
+func TestAReportRecordsTheGuestsWordAndNeverFails(t *testing.T) {
 	t.Parallel()
+
+	dir := t.TempDir()
+	long := strings.Repeat("é", maxAgentMessage)
 
 	env, _, _ := testEnv()
-	if err := Run(t.Context(), env, []string{"home"}); err == nil || !strings.Contains(err.Error(), "mount|unmount") {
-		t.Errorf("billet guest home answered %v, want its usage", err)
+	env.Stdin = strings.NewReader(`{"hook_event_name":"Notification","message":"needs you\n` + long + `"}`)
+
+	if err := Run(t.Context(), env, []string{"agent", "report", "waiting", "--state", dir}); err != nil {
+		t.Fatalf("report: %v", err)
 	}
 
-	env, _, _ = testEnv()
-	if err := Run(t.Context(), env, []string{"home", "mount"}); err == nil || !strings.Contains(err.Error(), "--target is required") {
-		t.Errorf("a mount with no target answered %v", err)
+	raw, err := os.ReadFile(filepath.Join(dir, "state.json"))
+	if err != nil {
+		t.Fatal(err)
 	}
 
-	url := metadataServing(t, map[string]string{agentauth.MetadataHome: `{"fsid":"x","extra":1}`})
-
-	env, _, _ = testEnv()
-	if err := Run(t.Context(), env, []string{"home", "mount", "--target", t.TempDir(), "--metadata-url", url}); err == nil ||
-		!strings.Contains(err.Error(), "a home's document") {
-		t.Errorf("a home document billet did not write: %v", err)
+	var got agentState
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("the record is not JSON: %s", raw)
 	}
 
-	for _, owner := range []string{"x", "-1", "1:x", "1:2:3", "1:-2"} {
-		if _, _, err := parseOwner(owner); err == nil || !strings.Contains(err.Error(), "is not UID or UID:GID") {
-			t.Errorf("--owner %q: %v", owner, err)
+	if got.State != "waiting" || got.Event != "Notification" || !strings.HasPrefix(got.Message, "needs you") ||
+		len(got.Message) > maxAgentMessage || strings.ContainsRune(got.Message, '\n') || time.Since(got.At) > time.Minute {
+		t.Errorf("recorded %+v", got)
+	}
+
+	for _, args := range [][]string{{"agent", "report", "asleep", "--state", dir}, {"agent", "report", "working", "--state",
+		filepath.Join(dir, "missing", "deeper")}, {"agent", "report", "finished", "--bogus"}} {
+		env, _, stderr := testEnv()
+		if err := Run(t.Context(), env, args); err != nil {
+			t.Errorf("%v failed the hook: %v", args, err)
+		}
+
+		if stderr.Len() == 0 {
+			t.Errorf("%v said nothing of what went wrong", args)
 		}
 	}
+}
 
-	for owner, want := range map[string][2]int{"": {-1, -1}, "1000": {1000, 1000}, "1000:50": {1000, 50}} {
-		uid, gid, err := parseOwner(owner)
-		if err != nil || uid != want[0] || gid != want[1] {
-			t.Errorf("--owner %q = %d:%d, %v; want %v", owner, uid, gid, err, want)
-		}
+// THE AGENT'S DIRECTORIES ARE THE HOME'S OWN NAMES, which the start's environment and the
+// receiver's mount share.
+func TestTheHomesDirectoriesAreOneSpelling(t *testing.T) {
+	t.Parallel()
+
+	if agentauth.HomeMount != "/var/lib/billet/home" || agentauth.HomeClaudeDir != "claude" ||
+		agentauth.HomeCodexDir != "codex" {
+		t.Errorf("the home's spelling moved: %s %s %s; the image's profile and managed settings name these",
+			agentauth.HomeMount, agentauth.HomeClaudeDir, agentauth.HomeCodexDir)
 	}
 }

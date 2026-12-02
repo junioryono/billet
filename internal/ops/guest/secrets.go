@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/junioryono/billet/internal/agentguest"
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/guestsecrets"
 )
@@ -99,7 +100,7 @@ func secretsServe(ctx context.Context, env cli.Env, args []string) error {
 		return fmt.Errorf("billet guest secrets serve: %w", err)
 	}
 
-	return guestsecrets.Serve(ctx, listener, store.Apply, log)
+	return guestsecrets.Serve(ctx, listener, guestsecrets.Handlers{Set: store.Apply, Home: mountHome(agentguest.HomeOwner{UID: store.UID, GID: store.GID}, log)}, log)
 }
 
 // secretsPlace is `billet guest secrets place`, which the agent runs once the checkout

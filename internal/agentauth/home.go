@@ -91,7 +91,8 @@ func (h Home) Validate() error {
 	return nil
 }
 
-// homeDocument is a home as MMDS carries it, the one shape with the key in it.
+// homeDocument is a cephfs home as GuestHome's document carries it, the one shape with
+// the key in it.
 type homeDocument struct {
 	FSID     string   `json:"fsid"`
 	Monitors []string `json:"monitors"`
@@ -99,53 +100,6 @@ type homeDocument struct {
 	Path     string   `json:"path"`
 	Entity   string   `json:"entity"`
 	Key      string   `json:"key"`
-}
-
-// Document is the home as the guest's metadata carries it, key included. It is the
-// only rendering that writes the key, and it refuses a home that is not valid, so
-// nothing malformed reaches a guest.
-func (h Home) Document() (string, error) {
-	if err := h.Validate(); err != nil {
-		return "", err
-	}
-
-	doc := homeDocument{FS: h.FS, FSID: h.FSID, Path: h.Path, Entity: h.Entity, Key: h.Key.Reveal()}
-	for _, m := range h.Monitors {
-		doc.Monitors = append(doc.Monitors, m.String())
-	}
-
-	b, err := json.Marshal(doc)
-	if err != nil {
-		return "", fmt.Errorf("agentauth: encode a home: %w", err)
-	}
-
-	return string(b), nil
-}
-
-// ParseHome reads a home's document back, refusing anything Document would not
-// have written. Its errors never quote the document.
-func ParseHome(s string) (Home, error) {
-	var doc homeDocument
-	if err := decodeStrict(s, &doc); err != nil {
-		return Home{}, fmt.Errorf("agentauth: a home's document: %w", err)
-	}
-
-	h := Home{FSID: doc.FSID, FS: doc.FS, Path: doc.Path, Entity: doc.Entity, Key: Secret(doc.Key)}
-
-	for _, m := range doc.Monitors {
-		addr, err := netip.ParseAddrPort(m)
-		if err != nil {
-			return Home{}, errors.New("agentauth: a home's monitor is not an address and port")
-		}
-
-		h.Monitors = append(h.Monitors, addr)
-	}
-
-	if err := h.Validate(); err != nil {
-		return Home{}, err
-	}
-
-	return h, nil
 }
 
 // decodeStrict decodes one bounded JSON object with no field Document would not

@@ -520,6 +520,12 @@ func (u *uniqueRecord) receivesSecrets() bool {
 	return u != nil && guesthold.ReceivesSecrets(u.Barrier)
 }
 
+// receivesHome reports whether the fork's proof says its guest's receiver mounts its
+// owner's home.
+func (u *uniqueRecord) receivesHome() bool {
+	return u != nil && guesthold.ReceivesHome(u.Barrier)
+}
+
 // proved reports whether u is a whole proof: present, every digest in it as the hold
 // writes one.
 func (u *uniqueRecord) proved() bool {

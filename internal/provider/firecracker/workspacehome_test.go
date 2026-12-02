@@ -1,0 +1,284 @@
+package firecracker
+
+import (
+	"encoding/json"
+	"errors"
+	"net/netip"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/junioryono/billet/internal/agentauth"
+	"github.com/junioryono/billet/internal/egress"
+	"github.com/junioryono/billet/internal/guesthold"
+	"github.com/junioryono/billet/internal/guestsecrets"
+	"github.com/junioryono/billet/internal/provider"
+	"github.com/junioryono/billet/internal/workspacenet"
+)
+
+// homeKey is a cephx key's shape, which a home's document carries and nothing else may.
+const homeKey = "AQC44AxriskDMBAAnzoEW5Htmi1EyFHMfKpYcA=="
+
+func aHome() agentauth.GuestHome {
+	return agentauth.GuestHome{Kind: agentauth.HomeKindCephFS, Ceph: &agentauth.Home{
+		FSID:     "3ca15a40-d93c-4e23-8289-ff75d0d39b85",
+		Monitors: []netip.AddrPort{netip.MustParseAddrPort("10.20.0.5:3300")},
+		FS:       "homes", Path: "/volumes/billet/h0/x", Entity: "billet-home-homes-billet-h0-c0", Key: homeKey,
+	}}
+}
+
+// homeHarness is a checkout harness whose guard keeps every veth off the storage network
+// a home is reached on, 10.20.0.0/24, but by the mark, as the host role's does: what a
+// workspace carrying a home is attached under.
+func homeHarness(t *testing.T) (*harness, *fakeReceiver, func(spec provider.Spec) (*provider.Instance, error)) {
+	t.Helper()
+
+	h, w := checkoutHarness(t)
+
+	set := `{"set":{"family":"inet","name":"storage_v4","table":"billet_guard","elem":[` +
+		`{"prefix":{"addr":"10.20.0.0","len":24}}]}}`
+	table := `{"table":{"family":"inet","name":"billet_guard"}},{"chain":{"family":"inet","table":"billet_guard",` +
+		`"name":"forward","type":"filter","hook":"forward","prio":0,"policy":"accept"}}`
+	drop := `{"rule":{"family":"inet","table":"billet_guard","chain":"forward","comment":"` +
+		egress.WorkspaceStorageUnmarkedComment + `","expr":[` +
+		`{"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"` + workspacenet.LinkPrefix + `*"}},` +
+		`{"match":{"op":"!=","left":{"meta":{"key":"mark"}},"right":` + strconv.Itoa(int(egress.StorageMark)) + `}},` +
+		`{"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"daddr"}},"right":"@storage_v4"}},` +
+		`{"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},` +
+		`"right":{"set":[3300,6789,{"range":[6800,7568]}]}}},{"drop":null}]}}`
+
+	w.kernel.mu.Lock()
+	w.kernel.guardTable = `{"nftables":[` + table + `,` + set + `,` + drop + `]}`
+	w.kernel.mu.Unlock()
+
+	r, launch := receiverOn(t, h)
+
+	return h, r, launch
+}
+
+// aHomeSpec is a checkout's spec carrying a home, its egress reaching the storage network
+// the node gives a workspace with one.
+func aHomeSpec(t *testing.T) provider.Spec {
+	t.Helper()
+
+	spec := aCheckoutSpec(t)
+
+	withStorage, err := spec.Egress.WithStorage([]netip.Prefix{netip.MustParsePrefix("10.20.0.0/24")})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	home := aHome()
+	spec.Egress = withStorage
+	spec.Workspace.Deliveries = provider.WorkspaceDeliveries{Home: &home}
+	spec.Workspace.Name = "feature-x"
+
+	return spec
+}
+
+// A WORKSPACE'S HOME IS PUSHED ONLY AFTER ITS FORK IS PROVED AND RELEASED, AND BEFORE ITS
+// GUEST IS TOLD ITS CHECKOUT (#513): the restore's metadata names the home's kind alone,
+// never its key, and the receiver is handed the whole document before checkout-bytes.
+func TestAHomeIsPushedAfterReleaseAndBeforeTheCheckout(t *testing.T) {
+	t.Parallel()
+
+	_, r, launch := homeHarness(t)
+
+	if _, err := launch(aHomeSpec(t)); err != nil {
+		t.Fatalf("LaunchWorkspace: %v", err)
+	}
+
+	r.mu.Lock()
+	homes, signalled, released := r.homes, r.homeSignalled, r.homeReleased
+	r.mu.Unlock()
+
+	if len(homes) != 1 {
+		t.Fatalf("the receiver was handed %d homes, want one", len(homes))
+	}
+
+	got, err := agentauth.ParseGuestHome(homes[0])
+	if err != nil || got.Ceph == nil || got.Ceph.Key.Reveal() != homeKey || got.Ceph.Entity != aHome().Ceph.Entity {
+		t.Errorf("the receiver was handed %v, %v", got, err)
+	}
+
+	if signalled[0] {
+		t.Error("the home was pushed after the guest was told its checkout")
+	}
+
+	if !released[0] {
+		t.Error("the home was pushed to a fork its hold had not proved unique and released")
+	}
+
+	v := r.vmm()
+
+	body, ok := v.bodyPut("/mmds")
+	if !ok {
+		t.Fatal("the restore placed no metadata")
+	}
+
+	if got := metadataValue(body, homeMetadataKey); got != agentauth.HomeKindCephFS {
+		t.Errorf("the restore's metadata says home %v, want its kind", got)
+	}
+
+	if got := metadataValue(body, "workspace-name"); got != "feature-x" {
+		t.Errorf("the restore's metadata names the workspace %v", got)
+	}
+
+	if got := metadataValue(body, "deliveries"); got != "[]" {
+		t.Errorf("the restore's metadata names deliveries %v; a home is never one of the kinds an agent compares", got)
+	}
+
+	told := false
+
+	for _, p := range append([]recordedPut{{path: "/mmds", body: body}}, patched(v)...) {
+		raw, err := json.Marshal(p.body)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if strings.Contains(string(raw), homeKey) {
+			t.Errorf("the home's key reached the guest's metadata: %s %s", p.path, raw)
+		}
+
+		told = told || (p.path == "/mmds" && checkoutSignal(p) != "")
+	}
+
+	if !told {
+		t.Error("the guest was never told its checkout")
+	}
+}
+
+// A GUEST WHOSE PROOF SAYS ITS RECEIVER MOUNTS NO HOME IS PUSHED NOTHING, AND ITS START
+// FAILS NAMING THE GOLDEN TO BUILD AGAIN: a workspace whose home is configured never
+// starts without it (#513), and asking again of the same golden changes nothing.
+func TestAGuestThatMountsNoHomeFailsItsStart(t *testing.T) {
+	t.Parallel()
+
+	for name, revision := range map[string]int{"secrets alone": guesthold.SecretsRevision, "neither": guesthold.MinBarrierRevision} {
+		h, r, launch := homeHarness(t)
+		h.hold.mu.Lock()
+		h.hold.revision = revision
+		h.hold.mu.Unlock()
+
+		_, err := launch(aHomeSpec(t))
+		if !errors.Is(err, errHomeUnsupported) || !strings.Contains(err.Error(), "build the golden again") {
+			t.Errorf("%s: a start on an older golden answered %v, want errHomeUnsupported", name, err)
+		}
+
+		r.mu.Lock()
+		pushed := len(r.homes)
+		r.mu.Unlock()
+
+		if pushed != 0 {
+			t.Errorf("%s: a guest that mounts no home was handed %d", name, pushed)
+		}
+
+		if _, found, ferr := h.p.Find(t.Context(), theInstance); ferr != nil || found {
+			t.Errorf("%s: the fork is found %t (%v), want it ended", name, found, ferr)
+		}
+	}
+}
+
+// A HOME NOT MOUNTED LEAVES THE FORK RUNNING, never told its checkout and never ended, and
+// the start is asked again; one the guest's own rules refuse is its golden's billet older
+// than this one's, which ends the fork as one that mounts no home.
+func TestAHomeNotMountedLeavesTheForkRunningAndAsksAgain(t *testing.T) {
+	t.Parallel()
+
+	for name, c := range map[string]struct {
+		reason string
+		want   error
+		ended  bool
+	}{
+		"a mount that failed": {guestsecrets.HomeReasonMount, errHomeUnanswered, false},
+		"a garbled exchange":  {guestsecrets.HomeReasonMalformed, errHomeUnanswered, false},
+		"the guest's rules":   {guestsecrets.HomeReasonRules, errHomeUnsupported, true},
+	} {
+		h, r, launch := homeHarness(t)
+		r.homeAnswer = func([]byte) guestsecrets.HomeAnswer {
+			return guestsecrets.HomeAnswer{Outcome: guestsecrets.HomeRefused, Reason: c.reason}
+		}
+
+		_, err := launch(aHomeSpec(t))
+		if !errors.Is(err, c.want) || strings.Contains(err.Error(), homeKey) {
+			t.Errorf("%s: answered %v, want %v", name, err, c.want)
+
+			continue
+		}
+
+		_, found, ferr := h.p.Find(t.Context(), theInstance)
+		if ferr != nil || found == c.ended {
+			t.Errorf("%s: the fork is found %t (%v), want found %t", name, found, ferr, !c.ended)
+		}
+
+		if c.ended {
+			continue
+		}
+
+		for _, p := range patched(r.vmm()) {
+			if p.path == "/mmds" && checkoutSignal(p) != "" {
+				t.Errorf("%s: a guest whose home was not mounted was told its checkout", name)
+			}
+		}
+
+		// ASKED AGAIN, AND MOUNTED THIS TIME, THE LAUNCH FINISHES.
+		r.homeAnswer = nil
+
+		if _, err := launch(aHomeSpec(t)); err != nil {
+			t.Errorf("%s: the launch asked again: %v", name, err)
+		}
+	}
+}
+
+// ONLY A WORKSPACE'S FORK RECORDED PROVED UNIQUE AND RELEASED, BY THE HOST'S OWN RECORD,
+// IS HANDED A HOME, and the refusal quotes no key.
+func TestAHomeReachesOnlyAProvedReleasedWorkspace(t *testing.T) {
+	t.Parallel()
+
+	for name, c := range map[string]struct {
+		change func(*resources)
+		says   string
+	}{
+		"never recorded proved":          {func(res *resources) { res.Unique = nil }, "never recorded proved unique"},
+		"never recorded released":        {func(res *resources) { res.Released = false }, "never recorded proved unique"},
+		"recorded for another workspace": {func(res *resources) { res.Workspace.WorkspaceID = strings.Repeat("e", 32) }, "not recorded as workspace"},
+		"a browser session's":            {func(res *resources) { res.Browser = "session" }, "only a workspace is given"},
+	} {
+		h, r, launch := homeHarness(t)
+
+		if _, err := launch(aCheckoutSpec(t)); err != nil {
+			t.Fatalf("LaunchWorkspace: %v", err)
+		}
+
+		j := h.p.jailFor(theInstance)
+
+		res, err := resourcesOf(j)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		c.change(&res)
+
+		err = h.p.pushHomeLocked(t.Context(), j, res, theWorkspaceID, aHome())
+		if err == nil || !strings.Contains(err.Error(), c.says) || strings.Contains(err.Error(), homeKey) {
+			t.Errorf("a fork %s was handed a home: %v, want it refused saying %q", name, err, c.says)
+		}
+
+		if r.dialled() != 0 {
+			t.Errorf("the receiver of a fork %s was dialled", name)
+		}
+	}
+}
+
+// A HOME THE GUEST COULD NOT REACH IS REFUSED BEFORE ANYTHING IS RESTORED: a workspace with
+// a home carries the storage network the node gives it.
+func TestAHomeWithoutItsStorageNetworkIsRefused(t *testing.T) {
+	t.Parallel()
+
+	spec := aHomeSpec(t)
+	spec.Egress = aCheckoutSpec(t).Egress
+
+	if err := checkWorkspaceLaunch(spec); err == nil || !strings.Contains(err.Error(), "reaches no storage network") {
+		t.Errorf("a home with no storage egress: %v", err)
+	}
+}
