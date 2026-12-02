@@ -157,8 +157,9 @@ func TestTheLedgerRefusesTwoOpenWorkspacesOnOneConversation(t *testing.T) {
 	}
 }
 
-// A REMOVAL WITH DISCARD FORGETS THE BRANCH CLAIMED BEFORE, in the transaction accepting
-// it, but one lifting a guarded removal keeps that removal's claim (#1037).
+// A REMOVAL FORGETS THE BRANCH CLAIMED BEFORE, in the transaction accepting it, guarded or
+// not, but a discard lifting a guarded removal keeps the claim that removal's read recorded
+// (#1037).
 func TestADiscardForgetsTheBranchClaimedBefore(t *testing.T) {
 	ctx := t.Context()
 
@@ -184,6 +185,15 @@ func TestADiscardForgetsTheBranchClaimedBefore(t *testing.T) {
 
 	if err := a.RequestRemoval(ctx, lifted.ID, "octocat", true); err != nil {
 		t.Fatalf("RequestRemoval guarded: %v", err)
+	}
+
+	if got := wsOf(t, a, lifted.ID).CheckoutBranch; got != "" {
+		t.Fatalf("a guarded removal kept the branch claimed before it, %q", got)
+	}
+
+	// WHAT THE GUARDED REMOVAL'S READ CLAIMED, recorded once the removal is.
+	if err := a.SetCheckoutBranch(ctx, lifted.ID, "feature/a"); err != nil {
+		t.Fatal(err)
 	}
 
 	if err := a.RequestRemoval(ctx, lifted.ID, "octocat", false); err != nil {

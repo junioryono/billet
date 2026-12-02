@@ -52,6 +52,8 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 		given       = map[string]agentauth.Owner{}
 		provisioner *ceph.Homes
 		signedOut   bool
+		// signedIn says the owner's sign-in was asked for, before which no login can be live.
+		signedIn bool
 	)
 
 	octocat := agentauth.Owner{Org: 9919, User: homeOwnerIDs["octocat"]}
@@ -70,7 +72,7 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 
 		// A LOGIN NOT REVOKED IS SAID, whatever else failed: the sign-out ran in a cleanup of
 		// its own, before the stack's sweep destroyed the guests.
-		if !signedOut {
+		if signedIn && !signedOut {
 			t.Errorf("cleanup: the run's sign-in may still be live; revoke its session at claude.ai")
 		}
 
@@ -172,7 +174,7 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 	// from a guest still running, through a terminal whose lifetime is its own, and alone,
 	// so a failure here stops no teardown.
 	t.Cleanup(func() {
-		if signedOut || current == nil {
+		if !signedIn || signedOut || current == nil {
 			return
 		}
 
@@ -268,6 +270,12 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 	}
 
 	t.Logf("A's agent: %s", agentArgv(shA))
+
+	// A KEEPER ON THE SAME HOME, on a conversation of its own, from which the run's login can
+	// be revoked whatever fails between A's removal and B's start.
+	started(workspacectl.CreateRequest{Repository: "acme/test", Name: "resume-keeper"})
+
+	signedIn = true
 	t.Logf("SIGN IN with /login, then tell the agent: \"My codename for this session is %s.\" and wait for its "+
 		"answer; then detach (ctrl-b d). Conversation %s, at most %s", marker, conversation, hold)
 	holdForLogin(t, s.provider, provider.InstanceName(workspaceIn(t, s, a.ID).CurrentCompute))

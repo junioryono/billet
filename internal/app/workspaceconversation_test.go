@@ -363,9 +363,18 @@ func TestAResumeIsNeverSentWhereItsAgentCannotBeTold(t *testing.T) {
 			OwnerID: provedOctocat.User, Resume: first.Conversation, Ref: "main"}
 	}
 
-	// PLACED ONLY ON A NODE THAT CAN BE TOLD: the ledger's node below VersionHomes takes none.
+	// PLACED ONLY ON A NODE THAT CAN BE TOLD: the ledger's node below VersionHomes takes none,
+	// though it takes an ordinary create.
 	registerAt(t, a, wire, nodeapi.VersionHomes-1)
 	passes(t, ctl, 2)
+
+	plain, err := ctl.Create(ctx, workspacectl.CreateRequest{Owner: "octocat", Organisation: "acme",
+		Repository: "acme/web", Name: "plain", By: "octocat", GoldenID: first.GoldenID, OwnerID: provedOctocat.User})
+	if err != nil {
+		t.Fatalf("an ordinary create on a node below VersionHomes: %v", err)
+	}
+
+	removeWorkspace(t, ctl, a, plain.ID)
 
 	if _, err := ctl.Create(ctx, resumeReq("unplaced")); !errors.Is(err, alloc.ErrNoCapacity) {
 		t.Fatalf("a resume with only a node below VersionHomes answered %v, want no capacity", err)
@@ -600,6 +609,65 @@ func TestAStartAskedAgainProvesNoHome(t *testing.T) {
 	if got.State != workspace.StateRunning || got.ConversationHome != "" {
 		t.Fatalf("a start asked again is %s with its conversation home %q; want running, none proved", got.State,
 			got.ConversationHome)
+	}
+}
+
+// THE BRANCH A CONVERSATION WAS LAST ON IS ITS NEWEST HOLDER'S CLAIM (#1037), even where
+// that holder's home proof was never recorded (its start asked again): it ran the agent on
+// the conversation in the same repository and home, and the proof of the holder before it
+// still says where the conversation is kept.
+func TestAResumeTakesTheNewestHoldersBranch(t *testing.T) {
+	t.Parallel()
+
+	ctl, a, wire := conversationController(t, &renamedAccess{})
+	ctx := t.Context()
+
+	first := createdWorkspace(t, ctl, a, "first")
+	passes(t, ctl, 2)
+	removeWorkspace(t, ctl, a, first.ID)
+
+	if err := a.SetCheckoutBranch(ctx, first.ID, "feature/a"); err != nil {
+		t.Fatal(err)
+	}
+
+	resume := func(name string) workspace.Workspace {
+		t.Helper()
+
+		ws, err := ctl.Create(ctx, workspacectl.CreateRequest{Owner: "octocat", Name: name, By: "octocat",
+			GoldenID: first.GoldenID, OwnerID: provedOctocat.User, Resume: first.Conversation})
+		if err != nil {
+			t.Fatalf("Create %s resuming: %v", name, err)
+		}
+
+		return ws
+	}
+
+	// ITS START'S FIRST ANSWER LOST, so its home is never proved.
+	wire.mu.Lock()
+	wire.loseLaunch = true
+	wire.mu.Unlock()
+
+	second := resume("second")
+	passes(t, ctl, 1)
+
+	wire.mu.Lock()
+	wire.loseLaunch = false
+	wire.mu.Unlock()
+
+	passes(t, ctl, 2)
+
+	if got := workspaceRow(t, a, second.ID); got.State != workspace.StateRunning || got.ConversationHome != "" {
+		t.Fatalf("the second holder is %s with home %q; want running, none proved", got.State, got.ConversationHome)
+	}
+
+	removeWorkspace(t, ctl, a, second.ID)
+
+	if err := a.SetCheckoutBranch(ctx, second.ID, "feature/b"); err != nil {
+		t.Fatal(err)
+	}
+
+	if third := resume("third"); third.Ref != "feature/b" {
+		t.Fatalf("a resume after a holder that claimed feature/b defaulted to %q", third.Ref)
 	}
 }
 

@@ -59,9 +59,9 @@ func TestAReaderOlderThanTheBranchCannotTellAndAnOlderReportClaimsNone(t *testin
 	}
 
 	// THE READER AS IT WAS BEFORE, in its decoder: the same strict decode into a report
-	// without the member. Its member check (exactMembers over the set before) refused the
-	// member too; this proves what the writer sends that reader, and that refusing is all
-	// the reader can do with it.
+	// without the member. This proves what the writer sends that reader and that refusing
+	// is all it can do with it; that a refused report is could-not-tell to the plane is
+	// the plane's checkout reader's own test.
 	type before struct {
 		State           State    `json:"state"`
 		Uncommitted     []string `json:"uncommitted,omitempty"`

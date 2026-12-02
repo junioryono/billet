@@ -362,7 +362,7 @@ func resumeWire(resume string) int {
 
 // ErrResumeNeedsRef is a create that resumes a conversation whose workspace's guest
 // claimed no branch, naming no ref of its own.
-var ErrResumeNeedsRef = errors.New("the conversation's workspace said its checkout was on no branch")
+var ErrResumeNeedsRef = errors.New("no checkout branch was recorded for the conversation's workspace")
 
 // resumeFrom fills req's repository, organisation and ref from the newest of the
 // asker's workspaces that held req.Resume (#1037). Only the asker's, by GitHub's id for
@@ -411,6 +411,13 @@ func (c *Requests) resumeFrom(ctx context.Context, req *CreateRequest) error {
 	newest := kept
 	req.resumeHome = kept.ConversationHome
 
+	// THE BRANCH THE CONVERSATION WAS LAST ON is the newest holder's claim, where it made
+	// one: a later holder whose home proof was never recorded still ran the agent on it, in
+	// the same repository and home.
+	if latest.CheckoutBranch != "" {
+		newest.CheckoutBranch = latest.CheckoutBranch
+	}
+
 	req.resumedRepository, req.resumedOrganisation = newest.RepositoryID, newest.OrganisationID
 
 	switch {
@@ -427,7 +434,7 @@ func (c *Requests) resumeFrom(ctx context.Context, req *CreateRequest) error {
 
 	if req.Ref == "" {
 		if newest.CheckoutBranch == "" {
-			return fmt.Errorf("%w: %w (workspace %s); name the branch to resume it on", alloc.ErrWorkspaceRefused,
+			return fmt.Errorf("%w: %w (workspace %s); give --ref to resume the conversation", alloc.ErrWorkspaceRefused,
 				ErrResumeNeedsRef, newest.Name)
 		}
 

@@ -391,6 +391,10 @@ func (c *client) await(ctx context.Context, id string, want workspace.State, tim
 			// controller ends it, and the wait goes on.
 		case state == workspace.StateNeedsRecovery:
 			return ws, fmt.Errorf("workspace %s needs recovery (%s); an operator recovers it", id, dash(ws.Recovery))
+		case want == workspace.StateRunning && state == workspace.StateDestroying && ws.Recovery != "":
+			// ENDED BEFORE IT RAN, said as soon as its end is recorded: its storage may take
+			// longer to go than the wait lasts, and it will never run (#1037).
+			return ws, fmt.Errorf("workspace %s will not run: %s", id, ws.Recovery)
 		case state.Terminal() && ws.Recovery != "":
 			// ENDED BEFORE IT RAN, and why, as a resume a host could not be told of (#1037).
 			return ws, fmt.Errorf("workspace %s is %s, not %s: %s", id, state, want, ws.Recovery)

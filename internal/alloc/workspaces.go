@@ -614,12 +614,12 @@ func (a *Allocator) requestWorkspace(ctx context.Context, id string, req workspa
 			return fmt.Errorf("alloc: record the %s request for %s: %w", req, ws.ID, err)
 		}
 
-		// A REMOVAL WITH DISCARD FORGETS THE BRANCH ITS GUEST CLAIMED BEFORE (#1037), in the
-		// transaction that accepts it, so a claim from an earlier refused removal is never
-		// what a resume clones once the guest has moved on; what the guest says now is
-		// recorded after. One lifting a guarded removal keeps the claim that removal's read
-		// recorded moments before.
-		if req == workspace.RequestDestroy && !guarded && !upgrade {
+		// A REMOVAL FORGETS THE BRANCH ITS GUEST CLAIMED BEFORE (#1037), in the transaction
+		// that accepts it, so a claim from an earlier refused removal is never what a resume
+		// clones once the guest has moved on; what the guest says now is recorded after, and
+		// a record that never comes leaves none, so a resume asks for its ref. One lifting a
+		// guarded removal keeps the claim that removal's read recorded moments before.
+		if req == workspace.RequestDestroy && !upgrade {
 			if _, err := q.SetWorkspaceCheckoutBranch(ctx, ledgerdb.SetWorkspaceCheckoutBranchParams{
 				ID: ws.ID, CheckoutBranch: "",
 			}); err != nil {
