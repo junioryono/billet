@@ -70,7 +70,16 @@ override_resource {
   target          = aws_iam_role.client
   override_during = plan
   values = {
-    arn = "arn:aws:iam::123456789012:role/billet-test-homes-client"
+    # A PATH NO NAME WOULD COMPOSE, so the grant is seen to take the role's own ARN.
+    arn = "arn:aws:iam::123456789012:role/svc/billet-test-homes-client"
+  }
+}
+
+override_resource {
+  target          = aws_iam_policy.control_plane
+  override_during = plan
+  values = {
+    arn = "arn:aws:iam::123456789012:policy/billet-test-control-plane-homes"
   }
 }
 
@@ -215,15 +224,15 @@ run "the_control_plane_makes_access_points_and_mints_and_deletes_nothing" {
   }
 
   assert {
-    condition     = aws_iam_role_policy_attachment.control_plane.role == "billet-test-node"
-    error_message = "the homes grant must be the control plane's role's, by the name its ARN ends in past its path"
+    condition     = aws_iam_role_policy_attachment.control_plane.role == "billet-test-node" && aws_iam_role_policy_attachment.control_plane.policy_arn == "arn:aws:iam::123456789012:policy/billet-test-control-plane-homes"
+    error_message = "the homes grant must be this module's policy, attached to the control plane's role by the name its ARN ends in"
   }
 
   # THE CLIENT ROLE BY ITS OWN RESOURCE'S ARN, replaced whole before the other sentinels.
   assert {
     condition = jsondecode(aws_iam_policy.control_plane.policy) == jsondecode(replace(replace(replace(replace(replace(
       file("./modules/homes-efs/policy/control-plane-homes-policy.json"),
-      "arn:TFPARTITION:iam::TFACCOUNT:role/TFCLIENTROLE", "arn:aws:iam::123456789012:role/billet-test-homes-client"),
+      "arn:TFPARTITION:iam::TFACCOUNT:role/TFCLIENTROLE", "arn:aws:iam::123456789012:role/svc/billet-test-homes-client"),
       "fs-TFFILESYSTEM", "fs-0123456789abcdef0"),
       "TFPARTITION", "aws"),
       "TFREGION", "us-west-2"),

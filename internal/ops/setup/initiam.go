@@ -85,6 +85,9 @@ func cmdInitIAM(_ context.Context, env cli.Env, args []string) error {
 			"--role-arn names the role inside aws_metal.instance_profile, and --kms-key-arn a "+
 			"customer-managed key the hosts' volumes are encrypted under")
 
+	withoutHomes := fs.Bool("without-homes", false,
+		"leave the control plane's EFS homes grant out of the node policy, for a fleet whose "+
+			"Terraform attaches it as a managed policy of its own (the homes module does)")
 	homesClient := fs.Bool("homes-client", false,
 		"print the policy the homes CLIENT role (server.workspaces.homes.efs.client_role_arn) carries "+
 			"instead of a node's: mount and write the homes file system only through an access point, "+
@@ -203,6 +206,10 @@ func cmdInitIAM(_ context.Context, env cli.Env, args []string) error {
 	in, err := iamInputsFromConfig(cfg, *builder, *roleARN, *kmsKeyARN, *payloadBucket)
 	if err != nil {
 		return err
+	}
+
+	if *withoutHomes {
+		in.Homes = nil
 	}
 
 	in.Network, err = launchNetwork(cfg.Node.EC2, *builder, *builderSubnet, *builderGroup)

@@ -1099,3 +1099,60 @@ func TestPrintControlPlaneHomesIAMIsTheHomesGrantAlone(t *testing.T) {
 		t.Error("a cephfs deployment printed a homes grant")
 	}
 }
+
+// --without-homes LEAVES THE HOMES GRANT OUT OF THE NODE POLICY, for a fleet whose
+// Terraform attaches it as a managed policy: the inline policy then carries none of it.
+func TestInitIAMWithoutHomesLeavesTheGrantOut(t *testing.T) {
+	path := plainEC2NodeConfig(t)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	withHomes := string(raw) + `server:
+  state_dir: ` + t.TempDir() + `
+  max_vcpu: 4
+  max_memory: 8GiB
+  listen: 127.0.0.1:7717
+  workspaces:
+    golden_images: [img]
+    network:
+      egress:
+        allow: []
+    homes:
+      backend: efs
+      efs:
+        region: us-west-2
+        file_system_id: fs-0123456789abcdef0
+        client_role_arn: arn:aws:iam::123456789012:role/billet-homes-client
+github:
+  org: acme
+  app_id: 1
+  installation_id: 2
+  private_key_path: /tmp/key.pem
+`
+	if err := os.WriteFile(path, []byte(withHomes), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := config.Load(path); err != nil {
+		t.Fatalf("the fixture does not load: %v", err)
+	}
+
+	run := func(extra ...string) string {
+		return capture(t, func() {
+			if err := Init(t.Context(), processEnv(), append([]string{"iam", "--config", path, "--account-wide"},
+				extra...)); err != nil {
+				t.Fatalf("init iam %v: %v", extra, err)
+			}
+		})
+	}
+
+	if !strings.Contains(run(), "BilletHomesAccessPoints") {
+		t.Fatal("the node policy carries no homes grant to leave out, so the check below proves nothing")
+	}
+
+	if out := run("--without-homes"); strings.Contains(out, "BilletHomes") {
+		t.Errorf("--without-homes left the homes grant in:\n%s", out)
+	}
+}

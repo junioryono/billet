@@ -144,10 +144,14 @@ func TestTheHomesModuleKeepsItsGuards(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// THE WHOLE FILE AS TERRAFORM READS IT, before any block is found: a resource
+	// commented out whole is no resource.
+	live := liveHCL(string(body))
+
 	block := func(header string) string {
 		t.Helper()
 
-		s := string(body)
+		s := live
 
 		i := strings.Index(s, header)
 		if i < 0 {
@@ -159,7 +163,7 @@ func TestTheHomesModuleKeepsItsGuards(t *testing.T) {
 			t.Fatalf("%s is not closed", header)
 		}
 
-		return liveHCL(s[i : i+j])
+		return s[i : i+j]
 	}
 
 	if mt := block(`resource "aws_efs_mount_target" "homes" {`); !strings.Contains(mt,
@@ -211,7 +215,8 @@ func liveHCL(src string) string {
 
 // A GUARD COMMENTED OUT IN ANY OF HCL'S WAYS IS NO GUARD.
 func TestLiveHCLDropsEveryCommentStyle(t *testing.T) {
-	src := "a = 1\n# depends_on = [x]\n// prevent_destroy = true\n/* depends_on = [y] */\nb = 2 # c\n"
+	src := "a = 1\n# depends_on = [x]\n// prevent_destroy = true\n/* depends_on = [y] */\nb = 2 # c\n" +
+		"/*\nresource \"x\" \"old\" {\n  prevent_destroy = true\n}\n*/\n"
 	if got := liveHCL(src); got != "a = 1\nb = 2 " {
 		t.Errorf("liveHCL = %q", got)
 	}
