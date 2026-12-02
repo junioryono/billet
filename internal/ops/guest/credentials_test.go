@@ -3,10 +3,12 @@ package guest
 import (
 	"bytes"
 	"encoding/json"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -115,7 +117,7 @@ func TestAnAgentsRequestIsRootsAlone(t *testing.T) {
 	t.Parallel()
 
 	path := filepath.Join(t.TempDir(), "agent-start.json")
-	if err := os.WriteFile(path, []byte(`{"checkout":"/work/a/b","name":"x"}`), 0o644); err != nil { //nolint:gosec // G306: read back by the test.
+	if err := os.WriteFile(path, []byte(`{"checkout":"/work/a/b","name":"x"}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -133,13 +135,52 @@ func TestAnAgentsRequestIsRootsAlone(t *testing.T) {
 	if err := readAgentRequest(filepath.Join(t.TempDir(), "none"), &c); err == nil {
 		t.Error("a request that is not there was read")
 	}
+
+	// A LINK TO A REQUEST IS NO REQUEST: only the path the agent writes is read.
+	link := filepath.Join(t.TempDir(), "link.json")
+	if err := os.Symlink(path, link); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := readAgentRequest(link, &c); err == nil {
+		t.Error("a request behind a link was read")
+	}
+
+	for label, c := range map[string]struct {
+		uid  uint32
+		mode fs.FileMode
+		ok   bool
+	}{
+		"root's, 0644":           {0, 0o644, true},
+		"root's, 0600":           {0, 0o600, true},
+		"another's":              {1001, 0o644, false},
+		"root's, group-writable": {0, 0o664, false},
+		"root's, world-writable": {0, 0o646, false},
+		"root's directory":       {0, fs.ModeDir | 0o755, false},
+		"root's FIFO":            {0, fs.ModeNamedPipe | 0o644, false},
+	} {
+		if got := requestIsRoots(c.uid, c.mode); got != c.ok {
+			t.Errorf("%s: root's alone %v, want %v", label, got, c.ok)
+		}
+	}
+
+	for raw, ok := range map[string]bool{
+		`{"checkout":"/work/a/b","name":"x"}`:             true,
+		`{"checkout":"/work/a/b","name":"x"}{"name":"y"}`: false,
+		`{"checkout":"/work/a/b","name":"x","token":"t"}`: false,
+		`[]`: false,
+	} {
+		if _, err := parseAgentRequest([]byte(raw)); (err == nil) != ok {
+			t.Errorf("%s parsed %v, want %v", raw, err == nil, ok)
+		}
+	}
 }
 
 func installedAgent(t *testing.T) string {
 	t.Helper()
 
 	claude := filepath.Join(t.TempDir(), "claude")
-	if err := os.WriteFile(claude, []byte("#!/bin/sh\n"), 0o755); err != nil { //nolint:gosec // G306: an executable stand-in, never run.
+	if err := forkSafeWriteFile(claude, []byte("#!/bin/sh\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
@@ -225,7 +266,9 @@ func TestTheAgentsEnvironmentIsBilletsOwn(t *testing.T) {
 		}
 	}
 
-	homeVars := []string{"CLAUDE_CONFIG_DIR=/var/lib/billet/home/claude", "CODEX_HOME=/var/lib/billet/home/codex"}
+	// CLAUDE'S IN THE SHARED HOME, CODEX'S ON THE VM'S OWN DISK (the layout ruled on
+	// 2026-12-02): its auth.json and config.toml are links the prelude makes.
+	homeVars := []string{"CLAUDE_CONFIG_DIR=/var/lib/billet/home/claude", "CODEX_HOME=/home/runner/.codex"}
 	for _, v := range homeVars {
 		if !slices.Contains(with, v) {
 			t.Errorf("a start with a home lacks %s: %q", v, with)
@@ -240,6 +283,78 @@ func TestTheAgentsEnvironmentIsBilletsOwn(t *testing.T) {
 		if strings.Contains(kv, "BILLET_LEAK_CHECK") {
 			t.Errorf("the starter's own environment reached the agent: %s", kv)
 		}
+	}
+}
+
+// THE PRELUDE LAYS OUT CODEX'S HOME AS RULED: a local directory whose auth.json and
+// config.toml, and nothing else, are links into the shared home's codex/, made over
+// whatever was there, and nothing at all without a home; then it runs the agent's tmux.
+func TestThePreludeLaysOutCodexsHomeAsRuled(t *testing.T) {
+	t.Parallel()
+
+	for label, withHome := range map[string]bool{"with a home": true, "without one": false} {
+		t.Run(label, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			shared, local := filepath.Join(dir, "home", "codex"), filepath.Join(dir, "runner", ".codex")
+			ran := filepath.Join(dir, "ran")
+
+			arg := shared
+			if !withHome {
+				arg = ""
+			}
+
+			// A LOCAL auth.json FROM BEFORE, which the link replaces.
+			if withHome {
+				if err := os.MkdirAll(local, 0o700); err != nil {
+					t.Fatal(err)
+				}
+
+				if err := os.WriteFile(filepath.Join(local, "auth.json"), []byte("{}"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			cmd := exec.CommandContext(t.Context(), "/bin/sh", "-c", agentPrelude, "billet-agent", arg, local,
+				"/bin/sh", "-c", `umask >"$1"`, "agent", ran)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("the prelude failed: %v: %s", err, out)
+			}
+
+			umask, err := os.ReadFile(ran)
+			if err != nil || strings.TrimSpace(string(umask)) != "0077" {
+				t.Errorf("the agent ran with umask %q (%v), want 0077", umask, err)
+			}
+
+			entries, err := os.ReadDir(local)
+
+			if !withHome {
+				if err == nil {
+					t.Errorf("a start with no home made Codex's home: %v", entries)
+				}
+
+				return
+			}
+
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var names []string
+			for _, e := range entries {
+				names = append(names, e.Name())
+
+				target, err := os.Readlink(filepath.Join(local, e.Name()))
+				if err != nil || target != filepath.Join(shared, e.Name()) {
+					t.Errorf("%s is %q (%v), want a link to the shared %s", e.Name(), target, err, e.Name())
+				}
+			}
+
+			if !slices.Equal(names, []string{"auth.json", "config.toml"}) {
+				t.Errorf("Codex's local home holds %v, want auth.json and config.toml", names)
+			}
+		})
 	}
 }
 

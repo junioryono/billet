@@ -623,12 +623,6 @@ type stackConfig struct {
 	writeAccess workspacectl.WriteAccess
 }
 
-// withNodeHomes gives the wire stack's node the home backends build makes over the
-// stack's deployment.
-func withNodeHomes(build func(t *testing.T, deployment string) map[string]node.HomeAttacher) stackOpt {
-	return func(c *stackConfig) { c.homes = build }
-}
-
 // nodeHomesOf is the node's home backends the stack's configuration builds, none
 // without one.
 func nodeHomesOf(t *testing.T, sc stackConfig, deployment string) map[string]node.HomeAttacher {

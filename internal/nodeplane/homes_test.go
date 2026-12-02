@@ -145,6 +145,10 @@ func TestADestroyNamingAHomeIsNeverHeldForIt(t *testing.T) {
 			t.Fatalf("a process at %d polled %+v, %t, %v, want the destroy", process.version, cmd, took, err)
 		}
 
+		if cmd.Workspace == nil || cmd.Workspace.Home == nil || cmd.Workspace.Home.Owner.User != 7 {
+			t.Errorf("a process at %d was not told the destroy's home: %+v", process.version, cmd.Workspace)
+		}
+
 		if err := p.Result("n1", process.incarnation, nodeapi.CommandResult{ID: cmd.ID, OK: true,
 			Workspace: &nodeapi.WorkspaceResult{Stopped: true}}); err != nil {
 			t.Fatalf("result: %v", err)

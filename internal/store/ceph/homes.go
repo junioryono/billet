@@ -331,6 +331,18 @@ func (h *Homes) provedKey(ctx context.Context, entity string, info subvolumeInfo
 
 // monitors reads the cluster's fsid and its monitors' msgr2 addresses, refusing a
 // monitor a guest could not reach.
+// Where is the cluster, volume and group this node's homes are in, by the cluster's own
+// fsid as its monitors answer it, never by the path of a configuration that could name
+// another cluster tomorrow.
+func (h *Homes) Where(ctx context.Context) (string, error) {
+	fsid, _, err := h.monitors(ctx)
+	if err != nil {
+		return "", err
+	}
+
+	return "cephfs " + fsid + " " + h.cfg.FS + "/" + h.cfg.Group, nil
+}
+
 func (h *Homes) monitors(ctx context.Context) (string, []netip.AddrPort, error) {
 	out, err := h.cmd(ctx, "mon", "dump")
 	if err != nil {
@@ -440,12 +452,21 @@ func (h *Homes) Revoke(ctx context.Context, owner agentauth.Owner, compute strin
 		return fmt.Errorf("ceph: remove the home %s's key: %w", name, err)
 	}
 
-	// ANY FAILURE OF THE EVICTION IS COULD-NOT-TELL. With no session it answers 0
+	// ANY OTHER FAILURE OF THE EVICTION IS COULD-NOT-TELL. With no session it answers 0
 	// (measured); ENOENT says the subvolume, group or volume was not found, which
-	// evicted nothing.
+	// evicted nothing, and is an answer only once the group is read and the subvolume
+	// is not in it: an owner's first start whose Ensure failed before the subvolume was
+	// made holds no session to evict, and its release would otherwise never be proved.
 	if _, err := h.cmd(ctx, "fs", "subvolume", "evict", h.cfg.FS, name, "--group_name", h.cfg.Group,
 		"--auth_id", entity); err != nil {
-		return fmt.Errorf("ceph: could not tell whether the home %s's sessions were evicted: %w", name, err)
+		if !exitedWith(err, exitENOENT) {
+			return fmt.Errorf("ceph: could not tell whether the home %s's sessions were evicted: %w", name, err)
+		}
+
+		if absentErr := h.subvolumeAbsent(ctx, name); absentErr != nil {
+			return fmt.Errorf("ceph: could not tell whether the home %s's sessions were evicted: %w", name,
+				errors.Join(err, absentErr))
+		}
 	}
 
 	// THE OUTPUT OF A KEY THAT IS STILL THERE CARRIES IT, and is dropped unread.
@@ -459,6 +480,25 @@ func (h *Homes) Revoke(ctx context.Context, owner agentauth.Owner, compute strin
 		return nil
 	default:
 		return fmt.Errorf("ceph: could not tell whether client.%s is gone: %w", entity, err)
+	}
+}
+
+// subvolumeAbsent is nil only on proof the home name is no subvolume of a group that
+// is there: the group read, and the subvolume's own read answering ENOENT.
+func (h *Homes) subvolumeAbsent(ctx context.Context, name string) error {
+	if _, err := h.cmd(ctx, "fs", "subvolumegroup", "getpath", h.cfg.FS, h.cfg.Group); err != nil {
+		return fmt.Errorf("the group %s in %s could not be read: %w", h.cfg.Group, h.cfg.FS, err)
+	}
+
+	_, err := h.cmd(ctx, "fs", "subvolume", "info", h.cfg.FS, name, "--group_name", h.cfg.Group)
+
+	switch {
+	case err == nil:
+		return fmt.Errorf("the home %s is there, and its eviction answered that it was not found", name)
+	case exitedWith(err, exitENOENT):
+		return nil
+	default:
+		return fmt.Errorf("the home %s could not be read: %w", name, err)
 	}
 }
 

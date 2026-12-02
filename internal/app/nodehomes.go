@@ -17,12 +17,10 @@ import (
 // subvolume before it is handed out, and revoked once that compute's VMM is gone.
 type cephHomes struct {
 	homes *ceph.Homes
-	// where is the cluster's configuration, the volume and the group the homes are in.
-	where string
 }
 
-// Where is the cluster, volume and group this node's homes are in.
-func (c cephHomes) Where() string { return c.where }
+// Where is the cluster, by its fsid, and the volume and group this node's homes are in.
+func (c cephHomes) Where(ctx context.Context) (string, error) { return c.homes.Where(ctx) }
 
 // Attach provisions the owner's home and the key compute mounts it with.
 func (c cephHomes) Attach(ctx context.Context, compute string, req agentauth.HomeRequest) (node.HomeAttachment,
@@ -50,7 +48,7 @@ func (c cephHomes) Detach(ctx context.Context, compute string, req agentauth.Hom
 // workspaces and can give none its home.
 func NodeHomes(cfg *config.Config, deployment string) (map[string]node.HomeAttacher, error) {
 	if cfg.Node == nil || cfg.Node.Ceph == nil || cfg.Node.Ceph.Homes == nil {
-		return nil, nil
+		return map[string]node.HomeAttacher{}, nil
 	}
 
 	homes, err := ceph.NewHomes(*cfg.Node.Ceph, deployment)
@@ -58,13 +56,7 @@ func NodeHomes(cfg *config.Config, deployment string) (map[string]node.HomeAttac
 		return nil, fmt.Errorf("node.ceph.homes: %w", err)
 	}
 
-	conf := cfg.Node.Ceph.ConfPath
-	if conf == "" {
-		conf = "the default ceph.conf"
-	}
-
-	return map[string]node.HomeAttacher{nodeapi.HomeBackendCephFS: cephHomes{homes: homes,
-		where: "cephfs " + cfg.Node.Ceph.Homes.FS + "/" + cfg.Node.Ceph.Homes.Group + " by " + conf}}, nil
+	return map[string]node.HomeAttacher{nodeapi.HomeBackendCephFS: cephHomes{homes: homes}}, nil
 }
 
 // NodeHomeRecords is the directory a node records each compute's home in, under its

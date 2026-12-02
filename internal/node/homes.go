@@ -27,9 +27,10 @@ type HomeAttacher interface {
 	// Detach ends what compute was given to its owner's home, once its VMM is proved
 	// gone: nil only on proof it is ended, or was never given.
 	Detach(ctx context.Context, compute string, req agentauth.HomeRequest) error
-	// Where says where this attacher's homes are (a cluster, a volume, a group), recorded
-	// with each attachment: a detach under another answer is could-not-tell.
-	Where() string
+	// Where says where this attacher's homes are, by the store's own identity (a
+	// cluster's fsid, a volume, a group), recorded with each attachment: a detach under
+	// another answer, or none, is could-not-tell.
+	Where(ctx context.Context) (string, error)
 }
 
 // HomeAttachment is a home attached for one compute.
@@ -76,9 +77,14 @@ func (r *Runner) attachHome(ctx context.Context, compute string, req agentauth.H
 		return HomeAttachment{}, err
 	}
 
+	where, err := a.Where(ctx)
+	if err != nil {
+		return HomeAttachment{}, fmt.Errorf("attach the owner's home: where its store is could not be told: %w", err)
+	}
+
 	// RECORDED BEFORE ANYTHING IS GIVEN, so whatever the attach does is let go of by
 	// what this record names, whatever a later destroy carries.
-	if err := r.recordHome(compute, req, a.Where()); err != nil {
+	if err := r.recordHome(compute, req, where); err != nil {
 		return HomeAttachment{}, fmt.Errorf("attach the owner's home: %w", err)
 	}
 

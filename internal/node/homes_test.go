@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -27,19 +28,30 @@ type recordingHomes struct {
 	detached  []string
 	attachErr error
 	detachErr error
-	// where is what Where answers; empty is "cephfs homes/billet".
-	where string
+	// where is what Where answers; empty is "cephfs homes/billet". whereErr fails it.
+	where    string
+	whereErr error
+	// records is the runner's record directory, which Attach finds its compute's record
+	// in, or notes unrecorded: what proves the record comes before anything is given.
+	records    string
+	unrecorded []string
+	// owners is the owner each detach was asked for.
+	owners []agentauth.Owner
 }
 
-func (h *recordingHomes) Where() string {
+func (h *recordingHomes) Where(context.Context) (string, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	if h.where == "" {
-		return "cephfs homes/billet"
+	if h.whereErr != nil {
+		return "", h.whereErr
 	}
 
-	return h.where
+	if h.where == "" {
+		return "cephfs homes/billet", nil
+	}
+
+	return h.where, nil
 }
 
 func (h *recordingHomes) Attach(_ context.Context, compute string, req agentauth.HomeRequest) (HomeAttachment,
@@ -47,6 +59,10 @@ func (h *recordingHomes) Attach(_ context.Context, compute string, req agentauth
 ) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+
+	if _, err := os.Stat(filepath.Join(h.records, compute+".json")); h.records == "" || err != nil {
+		h.unrecorded = append(h.unrecorded, compute)
+	}
 
 	if h.attachErr != nil {
 		return HomeAttachment{}, h.attachErr
@@ -74,6 +90,7 @@ func (h *recordingHomes) Detach(_ context.Context, compute string, req agentauth
 	}
 
 	h.detached = append(h.detached, compute+"/"+req.Backend)
+	h.owners = append(h.owners, req.Owner)
 
 	return nil
 }
@@ -112,6 +129,10 @@ func homesRunnerAt(t *testing.T, live map[string]*provider.Instance, homes *reco
 
 	opts := []Option{WithHomes(nil, records)}
 	if homes != nil {
+		homes.mu.Lock()
+		homes.records = records
+		homes.mu.Unlock()
+
 		opts = []Option{WithHomes(map[string]HomeAttacher{nodeapi.HomeBackendCephFS: homes}, records)}
 	}
 
@@ -291,7 +312,7 @@ func TestADestroyDetachesTheHomeOnceTheVMMIsGone(t *testing.T) {
 	homes.mu.Unlock()
 
 	res = r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceDestroy, cmd, false)
-	if res.OK || !strings.Contains(res.Error, "detach") {
+	if res.OK || res.Workspace.Stopped || !strings.Contains(res.Error, "detach") {
 		t.Errorf("a destroy whose detach failed answered %+v, want an error the plane asks again on", res)
 	}
 }
@@ -317,7 +338,7 @@ func TestADestroyLetsGoOfWhatItsRecordNames(t *testing.T) {
 		detached  []string
 	}{
 		"recorded, the destroy carries none":   {recorded: true, ok: true, detached: []string{compute + "/cephfs"}},
-		"recorded, carried as well":            {recorded: true, carries: true, ok: true, detached: []string{compute + "/cephfs"}},
+		"recorded, carried as another owner":   {recorded: true, carries: true, ok: true, detached: []string{compute + "/cephfs"}},
 		"recorded, its backend moved since":    {recorded: true, where: "cephfs other/billet"},
 		"recorded, no backend on this node":    {recorded: true, noBackend: true},
 		"never recorded, carried, no backend":  {carries: true, noBackend: true, ok: true},
@@ -347,7 +368,12 @@ func TestADestroyLetsGoOfWhatItsRecordNames(t *testing.T) {
 
 			cmd := destroy
 			if c.carries {
-				cmd.Home = aHomeDelivery().Home
+				// A HINT NAMING ANOTHER OWNER THAN THE RECORD: what is let go of is the record's.
+				cmd.Home = &nodeapi.HomeDelivery{Backend: nodeapi.HomeBackendCephFS,
+					Owner: nodeapi.HomeOwner{Org: 42, User: 7}}
+				if c.recorded {
+					cmd.Home.Owner = nodeapi.HomeOwner{Org: 43, User: 8}
+				}
 			}
 
 			res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceDestroy, cmd, false)
@@ -358,6 +384,16 @@ func TestADestroyLetsGoOfWhatItsRecordNames(t *testing.T) {
 			if homes != nil {
 				if _, detached := homes.seen(); !slices.Equal(detached, c.detached) {
 					t.Errorf("detached %v, want %v", detached, c.detached)
+				}
+
+				homes.mu.Lock()
+				owners := slices.Clone(homes.owners)
+				homes.mu.Unlock()
+
+				for _, o := range owners {
+					if o != req.Owner {
+						t.Errorf("detached the home of %+v, want %+v's, the owner it was given to", o, req.Owner)
+					}
 				}
 			}
 
@@ -392,8 +428,17 @@ func TestAStartRecordsItsHomeBeforeAttaching(t *testing.T) {
 		t.Fatalf("a start whose attach failed and was not let go of left no record (%v): its key could be lost", err)
 	}
 
-	if rec.Org != 42 || rec.User != 7 || rec.Backend != nodeapi.HomeBackendCephFS || rec.Where != "cephfs homes/billet" {
+	if rec.Org != 42 || rec.User != 7 || rec.Backend != nodeapi.HomeBackendCephFS || rec.Where != "cephfs homes/billet" ||
+		rec.Compute != cmd.Compute {
 		t.Errorf("the record is %+v", rec)
+	}
+
+	homes.mu.Lock()
+	unrecorded := slices.Clone(homes.unrecorded)
+	homes.mu.Unlock()
+
+	if len(unrecorded) != 0 {
+		t.Errorf("the attacher was asked for %v before the node had recorded it", unrecorded)
 	}
 }
 
@@ -466,6 +511,213 @@ func TestAHomeAndAnAgentsStartAreCheckedWhole(t *testing.T) {
 
 		if attached, _ := homes.seen(); len(attached) != 0 || len(host.specs()) != 0 {
 			t.Errorf("%s: attached %v and launched %d before refusing", name, attached, len(host.specs()))
+		}
+	}
+}
+
+// A START THAT FAILS WHILE ITS VMM MAY STILL RUN KEEPS ITS HOME: an instance found is what
+// an earlier attempt started, its guest may hold the mount, and its destroy lets go of it.
+func TestAFailedStartWhoseVMMMayRunKeepsItsHome(t *testing.T) {
+	t.Parallel()
+
+	cmd := aLaunch()
+	cmd.Deliveries = nodeapi.WorkspaceDeliveries{aHomeDelivery()}
+	name := provider.InstanceName(cmd.Compute)
+
+	homes := &recordingHomes{}
+	r, host := homesRunner(t, map[string]*provider.Instance{name: {ID: name, Name: name, Running: true}}, homes)
+	host.launchErr = errors.New("the checkout could not be attached")
+
+	res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, false)
+	if res.OK || res.Workspace.NothingStarted || res.Workspace.Stopped {
+		t.Fatalf("a failed start with its VMM there answered %+v", res)
+	}
+
+	if _, detached := homes.seen(); len(detached) != 0 {
+		t.Errorf("a home was let go of under a VMM that may still run: %v", detached)
+	}
+
+	if _, found, err := r.readHomeRecord(cmd.Compute); err != nil || !found {
+		t.Errorf("the record of a home a running VMM may hold is gone (%v)", err)
+	}
+}
+
+// A FAILED START WITH NO HOME ON ITS COMMAND STILL LETS GO OF AN EARLIER ATTEMPT'S: the
+// record decides, so homes turned off between two attempts leave no key behind.
+func TestAFailedStartLetsGoOfAnEarlierAttemptsHome(t *testing.T) {
+	t.Parallel()
+
+	cmd := aLaunch()
+	homes := &recordingHomes{}
+	r, host := homesRunner(t, nil, homes)
+
+	req := agentauth.HomeRequest{Backend: nodeapi.HomeBackendCephFS, Owner: agentauth.Owner{Org: 42, User: 7}}
+	if err := r.recordHome(cmd.Compute, req, "cephfs homes/billet"); err != nil {
+		t.Fatal(err)
+	}
+
+	host.launchErr = errors.New("the restore was refused")
+
+	res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, false)
+	if res.OK || !res.Workspace.NothingStarted {
+		t.Fatalf("a failed start answered %+v", res)
+	}
+
+	if _, detached := homes.seen(); !slices.Equal(detached, []string{cmd.Compute + "/cephfs"}) {
+		t.Errorf("an earlier attempt's home was let go of %v", detached)
+	}
+
+	if _, found, err := r.readHomeRecord(cmd.Compute); err != nil || found {
+		t.Errorf("the record outlived the release (%v)", err)
+	}
+}
+
+// A RESUME WHOSE HOME CANNOT BE ATTACHED IS ASKED AGAIN, never refused: a refused resume
+// sends its workspace to recovery.
+func TestAResumeWhoseHomeCannotBeAttachedIsAskedAgain(t *testing.T) {
+	t.Parallel()
+
+	cmd := aLaunch()
+	cmd.GenerationEvidence = &nodeapi.GenerationEvidence{}
+	cmd.Deliveries = nodeapi.WorkspaceDeliveries{aHomeDelivery()}
+
+	homes := &recordingHomes{attachErr: errors.New("the cluster did not answer")}
+	records := filepath.Join(t.TempDir(), "homes")
+	homes.records = records
+
+	host := &suspendingHost{launchingHost: &launchingHost{fakeProvider: &fakeProvider{kind: config.ProviderFirecracker,
+		live: map[string]*provider.Instance{}}}}
+	a, node := newAllocatorWithHost(t)
+	r := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, host, nil,
+		WithHomes(map[string]HomeAttacher{nodeapi.HomeBackendCephFS: homes}, records))
+
+	res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceResume, cmd, false)
+	if res.OK || !res.Workspace.NotAttempted || !strings.Contains(res.Error, "attach the owner's home") {
+		t.Errorf("a resume whose home could not be attached answered %+v (%s), want not attempted", res.Workspace,
+			res.Error)
+	}
+
+	if host.resumed != 0 {
+		t.Error("the backend was asked to resume without the home")
+	}
+}
+
+// A COMPUTE WHOSE VMM MAY RUN, ALREADY GIVEN ONE HOME, IS GIVEN NO OTHER: its record is
+// kept and the start is could-not-tell, since writing over it would forget what the first
+// gave. (With no VMM, the first is let go of and the start asked again.)
+func TestAComputeGivenAHomeIsGivenNoOther(t *testing.T) {
+	t.Parallel()
+
+	for label, c := range map[string]struct {
+		org   int64
+		where string
+		ok    bool
+	}{
+		"the same home again":         {org: 42, where: "cephfs homes/billet", ok: true},
+		"another owner's":             {org: 43, where: "cephfs homes/billet"},
+		"the same owner's, elsewhere": {org: 42, where: "cephfs other/billet"},
+	} {
+		t.Run(label, func(t *testing.T) {
+			t.Parallel()
+
+			cmd := aLaunch()
+			cmd.Deliveries = nodeapi.WorkspaceDeliveries{aHomeDelivery()}
+
+			name := provider.InstanceName(cmd.Compute)
+			homes := &recordingHomes{}
+			r, _ := homesRunner(t, map[string]*provider.Instance{name: {ID: name, Name: name, Running: true}}, homes)
+
+			first := agentauth.HomeRequest{Backend: nodeapi.HomeBackendCephFS, Owner: agentauth.Owner{Org: c.org, User: 7}}
+			if err := r.recordHome(cmd.Compute, first, c.where); err != nil {
+				t.Fatal(err)
+			}
+
+			res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, false)
+
+			if attached, _ := homes.seen(); (len(attached) == 1) != c.ok {
+				t.Errorf("attached %v, want attached %v (%+v)", attached, c.ok, res)
+			}
+
+			if c.ok {
+				return
+			}
+
+			rec, found, err := r.readHomeRecord(cmd.Compute)
+			if err != nil || !found || rec.Org != c.org || rec.Where != c.where {
+				t.Errorf("the first home's record became %+v, %v, %v", rec, found, err)
+			}
+
+			if res.OK || !strings.Contains(res.Error, "is let go of before another is given") {
+				t.Errorf("a start asking another home of a compute given one answered %+v", res)
+			}
+		})
+	}
+}
+
+// A STORE WHOSE IDENTITY CANNOT BE READ GIVES NOTHING: where its homes are is what every
+// record is checked against.
+func TestAStoreThatCannotSayWhereItIsGivesNothing(t *testing.T) {
+	t.Parallel()
+
+	cmd := aLaunch()
+	cmd.Deliveries = nodeapi.WorkspaceDeliveries{aHomeDelivery()}
+
+	homes := &recordingHomes{whereErr: errors.New("the monitors did not answer")}
+	r, _ := homesRunner(t, nil, homes)
+
+	res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, false)
+	if res.OK || !strings.Contains(res.Error, "could not be told") {
+		t.Errorf("a start whose store could not say where it is answered %+v", res)
+	}
+
+	if attached, _ := homes.seen(); len(attached) != 0 {
+		t.Errorf("a home was given by a store that could not say where it is: %v", attached)
+	}
+}
+
+// A HOME WHOSE VMM ENDED WITHOUT A DESTROY IS LET GO OF BY THE SWEEP, once the ledger no
+// longer charges its compute here and the provider's whole list does not name it; one
+// still charged, or still listed, is kept, and a ledger that cannot answer lets go of none.
+func TestTheSweepLetsGoOfAHomeNoComputeHolds(t *testing.T) {
+	t.Parallel()
+
+	gone, listed, charged := strings.Repeat("d", workspace.IDLength), strings.Repeat("e", workspace.IDLength),
+		strings.Repeat("f", workspace.IDLength)
+	name := provider.InstanceName(listed)
+	instances := []*provider.Instance{{ID: name, Name: name}}
+
+	homes := &recordingHomes{}
+	r, _ := homesRunner(t, nil, homes)
+
+	req := agentauth.HomeRequest{Backend: nodeapi.HomeBackendCephFS, Owner: agentauth.Owner{Org: 42, User: 7}}
+	for _, compute := range []string{gone, listed, charged} {
+		if err := r.recordHome(compute, req, "cephfs homes/billet"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ledger, ok := r.alloc.(workspaceLedger)
+	if !ok {
+		t.Fatalf("the runner's ledger is %T", r.alloc)
+	}
+
+	r.alloc = workspaceLedger{Allocator: ledger.Allocator, err: errors.New("the ledger did not answer")}
+	r.releaseUnchargedHomes(t.Context(), instances)
+
+	if _, detached := homes.seen(); len(detached) != 0 {
+		t.Fatalf("a sweep that could not read the ledger let go of %v", detached)
+	}
+
+	r.alloc = workspaceLedger{Allocator: ledger.Allocator, open: map[string]workspace.Kind{charged: workspace.KindWorkspace}}
+	r.releaseUnchargedHomes(t.Context(), instances)
+
+	if _, detached := homes.seen(); !slices.Equal(detached, []string{gone + "/cephfs"}) {
+		t.Errorf("the sweep let go of %v, want only the home no compute holds", detached)
+	}
+
+	for compute, want := range map[string]bool{gone: false, listed: true, charged: true} {
+		if _, found, err := r.readHomeRecord(compute); err != nil || found != want {
+			t.Errorf("%s's record is there: %v (%v), want %v", compute, found, err, want)
 		}
 	}
 }

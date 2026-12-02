@@ -138,8 +138,10 @@ func (r *Runner) WorkspaceCommand(
 		err = r.fingerprint(ctx, cmd, res.Workspace)
 	case nodeapi.CommandWorkspaceLaunch, nodeapi.CommandWorkspaceFork:
 		err = r.workspaceLaunch(ctx, kind, cmd, deliveries, home, res.Workspace)
+		err = errors.Join(err, r.releaseFailedHome(ctx, cmd.Compute, home, err, res.Workspace))
 	case nodeapi.CommandWorkspaceResume:
 		err = r.workspaceResume(ctx, cmd, deliveries, home, res.Workspace)
+		err = errors.Join(err, r.releaseFailedHome(ctx, cmd.Compute, home, err, res.Workspace))
 	case nodeapi.CommandWorkspaceSuspend:
 		err = r.workspaceSuspend(ctx, cmd, res.Workspace)
 	case nodeapi.CommandWorkspaceView:
@@ -468,7 +470,7 @@ func (r *Runner) fingerprint(ctx context.Context, cmd nodeapi.WorkspaceCommand, 
 // that names none, or one whose list does not compile, starts nothing. A workspace with a
 // home reaches its storage network too, by the mark the host's guard admits (#513).
 func workspaceSpec(name string, cmd nodeapi.WorkspaceCommand, deliveries provider.WorkspaceDeliveries,
-	home *HomeAttachment,
+	home HomeAttachment,
 ) (provider.Spec, error) {
 	if cmd.Network == nil {
 		return provider.Spec{}, errors.New("a workspace's command names its network, and this one names none")
@@ -479,7 +481,7 @@ func workspaceSpec(name string, cmd nodeapi.WorkspaceCommand, deliveries provide
 		return provider.Spec{}, fmt.Errorf("the workspace's egress list: %w", err)
 	}
 
-	if home != nil {
+	if home.Guest.Kind != "" {
 		guest := home.Guest
 		deliveries.Home = &guest
 
@@ -600,7 +602,7 @@ func (r *Runner) workspaceLaunch(
 	if err != nil {
 		r.answerFailedStart(ctx, host, name, cmd.Volume, out)
 
-		return errors.Join(err, r.homeNotAttached(ctx, cmd.Compute, home, out))
+		return r.homeNotAttached(ctx, cmd.Compute, home, err, out)
 	}
 
 	// ASKED EVEN OF ONE THAT RUNS, because a launch is idempotent by its instance name
@@ -610,7 +612,7 @@ func (r *Runner) workspaceLaunch(
 	if err != nil {
 		r.answerFailedStart(ctx, host, name, cmd.Volume, out)
 
-		return errors.Join(err, r.releaseFailedHome(ctx, cmd.Compute, home, out))
+		return err
 	}
 
 	launched, err := host.LaunchWorkspace(ctx, spec, cmd.Snapshot, providerSnapshotEvidence(*cmd.Golden))
@@ -618,8 +620,7 @@ func (r *Runner) workspaceLaunch(
 		out.Absent = errors.Is(err, provider.ErrGoldenAbsent)
 		r.answerFailedStart(ctx, host, name, cmd.Volume, out)
 
-		return errors.Join(fmt.Errorf("start workspace %s from golden snapshot %s: %w", cmd.Workspace, cmd.Snapshot, err),
-			r.releaseFailedHome(ctx, cmd.Compute, home, out))
+		return fmt.Errorf("start workspace %s from golden snapshot %s: %w", cmd.Workspace, cmd.Snapshot, err)
 	}
 
 	if launched != nil {
@@ -704,22 +705,21 @@ func (r *Runner) workspaceResume(ctx context.Context, cmd nodeapi.WorkspaceComma
 	if err != nil {
 		out.NothingStarted = true
 
-		return errors.Join(err, r.homeNotAttached(ctx, cmd.Compute, home, out))
+		return r.homeNotAttached(ctx, cmd.Compute, home, err, out)
 	}
 
 	spec, err := workspaceSpec(name, cmd, deliveries, attached)
 	if err != nil {
 		out.NothingStarted = true
 
-		return errors.Join(err, r.releaseFailedHome(ctx, cmd.Compute, home, out))
+		return err
 	}
 
 	if _, err := host.ResumeWorkspace(ctx, spec,
 		providerGenerationEvidence(*cmd.GenerationEvidence)); err != nil {
 		out.NothingStarted = r.nothingStarted(ctx, name)
 
-		return errors.Join(fmt.Errorf("resume workspace %s: %w", cmd.Workspace, err),
-			r.releaseFailedHome(ctx, cmd.Compute, home, out))
+		return fmt.Errorf("resume workspace %s: %w", cmd.Workspace, err)
 	}
 
 	return nil
@@ -807,7 +807,7 @@ func (r *Runner) workspaceDestroy(ctx context.Context, cmd nodeapi.WorkspaceComm
 		out.Stopped = true
 		r.browsers.forget(cmd.Compute)
 
-		return r.detachHome(ctx, cmd)
+		return r.detachHome(ctx, cmd, out)
 	}
 
 	teardown, err := r.provider.Destroy(ctx, inst.ID)
@@ -822,7 +822,7 @@ func (r *Runner) workspaceDestroy(ctx context.Context, cmd nodeapi.WorkspaceComm
 	if out.Stopped {
 		r.browsers.forget(cmd.Compute)
 
-		return r.detachHome(ctx, cmd)
+		return r.detachHome(ctx, cmd, out)
 	}
 
 	return nil
@@ -833,7 +833,7 @@ func (r *Runner) workspaceDestroy(ctx context.Context, cmd nodeapi.WorkspaceComm
 // DESTROY ANSWERED: a detach that fails answers the destroy as an error, so the plane
 // asks again, finds the VMM gone, and detaches again, and the compute stays charged
 // until its home is let go of, the obligation being the compute's.
-func (r *Runner) detachHome(ctx context.Context, cmd nodeapi.WorkspaceCommand) error {
+func (r *Runner) detachHome(ctx context.Context, cmd nodeapi.WorkspaceCommand, out *nodeapi.WorkspaceResult) error {
 	var hint *agentauth.HomeRequest
 
 	if cmd.Home != nil {
@@ -845,18 +845,27 @@ func (r *Runner) detachHome(ctx context.Context, cmd nodeapi.WorkspaceCommand) e
 		hint = &req
 	}
 
-	return r.releaseHome(ctx, cmd.Compute, hint)
+	// NOT STOPPED UNTIL ITS HOME IS LET GO OF: an answer read without its OK would
+	// otherwise release the compute's charge with its key still live.
+	if err := r.releaseHome(ctx, cmd.Compute, hint); err != nil {
+		out.Stopped = false
+
+		return err
+	}
+
+	return nil
 }
 
 // homeNotAttached answers a start whose home could not be attached: what the attach
 // may have given is let go of, and a start that then provably started nothing is
 // answered not attempted, so the plane asks it again rather than refuse it. A cluster
 // that did not answer for a moment would otherwise end a new workspace (a refused
-// create is destroyed) or send a resumed one to recovery.
-func (r *Runner) homeNotAttached(ctx context.Context, compute string, home *agentauth.HomeRequest,
+// create is destroyed) or send a resumed one to recovery. One whose VMM is gone and whose
+// checkout may hold its guest's writes is still answered stopped, which is recovery's.
+func (r *Runner) homeNotAttached(ctx context.Context, compute string, home *agentauth.HomeRequest, failed error,
 	out *nodeapi.WorkspaceResult,
 ) error {
-	err := r.releaseFailedHome(ctx, compute, home, out)
+	err := errors.Join(failed, r.releaseFailedHome(ctx, compute, home, failed, out))
 
 	if out.NothingStarted {
 		out.NothingStarted, out.NotAttempted = false, true
@@ -866,15 +875,18 @@ func (r *Runner) homeNotAttached(ctx context.Context, compute string, home *agen
 }
 
 // releaseFailedHome lets go of what a failed start's compute was given to its owner's
-// home, once the start is answered as one that left no VMM: the plane then records the
-// compute refused or gone and never sends it a destroy, so this is the one moment its key
-// is revoked. A home that cannot be let go of answers the start as could-not-tell, so the
-// plane asks again, rather than leave a key no destroy will ever name. A start whose VMM
-// may still run keeps its key, which its destroy revokes.
-func (r *Runner) releaseFailedHome(ctx context.Context, compute string, home *agentauth.HomeRequest,
+// home, once the start (failed) is answered as one that left no VMM: the plane then
+// records the compute refused or gone and never sends it a destroy, so this is the one
+// moment its key is revoked. Asked at the one exit of every start, and with or without a
+// home on the command, since an earlier attempt's record decides. A home that cannot be
+// let go of answers the start as could-not-tell, so the plane asks again, rather than
+// leave a key no destroy will ever name. A start whose VMM may still run keeps its key,
+// which its destroy revokes; one not attempted asks nothing, since an earlier attempt's
+// VMM may run.
+func (r *Runner) releaseFailedHome(ctx context.Context, compute string, home *agentauth.HomeRequest, failed error,
 	out *nodeapi.WorkspaceResult,
 ) error {
-	if home == nil || (!out.NothingStarted && !out.Stopped) {
+	if failed == nil || out.NotAttempted || (!out.NothingStarted && !out.Stopped) {
 		return nil
 	}
 
@@ -1079,21 +1091,16 @@ func (r *Runner) checkStart(kind nodeapi.CommandKind, cmd nodeapi.WorkspaceComma
 	return nil
 }
 
-// attachStartHome attaches a start's home for compute, or answers nil for a start
-// carrying none.
-func (r *Runner) attachStartHome(ctx context.Context, compute string, home *agentauth.HomeRequest) (*HomeAttachment,
+// attachStartHome attaches a start's home for compute, or answers the zero attachment,
+// no home, for a start carrying none.
+func (r *Runner) attachStartHome(ctx context.Context, compute string, home *agentauth.HomeRequest) (HomeAttachment,
 	error,
 ) {
 	if home == nil {
-		return nil, nil
+		return HomeAttachment{}, nil
 	}
 
-	att, err := r.attachHome(ctx, compute, *home)
-	if err != nil {
-		return nil, err
-	}
-
-	return &att, nil
+	return r.attachHome(ctx, compute, *home)
 }
 
 // workspaceDeliver hands a running workspace's guest its renewed repository token

@@ -184,7 +184,7 @@ func TestAHomeAndAnAgentsStartAreTakenOnlyOnTheirWire(t *testing.T) {
 		"a name": {cmd: nodeapi.Command{Kind: nodeapi.CommandWorkspaceLaunch,
 			Workspace: &nodeapi.WorkspaceCommand{Compute: compute, Name: "feature-x"}}},
 		"a conversation": {cmd: nodeapi.Command{Kind: nodeapi.CommandWorkspaceLaunch,
-			Workspace: &nodeapi.WorkspaceCommand{Compute: compute, Name: "feature-x",
+			Workspace: &nodeapi.WorkspaceCommand{Compute: compute,
 				AgentConversation: "550e8400-e29b-41d4-a716-446655440000"}}},
 		"a destroy's home": {cmd: nodeapi.Command{Kind: nodeapi.CommandWorkspaceDestroy,
 			Workspace: &nodeapi.WorkspaceCommand{Compute: compute, Home: home}}, olderTook: true},
@@ -204,7 +204,9 @@ func TestAHomeAndAnAgentsStartAreTakenOnlyOnTheirWire(t *testing.T) {
 		}
 
 		current := &workspaceCompute{}
-		if execute(t.Context(), current, c.cmd, false, nodeapi.VersionHomes); len(current.asked) != 1 {
+		execute(t.Context(), current, c.cmd, false, nodeapi.VersionHomes)
+
+		if len(current.asked) != 1 {
 			t.Errorf("%s on wire %d did not reach the runtime", label, nodeapi.VersionHomes)
 		}
 	}

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	iofs "io/fs"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -24,6 +25,7 @@ import (
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/durablefile"
 	"github.com/junioryono/billet/internal/guestsecrets"
+	"github.com/junioryono/billet/internal/regularfile"
 )
 
 // THE WORKSPACE'S CODING AGENT (#1151, ADR-017). The image carries it only where its
@@ -122,6 +124,48 @@ func (c agentStartConfig) check() error {
 	return nil
 }
 
+// THE AGENTS' LAYOUT (ruled 2026-12-02 on l9-ab's measurements at 80 ms round trip,
+// 1% loss, Claude Code 2.1.334, Codex 0.173.0). Claude's configuration directory is the
+// shared home's claude/, whole: a split by links broke three ways (a linked
+// settings.json is refused, a refresh renames over a linked .credentials.json, and the
+// locks go per VM), and the whole directory costs 7-9 s once at start. Codex's is the
+// workspace's own (~/.codex on the VM's disk), with auth.json and config.toml links into
+// the shared home's codex/: its seven SQLite databases take a lock per transaction, a
+// round trip to the MDS each (codex exec 101 s on the home, 4 s local), and it resolves a
+// linked auth.json and writes beside the target (storage_file.rs resolve_auth_file,
+// rust-v0.173.0, read), so a refresh keeps the link. Its sessions stay the VM's, and so
+// does auth.lock, so a refresh relies on Codex's compare-and-save and reload on a 401
+// (read from its source, not measured).
+
+// agentPrelude runs as the workspace's account before the agent's tmux: umask 077, and,
+// with a home ($1 the shared codex/, $2 the local CODEX_HOME), Codex's local home made
+// and its two shared files linked into it. As the account, never root, so nothing the
+// account made in its own home turns a link root's.
+const agentPrelude = `umask 077 || exit 1
+shared=$1 codex=$2
+shift 2
+if [ -n "$shared" ]; then
+	mkdir -p -- "$codex" || exit 1
+	for f in auth.json config.toml; do
+		ln -sfn -- "$shared/$f" "$codex/$f" || exit 1
+	done
+fi
+exec "$@"`
+
+// codexShared is the shared home's codex/ directory, empty without a home.
+func (c agentStartConfig) codexShared() string {
+	if !c.home {
+		return ""
+	}
+
+	return filepath.Join(agentauth.HomeMount, agentauth.HomeCodexDir)
+}
+
+// codexHome is Codex's own home in the workspace, on the VM's disk.
+func (c agentStartConfig) codexHome(account agentUser) string {
+	return filepath.Join(account.home, ".codex")
+}
+
 // socket is the agent's own tmux server's socket, which its owner attaches with
 // `tmux -S /run/billet/agent/tmux.sock attach -t billet-agent`.
 func (c agentStartConfig) socket() string { return filepath.Join(c.state, "tmux.sock") }
@@ -139,7 +183,8 @@ func (c agentStartConfig) argv() []string {
 }
 
 // agentRequest is what the guest's agent asks a start for, written by root to a file of
-// root's (defaultAgentRequest) for the unit that runs the start: no secret is in it.
+// root's (/run/billet/agent-start.json, the unit's --request) for the unit that runs the
+// start: no secret is in it.
 type agentRequest struct {
 	Checkout     string `json:"checkout"`
 	Name         string `json:"name"`
@@ -147,29 +192,21 @@ type agentRequest struct {
 	Home         bool   `json:"home,omitempty"`
 }
 
-// defaultAgentRequest is where the guest's agent writes a start's request: in root's
-// /run/billet, never the agent's own state directory, which its account owns.
-const defaultAgentRequest = "/run/billet/agent-start.json"
-
 // maxAgentRequest bounds a request's file.
 const maxAgentRequest = 8 << 10
 
 // readAgentRequest reads a start's request into c, refusing a file that is not root's
 // alone or not one request.
 func readAgentRequest(path string, c *agentStartConfig) error {
-	f, err := os.Open(path) //nolint:gosec // G304: the request's fixed path, root's.
+	// A REGULAR FILE, NO LINK FOLLOWED, opened without waiting on a FIFO.
+	f, st, err := regularfile.Open(path, regularfile.Options{NoFollow: true})
 	if err != nil {
 		return fmt.Errorf("read the agent's start request: %w", err)
 	}
 	defer f.Close()
 
-	st, err := f.Stat()
-	if err != nil {
-		return fmt.Errorf("read the agent's start request: %w", err)
-	}
-
-	if sys, ok := st.Sys().(*syscall.Stat_t); !ok || sys.Uid != 0 || st.Mode().Perm()&0o022 != 0 ||
-		!st.Mode().IsRegular() {
+	sys, ok := st.Sys().(*syscall.Stat_t)
+	if !ok || !requestIsRoots(sys.Uid, st.Mode()) {
 		return fmt.Errorf("the agent's start request %s is not a file root alone may write", path)
 	}
 
@@ -178,18 +215,33 @@ func readAgentRequest(path string, c *agentStartConfig) error {
 		return fmt.Errorf("read the agent's start request: %w", errors.Join(err, errors.New("it is too large")))
 	}
 
-	var req agentRequest
-
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-
-	if err := dec.Decode(&req); err != nil {
-		return errors.New("the agent's start request is not one")
+	req, err := parseAgentRequest(raw)
+	if err != nil {
+		return err
 	}
 
 	c.checkout, c.name, c.conversation, c.home = req.Checkout, req.Name, req.Conversation, req.Home
 
 	return nil
+}
+
+// requestIsRoots reports whether a request file of uid and mode is root's alone to write.
+func requestIsRoots(uid uint32, mode iofs.FileMode) bool {
+	return uid == 0 && mode.IsRegular() && mode.Perm()&0o022 == 0
+}
+
+// parseAgentRequest is one request, of known fields, and nothing after it.
+func parseAgentRequest(raw []byte) (agentRequest, error) {
+	var req agentRequest
+
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+
+	if err := dec.Decode(&req); err != nil || dec.Decode(new(json.RawMessage)) != io.EOF {
+		return agentRequest{}, errors.New("the agent's start request is not one")
+	}
+
+	return req, nil
 }
 
 // agentStart is `billet guest agent start`, run as root once the workspace's checkout,
@@ -271,10 +323,9 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 	// A TMUX SERVER OF ITS OWN, on a socket in the agent's state directory: a server the
 	// owner started from the terminal on the account's default socket would otherwise take
 	// the session, and give the agent that server's environment and umask, not this one's.
-	shellArgs := append([]string{"-c", `umask 077 && exec "$@"`, "billet-agent", c.tmux, "-S", c.socket(),
-		"new-session", "-d", "-s", agentSession, "-c", c.checkout, "--"}, c.argv()...)
+	shellArgs := append([]string{"-c", agentPrelude, "billet-agent", c.codexShared(), c.codexHome(account), c.tmux,
+		"-S", c.socket(), "new-session", "-d", "-s", agentSession, "-c", c.checkout, "--"}, c.argv()...)
 
-	//nolint:gosec // G204: the image's own shell and tmux, and the agent's argv validated above.
 	cmd := exec.CommandContext(ctx, "/bin/sh", shellArgs...)
 	cmd.Dir = c.checkout
 	cmd.Env = environment
@@ -303,12 +354,12 @@ func agentRunning(ctx context.Context, c agentStartConfig, account agentUser, en
 
 	err := cmd.Run()
 
-	var exit *exec.ExitError
+	exit, isExit := errors.AsType[*exec.ExitError](err)
 
 	switch {
 	case err == nil:
 		return true, nil
-	case errors.As(err, &exit) && exit.ExitCode() == 1:
+	case isExit && exit.ExitCode() == 1:
 		return false, nil
 	default:
 		return false, fmt.Errorf("could not tell whether the agent's session is running: %w", err)
@@ -323,7 +374,7 @@ type agentUser struct {
 }
 
 func (u agentUser) credential() *syscall.Credential {
-	return &syscall.Credential{Uid: uint32(u.uid), Gid: uint32(u.gid), Groups: u.groups} //nolint:gosec // G115: ids read back as positive and below 2^31.
+	return &syscall.Credential{Uid: uint32(u.uid), Gid: uint32(u.gid), Groups: u.groups}
 }
 
 // agentAccount reads the account the agent runs as, refusing root's.
@@ -409,7 +460,7 @@ func agentEnvironment(c agentStartConfig, account agentUser) ([]string, error) {
 	if c.home {
 		environment = append(environment,
 			"CLAUDE_CONFIG_DIR="+filepath.Join(agentauth.HomeMount, agentauth.HomeClaudeDir),
-			"CODEX_HOME="+filepath.Join(agentauth.HomeMount, agentauth.HomeCodexDir))
+			"CODEX_HOME="+c.codexHome(account))
 	}
 
 	return environment, nil

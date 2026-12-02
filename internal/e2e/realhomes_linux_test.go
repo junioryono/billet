@@ -422,12 +422,31 @@ func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.
 		}
 	}
 
-	// THE CODING AGENT STARTED IN A, in tmux, where the image carries it.
-	if out, status := shells["home-a"].run(t, "command -v claude && tmux has-session -t billet-agent && "+
-		"tmux capture-pane -p -t billet-agent | head -20"); status == "0" {
-		t.Logf("home-a's coding agent runs:\n%s", out)
+	// THE CODING AGENT STARTED IN A, where the image carries it: its session on its own tmux
+	// server, from its own unit, alive after the guest's agent has exited, its configuration
+	// in the home.
+	if _, status := shells["home-a"].run(t, "test -f /usr/local/bin/claude && test -x /usr/local/bin/claude"); status != "0" {
+		t.Log("the golden carries no claude-code component, so no coding agent is asked of it")
 	} else {
-		t.Logf("home-a's coding agent is not running (%s): %s", status, out)
+		const session = "tmux -S /run/billet/agent/tmux.sock"
+
+		waitUntilWithin(t, 2*time.Minute, "home-a's coding agent to run in its own tmux session", func() bool {
+			_, status := shells["home-a"].run(t, "sudo "+session+" has-session -t =billet-agent")
+
+			return status == "0"
+		})
+
+		if out, status := shells["home-a"].run(t, "systemctl is-active billet-guest-coding-agent.service"); strings.TrimSpace(out) != "active" {
+			t.Errorf("the coding agent's unit is not active (%s): %s", status, out)
+		}
+
+		if out, status := shells["home-a"].run(t, "sudo cat /proc/$(sudo "+session+" list-panes -t =billet-agent -F '#{pane_pid}')/environ | tr '\\0' '\\n' "+
+			"| grep -x CLAUDE_CONFIG_DIR=/var/lib/billet/home/claude"); status != "0" {
+			t.Errorf("home-a's coding agent does not keep its configuration in the home (%s): %s", status, out)
+		}
+
+		out, _ := shells["home-a"].run(t, "sudo "+session+" capture-pane -p -t =billet-agent | head -20")
+		t.Logf("home-a's coding agent runs:\n%s", out)
 	}
 
 	// DESTROYING A REVOKES A'S COMPUTE'S KEY AND NOTHING ELSE: A2's mount still writes.
@@ -483,4 +502,10 @@ func homeDataPool(t *testing.T, _ *ceph.Homes) string {
 	}
 
 	return pool
+}
+
+// withNodeHomes gives the wire stack's node the home backends build makes over the
+// stack's deployment.
+func withNodeHomes(build func(t *testing.T, deployment string) map[string]node.HomeAttacher) stackOpt {
+	return func(c *stackConfig) { c.homes = build }
 }

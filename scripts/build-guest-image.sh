@@ -3477,13 +3477,10 @@ UNIT
 # billet: a workspace's coding agents keep their configuration in the owner's home (#513).
 # Only for the account the home is given to (-O), and only on the mounted home: a
 # directory of the guest's own disk is never where a sign-in goes.
-if mountpoint -q /var/lib/billet/home 2>/dev/null; then
-	if [ -O /var/lib/billet/home/claude ]; then
-		export CLAUDE_CONFIG_DIR=/var/lib/billet/home/claude
-	fi
-	if [ -O /var/lib/billet/home/codex ]; then
-		export CODEX_HOME=/var/lib/billet/home/codex
-	fi
+# Codex keeps its own home on the VM's disk, its default ~/.codex, whose auth.json and
+# config.toml the agent's start links into the shared home's codex/.
+if mountpoint -q /var/lib/billet/home 2>/dev/null && [ -O /var/lib/billet/home/claude ]; then
+	export CLAUDE_CONFIG_DIR=/var/lib/billet/home/claude
 fi
 PROFILE
 
