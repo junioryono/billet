@@ -246,24 +246,45 @@ func TestAQuotasRefusalSaysWhich(t *testing.T) {
 	}
 }
 
-// THE DOCUMENT OFFERS AN APPLICATION'S ROUTE ONLY THE BEARER SCHEME, since a
-// person's session is refused there, and every other route both.
-func TestTheApplicationsRouteOffersOnlyTheBearerScheme(t *testing.T) {
+// THE DOCUMENT OFFERS AN APPLICATION'S ROUTE ONLY AN APPLICATION'S KEY (#1124),
+// since a person's session or token is refused there, and every other route a
+// person's credentials; the person's bearer scheme names no application key.
+func TestTheApplicationsRouteOffersOnlyAnApplicationsKey(t *testing.T) {
 	t.Parallel()
 
 	var doc struct {
 		Paths map[string]map[string]struct {
 			Security []map[string][]string `json:"security"`
 		} `json:"paths"`
+		Components struct {
+			SecuritySchemes map[string]struct {
+				Type, Scheme, Description string
+			} `json:"securitySchemes"`
+		} `json:"components"`
+		Security []map[string][]string `json:"security"`
 	}
 	if err := json.Unmarshal(schema(t), &doc); err != nil {
 		t.Fatal(err)
 	}
 	got := doc.Paths["/api/v1/application"]["get"].Security
-	if len(got) != 1 || len(got[0]) != 1 || got[0]["bearer"] == nil {
-		t.Errorf("GET /api/v1/application offers %v; want the bearer scheme alone", got)
+	if len(got) != 1 || len(got[0]) != 1 || got[0]["applicationKey"] == nil {
+		t.Errorf("GET /api/v1/application offers %v; want the applicationKey scheme alone", got)
+	}
+	schemes := doc.Components.SecuritySchemes
+	if key := schemes["applicationKey"]; key.Type != "http" || key.Scheme != "bearer" ||
+		!strings.Contains(key.Description, "bak_") {
+		t.Errorf("the applicationKey scheme is %+v", key)
+	}
+	if strings.Contains(schemes["bearer"].Description, "bak_") {
+		t.Errorf("the person's bearer scheme still names an application's key: %q", schemes["bearer"].Description)
 	}
 	if s := doc.Paths["/api/v1/jobs"]["get"].Security; s != nil {
 		t.Errorf("GET /api/v1/jobs overrides the document's schemes with %v", s)
+	}
+	// A PERSON'S ROUTES ARE OFFERED A PERSON'S CREDENTIALS ALONE: the document's
+	// alternatives are the session and the person's bearer, never a key.
+	if got, err := json.Marshal(doc.Security); err != nil || string(got) != `[{"session":[]},{"bearer":[]}]` {
+		t.Errorf("the document offers %s, %v; want the session, then the person's bearer, and nothing anonymous",
+			got, err)
 	}
 }

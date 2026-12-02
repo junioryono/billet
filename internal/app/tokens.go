@@ -44,10 +44,58 @@ func NewBrokerClient(cfg *config.Config) (*tokenbroker.Client, error) {
 	}), nil
 }
 
-// TargetTokens is where a deployment taking its tokens from a broker gets one
+// targetTokens is where a deployment taking its tokens from a broker gets one
 // target's, on the client it was handed.
-func TargetTokens(client *tokenbroker.Client, target config.GitHubTarget) github.TokenSource {
+func targetTokens(client *tokenbroker.Client, target config.GitHubTarget) github.TokenSource {
 	return client.Tokens(GitHubTargetOf(target), target.AppID, target.InstallationID)
+}
+
+// TargetCredential is how one target authenticates to GitHub: the one choice of
+// a broker's tokens, a repository target's tokens minted on the App key and
+// narrowed to its repository, or an organisation target's App key (#1116). Every
+// GitHub client of a target takes it from TargetCredentialOf, so the scale-set
+// client, the job records, `billet check` and an application's owner proof all
+// authenticate as one another.
+type TargetCredential struct {
+	// Key is the App key, set only for an organisation target on a deployment
+	// holding its key: a client that mints with the App's own JWT takes it. Its
+	// type redacts it wherever the credential is printed.
+	Key github.AppKey
+	// Tokens is the target's installation tokens, always set: the broker's, or
+	// minted on the key and narrowed by KeyTokenScope. A client that takes Key when
+	// it is set takes these otherwise.
+	Tokens github.TokenSource
+}
+
+// TargetCredentialOf is target's credential under cfg: the broker's tokens when
+// the deployment takes its tokens from one, and otherwise its App key's.
+func TargetCredentialOf(ctx context.Context, cfg *config.Config, target config.GitHubTarget,
+) (TargetCredential, error) {
+	if cfg.Server != nil && cfg.Server.TokenBroker != nil {
+		broker, err := NewBrokerClient(cfg)
+		if err != nil {
+			return TargetCredential{}, fmt.Errorf("target %s: %w", target.Name, err)
+		}
+
+		return TargetCredential{Tokens: targetTokens(broker, target)}, nil
+	}
+
+	key, err := ResolveAppKey(ctx, cfg, target)
+	if err != nil {
+		return TargetCredential{}, fmt.Errorf("target %s: %w", target.Name, err)
+	}
+
+	tokens := github.NewAppKeyTokens(GitHubAPIBase, target.AppID, target.InstallationID, key,
+		KeyTokenScope(cfg, target))
+
+	// A REPOSITORY TARGET'S TOKENS ARE BILLET'S OWN, NARROWED TO ITS REPOSITORY: one
+	// App may be installed on several of its owner's repositories, other targets'
+	// among them, so a client is handed the source and never the key.
+	if target.IsRepository() {
+		return TargetCredential{Tokens: tokens}, nil
+	}
+
+	return TargetCredential{Key: key, Tokens: tokens}, nil
 }
 
 // Broker connection limits, generous for one host's deployments: a control plane asks

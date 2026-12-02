@@ -15,31 +15,20 @@ import (
 // on the deployment's App key, or on the tokens its broker mints.
 func checkPolicyClient(ctx context.Context, cfg *config.Config, target config.GitHubTarget,
 ) (github.RunnerGroupPolicyClient, error) {
-	if cfg.Server != nil && cfg.Server.TokenBroker != nil {
-		broker, err := app.NewBrokerClient(cfg)
-		if err != nil {
-			return nil, err
-		}
-
-		return github.NewRunnerGroupPolicyClientWith(app.GitHubAPIBase, app.GitHubTargetOf(target), target.AppID,
-			target.InstallationID, app.TargetTokens(broker, target)), nil
-	}
-
-	key, err := app.ResolveAppKey(ctx, cfg, target)
+	cred, err := app.TargetCredentialOf(ctx, cfg, target)
 	if err != nil {
 		return nil, err
 	}
 
-	// A REPOSITORY TARGET ASKS WITH THE TOKENS THE CONTROL PLANE MINTS FOR IT, so
-	// what the check proves is what the server will hold.
-	if target.IsRepository() {
+	// A BROKER'S OR A REPOSITORY TARGET'S CHECK ASKS WITH THE TOKENS THE CONTROL
+	// PLANE MINTS FOR IT, so what the check proves is what the server will hold.
+	if cred.Key == nil {
 		return github.NewRunnerGroupPolicyClientWith(app.GitHubAPIBase, app.GitHubTargetOf(target), target.AppID,
-			target.InstallationID, github.NewAppKeyTokens(app.GitHubAPIBase, target.AppID, target.InstallationID,
-				key, app.KeyTokenScope(cfg, target))), nil
+			target.InstallationID, cred.Tokens), nil
 	}
 
 	return github.NewRunnerGroupPolicyClientAt(app.GitHubAPIBase, app.GitHubTargetOf(target), target.AppID,
-		target.InstallationID, key), nil
+		target.InstallationID, cred.Key), nil
 }
 
 // checkBrokerTokens is the check's GitHub line for a deployment holding no key: the
@@ -57,12 +46,12 @@ func checkBrokerTokens(ctx context.Context, env cli.Env, cfg *config.Config, tar
 		return githubSkipped, nil
 	}
 
-	broker, err := app.NewBrokerClient(cfg)
+	cred, err := app.TargetCredentialOf(ctx, cfg, target)
 	if err != nil {
 		return githubFailed, err
 	}
 
-	token, err := app.TargetTokens(broker, target).InstallationToken(ctx)
+	token, err := cred.Tokens.InstallationToken(ctx)
 
 	switch {
 	case err == nil:
@@ -104,12 +93,12 @@ func checkBrokerTokens(ctx context.Context, env cli.Env, cfg *config.Config, tar
 
 // brokerAccessNote is gitHubAccessNote's paragraph for a target with no key here.
 func brokerAccessNote(ctx context.Context, cfg *config.Config, target config.GitHubTarget) string {
-	broker, err := app.NewBrokerClient(cfg)
+	cred, err := app.TargetCredentialOf(ctx, cfg, target)
 	if err != nil {
 		return fmt.Sprintf("billet could not reach this host's token broker to find out why: %v", err)
 	}
 
-	_, err = app.TargetTokens(broker, target).InstallationToken(ctx)
+	_, err = cred.Tokens.InstallationToken(ctx)
 
 	switch {
 	case err == nil || ctx.Err() != nil:

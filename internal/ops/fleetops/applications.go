@@ -24,10 +24,13 @@ import (
 
 // The bounds of what `billet applications` lists.
 const (
-	applicationsListed = 1000
-	keysListed         = 200
-	eventsShown        = 20
+	keysListed  = 200
+	eventsShown = 20
 )
+
+// applicationsListed is a page of `billet applications list`; a variable only so
+// a sequential test can fill a page without a thousand applications.
+var applicationsListed = 1000
 
 // maxKeyExpiry bounds a key's --expires-in.
 const maxKeyExpiry = 5 * 365 * 24 * time.Hour
@@ -266,6 +269,7 @@ func cmdApplicationsList(ctx context.Context, env cli.Env, args []string) error 
 	fs := cli.NewFlagSet("billet applications list", env.Stdout)
 	cfgPath := cli.AddConfigFlag(fs)
 	asJSON := fs.Bool("json", false, "print the applications as one JSON array")
+	after := fs.String("after", "", "list the page after this cursor, as a full page names it")
 	if err := cli.Parse(fs, args); err != nil {
 		return err
 	}
@@ -276,9 +280,27 @@ func cmdApplicationsList(ctx context.Context, env cli.Env, args []string) error 
 	}
 	defer closeDB()
 
-	apps, err := a.Applications(ctx, applicationsListed)
+	// A PAGE BEGINS AT THE PLACE THE LAST ONE ENDED (#1113), carried whole in the
+	// cursor that page printed, never looked up again: an application removed since
+	// would otherwise move the place, and the standing ones after it be skipped.
+	var cursor *alloc.ApplicationCursor
+	afterGiven := false
+	fs.Visit(func(f *flag.Flag) { afterGiven = afterGiven || f.Name == "after" })
+	if afterGiven {
+		at, err := parseApplicationCursor(*after)
+		if err != nil {
+			return err
+		}
+		cursor = &at
+	}
+
+	apps, err := a.ApplicationsAfter(ctx, cursor, applicationsListed)
 	if err != nil {
 		return err
+	}
+	more := ""
+	if len(apps) == applicationsListed {
+		more = applicationCursorText(alloc.CursorAfter(&apps[len(apps)-1]))
 	}
 
 	if *asJSON {
@@ -287,15 +309,20 @@ func cmdApplicationsList(ctx context.Context, env cli.Env, args []string) error 
 			out = append(out, applicationOut(&apps[i]))
 		}
 
-		if len(apps) == applicationsListed {
-			fmt.Fprintf(env.Stderr, "billet applications list: the first %d, standing ones first; there may be more\n",
-				applicationsListed)
+		if more != "" {
+			fmt.Fprintf(env.Stderr, "billet applications list: %d listed, standing ones first; there may be more: "+
+				"list them with --after %s\n", applicationsListed, more)
 		}
 
 		return printJSON(env, "applications", out)
 	}
 
-	if len(apps) == 0 {
+	switch {
+	case len(apps) == 0 && cursor != nil:
+		fmt.Fprintln(env.Stdout, "No more applications follow.")
+
+		return nil
+	case len(apps) == 0:
 		fmt.Fprintln(env.Stdout, "No application is registered.")
 
 		return nil
@@ -313,11 +340,36 @@ func cmdApplicationsList(ctx context.Context, env cli.Env, args []string) error 
 			strconv.Quote(ap.Name), strconv.Quote(ap.Owner.Login), ap.Quotas.Contexts, ap.Quotas.ConcurrentSessions,
 			ap.Quotas.SessionsPerMinute)
 	}
-	if len(apps) == applicationsListed {
-		fmt.Fprintf(env.Stdout, "(the first %d, standing ones first; there may be more)\n", applicationsListed)
+	if more != "" {
+		fmt.Fprintf(env.Stdout, "(%d listed, standing ones first; there may be more: list them with --after %s)\n",
+			applicationsListed, more)
 	}
 
 	return nil
+}
+
+// applicationCursorText is a page's place as `list --after` takes it: whether the
+// application there stood, when it was made in nanoseconds, and its id.
+func applicationCursorText(c alloc.ApplicationCursor) string {
+	state := "standing"
+	if c.Removed {
+		state = "removed"
+	}
+
+	return fmt.Sprintf("%s.%d.%s", state, c.CreatedAt.UnixNano(), c.ID)
+}
+
+// parseApplicationCursor reads a cursor applicationCursorText wrote.
+func parseApplicationCursor(text string) (alloc.ApplicationCursor, error) {
+	state, rest, ok := strings.Cut(text, ".")
+	nanos, id, ok2 := strings.Cut(rest, ".")
+	n, err := strconv.ParseInt(nanos, 10, 64)
+	if !ok || !ok2 || err != nil || (state != "standing" && state != "removed") || len(id) != 32 {
+		return alloc.ApplicationCursor{}, errors.New("billet applications list --after takes the cursor a full " +
+			"page printed, as standing.<nanoseconds>.<id>")
+	}
+
+	return alloc.ApplicationCursor{Removed: state == "removed", CreatedAt: time.Unix(0, n).UTC(), ID: id}, nil
 }
 
 // quotaFlags are the three quota flags a create or a quota change takes.
@@ -551,14 +603,30 @@ func cmdApplicationsQuota(ctx context.Context, env cli.Env, args []string) error
 			"--sessions-per-minute")
 	}
 
-	q, err := a.SetApplicationQuotas(ctx, ap.ID, change, quotasOf(applicationsBlock(cfg).EffectiveCeilings()),
-		operatorBy())
+	ceilings := quotasOf(applicationsBlock(cfg).EffectiveCeilings())
+	q, err := a.SetApplicationQuotas(ctx, ap.ID, change, ceilings, operatorBy())
 	if err != nil {
 		return err
 	}
 
 	fmt.Fprintf(env.Stdout, "Application %s now holds at most %d contexts and %d sessions at once, and starts at "+
 		"most %d sessions a minute.\n", strconv.Quote(ap.Name), q.Contexts, q.ConcurrentSessions, q.SessionsPerMinute)
+
+	// A QUOTA NOBODY NAMED STAYS WHERE IT WAS (#1117), and is said to be above
+	// today's ceiling, so an operator who lowered the ceiling knows to name it.
+	for _, kept := range []struct {
+		name        string
+		quota, ceil int
+	}{
+		{"--contexts", q.Contexts, ceilings.Contexts},
+		{"--concurrent-sessions", q.ConcurrentSessions, ceilings.ConcurrentSessions},
+		{"--sessions-per-minute", q.SessionsPerMinute, ceilings.SessionsPerMinute},
+	} {
+		if kept.quota > kept.ceil {
+			fmt.Fprintf(env.Stdout, "Its %s of %d stays above today's ceiling of %d; name it to lower it.\n",
+				strings.TrimPrefix(kept.name, "--"), kept.quota, kept.ceil)
+		}
+	}
 
 	return nil
 }
@@ -611,6 +679,12 @@ func cmdApplicationKeys(ctx context.Context, env cli.Env, args []string) error {
 }
 
 func cmdKeysCreate(ctx context.Context, env cli.Env, args []string) error {
+	// A CLOSED STREAM IS A WRITE ERROR, never the end of the process, from the
+	// command's first write: a notice on a closed stderr before the key is made must
+	// not end it either, and what follows the commit answers either stream failing
+	// (#1108).
+	cli.ReportBrokenPipes()
+
 	fs := cli.NewFlagSet("billet applications keys create", env.Stdout)
 	cfgPath := cli.AddConfigFlag(fs)
 	scopes := fs.String("scopes", "", "the scopes it carries, separated by commas or spaces: "+
