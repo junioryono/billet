@@ -1,0 +1,534 @@
+package guestclone
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+
+	"golang.org/x/sys/unix"
+)
+
+// maxForkDepth bounds how deep a view's tree is copied: each level holds two descriptors
+// open, and a checkout deeper than this is no checkout a person works in.
+const maxForkDepth = 256
+
+// maxLinkTarget bounds a symbolic link's text, as the kernel bounds a path.
+const maxLinkTarget = 4096
+
+// errViewUnsafe is a view holding what a copy refuses (ViewUnsafe).
+var errViewUnsafe = errors.New("guestclone: the view holds what a copy refuses")
+
+// errViewRead is a read of the view that failed (ViewUnreadable).
+var errViewRead = errors.New("guestclone: the view could not be read")
+
+// Fork copies the checkout the view at view holds into checkout, the root of the fork's
+// own checkout filesystem, as the account that owns that root, leaves the copy on
+// req.Branch, and answers what became of it (#1150).
+//
+// WHAT THE CHECKOUT HOLDS DECIDES, as for a clone: a root holding a .git directory whose
+// HEAD names the branch is answered copied without copying again, since its owner may
+// have worked in it since; one holding an earlier copy that never finished is left as it
+// is (Interrupted), and one holding anything else is NotEmpty.
+//
+// THE VIEW IS READ BY DESCRIPTOR, FOLLOWING NOTHING: every directory is opened beneath its
+// parent's descriptor, no link is followed, a link is copied as its text, nothing on
+// another filesystem is entered, and no inode is shared with the view. A socket or a FIFO
+// is left out, as nothing a copy can carry, and a device file refuses the view. Every
+// file is its checkout's owner's, its mode kept without setuid or setgid.
+//
+// GIT RUNS AS THE OWNER, REACHING NOTHING, with no hook, fsmonitor or filter: the copy's
+// repository is refused unless it is plain (plainGitDir) and git finds every object its
+// refs reach, then HEAD is moved to the new branch at the copied commit by update-ref and
+// symbolic-ref, which touch no file of the worktree, and every push refspec is removed, so
+// nothing the source pushed to is aimed at. All of it while the copy is staged; only then
+// is it moved into place, .git last.
+func Fork(ctx context.Context, req ForkRequest, view, checkout string, opts Options) Outcome {
+	if err := req.Check(); err != nil {
+		return Outcome{State: Refused, Reason: Failed}
+	}
+
+	root, err := openDir(unix.AT_FDCWD, checkout)
+	if err != nil {
+		return Outcome{State: Refused, Reason: Failed}
+	}
+	defer unix.Close(root)
+
+	var st unix.Stat_t
+	if err := unix.Fstat(root, &st); err != nil || st.Uid == 0 || st.Gid == 0 {
+		return Outcome{State: Refused, Reason: Failed}
+	}
+
+	r := runner{opts: opts, uid: st.Uid, gid: st.Gid}
+
+	ctx, cancel := context.WithTimeout(ctx, opts.bound())
+	defer cancel()
+
+	branch := "refs/heads/" + req.Branch
+
+	switch state, err := checkoutState(root); {
+	case err != nil:
+		return Outcome{State: Refused, Reason: Failed}
+	case state == holdsRepository:
+		if staged, err := stagedRepository(root); err != nil || staged {
+			return Outcome{State: Refused, Reason: Interrupted}
+		}
+
+		_ = unix.Unlinkat(root, stagingName, unix.AT_REMOVEDIR) //nolint:errcheck // whatever it holds stays
+
+		if err := syncFilesystem(root); err != nil {
+			return Outcome{State: Refused, Reason: Interrupted}
+		}
+
+		// THE ROOT'S REPOSITORY IS THE COPY ONLY BY ITS HEAD, the branch the copy was left
+		// on, and only a plain one.
+		ours, err := retryInspection(ctx, func() (bool, error) {
+			plain, err := plainGitDir(root)
+			if err != nil || !plain {
+				return false, err
+			}
+
+			target, err := r.quietOutput(ctx, checkout, "symbolic-ref", "--no-recurse", "-q", "HEAD")
+			if exitCode(err) == 1 {
+				return false, nil
+			}
+
+			return target == branch, err
+		})
+
+		switch {
+		case err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded):
+			return Outcome{State: Refused, Reason: TimedOut}
+		case err != nil:
+			return Outcome{State: Refused, Reason: Failed}
+		case !ours:
+			return Outcome{State: Refused, Reason: NotEmpty}
+		}
+
+		return r.forked(ctx, checkout)
+	case state == holdsStaging:
+		return Outcome{State: Refused, Reason: Interrupted}
+	case state == holdsOther:
+		return Outcome{State: Refused, Reason: NotEmpty}
+	}
+
+	// THE VIEW, READ BEFORE ANYTHING IS MADE: a view that holds no plain repository at its
+	// root is refused with the checkout left as it was.
+	src, err := openDir(unix.AT_FDCWD, view)
+	if err != nil {
+		return Outcome{State: Refused, Reason: ViewUnreadable}
+	}
+	defer unix.Close(src)
+
+	var viewRoot unix.Stat_t
+	if err := unix.Fstat(src, &viewRoot); err != nil {
+		return Outcome{State: Refused, Reason: ViewUnreadable}
+	}
+
+	if reason := viewRepository(src); reason != "" {
+		return Outcome{State: Refused, Reason: reason}
+	}
+
+	// THE STAGING DIRECTORY IS THIS COPY'S OWN, ROOT'S UNTIL THE COPY IS WHOLE: nothing of the
+	// owner's runs yet, and nothing but this process writes in it before git does.
+	if err := unix.Mkdirat(root, stagingName, 0o700); err != nil {
+		if errors.Is(err, unix.EEXIST) {
+			return Outcome{State: Refused, Reason: Interrupted}
+		}
+
+		return Outcome{State: Refused, Reason: Failed}
+	}
+
+	var made unix.Stat_t
+	if err := unix.Fstatat(root, stagingName, &made, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return Outcome{State: Refused, Reason: Interrupted}
+	}
+
+	refuse := refuser(ctx, root, made, st)
+
+	dst, err := openDir(root, stagingName)
+	if err != nil {
+		return refuse(Failed)
+	}
+	defer unix.Close(dst)
+
+	var opened unix.Stat_t
+	if err := unix.Fstat(dst, &opened); err != nil || opened.Ino != made.Ino || devOf(&opened) != devOf(&made) {
+		return refuse(Failed)
+	}
+
+	c := copier{ctx: ctx, uid: int(st.Uid), gid: int(st.Gid), dev: devOf(&viewRoot)}
+
+	if err := c.tree(src, dst, 0, true); err != nil {
+		return refuse(copyReason(ctx, err))
+	}
+
+	if err := unix.Fchown(dst, int(st.Uid), int(st.Gid)); err != nil && os.Geteuid() == 0 {
+		return refuse(Failed)
+	}
+
+	// THE COPY'S REPOSITORY, JUDGED AS IT LIES, before git reads it.
+	switch plain, err := plainGitDir(dst); {
+	case err != nil:
+		return refuse(Failed)
+	case !plain:
+		return refuse(ViewUnsafe)
+	}
+
+	staging := checkout + "/" + stagingName
+
+	// EVERY OBJECT A REF REACHES, so a view taken of a repository with objects missing (an
+	// alternates the view could not carry, a shallow fetch's own promisor) is no fork.
+	if _, err := r.run(ctx, staging, "fsck", "--connectivity-only", "--no-dangling", "--no-progress"); err != nil {
+		if ctx.Err() != nil {
+			return refuse(TimedOut)
+		}
+
+		return refuse(ViewIncomplete)
+	}
+
+	if err := r.branch(ctx, staging, branch); err != nil {
+		return refuse(Failed)
+	}
+
+	outcome := r.forked(ctx, staging)
+	if outcome.State != Cloned {
+		return refuse(Failed)
+	}
+
+	if err := syncFilesystem(root); err != nil {
+		return refuse(Failed)
+	}
+
+	if ctx.Err() != nil {
+		return refuse(Failed)
+	}
+
+	if moved, err := moveIntoPlace(ctx, root); err != nil {
+		if moved > 0 || rootHoldsGit(root) {
+			return Outcome{State: Refused, Reason: Interrupted}
+		}
+
+		return refuse(Failed)
+	}
+
+	if err := syncFilesystem(root); err != nil {
+		return Outcome{State: Refused, Reason: Interrupted}
+	}
+
+	return outcome
+}
+
+// viewRepository is why the view at src cannot be forked from, judged before anything is
+// copied: no .git directory at its root, or one that is not plain. Empty for a view that
+// can be.
+func viewRepository(src int) Reason {
+	var st unix.Stat_t
+
+	switch err := unix.Fstatat(src, ".git", &st, unix.AT_SYMLINK_NOFOLLOW); {
+	case errors.Is(err, unix.ENOENT):
+		return ViewNoRepository
+	case err != nil:
+		return ViewUnreadable
+	case typeOf(&st) != unix.S_IFDIR:
+		// A .git FILE NAMES A REPOSITORY ELSEWHERE: a linked worktree's, or a submodule's.
+		return ViewUnsafe
+	}
+
+	switch plain, err := plainGitDir(src); {
+	case err != nil:
+		return ViewUnreadable
+	case !plain:
+		return ViewUnsafe
+	}
+
+	return ""
+}
+
+// copyReason says which reason of the closed set a copy that failed is.
+func copyReason(ctx context.Context, err error) Reason {
+	switch {
+	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+		return TimedOut
+	case errors.Is(err, errViewUnsafe):
+		return ViewUnsafe
+	case errors.Is(err, errViewRead):
+		return ViewUnreadable
+	}
+
+	return Failed
+}
+
+// copier copies a view's tree into a staging directory, every entry its owner's.
+type copier struct {
+	ctx      context.Context
+	uid, gid int
+	// dev is the view's filesystem, the one entries are copied from.
+	dev uint64
+}
+
+// tree copies every entry of src into dst, descending at most maxForkDepth: at the
+// view's root, its lost+found and any staging directory of billet's are left out, as the
+// fork's own filesystem makes the first and the second is no part of the checkout.
+func (c copier) tree(src, dst, depth int, top bool) error {
+	if depth > maxForkDepth {
+		return fmt.Errorf("%w: a tree deeper than %d", errViewUnsafe, maxForkDepth)
+	}
+
+	names, err := dirNames(src)
+	if err != nil {
+		return fmt.Errorf("%w: %w", errViewRead, err)
+	}
+
+	for _, name := range names {
+		if err := c.ctx.Err(); err != nil {
+			return err
+		}
+
+		if top && (name == lostFound || name == stagingName) {
+			continue
+		}
+
+		if err := c.entry(src, dst, name, depth); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// entry copies one entry of src named name into dst.
+func (c copier) entry(src, dst int, name string, depth int) error {
+	var st unix.Stat_t
+	if err := unix.Fstatat(src, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return fmt.Errorf("%w: %w", errViewRead, err)
+	}
+
+	if devOf(&st) != c.dev {
+		return fmt.Errorf("%w: an entry on another filesystem", errViewUnsafe)
+	}
+
+	mode := uint32(st.Mode) & 0o7777 &^ (unix.S_ISUID | unix.S_ISGID)
+	times := []unix.Timespec{st.Atim, st.Mtim}
+
+	switch typeOf(&st) {
+	case unix.S_IFDIR:
+		if err := c.directory(src, dst, name, &st, depth); err != nil {
+			return err
+		}
+
+		// ITS MODE AND TIMES ONCE IT IS FULL, since every entry made in it moves its time.
+		return c.settle(dst, name, mode, times, true)
+	case unix.S_IFREG:
+		if err := c.file(src, dst, name, &st); err != nil {
+			return err
+		}
+
+		return c.settle(dst, name, mode, times, true)
+	case unix.S_IFLNK:
+		target, err := readLink(src, name)
+		if err != nil {
+			return fmt.Errorf("%w: %w", errViewRead, err)
+		}
+
+		if err := unix.Symlinkat(target, dst, name); err != nil {
+			return err
+		}
+
+		return c.settle(dst, name, 0, times, false)
+	case unix.S_IFSOCK, unix.S_IFIFO:
+		// NOTHING A COPY CAN CARRY: a socket or a FIFO means something only to the process
+		// that made it, in the source.
+		return nil
+	}
+
+	return fmt.Errorf("%w: a device file", errViewUnsafe)
+}
+
+// directory makes name in dst and copies src's directory of the name into it, opened
+// beneath src and proved the entry that was read.
+func (c copier) directory(src, dst int, name string, st *unix.Stat_t, depth int) error {
+	from, err := openDir(src, name)
+	if err != nil {
+		return fmt.Errorf("%w: %w", errViewRead, err)
+	}
+	defer unix.Close(from)
+
+	var opened unix.Stat_t
+	if err := unix.Fstat(from, &opened); err != nil || opened.Ino != st.Ino || devOf(&opened) != devOf(st) {
+		return fmt.Errorf("%w: a directory changed while it was copied", errViewRead)
+	}
+
+	if err := unix.Mkdirat(dst, name, 0o700); err != nil {
+		return err
+	}
+
+	to, err := openDir(dst, name)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(to)
+
+	return c.tree(from, to, depth+1, false)
+}
+
+// file copies src's regular file name into a new file of the name in dst, opened without
+// blocking and proved the entry that was read, so nothing is waited on or opened that is
+// not a regular file.
+func (c copier) file(src, dst int, name string, st *unix.Stat_t) error {
+	in, err := unix.Openat(src, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("%w: %w", errViewRead, err)
+	}
+
+	from := os.NewFile(uintptr(in), name)
+	defer from.Close()
+
+	var opened unix.Stat_t
+	if err := unix.Fstat(in, &opened); err != nil || typeOf(&opened) != unix.S_IFREG || opened.Ino != st.Ino ||
+		devOf(&opened) != devOf(st) {
+		return fmt.Errorf("%w: a file changed while it was copied", errViewRead)
+	}
+
+	out, err := unix.Openat(dst, name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+	if err != nil {
+		return err
+	}
+
+	to := os.NewFile(uintptr(out), name)
+
+	if _, err := io.Copy(to, readOnly{from}); err != nil {
+		_ = to.Close()
+
+		return err
+	}
+
+	return to.Close()
+}
+
+// readOnly is a view's file as a reader alone, so a failed read is told from a failed
+// write.
+type readOnly struct{ f *os.File }
+
+func (r readOnly) Read(p []byte) (int, error) {
+	n, err := r.f.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return n, fmt.Errorf("%w: %w", errViewRead, err)
+	}
+
+	return n, err
+}
+
+// settle gives name in dst to the checkout's owner, with mode (a link takes none) and the
+// times the view's entry had.
+func (c copier) settle(dst int, name string, mode uint32, times []unix.Timespec, chmod bool) error {
+	if err := unix.Fchownat(dst, name, c.uid, c.gid, unix.AT_SYMLINK_NOFOLLOW); err != nil && os.Geteuid() == 0 {
+		return err
+	}
+
+	if chmod {
+		if err := unix.Fchmodat(dst, name, mode, 0); err != nil {
+			return err
+		}
+	}
+
+	return unix.UtimesNanoAt(dst, name, times, unix.AT_SYMLINK_NOFOLLOW)
+}
+
+// readLink reads name's text beneath dir, refused past maxLinkTarget.
+func readLink(dir int, name string) (string, error) {
+	buf := make([]byte, maxLinkTarget+1)
+
+	n, err := unix.Readlinkat(dir, name, buf)
+	if err != nil {
+		return "", err
+	}
+
+	if n > maxLinkTarget {
+		return "", errors.New("guestclone: a link's text past its bound")
+	}
+
+	return string(buf[:n]), nil
+}
+
+// branch leaves the repository in dir on branch, a full ref name, at the commit HEAD
+// holds, creating it and refusing one that already exists; a repository whose HEAD holds
+// no commit is left on it unborn. Every remote's push refspecs are removed, and the
+// branch HEAD named before, if any, loses where it pushed, so no push is aimed where the
+// source's went.
+func (r runner) branch(ctx context.Context, dir, branch string) error {
+	if _, err := r.quietOutput(ctx, dir, "check-ref-format", branch); err != nil {
+		return err
+	}
+
+	previous, err := r.quietOutput(ctx, dir, "symbolic-ref", "--no-recurse", "-q", "HEAD")
+	if err != nil && exitCode(err) != 1 {
+		return err
+	}
+
+	if commit, err := r.head(ctx, dir); err == nil {
+		// AN EMPTY OLD VALUE IS ONE THAT MUST NOT EXIST: a branch of the name the source
+		// already had is never moved.
+		if _, err := r.run(ctx, dir, "update-ref", "--no-deref", "-m", "billet: fork", branch, commit, ""); err != nil {
+			return err
+		}
+	}
+
+	if _, err := r.run(ctx, dir, "symbolic-ref", "-m", "billet: fork", "HEAD", branch); err != nil {
+		return err
+	}
+
+	remotes, err := r.quietOutput(ctx, dir, "remote")
+	if err != nil {
+		return err
+	}
+
+	for _, remote := range strings.Fields(remotes) {
+		if err := r.unset(ctx, dir, "remote."+remote+".push"); err != nil {
+			return err
+		}
+	}
+
+	if short, ok := strings.CutPrefix(previous, "refs/heads/"); ok && short != "" {
+		for _, key := range []string{"pushRemote", "remote", "merge"} {
+			if err := r.unset(ctx, dir, "branch."+short+"."+key); err != nil {
+				return err
+			}
+		}
+	}
+
+	return r.unset(ctx, dir, "remote.pushDefault")
+}
+
+// unset removes every value of key from the repository's own configuration, a key it
+// does not hold being nothing to remove (git config's 5).
+func (r runner) unset(ctx context.Context, dir, key string) error {
+	_, err := r.run(ctx, dir, "config", "--local", "--unset-all", key)
+	if err != nil && exitCode(err) != 5 {
+		return err
+	}
+
+	return nil
+}
+
+// forked is the outcome of a repository in dir left on its branch: HEAD's commit, or no
+// commit for one whose branch is unborn.
+func (r runner) forked(ctx context.Context, dir string) Outcome {
+	if commit, err := r.head(ctx, dir); err == nil {
+		return Outcome{State: Cloned, Commit: commit}
+	}
+
+	// AN UNBORN BRANCH, AND ONLY ONE: HEAD names a branch git takes, which holds nothing.
+	target, err := r.quietOutput(ctx, dir, "symbolic-ref", "--no-recurse", "-q", "HEAD")
+	if err != nil || !strings.HasPrefix(target, "refs/heads/") {
+		return Outcome{State: Refused, Reason: Failed}
+	}
+
+	if _, err := r.quietOutput(ctx, dir, "show-ref", "--exists", target); exitCode(err) != 2 {
+		return Outcome{State: Refused, Reason: Failed}
+	}
+
+	return Outcome{State: Cloned}
+}

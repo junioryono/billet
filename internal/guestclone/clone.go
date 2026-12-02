@@ -204,47 +204,7 @@ func Clone(ctx context.Context, req Request, checkout string, opts Options) Outc
 
 	// A REFUSAL AFTER THIS REMOVES THE STAGING DIRECTORY, and one whose removal failed leaves
 	// it, which reads as an interrupted clone, never as one that never began.
-	refuse := func(reason Reason) Outcome {
-		// A .git IN THE ROOT NOW, which held none when the clone began, is another
-		// repository's: the staging directory stays beside it, marked as a move staged
-		// (a failed git clone empties what it did not make), so no later run reads the
-		// other repository as the clone.
-		// ONLY THE DIRECTORY THIS CLONE MADE IS MARKED OR REMOVED: one of the name that is not
-		// it is left as it is, and read as interrupted.
-		var now unix.Stat_t
-
-		err := unix.Fstatat(root, stagingName, &now, unix.AT_SYMLINK_NOFOLLOW)
-		ours := err == nil && now.Ino == made.Ino && devOf(&now) == devOf(&made)
-
-		if rootHoldsGit(root) {
-			if ours || errors.Is(err, unix.ENOENT) {
-				markStaged(root, int(st.Uid), int(st.Gid))
-			}
-
-			return Outcome{State: Refused, Reason: Interrupted}
-		}
-
-		if !ours {
-			return Outcome{State: Refused, Reason: Interrupted}
-		}
-
-		if err := removeTree(root, stagingName, devOf(&st)); err != nil {
-			return Outcome{State: Refused, Reason: Interrupted}
-		}
-
-		// THE CHECKOUT LEFT AS IT WAS FOUND, WRITTEN BACK, before the refusal is said: a
-		// staging directory a crash brought back would read as interrupted.
-		if err := syncFilesystem(root); err != nil {
-			return Outcome{State: Refused, Reason: Interrupted}
-		}
-
-		// A STEP THE BOUND ENDED is the bound's, whichever step it was.
-		if reason == Failed && errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			reason = TimedOut
-		}
-
-		return Outcome{State: Refused, Reason: reason}
-	}
+	refuse := refuser(ctx, root, made, st)
 
 	if err := unix.Fchownat(root, stagingName, int(st.Uid), int(st.Gid), unix.AT_SYMLINK_NOFOLLOW); err != nil &&
 		os.Geteuid() == 0 {
@@ -308,6 +268,54 @@ func Clone(ctx context.Context, req Request, checkout string, opts Options) Outc
 	}
 
 	return outcome
+}
+
+// refuser is how a clone or a fork that made its staging directory, made, in the checkout's
+// root, whose root's own stat is st, refuses: the staging directory removed and the
+// checkout written back as it was found, or the refusal read as interrupted when either
+// cannot be.
+func refuser(ctx context.Context, root int, made, st unix.Stat_t) func(Reason) Outcome {
+	return func(reason Reason) Outcome {
+		// A .git IN THE ROOT NOW, which held none when the clone began, is another
+		// repository's: the staging directory stays beside it, marked as a move staged
+		// (a failed git clone empties what it did not make), so no later run reads the
+		// other repository as the clone.
+		// ONLY THE DIRECTORY THIS CLONE MADE IS MARKED OR REMOVED: one of the name that is not
+		// it is left as it is, and read as interrupted.
+		var now unix.Stat_t
+
+		err := unix.Fstatat(root, stagingName, &now, unix.AT_SYMLINK_NOFOLLOW)
+		ours := err == nil && now.Ino == made.Ino && devOf(&now) == devOf(&made)
+
+		if rootHoldsGit(root) {
+			if ours || errors.Is(err, unix.ENOENT) {
+				markStaged(root, int(st.Uid), int(st.Gid))
+			}
+
+			return Outcome{State: Refused, Reason: Interrupted}
+		}
+
+		if !ours {
+			return Outcome{State: Refused, Reason: Interrupted}
+		}
+
+		if err := removeTree(root, stagingName, devOf(&st)); err != nil {
+			return Outcome{State: Refused, Reason: Interrupted}
+		}
+
+		// THE CHECKOUT LEFT AS IT WAS FOUND, WRITTEN BACK, before the refusal is said: a
+		// staging directory a crash brought back would read as interrupted.
+		if err := syncFilesystem(root); err != nil {
+			return Outcome{State: Refused, Reason: Interrupted}
+		}
+
+		// A STEP THE BOUND ENDED is the bound's, whichever step it was.
+		if reason == Failed && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			reason = TimedOut
+		}
+
+		return Outcome{State: Refused, Reason: reason}
+	}
 }
 
 // The states a checkout's root is found in before a clone.
