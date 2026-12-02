@@ -222,8 +222,13 @@ func TestTheHomesClustersConfIsPinnedAtStart(t *testing.T) {
 		}
 
 		for path, want := range map[string]os.FileMode{pinned: 0o600, filepath.Dir(pinned): 0o700} {
-			if st, err := os.Stat(path); err != nil || st.Mode().Perm() != want {
-				t.Errorf("%s, %s is %v (%v), want %v", what, path, st.Mode().Perm(), err, want)
+			st, err := os.Stat(path)
+			if err != nil {
+				t.Fatalf("%s, %s: %v", what, path, err)
+			}
+
+			if st.Mode().Perm() != want {
+				t.Errorf("%s, %s is %v, want %v", what, path, st.Mode().Perm(), want)
 			}
 		}
 	}
@@ -286,8 +291,10 @@ func TestTheHomesClustersConfIsPinnedAtStart(t *testing.T) {
 		t.Fatalf("Where over a link at the copy's name: %v", err)
 	}
 
-	if st, err := os.Lstat(pinned); err != nil || !st.Mode().IsRegular() {
-		t.Errorf("the copy's name holds %v (%v) after a command, want the copy as a file", st.Mode(), err)
+	if st, err := os.Lstat(pinned); err != nil {
+		t.Fatalf("the copy's name after a command: %v", err)
+	} else if !st.Mode().IsRegular() {
+		t.Errorf("the copy's name holds %v after a command, want the copy as a file", st.Mode())
 	}
 
 	// A DIRECTORY ANOTHER COULD ENTER IS NEVER TRUSTED: the cluster is not asked.
@@ -303,8 +310,61 @@ func TestTheHomesClustersConfIsPinnedAtStart(t *testing.T) {
 			err, client.asked-asked)
 	}
 
-	if _, err := pinCephConf(filepath.Join(t.TempDir(), "absent.conf")); err == nil {
-		t.Error("a conf that is not there was pinned")
+	// NOR IS A LINK IN THE DIRECTORY'S PLACE, though what it names is 0700 and this user's.
+	if err := os.RemoveAll(filepath.Dir(pinned)); err != nil {
+		t.Fatal(err)
+	}
+
+	elsewhere := filepath.Join(t.TempDir(), "elsewhere")
+	if err := os.Mkdir(elsewhere, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Symlink(elsewhere, filepath.Dir(pinned)); err != nil {
+		t.Fatal(err)
+	}
+
+	asked = client.asked
+
+	if _, err := h.Where(t.Context()); err == nil || !strings.Contains(err.Error(), "is not a directory") ||
+		client.asked != asked {
+		t.Errorf("a conf behind a link in its directory's place = %v, the cluster asked %d more times, want "+
+			"refused unasked", err, client.asked-asked)
+	}
+
+	if _, err := pinCephConf(filepath.Join(t.TempDir(), "absent.conf")); err == nil ||
+		!strings.Contains(err.Error(), "read the homes cluster's ceph.conf") {
+		t.Errorf("a conf that is not there pinned: %v, want its read refused", err)
+	}
+}
+
+// A CONTROL PLANE WHOSE HOMES CANNOT BE BUILT LEAVES NO COPY OF ITS CONF BEHIND.
+func TestAFailedHomesConstructionRemovesItsConf(t *testing.T) {
+	t.Parallel()
+
+	conf := filepath.Join(t.TempDir(), "ceph.conf")
+	if err := os.WriteFile(conf, []byte("[global]\nmon_host = 10.20.0.5\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var pinned string
+
+	_, err := newCephFSHomes(config.CephFSHomesConfig{ConfPath: conf, FS: "homes", Group: "billet"}, "dep",
+		func(cfg config.CephFSHomesConfig, _ string) (cephHomesClient, error) {
+			pinned = cfg.ConfPath
+
+			return nil, errors.New("no ceph client")
+		})
+	if err == nil || !strings.Contains(err.Error(), "no ceph client") {
+		t.Fatalf("newCephFSHomes = %v, want the store's refusal", err)
+	}
+
+	if pinned == "" || pinned == conf {
+		t.Fatalf("the store was asked with %q, want a copy", pinned)
+	}
+
+	if _, err := os.Stat(filepath.Dir(pinned)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a failed construction left its copy's directory: %v", err)
 	}
 }
 
@@ -421,6 +481,8 @@ func TestAHomesConfSnapshotIsRemovedAlone(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PinnedHomesConf: %v", err)
 	}
+
+	t.Cleanup(func() { _ = os.RemoveAll(filepath.Dir(pinned)) })
 
 	remove()
 

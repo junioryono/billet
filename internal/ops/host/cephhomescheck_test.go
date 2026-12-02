@@ -210,6 +210,15 @@ func TestTheControlPlanesCheckAsksAboutCephFSHomes(t *testing.T) {
 			t.Errorf("check.go does not hold exactly once:\n%s", call)
 		}
 	}
+
+	// THE OWED KEYS ARE SAID BEFORE EITHER STORE IS ASKED, each of which returns early on what
+	// it could not prove: a store this host cannot reach is when the count matters most.
+	owed := strings.Index(string(body), "reportOwedHomeKeys(ctx, env, a)")
+	for _, probe := range []string{"checkEFSHomes(ctx, env, cfg, a, skipNetworkProbes)", "checkCephHomes(ctx, env, "} {
+		if at := strings.Index(string(body), probe); owed < 0 || at < 0 || owed > at {
+			t.Errorf("check.go says the owed keys at %d, after %s at %d", owed, probe, at)
+		}
+	}
 }
 
 // THE CONTROL PLANE'S HOMES CHECK ASKS THE CLUSTER THROUGH ONE SNAPSHOT OF ITS CONF, as the
@@ -237,6 +246,8 @@ func TestTheHomesCheckAsksThroughOneSnapshotOfTheConf(t *testing.T) {
 	var out bytes.Buffer
 	if err := checkCephHomes(t.Context(), cli.Env{Stdout: &out, Stderr: &out}, cfg); err == nil {
 		t.Fatalf("a cluster that answers every question with a volume list passed:\n%s", out.String())
+	} else if !strings.Contains(err.Error(), "cannot prove a credential home") {
+		t.Fatalf("the check failed before the cluster's answers were judged: %v", err)
 	}
 
 	raw, err := os.ReadFile(log)
