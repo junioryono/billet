@@ -267,6 +267,29 @@ func TestTheHomesClustersConfIsPinnedAtStart(t *testing.T) {
 		readPinned(name + " after the copy was changed")
 	}
 
+	// A LINK AT THE COPY'S NAME IS NEVER READ THROUGH, even to the same bytes: the operator's
+	// conf it names could change under the next command. It is replaced by a file.
+	same := filepath.Join(t.TempDir(), "same.conf")
+	if err := os.WriteFile(same, []byte("[global]\nmon_host = 10.20.0.5\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Remove(pinned); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Symlink(same, pinned); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := h.Where(t.Context()); err != nil {
+		t.Fatalf("Where over a link at the copy's name: %v", err)
+	}
+
+	if st, err := os.Lstat(pinned); err != nil || !st.Mode().IsRegular() {
+		t.Errorf("the copy's name holds %v (%v) after a command, want the copy as a file", st.Mode(), err)
+	}
+
 	// A DIRECTORY ANOTHER COULD ENTER IS NEVER TRUSTED: the cluster is not asked.
 	if err := os.Chmod(filepath.Dir(pinned), 0o755); err != nil {
 		t.Fatal(err)
@@ -353,5 +376,55 @@ func TestACephFSKeyIsRevokedOnlyWhereItWasGiven(t *testing.T) {
 		!strings.Contains(err.Error(), "cannot be told here") || len(client.revokedFor) != 0 || client.asked != 0 {
 		t.Errorf("a revocation of another name = %v, with %d revocations asked and %d places, want refused unasked",
 			err, len(client.revokedFor), client.asked)
+	}
+}
+
+// A SNAPSHOT IS TAKEN AWAY ALONE: its removal takes the copy and its directory once nothing
+// else is in it, and never what else its directory's name holds.
+func TestAHomesConfSnapshotIsRemovedAlone(t *testing.T) {
+	t.Parallel()
+
+	conf := filepath.Join(t.TempDir(), "ceph.conf")
+	if err := os.WriteFile(conf, []byte("[global]\nmon_host = 10.20.0.5\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	pinned, remove, err := PinnedHomesConf(conf)
+	if err != nil {
+		t.Fatalf("PinnedHomesConf: %v", err)
+	}
+
+	dir := filepath.Dir(pinned)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	other := filepath.Join(dir, "not-billets")
+	if err := os.WriteFile(other, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	remove()
+
+	if _, err := os.Stat(pinned); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the copy is still there after its removal: %v", err)
+	}
+
+	if _, err := os.Stat(other); err != nil {
+		t.Errorf("a removal took what else its directory held: %v", err)
+	}
+
+	if err := os.Remove(other); err != nil {
+		t.Fatal(err)
+	}
+
+	// ALONE IN ITS DIRECTORY, THE COPY TAKES THE DIRECTORY WITH IT.
+	pinned, remove, err = PinnedHomesConf(conf)
+	if err != nil {
+		t.Fatalf("PinnedHomesConf: %v", err)
+	}
+
+	remove()
+
+	if _, err := os.Stat(filepath.Dir(pinned)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a snapshot alone in its directory left the directory: %v", err)
 	}
 }

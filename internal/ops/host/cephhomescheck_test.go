@@ -219,12 +219,13 @@ func TestTheHomesCheckAsksThroughOneSnapshotOfTheConf(t *testing.T) {
 	dir := t.TempDir()
 	log := filepath.Join(dir, "confs")
 
-	// THE STUB NOTES THE CONF EACH COMMAND NAMES, AND WHAT IT HOLDS, and answers as a cluster
-	// with no homes volume, which fails the check after it has asked.
+	// THE STUB NOTES THE CONF EACH COMMAND NAMES, AND WHAT IT HOLDS, and answers every command
+	// with the homes volume, so the check goes on asking past its first question and fails
+	// only on what the rest could not prove.
 	stub := "#!/bin/sh\nnext=\nfor a in \"$@\"; do\n" +
 		"  if [ \"$next\" = 1 ]; then printf '%s %s\\n' \"$a\" \"$(/usr/bin/head -n 1 \"$a\")\" >> " + log + "; next=; fi\n" +
 		"  if [ \"$a\" = --conf ]; then next=1; fi\n" +
-		"done\necho '[]'\n"
+		"done\necho '[{\"name\":\"homes\",\"metadata_pool\":\"homes.meta\",\"data_pools\":[\"homes.data\"]}]'\n"
 	if err := forkSafeWriteFile(filepath.Join(dir, "ceph"), []byte(stub), 0o700); err != nil {
 		t.Fatalf("write the ceph stub: %v", err)
 	}
@@ -235,7 +236,7 @@ func TestTheHomesCheckAsksThroughOneSnapshotOfTheConf(t *testing.T) {
 
 	var out bytes.Buffer
 	if err := checkCephHomes(t.Context(), cli.Env{Stdout: &out, Stderr: &out}, cfg); err == nil {
-		t.Fatalf("a cluster with no homes volume passed:\n%s", out.String())
+		t.Fatalf("a cluster that answers every question with a volume list passed:\n%s", out.String())
 	}
 
 	raw, err := os.ReadFile(log)
@@ -244,6 +245,10 @@ func TestTheHomesCheckAsksThroughOneSnapshotOfTheConf(t *testing.T) {
 	}
 
 	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) < 2 {
+		t.Fatalf("the check asked %d commands, want several to compare: %q", len(lines), raw)
+	}
+
 	first := strings.Fields(lines[0])[0]
 
 	for _, line := range lines {

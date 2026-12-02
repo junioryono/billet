@@ -80,7 +80,7 @@ func newCephFSHomes(cfg config.CephFSHomesConfig, deployment string,
 
 	homes, err := newHomes(cfg, deployment)
 	if err != nil {
-		_ = os.RemoveAll(filepath.Dir(conf.path))
+		conf.remove()
 
 		return nil, fmt.Errorf("server.workspaces.homes.cephfs: %w", err)
 	}
@@ -106,7 +106,7 @@ func PinnedHomesConf(path string) (string, func(), error) {
 		return "", nil, err
 	}
 
-	return c.path, func() { _ = os.RemoveAll(filepath.Dir(c.path)) }, nil
+	return c.path, c.remove, nil
 }
 
 // pinCephConf reads the ceph.conf at path (config.DefaultCephConf when empty) and writes
@@ -130,7 +130,7 @@ func pinCephConf(path string) (*pinnedConf, error) {
 
 	c := &pinnedConf{raw: raw, path: filepath.Join(dir, filepath.Base(path))}
 	if err := c.ensure(); err != nil {
-		_ = os.RemoveAll(dir)
+		c.remove()
 
 		return nil, err
 	}
@@ -162,7 +162,8 @@ func (c *pinnedConf) ensure() error {
 		return fmt.Errorf("keep the homes cluster's ceph.conf: %w", err)
 	}
 
-	if got, err := regularfile.ReadFile(c.path, config.MaxCephConf, regularfile.Options{}); err == nil &&
+	// THE COPY ITSELF, NEVER WHAT A LINK AT ITS NAME NAMES: a link is replaced below by a file.
+	if got, err := regularfile.ReadFile(c.path, config.MaxCephConf, regularfile.Options{NoFollow: true}); err == nil &&
 		bytes.Equal(got, c.raw) {
 		return nil
 	}
@@ -188,6 +189,16 @@ func (c *pinnedConf) ensure() error {
 	}
 
 	return nil
+}
+
+// remove takes the copy away, and its directory only once nothing else is in it: never a
+// removal of whatever a name another may have taken holds.
+func (c *pinnedConf) remove() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	_ = os.Remove(c.path)
+	_ = os.Remove(filepath.Dir(c.path))
 }
 
 // ownPrivateDir is nil only for a directory, not a link to one, that this process's user
