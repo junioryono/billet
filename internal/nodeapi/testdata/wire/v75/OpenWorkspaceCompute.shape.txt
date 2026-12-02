@@ -1,0 +1,2 @@
+OpenWorkspaceCompute.id string
+OpenWorkspaceCompute.kind string

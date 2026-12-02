@@ -428,8 +428,9 @@ func (n *Node) Run(ctx context.Context, host NodeHost) error {
 	defer stopEgress()
 	runnerOpts = append(runnerOpts, egressOpts...)
 
-	// EACH WORKSPACE OWNER'S HOME, where node.ceph.homes names a volume (#513).
-	homes, err := NodeHomes(cfg, n.deployment)
+	// EACH WORKSPACE OWNER'S HOME (#513), where node.ceph.homes or node.efs_homes says this node
+	// reaches it: the control plane provisions every one (#1157).
+	homes, err := NodeHomes(cfg)
 	if err != nil {
 		return err
 	}

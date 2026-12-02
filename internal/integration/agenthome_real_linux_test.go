@@ -195,12 +195,11 @@ func TestRealAgentHomeFromTwoGuests(t *testing.T) {
 		deployment = freshLease(t)
 	}
 
-	homes, err := ceph.NewHomes(config.CephConfig{ConfPath: homesConf, User: "billet", ImagePool: "unused-images",
-		CachePool: "unused-cache", Homes: &config.CephHomesConfig{
-			FS: os.Getenv("BILLET_TEST_CEPHFS_FS"), Group: os.Getenv("BILLET_TEST_CEPHFS_GROUP"), User: homesUser,
-			KeyringPath: os.Getenv("BILLET_TEST_CEPHFS_KEYRING"), Size: 4 * config.GiB,
-			PublicNetwork: strings.Fields(os.Getenv("BILLET_TEST_CEPHFS_NETWORK")),
-		}}, deployment)
+	// THE CONTROL PLANE'S PROVISIONING IDENTITY (#1157): the harness stands in for it.
+	homes, err := ceph.NewHomes(config.CephFSHomesConfig{ConfPath: homesConf,
+		FS: os.Getenv("BILLET_TEST_CEPHFS_FS"), Group: os.Getenv("BILLET_TEST_CEPHFS_GROUP"), User: homesUser,
+		KeyringPath: os.Getenv("BILLET_TEST_CEPHFS_KEYRING"), Size: 4 * config.GiB,
+	}, deployment)
 	if err != nil {
 		t.Fatalf("NewHomes: %v", err)
 	}

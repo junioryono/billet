@@ -30,6 +30,21 @@ func anEFSHome() WorkspaceDelivery {
 	}}
 }
 
+// cephKey is a cephx secret's shape, 28 bytes once decoded, and is what must never be
+// rendered.
+const cephKey = "AQBzZWNyZXR0aRAAMDEyMzQ1Njc4OWFiY2RlZg=="
+
+func aCephHome() WorkspaceDelivery {
+	return WorkspaceDelivery{Kind: DeliveryHome, Home: &HomeDelivery{
+		Backend: config.HomesCephFS, Owner: HomeOwner{Org: 42, User: 7},
+		Ceph: &CephHomeDelivery{
+			FSID: "3ca15a40-d93c-4e23-8289-ff75d0d39b85", Monitors: []string{"10.20.0.5:3300", "10.20.0.6:3300"},
+			FS: "homes", Path: "/volumes/billet/h0123/abcd",
+			Entity: "billet-home-homes-billet-h0123-0123456789abcdef0123456789abcdef", Key: NewCredential(cephKey),
+		},
+	}}
+}
+
 func TestAHomeIsCheckedWhole(t *testing.T) {
 	t.Parallel()
 
@@ -37,10 +52,42 @@ func TestAHomeIsCheckedWhole(t *testing.T) {
 		t.Fatalf("a whole EFS home was refused: %v", err)
 	}
 
-	ceph := WorkspaceDelivery{Kind: DeliveryHome, Home: &HomeDelivery{Backend: config.HomesCephFS,
-		Owner: HomeOwner{Org: 1, User: 2}}}
-	if err := ceph.Check(); err != nil {
-		t.Fatalf("a cephfs home was refused: %v", err)
+	if err := aCephHome().Check(); err != nil {
+		t.Fatalf("a whole cephfs home was refused: %v", err)
+	}
+
+	// A CEPHFS HOME WITH NO KEY IS ONE ONLY A NODE THAT PROVISIONS COULD ATTACH (#1157), and
+	// each part of the key's home is held to what the guest's document holds it to.
+	for name, change := range map[string]func(*WorkspaceDelivery){
+		"no subvolume or key": func(d *WorkspaceDelivery) { d.Home.Ceph = nil },
+		"EFS's beside it":     func(d *WorkspaceDelivery) { d.Home.EFS = anEFSHome().Home.EFS },
+		"an EFS home with it": func(d *WorkspaceDelivery) {
+			d.Home.Backend, d.Home.EFS = config.HomesEFS, anEFSHome().Home.EFS
+		},
+		"no fsid":                 func(d *WorkspaceDelivery) { d.Home.Ceph.FSID = "cluster" },
+		"no monitor":              func(d *WorkspaceDelivery) { d.Home.Ceph.Monitors = nil },
+		"a monitor with no port":  func(d *WorkspaceDelivery) { d.Home.Ceph.Monitors = []string{"10.20.0.5"} },
+		"an IPv6 monitor":         func(d *WorkspaceDelivery) { d.Home.Ceph.Monitors = []string{"[fd00::1]:3300"} },
+		"a volume of two tokens":  func(d *WorkspaceDelivery) { d.Home.Ceph.FS = "homes=x" },
+		"an entity with a comma":  func(d *WorkspaceDelivery) { d.Home.Ceph.Entity = "a,b" },
+		"a path outside volumes":  func(d *WorkspaceDelivery) { d.Home.Ceph.Path = "/" },
+		"a path that climbs":      func(d *WorkspaceDelivery) { d.Home.Ceph.Path = "/volumes/billet/../x" },
+		"no key":                  func(d *WorkspaceDelivery) { d.Home.Ceph.Key = nil },
+		"a key that is not cephx": func(d *WorkspaceDelivery) { d.Home.Ceph.Key = NewCredential("not-a-key") },
+	} {
+		d := aCephHome()
+		change(&d)
+
+		err := d.Check()
+		if err == nil {
+			t.Errorf("a cephfs home with %s was accepted", name)
+
+			continue
+		}
+
+		if strings.Contains(err.Error(), cephKey) {
+			t.Errorf("%s: the refusal quotes the key: %v", name, err)
+		}
 	}
 
 	for name, change := range map[string]func(*WorkspaceDelivery){
@@ -104,11 +151,14 @@ func TestAHomesCredentialIsRedactedEverywhereButTheWire(t *testing.T) {
 
 	d := anEFSHome()
 	ws := WorkspaceCommand{Compute: "c1", Workspace: "w1", Deliveries: WorkspaceDeliveries{d}}
+	ceph := aCephHome()
+	cephWS := WorkspaceCommand{Compute: "c1", Workspace: "w1", Deliveries: WorkspaceDeliveries{ceph}}
 
 	probe := HomeProbe{EFS: d.Home.EFS}
 
 	for name, value := range map[string]any{"delivery": d, "home": *d.Home, "efs": *d.Home.EFS, "command": ws,
-		"deliveries": ws.Deliveries, "probe": probe, "a probe's pointer": &probe,
+		"deliveries": ws.Deliveries, "cephfs delivery": ceph, "cephfs home": *ceph.Home, "ceph": *ceph.Home.Ceph,
+		"cephfs command": cephWS, "probe": probe, "a probe's pointer": &probe,
 		"a probe's command": WorkspaceCommand{HomeProbe: &probe}} {
 		var text, js bytes.Buffer
 
@@ -121,7 +171,7 @@ func TestAHomesCredentialIsRedactedEverywhereButTheWire(t *testing.T) {
 		}
 
 		for _, out := range outs {
-			for _, secret := range []string{homeSecret, homeToken} {
+			for _, secret := range []string{homeSecret, homeToken, cephKey} {
 				if strings.Contains(out, secret) || strings.Contains(out, fmt.Sprintf("%x", secret)) {
 					t.Errorf("the %s rendered its credential: %s", name, out)
 				}
@@ -142,6 +192,37 @@ func TestAHomesCredentialIsRedactedEverywhereButTheWire(t *testing.T) {
 
 	if err := back.Check(); err != nil {
 		t.Errorf("a home read back from the wire was refused: %v", err)
+	}
+
+	raw, err = json.Marshal(ceph)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var cephBack WorkspaceDelivery
+	if err := json.Unmarshal(raw, &cephBack); err != nil || cephBack.Home == nil || cephBack.Home.Ceph == nil ||
+		cephBack.Home.Ceph.Key.Reveal() != cephKey || cephBack.Check() != nil {
+		t.Fatalf("the wire did not carry the cephfs key the guest needs: %v", err)
+	}
+}
+
+// A DESTROY'S HOME NAMES NO KEY (#1157): the key is the control plane's to revoke, so a
+// destroy or a removal naming one is refused, and one naming the owner alone is not.
+func TestADestroyNamesACephHomeWithoutItsKey(t *testing.T) {
+	t.Parallel()
+
+	named := HomeDelivery{Backend: config.HomesCephFS, Owner: HomeOwner{Org: 42, User: 7}}
+	if err := named.CheckNamed(); err != nil {
+		t.Fatalf("a cephfs home named by its owner alone was refused: %v", err)
+	}
+
+	if err := aCephHome().Home.CheckNamed(); err == nil {
+		t.Error("a destroy naming a cephfs home's key was accepted")
+	}
+
+	efs := HomeDelivery{Backend: config.HomesEFS, Owner: HomeOwner{Org: 42, User: 7}, Ceph: aCephHome().Home.Ceph}
+	if err := efs.CheckNamed(); err == nil {
+		t.Error("a destroy naming an EFS home with a cephfs key was accepted")
 	}
 }
 

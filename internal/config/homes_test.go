@@ -114,12 +114,12 @@ func TestARangeClearOfTheGuestImagesIDsLoads(t *testing.T) {
 func TestACephFSHomesBlockLoads(t *testing.T) {
 	t.Parallel()
 
-	cfg, err := Load(writeConfig(t, withEFSHomes(t, "homes:\n  backend: cephfs\n")))
+	cfg, err := Load(writeConfig(t, withEFSHomes(t, goodCephFSHomes)))
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
 
-	if h := cfg.Server.Workspaces.Homes; h == nil || h.Backend != HomesCephFS || h.EFS != nil {
+	if h := cfg.Server.Workspaces.Homes; h == nil || h.Backend != HomesCephFS || h.EFS != nil || h.CephFS == nil {
 		t.Fatalf("the homes block was not read: %+v", h)
 	}
 }

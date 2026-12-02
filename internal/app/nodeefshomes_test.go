@@ -513,7 +513,7 @@ func TestANodeNamingAnEFSFileSystemSaysItAttachesEFSHomes(t *testing.T) {
 
 	cfg := &config.Config{Node: &config.NodeConfig{EFSHomes: &nodeEFS}}
 
-	homes, err := NodeHomes(cfg, "deployment")
+	homes, err := NodeHomes(cfg)
 	if err != nil {
 		t.Fatalf("NodeHomes: %v", err)
 	}
@@ -527,7 +527,7 @@ func TestANodeNamingAnEFSFileSystemSaysItAttachesEFSHomes(t *testing.T) {
 		t.Errorf("the registration says %v of homes, want efs alone", capability.Homes)
 	}
 
-	none, err := NodeHomes(&config.Config{Node: &config.NodeConfig{}}, "deployment")
+	none, err := NodeHomes(&config.Config{Node: &config.NodeConfig{}})
 	if err != nil || len(none) != 0 {
 		t.Errorf("a node naming no homes attaches %v, %v", none, err)
 	}

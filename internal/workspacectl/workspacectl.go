@@ -172,6 +172,12 @@ type Controller struct {
 	// said once (#1037).
 	heldResumes    map[string]bool
 	startHomeRetry map[string]startRetry
+	// homeRevokeSpent is the wall-clock time this pass has spent revoking keys owed their
+	// revocation, and homeRevokeRetry when each that failed is asked again (homes.go).
+	homeRevokeSpent time.Duration
+	homeRevokeRetry map[string]startRetry
+	// homeRevokeNext is the owed key the next pass's revocations begin at (homes.go).
+	homeRevokeNext revokeCursor
 	// cloneAsked is when each running compute's host was last asked what became of its
 	// workspace's clone (clone.go), so a host is asked at most once each findEvery. Only
 	// the pass reads or writes it.
@@ -242,13 +248,14 @@ func New(a *alloc.Allocator, wire Wire, cfg *config.WorkspacesConfig, deployment
 		Requests: &Requests{alloc: a, cfg: cfg}, wire: wire, deployment: deployment, log: log, now: time.Now,
 		every: 5 * time.Second, sweepEvery: 10 * time.Minute,
 		findEvery: 30 * time.Second, absenceGrace: 2 * time.Minute,
-		tokens:         map[string]*computeTokens{},
-		homesState:     map[string]*computeHome{},
-		homeProbes:     map[string]homeProbed{},
-		startHomes:     map[string]startHomeMade{},
-		heldResumes:    map[string]bool{},
-		startHomeRetry: map[string]startRetry{},
-		cloneAsked:     map[string]time.Time{}, cloneUnanswered: map[string]int{},
+		tokens:          map[string]*computeTokens{},
+		homesState:      map[string]*computeHome{},
+		homeProbes:      map[string]homeProbed{},
+		startHomes:      map[string]startHomeMade{},
+		heldResumes:     map[string]bool{},
+		startHomeRetry:  map[string]startRetry{},
+		homeRevokeRetry: map[string]startRetry{},
+		cloneAsked:      map[string]time.Time{}, cloneUnanswered: map[string]int{},
 	}
 
 	for _, opt := range opts {
@@ -330,17 +337,22 @@ func homeKind(identity string) string {
 	return kind
 }
 
-// HomeIdentity is a home as a conversation's proof names it (#1037): its backend, and for
-// EFS its file system, which the control plane names in the delivery. A CephFS home is
-// named by its node's node.ceph.homes, which the control plane does not see, and every
-// node of a deployment names the one volume an owner's home is on, so its backend is its
-// name here.
-func HomeIdentity(backend, region, fileSystem string) string {
-	if backend == config.HomesEFS {
-		return config.HomesEFS + ":" + region + "/" + fileSystem
+// HomeIdentity is a home as a conversation's proof names it (#1037): its backend and where
+// its control plane keeps owners' homes, for EFS the region and file system (where is the
+// region, name the file system's id), and for CephFS the volume and its group (where is
+// empty, name `<fs>/<group>`), as server.workspaces.homes names them (#1157). A CephFS home
+// is not named by its cluster's fsid, which is the cluster's answer and not the config's.
+// Named nowhere, it is its backend alone, which no configured home names, so a
+// conversation recorded so is never resumed.
+func HomeIdentity(backend, where, name string) string {
+	switch {
+	case backend == config.HomesEFS:
+		return config.HomesEFS + ":" + where + "/" + name
+	case backend == config.HomesCephFS && name != "":
+		return config.HomesCephFS + ":" + name
+	default:
+		return backend
 	}
-
-	return backend
 }
 
 // homesOf is the homes cfg gives, none for a controller with no workspaces
@@ -360,6 +372,8 @@ func configuredHome(h *config.HomesConfig) string {
 		return ""
 	case h.Backend == config.HomesEFS && h.EFS != nil:
 		return HomeIdentity(h.Backend, h.EFS.Region, h.EFS.FileSystemID)
+	case h.Backend == config.HomesCephFS && h.CephFS != nil:
+		return HomeIdentity(h.Backend, "", h.CephFS.FS+"/"+h.CephFS.Group)
 	default:
 		return HomeIdentity(h.Backend, "", "")
 	}
@@ -864,7 +878,7 @@ func (c *Controller) LogValue() slog.Value {
 // failure it met.
 func (c *Controller) Pass(ctx context.Context) error {
 	c.startMints, c.renewSpent, c.revokesLeft = 0, 0, tokenRevokesAPass
-	c.homeStartSpent, c.homeRenewSpent = 0, 0
+	c.homeStartSpent, c.homeRenewSpent, c.homeRevokeSpent = 0, 0, 0
 
 	// GOLDENS FIRST, so a golden published in this pass has its hosts' fingerprints
 	// asked in this pass too, and a workspace can be created from it at once.
@@ -872,11 +886,12 @@ func (c *Controller) Pass(ctx context.Context) error {
 	// TOKENS BEFORE ANYTHING ELSE, AND AGAIN AFTER THE COMPUTES: the first renews what is due
 	// before any other node is asked anything, so a host that stalls a command cannot hold a
 	// running guest past its token's hour; the second revokes, in this pass, the tokens of a
-	// compute proved gone or stopped by it.
+	// compute proved gone or stopped by it. A HOME'S KEY IS REVOKED AFTER THE COMPUTES, so
+	// one proved gone in this pass has its key revoked in this pass too (#1214).
 	errs := []error{
 		c.renewTokens(ctx), c.renewHomes(ctx), c.goldens(ctx), c.fingerprints(ctx), c.workspaces(ctx),
-		c.computes(ctx), c.renewTokens(ctx), c.renewHomes(ctx), c.clones(ctx), c.views(ctx), c.idle(ctx),
-		c.probeHomes(ctx),
+		c.computes(ctx), c.renewTokens(ctx), c.renewHomes(ctx), c.revokeHomes(ctx), c.clones(ctx), c.views(ctx),
+		c.idle(ctx), c.probeHomes(ctx),
 	}
 
 	// THE SWEEP RUNS ON ITS OWN INTERVAL WHETHER OR NOT EVERY STORE ANSWERED, so a

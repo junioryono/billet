@@ -177,13 +177,16 @@ func TestAHomeAndAnAgentsStartAreTakenOnlyOnTheirWire(t *testing.T) {
 
 	compute := strings.Repeat("a", 32)
 	home := &nodeapi.HomeDelivery{Backend: config.HomesCephFS, Owner: nodeapi.HomeOwner{Org: 42, User: 7}}
+	// AN EFS HOME, whose wire is VersionHomes; a cephfs home's is VersionPlaneHomes
+	// (TestACephFSHomeIsTakenOnlyFromTheWireAtWhichThePlaneProvisionsIt).
+	efsHome := &nodeapi.HomeDelivery{Backend: config.HomesEFS, Owner: nodeapi.HomeOwner{Org: 42, User: 7}}
 
 	for label, c := range map[string]struct {
 		cmd       nodeapi.Command
 		olderTook bool
 	}{
 		"a home": {cmd: nodeapi.Command{Kind: nodeapi.CommandWorkspaceLaunch, Workspace: &nodeapi.WorkspaceCommand{
-			Compute: compute, Deliveries: nodeapi.WorkspaceDeliveries{{Kind: nodeapi.DeliveryHome, Home: home}}}}},
+			Compute: compute, Deliveries: nodeapi.WorkspaceDeliveries{{Kind: nodeapi.DeliveryHome, Home: efsHome}}}}},
 		"a name": {cmd: nodeapi.Command{Kind: nodeapi.CommandWorkspaceLaunch,
 			Workspace: &nodeapi.WorkspaceCommand{Compute: compute, Name: "feature-x"}}},
 		"a conversation": {cmd: nodeapi.Command{Kind: nodeapi.CommandWorkspaceLaunch,
@@ -214,6 +217,51 @@ func TestAHomeAndAnAgentsStartAreTakenOnlyOnTheirWire(t *testing.T) {
 		if len(current.asked) != 1 {
 			t.Errorf("%s on wire %d did not reach the runtime", label, nodeapi.VersionHomes)
 		}
+	}
+}
+
+// A CEPHFS HOME IS TAKEN ONLY FROM THE WIRE AT WHICH THE CONTROL PLANE PROVISIONS IT
+// (#1157): below VersionPlaneHomes a plane sends the owner alone, for a node that provisions
+// its own, so it is refused by its protocol, naming the upgrade, and never reaches the
+// runtime; at it, it does. A destroy's key-less cephfs hint is taken at either.
+func TestACephFSHomeIsTakenOnlyFromTheWireAtWhichThePlaneProvisionsIt(t *testing.T) {
+	t.Parallel()
+
+	compute := strings.Repeat("a", 32)
+	home := &nodeapi.HomeDelivery{Backend: config.HomesCephFS, Owner: nodeapi.HomeOwner{Org: 42, User: 7}}
+	launch := nodeapi.Command{ID: "c1", Kind: nodeapi.CommandWorkspaceLaunch, Workspace: &nodeapi.WorkspaceCommand{
+		Compute: compute, Deliveries: nodeapi.WorkspaceDeliveries{{Kind: nodeapi.DeliveryHome, Home: home}}}}
+
+	older := &workspaceCompute{}
+	res := execute(t.Context(), older, launch, false, nodeapi.VersionPlaneHomes-1)
+
+	if res.Workspace == nil || !res.Workspace.NotAttempted {
+		t.Errorf("a cephfs start refused by its protocol answered %+v, want it said not attempted", res.Workspace)
+	}
+
+	if len(older.asked) != 0 || res.OK || !strings.Contains(res.Error,
+		fmt.Sprintf("provisions from protocol %d", nodeapi.VersionPlaneHomes)) ||
+		!strings.Contains(res.Error, "upgrade the control plane") {
+		t.Errorf("a cephfs home on wire %d answered %+v (reached the runtime: %t), want refused by its protocol",
+			nodeapi.VersionPlaneHomes-1, res, len(older.asked) != 0)
+	}
+
+	current := &workspaceCompute{}
+	execute(t.Context(), current, launch, false, nodeapi.VersionPlaneHomes)
+
+	if len(current.asked) != 1 {
+		t.Errorf("a cephfs home on wire %d did not reach the runtime", nodeapi.VersionPlaneHomes)
+	}
+
+	destroy := nodeapi.Command{ID: "d1", Kind: nodeapi.CommandWorkspaceDestroy,
+		Workspace: &nodeapi.WorkspaceCommand{Compute: compute, Home: home}}
+
+	hinted := &workspaceCompute{}
+	execute(t.Context(), hinted, destroy, false, nodeapi.VersionPlaneHomes-1)
+
+	if len(hinted.asked) != 1 {
+		t.Errorf("a destroy naming a cephfs home without its key on wire %d did not reach the runtime",
+			nodeapi.VersionPlaneHomes-1)
 	}
 }
 

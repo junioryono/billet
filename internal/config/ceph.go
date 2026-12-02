@@ -99,7 +99,7 @@ func (c *Config) validateCephNode() []error {
 
 	errs := CheckCeph(*c.Node.Ceph)
 	if c.Node.Ceph.Homes != nil {
-		errs = append(errs, CheckCephHomes(*c.Node.Ceph.Homes, c.Node.Ceph.User)...)
+		errs = append(errs, CheckCephHomes(*c.Node.Ceph.Homes)...)
 	}
 
 	return errs
@@ -159,6 +159,10 @@ const DefaultCephUser = "billet"
 // DefaultCephConf is where Ceph's own search path finds a cluster's monitors, and
 // therefore where billet is talking to when node.ceph.conf_path says nothing.
 const DefaultCephConf = "/etc/ceph/ceph.conf"
+
+// MaxCephConf bounds the ceph.conf the control plane reads for its homes, at its start
+// and in `billet check`, which read it by the same rule.
+const MaxCephConf = 1 << 20
 
 // ConfPathOrDefault names the file this configuration reaches the cluster
 // through, so an operator reading `billet check` can see WHICH cluster answered.

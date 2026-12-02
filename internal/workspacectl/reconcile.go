@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/junioryono/billet/internal/alloc"
+	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/nodeplane"
 	"github.com/junioryono/billet/internal/workspace"
@@ -912,7 +913,7 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 	// ONLY FROM A START NO HOST WAS HANDED BEFORE: one asked again after a lost answer may
 	// find a VMM its first send started, whose guest read that send's metadata, which may
 	// have named no home.
-	if backend := homeBackend(deliveries); backend != "" && ws.ConversationHome == "" && firstSend &&
+	if backend := c.homeBackend(deliveries); backend != "" && ws.ConversationHome == "" && firstSend &&
 		body.AgentConversation != "" && kind != nodeapi.CommandWorkspaceResume {
 		recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unattemptedRecordBudget)
 		err := c.alloc.SetConversationHome(recordCtx, ws.ID, backend)
@@ -947,18 +948,24 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 }
 
 // homeBackend is the home deliveries carry, as a conversation's proof names it, empty for
-// none.
-func homeBackend(deliveries nodeapi.WorkspaceDeliveries) string {
+// none. A CephFS home's key names its volume and not its group, so it is named by the
+// homes this controller made it from, on the volume the key names, and by its backend
+// alone, which never resumes, on any other.
+func (c *Controller) homeBackend(deliveries nodeapi.WorkspaceDeliveries) string {
 	for _, d := range deliveries {
 		if d.Kind != nodeapi.DeliveryHome || d.Home == nil {
 			continue
 		}
 
-		if d.Home.EFS != nil {
+		switch h := homesOf(c.cfg); {
+		case d.Home.EFS != nil:
 			return HomeIdentity(d.Home.Backend, d.Home.EFS.Region, d.Home.EFS.FileSystem)
+		case d.Home.Ceph != nil && h != nil && h.Backend == config.HomesCephFS && h.CephFS != nil &&
+			d.Home.Ceph.FS == h.CephFS.FS:
+			return configuredHome(h)
+		default:
+			return HomeIdentity(d.Home.Backend, "", "")
 		}
-
-		return HomeIdentity(d.Home.Backend, "", "")
 	}
 
 	return ""

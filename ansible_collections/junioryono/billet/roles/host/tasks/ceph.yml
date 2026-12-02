@@ -292,6 +292,13 @@
   when: not ansible_check_mode
   become: true
 
+# ON THE CONTROL PLANE'S HOST ALONE (#1157), where server.workspaces.homes.cephfs names the
+# volume and the server is enabled: the identity that provisions every home is installed
+# there and on no workspace node, whose node.ceph.homes is its guests' reach and nothing
+# else, nor on a node-only host whose rendered config keeps a server block.
 - name: Provision what workspace owners' credential homes need
   ansible.builtin.import_tasks: ceph-homes.yml
-  when: ((billet_effective_config.node | default({}, true)).ceph | default({}, true)).homes is defined
+  when: >-
+    (billet_enable_server | bool) and
+    ((((billet_effective_config.server | default({}, true)).workspaces | default({}, true)).homes
+    | default({}, true)).cephfs | default(none)) is not none
