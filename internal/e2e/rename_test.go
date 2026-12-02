@@ -50,11 +50,16 @@ func (n *renamedNode) logged() string {
 func (n *renamedNode) recoveryRefused(t *testing.T, old string) {
 	t.Helper()
 
+	// ON ONE LINE, the recovery's own error, so no other entry supplies a part of it.
 	logged := n.logged()
-	if !strings.Contains(logged, "because the control plane did not accept the") ||
-		!strings.Contains(logged, "charged to another node") || !strings.Contains(logged, old) {
-		t.Fatalf("the renamed node's recovery was not refused for what %s holds; it logged:\n%s", old, logged)
+	for line := range strings.SplitSeq(logged, "\n") {
+		if strings.Contains(line, "because the control plane did not accept the") &&
+			strings.Contains(line, "charged to another node") && strings.Contains(line, `\"`+old+`\"`) {
+			return
+		}
 	}
+
+	t.Fatalf("the renamed node's recovery was not refused for what %s holds; it logged:\n%s", old, logged)
 }
 
 // startRenamedNode starts a node process under renamedHost over the very provider the

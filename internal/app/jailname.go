@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"log/slog"
 	"path/filepath"
 
 	"github.com/junioryono/billet/internal/config"
@@ -107,23 +106,19 @@ func recordJailName(stateDir, name string) error {
 	return nil
 }
 
-// jailNameReady is the node's Ready: ready, and on a Firecracker node first the name it
-// runs as recorded, since Ready is called once, after the first registration whose
-// recovery the plane accepted. A record that cannot be written is said and costs
-// nothing: the plane still holds the host to its microVMs' name, and the next start
-// checks against the record as it was.
-func jailNameReady(cfg *config.Config, ready func()) func() {
-	return func() {
-		if cfg.Node != nil && cfg.Node.Provider == config.ProviderFirecracker && cfg.Node.Firecracker != nil {
-			if err := recordJailName(cfg.Node.StateDir, cfg.Node.Name); err != nil {
-				slog.Default().Warn("could not record the node name this host's microVMs run as; a later "+
-					"start under another name is held by the control plane alone", "node", cfg.Node.Name,
-					"error", err)
-			}
+// jailNameRecorder is the node loop's Recovered: on a Firecracker node, the name it runs
+// as recorded each time a recovery succeeds, which is when the plane has accepted what
+// the host lists under that name; on any other node, nothing. Not Ready, which a
+// superseded process and a stop also call, with no recovery accepted. A record that
+// cannot be written is a recovery not finished, and the node takes no work: one that
+// went on under a new name with the old name still recorded would launch microVMs the
+// next start's check holds to the old name, which the plane in turn refuses.
+func jailNameRecorder(cfg *config.Config) func() error {
+	return func() error {
+		if cfg.Node == nil || cfg.Node.Provider != config.ProviderFirecracker || cfg.Node.Firecracker == nil {
+			return nil
 		}
 
-		if ready != nil {
-			ready()
-		}
+		return recordJailName(cfg.Node.StateDir, cfg.Node.Name)
 	}
 }

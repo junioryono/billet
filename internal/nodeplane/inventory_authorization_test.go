@@ -2,6 +2,7 @@ package nodeplane_test
 
 import (
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http/httptest"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/nodeclient"
 	"github.com/junioryono/billet/internal/nodeplane"
+	"github.com/junioryono/billet/internal/state"
 	"github.com/junioryono/billet/internal/workspace"
 )
 
@@ -157,26 +159,54 @@ func TestAReconcileWithoutARegistrarIsJudgedAgainstTheStore(t *testing.T) {
 // A RECONCILIATION WHOSE QUARANTINE COULD NOT BE RESOLVED IS STILL ACCEPTED, as a
 // registration's is: its list's placement is what its node destroys orphans on, and a
 // failure to free some quarantined lease would otherwise hold every orphan and every
-// recovery on the host for as long as it lasted.
+// recovery on the host for as long as it lasted. NOT ONE WHOSE CONTROLLER LEARNED IT
+// LOST ITS CLAIM: that one answers nothing and adopts nothing.
 func TestAReconcileIsAcceptedWhenItsQuarantineCannotBeResolved(t *testing.T) {
 	t.Parallel()
 
-	lease := &alloc.Lease{ID: "l1", Epoch: 1, Node: "n1"}
-	registrar := &fakeRegistrar{lease: lease, resolveErr: errors.New("the archive refused")}
-	plane, base := serve(t, &fakeStore{lease: lease}, nodeplane.WithRegistrar(registrar))
+	for _, tc := range []struct {
+		name     string
+		err      error
+		accepted bool
+	}{
+		{name: "the archive refused", err: errors.New("the archive refused"), accepted: true},
+		{name: "the claim was lost", err: fmt.Errorf("begin write tx: %w", state.ErrLeadershipLost)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 
-	freed, err := dial(t, base).Reconcile(t.Context(), "n1", []string{"l1"})
-	if err != nil || freed != 0 {
-		t.Fatalf("a reconciliation whose quarantine could not be resolved answered %d, %v; want 0 and accepted",
-			freed, err)
-	}
+			lease := &alloc.Lease{ID: "l1", Epoch: 1, Node: "n1"}
+			// A COUNT WITH THE FAILURE, as the resolver can answer having freed some
+			// before its transaction failed: none of it is reported freed.
+			registrar := &fakeRegistrar{lease: lease, freed: 2, resolveErr: tc.err}
+			plane, base := serve(t, &fakeStore{lease: lease}, nodeplane.WithRegistrar(registrar))
 
-	if called, _ := registrar.reconciliation(); !called {
-		t.Fatal("the reconciliation never asked to resolve the quarantine, so this proves nothing")
-	}
+			freed, err := dial(t, base).Reconcile(t.Context(), "n1", []string{"l1"})
 
-	if owner, owned := plane.OwnerOfLease("l1"); !owned || owner.Node != "n1" {
-		t.Fatalf("the accepted list was not adopted: %+v, %v", owner, owned)
+			if called, _ := registrar.reconciliation(); !called {
+				t.Fatal("the reconciliation never asked to resolve the quarantine, so this proves nothing")
+			}
+
+			owner, owned := plane.OwnerOfLease("l1")
+
+			if !tc.accepted {
+				if err == nil || owned {
+					t.Fatalf("a reconciliation whose controller lost its claim answered %d, %v and adopted %v",
+						freed, err, owned)
+				}
+
+				return
+			}
+
+			if err != nil || freed != 0 {
+				t.Fatalf("a reconciliation whose quarantine could not be resolved answered %d, %v; want 0 "+
+					"and accepted", freed, err)
+			}
+
+			if !owned || owner.Node != "n1" {
+				t.Fatalf("the accepted list was not adopted: %+v, %v", owner, owned)
+			}
+		})
 	}
 }
 

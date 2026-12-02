@@ -176,9 +176,17 @@ func TestARecoveryDestroysNothingFromAListItsPlaneDidNotAccept(t *testing.T) {
 					restarted.Holding(), err)
 			}
 
-			if restarted.Idle() {
+			if restarted.recovered.Load() {
 				t.Fatal("a recovery that failed counted as recovered")
 			}
+
+			if held := restarted.heldLeases(); len(held) != 1 || !held[own.ID] {
+				t.Fatalf("a recovery its plane did not accept holds %v, want this node's own job alone", held)
+			}
+
+			// THE JOB STOPS BEFORE THE NEXT RECOVERY: it is in custody, so the tend settles
+			// it, and no recovery releases it as an orphan's failure.
+			p.stop(provider.InstanceName(own.ID))
 
 			// ACCEPTED, the same recovery destroys the orphan; another node's job, once
 			// it has ended there, is an orphan too.
@@ -201,6 +209,14 @@ func TestARecoveryDestroysNothingFromAListItsPlaneDidNotAccept(t *testing.T) {
 
 			if _, kept := p.live[provider.InstanceName(own.ID)]; !kept || len(p.live) != 1 {
 				t.Fatalf("the recovery its plane accepted left %v, want only this node's own job", p.live)
+			}
+
+			if !restarted.heldLeases()[own.ID] {
+				t.Fatal("the recovery its plane accepted took this node's stopped job out of custody")
+			}
+
+			if lease, err := a.Lease(t.Context(), own.ID); err != nil || lease == nil {
+				t.Fatalf("the recovery released this node's stopped job's lease: %+v, %v", lease, err)
 			}
 		})
 	}

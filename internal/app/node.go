@@ -505,7 +505,10 @@ func (n *Node) Run(ctx context.Context, host NodeHost) error {
 		HandOverOnStop:            handOver,
 		// THE GUEST CACHE ANSWERS ONCE THIS PROCESS IS REGISTERED AND RECOVERED;
 		// until then its connections wait in the listener's queue.
-		Ready:          jailNameReady(cfg, serveCache),
+		Ready: serveCache,
+		// THE NAME ITS MICROVMS RUN AS, recorded once the plane has accepted what this host
+		// lists under it (#1081).
+		Recovered:      jailNameRecorder(cfg),
 		DrainRequested: drainRequested,
 		// The second signal, reaching the wait that honours it.
 		Hurry: host.Hurry,

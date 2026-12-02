@@ -21,6 +21,7 @@ import (
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/nodeapi"
+	"github.com/junioryono/billet/internal/state"
 	"github.com/junioryono/billet/internal/workspace"
 )
 
@@ -1922,10 +1923,15 @@ func (p *Plane) reconcileInventory(
 	// BEST EFFORT, AS AT REGISTRATION. The list's placement is judged above, and an
 	// answer is what its node destroys orphans on (#1081): a failure to free some
 	// unrelated quarantined lease would otherwise hold every orphan, and every
-	// recovery, on the host for as long as it lasted. A completion retries the same
-	// fenced reconciliation before it accepts an absence.
+	// recovery, on the host for as long as it lasted. NOT A LOST AUTHORITY: a
+	// controller that has learned a successor holds the claim answers nothing, since
+	// what it judged is no longer its to judge.
 	freed, err := p.registrar.ResolveQuarantineFor(ctx, node, running, n.ledgerEpoch)
-	if err != nil {
+
+	switch {
+	case errors.Is(err, state.ErrLeadershipLost):
+		return 0, err
+	case err != nil:
 		p.log.Warn("could not reconcile quarantined capacity with what this host reports running",
 			"node", node, "error", err)
 

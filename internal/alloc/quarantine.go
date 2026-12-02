@@ -759,7 +759,10 @@ func (a *Allocator) ExpireForTest(ctx context.Context, leaseID string) error {
 //
 // AND IT JUDGES THE LIST AS THE WIRE DOES (CheckInventoryPlacement): a list naming an
 // instance charged to another node is refused before anything is reconciled, and the
-// node destroys no orphan from it.
+// node destroys no orphan from it. Unlike the wire's, which logs a failure to resolve
+// the quarantine and answers the list accepted, this returns that failure: it has no
+// log to say it in, and a node held on it holds its orphans, which is the safe side.
+// Every deployed node reconciles over the wire; this is the harnesses' path.
 func (a *Allocator) Reconcile(ctx context.Context, node string, running []string) (int, error) {
 	if err := CheckInventoryPlacement(ctx, node, running, a); err != nil {
 		return 0, err

@@ -1442,6 +1442,9 @@ func (r *Runner) recoverLeftovers(ctx context.Context) error {
 
 	var adopted, failed, unaccepted int
 
+	// WHAT THIS PROCESS ALREADY HOLDS IN CUSTODY, read before this recovery adopts more.
+	custodyHeld := r.heldLeases()
+
 	// EVERY SURVIVOR IS ADOPTED AND RENEWED BEFORE ANY IS MEASURED (#384), OR ITS
 	// FORCE RELEASE SETTLED: finding a job's counters asks the backend and the
 	// sampler, each bounded at seconds, and removing a runner asks GitHub, for up
@@ -1543,6 +1546,13 @@ func (r *Runner) recoverLeftovers(ctx context.Context) error {
 
 				continue
 			}
+		}
+
+		// ONE IN CUSTODY IS TEND'S, as the sweep leaves it: an earlier recovery of this
+		// process adopted it, and a job that stopped since is settled there, with its
+		// runner removed and its usage reported, never released here as a failure.
+		if custodyHeld[leaseID] {
+			continue
 		}
 
 		if reported != nil {

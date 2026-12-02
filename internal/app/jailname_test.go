@@ -96,8 +96,8 @@ func TestAFirecrackerNodeIsRenamedOnlyOnceNothingIsLeftUnderItsBase(t *testing.T
 
 // A RENAME THE PLANE REFUSED CAN BE TAKEN BACK. A host first starting this version
 // under a new name over its old name's microVMs has no record to hold it, and the plane
-// refuses it; the name it ran as is then recorded only once the plane accepts what the
-// host lists under it (the node's Ready), so setting the name back is not refused here
+// refuses it; the name it runs as is recorded only once the plane accepts what the host
+// lists under it (the loop's Recovered), so setting the name back is not refused here
 // for the name the plane turned away, and the name accepted is what later holds it.
 func TestARenameThePlaneRefusedCanBeTakenBack(t *testing.T) {
 	t.Parallel()
@@ -106,25 +106,38 @@ func TestARenameThePlaneRefusedCanBeTakenBack(t *testing.T) {
 
 	plantOwnedJail(t, base)
 
-	if err := checkJailName(stateDir, base, jailRootDeployment, "epyc-renamed"); err != nil {
-		t.Fatalf("the renamed start: %v", err)
+	renamed := &config.Config{Node: &config.NodeConfig{
+		Name: "epyc-renamed", Provider: config.ProviderFirecracker, StateDir: stateDir,
+		Firecracker: &config.FirecrackerConfig{ChrootBase: base},
+	}}
+
+	// THE RENAMED START BUILDS ITS PROVIDER, OR FAILS TO, and records no name either
+	// way: whatever nodeProvider answers, it is not the plane's acceptance.
+	_, err := nodeProvider(t.Context(), renamed, jailRootDeployment)
+	if err != nil && strings.Contains(err.Error(), "now starts as") {
+		t.Fatalf("the renamed start with no record was refused by the name: %v", err)
 	}
 
-	// THE PLANE REFUSES IT, so no Ready runs, and the name is set back.
+	if got := recordedJailName(t, stateDir); got != "" {
+		t.Fatalf("building the renamed start's provider recorded %q", got)
+	}
+
+	// THE PLANE REFUSES IT, so no recovery succeeds, and the name is set back.
 	if err := checkJailName(stateDir, base, jailRootDeployment, "epyc-1"); err != nil {
 		t.Fatalf("the start set back to the old name was refused: %v", err)
 	}
 
-	cfg := &config.Config{Node: &config.NodeConfig{
+	accepted := &config.Config{Node: &config.NodeConfig{
 		Name: "epyc-1", Provider: config.ProviderFirecracker, StateDir: stateDir,
 		Firecracker: &config.FirecrackerConfig{ChrootBase: base},
 	}}
 
-	ready := false
-	jailNameReady(cfg, func() { ready = true })()
+	if err := jailNameRecorder(accepted)(); err != nil {
+		t.Fatalf("record the accepted name: %v", err)
+	}
 
-	if got := recordedJailName(t, stateDir); got != "epyc-1" || !ready {
-		t.Fatalf("the accepted start recorded %q (ready %v), want epyc-1", got, ready)
+	if got := recordedJailName(t, stateDir); got != "epyc-1" {
+		t.Fatalf("the accepted start recorded %q, want epyc-1", got)
 	}
 
 	if err := checkJailName(stateDir, base, jailRootDeployment, "epyc-renamed"); err == nil {
@@ -132,27 +145,49 @@ func TestARenameThePlaneRefusedCanBeTakenBack(t *testing.T) {
 	}
 }
 
-// ONLY A FIRECRACKER NODE RECORDS ITS NAME, and every node's Ready runs.
-func TestOnlyAFirecrackerNodesReadyRecordsItsName(t *testing.T) {
+// ONLY A FIRECRACKER NODE RECORDS ITS NAME.
+func TestOnlyAFirecrackerNodeRecordsItsName(t *testing.T) {
 	t.Parallel()
 
 	stateDir := t.TempDir()
 	cfg := &config.Config{Node: &config.NodeConfig{Name: "docker-1", Provider: config.ProviderDocker, StateDir: stateDir}}
 
-	ready := false
-	jailNameReady(cfg, func() { ready = true })()
+	if err := jailNameRecorder(cfg)(); err != nil {
+		t.Fatalf("a Docker node's recorder: %v", err)
+	}
 
-	if got := recordedJailName(t, stateDir); got != "" || !ready {
-		t.Fatalf("a Docker node's Ready recorded %q (ready %v), want nothing recorded and ready", got, ready)
+	if got := recordedJailName(t, stateDir); got != "" {
+		t.Fatalf("a Docker node recorded %q, want nothing", got)
 	}
 }
 
-// THE NODE'S READY IS THE ONE THAT RECORDS ITS NAME: a loop given serveCache alone would
-// leave the record unwritten and every rename unheld by it.
-func TestTheNodesReadyRecordsItsName(t *testing.T) {
+// A NAME THAT CANNOT BE RECORDED IS AN ERROR, which the loop takes as a recovery not
+// finished, so the node takes no work under a name its record does not hold.
+func TestANameThatCannotBeRecordedIsAnError(t *testing.T) {
 	t.Parallel()
 
-	var found bool
+	notADir := filepath.Join(t.TempDir(), "state")
+	if err := os.WriteFile(notADir, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{Node: &config.NodeConfig{
+		Name: "epyc-1", Provider: config.ProviderFirecracker, StateDir: notADir,
+		Firecracker: &config.FirecrackerConfig{ChrootBase: t.TempDir()},
+	}}
+
+	if err := jailNameRecorder(cfg)(); err == nil {
+		t.Fatal("a name recorded into a state directory that is a file answered nil")
+	}
+}
+
+// THE NODE'S LOOP RECORDS ITS NAME ON AN ACCEPTED RECOVERY: Node.Run gives the loop
+// jailNameRecorder as Recovered, never as Ready, which a superseded process and a stop
+// call with no recovery accepted (nodeclient's TestReadyWaitsForRecoveryAndADrainStillAnswers).
+func TestTheNodeRecordsItsNameOnAnAcceptedRecovery(t *testing.T) {
+	t.Parallel()
+
+	keys := map[string]bool{}
 
 	ast.Inspect(nodeFunc(t, "node.go", "Run").Body, func(n ast.Node) bool {
 		kv, ok := n.(*ast.KeyValueExpr)
@@ -160,21 +195,22 @@ func TestTheNodesReadyRecordsItsName(t *testing.T) {
 			return true
 		}
 
-		if key, ok := kv.Key.(*ast.Ident); !ok || key.Name != "Ready" {
+		key, ok := kv.Key.(*ast.Ident)
+		if !ok {
 			return true
 		}
 
 		if call, ok := kv.Value.(*ast.CallExpr); ok {
-			if fn, ok := call.Fun.(*ast.Ident); ok && fn.Name == "jailNameReady" {
-				found = true
+			if fn, ok := call.Fun.(*ast.Ident); ok && fn.Name == "jailNameRecorder" {
+				keys[key.Name] = true
 			}
 		}
 
 		return true
 	})
 
-	if !found {
-		t.Fatal("Node.Run's loop options do not take Ready from jailNameReady")
+	if !keys["Recovered"] || len(keys) != 1 {
+		t.Fatalf("Node.Run gives jailNameRecorder to %v, want Recovered alone", keys)
 	}
 }
 
