@@ -2,7 +2,7 @@
 
 An application is a program that calls the control plane's API with a key of its own: an operator's own backend, which starts browser sessions for its end users (#1022), keeps their signed-in browser state (#1023) and hands an end user a live view (#1026). It is never a person, and nothing a person may do (read jobs, act on a workspace) is open to it. [ADR-044](../reference/decisions/adr-044-applications.md) records why it works as it does.
 
-This page covers registering one, making and revoking its keys, and setting its quotas. The routes its keys open arrive with the browser features themselves; today a key reaches `GET /api/v1/application`, which says what the application and the key may do.
+This page covers registering one, making and revoking its keys, setting its quotas, and the browser sessions its keys start. A key reaches `GET /api/v1/application`, which says what the application and the key may do, and, where the control plane runs browser sessions, the routes below.
 
 ## Turning keys on
 
@@ -62,7 +62,7 @@ Revoked key 0e9a…. It is refused on its next request, and the edge ends what i
 
 A key is named by its id, by eight or more of its id's first digits, or by its listed prefix. A key that leaked is revoked by itself without knowing its id: pipe it in, `billet applications keys revoke --stdin < leaked.key`. A whole key is never given as an argument, where every process on the host could read it, and the command refuses one.
 
-A revoked key is refused on its next request. What it is running (a browser session's CDP connection, a live view) is ended by the edge within about two seconds, and otherwise within about thirty seconds, while the ledger answers (one that does not answer holds every check back) and while the edge holds few keys at once: the thirty-second check reads each key in use in turn, so with many keys holding streams a pass can run into the next and the bound grows with them. A new request on the key is refused at once either way, since each request reads its key from the ledger; the browser session itself is not released, and ends by its own release or timeout.
+A revoked key is refused on its next request. What it is running (a browser session's CDP connection, a live view) is ended by the edge within about two seconds, and otherwise within about thirty seconds, while the ledger answers (one that does not answer holds every check back): the thirty-second check reads the keys in use 256 to a read, so it holds however many keys hold streams until thousands do (a ledger that cannot answer 256 at once is read a key at a time, as it always was, and the bound then grows with the keys held); on a slow ledger the watch's other checks can delay it by up to twenty seconds more (#1204). A new request on the key is refused at once either way, since each request reads its key from the ledger; the browser session itself is not released, and ends by its own release or timeout.
 
 ## Quotas
 
@@ -73,6 +73,46 @@ $ billet applications quota backend --concurrent-sessions 50 --sessions-per-minu
 ```
 
 A request past a quota is refused with `429 Too Many Requests`, the code `quota_exceeded` and a `quota` member naming which quota refused it (`contexts`, `concurrent_sessions` or `sessions_per_minute`); the per-minute quota also sends `Retry-After`, in seconds.
+
+## Browser sessions
+
+Where `server.browsers` is set ([configuration](../reference/configuration.md)) and nodes run browser sessions, a key carrying `browser:sessions` starts, reads and releases its application's sessions. A session is a fork of a browser golden in a network namespace of its own, starting from a fresh profile, and destroyed after its run; it is charged to its application's quotas until its compute is proved gone.
+
+| Route | What |
+|---|---|
+| `POST /api/v1/browser/sessions` | start one: a JSON object, every member optional. `interactive` marks one a person will watch; `idle_timeout_s` and `lifetime_s` ask for its release after that many seconds unused and at all (zero or absent is the configuration's default, more than its maximum is refused 400); `identity` gives the browser's chosen fields (`locale`, `languages`, `timezone`, `screen`, `window`, `scale`, `device`, `viewport`, `touch_points`, `mode`, `rendering`). Answers `201` with the session `starting`. `context_id` and `persist` are refused `409 context_not_ready` until saved browser state is offered (#1023); a quota answers `429`, and no room or no browser golden answers `503` |
+| `GET /api/v1/browser/sessions` | the application's open sessions, or with `all=true` its ended ones too, newest first |
+| `GET /api/v1/browser/sessions/<id>` | one session: its state (`starting`, `running`, `releasing`, `released`, `failed`), when it was made, started, ends at the latest and ended, why it was released, the browser it runs (`product`), the identity it was given and, under `guest_report`, what the guest reported of its own fields (`chrome`, `user_agent`, `cpus`, `device_memory`, `webgl_renderer`, `fonts`): the guest's word, never billet's. While it runs, `cdp_url` is where its CDP is reached |
+| `POST /api/v1/browser/sessions/<id>/release` | ask for its release, answered `202`; the session is `releasing` until its compute is proved gone, then `released` |
+
+Another application's session is answered as one that does not exist. A session is released on its application's request, after its idle timeout or lifetime, when its start is not proved within the configured bound, and when its application is removed; a timeout only asks for the release, and the session ends on its compute's proof.
+
+### Driving a session over CDP
+
+`cdp_url` is `wss://<edge>/api/v1/browser/sessions/<id>/cdp`. Connect to it as a WebSocket over HTTP/1.1, with the key as `Authorization: Bearer bak_…`, and speak the Chrome DevTools Protocol to the browser:
+
+```js
+const browser = await chromium.connectOverCDP(session.cdp_url, {
+  headers: { Authorization: `Bearer ${process.env.BILLET_KEY}` },
+});
+```
+
+The edge refuses a request carrying an `Origin`, so no web page's script reaches a browser, even one the edge served; a program's client sends none. It sends the browser a handshake of its own, made of the client's `Sec-WebSocket-Key` alone, so neither the key nor any other header reaches the guest, and answers the client with its own `101` once the browser has accepted, never with what the guest wrote. Nothing may follow the handshake on the connection before that answer. After it the edge carries the WebSocket's bytes both ways and reads none of them.
+
+An open connection is the session's activity: its idle timeout does not run while one is open. It ends when the session stops running, when its key is revoked or its application removed (and what the client had sent but the browser had not yet read is dropped, never delivered), and when the edge stops. An application holds at most 64 open at once, and the edge 512.
+
+### A session's live view
+
+An application hands its end user one session's live view with a short-lived token, minted by a key carrying `browser:live-view`. This is the view's backend; the page and SDKs a person sees it through are [#1026](https://github.com/billet-dev/billet/issues/1026)'s.
+
+| Route | What |
+|---|---|
+| `POST /api/v1/browser/sessions/<id>/live-view` | mint a token: `mode` is `view` (the session's frames alone) or `input` (its frames, and the pointer, keys and text of the viewer holding input), and `ttl_s` how long it may open views for, 30 to 3600 seconds (absent, ten minutes). Answers `201` with `token`, shown once (billet keeps only its hash), `url`, the view's WebSocket, and `subprotocol`. A session whose release was asked, or that ended, answers `409`, and so does one holding 16 tokens that may still open a view (a token of a key since revoked does not count), or 256 tokens in all |
+| `DELETE /api/v1/browser/live-views/<id>` | revoke a token; the views it opened end |
+
+The token never goes in the URL, where a log could keep it: the viewer offers two WebSocket subprotocols, `billet.live-view.v1` and `billet.token.` followed by the token, as a browser's `new WebSocket(url, ["billet.live-view.v1", "billet.token." + token])` does. A token opens views until it expires; a view already open ends when the token is revoked, when the key that minted it is revoked or its application removed, or when the session ends, never at the expiry alone, since a person signing in takes minutes. A token that only expired stays revocable until its session ends, for a view it may have opened; a revoked one is forgotten an hour after its revocation, and every one of a session's when it ends.
+
+An interactive session (`interactive` at its start) idles for `server.browsers.interactive_idle_timeout` rather than `idle_timeout`, and an attached viewer keeps it in use.
 
 ## Removing an application
 

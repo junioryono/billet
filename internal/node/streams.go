@@ -30,8 +30,12 @@ func (r *Runner) OpenStream(ctx context.Context, open nodeapi.StreamOpen) (io.Re
 		return r.openWorkspaceTerminal(ctx, open)
 	case nodeapi.StreamWorkspacePort:
 		return r.openWorkspacePort(ctx, open)
+	case nodeapi.StreamWorkspaceCheckout:
+		return r.openWorkspaceCheckout(ctx, open)
 	case nodeapi.StreamBrowserCDP, nodeapi.StreamBrowserView, nodeapi.StreamBrowserInput:
 		return r.openBrowserStream(ctx, open)
+	case nodeapi.StreamBrowserProfile:
+		return r.openBrowserProfile(ctx, open)
 	default:
 		return nil, &mux.Refusal{Code: nodeapi.StreamUnknownKind, Reason: "this node does not open that kind of stream"}
 	}

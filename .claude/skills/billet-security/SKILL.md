@@ -23,6 +23,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **Untrusted work needs a real boundary and a network of its own, and each backend answers differently.**
 - **A guest's network policy is keyed by its interface and its own resolver socket, never by anything it wrote.**
 - **A workspace is reached only by a socket the node makes inside its namespace, to a preview port, and the host proves both refusals before the VMM starts (#510).**
+- **A workspace's checkout is read by git as its owner, never root, running nothing its repository configures, and only the node's provider may freeze it (#1039).**
 - **A guest reaches its storage network only by a mark its own rules set and the role's guard admits, and only a listed guest has one (#513).**
 - **A Bedrock role is assumed with an external id billet derives from the deployment and the owner, never one the caller chose (#513).**
 - **A registration proves who you are; only a command proves what you may do.**
@@ -51,9 +52,11 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **A credential home's key and a model credential reach one guest's metadata and nowhere else, and only `Document` renders them (#513).**
 - **A repository token reaches one guest's metadata, one repository and an hour, and the guest's helper answers git for https://github.com alone (#512).**
 - **A workspace's secrets reach one guest's receiver over vsock, never its metadata, a disk or a log, and only beside a token GitHub's proof minted (#1008).**
+- **An EFS home's credential is minted by the control plane for one owner's access point and an hour, reaches one node's memory and never its guest, and a file system without billet's deny-only policy is refused (#1176, #1177).**
 - **A 1Password service-account token is sealed under its scope's data key, opened only by a sync, and reaches only `op`'s environment (#1008).**
 - **A credential the node wire carries renders redacted everywhere but on the wire, and nothing logs a command whole (#1001).**
 - **What billet keeps at rest is sealed for its owner and row under a key the ledger never holds, and a key the ledger names is never answered by minting another (#1024).**
+- **A browser context's profile is sealed on the plane as it arrives, a node and a store each hold none of its keys, and a deleted context never has a data key again (#1023).**
 
 ### Cache credentials: [references/cache-credentials.md](references/cache-credentials.md)
 
@@ -88,6 +91,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **The device grant is the command line's alone, behind a confirmation naming what asked.**
 - **MCP takes only a token minted for it, and the SDK decides nothing.**
 - **In-flight token grants are held apart from sessions.**
+- **A browser session's CDP is its application's, carries nothing of the request but the WebSocket key, and answers the client with the edge's own 101 (#1022).**
 - **An application's key is a hash, the API's alone, permits only its scopes and no person's route, and its revocation ends what it is running (#1025, ADR-044).**
 
 ### Root-owned evidence: [references/host-evidence.md](references/host-evidence.md)

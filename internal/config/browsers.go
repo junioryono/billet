@@ -1,7 +1,9 @@
 package config
 
 import (
+	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -24,6 +26,11 @@ type BrowsersConfig struct {
 	// name. Absent, 5m and 30m.
 	IdleTimeout    string `yaml:"idle_timeout,omitempty"`
 	MaxIdleTimeout string `yaml:"max_idle_timeout,omitempty"`
+	// InteractiveIdleTimeout and MaxInteractiveIdleTimeout are the same for an
+	// interactive session, one a person signs in through its live view and whose viewer
+	// keeps it in use: a person is slower than a program. Absent, 15m and 2h.
+	InteractiveIdleTimeout    string `yaml:"interactive_idle_timeout,omitempty"`
+	MaxInteractiveIdleTimeout string `yaml:"max_interactive_idle_timeout,omitempty"`
 	// Lifetime is how long a session may run at all before its release is asked, when
 	// its request names none, and MaxLifetime the most a request may name. Absent, 1h
 	// and 24h.
@@ -32,15 +39,20 @@ type BrowsersConfig struct {
 	// StartTimeout is how long a session's start may go unproved before its release is
 	// asked as a failed start. Absent, 3m.
 	StartTimeout string `yaml:"start_timeout,omitempty"`
+	// Contexts keeps an application's saved browser state between its sessions (#1023).
+	// Absent, a session that names a context is refused.
+	Contexts *BrowserContextsConfig `yaml:"contexts,omitempty"`
 }
 
 // The browser sessions' timeouts when server.browsers names none.
 const (
-	DefaultBrowserIdleTimeout    = 5 * time.Minute
-	DefaultBrowserMaxIdleTimeout = 30 * time.Minute
-	DefaultBrowserLifetime       = time.Hour
-	DefaultBrowserMaxLifetime    = 24 * time.Hour
-	DefaultBrowserStartTimeout   = 3 * time.Minute
+	DefaultBrowserIdleTimeout               = 5 * time.Minute
+	DefaultBrowserMaxIdleTimeout            = 30 * time.Minute
+	DefaultBrowserInteractiveIdleTimeout    = 15 * time.Minute
+	DefaultBrowserMaxInteractiveIdleTimeout = 2 * time.Hour
+	DefaultBrowserLifetime                  = time.Hour
+	DefaultBrowserMaxLifetime               = 24 * time.Hour
+	DefaultBrowserStartTimeout              = 3 * time.Minute
 )
 
 // MinBrowserTimeout is the least any browser session timeout may be, configured or
@@ -49,7 +61,17 @@ const MinBrowserTimeout = 30 * time.Second
 
 // BrowserTimeouts are the timeouts in force.
 type BrowserTimeouts struct {
-	Idle, MaxIdle, Lifetime, MaxLifetime, Start time.Duration
+	Idle, MaxIdle, InteractiveIdle, MaxInteractiveIdle, Lifetime, MaxLifetime, Start time.Duration
+}
+
+// IdleFor is the idle timeout a session takes when its request names none, and the
+// most it may name: an interactive session's, or any other's.
+func (t BrowserTimeouts) IdleFor(interactive bool) (time.Duration, time.Duration) {
+	if interactive {
+		return t.InteractiveIdle, t.MaxInteractiveIdle
+	}
+
+	return t.Idle, t.MaxIdle
 }
 
 // Timeouts is the timeouts in force: each configured one, or its default. Validation
@@ -57,15 +79,18 @@ type BrowserTimeouts struct {
 func (b *BrowsersConfig) Timeouts() BrowserTimeouts {
 	if b == nil {
 		return BrowserTimeouts{Idle: DefaultBrowserIdleTimeout, MaxIdle: DefaultBrowserMaxIdleTimeout,
+			InteractiveIdle: DefaultBrowserInteractiveIdleTimeout, MaxInteractiveIdle: DefaultBrowserMaxInteractiveIdleTimeout,
 			Lifetime: DefaultBrowserLifetime, MaxLifetime: DefaultBrowserMaxLifetime, Start: DefaultBrowserStartTimeout}
 	}
 
 	return BrowserTimeouts{
-		Idle:        orDefault(b.IdleTimeout, DefaultBrowserIdleTimeout),
-		MaxIdle:     orDefault(b.MaxIdleTimeout, DefaultBrowserMaxIdleTimeout),
-		Lifetime:    orDefault(b.Lifetime, DefaultBrowserLifetime),
-		MaxLifetime: orDefault(b.MaxLifetime, DefaultBrowserMaxLifetime),
-		Start:       orDefault(b.StartTimeout, DefaultBrowserStartTimeout),
+		Idle:               orDefault(b.IdleTimeout, DefaultBrowserIdleTimeout),
+		MaxIdle:            orDefault(b.MaxIdleTimeout, DefaultBrowserMaxIdleTimeout),
+		InteractiveIdle:    orDefault(b.InteractiveIdleTimeout, DefaultBrowserInteractiveIdleTimeout),
+		MaxInteractiveIdle: orDefault(b.MaxInteractiveIdleTimeout, DefaultBrowserMaxInteractiveIdleTimeout),
+		Lifetime:           orDefault(b.Lifetime, DefaultBrowserLifetime),
+		MaxLifetime:        orDefault(b.MaxLifetime, DefaultBrowserMaxLifetime),
+		Start:              orDefault(b.StartTimeout, DefaultBrowserStartTimeout),
 	}
 }
 
@@ -151,7 +176,9 @@ func (c *Config) validateBrowsers() []error {
 	for _, f := range []struct {
 		key, raw string
 	}{
-		{"idle_timeout", b.IdleTimeout}, {"max_idle_timeout", b.MaxIdleTimeout}, {"lifetime", b.Lifetime},
+		{"idle_timeout", b.IdleTimeout}, {"max_idle_timeout", b.MaxIdleTimeout},
+		{"interactive_idle_timeout", b.InteractiveIdleTimeout},
+		{"max_interactive_idle_timeout", b.MaxInteractiveIdleTimeout}, {"lifetime", b.Lifetime},
 		{"max_lifetime", b.MaxLifetime}, {"start_timeout", b.StartTimeout},
 	} {
 		if f.raw == "" {
@@ -178,6 +205,11 @@ func (c *Config) validateBrowsers() []error {
 		if t.Idle > t.MaxIdle {
 			errs = append(errs, fmt.Errorf("server.browsers.idle_timeout %s is more than max_idle_timeout %s",
 				t.Idle, t.MaxIdle))
+		}
+
+		if t.InteractiveIdle > t.MaxInteractiveIdle {
+			errs = append(errs, fmt.Errorf("server.browsers.interactive_idle_timeout %s is more than "+
+				"max_interactive_idle_timeout %s", t.InteractiveIdle, t.MaxInteractiveIdle))
 		}
 
 		if t.Lifetime > t.MaxLifetime {
@@ -215,6 +247,131 @@ func (c *Config) validateBrowsers() []error {
 		}
 
 		seen[image] = true
+	}
+
+	return errs
+}
+
+// BrowserContextsConfig is `server.browsers.contexts`: where an application's saved
+// browser state (#1023) is kept, each version sealed before it leaves the control plane.
+// Absent, this control plane keeps no context: a session that names one is refused, and
+// nothing is saved.
+type BrowserContextsConfig struct {
+	// Store is the one object store a context's versions are kept in.
+	Store BrowserContextStore `yaml:"store"`
+	// SaveTimeout bounds a persisting session's save, from its release: past it the
+	// session is released without one, its version failed. Absent, 10m.
+	SaveTimeout string `yaml:"save_timeout,omitempty"`
+}
+
+// BrowserContextStore names exactly one place a context's sealed versions are kept.
+type BrowserContextStore struct {
+	// S3 is a bucket billet reaches with its own signer.
+	S3 *ObjectStoreS3 `yaml:"s3,omitempty"`
+	// Directory is a directory on the control plane's own host, for one controller on a
+	// SQLite ledger: a standby on another host could not read it.
+	Directory string `yaml:"directory,omitempty"`
+}
+
+// ObjectStoreS3 is an S3 bucket, or an S3-compatible store, billet writes objects to.
+type ObjectStoreS3 struct {
+	// Bucket, Region, Prefix and Endpoint are as backup.s3's: Region is the signing
+	// region, and with no Endpoint selects the AWS host; Prefix isolates a deployment
+	// inside a shared bucket, and is what an IAM policy is scoped to.
+	Bucket   string `yaml:"bucket"`
+	Region   string `yaml:"region"`
+	Prefix   string `yaml:"prefix,omitempty"`
+	Endpoint string `yaml:"endpoint,omitempty"`
+	// KMSKeyID selects a customer-managed key for S3's own encryption at rest, beneath
+	// billet's sealing; empty is SSE-S3.
+	KMSKeyID string `yaml:"kms_key_id,omitempty"`
+}
+
+// DefaultBrowserContextsPrefix is the prefix a context store's bucket keeps versions
+// under when it names none.
+const DefaultBrowserContextsPrefix = "billet-browser-contexts"
+
+// The bounds of a context's save.
+const (
+	DefaultBrowserSaveTimeout = 10 * time.Minute
+	MinBrowserSaveTimeout     = time.Minute
+)
+
+// SaveTimeoutDuration is the save timeout in force.
+func (b *BrowserContextsConfig) SaveTimeoutDuration() time.Duration {
+	if b == nil {
+		return DefaultBrowserSaveTimeout
+	}
+
+	return orDefault(b.SaveTimeout, DefaultBrowserSaveTimeout)
+}
+
+// ContextStoreS3 is the context store's bucket with its defaults applied, or nil when
+// the store is not a bucket.
+func (b *BrowserContextsConfig) ContextStoreS3() *ObjectStoreS3 {
+	if b == nil || b.Store.S3 == nil {
+		return nil
+	}
+
+	s := *b.Store.S3
+	s.Bucket, s.Region = strings.TrimSpace(s.Bucket), strings.TrimSpace(s.Region)
+	s.Prefix, s.Endpoint = strings.TrimSpace(s.Prefix), strings.TrimSpace(s.Endpoint)
+	s.KMSKeyID = strings.TrimSpace(s.KMSKeyID)
+
+	if s.Prefix == "" {
+		s.Prefix = DefaultBrowserContextsPrefix
+	}
+
+	return &s
+}
+
+// CheckObjectStoreS3 checks a bucket billet writes objects to, where naming its block.
+func CheckObjectStoreS3(where string, s ObjectStoreS3) []error {
+	return checkS3Bucket(where, s.Bucket, s.Region, s.Prefix, s.Endpoint)
+}
+
+// validateBrowserContexts checks `server.browsers.contexts`.
+func (c *Config) validateBrowserContexts() []error {
+	if c.Server == nil || c.Server.Browsers == nil || c.Server.Browsers.Contexts == nil {
+		return nil
+	}
+
+	b := c.Server.Browsers.Contexts
+	store := b.Store
+
+	var errs []error
+
+	switch {
+	case store.S3 == nil && store.Directory == "":
+		errs = append(errs, errors.New("server.browsers.contexts.store names neither s3 nor directory; a "+
+			"context's versions are kept in exactly one"))
+	case store.S3 != nil && store.Directory != "":
+		errs = append(errs, errors.New("server.browsers.contexts.store names both s3 and directory; a "+
+			"context's versions are kept in exactly one"))
+	case store.S3 != nil:
+		errs = append(errs, CheckObjectStoreS3("server.browsers.contexts.store.s3", *b.ContextStoreS3())...)
+	case !filepath.IsAbs(store.Directory) || filepath.Clean(store.Directory) != store.Directory:
+		// A PATH IS REFUSED, NEVER NORMALISED: it is where every saved profile lands.
+		errs = append(errs, fmt.Errorf("server.browsers.contexts.store.directory %q is not a clean absolute "+
+			"path", store.Directory))
+	case c.Server.LedgerBackend() == StatePostgres:
+		// A DIRECTORY IS ONE HOST'S: a standby controller that takes over a PostgreSQL
+		// ledger on another host would find every READY version the ledger names missing.
+		errs = append(errs, errors.New("server.browsers.contexts.store.directory is one host's, and a "+
+			"PostgreSQL ledger may be served by a controller on another; keep contexts in s3"))
+	}
+
+	if b.SaveTimeout != "" {
+		d, err := time.ParseDuration(b.SaveTimeout)
+
+		switch {
+		case err != nil:
+			errs = append(errs, fmt.Errorf("server.browsers.contexts.save_timeout %q is not a Go duration such "+
+				"as 10m", b.SaveTimeout))
+		case d < MinBrowserSaveTimeout:
+			errs = append(errs, fmt.Errorf("server.browsers.contexts.save_timeout %s is under %s, too short to "+
+				"carry a saved profile", d, MinBrowserSaveTimeout))
+		}
 	}
 
 	return errs

@@ -2,6 +2,7 @@ package awspolicy
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"slices"
 	"strings"
@@ -837,6 +838,107 @@ func TestABackupPolicyRefusesAWideningResource(t *testing.T) {
 				t.Fatal("the generator accepted a resource that widens the grant")
 			}
 		})
+	}
+}
+
+// A BROWSER CONTEXT STORE IS GRANTED ITS OWN PREFIX'S OBJECTS AND NOTHING WIDER: get,
+// put and delete under the prefix, a customer-managed key only through S3, and a
+// resource that is not literal refused.
+func TestABrowserContextPolicyIsScopedToItsPrefix(t *testing.T) {
+	key := "arn:aws:kms:eu-west-1:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab"
+
+	// THE BUCKET IN ANOTHER REGION THAN THE COMPUTE'S, its key in its own.
+	p, err := Inputs{
+		Region: "us-west-2", NoCompute: true, Owner: "0f1e2d3c4b5a69788796a5b4c3d2e1f0",
+		BrowserContexts: &BrowserContexts{Bucket: "billet-contexts", Prefix: "billet-browser-contexts",
+			Region: "eu-west-1", KMSKeyARN: key},
+	}.Build()
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+
+	var objects, kms *Statement
+
+	for i := range p.Statement {
+		switch p.Statement[i].Sid {
+		case "BilletBrowserContextObjects":
+			objects = &p.Statement[i]
+		case "BilletBrowserContextKMSUse":
+			kms = &p.Statement[i]
+		}
+	}
+
+	if objects == nil || kms == nil {
+		t.Fatalf("the policy has no browser context statements: %+v", p.Statement)
+	}
+
+	if want := []string{"arn:aws:s3:::billet-contexts/billet-browser-contexts/0f1e2d3c4b5a69788796a5b4c3d2e1f0/" +
+		"browser-contexts/*"}; !slices.Equal(objects.Resource, want) {
+		t.Errorf("the objects' resource is %v, want %v", objects.Resource, want)
+	}
+
+	if want := []string{"s3:GetObject", "s3:PutObject", "s3:DeleteObject"}; !slices.Equal(objects.Action, want) {
+		t.Errorf("the objects' actions are %v, want %v", objects.Action, want)
+	}
+
+	condition, err := json.Marshal(kms.Condition)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !slices.Equal(kms.Resource, []string{key}) ||
+		string(condition) != `{"StringEquals":{"kms:ViaService":"s3.eu-west-1.amazonaws.com"}}` {
+		t.Errorf("the key's statement is %+v (%s), want the one key through the bucket's S3 alone", kms, condition)
+	}
+
+	// AN ACCOUNT-WIDE POLICY, which names no deployment, reaches every deployment's versions
+	// under the prefix and nothing beside them.
+	wide, err := Inputs{Region: "us-west-2", NoCompute: true,
+		BrowserContexts: &BrowserContexts{Bucket: "billet-contexts", Prefix: "billet-browser-contexts"}}.Build()
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+
+	var granted []Statement
+
+	for _, s := range wide.Statement {
+		if s.Sid == "BilletBrowserContextObjects" {
+			granted = append(granted, s)
+		}
+	}
+
+	if len(granted) != 1 || !slices.Equal(granted[0].Resource,
+		[]string{"arn:aws:s3:::billet-contexts/billet-browser-contexts/*/browser-contexts/*"}) {
+		t.Errorf("an account-wide policy grants the objects as %+v, want one statement on every deployment's", granted)
+	}
+
+	for name, c := range map[string]struct {
+		region string
+		b      BrowserContexts
+		want   string
+	}{
+		"a wildcard bucket": {"us-west-2", BrowserContexts{Bucket: "billet-*", Prefix: "contexts"}, "contains a wildcard"},
+		"a wildcard prefix": {"us-west-2", BrowserContexts{Bucket: "billet-contexts", Prefix: "*"}, "contains a wildcard"},
+		"no prefix":         {"us-west-2", BrowserContexts{Bucket: "billet-contexts"}, "needs its S3 bucket and prefix"},
+		"a key that is none": {"us-west-2", BrowserContexts{Bucket: "billet-contexts", Prefix: "contexts",
+			KMSKeyARN: "alias/billet"}, "browser context KMS key"},
+		"a key with no region": {"", BrowserContexts{Bucket: "billet-contexts", Prefix: "contexts",
+			KMSKeyARN: key}, "needs the region"},
+		"a key that is no one key": {"us-west-2", BrowserContexts{Bucket: "billet-contexts", Prefix: "contexts",
+			KMSKeyARN: "arn:aws:kms:us-west-2:123456789012:key/${aws:username}"}, "KMS key"},
+		"a bucket in another partition": {"us-west-2", BrowserContexts{Bucket: "billet-contexts", Prefix: "contexts",
+			Region: "cn-north-1"}, "is in partition"},
+		"a bucket in a partition billet knows no endpoint of": {"us-west-2", BrowserContexts{Bucket: "billet-contexts",
+			Prefix: "contexts", Region: "us-iso-east-1"}, "derives no endpoint"},
+		"a bucket taking a region billet knows no endpoint of": {"us-iso-east-1", BrowserContexts{
+			Bucket: "billet-contexts", Prefix: "contexts"}, "derives no endpoint"},
+		"a bucket of its own region beside a compute billet knows no endpoint of": {"us-iso-east-1",
+			BrowserContexts{Bucket: "billet-contexts", Prefix: "contexts", Region: "us-west-2"}, "derives no endpoint"},
+	} {
+		if _, err := (Inputs{Region: c.region, NoCompute: true, BrowserContexts: &c.b}).Build(); err == nil ||
+			!strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: %v, want a refusal naming %q", name, err, c.want)
+		}
 	}
 }
 

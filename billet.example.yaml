@@ -344,6 +344,22 @@ server:
   #     egress:
   #       allow: [registry.npmjs.org, "*.pypi.org"]
   #     preview_ports: [3000]
+  #     # EACH OWNER'S CREDENTIAL HOME (#513): the agent's configuration directory,
+  #     # shared by every workspace of its owner and outside every golden and fork.
+  #     # Set, a workspace starts only with its owner's home, and is placed only on a
+  #     # node that attaches this backend. cephfs is each workspace node's
+  #     # node.ceph.homes; efs is one EFS file system the control plane provisions an
+  #     # access point per owner on, minting each workspace a credential for that one
+  #     # access point (#1176, #1177). `billet check` proves the file system's
+  #     # deny-only policy, its encryption and mount targets, and the client role.
+  #     homes:
+  #       backend: efs
+  #       efs:
+  #         region: us-west-2
+  #         file_system_id: fs-0123456789abcdef0
+  #         client_role_arn: arn:aws:iam::123456789012:role/billet-homes-client
+  #         # owners' uids, and billet's check's, each never shared or freed
+  #         uid_range: {first: 1000000000, last: 1999999999}
 
   # APPLICATION BROWSER SESSIONS (#1022): an application's run of a browser, a fork
   # of a browser golden in a network namespace of its own, started from a fresh
@@ -352,17 +368,36 @@ server:
   # an image named here (`billet workspaces goldens build --browser`), at most
   # max_vcpu and max_memory. A session's release is asked after idle_timeout without
   # activity, after lifetime at all, or when its start is not proved by
-  # start_timeout; a request may ask up to max_idle_timeout and max_lifetime. Time
-  # only asks: the session ends when its VMM is proved gone. Each at least 30s.
+  # start_timeout; a request may ask up to max_idle_timeout and max_lifetime. An
+  # interactive session, one a person signs in through its live view, idles for
+  # interactive_idle_timeout instead, up to max_interactive_idle_timeout. Time only
+  # asks: the session ends when its VMM is proved gone. Each at least 30s.
   # browsers:
   #   golden_images: [chrome@verified]
   #   max_vcpu: 2
   #   max_memory: 4GiB
   #   idle_timeout: 5m
   #   max_idle_timeout: 30m
+  #   interactive_idle_timeout: 15m
+  #   max_interactive_idle_timeout: 2h
   #   lifetime: 1h
   #   max_lifetime: 24h
   #   start_timeout: 3m
+  #
+  #   # An application's saved browser state (#1023): a context is kept between its
+  #   # sessions, each save sealed on this control plane under the context's own data
+  #   # key and kept in exactly one store, a bucket or a directory on this host under
+  #   # the server's state directory, the one the packaged unit lets it write
+  #   # (refused with a PostgreSQL ledger, whose standby may be another host). A
+  #   # persisting session's save may take save_timeout from its release, at least
+  #   # 1m; past it the session is released without it. Absent, no context is kept.
+  #   contexts:
+  #     store:
+  #       s3:
+  #         bucket: billet-browser-contexts
+  #         region: us-west-2
+  #       # or: directory: /var/lib/billet/server/browser-contexts
+  #     save_timeout: 10m
 
   # A workspace agent's Bedrock credential, for an owner who brings no
   # subscription login (#513): the control plane assumes the role the owner names,

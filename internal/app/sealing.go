@@ -578,6 +578,13 @@ func DataKeyFor(ctx context.Context, a *alloc.Allocator, ring sealing.Ring, doma
 		return alloc.DataKey{}, err
 	}
 
+	// A BROWSER CONTEXT'S DATA KEY IS MADE ONLY WHILE ITS CONTEXT STANDS (#1023), by the
+	// context's own path, so a deleted context never has one again.
+	if domain == sealing.DomainBrowserContexts {
+		return alloc.DataKey{}, errors.New("a browser context's data key is made with its context, " +
+			"never here")
+	}
+
 	for range prepareAttempts {
 		dk, err := a.ExistingDataKey(ctx, string(domain), owner)
 		if err == nil || !errors.Is(err, alloc.ErrNoDataKey) {

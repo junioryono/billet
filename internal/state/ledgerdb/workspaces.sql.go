@@ -620,7 +620,7 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
        epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
        updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
-       secrets_refusal
+       secrets_refusal, request_guarded, removal_refusal
   FROM workspaces
  WHERE state NOT IN ('destroyed', 'failed')
  ORDER BY created_at, id
@@ -668,6 +668,8 @@ func (q *Queries) ListOpenWorkspaces(ctx context.Context) ([]Workspace, error) {
 			&i.Network,
 			&i.TokenRefusal,
 			&i.SecretsRefusal,
+			&i.RequestGuarded,
+			&i.RemovalRefusal,
 		); err != nil {
 			return nil, err
 		}
@@ -919,7 +921,7 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
        epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
        updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
-       secrets_refusal
+       secrets_refusal, request_guarded, removal_refusal
   FROM workspaces
  WHERE (CAST($1 AS BIGINT) = 1 OR state NOT IN ('destroyed', 'failed'))
  ORDER BY created_at DESC, id
@@ -973,6 +975,8 @@ func (q *Queries) ListWorkspaces(ctx context.Context, arg ListWorkspacesParams) 
 			&i.Network,
 			&i.TokenRefusal,
 			&i.SecretsRefusal,
+			&i.RequestGuarded,
+			&i.RemovalRefusal,
 		); err != nil {
 			return nil, err
 		}
@@ -992,7 +996,7 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
        epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
        updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
-       secrets_refusal
+       secrets_refusal, request_guarded, removal_refusal
   FROM workspaces
  WHERE owner_id = $1 AND owner_id > 0
    AND (CAST($2 AS BIGINT) = 1 OR state NOT IN ('destroyed', 'failed'))
@@ -1049,6 +1053,8 @@ func (q *Queries) ListWorkspacesOfOwner(ctx context.Context, arg ListWorkspacesO
 			&i.Network,
 			&i.TokenRefusal,
 			&i.SecretsRefusal,
+			&i.RequestGuarded,
+			&i.RemovalRefusal,
 		); err != nil {
 			return nil, err
 		}
@@ -1126,7 +1132,7 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
        epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
        updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
-       secrets_refusal
+       secrets_refusal, request_guarded, removal_refusal
   FROM workspaces WHERE id = $1
 `
 
@@ -1164,6 +1170,8 @@ func (q *Queries) ReadWorkspace(ctx context.Context, id string) (Workspace, erro
 		&i.Network,
 		&i.TokenRefusal,
 		&i.SecretsRefusal,
+		&i.RequestGuarded,
+		&i.RemovalRefusal,
 	)
 	return i, err
 }
@@ -1366,25 +1374,31 @@ func (q *Queries) RecordWorkspaceDispatch(ctx context.Context, arg RecordWorkspa
 const requestWorkspace = `-- name: RequestWorkspace :execrows
 UPDATE workspaces
    SET request = $1, requested_by = $2, requested_at = $3,
+       request_guarded = $4,
+       removal_refusal = CASE WHEN $1 = 'destroy' THEN '' ELSE removal_refusal END,
        updated_at = $3, epoch = epoch + 1
- WHERE id = $4 AND state NOT IN ('destroyed', 'failed')
+ WHERE id = $5 AND state NOT IN ('destroyed', 'failed')
    AND (request = '' OR request = $1)
 `
 
 type RequestWorkspaceParams struct {
-	Request     string
-	RequestedBy string
-	RequestedAt string
-	ID          string
+	Request        string
+	RequestedBy    string
+	RequestedAt    string
+	RequestGuarded int64
+	ID             string
 }
 
 // Record an explicit request that names a workspace. Only an open workspace with no
-// other request outstanding takes one; the same request again is the same act.
+// other request outstanding takes one; the same request again is the same act. Whether
+// a destroy is guarded (#1039) is written with it, and a removal's last refusal is
+// forgotten when a removal is recorded again.
 func (q *Queries) RequestWorkspace(ctx context.Context, arg RequestWorkspaceParams) (int64, error) {
 	result, err := q.db.ExecContext(ctx, requestWorkspace,
 		arg.Request,
 		arg.RequestedBy,
 		arg.RequestedAt,
+		arg.RequestGuarded,
 		arg.ID,
 	)
 	if err != nil {
@@ -1455,6 +1469,27 @@ func (q *Queries) SetWorkspaceGenerationState(ctx context.Context, arg SetWorksp
 		arg.ID,
 		arg.FromState,
 	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const setWorkspaceRemovalRefusal = `-- name: SetWorkspaceRemovalRefusal :execrows
+UPDATE workspaces SET removal_refusal = $1
+ WHERE id = $2 AND removal_refusal <> $1
+`
+
+type SetWorkspaceRemovalRefusalParams struct {
+	RemovalRefusal string
+	ID             string
+}
+
+// Why a guarded removal was refused when it was carried out (#1039), a closed reason
+// code. Written in the transaction that clears the request, whose own write moves the
+// epoch.
+func (q *Queries) SetWorkspaceRemovalRefusal(ctx context.Context, arg SetWorkspaceRemovalRefusalParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, setWorkspaceRemovalRefusal, arg.RemovalRefusal, arg.ID)
 	if err != nil {
 		return 0, err
 	}

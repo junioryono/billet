@@ -1,0 +1,12 @@
+{
+  "kind": "StreamOpen.kind",
+  "lease": "StreamOpen.lease",
+  "compute": "StreamOpen.compute",
+  "port": 4636,
+  "session": "StreamOpen.session",
+  "profile": {
+    "direction": "StreamOpen.profile.direction",
+    "size": 1700367891,
+    "digest": "StreamOpen.profile.digest"
+  }
+}

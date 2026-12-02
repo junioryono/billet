@@ -56,6 +56,8 @@ type Requests struct {
 	now   func() time.Time
 	// kick wakes the controller at once, so a start is not left for the next tick.
 	kick chan struct{}
+	// profiles carries a context's profiles (#1023), nil where none are kept.
+	profiles Profiles
 }
 
 // Option configures Requests and a Controller.
@@ -66,6 +68,7 @@ type options struct {
 	every            time.Duration
 	findEvery, grace time.Duration
 	kick             chan struct{}
+	profiles         Profiles
 }
 
 // WithClock replaces the clock.
@@ -107,7 +110,7 @@ func NewRequests(a *alloc.Allocator, cfg *config.BrowsersConfig, opts ...Option)
 
 	o := resolve(opts)
 
-	return &Requests{alloc: a, cfg: cfg, now: o.now, kick: o.kick}, nil
+	return &Requests{alloc: a, cfg: cfg, now: o.now, kick: o.kick, profiles: o.profiles}, nil
 }
 
 // Configured reports whether this control plane starts sessions.
@@ -126,6 +129,12 @@ type StartRequest struct {
 	// IdleTimeout and Lifetime are what the request asks; zero is server.browsers'
 	// default, and more than its maximum is refused.
 	IdleTimeout, Lifetime time.Duration
+	// ContextID is the context the session starts from (#1023), empty for a fresh
+	// profile; such a session takes its context's identity, and Identity is nil. Persist
+	// saves the context when the session is released, which makes the session its one
+	// writer.
+	ContextID string
+	Persist   bool
 }
 
 // DefaultIdentity is the identity a session that names none starts with: a desktop
@@ -150,9 +159,13 @@ func (r *Requests) Start(ctx context.Context, req StartRequest) (browser.Session
 
 	t := r.cfg.Timeouts()
 
+	// AN INTERACTIVE SESSION'S IDLE TIMEOUT IS ITS OWN: a person signing in is slower than
+	// a program, and its viewer keeps it in use.
+	defIdle, maxIdle := t.IdleFor(req.Interactive)
+
 	idle, lifetime := req.IdleTimeout, req.Lifetime
 	if idle == 0 {
-		idle = t.Idle
+		idle = defIdle
 	}
 
 	if lifetime == 0 {
@@ -162,13 +175,26 @@ func (r *Requests) Start(ctx context.Context, req StartRequest) (browser.Session
 	// THE CONFIGURATION'S FLOOR, for what a request asks too: less would end a session
 	// before its start could be proved, and spend its application's rate for nothing.
 	switch {
-	case idle < config.MinBrowserTimeout || idle > t.MaxIdle:
-		return browser.Session{}, fmt.Errorf("%w: an idle timeout of %s is outside %s to %s, "+
-			"server.browsers.max_idle_timeout", alloc.ErrBrowserRefused, idle, config.MinBrowserTimeout, t.MaxIdle)
+	case idle < config.MinBrowserTimeout || idle > maxIdle:
+		ceiling := "server.browsers.max_idle_timeout"
+		if req.Interactive {
+			ceiling = "server.browsers.max_interactive_idle_timeout"
+		}
+
+		return browser.Session{}, fmt.Errorf("%w: an idle timeout of %s is outside %s to %s, %s",
+			alloc.ErrBrowserRefused, idle, config.MinBrowserTimeout, maxIdle, ceiling)
 	case lifetime < config.MinBrowserTimeout || lifetime > t.MaxLifetime:
 		return browser.Session{}, fmt.Errorf("%w: a lifetime of %s is outside %s to %s, "+
 			"server.browsers.max_lifetime", alloc.ErrBrowserRefused, lifetime, config.MinBrowserTimeout,
 			t.MaxLifetime)
+	}
+
+	if req.Persist && req.ContextID == "" {
+		return browser.Session{}, fmt.Errorf("%w: a session persists only a context it names", alloc.ErrBrowserRefused)
+	}
+
+	if req.ContextID != "" {
+		return r.contextStart(ctx, req, idle, lifetime, t.Start)
 	}
 
 	asked, err := askedIdentity(req.Identity)
@@ -350,6 +376,12 @@ type Controller struct {
 	busy     map[string]bool
 	failures []error
 	workers  sync.WaitGroup
+	// swept is when the last sweep of contexts' objects began, and sweeping whether one
+	// runs, under mu.
+	swept    time.Time
+	sweeping bool
+	// busySessions is the context sessions whose own worker is still carrying a step.
+	busySessions map[string]bool
 }
 
 // New builds the controller. cfg nil is a control plane that starts no session: every
@@ -374,8 +406,9 @@ func New(a *alloc.Allocator, wire workspacectl.Wire, cfg *config.BrowsersConfig,
 	}
 
 	return &Controller{
-		Requests: &Requests{alloc: a, cfg: cfg, now: o.now, kick: o.kick}, computes: computes, wire: wire,
-		log: log, every: o.every, busy: map[string]bool{},
+		Requests: &Requests{alloc: a, cfg: cfg, now: o.now, kick: o.kick, profiles: o.profiles},
+		computes: computes, wire: wire, log: log, every: o.every, busy: map[string]bool{},
+		busySessions: map[string]bool{},
 	}, nil
 }
 
@@ -434,6 +467,16 @@ func (c *Controller) Pass(ctx context.Context) error {
 		}
 
 		open[cmp.ID] = true
+
+		// A CONTEXT'S SESSION ON A WORKER OF ITS OWN, started here and never behind its host's:
+		// its push and its save each move up to a whole profile and are held to its save's
+		// bound, which no other session's step, and no busy host, may spend.
+		if s.ContextID != "" {
+			c.startSessionWorker(ctx, cmp.Node, s.ID, cmp.ID)
+
+			continue
+		}
+
 		byNode[cmp.Node] = append(byNode[cmp.Node], sessionAndCompute{s, cmp})
 	}
 
@@ -462,7 +505,41 @@ func (c *Controller) Pass(ctx context.Context) error {
 		go c.work(ctx, node, byNode[node])
 	}
 
+	c.startSweep(ctx)
+
 	return errors.Join(errs...)
+}
+
+// startSweep starts a sweep of contexts' objects on a worker of its own, at most one at a
+// time and once every sweepEvery, so a store that answers slowly holds up no session.
+func (c *Controller) startSweep(ctx context.Context) {
+	if c.profiles == nil {
+		return
+	}
+
+	c.mu.Lock()
+	if c.sweeping || c.now().Sub(c.swept) < sweepEvery {
+		c.mu.Unlock()
+
+		return
+	}
+
+	c.sweeping, c.swept = true, c.now()
+	c.mu.Unlock()
+
+	c.workers.Add(1)
+
+	go func() {
+		defer c.workers.Done()
+
+		if err := c.sweep(ctx); err != nil && ctx.Err() == nil {
+			c.log.Warn("a sweep of browser contexts' objects did not finish; a later one carries on", "error", err)
+		}
+
+		c.mu.Lock()
+		c.sweeping = false
+		c.mu.Unlock()
+	}()
 }
 
 // work carries one host's sessions one step each, and frees the host for the next pass.
@@ -473,6 +550,7 @@ func (c *Controller) work(ctx context.Context, node string, work []sessionAndCom
 
 	for i := range work {
 		w := &work[i]
+
 		if err := c.freshStep(ctx, w.s.ID, w.cmp.ID); err != nil && ctx.Err() == nil {
 			c.log.Warn("a browser session's step did not finish; a later pass asks again", "session", w.s.ID,
 				"node", node, "error", err)
@@ -492,6 +570,44 @@ func (c *Controller) work(ctx context.Context, node string, work []sessionAndCom
 	if over := len(c.failures) - maxFailures; over > 0 {
 		c.failures = slices.Delete(c.failures, 0, over)
 	}
+}
+
+// startSessionWorker carries one session a step on a worker of its own, unless one still
+// carries it, which a later pass leaves to it.
+func (c *Controller) startSessionWorker(ctx context.Context, node, session, compute string) {
+	c.mu.Lock()
+	if c.busySessions[session] {
+		c.mu.Unlock()
+
+		return
+	}
+
+	c.busySessions[session] = true
+	c.mu.Unlock()
+
+	c.workers.Add(1)
+
+	go func() {
+		defer c.workers.Done()
+
+		err := c.freshStep(ctx, session, compute)
+		if err != nil && ctx.Err() == nil {
+			c.log.Warn("a browser session's step did not finish; a later pass asks again", "session", session,
+				"node", node, "error", err)
+		}
+
+		c.mu.Lock()
+		defer c.mu.Unlock()
+
+		delete(c.busySessions, session)
+
+		if err != nil && ctx.Err() == nil {
+			c.failures = append(c.failures, fmt.Errorf("session %s: %w", session, err))
+			if over := len(c.failures) - maxFailures; over > 0 {
+				c.failures = slices.Delete(c.failures, 0, over)
+			}
+		}
+	}()
 }
 
 // maxFailures bounds what workers met that Wait answers.
@@ -549,6 +665,13 @@ func (c *Controller) session(ctx context.Context, s browser.Session, cmp workspa
 	}
 
 	if s.Request == browser.RequestRelease {
+		// A PERSISTING SESSION SAVES FIRST (#1023), within its bound: only a settled save,
+		// READY or failed, lets its compute stop, and its bound keeps a save that never
+		// settles from holding the compute's capacity.
+		if done, err := c.saved(ctx, s, cmp); err != nil || !done {
+			return err
+		}
+
 		return c.computes.Stop(ctx, cmp)
 	}
 
@@ -623,7 +746,15 @@ func (c *Controller) start(ctx context.Context, s browser.Session, cmp workspace
 		}
 	}
 
-	res, started, err := c.computes.Start(ctx, cmp, nodeapi.CommandBrowserLaunch, c.launchBody(s, g))
+	// A CONTEXT'S PROFILE IS ON ITS NODE, VERIFIED, BEFORE EVERY ASKING OF ITS START
+	// (#1023): a node that holds none answers its start without asking its backend.
+	profile, err := c.profileOf(ctx, s, cmp)
+	if err != nil {
+		return err
+	}
+
+	res, started, err := c.computes.StartAt(ctx, cmp, nodeapi.CommandBrowserLaunch, c.launchBody(s, g, profile),
+		launchWire(s))
 	if err != nil || !started {
 		return err
 	}
@@ -634,11 +765,14 @@ func (c *Controller) start(ctx context.Context, s browser.Session, cmp workspace
 // startRecordTries bounds the records of a start a session moving under it refuses.
 const startRecordTries = 4
 
-// launchBody is a session's start: the same bytes every time it is asked.
-func (c *Controller) launchBody(s browser.Session, g workspace.Golden) nodeapi.WorkspaceCommand {
+// launchBody is a session's start: the same bytes every time it is asked, its profile
+// the READY version it started from.
+func (c *Controller) launchBody(s browser.Session, g workspace.Golden, profile *nodeapi.BrowserProfile,
+) nodeapi.WorkspaceCommand {
 	return nodeapi.WorkspaceCommand{
 		Image: g.Image, VCPU: g.VCPU, Memory: g.Memory, Snapshot: g.Snapshot, Golden: workspacectl.GoldenEvidence(g),
-		Browser: &nodeapi.BrowserStart{Session: s.ID, Identity: s.Asked, Learn: s.Learn, Open: true},
+		Browser: &nodeapi.BrowserStart{Session: s.ID, Identity: s.Asked, Learn: s.Learn, Open: true,
+			Profile: profile},
 	}
 }
 
@@ -650,14 +784,20 @@ func (c *Controller) answeredAgain(ctx context.Context, s browser.Session, cmp w
 		return err
 	}
 
-	body := c.launchBody(s, g)
+	// ITS PROFILE AGAIN, for a process that must start its browser anew.
+	profile, err := c.profileOf(ctx, s, cmp)
+	if err != nil {
+		return err
+	}
+
+	body := c.launchBody(s, g, profile)
 	body.Compute, body.Provider = cmp.ID, cmp.Provider
 
 	// THE PROCESS THAT RUNS THE HOST NOW IS ASKED, whichever took the start: a node
 	// answers a start it took with its first answer, and one a replaced process took by
 	// what its engine runs (#1022).
 	res, _, err := c.computes.Ask(ctx, cmp.Node, nodeapi.CommandBrowserLaunch, body,
-		nodeplane.WorkspaceDispatch{Provider: cmp.Provider})
+		nodeplane.WorkspaceDispatch{Provider: cmp.Provider, MinWire: launchWire(s)})
 	if err != nil || !res.OK {
 		return workspacectl.ResultErr(res, err)
 	}

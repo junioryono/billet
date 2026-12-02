@@ -36,6 +36,12 @@ const (
 	// StreamWorkspacePort is one of a workspace's preview ports, reached from inside
 	// its own network namespace (#510), named by its compute lease and the port.
 	StreamWorkspacePort StreamKind = "workspace-port"
+	// StreamWorkspaceCheckout is what a workspace's guest says its checkout holds that is
+	// nowhere else (#1039, VersionWorkspaceCheckout), named by its compute lease: the node
+	// writes the one request it may make, a report, and the stream carries the guest's
+	// answer alone, which the node never reads. A freeze is the node's own to ask, never a
+	// stream's.
+	StreamWorkspaceCheckout StreamKind = "workspace-checkout"
 	// StreamBrowserCDP is a browser session's DevTools endpoint (the guest engine's port
 	// 5154, ADR-042), named by its compute lease: an application's CDP client, byte for
 	// byte (#1022). On the interactive channel.
@@ -46,6 +52,12 @@ const (
 	StreamBrowserView StreamKind = "browser-view"
 	// StreamBrowserInput is the live view that takes input (5156). On the bulk channel.
 	StreamBrowserInput StreamKind = "browser-input"
+	// StreamBrowserProfile carries a persisting browser session's saved profile between
+	// the plane and the node that runs it (#1023, VersionBrowserContexts), named by its
+	// compute lease and session, in the direction its open's Profile says. It never
+	// reaches the guest: the node reads the pack it saved, or writes the pack a start
+	// restores, in its own spool. On the bulk channel.
+	StreamBrowserProfile StreamKind = "browser-profile"
 )
 
 // BrowserStream says kind reaches a browser session's guest engine, which only a node
@@ -54,15 +66,38 @@ func BrowserStream(kind StreamKind) bool {
 	return kind == StreamBrowserCDP || kind == StreamBrowserView || kind == StreamBrowserInput
 }
 
-// StreamClass is the channel a stream of kind is opened on: the live view's on the bulk
-// channel, so a screencast never sits in front of a keystroke, and every other on the
-// interactive one.
+// StreamClass is the channel a stream of kind is opened on: the live view's and a
+// profile's on the bulk channel, so neither sits in front of a keystroke, and every other
+// on the interactive one.
 func StreamClass(kind StreamKind) ChannelClass {
-	if kind == StreamBrowserView || kind == StreamBrowserInput {
+	if kind == StreamBrowserView || kind == StreamBrowserInput || kind == StreamBrowserProfile {
 		return ChannelBulk
 	}
 
 	return ChannelInteractive
+}
+
+// The directions a profile stream carries a pack (StreamBrowserProfile).
+const (
+	// ProfileSave is the node's saved pack, which the plane reads; the node writes the
+	// pack and nothing after it.
+	ProfileSave = "save"
+	// ProfileLoad is a pack a start restores, which the plane writes and then ends its
+	// half of the stream; the node answers one line, ProfileLoaded or a closed code, once
+	// it has verified the pack's size and SHA-256.
+	ProfileLoad = "load"
+)
+
+// ProfileLoaded is the line a node answers a loaded pack it verified and kept with.
+const ProfileLoaded = "ok"
+
+// ProfileTransfer is what a profile stream's open names beyond its compute and session:
+// its direction, and the pack's size and SHA-256 (a load's, which the node holds the
+// bytes to; a save's, which the plane already recorded from the save's answer).
+type ProfileTransfer struct {
+	Direction string `json:"direction"`
+	Size      int64  `json:"size"`
+	Digest    string `json:"digest"`
 }
 
 // StreamOpen is what the plane asks a node to reach when it opens a relay stream:
@@ -74,7 +109,7 @@ type StreamOpen struct {
 	// Lease names a job's lease (StreamJobTerminal).
 	Lease string `json:"lease,omitempty"`
 	// Compute names a workspace's compute lease (StreamWorkspaceTerminal,
-	// StreamWorkspacePort) or a browser session's (StreamBrowserCDP, StreamBrowserView,
+	// StreamWorkspacePort, StreamWorkspaceCheckout) or a browser session's (StreamBrowserCDP, StreamBrowserView,
 	// StreamBrowserInput).
 	Compute string `json:"compute,omitempty"`
 	// Port is the preview port (StreamWorkspacePort).
@@ -83,6 +118,8 @@ type StreamOpen struct {
 	// StreamBrowserView, StreamBrowserInput), which its node holds the instance to: one
 	// recorded as another session's, or none, is not reached.
 	Session string `json:"session,omitempty"`
+	// Profile is a profile stream's direction and pack (StreamBrowserProfile).
+	Profile *ProfileTransfer `json:"profile,omitempty"`
 }
 
 // The codes a node refuses a stream with. The vocabulary is closed; a reason beside

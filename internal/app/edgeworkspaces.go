@@ -28,11 +28,11 @@ type edgeWorkspaces struct {
 	checkout func(ctx context.Context, ws workspace.Workspace) (api.Checkout, error)
 }
 
-// errCheckoutUnread is every checkout this control plane cannot ask a workspace's
-// guest about: nothing yet carries the question to the guest (the guest's side of
-// a workspace is #976's, and its relay #511's), so a removal without discard is
+// errCheckoutUnread is every checkout a control plane that serves no node wire is
+// asked about: nothing carries the question to a guest, so a removal without discard is
 // refused as could-not-tell.
-var errCheckoutUnread = errors.New("this control plane cannot yet ask a workspace's guest what its checkout holds")
+var errCheckoutUnread = &api.CheckoutUnread{Why: "this control plane serves no node wire to ask a workspace's " +
+	"guest through"}
 
 // newEdgeWorkspaces is the edge's workspaces: its own request side, built before
 // scheduling as the edge is, and given what proves an owner may write wherever a
@@ -124,6 +124,10 @@ func (e *edgeWorkspaces) Request(ctx context.Context, id string, req workspace.R
 	return workspaceRefusal(e.req.Request(ctx, id, req, by), "")
 }
 
+func (e *edgeWorkspaces) Remove(ctx context.Context, id, by string, guarded bool) error {
+	return workspaceRefusal(e.req.Remove(ctx, id, by, guarded), "")
+}
+
 // workspaceRefusal is a request's error as the person is told it. A refusal of
 // GitHub's is said in billet's words and names the repository the person asked
 // about; GitHub not answering is could-not-tell; a refusal of the ledger's is its
@@ -166,6 +170,12 @@ func workspaceRefusal(err error, repository string) error {
 	case errors.Is(err, alloc.ErrNoCapacity):
 		return refuse(http.StatusConflict, api.CodeConflict,
 			"no host that runs workspaces has room for this one now; try again later")
+	case errors.Is(err, alloc.ErrRemovalUnread):
+		// COULD-NOT-TELL, as a read that failed is: the workspace stopped running after its
+		// checkout was read and before its removal was recorded (#1039).
+		return refuse(http.StatusServiceUnavailable, api.CodeUnavailable, "the workspace is not running now, so "+
+			"what its checkout holds cannot be read, and it was not removed: remove it with discard to lose whatever "+
+			"it holds, or resume it and ask again")
 	case errors.Is(err, alloc.ErrWorkspaceRefused):
 		return refuse(http.StatusConflict, api.CodeConflict, ledgerWords(err))
 	}
@@ -234,13 +244,35 @@ func (s edgeTokens) ByRefresh(ctx context.Context, refreshHash string) (edge.Tok
 	return tokenFrom(&t), current, nil
 }
 
-func (s edgeTokens) ByID(ctx context.Context, id string) (edge.Token, error) {
-	t, err := s.a.EdgeToken(ctx, id)
+// ByIDs reads the grants of ids in the ledger's batches (#1114).
+func (s edgeTokens) ByIDs(ctx context.Context, ids []string) ([]edge.Token, error) {
+	read, err := readInBatches(ctx, ids, s.a.EdgeTokensByID)
 	if err != nil {
-		return edge.Token{}, noToken(err)
+		return nil, err
 	}
 
-	return tokenFrom(&t), nil
+	out := make([]edge.Token, 0, len(read))
+	for i := range read {
+		out = append(out, tokenFrom(&read[i]))
+	}
+
+	return out, nil
+}
+
+// readInBatches reads ids through read, alloc.EdgeReadBatch at a time, one call a
+// batch (#1114): the one way the edge's adapters read rows by id.
+func readInBatches[T any](ctx context.Context, ids []string, read func(context.Context, []string) ([]T, error),
+) ([]T, error) {
+	var out []T
+	for start := 0; start < len(ids); start += alloc.EdgeReadBatch {
+		got, err := read(ctx, ids[start:min(start+alloc.EdgeReadBatch, len(ids))])
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, got...)
+	}
+
+	return out, nil
 }
 
 func (s edgeTokens) Rotate(ctx context.Context, id, presentedHash string, r edge.Rotation, now time.Time,
@@ -275,8 +307,4 @@ func (s edgeTokens) EndedSince(ctx context.Context, since time.Time, afterID str
 	}
 
 	return out, nil
-}
-
-func (s edgeTokens) Forget(ctx context.Context, before time.Time) (int64, error) {
-	return s.a.ForgetEdgeTokensBefore(ctx, before)
 }

@@ -10,7 +10,9 @@
 //
 // ASSUMEROLE EXISTS FOR A WORKSPACE'S AGENT (#513). The control plane assumes a role
 // a workspace's owner named, with an external id internal/agentauth derives, and the
-// credential that comes back is the one the agent's key helper prints for Bedrock.
+// credential that comes back is the one the agent's key helper prints for Bedrock; and
+// it assumes the deployment's EFS homes client role under a session policy naming one
+// owner's access point, for that owner's workspace's node (#1177).
 //
 // A LEAF BESIDE internal/awssig, for the reason internal/awsquota is one: the
 // provider packages are siblings that may not import each other, and this is not
@@ -24,6 +26,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -112,6 +115,12 @@ func New(region, endpoint string, creds awscreds.Source, httpClient *http.Client
 		httpClient = &http.Client{Timeout: timeout}
 	}
 
+	// A REDIRECT IS REFUSED, never followed: it would replay the signed request, its
+	// session token among it, to wherever it pointed.
+	hc := *httpClient
+	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return errRedirected }
+	httpClient = &hc
+
 	signRegion := region
 	if endpoint == "" {
 		endpoint, signRegion = Endpoint(region)
@@ -148,24 +157,26 @@ func (c *Client) Whoami(ctx context.Context) (Identity, error) {
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return Identity{}, fmt.Errorf("awssts: %w", err)
+		return Identity{}, transportFailure(err)
 	}
 
 	defer func() { _ = resp.Body.Close() }()
 
-	payload, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
+	payload, err := readBounded(resp.Body)
 	if err != nil {
 		return Identity{}, fmt.Errorf("awssts: read response: %w", err)
 	}
 
 	if resp.StatusCode != http.StatusOK {
+		payload = scrub(payload, creds)
+
 		// THE STATUS AND THE SERVICE'S OWN WORDS, because the two most likely
 		// failures — an expired credential and a credential with no permission —
 		// are indistinguishable from the status alone and an operator needs to
 		// know which. The body of an STS error carries no secret; the REQUEST
 		// carries the signature, and that is not rendered.
 		return Identity{}, fmt.Errorf("awssts: GetCallerIdentity: %s: %s",
-			resp.Status, strings.TrimSpace(string(payload)))
+			statusText(resp.StatusCode), strings.TrimSpace(string(payload)))
 	}
 
 	var doc struct {
@@ -199,6 +210,29 @@ func (c *Client) Whoami(ctx context.Context) (Identity, error) {
 func (c *Client) AssumeRole(ctx context.Context, roleARN, sessionName, externalID string,
 	duration time.Duration,
 ) (awssig.Credentials, time.Time, error) {
+	return c.assume(ctx, roleARN, sessionName, externalID, "", duration)
+}
+
+// AssumeRoleWithPolicy is AssumeRole narrowed by a session policy: the credential may
+// do only what both the role's own policies and policy allow, which is how one role
+// mints a credential for one workspace owner's EFS access point and no other (#1177).
+//
+// THE POLICY IS REQUIRED. An empty one would return the role's whole grant, which is
+// every owner's home, so it is refused here rather than sent.
+func (c *Client) AssumeRoleWithPolicy(ctx context.Context, roleARN, sessionName, policy string,
+	duration time.Duration,
+) (awssig.Credentials, time.Time, error) {
+	if strings.TrimSpace(policy) == "" {
+		return awssig.Credentials{}, time.Time{}, errors.New("awssts: a session policy is required, and an " +
+			"empty one would hand out the role's whole grant")
+	}
+
+	return c.assume(ctx, roleARN, sessionName, "", policy, duration)
+}
+
+func (c *Client) assume(ctx context.Context, roleARN, sessionName, externalID, policy string,
+	duration time.Duration,
+) (awssig.Credentials, time.Time, error) {
 	creds, err := c.creds.Credentials(ctx)
 	if err != nil {
 		return awssig.Credentials{}, time.Time{}, fmt.Errorf("awssts: aws credentials: %w", err)
@@ -213,6 +247,10 @@ func (c *Client) AssumeRole(ctx context.Context, roleARN, sessionName, externalI
 	}
 	if externalID != "" {
 		form.Set("ExternalId", externalID)
+	}
+
+	if policy != "" {
+		form.Set("Policy", policy)
 	}
 
 	body := []byte(form.Encode())
@@ -231,19 +269,20 @@ func (c *Client) AssumeRole(ctx context.Context, roleARN, sessionName, externalI
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return awssig.Credentials{}, time.Time{}, fmt.Errorf("awssts: %w", err)
+		return awssig.Credentials{}, time.Time{}, transportFailure(err)
 	}
 
 	defer func() { _ = resp.Body.Close() }()
 
-	payload, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
+	payload, err := readBounded(resp.Body)
 	if err != nil {
 		return awssig.Credentials{}, time.Time{}, fmt.Errorf("awssts: read response: %w", err)
 	}
 
 	if resp.StatusCode != http.StatusOK {
+		// RID OF THE CALLER'S OWN CREDENTIAL, which whatever answered could have echoed.
 		return awssig.Credentials{}, time.Time{}, fmt.Errorf("awssts: AssumeRole: %s: %s",
-			resp.Status, strings.TrimSpace(string(payload)))
+			statusText(resp.StatusCode), strings.TrimSpace(string(scrub(payload, creds))))
 	}
 
 	var doc struct {
@@ -272,6 +311,78 @@ func (c *Client) AssumeRole(ctx context.Context, roleARN, sessionName, externalI
 		SessionToken: got.SessionToken}, expires, nil
 }
 
+// errRedirected is an answer that was a redirect, which is never followed.
+var errRedirected = errors.New("awssts: the endpoint answered with a redirect, which is refused")
+
 // ErrNoCredential is a 200 from AssumeRole that carried no whole credential, kept
 // apart from a refusal for the reason ErrNoAccount is.
 var ErrNoCredential = errors.New("awssts: AssumeRole answered without a whole credential")
+
+// scrub is body with the caller's secret and session token replaced, before a refusal
+// quotes it.
+func scrub(body []byte, creds awssig.Credentials) []byte {
+	for _, secret := range []string{creds.SessionToken, creds.SecretAccessKey} {
+		if len(secret) >= 8 {
+			body = bytes.ReplaceAll(body, []byte(secret), []byte("[redacted]"))
+		}
+	}
+
+	return body
+}
+
+// statusText is a status as billet names it, never the reason phrase whatever answered
+// wrote, which could carry anything it echoed.
+func statusText(code int) string {
+	return strconv.Itoa(code) + " " + http.StatusText(code)
+}
+
+// transportFailure is a request that failed before STS answered, in fixed words: what the
+// HTTP client says can quote a redirect's Location, which whatever answered chose. A
+// cancellation and an elapsed deadline keep their sentinels.
+func transportFailure(err error) error {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return fmt.Errorf("awssts: the request was cancelled: %w", context.Canceled)
+	case errors.Is(err, context.DeadlineExceeded):
+		return fmt.Errorf("awssts: the request ran out of time: %w", context.DeadlineExceeded)
+	case errors.Is(err, errRedirected):
+		return errRedirected
+	}
+
+	// THE KIND OF FAILURE, NEVER WHERE: a name that did not resolve and a connection that
+	// failed say so, without the URL or anything an answer chose.
+	if dnsErr, ok := errors.AsType[*net.DNSError](err); ok && dnsErr != nil {
+		return errors.New("awssts: STS's host did not resolve")
+	}
+
+	if opErr, ok := errors.AsType[*net.OpError](err); ok && opErr != nil {
+		return fmt.Errorf("awssts: the %s to STS failed before it answered", opErr.Op)
+	}
+
+	return errors.New("awssts: the request failed before STS answered")
+}
+
+// readBounded reads an answer of at most maxBody, refusing a longer one whole rather than
+// cut it: a cut could leave part of an echoed credential no scrub matches.
+func readBounded(body io.Reader) ([]byte, error) {
+	payload, err := io.ReadAll(io.LimitReader(body, maxBody+1))
+	if err != nil {
+		// FIXED WORDS: the reader's error can quote a line the answer sent (a malformed
+		// trailer's), which could carry anything it echoed.
+		// THE SENTINEL ALONE, never the error that carries it, which can quote the line.
+		switch {
+		case errors.Is(err, context.Canceled):
+			return nil, fmt.Errorf("awssts: reading the answer was cancelled: %w", context.Canceled)
+		case errors.Is(err, context.DeadlineExceeded):
+			return nil, fmt.Errorf("awssts: reading the answer ran out of time: %w", context.DeadlineExceeded)
+		default:
+			return nil, errors.New("awssts: the answer could not be read")
+		}
+	}
+
+	if len(payload) > maxBody {
+		return nil, fmt.Errorf("awssts: the answer is over %d bytes", maxBody)
+	}
+
+	return payload, nil
+}

@@ -345,6 +345,10 @@ func (c *Config) applyDefaults() {
 		}
 
 		c.Server.applyStateDefaults()
+
+		if c.Server.Workspaces != nil {
+			c.Server.Workspaces.Homes.normalize()
+		}
 	}
 	// Node names are normalized FIRST, before anything looks one up. A pin that
 	// differs from its fleet entry only by surrounding whitespace would
@@ -498,7 +502,9 @@ func (c *Config) Validate() error {
 	errs = append(errs, c.validateEdge()...)
 	errs = append(errs, c.validateWorkspaces()...)
 	errs = append(errs, c.validateBrowsers()...)
+	errs = append(errs, c.validateBrowserContexts()...)
 	errs = append(errs, c.validateAgentAuth()...)
+	errs = append(errs, c.validateHomes()...)
 	errs = append(errs, c.validateNoTestOnlyBackend()...)
 	errs = append(errs, c.validateNodes()...)
 	errs = append(errs, c.validateSites()...)
