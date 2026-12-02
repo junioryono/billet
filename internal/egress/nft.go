@@ -142,7 +142,9 @@ func validMark(mark uint32) bool {
 // absent reports whether an nft listing failed because the object is not there,
 // the one failure that is an answer: nft words it so on every exit it has.
 func absent(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "No such file or directory")
+	// NFT'S OWN WORD FOR AN OBJECT THE KERNEL DOES NOT HAVE, never the same words from a
+	// loader that could not start nft at all, which asked the kernel nothing.
+	return err != nil && strings.Contains(err.Error(), "Error: No such file or directory")
 }
 
 // baseScript makes the three tables what they should be, atomically, whatever they hold:

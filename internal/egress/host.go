@@ -372,7 +372,7 @@ func (h *Host) prepare(ctx context.Context) error {
 		return errors.New("its egress host was closed")
 	}
 
-	if err := h.owner.take(h.stateDir, func() error { return h.mayTakeOver(ctx) }); err != nil {
+	if err := h.owner.take(h.stateDir, func(previous string) error { return h.mayTakeOver(ctx, previous) }); err != nil {
 		return err
 	}
 
@@ -399,8 +399,9 @@ func (h *Host) prepare(ctx context.Context) error {
 // no record, on interfaces no device holds: they carry nothing, and a name this node
 // makes its device under before it attaches (a workspace's veth) would otherwise refuse
 // every launch drawing it. Once a takeover is permitted every such rule is one of these
-// (mayTakeOver). A rule whose device cannot be told, or is there, stays for an attach to
-// judge; one that could not be removed is kept for the next.
+// (mayTakeOver); an owner asks again at every sweep. A rule whose device cannot be told,
+// or is there, stays for an attach to judge; one that could not be removed stays found,
+// for the next sweep to prove its device gone again.
 func (h *Host) clearForeignGone(ctx context.Context) {
 	h.mu.Lock()
 	found := slices.Collect(maps.Values(h.foundOnStart))
@@ -428,7 +429,15 @@ func (h *Host) clearForeignGone(ctx context.Context) {
 		}
 
 		if err := h.remove(ctx, taken); err != nil {
-			h.keepForLater(taken)
+			// BOOKED AGAIN AS FOUND, never as a removal: the next try proves the device gone
+			// again rather than delete on this one's proof.
+			h.mu.Lock()
+			if _, booked := h.foundOnStart[taken.Key]; !booked {
+				h.foundOnStart[taken.Key] = taken
+				h.byIface[taken.Interface] = taken.Key
+			}
+			h.mu.Unlock()
+
 			h.log.Warn("could not take off the rules an earlier process left on an interface no device holds",
 				"interface", taken.Interface, "rules_of", taken.Key, "error", err)
 
@@ -442,9 +451,11 @@ func (h *Host) clearForeignGone(ctx context.Context) {
 
 // mayTakeOver says whether this process may own tables another node owned last: only
 // once no guest whose rules they carry, and of which this node holds no record, has a
-// device holding its interface. Asked under the exclusion and before this node has booked
-// anything, it only reads; could-not-tell refuses.
-func (h *Host) mayTakeOver(ctx context.Context) error {
+// device holding its interface; nor any guest the last owner's state directory, previous,
+// still holds a record of, since a flush can have taken its rules while it runs and its
+// node is the one that can put them back. Asked under the exclusion and before this node
+// has booked anything, it only reads; could-not-tell refuses.
+func (h *Host) mayTakeOver(ctx context.Context, previous string) error {
 	foreign, err := foreignRules(ctx, h.nft, h.stateDir)
 	if err != nil {
 		return fmt.Errorf("could not tell whether the egress tables still carry another node's guests: %w", err)
@@ -463,7 +474,61 @@ func (h *Host) mayTakeOver(ctx context.Context) error {
 		}
 	}
 
+	if previous == "" || previous == h.stateDir {
+		return nil
+	}
+
+	held, err := recordsIn(previous)
+	if err != nil {
+		return fmt.Errorf("could not tell which guests the last owner, %s, holds a record of: %w", previous, err)
+	}
+
+	for i := range held {
+		r := &held[i]
+
+		present, err := h.linkPresent(r.Interface)
+		if err != nil {
+			return fmt.Errorf("could not tell whether %s, the last owner's guest %s's, is still a device: %w",
+				r.Interface, r.Key, err)
+		}
+
+		if present {
+			return fmt.Errorf("%w: %s on %s, of which %s holds a record; this node takes the tables once it has "+
+				"ended", ErrTablesInUse, r.Key, r.Interface, previous)
+		}
+	}
+
 	return nil
+}
+
+// recordsIn reads every guest's record in stateDir: none when the directory is not there.
+func recordsIn(stateDir string) ([]attachmentFile, error) {
+	entries, err := os.ReadDir(stateDir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+
+	if err != nil {
+		return nil, err
+	}
+
+	var records []attachmentFile
+
+	for _, e := range entries {
+		key, ok := strings.CutSuffix(e.Name(), recordSuffix)
+		if !ok || !keyRe.MatchString(key) {
+			continue
+		}
+
+		r, err := readRecord(stateDir, key)
+		if err != nil {
+			return nil, err
+		}
+
+		records = append(records, r)
+	}
+
+	return records, nil
 }
 
 // Owns says whether this host holds its network namespace's exclusion now: whether what
@@ -1270,36 +1335,16 @@ func (h *Host) refuseForeign(a *attached, err error) {
 	}
 }
 
-// interfaceNames is every interface name a device holds in this thread's network
-// namespace, from the kernel's whole list of links: absence is proved only by a listing
-// that succeeded, never by a lookup of one name that failed.
-func interfaceNames() (map[string]bool, error) {
-	ifaces, err := net.Interfaces()
-	if err != nil {
-		return nil, fmt.Errorf("egress: list this network namespace's interfaces: %w", err)
-	}
-
-	names := make(map[string]bool, len(ifaces))
-	for _, i := range ifaces {
-		names[i.Name] = true
-	}
-
-	return names, nil
-}
-
-// kernelLinkPresent says whether a device holds iface in this network namespace; an
-// error is could-not-tell.
+// kernelLinkPresent says whether a device holds iface in this thread's network
+// namespace, by asking the kernel for that one name (linkByName): absence is the
+// kernel's own answer that no device has it, never a name missing from a listing that may
+// have been cut short. An error is could-not-tell.
 func kernelLinkPresent(iface string) (bool, error) {
 	if !ifaceRe.MatchString(iface) {
 		return false, fmt.Errorf("egress: %q cannot name an interface", iface)
 	}
 
-	names, err := interfaceNames()
-	if err != nil {
-		return false, err
-	}
-
-	return names[iface], nil
+	return linkByName(iface)
 }
 
 // takeLocked removes one guest from the books, answering it.
@@ -1806,6 +1851,9 @@ func (h *Host) Reconcile(ctx context.Context, running map[string]bool) {
 	// AND THE OWNER OF THIS NAMESPACE'S TABLES CAN HAVE GONE (#1197).
 	if h.Ready() != nil {
 		h.prepareLocked(ctx)
+	} else if h.Owns() {
+		// AND EVERY SWEEP OF AN OWNER, since a device can go after its prepare.
+		h.clearForeignGone(ctx)
 	}
 
 	h.mu.Lock()

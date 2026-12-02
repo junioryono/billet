@@ -692,6 +692,9 @@ func judgeEgressOwner(env cli.Env, cfg *config.Config, owned egressOwnership) er
 			owned.stateErr))
 		fmt.Fprintf(env.Stdout, "         who owns this network namespace's egress tables could not be told: %v\n",
 			owned.stateErr)
+	case !owned.state.Held && owned.state.Last.StateDir == own:
+		fmt.Fprintf(env.Stdout, "         no node owns this network namespace's egress tables now, and this one "+
+			"owned them last, so it takes them back whatever runs\n")
 	case !owned.state.Held:
 		fmt.Fprintf(env.Stdout, "         no node owns this network namespace's egress tables now\n")
 	case owned.state.Holder.StateDir == own:
@@ -706,7 +709,8 @@ func judgeEgressOwner(env cli.Env, cfg *config.Config, owned egressOwnership) er
 
 	// A NODE THAT DOES NOT OWN THE TABLES TAKES THEM ONLY ONCE NO GUEST OF ANOTHER'S HOLDS
 	// AN INTERFACE THERE, and one that does refuses an attach on such an interface.
-	mine := owned.stateErr == nil && owned.state.Held && owned.state.Holder.StateDir == own
+	mine := owned.stateErr == nil && ((owned.state.Held && owned.state.Holder.StateDir == own) ||
+		(!owned.state.Held && owned.state.Last.StateDir == own))
 
 	if owned.foreignErr != nil {
 		refused = append(refused, fmt.Errorf("which guests' rules this node holds no record of could not be told: %w",

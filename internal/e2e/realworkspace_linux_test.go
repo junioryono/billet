@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -225,7 +226,7 @@ func (env realWorkspaceHost) purgeTrashed(t *testing.T, ctx context.Context, nam
 
 // removeGolden removes what a golden built here left: its disk (golden-<builder>) with
 // its generations, the state and memory it shared beside it, and the snapshot it was
-// published as under the jailer's chroot base.
+// published as under the sandbox's chroot base.
 func (env realWorkspaceHost) removeGolden(t *testing.T, g workspace.Golden) {
 	t.Helper()
 
@@ -240,8 +241,10 @@ func (env realWorkspaceHost) removeGolden(t *testing.T, g workspace.Golden) {
 		env.tidy(t, ctx, "rm", image)
 	}
 
+	// UNDER THE SANDBOX'S CHROOT BASE, where its provider published it, never a
+	// production node's.
 	if g.Snapshot != "" && !strings.ContainsAny(g.Snapshot, "/.") {
-		if err := os.RemoveAll("/srv/jailer/billet-snapshots/" + g.Snapshot); err != nil {
+		if err := os.RemoveAll(filepath.Join(env.sandbox.ChrootBase, "billet-snapshots", g.Snapshot)); err != nil {
 			t.Errorf("remove the golden's published snapshot: %v", err)
 		}
 	}

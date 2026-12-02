@@ -89,7 +89,7 @@ var ErrTablesInUse = errors.New("this network namespace's egress tables still ca
 // the lock is held and before the record is written, says nothing of that node's still
 // runs; otherwise it is let go again with its record as it stood, so that node's next
 // process takes it back (ADR-049).
-func (e *exclusion) take(stateDir string, mayTakeOver func() error) error {
+func (e *exclusion) take(stateDir string, mayTakeOver func(previous string) error) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
@@ -123,11 +123,17 @@ func (e *exclusion) take(stateDir string, mayTakeOver func() error) error {
 		}
 
 		holder, readErr := readHolder(f)
+		pid, locked, lockErr := lockedByAnyone(f)
 
 		_ = f.Close()
 
-		if readErr != nil {
+		switch {
+		case readErr != nil:
 			return fmt.Errorf("%w (%s, whose holder could not be read: %w)", ErrExclusionHeld, path, readErr)
+		case lockErr == nil && locked && pid != holder.PID:
+			// ITS HOLDER HAS NOT WRITTEN ITS OWN RECORD YET: the one there is its predecessor's.
+			return fmt.Errorf("%w: pid %d, through %s, whose record still names its predecessor (%s)",
+				ErrExclusionHeld, pid, path, holder)
 		}
 
 		return fmt.Errorf("%w: %s, through %s", ErrExclusionHeld, holder, path)
@@ -140,7 +146,7 @@ func (e *exclusion) take(stateDir string, mayTakeOver func() error) error {
 	}
 
 	if prev, err := readHolder(f); err != nil || prev.StateDir != stateDir {
-		if err := mayTakeOver(); err != nil {
+		if err := mayTakeOver(prev.StateDir); err != nil {
 			return errors.Join(err, f.Close())
 		}
 	}
@@ -273,6 +279,9 @@ type ExclusionState struct {
 	// Held says a process holds it; Holder is who its record names, read only then.
 	Held   bool
 	Holder Holder
+	// Last is who the record names while nobody holds it, the zero Holder when it names
+	// nobody: the node that takes the tables back whatever runs.
+	Last Holder
 }
 
 // LookAtExclusion says whether this network namespace's egress exclusion is held and
@@ -306,8 +315,17 @@ func lookAt(path string) (ExclusionState, error) {
 	defer f.Close()
 
 	pid, held, err := lockedByAnyone(f)
-	if err != nil || !held {
+	if err != nil {
 		return ExclusionState{}, err
+	}
+
+	if !held {
+		last, err := readHolder(f)
+		if err != nil {
+			last = Holder{}
+		}
+
+		return ExclusionState{Last: last}, nil
 	}
 
 	holder, err := readHolder(f)

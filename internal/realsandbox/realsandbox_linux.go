@@ -18,6 +18,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/egress"
 )
@@ -35,6 +37,9 @@ const (
 	netnsEtc = "/etc/netns"
 	netnsRun = "/run/netns"
 )
+
+// sandboxName is a sandbox's namespace name, whole: nothing a path could escape through.
+var sandboxName = regexp.MustCompile(`^billet-selftest-[0-9a-f]{6}$`)
 
 // plainPath is a path that is safe to write into a shell script as it is.
 var plainPath = regexp.MustCompile(`^/[A-Za-z0-9/._+-]+$`)
@@ -83,7 +88,7 @@ func Enter(t *testing.T) Sandbox {
 func inside(t *testing.T, name string) Sandbox {
 	t.Helper()
 
-	if !strings.HasPrefix(name, "billet-selftest-") {
+	if !sandboxName.MatchString(name) {
 		t.Fatalf("realsandbox: %s=%q does not name a sandbox", EnvName, name)
 	}
 
@@ -92,13 +97,19 @@ func inside(t *testing.T, name string) Sandbox {
 		t.Fatalf("realsandbox: %s=%s, and this process does not run in that namespace (%v)", EnvName, name, err)
 	}
 
+	// AND NOT THE MACHINE'S, whatever name was pinned to it.
+	if first, err := inFirstNamespace(); err != nil || first {
+		t.Fatalf("realsandbox: %s=%s names the machine's own network namespace, or that could not be told (%v)",
+			EnvName, name, err)
+	}
+
 	s := Sandbox{
-		Name: name, Bridge: os.Getenv(EnvBridge), RBD: os.Getenv(EnvRBD), ChrootBase: chrootBase(),
+		Name: name, Bridge: os.Getenv(EnvBridge), RBD: os.Getenv(EnvRBD), ChrootBase: os.Getenv(EnvChrootBase),
 		JailUIDMin: jailUIDMin(t), JailUIDCount: DefaultJailUIDCount,
 	}
 
-	if s.Bridge == "" {
-		t.Fatalf("realsandbox: inside %s with no bridge", name)
+	if s.Bridge == "" || s.ChrootBase == "" {
+		t.Fatalf("realsandbox: inside %s with no bridge (%q) or chroot base (%q)", name, s.Bridge, s.ChrootBase)
 	}
 
 	return s
@@ -119,13 +130,13 @@ func sameNamespace(a, b string) (bool, error) {
 	return sa.Dev == sb.Dev && sa.Ino == sb.Ino, nil
 }
 
-// chrootBase and jailUIDMin are the sandbox's, from the environment or the defaults.
-func chrootBase() string {
+// chrootBase is the sandbox's: the operator's, or its own under DefaultChrootPrefix.
+func chrootBase(tag string) string {
 	if base := os.Getenv(EnvChrootBase); base != "" {
 		return base
 	}
 
-	return DefaultChrootBase
+	return DefaultChrootPrefix + tag
 }
 
 func jailUIDMin(t *testing.T) int {
@@ -201,8 +212,8 @@ type sandboxNet struct {
 
 // made is what a Build has made, each recorded once it is made and taken down by name.
 type made struct {
-	netns, uplink, table, etc, leases bool
-	dnsmasq                           *exec.Cmd
+	netns, uplink, table, etc, leases, chroot bool
+	dnsmasq                                   *exec.Cmd
 }
 
 // Build makes a sandbox for t, removed by name when t ends, whatever made it end. Each
@@ -237,7 +248,7 @@ func Build(t *testing.T) Sandbox {
 	}
 
 	s := Sandbox{
-		Name: "billet-selftest-" + tag, Bridge: "bst" + tag, ChrootBase: chrootBase(), JailUIDMin: jailUIDMin(t),
+		Name: "billet-selftest-" + tag, Bridge: "bst" + tag, ChrootBase: chrootBase(tag), JailUIDMin: jailUIDMin(t),
 		JailUIDCount: DefaultJailUIDCount,
 	}
 
@@ -262,6 +273,16 @@ func Build(t *testing.T) Sandbox {
 	// fail on a name that exists, and a directory is made only where none is.
 	run(t, "ip", "netns", "add", s.Name)
 	m.netns = true
+
+	// ITS OWN CHROOT BASE, unless an operator named a shared one: the jails, claims and
+	// locks of this sandbox's runs and no other's.
+	if os.Getenv(EnvChrootBase) == "" {
+		if err := os.Mkdir(s.ChrootBase, 0o700); err != nil { //nolint:gosec // G703: the prefix and a tag of six hex digits
+			t.Fatalf("realsandbox: %s is another sandbox's or could not be made: %v", s.ChrootBase, err)
+		}
+
+		m.chroot = true
+	}
 
 	run(t, "ip", "link", "add", n.uplink, "type", "veth", "peer", "name", "eth0", "netns", s.Name)
 	m.uplink = true
@@ -424,17 +445,23 @@ func teardown(t *testing.T, s Sandbox, n sandboxNet, m *made) {
 	// EACH STEP ITS OWN BOUND, so one that hangs (a process in D state) leaves the rest to
 	// be removed rather than failing them all at once.
 	bounded := func() (context.Context, context.CancelFunc) {
-		return context.WithTimeout(context.WithoutCancel(t.Context()), time.Minute)
+		return context.WithTimeout(context.WithoutCancel(t.Context()), 15*time.Second)
 	}
 
-	if m.netns {
-		// NOTHING LEFT RUNNING IN IT: a process an inner run that timed out left behind
-		// would keep the namespace, its devices and its maps alive once its name is gone.
-		ctx, cancel := bounded()
-		endEveryProcessIn(ctx, t, s.Name)
-		cancel()
+	// NOTHING LEFT RUNNING IN IT: a process an inner run that timed out left behind, in the
+	// sandbox's namespace or rooted in its chroot base (a workspace's VMM is in a
+	// namespace of its own), would keep its devices, jails and maps once its name is gone.
+	ended := true
 
-		// THE SANDBOX'S OWN EXCLUSION, named for its namespace, in the host's /run.
+	if m.netns || m.chroot {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 30*time.Second)
+		ended = endEveryProcessOf(ctx, t, s, m)
+		cancel()
+	}
+
+	// THE SANDBOX'S OWN EXCLUSION, named for its namespace, in the host's /run, once
+	// nothing that could hold it is left.
+	if m.netns && ended {
 		removeExclusionOf(t, s.Name)
 	}
 
@@ -465,6 +492,20 @@ func teardown(t *testing.T, s Sandbox, n sandboxNet, m *made) {
 
 	ctx, cancel := bounded()
 	defer cancel()
+
+	// THE CHROOT BASE, only once no jail is left in it.
+	if m.chroot {
+		jails, err := filepath.Glob(filepath.Join(s.ChrootBase, "firecracker-*", "billet-*"))
+
+		switch {
+		case err != nil || len(jails) > 0:
+			t.Errorf("realsandbox: %s still holds jails, so it is left: %v (%v)", s.ChrootBase, jails, err)
+		default:
+			if err := os.RemoveAll(s.ChrootBase); err != nil {
+				t.Errorf("realsandbox: remove %s: %v", s.ChrootBase, err)
+			}
+		}
+	}
 
 	for dir, ok := range map[string]bool{
 		filepath.Join(netnsEtc, s.Name): m.etc, filepath.Join(config.DHCPLeaseDir, s.Bridge): m.leases,
@@ -498,45 +539,82 @@ func teardown(t *testing.T, s Sandbox, n sandboxNet, m *made) {
 	}
 }
 
-// endEveryProcessIn kills every process in the named namespace and waits, within ctx,
-// for the namespace to hold none, failing t on any it could not end.
-func endEveryProcessIn(ctx context.Context, t *testing.T, name string) {
+// endEveryProcessOf kills every process in the sandbox's namespace or rooted in its chroot
+// base, and waits, within ctx, until none is left, answering whether none is. Each is
+// signalled through a pidfd opened before it is judged, so a pid reused since it was read
+// is never signalled.
+func endEveryProcessOf(ctx context.Context, t *testing.T, s Sandbox, m *made) bool {
 	t.Helper()
 
+	var sandboxNS syscall.Stat_t
+	if m.netns {
+		if err := syscall.Stat(filepath.Join(netnsRun, s.Name), &sandboxNS); err != nil {
+			t.Errorf("realsandbox: read the namespace %s: %v", s.Name, err)
+
+			return false
+		}
+	}
+
+	ours := func(pid int) bool {
+		var ns syscall.Stat_t
+		if m.netns && syscall.Stat(fmt.Sprintf("/proc/%d/ns/net", pid), &ns) == nil &&
+			ns.Dev == sandboxNS.Dev && ns.Ino == sandboxNS.Ino {
+			return true
+		}
+
+		root, err := os.Readlink(fmt.Sprintf("/proc/%d/root", pid))
+
+		return m.chroot && err == nil && strings.HasPrefix(root, s.ChrootBase+"/")
+	}
+
 	for {
-		out, err := command(ctx, "ip", "netns", "pids", name).Output()
+		entries, err := os.ReadDir("/proc")
 		if err != nil {
-			t.Errorf("realsandbox: list the processes in %s: %v", name, err)
+			t.Errorf("realsandbox: list the host's processes: %v", err)
 
-			return
+			return false
 		}
 
-		pids := strings.Fields(string(out))
-		if len(pids) == 0 {
-			return
-		}
+		var left []int
 
-		t.Logf("realsandbox: ending what is left running in %s: %v", name, pids)
-
-		for _, raw := range pids {
-			pid, err := strconv.Atoi(raw)
-			if err != nil || pid <= 1 {
+		for _, e := range entries {
+			pid, err := strconv.Atoi(e.Name())
+			if err != nil || pid <= 1 || pid == os.Getpid() || !ours(pid) {
 				continue
 			}
 
-			if err := syscall.Kill(pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
-				t.Errorf("realsandbox: end process %d in %s: %v", pid, name, err)
+			left = append(left, pid)
+
+			fd, err := unix.PidfdOpen(pid, 0)
+			if err != nil {
+				continue
 			}
+
+			// JUDGED AGAIN THROUGH THE PIDFD'S PROCESS, so a pid reused between the read and
+			// the open is not this sandbox's.
+			if ours(pid) {
+				if err := unix.PidfdSendSignal(fd, unix.SIGKILL, nil, 0); err != nil && !errors.Is(err, unix.ESRCH) {
+					t.Errorf("realsandbox: end process %d of %s: %v", pid, s.Name, err)
+				}
+			}
+
+			_ = unix.Close(fd)
 		}
+
+		if len(left) == 0 {
+			return true
+		}
+
+		t.Logf("realsandbox: ending what is left of %s: %v", s.Name, left)
 
 		wait := time.NewTimer(200 * time.Millisecond)
 
 		select {
 		case <-ctx.Done():
 			wait.Stop()
-			t.Errorf("realsandbox: processes are still running in %s: %v", name, pids)
+			t.Errorf("realsandbox: processes of %s are still running: %v", s.Name, left)
 
-			return
+			return false
 		case <-wait.C:
 		}
 	}

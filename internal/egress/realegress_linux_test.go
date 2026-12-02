@@ -587,6 +587,10 @@ func realHost(t *testing.T, dir string) *Host {
 func dropTables(t *testing.T) {
 	t.Helper()
 
+	// NOTHING IS DROPPED BEFORE THIS RUN HAS PROVED IT MAY: opted in, as root, and in a
+	// network namespace that is not the machine's, whose tables a node's guests depend on.
+	requireRealHost(t)
+
 	cleanup := func() {
 		for _, table := range []string{"bridge billet_egress", "inet billet_egress_routed", "ip billet_egress_nat"} {
 			takeAway(append([]string{"nft", "delete", "table"}, strings.Fields(table)...)...)

@@ -24,7 +24,7 @@ func TestALookAtTheExclusionTellsHeldFromFreeWithoutTakingIt(t *testing.T) {
 	}
 
 	e := exclusion{path: path}
-	if err := e.take("/var/lib/billet/node/egress", func() error { return nil }); err != nil {
+	if err := e.take("/var/lib/billet/node/egress", func(string) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 
@@ -36,15 +36,15 @@ func TestALookAtTheExclusionTellsHeldFromFreeWithoutTakingIt(t *testing.T) {
 
 	// THE LOOK TOOK NOTHING: the holder still holds it, so another taker is refused.
 	other := exclusion{path: path}
-	if err := other.take("/elsewhere", func() error { return nil }); err == nil {
+	if err := other.take("/elsewhere", func(string) error { return nil }); err == nil {
 		other.release()
 		t.Fatal("a second taker was given the exclusion while it was held")
 	}
 
 	e.release()
 
-	if state, err := lookAt(path); err != nil || state.Held {
-		t.Fatalf("a look once the holder let go = %+v, %v, want free though its record stays", state, err)
+	if state, err := lookAt(path); err != nil || state.Held || state.Last.StateDir != "/var/lib/billet/node/egress" {
+		t.Fatalf("a look once the holder let go = %+v, %v, want free, its record naming it as the last", state, err)
 	}
 }
 

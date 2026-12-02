@@ -217,6 +217,53 @@ func TestTablesAnotherNodeLeftAreTakenOnlyOnceItsGuestsHaveEnded(t *testing.T) {
 	}
 }
 
+// A FLUSH DOES NOT HAND ANOTHER NODE THE TABLES (#1197): a flush takes every guest's rules
+// with it, so the maps no longer show the last owner's running guest; its records still
+// do, and its node is the one that can put the rules back, so another waits while their
+// devices are there.
+func TestAFlushedTableIsNotTakenWhileTheLastOwnersGuestRuns(t *testing.T) {
+	t.Parallel()
+
+	lock := filepath.Join(t.TempDir(), "egress.lock")
+	f := newFakeNft()
+
+	first := aHost(t, f, WithExclusionFile(lock))
+	first.Prepare(t.Context())
+
+	if err := first.Attach(t.Context(), aGuest(), listed(t, "example.com")); err != nil {
+		t.Fatal(err)
+	}
+
+	first.Close()
+
+	// THE FLUSH: nothing of the guest is left in the tables.
+	f.mu.Lock()
+	f.guests = `{"nftables":[{"map":{"elem":[]}}]}`
+	f.jobs = f.guests
+	f.mu.Unlock()
+
+	var running atomic.Bool
+
+	running.Store(true)
+
+	other := aHost(t, f, WithExclusionFile(lock),
+		WithLinkProbe(func(iface string) (bool, error) { return iface == guestTap && running.Load(), nil }))
+	other.Prepare(t.Context())
+
+	err := other.Ready()
+	if !errors.Is(err, ErrTablesInUse) || !strings.Contains(err.Error(), first.stateDir) {
+		t.Fatalf("another node's readiness after a flush, the last owner's guest running = %v, want the tables in "+
+			"use, naming %s", err, first.stateDir)
+	}
+
+	running.Store(false)
+	other.Reconcile(t.Context(), map[string]bool{})
+
+	if err := other.Ready(); err != nil {
+		t.Fatalf("another node is not ready once the last owner's guest has ended: %v", err)
+	}
+}
+
 // A NODE'S FIRST START WITH THE EXCLUSION OWNS ITS OWN TABLES (#1197): an upgrade from a
 // release that took none finds no record, so it asks whether the tables carry a guest of
 // another node's; its own running guests each have their file for as long as their rules
@@ -296,8 +343,8 @@ func TestAClosedHostChangesNothing(t *testing.T) {
 		t.Errorf("a closed host changed the tables: %q", ran)
 	}
 
-	// AND THE EXCLUSION IS FREE FOR THE NEXT PROCESS.
-	next2 := aHost(t, f, WithExclusionFile(h.owner.path))
+	// AND THE EXCLUSION IS FREE FOR THE NEXT PROCESS, the closed host's guest ended.
+	next2 := aHost(t, f, WithExclusionFile(h.owner.path), WithLinkProbe(func(string) (bool, error) { return false, nil }))
 	next2.Prepare(t.Context())
 
 	if err := next2.Ready(); err != nil {
@@ -358,7 +405,16 @@ func TestRulesAnEarlierProcessLeftComeOffANameOnlyOnProof(t *testing.T) {
 
 			var refused atomic.Int32
 
-			h := aHost(t, f, WithLinkProbe(c.present))
+			// THE DEVICE IS THERE WHILE THE HOST PREPARES, so what is taken off is the attach's.
+			var attaching atomic.Bool
+
+			h := aHost(t, f, WithLinkProbe(func(iface string) (bool, error) {
+				if !attaching.Load() {
+					return true, nil
+				}
+
+				return c.present(iface)
+			}))
 			h.OnForeignRulesRefused(func() { refused.Add(1) })
 
 			if c.ours {
@@ -371,8 +427,13 @@ func TestRulesAnEarlierProcessLeftComeOffANameOnlyOnProof(t *testing.T) {
 				t.Fatalf("not ready: %v", err)
 			}
 
+			before := len(deletesIn(f))
+
+			attaching.Store(true)
+
 			err := h.Attach(t.Context(), reused, listed(t, "example.com"))
-			deleted := strings.Contains(strings.Join(deletesIn(f), "\n"), "delete chain bridge billet_egress job_"+guestKey)
+			deleted := strings.Contains(strings.Join(deletesIn(f)[before:], "\n"),
+				"delete chain bridge billet_egress job_"+guestKey)
 
 			switch {
 			case c.removed && (err != nil || !deleted):
@@ -380,7 +441,7 @@ func TestRulesAnEarlierProcessLeftComeOffANameOnlyOnProof(t *testing.T) {
 			case !c.removed && !errors.Is(err, ErrForeignRules):
 				t.Fatalf("Attach = %v, want it refused for rules this node holds no record of", err)
 			case !c.removed && deleted:
-				t.Fatalf("rules this node cannot vouch for were removed: %q", deletesIn(f))
+				t.Fatalf("rules this node cannot vouch for were removed: %q", deletesIn(f)[before:])
 			}
 
 			if want := int32(map[bool]int{true: 0, false: 1}[c.removed]); refused.Load() != want {
@@ -393,6 +454,39 @@ func TestRulesAnEarlierProcessLeftComeOffANameOnlyOnProof(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// AN OWNER'S SWEEP TAKES OFF FOUND RULES ONCE THEIR DEVICE HAS GONE (#1197): a device there
+// at its prepare keeps them, and one gone since is proved gone again at the next sweep.
+func TestAnOwnersSweepTakesOffForeignRulesOnceTheirDeviceHasGone(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeNft()
+	aFoundGuest(f, 0xb1e70009)
+
+	var gone atomic.Bool
+
+	h := aHost(t, f, WithLinkProbe(func(string) (bool, error) { return !gone.Load(), nil }))
+	h.Prepare(t.Context())
+
+	if err := h.Ready(); err != nil {
+		t.Fatalf("not ready: %v", err)
+	}
+
+	if deletes := deletesIn(f); len(deletes) != 0 {
+		t.Fatalf("rules on a device that is there were taken off at the prepare: %q", deletes)
+	}
+
+	gone.Store(true)
+	h.Reconcile(t.Context(), map[string]bool{})
+
+	if !strings.Contains(strings.Join(deletesIn(f), "\n"), "delete chain bridge billet_egress job_"+guestKey) {
+		t.Errorf("an owner's sweep left rules on an interface no device holds: %q", deletesIn(f))
+	}
+
+	if _, booked := h.foundOnStart[guestKey]; booked {
+		t.Error("the rules taken off are still booked")
 	}
 }
 

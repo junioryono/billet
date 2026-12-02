@@ -290,6 +290,13 @@ func (p *Provider) guestNetworks() ([]netip.Prefix, error) {
 }
 
 func (p *Provider) ensureHostRules(ctx context.Context) error {
+	// THE NAMESPACE'S, so only while this node holds its exclusion (#1197): every caller,
+	// a launch's and a recovery's, is refused rather than rewrite another node's.
+	if err := p.ownedElsewhere(); err != nil {
+		return fmt.Errorf("firecracker: the host's rules around workspaces are this network namespace's, and this "+
+			"node does not hold it: %w", err)
+	}
+
 	guests, err := p.guestNetworks()
 	if err != nil {
 		return err

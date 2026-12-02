@@ -31,9 +31,11 @@ const (
 )
 
 // Defaults for a sandbox's chroot base and its jail uids: apart from a production
-// node's defaults (/srv/jailer, 900000 and 1024 of them).
+// node's defaults (/srv/jailer, 900000 and 1024 of them). The chroot base is the prefix
+// and the sandbox's tag, so two sandboxes never share a jail's inventory, and short: a
+// longer one puts a jail's API socket past sun_path's 108 bytes.
 const (
-	DefaultChrootBase   = "/srv/jst"
+	DefaultChrootPrefix = "/srv/j"
 	DefaultJailUIDMin   = 960000
 	DefaultJailUIDCount = 64
 )
