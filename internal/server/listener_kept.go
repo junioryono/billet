@@ -53,11 +53,23 @@ type keptCover struct {
 }
 
 // keptSet is the scale set this listener's kept assignments are keyed by: its target's
-// GitHub path, in lower case as GitHub reads it, and its scale set's id
-// (WithScaleSetID). A listener built with neither, as a test's is, keys them by the
-// empty path and id zero.
+// GitHub path and its scale set's id (WithScaleSetID). A listener built with neither,
+// as a test's is, keys them by the empty path and id zero.
 func (l *Listener) keptSet() alloc.KeptSet {
-	return alloc.KeptSet{Target: strings.ToLower(l.githubTarget), ScaleSetID: l.scaleSetID}
+	return alloc.KeptSet{Target: l.githubTarget, ScaleSetID: l.scaleSetID}
+}
+
+// refreshKept reads again what covers the tier's kept assignments, publishes the debt
+// and arms the wake for it, after a retirement changed the runners that cover it.
+func (l *Listener) refreshKept(ctx context.Context, desired int) {
+	cover := keptCover{desired: desired}
+
+	if read, err := l.alloc.KeptCover(ctx, l.tier); err == nil {
+		cover.known, cover.active, cover.claimed, cover.busy = true, read.Active, read.Claimed, read.Busy
+	}
+
+	l.publishKept(cover)
+	l.armKeptWake(cover, l.clock())
 }
 
 // loadKept reads the tier's kept assignments once, which is how a restart or a promoted
@@ -201,8 +213,11 @@ func (l *Listener) endKept(ctx context.Context, msg *Message) error {
 
 	for i := range msg.Completed {
 		job := &msg.Completed[i]
+		// A CANCELLATION OF A JOB A START IN THE SAME MESSAGE NAMES had a runner take it,
+		// and is no missed pickup (Codex review, 2026-12-02).
 		if job.RunnerName != "" || job.RunnerID != 0 || job.RunID < 0 ||
-			!strings.EqualFold(job.Result, resultCanceled) {
+			!strings.EqualFold(job.Result, resultCanceled) ||
+			slices.ContainsFunc(msg.Started, func(s dispatch.Job) bool { return s.JobID == job.JobID }) {
 			continue
 		}
 

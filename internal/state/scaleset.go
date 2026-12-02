@@ -121,7 +121,7 @@ func (db *DB) ForgetKeptAssignments(ctx context.Context, target string, scaleSet
 		var err error
 
 		ended, err = WriteQueries(tx).ForgetKeptAssignments(ctx, ledgerdb.ForgetKeptAssignmentsParams{
-			Target: target, ScaleSetID: scaleSetID,
+			Target: strings.ToLower(target), ScaleSetID: scaleSetID,
 		})
 		if err != nil {
 			return fmt.Errorf("state: forget the kept assignments of scale set %d: %w", scaleSetID, err)

@@ -130,9 +130,9 @@ func TestAStreamOfUrgentAssignmentsDoesNotStarveAWideWaiter(t *testing.T) {
 }
 
 // wideWaiterBound is how long the stream may hold the wide job: one pickup cycle. It
-// waited 2m50s (2026-12-02): the two minutes the small jobs already running took to
-// end, and the boot. Without the oldest debt first it waited 1h18m50s, the whole stream
-// and its backlog.
+// waited 4m4s (2026-12-02): the two minutes the small jobs already running took to
+// end, then its own runner's boot and the pairing. Without the oldest debt first it
+// waited 1h37m57s, the whole stream and its backlog.
 const wideWaiterBound = 5 * time.Minute
 
 // recordOf is the started record of one trace job, or a failure: a record with no start
@@ -216,7 +216,7 @@ func TestAKeptAssignmentIsTakenBeforeItsDeadlineWhileTheOrderHoldsItsRoom(t *tes
 			report.MissedPerJob[4])
 	}
 
-	if small := recordOf(t, report, 4); small.StartedAt.After(start.Add(4*time.Minute + 5*time.Minute)) {
+	if small := recordOf(t, report, 4); !small.StartedAt.Before(start.Add(4*time.Minute + 5*time.Minute)) {
 		t.Fatalf("the small job started at %s, after its pickup deadline", small.StartedAt)
 	}
 }

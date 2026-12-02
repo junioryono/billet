@@ -231,7 +231,9 @@ func newAdmissionQueue(policy config.AdmissionOrder) *admissionQueue {
 }
 
 // keptUnknown is the debt of a tier whose kept assignments or runners could not be
-// read: older than any, so no urgent assignment goes past it.
+// read: older than any, so no urgent assignment goes past it while it waits ahead in
+// the order. A waiter the order already lets be passed (stalled, or stepped aside) is
+// passed with it, as by any other purchase (Opus review, 2026-12-02).
 var keptUnknown = time.Time{}.Add(time.Nanosecond)
 
 // keeps records when a tier's oldest kept assignment no runner of its will take was

@@ -183,6 +183,38 @@ func TestAJobIDOfTheWholeWidthIsCarriedWhole(t *testing.T) {
 // AN END NAMING ANOTHER RUN ENDS NOTHING, in the statement itself, whatever its job id:
 // a listener that could not read its rows asks for every id a message names. An end
 // naming no run, or the same one, ends the row.
+// TWO SPELLINGS OF ONE TARGET ARE ONE SCALE SET'S, as GitHub reads a path in any case:
+// kept under one, a row is read, ended and forgotten under another (Codex review,
+// 2026-12-02).
+func TestATargetsSpellingsKeyOneScaleSet(t *testing.T) {
+	t.Parallel()
+
+	a := newAllocator(t, Limits{MaxVCPU: 16, MaxMemory: 64 * config.GiB},
+		[]config.Tier{tier("small", 2, 8*config.GiB)})
+	at := time.Date(2026, 12, 2, 2, 5, 0, 0, time.UTC)
+
+	if err := a.KeepAssignments(t.Context(), KeptSet{Target: "Acme/Widgets", ScaleSetID: 7}, []KeptAssignment{
+		{JobID: "a", RunID: 1, RequestID: -1, ReceivedAt: at},
+		{JobID: "b", RunID: 2, RequestID: -2, ReceivedAt: at},
+	}); err != nil {
+		t.Fatalf("KeepAssignments: %v", err)
+	}
+
+	if got, err := a.KeptAssignments(t.Context(), KeptSet{Target: "acme/widgets", ScaleSetID: 7}); err != nil ||
+		len(got) != 2 {
+		t.Fatalf("read under another spelling: %+v, %v; want both rows", got, err)
+	}
+
+	if ended, err := a.EndKeptAssignments(t.Context(), KeptSet{Target: "ACME/WIDGETS", ScaleSetID: 7},
+		[]KeptEnd{{JobID: "a"}}); err != nil || ended != 1 {
+		t.Fatalf("end under another spelling: %d, %v; want 1", ended, err)
+	}
+
+	if forgot, err := a.db.ForgetKeptAssignments(t.Context(), "aCmE/wIdGeTs", 7); err != nil || forgot != 1 {
+		t.Fatalf("forget under another spelling: %d, %v; want 1", forgot, err)
+	}
+}
+
 func TestAnEndOfAnotherRunEndsNoKeptAssignment(t *testing.T) {
 	t.Parallel()
 

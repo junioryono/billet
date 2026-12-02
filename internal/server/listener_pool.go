@@ -76,6 +76,11 @@ func (l *Listener) reconcilePool(ctx context.Context, desired int) error {
 		cover.known, cover.active, cover.claimed, cover.busy = true, read.Active, read.Claimed, read.Busy
 	}
 
+	// PUBLISHED AS READ, BEFORE ANY PURCHASE: a pass a purchase or a launch fails out of
+	// publishes nothing after, and another tier must not go past this one on what it
+	// last said (Codex review, 2026-12-02).
+	l.publishKept(cover)
+
 	launched := false
 	slotsTaken := false
 
@@ -230,6 +235,12 @@ func (l *Listener) reconcilePool(ctx context.Context, desired int) error {
 			l.recountDemand(ctx, desired)
 		}
 
+		// AND WHAT COVERS ITS KEPT ASSIGNMENTS: a retired runner covered one, which may
+		// now be uncovered, owed and due to turn urgent (Codex review, 2026-12-02).
+		if invalidated {
+			l.refreshKept(ctx, desired)
+		}
+
 		return nil
 	}
 	for i := range runners {
@@ -329,7 +340,7 @@ func (l *Listener) buyKeptOutOfTurn(ctx context.Context, cover keptCover, past [
 	refused func() refusal,
 ) (*alloc.Lease, dispatch.Job, error) {
 	urgent, ok := l.urgentKept(cover)
-	if l.isDraining() || !ok {
+	if l.isDraining() || l.isQuiesced() || !ok {
 		l.refuse(refused(), true)
 
 		return nil, dispatch.Job{}, nil

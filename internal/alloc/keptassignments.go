@@ -47,6 +47,12 @@ const (
 	keptRecordWidth = keptJobIDWidth + 2*keptNumberWidth + keptStampWidth
 )
 
+// key is the target as the ledger keys it: in lower case, as GitHub reads a path, so
+// two spellings of one target are one scale set's (Codex review, 2026-12-02).
+func (s KeptSet) key() string {
+	return strings.ToLower(s.Target)
+}
+
 // KeepAssignments records a scale set's kept assignments in one statement. One already
 // recorded keeps its first receipt time, so a redelivered message does not restart
 // its five minutes.
@@ -66,7 +72,7 @@ func (a *Allocator) KeepAssignments(ctx context.Context, set KeptSet, kept []Kep
 
 	return a.db.Tx(ctx, func(tx *sql.Tx) error {
 		if err := state.WriteQueries(tx).KeepAssignments(ctx, ledgerdb.KeepAssignmentsParams{
-			Target: set.Target, ScaleSetID: set.ScaleSetID, Packed: packed, RowCount: int64(len(kept)),
+			Target: set.key(), ScaleSetID: set.ScaleSetID, Packed: packed, RowCount: int64(len(kept)),
 		}); err != nil {
 			return fmt.Errorf("alloc: keep %d assignment(s) of scale set %d: %w", len(kept), set.ScaleSetID, err)
 		}
@@ -113,7 +119,7 @@ func (a *Allocator) EndKeptAssignments(ctx context.Context, set KeptSet, ends []
 		var err error
 
 		ended, err = state.WriteQueries(tx).EndKeptAssignments(ctx, ledgerdb.EndKeptAssignmentsParams{
-			Target: set.Target, ScaleSetID: set.ScaleSetID, Packed: b.String(), RowCount: int64(len(ends)),
+			Target: set.key(), ScaleSetID: set.ScaleSetID, Packed: b.String(), RowCount: int64(len(ends)),
 		})
 		if err != nil {
 			return fmt.Errorf("alloc: end kept assignment(s) of scale set %d: %w", set.ScaleSetID, err)
@@ -162,7 +168,7 @@ func (a *Allocator) KeptAssignments(ctx context.Context, set KeptSet) ([]KeptAss
 	err := a.db.View(ctx, func(tx querier) error {
 		var err error
 		rows, err = state.ReadQueries(tx).ListKeptAssignments(ctx, ledgerdb.ListKeptAssignmentsParams{
-			Target: set.Target, ScaleSetID: set.ScaleSetID,
+			Target: set.key(), ScaleSetID: set.ScaleSetID,
 		})
 
 		return err

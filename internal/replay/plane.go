@@ -655,8 +655,16 @@ func (p *plane) mint(w http.ResponseWriter, r *http.Request, s *scaleSet) {
 		p.t.Logf("replay: runner %q was minted with no assigned job on %s to take", rn.name, s.name)
 	}
 
+	// UNDER A DEADLINE A JOB STARTS WHEN IT IS PICKED UP, its boot and GitHub's pairing
+	// after the mint, the same time its deadline is judged by and an idle runner's job
+	// starts at (Codex review, 2026-12-02).
 	if rn.job != 0 {
-		p.startLocked(rn, p.clock.Now().Add(p.boot))
+		started := p.clock.Now().Add(p.boot)
+		if p.deadline > 0 {
+			started = p.clock.Now().Add(p.lead)
+		}
+
+		p.startLocked(rn, started)
 	}
 
 	// The registration names the scale set it was minted against, not the
@@ -675,10 +683,11 @@ func (p *plane) mint(w http.ResponseWriter, r *http.Request, s *scaleSet) {
 // ones, then the one being served, then those of messages not yet served. A job's third
 // assignment has no deadline (U4). It returns none when nothing can be.
 func (p *plane) takeOldestLocked(s *scaleSet, lead time.Duration) int64 {
-	now := p.clock.Now()
+	pickup := p.clock.Now().Add(lead)
+	// BEFORE ITS DEADLINE, NOT AT IT: GitHub cancels what no runner took by then.
 	eligible := func(id int64) bool {
 		return !p.taken[id] &&
-			(p.cycle[id] >= cancelledAtMost || !now.After(p.assignedAt[id].Add(p.deadline-lead)))
+			(p.cycle[id] >= cancelledAtMost || pickup.Before(p.assignedAt[id].Add(p.deadline)))
 	}
 
 	for _, waiting := range []*[]int64{&s.unpaired, &s.inflight} {

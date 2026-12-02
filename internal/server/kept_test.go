@@ -1,6 +1,7 @@
 package server
 
 import (
+	"database/sql"
 	"log/slog"
 	"slices"
 	"sync"
@@ -309,15 +310,15 @@ func TestAnUnreadDebtHoldsBackEveryUrgentAssignment(t *testing.T) {
 	// counted: from no debt to an unknown one.
 	read := st.listener(keptSmall)
 	read.loadKept(t.Context())
-	read.publishKept(keptCover{known: true, desired: 1})
+	read.publishKept(keptCover{known: true})
 
-	if owed := st.server.order.owesLonger([]string{keptSmall}, st.start.Add(-time.Hour)); owed != "" {
+	if owed := st.server.order.owesLonger([]string{keptSmall}, st.start.Add(time.Hour)); owed != "" {
 		t.Fatalf("a tier whose rows were read and owe nothing is owed %q; want none", owed)
 	}
 
 	read.publishKept(keptCover{})
 
-	if owed := st.server.order.owesLonger([]string{keptSmall}, st.start.Add(-time.Hour)); owed != keptSmall {
+	if owed := st.server.order.owesLonger([]string{keptSmall}, st.start.Add(time.Hour)); owed != keptSmall {
 		t.Fatalf("a tier whose runners could not be counted is owed %q; want it to hold everyone back", owed)
 	}
 }
@@ -615,4 +616,58 @@ func TestTheLoopWakesWhenAKeptAssignmentTurnsUrgent(t *testing.T) {
 			t.Fatal("the loop was not woken when the kept assignment turned urgent")
 		}
 	})
+}
+
+// A KEPT ASSIGNMENT IS IN THE LEDGER BEFORE ITS MESSAGE IS ACKNOWLEDGED, and a message
+// whose assignments cannot be kept is not acknowledged at all: acknowledged first, a
+// crash between the two would leave a debt GitHub never repeats and billet never knew
+// (Opus review, 2026-12-02).
+func TestAKeptAssignmentIsWrittenBeforeItsMessageIsAcknowledged(t *testing.T) {
+	t.Parallel()
+
+	st := stageKept(t, 4, false)
+
+	var (
+		acked int
+		seen  []alloc.KeptAssignment
+		read  error
+	)
+
+	listener := NewListener(st.a, keptLarge, &fakeSession{onDelete: func(int64) error {
+		acked++
+		seen, read = st.a.KeptAssignments(t.Context(), alloc.KeptSet{ScaleSetID: int64(keptSets[keptLarge])})
+
+		return nil
+	}}, append(st.server.listenerOpts(nil), WithScaleSetID(keptSets[keptLarge]))...)
+
+	if err := listener.handle(t.Context(), &Message{MessageID: 7, Statistics: &Statistics{TotalAssignedJobs: 1},
+		Assigned: []dispatch.Job{{JobID: "J-acked", RunID: 30}}}); err != nil {
+		t.Fatalf("handle the assignment: %v", err)
+	}
+
+	if acked != 1 || read != nil || !slices.ContainsFunc(seen, func(r alloc.KeptAssignment) bool {
+		return r.JobID == "J-acked"
+	}) {
+		t.Fatalf("acknowledged %d time(s) with the ledger holding %+v (%v); want the row there at the "+
+			"acknowledgement", acked, seen, read)
+	}
+
+	// THE KEEP FAILS: nothing is acknowledged.
+	if err := st.db.Tx(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `DROP TABLE kept_assignments`)
+
+		return err
+	}); err != nil {
+		t.Fatalf("drop the kept assignments: %v", err)
+	}
+
+	if err := listener.handle(t.Context(), &Message{MessageID: 8, Statistics: &Statistics{TotalAssignedJobs: 2},
+		Assigned: []dispatch.Job{{JobID: "J-unkept", RunID: 31}}}); err == nil {
+		t.Fatal("a message whose assignment could not be kept was handled without an error")
+	}
+
+	if acked != 1 {
+		t.Fatalf("acknowledged %d time(s); want the message whose assignment could not be kept left "+
+			"unacknowledged", acked)
+	}
 }
