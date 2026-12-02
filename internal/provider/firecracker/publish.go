@@ -346,7 +346,11 @@ func (p *Provider) recordCaptureGeneration(ctx context.Context, goldens GoldenRo
 		return "", fmt.Errorf("firecracker: capture %s: %w", j.id, err)
 	}
 
-	generation := goldens.NameGeneration(time.Now())
+	generation, err := goldens.FreeGeneration(ctx, j.id, time.Now())
+	if err != nil {
+		return "", fmt.Errorf("firecracker: capture %s: name the generation it creates: %w", j.id, err)
+	}
+
 	res.Captures = append(res.Captures, generation)
 
 	if err := p.writeResources(j, res); err != nil {

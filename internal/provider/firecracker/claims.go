@@ -519,8 +519,9 @@ type resources struct {
 	// once delivered and before the guest is told its checkout: a clone asked but never
 	// tokened was never read, so a launch carrying no token withdraws it (#1150).
 	CloneTokened bool `json:"clone_tokened,omitempty"`
-	// Captures are the generations every capture of this golden build named, each
-	// recorded before it was asked for and never dropped (#1267): a `snap create` whose
+	// Captures are the generations every capture of this golden build named, each one the
+	// clone was proved not to hold and recorded before it was asked for, dropped only when
+	// the store says the name was taken after all (#1267): a `snap create` whose
 	// answer was lost leaves a snapshot only this names, perhaps one that lands after an
 	// attempt's removal found it absent, and the teardown removes each by its exact name
 	// before the disk goes. Once the disk is published under its golden's name, no

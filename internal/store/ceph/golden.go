@@ -224,6 +224,42 @@ func (c *Client) NameGeneration(at time.Time) string {
 	return GenerationPrefix + at.UTC().Format(GenerationLayout)
 }
 
+// maxGenerationTries bounds the seconds FreeGeneration steps past a name the clone holds.
+const maxGenerationTries = 60
+
+// FreeGeneration is the generation a capture at at names for the builder's clone name:
+// NameGeneration's, or the next second's while the clone's own listing holds that name,
+// so a name a capture records and its teardown removes is never one that was there
+// before it (#1267). A listing that cannot be read is could-not-tell, and names nothing.
+func (c *Client) FreeGeneration(ctx context.Context, name string, at time.Time) (string, error) {
+	if err := checkBuilderClone(name); err != nil {
+		return "", err
+	}
+
+	clone := c.cfg.CachePool + "/" + name
+
+	out, err := c.rbdCmd(ctx, true, "snap", "ls", clone)
+	if err != nil {
+		return "", fmt.Errorf("ceph: list the snapshots of %s to name its generation: %w", clone, err)
+	}
+
+	var snaps []*snapshot
+	if err := json.Unmarshal(trimSpace(out), &snaps); err != nil || snaps == nil ||
+		slices.ContainsFunc(snaps, func(s *snapshot) bool { return s == nil || s.Name == "" }) {
+		return "", fmt.Errorf("ceph: %s did not answer with a json snapshot list for %s", c.bin, clone)
+	}
+
+	for i := range maxGenerationTries {
+		generation := c.NameGeneration(at.Add(time.Duration(i) * time.Second))
+		if !slices.ContainsFunc(snaps, func(s *snapshot) bool { return s.Name == generation }) {
+			return generation, nil
+		}
+	}
+
+	return "", fmt.Errorf("ceph: %s holds a generation for each of the %d seconds from %s", clone,
+		maxGenerationTries, c.NameGeneration(at))
+}
+
 // RemoveRootGeneration removes the snapshot generation from the root disk clone
 // name, by that exact name: what a capture whose `snap create` lost its answer may
 // have left on its builder's clone (#1267). An absent clone, one a publication renamed
@@ -314,7 +350,9 @@ func (c *Client) generationProvedAbsent(ctx context.Context, name, generation st
 	}
 
 	// AND THE POOL ONCE MORE: a clone restored from the trash between the two listings is
-	// in neither, and one move back into the pool cannot also leave this listing.
+	// in neither, and one move back into the pool cannot also leave this listing. (A clone
+	// a person restores and moves back to the trash again between these listings is not
+	// seen; the teardown's own discard moves nothing back while it holds the lease.)
 	again, listErr := c.cacheImages(ctx)
 	if listErr != nil {
 		return fmt.Errorf("ceph: whether %s@%s is gone could not be told: the pool's second listing %w", clone,

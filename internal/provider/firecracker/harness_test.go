@@ -668,15 +668,15 @@ func (d *fakeDisk) GoldenNameFree(context.Context, string) error {
 	return d.nameErr
 }
 
-func (d *fakeDisk) NameGeneration(time.Time) string {
+func (d *fakeDisk) FreeGeneration(context.Context, string, time.Time) (string, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
 	if d.nextGeneration != "" {
-		return d.nextGeneration
+		return d.nextGeneration, nil
 	}
 
-	return fakeGeneration
+	return fakeGeneration, nil
 }
 
 func (d *fakeDisk) PublishRoot(_ context.Context, name, golden, generation string, meta map[string]string) (string,

@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"strings"
@@ -40,8 +41,7 @@ func TestARealCapturesGenerationIsRemovedByItsExactName(t *testing.T) {
 		ImagePool: os.Getenv("BILLET_CEPH_IMAGE_POOL")}
 
 	rbd := func(args ...string) (string, error) {
-		out, err := exec.CommandContext(t.Context(), bin, append([]string{"--id", cfg.User}, args...)...).
-			CombinedOutput()
+		out, err := realRBD(t.Context(), bin, cfg.User, args...)
 
 		return strings.TrimSpace(string(out)), err
 	}
@@ -139,7 +139,7 @@ func realRemoveClone(ctx context.Context, t *testing.T, bin string, cfg config.C
 	t.Helper()
 
 	rbd := func(args ...string) ([]byte, error) {
-		return exec.CommandContext(ctx, bin, append([]string{"--id", cfg.User}, args...)...).CombinedOutput()
+		return realRBD(ctx, bin, cfg.User, args...)
 	}
 
 	image := cfg.CachePool + "/" + name
@@ -162,9 +162,9 @@ func realRemoveClone(ctx context.Context, t *testing.T, bin string, cfg config.C
 	}
 
 	for _, args := range [][]string{{"device", "unmap", image}, {"snap", "purge", image}, {"rm", image}} {
-		if out, err := rbd(args...); err != nil && !strings.Contains(string(out), "No such file") &&
-			!strings.Contains(string(out), "not mapped") && !strings.Contains(string(out), "Invalid argument") {
-			t.Logf("cleanup: rbd %v: %v: %s", args, err, out)
+		if _, err := rbd(args...); err != nil && !strings.Contains(err.Error(), "No such file") &&
+			!strings.Contains(err.Error(), "not mapped") && !strings.Contains(err.Error(), "Invalid argument") {
+			t.Logf("cleanup: rbd %v: %v", args, err)
 		}
 	}
 
@@ -229,4 +229,23 @@ func realTrashID(t *testing.T, out, name string) string {
 	t.Fatalf("the trash does not hold %s: %s", name, out)
 
 	return ""
+}
+
+// realRBD runs rbd as user, answering its standard output, and its standard error inside
+// the error. NEVER THE TWO ON ONE PIPE: rbd 20.2.0 wrote only the first 65,536 bytes of a
+// listing to a pipe that held its standard error too (`rbd trash ls --format json` of a
+// pool of 2,346 entries, 180,850 bytes; measured on the reference node, 2026-12-02), as
+// billet's own runner keeps them apart (execRunner).
+func realRBD(ctx context.Context, bin, user string, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, bin, append([]string{"--id", user}, args...)...)
+
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+
+	out, err := cmd.Output()
+	if err != nil {
+		return out, fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+
+	return out, nil
 }

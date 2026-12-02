@@ -598,9 +598,10 @@ func (d rbdDisk) GoldenNameFree(context.Context, string) error { return nil }
 // real test's generation while it runs.
 func (d rbdDisk) GoldenSourceLive(context.Context, string) error { return nil }
 
-// NameGeneration is the store's grammar for a generation (ceph.NameGeneration).
-func (d rbdDisk) NameGeneration(at time.Time) string {
-	return "g" + at.UTC().Format("20060102150405")
+// FreeGeneration is the store's grammar for a generation (ceph.FreeGeneration), the clone
+// holding no snapshot of the name: a fresh builder's clone holds none.
+func (d rbdDisk) FreeGeneration(_ context.Context, _ string, at time.Time) (string, error) {
+	return "g" + at.UTC().Format("20060102150405"), nil
 }
 
 func (d rbdDisk) PublishRoot(ctx context.Context, name, golden, generation string, meta map[string]string) (string,

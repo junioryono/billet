@@ -22,10 +22,11 @@ const goldenDiskPrefix = "golden-"
 // system disk, withdraw a publication that did not complete, and clone a golden's
 // generation for a restore. A disk without it cannot capture or restore.
 type GoldenRootDisk interface {
-	// NameGeneration is the name, in the store's grammar, of the generation a capture
-	// at at publishes its builder's root disk under. A capture records it before it
-	// asks PublishRoot to create it (#1267).
-	NameGeneration(at time.Time) string
+	// FreeGeneration is the name, in the store's grammar, of the generation a capture at
+	// at publishes the builder's root disk clone name under: one the clone's own listing
+	// proves it does not hold, so a name the capture records is never a snapshot that was
+	// already there. A capture records it before it asks PublishRoot to create it (#1267).
+	FreeGeneration(ctx context.Context, name string, at time.Time) (string, error)
 	// PublishRoot snapshots the clone name as generation, makes it the system disk of
 	// golden, labels it with meta (deployment, node, snapshot, scope and builder), and
 	// answers the generation, written golden@generation, without copying it.
