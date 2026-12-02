@@ -143,6 +143,12 @@ func (p *Provider) DestroySaved(ctx context.Context, instance string) (provider.
 	return provider.TeardownRequested, err
 }
 
+// FinishSaved finishes the teardown of instance, which the caller stopped on a saved
+// checkout: a teardown that never stops a VMM it finds executing.
+func (p *Provider) FinishSaved(ctx context.Context, instance string) error {
+	return p.destroyNotExecuting(ctx, instance)
+}
+
 // settleEarlierRemoval reads what an earlier removal of j left, under the lease's lock: a
 // mark on a VMM proved not executing is a removal proved, to be finished (true); a mark on
 // a VMM that runs is not this removal's, and is cleared; and an intent on a VMM this
@@ -197,6 +203,12 @@ func (p *Provider) settleEarlierRemoval(ctx context.Context, j jail) (bool, erro
 	case info.State == statePaused:
 		p.log.Warn("resuming a workspace's VMM an earlier removal left paused", "runner", j.id)
 
+		// THE MARK'S ABSENCE IS DURABLE FIRST: an unlink a crash undid would otherwise bring
+		// back the proof of a removal for a guest that has run since.
+		if err := (durablefile.Installer{}).SyncDirectory(j.dir()); err != nil {
+			return false, fmt.Errorf("firecracker: %s: make sure it carries no removal's mark: %w", j.id, err)
+		}
+
 		if err := p.resumePaused(ctx, j, api); err != nil {
 			return false, err
 		}
@@ -224,9 +236,13 @@ func (p *Provider) pauseHeld(ctx context.Context, j jail, stream io.Reader, sent
 	api := p.apiAs(j.socket(), res.UID)
 
 	// THIS JAIL'S VMM, RUNNING, before anything is recorded or asked of it.
-	if info, err := api.info(ctx); err != nil || info.ID != j.id || info.State != stateRunning {
-		return fmt.Errorf("firecracker: %s: %w: it was not proved this jail's running VMM before its pause (%s): %w",
-			j.id, provider.ErrCheckoutUnread, bounded(info.State), err)
+	switch info, err := api.info(ctx); {
+	case err != nil:
+		return fmt.Errorf("firecracker: %s: %w: ask its state before its pause: %w", j.id, provider.ErrCheckoutUnread,
+			err)
+	case info.ID != j.id || info.State != stateRunning:
+		return fmt.Errorf("firecracker: %s: %w: before its pause it reports %s in state %s, not this jail's running VMM",
+			j.id, provider.ErrCheckoutUnread, bounded(info.ID), bounded(info.State))
 	}
 
 	// THE INTENT BEFORE THE PAUSE: a VMM this leaves paused is known for this removal's.
@@ -242,10 +258,25 @@ func (p *Provider) pauseHeld(ctx context.Context, j jail, stream io.Reader, sent
 		return why
 	}
 
+	// A PAUSE WHOSE DELIVERY IS UNKNOWN may yet land: its VMM is resumed if it paused, and
+	// its intent kept, so a pause that lands later is still this removal's to undo. It is
+	// could-not-tell, asked again.
+	unsettled := func(why error) error {
+		if err := p.resumeKeeping(ctx, j, api); err != nil {
+			return errors.Join(why, err)
+		}
+
+		return fmt.Errorf("firecracker: %s: its pause may yet land, and is undone by the next ask: %w", j.id, why)
+	}
+
 	// CONFIRMED BY THE VMM'S OWN ACCOUNT: an answer to the PATCH says it was taken, not
 	// that the guest has stopped running. A PATCH that failed may still have landed, so it
 	// is undone all the same.
 	if err := api.patch(ctx, "/vm", map[string]string{"state": statePaused}); err != nil {
+		if !errors.Is(err, errVMMRefused) {
+			return unsettled(err)
+		}
+
 		return undo(fmt.Errorf("firecracker: %s: %w: pause it: %w", j.id, provider.ErrCheckoutUnread, err))
 	}
 
@@ -308,6 +339,10 @@ func (p *Provider) resumePaused(ctx context.Context, j jail, api *vmmAPI) error 
 		return fmt.Errorf("firecracker: the vmm answering for %s calls itself %s", j.id, bounded(before.ID))
 	case before.State == stateRunning:
 		return p.forgetPause(j)
+	case before.State != statePaused:
+		// ONLY A VMM KNOWN PAUSED IS RESUMED; any other state is told apart by the next ask.
+		return fmt.Errorf("firecracker: %s was paused for a removal not carried out, and answers the state %s", j.id,
+			bounded(before.State))
 	}
 
 	if err := api.patch(ctx, "/vm", map[string]string{"state": stateResumed}); err != nil {
@@ -315,13 +350,40 @@ func (p *Provider) resumePaused(ctx context.Context, j jail, api *vmmAPI) error 
 			j.id, err)
 	}
 
-	info, err := api.info(ctx)
-	if err != nil || info.ID != j.id || info.State != stateRunning {
-		return fmt.Errorf("firecracker: %s was paused for a removal not carried out, and was not confirmed "+
-			"running again (%s): %w", j.id, bounded(info.State), err)
+	switch info, err := api.info(ctx); {
+	case err != nil:
+		return fmt.Errorf("firecracker: %s was paused for a removal not carried out, and did not say whether it "+
+			"runs again: %w", j.id, err)
+	case info.ID != j.id || info.State != stateRunning:
+		return fmt.Errorf("firecracker: %s was paused for a removal not carried out, and reports %s in state %s, "+
+			"not running again", j.id, bounded(info.ID), bounded(info.State))
 	}
 
 	return p.forgetPause(j)
+}
+
+// resumeKeeping resumes j's VMM if it answers paused, and keeps its intent whatever it
+// answers: a pause whose delivery is unknown may land after this.
+func (p *Provider) resumeKeeping(ctx context.Context, j jail, api *vmmAPI) error {
+	ctx = context.WithoutCancel(ctx)
+
+	info, err := api.info(ctx)
+
+	switch {
+	case err != nil:
+		return fmt.Errorf("firecracker: %s may have been paused for a removal, and did not say its state: %w", j.id, err)
+	case info.ID != j.id:
+		return fmt.Errorf("firecracker: the vmm answering for %s calls itself %s", j.id, bounded(info.ID))
+	case info.State != statePaused:
+		return nil
+	}
+
+	if err := api.patch(ctx, "/vm", map[string]string{"state": stateResumed}); err != nil {
+		return fmt.Errorf("firecracker: %s was paused for a removal not carried out, and could not be resumed: %w",
+			j.id, err)
+	}
+
+	return nil
 }
 
 // forgetPause forgets the intent of j's VMM, confirmed running. One that cannot be

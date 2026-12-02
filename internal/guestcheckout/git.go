@@ -57,14 +57,18 @@ var ownerConfigFiles = defaultOwnerConfigFiles
 
 // defaultOwnerConfigFiles are the system's, and the account uid's own under its home as
 // its passwd entry says.
-func defaultOwnerConfigFiles(uid uint32) []string {
-	files := []string{"/etc/gitconfig"}
+func defaultOwnerConfigFiles(uid uint32) ([]string, error) {
+	u, err := user.LookupId(strconv.FormatUint(uint64(uid), 10))
 
-	if u, err := user.LookupId(strconv.FormatUint(uint64(uid), 10)); err == nil && filepath.IsAbs(u.HomeDir) {
-		files = append(files, filepath.Join(u.HomeDir, ".gitconfig"), filepath.Join(u.HomeDir, ".config", "git", "config"))
+	switch {
+	case err != nil:
+		return nil, fmt.Errorf("%w: the owner's account could not be found: %w", errLayout, err)
+	case !filepath.IsAbs(u.HomeDir):
+		return nil, fmt.Errorf("%w: the owner's home is not an absolute path", errLayout)
 	}
 
-	return files
+	return []string{"/etc/gitconfig", filepath.Join(u.HomeDir, ".gitconfig"),
+		filepath.Join(u.HomeDir, ".config", "git", "config")}, nil
 }
 
 // lostFound is the directory ext4 makes at a filesystem's root, which is not the owner's
@@ -134,7 +138,12 @@ func (g *Git) Report(ctx context.Context) Report {
 			uid = owner.Uid
 		}
 
-		configs = ownerConfigFiles(uid)
+		found, err := ownerConfigFiles(uid)
+		if err != nil {
+			return unread(WhyLayout)
+		}
+
+		configs = found
 	}
 
 	read := func(repoDir string, exemptLostFound bool) (Report, error) {
@@ -285,6 +294,31 @@ func entriesOf(ctx context.Context, dir string, exempt bool,
 		Unpushed: unpushed.names, UnpushedMore: unpushed.more}, nil
 }
 
+// holdsAny reports whether dir holds anything, reading at most one name: absent is
+// nothing, and anything that cannot be read is an error.
+func holdsAny(dir string) (bool, error) {
+	f, err := os.Open(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+
+	names, err := f.Readdirnames(1)
+
+	switch {
+	case errors.Is(err, io.EOF):
+		return false, nil
+	case err != nil:
+		return false, err
+	}
+
+	return len(names) > 0, nil
+}
+
 // isRepository reports whether dir holds a repository of its own: a `.git` directory.
 // One whose `.git` is a file (a linked worktree's) is not, and is named as an entry.
 func isRepository(dir string) bool {
@@ -337,9 +371,20 @@ func (r *gitRun) report(ctx context.Context, exemptLostFound bool) (Report, erro
 	// REMOTES GIT READS FROM FILES OF THEIR OWN (.git/remotes, .git/branches) are not in
 	// its configuration, so neither their URLs nor their fetches can be judged.
 	for _, legacy := range []string{"remotes", "branches"} {
-		if entries, err := os.ReadDir(filepath.Join(r.dir, ".git", legacy)); len(entries) > 0 ||
-			(err != nil && !errors.Is(err, os.ErrNotExist)) {
+		if named, err := holdsAny(filepath.Join(r.dir, ".git", legacy)); named || err != nil {
 			return Report{}, fmt.Errorf("%w: the repository names remotes in .git/%s", errLayout, legacy)
+		}
+	}
+
+	// ITS CONFIGURATION IS A FILE OF ITS OWN, on the frozen checkout: one linked elsewhere
+	// can change between the runs that read it.
+	for _, own := range []string{"config", "config.worktree"} {
+		info, err := os.Lstat(filepath.Join(r.dir, ".git", own))
+
+		switch {
+		case errors.Is(err, os.ErrNotExist) && own == "config.worktree":
+		case err != nil || !info.Mode().IsRegular():
+			return Report{}, fmt.Errorf("%w: the repository's %s is not a file of its own", errLayout, own)
 		}
 	}
 
@@ -494,6 +539,10 @@ func (r *gitRun) networkRemotes(ctx context.Context) ([]string, error) {
 			layout = errors.New("the repository's configuration rewrites a URL")
 
 			return
+		case lower == "core.sshcommand" || lower == "ssh.variant" || lower == "core.gitproxy":
+			layout = errors.New("the repository's configuration chooses how ssh is run")
+
+			return
 		case lower == "core.worktree" ||
 			(lower == "core.bare" && !slices.Contains([]string{"false", "no", "off", "0"}, strings.ToLower(value))):
 			// git init writes bare = false; any other answer places the work tree.
@@ -624,10 +673,34 @@ func networkURL(url string) bool {
 		return networkSchemes[strings.ToLower(scheme)] && host != "" && !loopback(host)
 	}
 
-	colon := strings.IndexByte(url, ':')
-	slash := strings.IndexByte(url, '/')
+	// SCP'S [user@]host:path, its host bracketed when it is an IPv6 address.
+	authority := url
+	if user, rest, found := strings.Cut(url, "@"); found && !strings.ContainsAny(user, "/:") {
+		authority = rest
+	}
 
-	return colon > 0 && (slash < 0 || colon < slash) && !loopback(url[:colon])
+	var host string
+
+	if strings.HasPrefix(authority, "[") {
+		inside, after, found := strings.Cut(authority[1:], "]")
+		if !found || !strings.HasPrefix(after, ":") {
+			return false
+		}
+
+		// BRACKETED AGAIN, as loopback reads an authority.
+		host = "[" + inside + "]"
+	} else {
+		colon := strings.IndexByte(authority, ':')
+		slash := strings.IndexByte(authority, '/')
+
+		if colon <= 0 || (slash >= 0 && slash < colon) {
+			return false
+		}
+
+		host = authority[:colon]
+	}
+
+	return host != "" && !loopback(host)
 }
 
 // networkSchemes are the transports that reach another machine: anything else (a path
@@ -656,9 +729,42 @@ func loopback(authority string) bool {
 		return true
 	}
 
-	ip := net.ParseIP(host)
+	// AN ADDRESS IN ANY FORM A RESOLVER TAKES (127.1, 0x7f000001, 2130706433): only one the
+	// strict parser reads, and that is not the guest's, is another machine.
+	if strings.Trim(host, "0123456789abcdefx.") == "" && net.ParseIP(host) == nil {
+		return true
+	}
 
-	return ip != nil && (ip.IsLoopback() || ip.IsUnspecified())
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback() || ip.IsUnspecified() || ownAddress(ip)
+	}
+
+	// THE GUEST'S OWN NAME, which its hosts file maps to itself.
+	if name, err := os.Hostname(); err == nil {
+		name = strings.ToLower(name)
+		if host == name || host == name+".local" || strings.HasPrefix(host, name+".") {
+			return true
+		}
+	}
+
+	return false
+}
+
+// ownAddress reports whether ip is one of this machine's own interfaces' addresses, or
+// could not be told apart from one.
+func ownAddress(ip net.IP) bool {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return true
+	}
+
+	for _, a := range addrs {
+		if n, ok := a.(*net.IPNet); ok && n.IP.Equal(ip) {
+			return true
+		}
+	}
+
+	return false
 }
 
 // drivers are the filter drivers this repository's configuration names, read without

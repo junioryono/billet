@@ -338,10 +338,25 @@ func TestAStartWaitsOutTheBoundOfAFreezeItsLastRunKept(t *testing.T) {
 	t.Parallel()
 
 	record := filepath.Join(t.TempDir(), "checkout-freeze")
-	m := &Mount{Record: record, Bound: 20 * time.Second}
+	m := &Mount{Git: Git{Dir: filepath.Join(t.TempDir(), "never-mounted")}, Record: record, Bound: 20 * time.Second}
 
 	if wait := m.heldUntil(); wait != 0 {
 		t.Fatalf("no record waits %s", wait)
+	}
+
+	// NO RECORD, NO FREEZE OF ITS OWN: a start thaws nothing, not even a checkout it cannot
+	// open.
+	if err := m.Thaw(t.Context()); err != nil {
+		t.Fatalf("a start with no record answered %v, want nothing to let go", err)
+	}
+
+	// A PENDING RECORD, a freeze not known to hold yet, waits the whole bound.
+	if err := m.record(true); err != nil {
+		t.Fatal(err)
+	}
+
+	if wait := m.heldUntil(); wait != 20*time.Second {
+		t.Fatalf("a pending record waits %s, want the whole bound", wait)
 	}
 
 	now, err := boottime()
@@ -369,7 +384,7 @@ func TestAStartWaitsOutTheBoundOfAFreezeItsLastRunKept(t *testing.T) {
 	}
 
 	// A FREEZE'S OWN RECORD is its bound from now.
-	if err := m.record(); err != nil {
+	if err := m.record(false); err != nil {
 		t.Fatal(err)
 	}
 

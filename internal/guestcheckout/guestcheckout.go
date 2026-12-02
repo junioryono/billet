@@ -32,7 +32,6 @@ import (
 	"os"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 	"unicode/utf8"
 )
@@ -568,7 +567,9 @@ func (s *Server) freeze(ctx context.Context, stream io.ReadWriter, r *bufio.Read
 			s.Log.Info("the asker wrote while holding a freeze; letting it go")
 		}
 	case errors.Is(err, io.EOF), errors.Is(err, os.ErrDeadlineExceeded), errors.Is(err, io.ErrClosedPipe),
-		errors.Is(err, os.ErrClosed), errors.Is(err, net.ErrClosed), errors.Is(err, syscall.ECONNRESET):
+		errors.Is(err, os.ErrClosed), errors.Is(err, net.ErrClosed):
+		// THE ASKER CLOSED IT, the bound passed, or the bound's own timer closed it. A reset,
+		// or anything else, says nothing of the asker, and waits for the bound.
 	default:
 		<-thawed
 	}

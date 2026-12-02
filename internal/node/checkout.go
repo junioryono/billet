@@ -22,14 +22,13 @@ import (
 // process that never stopped one answers its absence as unread, which refuses the
 // removal and loses nothing.
 type savedStops struct {
-	// removing is held through each removal, from its look for the instance to what it
-	// remembers: two asks of one removal would otherwise each find the instance, and the
-	// later, finding no jail under the provider's lock, answer unread for a VMM the earlier
-	// stopped.
-	removing sync.Mutex
-
 	mu  sync.Mutex
 	ids map[string]struct{}
+	// removing holds one removal of each compute at a time, from its look for the
+	// instance to what it remembers: two asks of one removal would otherwise each find the
+	// instance, and the later, finding no jail under the provider's lock, answer unread for
+	// a VMM the earlier stopped.
+	removing map[string]chan struct{}
 	// order is the computes in the order they were added, the oldest first.
 	order []string
 }
@@ -57,6 +56,40 @@ func (s *savedStops) add(compute string) {
 
 	s.ids[compute] = struct{}{}
 	s.order = append(s.order, compute)
+}
+
+// hold takes compute's removal, waiting for one under way within ctx, and answers what
+// lets it go.
+func (s *savedStops) hold(ctx context.Context, compute string) (func(), error) {
+	for {
+		s.mu.Lock()
+
+		held, busy := s.removing[compute]
+		if !busy {
+			if s.removing == nil {
+				s.removing = map[string]chan struct{}{}
+			}
+
+			done := make(chan struct{})
+			s.removing[compute] = done
+			s.mu.Unlock()
+
+			return func() {
+				s.mu.Lock()
+				delete(s.removing, compute)
+				s.mu.Unlock()
+				close(done)
+			}, nil
+		}
+
+		s.mu.Unlock()
+
+		select {
+		case <-held:
+		case <-ctx.Done():
+			return nil, fmt.Errorf("wait for %s's removal under way: %w", compute, ctx.Err())
+		}
+	}
 }
 
 func (s *savedStops) has(compute string) bool {
@@ -89,8 +122,24 @@ func (r *Runner) workspaceDestroySaved(ctx context.Context, cmd nodeapi.Workspac
 		return nil
 	}
 
-	r.savedStops.removing.Lock()
-	defer r.savedStops.removing.Unlock()
+	release, err := r.savedStops.hold(ctx, cmd.Compute)
+	if err != nil {
+		return err
+	}
+	defer release()
+
+	// A VMM THIS PROCESS STOPPED ON A SAVED CHECKOUT is that stop, asked again, once what
+	// its teardown left (a failure after the stop) is finished, by a teardown that never
+	// stops a VMM it finds executing.
+	if r.savedStops.has(cmd.Compute) {
+		if err := keeper.FinishSaved(ctx, name); err != nil {
+			return fmt.Errorf("finish the teardown of %s, stopped on its saved checkout: %w", name, err)
+		}
+
+		out.Stopped = true
+
+		return nil
+	}
 
 	_, found, err := r.provider.Find(ctx, name)
 	if err != nil {
@@ -98,19 +147,7 @@ func (r *Runner) workspaceDestroySaved(ctx context.Context, cmd nodeapi.Workspac
 	}
 
 	if !found {
-		// A VMM THIS PROCESS STOPPED ON A SAVED CHECKOUT is that stop, asked again, once
-		// what its teardown left (a failure after the stop) is finished: a teardown of no
-		// instance runs no VMM. Any other absence is a checkout nobody can ask now, never
-		// one that is saved.
-		if r.savedStops.has(cmd.Compute) {
-			if _, err := r.provider.Destroy(ctx, name); err != nil {
-				return fmt.Errorf("finish the teardown of %s, stopped on its saved checkout: %w", name, err)
-			}
-
-			out.Stopped = true
-
-			return nil
-		}
+		// ANY OTHER ABSENCE is a checkout nobody can ask now, never one that is saved.
 
 		out.CheckoutUnread = true
 

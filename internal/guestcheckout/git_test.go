@@ -2,6 +2,7 @@ package guestcheckout
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -97,6 +98,8 @@ func TestACommitOnlyALocalRemoteHoldsIsUnpushed(t *testing.T) {
 		"http://127.0.0.1:3000/x.git": false, "ssh://git@[::1]:22/x": false, "https://0.0.0.0/x": false,
 		"ssh://me@dev.localhost/x": false, "ext::git %S /srv/backup.git": false, "fd::17": false,
 		"https://github.com:443/acme/test.git": true,
+		"[::1]:repo.git":                       false, "git@[::1]:repo.git": false, "git@127.1:x": false, "ssh://0x7f000001/x": false,
+		"ssh://2130706433/x": false, "git@[2001:db8::1]:x.git": true, "[::1": false,
 		// A SCHEME IS ANCHORED, and only a network transport's.
 		"/srv/a://b.git": false, "foo://host/x": false, "https:///x": false,
 	} {
@@ -613,7 +616,21 @@ func TestARepositoryConfiguredBeyondJudgingIsUnread(t *testing.T) {
 			r.git("config", "remote.origin/backup.url", "/tmp/backup.git")
 		},
 		"a work tree configured elsewhere": func(r *repo) { r.git("config", "core.worktree", t.TempDir()) },
-		"a bare repository":                func(r *repo) { r.git("config", "core.bare", "true") },
+		"an ssh command of its own":        func(r *repo) { r.git("config", "core.sshCommand", "/tmp/ssh") },
+		"a proxy of its own":               func(r *repo) { r.git("config", "core.gitProxy", "/tmp/proxy") },
+		"its configuration linked elsewhere": func(r *repo) {
+			config := filepath.Join(r.dir, ".git", "config")
+			elsewhere := filepath.Join(t.TempDir(), "config")
+
+			if err := os.Rename(config, elsewhere); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := os.Symlink(elsewhere, config); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"a bare repository": func(r *repo) { r.git("config", "core.bare", "true") },
 		"a remote reached through a helper": func(r *repo) {
 			r.git("config", "remote.origin.vcs", "testgit")
 		},
@@ -777,8 +794,14 @@ func TestTheOwnersConfigurationIsJudgedToo(t *testing.T) {
 		})
 	}
 
-	if files := defaultOwnerConfigFiles(uint32(os.Geteuid())); len(files) == 0 || files[0] != "/etc/gitconfig" {
-		t.Fatalf("the owner's configuration files are %q, want the system's first", files)
+	if files, err := defaultOwnerConfigFiles(uint32(os.Geteuid())); err != nil || len(files) != 3 ||
+		files[0] != "/etc/gitconfig" {
+		t.Fatalf("the owner's configuration files are %q, %v; want the system's and the owner's two", files, err)
+	}
+
+	// AN ACCOUNT WITH NO HOME TO FIND is no configuration judged, never one with none.
+	if files, err := defaultOwnerConfigFiles(4294967294 - 7); !errors.Is(err, errLayout) {
+		t.Fatalf("an account that does not exist answered %q, %v; want could-not-tell", files, err)
 	}
 }
 

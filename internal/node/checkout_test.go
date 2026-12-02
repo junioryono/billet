@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/junioryono/billet/internal/config"
@@ -26,6 +28,14 @@ type checkoutProvider struct {
 	// followed by a failure of what came after it.
 	requested   bool
 	stoppedThen error
+	// gate, when set, holds each DestroySaved until it is closed, and inside counts those
+	// under way at once, the most in max.
+	gate        chan struct{}
+	mu          sync.Mutex
+	inside, max int
+	finished    []string
+	// finishFails is how many FinishSaved calls still to come fail.
+	finishFails int
 	openErr     error
 	destroys    []string
 	opened      []string
@@ -45,7 +55,22 @@ func (p *checkoutProvider) OpenCheckoutReport(_ context.Context, instance string
 }
 
 func (p *checkoutProvider) DestroySaved(_ context.Context, instance string) (provider.Teardown, error) {
+	p.mu.Lock()
 	p.destroys = append(p.destroys, instance)
+	p.inside++
+	p.max = max(p.max, p.inside)
+	gate := p.gate
+	p.mu.Unlock()
+
+	defer func() {
+		p.mu.Lock()
+		p.inside--
+		p.mu.Unlock()
+	}()
+
+	if gate != nil {
+		<-gate
+	}
 
 	if p.saved != nil {
 		return provider.TeardownRequested, p.saved
@@ -64,6 +89,24 @@ func (p *checkoutProvider) DestroySaved(_ context.Context, instance string) (pro
 	delete(p.live, instance)
 
 	return provider.TeardownStopped, nil
+}
+
+// FinishSaved records what it finished, and tears it down as the fake does.
+func (p *checkoutProvider) FinishSaved(ctx context.Context, instance string) error {
+	p.mu.Lock()
+	p.finished = append(p.finished, instance)
+
+	if p.finishFails > 0 {
+		p.finishFails--
+		p.mu.Unlock()
+
+		return errors.New("the tap is still there")
+	}
+	p.mu.Unlock()
+
+	_, err := p.Destroy(ctx, instance)
+
+	return err
 }
 
 func removeSaved(t *testing.T, r *Runner, compute string) nodeapi.CommandResult {
@@ -295,9 +338,102 @@ func TestAStopWhoseCleanupFailedIsRemembered(t *testing.T) {
 		t.Fatalf("the removal asked again answered %+v (%s), want the stop it made", res.Workspace, res.Error)
 	}
 
-	// WHAT FAILED AFTER THE STOP IS FINISHED by a teardown of no instance, before the stop
-	// is answered.
-	if len(fake.destroyed) != 1 || fake.destroyed[0] != provider.InstanceName(compute) {
-		t.Fatalf("the removal asked again tore down %v, want its instance's leftovers once", fake.destroyed)
+	// WHAT FAILED AFTER THE STOP IS FINISHED, by the teardown that never stops a VMM it
+	// finds executing, before the stop is answered; its guest is not asked again.
+	if !slices.Equal(cp.finished, []string{provider.InstanceName(compute)}) || len(cp.destroys) != 1 {
+		t.Fatalf("the removal asked again finished %v and asked %d removals, want its leftovers finished once",
+			cp.finished, len(cp.destroys))
+	}
+}
+
+// TWO ASKS OF ONE REMOVAL ARE CARRIED OUT ONE AFTER THE OTHER: the second waits for the
+// first, and is answered by the stop it made, never by a guest asked again.
+func TestTwoAsksOfOneRemovalAreOneAfterTheOther(t *testing.T) {
+	t.Parallel()
+
+	fake, compute := aWorkspaceVMM()
+	cp := &checkoutProvider{fakeProvider: fake, gate: make(chan struct{})}
+	a, host := newAllocatorWithHost(t)
+	r := New(workspaceLedger{Allocator: a, open: map[string]workspace.Kind{compute: workspace.KindWorkspace}},
+		host, &fakeJIT{setID: 7}, cp, nil)
+
+	answers := make(chan nodeapi.CommandResult, 2)
+
+	for range 2 {
+		go func() { answers <- removeSaved(t, r, compute) }()
+	}
+
+	// THE FIRST IS UNDER WAY, held at its stop; the second waits behind it.
+	awaitCondition(t, "the first removal under way", func() bool {
+		cp.mu.Lock()
+		defer cp.mu.Unlock()
+
+		return cp.inside == 1
+	})
+
+	close(cp.gate)
+
+	for range 2 {
+		if res := <-answers; !res.OK || !res.Workspace.Stopped {
+			t.Fatalf("an ask answered %+v (%s), want the stop", res.Workspace, res.Error)
+		}
+	}
+
+	cp.mu.Lock()
+	defer cp.mu.Unlock()
+
+	if cp.max != 1 || len(cp.destroys) != 1 {
+		t.Fatalf("%d removals were under way at once, and %d asked; want one", cp.max, len(cp.destroys))
+	}
+}
+
+// A REMOVAL WAITING FOR ANOTHER STOPS WAITING WHEN ITS ASK ENDS.
+func TestAWaitForARemovalUnderWayEndsWithItsAsk(t *testing.T) {
+	t.Parallel()
+
+	var s savedStops
+
+	release, err := s.hold(t.Context(), "c1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	if _, err := s.hold(ctx, "c1"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("a wait whose ask ended answered %v", err)
+	}
+
+	other, err := s.hold(ctx, "c2")
+	if err != nil {
+		t.Fatalf("another compute's removal waited on c1's: %v", err)
+	}
+
+	other()
+}
+
+// A STOP WHOSE CLEANUP STILL FAILS IS NOT ANSWERED: it is asked again until what is left is
+// finished.
+func TestAStopIsAnsweredOnlyOnceItsCleanupIsFinished(t *testing.T) {
+	t.Parallel()
+
+	fake, compute := aWorkspaceVMM()
+	cp := &checkoutProvider{fakeProvider: fake, stoppedThen: errors.New("the root disk could not be discarded"),
+		finishFails: 1}
+	a, host := newAllocatorWithHost(t)
+	r := New(workspaceLedger{Allocator: a, open: map[string]workspace.Kind{compute: workspace.KindWorkspace}},
+		host, &fakeJIT{setID: 7}, cp, nil)
+
+	for ask, want := range []bool{false, false, true} {
+		res := removeSaved(t, r, compute)
+		if res.OK != want || res.Workspace.Stopped != want {
+			t.Fatalf("ask %d answered ok %v stopped %v (%s), want %v", ask+1, res.OK, res.Workspace.Stopped, res.Error, want)
+		}
+	}
+
+	if len(cp.finished) != 2 {
+		t.Fatalf("the cleanup was asked %d times, want twice: once failing, once finishing", len(cp.finished))
 	}
 }

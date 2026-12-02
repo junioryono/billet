@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -336,9 +337,12 @@ func TestAFreezeNotProvedHeldToThePauseResumesTheVMM(t *testing.T) {
 		during func(*harness, *fakeCheckoutGuest, *fakeVMM)
 		// confirm runs as the paused VMM is asked its state.
 		confirm func()
-		lost    bool
-		stays   bool
-		why     string
+		// within, when set, is the bound a pause must land in; the default otherwise, so
+		// what else a case proves never rests on how fast the host runs.
+		within time.Duration
+		lost   bool
+		stays  bool
+		why    string
 	}{
 		"let go during the pause": {
 			during: func(_ *harness, g *fakeCheckoutGuest, _ *fakeVMM) { g.letGoNow() },
@@ -346,10 +350,12 @@ func TestAFreezeNotProvedHeldToThePauseResumesTheVMM(t *testing.T) {
 		},
 		"too late by the pause": {
 			during: func(*harness, *fakeCheckoutGuest, *fakeVMM) { time.Sleep(150 * time.Millisecond) },
+			within: 100 * time.Millisecond,
 			why:    errSignalTooLate.Error(),
 		},
 		"too late by its confirmation": {
 			confirm: func() { time.Sleep(150 * time.Millisecond) },
+			within:  100 * time.Millisecond,
 			why:     errSignalTooLate.Error(),
 		},
 		"a pause whose answer was lost": {lost: true, why: "pause it"},
@@ -359,7 +365,7 @@ func TestAFreezeNotProvedHeldToThePauseResumesTheVMM(t *testing.T) {
 			t.Parallel()
 
 			h, g, vmm := checkoutGuestHarness(t, guestcheckout.Report{State: guestcheckout.Saved})
-			h.p.checkoutStopWithin = 100 * time.Millisecond
+			h.p.checkoutStopWithin = tc.within
 
 			vmm.v.mu.Lock()
 			vmm.v.losePauseAnswer, vmm.v.ignorePause = tc.lost, tc.stays
@@ -595,4 +601,186 @@ func recorded(t *testing.T, j jail, name string) bool {
 	}
 
 	return has
+}
+
+// A REMOVAL'S RECORDS ARE ITS OWN TO READ, AND ITS VMM ITS OWN TO RESUME: an intent on a
+// VMM in a state billet does not know is kept, never forgotten; a VMM answering under
+// another id is asked nothing; and a record that is not a file is could-not-tell.
+func TestWhatARemovalCannotProveItLeavesAlone(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		prepare func(t *testing.T, h *harness, v *fakeVMM)
+		// intentKept is whether the intent must still be there after.
+		intentKept bool
+	}{
+		"an intent on a state billet does not know": {
+			prepare: func(t *testing.T, h *harness, v *fakeVMM) {
+				if err := installEmpty(h.p.jailFor(theInstance).dir(), savedPauseFile); err != nil {
+					t.Fatal(err)
+				}
+
+				v.state = "Halted"
+			},
+			intentKept: true,
+		},
+		"another VMM answering for the jail at the resume": {
+			prepare: func(t *testing.T, h *harness, v *fakeVMM) {
+				if err := installEmpty(h.p.jailFor(theInstance).dir(), savedPauseFile); err != nil {
+					t.Fatal(err)
+				}
+
+				v.state, v.id = "Paused", "someone-else"
+			},
+			intentKept: true,
+		},
+		"a mark that is not a file": {
+			prepare: func(t *testing.T, h *harness, _ *fakeVMM) {
+				if err := os.Mkdir(filepath.Join(h.p.jailFor(theInstance).dir(), savedStopFile), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			h, g, vmm := checkoutGuestHarness(t, guestcheckout.Report{State: guestcheckout.Saved})
+
+			vmm.v.mu.Lock()
+			tc.prepare(t, h, vmm.v)
+			vmm.v.mu.Unlock()
+
+			teardown, err := h.p.DestroySaved(t.Context(), theInstance)
+			if err == nil || teardown == provider.TeardownStopped || errors.Is(err, provider.ErrCheckoutUnread) ||
+				errors.Is(err, provider.ErrCheckoutUnsaved) {
+				t.Fatalf("answered %v, %v; want could-not-tell", teardown, err)
+			}
+
+			if states := vmm.since(); len(states) != 0 {
+				t.Fatalf("the VMM was asked %v, want nothing", states)
+			}
+
+			if requests, _ := g.asked(); len(requests) != 0 {
+				t.Fatalf("the guest was asked %q, want nothing", requests)
+			}
+
+			if tc.intentKept && !recorded(t, h.p.jailFor(theInstance), savedPauseFile) {
+				t.Fatal("the intent was forgotten")
+			}
+		})
+	}
+}
+
+// ANOTHER VMM ANSWERING AFTER THE PAUSE is asked nothing more: no resume, the intent kept,
+// could-not-tell.
+func TestAnotherVMMAnsweringAfterThePauseIsAskedNothing(t *testing.T) {
+	t.Parallel()
+
+	h, _, vmm := checkoutGuestHarness(t, guestcheckout.Report{State: guestcheckout.Saved})
+
+	vmm.v.mu.Lock()
+	vmm.v.beforeInfo = func() {
+		if vmm.v.state == "Paused" {
+			vmm.v.id = "someone-else"
+		}
+	}
+	vmm.v.mu.Unlock()
+
+	teardown, err := h.p.DestroySaved(t.Context(), theInstance)
+	if err == nil || teardown == provider.TeardownStopped || errors.Is(err, provider.ErrCheckoutUnread) {
+		t.Fatalf("answered %v, %v; want could-not-tell", teardown, err)
+	}
+
+	if states := vmm.since(); !slices.Equal(states, []string{"Paused"}) {
+		t.Fatalf("the VMM was asked %v, want only its pause", states)
+	}
+
+	if !recorded(t, h.p.jailFor(theInstance), savedPauseFile) {
+		t.Fatal("the intent was forgotten")
+	}
+}
+
+// A STOP FINISHED NEVER STOPS A VMM IT FINDS EXECUTING, and tears one down that is not.
+func TestFinishingASavedStopNeverStopsARunningVMM(t *testing.T) {
+	t.Parallel()
+
+	h, _, vmm := checkoutGuestHarness(t, guestcheckout.Report{State: guestcheckout.Saved})
+
+	if err := h.p.FinishSaved(t.Context(), theInstance); !errors.Is(err, errExecutingNow) {
+		t.Fatalf("finishing a running VMM's stop answered %v, want it refused", err)
+	}
+
+	stillRunning(t, h)
+
+	vmm.v.mu.Lock()
+	vmm.v.state = "Paused"
+	vmm.v.mu.Unlock()
+
+	if err := h.p.FinishSaved(t.Context(), theInstance); err != nil {
+		t.Fatalf("finishing a paused VMM's stop: %v", err)
+	}
+
+	if _, found, err := h.p.Find(t.Context(), theInstance); err != nil || found {
+		t.Fatalf("a stop finished left the VMM: found %v, %v", found, err)
+	}
+}
+
+// A PAUSE WHOSE ANSWER NEVER ARRIVED MAY YET LAND: the VMM is resumed if it paused, its
+// intent kept so a pause that lands later is still this removal's to undo, and the
+// removal is could-not-tell, asked again, never unread.
+func TestAPauseWhoseAnswerNeverArrivedKeepsItsIntent(t *testing.T) {
+	t.Parallel()
+
+	h, _, vmm := checkoutGuestHarness(t, guestcheckout.Report{State: guestcheckout.Saved})
+
+	vmm.v.mu.Lock()
+	vmm.v.dropPauseAnswer = true
+	vmm.v.mu.Unlock()
+
+	teardown, err := h.p.DestroySaved(t.Context(), theInstance)
+	if err == nil || teardown == provider.TeardownStopped || errors.Is(err, provider.ErrCheckoutUnread) {
+		t.Fatalf("answered %v, %v; want could-not-tell", teardown, err)
+	}
+
+	if states := vmm.since(); !slices.Equal(states, []string{"Paused", "Resumed"}) {
+		t.Fatalf("the VMM was asked %v, want paused and resumed", states)
+	}
+
+	if vmm.v.currentState() != stateRunning {
+		t.Fatalf("the VMM is %s, want running", vmm.v.currentState())
+	}
+
+	if j := h.p.jailFor(theInstance); !recorded(t, j, savedPauseFile) || recorded(t, j, savedStopFile) {
+		t.Fatal("a pause whose answer never arrived lost its intent, or was marked")
+	}
+}
+
+// ONLY A VMM KNOWN PAUSED IS RESUMED: one that answers a state billet does not know after
+// its pause is asked nothing more, its intent kept, could-not-tell.
+func TestAVMMInAStateUnknownIsNeverResumed(t *testing.T) {
+	t.Parallel()
+
+	h, _, vmm := checkoutGuestHarness(t, guestcheckout.Report{State: guestcheckout.Saved})
+
+	vmm.v.mu.Lock()
+	vmm.v.beforeInfo = func() {
+		if vmm.v.state == "Paused" {
+			vmm.v.state = "Halted"
+		}
+	}
+	vmm.v.mu.Unlock()
+
+	teardown, err := h.p.DestroySaved(t.Context(), theInstance)
+	if err == nil || teardown == provider.TeardownStopped || errors.Is(err, provider.ErrCheckoutUnread) {
+		t.Fatalf("answered %v, %v; want could-not-tell", teardown, err)
+	}
+
+	if states := vmm.since(); !slices.Equal(states, []string{"Paused"}) {
+		t.Fatalf("the VMM was asked %v, want only its pause", states)
+	}
+
+	if !recorded(t, h.p.jailFor(theInstance), savedPauseFile) {
+		t.Fatal("the intent was forgotten")
+	}
 }

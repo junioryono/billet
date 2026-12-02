@@ -455,6 +455,10 @@ type CheckoutKeeper interface {
 	// ErrCheckoutUnread leave the VMM running and untouched; any other error is
 	// could-not-tell, the guest's writes let go and its VMM perhaps stopped.
 	DestroySaved(ctx context.Context, instance string) (Teardown, error)
+	// FinishSaved finishes the teardown of instance, whose VMM the caller proved stopped
+	// on a saved checkout, whatever of it is left: nil once nothing of it remains. A VMM
+	// it finds executing is never stopped, and is an error.
+	FinishSaved(ctx context.Context, instance string) error
 }
 
 // WorkspaceKeeper is a backend that serves what a running workspace's namespace

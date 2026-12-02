@@ -68,6 +68,9 @@ type fakeVMM struct {
 	// whose answer was lost; ignorePause answers a pause with success and leaves the guest
 	// running.
 	losePauseAnswer, ignorePause bool
+	// dropPauseAnswer pauses the guest and closes the connection unanswered, as a VMM
+	// whose answer never arrived: whether the pause was handled is unknown.
+	dropPauseAnswer bool
 	// onLoad runs as a snapshot is loaded, holding mu: the guest it loads is at its hold.
 	onLoad func()
 	// createTakes is how long writing a snapshot holds its call open.
@@ -259,6 +262,18 @@ func (v *fakeVMM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 			if v.losePauseAnswer {
 				http.Error(w, `{"fault_message":"the answer was lost"}`, http.StatusBadRequest)
+
+				return
+			}
+
+			if v.dropPauseAnswer {
+				if hj, ok := w.(http.Hijacker); ok {
+					if conn, _, err := hj.Hijack(); err == nil {
+						if err := conn.Close(); err != nil {
+							return
+						}
+					}
+				}
 
 				return
 			}

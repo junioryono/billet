@@ -74,14 +74,36 @@ func (o *ownerStack) serveCheckout(t *testing.T, id string, g *guestCheckout) {
 	// connections. Every exchange it answers is joined before the test ends.
 	srv := &guestcheckout.Server{Checkout: g}
 
-	var answering sync.WaitGroup
+	var (
+		mu        sync.Mutex
+		stopped   bool
+		answering sync.WaitGroup
+	)
 
-	t.Cleanup(answering.Wait)
+	// NOTHING IS ANSWERED ONCE THE TEST ENDS, and everything answered before it is joined:
+	// an exchange registers under the same lock that stops new ones.
+	t.Cleanup(func() {
+		mu.Lock()
+		stopped = true
+		mu.Unlock()
+
+		answering.Wait()
+	})
 
 	o.host.ServeGuest(id, guestcheckout.Port, func(conn net.Conn) {
-		answering.Add(1)
-		defer answering.Done()
 		defer conn.Close()
+
+		mu.Lock()
+		if stopped {
+			mu.Unlock()
+
+			return
+		}
+
+		answering.Add(1)
+		mu.Unlock()
+
+		defer answering.Done()
 
 		// ITS ERROR IS THE ASKER'S CLOSE, which every exchange ends on: what the test
 		// asserts is what g counted.

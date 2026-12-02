@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -680,4 +681,69 @@ func TestAHoldThatCannotBeBoundedIsAnsweredSo(t *testing.T) {
 	if frozen, thawed := c.counts(); frozen != 1 || thawed != 1 {
 		t.Fatalf("froze %d times and let go %d times, want once each", frozen, thawed)
 	}
+}
+
+// resetAfterRequest is a connection that reads its request and then answers every read
+// with a reset, the asker still holding its end.
+type resetAfterRequest struct {
+	net.Conn
+	mu   sync.Mutex
+	read bool
+}
+
+func (c *resetAfterRequest) Read(p []byte) (int, error) {
+	c.mu.Lock()
+	read := c.read
+	c.mu.Unlock()
+
+	if read {
+		return 0, syscall.ECONNRESET
+	}
+
+	n, err := c.Conn.Read(p)
+	if n > 0 && bytes.ContainsRune(p[:n], '\n') {
+		c.mu.Lock()
+		c.read = true
+		c.mu.Unlock()
+	}
+
+	return n, err
+}
+
+// A READ THAT ENDS IN A RESET IS NO ASKER LETTING GO: a saved freeze is held to its bound,
+// since the node may be pausing the VM on its answer.
+func TestAResetHoldsASavedFreezeToItsBound(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		near, far := net.Pipe()
+		defer near.Close()
+
+		c := &fakeCheckout{report: Report{State: Saved}}
+		done := make(chan error, 1)
+
+		go func() {
+			defer far.Close()
+
+			done <- (&Server{Checkout: c}).Answer(t.Context(), &resetAfterRequest{Conn: far})
+		}()
+
+		start := time.Now()
+
+		if rep := ask(t, near, RequestFreeze); rep.State != Saved {
+			t.Fatalf("answered %+v", rep)
+		}
+
+		synctest.Wait()
+
+		if _, thawed := c.counts(); thawed != 0 {
+			t.Fatal("a reset let go of a saved freeze before its bound")
+		}
+
+		<-done
+
+		if held := time.Since(start); held != FreezeBound {
+			t.Fatalf("held %s, want its bound %s", held, FreezeBound)
+		}
+	})
 }
