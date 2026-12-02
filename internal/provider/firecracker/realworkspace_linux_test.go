@@ -696,11 +696,16 @@ func keepWorkspaceTables(t *testing.T) {
 			return
 		}
 
+		// EVERY nft CALL HERE WITHIN THE PUTTING BACK'S OWN THREE MINUTES, so a stalled one is
+		// said and the cleanups after it still run.
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 3*time.Minute)
+		defer cancel()
+
 		for _, h := range tables {
 			table := h.family + " " + h.name
 
 			if h.listing == "" {
-				if err := run("nft", "delete", "table", h.family, h.name); err != nil {
+				if err := exec.CommandContext(ctx, "nft", "delete", "table", h.family, h.name).Run(); err != nil {
 					t.Logf("remove the table %s: %v", table, err)
 				}
 
@@ -709,7 +714,7 @@ func keepWorkspaceTables(t *testing.T) {
 
 			// THE TABLE AS IT STOOD, its counters included, whatever the test made of it:
 			// declared, so its deletion cannot fail, deleted, and listed again.
-			restore := exec.Command("nft", "-f", "-") //nolint:noctx // a short command this test composes
+			restore := exec.CommandContext(ctx, "nft", "-f", "-")
 			restore.Stdin = strings.NewReader("table " + table + "\ndelete table " + table + "\n" + h.listing)
 
 			if out, err := restore.CombinedOutput(); err != nil {
@@ -718,7 +723,7 @@ func keepWorkspaceTables(t *testing.T) {
 				continue
 			}
 
-			now, err := exec.Command("nft", "-s", "list", "table", h.family, h.name).Output() //nolint:noctx // a short command this test composes
+			now, err := exec.CommandContext(ctx, "nft", "-s", "list", "table", h.family, h.name).Output()
 			if err != nil || string(now) != h.stateless {
 				t.Errorf("the table %s is not as it stood once put back (%v):\n%s\nwant:\n%s", table, err, now,
 					h.stateless)
@@ -726,7 +731,7 @@ func keepWorkspaceTables(t *testing.T) {
 		}
 
 		// WHAT THE TEST MADE IS GONE, read from the inventory, never from a lookup that failed.
-		inventory, err := exec.Command("nft", "list", "tables").Output() //nolint:noctx // a short command this test composes
+		inventory, err := exec.CommandContext(ctx, "nft", "list", "tables").Output()
 		if err != nil {
 			t.Errorf("list the host's tables: %v", err)
 

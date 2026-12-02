@@ -52,7 +52,7 @@ import (
 // BILLET_TEST_PLAYWRIGHT, a directory whose node_modules holds playwright-core, beside
 // which testdata/drive.mjs is run. BILLET_TEST_VIEW_HOLD is how long the view is held
 // (default 3m), and the test refuses to begin unless its deadline leaves the hold and
-// forty minutes beside it (the golden's build and capture, the restore and its proof, the
+// fifty minutes beside it (the golden's build and capture, the restore and its proof, the
 // drive and the teardown, each at its own bound), so no timeout's panic skips its cleanup.
 func TestRealFirecrackerBrowserSessionThroughTheEdge(t *testing.T) {
 	env, pool := requireRealBrowserHost(t)
@@ -155,15 +155,28 @@ func TestRealFirecrackerBrowserSessionThroughTheEdge(t *testing.T) {
 		}
 
 		end()
-		ts.Close()
 
 		joined, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), time.Minute)
 		defer cancel()
 
+		// THE SERVER'S CLOSE WAITS FOR ITS OPEN REQUESTS, within the join's minute.
+		closed := make(chan struct{})
+
+		go func() {
+			defer close(closed)
+
+			ts.Close()
+		}()
+
+		select {
+		case <-closed:
+		case <-joined.Done():
+		}
+
 		srv.WaitAttaches(joined)
 
 		if joined.Err() != nil {
-			return errors.New("the edge's streams were not joined within a minute")
+			return errors.New("the edge's server and streams were not let go of within a minute")
 		}
 
 		return nil
@@ -219,12 +232,18 @@ func TestRealFirecrackerBrowserSessionThroughTheEdge(t *testing.T) {
 
 	steps := make(chan driveStep, 8)
 
-	var readers sync.WaitGroup
+	var (
+		readers sync.WaitGroup
+		scanErr error
+	)
 
 	readers.Go(func() {
 		defer close(steps)
 
 		sc := bufio.NewScanner(out)
+
+		defer func() { scanErr = sc.Err() }()
+
 		for sc.Scan() {
 			var s driveStep
 			if json.Unmarshal(sc.Bytes(), &s) != nil {
@@ -301,7 +320,7 @@ func TestRealFirecrackerBrowserSessionThroughTheEdge(t *testing.T) {
 	step("focused")
 
 	// THE VIEWER, as an end user's page opens it: the token in its subprotocols alone.
-	viewer, resp, err := websocket.DialOffering(t.Context(), route+"/view",
+	viewer, resp, err := websocket.DialOffering(driving, route+"/view",
 		[]string{api.LiveViewSubprotocol, api.LiveViewTokenProtocol + token.Reveal()}, api.LiveViewSubprotocol, nil, nil)
 	if resp != nil && resp.Body != nil {
 		_ = resp.Body.Close()
@@ -311,6 +330,10 @@ func TestRealFirecrackerBrowserSessionThroughTheEdge(t *testing.T) {
 		t.Fatalf("open the live view: %v", err)
 	}
 	watch := newRealViewer(viewer)
+
+	// THE VIEW ENDS WITH THE DRIVE, so nothing read from it outlasts the drive's deadline.
+	stopViewing := context.AfterFunc(driving, func() { _ = viewer.Close() })
+	t.Cleanup(func() { stopViewing() })
 
 	viewers = append(viewers, func() {
 		_ = viewer.Close()
@@ -372,12 +395,23 @@ func TestRealFirecrackerBrowserSessionThroughTheEdge(t *testing.T) {
 			hold, err, watch.ended())
 	}
 
-	// THE DRIVER ENDS BY ITSELF within the drive's deadline, so its own exit status is the
-	// one read.
+	// THE DRIVER ENDS BY ITSELF within the drive's deadline: what it wrote is read to its
+	// end before it is reaped, so a step past its last is seen, and its own exit status is
+	// the one read.
+	select {
+	case s, more := <-steps:
+		if more {
+			t.Errorf("the driver went on past its last step: %s",
+				childSaid(s.Step+" "+s.detail(), key.Reveal(), token.Reveal()))
+		}
+	case <-driving.Done():
+		t.Error("the driver did not end within its drive")
+	}
+
 	reap()
 
-	if _, more := <-steps; more {
-		t.Error("the driver went on past its last step")
+	if scanErr != nil {
+		t.Errorf("read what the driver wrote: %v", scanErr)
 	}
 
 	if err := waited; err != nil {
