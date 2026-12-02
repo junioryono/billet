@@ -1296,8 +1296,9 @@ const (
 	// reconcilePages bounds what one look reads of a reconciliation; a pass with
 	// more to read goes on at the next look.
 	reconcilePages = 20
-	sweepEvery     = time.Hour
-	sessionsKept   = 30 * 24 * time.Hour
+	// heldBatch is how many ids in use one read of a reconciliation of tokens or
+	// keys takes, at most what the ledger's batched read takes (alloc.EdgeReadBatch).
+	heldBatch = 256
 )
 
 // watchPhaseBudget bounds one phase of a watch pass, the sessions' or the
@@ -1554,47 +1555,6 @@ func (s *Server) prune() bool {
 	return len(s.live) > 0
 }
 
-// Sweep forgets sessions, tokens and applications' keys that expired or ended
-// more than thirty days ago, every hour until ctx ends.
-func (s *Server) Sweep(ctx context.Context) {
-	ticker := time.NewTicker(sweepEvery)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-		}
-
-		if n, err := s.opts.Store.Forget(ctx, s.opts.Now().Add(-sessionsKept)); err != nil {
-			s.opts.Log.Warn("old sessions could not be forgotten", "error", err)
-		} else if n > 0 {
-			s.opts.Log.Info("forgot old sessions", "count", n)
-		}
-
-		if s.tokensOn() {
-			if n, err := s.opts.Tokens.Store.Forget(ctx, s.opts.Now().Add(-sessionsKept)); err != nil {
-				s.opts.Log.Warn("old tokens could not be forgotten", "error", err)
-			} else if n > 0 {
-				s.opts.Log.Info("forgot old tokens", "count", n)
-			}
-		}
-
-		forget := s.opts.ForgetApplicationKeys
-		if forget == nil && s.applicationsOn() {
-			forget = s.opts.Applications.Store.Forget
-		}
-		if forget != nil {
-			if n, err := forget(ctx, s.opts.Now().Add(-sessionsKept)); err != nil {
-				s.opts.Log.Warn("old application keys could not be forgotten", "error", err)
-			} else if n > 0 {
-				s.opts.Log.Info("forgot old application keys", "count", n)
-			}
-		}
-	}
-}
-
 // passOf is what a token reconciliation reads next: what the pass left unread, then
 // whatever in flight the pass has not taken up, which it now has. A pass with
 // nothing left, or told to begin again (it was cut short too often), begins again
@@ -1638,16 +1598,27 @@ type tokenPass struct {
 	left []string
 	read map[string]bool
 	cuts int
+	// began is when the pass began, which it is reconciled as of; byRows says a
+	// batch of it failed, so the rest of it is read a row at a time, as every pass
+	// was before batches, until a new pass begins.
+	began  time.Time
+	byRows bool
 }
 
 // underway says a pass was cut short and goes on.
 func (p *tokenPass) underway() bool { return p.left != nil }
 
-// next is what the pass reads on this tick.
-func (p *tokenPass) next(inflight []string) []string {
+// next is what the pass reads on this tick, at now: a pass that begins, or
+// begins again, begins at now.
+func (p *tokenPass) next(inflight []string, now time.Time) []string {
 	again := p.cuts >= maxCuts
 	if again {
-		p.cuts = 0
+		// BEGUN AGAIN, BATCHES TRIED AGAIN: a pass begun again is a new pass, and a
+		// ledger that refused a batch once is asked once more, at one batch's try.
+		p.cuts, p.byRows = 0, false
+	}
+	if p.left == nil || again {
+		p.began = now
 	}
 
 	var ids []string

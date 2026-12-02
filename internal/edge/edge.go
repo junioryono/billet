@@ -150,8 +150,6 @@ type SessionStore interface {
 	// Standing is the ids of the sessions standing at now after afterID, in id
 	// order, at most limit.
 	Standing(ctx context.Context, now time.Time, afterID string, limit int) ([]string, error)
-	// Forget deletes the sessions that expired or ended before before.
-	Forget(ctx context.Context, before time.Time) (int64, error)
 
 	// CreateLinked writes a session an issuer signed in, carrying the GitHub
 	// account its subject linked, read in the same transaction, which it answers
@@ -245,11 +243,6 @@ type Options struct {
 	// Applications, when set, accepts applications' keys on the API (#1025); nil
 	// answers one as a bearer token nobody vouches for.
 	Applications *ApplicationOptions
-	// ForgetApplicationKeys forgets keys that ended before a time, whether or not
-	// keys are accepted: an edge whose applications block was taken away still
-	// keeps the ledger's retention of the keys revoked before. Nil, the sweep
-	// forgets through Applications' store when keys are accepted.
-	ForgetApplicationKeys func(ctx context.Context, before time.Time) (int64, error)
 	// Now is the clock; Log where the edge says what it did.
 	Now func() time.Time
 	Log *slog.Logger
@@ -258,8 +251,11 @@ type Options struct {
 // Server is the edge: its handler, and the loops that end what revocation and
 // expiry take back and forget what retention allows.
 type Server struct {
-	opts    Options
-	cookies webauth.Cookies
+	// heldBatch is how many ids in use one reconciliation read takes (#1114):
+	// heldBatch, which a test lowers to read row by row.
+	heldBatch int
+	opts      Options
+	cookies   webauth.Cookies
 	// base is the edge's own life: every grant derives from it, so stopping the
 	// edge ends every request it authorised.
 	base context.Context //nolint:containedctx // the edge's own life, which every grant derives from (ADR-017)
@@ -358,7 +354,7 @@ func New(base context.Context, o Options) (*Server, error) {
 	}
 
 	return &Server{opts: o, cookies: webauth.Cookies{Secure: o.Secure}, base: base, sealKey: key,
-		settleEvery: 2 * time.Second, touched: map[string]time.Time{}, touching: make(chan struct{}, touchesAtOnce),
+		heldBatch: heldBatch, settleEvery: 2 * time.Second, touched: map[string]time.Time{}, touching: make(chan struct{}, touchesAtOnce),
 		live: map[string]*live{}, previews: previews{codes: map[string]*previewCode{},
 			sessions: map[string]*previewSession{}, slots: make(chan struct{}, previewStreamsAll),
 			authorizing: make(chan struct{}, previewAuthorizing), inflight: map[string]int{},

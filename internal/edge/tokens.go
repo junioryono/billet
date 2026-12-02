@@ -104,8 +104,10 @@ type TokenStore interface {
 	// ByRefresh is the grant a refresh token's hash names, and whether it is the
 	// grant's current one rather than one a rotation replaced.
 	ByRefresh(ctx context.Context, refreshHash string) (Token, bool, error)
-	// ByID is one grant by its id.
-	ByID(ctx context.Context, id string) (Token, error)
+	// ByIDs is the grants of ids, read together in one batch (#1114): an id that
+	// names none is absent from the answer, and an error is could-not-tell for
+	// every id.
+	ByIDs(ctx context.Context, ids []string) ([]Token, error)
 	// Rotate replaces a standing grant's tokens, fenced on the refresh token
 	// presented; false is a grant another rotation took first, or one over, and
 	// ErrRotationsSpent one refreshed r.MaxRotations times already.
@@ -117,8 +119,6 @@ type TokenStore interface {
 	EndOfPerson(ctx context.Context, subjectID string, madeBy time.Time, why, by string) (int64, error)
 	// EndedSince is the grants ended after the cursor, as SessionStore's.
 	EndedSince(ctx context.Context, since time.Time, afterID string, limit int) ([]EndedSession, error)
-	// Forget deletes the grants that expired or ended before before.
-	Forget(ctx context.Context, before time.Time) (int64, error)
 }
 
 // TokenOptions turns on the edge's authorisation server and, with MCP, its MCP
@@ -251,22 +251,25 @@ func (s *Server) tokenBearer(ctx context.Context, raw, resource string) (*webaut
 // this process refuses whatever it says (fenced), ends what it authorised.
 func (s *Server) tokenSource() heldSource {
 	return heldSource{what: "token", set: &s.inflight, endedSince: s.opts.Tokens.Store.EndedSince,
-		stands: func(ctx context.Context, id string, now time.Time) (bool, error) {
-			t, err := s.opts.Tokens.Store.ByID(ctx, id)
-			switch {
-			case errors.Is(err, ErrNoToken):
-				return false, nil
-			case err != nil:
-				return false, err
+		standing: func(ctx context.Context, ids []string, now time.Time) (map[string]bool, error) {
+			tokens, err := s.opts.Tokens.Store.ByIDs(ctx, ids)
+			if err != nil {
+				return nil, err
+			}
+			out := make(map[string]bool, len(tokens))
+			for i := range tokens {
+				out[tokens[i].ID] = tokens[i].standsAt(now) && !s.fenced(&tokens[i])
 			}
 
-			return t.standsAt(now) && !s.fenced(&t), nil
+			return out, nil
 		}}
 }
 
 // reconcileTokens is reconcileHeld for the tokens.
 func (s *Server) reconcileTokens(ctx context.Context, now time.Time, ids []string) []string {
-	return s.reconcileHeld(ctx, s.tokenSource(), now, ids)
+	left, _ := s.reconcileHeld(ctx, s.tokenSource(), now, ids, s.heldBatch)
+
+	return left
 }
 
 // fenceTokensOf refuses, in this process and from now, every grant of a person
