@@ -31,9 +31,12 @@ type fakeViews struct {
 	stop    context.CancelFunc
 	input   bool
 	asked   int
+	opened  int
 	ended   int
 	aborted int
 	closed  int
+	// during, when set, runs as a view opens, after the edge holds its grant.
+	during func()
 }
 
 func newFakeViews(input bool) *fakeViews {
@@ -42,19 +45,28 @@ func newFakeViews(input bool) *fakeViews {
 	return &fakeViews{life: life, stop: stop, input: input}
 }
 
-func (f *fakeViews) OpenView(_ context.Context, id, hash string) (*ViewStream, *api.Refusal) {
+func (f *fakeViews) ResolveView(_ context.Context, id, hash string) (ViewRef, *api.Refusal) {
 	f.mu.Lock()
 	f.asked++
 	f.mu.Unlock()
 
 	if id != "s1" || hash != webauth.HashOf(viewToken) {
-		return nil, refuseLiveView
+		return ViewRef{}, refuseLiveView
+	}
+
+	return ViewRef{SessionID: "s1", ApplicationID: appID, KeyID: keyID, ViewID: "v1", Input: f.input}, nil
+}
+
+func (f *fakeViews) OpenView(_ context.Context, _ ViewRef) (*ViewStream, *api.Refusal) {
+	if f.during != nil {
+		f.during()
 	}
 
 	near, far := net.Pipe()
 
 	f.mu.Lock()
 	f.engine = far
+	f.opened++
 	f.mu.Unlock()
 
 	return &ViewStream{Stream: &viewCloseCounted{Conn: near, f: f}, Life: f.life, End: func() {
@@ -67,7 +79,7 @@ func (f *fakeViews) OpenView(_ context.Context, id, hash string) (*ViewStream, *
 		f.mu.Unlock()
 
 		_ = near.Close()
-	}, ApplicationID: appID, KeyID: keyID, ViewID: "v1", Input: f.input}, nil
+	}}, nil
 }
 
 func (f *fakeViews) ViewsRevokedSince(context.Context, time.Time, string, int) ([]EndedSession, error) {
@@ -115,11 +127,18 @@ type viewRig struct {
 func newViewRig(t *testing.T, input bool) *viewRig {
 	t.Helper()
 
+	return newViewRigIn(t, t.Context(), input)
+}
+
+// newViewRigIn is newViewRig on an edge whose life is base.
+func newViewRigIn(t *testing.T, base context.Context, input bool) *viewRig {
+	t.Helper()
+
 	r := &keyRig{rig: newRig(t, nil), keys: newMemKeys()}
 	views := newFakeViews(input)
 	t.Cleanup(views.stop)
 
-	srv, err := New(t.Context(), Options{Origin: origin, Secure: true, Lifetime: 12 * time.Hour,
+	srv, err := New(base, Options{Origin: origin, Secure: true, Lifetime: 12 * time.Hour,
 		Recheck: 5 * time.Minute, Served: webauth.NewScope([]string{"acme"}, nil), Store: r.store, GitHub: r.gh,
 		API: r.api, Schema: []byte(`{}`), Now: r.clock.Now, Log: slog.New(slog.DiscardHandler),
 		Applications: &ApplicationOptions{Store: r.keys}, Views: views})
@@ -396,4 +415,104 @@ func TestAnEngineFramePastTheBoundEndsTheView(t *testing.T) {
 	}
 
 	waitFor(t, func() bool { _, ended, aborted, _ := vr.views.counts(); return ended == 1 && aborted >= 1 })
+}
+
+// A VIEW PAST ITS APPLICATION'S BOUND OPENS NOTHING: it is refused before its stream is
+// opened, so it takes input from no viewer already holding it.
+func TestAViewPastItsBoundOpensNothing(t *testing.T) {
+	t.Parallel()
+
+	vr := newViewRig(t, true)
+
+	vr.srv.views.mu.Lock()
+	vr.srv.views.byApp[appID] = viewPerApplication
+	vr.srv.views.mu.Unlock()
+
+	if _, err := vr.open(t, viewToken); err == nil {
+		t.Fatal("a view past its application's bound opened")
+	}
+
+	if _, _, opened := vr.views.opens(); opened != 0 {
+		t.Errorf("a view past its bound opened %d streams", opened)
+	}
+}
+
+// A TOKEN THE WATCH ENDED WHILE ITS VIEW OPENED ADMITS NO UPGRADE: the grant is held
+// before the stream opens and asked again just before the upgrade.
+func TestATokenEndedWhileItsViewOpensAdmitsNone(t *testing.T) {
+	t.Parallel()
+
+	vr := newViewRig(t, false)
+	vr.views.during = func() { vr.srv.views.held.end("v1") }
+
+	if _, err := vr.open(t, viewToken); err == nil {
+		t.Fatal("a view whose token ended as it opened was upgraded")
+	}
+
+	waitFor(t, func() bool { _, ended, aborted, _ := vr.views.counts(); return ended == 1 && aborted == 1 })
+}
+
+// A VIEW THE EDGE'S STOP ENDS SAYS SO, never that its token was revoked: the grant and
+// the session's running end with the edge too.
+func TestAViewTheEdgeStopsSaysSo(t *testing.T) {
+	t.Parallel()
+
+	base, stop := context.WithCancel(t.Context())
+	defer stop()
+
+	vr := newViewRigIn(t, base, false)
+
+	s, err := vr.open(t, viewToken)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+
+	vr.engineEnd(t)
+	vr.views.stop()
+	stop()
+
+	done := make(chan error, 1)
+
+	go func() {
+		_, err := io.ReadAll(s)
+		done <- err
+	}()
+
+	// GOING AWAY READS AS THE STREAM'S CLEAN END to a client's stream, as a normal close
+	// does; a token's revocation (4401) or a session stopped (4409) reads as an error
+	// carrying its code.
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("a view the edge's stop ended closed with %d (%v), want going away", websocket.CloseCode(err), err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the view never ended")
+	}
+}
+
+// A WRITE TO THE ENGINE THAT DOES NOT FINISH IN TIME IS ONE THAT FAILED.
+func TestAWriteToTheEngineIsBounded(t *testing.T) {
+	t.Parallel()
+
+	near, far := net.Pipe()
+	defer far.Close()
+	defer near.Close()
+
+	if writeWithin(near, []byte("held"), 50*time.Millisecond) {
+		t.Error("a write nobody reads finished")
+	}
+
+	go func() { _, _ = io.ReadAll(far) }() //nolint:errcheck // a reader alone
+
+	if !writeWithin(near, []byte("read"), 5*time.Second) {
+		t.Error("a write that was read did not finish")
+	}
+}
+
+func (f *fakeViews) opens() (asked, ended, opened int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return f.asked, f.ended, f.opened
 }

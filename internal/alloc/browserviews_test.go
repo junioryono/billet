@@ -428,6 +428,16 @@ func TestBrowserLiveViewsAreReadInABatch(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// ONE ID, the one-row read; and one that names none, nothing.
+	one, err := r.a.BrowserLiveViewsByID(t.Context(), []string{second.ID})
+	if err != nil || len(one) != 1 || one[0].RevokedAt.IsZero() {
+		t.Errorf("the one-row read %+v (%v)", one, err)
+	}
+
+	if none, err := r.a.BrowserLiveViewsByID(t.Context(), []string{r.app.ID}); err != nil || len(none) != 0 {
+		t.Errorf("the one-row read of an id that names no token = %+v (%v)", none, err)
+	}
+
 	got, err := r.a.BrowserLiveViewsByID(t.Context(), []string{first.ID, second.ID, r.app.ID, "not-an-id"})
 	if err != nil {
 		t.Fatalf("BrowserLiveViewsByID: %v", err)

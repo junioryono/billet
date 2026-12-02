@@ -696,16 +696,21 @@ func TestALiveViewsTokenOpensItsModesStream(t *testing.T) {
 		e := &edgeBrowserCDP{a: viewLedger(), plane: streams, base: t.Context(), every: time.Minute,
 			log: slog.New(slog.DiscardHandler)}
 
-		st, refused := e.OpenView(t.Context(), "s1", hash)
+		ref, refused := e.ResolveView(t.Context(), "s1", hash)
+		if refused != nil {
+			t.Fatalf("%s: ResolveView: %v", hash, refused)
+		}
+
+		st, refused := e.OpenView(t.Context(), ref)
 		if refused != nil {
 			t.Fatalf("%s: OpenView: %v", hash, refused)
 		}
 
 		st.End()
 
-		if len(streams.kinds) != 1 || streams.kinds[0] != want || st.KeyID != "k1" || st.ApplicationID != "app1" ||
-			st.Input != (want == nodeapi.StreamBrowserInput) {
-			t.Errorf("%s opened %v as %+v, want %s", hash, streams.kinds, st, want)
+		if len(streams.kinds) != 1 || streams.kinds[0] != want || ref.KeyID != "k1" || ref.ApplicationID != "app1" ||
+			ref.ViewID == "" || ref.Input != (want == nodeapi.StreamBrowserInput) {
+			t.Errorf("%s opened %v as %+v, want %s", hash, streams.kinds, ref, want)
 		}
 	}
 }
@@ -724,6 +729,7 @@ func TestATokenThatMayNotOpenTheViewIsRefusedAlike(t *testing.T) {
 		"its key revoked":   func(l *cdpLedgerFake) { k := l.keys["k1"]; k.RevokedAt = time.Now(); l.keys["k1"] = k },
 		"its key another's": func(l *cdpLedgerFake) { k := l.keys["k1"]; k.ApplicationID = "app2"; l.keys["k1"] = k },
 		"its key gone":      func(l *cdpLedgerFake) { delete(l.keys, "k1") },
+		"a mode unknown":    func(l *cdpLedgerFake) { v := l.views["h-view"]; v.Mode = "drive"; l.views["h-view"] = v },
 	} {
 		l := viewLedger()
 		turn(l)
@@ -732,8 +738,8 @@ func TestATokenThatMayNotOpenTheViewIsRefusedAlike(t *testing.T) {
 		e := &edgeBrowserCDP{a: l, plane: streams, base: t.Context(), every: time.Minute,
 			log: slog.New(slog.DiscardHandler)}
 
-		if st, refused := e.OpenView(t.Context(), "s1", "h-view"); st != nil || refused != refuseViewNotFound {
-			t.Errorf("%s: OpenView = %v, %v; want no such live view", name, st, refused)
+		if _, refused := e.ResolveView(t.Context(), "s1", "h-view"); refused != refuseViewNotFound {
+			t.Errorf("%s: ResolveView = %v; want no such live view", name, refused)
 		}
 
 		if len(streams.kinds) != 0 {
@@ -742,26 +748,43 @@ func TestATokenThatMayNotOpenTheViewIsRefusedAlike(t *testing.T) {
 	}
 }
 
-// A TOKEN REVOKED WHILE ITS VIEW OPENED ADMITS NO VIEW, its stream reset as lost.
-func TestATokenRevokedWhileItsViewOpensAdmitsNone(t *testing.T) {
+// A TOKEN REVOKED, OR EXPIRED, WHILE ITS VIEW OPENED ADMITS NO VIEW, its stream reset as
+// lost: the token is read again last, its expiry by the allocator's clock included.
+func TestATokenEndedWhileItsViewOpensAdmitsNone(t *testing.T) {
 	t.Parallel()
 
-	l := viewLedger()
-	streams := &cdpStreamsFake{during: func() {
-		l.edit(func(l *cdpLedgerFake) { v := l.views["h-input"]; v.RevokedAt = time.Now(); l.views["h-input"] = v })
-	}}
-	e := &edgeBrowserCDP{a: l, plane: streams, base: t.Context(), every: time.Minute,
-		log: slog.New(slog.DiscardHandler)}
+	for name, turn := range map[string]func(*cdpLedgerFake){
+		"revoked": func(l *cdpLedgerFake) { v := l.views["h-input"]; v.RevokedAt = time.Now(); l.views["h-input"] = v },
+		"expired": func(l *cdpLedgerFake) {
+			v := l.views["h-input"]
+			v.ExpiresAt = time.Now().Add(-time.Second)
+			l.views["h-input"] = v
+		},
+		"its key revoked": func(l *cdpLedgerFake) { k := l.keys["k1"]; k.RevokedAt = time.Now(); l.keys["k1"] = k },
+	} {
+		l := viewLedger()
+		streams := &cdpStreamsFake{during: func() { l.edit(turn) }}
+		e := &edgeBrowserCDP{a: l, plane: streams, base: t.Context(), every: time.Minute,
+			log: slog.New(slog.DiscardHandler)}
 
-	if st, refused := e.OpenView(t.Context(), "s1", "h-input"); st != nil || refused != refuseViewNotFound {
-		t.Fatalf("a view whose token was revoked as it opened = %v, %v", st, refused)
-	}
+		ref, refused := e.ResolveView(t.Context(), "s1", "h-input")
+		if refused != nil {
+			t.Fatalf("%s: ResolveView: %v", name, refused)
+		}
 
-	streams.mu.Lock()
-	defer streams.mu.Unlock()
+		if st, refused := e.OpenView(t.Context(), ref); st != nil || refused != refuseViewNotFound {
+			t.Errorf("%s: a view whose token ended as it opened = %v, %v", name, st, refused)
 
-	if got := streams.streams[0]; len(got.resets) != 1 || got.resets[0] != mux.ResetLost || got.closed {
-		t.Errorf("the stream was reset %v and closed %v, want reset as lost", got.resets, got.closed)
+			continue
+		}
+
+		streams.mu.Lock()
+		got := streams.streams[0]
+		streams.mu.Unlock()
+
+		if len(got.resets) != 1 || got.resets[0] != mux.ResetLost || got.closed {
+			t.Errorf("%s: the stream was reset %v and closed %v, want reset as lost", name, got.resets, got.closed)
+		}
 	}
 }
 

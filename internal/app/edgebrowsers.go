@@ -323,43 +323,46 @@ func (e *edgeBrowserCDP) OpenCDP(ctx context.Context, g *webauth.Grant, id strin
 var refuseViewNotFound = &api.Refusal{Status: http.StatusNotFound, Code: api.CodeNotFound,
 	Message: "no such live view"}
 
-// OpenView is the live view of session id that the token whose SHA-256 is hash opens,
-// once it may open one now, for that session, minted by a key that stands, and the
-// session runs: the view's stream (the engine's view port, or its input port for a
-// token of input), checked again last, as a CDP stream is.
-func (e *edgeBrowserCDP) OpenView(ctx context.Context, id, hash string) (*edge.ViewStream, *api.Refusal) {
+// ResolveView is what the token whose SHA-256 is hash opens of session id: once it may
+// open a view now, for that session, in a mode billet knows, minted by a key that stands.
+// It opens nothing.
+func (e *edgeBrowserCDP) ResolveView(ctx context.Context, id, hash string) (edge.ViewRef, *api.Refusal) {
 	v, refused := e.liveView(ctx, hash, id)
 	if refused != nil {
-		return nil, refused
+		return edge.ViewRef{}, refused
 	}
 
+	return edge.ViewRef{SessionID: v.SessionID, ApplicationID: v.ApplicationID, KeyID: v.KeyID, ViewID: v.ID,
+		Input: v.Mode == browser.ViewInput}, nil
+}
+
+// OpenView opens the view ref names: its stream (the engine's view port, or its input
+// port for a token of input), checked again last, as a CDP stream is, the token read
+// again by its id as liveView reads it, its expiry included, so a token that expired or
+// was revoked while the stream opened admits none.
+func (e *edgeBrowserCDP) OpenView(ctx context.Context, ref edge.ViewRef) (*edge.ViewStream, *api.Refusal) {
 	kind := nodeapi.StreamBrowserView
-	if v.Mode == browser.ViewInput {
+	if ref.Input {
 		kind = nodeapi.StreamBrowserInput
 	}
 
-	// THE TOKEN, AND ITS KEY, ASKED AGAIN LAST: one revoked while the stream opened admits
-	// none.
-	o, refused := e.openStream(ctx, v.ApplicationID, id, kind, func(open context.Context) *api.Refusal {
-		again, err := e.a.BrowserLiveView(open, v.ID)
+	o, refused := e.openStream(ctx, ref.ApplicationID, ref.SessionID, kind, func(open context.Context) *api.Refusal {
+		again, err := e.a.BrowserLiveView(open, ref.ViewID)
 
 		switch {
 		case errors.Is(err, alloc.ErrBrowserLiveViewNotFound):
 			return refuseViewNotFound
 		case err != nil:
 			return refuseCDPUnread
-		case !again.RevokedAt.IsZero():
-			return refuseViewNotFound
 		}
 
-		return e.keyStands(open, &again)
+		return e.mayOpen(open, &again, ref.SessionID)
 	})
 	if refused != nil {
 		return nil, refused
 	}
 
-	return &edge.ViewStream{Stream: o.stream, Life: o.life, Abort: o.abort, End: o.end,
-		ApplicationID: v.ApplicationID, KeyID: v.KeyID, ViewID: v.ID, Input: v.Mode == browser.ViewInput}, nil
+	return &edge.ViewStream{Stream: o.stream, Life: o.life, Abort: o.abort, End: o.end}, nil
 }
 
 // liveView is the token whose SHA-256 is hash, when it may open session id's view now.
@@ -371,15 +374,25 @@ func (e *edgeBrowserCDP) liveView(ctx context.Context, hash, id string) (browser
 		return browser.LiveView{}, refuseViewNotFound
 	case err != nil:
 		return browser.LiveView{}, refuseCDPUnread
-	case v.SessionID != id || !v.OpensAt(e.clock()):
-		return browser.LiveView{}, refuseViewNotFound
 	}
 
-	if refused := e.keyStands(ctx, &v); refused != nil {
+	if refused := e.mayOpen(ctx, &v, id); refused != nil {
 		return browser.LiveView{}, refused
 	}
 
 	return v, nil
+}
+
+// mayOpen refuses, as one that does not exist, a token that may not open session id's
+// view now: another session's, of a mode billet does not know, revoked, expired by the
+// allocator's clock, or minted by a key that is not its application's or no longer
+// stands.
+func (e *edgeBrowserCDP) mayOpen(ctx context.Context, v *browser.LiveView, id string) *api.Refusal {
+	if v.SessionID != id || !v.Mode.Valid() || !v.OpensAt(e.clock()) {
+		return refuseViewNotFound
+	}
+
+	return e.keyStands(ctx, v)
 }
 
 // keyStands refuses a token whose minting key is not its application's or no longer

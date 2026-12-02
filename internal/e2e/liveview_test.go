@@ -31,6 +31,7 @@ type viewEngine struct {
 	mu   sync.Mutex
 	got  [][]byte
 	conn int
+	done int
 }
 
 // serve is what a session's guest answers on port: the control port through engines,
@@ -47,6 +48,12 @@ func (v *viewEngine) serve(engines *sessionEngines) func(string, int) simulated.
 			v.mu.Lock()
 			v.conn++
 			v.mu.Unlock()
+
+			defer func() {
+				v.mu.Lock()
+				v.done++
+				v.mu.Unlock()
+			}()
 
 			if _, err := c.Write(liveFrame('i', `{"held":true}`)); err != nil {
 				return
@@ -257,6 +264,19 @@ func TestAnInteractiveSessionLivesWhileItsViewerWatches(t *testing.T) {
 		})
 	}
 
+	// STILL CONNECTED after the last move: a frame the viewer sends reaches the engine.
+	again := liveFrame('x', `{"page":"p1","text":" still here"}`)
+	if _, err := viewer.Write(again); err != nil {
+		t.Fatal(err)
+	}
+
+	waitUntil(t, "the engine read the viewer's second frame", func() bool {
+		view.mu.Lock()
+		defer view.mu.Unlock()
+
+		return len(view.got) == 2 && bytes.Equal(view.got[1], again)
+	})
+
 	if got, err := s.alloc.BrowserSession(t.Context(), sess.ID); err != nil || got.State != sessions.StateRunning ||
 		got.Request != sessions.RequestNone {
 		t.Fatalf("a session watched for %s, past its idle timeout, reads %s with request %q (%v)", 2*step,
@@ -268,15 +288,37 @@ func TestAnInteractiveSessionLivesWhileItsViewerWatches(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	left := clock()
+	// THE VIEW'S END RECORDED: the engine's end of its stream closes, and its last use is
+	// written beside the handler's release, at whatever time it is then; so the clock
+	// moves past the idle timeout until the release is asked, at most twice.
+	waitUntil(t, "the engine's end of the view closed", func() bool {
+		view.mu.Lock()
+		defer view.mu.Unlock()
 
-	waitUntil(t, "the view's close recorded", func() bool {
-		got, err := s.alloc.BrowserSession(t.Context(), sess.ID)
-
-		return err == nil && !got.LastActivity.Before(left)
+		return view.done == 1
 	})
 
-	advance(config.DefaultBrowserInteractiveIdleTimeout + time.Second)
+	released := false
+
+	for range 2 {
+		advance(config.DefaultBrowserInteractiveIdleTimeout + time.Second)
+
+		deadline := time.Now().Add(15 * time.Second)
+		for !released && time.Now().Before(deadline) {
+			got, err := s.alloc.BrowserSession(t.Context(), sess.ID)
+			released = err == nil && got.Request == sessions.RequestRelease
+
+			time.Sleep(50 * time.Millisecond)
+		}
+
+		if released {
+			break
+		}
+	}
+
+	if !released {
+		t.Fatal("an interactive session its viewer left was never asked to release")
+	}
 
 	if got := awaitSession(t, s, sess.ID, sessions.StateReleased); got.Reason != sessions.ReleaseIdleTimeout {
 		t.Errorf("an interactive session its viewer left was released for %q, want idle_timeout", got.Reason)

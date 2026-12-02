@@ -316,6 +316,21 @@ func (a *Allocator) BrowserLiveViewsRevokedSince(ctx context.Context, since time
 // reconciliation of the views open does; an id that names none is absent from the
 // answer, and one that is not a token's id names none.
 func (a *Allocator) BrowserLiveViewsByID(ctx context.Context, ids []string) ([]browser.LiveView, error) {
+	// ONE ID IS THE ONE-ROW READ, the primary key's own lookup: a row read alone never
+	// depends on the batched statement, which the watch's fallback reads one at a time.
+	if len(ids) == 1 {
+		v, err := a.BrowserLiveView(ctx, ids[0])
+
+		switch {
+		case errors.Is(err, ErrBrowserLiveViewNotFound):
+			return nil, nil
+		case err != nil:
+			return nil, err
+		}
+
+		return []browser.LiveView{v}, nil
+	}
+
 	packed, err := packEdgeIDs(ids)
 	if err != nil || packed == "" {
 		return nil, err

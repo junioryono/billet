@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"strings"
@@ -175,6 +176,31 @@ func (c *Conn) ReadMessage(ctx context.Context) ([]byte, error) {
 // WriteMessage writes p as one binary message.
 func (c *Conn) WriteMessage(ctx context.Context, p []byte) error {
 	return c.conn.Write(ctx, ws.MessageBinary, p)
+}
+
+// WriteMessageFrom writes one binary message of head and then n bytes read from r,
+// copied through a bounded buffer rather than held whole: a message as large as its
+// sender may make costs a copy's buffer, not its size. ctx bounds the whole message,
+// what is read for it included.
+func (c *Conn) WriteMessageFrom(ctx context.Context, head []byte, n int64, r io.Reader) error {
+	w, err := c.conn.Writer(ctx, ws.MessageBinary)
+	if err != nil {
+		return err
+	}
+
+	if _, err := w.Write(head); err != nil {
+		_ = w.Close()
+
+		return err
+	}
+
+	if _, err := io.CopyN(w, r, n); err != nil {
+		_ = w.Close()
+
+		return err
+	}
+
+	return w.Close()
 }
 
 // Close ends the stream with code and reason, which are billet's words, never a

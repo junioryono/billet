@@ -31,9 +31,13 @@ import (
 // ViewSource is where the edge opens a session's live view by the token its viewer
 // holds, and learns which tokens were revoked.
 type ViewSource interface {
-	// OpenView opens session id's view by the token whose SHA-256 is tokenHash. Every
-	// refusal of the token itself answers alike.
-	OpenView(ctx context.Context, id, tokenHash string) (*ViewStream, *api.Refusal)
+	// ResolveView is what the token whose SHA-256 is tokenHash opens of session id, once
+	// it may open a view now, read without opening anything. Every refusal of the token
+	// itself answers alike.
+	ResolveView(ctx context.Context, id, tokenHash string) (ViewRef, *api.Refusal)
+	// OpenView opens the view ref names, its token, its key and its session read again
+	// last, after its stream opened.
+	OpenView(ctx context.Context, ref ViewRef) (*ViewStream, *api.Refusal)
 	// ViewsRevokedSince is the tokens revoked after the cursor, oldest first, at most
 	// limit.
 	ViewsRevokedSince(ctx context.Context, since time.Time, after string, limit int) ([]EndedSession, error)
@@ -42,29 +46,34 @@ type ViewSource interface {
 	ViewsStanding(ctx context.Context, ids []string, now time.Time) (map[string]bool, error)
 }
 
+// ViewRef is what a live view's token opens: its session, its application and the key
+// that minted it, which the view is held to, the token's own id, and whether it takes
+// input.
+type ViewRef struct {
+	SessionID, ApplicationID, KeyID, ViewID string
+	Input                                   bool
+}
+
 // ViewStream is an open live view: the relay stream to the engine's view or input
-// port, the life of the session's running, what lets it go and what resets it, and
-// whose it is.
+// port, the life of the session's running, and what lets it go and what resets it.
 type ViewStream struct {
 	Stream io.ReadWriteCloser
 	Life   context.Context //nolint:containedctx // the session's running, which the view ends with
 	End    func()
 	Abort  func()
-	// ApplicationID and KeyID are the session's application and the key that minted
-	// the token, which the view is held to; ViewID is the token's own id.
-	ApplicationID, KeyID, ViewID string
-	// Input says the token takes input: the viewer's frames are carried to the engine.
-	Input bool
 }
 
 // The live view's bounds: the views an application and the edge hold at once, the
-// engine's largest frame, a viewer's, and one write to a viewer that stopped reading.
+// engine's largest frame, a viewer's, one frame carried either way (an engine frame
+// copied through to the viewer as it is read, its reading included), and a view's
+// admission, its reads of the ledger and its stream's open together.
 const (
 	viewPerApplication = 64
 	viewAll            = 512
 	maxEngineFrame     = 16 << 20
 	maxViewerFrame     = 64 << 10
 	viewWriteWait      = 10 * time.Second
+	viewAdmitWait      = 45 * time.Second
 )
 
 // views is the edge's live-view state, on its own lock.
@@ -139,6 +148,11 @@ func liveViewToken(r *http.Request) (string, bool) {
 }
 
 // view serves GET /api/v1/browser/sessions/{id}/view, which viewGate has let through.
+// THE ORDER IS THE GUARANTEE: the token is resolved without opening anything, its
+// application's place taken (a view past its bound opens nothing, and takes input from
+// nobody), its grant held to its key and its token, and only then its stream opened and
+// everything read again last; the grant is asked once more just before the upgrade, so
+// a revocation the watch saw at any point admits no view.
 func (s *Server) view(w http.ResponseWriter, r *http.Request) {
 	token, ok := liveViewToken(r)
 	if !ok {
@@ -147,18 +161,18 @@ func (s *Server) view(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	st, refused := s.opts.Views.OpenView(r.Context(), r.PathValue("id"), webauth.HashOf(token))
+	admit, cancel := context.WithTimeout(r.Context(), viewAdmitWait)
+	defer cancel()
+
+	ref, refused := s.opts.Views.ResolveView(admit, r.PathValue("id"), webauth.HashOf(token))
 	if refused != nil {
 		api.WriteError(w, refused.Status, refused.Code, refused.Message)
 
 		return
 	}
 
-	release, ok := s.takeView(st.ApplicationID)
+	release, ok := s.takeView(ref.ApplicationID)
 	if !ok {
-		st.Abort()
-		st.End()
-
 		api.WriteError(w, http.StatusTooManyRequests, api.CodeUnavailable,
 			"the application holds as many live views open as it may; close one first")
 
@@ -170,17 +184,32 @@ func (s *Server) view(w http.ResponseWriter, r *http.Request) {
 	// revocation of either ends it; it is in no request's context, and reaches nothing
 	// but this view.
 	g := webauth.NewApplicationGrant(s.base, webauth.Principal{Kind: webauth.KindApplication, //nolint:contextcheck // a view's grant lives as long as the edge, not the request
-		Issuer: webauth.IssuerApplication, Subject: "live view", ApplicationID: st.ApplicationID, KeyID: st.KeyID},
+		Issuer: webauth.IssuerApplication, Subject: "live view", ApplicationID: ref.ApplicationID, KeyID: ref.KeyID},
 		nil, time.Time{})
 	defer g.End()
 
-	unholdKey := s.holdForKey(st.KeyID, g)
+	unholdKey := s.holdForKey(ref.KeyID, g)
 	defer unholdKey()
 
-	unholdView := s.holdForView(st.ViewID, g)
+	unholdView := s.holdForView(ref.ViewID, g)
 	defer unholdView()
 
-	if st.Life.Err() != nil {
+	st, refused := s.opts.Views.OpenView(admit, ref)
+	if refused != nil {
+		api.WriteError(w, refused.Status, refused.Code, refused.Message)
+
+		return
+	}
+
+	switch {
+	case !g.Holds():
+		st.Abort()
+		st.End()
+
+		api.WriteError(w, refuseLiveView.Status, refuseLiveView.Code, refuseLiveView.Message)
+
+		return
+	case st.Life.Err() != nil:
 		st.Abort()
 		st.End()
 
@@ -208,7 +237,7 @@ func (s *Server) view(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.relayView(r.Context(), conn, g, st)
+	s.relayView(r.Context(), conn, g, st, ref.Input)
 }
 
 // takeView holds a place for one more view of an application, and answers what gives
@@ -252,7 +281,9 @@ func (s *Server) viewSource() heldSource {
 // for a token of input, until either ends, the grant ends (its token or its key revoked),
 // the session stops running, or the edge stops; then it resets the relay and closes
 // the WebSocket with the code that says why.
-func (s *Server) relayView(req context.Context, conn *websocket.Conn, g *webauth.Grant, st *ViewStream) {
+func (s *Server) relayView(req context.Context, conn *websocket.Conn, g *webauth.Grant, st *ViewStream,
+	input bool,
+) {
 	authority, endAuthority := g.Bind(req)
 	defer endAuthority()
 
@@ -266,19 +297,21 @@ func (s *Server) relayView(req context.Context, conn *websocket.Conn, g *webauth
 
 	var wg sync.WaitGroup
 
-	// THE ENGINE'S FRAMES, one a message, each within the engine's bound, and each write
-	// to a viewer within viewWriteWait: a viewer that stops reading holds nothing past it.
+	// THE ENGINE'S FRAMES, one a message, each within the engine's bound and copied
+	// through to the viewer as it is read, the whole of it within viewWriteWait: a viewer
+	// that stops reading, or an engine that stops mid-frame, holds nothing past it, and no
+	// frame is held whole.
 	wg.Go(func() {
 		defer endAuthority()
 
 		for {
-			frame, err := readEngineFrame(st.Stream)
+			head, n, err := readEngineHead(st.Stream)
 			if err != nil || authority.Err() != nil {
 				return
 			}
 
 			write, cancel := context.WithTimeout(wire, viewWriteWait)
-			err = conn.WriteMessage(write, frame)
+			err = conn.WriteMessageFrom(write, head, n, st.Stream)
 
 			cancel()
 
@@ -299,11 +332,13 @@ func (s *Server) relayView(req context.Context, conn *websocket.Conn, g *webauth
 				return
 			}
 
-			if !st.Input {
+			if !input {
 				continue
 			}
 
-			if _, err := st.Stream.Write(msg); err != nil {
+			// A WRITE TO THE ENGINE WITHIN viewWriteWait: one the relay holds past it ends the
+			// view, whose reset frees it, so a viewer gone is never kept by its last frame.
+			if !writeWithin(st.Stream, msg, viewWriteWait) {
 				return
 			}
 		}
@@ -317,13 +352,15 @@ func (s *Server) relayView(req context.Context, conn *websocket.Conn, g *webauth
 
 	code, reason := websocket.CloseNormal, ""
 
+	// THE EDGE'S STOP FIRST: the grant and the session's running both end with it, and
+	// neither is why.
 	switch {
-	case !g.Holds():
-		code, reason = websocket.CloseAuthorisationEnded, "the live view's token or its key was revoked"
-	case st.Life.Err() != nil:
-		code, reason = websocket.CloseMoved, "the browser session stopped running"
 	case s.base.Err() != nil:
 		code, reason = websocket.CloseGoingAway, "the control plane is stopping"
+	case !g.Holds():
+		code, reason = websocket.CloseAuthorisationEnded, "the live view's token or the key that minted it ended"
+	case st.Life.Err() != nil:
+		code, reason = websocket.CloseMoved, "the browser session stopped running"
 	}
 
 	conn.Close(code, reason)
@@ -334,27 +371,41 @@ func (s *Server) relayView(req context.Context, conn *websocket.Conn, g *webauth
 // errEngineFrame is an engine frame past the bound.
 var errEngineFrame = errors.New("edge: an engine frame past the bound")
 
-// readEngineFrame reads one live-view frame from the engine whole, as one message: its
-// kind, its four-byte big-endian length, and its payload, at most maxEngineFrame.
-func readEngineFrame(r io.Reader) ([]byte, error) {
-	var head [5]byte
-	if _, err := io.ReadFull(r, head[:]); err != nil {
-		return nil, err
+// readEngineHead reads one live-view frame's head from the engine: its kind and its
+// four-byte big-endian length, at most maxEngineFrame, which the payload's copy reads.
+func readEngineHead(r io.Reader) ([]byte, int64, error) {
+	head := make([]byte, 5)
+	if _, err := io.ReadFull(r, head); err != nil {
+		return nil, 0, err
 	}
 
 	n := binary.BigEndian.Uint32(head[1:])
 	if n > maxEngineFrame {
-		return nil, errEngineFrame
+		return nil, 0, errEngineFrame
 	}
 
-	frame := make([]byte, 5+int(n))
-	copy(frame, head[:])
+	return head, int64(n), nil
+}
 
-	if _, err := io.ReadFull(r, frame[5:]); err != nil {
-		return nil, err
+// writeWithin writes p to w, and answers false when the write failed or did not finish
+// within d; the caller's end then resets w, which ends the write left waiting.
+func writeWithin(w io.Writer, p []byte, d time.Duration) bool {
+	done := make(chan error, 1)
+
+	go func() {
+		_, err := w.Write(p)
+		done <- err
+	}()
+
+	wait := time.NewTimer(d)
+	defer wait.Stop()
+
+	select {
+	case err := <-done:
+		return err == nil
+	case <-wait.C:
+		return false
 	}
-
-	return frame, nil
 }
 
 // viewerFrame says msg is exactly one live-view frame within the viewer's bound.
