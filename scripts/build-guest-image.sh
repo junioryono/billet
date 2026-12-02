@@ -2181,6 +2181,11 @@ fork_checkout() {
 	# short of that hands the copy a path that names nothing, so it says it could not read
 	# the view, and never copies what a directory happened to hold.
 	view="$view_root/none"
+	# AN EARLIER RUN'S MOUNT, from an agent that ended before it let go, is let go of first.
+	if mountpoint -q "$view_root/view" 2>/dev/null; then
+		umount "$view_root/view" 2>/dev/null || :
+	fi
+	rmdir "$view_root/view" 2>/dev/null || :
 	if mkdir -p -m 0700 "$view_root" && chmod 0700 "$view_root" && mkdir "$view_root/view" &&
 		mount -t ext4 -o ro,noload,nosuid,nodev,noexec "$view_device" "$view_root/view" 2>/dev/null; then
 		view="$view_root/view"
@@ -2191,7 +2196,9 @@ fork_checkout() {
 	if ! printf '%s' "$fork" | "$billet" guest clone fork --view "$view" --checkout "$workspace_checkout"; then
 		log "what became of the fork's copy could not be recorded"
 	fi
-	if [ "$view" = "$view_root/view" ] && ! umount "$view"; then
+	# THE COPY LETS GO OF THE VIEW BEFORE IT SAYS WHAT BECAME OF IT; one it could not is let
+	# go of here.
+	if [ "$view" = "$view_root/view" ] && mountpoint -q "$view" 2>/dev/null && ! umount "$view"; then
 		log "the fork's view could not be unmounted"
 	fi
 	if ! systemctl start --no-block billet-guest-clone.service 2>/dev/null; then

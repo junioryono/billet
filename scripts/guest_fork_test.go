@@ -52,12 +52,16 @@ func TestTheAgentCopiesWhatItsHostAskedFromAViewMountedReadOnly(t *testing.T) {
 		checkout   string
 		answers    []string
 		mountFails bool
-		wantCopy   bool
-		says       string
+		// mountedBefore is a view an earlier run left mounted.
+		mountedBefore bool
+		wantCopy      bool
+		says          string
 	}{
 		{name: "asked", checkout: "/work/acme/web", answers: []string{"0 " + request}, wantCopy: true},
 		{name: "asked after a read that got no answer", checkout: "/work/acme/web",
 			answers: []string{"1", "0 " + request}, wantCopy: true, says: "asking again"},
+		{name: "a view an earlier run left mounted", checkout: "/work/acme/web", answers: []string{"0 " + request},
+			mountedBefore: true, wantCopy: true},
 		{name: "a view that will not mount", checkout: "/work/acme/web", answers: []string{"0 " + request},
 			mountFails: true, wantCopy: true, says: "did not mount"},
 		{name: "not asked", checkout: "/work/acme/web", answers: []string{"3"}},
@@ -93,8 +97,10 @@ func TestTheAgentCopiesWhatItsHostAskedFromAViewMountedReadOnly(t *testing.T) {
 				"remint() { echo remint >>\"$CALLS\"; }\n" +
 				"sleep() { :; }\n" +
 				"systemctl() { echo \"systemctl $*\" >>\"$CALLS\"; }\n" +
-				"mount() { echo \"mount $*\" >>\"$CALLS\"; return " + mountStatus + "; }\n" +
-				"umount() { echo \"umount $*\" >>\"$CALLS\"; }\n" +
+				"mount() { echo \"mount $*\" >>\"$CALLS\"; if [ " + mountStatus + " = 0 ]; then : >\"$MOUNTED\"; fi; " +
+				"return " + mountStatus + "; }\n" +
+				"umount() { echo \"umount $*\" >>\"$CALLS\"; rm -f \"$MOUNTED\"; }\n" +
+				"mountpoint() { [ -e \"$MOUNTED\" ]; }\n" +
 				"fetch() { echo \"fetch $1\" >>\"$CALLS\"; local line; line=$(head -n1 \"$ANSWERS\"); " +
 				"sed -i.bak 1d \"$ANSWERS\"; local code=${line%% *}; " +
 				"if [ \"$code\" = 0 ]; then printf '%s' \"${line#* }\"; fi; return \"$code\"; }\n" +
@@ -102,7 +108,14 @@ func TestTheAgentCopiesWhatItsHostAskedFromAViewMountedReadOnly(t *testing.T) {
 				"\nGUEST_FORK_DEVICE=/dev/null\n" + block + "\nfork_checkout\necho after >>\"$CALLS\"\n"
 
 			cmd := exec.CommandContext(t.Context(), "bash", "-c", script)
-			cmd.Env = append(os.Environ(), "CALLS="+calls, "ANSWERS="+answers)
+			mounted := filepath.Join(dir, "mounted")
+			if tc.mountedBefore {
+				if err := os.WriteFile(mounted, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			cmd.Env = append(os.Environ(), "CALLS="+calls, "ANSWERS="+answers, "MOUNTED="+mounted)
 
 			if out, err := cmd.CombinedOutput(); err != nil {
 				t.Fatalf("the block failed: %v\n%s", err, out)
@@ -119,26 +132,26 @@ func TestTheAgentCopiesWhatItsHostAskedFromAViewMountedReadOnly(t *testing.T) {
 			}
 
 			started := strings.Index(text, "systemctl start --no-block billet-guest-clone.service")
-			mounted := strings.Index(text, "mount -t ext4 -o ro,noload,nosuid,nodev,noexec /dev/null "+viewRoot+"/view\n")
+			mountedAt := strings.Index(text, "mount -t ext4 -o ro,noload,nosuid,nodev,noexec /dev/null "+viewRoot+"/view\n")
 			view := viewRoot + "/view"
 			if tc.mountFails {
 				view = viewRoot + "/none"
 			}
 
 			ran := strings.Index(text, "billet guest clone fork --view "+view+" --checkout /work/acme/web\n")
-			unmounted := strings.Index(text, "umount "+viewRoot+"/view\n")
+			unmounted := strings.LastIndex(text, "umount "+viewRoot+"/view\n")
 
 			if !tc.wantCopy {
-				if started >= 0 || mounted >= 0 || ran >= 0 {
+				if started >= 0 || mountedAt >= 0 || ran >= 0 {
 					t.Errorf("%s started the service, mounted or copied: %s", tc.name, text)
 				}
 
 				return
 			}
 
-			if started < 0 || mounted < started || ran < mounted || (tc.mountFails && ran < 0) {
+			if started < 0 || mountedAt < started || ran < mountedAt || (tc.mountFails && ran < 0) {
 				t.Errorf("the service started at %d, the view mounted at %d and the copy run at %d, want them in "+
-					"that order: %s", started, mounted, ran, text)
+					"that order: %s", started, mountedAt, ran, text)
 			}
 
 			if again := strings.LastIndex(text, "systemctl start --no-block billet-guest-clone.service"); again < ran {
@@ -161,6 +174,14 @@ func TestTheAgentCopiesWhatItsHostAskedFromAViewMountedReadOnly(t *testing.T) {
 
 			if st, err := os.Stat(viewRoot); err != nil || st.Mode().Perm() != 0o700 {
 				t.Errorf("the view's root is %v, %v, want root's alone", st, err)
+			}
+
+			// AN EARLIER RUN'S MOUNT IS LET GO OF BEFORE THIS RUN MOUNTS THE VIEW.
+			if tc.mountedBefore {
+				if first := strings.Index(text, "umount "+viewRoot+"/view\n"); first < 0 || first > mountedAt {
+					t.Errorf("an earlier run's mount was unmounted at %d, the view mounted at %d: %s", first, mountedAt,
+						text)
+				}
 			}
 
 			if tc.says != "" && !strings.Contains(text, tc.says) {

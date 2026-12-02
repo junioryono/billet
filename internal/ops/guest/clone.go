@@ -76,7 +76,15 @@ func cloneFork(ctx context.Context, env cli.Env, args []string) error {
 
 	log.Info("copying the source's checkout into the fork's, on its branch "+req.Branch, "checkout", *checkout)
 
-	return record(*dir, guestclone.Fork(ctx, req, *view, *checkout, guestclone.Options{}), log)
+	out := guestclone.Fork(ctx, req, *view, *checkout, guestclone.Options{})
+
+	// THE VIEW LET GO OF BEFORE ITS OUTCOME IS SAID: the host takes the view's device away as
+	// soon as it reads one, which must never be from under a filesystem still mounted.
+	if err := guestclone.ReleaseView(*view); err != nil {
+		log.Warn("the fork's view could not be unmounted", "error", err)
+	}
+
+	return record(*dir, out, log)
 }
 
 // cloneRun is `billet guest clone run`, which the workspace's agent runs once the
