@@ -19,6 +19,7 @@ import (
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/rollout"
 	"github.com/junioryono/billet/internal/state"
+	"github.com/junioryono/billet/internal/upgradeclaim"
 )
 
 // `billet rollout status --json` is the ledger's own account of the fleet's
@@ -129,6 +130,39 @@ type rolloutStatusRegistration struct {
 	Release        string `json:"release"`
 	Digest         string `json:"digest"`
 	HighestRelease string `json:"highest_release"`
+	// UpgradeClaim is what the host's node reported claims its upgrade root under
+	// this registration (#1256).
+	UpgradeClaim rolloutStatusClaim `json:"upgrade_claim"`
+}
+
+// rolloutStatusClaim is one host's upgrade claim: its state (unknown, none, held
+// or unreadable), what holds it and, for a transaction, what its journal records,
+// and for a held claim what clears it.
+type rolloutStatusClaim struct {
+	State       string `json:"state"`
+	Kind        string `json:"kind"`
+	Dir         string `json:"dir"`
+	Step        string `json:"step"`
+	Failure     string `json:"failure"`
+	RolloutID   string `json:"rollout_id"`
+	FromVersion string `json:"from_version"`
+	ToVersion   string `json:"to_version"`
+	Reason      string `json:"reason"`
+	Remedy      string `json:"remedy"`
+}
+
+// statusClaim is a host's claim as the report spells it.
+func statusClaim(node string, c upgradeclaim.Claim) rolloutStatusClaim {
+	word := string(c.State)
+	if c.State == upgradeclaim.StateUnknown {
+		word = "unknown"
+	}
+
+	return rolloutStatusClaim{
+		State: word, Kind: string(c.Kind), Dir: c.Dir, Step: c.Step, Failure: c.Failure,
+		RolloutID: c.RolloutID, FromVersion: c.FromVersion, ToVersion: c.ToVersion, Reason: c.Reason,
+		Remedy: c.Remedy(node),
+	}
 }
 
 // buildRolloutStatusReport assembles the report from ONE SNAPSHOT of the
@@ -197,6 +231,7 @@ func buildRolloutStatusReport(ctx context.Context, store *rollout.Store, identit
 		report.Registrations = append(report.Registrations, rolloutStatusRegistration{
 			Name: r.Name, Live: r.Live, Epoch: r.Epoch, Incarnation: r.Incarnation,
 			Release: r.Release, Digest: r.Digest, HighestRelease: r.HighestRelease,
+			UpgradeClaim: statusClaim(r.Name, r.UpgradeClaim),
 		})
 	}
 

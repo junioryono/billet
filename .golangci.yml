@@ -690,6 +690,12 @@ linters:
         # the image commands read it, and neither may import the other. The
         # standard library and the two file primitives it writes and reads through
         # (#584).
+        upgradeclaim:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/upgradeclaim/**"
+          allow:
+            - $gostd
         imageaccept:
           list-mode: strict
           files:

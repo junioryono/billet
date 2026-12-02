@@ -133,6 +133,7 @@ type ReadOps interface {
 	ListNodeInventories(ctx context.Context) ([]ledgerdb.ListNodeInventoriesRow, error)
 	ListNodeCacheStores(ctx context.Context) ([]ledgerdb.ListNodeCacheStoresRow, error)
 	ListNodeRegistrations(ctx context.Context) ([]ledgerdb.ListNodeRegistrationsRow, error)
+	ReadNodeUpgradeClaim(ctx context.Context, name string) (ledgerdb.ReadNodeUpgradeClaimRow, error)
 	ListNodeWireVersions(ctx context.Context) ([]ledgerdb.ListNodeWireVersionsRow, error)
 	ListOutstandingLeases(ctx context.Context) ([]ledgerdb.ListOutstandingLeasesRow, error)
 	ListOutstandingRemoteShapes(ctx context.Context) ([]ledgerdb.ListOutstandingRemoteShapesRow, error)
@@ -606,6 +607,7 @@ type WriteOps interface {
 	UpsertPendingCompletion(ctx context.Context, arg ledgerdb.UpsertPendingCompletionParams) error
 	UpsertScaleSet(ctx context.Context, arg ledgerdb.UpsertScaleSetParams) error
 	WithdrawNode(ctx context.Context, arg ledgerdb.WithdrawNodeParams) (int64, error)
+	RecordNodeUpgradeClaim(ctx context.Context, arg ledgerdb.RecordNodeUpgradeClaimParams) (int64, error)
 	CreateEdgeSession(ctx context.Context, arg ledgerdb.CreateEdgeSessionParams) error
 	EndEdgeSession(ctx context.Context, arg ledgerdb.EndEdgeSessionParams) (int64, error)
 	EndEdgeSessionsOf(ctx context.Context, arg ledgerdb.EndEdgeSessionsOfParams) (int64, error)

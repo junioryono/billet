@@ -23,6 +23,7 @@ import (
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/containerimage"
 	"github.com/junioryono/billet/internal/durablefile"
+	"github.com/junioryono/billet/internal/hostupgrade"
 	"github.com/junioryono/billet/internal/macoslimit"
 	"github.com/junioryono/billet/internal/node"
 	"github.com/junioryono/billet/internal/nodeapi"
@@ -495,6 +496,12 @@ func (n *Node) Run(ctx context.Context, host NodeHost) error {
 			return nodeMemoryReading(runner, hostMeminfoPath, psi.MemoryPath, memorySampleBound)
 		},
 		MemoryEvery: alloc.MemoryReportEvery,
+		// WHAT CLAIMS ITS HOST'S UPGRADE ROOT (#1256), so a rollout sees a claim a
+		// cordoned transaction kept and refuses a retry the host would refuse.
+		ReadUpgradeClaim: func() nodeapi.UpgradeClaimRequest {
+			return UpgradeClaimReport(hostupgrade.ReadClaim(nodeUpgradeRoot))
+		},
+		UpgradeClaimEvery: nodeapi.UpgradeClaimEvery,
 		// WHAT IT CAN DO WITH WORKSPACES, read from the provider it built: a backend
 		// that runs none says nothing, and is placed none (ADR-017).
 		Workspaces: WorkspaceCapabilityWithHomes(NodeWorkspaceCapability(ctx, n.provider, slog.Default()), homes),
