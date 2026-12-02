@@ -15,6 +15,7 @@ import (
 
 	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/guestclone"
 	"github.com/junioryono/billet/internal/guestsecrets"
 )
 
@@ -54,6 +55,41 @@ type WorkspaceSpec struct {
 	// empty to let the agent choose; AgentResume resumes it rather than begins it (#1037).
 	AgentConversation string
 	AgentResume       bool
+	// Clone asks the guest to clone the workspace's repository into its checkout once it
+	// is mounted (#1150): a create's alone, nil for a fork, a resume or a launch asked of a
+	// workspace started before its clone was asked for. No credential: the guest's git
+	// asks its credential helper for the repository's token.
+	Clone *CheckoutClone
+}
+
+// CheckoutClone is a create's clone: the ref its owner asked for, empty for the
+// repository's default branch (guestclone.CheckRef's grammar). The repository is the
+// workspace's own, as the host recorded it.
+type CheckoutClone struct {
+	Ref string
+}
+
+// CloneOutcome is what became of a workspace's clone, as its guest says: the guest's
+// word, which decides nothing.
+type CloneOutcome struct {
+	guestclone.Outcome
+	// GoldenPredates is a guest whose golden was built before guests cloned: it never
+	// clones, so its workspace says so rather than wait on it.
+	GoldenPredates bool
+	// NotAsked is a VMM this host never asked to clone: a workspace started before its
+	// clone was asked for, or a fork.
+	NotAsked bool
+}
+
+// CloneReporter is a WorkspaceHost that says what became of a running workspace's clone
+// (#1150), and touches nothing. It refuses an instance that is not the named
+// workspace's, proved unique and released. Any error is could-not-tell, which the
+// control plane reads as a clone still pending.
+//
+// AN OPTIONAL CAPABILITY THAT CARRIES NO SAFETY INVARIANT: a backend without it answers
+// nothing, and its workspaces' clones stay pending.
+type CloneReporter interface {
+	CloneOutcome(ctx context.Context, instance, workspace string) (CloneOutcome, error)
 }
 
 // WorkspaceDeliveries is what a workspace's guest is handed at its delivery stage: a

@@ -90,8 +90,15 @@ func (c *Controller) ServeEdge(ctx context.Context, wire *ServingWire) (*Serving
 		plane = wire.Plane()
 	}
 
+	// NO COUNTER WITHOUT AN ENDPOINT: the edge reads nothing to count with no one to
+	// count to. The warning is the edge's either way.
+	var observer edge.PreviewObserver
+	if cp.cfg.Server.Metrics != nil {
+		observer = cp.previewObserver
+	}
+
 	served, err := serveEdge(ctx, cp.cfg, cp.allocator, plane, cp.steering, os.Getenv, slog.Default(),
-		c.loops.Background)
+		c.loops.Background, observer)
 	if err != nil {
 		slog.Error("the edge is not served: sign-in and the API are unavailable until it is fixed and the "+
 			"control plane restarted", "error", err)
@@ -106,6 +113,7 @@ func (c *Controller) ServeEdge(ctx context.Context, wire *ServingWire) (*Serving
 // and its loops through background until their context ends.
 func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, plane *nodeplane.Plane,
 	steering Steering, getenv func(string) string, log *slog.Logger, background func(string, func(context.Context)),
+	observer edge.PreviewObserver,
 ) (*ServingEdge, error) {
 	e := cfg.Server.Edge
 	bound := steering.EdgeListener
@@ -151,7 +159,7 @@ func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, plan
 		}
 
 		opts.Previews = &edge.PreviewOptions{Domain: e.Previews.Domain, Parse: e.ParsePreviewHost,
-			Origin: e.PreviewOrigin, Source: bindings}
+			Origin: e.PreviewOrigin, Source: bindings, Observer: observer}
 	}
 
 	tlsConfig, err := edgeTLS(e)

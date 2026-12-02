@@ -553,6 +553,11 @@ func (a *Allocator) sessionEndedTx(ctx context.Context, q state.WriteOps, c work
 		}
 	}
 
+	// ITS LIVE VIEWS END WITH IT: none opens anything any more.
+	if _, err := q.DeleteBrowserLiveViewsOfSession(ctx, s.ID); err != nil {
+		return fmt.Errorf("alloc: forget session %s's live views: %w", s.ID, err)
+	}
+
 	return setSessionTx(ctx, q, s)
 }
 

@@ -78,6 +78,10 @@ const (
 	// write to its checkout held, reports the checkout holds nothing that is nowhere else
 	// (#1039, VersionWorkspaceCheckout): the removal its owner asked without discard.
 	CommandWorkspaceDestroySaved CommandKind = "workspace_destroy_saved"
+	// CommandWorkspaceClone asks a running workspace's host what became of the clone of
+	// its repository into its checkout (VersionWorkspaceClone, #1150), as its guest says,
+	// and does nothing to it.
+	CommandWorkspaceClone CommandKind = "workspace_clone"
 )
 
 // IsWorkspaceCommand reports whether a kind is one of the workspace or golden
@@ -89,7 +93,7 @@ func IsWorkspaceCommand(k CommandKind) bool {
 		CommandGoldenBuild, CommandGoldenCapture, CommandGoldenShare, CommandGoldenFetch,
 		CommandGoldenRemove, CommandGoldenDisks, CommandGoldenReclaim, CommandNodeFingerprint,
 		CommandWorkspaceFind, CommandWorkspaceDeliver, CommandBrowserLaunch, CommandBrowserSave,
-		CommandWorkspaceDestroySaved:
+		CommandWorkspaceDestroySaved, CommandWorkspaceClone:
 		return true
 	default:
 		return false
@@ -226,10 +230,33 @@ type WorkspaceCommand struct {
 	// VersionHomes: its backend, its owner and, for EFS, its access point, never a
 	// credential (HomeDelivery.CheckNamed). On a destroy only.
 	Home *HomeDelivery `json:"home,omitempty"`
+	// Clone is a workspace's launch asking its guest to clone the workspace's repository
+	// into its checkout at its owner's ref (VersionWorkspaceClone, #1150): only a create's
+	// launch carries it, never a fork's, a resume's or a browser session's.
+	Clone *WorkspaceClone `json:"clone,omitempty"`
 	// Browser is what a browser session's launch starts in its guest
 	// (CommandBrowserLaunch, VersionBrowserSessions): its engine's identity, and whether
 	// the engine learns the guest's own fields.
 	Browser *BrowserStart `json:"browser,omitempty"`
+}
+
+// WorkspaceClone is a create's clone on the wire: the ref its owner asked for, empty for
+// the repository's default branch. The repository is the workspace's own.
+type WorkspaceClone struct {
+	Ref string `json:"ref"`
+}
+
+// CloneOutcome is what became of a workspace's clone, as its guest says
+// (guestclone.Outcome): its State (pending, cloned or refused), a refusal's Reason from
+// the guest's closed set, and the Commit a cloned checkout holds. GoldenPredates is a
+// guest whose golden predates the clone, which never answers; NotAsked is a VMM its
+// host never asked to clone. The guest's word, and it decides nothing.
+type CloneOutcome struct {
+	State          string `json:"state"`
+	Reason         string `json:"reason,omitempty"`
+	Commit         string `json:"commit,omitempty"`
+	GoldenPredates bool   `json:"golden_predates,omitempty"`
+	NotAsked       bool   `json:"not_asked,omitempty"`
 }
 
 // BrowserStart is a browser session's start on the wire (#1022).
@@ -935,6 +962,9 @@ type WorkspaceResult struct {
 	// did not answer, could not freeze or answered what cannot be read. Nothing was
 	// stopped, and the removal is refused. Only that command answers it.
 	CheckoutUnread bool `json:"checkout_unread,omitempty"`
+	// Clone, from VersionWorkspaceClone, is what became of a workspace's clone, which
+	// only CommandWorkspaceClone answers.
+	Clone *CloneOutcome `json:"clone,omitempty"`
 }
 
 // SecretSetIdentity is a set of secrets' identity alone.

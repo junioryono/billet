@@ -11,6 +11,7 @@ import (
 	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/egress"
+	"github.com/junioryono/billet/internal/guestclone"
 	"github.com/junioryono/billet/internal/guestsecrets"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/provider"
@@ -98,6 +99,16 @@ func (r *Runner) WorkspaceCommand(
 		return res
 	}
 
+	// A CLONE ONLY ON A CREATE'S LAUNCH, at a ref the guest takes and beside its token
+	// (#1150), refused as the deliveries are, before anything is asked of the backend (a
+	// draining node's look for what is there included), as the plane refuses it.
+	if err := checkClone(kind, cmd); err != nil {
+		res.Error = err.Error()
+		res.Workspace.NotAttempted = true
+
+		return res
+	}
+
 	// NO NEW VMM ON A NODE THAT IS STOPPING, as for a launch. The refusal proves
 	// nothing started only once the provider positively finds no instance: a start
 	// asked again after its answer was lost may have started one the first time.
@@ -162,6 +173,8 @@ func (r *Runner) WorkspaceCommand(
 		err = r.browserSave(ctx, cmd, res.Workspace)
 	case nodeapi.CommandWorkspaceDeliver:
 		err = r.workspaceDeliver(ctx, cmd, deliveries, res.Workspace)
+	case nodeapi.CommandWorkspaceClone:
+		err = r.workspaceClone(ctx, cmd, res.Workspace)
 	default:
 		err = fmt.Errorf("unknown workspace command %q", kind)
 	}
@@ -500,6 +513,10 @@ func workspaceSpec(name string, cmd nodeapi.WorkspaceCommand, deliveries provide
 		PreviewPorts: slices.Clone(cmd.Network.PreviewPorts),
 		Deliveries:   deliveries,
 		Name:         cmd.Name, AgentConversation: cmd.AgentConversation, AgentResume: cmd.AgentResume,
+	}
+
+	if cmd.Clone != nil {
+		ws.Clone = &provider.CheckoutClone{Ref: cmd.Clone.Ref}
 	}
 
 	for _, p := range cmd.Network.Previews {
@@ -921,6 +938,77 @@ func (r *Runner) releaseFailedHome(ctx context.Context, compute string, failed e
 		return fmt.Errorf("its VMM is gone and its home's key could not be revoked, so whether the start is over "+
 			"could not be told: %w", err)
 	}
+
+	return nil
+}
+
+// checkClone refuses a clone on any command but a workspace's launch, at a ref the guest's
+// grammar refuses, or beside no repository token.
+func checkClone(kind nodeapi.CommandKind, cmd nodeapi.WorkspaceCommand) error {
+	if cmd.Clone == nil {
+		return nil
+	}
+
+	if kind != nodeapi.CommandWorkspaceLaunch {
+		return fmt.Errorf("the %s carries a clone, which only a workspace's launch does", kind)
+	}
+
+	if err := guestclone.CheckRef(cmd.Clone.Ref); err != nil {
+		return fmt.Errorf("the launch's clone: %w", err)
+	}
+
+	// A CLONE RIDES ONLY BESIDE A REPOSITORY TOKEN (#1150), as the plane holds it.
+	if !slices.ContainsFunc(cmd.Deliveries, func(d nodeapi.WorkspaceDelivery) bool {
+		return d.Kind == nodeapi.DeliveryRepositoryToken
+	}) {
+		return errors.New("the launch carries a clone and no repository token")
+	}
+
+	return nil
+}
+
+// workspaceClone answers what became of a running workspace's clone, as its guest says
+// (#1150), and touches nothing. Anything the backend cannot tell is an error, which the
+// plane reads as a clone still pending.
+func (r *Runner) workspaceClone(ctx context.Context, cmd nodeapi.WorkspaceCommand, out *nodeapi.WorkspaceResult) error {
+	name, err := instanceOf(cmd.Compute)
+	if err != nil {
+		return err
+	}
+
+	if err := workspace.CheckID(cmd.Workspace); err != nil {
+		return fmt.Errorf("the command's workspace: %w", err)
+	}
+
+	reporter, err := capability[provider.CloneReporter](r.provider, "say what became of a workspace's clone")
+	if err != nil {
+		return err
+	}
+
+	o, err := reporter.CloneOutcome(ctx, name, cmd.Workspace)
+	if err != nil {
+		return fmt.Errorf("what became of %s's clone: %w", name, err)
+	}
+
+	// ONE ANSWER, CARRIED ONLY WHOLE: one of the host's own (its golden predates the clone,
+	// or it never asked) with nothing of the guest's beside it, or the guest's word in a
+	// form a guest of this billet's writes. Anything else is could-not-tell.
+	switch {
+	case o.GoldenPredates && o.NotAsked:
+		return fmt.Errorf("what became of %s's clone: the backend answered both that its golden predates the "+
+			"clone and that it never asked", name)
+	case o.GoldenPredates || o.NotAsked:
+		if o.Outcome != (guestclone.Outcome{}) {
+			return fmt.Errorf("what became of %s's clone: the backend answered its own word and the guest's", name)
+		}
+	default:
+		if err := o.Check(); err != nil {
+			return fmt.Errorf("what became of %s's clone: %w", name, err)
+		}
+	}
+
+	out.Clone = &nodeapi.CloneOutcome{State: string(o.State), Reason: string(o.Reason), Commit: o.Commit,
+		GoldenPredates: o.GoldenPredates, NotAsked: o.NotAsked}
 
 	return nil
 }

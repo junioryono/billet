@@ -101,6 +101,19 @@ The edge refuses a request carrying an `Origin`, so no web page's script reaches
 
 An open connection is the session's activity: its idle timeout does not run while one is open. It ends when the session stops running, when its key is revoked or its application removed (and what the client had sent but the browser had not yet read is dropped, never delivered), and when the edge stops. An application holds at most 64 open at once, and the edge 512.
 
+### A session's live view
+
+An application hands its end user one session's live view with a short-lived token, minted by a key carrying `browser:live-view`. This is the view's backend; the page and SDKs a person sees it through are [#1026](https://github.com/billet-dev/billet/issues/1026)'s.
+
+| Route | What |
+|---|---|
+| `POST /api/v1/browser/sessions/<id>/live-view` | mint a token: `mode` is `view` (the session's frames alone) or `input` (its frames, and the pointer, keys and text of the viewer holding input), and `ttl_s` how long it may open views for, 30 to 3600 seconds (absent, ten minutes). Answers `201` with `token`, shown once (billet keeps only its hash), `url`, the view's WebSocket, and `subprotocol`. A session whose release was asked, or that ended, answers `409`, and so does one holding 16 tokens that may still open a view (a token of a key since revoked does not count), or 256 tokens in all |
+| `DELETE /api/v1/browser/live-views/<id>` | revoke a token; the views it opened end |
+
+The token never goes in the URL, where a log could keep it: the viewer offers two WebSocket subprotocols, `billet.live-view.v1` and `billet.token.` followed by the token, as a browser's `new WebSocket(url, ["billet.live-view.v1", "billet.token." + token])` does. A token opens views until it expires; a view already open ends when the token is revoked, when the key that minted it is revoked or its application removed, or when the session ends, never at the expiry alone, since a person signing in takes minutes. A token that only expired stays revocable until its session ends, for a view it may have opened; a revoked one is forgotten an hour after its revocation, and every one of a session's when it ends.
+
+An interactive session (`interactive` at its start) idles for `server.browsers.interactive_idle_timeout` rather than `idle_timeout`, and an attached viewer keeps it in use.
+
 ## Removing an application
 
 ```console

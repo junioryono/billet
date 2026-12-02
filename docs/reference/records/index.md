@@ -17,6 +17,7 @@ workspace-snapshots
 sealing-kms
 workspace-secrets
 workspace-checkout
+workspace-clone
 snapshot-start
 shared-node-queue-wait
 ci-capacity
@@ -66,6 +67,7 @@ docker-toolset-image
 | [A sealing key held in AWS KMS](sealing-kms.md) | what billet's sealing did with a key-encryption key held in AWS KMS, under a role granted only Encrypt, Decrypt and GenerateDataKey on one key: the commands, a denied fourth action, the encryption context KMS accepts, a rotation out to a key file and back, and a backup from before a shred opening nothing once the key's deletion was pending |
 | [A workspace's checkout](workspace-checkout.md) | what reading a workspace's checkout and a removal bound to it did on a real ext4 and a real Firecracker host: git under FIFREEZE, a write blocked uninterruptibly until the thaw, and the read, the pause and the stop each measured, which sized the freeze's bounds (#1039) |
 | [Workspace secrets](workspace-secrets.md) | what GitHub answered the workspaces App's `metadata: read` token for the proof of who may declare a workspace secret: a repository's admin proved by the collaborator-permission endpoint, and an organisation's by nothing the App holds |
+| [A new workspace's clone](workspace-clone.md) | a create's clone of its repository on a real Firecracker host: a branch cloned in the guest at the head GitHub names, and a missing ref refused for it while its workspace ran on |
 | [Workspace snapshots](workspace-snapshots.md) | what Firecracker did when one warm guest was snapshotted and restored many times: millisecond restores, per-fork memory, VMGenID driver binding, differing kernel random samples and duplicated userspace RNG state, MMDS and logging order, clone networking, vsock and the clock across a snapshot, and the memory file under the jailer |
 | [Starting a runner from a snapshot](snapshot-start.md) | real GitHub jobs run from guests booted cold and from forks of a golden captured with its runner waiting for a registration, on the reference node beside production on 2026-11-14: a restored guest having its runner's registration a median 0.76 s after billet was asked against 6.5 s cold, GitHub starting the job 5 s sooner, and the restored VMM holding 310 MiB PSS at that point against 651 MiB, 250 MiB of it file-backed |
 | [Queue wait on a shared node](shared-node-queue-wait.md) | why an organization's jobs waited up to 55 minutes on 2026-10-16: a node full by memory at 120 of its 180 vCPU, a workload that tripled beside billet's own CI, the admission order and each tier's own backlog at GitHub, and what the cold lint runs and the uplink showed |

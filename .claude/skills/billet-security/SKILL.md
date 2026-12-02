@@ -49,8 +49,8 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **The metrics endpoint is loopback unless asked for, and the profiler is loopback only.**
 - **A flight-recorder snapshot is the service account's alone, and the recorder removes only names it writes.**
 - **An alert destination's address is a credential: the config names where to read it, and nothing billet writes quotes it or the destination's answer (#537).**
-- **A credential home's key reaches one guest's root receiver and nowhere else, and only `Document` renders it; a model credential is a workspace secret, never metadata (#513).**
-- **A repository token reaches one guest's metadata, one repository and an hour, and the guest's helper answers git for https://github.com alone (#512).**
+- **A credential home's key reaches one guest's root receiver alone, and only `Document` renders it; a model credential is a workspace secret (#513).**
+- **A repository token reaches one guest's metadata, one repository and an hour, and the guest's helper answers git for https://github.com alone, a clone's too (#512, #1150).**
 - **A workspace's secrets reach one guest's receiver over vsock, never its metadata, a disk or a log, and only beside a token GitHub's proof minted (#1008).**
 - **An EFS home's credential is minted by the control plane for one owner's access point and an hour, reaches one node's memory and never its guest, and a file system without billet's deny-only policy is refused (#1176, #1177).**
 - **A 1Password service-account token is sealed under its scope's data key, opened only by a sync, and reaches only `op`'s environment (#1008).**
@@ -83,6 +83,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **Every credential renders `[redacted]`.**
 - **A shared read recovers its own panic, and backs off from it.**
 - **A preview is its owner's, on an origin of its own, and carries none of billet's credentials to its guest (ADR-040).**
+- **A preview's guarantee is where it is served, its stripping defence in depth, and a front end's breach is counted and said, never refused (ADR-045).**
 - **A terminal in a workspace is its owner's, proved again by GitHub's ids when it opens and at every recheck, and refused before its upgrade (ADR-040).**
 - **An application's sign-in is brokered only to the session that started it, and the edge sends no code of its own to itself or a preview (ADR-040).**
 - **A guest's preview URLs are origins alone, and its own.**

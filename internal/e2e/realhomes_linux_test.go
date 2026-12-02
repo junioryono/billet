@@ -223,7 +223,7 @@ func (g *homeShell) run(t *testing.T, command string) (string, string) {
 // one home; and destroying one revokes its own key and leaves the other's mount.
 //
 // It skips wherever requireRealWorkspaceHost and requireRealHomes do. Its golden's image
-// must carry this billet's agent and receiver (barrier revision 3), tmux and, for the
+// must carry this billet's agent and receiver (barrier revision 4), tmux and, for the
 // RADOS half, the ceph client; BILLET_TEST_CEPHFS_ADMIN_KEYRING lets it read the keys
 // back. Every image, volume, jail and key it makes is named for it and removed.
 func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.T) {

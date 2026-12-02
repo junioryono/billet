@@ -823,3 +823,88 @@ func TestEachKeyOfASetIsUsableIgnoredOrMalformed(t *testing.T) {
 		}
 	}
 }
+
+// AN AUDIENCE IS READ AS VERIFY JUDGES ONE, WITHOUT VERIFYING: a string or a list
+// holding the audience holds it, one naming another does not, and a value with no
+// audience, one of another shape, or no JWT at all cannot be read.
+func TestAnAudienceIsReadAsVerifyJudgesOne(t *testing.T) {
+	t.Parallel()
+
+	unsigned := func(payload string) string {
+		enc := base64.RawURLEncoding
+
+		return enc.EncodeToString([]byte(`{"alg":"RS256"}`)) + "." + enc.EncodeToString([]byte(payload)) + ".sig"
+	}
+	for _, c := range []struct {
+		raw             string
+		holds, readable bool
+	}{
+		{unsigned(`{"aud":"edge"}`), true, true},
+		{unsigned(`{"aud":["app","edge"]}`), true, true},
+		{unsigned(`{"aud":"app"}`), false, true},
+		{unsigned(`{"aud":["app",7]}`), false, true},
+		{unsigned(`{"iss":"x"}`), false, false},
+		{unsigned(`{"aud":7}`), false, false},
+		{unsigned(`{"aud":"edge","big":1e999}`), true, true},
+		{"not.a-jwt", false, false},
+		{"bat_" + strings.Repeat("A", 43), false, false},
+	} {
+		if holds, readable := AudienceOf(c.raw, "edge"); holds != c.holds || readable != c.readable {
+			t.Errorf("AudienceOf(%.40q) = %t, %t; want %t, %t", c.raw, holds, readable, c.holds, c.readable)
+		}
+	}
+}
+
+// AN ISSUER'S AUDIENCE IS THE ONE VERIFY HOLDS A TOKEN TO, never its client id: a
+// token AudienceOf reads as holding Audience() is one Verify takes, and one for the
+// browser client's id is refused by both, so the edge drops from a preview exactly the
+// bearers it would accept (ADR-045).
+func TestAnIssuersAudienceIsTheOneVerifyHolds(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeIssuer(t)
+	key := rsaKeyOf(t, 2048)
+	f.setKeys(rsaJWK("r1", &key.PublicKey))
+	now := time.Now()
+	i := issuerFor(f, Config{Audience: "billet", ClientID: "billet-browser"})
+
+	if i.Audience() != "billet" {
+		t.Fatalf("Audience() = %q, want the configured audience", i.Audience())
+	}
+
+	for aud, accepted := range map[string]bool{"billet": true, "billet-browser": false} {
+		claims := claimsAt(f, now)
+		claims["aud"] = aud
+		raw := sign(t, jwt.SigningMethodRS256, "r1", claims, key)
+
+		_, err := i.Verify(t.Context(), raw, now)
+		holds, readable := AudienceOf(raw, i.Audience())
+		if (err == nil) != accepted || holds != accepted || !readable {
+			t.Errorf("a token for %q: Verify %v, AudienceOf %t (readable %t); want both to say %t", aud, err,
+				holds, readable, accepted)
+		}
+	}
+}
+
+// A TOKEN'S ISSUER IS ITS iss MEMBER BY THAT EXACT NAME, as the verifier reads it, in
+// either order beside an ISS: a struct would take the later of the two.
+func TestATokensIssuerIsItsExactIssMember(t *testing.T) {
+	t.Parallel()
+
+	unsigned := func(payload string) string {
+		enc := base64.RawURLEncoding
+
+		return enc.EncodeToString([]byte(`{"alg":"RS256"}`)) + "." + enc.EncodeToString([]byte(payload)) + ".sig"
+	}
+	for payload, want := range map[string]string{
+		`{"iss":"https://a.example","ISS":"https://b.example"}`: "https://a.example",
+		`{"ISS":"https://b.example","iss":"https://a.example"}`: "https://a.example",
+		`{"ISS":"https://b.example"}`:                           "",
+		`{"iss":7}`:                                             "",
+	} {
+		got, ok := IssuerOf(unsigned(payload))
+		if got != want || ok != (want != "") {
+			t.Errorf("IssuerOf(%s) = %q, %t; want %q", payload, got, ok, want)
+		}
+	}
+}

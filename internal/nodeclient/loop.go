@@ -2124,6 +2124,12 @@ func execute(
 			// record names, and the field is only a hint.
 			res.Error = fmt.Sprintf("command %q carries a home or an agent's start, which needs protocol %d, and "+
 				"this registration negotiated %d", cmd.Kind, nodeapi.VersionHomes, negotiated)
+		case (cmd.Kind == nodeapi.CommandWorkspaceClone || cmd.Workspace.Clone != nil) &&
+			negotiated < nodeapi.VersionWorkspaceClone:
+			// A CLONE, AND WHAT BECAME OF ONE, ONLY ON THE WIRE THAT CARRIES THEM (#1150): a
+			// plane below it never sends either, and the answer would carry what it cannot read.
+			res.Error = fmt.Sprintf("command %q needs protocol %d, and this registration negotiated %d",
+				cmd.Kind, nodeapi.VersionWorkspaceClone, negotiated)
 		case cmd.Kind == nodeapi.CommandBrowserLaunch && negotiated < nodeapi.VersionBrowserSessions:
 			// A BROWSER SESSION ONLY ON THE WIRE THAT CARRIES IT (#1022): a plane below it
 			// never sends one, and its answer would carry what that plane cannot read.

@@ -159,9 +159,13 @@ func (r *Requests) Start(ctx context.Context, req StartRequest) (browser.Session
 
 	t := r.cfg.Timeouts()
 
+	// AN INTERACTIVE SESSION'S IDLE TIMEOUT IS ITS OWN: a person signing in is slower than
+	// a program, and its viewer keeps it in use.
+	defIdle, maxIdle := t.IdleFor(req.Interactive)
+
 	idle, lifetime := req.IdleTimeout, req.Lifetime
 	if idle == 0 {
-		idle = t.Idle
+		idle = defIdle
 	}
 
 	if lifetime == 0 {
@@ -171,9 +175,14 @@ func (r *Requests) Start(ctx context.Context, req StartRequest) (browser.Session
 	// THE CONFIGURATION'S FLOOR, for what a request asks too: less would end a session
 	// before its start could be proved, and spend its application's rate for nothing.
 	switch {
-	case idle < config.MinBrowserTimeout || idle > t.MaxIdle:
-		return browser.Session{}, fmt.Errorf("%w: an idle timeout of %s is outside %s to %s, "+
-			"server.browsers.max_idle_timeout", alloc.ErrBrowserRefused, idle, config.MinBrowserTimeout, t.MaxIdle)
+	case idle < config.MinBrowserTimeout || idle > maxIdle:
+		ceiling := "server.browsers.max_idle_timeout"
+		if req.Interactive {
+			ceiling = "server.browsers.max_interactive_idle_timeout"
+		}
+
+		return browser.Session{}, fmt.Errorf("%w: an idle timeout of %s is outside %s to %s, %s",
+			alloc.ErrBrowserRefused, idle, config.MinBrowserTimeout, maxIdle, ceiling)
 	case lifetime < config.MinBrowserTimeout || lifetime > t.MaxLifetime:
 		return browser.Session{}, fmt.Errorf("%w: a lifetime of %s is outside %s to %s, "+
 			"server.browsers.max_lifetime", alloc.ErrBrowserRefused, lifetime, config.MinBrowserTimeout,

@@ -35,6 +35,15 @@ type Browsers interface {
 	Sessions(ctx context.Context, applicationID string, includeEnded bool, limit int) ([]BrowserSessionView, error)
 	// Release records that a session's release was asked by by; it ends nothing itself.
 	Release(ctx context.Context, id, by string) error
+	// MintLiveView mints a token that opens a session's live view: ErrNoBrowserSession
+	// for a session not the application's, ErrBrowserSessionEnding, ErrTooManyLiveViews,
+	// ErrNoApplication for a key that no longer stands; any other error is
+	// could-not-tell.
+	MintLiveView(ctx context.Context, req LiveViewMint) (LiveViewMinted, error)
+	// RevokeLiveView revokes the application's token id, by its key keyID, which must
+	// still stand, and answers it: ErrNoLiveView for one not the application's, and
+	// ErrNoApplication for a key that no longer stands.
+	RevokeLiveView(ctx context.Context, applicationID, keyID, id, by string) (browser.LiveView, error)
 }
 
 // BrowserStart is a session's start as the API asks it.
@@ -132,7 +141,7 @@ type BrowserSessionList struct {
 func browserRoutes() []Route {
 	refusals := []int{http.StatusNotFound, http.StatusNotImplemented}
 
-	return []Route{
+	return append([]Route{
 		{Method: http.MethodPost, Pattern: "/api/v1/browser/sessions", OperationID: "startBrowserSession",
 			Summary:  "Record a browser session for the application; the control plane starts it",
 			Response: BrowserSessionResponse{}, Status: http.StatusCreated, Request: StartBrowserSessionRequest{},
@@ -150,7 +159,7 @@ func browserRoutes() []Route {
 			Summary:     "Record a request to release one of the application's browser sessions; its browser is destroyed",
 			Response:    BrowserSessionResponse{}, PathParameter: "id", Status: http.StatusAccepted, Refusals: refusals,
 			ApplicationKey: true},
-	}
+	}, liveViewRoutes()...)
 }
 
 var (

@@ -48,6 +48,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **A workspace's home is pushed to its guest's root receiver, which mounts it, only once its fork is recorded proved unique and released and before `checkout-bytes` (#513).**
 - **A running guest's repository token is replaced through the same merge (#512).**
 - **A running workspace's secrets are pushed over vsock to the receiver its hold started, before `checkout-bytes`, and never through a relayed stream (#1008).**
+- **A create's clone is asked in the guest's metadata before its checkout is marked, of the repository the jail recorded, and what became of it is read from the guest's own service, never relayed (#1150).**
 - **A workspace's repository token is merged only after its fork is recorded proved unique and released, and before its guest is told its checkout (#1001).**
 - **A browser session is a workspace's restore without a workspace's data (#1022, `browserhost.go`).**
 - **A workspace's removal without discard freezes its checkout through its guest, pauses the VMM while the freeze is proved held, and only then stops it, or resumes it (#1039, `checkout.go`).**
