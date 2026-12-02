@@ -1338,6 +1338,11 @@ output %q {
   description = "server.workspaces.homes.efs.client_role_arn, which billet init homes reads."
   value       = module.billet.homes_client_role_arn
 }
+
+output "homes_mount_target_ips" {
+  description = "The homes' mount targets, which every workspace node's tunnel must reach on TCP 2049."
+  value       = module.billet.homes_mount_target_ips
+}
 `, HomesOutputFileSystemID, HomesOutputRegion, HomesOutputClientRoleARN)
 	}
 

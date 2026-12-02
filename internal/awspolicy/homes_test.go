@@ -28,8 +28,8 @@ func TestAControlPlanesHomesGrantIsItsFileSystemAndItsClientRole(t *testing.T) {
 		byID[st.Sid] = st
 	}
 
-	if len(p.Statement) != 2 {
-		t.Fatalf("the policy is %d statements, want the homes' two alone: %+v", len(p.Statement), p.Statement)
+	if len(p.Statement) != 3 {
+		t.Fatalf("the policy is %d statements, want the homes' three alone: %+v", len(p.Statement), p.Statement)
 	}
 
 	ap := byID["BilletHomesAccessPoints"]
@@ -44,9 +44,27 @@ func TestAControlPlanesHomesGrantIsItsFileSystemAndItsClientRole(t *testing.T) {
 		}
 	}
 
-	if !slices.Contains(ap.Action, "elasticfilesystem:CreateAccessPoint") ||
-		!slices.Contains(ap.Action, "elasticfilesystem:TagResource") {
+	if !slices.Contains(ap.Action, "elasticfilesystem:CreateAccessPoint") {
 		t.Errorf("the homes grant cannot make an owner's access point: %v", ap.Action)
+	}
+
+	// A TAG ONLY IN THE CREATE THAT MAKES THE ACCESS POINT: never a tag write of its own,
+	// which could rewrite another deployment's ownership tags.
+	if slices.Contains(ap.Action, "elasticfilesystem:TagResource") {
+		t.Errorf("the access points' statement tags unconditionally: %v", ap.Action)
+	}
+
+	tag := byID["BilletHomesTagOnCreate"]
+
+	cond, err := json.Marshal(tag.Condition)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !slices.Equal(tag.Action, []string{"elasticfilesystem:TagResource"}) ||
+		!slices.Equal(tag.Resource, []string{"arn:aws:elasticfilesystem:us-west-2:123456789012:access-point/*"}) ||
+		string(cond) != `{"StringEquals":{"elasticfilesystem:CreateAction":"CreateAccessPoint"}}` {
+		t.Errorf("the tag statement is %+v (%s), want TagResource on access points only as they are created", tag, cond)
 	}
 
 	mint := byID["BilletHomesMint"]

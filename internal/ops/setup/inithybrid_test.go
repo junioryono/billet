@@ -821,10 +821,32 @@ func TestInitHybridHomesTurnsOnTheEFSHomes(t *testing.T) {
 	}
 
 	runbook := readHybrid(t, out, HybridRunbookFile)
-	if !strings.Contains(runbook, "billet init homes --backend efs --terraform-output outputs.json") ||
-		!strings.Contains(runbook, "--homes efs") {
-		t.Errorf("the runbook does not print the homes' block from the outputs, or drops --homes from its re-run:\n%s",
-			runbook)
+	if !strings.Contains(runbook, "billet init homes --backend efs --terraform-output outputs.json") {
+		t.Errorf("the runbook does not print the homes' block from the outputs:\n%s", runbook)
+	}
+
+	// EVERY RE-RUN THE RUNBOOK PRINTS CARRIES --homes efs EXACTLY ONCE, or the next render
+	// loses the homes.
+	reruns := 0
+
+	for line := range strings.SplitSeq(runbook, "\n") {
+		if !strings.HasPrefix(line, "billet init hybrid ") {
+			continue
+		}
+
+		reruns++
+
+		if n := strings.Count(line, " --homes efs"); n != 1 {
+			t.Errorf("a re-run carries --homes efs %d times: %s", n, line)
+		}
+	}
+
+	if reruns == 0 {
+		t.Fatalf("the runbook prints no re-run of billet init hybrid:\n%s", runbook)
+	}
+
+	if !strings.Contains(tf, `output "homes_mount_target_ips"`) {
+		t.Error("the root does not re-export the mount targets a node's tunnel must reach")
 	}
 
 	plain := filepath.Join(dir, "plain")

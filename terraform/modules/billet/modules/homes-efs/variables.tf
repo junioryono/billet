@@ -37,8 +37,18 @@ variable "client_cidrs" {
 }
 
 variable "control_plane_role_name" {
-  description = "The role the control plane runs as: it is granted the homes' access points and may assume the client role, which trusts it alone. On the co-located topology it is the fleet's node role."
+  description = "The NAME of the role the control plane runs as, which the homes grant is attached to. On the co-located topology it is the fleet's node role."
   type        = string
+}
+
+variable "control_plane_role_arn" {
+  description = "The ARN of that same role, path included, which the client role trusts alone: a role under a path is not the ARN its name would compose."
+  type        = string
+
+  validation {
+    condition     = can(regex("^arn:[a-z-]+:iam::[0-9]{12}:role/", var.control_plane_role_arn))
+    error_message = "control_plane_role_arn must be an IAM role's ARN."
+  }
 }
 
 variable "kms_key_arn" {

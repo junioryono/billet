@@ -27,9 +27,7 @@ locals {
     "Name"             = "${var.name}-homes"
   })
 
-  # THE ROLE'S ARN, composed: the control plane's role is named, not made, here.
-  control_plane_role_arn = "arn:${local.partition}:iam::${local.account}:role/${var.control_plane_role_name}"
-  client_role_name       = "${var.name}-homes-client"
+  client_role_name = "${var.name}-homes-client"
 
   # The file-system ARN's placeholder is replaced WHOLE, before the partition, region
   # and account sentinels are: the deny-only policy names no ARN but the file system's.
@@ -81,7 +79,7 @@ resource "aws_efs_file_system_policy" "homes" {
 
 resource "aws_security_group" "homes" {
   name        = "${var.name}-homes"
-  description = "NFS to the billet homes' mount targets, from the workspace nodes' tunnels alone."
+  description = "NFS to the billet homes mount targets, from workspace node tunnels alone"
   vpc_id      = var.vpc_id
   tags        = local.tags
 }
@@ -90,7 +88,7 @@ resource "aws_vpc_security_group_ingress_rule" "homes_nfs" {
   for_each = toset(var.client_cidrs)
 
   security_group_id = aws_security_group.homes.id
-  description       = "NFS from a workspace node's tunnel."
+  description       = "NFS from a workspace node tunnel"
   ip_protocol       = "tcp"
   from_port         = 2049
   to_port           = 2049
@@ -98,12 +96,19 @@ resource "aws_vpc_security_group_ingress_rule" "homes_nfs" {
   tags              = local.tags
 }
 
+# BY POSITION, NOT BY SUBNET ID: a subnet the same apply creates has no id at plan, and
+# for_each over one could not be planned. AND ONLY ONCE THE POLICY IS IN PLACE: a file
+# system with no policy admits any client that reaches a mount target, so nothing is
+# reachable before billet's denials are; a destroy removes the targets first, for the
+# same reason.
 resource "aws_efs_mount_target" "homes" {
-  for_each = toset(var.subnet_ids)
+  count = length(var.subnet_ids)
 
   file_system_id  = aws_efs_file_system.homes.id
-  subnet_id       = each.value
+  subnet_id       = var.subnet_ids[count.index]
   security_groups = [aws_security_group.homes.id]
+
+  depends_on = [aws_efs_file_system_policy.homes]
 }
 
 # THE CLIENT ROLE, TRUSTING THE CONTROL PLANE'S ROLE ALONE: every workspace's credential
@@ -117,7 +122,7 @@ resource "aws_iam_role" "client" {
     Statement = [{
       Effect    = "Allow"
       Action    = "sts:AssumeRole"
-      Principal = { AWS = local.control_plane_role_arn }
+      Principal = { AWS = var.control_plane_role_arn }
     }]
   })
   tags = local.tags
@@ -178,11 +183,52 @@ resource "aws_iam_role" "backup" {
   tags = local.tags
 }
 
-resource "aws_iam_role_policy_attachment" "backup" {
+# WHAT AWS BACKUP NEEDS FOR THIS FILE SYSTEM AND THIS VAULT, AND NOTHING ELSE: the EFS
+# part of AWS's AWSBackupServiceRolePolicyForBackup (version 30, read 2026-12-02), scoped
+# to the homes, rather than that managed policy itself, which reaches every file system,
+# snapshot and database in the account.
+resource "aws_iam_role_policy" "backup" {
   count = var.backup ? 1 : 0
 
-  role       = aws_iam_role.backup[0].name
-  policy_arn = "arn:${local.partition}:iam::aws:policy/service-role/AWSBackupServiceRolePolicyForBackup"
+  name = "${var.name}-homes-backup"
+  role = aws_iam_role.backup[0].id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid      = "HomesFileSystem"
+        Effect   = "Allow"
+        Action   = ["elasticfilesystem:Backup", "elasticfilesystem:DescribeTags"]
+        Resource = aws_efs_file_system.homes.arn
+      },
+      {
+        Sid      = "HomesVault"
+        Effect   = "Allow"
+        Action   = ["backup:DescribeBackupVault", "backup:CopyIntoBackupVault"]
+        Resource = aws_backup_vault.homes[0].arn
+      },
+      {
+        Sid       = "HomesRecoveryPoints"
+        Effect    = "Allow"
+        Action    = ["backup:TagResource"]
+        Resource  = "arn:${local.partition}:backup:${local.region}:${local.account}:recovery-point:*"
+        Condition = { StringEquals = { "aws:PrincipalAccount" = "$${aws:ResourceAccount}" } }
+      },
+      {
+        Sid      = "ResourceDiscovery"
+        Effect   = "Allow"
+        Action   = ["tag:GetResources", "kms:DescribeKey"]
+        Resource = "*"
+      },
+      {
+        Sid       = "KMSGrantsForAWSResources"
+        Effect    = "Allow"
+        Action    = ["kms:CreateGrant"]
+        Resource  = "*"
+        Condition = { Bool = { "kms:GrantIsForAWSResource" = "true" } }
+      },
+    ]
+  })
 }
 
 resource "aws_backup_selection" "homes" {

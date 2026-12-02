@@ -102,6 +102,7 @@ module "homes" {
   subnet_ids              = [local.subnet_id]
   client_cidrs            = distinct(concat([local.vpc_cidr], var.homes_client_cidrs))
   control_plane_role_name = module.fleet.node_role_name
+  control_plane_role_arn  = module.fleet.node_role_arn
   kms_key_arn             = var.homes_kms_key_arn
   backup_retention_days   = var.homes_backup_retention_days
   tags                    = var.tags

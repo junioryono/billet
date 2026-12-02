@@ -30,9 +30,9 @@ Each step reads what the one before wrote. Run them in order.
    billet init homes --backend efs --terraform-output outputs.json
    ```
 
-   It prints `server.workspaces.homes` with the file system, region and client role the apply wrote, checked as `billet.yaml` is, so no id is copied by hand. It refuses outputs from an apply with the homes off.
+   It prints the `homes:` block with the file system, region and client role the apply wrote, checked as `billet.yaml` is, so no id is copied by hand. It refuses outputs from an apply with the homes off.
 
-4. **Merge it into the control plane's `billet.yaml`**, under `server.workspaces`, beside that block's `golden_images` and `network`:
+4. **Put it in the control plane's `billet.yaml`**, under `server.workspaces`, beside that block's `golden_images` and `network`:
 
    ```yaml
    server:

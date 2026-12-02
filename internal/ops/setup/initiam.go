@@ -90,6 +90,12 @@ func cmdInitIAM(_ context.Context, env cli.Env, args []string) error {
 			"instead of a node's: mount and write the homes file system only through an access point, "+
 			"which every workspace's credential narrows again to its owner's (#1177)")
 
+	controlPlaneHomes := fs.Bool("control-plane-homes", false,
+		"print the CONTROL PLANE's grant for owners' EFS homes alone, from a config whose "+
+			"server.workspaces.homes is on efs and which may have no node: block: make, describe and "+
+			"tag access points and read the file system, its policy and its mount targets on the one "+
+			"file system, and assume the client role (#1176, #1177)")
+
 	if err := cli.Parse(fs, args); err != nil {
 		return err
 	}
@@ -97,6 +103,17 @@ func cmdInitIAM(_ context.Context, env cli.Env, args []string) error {
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
 		return fmt.Errorf("load %s: %w", *cfgPath, err)
+	}
+
+	if *controlPlaneHomes {
+		if *homesClient || *pool || *builder || *payloadBucket != "" || *builderSubnet != "" || *builderGroup != "" ||
+			*roleARN != "" || len(kmsKeys) > 0 || *deployment != "" || *accountWide || *account != "" ||
+			*buildRole || *controllerSweep {
+			return errors.New("--control-plane-homes prints the control plane's homes grant alone, and takes no other " +
+				"flag")
+		}
+
+		return printControlPlaneHomesIAM(env, cfg)
 	}
 
 	if *homesClient {
@@ -548,6 +565,36 @@ func iamInputsFromConfig(
 	}
 
 	return in, nil
+}
+
+// printControlPlaneHomesIAM prints a control plane's grant for its EFS homes alone, for a
+// controller that runs no node and so has no node policy to carry it.
+func printControlPlaneHomesIAM(env cli.Env, cfg *config.Config) error {
+	if cfg.HomesBackend() != config.HomesEFS {
+		return errors.New("--control-plane-homes needs server.workspaces.homes on efs")
+	}
+
+	e := *cfg.Server.Workspaces.Homes.EFS
+
+	arn, err := homesFileSystemARN(e)
+	if err != nil {
+		return err
+	}
+
+	policy, err := awspolicy.Inputs{Partition: awspolicy.PartitionForRegion(e.Region), NoCompute: true,
+		Homes: &awspolicy.Homes{FileSystemARN: arn, ClientRoleARN: e.ClientRoleARN}}.Build()
+	if err != nil {
+		return err
+	}
+
+	body, err := policy.JSON()
+	if err != nil {
+		return fmt.Errorf("render the policy: %w", err)
+	}
+
+	fmt.Fprintln(env.Stdout, string(body))
+
+	return nil
 }
 
 // printHomesClientIAM prints the homes client role's own policy, for the file system the

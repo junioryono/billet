@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"gopkg.in/yaml.v3"
+
 	"github.com/junioryono/billet/internal/config"
 )
 
@@ -38,15 +40,27 @@ func TestInitHomesFillsTheEFSBlockFromTheModulesOutputs(t *testing.T) {
 		}
 	})
 
-	for _, want := range []string{"server:", "workspaces:", "homes:", "backend: efs", "region: us-west-2",
-		"file_system_id: fs-0123456789abcdef0", "client_role_arn: arn:aws:iam::123456789012:role/billet-homes-client"} {
-		if !strings.Contains(out, want) {
-			t.Errorf("the printed block lacks %q:\n%s", want, out)
-		}
+	// THE BLOCK IS homes: ALONE, which goes under server.workspaces, decoded as billet
+	// decodes it, and naming nothing the outputs did not fill.
+	var doc struct {
+		Homes config.HomesConfig `yaml:"homes"`
 	}
 
-	if strings.Contains(out, "uid_range") || strings.Contains(out, "endpoint") {
-		t.Errorf("the printed block names a field the outputs did not fill:\n%s", out)
+	dec := yaml.NewDecoder(strings.NewReader(out))
+	dec.KnownFields(true)
+
+	if err := dec.Decode(&doc); err != nil {
+		t.Fatalf("the printed block does not decode as a homes block: %v\n%s", err, out)
+	}
+
+	want := config.EFSHomesConfig{Region: "us-west-2", FileSystemID: "fs-0123456789abcdef0",
+		ClientRoleARN: "arn:aws:iam::123456789012:role/billet-homes-client"}
+	if doc.Homes.Backend != config.HomesEFS || doc.Homes.EFS == nil || *doc.Homes.EFS != want {
+		t.Errorf("the printed block is %+v, want backend efs with %+v", doc.Homes, want)
+	}
+
+	if strings.Contains(out, "server:") || strings.Contains(out, "uid_range") || strings.Contains(out, "endpoint") {
+		t.Errorf("the printed block names a level or a field it should not:\n%s", out)
 	}
 }
 

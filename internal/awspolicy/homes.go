@@ -33,10 +33,28 @@ func homesStatements(partition string, h Homes) ([]Statement, error) {
 		return nil, fmt.Errorf("homes client role: %w", err)
 	}
 
+	// TAGGING ONLY AS PART OF A CREATE: billet tags an access point in the call that makes
+	// it, and a standalone tag write could rewrite the deployment and owner tags another
+	// deployment's controller judges its access points by.
+	var calls []string
+
+	for _, a := range awsefs.IAMActions() {
+		if a != "elasticfilesystem:TagResource" {
+			calls = append(calls, a)
+		}
+	}
+
 	return []Statement{
 		{
-			Sid: "BilletHomesAccessPoints", Effect: "Allow", Action: awsefs.IAMActions(),
+			Sid: "BilletHomesAccessPoints", Effect: "Allow", Action: calls,
 			Resource: []string{h.FileSystemARN, accessPoints},
+		},
+		{
+			Sid: "BilletHomesTagOnCreate", Effect: "Allow", Action: []string{"elasticfilesystem:TagResource"},
+			Resource: []string{accessPoints},
+			Condition: map[string]any{
+				"StringEquals": map[string]any{"elasticfilesystem:CreateAction": "CreateAccessPoint"},
+			},
 		},
 		{Sid: "BilletHomesMint", Effect: "Allow", Action: []string{"sts:AssumeRole"}, Resource: []string{h.ClientRoleARN}},
 	}, nil

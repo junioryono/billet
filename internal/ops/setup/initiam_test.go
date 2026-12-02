@@ -1018,3 +1018,84 @@ func TestInitIAMPrintsTheHomesClientsPolicy(t *testing.T) {
 		t.Errorf("--homes-client beside --builder = %v, want a refusal", err)
 	}
 }
+
+// --control-plane-homes PRINTS A CONTROLLER'S HOMES GRANT ALONE, from a config with no
+// node: block: a standalone controller has no node policy to carry it.
+func TestInitIAMPrintsAStandaloneControllersHomesGrant(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "billet.yaml")
+	body := `github:
+  org: acme
+  app_id: 1
+  installation_id: 2
+  private_key_path: /tmp/key.pem
+server:
+  state_dir: ` + t.TempDir() + `
+  max_vcpu: 4
+  max_memory: 8GiB
+  listen: 10.77.0.10:7717
+  workspaces:
+    golden_images: [img]
+    network:
+      egress:
+        allow: []
+    homes:
+      backend: efs
+      efs:
+        region: us-west-2
+        file_system_id: fs-0123456789abcdef0
+        client_role_arn: arn:aws:iam::123456789012:role/billet-homes-client
+`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := config.Load(path); err != nil {
+		t.Fatalf("the server-only fixture does not load: %v", err)
+	}
+
+	out := capture(t, func() {
+		if err := Init(t.Context(), processEnv(), []string{"iam", "--config", path, "--control-plane-homes"}); err != nil {
+			t.Fatalf("init iam --control-plane-homes: %v", err)
+		}
+	})
+
+	for _, want := range []string{`"BilletHomesAccessPoints"`, `"BilletHomesTagOnCreate"`, `"BilletHomesMint"`,
+		`"arn:aws:iam::123456789012:role/billet-homes-client"`} {
+		if !strings.Contains(out, want) {
+			t.Errorf("the grant lacks %s:\n%s", want, out)
+		}
+	}
+
+	if strings.Contains(out, "ec2:") {
+		t.Errorf("a controller's homes grant carries compute:\n%s", out)
+	}
+
+	if err := Init(t.Context(), processEnv(), []string{"iam", "--config", path, "--control-plane-homes",
+		"--homes-client"}); err == nil || !strings.Contains(err.Error(), "takes no other flag") {
+		t.Errorf("--control-plane-homes beside --homes-client = %v, want a refusal", err)
+	}
+}
+
+// THE CONTROLLER'S HOMES GRANT, AS printControlPlaneHomesIAM RENDERS IT FROM A CONFIG VALUE.
+func TestPrintControlPlaneHomesIAMIsTheHomesGrantAlone(t *testing.T) {
+	cfg := &config.Config{Server: &config.ServerConfig{Workspaces: &config.WorkspacesConfig{
+		Homes: &config.HomesConfig{Backend: config.HomesEFS, EFS: &config.EFSHomesConfig{Region: "us-west-2",
+			FileSystemID: "fs-0123456789abcdef0", ClientRoleARN: "arn:aws:iam::123456789012:role/billet-homes-client"}},
+	}}}
+
+	var out strings.Builder
+
+	if err := printControlPlaneHomesIAM(cli.Env{Stdout: &out}, cfg); err != nil {
+		t.Fatalf("printControlPlaneHomesIAM: %v", err)
+	}
+
+	if !strings.Contains(out.String(), `"arn:aws:elasticfilesystem:us-west-2:123456789012:file-system/fs-0123456789abcdef0"`) ||
+		strings.Contains(out.String(), "ec2:") {
+		t.Errorf("the controller's homes grant is:\n%s", out.String())
+	}
+
+	cfg.Server.Workspaces.Homes = &config.HomesConfig{Backend: config.HomesCephFS}
+	if err := printControlPlaneHomesIAM(cli.Env{Stdout: &out}, cfg); err == nil {
+		t.Error("a cephfs deployment printed a homes grant")
+	}
+}

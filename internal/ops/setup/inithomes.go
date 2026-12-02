@@ -60,8 +60,8 @@ func cmdInitHomes(_ context.Context, env cli.Env, args []string) error {
 		return err
 	}
 
-	fmt.Fprint(env.Stdout, "# server.workspaces.homes, for billet.yaml: merge it under your server.workspaces "+
-		"block, then run billet check.\n"+block)
+	fmt.Fprint(env.Stdout, "# server.workspaces.homes for billet.yaml: put this block under server.workspaces, "+
+		"indented beside golden_images and network, then run billet check.\n"+block)
 
 	return nil
 }

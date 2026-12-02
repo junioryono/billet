@@ -57,8 +57,9 @@ func ParseHomesOutput(raw []byte) (config.EFSHomesConfig, error) {
 	return e, nil
 }
 
-// HomesBlock renders server.workspaces.homes for backend, with e's EFS fields for efs,
-// checked as Load checks it: a block billet would refuse is never printed.
+// HomesBlock renders the homes: block, which goes under server.workspaces, for backend,
+// with e's EFS fields for efs, checked as Load checks it: a block billet would refuse is
+// never printed.
 func HomesBlock(backend string, e *config.EFSHomesConfig) (string, error) {
 	h := config.HomesConfig{Backend: backend}
 
@@ -81,7 +82,7 @@ func HomesBlock(backend string, e *config.EFSHomesConfig) (string, error) {
 		return "", fmt.Errorf("%q is not a homes backend: %s or %s", backend, config.HomesCephFS, config.HomesEFS)
 	}
 
-	doc := map[string]any{"server": map[string]any{"workspaces": map[string]any{"homes": h}}}
+	doc := map[string]any{"homes": h}
 
 	out, err := yaml.Marshal(doc)
 	if err != nil {
