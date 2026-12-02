@@ -13,9 +13,9 @@ import (
 )
 
 // newestMigration is the version rewindNewest takes back off a ledger.
-const newestMigration = 108
+const newestMigration = 109
 
-// undoWorkspaceConversation is what migration 108 added, taken back with its record: its
+// undoWorkspaceConversation is what migration 109 added, taken back with its record: its
 // indexes before the columns they index.
 var undoWorkspaceConversation = []string{
 	`DROP INDEX workspaces_open_conversation_idx`,
@@ -25,6 +25,12 @@ var undoWorkspaceConversation = []string{
 	`ALTER TABLE workspaces DROP COLUMN conversation`,
 	`ALTER TABLE workspaces DROP COLUMN conversation_resumed`,
 	`ALTER TABLE workspaces DROP COLUMN checkout_branch`,
+	`DELETE FROM schema_migrations WHERE version = 109`,
+}
+
+// undoKeptAssignments is what migration 108 added, taken back with its record.
+var undoKeptAssignments = []string{
+	`DROP TABLE kept_assignments`,
 	`DELETE FROM schema_migrations WHERE version = 108`,
 }
 
@@ -308,7 +314,7 @@ func ledgerAt78(t *testing.T) string {
 	rewindNewest(t, db)
 
 	if err := db.Tx(t.Context(), func(tx *sql.Tx) error {
-		for _, stmt := range append(slices.Concat(undoWorkspaceForks, undoWorkspaceClone, undoBrowserLiveViews, undoEFSHomes, undoWorkspaceRemovalGuard, undoBrowserContexts, undoBrowserSessions, undoWorkspaceSecretsRefusal, undoWorkspaceSecretSources, undoApplications, undoWorkspaceTokenRefusal, undoWorkspaceDestroyProofs, undoWorkspaceSecrets, undoWorkspaceSuspends, undoEdgeGitHubLinks, undoEdgeTokens, undoWorkspaceNetwork, undoSealing, undoNodeMemoryGuard, undoWorkspaceOwnerIDs, undoEdgeSessions, undoWorkspaces, undoStrandedRecoveries, undoJobStranded, undoJobDestinationOpenings, undoNodeCacheStores, undoJobHistoryNode, undoPoolClearance),
+		for _, stmt := range append(slices.Concat(undoKeptAssignments, undoWorkspaceForks, undoWorkspaceClone, undoBrowserLiveViews, undoEFSHomes, undoWorkspaceRemovalGuard, undoBrowserContexts, undoBrowserSessions, undoWorkspaceSecretsRefusal, undoWorkspaceSecretSources, undoApplications, undoWorkspaceTokenRefusal, undoWorkspaceDestroyProofs, undoWorkspaceSecrets, undoWorkspaceSuspends, undoEdgeGitHubLinks, undoEdgeTokens, undoWorkspaceNetwork, undoSealing, undoNodeMemoryGuard, undoWorkspaceOwnerIDs, undoEdgeSessions, undoWorkspaces, undoStrandedRecoveries, undoJobStranded, undoJobDestinationOpenings, undoNodeCacheStores, undoJobHistoryNode, undoPoolClearance),
 			`ALTER TABLE pool_orders DROP COLUMN release_contradicted`,
 			`ALTER TABLE pool_orders DROP COLUMN release_reason`,
 			`ALTER TABLE pool_orders DROP COLUMN release_requested_at`,

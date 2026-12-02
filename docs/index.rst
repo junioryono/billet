@@ -51,6 +51,7 @@
    operating/alerts
    operating/edge
    operating/applications
+   operating/browsers
    operating/attaching
    operating/workspaces
    operating/measurement-validation

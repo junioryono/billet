@@ -246,7 +246,7 @@ func (l *Listener) logDecline(job dispatch.Job) {
 	}
 	args := append([]any{"tier", l.tier, "request", job.RequestID, "run", job.RunID}, why.attrs()...)
 	if !why.explained() {
-		l.log.Error("assigned a request with no escrow to back it; declining it", args...)
+		l.log.Error("assigned a request with no escrow to back it; keeping it for its tier's turn", args...)
 
 		return
 	}
@@ -258,8 +258,8 @@ func (l *Listener) logDecline(job dispatch.Job) {
 	}
 	args = append(args, "declined_under_previous_reason", l.declinesUnlogged)
 	l.declineLogged, l.declinesUnlogged = reason, 0
-	l.log.Info("assigned a request with no escrow to back it; declining it, and the others "+
-		"declined for this reason until it changes or the tier is served", args...)
+	l.log.Info("assigned a request with no escrow to back it; keeping it for its tier's turn, and the others "+
+		"kept for this reason until it changes or the tier is served", args...)
 }
 
 // declineReason is the last refusal as log attributes. It requires l.mu.

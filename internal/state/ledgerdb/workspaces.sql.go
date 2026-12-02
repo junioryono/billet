@@ -722,7 +722,7 @@ type ListOpenWorkspacesOfConversationRow struct {
 	State string
 }
 
-// One person's open workspaces on a conversation, by the partial index migration 108
+// One person's open workspaces on a conversation, by the partial index migration 109
 // made: the ones that may still have an agent on it (#1037).
 func (q *Queries) ListOpenWorkspacesOfConversation(ctx context.Context, arg ListOpenWorkspacesOfConversationParams) ([]ListOpenWorkspacesOfConversationRow, error) {
 	rows, err := q.db.QueryContext(ctx, listOpenWorkspacesOfConversation, arg.OwnerID, arg.Conversation)

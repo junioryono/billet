@@ -23,6 +23,15 @@ type ListenerObserver interface {
 	// TeardownTook is one completion, from its being handed to the cleanup loop to that
 	// loop settling it, retries included.
 	TeardownTook(tier string, took time.Duration)
+	// AssignmentsKept is n direct assignments the tier kept that it had not kept before
+	// (#950).
+	AssignmentsKept(tier string, n int)
+	// KeptBoughtOutOfTurn is one runner bought ahead of the admission order for a kept
+	// assignment that had waited KeptAssignmentUrgency.
+	KeptBoughtOutOfTurn(tier string)
+	// KeptCancelled is one kept assignment GitHub cancelled before any runner took it:
+	// at its pickup deadline, or by a person.
+	KeptCancelled(tier string)
 }
 
 // ListenerTimings is where a control plane's listeners report their times, and what the
@@ -79,5 +88,23 @@ func (t *ListenerTimings) messageHandled(tier string, took time.Duration) {
 func (t *ListenerTimings) teardownTook(tier string, took time.Duration) {
 	if o := t.Current(); o != nil {
 		o.TeardownTook(tier, took)
+	}
+}
+
+func (t *ListenerTimings) keptAssignments(tier string, n int) {
+	if o := t.Current(); o != nil && n > 0 {
+		o.AssignmentsKept(tier, n)
+	}
+}
+
+func (t *ListenerTimings) keptBoughtOutOfTurn(tier string) {
+	if o := t.Current(); o != nil {
+		o.KeptBoughtOutOfTurn(tier)
+	}
+}
+
+func (t *ListenerTimings) keptCancelled(tier string) {
+	if o := t.Current(); o != nil {
+		o.KeptCancelled(tier)
 	}
 }

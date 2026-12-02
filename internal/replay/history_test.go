@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -946,6 +947,17 @@ func TestComparePolicies(t *testing.T) {
 		t.Fatalf("BILLET_REPLAY_PROTOCOL=%q; want direct or offer", os.Getenv("BILLET_REPLAY_PROTOCOL"))
 	}
 
+	// BILLET_REPLAY_DEADLINE models GitHub.com's pickup deadline (#950), 5m as
+	// measured; unset models none, as every record before #950 did.
+	if d := os.Getenv("BILLET_REPLAY_DEADLINE"); d != "" {
+		deadline, err := time.ParseDuration(d)
+		if err != nil || deadline <= 0 {
+			t.Fatalf("BILLET_REPLAY_DEADLINE=%q is not a positive duration", d)
+		}
+
+		opts.PickupDeadline = deadline
+	}
+
 	opts.Log = discardLogger()
 
 	// BILLET_REPLAY_POLICY replays one policy alone, so the policies of a long
@@ -1010,6 +1022,14 @@ func readExported(t *testing.T, tracePath, fleetPath string) (Trace, Fleet) {
 		t.Fatal(err)
 	}
 
+	// BILLET_REPLAY_DROP_REMOTE=1 leaves out a tier only remote backends run, and its
+	// jobs, which FleetFromDocument otherwise refuses by name: a replay cannot model
+	// one, and a record says how many it left out.
+	if os.Getenv("BILLET_REPLAY_DROP_REMOTE") == "1" {
+		tiers, jobs := dropRemoteOnlyTiers(&doc, &trace)
+		t.Logf("left out %d tier(s) only remote backends run, %v, and their %d job(s)", len(tiers), tiers, jobs)
+	}
+
 	fleet, dropped, err := FleetFromDocument(doc)
 	if err != nil {
 		t.Fatal(err)
@@ -1020,6 +1040,42 @@ func readExported(t *testing.T, tracePath, fleetPath string) (Trace, Fleet) {
 	}
 
 	return trace, fleet
+}
+
+// dropRemoteOnlyTiers removes from doc every tier whose backends are all remote, and
+// from trace every job on one, numbering what is left from 1 again as a trace must
+// be. It returns the tiers and how many jobs it removed.
+func dropRemoteOnlyTiers(doc *jobtrace.Fleet, trace *Trace) ([]string, int) {
+	remote := map[string]bool{}
+	kept := doc.Tiers[:0:0]
+
+	for _, tier := range doc.Tiers {
+		if len(tier.Providers) > 0 && !slices.ContainsFunc(tier.Providers, config.ProviderKind.RunsOnHost) {
+			remote[tier.Label] = true
+
+			continue
+		}
+
+		kept = append(kept, tier)
+	}
+
+	doc.Tiers = kept
+
+	arrivals := trace.Arrivals[:0:0]
+	for i := range trace.Arrivals {
+		if remote[trace.Arrivals[i].Tier] {
+			continue
+		}
+
+		a := trace.Arrivals[i]
+		a.Seq = int64(len(arrivals) + 1)
+		arrivals = append(arrivals, a)
+	}
+
+	jobs := len(trace.Arrivals) - len(arrivals)
+	trace.Arrivals = arrivals
+
+	return slices.Sorted(maps.Keys(remote)), jobs
 }
 
 // discardLogger keeps a record-size replay's diagnostics out of the test log,

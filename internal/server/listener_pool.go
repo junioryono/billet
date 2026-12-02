@@ -29,6 +29,8 @@ func (l *Listener) reconcilePool(ctx context.Context, desired int) error {
 	}
 	runners, err := l.alloc.PoolRunners(ctx, l.tier)
 	if err != nil {
+		l.order.keeps(l.tier, keptUnknown)
+
 		return fmt.Errorf("server: read runner pool for %s reconciliation: %w", l.tier, err)
 	}
 
@@ -40,18 +42,44 @@ func (l *Listener) reconcilePool(ctx context.Context, desired int) error {
 	}
 	l.recheckReinstated(ctx, runners)
 
+	// A RECONCILIATION THAT CANNOT READ ITS RUNNERS LEAVES THIS TIER'S DEBT UNKNOWN, which
+	// no other tier's urgent assignment goes past, rather than what it last said.
 	runners, err = l.alloc.PoolRunners(ctx, l.tier)
 	if err != nil {
+		l.order.keeps(l.tier, keptUnknown)
+
 		return fmt.Errorf("server: refresh runner pool for %s reconciliation: %w", l.tier, err)
 	}
 	active, releases, err := l.alloc.ActiveRunnersAt(ctx, l.tier)
 	if err != nil {
+		l.order.keeps(l.tier, keptUnknown)
+
 		return fmt.Errorf("server: count active runner leases for %s reconciliation: %w", l.tier, err)
 	}
 
 	// READ ONCE, so every purchase in this loop and the record below judge the
 	// tier as it stood at one instant, unless targets are weighted (below).
 	admission := l.admission(ctx)
+
+	// WHAT THE TIER'S RUNNERS COVER OF ITS KEPT ASSIGNMENTS: those running a job or
+	// being retired cover none, and every other runner one, so each purchase below
+	// covers one more. A read that fails makes nothing urgent.
+	l.loadKept(ctx)
+
+	checked := l.clock()
+	cover := keptCover{desired: desired}
+
+	if read, err := l.alloc.KeptCover(ctx, l.tier); err != nil {
+		l.log.Warn("could not count what covers this tier's kept assignments; none buys out of turn "+
+			"until it is counted", "tier", l.tier, "error", err)
+	} else {
+		cover.known, cover.active, cover.claimed, cover.busy = true, read.Active, read.Claimed, read.Busy
+	}
+
+	// PUBLISHED AS READ, BEFORE ANY PURCHASE: another tier must not go past this one on
+	// what it last said while this pass buys (Codex review, 2026-12-02). A pass a
+	// purchase or a launch fails out of reads it again and publishes that.
+	l.publishKept(cover)
 
 	launched := false
 	slotsTaken := false
@@ -83,43 +111,24 @@ func (l *Listener) reconcilePool(ctx context.Context, desired int) error {
 		l.mu.Unlock()
 
 		for active < desired && len(batch) < room {
-			// WHOSE TURN IT IS, asked before the purchase and not after: under
-			// fair the room a finished job leaves belongs to the longest-waiting
-			// tier until its shape fits, and a tier that bought first would have
-			// taken it (admissionQueue).
-			//
-			// AND OUT OF TURN WHEN THAT TAKES NOTHING FROM THE WAITERS AHEAD: the
-			// allocator buys only while each of them could still be granted one
-			// lease of its own, in the purchase's transaction (#346).
-			var protect []string
-			if !l.order.mayBuy(l.tier, admission) {
-				protect = l.order.ahead(l.tier, admission)
-				if len(protect) == 0 {
-					l.refuse(l.orderRefusal(admission), true)
-
-					break
-				}
-			}
-
-			err := l.backPoolSlotLeaving(ctx, protect)
+			lease, job, err := l.buyPoolMember(ctx, admission, cover)
 			if err != nil {
 				l.endBatchBuying()
 
-				return errors.Join(err, l.launchPool(ctx, batch))
-			}
-			lease, job, err := l.assignPoolSlot(ctx)
-			if err != nil {
-				l.endBatchBuying()
+				err = errors.Join(err, l.launchPool(ctx, batch))
 
-				return errors.Join(err, l.launchPool(ctx, batch))
+				// WHAT THIS PASS BOUGHT BEFORE IT FAILED covers what it covers (Codex
+				// review, 2026-12-02).
+				l.refreshKept(ctx, cover, false)
+
+				return err
 			}
 			if lease == nil {
-				l.refuse(l.roomRefusal(ctx, protect), true)
-
 				break
 			}
 			batch = append(batch, poolLaunch{lease: lease, job: job})
 			active++
+			cover.active++
 
 			// A WEIGHTED ORDER IS JUDGED ON WHAT THE LAST PURCHASE HELD: a target
 			// behind by one lease's worth would otherwise buy its whole backlog on
@@ -135,6 +144,8 @@ func (l *Listener) reconcilePool(ctx context.Context, desired int) error {
 			break
 		}
 		if err := l.launchPool(ctx, batch); err != nil {
+			l.refreshKept(ctx, cover, false)
+
 			return err
 		}
 
@@ -160,6 +171,15 @@ func (l *Listener) reconcilePool(ctx context.Context, desired int) error {
 			l.log.Warn("could not count this tier's runners after launching; what it still wants "+
 				"is reported unknown until the next reconciliation", "tier", l.tier, "error", err)
 		}
+
+		// AND WHAT COVERS THE KEPT ASSIGNMENTS, read again, or a launch that failed and
+		// handed its lease back would be published as covering one (Codex review,
+		// 2026-12-02).
+		if read, err := l.alloc.KeptCover(ctx, l.tier); err == nil {
+			cover.known, cover.active, cover.claimed, cover.busy = true, read.Active, read.Claimed, read.Busy
+		} else {
+			cover.known = false
+		}
 	}
 
 	// WHAT THIS TIER STILL WANTS, recorded for the order. Demand that is met, or
@@ -173,6 +193,11 @@ func (l *Listener) reconcilePool(ctx context.Context, desired int) error {
 	l.waitingFor, l.demandKnown, l.demandAt = max(desired-active, 0), counted, l.observedAt
 	l.demandReleases = releases
 	l.mu.Unlock()
+
+	// THE ORDER LEARNS HOW LONG THIS TIER HAS OWED A RUNNER, and the next kept assignment
+	// to turn urgent wakes this loop, which buys for it then.
+	l.publishKept(cover)
+	l.armKeptWake(cover, checked)
 
 	// A TIER THAT COULD NOT GROW WHATEVER ANYONE FREED DOES NOT HOLD THE LINE.
 	// Its refusal is its own cap, a pin on a host that is gone, or a shape no
@@ -218,8 +243,15 @@ func (l *Listener) reconcilePool(ctx context.Context, desired int) error {
 			l.recountDemand(ctx, desired)
 		}
 
+		// AND WHAT COVERS ITS KEPT ASSIGNMENTS, whatever a retirement claimed or failed
+		// to say it claimed: a retired runner covered one, which may now be uncovered,
+		// owed and urgent (Codex review, 2026-12-02).
+		l.refreshKept(ctx, cover, true)
+
 		return nil
 	}
+	attempted := false
+
 	for i := range runners {
 		if surplus == 0 {
 			break
@@ -228,6 +260,9 @@ func (l *Listener) reconcilePool(ctx context.Context, desired int) error {
 			l.cleanupOwns(runners[i].LaunchRequestID) {
 			continue
 		}
+		// ATTEMPTED IS ENOUGH: a claim whose answer was lost may have been made.
+		attempted = true
+
 		if err := l.alloc.RetirePoolRunner(ctx, runners[i].LeaseID); err != nil {
 			l.log.Error("could not claim an idle pool member for scale-down", "tier", l.tier,
 				"runner", runners[i].RunnerName, "error", err)
@@ -238,7 +273,135 @@ func (l *Listener) reconcilePool(ctx context.Context, desired int) error {
 		surplus--
 	}
 
+	// A SURPLUS RUNNER RETIRED covered a kept assignment as idle, and may have been all
+	// that did (Codex review, 2026-12-02).
+	if attempted {
+		l.refreshKept(ctx, cover, true)
+	}
+
 	return nil
+}
+
+// buyPoolMember buys and assigns the next pool member, or records why it bought none
+// and returns no lease.
+//
+// WHOSE TURN IT IS, asked before the purchase and not after: under fair the room a
+// finished job leaves belongs to the longest-waiting tier until its shape fits, and a
+// tier that bought first would have taken it (admissionQueue).
+//
+// AND OUT OF TURN WHEN THAT TAKES NOTHING FROM THE WAITERS AHEAD: the allocator buys
+// only while each of them could still be granted one lease of its own, in the
+// purchase's transaction (#346).
+//
+// AND OUT OF TURN, TAKING WHAT IT MUST, FOR A KEPT ASSIGNMENT ABOUT TO BE LOST TO
+// GITHUB'S PICKUP DEADLINE (#950), whenever the order is what refused it: the line, or
+// the waiters a purchase must leave room for.
+func (l *Listener) buyPoolMember(ctx context.Context, admission alloc.TierAdmission, cover keptCover,
+) (*alloc.Lease, dispatch.Job, error) {
+	var protect []string
+	if !l.order.mayBuy(l.tier, admission) {
+		protect = l.order.ahead(l.tier, admission)
+		if len(protect) == 0 {
+			var past []string
+			if waiter, _, held := l.order.heldBy(l.tier, admission); held {
+				past = []string{waiter}
+			}
+
+			return l.buyKeptOutOfTurn(ctx, cover, past, func() refusal { return l.orderRefusal(admission) })
+		}
+	}
+
+	if err := l.backPoolSlotLeaving(ctx, protect); err != nil {
+		return nil, dispatch.Job{}, err
+	}
+
+	lease, job, err := l.assignPoolSlot(ctx)
+	if err != nil || lease != nil {
+		return lease, job, err
+	}
+
+	refused := func() refusal { return l.roomRefusal(ctx, protect) }
+
+	// THE ORDER'S PART IN A REFUSAL is the waiters the purchase had to leave room for;
+	// with none, the allocator had no room for a purchase in turn, which a purchase out
+	// of turn, keeping off the same held hosts, would not find either.
+	if len(protect) == 0 {
+		l.refuse(refused(), true)
+
+		return nil, dispatch.Job{}, nil
+	}
+
+	return l.buyKeptOutOfTurn(ctx, cover, protect, refused)
+}
+
+// buyKeptOutOfTurn buys one pool member past the waiters in past, which the order
+// refused this tier for, when a kept assignment no runner of this tier will take has
+// waited KeptAssignmentUrgency: GitHub cancels it at five minutes however soon room
+// frees, and a runner must register well before then to be given it (ADR-048).
+// Otherwise, or when the allocator has no room either, it records why nothing was
+// bought.
+//
+// THE OLDEST DEBT FIRST: not past a waiter holding a kept assignment received no later
+// than this one, which a purchase out of turn would cost the room it has waited for at
+// least as long. Without that a tier whose backlog is older than two minutes went past
+// every waiter, and a wide shape waiting for a whole host never got one, its own
+// assignment cancelled every five minutes meanwhile (Opus review, 2026-12-02; #157).
+//
+// PAST THE LINE AND NOTHING ELSE: it leaves no waiter a lease, and the allocator's
+// escrow still applies the ceiling, the tier's cap, its target's share, the floors and
+// the seal, in its one transaction. UNDER HOLD A HELD HOST STILL ONLY EMPTIES: the
+// purchase keeps off it, because what runs there is what bounds its waiter's wait
+// (#527), and every other host is open to the purchase anyway. ONE LEASE A KEPT
+// ASSIGNMENT: the lease bought is a runner bound to no job, which covers it
+// (uncoveredKept).
+func (l *Listener) buyKeptOutOfTurn(ctx context.Context, cover keptCover, past []string,
+	refused func() refusal,
+) (*alloc.Lease, dispatch.Job, error) {
+	urgent, ok := l.urgentKept(cover)
+	if l.isDraining() || l.isQuiesced() || !ok {
+		l.refuse(refused(), true)
+
+		return nil, dispatch.Job{}, nil
+	}
+
+	if owed := l.order.owesLonger(past, urgent.ReceivedAt); owed != "" {
+		l.refuse(refused(), true)
+		l.log.Debug("not buying ahead of a waiter that has owed a runner at least as long",
+			"tier", l.tier, "waiter", owed, "job", urgent.JobID)
+
+		return nil, dispatch.Job{}, nil
+	}
+
+	// ESCROW ALREADY HELD IS TAKEN FIRST, as backPoolSlot takes it.
+	l.mu.Lock()
+	ready := len(l.acquiring) > 0 || len(l.held) > 0
+	l.mu.Unlock()
+
+	if !ready {
+		if err := l.refillEscrowAs(ctx, l.capacity()+1, 1, func() alloc.Purchase {
+			return l.order.purchaseFor(l.tier, nil)
+		}); err != nil {
+			return nil, dispatch.Job{}, err
+		}
+	}
+
+	lease, job, err := l.assignPoolSlot(ctx)
+	if err != nil {
+		return nil, dispatch.Job{}, err
+	}
+
+	if lease == nil {
+		l.refuse(l.roomRefusal(ctx, nil), true)
+
+		return nil, dispatch.Job{}, nil
+	}
+
+	l.timings.keptBoughtOutOfTurn(l.tier)
+	l.log.Info("bought a runner ahead of the admission order for an assignment GitHub cancels unless "+
+		"a runner takes it soon", "tier", l.tier, "lease", lease.ID, "job", urgent.JobID, "past", past,
+		"kept_for", l.clock().Sub(urgent.ReceivedAt).Round(time.Second))
+
+	return lease, job, nil
 }
 
 // recountDemand counts again what this tier still wants after its runners
@@ -375,8 +538,10 @@ func (l *Listener) backAssignment(ctx context.Context, requestID int64) error {
 	// THIS PATH ASKS THE ORDER TOO. On GitHub.com a job arrives as an assignment
 	// rather than an offer, so a stream of small direct assignments took every
 	// fragment of room the longest-waiting tier was accumulating and fairness
-	// protected only the pool path (#157). The assignment is not acquired here:
-	// billet declines it and GitHub reassigns it after its pickup deadline.
+	// protected only the pool path (#157). An assignment refused here is still
+	// kept (keepAssignments): a later reconciliation buys its runner in its tier's
+	// turn, or ahead of it once it is about to be lost to GitHub's pickup deadline
+	// (buyKeptOutOfTurn, #950).
 	//
 	// AND WHATEVER REFUSES IT IS RECORDED for the decline that follows, which
 	// otherwise could not say whether the order or the allocator refused (#248).

@@ -218,3 +218,56 @@ func TestTheLabelRefusalNamesTheEscapeHatch(t *testing.T) {
 			"reads as unremovable: %v", err)
 	}
 }
+
+// THE DESCRIBED SET IS DELETED, OR NOTHING IS: a set of that name found with another id
+// than the one shown and confirmed is refused, with no DELETE sent, since what was
+// confirmed was another set and its kept assignments are forgotten by that id (#950).
+func TestADescribedScaleSetIsDeletedOnlyByTheIDShown(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		shown   int
+		deletes bool
+	}{
+		{"the set shown", 7, true},
+		{"a set that took its name since", 9, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			fake := newFakeActions(t, func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case strings.Contains(r.URL.Path, "runnergroups"):
+					writeJSON(t, w, listJSON(map[string]any{"id": 1, "name": "billet"}))
+				case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "runnerscalesets"):
+					writeJSON(t, w, listJSON(scaleSetJSON(7, "billet-4vcpu", "self-hosted")))
+				case r.Method == http.MethodDelete:
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					t.Errorf("unexpected call %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			})
+
+			client, err := New(fake.config(t), nil)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+
+			deleted, err := client.DeleteDescribedScaleSet(t.Context(), "billet-4vcpu", "billet",
+				[]string{"billet-4vcpu", "self-hosted"}, false, c.shown)
+
+			sent := 0
+			for _, call := range fake.calls("runnerscalesets") {
+				if call.Method == http.MethodDelete {
+					sent++
+				}
+			}
+
+			switch {
+			case c.deletes && (err != nil || !deleted || sent != 1):
+				t.Fatalf("deleting the set shown: deleted %v, %v, %d DELETE(s) sent", deleted, err, sent)
+			case !c.deletes && (err == nil || !strings.Contains(err.Error(), "not the id 9") || deleted || sent != 0):
+				t.Fatalf("deleting a set shown as 9 that is now 7: deleted %v, %v, %d DELETE(s) sent", deleted, err,
+					sent)
+			}
+		})
+	}
+}

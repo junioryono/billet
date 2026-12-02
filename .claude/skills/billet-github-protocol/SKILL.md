@@ -18,6 +18,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **The scale-set client is the answer to most protocol questions, and usually the only one.**
 - **A message session is single-holder, GitHub will not hand it over, and eight runs bracketed the wait between 60 and 92 seconds.**
 - **An unacknowledged message IS redelivered to a new session, and that is measured rather than assumed.**
+- **An assignment is the scale set's, not the session's: its five minutes run through a session closed, a session abandoned and the scale set deleted, and nothing billet can call ends them early (U9, 2026-12-02).**
 - **The message lifecycle is idempotent on billet's durable scheduler id.**
 - **A scale-set runner is a pool member, not the job that caused scale-up.**
 - **JIT registrations are single-use and cannot update themselves.**

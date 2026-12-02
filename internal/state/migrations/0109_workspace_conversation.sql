@@ -1,4 +1,4 @@
--- migration 108: workspace_conversation
+-- migration 109: workspace_conversation
 --
 -- A WORKSPACE'S AGENT IS STARTED ON A CONVERSATION BILLET CHOSE (#1037). Every create
 -- records a conversation: a lower-case UUID billet made, which the workspace's agent

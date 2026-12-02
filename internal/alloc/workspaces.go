@@ -276,7 +276,7 @@ func (a *Allocator) createWorkspaceTx(ctx context.Context, tx *sql.Tx, req Creat
 
 		// ONE OPEN WORKSPACE OF AN OWNER HOLDS A CONVERSATION, decided in the transaction
 		// that records the new one, so two creates cannot both take it; the index
-		// migration 108 made refuses whatever this check could miss.
+		// migration 109 made refuses whatever this check could miss.
 		if err := conversationFreeTx(ctx, q, req.OwnerID, req.Conversation); err != nil {
 			return err
 		}

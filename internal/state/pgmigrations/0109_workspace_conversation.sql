@@ -1,6 +1,6 @@
--- migration 108: workspace_conversation
+-- migration 109: workspace_conversation
 --
--- The twin of internal/state/migrations/0108_workspace_conversation.sql; the reasoning is there.
+-- The twin of internal/state/migrations/0109_workspace_conversation.sql; the reasoning is there.
 
 -- +billet:statement
 ALTER TABLE workspaces ADD COLUMN conversation text NOT NULL DEFAULT '';

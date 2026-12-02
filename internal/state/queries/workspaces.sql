@@ -125,7 +125,7 @@ UPDATE workspaces SET checkout_branch = @checkout_branch
 UPDATE workspaces SET conversation_home = @conversation_home WHERE id = @id AND conversation_home = '';
 
 -- name: ListOpenWorkspacesOfConversation :many
--- One person's open workspaces on a conversation, by the partial index migration 108
+-- One person's open workspaces on a conversation, by the partial index migration 109
 -- made: the ones that may still have an agent on it (#1037).
 SELECT id, name, state FROM workspaces
  WHERE owner_id = @owner_id AND conversation = @conversation AND conversation <> ''

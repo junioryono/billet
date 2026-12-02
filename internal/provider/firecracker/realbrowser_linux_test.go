@@ -45,6 +45,32 @@ import (
 // BILLET_TEST_GOLDEN_IMAGE carries the engine and Chrome. BILLET_TEST_BROWSER_RUNS restores that many sessions one after
 // another from the one golden (default 3), each timed.
 func TestRealFirecrackerRunsABrowserSession(t *testing.T) {
+	env, pool := requireRealBrowserHost(t)
+
+	runs := 3
+	if raw := os.Getenv("BILLET_TEST_BROWSER_RUNS"); raw != "" {
+		if _, err := fmt.Sscanf(raw, "%d", &runs); err != nil || runs < 1 || runs > 10 {
+			t.Fatalf("BILLET_TEST_BROWSER_RUNS=%q is not 1 to 10", raw)
+		}
+	}
+
+	p, snapshot, evidence := newRealBrowserGolden(t.Context(), t, env, pool, "selftest-browser-")
+
+	for run := range runs {
+		// A RUN THAT FAILED MAY HAVE LEFT ITS SESSION UNSETTLED: no other restores beside it.
+		if !t.Run(fmt.Sprintf("session %d", run+1), func(t *testing.T) {
+			runRealBrowserSession(t, p, env, snapshot, evidence)
+		}) {
+			break
+		}
+	}
+}
+
+// requireRealBrowserHost is requireRealHost's host, and the range a session's veth is
+// drawn from, once the environment says its golden image carries the browser engine.
+func requireRealBrowserHost(t *testing.T) (realHost, string) {
+	t.Helper()
+
 	env := requireRealHost(t)
 
 	pool := os.Getenv("BILLET_TEST_WORKSPACE_NETWORK")
@@ -56,12 +82,31 @@ func TestRealFirecrackerRunsABrowserSession(t *testing.T) {
 		t.Skip("set BILLET_TEST_BROWSER_IMAGE=1 when BILLET_TEST_GOLDEN_IMAGE carries the browser engine and Chrome")
 	}
 
-	runs := 3
-	if raw := os.Getenv("BILLET_TEST_BROWSER_RUNS"); raw != "" {
-		if _, err := fmt.Sscanf(raw, "%d", &runs); err != nil || runs < 1 || runs > 10 {
-			t.Fatalf("BILLET_TEST_BROWSER_RUNS=%q is not 1 to 10", raw)
-		}
+	// A HOST A PRODUCTION NODE SHARES IS HELD FOR THE RUN BY ITS OPERATOR, never by this
+	// test: a session's restore rewrites the host's workspace rules for the test's range,
+	// and while its veth is on the host a production node that restarts (an upgrade's
+	// rollback included) refuses to start. No lock a test takes reaches either.
+	if os.Getenv("BILLET_TEST_HOST_HELD") != "1" {
+		t.Skip("set BILLET_TEST_HOST_HELD=1 once no workspace may start on this host and no node on it may " +
+			"restart or upgrade until the test ends")
 	}
+
+	// A HOST RUNNING A WORKSPACE IS SKIPPED BEFORE ANYTHING ELSE IS ASKED OF IT, and asked
+	// again just before the host is touched.
+	requireNoWorkspaces(t)
+
+	return env, pool
+}
+
+// newRealBrowserGolden is a provider whose sessions draw their veths from pool, their
+// egress watched by a host of the test's own, and a browser golden it built and captured
+// from env's image as a snapshot named with prefix. The host's workspace tables are held
+// as they stood, and the golden's builder, snapshot and system disk removed, at the test's
+// end.
+func newRealBrowserGolden(ctx context.Context, t *testing.T, env realHost, pool, prefix string) (*Provider, string,
+	provider.SnapshotEvidence,
+) {
+	t.Helper()
 
 	// BEFORE THE HOST IS TOUCHED: a restore would make a running workspace's host rules again.
 	requireNoWorkspaces(t)
@@ -71,7 +116,7 @@ func TestRealFirecrackerRunsABrowserSession(t *testing.T) {
 
 	host := egress.NewHost(t.TempDir(), slog.Default(), egress.WithFirstMark(0xff00))
 	t.Cleanup(host.Close)
-	host.Prepare(t.Context())
+	host.Prepare(ctx)
 
 	if err := host.Ready(); err != nil {
 		t.Fatalf("this host cannot watch a session's egress: %v", err)
@@ -83,17 +128,23 @@ func TestRealFirecrackerRunsABrowserSession(t *testing.T) {
 	}
 
 	builder := provider.InstanceName(env.lease)
-	snapshot := "selftest-browser-" + env.lease[:12]
+	snapshot := prefix + env.lease[:12]
 	published := filepath.Join(p.snapshotsDir(), snapshot)
 
 	t.Cleanup(func() {
-		if err := env.disk.removeGolden(context.WithoutCancel(t.Context()), goldenDiskPrefix+env.lease); err != nil {
+		ctx, cancel := teardownContext(t)
+		defer cancel()
+
+		if err := env.disk.removeGolden(ctx, goldenDiskPrefix+env.lease); err != nil {
 			t.Errorf("remove the golden's system disk: %v", err)
 		}
 	})
 	keepWorkspaceTables(t)
 	t.Cleanup(func() {
-		if _, err := p.Destroy(context.WithoutCancel(t.Context()), builder); err != nil {
+		ctx, cancel := teardownContext(t)
+		defer cancel()
+
+		if _, err := p.Destroy(ctx, builder); err != nil {
 			t.Errorf("cleanup the builder: %v", err)
 		}
 	})
@@ -105,25 +156,21 @@ func TestRealFirecrackerRunsABrowserSession(t *testing.T) {
 
 	built := time.Now()
 
-	if _, err := p.Launch(t.Context(), provider.Spec{
+	if _, err := p.Launch(ctx, provider.Spec{
 		Name: builder, Image: env.image, VCPU: 2, Memory: 4 * config.GiB,
 		Trust: provider.TrustTrusted, Workload: provider.WorkloadGoldenBuild,
 	}); err != nil {
 		t.Fatalf("Launch the builder: %v", err)
 	}
 
-	evidence, err := p.Capture(t.Context(), builder, snapshot, "browser:selftest")
+	evidence, err := p.Capture(ctx, builder, snapshot, "browser:selftest")
 	if err != nil {
 		t.Fatalf("Capture the golden: %v", err)
 	}
 
 	t.Logf("the browser golden was built and captured in %s", time.Since(built).Round(time.Millisecond))
 
-	for run := range runs {
-		t.Run(fmt.Sprintf("session %d", run+1), func(t *testing.T) {
-			runRealBrowserSession(t, p, env, snapshot, evidence)
-		})
-	}
+	return p, snapshot, evidence
 }
 
 // runRealBrowserSession restores one browser session from the golden, starts its browser
@@ -144,7 +191,10 @@ func runRealBrowserSession(t *testing.T, p *Provider, env realHost, snapshot str
 			return
 		}
 
-		if _, err := p.Destroy(context.WithoutCancel(t.Context()), name); err != nil {
+		ctx, cancel := teardownContext(t)
+		defer cancel()
+
+		if err := settleRealSession(ctx, p, name); err != nil {
 			t.Errorf("cleanup the session %s: %v", name, err)
 		}
 	})
@@ -176,7 +226,7 @@ func runRealBrowserSession(t *testing.T, p *Provider, env realHost, snapshot str
 
 	var started guestbrowser.Started
 
-	listening := realEngineCall(t, p, name, session, func(conn net.Conn) error {
+	listening := realEngineCall(t.Context(), t, p, name, session, func(conn net.Conn) error {
 		var err error
 		started, err = guestbrowser.StartLearning(t.Context(), conn, chosen, nil, 0)
 
@@ -267,31 +317,32 @@ func runRealBrowserSession(t *testing.T, p *Provider, env realHost, snapshot str
 
 	_ = conn.Close()
 
-	// DESTROYED, AND GONE.
-	teardown, err := p.Destroy(t.Context(), name)
-	if err != nil || teardown != provider.TeardownStopped {
-		t.Fatalf("Destroy = %v, %v, want it stopped", teardown, err)
+	// DESTROYED, AND GONE, ITS RULES WITH IT, within its own bound.
+	settle, cancelSettle := teardownContext(t)
+	defer cancelSettle()
+
+	if err := settleRealSession(settle, p, name); err != nil {
+		t.Fatal(err)
 	}
 
 	destroyed = true
-
-	if _, found, err := p.Find(t.Context(), name); err != nil || found {
-		t.Errorf("the destroyed session is found %t (%v)", found, err)
-	}
 }
 
 // realEngineCall runs call on a connection to the session's engine on its control port,
-// asking again while nothing listens there, within two minutes, and answers when it first
-// listened.
-func realEngineCall(t *testing.T, p *Provider, name, session string, call func(net.Conn) error) time.Time {
+// asking again while nothing listens there, within two minutes and within ctx, and
+// answers when it first listened.
+func realEngineCall(ctx context.Context, t *testing.T, p *Provider, name, session string,
+	call func(net.Conn) error,
+) time.Time {
 	t.Helper()
 
 	port := guestbrowser.ControlPort
 
-	deadline := time.Now().Add(2 * time.Minute)
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
 
 	for {
-		stream, err := p.DialBrowser(t.Context(), name, session, port)
+		stream, err := p.DialBrowser(ctx, name, session, port)
 		if err == nil {
 			listened := time.Now()
 
@@ -310,11 +361,14 @@ func realEngineCall(t *testing.T, p *Provider, name, session string, call func(n
 			return listened
 		}
 
-		if !errors.Is(err, provider.ErrNoGuestListener) || time.Now().After(deadline) {
+		if !errors.Is(err, provider.ErrNoGuestListener) || ctx.Err() != nil {
 			t.Fatalf("reach the engine on port %d: %v", port, err)
 		}
 
-		time.Sleep(100 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+		case <-time.After(100 * time.Millisecond):
+		}
 	}
 }
 
@@ -495,4 +549,12 @@ func (c *cdpClient) readFrame() ([]byte, error) {
 			return message, nil
 		}
 	}
+}
+
+// teardownContext bounds one step of a real test's teardown, outliving the test's own
+// context: a step that stalls is said, and the steps after it still run.
+func teardownContext(t *testing.T) (context.Context, context.CancelFunc) {
+	t.Helper()
+
+	return context.WithTimeout(context.WithoutCancel(t.Context()), 3*time.Minute)
 }
