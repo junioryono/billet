@@ -284,95 +284,178 @@ func ledgerAt78(t *testing.T) string {
 // AN OPEN THROUGH A VERSION STOPS THERE, and the next open applies what is left
 // and says so (#1130). The ledger it leaves records exactly the versions up to
 // the bound, so a later open's report is {bound, newest}.
+//
+// SEVERAL BOUNDS, so an option that answered every bound with the newest but one
+// would fail, and the first move compared whole, so one reported as not known to
+// have committed would fail too.
 func TestAnOpenThroughAVersionStopsThere(t *testing.T) {
 	t.Parallel()
 
-	dir := t.TempDir()
-	behind := LatestSchemaVersion() - 1
+	latest := LatestSchemaVersion()
 
-	db, err := Open(t.Context(), dir, WithSchemaThrough(behind))
-	if err != nil {
-		t.Fatalf("Open through version %d: %v", behind, err)
-	}
+	for _, bound := range []int{1, latest / 2, latest - 1} {
+		t.Run(fmt.Sprint(bound), func(t *testing.T) {
+			t.Parallel()
 
-	applied, err := readAppliedMigrations(t.Context(), ReadQueries(db.Reader()))
-	if err != nil {
-		t.Fatalf("read schema_migrations: %v", err)
-	}
+			dir := t.TempDir()
 
-	if moved, ok := errors.AsType[*SchemaMoved](db.UnclaimedMove()); !ok || moved.From != 0 || moved.To != behind {
-		t.Errorf("the open through %d reports %v, want {0, %d}", behind, db.UnclaimedMove(), behind)
-	}
+			db, err := Open(t.Context(), dir, WithSchemaThrough(bound))
+			if err != nil {
+				t.Fatalf("Open through version %d: %v", bound, err)
+			}
 
-	if err := db.Close(); err != nil {
-		t.Fatalf("close: %v", err)
-	}
+			applied, err := readAppliedMigrations(t.Context(), ReadQueries(db.Reader()))
+			if err != nil {
+				t.Fatalf("read schema_migrations: %v", err)
+			}
 
-	if len(applied) != behind {
-		t.Errorf("the open through %d recorded %d migrations", behind, len(applied))
-	}
+			if moved, ok := errors.AsType[*SchemaMoved](db.UnclaimedMove()); !ok ||
+				*moved != (SchemaMoved{From: 0, To: bound}) {
+				t.Errorf("the open through %d reports %v, want {0, %d}", bound, db.UnclaimedMove(), bound)
+			}
 
-	for v := 1; v <= behind; v++ {
-		if _, ok := applied[v]; !ok {
-			t.Errorf("migration %d is not recorded", v)
-		}
-	}
+			if err := db.Close(); err != nil {
+				t.Fatalf("close: %v", err)
+			}
 
-	if _, ok := applied[behind+1]; ok {
-		t.Errorf("migration %d was applied past the bound", behind+1)
-	}
+			if len(applied) != bound {
+				t.Errorf("the open through %d recorded %d migrations", bound, len(applied))
+			}
 
-	again, err := Open(t.Context(), dir)
-	if err != nil {
-		t.Fatalf("reopen: %v", err)
-	}
+			for v := 1; v <= bound; v++ {
+				if _, ok := applied[v]; !ok {
+					t.Errorf("migration %d is not recorded", v)
+				}
+			}
 
-	t.Cleanup(func() { _ = again.Close() })
+			again, err := Open(t.Context(), dir)
+			if err != nil {
+				t.Fatalf("reopen: %v", err)
+			}
 
-	moved, ok := errors.AsType[*SchemaMoved](again.UnclaimedMove())
-	if !ok || moved.From != behind || moved.To != LatestSchemaVersion() || moved.Unknown {
-		t.Errorf("the open after one through %d reports %v, want {%d, %d}", behind, again.UnclaimedMove(),
-			behind, LatestSchemaVersion())
+			t.Cleanup(func() { _ = again.Close() })
+
+			if moved, ok := errors.AsType[*SchemaMoved](again.UnclaimedMove()); !ok ||
+				*moved != (SchemaMoved{From: bound, To: latest}) {
+				t.Errorf("the open after one through %d reports %v, want {%d, %d}", bound,
+					again.UnclaimedMove(), bound, latest)
+			}
+		})
 	}
 }
 
 // AND A BOUNDED OPEN STILL VERIFIES WHAT IT FINDS: a ledger past the bound whose
 // newest migration was recorded with other SQL is refused, as an open without
-// the bound refuses it.
+// the bound refuses it, and so is one where an unrecorded version lies between
+// the bound and that record, which a bounded open that stopped at the first
+// version past the bound would never reach. And not only the newest record, and
+// not only a checksum's shape: an earlier record past a gap carrying the newest
+// one's valid checksum is refused by name.
 func TestAnOpenThroughAVersionVerifiesWhatIsPastIt(t *testing.T) {
 	t.Parallel()
 
-	dir := t.TempDir()
 	latest := LatestSchemaVersion()
 
-	db, err := Open(t.Context(), dir)
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
+	for name, c := range map[string]struct {
+		bound   int
+		dropped []int
+		// edited is the version recorded with other SQL, and copied the version
+		// whose own, valid checksum it is given, or zero for a made-up one.
+		edited, copied int
+	}{
+		"contiguous": {bound: latest - 1, edited: latest},
+		"past a gap": {bound: latest - 2, dropped: []int{latest - 1}, edited: latest},
+		"an earlier record past a gap, with another's checksum": {
+			bound: latest - 3, dropped: []int{latest - 2}, edited: latest - 1, copied: latest,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-	if err := db.Tx(t.Context(), func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(t.Context(), `UPDATE schema_migrations SET checksum = 'edited' WHERE version = ?`,
-			latest)
+			dir := t.TempDir()
 
-		return err
-	}); err != nil {
-		t.Fatalf("record migration %d with other SQL: %v", latest, err)
-	}
+			db, err := Open(t.Context(), dir)
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
 
-	if err := db.Close(); err != nil {
-		t.Fatalf("close: %v", err)
-	}
+			if err := db.Tx(t.Context(), func(tx *sql.Tx) error {
+				for _, v := range c.dropped {
+					if _, err := tx.ExecContext(t.Context(), `DELETE FROM schema_migrations WHERE version = ?`,
+						v); err != nil {
+						return err
+					}
+				}
 
-	bounded, err := Open(t.Context(), dir, WithSchemaThrough(latest-1))
-	if err == nil {
-		_ = bounded.Close()
+				return nil
+			}); err != nil {
+				t.Fatalf("drop the gap's records: %v", err)
+			}
 
-		t.Fatalf("an open through %d accepted a ledger whose migration %d was recorded with other SQL",
-			latest-1, latest)
-	}
+			if err := db.Close(); err != nil {
+				t.Fatalf("close: %v", err)
+			}
 
-	if !strings.Contains(err.Error(), "applied with different SQL") {
-		t.Fatalf("the bounded open's refusal = %v, want the checksum's", err)
+			// FIRST WITH THE RECORD AS IT WAS WRITTEN, so a bounded open that
+			// refused every record past its bound would fail here: it is
+			// accepted, nothing moves, and the gap stays a gap.
+			intact, err := Open(t.Context(), dir, WithSchemaThrough(c.bound))
+			if err != nil {
+				t.Fatalf("an open through %d refused a ledger whose records are as written: %v", c.bound, err)
+			}
+
+			applied, err := readAppliedMigrations(t.Context(), ReadQueries(intact.Reader()))
+			if err != nil {
+				t.Fatalf("read schema_migrations: %v", err)
+			}
+
+			if moved := intact.UnclaimedMove(); moved != nil {
+				t.Errorf("an open through %d over a ledger past it reports %v, want no move", c.bound, moved)
+			}
+
+			for v := c.edited; v <= latest; v++ {
+				if _, ok := applied[v]; !ok {
+					t.Errorf("migration %d's record is gone after an open through %d", v, c.bound)
+				}
+			}
+
+			for _, v := range c.dropped {
+				if _, ok := applied[v]; ok {
+					t.Errorf("an open through %d applied migration %d, past its bound", c.bound, v)
+				}
+			}
+
+			checksum := "edited"
+			if c.copied != 0 {
+				checksum = applied[c.copied].checksum
+			}
+
+			if err := intact.Tx(t.Context(), func(tx *sql.Tx) error {
+				_, err := tx.ExecContext(t.Context(),
+					`UPDATE schema_migrations SET checksum = ? WHERE version = ?`, checksum, c.edited)
+
+				return err
+			}); err != nil {
+				t.Fatalf("record migration %d with other SQL: %v", c.edited, err)
+			}
+
+			if err := intact.Close(); err != nil {
+				t.Fatalf("close: %v", err)
+			}
+
+			bounded, err := Open(t.Context(), dir, WithSchemaThrough(c.bound))
+			if err == nil {
+				_ = bounded.Close()
+
+				t.Fatalf("an open through %d accepted a ledger whose migration %d was recorded with "+
+					"other SQL", c.bound, c.edited)
+			}
+
+			if !strings.Contains(err.Error(), fmt.Sprintf("migration %d ", c.edited)) ||
+				!strings.Contains(err.Error(), "applied with different SQL") {
+				t.Fatalf("the bounded open's refusal = %v, want migration %d's checksum", err, c.edited)
+			}
+		})
 	}
 }
 
@@ -423,7 +506,7 @@ func TestAMigrationReportsWhatItMoved(t *testing.T) {
 
 	db := &DB{w: w, backend: newSQLiteBackend(dir)}
 
-	moved, err := db.migrate(t.Context())
+	moved, err := db.migrate(t.Context(), openMode{})
 	if err != nil {
 		t.Fatalf("migrate the rewound ledger: %v", err)
 	}
@@ -433,7 +516,7 @@ func TestAMigrationReportsWhatItMoved(t *testing.T) {
 		t.Fatalf("migrating a ledger one version behind reported %+v, want %+v", moved, want)
 	}
 
-	if moved, err := db.migrate(t.Context()); err != nil || moved != nil {
+	if moved, err := db.migrate(t.Context(), openMode{}); err != nil || moved != nil {
 		t.Errorf("migrating a current ledger reported (%+v, %v), want nothing moved", moved, err)
 	}
 }
@@ -524,7 +607,7 @@ func TestAMigrationWhoseCommitWasNotAnsweredIsReportedAsUnknown(t *testing.T) {
 
 	db := &DB{w: w, backend: newSQLiteBackend(dir)}
 
-	moved, err := db.migrate(t.Context())
+	moved, err := db.migrate(t.Context(), openMode{})
 	if !errors.Is(err, errReplyLost) {
 		t.Fatalf("a commit whose reply was lost reported %v", err)
 	}
@@ -606,7 +689,7 @@ func TestAMigrationStoppedBeforeItsCommitMovedNothing(t *testing.T) {
 
 	db := &DB{w: w, backend: newSQLiteBackend(dir)}
 
-	moved, err := db.migrate(ctx)
+	moved, err := db.migrate(ctx, openMode{})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("a migration stopped before its commit reported %v", err)
 	}

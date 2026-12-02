@@ -93,10 +93,6 @@ type DB struct {
 	// at promotion takes for itself and its timeout names. See budget.
 	startupBudget time.Duration
 
-	// schemaThrough is the newest migration this handle applies, zero meaning
-	// every one this binary has. See WithSchemaThrough.
-	schemaThrough int
-
 	// admin marks a handle belonging to a ONE-SHOT OPERATOR COMMAND, whether or
 	// not it managed to take the directory lock. It decides how patient the
 	// handle is: a command has a person waiting on it and gives up, a control
@@ -490,7 +486,6 @@ func openDir(
 		runningRelease:    mode.release,
 		recordsRelease:    mode.records(),
 		startupBudget:     mode.budget(),
-		schemaThrough:     mode.schemaThrough,
 		fencedCh:          make(chan struct{}),
 	}
 
@@ -685,7 +680,7 @@ func openDir(
 	// WHAT THE MIGRATION MOVED IS JOINED TO EVERY FAILURE BELOW IT. A process
 	// that cannot open has still left the ledger on the newer schema, which an
 	// older billet now refuses, and saying only that it failed would hide that.
-	moved, err := db.migrate(startupCtx)
+	moved, err := db.migrate(startupCtx, mode)
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("migrate state db: %w", err), moved.orNil(), db.Close())
 	}
@@ -766,7 +761,12 @@ func WithStartupBudget(d time.Duration) OpenOption {
 // missed (#1130). Of the non-test files, only internal/state/ledgertest may
 // pass it, which TestOnlyTheTestLedgerMigratesShortOfTheSchema holds, so no
 // billet process can leave a production ledger behind the binary serving it.
-// An open with it still verifies the checksum of every migration it finds.
+//
+// It bounds the open's own migration and nothing after it: a promotion migrates
+// the handle to the newest schema whatever the open was given. A version of
+// zero, a negative one or one past the newest applies every migration, and a
+// ledger already past the bound is not rewound; the open still verifies the
+// checksum of every migration it finds, past the bound included.
 func WithSchemaThrough(version int) OpenOption {
 	return func(m *openMode) { m.schemaThrough = version }
 }
@@ -2044,7 +2044,13 @@ func readAppliedMigrations(ctx context.Context, q ReadOps) (map[int]appliedMigra
 // or, beside an error, one whose COMMIT was sent and not answered. The caller
 // joins it to any failure after this, so a process that gives up says what it
 // left behind.
-func (db *DB) migrate(ctx context.Context) (*SchemaMoved, error) {
+//
+// mode is the open's, whose schemaThrough, when positive, applies no migration
+// past that version (WithSchemaThrough). THE MODE AND NOT A NUMBER, so the bound
+// can only arrive through the option the structural guard confines; a standby's
+// promotion passes an empty mode and migrates to the newest schema whatever its
+// open was given.
+func (db *DB) migrate(ctx context.Context, mode openMode) (*SchemaMoved, error) {
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
 
@@ -2108,12 +2114,11 @@ func (db *DB) migrate(ctx context.Context) (*SchemaMoved, error) {
 				continue
 			}
 
-			// AFTER THE CHECKSUM, so a bounded open still verifies what is already
-			// applied; the timeline is in version order, so nothing after the first
-			// unapplied version past the bound is applied either. See
-			// WithSchemaThrough.
-			if db.schemaThrough > 0 && m.Version > db.schemaThrough {
-				break
+			// AFTER THE CHECKSUM, and SKIPPED RATHER THAN STOPPED AT, so a bounded
+			// open still verifies every migration it finds, a recorded one past a
+			// gap above the bound included. See WithSchemaThrough.
+			if mode.schemaThrough > 0 && m.Version > mode.schemaThrough {
+				continue
 			}
 			// THE ONE PLACE THIS PACKAGE STILL EXECUTES SQL IT DID NOT NAME, and it
 			// cannot be otherwise: these are the published statement bytes, read from

@@ -74,6 +74,9 @@ const (
 	SyncTooLarge SyncFailure = "too-large"
 	// SyncNotTargets is a value its declaration's target does not hold.
 	SyncNotTargets SyncFailure = "target"
+	// SyncHoldsToken is a value that holds its source's own token, which would deliver
+	// the bearer that reads the vault into every workspace receiving the secret.
+	SyncHoldsToken SyncFailure = "holds-token"
 )
 
 // FailedSync is a sync that could not read every value: the revision of the source
@@ -119,6 +122,8 @@ func (f FailedSync) words() (string, error) {
 		return "a value is past the bound billet reads" + of, nil
 	case SyncNotTargets:
 		return "a value is not one its target holds" + of, nil
+	case SyncHoldsToken:
+		return "a value holds its source's own token" + of, nil
 	}
 
 	// NOTHING A CALLER WROTE IS QUOTED: an unknown reason could carry anything.
@@ -475,15 +480,32 @@ type SourceSnapshot struct {
 func (a *Allocator) ReadSourceForSync(ctx context.Context, id string) (SourceSnapshot, error) {
 	var out SourceSnapshot
 
-	// A READ, which on PostgreSQL may see the source and its declarations at two
-	// moments: RecordSync reads them again inside its write and refuses a sync that
-	// does not match, so a torn read here is never recorded.
+	// A READ, which on PostgreSQL sees each statement at its own moment: the source is
+	// read again after its declarations, and a revision that moved between the two
+	// refuses the snapshot, since every change of the token or of a declaration naming
+	// the source moves it. A vault is never read with a token and references that did
+	// not stand together. RecordSync reads them again inside its write as well.
 	err := a.db.View(ctx, func(tx querier) error {
+		q := state.ReadQueries(tx)
+
 		var err error
 
-		out, err = sourceSnapshotTx(ctx, state.ReadQueries(tx), id)
+		out, err = sourceSnapshotTx(ctx, q, id)
+		if err != nil {
+			return err
+		}
 
-		return err
+		again, err := q.ReadWorkspaceSecretSource(ctx, id)
+		if err != nil {
+			return fmt.Errorf("alloc: read source %s again: %w", id, err)
+		}
+
+		if again.Revision != out.Source.Revision {
+			return fmt.Errorf("%w: source %s moved from revision %d to %d while it was read", ErrSourceMoved,
+				out.Source.Name, out.Source.Revision, again.Revision)
+		}
+
+		return nil
 	})
 
 	return out, err

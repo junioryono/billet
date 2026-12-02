@@ -3217,8 +3217,13 @@
       }
     },
     "securitySchemes": {
+      "applicationKey": {
+        "description": "an application's key (bak_...), sent as a bearer token, which acts for that application within the scopes it carries, on an application's routes only; a person's routes refuse it",
+        "scheme": "bearer",
+        "type": "http"
+      },
       "bearer": {
-        "description": "a token from an OpenID Connect issuer the control plane is configured to trust, one its own authorisation server minted for /api/v1 (bat_...), which acts on its person's own workspaces only, or an application's key (bak_...), which acts for that application within the scopes it carries",
+        "description": "a person's token: one from an OpenID Connect issuer the control plane is configured to trust, or one its own authorisation server minted for /api/v1 (bat_...), which acts on its person's own workspaces only",
         "scheme": "bearer",
         "type": "http"
       },
@@ -3304,7 +3309,7 @@
         },
         "security": [
           {
-            "bearer": []
+            "applicationKey": []
           }
         ],
         "summary": "The application whose key the request presented, its quotas, and that key"

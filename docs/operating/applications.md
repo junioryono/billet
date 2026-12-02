@@ -66,7 +66,7 @@ A revoked key is refused on its next request. What it is running (a browser sess
 
 ## Quotas
 
-Each application has three quotas: the browser contexts it may keep, the browser sessions it may hold at once (each counted until its compute is proved gone) and the sessions it may start in a minute. A new application takes `server.edge.applications.defaults`, and an operator changes one up to the ceilings:
+Each application has three quotas: the browser contexts it may keep, the browser sessions it may hold at once (each counted until its compute is proved gone) and the sessions it may start in a minute. A new application takes `server.edge.applications.defaults`, and an operator changes one up to the ceilings. A quota the change does not name is left as it is, even above a ceiling lowered since, and the command says so; name it to lower it:
 
 ```console
 $ billet applications quota backend --concurrent-sessions 50 --sessions-per-minute 120

@@ -8,7 +8,9 @@
       {
         "target": "",
         "name": "",
-        "value": ""
+        "value": {
+          "b": ""
+        }
       }
     ]
   }

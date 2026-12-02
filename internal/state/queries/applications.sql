@@ -24,11 +24,18 @@ SELECT application_id, name, owner_id, owner_login, owner_type, max_contexts, ma
  WHERE name = @name AND removed_at = '';
 
 -- name: ListApplications :many
--- Every application, standing ones first and each set newest first, bounded: what
--- `billet applications list` prints, so no number of removals hides one that stands.
+-- A page of the applications, standing ones first and each set newest first, so no
+-- number of removals hides one that stands: what `billet applications list` prints.
+-- The page begins after the cursor (#1113), a row's place in that order: whether
+-- it stands (0) or was removed (1), when it was made and its id. A first page
+-- passes a standing of -1, before every row.
 SELECT application_id, name, owner_id, owner_login, owner_type, max_contexts, max_concurrent_sessions,
        max_sessions_per_minute, created_at, created_by, removed_at, removed_by
   FROM applications
+ WHERE CASE WHEN removed_at = '' THEN 0 ELSE 1 END > CAST(@after_standing AS BIGINT)
+    OR (CASE WHEN removed_at = '' THEN 0 ELSE 1 END = CAST(@after_standing AS BIGINT)
+        AND (created_at < CAST(@after_created AS TEXT)
+             OR (created_at = CAST(@after_created AS TEXT) AND application_id < CAST(@after_id AS TEXT))))
  ORDER BY CASE WHEN removed_at = '' THEN 0 ELSE 1 END, created_at DESC, application_id DESC
  LIMIT CAST(@max_rows AS BIGINT);
 

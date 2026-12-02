@@ -262,6 +262,22 @@ func ReadAccount(ctx context.Context, base string, tokens TokenSource, login str
 	return readAccount(ctx, nil, orAPIBase(base), tokens, login)
 }
 
+// UnprovedAccount is an account GitHub named at a login whose installation could
+// not then say which account it serves: what was observed is kept for a caller
+// comparing several installations' reads (#1115), and is never a proof.
+type UnprovedAccount struct {
+	// ID is the account GitHub answered at the login.
+	ID  int64
+	Err error
+}
+
+func (e *UnprovedAccount) Error() string {
+	return fmt.Sprintf("github: GitHub names account %d at the login, and the installation could not prove it: %v",
+		e.ID, e.Err)
+}
+
+func (e *UnprovedAccount) Unwrap() error { return e.Err }
+
 // orAPIBase is base, or api.github.com for none.
 func orAPIBase(base string) string {
 	if base == "" {
@@ -309,7 +325,7 @@ func readAccount(ctx context.Context, client *http.Client, base string, tokens T
 	// another account would otherwise record the newcomer as the owner.
 	served, err := installationAccount(ctx, client, base, tok.Bearer())
 	if err != nil {
-		return Account{}, err
+		return Account{}, &UnprovedAccount{ID: account.ID, Err: err}
 	}
 	if served != account.ID {
 		return Account{}, fmt.Errorf("%w: GitHub names account %d at %s, and the installation serves account %d; "+

@@ -324,24 +324,47 @@ func cliEnv(out io.Writer, stdin io.Reader) cli.Env {
 }
 
 // A TOKEN OR A VALUE IS NEVER TYPED AT A TERMINAL, where it would be shown: standard
-// input that is one is refused before anything is read.
+// input that is not proved a pipe, a socket or a regular file is refused before
+// anything is read. A character device stands in for the terminal, as a terminal is
+// one; a directory is a file whose kind is neither.
 func TestASecretIsNeverTypedAtATerminal(t *testing.T) {
 	cfgPath := secretsHost(t)
 	mintKey(t, cfgPath)
 
 	id := declare(t, cfgPath, "--scope", "repository:7777", "--scope-name", "acme/api", "--env", "API_KEY")
 
-	tty, err := os.Open(filepath.Join(t.TempDir(), "."))
+	device, err := os.Open(os.DevNull)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	t.Cleanup(func() { _ = tty.Close() })
+	t.Cleanup(func() { _ = device.Close() })
 
-	was := isTerminal
-	isTerminal = func(f *os.File) bool { return f == tty }
+	dir, err := os.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	t.Cleanup(func() { isTerminal = was })
+	t.Cleanup(func() { _ = dir.Close() })
+
+	for _, tty := range []*os.File{device, dir} {
+		refusedFrom(t, cfgPath, id, tty)
+	}
+
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = pr.Close() })
+
+	if !fedInput(pr) || pw.Close() != nil {
+		t.Error("a pipe is not taken as standard input fed by something other than a person")
+	}
+}
+
+func refusedFrom(t *testing.T, cfgPath, id string, tty *os.File) {
+	t.Helper()
 
 	for name, args := range map[string][]string{
 		"a source's token": {"source", "add", "--config", cfgPath, "--scope", "repository:7777", "--name", "vault"},

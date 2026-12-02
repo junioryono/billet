@@ -331,6 +331,19 @@ func readSource(ctx context.Context, a *alloc.Allocator, ring sealing.Ring, r So
 
 		read++
 
+		// THE SOURCE'S OWN TOKEN IS NEVER A WORKSPACE'S VALUE: a reference to an item that
+		// holds a copy of it (a backup of the token) would otherwise seal the bearer that
+		// reads the vault for delivery into every workspace that receives the secret. The
+		// whole sync fails, its values kept, and the reason names the declaration.
+		bearer := tok.Reveal()
+		holdsToken := bearer != "" && bytes.Contains(raw, []byte(bearer))
+
+		if holdsToken {
+			clear(raw)
+
+			return fail(alloc.SyncHoldsToken, d.SecretID)
+		}
+
 		v := workspacesecret.NewValue(raw)
 		clear(raw)
 

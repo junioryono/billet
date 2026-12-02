@@ -1,11 +1,15 @@
 package app
 
 import (
+	"context"
 	"database/sql"
+	"strconv"
+	"sync/atomic"
 	"testing"
 
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/sealing"
 	"github.com/junioryono/billet/internal/workspacesecret"
 )
 
@@ -86,5 +90,62 @@ func TestAWorkspacesSecretsAreOpenedAndOneThatWillNotOpenIsLeftOut(t *testing.T)
 
 	if refused != 1 {
 		t.Errorf("the value that will not open was recorded refused %d times, want once", refused)
+	}
+}
+
+// countingService counts the unwraps a key service is asked for.
+type countingService struct {
+	sealing.KeyService
+
+	unwraps *atomic.Int32
+}
+
+func (c countingService) Unwrap(ctx context.Context, ref, wrapped string, binding map[string]string) (sealing.Key,
+	error,
+) {
+	c.unwraps.Add(1)
+
+	return c.KeyService.Unwrap(ctx, ref, wrapped, binding)
+}
+
+// A WORKSPACE'S UNION ASKS ITS KEY SERVICE ONCE FOR EACH DATA KEY, never once a value: a
+// service asked for every value of a large union would not answer within the open's
+// bound, and every start would wait.
+func TestAUnionAsksItsKeyServiceOnceForEachDataKey(t *testing.T) {
+	kms := withFakeKMS(t)
+
+	ctl, a, _, _, _ := controllerOnLedger(t, &config.WorkspacesConfig{GoldenImages: []string{"img"},
+		Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{}}}})
+	ws := runningWorkspace(t, ctl, a)
+
+	cfg := &config.Config{Server: &config.ServerConfig{IdentityDir: t.TempDir()}}
+	if _, _, err := MintKMSSealingKey(t.Context(), a, cfg.Server.IdentityDir, kmsDeployment, kmsKeyARN, "test",
+		nil); err != nil {
+		t.Fatalf("MintKMSSealingKey: %v", err)
+	}
+
+	ring := SealingRing(t.Context(), cfg, kmsDeployment, a)
+	scope := workspacesecret.Repository(ws.RepositoryID)
+
+	for i := range 6 {
+		s := declareSecret(t, a, alloc.DeclareSecretRequest{Scope: scope, ScopeName: ws.Repository,
+			Name: "KEY_" + strconv.Itoa(i)})
+
+		if _, err := SealSecretValue(t.Context(), a, ring, s.ID, workspacesecret.NewValue([]byte("v")),
+			"test"); err != nil {
+			t.Fatalf("SealSecretValue: %v", err)
+		}
+	}
+
+	unwraps := &atomic.Int32{}
+	serviceKMS(t, countingService{KeyService: kms, unwraps: unwraps})
+
+	got, err := newWorkspaceSecretSets(cfg, kmsDeployment, a).OpenWorkspaceSecrets(t.Context(), ws.ID)
+	if err != nil || len(got) != 6 {
+		t.Fatalf("opened %d secrets, %v; want six", len(got), err)
+	}
+
+	if n := unwraps.Load(); n != 1 {
+		t.Errorf("six values under one data key asked the key service %d times, want once", n)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"slices"
 	"time"
 
 	"github.com/junioryono/billet/internal/config"
@@ -355,28 +356,55 @@ func (s SecretSet) Delivered() ([]workspacesecret.Delivered, error) {
 	set := make([]workspacesecret.Delivered, 0, len(s.Entries))
 
 	for i, e := range s.Entries {
-		if e.Value == nil {
+		if e.Value == nil || e.Value.B == nil {
 			return nil, fmt.Errorf("secret %d carries no value", i)
 		}
 
 		set = append(set, workspacesecret.Delivered{Target: workspacesecret.TargetKind(e.Target), Name: e.Name,
-			Value: workspacesecret.NewValue(*e.Value)})
+			Value: workspacesecret.NewValue(e.Value.Reveal())})
 	}
 
 	return set, nil
 }
 
-// SecretBytes is a secret's value as the wire carries it, base64 in JSON.
+// SecretBytes is a secret's value as the wire carries it: {"b": base64}, an empty value
+// an empty string and a value never made null, which Check refuses.
 //
-// EVERY RENDERING BUT THE WIRE'S IS REDACTED, and it is held by pointer, as Credential
-// is and for Credential's reasons.
-type SecretBytes []byte
+// EVERY RENDERING BUT THE WIRE'S IS REDACTED, and its bytes are two pointers deep, as
+// workspacesecret.Value's are: fmt prints what it was given with every method off for a
+// verb it refuses (%w, %t, %p), following one pointer to a struct and never a second, so
+// a SecretBytes held by pointer shows an address where its bytes would be. No method of
+// its own encodes it, so the wire's fixtures show what it sends.
+type SecretBytes struct {
+	B *[]byte `json:"b"`
+}
 
-// NewSecretBytes is value as the wire carries it.
+// NewSecretBytes is a copy of value as the wire carries it.
 func NewSecretBytes(value []byte) *SecretBytes {
-	b := SecretBytes(value)
+	b := slices.Clone(value)
+	if b == nil {
+		b = []byte{}
+	}
 
-	return &b
+	return &SecretBytes{B: &b}
+}
+
+// Reveal is a copy of the value's bytes, nil for a value never made.
+func (s SecretBytes) Reveal() []byte {
+	if s.B == nil {
+		return nil
+	}
+
+	return slices.Clone(*s.B)
+}
+
+// Len is the value's length, which is not secret.
+func (s SecretBytes) Len() int {
+	if s.B == nil {
+		return 0
+	}
+
+	return len(*s.B)
 }
 
 // String covers %v and %s.

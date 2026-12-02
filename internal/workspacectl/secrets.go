@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/nodeapi"
@@ -93,6 +94,12 @@ func (c *Controller) secretsDelivery(ctx context.Context, ws workspace.Workspace
 	st.secretsSequence++
 	st.secretsRefusedWhole = refusedWhole
 
+	// A SET WITH VALUES IN IT MAY BE HELD WHETHER OR NOT ITS ANSWER ARRIVES: the guest is no
+	// longer proved cleared from the moment one is sent.
+	if len(entries) > 0 {
+		st.secretsCleared = false
+	}
+
 	set := &nodeapi.SecretSet{Epoch: epoch, Sequence: st.secretsSequence, Entries: make([]nodeapi.SecretEntry, 0,
 		len(entries))}
 	for _, e := range entries {
@@ -137,6 +144,9 @@ func (c *Controller) secretsDelivered(ctx context.Context, ws workspace.Workspac
 
 			continue
 		case res != nil && res.SecretsHeld != nil:
+			// A NEWER SET HELD, which may have values in it.
+			st.secretsCleared = false
+
 			// A SET OF THIS CLAIM'S, NEWER, numbers the next after it: this process's count
 			// was behind its own earlier sets (a restart under the same claim never happens,
 			// but a sequence lost is healed rather than refused again).
@@ -178,6 +188,9 @@ func (c *Controller) secretsDelivered(ctx context.Context, ws workspace.Workspac
 	}
 }
 
+// withdrawBlockedEvery is how often a removal no node can carry is said again.
+const withdrawBlockedEvery = 10 * time.Minute
+
 // withdrawSecrets delivers the empty set to a running workspace whose owner GitHub's
 // latest word refused, with no token, until its guest is proved cleared: what it held is
 // removed (ADR-043). Asked again at a pace of its own while it fails, and never on
@@ -186,7 +199,7 @@ func (c *Controller) secretsDelivered(ctx context.Context, ws workspace.Workspac
 func (c *Controller) withdrawSecrets(ctx context.Context, ws workspace.Workspace, cmp workspace.Compute,
 	target nodeplane.WorkspaceTarget, st *computeTokens,
 ) error {
-	st.withdrawOwed = true
+	st.withdrawOwed, st.owedFromLedger = true, false
 
 	if st.secretsCleared {
 		st.withdrawOwed = false
@@ -195,6 +208,21 @@ func (c *Controller) withdrawSecrets(ctx context.Context, ws workspace.Workspace
 	}
 
 	if now := c.now(); now.Before(st.withdrawAt) {
+		return nil
+	}
+
+	// A NODE BELOW THE SECRETS' WIRE CANNOT BE ASKED TO CLEAR A GUEST, though a set an
+	// earlier billet on it delivered may be held there (a node rolled back past 67): the
+	// removal stays owed, and is said as an error at its pace until the node can carry
+	// it, or the workspace ends.
+	if c.secrets != nil && target.Wire < nodeapi.VersionWorkspaceSecrets {
+		st.withdrawAt = c.now().Add(withdrawBlockedEvery)
+
+		c.log.Error("a workspace whose owner GitHub refused runs on a node too old to be asked to remove its "+
+			"secrets, which its guest may hold; upgrade the node or stop the workspace", "workspace", ws.ID,
+			"compute", cmp.ID, "node", cmp.Node, "node_wire", target.Wire,
+			"wire_needed", nodeapi.VersionWorkspaceSecrets)
+
 		return nil
 	}
 

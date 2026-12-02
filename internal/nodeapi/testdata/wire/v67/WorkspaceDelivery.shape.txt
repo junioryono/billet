@@ -14,4 +14,5 @@ WorkspaceDelivery.secrets.entries slice
 WorkspaceDelivery.secrets.entries[].target string
 WorkspaceDelivery.secrets.entries[].name string
 WorkspaceDelivery.secrets.entries[].value pointer
-WorkspaceDelivery.secrets.entries[].value bytes
+WorkspaceDelivery.secrets.entries[].value.b pointer
+WorkspaceDelivery.secrets.entries[].value.b bytes
