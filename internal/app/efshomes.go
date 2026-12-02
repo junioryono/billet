@@ -252,6 +252,17 @@ func (h *EFSHomes) proveFileSystem(ctx context.Context) (efsProof, error) {
 		return efsProof{}, fmt.Errorf("app: could not list %s's access points: %w", h.cfg.FileSystemID, err)
 	}
 
+	// A SIGHTING IS ONE AS SOON AS THE LISTING ANSWERS, whatever is read after it: a check
+	// access point it shows restarts its absence settle (h.mu is held, as found takes it).
+	var checks []string
+
+	for _, ap := range aps {
+		if ap.RootPath == efshome.CheckRoot && efshome.IsCheckToken(ap.ClientToken, h.deployment, h.cfg.FileSystemID) {
+			checks = append(checks, ap.ID)
+			delete(h.missing, ap.ID)
+		}
+	}
+
 	if errs := JudgeEFSAccessPoints(aps, h.deployment, h.cfg.FileSystemID); len(errs) > 0 {
 		// THE FIRST FEW AND A COUNT: a file system another deployment filled has thousands,
 		// and this is said for every start and renewal it holds.
@@ -269,14 +280,6 @@ func (h *EFSHomes) proveFileSystem(ctx context.Context) (efsProof, error) {
 	targets := EFSMountTargetAddrs(mts)
 	if len(targets) == 0 {
 		return efsProof{}, fmt.Errorf("app: %s has no available mount target with an IPv4 address", h.cfg.FileSystemID)
-	}
-
-	var checks []string
-
-	for _, ap := range aps {
-		if ap.RootPath == efshome.CheckRoot && efshome.IsCheckToken(ap.ClientToken, h.deployment, h.cfg.FileSystemID) {
-			checks = append(checks, ap.ID)
-		}
 	}
 
 	h.seq++

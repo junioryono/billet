@@ -360,8 +360,8 @@ func TestACheckAccessPointNotListedBeforeTheMintIsAskedAgain(t *testing.T) {
 	efs.unlisted = func(ap efshome.AccessPoint) bool { return ap.RootPath == efshome.CheckRoot }
 	efs.mu.Unlock()
 
-	if _, err := h.Probe(t.Context()); err == nil || !strings.Contains(err.Error(), "yet") ||
-		len(sts.sessions) != 0 {
+	if _, err := h.Probe(t.Context()); err == nil || !strings.Contains(err.Error(), "does not list") ||
+		len(sts.sessions) != 0 || h.hasProof() {
 		t.Fatalf("a probe whose last listing shows no check access point = %v after %d mints", err,
 			len(sts.sessions))
 	}

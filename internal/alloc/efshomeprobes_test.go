@@ -133,8 +133,10 @@ func TestAnUnreadableProbeRowIsItsNodesAlone(t *testing.T) {
 		t.Fatalf("the probes are %+v, %v; want every node's", got, err)
 	}
 
-	if !strings.Contains(got[1].Unreadable, "targets") || !strings.Contains(got[2].Unreadable, "time") {
-		t.Errorf("the unreadable rows read as %+v and %+v, each for its own reason", got[1], got[2])
+	if got[1].Node != "node-b" || !strings.Contains(got[1].Unreadable, "targets") ||
+		got[2].Node != "node-c" || !strings.Contains(got[2].Unreadable, "time") ||
+		len(got[2].Targets) != 0 || got[2].FileSystem != "" {
+		t.Errorf("the unreadable rows read as %+v and %+v, each its node's, for its own reason", got[1], got[2])
 	}
 
 	if got[0].Node != "node-a" || got[0].Unreadable != "" || len(got[0].Targets) != 1 {
