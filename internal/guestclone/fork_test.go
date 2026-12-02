@@ -300,6 +300,11 @@ func TestARepositoryAsGitLeavesOneInUseIsForked(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// A HOOK'S OWN LOCK FILE, which is the owner's and no git's.
+	if err := os.WriteFile(filepath.Join(view, ".git", "hooks", "Gemfile.lock"), []byte("hooks' gems\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
 	if err := os.MkdirAll(filepath.Join(view, ".git", "branches"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -344,6 +349,10 @@ func TestARepositoryAsGitLeavesOneInUseIsForked(t *testing.T) {
 		if _, err := os.Lstat(filepath.Join(dir, ".git", lock)); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("the copy carried %s: %v", lock, err)
 		}
+	}
+
+	if got, err := os.ReadFile(filepath.Join(dir, ".git", "hooks", "Gemfile.lock")); err != nil || string(got) != "hooks' gems\n" {
+		t.Errorf("the hooks' own lock file was copied as %q, %v", got, err)
 	}
 
 	if target, err := os.Readlink(filepath.Join(dir, ".git", "hooks", "pre-commit")); err != nil || target != "../../bin/run" {

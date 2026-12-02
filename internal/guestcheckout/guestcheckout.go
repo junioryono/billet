@@ -418,6 +418,29 @@ func StillHeld(conn io.Reader, probe time.Duration) bool {
 	return n == 0 && errors.Is(err, os.ErrDeadlineExceeded)
 }
 
+// confirmHold is the one byte a hold's asker may write without ending it: the guest answers
+// it with Held while, and only while, it still holds the checkout.
+const confirmHold = '?'
+
+// ConfirmHeld asks the guest holding a hold on stream whether it still holds it, and
+// answers true only on its Held, read by by. The guest answers only while it holds, and
+// never once it has begun to let go, so an answer read after a snapshot was taken proves
+// the hold held when the snapshot was; silence, a close or anything else does not.
+func ConfirmHeld(stream io.ReadWriter, by time.Time) bool {
+	d, ok := stream.(interface{ SetDeadline(t time.Time) error })
+	if !ok || !time.Now().Before(by) || d.SetDeadline(by) != nil {
+		return false
+	}
+
+	if _, err := stream.Write([]byte{confirmHold}); err != nil {
+		return false
+	}
+
+	rep, err := readReport(unbuffered{stream})
+
+	return err == nil && rep.State == Held
+}
+
 // Checkout is what the service reports and freezes: the guest's checkout, or a test's.
 type Checkout interface {
 	// Report is what the checkout holds, within ctx: an unread report for anything it
@@ -616,26 +639,38 @@ func (s *Server) hold(stream io.ReadWriter, r *bufio.Reader, d deadliner, freeze
 
 	frozenAt := time.Now()
 
-	var once sync.Once
+	// letting is held across a confirmation's answer and the whole of a thaw, so no Held is
+	// written once a thaw has begun: a confirmation answered proves the hold still held.
+	var (
+		letting sync.Mutex
+		let     bool
+	)
 
 	// THE CONNECTION IS CLOSED BEFORE EVERY THAW, as a freeze's is: an asker holding it reads
 	// its close as the hold let go, and takes no view after it.
 	closer, closes := stream.(io.Closer)
 
 	thaw := func() {
-		once.Do(func() {
-			if closes {
-				if err := closer.Close(); err != nil && s.Log != nil {
-					s.Log.Warn("could not close a hold's connection before letting it go", "error", err)
-				}
-			}
+		letting.Lock()
+		defer letting.Unlock()
 
-			thawCheckout()
+		if let {
+			return
+		}
 
-			if s.Thawed != nil {
-				s.Thawed()
+		let = true
+
+		if closes {
+			if err := closer.Close(); err != nil && s.Log != nil {
+				s.Log.Warn("could not close a hold's connection before letting it go", "error", err)
 			}
-		})
+		}
+
+		thawCheckout()
+
+		if s.Thawed != nil {
+			s.Thawed()
+		}
 	}
 	defer thaw()
 
@@ -654,13 +689,38 @@ func (s *Server) hold(stream io.ReadWriter, r *bufio.Reader, d deadliner, freeze
 		return err
 	}
 
-	// HELD UNTIL THE CONNECTION ENDS IN ANY WAY: anything the asker writes, its close, a
-	// reset, the bound's deadline or its timer.
-	if _, err := r.ReadByte(); err == nil && s.Log != nil {
-		s.Log.Info("the asker wrote while holding the checkout; letting it go")
-	}
+	// HELD UNTIL THE CONNECTION ENDS IN ANY WAY: anything the asker writes but a
+	// confirmation, its close, a reset, the bound's deadline or its timer. A confirmation is
+	// answered Held only while nothing has begun to let the hold go.
+	for {
+		b, err := r.ReadByte()
+		if err != nil {
+			return nil
+		}
 
-	return nil
+		if b != confirmHold {
+			if s.Log != nil {
+				s.Log.Info("the asker wrote while holding the checkout; letting it go")
+			}
+
+			return nil
+		}
+
+		letting.Lock()
+
+		if let {
+			letting.Unlock()
+
+			return nil
+		}
+
+		err = s.write(stream, d, Report{State: Held})
+		letting.Unlock()
+
+		if err != nil {
+			return err
+		}
+	}
 }
 
 // write writes one answer, bounded when the stream can be.

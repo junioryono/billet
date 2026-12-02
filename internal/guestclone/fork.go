@@ -541,7 +541,7 @@ func (c copier) entry(ctx context.Context, src, dst int, name string, depth int)
 	case unix.S_IFREG:
 		// A LOCK ANOTHER PROCESS HELD AT THE VIEW'S MOMENT is no one's in the fork, and its
 		// transaction did not happen: what it would have replaced is still there.
-		if c.inGit && strings.HasSuffix(name, ".lock") {
+		if c.inGit && !c.inHooks && strings.HasSuffix(name, ".lock") {
 			return nil
 		}
 

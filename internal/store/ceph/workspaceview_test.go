@@ -38,6 +38,9 @@ type viewFake struct {
 	next   int
 	// stealStamp is an owner another write leaves on a view's stamp after this one's.
 	stealStamp string
+	// ambiguousRm answers a snapshot's removal as rbd answers a parent it could not open,
+	// removing nothing, and nameless lists one snapshot with no name.
+	ambiguousRm, nameless bool
 }
 
 func newViewFake(t *testing.T, deployment string) *viewFake {
@@ -133,6 +136,10 @@ func (f *viewFake) run(_ context.Context, _ string, args []string) ([]byte, erro
 			listed = append(listed, map[string]any{"name": s, "id": i + 1})
 		}
 
+		if f.nameless {
+			listed = append(listed, map[string]any{"id": 99})
+		}
+
 		return json.Marshal(listed)
 	case verb == "snap create":
 		_, snap, _ := strings.Cut(last, "@")
@@ -149,7 +156,7 @@ func (f *viewFake) run(_ context.Context, _ string, args []string) ([]byte, erro
 		return nil, nil
 	case verb == "snap rm":
 		_, snap, _ := strings.Cut(last, "@")
-		if !ok || !slices.Contains(img.snaps, snap) {
+		if !ok || !slices.Contains(img.snaps, snap) || f.ambiguousRm {
 			return nil, errors.New("rbd: failed to remove snapshot: (2) No such file or directory")
 		}
 
@@ -350,6 +357,42 @@ func TestAViewIsReleasedWithItsStampAndAgainIsNothing(t *testing.T) {
 
 	if _, held, err := c.WorkspaceView(t.Context(), testWorkspaceVolume, "deploy-a", testView); err != nil || held {
 		t.Errorf("a view of a volume that is gone reads as held %t, %v", held, err)
+	}
+}
+
+// A VIEW IS RELEASED ONLY ON THE LISTING'S PROOF IT IS GONE, AND A LISTING PROVES AN
+// ABSENCE ONLY WHOLE: a removal rbd answers as of nothing, while the view is still listed,
+// is no release; and a listing holding a snapshot with no name proves no view absent.
+func TestAViewIsReleasedOnlyOnProofItIsGone(t *testing.T) {
+	t.Parallel()
+
+	f := newViewFake(t, "deploy-a")
+	c := viewClient(t, f)
+
+	if err := c.SnapshotWorkspaceView(t.Context(), testWorkspaceVolume, "deploy-a", testView, 4242); err != nil {
+		t.Fatal(err)
+	}
+
+	f.mu.Lock()
+	f.ambiguousRm = true
+	f.mu.Unlock()
+
+	if err := c.RemoveWorkspaceView(t.Context(), testWorkspaceVolume, "deploy-a", testView); err == nil ||
+		!strings.Contains(err.Error(), "still listed") {
+		t.Errorf("a view still listed after a removal answered as of nothing was released: %v", err)
+	}
+
+	f.mu.Lock()
+	f.ambiguousRm, f.nameless = false, true
+	f.mu.Unlock()
+
+	if err := c.RemoveWorkspaceView(t.Context(), testWorkspaceVolume, "deploy-a", testView); err == nil ||
+		!strings.Contains(err.Error(), "no name") {
+		t.Errorf("a listing with a nameless snapshot proved the view gone: %v", err)
+	}
+
+	if _, held, err := c.WorkspaceView(t.Context(), testWorkspaceVolume, "deploy-a", testView); err == nil {
+		t.Errorf("a listing with a nameless snapshot read the view as held %t, want could-not-tell", held)
 	}
 }
 

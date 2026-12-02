@@ -264,6 +264,15 @@ func TestAViewIsTakenWhileItsSourcesGuestHoldsItsCheckout(t *testing.T) {
 		t.Errorf("the guest was asked %v and held %d times, want one hold", requests, frozen)
 	}
 
+	// THE HOLD PROVED BY THE GUEST'S OWN ANSWER, asked once the snapshot was taken.
+	g.mu.Lock()
+	read := string(g.read)
+	g.mu.Unlock()
+
+	if read != guestcheckout.RequestHold+"\n?" {
+		t.Errorf("the guest read %q, want the hold and then one confirmation", read)
+	}
+
 	select {
 	case <-g.thawed:
 	case <-time.After(10 * time.Second):

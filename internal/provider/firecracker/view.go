@@ -203,7 +203,9 @@ func (p *Provider) TakeView(ctx context.Context, instance, workspace, view strin
 			views.RemoveWorkspaceView(context.WithoutCancel(ctx), volume, p.owner, view))
 	}
 
-	if !time.Now().Before(sent.Add(within)) || !guestcheckout.StillHeld(stream, heldProbe) {
+	// PROVED HELD BY THE GUEST'S OWN ANSWER, asked once the snapshot is taken and read within
+	// the window: it answers only while it has not begun to let go.
+	if !time.Now().Before(sent.Add(within)) || !guestcheckout.ConfirmHeld(stream, sent.Add(within)) {
 		return "", errors.Join(fmt.Errorf("firecracker: the view %s of %s could not be proved taken while its "+
 			"guest held its checkout, so it is taken again", view, instance),
 			views.RemoveWorkspaceView(context.WithoutCancel(ctx), volume, p.owner, view))

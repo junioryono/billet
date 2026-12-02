@@ -154,7 +154,12 @@ func (c *Client) holdsSnapshot(ctx context.Context, handle, name string) (bool, 
 		return false, fmt.Errorf("ceph: %s did not answer with a json snapshot list for %s", c.bin, handle)
 	}
 
+	// A LISTING PROVES AN ABSENCE ONLY WHOLE: an entry without a name may be the one asked.
 	for _, s := range snaps {
+		if s.Name == "" {
+			return false, fmt.Errorf("ceph: %s listed a snapshot of %s with no name", c.bin, handle)
+		}
+
 		if s.Name == name {
 			return true, nil
 		}
@@ -188,7 +193,20 @@ func (c *Client) RemoveWorkspaceView(ctx context.Context, volume, deployment, vi
 		return err
 	}
 
-	return c.metaRemove(ctx, handle, viewOwnerKey(view))
+	if err := c.metaRemove(ctx, handle, viewOwnerKey(view)); err != nil {
+		return err
+	}
+
+	// GONE ONLY ON THE LISTING'S WORD: rbd answers a parent it could not open as it answers
+	// a snapshot already removed, so neither answer alone proves the view gone.
+	switch held, err := c.holdsSnapshot(ctx, handle, viewSnapPrefix+view); {
+	case err != nil:
+		return err
+	case held:
+		return fmt.Errorf("ceph: the view %s of %s is still listed after its removal", view, handle)
+	}
+
+	return nil
 }
 
 // removeViews removes every view's snapshot of handle, before its volume is discarded:
