@@ -235,6 +235,49 @@ func TestAStreamOpensOnlyForThePlaceAndKeyItWasSealedFor(t *testing.T) {
 	}
 }
 
+// AN OPENED STREAM IS WHOLE OR REFUSED: whatever bytes it is given, an open either
+// refuses them or they open to exactly what was sealed. No change to a sealed stream opens
+// to anything else. (Each fuzzing process seals afresh, under a salt of its own, so the
+// property is what a stream opens to, never which bytes it was.)
+func FuzzAnOpenedStreamIsWholeOrRefused(f *testing.F) {
+	dek, err := sealing.KeyFromBytes(bytes.Repeat([]byte{7}, sealing.KeyLen))
+	if err != nil {
+		f.Fatal(err)
+	}
+
+	plain := bytes.Repeat([]byte("a saved profile;"), 5000)
+
+	var sealed bytes.Buffer
+
+	w, err := sealing.SealStream(dek, deployment, streamPlace, &sealed)
+	if err != nil {
+		f.Fatal(err)
+	}
+
+	if _, err := w.Write(plain); err != nil {
+		f.Fatal(err)
+	}
+
+	if err := w.Close(); err != nil {
+		f.Fatal(err)
+	}
+
+	f.Add(sealed.Bytes())
+	f.Add(sealed.Bytes()[:len(sealed.Bytes())-1])
+	f.Add([]byte{})
+
+	f.Fuzz(func(t *testing.T, given []byte) {
+		got, err := openedStream(dek, streamPlace, given)
+		if err != nil {
+			return
+		}
+
+		if !bytes.Equal(got, plain) {
+			t.Fatalf("%d bytes opened to %d bytes that are not what was sealed", len(given), len(got))
+		}
+	})
+}
+
 func TestTwoStreamsOfTheSameBytesShareNoCiphertext(t *testing.T) {
 	t.Parallel()
 

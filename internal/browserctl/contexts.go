@@ -226,8 +226,8 @@ func (r *Requests) notBefore(ctx context.Context, goldens []string, pinned strin
 	return out, nil
 }
 
-// fromVersion is the READY version a session of a context starts from, and the pack its
-// node holds once pushed; nil for a session that starts fresh.
+// pushProfile writes the READY version a session of a context starts from to its node,
+// and answers the pack the node verified and holds; nil for a session that starts fresh.
 func (c *Controller) pushProfile(ctx context.Context, s browser.Session, cmp workspace.Compute,
 ) (*nodeapi.BrowserProfile, error) {
 	if s.FromVersion == "" {

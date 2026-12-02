@@ -515,10 +515,16 @@ func (a *Allocator) sessionEndedTx(ctx context.Context, q state.WriteOps, c work
 
 	s.EndedAt = a.now()
 
-	// A SAVE NOT KEPT BY NOW NEVER WILL BE: its profile went with the compute.
+	// A SAVE NOT KEPT BY NOW NEVER WILL BE: its profile went with the compute, and the
+	// session says it was released without it.
 	if s.Persist {
-		if err := a.failSaveOfSessionTx(ctx, q, s.ID); err != nil {
+		failed, err := a.failSaveOfSessionTx(ctx, q, s.ID)
+		if err != nil {
 			return err
+		}
+
+		if failed && s.Detail == "" {
+			s.Detail = "released without its save: " + saveLostWithCompute
 		}
 	}
 

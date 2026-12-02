@@ -897,15 +897,19 @@ func (a *Allocator) FailContextVersion(ctx context.Context, versionID, reason st
 
 // failSaveOfSessionTx settles a persisting session's save failed when its compute was
 // proved gone before the save was kept, in the transaction that recorded the proof.
-func (a *Allocator) failSaveOfSessionTx(ctx context.Context, q state.WriteOps, sessionID string) error {
-	if _, err := q.FailSavingVersionOfSession(ctx, ledgerdb.FailSavingVersionOfSessionParams{
-		Reason: "its session's compute ended before its save was kept", SettledAt: ts(a.now()), SessionID: sessionID,
-	}); err != nil {
-		return fmt.Errorf("alloc: fail session %s's save: %w", sessionID, err)
+func (a *Allocator) failSaveOfSessionTx(ctx context.Context, q state.WriteOps, sessionID string) (bool, error) {
+	n, err := q.FailSavingVersionOfSession(ctx, ledgerdb.FailSavingVersionOfSessionParams{
+		Reason: saveLostWithCompute, SettledAt: ts(a.now()), SessionID: sessionID,
+	})
+	if err != nil {
+		return false, fmt.Errorf("alloc: fail session %s's save: %w", sessionID, err)
 	}
 
-	return nil
+	return n > 0, nil
 }
+
+// saveLostWithCompute is why a save fails whose compute was proved gone before it was kept.
+const saveLostWithCompute = "its session's compute ended before its save was kept"
 
 // ContextBlob is a version whose object nothing needs.
 type ContextBlob struct{ VersionID, ObjectKey string }

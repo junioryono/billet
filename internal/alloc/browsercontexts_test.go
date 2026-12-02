@@ -585,6 +585,10 @@ func TestASaveWhoseComputeIsGoneFails(t *testing.T) {
 		t.Fatalf("a save whose compute is gone reads %+v, %v; want failed", got, err)
 	}
 
+	if ended := sessionOf(t, a, s.ID); !strings.Contains(ended.Detail, "released without its save") {
+		t.Errorf("the session whose save went with its compute reads %q", ended.Detail)
+	}
+
 	view := contextOf(t, a, c.ID)
 	if view.Status != browser.StatusFailed || view.Context.ReadyVersion != "" || view.Writer != nil {
 		t.Errorf("its context reads %s with %+v", view.Status, view.Context)
