@@ -2696,13 +2696,13 @@ func TestABreachOfThePreviewContractIsCountedAndSaid(t *testing.T) {
 			unsignedToken(`{"iss":"https://idp.example.com","aud":"the-application"}`))
 		req.Header.Set("X-Api-Key", key)
 		req.Header.Set("X-Original-Authorization", "Bearer bat_"+strings.Repeat("Z", 43))
-		req.Header.Set("X-Forwarded-Authorization", "Bearer "+audienceless)
+		req.Header.Set("X-Upstream-Authorization", "Bearer "+audienceless)
 	})
 	if own.Code != http.StatusOK || len(counts.snapshot()) != 0 || strings.Contains(logs.String(), "ADR-045") {
 		t.Fatalf("the application's own request answered %d, counted %v, and logged %q; want served, none "+
 			"counted and nothing said", own.Code, counts.snapshot(), logs.String())
 	}
-	if last := pr.lastGuestRequest(); last.Header.Get("X-Forwarded-Authorization") != "" {
+	if last := pr.lastGuestRequest(); last.Header.Get("X-Upstream-Authorization") != "" {
 		t.Errorf("an issuer's token whose audience cannot be read reached the guest")
 	}
 
@@ -2796,4 +2796,83 @@ func (pr *previewRig) lastGuestRequest() *http.Request {
 	defer pr.guest.mu.Unlock()
 
 	return pr.guest.reqs[len(pr.guest.reqs)-1]
+}
+
+// EACH ISSUER'S TOKEN IS THE EDGE'S BY THAT ISSUER'S OWN AUDIENCE: with two issuers of
+// different audiences, a token of one for the other's audience is an application's,
+// and reaches its guest.
+func TestEachIssuersTokenIsTheEdgesByItsOwnAudience(t *testing.T) {
+	t.Parallel()
+
+	pr := newPreviewRig(t)
+	pr.srv.opts.Issuers = append(slices.Clone(pr.srv.opts.Issuers), Issuer{Route: "second",
+		Verifier: &fakeIssuer{name: "https://idp2.example.com", audience: "second-edge"}})
+	b := pr.signIn()
+	cookie := pr.openPreview(b)
+
+	for _, tc := range []struct {
+		iss, aud  string
+		forwarded bool
+	}{
+		{"https://idp.example.com", "billet-edge", false},
+		{"https://idp.example.com", "second-edge", true},
+		{"https://idp2.example.com", "second-edge", false},
+		{"https://idp2.example.com", "billet-edge", true},
+	} {
+		token := unsignedToken(`{"iss":"` + tc.iss + `","aud":"` + tc.aud + `"}`)
+		if got := pr.at(http.MethodGet, previewHostOf(3000, aWorkspace), "/x", func(req *http.Request) {
+			req.AddCookie(cookie)
+			req.Header.Set("Authorization", "Bearer "+token)
+		}); got.Code != http.StatusOK {
+			t.Fatalf("%s for %s answered %d", tc.iss, tc.aud, got.Code)
+		}
+		if forwarded := pr.lastGuestRequest().Header.Get("Authorization") != ""; forwarded != tc.forwarded {
+			t.Errorf("a token of %s for %s reached the guest: %t, want %t", tc.iss, tc.aud, forwarded, tc.forwarded)
+		}
+	}
+}
+
+// A BREACH IS COUNTED AS IT ARRIVES, before anyone has a preview session: a first
+// navigation carrying a front end's field is handed off, never proxied, and counted.
+func TestABreachIsCountedAsItArrives(t *testing.T) {
+	t.Parallel()
+
+	pr := newPreviewRig(t)
+	counts := &breachCounts{counts: map[string]int{}}
+	pr.srv.opts.Previews.Observer = counts
+
+	got := pr.at(http.MethodGet, previewHostOf(3000, aWorkspace), "/first", func(req *http.Request) {
+		req.Header.Set("Cf-Access-Jwt-Assertion", "front-door")
+	})
+	if got.Code != http.StatusSeeOther || counts.snapshot()[BreachCloudflareAccess] != 1 {
+		t.Errorf("a first navigation with a front end's field answered %d and counted %v; want a hand-off and "+
+			"one cloudflare_access", got.Code, counts.snapshot())
+	}
+}
+
+// A RESERVED COOKIE NAME HOWEVER IT IS SPELLED never reaches a guest: behind a no-break
+// space it is counted as what it spells, and dropped.
+func TestAReservedCookieBehindAnySpaceNeverReachesAGuest(t *testing.T) {
+	t.Parallel()
+
+	pr := newPreviewRig(t)
+	counts := &breachCounts{counts: map[string]int{}}
+	pr.srv.opts.Previews.Observer = counts
+	cookie := pr.openPreview(pr.signIn())
+
+	if got := pr.at(http.MethodGet, previewHostOf(3000, aWorkspace), "/x", func(req *http.Request) {
+		req.AddCookie(cookie)
+		req.Header.Add("Cookie", "app=mine; \u00a0CF_Authorization=front-door; \u00a0__Host-billet-session=s")
+	}); got.Code != http.StatusOK {
+		t.Fatalf("answered %d", got.Code)
+	}
+
+	sent := strings.Join(pr.lastGuestRequest().Header.Values("Cookie"), "; ")
+	if strings.Contains(sent, "front-door") || strings.Contains(sent, "billet-session") ||
+		!strings.Contains(sent, "app=mine") {
+		t.Errorf("the guest was sent the cookies %q; want the application's alone", sent)
+	}
+	if counts.snapshot()[BreachCloudflareAccess] != 1 {
+		t.Errorf("counted %v; want the front end's cookie counted", counts.snapshot())
+	}
 }

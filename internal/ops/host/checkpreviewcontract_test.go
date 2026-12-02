@@ -4,16 +4,21 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"maps"
+	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/edge"
 )
 
 // previewContractConfig is a control plane serving previews of domain behind an issuer
@@ -80,7 +85,8 @@ func TestThePreviewContractIsStatedAndABreachSaid(t *testing.T) {
 			said := out.String()
 
 			for _, w := range append([]string{"preview contract (ADR-045)", "covers previews.example-preview.net",
-				"access's included", "(billet-edge, access-aud)"}, tc.want...) {
+				"access's included", "no other service sets a cookie on previews.example-preview.net or a domain above it",
+				"no application in a workspace is issued the edge's audience (billet-edge, access-aud)"}, tc.want...) {
 				if !strings.Contains(said, w) {
 					t.Errorf("check said %q, want %q", said, w)
 				}
@@ -161,7 +167,18 @@ func TestTheBreachCountIsReadFromTheEndpoint(t *testing.T) {
 				return
 			}
 			_, _ = io.WriteString(w, exposition) //nolint:errcheck // the test reads what came back
-		}, err: "could not be read"},
+		}, err: "did not answer as a metrics endpoint does"},
+		// AN ANSWER CUT SHORT, OR WRITTEN TWICE, IS NO ANSWER: a reason missing could be the
+		// one that counts, and two of one could be another endpoint's.
+		"a reason missing": {handler: func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, `billet_edge_preview_stripped_total{reason="assertion"} 0`+"\n") //nolint:errcheck // as above
+		}, err: `reports no billet_edge_preview_stripped_total{reason="cloudflare_access"}`},
+		"a reason twice": {handler: func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, exposition+`billet_edge_preview_stripped_total{reason="assertion"} 0`+"\n") //nolint:errcheck // as above
+		}, err: `reason="assertion"} twice`},
+		"a sample of no reason": {handler: func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, exposition+"billet_edge_preview_stripped_total 3\n") //nolint:errcheck // as above
+		}, err: "of no reason the edge counts by"},
 		"a refusal": {handler: func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusServiceUnavailable)
 		}, err: "answered 503"},
@@ -183,18 +200,81 @@ func TestTheBreachCountIsReadFromTheEndpoint(t *testing.T) {
 	}
 }
 
-// BILLET CHECK STATES THE CONTRACT, reading the real endpoint: the call is in runCheck's
-// source, right after the previews' own report, with scrapeStripped.
+// BILLET CHECK STATES THE CONTRACT, reading the real endpoint: runCheck itself calls
+// reportPreviewContract with scrapeStripped.
 func TestCheckStatesThePreviewContract(t *testing.T) {
 	t.Parallel()
 
-	src, err := os.ReadFile("check.go")
+	file, err := parser.ParseFile(token.NewFileSet(), "check.go", nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(src), "reportEdgePreviews(env, cfg)\n\t\treportPreviewContract(ctx, env, cfg, "+
-		"skipNetworkProbes, scrapeStripped)\n") {
-		t.Error("billet check does not state the preview contract after the previews' report, reading the " +
-			"control plane's endpoint")
+
+	called := false
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "runCheck" {
+			continue
+		}
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "reportPreviewContract" && len(call.Args) == 5 {
+				scrape, ok := call.Args[4].(*ast.Ident)
+				called = called || (ok && scrape.Name == "scrapeStripped")
+			}
+
+			return true
+		})
+	}
+
+	if !called {
+		t.Error("runCheck does not state the preview contract, reading the control plane's endpoint")
+	}
+}
+
+// THE CHECK'S REASONS ARE THE EDGE'S: a reason the edge counts by and the check does not
+// require would let an answer missing it read as complete.
+func TestTheChecksReasonsAreTheEdges(t *testing.T) {
+	t.Parallel()
+
+	if !slices.Equal(strippedReasons, edge.PreviewBreaches()) {
+		t.Errorf("the check requires %v; the edge counts by %v", strippedReasons, edge.PreviewBreaches())
+	}
+}
+
+// THE ENDPOINT IS READ AT AN ADDRESS, NEVER A NAME, and what it answers is never quoted:
+// a name is could-not-tell before anything is dialled, and a malformed status line is
+// said in the check's own words.
+func TestTheEndpointIsReadAtAnAddressAndNeverQuoted(t *testing.T) {
+	t.Parallel()
+
+	if _, err := scrapeStripped(t.Context(), "metrics.example.internal:9464"); err == nil ||
+		!strings.Contains(err.Error(), "names a host rather than an address") {
+		t.Errorf("a name was read as %v; want could-not-tell", err)
+	}
+
+	var lc net.ListenConfig
+	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, _ = io.ReadAll(io.LimitReader(conn, 1))                               //nolint:errcheck // the request is not read
+		_, _ = io.WriteString(conn, "HTTP/1.1 2xx planted-secret-value\r\n\r\n") //nolint:errcheck // nor is the answer checked
+	}()
+
+	_, err = scrapeStripped(t.Context(), ln.Addr().String())
+	if err == nil || strings.Contains(err.Error(), "planted-secret-value") ||
+		!strings.Contains(err.Error(), "did not answer as a metrics endpoint does") {
+		t.Errorf("a malformed answer was read as %v; want the check's own words and nothing the answer wrote", err)
 	}
 }

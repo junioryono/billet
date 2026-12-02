@@ -24,6 +24,13 @@ import (
 // strippedFamily is the counter the edge reports a breach of the preview contract on.
 const strippedFamily = "billet_edge_preview_stripped_total"
 
+// strippedReasons is every reason the edge counts a breach by (edge.PreviewBreaches,
+// which a test holds this to), and otherReason the one the counter reports for a value
+// outside them: an answer must carry each of the first once, or it is no answer.
+var strippedReasons = []string{"assertion", "cloudflare_access", "issuer_token"}
+
+const otherReason = "other"
+
 // scrapeBudget bounds the one read of the control plane's own metrics endpoint.
 const scrapeBudget = 2 * time.Second
 
@@ -105,11 +112,19 @@ func scrapeStripped(ctx context.Context, listen string) (map[string]float64, err
 	if err != nil {
 		return nil, fmt.Errorf("server.metrics.listen %q is not a host and a port", listen)
 	}
-	if ip := net.ParseIP(host); host == "" || (ip != nil && ip.IsUnspecified()) {
+	// AN ADDRESS, NEVER A NAME: a name is resolved again here, and could name another
+	// host's endpoint than the one the control plane bound.
+	ip := net.ParseIP(host)
+	switch {
+	case host == "":
 		host = "127.0.0.1"
-		if ip != nil && ip.To4() == nil {
-			host = "::1"
-		}
+	case ip == nil:
+		return nil, fmt.Errorf("server.metrics.listen %q names a host rather than an address, which this check "+
+			"does not resolve", listen)
+	case ip.IsUnspecified() && ip.To4() != nil:
+		host = "127.0.0.1"
+	case ip.IsUnspecified():
+		host = "::1"
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, scrapeBudget)
@@ -130,8 +145,7 @@ func scrapeStripped(ctx context.Context, listen string) (map[string]float64, err
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("the control plane's metrics endpoint at %s could not be read (is it running?): %w",
-			listen, errors.Unwrap(err))
+		return nil, fmt.Errorf("the control plane's metrics endpoint at %s %s", listen, scrapeFailure(err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -149,6 +163,20 @@ func scrapeStripped(ctx context.Context, listen string) (map[string]float64, err
 	}
 
 	return strippedCounts(bytes.NewReader(body))
+}
+
+// scrapeFailure says why a read of the endpoint failed in words of its own, quoting
+// nothing the answer wrote: a malformed status line or redirect is the answer's text.
+func scrapeFailure(err error) string {
+	op, isOp := errors.AsType[*net.OpError](err)
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return "did not answer within " + scrapeBudget.String()
+	case isOp && op.Op == "dial":
+		return "could not be reached (is the control plane running?)"
+	default:
+		return "did not answer as a metrics endpoint does"
+	}
 }
 
 // reasonLabel is how a sample of the breach counter names its reason.
@@ -181,18 +209,29 @@ func strippedCounts(r io.Reader) (map[string]float64, error) {
 		if err != nil || v < 0 || math.IsNaN(v) || math.IsInf(v, 0) {
 			return nil, fmt.Errorf("the metrics endpoint wrote a %s sample that is not a count", strippedFamily)
 		}
-		reason := "unlabelled"
-		if m := reasonLabel.FindStringSubmatch(line); m != nil {
-			reason = m[1]
+		m := reasonLabel.FindStringSubmatch(line)
+		if len(m) != 2 || (!slices.Contains(strippedReasons, m[1]) && m[1] != otherReason) {
+			return nil, fmt.Errorf("the metrics endpoint wrote a %s sample of no reason the edge counts by",
+				strippedFamily)
 		}
-		counts[reason] += v
+		if _, twice := counts[m[1]]; twice {
+			return nil, fmt.Errorf("the metrics endpoint wrote %s{reason=%q} twice", strippedFamily, m[1])
+		}
+		counts[m[1]] = v
 	}
 	if err := lines.Err(); err != nil {
-		return nil, fmt.Errorf("the metrics endpoint's answer could not be read: %w", err)
+		return nil, errors.New("the metrics endpoint's answer could not be read whole")
 	}
 	if len(counts) == 0 {
 		return nil, fmt.Errorf("the metrics endpoint reports no %s; a control plane older than this billet, or "+
 			"one serving no edge, counts none", strippedFamily)
+	}
+	// EVERY REASON, OR NO ANSWER: the counter reports each from the start, so one
+	// missing is an answer cut short, and a positive count could be the one missing.
+	for _, reason := range strippedReasons {
+		if _, ok := counts[reason]; !ok {
+			return nil, fmt.Errorf("the metrics endpoint reports no %s{reason=%q}", strippedFamily, reason)
+		}
 	}
 
 	return counts, nil

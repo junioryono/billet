@@ -845,6 +845,7 @@ func TestAnAudienceIsReadAsVerifyJudgesOne(t *testing.T) {
 		{unsigned(`{"aud":["app",7]}`), false, true},
 		{unsigned(`{"iss":"x"}`), false, false},
 		{unsigned(`{"aud":7}`), false, false},
+		{unsigned(`{"aud":"edge","big":1e999}`), true, true},
 		{"not.a-jwt", false, false},
 		{"bat_" + strings.Repeat("A", 43), false, false},
 	} {

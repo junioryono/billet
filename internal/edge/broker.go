@@ -392,13 +392,19 @@ func (s *Server) brokerCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// THE CODE FLOW'S ANSWER AND NOTHING ELSE (#1118, ADR-045): a provider that
-	// answers with a token in the query, or any parameter the authorization code
-	// flow does not define, never puts it in a guest's request target. The
-	// application's state is its own, set below from the ticket.
+	// THE CODE FLOW'S ANSWER BY NAME AND NOTHING ELSE (#1118, ADR-045): a parameter the
+	// authorization code flow does not define never reaches a guest's request target,
+	// and one it does is forwarded once or not at all, so the application and anything
+	// in front of it cannot read two answers. The application's state is its own, set
+	// below from the ticket.
 	forward := url.Values{}
 	for _, k := range brokeredParameters {
-		if vs, ok := q[k]; ok {
+		switch vs := q[k]; {
+		case len(vs) > 1:
+			http.Error(w, "the provider's answer repeats "+k+"; start the sign-in again", http.StatusBadRequest)
+
+			return
+		case len(vs) == 1:
 			forward[k] = vs
 		}
 	}

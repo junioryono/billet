@@ -349,14 +349,24 @@ func AudienceOf(raw, want string) (bool, bool) {
 		return false, false
 	}
 
-	var claims map[string]any
+	// ONLY THE aud MEMBER IS DECODED: a private claim the decoder cannot hold (a number
+	// past float64's range) says nothing of the audience.
+	var claims map[string]json.RawMessage
 	if json.Unmarshal(payload, &claims) != nil {
 		return false, false
 	}
+	member, ok := claims["aud"]
+	if !ok {
+		return false, false
+	}
+	var aud any
+	if json.Unmarshal(member, &aud) != nil {
+		return false, false
+	}
 
-	switch claims["aud"].(type) {
+	switch aud.(type) {
 	case string, []any:
-		return audienceHolds(claims["aud"], want), true
+		return audienceHolds(aud, want), true
 	}
 
 	return false, false

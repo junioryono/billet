@@ -224,6 +224,7 @@ func (s *Server) routePreview(w http.ResponseWriter, r *http.Request) bool {
 	}
 
 	noStore(w)
+	s.countBreaches(r.Header)
 
 	// EVERY REFUSAL HERE SPENDS THE CODES A REDEMPTION CARRIED, as any attempt does: a
 	// document is about to commit at its URL.
@@ -1041,9 +1042,12 @@ func (s *Server) rewritePreview(pr *httputil.ProxyRequest, b *previewBinding) {
 	}))
 
 	h := pr.Out.Header
-	// A BREACH OF THE PREVIEW CONTRACT IS COUNTED AND SAID, read before anything is
-	// taken out (ADR-045): the request is still served, stripped.
-	s.reportBreaches(pr.In.Header, b)
+	reserved := func(name, _ string) bool {
+		return webauth.BilletCookie(name) || slices.Contains(webauth.FrontDoorCookies, name) || s.assertionCookie(name)
+	}
+	// A BREACH OF THE PREVIEW CONTRACT IS SAID, once a binding, read from the request as
+	// the browser sent it (ADR-045): it was counted as it arrived, and is served stripped.
+	s.warnBreaches(pr.In.Header, b)
 	webauth.StripCookies(h)
 	webauth.StripFrontDoor(h)
 	s.stripAssertions(h)
@@ -1052,6 +1056,10 @@ func (s *Server) rewritePreview(pr *httputil.ProxyRequest, b *previewBinding) {
 		h.Del("Authorization")
 	}
 	s.stripMintedTokens(h)
+	// A RESERVED NAME HOWEVER IT WAS SPELLED: StripCookies reads a name trimmed of spaces
+	// and tabs alone, and the cookie the guest is sent is rewritten trimmed of every
+	// space, so a name behind a no-break space would reach it as the name it spells.
+	dropCookies(h, reserved)
 
 	// THE FORWARDING HEADERS ARE THE EDGE'S ALONE: whatever the browser or a hop before
 	// wrote is dropped, and the scheme is the preview origin's, not the relay's.
@@ -1093,20 +1101,17 @@ type PreviewObserver interface {
 	PreviewStripped(reason string)
 }
 
-// reportBreaches counts what h, the request as the browser sent it, carries that a
-// front end covering the preview domain adds, and warns once for b, naming the fields
-// and cookies, never what they hold.
-func (s *Server) reportBreaches(h http.Header, b *previewBinding) {
+// breaches is what h, a request as the browser sent it, carries that a front end
+// covering the preview domain adds: each reason once, and the fields and cookies that
+// showed it, by name.
+func (s *Server) breaches(h http.Header) ([]string, map[string]bool) {
 	var reasons []string
-	warned := b == nil || b.breachWarned.Load()
 	names := map[string]bool{}
 	add := func(reason, name string) {
 		if !slices.Contains(reasons, reason) {
 			reasons = append(reasons, reason)
 		}
-		if !warned {
-			names[name] = true
-		}
+		names[name] = true
 	}
 
 	cookies := cookieNames(h)
@@ -1124,7 +1129,7 @@ func (s *Server) reportBreaches(h http.Header, b *previewBinding) {
 		}
 	}
 	for _, c := range webauth.FrontDoorCookies {
-		if slices.Contains(cookies, c) {
+		if cookies[c] {
 			add(BreachCloudflareAccess, "cookie "+c)
 		}
 	}
@@ -1136,40 +1141,84 @@ func (s *Server) reportBreaches(h http.Header, b *previewBinding) {
 		if a.Header != "" && len(h.Values(a.Header)) > 0 {
 			add(BreachAssertion, http.CanonicalHeaderKey(a.Header))
 		}
-		if a.Cookie != "" && slices.Contains(cookies, a.Cookie) {
+		if a.Cookie != "" && cookies[a.Cookie] {
 			add(BreachAssertion, "cookie "+a.Cookie)
 		}
 	}
 
-	if len(reasons) == 0 {
+	return reasons, names
+}
+
+// countBreaches counts, by reason, what a request to a preview host carries that a front
+// end adds: once a request, as it arrives, whether it is then handed off, redeemed or
+// proxied, so a front end covering the preview domain is counted even before anyone has
+// a preview session.
+func (s *Server) countBreaches(h http.Header) {
+	o := s.opts.Previews.Observer
+	if o == nil {
 		return
 	}
-	if o := s.opts.Previews.Observer; o != nil {
-		for _, r := range reasons {
-			o.PreviewStripped(r)
-		}
-	}
-	if !warned && b.breachWarned.CompareAndSwap(false, true) {
-		s.opts.Log.Warn("a preview request carried what a front end adds; it was taken out before the guest "+
-			"was sent the request, and the preview contract is not kept: no identity front end may cover the "+
-			"preview domain (ADR-045)", "workspace", b.target.Workspace,
-			"fields", strings.Join(slices.Sorted(maps.Keys(names)), ", "))
+	reasons, _ := s.breaches(h)
+	for _, r := range reasons {
+		o.PreviewStripped(r)
 	}
 }
 
-// cookieNames is the name of every cookie h carries, as dropCookies reads one.
-func cookieNames(h http.Header) []string {
-	var names []string
+// warnBreaches warns once for b of what h, the request as the browser sent it, carries
+// that a front end adds, naming the fields and cookies, never what they hold.
+func (s *Server) warnBreaches(h http.Header, b *previewBinding) {
+	if b.breachWarned.Load() {
+		return
+	}
+	reasons, names := s.breaches(h)
+	if len(reasons) == 0 || !b.breachWarned.CompareAndSwap(false, true) {
+		return
+	}
+	s.opts.Log.Warn("a preview request carried what a front end adds; it was taken out before the guest "+
+		"was sent the request, and the preview contract is not kept: no identity front end may cover the "+
+		"preview domain (ADR-045)", "workspace", b.target.Workspace,
+		"fields", strings.Join(slices.Sorted(maps.Keys(names)), ", "))
+}
+
+// cookiePairs is each cookie h carries and its name, in step, the name as the edge
+// reads one: trimmed of every kind of space, so a name a browser would never send (one
+// behind a no-break space) is still read as the name it spells.
+func cookiePairs(h http.Header) ([]string, []string) {
+	var names, pairs []string
 	for _, line := range h.Values("Cookie") {
 		for _, cookie := range strings.Split(line, ";") {
-			name, _, _ := strings.Cut(strings.TrimSpace(cookie), "=")
-			if name = strings.Trim(name, " \t"); name != "" {
-				names = append(names, name)
+			c := strings.TrimSpace(cookie)
+			name, _, _ := strings.Cut(c, "=")
+			if name = strings.TrimSpace(name); c != "" {
+				names, pairs = append(names, name), append(pairs, c)
 			}
 		}
 	}
 
-	return names
+	return names, pairs
+}
+
+// cookieNames is the name of every cookie h carries, as cookiePairs reads one.
+func cookieNames(h http.Header) map[string]bool {
+	names, _ := cookiePairs(h)
+	set := make(map[string]bool, len(names))
+	for _, n := range names {
+		set[n] = true
+	}
+
+	return set
+}
+
+// assertionCookie says name is the cookie a configured issuer reads a proxy's
+// assertion from.
+func (s *Server) assertionCookie(name string) bool {
+	for _, issuer := range s.opts.Issuers {
+		if issuer.Assertion != nil && issuer.Assertion.Cookie != "" && issuer.Assertion.Cookie == name {
+			return true
+		}
+	}
+
+	return false
 }
 
 // stripAssertions takes out the header and the cookie each configured issuer reads
@@ -1199,15 +1248,10 @@ func dropCookies(h http.Header, drop func(name, cookie string) bool) {
 	}
 
 	var kept []string
-	for _, line := range lines {
-		for _, cookie := range strings.Split(line, ";") {
-			c := strings.TrimSpace(cookie)
-			name, _, _ := strings.Cut(c, "=")
-			// THE NAME AS THE EDGE READS IT, trimmed of spaces and tabs.
-			name = strings.Trim(name, " \t")
-			if c != "" && !drop(name, c) {
-				kept = append(kept, c)
-			}
+	names, pairs := cookiePairs(h)
+	for i, c := range pairs {
+		if !drop(names[i], c) {
+			kept = append(kept, c)
 		}
 	}
 	h.Del("Cookie")

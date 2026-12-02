@@ -4,8 +4,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -497,5 +499,36 @@ func TestASessionThatEndsDuringTheCallbackForwardsNothing(t *testing.T) {
 		rec.Header().Get("Location") != "" || strings.Contains(rec.Body.String(), "the-providers-secret-code") {
 		t.Errorf("a callback whose session ended as it read the workspace answered %d to %q, want 401 and "+
 			"nothing forwarded", rec.Code, rec.Header().Get("Location"))
+	}
+}
+
+// A PROVIDER'S REFUSAL REACHES THE CALLBACK AS THE CODE FLOW WRITES ONE, and an answer
+// that repeats a field is refused rather than forwarded twice.
+func TestAProvidersRefusalIsBrokeredAndARepeatIsNot(t *testing.T) {
+	t.Parallel()
+
+	pr := newPreviewRig(t)
+	b := pr.signIn()
+	preview := pr.openPreview(b)
+
+	ticket := ticketOf(t, pr.startSignIn(preview, providerURL(nil), "/cb", nil))
+	refusal := url.Values{"state": {ticket}, "error": {"access_denied"}, "error_description": {"no"},
+		"error_uri": {"https://provider.example/e"}, "iss": {"https://provider.example"}, "extra": {"x"}}
+	back := pr.do(http.MethodGet, BrokerCallbackPath+"?"+refusal.Encode(), b.send)
+
+	got, err := url.Parse(back.Header().Get("Location"))
+	if err != nil || back.Code != http.StatusSeeOther {
+		t.Fatalf("a provider's refusal answered %d to %q", back.Code, back.Header().Get("Location"))
+	}
+	want := url.Values{"state": {"app-state"}, "error": {"access_denied"}, "error_description": {"no"},
+		"error_uri": {"https://provider.example/e"}, "iss": {"https://provider.example"}}
+	if q := got.Query(); !maps.EqualFunc(q, want, slices.Equal) {
+		t.Errorf("the refusal was forwarded as %v; want %v", q, want)
+	}
+
+	ticket = ticketOf(t, pr.startSignIn(preview, providerURL(nil), "/cb", nil))
+	twice := BrokerCallbackPath + "?state=" + url.QueryEscape(ticket) + "&code=one&code=two"
+	if again := pr.do(http.MethodGet, twice, b.send); again.Code != http.StatusBadRequest {
+		t.Errorf("an answer naming two codes answered %d to %q; want 400", again.Code, again.Header().Get("Location"))
 	}
 }

@@ -90,7 +90,6 @@ func openAssembled(
 
 		t.Fatalf("app.ServeMetrics: %v", err)
 	}
-	t.Cleanup(func() { served.Close(context.WithoutCancel(t.Context())) })
 
 	// THE CONTROLLER'S OWN LOOPS END AT CLOSE, not with the test's context:
 	// t.Context() is cancelled before the cleanups run, and a restarted stack
@@ -100,6 +99,7 @@ func openAssembled(
 	ctl, err := cp.BecomeController(loops, func() {})
 	if err != nil {
 		stopLoops()
+		served.Close(context.WithoutCancel(t.Context()))
 		_ = cp.Close()
 
 		t.Fatalf("BecomeController: %v", err)
@@ -116,6 +116,10 @@ func openAssembled(
 			}
 
 			stopLoops()
+
+			// THE ENDPOINT BEFORE THE LEDGER IT READS, so a restart over the same directory
+			// finds neither held.
+			served.Close(context.WithoutCancel(t.Context()))
 
 			if errs := ctl.Close(); len(errs) > 0 {
 				t.Errorf("the controller's loops: %v", errs)
