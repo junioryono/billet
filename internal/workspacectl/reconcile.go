@@ -830,7 +830,13 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 	c.startedWithToken(ctx, ws, cmp, deliveries, res)
 
 	if noClone != "" && firstSend {
-		if err := c.alloc.SetWorkspaceClone(ctx, ws.ID, workspace.CloneRefused, noClone); err != nil {
+		// RECORDED THOUGH THE PASS ENDS, as a start nothing acted on is: the start is proved.
+		recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unattemptedRecordBudget)
+		err := c.alloc.SetWorkspaceClone(recordCtx, ws.ID, workspace.CloneRefused, noClone)
+
+		cancel()
+
+		if err != nil {
 			c.log.Warn("could not record why a workspace's start asked no clone; its host is asked once it can say",
 				"workspace", ws.ID, "reason", string(noClone), "error", err)
 		}

@@ -799,8 +799,8 @@ func (r *Runner) workspaceDestroy(ctx context.Context, cmd nodeapi.WorkspaceComm
 	return nil
 }
 
-// checkClone refuses a clone on any command but a workspace's launch, and a ref the
-// guest's grammar refuses.
+// checkClone refuses a clone on any command but a workspace's launch, at a ref the guest's
+// grammar refuses, or beside no repository token.
 func checkClone(kind nodeapi.CommandKind, cmd nodeapi.WorkspaceCommand) error {
 	if cmd.Clone == nil {
 		return nil
@@ -812,6 +812,13 @@ func checkClone(kind nodeapi.CommandKind, cmd nodeapi.WorkspaceCommand) error {
 
 	if err := guestclone.CheckRef(cmd.Clone.Ref); err != nil {
 		return fmt.Errorf("the launch's clone: %w", err)
+	}
+
+	// A CLONE RIDES ONLY BESIDE A REPOSITORY TOKEN (#1150), as the plane holds it.
+	if !slices.ContainsFunc(cmd.Deliveries, func(d nodeapi.WorkspaceDelivery) bool {
+		return d.Kind == nodeapi.DeliveryRepositoryToken
+	}) {
+		return errors.New("the launch carries a clone and no repository token")
 	}
 
 	return nil

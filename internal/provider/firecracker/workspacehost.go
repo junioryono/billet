@@ -587,6 +587,10 @@ func (p *Provider) attachCheckout(ctx context.Context, name, volume, workspaceID
 		if err := p.repositoryTokenLocked(ctx, j, res, workspaceID, *tok); err != nil {
 			return err
 		}
+
+		if err := p.cloneTokenedLocked(j, &res); err != nil {
+			return err
+		}
 	}
 
 	return p.mergeMetadataLocked(ctx, j, checkoutBytesKey, strconv.FormatInt(size, 10), "checkout's size")

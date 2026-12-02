@@ -10,6 +10,7 @@ import (
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/github"
+	"github.com/junioryono/billet/internal/guestclone"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/workspace"
 	"github.com/junioryono/billet/internal/workspacectl"
@@ -340,8 +341,80 @@ func TestAGuestThatNeverAnswersIsAskedLessOften(t *testing.T) {
 		t.Fatalf("a guest left unanswered past four times the interval was asked %d times, want once", got)
 	}
 
+	// AN ANSWER, EVEN ONE STILL PENDING, puts the asks back at the find interval.
+	wire.mu.Lock()
+	wire.clone = &nodeapi.CloneOutcome{State: string(guestclone.Pending)}
+	wire.mu.Unlock()
+
+	// THREE UNANSWERED: eight times the interval.
+	if got := asks(239 * time.Second); got != 0 {
+		t.Fatalf("a guest that left three asks unanswered was asked again %d times within eight times the interval", got)
+	}
+
+	if got := asks(2 * time.Second); got != 1 {
+		t.Fatalf("a guest left unanswered past eight times the interval was asked %d times, want once", got)
+	}
+
+	if got := asks(31 * time.Second); got != 1 {
+		t.Fatalf("a guest that answered was asked %d times a find interval later, want once", got)
+	}
+
+	// AND THE SPACING STOPS GROWING at ten minutes, however long the guest is silent.
+	wire.mu.Lock()
+	wire.clone = nil
+	wire.mu.Unlock()
+
+	for i := range 8 {
+		if got := asks(601 * time.Second); got != 1 {
+			t.Fatalf("ask %d of a silent guest: asked %d times in ten minutes, want once", i, got)
+		}
+	}
+
 	if state, _ := cloneOf(t, a, ws.ID); state != workspace.ClonePending {
 		t.Errorf("an unanswered clone is %q, want pending", state)
+	}
+}
+
+// WHY A START ASKED NO CLONE IS RECORDED ONLY ONCE THE START IS PROVED (#1150): a start no
+// node process took may be taken next by one that carries the clone, so it settles nothing.
+func TestAStartNothingTookSettlesNoClone(t *testing.T) {
+	t.Parallel()
+
+	ctl, a, wire, access, clock := cloneControllerWithAccess(t)
+	access.set(fmt.Errorf("github: proved acme/web: %w", github.ErrNoWriteAccess))
+
+	wire.mu.Lock()
+	wire.unattempted = true
+	wire.mu.Unlock()
+
+	ws, err := ctl.Create(t.Context(), workspacectl.CreateRequest{
+		Owner: "octocat", Organisation: "acme", Repository: "acme/web", Name: "untaken", By: "test",
+		GoldenID: publishedGoldenFor(t, ctl, a),
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	passes(t, ctl, 2)
+
+	if got := wire.count(nodeapi.CommandWorkspaceLaunch); got == 0 {
+		t.Fatal("no start was sent")
+	}
+
+	if state, why := cloneOf(t, a, ws.ID); state != workspace.ClonePending {
+		t.Fatalf("a start nothing took settled the clone %q/%q, want it pending", state, why)
+	}
+
+	// THE NEXT START IS TAKEN, still without a token, and says why.
+	wire.mu.Lock()
+	wire.unattempted = false
+	wire.mu.Unlock()
+
+	clock.advance(time.Minute)
+	passes(t, ctl, 2)
+
+	if state, why := cloneOf(t, a, ws.ID); state != workspace.CloneRefused || why != workspace.CloneNoToken {
+		t.Errorf("the clone after a start taken without a token is %q/%q, want refused/no_token", state, why)
 	}
 }
 
@@ -349,17 +422,27 @@ func TestAGuestThatNeverAnswersIsAskedLessOften(t *testing.T) {
 func TestACreateNamingARefGitRefusesIsRefused(t *testing.T) {
 	t.Parallel()
 
-	ctl, a, _, _, _ := tokenController(t)
+	ctl, a, _, _ := cloneController(t)
 
-	_, err := ctl.Create(t.Context(), workspacectl.CreateRequest{
-		Owner: "octocat", Organisation: "acme", Repository: "acme/web", Name: "flagged", By: "test",
-		Ref: "--upload-pack=touch",
-	})
-	if !errors.Is(err, alloc.ErrWorkspaceRefused) {
+	// A GOLDEN IS PUBLISHED, so the same create at a ref git takes is recorded, and only the
+	// ref refuses the first.
+	golden := publishedGoldenFor(t, ctl, a)
+
+	request := func(name, ref string) workspacectl.CreateRequest {
+		return workspacectl.CreateRequest{Owner: "octocat", Organisation: "acme", Repository: "acme/web", Name: name,
+			By: "test", GoldenID: golden, Ref: ref}
+	}
+
+	if _, err := ctl.Create(t.Context(), request("flagged", "--upload-pack=touch")); !errors.Is(err,
+		alloc.ErrWorkspaceRefused) {
 		t.Fatalf("a create naming a ref git reads as a flag = %v, want ErrWorkspaceRefused", err)
 	}
 
 	if open, err := a.OpenWorkspaces(t.Context()); err != nil || len(open) != 0 {
 		t.Errorf("a refused create recorded %d workspaces (%v)", len(open), err)
+	}
+
+	if _, err := ctl.Create(t.Context(), request("taken", "main")); err != nil {
+		t.Fatalf("the same create at a ref git takes = %v", err)
 	}
 }

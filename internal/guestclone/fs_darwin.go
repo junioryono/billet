@@ -16,3 +16,7 @@ func syncFilesystem(dir int) error { return unix.Fsync(dir) }
 
 // devOf is the filesystem st is on.
 func devOf(st *unix.Stat_t) uint64 { return uint64(st.Dev) }
+
+// openUnder opens name under dir as a directory for removal, following no link; macOS
+// mounts no bind mounts, and removeTree compares device numbers besides.
+func openUnder(dir int, name string) (int, error) { return openDir(dir, name) }

@@ -46,7 +46,9 @@ func (u *uniqueRecord) clonesCheckout() bool {
 // repository by the host's record, never the command's word.
 //
 //   - ASKED ALREADY, by a launch whose answer was lost: the key the guest may be reading is
-//     never written again.
+//     never written again, unless this launch asks none and the request's token was never
+//     delivered (CloneTokened): the guest is told its checkout only after the token, so
+//     it never read the request, which is withdrawn rather than read without its token.
 //   - MARKED WITHOUT A REQUEST: the guest may have been told its checkout and passed the
 //     stage that reads the key, so it is not asked at all (NotAsked).
 //   - A CLONE THIS LAUNCH ASKS (clone set, which a launch carrying no token never is) is
@@ -60,7 +62,7 @@ func (u *uniqueRecord) clonesCheckout() bool {
 // request its grammar refuses is never written. A failure to write or record is
 // errCloneUnasked: the fork is kept and the launch asked again.
 func (p *Provider) askCloneLocked(ctx context.Context, j jail, res *resources, clone *provider.CheckoutClone) error {
-	if res.CloneAsked || (res.CheckoutMarked && !res.CloneRequested) {
+	if (res.CloneAsked && (clone != nil || res.CloneTokened)) || (res.CheckoutMarked && !res.CloneRequested) {
 		return nil
 	}
 
@@ -82,7 +84,7 @@ func (p *Provider) askCloneLocked(ctx context.Context, j jail, res *resources, c
 			return fmt.Errorf("%w: withdraw the request: %w", errCloneUnasked, err)
 		}
 
-		res.CloneRequested = false
+		res.CloneRequested, res.CloneAsked = false, false
 
 		if err := p.writeResources(j, *res); err != nil {
 			return fmt.Errorf("%w: %w", errCloneUnasked, err)
@@ -112,6 +114,23 @@ func (p *Provider) askCloneLocked(ctx context.Context, j jail, res *resources, c
 	return nil
 }
 
+// cloneTokenedLocked records that an asked clone's repository token is in the guest's
+// metadata, before the guest is told its checkout; a record that fails keeps the fork for
+// the launch to be asked again (errCloneUnasked).
+func (p *Provider) cloneTokenedLocked(j jail, res *resources) error {
+	if !res.CloneAsked || res.CloneTokened {
+		return nil
+	}
+
+	res.CloneTokened = true
+
+	if err := p.writeResources(j, *res); err != nil {
+		return fmt.Errorf("%w: %w", errCloneUnasked, err)
+	}
+
+	return nil
+}
+
 // CloneOutcome says what became of instance's clone, as its guest's status service says,
 // for the named workspace's fork, proved unique and released. Its connection is made
 // under the lease's lock, to the VMM the record describes, and the exchange with the
@@ -130,7 +149,12 @@ func (p *Provider) CloneOutcome(ctx context.Context, instance, workspace string)
 	// THE VMM'S SOCKET IS ASKED FOR THE PORT; a test's dialer reaches the service itself.
 	stream := conn
 
-	if raw, ok := conn.(net.Conn); ok && p.cloneDialer == nil {
+	if p.cloneDialer == nil {
+		raw, ok := conn.(net.Conn)
+		if !ok {
+			return provider.CloneOutcome{}, fmt.Errorf("firecracker: %s's vsock socket is no connection", instance)
+		}
+
 		if stream, err = handshakeVsock(ctx, raw, res.UID, guestclone.Port); err != nil {
 			return provider.CloneOutcome{}, fmt.Errorf("firecracker: reach %s's clone status: %w", instance, err)
 		}

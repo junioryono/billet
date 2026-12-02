@@ -226,3 +226,53 @@ func TestAnAnnotatedTagsIDIsNoCommit(t *testing.T) {
 		t.Errorf("the refused clone left %v in the checkout", names)
 	}
 }
+
+// A MOVE A RENAME REFUSED PARTWAY LEAVES BOTH HALVES, read as interrupted: what was moved
+// stays in the checkout, the rest stays staged with .git among it, and nothing is removed,
+// so the checkout never reads as cloned, nor as a checkout that was never cloned into.
+// Not parallel: it replaces the package's rename.
+func TestAMoveRefusedPartwayLeavesBothHalves(t *testing.T) {
+	s, _ := newGitServer(t)
+	dir := checkout(t)
+
+	calls := 0
+	renameEntry = func(from int, fromName string, to int, toName string) error {
+		calls++
+		if calls == 2 {
+			return unix.EEXIST
+		}
+
+		return renameNoReplace(from, fromName, to, toName)
+	}
+
+	t.Cleanup(func() { renameEntry = renameNoReplace })
+
+	if got := Clone(t.Context(), Request{Repository: "acme/api"}, dir, s.options(t, tokenHelper)); got !=
+		(Outcome{State: Refused, Reason: Interrupted}) {
+		t.Fatalf("a move refused partway = %+v, want refused interrupted", got)
+	}
+
+	if calls != 2 {
+		t.Fatalf("the move made %d renames, want it to stop at the refused second", calls)
+	}
+
+	if _, err := os.Stat(filepath.Join(dir, stagingName, ".git")); err != nil {
+		t.Errorf("the staged .git is gone after a move refused partway: %v", err)
+	}
+
+	if _, err := os.Stat(filepath.Join(dir, ".git")); !os.IsNotExist(err) {
+		t.Errorf("the checkout holds .git after a move refused before it: %v", err)
+	}
+
+	if names := entries(t, dir); len(names) != 2 {
+		t.Errorf("the checkout holds %v, want the one entry moved and the staging directory", names)
+	}
+
+	// AND THE NEXT RUN READS IT AS INTERRUPTED, touching nothing.
+	renameEntry = renameNoReplace
+
+	if got := Clone(t.Context(), Request{Repository: "acme/api"}, dir, s.options(t, tokenHelper)); got !=
+		(Outcome{State: Refused, Reason: Interrupted}) {
+		t.Errorf("the run after a move refused partway = %+v, want refused interrupted", got)
+	}
+}

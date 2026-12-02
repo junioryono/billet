@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/guestclone"
 	"github.com/junioryono/billet/internal/provider"
 )
@@ -448,5 +449,98 @@ func TestNoStreamReachesTheClonesStatusService(t *testing.T) {
 
 	if _, err := h.p.DialGuest(t.Context(), theInstance, guestclone.Port); !errors.Is(err, errCloneStatusPort) {
 		t.Fatalf("DialGuest(%d) = %v, want it refused as the clone's status service", guestclone.Port, err)
+	}
+}
+
+// A CLONE WHOSE TOKEN NEVER REACHED ITS GUEST IS WITHDRAWN BY A LAUNCH CARRYING NONE
+// (#1150): the guest is told its checkout only after the token, so it never read the
+// request, which a tokenless retry withdraws rather than let it be read without its token.
+func TestACloneWhoseTokenNeverArrivedIsWithdrawnByATokenlessRetry(t *testing.T) {
+	t.Parallel()
+
+	h, _ := checkoutHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	var vmm *fakeVMM
+
+	h.mu.Lock()
+	h.onJailer = func(id string) {
+		vmm = h.serveVMM(t, id)
+		vmm.mu.Lock()
+		vmm.failMetadataKey = agentauth.MetadataRepositoryToken
+		vmm.mu.Unlock()
+	}
+	h.mu.Unlock()
+
+	if _, err := h.p.LaunchWorkspace(t.Context(), aCloneSpec(t, "main"), "gold-1", want); err == nil {
+		t.Fatal("a launch whose token could not be delivered succeeded")
+	}
+
+	if i := patchIndex(patched(vmm), checkoutCloneKey); i < 0 {
+		t.Fatal("the first launch never asked the clone, so the retry proves nothing")
+	}
+
+	if i := patchIndex(patched(vmm), checkoutBytesKey); i >= 0 {
+		t.Fatal("the guest was told its checkout though its token never arrived")
+	}
+
+	vmm.mu.Lock()
+	vmm.failMetadataKey = ""
+	vmm.mu.Unlock()
+
+	h.mu.Lock()
+	h.onJailer = func(string) { t.Error("a launch asked again started a jailer") }
+	h.mu.Unlock()
+
+	// THE RETRY CARRIES NO TOKEN, its repository's refused by GitHub meanwhile.
+	spec := aCheckoutSpec(t)
+	spec.Workspace.Clone = &provider.CheckoutClone{Ref: "main"}
+
+	before := len(patched(vmm))
+
+	if _, err := h.p.LaunchWorkspace(t.Context(), spec, "gold-1", want); err != nil {
+		t.Fatalf("the tokenless launch asked again: %v", err)
+	}
+
+	again := patched(vmm)[before:]
+
+	withdrawn, told := patchIndex(again, checkoutCloneKey), patchIndex(again, checkoutBytesKey)
+	if withdrawn < 0 || metadataValue(again[withdrawn].body, checkoutCloneKey) != "" || told < withdrawn {
+		t.Fatalf("the request was withdrawn at %d and the checkout told at %d: %v", withdrawn, told, again)
+	}
+
+	if got, err := h.p.CloneOutcome(t.Context(), theInstance, theWorkspaceID); err != nil || !got.NotAsked {
+		t.Errorf("CloneOutcome = %+v, %v; want NotAsked", got, err)
+	}
+}
+
+// A CLONE ASKED BESIDE ITS DELIVERED TOKEN IS NEVER WITHDRAWN (#1150): its guest may be
+// reading the request, so a tokenless launch asked again leaves the key as it is.
+func TestATokenedCloneIsNeverWithdrawnByATokenlessRetry(t *testing.T) {
+	t.Parallel()
+
+	h, _ := checkoutHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	vmm, err := launchWorkspace(t, h, aCloneSpec(t, "main"), want)
+	if err != nil {
+		t.Fatalf("LaunchWorkspace: %v", err)
+	}
+
+	spec := aCheckoutSpec(t)
+	spec.Workspace.Clone = &provider.CheckoutClone{Ref: "main"}
+
+	before := len(patched(vmm))
+
+	if _, err := h.p.LaunchWorkspace(t.Context(), spec, "gold-1", want); err != nil {
+		t.Fatalf("the tokenless launch asked again: %v", err)
+	}
+
+	if i := patchIndex(patched(vmm)[before:], checkoutCloneKey); i >= 0 {
+		t.Fatal("a tokenless launch asked again rewrote a clone its guest may be reading")
+	}
+
+	if !recordedClone(t, h) {
+		t.Error("the jail no longer records its guest asked to clone")
 	}
 }

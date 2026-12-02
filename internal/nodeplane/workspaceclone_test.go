@@ -36,7 +36,7 @@ func TestACloneGoesOnlyToAProcessThatKnowsIt(t *testing.T) {
 
 	launch := nodeapi.WorkspaceCommand{Compute: "c1", Repository: "acme/web", Snapshot: "gold-1",
 		Network: &nodeapi.WorkspaceNetwork{Allow: []string{}, PreviewPorts: []uint16{}},
-		Clone:   &nodeapi.WorkspaceClone{Ref: "main"}}
+		Clone:   &nodeapi.WorkspaceClone{Ref: "main"}, Deliveries: nodeapi.WorkspaceDeliveries{aToken()}}
 	status := nodeapi.WorkspaceCommand{Compute: "c1", Workspace: strings.Repeat("a", 32)}
 
 	send := func(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) chan nodeapi.CommandResult {
@@ -109,5 +109,18 @@ func TestACloneGoesOnlyToAProcessThatKnowsIt(t *testing.T) {
 			!strings.Contains(err.Error(), "clone") {
 			t.Errorf("%s clone was queued: %v", name, err)
 		}
+	}
+
+	// A CLONE WITHOUT A TOKEN IS A START NOTHING ACTED ON, never queued.
+	tokenless := launch
+	tokenless.Deliveries = nil
+
+	res, _, err := p.WorkspaceCommand(t.Context(), "n1", nodeapi.CommandWorkspaceLaunch, tokenless, WorkspaceDispatch{})
+	if err != nil || res.Workspace == nil || !res.Workspace.NotAttempted || !strings.Contains(res.Error, "no repository token") {
+		t.Errorf("a clone with no token answered %+v, %v; want a start nothing acted on", res, err)
+	}
+
+	if cmd, took, err := p.Poll(t.Context(), "n1", "current"); err != nil || took {
+		t.Errorf("a clone with no token was queued: %s, %t, %v", cmd.Kind, took, err)
 	}
 }

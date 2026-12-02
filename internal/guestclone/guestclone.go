@@ -29,6 +29,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -99,7 +100,7 @@ func ParseRequest(raw []byte) (Request, error) {
 		return Request{}, fmt.Errorf("guestclone: a request of %d bytes, past the %d one is read to", len(raw), maxRequest)
 	}
 
-	if err := oneOfEachKey(raw); err != nil {
+	if err := oneOfEachKey(raw, "repository", "ref"); err != nil {
 		return Request{}, err
 	}
 
@@ -291,8 +292,9 @@ func (o Outcome) encode() ([]byte, error) {
 }
 
 // oneOfEachKey refuses a JSON object that names one key twice, which encoding/json reads
-// as its last value: an answer saying two things is neither of them.
-func oneOfEachKey(raw []byte) error {
+// as its last value, or a key that is not one of names spelled exactly, which it matches
+// to a field whatever its case: an answer saying two things is neither of them.
+func oneOfEachKey(raw []byte, names ...string) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 
 	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
@@ -312,6 +314,10 @@ func oneOfEachKey(raw []byte) error {
 			return errors.New("guestclone: a JSON object naming a key twice")
 		}
 
+		if !slices.Contains(names, key) {
+			return errors.New("guestclone: a JSON object naming a key of no field")
+		}
+
 		seen[key] = true
 
 		var value json.RawMessage
@@ -325,7 +331,7 @@ func oneOfEachKey(raw []byte) error {
 
 // decodeOutcome reads one outcome, strictly.
 func decodeOutcome(raw []byte) (Outcome, error) {
-	if err := oneOfEachKey(raw); err != nil {
+	if err := oneOfEachKey(raw, "state", "reason", "commit"); err != nil {
 		return Outcome{}, err
 	}
 

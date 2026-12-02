@@ -48,6 +48,7 @@ func TestACreatesCloneReachesTheBackend(t *testing.T) {
 
 	cmd := aLaunch()
 	cmd.Clone = &nodeapi.WorkspaceClone{Ref: "feature/x"}
+	cmd.Repository, cmd.Deliveries = "acme/web", nodeapi.WorkspaceDeliveries{aDelivered()}
 
 	if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, false); !res.OK {
 		t.Fatalf("the launch = %+v", res)
@@ -68,17 +69,23 @@ func TestACloneThatIsNotACreatesIsRefusedUnasked(t *testing.T) {
 	t.Parallel()
 
 	for name, c := range map[string]struct {
-		kind nodeapi.CommandKind
-		ref  string
+		kind    nodeapi.CommandKind
+		ref     string
+		noToken bool
 	}{
-		"a fork's":                  {nodeapi.CommandWorkspaceFork, "main"},
-		"a resume's":                {nodeapi.CommandWorkspaceResume, "main"},
-		"a ref git reads as a flag": {nodeapi.CommandWorkspaceLaunch, "--upload-pack=x"},
+		"a fork's":                  {kind: nodeapi.CommandWorkspaceFork, ref: "main"},
+		"a resume's":                {kind: nodeapi.CommandWorkspaceResume, ref: "main"},
+		"a ref git reads as a flag": {kind: nodeapi.CommandWorkspaceLaunch, ref: "--upload-pack=x"},
+		"a launch with no token":    {kind: nodeapi.CommandWorkspaceLaunch, ref: "main", noToken: true},
 	} {
 		r, host := launchingRunner(t, nil)
 
 		cmd := aLaunch()
 		cmd.Clone = &nodeapi.WorkspaceClone{Ref: c.ref}
+
+		if !c.noToken {
+			cmd.Repository, cmd.Deliveries = "acme/web", nodeapi.WorkspaceDeliveries{aDelivered()}
+		}
 
 		res := r.WorkspaceCommand(t.Context(), c.kind, cmd, false)
 		if res.OK || !res.Workspace.NotAttempted || !strings.Contains(res.Error, "clone") {

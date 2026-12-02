@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 
@@ -105,6 +106,18 @@ func (p *Plane) WorkspaceCommand(
 
 	if err := checkClone(kind, body); err != nil {
 		return nodeapi.CommandResult{}, "", err
+	}
+
+	// A CLONE RIDES ONLY BESIDE A REPOSITORY TOKEN (#1150), whose proof by GitHub's id is
+	// what makes the repository cloned the workspace's: ANSWERED, NOT AN ERROR, as a start
+	// nothing acted on, which the controller asks again composed afresh.
+	if body.Clone != nil && !slices.ContainsFunc(body.Deliveries, func(d nodeapi.WorkspaceDelivery) bool {
+		return d.Kind == nodeapi.DeliveryRepositoryToken
+	}) {
+		return nodeapi.CommandResult{
+			Error:     fmt.Sprintf("nodeplane: a %s carries a clone and no repository token", kind),
+			Workspace: &nodeapi.WorkspaceResult{NotAttempted: true},
+		}, "", nil
 	}
 
 	id, err := commandID()

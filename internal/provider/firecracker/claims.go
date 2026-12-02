@@ -499,6 +499,10 @@ type resources struct {
 	// a launch asked again after a write whose record failed knows a request may be in the
 	// guest's metadata, and withdraws it unless it asks for it again (#1150).
 	CloneRequested bool `json:"clone_requested,omitempty"`
+	// CloneTokened is an asked clone's repository token in the guest's metadata, recorded
+	// once delivered and before the guest is told its checkout: a clone asked but never
+	// tokened was never read, so a launch carrying no token withdraws it (#1150).
+	CloneTokened bool `json:"clone_tokened,omitempty"`
 	// Released is a restore's guest released from the hold its golden was captured
 	// at, recorded once the release was answered: a VMM that runs proves only that its
 	// load was resumed, and a node that died between the two leaves its guest held.

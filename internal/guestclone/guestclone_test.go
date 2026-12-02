@@ -71,6 +71,8 @@ func TestARequestIsReadStrictly(t *testing.T) {
 		`{"repository":"acme/api","ref":"main","url":"https://x"}`,
 		`{"repository":"acme/api","ref":"main"} {}`,
 		`{"repository":"acme/other","ref":"main","repository":"acme/api"}`,
+		`{"repository":"acme/api","ref":"main","Ref":"other"}`,
+		`{"Repository":"acme/api","ref":"main"}`,
 		`{"repository":"acme/api","ref":"-x"}`,
 		`{"repository":"acme","ref":"main"}`,
 		`[]`,
@@ -241,5 +243,25 @@ func TestAnAnswerNoGuestOfThisPackageWritesIsUnanswered(t *testing.T) {
 		}
 
 		_ = node.Close()
+	}
+}
+
+// AN OUTCOME NAMING A FIELD BUT BY ITS EXACT NAME IS UNREADABLE: encoding/json matches a key
+// to a field whatever its case, so "State" beside "state" would say two things.
+func TestAnOutcomeNamesItsFieldsExactly(t *testing.T) {
+	t.Parallel()
+
+	if _, err := decodeOutcome([]byte(`{"state":"cloned"}`)); err != nil {
+		t.Fatalf("an outcome named exactly was refused: %v", err)
+	}
+
+	for _, raw := range []string{
+		`{"state":"refused","reason":"failed","State":"cloned"}`,
+		`{"State":"cloned"}`,
+		`{"state":"refused","Reason":"failed"}`,
+	} {
+		if o, err := decodeOutcome([]byte(raw)); err == nil {
+			t.Errorf("decodeOutcome(%s) = %+v, want it refused", raw, o)
+		}
 	}
 }

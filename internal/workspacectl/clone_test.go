@@ -35,3 +35,27 @@ func TestEveryReasonTheGuestGivesIsOneTheLedgerRecords(t *testing.T) {
 		}
 	}
 }
+
+// ONLY A GUEST'S WELL-FORMED WORD THAT ITS CLONE GOES ON IS AN ANSWER THAT SETTLES
+// NOTHING: anything else in no form a host gives counts as no answer at all.
+func TestOnlyAWellFormedPendingIsAPendingAnswer(t *testing.T) {
+	t.Parallel()
+
+	if !clonePending(nodeapi.CloneOutcome{State: string(guestclone.Pending)}) {
+		t.Error("the guest's pending was not read as pending")
+	}
+
+	for _, o := range []nodeapi.CloneOutcome{
+		{},
+		{State: "cloning"},
+		{State: string(guestclone.Pending), Reason: string(guestclone.Failed)},
+		{State: string(guestclone.Pending), Commit: "abc"},
+		{State: string(guestclone.Pending), NotAsked: true},
+		{State: string(guestclone.Pending), GoldenPredates: true},
+		{State: string(guestclone.Cloned)},
+	} {
+		if clonePending(o) {
+			t.Errorf("%+v was read as the guest's pending", o)
+		}
+	}
+}

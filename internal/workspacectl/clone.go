@@ -28,6 +28,11 @@ const cloneBudget = 20 * time.Second
 // its node's command loop less and less.
 const cloneBackoffMax = 10 * time.Minute
 
+// cloneAskBound bounds one ask within the step's budget, so a command waiting in the
+// queue of a node busy with a golden build or a suspend, or of one that stopped polling,
+// costs a pass this long and never the whole budget.
+const cloneAskBound = 8 * time.Second
+
 // cloneFor is what a create's start asks of its clone: the clone to send, or the reason
 // none is (its host's process predates the clone, or the start carries no repository
 // token, without which nothing proves the repository cloned is the one the workspace was
@@ -52,8 +57,17 @@ func cloneFor(ws workspace.Workspace, target nodeplane.WorkspaceTarget, tokened 
 // the workspaces in turn across passes, and records what the guest says once it has
 // ended. An answer that cannot be read, or none, leaves the clone pending.
 func (c *Controller) clones(ctx context.Context) error {
-	open, err := c.alloc.OpenWorkspaces(ctx)
+	// THE WHOLE STEP IS HELD TO ITS BUDGET, its read of the ledger included, and each ask
+	// to its own bound within it (cloneAskBound).
+	budget, cancel := context.WithTimeout(ctx, cloneBudget)
+	defer cancel()
+
+	open, err := c.alloc.OpenWorkspaces(budget)
 	if err != nil {
+		if ctx.Err() == nil && budget.Err() != nil {
+			return nil
+		}
+
 		return err
 	}
 
@@ -79,11 +93,6 @@ func (c *Controller) clones(ctx context.Context) error {
 	if len(pending) == 0 {
 		return nil
 	}
-
-	// THE WHOLE STEP IS HELD TO ITS BUDGET, each ask to what is left of it: a command that
-	// waits in a node's queue, or for a node that stopped polling, ends with the budget.
-	budget, cancel := context.WithTimeout(ctx, cloneBudget)
-	defer cancel()
 
 	start := c.cloneNext % len(pending)
 
@@ -148,10 +157,24 @@ func (c *Controller) clone(ctx context.Context, ws workspace.Workspace) error {
 
 	c.cloneAsked[ws.CurrentCompute] = now
 
-	res, _, err := c.Ask(ctx, cmp.Node, nodeapi.CommandWorkspaceClone,
+	askCtx, cancel := context.WithTimeout(ctx, cloneAskBound)
+	defer cancel()
+
+	res, _, err := c.Ask(askCtx, cmp.Node, nodeapi.CommandWorkspaceClone,
 		nodeapi.WorkspaceCommand{Compute: cmp.ID, Provider: cmp.Provider, Workspace: ws.ID},
 		nodeplane.WorkspaceDispatch{Provider: cmp.Provider})
 	if err != nil {
+		// AN ASK NO ANSWER ENDED IS AN UNANSWERED ONE, spaced out like a guest's silence,
+		// and its bound running out is no failure of the pass.
+		c.cloneUnanswered[ws.CurrentCompute]++
+
+		if askCtx.Err() != nil {
+			c.log.Debug("a host did not answer what became of a workspace's clone in time; it is asked again",
+				"workspace", ws.ID, "compute", cmp.ID, "node", cmp.Node)
+
+			return nil
+		}
+
 		return err
 	}
 
@@ -166,9 +189,17 @@ func (c *Controller) clone(ctx context.Context, ws workspace.Workspace) error {
 		return nil
 	}
 
+	// ONLY AN ANSWER IN A FORM A HOST GIVES puts the asks back at the find interval: one
+	// in none is unanswered, as silence is.
+	state, why, settled := cloneOutcome(*res.Workspace.Clone)
+	if !settled && !clonePending(*res.Workspace.Clone) {
+		c.cloneUnanswered[ws.CurrentCompute]++
+
+		return nil
+	}
+
 	delete(c.cloneUnanswered, ws.CurrentCompute)
 
-	state, why, settled := cloneOutcome(*res.Workspace.Clone)
 	if !settled {
 		return nil
 	}
@@ -183,6 +214,13 @@ func (c *Controller) clone(ctx context.Context, ws workspace.Workspace) error {
 	}
 
 	return nil
+}
+
+// clonePending reports whether a host's answer is the guest's well-formed word that its
+// clone has not ended.
+func clonePending(o nodeapi.CloneOutcome) bool {
+	return !o.GoldenPredates && !o.NotAsked && guestclone.State(o.State) == guestclone.Pending &&
+		(guestclone.Outcome{State: guestclone.Pending, Reason: guestclone.Reason(o.Reason), Commit: o.Commit}).Check() == nil
 }
 
 // cloneOutcome reads a host's answer: the outcome to record, or false for one still

@@ -131,6 +131,12 @@ func Clone(ctx context.Context, req Request, checkout string, opts Options) Outc
 		// only an empty one is removed; one that holds anything, or none, stays as it is.
 		_ = unix.Unlinkat(root, stagingName, unix.AT_REMOVEDIR) //nolint:errcheck // whatever it holds stays
 
+		// WRITTEN BACK BEFORE IT IS SAID, as a clone just made is: a run that ended after
+		// publishing and before its write-back left it in the page cache.
+		if err := syncFilesystem(root); err != nil {
+			return Outcome{State: Refused, Reason: Interrupted}
+		}
+
 		return r.cloned(ctx, checkout)
 	case state == holdsStaging:
 		return Outcome{State: Refused, Reason: Interrupted}
@@ -154,6 +160,11 @@ func Clone(ctx context.Context, req Request, checkout string, opts Options) Outc
 	refuse := func(reason Reason) Outcome {
 		if err := removeTree(root, stagingName, devOf(&st)); err != nil {
 			return Outcome{State: Refused, Reason: Interrupted}
+		}
+
+		// A STEP THE BOUND ENDED is the bound's, whichever step it was.
+		if reason == Failed && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			reason = TimedOut
 		}
 
 		return Outcome{State: Refused, Reason: reason}
@@ -187,6 +198,12 @@ func Clone(ctx context.Context, req Request, checkout string, opts Options) Outc
 
 	if IsCommit(req.Ref) && !strings.EqualFold(outcome.Commit, req.Ref) {
 		return refuse(RefNotFound)
+	}
+
+	// THE CLONE WRITTEN BACK BEFORE ITS .git IS PUBLISHED, so a root that holds .git after
+	// a crash of the guest holds the files it names, never only their names.
+	if err := syncFilesystem(root); err != nil {
+		return refuse(Failed)
 	}
 
 	if moved, err := moveIntoPlace(root); err != nil {
@@ -356,20 +373,27 @@ func moveIntoPlace(root int) (int, error) {
 	}
 
 	for i, name := range ordered {
-		if err := renameNoReplace(staging, name, root, name); err != nil {
+		if err := renameEntry(staging, name, root, name); err != nil {
 			return i, fmt.Errorf("guestclone: move %s into place: %w", bounded(name), err)
 		}
 	}
 
-	return len(ordered), unix.Unlinkat(root, stagingName, unix.AT_REMOVEDIR)
+	// THE CLONE IS IN PLACE ONCE .git IS: an empty staging directory left behind is the
+	// next run's to remove (checkoutState), never a reason to call the clone interrupted.
+	_ = unix.Unlinkat(root, stagingName, unix.AT_REMOVEDIR) //nolint:errcheck // removed by the next run
+
+	return len(ordered), nil
 }
+
+// renameEntry is the rename moveIntoPlace makes, a seam only its tests replace.
+var renameEntry = renameNoReplace
 
 // removeTree removes name under dir and everything beneath it, by descriptor, following
 // no link and never leaving the filesystem dev names: a link is removed as itself, a
 // directory is opened only as what it is, and one on another filesystem (a mount) is
 // left whole.
 func removeTree(dir int, name string, dev uint64) error {
-	fd, err := openDir(dir, name)
+	fd, err := openUnder(dir, name)
 	if errors.Is(err, unix.ENOENT) {
 		return nil
 	}
