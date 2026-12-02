@@ -34,6 +34,8 @@ type memKeys struct {
 	// many of the next batches wait out their reader's budget.
 	batches      []int
 	stallBatches int
+	// fail, when set, refuses a batch it answers an error for, at once.
+	fail func(ids []string) error
 }
 
 func newMemKeys() *memKeys {
@@ -91,6 +93,11 @@ func (m *memKeys) ByIDs(ctx context.Context, ids []string) ([]ApplicationKey, er
 	m.batches = append(m.batches, len(ids))
 	if m.readErr != nil {
 		return nil, m.readErr
+	}
+	if m.fail != nil {
+		if err := m.fail(ids); err != nil {
+			return nil, err
+		}
 	}
 	var out []ApplicationKey
 	for _, id := range ids {
@@ -587,7 +594,7 @@ func TestAReconciliationReadsTheKeysInUseByBatch(t *testing.T) {
 	defer r.srv.holdForKey(keyID, standing)()
 	defer r.srv.holdForKey(ids[599], gone)()
 
-	if left := r.srv.reconcileHeld(t.Context(), r.srv.keySource(), r.clock.Now(), ids); left != nil {
+	if left, _ := r.srv.reconcileHeld(t.Context(), r.srv.keySource(), r.clock.Now(), ids, heldBatch); left != nil {
 		t.Fatalf("a pass left %v", left)
 	}
 
@@ -631,19 +638,117 @@ func TestABatchThatTimesOutIsReadAgainBeforeThePassEnds(t *testing.T) {
 		r.keys.mu.Unlock()
 
 		var pass tokenPass
-		ids := pass.next(r.srv.keys.ids())
-		left := r.srv.reconcileHeld(t.Context(), r.srv.keySource(), time.Now(), ids)
-		if pass.after(left) {
+		ids := pass.next(r.srv.keys.ids(), time.Now())
+		left, failed := r.srv.reconcileHeld(t.Context(), r.srv.keySource(), time.Now(), ids, pass.batchOr(heldBatch))
+		if pass.after(left, failed) {
 			t.Fatal("a pass whose only batch timed out was taken for done")
 		}
 		if !standing.Holds() || !gone.Holds() {
 			t.Fatal("a batch that timed out ended a grant")
 		}
 
-		left = r.srv.reconcileHeld(t.Context(), r.srv.keySource(), time.Now(), pass.next(r.srv.keys.ids()))
-		if !pass.after(left) || !standing.Holds() || gone.Holds() {
+		left, failed = r.srv.reconcileHeld(t.Context(), r.srv.keySource(), time.Now(),
+			pass.next(r.srv.keys.ids(), time.Now()), pass.batchOr(heldBatch))
+		if !pass.after(left, failed) || !standing.Holds() || gone.Holds() {
 			t.Errorf("the carried batch read again: done %t, standing holds %t, revoked holds %t; want done, "+
 				"the standing one held and the revoked one ended", left == nil, standing.Holds(), gone.Holds())
+		}
+	})
+}
+
+// A BATCH TOO SLOW TO READ WHOLE NEVER KEEPS THE IDS IT SHARES A BATCH WITH FROM
+// BEING READ: a ledger that refuses a read of more than 128 ids, as a statement
+// timeout would, still has the 257th of 257 keys in use read within a few ticks,
+// in halved batches, and its revoked grant ended, the standing one's kept.
+func TestABatchTooSlowToReadWholeIsReadInHalves(t *testing.T) {
+	t.Parallel()
+
+	r := newKeyRig(t, nil, false)
+	r.keys.mu.Lock()
+	r.keys.fail = func(ids []string) error {
+		if len(ids) > 128 {
+			return errors.New("canceling statement due to statement timeout")
+		}
+
+		return nil
+	}
+	r.keys.mu.Unlock()
+
+	grant := func(id string) *webauth.Grant {
+		g := webauth.NewApplicationGrant(t.Context(), webauth.Principal{Kind: webauth.KindApplication,
+			Issuer: webauth.IssuerApplication, Subject: "backend", ApplicationID: appID, KeyID: id},
+			[]string{webauth.ScopeBrowserSessions}, time.Time{})
+		t.Cleanup(g.End)
+
+		return g
+	}
+	// 256 STANDING IDS THE STORE DOES NOT KNOW, HELD FIRST, then the standing key
+	// and a revoked one last: the 257th and 258th.
+	for i := range 256 {
+		defer r.srv.holdForKey(fmt.Sprintf("%032x", i+1), grant(keyID))()
+	}
+	revoked := strings.Repeat("e", 32)
+	standing, gone := grant(keyID), grant(revoked)
+	defer r.srv.holdForKey(keyID, standing)()
+	defer r.srv.holdForKey(revoked, gone)()
+
+	var pass tokenPass
+	for tick := range 8 {
+		ids := pass.next(r.srv.keys.ids(), r.clock.Now())
+		left, failed := r.srv.reconcileHeld(t.Context(), r.srv.keySource(), r.clock.Now(), ids,
+			pass.batchOr(heldBatch))
+		if pass.after(left, failed) {
+			if !standing.Holds() || gone.Holds() {
+				t.Errorf("after %d ticks the standing grant holds %t and the revoked one %t", tick+1,
+					standing.Holds(), gone.Holds())
+			}
+
+			return
+		}
+	}
+	t.Errorf("eight ticks never finished the pass; the revoked grant holds %t", gone.Holds())
+}
+
+// A PASS IS RECONCILED AS OF WHEN IT BEGAN: one whose last batch failed twice and
+// read on the third tick is stamped with its first tick's time, so the next pass
+// is due an interval after the first batch was read, not after the last.
+func TestAPassIsReconciledAsOfWhenItBegan(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		r := newKeyRig(t, time.Now, false)
+		r.srv.heldBatch = 1
+		other := strings.Repeat("f", 32)
+		g := webauth.NewApplicationGrant(t.Context(), webauth.Principal{Kind: webauth.KindApplication,
+			Issuer: webauth.IssuerApplication, Subject: "backend", ApplicationID: appID, KeyID: keyID},
+			[]string{webauth.ScopeBrowserSessions}, time.Time{})
+		t.Cleanup(g.End)
+		defer r.srv.holdForKey(keyID, g)()
+		defer r.srv.holdForKey(other, g)()
+
+		failures := 2
+		r.keys.mu.Lock()
+		r.keys.fail = func(ids []string) error {
+			if len(ids) == 1 && ids[0] == other && failures > 0 {
+				failures--
+
+				return errors.New("ledger busy")
+			}
+
+			return nil
+		}
+		r.keys.mu.Unlock()
+
+		began := time.Now()
+		p := heldPhase{since: began, reconciled: began.Add(-reconcileEvery)}
+		for range 3 {
+			r.srv.tick(t.Context(), r.srv.keySource(), &p, time.Now())
+			time.Sleep(10 * time.Second)
+		}
+
+		if p.pass.underway() || !p.reconciled.Equal(began) {
+			t.Errorf("a pass begun at %v and finished %v later is reconciled as of %v (underway %t); want when it "+
+				"began", began, time.Since(began), p.reconciled, p.pass.underway())
 		}
 	})
 }

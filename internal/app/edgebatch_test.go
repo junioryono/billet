@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -16,46 +17,68 @@ import (
 	"github.com/junioryono/billet/internal/application"
 )
 
-// THE EDGE'S BATCHED READS ARE THE LEDGER'S BATCHED READS (#1114): the token and
-// key adapters' ByIDs call the allocator's one-statement reads, never its
-// one-row reads in a loop, which would answer alike and cost a statement a row.
+// THE EDGE'S BATCHED READS ARE THE LEDGER'S BATCHED READS (#1114): each adapter's
+// ByIDs hands the allocator's one-statement read to readInBatches, and calls the
+// allocator for nothing else; readInBatches calls it once a batch of
+// alloc.EdgeReadBatch, never once an id.
 func TestTheEdgesBatchedReadsAreOneStatementABatch(t *testing.T) {
 	t.Parallel()
 
+	var widths []int
+	ids := make([]string, alloc.EdgeReadBatch+2)
+	got, err := readInBatches(t.Context(), ids, func(_ context.Context, batch []string) ([]string, error) {
+		widths = append(widths, len(batch))
+
+		return batch, nil
+	})
+	if err != nil || len(got) != len(ids) || !slices.Equal(widths, []int{alloc.EdgeReadBatch, 2}) {
+		t.Errorf("258 ids were read in calls of %v (%d answered, %v); want %d and 2", widths, len(got), err,
+			alloc.EdgeReadBatch)
+	}
+
 	fset := token.NewFileSet()
-	for file, want := range map[string]struct{ batch, single string }{
-		"edgeworkspaces.go":   {"EdgeTokensByID", "EdgeToken"},
-		"edgeapplications.go": {"ApplicationKeysByID", "ApplicationKey"},
+	for file, batched := range map[string]string{
+		"edgeworkspaces.go":   "EdgeTokensByID",
+		"edgeapplications.go": "ApplicationKeysByID",
 	} {
 		f, err := parser.ParseFile(fset, file, nil, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
-		var batched, single bool
+		// THE BATCHED READ NAMED ONCE, as readInBatches' argument, and the allocator for
+		// nothing else: a direct call of it, a batch at a time or an id at a time,
+		// names it a second time.
+		var named, asArgument int
+		var others []string
 		for _, decl := range f.Decls {
 			fn, ok := decl.(*ast.FuncDecl)
 			if !ok || fn.Name.Name != "ByIDs" || fn.Recv == nil {
 				continue
 			}
 			ast.Inspect(fn.Body, func(n ast.Node) bool {
-				// A CALL ON THE ALLOCATOR, s.a.X(...), never a type named alike.
-				call, ok := n.(*ast.CallExpr)
-				if !ok {
-					return true
-				}
-				if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
-					if recv, ok := sel.X.(*ast.SelectorExpr); ok && recv.Sel.Name == "a" {
-						batched = batched || sel.Sel.Name == want.batch
-						single = single || sel.Sel.Name == want.single
+				switch n := n.(type) {
+				case *ast.CallExpr:
+					if id, ok := n.Fun.(*ast.Ident); ok && id.Name == "readInBatches" && len(n.Args) == 3 {
+						if arg, ok := n.Args[2].(*ast.SelectorExpr); ok && arg.Sel.Name == batched {
+							asArgument++
+						}
+					}
+				case *ast.SelectorExpr:
+					if recv, ok := n.X.(*ast.SelectorExpr); ok && recv.Sel.Name == "a" {
+						if n.Sel.Name == batched {
+							named++
+						} else {
+							others = append(others, n.Sel.Name)
+						}
 					}
 				}
 
 				return true
 			})
 		}
-		if !batched || single {
-			t.Errorf("%s's ByIDs calls %s %t and %s %t; want the batched read alone", file, want.batch, batched,
-				want.single, single)
+		if named != 1 || asArgument != 1 || len(others) > 0 {
+			t.Errorf("%s's ByIDs names %s %d times, %d as readInBatches' argument, and the allocator's %v besides; "+
+				"want once, as its argument, and nothing else", file, batched, named, asArgument, others)
 		}
 	}
 }

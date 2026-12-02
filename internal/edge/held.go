@@ -2,7 +2,6 @@ package edge
 
 import (
 	"context"
-	"errors"
 	"sync"
 	"time"
 
@@ -132,44 +131,41 @@ func (s *Server) lookHeld(ctx context.Context, src heldSource, since time.Time, 
 }
 
 // reconcileHeld reads the row of each id in ids, those with a request in flight,
-// and ends those that no longer stand: an end committed later than the watch's
-// overlap, or stamped by a clock further behind, is still seen. A read that
-// fails ends nothing. It answers the ids its budget left unread, which the next
-// pass reads first, or nil when it read them all.
-func (s *Server) reconcileHeld(ctx context.Context, src heldSource, now time.Time, ids []string) []string {
-	// ONE READ A BATCH, never one a row (#1114): a pass costs a read for every
-	// heldBatch ids in use, so its time, and the bound on ending a stream the look
-	// missed, do not grow a row at a time with how many are held.
-	for start := 0; start < len(ids); start += s.heldBatch {
+// size ids a statement, and ends those that no longer stand: an end committed
+// later than the watch's overlap, or stamped by a clock further behind, is still
+// seen. A read that fails ends nothing. It answers the ids its budget left unread
+// or a failed read left, which the next pass reads first, or nil when it read them
+// all; and whether a batch failed, so the pass reads the rest in smaller ones.
+func (s *Server) reconcileHeld(ctx context.Context, src heldSource, now time.Time, ids []string, size int,
+) ([]string, bool) {
+	// ONE READ A BATCH, never one a row (#1114): a pass costs a read for every size
+	// ids in use, so its time, and the bound on ending a stream the look missed, do
+	// not grow a row at a time with how many are held.
+	size = max(size, 1)
+	for start := 0; start < len(ids); start += size {
 		if ctx.Err() != nil {
-			return ids[start:]
+			return ids[start:], false
 		}
-		batch := ids[start:min(start+s.heldBatch, len(ids))]
+		batch := ids[start:min(start+size, len(ids))]
 
-		// EACH BATCH BOUNDED, so one that keeps running long is moved behind the
-		// batches not yet read rather than read first on every pass.
 		read, cancel := context.WithTimeout(ctx, retryCallBudget)
 		standing, err := src.standing(read, batch, now)
-		ranLong := err != nil && errors.Is(read.Err(), context.DeadlineExceeded) && ctx.Err() == nil
 		cancel()
-		if ranLong {
-			// The batches not yet read go first next pass, and this one after them,
-			// CARRIED EVEN WHEN IT IS THE LAST: a pass is done only when every id in use
-			// was read, or a revoked credential's request in a batch that timed out
-			// would wait out another whole interval. A batch that keeps running long
-			// is bounded by the pass's cuts (maxCuts), after which it begins again.
-			s.opts.Log.Warn("the "+src.what+"s in use took too long to read", "count", len(batch))
-
-			return append(append([]string(nil), ids[start+len(batch):]...), batch...)
+		if err != nil && ctx.Err() != nil {
+			return ids[start:], false
 		}
 
 		if err != nil {
-			if ctx.Err() != nil {
-				return ids[start:]
-			}
+			// A BATCH THAT FAILED IS CARRIED, whether it ran past its two seconds or the
+			// ledger refused it at once, and even when it is the pass's last: the pass
+			// is done only when every id in use was read, or a revoked credential's
+			// request in it would wait out another whole interval. The batches not yet
+			// read go first, this one after them, and the pass reads what is left in
+			// smaller batches (tokenPass), so one too slow to read whole never keeps
+			// the ids it shares a batch with from being read.
 			s.opts.Log.Warn("the "+src.what+"s in use could not be read", "count", len(batch), "error", err)
 
-			continue
+			return append(append([]string(nil), ids[start+len(batch):]...), batch...), true
 		}
 		for _, id := range batch {
 			if !standing[id] {
@@ -178,7 +174,7 @@ func (s *Server) reconcileHeld(ctx context.Context, src heldSource, now time.Tim
 		}
 	}
 
-	return nil
+	return nil, false
 }
 
 // heldPhase is one held source's watch: its ended-since cursor, and its
@@ -229,8 +225,13 @@ func (s *Server) tick(ctx context.Context, src heldSource, p *heldPhase, now tim
 		due = true
 	}
 	if due {
-		if p.pass.after(s.reconcileHeld(ctx, src, now, p.pass.next(src.set.ids()))) {
-			p.reconciled = s.opts.Now()
+		ids := p.pass.next(src.set.ids(), s.opts.Now())
+		left, failed := s.reconcileHeld(ctx, src, now, ids, p.pass.batchOr(s.heldBatch))
+		// A PASS IS RECONCILED AS OF WHEN IT BEGAN, never when it ended: an id read
+		// at its start is read again an interval later, however long the rest took.
+		began := p.pass.began
+		if p.pass.after(left, failed) {
+			p.reconciled = began
 		}
 	}
 }

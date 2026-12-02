@@ -236,15 +236,30 @@ func (s edgeTokens) ByRefresh(ctx context.Context, refreshHash string) (edge.Tok
 
 // ByIDs reads the grants of ids in the ledger's batches (#1114).
 func (s edgeTokens) ByIDs(ctx context.Context, ids []string) ([]edge.Token, error) {
-	out := make([]edge.Token, 0, len(ids))
+	read, err := readInBatches(ctx, ids, s.a.EdgeTokensByID)
+	if err != nil {
+		return nil, err
+	}
+
+	out := make([]edge.Token, 0, len(read))
+	for i := range read {
+		out = append(out, tokenFrom(&read[i]))
+	}
+
+	return out, nil
+}
+
+// readInBatches reads ids through read, alloc.EdgeReadBatch at a time, one call a
+// batch (#1114): the one way the edge's adapters read rows by id.
+func readInBatches[T any](ctx context.Context, ids []string, read func(context.Context, []string) ([]T, error),
+) ([]T, error) {
+	var out []T
 	for start := 0; start < len(ids); start += alloc.EdgeReadBatch {
-		read, err := s.a.EdgeTokensByID(ctx, ids[start:min(start+alloc.EdgeReadBatch, len(ids))])
+		got, err := read(ctx, ids[start:min(start+alloc.EdgeReadBatch, len(ids))])
 		if err != nil {
 			return nil, err
 		}
-		for i := range read {
-			out = append(out, tokenFrom(&read[i]))
-		}
+		out = append(out, got...)
 	}
 
 	return out, nil

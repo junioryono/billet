@@ -38,15 +38,14 @@ func (s edgeApplications) ByHash(ctx context.Context, hash string) (edge.Applica
 
 // ByIDs reads the keys of ids in the ledger's batches (#1114).
 func (s edgeApplications) ByIDs(ctx context.Context, ids []string) ([]edge.ApplicationKey, error) {
-	out := make([]edge.ApplicationKey, 0, len(ids))
-	for start := 0; start < len(ids); start += alloc.EdgeReadBatch {
-		read, err := s.a.ApplicationKeysByID(ctx, ids[start:min(start+alloc.EdgeReadBatch, len(ids))])
-		if err != nil {
-			return nil, err
-		}
-		for i := range read {
-			out = append(out, edgeKeyFrom(&read[i]))
-		}
+	read, err := readInBatches(ctx, ids, s.a.ApplicationKeysByID)
+	if err != nil {
+		return nil, err
+	}
+
+	out := make([]edge.ApplicationKey, 0, len(read))
+	for i := range read {
+		out = append(out, edgeKeyFrom(&read[i]))
 	}
 
 	return out, nil

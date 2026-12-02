@@ -1598,16 +1598,24 @@ type tokenPass struct {
 	left []string
 	read map[string]bool
 	cuts int
+	// began is when the pass began, which it is reconciled as of; batch is the
+	// size it reads in, halved each time a batch failed, zero for the edge's own.
+	began time.Time
+	batch int
 }
 
 // underway says a pass was cut short and goes on.
 func (p *tokenPass) underway() bool { return p.left != nil }
 
-// next is what the pass reads on this tick.
-func (p *tokenPass) next(inflight []string) []string {
+// next is what the pass reads on this tick, at now: a pass that begins, or
+// begins again, begins at now.
+func (p *tokenPass) next(inflight []string, now time.Time) []string {
 	again := p.cuts >= maxCuts
 	if again {
 		p.cuts = 0
+	}
+	if p.left == nil || again {
+		p.began = now
 	}
 
 	var ids []string
@@ -1616,12 +1624,26 @@ func (p *tokenPass) next(inflight []string) []string {
 	return ids
 }
 
-// after takes what this tick left unread, and says the pass ended.
-func (p *tokenPass) after(left []string) bool {
+// batchOr is the size the pass reads in: its own once a batch failed, else full.
+func (p *tokenPass) batchOr(full int) int {
+	if p.batch > 0 {
+		return p.batch
+	}
+
+	return full
+}
+
+// after takes what this tick left unread and whether a batch of it failed, and
+// says the pass ended; a pass that saw a batch fail reads the rest in batches half
+// the size, down to one id.
+func (p *tokenPass) after(left []string, failed bool) bool {
 	if left == nil {
 		*p = tokenPass{}
 
 		return true
+	}
+	if failed {
+		p.batch = max(1, p.batchOr(heldBatch)/2)
 	}
 	p.left = left
 	p.cuts++

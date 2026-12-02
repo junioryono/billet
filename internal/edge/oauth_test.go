@@ -2262,13 +2262,14 @@ func TestATokenReconciliationCutShortKeepsWhatItDidNotRead(t *testing.T) {
 		t.Errorf("a pass of one slow row left %v; want it carried", left)
 	}
 
-	// A ROW THAT FAILS AT ONCE is no slow row: it is not carried either.
+	// A ROW THAT FAILS AT ONCE IS CARRIED TOO, behind the rows not yet read: a
+	// refusal reads nothing, so the pass is not done.
 	r.tokens.mu.Lock()
 	r.tokens.onByID = nil
 	r.tokens.readErr = errors.New("ledger busy")
 	r.tokens.mu.Unlock()
-	if left := r.srv.reconcileTokens(t.Context(), r.clock.Now(), ids); left != nil {
-		t.Errorf("a pass whose rows failed at once left %v", left)
+	if left := r.srv.reconcileTokens(t.Context(), r.clock.Now(), ids); strings.Join(left, ",") != "b,c,a" {
+		t.Errorf("a pass whose first row failed at once left %v; want b,c,a", left)
 	}
 	r.tokens.mu.Lock()
 	r.tokens.readErr = nil
@@ -2473,7 +2474,7 @@ func TestATokenPassCutShortTooOftenBeginsAgain(t *testing.T) {
 	t.Parallel()
 
 	var p tokenPass
-	if got := strings.Join(p.next([]string{"h", "a", "b", "gone"}), ","); got != "h,a,b,gone" {
+	if got := strings.Join(p.next([]string{"h", "a", "b", "gone"}, time.Time{}), ","); got != "h,a,b,gone" {
 		t.Fatalf("the first tick reads %s", got)
 	}
 
@@ -2481,10 +2482,10 @@ func TestATokenPassCutShortTooOftenBeginsAgain(t *testing.T) {
 	inflight := []string{"h", "a", "b"}
 	left := []string{"a", "b", "gone"}
 	for cut := 1; cut <= maxCuts; cut++ {
-		if p.after(left) {
+		if p.after(left, false) {
 			t.Fatal("a pass cut short ended")
 		}
-		got := p.next(inflight)
+		got := p.next(inflight, time.Time{})
 		if cut < maxCuts {
 			if strings.Join(got, ",") != strings.Join(left, ",") {
 				t.Fatalf("after cut %d the pass reads %v; want what it left, %v", cut, got, left)
@@ -2497,7 +2498,7 @@ func TestATokenPassCutShortTooOftenBeginsAgain(t *testing.T) {
 		}
 	}
 
-	if !p.after(nil) || p.underway() || p.read != nil {
+	if !p.after(nil, false) || p.underway() || p.read != nil {
 		t.Errorf("a pass that ended kept %+v", p)
 	}
 }
