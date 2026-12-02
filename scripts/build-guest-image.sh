@@ -2142,7 +2142,7 @@ clone_checkout() {
 fork_checkout() {
 	local billet=${GUEST_BILLET:-/usr/libexec/billet/billet} fork fork_read unread=0
 	local view_root=${GUEST_FORK_VIEW:-/run/billet/fork-view} view_device=${GUEST_FORK_DEVICE:-/dev/vdc} waited=0
-	local view
+	local view mounted
 	if [ ! -x "$billet" ] || [ -z "$workspace_checkout" ]; then
 		return 0
 	fi
@@ -2184,8 +2184,15 @@ fork_checkout() {
 	# AN EARLIER RUN'S MOUNT, from an agent that ended before it let go, is let go of first; one
 	# that will not let go stops this run, the copy left pending, since any outcome said now
 	# would have its device taken from under that mount.
-	if mountpoint -q "$view_root/view" 2>/dev/null && ! umount "$view_root/view" 2>/dev/null; then
-		log "an earlier run's view could not be unmounted, so nothing is copied now"
+	# WHETHER IT IS MOUNTED, three ways: a mount point is let go of, none is nothing, and an
+	# answer of neither stops the run as one that will not let go.
+	mounted=0
+	mountpoint -q "$view_root/view" 2>/dev/null || mounted=$?
+	if [ "$mounted" -eq 0 ] && ! umount "$view_root/view" 2>/dev/null; then
+		mounted=2
+	fi
+	if [ "$mounted" -ne 0 ] && [ "$mounted" -ne 1 ]; then
+		log "an earlier run's view could not be unmounted, or told apart from one, so nothing is copied now"
 		return 0
 	fi
 	rmdir "$view_root/view" 2>/dev/null || :

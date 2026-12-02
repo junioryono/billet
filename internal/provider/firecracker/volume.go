@@ -206,6 +206,9 @@ func (p *Provider) flush(ctx context.Context, device string, strict bool) (bool,
 
 	p.flushMu.Lock()
 	wb, running := p.flushing[device]
+	if running && strict && p.onJoin != nil {
+		p.onJoin()
+	}
 	if !running {
 		if lost := p.takeLossLocked(device, seq, known); lost != nil {
 			p.flushMu.Unlock()

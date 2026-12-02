@@ -1018,6 +1018,14 @@ func TestAViewThatJoinsARunningWriteBackWritesBackAgain(t *testing.T) {
 
 	h.p.checkoutStopWithin = 10 * time.Second
 
+	joined := make(chan struct{}, 1)
+	h.p.onJoin = func() {
+		select {
+		case joined <- struct{}{}:
+		default:
+		}
+	}
+
 	next := make(chan error, 1)
 
 	go func() {
@@ -1025,23 +1033,11 @@ func TestAViewThatJoinsARunningWriteBackWritesBackAgain(t *testing.T) {
 		next <- err
 	}()
 
-	deadline := time.Now().Add(5 * time.Second)
-
-	for {
-		h.p.flushMu.Lock()
-		wb, running := h.p.flushing[theCheckoutDevice]
-		joined := running && wb.waiting > 0
-		h.p.flushMu.Unlock()
-
-		if joined {
-			break
-		}
-
-		if time.Now().After(deadline) {
-			t.Fatal("the next view never joined the write-back still running")
-		}
-
-		time.Sleep(10 * time.Millisecond)
+	// RELEASED ONLY ONCE THE NEXT VIEW HAS JOINED IT, as the flush itself says.
+	select {
+	case <-joined:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the next view never joined the write-back still running")
 	}
 
 	letGo()

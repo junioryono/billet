@@ -1178,7 +1178,7 @@ func (r runner) quietOutput(ctx context.Context, dir string, args ...string) (st
 	}
 
 	// AN ANSWER PAST THE BOUND IS NO ANSWER: what it left out may be what decides.
-	if stdout.b.Len() >= maxStderr {
+	if stdout.over {
 		return "", errors.New("guestclone: git's answer is past its bound")
 	}
 
@@ -1318,11 +1318,20 @@ func reasonOf(ctx context.Context, stderr []byte) Reason {
 }
 
 // boundedBuffer keeps the first maxStderr bytes written to it and discards the rest.
-type boundedBuffer struct{ b bytes.Buffer }
+type boundedBuffer struct {
+	b bytes.Buffer
+	// over is a write past the bound, whose bytes were discarded.
+	over bool
+}
 
 func (w *boundedBuffer) Write(p []byte) (int, error) {
-	if room := maxStderr - w.b.Len(); room > 0 {
+	room := maxStderr - w.b.Len()
+	if room > 0 {
 		w.b.Write(p[:min(len(p), room)])
+	}
+
+	if len(p) > max(room, 0) {
+		w.over = true
 	}
 
 	return len(p), nil

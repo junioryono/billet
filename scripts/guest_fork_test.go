@@ -56,8 +56,10 @@ func TestTheAgentCopiesWhatItsHostAskedFromAViewMountedReadOnly(t *testing.T) {
 		// let go.
 		mountedBefore bool
 		stuck         bool
-		wantCopy      bool
-		says          string
+		// unreadable is a mountpoint that answers neither yes nor no.
+		unreadable bool
+		wantCopy   bool
+		says       string
 	}{
 		{name: "asked", checkout: "/work/acme/web", answers: []string{"0 " + request}, wantCopy: true},
 		{name: "asked after a read that got no answer", checkout: "/work/acme/web",
@@ -66,6 +68,8 @@ func TestTheAgentCopiesWhatItsHostAskedFromAViewMountedReadOnly(t *testing.T) {
 			mountedBefore: true, wantCopy: true},
 		{name: "a view an earlier run left mounted that will not let go", checkout: "/work/acme/web",
 			answers: []string{"0 " + request}, mountedBefore: true, stuck: true, says: "nothing is copied now"},
+		{name: "a view whose mount cannot be told apart", checkout: "/work/acme/web",
+			answers: []string{"0 " + request}, unreadable: true, says: "nothing is copied now"},
 		{name: "a view that will not mount", checkout: "/work/acme/web", answers: []string{"0 " + request},
 			mountFails: true, wantCopy: true, says: "did not mount"},
 		{name: "not asked", checkout: "/work/acme/web", answers: []string{"3"}},
@@ -105,7 +109,7 @@ func TestTheAgentCopiesWhatItsHostAskedFromAViewMountedReadOnly(t *testing.T) {
 				"return " + mountStatus + "; }\n" +
 				"umount() { echo \"umount $*\" >>\"$CALLS\"; if [ \"${STUCK:-}\" = 1 ]; then return 1; fi; " +
 				"rm -f \"$MOUNTED\"; }\n" +
-				"mountpoint() { [ -e \"$MOUNTED\" ]; }\n" +
+				"mountpoint() { if [ \"${UNREADABLE:-}\" = 1 ]; then return 32; fi; [ -e \"$MOUNTED\" ]; }\n" +
 				"fetch() { echo \"fetch $1\" >>\"$CALLS\"; local line; line=$(head -n1 \"$ANSWERS\"); " +
 				"sed -i.bak 1d \"$ANSWERS\"; local code=${line%% *}; " +
 				"if [ \"$code\" = 0 ]; then printf '%s' \"${line#* }\"; fi; return \"$code\"; }\n" +
@@ -125,7 +129,13 @@ func TestTheAgentCopiesWhatItsHostAskedFromAViewMountedReadOnly(t *testing.T) {
 				stuck = "1"
 			}
 
-			cmd.Env = append(os.Environ(), "CALLS="+calls, "ANSWERS="+answers, "MOUNTED="+mounted, "STUCK="+stuck)
+			unreadable := "0"
+			if tc.unreadable {
+				unreadable = "1"
+			}
+
+			cmd.Env = append(os.Environ(), "CALLS="+calls, "ANSWERS="+answers, "MOUNTED="+mounted, "STUCK="+stuck,
+				"UNREADABLE="+unreadable)
 
 			if out, err := cmd.CombinedOutput(); err != nil {
 				t.Fatalf("the block failed: %v\n%s", err, out)
@@ -152,7 +162,7 @@ func TestTheAgentCopiesWhatItsHostAskedFromAViewMountedReadOnly(t *testing.T) {
 			unmounted := strings.LastIndex(text, "umount "+viewRoot+"/view\n")
 
 			if !tc.wantCopy {
-				if mountedAt >= 0 || ran >= 0 || (!tc.stuck && started >= 0) {
+				if mountedAt >= 0 || ran >= 0 || (!tc.stuck && !tc.unreadable && started >= 0) {
 					t.Errorf("%s started the service, mounted or copied: %s", tc.name, text)
 				}
 

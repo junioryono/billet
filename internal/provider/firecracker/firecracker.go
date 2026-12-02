@@ -219,6 +219,9 @@ type Provider struct {
 	// viewLosses are the checkouts' devices that lost writes, each by its disk's sequence
 	// number, of which no view is taken; under flushMu.
 	viewLosses map[string]string
+	// onJoin, for a test, is told under flushMu that a strict write-back joined one already
+	// running.
+	onJoin func()
 	// holdBound, proveBound and releaseBound bound waiting for a guest at its hold
 	// (holdTimeout, proveTimeout, releaseTimeout); a test shortens them.
 	holdBound, proveBound, releaseBound time.Duration

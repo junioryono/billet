@@ -180,11 +180,20 @@ func Fork(ctx context.Context, req ForkRequest, view, checkout string, opts Opti
 		return refuse(Failed)
 	}
 
-	// THE COPY'S REPOSITORY, JUDGED AS IT LIES, before git reads it.
+	// THE COPY'S REPOSITORY, JUDGED AS IT LIES, before git reads it: plain, and holding no
+	// worktree configuration but a regular file, since a link there may name what is read
+	// only once the copy is published.
 	switch plain, err := plainGitDir(dst); {
 	case err != nil:
 		return refuse(Failed)
 	case !plain:
+		return refuse(ViewUnsafe)
+	}
+
+	switch regular, err := regularIfAny(dst, ".git", "config.worktree"); {
+	case err != nil:
+		return refuse(Failed)
+	case !regular:
 		return refuse(ViewUnsafe)
 	}
 
@@ -256,7 +265,7 @@ func (r runner) promised(ctx context.Context, dir string) (bool, error) {
 		return false, err
 	}
 
-	promisors, err := r.quietOutput(ctx, dir, "config", "--type=bool", "--get-regexp", `^remote\..*\.promisor$`)
+	promisors, err := r.quietOutput(ctx, dir, "config", "-z", "--type=bool", "--get-regexp", `^remote\..*\.promisor$`)
 	if err != nil {
 		// git config's own answer for a key it does not hold is no promisor.
 		if exitCode(err) == 1 {
@@ -269,16 +278,38 @@ func (r runner) promised(ctx context.Context, dir string) (bool, error) {
 	return promises(promisors), nil
 }
 
-// promises reports whether a listing of remotes' promisor keys, each as git normalises a
-// boolean, holds one that is true.
+// promises reports whether git config's NUL-delimited listing of remotes' promisor keys
+// (each record its key, a newline and its value as git normalises a boolean) holds one that
+// is true. A key may hold spaces, in its remote's name; a value never does.
 func promises(listing string) bool {
-	for _, line := range strings.Split(listing, "\n") {
-		if _, value, _ := strings.Cut(strings.TrimSpace(line), " "); value == "true" {
+	for _, record := range strings.Split(listing, "\x00") {
+		if _, value, ok := strings.Cut(record, "\n"); ok && value == "true" {
 			return true
 		}
 	}
 
 	return false
+}
+
+// regularIfAny reports whether name, beneath dir's directory sub, is a regular file or
+// absent; anything else, a link above all, is not, and nothing is followed.
+func regularIfAny(dir int, sub, name string) (bool, error) {
+	fd, err := openDir(dir, sub)
+	if err != nil {
+		return false, err
+	}
+	defer unix.Close(fd)
+
+	var st unix.Stat_t
+
+	switch err := unix.Fstatat(fd, name, &st, unix.AT_SYMLINK_NOFOLLOW); {
+	case errors.Is(err, unix.ENOENT):
+		return true, nil
+	case err != nil:
+		return false, err
+	}
+
+	return typeOf(&st) == unix.S_IFREG, nil
 }
 
 // viewRepository is why the view at src cannot be forked from, judged before anything is

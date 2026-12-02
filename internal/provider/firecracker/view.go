@@ -412,13 +412,18 @@ func (p *Provider) mapForkView(ctx context.Context, views WorkspaceViews, j jail
 	}
 
 	// ITS IMAGE BY ITS ID, which its release holds it to once the view's snapshot may have
-	// moved.
-	if res.ForkViewImage != imageID {
+	// moved; recorded once, and a clone of the name with another id is never given the fork.
+	switch res.ForkViewImage {
+	case imageID:
+	case "":
 		res.ForkViewImage = imageID
 
 		if err := p.writeResources(j, *res); err != nil {
 			return err
 		}
+	default:
+		return fmt.Errorf("firecracker: %s's view is image %s, not the %s it was recorded as", j.id, bounded(imageID),
+			bounded(res.ForkViewImage))
 	}
 
 	device, err := views.MapForkView(ctx, clone, p.owner)

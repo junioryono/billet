@@ -253,7 +253,8 @@ func (c *Client) CloneWorkspaceView(ctx context.Context, volume, deployment, vie
 	// A CLONE OF THE NAME ALREADY THERE, OR ONE A RACE MADE, IS THIS VIEW'S ONLY BY ITS PARENT:
 	// the fork's owner was checked against this view, so a clone of anything else is never
 	// given it.
-	if err := c.requireForkViewParent(ctx, handle, volume, viewSnapPrefix+view); err != nil {
+	id, err := c.requireForkViewParent(ctx, handle, volume, viewSnapPrefix+view)
+	if err != nil {
 		return "", err
 	}
 
@@ -263,19 +264,18 @@ func (c *Client) CloneWorkspaceView(ctx context.Context, volume, deployment, vie
 		}
 	}
 
-	info, err := c.originInfo(ctx, handle)
-	if err != nil {
-		return "", err
-	}
-
-	return info.ID, nil
+	return id, nil
 }
 
 // requireForkViewClone answers nil only for the clone whose image id is imageID, or, with
-// none recorded, for one whose parent is volume's snapshot snap.
-func (c *Client) requireForkViewClone(ctx context.Context, handle, imageID, volume, snap string) error {
+// none recorded (a clone made and never answered), for a clone of volume, whatever its
+// snapshot is called now: its name is the fork's own compute's, which no other clone has,
+// and the view's snapshot may since have moved to the trash, renamed.
+func (c *Client) requireForkViewClone(ctx context.Context, handle, imageID, volume string) error {
 	if imageID == "" {
-		return c.requireForkViewParent(ctx, handle, volume, snap)
+		_, err := c.requireForkViewParent(ctx, handle, volume, "")
+
+		return err
 	}
 
 	info, err := c.originInfo(ctx, handle)
@@ -290,15 +290,17 @@ func (c *Client) requireForkViewClone(ctx context.Context, handle, imageID, volu
 	return nil
 }
 
-// requireForkViewParent answers nil only for a clone whose parent is volume's snapshot snap
-// in the cache pool, as `rbd info` names it.
-func (c *Client) requireForkViewParent(ctx context.Context, handle, volume, snap string) error {
+// requireForkViewParent answers the image id of a clone whose parent is volume's snapshot
+// snap in the cache pool (any snapshot of volume when snap is empty), both read from one
+// `rbd info`, and refuses any other.
+func (c *Client) requireForkViewParent(ctx context.Context, handle, volume, snap string) (string, error) {
 	out, err := c.rbdCmd(ctx, true, "info", handle)
 	if err != nil {
-		return fmt.Errorf("ceph: inspect %s: %w", handle, err)
+		return "", fmt.Errorf("ceph: inspect %s: %w", handle, err)
 	}
 
 	var info struct {
+		ID     string `json:"id"`
 		Parent *struct {
 			Pool      string `json:"pool"`
 			Namespace string `json:"pool_namespace"`
@@ -307,16 +309,16 @@ func (c *Client) requireForkViewParent(ctx context.Context, handle, volume, snap
 		} `json:"parent"`
 	}
 
-	if err := json.Unmarshal(out, &info); err != nil {
-		return fmt.Errorf("ceph: %s did not describe %s as json", c.bin, handle)
+	if err := json.Unmarshal(out, &info); err != nil || info.ID == "" {
+		return "", fmt.Errorf("ceph: %s did not describe %s as json with an id", c.bin, handle)
 	}
 
 	if p := info.Parent; p == nil || p.Pool != c.cfg.CachePool || p.Namespace != "" || p.Image != volume ||
-		p.Snapshot != snap {
-		return fmt.Errorf("ceph: %s is no clone of %s@%s, so it is not this view's", handle, volume, snap)
+		(snap != "" && p.Snapshot != snap) {
+		return "", fmt.Errorf("ceph: %s is no clone of %s@%s, so it is not this view's", handle, volume, snap)
 	}
 
-	return nil
+	return info.ID, nil
 }
 
 // MapForkView answers the host device deployment's clone is mapped at here, mapping it
@@ -399,7 +401,7 @@ func (c *Client) ReleaseForkView(ctx context.Context, clone, deployment, imageID
 	default:
 		// ONLY THIS VIEW'S CLONE, which an attach refused to give a fork otherwise: by its id,
 		// or with none recorded by its parent.
-		if err := c.requireForkViewClone(ctx, handle, imageID, volume, viewSnapPrefix+view); err != nil {
+		if err := c.requireForkViewClone(ctx, handle, imageID, volume); err != nil {
 			return err
 		}
 

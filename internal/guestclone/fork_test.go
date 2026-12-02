@@ -586,3 +586,54 @@ func TestAPromisorIsReadAsGitReadsItsBoolean(t *testing.T) {
 		}
 	}
 }
+
+// A WORKTREE CONFIGURATION THAT IS A LINK may name what is read only once the copy is
+// published, and refuses the view.
+func TestAWorktreeConfigurationThatIsALinkRefusesTheView(t *testing.T) {
+	t.Parallel()
+
+	view, _ := sourceView(t)
+
+	if err := os.Symlink("../../pushes", filepath.Join(view, ".git", "config.worktree")); err != nil {
+		t.Fatal(err)
+	}
+
+	dir := checkout(t)
+
+	if out := Fork(t.Context(), ForkRequest{Branch: "billet/fork"}, view, dir, gitOptions()); out.State != Refused ||
+		out.Reason != ViewUnsafe {
+		t.Fatalf("a view whose worktree configuration is a link answered %+v, want unsafe", out)
+	}
+}
+
+// A PROMISOR IS READ FROM GIT'S NUL-DELIMITED LISTING, a remote whose name holds a space
+// included.
+func TestAPromisorOfARemoteWithASpaceIsRead(t *testing.T) {
+	t.Parallel()
+
+	for listing, want := range map[string]bool{
+		"remote.my origin.promisor\ntrue\x00":                             true,
+		"remote.a.promisor\nfalse\x00remote.my origin.promisor\ntrue\x00": true,
+		"remote.my origin.promisor\nfalse\x00":                            false,
+		"":                                                                false,
+	} {
+		if got := promises(listing); got != want {
+			t.Errorf("promises(%q) = %t, want %t", listing, got, want)
+		}
+	}
+}
+
+// AN ANSWER THAT FILLS THE BOUND EXACTLY IS WHOLE; one byte past it is not.
+func TestABoundedBufferTellsAFullAnswerFromOneCutShort(t *testing.T) {
+	t.Parallel()
+
+	var exact, past boundedBuffer
+
+	if _, err := exact.Write(make([]byte, maxStderr)); err != nil || exact.over {
+		t.Errorf("an answer of exactly the bound was cut short: %t, %v", exact.over, err)
+	}
+
+	if _, err := past.Write(make([]byte, maxStderr+1)); err != nil || !past.over {
+		t.Errorf("an answer past the bound was taken whole: %t, %v", past.over, err)
+	}
+}
