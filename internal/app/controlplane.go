@@ -561,6 +561,12 @@ func (c *Controller) ServeWire(ctx context.Context, fleet FleetForgotten, adopte
 		planeOpts = append(planeOpts, nodeplane.WithSSHAttach(gateway.attach))
 	}
 
+	// EVERY WORKSPACE'S HOME, ON THE BACKEND THE CONFIGURATION NAMES (#513): a node that
+	// does not provision it runs no workspace, and a start carries its home on it.
+	if cp.cfg.Server != nil {
+		planeOpts = append(planeOpts, nodeplane.WithHomesBackend(cp.cfg.Server.Workspaces.HomesBackend()))
+	}
+
 	nodes := nodeplane.New(slog.Default(), cp.deployment, cp.allocator.LeaseTTL(), planeOpts...)
 	cp.memory.plane.Store(nodes)
 

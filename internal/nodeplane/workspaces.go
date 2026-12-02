@@ -84,7 +84,12 @@ func (p *Plane) WorkspaceCommand(
 	// proved unique and released (#938). ANSWERED, NOT AN ERROR: nothing acted on it,
 	// which the controller records as a start not attempted rather than leave the compute
 	// launching for ever.
-	if why := refusedDeliveries(kind, body); why != "" {
+	why := refusedDeliveries(kind, body)
+	if why == "" {
+		why = refusedHome(kind, body, p.homesBackend)
+	}
+
+	if why != "" {
 		return nodeapi.CommandResult{
 			Error:     fmt.Sprintf("nodeplane: a %s %s", kind, why),
 			Workspace: &nodeapi.WorkspaceResult{NotAttempted: true},
@@ -158,6 +163,14 @@ func (p *Plane) WorkspaceCommand(
 	// running workspace on a node a version behind keeps its token through an upgrade.
 	if body.Deliveries.Has(nodeapi.DeliveryWorkspaceSecrets) {
 		pend.minWire = max(pend.minWire, nodeapi.VersionWorkspaceSecrets)
+	}
+
+	// A HOME, AND AN AGENT'S START, ONLY TO A PROCESS THAT TAKES THEM (VersionHomes, #513):
+	// an older one would decode the command leniently and start the workspace without its
+	// home, or destroy a VMM without letting go of its key.
+	if body.Deliveries.Has(nodeapi.DeliveryHome) || body.Home != nil || body.Name != "" ||
+		body.AgentConversation != "" {
+		pend.minWire = max(pend.minWire, nodeapi.VersionHomes)
 	}
 
 	// WHAT ONLY A NODE THAT SUSPENDS DOES, only to a process at the wire that says it
@@ -280,6 +293,43 @@ func refusedDeliveries(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) 
 		if d.Kind == nodeapi.DeliveryRepositoryToken && !strings.EqualFold(d.Repository, body.Repository) {
 			return fmt.Sprintf("carries a token for %s to a workspace of %s", d.Repository, body.Repository)
 		}
+
+		// A HOME ONLY AT A START (#513), as the node refuses it on a deliver.
+		if d.Kind == nodeapi.DeliveryHome && !nodeapi.LaunchesWorkspace(kind) {
+			return "carries a home, which only a workspace's start does"
+		}
+	}
+
+	// A HOME TO LET GO OF ONLY ON A DESTROY, whole.
+	if body.Home != nil {
+		if kind != nodeapi.CommandWorkspaceDestroy {
+			return "names a home to let go of, which only a workspace's destroy does"
+		}
+
+		if err := body.Home.Check(); err != nil {
+			return fmt.Sprintf("names a home that is refused: %v", err)
+		}
+	}
+
+	return ""
+}
+
+// refusedHome says why a command's home is not this plane's workspaces' backend, or "":
+// a start carries a home exactly when its workspaces have one, and on that backend.
+func refusedHome(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand, backend string) string {
+	for _, d := range body.Deliveries {
+		if d.Kind == nodeapi.DeliveryHome && d.Home != nil && d.Home.Backend != backend {
+			return fmt.Sprintf("carries a home on %s, and this control plane's homes are on %q", d.Home.Backend,
+				backend)
+		}
+	}
+
+	if body.Home != nil && body.Home.Backend != backend {
+		return fmt.Sprintf("names a home on %s, and this control plane's homes are on %q", body.Home.Backend, backend)
+	}
+
+	if backend != "" && nodeapi.LaunchesWorkspace(kind) && !body.Deliveries.Has(nodeapi.DeliveryHome) {
+		return "carries no home, and this control plane's workspaces never start without one"
 	}
 
 	return ""
@@ -354,5 +404,19 @@ func negotiatedWorkspaces(capability *nodeapi.WorkspaceCapability, negotiated in
 		out.Browsers = false
 	}
 
+	// HOMES ONLY AT THE WIRE THAT CARRIES THEM (VersionHomes, #513): below it, a node is
+	// taken to provision none.
+	if negotiated < nodeapi.VersionHomes {
+		out.Homes = nil
+	}
+
 	return out
+}
+
+// runsWorkspacesWithHomes is whether a node whose capability is c runs this plane's
+// workspaces: one that runs workspaces, and, when this plane's workspaces have homes on
+// backend, provisions that backend's (#513). A node that does not is recorded as running
+// none, so placement never gives it a workspace that would start without its home.
+func runsWorkspacesWithHomes(c nodeapi.WorkspaceCapability, backend string) bool {
+	return c.Runs && (backend == "" || c.ProvidesHomes(backend))
 }

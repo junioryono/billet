@@ -2,6 +2,7 @@ package nodeplane
 
 import (
 	"log/slog"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -18,28 +19,61 @@ func TestAWorkspaceCapabilityCountsOnlyAtTheWireThatCarriesIt(t *testing.T) {
 
 	said := &nodeapi.WorkspaceCapability{Runs: true, Builds: true, Store: "ceph:fsid/pool"}
 
-	if got := negotiatedWorkspaces(said, nodeapi.VersionWorkspaces-1); got != (nodeapi.WorkspaceCapability{}) {
+	if got := negotiatedWorkspaces(said, nodeapi.VersionWorkspaces-1); !reflect.DeepEqual(got, nodeapi.WorkspaceCapability{}) {
 		t.Fatalf("a capability negotiated at %d was kept: %+v", nodeapi.VersionWorkspaces-1, got)
 	}
 
-	if got := negotiatedWorkspaces(said, nodeapi.VersionWorkspaces); got != *said {
+	if got := negotiatedWorkspaces(said, nodeapi.VersionWorkspaces); !reflect.DeepEqual(got, *said) {
 		t.Fatalf("a capability negotiated at %d was %+v, want %+v", nodeapi.VersionWorkspaces, got, *said)
 	}
 
-	if got := negotiatedWorkspaces(nil, nodeapi.VersionWorkspaces); got != (nodeapi.WorkspaceCapability{}) {
+	if got := negotiatedWorkspaces(nil, nodeapi.VersionWorkspaces); !reflect.DeepEqual(got, nodeapi.WorkspaceCapability{}) {
 		t.Fatalf("a registration that said nothing has a capability: %+v", got)
 	}
 
 	// SUSPENDING ONLY AT THE WIRE THAT SAYS IT: below, the rest is kept and it is not.
 	suspends := &nodeapi.WorkspaceCapability{Runs: true, Builds: true, Store: "ceph:fsid/pool", Suspends: true}
 
-	if got := negotiatedWorkspaces(suspends, nodeapi.VersionWorkspaceSuspends-1); got != *said {
+	if got := negotiatedWorkspaces(suspends, nodeapi.VersionWorkspaceSuspends-1); !reflect.DeepEqual(got, *said) {
 		t.Fatalf("a capability negotiated at %d was %+v, want %+v", nodeapi.VersionWorkspaceSuspends-1, got, *said)
 	}
 
-	if got := negotiatedWorkspaces(suspends, nodeapi.VersionWorkspaceSuspends); got != *suspends {
+	if got := negotiatedWorkspaces(suspends, nodeapi.VersionWorkspaceSuspends); !reflect.DeepEqual(got, *suspends) {
 		t.Fatalf("a capability negotiated at %d was %+v, want %+v", nodeapi.VersionWorkspaceSuspends, got,
 			*suspends)
+	}
+}
+
+// HOMES COUNT ONLY AT THE WIRE THAT CARRIES THEM (#513), and a node that does not provision
+// this plane's workspaces' backend runs none of them.
+func TestAHomesCapabilityCountsOnlyAtTheWireThatCarriesIt(t *testing.T) {
+	t.Parallel()
+
+	said := &nodeapi.WorkspaceCapability{Runs: true, Store: "ceph:fsid/pool",
+		Homes: []nodeapi.HomeBackend{{Kind: nodeapi.HomeBackendCephFS}}}
+
+	if got := negotiatedWorkspaces(said, nodeapi.VersionHomes-1); len(got.Homes) != 0 || !got.Runs {
+		t.Errorf("a capability negotiated at %d was %+v, want it running none of homes", nodeapi.VersionHomes-1, got)
+	}
+
+	if got := negotiatedWorkspaces(said, nodeapi.VersionHomes); !reflect.DeepEqual(got, *said) {
+		t.Errorf("a capability negotiated at %d was %+v, want %+v", nodeapi.VersionHomes, got, *said)
+	}
+
+	for name, c := range map[string]struct {
+		capability nodeapi.WorkspaceCapability
+		backend    string
+		runs       bool
+	}{
+		"no homes configured":         {nodeapi.WorkspaceCapability{Runs: true}, "", true},
+		"the backend provisioned":     {*said, nodeapi.HomeBackendCephFS, true},
+		"the backend not provisioned": {nodeapi.WorkspaceCapability{Runs: true}, nodeapi.HomeBackendCephFS, false},
+		"another backend":             {*said, "efs", false},
+		"running none at all":         {nodeapi.WorkspaceCapability{Homes: said.Homes}, nodeapi.HomeBackendCephFS, false},
+	} {
+		if got := runsWorkspacesWithHomes(c.capability, c.backend); got != c.runs {
+			t.Errorf("%s: runs workspaces %t, want %t", name, got, c.runs)
+		}
 	}
 }
 

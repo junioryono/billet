@@ -220,6 +220,9 @@ func New(a *alloc.Allocator, wire Wire, cfg *config.WorkspacesConfig, deployment
 		return nil, err
 	}
 
+	// EVERY WORKSPACE'S HOME, WHERE THE CONFIGURATION GIVES ONE (#513): started with it,
+	// and let go of with its VMM.
+	computes.homesBackend = cfg.HomesBackend()
 	c.Computes = computes
 
 	return c, nil

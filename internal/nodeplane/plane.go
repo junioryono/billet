@@ -163,6 +163,8 @@ type Plane struct {
 	// imagesAccept is the deployment's images.accept, which a registration's
 	// answer carries to the node from VersionImageAcceptance.
 	imagesAccept []string
+	// homesBackend is the backend every workspace's home lives on, "" for none (#513).
+	homesBackend string
 	// sshAttach is where a triggering user reaches a job's VM over SSH, which a launch
 	// on a tier that lets them carries to the job's log; nil with no gateway.
 	sshAttach *nodeapi.SSHAttachSpec
@@ -984,6 +986,13 @@ func WithImageAcceptance(accepted []config.ImageComponent) Option {
 	}
 }
 
+// WithHomesBackend gives the plane the backend every workspace's home lives on
+// (server.workspaces.homes, #513), or "" for none: a node that does not provision it is
+// recorded as running no workspace, and a start's home must name it.
+func WithHomesBackend(backend string) Option {
+	return func(p *Plane) { p.homesBackend = backend }
+}
+
 // WithMacOSLimits gives the plane the limit it places each node's macOS guests against,
 // which every registration's answer carries, so a verification beside the node counts
 // its probe against the same number (ADR-021).
@@ -1558,6 +1567,9 @@ func (p *Plane) register(
 		// node the plane will never send one.
 		capability := negotiatedWorkspaces(req.Workspaces, negotiated)
 		reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = capability.Runs, capability.Builds, capability.Store
+		// A NODE THAT CANNOT GIVE A WORKSPACE ITS HOME RUNS NONE (#513): a workspace never
+		// starts without its owner's home, so one is never placed where it would.
+		reg.RunsWorkspaces = runsWorkspacesWithHomes(capability, p.homesBackend)
 		reg.SuspendsWorkspaces = capability.Suspends
 		reg.RunsBrowsers = capability.Browsers
 

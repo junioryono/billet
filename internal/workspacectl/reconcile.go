@@ -720,11 +720,26 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 		return c.endStart(ctx, cmp, fmt.Errorf("workspace %s cannot be started: %w", ws.ID, err))
 	}
 
+	// ITS OWNER'S HOME, WHERE THE CONFIGURATION GIVES ONE, OR NO START (#513): a home is
+	// named by GitHub's ids, so a workspace whose owner's were never recorded has none, and
+	// a workspace never starts without its home.
+	home := homeDelivery(c.homesBackend, ws)
+	if c.homesBackend != "" && home == nil {
+		return c.endStart(ctx, cmp, fmt.Errorf("workspace %s cannot be started: its owner was never recorded by "+
+			"GitHub's ids, and a workspace's home is named by them", ws.ID))
+	}
+
 	body := nodeapi.WorkspaceCommand{
 		Workspace: ws.ID, Volume: ws.Volume, Owner: ws.Owner, Organisation: ws.Organisation,
 		Repository: ws.Repository, Store: cmp.StoreID,
 		Network: &nodeapi.WorkspaceNetwork{Allow: network.Allow, PreviewPorts: network.PreviewPorts,
 			Previews: c.previewURLs(ws.ID, network.PreviewPorts)},
+	}
+
+	// THE AGENT'S START (#1151), at the wire that carries it: its Remote Control session
+	// titled by the workspace's name, on a new conversation.
+	if target, ok := c.wire.WorkspaceTargetOf(cmp.Node); ok && target.Wire >= nodeapi.VersionHomes {
+		body.Name = ws.Name
 	}
 
 	var kind nodeapi.CommandKind
@@ -805,6 +820,10 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 
 	if secrets != nil {
 		deliveries = append(deliveries, *secrets)
+	}
+
+	if home != nil {
+		deliveries = append(deliveries, nodeapi.WorkspaceDelivery{Kind: nodeapi.DeliveryHome, Home: home})
 	}
 
 	body.Deliveries = deliveries
