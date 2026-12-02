@@ -384,7 +384,13 @@ jobs:
     # 9.6 minutes on main through 2026-11-11, the job 27 to 28 minutes of its 30
     # with setup, and a PostgreSQL client install of 3.1 minutes rather than 1
     # took run 43014347169 past it, cancelled inside the capacity suite.
-    timeout-minutes: 45
+    # At 45, with 20m step bounds, it was outgrown again: the ledger backend and
+    # the capacity suite took 15 to 16 and 11 to 12 minutes on main through
+    # 2026-12-01 morning, then 18 and 18 from that afternoon, and on 2026-12-02 the
+    # capacity suite hit its 20m bound twice under runner load (runs 46844915548,
+    # 46859366763), its last tests taking 1 to 2 s, so outgrown rather than hung.
+    # The step bounds are now 35m and the job 85; the slowdown is #1241's.
+    timeout-minutes: 85
     services:
       postgres:
         image: postgres:18-alpine
@@ -450,9 +456,9 @@ jobs:
           case "$version" in *'(PostgreSQL) 18.'*) ;; *) echo "installed $version, want 18" >&2; exit 1 ;; esac
           echo /usr/lib/postgresql/18/bin >>"$GITHUB_PATH"
       - name: Test the ledger backend against PostgreSQL
-        run: go test -race -count=1 -timeout 20m -vet=off ./internal/state/
+        run: go test -race -count=1 -timeout 35m -vet=off ./internal/state/
       - name: Test the capacity suite against PostgreSQL
-        run: go test -count=1 -timeout 20m ./internal/alloc/
+        run: go test -count=1 -timeout 35m ./internal/alloc/
         env:
           BILLET_TEST_LEDGER: postgres
       # THE ARCHIVE'S POSTGRESQL DUMP, through the real pg_dump and pg_restore:
@@ -1698,7 +1704,8 @@ jobs:
   # A CONTRIBUTOR'S COMMITS ARE SIGNED OFF under the Developer Certificate of
   # Origin (scripts/dco.sh). KEPT rather than a family: whether a commit is signed
   # off has nothing to do with the paths it touches. A push, and a pull request the
-  # owner or a bot opened, pass at once, so the job costs only a clone there.
+  # owner, a copyright holder or a bot opened, pass at once, so the job costs only
+  # a clone there.
   dco:
     runs-on: billet-1vcpu-ubuntu-2404
     steps:
@@ -1712,6 +1719,10 @@ jobs:
           DCO_EVENT: ${{ github.event_name }}
           DCO_PR_AUTHOR: ${{ github.event.pull_request.user.login }}
           DCO_OWNER: ${{ github.repository_owner }}
+          # The copyright holder NOTICE names, who opens pull requests in the
+          # billet-dev organisation's repository. Only there: in a fork, the
+          # same login is a contributor like any other.
+          DCO_COPYRIGHT_HOLDERS: ${{ github.repository == 'billet-dev/billet' && 'junioryono' || '' }}
           # Named in the repair a refusal prints: billet's own repository and
           # this pull request's base, never the contributor's origin.
           DCO_UPSTREAM: ${{ github.server_url }}/${{ github.repository }}
