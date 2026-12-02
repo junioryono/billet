@@ -1,0 +1,39 @@
+{
+  "version": 0,
+  "min_version": 0,
+  "release": "",
+  "node": "",
+  "provider": "",
+  "guest_os": [
+    ""
+  ],
+  "architectures": [
+    ""
+  ],
+  "memory_guard": {
+    "min_available_bytes": 0,
+    "max_full_pressure": 0
+  },
+  "vcpu": 0,
+  "memory": 0,
+  "ec2_shapes": [
+    {
+      "type": "",
+      "vcpu": 0,
+      "memory": 0,
+      "price_usd_per_hour": 0
+    }
+  ],
+  "instances": [
+    ""
+  ],
+  "workspaces": {
+    "homes": [
+      {
+        "kind": ""
+      }
+    ]
+  },
+  "deployment": "",
+  "incarnation": ""
+}

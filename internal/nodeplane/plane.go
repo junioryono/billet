@@ -1578,7 +1578,7 @@ func (p *Plane) register(
 		// node the plane will never send one.
 		capability := negotiatedWorkspaces(req.Workspaces, negotiated)
 		reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = capability.Runs, capability.Builds, capability.Store
-		reg.SuspendsWorkspaces = capability.Suspends
+		reg.SuspendsWorkspaces, reg.ForksWorkspaces = capability.Suspends, capability.Forks
 		reg.RunsBrowsers = capability.Browsers
 
 		// A WORKSPACE NEVER RUNS WITHOUT ITS OWNER'S HOME (#513): on a deployment whose

@@ -491,6 +491,15 @@ func negotiatedWorkspaces(capability *nodeapi.WorkspaceCapability, negotiated in
 		out.Browsers = false
 	}
 
+	// FORKING AT THE WIRE THAT SAYS IT APART (VersionWorkspaceForks): below it, a node that
+	// suspends is taken to fork, as the suspends capability always meant, and one that
+	// suspends forks at any wire (provider.WorkspaceSuspender embeds the forker).
+	if negotiated < nodeapi.VersionWorkspaceForks {
+		out.Forks = false
+	}
+
+	out.Forks = out.Forks || out.Suspends
+
 	// HOMES ONLY AT THE WIRE THAT CARRIES THEM (VersionHomes): below it, a node is taken to
 	// attach none, and is never sent one.
 	if negotiated < nodeapi.VersionHomes {

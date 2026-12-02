@@ -62,6 +62,7 @@ type workspaceCaps struct {
 	builds   bool
 	store    string
 	suspends bool
+	forks    bool
 	browsers bool
 	wire     int64
 }
@@ -78,7 +79,8 @@ func readWorkspaceCaps(ctx context.Context, tx querier) (map[string]workspaceCap
 		row := &rows[i]
 		out[row.Name] = workspaceCaps{
 			runs: row.RunsWorkspaces == 1, builds: row.BuildsGoldens == 1, store: row.GoldenStore,
-			suspends: row.SuspendsWorkspaces == 1, browsers: row.RunsBrowsers == 1, wire: row.WireVersion,
+			suspends: row.SuspendsWorkspaces == 1, forks: row.ForksWorkspaces == 1, browsers: row.RunsBrowsers == 1,
+			wire: row.WireVersion,
 		}
 	}
 
@@ -86,20 +88,32 @@ func readWorkspaceCaps(ctx context.Context, tx querier) (map[string]workspaceCap
 }
 
 // hostSuspends refuses unless node is a host in contact that said it suspends a
-// workspace, takes views and forks one (#1070), read in the caller's transaction: a
-// host that did not, or that cannot be read, is never given a suspend, a view or a
-// fork, which would leave a generation, a view or a compute nothing can discard. floor
-// is the wire what is asked needs: a suspend, the one a workspace resumes at, since a
-// generation is pinned to the host that made it; a fork's view of its source, the one
-// that recovers the source's VMM, since the view starts nothing and the fork's own VMM is
-// placed at the workspace's wire wherever it goes.
+// workspace (#1070), read in the caller's transaction: a host that did not, or that
+// cannot be read, is never given a suspend, which would leave a generation nothing can
+// discard. floor is the wire what is asked needs: a suspend, the one a workspace resumes
+// at, since a generation is pinned to the host that made it.
 func hostSuspends(ctx context.Context, tx querier, node, what string, floor int64) error {
+	return hostDoes(ctx, tx, node, what, floor, func(c workspaceCaps) bool { return c.suspends })
+}
+
+// hostForks refuses unless node is a host in contact that said it takes views of a
+// workspace and forks one (#1150), read in the caller's transaction: a host that did not
+// is never given a view, which would leave one nothing can release. floor is the one that
+// recovers the source's VMM, since the view starts nothing and the fork's own VMM is
+// placed at the workspace's wire wherever it goes.
+func hostForks(ctx context.Context, tx querier, node, what string, floor int64) error {
+	return hostDoes(ctx, tx, node, what, floor, func(c workspaceCaps) bool { return c.forks })
+}
+
+// hostDoes refuses unless node is a host in contact whose capability can says it does
+// what is asked, at floor or above.
+func hostDoes(ctx context.Context, tx querier, node, what string, floor int64, can func(workspaceCaps) bool) error {
 	caps, err := readWorkspaceCaps(ctx, tx)
 	if err != nil {
 		return err
 	}
 
-	if c, ok := caps[node]; !ok || !c.suspends {
+	if c, ok := caps[node]; !ok || !can(c) {
 		return fmt.Errorf("%w: host %s does not %s, or is not in contact to say it does", ErrWorkspaceRefused, node,
 			what)
 	} else if c.wire < floor {

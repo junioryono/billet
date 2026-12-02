@@ -24,6 +24,15 @@ type notSuspending interface {
 // hostOnly hides every method of the backend it wraps but notSuspending's.
 type hostOnly struct{ notSuspending }
 
+// forking is a backend seen as notSuspending is, and forking too.
+type forking interface {
+	notSuspending
+	provider.WorkspaceForker
+}
+
+// forkingOnly is a backend that runs workspaces and forks them, and does not suspend.
+type forkingOnly struct{ forking }
+
 // A NODE SAYS IT SUSPENDS ONLY WHEN ITS PROVIDER IS A WORKSPACESUSPENDER (#1070), which
 // carries the readiness a resume needs: the simulated backend is one and says so, and
 // the same backend seen as everything else does not.
@@ -38,8 +47,8 @@ func TestANodeSaysItSuspendsOnlyFromTheInterface(t *testing.T) {
 	}
 
 	c := NodeWorkspaceCapability(t.Context(), p, log)
-	if c == nil || !c.Runs || !c.Suspends {
-		t.Fatalf("the simulated backend's capability is %+v, want it to run and suspend", c)
+	if c == nil || !c.Runs || !c.Suspends || !c.Forks {
+		t.Fatalf("the simulated backend's capability is %+v, want it to run, suspend and fork", c)
 	}
 
 	host := hostOnly{p}
@@ -47,8 +56,18 @@ func TestANodeSaysItSuspendsOnlyFromTheInterface(t *testing.T) {
 		t.Fatal("the stand-in is a WorkspaceSuspender")
 	}
 
-	if c := NodeWorkspaceCapability(t.Context(), host, log); c == nil || !c.Runs || c.Suspends {
-		t.Errorf("a backend that runs workspaces and does not suspend says %+v, want it to run and not suspend", c)
+	if c := NodeWorkspaceCapability(t.Context(), host, log); c == nil || !c.Runs || c.Suspends || c.Forks {
+		t.Errorf("a backend that runs workspaces and does not suspend or fork says %+v, want it only to run", c)
+	}
+
+	// A BACKEND THAT FORKS AND DOES NOT SUSPEND SAYS SO APART (#1150).
+	forker := forkingOnly{p}
+	if _, suspends := any(forker).(provider.WorkspaceSuspender); suspends {
+		t.Fatal("the forking stand-in is a WorkspaceSuspender")
+	}
+
+	if c := NodeWorkspaceCapability(t.Context(), forker, log); c == nil || !c.Runs || c.Suspends || !c.Forks {
+		t.Errorf("a backend that forks and does not suspend says %+v, want it to run and fork only", c)
 	}
 }
 

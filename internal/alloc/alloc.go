@@ -2301,6 +2301,10 @@ type NodeRegistration struct {
 	// view of one and forking one (nodeapi.VersionWorkspaceSuspends): a suspend, a fork or
 	// a resume is placed only on a host that said it.
 	SuspendsWorkspaces bool
+	// ForksWorkspaces is what the node said about taking a view of a workspace and forking
+	// one (nodeapi.VersionWorkspaceForks): a view or a fork is placed only on a host that
+	// said it, or that said it suspends, since a backend that suspends forks too.
+	ForksWorkspaces bool
 	// RunsBrowsers is what the node said about running an application's browser
 	// sessions (nodeapi.VersionBrowserSessions): a session is placed only on a host that
 	// said it, at that wire.
@@ -2890,6 +2894,8 @@ func (a *Allocator) RegisterNode(ctx context.Context, reg NodeRegistration) (int
 			Name: name, RunsWorkspaces: boolInt(reg.RunsWorkspaces), BuildsGoldens: boolInt(reg.BuildsGoldens),
 			GoldenStore: strings.TrimSpace(reg.GoldenStore),
 			SuspendsWorkspaces: boolInt(reg.SuspendsWorkspaces && reg.RunsWorkspaces &&
+				reg.WireVersion >= SuspendsWireVersion),
+			ForksWorkspaces: boolInt((reg.ForksWorkspaces || reg.SuspendsWorkspaces) && reg.RunsWorkspaces &&
 				reg.WireVersion >= SuspendsWireVersion),
 		}); err != nil {
 			return fmt.Errorf("alloc: record what node %s does with workspaces: %w", name, err)
