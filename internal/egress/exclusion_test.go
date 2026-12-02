@@ -618,11 +618,17 @@ func TestARecoveredOpenGuestKeepsItsClaimThroughAFailedRemoval(t *testing.T) {
 
 	running := map[string]bool{guestKey: true}
 
-	for range 2 {
+	for attempt := range 2 {
 		h.Reconcile(t.Context(), running)
 
 		if _, err := h.readFile(guestKey); err != nil {
 			t.Fatalf("a running open guest lost its claim through a failed removal: %v", err)
+		}
+
+		// THE FIRST REFUSED, AND RETRIED BY THE SECOND, which takes the rules off.
+		took := strings.Contains(strings.Join(deletesIn(f), "\n"), "delete chain bridge billet_egress job_"+guestKey)
+		if took != (attempt == 1) {
+			t.Fatalf("after sweep %d the rules were taken off: %t", attempt+1, took)
 		}
 
 		refusing.Store(false)

@@ -41,9 +41,6 @@ const (
 // sandboxName is a sandbox's namespace name, whole: nothing a path could escape through.
 var sandboxName = regexp.MustCompile(`^billet-selftest-[0-9a-f]{6}$`)
 
-// instanceName is a microVM's name, as the provider makes it: what a jail is named for.
-var instanceName = regexp.MustCompile(`^billet-[0-9a-f]{32}$`)
-
 // plainPath is a path that is safe to write into a shell script as it is.
 var plainPath = regexp.MustCompile(`^/[A-Za-z0-9/._+-]+$`)
 
@@ -112,13 +109,19 @@ func inside(t *testing.T, name string) Sandbox {
 			EnvName, name, err)
 	}
 
+	// THE BRIDGE AND THE CHROOT BASE ARE THE VERIFIED NAME'S, never what an environment
+	// says: one that disagrees is a stale one, refused.
+	tag := strings.TrimPrefix(name, "billet-selftest-")
+
 	s := Sandbox{
-		Name: name, Bridge: os.Getenv(EnvBridge), RBD: os.Getenv(EnvRBD), ChrootBase: os.Getenv(EnvChrootBase),
+		Name: name, Bridge: "bst" + tag, RBD: os.Getenv(EnvRBD), ChrootBase: chrootBase(tag),
 		JailUIDMin: jailUIDMin(t), JailUIDCount: DefaultJailUIDCount,
 	}
 
-	if s.Bridge == "" || s.ChrootBase == "" {
-		t.Fatalf("realsandbox: inside %s with no bridge (%q) or chroot base (%q)", name, s.Bridge, s.ChrootBase)
+	for env, want := range map[string]string{EnvBridge: s.Bridge, EnvChrootBase: s.ChrootBase} {
+		if got := os.Getenv(env); got != want {
+			t.Fatalf("realsandbox: %s=%q, and %s's is %q", env, got, name, want)
+		}
 	}
 
 	return s
@@ -222,8 +225,10 @@ type made struct {
 	netns, uplink, table, etc, leases, chroot bool
 	dnsmasq                                   *exec.Cmd
 	// ns is the namespace `ip netns add` made, by device and inode, read once it was made:
-	// what teardown judges processes by, and what the name must still pin to be removed.
-	ns syscall.Stat_t
+	// what teardown judges processes by, and what the name must still pin to be removed;
+	// nsFile holds it open, so its inode is never another namespace's while teardown runs.
+	ns     syscall.Stat_t
+	nsFile *os.File
 }
 
 // Build makes a sandbox for t, removed by name when t ends, whatever made it end. Each
@@ -291,7 +296,14 @@ func Build(t *testing.T) Sandbox {
 	run(t, "ip", "netns", "add", s.Name)
 	m.netns = true
 
-	if err := syscall.Stat(filepath.Join(netnsRun, s.Name), &m.ns); err != nil {
+	nsFile, err := os.Open(filepath.Join(netnsRun, s.Name)) //nolint:gosec // G703: a name of the prefix and six hex digits
+	if err != nil {
+		t.Fatalf("realsandbox: hold the namespace %s just made: %v", s.Name, err)
+	}
+
+	m.nsFile = nsFile
+
+	if err := syscall.Fstat(int(nsFile.Fd()), &m.ns); err != nil {
 		t.Fatalf("realsandbox: read the namespace %s just made: %v", s.Name, err)
 	}
 
@@ -510,20 +522,12 @@ func teardown(t *testing.T, s Sandbox, n sandboxNet, m *made) {
 		}
 	}
 
-	// THE SANDBOX'S OWN EXCLUSION, named for its namespace, in the host's /run, once
-	// nothing that could hold it is left.
-	if m.netns && ended {
-		removeExclusionOf(t, m.ns)
-	}
-
+	// THE UPLINK GOES WITH THE NAMESPACE, which holds its peer: never deleted by a name a
+	// replacement could hold by now.
 	var steps [][]string
 
 	if m.table {
 		steps = append(steps, []string{"nft", "delete", "table", "ip", n.table})
-	}
-
-	if m.uplink {
-		steps = append(steps, []string{"ip", "link", "del", n.uplink})
 	}
 
 	if m.netns {
@@ -539,6 +543,17 @@ func teardown(t *testing.T, s Sandbox, n sandboxNet, m *made) {
 		if err != nil && !absent(string(out)) {
 			t.Errorf("realsandbox: %v: %v: %s", step, err, out)
 		}
+	}
+
+	// THE SANDBOX'S OWN EXCLUSION, named for its namespace, in the host's /run, once its
+	// name is gone, so nothing can enter it to take the lock again, and only once nothing
+	// that could hold it is proved left.
+	if m.netns && ended {
+		removeExclusionOf(t, m.ns)
+	}
+
+	if m.nsFile != nil {
+		_ = m.nsFile.Close()
 	}
 
 	ctx, cancel := bounded()
@@ -595,27 +610,12 @@ func teardown(t *testing.T, s Sandbox, n sandboxNet, m *made) {
 }
 
 // endEveryProcessOf kills every process in the sandbox's namespace or jailed under its
-// chroot base (jailedUnder), and waits, within ctx, until none is left, answering whether none is. Each is
-// signalled through a pidfd opened before it is judged, so a pid reused since it was read
-// is never signalled.
+// chroot base, and waits, within ctx, until none is left, answering whether that is
+// proved: a process whose namespace or root could not be read keeps the answer no. Each
+// is signalled through a pidfd opened before it is judged again, so a pid reused since it
+// was read is never signalled.
 func endEveryProcessOf(ctx context.Context, t *testing.T, s Sandbox, m *made) bool {
 	t.Helper()
-
-	// THE NAMESPACE IT MADE, by the identity read when it was made, never by its name now;
-	// and a jailed VMM, in a namespace of its own and pivoted into its jail, by a jail under
-	// the chroot base this run made (jailedUnder).
-	ours := func(pid int) bool {
-		var ns syscall.Stat_t
-		if m.netns && syscall.Stat(fmt.Sprintf("/proc/%d/ns/net", pid), &ns) == nil &&
-			ns.Dev == m.ns.Dev && ns.Ino == m.ns.Ino {
-			return true
-		}
-
-		// A JAILED VMM, in a namespace of its own and pivoted into its jail, by a jail under
-		// the chroot base this run made exclusively: its jailer names the base, and the VMM's
-		// --id a jail there (jailedUnder). Never by a uid alone, nor a base it did not make.
-		return m.chroot && jailedUnder(pid, s.ChrootBase)
-	}
 
 	for {
 		entries, err := os.ReadDir("/proc")
@@ -625,11 +625,20 @@ func endEveryProcessOf(ctx context.Context, t *testing.T, s Sandbox, m *made) bo
 			return false
 		}
 
-		var left []int
+		var left, unknown []int
 
 		for _, e := range entries {
 			pid, err := strconv.Atoi(e.Name())
-			if err != nil || pid <= 1 || pid == os.Getpid() || !ours(pid) {
+			if err != nil || pid <= 1 || pid == os.Getpid() {
+				continue
+			}
+
+			switch belongs(pid, s, m) {
+			case notOurs:
+				continue
+			case cannotTell:
+				unknown = append(unknown, pid)
+
 				continue
 			}
 
@@ -642,7 +651,7 @@ func endEveryProcessOf(ctx context.Context, t *testing.T, s Sandbox, m *made) bo
 
 			// JUDGED AGAIN THROUGH THE PIDFD'S PROCESS, so a pid reused between the read and
 			// the open is not this sandbox's.
-			if ours(pid) {
+			if belongs(pid, s, m) == isOurs {
 				if err := unix.PidfdSendSignal(fd, unix.SIGKILL, nil, 0); err != nil && !errors.Is(err, unix.ESRCH) {
 					t.Errorf("realsandbox: end process %d of %s: %v", pid, s.Name, err)
 				}
@@ -652,6 +661,13 @@ func endEveryProcessOf(ctx context.Context, t *testing.T, s Sandbox, m *made) bo
 		}
 
 		if len(left) == 0 {
+			if len(unknown) > 0 {
+				t.Errorf("realsandbox: whether processes %v are %s's could not be told, so it is not proved empty",
+					unknown, s.Name)
+
+				return false
+			}
+
 			return true
 		}
 
@@ -670,49 +686,60 @@ func endEveryProcessOf(ctx context.Context, t *testing.T, s Sandbox, m *made) bo
 	}
 }
 
-// jailedUnder says whether pid is a microVM, or its jailer, whose jail is under base: the
-// jailer's command line names base (--chroot-base-dir), and once it has exec'd the VMM,
-// pivoted into the jail so its root link need not show base, the VMM's --id names a jail
-// directory that is there under base. A production node's jails are under its own base.
-func jailedUnder(pid int, base string) bool {
-	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
-	if err != nil {
-		return false
+// membership is whether a process is a sandbox's: it is, it is not, or that could not be
+// told.
+type membership int
+
+const (
+	notOurs membership = iota
+	isOurs
+	cannotTell
+)
+
+// belongs judges pid by the kernel's identities: its network namespace against the one
+// the sandbox made and holds, and its root directory against each jail's root under the
+// sandbox's chroot base, which a jailed VMM, in a namespace of its own and pivoted into its
+// jail, still has for its root. Never by its arguments, which any process can carry. A
+// process gone meanwhile is not the sandbox's; one whose links cannot be read is could-not-
+// tell.
+func belongs(pid int, s Sandbox, m *made) membership {
+	var ns syscall.Stat_t
+
+	switch err := syscall.Stat(fmt.Sprintf("/proc/%d/ns/net", pid), &ns); {
+	case errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ESRCH):
+		return notOurs
+	case err != nil:
+		return cannotTell
+	case m.netns && ns.Dev == m.ns.Dev && ns.Ino == m.ns.Ino:
+		return isOurs
 	}
 
-	args := strings.Split(strings.TrimRight(string(raw), "\x00"), "\x00")
+	if !m.chroot {
+		return notOurs
+	}
 
-	for i := 0; i+1 < len(args); i++ {
-		switch args[i] {
-		case "--chroot-base-dir":
-			if args[i+1] == base {
-				return true
-			}
-		case "--id":
-			// AN INSTANCE'S NAME, AND NOTHING A PATH COULD MAKE MORE OF: never "." or "..".
-			id := args[i+1]
-			if !instanceName.MatchString(id) {
-				continue
-			}
+	var root syscall.Stat_t
 
-			dirs, err := os.ReadDir(base)
-			if err != nil {
-				continue
-			}
+	switch err := syscall.Stat(fmt.Sprintf("/proc/%d/root", pid), &root); {
+	case errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ESRCH):
+		return notOurs
+	case err != nil:
+		return cannotTell
+	}
 
-			for _, d := range dirs {
-				if !d.IsDir() || !strings.Contains(d.Name(), "firecracker") {
-					continue
-				}
+	jails, err := filepath.Glob(filepath.Join(s.ChrootBase, "*firecracker*", "*", "root"))
+	if err != nil {
+		return cannotTell
+	}
 
-				if _, err := os.Lstat(filepath.Join(base, d.Name(), id)); err == nil { //nolint:gosec // G703: an id held to instanceName
-					return true
-				}
-			}
+	for _, jail := range jails {
+		var st syscall.Stat_t
+		if syscall.Stat(jail, &st) == nil && st.Dev == root.Dev && st.Ino == root.Ino {
+			return isOurs
 		}
 	}
 
-	return false
+	return notOurs
 }
 
 // removeExclusionOf removes the egress exclusion a node in the namespace st names took,
