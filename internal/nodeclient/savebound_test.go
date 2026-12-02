@@ -143,3 +143,47 @@ func TestASaveTakenBehindADestroyRunsWithWhatIsLeftOfItsBound(t *testing.T) {
 			within, left)
 	}
 }
+
+// A SAVE WHOSE WHOLE BOUND PASSED BEHIND A DESTROY REACHES ITS RUNTIME SPENT, never with a
+// moment of its bound it no longer has.
+func TestASaveSpentBehindADestroyReachesItsRuntimeSpent(t *testing.T) {
+	t.Parallel()
+
+	compute := &savingCompute{heldCompute: newHeldCompute()}
+
+	p, node := savingHarness(t, compute)
+	releaseDestroy := compute.holdDestroy(72)
+
+	commands := &compute.commands
+	destroyIn(t, commands, p, 72)
+	waitFor(t, func() bool { return compute.seen("destroy-start 72") })
+
+	save := nodeapi.WorkspaceCommand{Compute: strings.Repeat("a", 32), Browser: &nodeapi.BrowserStart{
+		Session: strings.Repeat("b", 32), Launch: "launch-1", SaveWithin: 200}}
+
+	answered := make(chan nodeapi.CommandResult, 1)
+
+	commands.Go(func() {
+		res, _, err := p.WorkspaceCommand(t.Context(), node, nodeapi.CommandBrowserSave, save,
+			nodeplane.WorkspaceDispatch{})
+		if err != nil {
+			res.Error = err.Error()
+		}
+
+		answered <- res
+	})
+
+	waitFor(t, func() bool { return compute.ranInLine(nodeapi.CommandBrowserSave) })
+	time.Sleep(500 * time.Millisecond)
+	releaseDestroy()
+
+	select {
+	case <-answered:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the save behind the destroy never ran")
+	}
+
+	if got := compute.savedWith(); len(got) != 1 || got[0] != -1 {
+		t.Errorf("a save whose bound passed behind a destroy ran with %v, want it spent (-1)", got)
+	}
+}

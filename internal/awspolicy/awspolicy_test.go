@@ -930,6 +930,8 @@ func TestABrowserContextPolicyIsScopedToItsPrefix(t *testing.T) {
 			KMSKeyARN: "arn:aws:kms:us-west-2:123456789012:key/${aws:username}"}, "KMS key"},
 		"a bucket in another partition": {"us-west-2", BrowserContexts{Bucket: "billet-contexts", Prefix: "contexts",
 			Region: "cn-north-1"}, "is in partition"},
+		"a bucket in a partition billet knows no endpoint of": {"us-west-2", BrowserContexts{Bucket: "billet-contexts",
+			Prefix: "contexts", Region: "us-iso-east-1"}, "derives no endpoint"},
 	} {
 		if _, err := (Inputs{Region: c.region, NoCompute: true, BrowserContexts: &c.b}).Build(); err == nil ||
 			!strings.Contains(err.Error(), c.want) {

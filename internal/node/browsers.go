@@ -199,7 +199,7 @@ func (r *Runner) browserLaunch(ctx context.Context, cmd nodeapi.WorkspaceCommand
 	var pack *os.File
 
 	if p := cmd.Browser.Profile; p != nil {
-		pack, err = r.loadedProfile(cmd.Compute, cmd.Browser.Session, *p)
+		pack, err = r.loadedProfile(ctx, cmd.Compute, cmd.Browser.Session, *p)
 
 		_, answered := r.browsers.get(cmd.Compute)
 

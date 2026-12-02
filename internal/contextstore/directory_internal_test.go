@@ -467,11 +467,23 @@ func TestAStoreWithEverySlotHeldWaitsOnlyItsBound(t *testing.T) {
 		t.Errorf("a delete on a full store: %v, want its bound", err)
 	}
 
-	// ONCE A SLOT FREES, an operation asked is carried out.
+	// A SLOT FREED UNDER A READ ALREADY WAITING is taken by it, well within its bound.
+	waiting, stop := context.WithTimeout(t.Context(), 30*time.Second)
+	defer stop()
+
+	answered := make(chan error, 1)
+	began := time.Now()
+
+	go func() {
+		_, _, err := d.Get(waiting, testKey)
+		answered <- err
+	}()
+
+	time.Sleep(50 * time.Millisecond)
 	<-d.slots
 
-	if _, _, err := d.Get(t.Context(), testKey); !errors.Is(err, ErrNoSuchObject) {
-		t.Errorf("a read once a slot freed: %v, want it carried out", err)
+	if err := <-answered; !errors.Is(err, ErrNoSuchObject) || time.Since(began) > 10*time.Second {
+		t.Errorf("a read waiting as a slot freed: %v after %s, want it carried out at once", err, time.Since(began))
 	}
 }
 

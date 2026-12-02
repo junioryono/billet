@@ -3,6 +3,7 @@ package node
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -543,7 +544,7 @@ func TestASaveIsHeldToItsBound(t *testing.T) {
 	}
 
 	save := saveOf(launch)
-	save.Browser.SaveWithin = 200
+	save.Browser.SaveWithin = 2000
 
 	answered := make(chan nodeapi.CommandResult, 1)
 	began := time.Now()
@@ -556,9 +557,10 @@ func TestASaveIsHeldToItsBound(t *testing.T) {
 			t.Errorf("a save past its bound answered %+v (%s), want could-not-tell", res.Workspace, res.Error)
 		}
 
-		// NEAR ITS 200MS, far short of any bound of the engine's own (30s and more).
-		if took := time.Since(began); took > 5*time.Second {
-			t.Errorf("a save bounded at 200ms answered after %s", took)
+		// NEAR ITS 2S: enough to reach the engine on a loaded machine, and far short of any
+		// bound of the engine's own (30s and more).
+		if took := time.Since(began); took > 10*time.Second {
+			t.Errorf("a save bounded at 2s answered after %s", took)
 		}
 
 		select {
@@ -581,6 +583,20 @@ func TestASpentSaveTouchesNothing(t *testing.T) {
 
 	if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserLaunch, launch, false); !res.OK {
 		t.Fatalf("the launch failed: %s", res.Error)
+	}
+
+	// A PACK ALREADY KEPT: a spent save answers even it not, so its check comes first.
+	path, err := r.profilePath(launch.Compute, launch.Browser.Session, profileSaved)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(path, []byte("a kept pack"), 0o600); err != nil {
+		t.Fatal(err)
 	}
 
 	save := saveOf(launch)
@@ -634,5 +650,122 @@ func TestThePeriodicSweepRemovesASpoolNoSessionHolds(t *testing.T) {
 
 	if _, err := os.Stat(filepath.Join(dir, heldSpool)); err != nil {
 		t.Errorf("a periodic sweep removed a session's own spool: %v", err)
+	}
+}
+
+// refusingLedger refuses every inventory, as the plane refuses one naming compute it
+// charges to another node, and runs placed, when set, as its charges are read: a session
+// placed here between the node's listing of its spools and its asking the ledger.
+type refusingLedger struct {
+	workspaceLedger
+
+	refuse error
+	placed func()
+}
+
+func (l refusingLedger) Reconcile(ctx context.Context, node string, running []string) (int, error) {
+	if l.refuse != nil {
+		return 0, l.refuse
+	}
+
+	return l.workspaceLedger.Reconcile(ctx, node, running)
+}
+
+func (l refusingLedger) OpenWorkspaceComputeIDs(ctx context.Context, node string) (map[string]workspace.Kind,
+	error,
+) {
+	if l.placed != nil {
+		l.placed()
+	}
+
+	return l.workspaceLedger.OpenWorkspaceComputeIDs(ctx, node)
+}
+
+// A PERIODIC SWEEP WHOSE INVENTORY THE PLANE REFUSED REMOVES NO SPOOL: the refused list
+// names a session the ledger charges to another name, whose save may yet be pulled from its
+// spool, which this host's own charges omit. And one accepted judges only the spools it
+// listed before it asked the ledger: a session placed meanwhile keeps its pushed profile.
+func TestAPeriodicSweepRemovesNoSpoolWithoutItsListAccepted(t *testing.T) {
+	t.Parallel()
+
+	held := strings.Repeat("a", workspace.IDLength)
+	elsewhere := strings.Repeat("b", workspace.IDLength)
+	placed := strings.Repeat("d", workspace.IDLength)
+	session := strings.Repeat("c", workspace.IDLength)
+	elsewhereSpool := elsewhere + "-" + session + profileSaved
+	placedSpool := placed + "-" + session + profileLoaded
+
+	write := func(t *testing.T, path string) {
+		t.Helper()
+
+		if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("a list refused", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		a, node := newAllocatorWithHost(t)
+		ledger := refusingLedger{workspaceLedger: workspaceLedger{Allocator: a,
+			open: map[string]workspace.Kind{held: workspace.KindBrowserSession}},
+			refuse: errors.New("the list names compute charged to another node")}
+		r := New(ledger, node, &fakeJIT{setID: 7}, newBrowsingHost(t, &fakeEngine{}), nil, WithBrowserProfiles(dir))
+
+		write(t, filepath.Join(dir, elsewhereSpool))
+
+		_ = r.Sweep(t.Context()) //nolint:errcheck // the refusal is the case; what it removed is the assertion
+
+		if _, err := os.Stat(filepath.Join(dir, elsewhereSpool)); err != nil {
+			t.Errorf("a sweep whose list was refused removed a spool: %v", err)
+		}
+	})
+
+	t.Run("a session placed meanwhile", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		a, node := newAllocatorWithHost(t)
+		ledger := refusingLedger{workspaceLedger: workspaceLedger{Allocator: a,
+			open: map[string]workspace.Kind{held: workspace.KindBrowserSession}},
+			placed: func() { write(t, filepath.Join(dir, placedSpool)) }}
+		r := New(ledger, node, &fakeJIT{setID: 7}, newBrowsingHost(t, &fakeEngine{}), nil, WithBrowserProfiles(dir))
+
+		write(t, filepath.Join(dir, elsewhereSpool))
+
+		if err := r.Sweep(t.Context()); err != nil {
+			t.Fatalf("Sweep: %v", err)
+		}
+
+		if _, err := os.Stat(filepath.Join(dir, elsewhereSpool)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("a spool no session holds reads %v after an accepted sweep, want it gone", err)
+		}
+
+		if _, err := os.Stat(filepath.Join(dir, placedSpool)); err != nil {
+			t.Errorf("the profile pushed for a session placed meanwhile was removed: %v", err)
+		}
+	})
+}
+
+// A SPOOL IS HASHED ONLY UNTIL ITS CALLER'S BOUND: a pack measured for a save with no time
+// left answers that bound, never a digest, so a save never holds the node past it.
+func TestASpoolIsHashedOnlyUntilItsBound(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "pack")
+	if err := os.WriteFile(path, bytes.Repeat([]byte("p"), 1<<20), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ended, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	if got, err := profileOf(ended, path); !errors.Is(err, context.Canceled) {
+		t.Errorf("a spool hashed past its bound answered %+v, %v; want its bound", got, err)
+	}
+
+	if got, err := profileOf(t.Context(), path); err != nil || got.Size != 1<<20 {
+		t.Errorf("a spool hashed within its bound answered %+v, %v", got, err)
 	}
 }

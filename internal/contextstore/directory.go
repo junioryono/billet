@@ -72,8 +72,8 @@ func (d *Directory) path(key string) (string, error) {
 }
 
 // withKey runs op holding key's stripe and an I/O slot, and answers its error or ctx's once
-// ctx ends first: the stripe is taken first, on the caller's goroutine and within its bound, and both are let go only
-// when op returns, whether or not its caller is still there.
+// ctx ends first. The stripe is taken first, on the caller's goroutine and within its bound,
+// and both are let go only when op returns, whether or not its caller is still there.
 func (d *Directory) withKey(ctx context.Context, key string, op func() error) error {
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(key))
@@ -161,7 +161,7 @@ func (d *Directory) start(ctx context.Context, op func()) error {
 // Put installs body at key, once: the digest it was given is checked as it is copied,
 // and a file already at key is ErrObjectExists, its directory synced first so the name a
 // retry finds is one a crash keeps. A put its caller left still holds its key, so the key's
-// delete waits for it (keyLock).
+// delete waits for it (withKey).
 func (d *Directory) Put(ctx context.Context, key string, body *os.File, size int64, sha256hex string) error {
 	return d.withKey(ctx, key, func() error { return d.put(ctx, key, body, size, sha256hex) })
 }
@@ -353,34 +353,45 @@ func (h *heedingFile) Read(p []byte) (int, error) {
 // Close lets the file go off its caller: a read-only descriptor has nothing to flush, and a
 // close a stalled disk holds would hold its caller.
 func (h *heedingFile) Close() error {
-	go func() { _ = h.f.Close() }()
+	// ON A SLOT OF ITS OWN WHEN ONE IS FREE, so a close a stalled disk holds is counted with
+	// every other operation it holds; inline when none is, which no stall can multiply.
+	select {
+	case h.d.slots <- struct{}{}:
+		go func() {
+			defer func() { <-h.d.slots }()
 
-	return nil
+			_ = h.f.Close()
+		}()
+
+		return nil
+	default:
+		return h.f.Close()
+	}
 }
 
 // Delete removes key's file; one already gone is gone. The emptied directories above it
 // are left, since a context's next version may be written there. It waits for a put of its
-// key still out (keyLock), so a removal it answers is never undone by that put's link.
+// key still out (withKey), so a removal it answers is never undone by that put's link.
 func (d *Directory) Delete(ctx context.Context, key string) error {
 	return d.withKey(ctx, key, func() error {
-		// A DELETE ITS CALLER LEFT IS NOT MADE: it was answered could-not-tell, and a later
-		// sweep asks again.
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-
-		return d.remove(key)
+		return d.remove(ctx, key)
 	})
 }
 
-// remove is Delete on the caller's goroutine.
-func (d *Directory) remove(key string) error {
+// remove is Delete on the caller's goroutine. A DELETE ITS CALLER LEFT IS NOT MADE: it was
+// answered could-not-tell, and a later sweep asks again; one whose unlink began finishes its
+// directory's sync.
+func (d *Directory) remove(ctx context.Context, key string) error {
 	path, err := d.path(key)
 	if err != nil {
 		return err
 	}
 
 	if err := d.checkTree(path); err != nil {
+		return err
+	}
+
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 

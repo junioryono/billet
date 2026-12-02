@@ -1567,7 +1567,13 @@ func browserContextStatements(partition, suffix, region, owner string, b Browser
 	if b.Region != "" {
 		// A BUCKET IN ANOTHER PARTITION is none this policy can grant: its ARN would name it in
 		// the compute's partition, which no bucket there is.
-		if got := PartitionForRegion(b.Region); got != partition {
+		got, supported := config.PartitionOf(b.Region)
+
+		switch {
+		case !supported:
+			return nil, fmt.Errorf("awspolicy: the browser context bucket's region %q is in a partition billet "+
+				"derives no endpoint for", b.Region)
+		case got != partition:
 			return nil, fmt.Errorf("awspolicy: the browser context bucket's region %q is in partition %s, and this "+
 				"policy is for %s", b.Region, got, partition)
 		}

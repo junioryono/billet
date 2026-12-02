@@ -1870,8 +1870,13 @@ func (r *Runner) Sweep(ctx context.Context) error {
 	r.keepWorkspaces(ctx, instances)
 
 	// A SPOOL A REMOVAL FAILED ON IS TRIED AGAIN HERE, not only at a registration a healthy
-	// node may not make for days: it may be an end user's profile, in plaintext.
-	r.sweepProfiles(ctx)
+	// node may not make for days: it may be an end user's profile, in plaintext. ONLY ONCE THE
+	// PLANE ACCEPTED THIS VERY LIST, as an orphan is destroyed only then: a refused list names
+	// a session the ledger charges to another name, whose spool this host's charges omit and
+	// whose save may yet be pulled from it.
+	if reported == nil {
+		r.sweepProfiles(ctx)
+	}
 
 	r.purgeDiscarded(ctx)
 

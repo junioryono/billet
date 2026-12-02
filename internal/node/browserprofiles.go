@@ -112,7 +112,7 @@ func (r *Runner) browserSave(ctx context.Context, cmd nodeapi.WorkspaceCommand, 
 	}
 
 	// A PACK THIS NODE KEPT IS ANSWERED AGAIN, as it lies in its spool.
-	if saved, err := profileOf(path); err == nil {
+	if saved, err := profileOf(ctx, path); err == nil {
 		out.Saved = &nodeapi.BrowserSaved{Profile: &saved}
 
 		return nil
@@ -215,7 +215,7 @@ func (r *Runner) keepSave(ctx context.Context, host provider.BrowserHost, name, 
 
 	// ANOTHER ASKING OF THE SAME SAVE KEPT IT FIRST: its pack is the answer.
 	if errors.Is(err, fs.ErrExist) {
-		return profileOf(path)
+		return profileOf(ctx, path)
 	}
 
 	if err != nil {
@@ -242,8 +242,9 @@ func nothingKept(err error) bool {
 	return false
 }
 
-// profileOf is the size and SHA-256 of the pack at path, a regular file.
-func profileOf(path string) (nodeapi.BrowserProfile, error) {
+// profileOf is the size and SHA-256 of the pack at path, a regular file, read only until ctx
+// ends.
+func profileOf(ctx context.Context, path string) (nodeapi.BrowserProfile, error) {
 	f, info, err := regularfile.Open(path, regularfile.Options{NoFollow: true})
 	if err != nil {
 		return nodeapi.BrowserProfile{}, err
@@ -251,28 +252,49 @@ func profileOf(path string) (nodeapi.BrowserProfile, error) {
 
 	defer func() { _ = f.Close() }()
 
-	return profileOfFile(f, info.Size(), filepath.Base(path))
+	return profileOfFile(ctx, f, info.Size(), filepath.Base(path))
 }
 
-// profileOfFile is the size and SHA-256 of the size bytes of f from its start.
-func profileOfFile(f *os.File, size int64, name string) (nodeapi.BrowserProfile, error) {
+// profileOfFile is the size and SHA-256 of the size bytes of f from its start. IT HEEDS ctx
+// BETWEEN READS: a pack of 256 MiB hashed for a save with a moment left would otherwise hold
+// the node's command loop, and the stop behind it, past the save's bound.
+func profileOfFile(ctx context.Context, f *os.File, size int64, name string) (nodeapi.BrowserProfile, error) {
 	if size <= 0 || size > nodeapi.MaxProfile {
 		return nodeapi.BrowserProfile{}, fmt.Errorf("the profile at %s is %d bytes, which no pack is", name, size)
 	}
 
 	h := sha256.New()
-	if _, err := io.Copy(h, io.NewSectionReader(f, 0, size)); err != nil {
+	if _, err := io.Copy(h, heedingReader{ctx: ctx, r: io.NewSectionReader(f, 0, size)}); err != nil {
+		return nodeapi.BrowserProfile{}, err
+	}
+
+	if err := ctx.Err(); err != nil {
 		return nodeapi.BrowserProfile{}, err
 	}
 
 	return nodeapi.BrowserProfile{Size: size, Digest: hex.EncodeToString(h.Sum(nil))}, nil
 }
 
+// heedingReader reads r until ctx ends.
+type heedingReader struct {
+	ctx context.Context //nolint:containedctx // a reader has no other way to be told its bound
+	r   io.Reader
+}
+
+func (h heedingReader) Read(p []byte) (int, error) {
+	if err := h.ctx.Err(); err != nil {
+		return 0, err
+	}
+
+	return h.r.Read(p)
+}
+
 // loadedProfile opens the verified pack a start restores: the compute's session's load
 // spool, which must be the pack the start names. Absent or another pack is
 // errProfileAbsent, which the plane answers by pushing it again. THE DESCRIPTOR VERIFIED IS
 // THE ONE RESTORED FROM: a push that replaces the spool meanwhile changes neither.
-func (r *Runner) loadedProfile(compute, session string, want nodeapi.BrowserProfile) (*os.File, error) {
+func (r *Runner) loadedProfile(ctx context.Context, compute, session string, want nodeapi.BrowserProfile,
+) (*os.File, error) {
 	path, err := r.profilePath(compute, session, profileLoaded)
 	if err != nil {
 		return nil, err
@@ -287,7 +309,7 @@ func (r *Runner) loadedProfile(compute, session string, want nodeapi.BrowserProf
 		return nil, fmt.Errorf("open the profile to restore: %w", err)
 	}
 
-	got, err := profileOfFile(f, info.Size(), filepath.Base(path))
+	got, err := profileOfFile(ctx, f, info.Size(), filepath.Base(path))
 
 	switch {
 	case err != nil:
