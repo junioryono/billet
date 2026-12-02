@@ -90,8 +90,8 @@ type views struct {
 	// held is the grants of the views open, by their token's id, which the watch ends
 	// when the token is revoked.
 	held inflight
-	// frameWait is viewWriteWait, which a test shortens.
-	frameWait time.Duration
+	// frameWait is viewWriteWait and admitWait viewAdmitWait, which a test shortens.
+	frameWait, admitWait time.Duration
 }
 
 var refuseLiveView = &api.Refusal{Status: http.StatusNotFound, Code: api.CodeNotFound, Message: "no such live view"}
@@ -169,7 +169,7 @@ func (s *Server) view(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	admit, cancel := context.WithTimeout(r.Context(), viewAdmitWait)
+	admit, cancel := context.WithTimeout(r.Context(), s.views.admitWait)
 	defer cancel()
 
 	ref, refused := s.opts.Views.ResolveView(admit, r.PathValue("id"), webauth.HashOf(token))
@@ -232,7 +232,7 @@ func (s *Server) view(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch {
-	case !g.Holds() || !s.opts.Views.Now().Before(ref.OpensUntil):
+	case !g.Holds() || !s.opts.Views.Now().Before(ref.OpensUntil) || admit.Err() != nil:
 		st.Abort()
 		st.End()
 
@@ -358,32 +358,53 @@ func (s *Server) relayView(req context.Context, conn *websocket.Conn, g *webauth
 				return
 			}
 
-			if ended() {
-				return
-			}
-
 			// ONE DEADLINE FROM THE FRAME'S FIRST BYTE, for its reading and its writing alike:
 			// the timer ends the view, whose reset wakes a read the engine stalled, and a frame
-			// past it is never finished as a message.
+			// past it is never finished as a message. EVERY READ OF IT IS ASKED AFTER whether
+			// the view still stands and the frame is in time, and so is its finishing, so no
+			// byte read once its view ended is carried and no frame finishes after it.
 			by := time.Now().Add(s.views.frameWait)
 
-			stall := time.AfterFunc(s.views.frameWait, func() {
+			stall := time.AfterFunc(time.Until(by), func() {
 				broke.Store(true)
 				endAuthority()
 			})
 
-			head, n, err := readEngineHead(first, st.Stream)
-			if err == nil {
-				write, cancel := context.WithDeadline(wire, by)
-				err = conn.WriteMessageFrom(write, head, n, st.Stream)
+			may := func() error {
+				switch {
+				case ended():
+					return errViewEnded
+				case !time.Now().Before(by):
+					return errFrameLate
+				}
 
-				cancel()
+				return nil
+			}
+
+			engine := &gatedReader{r: st.Stream, may: may}
+
+			err := may()
+			if err == nil {
+				var (
+					head []byte
+					n    int64
+				)
+
+				head, n, err = readEngineHead(first, engine)
+				if err == nil {
+					write, cancel := context.WithDeadline(wire, by)
+					err = conn.WriteMessageFrom(write, head, n, engine, may)
+
+					cancel()
+				}
 			}
 
 			stall.Stop()
 
 			if err != nil {
-				broke.Store(true)
+				if !errors.Is(err, errViewEnded) {
+					broke.Store(true)
+				}
 
 				return
 			}
@@ -408,7 +429,13 @@ func (s *Server) relayView(req context.Context, conn *websocket.Conn, g *webauth
 			// A WRITE TO THE ENGINE WITHIN frameWait: one the relay holds past it ends the view,
 			// whose reset frees it, so a viewer gone is never kept by its last frame; the write
 			// is joined with the relay's own work.
-			if !writeWithin(&wg, st.Stream, msg, s.views.frameWait, ended) {
+			// A WRITE THAT FAILED, OR TOOK PAST ITS BOUND, IS THE ENGINE'S, recorded before this
+			// loop ends the view, as the engine's own read records its failure.
+			if err := writeWithin(&wg, st.Stream, msg, s.views.frameWait, ended); err != nil {
+				if !errors.Is(err, errViewEnded) {
+					broke.Store(true)
+				}
+
 				return
 			}
 		}
@@ -464,16 +491,41 @@ func readEngineHead(first []byte, r io.Reader) ([]byte, int64, error) {
 	return head, int64(n), nil
 }
 
-// writeWithin writes p to w in work joined by wg, and answers false when the write failed
-// or did not finish within d; the caller's end then resets w, which ends the write left
+// errViewEnded is a frame not carried because its view ended; errFrameLate an engine
+// frame past its deadline, and errWriteLate a write to the engine past its bound.
+var (
+	errViewEnded = errors.New("edge: the live view ended")
+	errFrameLate = errors.New("edge: an engine frame past its deadline")
+	errWriteLate = errors.New("edge: a write to the engine past its bound")
+)
+
+// gatedReader reads r, answering may's refusal in place of whatever a read brought once
+// may refuses.
+type gatedReader struct {
+	r   io.Reader
+	may func() error
+}
+
+func (g *gatedReader) Read(p []byte) (int, error) {
+	n, err := g.r.Read(p)
+	if refused := g.may(); refused != nil {
+		return 0, refused
+	}
+
+	return n, err
+}
+
+// writeWithin writes p to w in work joined by wg: nil once written, errViewEnded when
+// the view had ended as the write began, and otherwise the write's error or one that it
+// did not finish within d; the caller's end then resets w, which ends the write left
 // waiting, and wg is waited for before the view lets anything go.
-func writeWithin(wg *sync.WaitGroup, w io.Writer, p []byte, d time.Duration, ended func() bool) bool {
+func writeWithin(wg *sync.WaitGroup, w io.Writer, p []byte, d time.Duration, ended func() bool) error {
 	done := make(chan error, 1)
 
 	wg.Go(func() {
 		// ASKED AGAIN AS THE WRITE BEGINS, which a scheduler may run late.
 		if ended() {
-			done <- errors.New("edge: the view ended before its write")
+			done <- errViewEnded
 
 			return
 		}
@@ -487,9 +539,9 @@ func writeWithin(wg *sync.WaitGroup, w io.Writer, p []byte, d time.Duration, end
 
 	select {
 	case err := <-done:
-		return err == nil
+		return err
 	case <-wait.C:
-		return false
+		return errWriteLate
 	}
 }
 

@@ -2,7 +2,7 @@ package websocket_test
 
 import (
 	"context"
-	"io"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -30,7 +30,7 @@ func TestAMessageFromAShortReaderIsNeverFinished(t *testing.T) {
 			return
 		}
 
-		wrote <- conn.WriteMessageFrom(r.Context(), []byte("head"), 10, strings.NewReader("abc"))
+		wrote <- conn.WriteMessageFrom(r.Context(), []byte("head"), 10, strings.NewReader("abc"), mayFinish)
 
 		conn.Close(websocket.CloseRelayLost, "the source ended short")
 	}))
@@ -72,7 +72,7 @@ func TestAMessageFromAReaderIsOneMessage(t *testing.T) {
 			return
 		}
 
-		if err := conn.WriteMessageFrom(r.Context(), []byte("head"), 3, strings.NewReader("abcdef")); err != nil {
+		if err := conn.WriteMessageFrom(r.Context(), []byte("head"), 3, strings.NewReader("abcdef"), mayFinish); err != nil {
 			return
 		}
 
@@ -99,71 +99,54 @@ func TestAMessageFromAReaderIsOneMessage(t *testing.T) {
 	}
 }
 
-// lateReader hands over all it has, and ends its caller's context as it does.
-type lateReader struct {
-	data   []byte
-	cancel context.CancelFunc
-}
+// mayFinish lets every message finish.
+func mayFinish() error { return nil }
 
-func (r *lateReader) Read(p []byte) (int, error) {
-	if len(r.data) == 0 {
-		return 0, io.EOF
-	}
-
-	r.cancel()
-
-	n := copy(p, r.data)
-	r.data = r.data[n:]
-
-	return n, nil
-}
-
-// A MESSAGE WHOSE BOUND PASSED AS ITS LAST BYTES CAME IS NEVER FINISHED: every byte of it
-// arrived, but late, and the peer reads no message.
-func TestAMessagePastItsBoundIsNeverFinished(t *testing.T) {
+// A MESSAGE ITS CALLER MAY NO LONGER FINISH IS NEVER FINISHED, though every byte of it
+// came: the refusal is returned, and the peer reads no message, only the close that
+// follows.
+func TestAMessageItsCallerMayNotFinishIsNeverFinished(t *testing.T) {
 	t.Parallel()
 
-	for range 10 {
-		wrote := make(chan error, 1)
+	refused := errors.New("the view ended")
+	wrote := make(chan error, 1)
 
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			conn, err := websocket.Accept(w, r, "billet.test")
-			if err != nil {
-				wrote <- err
-
-				return
-			}
-
-			write, cancel := context.WithCancel(r.Context())
-			wrote <- conn.WriteMessageFrom(write, []byte("head"), 3, &lateReader{data: []byte("abc"), cancel: cancel})
-
-			conn.Close(websocket.CloseRelayLost, "the frame came late")
-		}))
-
-		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-
-		c, resp, err := ws.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http"), &ws.DialOptions{
-			Subprotocols: []string{"billet.test"}})
-		if resp != nil && resp.Body != nil {
-			_ = resp.Body.Close()
-		}
-
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, "billet.test")
 		if err != nil {
-			cancel()
-			srv.Close()
-			t.Fatal(err)
+			wrote <- err
+
+			return
 		}
 
-		if err := <-wrote; err == nil {
-			t.Error("a message past its bound was written without an error")
-		}
+		wrote <- conn.WriteMessageFrom(r.Context(), []byte("head"), 3, strings.NewReader("abc"),
+			func() error { return refused })
 
-		if kind, msg, err := c.Read(ctx); err == nil {
-			t.Errorf("the peer read a %v message of %q, want none", kind, msg)
-		}
+		conn.Close(websocket.CloseAuthorisationEnded, "the view ended")
+	}))
+	t.Cleanup(srv.Close)
 
-		_ = c.CloseNow() //nolint:errcheck // the test has read what it reads
-		cancel()
-		srv.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	c, resp, err := ws.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http"), &ws.DialOptions{
+		Subprotocols: []string{"billet.test"}})
+	if resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.CloseNow() }() //nolint:errcheck // the test has read what it reads; a close it could not send changes nothing
+
+	if err := <-wrote; !errors.Is(err, refused) {
+		t.Errorf("a message its caller may not finish was written with %v, want the refusal", err)
+	}
+
+	if kind, msg, err := c.Read(ctx); err == nil {
+		t.Errorf("the peer read a %v message of %q, want none", kind, msg)
+	} else if got := ws.CloseStatus(err); got != websocket.CloseAuthorisationEnded {
+		t.Errorf("the peer's read ended with %v (%d), want the close that followed", err, got)
 	}
 }

@@ -45,8 +45,11 @@ type fakeViews struct {
 	skew                   time.Duration
 	// revoked is the tokens revoked, as the source's revocation query answers them.
 	revoked []EndedSession
-	// lostErr, when set, is what a read of the stream's end answers in place of its end.
-	lostErr error
+	// lostErr, when set, is what a read of the stream's end answers in place of its end,
+	// and writeErr what each write to it answers.
+	lostErr, writeErr error
+	// holdAbort, when set, holds the stream's reset until it is closed.
+	holdAbort chan struct{}
 }
 
 func (f *fakeViews) Now() time.Time {
@@ -96,6 +99,14 @@ func (f *fakeViews) OpenView(_ context.Context, _ ViewRef) (*ViewStream, *api.Re
 		f.mu.Unlock()
 	}, Abort: func() {
 		f.mu.Lock()
+		hold := f.holdAbort
+		f.mu.Unlock()
+
+		if hold != nil {
+			<-hold
+		}
+
+		f.mu.Lock()
 		f.aborted++
 		f.mu.Unlock()
 
@@ -144,6 +155,18 @@ func (c *viewCloseCounted) Close() error {
 	c.f.mu.Unlock()
 
 	return c.Conn.Close()
+}
+
+func (c *viewCloseCounted) Write(p []byte) (int, error) {
+	c.f.mu.Lock()
+	failed := c.f.writeErr
+	c.f.mu.Unlock()
+
+	if failed != nil {
+		return 0, failed
+	}
+
+	return c.Conn.Write(p)
 }
 
 func (c *viewCloseCounted) Read(p []byte) (int, error) {
@@ -553,8 +576,8 @@ func TestAWriteToTheEngineIsBounded(t *testing.T) {
 
 	standing := func() bool { return false }
 
-	if writeWithin(&wg, near, []byte("held"), 50*time.Millisecond, standing) {
-		t.Error("a write nobody reads finished")
+	if err := writeWithin(&wg, near, []byte("held"), 50*time.Millisecond, standing); !errors.Is(err, errWriteLate) {
+		t.Errorf("a write nobody reads answered %v, want it late", err)
 	}
 
 	got := make(chan []byte, 1)
@@ -562,12 +585,12 @@ func TestAWriteToTheEngineIsBounded(t *testing.T) {
 	go func() { b, _ := io.ReadAll(far); got <- b }() //nolint:errcheck // a reader alone
 
 	// A VIEW ALREADY ENDED WRITES NOTHING, however soon after its write was asked.
-	if writeWithin(&wg, near, []byte("ended"), 5*time.Second, func() bool { return true }) {
-		t.Error("a write for a view that ended finished")
+	if err := writeWithin(&wg, near, []byte("ended"), 5*time.Second, func() bool { return true }); !errors.Is(err, errViewEnded) {
+		t.Errorf("a write for a view that ended answered %v", err)
 	}
 
-	if !writeWithin(&wg, near, []byte("read"), 5*time.Second, standing) {
-		t.Error("a write that was read did not finish")
+	if err := writeWithin(&wg, near, []byte("read"), 5*time.Second, standing); err != nil {
+		t.Errorf("a write that was read answered %v", err)
 	}
 
 	// THE WRITE LEFT WAITING IS JOINED, once something ends it: here the reader took it.
@@ -845,4 +868,116 @@ func TestAViewersOwnBadFrameIsNotTheEnginesFault(t *testing.T) {
 	}
 
 	waitFor(t, func() bool { _, ended, _, _ := vr.views.counts(); return ended == 1 })
+}
+
+// NO BYTE THE ENGINE SENDS ONCE ITS VIEW'S GRANT ENDED IS CARRIED, though its frame began
+// before: the rest of the payload, read after the grant ended, never reaches the viewer,
+// and the frame is never finished.
+func TestAFrameBegunBeforeItsGrantEndedIsNotCarriedPastIt(t *testing.T) {
+	t.Parallel()
+
+	vr := newViewRig(t, false)
+	hold := make(chan struct{})
+
+	vr.views.mu.Lock()
+	vr.views.holdAbort = hold
+	vr.views.mu.Unlock()
+
+	s, err := vr.open(t, viewToken)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+
+	engine := vr.engineEnd(t)
+
+	got := make(chan []byte, 1)
+	ended := make(chan error, 1)
+
+	go func() {
+		b, err := io.ReadAll(s)
+		got <- b
+		ended <- err
+	}()
+
+	head := []byte{'f', 0, 0, 0, 7}
+	if _, err := engine.Write(append(head, "abc"...)); err != nil {
+		t.Fatalf("the frame's start: %v", err)
+	}
+
+	vr.srv.views.held.end("v1")
+
+	// THE REST IS READ, the reset held back, after the grant ended.
+	if _, err := engine.Write([]byte("WXYZ")); err != nil {
+		t.Fatalf("the frame's rest: %v", err)
+	}
+
+	close(hold)
+
+	select {
+	case err := <-ended:
+		if b := <-got; bytes.Contains(b, []byte("WXYZ")) {
+			t.Errorf("the viewer read %q, past its grant's end", b)
+		}
+
+		if code := websocket.CloseCode(err); code != websocket.CloseAuthorisationEnded {
+			t.Errorf("the view closed with %d (%v), want %d", code, err, websocket.CloseAuthorisationEnded)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the view never ended")
+	}
+}
+
+// AN INPUT VIEW WHOSE WRITE TO THE ENGINE FAILS ENDS AS A RELAY LOST, the failure
+// recorded before the view ends, whichever side saw it first.
+func TestAnInputViewWhoseWriteFailsSaysTheRelayWasLost(t *testing.T) {
+	t.Parallel()
+
+	vr := newViewRig(t, true)
+
+	s, err := vr.open(t, viewToken)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+
+	vr.engineEnd(t)
+
+	vr.views.mu.Lock()
+	vr.views.writeErr = errors.New("the relay was lost")
+	vr.views.mu.Unlock()
+
+	if _, err := s.Write([]byte{'k', 0, 0, 0, 1, 'a'}); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	done := make(chan error, 1)
+
+	go func() {
+		_, err := io.ReadAll(s)
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		if code := websocket.CloseCode(err); code != websocket.CloseRelayLost {
+			t.Errorf("the view closed with %d (%v), want %d", code, err, websocket.CloseRelayLost)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the view never ended")
+	}
+}
+
+// A VIEW WHOSE OPEN TOOK PAST THE ADMISSION'S BOUND IS NOT UPGRADED, however its open
+// answered, and the stream it opened is reset.
+func TestAViewOpenedPastItsAdmissionsBoundAdmitsNone(t *testing.T) {
+	t.Parallel()
+
+	vr := newViewRig(t, false)
+	vr.srv.views.admitWait = 200 * time.Millisecond
+	vr.views.during = func() { time.Sleep(600 * time.Millisecond) }
+
+	if _, err := vr.open(t, viewToken); err == nil {
+		t.Fatal("a view opened past its admission's bound was upgraded")
+	}
+
+	waitFor(t, func() bool { _, ended, aborted, _ := vr.views.counts(); return ended == 1 && aborted == 1 })
 }

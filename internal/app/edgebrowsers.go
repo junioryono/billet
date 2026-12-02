@@ -256,6 +256,8 @@ type edgeBrowserCDP struct {
 	base context.Context //nolint:containedctx // the edge's own life, which every stream's watch derives from
 	// every is how often an open stream's session is read again, and its use recorded.
 	every time.Duration
+	// openWait is cdpOpenWait when zero, which a test shortens.
+	openWait time.Duration
 	// now is the allocator's clock, which a session's timeouts are judged against, and so
 	// what its use is stamped with; nil is the wall clock.
 	now func() time.Time
@@ -408,7 +410,9 @@ func (e *edgeBrowserCDP) liveView(ctx context.Context, hash, id string) (browser
 func (e *edgeBrowserCDP) mayOpen(ctx context.Context, v *browser.LiveView, id string) (alloc.ApplicationKey,
 	*api.Refusal,
 ) {
-	if v.SessionID != id || !v.Mode.Valid() || !v.RevokedAt.IsZero() {
+	// A TOKEN ALREADY EXPIRED IS REFUSED BEFORE ITS KEY IS READ, as another session's is,
+	// so how long its refusal takes says nothing of the session it names.
+	if v.SessionID != id || !v.Mode.Valid() || !v.RevokedAt.IsZero() || !v.OpensAt(e.clock()) {
 		return alloc.ApplicationKey{}, refuseViewNotFound
 	}
 
@@ -520,7 +524,12 @@ func (e *edgeBrowserCDP) openStream(ctx context.Context, applicationID, id strin
 		return nil, refuseCDPUnread
 	}
 
-	open, cancel := context.WithTimeout(ctx, cdpOpenWait)
+	wait := e.openWait
+	if wait == 0 {
+		wait = cdpOpenWait
+	}
+
+	open, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
 
 	stream, err := e.plane.OpenNodeStream(open, cmp.Node, nodeapi.StreamOpen{Kind: kind, Compute: cmp.ID,
@@ -542,6 +551,9 @@ func (e *edgeBrowserCDP) openStream(ctx context.Context, applicationID, id strin
 
 	switch {
 	case refused != nil:
+	// A LAST READ THAT ANSWERED PAST THE OPEN'S BOUND ADMITS NOTHING, however it answered.
+	case open.Err() != nil:
+		refused = refuseCDPUnread
 	case again.ApplicationID != applicationID:
 		refused = refuseCDPNotFound
 	case again.ComputeID != cmp.ID || again.State != browser.StateRunning:

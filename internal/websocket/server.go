@@ -181,8 +181,9 @@ func (c *Conn) WriteMessage(ctx context.Context, p []byte) error {
 // WriteMessageFrom writes one binary message of head and then n bytes read from r,
 // copied through a bounded buffer rather than held whole: a message as large as its
 // sender may make costs a copy's buffer, not its size. ctx bounds the whole message,
-// what is read for it included.
-func (c *Conn) WriteMessageFrom(ctx context.Context, head []byte, n int64, r io.Reader) error {
+// what is read for it included, and may, asked last, says whether it may still be
+// finished: an answer other than nil leaves it unfinished, and is returned.
+func (c *Conn) WriteMessageFrom(ctx context.Context, head []byte, n int64, r io.Reader, may func() error) error {
 	w, err := c.conn.Writer(ctx, ws.MessageBinary)
 	if err != nil {
 		return err
@@ -198,8 +199,13 @@ func (c *Conn) WriteMessageFrom(ctx context.Context, head []byte, n int64, r io.
 		return err
 	}
 
-	// A MESSAGE PAST ITS BOUND IS NEVER FINISHED either, though every byte of it came.
+	// A MESSAGE PAST ITS BOUND, OR ONE ITS CALLER MAY NO LONGER SEND, IS NEVER FINISHED
+	// either, though every byte of it came.
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	if err := may(); err != nil {
 		return err
 	}
 

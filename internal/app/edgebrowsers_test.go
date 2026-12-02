@@ -944,3 +944,64 @@ func TestASessionReleasedAsTheViewsKeyIsReadAdmitsNone(t *testing.T) {
 		t.Errorf("the stream was reset %v, want reset as lost", got.resets)
 	}
 }
+
+// A TOKEN ALREADY EXPIRED IS REFUSED BEFORE ITS KEY IS READ, as another session's is: its
+// refusal waits on nothing its session decides.
+func TestATokenAlreadyExpiredIsRefusedBeforeItsKeyIsRead(t *testing.T) {
+	t.Parallel()
+
+	l := viewLedger()
+	l.edit(func(l *cdpLedgerFake) {
+		v := l.views["h-view"]
+		v.ExpiresAt = time.Now().Add(-time.Second)
+		l.views["h-view"] = v
+	})
+
+	e := &edgeBrowserCDP{a: l, base: t.Context(), every: time.Minute, log: slog.New(slog.DiscardHandler)}
+
+	if _, refused := e.ResolveView(t.Context(), "s1", "h-view"); refused != refuseViewNotFound {
+		t.Fatalf("an expired token resolved with %v", refused)
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if l.keyReads != 0 {
+		t.Errorf("an expired token's key was read %d times", l.keyReads)
+	}
+}
+
+// A LAST READ THAT ANSWERS PAST THE OPEN'S BOUND ADMITS NO VIEW, though it answered that
+// the view may open, and the stream is reset.
+func TestALastReadPastTheOpensBoundAdmitsNone(t *testing.T) {
+	t.Parallel()
+
+	l := viewLedger()
+
+	// THE SECOND KEY READ IS THE OPEN'S LAST, and it answers late.
+	l.onKey = func(read int) {
+		if read == 2 {
+			time.Sleep(400 * time.Millisecond)
+		}
+	}
+
+	streams := &cdpStreamsFake{}
+	e := &edgeBrowserCDP{a: l, plane: streams, base: t.Context(), every: time.Minute,
+		openWait: 100 * time.Millisecond, log: slog.New(slog.DiscardHandler)}
+
+	ref, refused := e.ResolveView(t.Context(), "s1", "h-input")
+	if refused != nil {
+		t.Fatalf("ResolveView: %v", refused)
+	}
+
+	if st, refused := e.OpenView(t.Context(), ref); st != nil || refused != refuseCDPUnread {
+		t.Fatalf("a view whose last read answered late = %v, %v", st, refused)
+	}
+
+	streams.mu.Lock()
+	defer streams.mu.Unlock()
+
+	if got := streams.streams[0]; len(got.resets) != 1 || got.resets[0] != mux.ResetLost {
+		t.Errorf("the stream was reset %v, want reset as lost", got.resets)
+	}
+}
