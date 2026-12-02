@@ -44,6 +44,12 @@ func (l *listenerTimes) TeardownTook(string, time.Duration) {
 	l.teardowns++
 }
 
+func (*listenerTimes) AssignmentsKept(string, int) {}
+
+func (*listenerTimes) KeptBoughtOutOfTurn(string) {}
+
+func (*listenerTimes) KeptCancelled(string) {}
+
 func (l *listenerTimes) all() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()

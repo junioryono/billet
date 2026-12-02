@@ -170,5 +170,29 @@ func (c Comparison) Markdown() string {
 	b.WriteString("\nThe charged shares and the empty host-hours are over each policy's own span, from its first " +
 		"charge to its last end (or the horizon): the same charged hours over a longer span are a smaller share.\n")
 
+	b.WriteString("\n| Policy | Total queue wait (job-hours) | Deadlines missed | Jobs that missed one | " +
+		"Jobs that missed two or more |\n")
+	b.WriteString("|---|---|---|---|---|\n")
+
+	for i, r := range c.Reports {
+		// NO DEADLINE MODELLED IS NOT NONE MISSED.
+		missed := "| — | — | —"
+		if r.PickupDeadline > 0 {
+			once, twice := 0, 0
+			for _, n := range r.MissedPerJob {
+				switch {
+				case n >= 2:
+					twice++
+				case n == 1:
+					once++
+				}
+			}
+
+			missed = fmt.Sprintf("| %d | %d | %d", r.DeadlinesMissed, once, twice)
+		}
+
+		fmt.Fprintf(&b, "| %s | %.1f %s |\n", c.Policies[i].Name, r.TotalQueueWait().Hours(), missed)
+	}
+
 	return b.String()
 }

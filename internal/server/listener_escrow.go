@@ -78,6 +78,13 @@ func (l *Listener) buyForOffers(ctx context.Context, offers int) error {
 // escrow takes no l.mu on the way, so a heartbeat pass holding the mutex never
 // delays a purchase (TestALeaseNeverConfirmedIsStillBoundedByItsTTL).
 func (l *Listener) refillEscrowLeaving(ctx context.Context, target, maxNew int, protect []string) error {
+	return l.refillEscrowAs(ctx, target, maxNew, func() alloc.Purchase { return l.order.purchaseFor(l.tier, protect) })
+}
+
+// refillEscrowAs is refillEscrowLeaving under the purchase given, read at the purchase:
+// a kept assignment bought for out of turn passes the zero purchase, which the
+// allocator's own checks still bound.
+func (l *Listener) refillEscrowAs(ctx context.Context, target, maxNew int, purchase func() alloc.Purchase) error {
 	if l.beforeEscrowRefill != nil {
 		l.beforeEscrowRefill()
 	}
@@ -126,7 +133,7 @@ func (l *Listener) refillEscrowLeaving(ctx context.Context, target, maxNew int, 
 
 	// EVERY PURCHASE PASSES HERE, so none places on a host held for another tier, and
 	// the hosts are named at the purchase: a hold moves as the waiters do.
-	leases, err := l.alloc.EscrowFor(ctx, l.tier, room, l.order.purchaseFor(l.tier, protect))
+	leases, err := l.alloc.EscrowFor(ctx, l.tier, room, purchase())
 
 	// A SEALED DEPLOYMENT IS NOT A BROKEN ONE, and the difference is the whole
 	// fleet. An escrow error returns from the listener, one listener returning

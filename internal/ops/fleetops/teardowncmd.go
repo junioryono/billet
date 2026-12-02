@@ -162,6 +162,8 @@ func teardownOnTarget(
 	fmt.Fprintf(env.Stdout, "This deletes the following from %s (target %s):\n\n", app.DescribeGitHubTarget(target), target.Name)
 
 	present := make([]config.Tier, 0, len(wanted))
+	// ids are GitHub's ids for the sets present, which their kept assignments are keyed by.
+	ids := make([]int, 0, len(wanted))
 
 	for i := range wanted {
 		t := &wanted[i]
@@ -183,6 +185,7 @@ func teardownOnTarget(
 		}
 
 		present = append(present, *t)
+		ids = append(ids, set.ID)
 
 		fmt.Fprintf(env.Stdout, "  %-32s id %d, group %s, labels %v\n", t.ScaleSetName(), set.ID, set.Group, labels)
 	}
@@ -204,7 +207,11 @@ func teardownOnTarget(
 	for i := range present {
 		t := &present[i]
 
-		deleted, err := client.DeleteScaleSet(ctx, t.ScaleSetName(), t.RunnerGroup, []string{t.ScaleSetName()}, force)
+		// THE SET THAT WAS SHOWN, by its id, and nothing that took its name since: what is
+		// deleted is what was confirmed, and its id is what its kept assignments are
+		// forgotten by (Codex review, 2026-12-02).
+		deleted, err := client.DeleteDescribedScaleSet(ctx, t.ScaleSetName(), t.RunnerGroup,
+			[]string{t.ScaleSetName()}, force, ids[i])
 		if err != nil {
 			return err
 		}
@@ -224,9 +231,31 @@ func teardownOnTarget(
 			fmt.Fprintf(env.Stdout, "%s: deleted, but billet could not forget it had created it (%v); "+
 				"the control plane will keep reporting it until this is cleared\n", t.ScaleSetName(), err)
 		}
+
+		// THE ASSIGNMENTS KEPT FOR THE SET GITHUB DELETED, by the id it was described
+		// under, and only on GitHub's acknowledged deletion: kept assignments are keyed by
+		// their scale set's id, so no name, runner group or tier can stand for another
+		// set's (Codex review, 2026-12-02).
+		forgetKeptFor(ctx, env, cfg, path, ids[i], t.ScaleSetName())
 	}
 
 	return nil
+}
+
+// forgetKeptFor forgets the kept assignments of a scale set GitHub acknowledged
+// deleting (#950). A row left by a forget that failed is never read again, since a set
+// made again has another id.
+func forgetKeptFor(ctx context.Context, env cli.Env, cfg *config.Config, path string, id int, name string) {
+	ended, err := forgetKeptAssignments(ctx, cfg, path, id)
+
+	switch {
+	case err != nil:
+		fmt.Fprintf(env.Stdout, "%s: deleted, but billet could not forget the assignments it kept for it "+
+			"(%v); nothing reads them again, since a scale set made again has another id\n", name, err)
+	case ended > 0:
+		fmt.Fprintf(env.Stdout, "%s: forgot %d assignment(s) it kept, which GitHub assigns again elsewhere at "+
+			"their deadline\n", name, ended)
+	}
 }
 
 // groupOrDefault names the runner group a tier resolves to, for messages.

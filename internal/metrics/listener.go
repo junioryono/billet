@@ -15,6 +15,10 @@ type ListenerObserver struct {
 	gaps     *prometheus.HistogramVec
 	messages *prometheus.HistogramVec
 	teardown *prometheus.HistogramVec
+
+	kept          *prometheus.CounterVec
+	outOfTurn     *prometheus.CounterVec
+	keptCancelled *prometheus.CounterVec
 }
 
 // listenerBuckets run from a message handled at once to the 953 seconds one tier took to
@@ -32,6 +36,10 @@ func (r *Registry) ListenerObserver() (*ListenerObserver, error) {
 		}, []string{"tier"})
 	}
 
+	counter := func(name, help string) *prometheus.CounterVec {
+		return prometheus.NewCounterVec(prometheus.CounterOpts{Name: name, Help: help}, []string{"tier"})
+	}
+
 	o := &ListenerObserver{
 		polls: histogram("billet_listener_poll_seconds",
 			"How long each answered poll of GitHub took, a message or none. A long poll with nothing to "+
@@ -44,9 +52,19 @@ func (r *Registry) ListenerObserver() (*ListenerObserver, error) {
 		teardown: histogram("billet_listener_teardown_seconds",
 			"From a finished job's completion being handed to the cleanup loop to that loop settling it, "+
 				"retries included: how long a finished guest stayed charged after billet heard it finished."),
+		kept: counter("billet_listener_assignments_kept_total",
+			"Direct assignments the tier kept: acknowledged with a runner owed, until a runner takes each or "+
+				"GitHub ends it."),
+		outOfTurn: counter("billet_listener_kept_bought_out_of_turn_total",
+			"Runners bought ahead of the admission order for a kept assignment that had waited two minutes, "+
+				"so it is taken before GitHub's pickup deadline."),
+		keptCancelled: counter("billet_listener_kept_cancelled_total",
+			"Kept assignments GitHub cancelled before any runner took them: at their pickup deadline, after "+
+				"which GitHub assigns the job again, or by a person."),
 	}
 
-	for _, c := range []prometheus.Collector{o.polls, o.gaps, o.messages, o.teardown} {
+	for _, c := range []prometheus.Collector{o.polls, o.gaps, o.messages, o.teardown, o.kept, o.outOfTurn,
+		o.keptCancelled} {
 		if err := r.reg.Register(c); err != nil {
 			return nil, fmt.Errorf("metrics: register the listener timings: %w", err)
 		}
@@ -73,4 +91,20 @@ func (o *ListenerObserver) MessageHandled(tier string, took time.Duration) {
 // TeardownTook records one completion's teardown.
 func (o *ListenerObserver) TeardownTook(tier string, took time.Duration) {
 	o.teardown.WithLabelValues(tier).Observe(took.Seconds())
+}
+
+// AssignmentsKept counts n assignments the tier newly kept.
+func (o *ListenerObserver) AssignmentsKept(tier string, n int) {
+	o.kept.WithLabelValues(tier).Add(float64(n))
+}
+
+// KeptBoughtOutOfTurn counts one runner bought ahead of the admission order for a kept
+// assignment.
+func (o *ListenerObserver) KeptBoughtOutOfTurn(tier string) {
+	o.outOfTurn.WithLabelValues(tier).Inc()
+}
+
+// KeptCancelled counts one kept assignment GitHub cancelled before a runner took it.
+func (o *ListenerObserver) KeptCancelled(tier string) {
+	o.keptCancelled.WithLabelValues(tier).Inc()
 }
