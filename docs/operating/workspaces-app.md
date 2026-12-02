@@ -68,7 +68,7 @@ The tokens live in the controller's memory and nowhere else, since the ledger ke
 The token reaches the guest only through its metadata (`latest/meta-data/billet/repository-token`), never argv or a file. A Firecracker node merges it there only once it has recorded the restored fork proved unique and released, and before it tells the guest its checkout, so it is in place before anything of the workspace runs; the metadata installed at the restore, before the proof, names the delivery by its kind alone (`deliveries`). A running guest's token is replaced by a merge that leaves every other key as it was, and the node gives one only to the fork it recorded, when it started it, as that workspace's and that repository's, and recorded proved unique and released. The guest's agent receives the `repository-token` kind only on a fork its hold marked unique, and sets the system git configuration of every workspace so that git asks billet for github.com:
 
 ```bash
-git config --system credential.https://github.com.helper '!/opt/billet/bin/billet guest repository-token'
+git config --system credential.https://github.com.helper '!/usr/libexec/billet/billet guest repository-token'
 git config --system credential.https://github.com.useHttpPath true
 GH_TOKEN="$(billet guest repository-token --format token)" gh pr create ...   # read it again for each command
 ```

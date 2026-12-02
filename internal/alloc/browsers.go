@@ -162,7 +162,7 @@ func (a *Allocator) CreateBrowserSession(ctx context.Context, req BrowserSession
 		s = browser.Session{
 			ID: sessionID, ApplicationID: req.ApplicationID, KeyID: req.KeyID, Interactive: req.Interactive,
 			GoldenID: golden.ID, State: browser.StateStarting, ComputeID: computeID, Asked: req.Asked,
-			Learn: req.Learn, IdleTimeout: req.IdleTimeout, Deadline: now.Add(req.Lifetime).UTC(),
+			Learn: req.Learn, IdleTimeout: req.IdleTimeout.Truncate(time.Second), Deadline: now.Add(req.Lifetime).UTC(),
 			StartBy: now.Add(req.StartWithin).UTC(), LastActivity: parseStamp(at), CreatedAt: parseStamp(at),
 		}
 
@@ -306,6 +306,18 @@ func (a *Allocator) RequestBrowserRelease(ctx context.Context, id string, reason
 		}
 
 		err = a.moveSession(ctx, id, s.Epoch, func(_ state.WriteOps, s *browser.Session) error {
+			// A TIMEOUT ASKS ONLY WHILE ONE IS DUE, judged from the row this transaction holds:
+			// activity committed since the caller read the session moves it on, and the
+			// timeout recorded is the one due now, which may have changed meanwhile.
+			if timeoutReason(reason) {
+				due, ok := s.Due(a.now())
+				if !ok {
+					return errNoLongerDue
+				}
+
+				reason = due
+			}
+
 			s.Request, s.Reason, s.RequestedBy, s.RequestedAt = browser.RequestRelease, reason, by, a.now()
 			if s.State == browser.StateRunning {
 				s.State = browser.StateReleasing
@@ -319,8 +331,21 @@ func (a *Allocator) RequestBrowserRelease(ctx context.Context, id string, reason
 			continue
 		}
 
+		if errors.Is(err, errNoLongerDue) {
+			return nil
+		}
+
 		return err
 	}
+}
+
+// errNoLongerDue is a timeout's release no longer due when it was to be recorded.
+var errNoLongerDue = errors.New("alloc: the timeout is no longer due")
+
+// timeoutReason says reason is one only time asks for, which is asked only while due.
+func timeoutReason(reason browser.ReleaseReason) bool {
+	return reason == browser.ReleaseIdleTimeout || reason == browser.ReleaseAbsoluteTimeout ||
+		reason == browser.ReleaseFailedStart
 }
 
 // RecordBrowserActivity moves a session's last activity forward to at, while it is

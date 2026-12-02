@@ -270,13 +270,21 @@ func (c *Computes) Presence(ctx context.Context, cmp workspace.Compute) (bool, e
 	// THE GRACE RUNS FROM THE FIRST ABSENCE'S RECEIPT TO THE CONFIRMING ASK'S
 	// DISPATCH (now), so a slow first answer cannot fill it: the two observations are
 	// at least the grace apart in what the host saw.
-	res, _, err := c.Ask(ctx, cmp.Node, nodeapi.CommandWorkspaceFind,
+	res, _, err := c.wire.WorkspaceCommand(ctx, cmp.Node, nodeapi.CommandWorkspaceFind,
 		nodeapi.WorkspaceCommand{Compute: cmp.ID, Provider: cmp.Provider}, nodeplane.WorkspaceDispatch{})
 	received := c.now()
-	if err != nil || !res.OK {
+
+	switch {
+	case err != nil || !res.OK:
 		c.ForgetAbsence(cmp.ID)
 
 		return false, resultErr(res, err)
+	case res.Workspace == nil:
+		// AN ANSWER THAT CARRIES NO OBSERVATION IS NO ABSENCE: only the node's own finding
+		// of nothing is one, and a run of absences starts again.
+		c.ForgetAbsence(cmp.ID)
+
+		return false, fmt.Errorf("%s answered a find of %s with no observation", cmp.Node, cmp.ID)
 	}
 
 	if res.Workspace.Found {

@@ -70,6 +70,13 @@ func (a *Allocator) RequestGoldenBuild(ctx context.Context, req GoldenBuildReque
 				ErrWorkspaceRefused)
 		}
 
+		// A SCOPE A NODE CAN RECORD, or the build's capture is refused for ever while its
+		// builder stays charged.
+		if !config.BrowserImageScoped(req.Image) {
+			return workspace.Golden{}, workspace.Compute{}, fmt.Errorf("%w: a browser golden's image is at most %d "+
+				"bytes of printable ASCII", ErrWorkspaceRefused, config.MaxBrowserImage)
+		}
+
 		req.Scope = workspace.BrowserScope(req.Image)
 	default:
 		return workspace.Golden{}, workspace.Compute{}, fmt.Errorf("%w: a golden of kind %q, which billet does "+

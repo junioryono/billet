@@ -41,8 +41,8 @@ var ErrNotConfigured = errors.New("browserctl: this control plane runs no browse
 
 // ErrNoGolden is a session asked while no browser golden of a configured image is
 // published.
-var ErrNoGolden = errors.New("browserctl: no browser golden of an image server.browsers.golden_images names " +
-	"is published")
+var ErrNoGolden = errors.New("browserctl: no published browser golden is of an image " +
+	"server.browsers.golden_images names, within its max_vcpu and max_memory")
 
 // controllerName is who the controller's own release requests name.
 const controllerName = "billet browser session controller"
@@ -261,8 +261,11 @@ func (r *Requests) browserGoldens(ctx context.Context) ([]string, error) {
 		return nil, err
 	}
 
+	// AN IMAGE STILL NAMED, AT A SHAPE STILL ALLOWED: a golden built before its limits
+	// were lowered starts no new session.
 	goldens = slices.DeleteFunc(goldens, func(g workspace.Golden) bool {
-		return g.Kind != workspace.GoldenBrowser || !r.cfg.AllowsGoldenImage(g.Image)
+		return g.Kind != workspace.GoldenBrowser || !r.cfg.AllowsGoldenImage(g.Image) ||
+			r.cfg.FitsGoldenShape(g.VCPU, g.Memory) != nil
 	})
 
 	if len(goldens) == 0 {
@@ -628,6 +631,9 @@ func (c *Controller) start(ctx context.Context, s browser.Session, cmp workspace
 	return c.markStarted(ctx, s, res)
 }
 
+// startRecordTries bounds the records of a start a session moving under it refuses.
+const startRecordTries = 4
+
 // launchBody is a session's start: the same bytes every time it is asked.
 func (c *Controller) launchBody(s browser.Session, g workspace.Golden) nodeapi.WorkspaceCommand {
 	return nodeapi.WorkspaceCommand{
@@ -661,14 +667,31 @@ func (c *Controller) answeredAgain(ctx context.Context, s browser.Session, cmp w
 
 // markStarted records what a start's answer carries of the browser it started.
 func (c *Controller) markStarted(ctx context.Context, s browser.Session, res *nodeapi.WorkspaceResult) error {
-	if res == nil || res.Browser == nil {
-		return fmt.Errorf("the start of session %s answered started and carried nothing of its browser", s.ID)
+	// AN ANSWER THAT SAYS NOTHING OF ITS BROWSER IS NO START: the session stays starting,
+	// charged, and is asked again.
+	if res == nil || res.Browser == nil || res.Browser.Launch == "" || res.Browser.Product == "" ||
+		res.Browser.Identity == "" {
+		return fmt.Errorf("the start of session %s answered started and said nothing of its browser", s.ID)
 	}
 
 	b := res.Browser
 
-	return c.alloc.MarkBrowserStarted(ctx, s.ID, s.Epoch, alloc.BrowserStarted{
-		Launch: b.Launch, Product: b.Product, Identity: b.Identity, RestoreMillis: b.RestoreMillis,
-		StartMillis: b.StartMillis,
-	})
+	started := alloc.BrowserStarted{Launch: b.Launch, Product: b.Product, Identity: b.Identity,
+		RestoreMillis: b.RestoreMillis, StartMillis: b.StartMillis}
+
+	// THE SESSION AS IT IS NOW, read again each time a release moved it: the start it
+	// proved is recorded all the same, and the release carried out after it.
+	for range startRecordTries {
+		current, err := c.alloc.BrowserSession(ctx, s.ID)
+		if err != nil {
+			return err
+		}
+
+		err = c.alloc.MarkBrowserStarted(ctx, s.ID, current.Epoch, started)
+		if !errors.Is(err, alloc.ErrFenced) {
+			return err
+		}
+	}
+
+	return fmt.Errorf("the start of session %s could not be recorded; the session moved each time", s.ID)
 }

@@ -227,7 +227,7 @@ func TestAReleaseAskedWhileStartingIsCarriedOut(t *testing.T) {
 		t.Fatalf("CreateBrowserSession: %v", err)
 	}
 
-	if err := a.RequestBrowserRelease(t.Context(), s.ID, browser.ReleaseIdleTimeout, "controller"); err != nil {
+	if err := a.RequestBrowserRelease(t.Context(), s.ID, browser.ReleaseOperator, "operator"); err != nil {
 		t.Fatalf("RequestBrowserRelease: %v", err)
 	}
 
@@ -242,8 +242,8 @@ func TestAReleaseAskedWhileStartingIsCarriedOut(t *testing.T) {
 		t.Fatalf("MarkBrowserStarted: %v", err)
 	}
 
-	if got := sessionOf(t, a, s.ID); got.State != browser.StateReleasing || got.Reason != browser.ReleaseIdleTimeout {
-		t.Errorf("a session started after its release was asked reads %s for %q, want releasing for idle_timeout",
+	if got := sessionOf(t, a, s.ID); got.State != browser.StateReleasing || got.Reason != browser.ReleaseOperator {
+		t.Errorf("a session started after its release was asked reads %s for %q, want releasing for operator",
 			got.State, got.Reason)
 	}
 
@@ -252,7 +252,7 @@ func TestAReleaseAskedWhileStartingIsCarriedOut(t *testing.T) {
 		t.Fatalf("RequestBrowserRelease again: %v", err)
 	}
 
-	if got := sessionOf(t, a, s.ID); got.Reason != browser.ReleaseIdleTimeout {
+	if got := sessionOf(t, a, s.ID); got.Reason != browser.ReleaseOperator {
 		t.Errorf("a release asked again changed its reason to %q", got.Reason)
 	}
 }
@@ -346,10 +346,11 @@ func TestTheRateQuotaCountsTheLastMinute(t *testing.T) {
 		t.Fatalf("a third start 59s after the first = %v, want the rate quota", err)
 	}
 
-	now = now.Add(2 * time.Second)
+	// AT EXACTLY THE MINUTE IT ADVERTISED, the oldest has left it.
+	now = now.Add(time.Second)
 
 	if _, _, err := a.CreateBrowserSession(t.Context(), aSessionRequest(app, g)); err != nil {
-		t.Errorf("a start after the oldest left the minute = %v, want it admitted", err)
+		t.Errorf("a start a minute after the oldest = %v, want it admitted", err)
 	}
 }
 
@@ -556,5 +557,85 @@ func TestANodeThatDoesNotKnowSessionsIsRefusedWhereOneRuns(t *testing.T) {
 	_, err = a.RegisterNode(t.Context(), older)
 	if !errors.Is(err, ErrWorkspacesHeld) || !strings.Contains(err.Error(), "below 66") {
 		t.Errorf("a node below the wire over a session's VMM = %v, want ErrWorkspacesHeld below 66", err)
+	}
+}
+
+// A TIMEOUT ASKS ONLY WHILE IT IS DUE: a release asked for idleness of a session used
+// since the caller read it records nothing.
+func TestATimeoutNoLongerDueAsksNothing(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	a, epoch := newBrowserAllocator(t, clock)
+	g := publishedBrowserGolden(t, a, epoch)
+	app := newApp(t, a)
+
+	s, _ := startedSession(t, a, app, g)
+
+	now = now.Add(4 * time.Minute)
+
+	if err := a.RecordBrowserActivity(t.Context(), s.ID, now); err != nil {
+		t.Fatalf("RecordBrowserActivity: %v", err)
+	}
+
+	now = now.Add(2 * time.Minute)
+
+	if err := a.RequestBrowserRelease(t.Context(), s.ID, browser.ReleaseIdleTimeout, "controller"); err != nil {
+		t.Fatalf("RequestBrowserRelease: %v", err)
+	}
+
+	if got := sessionOf(t, a, s.ID); got.Request != browser.RequestNone {
+		t.Errorf("an idle release of a session used two minutes ago was recorded: %q", got.Reason)
+	}
+
+	// AN APPLICATION'S RELEASE IS NEVER JUDGED BY TIME.
+	if err := a.RequestBrowserRelease(t.Context(), s.ID, browser.ReleaseExplicit, "application"); err != nil {
+		t.Fatalf("RequestBrowserRelease: %v", err)
+	}
+
+	if got := sessionOf(t, a, s.ID); got.Reason != browser.ReleaseExplicit {
+		t.Errorf("an application's release reads %q", got.Reason)
+	}
+}
+
+// A BROWSER GOLDEN'S IMAGE IS ONE ITS SCOPE CAN BE RECORDED FOR.
+func TestABrowserGoldensImageFitsItsScope(t *testing.T) {
+	a, _ := newBrowserAllocator(t, nil)
+
+	_, _, err := a.RequestGoldenBuild(t.Context(), GoldenBuildRequest{Kind: workspace.GoldenBrowser,
+		Image: strings.Repeat("i", config.MaxBrowserImage+1), VCPU: 2, Memory: 4 * config.GiB, RequestedBy: "test"})
+	if !errors.Is(err, ErrWorkspaceRefused) {
+		t.Errorf("a browser golden of an image too long for its scope = %v, want ErrWorkspaceRefused", err)
+	}
+}
+
+// THE TIMEOUT RECORDED IS THE ONE DUE WHEN IT IS RECORDED: a release asked for one that
+// has since given way to another records the other, and never nothing.
+func TestTheTimeoutRecordedIsTheOneDueNow(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	a, epoch := newBrowserAllocator(t, clock)
+	g := publishedBrowserGolden(t, a, epoch)
+	app := newApp(t, a)
+
+	req := aSessionRequest(app, g)
+	req.Lifetime, req.StartWithin = 30*time.Second, 31*time.Second
+
+	s, _, err := a.CreateBrowserSession(t.Context(), req)
+	if err != nil {
+		t.Fatalf("CreateBrowserSession: %v", err)
+	}
+
+	// ASKED FOR ITS LIFETIME AT 30.5s, RECORDED AT 31s, when its start bound is due first.
+	now = now.Add(31 * time.Second)
+
+	if err := a.RequestBrowserRelease(t.Context(), s.ID, browser.ReleaseAbsoluteTimeout, "controller"); err != nil {
+		t.Fatalf("RequestBrowserRelease: %v", err)
+	}
+
+	if got := sessionOf(t, a, s.ID); got.Request != browser.RequestRelease || got.Reason != browser.ReleaseFailedStart {
+		t.Errorf("a release asked as one timeout gave way to another reads %q for %q, want release for failed_start",
+			got.Request, got.Reason)
 	}
 }

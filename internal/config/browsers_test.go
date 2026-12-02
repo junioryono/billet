@@ -88,7 +88,9 @@ func TestABrowsersBlockIsRefusedWhatItCannotMean(t *testing.T) {
 		"a negative shape": {"max_vcpu: 4", "max_vcpu: -1", "max_vcpu must not be negative"},
 		"an image twice":   {"[chrome@verified]", "[chrome@verified, chrome@verified]", "listed twice"},
 		"a padded image":   {"[chrome@verified]", `[" chrome@verified"]`, "surrounding whitespace"},
-		"a stray key":      {"max_vcpu: 4", "max_vcpu: 4\nmax_sessions: 9", `field max_sessions not found`},
+		"an image too long for its scope": {"[chrome@verified]", "[" + strings.Repeat("i", MaxBrowserImage+1) + "]",
+			"could not be recorded"},
+		"a stray key": {"max_vcpu: 4", "max_vcpu: 4\nmax_sessions: 9", `field max_sessions not found`},
 	} {
 		block := strings.Replace(goodBrowsers, tc.from, tc.to, 1)
 		if block == goodBrowsers {
