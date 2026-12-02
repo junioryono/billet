@@ -14,9 +14,17 @@ import (
 func TestAProofAnswersItsBarriersRevision(t *testing.T) {
 	t.Parallel()
 
-	if BarrierRevision < SecretsRevision {
-		t.Fatalf("this billet's barrier is revision %d, below the receiver's %d, which it starts", BarrierRevision,
-			SecretsRevision)
+	if BarrierRevision < SecretsRevision || BarrierRevision < CloneRevision {
+		t.Fatalf("this billet's barrier is revision %d, below the receiver's %d or the clone's %d, which its "+
+			"guest runs", BarrierRevision, SecretsRevision, CloneRevision)
+	}
+
+	// THE CLONE'S REVISION IS ITS OWN: a revision-2 guest receives secrets and clones
+	// nothing, so its workspaces say their golden predates the clone.
+	if ClonesCheckout(SecretsRevision) || !ClonesCheckout(CloneRevision) || ClonesCheckout(MinBarrierRevision) {
+		t.Fatalf("ClonesCheckout(%d, %d, %d) = %t, %t, %t; want false, true, false", SecretsRevision, CloneRevision,
+			MinBarrierRevision, ClonesCheckout(SecretsRevision), ClonesCheckout(CloneRevision),
+			ClonesCheckout(MinBarrierRevision))
 	}
 
 	for revision, receives := range map[int]bool{MinBarrierRevision: false, SecretsRevision: true,

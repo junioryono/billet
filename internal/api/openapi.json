@@ -903,6 +903,10 @@
             "description": "Name is a lowercase DNS label, unique among the owner's open workspaces.",
             "type": "string"
           },
+          "ref": {
+            "description": "Ref is the branch, tag or whole commit its checkout is cloned at (#1150); empty is the repository's default branch. A branch is checked out as a local branch tracking origin's, and a tag or a commit leaves HEAD detached.",
+            "type": "string"
+          },
           "repository": {
             "description": "Repository is owner/name, a repository the deployment serves and its owner's workspaces App reaches.",
             "type": "string"
@@ -958,6 +962,12 @@
             "description": "Branch is the branch a fork was given, and ForkedFrom the workspace it was forked from.",
             "type": "string"
           },
+          "clone": {
+            "type": "string"
+          },
+          "clone_refusal": {
+            "type": "string"
+          },
           "created_at": {
             "type": "string"
           },
@@ -990,6 +1000,10 @@
           },
           "recovery": {
             "description": "Recovery says why a workspace needs recovery, which only an operator gives it.",
+            "type": "string"
+          },
+          "ref": {
+            "description": "Ref is the ref its checkout was asked to be cloned at, empty for the repository's default branch; Clone is what became of that clone (pending, cloned or refused, empty when none was asked, as for a fork), and CloneRefusal why a refused one was, labelled where it is the guest's word (#1150).",
             "type": "string"
           },
           "removal_guarded": {
@@ -1036,6 +1050,8 @@
         },
         "required": [
           "branch",
+          "clone",
+          "clone_refusal",
           "created_at",
           "destroyed_at",
           "forked_from",
@@ -1046,6 +1062,7 @@
           "organisation",
           "owner",
           "recovery",
+          "ref",
           "removal_guarded",
           "removal_refusal",
           "repository",

@@ -68,6 +68,9 @@ type scriptedWire struct {
 	secretsNotReceived bool
 	// echoHome refuses every deliver carrying a home, quoting the credential it carried.
 	echoHome bool
+	// clone is what every ask of what became of a clone answers, nil for an answer that
+	// carries none (could-not-tell).
+	clone *nodeapi.CloneOutcome
 
 	// others are hosts besides ctlNode the wire reaches, and wires what each speaks, the
 	// newest where it says none; a command whose floor is above it is not delivered.
@@ -230,6 +233,8 @@ func (w *scriptedWire) WorkspaceCommand(_ context.Context, node string, kind nod
 		default:
 			res.Workspace.Stopped = true
 		}
+	case nodeapi.CommandWorkspaceClone:
+		res.Workspace.Clone = w.clone
 	}
 
 	return res, incarnation, nil

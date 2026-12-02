@@ -211,6 +211,9 @@ type Provider struct {
 	// checkoutStopWithin bounds a removal's signal after its freeze was asked
 	// (guestcheckout.StopWithin); a test shortens it.
 	checkoutStopWithin time.Duration
+	// cloneDialer reaches a guest's clone status service for a test, past its
+	// handshake; nil is the guest's own vsock (cloneConn).
+	cloneDialer func(ctx context.Context, instance string) (io.ReadWriteCloser, error)
 	// holdBound, proveBound and releaseBound bound waiting for a guest at its hold
 	// (holdTimeout, proveTimeout, releaseTimeout); a test shortens them.
 	holdBound, proveBound, releaseBound time.Duration

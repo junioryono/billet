@@ -847,6 +847,19 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 		body.Name = ws.Name
 	}
 
+	// A CREATE'S CLONE (#1150), asked only of a process that carries one and only beside a
+	// token, which proves the repository is the one the workspace was created for; the
+	// fork's copy is its view's. Why none is asked is recorded once the start is proved,
+	// and only for a compute no host was asked to start before this, since an earlier
+	// attempt may have carried a clone its guest is running.
+	var noClone workspace.CloneRefusal
+
+	firstSend := cmp.Phase == workspace.PhasePlaced
+
+	if ws.State == workspace.StateCreating {
+		body.Clone, noClone = cloneFor(ws, target, proved)
+	}
+
 	res, started, err := c.Start(ctx, cmp, kind, body)
 	if err != nil || !started {
 		return err
@@ -854,6 +867,19 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 
 	c.startedWithToken(ctx, ws, cmp, deliveries, res)
 	c.startedWithHome(cmp, deliveries, homeMade, target.Incarnation)
+
+	if noClone != "" && firstSend {
+		// RECORDED THOUGH THE PASS ENDS, as a start nothing acted on is: the start is proved.
+		recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unattemptedRecordBudget)
+		err := c.alloc.SetWorkspaceClone(recordCtx, ws.ID, workspace.CloneRefused, noClone)
+
+		cancel()
+
+		if err != nil {
+			c.log.Warn("could not record why a workspace's start asked no clone; its host is asked once it can say",
+				"workspace", ws.ID, "reason", string(noClone), "error", err)
+		}
+	}
 
 	current, err := c.alloc.Workspace(ctx, ws.ID)
 	if err != nil {
