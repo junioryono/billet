@@ -757,3 +757,54 @@ func TestAnAmbiguousSurvivorIsRefusedBeforeAnyUIDIsGiven(t *testing.T) {
 		t.Errorf("the owner was given uid %d (%v, %v) though which survivor is theirs is not known", uid, known, err)
 	}
 }
+
+// BILLET'S OWN CHECK ACCESS POINT IS NOT A STRANGER'S: the judge passes it beside owners'
+// homes, made under the check's token at the check's root, and refuses one at the check's
+// root under any other token.
+func TestTheCheckAccessPointPassesTheJudge(t *testing.T) {
+	t.Parallel()
+
+	check := efshome.AccessPoint{ID: "fsap-00000000000000010", RootPath: efshome.CheckRoot,
+		ClientToken: efshome.CheckClientToken("d1", efsTestFS), PosixUser: &efshome.PosixUser{UID: 5, GID: 5},
+		Tags: map[string]string{efshome.TagDeployment: "d1"}}
+
+	if errs := JudgeEFSAccessPoints([]efshome.AccessPoint{check}, "d1", efsTestFS); len(errs) > 0 {
+		t.Fatalf("billet's own check access point was refused: %v", errs)
+	}
+
+	if errs := JudgeEFSAccessPoints([]efshome.AccessPoint{check}, "", efsTestFS); len(errs) > 0 {
+		t.Fatalf("billet's own check access point was refused with no deployment named: %v", errs)
+	}
+
+	forged := check
+	forged.ClientToken = "someone-elses"
+
+	if errs := JudgeEFSAccessPoints([]efshome.AccessPoint{forged}, "d1", efsTestFS); len(errs) == 0 {
+		t.Error("an access point at the check's root under another token passed")
+	}
+}
+
+// A SURVIVOR THAT IS NOT THE OWNER'S HOME AT ITS OWN UID IS REFUSED BEFORE ITS UID IS GIVEN.
+func TestASurvivorIsProvedBeforeItsUIDIsGiven(t *testing.T) {
+	t.Parallel()
+
+	h, efs, _, a := testEFSHomes(t)
+	owner := agentauth.Owner{Org: 42, User: 7}
+
+	efs.mu.Lock()
+	efs.points["fsap-00000000000000090"] = efshome.AccessPoint{ID: "fsap-00000000000000090", FileSystemID: efsTestFS,
+		LifeCycleState: "available", ClientToken: efshome.ClientToken("d1", efsTestFS, owner, 0),
+		RootPath: efshome.RootPath(owner), PosixUser: &efshome.PosixUser{UID: 1000000003, GID: 1000000003},
+		// CREATED FOR ANOTHER UID THAN IT FORCES: not the owner's home at its own.
+		CreationInfo: &efshome.CreationInfo{OwnerUID: 1000000004, OwnerGID: 1000000004, Permissions: "0700"},
+		Tags:         map[string]string{efshome.TagDeployment: "d1", efshome.TagHome: efshome.HomeTag(owner)}}
+	efs.mu.Unlock()
+
+	if _, err := h.Home(t.Context(), ownedWorkspace(42, 7), workspace.Compute{}); err == nil {
+		t.Fatal("a home whose survivor is not the owner's home at its uid was made")
+	}
+
+	if uid, known, err := a.ReadEFSHomeUID(t.Context(), 42, 7); err != nil || known {
+		t.Errorf("the owner was given uid %d (%v, %v) from a survivor not proved", uid, known, err)
+	}
+}

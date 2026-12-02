@@ -310,6 +310,14 @@ func JudgeEFSAccessPoints(aps []efshome.AccessPoint, deployment, fileSystem stri
 		tag := ap.Tags[efshome.TagDeployment]
 		owner, ok := efshome.ParseHomeTag(ap.Tags[efshome.TagHome])
 
+		// BILLET'S OWN CHECK ACCESS POINT (#1184), its uid allocated and recorded as no
+		// owner's, is judged as the owner nobody is: rooted at the check's root, and with the
+		// deployment named, made under the check's own token.
+		if ap.RootPath == efshome.CheckRoot && ap.Tags[efshome.TagHome] == "" {
+			owner, ok = agentauth.Owner{}, ap.PosixUser != nil &&
+				(!named || ap.ClientToken == efshome.CheckClientToken(deployment, fileSystem))
+		}
+
 		switch {
 		case ap.PosixUser == nil || ap.PosixUser.UID <= 0:
 			errs = append(errs, fmt.Errorf("access point %s forces no uid, so a client through it acts as its "+
@@ -321,12 +329,12 @@ func JudgeEFSAccessPoints(aps []efshome.AccessPoint, deployment, fileSystem stri
 				"homes file system is one deployment's alone", ap.ID, efshome.TagDeployment, tag))
 
 			continue
-		case !ok || ap.RootPath != efshome.RootPath(owner):
+		case !ok || (owner != (agentauth.Owner{}) && ap.RootPath != efshome.RootPath(owner)):
 			errs = append(errs, fmt.Errorf("access point %s is not rooted at the home its %s tag names",
 				ap.ID, efshome.TagHome))
 
 			continue
-		case named && !efshome.TokenOwnedBy(ap.ClientToken, deployment, fileSystem, owner):
+		case named && owner != (agentauth.Owner{}) && !efshome.TokenOwnedBy(ap.ClientToken, deployment, fileSystem, owner):
 			errs = append(errs, fmt.Errorf("access point %s was not made under its owner's client token", ap.ID))
 
 			continue
@@ -402,7 +410,7 @@ func (h *EFSHomes) Ensure(ctx context.Context, owner agentauth.Owner) (alloc.EFS
 			}
 
 			return alloc.EFSHomeAccessPoint{ID: ap.ID, ARN: ap.ARN}, uid, nil
-		case !errors.Is(err, awsefs.ErrAccessPointNotFound):
+		case !notFound(err):
 			return alloc.EFSHomeAccessPoint{}, 0, err
 		}
 		// REMOVED OUTSIDE BILLET: made again below, and recorded over the old one.
@@ -463,6 +471,8 @@ func (h *EFSHomes) uid(ctx context.Context, owner agentauth.Owner) (int64, error
 	req := alloc.EFSUIDRequest{Range: h.cfg.EffectiveUIDs()}
 	preferred := 0
 
+	var survivor efshome.AccessPoint
+
 	for _, ap := range aps {
 		if ap.PosixUser == nil {
 			continue
@@ -472,7 +482,21 @@ func (h *EFSHomes) uid(ctx context.Context, owner agentauth.Owner) (int64, error
 
 		if efshome.TokenOwnedBy(ap.ClientToken, h.deployment, h.cfg.FileSystemID, owner) {
 			req.Prefer = ap.PosixUser.UID
+			survivor = ap
 			preferred++
+		}
+	}
+
+	// A SURVIVOR'S UID IS GIVEN ONLY ONCE THE SURVIVOR IS PROVED THE OWNER'S HOME at it: a
+	// uid given now outlives the access point it was read from.
+	if preferred == 1 {
+		described, err := h.efs.DescribeAccessPoint(ctx, survivor.ID)
+		if err != nil {
+			return 0, err
+		}
+
+		if err := h.prove(efshome.HomeSpec(h.cfg.FileSystemID, owner, req.Prefer), described, owner); err != nil {
+			return 0, err
 		}
 	}
 

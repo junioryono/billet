@@ -369,9 +369,12 @@ func readBounded(body io.Reader) ([]byte, error) {
 	if err != nil {
 		// FIXED WORDS: the reader's error can quote a line the answer sent (a malformed
 		// trailer's), which could carry anything it echoed.
+		// THE SENTINEL ALONE, never the error that carries it, which can quote the line.
 		switch {
-		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
-			return nil, fmt.Errorf("awssts: reading the answer: %w", err)
+		case errors.Is(err, context.Canceled):
+			return nil, fmt.Errorf("awssts: reading the answer was cancelled: %w", context.Canceled)
+		case errors.Is(err, context.DeadlineExceeded):
+			return nil, fmt.Errorf("awssts: reading the answer ran out of time: %w", context.DeadlineExceeded)
 		default:
 			return nil, errors.New("awssts: the answer could not be read")
 		}
