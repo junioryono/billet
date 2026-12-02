@@ -38,10 +38,11 @@ type jailNameRecord struct {
 // where workspaces run; a Docker or Tart node relies on the plane.
 //
 // IT WRITES NOTHING. A name is recorded only once the plane has accepted what this
-// host lists under it (recordJailName, at the node's Ready): recorded at the start, a
-// name the plane then refused would hold the host to itself, and setting the name back
-// to the one its microVMs run as would be refused here in turn. Asked before
-// holdJailRoot records a base, so a refusal here leaves both records as they were.
+// host lists under it (recordJailName, from the loop's Recovered): recorded at the
+// start, a name the plane then refused would hold the host to itself, and setting the
+// name back to the one its microVMs run as would be refused here in turn. Asked
+// before holdJailRoot records a base, so a refusal here leaves both records as they
+// were.
 func checkJailName(stateDir, base, deployment, name string) error {
 	if name == "" {
 		return errors.New("billet: this node has no name, so whose its microVMs are cannot be told")
@@ -89,7 +90,20 @@ func checkJailName(stateDir, base, deployment, name string) error {
 
 // recordJailName records the name a Firecracker node runs as, once the plane has
 // accepted what its host lists under that name (checkJailName).
+//
+// A RECORD THAT ALREADY NAMES IT IS LEFT AS IT IS: a write that changes nothing
+// protects nothing, and its failure (a full disk) would otherwise keep a node the
+// record already holds to its name from taking work.
 func recordJailName(stateDir, name string) error {
+	raw, err := regularfile.ReadFile(filepath.Join(stateDir, jailNameFile), 4096,
+		regularfile.Options{NoFollow: true})
+	if err == nil {
+		var rec jailNameRecord
+		if json.Unmarshal(raw, &rec) == nil && rec.Schema == jailNameSchema && rec.Node == name {
+			return nil
+		}
+	}
+
 	body, err := json.Marshal(jailNameRecord{Schema: jailNameSchema, Node: name})
 	if err != nil {
 		return fmt.Errorf("billet: encode the node name this host's microVMs run as: %w", err)

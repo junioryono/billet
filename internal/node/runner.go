@@ -1385,11 +1385,10 @@ func (r *Runner) recoverLeftovers(ctx context.Context) error {
 	// destroys nothing and keeps its leases renewed, holds every orphan, and fails, so
 	// the node takes no work and registers again, carrying its list; a superseded
 	// process's refusal reaches its loop as one, which drains what it adopted. Asked
-	// as soon as the list is taken, since the plane reads what it omits as absence.
-	var reported error
-	if len(instances) > 0 {
-		reported = r.reportInventory(ctx, instances)
-	}
+	// as soon as the list is taken, since the plane reads what it omits as absence. An
+	// empty one too: a recovery that succeeds is the plane's acceptance of what this
+	// host lists under its name, which is what its loop's Recovered records.
+	reported := r.reportInventory(ctx, instances)
 
 	// NOT A REASON TO REFUSE WORK. What this closes is storage whose compute the
 	// list just proved absent, and the compute accounting below does not depend
@@ -1412,6 +1411,10 @@ func (r *Runner) recoverLeftovers(ctx context.Context) error {
 	r.keepWorkspaces(ctx, instances)
 
 	if len(instances) == 0 {
+		if reported != nil {
+			return fmt.Errorf("node: the control plane did not accept that this host lists nothing: %w", reported)
+		}
+
 		return nil
 	}
 

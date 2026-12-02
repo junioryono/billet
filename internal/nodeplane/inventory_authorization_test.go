@@ -159,8 +159,8 @@ func TestAReconcileWithoutARegistrarIsJudgedAgainstTheStore(t *testing.T) {
 // A RECONCILIATION WHOSE QUARANTINE COULD NOT BE RESOLVED IS STILL ACCEPTED, as a
 // registration's is: its list's placement is what its node destroys orphans on, and a
 // failure to free some quarantined lease would otherwise hold every orphan and every
-// recovery on the host for as long as it lasted. NOT ONE WHOSE CONTROLLER LEARNED IT
-// LOST ITS CLAIM: that one answers nothing and adopts nothing.
+// recovery on the host for as long as it lasted. NOT ONE WHOSE CONTROLLER COULD NOT
+// ESTABLISH ITS CLAIM, lost or unread: that one answers nothing and adopts nothing.
 func TestAReconcileIsAcceptedWhenItsQuarantineCannotBeResolved(t *testing.T) {
 	t.Parallel()
 
@@ -169,8 +169,13 @@ func TestAReconcileIsAcceptedWhenItsQuarantineCannotBeResolved(t *testing.T) {
 		err      error
 		accepted bool
 	}{
-		{name: "the archive refused", err: errors.New("the archive refused"), accepted: true},
+		// A FAILURE INSIDE THE RESOLVER'S TRANSACTION, after it checked the claim.
+		{name: "the archive refused", accepted: true,
+			err: fmt.Errorf("%w: the archive refused", alloc.ErrQuarantineUnresolved)},
+		// AND ONES BEFORE IT, which leave the authority not established.
 		{name: "the claim was lost", err: fmt.Errorf("begin write tx: %w", state.ErrLeadershipLost)},
+		{name: "the claim could not be read", err: errors.New("state: read the controller claim to fence " +
+			"this write: connection reset")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

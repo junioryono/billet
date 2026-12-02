@@ -21,7 +21,6 @@ import (
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/nodeapi"
-	"github.com/junioryono/billet/internal/state"
 	"github.com/junioryono/billet/internal/workspace"
 )
 
@@ -1920,22 +1919,23 @@ func (p *Plane) reconcileInventory(
 		return 0, err
 	}
 
-	// BEST EFFORT, AS AT REGISTRATION. The list's placement is judged above, and an
-	// answer is what its node destroys orphans on (#1081): a failure to free some
-	// unrelated quarantined lease would otherwise hold every orphan, and every
-	// recovery, on the host for as long as it lasted. NOT A LOST AUTHORITY: a
-	// controller that has learned a successor holds the claim answers nothing, since
-	// what it judged is no longer its to judge.
+	// THE CLEANUP IS BEST EFFORT, THE AUTHORITY IS NOT. The list's placement is judged
+	// above, and an answer is what its node destroys orphans on (#1081): a failure to
+	// free some unrelated quarantined lease would otherwise hold every orphan, and
+	// every recovery, on the host for as long as it lasted. But the resolver's write
+	// transaction is also what proves this controller still holds the claim, so a
+	// failure before its body ran (the claim lost or unreadable, the transaction not
+	// begun) answers nothing and adopts nothing: could-not-tell is never yes.
 	freed, err := p.registrar.ResolveQuarantineFor(ctx, node, running, n.ledgerEpoch)
 
 	switch {
-	case errors.Is(err, state.ErrLeadershipLost):
-		return 0, err
-	case err != nil:
+	case errors.Is(err, alloc.ErrQuarantineUnresolved):
 		p.log.Warn("could not reconcile quarantined capacity with what this host reports running",
 			"node", node, "error", err)
 
 		freed = 0
+	case err != nil:
+		return 0, err
 	}
 	p.adoptOwnershipLocked(node, incarnation, running, true, nil)
 

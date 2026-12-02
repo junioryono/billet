@@ -12,6 +12,12 @@ import (
 // charges to another node: a job's lease placed there, or a workspace's VMM.
 var ErrChargedElsewhere = errors.New("alloc: a reported instance is charged to another node")
 
+// ErrQuarantineUnresolved marks a ResolveQuarantineFor that failed inside its
+// transaction, after the transaction had checked this controller's claim: the cleanup
+// failed, and the authority to judge the inventory was established. Any other failure
+// of it is that authority not established, which is could-not-tell (#1081).
+var ErrQuarantineUnresolved = errors.New("alloc: the quarantine could not be resolved")
+
 // InventoryLedger is what an inventory is judged against: the ledger's leases and its
 // workspace computes, each charged to one host. The allocator is one; the node wire's
 // stores are others.

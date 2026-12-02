@@ -558,7 +558,17 @@ func (a *Allocator) ResolveQuarantineFor(
 
 	var resolved int
 
-	err := a.db.Tx(ctx, func(tx *sql.Tx) error {
+	err := a.db.Tx(ctx, func(tx *sql.Tx) (err error) {
+		// MARKED AS THIS BODY'S, which runs only once the transaction holds the writer
+		// and has checked this controller's claim: a failure here is the cleanup
+		// failing, and one outside it (the claim lost or unreadable, the transaction
+		// not begun or not committed) is the authority not established.
+		defer func() {
+			if err != nil {
+				err = fmt.Errorf("%w: %w", ErrQuarantineUnresolved, err)
+			}
+		}()
+
 		resolved = 0
 
 		// READ FULLY BEFORE WRITING. The caller runs more statements inside this
@@ -685,8 +695,12 @@ func (a *Allocator) ResolveQuarantineFor(
 
 		return nil
 	})
+	if err != nil {
+		// NOTHING COMMITTED, whatever the body had counted.
+		return 0, err
+	}
 
-	return resolved, err
+	return resolved, nil
 }
 
 // quarantinedLeaseTx reads a lease and refuses one that is not quarantined.

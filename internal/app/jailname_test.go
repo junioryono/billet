@@ -3,6 +3,8 @@ package app
 import (
 	"encoding/json"
 	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
 	"strings"
@@ -181,6 +183,35 @@ func TestANameThatCannotBeRecordedIsAnError(t *testing.T) {
 	}
 }
 
+// A NAME ALREADY RECORDED NEEDS NO WRITE, so a state directory that can no longer be
+// written (a full disk) does not keep a node its record already holds from taking work.
+func TestANameAlreadyRecordedNeedsNoWrite(t *testing.T) {
+	t.Parallel()
+
+	stateDir := t.TempDir()
+
+	if err := recordJailName(stateDir, "epyc-1"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Chmod(stateDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = os.Chmod(stateDir, 0o700) })
+
+	if err := recordJailName(stateDir, "epyc-1"); err != nil {
+		t.Fatalf("recording the name the record already holds: %v", err)
+	}
+
+	// AND A CHANGE OF NAME STILL HAS TO BE WRITTEN, so it still fails there.
+	if os.Geteuid() != 0 {
+		if err := recordJailName(stateDir, "epyc-2"); err == nil {
+			t.Fatal("a change of name into a directory that cannot be written answered nil")
+		}
+	}
+}
+
 // THE NODE'S LOOP RECORDS ITS NAME ON AN ACCEPTED RECOVERY: Node.Run gives the loop
 // jailNameRecorder as Recovered, never as Ready, which a superseded process and a stop
 // call with no recovery accepted (nodeclient's TestReadyWaitsForRecoveryAndADrainStillAnswers).
@@ -211,6 +242,51 @@ func TestTheNodeRecordsItsNameOnAnAcceptedRecovery(t *testing.T) {
 
 	if !keys["Recovered"] || len(keys) != 1 {
 		t.Fatalf("Node.Run gives jailNameRecorder to %v, want Recovered alone", keys)
+	}
+}
+
+// ONLY THE RECORDER WRITES THE NAME, so nothing a start does (a provider built, a
+// check passed) records a name the plane has not accepted a list under.
+func TestOnlyTheRecorderWritesTheName(t *testing.T) {
+	t.Parallel()
+
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var callers []string
+
+	for _, file := range files {
+		if strings.HasSuffix(file, "_test.go") {
+			continue
+		}
+
+		parsed, err := parser.ParseFile(token.NewFileSet(), file, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", file, err)
+		}
+
+		for _, decl := range parsed.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Body == nil {
+				continue
+			}
+
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				if call, ok := n.(*ast.CallExpr); ok {
+					if ident, ok := call.Fun.(*ast.Ident); ok && ident.Name == "recordJailName" {
+						callers = append(callers, fn.Name.Name)
+					}
+				}
+
+				return true
+			})
+		}
+	}
+
+	if len(callers) != 1 || callers[0] != "jailNameRecorder" {
+		t.Fatalf("recordJailName is called from %v, want jailNameRecorder alone", callers)
 	}
 }
 

@@ -5,6 +5,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/state"
+	"github.com/junioryono/billet/internal/state/ledgertest"
 	"github.com/junioryono/billet/internal/workspace"
 )
 
@@ -48,5 +51,40 @@ func TestAnInventoryNamingAnotherNodesWorkspaceComputeIsRefused(t *testing.T) {
 
 	if err := CheckInventoryPlacement(ctx, "renamed", []string{c.ID}, a); err != nil {
 		t.Fatalf("an inventory naming a compute proved gone was refused: %v", err)
+	}
+}
+
+// A RESOLUTION REFUSED FOR A LOST CLAIM IS NOT A CLEANUP THAT FAILED (#1081): only a
+// failure inside the resolver's transaction, after the claim was checked, carries
+// ErrQuarantineUnresolved, which the plane alone treats as best effort.
+func TestALostClaimIsNotAQuarantineLeftUnresolved(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	db, admin := openTestLedgerPair(t, true)
+
+	a, err := New(db, Limits{MaxVCPU: 8, MaxMemory: 16 * config.GiB}, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	if _, err := db.ClaimController(ctx, "incumbent", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"); err != nil {
+		t.Fatalf("ClaimController: %v", err)
+	}
+
+	epoch, err := a.RegisterNode(ctx, testRegistration("host-a", config.ProviderDocker))
+	if err != nil {
+		t.Fatalf("RegisterNode: %v", err)
+	}
+
+	if _, err := a.ResolveQuarantineFor(ctx, "host-a", nil, epoch); err != nil {
+		t.Fatalf("a resolution under the claim: %v", err)
+	}
+
+	ledgertest.StageSuccessor(t, admin, "successor")
+
+	freed, err := a.ResolveQuarantineFor(ctx, "host-a", nil, epoch)
+	if !errors.Is(err, state.ErrLeadershipLost) || errors.Is(err, ErrQuarantineUnresolved) || freed != 0 {
+		t.Fatalf("a resolution after the claim was lost answered %d, %v; want ErrLeadershipLost alone", freed, err)
 	}
 }
