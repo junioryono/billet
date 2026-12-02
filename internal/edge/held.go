@@ -133,49 +133,77 @@ func (s *Server) lookHeld(ctx context.Context, src heldSource, since time.Time, 
 // reconcileHeld reads the row of each id in ids, those with a request in flight,
 // size ids a statement, and ends those that no longer stand: an end committed
 // later than the watch's overlap, or stamped by a clock further behind, is still
-// seen. A read that fails ends nothing. It answers the ids its budget left unread
-// or a failed read left, which the next pass reads first, or nil when it read them
-// all; and how many ids the batch that failed held, zero for none, so the pass
-// reads the rest in batches half that size.
+// seen. A read that fails ends nothing. It answers the ids its budget left unread,
+// in the order it would have read them, then the single ids whose reads failed,
+// which the next pass reads first; or nil when it read them all.
+//
+// ONE READ A BATCH, never one a row (#1114): a pass costs a read for every size
+// ids in use, so its time, and the bound on ending a stream the look missed, do
+// not grow a row at a time with how many are held. A BATCH THAT FAILS IS SPLIT IN
+// TWO AND BOTH HALVES READ NEXT, within the tick, down to single ids, so a ledger
+// that refuses a wide read, or a pair that cannot be read together, never keeps
+// the ids it shares a batch with from being read; a single id that fails goes
+// behind every other. Nothing of a width is kept between ticks: each begins at
+// size, with the ids left unread at its front, so those are always the next read.
 func (s *Server) reconcileHeld(ctx context.Context, src heldSource, now time.Time, ids []string, size int,
-) ([]string, int) {
-	// ONE READ A BATCH, never one a row (#1114): a pass costs a read for every size
-	// ids in use, so its time, and the bound on ending a stream the look missed, do
-	// not grow a row at a time with how many are held.
+) []string {
 	size = max(size, 1)
+	var queue [][]string
 	for start := 0; start < len(ids); start += size {
+		queue = append(queue, ids[start:min(start+size, len(ids))])
+	}
+
+	var failed []string
+	for len(queue) > 0 {
 		if ctx.Err() != nil {
-			return ids[start:], 0
+			return unread(queue, failed)
 		}
-		batch := ids[start:min(start+size, len(ids))]
+		batch := queue[0]
 
 		read, cancel := context.WithTimeout(ctx, retryCallBudget)
 		standing, err := src.standing(read, batch, now)
 		cancel()
-		if err != nil && ctx.Err() != nil {
-			return ids[start:], 0
-		}
+		switch {
+		case err != nil && ctx.Err() != nil:
+			return unread(queue, failed)
+		case err != nil && len(batch) > 1:
+			s.opts.Log.Warn("the "+src.what+"s in use could not be read together; reading them in halves",
+				"count", len(batch), "error", err)
+			half := len(batch) / 2
+			queue = append([][]string{batch[:half], batch[half:]}, queue[1:]...)
 
-		if err != nil {
-			// A BATCH THAT FAILED IS CARRIED, whether it ran past its two seconds or the
-			// ledger refused it at once, and even when it is the pass's last: the pass
-			// is done only when every id in use was read, or a revoked credential's
-			// request in it would wait out another whole interval. The batches not yet
-			// read go first, this one after them, and the pass reads what is left in
-			// smaller batches (tokenPass), so one too slow to read whole never keeps
-			// the ids it shares a batch with from being read.
-			s.opts.Log.Warn("the "+src.what+"s in use could not be read", "count", len(batch), "error", err)
-
-			return append(append([]string(nil), ids[start+len(batch):]...), batch...), len(batch)
-		}
-		for _, id := range batch {
-			if !standing[id] {
-				src.set.end(id)
+			continue
+		case err != nil:
+			s.opts.Log.Warn("a "+src.what+" in use could not be read", "error", err)
+			failed = append(failed, batch...)
+		default:
+			for _, id := range batch {
+				if !standing[id] {
+					src.set.end(id)
+				}
 			}
 		}
+		queue = queue[1:]
 	}
 
-	return nil, 0
+	// A SINGLE ID THAT FAILED IS CARRIED, even when nothing else is left: the pass
+	// is done only when every id in use was read.
+	if len(failed) > 0 {
+		return failed
+	}
+
+	return nil
+}
+
+// unread is the ids of the batches not yet read, in order, then the single ids
+// whose reads failed.
+func unread(queue [][]string, failed []string) []string {
+	var out []string
+	for _, batch := range queue {
+		out = append(out, batch...)
+	}
+
+	return append(out, failed...)
 }
 
 // heldPhase is one held source's watch: its ended-since cursor, and its
@@ -227,11 +255,11 @@ func (s *Server) tick(ctx context.Context, src heldSource, p *heldPhase, now tim
 	}
 	if due {
 		ids := p.pass.next(src.set.ids(), s.opts.Now())
-		left, failed := s.reconcileHeld(ctx, src, now, ids, p.pass.batchOr(s.heldBatch))
+		left := s.reconcileHeld(ctx, src, now, ids, s.heldBatch)
 		// A PASS IS RECONCILED AS OF WHEN IT BEGAN, never when it ended: an id read
 		// at its start is read again an interval later, however long the rest took.
 		began := p.pass.began
-		if p.pass.after(left, failed) {
+		if p.pass.after(left) {
 			p.reconciled = began
 		}
 	}

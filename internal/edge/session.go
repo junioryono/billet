@@ -1598,10 +1598,8 @@ type tokenPass struct {
 	left []string
 	read map[string]bool
 	cuts int
-	// began is when the pass began, which it is reconciled as of; batch is the
-	// size it reads in, halved each time a batch failed, zero for the edge's own.
+	// began is when the pass began, which it is reconciled as of.
 	began time.Time
-	batch int
 }
 
 // underway says a pass was cut short and goes on.
@@ -1612,8 +1610,6 @@ func (p *tokenPass) underway() bool { return p.left != nil }
 func (p *tokenPass) next(inflight []string, now time.Time) []string {
 	again := p.cuts >= maxCuts
 	if again {
-		// BEGUN AGAIN AT THE WIDTH IT HAS: a ledger that refused wider reads is not
-		// asked for one again until a tick's reads all succeed.
 		p.cuts = 0
 	}
 	if p.left == nil || again {
@@ -1626,32 +1622,12 @@ func (p *tokenPass) next(inflight []string, now time.Time) []string {
 	return ids
 }
 
-// batchOr is the size the pass reads in: its own once a batch failed, else full.
-func (p *tokenPass) batchOr(full int) int {
-	if p.batch > 0 {
-		return p.batch
-	}
-
-	return full
-}
-
-// after takes what this tick left unread and how many ids the batch that failed
-// held, zero for none, and says the pass ended. A tick whose batch failed has the
-// rest read in batches half that batch's size, down to one id, kept across the
-// pass beginning again, so a pair that failed is read one at a time next and a
-// ledger that refuses wide reads is narrowed until it answers; a tick whose reads
-// all succeeded, cut short only by its budget, has the rest read at full width
-// again, so a ledger that recovered is never read one id at a time for the rest
-// of the pass.
-func (p *tokenPass) after(left []string, failed int) bool {
+// after takes what this tick left unread, and says the pass ended.
+func (p *tokenPass) after(left []string) bool {
 	if left == nil {
 		*p = tokenPass{}
 
 		return true
-	}
-	p.batch = 0
-	if failed > 0 {
-		p.batch = max(1, failed/2)
 	}
 	p.left = left
 	p.cuts++

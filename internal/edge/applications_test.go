@@ -568,18 +568,23 @@ func awaitEntered(t *testing.T, entered <-chan struct{}, done <-chan int) {
 }
 
 // A RECONCILIATION READS THE KEYS IN USE A BATCH AT A TIME (#1114): six hundred
-// keys held on a server built as the edge is cost three reads, never six hundred,
-// when its watch's tick finds a reconciliation due, so a pass, and the bound on
-// ending a stream the look missed, do not grow a row at a time with how many are
-// held; and a revoked key's grant is ended while the standing ones are kept.
+// keys held on a server built as the edge is cost three reads, of 256, 256 and 88,
+// never six hundred, when its watch's tick finds a reconciliation due, so a pass,
+// and the bound on ending a stream the look missed, do not grow a row at a time
+// with how many are held; and a key the ledger says was revoked, and one it holds
+// no row of, each have their grant ended while the standing ones are kept.
 func TestAReconciliationReadsTheKeysInUseByBatch(t *testing.T) {
 	t.Parallel()
 
 	r := newKeyRig(t, nil, false)
-	held := heldKeys(t, r, 599)
+	held := heldKeys(t, r, 598)
 	revoked := strings.Repeat("a", 32)
-	gone := keyGrant(t, revoked)
-	defer r.srv.holdForKey(revoked, gone)()
+	r.keys.add("bak_revoked", ApplicationKey{ID: revoked, ApplicationID: appID, ApplicationName: "backend",
+		CreatedAt: time.Unix(1, 0), RevokedAt: time.Unix(2, 0), Scopes: []string{webauth.ScopeBrowserSessions}})
+	missing := strings.Repeat("b", 31) + "c"
+	revokedGrant, missingGrant := keyGrant(t, revoked), keyGrant(t, missing)
+	defer r.srv.holdForKey(revoked, revokedGrant)()
+	defer r.srv.holdForKey(missing, missingGrant)()
 
 	now := r.clock.Now()
 	p := heldPhase{since: now, reconciled: now.Add(-reconcileEvery)}
@@ -588,35 +593,27 @@ func TestAReconciliationReadsTheKeysInUseByBatch(t *testing.T) {
 	r.keys.mu.Lock()
 	batches := slices.Clone(r.keys.batches)
 	r.keys.mu.Unlock()
-	if !slices.Equal(batches, []int{heldBatch, heldBatch, 600 - 2*heldBatch}) || p.pass.underway() {
-		t.Errorf("six hundred keys in use were read in batches of %v (underway %t); want %d, %d and %d", batches,
-			p.pass.underway(), heldBatch, heldBatch, 600-2*heldBatch)
+	if !slices.Equal(batches, []int{256, 256, 88}) || p.pass.underway() {
+		t.Errorf("six hundred keys in use were read in batches of %v (underway %t); want 256, 256 and 88", batches,
+			p.pass.underway())
 	}
-	if gone.Holds() || !allHold(held) {
-		t.Errorf("after the tick the revoked grant holds %t, every standing one %t; want only the revoked one "+
-			"ended", gone.Holds(), allHold(held))
+	if revokedGrant.Holds() || missingGrant.Holds() || !allHold(held) {
+		t.Errorf("after the tick the revoked key's grant holds %t, the missing one's %t, every standing one %t; "+
+			"want only those two ended", revokedGrant.Holds(), missingGrant.Holds(), allHold(held))
 	}
 }
 
-// A BATCH THAT TIMES OUT IS CARRIED, EVEN THE LAST: the pass is not done, and the
-// next read of it ends the revoked key's grant and keeps the standing one's, rather
-// than the pass ending with neither read and the revoked one running a whole
-// interval more.
-func TestABatchThatTimesOutIsReadAgainBeforeThePassEnds(t *testing.T) {
+// A BATCH THAT TIMES OUT IS READ IN HALVES WITHIN THE TICK: the pair whose read
+// together ran past its two seconds is read one id at a time next, so the revoked
+// key's grant ends and the standing one's is kept before the pass is done, rather
+// than the pass ending with neither read.
+func TestABatchThatTimesOutIsReadInHalvesWithinTheTick(t *testing.T) {
 	t.Parallel()
 
 	synctest.Test(t, func(t *testing.T) {
 		r := newKeyRig(t, time.Now, false)
 		revoked := strings.Repeat("d", 32)
-		grant := func(id string) *webauth.Grant {
-			g := webauth.NewApplicationGrant(t.Context(), webauth.Principal{Kind: webauth.KindApplication,
-				Issuer: webauth.IssuerApplication, Subject: "backend", ApplicationID: appID, KeyID: id},
-				[]string{webauth.ScopeBrowserSessions}, time.Time{})
-			t.Cleanup(g.End)
-
-			return g
-		}
-		standing, gone := grant(keyID), grant(revoked)
+		standing, gone := keyGrant(t, keyID), keyGrant(t, revoked)
 		defer r.srv.holdForKey(keyID, standing)()
 		defer r.srv.holdForKey(revoked, gone)()
 
@@ -625,32 +622,33 @@ func TestABatchThatTimesOutIsReadAgainBeforeThePassEnds(t *testing.T) {
 		r.keys.mu.Unlock()
 
 		var pass tokenPass
-		ids := pass.next(r.srv.keys.ids(), time.Now())
-		left, failed := r.srv.reconcileHeld(t.Context(), r.srv.keySource(), time.Now(), ids, pass.batchOr(heldBatch))
-		if pass.after(left, failed) {
-			t.Fatal("a pass whose only batch timed out was taken for done")
-		}
-		if !standing.Holds() || !gone.Holds() {
-			t.Fatal("a batch that timed out ended a grant")
-		}
+		left := r.srv.reconcileHeld(t.Context(), r.srv.keySource(), time.Now(),
+			pass.next(r.srv.keys.ids(), time.Now()), heldBatch)
 
-		left, failed = r.srv.reconcileHeld(t.Context(), r.srv.keySource(), time.Now(),
-			pass.next(r.srv.keys.ids(), time.Now()), pass.batchOr(heldBatch))
-		if !pass.after(left, failed) || !standing.Holds() || gone.Holds() {
-			t.Errorf("the carried batch read again: done %t, standing holds %t, revoked holds %t; want done, "+
-				"the standing one held and the revoked one ended", left == nil, standing.Holds(), gone.Holds())
+		r.keys.mu.Lock()
+		widths := slices.Clone(r.keys.batches)
+		r.keys.mu.Unlock()
+		if left != nil || !slices.Equal(widths, []int{1, 1}) || !standing.Holds() || gone.Holds() {
+			t.Errorf("left %v, read in batches of %v after the pair timed out, standing holds %t, revoked holds "+
+				"%t; want each read alone in the same tick and only the revoked one ended", left, widths,
+				standing.Holds(), gone.Holds())
 		}
 	})
 }
 
 // A BATCH TOO SLOW TO READ WHOLE NEVER KEEPS THE IDS IT SHARES A BATCH WITH FROM
 // BEING READ: a ledger that refuses a read of more than 128 ids, as a statement
-// timeout would, still has the 257th of 257 keys in use read within a few ticks,
-// in halved batches, and its revoked grant ended, the standing one's kept.
+// timeout would, has 257 keys in use read as 256 (refused), then 128, 128 and the
+// 257th, in one tick, and the revoked one's grant ended, the standing ones kept.
 func TestABatchTooSlowToReadWholeIsReadInHalves(t *testing.T) {
 	t.Parallel()
 
 	r := newKeyRig(t, nil, false)
+	held := heldKeys(t, r, 256)
+	revoked := strings.Repeat("e", 32)
+	gone := keyGrant(t, revoked)
+	defer r.srv.holdForKey(revoked, gone)()
+
 	r.keys.mu.Lock()
 	r.keys.fail = func(ids []string) error {
 		if len(ids) > 128 {
@@ -661,39 +659,17 @@ func TestABatchTooSlowToReadWholeIsReadInHalves(t *testing.T) {
 	}
 	r.keys.mu.Unlock()
 
-	grant := func(id string) *webauth.Grant {
-		g := webauth.NewApplicationGrant(t.Context(), webauth.Principal{Kind: webauth.KindApplication,
-			Issuer: webauth.IssuerApplication, Subject: "backend", ApplicationID: appID, KeyID: id},
-			[]string{webauth.ScopeBrowserSessions}, time.Time{})
-		t.Cleanup(g.End)
-
-		return g
-	}
-	// 256 STANDING IDS THE STORE DOES NOT KNOW, HELD FIRST, then the standing key
-	// and a revoked one last: the 257th and 258th.
-	for i := range 256 {
-		defer r.srv.holdForKey(fmt.Sprintf("%032x", i+1), grant(keyID))()
-	}
-	revoked := strings.Repeat("e", 32)
-	standing, gone := grant(keyID), grant(revoked)
-	defer r.srv.holdForKey(keyID, standing)()
-	defer r.srv.holdForKey(revoked, gone)()
-
 	var pass tokenPass
-	for tick := range 8 {
-		ids := pass.next(r.srv.keys.ids(), r.clock.Now())
-		left, failed := r.srv.reconcileHeld(t.Context(), r.srv.keySource(), r.clock.Now(), ids,
-			pass.batchOr(heldBatch))
-		if pass.after(left, failed) {
-			if !standing.Holds() || gone.Holds() {
-				t.Errorf("after %d ticks the standing grant holds %t and the revoked one %t", tick+1,
-					standing.Holds(), gone.Holds())
-			}
+	left := r.srv.reconcileHeld(t.Context(), r.srv.keySource(), r.clock.Now(),
+		pass.next(r.srv.keys.ids(), r.clock.Now()), heldBatch)
 
-			return
-		}
+	r.keys.mu.Lock()
+	widths := slices.Clone(r.keys.batches)
+	r.keys.mu.Unlock()
+	if left != nil || !slices.Equal(widths, []int{256, 128, 128, 1}) || gone.Holds() || !allHold(held) {
+		t.Errorf("left %v, read in batches of %v, the revoked grant holding %t; want 256, 128, 128 and 1 in one "+
+			"tick, only the revoked one ended", left, widths, gone.Holds())
 	}
-	t.Errorf("eight ticks never finished the pass; the revoked grant holds %t", gone.Holds())
 }
 
 // A PASS IS RECONCILED AS OF WHEN IT BEGAN: one whose last batch failed twice and
@@ -747,10 +723,8 @@ func TestAPassIsReconciledAsOfWhenItBegan(t *testing.T) {
 	})
 }
 
-// A PAIR THAT FAILED IS READ ONE AT A TIME NEXT: the pass halves the failed batch's
-// own size, so two keys whose read together failed are read singly on the next
-// tick, and the revoked one's grant ended then, never retried whole at limits it
-// never reached.
+// A PAIR THAT CANNOT BE READ TOGETHER IS READ ONE AT A TIME IN THE SAME TICK, and
+// the revoked one's grant ended then.
 func TestAFailedPairIsReadOneAtATimeNext(t *testing.T) {
 	t.Parallel()
 
@@ -766,41 +740,28 @@ func TestAFailedPairIsReadOneAtATimeNext(t *testing.T) {
 	r.keys.mu.Unlock()
 
 	revoked := strings.Repeat("a", 32)
-	grant := func(id string) *webauth.Grant {
-		g := webauth.NewApplicationGrant(t.Context(), webauth.Principal{Kind: webauth.KindApplication,
-			Issuer: webauth.IssuerApplication, Subject: "backend", ApplicationID: appID, KeyID: id},
-			[]string{webauth.ScopeBrowserSessions}, time.Time{})
-		t.Cleanup(g.End)
-
-		return g
-	}
-	standing, gone := grant(keyID), grant(revoked)
+	standing, gone := keyGrant(t, keyID), keyGrant(t, revoked)
 	defer r.srv.holdForKey(keyID, standing)()
 	defer r.srv.holdForKey(revoked, gone)()
 
 	var pass tokenPass
-	for range 2 {
-		left, failed := r.srv.reconcileHeld(t.Context(), r.srv.keySource(), r.clock.Now(),
-			pass.next(r.srv.keys.ids(), r.clock.Now()), pass.batchOr(heldBatch))
-		if pass.after(left, failed) {
-			break
-		}
-	}
+	left := r.srv.reconcileHeld(t.Context(), r.srv.keySource(), r.clock.Now(),
+		pass.next(r.srv.keys.ids(), r.clock.Now()), heldBatch)
 
 	r.keys.mu.Lock()
 	widths := slices.Clone(r.keys.batches)
 	r.keys.mu.Unlock()
-	if !slices.Equal(widths, []int{2, 1, 1}) || !standing.Holds() || gone.Holds() {
-		t.Errorf("read in batches of %v, the standing grant holding %t and the revoked one %t; want a pair, "+
-			"then each alone on the next tick, and only the revoked one ended", widths, standing.Holds(),
-			gone.Holds())
+	if left != nil || !slices.Equal(widths, []int{2, 1, 1}) || !standing.Holds() || gone.Holds() {
+		t.Errorf("left %v, read in batches of %v, the standing grant holding %t and the revoked one %t; want a "+
+			"pair, then each alone in the same tick, and only the revoked one ended", left, widths,
+			standing.Holds(), gone.Holds())
 	}
 }
 
-// A LEDGER THAT ANSWERS ONLY NARROW READS IS NARROWED UNTIL IT ANSWERS, across the
-// pass beginning again: 64 keys in use, reads of 16 or more refused, are read at
-// 64, 32 and 16, then at 8 until done, and the revoked key's grant ended while the
-// standing ones are kept.
+// A LEDGER THAT ANSWERS ONLY NARROW READS IS READ AT THE WIDTH IT ANSWERS: 64 keys
+// in use, reads of 16 or more refused, are split down to eight a read and every
+// one decided in the tick, the revoked key's grant ended and the standing ones
+// kept.
 func TestALedgerThatAnswersOnlyNarrowReadsIsNarrowedUntilItAnswers(t *testing.T) {
 	t.Parallel()
 
@@ -821,51 +782,48 @@ func TestALedgerThatAnswersOnlyNarrowReadsIsNarrowedUntilItAnswers(t *testing.T)
 	r.keys.mu.Unlock()
 
 	var pass tokenPass
-	done := false
-	for range 8 {
-		left, failed := r.srv.reconcileHeld(t.Context(), r.srv.keySource(), r.clock.Now(),
-			pass.next(r.srv.keys.ids(), r.clock.Now()), pass.batchOr(heldBatch))
-		if pass.after(left, failed) {
-			done = true
-
-			break
-		}
-	}
+	left := r.srv.reconcileHeld(t.Context(), r.srv.keySource(), r.clock.Now(),
+		pass.next(r.srv.keys.ids(), r.clock.Now()), heldBatch)
 
 	r.keys.mu.Lock()
 	widths := slices.Clone(r.keys.batches)
 	r.keys.mu.Unlock()
-	if !done || len(widths) < 4 || !slices.Equal(widths[:3], []int{64, 32, 16}) || slices.Max(widths[3:]) > 8 ||
-		gone.Holds() || !allHold(held) {
-		t.Errorf("done %t, read in batches of %v, the revoked grant holding %t; want 64, 32, 16, then 8 until "+
-			"done, only the revoked one ended", done, widths, gone.Holds())
+	answered := 0
+	for _, w := range widths {
+		if w < 16 {
+			answered += w
+		}
+	}
+	if left != nil || widths[0] != 64 || answered != 64 || gone.Holds() || !allHold(held) {
+		t.Errorf("left %v, read in batches of %v (%d answered), the revoked grant holding %t; want all 64 "+
+			"answered eight at a time in the tick, only the revoked one ended", left, widths, answered,
+			gone.Holds())
 	}
 }
 
-// A RECOVERED LEDGER IS READ AT FULL WIDTH AGAIN: a singleton that failed three
-// times narrows the pass to one id a read, kept as it begins again; the first tick
-// whose reads all succeed, cut short by its budget, has the rest read in one batch.
-func TestARecoveredLedgerIsReadAtFullWidthAgain(t *testing.T) {
+// THE IDS A TICK LEFT UNREAD ARE READ FIRST NEXT, whatever the ledger refused: 704
+// keys in use on a ledger that refuses reads of more than 64 and a tick budget
+// that ends after five reads that answered, so each tick spends itself splitting
+// and reads 320 ids; the unread go first on the next, so every key is decided
+// within three ticks, a revoked one among them wherever it is held.
+func TestTheIDsATickLeftUnreadAreReadFirstNext(t *testing.T) {
 	t.Parallel()
 
 	r := newKeyRig(t, nil, false)
-	held := heldKeys(t, r, 257)
+	held := heldKeys(t, r, 703)
+	revoked := strings.Repeat("c", 32)
+	gone := keyGrant(t, revoked)
+	defer r.srv.holdForKey(revoked, gone)()
 
-	ctx, cut := context.WithCancel(t.Context())
-	defer cut()
-	failures, succeeded := 3, 0
+	var answeredThisTick int
+	var cut context.CancelFunc
 	r.keys.mu.Lock()
 	r.keys.fail = func(ids []string) error {
-		switch {
-		case len(ids) == 1 && failures > 0:
-			failures--
-
-			return errors.New("ledger busy")
-		case failures == 0 && len(ids) == 1:
-			// RECOVERED: five reads of one, then the tick's budget ends.
-			if succeeded++; succeeded == 5 {
-				cut()
-			}
+		if len(ids) > 64 {
+			return errors.New("canceling statement due to statement timeout")
+		}
+		if answeredThisTick++; answeredThisTick == 5 {
+			cut()
 		}
 
 		return nil
@@ -873,28 +831,24 @@ func TestARecoveredLedgerIsReadAtFullWidthAgain(t *testing.T) {
 	r.keys.mu.Unlock()
 
 	var pass tokenPass
-	done := false
-	for range 6 {
-		tick := t.Context()
-		if failures == 0 && succeeded < 5 {
-			tick = ctx
-		}
-		left, failed := r.srv.reconcileHeld(tick, r.srv.keySource(), r.clock.Now(),
-			pass.next(r.srv.keys.ids(), r.clock.Now()), pass.batchOr(heldBatch))
-		if pass.after(left, failed) {
-			done = true
-
+	ticks := 0
+	for ticks < 6 {
+		ticks++
+		ctx, cancel := context.WithCancel(t.Context())
+		r.keys.mu.Lock()
+		answeredThisTick, cut = 0, cancel
+		r.keys.mu.Unlock()
+		left := r.srv.reconcileHeld(ctx, r.srv.keySource(), r.clock.Now(),
+			pass.next(r.srv.keys.ids(), r.clock.Now()), heldBatch)
+		cancel()
+		if pass.after(left) {
 			break
 		}
 	}
 
-	r.keys.mu.Lock()
-	widths := slices.Clone(r.keys.batches)
-	r.keys.mu.Unlock()
-	want := []int{heldBatch, 1, 1, 1, 1, 1, 1, 1, 1, 257 - 5}
-	if !done || !slices.Equal(widths, want) || !allHold(held) {
-		t.Errorf("done %t, read in batches of %v; want %v: 256, the singleton failing three times, five reads of "+
-			"one as the pass begins again, then the rest in one batch", done, widths, want)
+	if gone.Holds() || !allHold(held) || ticks > 3 {
+		t.Errorf("after %d ticks the revoked grant holds %t and every standing one %t; want only the revoked one "+
+			"ended, within three ticks", ticks, gone.Holds(), allHold(held))
 	}
 }
 

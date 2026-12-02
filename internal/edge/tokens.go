@@ -267,9 +267,7 @@ func (s *Server) tokenSource() heldSource {
 
 // reconcileTokens is reconcileHeld for the tokens.
 func (s *Server) reconcileTokens(ctx context.Context, now time.Time, ids []string) []string {
-	left, _ := s.reconcileHeld(ctx, s.tokenSource(), now, ids, s.heldBatch)
-
-	return left
+	return s.reconcileHeld(ctx, s.tokenSource(), now, ids, s.heldBatch)
 }
 
 // fenceTokensOf refuses, in this process and from now, every grant of a person

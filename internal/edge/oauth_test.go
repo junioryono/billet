@@ -2207,9 +2207,8 @@ func TestTheQueueOfEndsBoundsGrantsNotPeople(t *testing.T) {
 }
 
 // A TOKEN RECONCILIATION ITS BUDGET CUT SHORT ANSWERS WHAT IT DID NOT READ, which
-// the next pass reads first; a row that keeps running long goes behind the rows
-// not yet read, and is carried even alone; one that read everything answers
-// nothing left.
+// the next pass reads first; a row that fails is carried, even alone, while the
+// others are read; one that read everything answers nothing left.
 func TestATokenReconciliationCutShortKeepsWhatItDidNotRead(t *testing.T) {
 	t.Parallel()
 
@@ -2246,7 +2245,8 @@ func TestATokenReconciliationCutShortKeepsWhatItDidNotRead(t *testing.T) {
 		t.Errorf("a pass cut as its second row began left %v; want b,c", left)
 	}
 
-	// A ROW THAT RUNS PAST ITS OWN BUDGET goes behind the others.
+	// A ROW THAT RUNS PAST ITS OWN BUDGET is carried, and the others are read in the
+	// same tick: only it is left.
 	r.tokens.mu.Lock()
 	r.tokens.onByID = func(row context.Context, id string) {
 		if id == "a" {
@@ -2254,22 +2254,22 @@ func TestATokenReconciliationCutShortKeepsWhatItDidNotRead(t *testing.T) {
 		}
 	}
 	r.tokens.mu.Unlock()
-	if left := r.srv.reconcileTokens(t.Context(), r.clock.Now(), ids); strings.Join(left, ",") != "b,c,a" {
-		t.Errorf("a pass whose first row ran long left %v; want b,c,a", left)
+	if left := r.srv.reconcileTokens(t.Context(), r.clock.Now(), ids); strings.Join(left, ",") != "a" {
+		t.Errorf("a pass whose first row ran long left %v; want a alone, the others read", left)
 	}
 	// A SLOW ROW IS CARRIED EVEN ALONE: the pass is not done until it is read.
 	if left := r.srv.reconcileTokens(t.Context(), r.clock.Now(), []string{"a"}); strings.Join(left, ",") != "a" {
 		t.Errorf("a pass of one slow row left %v; want it carried", left)
 	}
 
-	// A ROW THAT FAILS AT ONCE IS CARRIED TOO, behind the rows not yet read: a
-	// refusal reads nothing, so the pass is not done.
+	// A ROW THAT FAILS AT ONCE IS CARRIED TOO: a refusal reads nothing, so a ledger
+	// refusing every row leaves every one, and the pass is not done.
 	r.tokens.mu.Lock()
 	r.tokens.onByID = nil
 	r.tokens.readErr = errors.New("ledger busy")
 	r.tokens.mu.Unlock()
-	if left := r.srv.reconcileTokens(t.Context(), r.clock.Now(), ids); strings.Join(left, ",") != "b,c,a" {
-		t.Errorf("a pass whose first row failed at once left %v; want b,c,a", left)
+	if left := r.srv.reconcileTokens(t.Context(), r.clock.Now(), ids); strings.Join(left, ",") != "a,b,c" {
+		t.Errorf("a pass whose rows all failed at once left %v; want a,b,c", left)
 	}
 	r.tokens.mu.Lock()
 	r.tokens.readErr = nil
@@ -2482,7 +2482,7 @@ func TestATokenPassCutShortTooOftenBeginsAgain(t *testing.T) {
 	inflight := []string{"h", "a", "b"}
 	left := []string{"a", "b", "gone"}
 	for cut := 1; cut <= maxCuts; cut++ {
-		if p.after(left, 0) {
+		if p.after(left) {
 			t.Fatal("a pass cut short ended")
 		}
 		got := p.next(inflight, time.Time{})
@@ -2498,7 +2498,7 @@ func TestATokenPassCutShortTooOftenBeginsAgain(t *testing.T) {
 		}
 	}
 
-	if !p.after(nil, 0) || p.underway() || p.read != nil {
+	if !p.after(nil) || p.underway() || p.read != nil {
 		t.Errorf("a pass that ended kept %+v", p)
 	}
 }
