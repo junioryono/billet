@@ -355,9 +355,14 @@
     "reason": "what a home credential may do: mount and write through an access point. Narrowed, a running workspace's next renewal mounts nothing.",
     "remedy": "before applying, start and resume no workspace, suspend every running one (billet workspaces suspend on the control plane), and confirm each one suspended with billet workspaces show, so none has its home mounted while it changes. A suspend that fails leaves its workspace running or needing recovery, its home possibly still mounted; and billet workspaces ls lists only the newest 500 open workspaces, so with more than that open, account for the older ones before applying"
   },
-  "aws_iam_role_policy.control_plane": {
+  "aws_iam_policy.control_plane": {
     "class": "draining",
     "reason": "the control plane's grant to make and prove owners' access points and mint their credentials. Without it every workspace start and renewal waits.",
+    "remedy": "before applying, start and resume no workspace, suspend every running one (billet workspaces suspend on the control plane), and confirm each one suspended with billet workspaces show, so none has its home mounted while it changes. A suspend that fails leaves its workspace running or needing recovery, its home possibly still mounted; and billet workspaces ls lists only the newest 500 open workspaces, so with more than that open, account for the older ones before applying"
+  },
+  "aws_iam_role_policy_attachment.control_plane": {
+    "class": "draining",
+    "reason": "the control plane's homes grant attached to its role. Without it every workspace start and renewal waits.",
     "remedy": "before applying, start and resume no workspace, suspend every running one (billet workspaces suspend on the control plane), and confirm each one suspended with billet workspaces show, so none has its home mounted while it changes. A suspend that fails leaves its workspace running or needing recovery, its home possibly still mounted; and billet workspaces ls lists only the newest 500 open workspaces, so with more than that open, account for the older ones before applying"
   },
   "aws_backup_vault.homes": {

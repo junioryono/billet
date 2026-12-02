@@ -7,7 +7,7 @@ A workspace's agent keeps its configuration and its conversations in its owner's
 - **One access point per owner**, made by the control plane at the owner's first workspace: it forces a uid and gid the ledger allocates (never shared, never freed) and roots the owner at `/homes/<org id>/<user id>`, created 0700. The control plane reads it back and uses it only once it is exactly that, and proves it again at every start.
 - **A deny-only file-system policy**: no access without TLS, without an access point, as root, other than through a mount target, or through EFS's own endpoints. A file system with no policy admits any client that reaches a mount target, so the control plane and `billet check` refuse one.
 - **A credential per workspace, for one access point and an hour**: the control plane assumes the homes client role under a session policy naming that owner's access point alone, and renews it every half hour. The node holds it in memory; the guest never sees it.
-- **The node's tunnel**: the guest mounts its home with its kernel's NFS 4.1 client at its own gateway, where the node carries it over TLS to a mount target under that credential. Measured against a real mount target on 2026-12-02 ([the record](../reference/records/credential-homes.md)): an owner's home mounts 0700 under their uid, and their credential on another owner's access point, a mount naming no access point and a mount without TLS are each refused.
+- **The node's tunnel**: the guest mounts its home with its kernel's NFS 4.1 client at its own gateway, where the node carries it over TLS to a mount target under that credential. The tunnel's measurement against a real mount target, an owner's home mounting 0700 under their uid and their credential on another owner's access point, a mount naming no access point and a mount without TLS each refused, is recorded with the node's half ([#1178](https://github.com/billet-dev/billet/issues/1178)).
 
 ## Setting it up
 
@@ -71,7 +71,9 @@ A workspace is then placed only on a node that says, at registration, that it at
 
 An owner's home outlives the stack: the file system and its policy carry `prevent_destroy`, so Terraform refuses to turn `enable_homes` off while it manages them, and the backup vault cannot be deleted while it holds recovery points. To stop using the homes, in this order:
 
-1. **Suspend every running workspace first**, while the control plane still renews their homes' credentials, and confirm each one suspended (`billet workspaces suspend`, then `billet workspaces show`): a control plane with no EFS homes renews none, and a running workspace would lose its home within the hour.
-2. **Move `server.workspaces.homes` off `efs`** and converge the control plane.
-3. **Take the file system, its policy and the vault out of Terraform's state** (`terraform state rm` on each, under `module.billet.module.homes[0]`), so the apply that turns `enable_homes` off leaves them in place; it removes the mount targets, the security group and the roles.
-4. **Remove the file system, its policy and the vault yourself** when their homes and recovery points are no longer wanted.
+1. **Seal admission on the control plane** with `billet drain` (without `--wait`), so no workspace is created or resumed while the homes are taken away; a suspend still runs.
+2. **Suspend every running workspace**, while the control plane still renews their homes' credentials, and confirm each one suspended (`billet workspaces suspend`, then `billet workspaces show`): a control plane with no EFS homes renews none, and a running workspace would lose its home within the hour.
+3. **Move `server.workspaces.homes` off `efs`** and converge the control plane; if the fleet's node policy is an `iam_policy_json` override pasted from `billet init iam`, generate it again from the changed configuration, so it carries no homes grant.
+4. **Take what the homes keep out of Terraform's state**: the file system, its policy, the vault, and the backup role and its policy, which AWS Backup uses to manage the recovery points the vault keeps (`terraform state rm` on each, under `module.billet.module.homes[0]`). The apply that turns `enable_homes` off then removes the mount targets, the security group, the client role and the control plane's grant, and leaves those in place; read its plan first.
+5. **Reopen admission** with `billet resume`.
+6. **Remove the file system, its policy, the vault and the backup role yourself** when their homes and recovery points are no longer wanted.

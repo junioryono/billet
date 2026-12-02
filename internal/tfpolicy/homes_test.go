@@ -159,16 +159,7 @@ func TestTheHomesModuleKeepsItsGuards(t *testing.T) {
 			t.Fatalf("%s is not closed", header)
 		}
 
-		// WHAT TERRAFORM READS: a guard commented out is no guard.
-		var live []string
-
-		for line := range strings.SplitSeq(s[i:i+j], "\n") {
-			if code, _, _ := strings.Cut(line, "#"); strings.TrimSpace(code) != "" {
-				live = append(live, code)
-			}
-		}
-
-		return strings.Join(live, "\n")
+		return liveHCL(s[i : i+j])
 	}
 
 	if mt := block(`resource "aws_efs_mount_target" "homes" {`); !strings.Contains(mt,
@@ -181,5 +172,47 @@ func TestTheHomesModuleKeepsItsGuards(t *testing.T) {
 		if b := block(header); !strings.Contains(b, "prevent_destroy = true") {
 			t.Errorf("%s carries no prevent_destroy:\n%s", header, b)
 		}
+	}
+}
+
+// liveHCL is what Terraform reads of src: every /* */ span and every # and // comment
+// removed, and blank lines dropped, so a guard commented out in any of HCL's three ways is
+// no guard. The module's strings carry no comment marker.
+func liveHCL(src string) string {
+	for {
+		i := strings.Index(src, "/*")
+		if i < 0 {
+			break
+		}
+
+		j := strings.Index(src[i+2:], "*/")
+		if j < 0 {
+			src = src[:i]
+
+			break
+		}
+
+		src = src[:i] + src[i+2+j+2:]
+	}
+
+	var live []string
+
+	for line := range strings.SplitSeq(src, "\n") {
+		code, _, _ := strings.Cut(line, "#")
+		code, _, _ = strings.Cut(code, "//")
+
+		if strings.TrimSpace(code) != "" {
+			live = append(live, code)
+		}
+	}
+
+	return strings.Join(live, "\n")
+}
+
+// A GUARD COMMENTED OUT IN ANY OF HCL'S WAYS IS NO GUARD.
+func TestLiveHCLDropsEveryCommentStyle(t *testing.T) {
+	src := "a = 1\n# depends_on = [x]\n// prevent_destroy = true\n/* depends_on = [y] */\nb = 2 # c\n"
+	if got := liveHCL(src); got != "a = 1\nb = 2 " {
+		t.Errorf("liveHCL = %q", got)
 	}
 }

@@ -50,10 +50,13 @@ locals {
     "TFREGION", local.region),
   "TFACCOUNT", local.account)
 
+  # THE CLIENT ROLE BY THE ARN ITS OWN RESOURCE ANSWERS, replaced whole and first: a
+  # grant composed from its name could land before that role is made, on whatever role
+  # already had the name.
   control_plane_policy = replace(replace(replace(replace(replace(
     file("${path.module}/policy/control-plane-homes-policy.json"),
+    "arn:TFPARTITION:iam::TFACCOUNT:role/TFCLIENTROLE", aws_iam_role.client.arn),
     "fs-TFFILESYSTEM", aws_efs_file_system.homes.id),
-    "TFCLIENTROLE", local.client_role_name),
     "TFPARTITION", local.partition),
     "TFREGION", local.region),
   "TFACCOUNT", local.account)
@@ -137,6 +140,12 @@ resource "aws_efs_mount_target" "homes" {
       condition     = alltrue([for s in data.aws_subnet.homes : s.vpc_id == var.vpc_id])
       error_message = "subnets must each be in vpc_id, where the homes' security group is."
     }
+
+    # IPV4 TARGETS ONLY, which billet's tunnel dials: an IPv6-only subnet takes none.
+    precondition {
+      condition     = alltrue([for s in data.aws_subnet.homes : !s.ipv6_native])
+      error_message = "subnets must each carry IPv4: an IPv6-only subnet takes no IPv4 mount target."
+    }
   }
 }
 
@@ -191,10 +200,18 @@ resource "aws_iam_role_policy" "client" {
   policy = local.client_policy
 }
 
-resource "aws_iam_role_policy" "control_plane" {
+# A MANAGED POLICY, NOT AN INLINE ONE: the control plane's role on the co-located root
+# carries the fleet's inline policies already, and IAM bounds a role's inline policies
+# together at 10,240 characters, which a full root with this grant inline can pass.
+resource "aws_iam_policy" "control_plane" {
   name   = "${var.name}-control-plane-homes"
-  role   = local.control_plane_role_name
   policy = local.control_plane_policy
+  tags   = local.tags
+}
+
+resource "aws_iam_role_policy_attachment" "control_plane" {
+  role       = local.control_plane_role_name
+  policy_arn = aws_iam_policy.control_plane.arn
 
   # THE ROLE IS IN THIS ACCOUNT AND IS THE ONE ITS ARN NAMES, so the name its ARN ends in
   # names it: a role's name is unique in its account whatever its path, and one in another

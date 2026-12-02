@@ -67,6 +67,14 @@ override_data {
 }
 
 override_resource {
+  target          = aws_iam_role.client
+  override_during = plan
+  values = {
+    arn = "arn:aws:iam::123456789012:role/billet-test-homes-client"
+  }
+}
+
+override_resource {
   target          = aws_security_group.homes
   override_during = plan
   values = {
@@ -207,15 +215,16 @@ run "the_control_plane_makes_access_points_and_mints_and_deletes_nothing" {
   }
 
   assert {
-    condition     = aws_iam_role_policy.control_plane.role == "billet-test-node"
+    condition     = aws_iam_role_policy_attachment.control_plane.role == "billet-test-node"
     error_message = "the homes grant must be the control plane's role's, by the name its ARN ends in past its path"
   }
 
+  # THE CLIENT ROLE BY ITS OWN RESOURCE'S ARN, replaced whole before the other sentinels.
   assert {
-    condition = jsondecode(aws_iam_role_policy.control_plane.policy) == jsondecode(replace(replace(replace(replace(replace(
+    condition = jsondecode(aws_iam_policy.control_plane.policy) == jsondecode(replace(replace(replace(replace(replace(
       file("./modules/homes-efs/policy/control-plane-homes-policy.json"),
+      "arn:TFPARTITION:iam::TFACCOUNT:role/TFCLIENTROLE", "arn:aws:iam::123456789012:role/billet-test-homes-client"),
       "fs-TFFILESYSTEM", "fs-0123456789abcdef0"),
-      "TFCLIENTROLE", "billet-test-homes-client"),
       "TFPARTITION", "aws"),
       "TFREGION", "us-west-2"),
     "TFACCOUNT", "123456789012"))
@@ -223,7 +232,7 @@ run "the_control_plane_makes_access_points_and_mints_and_deletes_nothing" {
   }
 
   assert {
-    condition     = !strcontains(lower(aws_iam_role_policy.control_plane.policy), "delete") && !strcontains(aws_iam_role_policy.control_plane.policy, "TF")
+    condition     = !strcontains(lower(aws_iam_policy.control_plane.policy), "delete") && !strcontains(aws_iam_policy.control_plane.policy, "TF")
     error_message = "the control plane's homes grant must delete nothing, and every sentinel must be substituted"
   }
 }
@@ -313,8 +322,8 @@ run "a_customer_key_narrows_the_backup_roles_kms" {
   }
 }
 
-# A CONTROL PLANE ROLE IN ANOTHER ACCOUNT IS REFUSED, BY THE TRUST AND BY THE GRANT: its
-# name would grant a namesake here, and the client role would trust it.
+# A CONTROL PLANE ROLE IN ANOTHER ACCOUNT IS REFUSED before the client role trusts it; the
+# grant, which needs the client role, is never made.
 run "a_control_plane_role_in_another_account_is_refused" {
   command = plan
 
@@ -322,11 +331,13 @@ run "a_control_plane_role_in_another_account_is_refused" {
     source = "./modules/homes-efs"
   }
 
+  # THE ACCOUNT CHECKS ALONE, as the root relies on them: no lookup by name.
   variables {
-    control_plane_role_arn = "arn:aws:iam::210987654321:role/billet-test-node"
+    control_plane_role_arn    = "arn:aws:iam::210987654321:role/billet-test-node"
+    verify_control_plane_role = false
   }
 
-  expect_failures = [aws_iam_role.client, aws_iam_role_policy.control_plane]
+  expect_failures = [aws_iam_role.client]
 }
 
 # TWO SUBNETS IN ONE ZONE ARE REFUSED BEFORE EITHER MOUNT TARGET IS MADE.
@@ -367,8 +378,8 @@ run "a_subnet_in_another_vpc_is_refused" {
   expect_failures = [aws_efs_mount_target.homes]
 }
 
-# A ROLE UNDER ANOTHER PATH THAN THE ONE NAMED IS REFUSED BY THE TRUST AND THE GRANT: its
-# name would grant the role that exists, which is not the one named.
+# A ROLE UNDER ANOTHER PATH THAN THE ONE NAMED IS REFUSED before the client role trusts it:
+# its name would grant the role that exists, which is not the one named.
 run "a_role_under_another_path_is_refused" {
   command = plan
 
@@ -380,7 +391,7 @@ run "a_role_under_another_path_is_refused" {
     control_plane_role_arn = "arn:aws:iam::123456789012:role/old/billet-test-node"
   }
 
-  expect_failures = [aws_iam_role.client, aws_iam_role_policy.control_plane]
+  expect_failures = [aws_iam_role.client]
 }
 
 # A RANGE WITH NO PREFIX, OR ANY /0, IS REFUSED BY ITS OWN MESSAGE.
@@ -439,4 +450,24 @@ run "a_range_named_twice_is_refused" {
   }
 
   expect_failures = [var.client_cidrs]
+}
+
+# AN IPV6-ONLY SUBNET IS REFUSED BEFORE EITHER MOUNT TARGET IS MADE: it takes no IPv4 one.
+run "an_ipv6_only_subnet_is_refused" {
+  command = plan
+
+  module {
+    source = "./modules/homes-efs"
+  }
+
+  override_data {
+    target = data.aws_subnet.homes["b"]
+    values = {
+      availability_zone_id = "usw2-az2"
+      vpc_id               = "vpc-0123456789abcdef0"
+      ipv6_native          = true
+    }
+  }
+
+  expect_failures = [aws_efs_mount_target.homes]
 }
