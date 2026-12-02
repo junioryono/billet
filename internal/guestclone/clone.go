@@ -986,7 +986,8 @@ func holdsNoRef(ctx context.Context, checkout string) (bool, error) {
 		}
 
 		for _, name := range names {
-			if seen++; seen > maxRefEntries {
+			seen++
+			if seen > maxRefEntries {
 				return false, nil
 			}
 
