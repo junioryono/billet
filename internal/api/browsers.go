@@ -129,8 +129,10 @@ type BrowserSessionResponse struct {
 	// context was deleted before its start restored it) or context_unavailable (its context's
 	// version is kept where this control plane cannot read it).
 	ReleaseReason string `json:"release_reason,omitempty"`
-	// ContextID is the context it started from, Persist whether it saves to it at its
-	// release, and FromVersion the context's version it restored, empty for a fresh profile.
+	// ContextID is the context it starts from, Persist whether it saves to it at its
+	// release, and FromVersion the context's version it starts from, chosen when it was
+	// recorded, empty for a fresh profile: its start restores it, and a start that cannot ends
+	// the session.
 	ContextID   string `json:"context_id,omitempty"`
 	Persist     bool   `json:"persist,omitempty"`
 	FromVersion string `json:"from_version,omitempty"`

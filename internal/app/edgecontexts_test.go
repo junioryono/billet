@@ -2,6 +2,8 @@ package app
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,6 +15,7 @@ import (
 	"github.com/junioryono/billet/internal/application"
 	"github.com/junioryono/billet/internal/browserctl"
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/openapi"
 	"github.com/junioryono/billet/internal/state"
 	"github.com/junioryono/billet/internal/state/ledgertest"
 	"github.com/junioryono/billet/internal/webauth"
@@ -81,6 +84,17 @@ func (e *contextsEdge) send(t *testing.T, app alloc.Application, method, target,
 	rec := httptest.NewRecorder()
 	e.api.ServeHTTP(rec, req)
 
+	// EVERY ANSWER IS THE DOCUMENT'S, as the API's own tests hold theirs.
+	pattern, _, _ := strings.Cut(target, "?")
+	if rest, ok := strings.CutPrefix(pattern, "/api/v1/browser/contexts/"); ok && rest != "" {
+		pattern = "/api/v1/browser/contexts/{id}"
+	}
+
+	if err := openapi.Validate(api.Schema, method, pattern, rec.Code, rec.Body.Bytes()); err != nil {
+		t.Errorf("%s %s answered %d with what the document does not describe: %v\n%s", method, target, rec.Code,
+			err, rec.Body)
+	}
+
 	return rec.Code, rec.Body.String()
 }
 
@@ -128,11 +142,15 @@ func TestAContextsRoutesAreTheLedgersRules(t *testing.T) {
 		"stealth": {`{"external_id": "user-2", "stealth": true}`, api.CodeBadRequest, "stealth is not offered",
 			http.StatusBadRequest},
 		"an identity no browser takes": {`{"external_id": "user-2", "identity": {"nope": 1}}`, api.CodeBadRequest,
-			"", http.StatusBadRequest},
+			"the identity is not one JSON object of a browser's chosen fields", http.StatusBadRequest},
 	} {
 		code, body := e.send(t, e.app, http.MethodPost, "/api/v1/browser/contexts", tc.body)
 		if code != tc.status || !strings.Contains(body, `"code":"`+tc.code+`"`) || !strings.Contains(body, tc.words) {
 			t.Errorf("%s: answered %d %s, want %d %s carrying %q", name, code, body, tc.status, tc.code, tc.words)
+		}
+
+		if strings.Contains(body, "nope") {
+			t.Errorf("%s: the refusal quotes the request: %s", name, body)
 		}
 	}
 
@@ -166,5 +184,35 @@ func TestAContextsRoutesAreTheLedgersRules(t *testing.T) {
 	if code, body := e.send(t, e.app, http.MethodPost, "/api/v1/browser/contexts",
 		`{"external_id": "user-1"}`); code != http.StatusCreated {
 		t.Errorf("a deleted context's external id and place were not freed: %d %s", code, body)
+	}
+}
+
+// A CONTEXT'S REFUSAL OF A START IS THE API'S OWN, from the ledger's and the controller's
+// errors as they come, wrapped or joined with the capacity a start also missed: the wait a
+// save in flight takes is carried whole.
+func TestAContextsStartRefusalIsTheAPIsWord(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		err  error
+		want error
+	}{
+		"contexts not kept": {fmt.Errorf("browserctl: %w", browserctl.ErrContextsNotConfigured),
+			api.ErrContextsNotOffered},
+		"no such context": {fmt.Errorf("alloc: %w", alloc.ErrBrowserContextNotFound), api.ErrNoContext},
+		"its writer holds it": {errors.Join(alloc.ErrNoCapacity, alloc.ErrContextLocked),
+			api.ErrContextLocked},
+	} {
+		if got := startRefusal(tc.err); !errors.Is(got, tc.want) {
+			t.Errorf("%s: startRefusal = %v, want %v", name, got, tc.want)
+		}
+	}
+
+	saving := errors.Join(alloc.ErrNoCapacity,
+		fmt.Errorf("browserctl: %w", &alloc.ContextNotReady{RetryAfter: 3 * time.Second}))
+
+	notReady, ok := errors.AsType[*api.ContextNotReady](startRefusal(saving))
+	if !ok || notReady.RetryAfter != 3*time.Second {
+		t.Errorf("a start mid-save = %+v, want api.ContextNotReady waiting 3s", notReady)
 	}
 }

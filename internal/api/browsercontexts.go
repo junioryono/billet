@@ -27,14 +27,16 @@ type Contexts interface {
 	// a *BrowserRefusal for a request billet does not offer, ErrNoApplication, and an
 	// *application.Exceeded for its contexts quota; any other error is could-not-tell.
 	Create(ctx context.Context, req ContextCreate) (BrowserContextView, error)
-	// Context reads one: ErrNoContext for none.
-	Context(ctx context.Context, id string) (BrowserContextView, error)
+	// Context reads one of an application's: ErrNoContext for none, and for another
+	// application's, told before anything else of it is read.
+	Context(ctx context.Context, applicationID, id string) (BrowserContextView, error)
 	// ByExternalID reads an application's context by its external id: ErrNoContext for
 	// none.
 	ByExternalID(ctx context.Context, applicationID, externalID string) (BrowserContextView, error)
-	// Delete deletes one, shredding its data key: ErrNoContext for none, ErrContextLocked
-	// while a persisting session holds it.
-	Delete(ctx context.Context, id, by string) error
+	// Delete deletes one of an application's, shredding its data key, and answers it as it
+	// stood with its deletion's time: ErrNoContext for none and for another application's,
+	// ErrContextLocked while a persisting session holds it.
+	Delete(ctx context.Context, applicationID, id, by string) (BrowserContextView, error)
 }
 
 // ContextCreate is a context's creation as the API asks it.
@@ -110,8 +112,8 @@ type BrowserContextResponse struct {
 	// fields its READY version's session reported: the guest's word.
 	Identity    map[string]any `json:"identity,omitempty"`
 	GuestReport map[string]any `json:"guest_report,omitempty"`
-	// Chrome is the Chrome build its READY version was saved by, which no later save may
-	// be older than.
+	// Chrome is the Chrome build the browser that saved its READY version reported, the
+	// guest's word, which the control plane pins: no later save is on an older build.
 	Chrome     string `json:"chrome,omitempty"`
 	EgressPool string `json:"egress_pool,omitempty"`
 	Stealth    bool   `json:"stealth"`
@@ -277,26 +279,25 @@ func (a *API) getBrowserContext(w http.ResponseWriter, r *http.Request, g *webau
 }
 
 func (a *API) deleteBrowserContext(w http.ResponseWriter, r *http.Request, g *webauth.Grant) {
-	id := r.PathValue("id")
-
-	v, refused := a.ownContext(r.Context(), g, id)
-	if refused != nil {
-		a.writeRefusal(w, refused)
-
-		return
-	}
-
-	if err := a.contexts.Delete(r.Context(), id, "application "+g.Principal.ApplicationID+" key "+
-		g.Principal.KeyID); err != nil {
+	// THE CONTEXT AS IT STOOD WHERE IT WAS DELETED, and when: what a caller that lost its
+	// answer reads of what it removed. Another application's is none, told by the deletion.
+	v, err := a.contexts.Delete(r.Context(), g.Principal.ApplicationID, r.PathValue("id"),
+		"application "+g.Principal.ApplicationID+" key "+g.Principal.KeyID)
+	if err != nil {
 		a.writeRefusal(w, contextRefusal(err))
 
 		return
 	}
 
-	// THE CONTEXT AS IT STOOD, and when it was deleted: what a caller that lost its answer
-	// reads of what it removed.
+	if v.Context.ApplicationID != g.Principal.ApplicationID {
+		// NEVER ANSWERED: the deletion refuses another application's first.
+		a.writeRefusal(w, refuseContextUnread)
+
+		return
+	}
+
 	out := contextResponse(v)
-	out.DeletedAt = timeStamp(a.now())
+	out.DeletedAt = timeStamp(v.Context.DeletedAt)
 
 	WriteJSON(w, http.StatusOK, out)
 }
@@ -304,7 +305,7 @@ func (a *API) deleteBrowserContext(w http.ResponseWriter, r *http.Request, g *we
 // ownContext is context id when it is g's application's: another application's is one
 // that does not exist.
 func (a *API) ownContext(ctx context.Context, g *webauth.Grant, id string) (BrowserContextView, *Refusal) {
-	v, err := a.contexts.Context(ctx, id)
+	v, err := a.contexts.Context(ctx, g.Principal.ApplicationID, id)
 
 	switch {
 	case errors.Is(err, ErrNoContext):

@@ -911,3 +911,82 @@ func TestALostSaveFailsTheVersionAlreadyBegun(t *testing.T) {
 		t.Errorf("the lost save made ready = %v, want ErrBadTransition", err)
 	}
 }
+
+// A PERSISTING SESSION WHOSE COMPUTE IS PROVED GONE BEFORE ITS SAVE BEGAN LOST IT TOO: it
+// ran, its profile went with its compute, and it says so and persists no more; one whose
+// save was kept says nothing of a loss.
+func TestASessionGoneBeforeItsSaveBeganLostIt(t *testing.T) {
+	a, epoch := newContextAllocator(t, time.Now)
+	g := publishedBrowserGolden(t, a, epoch)
+	app := newApp(t, a)
+	ring, _, keyID := keyed(t, a)
+	c := newContext(t, a, app, "user-1")
+	dk := withDataKey(t, a, ring, keyID, c.ID)
+
+	lost := runningContextSession(t, a, contextSessionRequest(t, a, app, g, c.ID, true))
+	endedSession(t, a, lost)
+
+	if got := sessionOf(t, a, lost.ID); got.Persist || !got.SaveLost() {
+		t.Errorf("a session gone before its save began reads persist %t, %q; want its save lost", got.Persist,
+			got.Detail)
+	}
+
+	kept := runningContextSession(t, a, contextSessionRequest(t, a, app, g, c.ID, true))
+	v := savedVersion(t, a, kept, dk.ID)
+
+	if err := a.MarkContextVersionReady(t.Context(), v.ID, 8192, dk.ID); err != nil {
+		t.Fatalf("MarkContextVersionReady: %v", err)
+	}
+
+	endedSession(t, a, kept)
+
+	if got := sessionOf(t, a, kept.ID); !got.Persist || got.SaveLost() {
+		t.Errorf("a session whose save was kept reads persist %t, %q; want no loss", got.Persist, got.Detail)
+	}
+}
+
+// ANOTHER APPLICATION'S CONTEXT IS NONE TO AN APPLICATION'S READ, told before anything it
+// holds is read; its own is read whole.
+func TestAnApplicationReadsOnlyItsOwnContext(t *testing.T) {
+	a, _ := newContextAllocator(t, time.Now)
+	app, other := newApp(t, a), newApp2(t, a)
+	c := newContext(t, a, app, "user-1")
+
+	if v, err := a.BrowserContextOf(t.Context(), app.ID, c.ID); err != nil || v.Context.ID != c.ID {
+		t.Errorf("an application's read of its own context = %+v, %v", v.Context, err)
+	}
+
+	if _, err := a.BrowserContextOf(t.Context(), other.ID, c.ID); !errors.Is(err, ErrBrowserContextNotFound) {
+		t.Errorf("another application's read of the context = %v, want ErrBrowserContextNotFound", err)
+	}
+
+	if _, err := a.BrowserContextOf(t.Context(), "", c.ID); !errors.Is(err, ErrBrowserContextNotFound) {
+		t.Errorf("a read naming no application = %v, want ErrBrowserContextNotFound", err)
+	}
+}
+
+// AN APPLICATION DELETES ONLY ITS OWN CONTEXT, told in the transaction that deletes, and is
+// answered the context as it stood with the deletion's time.
+func TestAnApplicationDeletesOnlyItsOwnContext(t *testing.T) {
+	a, _ := newContextAllocator(t, time.Now)
+	app, other := newApp(t, a), newApp2(t, a)
+	c := newContext(t, a, app, "user-1")
+
+	if _, err := a.DeleteBrowserContextOf(t.Context(), other.ID, c.ID, "application"); !errors.Is(err,
+		ErrBrowserContextNotFound) {
+		t.Errorf("another application's deletion = %v, want ErrBrowserContextNotFound", err)
+	}
+
+	if v := contextOf(t, a, c.ID); !v.Context.Stands() {
+		t.Fatalf("another application's deletion deleted the context: %+v", v.Context)
+	}
+
+	v, err := a.DeleteBrowserContextOf(t.Context(), app.ID, c.ID, "application")
+	if err != nil || v.Context.ID != c.ID || v.Context.DeletedAt.IsZero() || v.Status != browser.StatusEmpty {
+		t.Fatalf("the application's deletion = %+v, %v; want its context with when it was deleted", v, err)
+	}
+
+	if _, err := a.BrowserContext(t.Context(), c.ID); !errors.Is(err, ErrBrowserContextNotFound) {
+		t.Errorf("the deleted context reads %v, want ErrBrowserContextNotFound", err)
+	}
+}

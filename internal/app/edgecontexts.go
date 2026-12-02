@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 
 	"github.com/junioryono/billet/internal/alloc"
@@ -23,10 +24,10 @@ type edgeContexts struct {
 // contextLedger is what a context's routes read and write of the ledger.
 type contextLedger interface {
 	CreateBrowserContext(ctx context.Context, req alloc.BrowserContextRequest) (browser.Context, error)
-	BrowserContext(ctx context.Context, id string) (alloc.BrowserContextView, error)
+	BrowserContextOf(ctx context.Context, applicationID, id string) (alloc.BrowserContextView, error)
 	BrowserContextByExternalID(ctx context.Context, applicationID, externalID string) (alloc.BrowserContextView,
 		error)
-	DeleteBrowserContext(ctx context.Context, id, by string) error
+	DeleteBrowserContextOf(ctx context.Context, applicationID, id, by string) (alloc.BrowserContextView, error)
 }
 
 var (
@@ -49,16 +50,16 @@ func (e *edgeContexts) Create(ctx context.Context, req api.ContextCreate) (api.B
 		return api.BrowserContextView{}, contextRefusal(err)
 	}
 
-	return contextView(alloc.BrowserContextView{Context: c, Status: browser.StatusEmpty}), nil
+	return contextView(alloc.BrowserContextView{Context: c, Status: browser.StatusEmpty})
 }
 
-func (e *edgeContexts) Context(ctx context.Context, id string) (api.BrowserContextView, error) {
-	v, err := e.a.BrowserContext(ctx, id)
+func (e *edgeContexts) Context(ctx context.Context, applicationID, id string) (api.BrowserContextView, error) {
+	v, err := e.a.BrowserContextOf(ctx, applicationID, id)
 	if err != nil {
 		return api.BrowserContextView{}, contextRefusal(err)
 	}
 
-	return contextView(v), nil
+	return contextView(v)
 }
 
 func (e *edgeContexts) ByExternalID(ctx context.Context, applicationID, externalID string,
@@ -68,15 +69,16 @@ func (e *edgeContexts) ByExternalID(ctx context.Context, applicationID, external
 		return api.BrowserContextView{}, contextRefusal(err)
 	}
 
-	return contextView(v), nil
+	return contextView(v)
 }
 
-func (e *edgeContexts) Delete(ctx context.Context, id, by string) error {
-	if err := e.a.DeleteBrowserContext(ctx, id, by); err != nil {
-		return contextRefusal(err)
+func (e *edgeContexts) Delete(ctx context.Context, applicationID, id, by string) (api.BrowserContextView, error) {
+	v, err := e.a.DeleteBrowserContextOf(ctx, applicationID, id, by)
+	if err != nil {
+		return api.BrowserContextView{}, contextRefusal(err)
 	}
 
-	return nil
+	return contextView(v)
 }
 
 // contextRefusal is a context's refusal in the API's words.
@@ -113,8 +115,9 @@ func contextRefusalWords(err error) string {
 }
 
 // contextView is v with its identity split, as a session's is: the fields its sessions
-// choose, and the guest's own its READY version's session reported.
-func contextView(v alloc.BrowserContextView) api.BrowserContextView {
+// choose, and the guest's own its READY version's session reported. AN IDENTITY THE LEDGER
+// HOLDS THAT DOES NOT DECODE is could-not-tell, never a context answered without it.
+func contextView(v alloc.BrowserContextView) (api.BrowserContextView, error) {
 	out := api.BrowserContextView{Context: v.Context, Ready: v.Ready, Status: v.Status}
 
 	raw := v.Context.Pinned
@@ -123,8 +126,8 @@ func contextView(v alloc.BrowserContextView) api.BrowserContextView {
 	}
 
 	var fields map[string]any
-	if err := json.Unmarshal([]byte(raw), &fields); err != nil {
-		return out
+	if err := json.Unmarshal([]byte(raw), &fields); err != nil || fields == nil {
+		return api.BrowserContextView{}, fmt.Errorf("app: browser context %s's identity does not decode", v.Context.ID)
 	}
 
 	out.Identity = map[string]any{}
@@ -146,5 +149,5 @@ func contextView(v alloc.BrowserContextView) api.BrowserContextView {
 		out.Identity[name] = value
 	}
 
-	return out
+	return out, nil
 }

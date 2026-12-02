@@ -543,13 +543,8 @@ func (a *Allocator) sessionEndedTx(ctx context.Context, q state.WriteOps, c work
 	// A SAVE NOT KEPT BY NOW NEVER WILL BE: its profile went with the compute, and the
 	// session says it was released without it.
 	if s.Persist {
-		failed, err := a.failSaveOfSessionTx(ctx, q, s.ID)
-		if err != nil {
+		if err := a.endPersistingTx(ctx, q, &s); err != nil {
 			return err
-		}
-
-		if failed && s.Detail == "" {
-			s.Detail = browser.SaveLostDetail + saveLostWithCompute
 		}
 	}
 

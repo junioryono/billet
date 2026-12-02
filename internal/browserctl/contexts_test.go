@@ -15,6 +15,7 @@ import (
 	"github.com/junioryono/billet/internal/browser"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/nodeapi"
+	"github.com/junioryono/billet/internal/workspace"
 )
 
 const (
@@ -713,5 +714,102 @@ func TestTheEdgeRecordsAContextsSessionWithoutItsProfiles(t *testing.T) {
 
 	if v := h.view(t); v.Writer == nil || v.Writer.SessionID != s.ID {
 		t.Errorf("the context's writer is %+v, want the session the edge recorded", v.Writer)
+	}
+}
+
+// WHAT A CONFIGURATION NO LONGER OFFERS IS NO FAULT OF THE REQUEST'S: a context pinned to a
+// golden still published, which the configuration offers no more, starts nothing here,
+// answered as no golden rather than as a refusal of what was asked; and a writer that runs
+// refuses a second persisting start as locked, whatever goldens are offered.
+func TestAContextsStartIsNotBlamedForWhatIsNotOffered(t *testing.T) {
+	t.Parallel()
+
+	h := newContextHarness(t)
+
+	s, err := h.c.Start(t.Context(), StartRequest{ApplicationID: h.app.ID, ContextID: h.context.ID, Persist: true})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	h.pass(t)
+
+	if err := h.c.Release(t.Context(), s.ID, browser.ReleaseExplicit, "application"); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+
+	h.pass(t)
+
+	if v := h.view(t); v.Context.PinnedGoldenID != h.golden {
+		t.Fatalf("the context is pinned to %q, want the golden it was saved on", v.Context.PinnedGoldenID)
+	}
+
+	// A NEWER GOLDEN THIS CONFIGURATION OFFERS, AND THE PINNED ONE IT OFFERS NO MORE: its
+	// shape is past the configuration's bound, while it stays published.
+	h.advance(time.Minute)
+	publishOneVCPUGolden(t, h)
+
+	elsewhere, err := NewRequests(h.a, &config.BrowsersConfig{GoldenImages: []string{image}, MaxVCPU: 1,
+		Contexts: &config.BrowserContextsConfig{Store: config.BrowserContextStore{Directory: "/unused"},
+			SaveTimeout: "2m"}})
+	if err != nil {
+		t.Fatalf("NewRequests: %v", err)
+	}
+
+	if _, err := elsewhere.Start(t.Context(), StartRequest{ApplicationID: h.app.ID,
+		ContextID: h.context.ID}); !errors.Is(err, ErrNoGolden) || errors.Is(err, alloc.ErrBrowserRefused) {
+		t.Errorf("a start of a context whose golden is not offered = %v, want ErrNoGolden", err)
+	}
+
+	writer, err := h.c.Start(t.Context(), StartRequest{ApplicationID: h.app.ID, ContextID: h.context.ID,
+		Persist: true})
+	if err != nil {
+		t.Fatalf("Start the writer: %v", err)
+	}
+
+	h.pass(t)
+
+	if _, err := elsewhere.Start(t.Context(), StartRequest{ApplicationID: h.app.ID, ContextID: h.context.ID,
+		Persist: true}); !errors.Is(err, alloc.ErrContextLocked) {
+		t.Errorf("a second persisting start beside writer %s = %v, want ErrContextLocked", writer.ID, err)
+	}
+}
+
+// publishOneVCPUGolden builds and publishes a browser golden of one vCPU, newer than the
+// harness's own, whose fingerprint no host has.
+func publishOneVCPUGolden(t *testing.T, h *contextHarness) {
+	t.Helper()
+
+	g, err := h.c.BuildGolden(t.Context(), image, 1, 4*config.GiB, "test")
+	if err != nil {
+		t.Fatalf("BuildGolden: %v", err)
+	}
+
+	b, err := h.a.WorkspaceCompute(t.Context(), g.BuilderCompute)
+	if err != nil {
+		t.Fatalf("WorkspaceCompute: %v", err)
+	}
+
+	next, err := h.a.MarkComputeLaunching(t.Context(), b.ID, b.Epoch, holder)
+	if err == nil {
+		next, err = h.a.MarkComputeRunning(t.Context(), b.ID, next)
+	}
+
+	if err == nil {
+		err = h.a.RecordGoldenEvidence(t.Context(), b.ID, next, holder, deployment, workspace.GoldenEvidence{
+			Deployment: deployment, Builder: b.ID, Scope: g.Scope, Disk: "golden@g3", Fingerprint: "sha256:other",
+			Record: "sha256:r", State: "sha256:s", Memory: "sha256:m",
+		})
+	}
+
+	if err == nil {
+		err = h.a.MarkComputeGone(t.Context(), b.ID, next, workspace.ProofTeardownStopped, "")
+	}
+
+	if err == nil {
+		err = h.a.PublishGolden(t.Context(), g.ID)
+	}
+
+	if err != nil {
+		t.Fatalf("publish the one-vCPU golden: %v", err)
 	}
 }

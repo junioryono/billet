@@ -14,6 +14,7 @@ import (
 	"github.com/junioryono/billet/internal/api"
 	"github.com/junioryono/billet/internal/application"
 	"github.com/junioryono/billet/internal/browser"
+	"github.com/junioryono/billet/internal/openapi"
 	"github.com/junioryono/billet/internal/webauth"
 )
 
@@ -23,7 +24,9 @@ type fakeContexts struct {
 	contexts map[string]api.BrowserContextView
 	created  []api.ContextCreate
 	deleted  []string
-	err      error
+	// asked is the application each read named.
+	asked []string
+	err   error
 }
 
 func twoApplicationsContexts() *fakeContexts {
@@ -50,10 +53,18 @@ func (f *fakeContexts) Create(_ context.Context, req api.ContextCreate) (api.Bro
 		ExternalID: req.ExternalID, CreatedAt: now}, Status: browser.StatusEmpty}, nil
 }
 
-func (f *fakeContexts) Context(_ context.Context, id string) (api.BrowserContextView, error) {
+func (f *fakeContexts) Context(_ context.Context, applicationID, id string) (api.BrowserContextView, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
+	f.asked = append(f.asked, applicationID)
+
+	if f.err != nil {
+		return api.BrowserContextView{}, f.err
+	}
+
+	// ANOTHER APPLICATION'S IS ANSWERED HERE, as a ledger that did not scope its read would,
+	// so the API's own check is what refuses it.
 	v, ok := f.contexts[id]
 	if !ok {
 		return api.BrowserContextView{}, api.ErrNoContext
@@ -68,6 +79,10 @@ func (f *fakeContexts) ByExternalID(_ context.Context, applicationID, externalID
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
+	if f.err != nil {
+		return api.BrowserContextView{}, f.err
+	}
+
 	for _, v := range f.contexts {
 		if v.Context.ApplicationID == applicationID && v.Context.ExternalID == externalID {
 			return v, nil
@@ -77,17 +92,25 @@ func (f *fakeContexts) ByExternalID(_ context.Context, applicationID, externalID
 	return api.BrowserContextView{}, api.ErrNoContext
 }
 
-func (f *fakeContexts) Delete(_ context.Context, id, _ string) error {
+func (f *fakeContexts) Delete(_ context.Context, applicationID, id, _ string) (api.BrowserContextView, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
+	f.asked = append(f.asked, applicationID)
+
 	if f.err != nil {
-		return f.err
+		return api.BrowserContextView{}, f.err
+	}
+
+	v, ok := f.contexts[id]
+	if !ok || v.Context.ApplicationID != applicationID {
+		return api.BrowserContextView{}, api.ErrNoContext
 	}
 
 	f.deleted = append(f.deleted, id)
+	v.Context.DeletedAt = now
 
-	return nil
+	return v, nil
 }
 
 func contextsAPI(t *testing.T, c api.Contexts) *api.API {
@@ -172,6 +195,17 @@ func TestAnotherApplicationsContextIsNone(t *testing.T) {
 
 	if len(c.deleted) != 0 {
 		t.Errorf("another application's context was deleted: %v", c.deleted)
+	}
+
+	// EACH READ IS SCOPED BY THE KEY'S APPLICATION, so the ledger refuses another's first.
+	for _, asked := range c.asked {
+		if asked != wsID(7) {
+			t.Errorf("a read named application %q, want the key's own", asked)
+		}
+	}
+
+	if len(c.asked) == 0 {
+		t.Error("no read named an application")
 	}
 }
 
@@ -261,6 +295,11 @@ func TestAStartMidSaveIsToldWhenToAskAgain(t *testing.T) {
 	rec := httptest.NewRecorder()
 	a.ServeHTTP(rec, req)
 
+	if err := openapi.Validate(schema(t), http.MethodPost, "/api/v1/browser/sessions", rec.Code,
+		rec.Body.Bytes()); err != nil {
+		t.Errorf("the answer is not the document's: %v", err)
+	}
+
 	if rec.Code != http.StatusConflict || rec.Header().Get("Retry-After") != "2" ||
 		codeOf(t, rec.Body.Bytes()) != api.CodeContextNotReady {
 		t.Errorf("a start mid-save answered %d, Retry-After %q, %s", rec.Code, rec.Header().Get("Retry-After"),
@@ -271,9 +310,6 @@ func TestAStartMidSaveIsToldWhenToAskAgain(t *testing.T) {
 		t.Errorf("the start asked %+v, want its context and persist carried", b.started)
 	}
 
-	if errors.Is(b.err, api.ErrBrowserRefused) {
-		t.Fatal("the fixture's refusal is no context's")
-	}
 }
 
 // A SESSION SAYS WHICH CONTEXT IT STARTED FROM, WHICH VERSION IT RESTORED, AND THAT ITS
@@ -297,5 +333,35 @@ func TestASessionSaysWhatBecameOfItsContext(t *testing.T) {
 
 	if got.ContextID != wsID(30) || got.FromVersion != wsID(32) || got.Persist || !got.SaveLost {
 		t.Errorf("the session reads %+v, want its context, its version, no persisting and its save lost", got)
+	}
+}
+
+// A CONTEXT THAT COULD NOT BE READ OR WRITTEN IS COULD-NOT-TELL, on every route: 503,
+// never a context that does not exist and never one answered.
+func TestAContextThatCannotBeReadIsCouldNotTell(t *testing.T) {
+	t.Parallel()
+
+	g := keyGrant(t, wsID(7), wsID(8), webauth.ScopeBrowserContexts)
+
+	for name, tc := range map[string]struct{ method, pattern, target, body string }{
+		"create": {http.MethodPost, "/api/v1/browser/contexts", "/api/v1/browser/contexts",
+			`{"external_id": "user-2"}`},
+		"find": {http.MethodGet, "/api/v1/browser/contexts", "/api/v1/browser/contexts?external_id=user-1", ""},
+		"get":  {http.MethodGet, "/api/v1/browser/contexts/{id}", "/api/v1/browser/contexts/" + wsID(30), ""},
+		"delete": {http.MethodDelete, "/api/v1/browser/contexts/{id}", "/api/v1/browser/contexts/" + wsID(30),
+			""},
+	} {
+		c := twoApplicationsContexts()
+		c.err = errors.New("the ledger did not answer")
+		a := contextsAPI(t, c)
+
+		code, body := send(t, a, g, tc.method, tc.pattern, tc.target, tc.body)
+		if code != http.StatusServiceUnavailable || codeOf(t, body) != api.CodeUnavailable {
+			t.Errorf("%s: answered %d %s, want 503 unavailable", name, code, body)
+		}
+
+		if strings.Contains(string(body), "ledger") {
+			t.Errorf("%s: the refusal quotes the error: %s", name, body)
+		}
 	}
 }

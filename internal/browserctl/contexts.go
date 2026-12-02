@@ -75,8 +75,9 @@ type Profiles interface {
 	Remove(ctx context.Context, objectKey string) error
 }
 
-// WithProfiles is what carries a context's profiles; without it, a session of a context
-// is refused and a save fails at once.
+// WithProfiles is what carries a context's profiles, which only the controller pushes and
+// saves; without it, a session of a context is still recorded (the edge's requests hold no
+// profiles) and a controller's save fails at once.
 func WithProfiles(p Profiles) Option { return func(o *options) { o.profiles = p } }
 
 // ContextIdentity is the identity a context records as its choices: raw's chosen fields,
@@ -107,13 +108,16 @@ func (r *Requests) contextStart(ctx context.Context, req StartRequest, idle, lif
 	}
 
 	for range startAttempts {
-		view, err := r.alloc.BrowserContext(ctx, req.ContextID)
+		view, err := r.alloc.BrowserContextOf(ctx, req.ApplicationID, req.ContextID)
 		if err != nil {
 			return browser.Session{}, err
 		}
 
-		if view.Context.ApplicationID != req.ApplicationID {
-			return browser.Session{}, alloc.ErrBrowserContextNotFound
+		// A WRITER THAT RUNS REFUSES A SECOND BEFORE ANY GOLDEN IS CHOSEN, so a golden gone
+		// meanwhile does not hide why; the transaction that records a session decides again,
+		// and decides a save in flight.
+		if req.Persist && view.Writer != nil && !view.Writer.Releasing {
+			return browser.Session{}, alloc.ErrContextLocked
 		}
 
 		s, err := r.contextStartOnce(ctx, req, view.Context, idle, lifetime, startWithin)
@@ -152,15 +156,15 @@ func (r *Requests) contextStartOnce(ctx context.Context, req StartRequest, c bro
 		return s, err
 	}
 
-	asked, err := contextChoices(c)
-	if err != nil {
-		return browser.Session{}, err
-	}
-
 	if c.Pinned != "" {
 		if goldens, err = r.notBefore(ctx, goldens, c.PinnedGoldenID); err != nil {
 			return browser.Session{}, err
 		}
+	}
+
+	asked, err := contextChoices(c)
+	if err != nil {
+		return browser.Session{}, err
 	}
 
 	base.Asked, base.Learn = asked, true
@@ -195,8 +199,15 @@ func (r *Requests) contextStartOnce(ctx context.Context, req StartRequest, c bro
 // pinned identity's chosen fields, or the context's own while it has no pin.
 func contextChoices(c browser.Context) (string, error) {
 	if c.Pinned == "" {
-		// AS A SESSION'S OWN IS ASKED: its choices, the defaults filled.
-		return askedIdentity([]byte(c.Chosen))
+		// AS A SESSION'S OWN IS ASKED: its choices, the defaults filled. One the ledger holds
+		// that a browser cannot take is no fault of the request's.
+		asked, err := askedIdentity([]byte(c.Chosen))
+		if err != nil {
+			return "", fmt.Errorf("browserctl: context %s's recorded identity is not one a browser can be given",
+				c.ID)
+		}
+
+		return asked, nil
 	}
 
 	id, err := guestbrowser.DecodeIdentity([]byte(c.Pinned))
@@ -223,6 +234,10 @@ func (r *Requests) notBefore(ctx context.Context, goldens []string, pinned strin
 		return goldens, nil
 	case err != nil:
 		return nil, err
+	case pin.State == workspace.GoldenPublished:
+		// ITS PIN STANDS WHILE ITS GOLDEN IS PUBLISHED, and this configuration offers it no
+		// more: no session of it starts here until one of the two changes.
+		return nil, fmt.Errorf("%w: its context's golden is published and not offered here", ErrNoGolden)
 	}
 
 	var out []string

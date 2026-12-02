@@ -186,6 +186,22 @@ type BrowserContextView struct {
 // BrowserContext reads one context and what its status is made of. A deleted context
 // is ErrBrowserContextNotFound.
 func (a *Allocator) BrowserContext(ctx context.Context, id string) (BrowserContextView, error) {
+	return a.browserContext(ctx, "", id)
+}
+
+// BrowserContextOf reads one of an application's contexts. ANOTHER APPLICATION'S IS NONE,
+// told before anything else of it is read, so no fault reading what it holds answers
+// differently from a context that does not exist.
+func (a *Allocator) BrowserContextOf(ctx context.Context, applicationID, id string) (BrowserContextView, error) {
+	if !edgeSessionID.MatchString(applicationID) {
+		return BrowserContextView{}, ErrBrowserContextNotFound
+	}
+
+	return a.browserContext(ctx, applicationID, id)
+}
+
+// browserContext reads context id, and only of applicationID when it is not empty.
+func (a *Allocator) browserContext(ctx context.Context, applicationID, id string) (BrowserContextView, error) {
 	if !edgeSessionID.MatchString(id) {
 		return BrowserContextView{}, ErrBrowserContextNotFound
 	}
@@ -205,7 +221,7 @@ func (a *Allocator) BrowserContext(ctx context.Context, id string) (BrowserConte
 		}
 
 		c := contextFrom(&row)
-		if !c.Stands() {
+		if !c.Stands() || (applicationID != "" && c.ApplicationID != applicationID) {
 			return ErrBrowserContextNotFound
 		}
 
@@ -431,25 +447,49 @@ const browserContextsDomain = "browser-contexts"
 // again, whatever copy of its objects survives. Its objects are removed afterwards, as
 // housekeeping. A context a persisting session holds is ErrContextLocked.
 func (a *Allocator) DeleteBrowserContext(ctx context.Context, id, by string) error {
+	_, err := a.deleteBrowserContext(ctx, "", id, by)
+
+	return err
+}
+
+// DeleteBrowserContextOf deletes one of an application's contexts, as DeleteBrowserContext
+// does, and answers it as it stood when it was deleted, with the deletion's time. Another
+// application's context is ErrBrowserContextNotFound, told in the transaction that deletes.
+func (a *Allocator) DeleteBrowserContextOf(ctx context.Context, applicationID, id, by string) (
+	BrowserContextView, error,
+) {
+	if !edgeSessionID.MatchString(applicationID) {
+		return BrowserContextView{}, ErrBrowserContextNotFound
+	}
+
+	return a.deleteBrowserContext(ctx, applicationID, id, by)
+}
+
+// deleteBrowserContext deletes context id, and only of applicationID when it is not empty.
+func (a *Allocator) deleteBrowserContext(ctx context.Context, applicationID, id, by string) (
+	BrowserContextView, error,
+) {
 	if !edgeSessionID.MatchString(id) {
-		return ErrBrowserContextNotFound
+		return BrowserContextView{}, ErrBrowserContextNotFound
 	}
 
 	if strings.TrimSpace(by) == "" {
-		return fmt.Errorf("%w: a deletion names who asked", ErrBrowserContextRefused)
+		return BrowserContextView{}, fmt.Errorf("%w: a deletion names who asked", ErrBrowserContextRefused)
 	}
 
-	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+	var out BrowserContextView
+
+	err := a.db.Tx(ctx, func(tx *sql.Tx) error {
 		q := state.WriteQueries(tx)
 
-		c, err := q.ReadBrowserContext(ctx, id)
+		row, err := q.ReadBrowserContext(ctx, id)
 
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
 			return ErrBrowserContextNotFound
 		case err != nil:
 			return fmt.Errorf("alloc: read browser context %s: %w", id, err)
-		case c.DeletedAt != "":
+		case row.DeletedAt != "", applicationID != "" && row.ApplicationID != applicationID:
 			return ErrBrowserContextNotFound
 		}
 
@@ -462,8 +502,18 @@ func (a *Allocator) DeleteBrowserContext(ctx context.Context, id, by string) err
 			return ErrContextLocked
 		}
 
+		// THE CONTEXT AS IT STOOD, read where it is deleted, so nothing saved between a
+		// read and the deletion is answered otherwise.
+		out, err = contextViewTx(ctx, q, contextFrom(&row))
+		if err != nil {
+			return err
+		}
+
+		at := ts(a.now())
+		out.Context.DeletedAt = parseStamp(at)
+
 		if _, err := q.MarkBrowserContextDeleted(ctx, ledgerdb.MarkBrowserContextDeletedParams{
-			DeletedAt: ts(a.now()), DeletedBy: by, ID: id,
+			DeletedAt: at, DeletedBy: by, ID: id,
 		}); err != nil {
 			return fmt.Errorf("alloc: record browser context %s's deletion: %w", id, err)
 		}
@@ -483,6 +533,8 @@ func (a *Allocator) DeleteBrowserContext(ctx context.Context, id, by string) err
 		return a.recordSealingEventTx(ctx, q, SealingEvent{Kind: SealingEventShred, Domain: browserContextsDomain,
 			Owner: id, Actor: by, Detail: detail})
 	})
+
+	return out, err
 }
 
 // deleteApplicationContextsTx deletes every standing context of a removed application
@@ -954,15 +1006,46 @@ func (a *Allocator) ReleasedWithoutSave(ctx context.Context, sessionID, reason s
 
 // failSaveOfSessionTx settles a persisting session's save failed when its compute was
 // proved gone before the save was kept, in the transaction that recorded the proof.
-func (a *Allocator) failSaveOfSessionTx(ctx context.Context, q state.WriteOps, sessionID string) (bool, error) {
-	n, err := q.FailSavingVersionOfSession(ctx, ledgerdb.FailSavingVersionOfSessionParams{
+func (a *Allocator) failSaveOfSessionTx(ctx context.Context, q state.WriteOps, sessionID string) error {
+	if _, err := q.FailSavingVersionOfSession(ctx, ledgerdb.FailSavingVersionOfSessionParams{
 		Reason: saveLostWithCompute, SettledAt: ts(a.now()), SessionID: sessionID,
-	})
-	if err != nil {
-		return false, fmt.Errorf("alloc: fail session %s's save: %w", sessionID, err)
+	}); err != nil {
+		return fmt.Errorf("alloc: fail session %s's save: %w", sessionID, err)
 	}
 
-	return n > 0, nil
+	return nil
+}
+
+// endPersistingTx settles a persisting session whose compute was proved gone: a save it
+// kept stands, and anything else is lost, whether its save had begun or not. A LOSS ENDS
+// ITS PERSISTING and, on a session that ran, says so; one that never started had no
+// profile to lose.
+func (a *Allocator) endPersistingTx(ctx context.Context, q state.WriteOps, s *browser.Session) error {
+	if err := a.failSaveOfSessionTx(ctx, q, s.ID); err != nil {
+		return err
+	}
+
+	v, err := q.ReadBrowserContextVersionOfSession(ctx, s.ID)
+
+	switch {
+	case err == nil && (browser.VersionState(v.State) == browser.VersionReady ||
+		browser.VersionState(v.State) == browser.VersionSuperseded):
+		return nil
+	case err != nil && !errors.Is(err, sql.ErrNoRows):
+		return fmt.Errorf("alloc: read session %s's version: %w", s.ID, err)
+	}
+
+	if _, err := q.EndBrowserSessionPersist(ctx, s.ID); err != nil {
+		return fmt.Errorf("alloc: end session %s's persisting: %w", s.ID, err)
+	}
+
+	s.Persist = false
+
+	if s.Detail == "" && !s.StartedAt.IsZero() {
+		s.Detail = browser.SaveLostDetail + saveLostWithCompute
+	}
+
+	return nil
 }
 
 // saveLostWithCompute is why a save fails whose compute was proved gone before it was kept.

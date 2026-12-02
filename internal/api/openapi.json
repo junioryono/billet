@@ -156,7 +156,7 @@
         "description": "BrowserContextResponse is one context, never its contents.",
         "properties": {
           "chrome": {
-            "description": "Chrome is the Chrome build its READY version was saved by, which no later save may be older than.",
+            "description": "Chrome is the Chrome build the browser that saved its READY version reported, the guest's word, which the control plane pins: no later save is on an older build.",
             "type": "string"
           },
           "created_at": {
@@ -269,7 +269,7 @@
             "type": "string"
           },
           "context_id": {
-            "description": "ContextID is the context it started from, Persist whether it saves to it at its release, and FromVersion the context's version it restored, empty for a fresh profile.",
+            "description": "ContextID is the context it starts from, Persist whether it saves to it at its release, and FromVersion the context's version it starts from, chosen when it was recorded, empty for a fresh profile: its start restores it, and a start that cannot ends the session.",
             "type": "string"
           },
           "created_at": {
