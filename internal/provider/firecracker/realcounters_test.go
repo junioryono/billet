@@ -39,7 +39,10 @@ func TestRealVCPUThreadsCountTheGuestsInstructions(t *testing.T) {
 	}
 	name := provider.InstanceName(env.lease)
 	t.Cleanup(func() {
-		if _, err := p.Destroy(context.WithoutCancel(t.Context()), name); err != nil {
+		ctx, cancel := teardownContext(t)
+		defer cancel()
+
+		if _, err := p.Destroy(ctx, name); err != nil {
 			t.Errorf("cleanup: %v", err)
 		}
 	})

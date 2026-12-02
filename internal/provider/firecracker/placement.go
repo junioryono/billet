@@ -1,6 +1,7 @@
 package firecracker
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -263,12 +264,12 @@ func placePacked(topo topology, vcpus int, taken map[int]bool) []int {
 // claimCPUs takes the host CPUs a guest's placement gives it and records them
 // in the jail, returning the resources with them, or unchanged when the node
 // asks for no placement or the guest does not fit.
-func (p *Provider) claimCPUs(j jail, res resources, vcpus int) (resources, error) {
+func (p *Provider) claimCPUs(ctx context.Context, j jail, res resources, vcpus int) (resources, error) {
 	if p.cfg.CPUPlacement == "" {
 		return res, nil
 	}
 
-	unlock, err := p.lockClaims()
+	unlock, err := p.lockClaims(ctx)
 	if err != nil {
 		return res, err
 	}

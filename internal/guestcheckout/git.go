@@ -18,6 +18,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/junioryono/billet/internal/guestclone"
 )
 
 // Git reports a checkout through git, run as the checkout's owner and never as the
@@ -152,7 +154,8 @@ func (g *Git) Report(ctx context.Context) Report {
 	}
 
 	read := func(repoDir string, exemptLostFound bool) (Report, error) {
-		return (&gitRun{binary: binary, dir: repoDir, owner: owner, configs: configs}).report(ctx, exemptLostFound)
+		return (&gitRun{binary: binary, dir: repoDir, owner: owner, configs: configs, root: repoDir == dir}).report(ctx,
+			exemptLostFound)
 	}
 
 	var rep Report
@@ -367,6 +370,9 @@ type gitRun struct {
 	configs []string
 	// overrides are the filter drivers' empty commands, set once read.
 	overrides []string
+	// root says the repository is the checkout's own, at its root: the one whose branch a
+	// report names (#1037).
+	root bool
 }
 
 // report reads the checkout: its filter drivers, whether its index holds submodules or
@@ -509,12 +515,39 @@ func (r *gitRun) report(ctx context.Context, exemptLostFound bool) (Report, erro
 		return Report{}, err
 	}
 
+	branch := ""
+	if r.root {
+		branch = r.branch(ctx)
+	}
+
 	if uncommitted.count() == 0 && unpushed.count() == 0 {
-		return Report{State: Saved}, nil
+		return Report{State: Saved, Branch: branch}, nil
 	}
 
 	return Report{State: Unsaved, Uncommitted: uncommitted.names, UncommittedMore: uncommitted.more,
-		Unpushed: unpushed.names, UnpushedMore: unpushed.more}, nil
+		Unpushed: unpushed.names, UnpushedMore: unpushed.more, Branch: branch}, nil
+}
+
+// branch is the branch the checkout is on, by its short name, or empty when HEAD is
+// detached, names one git does not take, or cannot be read (#1037): what a conversation
+// this checkout's agent held is resumed on by default. IT DECIDES NOTHING ABOUT A
+// REMOVAL, so a read that fails is no branch claimed, never an unread report.
+func (r *gitRun) branch(ctx context.Context) string {
+	var name []byte
+
+	// ONE LINE, NO NUL: an unborn branch is still its name, and a detached HEAD nothing.
+	if r.records(ctx, false, func(rec []byte) {
+		name = append(name, rec...)
+	}, "branch", "--show-current") != nil {
+		return ""
+	}
+
+	branch := strings.TrimSuffix(string(name), "\n")
+	if guestclone.CheckRef(branch) != nil || guestclone.IsCommit(branch) {
+		return ""
+	}
+
+	return branch
 }
 
 // maxRemotes bounds the remotes one repository may name before it is unread, and

@@ -44,7 +44,10 @@ func TestRealFirecrackerRestoresACapturedMicroVM(t *testing.T) {
 	})
 
 	t.Cleanup(func() {
-		if _, err := golden.Destroy(context.WithoutCancel(t.Context()), goldenName); err != nil {
+		ctx, cancel := teardownContext(t)
+		defer cancel()
+
+		if _, err := golden.Destroy(ctx, goldenName); err != nil {
 			t.Errorf("cleanup the golden: %v", err)
 		}
 	})
@@ -146,7 +149,10 @@ func TestRealFirecrackerRestoresACapturedMicroVM(t *testing.T) {
 	})
 
 	t.Cleanup(func() {
-		if _, err := forks.Destroy(context.WithoutCancel(t.Context()), forkName); err != nil {
+		ctx, cancel := teardownContext(t)
+		defer cancel()
+
+		if _, err := forks.Destroy(ctx, forkName); err != nil {
 			t.Errorf("cleanup the fork: %v", err)
 		}
 	})
@@ -254,7 +260,10 @@ func TestRealFirecrackerRestoresACapturedMicroVM(t *testing.T) {
 	elsewhereName := provider.InstanceName(freshLease(t))
 
 	t.Cleanup(func() {
-		if _, err := forks.Destroy(context.WithoutCancel(t.Context()), elsewhereName); err != nil {
+		ctx, cancel := teardownContext(t)
+		defer cancel()
+
+		if _, err := forks.Destroy(ctx, elsewhereName); err != nil {
 			t.Errorf("cleanup the restore that should have been refused: %v", err)
 		}
 	})
@@ -300,7 +309,10 @@ func TestRealFirecrackerRestoresACapturedMicroVM(t *testing.T) {
 	// disk snapshot and strand the golden too (which a mutation of the owner check
 	// did, on the reference node).
 	t.Cleanup(func() {
-		if _, err := forks.Destroy(context.WithoutCancel(t.Context()), refusedName); err != nil {
+		ctx, cancel := teardownContext(t)
+		defer cancel()
+
+		if _, err := forks.Destroy(ctx, refusedName); err != nil {
 			t.Errorf("cleanup the restore that should have been refused: %v", err)
 		}
 	})
