@@ -71,6 +71,12 @@ func MountHome(home agentauth.GuestHome, target string, owner HomeOwner) error {
 		// agent account's.
 		return makeAgentDirs(target, cephType, owner, true)
 	case agentauth.HomeKindNFS:
+		// ITS SERVER IS ITS GATEWAY, which the node fills when it pushes the home: one
+		// without is a home no guest could reach.
+		if !home.NFS.Server.Is4() {
+			return errors.New("agentguest: an nfs home names no server")
+		}
+
 		if err := MountNFS(*home.NFS, target); err != nil && !errors.Is(err, ErrMounted) {
 			return err
 		}
