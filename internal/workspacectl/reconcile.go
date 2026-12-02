@@ -968,13 +968,13 @@ func homeBackend(deliveries nodeapi.WorkspaceDeliveries) string {
 // cannot resume it (#1037): one in a home other than the one the conversation is kept in,
 // since the deployment's homes changed since the create, or through a process older than
 // ResumeWire, which starts its agent on a conversation of its own or clones it no
-// checkout. A start no host was handed is
-// ended, saying why, before anything is fetched or minted for it. One a host already
-// took went to a process that could be told, since this check comes before every send,
-// so the process there now replaced it, and may hold a home key the start was given that
-// it cannot revoke: the start is held, never stopped through that process, until one
-// that can be told registers. A suspended workspace's resume restores an agent already
-// running, and is asked nothing here.
+// checkout. A start no host was handed is ended, saying why, before anything is fetched
+// or minted for it. One a host already took is held, never stopped: its process may be
+// one that replaced the one it went to and cannot revoke a home key the start was given,
+// or its home may be one this controller no longer knows how to let go of. It is held
+// until a process that can be told registers and the deployment gives that home again. A
+// suspended workspace's resume restores an agent already running, and is asked nothing
+// here.
 func (c *Controller) resumeOnlyWhereTold(ctx context.Context, ws workspace.Workspace, cmp workspace.Compute) (
 	bool, error,
 ) {
@@ -998,11 +998,11 @@ func (c *Controller) resumeOnlyWhereTold(ctx context.Context, ws workspace.Works
 	if why == nil {
 		target, ok := c.wire.WorkspaceTargetOf(cmp.Node)
 
-		// A HOST WITH NO PROCESS REGISTERED holds a start it took, since nothing else may end
-		// it meanwhile, and the next process to register is judged when it does; one no host
-		// took is sent nothing anyway.
+		// A HOST WITH NO PROCESS REGISTERED holds the start, taken or not, since nothing else
+		// may end it meanwhile (a narrowed network would end it for good while it cannot be
+		// sent), and the next process to register is judged when it does.
 		if !ok {
-			return cmp.Phase != workspace.PhasePlaced, nil
+			return true, nil
 		}
 
 		if target.Wire >= ResumeWire {

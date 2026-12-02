@@ -34,6 +34,8 @@ type renamedAccess struct {
 	mints map[string]int
 	// refuse is GitHub refusing the owner a token.
 	refuse bool
+	// clock is the controller's, which a token minted here lasts an hour on.
+	clock *tokenClock
 }
 
 func (r *renamedAccess) Mint(ctx context.Context, ws workspace.Workspace) (github.RepositoryToken, error) {
@@ -42,11 +44,15 @@ func (r *renamedAccess) Mint(ctx context.Context, ws workspace.Workspace) (githu
 		r.mints = map[string]int{}
 	}
 	r.mints[ws.ID]++
-	refuse := r.refuse
+	refuse, clock := r.refuse, r.clock
 	r.mu.Unlock()
 
 	if refuse {
 		return github.RepositoryToken{}, github.ErrNoWriteAccess
+	}
+
+	if clock != nil {
+		return github.NewRepositoryToken(grantedToken, clock.now().Add(time.Hour), ws.RepositoryID, ws.Repository), nil
 	}
 
 	return r.grantedAccess.Mint(ctx, ws)
@@ -103,6 +109,11 @@ func conversationControllerOf(t *testing.T, access *renamedAccess) (*workspacect
 	t.Helper()
 
 	clock := &tokenClock{t: time.Date(2026, 12, 2, 9, 0, 0, 0, time.UTC)}
+
+	access.mu.Lock()
+	access.clock = clock
+	access.mu.Unlock()
+
 	cfg := &config.WorkspacesConfig{GoldenImages: []string{"img"},
 		Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{}}},
 		Homes: &config.HomesConfig{Backend: config.HomesEFS, EFS: &config.EFSHomesConfig{Region: fakeEFSRegion,
@@ -283,9 +294,13 @@ func TestAResumeIsTheAskersOwnConversationInItsOwnRepository(t *testing.T) {
 	// CLONED, AT THE REF IT WAS CREATED ON, BESIDE ITS TOKEN: the conversation goes on in its
 	// repository.
 	if got := lastStart(t, wire, nodeapi.CommandWorkspaceLaunch); got.Clone == nil || got.Clone.Ref != resumed.Ref ||
-		resumed.Ref == "" || !got.Deliveries.Has(nodeapi.DeliveryRepositoryToken) {
-		t.Fatalf("the resume's start carried clone %+v (ref %q) and a token %t; want its ref cloned beside one",
-			got.Clone, resumed.Ref, got.Deliveries.Has(nodeapi.DeliveryRepositoryToken))
+		resumed.Ref == "" {
+		t.Fatalf("the resume's start carried clone %+v; want its ref %q cloned", got.Clone, resumed.Ref)
+	}
+
+	if tokens := wire.tokensSent(nodeapi.CommandWorkspaceLaunch); len(tokens) == 0 ||
+		tokens[len(tokens)-1] != grantedToken {
+		t.Fatal("the resume's start carried no repository token beside its clone")
 	}
 
 	// HELD TO ResumeWire AT ITS DISPATCH, whatever its body says: a process that registered
@@ -582,6 +597,126 @@ func TestAResumeWithoutATokenIsNeverStarted(t *testing.T) {
 	}
 }
 
+// A PLACED RESUME WHOSE HOST HAS NO PROCESS IS HELD, NOT ENDED (#1037): the deployment's
+// network narrowed meanwhile, which would end it for good while it cannot be sent; once a
+// process registers it is judged, and goes ahead when the network allows it again.
+func TestAPlacedResumeWaitsForItsHostsProcess(t *testing.T) {
+	t.Parallel()
+
+	ctl, a, wire, cfg := conversationControllerOf(t, &renamedAccess{})
+	ctx := t.Context()
+
+	first := createdWorkspace(t, ctl, a, "first")
+	passes(t, ctl, 2)
+	removeWorkspace(t, ctl, a, first.ID)
+
+	wire.mu.Lock()
+	wire.offline = map[string]bool{ctlNode: true}
+	wire.mu.Unlock()
+
+	resumed, err := ctl.Create(ctx, workspacectl.CreateRequest{Owner: "octocat", Name: "resumed", By: "octocat",
+		GoldenID: first.GoldenID, OwnerID: provedOctocat.User, Resume: first.Conversation, Ref: "main"})
+	if err != nil {
+		t.Fatalf("Create resuming: %v", err)
+	}
+
+	allow := cfg.Network.Egress
+	cfg.Network.Egress = nil
+
+	passes(t, ctl, 2)
+
+	if got, err := a.WorkspaceCompute(ctx, resumed.CurrentCompute); err != nil || got.Phase != workspace.PhasePlaced {
+		t.Fatalf("the placed resume's compute is %s (%q, %v), want it held placed", got.Phase, got.Detail, err)
+	}
+
+	cfg.Network.Egress = allow
+
+	wire.mu.Lock()
+	wire.offline = nil
+	wire.mu.Unlock()
+
+	passes(t, ctl, 2)
+
+	if row := workspaceRow(t, a, resumed.ID); row.State != workspace.StateRunning {
+		t.Fatalf("the resume is %s once its host's process registered, want running", row.State)
+	}
+}
+
+// A TAKEN RESUME GITHUB THEN REFUSES A TOKEN IS STOPPED, ONLY THROUGH A PROCESS THAT CAN BE
+// TOLD (#1037): its launch's answer lost, its token due again and refused, it is stopped
+// through a process at ResumeWire, which can let go of what it was given, and never sent
+// again; at a process older than that, the hold comes first and nothing is stopped.
+func TestATakenResumeRefusedATokenIsStoppedOnlyWhereItCanBe(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name  string
+		wire  int
+		stops int
+	}{
+		{"at ResumeWire", nodeapi.Version, 1},
+		{"older", nodeapi.VersionWorkspaceClone - 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			access := &renamedAccess{}
+			ctl, a, wire := conversationController(t, access)
+			ctx := t.Context()
+
+			first := createdWorkspace(t, ctl, a, "first")
+			passes(t, ctl, 2)
+			removeWorkspace(t, ctl, a, first.ID)
+
+			wire.mu.Lock()
+			wire.loseLaunch = true
+			wire.mu.Unlock()
+
+			taken, err := ctl.Create(ctx, workspacectl.CreateRequest{Owner: "octocat", Name: "taken", By: "octocat",
+				GoldenID: first.GoldenID, OwnerID: provedOctocat.User, Resume: first.Conversation, Ref: "main"})
+			if err != nil {
+				t.Fatalf("Create resuming: %v", err)
+			}
+
+			passes(t, ctl, 1)
+
+			if got, err := a.WorkspaceCompute(ctx, taken.CurrentCompute); err != nil ||
+				got.Phase != workspace.PhaseLaunching {
+				t.Fatalf("the taken resume's compute is %s (%v), want launching", got.Phase, err)
+			}
+
+			minted := access.minted(taken.ID)
+
+			access.mu.Lock()
+			access.refuse = true
+			access.mu.Unlock()
+
+			wire.mu.Lock()
+			wire.wires = map[string]int{ctlNode: tc.wire}
+			wire.mu.Unlock()
+
+			access.clock.advance(2 * time.Hour)
+
+			stops := wire.count(nodeapi.CommandWorkspaceDestroy)
+			launches := wire.count(nodeapi.CommandWorkspaceLaunch)
+
+			passes(t, ctl, 1)
+
+			if tc.stops > 0 && access.minted(taken.ID) == minted {
+				t.Fatal("the taken resume's token was never asked for again, so its refusal decided nothing")
+			}
+
+			if got := wire.count(nodeapi.CommandWorkspaceDestroy) - stops; got != tc.stops {
+				t.Fatalf("the taken resume was stopped %d times, want %d", got, tc.stops)
+			}
+
+			if got := wire.count(nodeapi.CommandWorkspaceLaunch); got != launches {
+				t.Fatalf("the taken resume was sent again (%d launches)", got-launches)
+			}
+		})
+	}
+}
+
 // A RESUMED START OUTSTANDING UNDER A CONTROLLER WITH NO WORKSPACES CONFIGURATION (#1037):
 // one no host took is ended, saying its home is not given, and one a host took is held,
 // never stopped; the controller settles both and never fails for want of a home.
@@ -611,16 +746,15 @@ func TestAResumedStartUnderNoConfigurationIsSettled(t *testing.T) {
 		return ws
 	}
 
-	settle := func() {
-		for range 2 {
-			if err := unconfigured.Pass(ctx); err != nil {
-				t.Logf("the pass reported: %v", err)
-			}
+	placed := resume("placed")
+
+	// THE PLACED START'S PASS SAYS WHY IT ENDED IT; THE TAKEN ONE'S, BELOW, SAYS NOTHING, so a
+	// pass that failed before it reached the start is never taken for a hold.
+	for range 2 {
+		if err := unconfigured.Pass(ctx); err != nil && !strings.Contains(err.Error(), "gives its workspaces none") {
+			t.Fatalf("the unconfigured pass over a placed resume failed otherwise: %v", err)
 		}
 	}
-
-	placed := resume("placed")
-	settle()
 
 	if cmp, err := a.WorkspaceCompute(ctx, placed.CurrentCompute); err != nil || cmp.Phase != workspace.PhaseRefused ||
 		!strings.Contains(cmp.Detail, "gives its workspaces none") {
@@ -649,7 +783,11 @@ func TestAResumedStartUnderNoConfigurationIsSettled(t *testing.T) {
 	stops := wire.count(nodeapi.CommandWorkspaceDestroy)
 	launches := wire.count(nodeapi.CommandWorkspaceLaunch)
 
-	settle()
+	for range 2 {
+		if err := unconfigured.Pass(ctx); err != nil {
+			t.Fatalf("the unconfigured pass over a taken resume failed: %v", err)
+		}
+	}
 
 	if got := wire.count(nodeapi.CommandWorkspaceDestroy) + wire.count(nodeapi.CommandWorkspaceLaunch); got !=
 		stops+launches {

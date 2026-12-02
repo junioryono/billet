@@ -164,8 +164,9 @@ type Controller struct {
 	homeStartSpent time.Duration
 	homeRenewSpent time.Duration
 	startHomes     map[string]startHomeMade
-	// heldResumes are the starts resuming a conversation held for their host's older
-	// process, each said once (#1037).
+	// heldResumes are the starts resuming a conversation a host took and that are held,
+	// for a process that cannot be told or a home the deployment no longer gives, each
+	// said once (#1037).
 	heldResumes    map[string]bool
 	startHomeRetry map[string]startRetry
 	// cloneAsked is when each running compute's host was last asked what became of its
@@ -338,7 +339,6 @@ func HomeIdentity(backend, region, fileSystem string) string {
 	return backend
 }
 
-// configuredHome is the home the deployment gives its workspaces now, empty for none.
 // homesOf is the homes cfg gives, none for a controller with no workspaces
 // configuration, which settles what is outstanding and starts nothing.
 func homesOf(cfg *config.WorkspacesConfig) *config.HomesConfig {
@@ -349,6 +349,7 @@ func homesOf(cfg *config.WorkspacesConfig) *config.HomesConfig {
 	return cfg.Homes
 }
 
+// configuredHome is the home the deployment gives its workspaces now, empty for none.
 func configuredHome(h *config.HomesConfig) string {
 	switch {
 	case h == nil:

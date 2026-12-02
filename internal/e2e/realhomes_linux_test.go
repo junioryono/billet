@@ -779,6 +779,10 @@ func holdTerminal(t *testing.T, p provider.Provider, instance string, hold time.
 type keys struct {
 	typed chan []byte
 
+	// reading is held by one hold's Read at a time, from its first check to its return, so
+	// a chunk an ended hold took is in pending before the next hold looks.
+	reading sync.Mutex
+
 	// pending is what a hold took after it ended, for the next.
 	mu      sync.Mutex
 	pending [][]byte
@@ -825,6 +829,9 @@ type heldKeys struct {
 }
 
 func (h *heldKeys) Read(p []byte) (int, error) {
+	h.keys.reading.Lock()
+	defer h.keys.reading.Unlock()
+
 	// A READ BEGUN ONCE THE HOLD ENDED takes nothing, and one begun before takes first what
 	// an ended hold left.
 	select {
