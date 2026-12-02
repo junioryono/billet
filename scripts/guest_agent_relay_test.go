@@ -83,6 +83,7 @@ func TestTheBuildCachesNameTheRelayOnlyWhenItServes(t *testing.T) {
 				"buildkit_cache_mount_limit_bytes=1073741824",
 				"guest_caches=go,bazel,git",
 				"GUEST_BILLET=" + shellQuote(billet),
+				"JOB_BILLET=" + shellQuote(billet),
 				"BAZELRC_FILE=" + shellQuote(bazelrc),
 				"GITCONFIG_FILE=" + shellQuote(gitconfig),
 				"docker_gateway=172.17.0.1",

@@ -132,7 +132,7 @@ func TestTheReceiversUnitIsWaitedForAndSharesTheGuestsMounts(t *testing.T) {
 	unit, _, _ := strings.Cut(rest, "\nUNIT\n")
 
 	for _, want := range []string{"Type=notify", "NotifyAccess=main", "Restart=always",
-		"ExecStart=/opt/billet/bin/billet guest secrets serve"} {
+		"ExecStart=/usr/libexec/billet/billet guest secrets serve"} {
 		if !strings.Contains(unit, "\n"+want+"\n") {
 			t.Errorf("the receiver's unit lacks %s:\n%s", want, unit)
 		}
@@ -150,7 +150,7 @@ func TestTheReceiversUnitIsWaitedForAndSharesTheGuestsMounts(t *testing.T) {
 	}
 
 	if !strings.Contains(string(raw),
-		"ExecStart=/opt/billet/bin/billet guest attach-serve --dir /run/billet/checkout --secrets /run/billet/secrets") {
+		"ExecStart=/usr/libexec/billet/billet guest attach-serve --dir /run/billet/checkout --secrets /run/billet/secrets") {
 		t.Error("a workspace's terminal is not given the secrets' store")
 	}
 }
