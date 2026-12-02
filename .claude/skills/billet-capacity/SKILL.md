@@ -87,6 +87,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **A failed workspace start is answered nothing started only on the checkout's proof that no guest was ever given it (#976).**
 - **An application's browser session is a workspace compute of kind `browser_session`, admitted against its application's quotas in the transaction that records it, and ended only by its compute's proof; time only asks (#1022).**
 - **A workspace's VMM is started with its repository token, given the next before the last expires, and loses it on GitHub's refusal or as soon as it is not its running workspace's current VMM (#1001).**
+- **A removal its owner asked without discard is carried out only by its node, once the guest, its checkout frozen, reports it saved, with the VMM signalled while the freeze holds; anything else refuses it and the workspace runs on (#1039).**
 
 Measured facts for this area, dated: [references/measured-facts.md](references/measured-facts.md).
 

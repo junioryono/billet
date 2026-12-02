@@ -23,6 +23,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **Untrusted work needs a real boundary and a network of its own, and each backend answers differently.**
 - **A guest's network policy is keyed by its interface and its own resolver socket, never by anything it wrote.**
 - **A workspace is reached only by a socket the node makes inside its namespace, to a preview port, and the host proves both refusals before the VMM starts (#510).**
+- **A workspace's checkout is read by git as its owner, never root, running nothing its repository configures, and only the node's provider may freeze it (#1039).**
 - **A guest reaches its storage network only by a mark its own rules set and the role's guard admits, and only a listed guest has one (#513).**
 - **A Bedrock role is assumed with an external id billet derives from the deployment and the owner, never one the caller chose (#513).**
 - **A registration proves who you are; only a command proves what you may do.**

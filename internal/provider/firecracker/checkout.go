@@ -67,13 +67,17 @@ func (p *Provider) DestroySaved(ctx context.Context, instance string) (provider.
 
 	guarded := false
 
+	var sent, answered time.Time
+
 	err := p.destroyGuardedBy(ctx, instance, func(j jail) (time.Time, error) {
 		guarded = true
 
-		stream, sent, err := p.askFrozen(ctx, j)
+		stream, asked, err := p.askFrozen(ctx, j)
 		if err != nil {
 			return time.Time{}, err
 		}
+
+		sent, answered = asked, time.Now()
 
 		// LATE IS UNREAD: the guest lets go of its freeze FreezeBound after it froze, and a
 		// signal sent after that could follow a write.
@@ -100,6 +104,12 @@ func (p *Provider) DestroySaved(ctx context.Context, instance string) (provider.
 		return provider.TeardownRequested, fmt.Errorf("firecracker: %s: %w: no microVM of this deployment's was "+
 			"there to ask", instance, provider.ErrCheckoutUnread)
 	default:
+		// HOW LONG THE CHECKOUT WAS FROZEN BEFORE ITS VMM WAS GONE, the measurement the
+		// freeze's bounds are sized from.
+		p.log.Info("stopped a workspace's VMM on its saved checkout", "instance", instance,
+			"answered_after", answered.Sub(sent).Round(time.Millisecond),
+			"stopped_after", time.Since(sent).Round(time.Millisecond))
+
 		return provider.TeardownStopped, nil
 	}
 }
