@@ -191,6 +191,13 @@ func (a *Allocator) createWorkspaceTx(ctx context.Context, tx *sql.Tx, req Creat
 				ErrWorkspaceRefused, golden.ID, golden.State)
 		}
 
+		// A WORKSPACE ONLY FROM A REPOSITORY'S GOLDEN, by its kind: a browser golden is no
+		// repository's, whatever its scope says (#1022).
+		if golden.Kind != workspace.GoldenRepository {
+			return fmt.Errorf("%w: golden %s is a %s golden, and a workspace starts only from a repository's",
+				ErrWorkspaceRefused, golden.ID, golden.Kind)
+		}
+
 		// THE GOLDEN'S SCOPE IS ITS REPOSITORY, and a workspace of another repository
 		// would start from data it was never admitted for (ADR-017). BY ID AS WELL AS
 		// BY NAME: a repository renamed and its name given to another is the case the
@@ -716,7 +723,8 @@ func (a *Allocator) MarkComputeRefused(ctx context.Context, id string, epoch int
 			return err
 		}
 
-		if goldenAbsent && c.GoldenID != "" && c.Kind == workspace.KindWorkspace {
+		if goldenAbsent && c.GoldenID != "" &&
+			(c.Kind == workspace.KindWorkspace || c.Kind == workspace.KindBrowserSession) {
 			if err := q.UpsertGoldenCopy(ctx, ledgerdb.UpsertGoldenCopyParams{
 				GoldenID: c.GoldenID, Node: c.Node, State: string(workspace.CopyRemoved), UpdatedAt: ts(a.now()),
 			}); err != nil {
@@ -823,6 +831,11 @@ func operatorMayAssertTx(ctx context.Context, q state.ReadOps, node string) erro
 // a suspension completes, a deletion finishes, and a golden whose builder never
 // reported evidence fails.
 func (a *Allocator) afterComputeEndedTx(ctx context.Context, q state.WriteOps, c workspace.Compute) error {
+	// A BROWSER SESSION ENDS WITH ITS COMPUTE'S PROOF, and is no workspace's (#1022).
+	if c.Kind == workspace.KindBrowserSession {
+		return a.sessionEndedTx(ctx, q, c)
+	}
+
 	if c.Kind == workspace.KindGoldenBuild {
 		golden, err := readGoldenTx(ctx, q, c.GoldenID)
 		if errors.Is(err, ErrGoldenNotFound) {
@@ -1684,6 +1697,26 @@ func (a *Allocator) SetWorkspaceTokenRefusal(ctx context.Context, id string, why
 	})
 }
 
+// SetWorkspaceSecretsRefusal records why a workspace's running VMM holds none of its
+// secrets (#1008), or clears it with the zero refusal once a set is applied: an
+// observation, as the token's refusal is, which moves no epoch and writes nothing the
+// ledger already holds. A reason outside the closed set is refused.
+func (a *Allocator) SetWorkspaceSecretsRefusal(ctx context.Context, id string, why workspace.SecretsRefusal) error {
+	if why != "" && !why.Valid() {
+		return errors.New("alloc: a workspace's secrets refusal is one of its closed reasons, and this is none")
+	}
+
+	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+		if _, err := state.WriteQueries(tx).SetWorkspaceSecretsRefusal(ctx, ledgerdb.SetWorkspaceSecretsRefusalParams{
+			ID: id, SecretsRefusal: string(why),
+		}); err != nil {
+			return fmt.Errorf("alloc: record why workspace %s holds none of its secrets: %w", id, err)
+		}
+
+		return nil
+	})
+}
+
 // IdleWorkspace is a running workspace nothing has been seen to use.
 type IdleWorkspace struct {
 	ID, Owner, Organisation, Repository, Name string
@@ -2116,7 +2149,8 @@ func workspaceFrom(r ledgerdb.Workspace) workspace.Workspace {
 		ForkView: r.ForkView, Branch: r.Branch, Recovery: r.Recovery, LastActivityAt: r.LastActivityAt,
 		IdleWarnedAt: r.IdleWarnedAt, CreatedBy: r.CreatedBy, CreatedAt: r.CreatedAt,
 		UpdatedAt: r.UpdatedAt, DestroyedAt: r.DestroyedAt,
-		TokenRefusal: workspace.TokenRefusal(r.TokenRefusal),
+		TokenRefusal:   workspace.TokenRefusal(r.TokenRefusal),
+		SecretsRefusal: workspace.SecretsRefusal(r.SecretsRefusal),
 	}
 }
 

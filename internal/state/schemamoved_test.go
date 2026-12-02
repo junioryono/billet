@@ -13,7 +13,30 @@ import (
 )
 
 // newestMigration is the version rewindNewest takes back off a ledger.
-const newestMigration = 98
+const newestMigration = 101
+
+// undoBrowserSessions is what migration 101 added, taken back with its record: its
+// table, with its indexes, and the columns it put on goldens and nodes.
+var undoBrowserSessions = []string{
+	`DROP TABLE browser_sessions`,
+	`ALTER TABLE goldens DROP COLUMN kind`,
+	`ALTER TABLE nodes DROP COLUMN runs_browsers`,
+	`DELETE FROM schema_migrations WHERE version = 101`,
+}
+
+// undoWorkspaceSecretsRefusal is what migration 100 added, taken back with its record.
+var undoWorkspaceSecretsRefusal = []string{
+	`ALTER TABLE workspaces DROP COLUMN secrets_refusal`,
+	`DELETE FROM schema_migrations WHERE version = 100`,
+}
+
+// undoWorkspaceSecretSources is what migration 99 added, taken back with its record:
+// its table, with its index, and the index it put on migration 95's table.
+var undoWorkspaceSecretSources = []string{
+	`DROP TABLE workspace_secret_sources`,
+	`DROP INDEX workspace_secrets_source_idx`,
+	`DELETE FROM schema_migrations WHERE version = 99`,
+}
 
 // undoApplications is what migration 98 added, taken back with its record. Dropping
 // a table drops its indexes.
@@ -198,7 +221,7 @@ func rewindNewest(t *testing.T, db *DB) {
 	}
 
 	if err := db.Tx(t.Context(), func(tx *sql.Tx) error {
-		for _, stmt := range undoApplications {
+		for _, stmt := range undoBrowserSessions {
 			if _, err := tx.ExecContext(t.Context(), stmt); err != nil {
 				return fmt.Errorf("%s: %w", stmt, err)
 			}
@@ -225,7 +248,7 @@ func ledgerAt78(t *testing.T) string {
 	rewindNewest(t, db)
 
 	if err := db.Tx(t.Context(), func(tx *sql.Tx) error {
-		for _, stmt := range append(slices.Concat(undoWorkspaceTokenRefusal, undoWorkspaceDestroyProofs, undoWorkspaceSecrets, undoWorkspaceSuspends, undoEdgeGitHubLinks, undoEdgeTokens, undoWorkspaceNetwork, undoSealing, undoNodeMemoryGuard, undoWorkspaceOwnerIDs, undoEdgeSessions, undoWorkspaces, undoStrandedRecoveries, undoJobStranded, undoJobDestinationOpenings, undoNodeCacheStores, undoJobHistoryNode, undoPoolClearance),
+		for _, stmt := range append(slices.Concat(undoWorkspaceSecretsRefusal, undoWorkspaceSecretSources, undoApplications, undoWorkspaceTokenRefusal, undoWorkspaceDestroyProofs, undoWorkspaceSecrets, undoWorkspaceSuspends, undoEdgeGitHubLinks, undoEdgeTokens, undoWorkspaceNetwork, undoSealing, undoNodeMemoryGuard, undoWorkspaceOwnerIDs, undoEdgeSessions, undoWorkspaces, undoStrandedRecoveries, undoJobStranded, undoJobDestinationOpenings, undoNodeCacheStores, undoJobHistoryNode, undoPoolClearance),
 			`ALTER TABLE pool_orders DROP COLUMN release_contradicted`,
 			`ALTER TABLE pool_orders DROP COLUMN release_reason`,
 			`ALTER TABLE pool_orders DROP COLUMN release_requested_at`,
@@ -256,6 +279,101 @@ func ledgerAt78(t *testing.T) string {
 	}
 
 	return dir
+}
+
+// AN OPEN THROUGH A VERSION STOPS THERE, and the next open applies what is left
+// and says so (#1130). The ledger it leaves records exactly the versions up to
+// the bound, so a later open's report is {bound, newest}.
+func TestAnOpenThroughAVersionStopsThere(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	behind := LatestSchemaVersion() - 1
+
+	db, err := Open(t.Context(), dir, WithSchemaThrough(behind))
+	if err != nil {
+		t.Fatalf("Open through version %d: %v", behind, err)
+	}
+
+	applied, err := readAppliedMigrations(t.Context(), ReadQueries(db.Reader()))
+	if err != nil {
+		t.Fatalf("read schema_migrations: %v", err)
+	}
+
+	if moved, ok := errors.AsType[*SchemaMoved](db.UnclaimedMove()); !ok || moved.From != 0 || moved.To != behind {
+		t.Errorf("the open through %d reports %v, want {0, %d}", behind, db.UnclaimedMove(), behind)
+	}
+
+	if err := db.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	if len(applied) != behind {
+		t.Errorf("the open through %d recorded %d migrations", behind, len(applied))
+	}
+
+	for v := 1; v <= behind; v++ {
+		if _, ok := applied[v]; !ok {
+			t.Errorf("migration %d is not recorded", v)
+		}
+	}
+
+	if _, ok := applied[behind+1]; ok {
+		t.Errorf("migration %d was applied past the bound", behind+1)
+	}
+
+	again, err := Open(t.Context(), dir)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+
+	t.Cleanup(func() { _ = again.Close() })
+
+	moved, ok := errors.AsType[*SchemaMoved](again.UnclaimedMove())
+	if !ok || moved.From != behind || moved.To != LatestSchemaVersion() || moved.Unknown {
+		t.Errorf("the open after one through %d reports %v, want {%d, %d}", behind, again.UnclaimedMove(),
+			behind, LatestSchemaVersion())
+	}
+}
+
+// AND A BOUNDED OPEN STILL VERIFIES WHAT IT FINDS: a ledger past the bound whose
+// newest migration was recorded with other SQL is refused, as an open without
+// the bound refuses it.
+func TestAnOpenThroughAVersionVerifiesWhatIsPastIt(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	latest := LatestSchemaVersion()
+
+	db, err := Open(t.Context(), dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	if err := db.Tx(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `UPDATE schema_migrations SET checksum = 'edited' WHERE version = ?`,
+			latest)
+
+		return err
+	}); err != nil {
+		t.Fatalf("record migration %d with other SQL: %v", latest, err)
+	}
+
+	if err := db.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	bounded, err := Open(t.Context(), dir, WithSchemaThrough(latest-1))
+	if err == nil {
+		_ = bounded.Close()
+
+		t.Fatalf("an open through %d accepted a ledger whose migration %d was recorded with other SQL",
+			latest-1, latest)
+	}
+
+	if !strings.Contains(err.Error(), "applied with different SQL") {
+		t.Fatalf("the bounded open's refusal = %v, want the checksum's", err)
+	}
 }
 
 // rewoundLedger is a SQLite ledger in a fresh directory, migrated and then one

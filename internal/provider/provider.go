@@ -264,6 +264,11 @@ type Instance struct {
 	// which runner it is.
 	Name string
 
+	// Secrets is what became of the set of secrets a workspace's launch handed its
+	// guest (#1008); the zero value for a launch that carried none, or whose guest holds
+	// it.
+	Secrets SecretsOutcome
+
 	// Running reports whether the instance is still executing.
 	//
 	// The difference between "this job is in progress" and "this job is over and

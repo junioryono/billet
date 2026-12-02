@@ -97,7 +97,7 @@ is_replay_input() {
 		internal/awsquota/* | internal/awss3/* | internal/awssig/* | internal/awsssm/* | internal/awssts/* | internal/config/* | \
 		internal/deploymentid/* | internal/dispatch/* | internal/durablefile/* | \
 		internal/endpoint/* | internal/fakeactions/* | internal/flightrecorder/* | internal/github/* | internal/guestassets/* | \
-		internal/guestattach/* | internal/guestbrowser/* | internal/guesthold/* | internal/guestreport/* | internal/joblog/* | internal/peercred/* | internal/relay/* | \
+		internal/browser/* | internal/browserctl/* | internal/guestattach/* | internal/guestbrowser/* | internal/guesthold/* | internal/guestreport/* | internal/joblog/* | internal/peercred/* | internal/relay/* | \
 		internal/awsidentity/* | internal/containerimage/* | internal/egress/* | internal/hostauthority/* | internal/hostsource/* | internal/imageaccept/* | internal/jobtrace/* | internal/lifeops/* | \
 		internal/importcheck/* | internal/lease/* | internal/macoslimit/* | internal/metrics/* | internal/notices/* | \
 		internal/node/* | internal/nodeapi/* | internal/nodeclient/* | internal/nodeending/* | internal/nodeplane/* | \
@@ -107,7 +107,7 @@ is_replay_input() {
 		internal/thinpool/* | internal/thinroot/* | \
 		internal/tokenbroker/* | internal/usage/* | internal/version/* | internal/wallmeter/* | internal/wirecert/* | internal/wireshare/* | \
 		internal/workspace/* | internal/workspacectl/* | internal/thinpool/* | internal/thinroot/* | internal/workspacenet/* | \
-		internal/sealing/* | internal/workspacesecret/* | internal/deployarchive/*) return 0 ;;
+		internal/sealing/* | internal/workspacesecret/* | internal/onepassword/* | internal/guestsecrets/* | internal/deployarchive/*) return 0 ;;
 	# internal/lifeops embeds the units and plists, so the harness builds deploy.
 	deploy/*) return 0 ;;
 	# And the EC2 provider builds the top of scripts/, for the AMI's build it

@@ -1,0 +1,21 @@
+-- migration 100: workspace_secrets_refusal
+--
+-- WHY A RUNNING WORKSPACE HOLDS NONE OF ITS SECRETS (#1008, ADR-043). A workspace's
+-- secrets reach its guest's receiver beside its repository token; a guest whose golden
+-- was built from an image that predates the receiver is given none, and a union the
+-- rules refuse whole is delivered as the empty set. Either way the workspace runs, and
+-- its owner's application finds a variable or a file missing; secrets_refusal says why,
+-- so the owner and an operator can see it rather than guess.
+--
+-- It holds a closed reason code (workspace.SecretsRefusal: golden_predates,
+-- refused_whole) and NEVER A VALUE OR A NAME: what a workspace receives is the audit's
+-- to record, by name, and values live only in the controller's memory and the guest's.
+-- Empty is no refusal: a set was applied, none was sent yet, or a row from before this
+-- migration. It is written only when it changes, and moves no epoch.
+--
+-- Everything between the markers below is PUBLISHED BYTES; the prose is not.
+-- Reformat one tab and every ledger that applied this migration refuses to open.
+
+-- +billet:statement
+ALTER TABLE workspaces ADD COLUMN secrets_refusal TEXT NOT NULL DEFAULT ''
+-- +billet:end

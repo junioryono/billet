@@ -1552,6 +1552,7 @@ func (p *Plane) register(
 		capability := negotiatedWorkspaces(req.Workspaces, negotiated)
 		reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = capability.Runs, capability.Builds, capability.Store
 		reg.SuspendsWorkspaces = capability.Suspends
+		reg.RunsBrowsers = capability.Browsers
 
 		var err error
 

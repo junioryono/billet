@@ -94,8 +94,18 @@ const ClockTolerance = time.Second
 // BarrierRevision is what the barrier this guest runs proves, carried in every proof: a
 // golden runs the barrier of the billet it was captured with, in its memory, so a node
 // tells a barrier that proves less than it requires (MinBarrierRevision) only by what
-// the guest says. Raised whenever the barrier comes to prove more.
-const BarrierRevision = 1
+// the guest says. Raised whenever the barrier comes to prove more, or the guest's billet
+// comes to do more a node must know of before it is released: 2, its receiver of a
+// workspace's secrets (ReceivesSecrets).
+const BarrierRevision = 2
+
+// SecretsRevision is the first revision whose guest starts the receiver of a workspace's
+// secrets at the end of its barrier, before it answers its proof (#1008).
+const SecretsRevision = 2
+
+// ReceivesSecrets reports whether a fork whose barrier ran revision runs the receiver of
+// a workspace's secrets.
+func ReceivesSecrets(revision int) bool { return revision >= SecretsRevision }
 
 // MinBarrierRevision is the least a node accepts: a fork whose barrier proves less is
 // refused for good (RefusedUnsupported), and its golden must be captured again.
@@ -272,42 +282,50 @@ func AwaitHeld(stream io.Reader) error {
 // (ErrReleasedUnproved), which no node did before reading a proof; anything else
 // unreadable is asked again by the caller, since it proves nothing either way.
 func ProveUnique(stream io.ReadWriter, now func() time.Time) (Identity, error) {
+	id, _, err := ProveUniqueRevision(stream, now)
+
+	return id, err
+}
+
+// ProveUniqueRevision is ProveUnique, answering also the revision of the barrier the
+// fork ran, which says what else its billet does (ReceivesSecrets).
+func ProveUniqueRevision(stream io.ReadWriter, now func() time.Time) (Identity, int, error) {
 	r := bufio.NewReader(stream)
 
 	first, err := ReadLine(r)
 	if err != nil {
-		return Identity{}, fmt.Errorf("guesthold: read %q: %w", Held, err)
+		return Identity{}, 0, fmt.Errorf("guesthold: read %q: %w", Held, err)
 	}
 
 	if err := refusalIn(first); err != nil {
-		return Identity{}, err
+		return Identity{}, 0, err
 	}
 
 	switch {
 	case first == Released:
-		return Identity{}, ErrReleasedUnproved
+		return Identity{}, 0, ErrReleasedUnproved
 	case first != Held:
-		return Identity{}, fmt.Errorf("%w: expected %q", ErrNotHeld, Held)
+		return Identity{}, 0, fmt.Errorf("%w: expected %q", ErrNotHeld, Held)
 	}
 
 	if _, err := io.WriteString(stream, Unique+" "+strconv.FormatInt(now().UnixNano(), 10)+"\n"); err != nil {
-		return Identity{}, fmt.Errorf("guesthold: write %q: %w", Unique, err)
+		return Identity{}, 0, fmt.Errorf("guesthold: write %q: %w", Unique, err)
 	}
 
 	answer, err := ReadLine(r)
 	if err != nil {
-		return Identity{}, fmt.Errorf("guesthold: read the fork's proof: %w", err)
+		return Identity{}, 0, fmt.Errorf("guesthold: read the fork's proof: %w", err)
 	}
 
 	if err := refusalIn(answer); err != nil {
-		return Identity{}, err
+		return Identity{}, 0, err
 	}
 
 	word, rest, _ := strings.Cut(answer, " ")
 
 	switch {
 	case answer == Released:
-		return Identity{}, ErrReleasedUnproved
+		return Identity{}, 0, ErrReleasedUnproved
 	case word == Unique:
 		// A BARRIER THAT PROVES LESS THAN THIS NODE REQUIRES is not one, whatever else the
 		// proof says: the golden runs the barrier of the billet that captured it, which
@@ -315,31 +333,31 @@ func ProveUnique(stream io.ReadWriter, now func() time.Time) (Identity, error) {
 		// revision cannot be read is not a proof, and is asked again.
 		digests, revision, named := strings.Cut(rest, " barrier ")
 		if !named {
-			return Identity{}, refusalOf(ErrNotUnique, RefusedUnsupported)
+			return Identity{}, 0, refusalOf(ErrNotUnique, RefusedUnsupported)
 		}
 
 		n, err := strconv.Atoi(revision)
 		if err != nil {
-			return Identity{}, fmt.Errorf("%w: a barrier's revision that is not a number", ErrNotHeld)
+			return Identity{}, 0, fmt.Errorf("%w: a barrier's revision that is not a number", ErrNotHeld)
 		}
 
 		if n < MinBarrierRevision {
-			return Identity{}, refusalOf(ErrNotUnique, RefusedUnsupported)
+			return Identity{}, 0, refusalOf(ErrNotUnique, RefusedUnsupported)
 		}
 
 		id, err := ParseIdentity(digests)
 		if err != nil {
-			return Identity{}, fmt.Errorf("%w: %w", ErrNotHeld, err)
+			return Identity{}, 0, fmt.Errorf("%w: %w", ErrNotHeld, err)
 		}
 
 		if err := judgeClock(r, stream, now); err != nil {
-			return Identity{}, err
+			return Identity{}, 0, err
 		}
 
-		return id, nil
+		return id, n, nil
 	default:
 		// NEVER QUOTED: the line is the guest's.
-		return Identity{}, fmt.Errorf("%w: expected %q or %q", ErrNotHeld, Unique, NotUnique)
+		return Identity{}, 0, fmt.Errorf("%w: expected %q or %q", ErrNotHeld, Unique, NotUnique)
 	}
 }
 

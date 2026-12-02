@@ -202,6 +202,9 @@ type Provider struct {
 	// holdDialer reaches a guest's hold for a test; nil is the guest's own vsock
 	// (dialHold).
 	holdDialer func(ctx context.Context, instance string) (io.ReadWriteCloser, error)
+	// secretsDialer reaches a guest's secrets' receiver for a test; nil is the guest's
+	// own vsock (dialReceiver).
+	secretsDialer func(ctx context.Context, instance string) (io.ReadWriteCloser, error)
 	// holdBound, proveBound and releaseBound bound waiting for a guest at its hold
 	// (holdTimeout, proveTimeout, releaseTimeout); a test shortens them.
 	holdBound, proveBound, releaseBound time.Duration

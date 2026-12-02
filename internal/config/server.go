@@ -303,6 +303,9 @@ type ServerConfig struct {
 	// Workspaces runs workspaces and goldens (ADR-017). Absent, this control plane
 	// runs neither. See workspaces.go.
 	Workspaces *WorkspacesConfig `yaml:"workspaces,omitempty"`
+	// Browsers runs application browser sessions and builds their goldens (#1022).
+	// Absent, this control plane starts none. See browsers.go.
+	Browsers *BrowsersConfig `yaml:"browsers,omitempty"`
 
 	// AgentAuth is how the control plane obtains a workspace agent's model
 	// credentials for a user without a subscription login (#513). Nil obtains none.

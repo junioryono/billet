@@ -345,6 +345,25 @@ server:
   #       allow: [registry.npmjs.org, "*.pypi.org"]
   #     preview_ports: [3000]
 
+  # APPLICATION BROWSER SESSIONS (#1022): an application's run of a browser, a fork
+  # of a browser golden in a network namespace of its own, started from a fresh
+  # profile and destroyed after each run, its capacity charged until its VMM is
+  # proved gone. Absent, this control plane starts none. A browser golden boots only
+  # an image named here (`billet workspaces goldens build --browser`), at most
+  # max_vcpu and max_memory. A session's release is asked after idle_timeout without
+  # activity, after lifetime at all, or when its start is not proved by
+  # start_timeout; a request may ask up to max_idle_timeout and max_lifetime. Time
+  # only asks: the session ends when its VMM is proved gone. Each at least 30s.
+  # browsers:
+  #   golden_images: [chrome@verified]
+  #   max_vcpu: 2
+  #   max_memory: 4GiB
+  #   idle_timeout: 5m
+  #   max_idle_timeout: 30m
+  #   lifetime: 1h
+  #   max_lifetime: 24h
+  #   start_timeout: 3m
+
   # A workspace agent's Bedrock credential, for an owner who brings no
   # subscription login (#513): the control plane assumes the role the owner names,
   # for an hour at most, with an external id billet derives from the deployment

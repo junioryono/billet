@@ -52,6 +52,11 @@ type WorkspaceResponse struct {
 	// fails: GitHub refused its owner, or nothing can prove them (#1001). Empty when none
 	// was refused.
 	TokenRefusal string `json:"token_refusal"`
+	// SecretsRefusal says why its running VMM holds none of its secrets, so its
+	// application finds them missing: its golden predates the receiver, naming the golden
+	// to rebuild, or together they are past what a workspace receives (#1008). Empty when
+	// a set was applied or none was sent.
+	SecretsRefusal string `json:"secrets_refusal"`
 	// IdleWarnedAt is when its owner was warned it had been idle; a suspension is
 	// recommended, and nothing is stopped.
 	IdleWarnedAt string `json:"idle_warned_at"`

@@ -26,6 +26,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **Three open modes, and what each may do.**
 - **An open's own startup budget is a deadline, and a caller can tell it from its own.**
 - **Only `ledgertest`'s template build may stretch an open's startup budget (`WithStartupBudget`).**
+- **A test that needs a ledger behind the binary seeds one with `ledgertest.DirOneBehind`, never an empty directory (#1130).**
 - **The integrity scan has its own bound, the startup budget pauses for it, and systemd is asked for the time a cold one takes.**
 - **Unreachability is a property of the ERROR, never of the step that produced it, and its rule is MEASURED.**
 - **`OpenPostgresCompletion` writes one row and is not a control plane.**
@@ -57,6 +58,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **`job_history.run_attempt` (migration 71) is a job's run attempt, zero being not recorded and never a first attempt.**
 - **The ledger is not authoritative for cache generation pointers.**
 - **Migration 90 carries sealing: a registry of key ids, each owner's wrapped data key, and the audit record, never a key (#1024).**
+- **Migration 101 carries browser sessions: a session beside its compute, the identity its start sends, and a golden's kind (#1022).**
 
 Measured facts for this area, dated: [references/measured-facts.md](references/measured-facts.md).
 

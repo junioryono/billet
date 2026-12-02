@@ -190,3 +190,105 @@ SELECT id, at, kind, scope_kind, scope_id, secret_id, target_kind, name, actor, 
        AND scope_id = CAST(@scope_id AS TEXT))
  ORDER BY at DESC, id DESC
  LIMIT CAST(@max_rows AS BIGINT);
+
+-- Workspace secrets' outside sources (migration 99, #1008): a scope's service-account
+-- token, sealed, which no statement that resolves a workspace's secrets reads.
+
+-- name: InsertWorkspaceSecretSource :exec
+-- One source, its token sealed under the scope's data key, never synced yet.
+INSERT INTO workspace_secret_sources (id, scope_kind, scope_id, kind, name, data_key_id, sealed_token,
+                                      token_version, sync_state, created_by, created_at)
+VALUES (@id, @scope_kind, @scope_id, @kind, @name, @data_key_id, @sealed_token, 1, 'never', @created_by,
+        @created_at);
+
+-- name: FindWorkspaceSecretSource :one
+-- The standing source of one name at one scope. sql.ErrNoRows is none.
+SELECT id
+  FROM workspace_secret_sources
+ WHERE scope_kind = @scope_kind AND scope_id = @scope_id AND name = @name AND removed_at = '';
+
+-- name: ReadWorkspaceSecretSource :one
+-- One source by its id, removed or not, with its sealed token.
+SELECT id, scope_kind, scope_id, kind, name, data_key_id, sealed_token, token_version, revision, sync_state,
+       sync_reason, synced_at, created_by, created_at, removed_by, removed_at
+  FROM workspace_secret_sources
+ WHERE id = @id;
+
+-- name: ListWorkspaceSecretSources :many
+-- The standing sources, without their tokens, bounded. An empty @scope_kind lists
+-- every scope.
+SELECT id, scope_kind, scope_id, kind, name, token_version, revision, sync_state, sync_reason, synced_at,
+       created_by, created_at
+  FROM workspace_secret_sources
+ WHERE removed_at = ''
+   AND (CAST(@scope_kind AS TEXT) = '' OR (scope_kind = CAST(@scope_kind AS TEXT)
+        AND scope_id = CAST(@scope_id AS TEXT)))
+ ORDER BY scope_kind, scope_id, name
+ LIMIT CAST(@max_rows AS BIGINT);
+
+-- name: RemoveWorkspaceSecretSource :execrows
+-- Removes a source, once, and erases its sealed token from the ledger.
+UPDATE workspace_secret_sources
+   SET sealed_token = '', removed_by = CAST(@removed_by AS TEXT), removed_at = CAST(@removed_at AS TEXT)
+ WHERE id = @id AND removed_at = '';
+
+-- name: CountSourceDeclarations :one
+-- How many standing declarations name a source.
+SELECT CAST(COUNT(*) AS BIGINT) AS declarations
+  FROM workspace_secrets
+ WHERE source_id = @source_id AND removed_at = '';
+
+-- name: BumpWorkspaceSecretSource :execrows
+-- Takes a standing source's revision one further: the standing declarations naming
+-- it changed.
+UPDATE workspace_secret_sources
+   SET revision = revision + 1
+ WHERE id = @id AND removed_at = '';
+
+-- name: ListSourceDeclarations :many
+-- A source's standing declarations without their values, what a sync reads for and
+-- is recorded against, bounded.
+SELECT id, scope_kind, scope_id, source, target_kind, name, reference, version, data_key_id, value_state
+  FROM workspace_secrets
+ WHERE source_id = @source_id AND removed_at = ''
+ ORDER BY target_kind, name
+ LIMIT CAST(@max_rows AS BIGINT);
+
+-- name: ReadWorkspaceSecretSealed :one
+-- One standing declaration's sealed value, at the version it holds: what a sync
+-- compares what it read against, one value at a time.
+SELECT version, data_key_id, sealed, value_state
+  FROM workspace_secrets
+ WHERE id = @id AND removed_at = '';
+
+-- name: SetWorkspaceSecretSourceSync :execrows
+-- Records how a standing source's sync ended, once, over the revision it read: the
+-- count says whether the source was still at @revision.
+UPDATE workspace_secret_sources
+   SET sync_state = CAST(@sync_state AS TEXT), sync_reason = CAST(@sync_reason AS TEXT),
+       synced_at = CAST(@synced_at AS TEXT), revision = revision + 1
+ WHERE id = @id AND removed_at = '' AND revision = CAST(@revision AS BIGINT);
+
+-- name: StaleSourceDeclarations :execrows
+-- A source's current values, kept and reported stale: a sync that could not read them
+-- removes nothing.
+UPDATE workspace_secrets
+   SET value_state = 'stale', stale_reason = CAST(@stale_reason AS TEXT), updated_at = CAST(@updated_at AS TEXT)
+ WHERE source_id = @source_id AND removed_at = '' AND value_state = 'current' AND source = 'reference'
+   AND scope_kind = CAST(@scope_kind AS TEXT) AND scope_id = CAST(@scope_id AS TEXT);
+
+-- name: MarkWorkspaceSecretCurrent :execrows
+-- A value a sync read again unchanged, current once more, at the version it was read
+-- against.
+UPDATE workspace_secrets
+   SET value_state = 'current', stale_reason = '', updated_at = CAST(@updated_at AS TEXT)
+ WHERE id = @id AND removed_at = '' AND version = CAST(@version AS BIGINT)
+   AND value_state IN ('current', 'stale');
+
+-- name: SetWorkspaceSecretSourceToken :execrows
+-- Replaces a standing source's sealed token, once: the count says whether it was
+-- still at @prior_version.
+UPDATE workspace_secret_sources
+   SET data_key_id = CAST(@data_key_id AS TEXT), sealed_token = CAST(@sealed_token AS TEXT),
+       token_version = CAST(@token_version AS BIGINT), revision = revision + 1
+ WHERE id = @id AND removed_at = '' AND token_version = CAST(@prior_version AS BIGINT);

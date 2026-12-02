@@ -331,6 +331,15 @@ type ReadOps interface {
 		arg ledgerdb.ListWorkspaceSecretsParams) ([]ledgerdb.ListWorkspaceSecretsRow, error)
 	ReadWorkspaceSecret(ctx context.Context, id string) (ledgerdb.ReadWorkspaceSecretRow, error)
 	ReadWorkspaceSecretAndReach(ctx context.Context, id string) ([]ledgerdb.ReadWorkspaceSecretAndReachRow, error)
+	// Workspace secrets' outside sources (migration 99, #1008).
+	FindWorkspaceSecretSource(ctx context.Context, arg ledgerdb.FindWorkspaceSecretSourceParams) (string, error)
+	ReadWorkspaceSecretSource(ctx context.Context, id string) (ledgerdb.WorkspaceSecretSource, error)
+	ListWorkspaceSecretSources(ctx context.Context,
+		arg ledgerdb.ListWorkspaceSecretSourcesParams) ([]ledgerdb.ListWorkspaceSecretSourcesRow, error)
+	CountSourceDeclarations(ctx context.Context, sourceID string) (int64, error)
+	ReadWorkspaceSecretSealed(ctx context.Context, id string) (ledgerdb.ReadWorkspaceSecretSealedRow, error)
+	ListSourceDeclarations(ctx context.Context,
+		arg ledgerdb.ListSourceDeclarationsParams) ([]ledgerdb.ListSourceDeclarationsRow, error)
 	ResolveWorkspaceSecrets(ctx context.Context,
 		arg ledgerdb.ResolveWorkspaceSecretsParams) ([]ledgerdb.ResolveWorkspaceSecretsRow, error)
 	ReadSealedWorkspaceSecrets(ctx context.Context,
@@ -355,6 +364,14 @@ type ReadOps interface {
 		arg ledgerdb.ListApplicationKeysEndedSinceParams) ([]ledgerdb.ListApplicationKeysEndedSinceRow, error)
 	ListApplicationEvents(ctx context.Context,
 		arg ledgerdb.ListApplicationEventsParams) ([]ledgerdb.ApplicationEvent, error)
+	// Browser sessions (migration 101, #1022).
+	ReadBrowserSession(ctx context.Context, id string) (ledgerdb.BrowserSession, error)
+	ReadBrowserSessionOfCompute(ctx context.Context, computeID string) (ledgerdb.BrowserSession, error)
+	ListOpenBrowserSessions(ctx context.Context) ([]ledgerdb.BrowserSession, error)
+	ListBrowserSessions(ctx context.Context, arg ledgerdb.ListBrowserSessionsParams) ([]ledgerdb.BrowserSession, error)
+	CountOpenBrowserSessionsOfApplication(ctx context.Context, applicationID string) (int64, error)
+	ListBrowserSessionStartsSince(ctx context.Context, arg ledgerdb.ListBrowserSessionStartsSinceParams) ([]string,
+		error)
 }
 
 // WriteOps is ReadOps plus every generated query that mutates.
@@ -586,6 +603,7 @@ type WriteOps interface {
 	RecordNodeWorkspaceCapability(ctx context.Context, arg ledgerdb.RecordNodeWorkspaceCapabilityParams) error
 	RecordWorkspaceActivity(ctx context.Context, arg ledgerdb.RecordWorkspaceActivityParams) (int64, error)
 	SetWorkspaceTokenRefusal(ctx context.Context, arg ledgerdb.SetWorkspaceTokenRefusalParams) (int64, error)
+	SetWorkspaceSecretsRefusal(ctx context.Context, arg ledgerdb.SetWorkspaceSecretsRefusalParams) (int64, error)
 	RequestWorkspace(ctx context.Context, arg ledgerdb.RequestWorkspaceParams) (int64, error)
 	SetGoldenState(ctx context.Context, arg ledgerdb.SetGoldenStateParams) (int64, error)
 	SetWorkspaceComputePhase(ctx context.Context, arg ledgerdb.SetWorkspaceComputePhaseParams) (int64, error)
@@ -606,6 +624,14 @@ type WriteOps interface {
 	DeleteWorkspaceSecretRepositories(ctx context.Context, secretID string) error
 	InsertWorkspaceSecret(ctx context.Context, arg ledgerdb.InsertWorkspaceSecretParams) error
 	InsertWorkspaceSecretEvent(ctx context.Context, arg ledgerdb.InsertWorkspaceSecretEventParams) error
+	// Workspace secrets' outside sources (migration 99, #1008).
+	InsertWorkspaceSecretSource(ctx context.Context, arg ledgerdb.InsertWorkspaceSecretSourceParams) error
+	RemoveWorkspaceSecretSource(ctx context.Context, arg ledgerdb.RemoveWorkspaceSecretSourceParams) (int64, error)
+	SetWorkspaceSecretSourceSync(ctx context.Context, arg ledgerdb.SetWorkspaceSecretSourceSyncParams) (int64, error)
+	StaleSourceDeclarations(ctx context.Context, arg ledgerdb.StaleSourceDeclarationsParams) (int64, error)
+	MarkWorkspaceSecretCurrent(ctx context.Context, arg ledgerdb.MarkWorkspaceSecretCurrentParams) (int64, error)
+	SetWorkspaceSecretSourceToken(ctx context.Context, arg ledgerdb.SetWorkspaceSecretSourceTokenParams) (int64, error)
+	BumpWorkspaceSecretSource(ctx context.Context, id string) (int64, error)
 	InsertWorkspaceSecretRepositories(ctx context.Context, arg ledgerdb.InsertWorkspaceSecretRepositoriesParams) error
 	RemoveWorkspaceSecret(ctx context.Context, arg ledgerdb.RemoveWorkspaceSecretParams) (int64, error)
 	SetWorkspaceSecretPolicy(ctx context.Context, arg ledgerdb.SetWorkspaceSecretPolicyParams) (int64, error)
@@ -623,6 +649,10 @@ type WriteOps interface {
 	TouchApplicationKey(ctx context.Context, arg ledgerdb.TouchApplicationKeyParams) (int64, error)
 	DeleteApplicationKeysBefore(ctx context.Context, before string) (int64, error)
 	CreateApplicationEvent(ctx context.Context, arg ledgerdb.CreateApplicationEventParams) error
+	InsertBrowserSession(ctx context.Context, arg ledgerdb.InsertBrowserSessionParams) error
+	SetBrowserSession(ctx context.Context, arg ledgerdb.SetBrowserSessionParams) (int64, error)
+	RecordBrowserSessionActivity(ctx context.Context, arg ledgerdb.RecordBrowserSessionActivityParams) (int64, error)
+	RecordNodeBrowserCapability(ctx context.Context, arg ledgerdb.RecordNodeBrowserCapabilityParams) error
 }
 
 // The generated set must satisfy the whole contract. A query renamed or removed

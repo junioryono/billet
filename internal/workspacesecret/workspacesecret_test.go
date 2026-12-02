@@ -395,3 +395,84 @@ func TestTheRulesHoldAtTheirEdges(t *testing.T) {
 		t.Errorf("an empty value someone made: %v", err)
 	}
 }
+
+// A TOKEN'S FIELDS SHARE NO NAME WITH A VALUE'S, so neither is ever sealed for the
+// other's place, whatever its id and version.
+func TestATokensSealedFieldsShareNoNameWithAValues(t *testing.T) {
+	t.Parallel()
+
+	value := map[string]bool{}
+	for _, f := range workspacesecret.SealedFields("s", workspacesecret.TargetEnv, "N", 1) {
+		value[f.Name] = true
+	}
+
+	token := workspacesecret.SourceTokenFields("s", 1)
+	if len(token) != 2 || token[0].Value != "s" || token[1].Value != "1" {
+		t.Fatalf("a token is sealed for %+v, want its source and its version", token)
+	}
+
+	for _, f := range token {
+		if value[f.Name] {
+			t.Errorf("a token's field %q is also a value's", f.Name)
+		}
+	}
+}
+
+// A DELIVERED SET IS HELD TO EVERY RULE AT ONCE (#1008, stage 4): each target as a
+// declaration's, a confirmed path without its confirmation, no target twice, each value
+// within its bound, and the set within its count, its union and its environment.
+func TestADeliveredSetIsHeldToEveryRule(t *testing.T) {
+	t.Parallel()
+
+	v := func(n int) workspacesecret.Value { return workspacesecret.NewValue(bytes.Repeat([]byte("x"), n)) }
+	env := func(name string, n int) workspacesecret.Delivered {
+		return workspacesecret.Delivered{Target: workspacesecret.TargetEnv, Name: name, Value: v(n)}
+	}
+	file := func(path string, n int) workspacesecret.Delivered {
+		return workspacesecret.Delivered{Target: workspacesecret.TargetFile, Name: path, Value: v(n)}
+	}
+
+	ok := []workspacesecret.Delivered{env("API_KEY", 10), file("api/.env", 10), file("~/.aws/config", 10),
+		file(".envrc", 1), file("~/.billet/secrets/k", 0)}
+	if err := workspacesecret.CheckDelivered(ok); err != nil {
+		t.Fatalf("a set of declared targets, confirmed paths among them, was refused: %v", err)
+	}
+
+	if err := workspacesecret.CheckDelivered(nil); err != nil {
+		t.Errorf("the empty set was refused: %v", err)
+	}
+
+	many := make([]workspacesecret.Delivered, 0, workspacesecret.MaxEntries+1)
+	for i := range workspacesecret.MaxEntries + 1 {
+		many = append(many, file(fmt.Sprintf("f/%d", i), 0))
+	}
+
+	bigEnv := make([]workspacesecret.Delivered, 0, 9)
+	for i := range 9 {
+		bigEnv = append(bigEnv, env(fmt.Sprintf("BIG_%d", i), workspacesecret.MaxEnvValue))
+	}
+
+	bigUnion := make([]workspacesecret.Delivered, 0, 5)
+	for i := range 5 {
+		bigUnion = append(bigUnion, file(fmt.Sprintf("big/%d", i), workspacesecret.MaxFileValue))
+	}
+
+	for name, set := range map[string][]workspacesecret.Delivered{
+		"a reserved name":               {env("PATH", 1)},
+		"a name billet sets":            {env("BILLET_TOKEN", 1)},
+		"a path into .git":              {file("x/.git/config", 1)},
+		"a path out of the home":        {file("~/notes.txt", 1)},
+		"a climbing path":               {file("a/../b", 1)},
+		"an unknown target":             {{Target: "argv", Name: "X", Value: v(1)}},
+		"a target twice":                {env("A", 1), env("A", 2)},
+		"a value past its bound":        {env("A", workspacesecret.MaxEnvValue+1)},
+		"a value never made":            {{Target: workspacesecret.TargetEnv, Name: "A"}},
+		"too many names":                many,
+		"an environment past its bound": bigEnv,
+		"a union past its bound":        bigUnion,
+	} {
+		if err := workspacesecret.CheckDelivered(set); err == nil {
+			t.Errorf("%s was accepted", name)
+		}
+	}
+}

@@ -57,6 +57,9 @@ type scriptedWire struct {
 	// echoToken answers every deliver, and every start carrying a token, as a refusal
 	// whose text quotes the token it carried: a node or backend that leaks.
 	echoToken bool
+	// secretsNotReceived answers every command carrying a set as one whose guest runs no
+	// receiver, its golden older than the receiver.
+	secretsNotReceived bool
 
 	// others are hosts besides ctlNode the wire reaches, and wires what each speaks, the
 	// newest where it says none; a command whose floor is above it is not delivered.
@@ -83,7 +86,7 @@ func (w *scriptedWire) WorkspaceTargetOf(name string) (nodeplane.WorkspaceTarget
 
 	wire, said := w.wires[name]
 	if !said {
-		wire = nodeapi.VersionRepositoryToken
+		wire = alloc.WorkspaceWireVersion
 	}
 
 	return nodeplane.WorkspaceTarget{Node: name, Incarnation: w.incarnation, LedgerEpoch: w.epoch,
@@ -121,6 +124,10 @@ func (w *scriptedWire) WorkspaceCommand(_ context.Context, node string, kind nod
 	}
 
 	res := nodeapi.CommandResult{OK: true, Workspace: &nodeapi.WorkspaceResult{}}
+
+	if w.secretsNotReceived && setOf(body.Deliveries) != nil && len(setOf(body.Deliveries).Entries) > 0 {
+		res.Workspace.SecretsNotReceived = true
+	}
 
 	if w.unattempted && (kind == nodeapi.CommandGoldenBuild || kind == nodeapi.CommandWorkspaceLaunch ||
 		kind == nodeapi.CommandWorkspaceResume || kind == nodeapi.CommandWorkspaceFork) {
@@ -279,7 +286,7 @@ func controllerOnLedger(
 
 	epoch, err := a.RegisterNode(t.Context(), alloc.NodeRegistration{
 		Name: ctlNode, Provider: config.ProviderFirecracker, VCPU: 16, Memory: 64 * config.GiB,
-		WireMin: nodeapi.MinVersion, WireMax: nodeapi.VersionRepositoryToken, WireVersion: nodeapi.VersionRepositoryToken,
+		WireMin: nodeapi.MinVersion, WireMax: alloc.WorkspaceWireVersion, WireVersion: alloc.WorkspaceWireVersion,
 		RunsWorkspaces: true, BuildsGoldens: true, GoldenStore: ctlStore, SuspendsWorkspaces: true,
 	})
 	if err != nil {
@@ -1429,4 +1436,15 @@ func TestACheckoutIsDiscardedByADrainedHostOfItsStore(t *testing.T) {
 	if len(to) != 1 || to[0] != "ctl-drained" {
 		t.Errorf("the discard was asked of %v, want the drained host of its store", to)
 	}
+}
+
+// setOf is the set deliveries carry, nil for none.
+func setOf(deliveries nodeapi.WorkspaceDeliveries) *nodeapi.SecretSet {
+	for _, d := range deliveries {
+		if d.Kind == nodeapi.DeliveryWorkspaceSecrets {
+			return d.Secrets
+		}
+	}
+
+	return nil
 }

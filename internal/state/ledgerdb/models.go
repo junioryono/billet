@@ -50,6 +50,37 @@ type ApplicationEvent struct {
 	Detail        string
 }
 
+type BrowserSession struct {
+	ID             string
+	ApplicationID  string
+	KeyID          string
+	ContextID      string
+	Interactive    int64
+	GoldenID       string
+	State          string
+	Epoch          int64
+	ComputeID      string
+	Asked          string
+	Learn          int64
+	Identity       string
+	Launch         string
+	Product        string
+	IdleTimeoutS   int64
+	Deadline       string
+	StartBy        string
+	LastActivityAt string
+	Request        string
+	ReleaseReason  string
+	RequestedBy    string
+	RequestedAt    string
+	RestoreMs      int64
+	StartMs        int64
+	CreatedAt      string
+	StartedAt      string
+	EndedAt        string
+	Detail         string
+}
+
 type CacheBlock struct {
 	Kind       string
 	ScopeType  string
@@ -128,6 +159,7 @@ type Golden struct {
 	RemovedAt      string
 	Detail         string
 	RepositoryID   int64
+	Kind           string
 }
 
 type GoldenCopy struct {
@@ -382,6 +414,7 @@ type Workspace struct {
 	RepositoryID   int64
 	Network        string
 	TokenRefusal   string
+	SecretsRefusal string
 }
 
 type WorkspaceCompute struct {
@@ -441,6 +474,25 @@ type WorkspaceSecretEvent struct {
 	WorkspaceID string
 	ComputeID   string
 	Detail      string
+}
+
+type WorkspaceSecretSource struct {
+	ID           string
+	ScopeKind    string
+	ScopeID      string
+	Kind         string
+	Name         string
+	DataKeyID    string
+	SealedToken  string
+	TokenVersion int64
+	Revision     int64
+	SyncState    string
+	SyncReason   string
+	SyncedAt     string
+	CreatedBy    string
+	CreatedAt    string
+	RemovedBy    string
+	RemovedAt    string
 }
 
 type WorkspaceView struct {

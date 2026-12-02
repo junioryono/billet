@@ -37,6 +37,10 @@ func newWorkspaceController(cfg *config.Config, a *alloc.Allocator, plane *nodep
 		opts = append(opts, workspacectl.WithWriteAccess(NewWorkspaceAccess(cfg)))
 	}
 
+	// EACH WORKSPACE'S SECRETS, BESIDE ITS TOKEN (#1008): opened here, where the sealing
+	// ring is, and never written anywhere in the clear.
+	opts = append(opts, workspacectl.WithSecrets(newWorkspaceSecretSets(cfg, deployment, a)))
+
 	// EACH PREVIEW'S URL, as the edge spells it, which a workspace's guest is told.
 	if cfg.Server != nil && cfg.Server.Edge != nil && cfg.Server.Edge.Previews != nil {
 		opts = append(opts, workspacectl.WithPreviewOrigins(cfg.Server.Edge.PreviewOrigin))

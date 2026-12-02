@@ -462,6 +462,23 @@ linters:
             - pkg: "os/exec"
               desc: "internal/application is words a ledger writer imports, and runs no program (#1025)."
 
+        # A BROWSER SESSION'S WORDS ARE A LEAF (#1022). The ledger writer, the
+        # controller that carries a session out and the API that answers it all name
+        # one through internal/browser, so whatever it imported each would; the
+        # standard library only.
+        browser:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/browser/**"
+          allow:
+            - $gostd
+            - github.com/junioryono/billet/internal/browser$
+          deny:
+            - pkg: "net"
+              desc: "internal/browser is words a ledger writer imports, and reaches no network (#1022)."
+            - pkg: "os/exec"
+              desc: "internal/browser is words a ledger writer imports, and runs no program (#1022)."
+
         # A WORKSPACE SECRET'S WORDS AND RULES ARE A LEAF (#1008). The ledger writer
         # checks a declaration by them, and the guest checks a delivery by the same
         # ones, so whatever this imported both would; the standard library only.
@@ -516,6 +533,31 @@ linters:
               desc: "internal/sealing holds the keys that seal what billet keeps at rest; only internal/app, the commands that keep them and the features #1024 names import it."
             - pkg: "github.com/junioryono/billet/internal/sealing/"
               desc: "internal/sealing holds the keys that seal what billet keeps at rest; only internal/app, the commands that keep them and the features #1024 names import it, or anything beneath it."
+
+        # 1PASSWORD'S CLI IS RUN BY ONE PACKAGE, AND THAT PACKAGE BY TWO (#1008): the
+        # control plane's sync in internal/app and the operator's `billet workspaces
+        # secrets` run `op` with a service account's token, and nothing else does,
+        # least of all a ledger writer or a node. It is the standard library and, for
+        # macOS's process table, x/sys/unix.
+        onepasswordconsumers:
+          list-mode: lax
+          files:
+            - "$all"
+            - "!${config-path}/internal/app/**"
+            - "!${config-path}/internal/ops/workspaces/**"
+            - "!${config-path}/internal/onepassword/**"
+            - "!$test"
+          deny:
+            - pkg: "github.com/junioryono/billet/internal/onepassword$"
+              desc: "internal/onepassword runs 1Password's CLI with a service account's token; only internal/app and `billet workspaces secrets` import it."
+        onepassword:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/onepassword/**"
+            - "!$test"
+          allow:
+            - $gostd
+            - golang.org/x/sys/unix$
 
         # ONE SEALING, NO SECOND ONE (#1024): AES-GCM, and every other authenticated
         # cipher the module could reach, is used only by internal/sealing, so nothing
@@ -961,8 +1003,9 @@ linters:
 
         # THE NODE WIRE'S VOCABULARY IMPORTS NO LEDGER AND NO ROLE. Both roles
         # import internal/nodeapi, so whatever it imports, a node imports: it names
-        # a lease through internal/lease and a tier through internal/config, and
-        # nothing else of billet's. Measured at zero violations when it went in
+        # a lease through internal/lease, a tier through internal/config and a
+        # secret's rules through internal/workspacesecret, and nothing else of
+        # billet's. Measured at zero violations when it went in
         # (#356 Phase 2); its tests may still compare its constants with alloc's.
         nodeapi:
           list-mode: strict
@@ -973,6 +1016,9 @@ linters:
             - $gostd
             - github.com/junioryono/billet/internal/config$
             - github.com/junioryono/billet/internal/lease$
+            # A workspace's secrets are judged on the wire by the rules a declaration
+            # and the guest judge them by (#1008): a leaf of the standard library.
+            - github.com/junioryono/billet/internal/workspacesecret$
 
         # GENERATED QUERIES ARE REACHED BY THE THREE PACKAGES THAT OPEN A
         # TRANSACTION, AND BY NOBODY ELSE. sqlc emits a *Queries carrying every
@@ -1273,6 +1319,20 @@ linters:
             - $gostd
             - golang.org/x/sys/unix$
 
+        # A WORKSPACE'S SECRETS ARE SPOKEN BY THE GUEST'S RECEIVER AND BY THE NODE'S
+        # PROVIDER (#1008), so the exchange carries nothing of either: the standard
+        # library, x/sys/unix for the guest's vsock and its store, and the rules a set is
+        # held to.
+        guestsecrets:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/guestsecrets/**"
+            - "!$test"
+          allow:
+            - $gostd
+            - golang.org/x/sys/unix$
+            - github.com/junioryono/billet/internal/workspacesecret$
+
         # THE BARRIER A FORK PASSES BEFORE IT IS RELEASED RUNS INSIDE THE GUEST (#938), beside
         # its hold, and answers in the hold's words: the standard library, x/sys/unix for the
         # guest's kernel, and guesthold.
@@ -1287,10 +1347,11 @@ linters:
             - github.com/junioryono/billet/internal/guesthold$
 
         # THE BROWSER ENGINE IN A GUEST IS SPOKEN BY THE GUEST AND BY THE NODE THAT DRIVES
-        # IT (#1021), so it carries nothing of either: the standard library, x/sys/unix
-        # for its vsock listener and the processes it waits on, and the two leaves that
-        # open a file without waiting on it and install one durably. Measured at zero
-        # violations when it went in.
+        # IT (#1021), and the control plane checks a session's identity by its own
+        # decoder (#1022), so it carries nothing of any of them: the standard library,
+        # x/sys/unix for its vsock listener and the processes it waits on, and the two
+        # leaves that open a file without waiting on it and install one durably. Measured
+        # at zero violations when it went in.
         guestbrowser:
           list-mode: strict
           files:
@@ -1471,6 +1532,8 @@ linters:
           msg: "Build the rollout coordinator through internal/app (ADR-015)."
         - pattern: '^workspacectl\.(New|NewRequests)$'
           msg: "Build the workspace controller through internal/app (ADR-015)."
+        - pattern: '^browserctl\.(New|NewRequests)$'
+          msg: "Build the browser session controller through internal/app (ADR-015)."
         - pattern: '^sshattach\.New$'
           msg: "Build the SSH gateway through internal/app, which gives it the authority that decides who may attach (ADR-015, ADR-038)."
         - pattern: '^alloc\.New$'
@@ -1593,6 +1656,11 @@ linters:
         linters:
           - forbidigo
         text: 'forbidden because "Build the workspace controller through internal/app'
+
+      - path: (^|/)internal/(app|browserctl)/[^/]+\.go$
+        linters:
+          - forbidigo
+        text: 'forbidden because "Build the browser session controller through internal/app'
 
       - path: (^|/)internal/(app|sshattach)/[^/]+\.go$
         linters:

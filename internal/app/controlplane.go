@@ -14,6 +14,7 @@ import (
 
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/awscreds"
+	"github.com/junioryono/billet/internal/browserctl"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/dispatch"
 	"github.com/junioryono/billet/internal/flightrecorder"
@@ -93,6 +94,8 @@ type Steering struct {
 	EdgeListener net.Listener
 	// Workspaces are options for the workspace controller, after its notifier.
 	Workspaces []workspacectl.Option
+	// Browsers are options for the browser session controller (#1022).
+	Browsers []browserctl.Option
 }
 
 // ControlPlane is a control plane opened and not yet this deployment's
@@ -749,6 +752,19 @@ func (c *Controller) Schedule(
 		c.loops.Background("workspaces", workspaces.Run)
 	}
 
+	// AND THE BROWSER SESSIONS (#1022), on a loop of their own, so a session's start and
+	// release never wait behind a workspace's command; only the controller carries them
+	// out, and a dry run starts none.
+	var browsers *browserctl.Controller
+	if !opts.DryRun {
+		browsers, err = newBrowserController(cp.cfg, cp.allocator, wire.nodes, cp.steering.Browsers)
+		if err != nil {
+			return nil, err
+		}
+
+		c.loops.Background("browser sessions", browsers.Run)
+	}
+
 	// THE REMOTE PLANE DRIVES ALL COMPUTE, and it is the only thing that can. A
 	// control plane without it serves the node wire, accepts registrations, and then
 	// never sends a single command.
@@ -821,7 +837,7 @@ func (c *Controller) Schedule(
 		return nil, fmt.Errorf("server readiness: %w", err)
 	}
 
-	return &Scheduler{plane: plane, db: cp.db, workspaces: workspaces}, nil
+	return &Scheduler{plane: plane, db: cp.db, workspaces: workspaces, browsers: browsers}, nil
 }
 
 // Scheduler is a controller's scheduling, assembled and announced, not yet
@@ -830,11 +846,16 @@ type Scheduler struct {
 	plane      *server.Server
 	db         *state.DB
 	workspaces *workspacectl.Controller
+	browsers   *browserctl.Controller
 }
 
 // Workspaces is the workspace and golden controller this scheduler runs beside it,
 // nil for a dry run.
 func (s *Scheduler) Workspaces() *workspacectl.Controller { return s.workspaces }
+
+// Browsers is the browser session controller this scheduler runs beside it, nil for a
+// dry run.
+func (s *Scheduler) Browsers() *browserctl.Controller { return s.browsers }
 
 // Run polls GitHub and schedules until ctx ends. A controller fenced out of its
 // deployment returns state.ErrLeadershipLost, whatever else happened; any other

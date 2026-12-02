@@ -881,7 +881,7 @@ func TestGoldenEvidenceIsAcceptedOnlyFromItsBuilder(t *testing.T) {
 		t.Fatalf("RequestGoldenBuild: %v", err)
 	}
 
-	epoch := launchedAndRunning(t, a, b.ID, b.Epoch, wsHolder)
+	epoch := launchedAndRunning(t, a, b.ID, b.Epoch)
 
 	good := evidenceFor(g, b.ID)
 
@@ -1184,12 +1184,12 @@ func usedOf(t *testing.T, a *Allocator) Usage {
 	return u
 }
 
-// launchedAndRunning records a compute launching by holder and then running, and
+// launchedAndRunning records a compute launching by wsHolder and then running, and
 // answers its epoch.
-func launchedAndRunning(t *testing.T, a *Allocator, id string, epoch int64, holder string) int64 {
+func launchedAndRunning(t *testing.T, a *Allocator, id string, epoch int64) int64 {
 	t.Helper()
 
-	epoch, err := a.MarkComputeLaunching(t.Context(), id, epoch, holder)
+	epoch, err := a.MarkComputeLaunching(t.Context(), id, epoch, wsHolder)
 	if err != nil {
 		t.Fatalf("MarkComputeLaunching: %v", err)
 	}
@@ -1255,7 +1255,7 @@ func TestADestroyRecordedMidStartSurvivesTheStart(t *testing.T) {
 	g := publishedGolden(t, a, epoch)
 	ws, c := createWorkspace(t, a, g, "mid-start")
 
-	launchedAndRunning(t, a, c.ID, c.Epoch, wsHolder)
+	launchedAndRunning(t, a, c.ID, c.Epoch)
 
 	if err := a.RequestWorkspace(ctx, ws.ID, workspace.RequestDestroy, "octocat"); err != nil {
 		t.Fatalf("RequestWorkspace: %v", err)

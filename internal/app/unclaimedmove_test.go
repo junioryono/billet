@@ -8,6 +8,7 @@ import (
 
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/state"
+	"github.com/junioryono/billet/internal/state/ledgertest"
 )
 
 // A CONTROL PLANE REFUSED AFTER ITS OPEN MIGRATED SAYS WHAT THE OPEN MOVED. The
@@ -18,10 +19,12 @@ import (
 func TestAControlPlaneRefusedAfterItsOpenSaysWhatTheOpenMigrated(t *testing.T) {
 	t.Parallel()
 
-	// A DIRECTORY NOTHING HAS OPENED, so the open migrates the whole schema, and no
-	// vCPU ceiling, which the allocator refuses.
+	// A LEDGER ONE MIGRATION BEHIND, so the open migrates exactly the newest, and
+	// no vCPU ceiling, which the allocator refuses. Not an empty directory: the
+	// whole set migrated inside the production startup budget missed it under a
+	// loaded race run (#1130).
 	cfg := &config.Config{Server: &config.ServerConfig{
-		Listen: "127.0.0.1:0", IdentityDir: t.TempDir(), MaxMemory: 16 * config.GiB,
+		Listen: "127.0.0.1:0", IdentityDir: ledgertest.DirOneBehind(t), MaxMemory: 16 * config.GiB,
 	}}
 
 	host := Host{
@@ -40,8 +43,11 @@ func TestAControlPlaneRefusedAfterItsOpenSaysWhatTheOpenMigrated(t *testing.T) {
 		t.Fatalf("the open was meant to be refused by the allocator and returned %v", err)
 	}
 
+	latest := state.LatestSchemaVersion()
+
 	moved, ok := errors.AsType[*state.SchemaMoved](err)
-	if !ok || moved.From != 0 || moved.To != state.LatestSchemaVersion() {
-		t.Errorf("a control plane refused after its open does not say what the open migrated: %v", err)
+	if !ok || moved.From != latest-1 || moved.To != latest || moved.Unknown {
+		t.Errorf("a control plane refused after its open does not say what the open migrated, "+
+			"{%d, %d}: %v", latest-1, latest, err)
 	}
 }
