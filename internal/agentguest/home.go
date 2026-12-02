@@ -69,7 +69,7 @@ func MountHome(home agentauth.GuestHome, target string, owner HomeOwner) error {
 
 		// A CEPHFS HOME KEEPS THE OWNERSHIP ITS CLIENT GIVES, so each directory is the
 		// agent account's.
-		return makeAgentDirs(target, cephType, owner, true)
+		return makeAgentDirs(target, cephType, nil, owner, true)
 	case agentauth.HomeKindNFS:
 		// ITS SERVER IS ITS GATEWAY, which the node fills when it pushes the home: one
 		// without is a home no guest could reach.
@@ -83,7 +83,7 @@ func MountHome(home agentauth.GuestHome, target string, owner HomeOwner) error {
 
 		// AN NFS HOME'S STORE FORCES ITS ACCESS POINT'S UID on everything, so nothing is
 		// given away: each directory is held to 0700 alone.
-		return makeAgentDirs(target, nfsType, owner, false)
+		return makeAgentDirs(target, nfsType, home.NFS, owner, false)
 	default:
 		return errors.New("agentguest: a home of a kind this guest does not mount")
 	}

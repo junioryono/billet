@@ -3628,8 +3628,8 @@ UNIT
 # it is the runner account's, and that account's alone, when it may write it.
 # Codex keeps its own home on the VM's disk, its default ~/.codex, whose auth.json and
 # config.toml the agent's start links into the shared home's codex/.
-if mountpoint -q /var/lib/billet/home 2>/dev/null && { [ -O /var/lib/billet/home/claude ] ||
-	{ [ "$(id -un 2>/dev/null)" = runner ] && [ "$(stat -f -c %T /var/lib/billet/home 2>/dev/null)" = nfs ] &&
+if [ "$(id -un 2>/dev/null)" = runner ] && mountpoint -q /var/lib/billet/home 2>/dev/null &&
+	{ [ -O /var/lib/billet/home/claude ] || { [ "$(stat -f -c %T /var/lib/billet/home 2>/dev/null)" = nfs ] &&
 		[ -d /var/lib/billet/home/claude ] && [ -w /var/lib/billet/home/claude ]; }; }; then
 	export CLAUDE_CONFIG_DIR=/var/lib/billet/home/claude
 fi

@@ -8,7 +8,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -135,13 +137,43 @@ func TestAMountsTypeAndSourceAreReadByItsID(t *testing.T) {
 		"701 29 0:81 / /mnt/other rw shared:9 master:2 - nfs4 10.9.9.9:/export rw\n")
 
 	for id, want := range map[uint64]mountLine{
-		700: {root: "/", point: "/var/lib/billet/home", fstype: "nfs4", source: "172.16.0.1:/"},
-		701: {root: "/", point: "/mnt/other", fstype: "nfs4", source: "10.9.9.9:/export"},
-		22:  {root: "/", point: "/proc", fstype: "proc", source: "proc"},
+		700: {root: "/", point: "/var/lib/billet/home", fstype: "nfs4", source: "172.16.0.1:/",
+			options: []string{"rw", "vers=4.1", "addr=172.16.0.1"}},
+		701: {root: "/", point: "/mnt/other", fstype: "nfs4", source: "10.9.9.9:/export", options: []string{"rw"}},
+		22:  {root: "/", point: "/proc", fstype: "proc", source: "proc", options: []string{"rw"}},
 	} {
 		got, err := mountEntry(table, id)
-		if err != nil || got != want {
+		if err != nil || !reflect.DeepEqual(got, want) {
 			t.Errorf("mount %d read as %+v, %v; want %+v", id, got, err, want)
+		}
+	}
+
+	// AN NFS MOUNT IS THE HOME ONLY AS ITS SERVER, VERSION, PORT AND PLACE ALL SAY.
+	home := agentauth.NFSHome{Server: netip.MustParseAddr("172.16.0.1"), Port: agentauth.NFSPort,
+		FileSystem: "fs-0123456789abcdef0", AccessPoint: "fsap-0123456789abcdef0", UID: 1_000_000_001}
+	good := mountLine{root: "/", point: "/var/lib/billet/home", fstype: "nfs4", source: "172.16.0.1:/",
+		options: []string{"rw", "vers=4.1", "hard", "addr=172.16.0.1"}}
+
+	if err := nfsHomeMatches(good, home, "/var/lib/billet/home"); err != nil {
+		t.Errorf("the home's own mount is refused: %v", err)
+	}
+
+	for name, change := range map[string]func(*mountLine){
+		"another type":       func(m *mountLine) { m.fstype = "ceph" },
+		"another source":     func(m *mountLine) { m.source = "172.16.0.2:/" },
+		"a subdirectory":     func(m *mountLine) { m.root = "/homes" },
+		"another mountpoint": func(m *mountLine) { m.point = "/var/lib/billet" },
+		"another peer":       func(m *mountLine) { m.options = []string{"rw", "vers=4.1", "addr=10.9.9.9"} },
+		"another version":    func(m *mountLine) { m.options = []string{"rw", "vers=4.0", "addr=172.16.0.1"} },
+		"another port":       func(m *mountLine) { m.options = append(m.options, "port=2050") },
+		"no options at all":  func(m *mountLine) { m.options = nil },
+	} {
+		m := good
+		m.options = slices.Clone(good.options)
+		change(&m)
+
+		if err := nfsHomeMatches(m, home, "/var/lib/billet/home"); err == nil {
+			t.Errorf("a mount with %s was taken for the home", name)
 		}
 	}
 
@@ -253,7 +285,7 @@ func TestEveryMountNamespaceIsReadOnce(t *testing.T) {
 		}
 
 		// UNMOUNT'S LAST WORD READS EVERY NAMESPACE, so the sandbox's copy refuses it.
-		if err := noHomeLeft(proc, "/home/agent", homeTypes); err == nil || !strings.Contains(err.Error(), "1 ceph mounts remain") {
+		if err := noHomeLeft(proc, "/home/agent"); err == nil || !strings.Contains(err.Error(), "1 ceph mounts remain") {
 			t.Fatalf("noHomeLeft with a copy in a sandbox's namespace answered %v", err)
 		}
 	})
@@ -262,28 +294,21 @@ func TestEveryMountNamespaceIsReadOnce(t *testing.T) {
 		t.Parallel()
 
 		proc := build(t, []thread{{"1", "1", "a", "/", host}, {"7", "8", "b", "/", host}}, nil)
-		if err := noHomeLeft(proc, "/home/agent", homeTypes); err != nil {
+		if err := noHomeLeft(proc, "/home/agent"); err != nil {
 			t.Fatalf("noHomeLeft with no home mounted anywhere answered %v", err)
 		}
 	})
 
-	// A HOME OF ONE KIND UNMOUNTED IS NOT HELD BACK BY THE WORKSPACE'S OWN MOUNT OF ANOTHER:
-	// an nfs home's unmount passes over a ceph mount, and a ceph home's over an nfs one.
-	t.Run("another kind", func(t *testing.T) {
+	// A MOUNT OF EITHER HOME KIND LEFT ANYWHERE HOLDS THE UNMOUNT BACK: the target says only
+	// what was mounted there last, never which was the home.
+	t.Run("an nfs4 mount", func(t *testing.T) {
 		t.Parallel()
 
 		nfs := host + "601 29 0:71 / /mnt/data rw - nfs4 10.0.0.5:/ rw\n"
-		proc := build(t, []thread{{"1", "1", "a", "/", host}, {"7", "8", "b", "/", sandbox}, {"9", "9", "c", "/", nfs}},
-			nil)
+		proc := build(t, []thread{{"1", "1", "a", "/", host}, {"9", "9", "c", "/", nfs}}, nil)
 
-		if err := noHomeLeft(proc, "/home/agent", []string{nfsType}); err == nil ||
-			!strings.Contains(err.Error(), "1 nfs4 mounts remain") {
-			t.Errorf("an nfs home's check with an nfs4 mount left answered %v", err)
-		}
-
-		cephOnly := build(t, []thread{{"1", "1", "a", "/", host}, {"9", "9", "c", "/", nfs}}, nil)
-		if err := noHomeLeft(cephOnly, "/home/agent", []string{cephType}); err != nil {
-			t.Errorf("a ceph home's check was held back by the workspace's own nfs4 mount: %v", err)
+		if err := noHomeLeft(proc, "/home/agent"); err == nil || !strings.Contains(err.Error(), "1 nfs4 mounts remain") {
+			t.Errorf("the check with an nfs4 mount left answered %v", err)
 		}
 	})
 

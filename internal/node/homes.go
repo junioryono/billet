@@ -56,6 +56,10 @@ type HomeAttachment struct {
 	// Made says the attach made Tunnel, where the attacher held none for the compute: one
 	// a renewal made and its backend then refused to serve carries nothing, and is let go.
 	Made bool
+	// Commit, when a renewal stages one, gives the tunnel the renewal's credential and mount
+	// targets: called only once the backend served the home, so a renewal it refused changes
+	// nothing the guest's home runs through.
+	Commit func() error
 	// Where is where the attacher gave it, in Where's terms: a home given anywhere but
 	// where the record says is not delivered.
 	Where string
@@ -252,6 +256,12 @@ func (r *Runner) renewHome(ctx context.Context, compute, name, workspaceID strin
 		}
 
 		return err
+	}
+
+	if att.Commit != nil {
+		if err := att.Commit(); err != nil {
+			return fmt.Errorf("renew the owner's home: %w", err)
+		}
 	}
 
 	return nil

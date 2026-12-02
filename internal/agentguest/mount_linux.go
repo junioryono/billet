@@ -208,10 +208,8 @@ func MountNFS(home agentauth.NFSHome, target string) error {
 			return err
 		}
 
-		// THE TARGET IS THE MOUNT'S OWN MOUNTPOINT, at its export's root, from this server: a
-		// directory inside another mount of the same server is not the home.
-		if m.fstype != nfsType || m.source != server+":/" || m.root != "/" || m.point != filepath.Clean(target) {
-			return fmt.Errorf("agentguest: %s holds a %s mount that is not this home's", target, m.fstype)
+		if err := nfsHomeMatches(m, home, target); err != nil {
+			return err
 		}
 
 		return fmt.Errorf("%w: %s", ErrMounted, target)
@@ -254,6 +252,34 @@ type mountLine struct {
 	// root is the directory of the filesystem mounted, point where it is mounted.
 	root, point    string
 	fstype, source string
+	// options are the filesystem's own, its superblock's: an NFS mount's server address,
+	// version and any port not NFS's own among them.
+	options []string
+}
+
+// nfsHomeMatches refuses a mount that is not home's at target: NFS 4.1, from its server's
+// export root, at the target itself, and talking to that server, at its port, as the
+// filesystem's own options say. The source names whatever the mount was asked for; addr
+// is where the client connects.
+func nfsHomeMatches(m mountLine, home agentauth.NFSHome, target string) error {
+	server := home.Server.String()
+	port := "port=" + strconv.Itoa(int(home.Port))
+
+	ported := home.Port == agentauth.NFSPort
+	for _, o := range m.options {
+		if strings.HasPrefix(o, "port=") {
+			ported = o == port
+		}
+	}
+
+	switch {
+	case m.fstype != nfsType || m.source != server+":/" || m.root != "/" || m.point != filepath.Clean(target):
+		return fmt.Errorf("agentguest: %s holds a %s mount that is not this home's", target, m.fstype)
+	case !slices.Contains(m.options, "addr="+server) || !slices.Contains(m.options, "vers=4.1") || !ported:
+		return fmt.Errorf("agentguest: %s holds an NFS mount of another server, version or port", target)
+	}
+
+	return nil
 }
 
 // mountOf is the mount fd is on, as the kernel's table lists it by the mount's id.
@@ -288,7 +314,12 @@ func mountEntry(raw []byte, id uint64) (mountLine, error) {
 			return mountLine{}, errors.New("agentguest: the mount table has a line it does not read")
 		}
 
-		return mountLine{root: fields[3], point: fields[4], fstype: fields[sep+1], source: fields[sep+2]}, nil
+		m := mountLine{root: fields[3], point: fields[4], fstype: fields[sep+1], source: fields[sep+2]}
+		if sep+3 < len(fields) {
+			m.options = strings.Split(fields[sep+3], ",")
+		}
+
+		return m, nil
 	}
 
 	return mountLine{}, fmt.Errorf("agentguest: the mount table does not list mount %d", id)
@@ -441,7 +472,7 @@ func Unmount(target string) error {
 
 		// WHICH KIND OF HOME THERE WAS CANNOT BE TOLD, so a mount of either kind anywhere
 		// may be its client living on.
-		return noHomeLeft(procRoot, target, homeTypes)
+		return noHomeLeft(procRoot, target)
 	}
 
 	id, err := mountID(fd)
@@ -471,10 +502,10 @@ func Unmount(target string) error {
 		return err
 	}
 
-	// A GUEST HOLDS ONE HOME: a mount of its kind left anywhere is its client living on,
-	// whether a bind or a mount of its own. Another kind is the workspace's own, never the
-	// home's.
-	return noHomeLeft(procRoot, target, []string{kind})
+	// A GUEST HOLDS ONE HOME: a home's mount left anywhere is its client living on, whether
+	// a bind or a mount of its own. Of EITHER KIND, since the mount at the target says only
+	// what was mounted last there, never which was the home.
+	return noHomeLeft(procRoot, target)
 }
 
 // nothingAt refuses unless parent/name, opened again, is on no home's filesystem.
@@ -497,10 +528,10 @@ func nothingAt(parent int, name string) error {
 	return nil
 }
 
-// noHomeLeft answers whether the kernel lists no mount of any of fstypes in any mount
+// noHomeLeft answers whether the kernel lists no mount of a home's type in any mount
 // namespace.
-func noHomeLeft(proc, target string, fstypes []string) error {
-	for _, fstype := range fstypes {
+func noHomeLeft(proc, target string) error {
+	for _, fstype := range homeTypes {
 		remaining, err := mountsEverywhere(proc, fstype)
 		if err != nil {
 			return fmt.Errorf("agentguest: whether a home is still mounted could not be told: %w", err)
@@ -802,7 +833,7 @@ func parseMountIDs(raw []byte, fstype string) (map[uint64]string, error) {
 // anything of the owner's replaced with a link since is refused rather than followed,
 // so nothing billet does as root lands outside the home. One already there is kept,
 // held to 0700 and its owner.
-func makeAgentDirs(target, fstype string, owner HomeOwner, chown bool) error {
+func makeAgentDirs(target, fstype string, nfs *agentauth.NFSHome, owner HomeOwner, chown bool) error {
 	parent, name, err := pinParent(target)
 	if err != nil {
 		return err
@@ -824,10 +855,21 @@ func makeAgentDirs(target, fstype string, owner HomeOwner, chown bool) error {
 		return fmt.Errorf("agentguest: %s holds no home now", target)
 	}
 
-	if m, err := mountOf(root); err != nil {
+	m, err := mountOf(root)
+	if err != nil {
 		return err
-	} else if m.point != filepath.Clean(target) {
+	}
+
+	if m.point != filepath.Clean(target) {
 		return fmt.Errorf("agentguest: %s is inside a mount at %s, not a home mounted there", target, m.point)
+	}
+
+	// AN NFS HOME IS THIS HOME, on this descriptor, before anything in it is given away: the
+	// mount that was made a moment ago may have been replaced at the same path since.
+	if nfs != nil {
+		if err := nfsHomeMatches(m, *nfs, target); err != nil {
+			return err
+		}
 	}
 
 	// THE ROOT THE ACCOUNT TRAVERSES, given to it again on every push: a mount kept after

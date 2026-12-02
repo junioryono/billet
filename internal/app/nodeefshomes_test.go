@@ -12,7 +12,6 @@ import (
 	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/efstunnel"
-	"github.com/junioryono/billet/internal/node"
 	"github.com/junioryono/billet/internal/nodeapi"
 )
 
@@ -30,6 +29,15 @@ func efsRequest(ap string, uid int64, key string) agentauth.HomeRequest {
 			ExpiresAt: time.Date(2026, 12, 2, 5, 0, 0, 0, time.UTC)}}
 }
 
+// nodeEFSHomesAt4 is node.efs_homes' attacher at a fixed instant, an hour before efsRequest's
+// credentials expire.
+func nodeEFSHomesAt4() *efsHomes {
+	e := newEFSHomes(nodeEFS)
+	e.now = func() time.Time { return time.Date(2026, 12, 2, 4, 0, 0, 0, time.UTC) }
+
+	return e
+}
+
 const (
 	apA = "fsap-0123456789abcdef0"
 	apB = "fsap-00000000000000000"
@@ -41,7 +49,7 @@ const (
 func TestAnEFSHomeIsAttachedAsATunnelledNFSHome(t *testing.T) {
 	t.Parallel()
 
-	e := newEFSHomes(nodeEFS)
+	e := nodeEFSHomesAt4()
 
 	where, err := e.Where(t.Context())
 	if err != nil || where != nodeEFS.EFSHomesWhere() {
@@ -85,7 +93,7 @@ func TestAnEFSHomeOnAnotherFileSystemIsRefused(t *testing.T) {
 		"no access point":     func(r *agentauth.HomeRequest) { r.EFS = nil },
 		"no credential":       func(r *agentauth.HomeRequest) { r.EFS.SessionToken = "" },
 	} {
-		e := newEFSHomes(nodeEFS)
+		e := nodeEFSHomesAt4()
 		req := efsRequest(apA, 1_000_000_001, "ASIAEXAMPLEEXAMPLE01")
 		change(&req)
 
@@ -105,7 +113,7 @@ func TestAnEFSHomeOnAnotherFileSystemIsRefused(t *testing.T) {
 func TestAComputesTunnelIsRenewedAndNeverRepointed(t *testing.T) {
 	t.Parallel()
 
-	e := newEFSHomes(nodeEFS)
+	e := nodeEFSHomesAt4()
 
 	first, err := e.Attach(t.Context(), "compute-1", efsRequest(apA, 1_000_000_001, "ASIAEXAMPLEEXAMPLE01"))
 	if err != nil {
@@ -116,22 +124,37 @@ func TestAComputesTunnelIsRenewedAndNeverRepointed(t *testing.T) {
 		t.Error("the attach that made the compute's tunnel does not say so")
 	}
 
-	for name, asked := range map[string]func() (node.HomeAttachment, error){
-		"a start asked again": func() (node.HomeAttachment, error) {
-			return e.Attach(t.Context(), "compute-1", efsRequest(apA, 1_000_000_001, "ASIAEXAMPLEEXAMPLE02"))
-		},
-		"a renewal": func() (node.HomeAttachment, error) {
-			return e.Renew(t.Context(), "compute-1", efsRequest(apA, 1_000_000_001, "ASIAEXAMPLEEXAMPLE03"))
-		},
-	} {
-		again, err := asked()
-		if err != nil {
-			t.Fatalf("%s: %v", name, err)
-		}
+	// A START ASKED AGAIN GIVES THE TUNNEL ITS CREDENTIAL AT ONCE.
+	again, err := e.Attach(t.Context(), "compute-1", efsRequest(apA, 1_000_000_001, "ASIAEXAMPLEEXAMPLE02"))
+	if err != nil {
+		t.Fatalf("a start asked again: %v", err)
+	}
 
-		if again.Tunnel != first.Tunnel || again.Made {
-			t.Errorf("%s made a second tunnel for one compute, or says it did", name)
-		}
+	if again.Tunnel != first.Tunnel || again.Made || again.Commit != nil {
+		t.Error("a start asked again made a second tunnel for one compute, says it did, or staged its credential")
+	}
+
+	if got := e.tunnels["compute-1"].tunnel.AccessKeyID(); got != "ASIAEXAMPLEEXAMPLE02" {
+		t.Errorf("a start asked again left the tunnel the credential %s", got)
+	}
+
+	// A RENEWAL STAGES ITS CREDENTIAL, which the tunnel carries only once it is committed:
+	// one the node's backend refused changes nothing.
+	renewed, err := e.Renew(t.Context(), "compute-1", efsRequest(apA, 1_000_000_001, "ASIAEXAMPLEEXAMPLE03"))
+	if err != nil {
+		t.Fatalf("a renewal: %v", err)
+	}
+
+	if renewed.Tunnel != first.Tunnel || renewed.Made || renewed.Commit == nil {
+		t.Fatal("a renewal made a second tunnel, says it did, or staged nothing")
+	}
+
+	if got := e.tunnels["compute-1"].tunnel.AccessKeyID(); got != "ASIAEXAMPLEEXAMPLE02" {
+		t.Errorf("a renewal not yet committed gave the tunnel its credential %s", got)
+	}
+
+	if err := renewed.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
 	}
 
 	// A RENEWAL NAMING ANOTHER MOUNT TARGET RETARGETS THE TUNNEL, which the tunnel's own
@@ -139,8 +162,13 @@ func TestAComputesTunnelIsRenewedAndNeverRepointed(t *testing.T) {
 	moved := efsRequest(apA, 1_000_000_001, "ASIAEXAMPLEEXAMPLE03")
 	moved.EFS.MountTargets = []netip.Addr{netip.MustParseAddr("10.2.9.9")}
 
-	if _, err := e.Renew(t.Context(), "compute-1", moved); err != nil {
+	staged, err := e.Renew(t.Context(), "compute-1", moved)
+	if err != nil {
 		t.Fatalf("a renewal naming another mount target: %v", err)
+	}
+
+	if err := staged.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
 	}
 
 	if got := e.tunnels["compute-1"].tunnel.Targets(); !slices.Equal(got, moved.EFS.MountTargets) {
@@ -181,12 +209,39 @@ func TestAComputesTunnelIsRenewedAndNeverRepointed(t *testing.T) {
 	}
 }
 
+// A CREDENTIAL STS NO LONGER ACCEPTS IS REFUSED BEFORE ANY TUNNEL IS MADE OR CHANGED: a
+// delivery that arrived late replaces nothing that works.
+func TestAnExpiredCredentialIsRefused(t *testing.T) {
+	t.Parallel()
+
+	e := nodeEFSHomesAt4()
+
+	if _, err := e.Attach(t.Context(), "compute-1", efsRequest(apA, 1_000_000_001, "ASIAEXAMPLEEXAMPLE01")); err != nil {
+		t.Fatalf("Attach: %v", err)
+	}
+
+	e.now = func() time.Time { return time.Date(2026, 12, 2, 5, 0, 0, 0, time.UTC) }
+
+	if _, err := e.Renew(t.Context(), "compute-1", efsRequest(apA, 1_000_000_001, "ASIAEXAMPLEEXAMPLE02")); err == nil ||
+		!strings.Contains(err.Error(), "expired") {
+		t.Errorf("a renewal at its credential's expiry answered %v", err)
+	}
+
+	if _, err := e.Attach(t.Context(), "compute-2", efsRequest(apA, 1_000_000_001, "ASIAEXAMPLEEXAMPLE03")); err == nil {
+		t.Error("an attach under an expired credential made a tunnel")
+	}
+
+	if len(e.tunnels) != 1 || e.tunnels["compute-1"].tunnel.AccessKeyID() != "ASIAEXAMPLEEXAMPLE01" {
+		t.Error("an expired credential changed or made a tunnel")
+	}
+}
+
 // A RENEWAL THIS PROCESS HOLDS NO TUNNEL FOR MAKES ONE: a node restarted under a running
 // guest has the plane's redelivery as its only way back to the guest's home.
 func TestARenewalAfterARestartMakesTheTunnel(t *testing.T) {
 	t.Parallel()
 
-	e := newEFSHomes(nodeEFS)
+	e := nodeEFSHomesAt4()
 
 	att, err := e.Renew(t.Context(), "compute-1", efsRequest(apA, 1_000_000_001, "ASIAEXAMPLEEXAMPLE01"))
 	if err != nil {
@@ -203,7 +258,7 @@ func TestARenewalAfterARestartMakesTheTunnel(t *testing.T) {
 func TestADetachClosesTheComputesTunnel(t *testing.T) {
 	t.Parallel()
 
-	e := newEFSHomes(nodeEFS)
+	e := nodeEFSHomesAt4()
 	req := efsRequest(apA, 1_000_000_001, "ASIAEXAMPLEEXAMPLE01")
 
 	att, err := e.Attach(t.Context(), "compute-1", req)

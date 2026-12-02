@@ -175,9 +175,21 @@ func TestAListenerClosedByAnotherLeavesTheTunnelFree(t *testing.T) {
 
 	go func() { served <- tun.Serve(context.WithoutCancel(t.Context()), first) }()
 
-	// SERVING BEFORE IT IS CLOSED, which a carried connection proves.
-	if got := roundTrip(t, first.Addr().String()); got == "" {
-		t.Fatal("the listener carried nothing")
+	// SERVING BEFORE IT IS CLOSED, which a connection carried and held open proves.
+	held, err := dialTest(t, first.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = held.Close() }()
+
+	reader := bufio.NewReader(held)
+
+	if _, err := held.Write([]byte("hello\n")); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := reader.ReadString('\n'); err != nil {
+		t.Fatalf("the listener carried nothing: %v", err)
 	}
 
 	_ = first.Close()
@@ -189,6 +201,13 @@ func TestAListenerClosedByAnotherLeavesTheTunnelFree(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Serve did not return once its listener was closed")
+	}
+
+	// WHAT THE LOST LISTENER ADMITTED IS ENDED WITH IT, never by the read's own deadline.
+	if _, err := reader.ReadByte(); err == nil {
+		t.Error("a connection the lost listener admitted is still carried")
+	} else if ne, ok := errors.AsType[net.Error](err); ok && ne.Timeout() {
+		t.Errorf("a connection the lost listener admitted was still open when its read gave up: %v", err)
 	}
 
 	second := listenTest(t)

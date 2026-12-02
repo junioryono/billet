@@ -79,8 +79,9 @@ type Tunnel struct {
 	// carrying counts the guest's connections being carried, held to maxCarried.
 	carrying int
 	ln       net.Listener
-	// conns are the connections carried, each by the listener that admitted it.
-	conns map[net.Conn]net.Listener
+	// conns are the connections carried, each by the listener that admitted it and with
+	// what ends the dial it makes.
+	conns map[net.Conn]carried
 	wg    sync.WaitGroup
 	// refused counts connections from an unreserved port, closed before anything was
 	// dialled.
@@ -127,7 +128,7 @@ func New(id Identity, targets []netip.Addr, opts ...Option) (*Tunnel, error) {
 
 	d := &net.Dialer{}
 	t := &Tunnel{key: key, targets: slices.Clone(targets), dial: d.DialContext, now: time.Now, id: id,
-		reserved: fromReservedPort, conns: map[net.Conn]net.Listener{}, anchors: amazonRootKeys, done: make(chan struct{})}
+		reserved: fromReservedPort, conns: map[net.Conn]carried{}, anchors: amazonRootKeys, done: make(chan struct{})}
 
 	for _, o := range opts {
 		o(t)
@@ -292,28 +293,56 @@ func (t *Tunnel) claim(ln net.Listener) error {
 	old := t.ln
 	t.ln = ln
 
-	// WHAT THE OLD LISTENER ADMITTED GOES WITH IT: its guest is gone, and its connections
-	// would hold the places the new one's guest is given.
-	var retired []net.Conn
-
-	if old != nil && old != ln {
-		for c, by := range t.conns {
-			if by == old {
-				retired = append(retired, c)
-			}
-		}
-	}
+	// WHAT ANY OTHER LISTENER ADMITTED GOES WITH IT, one replaced now or one lost before:
+	// its guest is gone, and its connections and their dials would hold the places the new
+	// one's guest is given.
+	retired := t.retireLocked(ln)
 	t.mu.Unlock()
 
 	if old != nil && old != ln {
 		_ = old.Close()
 	}
 
-	for _, c := range retired {
-		_ = c.Close()
-	}
+	retire(retired)
 
 	return nil
+}
+
+// carried is what a carried connection holds: the listener that admitted it, and what ends
+// the dial its guest's connection makes.
+type carried struct {
+	ln     net.Listener
+	cancel context.CancelFunc
+}
+
+// retiredConn is a connection to end, and what ends its dial.
+type retiredConn struct {
+	conn   net.Conn
+	cancel context.CancelFunc
+}
+
+// retireLocked is every connection a listener other than keep admitted, under t.mu.
+func (t *Tunnel) retireLocked(keep net.Listener) []retiredConn {
+	var out []retiredConn
+
+	for c, by := range t.conns {
+		if by.ln != keep {
+			out = append(out, retiredConn{conn: c, cancel: by.cancel})
+		}
+	}
+
+	return out
+}
+
+// retire ends what retireLocked chose: each dial, then each connection.
+func retire(rs []retiredConn) {
+	for _, r := range rs {
+		if r.cancel != nil {
+			r.cancel()
+		}
+
+		_ = r.conn.Close()
+	}
 }
 
 // Carrying says ln is the listener the tunnel carries now, and the tunnel is open: one
@@ -335,12 +364,18 @@ func (t *Tunnel) accept(ctx context.Context, ln net.Listener) error {
 			t.mu.Lock()
 			closed, current := t.closed, t.ln == ln
 			// A LISTENER CLOSED UNDER THE TUNNEL BY ANOTHER is gone, and the tunnel holds
-			// none: the next Carry is taken.
+			// none, nor what it admitted: the next Carry is taken.
 			gone := current && errors.Is(err, net.ErrClosed)
+
+			var retired []retiredConn
+
 			if gone {
 				t.ln = nil
+				retired = t.retireLocked(nil)
 			}
 			t.mu.Unlock()
+
+			retire(retired)
 
 			switch {
 			case closed:
@@ -384,7 +419,10 @@ func (t *Tunnel) accept(ctx context.Context, ln net.Listener) error {
 			continue
 		}
 
-		if !t.track(c, ln) {
+		dial, cancel := context.WithCancel(ctx)
+
+		if !t.track(c, ln, cancel) {
+			cancel()
 			t.release()
 			_ = c.Close()
 
@@ -395,7 +433,7 @@ func (t *Tunnel) accept(ctx context.Context, ln net.Listener) error {
 			return errReplaced
 		}
 
-		go t.carry(ctx, c, ln)
+		go t.carry(dial, cancel, c, ln)
 	}
 }
 
@@ -458,9 +496,9 @@ func (t *Tunnel) Close() error {
 	return nil
 }
 
-// track records c as carried for ln, refusing once the tunnel is closed or ln is no longer
-// the listener it carries.
-func (t *Tunnel) track(c net.Conn, ln net.Listener) bool {
+// track records c as carried for ln, its dial ended by cancel, refusing once the tunnel is
+// closed or ln is no longer the listener it carries.
+func (t *Tunnel) track(c net.Conn, ln net.Listener, cancel context.CancelFunc) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -468,7 +506,7 @@ func (t *Tunnel) track(c net.Conn, ln net.Listener) bool {
 		return false
 	}
 
-	t.conns[c] = ln
+	t.conns[c] = carried{ln: ln, cancel: cancel}
 	t.wg.Add(1)
 
 	return true
@@ -482,13 +520,11 @@ func (t *Tunnel) untrack(c net.Conn) {
 
 // carry dials a mount target for guest and copies both ways until either side ends; the
 // tunnel's close ends a dial still in flight.
-func (t *Tunnel) carry(ctx context.Context, guest net.Conn, ln net.Listener) {
+func (t *Tunnel) carry(ctx context.Context, cancel context.CancelFunc, guest net.Conn, ln net.Listener) {
 	defer t.wg.Done()
 	defer t.release()
 	defer t.untrack(guest)
 	defer func() { _ = guest.Close() }()
-
-	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	go func() {
@@ -504,7 +540,7 @@ func (t *Tunnel) carry(ctx context.Context, guest net.Conn, ln net.Listener) {
 		return
 	}
 
-	if !t.track(upstream, ln) {
+	if !t.track(upstream, ln, cancel) {
 		_ = upstream.Close()
 
 		return

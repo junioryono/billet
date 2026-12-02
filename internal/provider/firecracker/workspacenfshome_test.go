@@ -383,6 +383,11 @@ func TestAnUnreadableNamespaceHandleLeavesTheHomesTunnelHeld(t *testing.T) {
 	if now := h.p.workspaces.get(theInstance); now != held {
 		t.Error("a handle whose namespace could not be told replaced the one that carries the home")
 	}
+
+	// NOR IS THE ONE KEPT TAKEN AS THE VMM'S, until a recovery proves it.
+	if held.ready.Load() {
+		t.Error("a handle no longer proved its VMM's is still marked ready")
+	}
 }
 
 // A LAUNCH'S NFS HOME IS WHOLE OR REFUSED BEFORE ANYTHING IS RESTORED: carried by a

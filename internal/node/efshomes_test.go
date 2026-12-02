@@ -32,11 +32,12 @@ func (*efsTestTunnel) Carrying(net.Listener) bool { return true }
 // efsTestHomes is an EFS attacher that answers an nfs home carried by a tunnel of the
 // compute's own, and records what it was asked.
 type efsTestHomes struct {
-	mu       sync.Mutex
-	tunnels  map[string]*efsTestTunnel
-	attached []agentauth.HomeRequest
-	renewed  []string
-	detached []string
+	mu        sync.Mutex
+	tunnels   map[string]*efsTestTunnel
+	attached  []agentauth.HomeRequest
+	renewed   []string
+	committed []string
+	detached  []string
 	// noTunnel answers a home with no tunnel; renewErr fails every renewal.
 	noTunnel bool
 	renewErr error
@@ -86,7 +87,21 @@ func (h *efsTestHomes) Renew(_ context.Context, compute string, _ agentauth.Home
 
 	h.renewed = append(h.renewed, compute)
 
-	return h.answer(compute), nil
+	att := h.answer(compute)
+
+	// A RENEWAL OF A TUNNEL HELD IS STAGED, as the EFS attacher's is.
+	if !att.Made {
+		att.Commit = func() error {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+
+			h.committed = append(h.committed, compute)
+
+			return nil
+		}
+	}
+
+	return att, nil
 }
 
 func (h *efsTestHomes) Detach(_ context.Context, compute string, _ agentauth.HomeRequest) error {
@@ -262,8 +277,8 @@ func TestADeliverRenewsAnEFSHomeAndServesItsTunnel(t *testing.T) {
 		t.Fatalf("a deliver renewing the home answered %+v (%s)", res.Workspace, res.Error)
 	}
 
-	if !slices.Equal(homes.renewed, []string{cmd.Compute}) {
-		t.Errorf("renewed %v, want the compute's home", homes.renewed)
+	if !slices.Equal(homes.renewed, []string{cmd.Compute}) || !slices.Equal(homes.committed, []string{cmd.Compute}) {
+		t.Errorf("renewed %v and committed %v, want the compute's home once each", homes.renewed, homes.committed)
 	}
 
 	want := provider.InstanceName(cmd.Compute) + " " + cmd.Workspace
@@ -376,8 +391,9 @@ func TestADeliverGivesNoHomeThisNodeNeverGave(t *testing.T) {
 			t.Fatal("a refused serve was answered OK")
 		}
 
-		if len(homes.detached) != 0 {
-			t.Errorf("a refused serve of the tunnel the guest's home runs through let it go: %v", homes.detached)
+		if len(homes.detached) != 0 || len(homes.committed) != 0 {
+			t.Errorf("a refused serve of the tunnel the guest's home runs through let it go %v, or committed the "+
+				"renewal %v", homes.detached, homes.committed)
 		}
 
 		homes.forget()

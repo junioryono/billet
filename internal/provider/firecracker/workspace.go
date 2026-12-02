@@ -1269,6 +1269,9 @@ func (p *Provider) keepWorkspace(ctx context.Context, name string) bool {
 		switch err := sameNamespace(ns, old.ns); {
 		case tunnel == nil, errors.Is(err, errOtherNamespace):
 		case err != nil:
+			// NOT PROVED THE VMM'S EITHER, so nothing is served or dialled through it until a
+			// recovery proves one: a launch asked again and a renewal open the VMM's own.
+			old.ready.Store(false)
 			w.close()
 			p.log.Warn("could not tell a running workspace's namespace from the one held, which carries its home; "+
 				"this is tried again at the next recovery", "runner", name, "error", err)

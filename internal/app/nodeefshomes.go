@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"sync"
+	"time"
 
 	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/awssig"
@@ -28,6 +30,7 @@ import (
 // happens to the node.
 type efsHomes struct {
 	cfg config.NodeEFSHomesConfig
+	now func() time.Time
 
 	mu      sync.Mutex
 	tunnels map[string]*efsTunnel
@@ -42,7 +45,7 @@ type efsTunnel struct {
 
 // newEFSHomes is node.efs_homes' attacher.
 func newEFSHomes(cfg config.NodeEFSHomesConfig) *efsHomes {
-	return &efsHomes{cfg: cfg, tunnels: map[string]*efsTunnel{}}
+	return &efsHomes{cfg: cfg, now: time.Now, tunnels: map[string]*efsTunnel{}}
 }
 
 var (
@@ -58,13 +61,14 @@ func (e *efsHomes) Where(context.Context) (string, error) { return e.cfg.EFSHome
 // the one it has, and answers the home its guest mounts: kind nfs, on the gateway the
 // provider fills in, with no credential.
 func (e *efsHomes) Attach(_ context.Context, compute string, req agentauth.HomeRequest) (node.HomeAttachment, error) {
-	return e.attach(compute, req)
+	return e.attach(compute, req, false)
 }
 
-// Renew replaces the credential compute's tunnel makes its next connection under, making
-// the tunnel again when this process holds none: one restarted under a running guest.
+// Renew stages the credential and mount targets compute's tunnel makes its next connection
+// under, for the node to commit once its backend served the home; or makes the tunnel
+// again when this process holds none: one restarted under a running guest.
 func (e *efsHomes) Renew(_ context.Context, compute string, req agentauth.HomeRequest) (node.HomeAttachment, error) {
-	return e.attach(compute, req)
+	return e.attach(compute, req, true)
 }
 
 // Detach closes compute's tunnel, which ends every connection it carries: nil once it is
@@ -83,7 +87,7 @@ func (e *efsHomes) Detach(_ context.Context, compute string, _ agentauth.HomeReq
 	return t.tunnel.Close()
 }
 
-func (e *efsHomes) attach(compute string, req agentauth.HomeRequest) (node.HomeAttachment, error) {
+func (e *efsHomes) attach(compute string, req agentauth.HomeRequest, staged bool) (node.HomeAttachment, error) {
 	if req.Backend != config.HomesEFS {
 		return node.HomeAttachment{}, fmt.Errorf("an EFS attacher was asked a home on %s", req.Backend)
 	}
@@ -102,6 +106,12 @@ func (e *efsHomes) attach(compute string, req agentauth.HomeRequest) (node.HomeA
 		return node.HomeAttachment{}, err
 	}
 
+	// A CREDENTIAL STS NO LONGER ACCEPTS IS NONE: a delivery that arrived late replaces
+	// nothing that works.
+	if !e.now().Before(h.ExpiresAt) {
+		return node.HomeAttachment{}, errors.New("the home's credential has expired")
+	}
+
 	id := efstunnel.Identity{FileSystem: h.FileSystem, AccessPoint: h.AccessPoint, Region: h.Region,
 		Credentials: awssig.Credentials{AccessKeyID: h.AccessKeyID, SecretAccessKey: h.SecretAccessKey.Reveal(),
 			SessionToken: h.SessionToken.Reveal()}}
@@ -109,8 +119,14 @@ func (e *efsHomes) attach(compute string, req agentauth.HomeRequest) (node.HomeA
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	if err := id.Check(); err != nil {
+		return node.HomeAttachment{}, err
+	}
+
 	t := e.tunnels[compute]
 	made := t == nil
+
+	var commit func() error
 
 	switch {
 	case t != nil && (t.accessPoint != h.AccessPoint || t.uid != h.UID):
@@ -119,13 +135,23 @@ func (e *efsHomes) attach(compute string, req agentauth.HomeRequest) (node.HomeA
 	case t != nil:
 		// THE CREDENTIAL FIRST, which refuses a renewal the tunnel could not carry before
 		// anything of it is taken; then the mount targets as the control plane names them
-		// now, which EFSHome.Validate held to IPv4 already.
-		if err := t.tunnel.Renew(id); err != nil {
-			return node.HomeAttachment{}, err
+		// now, which EFSHome.Validate held to IPv4 already. A renewal's, staged for the node
+		// to commit once its backend served the home.
+		tunnel, targets := t.tunnel, slices.Clone(h.MountTargets)
+		commit = func() error {
+			if err := tunnel.Renew(id); err != nil {
+				return err
+			}
+
+			return tunnel.Retarget(targets)
 		}
 
-		if err := t.tunnel.Retarget(h.MountTargets); err != nil {
-			return node.HomeAttachment{}, err
+		if !staged {
+			if err := commit(); err != nil {
+				return node.HomeAttachment{}, err
+			}
+
+			commit = nil
 		}
 	default:
 		tunnel, err := efstunnel.New(id, append([]netip.Addr(nil), h.MountTargets...))
@@ -142,6 +168,7 @@ func (e *efsHomes) attach(compute string, req agentauth.HomeRequest) (node.HomeA
 			FileSystem: h.FileSystem, AccessPoint: h.AccessPoint, UID: h.UID}},
 		Tunnel: t.tunnel,
 		Made:   made,
+		Commit: commit,
 		Where:  e.cfg.EFSHomesWhere(),
 	}, nil
 }
