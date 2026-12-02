@@ -79,9 +79,13 @@ func cloneFork(ctx context.Context, env cli.Env, args []string) error {
 	out := guestclone.Fork(ctx, req, *view, *checkout, guestclone.Options{})
 
 	// THE VIEW LET GO OF BEFORE ITS OUTCOME IS SAID: the host takes the view's device away as
-	// soon as it reads one, which must never be from under a filesystem still mounted.
+	// soon as it reads one, which must never be from under a filesystem still mounted. One
+	// that will not let go leaves the copy pending, which its host asks about again, rather
+	// than an outcome that would have its device taken from under the mount.
 	if err := guestclone.ReleaseView(*view); err != nil {
-		log.Warn("the fork's view could not be unmounted", "error", err)
+		log.Warn("the fork's view could not be unmounted, so what became of the copy is not said", "error", err)
+
+		return fmt.Errorf("billet guest clone fork: let go of the view: %w", err)
 	}
 
 	return record(*dir, out, log)

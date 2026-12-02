@@ -390,7 +390,7 @@ func TestAForksViewIsClonedMappedAndReleased(t *testing.T) {
 	}
 
 	for range 2 {
-		if err := c.ReleaseForkView(t.Context(), testForkView, "deploy-a"); err != nil {
+		if err := c.ReleaseForkView(t.Context(), testForkView, "deploy-a", testWorkspaceVolume, testView); err != nil {
 			t.Fatalf("release the fork's view: %v", err)
 		}
 	}
@@ -409,6 +409,16 @@ func TestAForksViewIsClonedMappedAndReleased(t *testing.T) {
 		t.Error("a clone of another view was taken for this one")
 	}
 
+	// NOR RELEASED FOR IT: a teardown of the fork that recorded it removes nothing.
+	if err := viewClient(t, other).ReleaseForkView(t.Context(), testForkView, "deploy-a", testWorkspaceVolume,
+		testView); err == nil {
+		t.Error("a clone of another view was released as this one's")
+	}
+
+	if _, ok := other.images[testForkView]; !ok {
+		t.Error("a clone of another view was removed")
+	}
+
 	for name, call := range map[string]func() error{
 		"a clone that is no fork's view": func() error {
 			return c.CloneWorkspaceView(t.Context(), testWorkspaceVolume, "deploy-a", testView, testWorkspaceVolume)
@@ -416,7 +426,7 @@ func TestAForksViewIsClonedMappedAndReleased(t *testing.T) {
 		"another deployment's clone": func() error {
 			f.images[testForkView] = &viewImage{id: "z", meta: map[string]string{workspaceDeploymentKey: "deploy-b"}}
 
-			return c.ReleaseForkView(t.Context(), testForkView, "deploy-a")
+			return c.ReleaseForkView(t.Context(), testForkView, "deploy-a", testWorkspaceVolume, testView)
 		},
 	} {
 		if err := call(); err == nil {

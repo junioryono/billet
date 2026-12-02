@@ -516,8 +516,11 @@ type resources struct {
 	ForkView       string `json:"fork_view,omitempty"`
 	ForkViewDevice string `json:"fork_view_device,omitempty"`
 	// ForkFrom is the view a fork was given, by its id, recorded with ForkView and kept once
-	// the view is let go of: only an ask about that view is answered.
-	ForkFrom string `json:"fork_from,omitempty"`
+	// the view is let go of: only an ask about that view is answered. ForkSource is the
+	// view's source workspace's volume, recorded with them: the clone is let go of only
+	// while it is a clone of that view.
+	ForkFrom   string `json:"fork_from,omitempty"`
+	ForkSource string `json:"fork_source,omitempty"`
 	// Released is a restore's guest released from the hold its golden was captured
 	// at, recorded once the release was answered: a VMM that runs proves only that its
 	// load was resumed, and a node that died between the two leaves its guest held.

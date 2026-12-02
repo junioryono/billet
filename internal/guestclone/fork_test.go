@@ -277,6 +277,27 @@ func TestAViewAForkCannotBeMadeFromIsRefusedAndLeavesNothing(t *testing.T) {
 
 			gitIn(t, view, "config", "remote.origin.promisor", "true")
 		}, want: ViewIncomplete},
+		// A FILTER IS A PROMISE TOO.
+		"a repository cloned with a filter": {spoil: func(t *testing.T, view string) {
+			t.Helper()
+
+			gitIn(t, view, "config", "remote.origin.partialCloneFilter", "blob:none")
+		}, want: ViewIncomplete},
+		// THE NEW BRANCH'S OWN UPSTREAM, which a plain push would follow to where the source's
+		// went.
+		"an upstream the new branch already has": {spoil: func(t *testing.T, view string) {
+			t.Helper()
+
+			gitIn(t, view, "config", "branch.billet/fork.remote", "origin")
+			gitIn(t, view, "config", "branch.billet/fork.merge", "refs/heads/main")
+		}, want: Failed},
+		// AN INCLUDE THAT DEPENDS ON WHERE THE REPOSITORY IS may hold a push setting once it is
+		// published and not now.
+		"an include that depends on where it is": {spoil: func(t *testing.T, view string) {
+			t.Helper()
+
+			gitIn(t, view, "config", "includeIf.gitdir:/work/.path", "pushes")
+		}, want: Failed},
 		// A PUSH SETTING IN AN INCLUDED FILE IS ONE AN UNSET DOES NOT REACH.
 		"push settings in an included file": {spoil: func(t *testing.T, view string) {
 			t.Helper()
@@ -517,6 +538,25 @@ func TestAForkAsRootGivesEveryEntryTheCheckoutsOwner(t *testing.T) {
 		if now.Uid != was.Uid || now.Mode != was.Mode || now.Ino != was.Ino {
 			t.Errorf("the view's %s changed: %d %o %d, was %d %o %d", name, now.Uid, now.Mode, now.Ino, was.Uid,
 				was.Mode, was.Ino)
+		}
+	}
+}
+
+// A PROMISOR TURNED OFF IS NO PROMISE: a remote's promisor set false is a repository with
+// every object of its own.
+func TestAPromisorTurnedOffIsNoPromise(t *testing.T) {
+	t.Parallel()
+
+	for listing, want := range map[string]bool{
+		"":                             false,
+		"remote.origin.promisor false": false,
+		"remote.origin.promisor OFF\n": false,
+		"remote.origin.promisor true":  true,
+		"remote.origin.partialclonefilter blob:none": true,
+		"extensions.partialclone origin":             true,
+	} {
+		if got := promises(listing); got != want {
+			t.Errorf("promises(%q) = %t, want %t", listing, got, want)
 		}
 	}
 }

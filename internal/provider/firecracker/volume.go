@@ -170,11 +170,37 @@ func (p *Provider) DetachVolume(
 // number, since the name may by now be another volume's. A disk whose number cannot
 // be read is told it, which discards a volume rather than publish one.
 func (p *Provider) flushBefore(ctx context.Context, device string) error {
+	_, err := p.flush(ctx, device, false)
+
+	return err
+}
+
+// flushStrict writes device back as flushBefore does, on the same one write-back a device
+// and the same kept losses, for a caller no PATCH follows (a view's snapshot): a write-back
+// that could not open the device is an error, and one already running when this was asked,
+// which may have begun before what the caller needs written was, is waited for, its loss
+// told, and followed by a fresh one.
+func (p *Provider) flushStrict(ctx context.Context, device string) error {
+	joined, err := p.flush(ctx, device, true)
+	if err != nil || !joined {
+		return err
+	}
+
+	if _, err := p.flush(ctx, device, true); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// flush is flushBefore and flushStrict: it answers whether it joined a write-back already
+// running.
+func (p *Provider) flush(ctx context.Context, device string, strict bool) (bool, error) {
 	if device == "" {
-		return nil
+		return false, nil
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return false, err
 	}
 	seq, known := p.diskSeqOf(device)
 
@@ -184,7 +210,7 @@ func (p *Provider) flushBefore(ctx context.Context, device string) error {
 		if lost := p.takeLossLocked(device, seq, known); lost != nil {
 			p.flushMu.Unlock()
 
-			return lost
+			return false, lost
 		}
 	}
 	if !running {
@@ -213,7 +239,7 @@ func (p *Provider) flushBefore(ctx context.Context, device string) error {
 		}
 		p.flushMu.Unlock()
 
-		return ctx.Err()
+		return running, ctx.Err()
 	}
 
 	select {
@@ -222,7 +248,7 @@ func (p *Provider) flushBefore(ctx context.Context, device string) error {
 		// been of the disk that had the name before, whose loss is not this one's and
 		// whose success says nothing of this one's writes.
 		if wb.seq != "" && known && wb.seq != seq {
-			return fmt.Errorf("firecracker: the write-back in flight for %s was of another disk", device)
+			return running, fmt.Errorf("firecracker: the write-back in flight for %s was of another disk", device)
 		}
 		if wb.lost != nil {
 			p.flushMu.Lock()
@@ -232,9 +258,13 @@ func (p *Provider) flushBefore(ctx context.Context, device string) error {
 			p.flushMu.Unlock()
 		}
 
-		return wb.lost
+		if strict && wb.openErr != nil {
+			return running, fmt.Errorf("firecracker: open %s to write it back: %w", device, wb.openErr)
+		}
+
+		return running, wb.lost
 	case <-ctx.Done():
-		return ctx.Err()
+		return running, ctx.Err()
 	}
 }
 
@@ -422,6 +452,9 @@ type writeBack struct {
 	waiting int
 	seq     string
 	lost    error
+	// openErr is an open of the device that failed, which a detach leaves to its PATCH and
+	// a strict caller is told.
+	openErr error
 }
 
 // writeBack opens device, writes it back if a caller is still waiting for it, and
@@ -436,7 +469,8 @@ func (p *Provider) writeBack(device string, wb *writeBack) {
 
 	switch {
 	case err != nil:
-		p.log.Info("could not open a cache volume to write it back before its detach; the detach will",
+		wb.openErr = err
+		p.log.Info("could not open a volume to write it back; a detach's PATCH writes it back after",
 			"device", device, "error", err)
 	case !wanted:
 		_ = disk.Close()

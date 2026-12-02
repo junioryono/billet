@@ -40,8 +40,9 @@ type WorkspaceViews interface {
 	CloneWorkspaceView(ctx context.Context, volume, deployment, view, clone string) error
 	// MapForkView answers the device the clone is mapped at here, mapping it once.
 	MapForkView(ctx context.Context, clone, deployment string) (string, error)
-	// ReleaseForkView unmaps the clone here and removes it; one gone is success.
-	ReleaseForkView(ctx context.Context, clone, deployment string) error
+	// ReleaseForkView unmaps the clone here and removes it, only while it is a clone of
+	// volume's view; one gone is success.
+	ReleaseForkView(ctx context.Context, clone, deployment, volume, view string) error
 }
 
 // viewSlot is the cache slot a fork's view is given in: /dev/vdc in the guest, which its
@@ -192,33 +193,20 @@ func (p *Provider) TakeView(ctx context.Context, instance, workspace, view strin
 }
 
 // writeBackCheckout writes back what the host holds of a checkout's device before a view
-// of it is taken: opened and synced, and any failure refuses the view, since no PATCH
-// follows to write it back as a detach's does (flushBefore). It waits no later than by,
-// the end of the hold's window: a store that has stopped answering holds no lease's lock
-// past it, its write-back left to end on its own.
+// of it is taken, strictly (flushStrict: one write-back a device, its loss kept until a
+// caller is told, and a failed open an error, since no PATCH follows to write it back as a
+// detach's does). It waits no later than by, the end of the hold's window: a store that
+// has stopped answering holds no lease's lock past it, and the write-back it left running
+// is the next view's to wait for, and its loss the next view's to be told.
 func (p *Provider) writeBackCheckout(ctx context.Context, device string, by time.Time) error {
-	done := make(chan error, 1)
-
-	go func() {
-		disk, err := p.openDisk(device)
-		if err != nil {
-			done <- err
-
-			return
-		}
-
-		done <- errors.Join(disk.Sync(), disk.Close())
-	}()
-
 	wait, cancel := context.WithDeadline(ctx, by)
 	defer cancel()
 
-	select {
-	case err := <-done:
-		return err
-	case <-wait.Done():
-		return fmt.Errorf("its write-back did not end inside the hold's window: %w", wait.Err())
+	if err := p.flushStrict(wait, device); err != nil {
+		return fmt.Errorf("its write-back did not end inside the hold's window, or failed: %w", err)
 	}
+
+	return nil
 }
 
 // forkSourcePredates and the host's other reasons, spelled as the wire's closed set
@@ -342,12 +330,12 @@ func (p *Provider) attachForkViewLocked(ctx context.Context, j jail, res *resour
 
 	switch {
 	case res.ForkView == "" && res.ForkFrom == "":
-		res.ForkView, res.ForkFrom = clone, fork.View.ID
+		res.ForkView, res.ForkFrom, res.ForkSource = clone, fork.View.ID, source
 
 		if err := p.writeResources(j, *res); err != nil {
 			return fmt.Errorf("%w: %w", errViewUnattached, err)
 		}
-	case res.ForkView != clone || res.ForkFrom != fork.View.ID:
+	case res.ForkView != clone || res.ForkFrom != fork.View.ID || res.ForkSource != source:
 		return fmt.Errorf("firecracker: %s holds the view %s of %s, not %s of %s", j.id, bounded(res.ForkView),
 			bounded(res.ForkFrom), clone, fork.View.ID)
 	}
@@ -427,6 +415,10 @@ func (p *Provider) ForkCheckout(ctx context.Context, instance string, from provi
 		wait = ForkWait
 	}
 
+	// THE POLL IS BOUNDED, THE RELEASE IS NOT CUT SHORT BY IT: a copy made lets go of its view
+	// in the command's own time.
+	command := ctx
+
 	ctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
 
@@ -437,7 +429,7 @@ func (p *Provider) ForkCheckout(ctx context.Context, instance string, from provi
 		case err != nil && errors.Is(err, provider.ErrForkRefused):
 			return err
 		case err == nil && out.State == guestclone.Cloned:
-			return p.releaseForkViewOf(ctx, instance, from.ID)
+			return p.releaseForkViewOf(command, instance, from.ID)
 		case err == nil && out.State == guestclone.Refused:
 			reason := string(out.Reason)
 			if !forkReason(out.Reason) {
@@ -445,7 +437,7 @@ func (p *Provider) ForkCheckout(ctx context.Context, instance string, from provi
 			}
 
 			return errors.Join(fmt.Errorf("firecracker: %s's guest refused its copy: %w", instance, refused(reason)),
-				p.releaseForkViewOf(ctx, instance, from.ID))
+				p.releaseForkViewOf(command, instance, from.ID))
 		}
 
 		wait := time.NewTimer(forkPoll)
@@ -619,7 +611,7 @@ func (p *Provider) releaseForkView(ctx context.Context, j jail, res *resources) 
 		return fmt.Errorf("firecracker: %s's view cannot be released: %w", j.id, err)
 	}
 
-	if err := views.ReleaseForkView(ctx, res.ForkView, p.owner); err != nil {
+	if err := views.ReleaseForkView(ctx, res.ForkView, p.owner, res.ForkSource, res.ForkFrom); err != nil {
 		return fmt.Errorf("firecracker: release %s's view %s: %w", j.id, res.ForkView, err)
 	}
 

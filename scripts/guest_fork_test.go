@@ -135,7 +135,7 @@ func TestTheAgentCopiesWhatItsHostAskedFromAViewMountedReadOnly(t *testing.T) {
 			mountedAt := strings.Index(text, "mount -t ext4 -o ro,noload,nosuid,nodev,noexec /dev/null "+viewRoot+"/view\n")
 			view := viewRoot + "/view"
 			if tc.mountFails {
-				view = viewRoot + "/none"
+				view = "/nonexistent/billet-fork-view"
 			}
 
 			ran := strings.Index(text, "billet guest clone fork --view "+view+" --checkout /work/acme/web\n")

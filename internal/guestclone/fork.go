@@ -165,7 +165,8 @@ func Fork(ctx context.Context, req ForkRequest, view, checkout string, opts Opti
 	var opened unix.Stat_t
 	if err := unix.Fstat(dst, &opened); err != nil || opened.Ino != made.Ino || devOf(&opened) != devOf(&made) ||
 		opened.Uid != uint32(os.Geteuid()) || permOf(&opened) != 0o700 {
-		return refuse(Failed)
+		// NOT PROVED THIS COPY'S, SO NOT REMOVED: it is left as it is, read as interrupted.
+		return Outcome{State: Refused, Reason: Interrupted}
 	}
 
 	c := copier{uid: int(st.Uid), gid: int(st.Gid), dev: devOf(&viewRoot)}
@@ -192,8 +193,8 @@ func Fork(ctx context.Context, req ForkRequest, view, checkout string, opts Opti
 	// A PARTIAL CLONE'S MISSING OBJECTS ARE PROMISED, WHICH fsck ACCEPTS: no object is fetched
 	// in a fork, so a repository that promises any is refused before git is asked.
 	switch promised, err := rs.quietOutput(ctx, staging, "config", "--get-regexp",
-		`^(extensions\.partialclone|remote\..*\.promisor)$`); {
-	case err == nil && promised != "":
+		`^(extensions\.partialclone|remote\..*\.(promisor|partialclonefilter))$`); {
+	case err == nil && promises(promised):
 		return refuse(ViewIncomplete)
 	case err != nil && exitCode(err) != 1:
 		return refuse(Failed)
@@ -239,6 +240,28 @@ func Fork(ctx context.Context, req ForkRequest, view, checkout string, opts Opti
 	}
 
 	return outcome
+}
+
+// promises reports whether git config's listing of a repository's partial-clone keys
+// promises objects: any key but a remote's promisor set to a false value of git's.
+func promises(listing string) bool {
+	for _, line := range strings.Split(listing, "\n") {
+		key, value, _ := strings.Cut(strings.TrimSpace(line), " ")
+		if key == "" {
+			continue
+		}
+
+		if strings.HasSuffix(key, ".promisor") {
+			switch strings.ToLower(value) {
+			case "false", "no", "off", "0":
+				continue
+			}
+		}
+
+		return true
+	}
+
+	return false
 }
 
 // viewRepository is why the view at src cannot be forked from, judged before anything is
@@ -564,12 +587,17 @@ func (r runner) branch(ctx context.Context, dir, branch string) error {
 	}
 
 	// WHAT GIT WOULD READ, includes and all: a push setting the repository's own file does not
-	// hold (an included file's, a worktree's) is not removed by an unset, and refuses the fork.
-	pattern := `^(remote\..*\.push|remote\.pushdefault)$`
+	// hold (an included file's, a worktree's) is not removed by an unset, and refuses the fork;
+	// so does any upstream the new branch already has, and any include that depends on where
+	// the repository is or what it is on, which may hold a push setting once it is published
+	// and not now.
+	branches := []string{regexp.QuoteMeta(strings.TrimPrefix(branch, "refs/heads/"))}
 	if short, ok := strings.CutPrefix(previous, "refs/heads/"); ok && short != "" {
-		pattern = `^(remote\..*\.push|remote\.pushdefault|branch\.` + regexp.QuoteMeta(short) +
-			`\.(pushremote|remote|merge))$`
+		branches = append(branches, regexp.QuoteMeta(short))
 	}
+
+	pattern := `^(remote\..*\.push|remote\.pushdefault|includeif\..*|branch\.(` + strings.Join(branches, "|") +
+		`)\.(pushremote|remote|merge))$`
 
 	switch left, err := r.quietOutput(ctx, dir, "config", "--get-regexp", pattern); {
 	case err == nil && left != "":

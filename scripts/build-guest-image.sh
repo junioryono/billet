@@ -2180,7 +2180,7 @@ fork_checkout() {
 	# A VIEW ONLY FROM THE MOUNT THIS MADE, under a directory root alone reaches; anything
 	# short of that hands the copy a path that names nothing, so it says it could not read
 	# the view, and never copies what a directory happened to hold.
-	view="$view_root/none"
+	view=/nonexistent/billet-fork-view
 	# AN EARLIER RUN'S MOUNT, from an agent that ended before it let go, is let go of first.
 	if mountpoint -q "$view_root/view" 2>/dev/null; then
 		umount "$view_root/view" 2>/dev/null || :

@@ -322,9 +322,14 @@ func (c *Client) MapForkView(ctx context.Context, clone, deployment string) (str
 
 // ReleaseForkView lets go of every mapping of deployment's clone on this host, never
 // forced, and removes it, answering nil only once the kernel's table shows none left and
-// the pool holds no clone of the name. A clone another deployment labelled is not touched.
-func (c *Client) ReleaseForkView(ctx context.Context, clone, deployment string) error {
+// the pool holds no clone of the name. A clone another deployment labelled, or that is no
+// clone of volume's view, is not touched.
+func (c *Client) ReleaseForkView(ctx context.Context, clone, deployment, volume, view string) error {
 	if err := checkForkViewCall(clone, deployment); err != nil {
+		return err
+	}
+
+	if err := checkViewCall(volume, deployment, view); err != nil {
 		return err
 	}
 
@@ -353,6 +358,11 @@ func (c *Client) ReleaseForkView(ctx context.Context, clone, deployment string) 
 		return fmt.Errorf("ceph: %s is labelled for deployment %s, not %s, so this deployment does not release it",
 			handle, bounded(owner), bounded(deployment))
 	default:
+		// ONLY THIS VIEW'S CLONE, which an attach refused to give a fork otherwise.
+		if err := c.requireForkViewParent(ctx, handle, volume, viewSnapPrefix+view); err != nil {
+			return err
+		}
+
 		mapped, err = c.mappingsOfThisImage(ctx, handle, clone)
 	}
 

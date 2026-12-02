@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -119,7 +120,7 @@ func (d *fakeDisk) MapForkView(_ context.Context, clone, deployment string) (str
 	return theViewDevice, nil
 }
 
-func (d *fakeDisk) ReleaseForkView(_ context.Context, clone, deployment string) error {
+func (d *fakeDisk) ReleaseForkView(_ context.Context, clone, deployment, _, _ string) error {
 	d.viewCall("release " + clone + " " + deployment)
 
 	d.mu.Lock()
@@ -719,26 +720,49 @@ func TestAViewWhoseWriteBackDoesNotEndIsNotTaken(t *testing.T) {
 	h.p.checkoutStopWithin = 200 * time.Millisecond
 
 	stuck := make(chan struct{})
+	entered := make(chan struct{}, 4)
 	t.Cleanup(func() { close(stuck) })
 
 	open := h.p.openDisk
 	h.p.openDisk = func(device string) (diskHandle, error) {
 		if device == theCheckoutDevice {
+			entered <- struct{}{}
 			<-stuck
 		}
 
 		return open(device)
 	}
 
-	start := time.Now()
-
-	snap, err := h.p.TakeView(t.Context(), theInstance, theWorkspaceID, theView)
-	if err == nil || snap != "" || errors.Is(err, provider.ErrForkRefused) {
-		t.Fatalf("a view whose write-back never ended = %q, %v; want could-not-tell", snap, err)
+	// A GUARD OF ITS OWN, so a regression that waits for ever fails here rather than at the
+	// package's timeout.
+	type answer struct {
+		snap string
+		err  error
 	}
 
-	if waited := time.Since(start); waited > 5*time.Second {
-		t.Errorf("TakeView waited %s on a write-back that never ended", waited)
+	answered := make(chan answer, 1)
+
+	go func() {
+		snap, err := h.p.TakeView(t.Context(), theInstance, theWorkspaceID, theView)
+		answered <- answer{snap, err}
+	}()
+
+	var got answer
+
+	select {
+	case got = <-answered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("TakeView waited for ever on a write-back that never ended")
+	}
+
+	if got.err == nil || got.snap != "" || errors.Is(got.err, provider.ErrForkRefused) {
+		t.Fatalf("a view whose write-back never ended = %q, %v; want could-not-tell", got.snap, got.err)
+	}
+
+	select {
+	case <-entered:
+	default:
+		t.Fatal("the write-back was never asked of the device")
 	}
 
 	for _, call := range h.disk.calledViews() {
@@ -853,5 +877,165 @@ func TestAForksCopyIsAnsweredOnlyForTheViewItWasGiven(t *testing.T) {
 
 	if slices.Contains(h.disk.calledViews(), "release "+theForkView()+" "+h.p.owner) || asked != 0 {
 		t.Errorf("an ask about another view let go of the fork's own, or asked its guest %d times", asked)
+	}
+}
+
+// failingSync is a disk whose write-back fails, as one whose writes were lost does.
+type failingSync struct{ diskHandle }
+
+func (failingSync) Sync() error { return errors.New("EIO") }
+
+// A WRITE-BACK LEFT RUNNING PAST ONE VIEW'S WINDOW IS THE NEXT VIEW'S TO WAIT FOR, AND ITS
+// LOSS THE NEXT VIEW'S TO BE TOLD: a later view never starts a write-back of its own beside
+// it, and a view is taken again only by a fresh one once the loss was told. (One no view
+// waits for when the device opens writes nothing back, and the next fresh one is told by
+// the kernel what was lost, as an unseen error is.)
+func TestAWriteBackLeftRunningIsWaitedForAndItsLossTold(t *testing.T) {
+	t.Parallel()
+
+	h, _ := viewSourceHarness(t, aSourceSpec(t))
+	h.p.checkoutStopWithin = 300 * time.Millisecond
+
+	release := make(chan struct{})
+
+	var opens atomic.Int64
+
+	open := h.p.openDisk
+	h.p.openDisk = func(device string) (diskHandle, error) {
+		d, err := open(device)
+		if device != theCheckoutDevice {
+			return d, err
+		}
+
+		if opens.Add(1) == 1 {
+			<-release
+
+			return failingSync{d}, err
+		}
+
+		return d, err
+	}
+
+	if _, err := h.p.TakeView(t.Context(), theInstance, theWorkspaceID, theView); err == nil {
+		t.Fatal("a view whose write-back did not end inside its window was taken")
+	}
+
+	// THE NEXT VIEW JOINS THE WRITE-BACK STILL RUNNING rather than start one beside it, and
+	// is told what it lost once it ends: it is released only once that view is waiting.
+	h.p.checkoutStopWithin = 10 * time.Second
+
+	next := make(chan error, 1)
+
+	go func() {
+		_, err := h.p.TakeView(t.Context(), theInstance, theWorkspaceID, theView)
+		next <- err
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+
+	for {
+		h.p.flushMu.Lock()
+		wb, running := h.p.flushing[theCheckoutDevice]
+		joined := running && wb.waiting > 0
+		h.p.flushMu.Unlock()
+
+		if joined {
+			break
+		}
+
+		if time.Now().After(deadline) {
+			t.Fatal("the next view never joined the write-back still running")
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	close(release)
+
+	select {
+	case err := <-next:
+		if err == nil || !strings.Contains(err.Error(), "EIO") {
+			t.Fatalf("the next view after a lost write-back = %v, want the loss told", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the next view never answered")
+	}
+
+	if snap, err := h.p.TakeView(t.Context(), theInstance, theWorkspaceID, theView); err != nil ||
+		snap != theCheckout+viewSnapPrefix+theView {
+		t.Fatalf("a view once the loss was told = %q, %v, want a fresh write-back and the view", snap, err)
+	}
+
+	if n := opens.Load(); n != 2 {
+		t.Errorf("the device was opened %d times, want the lost write-back's and one fresh", n)
+	}
+}
+
+// A VIEW THAT JOINS A WRITE-BACK ALREADY RUNNING WRITES BACK AGAIN once it ends: that one may
+// have begun before the guest held its writes, so its success says nothing of them.
+func TestAViewThatJoinsARunningWriteBackWritesBackAgain(t *testing.T) {
+	t.Parallel()
+
+	h, _ := viewSourceHarness(t, aSourceSpec(t))
+	h.p.checkoutStopWithin = 300 * time.Millisecond
+
+	release := make(chan struct{})
+
+	var opens atomic.Int64
+
+	open := h.p.openDisk
+	h.p.openDisk = func(device string) (diskHandle, error) {
+		if device == theCheckoutDevice && opens.Add(1) == 1 {
+			<-release
+		}
+
+		return open(device)
+	}
+
+	if _, err := h.p.TakeView(t.Context(), theInstance, theWorkspaceID, theView); err == nil {
+		t.Fatal("a view whose write-back did not end inside its window was taken")
+	}
+
+	h.p.checkoutStopWithin = 10 * time.Second
+
+	next := make(chan error, 1)
+
+	go func() {
+		_, err := h.p.TakeView(t.Context(), theInstance, theWorkspaceID, theView)
+		next <- err
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+
+	for {
+		h.p.flushMu.Lock()
+		wb, running := h.p.flushing[theCheckoutDevice]
+		joined := running && wb.waiting > 0
+		h.p.flushMu.Unlock()
+
+		if joined {
+			break
+		}
+
+		if time.Now().After(deadline) {
+			t.Fatal("the next view never joined the write-back still running")
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	close(release)
+
+	select {
+	case err := <-next:
+		if err != nil {
+			t.Fatalf("a view that joined a write-back that succeeded = %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the next view never answered")
+	}
+
+	if n := opens.Load(); n != 2 {
+		t.Errorf("the device was opened %d times, want the joined write-back's and a fresh one after it", n)
 	}
 }
