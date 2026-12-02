@@ -123,11 +123,24 @@ func (l *Listener) endKept(ctx context.Context, msg *Message) error {
 
 	var ids []string
 
+	// ONLY WHAT IS KEPT, ONCE THE ROWS ARE READ: most starts and completions name a job
+	// whose row a start already ended, or one a runner took at once, and a write a
+	// message for nothing is the writer slot spent for nothing. Before the rows are read
+	// every id is asked, since a row may be there.
 	for _, group := range [][]dispatch.Job{msg.Started, msg.Completed} {
 		for i := range group {
-			if id := group[i].JobID; id != "" && !slices.Contains(ids, id) {
-				ids = append(ids, id)
+			id := group[i].JobID
+			if id == "" || slices.Contains(ids, id) {
+				continue
 			}
+
+			if l.kept.loaded && !slices.ContainsFunc(l.kept.rows, func(r alloc.KeptAssignment) bool {
+				return r.JobID == id
+			}) {
+				continue
+			}
+
+			ids = append(ids, id)
 		}
 	}
 
