@@ -715,6 +715,8 @@ func TestBilletsCredentialsNeverReachAGuest(t *testing.T) {
 				req.Header.Set("X-Copied-Authorization", "Bearer "+issuerToken)
 				req.Header.Set("X-Client-Authorization", "Bearer app-token-123")
 				req.AddCookie(&http.Cookie{Name: "stolen", Value: wholeKey})
+				// A LIVE VIEW'S TOKEN, as its viewer offers it in the WebSocket's subprotocols.
+				req.Header.Set("Sec-WebSocket-Protocol", "billet.live-view.v1, billet.token.blv_"+strings.Repeat("V", 43))
 				req.RemoteAddr = "192.0.2.7:4321"
 
 				for _, v := range tc.authorization {
@@ -738,7 +740,7 @@ func TestBilletsCredentialsNeverReachAGuest(t *testing.T) {
 			for _, h := range []string{"Cf-Access-Jwt-Assertion", "Cf-Access-Client-Id", "Cf-Access-Client-Secret",
 				"Cf-Access-Token", "X-Billet-Csrf", "X-Forwarded-User", "Forwarded", "X-Api-Key",
 				"X-Original-Authorization", "X-Upstream-Authorization", "X-Copied-Authorization",
-				"X-Goog-Iap-Jwt-Assertion"} {
+				"X-Goog-Iap-Jwt-Assertion", "Sec-WebSocket-Protocol"} {
 				if sent.Header.Get(h) != "" {
 					t.Errorf("the guest was sent %s", h)
 				}

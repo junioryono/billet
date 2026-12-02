@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/config"
@@ -29,7 +31,12 @@ type WorkspaceTarget struct {
 	LedgerEpoch int64
 	Wire        int
 	Provider    config.ProviderKind
+	// Homes are the homes backends the registered process said it attaches.
+	Homes []string
 }
+
+// ServesHome reports whether the process said it attaches the homes backend kind.
+func (t WorkspaceTarget) ServesHome(kind string) bool { return slices.Contains(t.Homes, kind) }
 
 // WorkspaceTargetOf reports the process registered under a node's name, and whether
 // one is. A node that is not registered here, or whose registration has not
@@ -49,7 +56,7 @@ func (p *Plane) WorkspaceTargetOf(name string) (WorkspaceTarget, bool) {
 
 	return WorkspaceTarget{
 		Node: n.name, Incarnation: n.incarnation, LedgerEpoch: n.ledgerEpoch, Wire: n.wireVersion,
-		Provider: n.provider,
+		Provider: n.provider, Homes: slices.Clone(n.homes),
 	}, true
 }
 
@@ -62,6 +69,11 @@ type WorkspaceDispatch struct {
 	// VersionWorkspaces: what the command asks of the process, where its body cannot
 	// say (a workspace's teardown, whose checkout an older process would not let go of).
 	MinWire int
+	// SaveBy is a save's bound (CommandBrowserSave, #1023): the plane answers it undelivered
+	// once the bound has passed, and sets its SaveWithin from the time left when a process
+	// takes it, never from when it was queued, so a save that waited behind the node's
+	// other commands is not given its bound twice. Zero is no bound.
+	SaveBy time.Time
 }
 
 // WorkspaceCommand asks one host a workspace or golden command and waits for its
@@ -84,6 +96,13 @@ func (p *Plane) WorkspaceCommand(
 	// proved unique and released (#938). ANSWERED, NOT AN ERROR: nothing acted on it,
 	// which the controller records as a start not attempted rather than leave the compute
 	// launching for ever.
+	if why := refusedHomeFields(kind, body); why != "" {
+		return nodeapi.CommandResult{
+			Error:     fmt.Sprintf("nodeplane: a %s %s", kind, why),
+			Workspace: &nodeapi.WorkspaceResult{NotAttempted: true},
+		}, "", nil
+	}
+
 	if why := refusedDeliveries(kind, body); why != "" {
 		return nodeapi.CommandResult{
 			Error:     fmt.Sprintf("nodeplane: a %s %s", kind, why),
@@ -126,6 +145,7 @@ func (p *Plane) WorkspaceCommand(
 		minWire:             nodeapi.VersionWorkspaces,
 		expectedIncarnation: fence.Incarnation,
 		expectedProvider:    fence.Provider,
+		saveBy:              fence.SaveBy,
 	}
 
 	// AND ONLY TO A PROCESS THAT READS IT: an older one would start the workspace
@@ -160,6 +180,24 @@ func (p *Plane) WorkspaceCommand(
 		pend.minWire = max(pend.minWire, nodeapi.VersionWorkspaceSecrets)
 	}
 
+	// A HOME ONLY TO A PROCESS AT THE HOMES' WIRE THAT LISTED ITS BACKEND (VersionHomes,
+	// #513), checked again when it is taken: the controller asked the registration before
+	// it minted, and a replacement registered since may not attach it.
+	for _, d := range body.Deliveries {
+		if d.Kind == nodeapi.DeliveryHome && d.Home != nil {
+			pend.minWire = max(pend.minWire, nodeapi.VersionHomes)
+			pend.home = d.Home.Backend
+		}
+	}
+
+	// A WORKSPACE'S NAME OR ITS AGENT'S CONVERSATION, only to a process that reads them
+	// (VersionHomes): the controller sends neither below it. A DESTROY'S HOME IS A HINT and
+	// raises nothing: a node lets go of what its own record says it attached, and a node
+	// below the homes' wire never attached one, so holding its destroys would strand them.
+	if namesItsStart(body) {
+		pend.minWire = max(pend.minWire, nodeapi.VersionHomes)
+	}
+
 	// WHAT ONLY A NODE THAT SUSPENDS DOES, only to a process at the wire that says it
 	// (VersionWorkspaceSuspends, #1070): one placed there and taken by an older
 	// replacement would be asked of a backend that never said it can.
@@ -173,6 +211,13 @@ func (p *Plane) WorkspaceCommand(
 	// an older one would ignore its Browser and start nothing it could answer for.
 	if kind == nodeapi.CommandBrowserLaunch {
 		pend.minWire = max(pend.minWire, nodeapi.VersionBrowserSessions)
+	}
+
+	// A CONTEXT'S SAVE, AND A START THAT RESTORES ONE, ONLY TO A PROCESS THAT CARRIES
+	// CONTEXTS (VersionBrowserContexts, #1023): an older one would ignore the profile and
+	// start a fresh browser the session takes for its context, and refuses the save by kind.
+	if kind == nodeapi.CommandBrowserSave || (body.Browser != nil && body.Browser.Profile != nil) {
+		pend.minWire = max(pend.minWire, nodeapi.VersionBrowserContexts)
 	}
 
 	if fence.MinWire > pend.minWire {
@@ -216,6 +261,21 @@ func (p *Plane) WorkspaceCommand(
 // names no session or no identity, or whose egress is not said open with no network, and
 // a browser start on any other command (#1022).
 func checkBrowserStart(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) error {
+	// A SAVE NAMES ITS SESSION AND NOTHING A START SAYS: it stops the browser that runs,
+	// whatever it was started with.
+	if kind == nodeapi.CommandBrowserSave {
+		switch b := body.Browser; {
+		case b == nil || workspace.CheckID(b.Session) != nil || workspace.CheckID(body.Compute) != nil:
+			return fmt.Errorf("nodeplane: a %s names its session and its compute by their ids", kind)
+		case b.SaveWithin < 0:
+			return fmt.Errorf("nodeplane: a %s's bound is no time left", kind)
+		case b.Identity != "" || b.Learn || b.Open || b.Profile != nil:
+			return fmt.Errorf("nodeplane: a %s names its session and its launch alone", kind)
+		}
+
+		return nil
+	}
+
 	if kind != nodeapi.CommandBrowserLaunch {
 		if body.Browser != nil {
 			return fmt.Errorf("nodeplane: a %s carries a browser session's start, which only a %s does", kind,
@@ -241,6 +301,10 @@ func checkBrowserStart(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) 
 	case body.Volume != "" || body.Workspace != "":
 		return fmt.Errorf("nodeplane: a %s names a workspace or its checkout, which a browser session has none of",
 			kind)
+	case b.Launch != "" || b.SaveWithin != 0:
+		return fmt.Errorf("nodeplane: a %s names no launch and no save's bound, which only a save carries", kind)
+	case b.Profile != nil && !nodeapi.ValidProfile(*b.Profile):
+		return fmt.Errorf("nodeplane: a %s names a profile by a size and a SHA-256, and this one does not", kind)
 	}
 
 	return nil
@@ -250,6 +314,36 @@ func checkBrowserStart(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) 
 // not: only a workspace's start and a deliver carry any, a deliver carries at least one,
 // at most one of each kind, and each must be of a kind defined, whole
 // (nodeapi.WorkspaceDelivery.Check).
+// namesItsStart says whether body carries what only a workspace's start names: its name,
+// or its agent's conversation and whether it is resumed.
+func namesItsStart(body nodeapi.WorkspaceCommand) bool {
+	return body.Name != "" || body.AgentConversation != "" || body.AgentResume
+}
+
+// refusedHomeFields says why a command's home, name or conversation is not one its kind
+// carries, "" for none: a destroy alone names a home, and that home names no credential;
+// a workspace's start alone names the workspace and its conversation.
+func refusedHomeFields(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) string {
+	if namesItsStart(body) && !nodeapi.LaunchesWorkspace(kind) {
+		return "names a workspace or its conversation, and only a workspace's start does"
+	}
+
+	if body.AgentResume && body.AgentConversation == "" {
+		return "resumes its agent's conversation and names none"
+	}
+
+	switch {
+	case body.Home != nil && kind != nodeapi.CommandWorkspaceDestroy:
+		return "names a home, and only a destroy does"
+	case body.Home != nil:
+		if err := body.Home.CheckNamed(); err != nil {
+			return fmt.Sprintf("names a home that is refused: %v", err)
+		}
+	}
+
+	return ""
+}
+
 func refusedDeliveries(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) string {
 	deliveries := body.Deliveries
 	carries := nodeapi.LaunchesWorkspace(kind) || kind == nodeapi.CommandWorkspaceDeliver
@@ -352,6 +446,12 @@ func negotiatedWorkspaces(capability *nodeapi.WorkspaceCapability, negotiated in
 	// it, a node is taken to run none.
 	if negotiated < nodeapi.VersionBrowserSessions {
 		out.Browsers = false
+	}
+
+	// HOMES ONLY AT THE WIRE THAT CARRIES THEM (VersionHomes): below it, a node is taken to
+	// attach none, and is never sent one.
+	if negotiated < nodeapi.VersionHomes {
+		out.Homes = nil
 	}
 
 	return out

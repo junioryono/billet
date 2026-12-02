@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -158,5 +159,128 @@ func TestAssumeRoleWithoutACredentialSendsNothing(t *testing.T) {
 
 	if sent {
 		t.Error("a request was sent with no credential to sign it")
+	}
+}
+
+// A SESSION POLICY IS SENT AS IT WAS GIVEN, with no external id; and AssumeRole sends
+// none, so a Bedrock mint is never narrowed by a policy it was not given.
+func TestAssumeRoleWithPolicySendsThePolicyAndNoExternalID(t *testing.T) {
+	t.Parallel()
+
+	const policy = `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"elasticfilesystem:ClientMount","Resource":"*"}]}`
+
+	srv, form := stsServer(t, http.StatusOK, assumeOK)
+
+	if _, _, err := client(srv).AssumeRoleWithPolicy(t.Context(), "arn:aws:iam::123456789012:role/r",
+		"billet-1-2-abc", policy, time.Hour); err != nil {
+		t.Fatalf("AssumeRoleWithPolicy: %v", err)
+	}
+
+	if got := form.Get("Policy"); got != policy {
+		t.Errorf("Policy = %q, want %q", got, policy)
+	}
+
+	if form.Has("ExternalId") {
+		t.Errorf("an ExternalId was sent with a session policy: %q", form.Get("ExternalId"))
+	}
+
+	srv, form = stsServer(t, http.StatusOK, assumeOK)
+
+	if _, _, err := client(srv).AssumeRole(t.Context(), "arn:aws:iam::123456789012:role/r", "s", "e",
+		time.Hour); err != nil {
+		t.Fatalf("AssumeRole: %v", err)
+	}
+
+	if form.Has("Policy") {
+		t.Errorf("AssumeRole sent a Policy: %q", form.Get("Policy"))
+	}
+}
+
+// AN EMPTY POLICY IS REFUSED BEFORE ANYTHING IS SENT: it would return the role's whole
+// grant.
+func TestAssumeRoleWithPolicyRefusesNoPolicy(t *testing.T) {
+	t.Parallel()
+
+	var asked atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		asked.Store(true)
+		_, _ = io.WriteString(w, assumeOK) //nolint:errcheck // the client's answer is the assertion
+	}))
+	t.Cleanup(srv.Close)
+
+	for _, policy := range []string{"", "  \n"} {
+		if _, _, err := client(srv).AssumeRoleWithPolicy(t.Context(), "arn:aws:iam::123456789012:role/r", "s",
+			policy, time.Hour); err == nil || !strings.Contains(err.Error(), "session policy is required") {
+			t.Errorf("policy %q: %v", policy, err)
+		}
+	}
+
+	if asked.Load() {
+		t.Error("STS was asked for a credential with no session policy")
+	}
+}
+
+// A REFUSAL QUOTES STS, rid of the caller's own credential an endpoint echoed.
+func TestARefusalQuotesNoneOfTheCallersCredential(t *testing.T) {
+	t.Parallel()
+
+	const (
+		secret = "caller-secret-DO-NOT-LEAK"
+		token  = "caller-session-token-DO-NOT-LEAK"
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, "<ErrorResponse><Error><Code>AccessDenied</Code><Message>"+ //nolint:errcheck // the client's answer is the assertion
+			r.Header.Get("X-Amz-Security-Token")+" "+secret+"</Message></Error></ErrorResponse>")
+	}))
+	t.Cleanup(srv.Close)
+
+	c := New("us-west-2", srv.URL, awscreds.Static(awssig.Credentials{AccessKeyID: "AKIDEXAMPLE",
+		SecretAccessKey: secret, SessionToken: token}), srv.Client())
+
+	for name, call := range map[string]func() error{
+		"AssumeRole": func() error {
+			_, _, err := c.AssumeRoleWithPolicy(t.Context(), "arn:aws:iam::123456789012:role/r", "s", "{}", time.Hour)
+
+			return err
+		},
+		"Whoami": func() error { _, err := c.Whoami(t.Context()); return err },
+	} {
+		err := call()
+		if err == nil || !strings.Contains(err.Error(), "AccessDenied") || !strings.Contains(err.Error(), "[redacted]") {
+			t.Errorf("%s = %v, want the refusal with the echo redacted", name, err)
+
+			continue
+		}
+
+		if strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), token) {
+			t.Errorf("%s quoted the caller's credential: %v", name, err)
+		}
+	}
+}
+
+// A REDIRECT IS NEVER FOLLOWED: it would replay the signed request to wherever it pointed.
+func TestAnSTSRedirectIsNeverFollowed(t *testing.T) {
+	t.Parallel()
+
+	var followed atomic.Bool
+
+	elsewhere := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { followed.Store(true) }))
+	t.Cleanup(elsewhere.Close)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, elsewhere.URL, http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(srv.Close)
+
+	if _, _, err := client(srv).AssumeRoleWithPolicy(t.Context(), "arn:aws:iam::123456789012:role/r", "s", "{}",
+		time.Hour); err == nil {
+		t.Fatal("a redirect was answered as a credential")
+	}
+
+	if followed.Load() {
+		t.Error("the redirect was followed, replaying the signed request")
 	}
 }

@@ -123,9 +123,10 @@ const (
 const previewAuthority = "workspace.preview.invalid"
 
 // billetTokenPrefixes are how every credential billet mints begins (#517), an
-// application's key included (#1025), none of which is forwarded to a guest.
+// application's key (#1025) and a browser session's live view token (#1022) included,
+// none of which is forwarded to a guest.
 var billetTokenPrefixes = []string{webauth.AccessTokenPrefix, webauth.RefreshTokenPrefix, webauth.DeviceCodePrefix,
-	webauth.CodePrefix, webauth.ApplicationKeyPrefix}
+	webauth.CodePrefix, webauth.ApplicationKeyPrefix, webauth.LiveViewTokenPrefix}
 
 // previewCode is a hand-off from a control-plane session to one preview origin, single
 // use, redeemable only by the browser holding the hand-off secret its proof is the hash

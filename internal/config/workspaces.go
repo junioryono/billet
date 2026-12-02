@@ -28,6 +28,10 @@ type WorkspacesConfig struct {
 	// Network is every workspace's egress list and preview ports when its request
 	// names none, and the most a request may name (WorkspaceNetwork). Required.
 	Network *WorkspaceNetwork `yaml:"network"`
+	// Homes is where each workspace's owner's credential home lives (#513): set, every
+	// workspace start carries its owner's home, and a workspace is placed only on a node
+	// that serves that backend. Absent, no workspace is given a home. See homes.go.
+	Homes *HomesConfig `yaml:"homes,omitempty"`
 }
 
 // DefaultWorkspaceIdleWarning is how long a workspace goes unused before its owner

@@ -183,6 +183,7 @@ import (
 	"github.com/junioryono/billet/internal/archivestore"
 	"github.com/junioryono/billet/internal/awskms"
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/contextstore"
 	"github.com/junioryono/billet/internal/provider/codebuild"
 	"github.com/junioryono/billet/internal/provider/ec2"
 	"github.com/junioryono/billet/internal/store/ebss3"
@@ -241,6 +242,23 @@ type Backup struct {
 	// KMSKeyARN, when set, is the customer-managed key the bucket encrypts with.
 	// A full key ARN, not an alias or a bare id: IAM resource scoping needs one,
 	// and a bare `*` would grant every key in the account.
+	KMSKeyARN string
+}
+
+// BrowserContexts describes the bucket a control plane keeps browser contexts' sealed
+// versions in (#1023).
+//
+// A DELETE IS GRANTED, unlike Backup's: removing a deleted context's versions and a
+// superseded one is the store's own work. What makes a deleted context unopenable is
+// its shredded data key, which lives in the ledger and is reached by no grant here.
+type BrowserContexts struct {
+	// Bucket and Prefix land in an IAM Resource ARN, so both must be literal.
+	Bucket string
+	Prefix string
+	// Region is the bucket's, which a customer-managed key's ARN and its kms:ViaService
+	// condition name; empty is the policy's own region.
+	Region string
+	// KMSKeyARN, when set, is the customer-managed key the bucket encrypts with.
 	KMSKeyARN string
 }
 
@@ -444,6 +462,10 @@ type Inputs struct {
 	// instance profile to the co-located controller, so one role carries both;
 	// a standalone controller gets a policy with this and nothing else.
 	Backup *Backup
+	// BrowserContexts, when non-nil, adds the statements the CONTROL PLANE needs to keep
+	// an application's browser contexts in their bucket (#1023): only a controller seals
+	// and keeps a version, and a node holds none.
+	BrowserContexts *BrowserContexts
 	// Identity, when non-nil, adds the statements a CONTROL PLANE needs to read
 	// and publish this deployment's identity material. Only a controller ever gets
 	// these: a node holds no App key and no certificate authority.
@@ -713,6 +735,15 @@ func (in Inputs) Build() (Policy, error) {
 
 	if in.Backup != nil {
 		stmts, err := backupStatements(partition, suffix, in.Region, *in.Backup)
+		if err != nil {
+			return Policy{}, err
+		}
+
+		p.Statement = append(p.Statement, stmts...)
+	}
+
+	if in.BrowserContexts != nil {
+		stmts, err := browserContextStatements(partition, suffix, in.Region, in.Owner, *in.BrowserContexts)
 		if err != nil {
 			return Policy{}, err
 		}
@@ -1523,6 +1554,96 @@ func backupStatements(partition, suffix, region string, b Backup) ([]Statement, 
 				"StringEquals": map[string]any{
 					"kms:ViaService": fmt.Sprintf("s3.%s.%s", region, suffix),
 				},
+			},
+		})
+	}
+
+	return stmts, nil
+}
+
+// browserContextStatements are what a control plane keeps browser contexts with: the
+// objects under its prefix, and a customer-managed key through S3 alone.
+func browserContextStatements(partition, suffix, region, owner string, b BrowserContexts) ([]Statement, error) {
+	// THE COMPUTE'S REGION TOO, before a bucket's own replaces it: the partition this policy is
+	// for was taken from it, and one billet derives no endpoint for was taken as aws.
+	if region != "" {
+		if _, supported := config.PartitionOf(region); !supported {
+			return nil, fmt.Errorf("awspolicy: the policy's region %q is in a partition billet derives no endpoint "+
+				"for, so no browser context bucket is granted under it", region)
+		}
+	}
+
+	if b.Region != "" {
+		region = b.Region
+	}
+
+	// A BUCKET IN ANOTHER PARTITION, OR ONE BILLET DERIVES NO ENDPOINT FOR, is none this policy
+	// can grant, whether its region was named or taken from the compute's: its ARN would name
+	// it in the compute's partition, which no bucket there is.
+	if region != "" {
+		got, supported := config.PartitionOf(region)
+
+		switch {
+		case !supported:
+			return nil, fmt.Errorf("awspolicy: the browser context bucket's region %q is in a partition billet "+
+				"derives no endpoint for", region)
+		case got != partition:
+			return nil, fmt.Errorf("awspolicy: the browser context bucket's region %q is in partition %s, and this "+
+				"policy is for %s", region, got, partition)
+		}
+	}
+
+	if b.Bucket == "" || b.Prefix == "" {
+		return nil, errors.New("awspolicy: a browser context store needs its S3 bucket and prefix")
+	}
+
+	if err := literalARNComponent("browser context bucket", b.Bucket); err != nil {
+		return nil, err
+	}
+
+	if err := literalARNComponent("browser context prefix", b.Prefix); err != nil {
+		return nil, err
+	}
+
+	prefix := strings.TrimSuffix(b.Prefix, "/")
+
+	// ONE DEPLOYMENT'S OWN VERSIONS, under its id, when the policy is a deployment's: two
+	// sharing a bucket and its prefix never reach each other's, a delete included.
+	deployment := owner
+	if deployment == "" {
+		deployment = "*"
+	} else if err := literalARNComponent("deployment", deployment); err != nil {
+		return nil, err
+	}
+
+	stmts := []Statement{{
+		Sid: "BilletBrowserContextObjects", Effect: "Allow",
+		Action: contextstore.ObjectIAMActions(),
+		Resource: []string{fmt.Sprintf("arn:%s:s3:::%s/%s/%s/browser-contexts/*", partition, b.Bucket, prefix,
+			deployment)},
+	}}
+
+	if b.KMSKeyARN != "" {
+		if region == "" {
+			return nil, errors.New("awspolicy: a KMS-encrypted browser context bucket needs the region for the " +
+				"kms:ViaService condition")
+		}
+
+		if err := requireARN(b.KMSKeyARN, "kms", "key/", partition, region); err != nil {
+			return nil, fmt.Errorf("browser context KMS key: %w", err)
+		}
+
+		// ONE LITERAL KEY, as the sealing key's grant requires: no empty id and no policy
+		// variable, which IAM would read otherwise than S3 is sent.
+		if !config.ValidKMSKeyARN(b.KMSKeyARN) {
+			return nil, fmt.Errorf("awspolicy: the browser context KMS key %q is not one key's literal ARN", b.KMSKeyARN)
+		}
+
+		stmts = append(stmts, Statement{
+			Sid: "BilletBrowserContextKMSUse", Effect: "Allow",
+			Action: contextstore.KMSCryptoIAMActions(), Resource: []string{b.KMSKeyARN},
+			Condition: map[string]any{
+				"StringEquals": map[string]any{"kms:ViaService": fmt.Sprintf("s3.%s.%s", region, suffix)},
 			},
 		})
 	}

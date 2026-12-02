@@ -37,6 +37,10 @@ type Computes struct {
 	mu          sync.Mutex
 	absentSince map[string]time.Time
 	lastFind    map[string]time.Time
+
+	// homes names the home a workspace's destroy lets go of, nil for a deployment that
+	// gives none (homes.go).
+	homes Homes
 }
 
 // NewComputes carries computes over wire, recording in a, asking a running compute's
@@ -110,6 +114,15 @@ func (c *Computes) Launch(ctx context.Context, cmp workspace.Compute, kind nodea
 func (c *Computes) Start(ctx context.Context, cmp workspace.Compute, kind nodeapi.CommandKind,
 	body nodeapi.WorkspaceCommand,
 ) (*nodeapi.WorkspaceResult, bool, error) {
+	return c.StartAt(ctx, cmp, kind, body, 0)
+}
+
+// StartAt is Start held to a process at minWire at least, whatever the body says: a start
+// whose later commands only that wire carries (a browser context's save) never runs on a
+// process that could not take them.
+func (c *Computes) StartAt(ctx context.Context, cmp workspace.Compute, kind nodeapi.CommandKind,
+	body nodeapi.WorkspaceCommand, minWire int,
+) (*nodeapi.WorkspaceResult, bool, error) {
 	target, ok := c.wire.WorkspaceTargetOf(cmp.Node)
 	if !ok {
 		return nil, false, nil
@@ -123,7 +136,7 @@ func (c *Computes) Start(ctx context.Context, cmp workspace.Compute, kind nodeap
 	body.Compute, body.Provider = cmp.ID, cmp.Provider
 
 	res, _, err := c.Ask(ctx, cmp.Node, kind, body, nodeplane.WorkspaceDispatch{
-		Incarnation: target.Incarnation, Provider: cmp.Provider,
+		Incarnation: target.Incarnation, Provider: cmp.Provider, MinWire: minWire,
 	})
 	if err != nil {
 		return nil, false, err
@@ -202,8 +215,20 @@ func (c *Computes) Stop(ctx context.Context, cmp workspace.Compute) error {
 		return err
 	}
 
-	if _, ok := c.wire.WorkspaceTargetOf(cmp.Node); !ok {
+	target, ok := c.wire.WorkspaceTargetOf(cmp.Node)
+	if !ok {
 		return nil
+	}
+
+	// THE HOME ITS NODE LETS GO OF once the VMM is proved gone (#513): read before the
+	// destroy is asked, which waits when it cannot be told.
+	// A HINT, SO A DESTROY IS NEVER HELD FOR IT: one that cannot be named now goes without.
+	home, err := c.namedHome(ctx, cmp, target.Wire)
+	if err != nil {
+		c.log.Warn("a destroy goes without naming its home, which could not be read", "compute", cmp.ID,
+			"error", err)
+
+		home = nil
 	}
 
 	// A WORKSPACE'S VMM IS TORN DOWN ONLY BY A PROCESS THAT LETS GO OF ITS CHECKOUT, AND
@@ -223,7 +248,7 @@ func (c *Computes) Stop(ctx context.Context, cmp workspace.Compute) error {
 	}
 
 	res, _, err := c.Ask(ctx, cmp.Node, nodeapi.CommandWorkspaceDestroy,
-		nodeapi.WorkspaceCommand{Compute: cmp.ID, Provider: cmp.Provider}, dispatch)
+		nodeapi.WorkspaceCommand{Compute: cmp.ID, Provider: cmp.Provider, Home: home}, dispatch)
 	if err != nil {
 		return err
 	}

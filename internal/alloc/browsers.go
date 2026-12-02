@@ -31,11 +31,17 @@ type BrowserSessionRequest struct {
 	ApplicationID string
 	// KeyID is the key that asked, which a stream to the session is held to.
 	KeyID string
-	// ContextID is a context to start from (#1023), which nothing offers yet: it must
-	// be empty, and a session starts from a fresh profile.
-	ContextID   string
-	Interactive bool
-	GoldenID    string
+	// ContextID is a context to start from (#1023), empty for a fresh profile; and
+	// ContextEpoch the epoch the caller read it at, which chose the golden and the
+	// identity. Persist saves the context when the session is released, which makes it the
+	// context's one writer; SaveTimeout bounds that save, and a persisting start while one
+	// is in flight is told how long it may take.
+	ContextID    string
+	ContextEpoch int64
+	Persist      bool
+	SaveTimeout  time.Duration
+	Interactive  bool
+	GoldenID     string
 	// Asked is the identity the session's engine is started with, as one JSON object
 	// the caller checked, and Learn whether it learns the guest's own fields: kept, and
 	// sent byte for byte by every start of the session.
@@ -84,6 +90,19 @@ func (a *Allocator) CreateBrowserSession(ctx context.Context, req BrowserSession
 		q := state.WriteQueries(tx)
 		now := a.now()
 
+		// A CONTEXT'S WRITER AND ITS PIN ARE DECIDED WHERE THE SESSION IS RECORDED, as its
+		// quotas are, so two persisting starts cannot each find the context free; and BEFORE
+		// THE QUOTAS, so a writer that holds the application's last session still answers
+		// which of the two waits is for, and how long.
+		var fromVersion string
+
+		if req.ContextID != "" {
+			var err error
+			if fromVersion, err = admitContextSessionTx(ctx, q, req, now); err != nil {
+				return err
+			}
+		}
+
 		if err := a.admitSessionTx(ctx, q, req.ApplicationID, now); err != nil {
 			return err
 		}
@@ -121,9 +140,15 @@ func (a *Allocator) CreateBrowserSession(ctx context.Context, req BrowserSession
 			present[cp.Node] = workspace.CopyState(cp.State) == workspace.CopyPresent
 		}
 
+		// A CONTEXT'S SESSION ONLY WHERE ITS PROFILE CAN BE CARRIED (ContextWireVersion).
+		minWire := BrowserWireVersion
+		if req.ContextID != "" {
+			minWire = ContextWireVersion
+		}
+
 		node, site, cost, ok, err := a.placeWorkspaceCompute(ctx, tx, golden.VCPU, golden.Memory,
 			func(n nodeRow, c workspaceCaps) bool {
-				return c.browsers && n.wire >= BrowserWireVersion &&
+				return c.browsers && n.wire >= minWire &&
 					n.provider == golden.Provider && c.store == golden.StoreID && matching[n.name] &&
 					(golden.Shared || present[n.name])
 			})
@@ -160,17 +185,19 @@ func (a *Allocator) CreateBrowserSession(ctx context.Context, req BrowserSession
 		}
 
 		s = browser.Session{
-			ID: sessionID, ApplicationID: req.ApplicationID, KeyID: req.KeyID, Interactive: req.Interactive,
+			ID: sessionID, ApplicationID: req.ApplicationID, KeyID: req.KeyID, ContextID: req.ContextID,
+			Persist: req.Persist, FromVersion: fromVersion, Interactive: req.Interactive,
 			GoldenID: golden.ID, State: browser.StateStarting, ComputeID: computeID, Asked: req.Asked,
 			Learn: req.Learn, IdleTimeout: req.IdleTimeout.Truncate(time.Second), Deadline: now.Add(req.Lifetime).UTC(),
 			StartBy: now.Add(req.StartWithin).UTC(), LastActivity: parseStamp(at), CreatedAt: parseStamp(at),
 		}
 
 		if err := q.InsertBrowserSession(ctx, ledgerdb.InsertBrowserSessionParams{
-			ID: s.ID, ApplicationID: s.ApplicationID, KeyID: s.KeyID, Interactive: boolInt(s.Interactive),
-			GoldenID: s.GoldenID, State: string(s.State), ComputeID: s.ComputeID, Asked: s.Asked,
-			Learn: boolInt(s.Learn), IdleTimeoutS: int64(req.IdleTimeout / time.Second), Deadline: ts(s.Deadline),
-			StartBy: ts(s.StartBy), LastActivityAt: at, CreatedAt: at,
+			ID: s.ID, ApplicationID: s.ApplicationID, KeyID: s.KeyID, ContextID: s.ContextID,
+			Interactive: boolInt(s.Interactive), GoldenID: s.GoldenID, State: string(s.State), ComputeID: s.ComputeID,
+			Asked: s.Asked, Learn: boolInt(s.Learn), IdleTimeoutS: int64(req.IdleTimeout / time.Second),
+			Deadline: ts(s.Deadline), StartBy: ts(s.StartBy), LastActivityAt: at, CreatedAt: at,
+			Persist: boolInt(s.Persist), FromVersion: s.FromVersion,
 		}); err != nil {
 			return fmt.Errorf("alloc: record browser session %s: %w", s.ID, err)
 		}
@@ -192,11 +219,13 @@ func checkBrowserRequest(req BrowserSessionRequest) error {
 		return fmt.Errorf("%w: a session names its application by its id", ErrBrowserRefused)
 	case req.KeyID != "" && !edgeSessionID.MatchString(req.KeyID):
 		return fmt.Errorf("%w: a session names the key that asked by its id", ErrBrowserRefused)
-	case req.ContextID != "":
-		// NO CONTEXT YET (#1023): a session that asked for one and started from a fresh
-		// profile would not be what it asked.
-		return fmt.Errorf("%w: a session starts from a fresh profile; contexts are not offered yet",
-			ErrBrowserRefused)
+	case req.ContextID != "" && !edgeSessionID.MatchString(req.ContextID):
+		return fmt.Errorf("%w: a session names its context by its id", ErrBrowserRefused)
+	case req.Persist && req.ContextID == "":
+		// A SAVE NEEDS SOMEWHERE TO GO: a fresh profile persisted is a context nobody named.
+		return fmt.Errorf("%w: a session persists only a context it names", ErrBrowserRefused)
+	case req.Persist && req.SaveTimeout < time.Second:
+		return fmt.Errorf("%w: a persisting session's save is bounded", ErrBrowserRefused)
 	case workspace.CheckID(req.GoldenID) != nil:
 		return fmt.Errorf("%w: a session names its golden by its id", ErrBrowserRefused)
 	case req.Asked == "" || len(req.Asked) > maxAskedIdentity || strings.TrimSpace(req.Asked) != req.Asked:
@@ -511,6 +540,24 @@ func (a *Allocator) sessionEndedTx(ctx context.Context, q state.WriteOps, c work
 
 	s.EndedAt = a.now()
 
+	// A SAVE NOT KEPT BY NOW NEVER WILL BE: its profile went with the compute, and the
+	// session says it was released without it.
+	if s.Persist {
+		failed, err := a.failSaveOfSessionTx(ctx, q, s.ID)
+		if err != nil {
+			return err
+		}
+
+		if failed && s.Detail == "" {
+			s.Detail = "released without its save: " + saveLostWithCompute
+		}
+	}
+
+	// ITS LIVE VIEWS END WITH IT: none opens anything any more.
+	if _, err := q.DeleteBrowserLiveViewsOfSession(ctx, s.ID); err != nil {
+		return fmt.Errorf("alloc: forget session %s's live views: %w", s.ID, err)
+	}
+
 	return setSessionTx(ctx, q, s)
 }
 
@@ -539,6 +586,7 @@ func sessionsFrom(rows []ledgerdb.BrowserSession) []browser.Session {
 func sessionFrom(r *ledgerdb.BrowserSession) browser.Session {
 	return browser.Session{
 		ID: r.ID, ApplicationID: r.ApplicationID, KeyID: r.KeyID, ContextID: r.ContextID,
+		Persist: r.Persist == 1, FromVersion: r.FromVersion,
 		Interactive: r.Interactive == 1, GoldenID: r.GoldenID, State: browser.State(r.State), Epoch: r.Epoch,
 		ComputeID: r.ComputeID, Asked: r.Asked, Learn: r.Learn == 1, Identity: r.Identity, Launch: r.Launch,
 		Product: r.Product, IdleTimeout: time.Duration(r.IdleTimeoutS) * time.Second,

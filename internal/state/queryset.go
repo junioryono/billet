@@ -319,6 +319,12 @@ type ReadOps interface {
 	ReadOpenLostWorkspaceStore(ctx context.Context, storeID string) (ledgerdb.ReadOpenLostWorkspaceStoreRow, error)
 	CountStoreMembers(ctx context.Context, storeID string) (int64, error)
 	ListStoreHosts(ctx context.Context, storeID string) ([]ledgerdb.ListStoreHostsRow, error)
+	// EFS homes (migration 104, #1176).
+	ReadEFSHomeOwner(ctx context.Context, arg ledgerdb.ReadEFSHomeOwnerParams) (int64, error)
+	ListEFSHomeUIDsInRange(ctx context.Context, arg ledgerdb.ListEFSHomeUIDsInRangeParams) ([]int64, error)
+	ReadEFSHomeUIDOwner(ctx context.Context, uid int64) (ledgerdb.ReadEFSHomeUIDOwnerRow, error)
+	ReadEFSHomeAccessPoint(ctx context.Context,
+		arg ledgerdb.ReadEFSHomeAccessPointParams) (ledgerdb.ReadEFSHomeAccessPointRow, error)
 	// Sealing (migration 90).
 	CountDataKeysUnder(ctx context.Context, keyID string) (int64, error)
 	CountDataKeysByKey(ctx context.Context) ([]ledgerdb.CountDataKeysByKeyRow, error)
@@ -376,6 +382,26 @@ type ReadOps interface {
 	CountOpenBrowserSessionsOfApplication(ctx context.Context, applicationID string) (int64, error)
 	ListBrowserSessionStartsSince(ctx context.Context, arg ledgerdb.ListBrowserSessionStartsSinceParams) ([]string,
 		error)
+	// Browser contexts (migration 102, #1023).
+	ReadBrowserContext(ctx context.Context, id string) (ledgerdb.BrowserContext, error)
+	ReadBrowserContextByExternalID(ctx context.Context,
+		arg ledgerdb.ReadBrowserContextByExternalIDParams) (ledgerdb.BrowserContext, error)
+	CountStandingBrowserContextsOfApplication(ctx context.Context, applicationID string) (int64, error)
+	ListDeletedBrowserContexts(ctx context.Context, maxRows int64) ([]string, error)
+	ListContextWriters(ctx context.Context, contextID string) ([]ledgerdb.ListContextWritersRow, error)
+	ReadBrowserContextVersion(ctx context.Context, id string) (ledgerdb.BrowserContextVersion, error)
+	ReadBrowserContextVersionOfSession(ctx context.Context, sessionID string) (ledgerdb.BrowserContextVersion,
+		error)
+	ReadNewestBrowserContextVersion(ctx context.Context, contextID string) (ledgerdb.BrowserContextVersion, error)
+	ListBrowserContextBlobsToRemove(ctx context.Context,
+		arg ledgerdb.ListBrowserContextBlobsToRemoveParams) ([]ledgerdb.ListBrowserContextBlobsToRemoveRow, error)
+	// Browser sessions' live views (migration 105, #1022).
+	CountStandingBrowserLiveViews(ctx context.Context, arg ledgerdb.CountStandingBrowserLiveViewsParams) (int64, error)
+	CountBrowserLiveViewsOfSession(ctx context.Context, sessionID string) (int64, error)
+	ReadBrowserLiveViewByHash(ctx context.Context, tokenHash string) (ledgerdb.ReadBrowserLiveViewByHashRow, error)
+	ReadBrowserLiveView(ctx context.Context, viewID string) (ledgerdb.ReadBrowserLiveViewRow, error)
+	ListBrowserLiveViewsRevokedSince(ctx context.Context,
+		arg ledgerdb.ListBrowserLiveViewsRevokedSinceParams) ([]ledgerdb.ListBrowserLiveViewsRevokedSinceRow, error)
 }
 
 // WriteOps is ReadOps plus every generated query that mutates.
@@ -608,6 +634,7 @@ type WriteOps interface {
 	RecordWorkspaceActivity(ctx context.Context, arg ledgerdb.RecordWorkspaceActivityParams) (int64, error)
 	SetWorkspaceTokenRefusal(ctx context.Context, arg ledgerdb.SetWorkspaceTokenRefusalParams) (int64, error)
 	SetWorkspaceSecretsRefusal(ctx context.Context, arg ledgerdb.SetWorkspaceSecretsRefusalParams) (int64, error)
+	SetWorkspaceRemovalRefusal(ctx context.Context, arg ledgerdb.SetWorkspaceRemovalRefusalParams) (int64, error)
 	RequestWorkspace(ctx context.Context, arg ledgerdb.RequestWorkspaceParams) (int64, error)
 	SetGoldenState(ctx context.Context, arg ledgerdb.SetGoldenStateParams) (int64, error)
 	SetWorkspaceComputePhase(ctx context.Context, arg ledgerdb.SetWorkspaceComputePhaseParams) (int64, error)
@@ -620,6 +647,10 @@ type WriteOps interface {
 	SetWorkspaceViewState(ctx context.Context, arg ledgerdb.SetWorkspaceViewStateParams) (int64, error)
 	UpsertGoldenCopy(ctx context.Context, arg ledgerdb.UpsertGoldenCopyParams) error
 	UpsertNodeFingerprint(ctx context.Context, arg ledgerdb.UpsertNodeFingerprintParams) error
+
+	// EFS homes (migration 104, #1176).
+	InsertEFSHomeOwner(ctx context.Context, arg ledgerdb.InsertEFSHomeOwnerParams) error
+	UpsertEFSHomeAccessPoint(ctx context.Context, arg ledgerdb.UpsertEFSHomeAccessPointParams) error
 
 	// Sealing (migration 90).
 	InsertSealingDataKey(ctx context.Context, arg ledgerdb.InsertSealingDataKeyParams) error
@@ -657,6 +688,28 @@ type WriteOps interface {
 	SetBrowserSession(ctx context.Context, arg ledgerdb.SetBrowserSessionParams) (int64, error)
 	RecordBrowserSessionActivity(ctx context.Context, arg ledgerdb.RecordBrowserSessionActivityParams) (int64, error)
 	RecordNodeBrowserCapability(ctx context.Context, arg ledgerdb.RecordNodeBrowserCapabilityParams) error
+	InsertBrowserContext(ctx context.Context, arg ledgerdb.InsertBrowserContextParams) error
+	SetBrowserContextReady(ctx context.Context, arg ledgerdb.SetBrowserContextReadyParams) (int64, error)
+	MarkBrowserContextDeleted(ctx context.Context, arg ledgerdb.MarkBrowserContextDeletedParams) (int64, error)
+	MarkApplicationBrowserContextsDeleted(ctx context.Context,
+		arg ledgerdb.MarkApplicationBrowserContextsDeletedParams) (int64, error)
+	ShredApplicationBrowserContextDataKeys(ctx context.Context, applicationID string) (int64, error)
+	RemoveDeletedBrowserContext(ctx context.Context, contextID string) (int64, error)
+	InsertBrowserContextVersion(ctx context.Context, arg ledgerdb.InsertBrowserContextVersionParams) error
+	RecordBrowserContextVersionSaved(ctx context.Context,
+		arg ledgerdb.RecordBrowserContextVersionSavedParams) (int64, error)
+	SettleBrowserContextVersion(ctx context.Context, arg ledgerdb.SettleBrowserContextVersionParams) (int64, error)
+	FailSavingVersionOfSession(ctx context.Context, arg ledgerdb.FailSavingVersionOfSessionParams) (int64, error)
+	EndBrowserSessionPersist(ctx context.Context, id string) (int64, error)
+	SupersedeBrowserContextVersion(ctx context.Context, arg ledgerdb.SupersedeBrowserContextVersionParams) (int64,
+		error)
+	MarkBrowserContextBlobGone(ctx context.Context, arg ledgerdb.MarkBrowserContextBlobGoneParams) (int64, error)
+	RemoveGoneBrowserContextVersions(ctx context.Context) (int64, error)
+	InsertBrowserLiveView(ctx context.Context, arg ledgerdb.InsertBrowserLiveViewParams) error
+	DeleteRevokedBrowserLiveViewsOfSession(ctx context.Context,
+		arg ledgerdb.DeleteRevokedBrowserLiveViewsOfSessionParams) (int64, error)
+	DeleteBrowserLiveViewsOfSession(ctx context.Context, sessionID string) (int64, error)
+	RevokeBrowserLiveView(ctx context.Context, arg ledgerdb.RevokeBrowserLiveViewParams) (int64, error)
 }
 
 // The generated set must satisfy the whole contract. A query renamed or removed

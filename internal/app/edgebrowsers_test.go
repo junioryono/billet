@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -83,6 +84,94 @@ func TestAStartsRefusalIsTheAPIsWord(t *testing.T) {
 	var r *api.BrowserRefusal
 	if err := startRefusal(refused); !errors.As(err, &r) || r.Reason != "a lifetime of 1s is outside 30s to 1h0m0s" {
 		t.Errorf("a refused start = %v, want its own words", err)
+	}
+}
+
+// A LIVE VIEW MINT'S REFUSALS ARE THE API'S WORDS: each of the ledger's, and anything
+// else as it is, could-not-tell.
+func TestALiveViewMintsRefusalIsTheAPIsWord(t *testing.T) {
+	t.Parallel()
+
+	for err, want := range map[error]error{
+		alloc.ErrBrowserSessionNotFound:                                                api.ErrNoBrowserSession,
+		fmt.Errorf("x: %w", alloc.ErrBrowserSessionEnding):                             api.ErrBrowserSessionEnding,
+		fmt.Errorf("x: %w", alloc.ErrTooManyBrowserLiveViews):                          api.ErrTooManyLiveViews,
+		fmt.Errorf("x: %w", alloc.ErrBrowserLiveViewsHeld):                             api.ErrLiveViewsHeld,
+		alloc.ErrApplicationNotFound:                                                   api.ErrNoApplication,
+		fmt.Errorf("%w: application a1", alloc.ErrApplicationRemoved):                  api.ErrNoApplication,
+		fmt.Errorf("%w: a live view opens for 30s to 1h0m0s", alloc.ErrBrowserRefused): api.ErrBrowserRefused,
+	} {
+		if got := mintRefusal(err); !errors.Is(got, want) {
+			t.Errorf("mintRefusal(%v) = %v, want %v", err, got, want)
+		}
+	}
+
+	odd := errors.New("the ledger could not be read")
+	if got := mintRefusal(odd); !errors.Is(got, odd) || got.Error() != odd.Error() {
+		t.Errorf("mintRefusal of could-not-tell = %v, want it as it is", got)
+	}
+}
+
+// viewLedgerFake records the live view a mint asked the ledger to keep.
+type viewLedgerFake struct {
+	asked     alloc.NewBrowserLiveView
+	revoked   []string // each as view/application/key
+	revokeErr error
+}
+
+func (v *viewLedgerFake) MintBrowserLiveView(_ context.Context, n alloc.NewBrowserLiveView) (browser.LiveView, error) {
+	v.asked = n
+
+	return browser.LiveView{ID: "v1", SessionID: n.SessionID, Mode: n.Mode}, nil
+}
+
+func (v *viewLedgerFake) RevokeBrowserLiveView(_ context.Context, id, applicationID, keyID, _ string,
+) (browser.LiveView, error) {
+	v.revoked = append(v.revoked, id+"/"+applicationID+"/"+keyID)
+
+	return browser.LiveView{}, v.revokeErr
+}
+
+// A REVOKE'S REFUSALS ARE THE API'S WORDS: another application's token is none, and a
+// key that no longer stands is no application.
+func TestALiveViewRevokesRefusalIsTheAPIsWord(t *testing.T) {
+	t.Parallel()
+
+	for err, want := range map[error]error{
+		alloc.ErrBrowserLiveViewNotFound: api.ErrNoLiveView,
+		alloc.ErrApplicationNotFound:     api.ErrNoApplication,
+	} {
+		ledger := &viewLedgerFake{revokeErr: err}
+		e := &edgeBrowsers{views: ledger}
+
+		if _, got := e.RevokeLiveView(t.Context(), "a1", "k1", "v1", "application"); !errors.Is(got, want) {
+			t.Errorf("a revoke the ledger refused with %v = %v, want %v", err, got, want)
+		}
+
+		if len(ledger.revoked) != 1 || ledger.revoked[0] != "v1/a1/k1" {
+			t.Errorf("the revoke asked the ledger %v, want the view, its application and the caller's key",
+				ledger.revoked)
+		}
+	}
+}
+
+// THE TOKEN A MINT ANSWERS IS THE ONE WHOSE HASH IT KEEPS: blv_ and 256 bits, whole.
+func TestALiveViewsTokenIsWhatItsHashIsOf(t *testing.T) {
+	t.Parallel()
+
+	ledger := &viewLedgerFake{}
+	e := &edgeBrowsers{views: ledger}
+
+	minted, err := e.MintLiveView(t.Context(), api.LiveViewMint{ApplicationID: "a1", KeyID: "k1", SessionID: "s1",
+		Mode: browser.ViewInput, TTL: browser.DefaultViewTTL})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	token := minted.Token.Reveal()
+	if !strings.HasPrefix(token, webauth.LiveViewTokenPrefix) || len(token) != len(webauth.LiveViewTokenPrefix)+43 ||
+		ledger.asked.Hash != webauth.HashOf(token) {
+		t.Errorf("the token answered (%d bytes) is not the one whose hash was kept", len(token))
 	}
 }
 
