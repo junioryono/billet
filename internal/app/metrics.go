@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"log/slog"
+	"net"
 	"time"
 
 	"github.com/junioryono/billet/internal/config"
@@ -71,6 +72,15 @@ func ServeMetrics(ctx context.Context, role string, m *config.MetricsConfig, sou
 	slog.Default().Info("serving metrics", "role", role, "address", srv.Addr().String(), "pprof", m.Pprof)
 
 	return &Metrics{srv: srv, stop: srv.Close}, nil
+}
+
+// Addr is where the endpoint listens, nil when none is served.
+func (m *Metrics) Addr() net.Addr {
+	if m == nil {
+		return nil
+	}
+
+	return m.srv.Addr()
 }
 
 // Close stops the endpoint, waiting briefly for scrapes in flight. It is
