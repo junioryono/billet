@@ -98,6 +98,13 @@ func (e *exclusion) take(stateDir string, mayTakeOver func(previous string) erro
 		return nil
 	}
 
+	// THE DIRECTORY AS EVERY PROCESS NAMES IT, whatever directory each started in: a
+	// relative one would be read by another against its own.
+	stateDir, err := filepath.Abs(stateDir)
+	if err != nil {
+		return fmt.Errorf("egress: name the state directory absolutely: %w", err)
+	}
+
 	// NO RECORD THE READER WOULD REFUSE: one it cannot read is could-not-tell.
 	record := fmt.Sprintf("pid=%d state_dir=%s\n", os.Getpid(), strconv.Quote(stateDir))
 	if len(record) > maxHolderRecord {
@@ -128,16 +135,19 @@ func (e *exclusion) take(stateDir string, mayTakeOver func(previous string) erro
 
 		_ = f.Close()
 
+		// THE RECORD NAMES THE HOLDER ONLY WHEN THE KERNEL SAYS ITS PID HOLDS THE LOCK.
 		switch {
 		case readErr != nil:
 			return fmt.Errorf("%w (%s, whose holder could not be read: %w)", ErrExclusionHeld, path, readErr)
-		case lockErr == nil && locked && pid != holder.PID:
-			// ITS HOLDER HAS NOT WRITTEN ITS OWN RECORD YET: the one there is its predecessor's.
+		case lockErr == nil && locked && pid == holder.PID:
+			return fmt.Errorf("%w: %s, through %s", ErrExclusionHeld, holder, path)
+		case lockErr == nil && locked:
 			return fmt.Errorf("%w: pid %d, through %s, whose record still names its predecessor (%s)",
 				ErrExclusionHeld, pid, path, holder)
 		}
 
-		return fmt.Errorf("%w: %s, through %s", ErrExclusionHeld, holder, path)
+		return fmt.Errorf("%w (%s; who holds it could not be confirmed, its record naming %s)", ErrExclusionHeld,
+			path, holder)
 	}
 
 	// THE NAME STILL NAMES WHAT WAS LOCKED: a file unlinked under its holder and made again
@@ -286,8 +296,8 @@ func parseHolder(raw []byte) (Holder, error) {
 		return Holder{}, errors.New("the record's state directory is not quoted")
 	}
 
-	if dir == "" {
-		return Holder{}, errors.New("the record names no state directory")
+	if !filepath.IsAbs(dir) {
+		return Holder{}, errors.New("the record names no absolute state directory")
 	}
 
 	return Holder{PID: pid, StateDir: dir}, nil

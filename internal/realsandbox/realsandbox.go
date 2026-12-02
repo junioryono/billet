@@ -13,8 +13,9 @@ const (
 	EnvBridge = "BILLET_TEST_SANDBOX_BRIDGE"
 	// EnvRBD is the rbd the sandbox runs in the host's network namespace.
 	EnvRBD = "BILLET_TEST_SANDBOX_RBD"
-	// EnvChrootBase and EnvJailUIDMin choose the sandbox's chroot base and the first of
-	// its jail uids, for a host whose production node uses the defaults' ranges.
+	// EnvChrootBase carries the sandbox's own chroot base to the inner run; EnvJailUIDMin
+	// chooses the first of its jail uids, for a host whose nodes use ranges near the
+	// sandbox's default.
 	EnvChrootBase = "BILLET_TEST_CHROOT_BASE"
 	EnvJailUIDMin = "BILLET_TEST_JAIL_UID_MIN"
 	// EnvTag fixes the sandbox's tag (six hex digits), so its bridge, bst<tag>, is known

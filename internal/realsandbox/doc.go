@@ -27,12 +27,12 @@
 //   - cgroup2 mounted again in the child's mount namespace, which `ip netns exec`'s fresh
 //     sysfs hides, and the jailer needs;
 //   - a chroot base, so a snapshot store, claims and lifecycle locks, of its own
-//     (/srv/j<tag>, removed once it holds no jail, or BILLET_TEST_CHROOT_BASE: a longer
-//     one puts a jail's API socket past sun_path's 108 bytes), and a jail-uid range apart
+//     (/srv/j<tag>, made exclusively and removed once it holds no jail: a longer one puts
+//     a jail's API socket past sun_path's 108 bytes), and a jail-uid range apart
 //     from a production node's (BILLET_TEST_JAIL_UID_MIN, 960000 by default, 64 of them);
-//   - a teardown that ends every process in its namespace or rooted in its chroot base,
-//     each through a pidfd judged again, before it removes what it made, by name, and
-//     only what it made.
+//   - a teardown that ends every process in its namespace, or jailed under its chroot base
+//     (the jailer's --chroot-base-dir, or a VMM's --id naming a jail there), each through a
+//     pidfd judged again, before it removes what it made, by name, and only what it made.
 //
 // Everything is named with its tag and removed by that name when the outer test ends,
 // whether the inner run passed, failed or was killed. Nothing here imports billet's

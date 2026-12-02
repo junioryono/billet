@@ -456,6 +456,11 @@ func (h *Host) clearForeignGone(ctx context.Context) {
 // node is the one that can put them back. Asked under the exclusion and before this node
 // has booked anything, it only reads; could-not-tell refuses.
 func (h *Host) mayTakeOver(ctx context.Context, previous string) error {
+	own, err := filepath.Abs(h.stateDir)
+	if err != nil {
+		return fmt.Errorf("could not name this node's state directory absolutely: %w", err)
+	}
+
 	foreign, err := foreignRules(ctx, h.nft, h.stateDir)
 	if err != nil {
 		return fmt.Errorf("could not tell whether the egress tables still carry another node's guests: %w", err)
@@ -474,7 +479,7 @@ func (h *Host) mayTakeOver(ctx context.Context, previous string) error {
 		}
 	}
 
-	if previous == "" || previous == h.stateDir {
+	if previous == "" || previous == own {
 		return nil
 	}
 

@@ -75,6 +75,8 @@ func TestNftsWordForAnAbsentObjectIsReadInBothForms(t *testing.T) {
 		"nft -f -: exit status 127: nft: error while loading shared libraries: libnftables.so.1: cannot open " +
 			"shared object file: No such file or directory": false,
 		"nft -f -: exit status 1: Error: Could not process rule: Operation not permitted": false,
+		"nft -f -: exit status 1: Error: Could not process rule: Operation not permitted\n" +
+			"include \"/etc/x\": No such file or directory": false,
 	} {
 		if got := absent(errors.New(msg)); got != want {
 			t.Errorf("absent(%q) = %t, want %t", msg, got, want)

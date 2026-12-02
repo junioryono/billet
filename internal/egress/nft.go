@@ -152,8 +152,8 @@ func absent(err error) bool {
 	// nft at all (exit 127, "error while loading shared libraries"), which asked nothing.
 	msg := err.Error()
 
-	return strings.Contains(msg, "No such file or directory") && strings.Contains(msg, "Error: ") &&
-		!strings.Contains(msg, "exit status 127")
+	return !strings.Contains(msg, "exit status 127") && (strings.Contains(msg, "Error: No such file or directory") ||
+		strings.Contains(msg, "Error: Could not process rule: No such file or directory"))
 }
 
 // baseScript makes the three tables what they should be, atomically, whatever they hold:

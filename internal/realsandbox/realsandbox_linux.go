@@ -136,12 +136,9 @@ func sameNamespace(a, b string) (bool, error) {
 	return sa.Dev == sb.Dev && sa.Ino == sb.Ino, nil
 }
 
-// chrootBase is the sandbox's: the operator's, or its own under DefaultChrootPrefix.
+// chrootBase is the sandbox's own, under DefaultChrootPrefix: never one an operator
+// names, since what its teardown ends is judged by a jail under it.
 func chrootBase(tag string) string {
-	if base := os.Getenv(EnvChrootBase); base != "" {
-		return base
-	}
-
 	return DefaultChrootPrefix + tag
 }
 
@@ -220,10 +217,7 @@ type sandboxNet struct {
 // made is what a Build has made, each recorded once it is made and taken down by name.
 type made struct {
 	netns, uplink, table, etc, leases, chroot bool
-	// uids says the jails' uid block is the one this sandbox derived from its tag, never
-	// an operator's, so teardown may end what runs under it.
-	uids    bool
-	dnsmasq *exec.Cmd
+	dnsmasq                                   *exec.Cmd
 	// ns is the namespace `ip netns add` made, by device and inode, read once it was made:
 	// what teardown judges processes by, and what the name must still pin to be removed.
 	ns syscall.Stat_t
@@ -260,11 +254,11 @@ func Build(t *testing.T) Sandbox {
 			"for its bridge bst<%s> in %s", EnvCephFSNetwork, EnvTag, EnvGuard)
 	}
 
-	// ITS OWN BLOCK OF JAIL UIDS, from its tag unless an operator named one, so what
-	// teardown ends by uid is this sandbox's.
-	uidMin, derived := DefaultJailUIDMin+(int(raw[1]&0x3f)<<8|int(raw[2]))*DefaultJailUIDCount, true
+	// ITS OWN BLOCK OF JAIL UIDS, from its tag unless an operator named one, apart from a
+	// production node's and, but for a chance of 1 in 16384, another sandbox's.
+	uidMin := DefaultJailUIDMin + (int(raw[1]&0x3f)<<8|int(raw[2]))*DefaultJailUIDCount
 	if os.Getenv(EnvJailUIDMin) != "" {
-		uidMin, derived = jailUIDMin(t), false
+		uidMin = jailUIDMin(t)
 	}
 
 	s := Sandbox{
@@ -277,7 +271,7 @@ func Build(t *testing.T) Sandbox {
 		inside:  fmt.Sprintf("198.19.%d.%d", raw[0], raw[1]&0xfc|2),
 		subnet:  fmt.Sprintf("10.250.%d", raw[2])}
 
-	m := made{uids: derived}
+	var m made
 
 	t.Cleanup(func() { teardown(t, s, n, &m) })
 
@@ -298,15 +292,13 @@ func Build(t *testing.T) Sandbox {
 		t.Fatalf("realsandbox: read the namespace %s just made: %v", s.Name, err)
 	}
 
-	// ITS OWN CHROOT BASE, unless an operator named a shared one: the jails, claims and
-	// locks of this sandbox's runs and no other's.
-	if os.Getenv(EnvChrootBase) == "" {
-		if err := os.Mkdir(s.ChrootBase, 0o700); err != nil { //nolint:gosec // G703: the prefix and a tag of six hex digits
-			t.Fatalf("realsandbox: %s is another sandbox's or could not be made: %v", s.ChrootBase, err)
-		}
-
-		m.chroot = true
+	// ITS OWN CHROOT BASE, made exclusively: the jails, claims and locks of this sandbox's
+	// runs and no other's, and what its teardown knows its VMMs by.
+	if err := os.Mkdir(s.ChrootBase, 0o700); err != nil { //nolint:gosec // G703: the prefix and a tag of six hex digits
+		t.Fatalf("realsandbox: %s is another sandbox's or could not be made: %v", s.ChrootBase, err)
 	}
+
+	m.chroot = true
 
 	run(t, "ip", "link", "add", n.uplink, "type", "veth", "peer", "name", "eth0", "netns", s.Name)
 	m.uplink = true
@@ -615,18 +607,10 @@ func endEveryProcessOf(ctx context.Context, t *testing.T, s Sandbox, m *made) bo
 			return true
 		}
 
-		// BY UID ONLY WITHIN THE BLOCK THIS SANDBOX DERIVED, AND ONLY FOR A JAILED VMM OF ITS
-		// OWN CHROOT BASE: the jailer gives that uid only to what it starts there, which its
-		// command line names (--chroot-base-dir), so another's process in the block is left.
-		var st syscall.Stat_t
-		if m.uids && syscall.Stat(fmt.Sprintf("/proc/%d", pid), &st) == nil &&
-			int(st.Uid) >= s.JailUIDMin && int(st.Uid) < s.JailUIDMin+s.JailUIDCount && jailedUnder(pid, s.ChrootBase) {
-			return true
-		}
-
-		root, err := os.Readlink(fmt.Sprintf("/proc/%d/root", pid))
-
-		return m.chroot && err == nil && strings.HasPrefix(root, s.ChrootBase+"/")
+		// A JAILED VMM, in a namespace of its own and pivoted into its jail, by a jail under
+		// the chroot base this run made exclusively: its jailer names the base, and the VMM's
+		// --id a jail there (jailedUnder). Never by a uid alone, nor a base it did not make.
+		return m.chroot && jailedUnder(pid, s.ChrootBase)
 	}
 
 	for {

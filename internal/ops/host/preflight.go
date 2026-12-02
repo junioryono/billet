@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -663,8 +664,12 @@ func checkEgress(ctx context.Context, env cli.Env, cfg *config.Config) error {
 	owned.state, owned.stateErr = egress.LookAtExclusion()
 	owned.foreign, owned.foreignErr = egress.ForeignRules(ctx, app.EgressStateDir(cfg))
 
-	if last := owned.state.Last.StateDir; owned.stateErr == nil && !owned.state.Held && last != "" &&
-		last != app.EgressStateDir(cfg) {
+	own, err := filepath.Abs(app.EgressStateDir(cfg))
+	if err != nil {
+		own = app.EgressStateDir(cfg)
+	}
+
+	if last := owned.state.Last.StateDir; owned.stateErr == nil && !owned.state.Held && last != "" && last != own {
 		owned.lastGuests, owned.lastErr = egress.LastOwnersGuests(last)
 	}
 
@@ -691,7 +696,11 @@ type egressOwnership struct {
 // them, a running guest of another node's still holds rules there while nobody does, or
 // either could not be told.
 func judgeEgressOwner(env cli.Env, cfg *config.Config, owned egressOwnership) error {
+	// AS THE RECORD NAMES IT: absolutely.
 	own := app.EgressStateDir(cfg)
+	if abs, err := filepath.Abs(own); err == nil {
+		own = abs
+	}
 
 	var refused []error
 

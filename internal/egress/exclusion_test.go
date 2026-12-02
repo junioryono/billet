@@ -555,6 +555,7 @@ func TestTheExclusionsHolderIsReadAsItWasWritten(t *testing.T) {
 		"", "pid=4242 state_dir=\"/x\"", "pid=0 state_dir=\"/x\"\n", "pid=x state_dir=\"/x\"\n",
 		"state_dir=\"/x\" pid=1\n", "pid=1 state_dir=/x\n", "pid=1 state_dir=\"/x\"\npid=2 state_dir=\"/y\"\n",
 		"pid=1 state_dir=\"\"\n",
+		"pid=1 state_dir=\"state/egress\"\n",
 		"pid=1 state_dir=\"" + strings.Repeat("a", maxHolderRecord) + "\"\n",
 	} {
 		if h, err := parseHolder([]byte(bad)); err == nil {
