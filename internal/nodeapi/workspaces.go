@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/netip"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -112,6 +114,23 @@ type WorkspaceCapability struct {
 	// (provider.BrowserHost's BrowserReady), from VersionBrowserSessions (#1022). Absent,
 	// no session is placed on it.
 	Browsers bool `json:"browsers,omitempty"`
+	// Homes are the credential homes backends it attaches to a workspace's guest, from
+	// VersionHomes (#513): each an object, so what a node proves of a backend (its reach,
+	// #1154) is a field of its own beside the kind. Absent, it attaches none, and a
+	// deployment whose workspaces have homes places none on it.
+	Homes []HomeBackend `json:"homes,omitempty"`
+}
+
+// HomeBackend is one credential homes backend a node attaches.
+type HomeBackend struct {
+	// Kind is the backend, as server.workspaces.homes.backend names it:
+	// config.HomesCephFS or config.HomesEFS.
+	Kind string `json:"kind"`
+}
+
+// ServesHome reports whether c lists the homes backend kind.
+func (c WorkspaceCapability) ServesHome(kind string) bool {
+	return slices.ContainsFunc(c.Homes, func(h HomeBackend) bool { return h.Kind == kind })
 }
 
 // SnapshotEvidence is a golden's manifest on the wire: what its capture published,
@@ -195,6 +214,18 @@ type WorkspaceCommand struct {
 	// kind they do not define (WorkspaceDelivery.Check). The repository token is the one
 	// kind defined (VersionRepositoryToken).
 	Deliveries WorkspaceDeliveries `json:"deliveries,omitempty"`
+	// Name is the workspace's name on a launch, fork or resume, from VersionHomes: what its
+	// agent's Remote Control session is titled. AgentConversation is the agent's
+	// conversation, its id always billet's (#1037), from VersionHomes, and AgentResume says
+	// a start resumes it rather than beginning a new one under that id; AgentResume is
+	// refused without a conversation. None is a credential.
+	Name              string `json:"name,omitempty"`
+	AgentConversation string `json:"agent_conversation,omitempty"`
+	AgentResume       bool   `json:"agent_resume,omitempty"`
+	// Home is the home a destroy's node lets go of once the VMM is proved gone, from
+	// VersionHomes: its backend, its owner and, for EFS, its access point, never a
+	// credential (HomeDelivery.CheckNamed). On a destroy only.
+	Home *HomeDelivery `json:"home,omitempty"`
 	// Browser is what a browser session's launch starts in its guest
 	// (CommandBrowserLaunch, VersionBrowserSessions): its engine's identity, and whether
 	// the engine learns the guest's own fields.
@@ -316,7 +347,7 @@ func (ds WorkspaceDeliveries) Has(kind string) bool {
 // writes a delivery's credential as the wire does.
 func (c WorkspaceCommand) LogValue() slog.Value {
 	return slog.GroupValue(slog.String("compute", c.Compute), slog.String("workspace", c.Workspace),
-		slog.Any("deliveries", c.Deliveries.Kinds()))
+		slog.Any("deliveries", c.Deliveries.Kinds()), slog.Bool("home", c.Home != nil))
 }
 
 // DeliveryRepositoryToken is a workspace's repository token (#1001, ADR-017): an
@@ -328,6 +359,192 @@ const DeliveryRepositoryToken = "repository-token"
 // controller resolved for it, which the node pushes to the guest's receiver over vsock
 // once the fork is recorded proved unique and released. Secrets carries it.
 const DeliveryWorkspaceSecrets = "workspace-secrets"
+
+// DeliveryHome is a workspace's owner's credential home (#513, #1176): its backend and
+// its owner by GitHub's ids, and for an EFS home the access point and the credential the
+// node's tunnel mounts it with. The node attaches it and hands the guest only what it
+// mounts, once the fork is recorded proved unique and released. Home carries it.
+const DeliveryHome = "home"
+
+// HomeDelivery is a workspace's home as a delivery carries it.
+type HomeDelivery struct {
+	// Backend is config.HomesCephFS or config.HomesEFS.
+	Backend string `json:"backend"`
+	// Owner is whose home it is, by GitHub's numeric ids: never a login.
+	Owner HomeOwner `json:"owner"`
+	// EFS is an EFS home's, required for config.HomesEFS and refused otherwise.
+	EFS *EFSHomeDelivery `json:"efs,omitempty"`
+}
+
+// HomeOwner is a home's owner by GitHub's numeric ids.
+type HomeOwner struct {
+	Org  int64 `json:"org"`
+	User int64 `json:"user"`
+}
+
+// EFSHomeDelivery is what a node's tunnel needs to mount an owner's EFS home (#1177,
+// #1178): the file system, its region and mount targets, the owner's access point and
+// the uid it forces, and a credential the control plane minted for that one access
+// point. The node holds the credential in memory only and never hands it to the guest.
+type EFSHomeDelivery struct {
+	FileSystem string `json:"file_system"`
+	Region     string `json:"region"`
+	// AccessPoint is the access point's id, and AccessPointARN its ARN, which the
+	// credential's session policy names.
+	AccessPoint    string `json:"access_point"`
+	AccessPointARN string `json:"access_point_arn"`
+	// MountTargets are the file system's available mount targets' addresses, IPv4, in the
+	// order the node tries them.
+	MountTargets []string `json:"mount_targets"`
+	// UID is the uid the access point forces, and its gid.
+	UID int64 `json:"uid"`
+	// AccessKeyID, SecretAccessKey and SessionToken are the credential, and ExpiresAt
+	// when STS stops accepting it. The secret and the token are Credentials, held by
+	// pointer, so they render redacted everywhere but on the wire.
+	AccessKeyID     string      `json:"access_key_id"`
+	SecretAccessKey *Credential `json:"secret_access_key"`
+	SessionToken    *Credential `json:"session_token"`
+	ExpiresAt       time.Time   `json:"expires_at"`
+}
+
+// The bounds a home's delivery is held to.
+const (
+	maxMountTargets = 16
+	maxHomeField    = 256
+)
+
+var (
+	homeFileSystemRe  = regexp.MustCompile(`^fs-[0-9a-f]{8,40}$`)
+	homeAccessPointRe = regexp.MustCompile(`^fsap-[0-9a-f]{8,40}$`)
+	homeRegionRe      = regexp.MustCompile(`^[a-z]{2,}(-[a-z]+)+-\d+$`)
+	homeAccessKeyRe   = regexp.MustCompile(`^[A-Z0-9]{16,128}$`)
+	// homeAccessPointARNRe is an access point's ARN whole, its region captured: the one a
+	// credential's session policy names.
+	homeAccessPointARNRe = regexp.MustCompile(
+		`^arn:aws(-cn|-us-gov)?:elasticfilesystem:([a-z]{2,}(-[a-z]+)+-\d+):\d{12}:access-point/(fsap-[0-9a-f]{8,40})$`)
+)
+
+// Check refuses a home a node could not attach as written. Its words name a field,
+// never a credential.
+func (h HomeDelivery) Check() error {
+	if h.Owner.Org <= 0 || h.Owner.User <= 0 {
+		return errors.New("a home's owner is not a GitHub organisation and user by positive ids")
+	}
+
+	switch h.Backend {
+	case config.HomesCephFS:
+		if h.EFS != nil {
+			return errors.New("a cephfs home carries an EFS home's fields")
+		}
+
+		return nil
+	case config.HomesEFS:
+		if h.EFS == nil {
+			return errors.New("an EFS home carries no access point or credential")
+		}
+
+		return h.EFS.check()
+	default:
+		return fmt.Errorf("a home of backend %q, which nothing defines", boundedKind(h.Backend))
+	}
+}
+
+func (e EFSHomeDelivery) check() error {
+	switch {
+	case !homeFileSystemRe.MatchString(e.FileSystem):
+		return errors.New("an EFS home's file system is not one")
+	case !homeRegionRe.MatchString(e.Region):
+		return errors.New("an EFS home's region is not an AWS region")
+	case !homeAccessPointRe.MatchString(e.AccessPoint):
+		return errors.New("an EFS home's access point is not one")
+	case !accessPointARNNames(e.AccessPointARN, e.AccessPoint, e.Region):
+		return errors.New("an EFS home's access point ARN is not its access point's, in its region")
+	case len(e.MountTargets) == 0 || len(e.MountTargets) > maxMountTargets:
+		return fmt.Errorf("an EFS home names %d mount targets, and it needs 1 to %d", len(e.MountTargets),
+			maxMountTargets)
+	case e.UID <= 0:
+		return errors.New("an EFS home's uid is not positive")
+	case !homeAccessKeyRe.MatchString(e.AccessKeyID):
+		return errors.New("an EFS home's credential has no access key id")
+	case e.SecretAccessKey == nil || *e.SecretAccessKey == "" || len(*e.SecretAccessKey) > maxHomeField:
+		return errors.New("an EFS home's credential has no secret")
+	case e.SessionToken == nil || *e.SessionToken == "" || len(*e.SessionToken) > 4*maxDeliveredToken:
+		return errors.New("an EFS home's credential has no session token, or one longer than STS mints")
+	case e.ExpiresAt.IsZero():
+		return errors.New("an EFS home's credential does not say when it expires")
+	}
+
+	for _, mt := range e.MountTargets {
+		addr, err := netip.ParseAddr(mt)
+		if err != nil || !addr.Is4() {
+			return errors.New("an EFS home's mount target is not an IPv4 address")
+		}
+	}
+
+	return nil
+}
+
+// accessPointARNNames reports whether arn is the access point id's, in region.
+func accessPointARNNames(arn, id, region string) bool {
+	m := homeAccessPointARNRe.FindStringSubmatch(arn)
+
+	return len(m) > 4 && m[4] == id && m[2] == region
+}
+
+// CheckNamed refuses a home a destroy may not name: one Check would refuse but for its
+// credential, or one that carries any of a credential, which a destroy never does.
+func (h HomeDelivery) CheckNamed() error {
+	if h.Owner.Org <= 0 || h.Owner.User <= 0 {
+		return errors.New("a home's owner is not a GitHub organisation and user by positive ids")
+	}
+
+	switch h.Backend {
+	case config.HomesCephFS:
+		if h.EFS != nil {
+			return errors.New("a cephfs home carries an EFS home's fields")
+		}
+
+		return nil
+	case config.HomesEFS:
+		// AN EFS HOME A DESTROY NAMES MAY NAME NO ACCESS POINT: its node lets go of what it
+		// attached to the compute, whichever access point that was.
+		if h.EFS == nil {
+			return nil
+		}
+
+		switch {
+		case h.EFS.AccessKeyID != "" || h.EFS.SecretAccessKey != nil || h.EFS.SessionToken != nil ||
+			!h.EFS.ExpiresAt.IsZero():
+			return errors.New("a home a destroy names carries a credential")
+		case !homeFileSystemRe.MatchString(h.EFS.FileSystem) || !homeAccessPointRe.MatchString(h.EFS.AccessPoint):
+			return errors.New("an EFS home a destroy names is not a file system's access point")
+		}
+
+		return nil
+	default:
+		return fmt.Errorf("a home of backend %q, which nothing defines", boundedKind(h.Backend))
+	}
+}
+
+// LogValue renders a home by its backend, owner and access point, never its credential.
+func (h HomeDelivery) LogValue() slog.Value {
+	attrs := []slog.Attr{slog.String("backend", h.Backend), slog.Int64("org", h.Owner.Org),
+		slog.Int64("user", h.Owner.User)}
+	if h.EFS != nil {
+		attrs = append(attrs, slog.String("access_point", h.EFS.AccessPoint),
+			slog.Time("expires_at", h.EFS.ExpiresAt))
+	}
+
+	return slog.GroupValue(attrs...)
+}
+
+// LogValue renders an EFS home by its access point and expiry, never its credential:
+// slog's JSON handler encodes a struct with encoding/json, which writes the credential as
+// the wire does.
+func (e EFSHomeDelivery) LogValue() slog.Value {
+	return slog.GroupValue(slog.String("file_system", e.FileSystem), slog.String("access_point", e.AccessPoint),
+		slog.Time("expires_at", e.ExpiresAt))
+}
 
 // WorkspaceDelivery is one thing handed to a workspace's guest at its delivery stage:
 // its kind, which says how the guest receives it and which issue defines it, and the
@@ -343,6 +560,8 @@ type WorkspaceDelivery struct {
 	// VersionWorkspaceSecrets: the whole set the guest holds once it is applied, an empty
 	// one removing what it held.
 	Secrets *SecretSet `json:"secrets,omitempty"`
+	// Home is a workspace's owner's credential home (DeliveryHome), from VersionHomes.
+	Home *HomeDelivery `json:"home,omitempty"`
 }
 
 // SecretSet is a workspace's whole set of secrets as one delivery carries it.
@@ -503,6 +722,8 @@ func (d WorkspaceDelivery) Check() error {
 			return errors.New("a repository token's delivery does not say when it expires")
 		case d.Secrets != nil:
 			return errors.New("a repository token's delivery carries a set of secrets")
+		case d.Home != nil:
+			return errors.New("a repository token's delivery carries a home")
 		}
 
 		return nil
@@ -512,9 +733,20 @@ func (d WorkspaceDelivery) Check() error {
 			return errors.New("a secrets delivery carries no set")
 		case d.Repository != "" || d.Token != nil || !d.ExpiresAt.IsZero():
 			return errors.New("a secrets delivery carries a repository token's fields")
+		case d.Home != nil:
+			return errors.New("a secrets delivery carries a home")
 		}
 
 		return d.Secrets.Check()
+	case DeliveryHome:
+		switch {
+		case d.Home == nil:
+			return errors.New("a home's delivery carries no home")
+		case d.Repository != "" || d.Token != nil || !d.ExpiresAt.IsZero() || d.Secrets != nil:
+			return errors.New("a home's delivery carries another kind's fields")
+		}
+
+		return d.Home.Check()
 	default:
 		return fmt.Errorf("a delivery of kind %q, which nothing defines", boundedKind(d.Kind))
 	}

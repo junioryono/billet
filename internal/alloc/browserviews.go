@@ -153,7 +153,7 @@ func keyStandsTx(ctx context.Context, q state.ReadOps, keyID, applicationID stri
 	}
 
 	// THE EDGE'S OWN JUDGEMENT of a key, so the two never disagree on one.
-	key := applicationKeyFrom((*ledgerdb.ReadApplicationKeyRow)(&row))
+	key := applicationKeyFrom(&row)
 	if key.ApplicationID != applicationID || !key.StandsAt(now) {
 		return ErrApplicationNotFound
 	}

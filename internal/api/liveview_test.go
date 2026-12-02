@@ -174,7 +174,7 @@ func TestALiveViewIsRevokedByItsApplication(t *testing.T) {
 
 	// THE CALLER'S OWN APPLICATION AND KEY, which the revoke requires to stand.
 	b.liveViews.mu.Lock()
-	revoked := append([]string(nil), b.liveViews.revoked...)
+	revoked := append([]string(nil), b.revoked...)
 	b.liveViews.mu.Unlock()
 
 	if len(revoked) != 1 || revoked[0] != wsID(7)+"/"+wsID(8)+"/"+wsID(60) {

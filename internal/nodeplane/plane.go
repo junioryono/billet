@@ -166,6 +166,8 @@ type Plane struct {
 	// sshAttach is where a triggering user reaches a job's VM over SSH, which a launch
 	// on a tier that lets them carries to the job's log; nil with no gateway.
 	sshAttach *nodeapi.SSHAttachSpec
+	// homes is the deployment's credential homes backend (WithHomes), "" for none.
+	homes string
 	// logIndexID names the index of job logs this control plane holds, empty for none.
 	logIndexID string
 	// streams are the connections nodes below VersionRelayChannel dial back on command.
@@ -287,6 +289,9 @@ type node struct {
 	// inventory command to a host whose wire has none, and that choice is made
 	// here, while the queue is held.
 	wireVersion int
+	// homes are the homes backends this registration listed, none below VersionHomes:
+	// a home and its credential go only to a process that said it attaches its backend.
+	homes []string
 	// architectures is what this registration reported its provider launches,
 	// none below VersionArchitectures. Dispatch and delivery hold a launch of a
 	// tier naming an architecture to it: placement chose the node from the ledger
@@ -431,6 +436,10 @@ type pending struct {
 	// arch is the architecture the taking process must have reported, checked
 	// again at delivery for the same reason. Empty means the command does not care.
 	arch config.Arch
+	// home is the homes backend the taking process must have listed, checked again at
+	// delivery: a command carrying a home and its credential goes only to a process
+	// that said it attaches that backend. Empty means the command carries no home.
+	home string
 	// expectedIncarnation fences a bound destroy to the process that adopted its
 	// lease. A replacement sharing the node name must never take that command.
 	expectedIncarnation string
@@ -992,6 +1001,14 @@ func WithImageAcceptance(accepted []config.ImageComponent) Option {
 // its probe against the same number (ADR-021).
 func WithMacOSLimits(limit func(node string) int) Option {
 	return func(p *Plane) { p.macOSLimit = limit }
+}
+
+// WithHomes gives the plane the deployment's credential homes backend
+// (server.workspaces.homes.backend, #513): a node whose registration does not list it is
+// recorded as running no workspace, so none is placed where its owner's home could not be
+// attached. Empty gives no workspace a home and places them as before.
+func WithHomes(backend string) Option {
+	return func(p *Plane) { p.homes = backend }
 }
 
 // tierFor reports a tier from the catalogue.
@@ -1564,6 +1581,18 @@ func (p *Plane) register(
 		reg.SuspendsWorkspaces = capability.Suspends
 		reg.RunsBrowsers = capability.Browsers
 
+		// A WORKSPACE NEVER RUNS WITHOUT ITS OWNER'S HOME (#513): on a deployment whose
+		// workspaces have homes, a node that does not list its backend runs none, so
+		// placement never picks it. A browser session has no home and is unchanged.
+		if p.homes != "" && (!capability.ServesHome(p.homes) || req.Incarnation == "") {
+			if reg.RunsWorkspaces {
+				p.log.Warn("a node that runs workspaces attaches no home of this deployment's backend, so it "+
+					"is placed none", "node", req.Node, "homes", p.homes)
+			}
+
+			reg.RunsWorkspaces = false
+		}
+
 		var err error
 
 		epoch, err = p.registrar.RegisterNode(ctx, reg)
@@ -1702,6 +1731,18 @@ func (p *Plane) register(
 	}
 	n.provider = req.Provider
 	n.guestOS = req.GuestOS
+	// WHAT A NAMED PROCESS ATTACHES, said by that process: a registration claiming no
+	// incarnation keeps the name's process and so does not replace what it attaches, and
+	// one below the homes' wire clears it, the direction that refuses rather than sends.
+	if req.Incarnation != "" || negotiated < nodeapi.VersionHomes {
+		n.homes = nil
+
+		if req.Incarnation != "" {
+			for _, h := range negotiatedWorkspaces(req.Workspaces, negotiated).Homes {
+				n.homes = append(n.homes, h.Kind)
+			}
+		}
+	}
 	if p.firstRegistered.IsZero() {
 		p.firstRegistered = p.now()
 	}
@@ -2904,6 +2945,16 @@ func (p *Plane) takeLocked(n *node, incarnation string, holding []string) (nodea
 				ID: pend.cmd.ID,
 				Error: fmt.Sprintf("node %q now reports launching %v, and this command needs %s; "+
 					"it was not delivered", n.name, n.architectures, pend.arch),
+			})
+
+			continue
+		}
+
+		if pend.home != "" && !slices.Contains(n.homes, pend.home) {
+			p.answerLocked(pend, nodeapi.CommandResult{
+				ID: pend.cmd.ID,
+				Error: fmt.Sprintf("node %q now attaches no %s home, and this command carries one; it was not "+
+					"delivered", n.name, pend.home),
 			})
 
 			continue
