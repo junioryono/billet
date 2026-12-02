@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/app"
 	"github.com/junioryono/billet/internal/awscreds"
 	"github.com/junioryono/billet/internal/awsefs"
@@ -14,6 +15,7 @@ import (
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/efshome"
+	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/state"
 )
 
@@ -73,13 +75,136 @@ func checkEFSHomes(ctx context.Context, env cli.Env, cfg *config.Config, uids ef
 		return fmt.Errorf("server.workspaces.homes.efs: could not read the check access point's uid: %w", err)
 	}
 
-	return reportEFSHomes(ctx, env, e, deployment, checkUID, skipNetwork,
+	reportErr := reportEFSHomes(ctx, env, e, deployment, checkUID, skipNetwork,
 		awsefs.New(e.Region, e.EFSEndpoint, creds, nil), awssts.New(e.Region, e.STSEndpoint, creds, nil))
+
+	// THE NODES' TUNNELS, from the ledger alone, which maintenance does not take away.
+	nodes, err := uids.WorkspaceNodes(ctx)
+	if err != nil {
+		return errors.Join(reportErr, fmt.Errorf("server.workspaces.homes.efs: could not list the nodes that run "+
+			"workspaces, whose tunnels are judged: %w", err))
+	}
+
+	probes, err := uids.EFSHomeProbes(ctx)
+	if err != nil {
+		return errors.Join(reportErr, fmt.Errorf("server.workspaces.homes.efs: could not read the nodes' tunnel "+
+			"probes: %w", err))
+	}
+
+	return errors.Join(reportErr, reportEFSHomeProbes(env, e.FileSystemID, nodes, probes, time.Now()))
 }
 
-// efsUIDs reads a uid the ledger recorded: the allocator, or a test's.
+// efsUIDs reads what the ledger recorded of the EFS homes: the allocator, or a test's.
 type efsUIDs interface {
 	ReadEFSHomeUID(ctx context.Context, org, user int64) (int64, bool, error)
+	WorkspaceNodes(ctx context.Context) ([]alloc.WorkspaceNode, error)
+	EFSHomeProbes(ctx context.Context) ([]alloc.EFSHomeProbe, error)
+}
+
+// efsProbeStale is how old a node's last answer may be: three of the controller's probes,
+// asked every ten minutes, missed. An older answer is could-not-tell, never reached.
+const efsProbeStale = 30 * time.Minute
+
+// reportEFSHomeProbes judges each node that runs workspaces by its last probe of the EFS
+// homes (#1184): every mount target reached over the tunnel's TLS, from this file system,
+// within efsProbeStale. A node with no answer, an old one, one of another file system or
+// one older than the probe's wire is could-not-tell, which fails as no does.
+//
+// "REACHED OVER TLS", NEVER MORE: an NFS NULL call answers before any operation is
+// authorised, so whether the tunnel's credential would be refused on another owner's
+// access point is not what a probe shows.
+func reportEFSHomeProbes(env cli.Env, fileSystem string, nodes []alloc.WorkspaceNode, probes []alloc.EFSHomeProbe,
+	now time.Time,
+) error {
+	byNode := map[string]alloc.EFSHomeProbe{}
+
+	for _, p := range probes {
+		byNode[p.Node] = p
+	}
+
+	var (
+		errs  []error
+		asked int
+	)
+
+	for _, n := range nodes {
+		if !n.Runs {
+			continue
+		}
+
+		asked++
+
+		p, ok := byNode[n.Name]
+
+		switch {
+		case n.Wire < nodeapi.VersionHomesProbe:
+			errs = append(errs, fmt.Errorf("node %s speaks wire %d, older than the probe's %d, so whether it reaches "+
+				"the homes could not be told; upgrade it", n.Name, n.Wire, nodeapi.VersionHomesProbe))
+
+			continue
+		case !ok:
+			errs = append(errs, fmt.Errorf("node %s has not answered a probe of its tunnel yet, so whether it "+
+				"reaches the homes could not be told: is it registered, with node.efs_homes set, and is the "+
+				"controller running?", n.Name))
+
+			continue
+		case p.FileSystem != fileSystem:
+			errs = append(errs, fmt.Errorf("node %s was last probed against %s, not %s", n.Name, p.FileSystem,
+				fileSystem))
+
+			continue
+		case now.Sub(p.ProbedAt) > efsProbeStale:
+			errs = append(errs, fmt.Errorf("node %s last answered a probe at %s, more than %s ago, so whether it "+
+				"reaches the homes now could not be told: is the controller running?", n.Name,
+				p.ProbedAt.UTC().Format(time.RFC3339), efsProbeStale))
+
+			continue
+		}
+
+		var reached []string
+
+		for _, t := range p.Targets {
+			if t.Outcome == nodeapi.ProbeReached {
+				reached = append(reached, t.Target.String())
+
+				continue
+			}
+
+			errs = append(errs, fmt.Errorf("node %s did not reach mount target %s: %s", n.Name, t.Target,
+				probeMeaning(t.Outcome)))
+		}
+
+		if len(reached) == len(p.Targets) {
+			fmt.Fprintf(env.Stdout, "         node %s reached %s over TLS, %s ago\n", n.Name,
+				strings.Join(reached, ", "), now.Sub(p.ProbedAt).Round(time.Second))
+		}
+	}
+
+	if asked == 0 {
+		fmt.Fprintln(env.Stdout, "         no node runs workspaces yet, so no tunnel has been probed")
+	}
+
+	if err := errors.Join(errs...); err != nil {
+		return fmt.Errorf("server.workspaces.homes.efs: a node's tunnel to the homes is not proved: %w", err)
+	}
+
+	return nil
+}
+
+// probeMeaning is a mount target's outcome in an operator's words.
+func probeMeaning(outcome string) string {
+	switch outcome {
+	case nodeapi.ProbeUnreachable:
+		return "no TCP connection to port 2049 (a route, a security group, or a connector's range)"
+	case nodeapi.ProbeTLS:
+		return "its TLS handshake failed (its name, Amazon's roots, or the client certificate)"
+	case nodeapi.ProbeRefused:
+		return "it refused the NFS NULL call"
+	case nodeapi.ProbeTimeout:
+		return "it did not answer within the probe's bound"
+	default:
+		return "an outcome billet does not define"
+	}
 }
 
 func reportEFSHomes(ctx context.Context, env cli.Env, e config.EFSHomesConfig, deployment string, checkUID int64,

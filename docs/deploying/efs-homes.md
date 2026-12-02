@@ -64,7 +64,7 @@ Each step reads what the one before wrote. Run them in order.
 
 6. **Converge the control plane** with the new configuration, as you converge any change to it, so the controller reads `server.workspaces.homes`.
 
-7. **Run `billet check` on the control plane, and read the homes lines.** It proves the file system as every start will: encrypted, its policy billet's, every access point on it a forced-uid home of this deployment, an available mount target, and a credential minted from the client role. Passing, it says:
+7. **Run `billet check` on the control plane, and read the homes lines.** It proves the file system as every start will: encrypted, its policy billet's, every access point on it a forced-uid home of this deployment, an available mount target, and a credential minted from the client role. It then reads what each node that runs workspaces last answered when the control plane asked it to reach every mount target through its own tunnel (#1184): every target reached over TLS, of this file system, within the last 30 minutes. Passing, it says:
 
    ```text
    homes    efs fs-0123456789abcdef0 in us-west-2, owners' uids from 1000000000 to 1999999999
@@ -72,9 +72,12 @@ Each step reads what the one before wrote. Run them in order.
             mount targets 10.0.1.25
             0 access points of EFS's 10000 a file system
             mints from arn:aws:iam::123456789012:role/acme-ci-homes-client, one access point a credential
+            node ws-1 reached 10.0.1.25 over TLS, 2m14s ago
    ```
 
-   Anything else is a refusal naming what is wrong, and every workspace start waits until it is right rather than starting without a home.
+   Anything else is a refusal naming what is wrong, and every workspace start waits until it is right rather than starting without a home. A node that has not answered yet, answered more than 30 minutes ago, speaks a wire older than the probe's, or did not reach a mount target fails the check and is named, with what it could not do (no TCP connection, a TLS handshake that failed, or the NFS call refused). With no node running workspaces yet, it says so and passes; run it again once they have registered, which is when each is first asked.
+
+   **What a node's probe proves.** The control plane makes billet's own check access point (an empty directory at `/homes/.check`, forcing a uid of its own that no owner is ever given) and asks each node to reach every mount target through its tunnel under a credential that may mount it and write nothing, with one NFS NULL call over the tunnel's TLS. That proves the node reaches the mount targets, that their TLS ends at Amazon under the file system's name, and that the tunnel's handshake is taken. NFS answers NULL before it authorises anything, so a reached target does not by itself prove the credential would be refused elsewhere; that, and a real guest's mount, are measured in [#1262](https://github.com/billet-dev/billet/issues/1262).
 
 A workspace is then placed only on a node that says, at registration, that it attaches EFS homes, and a start is never sent without its owner's home. The control plane renews each running workspace's credential every half hour, and again at once when its node registers as a new process, which is how a node restarted under a running workspace makes its tunnel again: the guest's mount is hard, so it waits for the tunnel rather than failing the agent's writes. A guest whose golden was built from a guest image that predates EFS homes refuses its home, and its start names the golden to build again.
 

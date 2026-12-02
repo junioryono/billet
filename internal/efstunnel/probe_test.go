@@ -42,7 +42,7 @@ func nullAnswer(stat uint32, denied, otherXID bool) func(c net.Conn) {
 			binary.BigEndian.PutUint32(out[4+4*i:], w)
 		}
 
-		_, _ = c.Write(out)
+		_, _ = c.Write(out) //nolint:errcheck // the probe's read of it is the assertion
 	}
 }
 
@@ -136,7 +136,7 @@ func TestAProbeTellsAnUnreachableTargetFromATLSFailure(t *testing.T) {
 
 	// A TARGET THAT HOLDS THE CONNECTION AND ANSWERS NOTHING times out, within the bound.
 	silent := newMountTargetAnswering(t, identity().ServerName(), func(c net.Conn) {
-		_, _ = io.Copy(io.Discard, c)
+		_, _ = io.Copy(io.Discard, c) //nolint:errcheck // silent until the probe gives up
 	})
 
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
@@ -183,7 +183,7 @@ func TestTheNullCallIsNFS4s(t *testing.T) {
 		io.Writer
 	}{bytes.NewReader(nil), &sent}
 
-	_ = nullCall(rw)
+	_ = nullCall(rw) //nolint:errcheck // no reply is written, so it fails; what it sent is the assertion
 
 	got := sent.Bytes()
 	if len(got) != 44 {

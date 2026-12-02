@@ -36,7 +36,7 @@ func (f *fakeHomes) Probe(context.Context) (*nodeapi.HomeProbe, error) {
 	f.probes++
 
 	if f.probe == nil {
-		return nil, nil //nolint:nilnil // no probe is a state, not an error
+		return nil, nil
 	}
 
 	p := *f.probe

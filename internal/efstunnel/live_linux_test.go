@@ -170,6 +170,47 @@ func TestLiveAnOwnersHomeIsTheirsAlone(t *testing.T) {
 			leaf.DNSNames, chain[len(chain)-1].Subject.CommonName, conn.LocalAddr())
 	})
 
+	// THE PROBE A NODE ANSWERS ITS PLANE WITH (#1184): under A's own credential the target
+	// must answer the NULL call. Under the same credential naming B's access point, what
+	// comes back is the measurement of what a probe proves: refused, and a reached target
+	// says the credential was taken; reached, and a probe proves reach and TLS alone, which
+	// is all billet check claims of it ("reached over TLS") until this says more.
+	t.Run("the probe", func(t *testing.T) {
+		probe := func(id Identity) string {
+			t.Helper()
+
+			tun, err := New(id, []netip.Addr{e.target})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			defer func() { _ = tun.Close() }()
+
+			got, err := tun.Probe(t.Context())
+			if err != nil || len(got) != 1 {
+				t.Fatalf("Probe: %v, %v", got, err)
+			}
+
+			return got[0].Reason
+		}
+
+		if reason := probe(idA); reason != "" {
+			t.Fatalf("the probe under A's own credential on A's access point was not answered: %s", reason)
+		}
+
+		idB := idA
+		idB.AccessPoint = e.apB
+
+		switch reason := probe(idB); reason {
+		case "":
+			t.Logf("MEASURED: EFS answers an NFS NULL call under A's credential naming B's access point; a probe " +
+				"proves reach and TLS, not the credential")
+		default:
+			t.Logf("MEASURED: EFS refuses an NFS NULL call under A's credential naming B's access point (%s); a "+
+				"reached probe shows the credential was taken", reason)
+		}
+	})
+
 	t.Run("their own home", func(t *testing.T) {
 		dir := t.TempDir()
 
