@@ -228,7 +228,12 @@ func (c *Controller) clone(ctx context.Context, ws workspace.Workspace) error {
 			"own word", "workspace", ws.ID, "repository", ws.Repository, "ref", ws.Ref, "reason", string(why))
 	}
 
-	if err := c.alloc.SetWorkspaceClone(ctx, ws.ID, state, why); err != nil {
+	// RECORDED THOUGH THE STEP'S BUDGET ENDS: the answer is in hand, and a record lost to
+	// the budget would wait a find interval for the next ask.
+	recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unattemptedRecordBudget)
+	defer cancel()
+
+	if err := c.alloc.SetWorkspaceClone(recordCtx, ws.ID, state, why); err != nil {
 		return fmt.Errorf("record what became of the clone: %w", err)
 	}
 

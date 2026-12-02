@@ -21,8 +21,9 @@ import (
 // confirms, and a create at a ref the repository has not is refused for it while its
 // workspace runs on.
 //
-// It clones BILLET_TEST_CLONE_REPOSITORY (owner/name, a public repository, so no token is
-// needed) at BILLET_TEST_CLONE_REF, a branch of it, and skips without them or wherever
+// It clones BILLET_TEST_CLONE_REPOSITORY (owner/name, a public repository, so GitHub never
+// asks git for the stand-in token the stack mints and the clone rides beside) at
+// BILLET_TEST_CLONE_REF, a branch of it, and skips without them or wherever
 // requireRealWorkspaceHost does. Its golden generation's agent and billet must be this
 // branch's (the clone and its status service); every image, volume, jail and snapshot it
 // makes is named for it and removed.

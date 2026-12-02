@@ -615,9 +615,18 @@ func TestAWithdrawalEndedPartwayIsAskedAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := h.p.CloneOutcome(t.Context(), theInstance, theWorkspaceID); err == nil {
-		t.Error("a request withdrawn partway was answered")
+	h.p.cloneDialer = func(context.Context, string) (io.ReadWriteCloser, error) {
+		t.Error("a request withdrawn partway was asked of its guest")
+
+		return nil, errors.New("no guest is asked")
 	}
+
+	if _, err := h.p.CloneOutcome(t.Context(), theInstance, theWorkspaceID); !errors.Is(err,
+		provider.ErrWorkspaceNotRunning) {
+		t.Errorf("a request withdrawn partway = %v, want could-not-tell (ErrWorkspaceNotRunning)", err)
+	}
+
+	h.p.cloneDialer = nil
 
 	before := len(patched(vmm))
 

@@ -219,7 +219,7 @@ func Clone(ctx context.Context, req Request, checkout string, opts Options) Outc
 
 	// NOTHING IS PUBLISHED PAST THE BOUND: a write-back that outlived it is refused whole.
 	if ctx.Err() != nil {
-		return refuse(TimedOut)
+		return refuse(Failed)
 	}
 
 	if moved, err := moveIntoPlace(root); err != nil {
@@ -405,7 +405,10 @@ func moveIntoPlace(root int) (int, error) {
 // move that stopped before its last rename.
 func stagedRepository(root int) (bool, error) {
 	staging, err := openDir(root, stagingName)
-	if errors.Is(err, unix.ENOENT) {
+
+	// A NAME THAT IS NO DIRECTORY, or a link, is nothing billet made: billet makes only a
+	// directory there, so it holds no staged move.
+	if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR) || errors.Is(err, unix.ELOOP) {
 		return false, nil
 	}
 

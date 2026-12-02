@@ -493,7 +493,8 @@ type resources struct {
 	CheckoutMarked bool `json:"checkout_marked,omitempty"`
 	// CloneAsked is a workspace's guest asked to clone its repository into its checkout
 	// (#1150), recorded once the request is in its metadata and before the checkout is
-	// marked: a guest never asked by then is never asked, and says nothing of a clone.
+	// marked: a guest never asked by then is never asked, and says nothing of a clone. A
+	// withdrawal clears it before it empties the key, its token never having arrived.
 	CloneAsked bool `json:"clone_asked,omitempty"`
 	// CloneRequested is a clone about to be asked for, recorded before its request is written:
 	// a launch asked again after a write whose record failed knows a request may be in the
