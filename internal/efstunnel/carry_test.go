@@ -1,6 +1,7 @@
 package efstunnel
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"net"
@@ -41,16 +42,46 @@ func TestACarriedListenerReplacesTheOneBefore(t *testing.T) {
 		t.Fatalf("Carry the first: %v", err)
 	}
 
-	if got := roundTrip(t, first.Addr().String()); got == "" {
-		t.Fatal("the first listener carried nothing")
+	// A CONNECTION THE FIRST CARRIES, held open across the replacement.
+	held, err := dialTest(t, first.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = held.Close() }()
+
+	reader := bufio.NewReader(held)
+
+	if _, err := held.Write([]byte("hello\n")); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := reader.ReadString('\n'); err != nil {
+		t.Fatalf("the first listener carried nothing: %v", err)
+	}
+
+	if !tun.Carrying(first) {
+		t.Error("the tunnel does not say it carries the listener it was handed")
 	}
 
 	if err := tun.Carry(t.Context(), second); err != nil {
 		t.Fatalf("Carry the second: %v", err)
 	}
 
+	if tun.Carrying(first) || !tun.Carrying(second) {
+		t.Errorf("after the replacement the tunnel carries the first %v and the second %v", tun.Carrying(first),
+			tun.Carrying(second))
+	}
+
 	if _, err := dialTest(t, first.Addr().String()); err == nil {
 		t.Error("the replaced listener still accepts")
+	}
+
+	// WHAT THE REPLACED LISTENER ADMITTED IS ENDED WITH IT, by the replacement and never by
+	// the read's own deadline.
+	if _, err := reader.ReadByte(); err == nil {
+		t.Error("a connection the replaced listener admitted is still carried")
+	} else if ne, ok := errors.AsType[net.Error](err); ok && ne.Timeout() {
+		t.Errorf("a connection the replaced listener admitted was still open when its read gave up: %v", err)
 	}
 
 	if got := roundTrip(t, second.Addr().String()); got == "" {

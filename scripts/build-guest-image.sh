@@ -3625,12 +3625,12 @@ UNIT
 # Only for the account the home is given to (-O), and only on the mounted home: a
 # directory of the guest's own disk is never where a sign-in goes. An NFS home's store
 # forces its access point's uid on everything (#1178), so its directory is nobody's here:
-# it is the account's when the account may write it.
+# it is the runner account's, and that account's alone, when it may write it.
 # Codex keeps its own home on the VM's disk, its default ~/.codex, whose auth.json and
 # config.toml the agent's start links into the shared home's codex/.
 if mountpoint -q /var/lib/billet/home 2>/dev/null && { [ -O /var/lib/billet/home/claude ] ||
-	{ [ "$(stat -f -c %T /var/lib/billet/home 2>/dev/null)" = nfs ] && [ -d /var/lib/billet/home/claude ] &&
-		[ -w /var/lib/billet/home/claude ]; }; }; then
+	{ [ "$(id -un 2>/dev/null)" = runner ] && [ "$(stat -f -c %T /var/lib/billet/home 2>/dev/null)" = nfs ] &&
+		[ -d /var/lib/billet/home/claude ] && [ -w /var/lib/billet/home/claude ]; }; }; then
 	export CLAUDE_CONFIG_DIR=/var/lib/billet/home/claude
 fi
 PROFILE

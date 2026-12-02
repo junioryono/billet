@@ -27,6 +27,8 @@ type efsTestTunnel struct{ name string }
 
 func (*efsTestTunnel) Carry(context.Context, net.Listener) error { return nil }
 
+func (*efsTestTunnel) Carrying(net.Listener) bool { return true }
+
 // efsTestHomes is an EFS attacher that answers an nfs home carried by a tunnel of the
 // compute's own, and records what it was asked.
 type efsTestHomes struct {
@@ -48,14 +50,16 @@ func (h *efsTestHomes) answer(compute string) HomeAttachment {
 	}
 
 	t := h.tunnels[compute]
-	if t == nil {
+	made := t == nil
+
+	if made {
 		t = &efsTestTunnel{name: compute}
 		h.tunnels[compute] = t
 	}
 
-	att := HomeAttachment{Guest: agentauth.GuestHome{Kind: agentauth.HomeKindNFS, NFS: &agentauth.NFSHome{
-		Port: agentauth.NFSPort, FileSystem: "fs-0123456789abcdef0", AccessPoint: "fsap-0123456789abcdef0",
-		UID: 1_000_000_001}}, Tunnel: t, Where: efsWhere}
+	att := HomeAttachment{Made: made, Guest: agentauth.GuestHome{Kind: agentauth.HomeKindNFS,
+		NFS: &agentauth.NFSHome{Port: agentauth.NFSPort, FileSystem: "fs-0123456789abcdef0",
+			AccessPoint: "fsap-0123456789abcdef0", UID: 1_000_000_001}}, Tunnel: t, Where: efsWhere}
 	if h.noTunnel {
 		att.Tunnel = nil
 	}
@@ -90,8 +94,17 @@ func (h *efsTestHomes) Detach(_ context.Context, compute string, _ agentauth.Hom
 	defer h.mu.Unlock()
 
 	h.detached = append(h.detached, compute)
+	delete(h.tunnels, compute)
 
 	return nil
+}
+
+// forget is a node process restarted: it holds no tunnel.
+func (h *efsTestHomes) forget() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	h.tunnels = nil
 }
 
 // homeServingHost is a launching host that serves running workspaces' nfs homes,
@@ -102,6 +115,8 @@ type homeServingHost struct {
 	served []string
 	tunnel []provider.HomeTunnel
 	home   []agentauth.GuestHome
+	// serveErr refuses every serve.
+	serveErr error
 }
 
 func (h *homeServingHost) ServeWorkspaceHome(_ context.Context, instance, workspace string, home agentauth.GuestHome,
@@ -109,6 +124,10 @@ func (h *homeServingHost) ServeWorkspaceHome(_ context.Context, instance, worksp
 ) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+
+	if h.serveErr != nil {
+		return h.serveErr
+	}
 
 	h.served = append(h.served, instance+" "+workspace)
 	h.tunnel = append(h.tunnel, t)
@@ -329,6 +348,46 @@ func TestADeliverGivesNoHomeThisNodeNeverGave(t *testing.T) {
 
 		if len(homes.renewed) > 0 || len(host.served) > 0 {
 			t.Errorf("renewed %v and served %v over another node's record", homes.renewed, host.served)
+		}
+	})
+
+	// A TUNNEL A RENEWAL MADE, WHICH THE BACKEND REFUSED, IS LET GO; one the node already
+	// carried the guest's home with is not.
+	t.Run("a refused serve", func(t *testing.T) {
+		t.Parallel()
+
+		homes := &efsTestHomes{}
+		r, host := efsRunner(t, homes)
+
+		cmd := aLaunch()
+		cmd.Deliveries = nodeapi.WorkspaceDeliveries{anEFSHomeDelivery("ASIAEXAMPLEEXAMPLE01")}
+
+		if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, false); !res.OK {
+			t.Fatalf("the launch answered %+v (%s)", res.Workspace, res.Error)
+		}
+
+		host.mu.Lock()
+		host.serveErr = errors.New("its guest was recorded mounting another home")
+		host.mu.Unlock()
+
+		deliver := aDeliverOf(cmd, anEFSHomeDelivery("ASIAEXAMPLEEXAMPLE02"))
+
+		if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceDeliver, deliver, false); res.OK {
+			t.Fatal("a refused serve was answered OK")
+		}
+
+		if len(homes.detached) != 0 {
+			t.Errorf("a refused serve of the tunnel the guest's home runs through let it go: %v", homes.detached)
+		}
+
+		homes.forget()
+
+		if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceDeliver, deliver, false); res.OK {
+			t.Fatal("a refused serve was answered OK")
+		}
+
+		if !slices.Equal(homes.detached, []string{cmd.Compute}) {
+			t.Errorf("a tunnel the renewal made and the backend refused was not let go: %v", homes.detached)
 		}
 	})
 

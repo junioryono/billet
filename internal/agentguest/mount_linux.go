@@ -203,13 +203,15 @@ func MountNFS(home agentauth.NFSHome, target string) error {
 	if kind, err := homeKindOf(fd); err != nil {
 		return err
 	} else if kind != "" {
-		fstype, source, err := mountOf(fd)
+		m, err := mountOf(fd)
 		if err != nil {
 			return err
 		}
 
-		if fstype != nfsType || source != server+":/" {
-			return fmt.Errorf("agentguest: %s holds a %s mount that is not this home's", target, fstype)
+		// THE TARGET IS THE MOUNT'S OWN MOUNTPOINT, at its export's root, from this server: a
+		// directory inside another mount of the same server is not the home.
+		if m.fstype != nfsType || m.source != server+":/" || m.root != "/" || m.point != filepath.Clean(target) {
+			return fmt.Errorf("agentguest: %s holds a %s mount that is not this home's", target, m.fstype)
 		}
 
 		return fmt.Errorf("%w: %s", ErrMounted, target)
@@ -247,25 +249,32 @@ func homeKindOf(fd int) (string, error) {
 	}
 }
 
-// mountOf is the filesystem type and source of the mount fd is on, as the kernel's table
-// lists it by the mount's id.
-func mountOf(fd int) (string, string, error) {
+// mountLine is one mount as the kernel's table lists it.
+type mountLine struct {
+	// root is the directory of the filesystem mounted, point where it is mounted.
+	root, point    string
+	fstype, source string
+}
+
+// mountOf is the mount fd is on, as the kernel's table lists it by the mount's id.
+func mountOf(fd int) (mountLine, error) {
 	id, err := mountID(fd)
 	if err != nil {
-		return "", "", err
+		return mountLine{}, err
 	}
 
 	raw, err := os.ReadFile(mountInfo)
 	if err != nil {
-		return "", "", fmt.Errorf("agentguest: read the mount table: %w", err)
+		return mountLine{}, fmt.Errorf("agentguest: read the mount table: %w", err)
 	}
 
 	return mountEntry(raw, id)
 }
 
-// mountEntry is the filesystem type and source mountinfo lists for mount id: the two
-// fields after the lone "-" that ends a line's optional fields.
-func mountEntry(raw []byte, id uint64) (string, string, error) {
+// mountEntry is mount id as mountinfo lists it: its root and mountpoint the fourth and
+// fifth fields, and its type and source the two after the lone "-" that ends a line's
+// optional fields.
+func mountEntry(raw []byte, id uint64) (mountLine, error) {
 	want := strconv.FormatUint(id, 10)
 
 	for _, line := range strings.Split(string(raw), "\n") {
@@ -275,14 +284,14 @@ func mountEntry(raw []byte, id uint64) (string, string, error) {
 		}
 
 		sep := slices.Index(fields, "-")
-		if sep < 3 || sep+2 >= len(fields) {
-			return "", "", errors.New("agentguest: the mount table has a line it does not read")
+		if sep < 5 || sep+2 >= len(fields) {
+			return mountLine{}, errors.New("agentguest: the mount table has a line it does not read")
 		}
 
-		return fields[sep+1], fields[sep+2], nil
+		return mountLine{root: fields[3], point: fields[4], fstype: fields[sep+1], source: fields[sep+2]}, nil
 	}
 
-	return "", "", fmt.Errorf("agentguest: the mount table does not list mount %d", id)
+	return mountLine{}, fmt.Errorf("agentguest: the mount table does not list mount %d", id)
 }
 
 // newIDs is the mounts of fstype the kernel lists now and did not in before.
@@ -456,10 +465,36 @@ func Unmount(target string) error {
 		return err
 	}
 
+	// WHAT THE UNMOUNT LAID BARE IS NO HOME EITHER: a home under another mount at the
+	// target would be exposed, its writes never drained.
+	if err := nothingAt(parent, name); err != nil {
+		return err
+	}
+
 	// A GUEST HOLDS ONE HOME: a mount of its kind left anywhere is its client living on,
 	// whether a bind or a mount of its own. Another kind is the workspace's own, never the
 	// home's.
 	return noHomeLeft(procRoot, target, []string{kind})
+}
+
+// nothingAt refuses unless parent/name, opened again, is on no home's filesystem.
+func nothingAt(parent int, name string) error {
+	fd, err := unix.Openat(parent, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("agentguest: open %s again after its unmount: %w", name, err)
+	}
+	defer func() { _ = unix.Close(fd) }()
+
+	kind, err := homeKindOf(fd)
+	if err != nil {
+		return err
+	}
+
+	if kind != "" {
+		return fmt.Errorf("agentguest: %s still holds a %s mount once its home's was unmounted", name, kind)
+	}
+
+	return nil
 }
 
 // noHomeLeft answers whether the kernel lists no mount of any of fstypes in any mount
@@ -780,12 +815,19 @@ func makeAgentDirs(target, fstype string, owner HomeOwner, chown bool) error {
 	}
 	defer func() { _ = unix.Close(root) }()
 
-	// STILL THE HOME: what the name leads to now is proved a root of the home's filesystem
-	// before anything in it is given away, never assumed from the mount a moment ago.
+	// STILL THE HOME: what the name leads to now is proved a root of the home's filesystem,
+	// mounted at the target itself, before anything in it is given away, never assumed from
+	// the mount a moment ago.
 	if kind, err := homeKindOf(root); err != nil {
 		return err
 	} else if kind != fstype {
 		return fmt.Errorf("agentguest: %s holds no home now", target)
+	}
+
+	if m, err := mountOf(root); err != nil {
+		return err
+	} else if m.point != filepath.Clean(target) {
+		return fmt.Errorf("agentguest: %s is inside a mount at %s, not a home mounted there", target, m.point)
 	}
 
 	// THE ROOT THE ACCOUNT TRAVERSES, given to it again on every push: a mount kept after

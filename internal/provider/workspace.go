@@ -120,6 +120,9 @@ type WorkspaceDeliveries struct {
 // its home's revocation on this node, and is its attacher's.
 type HomeTunnel interface {
 	Carry(ctx context.Context, ln net.Listener) error
+	// Carrying says ln is the listener the tunnel carries now: one closed under it, or
+	// replaced, is not, and the backend makes another.
+	Carrying(ln net.Listener) bool
 }
 
 // WorkspaceHomeServer is a WorkspaceHost that serves a running workspace's nfs home on a

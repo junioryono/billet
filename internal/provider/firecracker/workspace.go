@@ -401,10 +401,12 @@ type workspaceNet struct {
 	stop func()
 	// done is closed when its DHCP stops serving, for whatever reason.
 	done chan struct{}
-	// homeMu guards homeTunnel, the tunnel this process handed a listener on the guest's
-	// gateway: each is served once, and closing it is its attacher's.
-	homeMu     sync.Mutex
-	homeTunnel provider.HomeTunnel
+	// homeMu guards homeTunnel, the tunnel this process handed homeListener on the guest's
+	// gateway: each is served once while it carries that listener, and closing it is its
+	// attacher's.
+	homeMu       sync.Mutex
+	homeTunnel   provider.HomeTunnel
+	homeListener net.Listener
 	// ready says the workspace's guest runs in the namespace, every rule in force: only
 	// then may a dial go through it. A namespace is held from the moment it exists, so a
 	// failed launch's unwind can let it go in order, and holding it is no permission to
@@ -1012,6 +1014,10 @@ func (p *Provider) openWorkspaceNetwork(ctx context.Context, name string) error 
 
 // sameNamespace refuses two handles that are not one namespace, or that could not be
 // told to be.
+// errOtherNamespace is two namespaces proved apart, as against one whose identity could not
+// be read.
+var errOtherNamespace = errors.New("its VMM is in a network namespace other than the one held for it")
+
 func sameNamespace(a, b netNamespace) error {
 	got, err := a.Inode()
 	if err != nil {
@@ -1024,7 +1030,7 @@ func sameNamespace(a, b netNamespace) error {
 	}
 
 	if got != held {
-		return errors.New("its VMM is in a network namespace other than the one held for it")
+		return errOtherNamespace
 	}
 
 	return nil
@@ -1251,6 +1257,28 @@ func (p *Provider) keepWorkspace(ctx context.Context, name string) bool {
 
 	w := &workspaceNet{ns: ns}
 
+	// THE HOME'S TUNNEL IT CARRIES ALREADY, when the namespace is the one this process held:
+	// its listener is still bound there, and a renewal must not ask for a second. One that
+	// cannot be told the same or another keeps what is held, for the next recovery: a new
+	// handle without the tunnel would leave its listener bound and serve nothing.
+	if old := p.workspaces.get(name); old != nil {
+		old.homeMu.Lock()
+		tunnel, listener := old.homeTunnel, old.homeListener
+		old.homeMu.Unlock()
+
+		switch err := sameNamespace(ns, old.ns); {
+		case tunnel == nil, errors.Is(err, errOtherNamespace):
+		case err != nil:
+			w.close()
+			p.log.Warn("could not tell a running workspace's namespace from the one held, which carries its home; "+
+				"this is tried again at the next recovery", "runner", name, "error", err)
+
+			return true
+		default:
+			w.homeTunnel, w.homeListener = tunnel, listener
+		}
+	}
+
 	// THE NAMESPACE'S RULES AS ITS RECORD SAYS, FIRST, whatever becomes of its DHCP: a
 	// node that died between a fork's release and opening its namespace left it held,
 	// and one never released is held, whatever rules an earlier billet left there.
@@ -1268,14 +1296,6 @@ func (p *Provider) keepWorkspace(ctx context.Context, name string) bool {
 			"recovery", "runner", name, "error", err)
 
 		return true
-	}
-
-	// THE HOME'S TUNNEL IT CARRIES ALREADY, when the namespace is the one this process held:
-	// its listener is still bound there, and a renewal must not ask for a second.
-	if old := p.workspaces.get(name); old != nil && sameNamespace(ns, old.ns) == nil {
-		old.homeMu.Lock()
-		w.homeTunnel = old.homeTunnel
-		old.homeMu.Unlock()
 	}
 
 	// ITS VMM IS RUNNING IN IT, proved by the pid twice, every rule made before that VMM.

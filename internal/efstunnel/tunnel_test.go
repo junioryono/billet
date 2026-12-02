@@ -115,12 +115,20 @@ func (m *mountTarget) serve() {
 				}
 			}
 
-			line, err := bufio.NewReader(c).ReadString('\n')
-			if err != nil {
-				return
-			}
+			// EVERY LINE ANSWERED UNTIL THE PEER ENDS THE CONNECTION, as a mount target holds
+			// its session: only the tunnel or the guest ends one.
+			r := bufio.NewReader(c)
 
-			_, _ = c.Write([]byte("echo " + line)) //nolint:errcheck // the client's read is the assertion
+			for {
+				line, err := r.ReadString('\n')
+				if err != nil {
+					return
+				}
+
+				if _, err := c.Write([]byte("echo " + line)); err != nil {
+					return
+				}
+			}
 		}()
 	}
 }
@@ -287,6 +295,17 @@ func TestClosingTheTunnelEndsEverything(t *testing.T) {
 	}
 	defer func() { _ = open.Close() }()
 
+	// CARRIED, NOT WAITING IN THE BACKLOG: a round trip through the mount target first.
+	reader := bufio.NewReader(open)
+
+	if _, err := open.Write([]byte("hello\n")); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := reader.ReadString('\n'); err != nil {
+		t.Fatalf("no answer through the tunnel before its close: %v", err)
+	}
+
 	if err := tun.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -300,8 +319,11 @@ func TestClosingTheTunnelEndsEverything(t *testing.T) {
 		t.Fatal("Serve did not return once the tunnel was closed")
 	}
 
-	if _, err := open.Read(make([]byte, 1)); err == nil {
+	// ENDED BY THE CLOSE, never by the read's own deadline.
+	if _, err := reader.ReadByte(); err == nil {
 		t.Error("a connection outlived its tunnel")
+	} else if ne, ok := errors.AsType[net.Error](err); ok && ne.Timeout() {
+		t.Errorf("a carried connection was still open when its read gave up: %v", err)
 	}
 
 	if _, err := dialTest(t, ln.Addr().String()); err == nil {

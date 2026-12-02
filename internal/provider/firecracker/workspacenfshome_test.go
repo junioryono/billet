@@ -2,6 +2,7 @@ package firecracker
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"strings"
@@ -14,24 +15,57 @@ import (
 	"github.com/junioryono/billet/internal/workspacenet"
 )
 
-// servedTunnel records each listener it is handed, and closes it: a tunnel's Carry owns
-// what it is given.
+// servedTunnel records each listener it is handed, keeping the last as the one it carries:
+// a tunnel's Carry owns what it is given.
 type servedTunnel struct {
-	mu     sync.Mutex
-	served []net.Addr
-	each   chan struct{}
+	mu      sync.Mutex
+	served  []net.Addr
+	each    chan struct{}
+	current net.Listener
 }
 
-func newServedTunnel() *servedTunnel { return &servedTunnel{each: make(chan struct{}, 16)} }
+// Carrying says ln is the last listener it was handed and still holds.
+func (s *servedTunnel) Carrying(ln net.Listener) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return ln != nil && s.current == ln
+}
+
+// drop is its listener closed under it: it carries none.
+func (s *servedTunnel) drop() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.current != nil {
+		_ = s.current.Close()
+	}
+
+	s.current = nil
+}
+
+// newServedTunnel is a tunnel whose last listener is closed with the test.
+func newServedTunnel(t *testing.T) *servedTunnel {
+	s := &servedTunnel{each: make(chan struct{}, 16)}
+	t.Cleanup(s.drop)
+
+	return s
+}
 
 func (s *servedTunnel) Carry(_ context.Context, ln net.Listener) error {
 	s.mu.Lock()
 	s.served = append(s.served, ln.Addr())
+	old := s.current
+	s.current = ln
 	s.mu.Unlock()
+
+	if old != nil {
+		_ = old.Close()
+	}
 
 	s.each <- struct{}{}
 
-	return ln.Close()
+	return nil
 }
 
 // waitServed waits for one more serve, failing the test if none comes.
@@ -80,7 +114,7 @@ func TestAnNFSHomeIsServedOnTheGuestsGateway(t *testing.T) {
 
 	h, _, _, ns := checkoutHarnessOn(t)
 	r, launch := receiverOn(t, h)
-	tunnel := newServedTunnel()
+	tunnel := newServedTunnel(t)
 
 	if _, err := launch(anNFSHomeSpec(t, tunnel)); err != nil {
 		t.Fatalf("LaunchWorkspace: %v", err)
@@ -151,7 +185,7 @@ func TestARunningWorkspacesNFSHomeIsServedByItsNewTunnel(t *testing.T) {
 	h, _, _, ns := checkoutHarnessOn(t)
 	_, launch := receiverOn(t, h)
 
-	first := newServedTunnel()
+	first := newServedTunnel(t)
 
 	if _, err := launch(anNFSHomeSpec(t, first)); err != nil {
 		t.Fatalf("LaunchWorkspace: %v", err)
@@ -163,7 +197,7 @@ func TestARunningWorkspacesNFSHomeIsServedByItsNewTunnel(t *testing.T) {
 	h.p.openNS = func(int) (netNamespace, error) { return &fakeNS{path: ns.path}, nil }
 	h.p.pidOwner = func(int, string) (bool, error) { return true, nil }
 
-	renewed := newServedTunnel()
+	renewed := newServedTunnel(t)
 
 	if err := h.p.ServeWorkspaceHome(t.Context(), theInstance, theWorkspaceID, anNFSHome(), renewed); err != nil {
 		t.Fatalf("ServeWorkspaceHome: %v", err)
@@ -180,7 +214,16 @@ func TestARunningWorkspacesNFSHomeIsServedByItsNewTunnel(t *testing.T) {
 		t.Errorf("serving the same tunnel again answered %v and served it %d listeners", err, renewed.count())
 	}
 
-	other := newServedTunnel()
+	// A TUNNEL WHOSE LISTENER WAS CLOSED UNDER IT IS SERVED A NEW ONE.
+	renewed.drop()
+
+	if err := h.p.ServeWorkspaceHome(t.Context(), theInstance, theWorkspaceID, anNFSHome(), renewed); err != nil ||
+		renewed.count() != 2 {
+		t.Errorf("serving a tunnel that lost its listener answered %v and served it %d listeners", err,
+			renewed.count())
+	}
+
+	other := newServedTunnel(t)
 
 	if err := h.p.ServeWorkspaceHome(t.Context(), theInstance, strings.Repeat("e", 32), anNFSHome(), other); err == nil ||
 		!strings.Contains(err.Error(), "not recorded as workspace") || other.count() != 0 {
@@ -211,8 +254,8 @@ func TestARunningWorkspacesNFSHomeIsServedByItsNewTunnel(t *testing.T) {
 	listens := len(ns.homes)
 	ns.mu.Unlock()
 
-	if listens != 2 {
-		t.Errorf("the namespace listened %d times, want once per tunnel", listens)
+	if listens != 3 {
+		t.Errorf("the namespace listened %d times, want once per tunnel and once for the lost listener", listens)
 	}
 }
 
@@ -224,13 +267,13 @@ func TestALaunchAskedAgainWithAnotherNFSHomeServesNothing(t *testing.T) {
 	h, _, _, ns := checkoutHarnessOn(t)
 	_, launch := receiverOn(t, h)
 
-	first := newServedTunnel()
+	first := newServedTunnel(t)
 
 	if _, err := launch(anNFSHomeSpec(t, first)); err != nil {
 		t.Fatalf("LaunchWorkspace: %v", err)
 	}
 
-	other := newServedTunnel()
+	other := newServedTunnel(t)
 	spec := anNFSHomeSpec(t, other)
 	spec.Workspace.Deliveries.Home.NFS.AccessPoint = "fsap-00000000000000000"
 
@@ -258,7 +301,7 @@ func TestACephFSHomesForkIsServedNoNFSHome(t *testing.T) {
 		t.Fatalf("LaunchWorkspace: %v", err)
 	}
 
-	tunnel := newServedTunnel()
+	tunnel := newServedTunnel(t)
 
 	if err := h.p.ServeWorkspaceHome(t.Context(), theInstance, theWorkspaceID, anNFSHome(), tunnel); err == nil ||
 		!strings.Contains(err.Error(), "never recorded to mount this nfs home") || tunnel.count() != 0 {
@@ -274,7 +317,7 @@ func TestAReplacedNamespaceHandleKeepsItsHomesTunnel(t *testing.T) {
 
 	h, _, _, ns := checkoutHarnessOn(t)
 	_, launch := receiverOn(t, h)
-	tunnel := newServedTunnel()
+	tunnel := newServedTunnel(t)
 
 	if _, err := launch(anNFSHomeSpec(t, tunnel)); err != nil {
 		t.Fatalf("LaunchWorkspace: %v", err)
@@ -307,6 +350,39 @@ func TestAReplacedNamespaceHandleKeepsItsHomesTunnel(t *testing.T) {
 	}
 }
 
+// A NAMESPACE HANDLE THAT CANNOT BE TOLD THE SAME OR ANOTHER LEAVES THE ONE HELD, which
+// carries the home: a new handle without the tunnel would leave its listener bound and
+// every renewal refused.
+func TestAnUnreadableNamespaceHandleLeavesTheHomesTunnelHeld(t *testing.T) {
+	t.Parallel()
+
+	h, _, _, ns := checkoutHarnessOn(t)
+	_, launch := receiverOn(t, h)
+	tunnel := newServedTunnel(t)
+
+	if _, err := launch(anNFSHomeSpec(t, tunnel)); err != nil {
+		t.Fatalf("LaunchWorkspace: %v", err)
+	}
+
+	held := h.p.workspaces.get(theInstance)
+	held.stop()
+
+	// THE HELD HANDLE'S IDENTITY CANNOT BE READ, and the VMM's new one's can: the comparison
+	// of the two is what cannot be told.
+	ns.mu.Lock()
+	ns.idErr = errors.New("its inode could not be read")
+	ns.mu.Unlock()
+
+	h.p.openNS = func(int) (netNamespace, error) { return &fakeNS{path: ns.path}, nil }
+	h.p.pidOwner = func(int, string) (bool, error) { return true, nil }
+
+	h.p.KeepWorkspaces(t.Context(), []*provider.Instance{{Name: theInstance, Running: true}})
+
+	if now := h.p.workspaces.get(theInstance); now != held {
+		t.Error("a handle whose namespace could not be told replaced the one that carries the home")
+	}
+}
+
 // A LAUNCH'S NFS HOME IS WHOLE OR REFUSED BEFORE ANYTHING IS RESTORED: carried by a
 // tunnel, with no storage network; and a tunnel carries nothing but an nfs home.
 func TestAnNFSHomesLaunchIsCheckedWhole(t *testing.T) {
@@ -314,7 +390,7 @@ func TestAnNFSHomesLaunchIsCheckedWhole(t *testing.T) {
 
 	noTunnel := anNFSHomeSpec(t, nil)
 
-	withStorage := anNFSHomeSpec(t, newServedTunnel())
+	withStorage := anNFSHomeSpec(t, newServedTunnel(t))
 
 	egress, err := withStorage.Egress.WithStorage([]netip.Prefix{netip.MustParsePrefix("10.20.0.0/24")})
 	if err != nil {
@@ -324,10 +400,10 @@ func TestAnNFSHomesLaunchIsCheckedWhole(t *testing.T) {
 	withStorage.Egress = egress
 
 	cephWithTunnel := aHomeSpec(t)
-	cephWithTunnel.Workspace.Deliveries.HomeTunnel = newServedTunnel()
+	cephWithTunnel.Workspace.Deliveries.HomeTunnel = newServedTunnel(t)
 
 	noHomeWithTunnel := aCheckoutSpec(t)
-	noHomeWithTunnel.Workspace.Deliveries.HomeTunnel = newServedTunnel()
+	noHomeWithTunnel.Workspace.Deliveries.HomeTunnel = newServedTunnel(t)
 
 	for name, spec := range map[string]provider.Spec{
 		"an nfs home with no tunnel":         noTunnel,
@@ -340,7 +416,7 @@ func TestAnNFSHomesLaunchIsCheckedWhole(t *testing.T) {
 		}
 	}
 
-	if err := checkWorkspaceLaunch(anNFSHomeSpec(t, newServedTunnel())); err != nil {
+	if err := checkWorkspaceLaunch(anNFSHomeSpec(t, newServedTunnel(t))); err != nil {
 		t.Errorf("a whole nfs home was refused: %v", err)
 	}
 }

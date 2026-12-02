@@ -112,6 +112,10 @@ func TestAComputesTunnelIsRenewedAndNeverRepointed(t *testing.T) {
 		t.Fatalf("Attach: %v", err)
 	}
 
+	if !first.Made {
+		t.Error("the attach that made the compute's tunnel does not say so")
+	}
+
 	for name, asked := range map[string]func() (node.HomeAttachment, error){
 		"a start asked again": func() (node.HomeAttachment, error) {
 			return e.Attach(t.Context(), "compute-1", efsRequest(apA, 1_000_000_001, "ASIAEXAMPLEEXAMPLE02"))
@@ -125,8 +129,8 @@ func TestAComputesTunnelIsRenewedAndNeverRepointed(t *testing.T) {
 			t.Fatalf("%s: %v", name, err)
 		}
 
-		if again.Tunnel != first.Tunnel {
-			t.Errorf("%s made a second tunnel for one compute", name)
+		if again.Tunnel != first.Tunnel || again.Made {
+			t.Errorf("%s made a second tunnel for one compute, or says it did", name)
 		}
 	}
 

@@ -204,7 +204,9 @@ func (p *Provider) serveHomeLocked(ctx context.Context, j jail, res resources, w
 	w.homeMu.Lock()
 	defer w.homeMu.Unlock()
 
-	if w.homeTunnel != t {
+	// SERVED AGAIN UNLESS THIS TUNNEL STILL CARRIES THE LISTENER IT WAS HANDED: one closed
+	// under it, or replaced, serves nothing, and its port is free to bind.
+	if w.homeTunnel != t || !t.Carrying(w.homeListener) {
 		ln, err := w.ns.ListenHome(ctx, res.Tap, gateway)
 		if err != nil {
 			return agentauth.GuestHome{}, fmt.Errorf("firecracker: %w: %s: %w", errHomeUnanswered, j.id, err)
@@ -217,7 +219,7 @@ func (p *Provider) serveHomeLocked(ctx context.Context, j jail, res resources, w
 				errHomeUnanswered, j.id, err)
 		}
 
-		w.homeTunnel = t
+		w.homeTunnel, w.homeListener = t, ln
 	}
 
 	if home.NFS != nil {

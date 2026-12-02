@@ -79,8 +79,9 @@ type Tunnel struct {
 	// carrying counts the guest's connections being carried, held to maxCarried.
 	carrying int
 	ln       net.Listener
-	conns    map[net.Conn]struct{}
-	wg       sync.WaitGroup
+	// conns are the connections carried, each by the listener that admitted it.
+	conns map[net.Conn]net.Listener
+	wg    sync.WaitGroup
 	// refused counts connections from an unreserved port, closed before anything was
 	// dialled.
 	refused int
@@ -126,7 +127,7 @@ func New(id Identity, targets []netip.Addr, opts ...Option) (*Tunnel, error) {
 
 	d := &net.Dialer{}
 	t := &Tunnel{key: key, targets: slices.Clone(targets), dial: d.DialContext, now: time.Now, id: id,
-		reserved: fromReservedPort, conns: map[net.Conn]struct{}{}, anchors: amazonRootKeys, done: make(chan struct{})}
+		reserved: fromReservedPort, conns: map[net.Conn]net.Listener{}, anchors: amazonRootKeys, done: make(chan struct{})}
 
 	for _, o := range opts {
 		o(t)
@@ -290,13 +291,38 @@ func (t *Tunnel) claim(ln net.Listener) error {
 
 	old := t.ln
 	t.ln = ln
+
+	// WHAT THE OLD LISTENER ADMITTED GOES WITH IT: its guest is gone, and its connections
+	// would hold the places the new one's guest is given.
+	var retired []net.Conn
+
+	if old != nil && old != ln {
+		for c, by := range t.conns {
+			if by == old {
+				retired = append(retired, c)
+			}
+		}
+	}
 	t.mu.Unlock()
 
 	if old != nil && old != ln {
 		_ = old.Close()
 	}
 
+	for _, c := range retired {
+		_ = c.Close()
+	}
+
 	return nil
+}
+
+// Carrying says ln is the listener the tunnel carries now, and the tunnel is open: one
+// another closed under it, or replaced, is not.
+func (t *Tunnel) Carrying(ln net.Listener) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	return ln != nil && !t.closed && t.ln == ln
 }
 
 // accept carries ln's connections while ln is the tunnel's.
@@ -358,14 +384,18 @@ func (t *Tunnel) accept(ctx context.Context, ln net.Listener) error {
 			continue
 		}
 
-		if !t.track(c) {
+		if !t.track(c, ln) {
 			t.release()
 			_ = c.Close()
 
-			return ErrClosed
+			if t.Carrying(ln) {
+				continue
+			}
+
+			return errReplaced
 		}
 
-		go t.carry(ctx, c)
+		go t.carry(ctx, c, ln)
 	}
 }
 
@@ -428,15 +458,17 @@ func (t *Tunnel) Close() error {
 	return nil
 }
 
-func (t *Tunnel) track(c net.Conn) bool {
+// track records c as carried for ln, refusing once the tunnel is closed or ln is no longer
+// the listener it carries.
+func (t *Tunnel) track(c net.Conn, ln net.Listener) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	if t.closed {
+	if t.closed || t.ln != ln {
 		return false
 	}
 
-	t.conns[c] = struct{}{}
+	t.conns[c] = ln
 	t.wg.Add(1)
 
 	return true
@@ -450,7 +482,7 @@ func (t *Tunnel) untrack(c net.Conn) {
 
 // carry dials a mount target for guest and copies both ways until either side ends; the
 // tunnel's close ends a dial still in flight.
-func (t *Tunnel) carry(ctx context.Context, guest net.Conn) {
+func (t *Tunnel) carry(ctx context.Context, guest net.Conn, ln net.Listener) {
 	defer t.wg.Done()
 	defer t.release()
 	defer t.untrack(guest)
@@ -472,7 +504,7 @@ func (t *Tunnel) carry(ctx context.Context, guest net.Conn) {
 		return
 	}
 
-	if !t.track(upstream) {
+	if !t.track(upstream, ln) {
 		_ = upstream.Close()
 
 		return

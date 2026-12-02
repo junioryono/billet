@@ -46,6 +46,11 @@ func (n *Namespace) ListenHome(ctx context.Context, device string, gateway netip
 		return err
 	})
 	if err != nil {
+		// A LISTENER MADE BEFORE THE THREAD FAILED TO RETURN is closed, never left bound.
+		if ln != nil {
+			_ = ln.Close()
+		}
+
 		return nil, fmt.Errorf("workspacenet: listen for the guest's home on %s: %w", device, err)
 	}
 

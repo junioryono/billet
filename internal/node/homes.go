@@ -53,6 +53,9 @@ type HomeAttachment struct {
 	// Tunnel carries an nfs home from the guest's gateway to its store, and is required
 	// for one and refused for any other kind.
 	Tunnel provider.HomeTunnel
+	// Made says the attach made Tunnel, where the attacher held none for the compute: one
+	// a renewal made and its backend then refused to serve carries nothing, and is let go.
+	Made bool
 	// Where is where the attacher gave it, in Where's terms: a home given anywhere but
 	// where the record says is not delivered.
 	Where string
@@ -241,5 +244,15 @@ func (r *Runner) renewHome(ctx context.Context, compute, name, workspaceID strin
 		return err
 	}
 
-	return server.ServeWorkspaceHome(ctx, name, workspaceID, att.Guest, att.Tunnel)
+	// A TUNNEL THIS RENEWAL MADE AND THE BACKEND REFUSED IS LET GO: it was handed no
+	// listener, and kept it would refuse the next renewal's home as another one's.
+	if err := server.ServeWorkspaceHome(ctx, name, workspaceID, att.Guest, att.Tunnel); err != nil {
+		if att.Made {
+			err = errors.Join(err, a.Detach(ctx, compute, req))
+		}
+
+		return err
+	}
+
+	return nil
 }

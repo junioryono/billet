@@ -134,19 +134,22 @@ func TestAMountsTypeAndSourceAreReadByItsID(t *testing.T) {
 		"700 29 0:80 / /var/lib/billet/home rw,nosuid,nodev - nfs4 172.16.0.1:/ rw,vers=4.1,addr=172.16.0.1\n" +
 		"701 29 0:81 / /mnt/other rw shared:9 master:2 - nfs4 10.9.9.9:/export rw\n")
 
-	for id, want := range map[uint64][2]string{700: {"nfs4", "172.16.0.1:/"}, 701: {"nfs4", "10.9.9.9:/export"},
-		22: {"proc", "proc"}} {
-		fstype, source, err := mountEntry(table, id)
-		if err != nil || fstype != want[0] || source != want[1] {
-			t.Errorf("mount %d read as %q %q, %v; want %q %q", id, fstype, source, err, want[0], want[1])
+	for id, want := range map[uint64]mountLine{
+		700: {root: "/", point: "/var/lib/billet/home", fstype: "nfs4", source: "172.16.0.1:/"},
+		701: {root: "/", point: "/mnt/other", fstype: "nfs4", source: "10.9.9.9:/export"},
+		22:  {root: "/", point: "/proc", fstype: "proc", source: "proc"},
+	} {
+		got, err := mountEntry(table, id)
+		if err != nil || got != want {
+			t.Errorf("mount %d read as %+v, %v; want %+v", id, got, err, want)
 		}
 	}
 
-	if _, _, err := mountEntry(table, 999); err == nil {
+	if _, err := mountEntry(table, 999); err == nil {
 		t.Error("a mount the table does not list was read")
 	}
 
-	if _, _, err := mountEntry([]byte("700 29 0:80 / /h rw - nfs4\n"), 700); err == nil {
+	if _, err := mountEntry([]byte("700 29 0:80 / /h rw - nfs4\n"), 700); err == nil {
 		t.Error("a line with no source was read")
 	}
 }
