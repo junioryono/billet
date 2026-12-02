@@ -75,14 +75,16 @@ func TestRealFirecrackerBrowserSessionThroughTheEdge(t *testing.T) {
 	// THE WHOLE RUN WITHIN THE TEST'S DEADLINE, its cleanup included, before the host is
 	// touched: a test binary's timeout panics past every cleanup.
 	deadline, bounded := t.Deadline()
-	if !bounded || time.Until(deadline) < hold+40*time.Minute {
+	if !bounded || time.Until(deadline) < hold+50*time.Minute {
 		t.Fatalf("the test's deadline leaves %s (bounded %t), and a hold of %s needs %s: set -test.timeout",
-			time.Until(deadline).Round(time.Second), bounded, hold, hold+40*time.Minute)
+			time.Until(deadline).Round(time.Second), bounded, hold, hold+50*time.Minute)
 	}
 
-	// AND ALL ITS WORK ENDS TEN MINUTES BEFORE IT, the golden's build and the restore
-	// included, for the teardown, whose own calls outlive the work.
-	driveBy := deadline.Add(-10 * time.Minute)
+	// AND ALL ITS WORK ENDS TWENTY MINUTES BEFORE IT, the golden's build and the restore
+	// included, for the teardown, whose steps outlive the work, each within its own three
+	// minutes: the session settled and settled again, the builder, the golden's disk, the
+	// edge's join and the tables put back.
+	driveBy := deadline.Add(-20 * time.Minute)
 
 	work, stopWork := context.WithDeadline(t.Context(), driveBy)
 	t.Cleanup(stopWork)
@@ -195,12 +197,10 @@ func TestRealFirecrackerBrowserSessionThroughTheEdge(t *testing.T) {
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + driver.home, "TMPDIR=" + driver.home,
 		"BILLET_APPLICATION_KEY=" + key.Reveal()}
 	// AS AN ACCOUNT OF NO PRIVILEGE, never as the root the test runs as: what it imports
-	// is an installation outside billet's tree.
-	// IN A PROCESS GROUP OF ITS OWN, ended whole when the drive ends, its pipes let go of
-	// soon after, so nothing it started holds the test past its cleanup.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: driver.uid, Gid: driver.gid},
-		Setpgid: true}
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	// is an installation outside billet's tree. It is killed when the drive ends, by the
+	// process handle Go holds, never by a number another process could have taken since,
+	// and its pipes are let go of soon after, so nothing it started holds the test.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: driver.uid, Gid: driver.gid}}
 	cmd.WaitDelay = 10 * time.Second
 
 	stderr := &cappedBuffer{limit: 64 << 10}
@@ -252,11 +252,10 @@ func TestRealFirecrackerBrowserSessionThroughTheEdge(t *testing.T) {
 		waited   error
 	)
 
-	// ITS GROUP IS ENDED WHILE ITS LEADER IS STILL UNREAPED, so the group's number is still
-	// the driver's, then the leader reaped and the readers joined.
+	// REAPED ONCE: Wait ends with the driver, or its context's end kills it, and then the
+	// reader is joined.
 	reap := func() {
 		waitOnce.Do(func() {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) //nolint:errcheck // a group already gone answers ESRCH, and the reap below decides
 			waited = cmd.Wait()
 			readers.Wait()
 		})
@@ -373,17 +372,13 @@ func TestRealFirecrackerBrowserSessionThroughTheEdge(t *testing.T) {
 			hold, err, watch.ended())
 	}
 
-	// THE DRIVER ENDS BY ITSELF, its output closing, before its group is ended and it is
-	// reaped, so its own exit status is the one read.
-	select {
-	case _, more := <-steps:
-		if more {
-			t.Error("the driver went on past its last step")
-		}
-	case <-driving.Done():
-	}
-
+	// THE DRIVER ENDS BY ITSELF within the drive's deadline, so its own exit status is the
+	// one read.
 	reap()
+
+	if _, more := <-steps; more {
+		t.Error("the driver went on past its last step")
+	}
 
 	if err := waited; err != nil {
 		t.Errorf("Playwright ended: %v; it said: %s", err, childSaid(stderr.String(), key.Reveal(), token.Reveal()))
@@ -493,17 +488,23 @@ func playwrightDriver(t *testing.T, modules string) playwrightRun {
 		}
 	}
 
-	// AS THE DRIVER'S ACCOUNT, BEFORE THE HOST IS TOUCHED: Node reads the script's directory
-	// and imports playwright-core through it, as the drive will.
-	check := exec.CommandContext(t.Context(), "node", "--input-type=module", "-e",
-		`await import("playwright-core")`)
+	// AS THE DRIVER'S ACCOUNT, BEFORE THE HOST IS TOUCHED, within a minute: Node reads the
+	// script's directory and imports playwright-core through it, as the drive will.
+	checking, stopChecking := context.WithTimeout(t.Context(), time.Minute)
+	defer stopChecking()
+
+	check := exec.CommandContext(checking, "node", "--input-type=module", "-e", `await import("playwright-core")`)
 	check.Dir = dir
 	check.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "TMPDIR=" + home}
 	check.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: nobody, Gid: nobody}}
+	check.WaitDelay = 5 * time.Second
 
-	if out, err := check.CombinedOutput(); err != nil {
+	said := &cappedBuffer{limit: 16 << 10}
+	check.Stdout, check.Stderr = said, said
+
+	if err := check.Run(); err != nil {
 		t.Fatalf("the driver's account cannot import playwright-core from %s: %v: %s", dir, err,
-			childSaid(string(out)))
+			childSaid(said.String()))
 	}
 
 	return playwrightRun{script: filepath.Join(dir, "drive.mjs"), home: home, uid: nobody, gid: nobody}
