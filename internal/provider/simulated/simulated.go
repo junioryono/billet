@@ -104,6 +104,8 @@ type Host struct {
 	views       map[string]map[string]string
 	// serving is what each guest's ports answer (relay.go).
 	serving map[guestKey]Serve
+	// browsers is what a browser session's guest serves on each port (ServeBrowsers).
+	browsers func(session string, port int) Serve
 	// installed is every repository token a guest was handed, oldest first, so what a
 	// start carried can be read after a renewal replaced it (#1001).
 	installed []InstalledToken

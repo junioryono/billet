@@ -124,14 +124,11 @@ type Controller struct {
 	lastSweep  time.Time
 
 	// findEvery is how often a running compute's host is asked whether its instance
-	// exists, and absenceGrace how far apart two absences must be to prove it gone.
-	// absentSince and lastFind are this process's observations, kept only in memory:
-	// a restarted controller starts each run again, which delays a proof and never
-	// makes one.
+	// exists, and absenceGrace how far apart two absences must be to prove it gone; the
+	// Computes it carries its computes through is built with them.
 	findEvery    time.Duration
 	absenceGrace time.Duration
-	absentSince  map[string]time.Time
-	lastFind     map[string]time.Time
+	*Computes
 
 	// previewOrigin is each preview port's URL, nil when the edge serves no previews.
 	previewOrigin func(port uint16, workspace string) string
@@ -211,13 +208,19 @@ func New(a *alloc.Allocator, wire Wire, cfg *config.WorkspacesConfig, deployment
 		Requests: &Requests{alloc: a, cfg: cfg}, wire: wire, deployment: deployment, log: log, now: time.Now,
 		every: 5 * time.Second, sweepEvery: 10 * time.Minute,
 		findEvery: 30 * time.Second, absenceGrace: 2 * time.Minute,
-		absentSince: map[string]time.Time{}, lastFind: map[string]time.Time{},
 		tokens: map[string]*computeTokens{},
 	}
 
 	for _, opt := range opts {
 		opt(c)
 	}
+
+	computes, err := NewComputes(a, wire, log, c.now, c.findEvery, c.absenceGrace)
+	if err != nil {
+		return nil, err
+	}
+
+	c.Computes = computes
 
 	return c, nil
 }
@@ -633,23 +636,6 @@ func (c *Controller) Pass(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// ask sends one command to a compute's host, fenced to the backend placement chose
-// and, when given, to one node process.
-func (c *Controller) ask(ctx context.Context, node string, kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand,
-	fence nodeplane.WorkspaceDispatch,
-) (nodeapi.CommandResult, string, error) {
-	res, incarnation, err := c.wire.WorkspaceCommand(ctx, node, kind, body, fence)
-	if err != nil {
-		return res, incarnation, fmt.Errorf("%s on %s: %w", kind, node, err)
-	}
-
-	if res.Workspace == nil {
-		res.Workspace = &nodeapi.WorkspaceResult{}
-	}
-
-	return res, incarnation, nil
-}
-
 // fingerprints asks every host that may run a golden's workspaces its fingerprint for
 // the golden's image, under its current registration, once.
 func (c *Controller) fingerprints(ctx context.Context) error {
@@ -672,7 +658,7 @@ func (c *Controller) fingerprints(ctx context.Context) error {
 		// restored by every host of its store and not only where a copy is.
 		if !g.Shared && g.State == workspace.GoldenPublished {
 			if _, ok := c.wire.WorkspaceTargetOf(g.Node); ok {
-				res, _, err := c.ask(ctx, g.Node, nodeapi.CommandGoldenShare, nodeapi.WorkspaceCommand{
+				res, _, err := c.Ask(ctx, g.Node, nodeapi.CommandGoldenShare, nodeapi.WorkspaceCommand{
 					Snapshot: g.Snapshot, Golden: goldenEvidence(*g),
 				}, nodeplane.WorkspaceDispatch{})
 				if err == nil && res.OK {
@@ -689,7 +675,14 @@ func (c *Controller) fingerprints(ctx context.Context) error {
 		}
 
 		for _, n := range nodes {
-			if !n.Runs || n.Store != g.StoreID || n.Provider != g.Provider || n.Wire < nodeapi.VersionWorkspaces {
+			// THE HOSTS THAT MAY RESTORE IT: a browser golden's run sessions, which a host
+			// may without running workspaces (#1022), and a repository's run workspaces.
+			restores := n.Runs
+			if g.Kind == workspace.GoldenBrowser {
+				restores = n.Browsers && n.Wire >= nodeapi.VersionBrowserSessions
+			}
+
+			if !restores || n.Store != g.StoreID || n.Provider != g.Provider || n.Wire < nodeapi.VersionWorkspaces {
 				continue
 			}
 
@@ -702,7 +695,7 @@ func (c *Controller) fingerprints(ctx context.Context) error {
 				continue
 			}
 
-			res, _, err := c.ask(ctx, n.Name, nodeapi.CommandNodeFingerprint, nodeapi.WorkspaceCommand{Image: g.Image},
+			res, _, err := c.Ask(ctx, n.Name, nodeapi.CommandNodeFingerprint, nodeapi.WorkspaceCommand{Image: g.Image},
 				nodeplane.WorkspaceDispatch{Incarnation: target.Incarnation})
 			if err != nil || !res.OK {
 				errs = append(errs, fmt.Errorf("fingerprint %s for %s: %w", n.Name, g.Image, resultErr(res, err)))
@@ -763,18 +756,6 @@ func (c *Controller) neededGoldens(ctx context.Context) ([]workspace.Golden, err
 	return out, nil
 }
 
-// forgetObservations drops what this process observed of computes that are no
-// longer open, so a later run of absences never pairs with an earlier one.
-func (c *Controller) forgetObservations(open map[string]bool) {
-	for _, m := range []map[string]time.Time{c.absentSince, c.lastFind} {
-		for id := range m {
-			if !open[id] {
-				delete(m, id)
-			}
-		}
-	}
-}
-
 // unattemptedRecordBudget bounds the write that records a start nothing acted on,
 // which outlives a cancelled pass.
 const unattemptedRecordBudget = 10 * time.Second
@@ -790,155 +771,6 @@ func resultErr(res nodeapi.CommandResult, err error) error {
 	}
 
 	return errors.New(res.Error)
-}
-
-// launch asks a compute's host to start it, recording the process that takes the
-// command before it is sent, and records what the answer proves: running, refused
-// only when it proved nothing started, and otherwise nothing, so the next pass asks
-// again and an ambiguous start stays charged.
-func (c *Controller) launch(ctx context.Context, cmp workspace.Compute, kind nodeapi.CommandKind,
-	body nodeapi.WorkspaceCommand,
-) (bool, error) {
-	started, _, err := c.launchAnswered(ctx, cmp, kind, body)
-
-	return started, err
-}
-
-// launchAnswered is launch, answering also what the node said beyond OK.
-func (c *Controller) launchAnswered(ctx context.Context, cmp workspace.Compute, kind nodeapi.CommandKind,
-	body nodeapi.WorkspaceCommand,
-) (bool, *nodeapi.WorkspaceResult, error) {
-	started, res, err := c.launchOnce(ctx, cmp, kind, body)
-
-	return started, res.Workspace, err
-}
-
-// launchOnce is launchAnswered's body.
-func (c *Controller) launchOnce(ctx context.Context, cmp workspace.Compute, kind nodeapi.CommandKind,
-	body nodeapi.WorkspaceCommand,
-) (bool, nodeapi.CommandResult, error) {
-	target, ok := c.wire.WorkspaceTargetOf(cmp.Node)
-	if !ok {
-		return false, nodeapi.CommandResult{}, nil
-	}
-
-	epoch, err := c.alloc.MarkComputeLaunching(ctx, cmp.ID, cmp.Epoch, target.Incarnation)
-	if err != nil {
-		return false, nodeapi.CommandResult{}, err
-	}
-
-	body.Compute, body.Provider = cmp.ID, cmp.Provider
-
-	res, _, err := c.ask(ctx, cmp.Node, kind, body, nodeplane.WorkspaceDispatch{
-		Incarnation: target.Incarnation, Provider: cmp.Provider,
-	})
-	if err != nil {
-		return false, res, err
-	}
-
-	// WHAT THE NODE SAID IS LOGGED AND RECORDED BELOW, and never with a token the start
-	// carried in it.
-	res.Error = scrubbed(res.Error, body.Deliveries)
-
-	switch {
-	case res.OK:
-		// RECORDED THOUGH THE PASS WAS CANCELLED: the node took the start, and whatever it
-		// carried is in its guest; only the claim and the compute's epoch fence the write.
-		recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unattemptedRecordBudget)
-		defer cancel()
-
-		if _, err := c.alloc.MarkComputeRunning(recordCtx, cmp.ID, epoch); err != nil {
-			return false, res, err
-		}
-
-		return true, res, nil
-	case res.Workspace.NotAttempted:
-		// NOTHING ACTED ON THIS ATTEMPT, so the start is asked again on a later pass,
-		// the compute charged throughout. It goes back to placed only when this was its
-		// first attempt: a compute already launching may have been started by an
-		// earlier attempt whose answer was lost, and placed would let a destroy release
-		// it unasked and a golden build lose the process its evidence must come from.
-		c.log.Info("a start was not attempted; it is asked again", "compute", cmp.ID, "node", cmp.Node,
-			"reason", res.Error)
-
-		if cmp.Phase != workspace.PhasePlaced {
-			return false, res, nil
-		}
-
-		// RECORDED THOUGH THE PASS WAS CANCELLED: a stop that cancels a queued start is
-		// when the plane proves it undelivered, and a placed compute left launching
-		// would read after a restart as one that may have begun. The compute's epoch
-		// and the controller's claim still fence the write.
-		recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unattemptedRecordBudget)
-		defer cancel()
-
-		return false, res, c.alloc.MarkComputeUnattempted(recordCtx, cmp.ID, epoch)
-	case res.Workspace.Stopped:
-		// NO VMM, AND A CHECKOUT THAT MAY HOLD A GUEST'S WRITES (#976): a start whose
-		// answer was lost after its guest ran, and whose VMM then ended. The compute is
-		// gone on the node's proof, and the workspace goes to recovery, its checkout
-		// kept, rather than destroyed as one that never ran.
-		c.log.Warn("a start left no VMM and a checkout that may hold a guest's writes; the workspace needs "+
-			"recovery", "compute", cmp.ID, "node", cmp.Node, "reason", res.Error)
-
-		return false, res, c.alloc.MarkComputeGone(ctx, cmp.ID, epoch, workspace.ProofTeardownStopped, "")
-	case res.Workspace.NothingStarted:
-		// A HOST THAT NO LONGER HOLDS THE GOLDEN is recorded so, in the transaction that
-		// refuses the start, so that no later create of an unshared golden is placed
-		// where its restore cannot start and no refusal waits on a fetch that cannot be.
-		goldenAbsent := res.Workspace.Absent && kind != nodeapi.CommandGoldenBuild
-
-		return false, res, c.alloc.MarkComputeRefused(ctx, cmp.ID, epoch, "the node proved nothing started: "+res.Error,
-			goldenAbsent)
-	default:
-		return false, res, fmt.Errorf("%s of %s on %s did not answer whether anything started: %s",
-			kind, cmp.ID, cmp.Node, res.Error)
-	}
-}
-
-// stop asks a compute's host to stop it, and releases its charge only on the host's
-// proof it is gone.
-func (c *Controller) stop(ctx context.Context, cmp workspace.Compute) error {
-	if cmp.Phase == workspace.PhasePlaced {
-		// NEVER ASKED OF ANY HOST, so nothing can have started for it.
-		return c.alloc.MarkComputeRefused(ctx, cmp.ID, cmp.Epoch, "stopped before any host was asked to start it", false)
-	}
-
-	epoch, err := c.alloc.MarkComputeStopping(ctx, cmp.ID, cmp.Epoch)
-	if err != nil {
-		return err
-	}
-
-	if _, ok := c.wire.WorkspaceTargetOf(cmp.Node); !ok {
-		return nil
-	}
-
-	// A WORKSPACE'S VMM IS TORN DOWN ONLY BY A PROCESS THAT LETS GO OF ITS CHECKOUT, AND
-	// WHOSE "GONE" IS A PROOF: an older one, a host downgraded under it, would stop the
-	// VMM, answer stopped and leave the checkout mapped, or answer absent a VMM under a
-	// chroot base it no longer searches (#1085), so the stop waits, charged, until the
-	// host speaks the store's wire.
-	dispatch := nodeplane.WorkspaceDispatch{}
-	if cmp.Kind == workspace.KindWorkspace {
-		dispatch.MinWire = nodeapi.VersionWorkspaceStore
-	}
-
-	res, _, err := c.ask(ctx, cmp.Node, nodeapi.CommandWorkspaceDestroy,
-		nodeapi.WorkspaceCommand{Compute: cmp.ID, Provider: cmp.Provider}, dispatch)
-	if err != nil {
-		return err
-	}
-
-	if !res.OK {
-		return fmt.Errorf("stop %s on %s: %s", cmp.ID, cmp.Node, res.Error)
-	}
-
-	if !res.Workspace.Stopped {
-		// REQUESTED IS NOT STOPPED: the charge stays until a later answer proves it.
-		return nil
-	}
-
-	return c.alloc.MarkComputeGone(ctx, cmp.ID, epoch, workspace.ProofTeardownStopped, "")
 }
 
 func goldenEvidence(g workspace.Golden) *nodeapi.SnapshotEvidence {

@@ -37,6 +37,13 @@ const WorkspaceWireVersion = 67
 // and a start of one there, never sent or with its answer lost, waits.
 const WorkspaceRecoveryWireVersion = 64
 
+// BrowserWireVersion is the oldest wire a browser session's VMM is placed on, and a node
+// may register at on a host holding one: the first that runs a browser session and
+// recovers its VMM as one (nodeapi.VersionBrowserSessions, mirrored and held equal by
+// the same test). An older node would refuse its launch, never answering whether it
+// started, and could neither dial its CDP nor tell its VMM from a workspace's.
+const BrowserWireVersion = 66
+
 // SuspendsWireVersion is the oldest wire a registration says it suspends at
 // (nodeapi.VersionWorkspaceSuspends, mirrored for the same reason and held equal by the
 // same test): a claim from a pairing below it, or from a node that runs no workspace,
@@ -49,6 +56,7 @@ type workspaceCaps struct {
 	builds   bool
 	store    string
 	suspends bool
+	browsers bool
 	wire     int64
 }
 
@@ -64,7 +72,7 @@ func readWorkspaceCaps(ctx context.Context, tx querier) (map[string]workspaceCap
 		row := &rows[i]
 		out[row.Name] = workspaceCaps{
 			runs: row.RunsWorkspaces == 1, builds: row.BuildsGoldens == 1, store: row.GoldenStore,
-			suspends: row.SuspendsWorkspaces == 1, wire: row.WireVersion,
+			suspends: row.SuspendsWorkspaces == 1, browsers: row.RunsBrowsers == 1, wire: row.WireVersion,
 		}
 	}
 

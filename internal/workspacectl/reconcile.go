@@ -66,13 +66,13 @@ func (c *Controller) build(ctx context.Context, g workspace.Golden) error {
 				"the node process its launch was handed to was replaced before the launch was answered")
 		}
 
-		_, err := c.launch(ctx, b, nodeapi.CommandGoldenBuild,
+		_, err := c.Launch(ctx, b, nodeapi.CommandGoldenBuild,
 			nodeapi.WorkspaceCommand{Image: g.Image, VCPU: g.VCPU, Memory: g.Memory})
 
 		return err
 
 	case workspace.PhasePlaced:
-		_, err := c.launch(ctx, b, nodeapi.CommandGoldenBuild,
+		_, err := c.Launch(ctx, b, nodeapi.CommandGoldenBuild,
 			nodeapi.WorkspaceCommand{Image: g.Image, VCPU: g.VCPU, Memory: g.Memory})
 
 		return err
@@ -99,7 +99,7 @@ func (c *Controller) build(ctx context.Context, g workspace.Golden) error {
 			"the node process that started its builder was replaced before it was captured")
 	}
 
-	res, incarnation, err := c.ask(ctx, b.Node, nodeapi.CommandGoldenCapture, nodeapi.WorkspaceCommand{
+	res, incarnation, err := c.Ask(ctx, b.Node, nodeapi.CommandGoldenCapture, nodeapi.WorkspaceCommand{
 		Compute: b.ID, Provider: b.Provider, Snapshot: g.Snapshot, Scope: g.Scope,
 	}, nodeplane.WorkspaceDispatch{Incarnation: b.HolderIncarnation, Provider: b.Provider})
 	if err != nil {
@@ -138,7 +138,7 @@ func (c *Controller) publish(ctx context.Context, g workspace.Golden) error {
 
 	if b.Phase.Charged() {
 		if _, ok := c.wire.WorkspaceTargetOf(g.Node); ok {
-			res, _, err := c.ask(ctx, g.Node, nodeapi.CommandGoldenShare, nodeapi.WorkspaceCommand{
+			res, _, err := c.Ask(ctx, g.Node, nodeapi.CommandGoldenShare, nodeapi.WorkspaceCommand{
 				Snapshot: g.Snapshot, Golden: goldenEvidence(g),
 			}, nodeplane.WorkspaceDispatch{})
 			if err != nil || !res.OK {
@@ -151,7 +151,7 @@ func (c *Controller) publish(ctx context.Context, g workspace.Golden) error {
 			}
 		}
 
-		return c.stop(ctx, b)
+		return c.Stop(ctx, b)
 	}
 
 	return c.alloc.PublishGolden(ctx, g.ID)
@@ -194,7 +194,7 @@ func (c *Controller) remove(ctx context.Context, g workspace.Golden) error {
 			continue
 		}
 
-		res, _, err := c.ask(ctx, node, nodeapi.CommandGoldenRemove, nodeapi.WorkspaceCommand{
+		res, _, err := c.Ask(ctx, node, nodeapi.CommandGoldenRemove, nodeapi.WorkspaceCommand{
 			Snapshot: g.Snapshot, Golden: goldenEvidence(g),
 		}, nodeplane.WorkspaceDispatch{})
 		if err != nil {
@@ -221,7 +221,7 @@ func (c *Controller) remove(ctx context.Context, g workspace.Golden) error {
 		return nil
 	}
 
-	res, _, err := c.ask(ctx, node, nodeapi.CommandGoldenReclaim,
+	res, _, err := c.Ask(ctx, node, nodeapi.CommandGoldenReclaim,
 		nodeapi.WorkspaceCommand{Builders: []string{g.BuilderCompute}}, nodeplane.WorkspaceDispatch{})
 	if err != nil {
 		return err
@@ -456,7 +456,7 @@ func (c *Controller) suspend(ctx context.Context, ws workspace.Workspace) error 
 		return nil
 	}
 
-	res, _, err := c.ask(ctx, cmp.Node, nodeapi.CommandWorkspaceSuspend, nodeapi.WorkspaceCommand{
+	res, _, err := c.Ask(ctx, cmp.Node, nodeapi.CommandWorkspaceSuspend, nodeapi.WorkspaceCommand{
 		Compute: cmp.ID, Provider: cmp.Provider, Workspace: ws.ID, Generation: gen.ID,
 	}, nodeplane.WorkspaceDispatch{Provider: cmp.Provider})
 	if err != nil {
@@ -525,7 +525,7 @@ func (c *Controller) destroy(ctx context.Context, ws workspace.Workspace) error 
 
 		charged = true
 
-		if err := c.stop(ctx, *cmp); err != nil {
+		if err := c.Stop(ctx, *cmp); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -595,7 +595,7 @@ func (c *Controller) destroy(ctx context.Context, ws workspace.Workspace) error 
 			node, ids = other, nil
 		}
 
-		res, _, err := c.ask(ctx, node, nodeapi.CommandWorkspaceDiscard, nodeapi.WorkspaceCommand{
+		res, _, err := c.Ask(ctx, node, nodeapi.CommandWorkspaceDiscard, nodeapi.WorkspaceCommand{
 			Workspace: ws.ID, Volume: ws.Volume, Generations: ids, Store: store,
 		}, nodeplane.WorkspaceDispatch{MinWire: nodeapi.VersionWorkspaceStore})
 		if err != nil {
@@ -632,15 +632,22 @@ func (c *Controller) computes(ctx context.Context) error {
 		}
 	}
 
-	c.forgetObservations(ids)
+	c.Forget(ids)
 
 	return errors.Join(errs...)
 }
 
 func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
+	// A BROWSER SESSION'S VMM IS ITS OWN CONTROLLER'S (internal/browserctl, #1022), which
+	// starts, stops and proves it gone on a loop of its own: nothing a workspace's pass
+	// decides is about it.
+	if cmp.Kind == workspace.KindBrowserSession {
+		return nil
+	}
+
 	if cmp.Kind == workspace.KindGoldenBuild {
 		if cmp.Phase == workspace.PhaseRunning {
-			if gone, err := c.presence(ctx, cmp); err != nil || gone {
+			if gone, err := c.Presence(ctx, cmp); err != nil || gone {
 				return err
 			}
 		}
@@ -651,7 +658,7 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 		}
 
 		if g.State != workspace.GoldenBuilding && g.State != workspace.GoldenPublishing {
-			return c.stop(ctx, cmp)
+			return c.Stop(ctx, cmp)
 		}
 
 		return nil
@@ -666,20 +673,20 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 	// made eligible by the proof the suspend's own answer carries, and an absence
 	// proved here would invalidate a generation written but not yet acknowledged.
 	if cmp.Phase == workspace.PhaseRunning && ws.State != workspace.StateSuspending {
-		if gone, err := c.presence(ctx, cmp); err != nil || gone {
+		if gone, err := c.Presence(ctx, cmp); err != nil || gone {
 			return err
 		}
 	} else {
-		delete(c.absentSince, cmp.ID)
+		c.ForgetAbsence(cmp.ID)
 	}
 
 	switch {
 	case ws.State == workspace.StateDestroying:
 		return nil
 	case cmp.Phase == workspace.PhaseStopping:
-		return c.stop(ctx, cmp)
+		return c.Stop(ctx, cmp)
 	case ws.State.Terminal() || ws.CurrentCompute != cmp.ID:
-		return c.stop(ctx, cmp)
+		return c.Stop(ctx, cmp)
 	case ws.State == workspace.StateSuspending:
 		return nil
 	}
@@ -749,7 +756,7 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 		// started, or the golden absent, which refuses it), and an unshared golden has
 		// no copy in the store to fetch: neither may wait on a fetch that cannot happen.
 		if cmp.Phase == workspace.PhasePlaced && g.Shared {
-			if ready, err := c.ensureGolden(ctx, cmp.Node, g); err != nil || !ready {
+			if ready, err := c.EnsureGolden(ctx, cmp.Node, g); err != nil || !ready {
 				return err
 			}
 		}
@@ -802,7 +809,7 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 
 	body.Deliveries = deliveries
 
-	started, res, err := c.launchAnswered(ctx, cmp, kind, body)
+	res, started, err := c.Start(ctx, cmp, kind, body)
 	if err != nil || !started {
 		return err
 	}
@@ -817,65 +824,6 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 	return c.alloc.FinishStart(ctx, ws.ID, current.Epoch, cmp.ID)
 }
 
-// presence asks a running compute's host whether its instance still exists, and
-// records the compute gone when the host has positively found none twice, the two
-// answers at least the absence grace apart: a host that rebooted under a workspace.
-// It touches nothing on the host. An answer that is not a positive finding (an
-// error, a host not registered) starts the run again, because "could not tell" is
-// not "absent".
-func (c *Controller) presence(ctx context.Context, cmp workspace.Compute) (bool, error) {
-	now := c.now()
-
-	if last, ok := c.lastFind[cmp.ID]; ok && now.Sub(last) < c.findEvery {
-		return false, nil
-	}
-
-	if _, ok := c.wire.WorkspaceTargetOf(cmp.Node); !ok {
-		delete(c.absentSince, cmp.ID)
-
-		return false, nil
-	}
-
-	c.lastFind[cmp.ID] = now
-
-	// THE GRACE RUNS FROM THE FIRST ABSENCE'S RECEIPT TO THE CONFIRMING ASK'S
-	// DISPATCH (now), so a slow first answer cannot fill it: the two observations are
-	// at least the grace apart in what the host saw.
-	res, _, err := c.ask(ctx, cmp.Node, nodeapi.CommandWorkspaceFind,
-		nodeapi.WorkspaceCommand{Compute: cmp.ID, Provider: cmp.Provider}, nodeplane.WorkspaceDispatch{})
-	received := c.now()
-	if err != nil || !res.OK {
-		delete(c.absentSince, cmp.ID)
-
-		return false, resultErr(res, err)
-	}
-
-	if res.Workspace.Found {
-		delete(c.absentSince, cmp.ID)
-
-		return false, nil
-	}
-
-	first, seen := c.absentSince[cmp.ID]
-	if !seen {
-		c.absentSince[cmp.ID] = received
-
-		return false, nil
-	}
-
-	if now.Sub(first) < c.absenceGrace {
-		return false, nil
-	}
-
-	c.log.Warn("a running compute's host has found no instance for it twice, across the grace; it is "+
-		"recorded gone", "compute", cmp.ID, "node", cmp.Node, "kind", cmp.Kind, "absent_since", first)
-
-	delete(c.absentSince, cmp.ID)
-	delete(c.lastFind, cmp.ID)
-
-	return true, c.alloc.MarkComputeGone(ctx, cmp.ID, cmp.Epoch, workspace.ProofInventoryAbsent, "")
-}
-
 // endStart ends a start that must not go ahead (a workspace whose recorded network the
 // configuration no longer covers, or one recorded with none), and answers why. A
 // compute no host was ever asked to start is refused at once; one a launch was sent
@@ -888,7 +836,7 @@ func (c *Controller) endStart(ctx context.Context, cmp workspace.Compute, why er
 		return errors.Join(why, c.alloc.MarkComputeRefused(ctx, cmp.ID, cmp.Epoch, why.Error(), false))
 	}
 
-	return errors.Join(why, c.stop(ctx, cmp))
+	return errors.Join(why, c.Stop(ctx, cmp))
 }
 
 // resumeAnswerLost settles a resume whose answer never came back, without sending it
@@ -904,7 +852,7 @@ func (c *Controller) resumeAnswerLost(ctx context.Context, ws workspace.Workspac
 	// before it returns, so a process registered under a new incarnation proves the
 	// one before it ended, its command finished or killed with it.
 
-	res, _, err := c.ask(ctx, cmp.Node, nodeapi.CommandWorkspaceFind,
+	res, _, err := c.Ask(ctx, cmp.Node, nodeapi.CommandWorkspaceFind,
 		nodeapi.WorkspaceCommand{Compute: cmp.ID, Provider: cmp.Provider}, nodeplane.WorkspaceDispatch{})
 	if err != nil || !res.OK {
 		return resultErr(res, err)
@@ -916,7 +864,7 @@ func (c *Controller) resumeAnswerLost(ctx context.Context, ws workspace.Workspac
 		c.log.Warn("a resume's answer was lost and its VMM is not running; it is not sent again, and the "+
 			"workspace needs recovery", "workspace", ws.ID, "compute", cmp.ID, "found", res.Workspace.Found)
 
-		return c.stop(ctx, cmp)
+		return c.Stop(ctx, cmp)
 	}
 
 	if _, err := c.alloc.MarkComputeRunning(ctx, cmp.ID, cmp.Epoch); err != nil {
@@ -924,36 +872,6 @@ func (c *Controller) resumeAnswerLost(ctx context.Context, ws workspace.Workspac
 	}
 
 	return c.alloc.FinishStart(ctx, ws.ID, ws.Epoch, cmp.ID)
-}
-
-// ensureGolden makes sure a host holds a golden before a restore of it is asked
-// there: published where it was captured, fetched elsewhere on the same store.
-func (c *Controller) ensureGolden(ctx context.Context, node string, g workspace.Golden) (bool, error) {
-	copies, err := c.alloc.GoldenCopies(ctx, g.ID)
-	if err != nil {
-		return false, err
-	}
-
-	if copies[node] == workspace.CopyPresent {
-		return true, nil
-	}
-
-	if _, ok := c.wire.WorkspaceTargetOf(node); !ok {
-		return false, nil
-	}
-
-	res, _, err := c.ask(ctx, node, nodeapi.CommandGoldenFetch, nodeapi.WorkspaceCommand{
-		Snapshot: g.Snapshot, Golden: goldenEvidence(g),
-	}, nodeplane.WorkspaceDispatch{})
-	if err != nil {
-		return false, err
-	}
-
-	if !res.OK {
-		return false, fmt.Errorf("fetch golden %s to %s: %s", g.ID, node, res.Error)
-	}
-
-	return true, c.alloc.MarkGoldenCopy(ctx, g.ID, node, workspace.CopyPresent)
 }
 
 // forkView takes a fork's view of its source's checkout on the source's host, once.
@@ -992,7 +910,7 @@ func (c *Controller) forkView(ctx context.Context, ws workspace.Workspace) (work
 		return view, false, nil
 	}
 
-	res, _, err := c.ask(ctx, source.Node, nodeapi.CommandWorkspaceView, nodeapi.WorkspaceCommand{
+	res, _, err := c.Ask(ctx, source.Node, nodeapi.CommandWorkspaceView, nodeapi.WorkspaceCommand{
 		Compute: source.ID, Provider: source.Provider, Workspace: view.WorkspaceID, View: view.ID,
 	}, nodeplane.WorkspaceDispatch{Provider: source.Provider})
 	if err != nil {
@@ -1042,7 +960,7 @@ func (c *Controller) views(ctx context.Context) error {
 		// so it is released by its id, with no snapshot named, and recorded released
 		// only on the host's answer.
 
-		res, _, err := c.ask(ctx, v.Node, nodeapi.CommandWorkspaceReleaseView, nodeapi.WorkspaceCommand{
+		res, _, err := c.Ask(ctx, v.Node, nodeapi.CommandWorkspaceReleaseView, nodeapi.WorkspaceCommand{
 			Workspace: v.WorkspaceID, View: v.ID, ViewWorkspace: v.WorkspaceID, ViewSnap: v.Snap,
 		}, nodeplane.WorkspaceDispatch{})
 		if err != nil || !res.OK {
@@ -1121,7 +1039,7 @@ func (c *Controller) reclaimSweep(ctx context.Context) error {
 			continue
 		}
 
-		res, _, err := c.ask(ctx, n.Name, nodeapi.CommandGoldenDisks, nodeapi.WorkspaceCommand{},
+		res, _, err := c.Ask(ctx, n.Name, nodeapi.CommandGoldenDisks, nodeapi.WorkspaceCommand{},
 			nodeplane.WorkspaceDispatch{})
 		if err != nil || !res.OK {
 			errs = append(errs, fmt.Errorf("list golden families on %s: %w", n.Name, resultErr(res, err)))
@@ -1155,7 +1073,7 @@ func (c *Controller) reclaimSweep(ctx context.Context) error {
 			continue
 		}
 
-		res, _, err = c.ask(ctx, n.Name, nodeapi.CommandGoldenReclaim,
+		res, _, err = c.Ask(ctx, n.Name, nodeapi.CommandGoldenReclaim,
 			nodeapi.WorkspaceCommand{Builders: reclaim}, nodeplane.WorkspaceDispatch{})
 		if err != nil {
 			errs = append(errs, err)
