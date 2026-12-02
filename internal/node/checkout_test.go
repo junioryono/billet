@@ -595,7 +595,7 @@ func TestARemovalLetsGoOfTheHomeItNamesWhenItsRecordIsLost(t *testing.T) {
 				nodeapi.WorkspaceCommand{Compute: compute, Provider: config.ProviderDocker, Home: &nodeapi.HomeDelivery{
 					Backend: config.HomesCephFS, Owner: nodeapi.HomeOwner{Org: 42, User: 7},
 				}}, false)
-			if !res.OK {
+			if !res.OK || res.Workspace.Stopped == gone || res.Workspace.CheckoutUnread != gone {
 				t.Fatalf("the removal answered %+v (%s)", res.Workspace, res.Error)
 			}
 

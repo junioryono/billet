@@ -1492,7 +1492,7 @@ func TestARestartedNodeHoldsEveryMarkedRecord(t *testing.T) {
 
 	res := next.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceDestroy,
 		nodeapi.WorkspaceCommand{Compute: own, Provider: config.ProviderFirecracker, Home: aHomeDelivery().Home}, false)
-	if res.Workspace.Stopped {
+	if res.Workspace.Stopped || !strings.Contains(res.Error, "held for an operator") {
 		t.Errorf("a destroy of a held compute whose record was lost answered %+v (%s)", res.Workspace, res.Error)
 	}
 

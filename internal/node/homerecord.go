@@ -393,20 +393,31 @@ func (r *Runner) repairHeldMarks(ctx context.Context) {
 	// EVERY RECORD MARKED IN THE DIRECTORY IS HELD FIRST, whatever its compute's charge or
 	// its writer: a process that restarted has read none of them, and one lost afterwards
 	// would otherwise leave nothing to refuse its compute's start or release.
-	if entries, err := os.ReadDir(r.homeRecords); err == nil {
-		for _, entry := range entries {
-			if ctx.Err() != nil {
-				return
-			}
+	entries, err := os.ReadDir(r.homeRecords)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		r.log.Warn("could not read the homes' records for those held for an operator", "error", err)
+	}
 
-			compute, ok := strings.CutSuffix(entry.Name(), ".json")
-			if !ok || !homeRecordName.MatchString(compute) {
-				continue
-			}
+	for _, entry := range entries {
+		if ctx.Err() != nil {
+			return
+		}
 
-			if rec, found, err := r.readHomeRecord(compute); err == nil && found {
-				r.rememberHeld(rec)
-			}
+		compute, ok := strings.CutSuffix(entry.Name(), ".json")
+		if !ok || !homeRecordName.MatchString(compute) {
+			continue
+		}
+
+		rec, found, err := r.readHomeRecord(compute)
+
+		switch {
+		case err != nil:
+			// REFUSED COULD-NOT-TELL WHILE IT IS THERE, and said here, since a record nobody
+			// can read cannot say whether its compute is held.
+			r.log.Warn("could not read a home record to tell whether it is held for an operator",
+				"compute", compute, "error", err)
+		case found:
+			r.rememberHeld(rec)
 		}
 	}
 

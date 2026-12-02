@@ -277,7 +277,7 @@ func setLastPID(dir string) error {
 
 // scatterSource is where a scattered pid is drawn from; a variable so a test draws known
 // values.
-var scatterSource io.Reader = rand.Reader
+var scatterSource = rand.Reader
 
 // socket is the agent's own tmux server's socket, which its owner attaches with
 // `tmux -S /run/billet/agent/tmux.sock attach -t billet-agent`.

@@ -472,7 +472,10 @@ func TestAGuardedRemovalNamesItsHome(t *testing.T) {
 
 		found = true
 
-		if c.Workspace.Home == nil || c.Workspace.Home.CheckNamed() != nil {
+		switch {
+		case c.Workspace.Home == nil:
+			t.Error("the removal named no home")
+		case c.Workspace.Home.CheckNamed() != nil:
 			t.Errorf("the removal named home %+v (%v), want one naming no credential", c.Workspace.Home,
 				c.Workspace.Home.CheckNamed())
 		}
