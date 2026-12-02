@@ -47,7 +47,9 @@ type pgTemplate struct {
 	once  sync.Once
 	admin string
 	name  string
-	err   error
+	// strategy is the copy's STRATEGY clause, or "" on a server that has none.
+	strategy string
+	err      error
 }
 
 var (
@@ -68,7 +70,7 @@ func PostgresDSN(tb testing.TB, adminDSN string) state.DSN {
 		tb.Fatalf("ledgertest: %v", err)
 	}
 
-	template, err := pgTpl.get(tb.Context(), adminDSN)
+	template, strategy, err := pgTpl.get(tb.Context(), adminDSN)
 	if err != nil {
 		tb.Fatalf("ledgertest: build the PostgreSQL template ledger: %v", err)
 	}
@@ -93,14 +95,11 @@ func PostgresDSN(tb testing.TB, adminDSN string) state.DSN {
 		}
 	})
 
-	// FILE_COPY, whose copies under eight at once kept a tail of 1.5 s against
-	// WAL_LOG's 3 to 4 s (measured 2026-12-02); one at a time they cost the same.
-	err = adminExec(tb.Context(), adminDSN, `CREATE DATABASE `+quote(name)+` TEMPLATE `+quote(template)+
-		` STRATEGY FILE_COPY`)
+	err = adminExec(tb.Context(), adminDSN, `CREATE DATABASE `+quote(name)+` TEMPLATE `+quote(template)+strategy)
 	if err != nil {
 		theirs = strings.Contains(err.Error(), "SQLSTATE 42P04")
 
-		tb.Fatalf("ledgertest: copy the PostgreSQL template ledger (the role needs CREATEDB): %v", err)
+		tb.Fatalf("ledgertest: copy the PostgreSQL template ledger (a copy needs CREATEDB): %v", err)
 	}
 
 	dsn, err := databaseDSN(adminDSN, name)
@@ -129,21 +128,21 @@ const dropBudget = time.Minute
 
 // get builds the template once and hands every caller the same answer; ctx is the
 // first caller's, which waits for the build.
-func (p *pgTemplate) get(ctx context.Context, adminDSN string) (string, error) {
+func (p *pgTemplate) get(ctx context.Context, adminDSN string) (string, string, error) {
 	p.once.Do(func() {
 		p.err = errNeverBuilt
 		p.admin = adminDSN
-		p.name, p.err = buildPostgresTemplate(ctx, adminDSN)
+		p.name, p.strategy, p.err = buildPostgresTemplate(ctx, adminDSN)
 	})
 
 	switch {
 	case p.err != nil:
-		return "", p.err
+		return "", "", p.err
 	case p.admin != adminDSN:
-		return "", errors.New("the template was built on one admin DSN and a test asks for another")
+		return "", "", errors.New("the template was built on one admin DSN and a test asks for another")
 	}
 
-	return p.name, nil
+	return p.name, p.strategy, nil
 }
 
 // buildPostgresTemplate creates a database from template0, migrates a ledger in
@@ -154,11 +153,26 @@ func (p *pgTemplate) get(ctx context.Context, adminDSN string) (string, error) {
 // UNDER THE PRODUCTION STARTUP BUDGET, unlike the SQLite template: the migration
 // takes 551 to 580 ms on a quiet server (2026-12-02) against a budget of 30 s,
 // and is run once, before the copies begin.
-func buildPostgresTemplate(ctx context.Context, adminDSN string) (string, error) {
+//
+// THE COPY'S STRATEGY IS FILE_COPY where the server has one: copies under eight at
+// once kept a tail of 1.5 s against WAL_LOG's 3 to 4 s (measured 2026-12-02),
+// and one at a time they cost the same. A server before 15 has no STRATEGY and
+// copies files whatever it is told, and billet supports PostgreSQL from 13.
+func buildPostgresTemplate(ctx context.Context, adminDSN string) (string, string, error) {
+	version, err := serverVersion(ctx, adminDSN)
+	if err != nil {
+		return "", "", fmt.Errorf("ask the server its version: %w", err)
+	}
+
+	strategy := ""
+	if version >= 150000 {
+		strategy = ` STRATEGY FILE_COPY`
+	}
+
 	name := fmt.Sprintf("billet_tpl_%d_%s", os.Getpid(), token())
 
 	if err := adminExec(ctx, adminDSN, `CREATE DATABASE `+quote(name)+` TEMPLATE template0`); err != nil {
-		return "", fmt.Errorf("create the template database (the role needs CREATEDB): %w", err)
+		return "", "", fmt.Errorf("create the template database (a database needs CREATEDB): %w", err)
 	}
 
 	if err := migrateTemplate(ctx, adminDSN, name); err != nil {
@@ -166,13 +180,32 @@ func buildPostgresTemplate(ctx context.Context, adminDSN string) (string, error)
 		defer cancel()
 
 		if dropErr := dropDatabase(dropCtx, adminDSN, name); dropErr != nil {
-			return "", fmt.Errorf("%w; and the half-built template %s was not dropped: %w", err, name, dropErr)
+			return "", "", fmt.Errorf("%w; and the half-built template %s was not dropped: %w", err, name,
+				dropErr)
 		}
 
-		return "", err
+		return "", "", err
 	}
 
-	return name, nil
+	return name, strategy, nil
+}
+
+// serverVersion is the server's server_version_num, as 180001 for 18.1.
+func serverVersion(ctx context.Context, adminDSN string) (int, error) {
+	admin, err := sql.Open("pgx", adminDSN)
+	if err != nil {
+		return 0, scrub(err, adminDSN)
+	}
+
+	defer func() { _ = admin.Close() }()
+
+	var version int
+	//billet:ignore rawsql // SHOW reads a server setting; sqlc has no catalogue entry for one
+	if err := admin.QueryRowContext(ctx, `SHOW server_version_num`).Scan(&version); err != nil {
+		return 0, scrub(err, adminDSN)
+	}
+
+	return version, nil
 }
 
 // migrateTemplate makes the ledger's schema in the database name, migrates it,
