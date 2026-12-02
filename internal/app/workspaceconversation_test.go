@@ -32,6 +32,8 @@ type renamedAccess struct {
 	repository, organisation int64
 	// mints counts the repository tokens minted, by workspace id.
 	mints map[string]int
+	// refuse is GitHub refusing the owner a token.
+	refuse bool
 }
 
 func (r *renamedAccess) Mint(ctx context.Context, ws workspace.Workspace) (github.RepositoryToken, error) {
@@ -40,7 +42,12 @@ func (r *renamedAccess) Mint(ctx context.Context, ws workspace.Workspace) (githu
 		r.mints = map[string]int{}
 	}
 	r.mints[ws.ID]++
+	refuse := r.refuse
 	r.mu.Unlock()
+
+	if refuse {
+		return github.RepositoryToken{}, github.ErrNoWriteAccess
+	}
 
 	return r.grantedAccess.Mint(ctx, ws)
 }
@@ -273,6 +280,16 @@ func TestAResumeIsTheAskersOwnConversationInItsOwnRepository(t *testing.T) {
 			got.AgentResume, got.Name, conversation)
 	}
 
+	// HELD TO ResumeWire AT ITS DISPATCH, whatever its body says: a process that registered
+	// older since the controller's read takes nothing.
+	wire.mu.Lock()
+	floor := wire.floors[nodeapi.CommandWorkspaceLaunch]
+	wire.mu.Unlock()
+
+	if floor != workspacectl.ResumeWire {
+		t.Fatalf("the resume's start was dispatched at floor %d, want %d", floor, workspacectl.ResumeWire)
+	}
+
 	// NO BRANCH CLAIMED, AND NONE NAMED: refused, naming --ref's need; named, it goes ahead.
 	removeWorkspace(t, ctl, a, resumed.ID)
 
@@ -368,13 +385,34 @@ func TestAResumeIsNeverSentWhereItsAgentCannotBeTold(t *testing.T) {
 	registerAt(t, a, wire, nodeapi.VersionWorkspaceClone-1)
 	passes(t, ctl, 2)
 
+	wire.mu.Lock()
+	wire.wires = map[string]int{ctlNode: nodeapi.VersionWorkspaceClone - 1}
+	wire.mu.Unlock()
+
 	plain, err := ctl.Create(ctx, workspacectl.CreateRequest{Owner: "octocat", Organisation: "acme",
 		Repository: "acme/web", Name: "plain", By: "octocat", GoldenID: first.GoldenID, OwnerID: provedOctocat.User})
 	if err != nil {
 		t.Fatalf("an ordinary create on a node below ResumeWire: %v", err)
 	}
 
+	passes(t, ctl, 2)
+
+	// STARTED THERE, ON A CONVERSATION OF ITS OWN.
+	if row := workspaceRow(t, a, plain.ID); row.State != workspace.StateRunning {
+		t.Fatalf("an ordinary create on a node below ResumeWire is %s, want running", row.State)
+	}
+
+	if got := lastStart(t, wire, nodeapi.CommandWorkspaceLaunch); got.AgentConversation != plain.Conversation ||
+		got.AgentResume {
+		t.Fatalf("the ordinary start carried conversation %q (resume %t), want its own begun",
+			got.AgentConversation, got.AgentResume)
+	}
+
 	removeWorkspace(t, ctl, a, plain.ID)
+
+	wire.mu.Lock()
+	wire.wires = nil
+	wire.mu.Unlock()
 
 	if _, err := ctl.Create(ctx, resumeReq("unplaced")); !errors.Is(err, alloc.ErrNoCapacity) {
 		t.Fatalf("a resume with only a node below ResumeWire answered %v, want no capacity", err)
@@ -442,6 +480,7 @@ func TestAResumeIsNeverSentWhereItsAgentCannotBeTold(t *testing.T) {
 	wire.mu.Unlock()
 
 	stops := wire.count(nodeapi.CommandWorkspaceDestroy)
+	launches := wire.count(nodeapi.CommandWorkspaceLaunch)
 
 	passes(t, ctl, 2)
 
@@ -449,8 +488,73 @@ func TestAResumeIsNeverSentWhereItsAgentCannotBeTold(t *testing.T) {
 		t.Fatalf("a taken start was stopped through a process older than ResumeWire (%d destroys)", got-stops)
 	}
 
+	// NOR SENT AGAIN, whose answer the fake would lose too, leaving it launching.
+	if got := wire.count(nodeapi.CommandWorkspaceLaunch); got != launches {
+		t.Fatalf("a taken start was sent again to a process older than ResumeWire (%d launches)", got-launches)
+	}
+
 	if got, err := a.WorkspaceCompute(ctx, taken.CurrentCompute); err != nil || got.Phase != workspace.PhaseLaunching {
 		t.Fatalf("the taken start's compute is %s (%v), want it held launching", got.Phase, err)
+	}
+}
+
+// A RESUMED CREATE WHOSE OWNER GITHUB REFUSED A TOKEN IS NEVER STARTED (#1037): its
+// checkout is cloned only beside a token, and a conversation continued beside nothing of
+// its repository is not the one resumed, so its start is ended, saying why, with nothing
+// sent; an ordinary create goes ahead without one, as before.
+func TestAResumeWithoutATokenIsNeverStarted(t *testing.T) {
+	t.Parallel()
+
+	access := &renamedAccess{}
+	ctl, a, wire := conversationController(t, access)
+	ctx := t.Context()
+
+	first := createdWorkspace(t, ctl, a, "first")
+	passes(t, ctl, 2)
+	removeWorkspace(t, ctl, a, first.ID)
+
+	access.mu.Lock()
+	access.refuse = true
+	access.mu.Unlock()
+
+	before := wire.count(nodeapi.CommandWorkspaceLaunch)
+
+	resumed, err := ctl.Create(ctx, workspacectl.CreateRequest{Owner: "octocat", Name: "resumed", By: "octocat",
+		GoldenID: first.GoldenID, OwnerID: provedOctocat.User, Resume: first.Conversation, Ref: "main"})
+	if err != nil {
+		t.Fatalf("Create resuming: %v", err)
+	}
+
+	passes(t, ctl, 2)
+
+	if access.minted(resumed.ID) == 0 {
+		t.Fatal("the resume's token was never asked for, so its refusal decided nothing")
+	}
+
+	if got := wire.count(nodeapi.CommandWorkspaceLaunch); got != before {
+		t.Fatalf("a resume whose owner GitHub refused a token was sent (%d launches, %d before)", got, before)
+	}
+
+	cmp, err := a.WorkspaceCompute(ctx, resumed.CurrentCompute)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if cmp.Phase != workspace.PhaseRefused || !strings.Contains(cmp.Detail, "could not be cloned") {
+		t.Fatalf("the resume's compute is %s (%q), want refused for want of a token", cmp.Phase, cmp.Detail)
+	}
+
+	// AN ORDINARY CREATE GOES AHEAD WITHOUT ONE.
+	if _, err := ctl.Create(ctx, workspacectl.CreateRequest{Owner: "octocat", Organisation: "acme",
+		Repository: "acme/web", Name: "plain", By: "octocat", GoldenID: first.GoldenID,
+		OwnerID: provedOctocat.User}); err != nil {
+		t.Fatalf("an ordinary create: %v", err)
+	}
+
+	passes(t, ctl, 2)
+
+	if got := wire.count(nodeapi.CommandWorkspaceLaunch); got != before+1 {
+		t.Fatalf("an ordinary create without a token was not sent (%d launches, %d before)", got, before)
 	}
 }
 

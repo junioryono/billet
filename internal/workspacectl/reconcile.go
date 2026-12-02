@@ -720,16 +720,18 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 		return c.resumeAnswerLost(ctx, ws, cmp)
 	}
 
+	// A RESUMED START IS JUDGED FIRST, before anything else can end it: one a host took is
+	// held while its process cannot be told, never stopped through that process.
+	if ended, err := c.resumeOnlyWhereTold(ctx, ws, cmp); ended || err != nil {
+		return err
+	}
+
 	// THE WORKSPACE'S OWN NETWORK, on every VMM it runs in, and only while the
 	// configuration still allows it. One recorded with none (a row from before migration
 	// 89) is never started: its egress would be no list.
 	network, err := c.withinConfigured(ws.Network)
 	if err != nil {
 		return c.endStart(ctx, cmp, fmt.Errorf("workspace %s cannot be started: %w", ws.ID, err))
-	}
-
-	if ended, err := c.resumeOnlyWhereTold(ctx, ws, cmp); ended || err != nil {
-		return err
 	}
 
 	body := nodeapi.WorkspaceCommand{
@@ -817,6 +819,14 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 	// waits when the set cannot be made now.
 	proved := deliveries.Has(nodeapi.DeliveryRepositoryToken)
 
+	// A RESUMED CONVERSATION IS NEVER CONTINUED BESIDE NOTHING OF ITS REPOSITORY: a create
+	// that resumes one is cloned only beside a token, so one GitHub refused its owner is
+	// ended, saying why, while no host was handed it, and held once one was, as a start
+	// whose process went older is.
+	if ws.ConversationResumed && ws.State == workspace.StateCreating && !proved {
+		return c.resumeWithoutClone(ctx, ws, cmp)
+	}
+
 	secrets, ready := c.secretsDelivery(ctx, ws, target, c.tokensOf(cmp.ID), proved)
 	if !ready {
 		return nil
@@ -879,7 +889,14 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 		body.Clone, noClone = cloneFor(ws, target, proved)
 	}
 
-	res, started, err := c.Start(ctx, cmp, kind, body)
+	// A RESUMED CREATE GOES ONLY TO A PROCESS AT ResumeWire, read again at its dispatch: one
+	// that registered older since the check above takes nothing.
+	minWire := 0
+	if ws.ConversationResumed && ws.State == workspace.StateCreating {
+		minWire = ResumeWire
+	}
+
+	res, started, err := c.StartAt(ctx, cmp, kind, body, minWire)
 	if err != nil || !started {
 		return err
 	}
@@ -1003,6 +1020,25 @@ func (c *Controller) resumeOnlyWhereTold(ctx context.Context, ws workspace.Works
 	}
 
 	return true, nil
+}
+
+// resumeWithoutClone settles a resumed create's start that would carry no clone, since
+// GitHub gave its owner no repository token (#1037): ended while no host was handed it,
+// and held, said once, once one was, never stopped through a send.
+func (c *Controller) resumeWithoutClone(ctx context.Context, ws workspace.Workspace, cmp workspace.Compute) error {
+	if cmp.Phase == workspace.PhasePlaced {
+		return c.endStart(ctx, cmp, fmt.Errorf("workspace %s resumes a conversation, and GitHub gave its owner no "+
+			"token for its repository, so its checkout could not be cloned for the conversation to go on in", ws.ID))
+	}
+
+	if !c.heldResumes[cmp.ID] {
+		c.heldResumes[cmp.ID] = true
+
+		c.log.Warn("a start that resumes a conversation, already handed to its host, is held until GitHub gives "+
+			"its owner a repository token", "workspace", ws.ID, "compute", cmp.ID)
+	}
+
+	return nil
 }
 
 // endStart ends a start that must not go ahead (a workspace whose recorded network the

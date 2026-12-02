@@ -130,8 +130,9 @@ type CreateRequest struct {
 	// proof of where the conversation is kept (#1037).
 	ResumeHome string
 	// MinWire is the oldest node wire the workspace may be placed on, beyond what every
-	// workspace needs: a resumed conversation's agent is told of it only from
-	// VersionHomes (#1037). Zero adds nothing.
+	// workspace needs: a resumed conversation's agent is told of it only from VersionHomes,
+	// and its checkout cloned only from VersionWorkspaceClone (#1037,
+	// workspacectl.ResumeWire). Zero adds nothing.
 	MinWire int
 }
 

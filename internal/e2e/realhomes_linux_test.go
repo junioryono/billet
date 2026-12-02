@@ -767,7 +767,9 @@ func holdTerminal(t *testing.T, p provider.Provider, instance string, hold time.
 	in := ownerKeys().hold()
 	defer in.end()
 
-	status, err := relayterm.Run(ctx, in, os.Stdout, shell.stream)
+	// THE TERMINAL IS THE OWNER'S, RAW AND SIZED, while what is typed comes through the
+	// run's one reader.
+	status, err := relayterm.Terminal(ctx, os.Stdin, in, os.Stdout, shell.stream)
 	t.Logf("the owner's terminal ended: status %d, %v", status, err)
 }
 
@@ -817,6 +819,13 @@ type heldKeys struct {
 }
 
 func (h *heldKeys) Read(p []byte) (int, error) {
+	// A READ BEGUN ONCE THE HOLD ENDED takes nothing, though a chunk waits for the next.
+	select {
+	case <-h.done:
+		return 0, io.EOF
+	default:
+	}
+
 	select {
 	case chunk, open := <-h.keys.typed:
 		if !open {
