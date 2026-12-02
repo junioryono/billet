@@ -731,12 +731,12 @@ func networkAuthority(authority string, withPort bool) bool {
 	}
 
 	// THE HOST FOLLOWS THE LAST @, as ssh reads it; what precedes it names no host.
-	user, host := "", authority
+	userinfo, host := "", authority
 	if at := strings.LastIndexByte(authority, '@'); at >= 0 {
-		user, host = authority[:at], authority[at+1:]
+		userinfo, host = authority[:at], authority[at+1:]
 	}
 
-	if strings.ContainsAny(user, "[]") {
+	if strings.ContainsAny(userinfo, "[]") {
 		return false
 	}
 
