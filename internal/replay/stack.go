@@ -233,13 +233,11 @@ func buildStack(t *testing.T, log *slog.Logger, fleet Fleet, tiers []config.Tier
 		// heartbeats. The startup reap still runs, on an empty ledger.
 		server.WithReapInterval(24 * time.Hour),
 		server.WithDrainTimeout(time.Hour),
-	}
-
-	// UNDER A DEADLINE THE LISTENERS TELL TIME BY THE REPLAY'S CLOCK, because a kept
-	// assignment's turn is counted on it and the deadline it races is the replay's.
-	// Without one they keep the wall clock, as every replay before #950 did.
-	if actions.deadline > 0 {
-		serverOpts = append(serverOpts, server.WithListenerClock(clock.Now))
+		// THE LISTENERS TELL TIME BY THE REPLAY'S CLOCK, because a kept assignment's
+		// turn is counted on it: on the wall clock a job that waited two real minutes
+		// of a long replay would buy out of turn where a faster run of the same trace
+		// would not, and two runs would not place alike (Codex review, 2026-12-02).
+		server.WithListenerClock(clock.Now),
 	}
 
 	cp, err := app.OpenControlPlane(t.Context(), cfg, harnessHost(), targets, app.ControlPlaneOptions{

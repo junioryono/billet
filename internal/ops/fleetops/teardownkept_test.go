@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/junioryono/billet/internal/app"
+	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/fakeactions"
 	"github.com/junioryono/billet/internal/state"
 	"github.com/junioryono/billet/internal/state/ledgertest"
@@ -79,6 +80,36 @@ func TestATeardownForgetsTheDeletedTiersKeptAssignments(t *testing.T) {
 		rows, err := state.ReadQueries(db.Reader()).ListKeptAssignments(t.Context(), tier)
 		if err != nil || len(rows) != want {
 			t.Errorf("after the teardown %s keeps %v, %v; want %d", tier, rows, err, want)
+		}
+	}
+}
+
+// A SCALE SET NO DECLARED TIER USES, IN ITS GROUP, OWES NOTHING ANYONE KEPT: a set left
+// under a tier's old name or runner group, which `--tier --runner-group` reaches with a
+// tier made up for it, may share its name with a live tier's label, whose kept
+// assignments are the live set's (Codex review, 2026-12-02).
+func TestOnlyTheDeclaredTiersOwnSetForgetsItsKeptAssignments(t *testing.T) {
+	cfg := &config.Config{Tiers: []config.Tier{
+		{Label: "billet-4vcpu"},
+		{Label: "small", RunsOn: "ci-small", RunnerGroup: "trusted"},
+	}}
+
+	for _, c := range []struct {
+		name string
+		tier config.Tier
+		want string
+	}{
+		{"a set named like a live tier's label, left by its old runs_on", config.Tier{Label: "small",
+			RunnerGroup: "trusted"}, ""},
+		{"the declared set, left in another group", config.Tier{Label: "billet-4vcpu", RunnerGroup: "retired"}, ""},
+		{"the declared set", config.Tier{Label: "billet-4vcpu"}, "billet-4vcpu"},
+		{"the declared set, its default group named", config.Tier{Label: "billet-4vcpu", RunnerGroup: "Default"},
+			"billet-4vcpu"},
+		{"a runs_on set, spelt in another case", config.Tier{Label: "CI-small", RunnerGroup: "Trusted"}, "small"},
+	} {
+		got, ok := keptTier(cfg, c.tier)
+		if got != c.want || ok != (c.want != "") {
+			t.Errorf("%s: keptTier = %q, %v; want %q", c.name, got, ok, c.want)
 		}
 	}
 }

@@ -798,19 +798,30 @@ func (p *protocolProbe) measureU9() {
 	// A LATE RUNNER STARTS ON ITS OWN TIMER, beside the poll: a long poll holds for up
 	// to a minute, and a runner started when it returned measured nothing at the delay
 	// asked for (2026-12-02, a 4m30s run whose runner started at 5m01s).
+	// THE TIMER IS JOINED BEFORE THE PROBE'S CLEANUP, which removes the containers it
+	// knows of: a callback still starting one would leave it on the host. Its result is
+	// dated when it happened, not when the poll loop reads it.
 	runnerStarted := make(chan string, 1)
 	if variant == "late" {
+		done := make(chan struct{})
 		timer := time.AfterFunc(time.Until(assignedAt.Add(p.actAfter(variant, after))), func() {
-			runnerStarted <- p.startRunnerNow(image)
+			defer close(done)
+
+			result := p.startRunnerNow(image)
+			runnerStarted <- fmt.Sprintf("%s %s", time.Since(assignedAt).Round(time.Second), result)
 		})
-		defer timer.Stop()
+		defer func() {
+			if !timer.Stop() {
+				<-done
+			}
+		}()
 	}
 
 	acted := variant == "late"
 	act := func() {
 		select {
 		case started := <-runnerStarted:
-			timeline = append(timeline, fmt.Sprintf("%s %s", time.Since(assignedAt).Round(time.Second), started))
+			timeline = append(timeline, started)
 		default:
 		}
 
@@ -921,8 +932,9 @@ func (p *protocolProbe) deleteAndRecreate(gone time.Duration) string {
 	p.closeSession()
 
 	deleted, err := p.client.DeleteScaleSet(probeCtx(p.t), p.set.Name, "", []string{p.set.Name}, false)
-	if err != nil {
-		p.t.Fatalf("delete scale set %s: %v", p.set.Name, err)
+	if err != nil || !deleted {
+		p.t.Fatalf("delete scale set %s: deleted %v, %v; the variant measures nothing without it", p.set.Name,
+			deleted, err)
 	}
 
 	select {

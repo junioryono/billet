@@ -153,6 +153,11 @@ type admissionQueue struct {
 	// launchFailed is when each tier's last launch failed, kept apart from waiting
 	// because a pool's first launch comes before its first refusal.
 	launchFailed map[string]time.Time
+	// oldestKept is when each tier's oldest kept assignment no runner of its will take
+	// was received, as its listener last reconciled (#950): the debt an urgent
+	// assignment of another tier is weighed against before it goes past this one.
+	// Absent for a tier with none.
+	oldestKept map[string]time.Time
 }
 
 // WaiterAllowance is how long a waiter keeps holding back other tiers without
@@ -221,7 +226,48 @@ func newAdmissionQueue(policy config.AdmissionOrder) *admissionQueue {
 		log:          slog.Default(),
 		waiting:      map[string]waitingTier{},
 		launchFailed: map[string]time.Time{},
+		oldestKept:   map[string]time.Time{},
 	}
+}
+
+// keeps records when a tier's oldest kept assignment no runner of its will take was
+// received; the zero time records none.
+func (q *admissionQueue) keeps(tier string, oldest time.Time) {
+	if q == nil {
+		return
+	}
+
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	if oldest.IsZero() {
+		delete(q.oldestKept, tier)
+
+		return
+	}
+
+	q.oldestKept[tier] = oldest
+}
+
+// owesLonger names the first of these tiers that holds a kept assignment received no
+// later than since, and so would lose to a purchase out of turn the room it has waited
+// for at least as long (#950): among assignments about to be lost to GitHub's
+// deadline, the oldest debt goes first. Empty when none does.
+func (q *admissionQueue) owesLonger(tiers []string, since time.Time) string {
+	if q == nil {
+		return ""
+	}
+
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	for _, tier := range tiers {
+		if oldest, ok := q.oldestKept[tier]; ok && !oldest.After(since) {
+			return tier
+		}
+	}
+
+	return ""
 }
 
 // holdsTheLine requires q.mu. A waiter that progressed within WaiterAllowance

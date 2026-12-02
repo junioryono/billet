@@ -179,6 +179,8 @@ func teardownOnTarget(
 					"will keep reporting it\n", t.ScaleSetName(), err)
 			}
 
+			forgetKeptFor(ctx, env, cfg, *t)
+
 			continue
 		}
 
@@ -225,18 +227,32 @@ func teardownOnTarget(
 				"the control plane will keep reporting it until this is cleared\n", t.ScaleSetName(), err)
 		}
 
-		// ONLY ON GITHUB'S ACKNOWLEDGED DELETION: a scale set absent from this runner
-		// group may still be there under another, its assignments still owed.
-		if ended, err := forgetKeptAssignments(ctx, cfg, t.Label); err != nil {
-			fmt.Fprintf(env.Stdout, "%s: deleted, but billet could not forget the assignments it kept for it "+
-				"(%v); none can be bought for again\n", t.ScaleSetName(), err)
-		} else if ended > 0 {
-			fmt.Fprintf(env.Stdout, "%s: forgot %d assignment(s) it kept, which GitHub assigns again elsewhere "+
-				"at their deadline\n", t.ScaleSetName(), ended)
-		}
+		forgetKeptFor(ctx, env, cfg, *t)
 	}
 
 	return nil
+}
+
+// forgetKeptFor forgets the kept assignments of the declared tier whose scale set this
+// is, now that it is gone from that tier's runner group: GitHub deleted it, or it is
+// not there, which a teardown run again after a failed forget finds (#950). A set no
+// declared tier has, in its group, owes nothing anyone kept (keptTier).
+func forgetKeptFor(ctx context.Context, env cli.Env, cfg *config.Config, t config.Tier) {
+	tier, ok := keptTier(cfg, t)
+	if !ok {
+		return
+	}
+
+	ended, err := forgetKeptAssignments(ctx, cfg, tier)
+
+	switch {
+	case err != nil:
+		fmt.Fprintf(env.Stdout, "%s: billet could not forget the assignments it kept for it (%v); they stay "+
+			"kept until this teardown is run again\n", t.ScaleSetName(), err)
+	case ended > 0:
+		fmt.Fprintf(env.Stdout, "%s: forgot %d assignment(s) it kept, which GitHub assigns again elsewhere at "+
+			"their deadline\n", t.ScaleSetName(), ended)
+	}
 }
 
 // groupOrDefault names the runner group a tier resolves to, for messages.

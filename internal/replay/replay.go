@@ -60,15 +60,16 @@ type Options struct {
 	BackgroundLaunches bool
 	// PickupDeadline models GitHub.com's pickup deadline under DirectAssignment, as
 	// measured (docs/reference/records/assignment-protocol.md): an assignment no
-	// runner has taken within it, less pairingAllowance, is cancelled and the job
-	// assigned again under a new job id, and a runner takes the oldest assignment
-	// waiting rather than its launch's own (U8). Zero models no deadline, as replays
-	// before #950 did, so their records still reproduce.
+	// runner has taken within it is cancelled and the job assigned again under a new
+	// job id, twice, and its third assignment kept (U4); and a runner takes the oldest
+	// assignment waiting rather than its launch's own (U8). A runner is minted when its
+	// launch begins, so one must be minted the fleet's boot and pairingAllowance before
+	// the deadline to be given the assignment. Zero models no deadline.
 	PickupDeadline time.Duration
 }
 
-// pairingAllowance is how long before an assignment's deadline a runner must
-// register to be given it: GitHub took a median 37 s from a runner's registration
+// pairingAllowance is how long before an assignment's deadline a runner must have
+// registered to be given it: GitHub took a median 37 s from a runner's registration
 // to giving it a job on the reference deployment's week to 2026-11-30 (#950).
 const pairingAllowance = 37 * time.Second
 
@@ -121,12 +122,13 @@ func Run(t *testing.T, fleet Fleet, trace Trace, opts Options) *Report {
 			t.Fatalf("replay: a pickup deadline is GitHub.com's, and needs DirectAssignment")
 		}
 
-		if opts.PickupDeadline <= pairingAllowance {
-			t.Fatalf("replay: a pickup deadline of %s leaves no time past the %s pairing allowance",
-				opts.PickupDeadline, pairingAllowance)
+		lead := fleet.boot() + pairingAllowance
+		if opts.PickupDeadline <= lead {
+			t.Fatalf("replay: a pickup deadline of %s leaves no time past the %s boot and pairing",
+				opts.PickupDeadline, lead)
 		}
 
-		actions.deadline = opts.PickupDeadline - pairingAllowance
+		actions.deadline = opts.PickupDeadline - lead
 		actions.wakeAfter = server.KeptAssignmentUrgency
 	}
 

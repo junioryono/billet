@@ -32,9 +32,19 @@ type keptBook struct {
 	// costs a turn out of order and never a purchase too many.
 	loaded bool
 	rows   []alloc.KeptAssignment
+	// answeredAt is when the poll that delivered the message being handled returned,
+	// which a kept assignment is dated by; zero outside Run, where the clock dates it.
+	answeredAt time.Time
 	// wake and wakeAt are the armed timer and when it fires.
 	wake   *time.Timer
 	wakeAt time.Time
+}
+
+// keptCover is what a tier's runners say of its kept assignments, read once a
+// reconciliation: active is every runner GitHub can route a job to, busy those
+// running one. The rest take the oldest assignments waiting.
+type keptCover struct {
+	active, busy int
 }
 
 // loadKept reads the tier's kept assignments once, which is how a restart or a promoted
@@ -61,19 +71,31 @@ func (l *Listener) loadKept(ctx context.Context) {
 // An assignment already kept keeps its first receipt.
 //
 // ONLY A DIRECT ASSIGNMENT, which arrives with runner request id 0: an offer's
-// assignment is one billet acquired against escrow it already holds.
+// assignment is one billet acquired against escrow it already holds. A job id a
+// record cannot carry is said and not kept, since a row only decides a turn, and a
+// message refused for it would be redelivered and refused for ever.
 func (l *Listener) keepAssignments(ctx context.Context, assigned []resolvedJob) error {
 	if l.alloc == nil || len(assigned) == 0 {
 		return nil
 	}
 
-	now := l.clock()
+	received := l.clock()
+	if answered := l.kept.answeredAt; !answered.IsZero() && answered.Before(received) {
+		received = answered
+	}
 
 	var kept []alloc.KeptAssignment
 
 	for i := range assigned {
 		entry := &assigned[i]
-		if entry.protocolID != 0 || entry.job.JobID == "" || entry.job.RequestID >= 0 {
+		if entry.protocolID != 0 || entry.job.RequestID >= 0 {
+			continue
+		}
+
+		if err := alloc.ValidKeptJobID(entry.job.JobID); err != nil {
+			l.log.Warn("not keeping an assignment whose job id a kept assignment cannot carry; it waits "+
+				"its tier's turn", "tier", l.tier, "request", entry.job.RequestID, "error", err)
+
 			continue
 		}
 
@@ -82,7 +104,7 @@ func (l *Listener) keepAssignments(ctx context.Context, assigned []resolvedJob) 
 		}
 
 		kept = append(kept, alloc.KeptAssignment{JobID: entry.job.JobID, RunID: entry.job.RunID,
-			RequestID: entry.job.RequestID, ReceivedAt: now})
+			RequestID: entry.job.RequestID, ReceivedAt: received})
 	}
 
 	if len(kept) == 0 {
@@ -116,6 +138,12 @@ func (l *Listener) keepAssignments(ctx context.Context, assigned []resolvedJob) 
 // endKept ends the kept assignments a message's starts and completions name: a runner
 // took each, or GitHub ended it. A completion with no runner is GitHub's cancellation
 // of one no runner took, at its pickup deadline or by a person, and is said as such.
+//
+// ONLY WHAT IS KEPT, ONCE THE ROWS ARE READ: most starts and completions name a job
+// whose row a start already ended, or one a runner took at once, and a write a message
+// for nothing is the writer slot spent for nothing. Before the rows are read every id
+// is asked, since a row may be there. AND NEVER ACROSS RUNS: an event naming another
+// run than the one a row records is not that row's, whatever its job id says.
 func (l *Listener) endKept(ctx context.Context, msg *Message) error {
 	if l.alloc == nil {
 		return nil
@@ -123,24 +151,20 @@ func (l *Listener) endKept(ctx context.Context, msg *Message) error {
 
 	var ids []string
 
-	// ONLY WHAT IS KEPT, ONCE THE ROWS ARE READ: most starts and completions name a job
-	// whose row a start already ended, or one a runner took at once, and a write a
-	// message for nothing is the writer slot spent for nothing. Before the rows are read
-	// every id is asked, since a row may be there.
 	for _, group := range [][]dispatch.Job{msg.Started, msg.Completed} {
 		for i := range group {
-			id := group[i].JobID
-			if id == "" || slices.Contains(ids, id) {
+			job := &group[i]
+			if slices.Contains(ids, job.JobID) || alloc.ValidKeptJobID(job.JobID) != nil {
 				continue
 			}
 
 			if l.kept.loaded && !slices.ContainsFunc(l.kept.rows, func(r alloc.KeptAssignment) bool {
-				return r.JobID == id
+				return r.JobID == job.JobID && (r.RunID == 0 || job.RunID == 0 || r.RunID == job.RunID)
 			}) {
 				continue
 			}
 
-			ids = append(ids, id)
+			ids = append(ids, job.JobID)
 		}
 	}
 
@@ -161,7 +185,7 @@ func (l *Listener) endKept(ctx context.Context, msg *Message) error {
 		}
 
 		at := slices.IndexFunc(l.kept.rows, func(r alloc.KeptAssignment) bool { return r.JobID == job.JobID })
-		if at < 0 {
+		if at < 0 || !slices.Contains(ids, job.JobID) {
 			continue
 		}
 
@@ -178,54 +202,78 @@ func (l *Listener) endKept(ctx context.Context, msg *Message) error {
 	return nil
 }
 
-// urgentKept is how many kept assignments no runner will take have waited
-// KeptAssignmentUrgency, given what GitHub's count wants (desired) and the runners
-// the tier has for it (active).
+// uncoveredKept is the kept assignments no runner of the tier will take, the oldest
+// first.
 //
-// A RUNNER TAKES THE OLDEST ASSIGNMENT WAITING (U8, six of six), so the runners already
-// there will take the oldest kept assignments, and the ones no runner will take are
-// the newest: as many as GitHub's count says wait for one. So a stale row can only
-// ever be among the oldest, counted as taken, and nothing here buys past the demand
-// GitHub counts.
-func (l *Listener) urgentKept(desired, active int) int {
-	urgent := 0
-
-	for _, r := range l.uncoveredKept(desired, active) {
-		if l.clock().Sub(r.ReceivedAt) >= KeptAssignmentUrgency {
-			urgent++
-		}
-	}
-
-	return urgent
-}
-
-// uncoveredKept is the kept assignments no runner of the tier will take: the newest,
-// as many as GitHub's count says wait for one.
-func (l *Listener) uncoveredKept(desired, active int) []alloc.KeptAssignment {
-	waiting := max(desired-active, 0)
-	covered := max(len(l.kept.rows)-waiting, 0)
+// A RUNNER TAKES THE OLDEST ASSIGNMENT WAITING (U8, six of six), so each runner bound
+// to no job yet, launching or idle, will take one of the oldest kept assignments, and
+// the ones no runner will take are the rest. Counted against the kept rows alone,
+// never against GitHub's count of what waits: a count running ahead of the rows (an
+// assignment kept before migration 102, or one whose job id a row cannot carry) would
+// otherwise leave one row uncovered however many runners were bought for it (Codex
+// review, 2026-12-02). If an assignment billet never kept is older than the rows, a
+// runner takes it instead and a kept one waits one more turn: the safe direction.
+func (l *Listener) uncoveredKept(cover keptCover) []alloc.KeptAssignment {
+	unbound := max(cover.active-cover.busy, 0)
+	covered := min(unbound, len(l.kept.rows))
 
 	return l.kept.rows[covered:]
 }
 
+// urgentKept is the oldest kept assignment no runner will take that has waited
+// KeptAssignmentUrgency, and whether there is one.
+func (l *Listener) urgentKept(cover keptCover) (alloc.KeptAssignment, bool) {
+	uncovered := l.uncoveredKept(cover)
+	if len(uncovered) == 0 || l.clock().Sub(uncovered[0].ReceivedAt) < KeptAssignmentUrgency {
+		return alloc.KeptAssignment{}, false
+	}
+
+	return uncovered[0], true
+}
+
+// publishKept tells the admission order when this tier's oldest kept assignment no
+// runner will take was received, which another tier's urgent one is weighed against.
+func (l *Listener) publishKept(cover keptCover) {
+	var oldest time.Time
+	if uncovered := l.uncoveredKept(cover); len(uncovered) > 0 {
+		oldest = uncovered[0].ReceivedAt
+	}
+
+	l.order.keeps(l.tier, oldest)
+}
+
 // armKeptWake wakes the loop when the next kept assignment no runner will take turns
-// urgent, so its purchase does not wait for the next poll. ON THE WALL CLOCK ONLY: a
-// harness that steers the listener's clock wakes the listener itself.
-func (l *Listener) armKeptWake(desired, active int) {
+// urgent, so its purchase does not wait for the next poll. One that turned urgent since
+// checked, the instant this reconciliation judged them, wakes it now: armed only for a
+// time still ahead, it would have been lost (Codex review, 2026-12-02). One already
+// urgent when checked wakes nothing, or a purchase the allocator refuses would wake the
+// loop for ever. ON THE WALL CLOCK ONLY: a harness that steers the listener's clock
+// wakes the listener itself.
+func (l *Listener) armKeptWake(cover keptCover, checked time.Time) {
 	if l.now != nil {
 		return
 	}
 
 	var next time.Time
 
-	for _, r := range l.uncoveredKept(desired, active) {
+	for _, r := range l.uncoveredKept(cover) {
 		due := r.ReceivedAt.Add(KeptAssignmentUrgency)
-		if due.After(time.Now()) && (next.IsZero() || due.Before(next)) {
+		if due.After(checked) && (next.IsZero() || due.Before(next)) {
 			next = due
 		}
 	}
 
-	if next.IsZero() || (l.kept.wake != nil && !l.kept.wakeAt.After(next) && l.kept.wakeAt.After(time.Now())) {
+	if next.IsZero() {
+		return
+	}
+
+	if !next.After(time.Now()) {
+		l.wakeLoop()
+
+		return
+	}
+
+	if l.kept.wake != nil && l.kept.wakeAt.After(time.Now()) && !l.kept.wakeAt.After(next) {
 		return
 	}
 

@@ -941,6 +941,13 @@ func (p *plane) assignLocked(s *scaleSet, capacity int) bool {
 	return true
 }
 
+// cancelledAtMost is how many of a job's assignments GitHub cancels at their deadline
+// before it keeps one: two, then the third was kept for the 80 minutes U4 watched
+// (assignment-protocol.md). Two cancellations can also end GitHub's offers of a job
+// (#911), which the replay does not model; Report.MissedPerJob counts the jobs at
+// that risk.
+const cancelledAtMost = 2
+
 // missDeadlineLocked is GitHub's pickup deadline for one assignment of a job: if no
 // runner has taken that assignment, it is cancelled as GitHub cancels one (a
 // JobCompleted with result canceled, no runner and the assignment's job id), and
@@ -1101,14 +1108,19 @@ func (p *plane) ack(w http.ResponseWriter, s *scaleSet, msgID int) {
 	}
 
 	// EACH ASSIGNMENT NOTHING TOOK RUNS AGAINST ITS DEADLINE from when it was sent, and
-	// its tier wakes when billet would buy for it out of turn.
+	// its tier wakes when billet would buy for it out of turn. A JOB'S THIRD ASSIGNMENT
+	// HAS NONE: GitHub cancelled a job's first two and kept its third for the 80
+	// minutes measured (U4), which is also what keeps a job no host can place from
+	// cycling for ever.
 	if p.deadline > 0 {
 		for _, id := range s.inflight {
 			sent := p.assignedAt[id]
-			heap.Push(&p.events, event{at: sent.Add(p.deadline), kind: eventDeadline, seq: id, cycle: p.cycle[id]})
-
 			if p.wakeAfter > 0 && p.wakeAfter < p.deadline {
 				heap.Push(&p.events, event{at: sent.Add(p.wakeAfter), kind: eventWake, seq: id, cycle: p.cycle[id]})
+			}
+
+			if p.cycle[id] < cancelledAtMost {
+				heap.Push(&p.events, event{at: sent.Add(p.deadline), kind: eventDeadline, seq: id, cycle: p.cycle[id]})
 			}
 		}
 	}

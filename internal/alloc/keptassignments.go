@@ -80,7 +80,7 @@ func (a *Allocator) EndKeptAssignments(ctx context.Context, tier string, jobIDs 
 	b.Grow(len(jobIDs) * keptJobIDWidth)
 
 	for _, id := range jobIDs {
-		if err := validKeptJobID(id); err != nil {
+		if err := ValidKeptJobID(id); err != nil {
 			return 0, err
 		}
 
@@ -141,7 +141,7 @@ func packKept(kept []KeptAssignment) (string, error) {
 	b.Grow(len(kept) * keptRecordWidth)
 
 	for _, k := range kept {
-		if err := validKeptJobID(k.JobID); err != nil {
+		if err := ValidKeptJobID(k.JobID); err != nil {
 			return "", err
 		}
 
@@ -173,16 +173,24 @@ func packKept(kept []KeptAssignment) (string, error) {
 	return b.String(), nil
 }
 
-// validKeptJobID refuses a job id a fixed-width record cannot carry whole.
-func validKeptJobID(id string) error {
-	switch {
-	case strings.TrimSpace(id) == "":
+// ValidKeptJobID refuses a job id a fixed-width record cannot carry whole: empty,
+// longer than 64 characters, or holding anything but printable ASCII other than a
+// space. GitHub's are UUIDs. A record is cut by character on both engines and padded
+// by byte here, so a character outside ASCII would shift every field after it.
+func ValidKeptJobID(id string) error {
+	if id == "" {
 		return errors.New("alloc: a kept assignment needs a job id")
-	case len(id) > keptJobIDWidth:
+	}
+
+	if len(id) > keptJobIDWidth {
 		return fmt.Errorf("alloc: job id %q is longer than the %d characters a kept assignment holds", id,
 			keptJobIDWidth)
-	case strings.ContainsAny(id, " \t\r\n"):
-		return fmt.Errorf("alloc: job id %q holds whitespace a kept assignment cannot carry", id)
+	}
+
+	for i := range len(id) {
+		if id[i] <= ' ' || id[i] > '~' {
+			return fmt.Errorf("alloc: job id %q holds a character a kept assignment cannot carry", id)
+		}
 	}
 
 	return nil

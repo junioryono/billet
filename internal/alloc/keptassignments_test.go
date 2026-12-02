@@ -126,6 +126,7 @@ func TestAKeptAssignmentARecordCannotCarryIsRefused(t *testing.T) {
 		"no job id":       {RequestID: -1, ReceivedAt: at},
 		"a long job id":   {JobID: strings.Repeat("x", keptJobIDWidth+1), RequestID: -1, ReceivedAt: at},
 		"a spaced job id": {JobID: "a b", RequestID: -1, ReceivedAt: at},
+		"a non-ASCII id":  {JobID: "jöb", RequestID: -1, ReceivedAt: at},
 		"an offer's id":   {JobID: "j", RequestID: 5, ReceivedAt: at},
 		"no identity":     {JobID: "j", ReceivedAt: at},
 		"no receipt":      {JobID: "j", RequestID: -1},
@@ -138,5 +139,36 @@ func TestAKeptAssignmentARecordCannotCarryIsRefused(t *testing.T) {
 
 	if got, err := a.KeptAssignments(t.Context(), "small"); err != nil || len(got) != 0 {
 		t.Fatalf("after only refusals, kept assignments = %+v, %v; want none", got, err)
+	}
+}
+
+// A JOB ID OF THE WHOLE WIDTH IS CARRIED WHOLE, the record after it intact; an empty
+// batch writes nothing and is no error.
+func TestAJobIDOfTheWholeWidthIsCarriedWhole(t *testing.T) {
+	t.Parallel()
+
+	a := newAllocator(t, Limits{MaxVCPU: 16, MaxMemory: 64 * config.GiB},
+		[]config.Tier{tier("small", 2, 8*config.GiB)})
+	at := time.Date(2026, 12, 2, 2, 5, 0, 0, time.UTC)
+
+	if err := a.KeepAssignments(t.Context(), "small", nil); err != nil {
+		t.Fatalf("an empty batch: %v", err)
+	}
+
+	if ended, err := a.EndKeptAssignments(t.Context(), "small", nil); err != nil || ended != 0 {
+		t.Fatalf("ending an empty batch = %d, %v", ended, err)
+	}
+
+	kept := []KeptAssignment{
+		{JobID: strings.Repeat("w", keptJobIDWidth), RunID: 1, RequestID: -9223372036854775807, ReceivedAt: at},
+		{JobID: "after", RunID: 9223372036854775807, RequestID: -2, ReceivedAt: at.Add(time.Nanosecond)},
+	}
+	if err := a.KeepAssignments(t.Context(), "small", kept); err != nil {
+		t.Fatalf("KeepAssignments: %v", err)
+	}
+
+	got, err := a.KeptAssignments(t.Context(), "small")
+	if err != nil || !reflect.DeepEqual(got, kept) {
+		t.Fatalf("read back %+v, %v; want %+v", got, err, kept)
 	}
 }

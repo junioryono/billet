@@ -1261,6 +1261,11 @@ func (l *Listener) Run(ctx context.Context) error {
 		}
 
 		handlingBegan := time.Now()
+
+		// A KEPT ASSIGNMENT IS DATED WHEN ITS POLL RETURNED, not when handling reached
+		// it: a message whose start waits on a launch can be minutes in handling.
+		l.kept.answeredAt = answer.at
+
 		handled := l.handle(pollCtx, msg)
 		l.timings.messageHandled(l.tier, time.Since(handlingBegan))
 
