@@ -291,11 +291,11 @@ func TestRealAgentHomeFromTwoGuests(t *testing.T) {
 			t.Fatalf("BILLET_AGENTHOME_SECOND_MOUNT %q is not a list of mount options", extra)
 		}
 
-		// ADDED TO BILLET'S OPTIONS, NEVER REPLACING ONE, or the comparison is not billet's mount.
+		// ADDED TO BILLET'S OPTIONS, NEVER REPLACING ONE, or the comparison is not billet's mount:
+		// only the options the comparison is about are taken.
 		for _, opt := range strings.Split(extra, ",") {
-			if name, _, _ := strings.Cut(opt, "="); slices.Contains([]string{"mon_addr", "secret", "ms_mode",
-				"name", "noshare"}, name) {
-				t.Fatalf("BILLET_AGENTHOME_SECOND_MOUNT may not set %s, which billet's mount sets", name)
+			if name, _, _ := strings.Cut(opt, "="); !slices.Contains([]string{"recover_session"}, name) {
+				t.Fatalf("BILLET_AGENTHOME_SECOND_MOUNT may not set %s; it adds recover_session alone", name)
 			}
 		}
 
@@ -899,18 +899,20 @@ func unshape(ctx context.Context, g *agentHomeGuest) error {
 		return nil
 	}
 
-	removals := [][]string{{"tc", "qdisc", "del", "dev", g.tap, "root"}, {"tc", "qdisc", "del", "dev", g.tap, "ingress"}}
-	if g.ifbMade {
-		removals = append(removals, []string{"ip", "link", "del", g.ifb})
+	// THE IFB IS THIS RUN'S NO LONGER ONCE ITS REMOVAL IS ACKNOWLEDGED, whatever a later
+	// listing shows: a name removed is never removed again, since by then it may be another's.
+	if g.ifbMade && exec.CommandContext(ctx, "ip", "link", "del", g.ifb).Run() == nil {
+		g.ifbMade = false
 	}
+
+	removals := [][]string{{"tc", "qdisc", "del", "dev", g.tap, "root"}, {"tc", "qdisc", "del", "dev", g.tap, "ingress"}}
 
 	for _, c := range removals {
 		// EACH MAY FIND NOTHING TO REMOVE; what is left is judged below, not here.
 		_ = exec.CommandContext(ctx, c[0], c[1:]...).Run() //nolint:errcheck // the verification below decides
 	}
 
-	// THE IFB FIRST, and recorded gone once proved so: a later retry never removes that
-	// name again, which by then may be another's.
+	// AN IFB WHOSE REMOVAL FAILED is judged first, and recorded gone once proved so.
 	if g.ifbMade {
 		// GONE ONLY ON THE KERNEL'S WORD: any other failure of the listing is could-not-tell.
 		out, err := exec.CommandContext(ctx, "ip", "link", "show", g.ifb).CombinedOutput()
@@ -958,7 +960,11 @@ type agentHomeRequest struct {
 	} `json:"shape,omitempty"`
 	Login   *bool  `json:"login,omitempty"`
 	StandIn string `json:"stand_in,omitempty"`
-	Stop    bool   `json:"stop,omitempty"`
+	// Tokens is StandIn's earlier name, still taken.
+	Tokens string `json:"tokens,omitempty"`
+	Stop   bool   `json:"stop,omitempty"`
+	// Run is the run id the ready marker names; a request without this run's is refused.
+	RunID string `json:"run_id"`
 }
 
 // serveControl answers the control directory's requests in order of their names (NNN.json),
@@ -969,8 +975,15 @@ func serveControl(t *testing.T, dir string, guests map[string]*agentHomeGuest, s
 ) {
 	t.Helper()
 
-	record(map[string]string{"event": "ready", "stand_in": serving.tokens})
-	writeControlFile(t, dir, "ready", []byte(serving.tokens+"\n"))
+	// A RUN ID OF THIS RUN'S, which every request must carry: a request written against an
+	// earlier run's marker is refused, however it reached the directory. The directory is
+	// cleared again first, of whatever arrived during the setup.
+	clearControl(t, dir)
+
+	runID := freshLease(t)
+
+	record(map[string]string{"event": "ready", "stand_in": serving.tokens, "run_id": runID})
+	writeControlFile(t, dir, "ready", []byte(serving.tokens+"\n"+runID+"\n"))
 
 	done := map[string]bool{}
 
@@ -1026,6 +1039,16 @@ func serveControl(t *testing.T, dir string, guests map[string]*agentHomeGuest, s
 			answer(t, dir, name, record, map[string]any{"error": "the request does not parse: " + err.Error()})
 
 			continue
+		}
+
+		if req.RunID != runID {
+			answer(t, dir, name, record, map[string]any{"error": "the request names no run id, or another run's"})
+
+			continue
+		}
+
+		if req.StandIn == "" {
+			req.StandIn = req.Tokens
 		}
 
 		switch {
@@ -1155,13 +1178,18 @@ func clearControl(t *testing.T, dir string) {
 	}
 
 	for _, e := range entries {
-		if n := e.Name(); requestName.MatchString(n) || resultName.MatchString(n) || n == "ready" {
+		if n := e.Name(); requestName.MatchString(n) || resultName.MatchString(n) || n == "ready" ||
+			controlTemp.MatchString(n) {
 			if err := os.Remove(filepath.Join(dir, n)); err != nil && !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("clear %s from the control directory: %v", n, err)
 			}
 		}
 	}
 }
+
+// controlTemp is a temporary name writeControlFile makes, which a run that ended between
+// its creation and its rename leaves behind.
+var controlTemp = regexp.MustCompile(`^\.(?:ready|\d+\.result\.json)\.\d+\.tmp$`)
 
 // writeControlFile publishes a file in the control directory whole: written beside its name
 // and renamed onto it, so a reader polling for it never reads half of one.
@@ -1314,4 +1342,16 @@ func (b *loginBridge) close() {
 	b.mu.Unlock()
 
 	b.wg.Wait()
+}
+
+// A PATH THAT IS NOT CANONICAL IS REFUSED before anything of it is judged, since the walk
+// judges the path as written and the kernel resolves it through links.
+func TestAgentHomeCustodyRefusesAPathNotCanonical(t *testing.T) {
+	t.Parallel()
+
+	for _, p := range []string{"/tmp/../etc", "/etc/", "/etc//ssl", "etc"} {
+		if err := onlyRootWrites(p); err == nil || !strings.Contains(err.Error(), "canonical") {
+			t.Errorf("%q: %v, want a refusal for not being canonical", p, err)
+		}
+	}
 }

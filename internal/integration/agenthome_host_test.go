@@ -66,7 +66,7 @@ var secretPatterns = []struct {
 
 // credentialField is a field name a credential is kept under: the names secretPatterns
 // redacts in text.
-var credentialField = regexp.MustCompile(`(?i)^[a-z0-9_]*(?:key|token|secret)[a-z0-9_]*$`)
+var credentialField = regexp.MustCompile(`(?i)^[a-z0-9_.]*(?:key|token|secret|password|credential)[a-z0-9_.]*$`)
 
 // ansiEscape is a terminal's colour or cursor sequence, which jq and others print on a pty
 // and which would otherwise sit between a field's name and its value.
@@ -117,10 +117,14 @@ func redactValue(v any) any {
 		for k, x := range v {
 			// A FIELD NAMED FOR A CREDENTIAL loses its value whole, since the value alone, apart
 			// from its name, may look like nothing a pattern knows.
-			if _, isString := x.(string); isString && credentialField.MatchString(k) {
-				out[redactText(k)] = "<redacted>"
+			if credentialField.MatchString(strings.ReplaceAll(k, "-", "_")) {
+				switch x.(type) {
+				case float64, bool, nil:
+				default:
+					out[redactText(k)] = "<redacted>"
 
-				continue
+					continue
+				}
 			}
 
 			out[redactText(k)] = redactValue(x)
@@ -132,14 +136,14 @@ func redactValue(v any) any {
 	}
 }
 
-// learnAddrScript prints a guest's IPv4 address on eth0 as one delimited record, waiting up
-// to 30 s for its lease.
+// learnAddrScript prints each IPv4 address on a guest's eth0 as a delimited record, waiting up
+// to 30 s for its lease; a guest with two is no answer, not its first.
 const learnAddrScript = `for i in $(seq 30); do
-a=$(ip -4 -o addr show dev eth0 | awk '{print $4}' | cut -d/ -f1 | head -n1)
+a=$(ip -4 -o addr show dev eth0 | awk '{print $4}' | cut -d/ -f1)
 [ -n "$a" ] && break
 sleep 1
 done
-printf '\n@@addr:%s@@\n' "$a"
+for x in $a; do printf '\n@@addr:%s@@\n' "$x"; done
 `
 
 var addrRecord = regexp.MustCompile(`@@addr:([0-9.]+)@@`)

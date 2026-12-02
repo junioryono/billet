@@ -567,7 +567,7 @@ func (s *standInTokens) barrier(batch string, trial int, guest string, guests in
 
 	// A GATE ALREADY OPEN admits no further arrival: every guest that opened it is already
 	// waiting on it, so another is a third guest or a batch run again under the same name.
-	if g.want != guests || g.expired || g.opened {
+	if g.want != guests || g.expired || g.opened || g.names[guest] {
 		s.mu.Unlock()
 
 		return false
@@ -1119,6 +1119,9 @@ func runRewriteProbe(t *testing.T, dir, guest string, emit func(probeLine)) {
 
 	corrupt, lost, busy, written, compromised, unknown := 0, 0, 0, 0, 0, 0
 
+	checked, corruptRun := 0, 0
+
+measuring:
 	for round := 1; round <= rounds; round++ {
 		var lock *dirLock
 
@@ -1142,6 +1145,19 @@ func runRewriteProbe(t *testing.T, dir, guest string, emit func(probeLine)) {
 		switch {
 		case errors.Is(readErr, errNotJSON):
 			corrupt++
+			corruptRun++
+
+			// A DOCUMENT THAT STAYS CORRUPT ends the measurement: no writer will write over
+			// it, so every later round would measure nothing.
+			if corruptRun >= 20 {
+				unknown++
+
+				if lock != nil {
+					_ = lock.release() //nolint:errcheck // the run already ends as could-not-tell
+				}
+
+				break measuring
+			}
 		case errors.Is(readErr, errNoDocument) && written > 0:
 			// GONE AFTER WE WROTE IT is no lost update the other writer made; it is something
 			// this probe cannot account for.
@@ -1153,10 +1169,18 @@ func runRewriteProbe(t *testing.T, dir, guest string, emit func(probeLine)) {
 			t.Fatalf("read the document: %v", readErr)
 		}
 
+		if !errors.Is(readErr, errNotJSON) {
+			corruptRun = 0
+		}
+
 		// OUR OWN LAST WRITE IS IN WHAT WE READ, or the other writer's rewrite lost it: the
 		// round we last wrote, not the round before, since a round refused the lock wrote none.
-		if written > 0 && readErr == nil && doc[guest] != written {
-			lost++
+		if written > 0 && readErr == nil {
+			checked++
+
+			if doc[guest] != written {
+				lost++
+			}
 		}
 
 		// A ROUND THAT READ A CORRUPT DOCUMENT WRITES NOTHING: writing what it could not read
@@ -1190,14 +1214,17 @@ func runRewriteProbe(t *testing.T, dir, guest string, emit func(probeLine)) {
 		}
 	}
 
+	// NO LOSS IS CLAIMED FROM NO COMPARISON: rounds that never read back a write of their
+	// own say nothing of lost writes.
 	outcome := "ok"
-	if unknown > 0 {
+	if unknown > 0 || checked == 0 {
 		outcome = outcomeCouldNotTel
 	}
 
 	emit(probeLine{Outcome: outcome, Values: map[string]float64{
 		"rounds": float64(rounds), "corrupt_reads": float64(corrupt), "lost_own_writes": float64(lost),
-		"lock_busy": float64(busy), "lock_compromised": float64(compromised), "lock_unknown": float64(unknown),
+		"writes_checked": float64(checked),
+		"lock_busy":      float64(busy), "lock_compromised": float64(compromised), "lock_unknown": float64(unknown),
 	}})
 
 	if unknown > 0 {

@@ -1,6 +1,7 @@
 package integration_test
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -196,14 +197,21 @@ func TestAgentHomeLearnsAGuestsAddressFromItsRecord(t *testing.T) {
 
 	syscall.ForkLock.Lock()
 	err = os.WriteFile(filepath.Join(bin, "ip"),
-		[]byte("#!/bin/sh\necho '2: eth0    inet 10.252.0.17/24 brd 10.252.0.255 scope global eth0'\n"), 0o700)
+		// NOTHING ON THE FIRST ASK, as before a lease: the script waits for one.
+		[]byte("#!/bin/sh\nif [ ! -e \"$0.asked\" ]; then : > \"$0.asked\"; exit 0; fi\n"+
+			"echo '2: eth0    inet 10.252.0.17/24 brd 10.252.0.255 scope global eth0'\n"), 0o700)
 	syscall.ForkLock.Unlock()
 
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	cmd := exec.CommandContext(t.Context(), bash, "--norc", "--noprofile", "-c", learnAddrScript)
+	// WITHIN 15 s, so a script that does not stop at its first answer fails rather than
+	// finding it in the end.
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, bash, "--norc", "--noprofile", "-c", learnAddrScript)
 	cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	out, err := cmd.Output()
@@ -213,6 +221,29 @@ func TestAgentHomeLearnsAGuestsAddressFromItsRecord(t *testing.T) {
 
 	if addr, ok := parseAddrRecord(string(out)); !ok || addr.String() != "10.252.0.17" {
 		t.Errorf("the script printed %q", out)
+	}
+
+	// TWO ADDRESSES ARE NO ANSWER, not the first of them.
+	syscall.ForkLock.Lock()
+	err = os.WriteFile(filepath.Join(bin, "ip"), []byte("#!/bin/sh\n"+
+		"echo '2: eth0    inet 10.252.0.17/24 brd 10.252.0.255 scope global eth0'\n"+
+		"echo '2: eth0    inet 10.252.0.18/24 brd 10.252.0.255 scope global secondary eth0'\n"), 0o700)
+	syscall.ForkLock.Unlock()
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cmd = exec.CommandContext(t.Context(), bash, "--norc", "--noprofile", "-c", learnAddrScript)
+	cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	out, err = cmd.Output()
+	if err != nil {
+		t.Fatalf("run the script: %v", err)
+	}
+
+	if addr, ok := parseAddrRecord(string(out)); ok {
+		t.Errorf("a guest with two addresses answered %v", addr)
 	}
 }
 
@@ -322,6 +353,24 @@ func TestAgentHomeTheBarrierWaitsForEveryGuest(t *testing.T) {
 
 		if got := both("batch3", 1); !got[0] || !got[1] {
 			t.Fatalf("a fresh batch's barrier did not open for both: %v", got)
+		}
+
+		// A DUPLICATE BEFORE THE GATE OPENS IS REFUSED, and the gate still opens once for each
+		// of its two guests.
+		pair := make(chan bool, 2)
+
+		go func() { pair <- s.barrier("batch5", 1, "a", 2, time.Minute) }()
+
+		synctest.Wait()
+
+		if s.barrier("batch5", 1, "a", 2, time.Minute) {
+			t.Fatal("a guest's second arrival at a gate passed")
+		}
+
+		go func() { pair <- s.barrier("batch5", 1, "b", 2, time.Minute) }()
+
+		if a, b := <-pair, <-pair; !a || !b {
+			t.Fatalf("the gate did not open for its two guests after a duplicate: %v %v", a, b)
 		}
 
 		// A GUEST ASKING FOR ANOTHER NUMBER OF GUESTS IS REFUSED.
@@ -576,7 +625,7 @@ func TestAgentHomeShapingIsTheClustersTrafficOnly(t *testing.T) {
 
 	// ONLY THE CLUSTER'S TRAFFIC IS DELAYED: netem sits under band 3, which only the filter
 	// sends to, and every priority's default is band 2.
-	maps := 0
+	maps := map[string]int{}
 
 	for _, c := range cmds {
 		line := strings.Join(c, " ")
@@ -586,7 +635,7 @@ func TestAgentHomeShapingIsTheClustersTrafficOnly(t *testing.T) {
 		}
 
 		if i := slices.Index(c, "priomap"); i >= 0 {
-			maps++
+			maps[c[slices.Index(c, "dev")+1]]++
 
 			if len(c[i+1:]) != 16 {
 				t.Errorf("a priority map of %d entries, not 16: %s", len(c[i+1:]), line)
@@ -600,8 +649,8 @@ func TestAgentHomeShapingIsTheClustersTrafficOnly(t *testing.T) {
 		}
 	}
 
-	if maps != 2 {
-		t.Errorf("%d priority maps, not one for each leg", maps)
+	if maps["tap7"] != 1 || maps["l9ab-ifb-a"] != 1 || len(maps) != 2 {
+		t.Errorf("priority maps by device %v, not one on each leg", maps)
 	}
 
 	// THE GUEST'S OWN PACKETS REACH THE IFB, or its leg shapes nothing.
@@ -907,8 +956,11 @@ func TestAgentHomeRedactsWhatAGuestShowedOfACredential(t *testing.T) {
 
 	// A CREDENTIAL HELD AS A FIELD OF THE RECORD ITSELF, not printed text: its value alone
 	// looks like nothing a pattern knows, so its name decides.
-	structured := string(redactSecrets([]byte(`{"refresh_token":"plainvalue42","stand_in":"http://10.252.0.1:8080"}`)))
-	if strings.Contains(structured, "plainvalue42") || !strings.Contains(structured, "10.252.0.1:8080") {
+	structured := string(redactSecrets([]byte(`{"refresh_token":"plainvalue42","access-token":["plainvalue43"],` +
+		`"password":"plainvalue44","db.credential":{"v":"plainvalue45"},` +
+		`"stand_in":"http://10.252.0.1:8080","refreshes":3,"tokens_spent":2}`)))
+	if strings.Contains(structured, "plainvalue4") || !strings.Contains(structured, "10.252.0.1:8080") ||
+		!strings.Contains(structured, `"refreshes":3`) || !strings.Contains(structured, `"tokens_spent":2`) {
 		t.Errorf("a structured record redacted as %s", structured)
 	}
 }
@@ -948,5 +1000,19 @@ func TestAgentHomeStandInsAnswerOnlyTheGuests(t *testing.T) {
 		if w.Code != tc.want {
 			t.Errorf("from %s: %d, want %d", tc.from, w.Code, tc.want)
 		}
+	}
+}
+
+// AN ARRIVAL PAST ITS GATE'S DEADLINE IS REFUSED, though no waiter's timer has yet marked it.
+func TestAgentHomeAGatePastItsDeadlineAdmitsNoOne(t *testing.T) {
+	t.Parallel()
+
+	s := newStandInTokens()
+	s.gates[gateKey{"b", 1}] = &gate{
+		want: 2, names: map[string]bool{"a": true}, open: make(chan struct{}), deadline: time.Now().Add(-time.Second),
+	}
+
+	if s.barrier("b", 1, "b", 2, time.Minute) {
+		t.Fatal("a guest arriving past its gate's deadline passed it")
 	}
 }

@@ -196,7 +196,7 @@ Where the guests are given as a range, the two differed: the one that usually wa
 - **The stand-in endpoint was shaped too:** it shared the cluster's address, so each refresh post took one more shaped round trip while its lock was held. That's a longer hold than the agent's, whose post goes to its own endpoint. The harness now refuses that layout.
 - **No compromise was observed, because the probe read too early:** it read whether a holder's lock had been taken before a renewal could notice, so a holder never reported it. The column is left out. The release now judges the lock, and a stolen lock is reported.
 - **The stand-in differed from proper-lockfile 4.1.2 in three ways, since corrected.** They changed its file operations, and so its timings, slightly; on the skewed guest's own locks they also changed the time stamped:
-  - a new lock's stamp was not rounded up to the next second plus 5 ms, as proper-lockfile's precision probe rounds it. The stand-in now stamps every new lock so; proper-lockfile probes once per filesystem and then only reads the stamp back, so the stand-in still makes one more call per lock than it does;
+  - a new lock's stamp was not rounded up to the next second plus 5 ms, as proper-lockfile's precision probe rounds it. The stand-in now rounds every new lock so. proper-lockfile caches its probe for the process, so it rounds only the process's first lock, and its later ones keep mkdir's own time. The stand-in's stamps (up to about a second ahead) and its count of calls therefore still differ from it;
   - a renewal read its stamp back instead of remembering it;
   - a failed renewal waited for the next period instead of 1 s.
 
