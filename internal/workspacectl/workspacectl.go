@@ -158,6 +158,9 @@ type Controller struct {
 	// homesNext where the next pass's renewals begin. Only the pass reads or writes them.
 	homes      Homes
 	homesState map[string]*computeHome
+	// homeProbes is what this process asked each node's process of its EFS homes, and when
+	// it asks again (homeprobe.go).
+	homeProbes map[string]homeProbed
 	homesNext  int
 	// homeStartSpent is the wall-clock time this pass's starts have spent making homes, and
 	// startHomes the home made for each start not yet answered.
@@ -237,6 +240,7 @@ func New(a *alloc.Allocator, wire Wire, cfg *config.WorkspacesConfig, deployment
 		findEvery: 30 * time.Second, absenceGrace: 2 * time.Minute,
 		tokens:         map[string]*computeTokens{},
 		homesState:     map[string]*computeHome{},
+		homeProbes:     map[string]homeProbed{},
 		startHomes:     map[string]startHomeMade{},
 		startHomeRetry: map[string]startRetry{},
 		cloneAsked:     map[string]time.Time{}, cloneUnanswered: map[string]int{},
@@ -670,6 +674,7 @@ func (c *Controller) Pass(ctx context.Context) error {
 	errs := []error{
 		c.renewTokens(ctx), c.renewHomes(ctx), c.goldens(ctx), c.fingerprints(ctx), c.workspaces(ctx),
 		c.computes(ctx), c.renewTokens(ctx), c.renewHomes(ctx), c.clones(ctx), c.views(ctx), c.idle(ctx),
+		c.probeHomes(ctx),
 	}
 
 	// THE SWEEP RUNS ON ITS OWN INTERVAL WHETHER OR NOT EVERY STORE ANSWERED, so a

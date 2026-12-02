@@ -24,6 +24,24 @@ type fakeHomes struct {
 	err   error
 	renew time.Duration
 	clock *tokenClock
+	// probe is what Probe answers, nil for none, and probes how many times it was asked.
+	probe  *nodeapi.HomeProbe
+	probes int
+}
+
+func (f *fakeHomes) Probe(context.Context) (*nodeapi.HomeProbe, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.probes++
+
+	if f.probe == nil {
+		return nil, nil //nolint:nilnil // no probe is a state, not an error
+	}
+
+	p := *f.probe
+
+	return &p, nil
 }
 
 func (f *fakeHomes) Backend() string { return config.HomesEFS }

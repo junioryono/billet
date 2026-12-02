@@ -1,0 +1,88 @@
+package alloc
+
+import (
+	"net/netip"
+	"reflect"
+	"testing"
+	"time"
+)
+
+// A NODE'S PROBE IS KEPT WHOLE AND READ BACK AS IT WAS, a newer one replacing it; one
+// that would not read back is never written.
+func TestANodesEFSHomeProbeIsKeptWhole(t *testing.T) {
+	t.Parallel()
+
+	a := homesAllocator(t)
+
+	first := EFSHomeProbe{Node: "node-a", FileSystem: "fs-0123456789abcdef0", Targets: []EFSHomeProbeTarget{
+		{Target: netip.MustParseAddr("10.2.0.10"), Outcome: "reached"},
+		{Target: netip.MustParseAddr("10.2.1.10"), Outcome: "tls"},
+	}}
+
+	if err := a.RecordEFSHomeProbe(t.Context(), first); err != nil {
+		t.Fatalf("RecordEFSHomeProbe: %v", err)
+	}
+
+	other := EFSHomeProbe{Node: "node-b", FileSystem: "fs-0123456789abcdef0", Targets: []EFSHomeProbeTarget{
+		{Target: netip.MustParseAddr("10.2.0.10"), Outcome: "unreachable"},
+	}}
+
+	if err := a.RecordEFSHomeProbe(t.Context(), other); err != nil {
+		t.Fatalf("RecordEFSHomeProbe: %v", err)
+	}
+
+	replaced := first
+	replaced.Targets = []EFSHomeProbeTarget{{Target: netip.MustParseAddr("10.2.0.10"), Outcome: "timeout"}}
+
+	if err := a.RecordEFSHomeProbe(t.Context(), replaced); err != nil {
+		t.Fatalf("RecordEFSHomeProbe again: %v", err)
+	}
+
+	got, err := a.EFSHomeProbes(t.Context())
+	if err != nil {
+		t.Fatalf("EFSHomeProbes: %v", err)
+	}
+
+	if len(got) != 2 || got[0].Node != "node-a" || got[1].Node != "node-b" {
+		t.Fatalf("the probes read back are %+v, want node-a's then node-b's", got)
+	}
+
+	if !reflect.DeepEqual(got[0].Targets, replaced.Targets) || !reflect.DeepEqual(got[1].Targets, other.Targets) ||
+		got[0].FileSystem != replaced.FileSystem {
+		t.Errorf("the probes read back are %+v, want %+v and %+v", got, replaced, other)
+	}
+
+	if time.Since(got[0].ProbedAt) > time.Minute || got[0].ProbedAt.IsZero() {
+		t.Errorf("a probe was recorded at %s, not now", got[0].ProbedAt)
+	}
+
+	for name, p := range map[string]EFSHomeProbe{
+		"no node":          {FileSystem: "fs-0123456789abcdef0", Targets: other.Targets},
+		"no file system":   {Node: "node-c", Targets: other.Targets},
+		"no target":        {Node: "node-c", FileSystem: "fs-0123456789abcdef0"},
+		"an ipv6 target":   {Node: "node-c", FileSystem: "fs-0123456789abcdef0", Targets: []EFSHomeProbeTarget{{Target: netip.MustParseAddr("fd00::1"), Outcome: "reached"}}},
+		"another outcome":  {Node: "node-c", FileSystem: "fs-0123456789abcdef0", Targets: []EFSHomeProbeTarget{{Target: netip.MustParseAddr("10.2.0.10"), Outcome: "proved"}}},
+		"too many targets": {Node: "node-c", FileSystem: "fs-0123456789abcdef0", Targets: make([]EFSHomeProbeTarget, maxProbeTargets+1)},
+	} {
+		if err := a.RecordEFSHomeProbe(t.Context(), p); err == nil {
+			t.Errorf("a probe with %s was recorded", name)
+		}
+	}
+
+	if got, err := a.EFSHomeProbes(t.Context()); err != nil || len(got) != 2 {
+		t.Errorf("after the refusals the probes are %+v, %v: a refused one was written", got, err)
+	}
+}
+
+// A ROW THAT DOES NOT READ BACK IS NO ANSWER: what packProbeTargets would not have written
+// is refused, never read as fewer targets.
+func TestAProbeColumnThatDoesNotReadBackIsRefused(t *testing.T) {
+	t.Parallel()
+
+	for _, packed := range []string{"", "10.2.0.10", "10.2.0.10 proved", "fd00::1 reached", "10.2.0.10 reached;",
+		"10.2.0.10  reached"} {
+		if _, err := unpackProbeTargets(packed); err == nil {
+			t.Errorf("%q was read as a probe's targets", packed)
+		}
+	}
+}
