@@ -179,7 +179,7 @@ func TestAnUpgradeClaimThatNamesNoProcessIsRefused(t *testing.T) {
 }
 
 // A REGISTRATION WHOSE WIRE DOES NOT CARRY THE REPORT HAS IT REFUSED, and nothing
-// is written: a process at wire 72 cannot say what a claim at 73 means.
+// is written: a process at wire 73 cannot say what a claim at 74 means.
 func TestAnUpgradeClaimFromAWireThatDoesNotCarryItIsRefused(t *testing.T) {
 	t.Parallel()
 

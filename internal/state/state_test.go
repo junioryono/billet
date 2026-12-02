@@ -1133,6 +1133,7 @@ func TestADatabaseWrittenByAnEarlierBilletUpgrades(t *testing.T) {
 		for _, stmt := range []string{
 			`ALTER TABLE nodes DROP COLUMN upgrade_claim_epoch`,
 			`ALTER TABLE nodes DROP COLUMN upgrade_claim`,
+			`DROP TABLE efs_home_probes`,
 			`DROP TABLE kept_assignments`,
 			`ALTER TABLE nodes DROP COLUMN forks_workspaces`,
 			`DROP TABLE browser_live_views`,

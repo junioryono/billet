@@ -56,7 +56,13 @@
       "state": "WorkspaceResult.clone.state",
       "reason": "WorkspaceResult.clone.reason",
       "commit": "WorkspaceResult.clone.commit"
-    }
+    },
+    "probes": [
+      {
+        "target": "WorkspaceResult.probes[0].target",
+        "outcome": "WorkspaceResult.probes[0].outcome"
+      }
+    ]
   },
   "WorkspaceResult.absent": {
     "absent": true,
@@ -115,7 +121,13 @@
       "state": "WorkspaceResult.clone.state",
       "reason": "WorkspaceResult.clone.reason",
       "commit": "WorkspaceResult.clone.commit"
-    }
+    },
+    "probes": [
+      {
+        "target": "WorkspaceResult.probes[0].target",
+        "outcome": "WorkspaceResult.probes[0].outcome"
+      }
+    ]
   },
   "WorkspaceResult.checkout_unread": {
     "evidence": {
@@ -174,7 +186,13 @@
       "state": "WorkspaceResult.clone.state",
       "reason": "WorkspaceResult.clone.reason",
       "commit": "WorkspaceResult.clone.commit"
-    }
+    },
+    "probes": [
+      {
+        "target": "WorkspaceResult.probes[0].target",
+        "outcome": "WorkspaceResult.probes[0].outcome"
+      }
+    ]
   },
   "WorkspaceResult.checkout_unsaved": {
     "evidence": {
@@ -233,7 +251,13 @@
       "state": "WorkspaceResult.clone.state",
       "reason": "WorkspaceResult.clone.reason",
       "commit": "WorkspaceResult.clone.commit"
-    }
+    },
+    "probes": [
+      {
+        "target": "WorkspaceResult.probes[0].target",
+        "outcome": "WorkspaceResult.probes[0].outcome"
+      }
+    ]
   },
   "WorkspaceResult.clone.golden_predates": {
     "evidence": {
@@ -292,7 +316,13 @@
       "reason": "WorkspaceResult.clone.reason",
       "commit": "WorkspaceResult.clone.commit",
       "golden_predates": true
-    }
+    },
+    "probes": [
+      {
+        "target": "WorkspaceResult.probes[0].target",
+        "outcome": "WorkspaceResult.probes[0].outcome"
+      }
+    ]
   },
   "WorkspaceResult.clone.not_asked": {
     "evidence": {
@@ -351,7 +381,13 @@
       "reason": "WorkspaceResult.clone.reason",
       "commit": "WorkspaceResult.clone.commit",
       "not_asked": true
-    }
+    },
+    "probes": [
+      {
+        "target": "WorkspaceResult.probes[0].target",
+        "outcome": "WorkspaceResult.probes[0].outcome"
+      }
+    ]
   },
   "WorkspaceResult.disks[0].shared": {
     "evidence": {
@@ -410,7 +446,13 @@
       "state": "WorkspaceResult.clone.state",
       "reason": "WorkspaceResult.clone.reason",
       "commit": "WorkspaceResult.clone.commit"
-    }
+    },
+    "probes": [
+      {
+        "target": "WorkspaceResult.probes[0].target",
+        "outcome": "WorkspaceResult.probes[0].outcome"
+      }
+    ]
   },
   "WorkspaceResult.found": {
     "found": true,
@@ -469,7 +511,13 @@
       "state": "WorkspaceResult.clone.state",
       "reason": "WorkspaceResult.clone.reason",
       "commit": "WorkspaceResult.clone.commit"
-    }
+    },
+    "probes": [
+      {
+        "target": "WorkspaceResult.probes[0].target",
+        "outcome": "WorkspaceResult.probes[0].outcome"
+      }
+    ]
   },
   "WorkspaceResult.not_attempted": {
     "not_attempted": true,
@@ -528,7 +576,13 @@
       "state": "WorkspaceResult.clone.state",
       "reason": "WorkspaceResult.clone.reason",
       "commit": "WorkspaceResult.clone.commit"
-    }
+    },
+    "probes": [
+      {
+        "target": "WorkspaceResult.probes[0].target",
+        "outcome": "WorkspaceResult.probes[0].outcome"
+      }
+    ]
   },
   "WorkspaceResult.nothing_started": {
     "nothing_started": true,
@@ -587,7 +641,13 @@
       "state": "WorkspaceResult.clone.state",
       "reason": "WorkspaceResult.clone.reason",
       "commit": "WorkspaceResult.clone.commit"
-    }
+    },
+    "probes": [
+      {
+        "target": "WorkspaceResult.probes[0].target",
+        "outcome": "WorkspaceResult.probes[0].outcome"
+      }
+    ]
   },
   "WorkspaceResult.profile_absent": {
     "evidence": {
@@ -646,7 +706,13 @@
       "state": "WorkspaceResult.clone.state",
       "reason": "WorkspaceResult.clone.reason",
       "commit": "WorkspaceResult.clone.commit"
-    }
+    },
+    "probes": [
+      {
+        "target": "WorkspaceResult.probes[0].target",
+        "outcome": "WorkspaceResult.probes[0].outcome"
+      }
+    ]
   },
   "WorkspaceResult.running": {
     "running": true,
@@ -705,7 +771,13 @@
       "state": "WorkspaceResult.clone.state",
       "reason": "WorkspaceResult.clone.reason",
       "commit": "WorkspaceResult.clone.commit"
-    }
+    },
+    "probes": [
+      {
+        "target": "WorkspaceResult.probes[0].target",
+        "outcome": "WorkspaceResult.probes[0].outcome"
+      }
+    ]
   },
   "WorkspaceResult.saved.nothing_kept": {
     "evidence": {
@@ -764,7 +836,13 @@
       "state": "WorkspaceResult.clone.state",
       "reason": "WorkspaceResult.clone.reason",
       "commit": "WorkspaceResult.clone.commit"
-    }
+    },
+    "probes": [
+      {
+        "target": "WorkspaceResult.probes[0].target",
+        "outcome": "WorkspaceResult.probes[0].outcome"
+      }
+    ]
   },
   "WorkspaceResult.secrets_not_received": {
     "evidence": {
@@ -823,7 +901,13 @@
       "state": "WorkspaceResult.clone.state",
       "reason": "WorkspaceResult.clone.reason",
       "commit": "WorkspaceResult.clone.commit"
-    }
+    },
+    "probes": [
+      {
+        "target": "WorkspaceResult.probes[0].target",
+        "outcome": "WorkspaceResult.probes[0].outcome"
+      }
+    ]
   },
   "WorkspaceResult.stopped": {
     "stopped": true,
@@ -882,6 +966,12 @@
       "state": "WorkspaceResult.clone.state",
       "reason": "WorkspaceResult.clone.reason",
       "commit": "WorkspaceResult.clone.commit"
-    }
+    },
+    "probes": [
+      {
+        "target": "WorkspaceResult.probes[0].target",
+        "outcome": "WorkspaceResult.probes[0].outcome"
+      }
+    ]
   }
 }

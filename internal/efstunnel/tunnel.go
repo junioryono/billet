@@ -71,6 +71,10 @@ type Tunnel struct {
 	// noAccessPoint makes every certificate name no access point: the live test's, to show
 	// the file system refuses one. A tunnel never sets it.
 	noAccessPoint bool
+	// dialBound is how long one mount target is given to connect and complete TLS, and
+	// probeBound how long a whole probe is: the package's, which a test shortens.
+	dialBound  time.Duration
+	probeBound time.Duration
 
 	mu      sync.Mutex
 	id      Identity
@@ -128,7 +132,8 @@ func New(id Identity, targets []netip.Addr, opts ...Option) (*Tunnel, error) {
 
 	d := &net.Dialer{}
 	t := &Tunnel{key: key, targets: slices.Clone(targets), dial: d.DialContext, now: time.Now, id: id,
-		reserved: fromReservedPort, conns: map[net.Conn]carried{}, anchors: amazonRootKeys, done: make(chan struct{})}
+		reserved: fromReservedPort, conns: map[net.Conn]carried{}, anchors: amazonRootKeys, done: make(chan struct{}),
+		dialBound: dialBound, probeBound: probeBound}
 
 	for _, o := range opts {
 		o(t)
@@ -590,19 +595,9 @@ func (t *Tunnel) Dial(ctx context.Context) (*tls.Conn, error) {
 	id, targets := t.id, slices.Clone(t.targets)
 	t.mu.Unlock()
 
-	der, err := certificate(t.key, id, t.now(), !t.noAccessPoint)
+	conf, err := t.clientConfig(id)
 	if err != nil {
 		return nil, err
-	}
-
-	conf := &tls.Config{
-		MinVersion:   tls.VersionTLS12,
-		ServerName:   id.ServerName(),
-		RootCAs:      t.roots,
-		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: t.key}},
-		// THE CHAIN, ONCE VERIFIED, ENDS AT ONE OF AMAZON'S ROOTS: a name another
-		// authority in the node's pool vouched for is not a mount target's.
-		VerifyConnection: func(cs tls.ConnectionState) error { return endsAt(cs, t.anchors) },
 	}
 
 	var errs []error
@@ -619,8 +614,27 @@ func (t *Tunnel) Dial(ctx context.Context) (*tls.Conn, error) {
 	return nil, fmt.Errorf("efstunnel: no mount target answered: %w", errors.Join(errs...))
 }
 
+// clientConfig is the TLS a connection to a mount target is made with, a guest's or a
+// probe's: a client certificate made now under the credential id names.
+func (t *Tunnel) clientConfig(id Identity) (*tls.Config, error) {
+	der, err := certificate(t.key, id, t.now(), !t.noAccessPoint)
+	if err != nil {
+		return nil, err
+	}
+
+	return &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		ServerName:   id.ServerName(),
+		RootCAs:      t.roots,
+		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: t.key}},
+		// THE CHAIN, ONCE VERIFIED, ENDS AT ONE OF AMAZON'S ROOTS: a name another
+		// authority in the node's pool vouched for is not a mount target's.
+		VerifyConnection: func(cs tls.ConnectionState) error { return endsAt(cs, t.anchors) },
+	}, nil
+}
+
 func (t *Tunnel) dialOne(ctx context.Context, target netip.Addr, conf *tls.Config) (*tls.Conn, error) {
-	ctx, cancel := context.WithTimeout(ctx, dialBound)
+	ctx, cancel := context.WithTimeout(ctx, t.dialBound)
 	defer cancel()
 
 	raw, err := t.dial(ctx, "tcp", net.JoinHostPort(target.String(), strconv.Itoa(Port)))

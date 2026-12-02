@@ -105,8 +105,11 @@ func TestAHomesCredentialIsRedactedEverywhereButTheWire(t *testing.T) {
 	d := anEFSHome()
 	ws := WorkspaceCommand{Compute: "c1", Workspace: "w1", Deliveries: WorkspaceDeliveries{d}}
 
+	probe := HomeProbe{EFS: d.Home.EFS}
+
 	for name, value := range map[string]any{"delivery": d, "home": *d.Home, "efs": *d.Home.EFS, "command": ws,
-		"deliveries": ws.Deliveries} {
+		"deliveries": ws.Deliveries, "probe": probe, "a probe's pointer": &probe,
+		"a probe's command": WorkspaceCommand{HomeProbe: &probe}} {
 		var text, js bytes.Buffer
 
 		slog.New(slog.NewTextHandler(&text, nil)).Info("x", "value", value)

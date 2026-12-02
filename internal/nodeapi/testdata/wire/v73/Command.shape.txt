@@ -326,3 +326,19 @@ Command.workspace.browser.launch tag omitempty
 Command.workspace.browser.launch string
 Command.workspace.browser.save_within_ms tag omitempty
 Command.workspace.browser.save_within_ms int64
+Command.workspace.home_probe tag omitempty
+Command.workspace.home_probe pointer
+Command.workspace.home_probe.efs pointer
+Command.workspace.home_probe.efs.file_system string
+Command.workspace.home_probe.efs.region string
+Command.workspace.home_probe.efs.access_point string
+Command.workspace.home_probe.efs.access_point_arn string
+Command.workspace.home_probe.efs.mount_targets slice
+Command.workspace.home_probe.efs.mount_targets[] string
+Command.workspace.home_probe.efs.uid int64
+Command.workspace.home_probe.efs.access_key_id string
+Command.workspace.home_probe.efs.secret_access_key pointer
+Command.workspace.home_probe.efs.secret_access_key string
+Command.workspace.home_probe.efs.session_token pointer
+Command.workspace.home_probe.efs.session_token string
+Command.workspace.home_probe.efs.expires_at time

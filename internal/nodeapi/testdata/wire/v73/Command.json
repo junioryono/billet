@@ -293,6 +293,22 @@
       },
       "launch": "Command.workspace.browser.launch",
       "save_within_ms": 1406290299
+    },
+    "home_probe": {
+      "efs": {
+        "file_system": "Command.workspace.home_probe.efs.file_system",
+        "region": "Command.workspace.home_probe.efs.region",
+        "access_point": "Command.workspace.home_probe.efs.access_point",
+        "access_point_arn": "Command.workspace.home_probe.efs.access_point_arn",
+        "mount_targets": [
+          "Command.workspace.home_probe.efs.mount_targets[0]"
+        ],
+        "uid": 1169618698,
+        "access_key_id": "Command.workspace.home_probe.efs.access_key_id",
+        "secret_access_key": "Command.workspace.home_probe.efs.secret_access_key",
+        "session_token": "Command.workspace.home_probe.efs.session_token",
+        "expires_at": "2053-04-08T00:39:17Z"
+      }
     }
   }
 }

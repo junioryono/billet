@@ -188,7 +188,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 73
+	Version = 74
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -968,6 +968,18 @@ const (
 	// VersionWorkspaceSuspends as their floor. MinVersion does not move.
 	VersionWorkspaceForks = 72
 
+	// VersionHomesProbe is the version from which the plane asks a node that attaches EFS
+	// homes to prove its tunnel reaches every mount target (CommandHomesProbe, #1184):
+	// the command carries billet's own check access point's mount-only credential
+	// (WorkspaceCommand.HomeProbe), and the answer each target's outcome from a closed set
+	// (WorkspaceResult.Probes).
+	//
+	// REFUSED, NEVER SENT BELOW IT: an older node does not know the kind, and the plane
+	// asks only a node at this version, so an older one's tunnel is could-not-tell. Only
+	// this command answers Probes, which an older plane, never sending it, never decodes.
+	// MinVersion does not move.
+	VersionHomesProbe = 73
+
 	// VersionUpgradeClaim is the version from which a node reports its host's
 	// upgrade claim (POST /v1/nodes/{node}/upgrade-claim, UpgradeClaimRequest) once it
 	// has registered and every UpgradeClaimEvery after, so a rollout shows a host a
@@ -977,7 +989,7 @@ const (
 	// REPORTED, NOT REFUSED, IN BOTH DIRECTIONS: a node sends it only at this version,
 	// since an older plane has no such route, and a plane that has heard nothing from a
 	// node reads its claim as unknown, which refuses nothing. MinVersion does not move.
-	VersionUpgradeClaim = 73
+	VersionUpgradeClaim = 74
 )
 
 // UpgradeClaimEvery is how often a node reports its host's upgrade claim: often

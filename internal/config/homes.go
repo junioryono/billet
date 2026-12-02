@@ -95,6 +95,14 @@ func GuestImageID(id int64) bool {
 // MaxEFSHomeUID is the highest uid an owner's home may force: below 2^31.
 const MaxEFSHomeUID = maxEFSHomeUID
 
+// EFSCheckUID is the uid billet's own check access point forces (#1184), and no owner's
+// home ever may: no uid_range may hold it, the allocator never gives it, and the access
+// point judge accepts it on the check's own access point alone. One constant, so a ledger
+// restored from any time and the file system never disagree about it. Just above the
+// default range, below 2^31, and outside every id the guest image's accounts and
+// subordinate ranges may take.
+const EFSCheckUID int64 = 2_000_000_000
+
 // fsIDRe is an EFS file system id as AWS writes it.
 var fsIDRe = regexp.MustCompile(`^fs-[0-9a-f]{8,40}$`)
 
@@ -222,9 +230,11 @@ func checkUIDRange(r UIDRange) []error {
 	case r.First <= 0 || r.Last > maxEFSHomeUID:
 		return []error{fmt.Errorf("server.workspaces.homes.efs.uid_range %d to %d is not inside 1 to %d: an owner's uid "+
 			"is never 0, which is root, and stays below 2^31", r.First, r.Last, maxEFSHomeUID)}
-	case r.Last <= r.First:
-		return []error{fmt.Errorf("server.workspaces.homes.efs.uid_range %d to %d holds no owner: one uid is billet's "+
-			"own check access point's, so it needs at least two", r.First, r.Last)}
+	case r.Last < r.First:
+		return []error{fmt.Errorf("server.workspaces.homes.efs.uid_range %d to %d holds no uid", r.First, r.Last)}
+	case r.Contains(EFSCheckUID):
+		return []error{fmt.Errorf("server.workspaces.homes.efs.uid_range %d to %d holds %d, the uid billet's own "+
+			"check access point forces, which no owner may have", r.First, r.Last, EFSCheckUID)}
 	}
 
 	for _, g := range guestImageIDs {
