@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"regexp"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -14,6 +15,10 @@ import (
 // maxForkDepth bounds how deep a view's tree is copied: each level holds two descriptors
 // open, and a checkout deeper than this is no checkout a person works in.
 const maxForkDepth = 256
+
+// maxForkEntries bounds how many entries one directory of a view may hold, read in
+// batches, so a directory wider than any checkout's is refused rather than held whole.
+const maxForkEntries = 1 << 20
 
 // maxLinkTarget bounds a symbolic link's text, as the kernel bounds a path.
 const maxLinkTarget = 4096
@@ -90,7 +95,7 @@ func Fork(ctx context.Context, req ForkRequest, view, checkout string, opts Opti
 				return false, err
 			}
 
-			target, err := r.quietOutput(ctx, checkout, "symbolic-ref", "--no-recurse", "-q", "HEAD")
+			target, err := r.at(checkout).quietOutput(ctx, checkout, "symbolic-ref", "--no-recurse", "-q", "HEAD")
 			if exitCode(err) == 1 {
 				return false, nil
 			}
@@ -107,7 +112,7 @@ func Fork(ctx context.Context, req ForkRequest, view, checkout string, opts Opti
 			return Outcome{State: Refused, Reason: NotEmpty}
 		}
 
-		return r.forked(ctx, checkout)
+		return r.at(checkout).forked(ctx, checkout)
 	case state == holdsStaging:
 		return Outcome{State: Refused, Reason: Interrupted}
 	case state == holdsOther:
@@ -154,8 +159,12 @@ func Fork(ctx context.Context, req ForkRequest, view, checkout string, opts Opti
 	}
 	defer unix.Close(dst)
 
+	// THIS PROCESS'S OWN, AND ITS ALONE, by the descriptor it copies through: its owner and
+	// mode, and the inode made, so a directory put in its place before it was opened is
+	// never written in.
 	var opened unix.Stat_t
-	if err := unix.Fstat(dst, &opened); err != nil || opened.Ino != made.Ino || devOf(&opened) != devOf(&made) {
+	if err := unix.Fstat(dst, &opened); err != nil || opened.Ino != made.Ino || devOf(&opened) != devOf(&made) ||
+		opened.Uid != uint32(os.Geteuid()) || permOf(&opened) != 0o700 {
 		return refuse(Failed)
 	}
 
@@ -178,10 +187,21 @@ func Fork(ctx context.Context, req ForkRequest, view, checkout string, opts Opti
 	}
 
 	staging := checkout + "/" + stagingName
+	rs := r.at(staging)
+
+	// A PARTIAL CLONE'S MISSING OBJECTS ARE PROMISED, WHICH fsck ACCEPTS: no object is fetched
+	// in a fork, so a repository that promises any is refused before git is asked.
+	switch promised, err := rs.quietOutput(ctx, staging, "config", "--get-regexp",
+		`^(extensions\.partialclone|remote\..*\.promisor)$`); {
+	case err == nil && promised != "":
+		return refuse(ViewIncomplete)
+	case err != nil && exitCode(err) != 1:
+		return refuse(Failed)
+	}
 
 	// EVERY OBJECT A REF REACHES, so a view taken of a repository with objects missing (an
-	// alternates the view could not carry, a shallow fetch's own promisor) is no fork.
-	if _, err := r.run(ctx, staging, "fsck", "--connectivity-only", "--no-dangling", "--no-progress"); err != nil {
+	// alternates the view could not carry) is no fork.
+	if _, err := rs.run(ctx, staging, "fsck", "--connectivity-only", "--no-dangling", "--no-progress"); err != nil {
 		if ctx.Err() != nil {
 			return refuse(TimedOut)
 		}
@@ -189,11 +209,11 @@ func Fork(ctx context.Context, req ForkRequest, view, checkout string, opts Opti
 		return refuse(ViewIncomplete)
 	}
 
-	if err := r.branch(ctx, staging, branch); err != nil {
+	if err := rs.branch(ctx, staging, branch); err != nil {
 		return refuse(Failed)
 	}
 
-	outcome := r.forked(ctx, staging)
+	outcome := rs.forked(ctx, staging)
 	if outcome.State != Cloned {
 		return refuse(Failed)
 	}
@@ -276,9 +296,15 @@ func (c copier) tree(ctx context.Context, src, dst, depth int, top bool) error {
 		return fmt.Errorf("%w: a tree deeper than %d", errViewUnsafe, maxForkDepth)
 	}
 
-	names, err := dirNames(src)
-	if err != nil {
+	names, err := boundedNames(ctx, src, maxForkEntries)
+
+	switch {
+	case err != nil && ctx.Err() != nil:
+		return err
+	case err != nil:
 		return fmt.Errorf("%w: %w", errViewRead, err)
+	case names == nil:
+		return fmt.Errorf("%w: a directory of more than %d entries", errViewUnsafe, maxForkEntries)
 	}
 
 	for _, name := range names {
@@ -286,7 +312,18 @@ func (c copier) tree(ctx context.Context, src, dst, depth int, top bool) error {
 			return err
 		}
 
+		// ONLY A DIRECTORY OF A RESERVED NAME IS LEFT OUT: anything else of the name is no
+		// filesystem's or billet's, and refuses the view rather than vanish from the copy.
 		if top && (name == lostFound || name == stagingName) {
+			var st unix.Stat_t
+			if err := unix.Fstatat(src, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+				return fmt.Errorf("%w: %w", errViewRead, err)
+			}
+
+			if typeOf(&st) != unix.S_IFDIR {
+				return fmt.Errorf("%w: a %s that is no directory", errViewUnsafe, name)
+			}
+
 			continue
 		}
 
@@ -475,11 +512,27 @@ func (r runner) branch(ctx context.Context, dir, branch string) error {
 		return err
 	}
 
-	if commit, err := r.head(ctx, dir); err == nil {
-		// AN EMPTY OLD VALUE IS ONE THAT MUST NOT EXIST: a branch of the name the source
-		// already had is never moved.
+	// THE BRANCH IS NEW, whatever HEAD holds: one of the name the source already had is never
+	// moved, nor HEAD pointed at it.
+	if _, err := r.quietOutput(ctx, dir, "show-ref", "--exists", branch); exitCode(err) != 2 {
+		return errors.Join(errors.New("guestclone: the branch is the source's, or could not be told not to be"), err)
+	}
+
+	commit, err := r.head(ctx, dir)
+
+	switch {
+	case err == nil:
+		// AN EMPTY OLD VALUE IS ONE THAT MUST NOT EXIST, for a branch made since.
 		if _, err := r.run(ctx, dir, "update-ref", "--no-deref", "-m", "billet: fork", branch, commit, ""); err != nil {
 			return err
+		}
+	case previous == "":
+		return errors.Join(errors.New("guestclone: HEAD names no commit and no branch"), err)
+	default:
+		// UNBORN ONLY ON PROOF: HEAD names a branch git holds no ref of. A HEAD that could not
+		// be read is no unborn branch.
+		if _, unborn := r.quietOutput(ctx, dir, "show-ref", "--exists", previous); exitCode(unborn) != 2 {
+			return errors.Join(errors.New("guestclone: HEAD could not be read, and is not unborn"), err)
 		}
 	}
 
@@ -506,7 +559,26 @@ func (r runner) branch(ctx context.Context, dir, branch string) error {
 		}
 	}
 
-	return r.unset(ctx, dir, "remote.pushDefault")
+	if err := r.unset(ctx, dir, "remote.pushDefault"); err != nil {
+		return err
+	}
+
+	// WHAT GIT WOULD READ, includes and all: a push setting the repository's own file does not
+	// hold (an included file's, a worktree's) is not removed by an unset, and refuses the fork.
+	pattern := `^(remote\..*\.push|remote\.pushdefault)$`
+	if short, ok := strings.CutPrefix(previous, "refs/heads/"); ok && short != "" {
+		pattern = `^(remote\..*\.push|remote\.pushdefault|branch\.` + regexp.QuoteMeta(short) +
+			`\.(pushremote|remote|merge))$`
+	}
+
+	switch left, err := r.quietOutput(ctx, dir, "config", "--get-regexp", pattern); {
+	case err == nil && left != "":
+		return errors.New("guestclone: push settings remain that the fork cannot remove")
+	case err != nil && exitCode(err) != 1:
+		return err
+	}
+
+	return nil
 }
 
 // unset removes every value of key from the repository's own configuration, a key it

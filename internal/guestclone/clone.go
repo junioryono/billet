@@ -645,6 +645,17 @@ type runner struct {
 	// other command, a checkout's inspection above all, reaches nothing and is asked for no
 	// credential, so no object a repository's own configuration names is fetched for it.
 	online bool
+	// worktree, when set, pins every git this runs to the repository at worktree/.git and
+	// that work tree, so git discovers none (a fork's copy, whose root may itself look like
+	// a bare repository).
+	worktree string
+}
+
+// at is r pinned to the repository whose work tree is dir.
+func (r runner) at(dir string) runner {
+	r.worktree = dir
+
+	return r
 }
 
 // cloned is the outcome of a checkout that holds a repository: its HEAD's commit, or no
@@ -722,6 +733,10 @@ func (r runner) command(ctx context.Context, home string, args ...string) *exec.
 		// and no object fetched lazily for a promisor remote.
 		"GIT_ALLOW_PROTOCOL=" + allowed,
 		"GIT_NO_LAZY_FETCH=1",
+	}
+
+	if r.worktree != "" {
+		cmd.Env = append(cmd.Env, "GIT_DIR="+r.worktree+"/.git", "GIT_WORK_TREE="+r.worktree)
 	}
 
 	cred := &syscall.Credential{Uid: r.uid, Gid: r.gid}

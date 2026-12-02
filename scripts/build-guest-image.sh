@@ -2142,6 +2142,7 @@ clone_checkout() {
 fork_checkout() {
 	local billet=${GUEST_BILLET:-/usr/libexec/billet/billet} fork fork_read unread=0
 	local view_root=${GUEST_FORK_VIEW:-/run/billet/fork-view} view_device=${GUEST_FORK_DEVICE:-/dev/vdc} waited=0
+	local view
 	if [ ! -x "$billet" ] || [ -z "$workspace_checkout" ]; then
 		return 0
 	fi
@@ -2176,21 +2177,21 @@ fork_checkout() {
 		sleep 1
 		waited=$((waited + 1))
 	done
-	if ! mkdir -p -m 0700 "$view_root" || ! chmod 0700 "$view_root"; then
-		log "the fork's view has nowhere to be mounted"
-	fi
-	if ! mkdir -p "$view_root/view" ||
-		! mount -t ext4 -o ro,noload,nosuid,nodev,noexec "$view_device" "$view_root/view" 2>/dev/null; then
+	# A VIEW ONLY FROM THE MOUNT THIS MADE, under a directory root alone reaches; anything
+	# short of that hands the copy a path that names nothing, so it says it could not read
+	# the view, and never copies what a directory happened to hold.
+	view="$view_root/none"
+	if mkdir -p -m 0700 "$view_root" && chmod 0700 "$view_root" && mkdir "$view_root/view" &&
+		mount -t ext4 -o ro,noload,nosuid,nodev,noexec "$view_device" "$view_root/view" 2>/dev/null; then
+		view="$view_root/view"
+	else
 		log "the fork's view did not mount, so nothing is copied from it"
-		# NO DIRECTORY, SO THE COPY FINDS NO VIEW and says it could not be read, never that
-		# the source held no repository.
-		rmdir "$view_root/view" 2>/dev/null || :
 	fi
 	log "copying the source's checkout into the fork's; the terminal starts once it ends"
-	if ! printf '%s' "$fork" | "$billet" guest clone fork --view "$view_root/view" --checkout "$workspace_checkout"; then
+	if ! printf '%s' "$fork" | "$billet" guest clone fork --view "$view" --checkout "$workspace_checkout"; then
 		log "what became of the fork's copy could not be recorded"
 	fi
-	if mountpoint -q "$view_root/view" 2>/dev/null && ! umount "$view_root/view"; then
+	if [ "$view" = "$view_root/view" ] && ! umount "$view"; then
 		log "the fork's view could not be unmounted"
 	fi
 	if ! systemctl start --no-block billet-guest-clone.service 2>/dev/null; then

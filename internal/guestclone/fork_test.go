@@ -264,6 +264,57 @@ func TestAViewAForkCannotBeMadeFromIsRefusedAndLeavesNothing(t *testing.T) {
 
 			gitIn(t, view, "branch", "billet/fork")
 		}, want: Failed},
+		// AN UNBORN HEAD NEVER POINTS THE FORK AT A BRANCH THE SOURCE ALREADY HAD.
+		"an unborn HEAD beside a branch the source already has": {spoil: func(t *testing.T, view string) {
+			t.Helper()
+
+			gitIn(t, view, "branch", "billet/fork")
+			gitIn(t, view, "symbolic-ref", "HEAD", "refs/heads/not-yet")
+		}, want: Failed},
+		// A PARTIAL CLONE'S MISSING OBJECTS ARE PROMISED, WHICH fsck WOULD ACCEPT.
+		"a repository that promises objects": {spoil: func(t *testing.T, view string) {
+			t.Helper()
+
+			gitIn(t, view, "config", "remote.origin.promisor", "true")
+		}, want: ViewIncomplete},
+		// A PUSH SETTING IN AN INCLUDED FILE IS ONE AN UNSET DOES NOT REACH.
+		"push settings in an included file": {spoil: func(t *testing.T, view string) {
+			t.Helper()
+
+			if err := os.WriteFile(filepath.Join(view, ".git", "pushes"),
+				[]byte("[remote \"origin\"]\n\tpush = HEAD:refs/heads/main\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			gitIn(t, view, "config", "include.path", "pushes")
+		}, want: Failed},
+		// A COPY WHOSE .git IS NO REPOSITORY, beside a root that looks like a bare one, is
+		// never read as that one: every git a fork runs is pinned to the .git it publishes.
+		"a root that looks like a bare repository beside a .git that is none": {spoil: func(t *testing.T,
+			view string,
+		) {
+			t.Helper()
+
+			gitIn(t, view, "clone", "--quiet", "--bare", ".git", "bare")
+
+			for _, name := range []string{"HEAD", "objects", "refs", "config"} {
+				if err := os.Rename(filepath.Join(view, "bare", name), filepath.Join(view, name)); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			if err := os.Remove(filepath.Join(view, ".git", "HEAD")); err != nil {
+				t.Fatal(err)
+			}
+		}, want: ViewIncomplete},
+		// ONLY A DIRECTORY OF A RESERVED NAME IS LEFT OUT.
+		"a lost+found that is no directory": {spoil: func(t *testing.T, view string) {
+			t.Helper()
+
+			if err := os.WriteFile(filepath.Join(view, lostFound), []byte("the owner's\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}, want: ViewUnsafe},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -376,5 +427,98 @@ func TestAViewsRootHoldsNothingOfItsFilesystemsOrBillets(t *testing.T) {
 
 	if _, err := os.Lstat(filepath.Join(dir, lostFound)); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("the view's lost+found was copied: %v", err)
+	}
+}
+
+// forkOwner is the account a root-run test gives its checkout to.
+const forkOwner = 1000
+
+// AS ROOT, AS THE GUEST RUNS IT, A FORK GIVES EVERY FILE, DIRECTORY AND LINK OF ITS COPY TO
+// THE CHECKOUT'S OWNER, SHARES NO INODE WITH THE VIEW, AND LEAVES THE VIEW AS IT WAS: the
+// view's own files are root's here, as a source's sudo would leave them.
+func TestAForkAsRootGivesEveryEntryTheCheckoutsOwner(t *testing.T) {
+	t.Parallel()
+
+	if os.Geteuid() != 0 {
+		t.Skip("giving the copy to another account needs root")
+	}
+
+	// TRAVERSABLE BY THE OWNER, whose git runs in the checkout.
+	base, err := os.MkdirTemp("/tmp", "billet-fork-")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = os.RemoveAll(base) })
+
+	if err := os.Chmod(base, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	view, head := sourceView(t)
+
+	dir := filepath.Join(base, "checkout")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Chown(dir, forkOwner, forkOwner); err != nil {
+		t.Fatal(err)
+	}
+
+	before := map[string]unix.Stat_t{}
+
+	for _, name := range []string{"README.md", "src", "escape", "bin/setuid"} {
+		var st unix.Stat_t
+		if err := unix.Lstat(filepath.Join(view, name), &st); err != nil {
+			t.Fatal(err)
+		}
+
+		before[name] = st
+	}
+
+	if out := Fork(t.Context(), ForkRequest{Branch: "billet/fork"}, view, dir, gitOptions()); out.State != Cloned ||
+		out.Commit != head {
+		t.Fatalf("a fork as root answered %+v, want copied at %s", out, head)
+	}
+
+	err = filepath.WalkDir(dir, func(path string, _ os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+
+		var st unix.Stat_t
+		if err := unix.Lstat(path, &st); err != nil {
+			return err
+		}
+
+		if st.Uid != forkOwner || st.Gid != forkOwner {
+			t.Errorf("%s is %d:%d, want the checkout's owner's", path, st.Uid, st.Gid)
+		}
+
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for name, was := range before {
+		var copied, now unix.Stat_t
+		if err := unix.Lstat(filepath.Join(dir, name), &copied); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := unix.Lstat(filepath.Join(view, name), &now); err != nil {
+			t.Fatal(err)
+		}
+
+		if copied.Ino == was.Ino && copied.Dev == was.Dev {
+			t.Errorf("%s shares the view's inode", name)
+		}
+
+		if now.Uid != was.Uid || now.Mode != was.Mode || now.Ino != was.Ino {
+			t.Errorf("the view's %s changed: %d %o %d, was %d %o %d", name, now.Uid, now.Mode, now.Ino, was.Uid,
+				was.Mode, was.Ino)
+		}
 	}
 }

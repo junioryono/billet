@@ -94,7 +94,6 @@ func TestTheAgentCopiesWhatItsHostAskedFromAViewMountedReadOnly(t *testing.T) {
 				"sleep() { :; }\n" +
 				"systemctl() { echo \"systemctl $*\" >>\"$CALLS\"; }\n" +
 				"mount() { echo \"mount $*\" >>\"$CALLS\"; return " + mountStatus + "; }\n" +
-				"mountpoint() { [ " + mountStatus + " = 0 ]; }\n" +
 				"umount() { echo \"umount $*\" >>\"$CALLS\"; }\n" +
 				"fetch() { echo \"fetch $1\" >>\"$CALLS\"; local line; line=$(head -n1 \"$ANSWERS\"); " +
 				"sed -i.bak 1d \"$ANSWERS\"; local code=${line%% *}; " +
@@ -121,7 +120,12 @@ func TestTheAgentCopiesWhatItsHostAskedFromAViewMountedReadOnly(t *testing.T) {
 
 			started := strings.Index(text, "systemctl start --no-block billet-guest-clone.service")
 			mounted := strings.Index(text, "mount -t ext4 -o ro,noload,nosuid,nodev,noexec /dev/null "+viewRoot+"/view\n")
-			ran := strings.Index(text, "billet guest clone fork --view "+viewRoot+"/view --checkout /work/acme/web\n")
+			view := viewRoot + "/view"
+			if tc.mountFails {
+				view = viewRoot + "/none"
+			}
+
+			ran := strings.Index(text, "billet guest clone fork --view "+view+" --checkout /work/acme/web\n")
 			unmounted := strings.Index(text, "umount "+viewRoot+"/view\n")
 
 			if !tc.wantCopy {
@@ -132,7 +136,7 @@ func TestTheAgentCopiesWhatItsHostAskedFromAViewMountedReadOnly(t *testing.T) {
 				return
 			}
 
-			if started < 0 || mounted < started || ran < mounted {
+			if started < 0 || mounted < started || ran < mounted || (tc.mountFails && ran < 0) {
 				t.Errorf("the service started at %d, the view mounted at %d and the copy run at %d, want them in "+
 					"that order: %s", started, mounted, ran, text)
 			}
@@ -145,11 +149,11 @@ func TestTheAgentCopiesWhatItsHostAskedFromAViewMountedReadOnly(t *testing.T) {
 				t.Errorf("billet was not handed the request on stdin alone: %s", text)
 			}
 
-			// A VIEW THAT MOUNTED IS LET GO OF ONCE THE COPY ENDS; ONE THAT DID NOT LEAVES NO
-			// DIRECTORY for the copy to read as a view holding nothing.
+			// A VIEW THAT MOUNTED IS LET GO OF ONCE THE COPY ENDS; ONE THAT DID NOT IS NEVER
+			// HANDED TO IT: the copy is given a path that names nothing.
 			if tc.mountFails {
-				if unmounted >= 0 || strings.Contains(text, "view there") {
-					t.Errorf("a view that did not mount was unmounted, or left a directory to copy: %s", text)
+				if _, err := os.Stat(view); unmounted >= 0 || err == nil {
+					t.Errorf("a view that did not mount was unmounted, or handed to the copy (%v): %s", err, text)
 				}
 			} else if unmounted < ran || !strings.Contains(text, "view there") {
 				t.Errorf("the view was unmounted at %d, the copy run at %d: %s", unmounted, ran, text)
