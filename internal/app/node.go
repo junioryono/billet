@@ -427,7 +427,7 @@ func (n *Node) Run(ctx context.Context, host NodeHost) error {
 	runnerOpts = append(runnerOpts, egressOpts...)
 
 	// EACH WORKSPACE OWNER'S HOME, where node.ceph.homes names a volume (#513).
-	homes, err := nodeHomes(cfg, n.deployment)
+	homes, err := NodeHomes(cfg, n.deployment)
 	if err != nil {
 		return err
 	}
@@ -498,7 +498,7 @@ func (n *Node) Run(ctx context.Context, host NodeHost) error {
 		MemoryEvery: alloc.MemoryReportEvery,
 		// WHAT IT CAN DO WITH WORKSPACES, read from the provider it built: a backend
 		// that runs none says nothing, and is placed none (ADR-017).
-		Workspaces: withHomes(NodeWorkspaceCapability(ctx, n.provider, slog.Default()), homes),
+		Workspaces: WorkspaceCapabilityWithHomes(NodeWorkspaceCapability(ctx, n.provider, slog.Default()), homes),
 
 		Registered: func() {
 			if cacheService != nil {

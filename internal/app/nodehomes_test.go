@@ -18,21 +18,21 @@ func TestANodeSaysWhichHomesItProvisions(t *testing.T) {
 	homes := map[string]node.HomeAttacher{nodeapi.HomeBackendCephFS: cephHomes{}}
 
 	runs := &nodeapi.WorkspaceCapability{Runs: true, Store: "ceph:fsid/pool"}
-	if got := withHomes(runs, homes); !reflect.DeepEqual(got.Homes, []nodeapi.HomeBackend{{Kind: "cephfs"}}) ||
+	if got := WorkspaceCapabilityWithHomes(runs, homes); !reflect.DeepEqual(got.Homes, []nodeapi.HomeBackend{{Kind: "cephfs"}}) ||
 		got.Store != runs.Store || runs.Homes != nil {
 		t.Errorf("a node running workspaces with cephfs homes says %+v (and its own %+v)", got, runs)
 	}
 
-	if got := withHomes(runs, nil); got.Homes != nil {
+	if got := WorkspaceCapabilityWithHomes(runs, nil); got.Homes != nil {
 		t.Errorf("a node with no homes says %+v", got.Homes)
 	}
 
 	builds := &nodeapi.WorkspaceCapability{Builds: true}
-	if got := withHomes(builds, homes); got.Homes != nil {
+	if got := WorkspaceCapabilityWithHomes(builds, homes); got.Homes != nil {
 		t.Errorf("a node that runs no workspace says it provisions homes: %+v", got.Homes)
 	}
 
-	if withHomes(nil, homes) != nil {
+	if WorkspaceCapabilityWithHomes(nil, homes) != nil {
 		t.Error("a node with no workspace capability was given one")
 	}
 }
@@ -44,7 +44,7 @@ func TestANodesHomesAreItsCephHomesBlock(t *testing.T) {
 
 	for _, cfg := range []*config.Config{{}, {Node: &config.NodeConfig{}},
 		{Node: &config.NodeConfig{Ceph: &config.CephConfig{}}}} {
-		if homes, err := nodeHomes(cfg, "0123456789abcdef0123456789abcdef"); err != nil || homes != nil {
+		if homes, err := NodeHomes(cfg, "0123456789abcdef0123456789abcdef"); err != nil || homes != nil {
 			t.Errorf("a node with no homes block provisions %v, %v", homes, err)
 		}
 	}
@@ -52,7 +52,7 @@ func TestANodesHomesAreItsCephHomesBlock(t *testing.T) {
 	broken := &config.Config{Node: &config.NodeConfig{Ceph: &config.CephConfig{User: "billet",
 		Homes: &config.CephHomesConfig{FS: "homes"}}}}
 
-	if _, err := nodeHomes(broken, "0123456789abcdef0123456789abcdef"); err == nil ||
+	if _, err := NodeHomes(broken, "0123456789abcdef0123456789abcdef"); err == nil ||
 		!strings.Contains(err.Error(), "node.ceph.homes") {
 		t.Errorf("a homes block that cannot be built answered %v", err)
 	}

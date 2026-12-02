@@ -38,11 +38,11 @@ func (c cephHomes) Detach(ctx context.Context, compute string, req agentauth.Hom
 	return c.homes.Revoke(ctx, req.Owner, compute)
 }
 
-// nodeHomes is the home backends this node provisions, by kind: cephfs where its
+// NodeHomes is the home backends a node provisions, by kind: cephfs where its
 // node.ceph.homes names a volume. A block that cannot be built fails the node's start,
 // as a misconfigured ceph block does, rather than leaving a node that says it runs
 // workspaces and can give none its home.
-func nodeHomes(cfg *config.Config, deployment string) (map[string]node.HomeAttacher, error) {
+func NodeHomes(cfg *config.Config, deployment string) (map[string]node.HomeAttacher, error) {
 	if cfg.Node == nil || cfg.Node.Ceph == nil || cfg.Node.Ceph.Homes == nil {
 		return nil, nil
 	}
@@ -55,9 +55,11 @@ func nodeHomes(cfg *config.Config, deployment string) (map[string]node.HomeAttac
 	return map[string]node.HomeAttacher{nodeapi.HomeBackendCephFS: cephHomes{homes: homes}}, nil
 }
 
-// withHomes is a node's workspace capability with the home backends it provisions: none
-// for a node that runs no workspace, which a home is never asked of.
-func withHomes(c *nodeapi.WorkspaceCapability, homes map[string]node.HomeAttacher) *nodeapi.WorkspaceCapability {
+// WorkspaceCapabilityWithHomes is a node's workspace capability with the home backends
+// it provisions: none for a node that runs no workspace, which a home is never asked of.
+func WorkspaceCapabilityWithHomes(c *nodeapi.WorkspaceCapability,
+	homes map[string]node.HomeAttacher,
+) *nodeapi.WorkspaceCapability {
 	if c == nil || !c.Runs {
 		return c
 	}

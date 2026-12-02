@@ -1,0 +1,487 @@
+//go:build linux
+
+package e2e
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/junioryono/billet/internal/agentauth"
+	"github.com/junioryono/billet/internal/alloc"
+	"github.com/junioryono/billet/internal/app"
+	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/guestattach"
+	"github.com/junioryono/billet/internal/node"
+	"github.com/junioryono/billet/internal/provider"
+	"github.com/junioryono/billet/internal/provider/firecracker"
+	"github.com/junioryono/billet/internal/relay"
+	"github.com/junioryono/billet/internal/relay/mux"
+	"github.com/junioryono/billet/internal/store/ceph"
+	"github.com/junioryono/billet/internal/workspace"
+	"github.com/junioryono/billet/internal/workspacectl"
+)
+
+// ownersWriteAccess proves each owner under GitHub ids of their own, in one organisation,
+// so two owners have two homes.
+type ownersWriteAccess struct{ grantedWriteAccess }
+
+// homeOwnerIDs are the GitHub user ids the suite's owners are proved under.
+var homeOwnerIDs = map[string]int64{"octocat": 1001, "hubot": 1002}
+
+func (ownersWriteAccess) ProveNewOwner(_ context.Context, owner, _, _ string) (alloc.ProvedOwner, error) {
+	return alloc.ProvedOwner{User: homeOwnerIDs[owner], Organisation: 9919, Repository: 7777}, nil
+}
+
+// realHomes is the CephFS volume a real run keeps homes on, read from the environment
+// ceph's own real homes test reads.
+type realHomes struct {
+	cfg config.CephConfig
+	// admin is a keyring that may read any entity, for the test's own checks.
+	adminKeyring string
+}
+
+// requireRealHomes skips without a CephFS homes volume.
+func requireRealHomes(t *testing.T) realHomes {
+	t.Helper()
+
+	conf := os.Getenv("BILLET_TEST_CEPHFS_CONF")
+	if conf == "" {
+		t.Skip("set BILLET_TEST_CEPHFS_CONF and the rest of the homes' variables to run this")
+	}
+
+	fs, group := os.Getenv("BILLET_TEST_CEPHFS_FS"), os.Getenv("BILLET_TEST_CEPHFS_GROUP")
+
+	user := os.Getenv("BILLET_TEST_CEPHFS_USER")
+	if user == "" {
+		user = config.DefaultHomesUser(fs, group)
+	}
+
+	return realHomes{
+		cfg: config.CephConfig{ConfPath: conf, User: "billet", ImagePool: "unused-images", CachePool: "unused-cache",
+			Homes: &config.CephHomesConfig{
+				FS: fs, Group: group, User: user, KeyringPath: os.Getenv("BILLET_TEST_CEPHFS_KEYRING"),
+				Size: 100 * config.MiB, PublicNetwork: strings.Fields(os.Getenv("BILLET_TEST_CEPHFS_NETWORK")),
+			}},
+		adminKeyring: os.Getenv("BILLET_TEST_CEPHFS_ADMIN_KEYRING"),
+	}
+}
+
+// guestShell is a terminal in a workspace's guest, as the plane opens one: the runner
+// account's login shell, through the relay a node serves.
+type guestShell struct {
+	stream io.ReadWriteCloser
+}
+
+// openGuestShell opens a terminal in the guest of instance on p, waiting for its server.
+func openGuestShell(t *testing.T, p provider.Provider, instance string) *guestShell {
+	t.Helper()
+
+	fc, ok := p.(*firecracker.Provider)
+	if !ok {
+		t.Fatalf("the stack's provider is %T, not Firecracker's", p)
+	}
+
+	planeEnd, nodeEnd := net.Pipe()
+	plane := mux.Open(t.Context(), planeEnd, mux.Options{})
+	nodeSide := mux.Accept(t.Context(), nodeEnd, mux.Options{},
+		func(ctx context.Context, _ []byte) (io.ReadWriteCloser, error) {
+			return fc.DialGuest(ctx, instance, guestattach.Port)
+		})
+
+	t.Cleanup(func() {
+		_ = plane.Close()
+		nodeSide.Wait()
+	})
+
+	deadline := time.Now().Add(3 * time.Minute)
+
+	for {
+		stream, err := plane.Open(t.Context(), []byte("terminal"))
+		if err == nil {
+			if err := relay.WriteFrame(stream, relay.KindResize, relay.ResizePayload(50, 200)); err != nil {
+				t.Fatalf("size the terminal: %v", err)
+			}
+
+			return &guestShell{stream: stream}
+		}
+
+		if time.Now().After(deadline) {
+			t.Fatalf("the guest's terminal never answered: %v", err)
+		}
+
+		time.Sleep(2 * time.Second)
+	}
+}
+
+// run types a command into the shell and answers what it printed between two markers,
+// and its exit status as the shell said it.
+func (g *guestShell) run(t *testing.T, command string) (string, string) {
+	t.Helper()
+
+	nonce := make([]byte, 6)
+	if _, err := rand.Read(nonce); err != nil {
+		t.Fatal(err)
+	}
+
+	begin, end := "BEGIN-"+hex.EncodeToString(nonce), "END-"+hex.EncodeToString(nonce)
+	line := "echo " + begin + "; ( " + command + " ) 2>&1; echo " + end + " $?\n"
+
+	if err := relay.WriteFrame(g.stream, relay.KindData, []byte(line)); err != nil {
+		t.Fatalf("type into the terminal: %v", err)
+	}
+
+	var seen bytes.Buffer
+
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		for {
+			f, err := relay.ReadFrame(g.stream)
+			if err != nil {
+				return
+			}
+
+			if f.Kind != relay.KindData {
+				continue
+			}
+
+			seen.Write(f.Payload)
+
+			// THE COMMAND'S OWN OUTPUT ENDS WITH THE END MARKER AND ITS STATUS on a line
+			// the typed command's echo does not carry (the echo carries `$?`).
+			out := seen.String()
+			if at := strings.LastIndex(out, end+" "); at >= 0 && !strings.HasPrefix(out[at+len(end)+1:], "$?") &&
+				strings.Contains(out[at:], "\n") {
+				return
+			}
+		}
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Minute):
+		t.Fatalf("%q never finished in the guest; it printed:\n%s", command, seen.String())
+	}
+
+	out := strings.ReplaceAll(seen.String(), "\r", "")
+
+	from := strings.LastIndex(out, begin+"\n")
+	to := strings.LastIndex(out, end+" ")
+
+	if from < 0 || to < from {
+		t.Fatalf("could not read %q's output from:\n%s", command, out)
+	}
+
+	status, _, _ := strings.Cut(out[to+len(end)+1:], "\n")
+
+	return strings.TrimSpace(out[from+len(begin)+1 : to]), strings.TrimSpace(status)
+}
+
+// A WORKSPACE OWNER'S HOME, THROUGH THE CONTROL PLANE, ON A REAL FIRECRACKER HOST (#513's
+// done-when): two owners' workspaces each start with their own home, mounted by their own
+// guest's kernel client; guest root in one is refused the other's home through the
+// filesystem and through objects, holding its own key; two workspaces of one owner share
+// one home; and destroying one revokes its own key and leaves the other's mount.
+//
+// It skips wherever requireRealWorkspaceHost and requireRealHomes do. Its golden's image
+// must carry this billet's agent and receiver (barrier revision 3), tmux and, for the
+// RADOS half, the ceph client; BILLET_TEST_CEPHFS_ADMIN_KEYRING lets it read the keys
+// back. Every image, volume, jail and key it makes is named for it and removed.
+func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.T) {
+	env := requireRealWorkspaceHost(t)
+	homes := requireRealHomes(t)
+
+	var (
+		current  provider.Provider
+		computes []string
+		volumes  []string
+		golden   workspace.Golden
+	)
+
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Minute)
+		defer cancel()
+
+		for _, c := range computes {
+			if current != nil {
+				if _, err := current.Destroy(ctx, provider.InstanceName(c)); err != nil {
+					t.Logf("cleanup: destroy %s: %v", c, err)
+				}
+			}
+
+			env.purgeTrashed(t, ctx, provider.InstanceName(c))
+		}
+
+		for _, v := range volumes {
+			env.tidy(t, ctx, "rm", env.ceph.CachePool+"/"+v)
+			env.purgeTrashed(t, ctx, v)
+		}
+
+		if golden.ID != "" {
+			env.removeGolden(t, golden)
+		}
+	})
+
+	build := func(t *testing.T, deployment string) provider.Provider {
+		t.Helper()
+
+		current = env.build(t, deployment)
+
+		return current
+	}
+
+	var provisioner *ceph.Homes
+
+	nodeHomes := func(t *testing.T, deployment string) map[string]node.HomeAttacher {
+		t.Helper()
+
+		attachers, err := app.NodeHomes(&config.Config{Node: &config.NodeConfig{Ceph: &homes.cfg}}, deployment)
+		if err != nil {
+			t.Fatalf("app.NodeHomes: %v", err)
+		}
+
+		if provisioner, err = ceph.NewHomes(homes.cfg, deployment); err != nil {
+			t.Fatalf("ceph.NewHomes: %v", err)
+		}
+
+		return attachers
+	}
+
+	s := newStack(t, overTheWire, withBackend(config.ProviderFirecracker, build), withWriteAccess(ownersWriteAccess{}),
+		withNodeHomes(nodeHomes), withConfigure(func(c *config.Config) {
+			c.Server.Workspaces = &config.WorkspacesConfig{
+				GoldenImages: []string{env.image}, MaxVCPU: 2, MaxMemory: config.GiB,
+				Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{"example.com"}}},
+				Homes:   &config.HomesConfig{Backend: config.HomesBackendCephFS},
+			}
+		}))
+	stop := s.run(t)
+	defer stop()
+
+	ctl := s.scheduler.Workspaces()
+
+	g, err := ctl.BuildGolden(t.Context(), alloc.GoldenBuildRequest{
+		Scope: "acme/test", Image: env.image, VCPU: 2, Memory: config.GiB, RequestedBy: "e2e",
+	})
+	if err != nil {
+		t.Fatalf("BuildGolden: %v", err)
+	}
+
+	golden = g
+
+	waitUntilWithin(t, 5*time.Minute, "golden "+g.ID+" to be published", func() bool {
+		got, err := s.alloc.Golden(t.Context(), g.ID)
+		if err != nil {
+			t.Fatalf("read golden: %v", err)
+		}
+
+		golden = got
+
+		return got.State == workspace.GoldenPublished
+	})
+
+	waitUntilWithin(t, time.Minute, "the node's fingerprint", func() bool {
+		known, err := s.alloc.NodeFingerprints(t.Context(), golden.Image)
+		if err != nil {
+			t.Fatalf("read fingerprints: %v", err)
+		}
+
+		return known[s.node] == golden.Evidence.Fingerprint
+	})
+
+	create := func(owner, name string) workspace.Workspace {
+		t.Helper()
+
+		ws, err := ctl.Create(t.Context(), workspacectl.CreateRequest{
+			Owner: owner, Organisation: "acme", Repository: "acme/test", Name: name, GoldenID: golden.ID, By: owner,
+		})
+		if err != nil {
+			t.Fatalf("Create %s: %v", name, err)
+		}
+
+		computes, volumes = append(computes, ws.CurrentCompute), append(volumes, ws.Volume)
+
+		return ws
+	}
+
+	a, b, a2 := create("octocat", "home-a"), create("hubot", "home-b"), create("octocat", "home-a2")
+
+	for _, ws := range []workspace.Workspace{a, b, a2} {
+		waitUntilWithin(t, 5*time.Minute, "workspace "+ws.Name+" to run", func() bool {
+			return workspaceIn(t, s, ws.ID).State == workspace.StateRunning
+		})
+	}
+
+	shells := map[string]*guestShell{}
+	for _, ws := range []workspace.Workspace{a, b, a2} {
+		shells[ws.Name] = openGuestShell(t, s.provider, provider.InstanceName(workspaceIn(t, s, ws.ID).CurrentCompute))
+	}
+
+	// EACH GUEST MOUNTED A HOME WITH ITS OWN KERNEL CLIENT, the owner's subvolume, under the
+	// key made for its own compute.
+	owners := map[string]agentauth.Owner{
+		"home-a": {Org: 9919, User: 1001}, "home-b": {Org: 9919, User: 1002}, "home-a2": {Org: 9919, User: 1001},
+	}
+
+	for name, sh := range shells {
+		out, status := sh.run(t, "stat -f -c %T /var/lib/billet/home && grep ' /var/lib/billet/home ceph ' /proc/mounts")
+		if status != "0" || !strings.HasPrefix(out, "ceph") {
+			t.Fatalf("%s's guest has no CephFS home mounted (%s): %s", name, status, out)
+		}
+
+		want := provisioner.Name(owners[name])
+		if !strings.Contains(out, want) {
+			t.Errorf("%s's guest mounted another home than its owner's %s: %s", name, want, out)
+		}
+
+		t.Logf("%s's guest mounts: %s", name, out)
+
+		for _, dir := range []string{"claude", "codex"} {
+			out, status := sh.run(t, "stat -c '%U %a' /var/lib/billet/home/"+dir)
+			if status != "0" || out != "runner 700" {
+				t.Errorf("%s's %s directory is %q (%s), want the runner's, 0700", name, dir, out, status)
+			}
+		}
+	}
+
+	// ONE OWNER'S TWO WORKSPACES SHARE ONE HOME; THE OTHER OWNER'S IS ANOTHER.
+	if _, status := shells["home-a"].run(t, "echo from-a > /var/lib/billet/home/claude/probe"); status != "0" {
+		t.Fatalf("the runner in home-a cannot write its home (%s)", status)
+	}
+
+	if out, _ := shells["home-a2"].run(t, "cat /var/lib/billet/home/claude/probe"); out != "from-a" {
+		t.Errorf("the owner's second workspace reads %q from the shared home, want from-a", out)
+	}
+
+	if out, status := shells["home-b"].run(t, "cat /var/lib/billet/home/claude/probe"); status == "0" {
+		t.Errorf("another owner's workspace reads the first owner's home: %q", out)
+	}
+
+	// GUEST ROOT IN A, HOLDING A'S OWN KEY, IS REFUSED B'S HOME through the filesystem and
+	// through objects, and given A's: the control proves the command and the key work.
+	keyA, err := provisioner.Ensure(t.Context(), owners["home-a"], workspaceIn(t, s, a.ID).CurrentCompute)
+	if err != nil {
+		t.Fatalf("read A's key back: %v", err)
+	}
+
+	pathB := homePath(t, provisioner, owners["home-b"], workspaceIn(t, s, b.ID).CurrentCompute)
+
+	monitors := make([]string, 0, len(keyA.Monitors))
+	for _, m := range keyA.Monitors {
+		monitors = append(monitors, m.String())
+	}
+
+	mountAs := func(path, target string) string {
+		return "sudo mkdir -p " + target + " && sudo mount -t ceph '" + keyA.Entity + "@" + keyA.FSID + "." + keyA.FS +
+			"=" + path + "' " + target + " -o mon_addr=" + strings.Join(monitors, "/") + ",secret=" +
+			keyA.Key.Reveal() + ",ms_mode=secure,noshare"
+	}
+
+	if out, status := shells["home-a"].run(t, mountAs(keyA.Path, "/mnt/own")+" && sudo umount /mnt/own"); status != "0" {
+		t.Fatalf("guest root in A could not mount A's own home with A's key, so the refusal below proves nothing (%s): %s",
+			status, out)
+	}
+
+	if out, status := shells["home-a"].run(t, mountAs(pathB, "/mnt/other")); status == "0" {
+		t.Errorf("guest root in A mounted B's home with A's key: %s", out)
+	} else {
+		t.Logf("guest root in A, mounting B's home with A's key: %s (status %s)", out, status)
+	}
+
+	nsB := homeNamespace(t, provisioner, owners["home-b"])
+	pool := homeDataPool(t, provisioner)
+
+	radosAs := "rados -m " + strings.Join(monitors, ",") + " --id " + keyA.Entity + " --key " + keyA.Key.Reveal() +
+		" -p " + pool
+
+	if out, status := shells["home-a"].run(t, "command -v rados"); status != "0" {
+		t.Logf("the guest image carries no rados (%s), so the objects half is left to TestAnOwnersHomeIsClosedToAnotherOwner",
+			out)
+	} else {
+		if out, status := shells["home-a"].run(t, radosAs+" -N "+homeNamespace(t, provisioner, owners["home-a"])+" ls"); status != "0" {
+			t.Fatalf("guest root in A cannot list its own objects, so the refusal below proves nothing (%s): %s", status, out)
+		}
+
+		for what, args := range map[string]string{"list B's objects": " -N " + nsB + " ls",
+			"write into B's namespace": " -N " + nsB + " put x /etc/hostname", "list every namespace": " --all ls"} {
+			out, status := shells["home-a"].run(t, radosAs+args)
+			if status == "0" || !strings.Contains(out, "Operation not permitted") {
+				t.Errorf("guest root in A could %s with A's key (%s): %s", what, status, out)
+			}
+		}
+	}
+
+	// THE CODING AGENT STARTED IN A, in tmux, where the image carries it.
+	if out, status := shells["home-a"].run(t, "command -v claude && tmux has-session -t billet-agent && "+
+		"tmux capture-pane -p -t billet-agent | head -20"); status == "0" {
+		t.Logf("home-a's coding agent runs:\n%s", out)
+	} else {
+		t.Logf("home-a's coding agent is not running (%s): %s", status, out)
+	}
+
+	// DESTROYING A REVOKES A'S COMPUTE'S KEY AND NOTHING ELSE: A2's mount still writes.
+	if err := ctl.Request(t.Context(), a.ID, workspace.RequestDestroy, "octocat"); err != nil {
+		t.Fatalf("request destroy: %v", err)
+	}
+
+	waitUntilWithin(t, 3*time.Minute, "workspace home-a to be destroyed", func() bool {
+		return workspaceIn(t, s, a.ID).State == workspace.StateDestroyed
+	})
+
+	if homes.adminKeyring != "" {
+		cmd := exec.CommandContext(t.Context(), "ceph", "--conf", homes.cfg.ConfPath, "--keyring", homes.adminKeyring,
+			"auth", "get", "client."+keyA.Entity)
+		if out, err := cmd.CombinedOutput(); err == nil || !bytes.Contains(out, []byte("ENOENT")) {
+			t.Errorf("A's compute's key outlived its destroy (%v): %s", err, bytes.TrimSpace(out[:min(len(out), 120)]))
+		}
+	}
+
+	if _, status := shells["home-a2"].run(t, "echo after > /var/lib/billet/home/claude/probe2 && sync -f "+
+		"/var/lib/billet/home/claude/probe2"); status != "0" {
+		t.Errorf("revoking A's key cut the owner's other workspace's home (%s)", status)
+	}
+}
+
+// homePath is the path of owner's home, as Ensure reads it back for compute's key.
+func homePath(t *testing.T, h *ceph.Homes, owner agentauth.Owner, compute string) string {
+	t.Helper()
+
+	home, err := h.Ensure(t.Context(), owner, compute)
+	if err != nil {
+		t.Fatalf("read a home back: %v", err)
+	}
+
+	return home.Path
+}
+
+// homeNamespace is owner's home's RADOS namespace: its group and name, which billet holds
+// it to (fsvolumens__<group>_<name>).
+func homeNamespace(t *testing.T, h *ceph.Homes, owner agentauth.Owner) string {
+	t.Helper()
+
+	return "fsvolumens__" + os.Getenv("BILLET_TEST_CEPHFS_GROUP") + "_" + h.Name(owner)
+}
+
+// homeDataPool is the homes volume's data pool, as its operator named it.
+func homeDataPool(t *testing.T, _ *ceph.Homes) string {
+	t.Helper()
+
+	pool := os.Getenv("BILLET_TEST_CEPHFS_DATA_POOL")
+	if pool == "" {
+		pool = "cephfs." + os.Getenv("BILLET_TEST_CEPHFS_FS") + ".data"
+	}
+
+	return pool
+}
+
