@@ -1,0 +1,476 @@
+//go:build linux
+
+package firecracker
+
+import (
+	"bufio"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/junioryono/billet/internal/api"
+	"github.com/junioryono/billet/internal/edge"
+	"github.com/junioryono/billet/internal/guestbrowser"
+	"github.com/junioryono/billet/internal/webauth"
+	"github.com/junioryono/billet/internal/websocket"
+)
+
+// A BROWSER SESSION IN A REAL FIRECRACKER GUEST, REACHED THROUGH THE EDGE AS AN
+// APPLICATION AND ITS END USER REACH IT (#1022). Playwright connects over the edge's CDP
+// route with an application's key, loads a page from the network and focuses a form's
+// field, which a person fills through the edge's live view, opened with an input token in
+// its subprotocols; the view is held open for several minutes while it streams the
+// session's screencast, and the session is destroyed and found gone.
+//
+// The edge is billet's own (edge.New, its CDP and live-view routes), in front of the
+// provider's dial of the guest's vsock, which is where a node's relay stream reaches the
+// engine. The control plane, the node wire and the relay channel between them are not in
+// this test: internal/e2e drives those over the simulated backend. It runs nothing of a
+// node's own (no recovery, no sweep and no egress reconciliation, which on a host a
+// production node shares would take that node's guests' rules for its own) and touches
+// only its own guests.
+//
+// It skips as TestRealFirecrackerRunsABrowserSession does, and without
+// BILLET_TEST_PLAYWRIGHT, a directory whose node_modules holds playwright-core, beside
+// which testdata/drive.mjs is run. BILLET_TEST_VIEW_HOLD is how long the view is held
+// (default 3m).
+func TestRealFirecrackerBrowserSessionThroughTheEdge(t *testing.T) {
+	env, pool := requireRealBrowserHost(t)
+
+	modules := os.Getenv("BILLET_TEST_PLAYWRIGHT")
+	if modules == "" {
+		t.Skip("set BILLET_TEST_PLAYWRIGHT to a directory whose node_modules holds playwright-core to run this")
+	}
+
+	hold := 3 * time.Minute
+	if raw := os.Getenv("BILLET_TEST_VIEW_HOLD"); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil || d < time.Second || d > 30*time.Minute {
+			t.Fatalf("BILLET_TEST_VIEW_HOLD=%q is not a duration from 1s to 30m", raw)
+		}
+
+		hold = d
+	}
+
+	driver := playwrightDriver(t, modules)
+
+	p, snapshot, evidence := newRealBrowserGolden(t, env, pool, "selftest-edge-")
+
+	began := time.Now()
+	sess := restoreRealSession(t, p, env, snapshot, evidence)
+
+	chosen := guestbrowser.Identity{
+		Locale: "en-US", Languages: []string{"en-US", "en"}, Timezone: "UTC",
+		Screen: guestbrowser.Size{Width: 1920, Height: 1080}, Window: guestbrowser.Size{Width: 1280, Height: 800},
+		Scale: 1,
+	}
+
+	var started guestbrowser.Started
+
+	realEngineCall(t, p, sess.name, sess.session, func(conn net.Conn) error {
+		var err error
+		started, err = guestbrowser.StartLearning(t.Context(), conn, chosen, nil, 0)
+
+		return err
+	})
+
+	ready := time.Now()
+
+	t.Logf("the session's browser %s answered %s after its launch began", started.Product,
+		ready.Sub(began).Round(time.Millisecond))
+
+	// THE EDGE, BILLET'S OWN, in front of the guest's vsock.
+	key := webauth.ApplicationKeyPrefix + strings.Repeat("K", 43)
+	token := webauth.LiveViewTokenPrefix + strings.Repeat("V", 43)
+
+	life, end := context.WithCancel(t.Context())
+	t.Cleanup(end)
+
+	src := &realStreams{t: t, p: p, name: sess.name, session: sess.session, life: life, tokenHash: webauth.HashOf(token)}
+
+	srv, err := edge.New(t.Context(), edge.Options{Origin: "http://127.0.0.1", Lifetime: time.Hour,
+		Recheck: 5 * time.Minute, Served: webauth.NewScope([]string{"acme"}, nil), Store: noSessions{},
+		GitHub: noGitHub{}, API: http.NotFoundHandler(), Schema: []byte(`{}`), Now: time.Now,
+		Log: slog.Default(), Applications: &edge.ApplicationOptions{Store: oneKey{hash: webauth.HashOf(key)}},
+		Browsers: src, Views: src})
+	if err != nil {
+		t.Fatalf("edge.New: %v", err)
+	}
+
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	route := "ws" + strings.TrimPrefix(ts.URL, "http") + "/api/v1/browser/sessions/" + sess.session
+
+	// PLAYWRIGHT, as an application drives a session: its steps read as they print.
+	typed := "a person signing in, " + sess.session[:8]
+
+	cmd := exec.CommandContext(t.Context(), "node", driver, route+"/cdp", typed,
+		strconv.Itoa(int(hold.Seconds())))
+	cmd.Dir = filepath.Dir(driver)
+	// THE KEY IN THE ENVIRONMENT, never in argv.
+	cmd.Env = append(os.Environ(), "BILLET_APPLICATION_KEY="+key)
+	cmd.Stderr = os.Stderr
+
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	driving := time.Now()
+
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start Playwright: %v", err)
+	}
+
+	steps := make(chan driveStep, 8)
+
+	go func() {
+		defer close(steps)
+
+		sc := bufio.NewScanner(out)
+		for sc.Scan() {
+			var s driveStep
+			if json.Unmarshal(sc.Bytes(), &s) == nil {
+				steps <- s
+			}
+		}
+	}()
+
+	step := func(want string) driveStep {
+		t.Helper()
+
+		select {
+		case s, ok := <-steps:
+			if !ok || s.Step != want {
+				t.Fatalf("Playwright's next step is %+v (%t), want %s", s, ok, want)
+			}
+
+			t.Logf("Playwright %s at %s: %s", s.Step, time.Since(driving).Round(time.Millisecond), s.detail())
+
+			return s
+		case <-time.After(hold + 3*time.Minute):
+			t.Fatalf("Playwright never reached %s", want)
+		}
+
+		return driveStep{}
+	}
+
+	connected := step("connected")
+
+	if loaded := step("loaded"); !strings.Contains(loaded.Title, "Example") {
+		t.Errorf("the page from the network titled itself %q", loaded.Title)
+	}
+
+	step("focused")
+
+	// THE VIEWER, as an end user's page opens it: the token in its subprotocols alone.
+	viewer, resp, err := websocket.DialOffering(t.Context(), route+"/view",
+		[]string{api.LiveViewSubprotocol, api.LiveViewTokenProtocol + token}, api.LiveViewSubprotocol, nil, nil)
+	if resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+
+	if err != nil {
+		t.Fatalf("open the live view: %v", err)
+	}
+	defer viewer.Close()
+
+	watch := newRealViewer(viewer)
+
+	// THE TEXT TYPED INTO THE FIELD THE PAGE FOCUSED, on the document a frame showed.
+	meta := watch.awaitFrame(t)
+
+	text, err := json.Marshal(map[string]any{"page": meta.Page, "doc": meta.Doc, "text": typed})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := viewer.Write(liveFrame('x', text)); err != nil {
+		t.Fatalf("type through the view: %v", err)
+	}
+
+	step("typed")
+
+	heldFrom := time.Now()
+	framesBefore, bytesBefore := watch.counts()
+
+	step("held")
+
+	frames, bytesSeen := watch.counts()
+	held := time.Since(heldFrom)
+
+	t.Logf("the view streamed %d frames, %d KiB, over %s held (%.1f frames a second)", frames-framesBefore,
+		(bytesSeen-bytesBefore)>>10, held.Round(time.Second), float64(frames-framesBefore)/held.Seconds())
+
+	if frames-framesBefore == 0 {
+		t.Error("the held view streamed no frame")
+	}
+
+	if err := cmd.Wait(); err != nil {
+		t.Errorf("Playwright ended: %v", err)
+	}
+
+	t.Logf("from the launch to Playwright connected over the edge: %s (its connection %s)",
+		ready.Sub(began).Round(time.Millisecond)+time.Duration(connected.MS)*time.Millisecond,
+		time.Duration(connected.MS)*time.Millisecond)
+
+	// DESTROYED, AND GONE.
+	sess.destroy(t, p)
+}
+
+// playwrightDriver is testdata/drive.mjs written beside a link to modules' node_modules,
+// so Node resolves playwright-core from there, in the test's own directory.
+func playwrightDriver(t *testing.T, modules string) string {
+	t.Helper()
+
+	script, err := os.ReadFile(filepath.Join("testdata", "drive.mjs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dir := t.TempDir()
+
+	if err := os.Symlink(filepath.Join(modules, "node_modules"), filepath.Join(dir, "node_modules")); err != nil {
+		t.Fatal(err)
+	}
+
+	driver := filepath.Join(dir, "drive.mjs")
+	if err := os.WriteFile(driver, script, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	return driver
+}
+
+// driveStep is one line Playwright's script prints.
+type driveStep struct {
+	Step    string `json:"step"`
+	MS      int64  `json:"ms"`
+	Title   string `json:"title"`
+	Version string `json:"version"`
+	Seconds int    `json:"seconds"`
+}
+
+func (s driveStep) detail() string {
+	parts := []string{}
+	if s.MS != 0 {
+		parts = append(parts, (time.Duration(s.MS) * time.Millisecond).String())
+	}
+
+	if s.Title != "" {
+		parts = append(parts, "title "+s.Title)
+	}
+
+	if s.Version != "" {
+		parts = append(parts, s.Version)
+	}
+
+	return strings.Join(parts, ", ")
+}
+
+// realStreams is the edge's source of one real session's streams: its CDP and its live
+// view, each the provider's dial of the guest's vsock on the engine's port, and one input
+// token, which stands.
+type realStreams struct {
+	t             *testing.T
+	p             *Provider
+	name, session string
+	life          context.Context
+	tokenHash     string
+}
+
+func (r *realStreams) OpenCDP(ctx context.Context, _ *webauth.Grant, id string) (*edge.CDPStream, *api.Refusal) {
+	stream, refused := r.dial(ctx, id, guestbrowser.CDPPort)
+	if refused != nil {
+		return nil, refused
+	}
+
+	return &edge.CDPStream{Stream: stream, Life: r.life, End: func() {}, Abort: func() { _ = stream.Close() }}, nil
+}
+
+func (r *realStreams) ResolveView(_ context.Context, id, hash string) (edge.ViewRef, *api.Refusal) {
+	if id != r.session || hash != r.tokenHash {
+		return edge.ViewRef{}, &api.Refusal{Status: http.StatusNotFound, Code: api.CodeNotFound,
+			Message: "no such live view"}
+	}
+
+	return edge.ViewRef{SessionID: r.session, ApplicationID: "a1", KeyID: "k1", ViewID: "v1", Input: true,
+		OpensUntil: time.Now().Add(time.Hour)}, nil
+}
+
+func (r *realStreams) OpenView(ctx context.Context, ref edge.ViewRef) (*edge.ViewStream, *api.Refusal) {
+	stream, refused := r.dial(ctx, ref.SessionID, guestbrowser.InputPort)
+	if refused != nil {
+		return nil, refused
+	}
+
+	return &edge.ViewStream{Stream: stream, Life: r.life, End: func() {}, Abort: func() { _ = stream.Close() }}, nil
+}
+
+func (r *realStreams) Now() time.Time { return time.Now() }
+
+func (r *realStreams) dial(ctx context.Context, id string, port int) (io.ReadWriteCloser, *api.Refusal) {
+	if id != r.session {
+		return nil, &api.Refusal{Status: http.StatusNotFound, Code: api.CodeNotFound, Message: "no such session"}
+	}
+
+	stream, err := r.p.DialBrowser(ctx, r.name, r.session, port)
+	if err != nil {
+		r.t.Logf("dial the guest's port %d: %v", port, err)
+
+		return nil, &api.Refusal{Status: http.StatusServiceUnavailable, Code: api.CodeUnavailable,
+			Message: "the guest did not answer"}
+	}
+
+	return stream, nil
+}
+
+func (r *realStreams) ViewsRevokedSince(context.Context, time.Time, string, int) ([]edge.EndedSession, error) {
+	return nil, nil
+}
+
+func (r *realStreams) ViewsStanding(_ context.Context, ids []string, _ time.Time) (map[string]bool, error) {
+	out := map[string]bool{}
+	for _, id := range ids {
+		out[id] = true
+	}
+
+	return out, nil
+}
+
+// oneKey is an application's one key, carrying browser:sessions, which stands.
+type oneKey struct{ hash string }
+
+func (k oneKey) ByHash(_ context.Context, hash string) (edge.ApplicationKey, error) {
+	if hash != k.hash {
+		return edge.ApplicationKey{}, edge.ErrNoApplicationKey
+	}
+
+	return edge.ApplicationKey{ID: "k1", ApplicationID: "a1", ApplicationName: "real", CreatedAt: time.Unix(1, 0),
+		Scopes: []string{webauth.ScopeBrowserSessions}}, nil
+}
+
+func (k oneKey) ByIDs(ctx context.Context, _ []string) ([]edge.ApplicationKey, error) {
+	key, err := k.ByHash(ctx, k.hash)
+
+	return []edge.ApplicationKey{key}, err
+}
+
+func (oneKey) EndedSince(context.Context, time.Time, string, int) ([]edge.EndedSession, error) {
+	return nil, nil
+}
+
+func (oneKey) Touch(context.Context, string, time.Time) error { return nil }
+
+// noSessions and noGitHub are an edge's sign-in, which the test never reaches: a method
+// called on either panics, which says so.
+type noSessions struct{ edge.SessionStore }
+
+type noGitHub struct{ edge.GitHub }
+
+// realViewer reads a live view's frames, counting the screencast's, and keeps the latest
+// frame's metadata.
+type realViewer struct {
+	mu     sync.Mutex
+	frames int
+	bytes  int
+	meta   *frameMeta
+	got    chan struct{}
+}
+
+// frameMeta is what a screencast frame says of the document it shows.
+type frameMeta struct {
+	Page string `json:"page"`
+	Doc  uint64 `json:"doc"`
+}
+
+func newRealViewer(r io.Reader) *realViewer {
+	v := &realViewer{got: make(chan struct{})}
+
+	go func() {
+		for {
+			var head [5]byte
+			if _, err := io.ReadFull(r, head[:]); err != nil {
+				return
+			}
+
+			body := make([]byte, binary.BigEndian.Uint32(head[1:]))
+			if _, err := io.ReadFull(r, body); err != nil {
+				return
+			}
+
+			if head[0] != 'f' || len(body) < 4 {
+				continue
+			}
+
+			n := binary.BigEndian.Uint32(body[:4])
+			if int(n) > len(body)-4 {
+				continue
+			}
+
+			var m frameMeta
+			if json.Unmarshal(body[4:4+n], &m) != nil {
+				continue
+			}
+
+			v.mu.Lock()
+			first := v.meta == nil
+			v.frames++
+			v.bytes += len(body)
+			v.meta = &m
+			v.mu.Unlock()
+
+			if first {
+				close(v.got)
+			}
+		}
+	}()
+
+	return v
+}
+
+func (v *realViewer) awaitFrame(t *testing.T) frameMeta {
+	t.Helper()
+
+	select {
+	case <-v.got:
+	case <-time.After(time.Minute):
+		t.Fatal("the view streamed no frame in a minute")
+	}
+
+	v.mu.Lock()
+	defer v.mu.Unlock()
+
+	return *v.meta
+}
+
+func (v *realViewer) counts() (frames, bytes int) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+
+	return v.frames, v.bytes
+}
+
+// liveFrame is one live-view frame of kind and payload.
+func liveFrame(kind byte, payload []byte) []byte {
+	b := make([]byte, 5+len(payload))
+	b[0] = kind
+	binary.BigEndian.PutUint32(b[1:5], uint32(len(payload)))
+	copy(b[5:], payload)
+
+	return b
+}

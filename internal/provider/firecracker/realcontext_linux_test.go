@@ -8,11 +8,9 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
-	"log/slog"
 	"net"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -42,68 +40,9 @@ import (
 // that runs workspaces: a session's restore makes the host's workspace rules again, for
 // its own address range alone, which would cut a running workspace's outbound traffic.
 func TestRealFirecrackerKeepsASignInAcrossSessions(t *testing.T) {
-	env := requireRealHost(t)
+	env, pool := requireRealBrowserHost(t)
 
-	pool := os.Getenv("BILLET_TEST_WORKSPACE_NETWORK")
-	if pool == "" {
-		t.Skip("set BILLET_TEST_WORKSPACE_NETWORK to a range for the sessions' veths to run this")
-	}
-
-	if os.Getenv("BILLET_TEST_BROWSER_IMAGE") != "1" {
-		t.Skip("set BILLET_TEST_BROWSER_IMAGE=1 when BILLET_TEST_GOLDEN_IMAGE carries the browser engine and Chrome")
-	}
-
-	// BEFORE THE HOST IS TOUCHED: a restore would make a running workspace's host rules again.
-	requireNoWorkspaces(t)
-
-	cfg := env.cfg
-	cfg.WorkspaceNetwork = pool
-
-	host := egress.NewHost(t.TempDir(), slog.Default(), egress.WithFirstMark(0xff00))
-	t.Cleanup(host.Close)
-	host.Prepare(t.Context())
-
-	if err := host.Ready(); err != nil {
-		t.Fatalf("this host cannot watch a session's egress: %v", err)
-	}
-
-	p, err := New(selftestDeployment, cfg, env.disk, WithBootWait(20*time.Second), WithEgress(host))
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-
-	builder := provider.InstanceName(env.lease)
-	snapshot := "selftest-context-" + env.lease[:12]
-	published := filepath.Join(p.snapshotsDir(), snapshot)
-
-	t.Cleanup(func() {
-		if err := env.disk.removeGolden(context.WithoutCancel(t.Context()), goldenDiskPrefix+env.lease); err != nil {
-			t.Errorf("remove the golden's system disk: %v", err)
-		}
-	})
-	keepWorkspaceTables(t)
-	t.Cleanup(func() {
-		if _, err := p.Destroy(context.WithoutCancel(t.Context()), builder); err != nil {
-			t.Errorf("cleanup the builder: %v", err)
-		}
-	})
-	t.Cleanup(func() {
-		if err := os.RemoveAll(published); err != nil {
-			t.Errorf("remove the published snapshot: %v", err)
-		}
-	})
-
-	if _, err := p.Launch(t.Context(), provider.Spec{
-		Name: builder, Image: env.image, VCPU: 2, Memory: 4 * config.GiB,
-		Trust: provider.TrustTrusted, Workload: provider.WorkloadGoldenBuild,
-	}); err != nil {
-		t.Fatalf("Launch the builder: %v", err)
-	}
-
-	evidence, err := p.Capture(t.Context(), builder, snapshot, "browser:selftest")
-	if err != nil {
-		t.Fatalf("Capture the golden: %v", err)
-	}
+	p, snapshot, evidence := newRealBrowserGolden(t, env, pool, "selftest-context-")
 
 	token := make([]byte, 16)
 	if _, err := rand.Read(token); err != nil {

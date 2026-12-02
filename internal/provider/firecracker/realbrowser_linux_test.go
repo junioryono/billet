@@ -45,6 +45,29 @@ import (
 // BILLET_TEST_GOLDEN_IMAGE carries the engine and Chrome. BILLET_TEST_BROWSER_RUNS restores that many sessions one after
 // another from the one golden (default 3), each timed.
 func TestRealFirecrackerRunsABrowserSession(t *testing.T) {
+	env, pool := requireRealBrowserHost(t)
+
+	runs := 3
+	if raw := os.Getenv("BILLET_TEST_BROWSER_RUNS"); raw != "" {
+		if _, err := fmt.Sscanf(raw, "%d", &runs); err != nil || runs < 1 || runs > 10 {
+			t.Fatalf("BILLET_TEST_BROWSER_RUNS=%q is not 1 to 10", raw)
+		}
+	}
+
+	p, snapshot, evidence := newRealBrowserGolden(t, env, pool, "selftest-browser-")
+
+	for run := range runs {
+		t.Run(fmt.Sprintf("session %d", run+1), func(t *testing.T) {
+			runRealBrowserSession(t, p, env, snapshot, evidence)
+		})
+	}
+}
+
+// requireRealBrowserHost is requireRealHost's host, and the range a session's veth is
+// drawn from, once the environment says its golden image carries the browser engine.
+func requireRealBrowserHost(t *testing.T) (realHost, string) {
+	t.Helper()
+
 	env := requireRealHost(t)
 
 	pool := os.Getenv("BILLET_TEST_WORKSPACE_NETWORK")
@@ -56,12 +79,18 @@ func TestRealFirecrackerRunsABrowserSession(t *testing.T) {
 		t.Skip("set BILLET_TEST_BROWSER_IMAGE=1 when BILLET_TEST_GOLDEN_IMAGE carries the browser engine and Chrome")
 	}
 
-	runs := 3
-	if raw := os.Getenv("BILLET_TEST_BROWSER_RUNS"); raw != "" {
-		if _, err := fmt.Sscanf(raw, "%d", &runs); err != nil || runs < 1 || runs > 10 {
-			t.Fatalf("BILLET_TEST_BROWSER_RUNS=%q is not 1 to 10", raw)
-		}
-	}
+	return env, pool
+}
+
+// newRealBrowserGolden is a provider whose sessions draw their veths from pool, their
+// egress watched by a host of the test's own, and a browser golden it built and captured
+// from env's image as a snapshot named with prefix. The host's workspace tables are held
+// as they stood, and the golden's builder, snapshot and system disk removed, at the test's
+// end.
+func newRealBrowserGolden(t *testing.T, env realHost, pool, prefix string) (*Provider, string,
+	provider.SnapshotEvidence,
+) {
+	t.Helper()
 
 	// BEFORE THE HOST IS TOUCHED: a restore would make a running workspace's host rules again.
 	requireNoWorkspaces(t)
@@ -83,7 +112,7 @@ func TestRealFirecrackerRunsABrowserSession(t *testing.T) {
 	}
 
 	builder := provider.InstanceName(env.lease)
-	snapshot := "selftest-browser-" + env.lease[:12]
+	snapshot := prefix + env.lease[:12]
 	published := filepath.Join(p.snapshotsDir(), snapshot)
 
 	t.Cleanup(func() {
@@ -119,11 +148,7 @@ func TestRealFirecrackerRunsABrowserSession(t *testing.T) {
 
 	t.Logf("the browser golden was built and captured in %s", time.Since(built).Round(time.Millisecond))
 
-	for run := range runs {
-		t.Run(fmt.Sprintf("session %d", run+1), func(t *testing.T) {
-			runRealBrowserSession(t, p, env, snapshot, evidence)
-		})
-	}
+	return p, snapshot, evidence
 }
 
 // runRealBrowserSession restores one browser session from the golden, starts its browser
