@@ -365,7 +365,7 @@ func New(base context.Context, o Options) (*Server, error) {
 			tickets: map[string]*brokerTicket{}, ticketsInflight: map[string]int{}},
 		attaches: attaches{byOwner: map[string]int{}, slots: make(chan struct{}, attachAll),
 			recheckWait: attachRecheckWait},
-		cdps: cdps{byApp: map[string]int{}, slots: make(chan struct{}, cdpAll)}}, nil
+		cdps: cdps{byApp: map[string]int{}, slots: make(chan struct{}, cdpAll), wait: cdpHandshakeWait}}, nil
 }
 
 // Handler is the edge's routes, each behind the edge's headers and limits.

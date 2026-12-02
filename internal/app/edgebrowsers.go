@@ -21,6 +21,7 @@ import (
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/nodeplane"
 	"github.com/junioryono/billet/internal/webauth"
+	"github.com/junioryono/billet/internal/workspace"
 )
 
 // edgeBrowsers is where the API starts, reads and releases an application's browser
@@ -50,22 +51,31 @@ func (e *edgeBrowsers) Start(ctx context.Context, req api.BrowserStart) (api.Bro
 		IdleTimeout: req.IdleTimeout, Lifetime: req.Lifetime,
 	})
 
+	if err != nil {
+		return api.BrowserSessionView{}, startRefusal(err)
+	}
+
+	return sessionView(s), nil
+}
+
+// startRefusal is a start's refusal in the API's words.
+func startRefusal(err error) error {
 	switch {
-	case err == nil:
-		return sessionView(s), nil
 	case errors.Is(err, browserctl.ErrNotConfigured):
-		return api.BrowserSessionView{}, api.ErrBrowsersNotOffered
+		return api.ErrBrowsersNotOffered
+	// AN APPLICATION GONE SINCE ITS KEY WAS READ is one that does not stand, before
+	// anything else is said of what it asked.
+	case errors.Is(err, alloc.ErrApplicationNotFound), errors.Is(err, alloc.ErrApplicationRemoved):
+		return api.ErrNoApplication
 	case errors.Is(err, browserctl.ErrNoGolden), errors.Is(err, alloc.ErrNoCapacity):
-		return api.BrowserSessionView{}, fmt.Errorf("%w: %w", api.ErrNoBrowserRoom, err)
-	case errors.Is(err, alloc.ErrApplicationNotFound):
-		return api.BrowserSessionView{}, api.ErrNoApplication
+		return fmt.Errorf("%w: %w", api.ErrNoBrowserRoom, err)
 	case errors.Is(err, alloc.ErrBrowserRefused):
 		// BILLET'S OWN WORDS, after its sentinel's: what the refusal says of the request.
-		return api.BrowserSessionView{}, fmt.Errorf("%w: %s", api.ErrBrowserRefused, refusalWords(err))
+		return &api.BrowserRefusal{Reason: refusalWords(err)}
 	}
 
 	// A QUOTA'S REFUSAL is answered as it is, naming its quota.
-	return api.BrowserSessionView{}, err
+	return err
 }
 
 // refusalWords is a browser refusal's own words, without the sentinels before them.
@@ -175,7 +185,7 @@ func emptyValue(v any) bool {
 // stream (#1022): the session read from the ledger, the stream opened on its node's
 // relay channel, and the stream ended once the session no longer runs.
 type edgeBrowserCDP struct {
-	a     *alloc.Allocator
+	a     cdpLedger
 	plane previewStreams
 	// base is the edge's life, which every stream's watch runs under.
 	base context.Context //nolint:containedctx // the edge's own life, which every stream's watch derives from
@@ -185,6 +195,20 @@ type edgeBrowserCDP struct {
 }
 
 var _ edge.CDPSource = (*edgeBrowserCDP)(nil)
+
+// cdpLedger is what a CDP stream reads and writes of the ledger.
+type cdpLedger interface {
+	BrowserSession(ctx context.Context, id string) (browser.Session, error)
+	WorkspaceCompute(ctx context.Context, id string) (workspace.Compute, error)
+	RecordBrowserActivity(ctx context.Context, id string, at time.Time) error
+}
+
+var _ cdpLedger = (*alloc.Allocator)(nil)
+
+// cdpRecheck is how often an open CDP stream's session is read again and its use
+// recorded: a third of the shortest idle timeout a session may have, so a stream in use
+// keeps it from ever being idle.
+const cdpRecheck = 10 * time.Second
 
 // The refusals the CDP route answers with: billet's words, never the node's or the
 // guest's.
@@ -240,28 +264,59 @@ func (e *edgeBrowserCDP) OpenCDP(ctx context.Context, g *webauth.Grant, id strin
 		return nil, cdpStreamRefusal(err)
 	}
 
+	abort := abortOf(stream)
+
+	// READ AGAIN ONCE IT OPENED, within the open's own bound: a release committed while the
+	// stream opened, which may take its whole bound, admits no stream.
+	again, err := e.a.BrowserSession(open, id)
+
+	switch {
+	case err != nil:
+		abort()
+
+		return nil, refuseCDPUnread
+	case again.ApplicationID != g.Principal.ApplicationID || again.ComputeID != cmp.ID ||
+		again.State != browser.StateRunning:
+		abort()
+
+		return nil, refuseCDPNotRunning
+	}
+
 	life, end := context.WithCancel(e.base)
 
 	// IN USE FROM ITS OPENING, and while it stays open: an open CDP stream is the
 	// session's activity, which its idle timeout runs from.
-	e.used(ctx, id)
+	e.used(open, id)
 
 	go e.watch(life, end, id) //nolint:contextcheck // the watch lives as long as the stream, under the edge's life, not the request's
 
-	return &edge.CDPStream{Stream: stream, Life: life, End: func() {
+	return &edge.CDPStream{Stream: stream, Life: life, Abort: abort, End: func() { //nolint:contextcheck // the close's record outlives the request that opened the stream, under the edge's life
 		end()
+
 		// AND AT ITS CLOSE, so the idle timeout runs from the last use: within the edge's
-		// life, since the request that opened it is ending.
-		e.used(e.base, id)
+		// life and a bound of its own, since the request that opened it is ending.
+		closing, cancel := context.WithTimeout(e.base, cdpUseWait)
+		defer cancel()
+
+		e.used(closing, id)
 	}}, nil
 }
 
+// cdpUseWait bounds the record of a stream's last use, made as it closes.
+const cdpUseWait = 5 * time.Second
+
+// cdpUnreadPasses is how many of the watch's reads in a row may fail before the stream
+// ends: a session nobody can read is one nobody can say still runs.
+const cdpUnreadPasses = 3
+
 // watch reads an open stream's session every e.every, recording its use, and ends the
-// stream's life once the session no longer runs or cannot be found; a read that fails
-// ends nothing.
+// stream's life once the session no longer runs or cannot be found, or once
+// cdpUnreadPasses reads in a row have failed.
 func (e *edgeBrowserCDP) watch(life context.Context, end func(), id string) {
 	tick := time.NewTicker(e.every)
 	defer tick.Stop()
+
+	unread := 0
 
 	for {
 		select {
@@ -277,7 +332,18 @@ func (e *edgeBrowserCDP) watch(life context.Context, end func(), id string) {
 			end()
 
 			return
-		case err == nil:
+		case err != nil:
+			unread++
+			if unread >= cdpUnreadPasses {
+				e.log.Warn("a browser session with a CDP stream open could not be read; the stream ends",
+					"session", id, "error", err)
+				end()
+
+				return
+			}
+		default:
+			unread = 0
+
 			e.used(life, id)
 		}
 	}
@@ -295,8 +361,10 @@ func (e *edgeBrowserCDP) used(ctx context.Context, id string) {
 // session the node holds no running instance of is not running, and anything else is
 // could-not-tell.
 func cdpStreamRefusal(err error) *api.Refusal {
+	// A NODE THAT CANNOT YET PROVE THE GUEST RUNS is could-not-tell, asked again; only one
+	// that holds no such instance is a session not running.
 	switch {
-	case errors.Is(err, nodeplane.ErrStreamNotFound), errors.Is(err, nodeplane.ErrStreamNotRunning):
+	case errors.Is(err, nodeplane.ErrStreamNotFound):
 		return refuseCDPNotRunning
 	default:
 		return refuseCDPUnreached

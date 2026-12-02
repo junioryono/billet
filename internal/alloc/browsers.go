@@ -225,7 +225,7 @@ func (a *Allocator) admitSessionTx(ctx context.Context, q state.WriteOps, applic
 
 	app := applicationFrom(&row)
 	if !app.Stands() {
-		return fmt.Errorf("%w: application %s was removed", ErrBrowserRefused, applicationID)
+		return fmt.Errorf("%w: application %s", ErrApplicationRemoved, applicationID)
 	}
 
 	open, err := q.CountOpenBrowserSessionsOfApplication(ctx, applicationID)

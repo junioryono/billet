@@ -1,11 +1,13 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"math"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/junioryono/billet/internal/application"
@@ -86,7 +88,7 @@ type StartBrowserSessionRequest struct {
 	// window, scale, device, viewport, touch_points, mode, rendering); absent is the
 	// control plane's default. The guest's own fields are read from the guest, never
 	// given.
-	Identity map[string]any `json:"identity,omitempty"`
+	Identity map[string]any `json:"identity,omitempty" nullable:"false"`
 }
 
 // BrowserSessionResponse is one session.
@@ -185,7 +187,26 @@ func (a *API) browserRoute(h func(http.ResponseWriter, *http.Request, *webauth.G
 	}
 }
 
+// BrowserRefusal is a start refused for what it asked, in billet's own words: its
+// Reason is the whole of what the API answers, and it is ErrBrowserRefused.
+type BrowserRefusal struct{ Reason string }
+
+func (r *BrowserRefusal) Error() string { return ErrBrowserRefused.Error() + ": " + r.Reason }
+
+// Is makes a refusal ErrBrowserRefused.
+func (r *BrowserRefusal) Is(target error) bool { return target == ErrBrowserRefused }
+
 func (a *API) startBrowserSession(w http.ResponseWriter, r *http.Request, g *webauth.Grant) {
+	// AN OBJECT, as the document says: a null body would start a session of every default.
+	body, err := io.ReadAll(r.Body)
+	if err != nil || !startsAnObject(body) {
+		a.writeRefusal(w, &Refusal{http.StatusBadRequest, CodeBadRequest, "the body is one JSON object"})
+
+		return
+	}
+
+	r.Body = io.NopCloser(bytes.NewReader(body))
+
 	var req StartBrowserSessionRequest
 	if refused := readBody(r, &req); refused != nil {
 		a.writeRefusal(w, refused)
@@ -199,6 +220,8 @@ func (a *API) startBrowserSession(w http.ResponseWriter, r *http.Request, g *web
 		return
 	}
 
+	// THE CONTROL PLANE'S OWN BOUNDS ARE ITS CONFIGURATION'S, judged by the controller;
+	// here only what a duration can hold.
 	if req.IdleTimeoutSeconds < 0 || req.LifetimeSeconds < 0 ||
 		req.IdleTimeoutSeconds > maxBrowserSeconds || req.LifetimeSeconds > maxBrowserSeconds {
 		a.writeRefusal(w, &Refusal{http.StatusBadRequest, CodeBadRequest,
@@ -232,7 +255,12 @@ func (a *API) startBrowserSession(w http.ResponseWriter, r *http.Request, g *web
 
 	switch {
 	case errors.Is(err, ErrBrowserRefused):
-		a.writeRefusal(w, &Refusal{http.StatusBadRequest, CodeBadRequest, refusedBecause(err)})
+		reason := "the browser session request is not one this control plane offers"
+		if refusal, ok := errors.AsType[*BrowserRefusal](err); ok && refusal.Reason != "" {
+			reason = refusal.Reason
+		}
+
+		a.writeRefusal(w, &Refusal{http.StatusBadRequest, CodeBadRequest, reason})
 
 		return
 	case err != nil:
@@ -244,18 +272,15 @@ func (a *API) startBrowserSession(w http.ResponseWriter, r *http.Request, g *web
 	WriteJSON(w, http.StatusCreated, a.browserResponse(v))
 }
 
-// maxBrowserSeconds bounds a timeout a request names, past any a control plane allows.
-const maxBrowserSeconds = 30 * 24 * 60 * 60
+// maxBrowserSeconds is the most seconds a duration holds.
+const maxBrowserSeconds = int64(math.MaxInt64 / time.Second)
 
-// refusedBecause is a refusal's own words after its sentinel's, which billet wrote:
-// the request is never quoted in them.
-func refusedBecause(err error) string {
-	msg := err.Error()
-	if i := strings.Index(msg, ": "); i >= 0 && strings.HasPrefix(msg, ErrBrowserRefused.Error()) {
-		return msg[i+2:]
-	}
+// startsAnObject is whether body's first JSON token opens an object.
+func startsAnObject(body []byte) bool {
+	tok, err := json.NewDecoder(bytes.NewReader(body)).Token()
+	d, ok := tok.(json.Delim)
 
-	return "the browser session request is not one this control plane offers"
+	return err == nil && ok && d == '{'
 }
 
 func (a *API) listBrowserSessions(w http.ResponseWriter, r *http.Request, g *webauth.Grant) {

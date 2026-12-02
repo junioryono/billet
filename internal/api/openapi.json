@@ -728,10 +728,7 @@
           "identity": {
             "additionalProperties": {},
             "description": "Identity is the browser's chosen fields (locale, languages, timezone, screen, window, scale, device, viewport, touch_points, mode, rendering); absent is the control plane's default. The guest's own fields are read from the guest, never given.",
-            "type": [
-              "object",
-              "null"
-            ]
+            "type": "object"
           },
           "idle_timeout_s": {
             "description": "IdleTimeoutSeconds and LifetimeSeconds bound the session; zero is the control plane's default, and more than its maximum is refused.",

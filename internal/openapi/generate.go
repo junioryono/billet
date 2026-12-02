@@ -493,13 +493,15 @@ func (g *generator) members(t reflect.Type, withheld [][]string, props map[strin
 }
 
 // nonNull is t's schema for a member a request must give and never as null: a
-// pointer's element, or a slice as an array.
+// pointer's element, a slice as an array, or a map as an object.
 func (g *generator) nonNull(t reflect.Type) map[string]any {
 	switch t.Kind() {
 	case reflect.Pointer:
 		return g.ref(t.Elem())
 	case reflect.Slice:
 		return map[string]any{"type": "array", "items": g.ref(t.Elem())}
+	case reflect.Map:
+		return map[string]any{"type": "object", "additionalProperties": g.ref(t.Elem())}
 	}
 
 	return g.ref(t)

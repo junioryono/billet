@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
@@ -235,6 +236,10 @@ func TestAStartIsRefusedAsItShouldBe(t *testing.T) {
 			RetryAfter: 1500 * time.Millisecond}, `{}`, http.StatusTooManyRequests, api.CodeQuotaExceeded},
 		"not one offered": {errors.Join(api.ErrBrowserRefused, errors.New("x")), `{}`, http.StatusBadRequest,
 			api.CodeBadRequest},
+		"a null body":     {nil, `null`, http.StatusBadRequest, api.CodeBadRequest},
+		"a null identity": {nil, `{"identity": null}`, http.StatusBadRequest, api.CodeBadRequest},
+		"its application gone": {api.ErrNoApplication, `{}`, http.StatusUnauthorized,
+			api.CodeUnauthenticated},
 		"no room": {api.ErrNoBrowserRoom, `{}`, http.StatusServiceUnavailable, api.CodeUnavailable},
 	} {
 		b := twoApplications()
@@ -246,5 +251,52 @@ func TestAStartIsRefusedAsItShouldBe(t *testing.T) {
 		if code != tc.code || codeOf(t, body) != tc.reply {
 			t.Errorf("%s: answered %d %s, want %d %s", name, code, body, tc.code, tc.reply)
 		}
+	}
+}
+
+// A REFUSAL OF WHAT A START ASKED ANSWERS ITS OWN WORDS AND NOTHING ELSE: a typed
+// refusal's reason whole, and any other refusal a fixed sentence.
+func TestABrowserRefusalAnswersOnlyItsReason(t *testing.T) {
+	t.Parallel()
+
+	g := keyGrant(t, wsID(7), wsID(8), webauth.ScopeBrowserSessions)
+
+	for err, want := range map[error]string{
+		&api.BrowserRefusal{Reason: "an idle timeout of 1s is outside 30s to 20m0s"}: "an idle timeout of 1s " +
+			"is outside 30s to 20m0s",
+		fmt.Errorf("%w: from the request %s", api.ErrBrowserRefused, "secret"): "the browser session request " +
+			"is not one this control plane offers",
+	} {
+		b := twoApplications()
+		b.err = err
+
+		code, body := send(t, browsersAPI(t, b), g, http.MethodPost, "/api/v1/browser/sessions",
+			"/api/v1/browser/sessions", `{}`)
+
+		var e api.ErrorResponse
+		if jerr := json.Unmarshal(body, &e); jerr != nil || code != http.StatusBadRequest || e.Error.Message != want {
+			t.Errorf("%v answered %d %s, want 400 %q", err, code, body, want)
+		}
+	}
+}
+
+// A TIMEOUT PAST A MONTH IS THE CONFIGURATION'S TO JUDGE: the API passes it on whole.
+func TestALongTimeoutIsTheControlPlanesToJudge(t *testing.T) {
+	t.Parallel()
+
+	b := twoApplications()
+	g := keyGrant(t, wsID(7), wsID(8), webauth.ScopeBrowserSessions)
+
+	code, body := send(t, browsersAPI(t, b), g, http.MethodPost, "/api/v1/browser/sessions",
+		"/api/v1/browser/sessions", `{"lifetime_s": 5184000}`)
+	if code != http.StatusCreated {
+		t.Fatalf("a sixty-day lifetime answered %d %s", code, body)
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if len(b.started) != 1 || b.started[0].Lifetime != 60*24*time.Hour {
+		t.Errorf("the controller was asked %v", b.started)
 	}
 }
