@@ -82,11 +82,16 @@ func (r *Runner) ensureProfiles() error {
 		return fmt.Errorf("create the browser profiles' directory: %w", err)
 	}
 
-	// THE NAME BESIDE ITS SPOOLS, which a host renamed reads to say whose they are.
-	if _, err := os.Stat(filepath.Join(r.profiles, spoolNameFile)); errors.Is(err, fs.ErrNotExist) {
-		if err := os.WriteFile(filepath.Join(r.profiles, spoolNameFile), []byte(r.node), 0o600); err != nil {
-			return fmt.Errorf("record the browser profiles' node name: %w", err)
-		}
+	// THE NAME BESIDE ITS SPOOLS, which a host renamed reads to say whose they are: installed
+	// whole or not at all, once, and BEST EFFORT, since what it serves is a warning and never a
+	// save or a push.
+	_, err := (durablefile.Installer{}).InstallNew(r.profiles, spoolNameFile, 0o600, func(w io.Writer) error {
+		_, err := io.WriteString(w, r.node)
+
+		return err
+	})
+	if err != nil && !errors.Is(err, fs.ErrExist) {
+		r.log.Warn("could not record the node name beside its browser profiles", "error", err)
 	}
 
 	return nil
@@ -478,19 +483,61 @@ func (r *Runner) noteOtherNamesSpools() {
 		}
 
 		// ONCE A PROCESS A DIRECTORY, named by the node name its marker says.
-		if _, said := r.notedSpools.LoadOrStore(dir, true); said {
+		if _, said := r.notedSpools.Load(dir); said {
 			continue
 		}
 
-		name, err := os.ReadFile(filepath.Join(dir, spoolNameFile))
+		name, err := nameOfSpools(dir)
 		if err != nil {
-			name = []byte("(unrecorded)")
+			// A MARKER THAT COULD NOT BE READ IS ASKED AGAIN at the next sweep.
+			r.log.Warn("could not read the node name another name's browser profiles were kept under",
+				"directory", dir, "error", err)
+
+			continue
+		}
+
+		r.notedSpools.Store(dir, true)
+
+		spools := 0
+
+		for _, e := range held {
+			if e.Name() != spoolNameFile {
+				spools++
+			}
 		}
 
 		r.log.Warn("browser profiles another node name wrote are kept on this host, and no sweep of this "+
 			"name removes them; remove them once that name's sessions are proved ended (#1206)", "node_name",
-			string(name), "directory", dir, "files", len(held))
+			name, "directory", dir, "files", spools)
 	}
+}
+
+// nameOfSpools is the node name recorded in spool directory dir, or "(unrecorded)" when no
+// marker is there or it names no node whose directory dir is. READ AS A REGULAR FILE ONLY, no
+// link followed and no FIFO waited on, and no more than a name holds: what is logged is a
+// node name and never another file's contents.
+func nameOfSpools(dir string) (string, error) {
+	f, _, err := regularfile.Open(filepath.Join(dir, spoolNameFile), regularfile.Options{NoFollow: true})
+
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return "(unrecorded)", nil
+	case err != nil:
+		return "", err
+	}
+
+	defer func() { _ = f.Close() }()
+
+	name, err := io.ReadAll(io.LimitReader(f, 256))
+	if err != nil {
+		return "", err
+	}
+
+	if spoolDirOf(string(name)) != filepath.Base(dir) {
+		return "(unrecorded)", nil
+	}
+
+	return string(name), nil
 }
 
 // spoolNameFile is the file in a node name's spool directory that holds the name, so a

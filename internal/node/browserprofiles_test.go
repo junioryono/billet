@@ -928,11 +928,22 @@ func TestAnotherNodeNamesSpoolsAreSaidOnceByThatName(t *testing.T) {
 	var logged bytes.Buffer
 
 	ledger := refusingLedger{workspaceLedger: workspaceLedger{Allocator: a, open: map[string]workspace.Kind{}},
-		refuse: errors.New("the list names compute charged to another node")}
+		refuse: errors.New("the list names compute charged to another node"), reconciled: new(atomic.Int64)}
 	r := New(ledger, node, &fakeJIT{setID: 7}, newBrowsingHost(t, &fakeEngine{}),
 		slog.New(slog.NewTextHandler(&logged, nil)), WithBrowserProfiles(root))
 
+	// THIS NAME'S OWN SPOOL, which is never said as another's.
+	ownSpool, err := r.profilePath(strings.Repeat("e", workspace.IDLength), strings.Repeat("c", workspace.IDLength),
+		profileSaved)
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	if err := r.ensureProfiles(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(ownSpool, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -940,16 +951,70 @@ func TestAnotherNodeNamesSpoolsAreSaidOnceByThatName(t *testing.T) {
 		_ = r.Sweep(t.Context()) //nolint:errcheck // the refusal is the case; what was said is the assertion
 	}
 
+	if n := ledger.reconciled.Load(); n != 2 {
+		t.Fatalf("the plane was asked to take %d lists, want both sweeps'", n)
+	}
+
 	said := logged.String()
 	if n := strings.Count(said, "another node name wrote"); n != 1 {
 		t.Errorf("the old name's spools were said %d times over two sweeps, want once:\n%s", n, said)
 	}
 
-	if !strings.Contains(said, "node_name=the-old-name") || strings.Contains(said, r.profiles+" ") {
+	if !strings.Contains(said, "node_name=the-old-name") || !strings.Contains(said, "files=1") ||
+		strings.Contains(said, filepath.Base(r.profiles)) {
 		t.Errorf("the warning does not name the old node, or names this one's own directory:\n%s", said)
 	}
 
 	if _, err := os.Stat(pending); err != nil {
 		t.Errorf("saying the old name's spools removed one: %v", err)
+	}
+}
+
+// A MARKER IS READ AS A NODE NAME OR NOT AT ALL: one that is a link, or names a node whose
+// directory this is not, is unrecorded, so no other file's contents and no stranger's name
+// reach the log.
+func TestASpoolMarkerIsReadAsANodeNameOrNotAtAll(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	dir := filepath.Join(root, spoolDirOf("the-old-name"))
+
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	marker := filepath.Join(dir, spoolNameFile)
+
+	secret := filepath.Join(root, "secret")
+	if err := os.WriteFile(secret, []byte("a secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Symlink(secret, marker); err != nil {
+		t.Fatal(err)
+	}
+
+	if got, err := nameOfSpools(dir); err == nil && got != "(unrecorded)" {
+		t.Errorf("a marker that is a link read as %q, want it refused or unrecorded", got)
+	}
+
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(marker, []byte("another-name"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if got, err := nameOfSpools(dir); err != nil || got != "(unrecorded)" {
+		t.Errorf("a marker naming another node read as %q, %v; want unrecorded", got, err)
+	}
+
+	if err := os.WriteFile(marker, []byte("the-old-name"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if got, err := nameOfSpools(dir); err != nil || got != "the-old-name" {
+		t.Errorf("the directory's own marker read as %q, %v; want its name", got, err)
 	}
 }

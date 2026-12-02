@@ -570,9 +570,12 @@ func TestADeleteIsMadeOnlyForACallerStillThereAndProvedDurable(t *testing.T) {
 	}
 
 	// THE NEAREST ONE THERE, then every one above it up to the root.
-	if nearest := filepath.Dir(filepath.Dir(path)); !slices.Contains(synced, nearest) ||
-		synced[len(synced)-1] != d.root {
-		t.Errorf("a delete under a directory that is gone synced %v, want %s and up to %s", synced, nearest, d.root)
+	// IN ORDER: the object's directory, gone; the nearest one there; each one above it; the root.
+	gone := filepath.Dir(path)
+	want := []string{gone, filepath.Dir(gone), filepath.Dir(filepath.Dir(gone)), d.root}
+
+	if !slices.Equal(synced, want) {
+		t.Errorf("a delete under a directory that is gone synced %v, want %v", synced, want)
 	}
 
 	// A ROOT THAT CANNOT BE SYNCED is no proof either.
@@ -613,6 +616,10 @@ func TestADeleteInAStoreRootedAtSlashEnds(t *testing.T) {
 	var synced []string
 
 	d.inst.SyncDir = func(dir string) error {
+		if slices.Contains(synced, "/") && dir == "/" {
+			t.Fatal("/ was synced twice: the walk does not end at it")
+		}
+
 		synced = append(synced, dir)
 
 		if dir == "/" {
@@ -622,11 +629,17 @@ func TestADeleteInAStoreRootedAtSlashEnds(t *testing.T) {
 		return fs.ErrNotExist
 	}
 
-	if err := d.remove(t.Context(), testKey); err != nil {
+	// THE WALK ALONE, on no real directory: nothing is removed from this host's /.
+	object := string(filepath.Separator) + filepath.FromSlash(testKey)
+
+	if err := d.syncNearest(filepath.Dir(object)); err != nil {
 		t.Fatalf("a delete under / whose directories are not there: %v", err)
 	}
 
-	if len(synced) == 0 || synced[len(synced)-1] != "/" {
-		t.Errorf("a delete under / synced %v, want / last", synced)
+	// THE OBJECT'S DIRECTORY, EACH ONE ABOVE IT, THEN /, ONCE.
+	want := []string{filepath.Dir(object), filepath.Dir(filepath.Dir(object)),
+		filepath.Dir(filepath.Dir(filepath.Dir(object))), "/"}
+	if !slices.Equal(synced, want) {
+		t.Errorf("a delete under / synced %v, want %v", synced, want)
 	}
 }
