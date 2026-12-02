@@ -263,7 +263,10 @@ func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.
 		withNodeHomes(nodeHomes), withConfigure(func(c *config.Config) {
 			c.Server.Workspaces = &config.WorkspacesConfig{
 				GoldenImages: []string{env.image}, MaxVCPU: 2, MaxMemory: config.GiB,
-				Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{"example.com"}}},
+				// THE AGENT'S VENDOR, as code.claude.com/docs/en/network-config lists it (read
+				// 2026-12-02): without it the agent exits as it starts.
+				Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{"example.com",
+					"api.anthropic.com", "claude.ai", "claude.com", "platform.claude.com"}}},
 				Homes:   &config.HomesConfig{Backend: config.HomesBackendCephFS},
 			}
 		}))
@@ -432,11 +435,31 @@ func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.
 		// AS THE RUNNER ACCOUNT, whose server it is, on the agent's own socket.
 		const session = "sudo -u runner tmux -S /run/billet/agent/tmux.sock"
 
-		waitUntilWithin(t, 2*time.Minute, "home-a's coding agent to run in its own tmux session", func() bool {
+		// THE SESSION, OR THE GUEST'S OWN ACCOUNT OF WHY NOT: its journal for the agent's two
+		// units, a test's diagnostic, read only when the session never came.
+		up := false
+		for deadline := time.Now().Add(2 * time.Minute); !up && time.Now().Before(deadline); {
 			_, status := shells["home-a"].run(t, session+" has-session -t =billet-agent")
+			if up = status == "0"; !up {
+				time.Sleep(3 * time.Second)
+			}
+		}
 
-			return status == "0"
-		})
+		if !up {
+			out, _ := shells["home-a"].run(t, "sudo journalctl --no-pager -o cat -u billet-agent.service "+
+				"-u billet-guest-coding-agent.service | grep -v secret | tail -40; systemctl status --no-pager "+
+				"billet-guest-coding-agent.service | head -15; sudo cat /run/billet/agent-start.json")
+			// AND WHAT THE AGENT ITSELF SAYS AS IT ENDS, run as the start runs it, on a terminal.
+			said, _ := shells["home-a"].run(t, "sudo -u runner env -i HOME=/home/runner LANG=C.UTF-8 "+
+				"PATH=/usr/local/bin:/usr/bin:/bin DISABLE_AUTOUPDATER=1 CLAUDE_CONFIG_DIR=/var/lib/billet/home/claude "+
+				"tmux -S /tmp/u7diag.sock new-session -d -s d -c /work/acme/test "+
+				"'/usr/local/bin/claude --remote-control probe; echo exit=$? > /tmp/u7diag.exit; sleep 120'; sleep 15; "+
+				"echo status: $(cat /tmp/u7diag.exit 2>/dev/null || echo still-running); "+
+				"sudo -u runner tmux -S /tmp/u7diag.sock capture-pane -p -t d | grep -v '^\\s*$' | tail -25; "+
+				"infocmp tmux-256color >/dev/null 2>&1 && echo terminfo: tmux-256color present || echo terminfo: tmux-256color missing")
+			t.Fatalf("home-a's coding agent never ran in its own tmux session; the guest's journal says:\n%s\n"+
+				"and the agent, run by hand, says:\n%s", out, said)
+		}
 
 		// THE GUEST'S AGENT HAS EXITED, AND THE SESSION OUTLIVED IT, its server in the coding
 		// agent's own unit's cgroup: the very thing a server left in the agent's would not.
