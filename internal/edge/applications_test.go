@@ -809,3 +809,62 @@ func TestAFailedPairIsReadOneAtATimeNext(t *testing.T) {
 			gone.Holds())
 	}
 }
+
+// A PASS BEGUN AGAIN AFTER FAILURES READS AT FULL WIDTH: a singleton that failed on
+// three ticks takes the pass to maxCuts, and once the ledger answers again the
+// pass, begun again, reads what it takes up in one batch, never one at a time for
+// the rest of it.
+func TestAPassBegunAgainAfterFailuresReadsAtFullWidth(t *testing.T) {
+	t.Parallel()
+
+	r := newKeyRig(t, nil, false)
+	grant := func(id string) *webauth.Grant {
+		g := webauth.NewApplicationGrant(t.Context(), webauth.Principal{Kind: webauth.KindApplication,
+			Issuer: webauth.IssuerApplication, Subject: "backend", ApplicationID: appID, KeyID: id},
+			[]string{webauth.ScopeBrowserSessions}, time.Time{})
+		t.Cleanup(g.End)
+
+		return g
+	}
+	for i := range 256 {
+		defer r.srv.holdForKey(fmt.Sprintf("%032x", i+1), grant(keyID))()
+	}
+	standing := grant(keyID)
+	defer r.srv.holdForKey(keyID, standing)()
+
+	// THE FIRST THREE READS OF A BATCH OF ONE FAIL: whichever id is left alone.
+	failures := 3
+	r.keys.mu.Lock()
+	r.keys.fail = func(ids []string) error {
+		if len(ids) == 1 && failures > 0 {
+			failures--
+
+			return errors.New("ledger busy")
+		}
+
+		return nil
+	}
+	r.keys.mu.Unlock()
+
+	var pass tokenPass
+	done := false
+	for range 6 {
+		left, failed := r.srv.reconcileHeld(t.Context(), r.srv.keySource(), r.clock.Now(),
+			pass.next(r.srv.keys.ids(), r.clock.Now()), pass.batchOr(heldBatch))
+		if pass.after(left, failed) {
+			done = true
+
+			break
+		}
+	}
+
+	r.keys.mu.Lock()
+	widths := slices.Clone(r.keys.batches)
+	r.keys.mu.Unlock()
+	// 256 AND THE SINGLETON, WHICH FAILS THREE TIMES; THEN, BEGUN AGAIN, the singleton
+	// and what it takes up again read in one batch at full width, never one by one.
+	if !done || !slices.Equal(widths, []int{heldBatch, 1, 1, 1, 2}) || !standing.Holds() {
+		t.Errorf("the pass done %t, read in batches of %v; want 256, the singleton three times, then the pass "+
+			"begun again in one batch of 2", done, widths)
+	}
+}

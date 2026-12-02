@@ -1,6 +1,9 @@
 package alloc
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"slices"
 	"strings"
 	"testing"
@@ -62,5 +65,55 @@ func TestAGrantsAndKeysAreReadInOneBatch(t *testing.T) {
 	if got, err := a.EdgeTokensByID(ctx, []string{"not-an-id", sessionA}); err != nil || len(got) != 1 ||
 		got[0].ID != sessionA {
 		t.Errorf("a batch holding something not an edge id answered %+v, %v; want the grant it names", got, err)
+	}
+}
+
+// EACH BATCHED READ IS ONE STATEMENT (#1114): EdgeTokensByID and ApplicationKeysByID
+// each call their batched query once, outside any loop, and no one-row read; the
+// statement itself takes every id of the batch.
+func TestEachBatchedReadIsOneStatement(t *testing.T) {
+	t.Parallel()
+
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "edgebatch.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for fn, want := range map[string]struct{ batch, single string }{
+		"EdgeTokensByID":      {"ReadEdgeTokensByID", "ReadEdgeToken"},
+		"ApplicationKeysByID": {"ReadApplicationKeysByID", "ReadApplicationKey"},
+	} {
+		var calls, single, inLoop int
+		for _, decl := range f.Decls {
+			d, ok := decl.(*ast.FuncDecl)
+			if !ok || d.Name.Name != fn {
+				continue
+			}
+			ast.Inspect(d.Body, func(n ast.Node) bool {
+				switch n := n.(type) {
+				case *ast.ForStmt, *ast.RangeStmt:
+					ast.Inspect(n, func(m ast.Node) bool {
+						if sel, ok := m.(*ast.SelectorExpr); ok && sel.Sel.Name == want.batch {
+							inLoop++
+						}
+
+						return true
+					})
+				case *ast.SelectorExpr:
+					switch n.Sel.Name {
+					case want.batch:
+						calls++
+					case want.single:
+						single++
+					}
+				}
+
+				return true
+			})
+		}
+		if calls != 1 || single != 0 || inLoop != 0 {
+			t.Errorf("%s calls %s %d times (%d in a loop) and %s %d times; want once, outside any loop, and the "+
+				"one-row read never", fn, want.batch, calls, inLoop, want.single, single)
+		}
 	}
 }

@@ -1612,7 +1612,8 @@ func (p *tokenPass) underway() bool { return p.left != nil }
 func (p *tokenPass) next(inflight []string, now time.Time) []string {
 	again := p.cuts >= maxCuts
 	if again {
-		p.cuts = 0
+		// BEGUN AGAIN AT FULL WIDTH: what failed before is read with everything else.
+		p.cuts, p.batch = 0, 0
 	}
 	if p.left == nil || again {
 		p.began = now
@@ -1634,16 +1635,19 @@ func (p *tokenPass) batchOr(full int) int {
 }
 
 // after takes what this tick left unread and how many ids the batch that failed
-// held, zero for none, and says the pass ended; a pass that saw a batch fail
-// reads the rest in batches half that batch's size, down to one id, so a pair
-// that failed is read one at a time next, never retried whole at ever smaller
-// limits it never reached.
+// held, zero for none, and says the pass ended. A tick whose batch failed has the
+// rest read in batches half that batch's size, down to one id, so a pair that
+// failed is read one at a time next, never retried whole at ever smaller limits
+// it never reached; a tick whose reads all succeeded, cut short only by its
+// budget, has the rest read at full width again, so a ledger that recovered is
+// never read one id at a time for the rest of the pass.
 func (p *tokenPass) after(left []string, failed int) bool {
 	if left == nil {
 		*p = tokenPass{}
 
 		return true
 	}
+	p.batch = 0
 	if failed > 0 {
 		p.batch = max(1, failed/2)
 	}
