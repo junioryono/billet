@@ -30,7 +30,17 @@ import (
 type edgeBrowsers struct {
 	requests *browserctl.Requests
 	a        *alloc.Allocator
+	// views is the ledger's live views: the allocator, but in a test.
+	views liveViewLedger
 }
+
+// liveViewLedger is what a live view's mint and revoke write.
+type liveViewLedger interface {
+	MintBrowserLiveView(ctx context.Context, n alloc.NewBrowserLiveView) (browser.LiveView, error)
+	RevokeBrowserLiveView(ctx context.Context, id, applicationID, keyID, by string) (browser.LiveView, error)
+}
+
+var _ liveViewLedger = (*alloc.Allocator)(nil)
 
 var _ api.Browsers = (*edgeBrowsers)(nil)
 
@@ -42,7 +52,7 @@ func newEdgeBrowsers(block *config.BrowsersConfig, a *alloc.Allocator, steering 
 		return nil, err
 	}
 
-	return &edgeBrowsers{requests: requests, a: a}, nil
+	return &edgeBrowsers{requests: requests, a: a, views: a}, nil
 }
 
 func (e *edgeBrowsers) Start(ctx context.Context, req api.BrowserStart) (api.BrowserSessionView, error) {
@@ -89,6 +99,60 @@ func refusalWords(err error) string {
 	}
 
 	return "the browser session request is not one this control plane offers"
+}
+
+func (e *edgeBrowsers) MintLiveView(ctx context.Context, req api.LiveViewMint) (api.LiveViewMinted, error) {
+	secret, err := webauth.NewSecret()
+	if err != nil {
+		return api.LiveViewMinted{}, err
+	}
+
+	token := webauth.Secret(webauth.LiveViewTokenPrefix + secret.Reveal())
+
+	v, err := e.views.MintBrowserLiveView(ctx, alloc.NewBrowserLiveView{SessionID: req.SessionID,
+		ApplicationID: req.ApplicationID, KeyID: req.KeyID, Mode: req.Mode, Hash: token.Hash(), TTL: req.TTL})
+
+	if err != nil {
+		return api.LiveViewMinted{}, mintRefusal(err)
+	}
+
+	return api.LiveViewMinted{View: v, Token: token}, nil
+}
+
+// mintRefusal is a live view mint's refusal in the API's words.
+func mintRefusal(err error) error {
+	switch {
+	case errors.Is(err, alloc.ErrBrowserSessionNotFound):
+		return api.ErrNoBrowserSession
+	case errors.Is(err, alloc.ErrBrowserSessionEnding):
+		return api.ErrBrowserSessionEnding
+	case errors.Is(err, alloc.ErrTooManyBrowserLiveViews):
+		return api.ErrTooManyLiveViews
+	case errors.Is(err, alloc.ErrBrowserLiveViewsHeld):
+		return api.ErrLiveViewsHeld
+	case errors.Is(err, alloc.ErrApplicationNotFound), errors.Is(err, alloc.ErrApplicationRemoved):
+		return api.ErrNoApplication
+	case errors.Is(err, alloc.ErrBrowserRefused):
+		return &api.BrowserRefusal{Reason: refusalWords(err)}
+	}
+
+	return err
+}
+
+func (e *edgeBrowsers) RevokeLiveView(ctx context.Context, applicationID, keyID, id, by string,
+) (browser.LiveView, error) {
+	v, err := e.views.RevokeBrowserLiveView(ctx, id, applicationID, keyID, by)
+
+	switch {
+	case err == nil:
+		return v, nil
+	case errors.Is(err, alloc.ErrBrowserLiveViewNotFound):
+		return browser.LiveView{}, api.ErrNoLiveView
+	case errors.Is(err, alloc.ErrApplicationNotFound):
+		return browser.LiveView{}, api.ErrNoApplication
+	}
+
+	return browser.LiveView{}, err
 }
 
 func (e *edgeBrowsers) Session(ctx context.Context, id string) (api.BrowserSessionView, error) {

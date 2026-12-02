@@ -1,4 +1,4 @@
--- migration 105: workspace_clone
+-- migration 106: workspace_clone
 --
 -- A NEW WORKSPACE'S CHECKOUT IS A CLONE OF ITS REPOSITORY (#1150). A create names the
 -- ref its owner asked for (ref, empty for the repository's default branch), which the

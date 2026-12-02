@@ -468,6 +468,90 @@
         ],
         "type": "object"
       },
+      "api.MintedLiveViewResponse": {
+        "additionalProperties": false,
+        "description": "MintedLiveViewResponse is a token minted: its record, and the token itself, answered this once; billet keeps only its hash.",
+        "properties": {
+          "created_at": {
+            "type": "string"
+          },
+          "expires_at": {
+            "description": "ExpiresAt is when the token stops opening views, to the nanosecond the ledger keeps.",
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "subprotocol": {
+            "type": "string"
+          },
+          "token": {
+            "type": "string"
+          },
+          "url": {
+            "description": "URL is the session's view, a WebSocket. The token goes in its subprotocols, never in the URL: offer Subprotocol and \"billet.token.\" followed by the token.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "created_at",
+          "expires_at",
+          "id",
+          "mode",
+          "session_id",
+          "subprotocol",
+          "token"
+        ],
+        "type": "object"
+      },
+      "api.RevokedLiveViewResponse": {
+        "additionalProperties": false,
+        "description": "RevokedLiveViewResponse is a token revoked: its record, and when it was revoked, its first revocation's on a repeat.",
+        "properties": {
+          "created_at": {
+            "type": "string"
+          },
+          "expires_at": {
+            "description": "ExpiresAt is when the token stops opening views, to the nanosecond the ledger keeps.",
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string"
+          },
+          "revoked_at": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "subprotocol": {
+            "type": "string"
+          },
+          "url": {
+            "description": "URL is the session's view, a WebSocket. The token goes in its subprotocols, never in the URL: offer Subprotocol and \"billet.token.\" followed by the token.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "created_at",
+          "expires_at",
+          "id",
+          "mode",
+          "revoked_at",
+          "session_id",
+          "subprotocol"
+        ],
+        "type": "object"
+      },
       "api.ScopeResponse": {
         "additionalProperties": false,
         "description": "ScopeResponse is the organisations seen whole and the single repositories seen, each lower-cased.",
@@ -747,6 +831,25 @@
             "type": "boolean"
           }
         },
+        "type": "object"
+      },
+      "api.StartLiveViewRequest": {
+        "additionalProperties": false,
+        "description": "StartLiveViewRequest asks for a live view's token.",
+        "properties": {
+          "mode": {
+            "description": "Mode is view (the session's frames alone) or input (its frames, and the pointer, keys and text of the viewer holding input).",
+            "type": "string"
+          },
+          "ttl_s": {
+            "description": "TTLSeconds is how long the token may open views for: zero is ten minutes, and it is at least 30 seconds and at most an hour. A view already open ends with the token's revocation, its key's, or the session's end, never with this.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "mode"
+        ],
         "type": "object"
       },
       "api.UsageSummary": {
@@ -3342,6 +3445,99 @@
         "summary": "The application whose key the request presented, its quotas, and that key"
       }
     },
+    "/api/v1/browser/live-views/{id}": {
+      "delete": {
+        "operationId": "revokeLiveView",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.RevokedLiveViewResponse"
+                }
+              }
+            },
+            "description": "Revoke a live view's token; a view it opened ends"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not one this route understands"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request carries no authentication the control plane accepts"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not allowed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "nothing the caller may see is there"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "this control plane does not offer what was asked"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "who the caller is, what they may see, or what they asked for could not be read just now"
+          }
+        },
+        "security": [
+          {
+            "applicationKey": []
+          }
+        ],
+        "summary": "Revoke a live view's token; a view it opened ends"
+      }
+    },
     "/api/v1/browser/sessions": {
       "get": {
         "operationId": "listBrowserSessions",
@@ -3618,6 +3814,119 @@
           }
         ],
         "summary": "One of the application's browser sessions"
+      }
+    },
+    "/api/v1/browser/sessions/{id}/live-view": {
+      "post": {
+        "operationId": "mintLiveView",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/api.StartLiveViewRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.MintedLiveViewResponse"
+                }
+              }
+            },
+            "description": "Mint a short-lived token that opens one of the application's browser sessions' live view"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not one this route understands"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request carries no authentication the control plane accepts"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not allowed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "nothing the caller may see is there"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "what was asked conflicts with where the thing it names is, or with what the control plane holds"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "this control plane does not offer what was asked"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "who the caller is, what they may see, or what they asked for could not be read just now"
+          }
+        },
+        "security": [
+          {
+            "applicationKey": []
+          }
+        ],
+        "summary": "Mint a short-lived token that opens one of the application's browser sessions' live view"
       }
     },
     "/api/v1/browser/sessions/{id}/release": {

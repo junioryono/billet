@@ -1,6 +1,6 @@
--- migration 105: workspace_clone
+-- migration 106: workspace_clone
 --
--- The twin of internal/state/migrations/0105_workspace_clone.sql; the reasoning is there.
+-- The twin of internal/state/migrations/0106_workspace_clone.sql; the reasoning is there.
 
 -- +billet:statement
 ALTER TABLE workspaces ADD COLUMN ref text NOT NULL DEFAULT '';

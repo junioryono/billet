@@ -279,7 +279,7 @@ type Workspace struct {
 	SecretsRefusal SecretsRefusal
 	// Ref is the ref its owner asked its checkout be cloned at, empty for the
 	// repository's default branch; Clone is what became of that clone, and
-	// CloneRefusal why a refused one was (migration 105, #1150).
+	// CloneRefusal why a refused one was (migration 106, #1150).
 	Ref          string
 	Clone        CloneState
 	CloneRefusal CloneRefusal
@@ -717,7 +717,7 @@ func bounded(s string) string {
 
 // CloneState is what became of a workspace's clone of its repository (#1150). The zero
 // value is no clone asked: a fork, which copies its source's checkout, or a row from
-// before migration 105.
+// before migration 106.
 type CloneState string
 
 const (
