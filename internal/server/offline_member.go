@@ -68,6 +68,9 @@ type offlineWatch struct {
 	// ledger has not yet recorded. They are journaled on the next reconcile
 	// without asking GitHub again, whose answer now is only "absent".
 	withdrawn map[string]alloc.PoolRunner
+	// claims counts the retirements claimed, or tried, a claim whose answer was lost
+	// included: what covers a tier's kept assignments is read again after one.
+	claims int
 }
 
 // retireOfflineMembers retires at most one idle pool member whose runner GitHub
@@ -342,6 +345,8 @@ func (l *Listener) retireWithdrawn(ctx context.Context, member alloc.PoolRunner)
 	if l.claimRetirement != nil {
 		claim = l.claimRetirement
 	}
+
+	l.offline.claims++
 
 	if err := claim(ctx, member.LeaseID); err != nil {
 		l.log.Error("could not claim a withdrawn pool member for retirement; retrying on the next "+

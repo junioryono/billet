@@ -219,6 +219,7 @@ func (l *Listener) reconcilePool(ctx context.Context, desired int) error {
 
 	surplus := active - desired
 	if surplus <= 0 {
+		claims := l.offline.claims
 		l.retireOfflineMembers(ctx, runners)
 
 		// A RUNNER RETIRED FOR BEING OFFLINE may have been one the count above
@@ -233,10 +234,13 @@ func (l *Listener) reconcilePool(ctx context.Context, desired int) error {
 			l.recountDemand(ctx, desired)
 		}
 
-		// AND WHAT COVERS ITS KEPT ASSIGNMENTS, whatever a retirement claimed or failed
-		// to say it claimed: a retired runner covered one, which may now be uncovered,
-		// owed and urgent (Codex review, 2026-12-02).
-		l.refreshKept(ctx, cover, true)
+		// AND WHAT COVERS ITS KEPT ASSIGNMENTS after a retirement was claimed or tried,
+		// whatever its claim answered: a retired runner covered one, which may now be
+		// uncovered, owed and urgent (Codex review, 2026-12-02). Only then: read every
+		// pass, it was a fifth of a contended replay's reads (2026-12-02).
+		if l.offline.claims != claims {
+			l.refreshKept(ctx, cover, true)
+		}
 
 		return nil
 	}
