@@ -594,10 +594,22 @@ func teardown(t *testing.T, s Sandbox, n sandboxNet, m *made) {
 		}
 	}
 
+	// THE UPLINK GOES WHEN THE KERNEL DESTROYS THE NAMESPACE, after its last reference has
+	// closed and on a queue of its own, so it is waited for within a bound.
 	if m.uplink {
-		if out, err := command(ctx, "ip", "-o", "link", "show").Output(); err != nil ||
-			strings.Contains(string(out), " "+n.uplink+"@") || strings.Contains(string(out), " "+n.uplink+":") {
-			t.Errorf("realsandbox: the uplink %s is still there, or could not be told (%v)", n.uplink, err)
+		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(200 * time.Millisecond) {
+			out, err := command(ctx, "ip", "-o", "link", "show").Output()
+			if err == nil && !strings.Contains(string(out), " "+n.uplink+"@") &&
+				!strings.Contains(string(out), " "+n.uplink+":") {
+				break
+			}
+
+			if time.Now().After(deadline) {
+				t.Errorf("realsandbox: the uplink %s is still there 10s after its namespace, or could not be told "+
+					"(%v)", n.uplink, err)
+
+				break
+			}
 		}
 	}
 
