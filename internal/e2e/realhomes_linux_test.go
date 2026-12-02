@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -763,9 +764,75 @@ func holdTerminal(t *testing.T, p provider.Provider, instance string, hold time.
 
 	t.Logf("holding %s for the owner's /login in the agent's session (detach with ctrl-b d to end it)", hold)
 
-	status, err := relayterm.Run(ctx, os.Stdin, os.Stdout, shell.stream)
+	in := ownerKeys().hold()
+	defer in.end()
+
+	status, err := relayterm.Run(ctx, in, os.Stdout, shell.stream)
 	t.Logf("the owner's terminal ended: status %d, %v", status, err)
 }
+
+// keys is the one reader of the owner's terminal for every hold of a run: a read of a
+// terminal cannot be interrupted, so a hold that ended would otherwise keep a reader that
+// takes the next hold's first keystrokes and loses them on its closed stream.
+type keys struct{ typed chan []byte }
+
+var (
+	ownerKeysOnce sync.Once
+	theOwnerKeys  *keys
+)
+
+// ownerKeys is the run's reader of standard input, begun at the first hold.
+func ownerKeys() *keys {
+	ownerKeysOnce.Do(func() {
+		theOwnerKeys = &keys{typed: make(chan []byte)}
+
+		go func() {
+			buf := make([]byte, 4096)
+
+			for {
+				n, err := os.Stdin.Read(buf)
+				if n > 0 {
+					theOwnerKeys.typed <- append([]byte(nil), buf[:n]...)
+				}
+
+				if err != nil {
+					close(theOwnerKeys.typed)
+
+					return
+				}
+			}
+		}()
+	})
+
+	return theOwnerKeys
+}
+
+// hold is one hold's input: what the owner types until the hold ends.
+func (k *keys) hold() *heldKeys { return &heldKeys{keys: k, done: make(chan struct{})} }
+
+type heldKeys struct {
+	keys *keys
+	done chan struct{}
+	once sync.Once
+}
+
+func (h *heldKeys) Read(p []byte) (int, error) {
+	select {
+	case chunk, open := <-h.keys.typed:
+		if !open {
+			return 0, io.EOF
+		}
+
+		// A HOLD'S READ IS ONE CHUNK, read whole: a chunk longer than p is cut, as a
+		// terminal's keystrokes never are.
+		return copy(p, chunk), nil
+	case <-h.done:
+		return 0, io.EOF
+	}
+}
+
+// end stops the hold taking what is typed, so the next hold has it.
+func (h *heldKeys) end() { h.once.Do(func() { close(h.done) }) }
 
 // homePath is the path of owner's home, as Ensure reads it back for compute's key.
 func homePath(t *testing.T, homes realHomes, h *ceph.Homes, owner agentauth.Owner, compute string) string {

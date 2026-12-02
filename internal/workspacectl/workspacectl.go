@@ -350,14 +350,20 @@ func configuredHome(h *config.HomesConfig) string {
 	}
 }
 
-// resumeWire is the oldest node wire a create resuming a conversation may be placed on,
-// where its agent is told to resume it; nothing beyond the usual for any other create.
+// ResumeWire is the oldest node wire a create resuming a conversation is started on: its
+// agent is told to resume it from VersionHomes, and its checkout cloned on the branch the
+// conversation was on from VersionWorkspaceClone, without which it would resume beside
+// nothing of its repository.
+const ResumeWire = max(nodeapi.VersionHomes, nodeapi.VersionWorkspaceClone)
+
+// resumeWire is the oldest node wire a create may be placed on for what it resumes:
+// nothing beyond the usual for a create that resumes no conversation.
 func resumeWire(resume string) int {
 	if resume == "" {
 		return 0
 	}
 
-	return nodeapi.VersionHomes
+	return ResumeWire
 }
 
 // ErrResumeNeedsRef is a create that resumes a conversation whose workspace's guest

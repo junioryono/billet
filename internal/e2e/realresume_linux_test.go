@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -294,6 +295,16 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 
 	t.Logf("MEASURED: A's transcript is at %s (directory, bytes)", where)
 
+	// A'S TURN IS IN IT, and what it held as A left it is what B must append to: its lines
+	// counted and hashed in the guest, the path never carried through shell text.
+	held, status := shA.run(t, "set -o pipefail; f=$(find /var/lib/billet/home/claude/projects -name '"+
+		conversation+".jsonl') && [ \"$(printf '%s\\n' \"$f\" | wc -l)\" = 1 ] && grep -q -F -- '"+marker+
+		"' \"$f\" && printf '%s %s\\n' \"$(wc -l <\"$f\")\" \"$(sha256sum <\"$f\" | cut -c1-64)\"")
+	heldLines, heldSum, cut := strings.Cut(strings.TrimSpace(held), " ")
+	if lines, err := strconv.Atoi(heldLines); status != "0" || !cut || err != nil || lines < 1 || len(heldSum) != 64 {
+		t.Fatalf("A's one transcript does not hold A's word %s (%s): %q", marker, status, held)
+	}
+
 	// A REMOVED, with discard: its checkout holds nothing of the conversation, which is in
 	// the home.
 	if err := s.alloc.RequestRemoval(t.Context(), a.ID, "octocat", false); err != nil {
@@ -356,10 +367,13 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 	// of it.
 	// THE PATH IS FOUND IN THE GUEST, never carried through shell text: one transcript of
 	// the conversation, and B's question in it.
-	if out, status := shB.run(t, "set -o pipefail; n=$(find /var/lib/billet/home/claude/projects -name '"+
-		conversation+".jsonl' | wc -l) && [ \"$n\" = 1 ] && find /var/lib/billet/home/claude/projects -name '"+
-		conversation+".jsonl' -exec grep -c -F -- '"+nonce+"' {} +"); status != "0" || out == "0" {
-		t.Fatalf("B's question %s is not in A's one transcript (%s): %s", nonce, status, out)
+	// APPENDED, NOT REPLACED: its first lines are A's as A left them, and B's question
+	// comes after them.
+	if out, status := shB.run(t, "set -o pipefail; f=$(find /var/lib/billet/home/claude/projects -name '"+
+		conversation+".jsonl') && [ \"$(printf '%s\\n' \"$f\" | wc -l)\" = 1 ] && head -n "+heldLines+
+		" \"$f\" | sha256sum | cut -c1-64 && tail -n +"+heldLines+" \"$f\" | tail -n +2 | grep -c -F -- '"+nonce+
+		"'"); status != "0" || !strings.HasPrefix(out, heldSum+"\n") || strings.HasSuffix(out, "\n0") {
+		t.Fatalf("B's question %s is not appended to A's one transcript as A left it (%s): %s", nonce, status, out)
 	}
 
 	t.Logf("MEASURED: B's own agent recalled A's word %s, its turn appended to A's transcript", marker)

@@ -344,7 +344,7 @@ func TestAConversationKeptInAnotherBackendsHomeIsNotResumed(t *testing.T) {
 }
 
 // A RESUMED CONVERSATION IS NEVER SENT TO A PROCESS THAT CANNOT BE TOLD (#1037): placement
-// takes it only to a node at VersionHomes; one whose process there is now older (a node
+// takes it only to a node at ResumeWire; one whose process there is now older (a node
 // rolled back after it registered) is ended before anything is fetched or minted for it,
 // saying why, while it was handed to no host; and a new conversation goes to such a
 // process as before, without the fields it does not read.
@@ -363,21 +363,21 @@ func TestAResumeIsNeverSentWhereItsAgentCannotBeTold(t *testing.T) {
 			OwnerID: provedOctocat.User, Resume: first.Conversation, Ref: "main"}
 	}
 
-	// PLACED ONLY ON A NODE THAT CAN BE TOLD: the ledger's node below VersionHomes takes none,
+	// PLACED ONLY ON A NODE THAT CAN BE TOLD: the ledger's node below ResumeWire takes none,
 	// though it takes an ordinary create.
-	registerAt(t, a, wire, nodeapi.VersionHomes-1)
+	registerAt(t, a, wire, nodeapi.VersionWorkspaceClone-1)
 	passes(t, ctl, 2)
 
 	plain, err := ctl.Create(ctx, workspacectl.CreateRequest{Owner: "octocat", Organisation: "acme",
 		Repository: "acme/web", Name: "plain", By: "octocat", GoldenID: first.GoldenID, OwnerID: provedOctocat.User})
 	if err != nil {
-		t.Fatalf("an ordinary create on a node below VersionHomes: %v", err)
+		t.Fatalf("an ordinary create on a node below ResumeWire: %v", err)
 	}
 
 	removeWorkspace(t, ctl, a, plain.ID)
 
 	if _, err := ctl.Create(ctx, resumeReq("unplaced")); !errors.Is(err, alloc.ErrNoCapacity) {
-		t.Fatalf("a resume with only a node below VersionHomes answered %v, want no capacity", err)
+		t.Fatalf("a resume with only a node below ResumeWire answered %v, want no capacity", err)
 	}
 
 	// PLACED, THEN ITS PROCESS IS OLDER: ended, nothing sent or made.
@@ -385,7 +385,7 @@ func TestAResumeIsNeverSentWhereItsAgentCannotBeTold(t *testing.T) {
 	passes(t, ctl, 2)
 
 	wire.mu.Lock()
-	wire.wires = map[string]int{ctlNode: nodeapi.VersionHomes - 1}
+	wire.wires = map[string]int{ctlNode: nodeapi.VersionWorkspaceClone - 1}
 	wire.mu.Unlock()
 
 	before := wire.count(nodeapi.CommandWorkspaceLaunch)
@@ -398,7 +398,7 @@ func TestAResumeIsNeverSentWhereItsAgentCannotBeTold(t *testing.T) {
 	passes(t, ctl, 2)
 
 	if got := wire.count(nodeapi.CommandWorkspaceLaunch); got != before {
-		t.Fatalf("a resume was sent to a process older than VersionHomes (%d launches, %d before)", got, before)
+		t.Fatalf("a resume was sent to a process older than ResumeWire (%d launches, %d before)", got, before)
 	}
 
 	cmp, err := a.WorkspaceCompute(ctx, resumed.CurrentCompute)
@@ -438,7 +438,7 @@ func TestAResumeIsNeverSentWhereItsAgentCannotBeTold(t *testing.T) {
 	}
 
 	wire.mu.Lock()
-	wire.wires = map[string]int{ctlNode: nodeapi.VersionHomes - 1}
+	wire.wires = map[string]int{ctlNode: nodeapi.VersionWorkspaceClone - 1}
 	wire.mu.Unlock()
 
 	stops := wire.count(nodeapi.CommandWorkspaceDestroy)
@@ -446,7 +446,7 @@ func TestAResumeIsNeverSentWhereItsAgentCannotBeTold(t *testing.T) {
 	passes(t, ctl, 2)
 
 	if got := wire.count(nodeapi.CommandWorkspaceDestroy); got != stops {
-		t.Fatalf("a taken start was stopped through a process older than VersionHomes (%d destroys)", got-stops)
+		t.Fatalf("a taken start was stopped through a process older than ResumeWire (%d destroys)", got-stops)
 	}
 
 	if got, err := a.WorkspaceCompute(ctx, taken.CurrentCompute); err != nil || got.Phase != workspace.PhaseLaunching {
@@ -523,8 +523,8 @@ func TestAResumedStartHoldsForAProcessThatWentOlderInItsPass(t *testing.T) {
 
 	// EVERY READ OF ONE PASS BUT THE FIRST SAYS THE PROCESS IS OLDER.
 	wire.mu.Lock()
-	wire.wireReads = []int{nodeapi.Version, nodeapi.VersionHomes - 1, nodeapi.VersionHomes - 1,
-		nodeapi.VersionHomes - 1, nodeapi.VersionHomes - 1}
+	wire.wireReads = []int{nodeapi.Version, nodeapi.VersionWorkspaceClone - 1, nodeapi.VersionWorkspaceClone - 1,
+		nodeapi.VersionWorkspaceClone - 1, nodeapi.VersionWorkspaceClone - 1}
 	wire.mu.Unlock()
 
 	if err := ctl.Pass(ctx); err != nil {

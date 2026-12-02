@@ -803,7 +803,7 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 	// THE PROCESS READ NOW DECIDES THE START, as it decides what the start carries: one that
 	// went older since the check above holds the start for the next pass to judge, before
 	// anything is minted for it.
-	if ws.ConversationResumed && ws.State == workspace.StateCreating && target.Wire < nodeapi.VersionHomes {
+	if ws.ConversationResumed && ws.State == workspace.StateCreating && target.Wire < ResumeWire {
 		return nil
 	}
 
@@ -951,7 +951,8 @@ func homeBackend(deliveries nodeapi.WorkspaceDeliveries) string {
 // resumeOnlyWhereTold holds back a create that resumes a conversation from a start that
 // cannot resume it (#1037): one in a home other than the one the conversation is kept in,
 // since the deployment's homes changed since the create, or through a process older than
-// VersionHomes, which starts its agent on a conversation of its own. A start no host was handed is
+// ResumeWire, which starts its agent on a conversation of its own or clones it no
+// checkout. A start no host was handed is
 // ended, saying why, before anything is fetched or minted for it. One a host already
 // took went to a process that could be told, since this check comes before every send,
 // so the process there now replaced it, and may hold a home key the start was given that
@@ -980,13 +981,13 @@ func (c *Controller) resumeOnlyWhereTold(ctx context.Context, ws workspace.Works
 
 	if why == nil {
 		target, ok := c.wire.WorkspaceTargetOf(cmp.Node)
-		if !ok || target.Wire >= nodeapi.VersionHomes {
+		if !ok || target.Wire >= ResumeWire {
 			return false, nil
 		}
 
 		// THE OWNER IS TOLD WHY, never which host: the host is the log's.
 		why = fmt.Errorf("workspace %s resumes a conversation, and its host speaks wire %d, older than %d, so its "+
-			"agent could not be told to resume it", ws.ID, target.Wire, nodeapi.VersionHomes)
+			"agent could not be told to resume it beside a clone of its branch", ws.ID, target.Wire, ResumeWire)
 	}
 
 	if cmp.Phase == workspace.PhasePlaced {
