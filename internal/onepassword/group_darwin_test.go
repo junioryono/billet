@@ -1,8 +1,11 @@
 package onepassword
 
 import (
+	"encoding/binary"
 	"errors"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"syscall"
 	"testing"
 	"time"
@@ -116,5 +119,128 @@ func TestOnMacOSOnlyAVolumeThatKeepsItsOwnersIsTrusted(t *testing.T) {
 
 	if ownershipHonoured("/nonexistent/billet/op") {
 		t.Error("a volume that cannot be asked was trusted")
+	}
+}
+
+// AN ACL THAT ALLOWS ANYTHING, ON OP OR ON A DIRECTORY ABOVE IT, MAKES OP ONE BILLET NEVER
+// RUNS: the mode bits say nothing of it, and it can grant another user the write the
+// bits refuse. An ACL that only denies is accepted, as a home directory's is.
+func TestAnOpAnACLAllowsAnythingIsNeverRun(t *testing.T) {
+	for name, stage := range map[string]func(op, dir string) string{
+		"op allows another user to write": func(op, _ string) string {
+			chmodACL(t, "+a", "everyone allow write,append,delete", op)
+
+			return op
+		},
+		"its directory allows another user to add a file": func(op, dir string) string {
+			chmodACL(t, "+a", "everyone allow add_file,delete_child", dir)
+
+			return op
+		},
+	} {
+		path, dir := fakeOp(t, `printf v`)
+
+		if _, err := (Runner{Path: stage(path, dir), Max: 64}).Read(t.Context(), tok(t), field); !errors.Is(err,
+			ErrUntrustedOp) {
+			t.Errorf("%s: %v, want ErrUntrustedOp", name, err)
+		}
+
+		if _, err := os.Stat(filepath.Join(dir, "args")); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s: the op was started: %v", name, err)
+		}
+
+		chmodACL(t, "-N", "", path)
+		chmodACL(t, "-N", "", dir)
+	}
+
+	path, dir := fakeOp(t, `printf v`)
+	chmodACL(t, "+a", "everyone deny delete", path)
+	chmodACL(t, "+a", "everyone deny delete_child", dir)
+
+	if got, err := (Runner{Path: path, Max: 64}).Read(t.Context(), tok(t), field); err != nil || string(got) != "v" {
+		t.Errorf("an op whose ACLs only deny: %q, %v; want it run", got, err)
+	}
+
+	// THE DENIALS COME OFF, or the test's directory could not be removed.
+	chmodACL(t, "-N", "", path)
+	chmodACL(t, "-N", "", dir)
+}
+
+// chmodACL changes path's ACL with macOS's chmod: +a adds an entry, -N removes them all.
+func chmodACL(t *testing.T, op, entry, path string) {
+	t.Helper()
+
+	args := []string{op}
+	if entry != "" {
+		args = append(args, entry)
+	}
+
+	if out, err := exec.CommandContext(t.Context(), "/bin/chmod", append(args, path)...).CombinedOutput(); err != nil {
+		t.Fatalf("chmod %v %s: %v: %s", args, path, err, out)
+	}
+}
+
+// AN ANSWER THAT DOES NOT BOUNDS-CHECK IS AN ACL THAT CANNOT BE READ, and refused: a
+// reference past the answer, a count past its entries, a magic that is not a filesec's.
+func TestAnACLAnswerThatDoesNotBoundsCheckIsRefused(t *testing.T) {
+	t.Parallel()
+
+	answer := func(entries ...uint32) []byte {
+		sec := make([]byte, aclEntries+aceSize*len(entries))
+		binary.LittleEndian.PutUint32(sec, filesecMagic)
+		binary.LittleEndian.PutUint32(sec[aclEntries-8:], uint32(len(entries)))
+
+		for i, flags := range entries {
+			binary.LittleEndian.PutUint32(sec[aclEntries+aceSize*i+16:], flags)
+		}
+
+		buf := make([]byte, 12, 12+len(sec))
+		binary.LittleEndian.PutUint32(buf, uint32(12+len(sec)))
+		binary.LittleEndian.PutUint32(buf[4:], 8)
+		binary.LittleEndian.PutUint32(buf[8:], uint32(len(sec)))
+
+		return append(buf, sec...)
+	}
+
+	none := make([]byte, 12)
+	binary.LittleEndian.PutUint32(none, 12)
+	binary.LittleEndian.PutUint32(none[4:], 8)
+
+	if !aclAllowsNothing(none) || !aclAllowsNothing(answer(aceDeny, aceDeny)) {
+		t.Error("no ACL, or one that only denies, was refused")
+	}
+
+	for name, buf := range map[string][]byte{
+		"an allowing entry":        answer(aceDeny, 1),
+		"an entry of another kind": answer(3),
+		"too short":                none[:8],
+		"a reference past the answer": func() []byte {
+			b := answer(aceDeny)
+			binary.LittleEndian.PutUint32(b[4:], 64)
+
+			return b
+		}(),
+		"a count past its entries": func() []byte {
+			b := answer(aceDeny)
+			binary.LittleEndian.PutUint32(b[12+aclEntries-8:], 2)
+
+			return b
+		}(),
+		"another magic": func() []byte {
+			b := answer(aceDeny)
+			binary.LittleEndian.PutUint32(b[12:], 1)
+
+			return b
+		}(),
+		"a length past the buffer": func() []byte {
+			b := answer(aceDeny)
+			binary.LittleEndian.PutUint32(b, 1<<20)
+
+			return b
+		}(),
+	} {
+		if aclAllowsNothing(buf) {
+			t.Errorf("%s was accepted", name)
+		}
 	}
 }

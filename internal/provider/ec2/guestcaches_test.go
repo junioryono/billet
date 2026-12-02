@@ -28,8 +28,12 @@ func TestTheGuestCachesLibraryIsTheAgentsOwnTextAndParses(t *testing.T) {
 		// One line from each region of the agent, by what it does.
 		`printf '%s results-receiver.actions.githubusercontent.com\n'`,
 		"--socket-property=ListenStream",
-		`runner_env+=("GOCACHEPROG=$GUEST_BILLET cache gocacheprog")`,
+		`runner_env+=("GOCACHEPROG=$JOB_BILLET cache gocacheprog")`,
 		"--mode node-relay",
+		// BOTH OF THE AGENT'S NAMES FOR BILLET, the one file this image installs: a
+		// region that names one the library never set stops the boot under set -u.
+		"GUEST_BILLET=" + guestBilletPath + "\n",
+		"JOB_BILLET=" + guestBilletPath + "\n",
 		// WHAT THE AGENT'S PATHS ARE RELATIVE TO, which is not where this image's runner is
 		// by default.
 		"BILLET_RUNNER_HOME=" + guestRunnerHome + "\n",
