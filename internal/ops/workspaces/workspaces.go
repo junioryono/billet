@@ -412,13 +412,18 @@ func buildGolden(ctx context.Context, env cli.Env, args []string) error {
 		return fmt.Errorf("--memory: %w", err)
 	}
 
+	// A BROWSER GOLDEN IS NO REPOSITORY'S, refused before anything is read.
+	if *browser && *scope != "" {
+		return errors.New("--scope names a repository, and a browser golden is no repository's")
+	}
+
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
 		return err
 	}
 
 	if *browser {
-		return buildBrowserGolden(ctx, env, cfg, *scope, *image, *vcpu, mem, operatorName(*by))
+		return buildBrowserGolden(ctx, env, cfg, *image, *vcpu, mem, operatorName(*by))
 	}
 
 	var block *config.WorkspacesConfig
@@ -466,13 +471,9 @@ func buildGolden(ctx context.Context, env cli.Env, args []string) error {
 
 // buildBrowserGolden records a browser golden's build (#1022): an image server.browsers
 // names, at a shape within it, and no repository.
-func buildBrowserGolden(ctx context.Context, env cli.Env, cfg *config.Config, scope, image string, vcpu int,
+func buildBrowserGolden(ctx context.Context, env cli.Env, cfg *config.Config, image string, vcpu int,
 	mem config.ByteSize, by string,
 ) error {
-	if scope != "" {
-		return errors.New("--scope names a repository, and a browser golden is no repository's")
-	}
-
 	var block *config.BrowsersConfig
 	if cfg.Server != nil {
 		block = cfg.Server.Browsers

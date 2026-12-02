@@ -43,9 +43,9 @@ const (
 	DefaultBrowserStartTimeout   = 3 * time.Minute
 )
 
-// minBrowserTimeout is the least any browser session timeout may be: less ends a
-// session before a start could be proved.
-const minBrowserTimeout = 30 * time.Second
+// MinBrowserTimeout is the least any browser session timeout may be, configured or
+// asked: less ends a session before a start could be proved.
+const MinBrowserTimeout = 30 * time.Second
 
 // BrowserTimeouts are the timeouts in force.
 type BrowserTimeouts struct {
@@ -143,9 +143,9 @@ func (c *Config) validateBrowsers() []error {
 		switch {
 		case err != nil:
 			errs = append(errs, fmt.Errorf("server.browsers.%s %q is not a Go duration such as 5m", f.key, f.raw))
-		case d < minBrowserTimeout:
+		case d < MinBrowserTimeout:
 			errs = append(errs, fmt.Errorf("server.browsers.%s %s is under %s, which would end a session before "+
-				"its start could be proved", f.key, d, minBrowserTimeout))
+				"its start could be proved", f.key, d, MinBrowserTimeout))
 		default:
 			parsed[f.key] = d
 		}

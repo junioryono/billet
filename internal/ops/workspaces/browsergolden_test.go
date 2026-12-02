@@ -19,22 +19,37 @@ func TestABrowserGoldenIsAskedOnlyAsOne(t *testing.T) {
 	}}}
 
 	for name, tc := range map[string]struct {
-		cfg          *config.Config
-		scope, image string
-		vcpu         int
-		want         string
+		cfg   *config.Config
+		image string
+		vcpu  int
+		want  string
 	}{
-		"a repository":           {cfg, "acme/web", "chrome@verified", 2, "no repository's"},
-		"an image not named":     {cfg, "", "other@verified", 2, "not in server.browsers.golden_images"},
-		"a shape past the bound": {cfg, "", "chrome@verified", 8, "server.browsers.max_vcpu"},
-		"no browsers block":      {&config.Config{}, "", "chrome@verified", 2, "not in server.browsers.golden_images"},
+		"an image not named":     {cfg, "other@verified", 2, "not in server.browsers.golden_images"},
+		"a shape past the bound": {cfg, "chrome@verified", 8, "server.browsers.max_vcpu"},
+		"no browsers block":      {&config.Config{}, "chrome@verified", 2, "not in server.browsers.golden_images"},
 	} {
 		var out bytes.Buffer
 
-		err := buildBrowserGolden(t.Context(), cli.Env{Stdout: &out, Stderr: &out}, tc.cfg, tc.scope, tc.image,
-			tc.vcpu, 4*config.GiB, "operator")
+		err := buildBrowserGolden(t.Context(), cli.Env{Stdout: &out, Stderr: &out}, tc.cfg, tc.image, tc.vcpu,
+			4*config.GiB, "operator")
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: buildBrowserGolden = %v, want a refusal naming %q", name, err, tc.want)
 		}
+	}
+}
+
+// THE COMMAND TAKES --browser AS A BROWSER GOLDEN'S BUILD, and refuses one naming a
+// repository before it reads any configuration.
+func TestTheBuildCommandTakesABrowserGolden(t *testing.T) {
+	t.Parallel()
+
+	var out bytes.Buffer
+
+	err := buildGolden(t.Context(), cli.Env{Stdout: &out, Stderr: &out}, []string{
+		"--browser", "--scope", "acme/web", "--image", "chrome@verified", "--vcpu", "2", "--memory", "4GiB",
+		"--config", "/nonexistent/billet.yaml",
+	})
+	if err == nil || !strings.Contains(err.Error(), "no repository's") {
+		t.Errorf("--browser with --scope = %v, want it refused as no repository's", err)
 	}
 }

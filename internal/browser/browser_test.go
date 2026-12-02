@@ -25,6 +25,12 @@ func TestATimeoutAsksForTheReleaseItIsFor(t *testing.T) {
 		{"idle from its last activity", func(*Session) {}, 6 * time.Minute, ReleaseIdleTimeout},
 		{"idle from its creation when it had none", func(s *Session) { s.LastActivity = time.Time{} },
 			5 * time.Minute, ReleaseIdleTimeout},
+		// FROM ITS LAST ACTIVITY, NOT ITS CREATION: five minutes after creation, but only
+		// four and a half after it was last used.
+		{"active a minute in, five and a half minutes after creation", func(*Session) {}, 5*time.Minute + 30*time.Second,
+			""},
+		// AND NOT FROM THE ZERO TIME when it had none.
+		{"no activity yet, four minutes in", func(s *Session) { s.LastActivity = time.Time{} }, 4 * time.Minute, ""},
 		{"past its deadline", func(s *Session) { s.LastActivity = created.Add(59 * time.Minute) }, time.Hour,
 			ReleaseAbsoluteTimeout},
 		{"starting past its bound", func(s *Session) { s.State = StateStarting }, 2 * time.Minute,

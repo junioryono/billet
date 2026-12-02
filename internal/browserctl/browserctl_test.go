@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -36,36 +37,68 @@ type fakeWire struct {
 	mu      sync.Mutex
 	asked   []nodeapi.CommandKind
 	bodies  []nodeapi.WorkspaceCommand
+	fences  []nodeplane.WorkspaceDispatch
+	nodes   []string
 	answer  map[nodeapi.CommandKind]func(nodeapi.WorkspaceCommand) nodeapi.CommandResult
 	offline bool
+	// held is the hosts whose commands wait until their channel closes.
+	held map[string]chan struct{}
 }
 
 func (w *fakeWire) WorkspaceTargetOf(name string) (nodeplane.WorkspaceTarget, bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	if w.offline || name != host {
+	if w.offline || (name != host && !slices.Contains(w.nodes, name)) {
 		return nodeplane.WorkspaceTarget{}, false
 	}
 
-	return nodeplane.WorkspaceTarget{Node: host, Incarnation: holder, Wire: nodeapi.Version,
+	return nodeplane.WorkspaceTarget{Node: name, Incarnation: holder, Wire: nodeapi.Version,
 		Provider: config.ProviderFirecracker}, true
 }
 
-func (w *fakeWire) WorkspaceCommand(_ context.Context, _ string, kind nodeapi.CommandKind,
-	body nodeapi.WorkspaceCommand, _ nodeplane.WorkspaceDispatch,
+func (w *fakeWire) WorkspaceCommand(ctx context.Context, node string, kind nodeapi.CommandKind,
+	body nodeapi.WorkspaceCommand, fence nodeplane.WorkspaceDispatch,
 ) (nodeapi.CommandResult, string, error) {
+	w.mu.Lock()
+	held := w.held[node]
+	w.mu.Unlock()
+
+	// A HELD HOST ANSWERS NOTHING until it is let go, as a host whose loop is busy.
+	if held != nil {
+		select {
+		case <-held:
+		case <-ctx.Done():
+			return nodeapi.CommandResult{}, "", ctx.Err()
+		}
+	}
+
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
 	w.asked = append(w.asked, kind)
 	w.bodies = append(w.bodies, body)
+	w.fences = append(w.fences, fence)
 
 	if answer, ok := w.answer[kind]; ok {
 		return answer(body), holder, nil
 	}
 
 	return nodeapi.CommandResult{OK: true, Workspace: &nodeapi.WorkspaceResult{}}, holder, nil
+}
+
+// lastOf is the body and fence of the last command of kind.
+func (w *fakeWire) lastOf(kind nodeapi.CommandKind) (nodeapi.WorkspaceCommand, nodeplane.WorkspaceDispatch, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	for i := len(w.asked) - 1; i >= 0; i-- {
+		if w.asked[i] == kind {
+			return w.bodies[i], w.fences[i], true
+		}
+	}
+
+	return nodeapi.WorkspaceCommand{}, nodeplane.WorkspaceDispatch{}, false
 }
 
 func (w *fakeWire) count(kind nodeapi.CommandKind) int {
@@ -97,12 +130,14 @@ func stoppedNow(nodeapi.WorkspaceCommand) nodeapi.CommandResult {
 }
 
 type harness struct {
-	a    *alloc.Allocator
-	wire *fakeWire
-	c    *Controller
-	app  alloc.Application
-	now  time.Time
-	mu   sync.Mutex
+	// golden is the published browser golden.
+	golden string
+	a      *alloc.Allocator
+	wire   *fakeWire
+	c      *Controller
+	app    alloc.Application
+	now    time.Time
+	mu     sync.Mutex
 }
 
 func (h *harness) clock() time.Time {
@@ -119,10 +154,17 @@ func (h *harness) advance(d time.Duration) {
 	h.now = h.now.Add(d)
 }
 
-// newHarness is a ledger with one host that runs browser sessions, a published browser
+// newHarness is newHarnessWith the allocator's own placement.
+func newHarness(t *testing.T) *harness {
+	t.Helper()
+
+	return newHarnessWith(t)
+}
+
+// newHarnessWith is a ledger with one host that runs browser sessions, a published browser
 // golden it holds the fingerprint of, an application, and a controller over a fake wire
 // under a clock the test moves.
-func newHarness(t *testing.T) *harness {
+func newHarnessWith(t *testing.T, opts ...alloc.Option) *harness {
 	t.Helper()
 
 	h := &harness{now: time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC), wire: &fakeWire{answer: map[nodeapi.CommandKind]func(nodeapi.WorkspaceCommand) nodeapi.CommandResult{
@@ -140,7 +182,8 @@ func newHarness(t *testing.T) *harness {
 
 	t.Cleanup(func() { _ = db.Close() })
 
-	a, err := alloc.New(db, alloc.Limits{MaxVCPU: 8, MaxMemory: 16 * config.GiB}, nil, alloc.WithClock(h.clock))
+	a, err := alloc.New(db, alloc.Limits{MaxVCPU: 16, MaxMemory: 32 * config.GiB}, nil,
+		append([]alloc.Option{alloc.WithClock(h.clock)}, opts...)...)
 	if err != nil {
 		t.Fatalf("alloc.New: %v", err)
 	}
@@ -207,6 +250,8 @@ func newHarness(t *testing.T) *harness {
 		t.Fatalf("publish the browser golden: %v", err)
 	}
 
+	h.golden = g.ID
+
 	h.app, err = a.CreateApplication(t.Context(), alloc.NewApplication{Name: "app",
 		Owner:    alloc.ApplicationOwner{ID: 4242, Login: "acme", Type: "Organization"},
 		Quotas:   application.Quotas{Contexts: 1, ConcurrentSessions: 3, SessionsPerMinute: 30},
@@ -230,11 +275,22 @@ func (h *harness) session(t *testing.T, id string) browser.Session {
 	return s
 }
 
-func (h *harness) pass(t *testing.T) {
+// pass is one pass and every worker it started, answering what any of them met.
+func (h *harness) passed(t *testing.T) error {
 	t.Helper()
 
 	if err := h.c.Pass(t.Context()); err != nil {
-		t.Fatalf("Pass: %v", err)
+		return err
+	}
+
+	return h.c.Wait()
+}
+
+func (h *harness) pass(t *testing.T) {
+	t.Helper()
+
+	if err := h.passed(t); err != nil {
+		t.Fatalf("a pass: %v", err)
 	}
 }
 
@@ -280,6 +336,13 @@ func TestASessionRunsAndEndsOnItsComputesProof(t *testing.T) {
 
 	if h.wire.count(nodeapi.CommandWorkspaceDestroy) != 1 {
 		t.Errorf("the host was asked to destroy %d times, want once", h.wire.count(nodeapi.CommandWorkspaceDestroy))
+	}
+
+	// A SESSION'S VMM IS DESTROYED ONLY BY A PROCESS THAT KNOWS ONE.
+	destroy, fence, _ := h.wire.lastOf(nodeapi.CommandWorkspaceDestroy)
+	if destroy.Compute != got.ComputeID || fence.MinWire != nodeapi.VersionBrowserSessions {
+		t.Errorf("the destroy named %s at wire %d, want %s at %d", destroy.Compute, fence.MinWire, got.ComputeID,
+			nodeapi.VersionBrowserSessions)
 	}
 }
 
@@ -329,10 +392,16 @@ func TestATimeoutAsksForTheRelease(t *testing.T) {
 		started bool
 		wait    time.Duration
 		want    browser.ReleaseReason
+		// ended is the state the session ends in: released when it ran, failed when it
+		// never did.
+		ended browser.State
 	}{
-		"idle":          {true, config.DefaultBrowserIdleTimeout + time.Second, browser.ReleaseIdleTimeout},
-		"past its life": {true, config.DefaultBrowserLifetime + time.Second, browser.ReleaseAbsoluteTimeout},
-		"never started": {false, config.DefaultBrowserStartTimeout + time.Second, browser.ReleaseFailedStart},
+		"idle": {true, config.DefaultBrowserIdleTimeout + time.Second, browser.ReleaseIdleTimeout,
+			browser.StateReleased},
+		"past its life": {true, config.DefaultBrowserLifetime + time.Second, browser.ReleaseAbsoluteTimeout,
+			browser.StateReleased},
+		"never started": {false, config.DefaultBrowserStartTimeout + time.Second, browser.ReleaseFailedStart,
+			browser.StateFailed},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -352,25 +421,11 @@ func TestATimeoutAsksForTheRelease(t *testing.T) {
 			}
 
 			// A START THAT NEVER ANSWERS IS A PASS THAT SAYS SO; one that started is not.
-			if err := h.c.Pass(t.Context()); (err != nil) == tc.started {
+			if err := h.passed(t); (err != nil) == tc.started {
 				t.Fatalf("the first pass answered %v, for a start that answered %t", err, tc.started)
 			}
 
-			if tc.started {
-				// KEPT ACTIVE until the idle case's own wait, so only the timeout under test is due.
-				if err := h.a.RecordBrowserActivity(t.Context(), s.ID, h.clock()); err != nil {
-					t.Fatalf("RecordBrowserActivity: %v", err)
-				}
-			}
-
 			h.advance(tc.wait)
-
-			if tc.want == browser.ReleaseAbsoluteTimeout {
-				// ACTIVE TO THE END, so the deadline is what asks.
-				if err := h.a.RecordBrowserActivity(t.Context(), s.ID, h.clock().Add(-time.Second)); err != nil {
-					t.Fatalf("RecordBrowserActivity: %v", err)
-				}
-			}
 
 			h.pass(t)
 
@@ -380,9 +435,9 @@ func TestATimeoutAsksForTheRelease(t *testing.T) {
 					got.Reason, got.RequestedBy, tc.want)
 			}
 
-			if !got.State.Terminal() || h.wire.count(nodeapi.CommandWorkspaceDestroy) == 0 {
-				t.Errorf("the timed-out session reads %s after %d destroys; want it stopped and ended on the "+
-					"host's proof", got.State, h.wire.count(nodeapi.CommandWorkspaceDestroy))
+			if got.State != tc.ended || h.wire.count(nodeapi.CommandWorkspaceDestroy) == 0 {
+				t.Errorf("the timed-out session reads %s after %d destroys; want %s, stopped and ended on the "+
+					"host's proof", got.State, h.wire.count(nodeapi.CommandWorkspaceDestroy), tc.ended)
 			}
 		})
 	}
@@ -468,11 +523,11 @@ func TestAStartRecordedRunningIsAskedForItsAnswerAgain(t *testing.T) {
 		t.Errorf("a start asked again reads %+v, want running with its launch", got)
 	}
 
-	h.wire.mu.Lock()
-	defer h.wire.mu.Unlock()
-
-	if len(h.wire.bodies) == 0 || h.wire.bodies[len(h.wire.bodies)-1].Browser.Identity != s.Asked {
-		t.Error("the start asked again did not send the session's own identity")
+	again, fence, ok := h.wire.lastOf(nodeapi.CommandBrowserLaunch)
+	if !ok || again.Browser == nil || again.Browser.Identity != s.Asked || again.Compute != s.ComputeID ||
+		fence.Provider != config.ProviderFirecracker {
+		t.Errorf("the start asked again sent %+v fenced %+v, want the session's own identity, its compute and "+
+			"its backend", again.Browser, fence)
 	}
 }
 
@@ -510,13 +565,24 @@ func TestAnIdentityIsCheckedBeforeAnythingIsRecorded(t *testing.T) {
 	}
 
 	if _, err := h.c.Start(t.Context(), StartRequest{ApplicationID: h.app.ID, Identity: raw}); !errors.Is(err,
-		alloc.ErrBrowserRefused) {
-		t.Errorf("a start naming a guest's field = %v, want ErrBrowserRefused", err)
+		alloc.ErrBrowserRefused) || !strings.Contains(err.Error(), "cpus") {
+		t.Errorf("a start naming a guest's field = %v, want ErrBrowserRefused naming cpus", err)
 	}
 
 	if _, err := h.c.Start(t.Context(), StartRequest{ApplicationID: h.app.ID, IdleTimeout: 48 * time.Hour}); !errors.Is(
 		err, alloc.ErrBrowserRefused) {
 		t.Errorf("a start past the idle ceiling = %v, want ErrBrowserRefused", err)
+	}
+
+	// AND BELOW THE CONFIGURATION'S FLOOR, which would end it before its start was proved.
+	if _, err := h.c.Start(t.Context(), StartRequest{ApplicationID: h.app.ID, Lifetime: 10 * time.Second}); !errors.Is(
+		err, alloc.ErrBrowserRefused) {
+		t.Errorf("a start of a 10s lifetime = %v, want ErrBrowserRefused", err)
+	}
+
+	// NOTHING A REFUSAL ASKED WAS RECORDED: the one session is the one admitted.
+	if open, err := h.a.OpenBrowserSessions(t.Context()); err != nil || len(open) != 1 {
+		t.Errorf("after the refusals %d sessions are open (%v), want the one admitted", len(open), err)
 	}
 
 	unconfigured, err := NewRequests(h.a, nil)
@@ -551,5 +617,290 @@ func TestAnUnreachableHostIsAskedNothing(t *testing.T) {
 
 	if got := h.session(t, s.ID); got.State != browser.StateStarting {
 		t.Errorf("a session on an unreachable host reads %s, want starting", got.State)
+	}
+}
+
+// addHost registers another host on the same store, holding the golden and its
+// fingerprint, that the wire reaches.
+func (h *harness) addHost(t *testing.T, name string) {
+	t.Helper()
+
+	epoch, err := h.a.RegisterNode(t.Context(), alloc.NodeRegistration{
+		Name: name, Provider: config.ProviderFirecracker, VCPU: 8, Memory: 16 * config.GiB, WireMin: 12,
+		WireMax: nodeapi.Version, WireVersion: nodeapi.Version, RunsBrowsers: true, GoldenStore: store,
+	})
+	if err == nil {
+		err = h.a.RecordNodeFingerprint(t.Context(), name, epoch, image, fingerprint)
+	}
+
+	if err == nil {
+		err = h.a.MarkGoldenCopy(t.Context(), h.golden, name, workspace.CopyPresent)
+	}
+
+	if err != nil {
+		t.Fatalf("add host %s: %v", name, err)
+	}
+
+	h.wire.mu.Lock()
+	h.wire.nodes = append(h.wire.nodes, name)
+	h.wire.mu.Unlock()
+}
+
+// A HOST THAT DOES NOT ANSWER HOLDS UP ONLY ITS OWN SESSIONS: another host's session
+// starts while it is held, a later pass hands the held host nothing more, and the held
+// host's start finishes once it answers.
+func TestASlowHostHoldsUpOnlyItsOwnSessions(t *testing.T) {
+	t.Parallel()
+
+	h := newHarnessWith(t, alloc.WithPlacement(config.PlacementSpread))
+
+	held := make(chan struct{})
+
+	h.wire.mu.Lock()
+	h.wire.held = map[string]chan struct{}{host: held}
+	h.wire.mu.Unlock()
+
+	first, err := h.c.Start(t.Context(), StartRequest{ApplicationID: h.app.ID})
+	if err != nil {
+		t.Fatalf("Start on the held host: %v", err)
+	}
+
+	h.addHost(t, "browser-host-2")
+
+	second, err := h.c.Start(t.Context(), StartRequest{ApplicationID: h.app.ID})
+	if err != nil {
+		t.Fatalf("Start on the other host: %v", err)
+	}
+
+	if cmp, err := h.a.WorkspaceCompute(t.Context(), second.ComputeID); err != nil || cmp.Node != "browser-host-2" {
+		t.Fatalf("the second session was placed on %s (%v), want the other host", cmp.Node, err)
+	}
+
+	if err := h.c.Pass(t.Context()); err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+
+	// A FAILURE GUARD, never the condition: the other host's start is asked at once.
+	deadline := time.Now().Add(10 * time.Second)
+	for h.session(t, second.ID).State != browser.StateRunning {
+		if time.Now().After(deadline) {
+			t.Fatal("the other host's session did not start while the first host was held")
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if got := h.session(t, first.ID).State; got != browser.StateStarting {
+		t.Fatalf("the held host's session reads %s, want starting", got)
+	}
+
+	// A LATER PASS LEAVES THE HELD HOST TO ITS WORKER: it is asked nothing more.
+	if err := h.c.Pass(t.Context()); err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+
+	close(held)
+
+	if err := h.c.Wait(); err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+
+	if n := h.wire.count(nodeapi.CommandBrowserLaunch); n != 2 {
+		t.Errorf("%d launches were asked, want one a host: a busy host was handed its session again", n)
+	}
+
+	if got := h.session(t, first.ID).State; got != browser.StateRunning {
+		t.Errorf("the held host's session reads %s once it answered, want running", got)
+	}
+}
+
+// A SESSION STARTS FROM THE NEWEST GOLDEN THAT CAN BE PLACED: one published since, whose
+// fingerprint no host has, is passed over for the older one a host can restore.
+func TestASessionFallsBackToAGoldenThatCanBePlaced(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.advance(time.Minute)
+
+	g, err := h.c.BuildGolden(t.Context(), image, 2, 4*config.GiB, "test")
+	if err != nil {
+		t.Fatalf("BuildGolden: %v", err)
+	}
+
+	b, err := h.a.WorkspaceCompute(t.Context(), g.BuilderCompute)
+	if err != nil {
+		t.Fatalf("WorkspaceCompute: %v", err)
+	}
+
+	next, err := h.a.MarkComputeLaunching(t.Context(), b.ID, b.Epoch, holder)
+	if err == nil {
+		next, err = h.a.MarkComputeRunning(t.Context(), b.ID, next)
+	}
+
+	// A FINGERPRINT NO HOST HAS.
+	if err == nil {
+		err = h.a.RecordGoldenEvidence(t.Context(), b.ID, next, holder, deployment, workspace.GoldenEvidence{
+			Deployment: deployment, Builder: b.ID, Scope: g.Scope, Disk: "golden@g2", Fingerprint: "sha256:other",
+			Record: "sha256:r", State: "sha256:s", Memory: "sha256:m",
+		})
+	}
+
+	if err == nil {
+		err = h.a.MarkComputeGone(t.Context(), b.ID, next, workspace.ProofTeardownStopped, "")
+	}
+
+	if err == nil {
+		err = h.a.PublishGolden(t.Context(), g.ID)
+	}
+
+	if err != nil {
+		t.Fatalf("publish the newer golden: %v", err)
+	}
+
+	s, err := h.c.Start(t.Context(), StartRequest{ApplicationID: h.app.ID})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	if s.GoldenID != h.golden {
+		t.Errorf("the session starts from golden %s, want the older %s a host can restore", s.GoldenID, h.golden)
+	}
+}
+
+// ACTIVITY MOVES THE IDLE TIMEOUT: a session used four minutes in is not idle five
+// minutes after it started, and is once five minutes pass without use.
+func TestActivityMovesTheIdleTimeout(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+
+	s, err := h.c.Start(t.Context(), StartRequest{ApplicationID: h.app.ID})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	h.pass(t)
+
+	h.advance(4 * time.Minute)
+
+	if err := h.a.RecordBrowserActivity(t.Context(), s.ID, h.clock()); err != nil {
+		t.Fatalf("RecordBrowserActivity: %v", err)
+	}
+
+	h.advance(config.DefaultBrowserIdleTimeout - 4*time.Minute + time.Second)
+	h.pass(t)
+
+	if got := h.session(t, s.ID); got.Request != browser.RequestNone {
+		t.Fatalf("a session used a minute ago has its release asked for %q", got.Reason)
+	}
+
+	h.advance(4 * time.Minute)
+	h.pass(t)
+
+	if got := h.session(t, s.ID); got.Reason != browser.ReleaseIdleTimeout {
+		t.Errorf("a session unused for its idle timeout reads %q, want idle_timeout", got.Reason)
+	}
+}
+
+// A HOST THAT RESTARTED UNDER A SESSION, FINDING NO VMM FOR IT TWICE ACROSS THE GRACE,
+// PROVES IT GONE: the compute is recorded gone on that absence, and the session ends.
+func TestASessionWhoseVMMVanishedEnds(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+
+	s, err := h.c.Start(t.Context(), StartRequest{ApplicationID: h.app.ID})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	h.pass(t)
+
+	h.wire.mu.Lock()
+	h.wire.answer[nodeapi.CommandWorkspaceFind] = func(nodeapi.WorkspaceCommand) nodeapi.CommandResult {
+		return nodeapi.CommandResult{OK: true, Workspace: &nodeapi.WorkspaceResult{}}
+	}
+	h.wire.mu.Unlock()
+
+	// ONE ABSENCE PROVES NOTHING.
+	h.advance(time.Minute)
+	h.pass(t)
+
+	if got := h.session(t, s.ID); got.State != browser.StateRunning {
+		t.Fatalf("after one absence the session reads %s, want running", got.State)
+	}
+
+	// THE SECOND, ACROSS THE GRACE, IS THE PROOF.
+	h.advance(3 * time.Minute)
+	h.pass(t)
+
+	got := h.session(t, s.ID)
+
+	cmp, err := h.a.WorkspaceCompute(t.Context(), got.ComputeID)
+	if err != nil {
+		t.Fatalf("WorkspaceCompute: %v", err)
+	}
+
+	if got.State != browser.StateReleased || cmp.GoneProof != workspace.ProofInventoryAbsent {
+		t.Errorf("a session whose VMM vanished reads %s with its compute %s (%s), want released on the absence",
+			got.State, cmp.Phase, cmp.GoneProof)
+	}
+}
+
+// A SESSION STARTS ONLY FROM A BROWSER GOLDEN OF AN IMAGE SERVER.BROWSERS NAMES: a
+// repository's golden of the same image is never one, and with none published a start
+// says so.
+func TestASessionStartsOnlyFromAConfiguredBrowserGolden(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+
+	// A REPOSITORY'S GOLDEN OF THE SAME IMAGE, published after the browser golden.
+	h.advance(time.Minute)
+
+	g, b, err := h.a.RequestGoldenBuild(t.Context(), alloc.GoldenBuildRequest{
+		Scope: "acme/web", RepositoryID: 77, Image: image, VCPU: 2, Memory: 4 * config.GiB, RequestedBy: "test",
+	})
+	if err != nil {
+		t.Fatalf("RequestGoldenBuild: %v", err)
+	}
+
+	next, err := h.a.MarkComputeLaunching(t.Context(), b.ID, b.Epoch, holder)
+	if err == nil {
+		next, err = h.a.MarkComputeRunning(t.Context(), b.ID, next)
+	}
+
+	if err == nil {
+		err = h.a.RecordGoldenEvidence(t.Context(), b.ID, next, holder, deployment, workspace.GoldenEvidence{
+			Deployment: deployment, Builder: b.ID, Scope: g.Scope, Disk: "golden@r1", Fingerprint: fingerprint,
+			Record: "sha256:r", State: "sha256:s", Memory: "sha256:m",
+		})
+	}
+
+	if err == nil {
+		err = h.a.MarkComputeGone(t.Context(), b.ID, next, workspace.ProofTeardownStopped, "")
+	}
+
+	if err == nil {
+		err = h.a.PublishGolden(t.Context(), g.ID)
+	}
+
+	if err != nil {
+		t.Fatalf("publish the repository's golden: %v", err)
+	}
+
+	s, err := h.c.Start(t.Context(), StartRequest{ApplicationID: h.app.ID})
+	if err != nil || s.GoldenID != h.golden {
+		t.Errorf("the session starts from golden %s (%v), want the browser golden %s", s.GoldenID, err, h.golden)
+	}
+
+	// AN IMAGE NO LONGER NAMED: no golden a session may start from.
+	other, err := NewRequests(h.a, &config.BrowsersConfig{GoldenImages: []string{"other@verified"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := other.Start(t.Context(), StartRequest{ApplicationID: h.app.ID}); !errors.Is(err, ErrNoGolden) {
+		t.Errorf("a start with no configured image's golden = %v, want ErrNoGolden", err)
 	}
 }

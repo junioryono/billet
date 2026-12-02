@@ -677,7 +677,7 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 			return err
 		}
 	} else {
-		delete(c.absentSince, cmp.ID)
+		c.ForgetAbsence(cmp.ID)
 	}
 
 	switch {

@@ -339,7 +339,14 @@ func TestTheRateQuotaCountsTheLastMinute(t *testing.T) {
 		t.Fatalf("a third start in the minute = %v, want the rate quota with 40s to wait", err)
 	}
 
-	now = now.Add(41 * time.Second)
+	// THE WHOLE MINUTE: at 59s the oldest is still in it.
+	now = now.Add(39 * time.Second)
+
+	if _, _, err := a.CreateBrowserSession(t.Context(), aSessionRequest(app, g)); !errors.As(err, &exceeded) {
+		t.Fatalf("a third start 59s after the first = %v, want the rate quota", err)
+	}
+
+	now = now.Add(2 * time.Second)
 
 	if _, _, err := a.CreateBrowserSession(t.Context(), aSessionRequest(app, g)); err != nil {
 		t.Errorf("a start after the oldest left the minute = %v, want it admitted", err)
@@ -422,6 +429,18 @@ func TestASessionIsPlacedOnlyWhereItCanRun(t *testing.T) {
 		if _, _, err := a.CreateBrowserSession(t.Context(), aSessionRequest(app, g)); !errors.Is(err,
 			ErrNoCapacity) {
 			t.Errorf("a session on a host below the wire = %v, want ErrNoCapacity", err)
+		}
+
+		// WHAT IT SAID IS RECORDED AS NOTHING: a claim from below the wire runs no session.
+		nodes, err := a.WorkspaceNodes(t.Context())
+		if err != nil {
+			t.Fatalf("WorkspaceNodes: %v", err)
+		}
+
+		for _, n := range nodes {
+			if n.Name == wsHost && n.Browsers {
+				t.Error("a host registered below the wire is recorded as running browser sessions")
+			}
 		}
 	})
 

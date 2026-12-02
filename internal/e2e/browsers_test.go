@@ -334,8 +334,16 @@ func TestABrowserSessionRunsAndIsChargedUntilItsVMMIsGone(t *testing.T) {
 		t.Errorf("the running session's identity reads %q (%v)", sess.Identity, err)
 	}
 
-	if e := engines.of(sess.ID); e == nil || e.started != 1 || !e.learned {
-		t.Errorf("the session's engine was started %v, want once, learning", e)
+	if e := engines.of(sess.ID); e == nil {
+		t.Error("the session's engine was never reached")
+	} else {
+		e.mu.Lock()
+		started, learned := e.started, e.learned
+		e.mu.Unlock()
+
+		if started != 1 || !learned {
+			t.Errorf("the session's engine was started %d times, learning %t; want once, learning", started, learned)
+		}
 	}
 
 	if !listed(t, s.provider, name) {
@@ -405,6 +413,8 @@ func TestAnIdleSessionIsReleasedOnlyOnItsVMMsProof(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 
+	before := usedVCPU(t, s)
+
 	sess = awaitSession(t, s, sess.ID, sessions.StateRunning)
 
 	// THE HOST'S TEARDOWNS HELD, so the release asked is seen before it is proved.
@@ -414,7 +424,17 @@ func TestAnIdleSessionIsReleasedOnlyOnItsVMMsProof(t *testing.T) {
 	now = now.Add(config.DefaultBrowserIdleTimeout + time.Second)
 	mu.Unlock()
 
-	<-entered
+	select {
+	case <-entered:
+	case <-time.After(30 * time.Second):
+		release()
+		t.Fatal("the idle session's VMM was never asked to stop")
+	}
+
+	// ASKED IS NOT ENDED: the charge holds while the teardown is unproved.
+	if got := usedVCPU(t, s); got != before {
+		t.Errorf("an idle session whose teardown is held charges %d vCPU, want the %d it held", got, before)
+	}
 
 	asked, err := s.alloc.BrowserSession(t.Context(), sess.ID)
 	if err != nil {
@@ -430,5 +450,9 @@ func TestAnIdleSessionIsReleasedOnlyOnItsVMMsProof(t *testing.T) {
 
 	if got := awaitSession(t, s, sess.ID, sessions.StateReleased); got.Reason != sessions.ReleaseIdleTimeout {
 		t.Errorf("the idle session was released for %q", got.Reason)
+	}
+
+	if got := usedVCPU(t, s); got != before-workspaceVCPU {
+		t.Errorf("after its VMM's proof the deployment charges %d vCPU, want %d", got, before-workspaceVCPU)
 	}
 }

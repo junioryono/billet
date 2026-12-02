@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -158,13 +159,16 @@ func (r *Requests) Start(ctx context.Context, req StartRequest) (browser.Session
 		lifetime = t.Lifetime
 	}
 
+	// THE CONFIGURATION'S FLOOR, for what a request asks too: less would end a session
+	// before its start could be proved, and spend its application's rate for nothing.
 	switch {
-	case idle < time.Second || idle > t.MaxIdle:
-		return browser.Session{}, fmt.Errorf("%w: an idle timeout of %s is outside 1s to %s, "+
-			"server.browsers.max_idle_timeout", alloc.ErrBrowserRefused, idle, t.MaxIdle)
-	case lifetime < time.Second || lifetime > t.MaxLifetime:
-		return browser.Session{}, fmt.Errorf("%w: a lifetime of %s is outside 1s to %s, "+
-			"server.browsers.max_lifetime", alloc.ErrBrowserRefused, lifetime, t.MaxLifetime)
+	case idle < config.MinBrowserTimeout || idle > t.MaxIdle:
+		return browser.Session{}, fmt.Errorf("%w: an idle timeout of %s is outside %s to %s, "+
+			"server.browsers.max_idle_timeout", alloc.ErrBrowserRefused, idle, config.MinBrowserTimeout, t.MaxIdle)
+	case lifetime < config.MinBrowserTimeout || lifetime > t.MaxLifetime:
+		return browser.Session{}, fmt.Errorf("%w: a lifetime of %s is outside %s to %s, "+
+			"server.browsers.max_lifetime", alloc.ErrBrowserRefused, lifetime, config.MinBrowserTimeout,
+			t.MaxLifetime)
 	}
 
 	asked, err := askedIdentity(req.Identity)
@@ -172,17 +176,28 @@ func (r *Requests) Start(ctx context.Context, req StartRequest) (browser.Session
 		return browser.Session{}, err
 	}
 
-	golden, err := r.newestGolden(ctx)
+	goldens, err := r.browserGoldens(ctx)
 	if err != nil {
 		return browser.Session{}, err
 	}
 
-	// EPHEMERAL SESSIONS LEARN (#1022): nothing kept pins the guest's own fields, so the
-	// engine reads them from its page and answers them, labelled as the guest's report.
-	s, _, err := r.alloc.CreateBrowserSession(ctx, alloc.BrowserSessionRequest{
-		ApplicationID: req.ApplicationID, KeyID: req.KeyID, Interactive: req.Interactive, GoldenID: golden,
-		Asked: asked, Learn: true, IdleTimeout: idle, Lifetime: lifetime, StartWithin: t.Start,
-	})
+	// THE NEWEST GOLDEN THAT CAN BE PLACED: one just published may not yet have a host's
+	// fingerprint, or may be on a store no host that runs sessions shares, while an older
+	// one can start now.
+	var s browser.Session
+
+	for _, golden := range goldens {
+		// EPHEMERAL SESSIONS LEARN (#1022): nothing kept pins the guest's own fields, so the
+		// engine reads them from its page and answers them, labelled as the guest's report.
+		s, _, err = r.alloc.CreateBrowserSession(ctx, alloc.BrowserSessionRequest{
+			ApplicationID: req.ApplicationID, KeyID: req.KeyID, Interactive: req.Interactive, GoldenID: golden,
+			Asked: asked, Learn: true, IdleTimeout: idle, Lifetime: lifetime, StartWithin: t.Start,
+		})
+		if !errors.Is(err, alloc.ErrNoCapacity) {
+			break
+		}
+	}
+
 	if err != nil {
 		return browser.Session{}, err
 	}
@@ -220,32 +235,32 @@ func askedIdentity(raw []byte) (string, error) {
 	return string(encoded), nil
 }
 
-// newestGolden is the newest published browser golden of an image server.browsers
-// still names.
-func (r *Requests) newestGolden(ctx context.Context) (string, error) {
+// browserGoldens is every published browser golden of an image server.browsers still
+// names, newest first.
+func (r *Requests) browserGoldens(ctx context.Context) ([]string, error) {
 	goldens, err := r.alloc.PublishedGoldens(ctx)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 
-	best := -1
+	goldens = slices.DeleteFunc(goldens, func(g workspace.Golden) bool {
+		return g.Kind != workspace.GoldenBrowser || !r.cfg.AllowsGoldenImage(g.Image)
+	})
 
+	if len(goldens) == 0 {
+		return nil, ErrNoGolden
+	}
+
+	slices.SortStableFunc(goldens, func(a, b workspace.Golden) int {
+		return strings.Compare(b.PublishedAt, a.PublishedAt)
+	})
+
+	ids := make([]string, 0, len(goldens))
 	for i := range goldens {
-		g := &goldens[i]
-		if g.Kind != workspace.GoldenBrowser || !r.cfg.AllowsGoldenImage(g.Image) {
-			continue
-		}
-
-		if best < 0 || g.PublishedAt > goldens[best].PublishedAt {
-			best = i
-		}
+		ids = append(ids, goldens[i].ID)
 	}
 
-	if best < 0 {
-		return "", ErrNoGolden
-	}
-
-	return goldens[best].ID, nil
+	return ids, nil
 }
 
 // Release records that a session's release was asked, and wakes the controller to
@@ -306,6 +321,14 @@ type Controller struct {
 	wire  workspacectl.Wire
 	log   *slog.Logger
 	every time.Duration
+
+	// mu guards busy and failures. busy is the hosts whose worker is still carrying
+	// what a pass gave it, which a later pass leaves to it rather than waiting on it;
+	// failures is what workers met since the last Wait.
+	mu       sync.Mutex
+	busy     map[string]bool
+	failures []error
+	workers  sync.WaitGroup
 }
 
 // New builds the controller. cfg nil is a control plane that starts no session: every
@@ -331,20 +354,27 @@ func New(a *alloc.Allocator, wire workspacectl.Wire, cfg *config.BrowsersConfig,
 
 	return &Controller{
 		Requests: &Requests{alloc: a, cfg: cfg, now: o.now, kick: o.kick}, computes: computes, wire: wire,
-		log: log, every: o.every,
+		log: log, every: o.every, busy: map[string]bool{},
 	}, nil
 }
 
-// Run passes until ctx ends, on its interval and whenever a request wakes it. A pass that
-// fails is logged and the next one runs: every step is asked again until what it waits
-// on is proved.
+// Run passes until ctx ends, on its interval and whenever a request wakes it, and waits
+// for its workers before it returns. A step that fails is logged and asked again on a
+// later pass: every step is asked again until what it waits on is proved.
 func (c *Controller) Run(ctx context.Context) {
 	ticker := time.NewTicker(c.every)
 	defer ticker.Stop()
 
+	defer func() {
+		// WHAT THE WORKERS MET WAS LOGGED AS THEY MET IT; this only waits for them.
+		if err := c.Wait(); err != nil {
+			c.log.Debug("the browser session workers ended", "error", err)
+		}
+	}()
+
 	for {
 		if err := c.Pass(ctx); err != nil && ctx.Err() == nil {
-			c.log.Warn("a browser session pass did not finish; the next one carries on", "error", err)
+			c.log.Warn("a browser session pass could not read what is open; the next one carries on", "error", err)
 		}
 
 		select {
@@ -356,8 +386,11 @@ func (c *Controller) Run(ctx context.Context) {
 	}
 }
 
-// Pass carries every open session one step further, each host's on a worker of its own,
-// and answers every failure it met.
+// Pass reads every open session and hands each host's to a worker of its own, which
+// carries them one step further; it waits for none of them. A host whose worker is still
+// carrying an earlier pass's is left to it, so a host that answers slowly, or not at all,
+// holds up only its own sessions, and never another host's start, release or timeout. It
+// answers what it could not read; what a worker meets is logged and kept for Wait.
 func (c *Controller) Pass(ctx context.Context) error {
 	sessions, err := c.alloc.OpenBrowserSessions(ctx)
 	if err != nil {
@@ -383,10 +416,7 @@ func (c *Controller) Pass(ctx context.Context) error {
 		byNode[cmp.Node] = append(byNode[cmp.Node], sessionAndCompute{s, cmp})
 	}
 
-	var (
-		mu sync.Mutex
-		wg sync.WaitGroup
-	)
+	c.computes.Forget(open)
 
 	nodes := make([]string, 0, len(byNode))
 	for node := range byNode {
@@ -396,25 +426,57 @@ func (c *Controller) Pass(ctx context.Context) error {
 	slices.Sort(nodes)
 
 	for _, node := range nodes {
-		wg.Add(1)
+		c.mu.Lock()
+		if c.busy[node] {
+			c.mu.Unlock()
 
-		go func(work []sessionAndCompute) {
-			defer wg.Done()
+			continue
+		}
 
-			for i := range work {
-				w := &work[i]
-				if err := c.session(ctx, w.s, w.cmp); err != nil {
-					mu.Lock()
-					errs = append(errs, fmt.Errorf("session %s: %w", w.s.ID, err))
-					mu.Unlock()
-				}
-			}
-		}(byNode[node])
+		c.busy[node] = true
+		c.mu.Unlock()
+
+		c.workers.Add(1)
+
+		go c.work(ctx, node, byNode[node])
 	}
 
-	wg.Wait()
+	return errors.Join(errs...)
+}
 
-	c.computes.Forget(open)
+// work carries one host's sessions one step each, and frees the host for the next pass.
+func (c *Controller) work(ctx context.Context, node string, work []sessionAndCompute) {
+	defer c.workers.Done()
+
+	var errs []error
+
+	for i := range work {
+		w := &work[i]
+		if err := c.session(ctx, w.s, w.cmp); err != nil && ctx.Err() == nil {
+			c.log.Warn("a browser session's step did not finish; a later pass asks again", "session", w.s.ID,
+				"node", node, "error", err)
+
+			errs = append(errs, fmt.Errorf("session %s: %w", w.s.ID, err))
+		}
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	delete(c.busy, node)
+	c.failures = append(c.failures, errs...)
+}
+
+// Wait waits for every worker a pass started, and answers what they met since the last
+// Wait.
+func (c *Controller) Wait() error {
+	c.workers.Wait()
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	errs := c.failures
+	c.failures = nil
 
 	return errors.Join(errs...)
 }

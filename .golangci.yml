@@ -455,6 +455,12 @@ linters:
             - "${config-path}/internal/application/**"
           allow:
             - $gostd
+            - github.com/junioryono/billet/internal/application$
+          deny:
+            - pkg: "net"
+              desc: "internal/application is words a ledger writer imports, and reaches no network (#1025)."
+            - pkg: "os/exec"
+              desc: "internal/application is words a ledger writer imports, and runs no program (#1025)."
 
         # A BROWSER SESSION'S WORDS ARE A LEAF (#1022). The ledger writer, the
         # controller that carries a session out and the API that answers it all name
@@ -466,12 +472,12 @@ linters:
             - "${config-path}/internal/browser/**"
           allow:
             - $gostd
-            - github.com/junioryono/billet/internal/application$
+            - github.com/junioryono/billet/internal/browser$
           deny:
             - pkg: "net"
-              desc: "internal/application is words a ledger writer imports, and reaches no network (#1025)."
+              desc: "internal/browser is words a ledger writer imports, and reaches no network (#1022)."
             - pkg: "os/exec"
-              desc: "internal/application is words a ledger writer imports, and runs no program (#1025)."
+              desc: "internal/browser is words a ledger writer imports, and runs no program (#1022)."
 
         # A WORKSPACE SECRET'S WORDS AND RULES ARE A LEAF (#1008). The ledger writer
         # checks a declaration by them, and the guest checks a delivery by the same
@@ -1323,10 +1329,11 @@ linters:
             - github.com/junioryono/billet/internal/guesthold$
 
         # THE BROWSER ENGINE IN A GUEST IS SPOKEN BY THE GUEST AND BY THE NODE THAT DRIVES
-        # IT (#1021), so it carries nothing of either: the standard library, x/sys/unix
-        # for its vsock listener and the processes it waits on, and the two leaves that
-        # open a file without waiting on it and install one durably. Measured at zero
-        # violations when it went in.
+        # IT (#1021), and the control plane checks a session's identity by its own
+        # decoder (#1022), so it carries nothing of any of them: the standard library,
+        # x/sys/unix for its vsock listener and the processes it waits on, and the two
+        # leaves that open a file without waiting on it and install one durably. Measured
+        # at zero violations when it went in.
         guestbrowser:
           list-mode: strict
           files:
