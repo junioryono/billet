@@ -242,8 +242,9 @@ func TestAgentHomeLearnsAGuestsAddressFromItsRecord(t *testing.T) {
 		t.Fatalf("run the script: %v", err)
 	}
 
-	if !strings.Contains(string(out), "@@addr:10.252.0.17@@") || !strings.Contains(string(out), "@@addr:10.252.0.18@@") {
-		t.Errorf("the script did not print a record for each of two addresses: %q", out)
+	if got := addrRecord.FindAllString(string(out), -1); !slices.Equal(got,
+		[]string{"@@addr:10.252.0.17@@", "@@addr:10.252.0.18@@"}) {
+		t.Errorf("the script printed %q for two addresses, not one record of each", got)
 	}
 
 	if addr, ok := parseAddrRecord(string(out)); ok {
@@ -283,6 +284,22 @@ func TestAgentHomeFindsTheTemporariesItLeaves(t *testing.T) {
 	} {
 		if controlTemp.MatchString(name) {
 			t.Errorf("%s is taken for a temporary", name)
+		}
+	}
+}
+
+// A CREDENTIAL'S VALUE THAT CANNOT BE BOUNDED, cut off or nested, is redacted to the end, and
+// nothing of it is kept.
+func TestAgentHomeRedactsACredentialItCannotBound(t *testing.T) {
+	t.Parallel()
+
+	for _, in := range []string{
+		`{"access-token":["opaque-first","label]`,
+		`{"x-api-key":{"inner":{"v":"opaque-first"}}}`,
+		`{"refresh_token":"opaque-first`,
+	} {
+		if got := redactText("before " + in); strings.Contains(got, "opaque-first") || !strings.HasPrefix(got, "before ") {
+			t.Errorf("%s redacted as %s", in, got)
 		}
 	}
 }

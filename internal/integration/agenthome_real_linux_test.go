@@ -119,15 +119,27 @@ func TestRealAgentHomeFromTwoGuests(t *testing.T) {
 
 	// NOT IN THE CONTROL DIRECTORY, whose files the run removes as it begins and serves: judged
 	// before the first clearing, which would otherwise remove the results it then refuses.
-	if filepath.Dir(results) == control {
+	// Its directory's custody is proved first, which refuses a link on the way, and the two
+	// directories are compared as files, so no alias of the control directory passes.
+	if err := onlyRootWrites(filepath.Dir(results)); err != nil {
+		t.Fatalf("BILLET_AGENTHOME_OUT's directory: %v", err)
+	}
+
+	controlInfo, err := os.Stat(control)
+	if err != nil {
+		t.Fatalf("BILLET_AGENTHOME_CONTROL: %v", err)
+	}
+
+	resultsDirInfo, err := os.Stat(filepath.Dir(results))
+	if err != nil {
+		t.Fatalf("BILLET_AGENTHOME_OUT's directory: %v", err)
+	}
+
+	if os.SameFile(controlInfo, resultsDirInfo) {
 		t.Fatalf("BILLET_AGENTHOME_OUT %s is in the control directory", results)
 	}
 
 	clearControl(t, control)
-
-	if err := onlyRootWrites(filepath.Dir(results)); err != nil {
-		t.Fatalf("BILLET_AGENTHOME_OUT's directory: %v", err)
-	}
 
 	// NON-BLOCKING, so a FIFO left at the path fails the open rather than holding it; rootsFile
 	// then refuses anything but a regular file.
@@ -913,14 +925,21 @@ func unshape(ctx context.Context, g *agentHomeGuest) error {
 	// shows none.
 	ingressGone := exec.CommandContext(ctx, "tc", "qdisc", "del", "dev", g.tap, "ingress").Run() == nil
 	if !ingressGone {
+		// A TAP THAT IS GONE TAKES ITS REDIRECT WITH IT, on the kernel's word; any other
+		// failure of the listing proves nothing.
 		out, err := exec.CommandContext(ctx, "tc", "qdisc", "show", "dev", g.tap).CombinedOutput()
-		ingressGone = err == nil && !strings.Contains(string(out), "qdisc ingress")
+		ingressGone = (err == nil && !strings.Contains(string(out), "qdisc ingress")) ||
+			(err != nil && strings.Contains(string(out), "Cannot find device"))
 	}
 
 	// THE IFB IS THIS RUN'S NO LONGER ONCE ITS REMOVAL IS ACKNOWLEDGED, whatever a later
 	// listing shows: a name removed is never removed again, since by then it may be another's.
 	if g.ifbMade && ingressGone && exec.CommandContext(ctx, "ip", "link", "del", g.ifb).Run() == nil {
 		g.ifbMade = false
+	}
+
+	if g.ifbMade && !ingressGone {
+		return fmt.Errorf("%s is kept: the ingress redirect to it on %s could not be proved gone", g.ifb, g.tap)
 	}
 
 	// AN IFB WHOSE REMOVAL FAILED is judged first, and recorded gone once proved so.
@@ -1024,7 +1043,9 @@ func serveControl(t *testing.T, dir string, guests map[string]*agentHomeGuest, s
 
 		for _, e := range entries {
 			n := e.Name()
-			if requestName.MatchString(n) && !done[n] {
+			// A NUMBER ALREADY SERVED is taken too, to be answered that it was, rather than
+			// left for its client to read the earlier answer as its own.
+			if requestName.MatchString(n) {
 				pending = append(pending, n)
 			}
 		}
@@ -1061,8 +1082,20 @@ func serveControl(t *testing.T, dir string, guests map[string]*agentHomeGuest, s
 			RunID string `json:"run_id"`
 		}
 
-		if err := json.Unmarshal(raw, &head); err != nil || head.RunID != runID {
+		if err := json.Unmarshal(raw, &head); err != nil {
+			record(map[string]string{"event": "refused", "request": name, "why": "it does not parse"})
+
+			continue
+		}
+
+		if head.RunID != runID {
 			record(map[string]string{"event": "refused", "request": name, "why": "no run id of this run's"})
+
+			continue
+		}
+
+		if done[name] {
+			answer(t, dir, name, record, map[string]any{"error": "this request number was served already; take the next"})
 
 			continue
 		}
