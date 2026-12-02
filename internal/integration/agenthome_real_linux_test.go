@@ -38,6 +38,14 @@ import (
 	"github.com/junioryono/billet/internal/store/ceph"
 )
 
+// agentHomeCompute is the compute the harness's one key is made for: #513 gives every
+// compute a key of its own, and both guests here share this one, as the harness measured.
+const agentHomeCompute = "00000000000000000000000000001155"
+
+// agentHomeMetadataKey is the metadata key the harness's stand-in serves the home at, the
+// one #984 read it from.
+const agentHomeMetadataKey = "home"
+
 // ONE AGENT HOME USED FROM TWO GUESTS (#1155): the host's half of the measurement. Two
 // real Firecracker guests, each mounting one owner's CephFS home with its own kernel client
 // through `billet guest home mount`, provisioned by Homes.Ensure as a node provisions it,
@@ -61,14 +69,6 @@ import (
 //   - BILLET_AGENTHOME_LOGIN_SOCKET and BILLET_AGENTHOME_LOGIN_UID: where the owner's
 //     terminal (TestAgentHomeLoginClient, in a tmux session of their own) reaches guest A,
 //     and the account that owns that socket.
-// agentHomeCompute is the compute the harness's one key is made for: #513 gives every
-// compute a key of its own, and both guests here share this one, as the harness measured.
-const agentHomeCompute = "00000000000000000000000000001155"
-
-// agentHomeMetadataKey is the metadata key the harness's stand-in serves the home at, the
-// one #984 read it from.
-const agentHomeMetadataKey = "home"
-
 func TestRealAgentHomeFromTwoGuests(t *testing.T) {
 	// ITS GUESTS MOUNT THE HOME THROUGH THE METADATA SERVICE, which #513 removed: a home
 	// reaches a guest only through its root receiver now, so this waits on its port (#1252).
