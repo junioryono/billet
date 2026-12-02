@@ -82,6 +82,13 @@ func (r *Runner) ensureProfiles() error {
 		return fmt.Errorf("create the browser profiles' directory: %w", err)
 	}
 
+	// THE NAME BESIDE ITS SPOOLS, which a host renamed reads to say whose they are.
+	if _, err := os.Stat(filepath.Join(r.profiles, spoolNameFile)); errors.Is(err, fs.ErrNotExist) {
+		if err := os.WriteFile(filepath.Join(r.profiles, spoolNameFile), []byte(r.node), 0o600); err != nil {
+			return fmt.Errorf("record the browser profiles' node name: %w", err)
+		}
+	}
+
 	return nil
 }
 
@@ -388,8 +395,6 @@ func (r *Runner) sweepProfiles(ctx context.Context) {
 		return
 	}
 
-	r.noteOtherNamesSpools()
-
 	// LISTED BEFORE THE LEDGER IS ASKED: a spool written after the listing is not judged here,
 	// and one listed belongs to a compute the ledger already charged when it was written, so a
 	// push for a session placed meanwhile is never taken for one no session holds.
@@ -431,12 +436,24 @@ func (r *Runner) earlier(e fs.DirEntry) bool {
 	return err == nil && info.ModTime().Before(r.born)
 }
 
-// noteOtherNamesSpools says, at every sweep, which spool directories beside this name's hold
-// spools another node name wrote: a host renamed leaves its old name's, an end user's profile
-// among them perhaps, which no sweep of this name may judge (#1206).
+// noteOtherNamesSpools says, once a process a directory, which spool directories beside this
+// name's hold spools another node name wrote, by the name its marker records: a host renamed
+// leaves its old name's, an end user's profile among them perhaps, which no sweep of this
+// name may judge (#1206). It reads and removes nothing, so it runs whatever the plane answers.
 func (r *Runner) noteOtherNamesSpools() {
-	siblings, err := os.ReadDir(filepath.Dir(r.profiles))
+	if r.profiles == "" {
+		return
+	}
+
+	root := filepath.Dir(r.profiles)
+
+	siblings, err := os.ReadDir(root)
 	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			r.log.Warn("could not read the browser profiles' directory to find other node names' spools",
+				"directory", root, "error", err)
+		}
+
 		return
 	}
 
@@ -445,13 +462,40 @@ func (r *Runner) noteOtherNamesSpools() {
 			continue
 		}
 
-		if held, err := os.ReadDir(filepath.Join(filepath.Dir(r.profiles), s.Name())); err == nil && len(held) > 0 {
-			r.log.Warn("browser profiles another node name wrote are kept on this host, and no sweep of this "+
-				"name removes them; remove them once that name's sessions are proved ended", "directory",
-				filepath.Join(filepath.Dir(r.profiles), s.Name()), "files", len(held))
+		dir := filepath.Join(root, s.Name())
+
+		held, err := os.ReadDir(dir)
+
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			continue
+		case err != nil:
+			r.log.Warn("could not read another node name's browser profiles", "directory", dir, "error", err)
+
+			continue
+		case len(held) == 0 || (len(held) == 1 && held[0].Name() == spoolNameFile):
+			continue
 		}
+
+		// ONCE A PROCESS A DIRECTORY, named by the node name its marker says.
+		if _, said := r.notedSpools.LoadOrStore(dir, true); said {
+			continue
+		}
+
+		name, err := os.ReadFile(filepath.Join(dir, spoolNameFile))
+		if err != nil {
+			name = []byte("(unrecorded)")
+		}
+
+		r.log.Warn("browser profiles another node name wrote are kept on this host, and no sweep of this "+
+			"name removes them; remove them once that name's sessions are proved ended (#1206)", "node_name",
+			string(name), "directory", dir, "files", len(held))
 	}
 }
+
+// spoolNameFile is the file in a node name's spool directory that holds the name, so a
+// directory named by its digest can be told for whose it is.
+const spoolNameFile = ".node-name"
 
 // openBrowserProfile serves a profile stream (#1023): a session's saved pack to the plane,
 // or a pack a start restores from it, only for a compute the ledger charges here as a

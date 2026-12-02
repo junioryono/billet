@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -894,5 +895,61 @@ func TestAHashStopsReadingAtItsBound(t *testing.T) {
 
 	if src.reads != 1 {
 		t.Errorf("a source whose bound ended in its first read was read %d times, want once", src.reads)
+	}
+}
+
+// ANOTHER NODE NAME'S SPOOLS ARE SAID ONCE, BY THAT NAME, WHATEVER THE PLANE ANSWERS: a host
+// renamed, whose list the plane refuses, still says which old name's profiles it keeps, and
+// says it once a process, never its own name's.
+func TestAnotherNodeNamesSpoolsAreSaidOnceByThatName(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	a, node := newAllocatorWithHost(t)
+
+	// THE OLD NAME'S SAVE, beside the marker its runner wrote.
+	oldName := New(workspaceLedger{Allocator: a}, "the-old-name", &fakeJIT{setID: 7},
+		newBrowsingHost(t, &fakeEngine{}), nil, WithBrowserProfiles(root))
+
+	if err := oldName.ensureProfiles(); err != nil {
+		t.Fatal(err)
+	}
+
+	pending, err := oldName.profilePath(strings.Repeat("b", workspace.IDLength), strings.Repeat("c", workspace.IDLength),
+		profileSaved)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(pending, []byte("a save not yet pulled"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var logged bytes.Buffer
+
+	ledger := refusingLedger{workspaceLedger: workspaceLedger{Allocator: a, open: map[string]workspace.Kind{}},
+		refuse: errors.New("the list names compute charged to another node")}
+	r := New(ledger, node, &fakeJIT{setID: 7}, newBrowsingHost(t, &fakeEngine{}),
+		slog.New(slog.NewTextHandler(&logged, nil)), WithBrowserProfiles(root))
+
+	if err := r.ensureProfiles(); err != nil {
+		t.Fatal(err)
+	}
+
+	for range 2 {
+		_ = r.Sweep(t.Context()) //nolint:errcheck // the refusal is the case; what was said is the assertion
+	}
+
+	said := logged.String()
+	if n := strings.Count(said, "another node name wrote"); n != 1 {
+		t.Errorf("the old name's spools were said %d times over two sweeps, want once:\n%s", n, said)
+	}
+
+	if !strings.Contains(said, "node_name=the-old-name") || strings.Contains(said, r.profiles+" ") {
+		t.Errorf("the warning does not name the old node, or names this one's own directory:\n%s", said)
+	}
+
+	if _, err := os.Stat(pending); err != nil {
+		t.Errorf("saying the old name's spools removed one: %v", err)
 	}
 }

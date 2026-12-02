@@ -569,8 +569,27 @@ func TestADeleteIsMadeOnlyForACallerStillThereAndProvedDurable(t *testing.T) {
 		t.Fatalf("a delete under a directory that is gone: %v", err)
 	}
 
-	if want := filepath.Dir(filepath.Dir(path)); len(synced) == 0 || synced[len(synced)-1] != want {
-		t.Errorf("a delete under a directory that is gone synced %v, want the nearest one there, %s", synced, want)
+	// THE NEAREST ONE THERE, then every one above it up to the root.
+	if nearest := filepath.Dir(filepath.Dir(path)); !slices.Contains(synced, nearest) ||
+		synced[len(synced)-1] != d.root {
+		t.Errorf("a delete under a directory that is gone synced %v, want %s and up to %s", synced, nearest, d.root)
+	}
+
+	// A ROOT THAT CANNOT BE SYNCED is no proof either.
+	d.inst.SyncDir = func(dir string) error {
+		if dir == d.root {
+			return errors.New("the disk is gone")
+		}
+
+		if _, err := os.Stat(dir); err != nil {
+			return err
+		}
+
+		return nil
+	}
+
+	if err := d.remove(t.Context(), testKey); err == nil {
+		t.Error("a delete whose root could not be synced was answered gone")
 	}
 
 	// NOTHING THERE TO SYNC is no proof.
@@ -578,5 +597,36 @@ func TestADeleteIsMadeOnlyForACallerStillThereAndProvedDurable(t *testing.T) {
 
 	if err := d.remove(t.Context(), testKey); err == nil {
 		t.Error("a delete no directory could be synced for was answered gone")
+	}
+}
+
+// A STORE ROOTED AT / proves a delete as any other does: under a directory that is not
+// there, the root itself is synced, and the walk ends at it.
+func TestADeleteInAStoreRootedAtSlashEnds(t *testing.T) {
+	t.Parallel()
+
+	d := &Directory{root: "/", slots: make(chan struct{}, directorySlots)}
+	for i := range d.keys {
+		d.keys[i] = make(chan struct{}, 1)
+	}
+
+	var synced []string
+
+	d.inst.SyncDir = func(dir string) error {
+		synced = append(synced, dir)
+
+		if dir == "/" {
+			return nil
+		}
+
+		return fs.ErrNotExist
+	}
+
+	if err := d.remove(t.Context(), testKey); err != nil {
+		t.Fatalf("a delete under / whose directories are not there: %v", err)
+	}
+
+	if len(synced) == 0 || synced[len(synced)-1] != "/" {
+		t.Errorf("a delete under / synced %v, want / last", synced)
 	}
 }

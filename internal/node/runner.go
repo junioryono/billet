@@ -139,6 +139,8 @@ type Runner struct {
 	// born is when this process's runner was made: a staged profile written before it is an
 	// earlier process's, which no write of this one finishes.
 	born time.Time
+	// notedSpools is each other node name's spool directory this process has said it keeps.
+	notedSpools sync.Map
 	// purging is set while a background purge of discarded storage runs, so a
 	// sweep starts at most one.
 	purging atomic.Bool
@@ -1344,6 +1346,10 @@ func (r *Runner) destroyStray(ctx context.Context, name string) (strayCleanup, e
 // has, this process has not looked at what an earlier run left, so it cannot
 // call itself idle.
 func (r *Runner) Recover(ctx context.Context) error {
+	// ANOTHER NODE NAME'S SPOOLS ARE SAID WHATEVER THE PLANE ANSWERS: reading them removes
+	// nothing, and a host renamed is the one whose list the plane may refuse.
+	r.noteOtherNamesSpools()
+
 	if err := r.recoverLeftovers(ctx); err != nil {
 		return err
 	}
@@ -1882,6 +1888,8 @@ func (r *Runner) Sweep(ctx context.Context) error {
 	// PLANE ACCEPTED THIS VERY LIST, as an orphan is destroyed only then: a refused list names
 	// a session the ledger charges to another name, whose spool this host's charges omit and
 	// whose save may yet be pulled from it.
+	r.noteOtherNamesSpools()
+
 	if reported == nil {
 		r.sweepProfiles(ctx)
 	}

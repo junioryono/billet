@@ -102,7 +102,7 @@ func TestASaveTakenBehindADestroyRunsWithWhatIsLeftOfItsBound(t *testing.T) {
 	destroyIn(t, commands, p, 71)
 	waitFor(t, func() bool { return compute.seen("destroy-start 71") })
 
-	const within = 3000
+	const within = 6000
 
 	save := nodeapi.WorkspaceCommand{Compute: strings.Repeat("a", 32), Browser: &nodeapi.BrowserStart{
 		Session: strings.Repeat("b", 32), Launch: "launch-1", SaveWithin: within}}
@@ -119,7 +119,7 @@ func TestASaveTakenBehindADestroyRunsWithWhatIsLeftOfItsBound(t *testing.T) {
 		answered <- res
 	})
 
-	// TAKEN, AND WAITING behind the destroy for half its bound.
+	// TAKEN, AND WAITING behind the destroy for a quarter of its bound.
 	waitFor(t, func() bool { return compute.ranInLine(nodeapi.CommandBrowserSave) })
 
 	const waited = 1500 * time.Millisecond
@@ -137,10 +137,11 @@ func TestASaveTakenBehindADestroyRunsWithWhatIsLeftOfItsBound(t *testing.T) {
 	}
 
 	got := compute.savedWith()
-	// AT MOST WHAT IS LEFT: what it waited came off its bound. A test paused long enough may
-	// find the bound spent (-1), which correct code answers too; nothing ever gets more back.
-	if left := within - waited.Milliseconds(); len(got) != 1 || got[0] > left || (got[0] <= 0 && got[0] != -1) {
-		t.Errorf("the save taken behind a destroy ran with %v ms of its %d, want at most %d", got, within, left)
+	// WHAT IS LEFT, at most and to within three seconds a loaded runner may take between the
+	// loop's clock and the release: never all of it again, never a moment of it.
+	if left := within - waited.Milliseconds(); len(got) != 1 || got[0] > left || got[0] < left-3000 {
+		t.Errorf("the save taken behind a destroy ran with %v ms of its %d, want at most %d and at least %d", got,
+			within, left, left-3000)
 	}
 }
 

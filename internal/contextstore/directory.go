@@ -298,22 +298,41 @@ func (d *Directory) open(path, key string) (*os.File, int64, error) {
 	return f, info.Size(), nil
 }
 
-// syncNearest syncs dir, or, when dir is gone, the nearest directory above it up to the root
-// that is there: the one whose entry for the missing one was removed, which a crash could
-// otherwise bring back with the object under it. No directory synced is no proof.
+// syncNearest makes a removal under dir durable: dir, or, when dir is gone, the nearest
+// directory above it that is there, and then every directory above that up to the root, so a
+// directory put back by a crash, or one standing where another was, can bring back no entry
+// for the object. No directory synced is no proof.
 func (d *Directory) syncNearest(dir string) error {
-	for at := dir; ; at = filepath.Dir(at) {
+	at := dir
+
+	for {
 		err := d.inst.SyncDirectory(at)
 
 		switch {
 		case err == nil:
-			return nil
 		case !errors.Is(err, fs.ErrNotExist):
 			return fmt.Errorf("contextstore: sync %s: %w", at, err)
-		case at == d.root || !strings.HasPrefix(at, d.root+string(filepath.Separator)):
+		case at == d.root || filepath.Dir(at) == at:
 			return fmt.Errorf("contextstore: no directory of %s could be synced: %w", dir, err)
+		default:
+			at = filepath.Dir(at)
+
+			continue
+		}
+
+		break
+	}
+
+	// THE DIRECTORIES NAMING IT, up to the root: each holds the entry a crash would restore.
+	for at != d.root && filepath.Dir(at) != at {
+		at = filepath.Dir(at)
+
+		if err := d.inst.SyncDirectory(at); err != nil {
+			return fmt.Errorf("contextstore: sync %s: %w", at, err)
 		}
 	}
+
+	return nil
 }
 
 // heeding reads r until ctx ends, so a copy held at a slow disk stops at its caller's bound

@@ -148,14 +148,14 @@ func TestASignInSavedFromOneSessionIsPresentInTheNextOnAnotherHost(t *testing.T)
 	var entries int
 
 	onEnter := func() {
-		v, err := s.alloc.BrowserContext(context.WithoutCancel(t.Context()), c.ID)
-
 		atEntry.Lock()
 		defer atEntry.Unlock()
 
-		// THE FIRST ENTRY ONLY: a later one, after a retry, would hide what held at the first.
+		// THE FIRST ENTRY ONLY, its ledger read under the lock: a later one, on either host,
+		// would hide what held at the first.
 		entries++
 		if entries == 1 {
+			v, err := s.alloc.BrowserContext(context.WithoutCancel(t.Context()), c.ID)
 			readyThen, readErr = v.Context.ReadyVersion, err
 		}
 	}
