@@ -692,16 +692,6 @@ func contains(ids []uint64, id uint64) bool {
 	return false
 }
 
-// isCeph answers whether fd's filesystem is CephFS.
-func isCeph(fd int) (bool, error) {
-	var st unix.Statfs_t
-	if err := unix.Fstatfs(fd, &st); err != nil {
-		return false, fmt.Errorf("agentguest: statfs: %w", err)
-	}
-
-	return st.Type == cephSuperMagic, nil
-}
-
 // mountID is the kernel's id for the mount fd is on (statx, Linux 5.8 and later).
 func mountID(fd int) (uint64, error) {
 	var stx unix.Statx_t
