@@ -175,6 +175,8 @@ type Runner struct {
 	// by the backend's kind (#513); none attaches no home, and a start carrying one is
 	// refused before anything is asked of the backend.
 	homes map[string]HomeAttacher
+	// homeRecords is where this node records what each compute was given to a home.
+	homeRecords string
 
 	// tending serializes Tend, which mutates custody entries in place and issues
 	// backend calls between reads. Separate from mu, which guards the map itself

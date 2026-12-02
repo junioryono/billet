@@ -1941,7 +1941,8 @@ receive_deliveries() {
 # BILLET_GUEST_WORKSPACE_HOME_BEGIN
 # THE OWNER'S HOME (#513, ADR-017), which this guest's receiver mounted at
 # /var/lib/billet/home when its host pushed it, once the fork was proved unique and before
-# the host named the checkout's size, so it is there by the time the checkout is. The host
+# the host named the checkout's size, so it is there by the time the checkout is; checked
+# by the coding agent's start, the one thing that reads it. The host
 # says one comes by its kind (home), never its key. A home the host said comes that is not
 # mounted starts no coding agent: one whose configuration landed on the guest's own disk
 # would sign its owner in where no other workspace sees it. A read that got no answer is
@@ -1982,12 +1983,15 @@ check_home() {
 # Remote Control titled by the workspace's name, on the conversation the host names or a
 # new one, its configuration in the owner's home where one is mounted. Only where the
 # image carries it (the claude-code component its deployment accepted), only with a name
-# from the host, and never where a home was said to come and is not mounted. The guest's
-# billet checks the name and the conversation and starts it; a failure is said, and the
-# workspace goes on.
+# from the host, and never where a home was said to come and is not mounted. It is started
+# by a unit of its own (billet-guest-coding-agent.service), which keeps its tmux server in
+# a cgroup of its own after the start returns: one left in this agent's would be ended
+# with it. The start's request, written here for that unit, is root's and names no secret;
+# the guest's billet checks the name and the conversation. A failure is said, and the
+# workspace goes on. --no-block, because nothing here waits on it.
 start_agent() {
 	local billet=${GUEST_BILLET:-/usr/libexec/billet/billet} name name_read conversation conversation_read
-	local -a args
+	local request=${BILLET_AGENT_REQUEST:-/run/billet/agent-start.json} home=false
 	if [ ! -x "$billet" ] || [ -z "$workspace_checkout" ]; then
 		return 0
 	fi
@@ -1995,6 +1999,9 @@ start_agent() {
 		log "this image carries no coding agent (its deployment accepts no claude-code component), so none starts"
 		return 0
 	fi
+	# THE HOME IS CHECKED HERE, for the agent alone: a read of it that waits holds the agent
+	# back, never the terminal or the secrets' placement before it.
+	check_home
 	if [ "$workspace_home" = missing ]; then
 		return 0
 	fi
@@ -2020,15 +2027,23 @@ start_agent() {
 		remint
 		sleep 5
 	done
-	args=(guest agent start --checkout "$workspace_checkout" --name "$name")
 	if [ "$workspace_home" = 1 ]; then
-		args+=(--home)
+		home=true
 	fi
-	if [ "$conversation_read" -eq 0 ]; then
-		args+=(--conversation "$conversation")
+	if [ "$conversation_read" -ne 0 ]; then
+		conversation=
 	fi
-	if "$billet" "${args[@]}"; then
-		log "started the coding agent"
+	if ! jq -n --arg checkout "$workspace_checkout" --arg name "$name" --arg conversation "$conversation" \
+		--argjson home "$home" \
+		'{checkout: $checkout, name: $name} + (if $conversation == "" then {} else {conversation: $conversation} end) +
+			(if $home then {home: true} else {} end)' >"$request.tmp" ||
+		! chmod 0644 "$request.tmp" || ! mv -f "$request.tmp" "$request"; then
+		rm -f "$request.tmp"
+		log "the coding agent's start could not be written, so it does not start"
+		return 0
+	fi
+	if systemctl start --no-block billet-guest-coding-agent.service 2>/dev/null; then
+		log "starting the coding agent"
 	else
 		log "the coding agent did not start"
 	fi
@@ -2162,7 +2177,6 @@ if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
 	if ! mount_checkout; then
 		exit 1
 	fi
-	check_home
 	place_secrets
 	start_browser_engine
 	# BILLET_GUEST_WORKSPACE_ATTACH_START_BEGIN
@@ -3437,6 +3451,22 @@ StandardOutput=journal
 StandardError=journal
 UNIT
 
+	# A WORKSPACE'S CODING AGENT (#1151), NOT ENABLED EITHER: its agent starts it, last in a
+	# workspace's start, with the request it writes. A oneshot that remains, so the tmux server
+	# the start leaves running stays in this unit's cgroup when the start returns, rather than
+	# the agent's, which systemd ends when the agent exits.
+	install -m 0644 /dev/stdin "$rootfs/etc/systemd/system/billet-guest-coding-agent.service" <<'UNIT'
+[Unit]
+Description=billet: start this workspace's coding agent in tmux
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/libexec/billet/billet guest agent start --request /run/billet/agent-start.json
+StandardOutput=journal
+StandardError=journal
+UNIT
+
 	# A WORKSPACE OWNER'S HOME (#513, ADR-017): the directory the receiver mounts it on, root's
 	# and empty in every image, since a home is never mounted over files; and the coding
 	# agents' configuration directories in it, which every login shell of the runner account
@@ -3445,11 +3475,15 @@ UNIT
 	install -d -m 0755 "$rootfs/var/lib/billet/home"
 	install -m 0644 /dev/stdin "$rootfs/etc/profile.d/billet-agent-home.sh" <<'PROFILE'
 # billet: a workspace's coding agents keep their configuration in the owner's home (#513).
-if [ -d /var/lib/billet/home/claude ]; then
-	export CLAUDE_CONFIG_DIR=/var/lib/billet/home/claude
-fi
-if [ -d /var/lib/billet/home/codex ]; then
-	export CODEX_HOME=/var/lib/billet/home/codex
+# Only for the account the home is given to (-O), and only on the mounted home: a
+# directory of the guest's own disk is never where a sign-in goes.
+if mountpoint -q /var/lib/billet/home 2>/dev/null; then
+	if [ -O /var/lib/billet/home/claude ]; then
+		export CLAUDE_CONFIG_DIR=/var/lib/billet/home/claude
+	fi
+	if [ -O /var/lib/billet/home/codex ]; then
+		export CODEX_HOME=/var/lib/billet/home/codex
+	fi
 fi
 PROFILE
 

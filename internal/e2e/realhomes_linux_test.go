@@ -484,4 +484,3 @@ func homeDataPool(t *testing.T, _ *ceph.Homes) string {
 
 	return pool
 }
-

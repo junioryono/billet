@@ -165,6 +165,51 @@ func TestABegunWorkspaceStartRunsUnderTheLaunchContext(t *testing.T) {
 	}
 }
 
+// A HOME AND AN AGENT'S START ARE TAKEN ONLY ON THE WIRE THAT CARRIES THEM (#513): each
+// field from a pairing below VersionHomes is refused by name and never reaches the
+// runtime, and at it each does; a destroy naming a home is taken at either, since the
+// node lets go of what its own record names.
+func TestAHomeAndAnAgentsStartAreTakenOnlyOnTheirWire(t *testing.T) {
+	t.Parallel()
+
+	compute := strings.Repeat("a", 32)
+	home := &nodeapi.HomeDelivery{Backend: nodeapi.HomeBackendCephFS, Owner: nodeapi.HomeOwner{Org: 42, User: 7}}
+
+	for label, c := range map[string]struct {
+		cmd       nodeapi.Command
+		olderTook bool
+	}{
+		"a home": {cmd: nodeapi.Command{Kind: nodeapi.CommandWorkspaceLaunch, Workspace: &nodeapi.WorkspaceCommand{
+			Compute: compute, Deliveries: nodeapi.WorkspaceDeliveries{{Kind: nodeapi.DeliveryHome, Home: home}}}}},
+		"a name": {cmd: nodeapi.Command{Kind: nodeapi.CommandWorkspaceLaunch,
+			Workspace: &nodeapi.WorkspaceCommand{Compute: compute, Name: "feature-x"}}},
+		"a conversation": {cmd: nodeapi.Command{Kind: nodeapi.CommandWorkspaceLaunch,
+			Workspace: &nodeapi.WorkspaceCommand{Compute: compute, Name: "feature-x",
+				AgentConversation: "550e8400-e29b-41d4-a716-446655440000"}}},
+		"a destroy's home": {cmd: nodeapi.Command{Kind: nodeapi.CommandWorkspaceDestroy,
+			Workspace: &nodeapi.WorkspaceCommand{Compute: compute, Home: home}}, olderTook: true},
+	} {
+		c.cmd.ID = "h1"
+
+		older := &workspaceCompute{}
+		res := execute(t.Context(), older, c.cmd, false, nodeapi.VersionHomes-1)
+
+		if took := len(older.asked) == 1; took != c.olderTook {
+			t.Errorf("%s on wire %d reached the runtime: %v, want %v (%+v)", label, nodeapi.VersionHomes-1, took,
+				c.olderTook, res)
+		}
+
+		if !c.olderTook && (res.OK || !strings.Contains(res.Error, fmt.Sprintf("needs protocol %d", nodeapi.VersionHomes))) {
+			t.Errorf("%s on wire %d answered %+v, want refused by its protocol", label, nodeapi.VersionHomes-1, res)
+		}
+
+		current := &workspaceCompute{}
+		if execute(t.Context(), current, c.cmd, false, nodeapi.VersionHomes); len(current.asked) != 1 {
+			t.Errorf("%s on wire %d did not reach the runtime", label, nodeapi.VersionHomes)
+		}
+	}
+}
+
 // A BROWSER SESSION IS STARTED ONLY ON THE WIRE THAT CARRIES IT (#1022): a browser
 // launch from a pairing that negotiated below VersionBrowserSessions is refused by name
 // and never reaches the runtime, and one at it does.

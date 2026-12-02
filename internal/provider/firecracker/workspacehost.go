@@ -528,7 +528,10 @@ func (p *Provider) attachCheckout(ctx context.Context, name, volume, workspaceID
 	// mounted before anything of the owner's could read the agent's configuration. A home
 	// not mounted leaves the fork running, held at its checkout, and the launch is asked
 	// again (errHomeUnanswered); a guest that mounts none is ended (errHomeUnsupported).
-	if deliveries.Home != nil {
+	// ONLY BEFORE THE CHECKOUT IS MARKED: a mark comes after a home's push on every path,
+	// and past it the guest may have been told and the owner's code may run as root in
+	// it, so a launch asked again then pushes no key to it.
+	if deliveries.Home != nil && !res.CheckoutMarked {
 		if err := p.pushHomeLocked(ctx, j, res, workspaceID, *deliveries.Home); err != nil {
 			return err
 		}

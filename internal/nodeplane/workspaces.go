@@ -167,9 +167,9 @@ func (p *Plane) WorkspaceCommand(
 
 	// A HOME, AND AN AGENT'S START, ONLY TO A PROCESS THAT TAKES THEM (VersionHomes, #513):
 	// an older one would decode the command leniently and start the workspace without its
-	// home, or destroy a VMM without letting go of its key.
-	if body.Deliveries.Has(nodeapi.DeliveryHome) || body.Home != nil || body.Name != "" ||
-		body.AgentConversation != "" {
+	// home. A destroy's home is no reason to hold the destroy: a node lets go of what its
+	// own record names, and one below this wire never attached a home to ignore.
+	if body.Deliveries.Has(nodeapi.DeliveryHome) || body.Name != "" || body.AgentConversation != "" {
 		pend.minWire = max(pend.minWire, nodeapi.VersionHomes)
 	}
 

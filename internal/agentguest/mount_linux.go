@@ -31,6 +31,9 @@ const procRoot = "/proc"
 // cephType is CephFS's filesystem type as the mount table names it.
 const cephType = "ceph"
 
+// mountTimeoutSeconds bounds the kernel client's mount: its mount_timeout, in seconds.
+const mountTimeoutSeconds = 15
+
 // ErrMounted is a target that already holds a CephFS mount.
 var ErrMounted = errors.New("agentguest: a home is already mounted there")
 
@@ -93,7 +96,11 @@ func Mount(home agentauth.Home, target string, uid, gid int) error {
 	}
 
 	source := home.Entity + "@" + home.FSID + "." + home.FS + "=" + home.Path
-	data := "mon_addr=" + strings.Join(monitors, "/") + ",secret=" + home.Key.Reveal() + ",ms_mode=secure,noshare"
+	// MOUNT_TIMEOUT INSIDE THE NODE'S PUSH (20 s), so a cluster that does not answer ends
+	// the mount, and the receiver's next exchange is not queued behind the kernel's own
+	// default of 60 s.
+	data := "mon_addr=" + strings.Join(monitors, "/") + ",secret=" + home.Key.Reveal() +
+		",ms_mode=secure,noshare,mount_timeout=" + strconv.Itoa(mountTimeoutSeconds)
 
 	if err := unix.Mount(source, "/proc/self/fd/"+strconv.Itoa(fd), cephType, unix.MS_NOSUID|unix.MS_NODEV,
 		data); err != nil {
@@ -645,6 +652,23 @@ func makeAgentDirs(target string, owner HomeOwner, chown bool) error {
 	}
 	defer func() { _ = unix.Close(root) }()
 
+	// STILL THE HOME: what the name leads to now is proved a CephFS root before anything
+	// in it is given away, never assumed from the mount a moment ago.
+	if mounted, err := isCeph(root); err != nil {
+		return err
+	} else if !mounted {
+		return fmt.Errorf("agentguest: %s holds no home now", target)
+	}
+
+	// THE ROOT THE ACCOUNT TRAVERSES, given to it again on every push: a mount kept after
+	// its first chown failed (which mount it was could not be told) is found mounted the
+	// next time, and its root would otherwise stay root's 0700, closed to the agent.
+	if chown {
+		if err := unix.Fchown(root, owner.UID, owner.GID); err != nil {
+			return fmt.Errorf("agentguest: give the home at %s to %d:%d: %w", target, owner.UID, owner.GID, err)
+		}
+	}
+
 	for _, dir := range []string{agentauth.HomeClaudeDir, agentauth.HomeCodexDir} {
 		if err := unix.Mkdirat(root, dir, 0o700); err != nil && !errors.Is(err, unix.EEXIST) {
 			return fmt.Errorf("agentguest: make %s in the home: %w", dir, err)
@@ -660,7 +684,12 @@ func makeAgentDirs(target string, owner HomeOwner, chown bool) error {
 
 // holdAgentDir holds one agent directory under root to 0700 and, when chown, to owner.
 func holdAgentDir(root int, dir string, owner HomeOwner, chown bool) error {
-	fd, err := unix.Openat(root, dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	// BENEATH THE HOME AND ON ITS MOUNT, no link followed: a directory the owner's other
+	// workspaces share is opened only as what it is in the home.
+	fd, err := unix.Openat2(root, dir, &unix.OpenHow{
+		Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_XDEV | unix.RESOLVE_NO_MAGICLINKS,
+	})
 	if err != nil {
 		return fmt.Errorf("agentguest: open %s in the home as a directory: %w", dir, err)
 	}

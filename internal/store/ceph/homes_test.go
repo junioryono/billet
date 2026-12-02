@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -240,6 +241,43 @@ func TestAHomeIsNamedForItsDeploymentAndOwner(t *testing.T) {
 
 	if len(a) != 33 || a[0] != 'h' {
 		t.Errorf("the name %q is not h and 32 hex digits", a)
+	}
+}
+
+// THE LONGEST VOLUME AND GROUP CONFIG ADMITS STILL NAME A KEY A GUEST MOUNTS WITH: the
+// entity is one token of at most 128 characters in the kernel mount's source, which
+// config's bound on the two names is reckoned from.
+func TestTheLongestNamesConfigAdmitsMakeAKeyAGuestMounts(t *testing.T) {
+	t.Parallel()
+
+	fs, group := strings.Repeat("f", config.MaxCephHomesNames/2), strings.Repeat("g", config.MaxCephHomesNames/2)
+
+	cfg := homesConfig()
+	cfg.Homes.FS, cfg.Homes.Group, cfg.Homes.User = fs, group, "billet-homes"
+
+	h, err := NewHomes(cfg, homesDeployment, withHomesRunner(newHomesFake().run))
+	if err != nil {
+		t.Fatalf("NewHomes with the longest names config admits: %v", err)
+	}
+
+	entity := h.Entity(h.Name(homeOwner), homeCompute)
+	if len(entity) != 128 {
+		t.Errorf("the key's name is %d characters, and config's bound is reckoned for 128", len(entity))
+	}
+
+	home := agentauth.Home{FSID: "3ca15a40-d93c-4e23-8289-ff75d0d39b85", Monitors: []netip.AddrPort{
+		netip.MustParseAddrPort("10.20.0.5:3300")}, FS: fs, Path: "/volumes/" + group + "/x/y", Entity: entity,
+		Key: homeKey}
+	if err := home.Validate(); err != nil {
+		t.Errorf("a guest refuses the longest key's name config admits: %v", err)
+	}
+
+	longer := *cfg.Homes
+	longer.FS += "f"
+
+	if errs := config.CheckCephHomes(longer, "billet"); len(errs) != 1 ||
+		!strings.Contains(errs[0].Error(), "a home key's name leaves them") {
+		t.Errorf("config admits one character more than a key's name leaves the two: %v", errs)
 	}
 }
 

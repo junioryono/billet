@@ -2083,6 +2083,13 @@ func execute(
 			// SECRETS ONLY ON THE WIRE THAT CARRIES THEM (#1008), for the same reason.
 			res.Error = fmt.Sprintf("command %q delivers secrets to a workspace, which needs protocol %d, and "+
 				"this registration negotiated %d", cmd.Kind, nodeapi.VersionWorkspaceSecrets, negotiated)
+		case (cmd.Workspace.Deliveries.Has(nodeapi.DeliveryHome) || cmd.Workspace.Name != "" ||
+			cmd.Workspace.AgentConversation != "") && negotiated < nodeapi.VersionHomes:
+			// A HOME AND AN AGENT'S START ONLY ON THE WIRE THAT CARRIES THEM (#513), for the
+			// same reason. A destroy's home is not refused: this node lets go of what its own
+			// record names, and the field is only a hint.
+			res.Error = fmt.Sprintf("command %q carries a home or an agent's start, which needs protocol %d, and "+
+				"this registration negotiated %d", cmd.Kind, nodeapi.VersionHomes, negotiated)
 		case cmd.Kind == nodeapi.CommandBrowserLaunch && negotiated < nodeapi.VersionBrowserSessions:
 			// A BROWSER SESSION ONLY ON THE WIRE THAT CARRIES IT (#1022): a plane below it
 			// never sends one, and its answer would carry what that plane cannot read.

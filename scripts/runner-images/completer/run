@@ -96,19 +96,29 @@ step() {
 version() {
 	local v
 	case "$1" in
-	google-chrome) v=$(step google-chrome --product-version) ;;
+	# A PROBE THAT FAILED FAILS THE VERSION, whatever it printed: a status is never
+	# overwritten by the shape of what came out.
+	google-chrome) v=$(step google-chrome --product-version) || return 1 ;;
 	# THE LAST FIELD OF THE FIRST LINE THAT HAS ONE: Edge, as Chromium does, ends
 	# `--version` with a space, which left a last word of nothing (measured
 	# 2026-10-20, run 39512924074).
-	microsoft-edge) v=$(step microsoft-edge --version) && v=$(awk 'NF { print $NF; exit }' <<<"$v") ;;
-	firefox) v=$(step firefox --version) && v=$(awk 'NF { print $NF; exit }' <<<"$v") ;;
+	microsoft-edge) v=$(step microsoft-edge --version) || return 1; v=$(awk 'NF { print $NF; exit }' <<<"$v") ;;
+	firefox) v=$(step firefox --version) || return 1; v=$(awk 'NF { print $NF; exit }' <<<"$v") ;;
 	android-sdk)
 		v=$(sed -n 's/^Pkg\.Revision=//p' "$root/usr/local/lib/android/sdk/cmdline-tools/latest/source.properties")
 		;;
 	# THE AGENTS SAY THEIR VERSION FIRST AND LAST: `2.1.331 (Claude Code)`, and
 	# `codex-cli 0.173.0`.
-	claude-code) v=$(step "$root/usr/local/bin/claude" --version) && v=$(awk 'NF { print $1; exit }' <<<"$v") ;;
-	codex) v=$(step "$root/usr/local/bin/codex" --version) && v=$(awk 'NF { print $NF; exit }' <<<"$v") ;;
+	claude-code)
+		[ -f "$root/usr/local/bin/claude" ] || return 1
+		v=$(step "$root/usr/local/bin/claude" --version) || return 1
+		v=$(awk 'NF { print $1; exit }' <<<"$v")
+		;;
+	codex)
+		[ -f "$root/usr/local/bin/codex" ] || return 1
+		v=$(step "$root/usr/local/bin/codex" --version) || return 1
+		v=$(awk 'NF { print $NF; exit }' <<<"$v")
+		;;
 	codeql)
 		local found=("$root"/opt/hostedtoolcache/CodeQL/*/x64/codeql/codeql)
 		[ "${#found[@]}" -eq 1 ] && [ -x "${found[0]}" ] || return 1

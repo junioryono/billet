@@ -140,7 +140,8 @@ func TestAnOwnersHomeIsClosedToAnotherOwner(t *testing.T) {
 	} {
 		out, err := asA(refused.bin, refused.args...)
 		if err == nil {
-			t.Errorf("as A, %s succeeded: %s", refused.what, out)
+			// NOTHING OF WHAT IT PRINTED: a read that succeeded may have printed a key.
+			t.Errorf("as A, %s succeeded", refused.what)
 		} else if !strings.Contains(out, refused.want) {
 			t.Errorf("as A, %s failed for another reason than a refusal: %v: %s", refused.what, err, out)
 		}
@@ -234,6 +235,13 @@ func checkOneKeyPerCompute(t *testing.T, h *Homes, owner agentauth.Owner, first 
 	t.Helper()
 
 	ctx := t.Context()
+
+	// REVOKED HOWEVER THE TEST ENDS, registered before the key exists.
+	t.Cleanup(func() {
+		if err := h.Revoke(context.WithoutCancel(ctx), owner, realComputeA2); err != nil {
+			t.Errorf("revoke the second compute's key at the end: %v", err)
+		}
+	})
 
 	second, err := h.Ensure(ctx, owner, realComputeA2)
 	if err != nil {

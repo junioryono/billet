@@ -52,7 +52,9 @@ func TestSecretsAreNeverNamedInTheGuestsMetadata(t *testing.T) {
 func TestARestoreIsHandedNoSecret(t *testing.T) {
 	t.Parallel()
 
-	withheld := deliveries().Withheld()
+	original := deliveries()
+
+	withheld := original.Withheld()
 	if withheld.Secrets != nil {
 		t.Error("a restore's deliveries carry the set")
 	}
@@ -66,7 +68,8 @@ func TestARestoreIsHandedNoSecret(t *testing.T) {
 		t.Errorf("a restore's deliveries hold the home as %v, want its kind alone", withheld.Home)
 	}
 
-	if d := deliveries(); d.Home.Ceph == nil {
+	// THE DELIVERIES IT WAS ASKED OF KEEP THEIR HOME WHOLE: what the provider pushes later.
+	if original.Home == nil || original.Home.Ceph == nil || original.Home.Ceph.Key.Reveal() == "" {
 		t.Error("withholding changed the deliveries it was asked of")
 	}
 }

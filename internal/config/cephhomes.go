@@ -63,6 +63,10 @@ const (
 	MinCephHomeSize = 64 * MiB
 	// minCephPublicPrefix is the broadest prefix public_network accepts.
 	minCephPublicPrefix = 8
+	// MaxCephHomesNames is the most characters node.ceph.homes.fs and group may hold
+	// together: a home key's name, billet-home-<fs>-<group>-h<32 hex>-<32 hex>, is one token
+	// of at most 128 in the guest's mount source.
+	MaxCephHomesNames = 128 - 80
 )
 
 // cephGroupRe is a group name: letters, digits and '.', and neither '-' nor '_'.
@@ -148,6 +152,15 @@ func CheckCephHomes(h CephHomesConfig, rbdUser string) []error {
 		errs = append(errs, fmt.Errorf("node.ceph.homes.group %q is not a group billet addresses: letters, "+
 			"digits and '.', starting with a letter or digit, at most 63, and neither '-' nor '_', which end "+
 			"the group in a home key's name and in its RADOS namespace", h.Group))
+	}
+
+	// A HOME KEY'S NAME IS ONE TOKEN OF A KERNEL MOUNT'S SOURCE, at most 128 characters
+	// (agentauth's rule), and it is billet-home-<fs>-<group>-h<32 hex>-<32 hex compute>: 80
+	// characters around the two, so the two together hold at most 48. Past that, every
+	// home's key would be authorized and then refused before any guest could mount it.
+	if len(h.FS)+len(h.Group) > MaxCephHomesNames {
+		errs = append(errs, fmt.Errorf("node.ceph.homes.fs and group are %d characters together, more than the %d "+
+			"a home key's name leaves them", len(h.FS)+len(h.Group), MaxCephHomesNames))
 	}
 
 	errs = append(errs, checkHomesUser(h.User, rbdUser)...)

@@ -1,6 +1,7 @@
 package guest
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -121,6 +122,10 @@ func (c agentStartConfig) check() error {
 	return nil
 }
 
+// socket is the agent's own tmux server's socket, which its owner attaches with
+// `tmux -S /run/billet/agent/tmux.sock attach -t billet-agent`.
+func (c agentStartConfig) socket() string { return filepath.Join(c.state, "tmux.sock") }
+
 // argv is the agent's own command line: in Remote Control under the workspace's name, on
 // the conversation named, or a new one. NEVER --continue: a workspace starts on the
 // conversation it was asked for, never whichever ran last in its directory.
@@ -133,15 +138,73 @@ func (c agentStartConfig) argv() []string {
 	return argv
 }
 
-// agentStart is `billet guest agent start`, run as root by the guest's agent once the
-// workspace's checkout, secrets and home are in place: it starts the agent in a tmux
-// session as the workspace's account, in the checkout, and returns. A session already
-// there is the agent already started, and is left as it is.
+// agentRequest is what the guest's agent asks a start for, written by root to a file of
+// root's (defaultAgentRequest) for the unit that runs the start: no secret is in it.
+type agentRequest struct {
+	Checkout     string `json:"checkout"`
+	Name         string `json:"name"`
+	Conversation string `json:"conversation,omitempty"`
+	Home         bool   `json:"home,omitempty"`
+}
+
+// defaultAgentRequest is where the guest's agent writes a start's request: in root's
+// /run/billet, never the agent's own state directory, which its account owns.
+const defaultAgentRequest = "/run/billet/agent-start.json"
+
+// maxAgentRequest bounds a request's file.
+const maxAgentRequest = 8 << 10
+
+// readAgentRequest reads a start's request into c, refusing a file that is not root's
+// alone or not one request.
+func readAgentRequest(path string, c *agentStartConfig) error {
+	f, err := os.Open(path) //nolint:gosec // G304: the request's fixed path, root's.
+	if err != nil {
+		return fmt.Errorf("read the agent's start request: %w", err)
+	}
+	defer f.Close()
+
+	st, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("read the agent's start request: %w", err)
+	}
+
+	if sys, ok := st.Sys().(*syscall.Stat_t); !ok || sys.Uid != 0 || st.Mode().Perm()&0o022 != 0 ||
+		!st.Mode().IsRegular() {
+		return fmt.Errorf("the agent's start request %s is not a file root alone may write", path)
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(f, maxAgentRequest+1))
+	if err != nil || len(raw) > maxAgentRequest {
+		return fmt.Errorf("read the agent's start request: %w", errors.Join(err, errors.New("it is too large")))
+	}
+
+	var req agentRequest
+
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+
+	if err := dec.Decode(&req); err != nil {
+		return errors.New("the agent's start request is not one")
+	}
+
+	c.checkout, c.name, c.conversation, c.home = req.Checkout, req.Name, req.Conversation, req.Home
+
+	return nil
+}
+
+// agentStart is `billet guest agent start`, run as root once the workspace's checkout,
+// secrets and home are in place, by the unit the guest's agent starts
+// (billet-guest-coding-agent.service): it starts the agent in a tmux session as the
+// workspace's account, in the checkout, and returns. Its tmux server outlives it in the
+// unit's own cgroup, which a oneshot unit that remains keeps, never the guest's agent's,
+// which systemd ends with the agent. A session already there is the agent already
+// started, and is left as it is.
 func agentStart(ctx context.Context, env cli.Env, args []string) error {
 	fs := cli.NewFlagSet("billet guest agent start", env.Stdout)
 
 	var c agentStartConfig
 
+	request := fs.String("request", "", "read the checkout, name, conversation and home from this file of root's")
 	fs.StringVar(&c.checkout, "checkout", "", "the workspace's checkout, where the agent starts (required)")
 	fs.StringVar(&c.name, "name", "", "the workspace's name, the agent's Remote Control session's (required)")
 	fs.StringVar(&c.conversation, "conversation", "", "the conversation to resume; empty starts a new one")
@@ -150,10 +213,16 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 	fs.StringVar(&c.claude, "claude", defaultClaude, "the agent's executable")
 	fs.StringVar(&c.tmux, "tmux", defaultTmux, "tmux's executable")
 	fs.StringVar(&c.secrets, "secrets", guestsecrets.DefaultRoot, "the store of the workspace's secrets")
-	fs.StringVar(&c.state, "state", defaultAgentState, "where the agent's hooks record its state")
+	fs.StringVar(&c.state, "state", defaultAgentState, "where the agent's hooks record its state, and its tmux socket")
 
 	if err := cli.Parse(fs, args); err != nil {
 		return err
+	}
+
+	if *request != "" {
+		if err := readAgentRequest(*request, &c); err != nil {
+			return err
+		}
 	}
 
 	if err := c.check(); err != nil {
@@ -170,14 +239,19 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 		return err
 	}
 
-	// THE HOOKS' DIRECTORY IS THE ACCOUNT'S, so what they write is the guest's word in a
-	// place nothing of billet's decides from.
-	if err := os.MkdirAll(c.state, 0o755); err != nil {
+	// THE HOOKS' DIRECTORY IS THE ACCOUNT'S ALONE, so what they write (a notification's
+	// text among it) is the guest's word in a place nothing of billet's decides from, and
+	// its tmux socket is reached by that account and root.
+	if err := os.MkdirAll(c.state, 0o700); err != nil {
 		return fmt.Errorf("make %s: %w", c.state, err)
 	}
 
 	if err := os.Chown(c.state, account.uid, account.gid); err != nil {
 		return fmt.Errorf("give %s to %s: %w", c.state, c.user, err)
+	}
+
+	if err := os.Chmod(c.state, 0o700); err != nil {
+		return fmt.Errorf("hold %s to 0700: %w", c.state, err)
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, agentStartBound)
@@ -194,8 +268,11 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 	// UMASK 077, so whatever the agent writes, into its home or anywhere, is its account's
 	// alone: on a home whose server forces one owner for every file, that ownership and
 	// the mode are all that keep it the owner's (#1176).
-	shellArgs := append([]string{"-c", `umask 077 && exec "$@"`, "billet-agent", c.tmux, "new-session", "-d",
-		"-s", agentSession, "-c", c.checkout, "--"}, c.argv()...)
+	// A TMUX SERVER OF ITS OWN, on a socket in the agent's state directory: a server the
+	// owner started from the terminal on the account's default socket would otherwise take
+	// the session, and give the agent that server's environment and umask, not this one's.
+	shellArgs := append([]string{"-c", `umask 077 && exec "$@"`, "billet-agent", c.tmux, "-S", c.socket(),
+		"new-session", "-d", "-s", agentSession, "-c", c.checkout, "--"}, c.argv()...)
 
 	//nolint:gosec // G204: the image's own shell and tmux, and the agent's argv validated above.
 	cmd := exec.CommandContext(ctx, "/bin/sh", shellArgs...)
@@ -203,9 +280,10 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 	cmd.Env = environment
 	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: account.credential(), Setsid: true}
 
-	// WHAT TMUX SAYS IS ITS OWN, bounded, and carries nothing of the environment.
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("start the agent's tmux session: %w: %s", err, bounded(strings.TrimSpace(string(out)), 200))
+	// NOTHING TMUX SAYS IS READ: it runs with the workspace's secrets in its environment,
+	// so its status alone is reported.
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("start the agent's tmux session: %w", err)
 	}
 
 	_, _ = fmt.Fprintf(env.Stdout, "started the agent in tmux session %s, in %s\n", agentSession, c.checkout)
@@ -216,8 +294,10 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 // agentRunning reports whether the agent's tmux session is there, asked as the account
 // whose tmux server it is: 0 is yes, 1 is no, anything else could not tell.
 func agentRunning(ctx context.Context, c agentStartConfig, account agentUser, environment []string) (bool, error) {
-	//nolint:gosec // G204: the image's own tmux and a fixed session name.
-	cmd := exec.CommandContext(ctx, c.tmux, "has-session", "-t", agentSession)
+	// AN EXACT NAME (=), never tmux's prefix or pattern match, which would read a session
+	// the owner named billet-agent-x as this one.
+	//nolint:gosec // G204: the image's own tmux, its socket and a fixed session name.
+	cmd := exec.CommandContext(ctx, c.tmux, "-S", c.socket(), "has-session", "-t", "="+agentSession)
 	cmd.Env = environment
 	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: account.credential()}
 
@@ -283,6 +363,29 @@ func agentAccount(name string) (agentUser, error) {
 // secrets first (an owner's ANTHROPIC_API_KEY, CLAUDE_CODE_OAUTH_TOKEN or OPENAI_API_KEY
 // among them), then what billet sets, which wins over a secret of the same name. A store
 // that cannot be read starts no agent, rather than one missing what its owner declared.
+// agentOwnNames are the environment's names the agent's start sets, or leaves unset,
+// itself: never a workspace secret's.
+var agentOwnNames = map[string]bool{
+	"HOME": true, "USER": true, "LOGNAME": true, "SHELL": true, "TERM": true, "LANG": true, "PATH": true,
+	"DISABLE_AUTOUPDATER": true, "CLAUDE_CONFIG_DIR": true, "CODEX_HOME": true,
+}
+
+// secretsForAgent is the workspace's secrets without the names the start sets itself: a
+// secret never says where the agent's configuration is (which would send its sign-in off
+// the owner's home, or onto the guest's disk where none is mounted), nor anything else
+// the start sets.
+func secretsForAgent(secrets []string) []string {
+	var kept []string
+
+	for _, kv := range secrets {
+		if name, _, _ := strings.Cut(kv, "="); !agentOwnNames[name] {
+			kept = append(kept, kv)
+		}
+	}
+
+	return kept
+}
+
 func agentEnvironment(c agentStartConfig, account agentUser) ([]string, error) {
 	var environment []string
 
@@ -292,7 +395,7 @@ func agentEnvironment(c agentStartConfig, account agentUser) ([]string, error) {
 			return nil, fmt.Errorf("read the workspace's secrets: %w", err)
 		}
 
-		environment = secrets
+		environment = secretsForAgent(secrets)
 	}
 
 	environment = append(environment, "HOME="+account.home, "USER="+account.name, "LOGNAME="+account.name,
@@ -386,7 +489,7 @@ func writeAgentState(dir, state string, stdin io.Reader, now time.Time) error {
 		return err
 	}
 
-	_, err = durablefile.Installer{}.Install(dir, "state.json", 0o644, func(w io.Writer) error {
+	_, err = durablefile.Installer{}.Install(dir, "state.json", 0o600, func(w io.Writer) error {
 		_, err := w.Write(append(out, '\n'))
 
 		return err

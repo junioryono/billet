@@ -52,12 +52,20 @@ if [ "$listing" != "codex-$target" ]; then
 	echo "install-codex: $archive holds something other than codex-$target alone" >&2
 	exit 1
 fi
-tar -xzf "$work/$archive" -C "$work" --no-same-owner "codex-$target"
-if [ -L "$work/codex-$target" ] || [ ! -f "$work/codex-$target" ]; then
+# A REGULAR MEMBER BY ITS OWN TYPE, read before anything is extracted: a hard link to a
+# file beside it would pass every test of what extraction left.
+kind=$(tar -tvzf "$work/$archive")
+if [ "${kind:0:1}" != - ]; then
+	echo "install-codex: codex-$target in $archive is not a regular file" >&2
+	exit 1
+fi
+mkdir "$work/out"
+tar -xzf "$work/$archive" -C "$work/out" --no-same-owner "codex-$target"
+if [ -L "$work/out/codex-$target" ] || [ ! -f "$work/out/codex-$target" ]; then
 	echo "install-codex: codex-$target in $archive is not a regular file" >&2
 	exit 1
 fi
 
 install -d -m 0755 "$root/usr/local/bin"
-install -m 0755 "$work/codex-$target" "$root/usr/local/bin/codex"
+install -m 0755 "$work/out/codex-$target" "$root/usr/local/bin/codex"
 echo "install-codex: installed codex $version for $target"

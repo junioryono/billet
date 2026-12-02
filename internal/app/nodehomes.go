@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 
 	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/config"
@@ -16,7 +17,12 @@ import (
 // subvolume before it is handed out, and revoked once that compute's VMM is gone.
 type cephHomes struct {
 	homes *ceph.Homes
+	// where is the cluster's configuration, the volume and the group the homes are in.
+	where string
 }
+
+// Where is the cluster, volume and group this node's homes are in.
+func (c cephHomes) Where() string { return c.where }
 
 // Attach provisions the owner's home and the key compute mounts it with.
 func (c cephHomes) Attach(ctx context.Context, compute string, req agentauth.HomeRequest) (node.HomeAttachment,
@@ -52,7 +58,24 @@ func NodeHomes(cfg *config.Config, deployment string) (map[string]node.HomeAttac
 		return nil, fmt.Errorf("node.ceph.homes: %w", err)
 	}
 
-	return map[string]node.HomeAttacher{nodeapi.HomeBackendCephFS: cephHomes{homes: homes}}, nil
+	conf := cfg.Node.Ceph.ConfPath
+	if conf == "" {
+		conf = "the default ceph.conf"
+	}
+
+	return map[string]node.HomeAttacher{nodeapi.HomeBackendCephFS: cephHomes{homes: homes,
+		where: "cephfs " + cfg.Node.Ceph.Homes.FS + "/" + cfg.Node.Ceph.Homes.Group + " by " + conf}}, nil
+}
+
+// NodeHomeRecords is the directory a node records each compute's home in, under its
+// node.state_dir: given whether or not it provisions homes now, so a record left from
+// before is still let go of, or refused could-not-tell, never forgotten.
+func NodeHomeRecords(cfg *config.Config) string {
+	if cfg.Node == nil || cfg.Node.StateDir == "" {
+		return ""
+	}
+
+	return filepath.Join(cfg.Node.StateDir, "homes")
 }
 
 // WorkspaceCapabilityWithHomes is a node's workspace capability with the home backends

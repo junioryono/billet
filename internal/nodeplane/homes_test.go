@@ -104,28 +104,28 @@ func TestAHomeIsRefusedWhereItDoesNotBelong(t *testing.T) {
 	}
 }
 
-// A DESTROY THAT LETS GO OF A HOME GOES ONLY TO A PROCESS THAT DOES (VersionHomes): an older
-// one would destroy the VMM and leave its key behind.
-func TestADestroyNamingAHomeGoesOnlyToAProcessThatTakesIt(t *testing.T) {
+// A DESTROY NAMING A HOME IS NEVER HELD FOR IT: a node lets go of what its own record
+// names, and a process below VersionHomes never attached a home, so the destroy that
+// would otherwise wait for an upgrade goes to either, and a current one is told the home.
+func TestADestroyNamingAHomeIsNeverHeldForIt(t *testing.T) {
 	t.Parallel()
 
 	p := New(slog.New(slog.DiscardHandler), deployment, time.Minute, WithRegistrar(&recordingRegistrar{}),
 		WithCommandTimeout(5*time.Second), WithHomesBackend(nodeapi.HomeBackendCephFS))
 	p.SetPollWindowForTest(50 * time.Millisecond)
 
-	register := func(version int, incarnation string) {
-		t.Helper()
-
+	for _, process := range []struct {
+		version     int
+		incarnation string
+	}{{nodeapi.VersionHomes - 1, "older"}, {nodeapi.VersionHomes, "current"}} {
 		node := releasedNode()
 		node.Provider = config.ProviderFirecracker
-		node.Version, node.MinVersion, node.Incarnation = version, nodeapi.MinVersion, incarnation
+		node.Version, node.MinVersion, node.Incarnation = process.version, nodeapi.MinVersion, process.incarnation
 
 		if _, err := p.Register(t.Context(), node); err != nil {
-			t.Fatalf("register at %d: %v", version, err)
+			t.Fatalf("register at %d: %v", process.version, err)
 		}
-	}
 
-	send := func() chan nodeapi.CommandResult {
 		answered := make(chan nodeapi.CommandResult, 1)
 
 		go func() {
@@ -140,35 +140,18 @@ func TestADestroyNamingAHomeGoesOnlyToAProcessThatTakesIt(t *testing.T) {
 
 		waitForQueued(t, p, "n1")
 
-		return answered
-	}
+		cmd, took, err := p.Poll(t.Context(), "n1", process.incarnation)
+		if err != nil || !took || cmd.Kind != nodeapi.CommandWorkspaceDestroy {
+			t.Fatalf("a process at %d polled %+v, %t, %v, want the destroy", process.version, cmd, took, err)
+		}
 
-	register(nodeapi.VersionHomes-1, "older")
-	answered := send()
+		if err := p.Result("n1", process.incarnation, nodeapi.CommandResult{ID: cmd.ID, OK: true,
+			Workspace: &nodeapi.WorkspaceResult{Stopped: true}}); err != nil {
+			t.Fatalf("result: %v", err)
+		}
 
-	if cmd, took, err := p.Poll(t.Context(), "n1", "older"); err != nil || took {
-		t.Fatalf("a process below the homes' wire was handed %s, %t, %v", cmd.Kind, took, err)
-	}
-
-	if res := <-answered; res.OK || !strings.Contains(res.Error, "was not delivered") {
-		t.Fatalf("a destroy an older process was not handed answered %+v, want not delivered", res)
-	}
-
-	register(nodeapi.VersionHomes, "current")
-	answered = send()
-
-	cmd, took, err := p.Poll(t.Context(), "n1", "current")
-	if err != nil || !took || cmd.Workspace == nil || cmd.Workspace.Home == nil ||
-		cmd.Workspace.Home.Owner.User != 7 {
-		t.Fatalf("a process at the homes' wire polled %+v, %t, %v, want the destroy naming its home", cmd, took, err)
-	}
-
-	if err := p.Result("n1", "current", nodeapi.CommandResult{ID: cmd.ID, OK: true,
-		Workspace: &nodeapi.WorkspaceResult{Stopped: true}}); err != nil {
-		t.Fatalf("result: %v", err)
-	}
-
-	if res := <-answered; !res.OK {
-		t.Fatalf("the destroy answered %+v", res)
+		if res := <-answered; !res.OK {
+			t.Fatalf("the destroy at %d answered %+v", process.version, res)
+		}
 	}
 }

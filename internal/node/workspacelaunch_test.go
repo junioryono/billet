@@ -31,6 +31,8 @@ type launchingHost struct {
 	held      bool
 	heldErr   error
 	askedHeld []string
+	// launchErr fails every launch, leaving no instance.
+	launchErr error
 }
 
 func (h *launchingHost) CheckoutMayHoldData(_ context.Context, volume string) (bool, error) {
@@ -53,6 +55,11 @@ func (h *launchingHost) LaunchWorkspace(
 	defer h.mu.Unlock()
 
 	h.launched = append(h.launched, spec)
+
+	// A LAUNCH THAT FAILS, leaving no instance, as one whose restore was refused does.
+	if h.launchErr != nil {
+		return nil, h.launchErr
+	}
 
 	if inst, ok := h.live[spec.Name]; ok && !inst.Running && h.tearsDown {
 		delete(h.live, spec.Name)

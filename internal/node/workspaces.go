@@ -600,7 +600,7 @@ func (r *Runner) workspaceLaunch(
 	if err != nil {
 		r.answerFailedStart(ctx, host, name, cmd.Volume, out)
 
-		return err
+		return errors.Join(err, r.homeNotAttached(ctx, cmd.Compute, home, out))
 	}
 
 	// ASKED EVEN OF ONE THAT RUNS, because a launch is idempotent by its instance name
@@ -610,7 +610,7 @@ func (r *Runner) workspaceLaunch(
 	if err != nil {
 		r.answerFailedStart(ctx, host, name, cmd.Volume, out)
 
-		return err
+		return errors.Join(err, r.releaseFailedHome(ctx, cmd.Compute, home, out))
 	}
 
 	launched, err := host.LaunchWorkspace(ctx, spec, cmd.Snapshot, providerSnapshotEvidence(*cmd.Golden))
@@ -618,7 +618,8 @@ func (r *Runner) workspaceLaunch(
 		out.Absent = errors.Is(err, provider.ErrGoldenAbsent)
 		r.answerFailedStart(ctx, host, name, cmd.Volume, out)
 
-		return fmt.Errorf("start workspace %s: %w", cmd.Workspace, err)
+		return errors.Join(fmt.Errorf("start workspace %s from golden snapshot %s: %w", cmd.Workspace, cmd.Snapshot, err),
+			r.releaseFailedHome(ctx, cmd.Compute, home, out))
 	}
 
 	if launched != nil {
@@ -703,21 +704,22 @@ func (r *Runner) workspaceResume(ctx context.Context, cmd nodeapi.WorkspaceComma
 	if err != nil {
 		out.NothingStarted = true
 
-		return err
+		return errors.Join(err, r.homeNotAttached(ctx, cmd.Compute, home, out))
 	}
 
 	spec, err := workspaceSpec(name, cmd, deliveries, attached)
 	if err != nil {
 		out.NothingStarted = true
 
-		return err
+		return errors.Join(err, r.releaseFailedHome(ctx, cmd.Compute, home, out))
 	}
 
 	if _, err := host.ResumeWorkspace(ctx, spec,
 		providerGenerationEvidence(*cmd.GenerationEvidence)); err != nil {
 		out.NothingStarted = r.nothingStarted(ctx, name)
 
-		return fmt.Errorf("resume workspace %s: %w", cmd.Workspace, err)
+		return errors.Join(fmt.Errorf("resume workspace %s: %w", cmd.Workspace, err),
+			r.releaseFailedHome(ctx, cmd.Compute, home, out))
 	}
 
 	return nil
@@ -832,22 +834,55 @@ func (r *Runner) workspaceDestroy(ctx context.Context, cmd nodeapi.WorkspaceComm
 // asks again, finds the VMM gone, and detaches again, and the compute stays charged
 // until its home is let go of, the obligation being the compute's.
 func (r *Runner) detachHome(ctx context.Context, cmd nodeapi.WorkspaceCommand) error {
-	if cmd.Home == nil {
+	var hint *agentauth.HomeRequest
+
+	if cmd.Home != nil {
+		req, err := homeRequest(*cmd.Home)
+		if err != nil {
+			return fmt.Errorf("the destroy's home: %w", err)
+		}
+
+		hint = &req
+	}
+
+	return r.releaseHome(ctx, cmd.Compute, hint)
+}
+
+// homeNotAttached answers a start whose home could not be attached: what the attach
+// may have given is let go of, and a start that then provably started nothing is
+// answered not attempted, so the plane asks it again rather than refuse it. A cluster
+// that did not answer for a moment would otherwise end a new workspace (a refused
+// create is destroyed) or send a resumed one to recovery.
+func (r *Runner) homeNotAttached(ctx context.Context, compute string, home *agentauth.HomeRequest,
+	out *nodeapi.WorkspaceResult,
+) error {
+	err := r.releaseFailedHome(ctx, compute, home, out)
+
+	if out.NothingStarted {
+		out.NothingStarted, out.NotAttempted = false, true
+	}
+
+	return err
+}
+
+// releaseFailedHome lets go of what a failed start's compute was given to its owner's
+// home, once the start is answered as one that left no VMM: the plane then records the
+// compute refused or gone and never sends it a destroy, so this is the one moment its key
+// is revoked. A home that cannot be let go of answers the start as could-not-tell, so the
+// plane asks again, rather than leave a key no destroy will ever name. A start whose VMM
+// may still run keeps its key, which its destroy revokes.
+func (r *Runner) releaseFailedHome(ctx context.Context, compute string, home *agentauth.HomeRequest,
+	out *nodeapi.WorkspaceResult,
+) error {
+	if home == nil || (!out.NothingStarted && !out.Stopped) {
 		return nil
 	}
 
-	req, err := homeRequest(*cmd.Home)
-	if err != nil {
-		return fmt.Errorf("the destroy's home: %w", err)
-	}
+	if err := r.releaseHome(ctx, compute, home); err != nil {
+		out.NothingStarted, out.Stopped, out.NotAttempted = false, false, false
 
-	a, err := r.homeAttacher(req)
-	if err != nil {
-		return fmt.Errorf("detach %s's home: %w", cmd.Compute, err)
-	}
-
-	if err := a.Detach(ctx, cmd.Compute, req); err != nil {
-		return fmt.Errorf("detach %s's home: %w", cmd.Compute, err)
+		return fmt.Errorf("its VMM is gone and its home's key could not be revoked, so whether the start is over "+
+			"could not be told: %w", err)
 	}
 
 	return nil

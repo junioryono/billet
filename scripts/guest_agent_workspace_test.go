@@ -66,10 +66,10 @@ func TestTheWorkspaceAgentMountsItsCheckoutOnlyAfterTheSwap(t *testing.T) {
 			want: []string{"fetch workload", "remint", "fetch workload", "after"}},
 		{name: "a workload read that got no answer, then a workspace's", workload: "?-workspace", bytes: size,
 			sectors: "67108864", fs: "ext4", want: []string{"fetch workload", "remint", "fetch workload",
-				"fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb", "chown runner:runner", "fetch home", "fetch previews"}},
+				"fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb", "chown runner:runner", "fetch previews"}},
 		{name: "a new checkout", workload: "workspace", bytes: size, sectors: "67108864", blkid: 2,
 			want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "blkid", "cmp -s -n 1048576 /dev/vdb /dev/zero", "mkfs.ext4 /dev/vdb",
-				"mount /dev/vdb", "chown runner:runner", "fetch home", "fetch previews"}},
+				"mount /dev/vdb", "chown runner:runner", "fetch previews"}},
 		// BLKID'S 2 IS ALSO A DEVICE IT COULD NOT READ: a checkout is formatted only on a
 		// whole read of zeros.
 		{name: "a checkout blkid could not read", workload: "workspace", bytes: size, sectors: "67108864",
@@ -80,17 +80,17 @@ func TestTheWorkspaceAgentMountsItsCheckoutOnlyAfterTheSwap(t *testing.T) {
 			want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "blkid", "cmp -s -n 1048576 /dev/vdb /dev/zero"}, exit: 1},
 		{name: "a checkout from an earlier VMM", workload: "workspace", bytes: size, sectors: "67108864",
 			fs: "ext4", want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb",
-				"chown runner:runner", "fetch home", "fetch previews"}},
+				"chown runner:runner", "fetch previews"}},
 		{name: "a host that says it later", workload: "workspace", bytes: "-", sectors: "67108864", fs: "ext4",
 			want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "fetch checkout-bytes", "blkid",
-				"mount /dev/vdb", "chown runner:runner", "fetch home", "fetch previews"}},
+				"mount /dev/vdb", "chown runner:runner", "fetch previews"}},
 		{name: "a host that never says it", workload: "workspace", sectors: "67108864", blkid: 2, never: true,
 			want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes"}, exit: 1},
 		// A READ THAT GOT NO ANSWER IS ASKED AGAIN, AFTER A FRESH TOKEN, and the answer that
 		// follows is taken: what a wait that outlived its token gets.
 		{name: "a read that got no answer, then one", workload: "workspace", bytes: "?-", sectors: "67108864",
 			fs: "ext4", bounded: true, want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "remint", "fetch checkout-bytes",
-				"blkid", "mount /dev/vdb", "chown runner:runner", "fetch home", "fetch previews"}},
+				"blkid", "mount /dev/vdb", "chown runner:runner", "fetch previews"}},
 		// AND WAITED OUT, as production does without a bound.
 		{name: "a checkout-bytes that could not be read", workload: "workspace", bytes: "?", sectors: "67108864",
 			never: true, want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "remint"}, exit: 1},
@@ -112,11 +112,11 @@ func TestTheWorkspaceAgentMountsItsCheckoutOnlyAfterTheSwap(t *testing.T) {
 		// before the checkout is asked about.
 		{name: "an empty delivery list", workload: "workspace", deliveries: "[]", bytes: size,
 			sectors: "67108864", fs: "ext4", want: []string{"fetch workload", "fetch deliveries",
-				"fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb", "chown runner:runner", "fetch home", "fetch previews"}},
+				"fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb", "chown runner:runner", "fetch previews"}},
 		{name: "a deliveries read that got no answer, then none", workload: "workspace", deliveries: "?-[]",
 			bytes: size, sectors: "67108864", fs: "ext4", want: []string{"fetch workload", "fetch deliveries",
 				"remint", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb",
-				"chown runner:runner", "fetch home", "fetch previews"}},
+				"chown runner:runner", "fetch previews"}},
 		// WHERE THE HOST SAYS, AND ONLY A PATH OF THE SHAPE IT MAKES: none, or one outside
 		// /work/<owner>/<name>, mounts nothing and touches no device.
 		{name: "no checkout directory", workload: "workspace", checkoutDir: "-", bytes: size,
@@ -130,7 +130,7 @@ func TestTheWorkspaceAgentMountsItsCheckoutOnlyAfterTheSwap(t *testing.T) {
 				"fetch checkout-dir"}, exit: 1},
 		{name: "a dotted repository's checkout", workload: "workspace", checkoutDir: "/work/acme/.github",
 			bytes: size, sectors: "67108864", fs: "ext4", want: []string{"fetch workload", "fetch deliveries",
-				"fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb", "chown runner:runner", "fetch home", "fetch previews"}},
+				"fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb", "chown runner:runner", "fetch previews"}},
 		{name: "a checkout directory naming the workspace", workload: "workspace", checkoutDir: "/workspace",
 			bytes: size, sectors: "67108864", fs: "ext4", want: []string{"fetch workload", "fetch deliveries",
 				"fetch checkout-dir"}, exit: 1},
@@ -142,7 +142,7 @@ func TestTheWorkspaceAgentMountsItsCheckoutOnlyAfterTheSwap(t *testing.T) {
 		{name: "a repository token on a fork made unique", workload: "workspace", unique: true,
 			deliveries: `[{"kind":"repository-token"}]`, bytes: size, sectors: "67108864", fs: "ext4",
 			want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "blkid",
-				"mount /dev/vdb", "chown runner:runner", "fetch home", "fetch previews"}},
+				"mount /dev/vdb", "chown runner:runner", "fetch previews"}},
 		{name: "a kind this guest does not receive", workload: "workspace", unique: true,
 			deliveries: `[{"kind":"model-credential"}]`, bytes: size, sectors: "67108864", fs: "ext4",
 			want: []string{"fetch workload", "fetch deliveries"}, exit: 1},
@@ -156,12 +156,12 @@ func TestTheWorkspaceAgentMountsItsCheckoutOnlyAfterTheSwap(t *testing.T) {
 				"git config --system --replace-all credential.https://github.com.helper",
 				"git config --system --replace-all credential.https://github.com.useHttpPath",
 				"fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb", "chown runner:runner",
-				"fetch home", "fetch guest-browser", "fetch guest-attach", "fetch previews"}},
+				"fetch guest-browser", "fetch guest-attach", "fetch previews"}},
 		{name: "a git that cannot be told", workload: "workspace", billet: true, gitFails: true, bytes: size,
 			sectors: "67108864", fs: "ext4", want: []string{"fetch workload", "fetch deliveries",
 				"git config --system --replace-all credential.https://github.com.helper",
 				"fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb", "chown runner:runner",
-				"fetch home", "fetch guest-browser", "fetch guest-attach", "fetch previews"}},
+				"fetch guest-browser", "fetch guest-attach", "fetch previews"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

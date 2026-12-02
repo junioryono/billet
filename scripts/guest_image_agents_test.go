@@ -120,6 +120,30 @@ func codexArchive(t *testing.T, files map[string]string) []byte {
 	return buf.Bytes()
 }
 
+// codexLink is a release's archive whose one entry, named, is a hard link to target.
+func codexLink(t *testing.T, name, target string) []byte {
+	t.Helper()
+
+	var buf bytes.Buffer
+
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+
+	if err := tw.WriteHeader(&tar.Header{Name: name, Linkname: target, Mode: 0o755, Typeflag: tar.TypeLink}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	return buf.Bytes()
+}
+
 // THE SECOND AGENT IS INSTALLED ONLY FROM THE PINNED ARCHIVE, HOLDING ITS ONE BINARY: an
 // archive whose sum is not the pin's, or one holding anything else, installs nothing.
 func TestTheCodexInstallerInstallsOnlyThePinnedArchivesBinary(t *testing.T) {
@@ -130,15 +154,20 @@ func TestTheCodexInstallerInstallsOnlyThePinnedArchivesBinary(t *testing.T) {
 
 	good := codexArchive(t, map[string]string{binary: "the agent"})
 	extra := codexArchive(t, map[string]string{binary: "the agent", "../escape": "x"})
+	linked := codexLink(t, binary, "/etc/passwd")
 
 	for name, tc := range map[string]struct {
 		pinned, served []byte
 		ok             bool
+		// says is what the installer's refusal says, where it is its own.
+		says string
 	}{
-		"the pinned archive":       {good, good, true},
-		"another archive":          {good, codexArchive(t, map[string]string{binary: "else"}), false},
-		"an archive holding more":  {extra, extra, false},
-		"an archive of other name": {codexArchive(t, map[string]string{"codex": "x"}), codexArchive(t, map[string]string{"codex": "x"}), false},
+		"the pinned archive":       {good, good, true, ""},
+		"another archive":          {good, codexArchive(t, map[string]string{binary: "else"}), false, ""},
+		"an archive holding more":  {extra, extra, false, "holds something other than"},
+		"an archive of other name": {codexArchive(t, map[string]string{"codex": "x"}), codexArchive(t, map[string]string{"codex": "x"}), false, "holds something other than"},
+		// REFUSED BY ITS OWN TYPE, before anything is extracted, never by what tar does with it.
+		"its binary a hard link": {linked, linked, false, "is not a regular file"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -164,6 +193,8 @@ func TestTheCodexInstallerInstallsOnlyThePinnedArchivesBinary(t *testing.T) {
 				t.Errorf("the pinned archive's binary was not installed: %v %v\n%s", err, readErr, out)
 			case !tc.ok && (err == nil || readErr == nil):
 				t.Errorf("an archive that is not the pinned one installed something (%v):\n%s", err, out)
+			case tc.says != "" && !strings.Contains(out, tc.says):
+				t.Errorf("the installer refused without saying %q:\n%s", tc.says, out)
 			}
 
 			if _, err := os.Stat(filepath.Join(dir, "root", "usr", "local", "escape")); err == nil {

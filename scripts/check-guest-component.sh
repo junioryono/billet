@@ -206,7 +206,9 @@ present() {
 	while read -r kind path; do
 		case "$kind" in
 		x)
-			chroot --userspec=runner:runner "$root" test -x "$path" ||
+			# A FILE, as -x alone also answers yes for a directory the runner may search.
+			{ chroot --userspec=runner:runner "$root" test -f "$path" &&
+				chroot --userspec=runner:runner "$root" test -x "$path"; } ||
 				fail "$name: $path is not an executable the runner can run in the completed image"
 			;;
 		d)

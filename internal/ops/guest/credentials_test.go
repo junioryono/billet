@@ -93,6 +93,48 @@ func TestTheHomeHandlerRefusesWhatTheRulesRefuse(t *testing.T) {
 	}
 }
 
+// THE RECEIVER MOUNTS A HOME IT IS HANDED (#513): its handlers carry the home's as well
+// as the set's, so a home pushed to a guest of this billet is never answered as one this
+// guest mounts none of, which its node would read as a golden to build again.
+func TestTheReceiverHandsAHomeToItsMount(t *testing.T) {
+	t.Parallel()
+
+	h := receiverHandlers(&guestsecrets.Store{UID: 1001, GID: 1001}, slog.New(slog.DiscardHandler))
+	if h.Set == nil || h.Home == nil {
+		t.Fatalf("the receiver's handlers are %+v, want a set's and a home's", h)
+	}
+
+	if got := h.Home([]byte(`{"kind":"nfs"}`)); got.Outcome != guestsecrets.HomeRefused ||
+		got.Reason != guestsecrets.HomeReasonRules {
+		t.Errorf("the receiver's home handler answered %+v to a home it refuses, want its rules'", got)
+	}
+}
+
+// A START'S REQUEST IS READ ONLY FROM A FILE ROOT ALONE MAY WRITE, as one request.
+func TestAnAgentsRequestIsRootsAlone(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "agent-start.json")
+	if err := os.WriteFile(path, []byte(`{"checkout":"/work/a/b","name":"x"}`), 0o644); err != nil { //nolint:gosec // G306: read back by the test.
+		t.Fatal(err)
+	}
+
+	var c agentStartConfig
+
+	err := readAgentRequest(path, &c)
+
+	switch {
+	case os.Geteuid() != 0 && (err == nil || !strings.Contains(err.Error(), "root alone may write")):
+		t.Errorf("a request of another account's was read: %v", err)
+	case os.Geteuid() == 0 && (err != nil || c.checkout != "/work/a/b" || c.name != "x"):
+		t.Errorf("root's request read as %+v, %v", c, err)
+	}
+
+	if err := readAgentRequest(filepath.Join(t.TempDir(), "none"), &c); err == nil {
+		t.Error("a request that is not there was read")
+	}
+}
+
 func installedAgent(t *testing.T) string {
 	t.Helper()
 
@@ -198,6 +240,19 @@ func TestTheAgentsEnvironmentIsBilletsOwn(t *testing.T) {
 		if strings.Contains(kv, "BILLET_LEAK_CHECK") {
 			t.Errorf("the starter's own environment reached the agent: %s", kv)
 		}
+	}
+}
+
+// A SECRET NEVER SAYS WHERE THE AGENT'S CONFIGURATION IS, nor anything else the start
+// sets: an owner's ANTHROPIC_API_KEY reaches the agent, a CLAUDE_CONFIG_DIR does not.
+func TestASecretNeverSetsTheAgentsOwnNames(t *testing.T) {
+	t.Parallel()
+
+	got := secretsForAgent([]string{"ANTHROPIC_API_KEY=sk-test", "CLAUDE_CONFIG_DIR=/tmp/elsewhere",
+		"CODEX_HOME=/tmp/elsewhere", "HOME=/root", "DISABLE_AUTOUPDATER=0", "NPM_TOKEN=npm-test"})
+
+	if want := []string{"ANTHROPIC_API_KEY=sk-test", "NPM_TOKEN=npm-test"}; !slices.Equal(got, want) {
+		t.Errorf("the agent is given %q of the secrets, want %q", got, want)
 	}
 }
 

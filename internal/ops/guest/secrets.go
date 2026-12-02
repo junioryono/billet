@@ -100,7 +100,14 @@ func secretsServe(ctx context.Context, env cli.Env, args []string) error {
 		return fmt.Errorf("billet guest secrets serve: %w", err)
 	}
 
-	return guestsecrets.Serve(ctx, listener, guestsecrets.Handlers{Set: store.Apply, Home: mountHome(agentguest.HomeOwner{UID: store.UID, GID: store.GID}, log)}, log)
+	return guestsecrets.Serve(ctx, listener, receiverHandlers(store, log), log)
+}
+
+// receiverHandlers are what the receiver does with each exchange: a set applied to
+// store, and a home mounted for its account (#513).
+func receiverHandlers(store *guestsecrets.Store, log *slog.Logger) guestsecrets.Handlers {
+	return guestsecrets.Handlers{Set: store.Apply,
+		Home: mountHome(agentguest.HomeOwner{UID: store.UID, GID: store.GID}, log)}
 }
 
 // secretsPlace is `billet guest secrets place`, which the agent runs once the checkout

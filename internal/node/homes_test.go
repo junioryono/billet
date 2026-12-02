@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -26,6 +27,19 @@ type recordingHomes struct {
 	detached  []string
 	attachErr error
 	detachErr error
+	// where is what Where answers; empty is "cephfs homes/billet".
+	where string
+}
+
+func (h *recordingHomes) Where() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	if h.where == "" {
+		return "cephfs homes/billet"
+	}
+
+	return h.where
 }
 
 func (h *recordingHomes) Attach(_ context.Context, compute string, req agentauth.HomeRequest) (HomeAttachment,
@@ -76,8 +90,17 @@ func aHomeDelivery() nodeapi.WorkspaceDelivery {
 		Backend: nodeapi.HomeBackendCephFS, Owner: nodeapi.HomeOwner{Org: 42, User: 7}}}
 }
 
-// homesRunner is a launching runner that provisions homes through homes.
+// homesRunner is a launching runner that provisions homes through homes, recording
+// them in a directory of the test's.
 func homesRunner(t *testing.T, live map[string]*provider.Instance, homes *recordingHomes) (*Runner, *launchingHost) {
+	t.Helper()
+
+	return homesRunnerAt(t, live, homes, filepath.Join(t.TempDir(), "homes"))
+}
+
+// homesRunnerAt is homesRunner recording its homes in records.
+func homesRunnerAt(t *testing.T, live map[string]*provider.Instance, homes *recordingHomes, records string,
+) (*Runner, *launchingHost) {
 	t.Helper()
 
 	if live == nil {
@@ -87,9 +110,9 @@ func homesRunner(t *testing.T, live map[string]*provider.Instance, homes *record
 	host := &launchingHost{fakeProvider: &fakeProvider{kind: config.ProviderFirecracker, live: live}}
 	a, node := newAllocatorWithHost(t)
 
-	var opts []Option
+	opts := []Option{WithHomes(nil, records)}
 	if homes != nil {
-		opts = append(opts, WithHomes(map[string]HomeAttacher{nodeapi.HomeBackendCephFS: homes}))
+		opts = []Option{WithHomes(map[string]HomeAttacher{nodeapi.HomeBackendCephFS: homes}, records)}
 	}
 
 	return New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, host, nil, opts...), host
@@ -155,6 +178,63 @@ func TestAStartWhoseHomeCannotBeAttachedStartsNothing(t *testing.T) {
 	if len(host.specs()) != 0 {
 		t.Errorf("the backend was asked to launch %d workspaces without their home", len(host.specs()))
 	}
+
+	// ASKED AGAIN, NEVER REFUSED: a refused create is destroyed, and a cluster that did not
+	// answer for a moment is no reason to end a new workspace. What the attach may have
+	// given is let go of first.
+	if !res.Workspace.NotAttempted || res.Workspace.NothingStarted || res.Workspace.Stopped {
+		t.Errorf("a start whose home could not be attached answered %+v, want it not attempted", res.Workspace)
+	}
+
+	if _, detached := homes.seen(); len(detached) != 1 {
+		t.Errorf("what the failed attach may have given was let go of %d times, want once", len(detached))
+	}
+}
+
+// A FAILED START WHOSE VMM IS PROVED GONE LETS GO OF ITS HOME, since the plane then never
+// sends it a destroy; and one whose home cannot be let go of is answered could-not-tell,
+// never as one that started nothing, so the plane asks again.
+func TestAFailedStartLetsGoOfItsHome(t *testing.T) {
+	t.Parallel()
+
+	for name, c := range map[string]struct {
+		detachErr error
+		nothing   bool
+	}{
+		"its home let go of":     {nil, true},
+		"its home not let go of": {errors.New("the cluster did not answer"), false},
+	} {
+		homes := &recordingHomes{detachErr: c.detachErr}
+		r, host := homesRunner(t, nil, homes)
+		host.launchErr = errors.New("the restore was refused")
+
+		cmd := aLaunch()
+		cmd.Deliveries = nodeapi.WorkspaceDeliveries{aHomeDelivery()}
+
+		res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, false)
+		if res.OK || res.Workspace.NothingStarted != c.nothing || res.Workspace.Stopped {
+			t.Errorf("%s: a failed start answered %+v", name, res)
+		}
+
+		// THE GOLDEN IT WAS STARTED FROM IS NAMED, which a guest too old to mount a home
+		// is built again from.
+		if cmd.Snapshot == "" || !strings.Contains(res.Error, cmd.Snapshot) {
+			t.Errorf("%s: a failed start does not name its golden's snapshot %q: %s", name, cmd.Snapshot, res.Error)
+		}
+
+		attached, detached := homes.seen()
+		if len(attached) != 1 {
+			t.Errorf("%s: attached %v", name, attached)
+		}
+
+		if want := c.detachErr == nil; (len(detached) == 1) != want {
+			t.Errorf("%s: detached %v", name, detached)
+		}
+
+		if c.detachErr != nil && !strings.Contains(res.Error, "could not be told") {
+			t.Errorf("%s: answered %q, want it to say the start's end could not be told", name, res.Error)
+		}
+	}
 }
 
 // A NODE THAT PROVISIONS NO HOME ON A START'S BACKEND REFUSES IT BEFORE ANYTHING IS ASKED
@@ -213,6 +293,107 @@ func TestADestroyDetachesTheHomeOnceTheVMMIsGone(t *testing.T) {
 	res = r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceDestroy, cmd, false)
 	if res.OK || !strings.Contains(res.Error, "detach") {
 		t.Errorf("a destroy whose detach failed answered %+v, want an error the plane asks again on", res)
+	}
+}
+
+// WHAT A COMPUTE WAS GIVEN IS LET GO OF BY THIS NODE'S RECORD, never by what a destroy
+// happens to carry: a plane whose homes were turned off since sends none and the key is
+// still revoked; a backend that moved, or this node no longer having one, is
+// could-not-tell; and a home named to a node that never gave one is nothing to let go of.
+func TestADestroyLetsGoOfWhatItsRecordNames(t *testing.T) {
+	t.Parallel()
+
+	compute := strings.Repeat("c", workspace.IDLength)
+	name := provider.InstanceName(compute)
+	req := agentauth.HomeRequest{Backend: nodeapi.HomeBackendCephFS, Owner: agentauth.Owner{Org: 42, User: 7}}
+	destroy := nodeapi.WorkspaceCommand{Compute: compute, Provider: config.ProviderFirecracker}
+
+	for label, c := range map[string]struct {
+		recorded  bool
+		where     string
+		noBackend bool
+		carries   bool
+		ok        bool
+		detached  []string
+	}{
+		"recorded, the destroy carries none":   {recorded: true, ok: true, detached: []string{compute + "/cephfs"}},
+		"recorded, carried as well":            {recorded: true, carries: true, ok: true, detached: []string{compute + "/cephfs"}},
+		"recorded, its backend moved since":    {recorded: true, where: "cephfs other/billet"},
+		"recorded, no backend on this node":    {recorded: true, noBackend: true},
+		"never recorded, carried, no backend":  {carries: true, noBackend: true, ok: true},
+		"never recorded, carried, its backend": {carries: true, ok: true, detached: []string{compute + "/cephfs"}},
+		"never recorded, none carried":         {ok: true},
+	} {
+		t.Run(label, func(t *testing.T) {
+			t.Parallel()
+
+			records := filepath.Join(t.TempDir(), "homes")
+
+			// THE RECORD AS THE NODE THAT ATTACHED WROTE IT, before the backend changed.
+			if c.recorded {
+				writer, _ := homesRunnerAt(t, nil, &recordingHomes{}, records)
+				if err := writer.recordHome(compute, req, "cephfs homes/billet"); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			homes := &recordingHomes{where: c.where}
+			if c.noBackend {
+				homes = nil
+			}
+
+			r, _ := homesRunnerAt(t, map[string]*provider.Instance{name: {ID: name, Name: name, Running: true}}, homes,
+				records)
+
+			cmd := destroy
+			if c.carries {
+				cmd.Home = aHomeDelivery().Home
+			}
+
+			res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceDestroy, cmd, false)
+			if res.OK != c.ok {
+				t.Fatalf("the destroy answered %+v, want OK %v", res, c.ok)
+			}
+
+			if homes != nil {
+				if _, detached := homes.seen(); !slices.Equal(detached, c.detached) {
+					t.Errorf("detached %v, want %v", detached, c.detached)
+				}
+			}
+
+			_, found, err := r.readHomeRecord(compute)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if want := c.recorded && !c.ok; found != want {
+				t.Errorf("the record is there: %v, want %v (kept only while what it names is not let go of)", found, want)
+			}
+		})
+	}
+}
+
+// A START RECORDS ITS HOME BEFORE ANYTHING IS ATTACHED, so what the attach gave is let go
+// of whatever comes after.
+func TestAStartRecordsItsHomeBeforeAttaching(t *testing.T) {
+	t.Parallel()
+
+	homes := &recordingHomes{attachErr: errors.New("the cluster did not answer"),
+		detachErr: errors.New("nor here")}
+	r, _ := homesRunner(t, nil, homes)
+
+	cmd := aLaunch()
+	cmd.Deliveries = nodeapi.WorkspaceDeliveries{aHomeDelivery()}
+
+	_ = r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, false)
+
+	rec, found, err := r.readHomeRecord(cmd.Compute)
+	if err != nil || !found {
+		t.Fatalf("a start whose attach failed and was not let go of left no record (%v): its key could be lost", err)
+	}
+
+	if rec.Org != 42 || rec.User != 7 || rec.Backend != nodeapi.HomeBackendCephFS || rec.Where != "cephfs homes/billet" {
+		t.Errorf("the record is %+v", rec)
 	}
 }
 

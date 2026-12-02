@@ -1,6 +1,8 @@
 package scripts_test
 
 import (
+	"bytes"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -95,7 +97,8 @@ echo "home=$workspace_home" >>"$CALLS"
 }
 
 // THE CODING AGENT STARTS ONLY WHERE THE IMAGE CARRIES IT, THE HOST NAMED ITS WORKSPACE AND
-// ANY HOME SAID IS MOUNTED (#1151), through billet's own command, in the checkout, on the
+// ANY HOME SAID IS MOUNTED (#1151), through a unit of its own whose tmux server outlives
+// the agent, given a request of root's naming the checkout, the workspace and the
 // conversation the host names; and one that does not start costs the workspace nothing.
 func TestTheWorkspaceAgentStartsTheCodingAgentOnlyWhereItCan(t *testing.T) {
 	t.Parallel()
@@ -104,38 +107,39 @@ func TestTheWorkspaceAgentStartsTheCodingAgentOnlyWhereItCan(t *testing.T) {
 
 	const conversation = "550e8400-e29b-41d4-a716-446655440000"
 
-	start := "billet guest agent start --checkout /work/acme/web --name feature-x"
+	start := "systemctl start --no-block billet-guest-coding-agent.service"
+	fetches := []string{"check home", "fetch workspace-name", "fetch agent-conversation", start}
 
 	for _, tc := range []struct {
 		name                     string
 		home, name_, conv        string
 		noAgent, noBillet, fails bool
 		calls                    []string
+		request                  string
 	}{
-		{name: "a new conversation with its home", home: "1", name_: "feature-x",
-			calls: []string{"fetch workspace-name", "fetch agent-conversation", start + " --home"}},
-		{name: "a resumed conversation", home: "1", name_: "feature-x", conv: conversation,
-			calls: []string{"fetch workspace-name", "fetch agent-conversation",
-				start + " --home --conversation " + conversation}},
-		{name: "no home configured", name_: "feature-x",
-			calls: []string{"fetch workspace-name", "fetch agent-conversation", start}},
-		{name: "a home said and not mounted", home: "missing", name_: "feature-x"},
-		{name: "no name from the host", home: "1", calls: []string{"fetch workspace-name"}},
+		{name: "a new conversation with its home", home: "1", name_: "feature-x", calls: fetches,
+			request: `{"checkout":"/work/acme/web","name":"feature-x","home":true}`},
+		{name: "a resumed conversation", home: "1", name_: "feature-x", conv: conversation, calls: fetches,
+			request: `{"checkout":"/work/acme/web","name":"feature-x","conversation":"` + conversation + `","home":true}`},
+		{name: "no home configured", name_: "feature-x", calls: fetches,
+			request: `{"checkout":"/work/acme/web","name":"feature-x"}`},
+		{name: "a home said and not mounted", home: "missing", name_: "feature-x", calls: []string{"check home"}},
+		{name: "no name from the host", home: "1", calls: []string{"check home", "fetch workspace-name"}},
 		{name: "no agent in the image", home: "1", name_: "feature-x", noAgent: true},
 		{name: "no billet in the guest", home: "1", name_: "feature-x", noBillet: true},
-		{name: "an agent that does not start", home: "1", name_: "feature-x", fails: true,
-			calls: []string{"fetch workspace-name", "fetch agent-conversation", start + " --home"}},
+		{name: "a unit that does not start", home: "1", name_: "feature-x", fails: true, calls: fetches,
+			request: `{"checkout":"/work/acme/web","name":"feature-x","home":true}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
 			dir := t.TempDir()
 			calls := filepath.Join(dir, "calls")
+			request := filepath.Join(dir, "agent-start.json")
 
 			billet := filepath.Join(dir, "billet")
 			if !tc.noBillet {
-				program := "#!/bin/sh\necho \"billet $*\" >>\"$CALLS\"\nexit \"$FAILS\"\n"
-				if err := forkSafeWriteFile(billet, []byte(program), 0o755); err != nil {
+				if err := forkSafeWriteFile(billet, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -151,6 +155,10 @@ func TestTheWorkspaceAgentStartsTheCodingAgentOnlyWhereItCan(t *testing.T) {
 log() { echo "billet-agent: $*" >&2; }
 remint() { echo remint >>"$CALLS"; }
 sleep() { :; }
+systemctl() {
+	echo "systemctl $*" >>"$CALLS"
+	return "$FAILS"
+}
 fetch() {
 	echo "fetch $1" >>"$CALLS"
 	case "$1" in
@@ -159,8 +167,12 @@ fetch() {
 	*) return 3 ;;
 	esac
 }
+check_home() {
+	echo "check home" >>"$CALLS"
+	workspace_home=$HOME_STATE
+}
 workspace_checkout=/work/acme/web
-workspace_home=$HOME_STATE
+workspace_home=
 ` + block + `
 start_agent
 echo after >>"$CALLS"
@@ -168,7 +180,7 @@ echo after >>"$CALLS"
 
 			cmd := exec.CommandContext(t.Context(), "bash", "-c", script)
 			cmd.Env = append(os.Environ(), "CALLS="+calls, "NAME="+tc.name_, "CONV="+tc.conv, "HOME_STATE="+tc.home,
-				"GUEST_BILLET="+billet, "BILLET_AGENT_CLAUDE="+claude,
+				"GUEST_BILLET="+billet, "BILLET_AGENT_CLAUDE="+claude, "BILLET_AGENT_REQUEST="+request,
 				"FAILS="+map[bool]string{false: "0", true: "1"}[tc.fails])
 
 			if out, err := cmd.CombinedOutput(); err != nil {
@@ -184,8 +196,29 @@ echo after >>"$CALLS"
 			if want := append(slices.Clone(tc.calls), "after"); !slices.Equal(got, want) {
 				t.Errorf("the block did %v, want %v", got, want)
 			}
+
+			written, err := os.ReadFile(request)
+
+			switch {
+			case tc.request == "" && err == nil:
+				t.Errorf("a start that should not happen wrote a request: %s", written)
+			case tc.request != "" && (err != nil || strings.TrimSpace(compactJSON(t, written)) != tc.request):
+				t.Errorf("the request is %s (%v), want %s", written, err, tc.request)
+			}
 		})
 	}
+}
+
+// compactJSON is raw as one line of JSON.
+func compactJSON(t *testing.T, raw []byte) string {
+	t.Helper()
+
+	var b bytes.Buffer
+	if err := json.Compact(&b, raw); err != nil {
+		t.Fatalf("the request is not JSON: %s", raw)
+	}
+
+	return b.String()
 }
 
 // THE HOME IS CHECKED AFTER THE CHECKOUT IS MOUNTED, AND THE AGENT STARTED LAST OF WHAT A
@@ -214,7 +247,7 @@ func TestTheCodingAgentStartsLastInTheWorkspacesBranch(t *testing.T) {
 		}
 	}
 
-	want := []string{"mount_checkout", "check_home", "place_secrets", "start_browser_engine", "start_agent", "exit 0"}
+	want := []string{"mount_checkout", "place_secrets", "start_browser_engine", "start_agent", "exit 0"}
 	if !slices.Equal(calls, want) {
 		t.Errorf("the workspace's branch calls %v, want %v", calls, want)
 	}
@@ -225,5 +258,39 @@ func TestTheCodingAgentStartsLastInTheWorkspacesBranch(t *testing.T) {
 
 	if previews < 0 || agent < 0 || agent < previews {
 		t.Error("the coding agent is not started after the preview URLs are written")
+	}
+}
+
+// THE CODING AGENT'S TMUX OUTLIVES THE GUEST'S AGENT (#1151): its start runs in a unit of
+// its own that remains once the start returns, so systemd keeps the tmux server in that
+// unit's cgroup rather than ending it with the agent's; and the unit reads the request at
+// the path the agent writes it to.
+func TestTheCodingAgentRunsInAUnitOfItsOwnThatRemains(t *testing.T) {
+	t.Parallel()
+
+	build := readScriptFile(t, "build-guest-image.sh")
+
+	_, unit, found := strings.Cut(build, `"$rootfs/etc/systemd/system/billet-guest-coding-agent.service" <<'UNIT'`)
+	if !found {
+		t.Fatal("the image installs no billet-guest-coding-agent.service")
+	}
+
+	unit, _, _ = strings.Cut(unit, "\nUNIT\n")
+
+	for _, line := range []string{"Type=oneshot", "RemainAfterExit=yes",
+		"ExecStart=/usr/libexec/billet/billet guest agent start --request /run/billet/agent-start.json"} {
+		if !strings.Contains(unit, "\n"+line+"\n") {
+			t.Errorf("the coding agent's unit does not say %q:\n%s", line, unit)
+		}
+	}
+
+	if strings.Contains(unit, "[Install]") {
+		t.Error("the coding agent's unit is enabled; only a workspace's agent starts it")
+	}
+
+	block := agentBlock(t, "BILLET_GUEST_WORKSPACE_AGENT")
+	if !strings.Contains(block, "${BILLET_AGENT_REQUEST:-/run/billet/agent-start.json}") ||
+		!strings.Contains(block, "systemctl start --no-block billet-guest-coding-agent.service") {
+		t.Error("the agent does not hand the unit its request at the unit's path")
 	}
 }

@@ -31,6 +31,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -1057,7 +1058,8 @@ func newStackIn(t *testing.T, dir string, p *plane, opts ...stackOpt) *stack {
 		first := startFirstNode(t, log, c, nodeProcess{
 			host: host, deployment: deployment, provider: prov, kind: kind,
 			hurry: hurry, drainTimeout: sc.nodeDrainTimeout, guestReports: sc.guestReports,
-			homes: nodeHomesOf(t, sc, deployment),
+			homes:       nodeHomesOf(t, sc, deployment),
+			homeRecords: filepath.Join(t.TempDir(), "homes"),
 		})
 		runner, stopNode, guestCache = first.runner, first.stop, first.guestCache
 		wire, wireAddr = c.wire.Plane(), c.wire.Addr
@@ -1133,6 +1135,8 @@ type nodeProcess struct {
 	// homes are the home backends the node provisions, as `billet node` gives its
 	// runner and its registration; none provisions none.
 	homes map[string]node.HomeAttacher
+	// homeRecords is where the node records each compute's home.
+	homeRecords string
 	// identity is the certificate a node dialling over mutual TLS presents, loaded as
 	// `billet node` loads it, whose addr then says https itself. Nil is the plain wire
 	// of a loopback control plane.
@@ -1212,7 +1216,7 @@ func startNodeLoop(t *testing.T, log *slog.Logger, addr string, np nodeProcess) 
 	}
 
 	if len(np.homes) > 0 {
-		runnerOpts = append(runnerOpts, node.WithHomes(np.homes))
+		runnerOpts = append(runnerOpts, node.WithHomes(np.homes, np.homeRecords))
 	}
 
 	runner := app.NewNodeRunner(nc, np.host, np.provider, log, runnerOpts...)

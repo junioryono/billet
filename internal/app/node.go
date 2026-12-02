@@ -432,9 +432,7 @@ func (n *Node) Run(ctx context.Context, host NodeHost) error {
 		return err
 	}
 
-	if len(homes) > 0 {
-		runnerOpts = append(runnerOpts, node.WithHomes(homes))
-	}
+	runnerOpts = append(runnerOpts, node.WithHomes(homes, NodeHomeRecords(cfg)))
 	if powerCtl != nil {
 		runnerOpts = append(runnerOpts, node.WithPower(powerCtl))
 	}

@@ -148,6 +148,32 @@ func TestAHomeIsPushedAfterReleaseAndBeforeTheCheckout(t *testing.T) {
 	}
 }
 
+// A LAUNCH ASKED AGAIN AFTER THE GUEST WAS TOLD ITS CHECKOUT PUSHES NO KEY: past the
+// checkout's mark the owner's code may run as root in the guest, and the home was mounted
+// before the mark on every path.
+func TestAHomeIsNeverPushedAgainOnceTheCheckoutIsMarked(t *testing.T) {
+	t.Parallel()
+
+	_, r, launch := homeHarness(t)
+
+	spec := aHomeSpec(t)
+	if _, err := launch(spec); err != nil {
+		t.Fatalf("LaunchWorkspace: %v", err)
+	}
+
+	if _, err := launch(spec); err != nil {
+		t.Fatalf("LaunchWorkspace asked again: %v", err)
+	}
+
+	r.mu.Lock()
+	pushed := len(r.homes)
+	r.mu.Unlock()
+
+	if pushed != 1 {
+		t.Errorf("the receiver was handed the home %d times, want once, before the checkout was marked", pushed)
+	}
+}
+
 // A GUEST WHOSE PROOF SAYS ITS RECEIVER MOUNTS NO HOME IS PUSHED NOTHING, AND ITS START
 // FAILS NAMING THE GOLDEN TO BUILD AGAIN: a workspace whose home is configured never
 // starts without it (#513), and asking again of the same golden changes nothing.

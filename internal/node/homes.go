@@ -27,6 +27,9 @@ type HomeAttacher interface {
 	// Detach ends what compute was given to its owner's home, once its VMM is proved
 	// gone: nil only on proof it is ended, or was never given.
 	Detach(ctx context.Context, compute string, req agentauth.HomeRequest) error
+	// Where says where this attacher's homes are (a cluster, a volume, a group), recorded
+	// with each attachment: a detach under another answer is could-not-tell.
+	Where() string
 }
 
 // HomeAttachment is a home attached for one compute.
@@ -37,10 +40,12 @@ type HomeAttachment struct {
 	Storage []netip.Prefix
 }
 
-// WithHomes gives this node the home backends it provisions, by kind. A node given
-// none attaches no home, and a start carrying one is refused.
-func WithHomes(homes map[string]HomeAttacher) Option {
-	return func(r *Runner) { r.homes = maps.Clone(homes) }
+// WithHomes gives this node the home backends it provisions, by kind, and the
+// directory it records each compute's home in (under node.state_dir), which outlives
+// the backends: a node given none attaches no home, and a start carrying one is
+// refused, but a record left from before is still let go of, or refused could-not-tell.
+func WithHomes(homes map[string]HomeAttacher, records string) Option {
+	return func(r *Runner) { r.homes, r.homeRecords = maps.Clone(homes), records }
 }
 
 // HomeBackends are the kinds of home this node provisions, sorted: what its
@@ -69,6 +74,12 @@ func (r *Runner) attachHome(ctx context.Context, compute string, req agentauth.H
 	a, err := r.homeAttacher(req)
 	if err != nil {
 		return HomeAttachment{}, err
+	}
+
+	// RECORDED BEFORE ANYTHING IS GIVEN, so whatever the attach does is let go of by
+	// what this record names, whatever a later destroy carries.
+	if err := r.recordHome(compute, req, a.Where()); err != nil {
+		return HomeAttachment{}, fmt.Errorf("attach the owner's home: %w", err)
 	}
 
 	att, err := a.Attach(ctx, compute, req)
