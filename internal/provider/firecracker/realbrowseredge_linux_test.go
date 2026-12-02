@@ -4,9 +4,13 @@ package firecracker
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"image/jpeg"
 	"io"
 	"log/slog"
 	"net"
@@ -18,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -75,15 +80,19 @@ func TestRealFirecrackerBrowserSessionThroughTheEdge(t *testing.T) {
 			time.Until(deadline).Round(time.Second), bounded, hold, hold+40*time.Minute)
 	}
 
-	// AND THE DRIVE ENDS TEN MINUTES BEFORE IT, for the teardown.
+	// AND ALL ITS WORK ENDS TEN MINUTES BEFORE IT, the golden's build and the restore
+	// included, for the teardown, whose own calls outlive the work.
 	driveBy := deadline.Add(-10 * time.Minute)
+
+	work, stopWork := context.WithDeadline(t.Context(), driveBy)
+	t.Cleanup(stopWork)
 
 	driver := playwrightDriver(t, modules)
 
-	p, snapshot, evidence := newRealBrowserGolden(t, env, pool, "selftest-edge-")
+	p, snapshot, evidence := newRealBrowserGolden(work, t, env, pool, "selftest-edge-")
 
 	began := time.Now()
-	sess := restoreRealSession(t, p, env, snapshot, evidence)
+	sess := restoreRealSession(work, t, p, env, snapshot, evidence)
 
 	chosen := guestbrowser.Identity{
 		Locale: "en-US", Languages: []string{"en-US", "en"}, Timezone: "UTC",
@@ -95,7 +104,7 @@ func TestRealFirecrackerBrowserSessionThroughTheEdge(t *testing.T) {
 
 	realEngineCall(t, p, sess.name, sess.session, func(conn net.Conn) error {
 		var err error
-		started, err = guestbrowser.StartLearning(t.Context(), conn, chosen, nil, 0)
+		started, err = guestbrowser.StartLearning(work, conn, chosen, nil, 0)
 
 		return err
 	})
@@ -133,9 +142,16 @@ func TestRealFirecrackerBrowserSessionThroughTheEdge(t *testing.T) {
 
 	ts := httptest.NewServer(srv.Handler())
 
-	// THE EDGE'S STREAMS ARE JOINED BEFORE THE SESSION IS DESTROYED: a hijacked connection
-	// is no request the server's Close waits for.
-	t.Cleanup(func() {
+	// THE EDGE'S STREAMS ARE JOINED BEFORE THE SESSION IS DESTROYED, on every way out: a
+	// hijacked connection is no request the server's Close waits for, and a join that ran
+	// out of time is said.
+	var viewers []func()
+
+	closeEdge := sync.OnceValue(func() error {
+		for _, closeViewer := range viewers {
+			closeViewer()
+		}
+
 		end()
 		ts.Close()
 
@@ -143,6 +159,18 @@ func TestRealFirecrackerBrowserSessionThroughTheEdge(t *testing.T) {
 		defer cancel()
 
 		srv.WaitAttaches(joined)
+
+		if joined.Err() != nil {
+			return errors.New("the edge's streams were not joined within a minute")
+		}
+
+		return nil
+	})
+
+	t.Cleanup(func() {
+		if err := closeEdge(); err != nil {
+			t.Error(err)
+		}
 	})
 
 	route := "ws" + strings.TrimPrefix(ts.URL, "http") + "/api/v1/browser/sessions/" + sess.session
@@ -156,15 +184,18 @@ func TestRealFirecrackerBrowserSessionThroughTheEdge(t *testing.T) {
 		by = driveBy
 	}
 
-	driving, stopDriving := context.WithDeadline(t.Context(), by)
+	driving, stopDriving := context.WithDeadline(work, by)
 	t.Cleanup(stopDriving)
 
-	cmd := exec.CommandContext(driving, "node", driver, route+"/cdp", typed, strconv.Itoa(int(hold.Seconds())))
-	cmd.Dir = filepath.Dir(driver)
+	cmd := exec.CommandContext(driving, "node", driver.script, route+"/cdp", typed, strconv.Itoa(int(hold.Seconds())))
+	cmd.Dir = filepath.Dir(driver.script)
 	// THE KEY IN AN ENVIRONMENT BUILT FROM NOTHING, never argv, beside no setting of the
 	// test's own that could have Node report its environment.
-	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + cmd.Dir, "TMPDIR=" + t.TempDir(),
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + driver.home, "TMPDIR=" + driver.home,
 		"BILLET_APPLICATION_KEY=" + key.Reveal()}
+	// AS AN ACCOUNT OF NO PRIVILEGE, never as the root the test runs as: what it imports
+	// is an installation outside billet's tree.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: driver.uid, Gid: driver.gid}}
 
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
@@ -224,11 +255,13 @@ func TestRealFirecrackerBrowserSessionThroughTheEdge(t *testing.T) {
 				stopDriving()
 				reap()
 
-				t.Fatalf("Playwright's next step is %+v (%t), want %s; it said: %s", s, ok, want,
+				t.Fatalf("Playwright's next step is %q (%t), want %s; it said: %s",
+					childSaid(s.Step+" "+s.detail(), key.Reveal(), token.Reveal()), ok, want,
 					childSaid(stderr.String(), key.Reveal(), token.Reveal()))
 			}
 
-			t.Logf("Playwright %s at %s: %s", s.Step, time.Since(since).Round(time.Millisecond), s.detail())
+			t.Logf("Playwright %s at %s: %s", s.Step, time.Since(since).Round(time.Millisecond),
+				childSaid(s.detail(), key.Reveal(), token.Reveal()))
 
 			return s
 		case <-driving.Done():
@@ -259,7 +292,7 @@ func TestRealFirecrackerBrowserSessionThroughTheEdge(t *testing.T) {
 	}
 	watch := newRealViewer(viewer)
 
-	t.Cleanup(func() {
+	viewers = append(viewers, func() {
 		_ = viewer.Close()
 		<-watch.stopped
 	})
@@ -298,14 +331,24 @@ func TestRealFirecrackerBrowserSessionThroughTheEdge(t *testing.T) {
 		t.Errorf("the view was held %s by this test's clock, short of %s", held.Round(time.Second), hold)
 	}
 
-	// AT THE HOLD'S END THE PAGE IS A NEW DOCUMENT, and a frame of it must come through the
-	// same viewer: a frame names its document, so one of the page before, however late it
-	// is read, is not it, and one that came before this asked is still counted.
+	if frames == framesBefore {
+		t.Errorf("the view held %s streamed no frame", hold)
+	}
+
+	// AT THE HOLD'S END THE PAGE IS A NEW DOCUMENT, red, and a frame of it must come
+	// through the same viewer, showing it: a frame names its document, so one of a page
+	// seen before the hold ended, however late it is read, is not it, and one that came
+	// before this asked still counts.
+	seen := watch.docsSeen()
+
 	step("changed")
 
-	if !watch.awaitDocBesides(meta.Doc, time.Minute) {
+	picture, ok := watch.awaitNewDoc(seen, time.Minute)
+	if !ok {
 		t.Errorf("no frame of the page's next document came through the view held %s (it ended: %v)", hold,
 			watch.ended())
+	} else if err := showsRed(picture); err != nil {
+		t.Errorf("the next document's frame does not show its red page: %v", err)
 	}
 
 	reap()
@@ -316,6 +359,12 @@ func TestRealFirecrackerBrowserSessionThroughTheEdge(t *testing.T) {
 
 	t.Logf("from the launch to Playwright connected over the edge: %s (its own connection %s)",
 		connectedAt.Sub(began).Round(time.Millisecond), time.Duration(connected.MS)*time.Millisecond)
+
+	// THE EDGE LETS GO BEFORE THE SESSION IS DESTROYED, so no handler is ended by the guest
+	// going.
+	if err := closeEdge(); err != nil {
+		t.Error(err)
+	}
 
 	// DESTROYED, AND GONE.
 	sess.destroy(t, p)
@@ -334,10 +383,20 @@ func childSaid(said string, secrets ...string) string {
 	return said
 }
 
+// nobody is the account the driver runs as: no privilege, and no file of its own.
+const nobody = 65534
+
+// playwrightRun is where the driver runs: its script, beside a link to the installation's
+// node_modules, in a directory the driver's account reads and cannot write, and a home of
+// its own the account writes, both removed at the test's end.
+type playwrightRun struct {
+	script, home string
+	uid, gid     uint32
+}
+
 // playwrightDriver is testdata/drive.mjs written beside a link to modules' node_modules,
-// so Node resolves playwright-core from there, in the test's own directory: checked before
-// the host is touched.
-func playwrightDriver(t *testing.T, modules string) string {
+// so Node resolves playwright-core from there: checked before the host is touched.
+func playwrightDriver(t *testing.T, modules string) playwrightRun {
 	t.Helper()
 
 	script, err := os.ReadFile(filepath.Join("testdata", "drive.mjs"))
@@ -354,18 +413,28 @@ func playwrightDriver(t *testing.T, modules string) string {
 		t.Fatalf("BILLET_TEST_PLAYWRIGHT=%s holds no node_modules/playwright-core: %v", modules, err)
 	}
 
-	dir := t.TempDir()
-
-	if err := os.Symlink(filepath.Join(abs, "node_modules"), filepath.Join(dir, "node_modules")); err != nil {
+	dir, err := os.MkdirTemp("", "billet-drive-") //nolint:usetesting // t.TempDir's parent is the test's alone, which the driver's account could not pass
+	if err != nil {
 		t.Fatal(err)
 	}
 
-	driver := filepath.Join(dir, "drive.mjs")
-	if err := os.WriteFile(driver, script, 0o600); err != nil {
-		t.Fatal(err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	home := filepath.Join(dir, "home")
+
+	for _, step := range []error{
+		os.Chmod(dir, 0o755),
+		os.Symlink(filepath.Join(abs, "node_modules"), filepath.Join(dir, "node_modules")),
+		os.WriteFile(filepath.Join(dir, "drive.mjs"), script, 0o644),
+		os.Mkdir(home, 0o700),
+		os.Chown(home, nobody, nobody),
+	} {
+		if step != nil {
+			t.Fatal(step)
+		}
 	}
 
-	return driver
+	return playwrightRun{script: filepath.Join(dir, "drive.mjs"), home: home, uid: nobody, gid: nobody}
 }
 
 // driveStep is one line Playwright's script prints.
@@ -505,7 +574,7 @@ type realViewer struct {
 	// more is closed and replaced at each frame counted, and docs is every document a
 	// frame named; err is why the reading ended, and stopped is closed then.
 	more    chan struct{}
-	docs    map[uint64]bool
+	docs    map[uint64][]byte
 	done    bool
 	err     error
 	stopped chan struct{}
@@ -518,7 +587,7 @@ type frameMeta struct {
 }
 
 func newRealViewer(r io.Reader) *realViewer {
-	v := &realViewer{got: make(chan struct{}), more: make(chan struct{}), docs: map[uint64]bool{},
+	v := &realViewer{got: make(chan struct{}), more: make(chan struct{}), docs: map[uint64][]byte{},
 		stopped: make(chan struct{})}
 
 	go func() {
@@ -562,7 +631,8 @@ func (v *realViewer) read(r io.Reader) error {
 			continue
 		}
 
-		if jpeg := body[4+n:]; len(jpeg) < 3 || jpeg[0] != 0xff || jpeg[1] != 0xd8 {
+		picture := body[4+n:]
+		if len(picture) < 3 || picture[0] != 0xff || picture[1] != 0xd8 {
 			continue
 		}
 
@@ -571,7 +641,7 @@ func (v *realViewer) read(r io.Reader) error {
 		v.frames++
 		v.bytes += len(body)
 		v.meta = &m
-		v.docs[m.Doc] = true
+		v.docs[m.Doc] = picture
 		close(v.more)
 		v.more = make(chan struct{})
 		v.mu.Unlock()
@@ -582,34 +652,66 @@ func (v *realViewer) read(r io.Reader) error {
 	}
 }
 
-// awaitDocBesides says a frame of a document other than doc came, before this asked or
-// within d.
-func (v *realViewer) awaitDocBesides(doc uint64, d time.Duration) bool {
+// docsSeen is every document a frame named so far.
+func (v *realViewer) docsSeen() map[uint64]bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+
+	seen := make(map[uint64]bool, len(v.docs))
+	for doc := range v.docs {
+		seen[doc] = true
+	}
+
+	return seen
+}
+
+// awaitNewDoc is the latest picture of a document not in seen, whether its frame came
+// before this asked or within d.
+func (v *realViewer) awaitNewDoc(seen map[uint64]bool, d time.Duration) ([]byte, bool) {
 	deadline := time.After(d)
 
 	for {
 		v.mu.Lock()
-		other := false
 
-		for seen := range v.docs {
-			if seen != doc {
-				other = true
+		var picture []byte
+
+		for doc, latest := range v.docs {
+			if !seen[doc] {
+				picture = latest
 			}
 		}
 
 		more := v.more
 		v.mu.Unlock()
 
-		if other {
-			return true
+		if picture != nil {
+			return picture, true
 		}
 
 		select {
 		case <-more:
 		case <-deadline:
-			return false
+			return nil, false
 		}
 	}
+}
+
+// showsRed decodes a frame's JPEG and says whether the middle of its lower half is the
+// red the driver's last page is painted, as a decoder of JPEG reads it.
+func showsRed(picture []byte) error {
+	img, err := jpeg.Decode(bytes.NewReader(picture))
+	if err != nil {
+		return fmt.Errorf("decode the frame: %w", err)
+	}
+
+	b := img.Bounds()
+
+	r, g, bl, _ := img.At(b.Min.X+b.Dx()/2, b.Min.Y+b.Dy()*3/4).RGBA()
+	if r>>8 < 150 || g>>8 > 80 || bl>>8 > 80 {
+		return fmt.Errorf("its pixel is %d,%d,%d", r>>8, g>>8, bl>>8)
+	}
+
+	return nil
 }
 
 // ended is why the view's reading ended, or nil while it reads.
@@ -639,7 +741,7 @@ func (v *realViewer) awaitFrame(t *testing.T) frameMeta {
 	return *v.meta
 }
 
-func (v *realViewer) counts() (frames, bytes int) {
+func (v *realViewer) counts() (frames, size int) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 

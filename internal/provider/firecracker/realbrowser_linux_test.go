@@ -54,7 +54,7 @@ func TestRealFirecrackerRunsABrowserSession(t *testing.T) {
 		}
 	}
 
-	p, snapshot, evidence := newRealBrowserGolden(t, env, pool, "selftest-browser-")
+	p, snapshot, evidence := newRealBrowserGolden(t.Context(), t, env, pool, "selftest-browser-")
 
 	for run := range runs {
 		t.Run(fmt.Sprintf("session %d", run+1), func(t *testing.T) {
@@ -96,7 +96,7 @@ func requireRealBrowserHost(t *testing.T) (realHost, string) {
 // from env's image as a snapshot named with prefix. The host's workspace tables are held
 // as they stood, and the golden's builder, snapshot and system disk removed, at the test's
 // end.
-func newRealBrowserGolden(t *testing.T, env realHost, pool, prefix string) (*Provider, string,
+func newRealBrowserGolden(ctx context.Context, t *testing.T, env realHost, pool, prefix string) (*Provider, string,
 	provider.SnapshotEvidence,
 ) {
 	t.Helper()
@@ -109,7 +109,7 @@ func newRealBrowserGolden(t *testing.T, env realHost, pool, prefix string) (*Pro
 
 	host := egress.NewHost(t.TempDir(), slog.Default(), egress.WithFirstMark(0xff00))
 	t.Cleanup(host.Close)
-	host.Prepare(t.Context())
+	host.Prepare(ctx)
 
 	if err := host.Ready(); err != nil {
 		t.Fatalf("this host cannot watch a session's egress: %v", err)
@@ -143,14 +143,14 @@ func newRealBrowserGolden(t *testing.T, env realHost, pool, prefix string) (*Pro
 
 	built := time.Now()
 
-	if _, err := p.Launch(t.Context(), provider.Spec{
+	if _, err := p.Launch(ctx, provider.Spec{
 		Name: builder, Image: env.image, VCPU: 2, Memory: 4 * config.GiB,
 		Trust: provider.TrustTrusted, Workload: provider.WorkloadGoldenBuild,
 	}); err != nil {
 		t.Fatalf("Launch the builder: %v", err)
 	}
 
-	evidence, err := p.Capture(t.Context(), builder, snapshot, "browser:selftest")
+	evidence, err := p.Capture(ctx, builder, snapshot, "browser:selftest")
 	if err != nil {
 		t.Fatalf("Capture the golden: %v", err)
 	}
@@ -178,7 +178,7 @@ func runRealBrowserSession(t *testing.T, p *Provider, env realHost, snapshot str
 			return
 		}
 
-		if _, err := p.Destroy(context.WithoutCancel(t.Context()), name); err != nil {
+		if err := settleRealSession(context.WithoutCancel(t.Context()), p, name); err != nil {
 			t.Errorf("cleanup the session %s: %v", name, err)
 		}
 	})
@@ -301,22 +301,12 @@ func runRealBrowserSession(t *testing.T, p *Provider, env realHost, snapshot str
 
 	_ = conn.Close()
 
-	// DESTROYED, AND GONE.
-	teardown, err := p.Destroy(t.Context(), name)
-	if err != nil || teardown != provider.TeardownStopped {
-		t.Fatalf("Destroy = %v, %v, want it stopped", teardown, err)
-	}
-
-	// DESTROYED ONLY ONCE FOUND GONE, its own rules with it.
-	if _, found, err := p.Find(t.Context(), name); err != nil || found {
-		t.Errorf("the destroyed session is found %t (%v)", found, err)
-
-		return
+	// DESTROYED, AND GONE, ITS RULES WITH IT.
+	if err := settleRealSession(t.Context(), p, name); err != nil {
+		t.Fatal(err)
 	}
 
 	destroyed = true
-
-	requireNoRulesFor(t, name)
 }
 
 // realEngineCall runs call on a connection to the session's engine on its control port,

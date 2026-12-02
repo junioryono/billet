@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -42,7 +43,7 @@ import (
 func TestRealFirecrackerKeepsASignInAcrossSessions(t *testing.T) {
 	env, pool := requireRealBrowserHost(t)
 
-	p, snapshot, evidence := newRealBrowserGolden(t, env, pool, "selftest-context-")
+	p, snapshot, evidence := newRealBrowserGolden(t.Context(), t, env, pool, "selftest-context-")
 
 	token := make([]byte, 16)
 	if _, err := rand.Read(token); err != nil {
@@ -52,7 +53,7 @@ func TestRealFirecrackerKeepsASignInAcrossSessions(t *testing.T) {
 	signIn := hex.EncodeToString(token)
 
 	// THE FIRST SESSION SIGNS IN, AND IS SAVED.
-	first := restoreRealSession(t, p, env, snapshot, evidence)
+	first := restoreRealSession(t.Context(), t, p, env, snapshot, evidence)
 
 	chosen := guestbrowser.Identity{
 		Locale: "fr-FR", Languages: []string{"fr-FR", "fr"}, Timezone: "Europe/Paris",
@@ -100,7 +101,7 @@ func TestRealFirecrackerKeepsASignInAcrossSessions(t *testing.T) {
 	first.destroy(t, p)
 
 	// THE SECOND, ANOTHER FORK, STARTS FROM THE PACK WITH THE PINNED IDENTITY WHOLE.
-	second := restoreRealSession(t, p, env, snapshot, evidence)
+	second := restoreRealSession(t.Context(), t, p, env, snapshot, evidence)
 
 	var restored guestbrowser.Started
 
@@ -159,7 +160,9 @@ type realSession struct {
 	destroyed     bool
 }
 
-func restoreRealSession(t *testing.T, p *Provider, env realHost, snapshot string,
+// restoreRealSession restores a browser session from the golden within ctx, settling it
+// at the test's end unless the test settled it first.
+func restoreRealSession(ctx context.Context, t *testing.T, p *Provider, env realHost, snapshot string,
 	evidence provider.SnapshotEvidence,
 ) *realSession {
 	t.Helper()
@@ -171,14 +174,14 @@ func restoreRealSession(t *testing.T, p *Provider, env realHost, snapshot string
 			return
 		}
 
-		if _, err := p.Destroy(context.WithoutCancel(t.Context()), s.name); err != nil {
+		if err := settleRealSession(context.WithoutCancel(t.Context()), p, s.name); err != nil {
 			t.Errorf("cleanup the session %s: %v", s.name, err)
 		}
 	})
 
 	began := time.Now()
 
-	if _, err := p.LaunchBrowser(t.Context(), provider.Spec{
+	if _, err := p.LaunchBrowser(ctx, provider.Spec{
 		Name: s.name, Image: env.image, VCPU: 2, Memory: 4 * config.GiB, Trust: provider.TrustTrusted,
 		Egress: egress.Observe(), Workload: provider.WorkloadBrowser,
 		Workspace: &provider.WorkspaceSpec{WorkspaceID: s.session},
@@ -192,25 +195,47 @@ func restoreRealSession(t *testing.T, p *Provider, env realHost, snapshot string
 	return s
 }
 
+// destroy settles the session, and stops the test when it cannot prove it settled: the
+// session's cleanup then tries again, and nothing after runs beside what it left.
 func (s *realSession) destroy(t *testing.T, p *Provider) {
 	t.Helper()
 
-	teardown, err := p.Destroy(t.Context(), s.name)
-	if err != nil || teardown != provider.TeardownStopped {
-		t.Fatalf("Destroy %s = %v, %v, want it stopped", s.name, teardown, err)
-	}
-
-	// DESTROYED ONLY ONCE FOUND GONE: a session still found, or one that could not be
-	// looked for, is destroyed again at the test's end.
-	if _, found, err := p.Find(t.Context(), s.name); err != nil || found {
-		t.Errorf("the destroyed session %s is found %t (%v)", s.name, found, err)
-
-		return
+	if err := settleRealSession(t.Context(), p, s.name); err != nil {
+		t.Fatal(err)
 	}
 
 	s.destroyed = true
+}
 
-	requireNoRulesFor(t, s.name)
+// settleRealSession destroys instance and proves it settled: stopped, found gone, and
+// none of the host's rules naming it. A session's egress chains and map entries are keyed
+// by its name, and a detach that failed keeps them for later, which a test that ends would
+// leave to whatever takes the name next, so its detach is asked again while they stand.
+func settleRealSession(ctx context.Context, p *Provider, instance string) error {
+	teardown, err := p.Destroy(ctx, instance)
+	if err != nil || teardown != provider.TeardownStopped {
+		return fmt.Errorf("destroy %s = %v, %w, want it stopped", instance, teardown, err)
+	}
+
+	if _, found, err := p.Find(ctx, instance); err != nil || found {
+		return fmt.Errorf("the destroyed session %s is found %t (%w)", instance, found, err)
+	}
+
+	for detaches := 0; ; detaches++ {
+		named, err := rulesName(ctx, instance)
+
+		switch {
+		case err != nil:
+			return err
+		case !named:
+			return nil
+		case detaches == 3 || p.egress == nil:
+			return fmt.Errorf("the host's rules still name %s once it was destroyed, after %d detaches", instance,
+				detaches)
+		}
+
+		p.egress.Detach(ctx, instance)
+	}
 }
 
 // realPage is a page of https://example.com/ in a session's browser, over its CDP.
@@ -229,6 +254,8 @@ func (s *realSession) page(t *testing.T, p *Provider) *realPage {
 		t.Fatalf("DialBrowser CDP: %v", err)
 	}
 
+	t.Cleanup(func() { _ = stream.Close() })
+
 	conn, ok := stream.(net.Conn)
 	if !ok {
 		t.Fatal("the guest's stream is no net.Conn")
@@ -237,8 +264,6 @@ func (s *realSession) page(t *testing.T, p *Provider) *realPage {
 	if err := conn.SetDeadline(time.Now().Add(2 * time.Minute)); err != nil {
 		t.Fatal(err)
 	}
-
-	t.Cleanup(func() { _ = conn.Close() })
 
 	pg := &realPage{conn: conn, cdp: dialCDP(t, conn)}
 
@@ -385,20 +410,12 @@ func TestAHostsWorkspaceTablesAreKeptAsTheyStood(t *testing.T) {
 	}
 }
 
-// requireNoRulesFor fails the test while any of the host's rules names instance: a
-// session's egress chains and map entries are keyed by it, and a detach that failed keeps
-// them for later, which a test that ends would leave to whatever takes the name next.
-func requireNoRulesFor(t *testing.T, instance string) {
-	t.Helper()
-
-	ruleset, err := exec.Command("nft", "-s", "list", "ruleset").Output() //nolint:noctx // a short command this test composes
+// rulesName says whether any of the host's rules names instance.
+func rulesName(ctx context.Context, instance string) (bool, error) {
+	ruleset, err := exec.CommandContext(ctx, "nft", "-s", "list", "ruleset").Output()
 	if err != nil {
-		t.Errorf("list the host's rules: %v", err)
-
-		return
+		return false, fmt.Errorf("list the host's rules: %w", err)
 	}
 
-	if strings.Contains(string(ruleset), instance) {
-		t.Errorf("the host's rules still name %s once it was destroyed", instance)
-	}
+	return strings.Contains(string(ruleset), instance), nil
 }
