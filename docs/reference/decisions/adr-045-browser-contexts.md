@@ -12,7 +12,7 @@ So a profile has to outlive the VM that made it, be kept where no node and no re
 
 ### A context is the application's, keyed by its own id
 
-**A context is a row of its application's, named by an external id the application chooses.** One standing context of an application has a given external id: a second creation answers `409 context_exists` naming the first, so a caller that lost its answer finds what it made. A context is admitted against the application's `contexts` quota (ADR-044) in the transaction that records it. Every route is an application's key's, carrying `browser:contexts`, and another application's context is answered as one that does not exist, as another's session is.
+**A context is a row of its application's, named by an external id the application chooses.** One standing context of an application has a given external id: a second creation answers `409 context_exists` naming the first, so a caller that lost its answer finds what it made. A context is admitted against the application's `contexts` quota (ADR-044) in the transaction that records it. Every route is an application's key's, carrying `browser:contexts`, and another application's context is answered as one that does not exist, as another's session is, refused in the ledger before anything else of it is read. A session that starts from a context restores its saved state into a browser its key drives, and one that persists writes it, so its start needs `browser:contexts` beside `browser:sessions`: a key that may only start sessions reads and writes no one's sign-in.
 
 **What the API answers of a context is its status, its identity and when its ready version was saved, never its contents.** Nothing of a profile leaves the control plane but to the node that restores it.
 
@@ -34,7 +34,7 @@ So a profile has to outlive the VM that made it, be kept where no node and no re
 
 ### The identity is pinned and moves forward only
 
-**A context is pinned to the whole identity its first ready version was saved with, on that golden and that Chrome.** A site that saw one browser sign in and another come back with its cookie may end the sign-in, so every session of a context sends its pinned identity whole and learns nothing new, on the pinned golden while it is published. Once it is not, the next persisting session runs on the newest browser golden, sending the chosen fields and learning the guest's own, and its ready save moves the pin forward, never to a golden whose Chrome is older than the pin's, since Chrome does not promise to read a profile a newer version of itself wrote. A session that does not persist meanwhile runs the same way and moves nothing.
+**A context is pinned to the whole identity its first ready version was saved with, on that golden and that Chrome.** A site that saw one browser sign in and another come back with its cookie may end the sign-in, so every session of a context sends its pinned identity whole and learns nothing new, on the pinned golden while it is published. Once it is not, the next persisting session runs on the newest browser golden, sending the chosen fields and learning the guest's own, and its ready save moves the pin forward, never to a golden whose Chrome is older than the pin's, since Chrome does not promise to read a profile a newer version of itself wrote. A session that does not persist meanwhile runs the same way and moves nothing. A pinned golden still published that the configuration no longer offers starts no session of its context until it is retired or offered again: moving off a published pin is what the pin forbids, so the start answers that no golden is offered, never that the request was wrong.
 
 ### Deletion destroys the key
 
@@ -48,6 +48,7 @@ So a profile has to outlive the VM that made it, be kept where no node and no re
 
 - A session of a context is placed only on a node at wire 68, and a start of one waits for its push before its engine starts: a larger profile is a slower start, measured in the record.
 - A profile is at most the engine's pack bound, 256 MiB.
+- An operator who stops offering a golden image or shape while contexts are pinned to it stops their sessions until that golden is retired.
 - `egress_pool` is recorded and does nothing until #1027; `stealth` is refused until #1033.
 - An operator's commands for contexts (listing, deleting one, reading a version's record) are not built ([#1189](https://github.com/billet-dev/billet/issues/1189)); the API is the only way to them.
 

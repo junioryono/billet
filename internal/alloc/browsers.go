@@ -114,8 +114,10 @@ func (a *Allocator) CreateBrowserSession(ctx context.Context, req BrowserSession
 
 		switch {
 		case golden.State != workspace.GoldenPublished:
+			// A GOLDEN RETIRED SINCE IT WAS CHOSEN has no room for a session, which a start
+			// asks of the next golden: no fault of the request's.
 			return fmt.Errorf("%w: golden %s is %s, and a session starts only from a published one",
-				ErrBrowserRefused, golden.ID, golden.State)
+				ErrNoCapacity, golden.ID, golden.State)
 		case golden.Kind != workspace.GoldenBrowser:
 			// A SESSION ONLY FROM A BROWSER GOLDEN, by its kind: a repository's golden holds
 			// what its repository's workspaces were admitted for.

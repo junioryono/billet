@@ -137,7 +137,8 @@ type BrowserSessionResponse struct {
 	Persist     bool   `json:"persist,omitempty"`
 	FromVersion string `json:"from_version,omitempty"`
 	// SaveLost says the session was released without the save it was to make, which ends its
-	// persisting: Persist is false from then on, and its context keeps the version it had.
+	// persisting: Persist is false from then on, and its context keeps the version it had. A
+	// persisting session that never started ends its persisting too, with no save to lose.
 	SaveLost bool `json:"save_lost,omitempty"`
 	// Product is the browser's own report of itself, as Chrome/<build>.
 	Product string `json:"product,omitempty"`
@@ -250,9 +251,20 @@ func (a *API) startBrowserSession(w http.ResponseWriter, r *http.Request, g *web
 		return
 	}
 
+	// A SESSION OF A CONTEXT READS ITS SAVED STATE, and one that persists writes it: the key
+	// carries browser:contexts as well.
+	if req.ContextID != "" || req.Persist {
+		if refused := RequireApplication(g, webauth.ScopeBrowserContexts); refused != nil {
+			a.writeRefusal(w, refused)
+
+			return
+		}
+	}
+
 	start := BrowserStart{ApplicationID: g.Principal.ApplicationID, KeyID: g.Principal.KeyID,
-		ContextID: req.ContextID, Persist: req.Persist, Interactive: req.Interactive, IdleTimeout: time.Duration(req.IdleTimeoutSeconds) * time.Second,
-		Lifetime: time.Duration(req.LifetimeSeconds) * time.Second}
+		ContextID: req.ContextID, Persist: req.Persist, Interactive: req.Interactive,
+		IdleTimeout: time.Duration(req.IdleTimeoutSeconds) * time.Second,
+		Lifetime:    time.Duration(req.LifetimeSeconds) * time.Second}
 
 	if req.Identity != nil {
 		raw, err := json.Marshal(req.Identity)

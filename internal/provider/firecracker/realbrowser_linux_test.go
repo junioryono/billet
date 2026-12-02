@@ -173,7 +173,7 @@ func runRealBrowserSession(t *testing.T, p *Provider, env realHost, snapshot str
 
 	var started guestbrowser.Started
 
-	listening := realEngineCall(t, p, name, session, guestbrowser.ControlPort, func(conn net.Conn) error {
+	listening := realEngineCall(t, p, name, session, func(conn net.Conn) error {
 		var err error
 		started, err = guestbrowser.StartLearning(t.Context(), conn, chosen, nil, 0)
 
@@ -277,10 +277,13 @@ func runRealBrowserSession(t *testing.T, p *Provider, env realHost, snapshot str
 	}
 }
 
-// realEngineCall runs call on a connection to the session's engine on port, asking again
-// while nothing listens there, within two minutes, and answers when it first listened.
-func realEngineCall(t *testing.T, p *Provider, name, session string, port int, call func(net.Conn) error) time.Time {
+// realEngineCall runs call on a connection to the session's engine on its control port,
+// asking again while nothing listens there, within two minutes, and answers when it first
+// listened.
+func realEngineCall(t *testing.T, p *Provider, name, session string, call func(net.Conn) error) time.Time {
 	t.Helper()
+
+	port := guestbrowser.ControlPort
 
 	deadline := time.Now().Add(2 * time.Minute)
 

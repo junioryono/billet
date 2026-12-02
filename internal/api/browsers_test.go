@@ -222,7 +222,7 @@ func TestOnlyAKeyWithTheScopeReachesSessions(t *testing.T) {
 func TestAStartIsRefusedAsItShouldBe(t *testing.T) {
 	t.Parallel()
 
-	g := keyGrant(t, wsID(7), wsID(8), webauth.ScopeBrowserSessions)
+	g := keyGrant(t, wsID(7), wsID(8), webauth.ScopeBrowserSessions, webauth.ScopeBrowserContexts)
 
 	for name, tc := range map[string]struct {
 		err   error

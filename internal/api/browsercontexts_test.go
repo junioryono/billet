@@ -83,8 +83,8 @@ func (f *fakeContexts) ByExternalID(_ context.Context, applicationID, externalID
 		return api.BrowserContextView{}, f.err
 	}
 
-	for _, v := range f.contexts {
-		if v.Context.ApplicationID == applicationID && v.Context.ExternalID == externalID {
+	for id := range f.contexts {
+		if v := f.contexts[id]; v.Context.ApplicationID == applicationID && v.Context.ExternalID == externalID {
 			return v, nil
 		}
 	}
@@ -291,7 +291,8 @@ func TestAStartMidSaveIsToldWhenToAskAgain(t *testing.T) {
 
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/browser/sessions",
 		strings.NewReader(`{"context_id": "`+wsID(30)+`", "persist": true}`))
-	req = req.WithContext(webauth.WithGrant(req.Context(), keyGrant(t, wsID(7), wsID(8), webauth.ScopeBrowserSessions)))
+	req = req.WithContext(webauth.WithGrant(req.Context(), keyGrant(t, wsID(7), wsID(8), webauth.ScopeBrowserSessions,
+		webauth.ScopeBrowserContexts)))
 	rec := httptest.NewRecorder()
 	a.ServeHTTP(rec, req)
 
@@ -309,7 +310,6 @@ func TestAStartMidSaveIsToldWhenToAskAgain(t *testing.T) {
 	if len(b.started) != 1 || b.started[0].ContextID != wsID(30) || !b.started[0].Persist {
 		t.Errorf("the start asked %+v, want its context and persist carried", b.started)
 	}
-
 }
 
 // A SESSION SAYS WHICH CONTEXT IT STARTED FROM, WHICH VERSION IT RESTORED, AND THAT ITS
@@ -363,5 +363,39 @@ func TestAContextThatCannotBeReadIsCouldNotTell(t *testing.T) {
 		if strings.Contains(string(body), "ledger") {
 			t.Errorf("%s: the refusal quotes the error: %s", name, body)
 		}
+	}
+}
+
+// A SESSION OF A CONTEXT NEEDS browser:contexts BESIDE browser:sessions: it restores the
+// context's saved state into a browser its key drives, and one that persists writes it. A
+// key without it is refused 403 naming it, and nothing is asked of the controller.
+func TestASessionOfAContextNeedsTheContextsScope(t *testing.T) {
+	t.Parallel()
+
+	for name, body := range map[string]string{
+		"a context":  `{"context_id": "` + wsID(30) + `"}`,
+		"persisting": `{"context_id": "` + wsID(30) + `", "persist": true}`,
+	} {
+		b := twoApplications()
+		a := browsersAPI(t, b)
+
+		code, answer := send(t, a, keyGrant(t, wsID(7), wsID(8), webauth.ScopeBrowserSessions), http.MethodPost,
+			"/api/v1/browser/sessions", "/api/v1/browser/sessions", body)
+		if code != http.StatusForbidden || !strings.Contains(string(answer), webauth.ScopeBrowserContexts) {
+			t.Errorf("%s: a key without browser:contexts answered %d %s", name, code, answer)
+		}
+
+		if len(b.started) != 0 {
+			t.Errorf("%s: a refused start was asked of the controller: %+v", name, b.started)
+		}
+	}
+
+	// A FRESH PROFILE NEEDS NO MORE THAN browser:sessions.
+	b := twoApplications()
+
+	code, answer := send(t, browsersAPI(t, b), keyGrant(t, wsID(7), wsID(8), webauth.ScopeBrowserSessions),
+		http.MethodPost, "/api/v1/browser/sessions", "/api/v1/browser/sessions", `{}`)
+	if code != http.StatusCreated {
+		t.Errorf("a fresh profile's start answered %d %s", code, answer)
 	}
 }

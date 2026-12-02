@@ -328,7 +328,7 @@
             "type": "integer"
           },
           "save_lost": {
-            "description": "SaveLost says the session was released without the save it was to make, which ends its persisting: Persist is false from then on, and its context keeps the version it had.",
+            "description": "SaveLost says the session was released without the save it was to make, which ends its persisting: Persist is false from then on, and its context keeps the version it had. A persisting session that never started ends its persisting too, with no save to lose.",
             "type": "boolean"
           },
           "start_ms": {

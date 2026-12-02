@@ -113,11 +113,14 @@ func (r *Requests) contextStart(ctx context.Context, req StartRequest, idle, lif
 			return browser.Session{}, err
 		}
 
-		// A WRITER THAT RUNS REFUSES A SECOND BEFORE ANY GOLDEN IS CHOSEN, so a golden gone
-		// meanwhile does not hide why; the transaction that records a session decides again,
-		// and decides a save in flight.
-		if req.Persist && view.Writer != nil && !view.Writer.Releasing {
-			return browser.Session{}, alloc.ErrContextLocked
+		// A WRITER REFUSES A SECOND BEFORE ANY GOLDEN IS CHOSEN, locked while it runs and
+		// naming its save's wait while that is in flight, so a golden gone meanwhile does not
+		// hide why; the transaction that records a session decides again.
+		if req.Persist {
+			if err := r.alloc.ContextWriterAdmits(ctx, req.ApplicationID, req.ContextID,
+				r.cfg.Contexts.SaveTimeoutDuration()); err != nil {
+				return browser.Session{}, err
+			}
 		}
 
 		s, err := r.contextStartOnce(ctx, req, view.Context, idle, lifetime, startWithin)
@@ -203,8 +206,9 @@ func contextChoices(c browser.Context) (string, error) {
 		// that a browser cannot take is no fault of the request's.
 		asked, err := askedIdentity([]byte(c.Chosen))
 		if err != nil {
-			return "", fmt.Errorf("browserctl: context %s's recorded identity is not one a browser can be given",
-				c.ID)
+			// ITS REASON KEPT AS WORDS, never as the refusal it was of a request.
+			return "", fmt.Errorf("browserctl: context %s's recorded identity is not one a browser can be given: %s",
+				c.ID, err.Error())
 		}
 
 		return asked, nil

@@ -270,6 +270,15 @@ func TestAPackThatIsNotTheSavedOneIsNeverKept(t *testing.T) {
 	if _, err := f.profiles.Push(t.Context(), "node-b", s, elsewhere); !errors.Is(err, ErrAnotherStore) {
 		t.Errorf("a version of another store pushed: %v, want ErrAnotherStore", err)
 	}
+
+	// A VERSION OF ANOTHER CONTEXT IS NEVER RESTORED INTO A SESSION, whatever named it.
+	another := v
+	another.State, another.ContextID = browser.VersionReady, strings.Repeat("e", 32)
+
+	if _, err := f.profiles.Push(t.Context(), "node-b", s, another); err == nil ||
+		!strings.Contains(err.Error(), "not of session") {
+		t.Errorf("a version of another context pushed: %v, want it refused", err)
+	}
 }
 
 // AN OBJECT AT A VERSION'S KEY IS JUDGED BEFORE THE NODE IS ASKED, AND NOTHING HERE

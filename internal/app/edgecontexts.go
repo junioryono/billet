@@ -78,7 +78,14 @@ func (e *edgeContexts) Delete(ctx context.Context, applicationID, id, by string)
 		return api.BrowserContextView{}, contextRefusal(err)
 	}
 
-	return contextView(v)
+	// THE DELETION IS THE FACT: an identity that does not decode is answered absent, never as
+	// a deletion that could not be told, which a caller would ask again and be told is gone.
+	view, err := contextView(v)
+	if err != nil {
+		return api.BrowserContextView{Context: v.Context, Ready: v.Ready, Status: v.Status}, nil //nolint:nilerr // the deletion committed; only its rendering failed
+	}
+
+	return view, nil
 }
 
 // contextRefusal is a context's refusal in the API's words.

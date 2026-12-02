@@ -20,6 +20,7 @@ import (
 	"github.com/junioryono/billet/internal/egress"
 	"github.com/junioryono/billet/internal/guestbrowser"
 	"github.com/junioryono/billet/internal/provider"
+	"github.com/junioryono/billet/internal/workspacenet"
 )
 
 // A SIGN-IN SAVED BY ONE BROWSER SESSION IS PRESENT IN THE NEXT, ON ANOTHER FORK (#1023).
@@ -35,7 +36,9 @@ import (
 // docs/reference/records/browser-contexts.md.
 //
 // It runs in process and touches only its own guests: it never reconciles, sweeps or
-// lists another's. It skips as TestRealFirecrackerRunsABrowserSession does.
+// lists another's. It skips as TestRealFirecrackerRunsABrowserSession does, and on a host
+// that runs workspaces: a session's restore makes the host's workspace rules again, for
+// its own address range alone, which would cut a running workspace's outbound traffic.
 func TestRealFirecrackerKeepsASignInAcrossSessions(t *testing.T) {
 	env := requireRealHost(t)
 
@@ -47,6 +50,8 @@ func TestRealFirecrackerKeepsASignInAcrossSessions(t *testing.T) {
 	if os.Getenv("BILLET_TEST_BROWSER_IMAGE") != "1" {
 		t.Skip("set BILLET_TEST_BROWSER_IMAGE=1 when BILLET_TEST_GOLDEN_IMAGE carries the browser engine and Chrome")
 	}
+
+	requireNoWorkspaces(t)
 
 	cfg := env.cfg
 	cfg.WorkspaceNetwork = pool
@@ -115,7 +120,7 @@ func TestRealFirecrackerKeepsASignInAcrossSessions(t *testing.T) {
 
 	var learned guestbrowser.Started
 
-	realEngineCall(t, p, first.name, first.session, guestbrowser.ControlPort, func(conn net.Conn) error {
+	realEngineCall(t, p, first.name, first.session, func(conn net.Conn) error {
 		var err error
 		learned, err = guestbrowser.StartLearning(t.Context(), conn, chosen, nil, 0)
 
@@ -134,7 +139,7 @@ func TestRealFirecrackerKeepsASignInAcrossSessions(t *testing.T) {
 
 	saving := time.Now()
 
-	realEngineCall(t, p, first.name, first.session, guestbrowser.ControlPort, func(conn net.Conn) error {
+	realEngineCall(t, p, first.name, first.session, func(conn net.Conn) error {
 		var err error
 		saved, err = guestbrowser.Stop(t.Context(), conn, learned.Launch, true, &pack)
 
@@ -159,7 +164,7 @@ func TestRealFirecrackerKeepsASignInAcrossSessions(t *testing.T) {
 
 	restoring := time.Now()
 
-	realEngineCall(t, p, second.name, second.session, guestbrowser.ControlPort, func(conn net.Conn) error {
+	realEngineCall(t, p, second.name, second.session, func(conn net.Conn) error {
 		var err error
 		restored, err = guestbrowser.Start(t.Context(), conn, learned.Identity, bytes.NewReader(pack.Bytes()),
 			int64(pack.Len()))
@@ -169,17 +174,26 @@ func TestRealFirecrackerKeepsASignInAcrossSessions(t *testing.T) {
 
 	t.Logf("the second session started from the pack in %s", time.Since(restoring).Round(time.Millisecond))
 
-	if restored.Product != learned.Product || restored.Identity.UserAgent != learned.Identity.UserAgent ||
-		restored.Identity.WebGLRenderer != learned.Identity.WebGLRenderer {
-		t.Errorf("the second session verified %s %+v, want the first's %s %+v", restored.Product, restored.Identity,
-			learned.Product, learned.Identity)
+	if restored.Product != learned.Product {
+		t.Errorf("the second session started %s, want the first's %s", restored.Product, learned.Product)
 	}
 
+	// WHAT THE PAGE READS, never what the start was sent: a start that learns nothing answers
+	// the identity it was given.
 	page = second.page(t, p)
 	cookie := page.eval(t, "document.cookie")
 	stored := page.eval(t, "localStorage.getItem('billet_signin') || ''")
 	locale := page.eval(t, "navigator.language + ' ' + Intl.DateTimeFormat().resolvedOptions().timeZone")
+	agent := page.eval(t, "navigator.userAgent")
+	renderer := page.eval(t, "(() => { const gl = document.createElement('canvas').getContext('webgl'); "+
+		"const info = gl && gl.getExtension('WEBGL_debug_renderer_info'); "+
+		"return info ? gl.getParameter(info.UNMASKED_RENDERER_WEBGL) : ''; })()")
 	page.close()
+
+	if agent != learned.Identity.UserAgent || renderer != learned.Identity.WebGLRenderer {
+		t.Errorf("the second session's page reads %q and %q, want the first's learned %q and %q", agent, renderer,
+			learned.Identity.UserAgent, learned.Identity.WebGLRenderer)
+	}
 
 	if !strings.Contains(cookie, "billet_signin="+signIn) {
 		t.Errorf("the second session's cookie is %q, want the first's sign-in", cookie)
@@ -320,3 +334,20 @@ func (pg *realPage) eval(t *testing.T, expression string) string {
 }
 
 func (pg *realPage) close() { _ = pg.conn.Close() }
+
+// requireNoWorkspaces skips on a host with a workspace's veth: a browser session's restore
+// makes the host's workspace rules again for the test's range alone.
+func requireNoWorkspaces(t *testing.T) {
+	t.Helper()
+
+	entries, err := os.ReadDir(sysClassNet)
+	if err != nil {
+		t.Fatalf("list the host's devices: %v", err)
+	}
+
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), workspacenet.LinkPrefix) || strings.HasPrefix(e.Name(), workspacenet.PendingPrefix) {
+			t.Skipf("this host runs workspaces (%s): the test would make their host rules again", e.Name())
+		}
+	}
+}

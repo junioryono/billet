@@ -990,3 +990,37 @@ func TestAnApplicationDeletesOnlyItsOwnContext(t *testing.T) {
 		t.Errorf("the deleted context reads %v, want ErrBrowserContextNotFound", err)
 	}
 }
+
+// A SESSION THAT NEVER STARTED, OR WHOSE CONTEXT IS GONE, LOST NO SAVE: one never started
+// had no profile, and persists no more; one whose context was deleted with its application
+// has nothing to save into, and says nothing of a loss.
+func TestNoSaveIsLostWhereThereWasNoneToKeep(t *testing.T) {
+	a, epoch := newContextAllocator(t, time.Now)
+	g := publishedBrowserGolden(t, a, epoch)
+	app := newApp(t, a)
+	c := newContext(t, a, app, "user-1")
+
+	never, _, err := a.CreateBrowserSession(t.Context(), contextSessionRequest(t, a, app, g, c.ID, true))
+	if err != nil {
+		t.Fatalf("CreateBrowserSession: %v", err)
+	}
+
+	endedSession(t, a, never)
+
+	if got := sessionOf(t, a, never.ID); got.Persist || got.SaveLost() || got.State != browser.StateFailed {
+		t.Errorf("a session that never started reads %s, persist %t, %q; want failed, no persisting, no loss",
+			got.State, got.Persist, got.Detail)
+	}
+
+	running := runningContextSession(t, a, contextSessionRequest(t, a, app, g, c.ID, true))
+
+	if _, err := a.RemoveApplication(t.Context(), app.ID, "operator ops"); err != nil {
+		t.Fatalf("RemoveApplication: %v", err)
+	}
+
+	endedSession(t, a, running)
+
+	if got := sessionOf(t, a, running.ID); got.SaveLost() {
+		t.Errorf("a session whose context was deleted with its application reads %q, want no loss", got.Detail)
+	}
+}

@@ -297,6 +297,13 @@ func contextViewTx(ctx context.Context, q state.ReadOps, c browser.Context) (Bro
 		}
 
 		v := versionFrom(&ready)
+		// A READY POINTER IS ITS CONTEXT'S OWN READY VERSION, or the ledger is not what billet
+		// wrote: never one that would restore another context's profile.
+		if v.ContextID != c.ID || v.State != browser.VersionReady {
+			return out, fmt.Errorf("alloc: browser context %s's ready version %s is %s of context %s", c.ID, v.ID,
+				v.State, v.ContextID)
+		}
+
 		out.Ready = &v
 	}
 
@@ -596,21 +603,34 @@ func admitContextSessionTx(ctx context.Context, q state.WriteOps, req BrowserSes
 		return row.ReadyVersion, nil
 	}
 
-	writer, held, err := contextWriterTx(ctx, q, req.ContextID)
-	if err != nil {
+	if err := writerAdmitsTx(ctx, q, req.ContextID, req.SaveTimeout, now); err != nil {
 		return "", err
+	}
+
+	return row.ReadyVersion, nil
+}
+
+// writerAdmitsTx is whether context contextID's writer admits another persisting session:
+// none with no writer, ErrContextLocked while it runs, and a ContextNotReady naming the
+// wait while its save is in flight.
+func writerAdmitsTx(ctx context.Context, q state.ReadOps, contextID string, saveTimeout time.Duration,
+	now time.Time,
+) error {
+	writer, held, err := contextWriterTx(ctx, q, contextID)
+	if err != nil {
+		return err
 	}
 
 	switch {
 	case !held:
-		return row.ReadyVersion, nil
+		return nil
 	case !writer.Releasing:
-		return "", ErrContextLocked
+		return ErrContextLocked
 	}
 
 	// A SAVE IN FLIGHT: how long it may still take, from its own bound when it has begun
 	// and from its release otherwise.
-	saveBy := writer.RequestedAt.Add(req.SaveTimeout)
+	saveBy := writer.RequestedAt.Add(saveTimeout)
 
 	version, err := q.ReadBrowserContextVersionOfSession(ctx, writer.SessionID)
 
@@ -618,10 +638,38 @@ func admitContextSessionTx(ctx context.Context, q state.WriteOps, req BrowserSes
 	case err == nil:
 		saveBy = parseStamp(version.SaveBy)
 	case !errors.Is(err, sql.ErrNoRows):
-		return "", fmt.Errorf("alloc: read session %s's version: %w", writer.SessionID, err)
+		return fmt.Errorf("alloc: read session %s's version: %w", writer.SessionID, err)
 	}
 
-	return "", &ContextNotReady{RetryAfter: min(max(saveBy.Sub(now), minRetryAfter), maxRetryAfter)}
+	return &ContextNotReady{RetryAfter: min(max(saveBy.Sub(now), minRetryAfter), maxRetryAfter)}
+}
+
+// ContextWriterAdmits is whether one of an application's contexts admits another persisting
+// session now, as the transaction that records one decides it: read alone, so a start
+// says why before it chooses a golden, and decided again where a session is recorded.
+func (a *Allocator) ContextWriterAdmits(ctx context.Context, applicationID, contextID string,
+	saveTimeout time.Duration,
+) error {
+	if !edgeSessionID.MatchString(applicationID) || !edgeSessionID.MatchString(contextID) {
+		return ErrBrowserContextNotFound
+	}
+
+	return a.db.View(ctx, func(tx querier) error {
+		q := state.ReadQueries(tx)
+
+		row, err := q.ReadBrowserContext(ctx, contextID)
+
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			return ErrBrowserContextNotFound
+		case err != nil:
+			return fmt.Errorf("alloc: read browser context %s: %w", contextID, err)
+		case row.DeletedAt != "", row.ApplicationID != applicationID:
+			return ErrBrowserContextNotFound
+		}
+
+		return writerAdmitsTx(ctx, q, contextID, saveTimeout, a.now())
+	})
 }
 
 // pinHeldTx refuses a session that does not keep its context's pin: on the pinned golden
@@ -1033,6 +1081,19 @@ func (a *Allocator) endPersistingTx(ctx context.Context, q state.WriteOps, s *br
 		return nil
 	case err != nil && !errors.Is(err, sql.ErrNoRows):
 		return fmt.Errorf("alloc: read session %s's version: %w", s.ID, err)
+	}
+
+	// A CONTEXT DELETED MEANWHILE HAS NOTHING TO SAVE INTO, and its versions' rows go once
+	// their objects do: no version found of it says nothing of a loss.
+	c, err := q.ReadBrowserContext(ctx, s.ContextID)
+
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return nil
+	case err != nil:
+		return fmt.Errorf("alloc: read session %s's context: %w", s.ID, err)
+	case c.DeletedAt != "":
+		return nil
 	}
 
 	if _, err := q.EndBrowserSessionPersist(ctx, s.ID); err != nil {

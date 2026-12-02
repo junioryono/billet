@@ -772,6 +772,45 @@ func TestAContextsStartIsNotBlamedForWhatIsNotOffered(t *testing.T) {
 		Persist: true}); !errors.Is(err, alloc.ErrContextLocked) {
 		t.Errorf("a second persisting start beside writer %s = %v, want ErrContextLocked", writer.ID, err)
 	}
+
+	// A START THAT DOES NOT PERSIST RUNS BESIDE THE WRITER, from the READY version.
+	beside, err := h.c.Start(t.Context(), StartRequest{ApplicationID: h.app.ID, ContextID: h.context.ID})
+	if err != nil || beside.Persist || beside.FromVersion == "" {
+		t.Errorf("a start beside the writer = %+v, %v; want one from the READY version, not persisting", beside, err)
+	}
+
+	// ANOTHER APPLICATION'S START OF THE HELD CONTEXT IS OF ONE THAT DOES NOT EXIST, never
+	// told it is held.
+	other, err := h.a.CreateApplication(t.Context(), alloc.NewApplication{Name: "other",
+		Owner:    alloc.ApplicationOwner{ID: 4243, Login: "other", Type: "Organization"},
+		Quotas:   application.Quotas{Contexts: 1, ConcurrentSessions: 3, SessionsPerMinute: 30},
+		Ceilings: application.Quotas{Contexts: 10, ConcurrentSessions: 10, SessionsPerMinute: 60},
+		By:       "operator ops"})
+	if err != nil {
+		t.Fatalf("CreateApplication: %v", err)
+	}
+
+	if _, err := elsewhere.Start(t.Context(), StartRequest{ApplicationID: other.ID, ContextID: h.context.ID,
+		Persist: true}); !errors.Is(err, alloc.ErrBrowserContextNotFound) {
+		t.Errorf("another application's persisting start of the held context = %v, want not found", err)
+	}
+
+	if _, err := h.a.DeleteBrowserContextOf(t.Context(), other.ID, h.context.ID, "application"); !errors.Is(err,
+		alloc.ErrBrowserContextNotFound) {
+		t.Errorf("another application's deletion of the held context = %v, want not found", err)
+	}
+
+	// ONCE ITS SAVE IS IN FLIGHT, A PERSISTING START IS TOLD WHEN TO ASK AGAIN, whatever
+	// goldens are offered.
+	if err := h.c.Release(t.Context(), writer.ID, browser.ReleaseExplicit, "application"); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+
+	_, err = elsewhere.Start(t.Context(), StartRequest{ApplicationID: h.app.ID, ContextID: h.context.ID,
+		Persist: true})
+	if notReady, ok := errors.AsType[*alloc.ContextNotReady](err); !ok || notReady.RetryAfter <= 0 {
+		t.Errorf("a persisting start while the writer's save is in flight = %v, want ContextNotReady", err)
+	}
 }
 
 // publishOneVCPUGolden builds and publishes a browser golden of one vCPU, newer than the

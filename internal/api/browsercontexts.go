@@ -289,13 +289,6 @@ func (a *API) deleteBrowserContext(w http.ResponseWriter, r *http.Request, g *we
 		return
 	}
 
-	if v.Context.ApplicationID != g.Principal.ApplicationID {
-		// NEVER ANSWERED: the deletion refuses another application's first.
-		a.writeRefusal(w, refuseContextUnread)
-
-		return
-	}
-
 	out := contextResponse(v)
 	out.DeletedAt = timeStamp(v.Context.DeletedAt)
 

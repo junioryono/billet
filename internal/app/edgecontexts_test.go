@@ -21,6 +21,9 @@ import (
 	"github.com/junioryono/billet/internal/webauth"
 )
 
+// ledgerNow is the ledger's clock in the edge's context tests, far from the API's.
+var ledgerNow = time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
 // contextsEdge is the API serving contexts from a real ledger, with two applications,
 // each allowed one context.
 type contextsEdge struct {
@@ -38,7 +41,9 @@ func newContextsEdge(t *testing.T) *contextsEdge {
 
 	t.Cleanup(func() { _ = db.Close() })
 
-	a, err := alloc.New(db, alloc.Limits{MaxVCPU: 16, MaxMemory: 32 * config.GiB}, nil)
+	// THE LEDGER'S CLOCK IS NOT THE API'S, so an answer says whose time it carries.
+	a, err := alloc.New(db, alloc.Limits{MaxVCPU: 16, MaxMemory: 32 * config.GiB}, nil,
+		alloc.WithClock(func() time.Time { return ledgerNow }))
 	if err != nil {
 		t.Fatalf("alloc.New: %v", err)
 	}
@@ -141,6 +146,8 @@ func TestAContextsRoutesAreTheLedgersRules(t *testing.T) {
 			http.StatusTooManyRequests},
 		"stealth": {`{"external_id": "user-2", "stealth": true}`, api.CodeBadRequest, "stealth is not offered",
 			http.StatusBadRequest},
+		"an external id sent malformed": {"{\"external_id\": \"user-\xff\"}", api.CodeBadRequest,
+			"replacement character", http.StatusBadRequest},
 		"an identity no browser takes": {`{"external_id": "user-2", "identity": {"nope": 1}}`, api.CodeBadRequest,
 			"the identity is not one JSON object of a browser's chosen fields", http.StatusBadRequest},
 	} {
@@ -172,7 +179,7 @@ func TestAContextsRoutesAreTheLedgersRules(t *testing.T) {
 	}
 
 	code, body = e.send(t, e.app, http.MethodDelete, "/api/v1/browser/contexts/"+made.ID, "")
-	if code != http.StatusOK || !strings.Contains(body, `"deleted_at":"`) {
+	if code != http.StatusOK || !strings.Contains(body, `"deleted_at":"2026-06-01T12:00:00Z"`) {
 		t.Fatalf("delete answered %d %s", code, body)
 	}
 
