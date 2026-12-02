@@ -1333,6 +1333,19 @@ linters:
             - golang.org/x/sys/unix$
             - github.com/junioryono/billet/internal/workspacesecret$
 
+        # A NEW WORKSPACE'S CLONE IS RUN BY THE GUEST AND ASKED ABOUT BY THE NODE'S PROVIDER
+        # (#1150), and its grammar of a ref is held by the plane, the controller and the API
+        # too, so it carries nothing of any of them: the standard library, and x/sys/unix for
+        # the guest's vsock listener and the checkout it opens by descriptor.
+        guestclone:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/guestclone/**"
+            - "!$test"
+          allow:
+            - $gostd
+            - golang.org/x/sys/unix$
+
         # THE BARRIER A FORK PASSES BEFORE IT IS RELEASED RUNS INSIDE THE GUEST (#938), beside
         # its hold, and answers in the hold's words: the standard library, x/sys/unix for the
         # guest's kernel, and guesthold.

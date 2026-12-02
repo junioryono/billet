@@ -1937,6 +1937,52 @@ receive_deliveries() {
 	return 1
 }
 
+# BILLET_GUEST_WORKSPACE_CLONE_BEGIN
+# THE CLONE (#1150): a new workspace's checkout is its repository, cloned at the ref its
+# owner asked for, once the checkout is mounted and before anything of the owner's runs
+# (its secrets' files, the browser, the terminal, the agent), so they all find it. The
+# host asks with checkout-clone, written before it said the checkout's size, so a key
+# absent now is final: a fork, whose checkout is its source's copy, or a host that asks
+# none. The request reaches billet on stdin, never a command line, and git asks the
+# credential helper configure_git named for the token, which nothing here reads. The
+# status service starts first, so the host can ask while the clone runs; whatever became
+# of the clone, the workspace goes on, its checkout empty when it was refused. A read
+# that got no answer is asked again after a fresh token, as the workload's is.
+clone_checkout() {
+	local billet=${GUEST_BILLET:-/usr/libexec/billet/billet} clone clone_read unread=0
+	if [ ! -x "$billet" ] || [ -z "$workspace_checkout" ]; then
+		return 0
+	fi
+	while :; do
+		clone_read=0
+		if [ "$unread" -eq 0 ]; then
+			clone=$(fetch checkout-clone) || clone_read=$?
+		else
+			clone=$(fetch checkout-clone 2>/dev/null) || clone_read=$?
+		fi
+		if [ "$clone_read" -eq 0 ] || [ "$clone_read" -eq 3 ]; then
+			break
+		fi
+		if [ "$unread" -eq 0 ]; then
+			log "could not read whether this workspace's repository is to be cloned; asking again"
+		fi
+		unread=1
+		remint
+		sleep 5
+	done
+	if [ "$clone_read" -eq 3 ]; then
+		return 0
+	fi
+	if ! systemctl start --no-block billet-guest-clone.service 2>/dev/null; then
+		log "the clone's status service did not start, so its host cannot be told what became of the clone"
+	fi
+	log "cloning the workspace's repository into its checkout; the terminal starts once it ends"
+	if ! printf '%s' "$clone" | "$billet" guest clone run --checkout "$workspace_checkout"; then
+		log "what became of the clone could not be recorded"
+	fi
+}
+# BILLET_GUEST_WORKSPACE_CLONE_END
+
 # BILLET_GUEST_SECRETS_PLACE_BEGIN
 # place_secrets places the links to the workspace's secret files once its checkout is
 # mounted (#1008, ADR-043), before the browser engine and the terminal, the first things
@@ -2064,6 +2110,7 @@ if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
 	if ! mount_checkout; then
 		exit 1
 	fi
+	clone_checkout
 	place_secrets
 	start_browser_engine
 	# BILLET_GUEST_WORKSPACE_ATTACH_START_BEGIN
@@ -3313,6 +3360,25 @@ Description=billet: serve a terminal in this workspace's VM over vsock
 Type=exec
 ExecStart=/usr/libexec/billet/billet guest attach-serve --dir /run/billet/checkout --secrets /run/billet/secrets
 Restart=on-failure
+StandardOutput=journal
+StandardError=journal
+UNIT
+
+	# THE CLONE'S STATUS SERVICE (#1150), NOT ENABLED EITHER: a workspace's agent starts it
+	# before it clones the repository into the checkout, so the host can ask what became of
+	# the clone. Root, which alone may bind its vsock port below 1024; it reads the
+	# outcome `billet guest clone run` records and writes nothing. Restarted whenever it
+	# ends.
+	install -m 0644 /dev/stdin "$rootfs/etc/systemd/system/billet-guest-clone.service" <<'UNIT'
+[Unit]
+Description=billet: tell this workspace's host what became of its clone over vsock
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+ExecStart=/usr/libexec/billet/billet guest clone serve
+Restart=always
+RestartSec=1
 StandardOutput=journal
 StandardError=journal
 UNIT

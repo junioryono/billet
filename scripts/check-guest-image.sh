@@ -1567,6 +1567,20 @@ else
         with the workspace's secrets; a workspace could not be attached to"
 fi
 
+# THE CLONE'S STATUS SERVICE (#1150): a unit of its own, root's, which only a workspace's
+# agent starts, so it is wanted by no target; a guest without it proves a barrier revision
+# that says it clones, and its host would wait for an answer that never comes.
+GUEST_CLONE_UNIT="$MNT/etc/systemd/system/billet-guest-clone.service"
+if [ -f "$GUEST_CLONE_UNIT" ] && [ ! -L "$GUEST_CLONE_UNIT" ] &&
+	grep -Fxq 'ExecStart=/usr/libexec/billet/billet guest clone serve' "$GUEST_CLONE_UNIT" &&
+	! grep -q '^\[Install\]' "$GUEST_CLONE_UNIT" && ! grep -q '^User=' "$GUEST_CLONE_UNIT" &&
+	[ -z "$(find "$MNT/etc/systemd" "$MNT/usr/lib/systemd" -name 'billet-guest-clone.service' -path '*.wants/*' 2>/dev/null)" ]; then
+	pass "a workspace's clone has a status service of its own, root's, which only its agent starts"
+else
+	fail "no billet-guest-clone.service of its own running billet guest clone serve, enabled nowhere;
+        a workspace's host could never be told what became of its clone"
+fi
+
 # THE SECRETS' RECEIVER (#1008, ADR-043): a unit of its own, root's, which only a fork's
 # hold starts and waits for, so it is wanted by no target; a guest without it proves a
 # barrier revision that says it receives secrets, and every fork of its golden is refused.
