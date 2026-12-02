@@ -643,11 +643,19 @@ func keepWorkspaceTables(t *testing.T) {
 	for _, table := range workspacenet.HostTables() {
 		family, name, _ := strings.Cut(table, " ")
 
-		// STDOUT ALONE IS THE TABLE, which is fed back to nft; its refusal is read from stderr.
-		out, err := exec.Command("nft", "list", "table", family, name).Output() //nolint:noctx // a short command this test composes
-		exit, exited := errors.AsType[*exec.ExitError](err)
+		// STDOUT ALONE IS THE TABLE, which is fed back to nft; anything nft says on stderr is a
+		// warning that the listing may not restore, which fails the test before it changes
+		// anything.
+		list := exec.Command("nft", "list", "table", family, name) //nolint:noctx // a short command this test composes
+
+		var stderr strings.Builder
+		list.Stderr = &stderr
+
+		out, err := list.Output()
 
 		switch {
+		case err == nil && stderr.Len() > 0:
+			t.Fatalf("the host's table %s lists with a warning, so it may not restore: %s", table, stderr.String())
 		case err == nil:
 			stateless, err := exec.Command("nft", "-s", "list", "table", family, name).Output() //nolint:noctx // a short command this test composes
 			if err != nil {
@@ -656,10 +664,26 @@ func keepWorkspaceTables(t *testing.T) {
 
 			tables = append(tables, held{family: family, name: name, listing: string(out),
 				stateless: string(stateless)})
-		case exited && strings.Contains(string(exit.Stderr), "No such file or directory"):
+		case strings.Contains(stderr.String(), "No such file or directory"):
 			tables = append(tables, held{family: family, name: name})
 		default:
 			t.Fatalf("read the host's table %s: %v", table, err)
+		}
+	}
+
+	// EACH RESTORE IS CHECKED BEFORE THE TEST CHANGES ANYTHING, by nft itself.
+	for _, h := range tables {
+		if h.listing == "" {
+			continue
+		}
+
+		table := h.family + " " + h.name
+
+		check := exec.Command("nft", "-c", "-f", "-") //nolint:noctx // a short command this test composes
+		check.Stdin = strings.NewReader("table " + table + "\ndelete table " + table + "\n" + h.listing)
+
+		if out, err := check.CombinedOutput(); err != nil {
+			t.Fatalf("the host's table %s would not restore as it stands: %v: %s", table, err, out)
 		}
 	}
 

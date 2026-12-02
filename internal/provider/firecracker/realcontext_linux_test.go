@@ -391,6 +391,8 @@ func TestAHostsWorkspaceTablesAreKeptAsTheyStood(t *testing.T) {
 
 	madeFamily, madeName, _ := strings.Cut(made, " ")
 
+	remade := false
+
 	t.Run("a test that remakes them", func(t *testing.T) {
 		keepWorkspaceTables(t)
 
@@ -401,7 +403,18 @@ func TestAHostsWorkspaceTablesAreKeptAsTheyStood(t *testing.T) {
 		if out, err := remake.CombinedOutput(); err != nil {
 			t.Fatalf("remake the tables: %v: %s", err, out)
 		}
+
+		// THE CHANGE IS MADE, so what the parent reads after is the cleanup's work.
+		if out, err := exec.Command("nft", "list", "table", madeFamily, madeName).Output(); err != nil { //nolint:noctx // a short command this test composes
+			t.Fatalf("the remade table is not there: %v: %s", err, out)
+		}
+
+		remade = true
 	})
+
+	if !remade {
+		t.Fatal("the test that remakes the tables did not run to its end, so its cleanup was not exercised")
+	}
 
 	after, err := exec.Command("nft", "-s", "list", "table", family, name).Output() //nolint:noctx // a short command this test composes
 	if err != nil || !bytes.Equal(after, before) {

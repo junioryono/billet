@@ -1148,7 +1148,9 @@ func TestAWritersAnswerIsItsApplicationsAlone(t *testing.T) {
 func TestADanglingReadyPointerStillDeletes(t *testing.T) {
 	a, _ := newContextAllocator(t, time.Now)
 	app := newApp(t, a)
+	ring, _, keyID := keyed(t, a)
 	c := newContext(t, a, app, "user-1")
+	withDataKey(t, a, ring, keyID, c.ID)
 
 	if err := a.db.Tx(t.Context(), func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(t.Context(), "UPDATE browser_contexts SET ready_version = '"+
@@ -1167,6 +1169,14 @@ func TestADanglingReadyPointerStillDeletes(t *testing.T) {
 	if err != nil || view.Ready != nil || view.Context.DeletedAt.IsZero() {
 		t.Errorf("the deletion of a context whose ready pointer names no version = %+v, %v; want it deleted", view,
 			err)
+	}
+
+	if _, err := a.ExistingDataKey(t.Context(), contextsDomain, c.ID); !errors.Is(err, ErrNoDataKey) {
+		t.Errorf("the deleted context's data key reads %v, want it shredded", err)
+	}
+
+	if _, err := a.BrowserContext(t.Context(), c.ID); !errors.Is(err, ErrBrowserContextNotFound) {
+		t.Errorf("the deleted context reads %v, want ErrBrowserContextNotFound", err)
 	}
 }
 
