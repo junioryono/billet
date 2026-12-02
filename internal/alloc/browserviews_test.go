@@ -453,3 +453,44 @@ func TestBrowserLiveViewsAreReadInABatch(t *testing.T) {
 		t.Errorf("the batch read %+v", got)
 	}
 }
+
+// A VIEW'S ADMISSION READS ITS TOKEN, ITS SESSION AND ITS KEY TOGETHER: each as it stands,
+// and none when any of the three is gone.
+func TestAViewsAdmissionReadsItAllTogether(t *testing.T) {
+	r := newViewRig(t)
+
+	v, err := r.mint(t, hashOf("view-1"), browser.ViewInput)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := r.a.BrowserViewAdmission(t.Context(), v.ID)
+	if err != nil {
+		t.Fatalf("BrowserViewAdmission: %v", err)
+	}
+
+	if got.View.ID != v.ID || got.View.Mode != browser.ViewInput || got.Session.ID != r.session.ID ||
+		got.Session.State != browser.StateRunning || got.Session.ComputeID != r.compute.ID ||
+		got.Session.ApplicationID != r.app.ID || got.Key.ID != r.key.ID || got.Key.ApplicationID != r.app.ID ||
+		!got.Key.StandsAt(*r.now) {
+		t.Errorf("the admission read %+v", got)
+	}
+
+	// THE SESSION'S RELEASE ASKED, AND THE KEY REVOKED, are seen in the same read.
+	if err := r.a.RequestBrowserRelease(t.Context(), r.session.ID, browser.ReleaseExplicit, "application"); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := r.a.RevokeApplicationKey(t.Context(), r.key.ID, ApplicationKeyRevoked, "operator ops"); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err = r.a.BrowserViewAdmission(t.Context(), v.ID)
+	if err != nil || got.Session.Request != browser.RequestRelease || got.Key.StandsAt(*r.now) {
+		t.Errorf("after a release and a revocation the admission read %+v (%v)", got, err)
+	}
+
+	if _, err := r.a.BrowserViewAdmission(t.Context(), r.app.ID); !errors.Is(err, ErrBrowserLiveViewNotFound) {
+		t.Errorf("the admission of a token that does not exist = %v", err)
+	}
+}

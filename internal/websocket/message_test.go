@@ -2,6 +2,7 @@ package websocket_test
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -95,5 +96,74 @@ func TestAMessageFromAReaderIsOneMessage(t *testing.T) {
 
 	if _, msg, err := c.Read(ctx); err != nil || string(msg) != "headabc" {
 		t.Errorf("the peer read %q (%v), want the head and three bytes", msg, err)
+	}
+}
+
+// lateReader hands over all it has, and ends its caller's context as it does.
+type lateReader struct {
+	data   []byte
+	cancel context.CancelFunc
+}
+
+func (r *lateReader) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		return 0, io.EOF
+	}
+
+	r.cancel()
+
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+
+	return n, nil
+}
+
+// A MESSAGE WHOSE BOUND PASSED AS ITS LAST BYTES CAME IS NEVER FINISHED: every byte of it
+// arrived, but late, and the peer reads no message.
+func TestAMessagePastItsBoundIsNeverFinished(t *testing.T) {
+	t.Parallel()
+
+	for range 10 {
+		wrote := make(chan error, 1)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := websocket.Accept(w, r, "billet.test")
+			if err != nil {
+				wrote <- err
+
+				return
+			}
+
+			write, cancel := context.WithCancel(r.Context())
+			wrote <- conn.WriteMessageFrom(write, []byte("head"), 3, &lateReader{data: []byte("abc"), cancel: cancel})
+
+			conn.Close(websocket.CloseRelayLost, "the frame came late")
+		}))
+
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+
+		c, resp, err := ws.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http"), &ws.DialOptions{
+			Subprotocols: []string{"billet.test"}})
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+
+		if err != nil {
+			cancel()
+			srv.Close()
+			t.Fatal(err)
+		}
+
+		if err := <-wrote; err == nil {
+			t.Error("a message past its bound was written without an error")
+		}
+
+		if kind, msg, err := c.Read(ctx); err == nil {
+			t.Errorf("the peer read a %v message of %q, want none", kind, msg)
+		}
+
+		_ = c.CloseNow() //nolint:errcheck // the test has read what it reads
+		cancel()
+		srv.Close()
 	}
 }

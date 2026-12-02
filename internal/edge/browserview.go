@@ -45,6 +45,8 @@ type ViewSource interface {
 	// ViewsStanding says, of each id read, whether a view it opened may stay open; an
 	// id absent from the answer names no token.
 	ViewsStanding(ctx context.Context, ids []string, now time.Time) (map[string]bool, error)
+	// Now is the clock a token's and a key's times are judged against.
+	Now() time.Time
 }
 
 // ViewRef is what a live view's token opens: its session, its application and the key
@@ -189,9 +191,16 @@ func (s *Server) view(w http.ResponseWriter, r *http.Request) {
 	// THE VIEW'S OWN GRANT, held to the key that minted its token and to the token, so a
 	// revocation of either ends it, and ending at the key's own expiry; it is in no
 	// request's context, and reaches nothing but this view.
+	// THE KEY'S EXPIRY ON THE SOURCE'S CLOCK, as a deadline on this one: what is left of it
+	// by the clock it was judged by, from now.
+	keyEnds := time.Time{}
+	if !ref.KeyExpiresAt.IsZero() {
+		keyEnds = time.Now().Add(ref.KeyExpiresAt.Sub(s.opts.Views.Now()))
+	}
+
 	g := webauth.NewApplicationGrant(s.base, webauth.Principal{Kind: webauth.KindApplication, //nolint:contextcheck // a view's grant lives as long as the edge, not the request
 		Issuer: webauth.IssuerApplication, Subject: "live view", ApplicationID: ref.ApplicationID, KeyID: ref.KeyID},
-		nil, ref.KeyExpiresAt)
+		nil, keyEnds)
 	defer g.End()
 
 	unholdKey := s.holdForKey(ref.KeyID, g)
@@ -212,7 +221,8 @@ func (s *Server) view(w http.ResponseWriter, r *http.Request) {
 
 	st, refused := s.opts.Views.OpenView(bound, ref)
 	if refused != nil {
-		if !g.Holds() {
+		// A GRANT ENDED, OR A TOKEN PAST ITS TIME, IS NO SUCH VIEW, whatever the open answered.
+		if !g.Holds() || !s.opts.Views.Now().Before(ref.OpensUntil) {
 			refused = refuseLiveView
 		}
 
@@ -222,7 +232,7 @@ func (s *Server) view(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch {
-	case !g.Holds() || !s.opts.Now().Before(ref.OpensUntil):
+	case !g.Holds() || !s.opts.Views.Now().Before(ref.OpensUntil):
 		st.Abort()
 		st.End()
 
@@ -315,9 +325,18 @@ func (s *Server) relayView(req context.Context, conn *websocket.Conn, g *webauth
 	// viewer no close code. They end with the bounded close below.
 	wire := context.WithoutCancel(req)
 
+	// ENDED IS ASKED OF THE GRANT AND THE SESSION THEMSELVES, at every frame either way:
+	// the authority's own context ends a moment after them, and a frame ready in between
+	// is carried no further.
+	ended := func() bool {
+		return authority.Err() != nil || !g.Holds() || st.Life.Err() != nil || s.base.Err() != nil
+	}
+
 	var wg sync.WaitGroup
 
-	// broke says the engine's stream failed mid-frame, or a frame took past its bound.
+	// broke says the engine's stream failed: mid-frame, a frame past its bound, or between
+	// frames other than by its end. It is read before the view's own reset, which a read
+	// it interrupts would otherwise count.
 	var broke atomic.Bool
 
 	// THE ENGINE'S FRAMES, one a message, each within the engine's bound and copied
@@ -330,9 +349,23 @@ func (s *Server) relayView(req context.Context, conn *websocket.Conn, g *webauth
 
 		for {
 			first := make([]byte, 1)
-			if _, err := io.ReadFull(st.Stream, first); err != nil || authority.Err() != nil {
+			if _, err := io.ReadFull(st.Stream, first); err != nil {
+				// THE ENGINE'S STREAM ENDED BETWEEN FRAMES: by its end, or else a relay lost.
+				if !errors.Is(err, io.EOF) {
+					broke.Store(true)
+				}
+
 				return
 			}
+
+			if ended() {
+				return
+			}
+
+			// ONE DEADLINE FROM THE FRAME'S FIRST BYTE, for its reading and its writing alike:
+			// the timer ends the view, whose reset wakes a read the engine stalled, and a frame
+			// past it is never finished as a message.
+			by := time.Now().Add(s.views.frameWait)
 
 			stall := time.AfterFunc(s.views.frameWait, func() {
 				broke.Store(true)
@@ -341,7 +374,7 @@ func (s *Server) relayView(req context.Context, conn *websocket.Conn, g *webauth
 
 			head, n, err := readEngineHead(first, st.Stream)
 			if err == nil {
-				write, cancel := context.WithTimeout(wire, s.views.frameWait)
+				write, cancel := context.WithDeadline(wire, by)
 				err = conn.WriteMessageFrom(write, head, n, st.Stream)
 
 				cancel()
@@ -364,7 +397,7 @@ func (s *Server) relayView(req context.Context, conn *websocket.Conn, g *webauth
 
 		for {
 			msg, err := conn.ReadMessage(wire)
-			if err != nil || !viewerFrame(msg) || authority.Err() != nil {
+			if err != nil || !viewerFrame(msg) || ended() {
 				return
 			}
 
@@ -375,13 +408,15 @@ func (s *Server) relayView(req context.Context, conn *websocket.Conn, g *webauth
 			// A WRITE TO THE ENGINE WITHIN frameWait: one the relay holds past it ends the view,
 			// whose reset frees it, so a viewer gone is never kept by its last frame; the write
 			// is joined with the relay's own work.
-			if !writeWithin(&wg, st.Stream, msg, s.views.frameWait) {
+			if !writeWithin(&wg, st.Stream, msg, s.views.frameWait, ended) {
 				return
 			}
 		}
 	})
 
 	<-authority.Done()
+
+	lost := broke.Load()
 
 	// EVERY END RESETS THE RELAY AS LOST, as a CDP stream's does: no input queued at the
 	// node reaches the browser after its authority ended.
@@ -398,7 +433,7 @@ func (s *Server) relayView(req context.Context, conn *websocket.Conn, g *webauth
 		code, reason = websocket.CloseAuthorisationEnded, "the live view's token or the key that minted it ended"
 	case st.Life.Err() != nil:
 		code, reason = websocket.CloseMoved, "the browser session stopped running"
-	case broke.Load():
+	case lost:
 		code, reason = websocket.CloseRelayLost, "the browser session's engine did not finish a frame"
 	}
 
@@ -432,10 +467,17 @@ func readEngineHead(first []byte, r io.Reader) ([]byte, int64, error) {
 // writeWithin writes p to w in work joined by wg, and answers false when the write failed
 // or did not finish within d; the caller's end then resets w, which ends the write left
 // waiting, and wg is waited for before the view lets anything go.
-func writeWithin(wg *sync.WaitGroup, w io.Writer, p []byte, d time.Duration) bool {
+func writeWithin(wg *sync.WaitGroup, w io.Writer, p []byte, d time.Duration, ended func() bool) bool {
 	done := make(chan error, 1)
 
 	wg.Go(func() {
+		// ASKED AGAIN AS THE WRITE BEGINS, which a scheduler may run late.
+		if ended() {
+			done <- errors.New("edge: the view ended before its write")
+
+			return
+		}
+
 		_, err := w.Write(p)
 		done <- err
 	})

@@ -5,10 +5,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -37,8 +39,21 @@ type fakeViews struct {
 	closed  int
 	// during, when set, runs as a view opens, after the edge holds its grant.
 	during func()
-	// opensUntil and keyExpires are what the token and its key say, by the rig's clock.
+	// opensUntil and keyExpires are what the token and its key say, by the source's clock,
+	// which is skew from this one.
 	opensUntil, keyExpires time.Time
+	skew                   time.Duration
+	// revoked is the tokens revoked, as the source's revocation query answers them.
+	revoked []EndedSession
+	// lostErr, when set, is what a read of the stream's end answers in place of its end.
+	lostErr error
+}
+
+func (f *fakeViews) Now() time.Time {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return time.Now().Add(f.skew)
 }
 
 func newFakeViews(base context.Context, input bool) *fakeViews {
@@ -88,14 +103,29 @@ func (f *fakeViews) OpenView(_ context.Context, _ ViewRef) (*ViewStream, *api.Re
 	}}, nil
 }
 
-func (f *fakeViews) ViewsRevokedSince(context.Context, time.Time, string, int) ([]EndedSession, error) {
-	return nil, nil
+func (f *fakeViews) ViewsRevokedSince(_ context.Context, since time.Time, after string, _ int,
+) ([]EndedSession, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	var out []EndedSession
+
+	for _, r := range f.revoked {
+		if r.EndedAt.After(since) || (r.EndedAt.Equal(since) && r.ID > after) {
+			out = append(out, r)
+		}
+	}
+
+	return out, nil
 }
 
 func (f *fakeViews) ViewsStanding(_ context.Context, ids []string, _ time.Time) (map[string]bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
 	out := map[string]bool{}
 	for _, id := range ids {
-		out[id] = true
+		out[id] = !slices.ContainsFunc(f.revoked, func(r EndedSession) bool { return r.ID == id })
 	}
 
 	return out, nil
@@ -114,6 +144,20 @@ func (c *viewCloseCounted) Close() error {
 	c.f.mu.Unlock()
 
 	return c.Conn.Close()
+}
+
+func (c *viewCloseCounted) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+
+	c.f.mu.Lock()
+	lost := c.f.lostErr
+	c.f.mu.Unlock()
+
+	if errors.Is(err, io.EOF) && lost != nil {
+		return n, lost
+	}
+
+	return n, err
 }
 
 func (f *fakeViews) counts() (asked, ended, aborted, closed int) {
@@ -507,18 +551,32 @@ func TestAWriteToTheEngineIsBounded(t *testing.T) {
 
 	var wg sync.WaitGroup
 
-	if writeWithin(&wg, near, []byte("held"), 50*time.Millisecond) {
+	standing := func() bool { return false }
+
+	if writeWithin(&wg, near, []byte("held"), 50*time.Millisecond, standing) {
 		t.Error("a write nobody reads finished")
 	}
 
-	go func() { _, _ = io.ReadAll(far) }() //nolint:errcheck // a reader alone
+	got := make(chan []byte, 1)
 
-	if !writeWithin(&wg, near, []byte("read"), 5*time.Second) {
+	go func() { b, _ := io.ReadAll(far); got <- b }() //nolint:errcheck // a reader alone
+
+	// A VIEW ALREADY ENDED WRITES NOTHING, however soon after its write was asked.
+	if writeWithin(&wg, near, []byte("ended"), 5*time.Second, func() bool { return true }) {
+		t.Error("a write for a view that ended finished")
+	}
+
+	if !writeWithin(&wg, near, []byte("read"), 5*time.Second, standing) {
 		t.Error("a write that was read did not finish")
 	}
 
 	// THE WRITE LEFT WAITING IS JOINED, once something ends it: here the reader took it.
 	wg.Wait()
+	_ = near.Close()
+
+	if b := <-got; string(b) != "heldread" {
+		t.Errorf("the engine read %q, want the held write and the read one alone", b)
+	}
 }
 
 func (f *fakeViews) opens() (asked, ended, opened int) {
@@ -534,7 +592,10 @@ func TestAViewEndsAtItsKeysExpiry(t *testing.T) {
 	t.Parallel()
 
 	vr := newViewRig(t, false)
-	vr.views.keyExpires = time.Now().Add(300 * time.Millisecond)
+	// THE SOURCE'S CLOCK IS AN HOUR BEHIND THIS ONE: the key's expiry is what is left of it
+	// by the source's clock, never a wall-clock time.
+	vr.views.skew = -time.Hour
+	vr.views.keyExpires = time.Now().Add(-time.Hour + 300*time.Millisecond)
 
 	s, err := vr.open(t, viewToken)
 	if err != nil {
@@ -566,7 +627,7 @@ func TestATokenPastItsTimeAtTheHandoverAdmitsNone(t *testing.T) {
 	t.Parallel()
 
 	vr := newViewRig(t, false)
-	vr.views.opensUntil = vr.clock.Now().Add(-time.Second)
+	vr.views.opensUntil = time.Now().Add(-time.Second)
 
 	if _, err := vr.open(t, viewToken); err == nil {
 		t.Fatal("a token past its time opened a view")
@@ -633,4 +694,155 @@ func TestAnEngineThatStopsMidFrameEndsTheView(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A TOKEN REVOKED ENDS ITS OPEN VIEW THROUGH THE EDGE'S OWN WATCH: the revocation read
+// from the source, the viewer told 4401, the relay reset and the view's places given back.
+func TestATokenRevokedEndsItsViewThroughTheWatch(t *testing.T) {
+	t.Parallel()
+
+	vr := newViewRig(t, true)
+
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+
+	go vr.srv.Watch(ctx)
+
+	s, err := vr.open(t, viewToken)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+
+	vr.engineEnd(t)
+
+	vr.views.mu.Lock()
+	vr.views.revoked = append(vr.views.revoked, EndedSession{ID: "v1", EndedAt: time.Now()})
+	vr.views.mu.Unlock()
+
+	done := make(chan error, 1)
+
+	go func() {
+		_, err := io.ReadAll(s)
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		if got := websocket.CloseCode(err); got != websocket.CloseAuthorisationEnded {
+			t.Errorf("the view closed with %d (%v), want %d", got, err, websocket.CloseAuthorisationEnded)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("the watch never ended the view whose token was revoked")
+	}
+
+	waitFor(t, func() bool {
+		_, ended, aborted, closed := vr.views.counts()
+		return ended == 1 && aborted > 0 && closed == 0
+	})
+	waitFor(t, func() bool {
+		vr.srv.views.mu.Lock()
+		defer vr.srv.views.mu.Unlock()
+
+		return vr.srv.views.byApp[appID] == 0 && len(vr.srv.views.slots) == 0
+	})
+}
+
+// A VIEW IS JUDGED BY ITS SOURCE'S CLOCK AT THE HANDOVER: a token the source's time says
+// has expired opens nothing, whatever this host's clock says.
+func TestAViewIsJudgedByItsSourcesClock(t *testing.T) {
+	t.Parallel()
+
+	vr := newViewRig(t, false)
+	vr.views.skew = time.Hour
+	vr.views.opensUntil = time.Now().Add(30 * time.Minute)
+
+	if _, err := vr.open(t, viewToken); err == nil {
+		t.Fatal("a token expired by its source's clock opened a view")
+	}
+
+	waitFor(t, func() bool { _, ended, aborted, _ := vr.views.counts(); return ended == 1 && aborted == 1 })
+}
+
+// AN ENGINE'S STREAM LOST BETWEEN FRAMES IS A RELAY LOST, never a clean close; one that
+// ends by its end closes as usual.
+func TestAnEngineLostBetweenFramesSaysSo(t *testing.T) {
+	t.Parallel()
+
+	for name, lost := range map[string]error{
+		"lost":  errors.New("the relay was lost"),
+		"ended": nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			vr := newViewRig(t, false)
+
+			s, err := vr.open(t, viewToken)
+			if err != nil {
+				t.Fatalf("open: %v", err)
+			}
+
+			vr.views.mu.Lock()
+			vr.views.lostErr = lost
+			vr.views.mu.Unlock()
+
+			_ = vr.engineEnd(t).Close()
+
+			done := make(chan error, 1)
+
+			go func() {
+				_, err := io.ReadAll(s)
+				done <- err
+			}()
+
+			select {
+			case err := <-done:
+				// A CLEAN CLOSE READS AS THE STREAM'S END.
+				if got := websocket.CloseCode(err); lost != nil && got != websocket.CloseRelayLost {
+					t.Errorf("the view closed with %d (%v), want %d", got, err, websocket.CloseRelayLost)
+				} else if lost == nil && err != nil {
+					t.Errorf("the view that ended by its end closed with %v", err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("the view never ended")
+			}
+		})
+	}
+}
+
+// A VIEWER'S OWN FRAME THAT ENDS ITS VIEW IS NOT THE ENGINE'S FAULT: the reset that ends
+// the engine's read is the view's own, and the viewer is never told the engine broke.
+func TestAViewersOwnBadFrameIsNotTheEnginesFault(t *testing.T) {
+	t.Parallel()
+
+	vr := newViewRig(t, true)
+
+	s, err := vr.open(t, viewToken)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+
+	vr.engineEnd(t)
+
+	if _, err := s.Write([]byte("x")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	done := make(chan error, 1)
+
+	go func() {
+		_, err := io.ReadAll(s)
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		if got := websocket.CloseCode(err); got == websocket.CloseRelayLost {
+			t.Errorf("a view its viewer's frame ended closed with %d (%v)", got, err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the view never ended")
+	}
+
+	waitFor(t, func() bool { _, ended, _, _ := vr.views.counts(); return ended == 1 })
 }

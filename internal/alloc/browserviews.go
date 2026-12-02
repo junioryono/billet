@@ -356,3 +356,47 @@ func (a *Allocator) BrowserLiveViewsByID(ctx context.Context, ids []string) ([]b
 
 	return out, err
 }
+
+// BrowserViewAdmission is a live view's token, the session it is for and the key that
+// minted it, as one read of the ledger sees them together.
+type BrowserViewAdmission struct {
+	View    browser.LiveView
+	Session browser.Session
+	Key     ApplicationKey
+}
+
+// BrowserViewAdmission reads token id, its session and its key in one statement:
+// ErrBrowserLiveViewNotFound when any of the three is gone.
+func (a *Allocator) BrowserViewAdmission(ctx context.Context, id string) (BrowserViewAdmission, error) {
+	if !edgeSessionID.MatchString(id) {
+		return BrowserViewAdmission{}, ErrBrowserLiveViewNotFound
+	}
+
+	var out BrowserViewAdmission
+
+	err := a.db.View(ctx, func(q querier) error {
+		r, err := state.ReadQueries(q).ReadBrowserViewAdmission(ctx, id)
+
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			return ErrBrowserLiveViewNotFound
+		case err != nil:
+			return fmt.Errorf("alloc: read live view %s's admission: %w", id, err)
+		}
+
+		out = BrowserViewAdmission{
+			View: liveViewFrom(r.ViewID, r.SessionID, r.ApplicationID, r.KeyID, r.Mode, r.CreatedAt, r.ExpiresAt,
+				r.RevokedAt, r.RevokedBy),
+			Session: browser.Session{ID: r.SessionID, ApplicationID: r.SessionApplicationID,
+				State: browser.State(r.SessionState), ComputeID: r.SessionComputeID,
+				Request: browser.Request(r.SessionRequest)},
+			Key: ApplicationKey{ID: r.KeyID, ApplicationID: r.KeyApplicationID, CreatedAt: parseStamp(r.KeyCreatedAt),
+				ExpiresAt: expiryStamp(r.KeyExpiresAt), RevokedAt: endedStamp(r.KeyRevokedAt),
+				ApplicationRemovedAt: endedStamp(r.ApplicationRemovedAt)},
+		}
+
+		return nil
+	})
+
+	return out, err
+}

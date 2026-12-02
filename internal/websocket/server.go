@@ -198,6 +198,11 @@ func (c *Conn) WriteMessageFrom(ctx context.Context, head []byte, n int64, r io.
 		return err
 	}
 
+	// A MESSAGE PAST ITS BOUND IS NEVER FINISHED either, though every byte of it came.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	return w.Close()
 }
 

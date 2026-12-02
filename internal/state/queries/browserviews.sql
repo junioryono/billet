@@ -72,3 +72,19 @@ WITH RECURSIVE ids (id, rest) AS (
 SELECT view_id, session_id, application_id, key_id, mode, created_at, expires_at, revoked_at, revoked_by
   FROM browser_live_views
  WHERE view_id IN (SELECT id FROM ids);
+
+-- name: ReadBrowserViewAdmission :one
+-- A live view's token, its session and the key that minted it, read in one statement
+-- as the view's last check before its handover: a release, a revocation or a removal
+-- committed at any point is seen whole or not at all. sql.ErrNoRows is a token, a session
+-- or a key no longer there.
+SELECT v.view_id, v.session_id, v.application_id, v.key_id, v.mode, v.created_at, v.expires_at, v.revoked_at,
+       v.revoked_by, s.application_id AS session_application_id, s.state AS session_state,
+       s.compute_id AS session_compute_id, s.request AS session_request,
+       k.application_id AS key_application_id, k.created_at AS key_created_at, k.expires_at AS key_expires_at,
+       k.revoked_at AS key_revoked_at, a.removed_at AS application_removed_at
+  FROM browser_live_views v
+  JOIN browser_sessions s ON s.id = v.session_id
+  JOIN application_keys k ON k.key_id = v.key_id
+  JOIN applications a ON a.application_id = k.application_id
+ WHERE v.view_id = @view_id;

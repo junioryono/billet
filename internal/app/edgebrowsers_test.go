@@ -261,6 +261,34 @@ func (l *cdpLedgerFake) ApplicationKey(_ context.Context, id string) (alloc.Appl
 	return k, nil
 }
 
+// BrowserViewAdmission is the token, its session and its key as one read: the key's read
+// counted and its hook run as ApplicationKey's are.
+func (l *cdpLedgerFake) BrowserViewAdmission(_ context.Context, id string) (alloc.BrowserViewAdmission, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	l.keyReads++
+	if l.onKey != nil {
+		l.onKey(l.keyReads)
+	}
+
+	for hash := range l.views {
+		v := l.views[hash]
+		if v.ID != id {
+			continue
+		}
+
+		k, ok := l.keys[v.KeyID]
+		if !ok || l.session.ID != v.SessionID {
+			return alloc.BrowserViewAdmission{}, alloc.ErrBrowserLiveViewNotFound
+		}
+
+		return alloc.BrowserViewAdmission{View: v, Session: l.session, Key: k}, nil
+	}
+
+	return alloc.BrowserViewAdmission{}, alloc.ErrBrowserLiveViewNotFound
+}
+
 func newCDPLedger() *cdpLedgerFake {
 	return &cdpLedgerFake{session: browser.Session{ID: "s1", ApplicationID: "app1", ComputeID: "c1",
 		State: browser.StateRunning}}
@@ -879,5 +907,40 @@ func TestAResolvedViewCarriesItsTimes(t *testing.T) {
 
 	if !ref.OpensUntil.Equal(l.views["h-view"].ExpiresAt) || !ref.KeyExpiresAt.Equal(keyExpires) {
 		t.Errorf("the view resolved as %+v", ref)
+	}
+}
+
+// A SESSION RELEASED AS THE VIEW'S LAST READ IS MADE ADMITS NO VIEW: the token, its key and
+// its session are read together, so a release committed while the key is read is seen.
+func TestASessionReleasedAsTheViewsKeyIsReadAdmitsNone(t *testing.T) {
+	t.Parallel()
+
+	l := viewLedger()
+
+	// THE SECOND KEY READ IS THE OPEN'S LAST, and the release lands within it.
+	l.onKey = func(read int) {
+		if read == 2 {
+			l.session.State, l.session.Request = browser.StateReleasing, browser.RequestRelease
+		}
+	}
+
+	streams := &cdpStreamsFake{}
+	e := &edgeBrowserCDP{a: l, plane: streams, base: t.Context(), every: time.Minute,
+		log: slog.New(slog.DiscardHandler)}
+
+	ref, refused := e.ResolveView(t.Context(), "s1", "h-input")
+	if refused != nil {
+		t.Fatalf("ResolveView: %v", refused)
+	}
+
+	if st, refused := e.OpenView(t.Context(), ref); st != nil || refused != refuseCDPNotRunning {
+		t.Fatalf("a view whose session was released as it opened = %v, %v", st, refused)
+	}
+
+	streams.mu.Lock()
+	defer streams.mu.Unlock()
+
+	if got := streams.streams[0]; len(got.resets) != 1 || got.resets[0] != mux.ResetLost {
+		t.Errorf("the stream was reset %v, want reset as lost", got.resets)
 	}
 }
