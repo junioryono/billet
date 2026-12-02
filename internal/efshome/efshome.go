@@ -207,18 +207,3 @@ func arnNamesAccessPoint(arn, id string) bool {
 
 	return m != nil && m[4] == id
 }
-
-// FileSystemARN is the file system an access point's ARN is on: the same partition,
-// region and account, which is what a session policy's Resource names.
-func FileSystemARN(accessPointARN, fileSystemID string) (string, error) {
-	m := accessPointARNRe.FindStringSubmatch(accessPointARN)
-	if m == nil {
-		return "", errors.New("efshome: not an access point's ARN")
-	}
-
-	if !fileSystemIDRe.MatchString(fileSystemID) {
-		return "", errors.New("efshome: not a file system id")
-	}
-
-	return "arn:" + m[1] + ":elasticfilesystem:" + m[2] + ":" + m[3] + ":file-system/" + fileSystemID, nil
-}

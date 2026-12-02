@@ -52,8 +52,11 @@ const (
 	homeRetry    = 30 * time.Second
 	homeRetryMax = 5 * time.Minute
 	// homeRenewBudget bounds the renewals one pass makes, by the wall clock; what is left
-	// is taken first on the next.
+	// is taken first on the next. homeStartBudget bounds what one pass's starts wait on
+	// their homes' making the same way, so a backlog of starts on an EFS or STS that
+	// stalls never holds a running guest's renewal past its credential's hour.
 	homeRenewBudget = 2 * time.Minute
+	homeStartBudget = 2 * time.Minute
 )
 
 // computeHome is what this process knows of one workspace compute's home: when it was
@@ -66,6 +69,9 @@ type computeHome struct {
 	incarnation string
 	retryAt     time.Time
 	failures    int
+	// failedIncarnation is the process the last failure was asking for: a process that
+	// registered since holds nothing, and is asked at once whatever the backoff.
+	failedIncarnation string
 }
 
 func (*computeHome) String() string   { return "workspacectl.computeHome{}" }
@@ -106,19 +112,30 @@ func (c *Controller) startHome(ctx context.Context, ws workspace.Workspace, cmp 
 		return nil, time.Time{}, false, nil
 	}
 
-	// NOR TO ONE THAT NO LONGER SAYS IT ATTACHES THE BACKEND: placement chose it when it
-	// did, and a home with its credential goes only to a process that says it now.
+	// NOR TO ONE THAT DOES NOT SAY NOW THAT IT ATTACHES THE BACKEND: placement chose it when
+	// it did, and a home with its credential goes only to a process that says it. The start
+	// waits, as it does for a node a version behind, since the node may say it again.
 	if !target.ServesHome(c.homes.Backend()) {
-		return nil, time.Time{}, false, fmt.Errorf("%w: its node %s does not attach %s homes", ErrHomeRefused,
-			target.Node, c.homes.Backend())
+		c.log.Warn("a workspace's start waits: its node does not attach the deployment's homes", "workspace", ws.ID,
+			"compute", cmp.ID, "node", target.Node, "backend", c.homes.Backend())
+
+		return nil, time.Time{}, false, nil
+	}
+
+	// A PASS THAT HAS WAITED ITS WHOLE ALLOWANCE ON STARTS' HOMES MAKES NO MORE: this start
+	// waits for the next pass, and the renewals after it run on time.
+	if c.homeStartSpent >= homeStartBudget {
+		return nil, time.Time{}, false, nil
 	}
 
 	made := c.now()
 
-	makeCtx, cancel := context.WithTimeout(ctx, homeMakeBound)
+	makeCtx, cancel := context.WithTimeout(ctx, min(homeMakeBound, homeStartBudget-c.homeStartSpent))
 	defer cancel()
 
+	began := time.Now()
 	home, err := c.homes.Home(makeCtx, ws, cmp)
+	c.homeStartSpent += time.Since(began)
 
 	switch {
 	case errors.Is(err, ErrHomeRefused):
@@ -139,7 +156,8 @@ func (c *Controller) startHome(ctx context.Context, ws workspace.Workspace, cmp 
 func (c *Controller) startedWithHome(cmp workspace.Compute, deliveries nodeapi.WorkspaceDeliveries, made time.Time,
 	incarnation string,
 ) {
-	if !deliveries.Has(nodeapi.DeliveryHome) {
+	// A HOME THAT NEVER LAPSES IS NEVER RENEWED, so nothing is kept of it.
+	if !deliveries.Has(nodeapi.DeliveryHome) || c.homes == nil || c.homes.RenewAfter() <= 0 {
 		return
 	}
 
@@ -241,7 +259,8 @@ func (c *Controller) renewHome(ctx context.Context, cmp workspace.Compute) error
 	st := c.homesState[cmp.ID]
 
 	switch {
-	case st != nil && now.Before(st.retryAt):
+	case st != nil && st.failedIncarnation == target.Incarnation && now.Before(st.retryAt):
+		// A BACKOFF IS THE PROCESS'S IT WAS ASKED OF: one registered since holds nothing.
 		return nil
 	case st != nil && st.incarnation == target.Incarnation && now.Before(st.deliveredAt.Add(c.homes.RenewAfter())):
 		return nil
@@ -255,26 +274,40 @@ func (c *Controller) renewHome(ctx context.Context, cmp workspace.Compute) error
 	deliveries := nodeapi.WorkspaceDeliveries{{Kind: nodeapi.DeliveryHome, Home: &home}}
 
 	if err != nil {
-		c.homeFailed(cmp.ID, now)
+		c.homeFailed(cmp.ID, target.Incarnation)
 
 		return fmt.Errorf("make the home again: %w", err)
+	}
+
+	// STILL ITS CURRENT, RUNNING VMM NOW THE CREDENTIAL IS MADE: one asked to stop while it
+	// was being made is handed nothing.
+	if ws, err = c.alloc.Workspace(ctx, cmp.WorkspaceID); err != nil {
+		return err
+	}
+
+	if ws.CurrentCompute != cmp.ID || ws.State != workspace.StateRunning ||
+		ws.Request == workspace.RequestSuspend || ws.Request == workspace.RequestDestroy {
+		return nil
 	}
 
 	deliverCtx, cancelDeliver := context.WithTimeout(ctx, homeDeliverBound)
 	defer cancelDeliver()
 
+	// TO THE PROCESS IT WAS MADE FOR: a replacement registered since is asked on the next
+	// pass, by its own registration.
 	res, _, err := c.Ask(deliverCtx, cmp.Node, nodeapi.CommandWorkspaceDeliver, nodeapi.WorkspaceCommand{
 		Compute: cmp.ID, Provider: cmp.Provider, Workspace: ws.ID, Repository: ws.Repository,
 		Deliveries: deliveries,
-	}, nodeplane.WorkspaceDispatch{Provider: cmp.Provider, MinWire: nodeapi.VersionHomes})
+	}, nodeplane.WorkspaceDispatch{Incarnation: target.Incarnation, Provider: cmp.Provider,
+		MinWire: nodeapi.VersionHomes})
 
 	switch {
 	case err != nil:
-		c.homeFailed(cmp.ID, now)
+		c.homeFailed(cmp.ID, target.Incarnation)
 
 		return fmt.Errorf("deliver the home again: %w", err)
 	case !res.OK:
-		c.homeFailed(cmp.ID, now)
+		c.homeFailed(cmp.ID, target.Incarnation)
 
 		// SCRUBBED: a node or backend that quoted the credential it was given would
 		// otherwise put it in this process's log.
@@ -286,9 +319,10 @@ func (c *Controller) renewHome(ctx context.Context, cmp workspace.Compute) error
 	return nil
 }
 
-// homeFailed keeps what was known of a compute's home and asks again after homeRetry,
-// doubled for each failure in a row, up to homeRetryMax.
-func (c *Controller) homeFailed(compute string, now time.Time) {
+// homeFailed keeps what was known of a compute's home and asks the process incarnation
+// again after homeRetry, doubled for each failure in a row, up to homeRetryMax, counted
+// from when the failure was known.
+func (c *Controller) homeFailed(compute, incarnation string) {
 	st := c.homesState[compute]
 	if st == nil {
 		st = &computeHome{}
@@ -297,5 +331,6 @@ func (c *Controller) homeFailed(compute string, now time.Time) {
 
 	wait := homeRetry << min(st.failures, 4)
 	st.failures++
-	st.retryAt = now.Add(min(wait, homeRetryMax))
+	st.failedIncarnation = incarnation
+	st.retryAt = c.now().Add(min(wait, homeRetryMax))
 }

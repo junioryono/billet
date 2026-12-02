@@ -19,8 +19,9 @@ import (
 )
 
 const (
-	efsTestFS   = "fs-0123456789abcdef0"
-	efsTestRole = "arn:aws:iam::123456789012:role/billet-homes-client"
+	efsTestFS    = "fs-0123456789abcdef0"
+	efsTestFSARN = "arn:aws:elasticfilesystem:us-west-2:123456789012:file-system/" + efsTestFS
+	efsTestRole  = "arn:aws:iam::123456789012:role/billet-homes-client"
 )
 
 // fakeEFS is EFS for the homes: access points by id, created as asked unless a test
@@ -34,10 +35,22 @@ type fakeEFS struct {
 	// loseCreate answers a create as already made, naming nothing, after making it.
 	loseCreate bool
 	targets    []awsefs.MountTarget
+	// policy is the file system's own policy, "" for none; describes counts its reads.
+	policy    string
+	describes int
+	// creating answers every describe of an access point as still being made.
+	creating bool
+	// foreignToken answers every access point as made under another client token.
+	foreignToken bool
 }
 
 func newFakeEFS() *fakeEFS {
-	return &fakeEFS{points: map[string]efshome.AccessPoint{}, targets: []awsefs.MountTarget{
+	policy, err := efshome.DenyOnlyPolicy(efsTestFSARN)
+	if err != nil {
+		panic(err)
+	}
+
+	return &fakeEFS{points: map[string]efshome.AccessPoint{}, policy: policy, targets: []awsefs.MountTarget{
 		{ID: "fsmt-2", IP: "10.2.2.10", LifeCycleState: "available"},
 		{ID: "fsmt-1", IP: "10.2.1.10", LifeCycleState: "available"},
 		{ID: "fsmt-3", IP: "10.2.3.10", LifeCycleState: "creating"},
@@ -60,7 +73,30 @@ func (f *fakeEFS) answer(ap efshome.AccessPoint) efshome.AccessPoint {
 		f.widen(&ap)
 	}
 
+	if f.creating {
+		ap.LifeCycleState = "creating"
+	}
+
+	if f.foreignToken {
+		ap.ClientToken = "billet-someone-else"
+	}
+
 	return ap
+}
+
+func (f *fakeEFS) DescribeFileSystem(context.Context, string) (awsefs.FileSystem, error) {
+	return awsefs.FileSystem{ID: efsTestFS, ARN: efsTestFSARN, Encrypted: true, LifeCycleState: "available"}, nil
+}
+
+func (f *fakeEFS) FileSystemPolicy(context.Context, string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if f.policy == "" {
+		return "", &awsefs.APIError{Status: 404, Code: "PolicyNotFound"}
+	}
+
+	return f.policy, nil
 }
 
 func (f *fakeEFS) CreateAccessPoint(_ context.Context, spec efshome.Spec, token string, _ map[string]string,
@@ -94,6 +130,8 @@ func (f *fakeEFS) CreateAccessPoint(_ context.Context, spec efshome.Spec, token 
 func (f *fakeEFS) DescribeAccessPoint(_ context.Context, id string) (efshome.AccessPoint, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+
+	f.describes++
 
 	ap, ok := f.points[id]
 	if !ok {
@@ -205,8 +243,7 @@ func TestAnOwnersHomeIsMadeOnceAndEachStartIsMintedForIt(t *testing.T) {
 		t.Errorf("the ledger records %+v (%v, %v), want the proved access point", rec, found, err)
 	}
 
-	want, err := efshome.SessionPolicy("arn:aws:elasticfilesystem:us-west-2:123456789012:file-system/"+efsTestFS,
-		first.EFS.AccessPointARN, false)
+	want, err := efshome.SessionPolicy(efsTestFSARN, first.EFS.AccessPointARN, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -309,4 +346,120 @@ type failingEFS struct{ *fakeEFS }
 func (*failingEFS) CreateAccessPoint(context.Context, efshome.Spec, string, map[string]string,
 ) (efshome.AccessPoint, error) {
 	return efshome.AccessPoint{}, errors.New("awsefs: the request failed before EFS answered")
+}
+
+// A LEDGER RESTORED FROM BEFORE AN OWNER WAS GIVEN A UID never gives it again: a new
+// owner's uid avoids every uid an access point on the file system forces, and an owner
+// whose access point survived (made under their own client token) is given its uid back.
+func TestARestoredLedgerNeverGivesAUIDEFSStillHolds(t *testing.T) {
+	t.Parallel()
+
+	h, efs, _, _ := testEFSHomes(t)
+
+	if _, err := h.Home(t.Context(), ownedWorkspace(42, 7), workspace.Compute{}); err != nil {
+		t.Fatalf("Home: %v", err)
+	}
+
+	// THE LEDGER FORGETS, as one restored from before it would; EFS keeps the access point.
+	h.ledger = newHomesAllocator(t)
+
+	stranger, err := h.Home(t.Context(), ownedWorkspace(42, 8), workspace.Compute{})
+	if err != nil || stranger.EFS.UID == 1000000000 {
+		t.Fatalf("a new owner after the restore = %+v, %v; want a uid other than owner 42/7's", stranger.EFS, err)
+	}
+
+	back, err := h.Home(t.Context(), ownedWorkspace(42, 7), workspace.Compute{})
+	if err != nil || back.EFS.UID != 1000000000 {
+		t.Fatalf("the owner whose access point survived = %+v, %v; want their own uid back", back.EFS, err)
+	}
+
+	if efs.created != 2 {
+		t.Errorf("%d access points made, want the stranger's alone besides the first", efs.created)
+	}
+}
+
+// A FILE SYSTEM WHOSE POLICY WAS REMOVED AFTER IT WAS PROVED IS GIVEN NO NEW CREDENTIAL once
+// its proof is old, and the start waits rather than ends: an operator mends the policy.
+func TestNoCredentialIsMintedOnceThePolicyIsGone(t *testing.T) {
+	t.Parallel()
+
+	h, efs, sts, _ := testEFSHomes(t)
+	now := time.Date(2026, 12, 2, 9, 0, 0, 0, time.UTC)
+	h.now = func() time.Time { return now }
+
+	if _, err := h.Home(t.Context(), ownedWorkspace(42, 7), workspace.Compute{}); err != nil {
+		t.Fatalf("Home: %v", err)
+	}
+
+	efs.mu.Lock()
+	efs.policy = ""
+	efs.mu.Unlock()
+
+	now = now.Add(fileSystemProofLife + time.Second)
+
+	_, err := h.Home(t.Context(), ownedWorkspace(42, 7), workspace.Compute{})
+	if err == nil || errors.Is(err, workspacectl.ErrHomeRefused) || !strings.Contains(err.Error(), "no policy") {
+		t.Fatalf("a home on a file system with its policy gone = %v, want could-not-tell naming it", err)
+	}
+
+	if len(sts.policies) != 1 {
+		t.Errorf("%d credentials minted, want none after the policy went", len(sts.policies))
+	}
+}
+
+// A STATE THAT PASSES WAITS; AN ACCESS POINT MADE UNDER ANOTHER TOKEN IS REFUSED; AND EVERY
+// ACCESS POINT MADE IS READ BACK BEFORE IT IS RECORDED.
+func TestWhatAnAccessPointMustBeBeforeItIsRecorded(t *testing.T) {
+	t.Parallel()
+
+	h, efs, _, a := testEFSHomes(t)
+	efs.creating = true
+
+	if _, err := h.Home(t.Context(), ownedWorkspace(42, 7), workspace.Compute{}); err == nil ||
+		errors.Is(err, workspacectl.ErrHomeRefused) {
+		t.Fatalf("an access point still being made = %v, want could-not-tell", err)
+	}
+
+	if _, found, _ := a.ReadEFSHomeAccessPoint(t.Context(), efsTestFS, 42, 7); found {
+		t.Fatal("an access point still being made was recorded")
+	}
+
+	efs.creating, efs.foreignToken = false, true
+
+	// ANOTHER OWNER, whose create is answered at once and read back under another token.
+	if _, err := h.Home(t.Context(), ownedWorkspace(42, 8), workspace.Compute{}); !errors.Is(err,
+		workspacectl.ErrHomeRefused) {
+		t.Fatalf("an access point made under another token = %v, want refused", err)
+	}
+
+	efs.foreignToken = false
+	before := efs.describes
+
+	if _, err := h.Home(t.Context(), ownedWorkspace(42, 7), workspace.Compute{}); err != nil {
+		t.Fatalf("Home: %v", err)
+	}
+
+	if efs.describes == before {
+		t.Error("an access point was recorded without being read back")
+	}
+}
+
+// A CEPHFS HOME CARRIES ITS OWNER AND NOTHING THAT LAPSES.
+func TestACephFSHomeCarriesItsOwnerAlone(t *testing.T) {
+	t.Parallel()
+
+	home, err := CephFSHomes{}.Home(t.Context(), ownedWorkspace(42, 7), workspace.Compute{})
+	if err != nil || home.Backend != config.HomesCephFS || home.Owner != (nodeapi.HomeOwner{Org: 42, User: 7}) ||
+		home.EFS != nil || (CephFSHomes{}).RenewAfter() != 0 {
+		t.Fatalf("a cephfs home = %+v, %v", home, err)
+	}
+
+	if err := (nodeapi.WorkspaceDelivery{Kind: nodeapi.DeliveryHome, Home: &home}).Check(); err != nil {
+		t.Errorf("the wire refuses a cephfs home: %v", err)
+	}
+
+	if _, err := (CephFSHomes{}).Home(t.Context(), ownedWorkspace(0, 7), workspace.Compute{}); !errors.Is(err,
+		workspacectl.ErrHomeRefused) {
+		t.Errorf("an owner without ids = %v, want refused", err)
+	}
 }

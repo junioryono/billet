@@ -2,6 +2,7 @@ package nodeplane
 
 import (
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -76,5 +77,91 @@ func TestANodeThatAttachesNoHomeOfTheBackendRunsNoWorkspace(t *testing.T) {
 				t.Errorf("a node's homes changed what else it does: %+v", got)
 			}
 		})
+	}
+}
+
+// aHomeDeliver is a deliver carrying an EFS home alone, as a renewal is.
+func aHomeDeliver() nodeapi.WorkspaceCommand {
+	return nodeapi.WorkspaceCommand{Compute: "c1", Workspace: "w1", Repository: "acme/web",
+		Deliveries: nodeapi.WorkspaceDeliveries{{Kind: nodeapi.DeliveryHome, Home: &nodeapi.HomeDelivery{
+			Backend: config.HomesEFS, Owner: nodeapi.HomeOwner{Org: 42, User: 7},
+			EFS: &nodeapi.EFSHomeDelivery{
+				FileSystem: "fs-0123456789abcdef0", Region: "us-west-2", AccessPoint: "fsap-0123456789abcdef0",
+				AccessPointARN: "arn:aws:elasticfilesystem:us-west-2:123456789012:access-point/fsap-0123456789abcdef0",
+				MountTargets:   []string{"10.2.1.10"}, UID: 1000000001, AccessKeyID: "ASIAEXAMPLEEXAMPLE12",
+				SecretAccessKey: nodeapi.NewCredential("s"), SessionToken: nodeapi.NewCredential("t"),
+				ExpiresAt: time.Now().Add(time.Hour),
+			},
+		}}}}
+}
+
+// A HOME IS HANDED ONLY TO A PROCESS THAT LISTED ITS BACKEND, judged when the process
+// takes it: one registered since the controller minted, at the homes' wire but listing
+// none, is not handed it, and the command says it was not delivered; one that lists it
+// takes it.
+func TestAHomeIsHandedOnlyToAProcessThatAttachesIt(t *testing.T) {
+	t.Parallel()
+
+	p := New(slog.New(slog.DiscardHandler), deployment, time.Minute, WithRegistrar(&recordingRegistrar{}),
+		WithCommandTimeout(5*time.Second))
+	p.SetPollWindowForTest(50 * time.Millisecond)
+
+	register := func(incarnation string, homes []nodeapi.HomeBackend) {
+		t.Helper()
+
+		node := releasedNode()
+		node.Provider = config.ProviderFirecracker
+		node.Version, node.MinVersion, node.Incarnation = nodeapi.VersionHomes, nodeapi.MinVersion, incarnation
+		node.Workspaces = &nodeapi.WorkspaceCapability{Runs: true, Homes: homes}
+
+		if _, err := p.Register(t.Context(), node); err != nil {
+			t.Fatalf("register %s: %v", incarnation, err)
+		}
+	}
+
+	send := func() chan nodeapi.CommandResult {
+		answered := make(chan nodeapi.CommandResult, 1)
+
+		go func() {
+			res, _, err := p.WorkspaceCommand(t.Context(), "n1", nodeapi.CommandWorkspaceDeliver, aHomeDeliver(),
+				WorkspaceDispatch{})
+			if err != nil {
+				res.Error = err.Error()
+			}
+
+			answered <- res
+		}()
+
+		waitForQueued(t, p, "n1")
+
+		return answered
+	}
+
+	register("lists-none", nil)
+	answered := send()
+
+	if cmd, took, err := p.Poll(t.Context(), "n1", "lists-none"); err != nil || took {
+		t.Fatalf("a process that lists no home was handed %s, %t, %v", cmd.Kind, took, err)
+	}
+
+	if res := <-answered; res.OK || !strings.Contains(res.Error, "attaches no efs home") || res.Workspace == nil ||
+		!res.Workspace.NotAttempted {
+		t.Fatalf("the home a process that lists none was not handed answered %+v, want not delivered", res)
+	}
+
+	register("lists-efs", []nodeapi.HomeBackend{{Kind: config.HomesEFS}})
+	answered = send()
+
+	cmd, took, err := p.Poll(t.Context(), "n1", "lists-efs")
+	if err != nil || !took || cmd.Workspace == nil || !cmd.Workspace.Deliveries.Has(nodeapi.DeliveryHome) {
+		t.Fatalf("a process that lists efs polled %+v, %t, %v, want the home", cmd, took, err)
+	}
+
+	if err := p.Result("n1", "lists-efs", nodeapi.CommandResult{ID: cmd.ID, OK: true}); err != nil {
+		t.Fatalf("result: %v", err)
+	}
+
+	if res := <-answered; !res.OK {
+		t.Fatalf("the delivered home answered %+v", res)
 	}
 }

@@ -8,7 +8,6 @@ import (
 	"net/netip"
 	"regexp"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/junioryono/billet/internal/config"
@@ -351,6 +350,10 @@ var (
 	homeAccessPointRe = regexp.MustCompile(`^fsap-[0-9a-f]{8,40}$`)
 	homeRegionRe      = regexp.MustCompile(`^[a-z]{2,}(-[a-z]+)+-\d+$`)
 	homeAccessKeyRe   = regexp.MustCompile(`^[A-Z0-9]{16,128}$`)
+	// homeAccessPointARNRe is an access point's ARN whole, its region captured: the one a
+	// credential's session policy names.
+	homeAccessPointARNRe = regexp.MustCompile(
+		`^arn:aws(-cn|-us-gov)?:elasticfilesystem:([a-z]{2,}(-[a-z]+)+-\d+):\d{12}:access-point/(fsap-[0-9a-f]{8,40})$`)
 )
 
 // Check refuses a home a node could not attach as written. Its words name a field,
@@ -386,8 +389,8 @@ func (e EFSHomeDelivery) check() error {
 		return errors.New("an EFS home's region is not an AWS region")
 	case !homeAccessPointRe.MatchString(e.AccessPoint):
 		return errors.New("an EFS home's access point is not one")
-	case !strings.HasSuffix(e.AccessPointARN, ":access-point/"+e.AccessPoint) || len(e.AccessPointARN) > maxHomeField:
-		return errors.New("an EFS home's access point ARN does not name its access point")
+	case !accessPointARNNames(e.AccessPointARN, e.AccessPoint, e.Region):
+		return errors.New("an EFS home's access point ARN is not its access point's, in its region")
 	case len(e.MountTargets) == 0 || len(e.MountTargets) > maxMountTargets:
 		return fmt.Errorf("an EFS home names %d mount targets, and it needs 1 to %d", len(e.MountTargets),
 			maxMountTargets)
@@ -411,6 +414,13 @@ func (e EFSHomeDelivery) check() error {
 	}
 
 	return nil
+}
+
+// accessPointARNNames reports whether arn is the access point id's, in region.
+func accessPointARNNames(arn, id, region string) bool {
+	m := homeAccessPointARNRe.FindStringSubmatch(arn)
+
+	return m != nil && m[4] == id && m[2] == region
 }
 
 // LogValue renders a home by its backend, owner and access point, never its credential.

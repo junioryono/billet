@@ -56,6 +56,12 @@ func TestAHomeIsCheckedWhole(t *testing.T) {
 		"an ARN naming another": func(d *WorkspaceDelivery) {
 			d.Home.EFS.AccessPointARN = strings.Replace(d.Home.EFS.AccessPointARN, "abcdef0", "abcdef1", 1)
 		},
+		"an ARN in another region": func(d *WorkspaceDelivery) {
+			d.Home.EFS.AccessPointARN = strings.Replace(d.Home.EFS.AccessPointARN, "us-west-2", "us-east-1", 1)
+		},
+		"an ARN of another service": func(d *WorkspaceDelivery) {
+			d.Home.EFS.AccessPointARN = strings.Replace(d.Home.EFS.AccessPointARN, "elasticfilesystem", "s3", 1)
+		},
 		"no mount target":       func(d *WorkspaceDelivery) { d.Home.EFS.MountTargets = nil },
 		"an IPv6 mount target":  func(d *WorkspaceDelivery) { d.Home.EFS.MountTargets = []string{"fd00::1"} },
 		"a mount target's name": func(d *WorkspaceDelivery) { d.Home.EFS.MountTargets = []string{"efs.example"} },

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/junioryono/billet/internal/app"
 	"github.com/junioryono/billet/internal/awscreds"
 	"github.com/junioryono/billet/internal/awsefs"
 	"github.com/junioryono/billet/internal/awssts"
@@ -77,57 +78,26 @@ func reportEFSHomes(ctx context.Context, env cli.Env, e config.EFSHomesConfig, s
 		return fmt.Errorf("server.workspaces.homes.efs: could not read %s: %w", e.FileSystemID, err)
 	}
 
-	// THE ARN THE POLICY IS JUDGED AGAINST IS EFS'S OWN, AND NAMES THIS FILE SYSTEM: an
-	// answer without one would let a policy on every resource pass for a policy on none.
-	if !strings.HasPrefix(fs.ARN, "arn:") || !strings.HasSuffix(fs.ARN, ":file-system/"+e.FileSystemID) {
-		return fmt.Errorf("server.workspaces.homes.efs: EFS described %s without its own ARN", e.FileSystemID)
+	policy, policyErr := efs.FileSystemPolicy(ctx, e.FileSystemID)
+
+	// THE SAME JUDGEMENT EVERY MINT MAKES (app.JudgeEFSFileSystem), so what passes here is
+	// what a start is given a credential on.
+	errs := app.JudgeEFSFileSystem(e, fs, policy, policyErr)
+	if len(errs) == 0 {
+		fmt.Fprintf(env.Stdout, "         policy denies %d ways in and allows nothing\n", len(efshome.RequiredDenials))
 	}
 
-	var errs []error
-
-	switch {
-	case !fs.Encrypted:
-		errs = append(errs, fmt.Errorf("%s is not encrypted at rest; a home holds its owner's login and "+
-			"conversations, so its file system must be (create it encrypted: EFS cannot encrypt one in place)",
-			e.FileSystemID))
-	case fs.LifeCycleState != "available":
-		errs = append(errs, fmt.Errorf("%s is %q, not available", e.FileSystemID, fs.LifeCycleState))
-	}
-
-	policy, err := efs.FileSystemPolicy(ctx, e.FileSystemID)
-
-	switch {
-	case errors.Is(err, awsefs.ErrPolicyNotFound):
-		errs = append(errs, fmt.Errorf("%s: %w; write billet's deny-only policy (billet's Terraform module "+
-			"homes-efs does)", e.FileSystemID, efshome.ErrNoPolicy))
-	case err != nil:
-		errs = append(errs, fmt.Errorf("could not read %s's policy: %w", e.FileSystemID, err))
-	default:
-		if err := efshome.JudgePolicy(policy, fs.ARN); err != nil {
-			errs = append(errs, err)
-		} else {
-			fmt.Fprintf(env.Stdout, "         policy denies %d ways in and allows nothing\n",
-				len(efshome.RequiredDenials))
-		}
+	if len(errs) > 0 && strings.Contains(errs[0].Error(), "without its own ARN") {
+		return fmt.Errorf("server.workspaces.homes.efs: %w", errs[0])
 	}
 
 	if mts, err := efs.MountTargets(ctx, e.FileSystemID); err != nil {
 		errs = append(errs, fmt.Errorf("could not list %s's mount targets: %w", e.FileSystemID, err))
+	} else if up := app.EFSMountTargetAddrs(mts); len(up) == 0 {
+		errs = append(errs, fmt.Errorf("%s has no available mount target with an IPv4 address, so no node could "+
+			"mount a home", e.FileSystemID))
 	} else {
-		var up []string
-
-		for _, mt := range mts {
-			if mt.LifeCycleState == "available" {
-				up = append(up, mt.IP+" ("+mt.AvailabilityZone+")")
-			}
-		}
-
-		if len(up) == 0 {
-			errs = append(errs, fmt.Errorf("%s has no available mount target, so no node could mount a home",
-				e.FileSystemID))
-		} else {
-			fmt.Fprintf(env.Stdout, "         mount targets %s\n", strings.Join(up, ", "))
-		}
+		fmt.Fprintf(env.Stdout, "         mount targets %s\n", strings.Join(up, ", "))
 	}
 
 	if aps, err := efs.AccessPoints(ctx, e.FileSystemID); err != nil {
@@ -140,7 +110,7 @@ func reportEFSHomes(ctx context.Context, env cli.Env, e config.EFSHomesConfig, s
 	probe := strings.Replace(fs.ARN, ":file-system/"+e.FileSystemID, ":access-point/"+checkProbeAccessPoint, 1)
 
 	if _, err := efshome.Mint(ctx, sts, efshome.MintRequest{RoleARN: e.ClientRoleARN, AccessPointARN: probe,
-		FileSystemID: e.FileSystemID, SessionName: efshome.CheckSessionName, ReadOnly: true}); err != nil {
+		FileSystemARN: fs.ARN, SessionName: efshome.CheckSessionName, ReadOnly: true}); err != nil {
 		errs = append(errs, fmt.Errorf("the control plane could not mint from %s under a session policy, so no "+
 			"workspace could mount its home: %w", e.ClientRoleARN, err))
 	} else {

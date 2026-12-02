@@ -271,7 +271,7 @@ func TestAStartWaitsForItsHomeOrEndsWithoutOne(t *testing.T) {
 }
 
 // A NODE THAT NO LONGER SAYS IT ATTACHES THE BACKEND IS SENT NO HOME: a start placed on it
-// ends, refused, and a running workspace's renewal is not minted or sent.
+// waits, and a running workspace's renewal is not minted or sent.
 func TestANodeThatNoLongerAttachesTheBackendIsSentNoHome(t *testing.T) {
 	t.Parallel()
 
@@ -303,8 +303,20 @@ func TestANodeThatNoLongerAttachesTheBackendIsSentNoHome(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if cmp.Phase != workspace.PhaseRefused || !strings.Contains(cmp.Detail, "does not attach efs homes") {
-		t.Errorf("a start on a node that no longer attaches efs is %s (%q), want refused for it", cmp.Phase, cmp.Detail)
+	if cmp.Phase != workspace.PhasePlaced {
+		t.Errorf("a start on a node that no longer attaches efs is %s (%q), want placed and waiting", cmp.Phase,
+			cmp.Detail)
+	}
+
+	// SAID AGAIN, the start goes on with its home.
+	wire.mu.Lock()
+	wire.homes = []string{config.HomesEFS}
+	wire.mu.Unlock()
+
+	passes(t, ctl, 2)
+
+	if got := wire.homesSent(nodeapi.CommandWorkspaceLaunch); len(got) != 2 {
+		t.Errorf("%d launches carried a home once the node attached efs again, want the waiting one too", len(got))
 	}
 }
 

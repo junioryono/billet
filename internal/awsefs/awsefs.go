@@ -261,6 +261,12 @@ func (c *Client) once(ctx context.Context, method, target string, payload []byte
 		return 0, nil, fmt.Errorf("awsefs: the answer is over %d bytes", maxBody)
 	}
 
+	// A REFUSAL IS QUOTED, so it is first rid of the caller's own credential, which
+	// whatever answered could have echoed back from the request.
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		answer = ScrubCredentials(answer, creds)
+	}
+
 	return resp.StatusCode, answer, nil
 }
 
@@ -555,4 +561,16 @@ func (c *Client) MountTargets(ctx context.Context, fileSystem string) ([]MountTa
 	}
 
 	return nil, fmt.Errorf("awsefs: the mount targets of %s run past %d pages", fileSystem, maxPages)
+}
+
+// ScrubCredentials is body with every occurrence of creds' secret and session token
+// replaced: what an AWS endpoint answered, before a refusal of it is quoted.
+func ScrubCredentials(body []byte, creds awssig.Credentials) []byte {
+	for _, secret := range []string{creds.SessionToken, creds.SecretAccessKey} {
+		if len(secret) >= 8 {
+			body = bytes.ReplaceAll(body, []byte(secret), []byte("[redacted]"))
+		}
+	}
+
+	return body
 }

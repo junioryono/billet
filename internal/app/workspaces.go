@@ -42,15 +42,19 @@ func newWorkspaceController(cfg *config.Config, a *alloc.Allocator, plane *nodep
 	opts = append(opts, workspacectl.WithSecrets(newWorkspaceSecretSets(cfg, deployment, a)))
 
 	// EACH WORKSPACE'S OWNER'S HOME (#513), on the deployment's backend: an EFS home is the
-	// control plane's to provision and mint for (#1176, #1177). A cephfs home is attached by
-	// the node; until a node lists it, no workspace is placed (nodeplane.WithHomes).
-	if cfg.HomesBackend() == config.HomesEFS {
+	// control plane's to provision and mint for (#1176, #1177); a cephfs home is attached by
+	// its node, and its start carries only the owner. Either way a workspace is placed only
+	// on a node that lists the backend (nodeplane.WithHomes).
+	switch cfg.HomesBackend() {
+	case config.HomesEFS:
 		homes, err := NewEFSHomes(*cfg.Server.Workspaces.Homes.EFS, deployment, a)
 		if err != nil {
 			return nil, err
 		}
 
 		opts = append(opts, workspacectl.WithHomes(homes))
+	case config.HomesCephFS:
+		opts = append(opts, workspacectl.WithHomes(CephFSHomes{}))
 	}
 
 	// EACH PREVIEW'S URL, as the edge spells it, which a workspace's guest is told.

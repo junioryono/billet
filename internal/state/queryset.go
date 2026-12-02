@@ -320,7 +320,8 @@ type ReadOps interface {
 	ListStoreHosts(ctx context.Context, storeID string) ([]ledgerdb.ListStoreHostsRow, error)
 	// EFS homes (migration 102, #1176).
 	ReadEFSHomeOwner(ctx context.Context, arg ledgerdb.ReadEFSHomeOwnerParams) (int64, error)
-	HighestEFSHomeUID(ctx context.Context, arg ledgerdb.HighestEFSHomeUIDParams) (int64, error)
+	ListEFSHomeUIDsInRange(ctx context.Context, arg ledgerdb.ListEFSHomeUIDsInRangeParams) ([]int64, error)
+	ReadEFSHomeUIDOwner(ctx context.Context, uid int64) (ledgerdb.ReadEFSHomeUIDOwnerRow, error)
 	ReadEFSHomeAccessPoint(ctx context.Context,
 		arg ledgerdb.ReadEFSHomeAccessPointParams) (ledgerdb.ReadEFSHomeAccessPointRow, error)
 	// Sealing (migration 90).

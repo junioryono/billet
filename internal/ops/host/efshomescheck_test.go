@@ -94,7 +94,7 @@ func TestAProvedEFSHomesFileSystemPasses(t *testing.T) {
 		t.Errorf("the check minted under %q", sts.policy)
 	}
 
-	for _, want := range []string{"policy denies 5 ways in", "10.2.1.10 (us-west-2a)", "mints from"} {
+	for _, want := range []string{"policy denies 5 ways in", "mount targets 10.2.1.10", "mints from"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("the report does not say %q:\n%s", want, out.String())
 		}
@@ -118,7 +118,13 @@ func TestAnEFSHomesFileSystemBilletCannotProveFails(t *testing.T) {
 		}, "BilletDenyRoot"},
 		{"not encrypted", func(c *checkEFS, _ *checkSTS) { c.fs.Encrypted = false }, "not encrypted"},
 		{"no ARN", func(c *checkEFS, _ *checkSTS) { c.fs.ARN = "" }, "without its own ARN"},
+		{"another region's ARN", func(c *checkEFS, _ *checkSTS) {
+			c.fs.ARN = strings.Replace(c.fs.ARN, ":us-west-2:", ":us-east-1:", 1)
+		}, "without its own ARN"},
 		{"no mount target", func(c *checkEFS, _ *checkSTS) { c.targets = nil }, "no available mount target"},
+		{"an IPv6 mount target alone", func(c *checkEFS, _ *checkSTS) {
+			c.targets = []awsefs.MountTarget{{IP: "fd00::1", LifeCycleState: "available"}}
+		}, "no available mount target"},
 		{"no file system", func(c *checkEFS, _ *checkSTS) { c.fsErr = awsefs.ErrFileSystemNotFound },
 			"could not read"},
 		{"a role it cannot assume", func(_ *checkEFS, s *checkSTS) { s.err = errors.New("AccessDenied") },

@@ -266,27 +266,39 @@ func TestDescribeRefusesAnAnswerAboutAnotherResource(t *testing.T) {
 	}
 }
 
-// AN ERROR NEVER QUOTES THE CALLER'S SECRET, and the client renders without its
-// credential source.
+// AN ERROR NEVER QUOTES THE CALLER'S SECRET OR SESSION TOKEN, even from an endpoint that
+// echoes them, and the client renders without its credential source.
 func TestNothingRendersTheCallersSecret(t *testing.T) {
 	t.Parallel()
 
+	const (
+		secret = "caller-secret-DO-NOT-LEAK"
+		token  = "caller-session-token-DO-NOT-LEAK"
+	)
+
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(403)
-		_, _ = fmt.Fprintf(w, `{"ErrorCode":"AccessDeniedException","Message":%q}`, r.Header.Get("Authorization"))
+		_, _ = fmt.Fprintf(w, `{"ErrorCode":"AccessDeniedException","Message":"token %s secret %s"}`,
+			r.Header.Get("X-Amz-Security-Token"), secret)
 	}))
 	t.Cleanup(srv.Close)
 
-	c := newTestClient(srv)
+	c := New("us-west-2", srv.URL, awscreds.Static(awssig.Credentials{AccessKeyID: "AKIDEXAMPLE",
+		SecretAccessKey: secret, SessionToken: token}), srv.Client())
+	c.sleep = func(context.Context, time.Duration) error { return nil }
 
 	_, err := c.DescribeFileSystem(t.Context(), testFS)
 	if err == nil {
 		t.Fatal("a refusal was accepted")
 	}
 
+	if !strings.Contains(err.Error(), "token [redacted]") {
+		t.Errorf("the endpoint did not echo the token, so this test proves nothing: %v", err)
+	}
+
 	for _, out := range []string{err.Error(), fmt.Sprintf("%v %+v %#v", c, c, *c)} {
-		if strings.Contains(out, "caller-secret") {
-			t.Errorf("a rendering carries the secret: %s", out)
+		if strings.Contains(out, secret) || strings.Contains(out, token) {
+			t.Errorf("a rendering carries the caller's credential: %s", out)
 		}
 	}
 }

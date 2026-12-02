@@ -79,9 +79,10 @@ type MintRequest struct {
 	// RoleARN is the deployment's homes client role.
 	RoleARN string
 	// AccessPointARN is the one access point the credential may mount through, and
-	// FileSystemID its file system.
+	// FileSystemARN its file system's own ARN, as EFS describes it: the session policy's
+	// resource, which the access point must share a partition, region and account with.
 	AccessPointARN string
-	FileSystemID   string
+	FileSystemARN  string
 	// SessionName is SessionName's, or CheckSessionName.
 	SessionName string
 	// ReadOnly mints a credential that may mount and not write: the check's.
@@ -153,16 +154,18 @@ func Mint(ctx context.Context, sts Assumer, req MintRequest) (Credential, error)
 		return Credential{}, errors.New("efshome: a session name is 1 to 64 characters")
 	}
 
-	fsARN, err := FileSystemARN(req.AccessPointARN, req.FileSystemID)
-	if err != nil {
-		return Credential{}, err
+	if !accessPointARNRe.MatchString(req.AccessPointARN) {
+		return Credential{}, errors.New("efshome: not an access point's ARN")
 	}
 
 	if roleARNRe.FindStringSubmatch(req.RoleARN)[1] != accessPointARNRe.FindStringSubmatch(req.AccessPointARN)[1] {
 		return Credential{}, errors.New("efshome: the client role and the access point are in different partitions")
 	}
 
-	policy, err := SessionPolicy(fsARN, req.AccessPointARN, req.ReadOnly)
+	// THE FILE SYSTEM'S OWN ARN, never one derived from the access point's: SessionPolicy
+	// then holds the two to one partition, region and account, which derivation would
+	// make agree by construction.
+	policy, err := SessionPolicy(req.FileSystemARN, req.AccessPointARN, req.ReadOnly)
 	if err != nil {
 		return Credential{}, err
 	}

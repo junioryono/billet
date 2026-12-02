@@ -7,13 +7,20 @@ SELECT uid
   FROM efs_home_owners
  WHERE org_id = @org_id AND user_id = @user_id;
 
--- name: HighestEFSHomeUID :one
--- The highest uid given in a range, or one below the range when none is: the next
--- owner's is one above it. Read inside the write that inserts the next, so two owners
--- are never given one.
-SELECT CAST(COALESCE(MAX(uid), CAST(@first AS BIGINT) - 1) AS BIGINT) AS highest
+-- name: ListEFSHomeUIDsInRange :many
+-- Every uid given in a range, lowest first: a new owner's is the lowest neither given
+-- nor forced by an access point EFS holds. Read inside the write that inserts it, so two
+-- owners are never given one.
+SELECT uid
   FROM efs_home_owners
- WHERE uid >= CAST(@first AS BIGINT) AND uid <= CAST(@last AS BIGINT);
+ WHERE uid >= CAST(@first AS BIGINT) AND uid <= CAST(@last AS BIGINT)
+ ORDER BY uid;
+
+-- name: ReadEFSHomeUIDOwner :one
+-- Whose a uid is. sql.ErrNoRows is nobody's.
+SELECT org_id, user_id
+  FROM efs_home_owners
+ WHERE uid = @uid;
 
 -- name: InsertEFSHomeOwner :exec
 -- Gives an owner their uid.

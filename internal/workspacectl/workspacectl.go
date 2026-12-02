@@ -158,6 +158,8 @@ type Controller struct {
 	homes      Homes
 	homesState map[string]*computeHome
 	homesNext  int
+	// homeStartSpent is the wall-clock time this pass's starts have spent making homes.
+	homeStartSpent time.Duration
 }
 
 // Option configures a Controller.
@@ -617,7 +619,7 @@ func (c *Controller) LogValue() slog.Value {
 // Pass carries every workspace and golden one step further, and answers every
 // failure it met.
 func (c *Controller) Pass(ctx context.Context) error {
-	c.startMints, c.renewSpent, c.revokesLeft = 0, 0, tokenRevokesAPass
+	c.startMints, c.renewSpent, c.revokesLeft, c.homeStartSpent = 0, 0, tokenRevokesAPass, 0
 
 	// GOLDENS FIRST, so a golden published in this pass has its hosts' fingerprints
 	// asked in this pass too, and a workspace can be created from it at once.

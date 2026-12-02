@@ -432,6 +432,10 @@ type pending struct {
 	// arch is the architecture the taking process must have reported, checked
 	// again at delivery for the same reason. Empty means the command does not care.
 	arch config.Arch
+	// home is the homes backend the taking process must have listed, checked again at
+	// delivery: a command carrying a home and its credential goes only to a process
+	// that said it attaches that backend. Empty means the command carries no home.
+	home string
 	// expectedIncarnation fences a bound destroy to the process that adopted its
 	// lease. A replacement sharing the node name must never take that command.
 	expectedIncarnation string
@@ -2934,6 +2938,16 @@ func (p *Plane) takeLocked(n *node, incarnation string, holding []string) (nodea
 				ID: pend.cmd.ID,
 				Error: fmt.Sprintf("node %q now reports launching %v, and this command needs %s; "+
 					"it was not delivered", n.name, n.architectures, pend.arch),
+			})
+
+			continue
+		}
+
+		if pend.home != "" && !slices.Contains(n.homes, pend.home) {
+			p.answerLocked(pend, nodeapi.CommandResult{
+				ID: pend.cmd.ID,
+				Error: fmt.Sprintf("node %q now attaches no %s home, and this command carries one; it was not "+
+					"delivered", n.name, pend.home),
 			})
 
 			continue

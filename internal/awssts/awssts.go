@@ -161,6 +161,8 @@ func (c *Client) Whoami(ctx context.Context) (Identity, error) {
 	}
 
 	if resp.StatusCode != http.StatusOK {
+		payload = scrub(payload, creds)
+
 		// THE STATUS AND THE SERVICE'S OWN WORDS, because the two most likely
 		// failures — an expired credential and a credential with no permission —
 		// are indistinguishable from the status alone and an operator needs to
@@ -271,8 +273,9 @@ func (c *Client) assume(ctx context.Context, roleARN, sessionName, externalID, p
 	}
 
 	if resp.StatusCode != http.StatusOK {
+		// RID OF THE CALLER'S OWN CREDENTIAL, which whatever answered could have echoed.
 		return awssig.Credentials{}, time.Time{}, fmt.Errorf("awssts: AssumeRole: %s: %s",
-			resp.Status, strings.TrimSpace(string(payload)))
+			resp.Status, strings.TrimSpace(string(scrub(payload, creds))))
 	}
 
 	var doc struct {
@@ -304,3 +307,15 @@ func (c *Client) assume(ctx context.Context, roleARN, sessionName, externalID, p
 // ErrNoCredential is a 200 from AssumeRole that carried no whole credential, kept
 // apart from a refusal for the reason ErrNoAccount is.
 var ErrNoCredential = errors.New("awssts: AssumeRole answered without a whole credential")
+
+// scrub is body with the caller's secret and session token replaced, before a refusal
+// quotes it.
+func scrub(body []byte, creds awssig.Credentials) []byte {
+	for _, secret := range []string{creds.SessionToken, creds.SecretAccessKey} {
+		if len(secret) >= 8 {
+			body = bytes.ReplaceAll(body, []byte(secret), []byte("[redacted]"))
+		}
+	}
+
+	return body
+}

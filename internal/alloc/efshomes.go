@@ -12,34 +12,31 @@ import (
 )
 
 // ErrEFSHomeUIDsExhausted is a range with no uid left to give an owner. A uid is never
-// freed, so the range must be widened (or a new one named above it) for another owner.
+// freed, so the range must be widened (or a new one named beside it) for another owner.
 var ErrEFSHomeUIDsExhausted = errors.New("alloc: every uid of server.workspaces.homes.efs.uid_range is given")
 
-// EFSHomeUID is an owner's uid, allocated from r the first time it is asked for and the
-// same ever after (migration 102, #1176). The owner is named by their numeric GitHub
-// ids.
-//
-// READ FIRST, outside the writer's lock, since every start and renewal asks it; only an
-// owner given none yet takes the lock. THEN ONE TRANSACTION: the owner's row read again,
-// the range's highest uid read and one above it inserted under the writer's lock, so two
-// owners are never given one; and the uid's UNIQUE index refuses it besides. A uid is
-// never freed and never reused, the check access point's (EFSCheckUID) among them.
-func (a *Allocator) EFSHomeUID(ctx context.Context, org, user int64, r config.UIDRange) (int64, error) {
-	if org <= 0 || user <= 0 {
-		return 0, errors.New("alloc: an EFS home's owner is a GitHub organisation and user, each by a positive id")
-	}
+// ErrEFSHomeUIDConflict is an owner whom EFS already holds an access point for, forcing
+// a uid the ledger gives another owner: two owners' homes would share one identity, so
+// neither is given that uid, and an operator decides.
+var ErrEFSHomeUIDConflict = errors.New("alloc: EFS forces this owner's uid on an access point, and the ledger " +
+	"gives that uid to another owner")
 
-	return a.efsUID(ctx, org, user, r)
+// EFSUIDRequest is how an owner's uid is first given (migration 102, #1176).
+type EFSUIDRequest struct {
+	// Range is server.workspaces.homes.efs's.
+	Range config.UIDRange
+	// Prefer is the uid an access point EFS holds for this owner already forces (one made
+	// under their client token, which a ledger restored from before it does not know), and
+	// zero for none: given them, so their files stay theirs, unless another owner holds it.
+	Prefer int64
+	// InUse are the uids every access point EFS holds forces, given to no new owner: a
+	// ledger restored from before they were given would otherwise give one again.
+	InUse []int64
 }
 
-// EFSCheckUID is billet's own check access point's uid (#1184), allocated from r once
-// and recorded as organisation 0 and user 0, which GitHub never assigns, so it is never
-// any owner's whatever the range becomes.
-func (a *Allocator) EFSCheckUID(ctx context.Context, r config.UIDRange) (int64, error) {
-	return a.efsUID(ctx, 0, 0, r)
-}
-
-func (a *Allocator) efsUID(ctx context.Context, org, user int64, r config.UIDRange) (int64, error) {
+// ReadEFSHomeUID is an owner's uid, and false for one given none yet: a read, outside the
+// writer's lock, which every start and renewal makes.
+func (a *Allocator) ReadEFSHomeUID(ctx context.Context, org, user int64) (int64, bool, error) {
 	var (
 		uid   int64
 		known bool
@@ -58,15 +55,46 @@ func (a *Allocator) efsUID(ctx context.Context, org, user int64, r config.UIDRan
 
 		return nil
 	})
-	if err != nil || known {
+
+	return uid, known, err
+}
+
+// EFSHomeUID is an owner's uid, given the first time it is asked for and the same ever
+// after. The owner is named by their numeric GitHub ids.
+//
+// ONE TRANSACTION: the owner's row read again, then Prefer given if nobody holds it, or
+// else the lowest uid of the range neither given nor InUse, inserted under the writer's
+// lock, so two owners are never given one; and the uid's UNIQUE index refuses it besides.
+// A uid is never freed and never reused, the check access point's (EFSCheckUID) among
+// them.
+func (a *Allocator) EFSHomeUID(ctx context.Context, org, user int64, req EFSUIDRequest) (int64, error) {
+	if org <= 0 || user <= 0 {
+		return 0, errors.New("alloc: an EFS home's owner is a GitHub organisation and user, each by a positive id")
+	}
+
+	return a.efsUID(ctx, org, user, req)
+}
+
+// EFSCheckUID is billet's own check access point's uid (#1184), given as an owner's is
+// and recorded as organisation 0 and user 0, which GitHub never assigns, so it is never
+// any owner's whatever the range becomes.
+func (a *Allocator) EFSCheckUID(ctx context.Context, req EFSUIDRequest) (int64, error) {
+	return a.efsUID(ctx, 0, 0, req)
+}
+
+func (a *Allocator) efsUID(ctx context.Context, org, user int64, req EFSUIDRequest) (int64, error) {
+	if uid, known, err := a.ReadEFSHomeUID(ctx, org, user); err != nil || known {
 		return uid, err
 	}
 
+	r := req.Range
 	if r.First <= 0 || r.Last <= r.First {
 		return 0, fmt.Errorf("alloc: %d to %d is not a range an owner's uid can come from", r.First, r.Last)
 	}
 
-	err = a.db.Tx(ctx, func(tx *sql.Tx) error {
+	var uid int64
+
+	err := a.db.Tx(ctx, func(tx *sql.Tx) error {
 		q := state.WriteQueries(tx)
 
 		got, err := q.ReadEFSHomeOwner(ctx, ledgerdb.ReadEFSHomeOwnerParams{OrgID: org, UserID: user})
@@ -80,14 +108,9 @@ func (a *Allocator) efsUID(ctx context.Context, org, user int64, r config.UIDRan
 			return fmt.Errorf("alloc: read the uid of owner %d/%d: %w", org, user, err)
 		}
 
-		highest, err := q.HighestEFSHomeUID(ctx, ledgerdb.HighestEFSHomeUIDParams{First: r.First, Last: r.Last})
+		next, err := a.nextEFSUID(ctx, q, req)
 		if err != nil {
-			return fmt.Errorf("alloc: read the highest uid given: %w", err)
-		}
-
-		next := highest + 1
-		if next < r.First || next > r.Last {
-			return fmt.Errorf("%w: %d to %d", ErrEFSHomeUIDsExhausted, r.First, r.Last)
+			return err
 		}
 
 		if err := q.InsertEFSHomeOwner(ctx, ledgerdb.InsertEFSHomeOwnerParams{OrgID: org, UserID: user, Uid: next,
@@ -101,6 +124,47 @@ func (a *Allocator) efsUID(ctx context.Context, org, user int64, r config.UIDRan
 	})
 
 	return uid, err
+}
+
+// nextEFSUID is the uid a new owner is given, inside the transaction that gives it.
+func (a *Allocator) nextEFSUID(ctx context.Context, q state.WriteOps, req EFSUIDRequest) (int64, error) {
+	if req.Prefer > 0 {
+		_, err := q.ReadEFSHomeUIDOwner(ctx, req.Prefer)
+
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			return req.Prefer, nil
+		case err != nil:
+			return 0, fmt.Errorf("alloc: read whose uid %d is: %w", req.Prefer, err)
+		default:
+			return 0, fmt.Errorf("%w: uid %d", ErrEFSHomeUIDConflict, req.Prefer)
+		}
+	}
+
+	r := req.Range
+
+	given, err := q.ListEFSHomeUIDsInRange(ctx, ledgerdb.ListEFSHomeUIDsInRangeParams{First: r.First, Last: r.Last})
+	if err != nil {
+		return 0, fmt.Errorf("alloc: read the uids given: %w", err)
+	}
+
+	taken := make(map[int64]bool, len(given)+len(req.InUse))
+	for _, u := range given {
+		taken[u] = true
+	}
+
+	for _, u := range req.InUse {
+		taken[u] = true
+	}
+
+	// THE LOWEST FREE, at most one more than everything taken in the range is looked at.
+	for next := r.First; next <= r.Last; next++ {
+		if !taken[next] {
+			return next, nil
+		}
+	}
+
+	return 0, fmt.Errorf("%w: %d to %d", ErrEFSHomeUIDsExhausted, r.First, r.Last)
 }
 
 // EFSHomeAccessPoint is the access point recorded as an owner's proved home on one

@@ -166,6 +166,16 @@ func (p *Plane) WorkspaceCommand(
 		pend.minWire = max(pend.minWire, nodeapi.VersionWorkspaceSecrets)
 	}
 
+	// A HOME ONLY TO A PROCESS AT THE HOMES' WIRE THAT LISTED ITS BACKEND (VersionHomes,
+	// #513), checked again when it is taken: the controller asked the registration before
+	// it minted, and a replacement registered since may not attach it.
+	for _, d := range body.Deliveries {
+		if d.Kind == nodeapi.DeliveryHome && d.Home != nil {
+			pend.minWire = max(pend.minWire, nodeapi.VersionHomes)
+			pend.home = d.Home.Backend
+		}
+	}
+
 	// WHAT ONLY A NODE THAT SUSPENDS DOES, only to a process at the wire that says it
 	// (VersionWorkspaceSuspends, #1070): one placed there and taken by an older
 	// replacement would be asked of a backend that never said it can.

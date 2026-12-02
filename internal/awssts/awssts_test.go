@@ -220,3 +220,43 @@ func TestAssumeRoleWithPolicyRefusesNoPolicy(t *testing.T) {
 		t.Error("STS was asked for a credential with no session policy")
 	}
 }
+
+// A REFUSAL QUOTES STS, rid of the caller's own credential an endpoint echoed.
+func TestARefusalQuotesNoneOfTheCallersCredential(t *testing.T) {
+	t.Parallel()
+
+	const (
+		secret = "caller-secret-DO-NOT-LEAK"
+		token  = "caller-session-token-DO-NOT-LEAK"
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, "<ErrorResponse><Error><Code>AccessDenied</Code><Message>"+
+			r.Header.Get("X-Amz-Security-Token")+" "+secret+"</Message></Error></ErrorResponse>")
+	}))
+	t.Cleanup(srv.Close)
+
+	c := New("us-west-2", srv.URL, awscreds.Static(awssig.Credentials{AccessKeyID: "AKIDEXAMPLE",
+		SecretAccessKey: secret, SessionToken: token}), srv.Client())
+
+	for name, call := range map[string]func() error{
+		"AssumeRole": func() error {
+			_, _, err := c.AssumeRoleWithPolicy(t.Context(), "arn:aws:iam::123456789012:role/r", "s", "{}", time.Hour)
+
+			return err
+		},
+		"Whoami": func() error { _, err := c.Whoami(t.Context()); return err },
+	} {
+		err := call()
+		if err == nil || !strings.Contains(err.Error(), "AccessDenied") || !strings.Contains(err.Error(), "[redacted]") {
+			t.Errorf("%s = %v, want the refusal with the echo redacted", name, err)
+
+			continue
+		}
+
+		if strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), token) {
+			t.Errorf("%s quoted the caller's credential: %v", name, err)
+		}
+	}
+}

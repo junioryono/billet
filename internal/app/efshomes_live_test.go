@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -64,12 +65,21 @@ func TestLiveEFSHomes(t *testing.T) {
 	cfg := config.EFSHomesConfig{Region: region, FileSystemID: fsID, ClientRoleARN: role,
 		UIDs: &config.UIDRange{First: 1000000000, Last: 1000000010}}
 
-	h, err := NewEFSHomes(cfg, "live-"+strings.ToLower(t.Name()[len("TestLive"):]), newHomesAllocator(t))
+	// A DEPLOYMENT OF THIS RUN'S OWN, so its client tokens are this run's and no other
+	// run's access point is ever found by one, or removed.
+	deployment := "live-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+
+	h, err := NewEFSHomes(cfg, deployment, newHomesAllocator(t))
 	if err != nil {
 		t.Fatalf("NewEFSHomes: %v", err)
 	}
 
 	h.efs, h.sts = efs, sts
+
+	fs, err := efs.DescribeFileSystem(t.Context(), fsID)
+	if err != nil {
+		t.Fatalf("describe %s: %v", fsID, err)
+	}
 
 	var made []string
 
@@ -114,33 +124,41 @@ func TestLiveEFSHomes(t *testing.T) {
 	// A CREATE ASKED AGAIN UNDER THE SAME TOKEN: what EFS answers is measured and logged,
 	// and whatever it is, Ensure finds the one access point.
 	owner := owners[0]
-	uid, err := h.ledger.EFSHomeUID(ctx, owner.Org, owner.User, cfg.EffectiveUIDs())
-	if err != nil {
-		t.Fatal(err)
+	uid, known, err := h.ledger.ReadEFSHomeUID(ctx, owner.Org, owner.User)
+	if err != nil || !known {
+		t.Fatalf("owner %s's uid = %d, %v, %v", owner, uid, known, err)
 	}
 
 	_, err = efs.CreateAccessPoint(ctx, efshome.HomeSpec(fsID, owner, uid), efshome.ClientToken(h.deployment, owner),
 		map[string]string{efshome.TagDeployment: h.deployment})
 
+	// MEASURED 2026-12-02: 409 AccessPointAlreadyExists naming the access point the token
+	// made. Anything else (a refusal of another kind) is not that measurement.
 	var api *awsefs.APIError
-
-	switch {
-	case err == nil:
-		t.Log("a create asked again under its client token answered 200 with the access point")
-	case errors.As(err, &api):
-		t.Logf("a create asked again under its client token answered %d %s, naming %q", api.Status, api.Code,
-			api.AccessPointID)
-	default:
-		t.Fatalf("a create asked again: %v", err)
+	if !errors.As(err, &api) || api.Status != 409 || api.Code != awsefs.ErrAlreadyExists.Code ||
+		api.AccessPointID != made[0] {
+		t.Fatalf("a create asked again under its client token = %v, want 409 AccessPointAlreadyExists naming %s",
+			err, made[0])
 	}
+
+	t.Logf("a create asked again under its client token answered %d %s, naming %q", api.Status, api.Code,
+		api.AccessPointID)
 
 	aps, err := efs.AccessPoints(ctx, fsID)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if len(aps) != len(owners) {
-		t.Fatalf("%d access points on the file system after two owners and a repeated create", len(aps))
+	ours := 0
+
+	for _, ap := range aps {
+		if ap.Tags[efshome.TagDeployment] == deployment {
+			ours++
+		}
+	}
+
+	if ours != len(owners) {
+		t.Fatalf("%d of this run's access points on the file system after two owners and a repeated create", ours)
 	}
 
 	// EACH OWNER'S CREDENTIAL, UNDER A SESSION POLICY NAMING THEIR ACCESS POINT ALONE.
@@ -158,7 +176,7 @@ func TestLiveEFSHomes(t *testing.T) {
 		}
 
 		cred, err := efshome.Mint(ctx, sts, efshome.MintRequest{RoleARN: role, AccessPointARN: points[owner],
-			FileSystemID: fsID, SessionName: session})
+			FileSystemARN: fs.ARN, SessionName: session})
 		if err != nil {
 			t.Fatalf("mint for %s: %v", owner, err)
 		}

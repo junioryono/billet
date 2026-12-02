@@ -9,27 +9,6 @@ import (
 	"context"
 )
 
-const highestEFSHomeUID = `-- name: HighestEFSHomeUID :one
-SELECT CAST(COALESCE(MAX(uid), CAST($1 AS BIGINT) - 1) AS BIGINT) AS highest
-  FROM efs_home_owners
- WHERE uid >= CAST($1 AS BIGINT) AND uid <= CAST($2 AS BIGINT)
-`
-
-type HighestEFSHomeUIDParams struct {
-	First int64
-	Last  int64
-}
-
-// The highest uid given in a range, or one below the range when none is: the next
-// owner's is one above it. Read inside the write that inserts the next, so two owners
-// are never given one.
-func (q *Queries) HighestEFSHomeUID(ctx context.Context, arg HighestEFSHomeUIDParams) (int64, error) {
-	row := q.db.QueryRowContext(ctx, highestEFSHomeUID, arg.First, arg.Last)
-	var highest int64
-	err := row.Scan(&highest)
-	return highest, err
-}
-
 const insertEFSHomeOwner = `-- name: InsertEFSHomeOwner :exec
 INSERT INTO efs_home_owners (org_id, user_id, uid, created_at)
 VALUES ($1, $2, $3, $4)
@@ -51,6 +30,44 @@ func (q *Queries) InsertEFSHomeOwner(ctx context.Context, arg InsertEFSHomeOwner
 		arg.CreatedAt,
 	)
 	return err
+}
+
+const listEFSHomeUIDsInRange = `-- name: ListEFSHomeUIDsInRange :many
+SELECT uid
+  FROM efs_home_owners
+ WHERE uid >= CAST($1 AS BIGINT) AND uid <= CAST($2 AS BIGINT)
+ ORDER BY uid
+`
+
+type ListEFSHomeUIDsInRangeParams struct {
+	First int64
+	Last  int64
+}
+
+// Every uid given in a range, lowest first: a new owner's is the lowest neither given
+// nor forced by an access point EFS holds. Read inside the write that inserts it, so two
+// owners are never given one.
+func (q *Queries) ListEFSHomeUIDsInRange(ctx context.Context, arg ListEFSHomeUIDsInRangeParams) ([]int64, error) {
+	rows, err := q.db.QueryContext(ctx, listEFSHomeUIDsInRange, arg.First, arg.Last)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []int64
+	for rows.Next() {
+		var uid int64
+		if err := rows.Scan(&uid); err != nil {
+			return nil, err
+		}
+		items = append(items, uid)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const readEFSHomeAccessPoint = `-- name: ReadEFSHomeAccessPoint :one
@@ -100,6 +117,25 @@ func (q *Queries) ReadEFSHomeOwner(ctx context.Context, arg ReadEFSHomeOwnerPara
 	var uid int64
 	err := row.Scan(&uid)
 	return uid, err
+}
+
+const readEFSHomeUIDOwner = `-- name: ReadEFSHomeUIDOwner :one
+SELECT org_id, user_id
+  FROM efs_home_owners
+ WHERE uid = $1
+`
+
+type ReadEFSHomeUIDOwnerRow struct {
+	OrgID  int64
+	UserID int64
+}
+
+// Whose a uid is. sql.ErrNoRows is nobody's.
+func (q *Queries) ReadEFSHomeUIDOwner(ctx context.Context, uid int64) (ReadEFSHomeUIDOwnerRow, error) {
+	row := q.db.QueryRowContext(ctx, readEFSHomeUIDOwner, uid)
+	var i ReadEFSHomeUIDOwnerRow
+	err := row.Scan(&i.OrgID, &i.UserID)
+	return i, err
 }
 
 const upsertEFSHomeAccessPoint = `-- name: UpsertEFSHomeAccessPoint :exec

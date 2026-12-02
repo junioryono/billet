@@ -387,7 +387,7 @@ func TestMintAsksForTheOneAccessPointForAnHour(t *testing.T) {
 	sts := &assumer{expires: now.Add(time.Hour)}
 
 	cred, err := Mint(t.Context(), sts, MintRequest{RoleARN: testRole, AccessPointARN: testAPARN,
-		FileSystemID: testFS, SessionName: "billet-42-7-abcdefgh", Now: now})
+		FileSystemARN: testFSARN, SessionName: "billet-42-7-abcdefgh", Now: now})
 	if err != nil {
 		t.Fatalf("Mint: %v", err)
 	}
@@ -410,7 +410,7 @@ func TestMintRefusesAnAnswerThatIsNotThisRequests(t *testing.T) {
 	t.Parallel()
 
 	now := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
-	req := MintRequest{RoleARN: testRole, AccessPointARN: testAPARN, FileSystemID: testFS, SessionName: "s", Now: now}
+	req := MintRequest{RoleARN: testRole, AccessPointARN: testAPARN, FileSystemARN: testFSARN, SessionName: "s", Now: now}
 
 	for name, sts := range map[string]*assumer{
 		"dying before the renewal": {expires: now.Add(30 * time.Minute)},
@@ -423,11 +423,15 @@ func TestMintRefusesAnAnswerThatIsNotThisRequests(t *testing.T) {
 	}
 
 	for name, bad := range map[string]MintRequest{
-		"no role":                 {AccessPointARN: testAPARN, FileSystemID: testFS, SessionName: "s"},
-		"a file system's ARN":     {RoleARN: testRole, AccessPointARN: testFSARN, FileSystemID: testFS, SessionName: "s"},
-		"a partition apart":       {RoleARN: strings.Replace(testRole, "arn:aws:", "arn:aws-cn:", 1), AccessPointARN: testAPARN, FileSystemID: testFS, SessionName: "s"},
-		"no session name":         {RoleARN: testRole, AccessPointARN: testAPARN, FileSystemID: testFS},
-		"a session name too long": {RoleARN: testRole, AccessPointARN: testAPARN, FileSystemID: testFS, SessionName: strings.Repeat("s", 65)},
+		"no role":             {AccessPointARN: testAPARN, FileSystemARN: testFSARN, SessionName: "s"},
+		"a file system's ARN": {RoleARN: testRole, AccessPointARN: testFSARN, FileSystemARN: testFSARN, SessionName: "s"},
+		"a file system in another account": {RoleARN: testRole, AccessPointARN: testAPARN,
+			FileSystemARN: strings.Replace(testFSARN, "123456789012", "210987654321", 1), SessionName: "s"},
+		"a file system in another region": {RoleARN: testRole, AccessPointARN: testAPARN,
+			FileSystemARN: strings.Replace(testFSARN, "us-west-2", "us-east-1", 1), SessionName: "s"},
+		"a partition apart":       {RoleARN: strings.Replace(testRole, "arn:aws:", "arn:aws-cn:", 1), AccessPointARN: testAPARN, FileSystemARN: testFSARN, SessionName: "s"},
+		"no session name":         {RoleARN: testRole, AccessPointARN: testAPARN, FileSystemARN: testFSARN},
+		"a session name too long": {RoleARN: testRole, AccessPointARN: testAPARN, FileSystemARN: testFSARN, SessionName: strings.Repeat("s", 65)},
 	} {
 		sts := &assumer{expires: now.Add(time.Hour)}
 		if _, err := Mint(t.Context(), sts, bad); err == nil {
