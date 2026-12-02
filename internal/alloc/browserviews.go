@@ -24,7 +24,7 @@ var ErrBrowserSessionEnding = errors.New("alloc: the browser session is ending")
 // may still open a view.
 var ErrTooManyBrowserLiveViews = errors.New("alloc: the browser session holds as many live views as it may")
 
-// liveViewsKept is how long a token that ended is kept, so the edge's watch reads its
+// liveViewsKept is how long a revoked token is kept, so the edge's watch reads its
 // revocation, before a mint for its session forgets it.
 const liveViewsKept = time.Hour
 
@@ -77,26 +77,32 @@ func (a *Allocator) MintBrowserLiveView(ctx context.Context, n NewBrowserLiveVie
 			return ErrBrowserSessionNotFound
 		case s.State.Terminal() || s.State == browser.StateReleasing || s.Request != browser.RequestNone:
 			return ErrBrowserSessionEnding
+		case s.State != browser.StateStarting && s.State != browser.StateRunning:
+			// A STATE BILLET CANNOT READ is could-not-tell, never a credential.
+			return fmt.Errorf("alloc: session %s reads a state billet does not know, %q", n.SessionID, s.State)
 		}
 
 		// THE KEY MINTING IT STANDS NOW, in this transaction: one revoked since the edge read
 		// it mints nothing, as a removed application's keys are revoked with it.
-		key, err := q.ReadApplicationKey(ctx, n.KeyID)
-
-		switch {
-		case errors.Is(err, sql.ErrNoRows):
-			return ErrApplicationNotFound
-		case err != nil:
-			return fmt.Errorf("alloc: read key %s: %w", n.KeyID, err)
-		case key.ApplicationID != n.ApplicationID || key.RevokedAt != "" || key.ApplicationRemovedAt != "" ||
-			(key.ExpiresAt != "" && !now.Before(parseStamp(key.ExpiresAt))):
-			return ErrApplicationNotFound
+		if err := keyStandsTx(ctx, q, n.KeyID, n.ApplicationID, now); err != nil {
+			return err
 		}
 
-		if _, err := q.DeleteEndedBrowserLiveViewsOfSession(ctx, ledgerdb.DeleteEndedBrowserLiveViewsOfSessionParams{
-			SessionID: n.SessionID, Before: ts(now.Add(-liveViewsKept)),
-		}); err != nil {
-			return fmt.Errorf("alloc: forget session %s's ended live views: %w", n.SessionID, err)
+		if _, err := q.DeleteRevokedBrowserLiveViewsOfSession(ctx,
+			ledgerdb.DeleteRevokedBrowserLiveViewsOfSessionParams{
+				SessionID: n.SessionID, Before: ts(now.Add(-liveViewsKept)),
+			}); err != nil {
+			return fmt.Errorf("alloc: forget session %s's revoked live views: %w", n.SessionID, err)
+		}
+
+		held, err := q.CountBrowserLiveViewsOfSession(ctx, n.SessionID)
+		if err != nil {
+			return fmt.Errorf("alloc: count session %s's live views: %w", n.SessionID, err)
+		}
+
+		if held >= browser.MaxSessionViews {
+			return fmt.Errorf("%w: it holds %d, revoked or expired among them; it is released to forget them",
+				ErrTooManyBrowserLiveViews, held)
 		}
 
 		// COUNTED IN THE TRANSACTION THAT WRITES, so two mints at once cannot both pass a
@@ -128,6 +134,24 @@ func (a *Allocator) MintBrowserLiveView(ctx context.Context, n NewBrowserLiveVie
 	})
 
 	return out, err
+}
+
+// keyStandsTx refuses with ErrApplicationNotFound a key that is not the application's,
+// was revoked, has expired at now, or whose application was removed.
+func keyStandsTx(ctx context.Context, q state.ReadOps, keyID, applicationID string, now time.Time) error {
+	key, err := q.ReadApplicationKey(ctx, keyID)
+
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return ErrApplicationNotFound
+	case err != nil:
+		return fmt.Errorf("alloc: read key %s: %w", keyID, err)
+	case key.ApplicationID != applicationID || key.RevokedAt != "" || key.ApplicationRemovedAt != "" ||
+		(key.ExpiresAt != "" && !now.Before(parseStamp(key.ExpiresAt))):
+		return ErrApplicationNotFound
+	}
+
+	return nil
 }
 
 func liveViewFrom(id, session, application, key, mode, created, expires, revoked, by string) browser.LiveView {
@@ -191,19 +215,29 @@ func (a *Allocator) BrowserLiveView(ctx context.Context, id string) (browser.Liv
 	return out, err
 }
 
-// RevokeBrowserLiveView revokes the application's token id, once: a token already
-// revoked stays revoked as it was, and another application's is one that does not exist.
-func (a *Allocator) RevokeBrowserLiveView(ctx context.Context, id, applicationID, by string) error {
+// RevokeBrowserLiveView revokes the application's token id, by its key keyID, which must
+// stand as the revoke is written, once: a token already revoked stays revoked as it was.
+// Another application's token is one that does not exist. It answers the token as the
+// transaction left it.
+func (a *Allocator) RevokeBrowserLiveView(ctx context.Context, id, applicationID, keyID, by string,
+) (browser.LiveView, error) {
 	if !edgeSessionID.MatchString(id) {
-		return ErrBrowserLiveViewNotFound
+		return browser.LiveView{}, ErrBrowserLiveViewNotFound
 	}
 
 	if err := checkActor(by); err != nil {
-		return err
+		return browser.LiveView{}, err
 	}
 
-	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+	var out browser.LiveView
+
+	err := a.db.Tx(ctx, func(tx *sql.Tx) error {
 		q := state.WriteQueries(tx)
+		now := a.now()
+
+		if err := keyStandsTx(ctx, q, keyID, applicationID, now); err != nil {
+			return err
+		}
 
 		r, err := q.ReadBrowserLiveView(ctx, id)
 
@@ -216,14 +250,25 @@ func (a *Allocator) RevokeBrowserLiveView(ctx context.Context, id, applicationID
 			return ErrBrowserLiveViewNotFound
 		}
 
+		out = liveViewFrom(r.ViewID, r.SessionID, r.ApplicationID, r.KeyID, r.Mode, r.CreatedAt, r.ExpiresAt,
+			r.RevokedAt, r.RevokedBy)
+
+		if r.RevokedAt != "" {
+			return nil
+		}
+
 		if _, err := q.RevokeBrowserLiveView(ctx, ledgerdb.RevokeBrowserLiveViewParams{
-			ViewID: id, RevokedAt: ts(a.now()), RevokedBy: by,
+			ViewID: id, RevokedAt: ts(now), RevokedBy: by,
 		}); err != nil {
 			return fmt.Errorf("alloc: revoke live view %s: %w", id, err)
 		}
 
+		out.RevokedAt, out.RevokedBy = parseStamp(ts(now)), by
+
 		return nil
 	})
+
+	return out, err
 }
 
 // EndedBrowserLiveView is a token revoked, as the edge's watch reads it.

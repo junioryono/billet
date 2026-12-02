@@ -25,6 +25,9 @@ const (
 	DefaultViewTTL   = 10 * time.Minute
 	MaxViewTTL       = time.Hour
 	MaxStandingViews = 16
+	// MaxSessionViews is every token one session holds, whatever its state: an expired
+	// one is kept until its session ends, since a view it opened may still be open.
+	MaxSessionViews = 256
 )
 
 // LiveView is a live view's token as the ledger holds it, never the token itself: one

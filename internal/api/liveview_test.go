@@ -38,7 +38,7 @@ func (l *liveViews) MintLiveView(_ context.Context, req api.LiveViewMint) (api.L
 		ExpiresAt: now.Add(req.TTL)}, Token: webauth.Secret(webauth.LiveViewTokenPrefix + "secret")}, nil
 }
 
-func (l *liveViews) RevokeLiveView(_ context.Context, applicationID, id, _ string) (browser.LiveView, error) {
+func (l *liveViews) RevokeLiveView(_ context.Context, applicationID, _, id, _ string) (browser.LiveView, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
@@ -119,6 +119,8 @@ func TestALiveViewMintIsRefusedAsItShouldBe(t *testing.T) {
 			api.CodeUnauthenticated, true},
 		"could not tell": {g, errors.New("the ledger"), `{"mode": "view"}`, http.StatusServiceUnavailable,
 			api.CodeUnavailable, true},
+		"not one offered": {g, &api.BrowserRefusal{Reason: "a live view opens for 30s to 1h0m0s"}, `{"mode": "view"}`,
+			http.StatusBadRequest, api.CodeBadRequest, true},
 	} {
 		b := twoApplications()
 		b.liveViews.err = tc.err
@@ -152,6 +154,14 @@ func TestALiveViewIsRevokedByItsApplication(t *testing.T) {
 	var got api.LiveViewResponse
 	if err := json.Unmarshal(body, &got); err != nil || got.Token != "" || got.RevokedAt == "" {
 		t.Errorf("a revoke answered %s (%v)", body, err)
+	}
+
+	b.liveViews.err = api.ErrNoApplication
+
+	code, body = send(t, browsersAPI(t, b), g, http.MethodDelete, "/api/v1/browser/live-views/{id}",
+		"/api/v1/browser/live-views/"+wsID(60), "")
+	if code != http.StatusUnauthorized || codeOf(t, body) != api.CodeUnauthenticated {
+		t.Errorf("a revoke by a key gone answered %d %s", code, body)
 	}
 
 	b.liveViews.err = api.ErrNoLiveView

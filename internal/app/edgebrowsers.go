@@ -30,7 +30,17 @@ import (
 type edgeBrowsers struct {
 	requests *browserctl.Requests
 	a        *alloc.Allocator
+	// views is the ledger's live views: the allocator, but in a test.
+	views liveViewLedger
 }
+
+// liveViewLedger is what a live view's mint and revoke write.
+type liveViewLedger interface {
+	MintBrowserLiveView(ctx context.Context, n alloc.NewBrowserLiveView) (browser.LiveView, error)
+	RevokeBrowserLiveView(ctx context.Context, id, applicationID, keyID, by string) (browser.LiveView, error)
+}
+
+var _ liveViewLedger = (*alloc.Allocator)(nil)
 
 var _ api.Browsers = (*edgeBrowsers)(nil)
 
@@ -42,7 +52,7 @@ func newEdgeBrowsers(block *config.BrowsersConfig, a *alloc.Allocator, steering 
 		return nil, err
 	}
 
-	return &edgeBrowsers{requests: requests, a: a}, nil
+	return &edgeBrowsers{requests: requests, a: a, views: a}, nil
 }
 
 func (e *edgeBrowsers) Start(ctx context.Context, req api.BrowserStart) (api.BrowserSessionView, error) {
@@ -99,7 +109,7 @@ func (e *edgeBrowsers) MintLiveView(ctx context.Context, req api.LiveViewMint) (
 
 	token := webauth.Secret(webauth.LiveViewTokenPrefix + secret.Reveal())
 
-	v, err := e.a.MintBrowserLiveView(ctx, alloc.NewBrowserLiveView{SessionID: req.SessionID,
+	v, err := e.views.MintBrowserLiveView(ctx, alloc.NewBrowserLiveView{SessionID: req.SessionID,
 		ApplicationID: req.ApplicationID, KeyID: req.KeyID, Mode: req.Mode, Hash: token.Hash(), TTL: req.TTL})
 
 	if err != nil {
@@ -127,19 +137,17 @@ func mintRefusal(err error) error {
 	return err
 }
 
-func (e *edgeBrowsers) RevokeLiveView(ctx context.Context, applicationID, id, by string) (browser.LiveView, error) {
-	err := e.a.RevokeBrowserLiveView(ctx, id, applicationID, by)
-	if err == nil {
-		var v browser.LiveView
+func (e *edgeBrowsers) RevokeLiveView(ctx context.Context, applicationID, keyID, id, by string,
+) (browser.LiveView, error) {
+	v, err := e.views.RevokeBrowserLiveView(ctx, id, applicationID, keyID, by)
 
-		v, err = e.a.BrowserLiveView(ctx, id)
-		if err == nil {
-			return v, nil
-		}
-	}
-
-	if errors.Is(err, alloc.ErrBrowserLiveViewNotFound) {
+	switch {
+	case err == nil:
+		return v, nil
+	case errors.Is(err, alloc.ErrBrowserLiveViewNotFound):
 		return browser.LiveView{}, api.ErrNoLiveView
+	case errors.Is(err, alloc.ErrApplicationNotFound):
+		return browser.LiveView{}, api.ErrNoApplication
 	}
 
 	return browser.LiveView{}, err

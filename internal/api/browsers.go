@@ -40,9 +40,10 @@ type Browsers interface {
 	// ErrNoApplication for a key that no longer stands; any other error is
 	// could-not-tell.
 	MintLiveView(ctx context.Context, req LiveViewMint) (LiveViewMinted, error)
-	// RevokeLiveView revokes the application's token id, by by, and answers it:
-	// ErrNoLiveView for one not the application's.
-	RevokeLiveView(ctx context.Context, applicationID, id, by string) (browser.LiveView, error)
+	// RevokeLiveView revokes the application's token id, by its key keyID, which must
+	// still stand, and answers it: ErrNoLiveView for one not the application's, and
+	// ErrNoApplication for a key that no longer stands.
+	RevokeLiveView(ctx context.Context, applicationID, keyID, id, by string) (browser.LiveView, error)
 }
 
 // BrowserStart is a session's start as the API asks it.

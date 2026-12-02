@@ -8,18 +8,24 @@ INSERT INTO browser_live_views (view_id, session_id, application_id, key_id, mod
 VALUES (@view_id, @session_id, @application_id, @key_id, @mode, @token_hash, @created_at, @expires_at);
 
 -- name: CountStandingBrowserLiveViews :one
--- How many of one session's tokens may still open a view at @now (not revoked, not
--- expired), which bounds the tokens one session holds.
-SELECT CAST(COUNT(*) AS BIGINT) FROM browser_live_views
- WHERE session_id = @session_id AND revoked_at = '' AND expires_at > CAST(@now AS TEXT);
+-- How many of one session's tokens may still open a view at @now: not revoked, not
+-- expired, and minted by a key that stands (one revoked or expired opens nothing), which
+-- bounds the tokens one session holds.
+SELECT CAST(COUNT(*) AS BIGINT) FROM browser_live_views v
+  JOIN application_keys k ON k.key_id = v.key_id
+ WHERE v.session_id = @session_id AND v.revoked_at = '' AND v.expires_at > CAST(@now AS TEXT)
+   AND k.revoked_at = '' AND (k.expires_at = '' OR k.expires_at > CAST(@now AS TEXT));
 
--- name: DeleteEndedBrowserLiveViewsOfSession :execrows
--- Forgets one session's tokens that ended (revoked or expired) before @before: kept
--- until then so the edge's watch reads a revocation, and gone after so a session
--- minting often holds few rows.
+-- name: CountBrowserLiveViewsOfSession :one
+-- Every token one session holds, whatever its state: the ceiling on its rows.
+SELECT CAST(COUNT(*) AS BIGINT) FROM browser_live_views WHERE session_id = @session_id;
+
+-- name: DeleteRevokedBrowserLiveViewsOfSession :execrows
+-- Forgets one session's tokens revoked before @before: kept until then so the edge's
+-- watch reads the revocation. A token that only expired is kept until its session ends,
+-- since a view it opened may still be open, and only a revocation ends it.
 DELETE FROM browser_live_views
- WHERE session_id = @session_id
-   AND ((revoked_at <> '' AND revoked_at < CAST(@before AS TEXT)) OR expires_at < CAST(@before AS TEXT));
+ WHERE session_id = @session_id AND revoked_at <> '' AND revoked_at < CAST(@before AS TEXT);
 
 -- name: DeleteBrowserLiveViewsOfSession :execrows
 -- Forgets every token of a session that ended: none opens anything any more.

@@ -375,6 +375,7 @@ type ReadOps interface {
 	ListBrowserSessionStartsSince(ctx context.Context, arg ledgerdb.ListBrowserSessionStartsSinceParams) ([]string,
 		error) // Browser sessions' live views (migration 102, #1022).
 	CountStandingBrowserLiveViews(ctx context.Context, arg ledgerdb.CountStandingBrowserLiveViewsParams) (int64, error)
+	CountBrowserLiveViewsOfSession(ctx context.Context, sessionID string) (int64, error)
 	ReadBrowserLiveViewByHash(ctx context.Context, tokenHash string) (ledgerdb.ReadBrowserLiveViewByHashRow, error)
 	ReadBrowserLiveView(ctx context.Context, viewID string) (ledgerdb.ReadBrowserLiveViewRow, error)
 	ListBrowserLiveViewsRevokedSince(ctx context.Context,
@@ -661,8 +662,8 @@ type WriteOps interface {
 	RecordBrowserSessionActivity(ctx context.Context, arg ledgerdb.RecordBrowserSessionActivityParams) (int64, error)
 	RecordNodeBrowserCapability(ctx context.Context, arg ledgerdb.RecordNodeBrowserCapabilityParams) error
 	InsertBrowserLiveView(ctx context.Context, arg ledgerdb.InsertBrowserLiveViewParams) error
-	DeleteEndedBrowserLiveViewsOfSession(ctx context.Context,
-		arg ledgerdb.DeleteEndedBrowserLiveViewsOfSessionParams) (int64, error)
+	DeleteRevokedBrowserLiveViewsOfSession(ctx context.Context,
+		arg ledgerdb.DeleteRevokedBrowserLiveViewsOfSessionParams) (int64, error)
 	DeleteBrowserLiveViewsOfSession(ctx context.Context, sessionID string) (int64, error)
 	RevokeBrowserLiveView(ctx context.Context, arg ledgerdb.RevokeBrowserLiveViewParams) (int64, error)
 }

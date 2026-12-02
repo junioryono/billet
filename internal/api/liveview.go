@@ -158,7 +158,7 @@ func (a *API) mintLiveView(w http.ResponseWriter, r *http.Request, g *webauth.Gr
 }
 
 func (a *API) revokeLiveView(w http.ResponseWriter, r *http.Request, g *webauth.Grant) {
-	v, err := a.browsers.RevokeLiveView(r.Context(), g.Principal.ApplicationID, r.PathValue("id"),
+	v, err := a.browsers.RevokeLiveView(r.Context(), g.Principal.ApplicationID, g.Principal.KeyID, r.PathValue("id"),
 		"application "+g.Principal.ApplicationID+" key "+g.Principal.KeyID)
 	if err != nil {
 		a.writeRefusal(w, liveViewRefusal(err))
@@ -178,6 +178,13 @@ func liveViewRefusal(err error) *Refusal {
 		return refuseSessionEnding
 	case errors.Is(err, ErrTooManyLiveViews):
 		return refuseTooManyLiveViews
+	case errors.Is(err, ErrBrowserRefused):
+		reason := "the live view request is not one this control plane offers"
+		if refusal, ok := errors.AsType[*BrowserRefusal](err); ok && refusal.Reason != "" {
+			reason = refusal.Reason
+		}
+
+		return &Refusal{http.StatusBadRequest, CodeBadRequest, reason}
 	default:
 		return browserRefusal(err)
 	}

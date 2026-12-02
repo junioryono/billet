@@ -9,9 +9,23 @@ import (
 	"context"
 )
 
+const countBrowserLiveViewsOfSession = `-- name: CountBrowserLiveViewsOfSession :one
+SELECT CAST(COUNT(*) AS BIGINT) FROM browser_live_views WHERE session_id = $1
+`
+
+// Every token one session holds, whatever its state: the ceiling on its rows.
+func (q *Queries) CountBrowserLiveViewsOfSession(ctx context.Context, sessionID string) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countBrowserLiveViewsOfSession, sessionID)
+	var column_1 int64
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const countStandingBrowserLiveViews = `-- name: CountStandingBrowserLiveViews :one
-SELECT CAST(COUNT(*) AS BIGINT) FROM browser_live_views
- WHERE session_id = $1 AND revoked_at = '' AND expires_at > CAST($2 AS TEXT)
+SELECT CAST(COUNT(*) AS BIGINT) FROM browser_live_views v
+  JOIN application_keys k ON k.key_id = v.key_id
+ WHERE v.session_id = $1 AND v.revoked_at = '' AND v.expires_at > CAST($2 AS TEXT)
+   AND k.revoked_at = '' AND (k.expires_at = '' OR k.expires_at > CAST($2 AS TEXT))
 `
 
 type CountStandingBrowserLiveViewsParams struct {
@@ -19,8 +33,9 @@ type CountStandingBrowserLiveViewsParams struct {
 	Now       string
 }
 
-// How many of one session's tokens may still open a view at @now (not revoked, not
-// expired), which bounds the tokens one session holds.
+// How many of one session's tokens may still open a view at @now: not revoked, not
+// expired, and minted by a key that stands (one revoked or expired opens nothing), which
+// bounds the tokens one session holds.
 func (q *Queries) CountStandingBrowserLiveViews(ctx context.Context, arg CountStandingBrowserLiveViewsParams) (int64, error) {
 	row := q.db.QueryRowContext(ctx, countStandingBrowserLiveViews, arg.SessionID, arg.Now)
 	var column_1 int64
@@ -41,22 +56,21 @@ func (q *Queries) DeleteBrowserLiveViewsOfSession(ctx context.Context, sessionID
 	return result.RowsAffected()
 }
 
-const deleteEndedBrowserLiveViewsOfSession = `-- name: DeleteEndedBrowserLiveViewsOfSession :execrows
+const deleteRevokedBrowserLiveViewsOfSession = `-- name: DeleteRevokedBrowserLiveViewsOfSession :execrows
 DELETE FROM browser_live_views
- WHERE session_id = $1
-   AND ((revoked_at <> '' AND revoked_at < CAST($2 AS TEXT)) OR expires_at < CAST($2 AS TEXT))
+ WHERE session_id = $1 AND revoked_at <> '' AND revoked_at < CAST($2 AS TEXT)
 `
 
-type DeleteEndedBrowserLiveViewsOfSessionParams struct {
+type DeleteRevokedBrowserLiveViewsOfSessionParams struct {
 	SessionID string
 	Before    string
 }
 
-// Forgets one session's tokens that ended (revoked or expired) before @before: kept
-// until then so the edge's watch reads a revocation, and gone after so a session
-// minting often holds few rows.
-func (q *Queries) DeleteEndedBrowserLiveViewsOfSession(ctx context.Context, arg DeleteEndedBrowserLiveViewsOfSessionParams) (int64, error) {
-	result, err := q.db.ExecContext(ctx, deleteEndedBrowserLiveViewsOfSession, arg.SessionID, arg.Before)
+// Forgets one session's tokens revoked before @before: kept until then so the edge's
+// watch reads the revocation. A token that only expired is kept until its session ends,
+// since a view it opened may still be open, and only a revocation ends it.
+func (q *Queries) DeleteRevokedBrowserLiveViewsOfSession(ctx context.Context, arg DeleteRevokedBrowserLiveViewsOfSessionParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, deleteRevokedBrowserLiveViewsOfSession, arg.SessionID, arg.Before)
 	if err != nil {
 		return 0, err
 	}

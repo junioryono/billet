@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -107,6 +108,60 @@ func TestALiveViewMintsRefusalIsTheAPIsWord(t *testing.T) {
 	odd := errors.New("the ledger could not be read")
 	if got := mintRefusal(odd); !errors.Is(got, odd) || got.Error() != odd.Error() {
 		t.Errorf("mintRefusal of could-not-tell = %v, want it as it is", got)
+	}
+}
+
+// viewLedgerFake records the live view a mint asked the ledger to keep.
+type viewLedgerFake struct {
+	asked     alloc.NewBrowserLiveView
+	revokeErr error
+}
+
+func (v *viewLedgerFake) MintBrowserLiveView(_ context.Context, n alloc.NewBrowserLiveView) (browser.LiveView, error) {
+	v.asked = n
+
+	return browser.LiveView{ID: "v1", SessionID: n.SessionID, Mode: n.Mode}, nil
+}
+
+func (v *viewLedgerFake) RevokeBrowserLiveView(context.Context, string, string, string, string,
+) (browser.LiveView, error) {
+	return browser.LiveView{}, v.revokeErr
+}
+
+// A REVOKE'S REFUSALS ARE THE API'S WORDS: another application's token is none, and a
+// key that no longer stands is no application.
+func TestALiveViewRevokesRefusalIsTheAPIsWord(t *testing.T) {
+	t.Parallel()
+
+	for err, want := range map[error]error{
+		alloc.ErrBrowserLiveViewNotFound: api.ErrNoLiveView,
+		alloc.ErrApplicationNotFound:     api.ErrNoApplication,
+	} {
+		e := &edgeBrowsers{views: &viewLedgerFake{revokeErr: err}}
+
+		if _, got := e.RevokeLiveView(t.Context(), "a1", "k1", "v1", "application"); !errors.Is(got, want) {
+			t.Errorf("a revoke the ledger refused with %v = %v, want %v", err, got, want)
+		}
+	}
+}
+
+// THE TOKEN A MINT ANSWERS IS THE ONE WHOSE HASH IT KEEPS: blv_ and 256 bits, whole.
+func TestALiveViewsTokenIsWhatItsHashIsOf(t *testing.T) {
+	t.Parallel()
+
+	ledger := &viewLedgerFake{}
+	e := &edgeBrowsers{views: ledger}
+
+	minted, err := e.MintLiveView(t.Context(), api.LiveViewMint{ApplicationID: "a1", KeyID: "k1", SessionID: "s1",
+		Mode: browser.ViewInput, TTL: browser.DefaultViewTTL})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	token := minted.Token.Reveal()
+	if !strings.HasPrefix(token, webauth.LiveViewTokenPrefix) || len(token) != len(webauth.LiveViewTokenPrefix)+43 ||
+		ledger.asked.Hash != webauth.HashOf(token) {
+		t.Errorf("the token answered (%d bytes) is not the one whose hash was kept", len(token))
 	}
 }
 

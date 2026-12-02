@@ -2,6 +2,7 @@ package alloc
 
 import (
 	"errors"
+	"strconv"
 	"testing"
 	"time"
 
@@ -194,7 +195,7 @@ func TestASessionHoldsBoundedLiveViews(t *testing.T) {
 		t.Fatalf("a token past the bound = %v, want ErrTooManyBrowserLiveViews", err)
 	}
 
-	if err := r.a.RevokeBrowserLiveView(t.Context(), first.ID, r.app.ID, "application"); err != nil {
+	if _, err := r.a.RevokeBrowserLiveView(t.Context(), first.ID, r.app.ID, r.key.ID, "application"); err != nil {
 		t.Fatalf("RevokeBrowserLiveView: %v", err)
 	}
 
@@ -211,7 +212,8 @@ func TestASessionHoldsBoundedLiveViews(t *testing.T) {
 		}
 	}
 
-	// AN HOUR AND MORE AFTER, the mint forgets them.
+	// AN HOUR AND MORE AFTER, the mint forgets the revoked one, and keeps every one that
+	// only expired: a view it opened may still be open, and only its revocation ends it.
 	*r.now = r.now.Add(browser.DefaultViewTTL + liveViewsKept + time.Minute)
 
 	if _, err := r.mint(t, hashOf("view-later"), browser.ViewWatch); err != nil {
@@ -220,6 +222,15 @@ func TestASessionHoldsBoundedLiveViews(t *testing.T) {
 
 	if _, err := r.a.BrowserLiveView(t.Context(), first.ID); !errors.Is(err, ErrBrowserLiveViewNotFound) {
 		t.Errorf("a token revoked over an hour ago reads %v, want it forgotten", err)
+	}
+
+	expired, err := r.a.BrowserLiveViewByHash(t.Context(), hashOf("view-b"))
+	if err != nil {
+		t.Fatalf("a token that only expired was forgotten: %v", err)
+	}
+
+	if _, err := r.a.RevokeBrowserLiveView(t.Context(), expired.ID, r.app.ID, r.key.ID, "application"); err != nil {
+		t.Errorf("a token that only expired could not be revoked: %v", err)
 	}
 }
 
@@ -235,24 +246,26 @@ func TestALiveViewIsRevokedOnceByItsApplication(t *testing.T) {
 
 	other := newApp2(t, r.a)
 
-	if err := r.a.RevokeBrowserLiveView(t.Context(), v.ID, other.ID, "application"); !errors.Is(err,
+	otherKey, err := r.a.CreateApplicationKey(t.Context(), keyFor(other, "other", "browser:live-view"))
+	if err != nil {
+		t.Fatalf("CreateApplicationKey: %v", err)
+	}
+
+	if _, err := r.a.RevokeBrowserLiveView(t.Context(), v.ID, other.ID, otherKey.ID, "application"); !errors.Is(err,
 		ErrBrowserLiveViewNotFound) {
 		t.Errorf("another application's revoke = %v, want ErrBrowserLiveViewNotFound", err)
 	}
 
 	since := *r.now
 
-	if err := r.a.RevokeBrowserLiveView(t.Context(), v.ID, r.app.ID, "application"); err != nil {
+	if _, err := r.a.RevokeBrowserLiveView(t.Context(), v.ID, r.app.ID, r.key.ID, "application"); err != nil {
 		t.Fatalf("RevokeBrowserLiveView: %v", err)
 	}
 
 	*r.now = r.now.Add(time.Minute)
 
-	if err := r.a.RevokeBrowserLiveView(t.Context(), v.ID, r.app.ID, "operator ops"); err != nil {
-		t.Fatalf("a second revoke: %v", err)
-	}
-
-	got, err := r.a.BrowserLiveView(t.Context(), v.ID)
+	// A SECOND REVOKE ANSWERS THE FIRST, its time and its actor.
+	got, err := r.a.RevokeBrowserLiveView(t.Context(), v.ID, r.app.ID, r.key.ID, "operator ops")
 	if err != nil || got.OpensAt(*r.now) || got.RevokedBy != "application" || !got.RevokedAt.Equal(since) {
 		t.Errorf("a revoked token reads %+v (%v), want revoked once, by the application", got, err)
 	}
@@ -260,5 +273,125 @@ func TestALiveViewIsRevokedOnceByItsApplication(t *testing.T) {
 	ended, err := r.a.BrowserLiveViewsRevokedSince(t.Context(), since.Add(-time.Second), "", 10)
 	if err != nil || len(ended) != 1 || ended[0].ID != v.ID {
 		t.Errorf("the revoked since are %+v (%v)", ended, err)
+	}
+}
+
+// A KEY REVOKED MINTS NOTHING AND ITS TOKENS DO NOT FILL THE SESSION: another key of the
+// application mints in their place, and the revoked key revokes nothing either.
+func TestARevokedKeysTokensDoNotFillTheSession(t *testing.T) {
+	r := newViewRig(t)
+
+	for i := range browser.MaxStandingViews {
+		if _, err := r.mint(t, hashOf("view-"+string(rune('a'+i))), browser.ViewWatch); err != nil {
+			t.Fatalf("mint %d: %v", i, err)
+		}
+	}
+
+	if _, err := r.a.RevokeApplicationKey(t.Context(), r.key.ID, ApplicationKeyRevoked, "operator ops"); err != nil {
+		t.Fatalf("RevokeApplicationKey: %v", err)
+	}
+
+	next, err := r.a.CreateApplicationKey(t.Context(), keyFor(r.app, "next", "browser:live-view"))
+	if err != nil {
+		t.Fatalf("CreateApplicationKey: %v", err)
+	}
+
+	if _, err := r.a.MintBrowserLiveView(t.Context(), NewBrowserLiveView{SessionID: r.session.ID,
+		ApplicationID: r.app.ID, KeyID: next.ID, Mode: browser.ViewWatch, Hash: hashOf("view-next"),
+		TTL: browser.DefaultViewTTL}); err != nil {
+		t.Errorf("the next key's token = %v, want it minted", err)
+	}
+
+	first, err := r.a.BrowserLiveViewByHash(t.Context(), hashOf("view-a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := r.a.RevokeBrowserLiveView(t.Context(), first.ID, r.app.ID, r.key.ID, "application"); !errors.Is(err,
+		ErrApplicationNotFound) {
+		t.Errorf("a revoke by a revoked key = %v, want ErrApplicationNotFound", err)
+	}
+}
+
+// A KEY THAT IS NOT THE APPLICATION'S, OR THAT EXPIRES NOW, MINTS NOTHING.
+func TestALiveViewIsMintedOnlyByTheApplicationsKeyInTime(t *testing.T) {
+	r := newViewRig(t)
+
+	other := newApp2(t, r.a)
+
+	foreign, err := r.a.CreateApplicationKey(t.Context(), keyFor(other, "foreign", "browser:live-view"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := r.a.MintBrowserLiveView(t.Context(), NewBrowserLiveView{SessionID: r.session.ID,
+		ApplicationID: r.app.ID, KeyID: foreign.ID, Mode: browser.ViewWatch, Hash: hashOf("view-foreign"),
+		TTL: browser.DefaultViewTTL}); !errors.Is(err, ErrApplicationNotFound) {
+		t.Errorf("a token minted by another application's key = %v, want ErrApplicationNotFound", err)
+	}
+
+	n := keyFor(r.app, "brief", "browser:live-view")
+	n.ExpiresAt = r.now.Add(time.Minute)
+
+	brief, err := r.a.CreateApplicationKey(t.Context(), n)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	*r.now = n.ExpiresAt
+
+	if _, err := r.a.MintBrowserLiveView(t.Context(), NewBrowserLiveView{SessionID: r.session.ID,
+		ApplicationID: r.app.ID, KeyID: brief.ID, Mode: browser.ViewWatch, Hash: hashOf("view-brief"),
+		TTL: browser.DefaultViewTTL}); !errors.Is(err, ErrApplicationNotFound) {
+		t.Errorf("a token minted by a key expiring now = %v, want ErrApplicationNotFound", err)
+	}
+}
+
+// A FRESH REVOCATION OUTLIVES ITS TOKEN'S EXPIRY: the edge's watch still reads it, until
+// an hour after the revocation itself.
+func TestAFreshRevocationIsKeptForTheWatch(t *testing.T) {
+	r := newViewRig(t)
+
+	v, err := r.mint(t, hashOf("view-1"), browser.ViewWatch)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// REVOKED LONG AFTER IT EXPIRED.
+	*r.now = r.now.Add(browser.DefaultViewTTL + liveViewsKept + time.Minute)
+	revoked := *r.now
+
+	if _, err := r.a.RevokeBrowserLiveView(t.Context(), v.ID, r.app.ID, r.key.ID, "application"); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := r.mint(t, hashOf("view-2"), browser.ViewWatch); err != nil {
+		t.Fatal(err)
+	}
+
+	ended, err := r.a.BrowserLiveViewsRevokedSince(t.Context(), revoked.Add(-time.Second), "", 10)
+	if err != nil || len(ended) != 1 || ended[0].ID != v.ID {
+		t.Errorf("a fresh revocation of an old token reads %+v (%v), want it kept for the watch", ended, err)
+	}
+}
+
+// A SESSION HOLDS AT MOST browser.MaxSessionViews TOKENS IN ALL: revoked ones count until
+// they are forgotten.
+func TestASessionsTokensAreBoundedInAll(t *testing.T) {
+	r := newViewRig(t)
+
+	for i := range browser.MaxSessionViews {
+		v, err := r.mint(t, hashOf("view-"+strconv.Itoa(i)), browser.ViewWatch)
+		if err != nil {
+			t.Fatalf("mint %d: %v", i, err)
+		}
+
+		if _, err := r.a.RevokeBrowserLiveView(t.Context(), v.ID, r.app.ID, r.key.ID, "application"); err != nil {
+			t.Fatalf("revoke %d: %v", i, err)
+		}
+	}
+
+	if _, err := r.mint(t, hashOf("view-over"), browser.ViewWatch); !errors.Is(err, ErrTooManyBrowserLiveViews) {
+		t.Errorf("a token past every one the session may hold = %v, want ErrTooManyBrowserLiveViews", err)
 	}
 }
