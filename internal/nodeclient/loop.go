@@ -2112,6 +2112,11 @@ func execute(
 			// SECRETS ONLY ON THE WIRE THAT CARRIES THEM (#1008), for the same reason.
 			res.Error = fmt.Sprintf("command %q delivers secrets to a workspace, which needs protocol %d, and "+
 				"this registration negotiated %d", cmd.Kind, nodeapi.VersionWorkspaceSecrets, negotiated)
+		case cmd.Kind == nodeapi.CommandWorkspaceDestroySaved && negotiated < nodeapi.VersionWorkspaceCheckout:
+			// A REMOVAL ON A SAVED CHECKOUT ONLY ON THE WIRE THAT CARRIES IT (#1039): its
+			// answer carries what a plane below it cannot read.
+			res.Error = fmt.Sprintf("command %q needs protocol %d, and this registration negotiated %d",
+				cmd.Kind, nodeapi.VersionWorkspaceCheckout, negotiated)
 		case cmd.Kind == nodeapi.CommandBrowserLaunch && negotiated < nodeapi.VersionBrowserSessions:
 			// A BROWSER SESSION ONLY ON THE WIRE THAT CARRIES IT (#1022): a plane below it
 			// never sends one, and its answer would carry what that plane cannot read.

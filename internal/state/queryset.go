@@ -389,7 +389,7 @@ type ReadOps interface {
 	ReadNewestBrowserContextVersion(ctx context.Context, contextID string) (ledgerdb.BrowserContextVersion, error)
 	ListBrowserContextBlobsToRemove(ctx context.Context,
 		arg ledgerdb.ListBrowserContextBlobsToRemoveParams) ([]ledgerdb.ListBrowserContextBlobsToRemoveRow, error)
-	// Browser sessions' live views (migration 103, #1022).
+	// Browser sessions' live views (migration 104, #1022).
 	CountStandingBrowserLiveViews(ctx context.Context, arg ledgerdb.CountStandingBrowserLiveViewsParams) (int64, error)
 	CountBrowserLiveViewsOfSession(ctx context.Context, sessionID string) (int64, error)
 	ReadBrowserLiveViewByHash(ctx context.Context, tokenHash string) (ledgerdb.ReadBrowserLiveViewByHashRow, error)
@@ -628,6 +628,7 @@ type WriteOps interface {
 	RecordWorkspaceActivity(ctx context.Context, arg ledgerdb.RecordWorkspaceActivityParams) (int64, error)
 	SetWorkspaceTokenRefusal(ctx context.Context, arg ledgerdb.SetWorkspaceTokenRefusalParams) (int64, error)
 	SetWorkspaceSecretsRefusal(ctx context.Context, arg ledgerdb.SetWorkspaceSecretsRefusalParams) (int64, error)
+	SetWorkspaceRemovalRefusal(ctx context.Context, arg ledgerdb.SetWorkspaceRemovalRefusalParams) (int64, error)
 	RequestWorkspace(ctx context.Context, arg ledgerdb.RequestWorkspaceParams) (int64, error)
 	SetGoldenState(ctx context.Context, arg ledgerdb.SetGoldenStateParams) (int64, error)
 	SetWorkspaceComputePhase(ctx context.Context, arg ledgerdb.SetWorkspaceComputePhaseParams) (int64, error)

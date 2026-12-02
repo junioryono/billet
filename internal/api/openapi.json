@@ -992,6 +992,14 @@
             "description": "Recovery says why a workspace needs recovery, which only an operator gives it.",
             "type": "string"
           },
+          "removal_guarded": {
+            "description": "RemovalGuarded says the removal Request names is carried out only once its guest, its checkout's writes held, reports nothing unsaved, and is refused otherwise (#1039). False for a removal asked with discard, or of a workspace with nothing to lose.",
+            "type": "boolean"
+          },
+          "removal_refusal": {
+            "description": "RemovalRefusal says why the last removal asked without discard was refused when it was carried out: its checkout held work that is nowhere else, or could not be read with its writes held, or it was not running (#1039). The workspace runs on. Empty when none was refused, or a removal was asked since.",
+            "type": "string"
+          },
           "repository": {
             "description": "Repository is owner/name, and Organisation its owner.",
             "type": "string"
@@ -1038,6 +1046,8 @@
           "organisation",
           "owner",
           "recovery",
+          "removal_guarded",
+          "removal_refusal",
           "repository",
           "request",
           "requested_at",

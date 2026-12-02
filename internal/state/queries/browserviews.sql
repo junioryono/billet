@@ -1,4 +1,4 @@
--- Browser sessions' live views (migration 103, #1022): the tokens an application mints
+-- Browser sessions' live views (migration 104, #1022): the tokens an application mints
 -- for one of its sessions and hands its end user, kept as hashes.
 
 -- name: InsertBrowserLiveView :exec

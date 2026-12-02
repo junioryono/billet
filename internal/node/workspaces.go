@@ -143,6 +143,8 @@ func (r *Runner) WorkspaceCommand(
 		err = r.workspaceReleaseView(ctx, cmd)
 	case nodeapi.CommandWorkspaceDestroy:
 		err = r.workspaceDestroy(ctx, cmd, res.Workspace)
+	case nodeapi.CommandWorkspaceDestroySaved:
+		err = r.workspaceDestroySaved(ctx, cmd, res.Workspace)
 	case nodeapi.CommandWorkspaceDiscard:
 		err = r.workspaceDiscard(ctx, cmd)
 	case nodeapi.CommandWorkspaceFind:

@@ -1,6 +1,6 @@
--- migration 103: browser live views
+-- migration 104: browser live views
 --
--- The twin of internal/state/migrations/0103_browser_live_views.sql; the reasoning is there.
+-- The twin of internal/state/migrations/0104_browser_live_views.sql; the reasoning is there.
 --
 -- Everything between the markers below is PUBLISHED BYTES; the prose is not.
 -- Reformat one tab and every ledger that applied this migration refuses to open.
