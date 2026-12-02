@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -260,7 +261,7 @@ func acceptFor(key string) string {
 // the engine has answered it correctly, and then copies bytes between the two until
 // either ends, the grant ends (a revocation of the key reaches it), the session stops
 // running, or the edge stops. It reads nothing it carries after the handshake, and lets
-// nothing of the engine's answer but its frames reach the client.
+// nothing of the engine's HTTP answer reach the client.
 func (s *Server) carryCDP(req context.Context, g *webauth.Grant, st *CDPStream, conn net.Conn,
 	buffered *bufio.ReadWriter, key string,
 ) {
@@ -270,20 +271,12 @@ func (s *Server) carryCDP(req context.Context, g *webauth.Grant, st *CDPStream, 
 	stopLife := context.AfterFunc(st.Life, endAuthority) //nolint:contextcheck // the session's running is a second lifetime the stream ends with
 	defer stopLife()
 
-	// BOUND FROM THE FIRST WRITE: a guest that never answers the handshake holds nothing
-	// past it.
-	handshake, cancelHandshake := context.WithTimeout(authority, s.cdps.wait)
-	stopHandshake := context.AfterFunc(handshake, func() {
-		if !errors.Is(handshake.Err(), context.Canceled) || authority.Err() != nil {
-			st.Abort()
-		}
-	})
+	// THE CLIENT'S CONNECTION ENDS WITH ITS AUTHORITY, whatever is writing to it: a 101 or
+	// a frame a client is not reading is interrupted, never waited out.
+	stopConn := context.AfterFunc(authority, func() { _ = conn.Close() })
+	defer stopConn()
 
-	engine, ok := s.cdpHandshake(st, buffered, key)
-
-	stopHandshake()
-	cancelHandshake()
-
+	engine, ok := s.cdpHandshake(authority, st, conn, buffered.Reader, key)
 	if !ok || authority.Err() != nil {
 		st.Abort()
 		writeRaw(conn, http.StatusBadGateway, "the browser session's browser did not take the connection")
@@ -291,39 +284,56 @@ func (s *Server) carryCDP(req context.Context, g *webauth.Grant, st *CDPStream, 
 		return
 	}
 
+	client := &deadlineWriter{conn: conn}
+
 	answer := "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
 		"Sec-WebSocket-Accept: " + acceptFor(key) + "\r\n\r\n"
-	if _, err := io.WriteString(conn, answer); err != nil {
+	if _, err := io.WriteString(client, answer); err != nil || authority.Err() != nil {
 		st.Abort()
 
 		return
 	}
 
-	client := &deadlineWriter{conn: conn}
+	// THE FIRST COPY TO END SAYS HOW: an end of either side's stream closes the relay as
+	// usual, and a failure resets it.
+	ended := make(chan error, 2)
 
 	var wg sync.WaitGroup
 
 	wg.Go(func() {
-		defer endAuthority()
+		// THE CONNECTION ITSELF, what net/http buffered being empty.
+		_, err := io.Copy(st.Stream, conn)
+		ended <- err
 
-		_, _ = io.Copy(st.Stream, conn) //nolint:errcheck // either end ending ends the stream
+		endAuthority()
 	})
 
 	wg.Go(func() {
-		defer endAuthority()
-
 		// WHAT THE ENGINE SENT AFTER ITS ANSWER, already read with it, goes first.
-		_, _ = io.Copy(client, engine) //nolint:errcheck // either end ending ends the stream
+		_, err := io.Copy(client, engine)
+		ended <- err
+
+		endAuthority()
 	})
 
 	<-authority.Done()
 
-	// THE RELAY ABORTED FOR AN AUTHORITY'S END, the session's or the edge's, so input queued
-	// at the node never reaches the browser; closed when an end of the stream itself ended.
-	if !g.Holds() || st.Life.Err() != nil || s.base.Err() != nil {
-		st.Abort()
-	} else {
+	clean := false
+
+	select {
+	case err := <-ended:
+		clean = err == nil
+	default:
+	}
+
+	// THE RELAY RESET AS LOST for an authority's end, the grant's, the session's or the
+	// edge's, which closed the client's connection and so ended neither copy cleanly, and
+	// for a failure, so input queued at the node never reaches the browser; closed only
+	// when an end of the stream itself ended it.
+	if clean {
 		_ = st.Stream.Close()
+	} else {
+		st.Abort()
 	}
 
 	_ = conn.Close()
@@ -331,40 +341,114 @@ func (s *Server) carryCDP(req context.Context, g *webauth.Grant, st *CDPStream, 
 	wg.Wait()
 }
 
-// cdpHandshake sends the engine a handshake made from key alone, and reads its answer:
-// a 101 upgrading to a WebSocket with the accept key computes to, within
-// cdpHandshakeBytes. It answers what of the engine's stream follows the answer. A client
-// that sent anything past its own handshake is refused: nothing it sends reaches the
-// guest before the upgrade.
-func (s *Server) cdpHandshake(st *CDPStream, buffered *bufio.ReadWriter, key string) (io.Reader, bool) {
-	if buffered.Reader.Buffered() > 0 {
+// cdpHandshake sends the engine a handshake made from key alone, and reads its answer
+// within s.cdps.wait and cdpHandshakeBytes, as one outcome: the answer, or the bound.
+// It answers what of the engine's stream follows the answer, and false for an answer
+// that is not the upgrade asked for, for silence, and for a client that sent anything
+// before its own upgrade was answered.
+func (s *Server) cdpHandshake(authority context.Context, st *CDPStream, conn net.Conn, client *bufio.Reader,
+	key string,
+) (io.Reader, bool) {
+	if client.Buffered() > 0 {
 		return nil, false
 	}
 
+	handshake, cancel := context.WithTimeout(authority, s.cdps.wait)
+	defer cancel()
+
+	type answered struct {
+		engine io.Reader
+		ok     bool
+	}
+
+	done := make(chan answered, 1)
+
+	// THE ENGINE'S ANSWER, read beside the bound: a relay write or read the bound ends is
+	// ended by the abort that follows, and nothing here waits for it.
+	go func() {
+		engine, ok := engineAnswer(st.Stream, key)
+		done <- answered{engine, ok}
+	}()
+
+	var a answered
+
+	select {
+	case a = <-done:
+	case <-handshake.Done():
+		return nil, false
+	}
+
+	if !a.ok || clientSpoke(conn, client) {
+		return nil, false
+	}
+
+	return a.engine, true
+}
+
+// engineAnswer writes the engine's handshake to stream and reads its answer: an HTTP/1.1
+// 101 upgrading to a WebSocket with the accept key computes to, once, with no body and
+// nothing negotiated that was not offered.
+func engineAnswer(stream io.ReadWriter, key string) (io.Reader, bool) {
 	// THE ENGINE'S HANDSHAKE, MADE HERE from the client's key and version alone: no other
 	// header the client sent, its application's key above all, reaches the guest.
 	request := "GET /devtools/browser HTTP/1.1\r\nHost: browser\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
 		"Sec-WebSocket-Key: " + key + "\r\nSec-WebSocket-Version: 13\r\n\r\n"
-	if _, err := io.WriteString(st.Stream, request); err != nil {
+	if _, err := io.WriteString(stream, request); err != nil {
 		return nil, false
 	}
 
-	engine := bufio.NewReaderSize(io.LimitReader(st.Stream, cdpHandshakeBytes), cdpHandshakeBytes)
+	engine := bufio.NewReaderSize(io.LimitReader(stream, cdpHandshakeBytes), cdpHandshakeBytes)
 
 	resp, err := http.ReadResponse(engine, nil)
 	if err != nil {
 		return nil, false
 	}
 
-	ok := resp.StatusCode == http.StatusSwitchingProtocols && strings.EqualFold(resp.Header.Get("Upgrade"), "websocket") &&
-		resp.Header.Get("Sec-WebSocket-Accept") == acceptFor(key)
+	accepts := resp.Header.Values("Sec-WebSocket-Accept")
+	upgrades := resp.Header.Values("Upgrade")
+
+	// GO'S REVERSE PROXY, the guest's, answers a 101 with Connection, the accept and
+	// Upgrade, and no length (Go 1.26, measured 2026-12-01).
+	ok := resp.ProtoMajor == 1 && resp.ProtoMinor == 1 && resp.StatusCode == http.StatusSwitchingProtocols &&
+		len(upgrades) == 1 && strings.EqualFold(upgrades[0], "websocket") &&
+		headerListsToken(resp.Header, "Connection", "upgrade") &&
+		len(accepts) == 1 && accepts[0] == acceptFor(key) &&
+		len(resp.Header.Values("Content-Length")) == 0 && len(resp.Header.Values("Transfer-Encoding")) == 0 &&
+		len(resp.TransferEncoding) == 0 &&
+		len(resp.Header.Values("Sec-WebSocket-Extensions")) == 0 && len(resp.Header.Values("Sec-WebSocket-Protocol")) == 0
 
 	// A 101 HAS NO BODY; a refusal's is drained within the bytes the handshake may take.
 	_ = resp.Body.Close()
 
-	// THE FRAMES THE ENGINE SENT WITH ITS ANSWER, then the rest of its stream, unbounded.
-	return io.MultiReader(io.LimitReader(engine, int64(engine.Buffered())), st.Stream), ok
+	// WHAT THE ENGINE SENT AFTER ITS ANSWER, then the rest of its stream, unbounded.
+	return io.MultiReader(io.LimitReader(engine, int64(engine.Buffered())), stream), ok
 }
+
+// clientSpoke is whether the client sent anything while its upgrade was being asked of
+// the engine, or could not be told not to have: a client speaks only after its 101.
+func clientSpoke(conn net.Conn, client *bufio.Reader) bool {
+	if client.Buffered() > 0 {
+		return true
+	}
+
+	// A READ THAT WAITS A MOMENT: one whose deadline has already passed is refused before
+	// it reads what the connection holds.
+	if err := conn.SetReadDeadline(time.Now().Add(cdpQuietWait)); err != nil {
+		return true
+	}
+
+	// THE CONNECTION ITSELF: what net/http buffered is empty, and its reader is net/http's.
+	n, err := conn.Read(make([]byte, 1))
+
+	if reset := conn.SetReadDeadline(time.Time{}); reset != nil {
+		return true
+	}
+
+	return n > 0 || !errors.Is(err, os.ErrDeadlineExceeded)
+}
+
+// cdpQuietWait is how long the client's connection is read to tell it sent nothing.
+const cdpQuietWait = 5 * time.Millisecond
 
 // deadlineWriter is a client connection each write to which must finish within
 // cdpClientWriteWait: a client that stopped reading holds nothing past it.
@@ -385,7 +469,10 @@ func writeRaw(conn net.Conn, status int, message string) {
 		return
 	}
 
-	_ = conn.SetWriteDeadline(time.Now().Add(cdpHandshakeWait)) //nolint:errcheck // the close that follows ends it regardless
+	if err := conn.SetWriteDeadline(time.Now().Add(cdpHandshakeWait)); err != nil {
+		return
+	}
+
 	_, _ = fmt.Fprintf(conn, "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n"+
 		"Connection: close\r\n\r\n%s", status, http.StatusText(status), len(body), body)
 }

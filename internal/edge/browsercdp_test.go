@@ -29,6 +29,31 @@ type fakeCDP struct {
 	opened  int
 	ended   int
 	aborted int
+	closed  int
+}
+
+// closeCounted is a stream end whose ordinary closes the fake counts: an abort closes
+// the pipe beneath it and is not one.
+type closeCounted struct {
+	net.Conn
+
+	f *fakeCDP
+}
+
+func (c *closeCounted) Close() error {
+	c.f.mu.Lock()
+	c.f.closed++
+	c.f.mu.Unlock()
+
+	return c.Conn.Close()
+}
+
+// closes is how many of the fake's streams were closed as usual.
+func (f *fakeCDP) closes() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return f.closed
 }
 
 func newFakeCDP() *fakeCDP {
@@ -49,7 +74,7 @@ func (f *fakeCDP) OpenCDP(_ context.Context, g *webauth.Grant, id string) (*CDPS
 	f.opened++
 	f.mu.Unlock()
 
-	return &CDPStream{Stream: near, Life: f.life, End: func() {
+	return &CDPStream{Stream: &closeCounted{Conn: near, f: f}, Life: f.life, End: func() {
 		f.mu.Lock()
 		f.ended++
 		f.mu.Unlock()
@@ -175,7 +200,7 @@ func TestACDPStreamCarriesWhatItIsSentAndNothingElse(t *testing.T) {
 	// THE EDGE'S OWN ANSWER, once the engine's proved the upgrade, and the frame the engine
 	// sent with its answer: nothing else of the engine's answer, its cookie above all.
 	go func() {
-		if _, err := io.WriteString(guest, engineAnswer+"Set-Cookie: s=guest\r\n\r\n\x81\x02hi"); err != nil {
+		if _, err := io.WriteString(guest, anEngineAnswer+"Set-Cookie: s=guest\r\n\r\n\x81\x02hi"); err != nil {
 			t.Errorf("the guest could not answer: %v", err)
 		}
 	}()
@@ -199,8 +224,8 @@ func TestACDPStreamCarriesWhatItIsSentAndNothingElse(t *testing.T) {
 	}
 }
 
-// engineAnswer is an engine's answer to the handshake of cdpKey, its headers unended.
-const engineAnswer = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+// anEngineAnswer is an engine's answer to the handshake of cdpKey, its headers unended.
+const anEngineAnswer = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
 	"Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"
 
 // upgraded dials s1, answers the handshake as an engine, and reads the edge's 101: an
@@ -215,7 +240,7 @@ func (cr *cdpRig) upgraded(t *testing.T) (client, guest net.Conn) {
 		t.Fatalf("the guest read no handshake: %v", err)
 	}
 
-	go func() { _, _ = io.WriteString(guest, engineAnswer+"\r\n") }() //nolint:errcheck // the client's read says
+	go func() { _, _ = io.WriteString(guest, anEngineAnswer+"\r\n") }() //nolint:errcheck // the client's read says
 
 	if status := statusOf(t, br); !strings.Contains(status, " 101 ") {
 		t.Fatalf("the edge answered %q, want 101", status)
@@ -293,6 +318,10 @@ func TestACDPStreamEndsWithItsKeyAndItsSession(t *testing.T) {
 			// ABORTED, NOT CLOSED: input the client queued reaches no browser after its
 			// authority ended.
 			waitFor(t, func() bool { _, ended, aborted := cr.cdp.counts(); return ended == 1 && aborted >= 1 })
+
+			if closed := cr.cdp.closes(); closed != 0 {
+				t.Errorf("a stream whose authority ended was closed as usual %d times", closed)
+			}
 		})
 	}
 }
@@ -341,11 +370,13 @@ func TestACDPRequestIsRefusedBeforeAnythingIsOpened(t *testing.T) {
 	}
 }
 
-// AN ENGINE'S ANSWER THAT IS NOT THE UPGRADE IT WAS ASKED FOR REACHES NO CLIENT: a wrong
-// accept, an ordinary response, and silence past the bound each answer 502, abort the
-// stream and give back its place.
+// AN ENGINE'S ANSWER THAT IS NOT THE UPGRADE IT WAS ASKED FOR REACHES NO CLIENT: each
+// answer below is refused as it is read, long before the handshake's bound, and silence
+// is refused at the bound; each answers 502, aborts the stream and gives back its place.
 func TestAnEngineThatDoesNotUpgradeIsRefused(t *testing.T) {
 	t.Parallel()
+
+	const accept = "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"
 
 	for name, answer := range map[string]string{
 		"a wrong accept": "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
@@ -353,20 +384,32 @@ func TestAnEngineThatDoesNotUpgradeIsRefused(t *testing.T) {
 		"a redirect": "HTTP/1.1 302 Found\r\nLocation: https://elsewhere.example\r\nSet-Cookie: s=guest\r\n" +
 			"Content-Length: 0\r\n\r\n",
 		// THE ACCEPT IT WAS ASKED FOR, on an answer that upgraded nothing.
-		"a 200 carrying the accept": "HTTP/1.1 200 OK\r\nUpgrade: websocket\r\n" +
-			"Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nContent-Length: 0\r\n\r\n",
+		"a 200 carrying the accept": "HTTP/1.1 200 OK\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" + accept + "\r\n",
+		"no connection upgrade":     "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n" + accept + "\r\n",
+		"two accepts": "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+			accept + accept + "\r\n",
+		"a body": "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" + accept +
+			"Content-Length: 5\r\n\r\nhello",
+		"an extension it was not offered": "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n" +
+			"Connection: Upgrade\r\n" + accept + "Sec-WebSocket-Extensions: permessage-deflate\r\n\r\n",
+		"HTTP/1.0": "HTTP/1.0 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" + accept +
+			"\r\n",
 		"silence": "",
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
 			cr := newCDPRig(t)
-			cr.srv.cdps.wait = 200 * time.Millisecond
+
+			// THE BOUND IS SHORT ONLY FOR SILENCE; an answer must be refused as it is read.
+			if answer == "" {
+				cr.srv.cdps.wait = 200 * time.Millisecond
+			}
 
 			conn, br := cr.dial(t, "s1", cdpHandshake...)
 
-			// A GUARD, so an edge that waits on a silent guest fails rather than hangs.
-			if err := conn.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+			// A GUARD, well inside the 15 s bound, so an edge that waits for it fails.
+			if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
 				t.Fatal(err)
 			}
 
@@ -375,8 +418,13 @@ func TestAnEngineThatDoesNotUpgradeIsRefused(t *testing.T) {
 				t.Fatalf("the guest read no handshake: %v", err)
 			}
 
+			wrote := make(chan error, 1)
+
 			if answer != "" {
-				go func() { _, _ = io.WriteString(guest, answer) }() //nolint:errcheck // the client's read says
+				go func() {
+					_, err := io.WriteString(guest, answer)
+					wrote <- err
+				}()
 			}
 
 			resp, err := http.ReadResponse(br, nil)
@@ -390,15 +438,152 @@ func TestAnEngineThatDoesNotUpgradeIsRefused(t *testing.T) {
 				t.Errorf("the edge answered %d %v, want its own 502", resp.StatusCode, resp.Header)
 			}
 
-			waitFor(t, func() bool { _, ended, aborted := cr.cdp.counts(); return ended == 1 && aborted >= 1 })
+			if answer != "" {
+				if err := <-wrote; err != nil {
+					t.Errorf("the edge did not read the guest's answer: %v", err)
+				}
+			}
 
-			cr.srv.cdps.mu.Lock()
-			held := cr.srv.cdps.byApp[appID]
-			cr.srv.cdps.mu.Unlock()
+			// GIVEN BACK ONCE THE HANDLER HAS FINISHED, which the places say.
+			waitFor(t, func() bool {
+				_, ended, aborted := cr.cdp.counts()
 
-			if held != 0 || len(cr.srv.cdps.slots) != 0 {
-				t.Errorf("a refused stream still holds %d places of its application's, %d of the edge's",
-					held, len(cr.srv.cdps.slots))
+				cr.srv.cdps.mu.Lock()
+				held := cr.srv.cdps.byApp[appID]
+				cr.srv.cdps.mu.Unlock()
+
+				return ended == 1 && aborted >= 1 && held == 0 && len(cr.srv.cdps.slots) == 0
+			})
+		})
+	}
+}
+
+// THE GUEST'S OWN PROXY'S ANSWER IS AN UPGRADE: Go's reverse proxy writes Chrome's 101
+// with Connection, the accept and Upgrade, in that order and that case (Go 1.26, measured
+// 2026-12-01), and the client is answered with the edge's 101.
+func TestTheGuestProxysAnswerIsAnUpgrade(t *testing.T) {
+	t.Parallel()
+
+	cr := newCDPRig(t)
+	conn, br := cr.dial(t, "s1", cdpHandshake...)
+
+	if err := conn.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	guest := cr.waitGuest(t)
+	if _, err := http.ReadRequest(bufio.NewReader(guest)); err != nil {
+		t.Fatalf("the guest read no handshake: %v", err)
+	}
+
+	go func() {
+		_, _ = io.WriteString(guest, "HTTP/1.1 101 WebSocket Protocol Handshake\r\nConnection: Upgrade\r\n"+ //nolint:errcheck // the client's read says
+			"Sec-Websocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nUpgrade: WebSocket\r\n\r\n")
+	}()
+
+	if status := statusOf(t, br); !strings.Contains(status, " 101 ") {
+		t.Errorf("the guest proxy's answer was answered %q, want 101", status)
+	}
+}
+
+// A CLIENT SPEAKS ONLY AFTER ITS UPGRADE IS ANSWERED: bytes it sent while the engine was
+// asked are refused, and the guest is sent nothing past its handshake.
+func TestAClientThatSpeaksBeforeItsUpgradeIsRefused(t *testing.T) {
+	t.Parallel()
+
+	cr := newCDPRig(t)
+	conn, br := cr.dial(t, "s1", cdpHandshake...)
+
+	if err := conn.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	guest := cr.waitGuest(t)
+	gr := bufio.NewReader(guest)
+
+	if _, err := http.ReadRequest(gr); err != nil {
+		t.Fatalf("the guest read no handshake: %v", err)
+	}
+
+	// SENT WHILE THE ENGINE IS ASKED, after the edge took the connection: on loopback a
+	// write returns once the edge's socket holds it, so it is there before the answer.
+	if _, err := io.WriteString(conn, "GET /smuggled HTTP/1.1\r\nHost: browser\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+
+	sent := make(chan []byte, 1)
+
+	go func() {
+		if _, err := io.WriteString(guest, anEngineAnswer+"\r\n"); err != nil {
+			sent <- nil
+
+			return
+		}
+
+		b, _ := io.ReadAll(gr) //nolint:errcheck // what it read is the assertion; a pipe's end is EOF
+		sent <- b
+	}()
+
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatalf("read the edge's answer: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Errorf("a client that spoke before its upgrade was answered %s, want 502", resp.Status)
+	}
+
+	select {
+	case b := <-sent:
+		if len(b) != 0 {
+			t.Errorf("the guest was sent %q past its handshake, want nothing", b)
+		}
+	case <-time.After(10 * time.Second):
+		t.Error("the guest's stream never ended")
+	}
+}
+
+// A STREAM THAT ENDS WITH ITS CLIENT IS CLOSED AS USUAL WHEN THE CLIENT CLOSED, and reset
+// when the client's connection failed: only an end, never a failure, lets the node deliver
+// what was queued.
+func TestAStreamEndsAsItsClientEnded(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		reset bool
+	}{"closed": {false}, "reset": {true}} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			cr := newCDPRig(t)
+			conn, _ := cr.upgraded(t)
+
+			if tc.reset {
+				tcp, ok := conn.(*net.TCPConn)
+				if !ok {
+					t.Fatalf("the client's connection is a %T", conn)
+				}
+
+				if err := tcp.SetLinger(0); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			if err := conn.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			waitFor(t, func() bool { _, ended, _ := cr.cdp.counts(); return ended == 1 })
+
+			_, _, aborted := cr.cdp.counts()
+			closed := cr.cdp.closes()
+
+			switch {
+			case tc.reset && (aborted == 0 || closed != 0):
+				t.Errorf("a reset client's stream was aborted %d and closed %d times, want aborted alone", aborted, closed)
+			case !tc.reset && (aborted != 0 || closed == 0):
+				t.Errorf("a closed client's stream was aborted %d and closed %d times, want closed alone", aborted, closed)
 			}
 		})
 	}

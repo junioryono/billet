@@ -266,44 +266,50 @@ func (e *edgeBrowserCDP) OpenCDP(ctx context.Context, g *webauth.Grant, id strin
 
 	abort := abortOf(stream)
 
-	// READ AGAIN ONCE IT OPENED, within the open's own bound: a release committed while the
-	// stream opened, which may take its whole bound, admits no stream.
-	again, err := e.a.BrowserSession(open, id)
-
-	switch {
-	case err != nil:
-		abort()
-
-		return nil, refuseCDPUnread
-	case again.ApplicationID != g.Principal.ApplicationID || again.ComputeID != cmp.ID ||
-		again.State != browser.StateRunning:
-		abort()
-
-		return nil, refuseCDPNotRunning
-	}
-
-	life, end := context.WithCancel(e.base)
-
 	// IN USE FROM ITS OPENING, and while it stays open: an open CDP stream is the
 	// session's activity, which its idle timeout runs from.
 	e.used(open, id)
 
+	// READ AGAIN ONCE IT OPENED AND ITS USE IS RECORDED, the last thing before it is handed
+	// over: a release committed while the stream opened, which may take its whole bound,
+	// or while its use was recorded, admits no stream.
+	again, err := e.a.BrowserSession(open, id)
+
+	var refused *api.Refusal
+
+	switch {
+	case errors.Is(err, alloc.ErrBrowserSessionNotFound):
+		refused = refuseCDPNotFound
+	case err != nil:
+		refused = refuseCDPUnread
+	case again.ApplicationID != g.Principal.ApplicationID:
+		refused = refuseCDPNotFound
+	case again.ComputeID != cmp.ID || again.State != browser.StateRunning:
+		refused = refuseCDPNotRunning
+	}
+
+	if refused != nil {
+		abort()
+
+		return nil, refused
+	}
+
+	life, end := context.WithCancel(e.base)
+
 	go e.watch(life, end, id) //nolint:contextcheck // the watch lives as long as the stream, under the edge's life, not the request's
 
-	return &edge.CDPStream{Stream: stream, Life: life, Abort: abort, End: func() { //nolint:contextcheck // the close's record outlives the request that opened the stream, under the edge's life
+	return &edge.CDPStream{Stream: stream, Life: life, Abort: abort, End: func() {
 		end()
 
 		// AND AT ITS CLOSE, so the idle timeout runs from the last use: within the edge's
-		// life and a bound of its own, since the request that opened it is ending.
-		closing, cancel := context.WithTimeout(e.base, cdpUseWait)
-		defer cancel()
-
-		e.used(closing, id)
+		// life, since the request that opened it is ending.
+		e.used(e.base, id)
 	}}, nil
 }
 
-// cdpUseWait bounds the record of a stream's last use, made as it closes.
-const cdpUseWait = 5 * time.Second
+// cdpLedgerWait bounds each of a stream's reads and writes of the ledger: well inside a
+// recheck, so a ledger that does not answer is a pass unread, never a pass that waits.
+const cdpLedgerWait = 4 * time.Second
 
 // cdpUnreadPasses is how many of the watch's reads in a row may fail before the stream
 // ends: a session nobody can read is one nobody can say still runs.
@@ -325,7 +331,14 @@ func (e *edgeBrowserCDP) watch(life context.Context, end func(), id string) {
 		case <-tick.C:
 		}
 
-		s, err := e.a.BrowserSession(life, id)
+		read, cancel := context.WithTimeout(life, cdpLedgerWait)
+		s, err := e.a.BrowserSession(read, id)
+
+		cancel()
+
+		if life.Err() != nil {
+			return
+		}
 
 		switch {
 		case errors.Is(err, alloc.ErrBrowserSessionNotFound), err == nil && s.State != browser.StateRunning:
@@ -349,10 +362,13 @@ func (e *edgeBrowserCDP) watch(life context.Context, end func(), id string) {
 	}
 }
 
-// used records that session id was used now; a record that fails is logged, and the
-// next one is a moment away.
+// used records that session id was used now, within cdpLedgerWait; a record that fails
+// is logged, and the next one is a moment away.
 func (e *edgeBrowserCDP) used(ctx context.Context, id string) {
-	if err := e.a.RecordBrowserActivity(ctx, id, time.Now()); err != nil && ctx.Err() == nil {
+	write, cancel := context.WithTimeout(ctx, cdpLedgerWait)
+	defer cancel()
+
+	if err := e.a.RecordBrowserActivity(write, id, time.Now()); err != nil && ctx.Err() == nil {
 		e.log.Warn("a browser session's use could not be recorded", "session", id, "error", err)
 	}
 }

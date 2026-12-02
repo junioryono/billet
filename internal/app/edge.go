@@ -124,8 +124,9 @@ func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, plan
 
 	// A BROWSER SESSION'S CDP where the API serves sessions (#1022): the same session, read
 	// again, on its node's relay channel.
+	var cdp *edgeBrowserCDP
 	if e.Applications != nil && cfg.Server.Browsers != nil {
-		cdp := &edgeBrowserCDP{a: a, base: ctx, every: cdpRecheck, log: log}
+		cdp = &edgeBrowserCDP{a: a, every: cdpRecheck, log: log}
 		if plane != nil {
 			cdp.plane = plane
 		}
@@ -152,6 +153,10 @@ func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, plan
 	// stopping rather than outliving the wait.
 	life, stop := context.WithCancel(ctx)
 	attach.base = life
+
+	if cdp != nil {
+		cdp.base = life
+	}
 
 	srv, err := edge.New(life, opts)
 	if err != nil {

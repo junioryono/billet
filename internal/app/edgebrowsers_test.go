@@ -92,7 +92,10 @@ type cdpLedgerFake struct {
 	mu      sync.Mutex
 	session browser.Session
 	unread  bool
+	stall   bool
 	uses    int
+	// onUse runs, under the fake's lock, as each use is recorded.
+	onUse func(*cdpLedgerFake)
 }
 
 func newCDPLedger() *cdpLedgerFake {
@@ -100,7 +103,18 @@ func newCDPLedger() *cdpLedgerFake {
 		State: browser.StateRunning}}
 }
 
-func (l *cdpLedgerFake) BrowserSession(_ context.Context, id string) (browser.Session, error) {
+func (l *cdpLedgerFake) BrowserSession(ctx context.Context, id string) (browser.Session, error) {
+	l.mu.Lock()
+	stall := l.stall
+	l.mu.Unlock()
+
+	// A LEDGER THAT DOES NOT ANSWER, until its caller stops waiting.
+	if stall {
+		<-ctx.Done()
+
+		return browser.Session{}, ctx.Err()
+	}
+
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
@@ -121,6 +135,10 @@ func (l *cdpLedgerFake) WorkspaceCompute(_ context.Context, id string) (workspac
 func (l *cdpLedgerFake) RecordBrowserActivity(context.Context, string, time.Time) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+
+	if l.onUse != nil {
+		l.onUse(l)
+	}
 
 	l.uses++
 
@@ -191,33 +209,61 @@ func applicationGrant(app string) *webauth.Grant {
 	return &webauth.Grant{Principal: webauth.Principal{Kind: webauth.KindApplication, ApplicationID: app}}
 }
 
-// A RELEASE COMMITTED WHILE A CDP STREAM OPENED ADMITS NO STREAM: the session is read
-// again once it opened, and the stream is reset as lost, so nothing queued reaches the
+// WHAT CHANGED WHILE A CDP STREAM OPENED, OR WHILE ITS USE WAS RECORDED, ADMITS NO
+// STREAM: the session is read last before the stream is handed over, answered as the
+// first read answers, and the stream is reset as lost, so nothing queued reaches the
 // browser.
-func TestAReleaseWhileACDPStreamOpensAdmitsNoStream(t *testing.T) {
+func TestWhatChangedWhileACDPStreamOpenedAdmitsNoStream(t *testing.T) {
 	t.Parallel()
 
-	l := newCDPLedger()
-	streams := &cdpStreamsFake{during: func() {
-		l.edit(func(l *cdpLedgerFake) { l.session.State = browser.StateReleasing })
-	}}
-	e := &edgeBrowserCDP{a: l, plane: streams, base: t.Context(), every: time.Minute,
-		log: slog.New(slog.DiscardHandler)}
+	for name, tc := range map[string]struct {
+		change func(*cdpLedgerFake)
+		want   *api.Refusal
+	}{
+		"released":          {func(l *cdpLedgerFake) { l.session.State = browser.StateReleasing }, refuseCDPNotRunning},
+		"moved":             {func(l *cdpLedgerFake) { l.session.ComputeID = "c2" }, refuseCDPNotRunning},
+		"another's":         {func(l *cdpLedgerFake) { l.session.ApplicationID = "app2" }, refuseCDPNotFound},
+		"gone":              {func(l *cdpLedgerFake) { l.session.ID = "s9" }, refuseCDPNotFound},
+		"could not be read": {func(l *cdpLedgerFake) { l.unread = true }, refuseCDPUnread},
+	} {
+		for _, when := range []string{"while it opened", "while its use was recorded"} {
+			t.Run(name+" "+when, func(t *testing.T) {
+				t.Parallel()
 
-	st, refused := e.OpenCDP(t.Context(), applicationGrant("app1"), "s1")
-	if st != nil || refused != refuseCDPNotRunning {
-		t.Fatalf("a stream opened across a release = %v, %v; want refused as not running", st, refused)
-	}
+				l := newCDPLedger()
+				streams := &cdpStreamsFake{}
 
-	streams.mu.Lock()
-	defer streams.mu.Unlock()
+				if when == "while it opened" {
+					streams.during = func() { l.edit(tc.change) }
+				} else {
+					l.onUse = func(l *cdpLedgerFake) {
+						tc.change(l)
+						l.onUse = nil
+					}
+				}
 
-	if len(streams.streams) != 1 {
-		t.Fatalf("%d streams were opened", len(streams.streams))
-	}
+				e := &edgeBrowserCDP{a: l, plane: streams, base: t.Context(), every: time.Minute,
+					log: slog.New(slog.DiscardHandler)}
 
-	if got := streams.streams[0]; len(got.resets) != 1 || got.resets[0] != mux.ResetLost || got.closed {
-		t.Errorf("the stream was reset %v and closed %v, want reset as lost and never closed", got.resets, got.closed)
+				st, refused := e.OpenCDP(t.Context(), applicationGrant("app1"), "s1")
+				if st != nil || refused != tc.want {
+					t.Fatalf("a stream opened as its session changed = %v, %v; want %v", st, refused, tc.want)
+				}
+
+				streams.mu.Lock()
+				defer streams.mu.Unlock()
+
+				if len(streams.streams) != 1 {
+					t.Fatalf("%d streams were opened", len(streams.streams))
+				}
+
+				got := streams.streams[0]
+				if len(got.resets) != 1 || got.resets[0] != mux.ResetLost || got.closed {
+					t.Errorf("the stream was reset %v and closed %v, want reset as lost and never closed",
+						got.resets, got.closed)
+				}
+			})
+		}
 	}
 }
 
@@ -259,46 +305,57 @@ func TestANodesCDPRefusalsAreBilletsWords(t *testing.T) {
 }
 
 // AN OPEN STREAM'S SESSION THAT CANNOT BE READ ENDS IT after cdpUnreadPasses reads in a
-// row, and not before; while it reads, the stream's use is recorded each time.
+// row, and not before, whether each read fails or the ledger does not answer it; while it
+// reads, the stream's use is recorded each time.
 func TestACDPStreamWhoseSessionCannotBeReadEnds(t *testing.T) {
 	t.Parallel()
 
-	synctest.Test(t, func(t *testing.T) {
-		l := newCDPLedger()
-		e := &edgeBrowserCDP{a: l, plane: &cdpStreamsFake{}, base: t.Context(), every: cdpRecheck,
-			log: slog.New(slog.DiscardHandler)}
+	for name, unread := range map[string]func(*cdpLedgerFake){
+		"failed":     func(l *cdpLedgerFake) { l.unread = true },
+		"unanswered": func(l *cdpLedgerFake) { l.stall = true },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-		st, refused := e.OpenCDP(t.Context(), applicationGrant("app1"), "s1")
-		if refused != nil {
-			t.Fatalf("OpenCDP: %v", refused)
-		}
-		defer st.End()
+			synctest.Test(t, func(t *testing.T) {
+				l := newCDPLedger()
+				e := &edgeBrowserCDP{a: l, plane: &cdpStreamsFake{}, base: t.Context(), every: cdpRecheck,
+					log: slog.New(slog.DiscardHandler)}
 
-		time.Sleep(2*cdpRecheck + time.Second)
-		synctest.Wait()
+				st, refused := e.OpenCDP(t.Context(), applicationGrant("app1"), "s1")
+				if refused != nil {
+					t.Fatalf("OpenCDP: %v", refused)
+				}
+				defer st.End()
 
-		l.edit(func(l *cdpLedgerFake) {
-			if l.uses != 3 {
-				t.Errorf("a stream open for two rechecks recorded %d uses, want its opening's and two", l.uses)
-			}
+				time.Sleep(2*cdpRecheck + time.Second)
+				synctest.Wait()
 
-			l.unread = true
+				l.edit(func(l *cdpLedgerFake) {
+					if l.uses != 3 {
+						t.Errorf("a stream open for two rechecks recorded %d uses, want its opening's and two", l.uses)
+					}
+
+					unread(l)
+				})
+
+				// EACH PASS COUNTS ONCE ITS READ ENDS, at most cdpLedgerWait after its tick.
+				time.Sleep((cdpUnreadPasses-1)*cdpRecheck + cdpLedgerWait)
+				synctest.Wait()
+
+				if st.Life.Err() != nil {
+					t.Fatalf("a stream ended after %d unread passes, before %d", cdpUnreadPasses-1, cdpUnreadPasses)
+				}
+
+				time.Sleep(cdpRecheck)
+				synctest.Wait()
+
+				if st.Life.Err() == nil {
+					t.Errorf("a stream whose session went unread %d times in a row is still open", cdpUnreadPasses)
+				}
+			})
 		})
-
-		time.Sleep((cdpUnreadPasses - 1) * cdpRecheck)
-		synctest.Wait()
-
-		if st.Life.Err() != nil {
-			t.Fatalf("a stream ended after %d unread passes, before %d", cdpUnreadPasses-1, cdpUnreadPasses)
-		}
-
-		time.Sleep(cdpRecheck)
-		synctest.Wait()
-
-		if st.Life.Err() == nil {
-			t.Errorf("a stream whose session went unread %d times in a row is still open", cdpUnreadPasses)
-		}
-	})
+	}
 }
 
 // A STREAM IN USE KEEPS ITS SESSION FROM EVER BEING IDLE: its use is recorded at least
