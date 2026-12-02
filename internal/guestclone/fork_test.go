@@ -278,6 +278,28 @@ func TestARepositoryAsGitLeavesOneInUseIsForked(t *testing.T) {
 		t.Fatal("the rebase did not stop at its conflict, so this proves nothing of one in progress")
 	}
 
+	if _, err := os.Stat(filepath.Join(view, ".git", "REBASE_HEAD")); err != nil {
+		t.Fatalf("the rebase did not stop part way, so this proves nothing of one in progress: %v", err)
+	}
+
+	// WHAT ANOTHER GIT LEFT AT THE VIEW'S MOMENT: its locks, held by no process in the fork,
+	// a hook that is a link, which git is never let run, and the empty directory of
+	// remotes an old init makes.
+	locks := []string{"config.lock", "HEAD.lock", "index.lock", "refs/heads/main.lock"}
+	for _, lock := range locks {
+		if err := os.WriteFile(filepath.Join(view, ".git", lock), []byte("half written\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := os.Symlink("../../bin/run", filepath.Join(view, ".git", "hooks", "pre-commit")); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.MkdirAll(filepath.Join(view, ".git", "branches"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
 	head := gitIn(t, view, "rev-parse", "HEAD")
 	dir := checkout(t)
 
@@ -288,6 +310,20 @@ func TestARepositoryAsGitLeavesOneInUseIsForked(t *testing.T) {
 
 	if got := readGit(t, dir, "stash", "list"); !strings.Contains(got, "kept aside") {
 		t.Errorf("the copy's stash is %q, want the source's", got)
+	}
+
+	if _, err := os.Stat(filepath.Join(dir, ".git", "REBASE_HEAD")); err != nil {
+		t.Errorf("the copy lost the rebase in progress: %v", err)
+	}
+
+	for _, lock := range locks {
+		if _, err := os.Lstat(filepath.Join(dir, ".git", lock)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("the copy carried %s: %v", lock, err)
+		}
+	}
+
+	if target, err := os.Readlink(filepath.Join(dir, ".git", "hooks", "pre-commit")); err != nil || target != "../../bin/run" {
+		t.Errorf("the hook that is a link was copied as %q, %v, want its text", target, err)
 	}
 }
 
@@ -481,6 +517,26 @@ func TestAViewAForkCannotBeMadeFromIsRefusedAndLeavesNothing(t *testing.T) {
 				if err := os.MkdirAll(filepath.Join(view, stagingName, name), 0o755); err != nil {
 					t.Fatal(err)
 				}
+			}
+		}, want: ViewUnsafe},
+		"a remote defined the old way": {spoil: func(t *testing.T, view string) {
+			t.Helper()
+
+			remotes := filepath.Join(view, ".git", "remotes")
+			if err := os.MkdirAll(remotes, 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := os.WriteFile(filepath.Join(remotes, "upstream"),
+				[]byte("URL: https://github.com/acme/api.git\nPush: refs/heads/main:refs/heads/main\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}, want: ViewUnsafe},
+		"a link in the repository's own directory": {spoil: func(t *testing.T, view string) {
+			t.Helper()
+
+			if err := os.Symlink("/etc/passwd", filepath.Join(view, ".git", "info", "exclude-elsewhere")); err != nil {
+				t.Fatal(err)
 			}
 		}, want: ViewUnsafe},
 		"a hook configured by name": {spoil: func(t *testing.T, view string) {

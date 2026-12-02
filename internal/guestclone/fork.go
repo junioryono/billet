@@ -7,6 +7,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 
@@ -53,6 +54,11 @@ var errViewRead = errors.New("guestclone: the view could not be read")
 // is it moved into place, .git last.
 func Fork(ctx context.Context, req ForkRequest, view, checkout string, opts Options) Outcome {
 	if err := req.Check(); err != nil {
+		return Outcome{State: Refused, Reason: Failed}
+	}
+
+	// AN ABSOLUTE CHECKOUT, since git reads its configuration from the root.
+	if !filepath.IsAbs(checkout) {
 		return Outcome{State: Refused, Reason: Failed}
 	}
 
@@ -213,12 +219,18 @@ func Fork(ctx context.Context, req ForkRequest, view, checkout string, opts Opti
 			return refuse(Failed)
 		}
 
-		switch risky, err := r.quietOutput(ctx, "/", "--no-pager", "config", "--file", path, "--no-includes",
-			"--name-only", "--get-regexp", unsafeConfig); {
-		case err == nil && risky != "":
-			return refuse(ViewUnsafe)
-		case err != nil && exitCode(err) != 1:
+		// EVERY KEY, READ WHOLE OR NOT AT ALL: a file git could not read answers as no match
+		// would to a query, so the keys are listed and matched here (git 2.43, measured).
+		keys, err := r.quietOutput(ctx, "/", "--no-pager", "config", "--file", path, "--no-includes", "--null",
+			"--name-only", "--list")
+		if err != nil {
 			return refuse(Failed)
+		}
+
+		for key := range strings.SplitSeq(keys, "\x00") {
+			if unsafeConfig.MatchString(key) {
+				return refuse(ViewUnsafe)
+			}
 		}
 	}
 
@@ -275,7 +287,7 @@ func Fork(ctx context.Context, req ForkRequest, view, checkout string, opts Opti
 
 // unsafeConfig is the configuration a fork's repository is refused for holding, as git
 // names its keys: what would have git open a file the copy does not hold, or run anything.
-const unsafeConfig = `^(include\..*|includeif\..*|hook\..*|fsck\.skiplist)$`
+var unsafeConfig = regexp.MustCompile(`^(include\..*|includeif\..*|hook\..*|fsck\.skiplist)$`)
 
 // promised reports whether the repository in dir promises objects it does not hold: a
 // partial clone's extension or a remote's filter, whatever their values, or a remote's
@@ -392,8 +404,10 @@ type copier struct {
 	uid, gid int
 	// dev is the view's filesystem, the one entries are copied from.
 	dev uint64
-	// inGit is a copy within the repository's own directory, where no link is carried.
-	inGit bool
+	// inGit is a copy within the repository's own directory, where no link is carried but
+	// a hook's (inHooks, which git is never let run); gitTop is the repository's directory
+	// itself.
+	inGit, gitTop, inHooks bool
 }
 
 // tree copies every entry of src into dst, descending at most maxForkDepth: at the
@@ -444,8 +458,23 @@ func (c copier) tree(ctx context.Context, src, dst, depth int, top bool) error {
 		// WITHIN THE REPOSITORY'S OWN DIRECTORY NO LINK IS CARRIED: git opens what it names
 		// there by pathname, and appends to a reflog it names wherever it leads.
 		within := c
-		if top && name == ".git" {
-			within.inGit = true
+
+		switch {
+		case top && name == ".git":
+			within.inGit, within.gitTop = true, true
+		case c.gitTop:
+			within.gitTop = false
+			within.inHooks = name == "hooks"
+
+			// A REMOTE DEFINED THE OLD WAY, in a file of its own, may map a push to the
+			// source's branch that no configuration key the fork removes holds.
+			if name == "remotes" || name == "branches" {
+				if err := emptyDir(ctx, src, name); err != nil {
+					return fmt.Errorf("%w: %w", errViewUnsafe, err)
+				}
+
+				continue
+			}
 		}
 
 		if err := within.entry(ctx, src, dst, name, depth); err != nil {
@@ -499,13 +528,19 @@ func (c copier) entry(ctx context.Context, src, dst int, name string, depth int)
 		// ITS MODE AND TIMES ONCE IT IS FULL, since every entry made in it moves its time.
 		return c.settle(dst, name, mode, times, true)
 	case unix.S_IFREG:
+		// A LOCK ANOTHER PROCESS HELD AT THE VIEW'S MOMENT is no one's in the fork, and its
+		// transaction did not happen: what it would have replaced is still there.
+		if c.inGit && strings.HasSuffix(name, ".lock") {
+			return nil
+		}
+
 		if err := c.file(ctx, src, dst, name, &st); err != nil {
 			return err
 		}
 
 		return c.settle(dst, name, mode, times, true)
 	case unix.S_IFLNK:
-		if c.inGit {
+		if c.inGit && !c.inHooks {
 			return fmt.Errorf("%w: a link in the repository's own directory", errViewUnsafe)
 		}
 
