@@ -309,3 +309,26 @@ func TestNothingRendersTheCallersSecret(t *testing.T) {
 		}
 	}
 }
+
+// A LISTING THAT SAYS NOTHING IS NOT AN EMPTY ONE, and one naming another file system's
+// access point is refused.
+func TestAListingWithoutItsListIsRefused(t *testing.T) {
+	t.Parallel()
+
+	for name, body := range map[string]string{
+		"no list":               `{}`,
+		"a null list":           `{"AccessPoints":null}`,
+		"another file system's": `{"AccessPoints":[` + strings.Replace(describedPoint, testFS, "fs-11111111111111111", 1) + `]}`,
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, body)
+		}))
+
+		_, err := newTestClient(srv).AccessPoints(t.Context(), testFS)
+		srv.Close()
+
+		if err == nil {
+			t.Errorf("%s: a listing was answered", name)
+		}
+	}
+}

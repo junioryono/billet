@@ -175,7 +175,7 @@ func (c *Client) Whoami(ctx context.Context) (Identity, error) {
 		// know which. The body of an STS error carries no secret; the REQUEST
 		// carries the signature, and that is not rendered.
 		return Identity{}, fmt.Errorf("awssts: GetCallerIdentity: %s: %s",
-			resp.Status, strings.TrimSpace(string(payload)))
+			statusText(resp.StatusCode), strings.TrimSpace(string(payload)))
 	}
 
 	var doc struct {
@@ -281,7 +281,7 @@ func (c *Client) assume(ctx context.Context, roleARN, sessionName, externalID, p
 	if resp.StatusCode != http.StatusOK {
 		// RID OF THE CALLER'S OWN CREDENTIAL, which whatever answered could have echoed.
 		return awssig.Credentials{}, time.Time{}, fmt.Errorf("awssts: AssumeRole: %s: %s",
-			resp.Status, strings.TrimSpace(string(scrub(payload, creds))))
+			statusText(resp.StatusCode), strings.TrimSpace(string(scrub(payload, creds))))
 	}
 
 	var doc struct {
@@ -327,4 +327,10 @@ func scrub(body []byte, creds awssig.Credentials) []byte {
 	}
 
 	return body
+}
+
+// statusText is a status as billet names it, never the reason phrase whatever answered
+// wrote, which could carry anything it echoed.
+func statusText(code int) string {
+	return strconv.Itoa(code) + " " + http.StatusText(code)
 }

@@ -161,7 +161,9 @@ type Controller struct {
 	// homeStartSpent is the wall-clock time this pass's starts have spent making homes, and
 	// startHomes the home made for each start not yet answered.
 	homeStartSpent time.Duration
+	homeRenewSpent time.Duration
 	startHomes     map[string]startHomeMade
+	startHomeRetry map[string]startRetry
 }
 
 // Option configures a Controller.
@@ -219,9 +221,10 @@ func New(a *alloc.Allocator, wire Wire, cfg *config.WorkspacesConfig, deployment
 		Requests: &Requests{alloc: a, cfg: cfg}, wire: wire, deployment: deployment, log: log, now: time.Now,
 		every: 5 * time.Second, sweepEvery: 10 * time.Minute,
 		findEvery: 30 * time.Second, absenceGrace: 2 * time.Minute,
-		tokens:     map[string]*computeTokens{},
-		homesState: map[string]*computeHome{},
-		startHomes: map[string]startHomeMade{},
+		tokens:         map[string]*computeTokens{},
+		homesState:     map[string]*computeHome{},
+		startHomes:     map[string]startHomeMade{},
+		startHomeRetry: map[string]startRetry{},
 	}
 
 	for _, opt := range opts {
@@ -623,7 +626,8 @@ func (c *Controller) LogValue() slog.Value {
 // Pass carries every workspace and golden one step further, and answers every
 // failure it met.
 func (c *Controller) Pass(ctx context.Context) error {
-	c.startMints, c.renewSpent, c.revokesLeft, c.homeStartSpent = 0, 0, tokenRevokesAPass, 0
+	c.startMints, c.renewSpent, c.revokesLeft = 0, 0, tokenRevokesAPass
+	c.homeStartSpent, c.homeRenewSpent = 0, 0
 
 	// GOLDENS FIRST, so a golden published in this pass has its hosts' fingerprints
 	// asked in this pass too, and a workspace can be created from it at once.

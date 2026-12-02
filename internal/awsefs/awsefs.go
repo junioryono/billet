@@ -269,15 +269,16 @@ func (c *Client) once(ctx context.Context, method, target string, payload []byte
 	// answered could have echoed back from the request: in its bytes, and again once
 	// decoded, since JSON may spell a token's '/' or '+' escaped.
 	apiErr := decodeError(resp.StatusCode, ScrubCredentials(answer, creds))
-	apiErr.Code = string(ScrubCredentials([]byte(apiErr.Code), creds))
-	apiErr.Message = string(ScrubCredentials([]byte(apiErr.Message), creds))
+	apiErr.Code = bounded(string(ScrubCredentials([]byte(apiErr.Code), creds)), 64)
+	apiErr.Message = bounded(string(ScrubCredentials([]byte(apiErr.Message), creds)), 512)
 
 	return resp.StatusCode, nil, apiErr, nil
 }
 
-// decodeError reads EFS's refusal: {"ErrorCode", "Message"} in its body, or the
-// x-amzn-ErrorType header's code when the body has none. A code or message longer than
-// a refusal's is cut, since whatever answered wrote it.
+// decodeError reads EFS's refusal: {"ErrorCode", "Message"} in its body. Its caller scrubs
+// the code and the message of the caller's credential and then cuts each to a refusal's
+// length, since whatever answered wrote them: cut first, a token across the cut would
+// leave a prefix no scrub matches.
 func decodeError(status int, body []byte) *APIError {
 	var doc struct {
 		ErrorCode     string `json:"ErrorCode"`
@@ -294,8 +295,6 @@ func decodeError(status int, body []byte) *APIError {
 	if e.Code == "" {
 		e.Code = "Unknown"
 	}
-
-	e.Code, e.Message = bounded(e.Code, 64), bounded(e.Message, 512)
 
 	return e
 }
@@ -451,14 +450,26 @@ func (c *Client) AccessPoints(ctx context.Context, fileSystem string) ([]efshome
 		}
 
 		var out struct {
-			AccessPoints []accessPoint `json:"AccessPoints"`
-			NextToken    string        `json:"NextToken"`
+			AccessPoints *[]accessPoint `json:"AccessPoints"`
+			NextToken    string         `json:"NextToken"`
 		}
 		if err := c.call(ctx, http.MethodGet, "/access-points", q, nil, &out); err != nil {
 			return nil, err
 		}
 
-		for _, ap := range out.AccessPoints {
+		// A PAGE WITHOUT ITS LIST IS NOT AN EMPTY ONE: a listing that says nothing is
+		// could-not-tell, since what it decides (which uids EFS already forces) is
+		// decided wrongly by an empty one.
+		if out.AccessPoints == nil {
+			return nil, fmt.Errorf("awsefs: a page of %s's access points carried no list", fileSystem)
+		}
+
+		for _, ap := range *out.AccessPoints {
+			if ap.FileSystemID != fileSystem || ap.AccessPointID == "" {
+				return nil, fmt.Errorf("awsefs: a page of %s's access points named one of another file system",
+					fileSystem)
+			}
+
 			all = append(all, ap.words())
 		}
 

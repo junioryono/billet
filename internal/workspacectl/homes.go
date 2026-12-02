@@ -82,6 +82,10 @@ const (
 	// stalls never holds a running guest's renewal past its credential's hour.
 	homeRenewBudget = 2 * time.Minute
 	homeStartBudget = 2 * time.Minute
+	// homeStartCache is how long a home made for a start that was not answered is sent
+	// again rather than made again: short, so a file system whose policy was removed
+	// meanwhile is proved again before long.
+	homeStartCache = 2 * time.Minute
 )
 
 // computeHome is what this process knows of one workspace compute's home: when it was
@@ -147,21 +151,27 @@ func (c *Controller) startHome(ctx context.Context, ws workspace.Workspace, cmp 
 		return nil, time.Time{}, false, nil
 	}
 
+	made := c.now()
+
+	// A HOME MADE FOR THIS START A MOMENT AGO IS SENT AGAIN, as a token is, so a start that
+	// keeps going undelivered does not mint every pass; and it spends nothing of the pass.
+	if cached, ok := c.startHomes[cmp.ID]; ok && c.homes.RenewAfter() > 0 &&
+		made.Before(cached.made.Add(min(homeStartCache, c.homes.RenewAfter()/2))) {
+		home := cached.home
+
+		return &nodeapi.WorkspaceDelivery{Kind: nodeapi.DeliveryHome, Home: &home}, cached.made, true, nil
+	}
+
+	// A START WHOSE HOME FAILED WAITS ITS TURN, so two that stall cannot spend every pass's
+	// allowance before the starts behind them.
+	if until, ok := c.startHomeRetry[cmp.ID]; ok && made.Before(until.at) {
+		return nil, time.Time{}, false, nil
+	}
+
 	// A PASS THAT HAS WAITED ITS WHOLE ALLOWANCE ON STARTS' HOMES MAKES NO MORE: this start
 	// waits for the next pass, and the renewals after it run on time.
 	if c.homeStartSpent >= homeStartBudget {
 		return nil, time.Time{}, false, nil
-	}
-
-	made := c.now()
-
-	// A HOME MADE FOR THIS START AND NOT YET HALF ITS RENEWAL OLD IS SENT AGAIN, as a token
-	// is, so a start that keeps going undelivered does not mint every pass.
-	if cached, ok := c.startHomes[cmp.ID]; ok && c.homes.RenewAfter() > 0 &&
-		made.Before(cached.made.Add(c.homes.RenewAfter()/2)) {
-		home := cached.home
-
-		return &nodeapi.WorkspaceDelivery{Kind: nodeapi.DeliveryHome, Home: &home}, cached.made, true, nil
 	}
 
 	makeCtx, cancel := context.WithTimeout(ctx, min(homeMakeBound, homeStartBudget-c.homeStartSpent))
@@ -178,14 +188,28 @@ func (c *Controller) startHome(ctx context.Context, ws workspace.Workspace, cmp 
 		c.log.Warn("a workspace's home could not be made, so its start waits", "workspace", ws.ID,
 			"compute", cmp.ID, "error", err)
 
+		retry := c.startHomeRetry[cmp.ID]
+		retry.failures++
+		retry.at = c.now().Add(min(homeRetry<<min(retry.failures-1, 4), homeRetryMax))
+		c.startHomeRetry[cmp.ID] = retry
+
 		return nil, time.Time{}, false, nil
 	}
+
+	delete(c.startHomeRetry, cmp.ID)
 
 	if c.homes.RenewAfter() > 0 {
 		c.startHomes[cmp.ID] = startHomeMade{home: home, made: made}
 	}
 
 	return &nodeapi.WorkspaceDelivery{Kind: nodeapi.DeliveryHome, Home: &home}, made, true, nil
+}
+
+// startRetry is when a start whose home failed is asked again, and how many failed in a
+// row.
+type startRetry struct {
+	at       time.Time
+	failures int
 }
 
 // startHomeMade is a home made for a compute's start, kept until the start is answered.
@@ -262,19 +286,25 @@ func (c *Controller) renewHomes(ctx context.Context) error {
 		}
 	}
 
+	for id := range c.startHomeRetry {
+		if !ids[id] {
+			delete(c.startHomeRetry, id)
+		}
+	}
+
 	if len(running) == 0 {
 		return nil
 	}
 
-	var (
-		errs  []error
-		spent time.Duration
-	)
+	var errs []error
 
 	first := c.homesNext % len(running)
 
 	for i := range running {
-		if spent > homeRenewBudget {
+		// ONE ALLOWANCE A PASS, shared by both of its sweeps, and each call bounded by what
+		// is left of it.
+		left := homeRenewBudget - c.homeRenewSpent
+		if left <= 0 {
 			c.homesNext = (first + i) % len(running)
 
 			break
@@ -282,8 +312,12 @@ func (c *Controller) renewHomes(ctx context.Context) error {
 
 		cmp := running[(first+i)%len(running)]
 		began := time.Now()
-		err := c.renewHome(ctx, cmp)
-		spent += time.Since(began)
+		bounded, cancel := context.WithTimeout(ctx, left)
+		err := c.renewHome(bounded, cmp)
+
+		cancel()
+
+		c.homeRenewSpent += time.Since(began)
 
 		if err != nil {
 			errs = append(errs, fmt.Errorf("compute %s: %w", cmp.ID, err))

@@ -68,9 +68,11 @@ type EFSHomes struct {
 	// and poll how often it is asked.
 	settle, poll time.Duration
 
-	// mu guards the file system's proof, which concurrent starts share.
-	mu     sync.Mutex
-	proved efsProof
+	// mu guards the file system's proof, which concurrent starts share, and missing: when
+	// each access point a token named was first not found.
+	mu      sync.Mutex
+	proved  efsProof
+	missing map[string]time.Time
 }
 
 // efsProof is the file system as last proved: its ARN and its usable mount targets.
@@ -135,6 +137,12 @@ func (h *EFSHomes) Home(ctx context.Context, ws workspace.Workspace, _ workspace
 		return nodeapi.HomeDelivery{}, fmt.Errorf("%w: %w", workspacectl.ErrHomeRefused, err)
 	}
 
+	// AGAIN JUST BEFORE THE MINT: the proof may have outlived its life while the access
+	// point was made or proved.
+	if fs, err = h.proveFileSystem(ctx); err != nil {
+		return nodeapi.HomeDelivery{}, err
+	}
+
 	cred, err := efshome.Mint(ctx, h.sts, efshome.MintRequest{RoleARN: h.cfg.ClientRoleARN, AccessPointARN: ap.ARN,
 		FileSystemARN: fs.arn, SessionName: session, Now: h.now()})
 	if err != nil {
@@ -186,6 +194,9 @@ func (h *EFSHomes) proveFileSystem(ctx context.Context) (efsProof, error) {
 
 	h.proved = efsProof{}
 
+	// STAMPED WHEN IT IS OBSERVED, before the reads, so its life counts from what EFS said.
+	observed := h.now()
+
 	fs, err := h.efs.DescribeFileSystem(ctx, h.cfg.FileSystemID)
 	if err != nil {
 		return efsProof{}, fmt.Errorf("app: could not read %s: %w", h.cfg.FileSystemID, err)
@@ -207,7 +218,7 @@ func (h *EFSHomes) proveFileSystem(ctx context.Context) (efsProof, error) {
 		return efsProof{}, fmt.Errorf("app: %s has no available mount target with an IPv4 address", h.cfg.FileSystemID)
 	}
 
-	h.proved = efsProof{arn: fs.ARN, targets: targets, at: h.now()}
+	h.proved = efsProof{arn: fs.ARN, targets: targets, at: observed}
 
 	return h.proved, nil
 }
@@ -315,6 +326,13 @@ func (h *EFSHomes) Ensure(ctx context.Context, owner agentauth.Owner) (alloc.EFS
 		// REMOVED OUTSIDE BILLET: made again below, and recorded over the old one.
 	}
 
+	// NO OTHER ACCESS POINT ON THIS FILE SYSTEM FORCES THE OWNER'S UID: one given on another
+	// file system, or before a ledger was restored, may be forced here by an access point
+	// that is not theirs, and two owners would share one identity.
+	if err := h.uidFreeHere(ctx, owner, uid); err != nil {
+		return alloc.EFSHomeAccessPoint{}, 0, err
+	}
+
 	ap, err := h.create(ctx, owner, spec)
 	if err != nil {
 		return alloc.EFSHomeAccessPoint{}, 0, err
@@ -372,6 +390,25 @@ func (h *EFSHomes) uid(ctx context.Context, owner agentauth.Owner) (int64, error
 	return uid, nil
 }
 
+// uidFreeHere refuses an owner's uid that an access point on the file system not made
+// under one of the owner's own tokens forces.
+func (h *EFSHomes) uidFreeHere(ctx context.Context, owner agentauth.Owner, uid int64) error {
+	aps, err := h.efs.AccessPoints(ctx, h.cfg.FileSystemID)
+	if err != nil {
+		return fmt.Errorf("app: list %s's access points before making owner %s's: %w", h.cfg.FileSystemID, owner, err)
+	}
+
+	for _, ap := range aps {
+		if ap.PosixUser != nil && ap.PosixUser.UID == uid &&
+			!efshome.TokenOwnedBy(ap.ClientToken, h.deployment, h.cfg.FileSystemID, owner) {
+			return fmt.Errorf("%w: access point %s on %s already forces owner %s's uid %d, and is not theirs",
+				workspacectl.ErrHomeRefused, ap.ID, h.cfg.FileSystemID, owner, uid)
+		}
+	}
+
+	return nil
+}
+
 // prove holds an access point EFS described to owner's spec: a state that passes is
 // could-not-tell, and anything else not the spec refuses the home.
 func (h *EFSHomes) prove(spec efshome.Spec, ap efshome.AccessPoint, owner agentauth.Owner) error {
@@ -403,6 +440,8 @@ func (h *EFSHomes) create(ctx context.Context, owner agentauth.Owner, spec efsho
 
 		var api *awsefs.APIError
 
+		fresh := err == nil
+
 		switch {
 		case errors.As(err, &api) && api.Code == awsefs.ErrAccessPointLimit.Code:
 			return efshome.AccessPoint{}, fmt.Errorf("%w: %s holds as many access points as EFS allows, one an "+
@@ -424,9 +463,14 @@ func (h *EFSHomes) create(ctx context.Context, owner agentauth.Owner, spec efsho
 		ap, err := h.efs.DescribeAccessPoint(ctx, made.ID)
 
 		switch {
+		case errors.Is(err, awsefs.ErrAccessPointNotFound) && (fresh || !h.goneLongEnough(made.ID)):
+			// JUST MADE, OR NAMED AND NOT YET LONG GONE: not yet visible is not removed, and a
+			// generation made past it would be a second access point forcing the owner's uid.
+			return efshome.AccessPoint{}, fmt.Errorf("app: access point %s of owner %s is not found yet, and is "+
+				"asked again", made.ID, owner)
 		case errors.Is(err, awsefs.ErrAccessPointNotFound):
-			// A TOKEN EFS STILL BINDS TO AN ACCESS POINT REMOVED SINCE: the next generation
-			// makes the home again.
+			// A TOKEN EFS STILL BINDS TO AN ACCESS POINT REMOVED SINCE, gone for longer than any
+			// lag: the next generation makes the home again.
 			continue
 		case err != nil:
 			return efshome.AccessPoint{}, err
@@ -437,6 +481,30 @@ func (h *EFSHomes) create(ctx context.Context, owner agentauth.Owner, spec efsho
 
 	return efshome.AccessPoint{}, fmt.Errorf("%w: every one of owner %s's %d client tokens names an access point "+
 		"removed outside billet", workspacectl.ErrHomeRefused, owner, efshome.MaxTokenGenerations+1)
+}
+
+// goneSettle is how long an access point a token names must have been not found before
+// the token is taken as one EFS binds to a removed access point.
+const goneSettle = 5 * time.Minute
+
+// goneLongEnough reports whether id has been not found for goneSettle, remembering when it
+// first was.
+func (h *EFSHomes) goneLongEnough(id string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	if h.missing == nil {
+		h.missing = map[string]time.Time{}
+	}
+
+	first, seen := h.missing[id]
+	if !seen {
+		h.missing[id] = h.now()
+
+		return false
+	}
+
+	return !h.now().Before(first.Add(goneSettle))
 }
 
 // settled waits for an access point made under token to become available, and proves it.

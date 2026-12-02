@@ -1574,7 +1574,7 @@ func (p *Plane) register(
 		// A WORKSPACE NEVER RUNS WITHOUT ITS OWNER'S HOME (#513): on a deployment whose
 		// workspaces have homes, a node that does not list its backend runs none, so
 		// placement never picks it. A browser session has no home and is unchanged.
-		if p.homes != "" && !capability.ServesHome(p.homes) {
+		if p.homes != "" && (!capability.ServesHome(p.homes) || req.Incarnation == "") {
 			if reg.RunsWorkspaces {
 				p.log.Warn("a node that runs workspaces attaches no home of this deployment's backend, so it "+
 					"is placed none", "node", req.Node, "homes", p.homes)
@@ -1721,12 +1721,17 @@ func (p *Plane) register(
 	}
 	n.provider = req.Provider
 	n.guestOS = req.GuestOS
-	// EVERY REGISTRATION SAYS IT AGAIN, and one that lists none clears it, so a process
-	// that stopped attaching a backend is sent no home.
-	n.homes = nil
+	// WHAT A NAMED PROCESS ATTACHES, said by that process: a registration claiming no
+	// incarnation keeps the name's process and so does not replace what it attaches, and
+	// one below the homes' wire clears it, the direction that refuses rather than sends.
+	if req.Incarnation != "" || negotiated < nodeapi.VersionHomes {
+		n.homes = nil
 
-	for _, h := range negotiatedWorkspaces(req.Workspaces, negotiated).Homes {
-		n.homes = append(n.homes, h.Kind)
+		if req.Incarnation != "" {
+			for _, h := range negotiatedWorkspaces(req.Workspaces, negotiated).Homes {
+				n.homes = append(n.homes, h.Kind)
+			}
+		}
 	}
 	if p.firstRegistered.IsZero() {
 		p.firstRegistered = p.now()

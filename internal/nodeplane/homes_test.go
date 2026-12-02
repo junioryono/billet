@@ -202,3 +202,38 @@ func TestHomeFieldsOnTheWrongCommandAreRefusedUnqueued(t *testing.T) {
 		}
 	}
 }
+
+// WHAT A PROCESS ATTACHES IS SAID BY THAT PROCESS: a registration that names no incarnation
+// keeps the name's process, and neither gives it homes it never listed nor takes them away.
+func TestOnlyANamedProcessSaysWhatHomesItAttaches(t *testing.T) {
+	t.Parallel()
+
+	p := New(slog.New(slog.DiscardHandler), deployment, time.Minute, WithRegistrar(&recordingRegistrar{}))
+
+	register := func(incarnation string, homes []nodeapi.HomeBackend) {
+		t.Helper()
+
+		node := releasedNode()
+		node.Provider = config.ProviderFirecracker
+		node.Version, node.MinVersion, node.Incarnation = nodeapi.VersionHomes, nodeapi.MinVersion, incarnation
+		node.Workspaces = &nodeapi.WorkspaceCapability{Runs: true, Homes: homes}
+
+		if _, err := p.Register(t.Context(), node); err != nil {
+			t.Fatalf("register %q: %v", incarnation, err)
+		}
+	}
+
+	register("lists-none", nil)
+	register("", []nodeapi.HomeBackend{{Kind: config.HomesEFS}})
+
+	if target, ok := p.WorkspaceTargetOf("n1"); !ok || target.ServesHome(config.HomesEFS) {
+		t.Fatalf("a registration naming no process gave the named one homes: %+v, %v", target, ok)
+	}
+
+	register("lists-efs", []nodeapi.HomeBackend{{Kind: config.HomesEFS}})
+	register("", nil)
+
+	if target, ok := p.WorkspaceTargetOf("n1"); !ok || !target.ServesHome(config.HomesEFS) {
+		t.Fatalf("a registration naming no process took the named one's homes away: %+v, %v", target, ok)
+	}
+}

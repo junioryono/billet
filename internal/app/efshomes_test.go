@@ -337,6 +337,9 @@ func TestAHomeIsFoundByTheAccessPointA409NamesAndMadeAgainPastARemovedOne(t *tes
 	h, efs, _, _ := testEFSHomes(t)
 	efs.named409, efs.loseCreate = true, true
 
+	clock := time.Date(2026, 12, 2, 9, 0, 0, 0, time.UTC)
+	h.now = func() time.Time { return clock }
+
 	home, err := h.Home(t.Context(), ownedWorkspace(42, 7), workspace.Compute{})
 	if err != nil || efs.created != 1 {
 		t.Fatalf("a create answered 409 naming its access point = %v, %d made", err, efs.created)
@@ -347,6 +350,13 @@ func TestAHomeIsFoundByTheAccessPointA409NamesAndMadeAgainPastARemovedOne(t *tes
 	efs.burned = map[string]string{efs.points[home.EFS.AccessPoint].ClientToken: home.EFS.AccessPoint}
 	delete(efs.points, home.EFS.AccessPoint)
 	efs.mu.Unlock()
+
+	// NOT YET LONG GONE: it might only not be visible yet, so nothing more is made.
+	if _, err := h.Home(t.Context(), ownedWorkspace(42, 7), workspace.Compute{}); err == nil || efs.created != 1 {
+		t.Fatalf("a token naming an access point just not found = %v, %d made; want could-not-tell", err, efs.created)
+	}
+
+	clock = clock.Add(goneSettle + time.Second)
 
 	again, err := h.Home(t.Context(), ownedWorkspace(42, 7), workspace.Compute{})
 	if err != nil || again.EFS.AccessPoint == home.EFS.AccessPoint || efs.created != 2 {
@@ -537,4 +547,57 @@ func TestACephFSHomeCarriesItsOwnerAlone(t *testing.T) {
 		workspacectl.ErrHomeRefused) {
 		t.Errorf("an owner without ids = %v, want refused", err)
 	}
+}
+
+// AN OWNER'S UID AN ACCESS POINT NOT THEIRS ALREADY FORCES ON THIS FILE SYSTEM refuses their
+// home here: given on another file system, it would make two owners one identity.
+func TestAUIDAnotherAccessPointForcesHereRefusesTheHome(t *testing.T) {
+	t.Parallel()
+
+	h, efs, _, _ := testEFSHomes(t)
+
+	efs.mu.Lock()
+	efs.points["fsap-00000000000000099"] = efshome.AccessPoint{ID: "fsap-00000000000000099", FileSystemID: efsTestFS,
+		ClientToken: "someone-elses", LifeCycleState: "available",
+		PosixUser: &efshome.PosixUser{UID: 1000000005, GID: 1000000005}, RootPath: "/homes/9/9"}
+	efs.mu.Unlock()
+
+	// THE OWNER'S UID WAS GIVEN ELSEWHERE, as on another file system.
+	if _, err := h.ledger.EFSHomeUID(t.Context(), 42, 7, alloc.EFSUIDRequest{
+		Range: config.UIDRange{First: 1000000005, Last: 1000000005 + 1}}); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := h.Home(t.Context(), ownedWorkspace(42, 7), workspace.Compute{})
+	if !errors.Is(err, workspacectl.ErrHomeRefused) || !strings.Contains(err.Error(), "already forces") {
+		t.Fatalf("a home whose uid another access point forces = %v, want refused saying so", err)
+	}
+
+	if efs.created != 0 {
+		t.Errorf("%d access points made for it", efs.created)
+	}
+}
+
+// A CREATE ANSWERED AND NOT YET VISIBLE IS NOT A REMOVED ONE: nothing more is made.
+func TestACreateNotYetVisibleMakesNoSecond(t *testing.T) {
+	t.Parallel()
+
+	h, efs, _, _ := testEFSHomes(t)
+	h.efs = &invisibleEFS{fakeEFS: efs}
+
+	if _, err := h.Home(t.Context(), ownedWorkspace(42, 7), workspace.Compute{}); err == nil ||
+		errors.Is(err, workspacectl.ErrHomeRefused) {
+		t.Fatalf("a create not yet visible = %v, want could-not-tell", err)
+	}
+
+	if efs.created != 1 {
+		t.Errorf("%d access points made, want the one", efs.created)
+	}
+}
+
+// invisibleEFS answers every access point it made as not found.
+type invisibleEFS struct{ *fakeEFS }
+
+func (*invisibleEFS) DescribeAccessPoint(context.Context, string) (efshome.AccessPoint, error) {
+	return efshome.AccessPoint{}, &awsefs.APIError{Status: 404, Code: "AccessPointNotFound"}
 }

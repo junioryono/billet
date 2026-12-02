@@ -253,15 +253,15 @@ func TestAHomeThatNeverLapsesIsNotRenewed(t *testing.T) {
 func TestAStartWaitsForItsHomeOrEndsWithoutOne(t *testing.T) {
 	t.Parallel()
 
-	ctl, wire, homes, _, a := homesController(t, 30*time.Minute)
+	ctl, wire, homes, clock, a := homesController(t, 30*time.Minute)
 	homes.fail(errors.New("efs did not answer"))
 
 	ws := createdWorkspace(t, ctl, a, "later")
 
 	passes(t, ctl, 3)
 
-	if got := wire.homesSent(nodeapi.CommandWorkspaceLaunch); len(got) != 0 {
-		t.Fatalf("a start whose home could not be made sent %d launches", len(got))
+	if n := wire.count(nodeapi.CommandWorkspaceLaunch); n != 0 {
+		t.Fatalf("a start whose home could not be made sent %d launches", n)
 	}
 
 	if got, err := a.Workspace(t.Context(), ws.ID); err != nil || got.State != workspace.StateCreating {
@@ -269,10 +269,11 @@ func TestAStartWaitsForItsHomeOrEndsWithoutOne(t *testing.T) {
 	}
 
 	homes.fail(fmt.Errorf("%w: the fake refused it", workspacectl.ErrHomeRefused))
+	clock.advance(time.Hour)
 	passes(t, ctl, 3)
 
-	if got := wire.homesSent(nodeapi.CommandWorkspaceLaunch); len(got) != 0 {
-		t.Fatalf("a start whose home was refused sent %d launches", len(got))
+	if n := wire.count(nodeapi.CommandWorkspaceLaunch); n != 0 {
+		t.Fatalf("a start whose home was refused sent %d launches", n)
 	}
 
 	cmp, err := a.WorkspaceCompute(t.Context(), ws.CurrentCompute)
@@ -310,8 +311,8 @@ func TestANodeThatNoLongerAttachesTheBackendIsSentNoHome(t *testing.T) {
 	ws := createdWorkspace(t, ctl, a, "later")
 	passes(t, ctl, 2)
 
-	if got := wire.homesSent(nodeapi.CommandWorkspaceLaunch); len(got) != 1 {
-		t.Fatalf("%d launches carried a home, want only the first workspace's", len(got))
+	if n := wire.count(nodeapi.CommandWorkspaceLaunch); n != 1 {
+		t.Fatalf("%d launches sent, want only the first workspace's", n)
 	}
 
 	cmp, err := a.WorkspaceCompute(t.Context(), ws.CurrentCompute)
@@ -431,5 +432,49 @@ func TestAStartNamesItsWorkspaceAndADestroyNamesItsHome(t *testing.T) {
 
 	if !found {
 		t.Fatal("no destroy of the workspace's VMM was asked")
+	}
+}
+
+// A RESUME WHOSE HOME IS REFUSED WAITS, holding its generation, and goes on once its home
+// can be made: ending it would leave the generation claimed by a start that never ran.
+func TestAResumeWhoseHomeIsRefusedWaitsAndKeepsItsGeneration(t *testing.T) {
+	t.Parallel()
+
+	ctl, wire, homes, clock, a := homesController(t, 30*time.Minute)
+	ws := runningWorkspace(t, ctl, a)
+
+	if err := ctl.Request(t.Context(), ws.ID, workspace.RequestSuspend, "test"); err != nil {
+		t.Fatalf("request a suspend: %v", err)
+	}
+
+	passes(t, ctl, 3)
+
+	if got, err := a.Workspace(t.Context(), ws.ID); err != nil || got.State != workspace.StateSuspended {
+		t.Fatalf("the workspace is %s (%v), want suspended", got.State, err)
+	}
+
+	homes.fail(fmt.Errorf("%w: the fake refused it", workspacectl.ErrHomeRefused))
+
+	if err := ctl.Request(t.Context(), ws.ID, workspace.RequestResume, "test"); err != nil {
+		t.Fatalf("request a resume: %v", err)
+	}
+
+	passes(t, ctl, 3)
+
+	if n := wire.count(nodeapi.CommandWorkspaceResume); n != 0 {
+		t.Fatalf("a resume whose home was refused sent %d resumes", n)
+	}
+
+	if got, err := a.Workspace(t.Context(), ws.ID); err != nil || got.State == workspace.StateNeedsRecovery ||
+		got.State.Terminal() {
+		t.Fatalf("a resume whose home was refused left the workspace %s (%v), want it waiting", got.State, err)
+	}
+
+	homes.fail(nil)
+	clock.advance(time.Hour)
+	passes(t, ctl, 3)
+
+	if got := wire.homesSent(nodeapi.CommandWorkspaceResume); len(got) != 1 {
+		t.Fatalf("once its home could be made, %d resumes carried one, want the one", len(got))
 	}
 }

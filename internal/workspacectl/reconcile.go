@@ -810,7 +810,16 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 	// ITS OWNER'S HOME, MADE ONLY NOW (#513): a workspace never starts without it, so a
 	// home that cannot be made now holds the start, and one that can never be made ends it.
 	home, homeMade, ready, err := c.startHome(ctx, ws, cmp, target)
-	if err != nil {
+
+	switch {
+	case err != nil && kind == nodeapi.CommandWorkspaceResume:
+		// A RESUME HOLDS ITS GENERATION, which ending it would leave claimed by a start
+		// that never ran: it waits, and goes on once its home can be made.
+		c.log.Warn("a resume waits: its owner's home cannot be given", "workspace", ws.ID, "compute", cmp.ID,
+			"reason", err)
+
+		return nil
+	case err != nil:
 		return c.endStart(ctx, cmp, err)
 	}
 
