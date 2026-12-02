@@ -1565,20 +1565,23 @@ func backupStatements(partition, suffix, region string, b Backup) ([]Statement, 
 // objects under its prefix, and a customer-managed key through S3 alone.
 func browserContextStatements(partition, suffix, region, owner string, b BrowserContexts) ([]Statement, error) {
 	if b.Region != "" {
-		// A BUCKET IN ANOTHER PARTITION is none this policy can grant: its ARN would name it in
-		// the compute's partition, which no bucket there is.
-		got, supported := config.PartitionOf(b.Region)
+		region = b.Region
+	}
+
+	// A BUCKET IN ANOTHER PARTITION, OR ONE BILLET DERIVES NO ENDPOINT FOR, is none this policy
+	// can grant, whether its region was named or taken from the compute's: its ARN would name
+	// it in the compute's partition, which no bucket there is.
+	if region != "" {
+		got, supported := config.PartitionOf(region)
 
 		switch {
 		case !supported:
 			return nil, fmt.Errorf("awspolicy: the browser context bucket's region %q is in a partition billet "+
-				"derives no endpoint for", b.Region)
+				"derives no endpoint for", region)
 		case got != partition:
 			return nil, fmt.Errorf("awspolicy: the browser context bucket's region %q is in partition %s, and this "+
-				"policy is for %s", b.Region, got, partition)
+				"policy is for %s", region, got, partition)
 		}
-
-		region = b.Region
 	}
 
 	if b.Bucket == "" || b.Prefix == "" {

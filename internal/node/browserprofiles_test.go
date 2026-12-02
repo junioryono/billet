@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -445,6 +446,7 @@ func TestARecoveryRemovesProfilesNoSessionHolds(t *testing.T) {
 		a, node := newAllocatorWithHost(t)
 		r := New(workspaceLedger{Allocator: a, open: map[string]workspace.Kind{held: workspace.KindBrowserSession}},
 			node, &fakeJIT{setID: 7}, newBrowsingHost(t, &fakeEngine{}), nil, WithBrowserProfiles(dir))
+		dir = spoolsOf(t, r)
 
 		write(t, dir, heldSpool, goneSpool, ".durable-1", "notes.txt")
 		older(t, dir, ".durable-1")
@@ -478,6 +480,7 @@ func TestARecoveryRemovesProfilesNoSessionHolds(t *testing.T) {
 		a, node := newAllocatorWithHost(t)
 		r := New(workspaceLedger{Allocator: a, err: errors.New("no answer")}, node, &fakeJIT{setID: 7},
 			newBrowsingHost(t, &fakeEngine{}), nil, WithBrowserProfiles(dir))
+		dir = spoolsOf(t, r)
 
 		write(t, dir, heldSpool, goneSpool, ".durable-1")
 
@@ -631,6 +634,7 @@ func TestThePeriodicSweepRemovesASpoolNoSessionHolds(t *testing.T) {
 	a, node := newAllocatorWithHost(t)
 	r := New(workspaceLedger{Allocator: a, open: map[string]workspace.Kind{held: workspace.KindBrowserSession}},
 		node, &fakeJIT{setID: 7}, newBrowsingHost(t, &fakeEngine{}), nil, WithBrowserProfiles(dir))
+	dir = spoolsOf(t, r)
 
 	heldSpool, goneSpool := held+"-"+session+profileSaved, gone+"-"+session+profileLoaded
 
@@ -661,9 +665,15 @@ type refusingLedger struct {
 
 	refuse error
 	placed func()
+	// reconciled counts the inventories asked of it.
+	reconciled *atomic.Int64
 }
 
 func (l refusingLedger) Reconcile(ctx context.Context, node string, running []string) (int, error) {
+	if l.reconciled != nil {
+		l.reconciled.Add(1)
+	}
+
 	if l.refuse != nil {
 		return 0, l.refuse
 	}
@@ -710,12 +720,19 @@ func TestAPeriodicSweepRemovesNoSpoolWithoutItsListAccepted(t *testing.T) {
 		a, node := newAllocatorWithHost(t)
 		ledger := refusingLedger{workspaceLedger: workspaceLedger{Allocator: a,
 			open: map[string]workspace.Kind{held: workspace.KindBrowserSession}},
-			refuse: errors.New("the list names compute charged to another node")}
+			refuse: errors.New("the list names compute charged to another node"), reconciled: new(atomic.Int64)}
 		r := New(ledger, node, &fakeJIT{setID: 7}, newBrowsingHost(t, &fakeEngine{}), nil, WithBrowserProfiles(dir))
+		dir = spoolsOf(t, r)
 
 		write(t, filepath.Join(dir, elsewhereSpool))
 
-		_ = r.Sweep(t.Context()) //nolint:errcheck // the refusal is the case; what it removed is the assertion
+		// THE REFUSAL REACHED, and the sweep answered: a host listing nothing hands its refusal
+		// to its log and carries on, removing nothing on the word of a list not accepted.
+		sweepErr := r.Sweep(t.Context())
+
+		if n := ledger.reconciled.Load(); n == 0 {
+			t.Fatalf("the sweep never asked the ledger to take its list (%v)", sweepErr)
+		}
 
 		if _, err := os.Stat(filepath.Join(dir, elsewhereSpool)); err != nil {
 			t.Errorf("a sweep whose list was refused removed a spool: %v", err)
@@ -731,6 +748,7 @@ func TestAPeriodicSweepRemovesNoSpoolWithoutItsListAccepted(t *testing.T) {
 			open: map[string]workspace.Kind{held: workspace.KindBrowserSession}},
 			placed: func() { write(t, filepath.Join(dir, placedSpool)) }}
 		r := New(ledger, node, &fakeJIT{setID: 7}, newBrowsingHost(t, &fakeEngine{}), nil, WithBrowserProfiles(dir))
+		dir = spoolsOf(t, r)
 
 		write(t, filepath.Join(dir, elsewhereSpool))
 
@@ -767,5 +785,101 @@ func TestASpoolIsHashedOnlyUntilItsBound(t *testing.T) {
 
 	if got, err := profileOf(t.Context(), path); err != nil || got.Size != 1<<20 {
 		t.Errorf("a spool hashed within its bound answered %+v, %v", got, err)
+	}
+}
+
+// spoolsOf is r's own spools' directory, made: where its node name's spools are kept.
+func spoolsOf(t *testing.T, r *Runner) string {
+	t.Helper()
+
+	if err := os.MkdirAll(r.profiles, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	return r.profiles
+}
+
+// A SPOOL ANOTHER NODE NAME WROTE IS NEVER JUDGED BY THIS ONE: a host that restarts under a
+// new name, its old name's session's VMM gone and its save not yet pulled, lists nothing,
+// has its empty list accepted, and still leaves that save's spool for its old name.
+func TestASpoolAnotherNodeNameWroteIsNeverJudgedByThisOne(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	a, node := newAllocatorWithHost(t)
+	r := New(workspaceLedger{Allocator: a, open: map[string]workspace.Kind{}}, node, &fakeJIT{setID: 7},
+		newBrowsingHost(t, &fakeEngine{}), nil, WithBrowserProfiles(root))
+
+	// WHERE THE OLD NAME'S RUNNER, on the same host, kept its save.
+	oldName := New(workspaceLedger{Allocator: a}, "the-old-name", &fakeJIT{setID: 7},
+		newBrowsingHost(t, &fakeEngine{}), nil, WithBrowserProfiles(root))
+
+	pending, err := oldName.profilePath(strings.Repeat("b", workspace.IDLength), strings.Repeat("c", workspace.IDLength),
+		profileSaved)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.MkdirAll(filepath.Dir(pending), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pending, []byte("a save not yet pulled"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Sweep(t.Context()); err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+
+	if err := r.Recover(t.Context()); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+
+	if _, err := os.Stat(pending); err != nil {
+		t.Errorf("a spool its old node name wrote was removed under a new one: %v", err)
+	}
+
+	if r.profiles == root || filepath.Dir(r.profiles) != root {
+		t.Errorf("this node keeps its spools at %s, want a directory of its name under %s", r.profiles, root)
+	}
+
+	// A NAME THAT IS NO SAFE PATH ELEMENT is kept under its digest.
+	for _, unsafe := range []string{"..", "a/b", ""} {
+		if got := spoolDirOf(unsafe); !strings.HasPrefix(got, "node-") {
+			t.Errorf("node name %q is kept under %q, want its digest", unsafe, got)
+		}
+	}
+}
+
+// cancelling counts its reads and ends its context at the first.
+type cancelling struct {
+	r      io.Reader
+	cancel context.CancelFunc
+	reads  int
+}
+
+func (c *cancelling) Read(p []byte) (int, error) {
+	c.reads++
+	c.cancel()
+
+	return c.r.Read(p)
+}
+
+// A HASH STOPS READING AT ITS BOUND, never only answering it after reading the rest: a
+// source whose bound ends during its first read is never read a second time.
+func TestAHashStopsReadingAtItsBound(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	src := &cancelling{r: bytes.NewReader(bytes.Repeat([]byte("p"), 1<<20)), cancel: cancel}
+
+	if _, err := hashOf(ctx, src); !errors.Is(err, context.Canceled) {
+		t.Errorf("a hash past its bound answered %v, want its bound", err)
+	}
+
+	if src.reads != 1 {
+		t.Errorf("a source whose bound ended in its first read was read %d times, want once", src.reads)
 	}
 }

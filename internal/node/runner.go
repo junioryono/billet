@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"path/filepath"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -398,6 +399,13 @@ func New(
 
 	for _, opt := range opts {
 		opt(r)
+	}
+
+	// EACH NODE NAME'S SPOOLS ARE ITS OWN: a host that restarts under another name judges only
+	// what that name wrote, and leaves the spools of a session charged to its old name, whose
+	// save may yet be pulled, for that name to judge.
+	if r.profiles != "" {
+		r.profiles = filepath.Join(r.profiles, spoolDirOf(node))
 	}
 
 	return r

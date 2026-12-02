@@ -353,20 +353,12 @@ func (h *heedingFile) Read(p []byte) (int, error) {
 // Close lets the file go off its caller: a read-only descriptor has nothing to flush, and a
 // close a stalled disk holds would hold its caller.
 func (h *heedingFile) Close() error {
-	// ON A SLOT OF ITS OWN WHEN ONE IS FREE, so a close a stalled disk holds is counted with
-	// every other operation it holds; inline when none is, which no stall can multiply.
-	select {
-	case h.d.slots <- struct{}{}:
-		go func() {
-			defer func() { <-h.d.slots }()
+	// ALWAYS OFF ITS CALLER: on darwin a descriptor opened non-blocking waits in its close for a
+	// read still out on it, which a stalled disk holds. One goroutine a reader, as many as the
+	// reads that ever answered, never more.
+	go func() { _ = h.f.Close() }()
 
-			_ = h.f.Close()
-		}()
-
-		return nil
-	default:
-		return h.f.Close()
-	}
+	return nil
 }
 
 // Delete removes key's file; one already gone is gone. The emptied directories above it
@@ -384,6 +376,10 @@ func (d *Directory) Delete(ctx context.Context, key string) error {
 func (d *Directory) remove(ctx context.Context, key string) error {
 	path, err := d.path(key)
 	if err != nil {
+		return err
+	}
+
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 

@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -42,6 +43,19 @@ const (
 	profileSaved  = ".save"
 	profileLoaded = ".load"
 )
+
+// spoolDirOf is the directory a node name's spools are kept under: the name itself when it
+// is one safe path element, its digest otherwise.
+func spoolDirOf(node string) string {
+	if node != "" && node != "." && node != ".." && strings.Trim(node,
+		"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") == "" {
+		return node
+	}
+
+	sum := sha256.Sum256([]byte(node))
+
+	return "node-" + hex.EncodeToString(sum[:8])
+}
 
 // errNoProfiles is a node keeping no browser profiles.
 var errNoProfiles = errors.New("this node keeps no browser contexts' profiles (no profile directory)")
@@ -263,16 +277,26 @@ func profileOfFile(ctx context.Context, f *os.File, size int64, name string) (no
 		return nodeapi.BrowserProfile{}, fmt.Errorf("the profile at %s is %d bytes, which no pack is", name, size)
 	}
 
-	h := sha256.New()
-	if _, err := io.Copy(h, heedingReader{ctx: ctx, r: io.NewSectionReader(f, 0, size)}); err != nil {
+	digest, err := hashOf(ctx, io.NewSectionReader(f, 0, size))
+	if err != nil {
 		return nodeapi.BrowserProfile{}, err
+	}
+
+	return nodeapi.BrowserProfile{Size: size, Digest: digest}, nil
+}
+
+// hashOf is the SHA-256 of what r holds, read only until ctx ends.
+func hashOf(ctx context.Context, r io.Reader) (string, error) {
+	h := sha256.New()
+	if _, err := io.Copy(h, heedingReader{ctx: ctx, r: r}); err != nil {
+		return "", err
 	}
 
 	if err := ctx.Err(); err != nil {
-		return nodeapi.BrowserProfile{}, err
+		return "", err
 	}
 
-	return nodeapi.BrowserProfile{Size: size, Digest: hex.EncodeToString(h.Sum(nil))}, nil
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // heedingReader reads r until ctx ends.

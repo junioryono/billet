@@ -932,6 +932,8 @@ func TestABrowserContextPolicyIsScopedToItsPrefix(t *testing.T) {
 			Region: "cn-north-1"}, "is in partition"},
 		"a bucket in a partition billet knows no endpoint of": {"us-west-2", BrowserContexts{Bucket: "billet-contexts",
 			Prefix: "contexts", Region: "us-iso-east-1"}, "derives no endpoint"},
+		"a bucket taking a region billet knows no endpoint of": {"us-iso-east-1", BrowserContexts{
+			Bucket: "billet-contexts", Prefix: "contexts"}, "derives no endpoint"},
 	} {
 		if _, err := (Inputs{Region: c.region, NoCompute: true, BrowserContexts: &c.b}).Build(); err == nil ||
 			!strings.Contains(err.Error(), c.want) {

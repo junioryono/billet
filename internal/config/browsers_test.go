@@ -169,6 +169,8 @@ func TestABrowserContextsBlockIsRefusedWhatItCannotMean(t *testing.T) {
 		"a wildcard prefix": {"region: us-west-2", "region: us-west-2\n      prefix: contexts/*",
 			"store.s3.prefix must be a relative object prefix"},
 		"a region that is none": {"region: us-west-2", "region: west", "store.s3.region is required"},
+		"a region billet derives no endpoint for": {"region: us-west-2", "region: us-iso-east-1",
+			"derives no endpoint for; name its endpoint"},
 		"a save timeout that is not one": {"save_timeout: 5m", "save_timeout: soon",
 			`save_timeout "soon" is not a Go duration`},
 		"a save timeout too short": {"save_timeout: 5m", "save_timeout: 10s", "save_timeout 10s is under 1m0s"},
@@ -201,5 +203,17 @@ func TestADirectoryContextStoreIsRefusedOnAPostgresLedger(t *testing.T) {
 	if _, err := loadServer(t, postgresServer(t, block+
 		"        s3:\n          bucket: billet-contexts\n          region: us-west-2\n")); err != nil {
 		t.Errorf("a bucket on a PostgreSQL ledger was refused: %v", err)
+	}
+}
+
+// A REGION BILLET DERIVES NO ENDPOINT FOR IS TAKEN WITH ONE NAMED FOR IT.
+func TestABucketInARegionBilletKnowsNoEndpointOfTakesANamedOne(t *testing.T) {
+	t.Parallel()
+
+	block := strings.Replace(goodContexts, "region: us-west-2",
+		"region: us-iso-east-1\n      endpoint: https://s3.objects.example.internal", 1)
+
+	if _, err := Load(writeConfig(t, browsersYAML(block))); err != nil {
+		t.Errorf("a bucket in us-iso-east-1 behind a named endpoint: %v, want it taken", err)
 	}
 }

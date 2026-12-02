@@ -1832,10 +1832,11 @@ func serve(ctx context.Context, c *Client, compute Compute, log *slog.Logger, op
 
 		// EVERYTHING ELSE WAITS FOR THE LAUNCHES AND DESTROYS IN FLIGHT, so it acts
 		// on the node as it would have when commands ran one at a time.
+		taken := time.Now()
+
 		if opts.inLine != nil {
 			opts.inLine(cmd.Kind)
 		}
-		taken := time.Now()
 		launches.wait()
 		destroys.wait()
 
