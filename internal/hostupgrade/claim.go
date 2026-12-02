@@ -6,6 +6,9 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/junioryono/billet/internal/upgradeclaim"
 )
@@ -18,6 +21,14 @@ import (
 // would refuse itself.
 func ReadClaim(root string) upgradeclaim.Claim {
 	active := filepath.Join(root, upgradeclaim.ActivePointer)
+
+	// A ROOT THAT IS A LINK is one the host refuses to act under at all, so
+	// nothing under it is read as the host's.
+	if info, err := os.Lstat(root); err == nil && info.Mode()&fs.ModeSymlink != 0 {
+		return upgradeclaim.Claim{
+			State: upgradeclaim.StateUnreadable, Reason: fmt.Sprintf("the upgrade root %s is a link", root),
+		}.Bounded()
+	}
 
 	info, err := os.Lstat(active)
 
@@ -53,6 +64,11 @@ func ReadClaim(root string) upgradeclaim.Claim {
 		held.Dir = filepath.Join(root, name)
 
 		journal, err := readJournalIn(root, name)
+		if errors.Is(err, errRoleJournal) {
+			// THE ROLE'S TRANSACTION, behind the same link: the role resumes it.
+			return upgradeclaim.Claim{State: upgradeclaim.StateHeld, Kind: upgradeclaim.KindLegacyRole}
+		}
+
 		if err != nil {
 			held.Reason = err.Error()
 
@@ -62,7 +78,32 @@ func ReadClaim(root string) upgradeclaim.Claim {
 		held.Step, held.Failure = string(journal.Step), journal.Failure
 		held.RolloutID, held.FromVersion, held.ToVersion = journal.RolloutID, journal.FromVersion, journal.ToVersion
 	case mode.IsDir():
-		held.Kind = upgradeclaim.KindConvergeGuard
+		// A GUARD WITHOUT ITS RECORD never finished its publication, and the host
+		// refuses it until it is recovered, where a published one is its
+		// converge's to release.
+		switch _, err := os.Lstat(filepath.Join(active, guardRecordName)); {
+		case err == nil:
+			held.Kind = upgradeclaim.KindConvergeGuard
+
+			// A GUARD HOLDING THE ROLE'S POINTER is an interrupted converge's
+			// transaction, which the role resumes, and not its converge's to
+			// release by ending.
+			switch _, err := os.Lstat(filepath.Join(active, guardPointerName)); {
+			case err == nil:
+				held.Kind = upgradeclaim.KindLegacyRole
+			case !errors.Is(err, fs.ErrNotExist):
+				return upgradeclaim.Claim{
+					State:  upgradeclaim.StateUnreadable,
+					Reason: fmt.Sprintf("examine the guard's pointer: %v", err),
+				}.Bounded()
+			}
+		case errors.Is(err, fs.ErrNotExist):
+			held.Kind = upgradeclaim.KindUnpublishedGuard
+		default:
+			return upgradeclaim.Claim{
+				State: upgradeclaim.StateUnreadable, Reason: fmt.Sprintf("examine the guard's record: %v", err),
+			}.Bounded()
+		}
 	case mode.IsRegular():
 		held.Kind = upgradeclaim.KindLegacyRole
 	}
@@ -70,20 +111,27 @@ func ReadClaim(root string) upgradeclaim.Claim {
 	return held.Bounded()
 }
 
+// The names a converge writes under the upgrade root, as internal/ops/host
+// spells them: a guard's record and the role's pointer in a guard's directory,
+// and the role's journal in a recovery directory.
+const (
+	guardRecordName  = "guard.json"
+	guardPointerName = "recovery"
+	roleJournalName  = "manifest.yml"
+)
+
+// errRoleJournal is a recovery directory holding the role's journal rather
+// than this program's.
+var errRoleJournal = errors.New("hostupgrade: the recovery directory holds the role's journal")
+
 // recoveryName is the recovery directory a claim's link names, as its name in
-// root: a direct child of root, as the updater writes it, or an error that
-// says where it points instead, so no journal outside root is ever reported as
+// root, spelled as the updater writes it and the host reads it (recoveryChild
+// in internal/ops/host): root, a separator and one name. Any other target is an
+// error that says where it points, so no journal elsewhere is ever reported as
 // this host's transaction.
 func recoveryName(root, target string) (string, error) {
-	dir := target
-	if !filepath.IsAbs(dir) {
-		dir = filepath.Join(root, dir)
-	}
-
-	dir = filepath.Clean(dir)
-
-	name := filepath.Base(dir)
-	if filepath.Dir(dir) != filepath.Clean(root) || name == "." || name == ".." || name == string(filepath.Separator) {
+	name, ok := strings.CutPrefix(target, filepath.Clean(root)+string(filepath.Separator))
+	if !ok || name == "" || name == "." || name == ".." || strings.Contains(name, string(filepath.Separator)) {
 		return "", fmt.Errorf("the claim points at %q, which is not a recovery directory in %s, so its "+
 			"journal is not read", target, root)
 	}
@@ -91,24 +139,42 @@ func recoveryName(root, target string) (string, error) {
 	return name, nil
 }
 
-// readJournalIn reads the journal of the recovery directory name in root,
-// opened through root so that no link under it leads outside.
+// readJournalIn reads the journal of the recovery directory name in root, both
+// opened as directories and neither through a link, as the host opens them
+// (openRecoveryUnder in internal/ops/host), so nothing outside root is read and
+// a FIFO at the name is refused rather than waited on. A directory holding the
+// role's journal instead answers errRoleJournal. The host's judgement of who
+// owns them is not made: a report decides nothing on the host.
 func readJournalIn(root, name string) (*Journal, error) {
-	r, err := os.OpenRoot(root)
+	const dirFlags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC
+
+	rootFD, err := unix.Open(root, dirFlags, 0)
 	if err != nil {
-		return nil, err
+		return nil, &fs.PathError{Op: "open", Path: root, Err: err}
 	}
 
-	defer func() { _ = r.Close() }()
+	defer func() { _ = unix.Close(rootFD) }()
 
-	dir, err := r.Open(name)
-	if errors.Is(err, fs.ErrNotExist) {
+	fd, err := unix.Openat(rootFD, name, dirFlags, 0)
+
+	switch {
+	case errors.Is(err, unix.ENOENT):
 		return nil, ErrNoJournal
-	} else if err != nil {
-		return nil, err
+	case err != nil:
+		return nil, &fs.PathError{Op: "open", Path: filepath.Join(root, name), Err: err}
 	}
+
+	dir := os.NewFile(uintptr(fd), filepath.Join(root, name))
 
 	defer func() { _ = dir.Close() }()
 
-	return ReadJournalAt(dir, nil)
+	journal, err := ReadJournalAt(dir, nil)
+	if errors.Is(err, ErrNoJournal) {
+		var st unix.Stat_t
+		if unix.Fstatat(fd, roleJournalName, &st, unix.AT_SYMLINK_NOFOLLOW) == nil {
+			return nil, errRoleJournal
+		}
+	}
+
+	return journal, err
 }

@@ -4,7 +4,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/junioryono/billet/internal/upgradeclaim"
 )
@@ -41,8 +43,8 @@ func TestReadClaimSaysWhatClaimsTheRoot(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// RELATIVE, as a claim may be: it names a directory under the root.
-		if err := os.Symlink("upgrade-1", filepath.Join(root, upgradeclaim.ActivePointer)); err != nil {
+		// SPELLED AS THE UPDATER WRITES IT: the root, a separator and one name.
+		if err := os.Symlink(dir, filepath.Join(root, upgradeclaim.ActivePointer)); err != nil {
 			t.Fatal(err)
 		}
 
@@ -56,7 +58,7 @@ func TestReadClaimSaysWhatClaimsTheRoot(t *testing.T) {
 
 	// A LINK OUT OF THE ROOT IS REPORTED, NEVER ITS JOURNAL: a journal elsewhere
 	// is not this host's transaction, whatever it records.
-	for _, target := range []string{"elsewhere", "../outside/upgrade-1", "upgrade-1/deeper"} {
+	for _, target := range []string{"elsewhere", "../outside/upgrade-1", "upgrade-1/deeper", "upgrade-1"} {
 		t.Run("a link to "+target, func(t *testing.T) {
 			t.Parallel()
 
@@ -92,6 +94,129 @@ func TestReadClaimSaysWhatClaimsTheRoot(t *testing.T) {
 		})
 	}
 
+	// A FIFO WHERE THE RECOVERY DIRECTORY SHOULD BE IS REFUSED, never waited on: a
+	// node reads its claim on its way to stopping too.
+	t.Run("a link to a FIFO", func(t *testing.T) {
+		t.Parallel()
+
+		root := t.TempDir()
+		fifo := filepath.Join(root, "upgrade-1")
+
+		if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := os.Symlink(fifo, filepath.Join(root, upgradeclaim.ActivePointer)); err != nil {
+			t.Fatal(err)
+		}
+
+		read := make(chan upgradeclaim.Claim, 1)
+
+		go func() { read <- ReadClaim(root) }()
+
+		select {
+		case got := <-read:
+			if got.State != upgradeclaim.StateHeld || got.Reason == "" || got.Step != "" {
+				t.Fatalf("a link to a FIFO read as %+v, want held with a reason", got)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("reading a claim whose link names a FIFO did not return")
+		}
+	})
+
+	// A LINK TO A LINK IN THE ROOT, OR TO THE ROLE'S TRANSACTION, OR UNDER A ROOT
+	// THAT IS ITSELF A LINK, is never read as this program's journal.
+	t.Run("a link to a link in the root", func(t *testing.T) {
+		t.Parallel()
+
+		root := t.TempDir()
+		dir := filepath.Join(root, "upgrade-1")
+
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := (&Journal{Dir: dir, Step: StepRolledBack, Failure: "forged"}).Write(); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := os.Symlink(dir, filepath.Join(root, "upgrade-2")); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := os.Symlink(filepath.Join(root, "upgrade-2"), filepath.Join(root, upgradeclaim.ActivePointer)); err != nil {
+			t.Fatal(err)
+		}
+
+		if got := ReadClaim(root); got.Failure != "" || got.Reason == "" {
+			t.Fatalf("a link to a link read as %+v, want its reason and no journal", got)
+		}
+	})
+
+	t.Run("the role's transaction", func(t *testing.T) {
+		t.Parallel()
+
+		root := t.TempDir()
+		dir := filepath.Join(root, "upgrade-1")
+
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := os.WriteFile(filepath.Join(dir, "manifest.yml"), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := os.Symlink(dir, filepath.Join(root, upgradeclaim.ActivePointer)); err != nil {
+			t.Fatal(err)
+		}
+
+		if got := ReadClaim(root); got != (upgradeclaim.Claim{State: upgradeclaim.StateHeld,
+			Kind: upgradeclaim.KindLegacyRole}) {
+			t.Fatalf("the role's transaction read as %+v", got)
+		}
+	})
+
+	t.Run("a guard holding the role's pointer", func(t *testing.T) {
+		t.Parallel()
+
+		root := t.TempDir()
+		guard := filepath.Join(root, upgradeclaim.ActivePointer)
+
+		if err := os.Mkdir(guard, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, name := range []string{"guard.json", "recovery"} {
+			if err := os.WriteFile(filepath.Join(guard, name), []byte("{}"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		if got := ReadClaim(root); got != (upgradeclaim.Claim{State: upgradeclaim.StateHeld,
+			Kind: upgradeclaim.KindLegacyRole}) {
+			t.Fatalf("a guard holding the role's pointer read as %+v", got)
+		}
+	})
+
+	t.Run("a root that is a link", func(t *testing.T) {
+		t.Parallel()
+
+		target := t.TempDir()
+		if err := os.Mkdir(filepath.Join(target, upgradeclaim.ActivePointer), 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		root := filepath.Join(t.TempDir(), "upgrades")
+		if err := os.Symlink(target, root); err != nil {
+			t.Fatal(err)
+		}
+
+		if got := ReadClaim(root); got.State != upgradeclaim.StateUnreadable {
+			t.Fatalf("a root that is a link read as %+v, want unreadable", got)
+		}
+	})
+
 	t.Run("a link whose journal is gone", func(t *testing.T) {
 		t.Parallel()
 
@@ -112,7 +237,15 @@ func TestReadClaimSaysWhatClaimsTheRoot(t *testing.T) {
 		make func(path string) error
 		kind upgradeclaim.Kind
 	}{
-		{"a converge's guard", func(p string) error { return os.Mkdir(p, 0o700) }, upgradeclaim.KindConvergeGuard},
+		{"a converge's guard", func(p string) error {
+			if err := os.Mkdir(p, 0o700); err != nil {
+				return err
+			}
+
+			return os.WriteFile(filepath.Join(p, "guard.json"), []byte("{}"), 0o600)
+		}, upgradeclaim.KindConvergeGuard},
+		{"a guard that never finished its publication", func(p string) error { return os.Mkdir(p, 0o700) },
+			upgradeclaim.KindUnpublishedGuard},
 		{"the role's pointer", func(p string) error { return os.WriteFile(p, []byte("x"), 0o600) },
 			upgradeclaim.KindLegacyRole},
 	} {

@@ -150,11 +150,13 @@ func TestAClaimRefusesOnlyWhatTheHostRefusesUntilSomebodyActs(t *testing.T) {
 	}{
 		{Claim{State: StateHeld, Kind: KindHostUpgrade, Step: "rolled_back", Failure: "x"}, true},
 		{Claim{State: StateHeld, Kind: KindHostUpgrade, Step: "staged"}, true},
-		{Claim{State: StateHeld, Kind: KindHostUpgrade, Step: "claimed", Failure: "the download failed"}, true},
+		{Claim{State: StateHeld, Kind: KindUnpublishedGuard}, true},
 		{Claim{State: StateHeld, Kind: KindHostUpgrade, Reason: "no journal"}, true},
 		{Claim{State: StateHeld, Kind: KindLegacyRole}, true},
 		{Claim{State: StateHeld, Kind: KindOther}, true},
 		{Claim{State: StateHeld, Kind: KindHostUpgrade, Step: "claimed"}, false},
+		{Claim{State: StateHeld, Kind: KindHostUpgrade, Step: "claimed", Failure: "the download failed"}, false},
+		{Claim{State: StateHeld, Kind: KindHostUpgrade, Step: "claimed", Reason: "its journal is not the host's"}, true},
 		{Claim{State: StateHeld, Kind: KindConvergeGuard}, false},
 		{Claim{State: StateNone}, false},
 		{Claim{State: StateUnreadable, Reason: "x"}, false},
@@ -181,6 +183,12 @@ func TestAClaimsTextIsEscaped(t *testing.T) {
 
 	if got := (Claim{State: StateUnreadable, Reason: "a\rb"}).Describe(); strings.Contains(got, "\r") {
 		t.Errorf("an unreadable claim's reason is not escaped: %q", got)
+	}
+
+	// A BIDI OVERRIDE AND A LINE SEPARATOR reorder or split the line.
+	if got := (Claim{State: StateUnreadable, Reason: "a\u202eb\u2028c"}).Describe(); strings.ContainsAny(got,
+		"\u202e\u2028") || !strings.Contains(got, `a\u202eb\u2028c`) {
+		t.Errorf("a format control in a reason is not escaped: %q", got)
 	}
 }
 
@@ -211,5 +219,15 @@ func TestARemedyNamesOnlyWhatIsSafe(t *testing.T) {
 
 	if got := (Claim{State: StateHeld, Kind: KindOther}).Remedy("epyc-1"); strings.Contains(got, "remove it") {
 		t.Errorf("a shape billet does not write is said to be removable: %q", got)
+	}
+
+	if got := (Claim{State: StateHeld, Kind: KindUnpublishedGuard}).Remedy("epyc-1"); !strings.Contains(got,
+		"`billet converge-guard recover --unpublished`") {
+		t.Errorf("an unpublished guard's remedy is %q", got)
+	}
+
+	// A RETRY ONLY WHERE ONE APPLIES: no rollout may name the host.
+	if got := running.Remedy("epyc-1"); !strings.Contains(got, "if a rollout here names epyc-1") {
+		t.Errorf("the remedy prescribes a retry with no rollout open: %q", got)
 	}
 }

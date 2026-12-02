@@ -2,6 +2,7 @@ package host
 
 import (
 	"errors"
+	"maps"
 	"strings"
 	"testing"
 
@@ -155,12 +156,15 @@ func TestRolloutStatusNamesAKeptClaimAndHowToClearIt(t *testing.T) {
 		t.Errorf("a fleet with no kept claim printed %q, %v", out, err)
 	}
 
-	// A HOST THE OPEN ROLLOUT IS MOVING HOLDS ITS OWN TRANSACTION'S CLAIM, and a
+	// A HOST THE OPEN ROLLOUT IS MOVING HOLDS ITS OWN TRANSACTION'S CLAIM while that
+	// runs, so it is marked so and its remedy is for an updater that stopped; and a
 	// claim the host releases by itself is not one anybody must clear.
-	if out := capture(t, func() {
+	out = capture(t, func() {
 		err = printKeptClaims(t.Context(), processEnv(), store, map[string]bool{"epyc-1": true})
-	}); out != "" || err != nil {
-		t.Errorf("a host the rollout is moving was listed: %q, %v", out, err)
+	})
+	if err != nil || !strings.Contains(out, "epyc-1 (this rollout is moving it)") ||
+		!strings.Contains(out, "if its updater stopped: on epyc-1") || strings.Contains(out, "to clear it") {
+		t.Errorf("a host the rollout is moving was listed as %q, %v", out, err)
 	}
 
 	for _, claim := range []upgradeclaim.Claim{
@@ -172,6 +176,31 @@ func TestRolloutStatusNamesAKeptClaimAndHowToClearIt(t *testing.T) {
 			err != nil {
 			t.Errorf("a claim the host releases by itself (%+v) was listed: %q, %v", claim, out, err)
 		}
+	}
+}
+
+// A HOST IS MOVING FROM THE MOMENT IT IS TOLD TO UNTIL IT SETTLES, its rollback
+// included; a host waiting, settled or set aside is not.
+func TestAHostIsMovingUntilItSettles(t *testing.T) {
+	t.Parallel()
+
+	var nodes []rollout.Node
+
+	want := map[string]bool{}
+
+	for _, phase := range []rollout.Phase{rollout.PhasePending, rollout.PhaseDraining, rollout.PhaseReadyToInstall,
+		rollout.PhaseInstalling, rollout.PhaseVerifying, rollout.PhaseCommitted, rollout.PhaseRollingBack,
+		rollout.PhaseRolledBack, rollout.PhaseBlocked, rollout.PhaseDecommissioned, rollout.PhaseExempt} {
+		nodes = append(nodes, rollout.Node{Node: string(phase), Phase: phase})
+	}
+
+	for _, phase := range []rollout.Phase{rollout.PhaseDraining, rollout.PhaseReadyToInstall, rollout.PhaseInstalling,
+		rollout.PhaseVerifying, rollout.PhaseRollingBack} {
+		want[string(phase)] = true
+	}
+
+	if got := movingHosts(nodes); !maps.Equal(got, want) {
+		t.Fatalf("moving hosts are %v, want %v", got, want)
 	}
 }
 

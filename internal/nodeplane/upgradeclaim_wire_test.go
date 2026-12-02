@@ -98,17 +98,83 @@ func TestAnUpgradeClaimTheLedgerCannotKeepIsRefused(t *testing.T) {
 	staleReg := &fakeRegistrar{claimErr: alloc.ErrUpgradeClaimStale}
 	_, staleBase := serve(t, &fakeStore{}, nodeplane.WithRegistrar(staleReg))
 
-	stale := dial(t, staleBase)
+	body, err := json.Marshal(heldReport)
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+
+	registerAt(t, staleBase, nodeapi.VersionUpgradeClaim, "current")
+
 	for range 2 {
-		if err := stale.ReportUpgradeClaim(t.Context(), heldReport); err == nil ||
-			errors.Is(err, nodeclient.ErrSuperseded) || errors.Is(err, nodeclient.ErrRefused) {
-			t.Errorf("a report the ledger's fence refused answered %v, want unavailable", err)
+		if status, refusal := postAs(t, staleBase, "/v1/nodes/n1/upgrade-claim", "current", body); status !=
+			http.StatusServiceUnavailable || refusal.Code != nodeapi.CodeUnavailable {
+			t.Errorf("a report the ledger's fence refused answered %d %+v, want 503 unavailable", status, refusal)
 		}
 	}
 
 	if tried := staleReg.claimCalls(); tried != 2 {
 		t.Errorf("the ledger was asked %d times for two reports it refused, want 2: a refused write "+
 			"was remembered as kept", tried)
+	}
+}
+
+// A WRITE WHOSE OUTCOME IS NOT KNOWN IS FORGOTTEN: the ledger may hold what it was
+// asked to keep, so a report the plane last kept is written again, never taken
+// from memory as the ledger's.
+func TestAnUpgradeClaimWriteThatFailedIsNotRemembered(t *testing.T) {
+	t.Parallel()
+
+	reg := &fakeRegistrar{}
+	_, base := serve(t, &fakeStore{}, nodeplane.WithRegistrar(reg))
+	c := dial(t, base)
+
+	none := nodeapi.UpgradeClaimRequest{State: "none"}
+	if err := c.ReportUpgradeClaim(t.Context(), none); err != nil {
+		t.Fatalf("ReportUpgradeClaim: %v", err)
+	}
+
+	reg.failClaims(errors.New("the commit's answer was lost"))
+
+	if err := c.ReportUpgradeClaim(t.Context(), heldReport); err == nil {
+		t.Fatal("a report the ledger did not take answered nil")
+	}
+
+	reg.failClaims(nil)
+
+	if err := c.ReportUpgradeClaim(t.Context(), none); err != nil {
+		t.Fatalf("ReportUpgradeClaim: %v", err)
+	}
+
+	if kept := reg.keptClaims(); len(kept) != 2 {
+		t.Fatalf("the ledger was handed %+v, want the first report and the one after the failed write", kept)
+	}
+}
+
+// A REPORT FROM A REGISTRATION THAT NAMED NO PROCESS IS REFUSED: a claim decides a
+// retry, so the plane takes one only from the process it holds the registration
+// of.
+func TestAnUpgradeClaimThatNamesNoProcessIsRefused(t *testing.T) {
+	t.Parallel()
+
+	reg := &fakeRegistrar{}
+	_, base := serve(t, &fakeStore{}, nodeplane.WithRegistrar(reg))
+
+	body, err := json.Marshal(heldReport)
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+
+	// A REQUEST NAMING NO PROCESS IS THE ROUTE'S OWN GUARD'S; this is a
+	// registration that named none, which leaves every process passing it.
+	registerAt(t, base, nodeapi.VersionUpgradeClaim, "")
+
+	if status, refusal := postAs(t, base, "/v1/nodes/n1/upgrade-claim", "any", body); status != http.StatusForbidden ||
+		refusal.Code != nodeapi.CodeRefused {
+		t.Errorf("a report naming no process answered %d %+v, want 403 refused", status, refusal)
+	}
+
+	if kept := reg.keptClaims(); len(kept) != 0 {
+		t.Fatalf("a report naming no process was kept: %+v", kept)
 	}
 }
 

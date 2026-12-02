@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -63,8 +64,12 @@ const (
 	// KindHostUpgrade is a `billet host-upgrade` transaction's claim, a link to
 	// its recovery directory.
 	KindHostUpgrade Kind = "host-upgrade"
-	// KindConvergeGuard is a converge's guard, a directory.
+	// KindConvergeGuard is a converge's guard, a directory with its record.
 	KindConvergeGuard Kind = "converge-guard"
+	// KindUnpublishedGuard is a guard's directory without its record: a hold
+	// that never returned from its publication, which the host refuses until
+	// `billet converge-guard recover --unpublished` removes it.
+	KindUnpublishedGuard Kind = "unpublished-guard"
 	// KindLegacyRole is the Ansible role's pointer from before the guard, a file.
 	KindLegacyRole Kind = "legacy-role"
 	// KindOther is a claim of a shape billet does not write.
@@ -106,16 +111,17 @@ func (c Claim) Held() bool { return c.State == StateHeld }
 // somebody acts, so that a controller refuses a retry and holds back a dispatch
 // for it. A held claim does, but for two the host or its owner releases by
 // itself: a converge's guard, which its converge releases and whose own refusal
-// of a dispatch names who holds it; and a transaction's claim at step claimed
-// with no failure, an updater that died before it staged anything, which the
-// host's next upgrade abandons and replaces (abandonUntouchedClaim in
-// internal/ops/host), so holding the dispatch back would wedge the host
-// until a person resumed what needs no resume.
+// of a dispatch names who holds it; and a transaction's claim whose journal
+// says step claimed, an updater that stopped before it staged anything, which
+// the host's next upgrade abandons and replaces whatever else the journal says
+// (abandonUntouchedClaim in internal/ops/host reads the step alone), so holding
+// the dispatch back would wedge the host until a person resumed what needs no
+// resume.
 func (c Claim) Refuses() bool {
 	switch {
 	case c.State != StateHeld, c.Kind == KindConvergeGuard:
 		return false
-	case c.Kind == KindHostUpgrade && c.Step == stepClaimed && c.Failure == "" && c.Reason == "":
+	case c.Kind == KindHostUpgrade && c.Step == stepClaimed && c.Reason == "":
 		return false
 	}
 
@@ -176,7 +182,7 @@ func (c Claim) Valid() error {
 	case StateHeld:
 		switch c.Kind {
 		case KindHostUpgrade:
-		case KindConvergeGuard, KindLegacyRole, KindOther:
+		case KindConvergeGuard, KindUnpublishedGuard, KindLegacyRole, KindOther:
 			if c != (Claim{State: StateHeld, Kind: c.Kind}) {
 				return fmt.Errorf("%w: a claim of kind %s carries no transaction's fields", ErrInvalid, c.Kind)
 			}
@@ -298,8 +304,10 @@ func (c Claim) Describe() string {
 		return b.String()
 	case KindConvergeGuard:
 		return "a converge's guard holds the host's upgrade claim"
+	case KindUnpublishedGuard:
+		return "a converge's guard that never finished its publication holds the host's upgrade claim"
 	case KindLegacyRole:
-		return "the Ansible role's pointer, an interrupted converge's transaction, holds the host's upgrade claim"
+		return "the Ansible role's interrupted transaction holds the host's upgrade claim"
 	}
 
 	return "something billet does not write holds the host's upgrade claim"
@@ -318,6 +326,9 @@ func visible(s string) string {
 			b.WriteString(`\t`)
 		case r < 0x20 || (r >= 0x7f && r < 0xa0):
 			fmt.Fprintf(&b, `\x%02x`, r)
+		case unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp):
+			// A BIDI OVERRIDE OR A LINE SEPARATOR reorders or splits the line.
+			fmt.Fprintf(&b, `\u%04x`, r)
 		default:
 			b.WriteRune(r)
 		}
@@ -333,24 +344,35 @@ func (c Claim) Remedy(node string) string {
 		return ""
 	}
 
+	retry := fmt.Sprintf("; then, if a rollout here names %s, `billet rollout retry %s` moves it again",
+		node, node)
+
 	switch c.Kind {
 	case KindHostUpgrade:
 		if !c.Refuses() {
-			return fmt.Sprintf("none: %s's next upgrade abandons a transaction that never staged and "+
-				"starts its own", node)
+			return fmt.Sprintf("none once its updater has exited: %s's next upgrade abandons a transaction "+
+				"that never staged and starts its own", node)
+		}
+
+		if c.Dir == "" && c.Reason != "" {
+			return fmt.Sprintf("on %s, read the claim with `billet host-upgrade --status` and `billet release "+
+				"inspect`: billet did not write a claim that points there, and nothing here says what may "+
+				"be done with it", node)
 		}
 
 		return fmt.Sprintf("on %s, as the account that runs its upgrades (root on Linux), run "+
 			"`billet host-upgrade --status` to read the transaction; once no updater is running it, "+
-			"`billet host-upgrade --resume` finishes or unwinds it and releases the claim, and then "+
-			"`billet rollout retry %s` here moves the host again", node, node)
+			"`billet host-upgrade --resume` finishes or unwinds it and releases the claim", node) + retry
 	case KindConvergeGuard:
 		return fmt.Sprintf("the converge that holds %s releases its guard when it ends; "+
 			"`billet converge-guard status` on that host names it", node)
+	case KindUnpublishedGuard:
+		return fmt.Sprintf("on %s, once no converge is running there, `billet converge-guard recover "+
+			"--unpublished` removes the guard", node) + retry
 	case KindLegacyRole:
 		return fmt.Sprintf("converge %s again with the Ansible role, which resumes the interrupted "+
 			"transaction from its pointer and releases it; never remove the pointer by hand, since it "+
-			"is how the role finds what it stopped. Then `billet rollout retry %s` here", node, node)
+			"is how the role finds what it stopped", node) + retry
 	}
 
 	return fmt.Sprintf("on %s, read what claims its upgrade root (`billet release inspect`) and find "+

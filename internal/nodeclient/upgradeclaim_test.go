@@ -90,6 +90,91 @@ func TestAnUpgradeClaimGoesOnlyToAPlaneWithTheRoute(t *testing.T) {
 	}
 }
 
+// scriptedReporter answers each report with the next of its answers, then nil.
+type scriptedReporter struct {
+	mu      sync.Mutex
+	answers []error
+	reports []time.Time
+}
+
+func (r *scriptedReporter) ReportUpgradeClaim(context.Context, nodeapi.UpgradeClaimRequest) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.reports = append(r.reports, time.Now())
+
+	if len(r.answers) == 0 {
+		return nil
+	}
+
+	err := r.answers[0]
+	r.answers = r.answers[1:]
+
+	return err
+}
+
+func (r *scriptedReporter) times() []time.Time {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	return append([]time.Time(nil), r.reports...)
+}
+
+// AGAIN SOON ONLY FOR AN ANSWER THAT MAY CHANGE SOON: no answer, or not registered
+// yet. A refusal and a superseded process wait the whole interval.
+func TestTheLoopReportsAgainSoonOnlyWhenAnAnswerMayChange(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		answer error
+		wait   time.Duration
+	}{
+		{"refused", ErrRefused, 30 * time.Second},
+		{"superseded", ErrSuperseded, 30 * time.Second},
+		{"not registered", errUnregistered, 5 * time.Second},
+		{"no answer", errors.New("connection reset"), 5 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				plane := &scriptedReporter{answers: []error{tc.answer}}
+				ctx, cancel := context.WithCancel(t.Context())
+				done := make(chan struct{})
+
+				go func() {
+					defer close(done)
+
+					reportUpgradeClaim(ctx, plane, slog.New(slog.DiscardHandler), LoopOptions{
+						UpgradeClaimEvery: 30 * time.Second,
+						ReadUpgradeClaim: func() nodeapi.UpgradeClaimRequest {
+							return nodeapi.UpgradeClaimRequest{State: "none"}
+						},
+					})
+				}()
+
+				time.Sleep(31 * time.Second)
+				synctest.Wait()
+				cancel()
+				<-done
+
+				got := plane.times()
+				if len(got) < 2 || got[1].Sub(got[0]) != tc.wait {
+					t.Fatalf("after %v the next report came %v later (%d reports), want %v", tc.answer,
+						func() time.Duration {
+							if len(got) < 2 {
+								return 0
+							}
+
+							return got[1].Sub(got[0])
+						}(), len(got), tc.wait)
+				}
+			})
+		})
+	}
+}
+
 // answeringReporter refuses the first reports as unregistered, then takes them.
 type answeringReporter struct {
 	mu      sync.Mutex

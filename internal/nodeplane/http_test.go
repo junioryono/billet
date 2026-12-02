@@ -149,6 +149,14 @@ func (f *fakeRegistrar) RecordUpgradeClaim(_ context.Context, name string, epoch
 	return nil
 }
 
+// failClaims makes the ledger refuse the claims it is asked to keep, or not.
+func (f *fakeRegistrar) failClaims(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.claimErr = err
+}
+
 // claimCalls is how many times the plane asked the ledger to keep a claim.
 func (f *fakeRegistrar) claimCalls() int {
 	f.mu.Lock()

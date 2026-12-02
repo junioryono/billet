@@ -178,6 +178,11 @@ func TestTheCoordinatorDispatchesAHostWhoseTransactionNeverStaged(t *testing.T) 
 	fleet.set("epyc-1", "v0.3.26", 14, true)
 
 	epoch := registerNode(t, db, "epyc-1", "v0.3.26", "inc-1")
+	if epoch != fleet.hosts[0].Epoch {
+		t.Fatalf("the ledger's epoch %d is not the fleet's %d, so the claim would not be read", epoch,
+			fleet.hosts[0].Epoch)
+	}
+
 	keepClaim(t, db, "epyc-1", epoch, upgradeclaim.Claim{State: upgradeclaim.StateHeld,
 		Kind: upgradeclaim.KindHostUpgrade, Step: "claimed", RolloutID: "an-earlier-rollout"})
 

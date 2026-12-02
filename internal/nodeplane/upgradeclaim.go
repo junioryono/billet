@@ -18,6 +18,60 @@ import (
 type upgradeClaims struct {
 	mu      sync.Mutex
 	written map[string]writtenClaim
+	// turns holds each node's turn: one report of a node at a time, from its
+	// cache's reading to its update, and a wait for it that its request's
+	// context ends, so a slow write holds back that node's reports alone.
+	turns map[string]chan struct{}
+}
+
+// turn waits for node's turn, or for ctx to end, and answers the release.
+func (u *upgradeClaims) turn(ctx context.Context, node string) (func(), error) {
+	u.mu.Lock()
+
+	if u.turns == nil {
+		u.turns = make(map[string]chan struct{})
+	}
+
+	t, ok := u.turns[node]
+	if !ok {
+		t = make(chan struct{}, 1)
+		u.turns[node] = t
+	}
+
+	u.mu.Unlock()
+
+	select {
+	case t <- struct{}{}:
+		return func() { <-t }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (u *upgradeClaims) cached(node string) writtenClaim {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+
+	return u.written[node]
+}
+
+// remember keeps what the ledger now holds for node, or forgets it when that
+// is not known.
+func (u *upgradeClaims) remember(node string, w *writtenClaim) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+
+	if w == nil {
+		delete(u.written, node)
+
+		return
+	}
+
+	if u.written == nil {
+		u.written = make(map[string]writtenClaim)
+	}
+
+	u.written[node] = *w
 }
 
 type writtenClaim struct {
@@ -32,9 +86,13 @@ type writtenClaim struct {
 // whose wire does not carry the report; one the ledger's fence says came from a
 // registration since replaced is not kept, and the node's next report is.
 //
-// ONE REPORT AT A TIME, from the cache's reading to its update, so the cache
-// never holds a claim the ledger does not: two reports' writes and their cache
-// updates cannot cross.
+// ONE REPORT OF A NODE AT A TIME, from the cache's reading to its update, so the
+// cache never holds a claim the ledger does not: two reports' writes and their
+// cache updates cannot cross, and a write whose outcome is not known forgets
+// what the cache held, so the next report reaches the ledger.
+//
+// A PROCESS THAT NAMES ITSELF, and the one the plane holds: a claim decides a
+// retry, so no report is taken from a process the plane cannot tell apart.
 func (p *Plane) RecordUpgradeClaim(ctx context.Context, name, incarnation string, claim upgradeclaim.Claim) error {
 	encoded, err := upgradeclaim.Encode(claim)
 	if err != nil {
@@ -48,6 +106,12 @@ func (p *Plane) RecordUpgradeClaim(ctx context.Context, name, incarnation string
 		p.mu.Unlock()
 
 		return fmt.Errorf("%w: %s", ErrUnregistered, name)
+	}
+
+	if incarnation == "" || n.incarnation == "" {
+		p.mu.Unlock()
+
+		return fmt.Errorf("%w: node %q's upgrade claim names no process the plane holds", ErrRefused, name)
 	}
 
 	if err := supersededLocked(n, name, incarnation); err != nil {
@@ -69,24 +133,27 @@ func (p *Plane) RecordUpgradeClaim(ctx context.Context, name, incarnation string
 		return nil
 	}
 
-	p.claims.mu.Lock()
-	defer p.claims.mu.Unlock()
+	release, err := p.claims.turn(ctx, name)
+	if err != nil {
+		return err
+	}
 
-	if p.claims.written[name] == (writtenClaim{epoch: epoch, claim: encoded}) {
+	defer release()
+
+	want := writtenClaim{epoch: epoch, claim: encoded}
+	if p.claims.cached(name) == want {
 		return nil
 	}
 
 	// A FENCE THAT DID NOT MATCH IS A REGISTRATION THAT MOVED, this process's own
 	// as often as another's, so the answer is to report again, not superseded.
 	if err := p.registrar.RecordUpgradeClaim(ctx, name, epoch, encoded); err != nil {
+		p.claims.remember(name, nil)
+
 		return fmt.Errorf("nodeplane: could not keep node %q's upgrade claim: %w", name, err)
 	}
 
-	if p.claims.written == nil {
-		p.claims.written = make(map[string]writtenClaim)
-	}
-
-	p.claims.written[name] = writtenClaim{epoch: epoch, claim: encoded}
+	p.claims.remember(name, &want)
 
 	return nil
 }
@@ -116,7 +183,8 @@ func (h *handler) upgradeClaim(w http.ResponseWriter, r *http.Request) {
 	node := r.PathValue("node")
 
 	switch err := h.plane.RecordUpgradeClaim(r.Context(), node, r.Header.Get(nodeapi.HeaderIncarnation), claim); {
-	case errors.Is(err, ErrSuperseded), errors.Is(err, ErrUnregistered), errors.Is(err, ErrRefused):
+	case errors.Is(err, ErrSuperseded), errors.Is(err, ErrUnregistered), errors.Is(err, ErrRefused),
+		errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		writeStoreErr(w, err)
 
 		return

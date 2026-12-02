@@ -392,6 +392,12 @@ func cmdRolloutStatus(ctx context.Context, env cli.Env, args []string) error {
 
 	printRolloutNodes(env, nodes)
 
+	return printKeptClaims(ctx, env, store, movingHosts(nodes))
+}
+
+// movingHosts are the hosts a rollout has told to move and not yet seen settle:
+// each holds its own transaction's claim while it runs, a rollback included.
+func movingHosts(nodes []rollout.Node) map[string]bool {
 	moving := map[string]bool{}
 
 	for i := range nodes {
@@ -402,14 +408,16 @@ func cmdRolloutStatus(ctx context.Context, env cli.Env, args []string) error {
 		}
 	}
 
-	return printKeptClaims(ctx, env, store, moving)
+	return moving
 }
 
 // printKeptClaims names every host whose node reports a claim on its upgrade
 // root that refuses every upgrade until somebody acts (#1256), with what holds
 // it and the commands that clear it; `billet rollout retry` is refused for such
 // a host here. A host the open rollout is moving holds its own transaction's
-// claim, and is left out. A read that fails is the command's error.
+// claim while that runs, so it is marked so and its remedy is for an updater
+// that stopped: one that died mid-drain leaves the host and the rollout where
+// nothing else names them. A read that fails is the command's error.
 func printKeptClaims(ctx context.Context, env cli.Env, store *rollout.Store, moving map[string]bool) error {
 	registrations, err := store.Registrations(ctx)
 	if err != nil {
@@ -420,7 +428,7 @@ func printKeptClaims(ctx context.Context, env cli.Env, store *rollout.Store, mov
 
 	for i := range registrations {
 		r := &registrations[i]
-		if !r.UpgradeClaim.Refuses() || moving[r.Name] {
+		if !r.UpgradeClaim.Refuses() {
 			continue
 		}
 
@@ -431,6 +439,13 @@ func printKeptClaims(ctx context.Context, env cli.Env, store *rollout.Store, mov
 		}
 
 		// A NODE'S REPORT IS A FOREIGN PROCESS'S TEXT and each is one line.
+		if moving[r.Name] {
+			fmt.Fprintf(env.Stdout, "  %s (this rollout is moving it)  %s\n    if its updater stopped: %s\n", r.Name,
+				escapeControl(r.UpgradeClaim.Describe()), escapeControl(r.UpgradeClaim.Remedy(r.Name)))
+
+			continue
+		}
+
 		fmt.Fprintf(env.Stdout, "  %s  %s\n    to clear it: %s\n", r.Name, escapeControl(r.UpgradeClaim.Describe()),
 			escapeControl(r.UpgradeClaim.Remedy(r.Name)))
 	}
