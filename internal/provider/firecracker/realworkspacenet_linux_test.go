@@ -616,7 +616,7 @@ func (n *realWorkspaceNet) workspace(t *testing.T, tag, name string) *realWorksp
 		t.Fatalf("claim the jail of %s: %v", name, err)
 	}
 
-	res, err := p.claimResources(j)
+	res, err := p.claimResources(t.Context(), j)
 	if err != nil {
 		t.Fatalf("claim the resources of %s: %v", name, err)
 	}

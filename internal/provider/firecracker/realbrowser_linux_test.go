@@ -550,11 +550,3 @@ func (c *cdpClient) readFrame() ([]byte, error) {
 		}
 	}
 }
-
-// teardownContext bounds one step of a real test's teardown, outliving the test's own
-// context: a step that stalls is said, and the steps after it still run.
-func teardownContext(t *testing.T) (context.Context, context.CancelFunc) {
-	t.Helper()
-
-	return context.WithTimeout(context.WithoutCancel(t.Context()), 3*time.Minute)
-}

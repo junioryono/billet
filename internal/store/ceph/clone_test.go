@@ -44,6 +44,14 @@ type cloneFake struct {
 	lockLsFailures int
 	// lockRmCommitsThenFails makes the next `lock rm` take effect and answer an error.
 	lockRmCommitsThenFails bool
+	// snapList, when set, is what `rbd snap ls` answers, and snapListErr fails it;
+	// poolList, when set, is what the pool's `rbd ls` answers, and poolListErr fails it.
+	snapList    string
+	snapListErr error
+	poolList    string
+	poolListErr error
+	// poolListSeq, when set, is what each pool `rbd ls` answers in turn before poolList.
+	poolListSeq []string
 }
 
 func newCloneFake() *cloneFake {
@@ -131,6 +139,13 @@ func (f *cloneFake) run(ctx context.Context, _ string, args []string) ([]byte, e
 		return fmt.Appendf(nil, `{"size":%d,"parent":{"pool":"billet-images","image":"ubuntu",`+
 			`"snapshot":"g20261020000000"}}`, f.size), nil
 	case "snap ls":
+		switch {
+		case f.snapListErr != nil:
+			return nil, f.snapListErr
+		case f.snapList != "":
+			return []byte(f.snapList), nil
+		}
+
 		if f.reaped {
 			return []byte(`[{"id":2,"name":"g20261021000000"}]`), nil
 		}
@@ -174,6 +189,20 @@ func (f *cloneFake) run(ctx context.Context, _ string, args []string) ([]byte, e
 			return nil, nil
 		}
 	case "ls":
+		if len(f.poolListSeq) > 0 {
+			next := f.poolListSeq[0]
+			f.poolListSeq = f.poolListSeq[1:]
+
+			return []byte(next), nil
+		}
+
+		switch {
+		case f.poolListErr != nil:
+			return nil, f.poolListErr
+		case f.poolList != "":
+			return []byte(f.poolList), nil
+		}
+
 		// THE SHARE-LOCK IMAGE IS THERE, so a retirement key it lacks was never written.
 		return []byte(`["` + goldenShareLockName + `"]`), nil
 	case "image-meta get":
