@@ -187,7 +187,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 67
+	Version = 68
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -896,6 +896,20 @@ const (
 	// registered at this version (alloc.WorkspaceWireVersion), so it can always be given
 	// its secrets. MinVersion does not move.
 	VersionWorkspaceSecrets = 67
+
+	// VersionBrowserContexts is the version from which a node carries an application's
+	// browser context (#1023): it saves a persisting session's profile into a spool of its
+	// own (CommandBrowserSave, WorkspaceResult.Saved), serves and receives a pack over a
+	// profile stream (StreamBrowserProfile, on the bulk channel), and restores a pushed
+	// pack when a start names it (BrowserStart.Profile, WorkspaceResult.ProfileAbsent).
+	//
+	// REFUSED, NEVER REPORTED: an older node would decode a start naming a profile
+	// leniently, ignore it and start a fresh browser the session would take for its
+	// context, and would refuse the save and the stream by kind; so the plane sends a save
+	// or a start naming a profile, and opens a profile stream, only to a process at this
+	// version, and a session of a context is placed only on a host registered at it
+	// (alloc.ContextWireVersion, held equal). MinVersion does not move.
+	VersionBrowserContexts = 68
 )
 
 // Range is the span of wire versions a build speaks, inclusive at both ends.

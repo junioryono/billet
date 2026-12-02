@@ -99,6 +99,11 @@ func requirePageReporting(ctx context.Context, p provider.Provider) error {
 // node process to continue measuring it from (#384).
 const usageCheckpointDir = "usage"
 
+// browserProfilesDir is where, under the node's state directory, a browser context's
+// profile is spooled between its session's guest and the plane (#1023): a saved pack
+// for the plane to read, and a pack a start restores.
+const browserProfilesDir = "browser-profiles"
+
 // The sampler reports through usage.Observer, which the usage package declares
 // and internal/metrics satisfies without either importing the other.
 var _ jobusage.Observer = (*metrics.UsageObserver)(nil)

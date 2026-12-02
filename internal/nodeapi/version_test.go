@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/junioryono/billet/internal/alloc"
+	"github.com/junioryono/billet/internal/guestbrowser"
 )
 
 // THE HIGHEST VERSION BOTH BUILDS SPEAK, and nothing else.
@@ -200,6 +201,15 @@ func TestBarrierVersionsAgree(t *testing.T) {
 	if VersionBrowserSessions != alloc.BrowserWireVersion {
 		t.Errorf("nodeapi.VersionBrowserSessions = %d, alloc.BrowserWireVersion = %d: a host between the two "+
 			"would be placed a browser session it is never sent", VersionBrowserSessions, alloc.BrowserWireVersion)
+	}
+	if VersionBrowserContexts != alloc.ContextWireVersion {
+		t.Errorf("nodeapi.VersionBrowserContexts = %d, alloc.ContextWireVersion = %d: a host between the two "+
+			"would be placed a context's session whose profile it is never sent", VersionBrowserContexts,
+			alloc.ContextWireVersion)
+	}
+	if MaxProfile != guestbrowser.MaxPack {
+		t.Errorf("nodeapi.MaxProfile = %d, guestbrowser.MaxPack = %d: a profile the engine packs would be "+
+			"refused on the wire, or the wire would carry one the engine refuses", MaxProfile, guestbrowser.MaxPack)
 	}
 	if VersionStartOnStore != alloc.WorkspaceRecoveryWireVersion {
 		t.Errorf("nodeapi.VersionStartOnStore = %d, alloc.WorkspaceRecoveryWireVersion = %d: a node between the "+

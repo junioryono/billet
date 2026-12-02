@@ -394,7 +394,8 @@ func (n *Node) Run(ctx context.Context, host NodeHost) error {
 	// the runner needs no idea it is remote: the interfaces it already took are
 	// the seam the network went through.
 	runnerOpts := []node.Option{node.WithMaxCustody(maxCustody),
-		node.WithUsageCheckpoints(filepath.Join(cfg.Node.StateDir, usageCheckpointDir))}
+		node.WithUsageCheckpoints(filepath.Join(cfg.Node.StateDir, usageCheckpointDir)),
+		node.WithBrowserProfiles(filepath.Join(cfg.Node.StateDir, browserProfilesDir))}
 	if cacheService != nil {
 		runnerOpts = append(runnerOpts, node.WithCacheService(cacheService))
 	}

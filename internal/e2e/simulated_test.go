@@ -43,6 +43,17 @@ type gatedProvider struct {
 	// signalled once when a Destroy reaches the gate.
 	hold    chan struct{}
 	entered chan struct{}
+	// holdName, when set, holds only the Destroy of the instance of that name; every other
+	// goes through.
+	holdName string
+	// onEnter, when set, runs as a held Destroy reaches the gate, before it waits: what a
+	// test reads there is what held when the teardown began.
+	onEnter func()
+
+	// elsewhere, when set, hides from List an instance it says runs on another node: two
+	// nodes on one simulated machine would otherwise each list the other's VMMs and sweep
+	// them as orphans, which no real host sees, since its provider lists only what runs on it.
+	elsewhere func(ctx context.Context, name string) (bool, error)
 
 	// requestOnlyOn makes every Destroy answer TeardownRequested and remove
 	// nothing, a backend that accepted the request and proved nothing, and
@@ -60,16 +71,59 @@ type gatedProvider struct {
 // called again with false.
 func (g *gatedProvider) requestOnly(on bool) { g.requestOnlyOn.Store(on) }
 
+// listOnly hides from List what elsewhere says runs on another node.
+func (g *gatedProvider) listOnly(elsewhere func(ctx context.Context, name string) (bool, error)) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	g.elsewhere = elsewhere
+}
+
+// holdDestroysOf arms the gate for the instance named name alone: an orphan's or another
+// job's destroy meanwhile is neither held nor taken for it.
+func (g *gatedProvider) holdDestroysOf(name string, onEnter func()) (entered <-chan struct{}, release func()) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	// ARMED WHOLE UNDER ONE LOCK: a destroy of another instance meanwhile is never taken for
+	// the one named.
+	hold := make(chan struct{})
+	g.hold = hold
+	g.entered = make(chan struct{}, 1)
+	g.holdName, g.onEnter = name, onEnter
+
+	return g.entered, sync.OnceFunc(func() { close(hold) })
+}
+
+// named says the instance id is the one named name.
+func (g *gatedProvider) named(ctx context.Context, id, name string) bool {
+	instances, err := g.Provider.List(ctx)
+	if err != nil {
+		return false
+	}
+
+	for _, inst := range instances {
+		if inst.ID == id {
+			return inst.Name == name
+		}
+	}
+
+	return false
+}
+
 // holdDestroys arms the gate. The first Destroy to arrive signals entered and
 // waits until release is closed.
 func (g *gatedProvider) holdDestroys() (entered <-chan struct{}, release func()) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
-	g.hold = make(chan struct{})
+	// THE CHANNEL ARMED HERE IS THE ONE ITS RELEASE CLOSES, whatever is armed after.
+	hold := make(chan struct{})
+	g.hold = hold
 	g.entered = make(chan struct{}, 1)
+	g.holdName, g.onEnter = "", nil
 
-	return g.entered, sync.OnceFunc(func() { close(g.hold) })
+	return g.entered, sync.OnceFunc(func() { close(hold) })
 }
 
 func (g *gatedProvider) List(ctx context.Context) ([]*provider.Instance, error) {
@@ -82,11 +136,36 @@ func (g *gatedProvider) List(ctx context.Context) ([]*provider.Instance, error) 
 	}
 
 	instances, err := g.Provider.List(ctx)
-	if err == nil {
-		g.inventoryReads.Add(1)
+	if err != nil {
+		return nil, err
 	}
 
-	return instances, err
+	g.inventoryReads.Add(1)
+
+	g.mu.Lock()
+	elsewhere := g.elsewhere
+	g.mu.Unlock()
+
+	if elsewhere == nil {
+		return instances, nil
+	}
+
+	// AN INVENTORY WHOSE OWNERSHIP CANNOT BE READ IS NO INVENTORY: the listing fails whole,
+	// never shortened as though what it could not judge were gone.
+	mine := instances[:0]
+
+	for _, inst := range instances {
+		other, err := elsewhere(ctx, inst.Name)
+		if err != nil {
+			return nil, err
+		}
+
+		if !other {
+			mine = append(mine, inst)
+		}
+	}
+
+	return mine, nil
 }
 
 // awaitInventoryRead waits until the node has listed the host at least once
@@ -112,8 +191,16 @@ func (g *gatedProvider) awaitInventoryRead(t *testing.T, baseline int64) {
 
 func (g *gatedProvider) Destroy(ctx context.Context, id string) (provider.Teardown, error) {
 	g.mu.Lock()
-	hold, entered := g.hold, g.entered
+	hold, entered, name, onEnter := g.hold, g.entered, g.holdName, g.onEnter
 	g.mu.Unlock()
+
+	if hold != nil && name != "" && !g.named(ctx, id, name) {
+		hold = nil
+	}
+
+	if hold != nil && onEnter != nil {
+		onEnter()
+	}
 
 	if hold != nil {
 		select {

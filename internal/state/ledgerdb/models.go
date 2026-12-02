@@ -50,6 +50,45 @@ type ApplicationEvent struct {
 	Detail        string
 }
 
+type BrowserContext struct {
+	ID             string
+	ApplicationID  string
+	ExternalID     string
+	Chosen         string
+	Pinned         string
+	PinnedGoldenID string
+	PinnedChrome   string
+	EgressPool     string
+	Stealth        int64
+	ReadyVersion   string
+	Epoch          int64
+	CreatedAt      string
+	CreatedBy      string
+	DeletedAt      string
+	DeletedBy      string
+}
+
+type BrowserContextVersion struct {
+	ID          string
+	ContextID   string
+	SessionID   string
+	State       string
+	GoldenID    string
+	Chrome      string
+	Identity    string
+	ObjectKey   string
+	Store       string
+	DataKeyID   string
+	PlainSize   int64
+	PlainDigest string
+	SealedSize  int64
+	Reason      string
+	SaveBy      string
+	CreatedAt   string
+	SettledAt   string
+	BlobGoneAt  string
+}
+
 type BrowserSession struct {
 	ID             string
 	ApplicationID  string
@@ -79,6 +118,8 @@ type BrowserSession struct {
 	StartedAt      string
 	EndedAt        string
 	Detail         string
+	Persist        int64
+	FromVersion    string
 }
 
 type CacheBlock struct {

@@ -51,6 +51,7 @@ jobs:
           - { package: ./internal/guestbrowser, fuzz: FuzzUnpack }
           - { package: ./internal/guestbrowser, fuzz: FuzzReadReply }
           - { package: ./internal/workspacesecret, fuzz: FuzzAParsedPathNeverEscapesItsRoot }
+          - { package: ./internal/sealing, fuzz: FuzzAnOpenedStreamIsWholeOrRefused }
     steps:
       - uses: actions/checkout@v6
 

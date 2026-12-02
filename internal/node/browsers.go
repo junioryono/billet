@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
+	"os"
 	"strconv"
 	"sync"
 	"time"
@@ -91,7 +93,13 @@ func askedOf(b *nodeapi.BrowserStart, id guestbrowser.Identity) (string, error) 
 		return "", fmt.Errorf("encode the browser session's identity: %w", err)
 	}
 
-	return b.Session + "\x00" + strconv.FormatBool(b.Learn) + "\x00" + string(identity), nil
+	// AND THE PROFILE IT RESTORES: a start from another pack is another start.
+	var profile string
+	if b.Profile != nil {
+		profile = strconv.FormatInt(b.Profile.Size, 10) + ":" + b.Profile.Digest
+	}
+
+	return b.Session + "\x00" + strconv.FormatBool(b.Learn) + "\x00" + string(identity) + "\x00" + profile, nil
 }
 
 // browserSpec is the spec a browser session's VMM is started from: its namespace, with no
@@ -146,6 +154,10 @@ func (r *Runner) browserLaunch(ctx context.Context, cmd nodeapi.WorkspaceCommand
 	refuse := func(err error) error {
 		out.NothingStarted = r.nothingStarted(ctx, name)
 
+		if out.NothingStarted {
+			r.forgetProfiles(cmd.Compute)
+		}
+
 		return err
 	}
 
@@ -176,6 +188,33 @@ func (r *Runner) browserLaunch(ctx context.Context, cmd nodeapi.WorkspaceCommand
 		return refuse(err)
 	}
 
+	if cmd.Browser.Launch != "" {
+		return refuse(errors.New("a browser session's start names a launch, which only a save stops"))
+	}
+
+	// A PROFILE THE START RESTORES IS HERE, VERIFIED, BEFORE ANYTHING IS ASKED (#1023),
+	// whenever its spool holds it. One absent is said so, nothing done, for the plane to
+	// push again, unless this process answered the start already, which it answers again
+	// without it while its engine runs that launch.
+	var pack *os.File
+
+	if p := cmd.Browser.Profile; p != nil {
+		pack, err = r.loadedProfile(ctx, cmd.Compute, cmd.Browser.Session, *p)
+
+		_, answered := r.browsers.get(cmd.Compute)
+
+		switch {
+		case errors.Is(err, errProfileAbsent) && !answered:
+			out.ProfileAbsent, out.NotAttempted = true, true
+
+			return err
+		case err != nil && !errors.Is(err, errProfileAbsent):
+			return err
+		case pack != nil:
+			defer func() { _ = pack.Close() }()
+		}
+	}
+
 	_, found, err := r.provider.Find(ctx, name)
 	if err != nil {
 		return fmt.Errorf("find %s: %w", name, err)
@@ -198,6 +237,12 @@ func (r *Runner) browserLaunch(ctx context.Context, cmd nodeapi.WorkspaceCommand
 	if _, err := host.LaunchBrowser(ctx, spec, cmd.Snapshot, providerSnapshotEvidence(*cmd.Golden)); err != nil {
 		out.Absent = errors.Is(err, provider.ErrGoldenAbsent)
 		out.NothingStarted = r.nothingStarted(ctx, name)
+
+		// A START THAT PROVED NOTHING STARTED IS ENDED, and no destroy follows it: its
+		// profile goes now, never left on the node.
+		if out.NothingStarted {
+			r.forgetProfiles(cmd.Compute)
+		}
 
 		return fmt.Errorf("start browser session %s: %w", cmd.Browser.Session, err)
 	}
@@ -222,13 +267,28 @@ func (r *Runner) browserLaunch(ctx context.Context, cmd nodeapi.WorkspaceCommand
 		}
 	}
 
-	started, err := r.startEngine(ctx, host, cmd.Compute, name, cmd.Browser.Session, id, cmd.Browser.Learn)
+	// A START ASKED AGAIN AFTER THIS PROCESS ANSWERED IT, whose engine no longer runs it,
+	// needs its profile again, which the plane pushes before it asks again.
+	if cmd.Browser.Profile != nil && pack == nil {
+		out.ProfileAbsent = true
+
+		return errProfileAbsent
+	}
+
+	started, err := r.startEngine(ctx, host, cmd.Compute, name, cmd.Browser.Session, id, cmd.Browser.Learn, pack,
+		profileSize(cmd.Browser.Profile))
 	if err != nil {
 		// AN ENGINE THAT WILL NEVER START IS ENDED WITH ITS FORK, which holds nothing of
 		// anyone's: the session fails rather than being asked again for ever. Anything
 		// else is could-not-tell, and the launch is asked again, finding its fork.
 		if engineWillNeverStart(err) {
 			r.endBrowserFork(ctx, name, out)
+
+			// ITS PROFILE GOES WITH IT once nothing started is proved, since no destroy follows
+			// that proof.
+			if out.NothingStarted {
+				r.forgetProfiles(cmd.Compute)
+			}
 		}
 
 		return fmt.Errorf("start the browser of session %s: %w", cmd.Browser.Session, err)
@@ -247,7 +307,26 @@ func (r *Runner) browserLaunch(ctx context.Context, cmd nodeapi.WorkspaceCommand
 	r.browsers.put(cmd.Compute, browserStart{asked: asked, launch: started.Launch, answer: answer})
 	out.Browser = &answer
 
+	// THE PROFILE IS THE ENGINE'S NOW: its spool is removed, and a start asked again is
+	// answered by the launch it made.
+	if cmd.Browser.Profile != nil {
+		if path, err := r.profilePath(cmd.Compute, cmd.Browser.Session, profileLoaded); err == nil {
+			if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				r.log.Warn("could not remove a restored browser profile", "compute", cmd.Compute, "error", err)
+			}
+		}
+	}
+
 	return nil
+}
+
+// profileSize is the size of the profile a start restores, zero for none.
+func profileSize(p *nodeapi.BrowserProfile) int64 {
+	if p == nil {
+		return 0
+	}
+
+	return p.Size
 }
 
 // answeredAgain says whether the start known is still the one the engine runs, so its answer
@@ -318,7 +397,7 @@ func (r *Runner) endBrowserFork(ctx context.Context, name string, out *nodeapi.W
 // profile loses nothing by. One this process answered is answered again before this
 // (answeredAgain), never ended.
 func (r *Runner) startEngine(ctx context.Context, host provider.BrowserHost, compute, name, session string,
-	id guestbrowser.Identity, learn bool,
+	id guestbrowser.Identity, learn bool, pack *os.File, size int64,
 ) (guestbrowser.Started, error) {
 	report, err := engineCall(ctx, host, name, session, func(conn net.Conn) (guestbrowser.Report, error) {
 		return guestbrowser.Status(ctx, conn)
@@ -349,8 +428,14 @@ func (r *Runner) startEngine(ctx context.Context, host provider.BrowserHost, com
 		start = guestbrowser.StartLearning
 	}
 
+	// A PROFILE IS RESTORED FROM ITS VERIFIED SPOOL, read from its start each time the
+	// engine is asked; none is a fresh one.
 	return engineCall(ctx, host, name, session, func(conn net.Conn) (guestbrowser.Started, error) {
-		return start(ctx, conn, id, nil, 0)
+		if pack == nil {
+			return start(ctx, conn, id, nil, 0)
+		}
+
+		return start(ctx, conn, id, io.NewSectionReader(pack, 0, size), size)
 	})
 }
 

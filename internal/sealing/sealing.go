@@ -1021,27 +1021,33 @@ func (r Ring) SealValue(ctx context.Context, dataKey DataKeyPlace, wrapped strin
 		return "", errors.New("sealing: a value is sealed only under its own owner's data key")
 	}
 
-	at, service, err := r.where(dataKey.KeyID)
-	if err != nil {
-		return "", err
-	}
-
-	var dek Key
-
-	if at.remote {
-		dek, err = service.Unwrap(ctx, at.ref, wrapped, dataKeyBinding(r.deployment, dataKey))
-	} else {
-		var kek Key
-		if kek, err = r.read(dataKey.KeyID); err == nil {
-			dek, err = UnwrapDataKey(kek, r.deployment, dataKey, wrapped)
-		}
-	}
-
+	dek, err := r.sealingKey(ctx, dataKey, wrapped)
 	if err != nil {
 		return "", err
 	}
 
 	return SealValue(dek, r.deployment, place, v)
+}
+
+// sealingKey is the data key wrapped for dataKey, to seal something new under: a local
+// key's file read again rather than answered from what the ring holds, and a key in a
+// service asked.
+func (r Ring) sealingKey(ctx context.Context, dataKey DataKeyPlace, wrapped string) (Key, error) {
+	at, service, err := r.where(dataKey.KeyID)
+	if err != nil {
+		return Key{}, err
+	}
+
+	if at.remote {
+		return service.Unwrap(ctx, at.ref, wrapped, dataKeyBinding(r.deployment, dataKey))
+	}
+
+	kek, err := r.read(dataKey.KeyID)
+	if err != nil {
+		return Key{}, err
+	}
+
+	return UnwrapDataKey(kek, r.deployment, dataKey, wrapped)
 }
 
 // OpenValue opens a value sealed under the data key wrapped for dataKey, for the
