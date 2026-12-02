@@ -728,6 +728,10 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 		return c.endStart(ctx, cmp, fmt.Errorf("workspace %s cannot be started: %w", ws.ID, err))
 	}
 
+	if ended, err := c.resumeOnlyWhereTold(ctx, ws, cmp); ended || err != nil {
+		return err
+	}
+
 	body := nodeapi.WorkspaceCommand{
 		Workspace: ws.ID, Volume: ws.Volume, Owner: ws.Owner, Organisation: ws.Organisation,
 		Repository: ws.Repository, Store: cmp.StoreID,
@@ -794,16 +798,6 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 	target, ok := c.wire.WorkspaceTargetOf(cmp.Node)
 	if !ok {
 		return nil
-	}
-
-	// A RESUMED CONVERSATION ONLY TO A PROCESS THAT CAN BE TOLD (#1037): one a version
-	// behind starts its agent on a conversation of its own, the end of the one resumed, so
-	// a create that resumes one is ended there, saying why, before anything is minted for
-	// it. A suspended workspace's resume restores an agent already running, and asks none.
-	if ws.ConversationResumed && kind != nodeapi.CommandWorkspaceResume && target.Wire < nodeapi.VersionHomes {
-		return c.endStart(ctx, cmp, fmt.Errorf("workspace %s resumes a conversation, and its host %s speaks "+
-			"wire %d, older than %d, so its agent could not be told to resume it", ws.ID, cmp.Node, target.Wire,
-			nodeapi.VersionHomes))
 	}
 
 	deliveries, ready := c.startToken(ctx, ws, cmp, target)
@@ -884,6 +878,22 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 	c.startedWithToken(ctx, ws, cmp, deliveries, res)
 	c.startedWithHome(cmp, deliveries, homeMade, target.Incarnation)
 
+	// ITS CONVERSATION IS IN ITS OWNER'S HOME (#1037): the start the node accepted carried
+	// the home, which the node attaches before it starts anything or refuses the start.
+	// Recorded though the pass ends; one not recorded leaves the conversation unresumable,
+	// the safe side.
+	if deliveries.Has(nodeapi.DeliveryHome) && !ws.ConversationHome {
+		recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unattemptedRecordBudget)
+		err := c.alloc.SetConversationHome(recordCtx, ws.ID)
+
+		cancel()
+
+		if err != nil {
+			c.log.Warn("could not record that a workspace's conversation is in its owner's home; it cannot be "+
+				"resumed elsewhere", "workspace", ws.ID, "error", err)
+		}
+	}
+
 	if noClone != "" && firstSend {
 		// RECORDED THOUGH THE PASS ENDS, as a start nothing acted on is: the start is proved.
 		recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unattemptedRecordBudget)
@@ -903,6 +913,40 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 	}
 
 	return c.alloc.FinishStart(ctx, ws.ID, current.Epoch, cmp.ID)
+}
+
+// resumeOnlyWhereTold holds back a create that resumes a conversation from a process that
+// cannot be told to (#1037): one older than VersionHomes starts its agent on a
+// conversation of its own, the end of the one resumed. A start no host was handed is
+// ended, saying why, before anything is fetched or minted for it. One a host already
+// took went to a process that could be told, since this check comes before every send,
+// so the process there now replaced it, and may hold a home key the start was given that
+// it cannot revoke: the start is held, never stopped through that process, until one
+// that can be told registers. A suspended workspace's resume restores an agent already
+// running, and is asked nothing here.
+func (c *Controller) resumeOnlyWhereTold(ctx context.Context, ws workspace.Workspace, cmp workspace.Compute) (
+	bool, error,
+) {
+	if !ws.ConversationResumed || ws.State != workspace.StateCreating {
+		return false, nil
+	}
+
+	target, ok := c.wire.WorkspaceTargetOf(cmp.Node)
+	if !ok || target.Wire >= nodeapi.VersionHomes {
+		return false, nil
+	}
+
+	why := fmt.Errorf("workspace %s resumes a conversation, and its host %s speaks wire %d, older than %d, so "+
+		"its agent could not be told to resume it", ws.ID, cmp.Node, target.Wire, nodeapi.VersionHomes)
+
+	if cmp.Phase == workspace.PhasePlaced {
+		return true, c.endStart(ctx, cmp, why)
+	}
+
+	c.log.Warn("a start that resumes a conversation is held: the process on its host is older than the one "+
+		"that took it", "compute", cmp.ID, "node", cmp.Node, "reason", why)
+
+	return true, nil
 }
 
 // endStart ends a start that must not go ahead (a workspace whose recorded network the

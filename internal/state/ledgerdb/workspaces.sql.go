@@ -631,7 +631,7 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
        updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
        secrets_refusal, request_guarded, removal_refusal, ref, clone_state, clone_refusal,
-       conversation, conversation_resumed, checkout_branch
+       conversation, conversation_resumed, checkout_branch, conversation_home
   FROM workspaces
  WHERE state NOT IN ('destroyed', 'failed')
  ORDER BY created_at, id
@@ -687,7 +687,50 @@ func (q *Queries) ListOpenWorkspaces(ctx context.Context) ([]Workspace, error) {
 			&i.Conversation,
 			&i.ConversationResumed,
 			&i.CheckoutBranch,
+			&i.ConversationHome,
 		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listOpenWorkspacesOfConversation = `-- name: ListOpenWorkspacesOfConversation :many
+SELECT id, name, state FROM workspaces
+ WHERE owner_id = $1 AND conversation = $2 AND conversation <> ''
+   AND state NOT IN ('destroyed', 'failed')
+`
+
+type ListOpenWorkspacesOfConversationParams struct {
+	OwnerID      int64
+	Conversation string
+}
+
+type ListOpenWorkspacesOfConversationRow struct {
+	ID    string
+	Name  string
+	State string
+}
+
+// One person's open workspaces on a conversation, by the partial index migration 107
+// made: the ones that may still have an agent on it (#1037).
+func (q *Queries) ListOpenWorkspacesOfConversation(ctx context.Context, arg ListOpenWorkspacesOfConversationParams) ([]ListOpenWorkspacesOfConversationRow, error) {
+	rows, err := q.db.QueryContext(ctx, listOpenWorkspacesOfConversation, arg.OwnerID, arg.Conversation)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListOpenWorkspacesOfConversationRow
+	for rows.Next() {
+		var i ListOpenWorkspacesOfConversationRow
+		if err := rows.Scan(&i.ID, &i.Name, &i.State); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -939,7 +982,7 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
        updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
        secrets_refusal, request_guarded, removal_refusal, ref, clone_state, clone_refusal,
-       conversation, conversation_resumed, checkout_branch
+       conversation, conversation_resumed, checkout_branch, conversation_home
   FROM workspaces
  WHERE (CAST($1 AS BIGINT) = 1 OR state NOT IN ('destroyed', 'failed'))
  ORDER BY created_at DESC, id
@@ -1001,6 +1044,7 @@ func (q *Queries) ListWorkspaces(ctx context.Context, arg ListWorkspacesParams) 
 			&i.Conversation,
 			&i.ConversationResumed,
 			&i.CheckoutBranch,
+			&i.ConversationHome,
 		); err != nil {
 			return nil, err
 		}
@@ -1021,7 +1065,7 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
        updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
        secrets_refusal, request_guarded, removal_refusal, ref, clone_state, clone_refusal,
-       conversation, conversation_resumed, checkout_branch
+       conversation, conversation_resumed, checkout_branch, conversation_home
   FROM workspaces
  WHERE owner_id = $1 AND owner_id > 0 AND conversation = $2 AND conversation <> ''
  ORDER BY created_at DESC, id
@@ -1085,6 +1129,7 @@ func (q *Queries) ListWorkspacesOfConversation(ctx context.Context, arg ListWork
 			&i.Conversation,
 			&i.ConversationResumed,
 			&i.CheckoutBranch,
+			&i.ConversationHome,
 		); err != nil {
 			return nil, err
 		}
@@ -1105,7 +1150,7 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
        updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
        secrets_refusal, request_guarded, removal_refusal, ref, clone_state, clone_refusal,
-       conversation, conversation_resumed, checkout_branch
+       conversation, conversation_resumed, checkout_branch, conversation_home
   FROM workspaces
  WHERE owner_id = $1 AND owner_id > 0
    AND (CAST($2 AS BIGINT) = 1 OR state NOT IN ('destroyed', 'failed'))
@@ -1170,6 +1215,7 @@ func (q *Queries) ListWorkspacesOfOwner(ctx context.Context, arg ListWorkspacesO
 			&i.Conversation,
 			&i.ConversationResumed,
 			&i.CheckoutBranch,
+			&i.ConversationHome,
 		); err != nil {
 			return nil, err
 		}
@@ -1248,7 +1294,7 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
        updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
        secrets_refusal, request_guarded, removal_refusal, ref, clone_state, clone_refusal,
-       conversation, conversation_resumed, checkout_branch
+       conversation, conversation_resumed, checkout_branch, conversation_home
   FROM workspaces WHERE id = $1
 `
 
@@ -1294,6 +1340,7 @@ func (q *Queries) ReadWorkspace(ctx context.Context, id string) (Workspace, erro
 		&i.Conversation,
 		&i.ConversationResumed,
 		&i.CheckoutBranch,
+		&i.ConversationHome,
 	)
 	return i, err
 }
@@ -1610,6 +1657,20 @@ func (q *Queries) SetWorkspaceComputePhase(ctx context.Context, arg SetWorkspace
 		arg.ID,
 		arg.Epoch,
 	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const setWorkspaceConversationHome = `-- name: SetWorkspaceConversationHome :execrows
+UPDATE workspaces SET conversation_home = 1 WHERE id = $1 AND conversation_home = 0
+`
+
+// A start of the workspace its node accepted carried its owner's home (#1037), so its
+// agent kept its conversation there. Set once, never cleared, and it moves no epoch.
+func (q *Queries) SetWorkspaceConversationHome(ctx context.Context, id string) (int64, error) {
+	result, err := q.db.ExecContext(ctx, setWorkspaceConversationHome, id)
 	if err != nil {
 		return 0, err
 	}

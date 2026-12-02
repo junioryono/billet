@@ -1,15 +1,91 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/junioryono/billet/internal/alloc"
+	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/workspace"
 	"github.com/junioryono/billet/internal/workspacectl"
 )
+
+// renamedAccess is grantedAccess whose proof names the repository by an id a test sets: a
+// repository renamed and its name given to another answers another id.
+type renamedAccess struct {
+	grantedAccess
+
+	mu         sync.Mutex
+	repository int64
+}
+
+func (r *renamedAccess) ProveNewOwner(context.Context, string, string, string) (alloc.ProvedOwner, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	proved := provedOctocat
+	if r.repository != 0 {
+		proved.Repository = r.repository
+	}
+
+	return proved, nil
+}
+
+func (r *renamedAccess) set(repository int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.repository = repository
+}
+
+// conversationController is a controller whose node speaks this build's wire and attaches
+// EFS homes, as a deployment that keeps conversations in its owners' homes does, its
+// proofs answered by access.
+func conversationController(t *testing.T, access *renamedAccess) (*workspacectl.Controller, *alloc.Allocator,
+	*scriptedWire,
+) {
+	t.Helper()
+
+	clock := &tokenClock{t: time.Date(2026, 12, 2, 9, 0, 0, 0, time.UTC)}
+
+	ctl, a, wire, _, _ := controllerOnLedger(t, &config.WorkspacesConfig{GoldenImages: []string{"img"},
+		Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{}}}},
+		workspacectl.WithClock(clock.now), workspacectl.WithHomes(&fakeHomes{clock: clock}),
+		workspacectl.WithWriteAccess(access))
+
+	registerAt(t, a, wire, nodeapi.Version)
+
+	wire.mu.Lock()
+	wire.wires = map[string]int{ctlNode: nodeapi.Version}
+	wire.homes = []string{config.HomesEFS}
+	wire.mu.Unlock()
+
+	return ctl, a, wire
+}
+
+// registerAt registers the scripted node again in the ledger at version, which placement
+// reads, and has the scripted wire answer under that registration.
+func registerAt(t *testing.T, a *alloc.Allocator, wire *scriptedWire, version int) {
+	t.Helper()
+
+	epoch, err := a.RegisterNode(t.Context(), alloc.NodeRegistration{
+		Name: ctlNode, Provider: config.ProviderFirecracker, VCPU: 16, Memory: 64 * config.GiB,
+		WireMin: nodeapi.MinVersion, WireMax: version, WireVersion: version, RunsWorkspaces: true, BuildsGoldens: true,
+		GoldenStore: ctlStore, SuspendsWorkspaces: true,
+	})
+	if err != nil {
+		t.Fatalf("RegisterNode at %d: %v", version, err)
+	}
+
+	wire.mu.Lock()
+	wire.epoch = epoch
+	wire.mu.Unlock()
+}
 
 // lastStart is the workspace command of the newest start of kind the wire was asked.
 func lastStart(t *testing.T, wire *scriptedWire, kind nodeapi.CommandKind) nodeapi.WorkspaceCommand {
@@ -29,27 +105,23 @@ func lastStart(t *testing.T, wire *scriptedWire, kind nodeapi.CommandKind) nodea
 	return nodeapi.WorkspaceCommand{}
 }
 
-// A RESUMED CONVERSATION IS LOOKED UP AMONG ITS ASKER'S OWN WORKSPACES, BY GITHUB'S ID
-// FOR THEM, AND RESUMED ONLY IN ITS OWN REPOSITORY (#1037): its repository and, unless the
-// asker names one, its branch are the newest holder's; a mismatched repository, no branch
-// either way, or an asker named by no id is refused before anything is recorded; and the
-// start carries the conversation, resumed, beside the workspace's name.
+// A RESUMED CONVERSATION IS ITS ASKER'S OWN, KEPT IN THEIR HOME, AND RESUMED ONLY IN ITS
+// OWN REPOSITORY (#1037): a start that carried its owner's home records that its
+// conversation is kept there; a resume looks the conversation up among the asker's own
+// workspaces by GitHub's id for them, takes its repository and, unless the asker names
+// one, its branch from the newest holder, and is refused for another repository by name
+// or by GitHub's id, for an asker named by no id, for a conversation none of theirs
+// recorded, while a workspace holds it, and with no branch either way; and the start
+// carries the conversation, resumed, beside the workspace's name.
 func TestAResumeIsTheAskersOwnConversationInItsOwnRepository(t *testing.T) {
 	t.Parallel()
 
-	ctl, a, wire, _ := cloneController(t)
-	golden := publishedGoldenFor(t, ctl, a)
+	access := &renamedAccess{}
+	ctl, a, wire := conversationController(t, access)
 	ctx := t.Context()
 
-	request := func(name string) workspacectl.CreateRequest {
-		return workspacectl.CreateRequest{Owner: "octocat", Organisation: "acme", Repository: "acme/web", Name: name,
-			By: "octocat", GoldenID: golden, OwnerID: provedOctocat.User}
-	}
-
-	first, err := ctl.Create(ctx, request("first"))
-	if err != nil {
-		t.Fatalf("Create: %v", err)
-	}
+	first := createdWorkspace(t, ctl, a, "first")
+	golden := first.GoldenID
 
 	passes(t, ctl, 2)
 
@@ -59,12 +131,11 @@ func TestAResumeIsTheAskersOwnConversationInItsOwnRepository(t *testing.T) {
 			got.AgentConversation, got.AgentResume, got.Name, first.Conversation)
 	}
 
-	conversation := first.Conversation
-	if err := a.SetCheckoutBranch(ctx, first.ID, "feature/resumed"); err != nil {
-		t.Fatal(err)
+	if row := workspaceRow(t, a, first.ID); !row.ConversationHome {
+		t.Fatal("a start that carried its owner's home did not record its conversation kept there")
 	}
 
-	removeWorkspace(t, ctl, a, first.ID)
+	conversation := first.Conversation
 
 	resume := func(name string, edit func(*workspacectl.CreateRequest)) (workspace.Workspace, error) {
 		req := workspacectl.CreateRequest{Owner: "octocat", Name: name, By: "octocat", GoldenID: golden,
@@ -75,6 +146,18 @@ func TestAResumeIsTheAskersOwnConversationInItsOwnRepository(t *testing.T) {
 
 		return ctl.Create(ctx, req)
 	}
+
+	// HELD WHILE ITS WORKSPACE RUNS, refused before GitHub is asked.
+	if _, err := resume("early", func(r *workspacectl.CreateRequest) { r.Ref = "main" }); !errors.Is(err,
+		alloc.ErrConversationHeld) {
+		t.Fatalf("a resume of a conversation a running workspace holds answered %v", err)
+	}
+
+	if err := a.SetCheckoutBranch(ctx, first.ID, "feature/resumed"); err != nil {
+		t.Fatal(err)
+	}
+
+	removeWorkspace(t, ctl, a, first.ID)
 
 	// EACH REFUSED BY ITS OWN RULE, not by a later check that would refuse it anyway: the
 	// golden's repository, the owner's proof, or a lookup that found nothing.
@@ -89,6 +172,9 @@ func TestAResumeIsTheAskersOwnConversationInItsOwnRepository(t *testing.T) {
 			says: "names nobody by GitHub's id"},
 		"another person's": {edit: func(r *workspacectl.CreateRequest) { r.OwnerID = provedOctocat.User + 1 },
 			is: workspacectl.ErrConversationUnknown},
+		"never recorded, named whole": {edit: func(r *workspacectl.CreateRequest) {
+			r.Resume, r.Repository, r.Ref = "0f8a3a3e-5c1d-4b7e-9a51-2e6b0c4d9f10", "acme/web", "main"
+		}, is: workspacectl.ErrConversationUnknown},
 		"not a conversation": {edit: func(r *workspacectl.CreateRequest) { r.Resume = strings.ToUpper(conversation) },
 			says: "UUID in lower case"},
 	} {
@@ -103,6 +189,15 @@ func TestAResumeIsTheAskersOwnConversationInItsOwnRepository(t *testing.T) {
 			t.Errorf("a resume of %s was refused %v, want %v", name, err, tc.is)
 		}
 	}
+
+	// A REPOSITORY RENAMED AND ITS NAME GIVEN TO ANOTHER is not the conversation's.
+	access.set(provedOctocat.Repository + 1)
+
+	if _, err := resume("renamed", nil); err == nil || !strings.Contains(err.Error(), "by GitHub's ids") {
+		t.Errorf("a resume whose repository GitHub now names by another id answered %v", err)
+	}
+
+	access.set(0)
 
 	if open, err := a.OpenWorkspaces(ctx); err != nil || len(open) != 0 {
 		t.Fatalf("refused resumes recorded %d workspaces (%v)", len(open), err)
@@ -139,41 +234,76 @@ func TestAResumeIsTheAskersOwnConversationInItsOwnRepository(t *testing.T) {
 	}
 }
 
-// A RESUMED CONVERSATION IS NEVER SENT TO A PROCESS THAT CANNOT BE TOLD (#1037): one older
-// than VersionHomes would start its agent on a conversation of its own, the end of the one
-// resumed, so the start is ended, saying why, and nothing is sent; a new conversation goes
-// to it as before, without the fields it does not read.
-func TestAResumeIsNeverSentWhereItsAgentCannotBeTold(t *testing.T) {
+// A CONVERSATION KEPT ON ITS WORKSPACE'S OWN DISK ENDED WITH IT (#1037): a workspace whose
+// start carried no home, as in a deployment keeping none, records none kept, and a
+// resume of its conversation is refused saying so, whatever the asker names.
+func TestAConversationNeverKeptInAHomeIsNotResumed(t *testing.T) {
 	t.Parallel()
 
-	ctl, a, wire, access, _ := cloneControllerWithAccess(t)
+	ctl, a, _, _ := cloneController(t)
 	golden := publishedGoldenFor(t, ctl, a)
 	ctx := t.Context()
 
-	wire.mu.Lock()
-	wire.wires = map[string]int{ctlNode: nodeapi.VersionHomes - 1}
-	wire.mu.Unlock()
-
 	first, err := ctl.Create(ctx, workspacectl.CreateRequest{Owner: "octocat", Organisation: "acme",
-		Repository: "acme/web", Name: "older", By: "octocat", GoldenID: golden, OwnerID: provedOctocat.User})
+		Repository: "acme/web", Name: "homeless", By: "octocat", GoldenID: golden, OwnerID: provedOctocat.User})
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
 
 	passes(t, ctl, 2)
 
-	if got := lastStart(t, wire, nodeapi.CommandWorkspaceLaunch); got.AgentConversation != "" || got.Name != "" {
-		t.Fatalf("a process older than VersionHomes was sent conversation %q beside %q", got.AgentConversation,
-			got.Name)
+	if row := workspaceRow(t, a, first.ID); row.ConversationHome {
+		t.Fatal("a start that carried no home recorded its conversation kept in one")
 	}
 
 	removeWorkspace(t, ctl, a, first.ID)
 
-	before := wire.count(nodeapi.CommandWorkspaceLaunch)
-	_, mintedBefore, _ := access.counts()
+	if _, err := ctl.Create(ctx, workspacectl.CreateRequest{Owner: "octocat", Name: "resumed", By: "octocat",
+		GoldenID: golden, OwnerID: provedOctocat.User, Resume: first.Conversation, Ref: "main"}); !errors.Is(err,
+		workspacectl.ErrConversationNotKept) {
+		t.Fatalf("a resume of a conversation never kept in a home answered %v", err)
+	}
+}
 
-	resumed, err := ctl.Create(ctx, workspacectl.CreateRequest{Owner: "octocat", Name: "resumed", By: "octocat",
-		GoldenID: golden, OwnerID: provedOctocat.User, Resume: first.Conversation, Ref: "main"})
+// A RESUMED CONVERSATION IS NEVER SENT TO A PROCESS THAT CANNOT BE TOLD (#1037): placement
+// takes it only to a node at VersionHomes; one whose process there is now older (a node
+// rolled back after it registered) is ended before anything is fetched or minted for it,
+// saying why, while it was handed to no host; and a new conversation goes to such a
+// process as before, without the fields it does not read.
+func TestAResumeIsNeverSentWhereItsAgentCannotBeTold(t *testing.T) {
+	t.Parallel()
+
+	ctl, a, wire := conversationController(t, &renamedAccess{})
+	ctx := t.Context()
+
+	first := createdWorkspace(t, ctl, a, "first")
+	passes(t, ctl, 2)
+	removeWorkspace(t, ctl, a, first.ID)
+
+	resumeReq := func(name string) workspacectl.CreateRequest {
+		return workspacectl.CreateRequest{Owner: "octocat", Name: name, By: "octocat", GoldenID: first.GoldenID,
+			OwnerID: provedOctocat.User, Resume: first.Conversation, Ref: "main"}
+	}
+
+	// PLACED ONLY ON A NODE THAT CAN BE TOLD: the ledger's node below VersionHomes takes none.
+	registerAt(t, a, wire, nodeapi.VersionHomes-1)
+	passes(t, ctl, 2)
+
+	if _, err := ctl.Create(ctx, resumeReq("unplaced")); !errors.Is(err, alloc.ErrNoCapacity) {
+		t.Fatalf("a resume with only a node below VersionHomes answered %v, want no capacity", err)
+	}
+
+	// PLACED, THEN ITS PROCESS IS OLDER: ended, nothing sent or made.
+	registerAt(t, a, wire, nodeapi.Version)
+	passes(t, ctl, 2)
+
+	wire.mu.Lock()
+	wire.wires = map[string]int{ctlNode: nodeapi.VersionHomes - 1}
+	wire.mu.Unlock()
+
+	before := wire.count(nodeapi.CommandWorkspaceLaunch)
+
+	resumed, err := ctl.Create(ctx, resumeReq("resumed"))
 	if err != nil {
 		t.Fatalf("Create resuming: %v", err)
 	}
@@ -184,11 +314,6 @@ func TestAResumeIsNeverSentWhereItsAgentCannotBeTold(t *testing.T) {
 		t.Fatalf("a resume was sent to a process older than VersionHomes (%d launches, %d before)", got, before)
 	}
 
-	// ENDED BEFORE ANYTHING WAS MADE FOR IT: no token minted, and the reason recorded.
-	if _, minted, _ := access.counts(); minted != mintedBefore {
-		t.Fatalf("a resume ended for its host's wire minted %d tokens", minted-mintedBefore)
-	}
-
 	cmp, err := a.WorkspaceCompute(ctx, resumed.CurrentCompute)
 	if err != nil {
 		t.Fatal(err)
@@ -196,6 +321,49 @@ func TestAResumeIsNeverSentWhereItsAgentCannotBeTold(t *testing.T) {
 
 	if cmp.Phase != workspace.PhaseRefused || !strings.Contains(cmp.Detail, "could not be told to resume it") {
 		t.Fatalf("the resume's compute is %s (%q), want refused for its host's wire", cmp.Phase, cmp.Detail)
+	}
+
+	for range 6 {
+		if workspaceRow(t, a, resumed.ID).State.Terminal() {
+			break
+		}
+
+		passes(t, ctl, 1)
+	}
+
+	// TAKEN BY A PROCESS THAT COULD BE TOLD, ITS ANSWER LOST, AND THAT PROCESS REPLACED BY AN
+	// OLDER ONE: held, never stopped through a process that cannot let go of the home the
+	// start was given.
+	wire.mu.Lock()
+	wire.wires = map[string]int{ctlNode: nodeapi.Version}
+	wire.loseLaunch = true
+	wire.mu.Unlock()
+
+	taken, err := ctl.Create(ctx, resumeReq("taken"))
+	if err != nil {
+		t.Fatalf("Create resuming again: %v", err)
+	}
+
+	passes(t, ctl, 1)
+
+	if got, err := a.WorkspaceCompute(ctx, taken.CurrentCompute); err != nil || got.Phase != workspace.PhaseLaunching {
+		t.Fatalf("the taken start's compute is %s (%v), want launching", got.Phase, err)
+	}
+
+	wire.mu.Lock()
+	wire.wires = map[string]int{ctlNode: nodeapi.VersionHomes - 1}
+	wire.mu.Unlock()
+
+	stops := wire.count(nodeapi.CommandWorkspaceDestroy)
+
+	passes(t, ctl, 2)
+
+	if got := wire.count(nodeapi.CommandWorkspaceDestroy); got != stops {
+		t.Fatalf("a taken start was stopped through a process older than VersionHomes (%d destroys)", got-stops)
+	}
+
+	if got, err := a.WorkspaceCompute(ctx, taken.CurrentCompute); err != nil || got.Phase != workspace.PhaseLaunching {
+		t.Fatalf("the taken start's compute is %s (%v), want it held launching", got.Phase, err)
 	}
 }
 

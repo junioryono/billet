@@ -1133,6 +1133,10 @@
             "description": "Conversation is the conversation billet asked its agent to start on, a UUID, and ConversationResumed whether that was a resume of one an earlier workspace held (#1037): what billet asked, not a proof the agent did it, since the conversation is in its owner's home, which billet never reads. Empty for a workspace from before.",
             "type": "string"
           },
+          "conversation_in_home": {
+            "description": "ConversationInHome says a start of it carried its owner's home, so its agent kept the conversation there and a create may resume it once it is removed; false, the conversation is on its own disk and ends with it.",
+            "type": "boolean"
+          },
           "conversation_resumed": {
             "type": "boolean"
           },
@@ -1222,6 +1226,7 @@
           "clone",
           "clone_refusal",
           "conversation",
+          "conversation_in_home",
           "conversation_resumed",
           "created_at",
           "destroyed_at",

@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 
@@ -279,11 +280,32 @@ type CreateRequest struct {
 	// workspaces may still hold. Its repository and, unless Ref names one, its ref are the
 	// newest of their workspaces that held it; Repository, when given, must be the same.
 	Resume string
+
+	// resumedRepository and resumedOrganisation are GitHub's ids for the repository and the
+	// organisation the resumed conversation's workspace was of, which the new proof must
+	// name again: a name renamed and given to another is not the conversation's.
+	resumedRepository, resumedOrganisation int64
 }
 
 // ErrConversationUnknown is a create that resumes a conversation none of the asker's
-// workspaces held, naming no repository to resume it in.
+// workspaces recorded: one billet never started an agent on may be held by a workspace
+// from before it recorded them, which nothing could tell.
 var ErrConversationUnknown = errors.New("workspacectl: none of your workspaces held that conversation")
+
+// ErrConversationNotKept is a create that resumes a conversation its workspace never
+// proved it kept in its owner's home: on the workspace's own disk, it ended with it.
+var ErrConversationNotKept = errors.New("workspacectl: this conversation was on its workspace's own disk and " +
+	"ended with it")
+
+// resumeWire is the oldest node wire a create resuming a conversation may be placed on,
+// where its agent is told to resume it; nothing beyond the usual for any other create.
+func resumeWire(resume string) int {
+	if resume == "" {
+		return 0
+	}
+
+	return nodeapi.VersionHomes
+}
 
 // ErrResumeNeedsRef is a create that resumes a conversation whose workspace's guest
 // claimed no branch, naming no ref of its own.
@@ -310,17 +332,27 @@ func (c *Requests) resumeFrom(ctx context.Context, req *CreateRequest) error {
 	}
 
 	if len(held) == 0 {
-		// NAMED BY THE PERSON, it may still be theirs (a conversation from before billet
-		// recorded one): their repository and ref, never a guess.
-		if req.Repository == "" || req.Ref == "" {
-			return fmt.Errorf("%w: %w; name the repository and the ref to resume it in", alloc.ErrWorkspaceRefused,
-				ErrConversationUnknown)
-		}
-
-		return nil
+		return fmt.Errorf("%w: %w", alloc.ErrWorkspaceRefused, ErrConversationUnknown)
 	}
 
-	newest := held[0]
+	// THE NEWEST HOLDER MAY STILL RUN AN AGENT ON IT: refused before GitHub is asked.
+	if held[0].HoldsConversation() {
+		return fmt.Errorf("%w: %w: workspace %s (%s) is %s; remove it first", alloc.ErrWorkspaceRefused,
+			alloc.ErrConversationHeld, held[0].Name, held[0].ID, held[0].State)
+	}
+
+	// THE NEWEST THAT PROVED IT KEPT THE CONVERSATION IN THE HOME decides: one that never
+	// did (a resume ended before its start, or a workspace with no home, whose turns were
+	// on its own disk and ended with it) leaves the home's conversation as the one before
+	// it kept it, which is what an agent resumes.
+	kept := slices.IndexFunc(held, func(ws workspace.Workspace) bool { return ws.ConversationHome })
+	if kept < 0 {
+		return fmt.Errorf("%w: %w (workspace %s)", alloc.ErrWorkspaceRefused, ErrConversationNotKept, held[0].Name)
+	}
+
+	newest := held[kept]
+
+	req.resumedRepository, req.resumedOrganisation = newest.RepositoryID, newest.OrganisationID
 
 	switch {
 	case req.Repository == "":
@@ -464,6 +496,15 @@ func (c *Requests) Create(ctx context.Context, req CreateRequest) (workspace.Wor
 		return workspace.Workspace{}, fmt.Errorf("%w: %w", alloc.ErrWorkspaceRefused, ErrNotTheOwner)
 	}
 
+	// A RESUMED CONVERSATION'S REPOSITORY IS THE ONE IT WAS HELD IN, by GitHub's ids, not
+	// only its name: a repository renamed and its name given to another has another
+	// checkout's history.
+	if req.Resume != "" && (proved.Repository != req.resumedRepository ||
+		proved.Organisation != req.resumedOrganisation) {
+		return workspace.Workspace{}, fmt.Errorf("%w: %s is not the repository the conversation was held in, "+
+			"by GitHub's ids", alloc.ErrWorkspaceRefused, req.Repository)
+	}
+
 	// THE GOLDEN IS CHOSEN, OR THE ONE NAMED IS READ, ONLY ONCE THE OWNER IS PROVED,
 	// and only among the proved repository's: what goldens another repository has
 	// is told to nobody, whatever id a request names.
@@ -481,7 +522,7 @@ func (c *Requests) Create(ctx context.Context, req CreateRequest) (workspace.Wor
 		Owner: req.Owner, Organisation: req.Organisation, OwnerID: proved.User, OrganisationID: proved.Organisation,
 		Repository: req.Repository, RepositoryID: proved.Repository, Name: req.Name, GoldenID: req.GoldenID,
 		CreatedBy: req.By, MaxPerOwner: c.cfg.MaxPerOwner, Network: network, Ref: req.Ref,
-		Conversation: req.Resume, ConversationResumed: req.Resume != "",
+		Conversation: req.Resume, ConversationResumed: req.Resume != "", MinWire: resumeWire(req.Resume),
 	})
 
 	return ws, err

@@ -14,12 +14,18 @@
 -- that resumes the workspace's conversation, which its owner may override. Empty is no
 -- branch claimed (detached, never read, or a read that failed).
 --
+-- conversation_home says a start of the workspace that its node accepted carried its
+-- owner's home, so its agent kept the conversation there rather than on the workspace's
+-- own disk: PERMISSION FROM PROOF for a later create to resume it, since a conversation
+-- kept on a removed workspace's disk ended with it. Zero is never proved.
+--
 -- ONE OPEN WORKSPACE OF AN OWNER HOLDS A CONVERSATION. Two live agents on one
 -- conversation in one home would write one transcript from two places, so an open row
 -- (anything but destroyed or failed, the two states whose every compute is proved gone)
 -- holds its conversation against every other of its owner's: the index refuses the
 -- second, however two creates race. Keyed by the owner's GitHub id, so nobody can hold
--- another person's conversation from them by naming its id.
+-- another person's conversation from them by naming its id. A second, plain index finds
+-- every workspace of an owner's that held a conversation, open or not.
 --
 -- Everything between the markers below is PUBLISHED BYTES; the prose is not.
 -- Reformat one tab and every ledger that applied this migration refuses to open.
@@ -34,6 +40,14 @@ ALTER TABLE workspaces ADD COLUMN conversation_resumed INTEGER NOT NULL DEFAULT 
 
 -- +billet:statement
 ALTER TABLE workspaces ADD COLUMN checkout_branch TEXT NOT NULL DEFAULT ''
+-- +billet:end
+
+-- +billet:statement
+ALTER TABLE workspaces ADD COLUMN conversation_home INTEGER NOT NULL DEFAULT 0 CHECK (conversation_home IN (0,1))
+-- +billet:end
+
+-- +billet:statement
+CREATE INDEX workspaces_conversation_idx ON workspaces(owner_id, conversation)
 -- +billet:end
 
 -- +billet:statement

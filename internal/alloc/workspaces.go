@@ -126,6 +126,10 @@ type CreateRequest struct {
 	// hold. Empty is a new one, made in the create's transaction.
 	Conversation        string
 	ConversationResumed bool
+	// MinWire is the oldest node wire the workspace may be placed on, beyond what every
+	// workspace needs: a resumed conversation's agent is told of it only from
+	// VersionHomes (#1037). Zero adds nothing.
+	MinWire int
 }
 
 // ErrConversationHeld is a create that resumes a conversation one of its owner's
@@ -286,7 +290,7 @@ func (a *Allocator) createWorkspaceTx(ctx context.Context, tx *sql.Tx, req Creat
 
 		node, site, cost, ok, err := a.placeWorkspaceCompute(ctx, tx, golden.VCPU, golden.Memory,
 			func(n nodeRow, c workspaceCaps) bool {
-				return c.runs && n.wire >= WorkspaceWireVersion && n.provider == golden.Provider &&
+				return c.runs && n.wire >= max(WorkspaceWireVersion, req.MinWire) && n.provider == golden.Provider &&
 					c.store == golden.StoreID && matching[n.name] && (golden.Shared || present[n.name]) &&
 					(req.ForkedFrom == "" || c.suspends)
 			})
@@ -2384,25 +2388,23 @@ func workspaceFrom(r ledgerdb.Workspace) workspace.Workspace {
 		Ref:            r.Ref, Clone: workspace.CloneState(r.CloneState),
 		CloneRefusal: workspace.CloneRefusal(r.CloneRefusal),
 		Conversation: r.Conversation, ConversationResumed: r.ConversationResumed == 1,
-		CheckoutBranch: r.CheckoutBranch,
+		CheckoutBranch: r.CheckoutBranch, ConversationHome: r.ConversationHome == 1,
 	}
 }
 
 // conversationFreeTx refuses a conversation one of owner's workspaces may still have an
 // agent on: any but a destroyed or a failed one, whose computes are all proved gone.
 func conversationFreeTx(ctx context.Context, q state.ReadOps, owner int64, conversation string) error {
-	rows, err := q.ListWorkspacesOfConversation(ctx, ledgerdb.ListWorkspacesOfConversationParams{
+	rows, err := q.ListOpenWorkspacesOfConversation(ctx, ledgerdb.ListOpenWorkspacesOfConversationParams{
 		OwnerID: owner, Conversation: conversation,
 	})
 	if err != nil {
-		return fmt.Errorf("alloc: read the workspaces of conversation %s: %w", conversation, err)
+		return fmt.Errorf("alloc: read the open workspaces of conversation %s: %w", conversation, err)
 	}
 
-	for i := range rows {
-		if held := workspaceFrom(rows[i]); held.HoldsConversation() {
-			return fmt.Errorf("%w: %w: workspace %s (%s) is %s; remove it first", ErrWorkspaceRefused,
-				ErrConversationHeld, held.Name, held.ID, held.State)
-		}
+	if len(rows) > 0 {
+		return fmt.Errorf("%w: %w: workspace %s (%s) is %s; remove it first", ErrWorkspaceRefused,
+			ErrConversationHeld, rows[0].Name, rows[0].ID, rows[0].State)
 	}
 
 	return nil
@@ -2435,6 +2437,18 @@ func (a *Allocator) WorkspacesOfConversation(ctx context.Context, owner int64, c
 	})
 
 	return out, err
+}
+
+// SetConversationHome records that a start of a workspace its node accepted carried its
+// owner's home (#1037): its agent kept its conversation there. Set once; it moves no epoch.
+func (a *Allocator) SetConversationHome(ctx context.Context, id string) error {
+	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+		if _, err := state.WriteQueries(tx).SetWorkspaceConversationHome(ctx, id); err != nil {
+			return fmt.Errorf("alloc: record workspace %s's conversation in its owner's home: %w", id, err)
+		}
+
+		return nil
+	})
 }
 
 // SetCheckoutBranch records the branch a workspace's guest said its checkout is on, or

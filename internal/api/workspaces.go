@@ -389,12 +389,16 @@ func (o *WorkspaceOps) Remove(ctx context.Context, g *webauth.Grant, id string, 
 		if refused := o.unsaved(ctx, &ws); refused != nil {
 			return WorkspaceResponse{}, refused
 		}
-	} else {
-		o.claimBranch(ctx, &ws)
 	}
 
 	if err := o.ws.Remove(ctx, id, owner.Login, !discard); err != nil {
 		return WorkspaceResponse{}, asRefusal(err)
+	}
+
+	// A DISCARD'S BRANCH IS ASKED ONLY ONCE THE REMOVAL IS RECORDED, so nothing it waits
+	// on can cost the removal its deadline.
+	if discard {
+		o.claimBranch(ctx, &ws)
 	}
 
 	ws, refused = o.own(ctx, owner, id)
@@ -453,15 +457,16 @@ func (o *WorkspaceOps) unsaved(ctx context.Context, ws *workspace.Workspace) *Re
 // recorded as no branch claimed, but for a discard lifting a guarded removal, whose own
 // read of the checkout, moments before, recorded what the guest said then.
 func (o *WorkspaceOps) claimBranch(ctx context.Context, ws *workspace.Workspace) {
+	// ONE BOUND FOR THE READ AND ITS RECORD.
+	ctx, cancel := context.WithTimeout(ctx, branchReadBound)
+	defer cancel()
+
 	var c Checkout
 
 	err := errCheckoutNotRunning
 
 	if ws.State == workspace.StateRunning {
-		readCtx, cancel := context.WithTimeout(ctx, branchReadBound)
-		c, err = o.ws.Checkout(readCtx, *ws)
-
-		cancel()
+		c, err = o.ws.Checkout(ctx, *ws)
 	}
 
 	if err != nil {
@@ -545,8 +550,8 @@ func workspaceResponse(ws *workspace.Workspace) WorkspaceResponse {
 		Ref: ws.Ref, Clone: string(ws.Clone),
 		CloneRefusal: ws.CloneRefusal.Describe(ws.Repository, ws.Ref, ws.GoldenID),
 		Conversation: ws.Conversation, ConversationResumed: ws.ConversationResumed,
-		CheckoutBranch: ws.CheckoutBranch,
-		CreatedAt:      stamp(ws.CreatedAt), UpdatedAt: stamp(ws.UpdatedAt), DestroyedAt: stamp(ws.DestroyedAt)}
+		ConversationInHome: ws.ConversationHome, CheckoutBranch: ws.CheckoutBranch,
+		CreatedAt: stamp(ws.CreatedAt), UpdatedAt: stamp(ws.UpdatedAt), DestroyedAt: stamp(ws.DestroyedAt)}
 }
 
 // stamp is a ledger time as RFC 3339 in UTC, or as the ledger wrote it when it does

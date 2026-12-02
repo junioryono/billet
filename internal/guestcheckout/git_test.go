@@ -321,8 +321,10 @@ func TestTheBranchACheckoutIsOnIsReported(t *testing.T) {
 
 	r.git("checkout", "-q", "--detach", "main")
 
-	if rep := r.report(); rep.Branch != "" {
-		t.Fatalf("a detached checkout answered %+v; want no branch claimed", rep)
+	// READ, so no branch is git's answer and not an unread report's.
+	if rep := r.report(); rep.State != Unsaved || !slices.Equal(rep.Uncommitted, []string{"b.txt"}) ||
+		rep.Branch != "" {
+		t.Fatalf("a detached checkout answered %+v; want b.txt unsaved, no branch claimed", rep)
 	}
 
 	r.git("checkout", "-q", "main")
@@ -332,8 +334,10 @@ func TestTheBranchACheckoutIsOnIsReported(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if rep := (&Git{Dir: root, Binary: r.bin}).Report(t.Context()); rep.Branch != "" {
-		t.Fatalf("a repository one level down answered %+v; its branch is no checkout's", rep)
+	if rep := (&Git{Dir: root, Binary: r.bin}).Report(t.Context()); rep.State != Unsaved ||
+		!slices.Equal(rep.Uncommitted, []string{"test/b.txt"}) || rep.Branch != "" {
+		t.Fatalf("a repository one level down answered %+v; want test/b.txt unsaved, no branch: its branch is "+
+			"no checkout's", rep)
 	}
 }
 

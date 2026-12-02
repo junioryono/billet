@@ -69,6 +69,17 @@ func TestAConversationIsResumedInANewWorkspaceOnceItsOwnIsRemoved(t *testing.T) 
 		t.Fatalf("its agent was started on %q (resume %t), want %q begun", got, resume, conversation)
 	}
 
+	// KEPT IN ITS OWNER'S HOME, as a start carrying a home records it: the simulated host
+	// attaches none, so the test says what its start would have proved (the controller's
+	// own tests and the real run prove the record).
+	if first.ConversationInHome {
+		t.Fatalf("a workspace started with no home says its conversation is kept in one")
+	}
+
+	if err := o.alloc.SetConversationHome(t.Context(), first.ID); err != nil {
+		t.Fatal(err)
+	}
+
 	// REFUSED WHILE THE WORKSPACE HOLDING IT RUNS: two agents on one conversation.
 	if printed, err := wsRun(t, env, "new", "--resume", conversation, "--name", "early", "--ref", "main"); err == nil ||
 		!strings.Contains(err.Error(), "remove it first") {
@@ -102,6 +113,10 @@ func TestAConversationIsResumedInANewWorkspaceOnceItsOwnIsRemoved(t *testing.T) 
 	}
 
 	awaitWorkspace(t, o.stack, second.ID, workspace.StateRunning)
+
+	if err := o.alloc.SetConversationHome(t.Context(), second.ID); err != nil {
+		t.Fatal(err)
+	}
 
 	if got, resume := agentOf(second.ID); got != conversation || !resume {
 		t.Fatalf("the resumed workspace's agent was started on %q (resume %t), want %q resumed", got, resume,

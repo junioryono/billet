@@ -464,6 +464,7 @@ type Workspace struct {
 	Conversation        string
 	ConversationResumed int64
 	CheckoutBranch      string
+	ConversationHome    int64
 }
 
 type WorkspaceCompute struct {

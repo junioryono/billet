@@ -21,7 +21,7 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
        updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
        secrets_refusal, request_guarded, removal_refusal, ref, clone_state, clone_refusal,
-       conversation, conversation_resumed, checkout_branch
+       conversation, conversation_resumed, checkout_branch, conversation_home
   FROM workspaces WHERE id = @id;
 
 -- name: ListWorkspaces :many
@@ -32,7 +32,7 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
        updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
        secrets_refusal, request_guarded, removal_refusal, ref, clone_state, clone_refusal,
-       conversation, conversation_resumed, checkout_branch
+       conversation, conversation_resumed, checkout_branch, conversation_home
   FROM workspaces
  WHERE (CAST(@include_ended AS BIGINT) = 1 OR state NOT IN ('destroyed', 'failed'))
  ORDER BY created_at DESC, id
@@ -47,7 +47,7 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
        updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
        secrets_refusal, request_guarded, removal_refusal, ref, clone_state, clone_refusal,
-       conversation, conversation_resumed, checkout_branch
+       conversation, conversation_resumed, checkout_branch, conversation_home
   FROM workspaces
  WHERE owner_id = @owner_id AND owner_id > 0
    AND (CAST(@include_ended AS BIGINT) = 1 OR state NOT IN ('destroyed', 'failed'))
@@ -62,7 +62,7 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
        updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
        secrets_refusal, request_guarded, removal_refusal, ref, clone_state, clone_refusal,
-       conversation, conversation_resumed, checkout_branch
+       conversation, conversation_resumed, checkout_branch, conversation_home
   FROM workspaces
  WHERE state NOT IN ('destroyed', 'failed')
  ORDER BY created_at, id;
@@ -118,6 +118,18 @@ UPDATE workspaces SET clone_state = @clone_state, clone_refusal = @clone_refusal
 UPDATE workspaces SET checkout_branch = @checkout_branch
  WHERE id = @id AND checkout_branch <> @checkout_branch;
 
+-- name: SetWorkspaceConversationHome :execrows
+-- A start of the workspace its node accepted carried its owner's home (#1037), so its
+-- agent kept its conversation there. Set once, never cleared, and it moves no epoch.
+UPDATE workspaces SET conversation_home = 1 WHERE id = @id AND conversation_home = 0;
+
+-- name: ListOpenWorkspacesOfConversation :many
+-- One person's open workspaces on a conversation, by the partial index migration 107
+-- made: the ones that may still have an agent on it (#1037).
+SELECT id, name, state FROM workspaces
+ WHERE owner_id = @owner_id AND conversation = @conversation AND conversation <> ''
+   AND state NOT IN ('destroyed', 'failed');
+
 -- name: ListWorkspacesOfConversation :many
 -- One person's workspaces that were started on a conversation, by GitHub's id for them,
 -- newest first (#1037): which of their workspaces holds it, and what the newest said of
@@ -128,7 +140,7 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
        updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
        secrets_refusal, request_guarded, removal_refusal, ref, clone_state, clone_refusal,
-       conversation, conversation_resumed, checkout_branch
+       conversation, conversation_resumed, checkout_branch, conversation_home
   FROM workspaces
  WHERE owner_id = @owner_id AND owner_id > 0 AND conversation = @conversation AND conversation <> ''
  ORDER BY created_at DESC, id

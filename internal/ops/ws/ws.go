@@ -440,8 +440,12 @@ func printWorkspace(out io.Writer, ws apiwire.WorkspaceResponse, asJSON bool) er
 			verb = "resume"
 		}
 
-		fmt.Fprintf(out, "  conversation: %s (its agent was asked to %s it; billet ws new --resume takes this id)\n",
-			ws.Conversation, verb)
+		kept := "on this workspace's own disk, which its removal destroys"
+		if ws.ConversationInHome {
+			kept = "in your home; billet ws new --resume takes this id once this workspace is removed"
+		}
+
+		fmt.Fprintf(out, "  conversation: %s (its agent was asked to %s it; kept %s)\n", ws.Conversation, verb, kept)
 	}
 	if ws.CheckoutBranch != "" {
 		fmt.Fprintf(out, "  branch:      %q, as its guest last said\n", ws.CheckoutBranch)
