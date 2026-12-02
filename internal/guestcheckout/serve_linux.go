@@ -206,15 +206,34 @@ func mountedBeneath(dir string) (bool, error) {
 			return false, errors.New("guestcheckout: a mount table line it cannot read")
 		}
 
-		// mountinfo escapes a space and a few others as octal; an escaped mount point
-		// under dir still begins with dir and a slash.
-		if strings.HasPrefix(fields[4], strings.TrimSuffix(dir, "/")+"/") {
+		if strings.HasPrefix(unescapeMountPoint(fields[4]), strings.TrimSuffix(dir, "/")+"/") {
 			return true, nil
 		}
 	}
 
 	return false, nil
 }
+
+// unescapeMountPoint undoes mountinfo's escapes: a space, a tab, a newline and a
+// backslash in a path are written as \ and three octal digits.
+func unescapeMountPoint(s string) string {
+	var b strings.Builder
+
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+3 < len(s) && isOctal(s[i+1]) && isOctal(s[i+2]) && isOctal(s[i+3]) {
+			b.WriteByte((s[i+1]-'0')<<6 | (s[i+2]-'0')<<3 | (s[i+3] - '0'))
+			i += 3
+
+			continue
+		}
+
+		b.WriteByte(s[i])
+	}
+
+	return b.String()
+}
+
+func isOctal(c byte) bool { return c >= '0' && c <= '7' }
 
 // errNotTheDevice is a checkout not mounted from its device, or on the guest root's.
 var errNotTheDevice = errors.New("the checkout is not mounted from its own device")
@@ -236,6 +255,12 @@ func (m *Mount) Freeze() (func(), error) {
 
 	if err := unix.IoctlSetInt(int(f.Fd()), ioctlFreeze, 0); err != nil {
 		return nil, errors.Join(fmt.Errorf("guestcheckout: freeze the checkout: %w", err), m.forget(), f.Close())
+	}
+
+	// AND AGAIN ONCE IT HOLDS: a freeze waits for the filesystem's writers, and its bound
+	// counts from when it holds. One that cannot be kept so is let go, and refused.
+	if err := m.record(); err != nil {
+		return nil, errors.Join(err, thawFD(int(f.Fd())), m.forget(), f.Close())
 	}
 
 	var once sync.Once
@@ -261,15 +286,14 @@ func (m *Mount) Freeze() (func(), error) {
 
 			// ASKED AGAIN APART FROM EVERYTHING ELSE: what waits on the frozen checkout, a
 			// report among them, ends only once it is thawed, and the service cannot end
-			// before that.
+			// before that. Its record is left: a freeze made since may own it, and a record
+			// left over costs a start at most the bound.
 			go func() {
 				defer f.Close()
 
 				for thawFD(int(f.Fd())) != nil {
 					time.Sleep(thawRetry)
 				}
-
-				m.logForget()
 			}()
 		})
 	}, nil
@@ -386,7 +410,10 @@ func (m *Mount) Thaw(ctx context.Context) error {
 		}
 	}
 
-	f, err := m.open()
+	// ONLY WHAT A THAW NEEDS: a filesystem's root, of its own, on ext4. The checks a freeze
+	// makes (its device, nothing mounted inside) refuse what may be frozen, and a
+	// checkout a freeze was left on must be let go whatever was mounted in it since.
+	f, err := m.openRoot()
 	if err != nil {
 		return err
 	}
@@ -396,41 +423,27 @@ func (m *Mount) Thaw(ctx context.Context) error {
 		return err
 	}
 
-	return m.forget()
+	// LET GO: a record that cannot be forgotten costs a later start at most the bound, and
+	// stops nothing now.
+	m.logForget()
+
+	return nil
 }
 
-// open opens the checkout's root, refusing one that is not a filesystem's root, or one
-// that is not ext4.
+// open opens the checkout's root to freeze it: openRoot's, from its own device, its
+// filesystem's root inode, with nothing mounted inside it.
 func (m *Mount) open() (*os.File, error) {
-	dir, err := filepath.EvalSymlinks(m.Dir)
+	f, dir, err := m.openRootAt()
 	if err != nil {
-		return nil, fmt.Errorf("guestcheckout: resolve the checkout: %w", err)
+		return nil, err
 	}
 
-	f, err := os.OpenFile(dir, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
-	if err != nil {
-		return nil, fmt.Errorf("guestcheckout: open the checkout: %w", err)
-	}
-
-	var st, parent, root unix.Stat_t
-
-	var fs unix.Statfs_t
-
-	switch {
-	case unix.Fstat(int(f.Fd()), &st) != nil,
-		unix.Fstatat(int(f.Fd()), "..", &parent, unix.AT_SYMLINK_NOFOLLOW) != nil,
-		unix.Stat("/", &root) != nil,
-		unix.Fstatfs(int(f.Fd()), &fs) != nil:
+	var st unix.Stat_t
+	if err := unix.Fstat(int(f.Fd()), &st); err != nil {
 		return nil, errors.Join(errors.New("guestcheckout: the checkout's filesystem could not be read"), f.Close())
-	case st.Dev == parent.Dev:
-		return nil, errors.Join(errNotMounted, f.Close())
-	case st.Dev == root.Dev:
-		// THE GUEST'S OWN ROOT, bind-mounted where the checkout would be: freezing it would
-		// freeze the guest.
-		return nil, errors.Join(errNotTheDevice, f.Close())
-	case fs.Type != unix.EXT4_SUPER_MAGIC:
-		return nil, errors.Join(errNotExt4, f.Close())
-	case st.Ino != ext4RootInode:
+	}
+
+	if st.Ino != ext4RootInode {
 		// A DIRECTORY OF THE RIGHT FILESYSTEM, BIND-MOUNTED: its freeze holds the whole
 		// volume while its report reads only this part of it.
 		return nil, errors.Join(errNotMounted, f.Close())
@@ -450,4 +463,47 @@ func (m *Mount) open() (*os.File, error) {
 	}
 
 	return f, nil
+}
+
+// openRoot opens the checkout's root, refusing one that is not a filesystem's root, the
+// guest root's, or one that is not ext4.
+func (m *Mount) openRoot() (*os.File, error) {
+	f, _, err := m.openRootAt()
+
+	return f, err
+}
+
+// openRootAt is openRoot, and the path it resolved.
+func (m *Mount) openRootAt() (*os.File, string, error) {
+	dir, err := filepath.EvalSymlinks(m.Dir)
+	if err != nil {
+		return nil, "", fmt.Errorf("guestcheckout: resolve the checkout: %w", err)
+	}
+
+	f, err := os.OpenFile(dir, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, "", fmt.Errorf("guestcheckout: open the checkout: %w", err)
+	}
+
+	var st, parent, root unix.Stat_t
+
+	var fs unix.Statfs_t
+
+	switch {
+	case unix.Fstat(int(f.Fd()), &st) != nil,
+		unix.Fstatat(int(f.Fd()), "..", &parent, unix.AT_SYMLINK_NOFOLLOW) != nil,
+		unix.Stat("/", &root) != nil,
+		unix.Fstatfs(int(f.Fd()), &fs) != nil:
+		return nil, "", errors.Join(errors.New("guestcheckout: the checkout's filesystem could not be read"), f.Close())
+	case st.Dev == parent.Dev:
+		return nil, "", errors.Join(errNotMounted, f.Close())
+	case st.Dev == root.Dev:
+		// THE GUEST'S OWN ROOT, bind-mounted where the checkout would be: freezing it would
+		// freeze the guest.
+		return nil, "", errors.Join(errNotTheDevice, f.Close())
+	case fs.Type != unix.EXT4_SUPER_MAGIC:
+		return nil, "", errors.Join(errNotExt4, f.Close())
+	}
+
+	return f, dir, nil
 }

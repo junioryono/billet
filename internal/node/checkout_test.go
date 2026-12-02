@@ -244,8 +244,20 @@ func TestTheOldestStopRememberedIsForgottenFirst(t *testing.T) {
 
 	var s savedStops
 
-	// ONE ADDED TWICE IS ONE: it takes one place, not two.
-	s.add("compute-0")
+	// ONE ADDED TWICE IS ONE: it takes one place, not two, so a full memory of it and the
+	// others forgets nothing.
+	s.add("again")
+	s.add("again")
+
+	for i := range maxSavedStops - 1 {
+		s.add(fmt.Sprintf("filler-%d", i))
+	}
+
+	if !s.has("again") || !s.has("filler-0") {
+		t.Fatal("a stop added twice took two places")
+	}
+
+	s = savedStops{}
 
 	for i := range maxSavedStops + 2 {
 		s.add(fmt.Sprintf("compute-%d", i))
@@ -281,5 +293,11 @@ func TestAStopWhoseCleanupFailedIsRemembered(t *testing.T) {
 
 	if res := removeSaved(t, r, compute); !res.OK || !res.Workspace.Stopped || res.Workspace.CheckoutUnread {
 		t.Fatalf("the removal asked again answered %+v (%s), want the stop it made", res.Workspace, res.Error)
+	}
+
+	// WHAT FAILED AFTER THE STOP IS FINISHED by a teardown of no instance, before the stop
+	// is answered.
+	if len(fake.destroyed) != 1 || fake.destroyed[0] != provider.InstanceName(compute) {
+		t.Fatalf("the removal asked again tore down %v, want its instance's leftovers once", fake.destroyed)
 	}
 }

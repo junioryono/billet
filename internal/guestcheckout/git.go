@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -43,6 +45,26 @@ type Git struct {
 	Dir string
 	// Binary is git, by an absolute path; empty is /usr/bin/git.
 	Binary string
+	// OwnerConfigs are the configuration files git reads for the checkout's owner besides
+	// the repository's own, read as data and never run with: nil is the system's and the
+	// owner's own, by the owner's home.
+	OwnerConfigs []string
+}
+
+// ownerConfigFiles are the configuration files git reads for an account besides a
+// repository's. A test replaces it.
+var ownerConfigFiles = defaultOwnerConfigFiles
+
+// defaultOwnerConfigFiles are the system's, and the account uid's own under its home as
+// its passwd entry says.
+func defaultOwnerConfigFiles(uid uint32) []string {
+	files := []string{"/etc/gitconfig"}
+
+	if u, err := user.LookupId(strconv.FormatUint(uint64(uid), 10)); err == nil && filepath.IsAbs(u.HomeDir) {
+		files = append(files, filepath.Join(u.HomeDir, ".gitconfig"), filepath.Join(u.HomeDir, ".config", "git", "config"))
+	}
+
+	return files
 }
 
 // lostFound is the directory ext4 makes at a filesystem's root, which is not the owner's
@@ -105,8 +127,18 @@ func (g *Git) Report(ctx context.Context) Report {
 		binary = "/usr/bin/git"
 	}
 
+	configs := g.OwnerConfigs
+	if configs == nil {
+		uid := uint32(os.Geteuid())
+		if owner != nil {
+			uid = owner.Uid
+		}
+
+		configs = ownerConfigFiles(uid)
+	}
+
 	read := func(repoDir string, exemptLostFound bool) (Report, error) {
-		return (&gitRun{binary: binary, dir: repoDir, owner: owner}).report(ctx, exemptLostFound)
+		return (&gitRun{binary: binary, dir: repoDir, owner: owner, configs: configs}).report(ctx, exemptLostFound)
 	}
 
 	var rep Report
@@ -287,6 +319,8 @@ type gitRun struct {
 	binary string
 	dir    string
 	owner  *syscall.Credential
+	// configs are the owner's and the system's configuration files, read as data.
+	configs []string
 	// overrides are the filter drivers' empty commands, set once read.
 	overrides []string
 }
@@ -294,6 +328,28 @@ type gitRun struct {
 // report reads the checkout: its filter drivers, whether its index holds submodules or
 // entries git does not look at, what is not committed and what is on no remote.
 func (r *gitRun) report(ctx context.Context, exemptLostFound bool) (Report, error) {
+	// A REPOSITORY THAT SHARES ANOTHER'S (commondir) keeps its refs and objects where no
+	// freeze of the checkout holds them.
+	if _, err := os.Lstat(filepath.Join(r.dir, ".git", "commondir")); !errors.Is(err, os.ErrNotExist) {
+		return Report{}, fmt.Errorf("%w: the repository shares another's", errLayout)
+	}
+
+	// REMOTES GIT READS FROM FILES OF THEIR OWN (.git/remotes, .git/branches) are not in
+	// its configuration, so neither their URLs nor their fetches can be judged.
+	for _, legacy := range []string{"remotes", "branches"} {
+		if entries, err := os.ReadDir(filepath.Join(r.dir, ".git", legacy)); len(entries) > 0 ||
+			(err != nil && !errors.Is(err, os.ErrNotExist)) {
+			return Report{}, fmt.Errorf("%w: the repository names remotes in .git/%s", errLayout, legacy)
+		}
+	}
+
+	// THE CONFIGURATION IS JUDGED BEFORE ANY GIT RUN READS IT: an include, read by the runs
+	// below, could name a filter outside the frozen checkout.
+	remotes, err := r.networkRemotes(ctx)
+	if err != nil {
+		return Report{}, err
+	}
+
 	drivers, err := r.drivers(ctx)
 	if err != nil {
 		return Report{}, err
@@ -361,11 +417,6 @@ func (r *gitRun) report(ctx context.Context, exemptLostFound bool) (Report, erro
 		return Report{}, err
 	}
 
-	remotes, err := r.networkRemotes(ctx)
-	if err != nil {
-		return Report{}, err
-	}
-
 	var unpushed namer
 
 	// EVERY LOCAL REF, judged against the remote-tracking refs of this repository's
@@ -399,8 +450,12 @@ func (r *gitRun) report(ctx context.Context, exemptLostFound bool) (Report, erro
 		Unpushed: unpushed.names, UnpushedMore: unpushed.more}, nil
 }
 
-// maxRemotes bounds the remotes one repository may name before it is unread.
-const maxRemotes = 64
+// maxRemotes bounds the remotes one repository may name before it is unread, and
+// maxRemoteEntries the URLs and fetches one remote may name.
+const (
+	maxRemotes       = 64
+	maxRemoteEntries = 64
+)
 
 // remote is what a repository's configuration says of one remote.
 type remote struct {
@@ -423,7 +478,7 @@ func (r *gitRun) networkRemotes(ctx context.Context) ([]string, error) {
 
 	var layout error
 
-	err := r.records(ctx, true, func(rec []byte) {
+	see := func(rec []byte) {
 		key, value, _ := strings.Cut(string(rec), "\n")
 		lower := strings.ToLower(key)
 
@@ -439,6 +494,12 @@ func (r *gitRun) networkRemotes(ctx context.Context) ([]string, error) {
 			layout = errors.New("the repository's configuration rewrites a URL")
 
 			return
+		case lower == "core.worktree" ||
+			(lower == "core.bare" && !slices.Contains([]string{"false", "no", "off", "0"}, strings.ToLower(value))):
+			// git init writes bare = false; any other answer places the work tree.
+			layout = errors.New("the repository's configuration places its work tree")
+
+			return
 		case !strings.HasPrefix(lower, "remote."):
 			return
 		}
@@ -451,6 +512,13 @@ func (r *gitRun) networkRemotes(ctx context.Context) ([]string, error) {
 		}
 
 		name, variable := rest[:dot], strings.ToLower(rest[dot+1:])
+
+		if variable == "vcs" {
+			// A REMOTE HELPER'S, which reaches whatever its helper reaches.
+			layout = errors.New("a remote is reached through a helper")
+
+			return
+		}
 
 		if variable != "url" && variable != "pushurl" && variable != "fetch" {
 			return
@@ -474,6 +542,12 @@ func (r *gitRun) networkRemotes(ctx context.Context) ([]string, error) {
 			remotes[name] = rm
 		}
 
+		if len(rm.urls)+len(rm.pushURLs)+len(rm.fetch) == maxRemoteEntries {
+			layout = fmt.Errorf("a remote names more than %d URLs and fetches", maxRemoteEntries)
+
+			return
+		}
+
 		switch variable {
 		case "url":
 			rm.urls = append(rm.urls, value)
@@ -482,9 +556,22 @@ func (r *gitRun) networkRemotes(ctx context.Context) ([]string, error) {
 		default:
 			rm.fetch = append(rm.fetch, value)
 		}
-	}, "config", "-z", "--no-includes", "--list")
-	if err != nil {
+	}
+
+	if err := r.records(ctx, true, see, "config", "-z", "--no-includes", "--list"); err != nil {
 		return nil, err
+	}
+
+	// THE OWNER'S AND THE SYSTEM'S, which every git the owner runs reads too: a rewrite or
+	// a push URL there sends a push where the repository's own URL does not say.
+	for _, file := range r.configs {
+		if _, err := os.Stat(file); errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+
+		if err := r.records(ctx, true, see, "config", "-z", "--no-includes", "--list", "--file", file); err != nil {
+			return nil, err
+		}
 	}
 
 	if layout != nil {
@@ -525,14 +612,53 @@ func all(xs []string, ok func(string) bool) bool {
 // networkURL reports whether url reaches a network: a scheme other than file, or scp's
 // [user@]host:path with no slash before its colon.
 func networkURL(url string) bool {
-	if scheme, _, found := strings.Cut(url, "://"); found {
-		return scheme != "" && !strings.EqualFold(scheme, "file")
+	// A REMOTE HELPER'S ADDRESS (<transport>::<address>, ext::, fd::) reaches whatever
+	// its helper does, a path in the guest among them.
+	if transport, _, found := strings.Cut(url, "::"); found && !strings.ContainsAny(transport, "/:") {
+		return false
+	}
+
+	if scheme, rest, found := strings.Cut(url, "://"); found {
+		host, _, _ := strings.Cut(rest, "/")
+
+		return networkSchemes[strings.ToLower(scheme)] && host != "" && !loopback(host)
 	}
 
 	colon := strings.IndexByte(url, ':')
 	slash := strings.IndexByte(url, '/')
 
-	return colon > 0 && (slash < 0 || colon < slash)
+	return colon > 0 && (slash < 0 || colon < slash) && !loopback(url[:colon])
+}
+
+// networkSchemes are the transports that reach another machine: anything else (a path
+// with "://" in it, file, a scheme a helper serves) does not.
+var networkSchemes = map[string]bool{"http": true, "https": true, "ssh": true, "git": true, "git+ssh": true,
+	"ssh+git": true}
+
+// loopback reports whether a URL's authority ([user@]host[:port]) names the guest itself,
+// whose disks a removal destroys.
+func loopback(authority string) bool {
+	if _, host, found := strings.Cut(authority, "@"); found {
+		authority = host
+	}
+
+	host := authority
+	if strings.HasPrefix(host, "[") {
+		host, _, _ = strings.Cut(strings.TrimPrefix(host, "["), "]")
+	} else if h, _, found := strings.Cut(host, ":"); found {
+		host = h
+	}
+
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") || host == "ip6-localhost" ||
+		host == "ip6-loopback" {
+		return true
+	}
+
+	ip := net.ParseIP(host)
+
+	return ip != nil && (ip.IsLoopback() || ip.IsUnspecified())
 }
 
 // drivers are the filter drivers this repository's configuration names, read without
@@ -584,8 +710,7 @@ func (r *gitRun) drivers(ctx context.Context) ([]string, error) {
 func (r *gitRun) records(ctx context.Context, strict bool, each func([]byte), args ...string) error {
 	diagnostics := &said{}
 
-	//nolint:gosec // G204: the binary is the absolute path the service was started with, and args are billet's own.
-	cmd := exec.CommandContext(ctx, r.binary, append(r.flags(), args...)...)
+	cmd := exec.CommandContext(ctx, r.binary, append(r.flags(), args...)...) //nolint:gosec // G204: git by the absolute path the service was started with, and billet's own arguments.
 	cmd.Dir = r.dir
 	cmd.Env = r.env()
 	cmd.Stdin = nil
@@ -712,13 +837,18 @@ func (r *gitRun) flags() []string {
 		"-c", "log.showSignature=false", "-c", "core.quotePath=false", "-c", "protocol.allow=never",
 		// THE FILESYSTEM'S OWN SEMANTICS, whatever the repository says: on ext4 a mode is
 		// kept and case is told apart, so a change of either is a change.
-		"-c", "core.fileMode=true", "-c", "core.ignoreCase=false"}
+		"-c", "core.fileMode=true", "-c", "core.ignoreCase=false", "-c", "core.trustctime=true",
+		"-c", "core.checkStat=default", "-c", "core.symlinks=true"}
 }
 
 // env is git's environment, built from nothing, and the filter drivers' empty commands,
 // which every git it runs inherits.
 func (r *gitRun) env() []string {
-	env := []string{"PATH=/usr/bin:/bin", "HOME=/nonexistent", "LC_ALL=C", "GIT_CONFIG_NOSYSTEM=1",
+	// THE REPOSITORY AND ITS WORK TREE ARE THE CHECKOUT'S, named here, which outranks any
+	// core.worktree its configuration sets: a work tree configured elsewhere would be read
+	// in its place.
+	env := []string{"GIT_DIR=" + filepath.Join(r.dir, ".git"), "GIT_WORK_TREE=" + r.dir,
+		"PATH=/usr/bin:/bin", "HOME=/nonexistent", "LC_ALL=C", "GIT_CONFIG_NOSYSTEM=1",
 		"GIT_CONFIG_GLOBAL=/dev/null", "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "GIT_NO_REPLACE_OBJECTS=1",
 		"GIT_NO_LAZY_FETCH=1"}
 

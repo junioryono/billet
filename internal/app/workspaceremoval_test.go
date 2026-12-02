@@ -132,15 +132,16 @@ func TestAnUnansweredRemovalIsAskedAgain(t *testing.T) {
 			configure(wire)
 			wire.mu.Unlock()
 
-			// EACH PASS FAILS ON THE ANSWER IT DID NOT GET: what it asked is what is counted.
-			for range 2 {
+			// EACH PASS FAILS ON THE ANSWER IT DID NOT GET: what it asked is what is counted,
+			// once a pass.
+			for pass := range 2 {
 				if err := ctl.Pass(ctx); err != nil {
 					t.Logf("the pass: %v", err)
 				}
-			}
 
-			if n := wire.count(nodeapi.CommandWorkspaceDestroySaved); n != 2 {
-				t.Fatalf("an unanswered removal was asked %d times over two passes, want 2", n)
+				if n := wire.count(nodeapi.CommandWorkspaceDestroySaved); n != pass+1 {
+					t.Fatalf("an unanswered removal was asked %d times by pass %d, want once a pass", n, pass+1)
+				}
 			}
 
 			got, err := a.Workspace(ctx, ws.ID)

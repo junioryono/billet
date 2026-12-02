@@ -28,9 +28,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"os"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode/utf8"
 )
@@ -502,6 +504,9 @@ func (s *Server) freeze(ctx context.Context, stream io.ReadWriter, r *bufio.Read
 
 	var once sync.Once
 
+	// thawed is closed once the freeze is let go, whatever let it go.
+	thawed := make(chan struct{})
+
 	// THE CONNECTION IS CLOSED BEFORE EVERY THAW, whatever lets the freeze go (its bound,
 	// the service stopping, the asker): a node holding it reads its close as the freeze let
 	// go, and signals no VMM after it, so a write that lands after a thaw is never one a
@@ -517,6 +522,7 @@ func (s *Server) freeze(ctx context.Context, stream io.ReadWriter, r *bufio.Read
 			}
 
 			thawCheckout()
+			close(thawed)
 
 			if s.Thawed != nil {
 				s.Thawed()
@@ -537,23 +543,34 @@ func (s *Server) freeze(ctx context.Context, stream io.ReadWriter, r *bufio.Read
 
 	cancel()
 
+	// THE HOLD'S DEADLINE IS SET BEFORE "saved" IS SAID: once the asker has it, it may be
+	// pausing the VM on it, and the request's own deadline, still standing, would end the
+	// wait early. One that cannot be set is no hold, and is answered so.
+	if rep.State == Saved && d != nil {
+		if err := d.SetReadDeadline(frozenAt.Add(freezeBound)); err != nil {
+			return errors.Join(fmt.Errorf("guestcheckout: bound the freeze: %w", err), s.write(stream, d,
+				unread(WhyFreeze)))
+		}
+	}
+
 	if err := s.write(stream, d, rep); err != nil || rep.State != Saved {
 		return err
 	}
 
-	// HELD UNTIL THE ASKER LETS GO: it closes the connection (or its VMM is gone, which
-	// closes it), or writes anything, or the bound passes. ONLY THOSE: a deadline that
-	// could not be set is no reason to let go early, since the asker has its answer and
-	// may be pausing the VM on it; the bound's timer closes the connection, which ends the
-	// read.
-	if d != nil {
-		if err := d.SetReadDeadline(frozenAt.Add(freezeBound)); err != nil && s.Log != nil {
-			s.Log.Warn("could not bound a freeze's wait; its own timer lets it go", "error", err)
-		}
-	}
+	// HELD UNTIL THE ASKER LETS GO: it writes anything, or closes the connection (or its VMM
+	// is gone, which closes it), or the bound passes. ONLY THOSE: a read that ended any
+	// other way says nothing of the asker, and the bound's timer alone lets it go then.
+	_, err = r.ReadByte()
 
-	if _, err := r.ReadByte(); err == nil && s.Log != nil {
-		s.Log.Info("the asker wrote while holding a freeze; letting it go")
+	switch {
+	case err == nil:
+		if s.Log != nil {
+			s.Log.Info("the asker wrote while holding a freeze; letting it go")
+		}
+	case errors.Is(err, io.EOF), errors.Is(err, os.ErrDeadlineExceeded), errors.Is(err, io.ErrClosedPipe),
+		errors.Is(err, os.ErrClosed), errors.Is(err, net.ErrClosed), errors.Is(err, syscall.ECONNRESET):
+	default:
+		<-thawed
 	}
 
 	return nil
@@ -564,7 +581,12 @@ func (s *Server) write(stream io.Writer, d deadliner, rep Report) error {
 	line, err := Encode(rep)
 	if err != nil {
 		// A REPORT THIS PACKAGE WOULD NOT WRITE is answered as git's failure.
-		line, _ = Encode(unread(WhyGit))
+		var failed error
+
+		line, failed = Encode(unread(WhyGit))
+		if failed != nil {
+			return errors.Join(err, failed)
+		}
 	}
 
 	if d != nil {

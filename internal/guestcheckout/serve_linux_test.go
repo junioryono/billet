@@ -82,7 +82,7 @@ func realMount(t *testing.T) (*Mount, string) {
 	r.git("remote", "add", "origin", "https://example.com/acme/test.git")
 	r.write("a.txt", "a\n")
 	r.commit("first")
-	r.pushed("main")
+	r.pushed()
 
 	// THE REPOSITORY AND THE ROOT ARE THE OWNER'S, AND lost+found STAYS ROOT'S, as mkfs
 	// made it and the agent leaves it: the report reads it as nothing of the owner's.
@@ -284,21 +284,50 @@ func TestTheServiceHoldsARealFreezeUntilItsAskerLetsGo(t *testing.T) {
 func TestAStartLetsGoOfAFreezeItsLastRunLeft(t *testing.T) {
 	m, dir := realMount(t)
 
+	// THE SERVICE THAT FROZE IT, killed holding it: its record kept, its thaw never run.
+	const bound = 2 * time.Second
+
+	m.Record, m.Bound = filepath.Join(t.TempDir(), "checkout-freeze"), bound
+
 	if _, err := m.Freeze(); err != nil {
 		t.Fatalf("freeze: %v", err)
 	}
 
+	frozen := time.Now()
+
+	if _, err := os.Stat(m.Record); err != nil {
+		t.Fatalf("a freeze kept no record of its deadline: %v", err)
+	}
+
 	held := writeIn(t, dir, "after-a-crash.txt")
-	if landed(held, 500*time.Millisecond) {
+	if landed(held, 300*time.Millisecond) {
 		t.Fatal("a write landed in a frozen checkout")
 	}
 
-	if err := m.Thaw(t.Context()); err != nil {
+	// THE NEXT START, a Mount of its own reading what the last one kept.
+	next := &Mount{Git: m.Git, Record: m.Record, Bound: bound}
+	thawed := make(chan error, 1)
+
+	go func() { thawed <- next.Thaw(t.Context()) }()
+
+	if landed(held, bound/2) {
+		t.Fatal("the start let the freeze go before the bound its last run recorded")
+	}
+
+	if err := <-thawed; err != nil {
 		t.Fatalf("the start's thaw of a checkout left frozen: %v", err)
+	}
+
+	if since := time.Since(frozen); since < bound-100*time.Millisecond {
+		t.Fatalf("the start let the freeze go %s after it was made, before its bound of %s", since, bound)
 	}
 
 	if !landed(held, 10*time.Second) {
 		t.Fatal("the write never landed once the start let the freeze go")
+	}
+
+	if _, err := os.Stat(m.Record); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the record of a freeze let go is still there: %v", err)
 	}
 }
 

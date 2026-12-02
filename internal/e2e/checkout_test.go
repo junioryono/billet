@@ -70,13 +70,22 @@ func (g *guestCheckout) counts() (int, int) {
 func (o *ownerStack) serveCheckout(t *testing.T, id string, g *guestCheckout) {
 	t.Helper()
 
+	// ONE SERVER FOR THE GUEST, as its service is: one freeze at a time across its
+	// connections. Every exchange it answers is joined before the test ends.
+	srv := &guestcheckout.Server{Checkout: g}
+
+	var answering sync.WaitGroup
+
+	t.Cleanup(answering.Wait)
+
 	o.host.ServeGuest(id, guestcheckout.Port, func(conn net.Conn) {
+		answering.Add(1)
+		defer answering.Done()
 		defer conn.Close()
 
 		// ITS ERROR IS THE ASKER'S CLOSE, which every exchange ends on: what the test
-		// asserts is what g counted. Not logged: nothing joins this goroutine, which may
-		// outlive the test.
-		if err := (&guestcheckout.Server{Checkout: g}).Answer(context.Background(), conn); err != nil {
+		// asserts is what g counted.
+		if err := srv.Answer(t.Context(), conn); err != nil {
 			return
 		}
 	})

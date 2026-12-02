@@ -477,7 +477,7 @@ func TestARemovalWithoutDiscardIsRecordedGuarded(t *testing.T) {
 		}
 
 		var answered api.WorkspaceResponse
-		if err := json.Unmarshal([]byte(raw), &answered); err != nil {
+		if err := json.Unmarshal(raw, &answered); err != nil {
 			t.Fatalf("decode the removal's answer: %v", err)
 		}
 

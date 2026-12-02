@@ -154,7 +154,12 @@ func (p *Provider) settleEarlierRemoval(ctx context.Context, j jail) (bool, erro
 			provider.ErrCheckoutUnread, err)
 	}
 
-	if hasFile(j, savedStopFile) {
+	marked, err := hasRecord(j, savedStopFile)
+	if err != nil {
+		return false, err
+	}
+
+	if marked {
 		switch err := p.notExecuting(ctx, j, res); {
 		case err == nil:
 			return true, nil
@@ -171,8 +176,9 @@ func (p *Provider) settleEarlierRemoval(ctx context.Context, j jail) (bool, erro
 		}
 	}
 
-	if !hasFile(j, savedPauseFile) {
-		return false, nil
+	intended, err := hasRecord(j, savedPauseFile)
+	if err != nil || !intended {
+		return false, err
 	}
 
 	api := p.apiAs(j.socket(), res.UID)
@@ -196,6 +202,10 @@ func (p *Provider) settleEarlierRemoval(ctx context.Context, j jail) (bool, erro
 		}
 
 		return false, nil
+	case info.State != stateRunning:
+		// ONLY RUNNING FORGETS AN INTENT: a state it does not know may still be its pause.
+		return false, fmt.Errorf("firecracker: %s was paused for a removal and answers the state %s", j.id,
+			bounded(info.State))
 	}
 
 	return false, removeDurably(j.dir(), savedPauseFile)
@@ -212,6 +222,12 @@ func (p *Provider) pauseHeld(ctx context.Context, j jail, stream io.Reader, sent
 	}
 
 	api := p.apiAs(j.socket(), res.UID)
+
+	// THIS JAIL'S VMM, RUNNING, before anything is recorded or asked of it.
+	if info, err := api.info(ctx); err != nil || info.ID != j.id || info.State != stateRunning {
+		return fmt.Errorf("firecracker: %s: %w: it was not proved this jail's running VMM before its pause (%s): %w",
+			j.id, provider.ErrCheckoutUnread, bounded(info.State), err)
+	}
 
 	// THE INTENT BEFORE THE PAUSE: a VMM this leaves paused is known for this removal's.
 	if err := installEmpty(j.dir(), savedPauseFile); err != nil {
@@ -238,9 +254,13 @@ func (p *Provider) pauseHeld(ctx context.Context, j jail, stream io.Reader, sent
 	switch {
 	case err != nil:
 		return undo(fmt.Errorf("firecracker: %s: %w: confirm its pause: %w", j.id, provider.ErrCheckoutUnread, err))
-	case info.ID != j.id || info.State != statePaused:
-		return undo(fmt.Errorf("firecracker: %s: %w: asked to pause, it reports %s in state %s", j.id,
-			provider.ErrCheckoutUnread, bounded(info.ID), bounded(info.State)))
+	case info.ID != j.id:
+		// ANOTHER VMM ANSWERS FOR THIS JAIL: nothing is asked of it, the intent stays, and
+		// the removal is asked again.
+		return fmt.Errorf("firecracker: the vmm answering for %s calls itself %s", j.id, bounded(info.ID))
+	case info.State != statePaused:
+		return undo(fmt.Errorf("firecracker: %s: %w: asked to pause, it reports the state %s", j.id,
+			provider.ErrCheckoutUnread, bounded(info.State)))
 	}
 
 	within := p.checkoutStopWithin
@@ -276,6 +296,20 @@ func (p *Provider) pauseHeld(ctx context.Context, j jail, stream io.Reader, sent
 func (p *Provider) resumePaused(ctx context.Context, j jail, api *vmmAPI) error {
 	ctx = context.WithoutCancel(ctx)
 
+	// WHICH VMM ANSWERS, before anything is asked of it: another's is never resumed, and
+	// one already running needs nothing.
+	before, err := api.info(ctx)
+
+	switch {
+	case err != nil:
+		return fmt.Errorf("firecracker: %s was paused for a removal not carried out, and did not say its state: %w",
+			j.id, err)
+	case before.ID != j.id:
+		return fmt.Errorf("firecracker: the vmm answering for %s calls itself %s", j.id, bounded(before.ID))
+	case before.State == stateRunning:
+		return p.forgetPause(j)
+	}
+
 	if err := api.patch(ctx, "/vm", map[string]string{"state": stateResumed}); err != nil {
 		return fmt.Errorf("firecracker: %s was paused for a removal not carried out, and could not be resumed: %w",
 			j.id, err)
@@ -287,8 +321,13 @@ func (p *Provider) resumePaused(ctx context.Context, j jail, api *vmmAPI) error 
 			"running again (%s): %w", j.id, bounded(info.State), err)
 	}
 
+	return p.forgetPause(j)
+}
+
+// forgetPause forgets the intent of j's VMM, confirmed running. One that cannot be
+// forgotten is told apart by the next ask, which finds it running and forgets it.
+func (p *Provider) forgetPause(j jail) error {
 	if err := removeDurably(j.dir(), savedPauseFile); err != nil {
-		// A RUNNING VMM WITH AN INTENT is told apart by its next ask, which forgets it.
 		p.log.Warn("resumed a workspace's VMM but could not forget its pause", "runner", j.id, "error", err)
 	}
 
@@ -303,11 +342,21 @@ const savedPauseFile = "billet-saved-pause"
 // guest.
 const savedStopFile = "billet-saved-stop"
 
-// hasFile reports whether j's directory holds name as a regular file.
-func hasFile(j jail, name string) bool {
+// hasRecord reports whether j's directory holds name as a regular file: only its absence
+// is no, and anything that cannot be read is an error.
+func hasRecord(j jail, name string) (bool, error) {
 	info, err := os.Lstat(filepath.Join(j.dir(), name))
 
-	return err == nil && info.Mode().IsRegular()
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return false, nil
+	case err != nil:
+		return false, fmt.Errorf("firecracker: read whether %s carries %s: %w", j.id, name, err)
+	case !info.Mode().IsRegular():
+		return false, fmt.Errorf("firecracker: %s carries %s as something other than a file", j.id, name)
+	}
+
+	return true, nil
 }
 
 // installEmpty installs an empty name in dir durably.

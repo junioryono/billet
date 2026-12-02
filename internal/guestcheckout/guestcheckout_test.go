@@ -631,3 +631,53 @@ func TestAnAskLeavesWhatFollowsItsAnswerWhereStillHeldSeesIt(t *testing.T) {
 		})
 	}
 }
+
+// noHoldDeadline is a connection that takes its request's deadline and refuses every one
+// after it: a hold that cannot be bounded.
+type noHoldDeadline struct {
+	net.Conn
+	mu  sync.Mutex
+	set int
+}
+
+func (c *noHoldDeadline) SetReadDeadline(t time.Time) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.set++
+	if c.set > 1 {
+		return errors.New("the deadline could not be set")
+	}
+
+	return c.Conn.SetReadDeadline(t)
+}
+
+// A HOLD THAT CANNOT BE BOUNDED IS NO HOLD, said before "saved" is: the asker is told its
+// freeze could not be held, and the checkout is let go at once.
+func TestAHoldThatCannotBeBoundedIsAnsweredSo(t *testing.T) {
+	t.Parallel()
+
+	near, far := net.Pipe()
+	defer near.Close()
+
+	c := &fakeCheckout{report: Report{State: Saved}}
+	done := make(chan error, 1)
+
+	go func() {
+		defer far.Close()
+
+		done <- (&Server{Checkout: c}).Answer(t.Context(), &noHoldDeadline{Conn: far})
+	}()
+
+	if rep := ask(t, near, RequestFreeze); rep.State != Unread || rep.Why != WhyFreeze {
+		t.Fatalf("a freeze whose hold could not be bounded answered %+v, want unread", rep)
+	}
+
+	if err := <-done; err == nil {
+		t.Fatal("the exchange ended with no error")
+	}
+
+	if frozen, thawed := c.counts(); frozen != 1 || thawed != 1 {
+		t.Fatalf("froze %d times and let go %d times, want once each", frozen, thawed)
+	}
+}

@@ -40,7 +40,7 @@ func TestARepositoryOneLevelDownIsRead(t *testing.T) {
 	r := newRepo(t)
 	r.write("a.txt", "a\n")
 	r.commit("first")
-	r.pushed("main")
+	r.pushed()
 
 	root := t.TempDir()
 	if err := os.Rename(r.dir, filepath.Join(root, "test")); err != nil {
@@ -74,7 +74,7 @@ func TestACommitOnlyALocalRemoteHoldsIsUnpushed(t *testing.T) {
 	r := newRepo(t)
 	r.write("a.txt", "a\n")
 	r.commit("first")
-	r.pushed("main")
+	r.pushed()
 
 	backup := filepath.Join(t.TempDir(), "backup.git")
 	r.run(backup, "init", "-q", "--bare", "-b", "main")
@@ -92,6 +92,13 @@ func TestACommitOnlyALocalRemoteHoldsIsUnpushed(t *testing.T) {
 		"https://github.com/acme/test.git": true, "ssh://git@github.com/acme/test": true,
 		"git@github.com:acme/test.git": true, "/home/runner/backup.git": false, "file:///srv/x.git": false,
 		"../sibling.git": false, "./x": false, "relative": false, "FILE:///x": false,
+		// THE GUEST ITSELF, whose disks a removal destroys, and a helper's address.
+		"ssh://localhost/home/me/backup.git": false, "localhost:backup.git": false,
+		"http://127.0.0.1:3000/x.git": false, "ssh://git@[::1]:22/x": false, "https://0.0.0.0/x": false,
+		"ssh://me@dev.localhost/x": false, "ext::git %S /srv/backup.git": false, "fd::17": false,
+		"https://github.com:443/acme/test.git": true,
+		// A SCHEME IS ANCHORED, and only a network transport's.
+		"/srv/a://b.git": false, "foo://host/x": false, "https:///x": false,
 	} {
 		if got := networkURL(url); got != network {
 			t.Errorf("networkURL(%q) = %v, want %v", url, got, network)
@@ -108,7 +115,7 @@ func TestWhatGitCannotVouchForIsUnread(t *testing.T) {
 	hidden := newRepo(t)
 	hidden.write("a.txt", "a\n")
 	hidden.commit("first")
-	hidden.pushed("main")
+	hidden.pushed()
 	hidden.git("update-index", "--assume-unchanged", "a.txt")
 	hidden.write("a.txt", "edited but hidden\n")
 
@@ -119,7 +126,7 @@ func TestWhatGitCannotVouchForIsUnread(t *testing.T) {
 	skipped := newRepo(t)
 	skipped.write("a.txt", "a\n")
 	skipped.commit("first")
-	skipped.pushed("main")
+	skipped.pushed()
 	skipped.git("update-index", "--skip-worktree", "a.txt")
 
 	if rep := skipped.report(); rep.State != Unread || rep.Why != WhyHidden {
@@ -140,7 +147,7 @@ func TestWhatGitCannotVouchForIsUnread(t *testing.T) {
 	unreadable := newRepo(t)
 	unreadable.write("a.txt", "a\n")
 	unreadable.commit("first")
-	unreadable.pushed("main")
+	unreadable.pushed()
 	unreadable.write("locked/notes.txt", "n\n")
 
 	if err := os.Chmod(filepath.Join(unreadable.dir, "locked"), 0); err != nil {
@@ -160,9 +167,9 @@ func TestWhatGitCannotVouchForIsUnread(t *testing.T) {
 
 // repo is a checkout a test makes with the real git, and the bare remote it pushes to.
 type repo struct {
-	t      *testing.T
-	bin    string
-	dir    string
+	t   *testing.T
+	bin string
+	dir string
 }
 
 func newRepo(t *testing.T) *repo {
@@ -178,10 +185,10 @@ func newRepo(t *testing.T) *repo {
 	return r
 }
 
-// pushed records branch as on origin, as a fetch from it after a push would.
-func (r *repo) pushed(branch string) {
+// pushed records main as on origin, as a fetch from it after a push would.
+func (r *repo) pushed() {
 	r.t.Helper()
-	r.git("update-ref", "refs/remotes/origin/"+branch, branch)
+	r.git("update-ref", "refs/remotes/origin/main", "main")
 }
 
 func (r *repo) git(args ...string) string { return r.run(r.dir, args...) }
@@ -283,7 +290,7 @@ func TestARepositoryWhoseWorkIsOnItsRemoteIsSaved(t *testing.T) {
 	r.write(".gitignore", "build/\n")
 	r.write("a.txt", "a\n")
 	r.commit("first")
-	r.pushed("main")
+	r.pushed()
 	// IGNORED IS NOT UNSAVED: what .gitignore names is the build's, made again.
 	r.write("build/out.bin", "x")
 
@@ -299,7 +306,7 @@ func TestWorkNotCommittedAndCommitsOnNoRemoteAreNamed(t *testing.T) {
 	r.write("a.txt", "a\n")
 	r.write("old.txt", "old\n")
 	r.commit("first")
-	r.pushed("main")
+	r.pushed()
 
 	r.write("b.txt", "b\n")
 	r.commit("second, not pushed")
@@ -330,7 +337,7 @@ func TestAStashAndATagOnlyCommitAreUnpushed(t *testing.T) {
 	r := newRepo(t)
 	r.write("a.txt", "a\n")
 	r.commit("first")
-	r.pushed("main")
+	r.pushed()
 
 	r.write("a.txt", "stashed\n")
 	r.git("stash", "-q")
@@ -417,7 +424,7 @@ func TestNothingTheRepositoryConfiguresRuns(t *testing.T) {
 	r.write(".gitattributes", "*.txt filter=mark\n")
 	r.write("a.txt", "same\n")
 	r.commit("first")
-	r.pushed("main")
+	r.pushed()
 	r.git("config", "filter.mark.clean", script+" filter")
 	r.git("config", "core.fsmonitor", script+" fsmonitor")
 
@@ -605,6 +612,16 @@ func TestARepositoryConfiguredBeyondJudgingIsUnread(t *testing.T) {
 		"a remote named under another's": func(r *repo) {
 			r.git("config", "remote.origin/backup.url", "/tmp/backup.git")
 		},
+		"a work tree configured elsewhere": func(r *repo) { r.git("config", "core.worktree", t.TempDir()) },
+		"a bare repository":                func(r *repo) { r.git("config", "core.bare", "true") },
+		"a remote reached through a helper": func(r *repo) {
+			r.git("config", "remote.origin.vcs", "testgit")
+		},
+		"refs shared with another repository": func(r *repo) {
+			if err := os.WriteFile(filepath.Join(r.dir, ".git", "commondir"), []byte("../elsewhere\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		},
 		"a fetch into another remote's refs": func(r *repo) {
 			r.git("remote", "add", "backup", "/tmp/backup.git")
 			r.git("config", "--replace-all", "remote.backup.fetch", "+refs/heads/*:refs/remotes/origin/*")
@@ -616,7 +633,7 @@ func TestARepositoryConfiguredBeyondJudgingIsUnread(t *testing.T) {
 			r := newRepo(t)
 			r.write("a.txt", "a\n")
 			r.commit("first")
-			r.pushed("main")
+			r.pushed()
 
 			if rep := r.report(); rep.State != Saved {
 				t.Fatalf("the repository before it was configured answered %+v, want saved", rep)
@@ -636,17 +653,55 @@ func TestARepositoryConfiguredBeyondJudgingIsUnread(t *testing.T) {
 func TestAChangeTheRepositoryWouldHideIsUnsaved(t *testing.T) {
 	t.Parallel()
 
-	for name, change := range map[string]func(*repo){
-		"a mode with fileMode off": func(r *repo) {
-			r.git("config", "core.fileMode", "false")
+	old := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
 
-			if err := os.Chmod(filepath.Join(r.dir, "a.txt"), 0o755); err != nil {
-				t.Fatal(err)
-			}
+	for name, tc := range map[string]struct {
+		// before is done before the commit, change after it; want is the one name unsaved.
+		before, change func(*testing.T, *repo)
+		want           string
+	}{
+		"a mode with fileMode off": {
+			change: func(t *testing.T, r *repo) {
+				r.git("config", "core.fileMode", "false")
+
+				if err := os.Chmod(filepath.Join(r.dir, "a.txt"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			},
+			want: "a.txt",
 		},
-		"a name differing in case with ignoreCase on": func(r *repo) {
-			r.git("config", "core.ignoreCase", "true")
-			r.write("A.TXT", "another file\n")
+		"a name differing in case with ignoreCase on": {
+			change: func(t *testing.T, r *repo) {
+				r.git("config", "core.ignoreCase", "true")
+				r.write("A.TXT", "another file\n")
+
+				// A CASE-INSENSITIVE VOLUME has written a.txt instead: ext4 never does.
+				if entries, err := os.ReadDir(r.dir); err != nil || len(entries) != 3 {
+					t.Skip("this volume does not tell names apart by case")
+				}
+			},
+			want: "A.TXT",
+		},
+		// A SAME-SIZE EDIT WHOSE MTIME WAS PUT BACK: only its ctime shows it changed.
+		"a same-size edit with trustctime off": {
+			before: func(t *testing.T, r *repo) { setMtime(t, r, "a.txt", old) },
+			change: func(t *testing.T, r *repo) {
+				r.git("config", "core.trustctime", "false")
+				nextSecond()
+				r.write("a.txt", "b\n")
+				setMtime(t, r, "a.txt", old)
+			},
+			want: "a.txt",
+		},
+		"a same-size edit with checkStat minimal": {
+			before: func(t *testing.T, r *repo) { setMtime(t, r, "a.txt", old) },
+			change: func(t *testing.T, r *repo) {
+				r.git("config", "core.checkStat", "minimal")
+				nextSecond()
+				r.write("a.txt", "b\n")
+				setMtime(t, r, "a.txt", old)
+			},
+			want: "a.txt",
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -654,13 +709,148 @@ func TestAChangeTheRepositoryWouldHideIsUnsaved(t *testing.T) {
 
 			r := newRepo(t)
 			r.write("a.txt", "a\n")
+
+			if tc.before != nil {
+				tc.before(t, r)
+			}
+
 			r.commit("first")
-			r.pushed("main")
+			r.pushed()
 
-			change(r)
+			tc.change(t, r)
 
-			if rep := r.report(); rep.State != Unsaved || rep.UncommittedMore+len(rep.Uncommitted) != 1 {
-				t.Fatalf("%s answered %+v, want one change unsaved", name, rep)
+			if rep := r.report(); rep.State != Unsaved || !slices.Equal(rep.Uncommitted, []string{tc.want}) {
+				t.Fatalf("%s answered %+v, want %s unsaved", name, rep, tc.want)
+			}
+		})
+	}
+}
+
+// nextSecond waits for the clock's next whole second: git compares a file's ctime to the
+// second, so an edit in the second its commit was made would not show in it.
+func nextSecond() {
+	time.Sleep(time.Until(time.Now().Truncate(time.Second).Add(time.Second + 50*time.Millisecond)))
+}
+
+// setMtime sets name's modification time in r to at.
+func setMtime(t *testing.T, r *repo, name string, at time.Time) {
+	t.Helper()
+
+	if err := os.Chtimes(filepath.Join(r.dir, name), at, at); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// THE OWNER'S OWN CONFIGURATION IS READ TOO, as every git they run reads it: a rewrite or a
+// push URL there sends a push somewhere the repository's URL does not say.
+func TestTheOwnersConfigurationIsJudgedToo(t *testing.T) {
+	t.Parallel()
+
+	for name, body := range map[string]string{
+		"a push rewritten to a path": "[url \"/tmp/mirror/\"]\n\tpushInsteadOf = https://example.invalid/\n",
+		"a push URL for its remote":  "[remote \"origin\"]\n\tpushurl = /tmp/mirror.git\n",
+		"an include":                 "[include]\n\tpath = /tmp/elsewhere\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			r := newRepo(t)
+			r.write("a.txt", "a\n")
+			r.commit("first")
+			r.pushed()
+
+			global := filepath.Join(t.TempDir(), ".gitconfig")
+			g := &Git{Dir: r.dir, Binary: r.bin, OwnerConfigs: []string{global, filepath.Join(t.TempDir(), "absent")}}
+
+			if rep := g.Report(t.Context()); rep.State != Saved {
+				t.Fatalf("with no owner's configuration, answered %+v, want saved", rep)
+			}
+
+			if err := os.WriteFile(global, []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			rep := g.Report(t.Context())
+			if rep.State == Saved {
+				t.Fatalf("an owner's configuration with %s answered %+v, want not saved", name, rep)
+			}
+		})
+	}
+
+	if files := defaultOwnerConfigFiles(uint32(os.Geteuid())); len(files) == 0 || files[0] != "/etc/gitconfig" {
+		t.Fatalf("the owner's configuration files are %q, want the system's first", files)
+	}
+}
+
+// REMOTES NAMED IN FILES OF THEIR OWN (.git/remotes, .git/branches) cannot be judged.
+func TestRemotesNamedInFilesOfTheirOwnAreUnread(t *testing.T) {
+	t.Parallel()
+
+	for _, legacy := range []string{"remotes", "branches"} {
+		t.Run(legacy, func(t *testing.T) {
+			t.Parallel()
+
+			r := newRepo(t)
+			r.write("a.txt", "a\n")
+			r.commit("first")
+			r.pushed()
+
+			dir := filepath.Join(r.dir, ".git", legacy)
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			if rep := r.report(); rep.State != Saved {
+				t.Fatalf("an empty .git/%s answered %+v, want saved", legacy, rep)
+			}
+
+			if err := os.WriteFile(filepath.Join(dir, "backup"), []byte("URL: /tmp/backup.git\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			if rep := r.report(); rep.State != Unread || rep.Why != WhyLayout {
+				t.Fatalf("a remote in .git/%s answered %+v, want unread for its layout", legacy, rep)
+			}
+		})
+	}
+}
+
+// EVERY URL A REMOTE IS FETCHED FROM AND PUSHED TO must reach a network, in whatever order
+// they are named; one that is a path makes it no remote.
+func TestEveryURLOfARemoteMustReachANetwork(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		urls, pushURLs []string
+		network        bool
+	}{
+		"all network":           {urls: []string{"https://a.invalid/x.git", "ssh://b.invalid/x"}, network: true},
+		"a path after":          {urls: []string{"https://a.invalid/x.git", "/tmp/x.git"}},
+		"a path before":         {urls: []string{"/tmp/x.git", "https://a.invalid/x.git"}},
+		"a push path after":     {urls: []string{"https://a.invalid/x.git"}, pushURLs: []string{"https://a.invalid/x.git", "/tmp/x.git"}},
+		"a push path before":    {urls: []string{"https://a.invalid/x.git"}, pushURLs: []string{"/tmp/x.git", "https://a.invalid/x.git"}},
+		"all network push URLs": {urls: []string{"https://a.invalid/x.git"}, pushURLs: []string{"ssh://b.invalid/x"}, network: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			r := newRepo(t)
+			r.git("config", "--unset-all", "remote.origin.url")
+
+			for _, u := range tc.urls {
+				r.git("config", "--add", "remote.origin.url", u)
+			}
+
+			for _, u := range tc.pushURLs {
+				r.git("config", "--add", "remote.origin.pushurl", u)
+			}
+
+			r.write("a.txt", "a\n")
+			r.commit("first")
+			r.pushed()
+
+			if rep := r.report(); (rep.State == Saved) != tc.network {
+				t.Fatalf("answered %+v, want saved %v", rep, tc.network)
 			}
 		})
 	}
