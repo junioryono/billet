@@ -94,8 +94,10 @@ type cdpLedgerFake struct {
 	unread  bool
 	stall   bool
 	uses    int
-	// hang, when set, holds a read until it is closed, whatever its context says.
-	hang chan struct{}
+	// hang, when set, holds a read until it is closed, whatever its context says; then the
+	// read fails, or with lateRunning answers the session running.
+	hang        chan struct{}
+	lateRunning bool
 	// onUse runs, under the fake's lock, as each use is recorded.
 	onUse func(*cdpLedgerFake)
 }
@@ -107,12 +109,16 @@ func newCDPLedger() *cdpLedgerFake {
 
 func (l *cdpLedgerFake) BrowserSession(ctx context.Context, id string) (browser.Session, error) {
 	l.mu.Lock()
-	stall, hang := l.stall, l.hang
+	stall, hang, lateRunning, session := l.stall, l.hang, l.lateRunning, l.session
 	l.mu.Unlock()
 
 	// A READ THAT WAITS ON SOMETHING NO CONTEXT REACHES.
 	if hang != nil {
 		<-hang
+
+		if lateRunning {
+			return session, nil
+		}
 
 		return browser.Session{}, errors.New("the ledger answered late")
 	}
@@ -411,6 +417,44 @@ func TestACDPStreamNeverReadAgainEndsAtItsFirstExpiry(t *testing.T) {
 
 		if st.Life.Err() == nil {
 			t.Error("a stream never read again is still open past its first expiry")
+		}
+	})
+}
+
+// A READ THAT ANSWERS RUNNING PAST ITS BOUND RENEWS NOTHING: the session may have been
+// released while it was read, so the stream still ends at its first expiry.
+func TestALateRunningReadRenewsNothing(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		l := newCDPLedger()
+		e := &edgeBrowserCDP{a: l, plane: &cdpStreamsFake{}, base: t.Context(), every: cdpRecheck,
+			log: slog.New(slog.DiscardHandler)}
+
+		st, refused := e.OpenCDP(t.Context(), applicationGrant("app1"), "s1")
+		if refused != nil {
+			t.Fatalf("OpenCDP: %v", refused)
+		}
+		defer st.End()
+
+		hang := make(chan struct{})
+		l.edit(func(l *cdpLedgerFake) { l.hang, l.lateRunning = hang, true })
+
+		// THE FIRST RECHECK'S READ IS HELD PAST ITS BOUND, then answers running.
+		time.Sleep(cdpRecheck + 2*cdpLedgerWait)
+		synctest.Wait()
+
+		l.edit(func(l *cdpLedgerFake) { l.hang = nil })
+		close(hang)
+
+		// EVERY LATER READ FAILS, so only that late answer could have renewed it.
+		l.edit(func(l *cdpLedgerFake) { l.unread = true })
+
+		time.Sleep(cdpUnreadPasses*cdpRecheck + cdpLedgerWait - (cdpRecheck + 2*cdpLedgerWait) + time.Second)
+		synctest.Wait()
+
+		if st.Life.Err() == nil {
+			t.Error("a read that answered running past its bound renewed the stream")
 		}
 	})
 }

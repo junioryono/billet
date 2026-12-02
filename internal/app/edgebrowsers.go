@@ -302,8 +302,9 @@ func (e *edgeBrowserCDP) OpenCDP(ctx context.Context, g *webauth.Grant, id strin
 		end()
 
 		// AND AT ITS CLOSE, so the idle timeout runs from the last use: within the edge's
-		// life, since the request that opened it is ending.
-		e.used(e.base, id)
+		// life, since the request that opened it is ending, and beside the handler's
+		// release, which waits for nothing the ledger does.
+		go e.used(e.base, id)
 	}}, nil
 }
 
@@ -344,6 +345,12 @@ func (e *edgeBrowserCDP) watch(life context.Context, end func(), id string) {
 
 		read, cancel := context.WithTimeout(life, cdpLedgerWait)
 		s, err := e.a.BrowserSession(read, id)
+
+		// AN ANSWER PAST ITS BOUND IS NO ANSWER: the session may have been released while it
+		// was read, and a late running renews nothing.
+		if err == nil && read.Err() != nil {
+			err = read.Err()
+		}
 
 		cancel()
 

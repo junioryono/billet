@@ -247,8 +247,10 @@ func (s *Server) cdp(w http.ResponseWriter, r *http.Request) {
 	// A STREAM IS LONG: the edge's read and write bounds are for its own small requests,
 	// and a hijacked connection keeps them, so they are lifted here; carryCDP sets its own.
 	rc := http.NewResponseController(w)
-	_ = rc.SetReadDeadline(time.Time{})  //nolint:errcheck // a server without deadlines answers ErrNotSupported, and has none to lift
-	_ = rc.SetWriteDeadline(time.Time{}) //nolint:errcheck // a server without deadlines answers ErrNotSupported, and has none to lift
+	_ = rc.SetReadDeadline(time.Time{}) //nolint:errcheck // a server without deadlines answers ErrNotSupported, and has none to lift
+	// A WRITE STAYS BOUNDED THROUGH THE HIJACK, which waits for the server's background
+	// read, and a TLS read may be writing; the hijack clears both deadlines once it has.
+	_ = rc.SetWriteDeadline(time.Now().Add(cdpHandshakeWait)) //nolint:errcheck // a server without deadlines answers ErrNotSupported, and has none to set
 
 	// COUNTED BEFORE THE CONNECTION IS TAKEN, AND UNTIL ITS STREAM IS LET GO: once hijacked,
 	// the server's shutdown no longer sees it, and the edge's must, its cleanup included.
@@ -347,55 +349,39 @@ func (s *Server) carryCDP(req context.Context, g *webauth.Grant, st *CDPStream, 
 		return
 	}
 
-	// THE FIRST COPY TO END SAYS HOW: an end of either side's stream closes the relay as
-	// usual, and a failure resets it.
-	ended := make(chan error, 2)
-
 	var wg sync.WaitGroup
 
 	wg.Go(func() {
-		// THE CONNECTION ITSELF, what net/http buffered being empty.
-		_, err := io.Copy(st.Stream, conn)
-		ended <- err
+		// THE CONNECTION ITSELF, what net/http buffered being empty. AN ORDERLY END closes
+		// it as one, which on TLS says so (close_notify) within the TLS layer's own bound.
+		if _, err := io.Copy(st.Stream, conn); err == nil {
+			_ = conn.Close()
+		}
 
 		endAuthority()
 	})
 
 	wg.Go(func() {
 		// WHAT THE ENGINE SENT AFTER ITS ANSWER, already read with it, goes first.
-		_, err := io.Copy(client, engine)
-		ended <- err
+		if _, err := io.Copy(client, engine); err == nil {
+			_ = conn.Close()
+		}
 
 		endAuthority()
 	})
 
 	<-authority.Done()
 
-	clean := false
-
-	select {
-	case err := <-ended:
-		clean = err == nil
-	default:
-	}
-
-	if closesAsUsual(s.base, req, clean, g, st) {
-		_ = st.Stream.Close()
-	} else {
-		st.Abort()
-	}
+	// EVERY END RESETS THE RELAY AS LOST, never a close, which would let the node deliver
+	// input already queued: after an authority's end that input must not reach the
+	// browser, and no check made before a close can rule an end out between the two. A
+	// client that ended its connection has no one left to answer what it queued, and a
+	// browser that ended needs nothing more.
+	st.Abort()
 
 	_ = conn.Close()
 
 	wg.Wait()
-}
-
-// closesAsUsual is whether a CDP stream's relay is closed as usual, letting the node
-// deliver what was queued: only when a copy ended cleanly, an end of the stream itself,
-// and every authority still stands. An authority's end, the request's, the grant's, the
-// session's or the edge's, resets it as lost, even when an end arrived beside it.
-func closesAsUsual(edge, req context.Context, clean bool, g *webauth.Grant, st *CDPStream) bool {
-	return clean && req.Err() == nil && g.Holds() && st.Life.Err() == nil && edge.Err() == nil
 }
 
 // transportOf is what a connection is carried on: a TLS connection's own, which closes

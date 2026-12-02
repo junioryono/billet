@@ -551,22 +551,20 @@ func TestAClientThatSpeaksBeforeItsUpgradeIsRefused(t *testing.T) {
 	}
 }
 
-// A STREAM THAT ENDS WITH ITS CLIENT IS CLOSED AS USUAL WHEN THE CLIENT CLOSED, and reset
-// when the client's connection failed: only an end, never a failure, lets the node deliver
-// what was queued.
-func TestAStreamEndsAsItsClientEnded(t *testing.T) {
+// EVERY END OF A STREAM RESETS ITS RELAY, a client's orderly close as much as its
+// connection's failure: a close would let the node deliver queued input, and nothing
+// checked before it could rule out an authority ending between the two.
+func TestEveryEndOfAStreamResetsItsRelay(t *testing.T) {
 	t.Parallel()
 
-	for name, tc := range map[string]struct {
-		reset bool
-	}{"closed": {false}, "reset": {true}} {
+	for name, reset := range map[string]bool{"closed": false, "reset": true} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
 			cr := newCDPRig(t)
 			conn, _ := cr.upgraded(t)
 
-			if tc.reset {
+			if reset {
 				tcp, ok := conn.(*net.TCPConn)
 				if !ok {
 					t.Fatalf("the client's connection is a %T", conn)
@@ -583,14 +581,8 @@ func TestAStreamEndsAsItsClientEnded(t *testing.T) {
 
 			waitFor(t, func() bool { _, ended, _ := cr.cdp.counts(); return ended == 1 })
 
-			_, _, aborted := cr.cdp.counts()
-			closed := cr.cdp.closes()
-
-			switch {
-			case tc.reset && (aborted == 0 || closed != 0):
-				t.Errorf("a reset client's stream was aborted %d and closed %d times, want aborted alone", aborted, closed)
-			case !tc.reset && (aborted != 0 || closed == 0):
-				t.Errorf("a closed client's stream was aborted %d and closed %d times, want closed alone", aborted, closed)
+			if _, _, aborted := cr.cdp.counts(); aborted == 0 || cr.cdp.closes() != 0 {
+				t.Errorf("the stream was aborted %d and closed %d times, want aborted alone", aborted, cr.cdp.closes())
 			}
 		})
 	}
@@ -653,61 +645,5 @@ func waitFor(t *testing.T, cond func() bool) {
 		}
 
 		time.Sleep(5 * time.Millisecond)
-	}
-}
-
-// A RELAY IS CLOSED AS USUAL ONLY FOR A CLEAN END WITH EVERY AUTHORITY STANDING: an
-// authority that ended beside a clean end still resets it, so nothing queued at the node
-// reaches the browser after its key, its session, its request or the edge ended.
-func TestARelayIsClosedAsUsualOnlyWhileEveryAuthorityStands(t *testing.T) {
-	t.Parallel()
-
-	for name, tc := range map[string]struct {
-		clean                         bool
-		request, grant, session, edge bool
-		want                          bool
-	}{
-		"a clean end":                  {clean: true, want: true},
-		"a failure":                    {},
-		"a clean end, the key revoked": {clean: true, grant: true},
-		"a clean end, the request":     {clean: true, request: true},
-		"a clean end, the session":     {clean: true, session: true},
-		"a clean end, the edge":        {clean: true, edge: true},
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-
-			req, endRequest := context.WithCancel(t.Context())
-			defer endRequest()
-
-			life, endLife := context.WithCancel(t.Context())
-			defer endLife()
-
-			g := webauth.NewGrant(t.Context(), webauth.Principal{Kind: webauth.KindApplication, ApplicationID: appID},
-				webauth.Scope{}, time.Now().Add(time.Hour))
-
-			if tc.request {
-				endRequest()
-			}
-
-			if tc.grant {
-				g.End()
-			}
-
-			if tc.session {
-				endLife()
-			}
-
-			edge, stopEdge := context.WithCancel(t.Context())
-			defer stopEdge()
-
-			if tc.edge {
-				stopEdge()
-			}
-
-			if got := closesAsUsual(edge, req, tc.clean, g, &CDPStream{Life: life}); got != tc.want {
-				t.Errorf("closesAsUsual = %v, want %v", got, tc.want)
-			}
-		})
 	}
 }
