@@ -368,7 +368,7 @@ func cmdRolloutStatus(ctx context.Context, env cli.Env, args []string) error {
 			return err
 		}
 
-		return printKeptClaims(ctx, env, store)
+		return printKeptClaims(ctx, env, store, nil)
 	}
 
 	fmt.Fprintf(env.Stdout, "rollout   %s  %s -> %s\n", current.ID, current.PriorVersion,
@@ -392,14 +392,25 @@ func cmdRolloutStatus(ctx context.Context, env cli.Env, args []string) error {
 
 	printRolloutNodes(env, nodes)
 
-	return printKeptClaims(ctx, env, store)
+	moving := map[string]bool{}
+
+	for i := range nodes {
+		switch nodes[i].Phase {
+		case rollout.PhaseDraining, rollout.PhaseReadyToInstall, rollout.PhaseInstalling, rollout.PhaseVerifying,
+			rollout.PhaseRollingBack:
+			moving[nodes[i].Node] = true
+		}
+	}
+
+	return printKeptClaims(ctx, env, store, moving)
 }
 
-// printKeptClaims names every host whose node reports its upgrade root claimed
-// (#1256), with what keeps the claim and the commands that clear it: such a host
-// refuses every upgrade, and `billet rollout retry` is refused for it here until
-// the claim is released. A read that fails is the command's error.
-func printKeptClaims(ctx context.Context, env cli.Env, store *rollout.Store) error {
+// printKeptClaims names every host whose node reports a claim on its upgrade
+// root that refuses every upgrade until somebody acts (#1256), with what holds
+// it and the commands that clear it; `billet rollout retry` is refused for such
+// a host here. A host the open rollout is moving holds its own transaction's
+// claim, and is left out. A read that fails is the command's error.
+func printKeptClaims(ctx context.Context, env cli.Env, store *rollout.Store, moving map[string]bool) error {
 	registrations, err := store.Registrations(ctx)
 	if err != nil {
 		return err
@@ -409,12 +420,12 @@ func printKeptClaims(ctx context.Context, env cli.Env, store *rollout.Store) err
 
 	for i := range registrations {
 		r := &registrations[i]
-		if !r.UpgradeClaim.Held() {
+		if !r.UpgradeClaim.Refuses() || moving[r.Name] {
 			continue
 		}
 
 		if !said {
-			fmt.Fprintf(env.Stdout, "\nupgrade claims kept; each host refuses every upgrade until its claim is released:\n")
+			fmt.Fprintf(env.Stdout, "\nupgrade claims held; each host refuses every upgrade until its claim is released:\n")
 
 			said = true
 		}

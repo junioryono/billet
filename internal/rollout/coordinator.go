@@ -494,12 +494,13 @@ func (c *Coordinator) dispatchPending(ctx context.Context, current *Rollout, nod
 			}
 		}
 
-		// A HOST THAT KEEPS AN UPGRADE CLAIM REFUSES EVERY UPGRADE, so it is not
-		// told to move: the claim and what clears it are recorded as its refusal,
-		// here rather than by the host's own refusal of a dispatch, and it is
-		// asked again after the backoff, by which time a resume may have released
-		// it.
-		if host.UpgradeClaim.Held() {
+		// A HOST THAT KEEPS AN UPGRADE CLAIM REFUSES EVERY UPGRADE until somebody
+		// acts, so it is not told to move: the claim and what clears it are
+		// recorded as its refusal, here rather than by the host's own refusal of a
+		// dispatch, and it is asked again after the backoff, by which time a resume
+		// may have released it. A claim the host or its converge releases by
+		// itself is dispatched as before (upgradeclaim.Claim.Refuses).
+		if host.UpgradeClaim.Refuses() {
 			if err := c.store.Advance(ctx, AdvanceRequest{
 				RolloutID: current.ID, Node: n.Node, To: PhasePending,
 				Backoff: retryAfter,

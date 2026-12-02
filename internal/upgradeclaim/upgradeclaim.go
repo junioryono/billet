@@ -102,6 +102,30 @@ const cutMark = " [cut]"
 // Held reports whether the host's upgrade root is claimed.
 func (c Claim) Held() bool { return c.State == StateHeld }
 
+// Refuses reports whether the host refuses every upgrade for this claim until
+// somebody acts, so that a controller refuses a retry and holds back a dispatch
+// for it. A held claim does, but for two the host or its owner releases by
+// itself: a converge's guard, which its converge releases and whose own refusal
+// of a dispatch names who holds it; and a transaction's claim at step claimed
+// with no failure, an updater that died before it staged anything, which the
+// host's next upgrade abandons and replaces (abandonUntouchedClaim in
+// internal/ops/host), so holding the dispatch back would wedge the host
+// until a person resumed what needs no resume.
+func (c Claim) Refuses() bool {
+	switch {
+	case c.State != StateHeld, c.Kind == KindConvergeGuard:
+		return false
+	case c.Kind == KindHostUpgrade && c.Step == stepClaimed && c.Failure == "" && c.Reason == "":
+		return false
+	}
+
+	return true
+}
+
+// stepClaimed is hostupgrade.StepClaimed, the step a transaction's journal is
+// written at before anything is staged.
+const stepClaimed = "claimed"
+
 // Bounded is the claim with every field cut to its bound at a rune boundary,
 // and made valid UTF-8, so a report always fits what the plane accepts.
 func (c Claim) Bounded() Claim {
@@ -136,7 +160,7 @@ func cut(s string, limit int) string {
 var ErrInvalid = errors.New("upgradeclaim: not a claim a node reports")
 
 // Valid refuses a claim with a state or a kind this release does not know, a
-// field past its bound, or fields its state does not carry.
+// field past its bound, or fields its state and kind do not carry.
 func (c Claim) Valid() error {
 	switch c.State {
 	case StateNone:
@@ -146,12 +170,18 @@ func (c Claim) Valid() error {
 
 		return nil
 	case StateUnreadable:
-		if c.Reason == "" {
-			return fmt.Errorf("%w: an unreadable claim says why", ErrInvalid)
+		if c.Reason == "" || c != (Claim{State: StateUnreadable, Reason: c.Reason}) {
+			return fmt.Errorf("%w: an unreadable claim says why, and nothing else", ErrInvalid)
 		}
 	case StateHeld:
 		switch c.Kind {
-		case KindHostUpgrade, KindConvergeGuard, KindLegacyRole, KindOther:
+		case KindHostUpgrade:
+		case KindConvergeGuard, KindLegacyRole, KindOther:
+			if c != (Claim{State: StateHeld, Kind: c.Kind}) {
+				return fmt.Errorf("%w: a claim of kind %s carries no transaction's fields", ErrInvalid, c.Kind)
+			}
+
+			return nil
 		default:
 			return fmt.Errorf("%w: kind %q", ErrInvalid, c.Kind)
 		}
@@ -215,13 +245,14 @@ func Decode(s string) (Claim, error) {
 	return c, nil
 }
 
-// Describe says what holds the claim, in a sentence an operator reads.
+// Describe says what holds the claim, in a sentence an operator reads, with the
+// node's text escaped so none of it can move a terminal.
 func (c Claim) Describe() string {
 	switch c.State {
 	case StateNone:
 		return "no upgrade claim"
 	case StateUnreadable:
-		return "its node could not read the host's upgrade claim: " + c.Reason
+		return "its node could not read the host's upgrade claim: " + visible(c.Reason)
 	case StateHeld:
 	default:
 		return "its node has not reported the host's upgrade claim"
@@ -231,40 +262,68 @@ func (c Claim) Describe() string {
 	case KindHostUpgrade:
 		var b strings.Builder
 
-		b.WriteString("a billet host-upgrade transaction keeps the host's upgrade claim")
+		// KEPT ONLY AFTER A FAILURE: without one the claim is a transaction still
+		// running, or one interrupted, and nothing here can tell which.
+		if c.Failure != "" {
+			b.WriteString("a billet host-upgrade transaction kept the host's upgrade claim")
+		} else {
+			b.WriteString("a billet host-upgrade transaction, running or interrupted, holds the host's " +
+				"upgrade claim")
+		}
 
 		if c.ToVersion != "" {
-			fmt.Fprintf(&b, " (%s to %s", orUnknown(c.FromVersion), c.ToVersion)
+			fmt.Fprintf(&b, " (%s to %s", visible(orUnknown(c.FromVersion)), visible(c.ToVersion))
 			if c.RolloutID != "" {
-				fmt.Fprintf(&b, ", rollout %s", c.RolloutID)
+				fmt.Fprintf(&b, ", rollout %s", visible(c.RolloutID))
 			}
 
 			b.WriteString(")")
 		}
 
 		if c.Step != "" {
-			fmt.Fprintf(&b, " at step %s", c.Step)
+			fmt.Fprintf(&b, " at step %s", visible(c.Step))
 		}
 
 		if c.Dir != "" {
-			fmt.Fprintf(&b, " in %s", c.Dir)
+			fmt.Fprintf(&b, " in %s", visible(c.Dir))
 		}
 
 		switch {
 		case c.Failure != "":
-			fmt.Fprintf(&b, ", after: %s", c.Failure)
+			fmt.Fprintf(&b, ", after: %s", visible(c.Failure))
 		case c.Reason != "":
-			fmt.Fprintf(&b, "; its journal could not be read: %s", c.Reason)
+			fmt.Fprintf(&b, "; its journal could not be read: %s", visible(c.Reason))
 		}
 
 		return b.String()
 	case KindConvergeGuard:
 		return "a converge's guard holds the host's upgrade claim"
 	case KindLegacyRole:
-		return "the Ansible role's pointer holds the host's upgrade claim"
+		return "the Ansible role's pointer, an interrupted converge's transaction, holds the host's upgrade claim"
 	}
 
 	return "something billet does not write holds the host's upgrade claim"
+}
+
+// visible is s with every control character written as an escape, so a node's
+// text is one line that moves no terminal.
+func visible(s string) string {
+	var b strings.Builder
+
+	for _, r := range s {
+		switch {
+		case r == '\n':
+			b.WriteString(`\n`)
+		case r == '\t':
+			b.WriteString(`\t`)
+		case r < 0x20 || (r >= 0x7f && r < 0xa0):
+			fmt.Fprintf(&b, `\x%02x`, r)
+		default:
+			b.WriteRune(r)
+		}
+	}
+
+	return b.String()
 }
 
 // Remedy is what clears the claim, for a host named node, in a sentence that
@@ -276,18 +335,26 @@ func (c Claim) Remedy(node string) string {
 
 	switch c.Kind {
 	case KindHostUpgrade:
+		if !c.Refuses() {
+			return fmt.Sprintf("none: %s's next upgrade abandons a transaction that never staged and "+
+				"starts its own", node)
+		}
+
 		return fmt.Sprintf("on %s, as the account that runs its upgrades (root on Linux), run "+
-			"`billet host-upgrade --status` to read the transaction and then `billet host-upgrade "+
-			"--resume` to finish or unwind it, which releases the claim; then `billet rollout retry %s` "+
-			"here", node, node)
+			"`billet host-upgrade --status` to read the transaction; once no updater is running it, "+
+			"`billet host-upgrade --resume` finishes or unwinds it and releases the claim, and then "+
+			"`billet rollout retry %s` here moves the host again", node, node)
 	case KindConvergeGuard:
 		return fmt.Sprintf("the converge that holds %s releases its guard when it ends; "+
-			"`billet converge-guard status` on that host names it, and `billet rollout retry %s` "+
-			"here follows", node, node)
+			"`billet converge-guard status` on that host names it", node)
+	case KindLegacyRole:
+		return fmt.Sprintf("converge %s again with the Ansible role, which resumes the interrupted "+
+			"transaction from its pointer and releases it; never remove the pointer by hand, since it "+
+			"is how the role finds what it stopped. Then `billet rollout retry %s` here", node, node)
 	}
 
-	return fmt.Sprintf("on %s, read what claims its upgrade root (`billet release inspect`) and "+
-		"remove it only once nothing it names is running; then `billet rollout retry %s` here", node, node)
+	return fmt.Sprintf("on %s, read what claims its upgrade root (`billet release inspect`) and find "+
+		"who made it: billet did not, and nothing here says it may be removed", node)
 }
 
 func orUnknown(s string) string {

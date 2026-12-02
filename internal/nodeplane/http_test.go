@@ -72,8 +72,9 @@ type fakeRegistrar struct {
 	withdrawErr error
 	// claims is every upgrade claim the plane handed the ledger; claimErr makes
 	// the ledger refuse one.
-	claims   []keptClaim
-	claimErr error
+	claims     []keptClaim
+	claimErr   error
+	claimTries int
 }
 
 func (f *fakeRegistrar) Lease(context.Context, string) (*alloc.Lease, error) {
@@ -137,6 +138,8 @@ func (f *fakeRegistrar) RecordUpgradeClaim(_ context.Context, name string, epoch
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
+	f.claimTries++
+
 	if f.claimErr != nil {
 		return f.claimErr
 	}
@@ -144,6 +147,14 @@ func (f *fakeRegistrar) RecordUpgradeClaim(_ context.Context, name string, epoch
 	f.claims = append(f.claims, keptClaim{name: name, epoch: epoch, claim: claim})
 
 	return nil
+}
+
+// claimCalls is how many times the plane asked the ledger to keep a claim.
+func (f *fakeRegistrar) claimCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return f.claimTries
 }
 
 func (f *fakeRegistrar) keptClaims() []keptClaim {

@@ -95,8 +95,8 @@ func TestARetryAHostWouldRefuseIsRefusedHere(t *testing.T) {
 		t.Fatalf("a refused retry moved the host to %s", got)
 	}
 
-	// THE SAME ADVANCE WITHOUT THE FLAG IS NOT REFUSED: the coordinator's own
-	// moves never ask.
+	// ONCE THE HOST REGISTERS AGAIN, the claim its earlier registration reported
+	// is unknown, and refuses nothing.
 	registerNode(t, db, "epyc-1", "v0.3.26", "inc-2")
 
 	if err := s.Advance(t.Context(), AdvanceRequest{RolloutID: r.ID, Node: "epyc-1", To: PhasePending,
@@ -106,7 +106,8 @@ func TestARetryAHostWouldRefuseIsRefusedHere(t *testing.T) {
 }
 
 // A HOST WHOSE NODE REPORTS NO CLAIM, OR NOTHING AT ALL, OR A CLAIM IT COULD NOT
-// READ, IS RETRIED: the host still refuses for itself, as it always has.
+// READ, IS RETRIED: the host still refuses for itself, as it always has; and so
+// is one whose claim the host or its converge releases by itself.
 func TestARetryIsRefusedOnlyForAClaimReportedHeld(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -115,6 +116,9 @@ func TestARetryIsRefusedOnlyForAClaimReportedHeld(t *testing.T) {
 		{"never reported", nil},
 		{"none", &upgradeclaim.Claim{State: upgradeclaim.StateNone}},
 		{"unreadable", &upgradeclaim.Claim{State: upgradeclaim.StateUnreadable, Reason: "permission denied"}},
+		{"a converge's guard", &upgradeclaim.Claim{State: upgradeclaim.StateHeld, Kind: upgradeclaim.KindConvergeGuard}},
+		{"a transaction that never staged", &upgradeclaim.Claim{State: upgradeclaim.StateHeld,
+			Kind: upgradeclaim.KindHostUpgrade, Step: "claimed"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db, s := open(t)
@@ -159,6 +163,40 @@ func TestARegistrationCarriesOnlyTheClaimOfItsOwnEpoch(t *testing.T) {
 
 	if len(regs) != 1 || regs[0].UpgradeClaim.State != upgradeclaim.StateUnknown {
 		t.Fatalf("a registration that has not reported carries %+v, want the unknown claim", regs[0].UpgradeClaim)
+	}
+}
+
+// A TRANSACTION THAT NEVER STAGED IS THE HOST'S TO ABANDON, so the coordinator
+// tells its host to move as before: refusing it would wedge the host until a
+// person resumed what its next upgrade abandons by itself.
+func TestTheCoordinatorDispatchesAHostWhoseTransactionNeverStaged(t *testing.T) {
+	db, s := open(t)
+
+	clock := func() time.Time { return time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC) }
+
+	fleet := &fakeFleet{}
+	fleet.set("epyc-1", "v0.3.26", 14, true)
+
+	epoch := registerNode(t, db, "epyc-1", "v0.3.26", "inc-1")
+	keepClaim(t, db, "epyc-1", epoch, upgradeclaim.Claim{State: upgradeclaim.StateHeld,
+		Kind: upgradeclaim.KindHostUpgrade, Step: "claimed", RolloutID: "an-earlier-rollout"})
+
+	if _, err := s.Start(t.Context(), StartRequest{
+		TargetVersion: targetVersion, TargetDigest: targetDigest, PriorVersion: "v0.3.26",
+		Policy: DefaultPolicy(), CreatedBy: "ops", Nodes: []string{"epyc-1"},
+	}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	dispatch := &fakeDispatcher{}
+	c := NewCoordinator(New(db, WithClock(clock)), fleet, dispatch, targetVersion, 14,
+		WithCoordinatorClock(clock), WithCoordinatorLogger(slog.New(slog.DiscardHandler)))
+
+	tick(t, c) // controller
+	tick(t, c)
+
+	if len(dispatch.told) != 1 {
+		t.Fatalf("a host whose transaction never staged was not told to move: %v", dispatch.told)
 	}
 }
 

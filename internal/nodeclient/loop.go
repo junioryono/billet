@@ -2419,13 +2419,22 @@ func reportUpgradeClaim(ctx context.Context, c upgradeClaimReporter, log *slog.L
 		err := c.ReportUpgradeClaim(reportCtx, opts.ReadUpgradeClaim())
 		cancel()
 
+		// AGAIN SOON ONLY FOR AN ANSWER THAT MAY CHANGE SOON: not registered yet, or
+		// no answer. A refusal, or a process another replaced, is asked at the
+		// ordinary cadence, and a refusal is said where an operator looks.
 		wait := every
-		if err != nil {
+
+		switch {
+		case err == nil, ctx.Err() != nil:
+		case errors.Is(err, ErrRefused):
+			log.Warn("the control plane refused this host's upgrade claim; it is reported again", "error", err)
+		case errors.Is(err, ErrSuperseded):
+		case errors.Is(err, errUnregistered):
+			wait = every / 6
+		default:
 			wait = every / 6
 
-			if !errors.Is(err, errUnregistered) && ctx.Err() == nil {
-				log.Debug("could not report this host's upgrade claim; it is reported again", "error", err)
-			}
+			log.Debug("could not report this host's upgrade claim; it is reported again", "error", err)
 		}
 
 		timer := time.NewTimer(wait)

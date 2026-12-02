@@ -772,7 +772,7 @@ func refuseKeptClaim(ctx context.Context, reads state.ReadOps, node string) erro
 	}
 
 	claim := claimOf(row.Epoch, row.UpgradeClaim, row.UpgradeClaimEpoch)
-	if !claim.Held() {
+	if !claim.Refuses() {
 		return nil
 	}
 

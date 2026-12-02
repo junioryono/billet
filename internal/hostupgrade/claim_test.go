@@ -54,6 +54,44 @@ func TestReadClaimSaysWhatClaimsTheRoot(t *testing.T) {
 		}
 	})
 
+	// A LINK OUT OF THE ROOT IS REPORTED, NEVER ITS JOURNAL: a journal elsewhere
+	// is not this host's transaction, whatever it records.
+	for _, target := range []string{"elsewhere", "../outside/upgrade-1", "upgrade-1/deeper"} {
+		t.Run("a link to "+target, func(t *testing.T) {
+			t.Parallel()
+
+			base := t.TempDir()
+			root := filepath.Join(base, "upgrades")
+
+			for _, dir := range []string{filepath.Join(base, "outside", "upgrade-1"), filepath.Join(root, "upgrade-1", "deeper"),
+				filepath.Join(base, "elsewhere")} {
+				if err := os.MkdirAll(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+
+				j := &Journal{Dir: dir, FromVersion: "v1", ToVersion: "v2", Step: StepRolledBack, Failure: "forged"}
+				if err := j.Write(); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			link := target
+			if target == "elsewhere" {
+				link = filepath.Join(base, "elsewhere")
+			}
+
+			if err := os.Symlink(link, filepath.Join(root, upgradeclaim.ActivePointer)); err != nil {
+				t.Fatal(err)
+			}
+
+			got := ReadClaim(root)
+			if got.State != upgradeclaim.StateHeld || got.Kind != upgradeclaim.KindHostUpgrade ||
+				got.Failure != "" || got.Step != "" || !strings.Contains(got.Reason, "not a recovery directory") {
+				t.Fatalf("a link to %s read as %+v, want held with the reason and no journal", target, got)
+			}
+		})
+	}
+
 	t.Run("a link whose journal is gone", func(t *testing.T) {
 		t.Parallel()
 

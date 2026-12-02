@@ -8,8 +8,8 @@ import (
 )
 
 // nodeUpgradeRoot is the upgrade root a node reads its host's claim under: the
-// one billet host-upgrade claims on this platform. A variable so a test can be a
-// host with a claim.
+// one billet host-upgrade claims on this platform, named once so the node's
+// wiring and its test name the same root.
 var nodeUpgradeRoot = upgradeclaim.RootFor(runtime.GOOS)
 
 // UpgradeClaimReport is a claim as the node wire carries it (#1256).

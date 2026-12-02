@@ -132,12 +132,12 @@ func TestRolloutStatusNamesAKeptClaimAndHowToClearIt(t *testing.T) {
 
 	var err error
 
-	out := capture(t, func() { err = printKeptClaims(t.Context(), processEnv(), store) })
+	out := capture(t, func() { err = printKeptClaims(t.Context(), processEnv(), store, nil) })
 	if err != nil {
 		t.Fatalf("printKeptClaims: %v", err)
 	}
 
-	for _, says := range []string{"upgrade claims kept", "  epyc-1  a billet host-upgrade transaction keeps",
+	for _, says := range []string{"upgrade claims held", "  epyc-1  a billet host-upgrade transaction kept",
 		`starting billet-node.service\nthe unit did not stay up`, "to clear it: on epyc-1",
 		"`billet host-upgrade --resume`"} {
 		if !strings.Contains(out, says) {
@@ -151,8 +151,27 @@ func TestRolloutStatusNamesAKeptClaimAndHowToClearIt(t *testing.T) {
 
 	quiet, _, _ := keptClaimLedger(t, "epyc-2", upgradeclaim.Claim{State: upgradeclaim.StateNone})
 
-	if out := capture(t, func() { err = printKeptClaims(t.Context(), processEnv(), quiet) }); out != "" || err != nil {
+	if out := capture(t, func() { err = printKeptClaims(t.Context(), processEnv(), quiet, nil) }); out != "" || err != nil {
 		t.Errorf("a fleet with no kept claim printed %q, %v", out, err)
+	}
+
+	// A HOST THE OPEN ROLLOUT IS MOVING HOLDS ITS OWN TRANSACTION'S CLAIM, and a
+	// claim the host releases by itself is not one anybody must clear.
+	if out := capture(t, func() {
+		err = printKeptClaims(t.Context(), processEnv(), store, map[string]bool{"epyc-1": true})
+	}); out != "" || err != nil {
+		t.Errorf("a host the rollout is moving was listed: %q, %v", out, err)
+	}
+
+	for _, claim := range []upgradeclaim.Claim{
+		{State: upgradeclaim.StateHeld, Kind: upgradeclaim.KindConvergeGuard},
+		{State: upgradeclaim.StateHeld, Kind: upgradeclaim.KindHostUpgrade, Step: "claimed"},
+	} {
+		released, _, _ := keptClaimLedger(t, "epyc-3", claim)
+		if out := capture(t, func() { err = printKeptClaims(t.Context(), processEnv(), released, nil) }); out != "" ||
+			err != nil {
+			t.Errorf("a claim the host releases by itself (%+v) was listed: %q, %v", claim, out, err)
+		}
 	}
 }
 

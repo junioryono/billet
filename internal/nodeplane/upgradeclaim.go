@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"sync"
 
-	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/upgradeclaim"
 )
@@ -29,8 +28,13 @@ type writtenClaim struct {
 // RecordUpgradeClaim keeps what node's current process reported about its host's
 // upgrade claim, under the registration epoch the plane holds for it, so a
 // rollout can show the claim and refuse a retry the host would refuse. A
-// superseded process's report is refused, and so is one the ledger's fence says
-// came from a registration since replaced.
+// superseded process's report is refused, and so is one from a registration
+// whose wire does not carry the report; one the ledger's fence says came from a
+// registration since replaced is not kept, and the node's next report is.
+//
+// ONE REPORT AT A TIME, from the cache's reading to its update, so the cache
+// never holds a claim the ledger does not: two reports' writes and their cache
+// updates cannot cross.
 func (p *Plane) RecordUpgradeClaim(ctx context.Context, name, incarnation string, claim upgradeclaim.Claim) error {
 	encoded, err := upgradeclaim.Encode(claim)
 	if err != nil {
@@ -52,32 +56,31 @@ func (p *Plane) RecordUpgradeClaim(ctx context.Context, name, incarnation string
 		return err
 	}
 
-	epoch := n.ledgerEpoch
+	epoch, wire := n.ledgerEpoch, n.wireVersion
 
 	p.mu.Unlock()
+
+	if wire < nodeapi.VersionUpgradeClaim {
+		return fmt.Errorf("%w: node %q registered at wire %d, which does not carry an upgrade claim (%d)",
+			ErrRefused, name, wire, nodeapi.VersionUpgradeClaim)
+	}
 
 	if p.registrar == nil {
 		return nil
 	}
 
 	p.claims.mu.Lock()
-	unchanged := p.claims.written[name] == writtenClaim{epoch: epoch, claim: encoded}
-	p.claims.mu.Unlock()
+	defer p.claims.mu.Unlock()
 
-	if unchanged {
+	if p.claims.written[name] == (writtenClaim{epoch: epoch, claim: encoded}) {
 		return nil
 	}
 
-	switch err := p.registrar.RecordUpgradeClaim(ctx, name, epoch, encoded); {
-	case errors.Is(err, alloc.ErrUpgradeClaimStale):
-		return fmt.Errorf("%w: node %q registered again since the process that reported this claim: %w",
-			ErrSuperseded, name, err)
-	case err != nil:
+	// A FENCE THAT DID NOT MATCH IS A REGISTRATION THAT MOVED, this process's own
+	// as often as another's, so the answer is to report again, not superseded.
+	if err := p.registrar.RecordUpgradeClaim(ctx, name, epoch, encoded); err != nil {
 		return fmt.Errorf("nodeplane: could not keep node %q's upgrade claim: %w", name, err)
 	}
-
-	p.claims.mu.Lock()
-	defer p.claims.mu.Unlock()
 
 	if p.claims.written == nil {
 		p.claims.written = make(map[string]writtenClaim)
@@ -113,7 +116,7 @@ func (h *handler) upgradeClaim(w http.ResponseWriter, r *http.Request) {
 	node := r.PathValue("node")
 
 	switch err := h.plane.RecordUpgradeClaim(r.Context(), node, r.Header.Get(nodeapi.HeaderIncarnation), claim); {
-	case errors.Is(err, ErrSuperseded), errors.Is(err, ErrUnregistered):
+	case errors.Is(err, ErrSuperseded), errors.Is(err, ErrUnregistered), errors.Is(err, ErrRefused):
 		writeStoreErr(w, err)
 
 		return

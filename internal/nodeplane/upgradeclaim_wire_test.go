@@ -1,8 +1,10 @@
 package nodeplane_test
 
 import (
+	"encoding/json"
 	"errors"
 	"log/slog"
+	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
@@ -65,8 +67,10 @@ func TestAnUpgradeClaimIsKeptUnderItsRegistrationOnceAChange(t *testing.T) {
 }
 
 // A REPORT THE PLANE CANNOT KEEP IS REFUSED, and nothing is written: one naming
-// no state or one this release does not know, one from a process another has
-// replaced, and one the ledger's fence says a registration since replaced made.
+// no state or one this release does not know, and one from a process another has
+// replaced. One the ledger's fence says a registration since replaced made is
+// not kept and is answered as unavailable, so its node reports again soon,
+// and is not remembered, so the next report is written.
 func TestAnUpgradeClaimTheLedgerCannotKeepIsRefused(t *testing.T) {
 	t.Parallel()
 
@@ -94,9 +98,54 @@ func TestAnUpgradeClaimTheLedgerCannotKeepIsRefused(t *testing.T) {
 	staleReg := &fakeRegistrar{claimErr: alloc.ErrUpgradeClaimStale}
 	_, staleBase := serve(t, &fakeStore{}, nodeplane.WithRegistrar(staleReg))
 
-	if err := dial(t, staleBase).ReportUpgradeClaim(t.Context(), heldReport); !errors.Is(err,
-		nodeclient.ErrSuperseded) {
-		t.Errorf("a report the ledger's fence refused answered %v, want superseded", err)
+	stale := dial(t, staleBase)
+	for range 2 {
+		if err := stale.ReportUpgradeClaim(t.Context(), heldReport); err == nil ||
+			errors.Is(err, nodeclient.ErrSuperseded) || errors.Is(err, nodeclient.ErrRefused) {
+			t.Errorf("a report the ledger's fence refused answered %v, want unavailable", err)
+		}
+	}
+
+	if tried := staleReg.claimCalls(); tried != 2 {
+		t.Errorf("the ledger was asked %d times for two reports it refused, want 2: a refused write "+
+			"was remembered as kept", tried)
+	}
+}
+
+// A REGISTRATION WHOSE WIRE DOES NOT CARRY THE REPORT HAS IT REFUSED, and nothing
+// is written: a process at wire 72 cannot say what a claim at 73 means.
+func TestAnUpgradeClaimFromAWireThatDoesNotCarryItIsRefused(t *testing.T) {
+	t.Parallel()
+
+	reg := &fakeRegistrar{}
+	_, base := serve(t, &fakeStore{}, nodeplane.WithRegistrar(reg))
+
+	body, err := json.Marshal(heldReport)
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+
+	registerAt(t, base, nodeapi.VersionUpgradeClaim-1, "older")
+
+	status, refusal := postAs(t, base, "/v1/nodes/n1/upgrade-claim", "older", body)
+	if status != http.StatusForbidden || refusal.Code != nodeapi.CodeRefused {
+		t.Errorf("a report from wire %d answered %d %+v, want 403 refused", nodeapi.VersionUpgradeClaim-1, status,
+			refusal)
+	}
+
+	if kept := reg.keptClaims(); len(kept) != 0 {
+		t.Fatalf("a report its wire does not carry was kept: %+v", kept)
+	}
+
+	registerAt(t, base, nodeapi.VersionUpgradeClaim, "current")
+
+	if status, refusal := postAs(t, base, "/v1/nodes/n1/upgrade-claim", "current", body); status !=
+		http.StatusNoContent {
+		t.Fatalf("a report at wire %d answered %d %+v", nodeapi.VersionUpgradeClaim, status, refusal)
+	}
+
+	if kept := reg.keptClaims(); len(kept) != 1 {
+		t.Fatalf("a report at its own wire was not kept: %+v", kept)
 	}
 }
 

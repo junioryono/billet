@@ -43,13 +43,16 @@ func ReadClaim(root string) upgradeclaim.Claim {
 			return held.Bounded()
 		}
 
-		if !filepath.IsAbs(target) {
-			target = filepath.Join(root, target)
+		name, err := recoveryName(root, target)
+		if err != nil {
+			held.Reason = err.Error()
+
+			return held.Bounded()
 		}
 
-		held.Dir = target
+		held.Dir = filepath.Join(root, name)
 
-		journal, err := ReadJournal(target)
+		journal, err := readJournalIn(root, name)
 		if err != nil {
 			held.Reason = err.Error()
 
@@ -65,4 +68,47 @@ func ReadClaim(root string) upgradeclaim.Claim {
 	}
 
 	return held.Bounded()
+}
+
+// recoveryName is the recovery directory a claim's link names, as its name in
+// root: a direct child of root, as the updater writes it, or an error that
+// says where it points instead, so no journal outside root is ever reported as
+// this host's transaction.
+func recoveryName(root, target string) (string, error) {
+	dir := target
+	if !filepath.IsAbs(dir) {
+		dir = filepath.Join(root, dir)
+	}
+
+	dir = filepath.Clean(dir)
+
+	name := filepath.Base(dir)
+	if filepath.Dir(dir) != filepath.Clean(root) || name == "." || name == ".." || name == string(filepath.Separator) {
+		return "", fmt.Errorf("the claim points at %q, which is not a recovery directory in %s, so its "+
+			"journal is not read", target, root)
+	}
+
+	return name, nil
+}
+
+// readJournalIn reads the journal of the recovery directory name in root,
+// opened through root so that no link under it leads outside.
+func readJournalIn(root, name string) (*Journal, error) {
+	r, err := os.OpenRoot(root)
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() { _ = r.Close() }()
+
+	dir, err := r.Open(name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, ErrNoJournal
+	} else if err != nil {
+		return nil, err
+	}
+
+	defer func() { _ = dir.Close() }()
+
+	return ReadJournalAt(dir, nil)
 }
