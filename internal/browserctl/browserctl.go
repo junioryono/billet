@@ -261,8 +261,11 @@ func (r *Requests) browserGoldens(ctx context.Context) ([]string, error) {
 		return nil, err
 	}
 
+	// AN IMAGE STILL NAMED, AT A SHAPE STILL ALLOWED: a golden built before its limits
+	// were lowered starts no new session.
 	goldens = slices.DeleteFunc(goldens, func(g workspace.Golden) bool {
-		return g.Kind != workspace.GoldenBrowser || !r.cfg.AllowsGoldenImage(g.Image)
+		return g.Kind != workspace.GoldenBrowser || !r.cfg.AllowsGoldenImage(g.Image) ||
+			r.cfg.FitsGoldenShape(g.VCPU, g.Memory) != nil
 	})
 
 	if len(goldens) == 0 {
@@ -661,13 +664,23 @@ func (c *Controller) answeredAgain(ctx context.Context, s browser.Session, cmp w
 
 // markStarted records what a start's answer carries of the browser it started.
 func (c *Controller) markStarted(ctx context.Context, s browser.Session, res *nodeapi.WorkspaceResult) error {
-	if res == nil || res.Browser == nil {
-		return fmt.Errorf("the start of session %s answered started and carried nothing of its browser", s.ID)
+	// AN ANSWER THAT SAYS NOTHING OF ITS BROWSER IS NO START: the session stays starting,
+	// charged, and is asked again.
+	if res == nil || res.Browser == nil || res.Browser.Launch == "" || res.Browser.Product == "" ||
+		res.Browser.Identity == "" {
+		return fmt.Errorf("the start of session %s answered started and said nothing of its browser", s.ID)
 	}
 
 	b := res.Browser
 
-	return c.alloc.MarkBrowserStarted(ctx, s.ID, s.Epoch, alloc.BrowserStarted{
+	// THE SESSION AS IT IS NOW: a release asked while its start was in flight moved it, and
+	// the start it proved is recorded all the same, the release carried out after it.
+	current, err := c.alloc.BrowserSession(ctx, s.ID)
+	if err != nil {
+		return err
+	}
+
+	return c.alloc.MarkBrowserStarted(ctx, s.ID, current.Epoch, alloc.BrowserStarted{
 		Launch: b.Launch, Product: b.Product, Identity: b.Identity, RestoreMillis: b.RestoreMillis,
 		StartMillis: b.StartMillis,
 	})

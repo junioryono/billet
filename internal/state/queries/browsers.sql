@@ -52,10 +52,10 @@ SELECT CAST(COUNT(*) AS BIGINT) FROM browser_sessions
  WHERE application_id = @application_id AND state NOT IN ('released', 'failed');
 
 -- name: ListBrowserSessionStartsSince :many
--- When each of an application's sessions created at or after since was created, which
--- its rate quota counts.
+-- When each of an application's sessions created after since was created, which its rate
+-- quota counts: one created exactly a minute ago has left the minute.
 SELECT created_at FROM browser_sessions
- WHERE application_id = @application_id AND created_at >= @since
+ WHERE application_id = @application_id AND created_at > @since
  ORDER BY created_at;
 
 -- name: SetBrowserSession :execrows

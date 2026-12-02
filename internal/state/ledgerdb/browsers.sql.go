@@ -76,7 +76,7 @@ func (q *Queries) InsertBrowserSession(ctx context.Context, arg InsertBrowserSes
 
 const listBrowserSessionStartsSince = `-- name: ListBrowserSessionStartsSince :many
 SELECT created_at FROM browser_sessions
- WHERE application_id = $1 AND created_at >= $2
+ WHERE application_id = $1 AND created_at > $2
  ORDER BY created_at
 `
 
@@ -85,8 +85,8 @@ type ListBrowserSessionStartsSinceParams struct {
 	Since         string
 }
 
-// When each of an application's sessions created at or after since was created, which
-// its rate quota counts.
+// When each of an application's sessions created after since was created, which its rate
+// quota counts: one created exactly a minute ago has left the minute.
 func (q *Queries) ListBrowserSessionStartsSince(ctx context.Context, arg ListBrowserSessionStartsSinceParams) ([]string, error) {
 	rows, err := q.db.QueryContext(ctx, listBrowserSessionStartsSince, arg.ApplicationID, arg.Since)
 	if err != nil {
