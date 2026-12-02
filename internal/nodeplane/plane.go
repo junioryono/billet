@@ -1980,80 +1980,16 @@ func (p *Plane) forgetEndedAdoptions(ctx context.Context, node, incarnation stri
 	p.pruneWithdrawnLocked()
 }
 
-// inventoryLedger is what an inventory is judged against: the ledger's leases and its
-// workspace computes, each charged to one host.
-type inventoryLedger interface {
-	Lease(ctx context.Context, leaseID string) (*alloc.Lease, error)
-	WorkspaceCompute(ctx context.Context, id string) (workspace.Compute, error)
-}
-
-// checkInventoryPlacement keeps a node's observation from becoming authority over
-// another host: an instance it reports that the ledger charges to another node, a
-// job's lease or a workspace's VMM, refuses the whole inventory. Its node destroys as
-// an orphan only what an inventory this accepted listed, so a host registering under a
-// name other than the one its compute is charged to destroys none of it (#1081).
-// Missing leases and computes remain reportable so orphaned compute stays visible, and
-// a read that fails is could-not-tell, never "not charged".
-func checkInventoryPlacement(ctx context.Context, node string, ids []string, ledger inventoryLedger) error {
-	seen := make(map[string]struct{})
-	for _, id := range ids {
-		if _, duplicate := seen[id]; duplicate {
-			continue
-		}
-		seen[id] = struct{}{}
-		lease, err := ledger.Lease(ctx, id)
-		if errors.Is(err, alloc.ErrLeaseNotFound) {
-			if err := checkComputePlacement(ctx, node, id, ledger); err != nil {
-				return err
-			}
-
-			continue
-		}
-		if err != nil {
-			return fmt.Errorf("nodeplane: could not verify reported lease %s: %w", id, err)
-		}
-		if lease == nil {
-			continue
-		}
-		placed := lease.Node
-		if placed == "" {
-			placed = lease.TargetNode
-		}
-		if placed != "" && placed != node {
-			return fmt.Errorf("%w: reported lease %s belongs to node %q, not %q",
-				ErrRefused, id, placed, node)
-		}
+// checkInventoryPlacement is alloc.CheckInventoryPlacement on the wire: an inventory
+// naming an instance the ledger charges to another node is a verdict the node does not
+// retry (ErrRefused), and every other failure is could-not-tell, which it does.
+func checkInventoryPlacement(ctx context.Context, node string, ids []string, ledger alloc.InventoryLedger) error {
+	err := alloc.CheckInventoryPlacement(ctx, node, ids, ledger)
+	if errors.Is(err, alloc.ErrChargedElsewhere) {
+		return fmt.Errorf("%w: %w", ErrRefused, err)
 	}
 
-	return nil
-}
-
-// checkComputePlacement holds a reported instance that is no lease to the workspace
-// compute it may be. A VMM the ledger charges to another node is that node's, whatever
-// this host can see: the same host registered under another name lists it, and only its
-// owner's request ends a workspace's VMM. The way out named is the only safe one, since
-// the VMM runs on this very host.
-func checkComputePlacement(ctx context.Context, node, id string, ledger inventoryLedger) error {
-	c, err := ledger.WorkspaceCompute(ctx, id)
-
-	switch {
-	case errors.Is(err, alloc.ErrComputeNotFound):
-		return nil
-	case err != nil:
-		return fmt.Errorf("nodeplane: could not verify reported instance %s against the workspace "+
-			"computes: %w", id, err)
-	case !c.Phase.Charged():
-		return nil
-	case c.Node == "":
-		return fmt.Errorf("nodeplane: reported instance %s is a workspace compute the ledger charges to "+
-			"no node, so whose it is cannot be told", id)
-	case c.Node != node:
-		return fmt.Errorf("%w: this host lists %s, the VMM of a %s the ledger charges to node %q, so it "+
-			"ran as %q and is registering as %q; set node.name back to %q, since as %q it would end that "+
-			"VMM as an orphan", ErrRefused, id, c.Kind, c.Node, c.Node, node, c.Node, node)
-	}
-
-	return nil
+	return err
 }
 
 // CheckIncarnation reports whether a request came from the current node process.

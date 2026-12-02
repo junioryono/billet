@@ -756,7 +756,15 @@ func (a *Allocator) ExpireForTest(ctx context.Context, leaseID string) error {
 // the same code as a remote one. It reads the node's current epoch itself
 // because there is no registration in flight to carry one — the caller IS the
 // current incarnation by construction.
+//
+// AND IT JUDGES THE LIST AS THE WIRE DOES (CheckInventoryPlacement): a list naming an
+// instance charged to another node is refused before anything is reconciled, and the
+// node destroys no orphan from it.
 func (a *Allocator) Reconcile(ctx context.Context, node string, running []string) (int, error) {
+	if err := CheckInventoryPlacement(ctx, node, running, a); err != nil {
+		return 0, err
+	}
+
 	var epoch int64
 
 	err := a.db.View(ctx, func(tx querier) error {

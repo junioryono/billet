@@ -1367,7 +1367,9 @@ func (r *Runner) Idle() bool {
 // A container whose lease is NOT open is a genuine orphan: nothing is waiting
 // for its result and its capacity has already gone back to the budget. Those are
 // destroyed here rather than left for the first sweep, because until they are
-// gone the host is over-committed by exactly their size.
+// gone the host is over-committed by exactly their size; and only once the plane
+// has accepted the list they are in, which it refuses when the list names anything
+// the ledger charges to another node (#1081).
 func (r *Runner) recoverLeftovers(ctx context.Context) error {
 	instances, err := r.provider.List(ctx)
 	if err != nil {
@@ -1421,6 +1423,18 @@ func (r *Runner) recoverLeftovers(ctx context.Context) error {
 	workspaces, err := r.workspaceComputes(ctx)
 	if err != nil {
 		return err
+	}
+
+	// NOTHING IS DESTROYED AS AN ORPHAN UNTIL THE PLANE ACCEPTS THIS VERY LIST (#1081),
+	// which it refuses when the list names anything the ledger charges to another
+	// node: what a host that ran under another name lists, its old name's jobs and
+	// workspaces' VMMs. The registration before this may have carried no list, and
+	// another name's process may have started something since it did. A refusal, or no
+	// answer, stops the recovery with nothing adopted or destroyed, and the node takes
+	// no work and registers again, carrying its list.
+	if err := r.reportInventory(ctx, instances); err != nil {
+		return fmt.Errorf("node: the control plane did not accept the %d instance(s) this host lists, so "+
+			"none is recovered or destroyed until it does: %w", len(instances), err)
 	}
 
 	var adopted, failed int
@@ -1763,7 +1777,8 @@ func (r *Runner) purgeDiscarded(ctx context.Context) {
 	})
 }
 
-// Sweep destroys instances whose lease is no longer open on this node.
+// Sweep destroys instances whose lease is no longer open on this node, once the
+// control plane has accepted the list they are in (#1081).
 //
 // The steady-state counterpart to Recover, and the reason a failed cleanup is
 // survivable rather than permanent. Three things leak compute while the process
@@ -1801,11 +1816,17 @@ func (r *Runner) Sweep(ctx context.Context) error {
 	// An EMPTY list is the case that matters most: a host running nothing is
 	// exactly the one whose quarantined capacity should come back, and the early
 	// return for "no instances" is what made that unreachable.
-	if err := r.reportInventory(ctx, instances); err != nil {
-		// Not fatal. The sweep's own work is destroying orphans, and a control
-		// plane that could not be told will be told on the next tick.
+	//
+	// AND IT IS THE PERMISSION TO DESTROY AN ORPHAN (#1081). The plane refuses a list
+	// naming anything the ledger charges to another node, which is what a host that
+	// ran under another name lists, so an orphan here is destroyed only once the plane
+	// accepted this very list. Refused or unanswered, every orphan is held and asked
+	// about again at the next sweep.
+	reported := r.reportInventory(ctx, instances)
+	if reported != nil {
 		r.log.Warn("could not tell the control plane what this host is running; capacity for "+
-			"compute it cannot account for stays held until this succeeds", "error", err)
+			"compute it cannot account for stays held, and no orphan is destroyed, until this succeeds",
+			"error", reported)
 	}
 
 	r.purgeDiscarded(ctx)
@@ -1844,7 +1865,7 @@ func (r *Runner) Sweep(ctx context.Context) error {
 	// the chance to release the capacity in the right order.
 	held := r.heldLeases()
 
-	var orphans, failed int
+	var orphans, failed, unaccepted int
 
 	for _, inst := range instances {
 		leaseID, ours := provider.LeaseOf(inst.Name)
@@ -1865,6 +1886,12 @@ func (r *Runner) Sweep(ctx context.Context) error {
 					"its capacity stays charged until this succeeds",
 					"name", inst.Name, "lease", leaseID, "error", err)
 			}
+
+			continue
+		}
+
+		if reported != nil {
+			unaccepted++
 
 			continue
 		}
@@ -1909,6 +1936,17 @@ func (r *Runner) Sweep(ctx context.Context) error {
 			r.log.Warn("destroyed an orphaned instance but could not release its lease",
 				"lease", leaseID, "error", err)
 		}
+	}
+
+	// COUNTED AND SAID, so a node whose plane stays away, or refuses what it lists, does
+	// not hold its orphans in silence: the sweep's result names them every time.
+	if unaccepted > 0 {
+		r.log.Warn("held instances whose lease is gone rather than destroy them, because the control "+
+			"plane did not accept what this host lists; the next sweep asks again",
+			"held", unaccepted, "error", reported)
+
+		return fmt.Errorf("node: %d orphaned instance(s) held, not destroyed, until the control plane "+
+			"accepts what this host lists: %w", unaccepted, reported)
 	}
 
 	if failed > 0 {
