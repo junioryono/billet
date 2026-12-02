@@ -294,9 +294,10 @@ func (c *Client) generationProvedAbsent(ctx context.Context, name, generation st
 			"could not be told: %w", clone, generation, err)
 	}
 
-	// NOR IN THE TRASH, which the pool's listing leaves out: a clone moved there carrying
-	// the generation is one the purge removes it from (purgeTrashedGenerations), and its
-	// teardown is not over until it has.
+	// NOR IN THE TRASH, which the pool's listing leaves out: a clone moved there may still
+	// carry the generation, and its teardown is not over while it might. A Destroy asked
+	// again after its discard succeeded waits here for the purge to delete the entry, and
+	// one whose clone still carries a generation keeps its jail until a person settles it.
 	trashed, trashErr := c.trashEntries(ctx)
 	if trashErr != nil {
 		return fmt.Errorf("ceph: whether %s@%s is gone could not be told: its listing answered %w, and the "+

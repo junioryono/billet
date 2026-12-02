@@ -22,9 +22,9 @@ import (
 //     create of it answers EEXIST by rbd's exit status;
 //   - removed by its exact name without blocklisting the host's kernel client, its device
 //     still writable after, and found absent on the clone's listing;
-//   - found absent on the pool's and the trash's listings once the clone itself is gone;
-//   - and a clone moved to the trash carrying one, which `trash rm` refuses, emptied of it
-//     by the purge's removal through the entry's id and then deleted.
+//   - a clone moved to the trash carrying one is could-not-tell, not absent, and its
+//     `trash rm` exits 39, which the purge reads as a child holding it (#1282);
+//   - and found absent on the pool's and the trash's listings once the clone is gone.
 //
 // Opt-in, as root, because it writes to a pool and maps a device: BILLET_REAL_CEPH_CAPTURE=1,
 // with BILLET_CEPH_RBD naming the rbd command, BILLET_CEPH_IMAGE_POOL and
@@ -66,28 +66,10 @@ func TestARealCapturesGenerationIsRemovedByItsExactName(t *testing.T) {
 
 	must("create", image, "--size", "64M", "--image-feature", "layering,exclusive-lock,object-map,fast-diff")
 	t.Cleanup(func() {
-		ctx := context.WithoutCancel(t.Context())
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 3*time.Minute)
+		defer cancel()
 
-		// A RUN THAT STOPPED WITH THE CLONE IN THE TRASH brings it back to be removed.
-		if out, err := exec.CommandContext(ctx, bin, "--id", cfg.User, "--format", "json", "trash", "ls",
-			cfg.CachePool).Output(); err == nil {
-			var entries []struct{ ID, Name string }
-			if json.Unmarshal(out, &entries) == nil {
-				for _, e := range entries {
-					if e.Name == name {
-						_ = exec.CommandContext(ctx, bin, "--id", cfg.User, "trash", "restore", "-p", cfg.CachePool,
-							e.ID).Run()
-					}
-				}
-			}
-		}
-
-		for _, args := range [][]string{{"device", "unmap", image}, {"snap", "purge", image}, {"rm", image}} {
-			if out, err := exec.CommandContext(ctx, bin, append([]string{"--id", cfg.User}, args...)...).
-				CombinedOutput(); err != nil {
-				t.Logf("cleanup: rbd %v: %v: %s", args, err, out)
-			}
-		}
+		realRemoveClone(ctx, t, bin, cfg, name)
 	})
 
 	// MAPPED AND WRITTEN, so the kernel client holds the clone's exclusive lock, as a
@@ -125,32 +107,73 @@ func TestARealCapturesGenerationIsRemovedByItsExactName(t *testing.T) {
 		t.Errorf("RemoveRootGeneration of a generation already gone: %v", err)
 	}
 
-	// A CLONE MOVED TO THE TRASH CARRYING ONE: its `trash rm` refused, then emptied by the
-	// purge's removal through the entry's id, and deleted.
+	// A CLONE MOVED TO THE TRASH CARRYING ONE: could-not-tell, and its delete refused with
+	// the status the purge reads as a child holding it.
 	must("snap", "create", image+"@"+generation)
 	must("device", "unmap", device)
 	must("--rbd_blocklist_on_break_lock", "false", "trash", "mv", image)
 
 	id := realTrashID(t, must("--format", "json", "trash", "ls", cfg.CachePool), name)
 
-	if err := c.RemoveRootGeneration(t.Context(), name, generation); err == nil {
-		t.Error("RemoveRootGeneration found a generation gone while its clone sits in the trash carrying it")
+	if err := c.RemoveRootGeneration(t.Context(), name, generation); err == nil ||
+		!strings.Contains(err.Error(), "is in the trash") {
+		t.Errorf("RemoveRootGeneration with its clone in the trash carrying it = %v, want could-not-tell", err)
 	}
 
-	if out, err := rbd("--rbd_blocklist_on_break_lock", "false", "trash", "rm", cfg.CachePool+"/"+id); err == nil {
-		t.Fatalf("trash rm of a clone carrying a snapshot succeeded: %s", out)
+	if _, err := c.rbdCmd(t.Context(), false, noBlocklist("trash", "rm", cfg.CachePool+"/"+id)...); err == nil ||
+		!isImageNotEmpty(err) {
+		t.Errorf("trash rm of a clone carrying a snapshot answered %v, not the status the purge holds it by", err)
 	}
-
-	removed, err := c.removeTrashedGenerations(t.Context(), name, id)
-	if err != nil || !removed {
-		t.Fatalf("removeTrashedGenerations = %t, %v, want the generation removed", removed, err)
-	}
-
-	must("--rbd_blocklist_on_break_lock", "false", "trash", "rm", cfg.CachePool+"/"+id)
 
 	// GONE FROM THE POOL AND THE TRASH: absent on both listings' proof.
+	realRemoveClone(t.Context(), t, bin, cfg, name)
+
 	if err := c.RemoveRootGeneration(t.Context(), name, generation); err != nil {
 		t.Errorf("RemoveRootGeneration on a clone gone from the pool and the trash: %v", err)
+	}
+}
+
+// realRemoveClone removes the test's clone name wherever it is, the trash included, and
+// fails the test unless both listings then leave it out.
+func realRemoveClone(ctx context.Context, t *testing.T, bin string, cfg config.CephConfig, name string) {
+	t.Helper()
+
+	rbd := func(args ...string) ([]byte, error) {
+		return exec.CommandContext(ctx, bin, append([]string{"--id", cfg.User}, args...)...).CombinedOutput()
+	}
+
+	image := cfg.CachePool + "/" + name
+
+	if out, err := rbd("--format", "json", "trash", "ls", cfg.CachePool); err != nil {
+		t.Errorf("cleanup: list the trash: %v: %s", err, out)
+	} else {
+		var entries []struct{ ID, Name string }
+		if err := json.Unmarshal(out, &entries); err != nil {
+			t.Errorf("cleanup: read the trash: %v", err)
+		}
+
+		for _, e := range entries {
+			if e.Name == name {
+				if out, err := rbd("trash", "restore", "-p", cfg.CachePool, e.ID); err != nil {
+					t.Errorf("cleanup: restore %s from the trash: %v: %s", e.ID, err, out)
+				}
+			}
+		}
+	}
+
+	for _, args := range [][]string{{"device", "unmap", image}, {"snap", "purge", image}, {"rm", image}} {
+		if out, err := rbd(args...); err != nil && !strings.Contains(string(out), "No such file") &&
+			!strings.Contains(string(out), "not mapped") && !strings.Contains(string(out), "Invalid argument") {
+			t.Logf("cleanup: rbd %v: %v: %s", args, err, out)
+		}
+	}
+
+	pool, err := rbd("--format", "json", "ls", cfg.CachePool)
+	trash, trashErr := rbd("--format", "json", "trash", "ls", cfg.CachePool)
+
+	if err != nil || trashErr != nil || strings.Contains(string(pool), `"`+name+`"`) ||
+		strings.Contains(string(trash), `"`+name+`"`) {
+		t.Errorf("cleanup: %s is still in the pool or the trash, or could not be told (%v, %v)", name, err, trashErr)
 	}
 }
 

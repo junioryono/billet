@@ -154,38 +154,39 @@ func TestAGenerationIsGoneOnlyOnAListingsProof(t *testing.T) {
 		name    string
 		stage   func(f *cloneFake)
 		removed bool
-		// pool says the pool's listing was asked, which only a clone that does not open asks.
-		pool bool
+		// pool says the pool's listing was asked, which only a clone that does not open asks,
+		// and trash the trash's, which only one the pool's listing leaves out asks.
+		pool, trash bool
 	}{
 		{"the clone's listing leaves it out", func(f *cloneFake) {
 			f.snapList = `[{"id":1,"name":"g20261020000000"}]`
-		}, true, false},
-		{"the clone's listing still holds it", func(f *cloneFake) { f.snapList = listed }, false, false},
+		}, true, false, false},
+		{"the clone's listing still holds it", func(f *cloneFake) { f.snapList = listed }, false, false, false},
 		{"the clone does not open, and neither the pool nor the trash holds it", func(f *cloneFake) {
 			f.snapListErr, f.poolList = notOpen, `["golden-x"]`
-		}, true, true},
+		}, true, true, true},
 		{"the clone does not open and the pool lists it", func(f *cloneFake) {
 			f.snapListErr, f.poolList = notOpen, `["`+testBuilderClone+`"]`
-		}, false, true},
+		}, false, true, false},
 		{"the clone does not open and the trash holds it", func(f *cloneFake) {
 			f.snapListErr, f.poolList, f.trash = notOpen, `["golden-x"]`, inTrash
-		}, false, true},
+		}, false, true, true},
 		{"nothing can be listed", func(f *cloneFake) {
 			f.snapListErr, f.poolListErr = keyring, keyring
-		}, false, true},
-		{"the clone's listing is not one", func(f *cloneFake) { f.snapList = "null" }, false, false},
+		}, false, true, false},
+		{"the clone's listing is not one", func(f *cloneFake) { f.snapList = "null" }, false, false, false},
 		{"the clone's listing has an entry with no name", func(f *cloneFake) {
 			f.snapList = `[{"id":3}]`
-		}, false, false},
+		}, false, false, false},
 		{"the clone's listing has an entry that is not one", func(f *cloneFake) {
 			f.snapList = `[null]`
-		}, false, false},
+		}, false, false, false},
 		{"the pool's listing has a name that is not one", func(f *cloneFake) {
 			f.snapListErr, f.poolList = notOpen, `[null]`
-		}, false, true},
+		}, false, true, false},
 		{"the trash's listing has an entry with no name", func(f *cloneFake) {
 			f.snapListErr, f.poolList, f.trash = notOpen, `["golden-x"]`, `[{"id":"abc123"}]`
-		}, false, true},
+		}, false, true, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
@@ -204,6 +205,10 @@ func TestAGenerationIsGoneOnlyOnAListingsProof(t *testing.T) {
 
 			if c.pool {
 				f.ran(t, "-p", "billet-cache", "ls")
+			}
+
+			if c.trash {
+				f.ran(t, "trash", "list", "billet-cache")
 			}
 		})
 	}
