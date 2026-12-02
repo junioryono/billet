@@ -154,7 +154,8 @@ func TestASignInSavedFromOneSessionIsPresentInTheNextOnAnotherHost(t *testing.T)
 		defer atEntry.Unlock()
 
 		// THE FIRST ENTRY ONLY: a later one, after a retry, would hide what held at the first.
-		if entries++; entries == 1 {
+		entries++
+		if entries == 1 {
 			readyThen, readErr = v.Context.ReadyVersion, err
 		}
 	}

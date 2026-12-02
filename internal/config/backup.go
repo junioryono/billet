@@ -137,6 +137,11 @@ func checkS3Bucket(where, bucket, region, prefix, endpoint string) []error {
 			errs = append(errs, errors.New(where+".region is required and must look like an "+
 				"aws region (something like us-west-2): with no "+where+".endpoint it selects "+
 				"the host billet dials, and it is signed into every request"))
+		} else if _, supported := PartitionOf(region); !supported {
+			// A REGION BILLET DERIVES NO ENDPOINT FOR is reached only through an endpoint named
+			// for it: the one billet would derive is no endpoint there is.
+			errs = append(errs, fmt.Errorf("%s.region %q is in a partition billet derives no endpoint for; name "+
+				"its endpoint", where, region))
 		}
 	case region == "" || strings.ContainsAny(region, " \t\r\n\x00"):
 		errs = append(errs, errors.New(where+".region is required even with an endpoint: "+

@@ -12,7 +12,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"strings"
 	"sync"
 	"time"
 
@@ -44,17 +43,13 @@ const (
 	profileLoaded = ".load"
 )
 
-// spoolDirOf is the directory a node name's spools are kept under: the name itself when it
-// is one safe path element, its digest otherwise.
+// spoolDirOf is the directory a node name's spools are kept under: the hex of its name's
+// SHA-256, from its exact bytes, so two names a case-folding filesystem would take for one,
+// Worker and worker, never share a directory. A node logs it beside its name.
 func spoolDirOf(node string) string {
-	if node != "" && node != "." && node != ".." && strings.Trim(node,
-		"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") == "" {
-		return node
-	}
-
 	sum := sha256.Sum256([]byte(node))
 
-	return "node-" + hex.EncodeToString(sum[:8])
+	return "node-" + hex.EncodeToString(sum[:])
 }
 
 // errNoProfiles is a node keeping no browser profiles.
@@ -288,7 +283,15 @@ func profileOfFile(ctx context.Context, f *os.File, size int64, name string) (no
 // hashOf is the SHA-256 of what r holds, read only until ctx ends.
 func hashOf(ctx context.Context, r io.Reader) (string, error) {
 	h := sha256.New()
-	if _, err := io.Copy(h, heedingReader{ctx: ctx, r: r}); err != nil {
+	heeding := readFunc(func(p []byte) (int, error) {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+
+		return r.Read(p)
+	})
+
+	if _, err := io.Copy(h, heeding); err != nil {
 		return "", err
 	}
 
@@ -299,19 +302,10 @@ func hashOf(ctx context.Context, r io.Reader) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// heedingReader reads r until ctx ends.
-type heedingReader struct {
-	ctx context.Context //nolint:containedctx // a reader has no other way to be told its bound
-	r   io.Reader
-}
+// readFunc is a reader of one function.
+type readFunc func([]byte) (int, error)
 
-func (h heedingReader) Read(p []byte) (int, error) {
-	if err := h.ctx.Err(); err != nil {
-		return 0, err
-	}
-
-	return h.r.Read(p)
-}
+func (f readFunc) Read(p []byte) (int, error) { return f(p) }
 
 // loadedProfile opens the verified pack a start restores: the compute's session's load
 // spool, which must be the pack the start names. Absent or another pack is
@@ -394,6 +388,8 @@ func (r *Runner) sweepProfiles(ctx context.Context) {
 		return
 	}
 
+	r.noteOtherNamesSpools()
+
 	// LISTED BEFORE THE LEDGER IS ASKED: a spool written after the listing is not judged here,
 	// and one listed belongs to a compute the ledger already charged when it was written, so a
 	// push for a session placed meanwhile is never taken for one no session holds.
@@ -433,6 +429,28 @@ func (r *Runner) earlier(e fs.DirEntry) bool {
 	info, err := e.Info()
 
 	return err == nil && info.ModTime().Before(r.born)
+}
+
+// noteOtherNamesSpools says, at every sweep, which spool directories beside this name's hold
+// spools another node name wrote: a host renamed leaves its old name's, an end user's profile
+// among them perhaps, which no sweep of this name may judge (#1206).
+func (r *Runner) noteOtherNamesSpools() {
+	siblings, err := os.ReadDir(filepath.Dir(r.profiles))
+	if err != nil {
+		return
+	}
+
+	for _, s := range siblings {
+		if !s.IsDir() || s.Name() == filepath.Base(r.profiles) {
+			continue
+		}
+
+		if held, err := os.ReadDir(filepath.Join(filepath.Dir(r.profiles), s.Name())); err == nil && len(held) > 0 {
+			r.log.Warn("browser profiles another node name wrote are kept on this host, and no sweep of this "+
+				"name removes them; remove them once that name's sessions are proved ended", "directory",
+				filepath.Join(filepath.Dir(r.profiles), s.Name()), "files", len(held))
+		}
+	}
 }
 
 // openBrowserProfile serves a profile stream (#1023): a session's saved pack to the plane,

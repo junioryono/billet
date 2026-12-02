@@ -482,7 +482,7 @@ func TestABucketStoreNeverRendersItsCredential(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for _, out := range []string{fmt.Sprintf("%v", *s), fmt.Sprintf("%+v", *s), fmt.Sprintf("%#v", *s), fmt.Sprintf("%p", s),
+	for _, out := range []string{s.String(), fmt.Sprintf("%+v", *s), fmt.Sprintf("%#v", *s), fmt.Sprintf("%p", s),
 		string(encoded), log.String()} {
 		if strings.Contains(out, "secret-access-key") || strings.Contains(out, "AKIDEXAMPLE") {
 			t.Errorf("a rendering shows the credential: %s", out)

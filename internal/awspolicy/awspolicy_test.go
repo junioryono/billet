@@ -845,9 +845,7 @@ func TestABackupPolicyRefusesAWideningResource(t *testing.T) {
 // put and delete under the prefix, a customer-managed key only through S3, and a
 // resource that is not literal refused.
 func TestABrowserContextPolicyIsScopedToItsPrefix(t *testing.T) {
-	key := "arn:aws:kms:us-west-2:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab"
-
-	key = "arn:aws:kms:eu-west-1:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab"
+	key := "arn:aws:kms:eu-west-1:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab"
 
 	// THE BUCKET IN ANOTHER REGION THAN THE COMPUTE'S, its key in its own.
 	p, err := Inputs{
@@ -934,6 +932,8 @@ func TestABrowserContextPolicyIsScopedToItsPrefix(t *testing.T) {
 			Prefix: "contexts", Region: "us-iso-east-1"}, "derives no endpoint"},
 		"a bucket taking a region billet knows no endpoint of": {"us-iso-east-1", BrowserContexts{
 			Bucket: "billet-contexts", Prefix: "contexts"}, "derives no endpoint"},
+		"a bucket of its own region beside a compute billet knows no endpoint of": {"us-iso-east-1",
+			BrowserContexts{Bucket: "billet-contexts", Prefix: "contexts", Region: "us-west-2"}, "derives no endpoint"},
 	} {
 		if _, err := (Inputs{Region: c.region, NoCompute: true, BrowserContexts: &c.b}).Build(); err == nil ||
 			!strings.Contains(err.Error(), c.want) {

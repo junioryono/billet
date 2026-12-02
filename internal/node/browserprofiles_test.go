@@ -267,7 +267,12 @@ func TestAProfileStreamCarriesThePackBothWays(t *testing.T) {
 	next.Browser.Profile = &nodeapi.BrowserProfile{}
 	*next.Browser.Profile = profileOfBytes(pack)
 
-	r.alloc = workspaceLedger{Allocator: r.alloc.(workspaceLedger).Allocator, open: map[string]workspace.Kind{
+	ledger, ok := r.alloc.(workspaceLedger)
+	if !ok {
+		t.Fatalf("the runner's ledger is %T", r.alloc)
+	}
+
+	r.alloc = workspaceLedger{Allocator: ledger.Allocator, open: map[string]workspace.Kind{
 		launch.Compute: workspace.KindBrowserSession, next.Compute: workspace.KindBrowserSession}}
 
 	// NOT YET PUSHED: nothing asked of the backend, and said so.
@@ -827,27 +832,35 @@ func TestASpoolAnotherNodeNameWroteIsNeverJudgedByThisOne(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := r.Sweep(t.Context()); err != nil {
-		t.Fatalf("Sweep: %v", err)
-	}
+	// AND THIS NAME'S OWN SPOOL NO SESSION HOLDS goes at each, so each judged its own.
+	own := filepath.Join(spoolsOf(t, r), strings.Repeat("e", workspace.IDLength)+"-"+
+		strings.Repeat("c", workspace.IDLength)+profileSaved)
 
-	if err := r.Recover(t.Context()); err != nil {
-		t.Fatalf("Recover: %v", err)
-	}
+	for name, sweep := range map[string]func(context.Context) error{"Sweep": r.Sweep, "Recover": r.Recover} {
+		if err := os.WriteFile(own, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
 
-	if _, err := os.Stat(pending); err != nil {
-		t.Errorf("a spool its old node name wrote was removed under a new one: %v", err)
+		if err := sweep(t.Context()); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+
+		if _, err := os.Stat(own); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("after %s this name's own spool no session holds reads %v, want it gone", name, err)
+		}
+
+		if _, err := os.Stat(pending); err != nil {
+			t.Errorf("%s removed a spool its old node name wrote under a new one: %v", name, err)
+		}
 	}
 
 	if r.profiles == root || filepath.Dir(r.profiles) != root {
 		t.Errorf("this node keeps its spools at %s, want a directory of its name under %s", r.profiles, root)
 	}
 
-	// A NAME THAT IS NO SAFE PATH ELEMENT is kept under its digest.
-	for _, unsafe := range []string{"..", "a/b", ""} {
-		if got := spoolDirOf(unsafe); !strings.HasPrefix(got, "node-") {
-			t.Errorf("node name %q is kept under %q, want its digest", unsafe, got)
-		}
+	// TWO NAMES A CASE-FOLDING FILESYSTEM WOULD TAKE FOR ONE are two directories.
+	if a, b := spoolDirOf("Worker"), spoolDirOf("worker"); strings.EqualFold(a, b) {
+		t.Errorf("Worker and worker keep their spools in %q and %q, one directory to a case-folding filesystem", a, b)
 	}
 }
 

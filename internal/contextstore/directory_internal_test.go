@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -513,5 +514,69 @@ func TestAnEmptyFileAtAKeyIsNoVersion(t *testing.T) {
 
 	if !errors.Is(err, ErrNotAVersion) {
 		t.Errorf("an empty file at a key: %v, want ErrNotAVersion", err)
+	}
+}
+
+// A DELETE ITS CALLER LEFT REMOVES NOTHING, before its walk as after it; and one whose
+// directory is gone syncs the nearest directory above it that is there, refusing when none
+// can be.
+func TestADeleteIsMadeOnlyForACallerStillThereAndProvedDurable(t *testing.T) {
+	t.Parallel()
+
+	d, err := NewDirectory(filepath.Join(t.TempDir(), "contexts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	path := filepath.Join(d.root, filepath.FromSlash(testKey))
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(path, []byte("sealed"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	left, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	if err := d.remove(left, testKey); !errors.Is(err, context.Canceled) {
+		t.Errorf("a delete its caller left: %v, want its caller's end", err)
+	}
+
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("a delete its caller left removed the object: %v", err)
+	}
+
+	// ITS DIRECTORY GONE, the nearest one there is synced.
+	if err := os.RemoveAll(filepath.Dir(path)); err != nil {
+		t.Fatal(err)
+	}
+
+	var synced []string
+
+	d.inst.SyncDir = func(dir string) error {
+		synced = append(synced, dir)
+
+		if _, err := os.Stat(dir); err != nil {
+			return err
+		}
+
+		return nil
+	}
+
+	if err := d.remove(t.Context(), testKey); err != nil {
+		t.Fatalf("a delete under a directory that is gone: %v", err)
+	}
+
+	if want := filepath.Dir(filepath.Dir(path)); len(synced) == 0 || synced[len(synced)-1] != want {
+		t.Errorf("a delete under a directory that is gone synced %v, want the nearest one there, %s", synced, want)
+	}
+
+	// NOTHING THERE TO SYNC is no proof.
+	d.inst.SyncDir = func(string) error { return fs.ErrNotExist }
+
+	if err := d.remove(t.Context(), testKey); err == nil {
+		t.Error("a delete no directory could be synced for was answered gone")
 	}
 }

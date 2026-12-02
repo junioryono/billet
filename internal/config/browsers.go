@@ -300,16 +300,7 @@ func (b *BrowserContextsConfig) ContextStoreS3() *ObjectStoreS3 {
 
 // CheckObjectStoreS3 checks a bucket billet writes objects to, where naming its block.
 func CheckObjectStoreS3(where string, s ObjectStoreS3) []error {
-	errs := checkS3Bucket(where, s.Bucket, s.Region, s.Prefix, s.Endpoint)
-
-	// A REGION BILLET DERIVES NO ENDPOINT FOR is reached only through an endpoint named for it:
-	// the one billet would derive is no endpoint there is.
-	if _, supported := PartitionOf(s.Region); s.Region != "" && s.Endpoint == "" && !supported {
-		errs = append(errs, fmt.Errorf("%s.region %q is in a partition billet derives no endpoint for; name its "+
-			"endpoint", where, s.Region))
-	}
-
-	return errs
+	return checkS3Bucket(where, s.Bucket, s.Region, s.Prefix, s.Endpoint)
 }
 
 // validateBrowserContexts checks `server.browsers.contexts`.

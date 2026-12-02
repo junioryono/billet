@@ -848,19 +848,27 @@ func readyRefusalTx(ctx context.Context, q state.WriteOps, v browser.Version, da
 
 	// NEVER BACK TO AN OLDER CHROME: Chrome cannot open a profile a newer build wrote, so
 	// a pin moved to an older one would strand every version after it.
-	if c.PinnedChrome != "" {
-		order, cmpErr := browser.CompareBuilds(v.Chrome, c.PinnedChrome)
-		if cmpErr != nil {
-			// A BUILD THAT CANNOT BE ORDERED IS NO PROOF IT IS NEWER: the version is refused.
-			return "its Chrome build cannot be compared with its context's: " + cmpErr.Error(), nil
-		}
+	return olderChrome(v.Chrome, c.PinnedChrome), nil
+}
 
-		if order < 0 {
-			return "it was written by Chrome " + v.Chrome + ", older than its context's " + c.PinnedChrome, nil
-		}
+// olderChrome is why a version written by Chrome build v may not move a pin on build pinned,
+// empty when it may: no pin yet, or a build no older. A BUILD THAT CANNOT BE ORDERED IS NO
+// PROOF IT IS NEWER, and refuses as an older one does.
+func olderChrome(v, pinned string) string {
+	if pinned == "" {
+		return ""
 	}
 
-	return "", nil
+	order, err := browser.CompareBuilds(v, pinned)
+
+	switch {
+	case err != nil:
+		return "its Chrome build cannot be compared with its context's: " + err.Error()
+	case order < 0:
+		return "it was written by Chrome " + v + ", older than its context's " + pinned
+	default:
+		return ""
+	}
 }
 
 // FailContextVersion settles a saving version failed, with billet's own words for why:

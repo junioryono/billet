@@ -1564,6 +1564,15 @@ func backupStatements(partition, suffix, region string, b Backup) ([]Statement, 
 // browserContextStatements are what a control plane keeps browser contexts with: the
 // objects under its prefix, and a customer-managed key through S3 alone.
 func browserContextStatements(partition, suffix, region, owner string, b BrowserContexts) ([]Statement, error) {
+	// THE COMPUTE'S REGION TOO, before a bucket's own replaces it: the partition this policy is
+	// for was taken from it, and one billet derives no endpoint for was taken as aws.
+	if region != "" {
+		if _, supported := config.PartitionOf(region); !supported {
+			return nil, fmt.Errorf("awspolicy: the policy's region %q is in a partition billet derives no endpoint "+
+				"for, so no browser context bucket is granted under it", region)
+		}
+	}
+
 	if b.Region != "" {
 		region = b.Region
 	}
