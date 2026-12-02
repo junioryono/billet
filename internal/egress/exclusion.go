@@ -98,7 +98,7 @@ func (e *exclusion) take(stateDir string, mayTakeOver func(previous string) erro
 		return nil
 	}
 
-	// NO RECORD THE READER WOULD REFUSE: one it cannot read names nobody.
+	// NO RECORD THE READER WOULD REFUSE: one it cannot read is could-not-tell.
 	record := fmt.Sprintf("pid=%d state_dir=%s\n", os.Getpid(), strconv.Quote(stateDir))
 	if len(record) > maxHolderRecord {
 		return fmt.Errorf("egress: the state directory %s is too long to name in the exclusion's record", stateDir)
@@ -331,9 +331,14 @@ func lookAt(path string) (ExclusionState, error) {
 
 		switch {
 		case errors.Is(err, fs.ErrNotExist):
-			return ExclusionState{}, nil
+			last = Holder{}
 		case err != nil:
 			return ExclusionState{}, fmt.Errorf("egress: read who held %s last: %w", path, err)
+		}
+
+		// STILL NOT THERE ONCE THE RECORD IS READ, or the record may be a new holder's.
+		if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
+			return ExclusionState{}, fmt.Errorf("egress: %s was made while it was looked at (%v)", path, err)
 		}
 
 		return ExclusionState{Last: last}, nil

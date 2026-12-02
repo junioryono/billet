@@ -3,6 +3,7 @@ package egress
 import (
 	"errors"
 	"log/slog"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -553,6 +554,7 @@ func TestTheExclusionsHolderIsReadAsItWasWritten(t *testing.T) {
 	for _, bad := range []string{
 		"", "pid=4242 state_dir=\"/x\"", "pid=0 state_dir=\"/x\"\n", "pid=x state_dir=\"/x\"\n",
 		"state_dir=\"/x\" pid=1\n", "pid=1 state_dir=/x\n", "pid=1 state_dir=\"/x\"\npid=2 state_dir=\"/y\"\n",
+		"pid=1 state_dir=\"\"\n",
 		"pid=1 state_dir=\"" + strings.Repeat("a", maxHolderRecord) + "\"\n",
 	} {
 		if h, err := parseHolder([]byte(bad)); err == nil {
@@ -583,5 +585,139 @@ func TestADetachRemovesAnOpenGuestsKeptClaim(t *testing.T) {
 				t.Fatalf("a detached open guest's claim was kept: %v", err)
 			}
 		})
+	}
+}
+
+// A RUNNING OPEN GUEST WHOSE RULES COULD NOT COME OFF KEEPS ITS CLAIM (#1197): it is found
+// again rather than booked as a removal, so no later sweep takes its file while it runs,
+// and its file goes once it has ended.
+func TestARecoveredOpenGuestKeepsItsClaimThroughAFailedRemoval(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeNft()
+	aFoundGuest(f, 0xb1e70009)
+
+	h := aHost(t, f)
+	keepFile(t, h, aGuest(), Observe())
+	h.Prepare(t.Context())
+
+	var refusing atomic.Bool
+
+	refusing.Store(true)
+
+	f.mu.Lock()
+	f.refuse = func(script string, _ []string) error {
+		if refusing.Load() && strings.Contains(script, "delete chain bridge billet_egress job_"+guestKey) {
+			return errors.New("Error: Could not process rule: Device or resource busy")
+		}
+
+		return nil
+	}
+	f.mu.Unlock()
+
+	running := map[string]bool{guestKey: true}
+
+	for range 2 {
+		h.Reconcile(t.Context(), running)
+
+		if _, err := h.readFile(guestKey); err != nil {
+			t.Fatalf("a running open guest lost its claim through a failed removal: %v", err)
+		}
+
+		refusing.Store(false)
+	}
+
+	h.Reconcile(t.Context(), map[string]bool{})
+
+	if _, err := h.readFile(guestKey); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the claim of an open guest that has ended was kept: %v", err)
+	}
+}
+
+// A ROUTED GUEST THAT CANNOT BE WATCHED IS REFUSED (#1197): its DNS is its resolver and its
+// file its claim on its veth, so it never runs with neither; a bridge guest runs unwatched.
+func TestARoutedGuestThatCannotBeWatchedIsRefused(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeNft()
+	h := preparedHost(t, f)
+	f.refuse = func(script string, _ []string) error {
+		if strings.Contains(script, "add chain inet billet_egress_routed job_") {
+			return errors.New("Error: Could not process rule: Device or resource busy")
+		}
+
+		return nil
+	}
+
+	routed := Attachment{Key: guestKey, Interface: "bw-3", Network: "billet-ws", Kind: Routed,
+		Gateway: netip.MustParsePrefix("127.0.0.1/8")}
+
+	if err := h.Attach(t.Context(), routed, Observe()); err == nil {
+		t.Fatal("a routed guest that could not be watched was attached")
+	}
+
+	if _, err := h.readFile(guestKey); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a refused routed guest left a file: %v", err)
+	}
+
+	if len(h.live) != 0 {
+		t.Errorf("a refused routed guest is on the books: %v", h.live)
+	}
+}
+
+// A RECORD NAMING NO DIRECTORY IS NO OWNER, AND IS COULD-NOT-TELL (#1197): a taker is
+// refused, asks no takeover question, and lets the lock go.
+func TestARecordNamingNoDirectoryRefusesATaker(t *testing.T) {
+	t.Parallel()
+
+	lock := filepath.Join(t.TempDir(), "egress.lock")
+	if err := os.WriteFile(HolderPath(lock), []byte("pid=1 state_dir=\"\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var asked atomic.Bool
+
+	e := exclusion{path: lock}
+	if err := e.take("/var/lib/billet/node/egress", func(string) error {
+		asked.Store(true)
+
+		return nil
+	}); err == nil {
+		e.release()
+		t.Fatal("a record naming no directory let a taker own the tables")
+	}
+
+	if asked.Load() {
+		t.Error("a record naming no directory was asked about as no owner")
+	}
+
+	if e.holds() {
+		t.Error("a refused taker kept the lock")
+	}
+}
+
+// A LOCK THAT IS NOT THERE STILL HAS ITS RECORD READ (#1197): a taker reads who held it last,
+// so a look says so too; and a record that cannot be read is could-not-tell.
+func TestALookWithNoLockReadsTheRecordBesideIt(t *testing.T) {
+	t.Parallel()
+
+	lock := filepath.Join(t.TempDir(), "egress.lock")
+
+	if err := os.WriteFile(HolderPath(lock), []byte("pid=9 state_dir=\"/x\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	state, err := lookAt(lock)
+	if err != nil || state.Held || state.Last.StateDir != "/x" {
+		t.Fatalf("a look with no lock = %+v, %v, want free, last held by /x", state, err)
+	}
+
+	unreadable := filepath.Join(t.TempDir(), "egress.lock")
+	if err := os.Mkdir(HolderPath(unreadable), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if state, err := lookAt(unreadable); err == nil {
+		t.Fatalf("a look over a record that cannot be read = %+v, want could-not-tell", state)
 	}
 }

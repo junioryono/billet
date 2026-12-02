@@ -504,11 +504,13 @@ func teardown(t *testing.T, s Sandbox, n sandboxNet, m *made) {
 		var now syscall.Stat_t
 		if err := syscall.Stat(filepath.Join(netnsRun, s.Name), &now); err != nil || now.Dev != m.ns.Dev ||
 			now.Ino != m.ns.Ino {
-			t.Errorf("realsandbox: %s no longer names the namespace this sandbox made (%v), so nothing under its "+
-				"tag is removed", s.Name, err)
+			t.Errorf("realsandbox: %s no longer names the namespace this sandbox made (%v), so it and the uplink "+
+				"are left", s.Name, err)
 
-			// ANOTHER RUN'S, PERHAPS, UNDER THE SAME TAG: nothing named by it is this one's.
-			m.netns, m.uplink, m.table, m.etc, m.leases, m.chroot = false, false, false, false, false, false
+			// THE NAME AND THE UPLINK MAY BE ANOTHER RUN'S BY NOW, since the namespace's end took
+			// the uplink with it; the table, chroot base and directories this run made exclusively
+			// are still its own, since a run under the same tag could not make them again.
+			m.netns, m.uplink = false, false
 		}
 	}
 

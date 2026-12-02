@@ -1176,16 +1176,17 @@ func (h *Host) Ready() error {
 // no policy, whose interface name may still carry a dead guest's rules, and those
 // are cleared: a name is reused, and the next guest must not inherit them.
 //
-// A LISTED GUEST THAT CANNOT BE ATTACHED IS AN ERROR, which refuses its launch. AN
-// OPEN ONE IS NOT: it runs as it would have, its names unrecorded, and this says
+// A LISTED GUEST THAT CANNOT BE ATTACHED IS AN ERROR, which refuses its launch, AND SO
+// IS A ROUTED ONE, whose DNS is its resolver and whose file is its claim on its veth. AN
+// OPEN BRIDGE GUEST IS NOT: it runs as it would have, its names unrecorded, and this says
 // so once.
 func (h *Host) Attach(ctx context.Context, a Attachment, p *Policy) error {
 	h.lifecycle.Lock()
 	defer h.lifecycle.Unlock()
 
-	// CLOSED, IT CHANGES NOTHING: a listed guest is refused, as on a host not ready.
+	// CLOSED, IT CHANGES NOTHING: a listed or routed guest is refused, as on a host not ready.
 	if h.isClosed() {
-		if p.Listed() {
+		if p.Listed() || (p != nil && a.Kind == Routed) {
 			return h.Ready()
 		}
 
@@ -1210,7 +1211,7 @@ func (h *Host) Attach(ctx context.Context, a Attachment, p *Policy) error {
 	}
 
 	if err := h.Ready(); err != nil {
-		if p.Listed() {
+		if p.Listed() || a.Kind == Routed {
 			return err
 		}
 
@@ -1965,17 +1966,7 @@ func (h *Host) reconcileOne(ctx context.Context, a *attached, running bool) {
 		// AN OPEN GUEST STILL RUNNING has its rules handed back and keeps its file, its claim
 		// on its interface until it has ended, as a handover leaves it (#1197).
 		if h.takeFound(a) {
-			if err := h.removeRules(ctx, a); err != nil {
-				h.log.Warn("could not remove the network rules an earlier process left", "guest", a.Key,
-					"error", err)
-
-				// FOUND AGAIN, never a removal, which would take its file with it while it runs:
-				// the next recovery comes back here.
-				h.mu.Lock()
-				h.foundOnStart[a.Key] = a
-				h.byIface[a.Interface] = a.Key
-				h.mu.Unlock()
-			}
+			h.handBack(ctx, a)
 		}
 	case h.hasDenyChain(ctx, a):
 		h.log.Error("a running guest's network rules have no record of their policy, so it stays as "+
@@ -2153,10 +2144,21 @@ func (h *Host) HandOver(ctx context.Context) {
 			a.fwd.stop()
 		}
 
-		if err := h.removeRules(ctx, a); err != nil {
-			h.log.Warn("could not remove the network rules an earlier process left", "guest", a.Key, "error", err)
-			h.keepForLater(a)
-		}
+		h.handBack(ctx, a)
+	}
+}
+
+// handBack takes a running open guest's rules off and keeps its file, its claim on its
+// interface until it has ended (#1197). Rules that could not come off are booked as found
+// again, never as a removal, which would take the file with it while the guest runs.
+func (h *Host) handBack(ctx context.Context, a *attached) {
+	if err := h.removeRules(ctx, a); err != nil {
+		h.log.Warn("could not remove the network rules an earlier process left", "guest", a.Key, "error", err)
+
+		h.mu.Lock()
+		h.foundOnStart[a.Key] = a
+		h.byIface[a.Interface] = a.Key
+		h.mu.Unlock()
 	}
 }
 
