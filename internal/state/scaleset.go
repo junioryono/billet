@@ -108,6 +108,29 @@ func (db *DB) ForgetScaleSet(ctx context.Context, target, group, label string) e
 	})
 }
 
+// ForgetKeptAssignments ends every kept assignment of a tier whose scale set GitHub
+// acknowledged deleting (migration 102, #950), and returns how many it ended. GitHub
+// sends no cancellation for an assignment of a scale set that is gone: at its pickup
+// deadline it assigns the job again wherever a scale set has its label (measured,
+// assignment-protocol.md U9), so nothing else would ever end the row. Keyed by the
+// tier's label, which names its kept assignments, never its scale set's name.
+func (db *DB) ForgetKeptAssignments(ctx context.Context, tier string) (int64, error) {
+	var ended int64
+
+	err := db.Tx(ctx, func(tx *sql.Tx) error {
+		var err error
+
+		ended, err = WriteQueries(tx).ForgetKeptAssignments(ctx, tier)
+		if err != nil {
+			return fmt.Errorf("state: forget the kept assignments of %s: %w", tier, err)
+		}
+
+		return nil
+	})
+
+	return ended, err
+}
+
 // ScaleSets returns every scale set billet recorded creating for one target.
 //
 // Through View, on the read-only pool: a read routed through Tx would reserve

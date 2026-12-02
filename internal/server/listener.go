@@ -406,6 +406,9 @@ type Listener struct {
 	// and now its clock; nil is the wall clock. See retireOfflineMembers.
 	offline offlineWatch
 	now     func() time.Time
+	// kept is the tier's kept assignments (#950), the poll goroutine's alone; see
+	// keptBook.
+	kept keptBook
 	// reinstated is when this listener last reinstated each member busy with its
 	// job unknown, for recheckReinstated, under mu.
 	reinstated map[string]time.Time
@@ -575,6 +578,9 @@ func (l *Listener) Run(ctx context.Context) error {
 	if reused {
 		return fmt.Errorf("server: listener for %s has already run; build a new one", l.tier)
 	}
+
+	defer l.stopKeptWake()
+
 	if err := l.restoreCompletions(ctx); err != nil {
 		return err
 	}

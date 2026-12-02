@@ -224,6 +224,16 @@ func teardownOnTarget(
 			fmt.Fprintf(env.Stdout, "%s: deleted, but billet could not forget it had created it (%v); "+
 				"the control plane will keep reporting it until this is cleared\n", t.ScaleSetName(), err)
 		}
+
+		// ONLY ON GITHUB'S ACKNOWLEDGED DELETION: a scale set absent from this runner
+		// group may still be there under another, its assignments still owed.
+		if ended, err := forgetKeptAssignments(ctx, cfg, t.Label); err != nil {
+			fmt.Fprintf(env.Stdout, "%s: deleted, but billet could not forget the assignments it kept for it "+
+				"(%v); none can be bought for again\n", t.ScaleSetName(), err)
+		} else if ended > 0 {
+			fmt.Fprintf(env.Stdout, "%s: forgot %d assignment(s) it kept, which GitHub assigns again elsewhere "+
+				"at their deadline\n", t.ScaleSetName(), ended)
+		}
 	}
 
 	return nil

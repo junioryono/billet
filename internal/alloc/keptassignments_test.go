@@ -63,7 +63,7 @@ func TestAKeptAssignmentKeepsItsFirstReceiptAndEndsByItsJobID(t *testing.T) {
 		t.Fatalf("after one ended, kept assignments = %+v, %v; want only %+v", got, err, kept[1])
 	}
 
-	if gone, err := a.ForgetKeptAssignments(t.Context(), "small"); err != nil || gone != 1 {
+	if gone, err := a.db.ForgetKeptAssignments(t.Context(), "small"); err != nil || gone != 1 {
 		t.Fatalf("ForgetKeptAssignments = %d, %v; want 1, nil", gone, err)
 	}
 

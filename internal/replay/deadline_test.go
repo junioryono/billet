@@ -82,3 +82,56 @@ func TestNoDeadlineIsModelledUnlessAsked(t *testing.T) {
 			len(report.Records))
 	}
 }
+
+// A KEPT ASSIGNMENT IS TAKEN BEFORE ITS DEADLINE THOUGH THE ORDER HOLDS ITS ROOM (#950).
+// Under fair a wide tier waiting for a whole host holds the room a small job could use,
+// for as long as the small job running there lasts; the small tier's next assignment
+// buys a runner ahead of the order once it has waited KeptAssignmentUrgency, and starts
+// before GitHub's deadline takes it back, where before #950 it was cancelled and
+// assigned again for half an hour.
+func TestAKeptAssignmentIsTakenBeforeItsDeadlineWhileTheOrderHoldsItsRoom(t *testing.T) {
+	fleet := Fleet{
+		Hosts: []Host{{Name: "one", VCPU: 8, Memory: 32 * config.GiB}},
+		Tiers: []TierShape{
+			{Label: "billet-2vcpu", VCPU: 2, Memory: 4 * config.GiB},
+			{Label: "billet-8vcpu", VCPU: 8, Memory: 16 * config.GiB},
+		},
+		MaxVCPU:   16,
+		MaxMemory: 64 * config.GiB,
+		Placement: config.PlacementPack,
+	}
+
+	start := time.Date(2026, 12, 2, 9, 0, 0, 0, time.UTC)
+	job := func(seq int64, at time.Duration, tier string, d time.Duration) Arrival {
+		return Arrival{Seq: seq, At: start.Add(at), Tier: tier, Owner: DefaultOwner, Repository: "app",
+			WorkflowRef: "ci.yml", RunID: 10 + seq, Duration: Duration(d)}
+	}
+
+	// THE WIDE TIER HAS A SECOND JOB, so its demand never falls to none at its first
+	// job's own deadline: a waiter whose only assignment GitHub cancels and assigns again
+	// is released for that instant, and the small job would then go by turn anyway.
+	trace := Trace{Arrivals: []Arrival{
+		job(1, 0, "billet-2vcpu", 30*time.Minute),
+		job(2, 10*time.Second, "billet-8vcpu", 5*time.Minute),
+		job(3, 20*time.Second, "billet-2vcpu", 3*time.Minute),
+		job(4, 2*time.Minute, "billet-8vcpu", 5*time.Minute),
+	}}
+
+	report := Run(t, fleet, trace, Options{DirectAssignment: true, PickupDeadline: 5 * time.Minute})
+	keep(t, "kept-assignment", report)
+
+	if len(report.Records) != 4 || len(report.Violations) != 0 {
+		t.Fatalf("recorded %d of 4 jobs, violations %v", len(report.Records), report.Violations)
+	}
+
+	if report.MissedPerJob[3] != 0 {
+		t.Fatalf("the small job behind the wide waiter missed %d deadlines; want it taken before its first",
+			report.MissedPerJob[3])
+	}
+
+	for _, r := range report.Records {
+		if r.Seq == 3 && r.StartedAt.After(start.Add(20*time.Second+5*time.Minute)) {
+			t.Fatalf("the small job started at %s, after its pickup deadline", r.StartedAt)
+		}
+	}
+}

@@ -135,25 +135,6 @@ func (a *Allocator) KeptAssignments(ctx context.Context, tier string) ([]KeptAss
 	return out, nil
 }
 
-// ForgetKeptAssignments ends every kept assignment of a tier whose scale set GitHub
-// acknowledged deleting, and returns how many it ended.
-func (a *Allocator) ForgetKeptAssignments(ctx context.Context, tier string) (int64, error) {
-	var ended int64
-
-	err := a.db.Tx(ctx, func(tx *sql.Tx) error {
-		var err error
-
-		ended, err = state.WriteQueries(tx).ForgetKeptAssignments(ctx, tier)
-		if err != nil {
-			return fmt.Errorf("alloc: forget the kept assignments of %s: %w", tier, err)
-		}
-
-		return nil
-	})
-
-	return ended, err
-}
-
 // packKept writes kept assignments as keptassignments.sql's fixed-width records.
 func packKept(kept []KeptAssignment) (string, error) {
 	var b strings.Builder
