@@ -8,18 +8,20 @@
 INSERT INTO workspaces
    (id, owner, organisation, repository, name, golden_id, volume, volume_holder, state,
     epoch, current_compute, forked_from, fork_view, branch, created_by, created_at, updated_at,
-    owner_id, organisation_id, repository_id, network, ref, clone_state)
+    owner_id, organisation_id, repository_id, network, ref, clone_state, conversation,
+    conversation_resumed)
 VALUES (@id, @owner, @organisation, @repository, @name, @golden_id, @volume, @volume_holder,
         @state, 0, @current_compute, @forked_from, @fork_view, @branch, @created_by,
         @created_at, @updated_at, @owner_id, @organisation_id, @repository_id, @network, @ref,
-        @clone_state);
+        @clone_state, @conversation, @conversation_resumed);
 
 -- name: ReadWorkspace :one
 SELECT id, owner, organisation, repository, name, golden_id, volume, volume_holder, state,
        epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
        updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
-       secrets_refusal, request_guarded, removal_refusal, ref, clone_state, clone_refusal
+       secrets_refusal, request_guarded, removal_refusal, ref, clone_state, clone_refusal,
+       conversation, conversation_resumed, checkout_branch
   FROM workspaces WHERE id = @id;
 
 -- name: ListWorkspaces :many
@@ -29,7 +31,8 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
        epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
        updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
-       secrets_refusal, request_guarded, removal_refusal, ref, clone_state, clone_refusal
+       secrets_refusal, request_guarded, removal_refusal, ref, clone_state, clone_refusal,
+       conversation, conversation_resumed, checkout_branch
   FROM workspaces
  WHERE (CAST(@include_ended AS BIGINT) = 1 OR state NOT IN ('destroyed', 'failed'))
  ORDER BY created_at DESC, id
@@ -43,7 +46,8 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
        epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
        updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
-       secrets_refusal, request_guarded, removal_refusal, ref, clone_state, clone_refusal
+       secrets_refusal, request_guarded, removal_refusal, ref, clone_state, clone_refusal,
+       conversation, conversation_resumed, checkout_branch
   FROM workspaces
  WHERE owner_id = @owner_id AND owner_id > 0
    AND (CAST(@include_ended AS BIGINT) = 1 OR state NOT IN ('destroyed', 'failed'))
@@ -57,7 +61,8 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
        epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
        updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
-       secrets_refusal, request_guarded, removal_refusal, ref, clone_state, clone_refusal
+       secrets_refusal, request_guarded, removal_refusal, ref, clone_state, clone_refusal,
+       conversation, conversation_resumed, checkout_branch
   FROM workspaces
  WHERE state NOT IN ('destroyed', 'failed')
  ORDER BY created_at, id;
@@ -105,6 +110,29 @@ UPDATE workspaces SET secrets_refusal = @secrets_refusal
 UPDATE workspaces SET clone_state = @clone_state, clone_refusal = @clone_refusal
  WHERE id = @id AND clone_state = 'pending'
    AND (clone_state <> @clone_state OR clone_refusal <> @clone_refusal);
+
+-- name: SetWorkspaceCheckoutBranch :execrows
+-- The branch a workspace's guest said its checkout is on (#1037), or empty for none
+-- claimed: THE GUEST'S CLAIM, which the caller held to the ref grammar. An observation,
+-- as a refusal is: it moves no epoch, and it is written only when it changes.
+UPDATE workspaces SET checkout_branch = @checkout_branch
+ WHERE id = @id AND checkout_branch <> @checkout_branch;
+
+-- name: ListWorkspacesOfConversation :many
+-- One person's workspaces that were started on a conversation, by GitHub's id for them,
+-- newest first (#1037): which of their workspaces holds it, and what the newest said of
+-- its repository and branch. Nobody's id is 0, so a row from before the ids were
+-- recorded is nobody's.
+SELECT id, owner, organisation, repository, name, golden_id, volume, volume_holder, state,
+       epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
+       branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
+       updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
+       secrets_refusal, request_guarded, removal_refusal, ref, clone_state, clone_refusal,
+       conversation, conversation_resumed, checkout_branch
+  FROM workspaces
+ WHERE owner_id = @owner_id AND owner_id > 0 AND conversation = @conversation AND conversation <> ''
+ ORDER BY created_at DESC, id
+ LIMIT 64;
 
 -- name: RequestWorkspace :execrows
 -- Record an explicit request that names a workspace. Only an open workspace with no

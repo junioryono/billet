@@ -298,6 +298,45 @@ func TestACheckoutWithNoRepositoryNamesWhatItHolds(t *testing.T) {
 	}
 }
 
+// THE BRANCH A CHECKOUT IS ON IS REPORTED, saved or not, and none when HEAD is detached
+// or the repository is not the checkout's root (#1037).
+func TestTheBranchACheckoutIsOnIsReported(t *testing.T) {
+	t.Parallel()
+
+	r := newRepo(t)
+	r.write("a.txt", "a\n")
+	r.commit("first")
+	r.pushed()
+
+	if rep := r.report(); rep.State != Saved || rep.Branch != "main" {
+		t.Fatalf("a pushed checkout on main answered %+v", rep)
+	}
+
+	r.git("checkout", "-q", "-b", "feature/resumed")
+	r.write("b.txt", "b\n")
+
+	if rep := r.report(); rep.State != Unsaved || rep.Branch != "feature/resumed" {
+		t.Fatalf("an unsaved checkout on feature/resumed answered %+v", rep)
+	}
+
+	r.git("checkout", "-q", "--detach", "main")
+
+	if rep := r.report(); rep.Branch != "" {
+		t.Fatalf("a detached checkout answered %+v; want no branch claimed", rep)
+	}
+
+	r.git("checkout", "-q", "main")
+
+	root := t.TempDir()
+	if err := os.Rename(r.dir, filepath.Join(root, "test")); err != nil {
+		t.Fatal(err)
+	}
+
+	if rep := (&Git{Dir: root, Binary: r.bin}).Report(t.Context()); rep.Branch != "" {
+		t.Fatalf("a repository one level down answered %+v; its branch is no checkout's", rep)
+	}
+}
+
 func TestARepositoryWhoseWorkIsOnItsRemoteIsSaved(t *testing.T) {
 	t.Parallel()
 

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -35,6 +36,16 @@ type fakeWorkspaces struct {
 	checkout    api.Checkout
 	checkoutErr error
 	checkouts   int
+	// branches are the checkout branches recorded, by workspace, in order.
+	branches []string
+}
+
+func (f *fakeWorkspaces) SetCheckoutBranch(_ context.Context, id, branch string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.branches = append(f.branches, id+" "+branch)
+
+	return nil
 }
 
 func (f *fakeWorkspaces) Checkout(context.Context, workspace.Workspace) (api.Checkout, error) {
@@ -76,7 +87,7 @@ func (f *fakeWorkspaces) Get(_ context.Context, id string) (workspace.Workspace,
 	return ws, nil
 }
 
-func (f *fakeWorkspaces) Create(_ context.Context, o api.WorkspaceOwner, repo, name, golden, ref string,
+func (f *fakeWorkspaces) Create(_ context.Context, o api.WorkspaceOwner, repo, name, golden, ref, resume string,
 ) (workspace.Workspace, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -86,6 +97,9 @@ func (f *fakeWorkspaces) Create(_ context.Context, o api.WorkspaceOwner, repo, n
 	created := o.Login + " " + repo + " " + name + " " + golden
 	if ref != "" {
 		created += " ref=" + ref
+	}
+	if resume != "" {
+		created += " resume=" + resume
 	}
 	f.created = append(f.created, created)
 	ws := workspace.Workspace{ID: wsID(9), OwnerID: o.ID, Owner: o.Login, Repository: repo, Name: name, Ref: ref,
@@ -336,13 +350,26 @@ func TestRequestsAreRecordedForThePerson(t *testing.T) {
 		t.Errorf("a create shows where it runs: %s", body)
 	}
 
+	// A RESUMED CONVERSATION MAY NAME NO REPOSITORY, its own workspace's being the one
+	// (#1037); the backend is asked with the conversation.
+	const conversation = "0f8a3a3e-5c1d-4b7e-9a51-2e6b0c4d9f10"
+
+	code, body = send(t, a, me, http.MethodPost, "/api/v1/workspaces", "/api/v1/workspaces",
+		`{"name":"resumed","resume":"`+conversation+`"}`)
+	if code != http.StatusAccepted || len(ws.created) != 2 ||
+		ws.created[1] != "octocat  resumed  resume="+conversation {
+		t.Fatalf("a resume naming no repository: %d %s, backend asked %v", code, body, ws.created)
+	}
+
 	for _, bad := range []string{`{"repository":"acme/api","name":"Not A Label"}`, `{"repository":"api","name":"x"}`,
-		`{"repository":"acme/api","name":"x","golden":"nope"}`, `{"repository":"acme/api","name":"x","extra":1}`} {
+		`{"repository":"acme/api","name":"x","golden":"nope"}`, `{"repository":"acme/api","name":"x","extra":1}`,
+		`{"name":"x"}`, `{"name":"x","resume":"` + strings.ToUpper(conversation) + `"}`,
+		`{"repository":"api","name":"x","resume":"` + conversation + `"}`} {
 		if code, _ := send(t, a, me, http.MethodPost, "/api/v1/workspaces", "/api/v1/workspaces", bad); code != http.StatusBadRequest {
 			t.Errorf("%s: %d", bad, code)
 		}
 	}
-	if len(ws.created) != 1 {
+	if len(ws.created) != 2 {
 		t.Errorf("refused creates reached the backend: %v", ws.created)
 	}
 
@@ -458,8 +485,11 @@ func TestARemovalWaitsOnTheCheckoutUnlessDiscarded(t *testing.T) {
 			if wantRequests := tc.status == http.StatusAccepted; (len(ws.requests) == 1) != wantRequests {
 				t.Errorf("requests recorded: %v", ws.requests)
 			}
-			if tc.discard && ws.checkouts != 0 {
-				t.Errorf("a discarding removal read the checkout %d times", ws.checkouts)
+			// A DISCARD READS ONLY THE BRANCH, once and best effort (#1037): its failure is
+			// recorded as none claimed, and the removal is recorded whatever it said.
+			if tc.discard && (ws.checkouts > 1 || !slices.Equal(ws.branches, []string{wsID(1) + " "})) {
+				t.Errorf("a discarding removal read the checkout %d times and recorded branches %q",
+					ws.checkouts, ws.branches)
 			}
 		})
 	}

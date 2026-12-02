@@ -796,6 +796,16 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 		return nil
 	}
 
+	// A RESUMED CONVERSATION ONLY TO A PROCESS THAT CAN BE TOLD (#1037): one a version
+	// behind starts its agent on a conversation of its own, the end of the one resumed, so
+	// a create that resumes one is ended there, saying why, before anything is minted for
+	// it. A suspended workspace's resume restores an agent already running, and asks none.
+	if ws.ConversationResumed && kind != nodeapi.CommandWorkspaceResume && target.Wire < nodeapi.VersionHomes {
+		return c.endStart(ctx, cmp, fmt.Errorf("workspace %s resumes a conversation, and its host %s speaks "+
+			"wire %d, older than %d, so its agent could not be told to resume it", ws.ID, cmp.Node, target.Wire,
+			nodeapi.VersionHomes))
+	}
+
 	deliveries, ready := c.startToken(ctx, ws, cmp, target)
 	if !ready {
 		return nil
@@ -845,6 +855,12 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 	// a version behind takes the start as it did.
 	if target.Wire >= nodeapi.VersionHomes {
 		body.Name = ws.Name
+	}
+
+	// ITS CONVERSATION (#1037), beside its name, which the node requires with it: begun
+	// under billet's id, or resumed.
+	if target.Wire >= nodeapi.VersionHomes && ws.Conversation != "" && ws.Name != "" {
+		body.AgentConversation, body.AgentResume = ws.Conversation, ws.ConversationResumed
 	}
 
 	// A CREATE'S CLONE (#1150), asked only of a process that carries one and only beside a

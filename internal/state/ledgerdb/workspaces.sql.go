@@ -192,36 +192,39 @@ const insertWorkspace = `-- name: InsertWorkspace :exec
 INSERT INTO workspaces
    (id, owner, organisation, repository, name, golden_id, volume, volume_holder, state,
     epoch, current_compute, forked_from, fork_view, branch, created_by, created_at, updated_at,
-    owner_id, organisation_id, repository_id, network, ref, clone_state)
+    owner_id, organisation_id, repository_id, network, ref, clone_state, conversation,
+    conversation_resumed)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8,
         $9, 0, $10, $11, $12, $13, $14,
         $15, $16, $17, $18, $19, $20, $21,
-        $22)
+        $22, $23, $24)
 `
 
 type InsertWorkspaceParams struct {
-	ID             string
-	Owner          string
-	Organisation   string
-	Repository     string
-	Name           string
-	GoldenID       string
-	Volume         string
-	VolumeHolder   string
-	State          string
-	CurrentCompute string
-	ForkedFrom     string
-	ForkView       string
-	Branch         string
-	CreatedBy      string
-	CreatedAt      string
-	UpdatedAt      string
-	OwnerID        int64
-	OrganisationID int64
-	RepositoryID   int64
-	Network        string
-	Ref            string
-	CloneState     string
+	ID                  string
+	Owner               string
+	Organisation        string
+	Repository          string
+	Name                string
+	GoldenID            string
+	Volume              string
+	VolumeHolder        string
+	State               string
+	CurrentCompute      string
+	ForkedFrom          string
+	ForkView            string
+	Branch              string
+	CreatedBy           string
+	CreatedAt           string
+	UpdatedAt           string
+	OwnerID             int64
+	OrganisationID      int64
+	RepositoryID        int64
+	Network             string
+	Ref                 string
+	CloneState          string
+	Conversation        string
+	ConversationResumed int64
 }
 
 // Workspaces, their compute leases, generations and views (migration 86, ADR-017).
@@ -253,6 +256,8 @@ func (q *Queries) InsertWorkspace(ctx context.Context, arg InsertWorkspaceParams
 		arg.Network,
 		arg.Ref,
 		arg.CloneState,
+		arg.Conversation,
+		arg.ConversationResumed,
 	)
 	return err
 }
@@ -625,7 +630,8 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
        epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
        updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
-       secrets_refusal, request_guarded, removal_refusal, ref, clone_state, clone_refusal
+       secrets_refusal, request_guarded, removal_refusal, ref, clone_state, clone_refusal,
+       conversation, conversation_resumed, checkout_branch
   FROM workspaces
  WHERE state NOT IN ('destroyed', 'failed')
  ORDER BY created_at, id
@@ -678,6 +684,9 @@ func (q *Queries) ListOpenWorkspaces(ctx context.Context) ([]Workspace, error) {
 			&i.Ref,
 			&i.CloneState,
 			&i.CloneRefusal,
+			&i.Conversation,
+			&i.ConversationResumed,
+			&i.CheckoutBranch,
 		); err != nil {
 			return nil, err
 		}
@@ -929,7 +938,8 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
        epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
        updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
-       secrets_refusal, request_guarded, removal_refusal, ref, clone_state, clone_refusal
+       secrets_refusal, request_guarded, removal_refusal, ref, clone_state, clone_refusal,
+       conversation, conversation_resumed, checkout_branch
   FROM workspaces
  WHERE (CAST($1 AS BIGINT) = 1 OR state NOT IN ('destroyed', 'failed'))
  ORDER BY created_at DESC, id
@@ -988,6 +998,93 @@ func (q *Queries) ListWorkspaces(ctx context.Context, arg ListWorkspacesParams) 
 			&i.Ref,
 			&i.CloneState,
 			&i.CloneRefusal,
+			&i.Conversation,
+			&i.ConversationResumed,
+			&i.CheckoutBranch,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listWorkspacesOfConversation = `-- name: ListWorkspacesOfConversation :many
+SELECT id, owner, organisation, repository, name, golden_id, volume, volume_holder, state,
+       epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
+       branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
+       updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
+       secrets_refusal, request_guarded, removal_refusal, ref, clone_state, clone_refusal,
+       conversation, conversation_resumed, checkout_branch
+  FROM workspaces
+ WHERE owner_id = $1 AND owner_id > 0 AND conversation = $2 AND conversation <> ''
+ ORDER BY created_at DESC, id
+ LIMIT 64
+`
+
+type ListWorkspacesOfConversationParams struct {
+	OwnerID      int64
+	Conversation string
+}
+
+// One person's workspaces that were started on a conversation, by GitHub's id for them,
+// newest first (#1037): which of their workspaces holds it, and what the newest said of
+// its repository and branch. Nobody's id is 0, so a row from before the ids were
+// recorded is nobody's.
+func (q *Queries) ListWorkspacesOfConversation(ctx context.Context, arg ListWorkspacesOfConversationParams) ([]Workspace, error) {
+	rows, err := q.db.QueryContext(ctx, listWorkspacesOfConversation, arg.OwnerID, arg.Conversation)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []Workspace
+	for rows.Next() {
+		var i Workspace
+		if err := rows.Scan(
+			&i.ID,
+			&i.Owner,
+			&i.Organisation,
+			&i.Repository,
+			&i.Name,
+			&i.GoldenID,
+			&i.Volume,
+			&i.VolumeHolder,
+			&i.State,
+			&i.Epoch,
+			&i.CurrentCompute,
+			&i.Request,
+			&i.RequestedBy,
+			&i.RequestedAt,
+			&i.ForkedFrom,
+			&i.ForkView,
+			&i.Branch,
+			&i.Recovery,
+			&i.LastActivityAt,
+			&i.IdleWarnedAt,
+			&i.CreatedBy,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.DestroyedAt,
+			&i.OwnerID,
+			&i.OrganisationID,
+			&i.RepositoryID,
+			&i.Network,
+			&i.TokenRefusal,
+			&i.SecretsRefusal,
+			&i.RequestGuarded,
+			&i.RemovalRefusal,
+			&i.Ref,
+			&i.CloneState,
+			&i.CloneRefusal,
+			&i.Conversation,
+			&i.ConversationResumed,
+			&i.CheckoutBranch,
 		); err != nil {
 			return nil, err
 		}
@@ -1007,7 +1104,8 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
        epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
        updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
-       secrets_refusal, request_guarded, removal_refusal, ref, clone_state, clone_refusal
+       secrets_refusal, request_guarded, removal_refusal, ref, clone_state, clone_refusal,
+       conversation, conversation_resumed, checkout_branch
   FROM workspaces
  WHERE owner_id = $1 AND owner_id > 0
    AND (CAST($2 AS BIGINT) = 1 OR state NOT IN ('destroyed', 'failed'))
@@ -1069,6 +1167,9 @@ func (q *Queries) ListWorkspacesOfOwner(ctx context.Context, arg ListWorkspacesO
 			&i.Ref,
 			&i.CloneState,
 			&i.CloneRefusal,
+			&i.Conversation,
+			&i.ConversationResumed,
+			&i.CheckoutBranch,
 		); err != nil {
 			return nil, err
 		}
@@ -1146,7 +1247,8 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
        epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
        updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
-       secrets_refusal, request_guarded, removal_refusal, ref, clone_state, clone_refusal
+       secrets_refusal, request_guarded, removal_refusal, ref, clone_state, clone_refusal,
+       conversation, conversation_resumed, checkout_branch
   FROM workspaces WHERE id = $1
 `
 
@@ -1189,6 +1291,9 @@ func (q *Queries) ReadWorkspace(ctx context.Context, id string) (Workspace, erro
 		&i.Ref,
 		&i.CloneState,
 		&i.CloneRefusal,
+		&i.Conversation,
+		&i.ConversationResumed,
+		&i.CheckoutBranch,
 	)
 	return i, err
 }
@@ -1418,6 +1523,27 @@ func (q *Queries) RequestWorkspace(ctx context.Context, arg RequestWorkspacePara
 		arg.RequestGuarded,
 		arg.ID,
 	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const setWorkspaceCheckoutBranch = `-- name: SetWorkspaceCheckoutBranch :execrows
+UPDATE workspaces SET checkout_branch = $1
+ WHERE id = $2 AND checkout_branch <> $1
+`
+
+type SetWorkspaceCheckoutBranchParams struct {
+	CheckoutBranch string
+	ID             string
+}
+
+// The branch a workspace's guest said its checkout is on (#1037), or empty for none
+// claimed: THE GUEST'S CLAIM, which the caller held to the ref grammar. An observation,
+// as a refusal is: it moves no epoch, and it is written only when it changes.
+func (q *Queries) SetWorkspaceCheckoutBranch(ctx context.Context, arg SetWorkspaceCheckoutBranchParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, setWorkspaceCheckoutBranch, arg.CheckoutBranch, arg.ID)
 	if err != nil {
 		return 0, err
 	}

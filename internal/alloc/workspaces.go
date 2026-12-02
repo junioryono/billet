@@ -120,7 +120,17 @@ type CreateRequest struct {
 	// branch, which the caller held to the guest's grammar (#1150). A create is recorded
 	// with its clone pending; a fork clones nothing, and names no ref.
 	Ref string
+	// Conversation is the conversation the workspace's agent is started on (#1037), a
+	// lower-case UUID: a new one the caller made, or, where ConversationResumed, one of
+	// the owner's earlier workspaces held, which no open workspace of theirs may still
+	// hold. Empty is a new one, made in the create's transaction.
+	Conversation        string
+	ConversationResumed bool
 }
+
+// ErrConversationHeld is a create that resumes a conversation one of its owner's
+// workspaces may still have an agent on (#1037).
+var ErrConversationHeld = errors.New("alloc: the conversation is held by a workspace that is not removed")
 
 // CreateWorkspace places and charges a workspace's first compute and records the
 // workspace, in one transaction: a workspace exists from the moment its compute is
@@ -152,6 +162,12 @@ func (a *Allocator) CreateWorkspace(ctx context.Context, req CreateRequest) (wor
 
 	if err := req.Network.Check(); err != nil {
 		return workspace.Workspace{}, workspace.Compute{}, fmt.Errorf("%w: %w", ErrWorkspaceRefused, err)
+	}
+
+	if req.Conversation != "" || req.ConversationResumed {
+		if err := workspace.CheckConversation(req.Conversation); err != nil {
+			return workspace.Workspace{}, workspace.Compute{}, fmt.Errorf("%w: %w", ErrWorkspaceRefused, err)
+		}
 	}
 
 	var ws workspace.Workspace
@@ -235,6 +251,21 @@ func (a *Allocator) createWorkspaceTx(ctx context.Context, tx *sql.Tx, req Creat
 			}
 		}
 
+		// EVERY WORKSPACE'S AGENT STARTS ON A CONVERSATION OF BILLET'S CHOOSING (#1037): a
+		// new one unless the caller resumes one, so a fork never shares its source's.
+		if req.Conversation == "" {
+			if req.Conversation, err = workspace.NewConversation(); err != nil {
+				return err
+			}
+		}
+
+		// ONE OPEN WORKSPACE OF AN OWNER HOLDS A CONVERSATION, decided in the transaction
+		// that records the new one, so two creates cannot both take it; the index
+		// migration 107 made refuses whatever this check could miss.
+		if err := conversationFreeTx(ctx, q, req.OwnerID, req.Conversation); err != nil {
+			return err
+		}
+
 		matching, err := goldenFingerprintHosts(ctx, q, golden)
 		if err != nil {
 			return err
@@ -293,6 +324,7 @@ func (a *Allocator) createWorkspaceTx(ctx context.Context, tx *sql.Tx, req Creat
 			VolumeHolder: computeID, State: workspace.StateCreating, CurrentCompute: computeID,
 			ForkedFrom: req.ForkedFrom, ForkView: req.View, Branch: req.Branch,
 			CreatedBy: req.CreatedBy, CreatedAt: now, UpdatedAt: now, Ref: req.Ref,
+			Conversation: req.Conversation, ConversationResumed: req.ConversationResumed,
 		}
 
 		// A CREATE'S CHECKOUT IS CLONED; A FORK'S IS ITS SOURCE'S COPY (#1150).
@@ -307,6 +339,7 @@ func (a *Allocator) createWorkspaceTx(ctx context.Context, tx *sql.Tx, req Creat
 			ForkView: ws.ForkView, Branch: ws.Branch, CreatedBy: ws.CreatedBy, CreatedAt: now, UpdatedAt: now,
 			OwnerID: ws.OwnerID, OrganisationID: ws.OrganisationID, RepositoryID: ws.RepositoryID,
 			Network: ws.Network, Ref: ws.Ref, CloneState: string(ws.Clone),
+			Conversation: ws.Conversation, ConversationResumed: boolInt(ws.ConversationResumed),
 		}); err != nil {
 			return fmt.Errorf("alloc: record workspace %s: %w", ws.Name, err)
 		}
@@ -2350,7 +2383,73 @@ func workspaceFrom(r ledgerdb.Workspace) workspace.Workspace {
 		RemovalRefusal: workspace.RemovalRefusal(r.RemovalRefusal),
 		Ref:            r.Ref, Clone: workspace.CloneState(r.CloneState),
 		CloneRefusal: workspace.CloneRefusal(r.CloneRefusal),
+		Conversation: r.Conversation, ConversationResumed: r.ConversationResumed == 1,
+		CheckoutBranch: r.CheckoutBranch,
 	}
+}
+
+// conversationFreeTx refuses a conversation one of owner's workspaces may still have an
+// agent on: any but a destroyed or a failed one, whose computes are all proved gone.
+func conversationFreeTx(ctx context.Context, q state.ReadOps, owner int64, conversation string) error {
+	rows, err := q.ListWorkspacesOfConversation(ctx, ledgerdb.ListWorkspacesOfConversationParams{
+		OwnerID: owner, Conversation: conversation,
+	})
+	if err != nil {
+		return fmt.Errorf("alloc: read the workspaces of conversation %s: %w", conversation, err)
+	}
+
+	for _, row := range rows {
+		if held := workspaceFrom(row); held.HoldsConversation() {
+			return fmt.Errorf("%w: %w: workspace %s (%s) is %s; remove it first", ErrWorkspaceRefused,
+				ErrConversationHeld, held.Name, held.ID, held.State)
+		}
+	}
+
+	return nil
+}
+
+// WorkspacesOfConversation is owner's workspaces that were started on conversation,
+// newest first (#1037); another person's are never among them.
+func (a *Allocator) WorkspacesOfConversation(ctx context.Context, owner int64, conversation string) (
+	[]workspace.Workspace, error,
+) {
+	if owner <= 0 {
+		return nil, nil
+	}
+
+	var out []workspace.Workspace
+
+	err := a.db.View(ctx, func(tx querier) error {
+		rows, err := state.ReadQueries(tx).ListWorkspacesOfConversation(ctx, ledgerdb.ListWorkspacesOfConversationParams{
+			OwnerID: owner, Conversation: conversation,
+		})
+		if err != nil {
+			return fmt.Errorf("alloc: read the workspaces of conversation %s: %w", conversation, err)
+		}
+
+		for _, row := range rows {
+			out = append(out, workspaceFrom(row))
+		}
+
+		return nil
+	})
+
+	return out, err
+}
+
+// SetCheckoutBranch records the branch a workspace's guest said its checkout is on, or
+// none (#1037): the guest's claim, which the caller held to the ref grammar. An
+// observation: it moves no epoch.
+func (a *Allocator) SetCheckoutBranch(ctx context.Context, id, branch string) error {
+	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+		if _, err := state.WriteQueries(tx).SetWorkspaceCheckoutBranch(ctx, ledgerdb.SetWorkspaceCheckoutBranchParams{
+			ID: id, CheckoutBranch: branch,
+		}); err != nil {
+			return fmt.Errorf("alloc: record workspace %s's checkout branch: %w", id, err)
+		}
+
+		return nil
+	})
 }
 
 func computeFrom(r ledgerdb.WorkspaceCompute) workspace.Compute {

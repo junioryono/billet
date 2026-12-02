@@ -18,6 +18,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/junioryono/billet/internal/guestclone"
 )
 
 // Git reports a checkout through git, run as the checkout's owner and never as the
@@ -509,12 +511,38 @@ func (r *gitRun) report(ctx context.Context, exemptLostFound bool) (Report, erro
 		return Report{}, err
 	}
 
+	branch, err := r.branch(ctx)
+	if err != nil {
+		return Report{}, err
+	}
+
 	if uncommitted.count() == 0 && unpushed.count() == 0 {
-		return Report{State: Saved}, nil
+		return Report{State: Saved, Branch: branch}, nil
 	}
 
 	return Report{State: Unsaved, Uncommitted: uncommitted.names, UncommittedMore: uncommitted.more,
-		Unpushed: unpushed.names, UnpushedMore: unpushed.more}, nil
+		Unpushed: unpushed.names, UnpushedMore: unpushed.more, Branch: branch}, nil
+}
+
+// branch is the branch the checkout is on, by its short name, or empty when HEAD is
+// detached or names one git does not take (#1037): what a conversation this checkout's
+// agent held is resumed on by default, so a name the ref grammar refuses is none.
+func (r *gitRun) branch(ctx context.Context) (string, error) {
+	var name []byte
+
+	// ONE LINE, NO NUL: an unborn branch is still its name, and a detached HEAD nothing.
+	if err := r.records(ctx, false, func(rec []byte) {
+		name = append(name, rec...)
+	}, "branch", "--show-current"); err != nil {
+		return "", err
+	}
+
+	branch := strings.TrimSuffix(string(name), "\n")
+	if branch == "" || guestclone.CheckRef(branch) != nil || guestclone.IsCommit(branch) {
+		return "", nil
+	}
+
+	return branch, nil
 }
 
 // maxRemotes bounds the remotes one repository may name before it is unread, and

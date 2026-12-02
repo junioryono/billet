@@ -52,9 +52,11 @@ type Workspaces interface {
 	Get(ctx context.Context, id string) (workspace.Workspace, error)
 	// Create records a workspace of repository for owner, from golden or, empty,
 	// the newest published golden of the repository, once the owner is proved able
-	// to write to it, its checkout cloned at ref, empty for the default branch.
-	Create(ctx context.Context, owner WorkspaceOwner, repository, name, golden, ref string) (workspace.Workspace,
-		error)
+	// to write to it, its checkout cloned at ref, empty for the default branch. With
+	// resume, its agent resumes that conversation of the owner's (#1037), and an empty
+	// repository or ref is the one the conversation's workspace held.
+	Create(ctx context.Context, owner WorkspaceOwner, repository, name, golden, ref, resume string) (
+		workspace.Workspace, error)
 	// Fork records a fork of the source for its owner, once proved.
 	Fork(ctx context.Context, owner WorkspaceOwner, sourceID, name, branch string) (workspace.Workspace, error)
 	// Resume records a resume, once the owner is proved.
@@ -69,6 +71,9 @@ type Workspaces interface {
 	// its guest reports it; an error is could-not-tell, a *CheckoutUnread one that
 	// says why.
 	Checkout(ctx context.Context, ws workspace.Workspace) (Checkout, error)
+	// SetCheckoutBranch records the branch its guest said the checkout is on, empty for
+	// none claimed (#1037).
+	SetCheckoutBranch(ctx context.Context, id, branch string) error
 }
 
 // Checkout is the work a workspace's checkout holds that is nowhere else: changes
@@ -79,7 +84,14 @@ type Checkout struct {
 	UncommittedMore int
 	Unpushed        []string
 	UnpushedMore    int
+	// Branch is the branch the guest says the checkout is on, empty for none: its claim,
+	// which the reader held to the ref grammar (#1037).
+	Branch string
 }
+
+// branchReadBound bounds the read of a discarded workspace's branch, which decides
+// nothing about the removal and is never waited on past it (#1037).
+const branchReadBound = 2 * time.Second
 
 // CheckoutUnread is a checkout whose contents could not be read, and why, in billet's
 // words: never the guest's.
@@ -281,8 +293,13 @@ func (o *WorkspaceOps) Create(ctx context.Context, g *webauth.Grant, req CreateW
 		return WorkspaceResponse{}, &Refusal{http.StatusBadRequest, CodeBadRequest,
 			"name is a lowercase DNS label of 1 to 63 letters, digits and inner hyphens"}
 	}
-	if owner, name, ok := strings.Cut(req.Repository, "/"); !ok || owner == "" || name == "" ||
-		strings.Contains(name, "/") || len(req.Repository) > 140 {
+	if req.Resume != "" && workspace.CheckConversation(req.Resume) != nil {
+		return WorkspaceResponse{}, &Refusal{http.StatusBadRequest, CodeBadRequest,
+			"resume is a conversation's id, a UUID in lower case"}
+	}
+	// A RESUMED CONVERSATION MAY NAME NO REPOSITORY: its own workspace's is the one.
+	if owner, name, ok := strings.Cut(req.Repository, "/"); (req.Resume == "" || req.Repository != "") &&
+		(!ok || owner == "" || name == "" || strings.Contains(name, "/") || len(req.Repository) > 140) {
 		return WorkspaceResponse{}, &Refusal{http.StatusBadRequest, CodeBadRequest,
 			"repository is owner/name"}
 	}
@@ -291,7 +308,7 @@ func (o *WorkspaceOps) Create(ctx context.Context, g *webauth.Grant, req CreateW
 			"ref is a branch, a tag or a whole commit, as git names one, of at most 255 printable characters"}
 	}
 
-	ws, err := o.ws.Create(ctx, owner, req.Repository, req.Name, req.Golden, req.Ref)
+	ws, err := o.ws.Create(ctx, owner, req.Repository, req.Name, req.Golden, req.Ref, req.Resume)
 	if err != nil {
 		return WorkspaceResponse{}, asRefusal(err)
 	}
@@ -372,6 +389,8 @@ func (o *WorkspaceOps) Remove(ctx context.Context, g *webauth.Grant, id string, 
 		if refused := o.unsaved(ctx, &ws); refused != nil {
 			return WorkspaceResponse{}, refused
 		}
+	} else {
+		o.claimBranch(ctx, &ws)
 	}
 
 	if err := o.ws.Remove(ctx, id, owner.Login, !discard); err != nil {
@@ -406,6 +425,10 @@ func (o *WorkspaceOps) unsaved(ctx context.Context, ws *workspace.Workspace) *Re
 			ws.ID + "'s checkout holds work that is nowhere else could not be read" + why + ", so it was not " +
 			"removed: remove it with discard to lose whatever it holds, or suspend it to keep everything"}
 	}
+	// WHAT BRANCH IT CLAIMS IS RECORDED WHATEVER IT HOLDS, for a create that resumes its
+	// conversation (#1037); a record that fails decides nothing here.
+	_ = o.ws.SetCheckoutBranch(ctx, ws.ID, c.Branch)
+
 	if len(c.Uncommitted)+c.UncommittedMore == 0 && len(c.Unpushed)+c.UnpushedMore == 0 {
 		return nil
 	}
@@ -421,6 +444,26 @@ func (o *WorkspaceOps) unsaved(ctx context.Context, ws *workspace.Workspace) *Re
 
 	return &Refusal{Status: http.StatusConflict, Code: CodeConflict, Message: words + " Push or commit it, " +
 		"remove the workspace with discard to lose it, or suspend it to keep everything"}
+}
+
+// claimBranch records the branch a running workspace's guest says its checkout is on, as
+// its removal with discard is recorded (#1037): asked once, bounded, and never a reason
+// to refuse or hold the removal. Anything but an answer is recorded as no branch claimed.
+func (o *WorkspaceOps) claimBranch(ctx context.Context, ws *workspace.Workspace) {
+	if ws.State != workspace.StateRunning {
+		return
+	}
+
+	readCtx, cancel := context.WithTimeout(ctx, branchReadBound)
+	c, err := o.ws.Checkout(readCtx, *ws)
+
+	cancel()
+
+	if err != nil {
+		c.Branch = ""
+	}
+
+	_ = o.ws.SetCheckoutBranch(ctx, ws.ID, c.Branch)
 }
 
 // named is some of a guest's names, each quoted and bounded, and how many more: those
@@ -487,7 +530,9 @@ func workspaceResponse(ws *workspace.Workspace) WorkspaceResponse {
 		RemovalRefusal: ws.RemovalRefusal.Describe(), RemovalGuarded: ws.GuardedRemoval(),
 		Ref: ws.Ref, Clone: string(ws.Clone),
 		CloneRefusal: ws.CloneRefusal.Describe(ws.Repository, ws.Ref, ws.GoldenID),
-		CreatedAt:    stamp(ws.CreatedAt), UpdatedAt: stamp(ws.UpdatedAt), DestroyedAt: stamp(ws.DestroyedAt)}
+		Conversation: ws.Conversation, ConversationResumed: ws.ConversationResumed,
+		CheckoutBranch: ws.CheckoutBranch,
+		CreatedAt:      stamp(ws.CreatedAt), UpdatedAt: stamp(ws.UpdatedAt), DestroyedAt: stamp(ws.DestroyedAt)}
 }
 
 // stamp is a ledger time as RFC 3339 in UTC, or as the ledger wrote it when it does

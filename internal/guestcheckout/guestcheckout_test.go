@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -21,9 +22,11 @@ func TestAReportThisPackageWritesReadsBack(t *testing.T) {
 	t.Parallel()
 
 	for name, rep := range map[string]Report{
-		"saved":   {State: Saved},
-		"unsaved": {State: Unsaved, Uncommitted: []string{"a <b> & \"c\""}, UnpushedMore: 3},
-		"unread":  {State: Unread, Why: WhyFreeze},
+		"saved":               {State: Saved},
+		"unsaved":             {State: Unsaved, Uncommitted: []string{"a <b> & \"c\""}, UnpushedMore: 3},
+		"on a branch":         {State: Saved, Branch: "feature/x"},
+		"unsaved on a branch": {State: Unsaved, Uncommitted: []string{"a"}, Branch: "main"},
+		"unread":              {State: Unread, Why: WhyFreeze},
 		"full": {State: Unsaved, Uncommitted: repeat(strings.Repeat("\\", MaxName), MaxNamed),
 			Unpushed: repeat(strings.Repeat("\"", MaxName), MaxNamed), UncommittedMore: 1 << 20},
 	} {
@@ -40,6 +43,42 @@ func TestAReportThisPackageWritesReadsBack(t *testing.T) {
 		if !reflect.DeepEqual(got, rep) {
 			t.Fatalf("%s: read back %+v, want %+v", name, got, rep)
 		}
+	}
+}
+
+// A READER OLDER THAN THE BRANCH SAYS IT COULD NOT TELL, NEVER A WRONG ANSWER (#1037):
+// a guest image newer than its plane or its node names a member the older reader's
+// strict decoder refuses, and refused is could-not-tell, which holds a removal; and a
+// report from a guest older than the branch reads as one claiming none.
+func TestAReaderOlderThanTheBranchCannotTellAndAnOlderReportClaimsNone(t *testing.T) {
+	t.Parallel()
+
+	line, err := Encode(Report{State: Saved, Branch: "main"})
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+
+	// THE READER AS IT WAS BEFORE: the same strict decoder, without the member.
+	type before struct {
+		State           State    `json:"state"`
+		Uncommitted     []string `json:"uncommitted,omitempty"`
+		UncommittedMore int      `json:"uncommitted_more,omitempty"`
+		Unpushed        []string `json:"unpushed,omitempty"`
+		UnpushedMore    int      `json:"unpushed_more,omitempty"`
+		Why             string   `json:"why,omitempty"`
+	}
+
+	dec := json.NewDecoder(strings.NewReader(string(line)))
+	dec.DisallowUnknownFields()
+
+	var old before
+	if err := dec.Decode(&old); err == nil {
+		t.Fatalf("a reader without the branch read %+v from a report naming one; it must refuse it", old)
+	}
+
+	rep, err := ReadReport(strings.NewReader(`{"state":"saved"}` + "\n"))
+	if err != nil || rep.State != Saved || rep.Branch != "" {
+		t.Fatalf("a report from before the branch read %+v, %v; want saved, no branch claimed", rep, err)
 	}
 }
 
@@ -82,6 +121,12 @@ func TestAnAnswerThisPackageWouldNotWriteIsRefused(t *testing.T) {
 		"a null member":            `{"state":"saved","uncommitted_more":null}`,
 		"a member in another case": `{"State":"saved"}`,
 		"a count past the bound":   `{"state":"unsaved","uncommitted_more":1073741825}`,
+		// A BRANCH ONLY OF A CHECKOUT READ, AND ONLY ONE GIT WOULD NAME (#1037).
+		"a branch of an unread one": `{"state":"unread","why":"git","branch":"main"}`,
+		"a branch git would refuse": `{"state":"saved","branch":"` + secret + `..x"}`,
+		"a branch like an option":   `{"state":"saved","branch":"-` + secret + `"}`,
+		"a branch that is a commit": `{"state":"saved","branch":"` + strings.Repeat("a", 40) + `"}`,
+		"an empty branch named":     `{"state":"saved","branch":null}`,
 	} {
 		_, err := ReadReport(strings.NewReader(line + "\n"))
 		if !errors.Is(err, ErrMalformed) {

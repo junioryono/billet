@@ -273,6 +273,77 @@ type CreateRequest struct {
 	// Ref is the ref the workspace's checkout is cloned at (#1150): a branch, a tag or a
 	// whole commit, empty for the repository's default branch.
 	Ref string
+
+	// Resume is a conversation, by its id, that the new workspace's agent resumes rather
+	// than beginning a new one (#1037): one of the asker's own, which none of their open
+	// workspaces may still hold. Its repository and, unless Ref names one, its ref are the
+	// newest of their workspaces that held it; Repository, when given, must be the same.
+	Resume string
+}
+
+// ErrConversationUnknown is a create that resumes a conversation none of the asker's
+// workspaces held, naming no repository to resume it in.
+var ErrConversationUnknown = errors.New("workspacectl: none of your workspaces held that conversation")
+
+// ErrResumeNeedsRef is a create that resumes a conversation whose workspace's guest
+// claimed no branch, naming no ref of its own.
+var ErrResumeNeedsRef = errors.New("workspacectl: the conversation's workspace said its checkout was on no branch")
+
+// resumeFrom fills req's repository, organisation and ref from the newest of the
+// asker's workspaces that held req.Resume (#1037). Only the asker's, by GitHub's id for
+// them: another person's conversation is one none of theirs held. A conversation is
+// keyed by the checkout's path, which is its repository's, so it resumes only there; the
+// branch is its guest's claim, used only where the asker names no ref.
+func (c *Requests) resumeFrom(ctx context.Context, req *CreateRequest) error {
+	if err := workspace.CheckConversation(req.Resume); err != nil {
+		return fmt.Errorf("%w: %w", alloc.ErrWorkspaceRefused, err)
+	}
+
+	if req.OwnerID <= 0 {
+		return fmt.Errorf("%w: a conversation is resumed only by the person whose it is, and this create "+
+			"names nobody by GitHub's id", alloc.ErrWorkspaceRefused)
+	}
+
+	held, err := c.alloc.WorkspacesOfConversation(ctx, req.OwnerID, req.Resume)
+	if err != nil {
+		return err
+	}
+
+	if len(held) == 0 {
+		// NAMED BY THE PERSON, it may still be theirs (a conversation from before billet
+		// recorded one): their repository and ref, never a guess.
+		if req.Repository == "" || req.Ref == "" {
+			return fmt.Errorf("%w: %w; name the repository and the ref to resume it in", alloc.ErrWorkspaceRefused,
+				ErrConversationUnknown)
+		}
+
+		return nil
+	}
+
+	newest := held[0]
+
+	switch {
+	case req.Repository == "":
+		req.Repository = newest.Repository
+	case !strings.EqualFold(req.Repository, newest.Repository):
+		return fmt.Errorf("%w: the conversation was held in %s, and a conversation resumes only in its own "+
+			"repository's checkout", alloc.ErrWorkspaceRefused, newest.Repository)
+	}
+
+	if req.Organisation == "" {
+		req.Organisation = newest.Organisation
+	}
+
+	if req.Ref == "" {
+		if newest.CheckoutBranch == "" {
+			return fmt.Errorf("%w: %w (workspace %s); name the branch to resume it on", alloc.ErrWorkspaceRefused,
+				ErrResumeNeedsRef, newest.Name)
+		}
+
+		req.Ref = newest.CheckoutBranch
+	}
+
+	return nil
 }
 
 // configuredNetwork is server.workspaces.network as a workspace's: the most any
@@ -356,6 +427,14 @@ func (c *Requests) Create(ctx context.Context, req CreateRequest) (workspace.Wor
 		return workspace.Workspace{}, fmt.Errorf("%w: %w", alloc.ErrWorkspaceRefused, ErrNoWriteProof)
 	}
 
+	// A RESUMED CONVERSATION'S REPOSITORY AND REF FIRST, from the ledger alone, so what
+	// is proved below is the repository the conversation is resumed in.
+	if req.Resume != "" {
+		if err := c.resumeFrom(ctx, &req); err != nil {
+			return workspace.Workspace{}, err
+		}
+	}
+
 	// THE SHAPE FIRST, so a request GitHub could not name is refused before GitHub is
 	// asked about it, and so is a network the configuration does not allow.
 	if err := workspace.CheckOwner(req.Owner, req.Organisation, req.Repository); err != nil {
@@ -402,6 +481,7 @@ func (c *Requests) Create(ctx context.Context, req CreateRequest) (workspace.Wor
 		Owner: req.Owner, Organisation: req.Organisation, OwnerID: proved.User, OrganisationID: proved.Organisation,
 		Repository: req.Repository, RepositoryID: proved.Repository, Name: req.Name, GoldenID: req.GoldenID,
 		CreatedBy: req.By, MaxPerOwner: c.cfg.MaxPerOwner, Network: network, Ref: req.Ref,
+		Conversation: req.Resume, ConversationResumed: req.Resume != "",
 	})
 
 	return ws, err

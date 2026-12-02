@@ -158,19 +158,27 @@ func create(ctx context.Context, env cli.Env, args []string) error {
 	fs := cli.NewFlagSet("billet ws new", env.Stdout)
 	c := addCommon(fs)
 	addWait(fs, &c)
-	repository := fs.String("repository", "", "the repository, owner/name (required)")
+	repository := fs.String("repository", "", "the repository, owner/name (required, but with --resume, where "+
+		"absent is the conversation's own workspace's)")
 	name := fs.String("name", "", "the workspace's name, a lowercase DNS label (required)")
 	golden := fs.String("golden", "", "the golden to start from; absent, the newest of the repository")
 	ref := fs.String("ref", "", "the branch, tag or whole commit the checkout is cloned at; absent, the "+
-		"repository's default branch")
+		"repository's default branch, or with --resume the branch the conversation's workspace said it was on")
+	resume := fs.String("resume", "", "a conversation of yours, by its id, that the new workspace's agent "+
+		"resumes: one a removed workspace of yours held (billet ws show names it)")
 
 	if err := cli.Parse(fs, args); err != nil {
 		return err
 	}
 
-	if *repository == "" || *name == "" {
+	if (*repository == "" && *resume == "") || *name == "" {
 		return errors.New("usage: billet ws new --repository OWNER/NAME --name NAME [--golden ID] [--ref REF] " +
+			"[--wait], or billet ws new --resume CONVERSATION --name NAME [--repository OWNER/NAME] [--ref REF] " +
 			"[--wait]")
+	}
+
+	if *resume != "" && workspace.CheckConversation(*resume) != nil {
+		return errors.New("--resume is a conversation's id, a UUID in lower case")
 	}
 
 	cl, err := signedIn(ctx, env, *c.server)
@@ -180,11 +188,14 @@ func create(ctx context.Context, env cli.Env, args []string) error {
 
 	var ws apiwire.WorkspaceResponse
 	if err := cl.do(ctx, http.MethodPost, "/api/v1/workspaces",
-		apiwire.CreateWorkspaceRequest{Repository: *repository, Name: *name, Golden: *golden, Ref: *ref},
+		apiwire.CreateWorkspaceRequest{Repository: *repository, Name: *name, Golden: *golden, Ref: *ref,
+			Resume: *resume},
 		&ws); err != nil {
 		return err
 	}
-	if workspace.CheckID(ws.ID) != nil || ws.Name != *name || !strings.EqualFold(ws.Repository, *repository) {
+	if workspace.CheckID(ws.ID) != nil || ws.Name != *name ||
+		(*repository != "" && !strings.EqualFold(ws.Repository, *repository)) ||
+		(*resume != "" && (ws.Conversation != *resume || !ws.ConversationResumed)) {
 		return errors.New("the control plane's answer is not the workspace asked for; whether it was recorded is " +
 			"not known")
 	}
@@ -422,6 +433,18 @@ func printWorkspace(out io.Writer, ws apiwire.WorkspaceResponse, asJSON bool) er
 
 	if ws.RemovalRefusal != "" {
 		fmt.Fprintf(out, "  removal:     %s\n", ws.RemovalRefusal)
+	}
+	if ws.Conversation != "" {
+		verb := "begin"
+		if ws.ConversationResumed {
+			verb = "resume"
+		}
+
+		fmt.Fprintf(out, "  conversation: %s (its agent was asked to %s it; billet ws new --resume takes this id)\n",
+			ws.Conversation, verb)
+	}
+	if ws.CheckoutBranch != "" {
+		fmt.Fprintf(out, "  branch:      %q, as its guest last said\n", ws.CheckoutBranch)
 	}
 	if ws.ForkedFrom != "" {
 		fmt.Fprintf(out, "  forked from: %s, on branch %s\n", ws.ForkedFrom, ws.Branch)
