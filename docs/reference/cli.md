@@ -100,13 +100,15 @@ Print the IAM policy this config's node role needs, derived from the config: cac
 | `--account-wide` | scope by tag presence instead of deployment id; only safe for a single deployment per account |
 | `--role-arn`, `--kms-key-arn` | the profile's role for `PassRole` scoping; the full key ARN when the configured key is a bare id or alias |
 
-### `billet init homes --backend cephfs|efs [--terraform-output FILE]`
+### `billet init homes --backend cephfs|efs [--fs VOLUME --group GROUP [--keyring-path FILE]] [--terraform-output FILE]`
 
-Print the `homes:` block for where workspace owners' credential homes live, to put under `server.workspaces` in `billet.yaml` (it writes nothing). `efs` is filled from the outputs of billet's Terraform module applied with `enable_homes = true` (`homes_file_system_id`, `homes_region`, `homes_client_role_arn`), so no id is copied by hand, and checked as `billet.yaml` is before it is printed; an apply with the homes off, or a root that composes none, is refused, saying which. See [EFS homes](../deploying/efs-homes.md).
+Print the `homes:` block for where workspace owners' credential homes live, to put under `server.workspaces` in `billet.yaml` (it writes nothing). `cephfs` names the volume and group the control plane provisions every home in, with the identity and size `billet.yaml` would default to written out ([Credential homes](../operating/credential-homes.md)). `efs` is filled from the outputs of billet's Terraform module applied with `enable_homes = true` (`homes_file_system_id`, `homes_region`, `homes_client_role_arn`), so no id is copied by hand, and checked as `billet.yaml` is before it is printed; an apply with the homes off, or a root that composes none, is refused, saying which. See [EFS homes](../deploying/efs-homes.md).
 
 | Flag | Meaning |
 |---|---|
-| `--backend` | `cephfs` (each workspace node's `node.ceph.homes`) or `efs` (one EFS file system the control plane provisions) |
+| `--backend` | `cephfs` (one CephFS volume the control plane provisions) or `efs` (one EFS file system the control plane provisions) |
+| `--fs`, `--group` | `cephfs`: the volume and the subvolume group, required; refused for `efs` |
+| `--keyring-path <file>` | `cephfs`: the provisioning identity's keyring on the control plane's host; absent, Ceph's search path |
 | `--terraform-output <file>` | `efs`: the file `terraform output -json` wrote after the apply; refused for `cephfs` |
 
 ### `billet migrate workflows [--path DIR] [--repo OWNER/NAME] [--map LABEL=TIER]... [--rightsize FILE] [--public] [--write] [--open-pr]`

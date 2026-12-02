@@ -194,6 +194,28 @@ func TestACephFSHomesBlockBilletCannotUseIsRefused(t *testing.T) {
 	}
 }
 
+// THE SINGLE-HOST SHAPE LOADS WITH NO EXTRA STEP (#1157): one file whose server provisions
+// homes on cephfs and whose node, on the same machine, carries its guests to them, the
+// provisioning identity apart from the node's rbd identity by default.
+func TestASingleHostWithCephFSHomesLoads(t *testing.T) {
+	t.Parallel()
+
+	body := strings.Replace(withCephFSHomes(t, "", ""), cephBlock, homesBlock, 1)
+	if !strings.Contains(body, "public_network") {
+		t.Fatal("the node's ceph block was not given its homes, so this case patches nothing")
+	}
+
+	cfg, err := Load(writeConfig(t, body))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	server, node := cfg.Server.Workspaces.Homes.CephFS, cfg.Node.Ceph
+	if server == nil || node.Homes == nil || server.User == node.User || cfg.HomesBackend() != HomesCephFS {
+		t.Fatalf("the single-host shape loaded as server %+v, node %+v", server, node)
+	}
+}
+
 // A CEPHFS BLOCK BESIDE AN EFS BACKEND IS REFUSED, so a deployment never reads one
 // backend's block as the other's.
 func TestACephFSBlockBesideAnEFSBackendIsRefused(t *testing.T) {
