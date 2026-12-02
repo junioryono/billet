@@ -643,6 +643,17 @@ func (c *Requests) Fork(ctx context.Context, sourceID, name, branch, by string) 
 		return workspace.Workspace{}, err
 	}
 
+	// ITS BRANCH BY THE GRAMMAR ITS GUEST HOLDS IT TO (#1150), refused before anything is
+	// recorded: one the guest would refuse would leave a fork asked for ever.
+	effective := branch
+	if effective == "" {
+		effective = "billet/" + name
+	}
+
+	if err := guestclone.CheckBranch(effective); err != nil {
+		return workspace.Workspace{}, fmt.Errorf("%w: %w", alloc.ErrWorkspaceRefused, err)
+	}
+
 	// A FORK REACHES WHAT ITS SOURCE DOES, and only while the configuration still allows
 	// it: refused before GitHub is asked.
 	if _, err := c.withinConfigured(source.Network); err != nil {

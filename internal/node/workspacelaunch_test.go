@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -95,6 +96,20 @@ type forkingHost struct {
 	*launchingHost
 
 	calls *[]string
+	// refuse, when set, is what TakeView and ForkCheckout answer in place of errUnused.
+	refuse error
+	// store is the store this host says it is on.
+	store string
+}
+
+func (h forkingHost) StoreID(context.Context) (string, error) { return h.store, nil }
+
+func (h forkingHost) answer() error {
+	if h.refuse != nil {
+		return h.refuse
+	}
+
+	return errUnused
 }
 
 func (h forkingHost) record(method string) {
@@ -104,10 +119,10 @@ func (h forkingHost) record(method string) {
 	*h.calls = append(*h.calls, method)
 }
 
-func (h forkingHost) TakeView(context.Context, string, string) (string, error) {
+func (h forkingHost) TakeView(context.Context, string, string, string) (string, error) {
 	h.record("TakeView")
 
-	return "", errUnused
+	return "", h.answer()
 }
 
 func (h forkingHost) ReleaseView(context.Context, provider.CheckoutView) error {
@@ -119,7 +134,7 @@ func (h forkingHost) ReleaseView(context.Context, provider.CheckoutView) error {
 func (h forkingHost) ForkCheckout(context.Context, string, provider.CheckoutView, string) error {
 	h.record("ForkCheckout")
 
-	return errUnused
+	return h.answer()
 }
 
 func (h *launchingHost) DiscardWorkspace(context.Context, string, string, []string) error {
@@ -135,7 +150,7 @@ type suspendingHost struct {
 	resumed  int
 }
 
-func (h *suspendingHost) TakeView(context.Context, string, string) (string, error) {
+func (h *suspendingHost) TakeView(context.Context, string, string, string) (string, error) {
 	return "", errUnused
 }
 
@@ -873,6 +888,7 @@ func TestABackendThatForksIsAskedForksAndNoSuspend(t *testing.T) {
 	cmd := aLaunch()
 	cmd.Generation, cmd.View, cmd.ViewSnap, cmd.Branch = strings.Repeat("d", workspace.IDLength),
 		strings.Repeat("e", workspace.IDLength), "snap", "billet/fork"
+	cmd.ViewWorkspace = strings.Repeat("f", workspace.IDLength)
 	cmd.GenerationEvidence = &nodeapi.GenerationEvidence{}
 
 	for _, kind := range []nodeapi.CommandKind{nodeapi.CommandWorkspaceSuspend, nodeapi.CommandWorkspaceResume} {
@@ -903,5 +919,165 @@ func TestABackendThatForksIsAskedForksAndNoSuspend(t *testing.T) {
 
 	if want := []string{"TakeView", "ReleaseView", "ForkCheckout"}; !slices.Equal(calls, want) {
 		t.Errorf("the backend was asked %v, want %v", calls, want)
+	}
+}
+
+// aFork is a fork's command, naming its view whole.
+func aFork() nodeapi.WorkspaceCommand {
+	cmd := aLaunch()
+	cmd.View, cmd.ViewSnap, cmd.ViewWorkspace, cmd.Branch = strings.Repeat("e", workspace.IDLength), "view-snap",
+		strings.Repeat("f", workspace.IDLength), "billet/fork"
+	cmd.OwnerID = 4242
+
+	return cmd
+}
+
+func forkingRunner(t *testing.T, refuse error) (*Runner, forkingHost) {
+	t.Helper()
+
+	host := forkingHost{launchingHost: &launchingHost{fakeProvider: &fakeProvider{kind: config.ProviderFirecracker}},
+		calls: &[]string{}, refuse: refuse}
+	a, node := newAllocatorWithHost(t)
+
+	return New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, host, nil), host
+}
+
+// A FORK IS GIVEN ITS VIEW WITH ITS LAUNCH (#1150), so a backend whose guest copies the
+// view puts it before the guest before the guest is told its checkout; and every launch
+// carries its owner's GitHub id, which a view is stamped with. A create carries no view.
+func TestAForkIsGivenItsViewWithItsLaunch(t *testing.T) {
+	t.Parallel()
+
+	r, host := forkingRunner(t, nil)
+
+	r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceFork, aFork(), false)
+
+	create := aLaunch()
+	create.OwnerID = 4242
+	r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceLaunch, create, false)
+
+	specs := host.specs()
+	if len(specs) != 2 {
+		t.Fatalf("restored %d VMMs, want the fork's and the create's", len(specs))
+	}
+
+	want := provider.CheckoutFork{View: provider.CheckoutView{ID: strings.Repeat("e", workspace.IDLength),
+		Workspace: strings.Repeat("f", workspace.IDLength), Snap: "view-snap"}, Branch: "billet/fork"}
+	if fork := specs[0].Workspace.Fork; fork == nil || *fork != want || specs[0].Workspace.OwnerID != 4242 {
+		t.Errorf("the fork was launched with %+v and owner %d, want %+v and 4242", fork, specs[0].Workspace.OwnerID,
+			want)
+	}
+
+	if specs[1].Workspace.Fork != nil || specs[1].Workspace.OwnerID != 4242 {
+		t.Errorf("the create was launched with %+v and owner %d, want no view and 4242", specs[1].Workspace.Fork,
+			specs[1].Workspace.OwnerID)
+	}
+}
+
+// A FORK NAMING LESS THAN ITS WHOLE VIEW, OR A BRANCH GIT WOULD NOT TAKE, IS REFUSED BEFORE
+// ANYTHING IS RESTORED, and answered as nothing started.
+func TestAForkNamingLessThanItsViewIsRefusedBeforeAnythingIsRestored(t *testing.T) {
+	t.Parallel()
+
+	for name, spoil := range map[string]func(*nodeapi.WorkspaceCommand){
+		"no view":            func(c *nodeapi.WorkspaceCommand) { c.View = "" },
+		"no snapshot":        func(c *nodeapi.WorkspaceCommand) { c.ViewSnap = "" },
+		"no view workspace":  func(c *nodeapi.WorkspaceCommand) { c.ViewWorkspace = "" },
+		"no branch":          func(c *nodeapi.WorkspaceCommand) { c.Branch = "" },
+		"a branch git skips": func(c *nodeapi.WorkspaceCommand) { c.Branch = "--upload-pack=x" },
+		"a commit":           func(c *nodeapi.WorkspaceCommand) { c.Branch = strings.Repeat("a", 40) },
+	} {
+		r, host := forkingRunner(t, nil)
+
+		cmd := aFork()
+		spoil(&cmd)
+
+		res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceFork, cmd, false)
+		if res.OK || res.Workspace == nil || !res.Workspace.NotAttempted || !res.Workspace.NothingStarted {
+			t.Errorf("%s: answered %+v (%s), want refused with nothing started", name, res.Workspace, res.Error)
+		}
+
+		if specs := host.specs(); len(specs) != 0 {
+			t.Errorf("%s: restored %d VMMs before the fork was refused", name, len(specs))
+		}
+	}
+}
+
+// A VIEW OR A FORK THE BACKEND REFUSES FOR GOOD SAYS WHY, one word of the wire's closed
+// set, so the plane ends the fork; a reason outside the set is answered as a plain error,
+// asked again, and so is any other error.
+func TestAForkTheBackendRefusesForGoodSaysWhy(t *testing.T) {
+	t.Parallel()
+
+	for name, c := range map[string]struct {
+		refuse error
+		want   nodeapi.ForkRefusal
+	}{
+		"the guest's reason": {refuse: fmt.Errorf("copy: %w", &provider.ForkRefused{Reason: "view_unsafe"}),
+			want: "view_unsafe"},
+		"the host's reason":        {refuse: &provider.ForkRefused{Reason: "not_same_owner"}, want: "not_same_owner"},
+		"a reason outside the set": {refuse: &provider.ForkRefused{Reason: "whatever the guest said"}},
+		"any other error":          {refuse: errors.New("the guest did not answer")},
+	} {
+		for _, kind := range []nodeapi.CommandKind{nodeapi.CommandWorkspaceFork, nodeapi.CommandWorkspaceView} {
+			r, _ := forkingRunner(t, c.refuse)
+
+			res := r.WorkspaceCommand(t.Context(), kind, aFork(), false)
+			if res.OK || res.Workspace == nil || res.Workspace.ForkRefused != c.want {
+				t.Errorf("%s: a %s answered %+v (%s), want refused for %q", name, kind, res.Workspace, res.Error,
+					c.want)
+			}
+		}
+	}
+}
+
+// A VIEW IS TAKEN AND RELEASED ONLY IN THE STORE IT NAMES (#1150): a node on another store
+// asks its backend nothing and answers an error, so a release is never recorded on the word
+// of a store that does not hold the view.
+func TestAViewIsTakenAndReleasedOnlyInItsStore(t *testing.T) {
+	t.Parallel()
+
+	for _, kind := range []nodeapi.CommandKind{nodeapi.CommandWorkspaceView, nodeapi.CommandWorkspaceReleaseView} {
+		host := forkingHost{launchingHost: &launchingHost{fakeProvider: &fakeProvider{kind: config.ProviderFirecracker}},
+			calls: &[]string{}, store: "site-a"}
+		a, node := newAllocatorWithHost(t)
+		r := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, host, nil)
+
+		cmd := aFork()
+		cmd.Store = "site-b"
+
+		if res := r.WorkspaceCommand(t.Context(), kind, cmd, false); res.OK || !strings.Contains(res.Error, "site-b") {
+			t.Errorf("a %s for another store answered %+v (%s), want it refused", kind, res.Workspace, res.Error)
+		}
+
+		cmd.Store = "site-a"
+		r.WorkspaceCommand(t.Context(), kind, cmd, false)
+
+		host.mu.Lock()
+		calls := slices.Clone(*host.calls)
+		host.mu.Unlock()
+
+		if len(calls) != 1 {
+			t.Errorf("a %s asked the backend %v, want once, for its own store alone", kind, calls)
+		}
+	}
+}
+
+// ONLY A FORK'S START ANSWERS A REFUSAL: a create whose backend answers one says nothing of
+// a fork.
+func TestOnlyAForksStartAnswersAForkRefusal(t *testing.T) {
+	t.Parallel()
+
+	r, host := forkingRunner(t, nil)
+	host.launchErr = &provider.ForkRefused{Reason: "view_gone"}
+
+	res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceLaunch, aLaunch(), false)
+	if res.OK || res.Workspace == nil || res.Workspace.ForkRefused != "" {
+		t.Errorf("a create whose backend refused a fork answered %+v, want no fork's refusal", res.Workspace)
+	}
+
+	res = r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceFork, aFork(), false)
+	if res.OK || res.Workspace == nil || res.Workspace.ForkRefused != "view_gone" {
+		t.Errorf("a fork whose backend refused its view answered %+v, want view_gone", res.Workspace)
 	}
 }

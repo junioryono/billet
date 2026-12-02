@@ -40,6 +40,8 @@ type fakeCheckoutGuest struct {
 	ends []net.Conn
 	// paused, when set, says whether the guest's VMM is paused, which no dial reaches.
 	paused func() bool
+	// read is every byte the guest read, on every connection.
+	read []byte
 }
 
 // letGoNow closes the guest's end of every connection, as a guest letting go of its
@@ -151,6 +153,10 @@ type recordingStream struct {
 func (r *recordingStream) Read(p []byte) (int, error) {
 	n, err := r.Conn.Read(p)
 	r.line.Write(p[:n])
+
+	r.g.mu.Lock()
+	r.g.read = append(r.g.read, p[:n]...)
+	r.g.mu.Unlock()
 
 	if strings.Contains(r.line.String(), "\n") {
 		r.once.Do(func() {

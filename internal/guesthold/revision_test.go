@@ -91,3 +91,22 @@ func TestOnlyAGuestOfTheHomesRevisionMountsAHome(t *testing.T) {
 		}
 	}
 }
+
+// A FORK'S HOLD AND COPY ARE REVISION 5'S (#1150): a guest of the revision before holds
+// nothing for a view and copies nothing, so its node refuses rather than waits on it; this
+// billet's guest does both.
+func TestAGuestForksFromTheRevisionThatHoldsAndCopies(t *testing.T) {
+	t.Parallel()
+
+	if BarrierRevision < ForkRevision {
+		t.Fatalf("this billet's barrier is revision %d, below the fork's %d, which its guest runs", BarrierRevision,
+			ForkRevision)
+	}
+
+	for revision, forks := range map[int]bool{MinBarrierRevision: false, CloneRevision: false, HomesRevision: false,
+		ForkRevision: true, ForkRevision + 1: true} {
+		if ForksCheckout(revision) != forks {
+			t.Errorf("a guest of revision %d forks: %t, want %t", revision, ForksCheckout(revision), forks)
+		}
+	}
+}

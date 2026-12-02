@@ -69,6 +69,10 @@ type workspaceRecord struct {
 	// is given none.
 	WorkspaceID string `json:"workspace_id,omitempty"`
 	Repository  string `json:"repository,omitempty"`
+	// OwnerID is the owner's GitHub id, recorded by the host as it starts the VMM (#1150):
+	// every view of its checkout is stamped with it, and a fork is given only a view whose
+	// stamp is its own owner's. Zero on a record from before it, of which no view is taken.
+	OwnerID int64 `json:"owner_id,omitempty"`
 	// Home says the guest mounts an nfs home on its gateway, which its namespace admits
 	// once the fork is released (workspacenet.Binding.Home), and the node's tunnel serves
 	// there (#1178). Recorded by the launch that carries one, since a recovery reads the
@@ -246,6 +250,7 @@ func (p *Provider) workspaceRecordFor(res resources, network goldenNetwork, spec
 		Address: network.Address, MAC: network.MAC, Gateway: network.Gateway, GatewayMAC: network.GatewayMAC,
 		PreviewPorts: slices.Clone(spec.Workspace.PreviewPorts),
 		WorkspaceID:  spec.Workspace.WorkspaceID, Repository: spec.Workspace.Repository,
+		OwnerID: spec.Workspace.OwnerID,
 		Home: spec.Workspace.Deliveries.Home != nil &&
 			spec.Workspace.Deliveries.Home.Kind == agentauth.HomeKindNFS,
 	}

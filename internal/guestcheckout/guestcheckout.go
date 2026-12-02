@@ -5,12 +5,15 @@
 // ask.
 //
 // THE PROTOCOL IS ONE REQUEST AND ONE ANSWER ON VSOCK Port. The asker writes one line,
-// "report" or "freeze"; the guest answers one line, a Report as JSON. A report is read
-// and changes nothing. A freeze first holds every write to the checkout (FIFREEZE),
+// "report", "freeze" or "hold"; the guest answers one line, a Report as JSON. A report is
+// read and changes nothing. A freeze first holds every write to the checkout (FIFREEZE),
 // then reports, and keeps the checkout frozen until the connection closes or
 // FreezeBound passes, whichever is first: the node stops the workspace's VMM while it
 // holds the connection, so a clean answer and the destroy it allows see the same
-// checkout (#1062's review of #517).
+// checkout (#1062's review of #517). A hold holds every write whatever the checkout
+// holds, asks git nothing, and lets go as soon as the connection ends in any way or
+// FreezeBound passes: the node snapshots the checkout's volume for a fork's view while it
+// holds the connection, so the view is a checkout no write was halfway through (#1150).
 //
 // WHAT THE GUEST SAYS IS ITS GUEST'S CLAIM, labelled so wherever it is shown, bounded,
 // and decides nothing but that guest's own removal: an answer the asker cannot read, or
@@ -50,6 +53,10 @@ const (
 	// RequestFreeze holds every write to the checkout, then asks what it holds, and
 	// keeps it held until the connection closes or FreezeBound passes.
 	RequestFreeze = "freeze"
+	// RequestHold holds every write to the checkout and keeps it held, whatever the
+	// checkout holds, until the connection ends or FreezeBound passes (#1150): the hold a
+	// view of a checkout is taken under. It asks nothing of git, and is answered Held.
+	RequestHold = "hold"
 )
 
 // State is what a report says of the checkout.
@@ -62,6 +69,9 @@ const (
 	Unsaved State = "unsaved"
 	// Unread is one whose contents the guest could not tell, for a closed reason.
 	Unread State = "unread"
+	// Held is a hold's answer: every write to the checkout held, and nothing asked of what
+	// it holds.
+	Held State = "held"
 )
 
 // Why a checkout is unread: a closed set, so an asker names one without quoting the
@@ -195,6 +205,10 @@ func (r Report) Check() error {
 	case Unread:
 		if named || !whys[r.Why] {
 			return fmt.Errorf("%w: an unread checkout without one reason of the set", ErrMalformed)
+		}
+	case Held:
+		if named || r.Why != "" {
+			return fmt.Errorf("%w: a held checkout that names something", ErrMalformed)
 		}
 	default:
 		return fmt.Errorf("%w: a state outside the set", ErrMalformed)
@@ -366,7 +380,7 @@ func readLine(r io.ByteReader, limit int) ([]byte, error) {
 // READ A BYTE AT A TIME, never ahead: whatever the guest writes after its answer stays on
 // the connection, where StillHeld finds it, rather than in a buffer nothing reads.
 func Ask(stream io.ReadWriter, request string) (Report, error) {
-	if request != RequestReport && request != RequestFreeze {
+	if request != RequestReport && request != RequestFreeze && request != RequestHold {
 		return Report{}, fmt.Errorf("guestcheckout: %q is not a request", request)
 	}
 
@@ -414,6 +428,29 @@ func StillHeld(conn io.Reader, probe time.Duration) bool {
 	n, err := conn.Read(b[:])
 
 	return n == 0 && errors.Is(err, os.ErrDeadlineExceeded)
+}
+
+// confirmHold is the one byte a hold's asker may write without ending it: the guest answers
+// it with Held while, and only while, it still holds the checkout.
+const confirmHold = '?'
+
+// ConfirmHeld asks the guest holding a hold on stream whether it still holds it, and
+// answers true only on its Held, read by by. The guest answers only while it holds, and
+// never once it has begun to let go, so an answer read after a snapshot was taken proves
+// the hold held when the snapshot was; silence, a close or anything else does not.
+func ConfirmHeld(stream io.ReadWriter, by time.Time) bool {
+	d, ok := stream.(interface{ SetDeadline(t time.Time) error })
+	if !ok || !time.Now().Before(by) || d.SetDeadline(by) != nil {
+		return false
+	}
+
+	if _, err := stream.Write([]byte{confirmHold}); err != nil {
+		return false
+	}
+
+	rep, err := readReport(unbuffered{stream})
+
+	return err == nil && rep.State == Held
 }
 
 // Checkout is what the service reports and freezes: the guest's checkout, or a test's.
@@ -491,6 +528,8 @@ func (s *Server) Answer(ctx context.Context, stream io.ReadWriter) error {
 		return s.write(stream, d, s.Checkout.Report(report))
 	case RequestFreeze:
 		return s.freeze(ctx, stream, r, d, freezeBound, gitBound)
+	case RequestHold:
+		return s.hold(stream, r, d, freezeBound)
 	default:
 		return s.write(stream, d, unread(WhyRequest))
 	}
@@ -587,6 +626,113 @@ func (s *Server) freeze(ctx context.Context, stream io.ReadWriter, r *bufio.Read
 	}
 
 	return nil
+}
+
+// hold answers a hold (#1150): it holds every write to the checkout, answers Held, and keeps
+// the checkout held until the connection ends in any way or freezeBound passes, whichever
+// is first, and never past freezeBound whatever the asker does.
+//
+// A DROPPED CONNECTION LETS A HOLD GO AT ONCE, unlike a freeze's: a freeze may have a
+// destroy bound to it, whose stop can outlive the node's connection, so a freeze ended by
+// anything but its asker's close or its bound waits for the bound. Nothing is bound to a
+// hold but the view its asker takes while it holds the connection, and an asker that is
+// gone takes none.
+func (s *Server) hold(stream io.ReadWriter, r *bufio.Reader, d deadliner, freezeBound time.Duration) error {
+	if !s.freezing.TryLock() {
+		return s.write(stream, d, unread(WhyBusy))
+	}
+	defer s.freezing.Unlock()
+
+	thawCheckout, err := s.Checkout.Freeze()
+	if err != nil {
+		return errors.Join(fmt.Errorf("guestcheckout: hold the checkout: %w", err),
+			s.write(stream, d, unread(WhyFreeze)))
+	}
+
+	frozenAt := time.Now()
+
+	// letting is held across a confirmation's answer and the whole of a thaw, so no Held is
+	// written once a thaw has begun: a confirmation answered proves the hold still held.
+	var (
+		letting sync.Mutex
+		let     bool
+	)
+
+	// THE CONNECTION IS CLOSED BEFORE EVERY THAW, as a freeze's is: an asker holding it reads
+	// its close as the hold let go, and takes no view after it.
+	closer, closes := stream.(io.Closer)
+
+	thaw := func() {
+		letting.Lock()
+		defer letting.Unlock()
+
+		if let {
+			return
+		}
+
+		let = true
+
+		if closes {
+			if err := closer.Close(); err != nil && s.Log != nil {
+				s.Log.Warn("could not close a hold's connection before letting it go", "error", err)
+			}
+		}
+
+		thawCheckout()
+
+		if s.Thawed != nil {
+			s.Thawed()
+		}
+	}
+	defer thaw()
+
+	// LET GO AT ITS BOUND, WHATEVER THIS GOROUTINE IS DOING.
+	timer := time.AfterFunc(freezeBound, thaw)
+	defer timer.Stop()
+
+	if d != nil {
+		if err := d.SetReadDeadline(frozenAt.Add(freezeBound)); err != nil {
+			return errors.Join(fmt.Errorf("guestcheckout: bound the hold: %w", err), s.write(stream, d,
+				unread(WhyFreeze)))
+		}
+	}
+
+	if err := s.write(stream, d, Report{State: Held}); err != nil {
+		return err
+	}
+
+	// HELD UNTIL THE CONNECTION ENDS IN ANY WAY: anything the asker writes but a
+	// confirmation, its close, a reset, the bound's deadline or its timer. A confirmation is
+	// answered Held only while nothing has begun to let the hold go.
+	for {
+		b, err := r.ReadByte()
+		if err != nil {
+			return nil
+		}
+
+		if b != confirmHold {
+			if s.Log != nil {
+				s.Log.Info("the asker wrote while holding the checkout; letting it go")
+			}
+
+			return nil
+		}
+
+		letting.Lock()
+
+		if let {
+			letting.Unlock()
+
+			return nil
+		}
+
+		err = s.write(stream, d, Report{State: Held})
+		letting.Unlock()
+
+		if err != nil {
+			return err
+		}
+	}
 }
 
 // write writes one answer, bounded when the stream can be.

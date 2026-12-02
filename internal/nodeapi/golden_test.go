@@ -1209,6 +1209,7 @@ var notWire = map[string]string{
 	"Credential":          "a string WorkspaceDelivery carries by pointer, pinned in its bytes",
 	"SecretBytes":         "the bytes SecretEntry carries by pointer, pinned in its bytes",
 	"WorkspaceDeliveries": "the list WorkspaceCommand carries, pinned in its bytes",
+	"ForkRefusal":         "a string WorkspaceResult carries, pinned in its bytes",
 }
 
 // EVERY EXPORTED TYPE IS CLASSIFIED, AND EVERY PINNED ENTRY IS THE TYPE ITS NAME

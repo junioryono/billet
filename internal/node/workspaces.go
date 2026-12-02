@@ -502,7 +502,7 @@ func (r *Runner) fingerprint(ctx context.Context, cmd nodeapi.WorkspaceCommand, 
 // that names none, or one whose list does not compile, starts nothing. A workspace with a
 // home reaches its storage network too, by the mark the host's guard admits (#513).
 func workspaceSpec(name string, cmd nodeapi.WorkspaceCommand, deliveries provider.WorkspaceDeliveries,
-	home HomeAttachment,
+	home HomeAttachment, fork *provider.CheckoutFork,
 ) (provider.Spec, error) {
 	if cmd.Network == nil {
 		return provider.Spec{}, errors.New("a workspace's command names its network, and this one names none")
@@ -529,10 +529,11 @@ func workspaceSpec(name string, cmd nodeapi.WorkspaceCommand, deliveries provide
 
 	ws := &provider.WorkspaceSpec{
 		WorkspaceID: cmd.Workspace, Volume: cmd.Volume, Owner: cmd.Owner,
-		Organisation: cmd.Organisation, Repository: cmd.Repository,
+		Organisation: cmd.Organisation, Repository: cmd.Repository, OwnerID: cmd.OwnerID,
 		PreviewPorts: slices.Clone(cmd.Network.PreviewPorts),
 		Deliveries:   deliveries,
 		Name:         cmd.Name, AgentConversation: cmd.AgentConversation, AgentResume: cmd.AgentResume,
+		Fork: fork,
 	}
 
 	if cmd.Clone != nil {
@@ -611,15 +612,31 @@ func (r *Runner) workspaceLaunch(
 		}
 	}
 
-	// A FORK ONLY WHERE ITS COPY CAN BE MADE, refused before anything is restored: a
-	// backend that cannot fork would restore a VMM that is never a workspace (#1070).
-	var copier provider.WorkspaceForker
+	// A FORK ONLY WHERE ITS COPY CAN BE MADE, AND ONLY OF A VIEW IT NAMES WHOLE, refused
+	// before anything is restored: a backend that cannot fork would restore a VMM that is
+	// never a workspace (#1070), and one whose guest copies the view is given it with its
+	// launch (#1150).
+	var (
+		copier provider.WorkspaceForker
+		fork   *provider.CheckoutFork
+	)
 
 	if kind == nodeapi.CommandWorkspaceFork {
 		if copier, err = capability[provider.WorkspaceForker](r.provider, "fork a workspace"); err != nil {
 			out.NothingStarted, out.NotAttempted = !started, !started
 
 			return err
+		}
+
+		if cmd.View == "" || cmd.ViewSnap == "" || cmd.ViewWorkspace == "" || guestclone.CheckBranch(cmd.Branch) != nil {
+			out.NothingStarted, out.NotAttempted = !started, !started
+
+			return errors.New("a fork names its view, the view's snapshot and workspace, and a branch git takes")
+		}
+
+		fork = &provider.CheckoutFork{
+			View:   provider.CheckoutView{ID: cmd.View, Workspace: cmd.ViewWorkspace, Snap: cmd.ViewSnap},
+			Branch: cmd.Branch,
 		}
 	}
 
@@ -649,7 +666,7 @@ func (r *Runner) workspaceLaunch(
 	// ASKED EVEN OF ONE THAT RUNS, because a launch is idempotent by its instance name
 	// and finishes what an earlier one did not: a restore whose checkout was never
 	// attached runs, and is no workspace until it is (#976).
-	spec, err := workspaceSpec(name, cmd, deliveries, attached)
+	spec, err := workspaceSpec(name, cmd, deliveries, attached, fork)
 	if err != nil {
 		r.answerFailedStart(ctx, host, name, cmd.Volume, out)
 
@@ -659,6 +676,10 @@ func (r *Runner) workspaceLaunch(
 	launched, err := host.LaunchWorkspace(ctx, spec, cmd.Snapshot, providerSnapshotEvidence(*cmd.Golden))
 	if err != nil {
 		out.Absent = errors.Is(err, provider.ErrGoldenAbsent)
+
+		if kind == nodeapi.CommandWorkspaceFork {
+			forkRefused(err, out)
+		}
 		r.answerFailedStart(ctx, host, name, cmd.Volume, out)
 
 		return fmt.Errorf("start workspace %s from golden snapshot %s: %w", cmd.Workspace, cmd.Snapshot, err)
@@ -675,13 +696,28 @@ func (r *Runner) workspaceLaunch(
 	// THE COPY, AFTER THE RESTORE AND BEFORE ANYTHING IS PUBLISHED: a fork whose copy
 	// fails is answered as a start that did not finish, its VMM still charged, and the
 	// plane asks again, the restore found running and the copy run once more; it is
-	// never a workspace until a copy succeeds, and a destroy request ends it.
-	if cmd.View == "" || cmd.ViewSnap == "" || cmd.Branch == "" {
-		return errors.New("a fork names its view, the view's snapshot and its branch")
+	// never a workspace until a copy succeeds, and a destroy request ends it. A copy that
+	// will never be made says why, and the plane ends the fork.
+	if err := copier.ForkCheckout(ctx, name, fork.View, fork.Branch); err != nil {
+		forkRefused(err, out)
+
+		return err
 	}
 
-	return copier.ForkCheckout(ctx, name,
-		provider.CheckoutView{ID: cmd.View, Workspace: cmd.ViewWorkspace, Snap: cmd.ViewSnap}, cmd.Branch)
+	return nil
+}
+
+// forkRefused answers a view or a fork refused for good with its reason, one of the wire's
+// closed set; a reason outside it is answered as a plain error, asked again.
+func forkRefused(err error, out *nodeapi.WorkspaceResult) {
+	refused, ok := errors.AsType[*provider.ForkRefused](err)
+	if !ok {
+		return
+	}
+
+	if reason := nodeapi.ForkRefusal(refused.Reason); reason.Valid() {
+		out.ForkRefused = reason
+	}
 }
 
 func (r *Runner) workspaceResume(ctx context.Context, cmd nodeapi.WorkspaceCommand,
@@ -749,7 +785,7 @@ func (r *Runner) workspaceResume(ctx context.Context, cmd nodeapi.WorkspaceComma
 		return r.homeNotAttached(ctx, cmd.Compute, err, out)
 	}
 
-	spec, err := workspaceSpec(name, cmd, deliveries, attached)
+	spec, err := workspaceSpec(name, cmd, deliveries, attached, nil)
 	if err != nil {
 		out.NothingStarted = true
 
@@ -810,8 +846,17 @@ func (r *Runner) workspaceView(ctx context.Context, cmd nodeapi.WorkspaceCommand
 		return err
 	}
 
-	snap, err := host.TakeView(ctx, name, cmd.View)
+	// ITS CHECKOUT ONLY IN THE STORE THE VIEW NAMES (#1085).
+	if cmd.Store != "" {
+		if err := r.onStore(ctx, cmd.Store, "viewed"); err != nil {
+			return err
+		}
+	}
+
+	snap, err := host.TakeView(ctx, name, cmd.Workspace, cmd.View)
 	if err != nil {
+		forkRefused(err, out)
+
 		return fmt.Errorf("take view %s of workspace %s: %w", cmd.View, cmd.Workspace, err)
 	}
 
@@ -824,6 +869,14 @@ func (r *Runner) workspaceReleaseView(ctx context.Context, cmd nodeapi.Workspace
 	host, err := capability[provider.WorkspaceForker](r.provider, "release a view")
 	if err != nil {
 		return err
+	}
+
+	// A VIEW IS RELEASED ONLY IN THE STORE IT WAS TAKEN IN: one this node's store does not
+	// hold is not gone for that.
+	if cmd.Store != "" {
+		if err := r.onStore(ctx, cmd.Store, "released"); err != nil {
+			return err
+		}
 	}
 
 	return host.ReleaseView(ctx, provider.CheckoutView{ID: cmd.View, Workspace: cmd.ViewWorkspace, Snap: cmd.ViewSnap})

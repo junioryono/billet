@@ -472,6 +472,11 @@ func (c *Client) DiscardWorkspaceVolume(ctx context.Context, name, deployment st
 		return err
 	}
 
+	// ITS VIEWS FIRST, since the trash keeps no image that still has a snapshot (#1150).
+	if err := c.removeViews(ctx, handle); err != nil {
+		return err
+	}
+
 	if _, err := c.rbdCmd(ctx, false, noBlocklist("trash", "mv", handle)...); err != nil {
 		if !isNoSuchFile(err) {
 			return fmt.Errorf("ceph: move %s to the trash: %w", handle, err)

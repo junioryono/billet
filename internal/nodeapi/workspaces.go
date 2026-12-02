@@ -190,6 +190,11 @@ type WorkspaceCommand struct {
 	Owner        string `json:"owner,omitempty"`
 	Organisation string `json:"organisation,omitempty"`
 	Repository   string `json:"repository,omitempty"`
+	// OwnerID, from VersionForkRefusals, is the owner's GitHub id, which a host records
+	// with the VMM it starts and stamps on every view of its checkout, so a fork is given
+	// only a view of its own owner's (#1150). Zero is none: a VMM started without one has no
+	// view taken of it.
+	OwnerID int64 `json:"owner_id,omitempty"`
 	// Image, VCPU and Memory are the guest's shape: a golden's, at which every
 	// restore of it runs.
 	Image  string          `json:"image,omitempty"`
@@ -1150,7 +1155,42 @@ type WorkspaceResult struct {
 	// Probes, from VersionHomesProbe, is each mount target's outcome, in the order the
 	// probe named them, which only CommandHomesProbe answers.
 	Probes []HomeProbeTarget `json:"probes,omitempty"`
+	// ForkRefused, from VersionForkRefusals, is a view or a fork the host refused for a
+	// reason that will not pass if asked again, one of ForkRefusals (#1150): the control
+	// plane ends the fork. Only CommandWorkspaceView and CommandWorkspaceFork answer it.
+	ForkRefused ForkRefusal `json:"fork_refused,omitempty"`
 }
+
+// ForkRefusal is why a host refused a view of a workspace's checkout or a fork's copy of
+// one, for good (#1150), a closed set: the fork's guest's own reasons for its copy, and
+// the host's.
+type ForkRefusal string
+
+// The host's reasons; the guest's are guestclone's fork reasons, spelled the same.
+const (
+	// ForkGoldenPredates is a fork whose golden was captured before guests copied a view.
+	ForkGoldenPredates ForkRefusal = "golden_predates"
+	// ForkSourcePredates is a source whose guest holds no checkout for a view, or which
+	// was started with no owner's id recorded.
+	ForkSourcePredates ForkRefusal = "source_predates"
+	// ForkNotSameOwner is a view that is not of a checkout of the fork's own owner.
+	ForkNotSameOwner ForkRefusal = "not_same_owner"
+	// ForkViewGone is a view whose snapshot is gone from the store.
+	ForkViewGone ForkRefusal = "view_gone"
+	// ForkSourceUnwritten is a source whose checkout lost writes its host could not write
+	// back: no view of it is taken, since one taken later could hold what was lost.
+	ForkSourceUnwritten ForkRefusal = "source_unwritten"
+)
+
+var forkRefusals = map[ForkRefusal]bool{
+	ForkGoldenPredates: true, ForkSourcePredates: true, ForkNotSameOwner: true, ForkViewGone: true,
+	ForkSourceUnwritten: true,
+	"view_unreadable":   true, "view_no_repository": true, "view_unsafe": true, "view_incomplete": true,
+	"not_empty": true, "interrupted": true, "timed_out": true, "failed": true,
+}
+
+// Valid reports whether r is one of the closed set.
+func (r ForkRefusal) Valid() bool { return forkRefusals[r] }
 
 // SecretSetIdentity is a set of secrets' identity alone.
 type SecretSetIdentity struct {
