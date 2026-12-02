@@ -18,8 +18,9 @@
 #   names    prints the components, one a line.
 #   installer prints GitHub's template step that installs NAME, which the
 #            completer runs; a template that has no such step does not offer NAME.
-#   offered  prints the components whose installer the template plan PLAN runs, one
-#            a line: what that machine's image leaves out and can be completed with.
+#   offered  prints the components whose installer the template plan PLAN runs, and
+#            billet's own (own), one a line: what that machine's image leaves out and
+#            can be completed with.
 #
 # ROOT is a directory holding the image's tree. `present` executes inside it with
 # chroot, so it needs root; `absent` only looks.
@@ -33,14 +34,27 @@ usage() {
 }
 
 # THE NAMES ARE config.ImageComponents', which a test holds this list to.
-names() { printf '%s\n' android-sdk codeql firefox google-chrome microsoft-edge; }
+names() { printf '%s\n' android-sdk claude-code codeql codex firefox google-chrome microsoft-edge; }
 
-# installer prints the template step that installs NAME, the one the completer
-# runs, which a test holds it to.
+# own succeeds for a component billet's own completer installs, from its vendor's
+# published release at the version and checksum internal/guestassets pins, rather than a
+# step of GitHub's template: the coding agents a workspace runs (#1151). Every image
+# offers them, whatever its template's plan.
+own() {
+	case "$1" in
+	claude-code | codex) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+# installer prints the step that installs NAME, the one the completer runs: GitHub's
+# template's, or billet's own for a component of its own, which a test holds it to.
 installer() {
 	case "$1" in
 	android-sdk) echo install-android-sdk.sh ;;
+	claude-code) echo install-claude-code.sh ;;
 	codeql) echo install-codeql-bundle.sh ;;
+	codex) echo install-codex.sh ;;
 	firefox) echo install-firefox.sh ;;
 	google-chrome) echo install-google-chrome.sh ;;
 	microsoft-edge) echo install-microsoft-edge.sh ;;
@@ -62,6 +76,10 @@ offered() {
 		return 2
 	fi
 	while IFS= read -r name; do
+		if own "$name"; then
+			printf '%s\n' "$name"
+			continue
+		fi
 		script=$(installer "$name")
 		found=0
 		jq -e --arg id "$script" 'any(.[]; .id == $id)' "$plan" >/dev/null || found=$?
@@ -84,7 +102,9 @@ paths() {
 		echo "d /usr/local/lib/android/sdk"
 		echo "x /usr/local/lib/android/sdk/cmdline-tools/latest/bin/sdkmanager"
 		;;
+	claude-code) echo "x /usr/local/bin/claude" ;;
 	codeql) echo "d /opt/hostedtoolcache/CodeQL" ;;
+	codex) echo "x /usr/local/bin/codex" ;;
 	firefox)
 		echo "x /usr/bin/firefox"
 		echo "d /usr/local/share/gecko_driver"
@@ -115,7 +135,7 @@ variables() {
 		echo "ANDROID_HOME=/usr/local/lib/android/sdk"
 		echo "ANDROID_SDK_ROOT=/usr/local/lib/android/sdk"
 		;;
-	codeql) ;;
+	claude-code | codeql | codex) ;;
 	firefox) echo "GECKOWEBDRIVER=/usr/local/share/gecko_driver" ;;
 	google-chrome)
 		echo "CHROME_BIN=/usr/bin/google-chrome"
@@ -140,7 +160,7 @@ versioned() {
 		echo "ANDROID_NDK_ROOT=/usr/local/lib/android/sdk/ndk/"
 		echo "ANDROID_NDK_LATEST_HOME=/usr/local/lib/android/sdk/ndk/"
 		;;
-	codeql | firefox | google-chrome | microsoft-edge) ;;
+	claude-code | codeql | codex | firefox | google-chrome | microsoft-edge) ;;
 	*) return 1 ;;
 	esac
 }

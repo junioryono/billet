@@ -21,8 +21,11 @@ const (
 	// ComponentClaudeCode is the coding agent a workspace starts (#1151), installed by
 	// billet's own completer from Anthropic's published release, never GitHub's
 	// template, whose use is subject to Anthropic's terms.
-	ComponentClaudeCode    ImageComponent = "claude-code"
-	ComponentCodeQL        ImageComponent = "codeql"
+	ComponentClaudeCode ImageComponent = "claude-code"
+	ComponentCodeQL     ImageComponent = "codeql"
+	// ComponentCodex is the second coding agent a workspace runs beside the first
+	// (#1151), OpenAI's Codex CLI, installed the same way from its published release.
+	ComponentCodex         ImageComponent = "codex"
 	ComponentFirefox       ImageComponent = "firefox"
 	ComponentGoogleChrome  ImageComponent = "google-chrome"
 	ComponentMicrosoftEdge ImageComponent = "microsoft-edge"
@@ -34,6 +37,7 @@ func ImageComponents() []ImageComponent {
 		ComponentAndroidSDK,
 		ComponentClaudeCode,
 		ComponentCodeQL,
+		ComponentCodex,
 		ComponentFirefox,
 		ComponentGoogleChrome,
 		ComponentMicrosoftEdge,
