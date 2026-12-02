@@ -94,9 +94,10 @@ func homesController(t *testing.T, renew time.Duration) (*workspacectl.Controlle
 		Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{}}}},
 		workspacectl.WithClock(clock.now), workspacectl.WithHomes(homes))
 
-	// THE NODE SPEAKS THE HOMES' WIRE.
+	// THE NODE SPEAKS THE HOMES' WIRE AND SAYS IT ATTACHES EFS HOMES.
 	wire.mu.Lock()
 	wire.wires = map[string]int{ctlNode: nodeapi.VersionHomes}
+	wire.homes = []string{config.HomesEFS}
 	wire.mu.Unlock()
 
 	return ctl, wire, homes, clock, a
@@ -104,7 +105,7 @@ func homesController(t *testing.T, renew time.Duration) (*workspacectl.Controlle
 
 // createdWorkspace builds and publishes a golden through the controller and asks for a
 // workspace from it, without waiting for it to run.
-func createdWorkspace(t *testing.T, ctl *workspacectl.Controller, a *alloc.Allocator) workspace.Workspace {
+func createdWorkspace(t *testing.T, ctl *workspacectl.Controller, a *alloc.Allocator, name string) workspace.Workspace {
 	t.Helper()
 
 	ctx := t.Context()
@@ -135,7 +136,7 @@ func createdWorkspace(t *testing.T, ctl *workspacectl.Controller, a *alloc.Alloc
 	passes(t, ctl, 3)
 
 	ws, err := ctl.Create(ctx, workspacectl.CreateRequest{
-		Owner: "octocat", Organisation: "acme", Repository: "acme/web", Name: "steady", GoldenID: g.ID, By: "test",
+		Owner: "octocat", Organisation: "acme", Repository: "acme/web", Name: name, GoldenID: g.ID, By: "test",
 	})
 	if err != nil {
 		t.Fatalf("Create: %v", err)
@@ -239,7 +240,7 @@ func TestAStartWaitsForItsHomeOrEndsWithoutOne(t *testing.T) {
 	ctl, wire, homes, _, a := homesController(t, 30*time.Minute)
 	homes.fail(errors.New("efs did not answer"))
 
-	ws := createdWorkspace(t, ctl, a)
+	ws := createdWorkspace(t, ctl, a, "later")
 
 	passes(t, ctl, 3)
 
@@ -251,7 +252,7 @@ func TestAStartWaitsForItsHomeOrEndsWithoutOne(t *testing.T) {
 		t.Fatalf("a start waiting for its home left the workspace %s (%v), want still creating", got.State, err)
 	}
 
-	homes.fail(fmt.Errorf("%w: the owner was not recorded by GitHub's ids", workspacectl.ErrHomeRefused))
+	homes.fail(fmt.Errorf("%w: the fake refused it", workspacectl.ErrHomeRefused))
 	passes(t, ctl, 3)
 
 	if got := wire.homesSent(nodeapi.CommandWorkspaceLaunch); len(got) != 0 {
@@ -263,7 +264,90 @@ func TestAStartWaitsForItsHomeOrEndsWithoutOne(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if cmp.Phase != workspace.PhaseRefused || !strings.Contains(cmp.Detail, "home") {
+	if cmp.Phase != workspace.PhaseRefused || !strings.Contains(cmp.Detail, "cannot be given its owner's home") ||
+		!strings.Contains(cmp.Detail, "the fake refused it") {
 		t.Errorf("the start's compute is %s (%q), want refused, naming its home", cmp.Phase, cmp.Detail)
+	}
+}
+
+// A NODE THAT NO LONGER SAYS IT ATTACHES THE BACKEND IS SENT NO HOME: a start placed on it
+// ends, refused, and a running workspace's renewal is not minted or sent.
+func TestANodeThatNoLongerAttachesTheBackendIsSentNoHome(t *testing.T) {
+	t.Parallel()
+
+	ctl, wire, homes, clock, a := homesController(t, 30*time.Minute)
+	runningWorkspace(t, ctl, a)
+
+	wire.mu.Lock()
+	wire.homes = nil
+	wire.mu.Unlock()
+
+	made := homes.made
+
+	clock.advance(31 * time.Minute)
+	passes(t, ctl, 2)
+
+	if got := wire.homesSent(nodeapi.CommandWorkspaceDeliver); len(got) != 0 || homes.made != made {
+		t.Fatalf("a node that no longer attaches efs was delivered %d homes, %d made", len(got), homes.made-made)
+	}
+
+	ws := createdWorkspace(t, ctl, a, "later")
+	passes(t, ctl, 2)
+
+	if got := wire.homesSent(nodeapi.CommandWorkspaceLaunch); len(got) != 1 {
+		t.Fatalf("%d launches carried a home, want only the first workspace's", len(got))
+	}
+
+	cmp, err := a.WorkspaceCompute(t.Context(), ws.CurrentCompute)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if cmp.Phase != workspace.PhaseRefused || !strings.Contains(cmp.Detail, "does not attach efs homes") {
+		t.Errorf("a start on a node that no longer attaches efs is %s (%q), want refused for it", cmp.Phase, cmp.Detail)
+	}
+}
+
+// A RENEWAL'S REFUSAL IS SCRUBBED OF THE CREDENTIAL IT CARRIED, whatever the node quoted.
+func TestARenewalsRefusalQuotesNoCredential(t *testing.T) {
+	t.Parallel()
+
+	ctl, wire, _, clock, a := homesController(t, 30*time.Minute)
+	runningWorkspace(t, ctl, a)
+
+	wire.mu.Lock()
+	wire.echoHome = true
+	wire.mu.Unlock()
+
+	clock.advance(31 * time.Minute)
+
+	err := ctl.Pass(t.Context())
+	if err == nil || !strings.Contains(err.Error(), "deliver the home again") {
+		t.Fatalf("a renewal the node refused = %v", err)
+	}
+
+	if strings.Contains(err.Error(), "home-secret-") || strings.Contains(err.Error(), "home-token-") {
+		t.Errorf("the refusal quotes the credential: %v", err)
+	}
+}
+
+// A DEPLOYMENT WHOSE HOMES NOTHING HERE MAKES HOLDS EVERY START: a workspace never starts
+// without its home.
+func TestAStartWaitsWhenNothingMakesItsHome(t *testing.T) {
+	t.Parallel()
+
+	ctl, a, wire := controllerWith(t, &config.WorkspacesConfig{GoldenImages: []string{"img"},
+		Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{}}},
+		Homes:   &config.HomesConfig{Backend: config.HomesCephFS}})
+
+	ws := createdWorkspace(t, ctl, a, "later")
+	passes(t, ctl, 3)
+
+	if n := wire.count(nodeapi.CommandWorkspaceLaunch); n != 0 {
+		t.Fatalf("%d launches sent with nothing to make their home", n)
+	}
+
+	if got, err := a.Workspace(t.Context(), ws.ID); err != nil || got.State != workspace.StateCreating {
+		t.Errorf("the workspace is %s (%v), want still creating", got.State, err)
 	}
 }

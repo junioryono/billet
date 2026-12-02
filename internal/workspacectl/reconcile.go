@@ -809,7 +809,7 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 
 	// ITS OWNER'S HOME, MADE ONLY NOW (#513): a workspace never starts without it, so a
 	// home that cannot be made now holds the start, and one that can never be made ends it.
-	home, ready, err := c.startHome(ctx, ws, cmp, target.Wire)
+	home, homeMade, ready, err := c.startHome(ctx, ws, cmp, target)
 	if err != nil {
 		return c.endStart(ctx, cmp, err)
 	}
@@ -830,7 +830,7 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 	}
 
 	c.startedWithToken(ctx, ws, cmp, deliveries, res)
-	c.startedWithHome(cmp, deliveries, target.Incarnation)
+	c.startedWithHome(cmp, deliveries, homeMade, target.Incarnation)
 
 	current, err := c.alloc.Workspace(ctx, ws.ID)
 	if err != nil {

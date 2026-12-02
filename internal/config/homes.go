@@ -43,8 +43,8 @@ type EFSHomesConfig struct {
 	// policy.
 	ClientRoleARN string `yaml:"client_role_arn"`
 	// UIDs is the range owners' uids are allocated from, one per owner, never shared and
-	// never freed. Its last uid is reserved for billet's own check access point. Absent
-	// is DefaultEFSHomeUIDs.
+	// never freed, and billet's own check access point's beside them. Absent is
+	// DefaultEFSHomeUIDs.
 	UIDs *UIDRange `yaml:"uid_range,omitempty"`
 	// EFSEndpoint and STSEndpoint override the regional endpoints, for a VPC interface
 	// endpoint.
@@ -60,10 +60,6 @@ type UIDRange struct {
 
 // Contains reports whether id is in the range.
 func (r UIDRange) Contains(id int64) bool { return id >= r.First && id <= r.Last }
-
-// Reserved is the range's last uid, which no owner is given: billet's own check access
-// point is that uid's (#1184).
-func (r UIDRange) Reserved() int64 { return r.Last }
 
 // DefaultEFSHomeUIDs is the range owners' uids come from when the config names none.
 //
@@ -212,7 +208,7 @@ func checkUIDRange(r UIDRange) []error {
 		return []error{fmt.Errorf("server.workspaces.homes.efs.uid_range %d to %d is not inside 1 to %d: an owner's uid "+
 			"is never 0, which is root, and stays below 2^31", r.First, r.Last, maxEFSHomeUID)}
 	case r.Last <= r.First:
-		return []error{fmt.Errorf("server.workspaces.homes.efs.uid_range %d to %d holds no owner: its last uid is billet's "+
+		return []error{fmt.Errorf("server.workspaces.homes.efs.uid_range %d to %d holds no owner: one uid is billet's "+
 			"own check access point's, so it needs at least two", r.First, r.Last)}
 	}
 

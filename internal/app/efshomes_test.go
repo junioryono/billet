@@ -284,11 +284,13 @@ func TestWhatRefusesAHomeAndWhatOnlyDelaysOne(t *testing.T) {
 
 	h.cfg.UIDs = &config.UIDRange{First: 1000000000, Last: 1000000001}
 
-	if _, err := h.Home(t.Context(), ownedWorkspace(1, 1), workspace.Compute{}); err != nil {
-		t.Fatalf("the range's one owner: %v", err)
+	for user := range int64(2) {
+		if _, err := h.Home(t.Context(), ownedWorkspace(1, user+1), workspace.Compute{}); err != nil {
+			t.Fatalf("the range's owner %d: %v", user+1, err)
+		}
 	}
 
-	if _, err := h.Home(t.Context(), ownedWorkspace(1, 2), workspace.Compute{}); !errors.Is(err,
+	if _, err := h.Home(t.Context(), ownedWorkspace(1, 3), workspace.Compute{}); !errors.Is(err,
 		workspacectl.ErrHomeRefused) {
 		t.Errorf("an owner past a full range = %v, want refused", err)
 	}

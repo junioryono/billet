@@ -68,6 +68,7 @@ func TestAnAccessPointWiderThanTheHomeIsRefused(t *testing.T) {
 		"another file system":    func(ap *AccessPoint) { ap.FileSystemID = "fs-00000000000000000" },
 		"not an access point":    func(ap *AccessPoint) { ap.ID = "fs-0123456789abcdef0" },
 		"an ARN naming another":  func(ap *AccessPoint) { ap.ARN = strings.Replace(testAPARN, "abcdef0", "abcdef1", 1) },
+		"no ARN":                 func(ap *AccessPoint) { ap.ARN = "" },
 		"creating":               func(ap *AccessPoint) { ap.LifeCycleState = "creating" },
 		"no forced user":         func(ap *AccessPoint) { ap.PosixUser = nil },
 		"another uid":            func(ap *AccessPoint) { ap.PosixUser.UID = 1000000002 },
@@ -195,6 +196,16 @@ func TestAPolicyMissingADenialIsRefusedNamingIt(t *testing.T) {
 		}},
 		{"TLS denial on true", "BilletDenyWithoutTLS", func(st map[string]any) {
 			st["Condition"] = map[string]any{"Bool": map[string]any{"aws:SecureTransport": "true"}}
+		}},
+		// A GLOB THAT MATCHES THE REQUIRED '*' AS A CHARACTER denies only one-letter actions.
+		{"TLS denial on one-letter actions", "BilletDenyWithoutTLS", func(st map[string]any) {
+			st["Action"] = []any{"elasticfilesystem:?"}
+		}},
+		{"endpoints on one-letter actions", "BilletDenyEndpoints", func(st map[string]any) {
+			st["Action"] = "elasticfilesystem-endpoint:?"
+		}},
+		{"TLS denial on Client actions", "BilletDenyWithoutTLS", func(st map[string]any) {
+			st["Action"] = "elasticfilesystem:Client*"
 		}},
 		{"endpoints only for writes", "BilletDenyEndpoints", func(st map[string]any) { st["Action"] = []any{"elasticfilesystem-endpoint:ClientWrite"} }},
 		{"endpoints made conditional", "BilletDenyEndpoints", func(st map[string]any) {
@@ -433,7 +444,7 @@ func TestMintRefusesAnAnswerThatIsNotThisRequests(t *testing.T) {
 func TestACredentialNeverRenders(t *testing.T) {
 	t.Parallel()
 
-	c := Credential{Credentials: awssig.Credentials{AccessKeyID: "ASIAEXAMPLE", SecretAccessKey: "SECRET-DO-NOT-LEAK",
+	c := Credential{Credentials: &awssig.Credentials{AccessKeyID: "ASIAEXAMPLE", SecretAccessKey: "SECRET-DO-NOT-LEAK",
 		SessionToken: "TOKEN-DO-NOT-LEAK"}, Expiration: time.Now()}
 
 	var logged strings.Builder
@@ -445,7 +456,15 @@ func TestACredentialNeverRenders(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for _, out := range []string{fmt.Sprint(c), fmt.Sprintf("%v %+v %#v %s %q %x", c, c, c, c, c, c),
+	// THE VERBS FMT REFUSES turn every method off and print what they were given as it is,
+	// so they are given through a variable format, which vet does not judge.
+	var refused string
+	for _, verb := range []string{"%p", "%t", "%d", "%w"} {
+		refused += fmt.Sprintf(verb, c)
+	}
+
+	for _, out := range []string{fmt.Sprint(c), fmt.Sprintf("%v %+v %#v %s %q %x", c, c, c, c, c, c), refused,
+		fmt.Sprintf("%v", struct{ C *Credential }{&c}),
 		fmt.Sprintf("%+v", struct{ C Credential }{c}), string(js), logged.String()} {
 		if strings.Contains(out, "SECRET-DO-NOT-LEAK") || strings.Contains(out, "TOKEN-DO-NOT-LEAK") {
 			t.Errorf("a rendering carries the secret: %s", out)

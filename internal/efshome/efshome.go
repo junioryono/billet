@@ -33,7 +33,8 @@ import (
 const HomesRoot = "/homes"
 
 // CheckRoot is the root of billet's own check access point (#1184): an empty 0700
-// directory owned by the range's reserved uid, which a node's probe mounts read-only.
+// directory owned by the uid the ledger allocated it, which no owner is ever given, and
+// which a node's probe mounts read-only.
 // A '.' starts it, which no owner's org id does.
 const CheckRoot = HomesRoot + "/.check"
 
@@ -132,9 +133,9 @@ func HomeSpec(fileSystem string, owner agentauth.Owner, uid int64) Spec {
 	return Spec{FileSystemID: fileSystem, UID: uid, Root: RootPath(owner)}
 }
 
-// CheckSpec is billet's check access point, at the range's reserved uid.
-func CheckSpec(fileSystem string, reserved int64) Spec {
-	return Spec{FileSystemID: fileSystem, UID: reserved, Root: CheckRoot}
+// CheckSpec is billet's check access point, at the uid the ledger allocated it.
+func CheckSpec(fileSystem string, uid int64) Spec {
+	return Spec{FileSystemID: fileSystem, UID: uid, Root: CheckRoot}
 }
 
 // Validate refuses a spec no access point should be made to.
@@ -174,7 +175,9 @@ func (s Spec) Prove(ap AccessPoint) error {
 		return fmt.Errorf("%w: its id %q is not an access point's", errNotThisPoint, ap.ID)
 	case ap.FileSystemID != s.FileSystemID:
 		return fmt.Errorf("%w: it is on %s, not %s", errNotThisPoint, ap.FileSystemID, s.FileSystemID)
-	case ap.ARN != "" && !arnNamesAccessPoint(ap.ARN, ap.ID):
+	case !arnNamesAccessPoint(ap.ARN, ap.ID):
+		// ITS ARN IS WHAT EVERY CREDENTIAL'S SESSION POLICY NAMES, so an access point
+		// described without one naming it is not one a home can be minted for.
 		return fmt.Errorf("%w: its ARN does not name it", errNotThisPoint)
 	case ap.LifeCycleState != LifeCycleAvailable:
 		return fmt.Errorf("efshome: the access point %s is %q, not available", ap.ID, ap.LifeCycleState)

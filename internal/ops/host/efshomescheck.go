@@ -60,8 +60,8 @@ func reportEFSHomes(ctx context.Context, env cli.Env, e config.EFSHomesConfig, s
 ) error {
 	uids := e.EffectiveUIDs()
 
-	fmt.Fprintf(env.Stdout, "homes    efs %s in %s, owners' uids %d to %d (%d reserved for billet's check)\n",
-		e.FileSystemID, e.Region, uids.First, uids.Last-1, uids.Reserved())
+	fmt.Fprintf(env.Stdout, "homes    efs %s in %s, owners' uids from %d to %d\n", e.FileSystemID, e.Region,
+		uids.First, uids.Last)
 
 	if skipNetwork {
 		fmt.Fprintln(env.Stdout, "         (the file system is not asked during maintenance)")

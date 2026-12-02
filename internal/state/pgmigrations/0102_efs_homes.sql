@@ -4,8 +4,8 @@
 
 -- +billet:statement
 CREATE TABLE efs_home_owners (
-    org_id bigint NOT NULL CHECK (org_id > 0),
-    user_id bigint NOT NULL CHECK (user_id > 0),
+    org_id bigint NOT NULL CHECK (org_id >= 0),
+    user_id bigint NOT NULL CHECK (user_id >= 0),
     uid bigint NOT NULL CHECK (uid > 0),
     created_at text NOT NULL,
     PRIMARY KEY (org_id, user_id)
@@ -19,8 +19,8 @@ CREATE UNIQUE INDEX efs_home_owners_uid_idx ON efs_home_owners(uid);
 -- +billet:statement
 CREATE TABLE efs_home_access_points (
     file_system_id text NOT NULL,
-    org_id bigint NOT NULL CHECK (org_id > 0),
-    user_id bigint NOT NULL CHECK (user_id > 0),
+    org_id bigint NOT NULL CHECK (org_id >= 0),
+    user_id bigint NOT NULL CHECK (user_id >= 0),
     access_point_id text NOT NULL,
     access_point_arn text NOT NULL,
     proved_at text NOT NULL,

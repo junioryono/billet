@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 
@@ -29,7 +30,12 @@ type WorkspaceTarget struct {
 	LedgerEpoch int64
 	Wire        int
 	Provider    config.ProviderKind
+	// Homes are the homes backends the registered process said it attaches.
+	Homes []string
 }
+
+// ServesHome reports whether the process said it attaches the homes backend kind.
+func (t WorkspaceTarget) ServesHome(kind string) bool { return slices.Contains(t.Homes, kind) }
 
 // WorkspaceTargetOf reports the process registered under a node's name, and whether
 // one is. A node that is not registered here, or whose registration has not
@@ -49,7 +55,7 @@ func (p *Plane) WorkspaceTargetOf(name string) (WorkspaceTarget, bool) {
 
 	return WorkspaceTarget{
 		Node: n.name, Incarnation: n.incarnation, LedgerEpoch: n.ledgerEpoch, Wire: n.wireVersion,
-		Provider: n.provider,
+		Provider: n.provider, Homes: slices.Clone(n.homes),
 	}, true
 }
 

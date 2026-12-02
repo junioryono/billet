@@ -37,8 +37,10 @@ type scriptedWire struct {
 	loseResume, loseLaunch bool
 	// found and running are what a find answers.
 	found, running bool
-	// incarnation is the node process registered now.
+	// incarnation is the node process registered now, and homes the homes backends it
+	// says it attaches.
 	incarnation string
+	homes       []string
 	// goldenAbsent answers every launch as a host that no longer holds the golden.
 	goldenAbsent bool
 	// launchStopped answers every launch as one that left no VMM and a checkout that
@@ -60,6 +62,8 @@ type scriptedWire struct {
 	// secretsNotReceived answers every command carrying a set as one whose guest runs no
 	// receiver, its golden older than the receiver.
 	secretsNotReceived bool
+	// echoHome refuses every deliver carrying a home, quoting the credential it carried.
+	echoHome bool
 
 	// others are hosts besides ctlNode the wire reaches, and wires what each speaks, the
 	// newest where it says none; a command whose floor is above it is not delivered.
@@ -92,7 +96,7 @@ func (w *scriptedWire) WorkspaceTargetOf(name string) (nodeplane.WorkspaceTarget
 	}
 
 	return nodeplane.WorkspaceTarget{Node: name, Incarnation: w.incarnation, LedgerEpoch: w.epoch,
-		Wire: wire, Provider: config.ProviderFirecracker}, true
+		Wire: wire, Provider: config.ProviderFirecracker, Homes: slices.Clone(w.homes)}, true
 }
 
 func (w *scriptedWire) WorkspaceCommand(_ context.Context, node string, kind nodeapi.CommandKind,
@@ -127,6 +131,15 @@ func (w *scriptedWire) WorkspaceCommand(_ context.Context, node string, kind nod
 	}
 
 	res := nodeapi.CommandResult{OK: true, Workspace: &nodeapi.WorkspaceResult{}}
+
+	if w.echoHome && kind == nodeapi.CommandWorkspaceDeliver {
+		for _, d := range body.Deliveries {
+			if d.Home != nil && d.Home.EFS != nil {
+				return nodeapi.CommandResult{Error: "the tunnel refused " + d.Home.EFS.SecretAccessKey.Reveal() + " and " +
+					d.Home.EFS.SessionToken.Reveal(), Workspace: &nodeapi.WorkspaceResult{}}, w.incarnation, nil
+			}
+		}
+	}
 
 	if w.secretsNotReceived && setOf(body.Deliveries) != nil && len(setOf(body.Deliveries).Entries) > 0 {
 		res.Workspace.SecretsNotReceived = true

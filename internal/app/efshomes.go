@@ -160,9 +160,12 @@ func (h *EFSHomes) Ensure(ctx context.Context, owner agentauth.Owner) (alloc.EFS
 
 		switch {
 		case err == nil:
+			// NOT ASKED AGAIN EVERY PASS: an access point's fields never change once it is
+			// made, so one that is not the owner's home now never will be, and the start
+			// ends until an operator removes it (a home made again is proved afresh).
 			if err := spec.Prove(ap); err != nil {
-				return alloc.EFSHomeAccessPoint{}, 0, fmt.Errorf("app: the access point recorded as owner %s's home "+
-					"is no longer it: %w", owner, err)
+				return alloc.EFSHomeAccessPoint{}, 0, fmt.Errorf("%w: the access point %s recorded as owner %s's "+
+					"home is no longer it: %w", workspacectl.ErrHomeRefused, ap.ID, owner, err)
 			}
 
 			return alloc.EFSHomeAccessPoint{ID: ap.ID, ARN: ap.ARN}, uid, nil

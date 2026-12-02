@@ -37,21 +37,43 @@ func TestAnOwnersUIDIsGivenOnceAndKept(t *testing.T) {
 	}
 }
 
-// THE RESERVED UID IS NEVER GIVEN, and a full range refuses with the reason.
-func TestAFullRangeRefusesAndNeverGivesTheReservedUID(t *testing.T) {
+// THE CHECK'S UID IS ALLOCATED AND RECORDED LIKE AN OWNER'S, so no owner is ever given it
+// whatever the range becomes, widened or narrowed; and a full range refuses with the
+// reason.
+func TestTheChecksUIDIsNeverAnOwnersAndAFullRangeRefuses(t *testing.T) {
 	t.Parallel()
 
 	a := newBareAllocator(t, Limits{MaxVCPU: 8, MaxMemory: 16 * config.GiB}, nil)
 	r := config.UIDRange{First: 100, Last: 102}
 
+	check, err := a.EFSCheckUID(t.Context(), r)
+	if err != nil || check != 100 {
+		t.Fatalf("the check's uid = %d, %v", check, err)
+	}
+
+	if again, err := a.EFSCheckUID(t.Context(), config.UIDRange{First: 500, Last: 600}); err != nil || again != check {
+		t.Fatalf("the check's uid asked again in another range = %d, %v; want %d", again, err, check)
+	}
+
 	for _, user := range []int64{1, 2} {
-		if _, err := a.EFSHomeUID(t.Context(), 1, user, r); err != nil {
-			t.Fatalf("owner %d: %v", user, err)
+		uid, err := a.EFSHomeUID(t.Context(), 1, user, r)
+		if err != nil || uid == check {
+			t.Fatalf("owner %d = %d, %v; want a uid that is not the check's", user, uid, err)
 		}
 	}
 
 	if uid, err := a.EFSHomeUID(t.Context(), 1, 3, r); !errors.Is(err, ErrEFSHomeUIDsExhausted) {
-		t.Fatalf("a third owner in a range of two = %d, %v; want ErrEFSHomeUIDsExhausted", uid, err)
+		t.Fatalf("a third owner in a full range = %d, %v; want ErrEFSHomeUIDsExhausted", uid, err)
+	}
+
+	// WIDENED, the range gives the next uid above every one given, never the check's.
+	if uid, err := a.EFSHomeUID(t.Context(), 1, 3, config.UIDRange{First: 100, Last: 200}); err != nil || uid != 103 {
+		t.Fatalf("a third owner in the widened range = %d, %v; want 103", uid, err)
+	}
+
+	// NARROWED to below what was given, a new owner is never given one already given.
+	if uid, err := a.EFSHomeUID(t.Context(), 1, 4, config.UIDRange{First: 99, Last: 101}); err == nil {
+		t.Fatalf("a narrowed range gave owner 4 uid %d, which is another's", uid)
 	}
 }
 

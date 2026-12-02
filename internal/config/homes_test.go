@@ -33,10 +33,6 @@ func TestAnEFSHomesBlockLoadsWithTheDefaultRange(t *testing.T) {
 	if got := e.EffectiveUIDs(); got != DefaultEFSHomeUIDs {
 		t.Errorf("the range is %+v, not the default %+v", got, DefaultEFSHomeUIDs)
 	}
-
-	if got := e.EffectiveUIDs().Reserved(); got != DefaultEFSHomeUIDs.Last {
-		t.Errorf("the reserved uid is %d, not the range's last", got)
-	}
 }
 
 // THE DEFAULT RANGE IS CLEAR OF THE GUEST IMAGE'S OWN IDS, which is what the overlap rule

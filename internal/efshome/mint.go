@@ -93,8 +93,12 @@ type MintRequest struct {
 // Credential is a workspace's EFS credential: what the node's tunnel signs its client
 // certificate with. It renders redacted everywhere: awssig.Credentials does, and so
 // does every method here.
+//
+// THE KEYS ARE HELD BY POINTER: fmt prints what it was given with every method off for a
+// verb it refuses (%p, %w, %t), following no pointer below the top, so a Credential
+// rendered that way shows an address where the keys would be.
 type Credential struct {
-	Credentials awssig.Credentials
+	Credentials *awssig.Credentials
 	Expiration  time.Time
 }
 
@@ -102,8 +106,12 @@ type Credential struct {
 func (c Credential) RenewBy(minted time.Time) time.Time { return minted.Add(RenewAfter) }
 
 func (c Credential) redacted() string {
-	return "efshome.Credential{" + c.Credentials.String() + ", expires " +
-		c.Expiration.UTC().Format(time.RFC3339) + "}"
+	keys := "none"
+	if c.Credentials != nil {
+		keys = c.Credentials.String()
+	}
+
+	return "efshome.Credential{" + keys + ", expires " + c.Expiration.UTC().Format(time.RFC3339) + "}"
 }
 
 // String covers %v and %s.
@@ -182,7 +190,7 @@ func Mint(ctx context.Context, sts Assumer, req MintRequest) (Credential, error)
 		return Credential{}, errors.New("efshome: STS answered without a whole credential")
 	}
 
-	return Credential{Credentials: creds, Expiration: expires}, nil
+	return Credential{Credentials: &creds, Expiration: expires}, nil
 }
 
 // roleARNRe is an IAM role's ARN, its partition captured.

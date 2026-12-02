@@ -288,6 +288,9 @@ type node struct {
 	// inventory command to a host whose wire has none, and that choice is made
 	// here, while the queue is held.
 	wireVersion int
+	// homes are the homes backends this registration listed, none below VersionHomes:
+	// a home and its credential go only to a process that said it attaches its backend.
+	homes []string
 	// architectures is what this registration reported its provider launches,
 	// none below VersionArchitectures. Dispatch and delivery hold a launch of a
 	// tier naming an architecture to it: placement chose the node from the ledger
@@ -1714,6 +1717,13 @@ func (p *Plane) register(
 	}
 	n.provider = req.Provider
 	n.guestOS = req.GuestOS
+	// EVERY REGISTRATION SAYS IT AGAIN, and one that lists none clears it, so a process
+	// that stopped attaching a backend is sent no home.
+	n.homes = nil
+
+	for _, h := range negotiatedWorkspaces(req.Workspaces, negotiated).Homes {
+		n.homes = append(n.homes, h.Kind)
+	}
 	if p.firstRegistered.IsZero() {
 		p.firstRegistered = p.now()
 	}

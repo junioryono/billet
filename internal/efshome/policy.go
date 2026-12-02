@@ -258,7 +258,7 @@ func (d Denial) satisfiedBy(st judgedStatement, fileSystemARN string) bool {
 	}
 
 	for _, want := range d.Actions {
-		if !slices.ContainsFunc(st.Action, func(a string) bool { return globMatch(strings.ToLower(a), strings.ToLower(want)) }) {
+		if !slices.ContainsFunc(st.Action, func(a string) bool { return actionCovers(a, want) }) {
 			return false
 		}
 	}
@@ -327,6 +327,24 @@ func everyPrincipal(raw json.RawMessage) bool {
 	aws, ok := byKind["AWS"]
 
 	return ok && len(aws) == 1 && aws[0] == "*"
+}
+
+// actionCovers reports whether a statement's action pattern covers every action want
+// names, case ignored as IAM ignores it.
+//
+// A PATTERN IS NEVER MATCHED AGAINST A PATTERN. want "elasticfilesystem:*" names every
+// action of a service, and a glob matched against it as a string reads its '*' as one
+// character: "elasticfilesystem:?" matched it, and denies only actions named by one
+// letter. So a want with a wildcard is covered only by "*" or by itself; a concrete want
+// is matched by the statement's glob.
+func actionCovers(pattern, want string) bool {
+	pattern, want = strings.ToLower(pattern), strings.ToLower(want)
+
+	if strings.ContainsAny(want, "*?") {
+		return pattern == "*" || pattern == want
+	}
+
+	return globMatch(pattern, want)
 }
 
 // globMatch reports whether IAM's pattern (`*` any run, `?` one character) matches s.

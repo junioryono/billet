@@ -46,8 +46,11 @@ const (
 	// homeDeliverBound its delivery.
 	homeMakeBound    = time.Minute
 	homeDeliverBound = time.Minute
-	// homeRetry is how long a renewal that failed waits before it is asked again.
-	homeRetry = 30 * time.Second
+	// homeRetry is how long a renewal that failed first waits before it is asked again;
+	// each further failure doubles it, up to homeRetryMax, so a home that keeps failing
+	// costs a ledger write, EFS and STS a few times an hour rather than every pass.
+	homeRetry    = 30 * time.Second
+	homeRetryMax = 5 * time.Minute
 	// homeRenewBudget bounds the renewals one pass makes, by the wall clock; what is left
 	// is taken first on the next.
 	homeRenewBudget = 2 * time.Minute
@@ -57,9 +60,12 @@ const (
 // last delivered and to which process, and when a renewal that failed is asked again.
 // It holds no credential: the node keeps that, and this process mints a fresh one.
 type computeHome struct {
+	// deliveredAt is when the home the guest's node holds was made, from before its
+	// mint, so a renewal is never later than the credential allows.
 	deliveredAt time.Time
 	incarnation string
 	retryAt     time.Time
+	failures    int
 }
 
 func (*computeHome) String() string   { return "workspacectl.computeHome{}" }
@@ -73,21 +79,41 @@ func (*computeHome) Format(f fmt.State, _ rune) {
 
 func (*computeHome) LogValue() slog.Value { return slog.StringValue("workspacectl.computeHome{}") }
 
-// startHome is the home a start of ws's compute carries. nil and ready is a deployment
-// that gives no home; not ready is could-not-tell, on which the start waits; an error is
-// a start that must end, its home refused.
-func (c *Controller) startHome(ctx context.Context, ws workspace.Workspace, cmp workspace.Compute, wire int,
-) (*nodeapi.WorkspaceDelivery, bool, error) {
+// startHome is the home a start of ws's compute carries, and when it was made. nil and
+// ready is a deployment that gives no home; not ready is could-not-tell, on which the
+// start waits; an error is a start that must end, its home refused.
+func (c *Controller) startHome(ctx context.Context, ws workspace.Workspace, cmp workspace.Compute,
+	target nodeplane.WorkspaceTarget,
+) (*nodeapi.WorkspaceDelivery, time.Time, bool, error) {
 	if c.homes == nil {
-		return nil, true, nil
+		// A DEPLOYMENT THAT GIVES HOMES AND NOTHING HERE TO MAKE ONE (a backend this build
+		// makes none of yet) holds every start: a workspace never starts without its home.
+		if c.cfg != nil && c.cfg.Homes != nil {
+			c.log.Warn("a workspace's start waits: this control plane makes no home of the configured backend",
+				"workspace", ws.ID, "compute", cmp.ID, "backend", c.cfg.Homes.Backend)
+
+			return nil, time.Time{}, false, nil
+		}
+
+		return nil, time.Time{}, true, nil
 	}
 
 	// A PROCESS BELOW THE HOMES' WIRE IS SENT NO START: a node that runs workspaces on a
 	// deployment with homes is placed one only once its registration listed the backend,
-	// which only a node at the wire can, so this is a node re-registered lower since.
-	if wire < nodeapi.VersionHomes {
-		return nil, false, nil
+	// which only a node at the wire can, so this is a node re-registered lower since, which
+	// may be upgraded again.
+	if target.Wire < nodeapi.VersionHomes {
+		return nil, time.Time{}, false, nil
 	}
+
+	// NOR TO ONE THAT NO LONGER SAYS IT ATTACHES THE BACKEND: placement chose it when it
+	// did, and a home with its credential goes only to a process that says it now.
+	if !target.ServesHome(c.homes.Backend()) {
+		return nil, time.Time{}, false, fmt.Errorf("%w: its node %s does not attach %s homes", ErrHomeRefused,
+			target.Node, c.homes.Backend())
+	}
+
+	made := c.now()
 
 	makeCtx, cancel := context.WithTimeout(ctx, homeMakeBound)
 	defer cancel()
@@ -96,27 +122,28 @@ func (c *Controller) startHome(ctx context.Context, ws workspace.Workspace, cmp 
 
 	switch {
 	case errors.Is(err, ErrHomeRefused):
-		return nil, false, err
+		return nil, time.Time{}, false, err
 	case err != nil:
 		c.log.Warn("a workspace's home could not be made, so its start waits", "workspace", ws.ID,
 			"compute", cmp.ID, "error", err)
 
-		return nil, false, nil
+		return nil, time.Time{}, false, nil
 	}
 
-	return &nodeapi.WorkspaceDelivery{Kind: nodeapi.DeliveryHome, Home: &home}, true, nil
+	return &nodeapi.WorkspaceDelivery{Kind: nodeapi.DeliveryHome, Home: &home}, made, true, nil
 }
 
-// startedWithHome records that a start carrying deliveries was answered OK by the
-// process incarnation: its home is attached, and renewed from now.
-func (c *Controller) startedWithHome(cmp workspace.Compute, deliveries nodeapi.WorkspaceDeliveries,
+// startedWithHome records that a start carrying deliveries, its home made at made, was
+// answered OK by the process incarnation: its home is attached, and renewed from when it
+// was made.
+func (c *Controller) startedWithHome(cmp workspace.Compute, deliveries nodeapi.WorkspaceDeliveries, made time.Time,
 	incarnation string,
 ) {
 	if !deliveries.Has(nodeapi.DeliveryHome) {
 		return
 	}
 
-	c.homesState[cmp.ID] = &computeHome{deliveredAt: c.now(), incarnation: incarnation}
+	c.homesState[cmp.ID] = &computeHome{deliveredAt: made, incarnation: incarnation}
 }
 
 // renewHomes delivers every running workspace's home again when it is due: its renewal
@@ -203,6 +230,13 @@ func (c *Controller) renewHome(ctx context.Context, cmp workspace.Compute) error
 		return nil
 	}
 
+	// A PROCESS THAT NO LONGER SAYS IT ATTACHES THE BACKEND IS SENT NO CREDENTIAL: its
+	// guest's home lapses, which is said every pass until its node says it again.
+	if !target.ServesHome(c.homes.Backend()) {
+		return fmt.Errorf("its node %s no longer attaches %s homes, so its home is not renewed", cmp.Node,
+			c.homes.Backend())
+	}
+
 	now := c.now()
 	st := c.homesState[cmp.ID]
 
@@ -218,6 +252,8 @@ func (c *Controller) renewHome(ctx context.Context, cmp workspace.Compute) error
 
 	cancel()
 
+	deliveries := nodeapi.WorkspaceDeliveries{{Kind: nodeapi.DeliveryHome, Home: &home}}
+
 	if err != nil {
 		c.homeFailed(cmp.ID, now)
 
@@ -229,7 +265,7 @@ func (c *Controller) renewHome(ctx context.Context, cmp workspace.Compute) error
 
 	res, _, err := c.Ask(deliverCtx, cmp.Node, nodeapi.CommandWorkspaceDeliver, nodeapi.WorkspaceCommand{
 		Compute: cmp.ID, Provider: cmp.Provider, Workspace: ws.ID, Repository: ws.Repository,
-		Deliveries: nodeapi.WorkspaceDeliveries{{Kind: nodeapi.DeliveryHome, Home: &home}},
+		Deliveries: deliveries,
 	}, nodeplane.WorkspaceDispatch{Provider: cmp.Provider, MinWire: nodeapi.VersionHomes})
 
 	switch {
@@ -240,7 +276,9 @@ func (c *Controller) renewHome(ctx context.Context, cmp workspace.Compute) error
 	case !res.OK:
 		c.homeFailed(cmp.ID, now)
 
-		return fmt.Errorf("deliver the home again: the node answered %s", res.Error)
+		// SCRUBBED: a node or backend that quoted the credential it was given would
+		// otherwise put it in this process's log.
+		return fmt.Errorf("deliver the home again: the node answered %s", scrubbed(res.Error, deliveries))
 	}
 
 	c.homesState[cmp.ID] = &computeHome{deliveredAt: now, incarnation: target.Incarnation}
@@ -248,7 +286,8 @@ func (c *Controller) renewHome(ctx context.Context, cmp workspace.Compute) error
 	return nil
 }
 
-// homeFailed keeps what was known of a compute's home and asks again after homeRetry.
+// homeFailed keeps what was known of a compute's home and asks again after homeRetry,
+// doubled for each failure in a row, up to homeRetryMax.
 func (c *Controller) homeFailed(compute string, now time.Time) {
 	st := c.homesState[compute]
 	if st == nil {
@@ -256,5 +295,7 @@ func (c *Controller) homeFailed(compute string, now time.Time) {
 		c.homesState[compute] = st
 	}
 
-	st.retryAt = now.Add(homeRetry)
+	wait := homeRetry << min(st.failures, 4)
+	st.failures++
+	st.retryAt = now.Add(min(wait, homeRetryMax))
 }
