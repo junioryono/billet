@@ -2142,7 +2142,7 @@ clone_checkout() {
 fork_checkout() {
 	local billet=${GUEST_BILLET:-/usr/libexec/billet/billet} fork fork_read unread=0
 	local view_root=${GUEST_FORK_VIEW:-/run/billet/fork-view} view_device=${GUEST_FORK_DEVICE:-/dev/vdc} waited=0
-	local outcome=${GUEST_CLONE_OUTCOME:-/run/billet/clone/outcome.json} view mounted
+	local state view mounted
 	if [ ! -x "$billet" ] || [ -z "$workspace_checkout" ]; then
 		return 0
 	fi
@@ -2171,16 +2171,15 @@ fork_checkout() {
 	fi
 	# A COPY THAT ALREADY ENDED IN THIS BOOT (an agent run again) is said as it is and the view
 	# never mounted again: its host may be taking the view's device away on that answer. Only
-	# a record that is absent or pending goes on; one that cannot be read stops the run.
-	if [ -e "$outcome" ]; then
-		if ! [ -r "$outcome" ]; then
-			log "what became of an earlier copy cannot be read, so the view is not mounted again"
-			return 0
-		fi
-		if ! grep -q '"state":"pending"' "$outcome"; then
-			log "the fork's copy already ended in this boot, so the view is not mounted again"
-			return 0
-		fi
+	# a copy its record says is pending (none recorded being pending) goes on, read as the
+	# status service reads it; a record that cannot be read stops the run.
+	if ! state=$("$billet" guest clone outcome 2>/dev/null); then
+		log "what became of an earlier copy cannot be read, so the view is not mounted"
+		return 0
+	fi
+	if [ "$state" != pending ]; then
+		log "the fork's copy already ended in this boot, so the view is not mounted again"
+		return 0
 	fi
 	# THE VIEW'S DEVICE, which the host swapped into the slot before it asked, given a moment
 	# for the guest's kernel to see its size: the slot is the golden's from boot, an empty
@@ -2208,10 +2207,16 @@ fork_checkout() {
 	# its device taken from under that mount (util-linux 2.39.3, measured 2026-12-02).
 	mounted=0
 	mountpoint -q "$view_root/view" 2>/dev/null || mounted=$?
-	if [ "$mounted" -eq 0 ] && ! umount "$view_root/view" 2>/dev/null; then
+	# AN EARLIER MOUNT LET GO OF ONLY ON PROOF: asked again once its unmount answered, since a
+	# mount left under it would hold the device past what the copy then says.
+	if [ "$mounted" -eq 0 ]; then
 		mounted=1
+		if umount "$view_root/view" 2>/dev/null; then
+			mounted=0
+			mountpoint -q "$view_root/view" 2>/dev/null || mounted=$?
+		fi
 	fi
-	if [ "$mounted" -ne 0 ] && [ "$mounted" -ne 32 ]; then
+	if [ "$mounted" -ne 32 ]; then
 		log "an earlier run's view could not be unmounted, or told apart from one, so nothing is copied now"
 		return 0
 	fi

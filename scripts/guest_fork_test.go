@@ -64,10 +64,12 @@ func TestTheAgentCopiesWhatItsHostAskedFromAViewMountedReadOnly(t *testing.T) {
 		killed     bool
 		// stale is an unmount that answers success and leaves the view mounted, and ended an
 		// outcome an earlier run in this boot recorded.
-		stale    bool
-		ended    string
-		wantCopy bool
-		says     string
+		stale bool
+		ended string
+		// outcomeUnread is an earlier outcome billet cannot read.
+		outcomeUnread bool
+		wantCopy      bool
+		says          string
 	}{
 		{name: "asked", checkout: "/work/acme/web", answers: []string{"0 " + request}, wantCopy: true},
 		{name: "asked after a read that got no answer", checkout: "/work/acme/web",
@@ -86,9 +88,13 @@ func TestTheAgentCopiesWhatItsHostAskedFromAViewMountedReadOnly(t *testing.T) {
 			answers: []string{"0 " + request}, mountFails: true, killed: true, stale: true,
 			says: "could not be proved let go of"},
 		{name: "a copy that already ended in this boot", checkout: "/work/acme/web", answers: []string{"0 " + request},
-			ended: `{"state":"cloned"}`, says: "already ended"},
+			ended: "cloned", says: "already ended"},
 		{name: "a copy still pending in this boot", checkout: "/work/acme/web", answers: []string{"0 " + request},
-			ended: `{"state":"pending"}`, wantCopy: true},
+			ended: "pending", wantCopy: true},
+		{name: "an earlier copy's outcome that cannot be read", checkout: "/work/acme/web",
+			answers: []string{"0 " + request}, outcomeUnread: true, says: "cannot be read"},
+		{name: "an earlier run's mount that unmounts and stays mounted", checkout: "/work/acme/web",
+			answers: []string{"0 " + request}, mountedBefore: true, stale: true, says: "nothing is copied now"},
 		{name: "a view that will not mount", checkout: "/work/acme/web", answers: []string{"0 " + request},
 			mountFails: true, wantCopy: true, says: "did not mount"},
 		{name: "not asked", checkout: "/work/acme/web", answers: []string{"3"}},
@@ -103,9 +109,10 @@ func TestTheAgentCopiesWhatItsHostAskedFromAViewMountedReadOnly(t *testing.T) {
 			billet := filepath.Join(dir, "billet")
 			viewRoot := filepath.Join(dir, "fork-view")
 
-			if err := forkSafeWriteFile(billet, []byte("#!/bin/sh\necho \"billet $*\" >>\""+calls+
-				"\"\necho \"stdin $(cat)\" >>\""+calls+"\"\n[ -d \""+viewRoot+"/view\" ] && echo \"view there\" >>\""+
-				calls+"\"\nexit 0\n"), 0o755); err != nil {
+			if err := forkSafeWriteFile(billet, []byte("#!/bin/sh\nif [ \"$3\" = outcome ]; then "+
+				"if [ -n \"$OUTCOME_STATE\" ]; then echo \"$OUTCOME_STATE\"; exit 0; fi; exit 1; fi\n"+
+				"echo \"billet $*\" >>\""+calls+"\"\necho \"stdin $(cat)\" >>\""+calls+"\"\n[ -d \""+viewRoot+
+				"/view\" ] && echo \"view there\" >>\""+calls+"\"\nexit 0\n"), 0o755); err != nil {
 				t.Fatal(err)
 			}
 
@@ -174,15 +181,19 @@ func TestTheAgentCopiesWhatItsHostAskedFromAViewMountedReadOnly(t *testing.T) {
 				stale = "1"
 			}
 
-			outcome := filepath.Join(dir, "outcome.json")
+			// THE OUTCOME AS billet guest clone outcome SAYS IT: pending unless a case says
+			// otherwise, and nothing at all, an error, for one that cannot be read.
+			outcomeState := "pending"
 			if tc.ended != "" {
-				if err := os.WriteFile(outcome, []byte(tc.ended+"\n"), 0o600); err != nil {
-					t.Fatal(err)
-				}
+				outcomeState = tc.ended
+			}
+
+			if tc.outcomeUnread {
+				outcomeState = ""
 			}
 
 			cmd.Env = append(os.Environ(), "CALLS="+calls, "ANSWERS="+answers, "MOUNTED="+mounted, "STUCK="+stuck,
-				"UNREADABLE="+unreadable, "KILLED="+killed, "STALE="+stale, "GUEST_CLONE_OUTCOME="+outcome)
+				"UNREADABLE="+unreadable, "KILLED="+killed, "STALE="+stale, "OUTCOME_STATE="+outcomeState)
 
 			if out, err := cmd.CombinedOutput(); err != nil {
 				t.Fatalf("the block failed: %v\n%s", err, out)
@@ -210,7 +221,7 @@ func TestTheAgentCopiesWhatItsHostAskedFromAViewMountedReadOnly(t *testing.T) {
 
 			if !tc.wantCopy {
 				if (mountedAt >= 0 && !tc.stale) || ran >= 0 ||
-					(!tc.stuck && !tc.unreadable && !tc.stale && tc.ended == "" && started >= 0) {
+					(!tc.stuck && !tc.unreadable && !tc.stale && tc.ended == "" && !tc.outcomeUnread && started >= 0) {
 					t.Errorf("%s started the service, mounted or copied: %s", tc.name, text)
 				}
 

@@ -2,6 +2,7 @@ package guest
 
 import (
 	"bytes"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -120,7 +121,45 @@ func TestACloneRunNamesItsCheckoutAndReadsStdin(t *testing.T) {
 		t.Errorf("a run with no stdin = %v, want it refused for stdin", err)
 	}
 
-	if err := Run(t.Context(), env, []string{"clone"}); err == nil || !strings.Contains(err.Error(), "<run|fork|serve>") {
+	if err := Run(t.Context(), env, []string{"clone"}); err == nil || !strings.Contains(err.Error(), "<run|fork|outcome|serve>") {
 		t.Errorf("billet guest clone = %v, want its usage", err)
+	}
+}
+
+// THE OUTCOME RECORDED IS SAID AS THE STATUS SERVICE WOULD SAY IT: pending for none, the
+// state of one, and an error, never pending, for a record that cannot be read.
+func TestACloneOutcomeIsSaidAsTheServiceWouldSayIt(t *testing.T) {
+	t.Parallel()
+
+	dir := filepath.Join(t.TempDir(), "clone")
+
+	state := func() (string, error) {
+		var stdout bytes.Buffer
+
+		err := Run(t.Context(), cli.Env{Stdout: &stdout, Stderr: &bytes.Buffer{}},
+			[]string{"clone", "outcome", "--dir", dir})
+
+		return strings.TrimSpace(stdout.String()), err
+	}
+
+	if got, err := state(); err != nil || got != "pending" {
+		t.Errorf("no outcome recorded reads as %q, %v; want pending", got, err)
+	}
+
+	if err := guestclone.WriteOutcome(dir, guestclone.Outcome{State: guestclone.Refused,
+		Reason: guestclone.ViewUnsafe}); err != nil {
+		t.Fatal(err)
+	}
+
+	if got, err := state(); err != nil || got != "refused" {
+		t.Errorf("a refusal recorded reads as %q, %v; want refused", got, err)
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, "outcome.json"), []byte("not an outcome\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if got, err := state(); err == nil || got == "pending" {
+		t.Errorf("a record that cannot be read reads as %q, %v; want an error", got, err)
 	}
 }

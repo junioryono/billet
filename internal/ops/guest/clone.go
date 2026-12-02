@@ -24,12 +24,36 @@ func clone(ctx context.Context, env cli.Env, args []string) error {
 			return cloneRun(ctx, env, args[1:])
 		case "fork":
 			return cloneFork(ctx, env, args[1:])
+		case "outcome":
+			return cloneOutcome(env, args[1:])
 		case "serve":
 			return cloneServe(ctx, env, args[1:])
 		}
 	}
 
-	return errors.New("usage: billet guest clone <run|fork|serve> [flags] (run inside a workspace's VM)")
+	return errors.New("usage: billet guest clone <run|fork|outcome|serve> [flags] (run inside a workspace's VM)")
+}
+
+// cloneOutcome is `billet guest clone outcome`: the state of the outcome recorded, as the
+// status service would answer it (pending for none recorded), on stdout, and an error for a
+// record that cannot be read, which is never pending. A fork's agent asks it before it mounts
+// its view, so a copy that already ended in this boot never has its view mounted again.
+func cloneOutcome(env cli.Env, args []string) error {
+	fs := cli.NewFlagSet("billet guest clone outcome", env.Stdout)
+	dir := fs.String("dir", guestclone.DefaultDir, "where the clone's outcome is recorded")
+
+	if err := cli.Parse(fs, args); err != nil {
+		return err
+	}
+
+	o, err := guestclone.ReadOutcome(*dir)
+	if err != nil {
+		return fmt.Errorf("billet guest clone outcome: %w", err)
+	}
+
+	_, err = fmt.Fprintln(env.Stdout, o.State)
+
+	return err
 }
 
 // cloneFork is `billet guest clone fork`, which a fork's agent runs once its checkout is
