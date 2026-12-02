@@ -99,9 +99,10 @@ type heldSource struct {
 	// endedSince is the ids ended after the cursor (since, after), oldest first, at
 	// most limit.
 	endedSince func(ctx context.Context, since time.Time, after string, limit int) ([]EndedSession, error)
-	// stands reads one id's row at now: false with no error for a row that no longer
-	// stands or does not exist, and an error for a read that could not tell.
-	stands func(ctx context.Context, id string, now time.Time) (bool, error)
+	// standing reads a batch of ids' rows together at now (#1114): true for each
+	// that stands, and an id that does not or names no row is false or absent; an
+	// error is could-not-tell for the whole batch.
+	standing func(ctx context.Context, ids []string, now time.Time) (map[string]bool, error)
 }
 
 // lookHeld reads the ids ended after the cursor, a page at a time, ending each
@@ -131,45 +132,116 @@ func (s *Server) lookHeld(ctx context.Context, src heldSource, since time.Time, 
 }
 
 // reconcileHeld reads the row of each id in ids, those with a request in flight,
-// and ends those that no longer stand: an end committed later than the watch's
-// overlap, or stamped by a clock further behind, is still seen. A read that
-// fails ends nothing. It answers the ids its budget left unread, which the next
-// pass reads first, or nil when it read them all.
-func (s *Server) reconcileHeld(ctx context.Context, src heldSource, now time.Time, ids []string) []string {
-	for i, id := range ids {
-		if ctx.Err() != nil {
-			return ids[i:]
-		}
-
-		// EACH ROW BOUNDED, so one that keeps running long is moved behind the rows
-		// not yet read rather than read first on every pass.
-		row, cancel := context.WithTimeout(ctx, retryCallBudget)
-		stands, err := src.stands(row, id, now)
-		ranLong := err != nil && errors.Is(row.Err(), context.DeadlineExceeded) && ctx.Err() == nil
-		cancel()
-		if ranLong {
-			// The rows not yet read go first next pass; a row left alone is not
-			// carried, so it never stands between the pass and its end.
-			s.opts.Log.Warn("a "+src.what+" in use took too long to read", src.what, id)
-			if i+1 < len(ids) {
-				return append(append([]string(nil), ids[i+1:]...), id)
-			}
-
-			continue
-		}
-
+// size ids a statement, and ends those that no longer stand: an end committed
+// later than the watch's overlap, or stamped by a clock further behind, is still
+// seen. A read that fails ends nothing. It answers the ids its budget left unread,
+// in the order it would have read them, which the next pass reads first, or nil
+// when every id had its read; and whether a batch of more than one id failed.
+//
+// ONE READ A BATCH, never one a row (#1114): a pass costs a read for every size
+// ids in use, so its time, and the bound on ending a stream the look missed, do
+// not grow a row at a time with how many are held. A BATCH THAT FAILS IS READ A ROW
+// AT A TIME, within the tick, and so is everything after it, in this tick and the
+// rest of the pass (tokenPass), as every pass was read before batches: a ledger
+// that cannot answer a batch is read as it always was, for one batch's try. NOR
+// IS A BATCH TRIED WITHOUT A ROW'S READ TO SPARE after it: with less of the budget
+// left, its ids are read a row at a time. A ROW THAT RUNS PAST ITS OWN TWO SECONDS
+// YIELDS, as one always did: the tick ends with the rows not yet read first and it
+// after them, so one slow row never takes more than its own read from the rest. A
+// row the ledger refuses at once had its turn, as one always did.
+func (s *Server) reconcileHeld(ctx context.Context, src heldSource, now time.Time, ids []string, size int,
+) ([]string, bool) {
+	size = max(size, 1)
+	batchFailed := false
+	// left is what the tick answers having read up to ids[next].
+	left := func(next int) []string {
+		return append([]string(nil), ids[next:]...)
+	}
+	// row reads one id; it answers whether the tick goes on.
+	row := func(at int) bool {
+		id := ids[at]
+		standing, ranLong, err := s.readHeld(ctx, src, []string{id}, now)
 		switch {
+		case err != nil && (ranLong || ctx.Err() != nil):
+			return false
 		case err != nil:
-			if ctx.Err() != nil {
-				return ids[i:]
-			}
-			s.opts.Log.Warn("a "+src.what+" in use could not be read", src.what, id, "error", err)
-		case !stands:
+			// A ROW THE LEDGER REFUSED AT ONCE had its turn, as a row always did: its
+			// grant is kept, and it is read again by the next pass, never ahead of the
+			// rows that pass has not read.
+			s.opts.Log.Warn("a "+src.what+" in use could not be read", "error", err)
+		case !standing[id]:
 			src.set.end(id)
+		}
+
+		return true
+	}
+
+	for start := 0; start < len(ids); start += size {
+		if ctx.Err() != nil {
+			return left(start), batchFailed
+		}
+		batch := ids[start:min(start+size, len(ids))]
+
+		if len(batch) > 1 && !batchFailed && spare(ctx) {
+			standing, _, err := s.readHeld(ctx, src, batch, now)
+			switch {
+			case err != nil && ctx.Err() != nil:
+				// A BATCH THAT FAILED AS THE PHASE ENDED FAILED STILL: the pass reads its
+				// rows next, rather than try the same batch on every tick.
+				return left(start), true
+			case err == nil:
+				for _, id := range batch {
+					if !standing[id] {
+						src.set.end(id)
+					}
+				}
+
+				continue
+			}
+			batchFailed = true
+			s.opts.Log.Warn("the "+src.what+"s in use could not be read together; reading them a row at a time",
+				"count", len(batch), "error", err)
+		}
+
+		// A ROW AT A TIME: a batch of one, a batch with no row to spare after it, or
+		// any batch once one failed.
+		for at := start; at < start+len(batch); at++ {
+			if ctx.Err() != nil {
+				return left(at), batchFailed
+			}
+			if !row(at) {
+				if ctx.Err() != nil {
+					return left(at), batchFailed
+				}
+				s.opts.Log.Warn("a " + src.what + " in use took too long to read; the others go first")
+
+				return append(append([]string(nil), ids[at+1:]...), ids[at]), batchFailed
+			}
 		}
 	}
 
-	return nil
+	return nil, batchFailed
+}
+
+// spare says ctx leaves a batch's read and a row's read after it; a context with
+// no deadline always does.
+func spare(ctx context.Context) bool {
+	deadline, ok := ctx.Deadline()
+
+	return !ok || time.Until(deadline) >= 2*retryCallBudget
+}
+
+// readHeld is one read of ids' rows, within retryCallBudget, and whether it ran
+// past that budget while ctx still stood.
+func (s *Server) readHeld(ctx context.Context, src heldSource, ids []string, now time.Time,
+) (map[string]bool, bool, error) {
+	read, cancel := context.WithTimeout(ctx, retryCallBudget)
+	defer cancel()
+
+	standing, err := src.standing(read, ids, now)
+	ranLong := err != nil && errors.Is(read.Err(), context.DeadlineExceeded) && ctx.Err() == nil
+
+	return standing, ranLong, err
 }
 
 // heldPhase is one held source's watch: its ended-since cursor, and its
@@ -220,8 +292,18 @@ func (s *Server) tick(ctx context.Context, src heldSource, p *heldPhase, now tim
 		due = true
 	}
 	if due {
-		if p.pass.after(s.reconcileHeld(ctx, src, now, p.pass.next(src.set.ids()))) {
-			p.reconciled = s.opts.Now()
+		ids := p.pass.next(src.set.ids(), s.opts.Now())
+		size := s.heldBatch
+		if p.pass.byRows {
+			size = 1
+		}
+		left, batchFailed := s.reconcileHeld(ctx, src, now, ids, size)
+		// A PASS IS RECONCILED AS OF WHEN IT BEGAN, never when it ended: an id read
+		// at its start is read again an interval later, however long the rest took.
+		began := p.pass.began
+		p.pass.byRows = p.pass.byRows || batchFailed
+		if p.pass.after(left) {
+			p.reconciled = began
 		}
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"slices"
@@ -29,8 +30,24 @@ type memKeys struct {
 	// stallEnded makes the ended-since read wait out its caller's budget, as a
 	// ledger that does not answer it does.
 	stallEnded bool
-	// forgot is the bound of each sweep asked of it.
-	forgot []time.Time
+	// batches is the size of each batch of ids read by ByIDs; stallBatches is how
+	// many of the next batches wait out their reader's budget.
+	batches      []int
+	stallBatches int
+	// stallWidth, when set, stalls every read of at least that many ids;
+	// rowTakes is how long a read of one id takes.
+	stallWidth int
+	rowTakes   time.Duration
+	// slowID is a row whose read always runs past its budget; stallIf, when set,
+	// says a read runs past its budget.
+	slowID  string
+	stallIf func(ids []string) bool
+	// fail, when set, refuses a batch it answers an error for, at once; answered is
+	// every id a read answered.
+	fail     func(ids []string) error
+	answered map[string]bool
+	// rows is every id a read of one row answered, in order.
+	rows []string
 }
 
 func newMemKeys() *memKeys {
@@ -69,19 +86,76 @@ func (m *memKeys) ByHash(_ context.Context, hash string) (ApplicationKey, error)
 	return *k, nil
 }
 
-func (m *memKeys) ByID(_ context.Context, id string) (ApplicationKey, error) {
+func (m *memKeys) ByIDs(ctx context.Context, ids []string) ([]ApplicationKey, error) {
+	// A READ BEGUN AFTER ITS BUDGET ENDED IS REFUSED, as a ledger's would be.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	rowTakes, stallIf := m.rowTakes, m.stallIf
+	m.mu.Unlock()
+	if stallIf != nil && stallIf(ids) {
+		<-ctx.Done()
+
+		return nil, ctx.Err()
+	}
+	if rowTakes > 0 && len(ids) == 1 {
+		select {
+		case <-time.After(rowTakes):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	m.mu.Lock()
+	slow := len(ids) == 1 && ids[0] == m.slowID
+	m.mu.Unlock()
+	if slow {
+		<-ctx.Done()
+
+		return nil, ctx.Err()
+	}
+
+	m.mu.Lock()
+	stall := m.stallBatches > 0 || (m.stallWidth > 0 && len(ids) >= m.stallWidth)
+	if m.stallBatches > 0 {
+		m.stallBatches--
+	}
+	m.mu.Unlock()
+	if stall {
+		<-ctx.Done()
+
+		return nil, ctx.Err()
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	m.batches = append(m.batches, len(ids))
 	if m.readErr != nil {
-		return ApplicationKey{}, m.readErr
+		return nil, m.readErr
 	}
-	k, ok := m.byID[id]
-	if !ok {
-		return ApplicationKey{}, ErrNoApplicationKey
+	if m.fail != nil {
+		if err := m.fail(ids); err != nil {
+			return nil, err
+		}
+	}
+	if m.answered == nil {
+		m.answered = map[string]bool{}
+	}
+	for _, id := range ids {
+		m.answered[id] = true
+	}
+	if len(ids) == 1 {
+		m.rows = append(m.rows, ids[0])
+	}
+	var out []ApplicationKey
+	for _, id := range ids {
+		if k, ok := m.byID[id]; ok {
+			out = append(out, *k)
+		}
 	}
 
-	return *k, nil
+	return out, nil
 }
 
 func (m *memKeys) EndedSince(ctx context.Context, since time.Time, afterID string, limit int) ([]EndedSession, error) {
@@ -121,15 +195,6 @@ func (m *memKeys) Touch(_ context.Context, id string, at time.Time) error {
 	}
 
 	return nil
-}
-
-func (m *memKeys) Forget(_ context.Context, before time.Time) (int64, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	m.forgot = append(m.forgot, before)
-
-	return 0, nil
 }
 
 // touched is how many uses were recorded.
@@ -398,30 +463,6 @@ func TestAStalledLookStillLetsAKeysEndBeReconciled(t *testing.T) {
 	})
 }
 
-// THE SWEEP FORGETS KEYS THAT ENDED A RETENTION AGO, every hour, on an edge that
-// mints no tokens.
-func TestTheSweepForgetsOldApplicationKeys(t *testing.T) {
-	t.Parallel()
-
-	synctest.Test(t, func(t *testing.T) {
-		r := newKeyRig(t, time.Now, false)
-		ctx, stop := context.WithCancel(t.Context())
-		defer stop()
-		go r.srv.Sweep(ctx)
-
-		time.Sleep(sweepEvery + time.Second)
-		synctest.Wait()
-
-		r.keys.mu.Lock()
-		forgot := slices.Clone(r.keys.forgot)
-		r.keys.mu.Unlock()
-		if len(forgot) != 1 || !forgot[0].Equal(time.Now().Add(-time.Second).Add(-sessionsKept)) {
-			t.Errorf("an hour's sweep asked the keys to forget before %v; want once, %s ago", forgot, sessionsKept)
-		}
-		stop()
-	})
-}
-
 // A KEY'S STAMP OF USE IS FORGOTTEN ONCE IT IS TWO MINUTES OLD, so the edge's
 // memory of keys holds only those used lately.
 func TestAKeysStampOfUseIsForgottenOnceOld(t *testing.T) {
@@ -562,32 +603,6 @@ func TestAUseWithNoSlotIsRecordedAtTheNext(t *testing.T) {
 	})
 }
 
-// THE SWEEP FORGETS OLD KEYS THROUGH ITS HOOK ON AN EDGE THAT ACCEPTS NONE: the
-// ledger's retention does not stop when keys are taken away.
-func TestTheSweepForgetsOldKeysWhenKeysAreOff(t *testing.T) {
-	t.Parallel()
-
-	synctest.Test(t, func(t *testing.T) {
-		r := newKeyRig(t, time.Now, false)
-		r.srv.opts.Applications = nil
-		r.srv.opts.ForgetApplicationKeys = r.keys.Forget
-		ctx, stop := context.WithCancel(t.Context())
-		defer stop()
-		go r.srv.Sweep(ctx)
-
-		time.Sleep(sweepEvery + time.Second)
-		synctest.Wait()
-
-		r.keys.mu.Lock()
-		forgot := len(r.keys.forgot)
-		r.keys.mu.Unlock()
-		if forgot != 1 {
-			t.Errorf("an hour's sweep with keys off forgot %d times; want once", forgot)
-		}
-		stop()
-	})
-}
-
 // awaitEntered waits for a handler to be entered, and fails at once if the request
 // ended first: an authentication that refused would otherwise leave the bubble's
 // watch ticking until the package timed out.
@@ -598,5 +613,572 @@ func awaitEntered(t *testing.T, entered <-chan struct{}, done <-chan int) {
 	case <-entered:
 	case code := <-done:
 		t.Fatalf("the request ended %d before its handler was entered", code)
+	}
+}
+
+// A RECONCILIATION READS THE KEYS IN USE A BATCH AT A TIME (#1114): six hundred
+// keys held on a server built as the edge is cost three reads, of 256, 256 and 88,
+// never six hundred, when its watch's tick finds a reconciliation due, so a pass,
+// and the bound on ending a stream the look missed, do not grow a row at a time
+// with how many are held; and a key the ledger says was revoked, and one it holds
+// no row of, each have their grant ended while the standing ones are kept.
+func TestAReconciliationReadsTheKeysInUseByBatch(t *testing.T) {
+	t.Parallel()
+
+	r := newKeyRig(t, nil, false)
+	held := heldKeys(t, r, 598)
+	revoked := strings.Repeat("a", 32)
+	r.keys.add("bak_revoked", ApplicationKey{ID: revoked, ApplicationID: appID, ApplicationName: "backend",
+		CreatedAt: time.Unix(1, 0), RevokedAt: time.Unix(2, 0), Scopes: []string{webauth.ScopeBrowserSessions}})
+	missing := strings.Repeat("b", 31) + "c"
+	revokedGrant, missingGrant := keyGrant(t, revoked), keyGrant(t, missing)
+	defer r.srv.holdForKey(revoked, revokedGrant)()
+	defer r.srv.holdForKey(missing, missingGrant)()
+
+	now := r.clock.Now()
+	p := heldPhase{since: now, reconciled: now.Add(-reconcileEvery)}
+	r.srv.tick(t.Context(), r.srv.keySource(), &p, now)
+
+	r.keys.mu.Lock()
+	batches := slices.Clone(r.keys.batches)
+	r.keys.mu.Unlock()
+	if !slices.Equal(batches, []int{256, 256, 88}) || p.pass.underway() {
+		t.Errorf("six hundred keys in use were read in batches of %v (underway %t); want 256, 256 and 88", batches,
+			p.pass.underway())
+	}
+	if revokedGrant.Holds() || missingGrant.Holds() || !allHold(held) {
+		t.Errorf("after the tick the revoked key's grant holds %t, the missing one's %t, every standing one %t; "+
+			"want only those two ended", revokedGrant.Holds(), missingGrant.Holds(), allHold(held))
+	}
+}
+
+// A BATCH THAT TIMES OUT IS READ IN HALVES WITHIN THE TICK: the pair whose read
+// together ran past its two seconds is read one id at a time next, so the revoked
+// key's grant ends and the standing one's is kept before the pass is done, rather
+// than the pass ending with neither read.
+func TestABatchThatTimesOutIsReadInHalvesWithinTheTick(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		r := newKeyRig(t, time.Now, false)
+		revoked := strings.Repeat("d", 32)
+		standing, gone := keyGrant(t, keyID), keyGrant(t, revoked)
+		defer r.srv.holdForKey(keyID, standing)()
+		defer r.srv.holdForKey(revoked, gone)()
+
+		r.keys.mu.Lock()
+		r.keys.stallBatches = 1
+		r.keys.mu.Unlock()
+
+		var pass tokenPass
+		left, _ := r.srv.reconcileHeld(t.Context(), r.srv.keySource(), time.Now(),
+			pass.next(r.srv.keys.ids(), time.Now()), heldBatch)
+
+		r.keys.mu.Lock()
+		widths := slices.Clone(r.keys.batches)
+		r.keys.mu.Unlock()
+		if left != nil || !slices.Equal(widths, []int{1, 1}) || !standing.Holds() || gone.Holds() {
+			t.Errorf("left %v, read in batches of %v after the pair timed out, standing holds %t, revoked holds "+
+				"%t; want each read alone in the same tick and only the revoked one ended", left, widths,
+				standing.Holds(), gone.Holds())
+		}
+	})
+}
+
+// A BATCH TOO SLOW TO READ WHOLE NEVER KEEPS THE IDS IT SHARES A BATCH WITH FROM
+// BEING READ: a ledger that refuses a read of more than 128 ids, as a statement
+// timeout would, has 257 keys in use read as 256 (refused), then those 256 a row
+// at a time and the 257th, in one tick, and the revoked one's grant ended, the
+// standing ones kept.
+func TestABatchTooSlowToReadWholeIsReadInHalves(t *testing.T) {
+	t.Parallel()
+
+	r := newKeyRig(t, nil, false)
+	held := heldKeys(t, r, 256)
+	revoked := strings.Repeat("e", 32)
+	gone := keyGrant(t, revoked)
+	defer r.srv.holdForKey(revoked, gone)()
+
+	r.keys.mu.Lock()
+	r.keys.fail = func(ids []string) error {
+		if len(ids) > 128 {
+			return errors.New("canceling statement due to statement timeout")
+		}
+
+		return nil
+	}
+	r.keys.mu.Unlock()
+
+	var pass tokenPass
+	left, _ := r.srv.reconcileHeld(t.Context(), r.srv.keySource(), r.clock.Now(),
+		pass.next(r.srv.keys.ids(), r.clock.Now()), heldBatch)
+
+	r.keys.mu.Lock()
+	widths := slices.Clone(r.keys.batches)
+	r.keys.mu.Unlock()
+	want := append([]int{256}, slices.Repeat([]int{1}, 257)...)
+	if left != nil || !slices.Equal(widths, want) || gone.Holds() || !allHold(held) {
+		t.Errorf("left %v, read in batches of %v, the revoked grant holding %t; want 256, then each of 257 alone "+
+			"in one tick, only the revoked one ended", left, widths, gone.Holds())
+	}
+}
+
+// A PASS IS RECONCILED AS OF WHEN IT BEGAN: one whose last batch failed twice and
+// read on the third tick is stamped with its first tick's time, so the next pass
+// is due an interval after the first batch was read, not after the last.
+func TestAPassIsReconciledAsOfWhenItBegan(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		r := newKeyRig(t, time.Now, false)
+		r.srv.heldBatch = 1
+		other := strings.Repeat("f", 32)
+		g := webauth.NewApplicationGrant(t.Context(), webauth.Principal{Kind: webauth.KindApplication,
+			Issuer: webauth.IssuerApplication, Subject: "backend", ApplicationID: appID, KeyID: keyID},
+			[]string{webauth.ScopeBrowserSessions}, time.Time{})
+		t.Cleanup(g.End)
+		defer r.srv.holdForKey(keyID, g)()
+		defer r.srv.holdForKey(other, g)()
+
+		// THE SECOND AND THIRD READS RUN LONG, whichever id the set hands over first:
+		// the first row is read, the second yields twice and is read on the third tick.
+		reads, failures := 0, 0
+		r.keys.mu.Lock()
+		r.keys.stallIf = func([]string) bool {
+			reads++
+			if reads == 2 || reads == 3 {
+				failures++
+
+				return true
+			}
+
+			return false
+		}
+		r.keys.mu.Unlock()
+
+		began := time.Now()
+		p := heldPhase{since: began, reconciled: began.Add(-reconcileEvery)}
+		for range 3 {
+			r.srv.tick(t.Context(), r.srv.keySource(), &p, time.Now())
+			time.Sleep(10 * time.Second)
+		}
+
+		r.keys.mu.Lock()
+		failed := failures
+		r.keys.mu.Unlock()
+		if failed != 2 || p.pass.underway() || !p.reconciled.Equal(began) {
+			t.Errorf("a pass begun at %v, %d reads failing, finished %v later is reconciled as of %v (underway "+
+				"%t); want two failed and when it began", began, failed, time.Since(began), p.reconciled,
+				p.pass.underway())
+		}
+	})
+}
+
+// A PAIR THAT CANNOT BE READ TOGETHER IS READ ONE AT A TIME IN THE SAME TICK, and
+// the revoked one's grant ended then.
+func TestAFailedPairIsReadOneAtATimeNext(t *testing.T) {
+	t.Parallel()
+
+	r := newKeyRig(t, nil, false)
+	r.keys.mu.Lock()
+	r.keys.fail = func(ids []string) error {
+		if len(ids) > 1 {
+			return errors.New("canceling statement due to statement timeout")
+		}
+
+		return nil
+	}
+	r.keys.mu.Unlock()
+
+	revoked := strings.Repeat("a", 32)
+	standing, gone := keyGrant(t, keyID), keyGrant(t, revoked)
+	defer r.srv.holdForKey(keyID, standing)()
+	defer r.srv.holdForKey(revoked, gone)()
+
+	var pass tokenPass
+	left, _ := r.srv.reconcileHeld(t.Context(), r.srv.keySource(), r.clock.Now(),
+		pass.next(r.srv.keys.ids(), r.clock.Now()), heldBatch)
+
+	r.keys.mu.Lock()
+	widths := slices.Clone(r.keys.batches)
+	r.keys.mu.Unlock()
+	if left != nil || !slices.Equal(widths, []int{2, 1, 1}) || !standing.Holds() || gone.Holds() {
+		t.Errorf("left %v, read in batches of %v, the standing grant holding %t and the revoked one %t; want a "+
+			"pair, then each alone in the same tick, and only the revoked one ended", left, widths,
+			standing.Holds(), gone.Holds())
+	}
+}
+
+// A LEDGER THAT ANSWERS ONLY NARROW READS IS READ A ROW AT A TIME: 64 keys in use,
+// reads of 16 or more refused, are read as one refused batch of 64 and then each
+// of the 64 alone, every one decided in the tick, the revoked key's grant ended
+// and the standing ones kept.
+func TestALedgerThatAnswersOnlyNarrowReadsIsReadByRows(t *testing.T) {
+	t.Parallel()
+
+	r := newKeyRig(t, nil, false)
+	held := heldKeys(t, r, 63)
+	revoked := strings.Repeat("a", 32)
+	gone := keyGrant(t, revoked)
+	defer r.srv.holdForKey(revoked, gone)()
+
+	r.keys.mu.Lock()
+	r.keys.fail = func(ids []string) error {
+		if len(ids) >= 16 {
+			return errors.New("canceling statement due to statement timeout")
+		}
+
+		return nil
+	}
+	r.keys.mu.Unlock()
+
+	var pass tokenPass
+	left, _ := r.srv.reconcileHeld(t.Context(), r.srv.keySource(), r.clock.Now(),
+		pass.next(r.srv.keys.ids(), r.clock.Now()), heldBatch)
+
+	r.keys.mu.Lock()
+	widths := slices.Clone(r.keys.batches)
+	r.keys.mu.Unlock()
+	want := append([]int{64}, slices.Repeat([]int{1}, 64)...)
+	if left != nil || !slices.Equal(widths, want) || gone.Holds() || !allHold(held) {
+		t.Errorf("left %v, read in batches of %v, the revoked grant holding %t; want one refused read of 64 "+
+			"and then each of the 64 alone, only the revoked one ended", left, widths, gone.Holds())
+	}
+}
+
+// THE IDS A TICK LEFT UNREAD ARE READ FIRST NEXT, in the order the pass would have
+// read them: 704 keys in use on a ledger that refuses reads of more than 64, with
+// a budget that ends each tick after five rows, are read a row at a time once the
+// first batch fails, and each tick begins at the first row the last one left, so
+// none is read twice and none is skipped.
+func TestTheIDsATickLeftUnreadAreReadFirstNext(t *testing.T) {
+	t.Parallel()
+
+	r := newKeyRig(t, nil, false)
+	heldKeys(t, r, 704)
+
+	var answeredThisTick int
+	var cut context.CancelFunc
+	r.keys.mu.Lock()
+	r.keys.fail = func(ids []string) error {
+		if len(ids) > 64 {
+			return errors.New("canceling statement due to statement timeout")
+		}
+		answeredThisTick++
+		if answeredThisTick == 5 {
+			cut()
+		}
+
+		return nil
+	}
+	r.keys.mu.Unlock()
+
+	var pass tokenPass
+	var first []string
+	for tick := range 3 {
+		ctx, cancel := context.WithCancel(t.Context())
+		r.keys.mu.Lock()
+		answeredThisTick, cut = 0, cancel
+		r.keys.mu.Unlock()
+		ids := pass.next(r.srv.keys.ids(), r.clock.Now())
+		if tick == 0 {
+			first = slices.Clone(ids)
+		}
+		size := heldBatch
+		if tick > 0 {
+			size = 1
+		}
+		left, _ := r.srv.reconcileHeld(ctx, r.srv.keySource(), r.clock.Now(), ids, size)
+		cancel()
+		pass.after(left)
+	}
+
+	r.keys.mu.Lock()
+	rows := slices.Clone(r.keys.rows)
+	r.keys.mu.Unlock()
+	if !slices.Equal(rows, first[:15]) {
+		t.Errorf("three ticks of five rows read %d rows, %v of the pass's first 15 in order; want exactly the "+
+			"pass's first 15, in order", len(rows), slices.Equal(rows, first[:min(15, len(rows))]))
+	}
+}
+
+// A TICK WHOSE WIDE READS RUN OUT THEIR TIME STILL READS ITS IDS A ROW AT A TIME:
+// 64 keys in use on a ledger where a read of four or more runs past its two seconds
+// but a row answers at once are all decided in one ten-second tick, the revoked
+// one's grant ended, rather than the tick spending itself on ever narrower reads
+// and the next beginning wide again.
+func TestATickWhoseWideReadsRunOutStillReadsItsRows(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		r := newKeyRig(t, time.Now, false)
+		held := heldKeys(t, r, 63)
+		revoked := strings.Repeat("a", 32)
+		gone := keyGrant(t, revoked)
+		defer r.srv.holdForKey(revoked, gone)()
+		r.keys.mu.Lock()
+		r.keys.stallWidth = 4
+		r.keys.mu.Unlock()
+
+		tick, cancel := context.WithTimeout(t.Context(), watchPhaseBudget)
+		defer cancel()
+		var pass tokenPass
+		left, _ := r.srv.reconcileHeld(tick, r.srv.keySource(), time.Now(), pass.next(r.srv.keys.ids(), time.Now()),
+			heldBatch)
+
+		r.keys.mu.Lock()
+		answered := len(r.keys.answered)
+		r.keys.mu.Unlock()
+		if left != nil || answered != 64 || gone.Holds() || !allHold(held) {
+			t.Errorf("left %d, %d keys answered, the revoked grant holding %t; want all 64 read in the tick, only "+
+				"the revoked one ended", len(left), answered, gone.Holds())
+		}
+	})
+}
+
+// heldKeys makes n standing keys the store knows, each holding a grant, and
+// answers the grants.
+func heldKeys(t *testing.T, r *keyRig, n int) []*webauth.Grant {
+	t.Helper()
+
+	grants := make([]*webauth.Grant, 0, n)
+	for i := range n {
+		id := fmt.Sprintf("%032x", i+1)
+		r.keys.add(fmt.Sprintf("bak_held-%d", i), ApplicationKey{ID: id, ApplicationID: appID,
+			ApplicationName: "backend", CreatedAt: time.Unix(1, 0), Scopes: []string{webauth.ScopeBrowserSessions}})
+		g := keyGrant(t, id)
+		t.Cleanup(r.srv.holdForKey(id, g))
+		grants = append(grants, g)
+	}
+
+	return grants
+}
+
+// keyGrant is a grant of the application's key id.
+func keyGrant(t *testing.T, id string) *webauth.Grant {
+	t.Helper()
+
+	g := webauth.NewApplicationGrant(t.Context(), webauth.Principal{Kind: webauth.KindApplication,
+		Issuer: webauth.IssuerApplication, Subject: "backend", ApplicationID: appID, KeyID: id},
+		[]string{webauth.ScopeBrowserSessions}, time.Time{})
+	t.Cleanup(g.End)
+
+	return g
+}
+
+// allHold says every grant still holds.
+func allHold(grants []*webauth.Grant) bool {
+	for _, g := range grants {
+		if !g.Holds() {
+			return false
+		}
+	}
+
+	return true
+}
+
+// A BATCH IS NEVER TRIED WITHOUT A ROW'S READ TO SPARE AFTER IT: with two and a
+// half seconds of a tick left, a pair whose read together would run out its two
+// seconds is read a row at a time instead, each row taking one, so both are
+// decided and the revoked one's grant ended, rather than the pair taking the
+// budget and neither row ever read.
+func TestABatchIsNeverTriedWithoutARowToSpare(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		r := newKeyRig(t, time.Now, false)
+		revoked := strings.Repeat("a", 32)
+		standing, gone := keyGrant(t, keyID), keyGrant(t, revoked)
+		defer r.srv.holdForKey(keyID, standing)()
+		defer r.srv.holdForKey(revoked, gone)()
+		r.keys.mu.Lock()
+		r.keys.stallWidth, r.keys.rowTakes = 2, time.Second
+		r.keys.mu.Unlock()
+
+		tick, cancel := context.WithTimeout(t.Context(), 2500*time.Millisecond)
+		defer cancel()
+		var pass tokenPass
+		left, _ := r.srv.reconcileHeld(tick, r.srv.keySource(), time.Now(), pass.next(r.srv.keys.ids(), time.Now()),
+			heldBatch)
+
+		if left != nil || !standing.Holds() || gone.Holds() {
+			t.Errorf("left %v, the standing grant holding %t and the revoked one %t; want both rows read in the "+
+				"two and a half seconds and only the revoked one ended", left, standing.Holds(), gone.Holds())
+		}
+	})
+}
+
+// A PASS WHOSE BATCH FAILED IS READ A ROW AT A TIME UNTIL A NEW ONE BEGINS, as
+// every pass was before batches: the tick after a batch failed tries no batch,
+// so a ledger that cannot answer one costs one try a pass.
+func TestAPassWhoseBatchFailedIsReadByRows(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		r := newKeyRig(t, time.Now, false)
+		held := heldKeys(t, r, 8)
+		r.keys.mu.Lock()
+		r.keys.fail = func(ids []string) error {
+			if len(ids) > 1 {
+				return errors.New("canceling statement due to statement timeout")
+			}
+
+			return nil
+		}
+		r.keys.rowTakes = time.Second
+		r.keys.mu.Unlock()
+
+		// THE FIRST TICK HAS FOUR AND A HALF SECONDS: the batch, then four rows.
+		begun := time.Now()
+		p := heldPhase{since: begun, reconciled: begun.Add(-reconcileEvery)}
+		tick, cancel := context.WithTimeout(t.Context(), 4500*time.Millisecond)
+		r.srv.tick(tick, r.srv.keySource(), &p, time.Now())
+		cancel()
+		if !p.pass.underway() || !p.pass.byRows {
+			t.Fatalf("after a tick whose batch failed the pass is underway %t, by rows %t; want both",
+				p.pass.underway(), p.pass.byRows)
+		}
+
+		r.keys.mu.Lock()
+		before := len(r.keys.batches)
+		r.keys.mu.Unlock()
+		r.srv.tick(t.Context(), r.srv.keySource(), &p, time.Now())
+
+		r.keys.mu.Lock()
+		next := slices.Clone(r.keys.batches[before:])
+		r.keys.mu.Unlock()
+		if slices.Max(next) != 1 || p.pass.underway() || !allHold(held) {
+			t.Errorf("the next tick read in batches of %v, the pass underway %t; want every read of one row and "+
+				"the pass done", next, p.pass.underway())
+		}
+	})
+}
+
+// A FAILED BATCH IS TRIED ONCE A TICK: 512 keys in use on a ledger refusing reads
+// of more than one are read as one batch of 256, refused, then every row of both
+// batches alone, never the second batch whole.
+func TestAFailedBatchIsTriedOnceATick(t *testing.T) {
+	t.Parallel()
+
+	r := newKeyRig(t, nil, false)
+	held := heldKeys(t, r, 512)
+	r.keys.mu.Lock()
+	r.keys.fail = func(ids []string) error {
+		if len(ids) > 1 {
+			return errors.New("canceling statement due to statement timeout")
+		}
+
+		return nil
+	}
+	r.keys.mu.Unlock()
+
+	var pass tokenPass
+	left, failed := r.srv.reconcileHeld(t.Context(), r.srv.keySource(), r.clock.Now(),
+		pass.next(r.srv.keys.ids(), r.clock.Now()), heldBatch)
+
+	r.keys.mu.Lock()
+	widths := slices.Clone(r.keys.batches)
+	r.keys.mu.Unlock()
+	wide := 0
+	for _, w := range widths {
+		if w > 1 {
+			wide++
+		}
+	}
+	if left != nil || !failed || wide != 1 || len(widths) != 1+512 || !allHold(held) {
+		t.Errorf("left %d, failed %t, %d wide reads in %d; want one wide read refused and 512 rows, all read",
+			len(left), failed, wide, len(widths))
+	}
+}
+
+// A ROW THAT RUNS LONG IN A FAILED BATCH YIELDS, as one always did: the batch is
+// refused, its rows read one at a time, and the slow one ends the tick with the
+// rows not yet read first and it behind them.
+func TestASlowRowInAFailedBatchYields(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		r := newKeyRig(t, time.Now, false)
+		heldKeys(t, r, 3)
+		r.keys.mu.Lock()
+		r.keys.fail = func(ids []string) error {
+			if len(ids) > 1 {
+				return errors.New("canceling statement due to statement timeout")
+			}
+
+			return nil
+		}
+		r.keys.mu.Unlock()
+
+		var pass tokenPass
+		ids := pass.next(r.srv.keys.ids(), time.Now())
+		r.keys.mu.Lock()
+		r.keys.slowID = ids[1]
+		r.keys.mu.Unlock()
+		left, _ := r.srv.reconcileHeld(t.Context(), r.srv.keySource(), time.Now(), ids, heldBatch)
+
+		if want := []string{ids[2], ids[1]}; !slices.Equal(left, want) {
+			t.Errorf("a slow second row left %v; want %v, the third first and the slow one behind it", left, want)
+		}
+	})
+}
+
+// A PASS BEGUN AGAIN TRIES BATCHES AGAIN: at maxCuts the pass is a new one, and the
+// rows its last batch failure set it to are forgotten.
+func TestAPassBegunAgainTriesBatchesAgain(t *testing.T) {
+	t.Parallel()
+
+	p := tokenPass{left: []string{"a"}, cuts: maxCuts, byRows: true}
+	p.next([]string{"a", "b"}, time.Unix(1, 0))
+	if p.byRows {
+		t.Error("a pass begun again at maxCuts still reads by rows")
+	}
+	q := tokenPass{left: []string{"a"}, read: map[string]bool{"a": true}, cuts: 1, byRows: true}
+	q.next([]string{"a", "b"}, time.Unix(1, 0))
+	if !q.byRows {
+		t.Error("a pass going on forgot that its batch failed")
+	}
+}
+
+// A BATCH THAT FAILS AS THE PHASE ENDS FAILED STILL: its pass reads its rows next,
+// rather than try the same batch on every tick and never reach a row the ledger
+// answers alone.
+func TestABatchThatFailsAsThePhaseEndsFailedStill(t *testing.T) {
+	t.Parallel()
+
+	r := newKeyRig(t, nil, false)
+	held := heldKeys(t, r, 2)
+	phase, endPhase := context.WithCancel(t.Context())
+	r.keys.mu.Lock()
+	r.keys.fail = func(ids []string) error {
+		if len(ids) > 1 {
+			// THE PHASE ENDS WHILE THE WIDE READ RUNS, and it returns its failure after.
+			endPhase()
+
+			return errors.New("interrupted")
+		}
+
+		return nil
+	}
+	r.keys.mu.Unlock()
+
+	now := r.clock.Now()
+	p := heldPhase{since: now, reconciled: now.Add(-reconcileEvery)}
+	r.srv.tick(phase, r.srv.keySource(), &p, now)
+	if !p.pass.underway() || !p.pass.byRows {
+		t.Fatalf("after a batch failed as the phase ended the pass is underway %t, by rows %t; want both",
+			p.pass.underway(), p.pass.byRows)
+	}
+
+	r.keys.mu.Lock()
+	before := len(r.keys.batches)
+	r.keys.mu.Unlock()
+	r.srv.tick(t.Context(), r.srv.keySource(), &p, now)
+	r.keys.mu.Lock()
+	next := slices.Clone(r.keys.batches[before:])
+	r.keys.mu.Unlock()
+	if !slices.Equal(next, []int{1, 1}) || p.pass.underway() || !allHold(held) {
+		t.Errorf("the next tick read in batches of %v, underway %t; want each row alone and the pass done", next,
+			p.pass.underway())
 	}
 }

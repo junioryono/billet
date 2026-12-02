@@ -87,6 +87,23 @@ SELECT k.key_id, k.application_id, k.display_prefix, k.label, k.scopes, k.create
   JOIN applications a ON a.application_id = k.application_id
  WHERE k.key_id = @key_id;
 
+-- name: ReadApplicationKeysByID :many
+-- The keys of a batch of public ids, as ReadApplicationKey reads one, in one
+-- statement whatever the batch's size (#1114): the watch's reconciliation of the
+-- keys requests are using. The ids are packed end to end as ReadEdgeTokensByID's
+-- are; an id that names no key answers no row.
+WITH RECURSIVE ids (id, rest) AS (
+    SELECT SUBSTR(CAST(@packed AS TEXT), 1, 32), SUBSTR(CAST(@packed AS TEXT), 33)
+    UNION ALL
+    SELECT SUBSTR(rest, 1, 32), SUBSTR(rest, 33) FROM ids WHERE rest != ''
+)
+SELECT k.key_id, k.application_id, k.display_prefix, k.label, k.scopes, k.created_at, k.created_by,
+       k.expires_at, k.last_used_at, k.revoked_at, k.revoked_reason, k.revoked_by,
+       a.name AS application_name, a.removed_at AS application_removed_at
+  FROM application_keys k
+  JOIN applications a ON a.application_id = k.application_id
+ WHERE k.key_id IN (SELECT id FROM ids);
+
 -- name: ListApplicationKeys :many
 -- One application's keys, ended or not, those standing at @now first (not revoked,
 -- not expired: at most twenty at once, so none hides behind the history of

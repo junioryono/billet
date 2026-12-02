@@ -36,16 +36,19 @@ func (s edgeApplications) ByHash(ctx context.Context, hash string) (edge.Applica
 	return edgeKeyFrom(&k), nil
 }
 
-func (s edgeApplications) ByID(ctx context.Context, id string) (edge.ApplicationKey, error) {
-	k, err := s.a.ApplicationKey(ctx, id)
-	switch {
-	case errors.Is(err, alloc.ErrApplicationKeyNotFound):
-		return edge.ApplicationKey{}, edge.ErrNoApplicationKey
-	case err != nil:
-		return edge.ApplicationKey{}, err
+// ByIDs reads the keys of ids in the ledger's batches (#1114).
+func (s edgeApplications) ByIDs(ctx context.Context, ids []string) ([]edge.ApplicationKey, error) {
+	read, err := readInBatches(ctx, ids, s.a.ApplicationKeysByID)
+	if err != nil {
+		return nil, err
 	}
 
-	return edgeKeyFrom(&k), nil
+	out := make([]edge.ApplicationKey, 0, len(read))
+	for i := range read {
+		out = append(out, edgeKeyFrom(&read[i]))
+	}
+
+	return out, nil
 }
 
 func (s edgeApplications) EndedSince(ctx context.Context, since time.Time, afterID string, limit int,
@@ -65,10 +68,6 @@ func (s edgeApplications) EndedSince(ctx context.Context, since time.Time, after
 
 func (s edgeApplications) Touch(ctx context.Context, id string, at time.Time) error {
 	return s.a.TouchApplicationKey(ctx, id, at)
-}
-
-func (s edgeApplications) Forget(ctx context.Context, before time.Time) (int64, error) {
-	return s.a.ForgetApplicationKeysBefore(ctx, before)
 }
 
 // Application is the API's read of an application and the key a request
