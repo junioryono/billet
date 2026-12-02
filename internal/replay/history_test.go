@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -1021,6 +1022,14 @@ func readExported(t *testing.T, tracePath, fleetPath string) (Trace, Fleet) {
 		t.Fatal(err)
 	}
 
+	// BILLET_REPLAY_DROP_REMOTE=1 leaves out a tier only remote backends run, and its
+	// jobs, which FleetFromDocument otherwise refuses by name: a replay cannot model
+	// one, and a record says how many it left out.
+	if os.Getenv("BILLET_REPLAY_DROP_REMOTE") == "1" {
+		tiers, jobs := dropRemoteOnlyTiers(&doc, &trace)
+		t.Logf("left out %d tier(s) only remote backends run, %v, and their %d job(s)", len(tiers), tiers, jobs)
+	}
+
 	fleet, dropped, err := FleetFromDocument(doc)
 	if err != nil {
 		t.Fatal(err)
@@ -1031,6 +1040,41 @@ func readExported(t *testing.T, tracePath, fleetPath string) (Trace, Fleet) {
 	}
 
 	return trace, fleet
+}
+
+// dropRemoteOnlyTiers removes from doc every tier whose backends are all remote, and
+// from trace every job on one, numbering what is left from 1 again as a trace must
+// be. It returns the tiers and how many jobs it removed.
+func dropRemoteOnlyTiers(doc *jobtrace.Fleet, trace *Trace) ([]string, int) {
+	remote := map[string]bool{}
+	kept := doc.Tiers[:0:0]
+
+	for _, tier := range doc.Tiers {
+		if len(tier.Providers) > 0 && !slices.ContainsFunc(tier.Providers, config.ProviderKind.RunsOnHost) {
+			remote[tier.Label] = true
+
+			continue
+		}
+
+		kept = append(kept, tier)
+	}
+
+	doc.Tiers = kept
+
+	arrivals := trace.Arrivals[:0:0]
+	for _, a := range trace.Arrivals {
+		if remote[a.Tier] {
+			continue
+		}
+
+		a.Seq = int64(len(arrivals) + 1)
+		arrivals = append(arrivals, a)
+	}
+
+	jobs := len(trace.Arrivals) - len(arrivals)
+	trace.Arrivals = arrivals
+
+	return slices.Sorted(maps.Keys(remote)), jobs
 }
 
 // discardLogger keeps a record-size replay's diagnostics out of the test log,
