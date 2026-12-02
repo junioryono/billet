@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os/exec"
 	"path"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -119,11 +120,23 @@ func (h *Homes) Name(owner agentauth.Owner) string {
 	return "h" + hex.EncodeToString(sum[:16])
 }
 
-// Entity is the cephx name of the key for a home, without `client.`: under the
-// prefix the provisioning identity may read back, which names its volume and group.
-func (h *Homes) Entity(name string) string {
-	return EntityPrefix(h.cfg.FS, h.cfg.Group) + name
+// Entity is the cephx name of the key one compute mounts a home with, without
+// `client.`: under the prefix the provisioning identity may read back, which names its
+// volume and group, then the home and the compute.
+//
+// ONE KEY PER COMPUTE, NOT PER OWNER (#513): a workspace's key is revoked once its VMM is
+// proved gone, and a key the owner's other workspaces shared would evict them with it.
+// A home holds as many keys as its owner has workspaces, each with the same caps.
+func (h *Homes) Entity(name, compute string) string {
+	return EntityPrefix(h.cfg.FS, h.cfg.Group) + name + "-" + compute
 }
+
+// computeRe is a compute lease's id as the control plane gives one: 32 lower-case hex
+// characters (workspace.CheckID), spelled here because a store imports no control plane.
+var computeRe = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
+// ErrNotACompute is a key asked for a compute whose id is not one.
+var ErrNotACompute = errors.New("ceph: a home's key is named for a compute, and that is not a compute's id")
 
 // EntityPrefix is the start of every home key's name in a volume's group, which the
 // provisioning identity's `auth get` and `authorize` caps are restricted to.
@@ -167,15 +180,20 @@ type subvolumeInfo struct {
 	Type       string          `json:"type"`
 }
 
-// Ensure provisions an owner's home, authorizes its key, proves the key is confined
-// to it, and returns what a guest needs to mount it. Every step is idempotent.
-func (h *Homes) Ensure(ctx context.Context, owner agentauth.Owner) (agentauth.Home, error) {
+// Ensure provisions an owner's home, authorizes the key compute mounts it with, proves
+// the key is confined to it, and returns what a guest needs to mount it. Every step is
+// idempotent.
+func (h *Homes) Ensure(ctx context.Context, owner agentauth.Owner, compute string) (agentauth.Home, error) {
 	if err := owner.Validate(); err != nil {
 		return agentauth.Home{}, err
 	}
 
+	if !computeRe.MatchString(compute) {
+		return agentauth.Home{}, ErrNotACompute
+	}
+
 	name := h.Name(owner)
-	entity := h.Entity(name)
+	entity := h.Entity(name, compute)
 	size := strconv.FormatInt(int64(h.cfg.Size), 10)
 
 	// NAMESPACE-ISOLATED, ALWAYS. Without it the subvolume's objects share the data
@@ -385,8 +403,9 @@ func (h *Homes) inNetwork(a netip.Addr) bool {
 	return false
 }
 
-// Revoke ends an owner's key: the key is removed, its sessions are evicted, and
-// the key's absence is then proved.
+// Revoke ends the key compute mounted an owner's home with: the key is removed, its
+// sessions are evicted, and the key's absence is then proved. The owner's other keys,
+// their other workspaces', are untouched.
 //
 // THE KEY FIRST. An eviction blocklists the sessions open now, and a guest still
 // holding a valid key mounts again under a new nonce the blocklist does not name;
@@ -401,14 +420,18 @@ func (h *Homes) inNetwork(a netip.Addr) bool {
 // inside its home keeps that session, and a RADOS client keeps the tickets it holds,
 // until they lapse (an hour by default) or its guest is gone. Fencing those needs an
 // MDS-capable identity this node does not hold; a workspace's own destruction ends
-// them, so an owner's key is revoked after their workspaces are destroyed.
-func (h *Homes) Revoke(ctx context.Context, owner agentauth.Owner) error {
+// them, so a compute's key is revoked once its VMM is proved gone.
+func (h *Homes) Revoke(ctx context.Context, owner agentauth.Owner, compute string) error {
 	if err := owner.Validate(); err != nil {
 		return err
 	}
 
+	if !computeRe.MatchString(compute) {
+		return ErrNotACompute
+	}
+
 	name := h.Name(owner)
-	entity := h.Entity(name)
+	entity := h.Entity(name, compute)
 
 	// ENOENT IS AN ANSWER: a second deauthorize says the auth id does not exist
 	// (measured), and so does one of a home never authorized.

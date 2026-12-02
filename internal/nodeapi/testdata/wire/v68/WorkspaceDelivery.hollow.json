@@ -1,0 +1,16 @@
+{
+  "kind": "",
+  "token": "",
+  "secrets": {
+    "epoch": 0,
+    "sequence": 0,
+    "entries": []
+  },
+  "home": {
+    "backend": "",
+    "owner": {
+      "org": 0,
+      "user": 0
+    }
+  }
+}

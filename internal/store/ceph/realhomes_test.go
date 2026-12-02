@@ -66,29 +66,31 @@ func TestAnOwnersHomeIsClosedToAnotherOwner(t *testing.T) {
 
 	ownerA, ownerB := agentauth.Owner{Org: 1, User: 101}, agentauth.Owner{Org: 1, User: 102}
 
-	homeA, err := h.Ensure(ctx, ownerA)
+	homeA, err := h.Ensure(ctx, ownerA, realComputeA)
 	if err != nil {
 		t.Fatalf("Ensure A: %v", err)
 	}
 
-	homeB, err := h.Ensure(ctx, ownerB)
+	homeB, err := h.Ensure(ctx, ownerB, realComputeB)
 	if err != nil {
 		t.Fatalf("Ensure B: %v", err)
 	}
 
 	t.Cleanup(func() {
-		for _, o := range []agentauth.Owner{ownerA, ownerB} {
-			if err := h.Revoke(context.WithoutCancel(ctx), o); err != nil {
+		for o, compute := range map[agentauth.Owner]string{ownerA: realComputeA, ownerB: realComputeB} {
+			if err := h.Revoke(context.WithoutCancel(ctx), o, compute); err != nil {
 				t.Errorf("Revoke: %v", err)
 			}
 		}
 	})
 
 	// AGAIN, AND THE SAME KEY: Ensure is what every launch runs.
-	again, err := h.Ensure(ctx, ownerA)
+	again, err := h.Ensure(ctx, ownerA, realComputeA)
 	if err != nil || again.Key.Reveal() != homeA.Key.Reveal() || again.Path != homeA.Path {
 		t.Fatalf("a second Ensure is not the same home: %v", err)
 	}
+
+	checkOneKeyPerCompute(t, h, ownerA, homeA)
 
 	keyring := filepath.Join(t.TempDir(), "a.keyring")
 	if err := os.WriteFile(keyring, []byte("[client."+homeA.Entity+"]\n\tkey = "+homeA.Key.Reveal()+"\n"), 0o600); err != nil {
@@ -216,6 +218,48 @@ func checkFilesystem(t *testing.T, asA func(string, ...string) (string, error), 
 	}
 
 	t.Log("filesystem half ran: A's home mounted and took a write; B's home, the group and the root did not mount")
+}
+
+// The computes the keys of this test's homes are named for.
+const (
+	realComputeA  = "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0"
+	realComputeA2 = "a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2"
+	realComputeB  = "b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0"
+)
+
+// checkOneKeyPerCompute proves what one key per compute rests on (#513): a second
+// compute of the same owner is given a key of its own to the same home, with the same
+// confined caps, and revoking it leaves the first's key as it was.
+func checkOneKeyPerCompute(t *testing.T, h *Homes, owner agentauth.Owner, first agentauth.Home) {
+	t.Helper()
+
+	ctx := t.Context()
+
+	second, err := h.Ensure(ctx, owner, realComputeA2)
+	if err != nil {
+		t.Fatalf("a second compute's key to the same home: %v", err)
+	}
+
+	if second.Path != first.Path || second.Entity == first.Entity || second.Key.Reveal() == first.Key.Reveal() {
+		t.Fatalf("a second compute's key is not its own to the same home: %s %s", second.Entity, first.Entity)
+	}
+
+	t.Logf("a compute's key is client.%s, %d characters", second.Entity, len("client."+second.Entity))
+
+	if err := h.Revoke(ctx, owner, realComputeA2); err != nil {
+		t.Fatalf("revoke the second compute's key: %v", err)
+	}
+
+	// THE FIRST KEY IS STILL THERE, WITH ITS CAPS: read back as Ensure proves it.
+	info, err := h.info(ctx, h.Name(owner), "104857600")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	still, err := h.provedKey(ctx, first.Entity, info)
+	if err != nil || still.Reveal() != first.Key.Reveal() {
+		t.Fatalf("revoking one compute's key changed another's: %v", err)
+	}
 }
 
 func errorsFrom(out string, err error) error {

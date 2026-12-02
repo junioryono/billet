@@ -1,0 +1,12 @@
+{
+  "runs": true,
+  "builds": true,
+  "store": "WorkspaceCapability.store",
+  "suspends": true,
+  "browsers": true,
+  "homes": [
+    {
+      "kind": "WorkspaceCapability.homes[0].kind"
+    }
+  ]
+}

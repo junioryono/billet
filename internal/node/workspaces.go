@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -83,7 +84,11 @@ func (r *Runner) WorkspaceCommand(
 	// anything is asked of the backend (a draining node's look for what is there
 	// included) and before any answer a start gives itself (a resume or a launch found
 	// running). The guest's delivery stage refuses a kind it does not receive too.
-	deliveries, err := deliveriesOf(kind, cmd)
+	deliveries, home, err := deliveriesOf(kind, cmd)
+	if err == nil {
+		err = r.checkStart(kind, cmd, home)
+	}
+
 	if err != nil {
 		res.Error = err.Error()
 		// NOT ATTEMPTED, AND SAID SO: nothing was asked of the backend, so a start the
@@ -132,9 +137,9 @@ func (r *Runner) WorkspaceCommand(
 	case nodeapi.CommandNodeFingerprint:
 		err = r.fingerprint(ctx, cmd, res.Workspace)
 	case nodeapi.CommandWorkspaceLaunch, nodeapi.CommandWorkspaceFork:
-		err = r.workspaceLaunch(ctx, kind, cmd, deliveries, res.Workspace)
+		err = r.workspaceLaunch(ctx, kind, cmd, deliveries, home, res.Workspace)
 	case nodeapi.CommandWorkspaceResume:
-		err = r.workspaceResume(ctx, cmd, deliveries, res.Workspace)
+		err = r.workspaceResume(ctx, cmd, deliveries, home, res.Workspace)
 	case nodeapi.CommandWorkspaceSuspend:
 		err = r.workspaceSuspend(ctx, cmd, res.Workspace)
 	case nodeapi.CommandWorkspaceView:
@@ -456,11 +461,14 @@ func (r *Runner) fingerprint(ctx context.Context, cmd nodeapi.WorkspaceCommand, 
 	return nil
 }
 
-// workspaceSpec is the spec a workspace's VMM is started from.
+// workspaceSpec is the spec a workspace's VMM is started from, with home its owner's
+// home attached for it, or nil for none.
 //
 // ITS NETWORK OR NOTHING: a workspace's egress is always a list (ADR-017), so a command
-// that names none, or one whose list does not compile, starts nothing.
+// that names none, or one whose list does not compile, starts nothing. A workspace with a
+// home reaches its storage network too, by the mark the host's guard admits (#513).
 func workspaceSpec(name string, cmd nodeapi.WorkspaceCommand, deliveries provider.WorkspaceDeliveries,
+	home *HomeAttachment,
 ) (provider.Spec, error) {
 	if cmd.Network == nil {
 		return provider.Spec{}, errors.New("a workspace's command names its network, and this one names none")
@@ -471,11 +479,21 @@ func workspaceSpec(name string, cmd nodeapi.WorkspaceCommand, deliveries provide
 		return provider.Spec{}, fmt.Errorf("the workspace's egress list: %w", err)
 	}
 
+	if home != nil {
+		guest := home.Guest
+		deliveries.Home = &guest
+
+		if policy, err = policy.WithStorage(home.Storage); err != nil {
+			return provider.Spec{}, fmt.Errorf("the workspace's egress to its home: %w", err)
+		}
+	}
+
 	ws := &provider.WorkspaceSpec{
 		WorkspaceID: cmd.Workspace, Volume: cmd.Volume, Owner: cmd.Owner,
 		Organisation: cmd.Organisation, Repository: cmd.Repository,
 		PreviewPorts: slices.Clone(cmd.Network.PreviewPorts),
 		Deliveries:   deliveries,
+		Name:         cmd.Name, AgentConversation: cmd.AgentConversation,
 	}
 
 	for _, p := range cmd.Network.Previews {
@@ -498,7 +516,7 @@ func workspaceSpec(name string, cmd nodeapi.WorkspaceCommand, deliveries provide
 
 func (r *Runner) workspaceLaunch(
 	ctx context.Context, kind nodeapi.CommandKind, cmd nodeapi.WorkspaceCommand,
-	deliveries provider.WorkspaceDeliveries, out *nodeapi.WorkspaceResult,
+	deliveries provider.WorkspaceDeliveries, home *agentauth.HomeRequest, out *nodeapi.WorkspaceResult,
 ) error {
 	name, err := instanceOf(cmd.Compute)
 	if err != nil {
@@ -574,10 +592,21 @@ func (r *Runner) workspaceLaunch(
 		r.power.RestoreBeforeLaunch(ctx, cmd.Compute)
 	}
 
+	// THE OWNER'S HOME, ATTACHED FOR THIS COMPUTE BEFORE ANYTHING IS RESTORED (#513), and
+	// asked again of one that runs as the rest is: provisioning is idempotent, and a fork
+	// whose home was never mounted is held at its checkout until it is. An attach that
+	// fails is could-not-tell, and the start is asked again.
+	attached, err := r.attachStartHome(ctx, cmd.Compute, home)
+	if err != nil {
+		r.answerFailedStart(ctx, host, name, cmd.Volume, out)
+
+		return err
+	}
+
 	// ASKED EVEN OF ONE THAT RUNS, because a launch is idempotent by its instance name
 	// and finishes what an earlier one did not: a restore whose checkout was never
 	// attached runs, and is no workspace until it is (#976).
-	spec, err := workspaceSpec(name, cmd, deliveries)
+	spec, err := workspaceSpec(name, cmd, deliveries, attached)
 	if err != nil {
 		r.answerFailedStart(ctx, host, name, cmd.Volume, out)
 
@@ -613,7 +642,7 @@ func (r *Runner) workspaceLaunch(
 }
 
 func (r *Runner) workspaceResume(ctx context.Context, cmd nodeapi.WorkspaceCommand,
-	deliveries provider.WorkspaceDeliveries, out *nodeapi.WorkspaceResult,
+	deliveries provider.WorkspaceDeliveries, home *agentauth.HomeRequest, out *nodeapi.WorkspaceResult,
 ) error {
 	name, err := instanceOf(cmd.Compute)
 	if err != nil {
@@ -668,7 +697,16 @@ func (r *Runner) workspaceResume(ctx context.Context, cmd nodeapi.WorkspaceComma
 		r.power.RestoreBeforeLaunch(ctx, cmd.Compute)
 	}
 
-	spec, err := workspaceSpec(name, cmd, deliveries)
+	// THE OWNER'S HOME, ATTACHED BEFORE THE GENERATION IS CLAIMED (#513): a resume runs at
+	// most once, so nothing is claimed for one whose home cannot be attached.
+	attached, err := r.attachStartHome(ctx, cmd.Compute, home)
+	if err != nil {
+		out.NothingStarted = true
+
+		return err
+	}
+
+	spec, err := workspaceSpec(name, cmd, deliveries, attached)
 	if err != nil {
 		out.NothingStarted = true
 
@@ -750,7 +788,8 @@ func (r *Runner) workspaceReleaseView(ctx context.Context, cmd nodeapi.Workspace
 
 // workspaceDestroy stops a workspace compute's VMM and answers whether that is
 // proved: by the backend's synchronous confirmation, or by Find positively finding
-// no instance under the compute's name.
+// no instance under the compute's name. Once it is, the home the command names is
+// detached from this compute (#513).
 func (r *Runner) workspaceDestroy(ctx context.Context, cmd nodeapi.WorkspaceCommand, out *nodeapi.WorkspaceResult) error {
 	name, err := instanceOf(cmd.Compute)
 	if err != nil {
@@ -766,7 +805,7 @@ func (r *Runner) workspaceDestroy(ctx context.Context, cmd nodeapi.WorkspaceComm
 		out.Stopped = true
 		r.browsers.forget(cmd.Compute)
 
-		return nil
+		return r.detachHome(ctx, cmd)
 	}
 
 	teardown, err := r.provider.Destroy(ctx, inst.ID)
@@ -780,6 +819,35 @@ func (r *Runner) workspaceDestroy(ctx context.Context, cmd nodeapi.WorkspaceComm
 	// this compute is a new start.
 	if out.Stopped {
 		r.browsers.forget(cmd.Compute)
+
+		return r.detachHome(ctx, cmd)
+	}
+
+	return nil
+}
+
+// detachHome ends what a destroyed compute was given to its owner's home, once its VMM
+// is proved gone: its key, which no other workspace of the owner holds. ONLY THEN IS THE
+// DESTROY ANSWERED: a detach that fails answers the destroy as an error, so the plane
+// asks again, finds the VMM gone, and detaches again, and the compute stays charged
+// until its home is let go of, the obligation being the compute's.
+func (r *Runner) detachHome(ctx context.Context, cmd nodeapi.WorkspaceCommand) error {
+	if cmd.Home == nil {
+		return nil
+	}
+
+	req, err := homeRequest(*cmd.Home)
+	if err != nil {
+		return fmt.Errorf("the destroy's home: %w", err)
+	}
+
+	a, err := r.homeAttacher(req)
+	if err != nil {
+		return fmt.Errorf("detach %s's home: %w", cmd.Compute, err)
+	}
+
+	if err := a.Detach(ctx, cmd.Compute, req); err != nil {
+		return fmt.Errorf("detach %s's home: %w", cmd.Compute, err)
 	}
 
 	return nil
@@ -841,66 +909,156 @@ func (r *Runner) workspaceDiscard(ctx context.Context, cmd nodeapi.WorkspaceComm
 }
 
 // deliveriesOf is what a command delivers to a workspace's guest, as the guest's words
-// carry it: the one conversion from the wire's delivery into the guest's document.
-// Only a workspace's start and a deliver carry any, and a deliver at least one; each is
-// whole (nodeapi.WorkspaceDelivery.Check), of a kind this node defines, and a repository
-// token is one the guest's document accepts, for the workspace's own repository. Its
-// errors quote nothing of a credential.
-func deliveriesOf(kind nodeapi.CommandKind, cmd nodeapi.WorkspaceCommand) (provider.WorkspaceDeliveries, error) {
-	var out provider.WorkspaceDeliveries
+// carry it: the one conversion from the wire's delivery into the guest's document, and
+// the owner's home the node attaches for it. Only a workspace's start and a deliver
+// carry any, a deliver at least one and never a home; each is whole
+// (nodeapi.WorkspaceDelivery.Check), of a kind this node defines, and a repository token
+// is one the guest's document accepts, for the workspace's own repository. Its errors
+// quote nothing of a credential.
+func deliveriesOf(kind nodeapi.CommandKind, cmd nodeapi.WorkspaceCommand) (provider.WorkspaceDeliveries,
+	*agentauth.HomeRequest, error,
+) {
+	var (
+		out  provider.WorkspaceDeliveries
+		home *agentauth.HomeRequest
+	)
 
 	carries := nodeapi.LaunchesWorkspace(kind) || kind == nodeapi.CommandWorkspaceDeliver
 
 	switch {
 	case kind == nodeapi.CommandWorkspaceDeliver && len(cmd.Deliveries) == 0:
-		return out, errors.New("the deliver names nothing to deliver")
+		return out, nil, errors.New("the deliver names nothing to deliver")
 	case !carries && len(cmd.Deliveries) > 0:
-		return out, fmt.Errorf("the command carries %d deliveries, and only a workspace's start or a deliver "+
+		return out, nil, fmt.Errorf("the command carries %d deliveries, and only a workspace's start or a deliver "+
 			"carries any", len(cmd.Deliveries))
+	case cmd.Home != nil && kind != nodeapi.CommandWorkspaceDestroy:
+		return out, nil, fmt.Errorf("the %s names a home to let go of, which only a workspace's destroy does", kind)
 	}
 
 	for _, d := range cmd.Deliveries {
 		if err := d.Check(); err != nil {
-			return provider.WorkspaceDeliveries{}, fmt.Errorf("a delivery to the workspace is refused: %w", err)
+			return provider.WorkspaceDeliveries{}, nil, fmt.Errorf("a delivery to the workspace is refused: %w", err)
 		}
 
-		if d.Kind == nodeapi.DeliveryWorkspaceSecrets {
+		switch d.Kind {
+		case nodeapi.DeliveryWorkspaceSecrets:
 			if out.Secrets != nil {
-				return provider.WorkspaceDeliveries{}, errors.New("the command delivers two sets of secrets")
+				return provider.WorkspaceDeliveries{}, nil, errors.New("the command delivers two sets of secrets")
 			}
 
 			set, err := d.Secrets.Delivered()
 			if err != nil {
-				return provider.WorkspaceDeliveries{}, fmt.Errorf("a delivery to the workspace is refused: %w", err)
+				return provider.WorkspaceDeliveries{}, nil, fmt.Errorf("a delivery to the workspace is refused: %w", err)
 			}
 
 			out.Secrets = &guestsecrets.Set{Epoch: d.Secrets.Epoch, Sequence: d.Secrets.Sequence, Entries: set}
+
+			continue
+		case nodeapi.DeliveryHome:
+			// A HOME ONLY AT A START: a running guest's home is mounted, and a deliver hands
+			// it nothing to mount again.
+			switch {
+			case home != nil:
+				return provider.WorkspaceDeliveries{}, nil, errors.New("the command delivers two homes")
+			case !nodeapi.LaunchesWorkspace(kind):
+				return provider.WorkspaceDeliveries{}, nil, fmt.Errorf("the %s delivers a home, which only a "+
+					"workspace's start does", kind)
+			}
+
+			req, err := homeRequest(*d.Home)
+			if err != nil {
+				return provider.WorkspaceDeliveries{}, nil, fmt.Errorf("a delivery to the workspace is refused: %w", err)
+			}
+
+			home = &req
 
 			continue
 		}
 
 		// Check admits only the kinds defined, so this is the repository token.
 		if out.RepositoryToken != nil {
-			return provider.WorkspaceDeliveries{}, errors.New("the command delivers two repository tokens")
+			return provider.WorkspaceDeliveries{}, nil, errors.New("the command delivers two repository tokens")
 		}
 
 		// THE WORKSPACE'S OWN REPOSITORY ONLY: a token for another would be offered to the
 		// guest's git for a repository the workspace was never proved to write to.
 		if !strings.EqualFold(d.Repository, cmd.Repository) {
-			return provider.WorkspaceDeliveries{}, fmt.Errorf("a repository token for %s was delivered to a workspace of %s",
-				d.Repository, cmd.Repository)
+			return provider.WorkspaceDeliveries{}, nil, fmt.Errorf("a repository token for %s was delivered to a "+
+				"workspace of %s", d.Repository, cmd.Repository)
 		}
 
 		tok := agentauth.RepositoryToken{Repository: d.Repository, Token: agentauth.Secret(d.Token.Reveal()),
 			Expiration: d.ExpiresAt}
 		if err := tok.Validate(); err != nil {
-			return provider.WorkspaceDeliveries{}, fmt.Errorf("a delivery to the workspace is refused: %w", err)
+			return provider.WorkspaceDeliveries{}, nil, fmt.Errorf("a delivery to the workspace is refused: %w", err)
 		}
 
 		out.RepositoryToken = &tok
 	}
 
-	return out, nil
+	return out, home, nil
+}
+
+// homeRequest is a home as the wire carries it, in the words the node attaches it by.
+func homeRequest(d nodeapi.HomeDelivery) (agentauth.HomeRequest, error) {
+	if err := d.Check(); err != nil {
+		return agentauth.HomeRequest{}, err
+	}
+
+	req := agentauth.HomeRequest{Backend: d.Backend, Owner: agentauth.Owner{Org: d.Owner.Org, User: d.Owner.User}}
+
+	return req, req.Validate()
+}
+
+// conversationRule is a conversation's id as the agent prints one: a lower-case UUID.
+var conversationRule = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+// checkStart refuses, before anything is asked of the backend, a start whose agent or
+// home this node could not give it: a name or a conversation the control plane would
+// not have sent, named by a command that starts no workspace, or a home on a backend
+// this node does not provision.
+func (r *Runner) checkStart(kind nodeapi.CommandKind, cmd nodeapi.WorkspaceCommand,
+	home *agentauth.HomeRequest,
+) error {
+	starts := nodeapi.LaunchesWorkspace(kind)
+
+	switch {
+	case !starts && (cmd.Name != "" || cmd.AgentConversation != ""):
+		return fmt.Errorf("the %s names an agent's start, which only a workspace's start does", kind)
+	case cmd.Name != "":
+		if err := workspace.CheckName(cmd.Name); err != nil {
+			return fmt.Errorf("the command's workspace name: %w", err)
+		}
+	}
+
+	if cmd.AgentConversation != "" && (cmd.Name == "" || !conversationRule.MatchString(cmd.AgentConversation)) {
+		return errors.New("the command's conversation is not a lower-case UUID beside the workspace's name")
+	}
+
+	if home != nil {
+		if _, err := r.homeAttacher(*home); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// attachStartHome attaches a start's home for compute, or answers nil for a start
+// carrying none.
+func (r *Runner) attachStartHome(ctx context.Context, compute string, home *agentauth.HomeRequest) (*HomeAttachment,
+	error,
+) {
+	if home == nil {
+		return nil, nil
+	}
+
+	att, err := r.attachHome(ctx, compute, *home)
+	if err != nil {
+		return nil, err
+	}
+
+	return &att, nil
 }
 
 // workspaceDeliver hands a running workspace's guest its renewed repository token

@@ -156,7 +156,7 @@ func TestAWorkspaceIsStartedWithItsNetworkOrNotAtAll(t *testing.T) {
 	r, host := launchingRunner(t, nil)
 
 	var out nodeapi.WorkspaceResult
-	if err := r.workspaceLaunch(t.Context(), nodeapi.CommandWorkspaceLaunch, aLaunch(), provider.WorkspaceDeliveries{}, &out); err != nil {
+	if err := r.workspaceLaunch(t.Context(), nodeapi.CommandWorkspaceLaunch, aLaunch(), provider.WorkspaceDeliveries{}, nil, &out); err != nil {
 		t.Fatalf("workspaceLaunch: %v", err)
 	}
 
@@ -197,7 +197,7 @@ func TestAWorkspaceIsStartedWithItsNetworkOrNotAtAll(t *testing.T) {
 		change(&cmd)
 
 		var out nodeapi.WorkspaceResult
-		if err := r.workspaceLaunch(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, provider.WorkspaceDeliveries{}, &out); err == nil {
+		if err := r.workspaceLaunch(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, provider.WorkspaceDeliveries{}, nil, &out); err == nil {
 			t.Errorf("%s: the launch succeeded", name)
 		}
 
@@ -219,7 +219,7 @@ func TestALaunchOfARunningWorkspaceIsAskedToFinish(t *testing.T) {
 	r, host := launchingRunner(t, map[string]*provider.Instance{name: {ID: name, Name: name, Running: true}})
 
 	var out nodeapi.WorkspaceResult
-	if err := r.workspaceLaunch(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, provider.WorkspaceDeliveries{}, &out); err != nil {
+	if err := r.workspaceLaunch(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, provider.WorkspaceDeliveries{}, nil, &out); err != nil {
 		t.Fatalf("workspaceLaunch: %v", err)
 	}
 
@@ -241,7 +241,7 @@ func TestALaunchOfAStoppedWorkspaceIsReconciledByTheBackend(t *testing.T) {
 	host.tearsDown = true
 
 	var out nodeapi.WorkspaceResult
-	if err := r.workspaceLaunch(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, provider.WorkspaceDeliveries{}, &out); err == nil {
+	if err := r.workspaceLaunch(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, provider.WorkspaceDeliveries{}, nil, &out); err == nil {
 		t.Fatal("the launch of a stopped workspace succeeded")
 	}
 
@@ -297,7 +297,7 @@ func TestAFailedStartSaysNothingStartedOnlyOnTheCheckoutsProof(t *testing.T) {
 			host.tearsDown, host.held, host.heldErr = true, tc.held, tc.heldErr
 
 			var out nodeapi.WorkspaceResult
-			if err := r.workspaceLaunch(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, provider.WorkspaceDeliveries{}, &out); err == nil {
+			if err := r.workspaceLaunch(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, provider.WorkspaceDeliveries{}, nil, &out); err == nil {
 				t.Fatal("the failed start succeeded")
 			}
 
@@ -802,7 +802,7 @@ func TestAWorkspaceIsStartedOnlyOnTheStoreItNames(t *testing.T) {
 
 		var out nodeapi.WorkspaceResult
 
-		err := r.workspaceLaunch(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, provider.WorkspaceDeliveries{}, &out)
+		err := r.workspaceLaunch(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, provider.WorkspaceDeliveries{}, nil, &out)
 
 		switch {
 		case c.starts && (err != nil || len(host.specs()) != 1):

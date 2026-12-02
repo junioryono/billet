@@ -101,6 +101,27 @@ type WorkspaceCapability struct {
 	// (provider.BrowserHost's BrowserReady), from VersionBrowserSessions (#1022). Absent,
 	// no session is placed on it.
 	Browsers bool `json:"browsers,omitempty"`
+	// Homes are the home backends it provisions an owner's credential home on, from
+	// VersionHomes (#513). A control plane whose workspaces have homes records a node
+	// that does not list its backend as running no workspace.
+	Homes []HomeBackend `json:"homes,omitempty"`
+}
+
+// HomeBackend is one backend a node provisions homes on: a list of objects, so what a
+// node proves of a backend (its reach, #1154) is added beside its kind.
+type HomeBackend struct {
+	Kind string `json:"kind"`
+}
+
+// ProvidesHomes reports whether c lists the home backend kind.
+func (c WorkspaceCapability) ProvidesHomes(kind string) bool {
+	for _, b := range c.Homes {
+		if b.Kind == kind {
+			return true
+		}
+	}
+
+	return false
 }
 
 // SnapshotEvidence is a golden's manifest on the wire: what its capture published,
@@ -181,9 +202,18 @@ type WorkspaceCommand struct {
 	// guest only after the fork is recorded proved unique and released (#938), since what
 	// a fork is given before then every fork of its golden could read. A launch, a fork, a
 	// resume and a deliver carry them; the plane, the node and the guest each refuse a
-	// kind they do not define (WorkspaceDelivery.Check). The repository token is the one
-	// kind defined (VersionRepositoryToken).
+	// kind they do not define (WorkspaceDelivery.Check). The repository token
+	// (VersionRepositoryToken), the secrets (VersionWorkspaceSecrets) and the home
+	// (VersionHomes) are the kinds defined.
 	Deliveries WorkspaceDeliveries `json:"deliveries,omitempty"`
+	// Name is the workspace's name, and AgentConversation the conversation its agent
+	// resumes (a UUID; empty starts a new one): a start's, from VersionHomes (#1151), the
+	// agent's Remote Control session titled by the name.
+	Name              string `json:"name,omitempty"`
+	AgentConversation string `json:"agent_conversation,omitempty"`
+	// Home is, on a workspace's destroy, the home whose key the node provisioned for this
+	// compute, revoked once its VMM is proved gone (#513, VersionHomes).
+	Home *HomeDelivery `json:"home,omitempty"`
 	// Browser is what a browser session's launch starts in its guest
 	// (CommandBrowserLaunch, VersionBrowserSessions): its engine's identity, and whether
 	// the engine learns the guest's own fields.
@@ -273,6 +303,46 @@ const DeliveryRepositoryToken = "repository-token"
 // once the fork is recorded proved unique and released. Secrets carries it.
 const DeliveryWorkspaceSecrets = "workspace-secrets"
 
+// DeliveryHome is a workspace's owner's credential home (#513, ADR-017): the backend and
+// the owner by GitHub's ids, from which the node provisions a key for this compute alone
+// and pushes the home to the guest's receiver, which mounts it. Home carries it, and no
+// credential: the node makes the key.
+const DeliveryHome = "home"
+
+// HomeBackendCephFS is a home on a CephFS subvolume its node provisions.
+const HomeBackendCephFS = "cephfs"
+
+// HomeDelivery is a home as the wire carries it: its backend, and its owner.
+type HomeDelivery struct {
+	Backend string    `json:"backend"`
+	Owner   HomeOwner `json:"owner"`
+}
+
+// HomeOwner is a home's owner by GitHub's ids, never a login, which can be renamed and
+// taken by someone else.
+type HomeOwner struct {
+	Org  int64 `json:"org"`
+	User int64 `json:"user"`
+}
+
+// Check refuses a home of a backend nothing defines, or an owner that is not GitHub's.
+func (h HomeDelivery) Check() error {
+	switch {
+	case h.Backend != HomeBackendCephFS:
+		return fmt.Errorf("a home on backend %q, which nothing defines", boundedKind(h.Backend))
+	case h.Owner.Org <= 0 || h.Owner.User <= 0:
+		return errors.New("a home's owner is a GitHub organisation and user, each by a positive id")
+	}
+
+	return nil
+}
+
+// LogValue renders a home by its backend and owner's ids, which are not secret.
+func (h HomeDelivery) LogValue() slog.Value {
+	return slog.GroupValue(slog.String("backend", h.Backend), slog.Int64("org", h.Owner.Org),
+		slog.Int64("user", h.Owner.User))
+}
+
 // WorkspaceDelivery is one thing handed to a workspace's guest at its delivery stage:
 // its kind, which says how the guest receives it and which issue defines it, and the
 // fields that kind reads.
@@ -287,6 +357,8 @@ type WorkspaceDelivery struct {
 	// VersionWorkspaceSecrets: the whole set the guest holds once it is applied, an empty
 	// one removing what it held.
 	Secrets *SecretSet `json:"secrets,omitempty"`
+	// Home is the owner's home (DeliveryHome), from VersionHomes.
+	Home *HomeDelivery `json:"home,omitempty"`
 }
 
 // SecretSet is a workspace's whole set of secrets as one delivery carries it.
@@ -445,8 +517,8 @@ func (d WorkspaceDelivery) Check() error {
 				"or a byte outside ASCII, which git could not be given")
 		case d.ExpiresAt.IsZero():
 			return errors.New("a repository token's delivery does not say when it expires")
-		case d.Secrets != nil:
-			return errors.New("a repository token's delivery carries a set of secrets")
+		case d.Secrets != nil || d.Home != nil:
+			return errors.New("a repository token's delivery carries another kind's fields")
 		}
 
 		return nil
@@ -454,11 +526,20 @@ func (d WorkspaceDelivery) Check() error {
 		switch {
 		case d.Secrets == nil:
 			return errors.New("a secrets delivery carries no set")
-		case d.Repository != "" || d.Token != nil || !d.ExpiresAt.IsZero():
-			return errors.New("a secrets delivery carries a repository token's fields")
+		case d.Repository != "" || d.Token != nil || !d.ExpiresAt.IsZero() || d.Home != nil:
+			return errors.New("a secrets delivery carries another kind's fields")
 		}
 
 		return d.Secrets.Check()
+	case DeliveryHome:
+		switch {
+		case d.Home == nil:
+			return errors.New("a home's delivery carries no home")
+		case d.Repository != "" || d.Token != nil || !d.ExpiresAt.IsZero() || d.Secrets != nil:
+			return errors.New("a home's delivery carries another kind's fields")
+		}
+
+		return d.Home.Check()
 	default:
 		return fmt.Errorf("a delivery of kind %q, which nothing defines", boundedKind(d.Kind))
 	}

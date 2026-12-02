@@ -187,7 +187,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 67
+	Version = 68
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -896,6 +896,23 @@ const (
 	// registered at this version (alloc.WorkspaceWireVersion), so it can always be given
 	// its secrets. MinVersion does not move.
 	VersionWorkspaceSecrets = 67
+
+	// VersionHomes is the version from which a workspace's launch, fork and resume may
+	// carry its owner's credential home as a delivery (WorkspaceDelivery of kind
+	// DeliveryHome, #513), which the node attaches (a cephfs home's key provisioned for this
+	// compute alone) and pushes to the guest's receiver to mount, once the fork is recorded
+	// proved unique and released; from which a workspace's destroy names the home whose key
+	// it revokes once its VMM is proved gone (WorkspaceCommand.Home); from which a start
+	// names the workspace and the conversation its agent starts on (WorkspaceCommand.Name,
+	// AgentConversation, #1151); and from which a registration says which home backends a
+	// node provisions (WorkspaceCapability.Homes).
+	//
+	// REFUSED, NEVER REPORTED: an older node would decode a start leniently, drop its home,
+	// and start the workspace without it, so a start carrying a home, and a destroy naming
+	// one, go only to a process at this version, and an older plane refuses a registration
+	// naming Homes (strict decoding), so a fleet upgrades its server first. MinVersion does
+	// not move.
+	VersionHomes = 68
 )
 
 // Range is the span of wire versions a build speaks, inclusive at both ends.

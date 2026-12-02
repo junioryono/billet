@@ -171,6 +171,10 @@ type Runner struct {
 	// power puts back the host's full CPU ceiling before a launch; nil on a
 	// node with no idle power policy.
 	power PowerRestorer
+	// homes attach a workspace owner's home on each backend this node provisions,
+	// by the backend's kind (#513); none attaches no home, and a start carrying one is
+	// refused before anything is asked of the backend.
+	homes map[string]HomeAttacher
 
 	// tending serializes Tend, which mutates custody entries in place and issues
 	// backend calls between reads. Separate from mu, which guards the map itself
