@@ -156,7 +156,7 @@ if [ -n "$shared" ]; then
 		elif [ ! -e "$codex/$f" ]; then
 			# NEVER OVER WHAT APPEARED MEANWHILE: a login made in the terminal between the
 			# test and the link wins, and is kept.
-			ln -s -- "$shared/$f" "$codex/$f" 2>/dev/null || [ -e "$codex/$f" ] || exit 1
+			ln -s -- "$shared/$f" "$codex/$f" 2>/dev/null || [ -e "$codex/$f" ] || [ -L "$codex/$f" ] || exit 1
 		fi
 	done
 fi

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -49,7 +50,12 @@ func (h homeRecord) request() agentauth.HomeRequest {
 }
 
 // releaseSweepBudget bounds one sweep's release of the homes no compute holds.
-const releaseSweepBudget = 2 * time.Minute
+const releaseSweepBudget = time.Minute
+
+// releaseSweepFailures is how many releases may fail in one sweep before it stops: a store
+// whose monitors answer and whose volumes module does not would otherwise cost a timeout
+// a record, on the node's loop.
+const releaseSweepFailures = 3
 
 // errStoreUnknown is a release whose store could not say where it is: the store did not
 // answer, and the sweep asks it nothing more this pass.
@@ -301,6 +307,11 @@ func (r *Runner) releaseUnchargedHomes(ctx context.Context, instances []*provide
 		listed[inst.Name] = true
 	}
 
+	// FROM A PLACE OF ITS OWN EACH PASS, so a record that is never let go of is not first
+	// at every sweep, ahead of the ones after it.
+	start, failures := rand.IntN(len(recorded)), 0
+	recorded = append(recorded[start:], recorded[:start]...)
+
 	for _, compute := range recorded {
 		if ctx.Err() != nil {
 			return
@@ -337,7 +348,7 @@ func (r *Runner) releaseUnchargedHomes(ctx context.Context, instances []*provide
 			r.log.Warn("could not let go of the home of a compute the ledger no longer charges; asked again at the "+
 				"next sweep", "compute", compute, "error", err)
 
-			if errors.Is(err, errStoreUnknown) || ctx.Err() != nil {
+			if failures++; errors.Is(err, errStoreUnknown) || ctx.Err() != nil || failures >= releaseSweepFailures {
 				return
 			}
 

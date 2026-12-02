@@ -43,6 +43,11 @@ type recordingHomes struct {
 	whereAfterDetach string
 	detachedOnce     bool
 	wheres           int
+	// whereAfterAttach, when set, is what Where answers once an attach has run; attempts
+	// counts every detach asked, failed or not.
+	whereAfterAttach string
+	attachedOnce     bool
+	attempts         int
 }
 
 func (h *recordingHomes) Where(context.Context) (string, error) {
@@ -57,6 +62,10 @@ func (h *recordingHomes) Where(context.Context) (string, error) {
 
 	if h.detachedOnce && h.whereAfterDetach != "" {
 		return h.whereAfterDetach, nil
+	}
+
+	if h.attachedOnce && h.whereAfterAttach != "" {
+		return h.whereAfterAttach, nil
 	}
 
 	if h.where == "" {
@@ -80,6 +89,7 @@ func (h *recordingHomes) Attach(_ context.Context, compute string, req agentauth
 		return HomeAttachment{}, h.attachErr
 	}
 
+	h.attachedOnce = true
 	h.attached = append(h.attached, compute+"/"+req.Backend)
 
 	return HomeAttachment{
@@ -96,6 +106,8 @@ func (h *recordingHomes) Attach(_ context.Context, compute string, req agentauth
 func (h *recordingHomes) Detach(_ context.Context, compute string, req agentauth.HomeRequest) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+
+	h.attempts++
 
 	if h.detachErr != nil {
 		return h.detachErr
@@ -964,5 +976,128 @@ func TestAFailedStartOfNoComputeKeepsItsAnswer(t *testing.T) {
 	res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, false)
 	if res.OK || !res.Workspace.NothingStarted {
 		t.Errorf("a start of a compute that is not one answered %+v", res)
+	}
+}
+
+// A DESTROY ON THIS NODE OF A COMPUTE WHOSE RECORD ANOTHER NODE WROTE LETS GO OF NOTHING:
+// this node's proof of its own VMM says nothing of the one the writer gave a key to.
+func TestADestroyLeavesAnotherNodesRecord(t *testing.T) {
+	t.Parallel()
+
+	compute := strings.Repeat("c", workspace.IDLength)
+	homes := &recordingHomes{}
+	r, _ := homesRunner(t, nil, homes)
+
+	if err := r.holdHomeRecords(); err != nil {
+		t.Fatal(err)
+	}
+
+	foreign := `{"compute":"` + compute + `","node":"other-host","backend":"cephfs","org":42,"user":7,` +
+		`"where":"cephfs homes/billet"}`
+	if err := os.WriteFile(filepath.Join(r.homeRecords, compute+".json"), []byte(foreign), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceDestroy,
+		nodeapi.WorkspaceCommand{Compute: compute, Provider: config.ProviderFirecracker}, false)
+	if res.OK || res.Workspace.Stopped || !strings.Contains(res.Error, "other-host") {
+		t.Errorf("a destroy over another node's record answered %+v", res)
+	}
+
+	if _, detached := homes.seen(); len(detached) != 0 {
+		t.Errorf("another node's home was let go of: %v", detached)
+	}
+}
+
+// A RECORD, OR ITS DIRECTORY, ANOTHER ACCOUNT COULD WRITE IS COULD-NOT-TELL: it could name
+// another owner, and prove that one's key absent in place of the real one.
+func TestARecordOthersCouldWriteIsCouldNotTell(t *testing.T) {
+	t.Parallel()
+
+	for label, loosen := range map[string]func(r *Runner, record string) error{
+		"a record others write":     func(_ *Runner, record string) error { return os.Chmod(record, 0o666) },
+		"a record its group writes": func(_ *Runner, record string) error { return os.Chmod(record, 0o620) },
+		"a directory others write":  func(r *Runner, _ string) error { return os.Chmod(r.homeRecords, 0o777) },
+	} {
+		t.Run(label, func(t *testing.T) {
+			t.Parallel()
+
+			compute := strings.Repeat("c", workspace.IDLength)
+			homes := &recordingHomes{}
+			r, _ := homesRunner(t, nil, homes)
+
+			req := agentauth.HomeRequest{Backend: nodeapi.HomeBackendCephFS, Owner: agentauth.Owner{Org: 42, User: 7}}
+			if err := r.recordHome(compute, req, "cephfs homes/billet"); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := loosen(r, filepath.Join(r.homeRecords, compute+".json")); err != nil {
+				t.Fatal(err)
+			}
+
+			res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceDestroy,
+				nodeapi.WorkspaceCommand{Compute: compute, Provider: config.ProviderFirecracker}, false)
+			if res.OK || res.Workspace.Stopped {
+				t.Errorf("a destroy over %s answered %+v", label, res)
+			}
+
+			if _, detached := homes.seen(); len(detached) != 0 {
+				t.Errorf("%s was let go of: %v", label, detached)
+			}
+		})
+	}
+}
+
+// A HOME GIVEN WHILE ITS STORE MOVED IS NOT DELIVERED, and its record is kept for whatever
+// was given.
+func TestAHomeGivenWhileItsStoreMovedIsNotDelivered(t *testing.T) {
+	t.Parallel()
+
+	cmd := aLaunch()
+	cmd.Deliveries = nodeapi.WorkspaceDeliveries{aHomeDelivery()}
+
+	homes := &recordingHomes{whereAfterAttach: "cephfs elsewhere/billet"}
+	r, host := homesRunner(t, nil, homes)
+
+	res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, false)
+	if res.OK || !strings.Contains(res.Error, "changed or could not be told while it was given") {
+		t.Errorf("a start whose store moved while its home was given answered %+v", res)
+	}
+
+	if len(host.specs()) != 0 {
+		t.Error("a home given while its store moved was delivered")
+	}
+
+	if _, found, err := r.readHomeRecord(cmd.Compute); err != nil || !found {
+		t.Errorf("the record of what was given is gone (%v)", err)
+	}
+}
+
+// A SWEEP STOPS AFTER A FEW FAILED RELEASES: a store whose monitors answer and whose
+// volumes module does not would otherwise cost the node's loop a timeout a record.
+func TestASweepStopsAfterAFewFailedReleases(t *testing.T) {
+	t.Parallel()
+
+	homes := &recordingHomes{failDetach: map[string]bool{}}
+	r, _ := homesRunner(t, nil, homes)
+
+	req := agentauth.HomeRequest{Backend: nodeapi.HomeBackendCephFS, Owner: agentauth.Owner{Org: 42, User: 7}}
+	for _, c := range "abcdef" {
+		compute := strings.Repeat(string(c), workspace.IDLength)
+		homes.failDetach[compute] = true
+
+		if err := r.recordHome(compute, req, "cephfs homes/billet"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	r.releaseUnchargedHomes(t.Context(), nil)
+
+	homes.mu.Lock()
+	attempts := homes.attempts
+	homes.mu.Unlock()
+
+	if attempts != releaseSweepFailures {
+		t.Errorf("a sweep asked %d failing releases, want %d before it stopped", attempts, releaseSweepFailures)
 	}
 }

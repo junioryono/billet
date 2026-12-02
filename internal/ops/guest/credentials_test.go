@@ -465,6 +465,29 @@ func TestTwoAgentStartsScatterTheirPIDs(t *testing.T) {
 	}
 }
 
+// THE START SCATTERS ITS PID BEFORE IT STARTS THE AGENT: the call is in agentStart, ahead of
+// the command that runs the runner's prelude and tmux.
+func TestTheAgentsStartScattersItsPIDFirst(t *testing.T) {
+	t.Parallel()
+
+	raw, err := os.ReadFile("agent.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, body, found := strings.Cut(string(raw), "\nfunc agentStart(")
+	if !found {
+		t.Fatal("agent.go has no agentStart")
+	}
+
+	body, _, _ = strings.Cut(body, "\n}\n")
+
+	scatter, start := strings.Index(body, "scatterPID(procSysKernel)"), strings.Index(body, `exec.CommandContext(ctx, "/bin/sh"`)
+	if scatter < 0 || start < 0 || scatter > start {
+		t.Errorf("agentStart does not scatter its pid before it starts the agent (at %d, start at %d)", scatter, start)
+	}
+}
+
 // A SECRET NEVER SAYS WHERE THE AGENT'S CONFIGURATION IS, nor anything else the start
 // sets: an owner's ANTHROPIC_API_KEY reaches the agent, a CLAUDE_CONFIG_DIR does not.
 func TestASecretNeverSetsTheAgentsOwnNames(t *testing.T) {
