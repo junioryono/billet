@@ -742,7 +742,8 @@ func networkAuthority(authority string, withPort bool) bool {
 
 	if strings.HasPrefix(host, "[") {
 		inside, after, found := strings.Cut(host[1:], "]")
-		if !found || net.ParseIP(inside) == nil || !validPort(after, withPort) {
+		// AN IPv6 LITERAL, as brackets are for: anything else in them is no host.
+		if !found || !strings.Contains(inside, ":") || net.ParseIP(inside) == nil || !validPort(after, withPort) {
 			return false
 		}
 
