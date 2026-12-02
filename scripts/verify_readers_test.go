@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -288,6 +289,9 @@ func evalPath(e ast.Expr, consts map[string]string) (string, bool) {
 	return "", false
 }
 
+// holdsGo remembers, by directory, whether it holds a Go file.
+var holdsGo sync.Map
+
 // nearestPackage is the directory verify-changed.sh selects for a changed path
 // by proximity: the nearest directory at or above the path's own, with anything
 // from a testdata component on cut off, that holds a Go file; "" for none.
@@ -301,8 +305,16 @@ func nearestPackage(root, target string) string {
 	}
 
 	for ; d != "."; d = path.Dir(d) {
-		// A PATTERN WITHOUT SYNTAX ERRORS, so Glob's one error cannot occur.
-		if goFiles, err := filepath.Glob(filepath.Join(root, filepath.FromSlash(d), "*.go")); err == nil && len(goFiles) > 0 {
+		key := root + "\x00" + d
+
+		held, ok := holdsGo.Load(key)
+		if !ok {
+			// A PATTERN WITHOUT SYNTAX ERRORS, so Glob's one error cannot occur.
+			goFiles, err := filepath.Glob(filepath.Join(root, filepath.FromSlash(d), "*.go"))
+			held, _ = holdsGo.LoadOrStore(key, err == nil && len(goFiles) > 0)
+		}
+
+		if goHere, ok := held.(bool); ok && goHere {
 			return d
 		}
 	}
@@ -653,6 +665,48 @@ func TestTheRepositorysReadersAreSelected(t *testing.T) {
 			}
 		}
 	})
+}
+
+// A DIRECTORY READ IS A READ TO DECLARE WHEREVER A FILE UNDER IT BELONGS TO
+// ANOTHER PACKAGE: proximity selects the reader for its own files, and the
+// nested package for the files under it.
+func TestADirectoryReadCrossingANestedPackageIsARead(t *testing.T) {
+	t.Parallel()
+
+	// tree writes files under a root of its own, since what a directory holds is
+	// remembered by root.
+	tree := func(names ...string) (string, map[string]bool) {
+		root := t.TempDir()
+		tracked := map[string]bool{}
+
+		for _, name := range names {
+			if err := os.MkdirAll(filepath.Join(root, filepath.Dir(name)), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := os.WriteFile(filepath.Join(root, name), []byte("package x\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			tracked[name] = true
+		}
+
+		return root, tracked
+	}
+
+	holds := map[string]bool{"pkg": true, "pkg/fixtures": true, "pkg/fixtures/sub": true}
+
+	root, tracked := tree("pkg/a.go", "pkg/fixtures/x.json", "pkg/fixtures/sub/y.json")
+	if _, _, ok := readTarget(root, "pkg", "fixtures", tracked, holds); ok {
+		t.Fatal("a directory every file under which is the reader's was taken for a read to declare")
+	}
+
+	root, tracked = tree("pkg/a.go", "pkg/fixtures/x.json", "pkg/fixtures/sub/y.json", "pkg/fixtures/sub/b.go")
+	if target, isDir, ok := readTarget(root, "pkg", "fixtures", tracked, holds); !ok || !isDir ||
+		target != "pkg/fixtures" {
+		t.Fatalf("a directory under which a nested package holds a file read as %q, %v, %v; want a "+
+			"directory read to declare", target, isDir, ok)
+	}
 }
 
 // EVERY LINE OF THE DECLARATION NAMES A PACKAGE AND A PATH THAT EXIST, so a

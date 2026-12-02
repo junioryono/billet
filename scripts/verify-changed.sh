@@ -94,7 +94,7 @@ if [ "${1-}" = --select-for ]; then
 			normal=${normal#./}
 		done
 		case "$normal" in
-		"" | . | .. | /* | ../* | */.. | */../* | */. | */./* | *//*)
+		"" | . | .. | /* | ../* | */.. | */../* | */. | */./* | *//* | */)
 			cannot_tell "--select-for takes paths inside the checkout, relative to its root and without . or .. components: $path"
 			;;
 		esac
@@ -261,11 +261,16 @@ tf_files=()
 notes=()
 
 # add_pkg DIR WHY PATH selects the package in DIR for the changed PATH, and under
-# --select-for says so.
+# --select-for keeps the pair, which is reported once the selection is final.
+sel_path=()
+sel_dir=()
+sel_why=()
 add_pkg() {
 	local dir=$1 why=$2 path=$3
 	if [ "$select_only" -eq 1 ]; then
-		printf 'verify: select: %s -> %s (%s)\n' "$path" "$dir" "$why"
+		sel_path+=("$path")
+		sel_dir+=("$dir")
+		sel_why+=("$why")
 	fi
 	if contains "$dir" ${pkg_dirs[@]+"${pkg_dirs[@]}"}; then
 		return
@@ -449,7 +454,7 @@ fi
 # its embeds and its tests', its embed patterns and its tests', each separated by
 # US (\037, which no path billet keeps holds), and its error, quoted so it stays
 # on its line.
-listing='{{.ImportPath}}{{"\t"}}{{join .Imports " "}} {{join .TestImports " "}} {{join .XTestImports " "}}{{"\t"}}{{range .EmbedFiles}}{{.}}{{"\037"}}{{end}}{{range .TestEmbedFiles}}{{.}}{{"\037"}}{{end}}{{range .XTestEmbedFiles}}{{.}}{{"\037"}}{{end}}{{"\t"}}{{range .EmbedPatterns}}{{.}}{{"\037"}}{{end}}{{range .TestEmbedPatterns}}{{.}}{{"\037"}}{{end}}{{range .XTestEmbedPatterns}}{{.}}{{"\037"}}{{end}}{{"\t"}}{{with .Error}}{{printf "%q" .Err}}{{end}}'
+listing='{{.ImportPath}}{{"\t"}}{{join .Imports " "}} {{join .TestImports " "}} {{join .XTestImports " "}}{{"\t"}}{{range .EmbedFiles}}{{.}}{{"\037"}}{{end}}{{range .TestEmbedFiles}}{{.}}{{"\037"}}{{end}}{{range .XTestEmbedFiles}}{{.}}{{"\037"}}{{end}}{{"\t"}}{{range .EmbedPatterns}}{{.}}{{"\037"}}{{end}}{{range .TestEmbedPatterns}}{{.}}{{"\037"}}{{end}}{{range .XTestEmbedPatterns}}{{.}}{{"\037"}}{{end}}{{"\t"}}{{with .Error}}{{printf "%q" .Err}}{{else}}{{range .DepsErrors}}{{printf "%q" .Err}}{{end}}{{end}}'
 for m in ${embed_modules[@]+"${embed_modules[@]}"}; do
 	label=$m
 	[ "$m" = . ] && label="the root module"
@@ -489,7 +494,11 @@ for m in ${embed_modules[@]+"${embed_modules[@]}"}; do
 			out = "^"
 			for (i = 1; i <= length(p); i++) {
 				c = substr(p, i, 1)
-				if (inclass) {
+				if (c == "\\" && i < length(p)) {
+					i++
+					c = substr(p, i, 1)
+					out = out (index("\\.+()|{}^$*?[]", c) > 0 ? "\\" c : c)
+				} else if (inclass) {
 					out = out c
 					if (c == "]") inclass = 0
 				} else if (c == "*") {
@@ -497,9 +506,9 @@ for m in ${embed_modules[@]+"${embed_modules[@]}"}; do
 				} else if (c == "?") {
 					out = out "[^/]"
 				} else if (c == "[") {
-					out = out "["
+					# A CLASS NEVER MATCHES A SEPARATOR in path.Match.
 					inclass = 1
-					if (substr(p, i + 1, 1) == "^") { out = out "^"; i++ }
+					if (substr(p, i + 1, 1) == "^") { out = out "[^/"; i++ } else out = out "["
 				} else if (index("\\.+()|{}^$", c) > 0) {
 					out = out "\\" c
 				} else {
@@ -623,6 +632,15 @@ if [ "${#not_here[@]}" -gt 0 ] && [ "${#pkg_dirs[@]}" -gt 0 ]; then
 fi
 
 if [ "$select_only" -eq 1 ]; then
+	# WHAT IS CHECKED, AND WHAT IS LEFT TO CI, after the host's filter: a package
+	# the filter dropped is never reported as selected.
+	for i in ${sel_dir[@]+"${!sel_dir[@]}"}; do
+		if contains "${sel_dir[$i]}" ${pkg_dirs[@]+"${pkg_dirs[@]}"}; then
+			printf 'verify: select: %s -> %s (%s)\n' "${sel_path[$i]}" "${sel_dir[$i]}" "${sel_why[$i]}"
+		else
+			printf 'verify: ci: %s -> %s (%s)\n' "${sel_path[$i]}" "${sel_dir[$i]}" "${sel_why[$i]}"
+		fi
+	done
 	if [ "${#failed[@]}" -gt 0 ]; then
 		printf 'verify: could not tell what the paths select: %s\n' "${failed[*]}" >&2
 		exit 2

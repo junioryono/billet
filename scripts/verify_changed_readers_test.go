@@ -24,7 +24,9 @@ func readersFixture(t *testing.T) (dir, bin string) {
 
 	for rel, body := range map[string]string{
 		"s/s.go": "package s\n\nimport \"embed\"\n\n//go:embed x.sh\nvar X string\n\n" +
-			"//go:embed assets\nvar Assets embed.FS\n",
+			"//go:embed assets\nvar Assets embed.FS\n\n//go:embed g?.txt\nvar G embed.FS\n",
+		"s/g1.txt":               "g1\n",
+		"s/g2.txt":               "g2\n",
 		"s/x.sh":                 "echo one\n",
 		"s/y.txt":                "one\n",
 		"s/z.txt":                "nothing reads or embeds this\n",
@@ -33,12 +35,18 @@ func readersFixture(t *testing.T) (dir, bin string) {
 		"s/assets/CLAUDE.md":     "# instructions, embedded all the same\n",
 		"s/assets/deep/only.txt": "the one file of its directory\n",
 		"lxe/lxe_linux.go":       "package lxe\n\nimport _ \"embed\"\n\n//go:embed data.txt\nvar D string\n",
-		"lxe/data.txt":           "data\n",
-		"s/s_test.go":            "package s\n\nimport _ \"embed\"\n\n//go:embed t.txt\nvar T string\n",
-		"s/t.txt":                "t\n",
-		"s/x_test.go":            "package s_test\n\nimport _ \"embed\"\n\n//go:embed xt.txt\nvar XT string\n",
-		"s/xt.txt":               "xt\n",
-		"lx/lx_linux.go":         "package lx\n\nimport \"example.com/fixture/s\"\n\nfunc L() string { return s.X }\n",
+		"lxe/lxe_linux_test.go": "package lxe\n\nimport \"testing\"\n\n" +
+			"func TestD(t *testing.T) { t.Log(\"package lxe was tested\", D) }\n",
+		"lxe/data.txt":      "data\n",
+		"dxe/dxe_darwin.go": "package dxe\n\nimport _ \"embed\"\n\n//go:embed data.txt\nvar D string\n",
+		"dxe/dxe_darwin_test.go": "package dxe\n\nimport \"testing\"\n\n" +
+			"func TestD(t *testing.T) { t.Log(\"package dxe was tested\", D) }\n",
+		"dxe/data.txt":   "data\n",
+		"s/s_test.go":    "package s\n\nimport _ \"embed\"\n\n//go:embed t.txt\nvar T string\n",
+		"s/t.txt":        "t\n",
+		"s/x_test.go":    "package s_test\n\nimport _ \"embed\"\n\n//go:embed xt.txt\nvar XT string\n",
+		"s/xt.txt":       "xt\n",
+		"lx/lx_linux.go": "package lx\n\nimport \"example.com/fixture/s\"\n\nfunc L() string { return s.X }\n",
 		"lx/lx_linux_test.go": "package lx\n\nimport \"testing\"\n\n" +
 			"func TestL(t *testing.T) { t.Log(\"package lx was tested\") }\n",
 		"u/u.go": "package u\n\nimport \"example.com/fixture/s\"\n\nfunc U() string { return s.X }\n",
@@ -117,7 +125,7 @@ func TestVerifyTestsWhatReadsAChangedFile(t *testing.T) {
 		})
 	}
 
-	for _, deleted := range []string{"s/assets/a.txt", "s/assets/deep/only.txt"} {
+	for _, deleted := range []string{"s/assets/a.txt", "s/assets/deep/only.txt", "s/g1.txt"} {
 		t.Run("a file deleted from an embedded directory selects the embedder's importers: "+deleted, func(t *testing.T) {
 			t.Parallel()
 
@@ -149,27 +157,40 @@ func TestVerifyTestsWhatReadsAChangedFile(t *testing.T) {
 		}
 	})
 
-	// A PACKAGE THAT DOES NOT BUILD HERE IS CI'S, however it was selected: lxe sits
-	// beside its changed file and embeds it, and has only linux files.
-	t.Run("a package that does not build on this host is left to CI", func(t *testing.T) {
-		t.Parallel()
+	// A PACKAGE THAT DOES NOT BUILD HERE IS CI'S, however it was selected: lxe and
+	// dxe each sit beside a changed file they embed, lxe with linux files alone and
+	// dxe with darwin files alone, so on either host one is checked and the other
+	// left to CI, and --select-for says which.
+	for _, pkg := range []struct{ name, goos string }{{"lxe", "linux"}, {"dxe", "darwin"}} {
+		t.Run("a package built only for "+pkg.goos, func(t *testing.T) {
+			t.Parallel()
 
-		dir, bin := readersFixture(t)
-		hookWrite(t, dir, "lxe/data.txt", "changed\n")
+			dir, bin := readersFixture(t)
+			hookWrite(t, dir, pkg.name+"/data.txt", "changed\n")
 
-		code, out := runVerify(t, dir, bin)
-		if runtime.GOOS == "linux" {
-			wantVerify(t, out, code, 0, "ok  \texample.com/fixture/lxe")
+			code, out := runVerify(t, dir, bin)
+			selectCode, selectOut := runSelectFor(t, dir, bin, pkg.name+"/data.txt")
 
-			return
-		}
+			if selectCode != 0 {
+				t.Fatalf("--select-for exited %d\n%s", selectCode, selectOut)
+			}
 
-		wantVerify(t, out, code, 0, "lxe does not build on this host", "CI tests it, not this check")
+			if runtime.GOOS == pkg.goos {
+				wantVerify(t, out, code, 0, "ok  \texample.com/fixture/"+pkg.name)
+				wantVerify(t, selectOut, 0, 0, "verify: select: "+pkg.name+"/data.txt -> "+pkg.name)
 
-		if strings.Contains(out, "go vet ./lxe") || strings.Contains(out, "go test -p 2 ./lxe") {
-			t.Errorf("a package that does not build here was checked:\n%s", out)
-		}
-	})
+				return
+			}
+
+			wantVerify(t, out, code, 0, pkg.name+" does not build on this host", "CI tests it, not this check")
+			wantVerify(t, selectOut, 0, 0, "verify: ci: "+pkg.name+"/data.txt -> "+pkg.name)
+
+			if strings.Contains(out, "go vet ./"+pkg.name) || strings.Contains(out, "go test -p 2 ./"+pkg.name) ||
+				strings.Contains(selectOut, "verify: select: "+pkg.name+"/data.txt -> "+pkg.name+" ") {
+				t.Errorf("a package that does not build here was checked or reported selected:\n%s\n%s", out, selectOut)
+			}
+		})
+	}
 
 	t.Run("an error in a test's embed is could-not-tell", func(t *testing.T) {
 		t.Parallel()
@@ -214,7 +235,7 @@ func TestVerifyTestsWhatReadsAChangedFile(t *testing.T) {
 		dir, bin := readersFixture(t)
 
 		for _, p := range []string{"/etc/hosts", "../outside", "s/../../outside", ".//etc/hosts", "s/./x.sh",
-			"s//x.sh", ".", ""} {
+			"s//x.sh", "s/y.txt/", ".", ""} {
 			code, out := runSelectFor(t, dir, bin, p)
 			wantVerify(t, out, code, 2, "--select-for takes paths inside the checkout")
 		}
