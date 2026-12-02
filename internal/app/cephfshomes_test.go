@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -127,6 +129,48 @@ func TestACephFSHomeCarriesTheKeyItsComputeMountsWith(t *testing.T) {
 	if _, err := h.Home(t.Context(), ownedWorkspace(42, 7), workspace.Compute{ID: "not-a-compute"}); !errors.Is(err,
 		workspacectl.ErrHomeRefused) {
 		t.Errorf("a key for what is not a compute = %v, want refused", err)
+	}
+}
+
+// THE HOMES CLUSTER'S ceph.conf IS PINNED AT START: what a running control plane's commands
+// name is a copy of the conf as it was then, its own and no one else's, so a conf repointed
+// on disk cannot move the cluster under keys this process gave or revokes.
+func TestTheHomesClustersConfIsPinnedAtStart(t *testing.T) {
+	t.Parallel()
+
+	conf := filepath.Join(t.TempDir(), "ceph.conf")
+	if err := os.WriteFile(conf, []byte("[global]\nmon_host = 10.20.0.5\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	pinned, err := pinCephConf(config.CephFSHomesConfig{ConfPath: conf, FS: "homes", Group: "billet"})
+	if err != nil {
+		t.Fatalf("pinCephConf: %v", err)
+	}
+
+	t.Cleanup(func() { _ = os.RemoveAll(filepath.Dir(pinned.ConfPath)) })
+
+	if pinned.ConfPath == conf || pinned.FS != "homes" {
+		t.Fatalf("the pinned block is %+v, want the same block naming a copy", pinned)
+	}
+
+	if err := os.WriteFile(conf, []byte("[global]\nmon_host = 10.99.0.5\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := os.ReadFile(pinned.ConfPath)
+	if err != nil || !strings.Contains(string(got), "10.20.0.5") {
+		t.Fatalf("the pinned conf reads %q, %v, want the conf as it was at start", got, err)
+	}
+
+	for path, want := range map[string]os.FileMode{pinned.ConfPath: 0o600, filepath.Dir(pinned.ConfPath): 0o700} {
+		if st, err := os.Stat(path); err != nil || st.Mode().Perm() != want {
+			t.Errorf("%s is %v (%v), want %v", path, st.Mode().Perm(), err, want)
+		}
+	}
+
+	if _, err := pinCephConf(config.CephFSHomesConfig{ConfPath: filepath.Join(t.TempDir(), "absent.conf")}); err == nil {
+		t.Error("a conf that is not there was pinned")
 	}
 }
 

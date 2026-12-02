@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/nodeapi"
+	"github.com/junioryono/billet/internal/regularfile"
 	"github.com/junioryono/billet/internal/store/ceph"
 	"github.com/junioryono/billet/internal/workspace"
 	"github.com/junioryono/billet/internal/workspacectl"
@@ -40,13 +43,57 @@ var (
 
 // NewCephFSHomes builds the control plane's cephfs homes from
 // server.workspaces.homes.cephfs and its deployment.
+//
+// ITS ceph.conf IS READ ONCE, AT START, and every command this process runs names that
+// copy (#1157, #1214): the ceph client takes the cluster from the conf it is handed and
+// does not hold it to an fsid (`--fsid` another cluster's was answered by that cluster,
+// measured on 20.2.0 against 20.2.3, 2026-12-02), so a conf repointed while this process
+// runs would let a key be authorized on one cluster and its absence proved on another. A
+// cluster moved is this control plane's next start's, which holds every key given before
+// could-not-tell at its place.
 func NewCephFSHomes(cfg config.CephFSHomesConfig, deployment string) (*CephFSHomes, error) {
-	homes, err := ceph.NewHomes(cfg, deployment)
+	pinned, err := pinCephConf(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("server.workspaces.homes.cephfs: %w", err)
+	}
+
+	homes, err := ceph.NewHomes(pinned, deployment)
 	if err != nil {
 		return nil, fmt.Errorf("server.workspaces.homes.cephfs: %w", err)
 	}
 
 	return &CephFSHomes{homes: homes}, nil
+}
+
+// maxCephConf bounds the ceph.conf a control plane reads for its homes.
+const maxCephConf = 1 << 20
+
+// pinCephConf is cfg with its ceph.conf copied, as it is now, into a directory of this
+// process's own (0700, the file 0600), and ConfPath naming the copy.
+func pinCephConf(cfg config.CephFSHomesConfig) (config.CephFSHomesConfig, error) {
+	path := cfg.ConfPath
+	if path == "" {
+		path = config.DefaultCephConf
+	}
+
+	raw, err := regularfile.ReadFile(path, maxCephConf, regularfile.Options{})
+	if err != nil {
+		return cfg, fmt.Errorf("read the homes cluster's ceph.conf: %w", err)
+	}
+
+	dir, err := os.MkdirTemp("", "billet-homes-conf-")
+	if err != nil {
+		return cfg, fmt.Errorf("keep the homes cluster's ceph.conf: %w", err)
+	}
+
+	pinned := filepath.Join(dir, "ceph.conf")
+	if err := os.WriteFile(pinned, raw, 0o600); err != nil {
+		return cfg, fmt.Errorf("keep the homes cluster's ceph.conf: %w", err)
+	}
+
+	cfg.ConfPath = pinned
+
+	return cfg, nil
 }
 
 // Backend is config.HomesCephFS.
