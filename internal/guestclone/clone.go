@@ -151,17 +151,24 @@ func Clone(ctx context.Context, req Request, checkout string, opts Options) Outc
 		//
 		// ITS REPOSITORY ON THE VOLUME: a .git naming another's objects, refs or configuration
 		// (commondir, alternates), or whose configuration is no plain file, is no clone.
-		if err := plainGitDir(root); err != nil {
-			return Outcome{State: Refused, Reason: NotEmpty}
-		}
+		//
+		// AN INSPECTION THAT COULD NOT RUN SAYS NOTHING of what the checkout holds: it is
+		// asked again within the bound, and one never answered is failed (timed out past the
+		// bound), never a refusal for what the checkout holds, nor a clone pending for good.
+		ours, err := retryInspection(ctx, func() (bool, error) {
+			plain, err := plainGitDir(root)
+			if err != nil || !plain {
+				return false, err
+			}
 
-		switch ours, err := r.isOrigin(ctx, checkout, opts.url(req.Repository)); {
+			return r.isOrigin(ctx, checkout, opts.url(req.Repository))
+		})
+
+		switch {
 		case err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded):
 			return Outcome{State: Refused, Reason: TimedOut}
 		case err != nil:
-			// AN INSPECTION THAT COULD NOT RUN SAYS NOTHING: the clone stays pending, and the
-			// next run asks again.
-			return Outcome{State: Pending}
+			return Outcome{State: Refused, Reason: Failed}
 		case !ours:
 			return Outcome{State: Refused, Reason: NotEmpty}
 		}
@@ -657,6 +664,12 @@ func (r runner) cloned(ctx context.Context, checkout string) Outcome {
 		return Outcome{State: Refused, Reason: Failed}
 	}
 
+	// NO REF AT ALL, read by descriptor as well as by git: git leaves a dangling symbolic
+	// ref out of its list without a word.
+	if none, err := holdsNoRef(checkout); err != nil || !none {
+		return Outcome{State: Refused, Reason: Failed}
+	}
+
 	if refs, err := r.quietOutput(ctx, checkout, "for-each-ref", "--count=1", "--format=%(refname)"); err == nil &&
 		refs == "" {
 		return Outcome{State: Cloned}
@@ -813,7 +826,7 @@ func (r runner) isOrigin(ctx context.Context, dir, url string) (bool, error) {
 
 	var stdout, stderr boundedBuffer
 
-	cmd := r.command(ctx, home, "config", "--null", "--get-all", "remote.origin.url")
+	cmd := r.command(ctx, home, "config", "--no-includes", "--null", "--get-all", "remote.origin.url")
 	cmd.Dir = dir
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -827,7 +840,17 @@ func (r runner) isOrigin(ctx context.Context, dir, url string) (bool, error) {
 		return false, err
 	}
 
-	return stdout.b.String() == url+"\x00" && !strings.Contains(url, "@"), nil
+	if stdout.b.String() != url+"\x00" || strings.Contains(url, "@") {
+		return false, nil
+	}
+
+	// AND THE URL GIT WOULD FETCH FROM IS IT, no url.*.insteadOf rewriting it.
+	fetched, err := r.quietOutput(ctx, dir, "ls-remote", "--get-url", "origin")
+	if err != nil {
+		return false, err
+	}
+
+	return fetched == url, nil
 }
 
 // exitCode is the status a command that ran to its end answered, -1 for one that did not.
@@ -843,29 +866,147 @@ func exitCode(err error) int {
 	return -1
 }
 
-// plainGitDir refuses a .git in root that names another directory's repository: a
-// commondir, an alternates file, or a configuration that is no plain file.
-func plainGitDir(root int) error {
+// plainGitDir reports whether root's .git is a repository of the volume's own: no
+// commondir and no alternates naming another's, a configuration that is a plain file, and
+// objects and refs that are directories of its own, not links. An error is could-not-tell.
+func plainGitDir(root int) (bool, error) {
 	git, err := openDir(root, ".git")
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer unix.Close(git)
 
 	for _, name := range []string{"commondir", "objects/info/alternates"} {
 		var st unix.Stat_t
-		if err := unix.Fstatat(git, name, &st, unix.AT_SYMLINK_NOFOLLOW); !errors.Is(err, unix.ENOENT) {
-			return fmt.Errorf("guestclone: the checkout's .git names %s", name)
+
+		switch err := unix.Fstatat(git, name, &st, unix.AT_SYMLINK_NOFOLLOW); {
+		case err == nil:
+			return false, nil
+		case !errors.Is(err, unix.ENOENT) && !errors.Is(err, unix.ENOTDIR):
+			return false, err
 		}
 	}
 
-	var st unix.Stat_t
-	if err := unix.Fstatat(git, "config", &st, unix.AT_SYMLINK_NOFOLLOW); err != nil ||
-		st.Mode&unix.S_IFMT != unix.S_IFREG {
-		return errors.New("guestclone: the checkout's .git has no plain configuration")
+	for name, kind := range map[string]uint32{"config": unix.S_IFREG, "objects": unix.S_IFDIR, "refs": unix.S_IFDIR} {
+		var st unix.Stat_t
+		if err := unix.Fstatat(git, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			if errors.Is(err, unix.ENOENT) {
+				return false, nil
+			}
+
+			return false, err
+		}
+
+		if uint32(st.Mode)&unix.S_IFMT != kind {
+			return false, nil
+		}
 	}
 
-	return nil
+	return true, nil
+}
+
+// holdsNoRef reports whether the repository in checkout holds no ref of the files backend:
+// no entry but a directory beneath .git/refs, and no ref line in .git/packed-refs.
+func holdsNoRef(checkout string) (bool, error) {
+	root, err := openDir(unix.AT_FDCWD, checkout)
+	if err != nil {
+		return false, err
+	}
+	defer unix.Close(root)
+
+	git, err := openDir(root, ".git")
+	if err != nil {
+		return false, err
+	}
+	defer unix.Close(git)
+
+	var walk func(dir int, depth int) (bool, error)
+
+	walk = func(dir int, depth int) (bool, error) {
+		if depth > 32 {
+			return false, nil
+		}
+
+		names, err := dirNames(dir)
+		if err != nil {
+			return false, err
+		}
+
+		for _, name := range names {
+			sub, err := openDir(dir, name)
+			if err != nil {
+				// AN ENTRY THAT IS NO DIRECTORY is a ref, or what git would read as one.
+				return false, nil //nolint:nilerr // a file beneath refs is a ref, an answer
+			}
+
+			none, err := walk(sub, depth+1)
+			unix.Close(sub)
+
+			if err != nil || !none {
+				return none, err
+			}
+		}
+
+		return true, nil
+	}
+
+	refs, err := openDir(git, "refs")
+	if err != nil {
+		return false, err
+	}
+	defer unix.Close(refs)
+
+	if none, err := walk(refs, 0); err != nil || !none {
+		return none, err
+	}
+
+	packed, err := unix.Openat(git, "packed-refs", unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if errors.Is(err, unix.ENOENT) {
+		return true, nil
+	}
+
+	if err != nil {
+		return false, err
+	}
+
+	f := os.NewFile(uintptr(packed), "packed-refs")
+	defer f.Close()
+
+	body, err := io.ReadAll(io.LimitReader(f, 1<<20))
+	if err != nil {
+		return false, err
+	}
+
+	for _, line := range strings.Split(string(body), "\n") {
+		if line != "" && !strings.HasPrefix(line, "#") {
+			return false, nil
+		}
+	}
+
+	return true, nil
+}
+
+// retryInspection asks inspect until it answers, at most four times a second apart within
+// ctx: an inspection that could not run (a home not made, git not started) is asked again.
+func retryInspection(ctx context.Context, inspect func() (bool, error)) (bool, error) {
+	var err error
+
+	for attempt := range 4 {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return false, errors.Join(err, ctx.Err())
+			case <-time.After(time.Second):
+			}
+		}
+
+		var ok bool
+		if ok, err = inspect(); err == nil {
+			return ok, nil
+		}
+	}
+
+	return false, err
 }
 
 // quietOutput is output, refused when git wrote anything to its standard error: a ref

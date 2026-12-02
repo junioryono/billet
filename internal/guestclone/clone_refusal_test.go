@@ -2,6 +2,7 @@ package guestclone
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -877,6 +878,42 @@ func TestACheckoutsRepositoryIsTheCloneOnlyByItsOwnOrigin(t *testing.T) {
 			gitIn(t, dir, "config", "remote.origin.url", "https://elsewhere.example/other.git")
 			gitIn(t, dir, "config", "--add", "remote.origin.url", url)
 		},
+		// OBJECTS THAT ARE A LINK to another clone's, of the same repository.
+		"a .git whose objects are another's": func(t *testing.T, dir, _ string) {
+			t.Helper()
+
+			elsewhere := checkout(t)
+			if got := Clone(t.Context(), Request{Repository: "acme/api"}, elsewhere, s.options(t, tokenHelper)); got.State != Cloned {
+				t.Fatalf("the other clone = %+v", got)
+			}
+
+			objects := filepath.Join(dir, ".git", "objects")
+			if err := os.RemoveAll(objects); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := os.Symlink(filepath.Join(elsewhere, ".git", "objects"), objects); err != nil {
+				t.Fatal(err)
+			}
+		},
+		// A URL GIT WOULD FETCH FROM ELSEWHERE, its origin rewritten.
+		"an origin a rewrite sends elsewhere": func(t *testing.T, dir, url string) {
+			t.Helper()
+
+			gitIn(t, dir, "config", "url.https://elsewhere.example/.insteadOf", url)
+		},
+		// AN ORIGIN ONLY AN INCLUDED FILE NAMES, from outside the checkout.
+		"an origin only an include names": func(t *testing.T, dir, url string) {
+			t.Helper()
+
+			included := filepath.Join(t.TempDir(), "origin.conf")
+			if err := os.WriteFile(included, []byte("[remote \"origin\"]\n\turl = "+url+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			gitIn(t, dir, "config", "--unset-all", "remote.origin.url")
+			gitIn(t, dir, "config", "include.path", included)
+		},
 		// ANOTHER CLONE OF THE SAME REPOSITORY, whose origin is the one cloned: only the
 		// commondir check tells it from this checkout's own.
 		"a .git naming another's common directory": func(t *testing.T, dir, _ string) {
@@ -921,6 +958,17 @@ func TestAnEmptyClonesBranchIsWellFormedAndAbsent(t *testing.T) {
 			t.Helper()
 
 			if err := os.WriteFile(filepath.Join(gitDir, "HEAD"), []byte("ref: refs/heads/bad..name\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"an unborn branch beside another a dangling symbolic ref holds": func(t *testing.T, gitDir string) {
+			t.Helper()
+
+			if err := os.MkdirAll(filepath.Join(gitDir, "refs", "heads"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := os.WriteFile(filepath.Join(gitDir, "refs", "heads", "other"), []byte("ref: refs/heads/gone\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
 		},
@@ -981,5 +1029,32 @@ func TestOnlyTheCloneReachesTheRepository(t *testing.T) {
 	if !slices.Contains(online.Env, "GIT_ALLOW_PROTOCOL=https") ||
 		!strings.Contains(strings.Join(online.Args, " "), DefaultHelper) {
 		t.Errorf("the clone's command is %v in %v, want https and the helper", online.Args, online.Env)
+	}
+}
+
+// AN INSPECTION THAT COULD NOT RUN IS ASKED AGAIN, AND ENDS (#1150): an answer after a
+// failure is the answer, and one never given is an error, never a clone pending for good.
+func TestAnInspectionIsAskedAgainAndEnds(t *testing.T) {
+	t.Parallel()
+
+	calls := 0
+	if ok, err := retryInspection(t.Context(), func() (bool, error) {
+		calls++
+		if calls == 1 {
+			return false, errors.New("git did not start")
+		}
+
+		return true, nil
+	}); err != nil || !ok || calls != 2 {
+		t.Errorf("an inspection that answered on its second ask = %t, %v after %d asks", ok, err, calls)
+	}
+
+	calls = 0
+	if _, err := retryInspection(t.Context(), func() (bool, error) {
+		calls++
+
+		return false, errors.New("git did not start")
+	}); err == nil || calls != 4 {
+		t.Errorf("an inspection never answered = %v after %d asks, want an error after four", err, calls)
 	}
 }
