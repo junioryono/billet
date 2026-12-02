@@ -1,0 +1,325 @@
+package ceph
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+)
+
+// A fork's view of its source's checkout (#1150): a snapshot of the source's workspace
+// volume, view-<view id>, taken while the source's guest held every write to its
+// checkout, and stamped on the volume with the source owner's GitHub id; and, on the
+// fork's host, a clone of that snapshot for the fork's compute, forkview-<compute id>,
+// which the fork's VMM reads its source's files from and which is removed once the copy
+// is made. A view's name is made from ids alone, never from what a command carried.
+
+// ForkViewPrefix begins the name of a fork's clone of its source's view, named for the
+// fork's compute.
+const ForkViewPrefix = "forkview-"
+
+// viewSnapPrefix begins a view's snapshot's name on its source's volume.
+const viewSnapPrefix = "view-"
+
+// viewOwnerKey is the metadata stamping a view with its source owner's GitHub id.
+func viewOwnerKey(view string) string { return "billet.view." + view + ".owner" }
+
+// checkViewCall refuses a call naming a volume or a deployment checkWorkspaceCall refuses,
+// or a view that is not an id.
+func checkViewCall(volume, deployment, view string) error {
+	if err := checkWorkspaceCall(volume, deployment); err != nil {
+		return err
+	}
+
+	if !isLeaseID(view) {
+		return fmt.Errorf("ceph: %s does not name a view", bounded(view))
+	}
+
+	return nil
+}
+
+// checkForkViewCall refuses a clone's name that is not forkview-<id>, or no deployment.
+func checkForkViewCall(clone, deployment string) error {
+	id, ok := strings.CutPrefix(clone, ForkViewPrefix)
+	if !ok || !isLeaseID(id) {
+		return fmt.Errorf("ceph: %s does not name a fork's view", bounded(clone))
+	}
+
+	if strings.TrimSpace(deployment) == "" {
+		return errors.New("ceph: a fork's view is always named with the deployment it is for")
+	}
+
+	return nil
+}
+
+// SnapshotWorkspaceView takes the view's snapshot of deployment's volume, stamped with
+// owner, the source owner's GitHub id, which is written and read back before the snapshot
+// is taken. A snapshot of the name already there is refused: the caller removes one an
+// earlier attempt left, and takes it again under its own hold.
+func (c *Client) SnapshotWorkspaceView(ctx context.Context, volume, deployment, view string, owner int64) error {
+	if err := checkViewCall(volume, deployment, view); err != nil {
+		return err
+	}
+
+	if owner <= 0 {
+		return fmt.Errorf("ceph: a view of %s names no owner", volume)
+	}
+
+	handle := c.cfg.CachePool + "/" + volume
+
+	if err := c.requireWorkspaceOwner(ctx, handle, deployment); err != nil {
+		return err
+	}
+
+	if err := c.metaSet(ctx, handle, viewOwnerKey(view), strconv.FormatInt(owner, 10)); err != nil {
+		return err
+	}
+
+	if stamped, err := c.viewOwner(ctx, handle, view); err != nil || stamped != owner {
+		return errors.Join(fmt.Errorf("ceph: %s does not read back stamped with the view's owner", handle), err)
+	}
+
+	if _, err := c.rbdCmd(ctx, false, noBlocklist("snap", "create", handle+"@"+viewSnapPrefix+view)...); err != nil {
+		return fmt.Errorf("ceph: take the view %s of %s: %w", view, handle, err)
+	}
+
+	return nil
+}
+
+// viewOwner reads the owner a view of handle is stamped with: zero for none.
+func (c *Client) viewOwner(ctx context.Context, handle, view string) (int64, error) {
+	meta, err := c.rawMeta(ctx, handle)
+	if err != nil {
+		return 0, err
+	}
+
+	raw, ok := meta[viewOwnerKey(view)]
+	if !ok {
+		return 0, nil
+	}
+
+	owner, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || owner <= 0 {
+		return 0, fmt.Errorf("ceph: %s's view %s is stamped with an owner that is no GitHub id", handle, view)
+	}
+
+	return owner, nil
+}
+
+// WorkspaceView answers whether deployment's volume holds the view's snapshot, and the
+// owner it is stamped with, zero for none. A volume the pool does not hold holds none; one
+// another deployment labelled, or that cannot be read, is an error.
+func (c *Client) WorkspaceView(ctx context.Context, volume, deployment, view string) (int64, bool, error) {
+	if err := checkViewCall(volume, deployment, view); err != nil {
+		return 0, false, err
+	}
+
+	handle := c.cfg.CachePool + "/" + volume
+
+	switch err := c.requireWorkspaceOwner(ctx, handle, deployment); {
+	case errors.Is(err, ErrNoSuchGolden):
+		if gone, goneErr := c.goldenGone(ctx, handle); !gone {
+			return 0, false, goneErr
+		}
+
+		return 0, false, nil
+	case err != nil:
+		return 0, false, err
+	}
+
+	held, err := c.holdsSnapshot(ctx, handle, viewSnapPrefix+view)
+	if err != nil || !held {
+		return 0, false, err
+	}
+
+	owner, err := c.viewOwner(ctx, handle, view)
+	if err != nil {
+		return 0, false, err
+	}
+
+	return owner, true, nil
+}
+
+// holdsSnapshot reports whether handle lists the snapshot name.
+func (c *Client) holdsSnapshot(ctx context.Context, handle, name string) (bool, error) {
+	out, err := c.rbdCmd(ctx, true, "snap", "ls", handle)
+	if err != nil {
+		return false, fmt.Errorf("ceph: list the snapshots of %s: %w", handle, err)
+	}
+
+	var snaps []snapshot
+	if err := json.Unmarshal(trimSpace(out), &snaps); err != nil || snaps == nil {
+		return false, fmt.Errorf("ceph: %s did not answer with a json snapshot list for %s", c.bin, handle)
+	}
+
+	for _, s := range snaps {
+		if s.Name == name {
+			return true, nil
+		}
+	}
+
+	return false, nil
+}
+
+// RemoveWorkspaceView removes the view's snapshot of deployment's volume, and its stamp.
+// One already gone, or a volume the pool no longer holds, is success: a discarded
+// volume's views go with it (DiscardWorkspaceVolume).
+func (c *Client) RemoveWorkspaceView(ctx context.Context, volume, deployment, view string) error {
+	if err := checkViewCall(volume, deployment, view); err != nil {
+		return err
+	}
+
+	handle := c.cfg.CachePool + "/" + volume
+
+	switch err := c.requireWorkspaceOwner(ctx, handle, deployment); {
+	case errors.Is(err, ErrNoSuchGolden):
+		if gone, goneErr := c.goldenGone(ctx, handle); !gone {
+			return goneErr
+		}
+
+		return nil
+	case err != nil:
+		return err
+	}
+
+	if err := c.removeSnapshot(ctx, handle+"@"+viewSnapPrefix+view); err != nil {
+		return err
+	}
+
+	return c.metaRemove(ctx, handle, viewOwnerKey(view))
+}
+
+// removeViews removes every view's snapshot of handle, before its volume is discarded:
+// the trash keeps no image that still has a snapshot.
+func (c *Client) removeViews(ctx context.Context, handle string) error {
+	out, err := c.rbdCmd(ctx, true, "snap", "ls", handle)
+	if err != nil {
+		if isNoSuchFile(err) {
+			return nil
+		}
+
+		return fmt.Errorf("ceph: list the views of %s: %w", handle, err)
+	}
+
+	var snaps []snapshot
+	if err := json.Unmarshal(trimSpace(out), &snaps); err != nil || snaps == nil {
+		return fmt.Errorf("ceph: %s did not answer with a json snapshot list for %s", c.bin, handle)
+	}
+
+	for _, s := range snaps {
+		if view, ok := strings.CutPrefix(s.Name, viewSnapPrefix); ok && isLeaseID(view) {
+			if err := c.removeSnapshot(ctx, handle+"@"+s.Name); err != nil {
+				return err
+			}
+		}
+	}
+
+	return nil
+}
+
+// CloneWorkspaceView makes clone, a fork's own clone of the view's snapshot of
+// deployment's volume, labelled for deployment; one already there and labelled so is
+// answered as made.
+func (c *Client) CloneWorkspaceView(ctx context.Context, volume, deployment, view, clone string) error {
+	if err := checkViewCall(volume, deployment, view); err != nil {
+		return err
+	}
+
+	if err := checkForkViewCall(clone, deployment); err != nil {
+		return err
+	}
+
+	handle := c.cfg.CachePool + "/" + clone
+
+	owner, err := c.workspaceOwner(ctx, handle)
+
+	switch {
+	case errors.Is(err, ErrNoSuchGolden):
+		source := c.cfg.CachePool + "/" + volume + "@" + viewSnapPrefix + view
+		if _, err := c.rbdCmd(ctx, false, "clone", source, handle, "--image-feature",
+			cacheImageFeatures); err != nil && !exitedWith(err, 17) {
+			return fmt.Errorf("ceph: clone the view %s of %s: %w", view, volume, err)
+		}
+	case err != nil:
+		return err
+	case owner == deployment:
+		return nil
+	}
+
+	return c.labelWorkspaceVolume(ctx, handle, deployment)
+}
+
+// MapForkView answers the host device deployment's clone is mapped at here, mapping it
+// when this host holds no mapping of it.
+func (c *Client) MapForkView(ctx context.Context, clone, deployment string) (string, error) {
+	if err := checkForkViewCall(clone, deployment); err != nil {
+		return "", err
+	}
+
+	handle := c.cfg.CachePool + "/" + clone
+
+	if err := c.requireWorkspaceOwner(ctx, handle, deployment); err != nil {
+		return "", err
+	}
+
+	mapped, err := c.mappingsOfThisImage(ctx, handle, clone)
+	if err != nil {
+		return "", err
+	}
+
+	switch len(mapped) {
+	case 0:
+		return c.mapCache(ctx, handle)
+	case 1:
+		return "/dev/rbd" + mapped[0].id, nil
+	}
+
+	return "", fmt.Errorf("ceph: %s is mapped here more than once, so which is the fork's is unknown", handle)
+}
+
+// ReleaseForkView lets go of every mapping of deployment's clone on this host, never
+// forced, and removes it, answering nil only once the kernel's table shows none left and
+// the pool holds no clone of the name. A clone another deployment labelled is not touched.
+func (c *Client) ReleaseForkView(ctx context.Context, clone, deployment string) error {
+	if err := checkForkViewCall(clone, deployment); err != nil {
+		return err
+	}
+
+	handle := c.cfg.CachePool + "/" + clone
+
+	owner, err := c.workspaceOwner(ctx, handle)
+
+	var mapped []kernelMapping
+
+	switch {
+	case errors.Is(err, ErrNoSuchGolden):
+		mapped, err = c.kernelMappings(clone)
+	case err != nil:
+		return err
+	case owner != "" && owner != deployment:
+		return fmt.Errorf("ceph: %s is labelled for deployment %s, not %s, so this deployment does not release it",
+			handle, bounded(owner), bounded(deployment))
+	default:
+		mapped, err = c.mappingsOfThisImage(ctx, handle, clone)
+	}
+
+	if err != nil {
+		return err
+	}
+
+	if err := c.unmapByName(ctx, handle, clone, len(mapped)); err != nil {
+		return err
+	}
+
+	if _, err := c.rbdCmd(ctx, false, noBlocklist("rm", handle)...); err != nil && !isNoSuchFile(err) {
+		return fmt.Errorf("ceph: remove the fork's view %s: %w", handle, err)
+	}
+
+	if gone, err := c.goldenGone(ctx, handle); !gone {
+		return err
+	}
+
+	return nil
+}

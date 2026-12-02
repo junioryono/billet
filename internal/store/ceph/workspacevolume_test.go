@@ -50,6 +50,10 @@ type wsFake struct {
 	stuck bool
 	// imageID is the volume's immutable id, which a map records in the kernel's table.
 	imageID string
+	// snaps are the volume's snapshots by name, and held those a clone still reads, whose
+	// removal rbd refuses.
+	snaps []string
+	held  map[string]bool
 }
 
 func newWSFake(t *testing.T) *wsFake {
@@ -219,8 +223,35 @@ func (f *wsFake) run(_ context.Context, _ string, args []string) ([]byte, error)
 			return nil, enoent
 		}
 
+		// THE TRASH KEEPS NO IMAGE THAT STILL HAS A SNAPSHOT.
+		if len(f.snaps) > 0 {
+			return nil, errors.New("rbd: image has snapshots - these must be deleted with 'rbd snap purge'")
+		}
+
 		f.exists = false
 
+		return nil, nil
+	case verb == "snap ls":
+		if !f.exists || !f.opens {
+			return nil, enoent
+		}
+
+		listed := []map[string]any{}
+		for i, name := range f.snaps {
+			listed = append(listed, map[string]any{"name": name, "id": i + 1})
+		}
+
+		return json.Marshal(listed)
+	case verb == "snap rm":
+		_, name, _ := strings.Cut(words[len(words)-1], "@")
+		if f.held[name] {
+			return nil, errors.New("rbd: snapshot '" + name + "' is protected from removal")
+		}
+
+		f.snaps = slices.DeleteFunc(f.snaps, func(s string) bool { return s == name })
+
+		return nil, nil
+	case verb == "image-meta remove":
 		return nil, nil
 	default:
 		return nil, fmt.Errorf("unexpected rbd %v", args)
@@ -733,5 +764,45 @@ func TestAMappingOfAnotherImageOfTheVolumesNameIsRefused(t *testing.T) {
 	if len(f.mappedHere()) != 1 || f.ran("device") {
 		t.Errorf("the other image's mapping was touched: %v mapped, device commands run %t", f.mappedHere(),
 			f.ran("device"))
+	}
+}
+
+// A DISCARDED VOLUME'S VIEWS GO FIRST (#1150), since the trash keeps no image that still has
+// a snapshot; only a view's snapshot is removed, and one a fork's clone still reads holds
+// the discard, the volume kept, to be asked again once the clone is gone.
+func TestAWorkspaceVolumesViewsAreRemovedBeforeItIsDiscarded(t *testing.T) {
+	t.Parallel()
+
+	view := "view-" + strings.Repeat("a", 32)
+	held := "view-" + strings.Repeat("b", 32)
+
+	f := newWSFake(t)
+	f.exists, f.opens, f.label = true, true, "deploy-a"
+	f.snaps = []string{view, "unrelated"}
+	f.held = map[string]bool{}
+
+	c := wsClient(t, f)
+
+	// A SNAPSHOT THAT IS NO VIEW IS NOT BILLET'S TO REMOVE: it holds the discard as rbd does.
+	if err := c.DiscardWorkspaceVolume(t.Context(), testWorkspaceVolume, "deploy-a"); err == nil || !f.exists {
+		t.Fatalf("a volume holding a snapshot that is no view was discarded: %v", err)
+	}
+
+	if slices.Contains(f.snaps, view) || !slices.Contains(f.snaps, "unrelated") {
+		t.Fatalf("the discard left the snapshots %v, want the view removed and nothing else", f.snaps)
+	}
+
+	f.snaps = []string{held}
+	f.held[held] = true
+
+	if err := c.DiscardWorkspaceVolume(t.Context(), testWorkspaceVolume, "deploy-a"); err == nil || !f.exists {
+		t.Fatalf("a volume whose view a clone reads was discarded: %v", err)
+	}
+
+	f.held[held] = false
+
+	if err := c.DiscardWorkspaceVolume(t.Context(), testWorkspaceVolume, "deploy-a"); err != nil || f.exists ||
+		len(f.snaps) != 0 {
+		t.Fatalf("a volume whose views are gone was discarded as %v, listed %t, snapshots %v", err, f.exists, f.snaps)
 	}
 }
