@@ -462,7 +462,7 @@ func emptyDir(ctx context.Context, src int, name string) error {
 	if err != nil {
 		return fmt.Errorf("%w: %w", errViewRead, err)
 	}
-	defer unix.Close(dir) //nolint:errcheck // a directory only read
+	defer unix.Close(dir)
 
 	names, err := boundedNames(ctx, dir, 1)
 

@@ -384,7 +384,7 @@ type closeFails struct {
 }
 
 func (d closeFails) Close() error {
-	_ = d.diskHandle.Close() //nolint:errcheck // the close's own answer is the one this stands for
+	_ = d.diskHandle.Close()
 
 	return d.err
 }
@@ -396,10 +396,11 @@ func TestALossIsKeptForItsDiskAlone(t *testing.T) {
 
 	h, _ := viewSourceHarness(t, aSourceSpec(t))
 
-	var seq atomic.Value
+	var seq atomic.Pointer[string]
 
-	seq.Store("7")
-	h.p.diskSeq = func(string) (string, bool) { return seq.Load().(string), true } //nolint:forcetypeassert // only strings are stored
+	seven, eight := "7", "8"
+	seq.Store(&seven)
+	h.p.diskSeq = func(string) (string, bool) { return *seq.Load(), true }
 
 	h.p.keepLostWrites(theCheckoutDevice)
 
@@ -407,7 +408,7 @@ func TestALossIsKeptForItsDiskAlone(t *testing.T) {
 		t.Fatal("a disk that lost writes is not kept as having lost them")
 	}
 
-	seq.Store("8")
+	seq.Store(&eight)
 
 	if h.p.lostWrites(theCheckoutDevice) {
 		t.Error("the next disk given the name is kept as having lost the last one's writes")
