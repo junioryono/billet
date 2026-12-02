@@ -159,9 +159,9 @@ func Fork(ctx context.Context, req ForkRequest, view, checkout string, opts Opti
 		return refuse(Failed)
 	}
 
-	c := copier{ctx: ctx, uid: int(st.Uid), gid: int(st.Gid), dev: devOf(&viewRoot)}
+	c := copier{uid: int(st.Uid), gid: int(st.Gid), dev: devOf(&viewRoot)}
 
-	if err := c.tree(src, dst, 0, true); err != nil {
+	if err := c.tree(ctx, src, dst, 0, true); err != nil {
 		return refuse(copyReason(ctx, err))
 	}
 
@@ -263,7 +263,6 @@ func copyReason(ctx context.Context, err error) Reason {
 
 // copier copies a view's tree into a staging directory, every entry its owner's.
 type copier struct {
-	ctx      context.Context
 	uid, gid int
 	// dev is the view's filesystem, the one entries are copied from.
 	dev uint64
@@ -272,7 +271,7 @@ type copier struct {
 // tree copies every entry of src into dst, descending at most maxForkDepth: at the
 // view's root, its lost+found and any staging directory of billet's are left out, as the
 // fork's own filesystem makes the first and the second is no part of the checkout.
-func (c copier) tree(src, dst, depth int, top bool) error {
+func (c copier) tree(ctx context.Context, src, dst, depth int, top bool) error {
 	if depth > maxForkDepth {
 		return fmt.Errorf("%w: a tree deeper than %d", errViewUnsafe, maxForkDepth)
 	}
@@ -283,7 +282,7 @@ func (c copier) tree(src, dst, depth int, top bool) error {
 	}
 
 	for _, name := range names {
-		if err := c.ctx.Err(); err != nil {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
 
@@ -291,7 +290,7 @@ func (c copier) tree(src, dst, depth int, top bool) error {
 			continue
 		}
 
-		if err := c.entry(src, dst, name, depth); err != nil {
+		if err := c.entry(ctx, src, dst, name, depth); err != nil {
 			return err
 		}
 	}
@@ -300,7 +299,7 @@ func (c copier) tree(src, dst, depth int, top bool) error {
 }
 
 // entry copies one entry of src named name into dst.
-func (c copier) entry(src, dst int, name string, depth int) error {
+func (c copier) entry(ctx context.Context, src, dst int, name string, depth int) error {
 	var st unix.Stat_t
 	if err := unix.Fstatat(src, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return fmt.Errorf("%w: %w", errViewRead, err)
@@ -310,19 +309,19 @@ func (c copier) entry(src, dst int, name string, depth int) error {
 		return fmt.Errorf("%w: an entry on another filesystem", errViewUnsafe)
 	}
 
-	mode := uint32(st.Mode) & 0o7777 &^ (unix.S_ISUID | unix.S_ISGID)
+	mode := permOf(&st) &^ (unix.S_ISUID | unix.S_ISGID)
 	times := []unix.Timespec{st.Atim, st.Mtim}
 
 	switch typeOf(&st) {
 	case unix.S_IFDIR:
-		if err := c.directory(src, dst, name, &st, depth); err != nil {
+		if err := c.directory(ctx, src, dst, name, &st, depth); err != nil {
 			return err
 		}
 
 		// ITS MODE AND TIMES ONCE IT IS FULL, since every entry made in it moves its time.
 		return c.settle(dst, name, mode, times, true)
 	case unix.S_IFREG:
-		if err := c.file(src, dst, name, &st); err != nil {
+		if err := c.file(ctx, src, dst, name, &st); err != nil {
 			return err
 		}
 
@@ -349,7 +348,7 @@ func (c copier) entry(src, dst int, name string, depth int) error {
 
 // directory makes name in dst and copies src's directory of the name into it, opened
 // beneath src and proved the entry that was read.
-func (c copier) directory(src, dst int, name string, st *unix.Stat_t, depth int) error {
+func (c copier) directory(ctx context.Context, src, dst int, name string, st *unix.Stat_t, depth int) error {
 	from, err := openDir(src, name)
 	if err != nil {
 		return fmt.Errorf("%w: %w", errViewRead, err)
@@ -371,13 +370,13 @@ func (c copier) directory(src, dst int, name string, st *unix.Stat_t, depth int)
 	}
 	defer unix.Close(to)
 
-	return c.tree(from, to, depth+1, false)
+	return c.tree(ctx, from, to, depth+1, false)
 }
 
 // file copies src's regular file name into a new file of the name in dst, opened without
 // blocking and proved the entry that was read, so nothing is waited on or opened that is
 // not a regular file.
-func (c copier) file(src, dst int, name string, st *unix.Stat_t) error {
+func (c copier) file(ctx context.Context, src, dst int, name string, st *unix.Stat_t) error {
 	in, err := unix.Openat(src, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return fmt.Errorf("%w: %w", errViewRead, err)
@@ -399,7 +398,7 @@ func (c copier) file(src, dst int, name string, st *unix.Stat_t) error {
 
 	to := os.NewFile(uintptr(out), name)
 
-	if _, err := io.Copy(to, readOnly{from}); err != nil {
+	if _, err := io.Copy(to, readOnly{ctx: ctx, f: from}); err != nil {
 		_ = to.Close()
 
 		return err
@@ -409,10 +408,18 @@ func (c copier) file(src, dst int, name string, st *unix.Stat_t) error {
 }
 
 // readOnly is a view's file as a reader alone, so a failed read is told from a failed
-// write.
-type readOnly struct{ f *os.File }
+// write, which stops at the copy's bound: one file as large as the checkout is not read
+// past it.
+type readOnly struct {
+	ctx context.Context //nolint:containedctx // a reader io.Copy calls, which takes no context
+	f   *os.File
+}
 
 func (r readOnly) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+
 	n, err := r.f.Read(p)
 	if err != nil && !errors.Is(err, io.EOF) {
 		return n, fmt.Errorf("%w: %w", errViewRead, err)

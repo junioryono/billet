@@ -2168,8 +2168,11 @@ fork_checkout() {
 	if ! systemctl start --no-block billet-guest-clone.service 2>/dev/null; then
 		log "the clone's status service did not start, so its host cannot be told what became of the fork's copy"
 	fi
-	# THE VIEW'S DEVICE, which the host put in place before it asked, given a moment to appear.
-	while [ ! -b "$view_device" ] && [ "$waited" -lt 30 ]; do
+	# THE VIEW'S DEVICE, which the host swapped into the slot before it asked, given a moment
+	# for the guest's kernel to see its size: the slot is the golden's from boot, an empty
+	# placeholder until the swap, so a device that is there proves nothing.
+	while [ "$(cat "/sys/class/block/${view_device##*/}/size" 2>/dev/null || echo 0)" = 0 ] &&
+		[ "$waited" -lt 30 ]; do
 		sleep 1
 		waited=$((waited + 1))
 	done

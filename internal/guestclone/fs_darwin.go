@@ -23,3 +23,6 @@ func openUnder(dir int, name string) (int, error) { return openDir(dir, name) }
 
 // typeOf is the file type st names.
 func typeOf(st *unix.Stat_t) uint32 { return uint32(st.Mode) & unix.S_IFMT }
+
+// permOf is st's permission and special bits.
+func permOf(st *unix.Stat_t) uint32 { return uint32(st.Mode) & 0o7777 }

@@ -273,8 +273,8 @@ func TestAViewNotProvedTakenWhileHeldIsRemoved(t *testing.T) {
 		t.Errorf("the store was asked %q, want the view removed last", calls)
 	}
 
-	if _, held, _ := h.disk.WorkspaceView(t.Context(), theCheckout, h.p.owner, theView); held {
-		t.Error("a view not proved taken while held was left")
+	if _, held, err := h.disk.WorkspaceView(t.Context(), theCheckout, h.p.owner, theView); err != nil || held {
+		t.Errorf("a view not proved taken while held was left: %t, %v", held, err)
 	}
 }
 
@@ -326,7 +326,9 @@ func TestAViewOfASourceThatHoldsNothingIsRefusedForGood(t *testing.T) {
 					panic(err)
 				}
 
-				_, _ = guest.Write(line)
+				if _, err := guest.Write(line); err != nil {
+					return
+				}
 			}()
 
 			return node, nil
@@ -353,10 +355,25 @@ func TestAViewOfASourceThatHoldsNothingIsRefusedForGood(t *testing.T) {
 
 // forkSignal is the checkout-fork a PATCH of /mmds carried, "" for none.
 func forkSignal(p recordedPut) string {
-	latest, _ := p.body["latest"].(map[string]any)
-	meta, _ := latest["meta-data"].(map[string]any)
-	billet, _ := meta["billet"].(map[string]any)
-	value, _ := billet[checkoutForkKey].(string)
+	latest, ok := p.body["latest"].(map[string]any)
+	if !ok {
+		return ""
+	}
+
+	meta, ok := latest["meta-data"].(map[string]any)
+	if !ok {
+		return ""
+	}
+
+	billet, ok := meta["billet"].(map[string]any)
+	if !ok {
+		return ""
+	}
+
+	value, ok := billet[checkoutForkKey].(string)
+	if !ok {
+		return ""
+	}
 
 	return value
 }
@@ -491,8 +508,8 @@ func TestAForkIsRefusedAViewItMayNotHave(t *testing.T) {
 			t.Errorf("%s: LaunchWorkspace = %v, want refused for good as %s", name, err, c.want)
 		}
 
-		if _, found, _ := h.p.Find(t.Context(), theInstance); found {
-			t.Errorf("%s: a fork refused its view was left running", name)
+		if _, found, err := h.p.Find(t.Context(), theInstance); err != nil || found {
+			t.Errorf("%s: a fork refused its view was left running (%v)", name, err)
 		}
 
 		for _, call := range h.disk.calledViews() {
@@ -518,7 +535,9 @@ func (s statusService) dial(context.Context, string) (io.ReadWriteCloser, error)
 			return
 		}
 
-		_, _ = io.WriteString(guest, s.line()+"\n")
+		if _, err := io.WriteString(guest, s.line()+"\n"); err != nil {
+			return
+		}
 	}()
 
 	return node, nil

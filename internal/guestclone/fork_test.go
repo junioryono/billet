@@ -40,7 +40,7 @@ func sourceView(t *testing.T) (dir, head string) {
 			t.Fatal(err)
 		}
 
-		if err := os.WriteFile(path, []byte(body), mode); err != nil {
+		if err := forkSafeWriteFile(path, []byte(body), mode); err != nil {
 			t.Fatal(err)
 		}
 
@@ -193,8 +193,8 @@ func TestACheckoutAlreadyForkedIsAnsweredWithoutCopyingAgain(t *testing.T) {
 		t.Fatalf("a fork asked again answered %+v, want copied at %s", out, head)
 	}
 
-	if got, _ := os.ReadFile(filepath.Join(dir, "README.md")); string(got) != "the owner's since\n" {
-		t.Errorf("a fork asked again copied over its owner's work: %q", got)
+	if got, err := os.ReadFile(filepath.Join(dir, "README.md")); err != nil || string(got) != "the owner's since\n" {
+		t.Errorf("a fork asked again copied over its owner's work: %q, %v", got, err)
 	}
 
 	// ANOTHER BRANCH'S COPY IS NOT THIS FORK'S.
@@ -214,11 +214,15 @@ func TestAViewAForkCannotBeMadeFromIsRefusedAndLeavesNothing(t *testing.T) {
 		want   Reason
 	}{
 		"no repository": {spoil: func(t *testing.T, view string) {
+			t.Helper()
+
 			if err := os.RemoveAll(filepath.Join(view, ".git")); err != nil {
 				t.Fatal(err)
 			}
 		}, want: ViewNoRepository},
 		"a .git file naming a repository elsewhere": {spoil: func(t *testing.T, view string) {
+			t.Helper()
+
 			if err := os.RemoveAll(filepath.Join(view, ".git")); err != nil {
 				t.Fatal(err)
 			}
@@ -228,18 +232,24 @@ func TestAViewAForkCannotBeMadeFromIsRefusedAndLeavesNothing(t *testing.T) {
 			}
 		}, want: ViewUnsafe},
 		"objects borrowed from another repository": {spoil: func(t *testing.T, view string) {
+			t.Helper()
+
 			if err := os.WriteFile(filepath.Join(view, ".git", "objects", "info", "alternates"),
 				[]byte("/elsewhere/objects\n"), 0o644); err != nil {
 				t.Fatal(err)
 			}
 		}, want: ViewUnsafe},
 		"objects missing": {spoil: func(t *testing.T, view string) {
+			t.Helper()
+
 			tree := gitIn(t, view, "rev-parse", "HEAD^{tree}")
 			if err := os.Remove(filepath.Join(view, ".git", "objects", tree[:2], tree[2:])); err != nil {
 				t.Fatal(err)
 			}
 		}, want: ViewIncomplete},
 		"a tree deeper than a copy goes": {spoil: func(t *testing.T, view string) {
+			t.Helper()
+
 			deep := filepath.Join(view, "deep")
 			for range maxForkDepth + 1 {
 				deep = filepath.Join(deep, "d")
@@ -250,6 +260,8 @@ func TestAViewAForkCannotBeMadeFromIsRefusedAndLeavesNothing(t *testing.T) {
 			}
 		}, want: ViewUnsafe},
 		"a branch the source already has": {spoil: func(t *testing.T, view string) {
+			t.Helper()
+
 			gitIn(t, view, "branch", "billet/fork")
 		}, want: Failed},
 	} {

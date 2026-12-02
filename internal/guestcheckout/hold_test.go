@@ -26,21 +26,35 @@ func TestAHoldIsLetGoWhenItsAskerEndsItAndNeverPastItsBound(t *testing.T) {
 		reset bool
 		// bare is a stream that takes no deadline, so the bound's own timer lets it go.
 		bare bool
-		end  func(net.Conn)
+		end  func(*testing.T, net.Conn)
 		held time.Duration
 	}{
-		"the asker closes": {end: func(c net.Conn) { time.Sleep(wait); _ = c.Close() }, held: wait},
-		"the asker writes": {end: func(c net.Conn) { time.Sleep(wait); _, _ = io.WriteString(c, "x") }, held: wait},
+		"the asker closes": {end: func(t *testing.T, c net.Conn) {
+			t.Helper()
+			time.Sleep(wait)
+
+			if err := c.Close(); err != nil {
+				t.Error(err)
+			}
+		}, held: wait},
+		"the asker writes": {end: func(t *testing.T, c net.Conn) {
+			t.Helper()
+			time.Sleep(wait)
+
+			if _, err := io.WriteString(c, "x"); err != nil {
+				t.Error(err)
+			}
+		}, held: wait},
 		// A RESET IS A DROPPED CONNECTION: let go at once, unlike a freeze's.
-		"the connection is reset":                             {reset: true, end: func(net.Conn) {}, held: 0},
-		"the asker does nothing":                              {end: func(net.Conn) {}, held: FreezeBound},
-		"the asker does nothing on a stream with no deadline": {bare: true, end: func(net.Conn) {}, held: FreezeBound},
+		"the connection is reset":                             {reset: true, end: func(*testing.T, net.Conn) {}, held: 0},
+		"the asker does nothing":                              {end: func(*testing.T, net.Conn) {}, held: FreezeBound},
+		"the asker does nothing on a stream with no deadline": {bare: true, end: func(*testing.T, net.Conn) {}, held: FreezeBound},
 	} {
 		synctest.Test(t, func(t *testing.T) {
 			near, far := net.Pipe()
 			defer near.Close()
 
-			var conn net.Conn = far
+			conn := far
 			if c.reset {
 				conn = &resetAfterRequest{Conn: far}
 			}
@@ -79,7 +93,7 @@ func TestAHoldIsLetGoWhenItsAskerEndsItAndNeverPastItsBound(t *testing.T) {
 				t.Fatalf("%s: a hold answered %+v", name, rep)
 			}
 
-			c.end(near)
+			c.end(t, near)
 
 			if err := <-done; err != nil {
 				t.Fatalf("%s: %v", name, err)

@@ -54,6 +54,8 @@ On Firecracker ([#1150](https://github.com/billet-dev/billet/issues/1150)), the 
 - a view of another person's checkout (`not_same_owner`), or one gone (`view_gone`);
 - what the fork's guest reports of the view, labelled as the guest's: a checkout holding no repository, one holding a device file, a linked worktree or objects borrowed from another repository, one whose objects are incomplete, or one that could not be read.
 
+A hard-linked file is copied once for each of its names, and a sparse file is written whole, so a fork's checkout can need more room than its source's; one that runs out is removed as failed.
+
 ## Your own workspaces: `billet ws`
 
 A workspace's owner reaches it from their own terminal with `billet ws`, and from their agent's tools through the edge's MCP endpoint ([ADR-041](../reference/decisions/adr-041-workspaces-for-their-owners.md)). Both need the edge with `server.edge.tokens` ([Tokens for programs, and MCP](edge.md#tokens-for-programs-and-mcp)), and act for a person signed in with GitHub, on that person's workspaces alone:
