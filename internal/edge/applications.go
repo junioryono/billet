@@ -50,14 +50,14 @@ type ApplicationKeyStore interface {
 	// ByHash is the key a SHA-256 names: ErrNoApplicationKey for none, any other
 	// error could-not-tell.
 	ByHash(ctx context.Context, hash string) (ApplicationKey, error)
-	// ByID is one key by its id, as ByHash.
-	ByID(ctx context.Context, id string) (ApplicationKey, error)
+	// ByIDs is the keys of ids, each as ByHash reads one, read together in one
+	// batch (#1114): an id that names none is absent from the answer, and an error
+	// is could-not-tell for every id.
+	ByIDs(ctx context.Context, ids []string) ([]ApplicationKey, error)
 	// EndedSince is the keys revoked after the cursor, as SessionStore's.
 	EndedSince(ctx context.Context, since time.Time, afterID string, limit int) ([]EndedSession, error)
 	// Touch records that a key was used at at; it decides nothing.
 	Touch(ctx context.Context, id string, at time.Time) error
-	// Forget deletes the keys revoked or expired before before.
-	Forget(ctx context.Context, before time.Time) (int64, error)
 }
 
 // ApplicationOptions turns on applications' keys at the edge (#1025).
@@ -139,16 +139,17 @@ func (s *Server) holdForKey(keyID string, g *webauth.Grant) func() {
 // keySource is the applications' keys as a held source.
 func (s *Server) keySource() heldSource {
 	return heldSource{what: "application key", set: &s.keys, endedSince: s.opts.Applications.Store.EndedSince,
-		stands: func(ctx context.Context, id string, now time.Time) (bool, error) {
-			k, err := s.opts.Applications.Store.ByID(ctx, id)
-			switch {
-			case errors.Is(err, ErrNoApplicationKey):
-				return false, nil
-			case err != nil:
-				return false, err
+		standing: func(ctx context.Context, ids []string, now time.Time) (map[string]bool, error) {
+			keys, err := s.opts.Applications.Store.ByIDs(ctx, ids)
+			if err != nil {
+				return nil, err
+			}
+			out := make(map[string]bool, len(keys))
+			for i := range keys {
+				out[keys[i].ID] = !keys[i].revoked() && !keys[i].expiredAt(now)
 			}
 
-			return !k.revoked() && !k.expiredAt(now), nil
+			return out, nil
 		}}
 }
 

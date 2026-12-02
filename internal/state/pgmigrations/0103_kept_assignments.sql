@@ -1,6 +1,6 @@
--- migration 102: kept assignments
+-- migration 103: kept assignments
 --
--- The twin of internal/state/migrations/0102_kept_assignments.sql; the reasoning is there.
+-- The twin of internal/state/migrations/0103_kept_assignments.sql; the reasoning is there.
 --
 -- Everything between the markers below is PUBLISHED BYTES; the prose is not.
 -- Reformat one tab and every ledger that applied this migration refuses to open.

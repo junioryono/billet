@@ -1,4 +1,4 @@
--- migration 102: kept assignments
+-- migration 103: kept assignments
 --
 -- KEPT ASSIGNMENTS (#950, ADR-045): a job GitHub.com has assigned to a scale set that
 -- billet has acknowledged and that no runner has started yet. GitHub hands a direct

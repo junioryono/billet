@@ -127,7 +127,7 @@ type KeepAssignmentsParams struct {
 	RowCount   int64
 }
 
-// Kept assignments (migration 102, #950).
+// Kept assignments (migration 103, #950).
 //
 // A job GitHub.com assigned to a scale set, acknowledged by billet and not yet started
 // by any runner, keyed by the scale set's GitHub id within its target. A row is written

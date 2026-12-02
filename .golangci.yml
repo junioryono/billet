@@ -534,6 +534,23 @@ linters:
             - pkg: "github.com/junioryono/billet/internal/sealing/"
               desc: "internal/sealing holds the keys that seal what billet keeps at rest; only internal/app, the commands that keep them and the features #1024 names import it, or anything beneath it."
 
+        # A BROWSER CONTEXT'S STORE IS THE ASSEMBLY'S (#1023): internal/app builds it with
+        # its credential and hands the controller what it seals and keeps, so nothing
+        # else holds the bucket's credential or writes a version unsealed.
+        # internal/awspolicy reads only its IAM action names, as it does the archive
+        # store's. Measured at zero violations when it went in.
+        contextstoreconsumers:
+          list-mode: lax
+          files:
+            - "$all"
+            - "!${config-path}/internal/app/**"
+            - "!${config-path}/internal/awspolicy/**"
+            - "!${config-path}/internal/contextstore/**"
+            - "!$test"
+          deny:
+            - pkg: "github.com/junioryono/billet/internal/contextstore$"
+              desc: "internal/contextstore holds a browser context store's credential and keeps sealed versions; only internal/app builds it (#1023)."
+
         # 1PASSWORD'S CLI IS RUN BY ONE PACKAGE, AND THAT PACKAGE BY TWO (#1008): the
         # control plane's sync in internal/app and the operator's `billet workspaces
         # secrets` run `op` with a service account's token, and nothing else does,

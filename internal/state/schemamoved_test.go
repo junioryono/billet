@@ -13,11 +13,22 @@ import (
 )
 
 // newestMigration is the version rewindNewest takes back off a ledger.
-const newestMigration = 102
+const newestMigration = 103
 
-// undoKeptAssignments is what migration 102 added, taken back with its record.
+// undoKeptAssignments is what migration 103 added, taken back with its record.
 var undoKeptAssignments = []string{
 	`DROP TABLE kept_assignments`,
+	`DELETE FROM schema_migrations WHERE version = 103`,
+}
+
+// undoBrowserContexts is what migration 102 added, taken back with its record: its two
+// tables, with their indexes, and the columns and index it put on browser_sessions.
+var undoBrowserContexts = []string{
+	`DROP INDEX browser_sessions_context_idx`,
+	`ALTER TABLE browser_sessions DROP COLUMN from_version`,
+	`ALTER TABLE browser_sessions DROP COLUMN persist`,
+	`DROP TABLE browser_context_versions`,
+	`DROP TABLE browser_contexts`,
 	`DELETE FROM schema_migrations WHERE version = 102`,
 }
 
@@ -254,7 +265,7 @@ func ledgerAt78(t *testing.T) string {
 	rewindNewest(t, db)
 
 	if err := db.Tx(t.Context(), func(tx *sql.Tx) error {
-		for _, stmt := range append(slices.Concat(undoBrowserSessions, undoWorkspaceSecretsRefusal, undoWorkspaceSecretSources, undoApplications, undoWorkspaceTokenRefusal, undoWorkspaceDestroyProofs, undoWorkspaceSecrets, undoWorkspaceSuspends, undoEdgeGitHubLinks, undoEdgeTokens, undoWorkspaceNetwork, undoSealing, undoNodeMemoryGuard, undoWorkspaceOwnerIDs, undoEdgeSessions, undoWorkspaces, undoStrandedRecoveries, undoJobStranded, undoJobDestinationOpenings, undoNodeCacheStores, undoJobHistoryNode, undoPoolClearance),
+		for _, stmt := range append(slices.Concat(undoBrowserContexts, undoBrowserSessions, undoWorkspaceSecretsRefusal, undoWorkspaceSecretSources, undoApplications, undoWorkspaceTokenRefusal, undoWorkspaceDestroyProofs, undoWorkspaceSecrets, undoWorkspaceSuspends, undoEdgeGitHubLinks, undoEdgeTokens, undoWorkspaceNetwork, undoSealing, undoNodeMemoryGuard, undoWorkspaceOwnerIDs, undoEdgeSessions, undoWorkspaces, undoStrandedRecoveries, undoJobStranded, undoJobDestinationOpenings, undoNodeCacheStores, undoJobHistoryNode, undoPoolClearance),
 			`ALTER TABLE pool_orders DROP COLUMN release_contradicted`,
 			`ALTER TABLE pool_orders DROP COLUMN release_reason`,
 			`ALTER TABLE pool_orders DROP COLUMN release_requested_at`,

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"strings"
 	"testing"
 )
@@ -172,5 +173,25 @@ func TestANonAWSRegionIsAcceptedWithAnEndpoint(t *testing.T) {
 		"    bucket: billet-backups\n    region: default\n"+
 			"    endpoint: https://rgw.example\n"))); err != nil {
 		t.Fatalf("a Ceph RGW region was refused: %v", err)
+	}
+}
+
+// A BACKUP BUCKET IN A REGION BILLET DERIVES NO ENDPOINT FOR is refused without an endpoint
+// named for it and taken with one: the one rule every bucket billet signs requests to keeps.
+func TestABackupBucketInARegionBilletKnowsNoEndpointOfNeedsOneNamed(t *testing.T) {
+	t.Parallel()
+
+	bare := BackupS3Config{Bucket: "billet-backups", Region: "us-iso-east-1", Prefix: "billet"}
+
+	errs := CheckBackupS3(bare)
+	if len(errs) == 0 || !strings.Contains(errors.Join(errs...).Error(), "derives no endpoint for") {
+		t.Errorf("a backup bucket in us-iso-east-1 with no endpoint: %v, want it refused", errs)
+	}
+
+	named := bare
+	named.Endpoint = "https://s3.objects.example.internal"
+
+	if errs := CheckBackupS3(named); len(errs) != 0 {
+		t.Errorf("a backup bucket in us-iso-east-1 behind a named endpoint: %v, want it taken", errs)
 	}
 }
