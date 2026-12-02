@@ -31,7 +31,7 @@ func TestABrowserCapabilityCountsOnlyAtTheWireThatCarriesIt(t *testing.T) {
 	t.Parallel()
 
 	said := &nodeapi.WorkspaceCapability{Runs: true, Builds: true, Store: "ceph:fsid/pool", Suspends: true,
-		Browsers: true}
+		Forks: true, Browsers: true}
 	without := *said
 	without.Browsers = false
 
