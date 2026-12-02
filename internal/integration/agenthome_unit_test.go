@@ -242,8 +242,8 @@ func TestAgentHomeLearnsAGuestsAddressFromItsRecord(t *testing.T) {
 		t.Fatalf("run the script: %v", err)
 	}
 
-	if n := strings.Count(string(out), "@@addr:10.252.0.1"); n != 2 {
-		t.Errorf("the script printed %d records for two addresses: %q", n, out)
+	if !strings.Contains(string(out), "@@addr:10.252.0.17@@") || !strings.Contains(string(out), "@@addr:10.252.0.18@@") {
+		t.Errorf("the script did not print a record for each of two addresses: %q", out)
 	}
 
 	if addr, ok := parseAddrRecord(string(out)); ok {
@@ -273,7 +273,14 @@ func TestAgentHomeFindsTheTemporariesItLeaves(t *testing.T) {
 		}
 	}
 
-	for _, name := range []string{"ready", "001.json", "001.result.json", ".001.json.5.tmp", ".ready.tmp", "x.ready.5.tmp"} {
+	if name := claimedRequest("001.json"); !controlTemp.MatchString(name) {
+		t.Errorf("%s, a claimed request, is not recognised", name)
+	}
+
+	for _, name := range []string{
+		"ready", "001.json", "001.result.json", ".001.json.5.tmp", ".ready.tmp", "x.ready.5.tmp", ".ready.5.tmpx",
+		".ready.x.tmp", ".claimed-x.json", ".claimed-001.json.tmp",
+	} {
 		if controlTemp.MatchString(name) {
 			t.Errorf("%s is taken for a temporary", name)
 		}
@@ -949,6 +956,8 @@ func TestAgentHomeRedactsWhatAGuestShowedOfACredential(t *testing.T) {
 		`{"aws":{"secret_access_key":"wJalrXUt"}}` + "\n" +
 		// PRINTED, a hyphenated name and a list, which only the text's patterns see.
 		`{"access-token":["printedvalue51"],"db.password":"printedvalue52","refreshes":3}` + "\n" +
+		// A CLOSING BRACKET OR BRACE INSIDE A QUOTED VALUE does not end the value early.
+		`{"db.credential":{"v":"printedvalue53}leak53"},"x-api-key":["leak54]x","printedvalue55"]}` + "\n" +
 		// A KEY ALONE, as `ceph auth print-key` prints one: 28 bytes, 40 characters.
 		"AQBCYXJlS2V5T2ZUd2VudHlFaWdodEJ5dGVzIQ==" + "\n"
 
@@ -963,7 +972,7 @@ func TestAgentHomeRedactsWhatAGuestShowedOfACredential(t *testing.T) {
 
 		for _, secret := range []string{
 			"AQBxyz", "sk-ant", "quote", "def", "eyJ", "opaque-at", "rt_1", "AQBkey", "sk-proj", "tok-in-a-header",
-			"colour-tok", "AQBkeyring", "wJalrXUt", "AQBCYXJl", "printedvalue5",
+			"colour-tok", "AQBkeyring", "wJalrXUt", "AQBCYXJl", "printedvalue5", "leak5",
 		} {
 			if strings.Contains(got, secret) {
 				t.Errorf("%q survived in %s", secret, got)

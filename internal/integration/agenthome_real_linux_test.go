@@ -113,16 +113,17 @@ func TestRealAgentHomeFromTwoGuests(t *testing.T) {
 		t.Fatalf("BILLET_AGENTHOME_CONTROL: %v", err)
 	}
 
-	clearControl(t, control)
-
 	if results != filepath.Clean(results) {
 		t.Fatalf("BILLET_AGENTHOME_OUT %s is not a canonical path", results)
 	}
 
-	// NOT IN THE CONTROL DIRECTORY, whose files the run removes as it begins and serves.
+	// NOT IN THE CONTROL DIRECTORY, whose files the run removes as it begins and serves: judged
+	// before the first clearing, which would otherwise remove the results it then refuses.
 	if filepath.Dir(results) == control {
 		t.Fatalf("BILLET_AGENTHOME_OUT %s is in the control directory", results)
 	}
+
+	clearControl(t, control)
 
 	if err := onlyRootWrites(filepath.Dir(results)); err != nil {
 		t.Fatalf("BILLET_AGENTHOME_OUT's directory: %v", err)
@@ -904,17 +905,21 @@ func unshape(ctx context.Context, g *agentHomeGuest) error {
 		return nil
 	}
 
-	// THE REDIRECT COMES OFF BEFORE THE IFB IT SENDS TO, so no packet is sent to a device gone.
-	removals := [][]string{{"tc", "qdisc", "del", "dev", g.tap, "root"}, {"tc", "qdisc", "del", "dev", g.tap, "ingress"}}
+	// THE ROOT QDISC MAY FIND NOTHING TO REMOVE; what is left is judged below, not here.
+	_ = exec.CommandContext(ctx, "tc", "qdisc", "del", "dev", g.tap, "root").Run() //nolint:errcheck // judged below
 
-	for _, c := range removals {
-		// EACH MAY FIND NOTHING TO REMOVE; what is left is judged below, not here.
-		_ = exec.CommandContext(ctx, c[0], c[1:]...).Run() //nolint:errcheck // the verification below decides
+	// THE REDIRECT COMES OFF BEFORE THE IFB IT SENDS TO, so no packet is sent to a device gone:
+	// the ifb is removed only once the ingress qdisc's removal was acknowledged, or a listing
+	// shows none.
+	ingressGone := exec.CommandContext(ctx, "tc", "qdisc", "del", "dev", g.tap, "ingress").Run() == nil
+	if !ingressGone {
+		out, err := exec.CommandContext(ctx, "tc", "qdisc", "show", "dev", g.tap).CombinedOutput()
+		ingressGone = err == nil && !strings.Contains(string(out), "qdisc ingress")
 	}
 
 	// THE IFB IS THIS RUN'S NO LONGER ONCE ITS REMOVAL IS ACKNOWLEDGED, whatever a later
 	// listing shows: a name removed is never removed again, since by then it may be another's.
-	if g.ifbMade && exec.CommandContext(ctx, "ip", "link", "del", g.ifb).Run() == nil {
+	if g.ifbMade && ingressGone && exec.CommandContext(ctx, "ip", "link", "del", g.ifb).Run() == nil {
 		g.ifbMade = false
 	}
 
@@ -1033,29 +1038,40 @@ func serveControl(t *testing.T, dir string, guests map[string]*agentHomeGuest, s
 		}
 
 		name := pending[0]
-		done[name] = true
 
-		raw, err := os.ReadFile(filepath.Join(dir, name))
+		// THE REQUEST IS CLAIMED BY A RENAME BEFORE IT IS READ, so the file read and the file
+		// then removed are one, whatever is published at its name meanwhile.
+		claimed := filepath.Join(dir, claimedRequest(name))
+		if err := os.Rename(filepath.Join(dir, name), claimed); err != nil {
+			t.Fatalf("claim %s: %v", name, err)
+		}
+
+		raw, err := os.ReadFile(claimed)
 		if err != nil {
 			t.Fatalf("read %s: %v", name, err)
 		}
 
-		var req agentHomeRequest
-		if err := json.Unmarshal(raw, &req); err != nil {
-			answer(t, dir, name, record, map[string]any{"error": "the request does not parse: " + err.Error()})
+		if err := os.Remove(claimed); err != nil {
+			t.Fatalf("remove %s once read: %v", name, err)
+		}
+
+		// ANOTHER RUN'S REQUEST IS DROPPED, NOT ANSWERED: its run id is read before anything
+		// else of it is judged, so it takes neither this run's number nor its answer's name.
+		var head struct {
+			RunID string `json:"run_id"`
+		}
+
+		if err := json.Unmarshal(raw, &head); err != nil || head.RunID != runID {
+			record(map[string]string{"event": "refused", "request": name, "why": "no run id of this run's"})
 
 			continue
 		}
 
-		// ANOTHER RUN'S REQUEST IS REMOVED, NOT ANSWERED: it takes neither this run's number
-		// nor its answer's name, and is only recorded.
-		if req.RunID != runID {
-			if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
-				t.Fatalf("remove %s, another run's request: %v", name, err)
-			}
+		done[name] = true
 
-			delete(done, name)
-			record(map[string]string{"event": "refused", "request": name, "why": "no run id of this run's"})
+		var req agentHomeRequest
+		if err := json.Unmarshal(raw, &req); err != nil {
+			answer(t, dir, name, record, map[string]any{"error": "the request does not parse: " + err.Error()})
 
 			continue
 		}

@@ -24,9 +24,14 @@ var requestName = regexp.MustCompile(`^\d+\.json$`)
 // resultName is an answer's file name, NNN.result.json.
 var resultName = regexp.MustCompile(`^\d+\.result\.json$`)
 
-// controlTemp is a temporary name writeControlFile makes (os.CreateTemp's pattern
-// "."+name+".*.tmp"), which a run that ended between its creation and its rename leaves behind.
-var controlTemp = regexp.MustCompile(`^\.(?:ready|\d+\.result\.json)\.\d+\.tmp$`)
+// controlTemp is a name of the harness's own in the control directory that a run which ended
+// early leaves behind: a temporary writeControlFile makes (os.CreateTemp's pattern
+// "."+name+".*.tmp"), or a request serveControl claimed (claimedRequest) and had not removed.
+var controlTemp = regexp.MustCompile(`^\.(?:(?:ready|\d+\.result\.json)\.\d+\.tmp|claimed-\d+\.json)$`)
+
+// claimedRequest is the name a request is moved to before it is read, so what is read and
+// what is then removed are one file, whatever lands at the request's name meanwhile.
+func claimedRequest(name string) string { return ".claimed-" + name }
 
 // onlyGuests answers only a caller that is one of the run's guests: an address admitted (the
 // guests' own leases), in the guests' prefix, and not the host's own, which is the address any
@@ -57,9 +62,10 @@ var secretPatterns = []struct {
 	{
 		// ANY FIELD NAMED FOR A CREDENTIAL, under any prefix and spelling (session_token,
 		// secret_access_key, OPENAI_API_KEY, x-api-key, db.password), whose value is a
-		// string, a list or an object with nothing nested: the value whole.
+		// string, a list or an object with nothing nested: the value whole. A container's
+		// quoted strings are taken whole, so a `]` or `}` inside one does not end it.
 		regexp.MustCompile(`(?i)("[a-z0-9_.\-]*(?:key|token|secret|password|credential)[a-z0-9_.\-]*"\s*:\s*)` +
-			`(?:"(?:[^"\\]|\\.)*"|\[[^\]]*\]|\{[^{}]*\})`),
+			`(?:"(?:[^"\\]|\\.)*"|\[(?:"(?:[^"\\]|\\.)*"|[^\]"])*\]|\{(?:"(?:[^"\\]|\\.)*"|[^{}"])*\})`),
 		`${1}"<redacted>"`,
 	},
 	{regexp.MustCompile(`(?im)^(\s*key\s*=\s*)\S+`), "${1}<redacted>"},

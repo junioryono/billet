@@ -545,10 +545,9 @@ func (s *standInTokens) counts() (int, int) {
 // attempts start together however far one guest's earlier trials ran over.
 //
 // A GATE IS ONE BATCH'S ONE TRIAL, its number of guests fixed when the first arrives: a
-// guest arriving again is refused, as is any arrival once the gate opened, a guest asking for
-// another number is refused, and
-// a gate that expired before every guest arrived fails for all of them, a late one included,
-// so no trial is ever certified as contended that was not.
+// guest arriving again is refused, as is any arrival once the gate opened or a guest asking
+// for another number, and a gate that expired before every guest arrived fails for all of
+// them, a late one included, so no trial is ever certified as contended that was not.
 func (s *standInTokens) barrier(batch string, trial int, guest string, guests int, limit time.Duration) bool {
 	key := gateKey{batch, trial}
 
@@ -1123,6 +1122,9 @@ func runRewriteProbe(t *testing.T, dir, guest string, emit func(probeLine)) {
 	checked, corruptRun, attempted, stuck := 0, 0, 0, false
 
 	for round := 1; round <= rounds; round++ {
+		// EVERY ROUND BEGUN COUNTS, one refused the lock included.
+		attempted = round
+
 		var lock *dirLock
 
 		if locked {
@@ -1204,8 +1206,6 @@ func runRewriteProbe(t *testing.T, dir, guest string, emit func(probeLine)) {
 				compromised++
 			}
 		}
-
-		attempted = round
 
 		if stuck {
 			break
