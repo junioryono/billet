@@ -2208,7 +2208,8 @@ func TestTheQueueOfEndsBoundsGrantsNotPeople(t *testing.T) {
 
 // A TOKEN RECONCILIATION ITS BUDGET CUT SHORT ANSWERS WHAT IT DID NOT READ, which
 // the next pass reads first; a row that keeps running long goes behind the rows
-// not yet read; one that read everything answers nothing left.
+// not yet read, and is carried even alone; one that read everything answers
+// nothing left.
 func TestATokenReconciliationCutShortKeepsWhatItDidNotRead(t *testing.T) {
 	t.Parallel()
 
@@ -2256,10 +2257,9 @@ func TestATokenReconciliationCutShortKeepsWhatItDidNotRead(t *testing.T) {
 	if left := r.srv.reconcileTokens(t.Context(), r.clock.Now(), ids); strings.Join(left, ",") != "b,c,a" {
 		t.Errorf("a pass whose first row ran long left %v; want b,c,a", left)
 	}
-	// A SLOW ROW LEFT ALONE is not carried: the pass is done, and the next whole
-	// pass reads it again.
-	if left := r.srv.reconcileTokens(t.Context(), r.clock.Now(), []string{"a"}); left != nil {
-		t.Errorf("a pass of one slow row left %v; want nothing carried", left)
+	// A SLOW ROW IS CARRIED EVEN ALONE: the pass is not done until it is read.
+	if left := r.srv.reconcileTokens(t.Context(), r.clock.Now(), []string{"a"}); strings.Join(left, ",") != "a" {
+		t.Errorf("a pass of one slow row left %v; want it carried", left)
 	}
 
 	// A ROW THAT FAILS AT ONCE is no slow row: it is not carried either.

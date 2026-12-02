@@ -21,24 +21,26 @@ type edgeRows interface {
 	ForgetApplicationKeysBefore(ctx context.Context, before time.Time) (int64, error)
 }
 
-// retainEdgeRows forgets, every hour until ctx ends, the sessions, tokens and
-// applications' keys that ended or expired edgeRowsKept ago (#1122). It is the
-// controller's whether or not an edge is served: rows a control plane wrote while
-// it served one, or that `billet applications keys revoke` ended since, are
-// forgotten on the migrations' schedule even after `server.edge`, or its
-// applications block, is taken away.
+// retainEdgeRows forgets, when it starts and every hour after until ctx ends,
+// the sessions, tokens and applications' keys that ended or expired edgeRowsKept
+// ago (#1122). It is the controller's whether or not an edge is served: rows a
+// control plane wrote while it served one, or that `billet applications keys
+// revoke` ended since, are forgotten on the migrations' schedule even after
+// `server.edge`, or its applications block, is taken away. The pass at the start
+// is what a control plane restarted more often than hourly would otherwise never
+// run.
 func retainEdgeRows(ctx context.Context, rows edgeRows, now func() time.Time, log *slog.Logger) {
 	ticker := time.NewTicker(edgeRetentionEvery)
 	defer ticker.Stop()
 
 	for {
+		forgetEdgeRows(ctx, rows, now().Add(-edgeRowsKept), log)
+
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
 		}
-
-		forgetEdgeRows(ctx, rows, now().Add(-edgeRowsKept), log)
 	}
 }
 

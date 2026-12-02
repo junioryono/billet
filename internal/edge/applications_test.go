@@ -30,8 +30,10 @@ type memKeys struct {
 	// stallEnded makes the ended-since read wait out its caller's budget, as a
 	// ledger that does not answer it does.
 	stallEnded bool
-	// batches is the size of each batch of ids read by ByIDs.
-	batches []int
+	// batches is the size of each batch of ids read by ByIDs; stallBatches is how
+	// many of the next batches wait out their reader's budget.
+	batches      []int
+	stallBatches int
 }
 
 func newMemKeys() *memKeys {
@@ -70,7 +72,19 @@ func (m *memKeys) ByHash(_ context.Context, hash string) (ApplicationKey, error)
 	return *k, nil
 }
 
-func (m *memKeys) ByIDs(_ context.Context, ids []string) ([]ApplicationKey, error) {
+func (m *memKeys) ByIDs(ctx context.Context, ids []string) ([]ApplicationKey, error) {
+	m.mu.Lock()
+	stall := m.stallBatches > 0
+	if stall {
+		m.stallBatches--
+	}
+	m.mu.Unlock()
+	if stall {
+		<-ctx.Done()
+
+		return nil, ctx.Err()
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -588,4 +602,48 @@ func TestAReconciliationReadsTheKeysInUseByBatch(t *testing.T) {
 		t.Errorf("after the pass the standing key's grant holds %t, the unanswered one's %t; want only the "+
 			"standing one held", standing.Holds(), gone.Holds())
 	}
+}
+
+// A BATCH THAT TIMES OUT IS CARRIED, EVEN THE LAST: the pass is not done, and the
+// next read of it ends the revoked key's grant and keeps the standing one's, rather
+// than the pass ending with neither read and the revoked one running a whole
+// interval more.
+func TestABatchThatTimesOutIsReadAgainBeforeThePassEnds(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		r := newKeyRig(t, time.Now, false)
+		revoked := strings.Repeat("d", 32)
+		grant := func(id string) *webauth.Grant {
+			g := webauth.NewApplicationGrant(t.Context(), webauth.Principal{Kind: webauth.KindApplication,
+				Issuer: webauth.IssuerApplication, Subject: "backend", ApplicationID: appID, KeyID: id},
+				[]string{webauth.ScopeBrowserSessions}, time.Time{})
+			t.Cleanup(g.End)
+
+			return g
+		}
+		standing, gone := grant(keyID), grant(revoked)
+		defer r.srv.holdForKey(keyID, standing)()
+		defer r.srv.holdForKey(revoked, gone)()
+
+		r.keys.mu.Lock()
+		r.keys.stallBatches = 1
+		r.keys.mu.Unlock()
+
+		var pass tokenPass
+		ids := pass.next(r.srv.keys.ids())
+		left := r.srv.reconcileHeld(t.Context(), r.srv.keySource(), time.Now(), ids)
+		if pass.after(left) {
+			t.Fatal("a pass whose only batch timed out was taken for done")
+		}
+		if !standing.Holds() || !gone.Holds() {
+			t.Fatal("a batch that timed out ended a grant")
+		}
+
+		left = r.srv.reconcileHeld(t.Context(), r.srv.keySource(), time.Now(), pass.next(r.srv.keys.ids()))
+		if !pass.after(left) || !standing.Holds() || gone.Holds() {
+			t.Errorf("the carried batch read again: done %t, standing holds %t, revoked holds %t; want done, "+
+				"the standing one held and the revoked one ended", left == nil, standing.Holds(), gone.Holds())
+		}
+	})
 }

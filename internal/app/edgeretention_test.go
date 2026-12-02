@@ -2,15 +2,21 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
 	"errors"
-	"go/ast"
-	"go/parser"
-	"go/token"
+	"io"
 	"log/slog"
 	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/junioryono/billet/internal/alloc"
+	"github.com/junioryono/billet/internal/application"
+	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/state/ledgertest"
 )
 
 // forgotRows records each kind's forget, and fails sessions' when told to.
@@ -47,9 +53,10 @@ func (f *forgotRows) ForgetApplicationKeysBefore(_ context.Context, before time.
 	return 2, nil
 }
 
-// THE RETENTION FORGETS EVERY KIND THE EDGE KEEPS, EVERY HOUR, thirty days back
-// (#1122): sessions, tokens and applications' keys, a failure of one never keeping
-// the others from theirs.
+// THE RETENTION FORGETS EVERY KIND THE EDGE KEEPS, WHEN IT STARTS AND EVERY HOUR,
+// thirty days back (#1122): sessions, tokens and applications' keys, a failure of
+// one never keeping the others from theirs. The hour and the thirty days are the
+// policy's, written here apart from the constants they hold.
 func TestTheEdgesRowsAreForgottenEveryHour(t *testing.T) {
 	t.Parallel()
 
@@ -57,67 +64,97 @@ func TestTheEdgesRowsAreForgottenEveryHour(t *testing.T) {
 		rows := &forgotRows{sessions: errors.New("ledger busy")}
 		ctx, stop := context.WithCancel(t.Context())
 		defer stop()
+		start := time.Now()
 		go retainEdgeRows(ctx, rows, time.Now, slog.New(slog.DiscardHandler))
 
-		time.Sleep(2*edgeRetentionEvery + time.Second)
+		time.Sleep(2*time.Hour + time.Second)
 		synctest.Wait()
-		want := []time.Time{time.Now().Add(-edgeRetentionEvery - time.Second - edgeRowsKept),
-			time.Now().Add(-time.Second - edgeRowsKept)}
+		const kept = 30 * 24 * time.Hour
+		want := []time.Time{start.Add(-kept), start.Add(time.Hour - kept), start.Add(2*time.Hour - kept)}
 
 		rows.mu.Lock()
 		defer rows.mu.Unlock()
 		for _, kind := range []string{"sessions", "tokens", "keys"} {
 			got := rows.asked[kind]
-			if len(got) != 2 || !got[0].Equal(want[0]) || !got[1].Equal(want[1]) {
-				t.Errorf("two hours forgot the %s before %v; want %v", kind, got, want)
+			if len(got) != 3 || !got[0].Equal(want[0]) || !got[1].Equal(want[1]) || !got[2].Equal(want[2]) {
+				t.Errorf("the start and two hours forgot the %s before %v; want %v", kind, got, want)
 			}
 		}
 	})
 }
 
-// THE RETENTION RUNS WHETHER OR NOT AN EDGE IS SERVED (#1122): ServeEdge starts it
-// before it asks whether server.edge is set, so a control plane that serves no
-// edge, or one whose edge failed to start, still forgets the edge's old rows.
+// THE RETENTION RUNS WHETHER OR NOT AN EDGE IS SERVED (#1122): a controller with
+// no server.edge, and one whose edge fails to start (no way to sign in), each
+// forget an application's key revoked longer ago than the retention, through
+// ServeEdge itself.
 func TestTheEdgesRetentionRunsWithoutAnEdge(t *testing.T) {
 	t.Parallel()
 
-	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, "edge.go", nil, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
+	for name, edgeCfg := range map[string]*config.EdgeConfig{
+		"no edge":                   nil,
+		"an edge that cannot start": {Listen: "127.0.0.1:0", PublicURL: "http://127.0.0.1:7718"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-	var retention, noEdge token.Pos
-	for _, decl := range f.Decls {
-		fn, ok := decl.(*ast.FuncDecl)
-		if !ok || fn.Name.Name != "ServeEdge" || fn.Recv == nil {
-			continue
-		}
-		ast.Inspect(fn.Body, func(n ast.Node) bool {
-			switch n := n.(type) {
-			case *ast.CallExpr:
-				if id, ok := n.Fun.(*ast.Ident); ok && id.Name == "retainEdgeRows" && retention == token.NoPos {
-					retention = n.Pos()
-				}
-			case *ast.IfStmt:
-				if cmp, ok := n.Cond.(*ast.BinaryExpr); ok && noEdge == token.NoPos {
-					if sel, ok := cmp.X.(*ast.SelectorExpr); ok && sel.Sel.Name == "Edge" {
-						noEdge = n.Pos()
-					}
-				}
+			ctx := t.Context()
+			cfg := &config.Config{Server: &config.ServerConfig{Listen: "127.0.0.1:0",
+				IdentityDir: ledgertest.Dir(t), MaxVCPU: 8, MaxMemory: 16 * config.GiB, Edge: edgeCfg}}
+			host := Host{ServerAccess: noIdentityAccess, AuthorityLock: noIdentityAccess,
+				Ready: func() error { return nil }, Status: func(string) error { return nil }, Out: io.Discard}
+			cp, err := OpenControlPlane(ctx, cfg, host, nil, ControlPlaneOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = cp.Close() })
+
+			// A KEY REVOKED LONG BEFORE THE RETENTION'S THIRTY DAYS.
+			app, err := cp.allocator.CreateApplication(ctx, alloc.NewApplication{Name: "backend",
+				Owner:    alloc.ApplicationOwner{ID: 1, Login: "acme", Type: "Organization"},
+				Quotas:   application.Quotas{Contexts: 1, ConcurrentSessions: 1, SessionsPerMinute: 1},
+				Ceilings: application.Quotas{Contexts: 1, ConcurrentSessions: 1, SessionsPerMinute: 1},
+				By:       "operator test"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sum := sha256.Sum256([]byte("bak_old"))
+			k, err := cp.allocator.CreateApplicationKey(ctx, alloc.NewApplicationKey{ApplicationID: app.ID,
+				Hash: hex.EncodeToString(sum[:]), Prefix: "bak_abcdefgh", Scopes: []string{"browser:sessions"},
+				By: "operator test"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := cp.db.Tx(ctx, func(tx *sql.Tx) error {
+				_, err := tx.ExecContext(ctx, `UPDATE application_keys SET revoked_at = $1, revoked_reason = 'revoked',
+					revoked_by = 'operator test' WHERE key_id = $2`, "2020-01-01T00:00:00.000000000Z", k.ID)
+
+				return err
+			}); err != nil {
+				t.Fatal(err)
 			}
 
-			return true
-		})
-	}
+			ctl, err := cp.BecomeController(ctx, func() {})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = ctl.Close() })
+			if _, err := ctl.ServeEdge(ctx, nil); err != nil {
+				t.Fatalf("ServeEdge: %v", err)
+			}
 
-	switch {
-	case retention == token.NoPos:
-		t.Error("ServeEdge does not start the retention of the edge's rows")
-	case noEdge == token.NoPos:
-		t.Error("ServeEdge asks no longer whether server.edge is set; teach this test where it does")
-	case retention > noEdge:
-		t.Errorf("ServeEdge starts the retention at %s, after it returns for a control plane with no edge at %s",
-			fset.Position(retention), fset.Position(noEdge))
+			// OFF THE BUBBLE, A WALL-CLOCK BOUND IS A FAILURE GUARD, never the condition:
+			// the key is gone once the retention's first pass ran.
+			deadline := time.Now().Add(10 * time.Second)
+			for {
+				_, err := cp.allocator.ApplicationKey(ctx, k.ID)
+				if errors.Is(err, alloc.ErrApplicationKeyNotFound) {
+					return
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("the key revoked in 2020 still reads as %v: the retention did not run", err)
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+		})
 	}
 }

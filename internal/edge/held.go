@@ -153,14 +153,14 @@ func (s *Server) reconcileHeld(ctx context.Context, src heldSource, now time.Tim
 		ranLong := err != nil && errors.Is(read.Err(), context.DeadlineExceeded) && ctx.Err() == nil
 		cancel()
 		if ranLong {
-			// The batches not yet read go first next pass; a batch left alone is not
-			// carried, so it never stands between the pass and its end.
+			// The batches not yet read go first next pass, and this one after them,
+			// CARRIED EVEN WHEN IT IS THE LAST: a pass is done only when every id in use
+			// was read, or a revoked credential's request in a batch that timed out
+			// would wait out another whole interval. A batch that keeps running long
+			// is bounded by the pass's cuts (maxCuts), after which it begins again.
 			s.opts.Log.Warn("the "+src.what+"s in use took too long to read", "count", len(batch))
-			if rest := ids[start+len(batch):]; len(rest) > 0 {
-				return append(append([]string(nil), rest...), batch...)
-			}
 
-			continue
+			return append(append([]string(nil), ids[start+len(batch):]...), batch...)
 		}
 
 		if err != nil {
