@@ -788,6 +788,18 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 		return nil
 	}
 
+	// A CREATE'S CLONE (#1150), asked only of a process that carries one; the fork's copy
+	// is its view's.
+	var (
+		clone      *nodeapi.WorkspaceClone
+		cloneAsked bool
+	)
+
+	if ws.State == workspace.StateCreating {
+		clone, cloneAsked = cloneFor(ws, target)
+		body.Clone = clone
+	}
+
 	deliveries, ready := c.startToken(ctx, ws, cmp, target)
 	if !ready {
 		return nil
@@ -815,6 +827,7 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 	}
 
 	c.startedWithToken(ctx, ws, cmp, deliveries, res)
+	c.startedWithClone(ctx, ws, cloneAsked, clone)
 
 	current, err := c.alloc.Workspace(ctx, ws.ID)
 	if err != nil {

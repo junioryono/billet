@@ -10,6 +10,7 @@ import (
 	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/egress"
+	"github.com/junioryono/billet/internal/guestclone"
 	"github.com/junioryono/billet/internal/guestsecrets"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/provider"
@@ -112,6 +113,15 @@ func (r *Runner) WorkspaceCommand(
 		return res
 	}
 
+	// A CLONE ONLY ON A CREATE'S LAUNCH, at a ref the guest takes (#1150), refused before
+	// the backend is asked anything, as the plane refuses it.
+	if err := checkClone(kind, cmd); err != nil {
+		res.Error = err.Error()
+		res.Workspace.NotAttempted = true
+
+		return res
+	}
+
 	switch kind {
 	case nodeapi.CommandGoldenBuild:
 		err = r.goldenBuild(ctx, cmd, res.Workspace)
@@ -149,6 +159,8 @@ func (r *Runner) WorkspaceCommand(
 		err = r.browserLaunch(ctx, cmd, res.Workspace)
 	case nodeapi.CommandWorkspaceDeliver:
 		err = r.workspaceDeliver(ctx, cmd, deliveries, res.Workspace)
+	case nodeapi.CommandWorkspaceClone:
+		err = r.workspaceClone(ctx, cmd, res.Workspace)
 	default:
 		err = fmt.Errorf("unknown workspace command %q", kind)
 	}
@@ -476,6 +488,10 @@ func workspaceSpec(name string, cmd nodeapi.WorkspaceCommand, deliveries provide
 		Deliveries:   deliveries,
 	}
 
+	if cmd.Clone != nil {
+		ws.Clone = &provider.CheckoutClone{Ref: cmd.Clone.Ref}
+	}
+
 	for _, p := range cmd.Network.Previews {
 		ws.PreviewURLs = append(ws.PreviewURLs, provider.PreviewURL{Port: p.Port, URL: p.URL})
 	}
@@ -779,6 +795,61 @@ func (r *Runner) workspaceDestroy(ctx context.Context, cmd nodeapi.WorkspaceComm
 	if out.Stopped {
 		r.browsers.forget(cmd.Compute)
 	}
+
+	return nil
+}
+
+// checkClone refuses a clone on any command but a workspace's launch, and a ref the
+// guest's grammar refuses.
+func checkClone(kind nodeapi.CommandKind, cmd nodeapi.WorkspaceCommand) error {
+	if cmd.Clone == nil {
+		return nil
+	}
+
+	if kind != nodeapi.CommandWorkspaceLaunch {
+		return fmt.Errorf("the %s carries a clone, which only a workspace's launch does", kind)
+	}
+
+	if err := guestclone.CheckRef(cmd.Clone.Ref); err != nil {
+		return fmt.Errorf("the launch's clone: %w", err)
+	}
+
+	return nil
+}
+
+// workspaceClone answers what became of a running workspace's clone, as its guest says
+// (#1150), and touches nothing. Anything the backend cannot tell is an error, which the
+// plane reads as a clone still pending.
+func (r *Runner) workspaceClone(ctx context.Context, cmd nodeapi.WorkspaceCommand, out *nodeapi.WorkspaceResult) error {
+	name, err := instanceOf(cmd.Compute)
+	if err != nil {
+		return err
+	}
+
+	if err := workspace.CheckID(cmd.Workspace); err != nil {
+		return fmt.Errorf("the command's workspace: %w", err)
+	}
+
+	reporter, err := capability[provider.CloneReporter](r.provider, "say what became of a workspace's clone")
+	if err != nil {
+		return err
+	}
+
+	o, err := reporter.CloneOutcome(ctx, name, cmd.Workspace)
+	if err != nil {
+		return fmt.Errorf("what became of %s's clone: %w", name, err)
+	}
+
+	// THE GUEST'S WORD, CARRIED ONLY WHOLE: an outcome no guest of this billet's writes is
+	// could-not-tell.
+	if !o.GoldenPredates && !o.NotAsked {
+		if err := o.Check(); err != nil {
+			return fmt.Errorf("what became of %s's clone: %w", name, err)
+		}
+	}
+
+	out.Clone = &nodeapi.CloneOutcome{State: string(o.State), Reason: string(o.Reason), Commit: o.Commit,
+		GoldenPredates: o.GoldenPredates, NotAsked: o.NotAsked}
 
 	return nil
 }

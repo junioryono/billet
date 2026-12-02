@@ -112,6 +112,10 @@ type CreateRequest struct {
 	// carried to every node that runs it; the caller resolved it against the
 	// configured one.
 	Network workspace.Network
+	// Ref is the ref a create's checkout is cloned at, empty for the repository's default
+	// branch, which the caller held to the guest's grammar (#1150). A create is recorded
+	// with its clone pending; a fork clones nothing, and names no ref.
+	Ref string
 }
 
 // CreateWorkspace places and charges a workspace's first compute and records the
@@ -284,7 +288,12 @@ func (a *Allocator) createWorkspaceTx(ctx context.Context, tx *sql.Tx, req Creat
 			Name: req.Name, GoldenID: golden.ID, Volume: workspace.VolumeName(wsID), Network: network,
 			VolumeHolder: computeID, State: workspace.StateCreating, CurrentCompute: computeID,
 			ForkedFrom: req.ForkedFrom, ForkView: req.View, Branch: req.Branch,
-			CreatedBy: req.CreatedBy, CreatedAt: now, UpdatedAt: now,
+			CreatedBy: req.CreatedBy, CreatedAt: now, UpdatedAt: now, Ref: req.Ref,
+		}
+
+		// A CREATE'S CHECKOUT IS CLONED; A FORK'S IS ITS SOURCE'S COPY (#1150).
+		if req.ForkedFrom == "" {
+			ws.Clone = workspace.ClonePending
 		}
 
 		if err := q.InsertWorkspace(ctx, ledgerdb.InsertWorkspaceParams{
@@ -293,7 +302,7 @@ func (a *Allocator) createWorkspaceTx(ctx context.Context, tx *sql.Tx, req Creat
 			State: string(ws.State), CurrentCompute: ws.CurrentCompute, ForkedFrom: ws.ForkedFrom,
 			ForkView: ws.ForkView, Branch: ws.Branch, CreatedBy: ws.CreatedBy, CreatedAt: now, UpdatedAt: now,
 			OwnerID: ws.OwnerID, OrganisationID: ws.OrganisationID, RepositoryID: ws.RepositoryID,
-			Network: ws.Network,
+			Network: ws.Network, Ref: ws.Ref, CloneState: string(ws.Clone),
 		}); err != nil {
 			return fmt.Errorf("alloc: record workspace %s: %w", ws.Name, err)
 		}
@@ -1717,6 +1726,31 @@ func (a *Allocator) SetWorkspaceSecretsRefusal(ctx context.Context, id string, w
 	})
 }
 
+// SetWorkspaceClone records what became of a workspace's clone (#1150), over a clone
+// still pending and only when it changes: an observation, as a refusal is, which moves no
+// epoch. A state that is not an outcome, or a refusal whose reason is outside the closed
+// set (or a reason on anything but a refusal), is refused.
+func (a *Allocator) SetWorkspaceClone(ctx context.Context, id string, outcome workspace.CloneState,
+	why workspace.CloneRefusal,
+) error {
+	switch {
+	case outcome == workspace.CloneCloned && why == "":
+	case outcome == workspace.CloneRefused && why.Valid():
+	default:
+		return errors.New("alloc: a workspace's clone is recorded cloned, or refused for one of its closed reasons")
+	}
+
+	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+		if _, err := state.WriteQueries(tx).SetWorkspaceClone(ctx, ledgerdb.SetWorkspaceCloneParams{
+			ID: id, CloneState: string(outcome), CloneRefusal: string(why),
+		}); err != nil {
+			return fmt.Errorf("alloc: record what became of workspace %s's clone: %w", id, err)
+		}
+
+		return nil
+	})
+}
+
 // IdleWorkspace is a running workspace nothing has been seen to use.
 type IdleWorkspace struct {
 	ID, Owner, Organisation, Repository, Name string
@@ -2151,6 +2185,8 @@ func workspaceFrom(r ledgerdb.Workspace) workspace.Workspace {
 		UpdatedAt: r.UpdatedAt, DestroyedAt: r.DestroyedAt,
 		TokenRefusal:   workspace.TokenRefusal(r.TokenRefusal),
 		SecretsRefusal: workspace.SecretsRefusal(r.SecretsRefusal),
+		Ref:            r.Ref, Clone: workspace.CloneState(r.CloneState),
+		CloneRefusal: workspace.CloneRefusal(r.CloneRefusal),
 	}
 }
 

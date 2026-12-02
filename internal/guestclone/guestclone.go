@@ -222,6 +222,11 @@ var reasons = map[Reason]bool{RefNotFound: true, Unreachable: true, Network: tru
 // Valid reports whether r is one of the closed set.
 func (r Reason) Valid() bool { return reasons[r] }
 
+// Reasons is the closed set, for a package that spells it again and holds itself to it.
+func Reasons() []Reason {
+	return []Reason{RefNotFound, Unreachable, Network, NotEmpty, Interrupted, TimedOut, Failed}
+}
+
 // Outcome is what became of a clone. Commit is the commit a cloned checkout holds, the
 // guest's word, and nothing else carries one.
 type Outcome struct {
