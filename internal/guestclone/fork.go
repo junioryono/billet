@@ -155,7 +155,8 @@ func Fork(ctx context.Context, req ForkRequest, view, checkout string, opts Opti
 
 	dst, err := openDir(root, stagingName)
 	if err != nil {
-		return refuse(Failed)
+		// NOT PROVED THIS COPY'S, SO NOT REMOVED: read as interrupted.
+		return Outcome{State: Refused, Reason: Interrupted}
 	}
 	defer unix.Close(dst)
 
@@ -192,12 +193,11 @@ func Fork(ctx context.Context, req ForkRequest, view, checkout string, opts Opti
 
 	// A PARTIAL CLONE'S MISSING OBJECTS ARE PROMISED, WHICH fsck ACCEPTS: no object is fetched
 	// in a fork, so a repository that promises any is refused before git is asked.
-	switch promised, err := rs.quietOutput(ctx, staging, "config", "--get-regexp",
-		`^(extensions\.partialclone|remote\..*\.(promisor|partialclonefilter))$`); {
-	case err == nil && promises(promised):
-		return refuse(ViewIncomplete)
-	case err != nil && exitCode(err) != 1:
+	switch promised, err := rs.promised(ctx, staging); {
+	case err != nil:
 		return refuse(Failed)
+	case promised:
+		return refuse(ViewIncomplete)
 	}
 
 	// EVERY OBJECT A REF REACHES, so a view taken of a repository with objects missing (an
@@ -242,23 +242,39 @@ func Fork(ctx context.Context, req ForkRequest, view, checkout string, opts Opti
 	return outcome
 }
 
-// promises reports whether git config's listing of a repository's partial-clone keys
-// promises objects: any key but a remote's promisor set to a false value of git's.
+// promised reports whether the repository in dir promises objects it does not hold: a
+// partial clone's extension or a remote's filter, whatever their values, or a remote's
+// promisor that git reads as true.
+func (r runner) promised(ctx context.Context, dir string) (bool, error) {
+	filters, err := r.quietOutput(ctx, dir, "config", "--get-regexp",
+		`^(extensions\.partialclone|remote\..*\.partialclonefilter)$`)
+
+	switch {
+	case err == nil && filters != "":
+		return true, nil
+	case err != nil && exitCode(err) != 1:
+		return false, err
+	}
+
+	promisors, err := r.quietOutput(ctx, dir, "config", "--type=bool", "--get-regexp", `^remote\..*\.promisor$`)
+
+	switch {
+	case err != nil && exitCode(err) != 1:
+		return false, err
+	case err != nil:
+		return false, nil
+	}
+
+	return promises(promisors), nil
+}
+
+// promises reports whether a listing of remotes' promisor keys, each as git normalises a
+// boolean, holds one that is true.
 func promises(listing string) bool {
 	for _, line := range strings.Split(listing, "\n") {
-		key, value, _ := strings.Cut(strings.TrimSpace(line), " ")
-		if key == "" {
-			continue
+		if _, value, _ := strings.Cut(strings.TrimSpace(line), " "); value == "true" {
+			return true
 		}
-
-		if strings.HasSuffix(key, ".promisor") {
-			switch strings.ToLower(value) {
-			case "false", "no", "off", "0":
-				continue
-			}
-		}
-
-		return true
 	}
 
 	return false
@@ -582,22 +598,30 @@ func (r runner) branch(ctx context.Context, dir, branch string) error {
 		}
 	}
 
-	if err := r.unset(ctx, dir, "remote.pushDefault"); err != nil {
-		return err
+	for _, key := range []string{"remote.pushDefault", "push.default"} {
+		if err := r.unset(ctx, dir, key); err != nil {
+			return err
+		}
+	}
+
+	for _, remote := range strings.Fields(remotes) {
+		if err := r.unset(ctx, dir, "remote."+remote+".mirror"); err != nil {
+			return err
+		}
 	}
 
 	// WHAT GIT WOULD READ, includes and all: a push setting the repository's own file does not
 	// hold (an included file's, a worktree's) is not removed by an unset, and refuses the fork;
-	// so does any upstream the new branch already has, and any include that depends on where
-	// the repository is or what it is on, which may hold a push setting once it is published
-	// and not now.
+	// so does any upstream the new branch already has, a mirror or a push mode that follows
+	// one, and any include at all, since what an include names may hold a push setting once
+	// the repository is published at its own place and not now.
 	branches := []string{regexp.QuoteMeta(strings.TrimPrefix(branch, "refs/heads/"))}
 	if short, ok := strings.CutPrefix(previous, "refs/heads/"); ok && short != "" {
 		branches = append(branches, regexp.QuoteMeta(short))
 	}
 
-	pattern := `^(remote\..*\.push|remote\.pushdefault|includeif\..*|branch\.(` + strings.Join(branches, "|") +
-		`)\.(pushremote|remote|merge))$`
+	pattern := `^(remote\..*\.(push|mirror)|remote\.pushdefault|push\.default|include\..*|includeif\..*|` +
+		`branch\.(` + strings.Join(branches, "|") + `)\.(pushremote|remote|merge))$`
 
 	switch left, err := r.quietOutput(ctx, dir, "config", "--get-regexp", pattern); {
 	case err == nil && left != "":

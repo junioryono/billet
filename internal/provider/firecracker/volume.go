@@ -262,6 +262,10 @@ func (p *Provider) flush(ctx context.Context, device string, strict bool) (bool,
 			return running, fmt.Errorf("firecracker: open %s to write it back: %w", device, wb.openErr)
 		}
 
+		if strict && wb.lost == nil && wb.closeErr != nil {
+			return running, fmt.Errorf("firecracker: close %s after writing it back: %w", device, wb.closeErr)
+		}
+
 		return running, wb.lost
 	case <-ctx.Done():
 		return running, ctx.Err()
@@ -453,8 +457,9 @@ type writeBack struct {
 	seq     string
 	lost    error
 	// openErr is an open of the device that failed, which a detach leaves to its PATCH and
-	// a strict caller is told.
-	openErr error
+	// a strict caller is told, as it is closeErr, a close after a write-back that failed.
+	openErr  error
+	closeErr error
 }
 
 // writeBack opens device, writes it back if a caller is still waiting for it, and
@@ -488,6 +493,7 @@ func (p *Provider) writeBack(device string, wb *writeBack) {
 			p.log.Warn("a cache volume's write-back failed before its detach; what it lost is discarded, "+
 				"never published", "device", device, "error", syncErr)
 		} else if closeErr != nil {
+			wb.closeErr = closeErr
 			p.log.Info("could not close a cache volume after writing it back", "device", device, "error", closeErr)
 		}
 	}

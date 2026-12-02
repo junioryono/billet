@@ -521,6 +521,9 @@ type resources struct {
 	// while it is a clone of that view.
 	ForkFrom   string `json:"fork_from,omitempty"`
 	ForkSource string `json:"fork_source,omitempty"`
+	// ForkViewImage is the clone's image id, recorded once it is made: its release holds it
+	// to that id, since the view's snapshot it was cloned from may since have moved.
+	ForkViewImage string `json:"fork_view_image,omitempty"`
 	// Released is a restore's guest released from the hold its golden was captured
 	// at, recorded once the release was answered: a VMM that runs proves only that its
 	// load was resumed, and a node that died between the two leaves its guest held.

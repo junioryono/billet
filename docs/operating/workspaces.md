@@ -52,6 +52,7 @@ A fork is a new workspace for the same owner, restored from the source's golden,
 On Firecracker ([#1150](https://github.com/billet-dev/billet/issues/1150)), the view is a snapshot of the source's checkout taken while its guest holds every write to it, for a second or less. The fork's own guest copies the view in before anything of its owner's starts: what is committed, what is not, and files git does not track. It leaves the copy on its branch with no push configuration aimed at where the source pushed. A fork whose copy cannot be made is removed, saying why where its removal is shown:
 - a source or a fork whose golden was built before forks (`source_predates`, `golden_predates`): fork a workspace started from a newer golden;
 - a view of another person's checkout (`not_same_owner`), or one gone (`view_gone`);
+- a source whose checkout lost writes its host could not write back (`source_unwritten`): no view of it is taken again, since one could hold what was lost;
 - what the fork's guest reports of the view, labelled as the guest's: a checkout holding no repository, one holding a device file, a linked worktree or objects borrowed from another repository, one whose objects are incomplete, or one that could not be read.
 
 A hard-linked file is copied once for each of its names, and a sparse file is written whole, so a fork's checkout can need more room than its source's; one that runs out is removed as failed.

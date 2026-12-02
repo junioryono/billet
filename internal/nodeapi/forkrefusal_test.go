@@ -21,7 +21,7 @@ func TestAForkRefusalIsOneWordOfItsClosedSet(t *testing.T) {
 
 	for refusal, spelled := range map[ForkRefusal]string{
 		ForkGoldenPredates: "golden_predates", ForkSourcePredates: "source_predates",
-		ForkNotSameOwner: "not_same_owner", ForkViewGone: "view_gone",
+		ForkNotSameOwner: "not_same_owner", ForkViewGone: "view_gone", ForkSourceUnwritten: "source_unwritten",
 	} {
 		if string(refusal) != spelled || !refusal.Valid() {
 			t.Errorf("the host's reason %q is not spelled %q, or not one the wire carries", refusal, spelled)

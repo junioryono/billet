@@ -365,10 +365,15 @@ func TestAForksViewIsClonedMappedAndReleased(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	var imageID string
+
 	for range 2 {
-		if err := c.CloneWorkspaceView(t.Context(), testWorkspaceVolume, "deploy-a", testView, testForkView); err != nil {
-			t.Fatalf("clone the view: %v", err)
+		id, err := c.CloneWorkspaceView(t.Context(), testWorkspaceVolume, "deploy-a", testView, testForkView)
+		if err != nil || id == "" || (imageID != "" && id != imageID) {
+			t.Fatalf("clone the view: %q, %v", id, err)
 		}
+
+		imageID = id
 	}
 
 	clone, ok := f.images[testForkView]
@@ -390,7 +395,8 @@ func TestAForksViewIsClonedMappedAndReleased(t *testing.T) {
 	}
 
 	for range 2 {
-		if err := c.ReleaseForkView(t.Context(), testForkView, "deploy-a", testWorkspaceVolume, testView); err != nil {
+		if err := c.ReleaseForkView(t.Context(), testForkView, "deploy-a", imageID, testWorkspaceVolume,
+			testView); err != nil {
 			t.Fatalf("release the fork's view: %v", err)
 		}
 	}
@@ -404,13 +410,13 @@ func TestAForksViewIsClonedMappedAndReleased(t *testing.T) {
 	other.images[testForkView] = &viewImage{id: "o", meta: map[string]string{workspaceDeploymentKey: "deploy-a"},
 		parent: "billet-cache/" + testWorkspaceVolume + "@view-" + strings.Repeat("9", 32)}
 
-	if err := viewClient(t, other).CloneWorkspaceView(t.Context(), testWorkspaceVolume, "deploy-a", testView,
+	if _, err := viewClient(t, other).CloneWorkspaceView(t.Context(), testWorkspaceVolume, "deploy-a", testView,
 		testForkView); err == nil {
 		t.Error("a clone of another view was taken for this one")
 	}
 
 	// NOR RELEASED FOR IT: a teardown of the fork that recorded it removes nothing.
-	if err := viewClient(t, other).ReleaseForkView(t.Context(), testForkView, "deploy-a", testWorkspaceVolume,
+	if err := viewClient(t, other).ReleaseForkView(t.Context(), testForkView, "deploy-a", "", testWorkspaceVolume,
 		testView); err == nil {
 		t.Error("a clone of another view was released as this one's")
 	}
@@ -421,12 +427,15 @@ func TestAForksViewIsClonedMappedAndReleased(t *testing.T) {
 
 	for name, call := range map[string]func() error{
 		"a clone that is no fork's view": func() error {
-			return c.CloneWorkspaceView(t.Context(), testWorkspaceVolume, "deploy-a", testView, testWorkspaceVolume)
+			_, err := c.CloneWorkspaceView(t.Context(), testWorkspaceVolume, "deploy-a", testView,
+				testWorkspaceVolume)
+
+			return err
 		},
 		"another deployment's clone": func() error {
 			f.images[testForkView] = &viewImage{id: "z", meta: map[string]string{workspaceDeploymentKey: "deploy-b"}}
 
-			return c.ReleaseForkView(t.Context(), testForkView, "deploy-a", testWorkspaceVolume, testView)
+			return c.ReleaseForkView(t.Context(), testForkView, "deploy-a", "z", testWorkspaceVolume, testView)
 		},
 	} {
 		if err := call(); err == nil {
@@ -446,5 +455,40 @@ func TestAForksViewIsNamedAsTheProviderNamesIt(t *testing.T) {
 
 	if ForkViewPrefix != "forkview-" || viewSnapPrefix != "view-" {
 		t.Errorf("a fork's view is %q and a view's snapshot %q", ForkViewPrefix, viewSnapPrefix)
+	}
+}
+
+// A FORK'S CLONE IS RELEASED BY ITS IMAGE ID ONCE ITS VIEW'S SNAPSHOT MAY HAVE MOVED: a clone
+// whose parent the trash renamed is still the clone, and an image of the name with another
+// id, or a mapping left of another, is not.
+func TestAForksCloneIsReleasedByItsImageIDWhateverItsParentIsNamed(t *testing.T) {
+	t.Parallel()
+
+	f := newViewFake(t, "deploy-a")
+	c := viewClient(t, f)
+
+	if err := c.SnapshotWorkspaceView(t.Context(), testWorkspaceVolume, "deploy-a", testView, 4242); err != nil {
+		t.Fatal(err)
+	}
+
+	id, err := c.CloneWorkspaceView(t.Context(), testWorkspaceVolume, "deploy-a", testView, testForkView)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// THE VIEW'S SNAPSHOT MOVED TO THE TRASH WHILE THE CLONE READS IT, renamed.
+	f.images[testForkView].parent = "billet-cache/" + testWorkspaceVolume + "@a3b2c1-trashed"
+
+	if err := c.ReleaseForkView(t.Context(), testForkView, "deploy-a", "another-image", testWorkspaceVolume,
+		testView); err == nil {
+		t.Error("an image of the name whose id is not the clone's was released")
+	}
+
+	if err := c.ReleaseForkView(t.Context(), testForkView, "deploy-a", id, testWorkspaceVolume, testView); err != nil {
+		t.Fatalf("the clone, its parent renamed, was not released by its id: %v", err)
+	}
+
+	if _, ok := f.images[testForkView]; ok {
+		t.Fatal("the clone was left")
 	}
 }

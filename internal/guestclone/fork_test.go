@@ -2,6 +2,7 @@ package guestclone
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -31,6 +32,8 @@ func sourceView(t *testing.T) (dir, head string) {
 	gitIn(t, dir, "config", "branch.main.pushRemote", "origin")
 	gitIn(t, dir, "config", "remote.origin.push", "HEAD:refs/heads/main")
 	gitIn(t, dir, "config", "remote.pushDefault", "origin")
+	gitIn(t, dir, "config", "remote.origin.mirror", "true")
+	gitIn(t, dir, "config", "push.default", "matching")
 
 	write := func(name, body string, mode os.FileMode) {
 		t.Helper()
@@ -152,7 +155,8 @@ func TestAForkCopiesTheViewWholeAndLeavesItOnItsOwnBranch(t *testing.T) {
 
 	// NOTHING THE SOURCE PUSHED TO IS AIMED AT.
 	for _, key := range []string{"remote.origin.push", "branch.main.pushRemote", "branch.main.remote",
-		"branch.main.merge", "remote.pushDefault", "branch.billet/fork.remote", "branch.billet/fork.merge"} {
+		"branch.main.merge", "remote.pushDefault", "branch.billet/fork.remote", "branch.billet/fork.merge",
+		"remote.origin.mirror", "push.default"} {
 		if got := gitConfig(t, dir, key); got != "" {
 			t.Errorf("the copy's %s is %q, want none", key, got)
 		}
@@ -290,6 +294,12 @@ func TestAViewAForkCannotBeMadeFromIsRefusedAndLeavesNothing(t *testing.T) {
 
 			gitIn(t, view, "config", "branch.billet/fork.remote", "origin")
 			gitIn(t, view, "config", "branch.billet/fork.merge", "refs/heads/main")
+		}, want: Failed},
+		// AN INCLUDE OF ANY KIND may name what holds a push setting once published.
+		"an include of any kind": {spoil: func(t *testing.T, view string) {
+			t.Helper()
+
+			gitIn(t, view, "config", "include.path", "/work/acme/web/.git/pushes")
 		}, want: Failed},
 		// AN INCLUDE THAT DEPENDS ON WHERE THE REPOSITORY IS may hold a push setting once it is
 		// published and not now.
@@ -542,21 +552,37 @@ func TestAForkAsRootGivesEveryEntryTheCheckoutsOwner(t *testing.T) {
 	}
 }
 
-// A PROMISOR TURNED OFF IS NO PROMISE: a remote's promisor set false is a repository with
-// every object of its own.
-func TestAPromisorTurnedOffIsNoPromise(t *testing.T) {
+// A PROMISOR TURNED OFF IS NO PROMISE, AS GIT READS A BOOLEAN: a fork of a repository whose
+// remote's promisor is false, explicitly or by an empty value, is made; one set true, or
+// left without a value, which git reads as true, is refused.
+func TestAPromisorIsReadAsGitReadsItsBoolean(t *testing.T) {
 	t.Parallel()
 
-	for listing, want := range map[string]bool{
-		"":                             false,
-		"remote.origin.promisor false": false,
-		"remote.origin.promisor OFF\n": false,
-		"remote.origin.promisor true":  true,
-		"remote.origin.partialclonefilter blob:none": true,
-		"extensions.partialclone origin":             true,
-	} {
-		if got := promises(listing); got != want {
-			t.Errorf("promises(%q) = %t, want %t", listing, got, want)
+	for value, want := range map[string]Reason{"false": "", "": "", "true": ViewIncomplete, "yes": ViewIncomplete} {
+		view, _ := sourceView(t)
+
+		cfg := filepath.Join(view, ".git", "config")
+
+		f, err := os.OpenFile(cfg, os.O_APPEND|os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := fmt.Fprintf(f, "[remote \"origin\"]\n\tpromisor = %s\n", value); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		out := Fork(t.Context(), ForkRequest{Branch: "billet/fork"}, view, checkout(t), gitOptions())
+
+		switch {
+		case want == "" && out.State != Cloned:
+			t.Errorf("a promisor of %q answered %+v, want the fork made", value, out)
+		case want != "" && (out.State != Refused || out.Reason != want):
+			t.Errorf("a promisor of %q answered %+v, want refused for %s", value, out, want)
 		}
 	}
 }

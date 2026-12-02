@@ -36,13 +36,14 @@ type WorkspaceViews interface {
 	WorkspaceView(ctx context.Context, volume, deployment, view string) (int64, bool, error)
 	// RemoveWorkspaceView removes the view's snapshot and stamp; one gone is success.
 	RemoveWorkspaceView(ctx context.Context, volume, deployment, view string) error
-	// CloneWorkspaceView makes clone, a fork's clone of the view, labelled for deployment.
-	CloneWorkspaceView(ctx context.Context, volume, deployment, view, clone string) error
+	// CloneWorkspaceView makes clone, a fork's clone of the view, labelled for deployment,
+	// and answers its image's immutable id.
+	CloneWorkspaceView(ctx context.Context, volume, deployment, view, clone string) (string, error)
 	// MapForkView answers the device the clone is mapped at here, mapping it once.
 	MapForkView(ctx context.Context, clone, deployment string) (string, error)
-	// ReleaseForkView unmaps the clone here and removes it, only while it is a clone of
-	// volume's view; one gone is success.
-	ReleaseForkView(ctx context.Context, clone, deployment, volume, view string) error
+	// ReleaseForkView unmaps the clone here and removes it, only while it is the image
+	// imageID (or, with none recorded, a clone of volume's view); one gone is success.
+	ReleaseForkView(ctx context.Context, clone, deployment, imageID, volume, view string) error
 }
 
 // viewSlot is the cache slot a fork's view is given in: /dev/vdc in the guest, which its
@@ -174,7 +175,21 @@ func (p *Provider) TakeView(ctx context.Context, instance, workspace, view strin
 		within = guestcheckout.StopWithin
 	}
 
+	// A CHECKOUT THAT LOST WRITES IS NEVER VIEWED: a later write-back that succeeds says
+	// nothing of pages already lost and clean, so the loss is kept for the device's disk
+	// and refuses every view of it for good.
+	if p.lostWrites(res.CheckoutDevice) {
+		return "", fmt.Errorf("firecracker: %s's checkout lost writes: %w", instance, refused(forkSourceUnwritten))
+	}
+
 	if err := p.writeBackCheckout(ctx, res.CheckoutDevice, sent.Add(within)); err != nil {
+		if errors.Is(err, provider.ErrWritesLost) {
+			p.keepLostWrites(res.CheckoutDevice)
+
+			return "", fmt.Errorf("firecracker: %s's checkout lost writes: %w: %w", instance,
+				refused(forkSourceUnwritten), err)
+		}
+
 		return "", fmt.Errorf("firecracker: write back %s's checkout before its view: %w", instance, err)
 	}
 
@@ -190,6 +205,33 @@ func (p *Provider) TakeView(ctx context.Context, instance, workspace, view strin
 	}
 
 	return volume + viewSnapPrefix + view, nil
+}
+
+// keepLostWrites keeps, for the life of device's disk, that it lost writes; lostWrites
+// answers it. A disk whose sequence number cannot be read is kept by its name alone, which
+// refuses views of whatever has the name since, the safe side.
+func (p *Provider) keepLostWrites(device string) {
+	seq, _ := p.diskSeqOf(device)
+
+	p.flushMu.Lock()
+	defer p.flushMu.Unlock()
+
+	if p.viewLosses == nil {
+		p.viewLosses = map[string]string{}
+	}
+
+	p.viewLosses[device] = seq
+}
+
+func (p *Provider) lostWrites(device string) bool {
+	seq, known := p.diskSeqOf(device)
+
+	p.flushMu.Lock()
+	defer p.flushMu.Unlock()
+
+	kept, ok := p.viewLosses[device]
+
+	return ok && (kept == "" || !known || kept == seq)
 }
 
 // writeBackCheckout writes back what the host holds of a checkout's device before a view
@@ -212,10 +254,11 @@ func (p *Provider) writeBackCheckout(ctx context.Context, device string, by time
 // forkSourcePredates and the host's other reasons, spelled as the wire's closed set
 // (nodeapi.ForkRefusal), which a provider does not import; a test pins the spelling.
 const (
-	forkGoldenPredates = "golden_predates"
-	forkSourcePredates = "source_predates"
-	forkNotSameOwner   = "not_same_owner"
-	forkViewGone       = "view_gone"
+	forkGoldenPredates  = "golden_predates"
+	forkSourcePredates  = "source_predates"
+	forkNotSameOwner    = "not_same_owner"
+	forkViewGone        = "view_gone"
+	forkSourceUnwritten = "source_unwritten"
 )
 
 // askHeld asks j's guest to hold its checkout and answers the connection that holds it,
@@ -363,8 +406,19 @@ var errViewUnattached = errors.New("the fork's view could not be given it yet")
 func (p *Provider) mapForkView(ctx context.Context, views WorkspaceViews, j jail, res *resources, source, view,
 	clone string,
 ) error {
-	if err := views.CloneWorkspaceView(ctx, source, p.owner, view, clone); err != nil {
+	imageID, err := views.CloneWorkspaceView(ctx, source, p.owner, view, clone)
+	if err != nil {
 		return fmt.Errorf("firecracker: clone %s's view: %w", j.id, err)
+	}
+
+	// ITS IMAGE BY ITS ID, which its release holds it to once the view's snapshot may have
+	// moved.
+	if res.ForkViewImage != imageID {
+		res.ForkViewImage = imageID
+
+		if err := p.writeResources(j, *res); err != nil {
+			return err
+		}
 	}
 
 	device, err := views.MapForkView(ctx, clone, p.owner)
@@ -611,7 +665,8 @@ func (p *Provider) releaseForkView(ctx context.Context, j jail, res *resources) 
 		return fmt.Errorf("firecracker: %s's view cannot be released: %w", j.id, err)
 	}
 
-	if err := views.ReleaseForkView(ctx, res.ForkView, p.owner, res.ForkSource, res.ForkFrom); err != nil {
+	if err := views.ReleaseForkView(ctx, res.ForkView, p.owner, res.ForkViewImage, res.ForkSource,
+		res.ForkFrom); err != nil {
 		return fmt.Errorf("firecracker: release %s's view %s: %w", j.id, res.ForkView, err)
 	}
 

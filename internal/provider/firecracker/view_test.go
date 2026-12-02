@@ -95,14 +95,14 @@ func (d *fakeDisk) RemoveWorkspaceView(_ context.Context, volume, deployment, vi
 	return nil
 }
 
-func (d *fakeDisk) CloneWorkspaceView(_ context.Context, volume, deployment, view, clone string) error {
+func (d *fakeDisk) CloneWorkspaceView(_ context.Context, volume, deployment, view, clone string) (string, error) {
 	d.viewCall(fmt.Sprintf("clone %s %s %s %s", volume, deployment, view, clone))
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
 	if d.cloneViewErr != nil {
-		return d.cloneViewErr
+		return "", d.cloneViewErr
 	}
 
 	if d.forkViews == nil {
@@ -111,7 +111,7 @@ func (d *fakeDisk) CloneWorkspaceView(_ context.Context, volume, deployment, vie
 
 	d.forkViews[clone] = true
 
-	return nil
+	return "image-" + clone, nil
 }
 
 func (d *fakeDisk) MapForkView(_ context.Context, clone, deployment string) (string, error) {
@@ -120,8 +120,12 @@ func (d *fakeDisk) MapForkView(_ context.Context, clone, deployment string) (str
 	return theViewDevice, nil
 }
 
-func (d *fakeDisk) ReleaseForkView(_ context.Context, clone, deployment, _, _ string) error {
+func (d *fakeDisk) ReleaseForkView(_ context.Context, clone, deployment, imageID, _, _ string) error {
 	d.viewCall("release " + clone + " " + deployment)
+
+	if imageID != "image-"+clone {
+		return fmt.Errorf("the release named the image %q, not the clone's", imageID)
+	}
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -703,7 +707,7 @@ func TestTheForksWordsAreSpelledAsTheWireAndTheGuestSpellThem(t *testing.T) {
 	// THE WIRE'S OWN WORDS (nodeapi.ForkRefusal), which its test pins as these.
 	for got, want := range map[string]string{
 		forkGoldenPredates: "golden_predates", forkSourcePredates: "source_predates",
-		forkNotSameOwner: "not_same_owner", forkViewGone: "view_gone",
+		forkNotSameOwner: "not_same_owner", forkViewGone: "view_gone", forkSourceUnwritten: "source_unwritten",
 	} {
 		if got != want {
 			t.Errorf("the host's reason is spelled %q, want %q", got, want)
@@ -887,7 +891,7 @@ func (failingSync) Sync() error { return errors.New("EIO") }
 
 // A WRITE-BACK LEFT RUNNING PAST ONE VIEW'S WINDOW IS THE NEXT VIEW'S TO WAIT FOR, AND ITS
 // LOSS THE NEXT VIEW'S TO BE TOLD: a later view never starts a write-back of its own beside
-// it, and a view is taken again only by a fresh one once the loss was told. (One no view
+// it, and a loss refuses that view and every later one of the device for good. (One no view
 // waits for when the device opens writes nothing back, and the next fresh one is told by
 // the kernel what was lost, as an unseen error is.)
 func TestAWriteBackLeftRunningIsWaitedForAndItsLossTold(t *testing.T) {
@@ -954,20 +958,29 @@ func TestAWriteBackLeftRunningIsWaitedForAndItsLossTold(t *testing.T) {
 
 	select {
 	case err := <-next:
-		if err == nil || !strings.Contains(err.Error(), "EIO") {
-			t.Fatalf("the next view after a lost write-back = %v, want the loss told", err)
+		refusal, ok := errors.AsType[*provider.ForkRefused](err)
+		if !ok || refusal.Reason != forkSourceUnwritten || !strings.Contains(err.Error(), "EIO") {
+			t.Fatalf("the next view after a lost write-back = %v, want the loss told and refused for good", err)
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("the next view never answered")
 	}
 
-	if snap, err := h.p.TakeView(t.Context(), theInstance, theWorkspaceID, theView); err != nil ||
-		snap != theCheckout+viewSnapPrefix+theView {
-		t.Fatalf("a view once the loss was told = %q, %v, want a fresh write-back and the view", snap, err)
+	// AND EVERY VIEW AFTER IT, though a fresh write-back would succeed: what was lost may be
+	// clean by now.
+	_, err := h.p.TakeView(t.Context(), theInstance, theWorkspaceID, theView)
+	if refusal, ok := errors.AsType[*provider.ForkRefused](err); !ok || refusal.Reason != forkSourceUnwritten {
+		t.Fatalf("a view once the loss was told = %v, want refused for good", err)
 	}
 
-	if n := opens.Load(); n != 2 {
-		t.Errorf("the device was opened %d times, want the lost write-back's and one fresh", n)
+	if n := opens.Load(); n != 1 {
+		t.Errorf("the device was opened %d times, want the lost write-back's alone", n)
+	}
+
+	for _, call := range h.disk.calledViews() {
+		if strings.HasPrefix(call, "snapshot") {
+			t.Errorf("a checkout that lost writes was snapshotted: %q", call)
+		}
 	}
 }
 
@@ -981,15 +994,22 @@ func TestAViewThatJoinsARunningWriteBackWritesBackAgain(t *testing.T) {
 
 	release := make(chan struct{})
 
-	var opens atomic.Int64
+	var once sync.Once
+
+	letGo := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(letGo)
+
+	// THE FIRST WRITE-BACK HELD INSIDE ITS SYNC, where a view joins it; every sync counted.
+	var syncs atomic.Int64
 
 	open := h.p.openDisk
 	h.p.openDisk = func(device string) (diskHandle, error) {
-		if device == theCheckoutDevice && opens.Add(1) == 1 {
-			<-release
+		d, err := open(device)
+		if device != theCheckoutDevice || err != nil {
+			return d, err
 		}
 
-		return open(device)
+		return countingSync{diskHandle: d, syncs: &syncs, release: release}, nil
 	}
 
 	if _, err := h.p.TakeView(t.Context(), theInstance, theWorkspaceID, theView); err == nil {
@@ -1024,7 +1044,7 @@ func TestAViewThatJoinsARunningWriteBackWritesBackAgain(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	close(release)
+	letGo()
 
 	select {
 	case err := <-next:
@@ -1035,7 +1055,22 @@ func TestAViewThatJoinsARunningWriteBackWritesBackAgain(t *testing.T) {
 		t.Fatal("the next view never answered")
 	}
 
-	if n := opens.Load(); n != 2 {
-		t.Errorf("the device was opened %d times, want the joined write-back's and a fresh one after it", n)
+	if n := syncs.Load(); n != 2 {
+		t.Errorf("the device was synced %d times, want the joined write-back's and a fresh one after it", n)
 	}
+}
+
+// countingSync counts every sync of a disk, and holds the first until release.
+type countingSync struct {
+	diskHandle
+	syncs   *atomic.Int64
+	release chan struct{}
+}
+
+func (d countingSync) Sync() error {
+	if d.syncs.Add(1) == 1 {
+		<-d.release
+	}
+
+	return d.diskHandle.Sync()
 }

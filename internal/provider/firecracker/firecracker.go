@@ -216,6 +216,9 @@ type Provider struct {
 	cloneDialer func(ctx context.Context, instance string) (io.ReadWriteCloser, error)
 	// forkWait bounds one ask of a fork's copy for a test; zero is ForkWait.
 	forkWait time.Duration
+	// viewLosses are the checkouts' devices that lost writes, each by its disk's sequence
+	// number, of which no view is taken; under flushMu.
+	viewLosses map[string]string
 	// holdBound, proveBound and releaseBound bound waiting for a guest at its hold
 	// (holdTimeout, proveTimeout, releaseTimeout); a test shortens them.
 	holdBound, proveBound, releaseBound time.Duration

@@ -220,15 +220,16 @@ func (c *Client) removeViews(ctx context.Context, handle string) error {
 }
 
 // CloneWorkspaceView makes clone, a fork's own clone of the view's snapshot of
-// deployment's volume, labelled for deployment; one already there and labelled so is
-// answered as made.
-func (c *Client) CloneWorkspaceView(ctx context.Context, volume, deployment, view, clone string) error {
+// deployment's volume, labelled for deployment, and answers its image's immutable id, which
+// its release holds it to once its parent may have moved; one already there and labelled
+// so is answered as made.
+func (c *Client) CloneWorkspaceView(ctx context.Context, volume, deployment, view, clone string) (string, error) {
 	if err := checkViewCall(volume, deployment, view); err != nil {
-		return err
+		return "", err
 	}
 
 	if err := checkForkViewCall(clone, deployment); err != nil {
-		return err
+		return "", err
 	}
 
 	handle := c.cfg.CachePool + "/" + clone
@@ -240,12 +241,12 @@ func (c *Client) CloneWorkspaceView(ctx context.Context, volume, deployment, vie
 		source := c.cfg.CachePool + "/" + volume + "@" + viewSnapPrefix + view
 		if _, err := c.rbdCmd(ctx, false, "clone", source, handle, "--image-feature",
 			cacheImageFeatures); err != nil && !exitedWith(err, 17) {
-			return fmt.Errorf("ceph: clone the view %s of %s: %w", view, volume, err)
+			return "", fmt.Errorf("ceph: clone the view %s of %s: %w", view, volume, err)
 		}
 	case err != nil:
-		return err
+		return "", err
 	case owner != "" && owner != deployment:
-		return fmt.Errorf("ceph: %s is labelled for deployment %s, not %s", handle, bounded(owner),
+		return "", fmt.Errorf("ceph: %s is labelled for deployment %s, not %s", handle, bounded(owner),
 			bounded(deployment))
 	}
 
@@ -253,14 +254,40 @@ func (c *Client) CloneWorkspaceView(ctx context.Context, volume, deployment, vie
 	// the fork's owner was checked against this view, so a clone of anything else is never
 	// given it.
 	if err := c.requireForkViewParent(ctx, handle, volume, viewSnapPrefix+view); err != nil {
+		return "", err
+	}
+
+	if owner != deployment {
+		if err := c.labelWorkspaceVolume(ctx, handle, deployment); err != nil {
+			return "", err
+		}
+	}
+
+	info, err := c.originInfo(ctx, handle)
+	if err != nil {
+		return "", err
+	}
+
+	return info.ID, nil
+}
+
+// requireForkViewClone answers nil only for the clone whose image id is imageID, or, with
+// none recorded, for one whose parent is volume's snapshot snap.
+func (c *Client) requireForkViewClone(ctx context.Context, handle, imageID, volume, snap string) error {
+	if imageID == "" {
+		return c.requireForkViewParent(ctx, handle, volume, snap)
+	}
+
+	info, err := c.originInfo(ctx, handle)
+	if err != nil {
 		return err
 	}
 
-	if owner == deployment {
-		return nil
+	if info.ID != imageID {
+		return fmt.Errorf("ceph: %s is image %s, not the fork's view %s, so it is left", handle, info.ID, imageID)
 	}
 
-	return c.labelWorkspaceVolume(ctx, handle, deployment)
+	return nil
 }
 
 // requireForkViewParent answers nil only for a clone whose parent is volume's snapshot snap
@@ -322,9 +349,11 @@ func (c *Client) MapForkView(ctx context.Context, clone, deployment string) (str
 
 // ReleaseForkView lets go of every mapping of deployment's clone on this host, never
 // forced, and removes it, answering nil only once the kernel's table shows none left and
-// the pool holds no clone of the name. A clone another deployment labelled, or that is no
-// clone of volume's view, is not touched.
-func (c *Client) ReleaseForkView(ctx context.Context, clone, deployment, volume, view string) error {
+// the pool holds no clone of the name. Only the clone image is touched, by its immutable id
+// when one was recorded (the view's snapshot may since have moved to the trash, renamed),
+// or else by its parent, volume's view: a clone another deployment labelled, a mapping of
+// another image, or an image that cannot be proved the clone is not touched.
+func (c *Client) ReleaseForkView(ctx context.Context, clone, deployment, imageID, volume, view string) error {
 	if err := checkForkViewCall(clone, deployment); err != nil {
 		return err
 	}
@@ -348,18 +377,29 @@ func (c *Client) ReleaseForkView(ctx context.Context, clone, deployment, volume,
 		}
 
 		mapped, err = c.kernelMappings(clone)
-
-		if err == nil {
-			return c.unmapByName(ctx, handle, clone, len(mapped))
+		if err != nil {
+			return err
 		}
+
+		// A MAPPING LEFT OF THE NAME IS LET GO OF ONLY AS THE CLONE'S, by its image's id: the
+		// kernel keeps the name an image was mapped under through a rename.
+		for _, m := range mapped {
+			if imageID == "" || m.imageID != imageID {
+				return fmt.Errorf("ceph: rbd device %s maps an image named %s that cannot be proved the fork's "+
+					"view, so it is left", m.id, clone)
+			}
+		}
+
+		return c.unmapByName(ctx, handle, clone, len(mapped))
 	case err != nil:
 		return err
 	case owner != "" && owner != deployment:
 		return fmt.Errorf("ceph: %s is labelled for deployment %s, not %s, so this deployment does not release it",
 			handle, bounded(owner), bounded(deployment))
 	default:
-		// ONLY THIS VIEW'S CLONE, which an attach refused to give a fork otherwise.
-		if err := c.requireForkViewParent(ctx, handle, volume, viewSnapPrefix+view); err != nil {
+		// ONLY THIS VIEW'S CLONE, which an attach refused to give a fork otherwise: by its id,
+		// or with none recorded by its parent.
+		if err := c.requireForkViewClone(ctx, handle, imageID, volume, viewSnapPrefix+view); err != nil {
 			return err
 		}
 

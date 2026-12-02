@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/guestclone"
@@ -63,11 +64,25 @@ func cloneFork(ctx context.Context, env cli.Env, args []string) error {
 		return fmt.Errorf("billet guest clone fork: read the request: %w", err)
 	}
 
+	// EVERY OUTCOME IS SAID ONLY ONCE THE VIEW IS LET GO OF: the host takes the view's device
+	// away as soon as it reads one, which must never be from under a filesystem still
+	// mounted. One that will not let go leaves the copy pending, which its host asks about
+	// again, rather than an outcome that would have its device taken from under the mount.
+	finish := func(out guestclone.Outcome) error {
+		if err := releaseView(ctx, *view); err != nil {
+			log.Warn("the fork's view could not be unmounted, so what became of the copy is not said", "error", err)
+
+			return fmt.Errorf("billet guest clone fork: let go of the view: %w", err)
+		}
+
+		return record(*dir, out, log)
+	}
+
 	req, err := guestclone.ParseForkRequest(raw)
 	if err != nil {
 		log.Warn("the host's request to fork is not one this guest reads, so nothing is copied", "error", err)
 
-		return record(*dir, guestclone.Outcome{State: guestclone.Refused, Reason: guestclone.Failed}, log)
+		return finish(guestclone.Outcome{State: guestclone.Refused, Reason: guestclone.Failed})
 	}
 
 	if err := guestclone.WriteOutcome(*dir, guestclone.Outcome{State: guestclone.Pending}); err != nil {
@@ -76,20 +91,35 @@ func cloneFork(ctx context.Context, env cli.Env, args []string) error {
 
 	log.Info("copying the source's checkout into the fork's, on its branch "+req.Branch, "checkout", *checkout)
 
-	out := guestclone.Fork(ctx, req, *view, *checkout, guestclone.Options{})
+	return finish(guestclone.Fork(ctx, req, *view, *checkout, guestclone.Options{}))
+}
 
-	// THE VIEW LET GO OF BEFORE ITS OUTCOME IS SAID: the host takes the view's device away as
-	// soon as it reads one, which must never be from under a filesystem still mounted. One
-	// that will not let go leaves the copy pending, which its host asks about again, rather
-	// than an outcome that would have its device taken from under the mount.
-	if err := guestclone.ReleaseView(*view); err != nil {
-		log.Warn("the fork's view could not be unmounted, so what became of the copy is not said", "error", err)
+// releaseView unmounts the view mounted at dir, if one is, asking again for a while
+// whatever holds it busy.
+func releaseView(ctx context.Context, dir string) error {
+	var err error
 
-		return fmt.Errorf("billet guest clone fork: let go of the view: %w", err)
+	for range viewReleaseAttempts {
+		if err = guestclone.ReleaseView(dir); err == nil {
+			return nil
+		}
+
+		select {
+		case <-ctx.Done():
+			return errors.Join(err, ctx.Err())
+		case <-time.After(viewReleasePause):
+		}
 	}
 
-	return record(*dir, out, log)
+	return err
 }
+
+// viewReleaseAttempts and viewReleasePause bound how long a view held busy is asked to let
+// go before the copy is left pending.
+const (
+	viewReleaseAttempts = 10
+	viewReleasePause    = time.Second
+)
 
 // cloneRun is `billet guest clone run`, which the workspace's agent runs once the
 // checkout is mounted: the request on stdin, as the node wrote it into the metadata,

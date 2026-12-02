@@ -2181,9 +2181,12 @@ fork_checkout() {
 	# short of that hands the copy a path that names nothing, so it says it could not read
 	# the view, and never copies what a directory happened to hold.
 	view=/nonexistent/billet-fork-view
-	# AN EARLIER RUN'S MOUNT, from an agent that ended before it let go, is let go of first.
-	if mountpoint -q "$view_root/view" 2>/dev/null; then
-		umount "$view_root/view" 2>/dev/null || :
+	# AN EARLIER RUN'S MOUNT, from an agent that ended before it let go, is let go of first; one
+	# that will not let go stops this run, the copy left pending, since any outcome said now
+	# would have its device taken from under that mount.
+	if mountpoint -q "$view_root/view" 2>/dev/null && ! umount "$view_root/view" 2>/dev/null; then
+		log "an earlier run's view could not be unmounted, so nothing is copied now"
+		return 0
 	fi
 	rmdir "$view_root/view" 2>/dev/null || :
 	if mkdir -p -m 0700 "$view_root" && chmod 0700 "$view_root" && mkdir "$view_root/view" &&

@@ -999,11 +999,15 @@ const (
 	ForkNotSameOwner ForkRefusal = "not_same_owner"
 	// ForkViewGone is a view whose snapshot is gone from the store.
 	ForkViewGone ForkRefusal = "view_gone"
+	// ForkSourceUnwritten is a source whose checkout lost writes its host could not write
+	// back: no view of it is taken, since one taken later could hold what was lost.
+	ForkSourceUnwritten ForkRefusal = "source_unwritten"
 )
 
 var forkRefusals = map[ForkRefusal]bool{
 	ForkGoldenPredates: true, ForkSourcePredates: true, ForkNotSameOwner: true, ForkViewGone: true,
-	"view_unreadable": true, "view_no_repository": true, "view_unsafe": true, "view_incomplete": true,
+	ForkSourceUnwritten: true,
+	"view_unreadable":   true, "view_no_repository": true, "view_unsafe": true, "view_incomplete": true,
 	"not_empty": true, "interrupted": true, "timed_out": true, "failed": true,
 }
 

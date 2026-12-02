@@ -1177,6 +1177,11 @@ func (r runner) quietOutput(ctx context.Context, dir string, args ...string) (st
 		return "", errors.New("guestclone: git warned")
 	}
 
+	// AN ANSWER PAST THE BOUND IS NO ANSWER: what it left out may be what decides.
+	if stdout.b.Len() >= maxStderr {
+		return "", errors.New("guestclone: git's answer is past its bound")
+	}
+
 	return strings.TrimSpace(stdout.b.String()), nil
 }
 
