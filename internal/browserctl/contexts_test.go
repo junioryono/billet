@@ -686,3 +686,32 @@ func TestAStartFromAnotherStoresVersionIsReleased(t *testing.T) {
 		t.Errorf("%d launches were sent, want the first session's alone", n)
 	}
 }
+
+// THE EDGE RECORDS A CONTEXT'S SESSION WITHOUT ITS PROFILES: its requests hold no store
+// and no key, which only the controller that pushes and saves a profile holds, and the
+// configuration alone says contexts are kept.
+func TestTheEdgeRecordsAContextsSessionWithoutItsProfiles(t *testing.T) {
+	t.Parallel()
+
+	h := newContextHarness(t)
+
+	edge, err := NewRequests(h.a, &config.BrowsersConfig{GoldenImages: []string{image},
+		Contexts: &config.BrowserContextsConfig{Store: config.BrowserContextStore{Directory: "/unused"},
+			SaveTimeout: "2m"}})
+	if err != nil {
+		t.Fatalf("NewRequests: %v", err)
+	}
+
+	s, err := edge.Start(t.Context(), StartRequest{ApplicationID: h.app.ID, ContextID: h.context.ID, Persist: true})
+	if err != nil {
+		t.Fatalf("a context's session from the edge = %v, want it recorded", err)
+	}
+
+	if s.ContextID != h.context.ID || !s.Persist {
+		t.Errorf("the session recorded is %+v, want its context and persist", s)
+	}
+
+	if v := h.view(t); v.Writer == nil || v.Writer.SessionID != s.ID {
+		t.Errorf("the context's writer is %+v, want the session the edge recorded", v.Writer)
+	}
+}

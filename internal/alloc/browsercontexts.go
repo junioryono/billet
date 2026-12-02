@@ -920,7 +920,7 @@ func lostSaveTx(ctx context.Context, q state.WriteOps, sessionID, reason string)
 		return err
 	}
 
-	s.Detail = "released without its save: " + reason
+	s.Detail = browser.SaveLostDetail + reason
 
 	return setSessionTx(ctx, q, s)
 }

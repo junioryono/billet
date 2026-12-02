@@ -549,7 +549,7 @@ func (a *Allocator) sessionEndedTx(ctx context.Context, q state.WriteOps, c work
 		}
 
 		if failed && s.Detail == "" {
-			s.Detail = "released without its save: " + saveLostWithCompute
+			s.Detail = browser.SaveLostDetail + saveLostWithCompute
 		}
 	}
 

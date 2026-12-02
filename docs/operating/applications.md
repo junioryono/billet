@@ -76,13 +76,13 @@ A request past a quota is refused with `429 Too Many Requests`, the code `quota_
 
 ## Browser sessions
 
-Where `server.browsers` is set ([configuration](../reference/configuration.md)) and nodes run browser sessions, a key carrying `browser:sessions` starts, reads and releases its application's sessions. A session is a fork of a browser golden in a network namespace of its own, starting from a fresh profile, and destroyed after its run; it is charged to its application's quotas until its compute is proved gone.
+Where `server.browsers` is set ([configuration](../reference/configuration.md)) and nodes run browser sessions, a key carrying `browser:sessions` starts, reads and releases its application's sessions. A session is a fork of a browser golden in a network namespace of its own, starting from a fresh profile or from one of its application's contexts, and destroyed after its run; it is charged to its application's quotas until its compute is proved gone.
 
 | Route | What |
 |---|---|
-| `POST /api/v1/browser/sessions` | start one: a JSON object, every member optional. `interactive` marks one a person will watch; `idle_timeout_s` and `lifetime_s` ask for its release after that many seconds unused and at all (zero or absent is the configuration's default, more than its maximum is refused 400); `identity` gives the browser's chosen fields (`locale`, `languages`, `timezone`, `screen`, `window`, `scale`, `device`, `viewport`, `touch_points`, `mode`, `rendering`). Answers `201` with the session `starting`. `context_id` and `persist` are refused `409 context_not_ready` until saved browser state is offered (#1023); a quota answers `429`, and no room or no browser golden answers `503` |
+| `POST /api/v1/browser/sessions` | start one: a JSON object, every member optional. `interactive` marks one a person will watch; `idle_timeout_s` and `lifetime_s` ask for its release after that many seconds unused and at all (zero or absent is the configuration's default, more than its maximum is refused 400); `identity` gives the browser's chosen fields (`locale`, `languages`, `timezone`, `screen`, `window`, `scale`, `device`, `viewport`, `touch_points`, `mode`, `rendering`). `context_id` starts it from one of the application's [browser contexts](#browser-contexts), and `persist` saves its profile to that context at its release; a session of a context runs with the context's identity, so `identity` beside it is refused. Answers `201` with the session `starting`. A persisting start of a context another persisting session holds answers `409 context_locked`, and one whose save is in flight `409 context_not_ready` with `Retry-After`; a context that does not exist answers `404`, a quota `429`, and no room or no browser golden `503` |
 | `GET /api/v1/browser/sessions` | the application's open sessions, or with `all=true` its ended ones too, newest first |
-| `GET /api/v1/browser/sessions/<id>` | one session: its state (`starting`, `running`, `releasing`, `released`, `failed`), when it was made, started, ends at the latest and ended, why it was released, the browser it runs (`product`), the identity it was given and, under `guest_report`, what the guest reported of its own fields (`chrome`, `user_agent`, `cpus`, `device_memory`, `webgl_renderer`, `fonts`): the guest's word, never billet's. While it runs, `cdp_url` is where its CDP is reached |
+| `GET /api/v1/browser/sessions/<id>` | one session: its state (`starting`, `running`, `releasing`, `released`, `failed`), when it was made, started, ends at the latest and ended, why it was released, the browser it runs (`product`), the identity it was given and, under `guest_report`, what the guest reported of its own fields (`chrome`, `user_agent`, `cpus`, `device_memory`, `webgl_renderer`, `fonts`): the guest's word, never billet's. While it runs, `cdp_url` is where its CDP is reached. A session of a context names it (`context_id`), whether it saves to it (`persist`), and the version it restored (`from_version`, absent for a fresh profile); `save_lost` says it was released without its save, which also ends its `persist` |
 | `POST /api/v1/browser/sessions/<id>/release` | ask for its release, answered `202`; the session is `releasing` until its compute is proved gone, then `released` |
 
 Another application's session is answered as one that does not exist. A session is released on its application's request, after its idle timeout or lifetime, when its start is not proved within the configured bound, and when its application is removed; a timeout only asks for the release, and the session ends on its compute's proof.
@@ -114,6 +114,25 @@ The token never goes in the URL, where a log could keep it: the viewer offers tw
 
 An interactive session (`interactive` at its start) idles for `server.browsers.interactive_idle_timeout` rather than `idle_timeout`, and an attached viewer keeps it in use.
 
+## Browser contexts
+
+Where `server.browsers.contexts` names a store ([configuration](../reference/configuration.md)), an application keeps its end users' browser state, a sign-in for instance, in contexts: each keyed by an external id the application chooses, saved by a persisting session and restored by the next session that names it ([ADR-045](../reference/decisions/adr-045-browser-contexts.md)). A key carrying `browser:contexts` creates, reads and deletes them, and one carrying `browser:sessions` starts sessions of them.
+
+| Route | What |
+|---|---|
+| `POST /api/v1/browser/contexts` | create one: `external_id` (required, 1 to 256 bytes of printable UTF-8, no leading or trailing space), `identity` (the browser's chosen fields, given whole, as a session's start takes them; absent, the control plane's default), `egress_pool` (recorded, not yet acted on, [#1027](https://github.com/billet-dev/billet/issues/1027)). `stealth` is refused `400`: it is not offered ([#1033](https://github.com/billet-dev/billet/issues/1033)). Answers `201` with the context `empty`. An external id one of the application's contexts already has answers `409 context_exists` with that context's id in `context_id`, and the `contexts` quota `429` |
+| `GET /api/v1/browser/contexts?external_id=<id>` | the application's context of that external id, as a list of none or one |
+| `GET /api/v1/browser/contexts/<id>` | one context: its `status` (`empty`, `ready`, `saving`, `failed`, `locked`), its `identity` and, once a version is ready, the guest's own fields its saving session reported under `guest_report`, the Chrome build that saved it (`chrome`), and under `ready` the version's id, when it was saved and its profile's size. Never its contents |
+| `DELETE /api/v1/browser/contexts/<id>` | delete one, answered `200` with the context as it stood and `deleted_at`. While a persisting session holds it the answer is `409 context_locked`: release that session first |
+
+Another application's context is answered as one that does not exist, and a lookup of its external id as an empty list.
+
+A context has one writer at a time: its open persisting session. While that session runs, a second persisting start is refused `409 context_locked`, and a start that does not persist runs from the context's ready version beside it. Once the writer's release is asked its profile is saved, within `save_timeout`, before its VMM stops; meanwhile a persisting start is refused `409 context_not_ready` with a `Retry-After` of the save's remaining time, from 1 to 30 seconds. A version is `ready` only once its sealed object was written to the store, read back and verified; a save that fails or runs out of time leaves the context's ready version as it was, and the session says `save_lost`.
+
+A context is pinned to the identity its first ready version was saved with: every later session runs with it, on the golden it was saved on while that golden is published. Once it is not, the next persisting session runs on the newest browser golden, and its save moves the pin forward, never to an older Chrome.
+
+Each version is sealed on the control plane under its context's own data key before it is kept, so the store holds ciphertext alone and a node holds no key. A deletion destroys that key in the transaction that deletes the context, so a copy of its objects taken before cannot be opened afterwards; the objects themselves are removed from the store later, by the controller.
+
 ## Removing an application
 
 ```console
@@ -121,4 +140,4 @@ $ billet applications remove backend
 Removed application "backend" and revoked its 2 keys not yet revoked. Each is refused on its next request, and the edge ends what it was running.
 ```
 
-A removal is for good. The application's record stays, with when and by whom, and its name may be used again. `billet applications show <id>` (by its id: a removed application's name no longer names it, and may name a new one) lists its keys and what was done to it (registered, its quotas changed, keys made and revoked, removed), never a key and never what a key was used for.
+A removal is for good, and it deletes the application's contexts and destroys their data keys in the same transaction. The application's record stays, with when and by whom, and its name may be used again. `billet applications show <id>` (by its id: a removed application's name no longer names it, and may name a new one) lists its keys and what was done to it (registered, its quotas changed, keys made and revoked, removed), never a key and never what a key was used for.

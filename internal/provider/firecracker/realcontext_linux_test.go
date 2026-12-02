@@ -1,0 +1,322 @@
+//go:build linux
+
+package firecracker
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"log/slog"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/egress"
+	"github.com/junioryono/billet/internal/guestbrowser"
+	"github.com/junioryono/billet/internal/provider"
+)
+
+// A SIGN-IN SAVED BY ONE BROWSER SESSION IS PRESENT IN THE NEXT, ON ANOTHER FORK (#1023).
+//
+// One browser golden is captured, as TestRealFirecrackerRunsABrowserSession captures it,
+// and two sessions are restored from it one after the other. The first starts learning
+// the guest's fields, loads a page from the network and signs in to it (a persistent
+// cookie and a localStorage entry, which is what a site's sign-in leaves), and is stopped
+// with a save: the engine's pack of its profile, what a node spools and the control plane
+// seals. The second is a fork of its own, started from that pack with the first's whole
+// verified identity, learning nothing, as a context's pinned session is; it loads the page
+// again and finds the sign-in. Each step's time and the pack's size are logged beside
+// docs/reference/records/browser-contexts.md.
+//
+// It runs in process and touches only its own guests: it never reconciles, sweeps or
+// lists another's. It skips as TestRealFirecrackerRunsABrowserSession does.
+func TestRealFirecrackerKeepsASignInAcrossSessions(t *testing.T) {
+	env := requireRealHost(t)
+
+	pool := os.Getenv("BILLET_TEST_WORKSPACE_NETWORK")
+	if pool == "" {
+		t.Skip("set BILLET_TEST_WORKSPACE_NETWORK to a range for the sessions' veths to run this")
+	}
+
+	if os.Getenv("BILLET_TEST_BROWSER_IMAGE") != "1" {
+		t.Skip("set BILLET_TEST_BROWSER_IMAGE=1 when BILLET_TEST_GOLDEN_IMAGE carries the browser engine and Chrome")
+	}
+
+	cfg := env.cfg
+	cfg.WorkspaceNetwork = pool
+
+	host := egress.NewHost(t.TempDir(), slog.Default(), egress.WithFirstMark(0xff00))
+	t.Cleanup(host.Close)
+	host.Prepare(t.Context())
+
+	if err := host.Ready(); err != nil {
+		t.Fatalf("this host cannot watch a session's egress: %v", err)
+	}
+
+	p, err := New(selftestDeployment, cfg, env.disk, WithBootWait(20*time.Second), WithEgress(host))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	builder := provider.InstanceName(env.lease)
+	snapshot := "selftest-context-" + env.lease[:12]
+	published := filepath.Join(p.snapshotsDir(), snapshot)
+
+	t.Cleanup(func() {
+		if err := env.disk.removeGolden(context.WithoutCancel(t.Context()), goldenDiskPrefix+env.lease); err != nil {
+			t.Errorf("remove the golden's system disk: %v", err)
+		}
+	})
+	t.Cleanup(func() { removeWorkspaceTables(t) })
+	t.Cleanup(func() {
+		if _, err := p.Destroy(context.WithoutCancel(t.Context()), builder); err != nil {
+			t.Errorf("cleanup the builder: %v", err)
+		}
+	})
+	t.Cleanup(func() {
+		if err := os.RemoveAll(published); err != nil {
+			t.Errorf("remove the published snapshot: %v", err)
+		}
+	})
+
+	if _, err := p.Launch(t.Context(), provider.Spec{
+		Name: builder, Image: env.image, VCPU: 2, Memory: 4 * config.GiB,
+		Trust: provider.TrustTrusted, Workload: provider.WorkloadGoldenBuild,
+	}); err != nil {
+		t.Fatalf("Launch the builder: %v", err)
+	}
+
+	evidence, err := p.Capture(t.Context(), builder, snapshot, "browser:selftest")
+	if err != nil {
+		t.Fatalf("Capture the golden: %v", err)
+	}
+
+	token := make([]byte, 16)
+	if _, err := rand.Read(token); err != nil {
+		t.Fatal(err)
+	}
+
+	signIn := hex.EncodeToString(token)
+
+	// THE FIRST SESSION SIGNS IN, AND IS SAVED.
+	first := restoreRealSession(t, p, env, snapshot, evidence)
+
+	chosen := guestbrowser.Identity{
+		Locale: "fr-FR", Languages: []string{"fr-FR", "fr"}, Timezone: "Europe/Paris",
+		Screen: guestbrowser.Size{Width: 1920, Height: 1080}, Window: guestbrowser.Size{Width: 1280, Height: 800},
+		Scale: 1,
+	}
+
+	var learned guestbrowser.Started
+
+	realEngineCall(t, p, first.name, first.session, guestbrowser.ControlPort, func(conn net.Conn) error {
+		var err error
+		learned, err = guestbrowser.StartLearning(t.Context(), conn, chosen, nil, 0)
+
+		return err
+	})
+
+	page := first.page(t, p)
+	page.eval(t, "document.cookie = 'billet_signin="+signIn+"; max-age=86400; secure; samesite=lax'; "+
+		"localStorage.setItem('billet_signin', '"+signIn+"'); document.cookie")
+	page.close()
+
+	var (
+		pack  bytes.Buffer
+		saved int64
+	)
+
+	saving := time.Now()
+
+	realEngineCall(t, p, first.name, first.session, guestbrowser.ControlPort, func(conn net.Conn) error {
+		var err error
+		saved, err = guestbrowser.Stop(t.Context(), conn, learned.Launch, true, &pack)
+
+		return err
+	})
+
+	digest := sha256.Sum256(pack.Bytes())
+
+	t.Logf("the first session's profile was saved in %s: %d bytes, sha256 %x", time.Since(saving).Round(
+		time.Millisecond), saved, digest)
+
+	if saved != int64(pack.Len()) || saved == 0 {
+		t.Fatalf("the save said %d bytes and wrote %d", saved, pack.Len())
+	}
+
+	first.destroy(t, p)
+
+	// THE SECOND, ANOTHER FORK, STARTS FROM THE PACK WITH THE PINNED IDENTITY WHOLE.
+	second := restoreRealSession(t, p, env, snapshot, evidence)
+
+	var restored guestbrowser.Started
+
+	restoring := time.Now()
+
+	realEngineCall(t, p, second.name, second.session, guestbrowser.ControlPort, func(conn net.Conn) error {
+		var err error
+		restored, err = guestbrowser.Start(t.Context(), conn, learned.Identity, bytes.NewReader(pack.Bytes()),
+			int64(pack.Len()))
+
+		return err
+	})
+
+	t.Logf("the second session started from the pack in %s", time.Since(restoring).Round(time.Millisecond))
+
+	if restored.Product != learned.Product || restored.Identity.UserAgent != learned.Identity.UserAgent ||
+		restored.Identity.WebGLRenderer != learned.Identity.WebGLRenderer {
+		t.Errorf("the second session verified %s %+v, want the first's %s %+v", restored.Product, restored.Identity,
+			learned.Product, learned.Identity)
+	}
+
+	page = second.page(t, p)
+	cookie := page.eval(t, "document.cookie")
+	stored := page.eval(t, "localStorage.getItem('billet_signin') || ''")
+	locale := page.eval(t, "navigator.language + ' ' + Intl.DateTimeFormat().resolvedOptions().timeZone")
+	page.close()
+
+	if !strings.Contains(cookie, "billet_signin="+signIn) {
+		t.Errorf("the second session's cookie is %q, want the first's sign-in", cookie)
+	}
+
+	if stored != signIn {
+		t.Errorf("the second session's localStorage holds %q, want the first's sign-in", stored)
+	}
+
+	if locale != "fr-FR Europe/Paris" {
+		t.Errorf("the second session's page reads %q, want the pinned fr-FR and Europe/Paris", locale)
+	}
+
+	second.destroy(t, p)
+}
+
+// realSession is a browser session restored from a golden, destroyed at its test's end
+// if nothing destroyed it before.
+type realSession struct {
+	name, session string
+	destroyed     bool
+}
+
+func restoreRealSession(t *testing.T, p *Provider, env realHost, snapshot string,
+	evidence provider.SnapshotEvidence,
+) *realSession {
+	t.Helper()
+
+	s := &realSession{name: provider.InstanceName(freshLease(t)), session: freshLease(t)}
+
+	t.Cleanup(func() {
+		if s.destroyed {
+			return
+		}
+
+		if _, err := p.Destroy(context.WithoutCancel(t.Context()), s.name); err != nil {
+			t.Errorf("cleanup the session %s: %v", s.name, err)
+		}
+	})
+
+	began := time.Now()
+
+	if _, err := p.LaunchBrowser(t.Context(), provider.Spec{
+		Name: s.name, Image: env.image, VCPU: 2, Memory: 4 * config.GiB, Trust: provider.TrustTrusted,
+		Egress: egress.Observe(), Workload: provider.WorkloadBrowser,
+		Workspace: &provider.WorkspaceSpec{WorkspaceID: s.session},
+		Browser:   &provider.BrowserSpec{SessionID: s.session},
+	}, snapshot, evidence); err != nil {
+		t.Fatalf("LaunchBrowser: %v", err)
+	}
+
+	t.Logf("session %s restored and released in %s", s.name, time.Since(began).Round(time.Millisecond))
+
+	return s
+}
+
+func (s *realSession) destroy(t *testing.T, p *Provider) {
+	t.Helper()
+
+	teardown, err := p.Destroy(t.Context(), s.name)
+	if err != nil || teardown != provider.TeardownStopped {
+		t.Fatalf("Destroy %s = %v, %v, want it stopped", s.name, teardown, err)
+	}
+
+	s.destroyed = true
+
+	if _, found, err := p.Find(t.Context(), s.name); err != nil || found {
+		t.Errorf("the destroyed session %s is found %t (%v)", s.name, found, err)
+	}
+}
+
+// realPage is a page of https://example.com/ in a session's browser, over its CDP.
+type realPage struct {
+	conn    net.Conn
+	cdp     *cdpClient
+	session string
+}
+
+// page opens https://example.com/ in the session's browser and waits for it to load.
+func (s *realSession) page(t *testing.T, p *Provider) *realPage {
+	t.Helper()
+
+	stream, err := p.DialBrowser(t.Context(), s.name, s.session, guestbrowser.CDPPort)
+	if err != nil {
+		t.Fatalf("DialBrowser CDP: %v", err)
+	}
+
+	conn, ok := stream.(net.Conn)
+	if !ok {
+		t.Fatal("the guest's stream is no net.Conn")
+	}
+
+	if err := conn.SetDeadline(time.Now().Add(2 * time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+
+	pg := &realPage{conn: conn, cdp: dialCDP(t, conn)}
+
+	var target struct {
+		TargetID string `json:"targetId"`
+	}
+
+	pg.cdp.call(t, "", "Target.createTarget", map[string]any{"url": "https://example.com/"}, &target)
+
+	var attached struct {
+		SessionID string `json:"sessionId"`
+	}
+
+	pg.cdp.call(t, "", "Target.attachToTarget", map[string]any{"targetId": target.TargetID, "flatten": true},
+		&attached)
+	pg.session = attached.SessionID
+
+	for deadline := time.Now().Add(time.Minute); ; time.Sleep(250 * time.Millisecond) {
+		if pg.eval(t, "document.readyState === 'complete' ? document.title : ''") != "" {
+			return pg
+		}
+
+		if time.Now().After(deadline) {
+			t.Fatal("https://example.com/ did not load within a minute")
+		}
+	}
+}
+
+// eval evaluates expression in the page and answers its string value.
+func (pg *realPage) eval(t *testing.T, expression string) string {
+	t.Helper()
+
+	var evaluated struct {
+		Result struct {
+			Value string `json:"value"`
+		} `json:"result"`
+	}
+
+	pg.cdp.call(t, pg.session, "Runtime.evaluate", map[string]any{"expression": expression, "returnByValue": true},
+		&evaluated)
+
+	return evaluated.Result.Value
+}
+
+func (pg *realPage) close() { _ = pg.conn.Close() }

@@ -93,7 +93,9 @@ const startAttempts = 4
 // placed on, learning the guest's own fields, never on a golden published before its pin.
 func (r *Requests) contextStart(ctx context.Context, req StartRequest, idle, lifetime, startWithin time.Duration,
 ) (browser.Session, error) {
-	if r.cfg.Contexts == nil || r.profiles == nil {
+	// CONTEXTS KEPT IS THE CONFIGURATION'S WORD: the edge's requests carry no profiles,
+	// which only the controller that saves and pushes them holds.
+	if r.cfg.Contexts == nil {
 		return browser.Session{}, ErrContextsNotConfigured
 	}
 

@@ -217,8 +217,8 @@ func TestOnlyAKeyWithTheScopeReachesSessions(t *testing.T) {
 	}
 }
 
-// A CONTEXT IS NOT OFFERED YET, a quota's refusal is 429 naming it, and a request billet
-// does not offer is 400 in billet's words.
+// A CONTEXT'S REFUSALS ARE ITS OWN (#1023), a quota's refusal is 429 naming it, and a
+// request billet does not offer is 400 in billet's words.
 func TestAStartIsRefusedAsItShouldBe(t *testing.T) {
 	t.Parallel()
 
@@ -230,8 +230,13 @@ func TestAStartIsRefusedAsItShouldBe(t *testing.T) {
 		code  int
 		reply string
 	}{
-		"a context":       {nil, `{"context_id": "c1"}`, http.StatusConflict, api.CodeContextNotReady},
-		"persisting":      {nil, `{"persist": true}`, http.StatusConflict, api.CodeContextNotReady},
+		"a context held": {api.ErrContextLocked, `{"context_id": "c1", "persist": true}`, http.StatusConflict,
+			api.CodeContextLocked},
+		"a context saving": {&api.ContextNotReady{RetryAfter: 1500 * time.Millisecond},
+			`{"context_id": "c1", "persist": true}`, http.StatusConflict, api.CodeContextNotReady},
+		"a context not there": {api.ErrNoContext, `{"context_id": "c1"}`, http.StatusNotFound, api.CodeNotFound},
+		"no contexts kept": {api.ErrContextsNotOffered, `{"context_id": "c1"}`, http.StatusNotImplemented,
+			api.CodeNotOffered},
 		"a stray member":  {nil, `{"profile": "x"}`, http.StatusBadRequest, api.CodeBadRequest},
 		"negative bounds": {nil, `{"lifetime_s": -1}`, http.StatusBadRequest, api.CodeBadRequest},
 		"the rate": {&application.Exceeded{Which: application.QuotaSessionsPerMinute, Limit: 2,
