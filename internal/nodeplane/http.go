@@ -2145,6 +2145,17 @@ func (h *handler) reconcile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A PLANE WITH NO REGISTRAR JUDGES NOTHING ITSELF, and its node destroys orphans on
+	// this answer (#1081), so the list is judged against the store, as a registration
+	// is; a plane with one judges it there.
+	if h.plane.registrar == nil {
+		if err := checkInventoryPlacement(r.Context(), node, req.Instances, h.store); err != nil {
+			writeStoreErr(w, err)
+
+			return
+		}
+	}
+
 	freed, err := h.plane.ReconcileInventory(
 		r.Context(), node, r.Header.Get(nodeapi.HeaderIncarnation), req.Instances)
 	if err != nil {

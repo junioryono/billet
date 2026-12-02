@@ -22,6 +22,7 @@ func TestInventoryCannotGrantOwnershipAgainstLedgerPlacement(t *testing.T) {
 		for _, placement := range []string{
 			"bound", "escrow", "unreadable", "own",
 			"compute-other", "compute-unreadable", "compute-nonode", "compute-own", "compute-gone",
+			"compute-nil-lease",
 		} {
 			t.Run(route+"/"+placement, func(t *testing.T) {
 				t.Parallel()
@@ -53,6 +54,10 @@ func TestInventoryCannotGrantOwnershipAgainstLedgerPlacement(t *testing.T) {
 					compute.Node = "n1"
 				case "compute-gone":
 					compute.Phase = workspace.PhaseGone
+				case "compute-nil-lease":
+					// A STORE THAT ANSWERS NO LEASE WITH NEITHER a lease nor its sentinel is
+					// asked about the compute all the same.
+					readErr = nil
 				}
 				registrar := &fakeRegistrar{lease: lease, leaseErr: readErr, compute: compute, computeErr: computeErr}
 				store := &fakeStore{lease: lease, leaseErr: readErr, compute: compute, computeErr: computeErr}
@@ -93,7 +98,7 @@ func TestInventoryCannotGrantOwnershipAgainstLedgerPlacement(t *testing.T) {
 					if errors.Is(err, nodeclient.ErrRefused) || !strings.Contains(err.Error(), "charges to no node") {
 						t.Fatalf("a compute charged to no node was not could-not-tell: %v", err)
 					}
-				case "compute-other":
+				case "compute-other", "compute-nil-lease":
 					// THE WAY OUT NAMED IS THE OLD NAME, the only safe one.
 					if !errors.Is(err, nodeclient.ErrRefused) ||
 						!strings.Contains(err.Error(), `set node.name back to "other"`) {
@@ -110,6 +115,68 @@ func TestInventoryCannotGrantOwnershipAgainstLedgerPlacement(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A PLANE WITHOUT A REGISTRAR STILL JUDGES A RECONCILIATION (#1081): its node destroys
+// orphans on the answer, so the list is held to the store as a registration's is,
+// rather than answered as accepted unread.
+func TestAReconcileWithoutARegistrarIsJudgedAgainstTheStore(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name    string
+		lease   *alloc.Lease
+		compute *workspace.Compute
+		refused bool
+	}{
+		{name: "another node's lease", lease: &alloc.Lease{ID: "l1", Node: "other"}, refused: true},
+		{name: "another node's workspace", compute: &workspace.Compute{
+			ID: "l1", Kind: workspace.KindWorkspace, Phase: workspace.PhaseRunning, Node: "other"}, refused: true},
+		{name: "its own lease", lease: &alloc.Lease{ID: "l1", Node: "n1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			store := &fakeStore{lease: tc.lease, compute: tc.compute}
+			if tc.lease == nil {
+				store.leaseErr = alloc.ErrLeaseNotFound
+			}
+
+			_, base := serve(t, store)
+
+			_, err := dial(t, base).Reconcile(t.Context(), "n1", []string{"l1"})
+			if tc.refused != errors.Is(err, nodeclient.ErrRefused) || !tc.refused && err != nil {
+				t.Fatalf("a reconciliation over a plane without a registrar answered %v, want refused %v",
+					err, tc.refused)
+			}
+		})
+	}
+}
+
+// A RECONCILIATION WHOSE QUARANTINE COULD NOT BE RESOLVED IS STILL ACCEPTED, as a
+// registration's is: its list's placement is what its node destroys orphans on, and a
+// failure to free some quarantined lease would otherwise hold every orphan and every
+// recovery on the host for as long as it lasted.
+func TestAReconcileIsAcceptedWhenItsQuarantineCannotBeResolved(t *testing.T) {
+	t.Parallel()
+
+	lease := &alloc.Lease{ID: "l1", Epoch: 1, Node: "n1"}
+	registrar := &fakeRegistrar{lease: lease, resolveErr: errors.New("the archive refused")}
+	plane, base := serve(t, &fakeStore{lease: lease}, nodeplane.WithRegistrar(registrar))
+
+	freed, err := dial(t, base).Reconcile(t.Context(), "n1", []string{"l1"})
+	if err != nil || freed != 0 {
+		t.Fatalf("a reconciliation whose quarantine could not be resolved answered %d, %v; want 0 and accepted",
+			freed, err)
+	}
+
+	if called, _ := registrar.reconciliation(); !called {
+		t.Fatal("the reconciliation never asked to resolve the quarantine, so this proves nothing")
+	}
+
+	if owner, owned := plane.OwnerOfLease("l1"); !owned || owner.Node != "n1" {
+		t.Fatalf("the accepted list was not adopted: %+v, %v", owner, owned)
 	}
 }
 

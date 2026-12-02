@@ -484,7 +484,12 @@ func TestRealFirecrackerWorkspaceLivesUntilItsOwnerDestroysIt(t *testing.T) {
 		renamed := &listFails{Provider: s.provider}
 		renamed.fails.Store(failFirst)
 
-		requireRefusedBackToTheOldName(t, startRenamedNode(t, s, renamed), s.node, vmmGone)
+		loop := startRenamedNode(t, s, renamed)
+		requireRefusedBackToTheOldName(t, loop, s.node, vmmGone)
+
+		if failFirst > 0 {
+			loop.recoveryRefused(t, s.node)
+		}
 
 		if renamed.failed.Load() != failFirst {
 			t.Fatalf("the renamed node's registration read its list %d times unreadable, want %d",

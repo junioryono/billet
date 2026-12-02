@@ -1376,6 +1376,21 @@ func (r *Runner) recoverLeftovers(ctx context.Context) error {
 		return fmt.Errorf("node: list what is already running: %w", err)
 	}
 
+	// NOTHING IS DESTROYED AS AN ORPHAN UNTIL THE PLANE ACCEPTS THIS VERY LIST (#1081),
+	// which it refuses when the list names anything the ledger charges to another
+	// node: what a host that ran under another name lists, its old name's jobs and
+	// workspaces' VMMs. The registration before this may have carried no list, and
+	// another name's process may have started something since it did. Refused or
+	// unanswered, the recovery still adopts what the ledger charges this node, which
+	// destroys nothing and keeps its leases renewed, holds every orphan, and fails, so
+	// the node takes no work and registers again, carrying its list; a superseded
+	// process's refusal reaches its loop as one, which drains what it adopted. Asked
+	// as soon as the list is taken, since the plane reads what it omits as absence.
+	var reported error
+	if len(instances) > 0 {
+		reported = r.reportInventory(ctx, instances)
+	}
+
 	// NOT A REASON TO REFUSE WORK. What this closes is storage whose compute the
 	// list just proved absent, and the compute accounting below does not depend
 	// on it; a node that refused work over it stopped the host for as long as its
@@ -1425,19 +1440,7 @@ func (r *Runner) recoverLeftovers(ctx context.Context) error {
 		return err
 	}
 
-	// NOTHING IS DESTROYED AS AN ORPHAN UNTIL THE PLANE ACCEPTS THIS VERY LIST (#1081),
-	// which it refuses when the list names anything the ledger charges to another
-	// node: what a host that ran under another name lists, its old name's jobs and
-	// workspaces' VMMs. The registration before this may have carried no list, and
-	// another name's process may have started something since it did. A refusal, or no
-	// answer, stops the recovery with nothing adopted or destroyed, and the node takes
-	// no work and registers again, carrying its list.
-	if err := r.reportInventory(ctx, instances); err != nil {
-		return fmt.Errorf("node: the control plane did not accept the %d instance(s) this host lists, so "+
-			"none is recovered or destroyed until it does: %w", len(instances), err)
-	}
-
-	var adopted, failed int
+	var adopted, failed, unaccepted int
 
 	// EVERY SURVIVOR IS ADOPTED AND RENEWED BEFORE ANY IS MEASURED (#384), OR ITS
 	// FORCE RELEASE SETTLED: finding a job's counters asks the backend and the
@@ -1542,6 +1545,12 @@ func (r *Runner) recoverLeftovers(ctx context.Context) error {
 			}
 		}
 
+		if reported != nil {
+			unaccepted++
+
+			continue
+		}
+
 		r.log.Warn("destroying an instance nothing is waiting for",
 			"name", inst.Name, "instance", inst.ID, "lease", leaseID, "running", inst.Running)
 
@@ -1593,6 +1602,12 @@ func (r *Runner) recoverLeftovers(ctx context.Context) error {
 			r.log.Warn("destroyed an instance but could not release its lease",
 				"lease", leaseID, "error", err)
 		}
+	}
+
+	if reported != nil {
+		return fmt.Errorf("node: %d instance(s) left by an earlier run held, not destroyed, and %d adopted, "+
+			"because the control plane did not accept the %d this host lists: %w", unaccepted, adopted,
+			len(instances), reported)
 	}
 
 	if failed > 0 {
@@ -1798,13 +1813,8 @@ func (r *Runner) Sweep(ctx context.Context) error {
 		return fmt.Errorf("node: list running instances: %w", err)
 	}
 
-	// A HEALTHY NODE MAY NOT REGISTER AGAIN FOR THE LENGTH OF A JOB, and something that
-	// took a list's rules away has left that job open until something looks. A
-	// workspace whose DHCP stopped is served again on the same look.
-	r.reconcileEgress(ctx, instances)
-	r.keepWorkspaces(ctx, instances)
-
-	// REPORTED EVERY SWEEP, INCLUDING WHEN THERE IS NOTHING TO REPORT.
+	// REPORTED EVERY SWEEP, INCLUDING WHEN THERE IS NOTHING TO REPORT, and as soon as
+	// the list is taken, since the plane reads what it omits as absence.
 	//
 	// Quarantine happens on the REAPER's clock, not this one. A control plane
 	// that restarts sees its nodes re-register within seconds — before the leases
@@ -1828,6 +1838,12 @@ func (r *Runner) Sweep(ctx context.Context) error {
 			"compute it cannot account for stays held, and no orphan is destroyed, until this succeeds",
 			"error", reported)
 	}
+
+	// A HEALTHY NODE MAY NOT REGISTER AGAIN FOR THE LENGTH OF A JOB, and something that
+	// took a list's rules away has left that job open until something looks. A
+	// workspace whose DHCP stopped is served again on the same look.
+	r.reconcileEgress(ctx, instances)
+	r.keepWorkspaces(ctx, instances)
 
 	r.purgeDiscarded(ctx)
 

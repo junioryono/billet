@@ -1,9 +1,12 @@
 package e2e
 
 import (
+	"bytes"
 	"errors"
+	"log/slog"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -19,18 +22,66 @@ import (
 // renamedHost is the name the stack's host registers under after it ran as s.node.
 const renamedHost = "e2e-renamed"
 
-// startRenamedNode starts a node process under renamedHost over the very provider the
-// stack's node ran, of the stack's kind: the same machine, registering under a new name.
-func startRenamedNode(t *testing.T, s *stack, p provider.Provider) *nodeLoop {
+// renamedNode is a node process started under renamedHost, and what it logged.
+type renamedNode struct {
+	*nodeLoop
+
+	mu  sync.Mutex
+	log bytes.Buffer
+}
+
+func (n *renamedNode) Write(p []byte) (int, error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	return n.log.Write(p)
+}
+
+// logged is what the process has logged so far.
+func (n *renamedNode) logged() string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	return n.log.String()
+}
+
+// recoveryRefused fails unless the process's recovery asked the plane about the list it
+// read and was refused for what old holds, which an unrelated recovery failure is not.
+func (n *renamedNode) recoveryRefused(t *testing.T, old string) {
 	t.Helper()
 
-	hurry := make(chan struct{})
-	t.Cleanup(func() { close(hurry) })
+	logged := n.logged()
+	if !strings.Contains(logged, "because the control plane did not accept the") ||
+		!strings.Contains(logged, "charged to another node") || !strings.Contains(logged, old) {
+		t.Fatalf("the renamed node's recovery was not refused for what %s holds; it logged:\n%s", old, logged)
+	}
+}
 
-	return startNodeLoop(t, testLogger(t), s.wireAddr, nodeProcess{
+// startRenamedNode starts a node process under renamedHost over the very provider the
+// stack's node ran, of the stack's kind: the same machine, registering under a new name.
+func startRenamedNode(t *testing.T, s *stack, p provider.Provider) *renamedNode {
+	t.Helper()
+
+	n := &renamedNode{}
+
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("the renamed node logged:\n%s", n.logged())
+		}
+	})
+
+	hurry := make(chan struct{})
+
+	n.nodeLoop = startNodeLoop(t, slog.New(slog.NewTextHandler(n, nil)), s.wireAddr, nodeProcess{
 		host: renamedHost, deployment: s.assembled.ctl.Deployment(), provider: p,
 		kind: s.kind, hurry: hurry, refusable: true,
 	})
+
+	// AFTER startNodeLoop's own cleanup, so it runs first: a process holding custody
+	// drains until its second signal, and its stop waits for that drain.
+	t.Cleanup(func() { close(hurry) })
+
+	return n
 }
 
 // renamedRegistered reports whether the ledger holds a registration of renamedHost.
@@ -47,7 +98,7 @@ func renamedRegistered(t *testing.T, s *stack) bool {
 
 // requireRefusedBackToTheOldName fails unless loop ended refused for what old holds,
 // and fails at once if gone says the old name's compute was destroyed meanwhile.
-func requireRefusedBackToTheOldName(t *testing.T, loop *nodeLoop, old string, gone func() bool) {
+func requireRefusedBackToTheOldName(t *testing.T, loop *renamedNode, old string, gone func() bool) {
 	t.Helper()
 
 	deadline := time.Now().Add(30 * time.Second)
@@ -153,6 +204,7 @@ func TestARenamedHostDoesNotSweepItsOldNamesWorkspace(t *testing.T) {
 
 	unknown := startRenamedNode(t, s, gate)
 	requireRefusedBackToTheOldName(t, unknown, s.node, vmmGone)
+	unknown.recoveryRefused(t, s.node)
 
 	if gate.failedLists.Load() != 1 || !renamedRegistered(t, s) {
 		t.Fatalf("the registration without a list was not admitted (lists failed %d, recorded %v), so the "+
@@ -208,6 +260,7 @@ func TestARenamedHostDoesNotSweepItsOldNamesJob(t *testing.T) {
 
 	renamed := startRenamedNode(t, s, gate)
 	requireRefusedBackToTheOldName(t, renamed, s.node, jobGone)
+	renamed.recoveryRefused(t, s.node)
 
 	if gate.failedLists.Load() != 1 || !renamedRegistered(t, s) {
 		t.Fatalf("the registration without a list was not admitted (lists failed %d, recorded %v), so the "+

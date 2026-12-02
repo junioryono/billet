@@ -1919,9 +1919,17 @@ func (p *Plane) reconcileInventory(
 		return 0, err
 	}
 
+	// BEST EFFORT, AS AT REGISTRATION. The list's placement is judged above, and an
+	// answer is what its node destroys orphans on (#1081): a failure to free some
+	// unrelated quarantined lease would otherwise hold every orphan, and every
+	// recovery, on the host for as long as it lasted. A completion retries the same
+	// fenced reconciliation before it accepts an absence.
 	freed, err := p.registrar.ResolveQuarantineFor(ctx, node, running, n.ledgerEpoch)
 	if err != nil {
-		return 0, err
+		p.log.Warn("could not reconcile quarantined capacity with what this host reports running",
+			"node", node, "error", err)
+
+		freed = 0
 	}
 	p.adoptOwnershipLocked(node, incarnation, running, true, nil)
 

@@ -43,15 +43,15 @@ func CheckInventoryPlacement(ctx context.Context, node string, ids []string, led
 		lease, err := ledger.Lease(ctx, id)
 
 		switch {
-		case errors.Is(err, ErrLeaseNotFound):
+		case err != nil && !errors.Is(err, ErrLeaseNotFound):
+			return fmt.Errorf("alloc: could not verify reported lease %s: %w", id, err)
+		case err != nil || lease == nil:
+			// NO LEASE, which a store may also say with neither: the id may be a
+			// workspace's VMM, which is never one.
 			if err := checkComputePlacement(ctx, node, id, ledger); err != nil {
 				return err
 			}
 
-			continue
-		case err != nil:
-			return fmt.Errorf("alloc: could not verify reported lease %s: %w", id, err)
-		case lease == nil:
 			continue
 		}
 

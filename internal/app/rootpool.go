@@ -29,13 +29,14 @@ const rootPoolOpenTimeout = 5 * time.Minute
 func nodeProvider(ctx context.Context, cfg *config.Config, deployment string) (provider.Provider, error) {
 	// EVERY JAIL UNDER THE BASE IT NAMES, whichever disk it boots from (#1085).
 	if cfg.Node.Provider == config.ProviderFirecracker && cfg.Node.Firecracker != nil {
-		if err := holdJailRoot(cfg.Node.StateDir, cfg.Node.Firecracker.ChrootBase, deployment); err != nil {
+		// AND THE NAME THEY RUN AS, which the ledger charges them to (#1081): asked first,
+		// so a refusal records no base either.
+		if err := checkJailName(cfg.Node.StateDir, cfg.Node.Firecracker.ChrootBase, deployment,
+			cfg.Node.Name); err != nil {
 			return nil, err
 		}
 
-		// AND THE NAME THEY RUN AS, which the ledger charges them to (#1081).
-		if err := holdJailName(cfg.Node.StateDir, cfg.Node.Firecracker.ChrootBase, deployment,
-			cfg.Node.Name); err != nil {
+		if err := holdJailRoot(cfg.Node.StateDir, cfg.Node.Firecracker.ChrootBase, deployment); err != nil {
 			return nil, err
 		}
 	}

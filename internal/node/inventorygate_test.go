@@ -97,12 +97,13 @@ func TestAnOrphanHeldForWantOfAnAnswerIsDestroyedOnceThePlaneAccepts(t *testing.
 	}
 }
 
-// A RECOVERY RECOVERS NOTHING FROM A LIST ITS PLANE DID NOT ACCEPT (#1081). The
+// A RECOVERY DESTROYS NOTHING FROM A LIST ITS PLANE DID NOT ACCEPT (#1081). The
 // registration before it may have carried no list, so the recovery asks about its own:
-// refused, because it names another node's job, or unanswered, it adopts and destroys
-// nothing and fails, and the node takes no work and registers again. Once the plane
-// accepts, the same recovery destroys the orphan.
-func TestARecoveryRecoversNothingFromAListItsPlaneDidNotAccept(t *testing.T) {
+// refused, because it names another node's job, or unanswered, it still adopts the job
+// the ledger charges this node, which keeps that job's lease renewed, holds the orphan,
+// and fails, so the node takes no work and registers again. Once the plane accepts, the
+// same recovery destroys the orphan and keeps the job.
+func TestARecoveryDestroysNothingFromAListItsPlaneDidNotAccept(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
@@ -120,8 +121,15 @@ func TestARecoveryRecoversNothingFromAListItsPlaneDidNotAccept(t *testing.T) {
 			p := &fakeProvider{kind: config.ProviderDocker}
 			a, host := newAllocatorWithHost(t)
 			ledger := &answeringLedger{Allocator: a}
+			first := New(ledger, host, &fakeJIT{setID: 7}, p, nil)
 
-			orphanOf(t, a, New(ledger, host, &fakeJIT{setID: 7}, p, nil))
+			orphanOf(t, a, first)
+
+			// THIS NODE'S OWN JOB, still running, its lease open.
+			own := assignedLease(t, a)
+			if err := first.Launch(t.Context(), own, dockerSpec(), Job{RequestID: 12, Event: "push"}); err != nil {
+				t.Fatalf("Launch: %v", err)
+			}
 
 			var foreign *alloc.Lease
 
@@ -153,14 +161,19 @@ func TestARecoveryRecoversNothingFromAListItsPlaneDidNotAccept(t *testing.T) {
 				t.Fatalf("a recovery its plane did not accept returned %v, want %v", err, tc.want)
 			}
 
-			wantLive := 1
+			wantLive := 2
 			if tc.foreign {
-				wantLive = 2
+				wantLive = 3
 			}
 
-			if len(p.destroyAttempts) != 0 || len(p.live) != wantLive || restarted.Holding() {
-				t.Fatalf("a recovery its plane did not accept destroyed %v or holds %v (live %v)",
-					p.destroyAttempts, restarted.Holding(), p.live)
+			if len(p.destroyAttempts) != 0 || len(p.live) != wantLive {
+				t.Fatalf("a recovery its plane did not accept destroyed %v (live %v)", p.destroyAttempts, p.live)
+			}
+
+			// ITS OWN JOB IS ADOPTED ALL THE SAME, and only its own.
+			if !restarted.Holding() || !strings.Contains(err.Error(), "1 adopted") {
+				t.Fatalf("a recovery its plane did not accept adopted nothing of its own: holding %v, %v",
+					restarted.Holding(), err)
 			}
 
 			if restarted.Idle() {
@@ -186,8 +199,8 @@ func TestARecoveryRecoversNothingFromAListItsPlaneDidNotAccept(t *testing.T) {
 				t.Fatalf("Recover once the plane accepted: %v", err)
 			}
 
-			if len(p.live) != 0 {
-				t.Fatalf("the orphans survived the recovery its plane accepted: %v", p.live)
+			if _, kept := p.live[provider.InstanceName(own.ID)]; !kept || len(p.live) != 1 {
+				t.Fatalf("the recovery its plane accepted left %v, want only this node's own job", p.live)
 			}
 		})
 	}
