@@ -42,4 +42,9 @@ func TestAHomeANodeCannotAttachIsRefusedUnasked(t *testing.T) {
 	if n := len(host.specs()); n != 0 {
 		t.Errorf("a refused home asked the backend %d starts", n)
 	}
+
+	// NOT ATTEMPTED, which the plane reads to place the start elsewhere.
+	if !res.Workspace.NotAttempted {
+		t.Errorf("a home this node cannot attach answered %+v, want not attempted", res.Workspace)
+	}
 }

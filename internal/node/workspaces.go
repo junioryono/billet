@@ -844,8 +844,12 @@ func (r *Runner) detachHome(ctx context.Context, cmd nodeapi.WorkspaceCommand, o
 
 	// A HINT THAT IS NOT ONE IS NONE: the record decides, so a destroy's malformed home
 	// never stands between a compute and the release of what it was given.
-	if cmd.Home != nil {
-		if req, err := homeRequest(*cmd.Home); err == nil {
+	// It is checked as the plane names a destroy's home, by backend and owner, with no
+	// credential.
+	if cmd.Home != nil && cmd.Home.CheckNamed() == nil {
+		req := agentauth.HomeRequest{Backend: cmd.Home.Backend,
+			Owner: agentauth.Owner{Org: cmd.Home.Owner.Org, User: cmd.Home.Owner.User}}
+		if req.Validate() == nil {
 			hint = &req
 		}
 	}

@@ -1161,6 +1161,27 @@ func TestAHomeGivenElsewhereThanItsRecordIsNotDelivered(t *testing.T) {
 	if res.Workspace.NothingStarted || res.Workspace.Stopped || res.Workspace.NotAttempted {
 		t.Errorf("a home given elsewhere answered %+v, want could-not-tell", res.Workspace)
 	}
+
+	// AND NO LATER DESTROY, BY THIS PROCESS OR THE NEXT, LETS GO OF IT: the record says where
+	// it was given, and a revoke proved where the record first said would prove nothing.
+	next, _ := homesRunnerAt(t, nil, homes, r.homeRecords)
+
+	for _, runner := range []*Runner{r, next} {
+		res := runner.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceDestroy,
+			nodeapi.WorkspaceCommand{Compute: cmd.Compute, Provider: config.ProviderFirecracker}, false)
+		if res.Workspace.Stopped || !strings.Contains(res.Error, "an operator revokes it") {
+			t.Errorf("a destroy of a home given elsewhere answered %+v (%s)", res.Workspace, res.Error)
+		}
+	}
+
+	if _, detached := homes.seen(); len(detached) != 0 {
+		t.Errorf("a destroy let go of a home given elsewhere by its record: %v", detached)
+	}
+
+	if rec, found, err := next.readHomeRecord(cmd.Compute); err != nil || !found ||
+		rec.Given != "cephfs other-cluster homes/billet" {
+		t.Errorf("the record of a home given elsewhere is %+v, %v (%v)", rec, found, err)
+	}
 }
 
 // A RECORDS DIRECTORY OTHERS COULD WRITE IS REFUSED BY A START, NEVER MENDED: a mode
@@ -1192,5 +1213,46 @@ func TestAStartRefusesARecordsDirectoryOthersCouldWrite(t *testing.T) {
 
 	if st, err := os.Stat(r.homeRecords); err != nil || st.Mode().Perm() != 0o777 {
 		t.Errorf("the directory's mode was mended to %v (%v)", st.Mode().Perm(), err)
+	}
+}
+
+// A DESTROY'S HOME IS ASKED OF THE STORE ONLY WHEN THE RECORDS ARE LOST WHOLE: in a
+// directory of this node's, no record proves no key was given, since a record is written
+// before its key, so a destroy asked again after its revoke asks nothing of the store.
+func TestADestroysHintIsAskedOnlyOfLostRecords(t *testing.T) {
+	t.Parallel()
+
+	for name, c := range map[string]struct {
+		made bool
+		want int
+	}{
+		"a directory with no record": {made: true, want: 0},
+		"no directory at all":        {made: false, want: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			records := filepath.Join(t.TempDir(), "homes")
+			if c.made {
+				if err := os.Mkdir(records, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			homes := &recordingHomes{}
+			r, _ := homesRunnerAt(t, nil, homes, records)
+			compute := strings.Repeat("c", workspace.IDLength)
+
+			res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceDestroy,
+				nodeapi.WorkspaceCommand{Compute: compute, Provider: config.ProviderFirecracker,
+					Home: aHomeDelivery().Home}, false)
+			if !res.OK || !res.Workspace.Stopped {
+				t.Fatalf("a destroy of a VMM already gone answered %+v (%s)", res.Workspace, res.Error)
+			}
+
+			if _, detached := homes.seen(); len(detached) != c.want {
+				t.Errorf("the destroy let go of %v, want %d", detached, c.want)
+			}
+		})
 	}
 }

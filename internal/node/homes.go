@@ -105,8 +105,12 @@ func (r *Runner) attachHome(ctx context.Context, compute string, req agentauth.H
 	// answer after: one whose configuration moved while the home was given may have given
 	// it elsewhere, and its guest is given nothing; the record stays.
 	if att.Where != where {
-		return HomeAttachment{}, fmt.Errorf("attach the owner's home: it was given at %s, and the record says %s, so "+
-			"it is not delivered: %w", att.Where, where, errStoreMoved)
+		// WRITTEN DOWN WHERE IT WAS GIVEN, durably, so no release by the record proves its
+		// key absent at the place the record names and forgets the one it was given at.
+		given := r.markHomeGiven(compute, att.Where)
+
+		return HomeAttachment{}, errors.Join(fmt.Errorf("attach the owner's home: it was given at %s, and the record "+
+			"says %s, so it is not delivered: %w", att.Where, where, errStoreMoved), given)
 	}
 
 	if after, err := a.Where(ctx); err != nil || after != where {

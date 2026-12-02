@@ -661,3 +661,56 @@ func TestTheHomesDirectoriesAreOneSpelling(t *testing.T) {
 			agentauth.HomeMount, agentauth.HomeClaudeDir, agentauth.HomeCodexDir)
 	}
 }
+
+// A BEGUN CONVERSATION THAT ENDS AT ONCE IS RESUMED, ONCE, AND A RESUME THAT ENDS IS SAID:
+// never turned into a new conversation under the id its owner asked to go on with, and a
+// start with no conversation named is asked once.
+func TestAnAgentThatEndsIsResumedOnlyFromABegin(t *testing.T) {
+	t.Parallel()
+
+	const id = "0f6c2b8e-3a4d-4c1e-9b7a-2d5e8f1a6c3b"
+
+	for name, c := range map[string]struct {
+		conversation string
+		resume       bool
+		// up answers each watch in turn.
+		up      []bool
+		asked   []bool
+		wantErr bool
+	}{
+		"a begin that stays up":      {conversation: id, up: []bool{true}, asked: []bool{false}},
+		"a begin that ends, resumed": {conversation: id, up: []bool{false, true}, asked: []bool{false, true}},
+		"a begin that ends twice":    {conversation: id, up: []bool{false, false}, asked: []bool{false, true}, wantErr: true},
+		"a resume that ends":         {conversation: id, resume: true, up: []bool{false}, asked: []bool{true}, wantErr: true},
+		"no conversation that ends":  {up: []bool{false}, asked: []bool{false}, wantErr: true},
+		"a resume that stays up":     {conversation: id, resume: true, up: []bool{true}, asked: []bool{true}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var asked []bool
+
+			watches := 0
+
+			err := startAndWatch(agentStartConfig{conversation: c.conversation, resume: c.resume},
+				func(cfg agentStartConfig) error {
+					asked = append(asked, cfg.resume)
+
+					return nil
+				}, func(agentStartConfig) (bool, error) {
+					up := c.up[watches]
+					watches++
+
+					return up, nil
+				}, io.Discard)
+
+			if (err != nil) != c.wantErr {
+				t.Errorf("the start answered %v, want an error %v", err, c.wantErr)
+			}
+
+			if !slices.Equal(asked, c.asked) {
+				t.Errorf("the agent was asked to resume %v, want %v", asked, c.asked)
+			}
+		})
+	}
+}

@@ -1995,8 +1995,12 @@ start_agent() {
 	local billet=${GUEST_BILLET:-/usr/libexec/billet/billet} name name_read conversation conversation_read
 	local request=${BILLET_AGENT_REQUEST:-/run/billet/agent-start.json} home=false resume=false resume_read resume_value
 	# NO REQUEST BUT THIS START'S: one a golden or an earlier start left would otherwise be
-	# read by a restart of the unit whatever this start decides.
-	rm -f "$request" "$request.tmp"
+	# read by a restart of the unit whatever this start decides, and one that cannot be
+	# removed starts no agent.
+	if ! rm -f "$request" "$request.tmp"; then
+		log "an earlier coding agent's request could not be removed, so no coding agent starts"
+		return 0
+	fi
 	if [ ! -x "$billet" ] || [ -z "$workspace_checkout" ]; then
 		return 0
 	fi
@@ -2199,8 +2203,12 @@ if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
 		exit 1
 	fi
 	# NO AGENT REQUEST BUT THIS FORK'S, cleared before the terminal or anything of the
-	# owner's starts, so a restart of the agent's unit never reads one left from before.
-	rm -f "${BILLET_AGENT_REQUEST:-/run/billet/agent-start.json}" "${BILLET_AGENT_REQUEST:-/run/billet/agent-start.json}.tmp"
+	# owner's starts, so a restart of the agent's unit never reads one left from before. One
+	# that cannot be removed ends nothing here: start_agent removes it again, and starts no
+	# agent if it cannot.
+	if ! rm -f "${BILLET_AGENT_REQUEST:-/run/billet/agent-start.json}" "${BILLET_AGENT_REQUEST:-/run/billet/agent-start.json}.tmp"; then
+		log "an earlier coding agent's request could not be removed"
+	fi
 	place_secrets
 	# BILLET_GUEST_WORKSPACE_CHECKOUT_START_BEGIN
 	# WHAT THE CHECKOUT HOLDS (#1039): the service that answers the host what the checkout

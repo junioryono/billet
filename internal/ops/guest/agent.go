@@ -223,6 +223,7 @@ func scatterPID(ctx context.Context, dir string) (string, error) {
 // forkThrowaways forks n processes that exit at once, each taking the next pid.
 func forkThrowaways(ctx context.Context, n int) error {
 	// EACH REAPED AS IT GOES, so the unit's task limit never holds more than one of them.
+	//nolint:gosec // a fixed script and an absolute shell; its one argument is a decimal count.
 	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", `i=0
 while [ "$i" -lt "$1" ]; do
 	: &
@@ -454,23 +455,40 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 		_, _ = fmt.Fprintf(env.Stdout, "scattered the agent's pid by %s\n", how)
 	}
 
-	if err := startAgentSession(ctx, c, account, environment); err != nil {
+	if err := startAndWatch(c, func(c agentStartConfig) error {
+		return startAgentSession(ctx, c, account, environment)
+	}, func(c agentStartConfig) (bool, error) {
+		return agentStaysUp(ctx, c, account, environment)
+	}, env.Stderr); err != nil {
 		return err
 	}
 
-	// STILL RUNNING A MOMENT LATER, OR A BEGIN ASKED AS A RESUME ONCE: a conversation begun
-	// under an id an earlier start of this workspace already began ends the agent at once,
-	// and the same id is resumed instead. NEVER THE OTHER WAY: a resume that ends is said,
-	// never turned into a new, empty conversation under the id its owner asked to go on
-	// with; and a session that ends again is said, not reported started.
-	alive, err := agentStaysUp(ctx, c, account, environment)
+	_, _ = fmt.Fprintf(env.Stdout, "started the agent in tmux session %s, in %s\n", agentSession, c.checkout)
+
+	return nil
+}
+
+// startAndWatch starts the agent and holds the start to its staying up.
+//
+// STILL RUNNING A MOMENT LATER, OR A BEGIN ASKED AS A RESUME ONCE: a conversation begun
+// under an id an earlier start of this workspace already began ends the agent at once, and
+// the same id is resumed instead. NEVER THE OTHER WAY: a resume that ends is said, never
+// turned into a new, empty conversation under the id its owner asked to go on with; and a
+// session that ends again is said, not reported started.
+func startAndWatch(c agentStartConfig, start func(agentStartConfig) error,
+	staysUp func(agentStartConfig) (bool, error), stderr io.Writer,
+) error {
+	if err := start(c); err != nil {
+		return err
+	}
+
+	alive, err := staysUp(c)
 	if err == nil && !alive && c.conversation != "" && !c.resume {
 		c.resume = true
-		_, _ = fmt.Fprintf(env.Stderr, "the agent ended as it began conversation %s; resuming it instead\n",
-			c.conversation)
+		_, _ = fmt.Fprintf(stderr, "the agent ended as it began conversation %s; resuming it instead\n", c.conversation)
 
-		if err = startAgentSession(ctx, c, account, environment); err == nil {
-			alive, err = agentStaysUp(ctx, c, account, environment)
+		if err = start(c); err == nil {
+			alive, err = staysUp(c)
 		}
 	}
 
@@ -480,8 +498,6 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 	case !alive:
 		return errors.New("the agent's session ended as it started")
 	}
-
-	_, _ = fmt.Fprintf(env.Stdout, "started the agent in tmux session %s, in %s\n", agentSession, c.checkout)
 
 	return nil
 }
@@ -525,6 +541,9 @@ func startAgentSession(ctx context.Context, c agentStartConfig, account agentUse
 func agentStaysUp(ctx context.Context, c agentStartConfig, account agentUser, environment []string) (bool, error) {
 	deadline := time.Now().Add(agentWatch)
 
+	tick := time.NewTicker(agentWatchEvery)
+	defer tick.Stop()
+
 	for {
 		running, err := agentRunning(ctx, c, account, environment)
 		if err != nil || !running {
@@ -538,7 +557,7 @@ func agentStaysUp(ctx context.Context, c agentStartConfig, account agentUser, en
 		select {
 		case <-ctx.Done():
 			return false, fmt.Errorf("could not tell whether the agent stayed up: %w", ctx.Err())
-		case <-time.After(agentWatchEvery):
+		case <-tick.C:
 		}
 	}
 }

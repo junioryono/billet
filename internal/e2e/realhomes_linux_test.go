@@ -137,7 +137,7 @@ func openHomeShell(t *testing.T, p provider.Provider, instance string) *homeShel
 }
 
 // run types a command into the shell and answers what it printed between two markers,
-// and its exit status as the shell said it.
+// its secrets replaced, and its exit status as the shell said it.
 func (g *homeShell) run(t *testing.T, command string) (string, string) {
 	t.Helper()
 
@@ -182,9 +182,17 @@ func (g *homeShell) run(t *testing.T, command string) (string, string) {
 		}
 	}()
 
+	// THE BUFFER IS THE READER'S UNTIL IT RETURNS: on a timeout the stream is closed first,
+	// which ends the reader, and only then is what it saw read.
+	timer := time.NewTimer(3 * time.Minute)
+	defer timer.Stop()
+
 	select {
 	case <-done:
-	case <-time.After(3 * time.Minute):
+	case <-timer.C:
+		_ = g.stream.Close()
+		<-done
+
 		t.Fatalf("%q never finished in the guest; it printed:\n%s", g.shown(command), g.shown(seen.String()))
 	}
 
@@ -199,7 +207,7 @@ func (g *homeShell) run(t *testing.T, command string) (string, string) {
 
 	status, _, _ := strings.Cut(out[to+len(end)+1:], "\n")
 
-	return strings.TrimSpace(out[from+len(begin)+1 : to]), strings.TrimSpace(status)
+	return g.shown(strings.TrimSpace(out[from+len(begin)+1 : to])), strings.TrimSpace(status)
 }
 
 // A WORKSPACE OWNER'S HOME, THROUGH THE CONTROL PLANE, ON A REAL FIRECRACKER HOST (#513's
@@ -221,7 +229,14 @@ func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.
 		computes []string
 		volumes  []string
 		golden   workspace.Golden
+		// given pairs each compute with its owner, for a cleanup that revokes what a test
+		// ended by a failure left given.
+		given       = map[string]agentauth.Owner{}
+		provisioner *ceph.Homes
 	)
+
+	// The owners by GitHub login, as the fake GitHub proves them.
+	logins := map[string]agentauth.Owner{"octocat": {Org: 9919, User: 1001}, "hubot": {Org: 9919, User: 1002}}
 
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Minute)
@@ -229,8 +244,18 @@ func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.
 
 		for _, c := range computes {
 			if current != nil {
-				if _, err := current.Destroy(ctx, provider.InstanceName(c)); err != nil {
+				teardown, err := current.Destroy(ctx, provider.InstanceName(c))
+				if err != nil {
 					t.Logf("cleanup: destroy %s: %v", c, err)
+				}
+
+				// ITS KEY REVOKED ONLY ONCE ITS VMM IS PROVED GONE, as its node would; one its node
+				// already revoked answers absent.
+				if owner, ok := given[c]; ok && provisioner != nil && err == nil &&
+					teardown == provider.TeardownStopped {
+					if err := provisioner.Revoke(ctx, owner, c); err != nil {
+						t.Logf("cleanup: revoke %s's key: %v", c, err)
+					}
 				}
 			}
 
@@ -254,8 +279,6 @@ func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.
 
 		return current
 	}
-
-	var provisioner *ceph.Homes
 
 	nodeHomes := func(t *testing.T, deployment string) map[string]node.HomeAttacher {
 		t.Helper()
@@ -328,6 +351,7 @@ func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.
 		}
 
 		computes, volumes = append(computes, ws.CurrentCompute), append(volumes, ws.Volume)
+		given[ws.CurrentCompute] = logins[owner]
 
 		return ws
 	}
@@ -413,8 +437,13 @@ func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.
 			status, out)
 	}
 
+	// REFUSED BY ITS AUTHORISATION, the kernel client's EACCES, never another failure: a
+	// mountpoint not made or a monitor not reached refuses too, and proves nothing.
 	if out, status := shells["home-a"].run(t, mountAs(pathB, "/mnt/other")); status == "0" {
 		t.Errorf("guest root in A mounted B's home with A's key: %s", out)
+	} else if !strings.Contains(out, "mount error 13 = Permission denied") {
+		t.Errorf("guest root in A, mounting B's home with A's key, was not refused its authorisation (%s): %s",
+			status, out)
 	} else {
 		t.Logf("guest root in A, mounting B's home with A's key: %s (status %s)", out, status)
 	}
@@ -524,6 +553,25 @@ func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.
 		}
 	}
 
+	// EVERY COMPUTE'S KEY IS THERE BEFORE ITS DESTROY, read by the client that reads its
+	// absence after, so an absence is the revoke's and not that client's.
+	entities := map[string]string{}
+
+	for _, ws := range []workspace.Workspace{a, b, a2} {
+		compute := workspaceIn(t, s, ws.ID).CurrentCompute
+
+		home, err := provisioner.Ensure(t.Context(), given[compute], compute)
+		if err != nil {
+			t.Fatalf("read %s's key back: %v", ws.Name, err)
+		}
+
+		entities[ws.ID] = home.Entity
+
+		if homes.adminKeyring != "" && !keyThere(t, homes, home.Entity) {
+			t.Fatalf("%s's key, client.%s, is not there before its destroy", ws.Name, home.Entity)
+		}
+	}
+
 	// DESTROYING A REVOKES A'S COMPUTE'S KEY AND NOTHING ELSE: A2's mount still writes.
 	if err := ctl.Request(t.Context(), a.ID, workspace.RequestDestroy, "octocat"); err != nil {
 		t.Fatalf("request destroy: %v", err)
@@ -533,12 +581,13 @@ func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.
 		return workspaceIn(t, s, a.ID).State == workspace.StateDestroyed
 	})
 
-	if homes.adminKeyring != "" {
-		cmd := exec.CommandContext(t.Context(), "ceph", "--conf", homes.cfg.ConfPath, "--keyring", homes.adminKeyring,
-			"auth", "get", "client."+keyA.Entity)
-		if out, err := cmd.CombinedOutput(); err == nil || !bytes.Contains(out, []byte("ENOENT")) {
-			// NOTHING OF WHAT ceph PRINTED: a key that outlived its destroy is in it.
-			t.Errorf("A's compute's key, client.%s, outlived its destroy (%v)", keyA.Entity, err)
+	if homes.adminKeyring != "" && keyThere(t, homes, entities[a.ID]) {
+		t.Errorf("A's compute's key, client.%s, outlived its destroy", entities[a.ID])
+	}
+
+	for _, ws := range []workspace.Workspace{b, a2} {
+		if homes.adminKeyring != "" && !keyThere(t, homes, entities[ws.ID]) {
+			t.Errorf("destroying A revoked %s's key, client.%s", ws.Name, entities[ws.ID])
 		}
 	}
 
@@ -561,7 +610,32 @@ func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.
 		waitUntilWithin(t, 3*time.Minute, "workspace "+ws.id+" to be destroyed", func() bool {
 			return workspaceIn(t, s, ws.id).State == workspace.StateDestroyed
 		})
+
+		if homes.adminKeyring != "" && keyThere(t, homes, entities[ws.id]) {
+			t.Errorf("workspace %s's key, client.%s, outlived its destroy", ws.id, entities[ws.id])
+		}
 	}
+}
+
+// keyThere reports whether the cluster holds entity's key, read with the admin's keyring:
+// there, or ENOENT; anything else could not tell, and fails the test. It prints nothing of
+// what ceph printed, which holds the key when it is there.
+func keyThere(t *testing.T, homes realHomes, entity string) bool {
+	t.Helper()
+
+	out, err := exec.CommandContext(t.Context(), "ceph", "--conf", homes.cfg.ConfPath, "--keyring",
+		homes.adminKeyring, "auth", "get", "client."+entity).CombinedOutput()
+
+	switch {
+	case err == nil:
+		return true
+	case bytes.Contains(out, []byte("ENOENT")):
+		return false
+	}
+
+	t.Fatalf("could not tell whether client.%s's key is there: %v", entity, err)
+
+	return false
 }
 
 // holdForLogin, where BILLET_TEST_LOGIN_HOLD names a duration and this test runs on a

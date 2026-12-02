@@ -43,6 +43,10 @@ type homeRecord struct {
 	User    int64  `json:"user"`
 	// Where is the attacher's own account of where its homes are (HomeAttacher.Where).
 	Where string `json:"where"`
+	// Given is where the attach said it gave the home when that was not Where. Set once
+	// and never cleared: the record is let go of by no release of this node's, since its
+	// key may be at either place, and an operator revokes it and removes the record.
+	Given string `json:"given,omitempty"`
 }
 
 // request is the home the record names.
@@ -102,6 +106,9 @@ func (r *Runner) recordHome(compute string, req agentauth.HomeRequest, where str
 	switch {
 	case err != nil:
 		return fmt.Errorf("record %s's home: %w", compute, err)
+	case found && have.Given != "":
+		return fmt.Errorf("record %s's home: it was given at %s, where its record does not say, and is held for an "+
+			"operator", compute, have.Given)
 	case found && have == want:
 		// SYNCED AGAIN, since a process that died between the rename and the directory's
 		// sync left a record a crash of the host could still lose.
@@ -230,6 +237,38 @@ func (r *Runner) readHomeRecord(compute string) (homeRecord, bool, error) {
 	}
 
 	return rec, true, nil
+}
+
+// markHomeGiven writes into compute's record that its home was given at given, not where
+// the record says.
+func (r *Runner) markHomeGiven(compute, given string) error {
+	rec, found, err := r.readHomeRecord(compute)
+
+	switch {
+	case err != nil:
+		return fmt.Errorf("mark where %s's home was given: %w", compute, err)
+	case !found:
+		return fmt.Errorf("mark where %s's home was given: its record is gone", compute)
+	case rec.Given != "":
+		return nil
+	}
+
+	rec.Given = given
+
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		return fmt.Errorf("mark where %s's home was given: %w", compute, err)
+	}
+
+	if _, err := (durablefile.Installer{}).Install(r.homeRecords, compute+".json", 0o600, func(w io.Writer) error {
+		_, err := w.Write(raw)
+
+		return err
+	}); err != nil {
+		return fmt.Errorf("mark where %s's home was given: %w", compute, err)
+	}
+
+	return nil
 }
 
 // forgetHome removes compute's record, once what it names is let go of.
@@ -368,8 +407,8 @@ func (r *Runner) releaseUnchargedHomes(ctx context.Context, instances []*provide
 }
 
 // releaseHome lets go of what compute was given to a home: what this node's record
-// names, or, with no record, hint's on a backend this node has (idempotent, for a
-// record lost with its directory). nil only on proof it is let go of or never given:
+// names, or, only when the records' directory is gone whole, hint's on a backend this
+// node has (idempotent). nil only on proof it is let go of or never given:
 // a record whose backend this node no longer has, or whose backend is now elsewhere,
 // is could-not-tell.
 func (r *Runner) releaseHome(ctx context.Context, compute string, hint *agentauth.HomeRequest) error {
@@ -380,6 +419,15 @@ func (r *Runner) releaseHome(ctx context.Context, compute string, hint *agentaut
 
 	if !found {
 		if hint == nil {
+			return nil
+		}
+
+		// NO RECORD IN A DIRECTORY THERE PROVES NOTHING WAS GIVEN, since a record is written
+		// before its key: the hint is asked only of a directory lost whole, so a destroy asked
+		// again after its revoke never waits on the store for a key already gone.
+		if absent, err := r.homeRecordsAbsent(); err != nil {
+			return fmt.Errorf("detach %s's home: %w", compute, err)
+		} else if !absent {
 			return nil
 		}
 
@@ -401,6 +449,12 @@ func (r *Runner) releaseHome(ctx context.Context, compute string, hint *agentaut
 	if rec.Node != r.node {
 		return fmt.Errorf("detach %s's home: its record was written by node %s, not this one, so whether its key "+
 			"may go cannot be told here", compute, rec.Node)
+	}
+
+	if rec.Given != "" {
+		return fmt.Errorf("detach %s's home: it was given at %s and recorded at %s, so whether its key is revoked "+
+			"cannot be told here; an operator revokes it at both and removes %s's record", compute, rec.Given, rec.Where,
+			compute)
 	}
 
 	a, err := r.homeAttacher(rec.request())

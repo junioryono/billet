@@ -271,10 +271,10 @@ func TestTheCodingAgentStartsLastInTheWorkspacesBranch(t *testing.T) {
 
 	// A REQUEST LEFT FROM BEFORE IS CLEARED before the terminal or the secrets, the first
 	// things of the owner's the branch starts.
-	clear := strings.Index(workspace, `rm -f "${BILLET_AGENT_REQUEST:-/run/billet/agent-start.json}"`)
+	cleared := strings.Index(workspace, `rm -f "${BILLET_AGENT_REQUEST:-/run/billet/agent-start.json}"`)
 	secrets := strings.Index(workspace, "\nplace_secrets")
 
-	if clear < 0 || secrets < 0 || clear > secrets {
+	if cleared < 0 || secrets < 0 || cleared > secrets {
 		t.Error("the workspace's branch does not clear an earlier agent request before it places the secrets")
 	}
 }

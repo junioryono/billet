@@ -31,7 +31,6 @@ const procRoot = "/proc"
 // cephType is CephFS's filesystem type as the mount table names it.
 const cephType = "ceph"
 
-
 // ErrMounted is a target that already holds a CephFS mount.
 var ErrMounted = errors.New("agentguest: a home is already mounted there")
 
