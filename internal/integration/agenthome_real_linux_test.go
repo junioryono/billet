@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -110,6 +111,8 @@ func TestRealAgentHomeFromTwoGuests(t *testing.T) {
 	if err := onlyRootWrites(control); err != nil {
 		t.Fatalf("BILLET_AGENTHOME_CONTROL: %v", err)
 	}
+
+	clearControl(t, control)
 
 	if err := onlyRootWrites(filepath.Dir(results)); err != nil {
 		t.Fatalf("BILLET_AGENTHOME_OUT's directory: %v", err)
@@ -278,6 +281,14 @@ func TestRealAgentHomeFromTwoGuests(t *testing.T) {
 	if extra := os.Getenv("BILLET_AGENTHOME_SECOND_MOUNT"); extra != "" {
 		if !regexp.MustCompile(`^[a-z_]+(=[a-z0-9_]+)?(,[a-z_]+(=[a-z0-9_]+)?)*$`).MatchString(extra) {
 			t.Fatalf("BILLET_AGENTHOME_SECOND_MOUNT %q is not a list of mount options", extra)
+		}
+
+		// ADDED TO BILLET'S OPTIONS, NEVER REPLACING ONE, or the comparison is not billet's mount.
+		for _, opt := range strings.Split(extra, ",") {
+			if name, _, _ := strings.Cut(opt, "="); slices.Contains([]string{"mon_addr", "secret", "ms_mode",
+				"name", "noshare"}, name) {
+				t.Fatalf("BILLET_AGENTHOME_SECOND_MOUNT may not set %s, which billet's mount sets", name)
+			}
 		}
 
 		res := guests["b"].shell.run(t.Context(), secondMountScript(serving, extra), 3*time.Minute)
@@ -575,7 +586,8 @@ func secondMountScript(s agentHomeServing, extra string) string {
 		"src = '%s@%s.%s=%s' % (doc['entity'], doc['fsid'], doc['fs'], doc['path'])",
 		"data = 'mon_addr=%s,secret=%s,ms_mode=secure,noshare,%s' % ('/'.join(doc['monitors']), doc['key'], extra)",
 		"libc = ctypes.CDLL('libc.so.6', use_errno=True)",
-		"if libc.mount(src.encode(), b'/mnt/agenthome-rs', b'ceph', 0, data.encode()) != 0:",
+		"# MS_NOSUID | MS_NODEV, the flags agentguest.Mount passes.",
+		"if libc.mount(src.encode(), b'/mnt/agenthome-rs', b'ceph', 2 | 4, data.encode()) != 0:",
 		"    raise SystemExit('mount: errno %d' % ctypes.get_errno())",
 		"PY",
 		"[ \"$(findmnt -n -o FSTYPE --mountpoint /mnt/agenthome-rs)\" = ceph ]",
@@ -938,22 +950,6 @@ func serveControl(t *testing.T, dir string, guests map[string]*agentHomeGuest, s
 ) {
 	t.Helper()
 
-	// NOTHING OF AN EARLIER RUN IS READ AS THIS ONE'S: its requests are never replayed, and
-	// its answers and its ready marker are gone before this run says it is ready. A directory
-	// that cannot be cleared is refused rather than half-trusted.
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatalf("read the control directory: %v", err)
-	}
-
-	for _, e := range entries {
-		if n := e.Name(); requestName.MatchString(n) || resultName.MatchString(n) || n == "ready" {
-			if err := os.Remove(filepath.Join(dir, n)); err != nil && !errors.Is(err, os.ErrNotExist) {
-				t.Fatalf("clear %s from the control directory: %v", n, err)
-			}
-		}
-	}
-
 	record(map[string]string{"event": "ready", "tokens": serving.tokens})
 	writeControlFile(t, dir, "ready", []byte(serving.tokens+"\n"))
 
@@ -1019,8 +1015,20 @@ func serveControl(t *testing.T, dir string, guests map[string]*agentHomeGuest, s
 
 			return
 		case req.Run != nil:
-			answer(t, dir, name, record, runInGuests(t.Context(), guests, req.Run.Guest, req.Run.Script,
-				time.Duration(max(req.Run.TimeoutS, 10))*time.Second))
+			// NO REQUEST RUNS PAST THE CLEANUPS' MARGIN: one that outran the test's deadline
+			// would end it with no cleanup run at all.
+			limit := time.Duration(max(req.Run.TimeoutS, 10)) * time.Second
+			if d, ok := t.Deadline(); ok {
+				limit = min(limit, time.Until(d)-10*time.Minute-15*time.Second)
+			}
+
+			if limit <= 0 {
+				answer(t, dir, name, record, map[string]any{"error": "no time is left before the test's deadline"})
+
+				continue
+			}
+
+			answer(t, dir, name, record, runInGuests(t.Context(), guests, req.Run.Guest, req.Run.Script, limit))
 		case req.Shape != nil:
 			result := map[string]any{}
 
@@ -1114,6 +1122,26 @@ func answer(t *testing.T, dir, name string, record func(any), v map[string]any) 
 	b = redactSecrets(b)
 
 	writeControlFile(t, dir, strings.TrimSuffix(name, ".json")+".result.json", b)
+}
+
+// clearControl removes an earlier run's requests, answers and ready marker, AS THE RUN BEGINS,
+// before the minutes of its setup: nothing of an earlier run is then read as this one's, and
+// no request is replayed. A directory that cannot be cleared is refused, not half-trusted.
+func clearControl(t *testing.T, dir string) {
+	t.Helper()
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read the control directory: %v", err)
+	}
+
+	for _, e := range entries {
+		if n := e.Name(); requestName.MatchString(n) || resultName.MatchString(n) || n == "ready" {
+			if err := os.Remove(filepath.Join(dir, n)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("clear %s from the control directory: %v", n, err)
+			}
+		}
+	}
 }
 
 // writeControlFile publishes a file in the control directory whole: written beside its name

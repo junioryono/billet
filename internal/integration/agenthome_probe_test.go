@@ -559,7 +559,8 @@ func (s *standInTokens) barrier(batch string, trial int, guest string, guests in
 		s.gates[key] = g
 	}
 
-	if g.want != guests || g.expired {
+	// A GATE ALREADY OPEN admits only the guests that opened it, never a further one.
+	if g.want != guests || g.expired || (g.opened && !g.names[guest]) {
 		s.mu.Unlock()
 
 		return false
@@ -1123,7 +1124,6 @@ func runRewriteProbe(t *testing.T, dir, guest string, emit func(probeLine)) {
 		switch {
 		case errors.Is(readErr, errNotJSON):
 			corrupt++
-			doc = map[string]int{}
 		case errors.Is(readErr, errNoDocument) && written > 0:
 			// GONE AFTER WE WROTE IT is no lost update the other writer made; it is something
 			// this probe cannot account for.
@@ -1141,16 +1141,20 @@ func runRewriteProbe(t *testing.T, dir, guest string, emit func(probeLine)) {
 			lost++
 		}
 
-		doc[guest] = round
-		written = round
+		// A ROUND THAT READ A CORRUPT DOCUMENT WRITES NOTHING: writing what it could not read
+		// would erase the other writer's key, which that writer would then count as a loss.
+		if !errors.Is(readErr, errNotJSON) {
+			doc[guest] = round
+			written = round
 
-		data, err := json.Marshal(doc)
-		if err != nil {
-			t.Fatal(err)
-		}
+			data, err := json.Marshal(doc)
+			if err != nil {
+				t.Fatal(err)
+			}
 
-		if err := writeDocument(file, data, write); err != nil {
-			t.Fatalf("write the document: %v", err)
+			if err := writeDocument(file, data, write); err != nil {
+				t.Fatalf("write the document: %v", err)
+			}
 		}
 
 		if lock != nil {
@@ -1168,7 +1172,12 @@ func runRewriteProbe(t *testing.T, dir, guest string, emit func(probeLine)) {
 		}
 	}
 
-	emit(probeLine{Outcome: "ok", Values: map[string]float64{
+	outcome := "ok"
+	if unknown > 0 {
+		outcome = outcomeCouldNotTel
+	}
+
+	emit(probeLine{Outcome: outcome, Values: map[string]float64{
 		"rounds": float64(rounds), "corrupt_reads": float64(corrupt), "lost_own_writes": float64(lost),
 		"lock_busy": float64(busy), "lock_compromised": float64(compromised), "lock_unknown": float64(unknown),
 	}})

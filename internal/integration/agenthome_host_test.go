@@ -57,7 +57,8 @@ var secretPatterns = []struct {
 		`${1}<redacted>"`,
 	},
 	{regexp.MustCompile(`(?im)^(\s*key\s*=\s*)\S+`), "${1}<redacted>"},
-	{regexp.MustCompile(`\bAQ[A-Za-z0-9+/]{38}==`), "<redacted>"},
+	// A CEPH KEY ALONE: 28 bytes, so 40 characters of base64, AQ and 36 more and ==.
+	{regexp.MustCompile(`\bAQ[A-Za-z0-9+/]{36}==`), "<redacted>"},
 	{regexp.MustCompile(`(?i)\b(authorization:\s*bearer)\s+\S+`), "${1} <redacted>"},
 	{regexp.MustCompile(`\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*`), "<redacted>"},
 	{regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{16,}`), "<redacted>"},

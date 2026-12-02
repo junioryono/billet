@@ -239,6 +239,11 @@ func TestAgentHomeTheBarrierWaitsForEveryGuest(t *testing.T) {
 			t.Fatalf("the barrier did not open when both guests arrived: %v", got)
 		}
 
+		// AN OPEN GATE ADMITS ITS OWN GUESTS, NEVER A THIRD.
+		if s.barrier("batch1", 1, "c", 2, time.Minute) {
+			t.Fatal("a third guest passed a gate two had opened")
+		}
+
 		// A GUEST ASKING TWICE IS STILL ONE GUEST.
 		twice := make(chan bool, 2)
 		for range 2 {
@@ -791,7 +796,9 @@ func TestAgentHomeRedactsWhatAGuestShowedOfACredential(t *testing.T) {
 		`a bare eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig in a log line` + "\n" +
 		"\x1b[1;34m\"session_token\"\x1b[0m\x1b[1;39m: \x1b[0;32m\"colour-tok\"\x1b[0m" + "\n" +
 		"[client.billet-home-x]\n\tkey = AQBkeyringvalueAAAAAAAAAAAAAAAAAAAAAAAAAA==\n" +
-		`{"aws":{"secret_access_key":"wJalrXUt"}}`
+		`{"aws":{"secret_access_key":"wJalrXUt"}}` + "\n" +
+		// A KEY ALONE, as `ceph auth print-key` prints one: 28 bytes, 40 characters.
+		"AQBCYXJlS2V5T2ZUd2VudHlFaWdodEJ5dGVzIQ==" + "\n"
 
 	// AS THE HARNESS KEEPS IT: the guest's output inside a recorded JSON document.
 	recorded, err := json.Marshal(map[string]any{"a": map[string]any{"output": in, "exit": 0}, "request": "001.json"})
@@ -804,7 +811,7 @@ func TestAgentHomeRedactsWhatAGuestShowedOfACredential(t *testing.T) {
 
 		for _, secret := range []string{
 			"AQBxyz", "sk-ant", "quote", "def", "eyJ", "opaque-at", "rt_1", "AQBkey", "sk-proj", "tok-in-a-header",
-			"colour-tok", "AQBkeyring", "wJalrXUt",
+			"colour-tok", "AQBkeyring", "wJalrXUt", "AQBCYXJl",
 		} {
 			if strings.Contains(got, secret) {
 				t.Errorf("%q survived in %s", secret, got)
