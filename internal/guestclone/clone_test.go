@@ -30,6 +30,8 @@ type gitServer struct {
 	// requests held, and left those whose client went.
 	hang       atomic.Bool
 	hung, left atomic.Int64
+	// onRequest runs as each request arrives, before it is served.
+	onRequest atomic.Pointer[func()]
 }
 
 func gitEnviron() []string {
@@ -159,6 +161,10 @@ func newGitServer(t *testing.T) (*gitServer, repository) {
 	release := make(chan struct{})
 
 	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hook := s.onRequest.Load(); hook != nil {
+			(*hook)()
+		}
+
 		if s.hang.Load() {
 			s.hung.Add(1)
 

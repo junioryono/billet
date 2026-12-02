@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -142,10 +143,10 @@ func TestPublishingReplacesNothingTheCheckoutHolds(t *testing.T) {
 		}
 	}
 
-	// THE CLASH SORTS LAST, so a move that skipped the check would have moved every other
-	// name before its rename of zz refused.
+	// THE CLASH IS .git, WHICH MOVES LAST, so a move that skipped the check would have moved
+	// every other name before its rename of .git refused, whatever order they are listed in.
 	for name, body := range map[string]string{filepath.Join(staging, "a"): "clone", filepath.Join(staging, "b"): "clone",
-		filepath.Join(staging, "zz"): "clone", filepath.Join(root, "zz"): "the owner's"} {
+		filepath.Join(root, ".git"): "the owner's"} {
 		if err := os.WriteFile(name, []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -161,11 +162,11 @@ func TestPublishingReplacesNothingTheCheckoutHolds(t *testing.T) {
 		t.Fatalf("a move onto a name the checkout holds moved %d entries (%v), want none", moved, err)
 	}
 
-	if body, err := os.ReadFile(filepath.Join(root, "zz")); err != nil || string(body) != "the owner's" {
-		t.Errorf("the checkout's own zz now reads %q", body)
+	if body, err := os.ReadFile(filepath.Join(root, ".git")); err != nil || string(body) != "the owner's" {
+		t.Errorf("the checkout's own .git now reads %q", body)
 	}
 
-	for _, name := range []string{".git", "src", "a", "b"} {
+	for _, name := range []string{"src", "a", "b"} {
 		if _, err := os.Stat(filepath.Join(root, name)); !os.IsNotExist(err) {
 			t.Errorf("%s was moved though the move was refused: %v", name, err)
 		}
@@ -474,5 +475,77 @@ func TestAFileOfTheStagingNameAfterACloneKeepsItCloned(t *testing.T) {
 	if got := Clone(t.Context(), Request{Repository: "acme/api"}, dir, opts); got !=
 		(Outcome{State: Cloned, Commit: repo.main}) {
 		t.Fatalf("a cloned checkout holding a file of the staging name = %+v, want cloned at %s", got, repo.main)
+	}
+}
+
+// A REFUSAL NEVER CLEANS A STAGED CLONE AWAY FROM A ROOT ANOTHER REPOSITORY NOW HOLDS
+// (#1150): the root held no .git when the clone began, so one there at its refusal is
+// another's, and the staged clone stays beside it, read as interrupted then and on every
+// later run, never the other repository read as the clone.
+func TestARefusalBesideARepositoryMadeMeanwhileKeepsItsStaging(t *testing.T) {
+	t.Parallel()
+
+	s, _ := newGitServer(t)
+	dir := checkout(t)
+
+	var once sync.Once
+
+	hook := func() {
+		once.Do(func() {
+			if out, err := exec.CommandContext(t.Context(), "git", "init", "-q", dir).CombinedOutput(); err != nil {
+				t.Errorf("git init the root: %v\n%s", err, out)
+			}
+		})
+	}
+	s.onRequest.Store(&hook)
+
+	missing := Request{Repository: "acme/api", Ref: strings.Repeat("0", 40)}
+
+	if got := Clone(t.Context(), missing, dir, s.options(t, tokenHelper)); got !=
+		(Outcome{State: Refused, Reason: Interrupted}) {
+		t.Fatalf("a refusal beside a repository made meanwhile = %+v, want refused interrupted", got)
+	}
+
+	if _, err := os.Stat(filepath.Join(dir, stagingName)); err != nil {
+		t.Fatalf("the staged clone was removed: %v", err)
+	}
+
+	if got := Clone(t.Context(), Request{Repository: "acme/api"}, dir, s.options(t, tokenHelper)); got !=
+		(Outcome{State: Refused, Reason: Interrupted}) {
+		t.Errorf("the run after it = %+v, want refused interrupted", got)
+	}
+}
+
+// A HEAD NAMING AN OBJECT THAT IS NOT THERE IS NO EMPTY CLONE (#1150): an empty clone's
+// HEAD names a branch not yet born, so a checkout whose HEAD is detached at a missing
+// commit, with no ref, is refused rather than read as a clone of an empty repository.
+func TestABrokenDetachedHeadIsNoEmptyClone(t *testing.T) {
+	t.Parallel()
+
+	s, _ := newGitServer(t)
+	dir := checkout(t)
+	opts := s.options(t, tokenHelper)
+
+	if got := Clone(t.Context(), Request{Repository: "acme/api"}, dir, opts); got.State != Cloned {
+		t.Fatalf("the first clone = %+v", got)
+	}
+
+	gitDir := filepath.Join(dir, ".git")
+	for _, name := range []string{"refs", "packed-refs"} {
+		if err := os.RemoveAll(filepath.Join(gitDir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := os.MkdirAll(filepath.Join(gitDir, "refs", "heads"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(filepath.Join(gitDir, "HEAD"), []byte(strings.Repeat("a", 40)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := Clone(t.Context(), Request{Repository: "acme/api"}, dir, opts); got.State == Cloned {
+		t.Fatalf("a checkout whose HEAD names a missing commit = %+v, want it refused", got)
 	}
 }

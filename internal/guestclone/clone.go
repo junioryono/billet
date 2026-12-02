@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -169,7 +170,19 @@ func Clone(ctx context.Context, req Request, checkout string, opts Options) Outc
 	// A REFUSAL AFTER THIS REMOVES THE STAGING DIRECTORY, and one whose removal failed leaves
 	// it, which reads as an interrupted clone, never as one that never began.
 	refuse := func(reason Reason) Outcome {
+		// A .git IN THE ROOT NOW, which held none when the clone began, is another
+		// repository's: the staged clone stays beside it, so no later run reads it as cloned.
+		if rootHoldsGit(root) {
+			return Outcome{State: Refused, Reason: Interrupted}
+		}
+
 		if err := removeTree(root, stagingName, devOf(&st)); err != nil {
+			return Outcome{State: Refused, Reason: Interrupted}
+		}
+
+		// THE CHECKOUT LEFT AS IT WAS FOUND, WRITTEN BACK, before the refusal is said: a
+		// staging directory a crash brought back would read as interrupted.
+		if err := syncFilesystem(root); err != nil {
 			return Outcome{State: Refused, Reason: Interrupted}
 		}
 
@@ -551,6 +564,10 @@ func (r runner) cloned(ctx context.Context, checkout string) Outcome {
 		return Outcome{State: Cloned, Commit: commit}
 	}
 
+	if _, err := r.output(ctx, checkout, "symbolic-ref", "-q", "HEAD"); err != nil {
+		return Outcome{State: Refused, Reason: Failed}
+	}
+
 	if refs, err := r.output(ctx, checkout, "for-each-ref", "--count=1", "--format=%(refname)"); err == nil &&
 		refs == "" {
 		return Outcome{State: Cloned}
@@ -634,13 +651,30 @@ func (r runner) home() (string, func(), error) {
 		return "", nil, err
 	}
 
+	// REMOVED AS THE STAGING DIRECTORY IS, by descriptor, following no link and crossing no
+	// mount: the owner's git wrote in it, and root removes it.
+	remove := func() error {
+		parent, err := openDir(unix.AT_FDCWD, filepath.Dir(dir))
+		if err != nil {
+			return err
+		}
+		defer unix.Close(parent)
+
+		var st unix.Stat_t
+		if err := unix.Fstat(parent, &st); err != nil {
+			return err
+		}
+
+		return removeTree(parent, filepath.Base(dir), devOf(&st))
+	}
+
 	if os.Geteuid() == 0 {
 		if err := os.Chown(dir, int(r.uid), int(r.gid)); err != nil {
-			return "", nil, errors.Join(err, os.RemoveAll(dir))
+			return "", nil, errors.Join(err, remove())
 		}
 	}
 
-	return dir, func() { _ = os.RemoveAll(dir) }, nil
+	return dir, func() { _ = remove() }, nil
 }
 
 // run runs git with args in dir, answering its standard error, bounded, and its error.
