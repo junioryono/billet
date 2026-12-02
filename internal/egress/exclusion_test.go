@@ -604,11 +604,15 @@ func TestARecoveredOpenGuestKeepsItsClaimThroughAFailedRemoval(t *testing.T) {
 
 	var refusing atomic.Bool
 
+	var refused atomic.Int32
+
 	refusing.Store(true)
 
 	f.mu.Lock()
 	f.refuse = func(script string, _ []string) error {
 		if refusing.Load() && strings.Contains(script, "delete chain bridge billet_egress job_"+guestKey) {
+			refused.Add(1)
+
 			return errors.New("Error: Could not process rule: Device or resource busy")
 		}
 
@@ -625,10 +629,11 @@ func TestARecoveredOpenGuestKeepsItsClaimThroughAFailedRemoval(t *testing.T) {
 			t.Fatalf("a running open guest lost its claim through a failed removal: %v", err)
 		}
 
-		// THE FIRST REFUSED, AND RETRIED BY THE SECOND, which takes the rules off.
+		// THE FIRST ATTEMPTED AND REFUSED, AND RETRIED BY THE SECOND, which takes the rules off.
 		took := strings.Contains(strings.Join(deletesIn(f), "\n"), "delete chain bridge billet_egress job_"+guestKey)
-		if took != (attempt == 1) {
-			t.Fatalf("after sweep %d the rules were taken off: %t", attempt+1, took)
+		if took != (attempt == 1) || refused.Load() < 1 {
+			t.Fatalf("after sweep %d the rules were taken off: %t, the removal refused %d times", attempt+1, took,
+				refused.Load())
 		}
 
 		refusing.Store(false)
@@ -844,5 +849,26 @@ func TestTheRecordNamesTheStateDirectoryAbsolutely(t *testing.T) { //nolint:para
 
 	if asked.Load() {
 		t.Error("the same directory through a link was asked about as another node's")
+	}
+}
+
+// A ROUTED GUEST WITH NO POLICY IS REFUSED (#1197): it would run with no resolver and no
+// claim on its veth, so nothing is written for it.
+func TestARoutedGuestWithNoPolicyIsRefused(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeNft()
+	h := preparedHost(t, f)
+	before := len(f.allCalls())
+
+	routed := Attachment{Key: guestKey, Interface: "bw-3", Network: "billet-ws", Kind: Routed,
+		Gateway: netip.MustParsePrefix("127.0.0.1/8")}
+
+	if err := h.Attach(t.Context(), routed, nil); err == nil {
+		t.Fatal("a routed guest with no policy was attached")
+	}
+
+	if ran := f.allCalls()[before:]; len(ran) != 0 {
+		t.Errorf("a refused routed guest asked the kernel: %q", ran)
 	}
 }

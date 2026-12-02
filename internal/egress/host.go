@@ -1189,9 +1189,15 @@ func (h *Host) Attach(ctx context.Context, a Attachment, p *Policy) error {
 	h.lifecycle.Lock()
 	defer h.lifecycle.Unlock()
 
+	// A ROUTED GUEST IS WATCHED, so one with no policy at all is refused: it would run with
+	// no resolver and no claim on its veth.
+	if p == nil && a.Kind == Routed {
+		return fmt.Errorf("egress: %s is a routed guest with no policy to watch it by", a.Key)
+	}
+
 	// CLOSED, IT CHANGES NOTHING: a listed or routed guest is refused, as on a host not ready.
 	if h.isClosed() {
-		if p.Listed() || (p != nil && a.Kind == Routed) {
+		if p.Listed() || a.Kind == Routed {
 			return h.Ready()
 		}
 

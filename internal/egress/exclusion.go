@@ -206,6 +206,10 @@ func (e *exclusion) release() {
 	}
 }
 
+// SameStateDir says whether two paths name one state directory: equal, or one directory by
+// two names (a link or a bind mount of itself), as take judges a record its own.
+func SameStateDir(a, b string) bool { return a == b || sameDir(a, b) }
+
 // sameDir says whether two paths name one directory, as a state directory moved to a link
 // or a bind mount of itself does; could-not-tell is no.
 func sameDir(a, b string) bool {

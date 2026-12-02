@@ -3,28 +3,29 @@
 package realsandbox
 
 import (
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"syscall"
 	"testing"
+	"time"
 )
 
-// A PROCESS IS THE SANDBOX'S BY THE KERNEL'S IDENTITIES, never its arguments: its network
-// namespace the one the sandbox holds, or its root a jail's root under the sandbox's base.
-// A process that carries a jail's id, or names the base, and is rooted elsewhere is left.
-func TestAProcessIsTheSandboxsOnlyByTheKernelsIdentities(t *testing.T) {
-	t.Parallel()
+// sleepEnv makes this test binary a stand-in that sleeps, for a process rooted in a jail.
+const sleepEnv = "REALSANDBOX_TEST_SLEEP"
 
-	base := t.TempDir()
-	id := "billet-0123456789abcdef0123456789abcdef"
-	jail := filepath.Join(base, "firecracker-v1.16.1", id)
-
-	if err := os.MkdirAll(jail, 0o700); err != nil {
-		t.Fatal(err)
+func init() {
+	if os.Getenv(sleepEnv) == "1" {
+		time.Sleep(30 * time.Second)
+		os.Exit(0)
 	}
+}
 
-	cmd := exec.CommandContext(t.Context(), "sh", "-c", "sleep 30; :", "sh", "--id", id, "--chroot-base-dir", base)
+// standIn starts cmd and ends it with the test.
+func standIn(t *testing.T, cmd *exec.Cmd) {
+	t.Helper()
+
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -38,34 +39,36 @@ func TestAProcessIsTheSandboxsOnlyByTheKernelsIdentities(t *testing.T) {
 			t.Error("the stand-in ended on its own, so it may have been another process when judged")
 		}
 	})
+}
+
+// A PROCESS IS THE SANDBOX'S BY THE KERNEL'S IDENTITIES, never its arguments nor a link:
+// its network namespace the one the sandbox holds, or its root a jail's root directory under
+// the sandbox's base. A process that carries a jail's id, or names the base, and is rooted
+// elsewhere is left, and so is one a link at a jail's root points at.
+func TestAProcessIsTheSandboxsOnlyByTheKernelsIdentities(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	id := "billet-0123456789abcdef0123456789abcdef"
+	jail := filepath.Join(base, "firecracker-v1.16.1", id)
+
+	if err := os.MkdirAll(jail, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.CommandContext(t.Context(), "sh", "-c", "sleep 30; :", "sh", "--id", id, "--chroot-base-dir", base)
+	standIn(t, cmd)
 
 	s := Sandbox{Name: "billet-selftest-000000", ChrootBase: base}
 
-	// ITS ARGUMENTS NAME THE JAIL AND THE BASE, AND ITS ROOT IS THE HOST'S: not the sandbox's.
-	if err := os.Symlink(filepath.Join(base, "elsewhere"), filepath.Join(jail, "root")); err != nil {
-		t.Fatal(err)
-	}
-
-	if got := belongs(cmd.Process.Pid, s, &made{chroot: true}); got != notOurs {
-		t.Fatalf("a process naming a jail and rooted elsewhere = %d, want it left", got)
-	}
-
-	// A JAIL WHOSE ROOT IS ITS ROOT: the sandbox's (the stand-in's root is the host's /).
-	if err := os.Remove(filepath.Join(jail, "root")); err != nil {
-		t.Fatal(err)
-	}
-
+	// A LINK AT THE JAIL'S ROOT TO THE HOST'S /, where the stand-in is rooted: not the
+	// sandbox's, whatever its arguments say.
 	if err := os.Symlink("/", filepath.Join(jail, "root")); err != nil {
 		t.Fatal(err)
 	}
 
-	if got := belongs(cmd.Process.Pid, s, &made{chroot: true}); got != isOurs {
-		t.Fatalf("a process rooted in a jail under the base = %d, want it the sandbox's", got)
-	}
-
-	// NOR BY A BASE THIS RUN DID NOT MAKE.
-	if got := belongs(cmd.Process.Pid, s, &made{}); got != notOurs {
-		t.Fatalf("a process judged against a base this run did not make = %d, want it left", got)
+	if got := belongs(cmd.Process.Pid, s, &made{chroot: true}); got != notOurs {
+		t.Fatalf("a process rooted where a link at a jail's root points = %d, want it left", got)
 	}
 
 	// AND BY ITS NETWORK NAMESPACE, the one the sandbox holds.
@@ -82,4 +85,87 @@ func TestAProcessIsTheSandboxsOnlyByTheKernelsIdentities(t *testing.T) {
 	if got := belongs(1<<22+12345, s, &made{chroot: true, netns: true, ns: own}); got != notOurs {
 		t.Fatalf("a process that is not there = %d, want it left", got)
 	}
+
+	// A JAIL WHOSE ROOT CANNOT BE READ IS COULD-NOT-TELL, never an inventory without it.
+	if os.Geteuid() != 0 {
+		locked := filepath.Join(base, "firecracker-v1.17.0")
+		if err := os.MkdirAll(filepath.Join(locked, id), 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := os.Chmod(locked, 0o000); err != nil {
+			t.Fatal(err)
+		}
+
+		t.Cleanup(func() {
+			if err := os.Chmod(locked, 0o700); err != nil {
+				t.Errorf("restore %s: %v", locked, err)
+			}
+		})
+
+		if got := belongs(cmd.Process.Pid, s, &made{chroot: true}); got != cannotTell {
+			t.Fatalf("a process judged against jails that could not all be read = %d, want could-not-tell", got)
+		}
+	}
+}
+
+// A PROCESS GENUINELY ROOTED IN A JAIL UNDER THE BASE IS THE SANDBOX'S: a copy of this
+// static test binary, chrooted into the jail's root, as the jailer roots a VMM. Root only.
+func TestAProcessRootedInAJailIsTheSandboxs(t *testing.T) {
+	t.Parallel()
+
+	if os.Geteuid() != 0 {
+		t.Skip("not root: a process is rooted in a jail by chroot")
+	}
+
+	base := t.TempDir()
+	jailRoot := filepath.Join(base, "firecracker-v1.16.1", "billet-0123456789abcdef0123456789abcdef", "root")
+
+	if err := os.MkdirAll(jailRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	self, err := os.Open(os.Args[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer self.Close()
+
+	syscall.ForkLock.Lock()
+	copied, err := os.OpenFile(filepath.Join(jailRoot, "standin"), os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o755)
+
+	if err == nil {
+		_, err = io.Copy(copied, self)
+		err = errorsJoin(err, copied.Close())
+	}
+
+	syscall.ForkLock.Unlock()
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.CommandContext(t.Context(), "/standin")
+	cmd.Env = []string{sleepEnv + "=1"}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Chroot: jailRoot}
+	standIn(t, cmd)
+
+	s := Sandbox{Name: "billet-selftest-000000", ChrootBase: base}
+
+	if got := belongs(cmd.Process.Pid, s, &made{chroot: true}); got != isOurs {
+		t.Fatalf("a process rooted in a jail under the base = %d, want it the sandbox's", got)
+	}
+
+	if got := belongs(cmd.Process.Pid, s, &made{}); got != notOurs {
+		t.Fatalf("a process judged against a base this run did not make = %d, want it left", got)
+	}
+}
+
+// errorsJoin keeps the first error of two.
+func errorsJoin(first, second error) error {
+	if first != nil {
+		return first
+	}
+
+	return second
 }

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -78,9 +79,15 @@ func Enter(t *testing.T) Sandbox {
 			time.Until(deadline))
 	}
 
+	// A SIGNAL TO THIS RUN ENDS THE INNER ONE AND LETS THE TEARDOWN RUN, rather than end this
+	// process with the sandbox left behind: held from before anything is made until after
+	// the teardown (cleanups run last-registered first).
+	signalled, stop := signal.NotifyContext(context.WithoutCancel(t.Context()), syscall.SIGTERM, syscall.SIGINT)
+	t.Cleanup(stop)
+
 	s := Build(t)
 
-	runInside(t, s)
+	runInside(signalled, t, s)
 
 	// THE OUTER RUN HAS NO BODY OF ITS OWN: the inner run's result is the test's, above.
 	t.SkipNow()
@@ -173,15 +180,16 @@ func inFirstNamespace() (bool, error) {
 // runInside runs t's test again inside s, its output this run's, and fails t if it did.
 // It is ended at the outer run's deadline less half the teardown's margin, whatever the
 // inner run's own timeout made of it.
-func runInside(t *testing.T, s Sandbox) {
+func runInside(signalled context.Context, t *testing.T, s Sandbox) {
 	t.Helper()
 
 	args := []string{"netns", "exec", s.Name, "sh", "-c", `mount -t cgroup2 cgroup2 /sys/fs/cgroup && exec "$@"`,
 		"sh", os.Args[0], "-test.run", runPattern(t.Name()), "-test.v", "-test.count", "1"}
 
 	// NOT THE TEST'S CONTEXT: the inner run's cleanups must run before the sandbox they
-	// need is taken down, so it ends at its own deadline, and this one only after.
-	ctx := context.WithoutCancel(t.Context())
+	// need is taken down, so it ends at its own deadline, and this one only after, or on a
+	// signal to this run.
+	ctx := signalled
 
 	if deadline, ok := t.Deadline(); ok {
 		left := time.Until(deadline) - teardownMargin
@@ -545,11 +553,17 @@ func teardown(t *testing.T, s Sandbox, n sandboxNet, m *made) {
 		}
 	}
 
-	// THE SANDBOX'S OWN EXCLUSION, named for its namespace, in the host's /run, once its
-	// name is gone, so nothing can enter it to take the lock again, and only once nothing
-	// that could hold it is proved left.
+	// THE SANDBOX'S OWN EXCLUSION, named for its namespace, in the host's /run, only once its
+	// name is proved gone, so nothing can enter it to take the lock again, and nothing that
+	// could hold it is proved left.
 	if m.netns && ended {
-		removeExclusionOf(t, m.ns)
+		switch _, err := os.Lstat(filepath.Join(netnsRun, s.Name)); {
+		case errors.Is(err, os.ErrNotExist):
+			removeExclusionOf(t, m.ns)
+		default:
+			t.Errorf("realsandbox: %s is still named, or that could not be told (%v), so its exclusion is left",
+				s.Name, err)
+		}
 	}
 
 	if m.nsFile != nil {
@@ -563,7 +577,7 @@ func teardown(t *testing.T, s Sandbox, n sandboxNet, m *made) {
 	if m.chroot {
 		// ANY EXECUTABLE'S DIRECTORY, as the provider finds them, and only once nothing
 		// rooted in the base is left running.
-		jails, err := filepath.Glob(filepath.Join(s.ChrootBase, "*firecracker*", "*"))
+		jails, err := jailsUnder(s.ChrootBase)
 
 		switch {
 		case !ended:
@@ -597,8 +611,11 @@ func teardown(t *testing.T, s Sandbox, n sandboxNet, m *made) {
 	// THE UPLINK GOES WHEN THE KERNEL DESTROYS THE NAMESPACE, after its last reference has
 	// closed and on a queue of its own, so it is waited for within a bound.
 	if m.uplink {
+		waitCtx, waitCancel := context.WithTimeout(context.WithoutCancel(t.Context()), 12*time.Second)
+		defer waitCancel()
+
 		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(200 * time.Millisecond) {
-			out, err := command(ctx, "ip", "-o", "link", "show").Output()
+			out, err := command(waitCtx, "ip", "-o", "link", "show").Output()
 			if err == nil && !strings.Contains(string(out), " "+n.uplink+"@") &&
 				!strings.Contains(string(out), " "+n.uplink+":") {
 				break
@@ -614,7 +631,10 @@ func teardown(t *testing.T, s Sandbox, n sandboxNet, m *made) {
 	}
 
 	if m.table {
-		if out, err := command(ctx, "nft", "list", "tables").Output(); err != nil ||
+		tableCtx, tableCancel := bounded()
+		defer tableCancel()
+
+		if out, err := command(tableCtx, "nft", "list", "tables").Output(); err != nil ||
 			strings.Contains(string(out), n.table) {
 			t.Errorf("realsandbox: the table %s is still there, or could not be told (%v)", n.table, err)
 		}
@@ -739,19 +759,87 @@ func belongs(pid int, s Sandbox, m *made) membership {
 		return cannotTell
 	}
 
-	jails, err := filepath.Glob(filepath.Join(s.ChrootBase, "*firecracker*", "*", "root"))
+	roots, err := jailRoots(s.ChrootBase)
 	if err != nil {
 		return cannotTell
 	}
 
-	for _, jail := range jails {
-		var st syscall.Stat_t
-		if syscall.Stat(jail, &st) == nil && st.Dev == root.Dev && st.Ino == root.Ino {
+	for i := range roots {
+		if roots[i].Dev == root.Dev && roots[i].Ino == root.Ino {
 			return isOurs
 		}
 	}
 
 	return notOurs
+}
+
+// jailsUnder is every jail directory under base, any executable's, with every read that
+// failed an error.
+func jailsUnder(base string) ([]string, error) {
+	execs, err := os.ReadDir(base)
+	if err != nil {
+		return nil, err
+	}
+
+	var jails []string
+
+	for _, e := range execs {
+		if !e.IsDir() || !strings.Contains(e.Name(), "firecracker") {
+			continue
+		}
+
+		entries, err := os.ReadDir(filepath.Join(base, e.Name()))
+		if err != nil {
+			return nil, err
+		}
+
+		for _, j := range entries {
+			jails = append(jails, filepath.Join(base, e.Name(), j.Name()))
+		}
+	}
+
+	return jails, nil
+}
+
+// jailRoots is every jail's root directory under base, each by its own identity: read
+// without following a link, so a link at a jail's root names nothing, and with every read
+// that failed an error, never an inventory that left something out. A jail with no root
+// yet has none.
+func jailRoots(base string) ([]syscall.Stat_t, error) {
+	execs, err := os.ReadDir(base)
+	if err != nil {
+		return nil, err
+	}
+
+	var roots []syscall.Stat_t
+
+	for _, e := range execs {
+		if !e.IsDir() || !strings.Contains(e.Name(), "firecracker") {
+			continue
+		}
+
+		jails, err := os.ReadDir(filepath.Join(base, e.Name()))
+		if err != nil {
+			return nil, err
+		}
+
+		for _, j := range jails {
+			var st syscall.Stat_t
+
+			switch err := syscall.Lstat(filepath.Join(base, e.Name(), j.Name(), "root"), &st); {
+			case errors.Is(err, syscall.ENOENT):
+				continue
+			case err != nil:
+				return nil, err
+			case st.Mode&syscall.S_IFMT != syscall.S_IFDIR:
+				continue
+			}
+
+			roots = append(roots, st)
+		}
+	}
+
+	return roots, nil
 }
 
 // removeExclusionOf removes the egress exclusion a node in the namespace st names took,
