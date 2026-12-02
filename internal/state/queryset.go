@@ -319,7 +319,7 @@ type ReadOps interface {
 	ReadOpenLostWorkspaceStore(ctx context.Context, storeID string) (ledgerdb.ReadOpenLostWorkspaceStoreRow, error)
 	CountStoreMembers(ctx context.Context, storeID string) (int64, error)
 	ListStoreHosts(ctx context.Context, storeID string) ([]ledgerdb.ListStoreHostsRow, error)
-	// EFS homes (migration 103, #1176).
+	// EFS homes (migration 104, #1176).
 	ReadEFSHomeOwner(ctx context.Context, arg ledgerdb.ReadEFSHomeOwnerParams) (int64, error)
 	ListEFSHomeUIDsInRange(ctx context.Context, arg ledgerdb.ListEFSHomeUIDsInRangeParams) ([]int64, error)
 	ReadEFSHomeUIDOwner(ctx context.Context, uid int64) (ledgerdb.ReadEFSHomeUIDOwnerRow, error)
@@ -627,6 +627,7 @@ type WriteOps interface {
 	RecordWorkspaceActivity(ctx context.Context, arg ledgerdb.RecordWorkspaceActivityParams) (int64, error)
 	SetWorkspaceTokenRefusal(ctx context.Context, arg ledgerdb.SetWorkspaceTokenRefusalParams) (int64, error)
 	SetWorkspaceSecretsRefusal(ctx context.Context, arg ledgerdb.SetWorkspaceSecretsRefusalParams) (int64, error)
+	SetWorkspaceRemovalRefusal(ctx context.Context, arg ledgerdb.SetWorkspaceRemovalRefusalParams) (int64, error)
 	RequestWorkspace(ctx context.Context, arg ledgerdb.RequestWorkspaceParams) (int64, error)
 	SetGoldenState(ctx context.Context, arg ledgerdb.SetGoldenStateParams) (int64, error)
 	SetWorkspaceComputePhase(ctx context.Context, arg ledgerdb.SetWorkspaceComputePhaseParams) (int64, error)
@@ -640,7 +641,7 @@ type WriteOps interface {
 	UpsertGoldenCopy(ctx context.Context, arg ledgerdb.UpsertGoldenCopyParams) error
 	UpsertNodeFingerprint(ctx context.Context, arg ledgerdb.UpsertNodeFingerprintParams) error
 
-	// EFS homes (migration 103, #1176).
+	// EFS homes (migration 104, #1176).
 	InsertEFSHomeOwner(ctx context.Context, arg ledgerdb.InsertEFSHomeOwnerParams) error
 	UpsertEFSHomeAccessPoint(ctx context.Context, arg ledgerdb.UpsertEFSHomeAccessPointParams) error
 

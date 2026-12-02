@@ -18,7 +18,7 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
        epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
        updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
-       secrets_refusal
+       secrets_refusal, request_guarded, removal_refusal
   FROM workspaces WHERE id = @id;
 
 -- name: ListWorkspaces :many
@@ -28,7 +28,7 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
        epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
        updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
-       secrets_refusal
+       secrets_refusal, request_guarded, removal_refusal
   FROM workspaces
  WHERE (CAST(@include_ended AS BIGINT) = 1 OR state NOT IN ('destroyed', 'failed'))
  ORDER BY created_at DESC, id
@@ -42,7 +42,7 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
        epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
        updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
-       secrets_refusal
+       secrets_refusal, request_guarded, removal_refusal
   FROM workspaces
  WHERE owner_id = @owner_id AND owner_id > 0
    AND (CAST(@include_ended AS BIGINT) = 1 OR state NOT IN ('destroyed', 'failed'))
@@ -56,7 +56,7 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
        epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
        updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
-       secrets_refusal
+       secrets_refusal, request_guarded, removal_refusal
   FROM workspaces
  WHERE state NOT IN ('destroyed', 'failed')
  ORDER BY created_at, id;
@@ -98,12 +98,23 @@ UPDATE workspaces SET secrets_refusal = @secrets_refusal
 
 -- name: RequestWorkspace :execrows
 -- Record an explicit request that names a workspace. Only an open workspace with no
--- other request outstanding takes one; the same request again is the same act.
+-- other request outstanding takes one; the same request again is the same act. Whether
+-- a destroy is guarded (#1039) is written with it, and a removal's last refusal is
+-- forgotten when a removal is recorded again.
 UPDATE workspaces
    SET request = @request, requested_by = @requested_by, requested_at = @requested_at,
+       request_guarded = @request_guarded,
+       removal_refusal = CASE WHEN @request = 'destroy' THEN '' ELSE removal_refusal END,
        updated_at = @requested_at, epoch = epoch + 1
  WHERE id = @id AND state NOT IN ('destroyed', 'failed')
    AND (request = '' OR request = @request);
+
+-- name: SetWorkspaceRemovalRefusal :execrows
+-- Why a guarded removal was refused when it was carried out (#1039), a closed reason
+-- code. Written in the transaction that clears the request, whose own write moves the
+-- epoch.
+UPDATE workspaces SET removal_refusal = @removal_refusal
+ WHERE id = @id AND removal_refusal <> @removal_refusal;
 
 -- name: RecordWorkspaceActivity :execrows
 -- When a workspace was last seen doing something. An observation, which decides no

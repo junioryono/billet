@@ -194,7 +194,7 @@ func (p *Plane) WorkspaceCommand(
 	// (VersionHomes): the controller sends neither below it. A DESTROY'S HOME IS A HINT and
 	// raises nothing: a node lets go of what its own record says it attached, and a node
 	// below the homes' wire never attached one, so holding its destroys would strand them.
-	if body.Name != "" || body.AgentConversation != "" {
+	if namesItsStart(body) {
 		pend.minWire = max(pend.minWire, nodeapi.VersionHomes)
 	}
 
@@ -314,12 +314,22 @@ func checkBrowserStart(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) 
 // not: only a workspace's start and a deliver carry any, a deliver carries at least one,
 // at most one of each kind, and each must be of a kind defined, whole
 // (nodeapi.WorkspaceDelivery.Check).
+// namesItsStart says whether body carries what only a workspace's start names: its name,
+// or its agent's conversation and whether it is resumed.
+func namesItsStart(body nodeapi.WorkspaceCommand) bool {
+	return body.Name != "" || body.AgentConversation != "" || body.AgentResume
+}
+
 // refusedHomeFields says why a command's home, name or conversation is not one its kind
 // carries, "" for none: a destroy alone names a home, and that home names no credential;
 // a workspace's start alone names the workspace and its conversation.
 func refusedHomeFields(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) string {
-	if (body.Name != "" || body.AgentConversation != "") && !nodeapi.LaunchesWorkspace(kind) {
+	if namesItsStart(body) && !nodeapi.LaunchesWorkspace(kind) {
 		return "names a workspace or its conversation, and only a workspace's start does"
+	}
+
+	if body.AgentResume && body.AgentConversation == "" {
+		return "resumes its agent's conversation and names none"
 	}
 
 	switch {

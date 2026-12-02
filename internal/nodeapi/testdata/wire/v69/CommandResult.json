@@ -82,6 +82,8 @@
     "secrets_held": {
       "epoch": 2134452322,
       "sequence": 1934863907
-    }
+    },
+    "checkout_unsaved": true,
+    "checkout_unread": true
   }
 }

@@ -30,6 +30,8 @@ func (r *Runner) OpenStream(ctx context.Context, open nodeapi.StreamOpen) (io.Re
 		return r.openWorkspaceTerminal(ctx, open)
 	case nodeapi.StreamWorkspacePort:
 		return r.openWorkspacePort(ctx, open)
+	case nodeapi.StreamWorkspaceCheckout:
+		return r.openWorkspaceCheckout(ctx, open)
 	case nodeapi.StreamBrowserCDP, nodeapi.StreamBrowserView, nodeapi.StreamBrowserInput:
 		return r.openBrowserStream(ctx, open)
 	case nodeapi.StreamBrowserProfile:

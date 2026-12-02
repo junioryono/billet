@@ -277,6 +277,55 @@ type Workspace struct {
 	// SecretsRefusal is why its running VMM holds none of its secrets, empty when a set
 	// was applied or none was sent (migration 100, #1008).
 	SecretsRefusal SecretsRefusal
+	// RequestGuarded says a destroy request is its owner's removal without discard
+	// (migration 103, #1039): carried out only once its guest, every write to its
+	// checkout held, reports the checkout saved. It means something only beside
+	// Request == RequestDestroy (GuardedRemoval).
+	RequestGuarded bool
+	// RemovalRefusal is why the last guarded removal was refused when it was carried out,
+	// empty when none was, or a removal was recorded since.
+	RemovalRefusal RemovalRefusal
+}
+
+// GuardedRemoval reports whether the workspace carries its owner's removal without
+// discard, which only a saved checkout lets go ahead.
+func (ws *Workspace) GuardedRemoval() bool { return ws.Request == RequestDestroy && ws.RequestGuarded }
+
+// RemovalRefusal is why a guarded removal was refused when it was carried out (#1039): a
+// closed set, never what the guest said. The zero value is no refusal.
+type RemovalRefusal string
+
+const (
+	// RemovalUnsaved is a guest that reported, its checkout frozen, work that is nowhere
+	// else.
+	RemovalUnsaved RemovalRefusal = "unsaved"
+	// RemovalUnread is a checkout that could not be read with its writes held.
+	RemovalUnread RemovalRefusal = "unread"
+	// RemovalNotRunning is a workspace that was not running when its removal was carried
+	// out, so its guest could not be asked.
+	RemovalNotRunning RemovalRefusal = "not_running"
+)
+
+// Valid reports whether r is one of the reasons.
+func (r RemovalRefusal) Valid() bool {
+	return r == RemovalUnsaved || r == RemovalUnread || r == RemovalNotRunning
+}
+
+// Describe is how a refusal is shown to the owner and an operator, or "" for none.
+func (r RemovalRefusal) Describe() string {
+	switch r {
+	case RemovalUnsaved:
+		return "removal refused: when it was carried out, its checkout held work that is nowhere else; asking " +
+			"again names it, and discard removes it anyway"
+	case RemovalUnread:
+		return "removal refused: when it was carried out, what its checkout holds could not be read with its " +
+			"writes held; discard removes it anyway"
+	case RemovalNotRunning:
+		return "removal refused: the workspace was not running when its removal was carried out, so its " +
+			"checkout could not be read; resume it, or remove it with discard"
+	}
+
+	return ""
 }
 
 // SecretsRefusal is why a running workspace holds none of its secrets (#1008): a closed

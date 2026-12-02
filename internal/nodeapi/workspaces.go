@@ -74,6 +74,10 @@ const (
 	// StreamBrowserProfile stream (#1023, VersionBrowserContexts). It never destroys the
 	// session's VMM, which the plane stops afterwards.
 	CommandBrowserSave CommandKind = "browser_save"
+	// CommandWorkspaceDestroySaved stops a running workspace's VMM only once its guest, every
+	// write to its checkout held, reports the checkout holds nothing that is nowhere else
+	// (#1039, VersionWorkspaceCheckout): the removal its owner asked without discard.
+	CommandWorkspaceDestroySaved CommandKind = "workspace_destroy_saved"
 )
 
 // IsWorkspaceCommand reports whether a kind is one of the workspace or golden
@@ -84,7 +88,8 @@ func IsWorkspaceCommand(k CommandKind) bool {
 		CommandWorkspaceReleaseView, CommandWorkspaceFork, CommandWorkspaceDestroy, CommandWorkspaceDiscard,
 		CommandGoldenBuild, CommandGoldenCapture, CommandGoldenShare, CommandGoldenFetch,
 		CommandGoldenRemove, CommandGoldenDisks, CommandGoldenReclaim, CommandNodeFingerprint,
-		CommandWorkspaceFind, CommandWorkspaceDeliver, CommandBrowserLaunch, CommandBrowserSave:
+		CommandWorkspaceFind, CommandWorkspaceDeliver, CommandBrowserLaunch, CommandBrowserSave,
+		CommandWorkspaceDestroySaved:
 		return true
 	default:
 		return false
@@ -211,9 +216,12 @@ type WorkspaceCommand struct {
 	Deliveries WorkspaceDeliveries `json:"deliveries,omitempty"`
 	// Name is the workspace's name on a launch, fork or resume, from VersionHomes: what its
 	// agent's Remote Control session is titled. AgentConversation is the agent's
-	// conversation a start resumes (#1037), from VersionHomes. Neither is a credential.
+	// conversation, its id always billet's (#1037), from VersionHomes, and AgentResume says
+	// a start resumes it rather than beginning a new one under that id; AgentResume is
+	// refused without a conversation. None is a credential.
 	Name              string `json:"name,omitempty"`
 	AgentConversation string `json:"agent_conversation,omitempty"`
+	AgentResume       bool   `json:"agent_resume,omitempty"`
 	// Home is the home a destroy's node lets go of once the VMM is proved gone, from
 	// VersionHomes: its backend, its owner and, for EFS, its access point, never a
 	// credential (HomeDelivery.CheckNamed). On a destroy only.
@@ -918,6 +926,15 @@ type WorkspaceResult struct {
 	// SecretsHeld, from VersionWorkspaceSecrets, is the identity of a newer set the
 	// guest holds and kept in place of the one this command carried.
 	SecretsHeld *SecretSetIdentity `json:"secrets_held,omitempty"`
+	// CheckoutUnsaved, from VersionWorkspaceCheckout, is a CommandWorkspaceDestroySaved
+	// whose guest reported its checkout holds work that is nowhere else: nothing was
+	// stopped, and the removal is refused. Only that command answers it.
+	CheckoutUnsaved bool `json:"checkout_unsaved,omitempty"`
+	// CheckoutUnread, from VersionWorkspaceCheckout, is a CommandWorkspaceDestroySaved
+	// whose checkout could not be read with its writes held: no VMM to ask, a guest that
+	// did not answer, could not freeze or answered what cannot be read. Nothing was
+	// stopped, and the removal is refused. Only that command answers it.
+	CheckoutUnread bool `json:"checkout_unread,omitempty"`
 }
 
 // SecretSetIdentity is a set of secrets' identity alone.

@@ -205,6 +205,12 @@ type Provider struct {
 	// secretsDialer reaches a guest's secrets' receiver for a test; nil is the guest's
 	// own vsock (dialReceiver).
 	secretsDialer func(ctx context.Context, instance string) (io.ReadWriteCloser, error)
+	// checkoutDialer reaches a guest's checkout service for a test; nil is the guest's own
+	// vsock (dialCheckout).
+	checkoutDialer func(ctx context.Context, instance string) (io.ReadWriteCloser, error)
+	// checkoutStopWithin bounds a removal's signal after its freeze was asked
+	// (guestcheckout.StopWithin); a test shortens it.
+	checkoutStopWithin time.Duration
 	// holdBound, proveBound and releaseBound bound waiting for a guest at its hold
 	// (holdTimeout, proveTimeout, releaseTimeout); a test shortens them.
 	holdBound, proveBound, releaseBound time.Duration
@@ -2103,6 +2109,18 @@ func (p *Provider) destroy(ctx context.Context, id string) error {
 // deployment's and before anything is stopped: a guard's answer stays true through the
 // teardown it permits, and its error refuses it.
 func (p *Provider) destroyGuarded(ctx context.Context, id string, guard func(jail) error) error {
+	var by func(jail) (func(), error)
+	if guard != nil {
+		by = func(j jail) (func(), error) { return nil, guard(j) }
+	}
+
+	return p.destroyGuardedBy(ctx, id, by)
+}
+
+// destroyGuardedBy is destroyGuarded whose guard may answer what to do once the VMM is
+// proved stopped, nil for nothing: called the moment stopVMM proves it, before anything
+// the teardown removes after.
+func (p *Provider) destroyGuardedBy(ctx context.Context, id string, guard func(jail) (func(), error)) error {
 	if id == "" {
 		return errors.New("firecracker: destroy needs a microVM id")
 	}
@@ -2162,10 +2180,15 @@ func (p *Provider) destroyGuarded(ctx context.Context, id string, guard func(jai
 			j.dir(), bounded(owner))
 	}
 
+	var stopped func()
+
 	if guard != nil {
-		if err := guard(j); err != nil {
+		then, err := guard(j)
+		if err != nil {
 			return err
 		}
+
+		stopped = then
 	}
 
 	// STOPPING COMES FIRST AND NOTHING PROCEEDS WITHOUT IT.
@@ -2179,6 +2202,10 @@ func (p *Provider) destroyGuarded(ctx context.Context, id string, guard func(jai
 	// this backend's inventory exists to prevent, reached through its teardown.
 	if err := p.stopVMM(ctx, j, true); err != nil {
 		return err
+	}
+
+	if stopped != nil {
+		stopped()
 	}
 
 	// AFTER THE PROOF, since rules taken off a guest that may still run would leave it

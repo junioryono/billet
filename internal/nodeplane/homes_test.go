@@ -189,6 +189,10 @@ func TestHomeFieldsOnTheWrongCommandAreRefusedUnqueued(t *testing.T) {
 		"a credential on destroy":  {nodeapi.CommandWorkspaceDestroy, nodeapi.WorkspaceCommand{Home: &withKeys}},
 		"a name on a destroy":      {nodeapi.CommandWorkspaceDestroy, nodeapi.WorkspaceCommand{Name: "w"}},
 		"a conversation on a find": {nodeapi.CommandWorkspaceFind, nodeapi.WorkspaceCommand{AgentConversation: "c"}},
+		"a resume on a destroy": {nodeapi.CommandWorkspaceDestroy,
+			nodeapi.WorkspaceCommand{AgentConversation: "c", AgentResume: true}},
+		"a resume naming no conversation": {nodeapi.CommandWorkspaceLaunch,
+			nodeapi.WorkspaceCommand{Name: "w", AgentResume: true}},
 		"a name beside a destroy's home": {nodeapi.CommandWorkspaceDestroy,
 			nodeapi.WorkspaceCommand{Home: named, Name: "w"}},
 	} {
@@ -201,6 +205,11 @@ func TestHomeFieldsOnTheWrongCommandAreRefusedUnqueued(t *testing.T) {
 		nodeapi.CommandWorkspaceFork} {
 		if why := refusedHomeFields(kind, nodeapi.WorkspaceCommand{Name: "w", AgentConversation: "c"}); why != "" {
 			t.Errorf("a %s naming its workspace was refused: %s", kind, why)
+		}
+
+		if why := refusedHomeFields(kind, nodeapi.WorkspaceCommand{AgentConversation: "c",
+			AgentResume: true}); why != "" {
+			t.Errorf("a %s resuming its conversation was refused: %s", kind, why)
 		}
 	}
 }
@@ -237,5 +246,25 @@ func TestOnlyANamedProcessSaysWhatHomesItAttaches(t *testing.T) {
 
 	if target, ok := p.WorkspaceTargetOf("n1"); !ok || !target.ServesHome(config.HomesEFS) {
 		t.Fatalf("a registration naming no process took the named one's homes away: %+v, %v", target, ok)
+	}
+}
+
+// WHAT ONLY A START NAMES RAISES ITS FLOOR TO THE HOMES' WIRE, each field alone, so a
+// process below it, which would read none of them, is never handed one.
+func TestWhatAStartNamesNeedsTheHomesWire(t *testing.T) {
+	t.Parallel()
+
+	for name, body := range map[string]nodeapi.WorkspaceCommand{
+		"a name":         {Name: "w"},
+		"a conversation": {AgentConversation: "c"},
+		"a resume":       {AgentResume: true},
+	} {
+		if !namesItsStart(body) {
+			t.Errorf("%s does not raise a start's floor", name)
+		}
+	}
+
+	if namesItsStart(nodeapi.WorkspaceCommand{Compute: "c1", Workspace: "w1"}) {
+		t.Error("a start naming none of them raises its floor")
 	}
 }
