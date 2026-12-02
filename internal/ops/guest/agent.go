@@ -703,6 +703,15 @@ const (
 // FAILS THE HOOK: whatever goes wrong is said on stderr and the command exits 0, so a
 // report never stops the agent.
 func agentReport(env cli.Env, args []string) error {
+	fs := cli.NewFlagSet("billet guest agent report", env.Stdout)
+	dir := fs.String("state", defaultAgentState, "where the state is recorded")
+
+	// A FLAG FIRST IS A PERSON ASKING, never a hook, which names its state first: -h is
+	// answered as every command answers it.
+	if len(args) > 0 && strings.HasPrefix(args[0], "-") {
+		return cli.Parse(fs, args)
+	}
+
 	if len(args) == 0 || !agentStates[args[0]] {
 		_, _ = fmt.Fprintln(env.Stderr, "billet guest agent report: the state is working, waiting or finished")
 
@@ -710,9 +719,6 @@ func agentReport(env cli.Env, args []string) error {
 	}
 
 	state := args[0]
-
-	fs := cli.NewFlagSet("billet guest agent report", env.Stderr)
-	dir := fs.String("state", defaultAgentState, "where the state is recorded")
 
 	if err := cli.Parse(fs, args[1:]); err != nil {
 		_, _ = fmt.Fprintln(env.Stderr, "billet guest agent report:", err)

@@ -11,7 +11,7 @@ import (
 // THE FIRST HYBRID ROOT'S LOCK IS EVERY LATER ROOT'S: the roots have no
 // committed lock, and with no lock terraform neither takes a provider from the
 // plugin cache nor trusts one (measured with 1.14.0, 1.14.1 and 1.15.9), so
-// without the hand-over each of the four roots downloaded the 194 MB aws
+// without the hand-over each of the roots downloaded the 194 MB aws
 // provider. The first root's init runs with no lock, which authenticates what
 // it downloads; each later root is given the lock it wrote; and no init runs
 // with TF_PLUGIN_CACHE_MAY_BREAK_DEPENDENCY_LOCK_FILE, which would take whatever
@@ -90,9 +90,9 @@ exit 0
 		inits = append(inits, init{fields[0], fields[1], fields[2]})
 	}
 
-	want := []string{"untrusted", "trusted", "builder", "cache"}
+	want := []string{"untrusted", "trusted", "builder", "cache", "homes"}
 	if len(inits) != len(want) {
-		t.Fatalf("recorded %d inits, want one for each of the four roots: %+v", len(inits), inits)
+		t.Fatalf("recorded %d inits, want one for each of the five roots: %+v", len(inits), inits)
 	}
 
 	for i, in := range inits {
