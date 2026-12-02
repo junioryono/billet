@@ -221,4 +221,5 @@ func TestTheImageInstallsTheTerminalServer(t *testing.T) {
 }
 
 // workspaceAttachExec is a workspace's terminal unit's ExecStart, as the build writes it.
-const workspaceAttachExec = "ExecStart=/opt/billet/bin/billet guest attach-serve --dir /run/billet/checkout"
+const workspaceAttachExec = "ExecStart=/opt/billet/bin/billet guest attach-serve --dir /run/billet/checkout " +
+	"--secrets /run/billet/secrets"

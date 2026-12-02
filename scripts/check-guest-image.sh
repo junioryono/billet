@@ -1559,12 +1559,27 @@ fi
 
 GUEST_ATTACH_WORKSPACE_UNIT="$MNT/etc/systemd/system/billet-guest-attach-workspace.service"
 if [ -f "$GUEST_ATTACH_WORKSPACE_UNIT" ] &&
-	grep -Fxq 'ExecStart=/opt/billet/bin/billet guest attach-serve --dir /run/billet/checkout' \
+	grep -Fxq 'ExecStart=/opt/billet/bin/billet guest attach-serve --dir /run/billet/checkout --secrets /run/billet/secrets' \
 		"$GUEST_ATTACH_WORKSPACE_UNIT"; then
-	pass "a workspace's terminal server is a unit of its own, starting in its checkout"
+	pass "a workspace's terminal server is a unit of its own, starting in its checkout with its secrets"
 else
-	fail "no billet-guest-attach-workspace.service running billet guest attach-serve in the checkout;
-        a workspace could not be attached to"
+	fail "no billet-guest-attach-workspace.service running billet guest attach-serve in the checkout
+        with the workspace's secrets; a workspace could not be attached to"
+fi
+
+# THE SECRETS' RECEIVER (#1008, ADR-043): a unit of its own, root's, which only a fork's
+# hold starts and waits for, so it is wanted by no target; a guest without it proves a
+# barrier revision that says it receives secrets, and every fork of its golden is refused.
+GUEST_SECRETS_UNIT="$MNT/etc/systemd/system/billet-guest-secrets.service"
+if [ -f "$GUEST_SECRETS_UNIT" ] && [ ! -L "$GUEST_SECRETS_UNIT" ] &&
+	grep -Fxq 'ExecStart=/opt/billet/bin/billet guest secrets serve' "$GUEST_SECRETS_UNIT" &&
+	grep -Fxq 'Type=notify' "$GUEST_SECRETS_UNIT" && ! grep -q '^\[Install\]' "$GUEST_SECRETS_UNIT" &&
+	! grep -q '^User=' "$GUEST_SECRETS_UNIT" &&
+	[ -z "$(find "$MNT/etc/systemd" "$MNT/usr/lib/systemd" -name 'billet-guest-secrets.service' -path '*.wants/*' 2>/dev/null)" ]; then
+	pass "a workspace's secrets have a receiver of their own, root's, which only a fork's hold starts"
+else
+	fail "no billet-guest-secrets.service of its own running billet guest secrets serve, waited for
+        and enabled nowhere; a fork of a golden built from this image would never be released"
 fi
 
 DOCKER_CACHE="$MNT/usr/local/bin/billet-docker-cache"
