@@ -97,15 +97,14 @@ module "homes" {
   source = "./modules/homes-efs"
   count  = var.enable_homes ? 1 : 0
 
-  name                    = var.name
-  vpc_id                  = local.vpc_id
-  subnet_ids              = [local.subnet_id]
-  client_cidrs            = distinct(concat([local.vpc_cidr], var.homes_client_cidrs))
-  control_plane_role_name = module.fleet.node_role_name
-  control_plane_role_arn  = module.fleet.node_role_arn
-  kms_key_arn             = var.homes_kms_key_arn
-  backup_retention_days   = var.homes_backup_retention_days
-  tags                    = var.tags
+  name                   = var.name
+  vpc_id                 = local.vpc_id
+  subnets                = { primary = local.subnet_id }
+  client_cidrs           = merge({ vpc = local.vpc_cidr }, { for i, c in var.homes_client_cidrs : "client-${i}" => c })
+  control_plane_role_arn = module.fleet.node_role_arn
+  kms_key_arn            = var.homes_kms_key_arn
+  backup_retention_days  = var.homes_backup_retention_days
+  tags                   = var.tags
 }
 
 module "control_plane" {

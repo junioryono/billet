@@ -14,35 +14,30 @@ variable "vpc_id" {
   type        = string
 }
 
-variable "subnet_ids" {
-  description = "One subnet in each Availability Zone the homes are mounted from: a mount target is made in each, and a node's tunnel tries them in turn."
-  type        = list(string)
+variable "subnets" {
+  description = "One subnet in each Availability Zone the homes are mounted from, keyed by a name of your choosing (a zone's, say): a mount target is made in each, and a node's tunnel tries them in turn. Keyed so a subnet this apply creates, whose id is unknown at plan, can be named, and so reordering them replaces nothing."
+  type        = map(string)
 
   validation {
-    condition     = length(var.subnet_ids) > 0 && length(var.subnet_ids) == length(distinct(var.subnet_ids))
-    error_message = "subnet_ids must name at least one subnet, each once."
+    condition     = length(var.subnets) > 0
+    error_message = "subnets must name at least one subnet."
   }
 }
 
 variable "client_cidrs" {
-  description = "Where a workspace node's tunnel reaches the mount targets from, the only sources the security group admits NFS (TCP 2049) from: the VPC's own range, and a WARP or cloudflared connector's when nodes outside AWS arrive through one. Never 0.0.0.0/0."
-  type        = list(string)
+  description = "Where a workspace node's tunnel reaches the mount targets from, the only sources the security group admits NFS (TCP 2049) from, keyed by a name of your choosing: the VPC's own range, and a WARP or cloudflared connector's when nodes outside AWS arrive through one. Never 0.0.0.0/0."
+  type        = map(string)
 
   validation {
     condition = length(var.client_cidrs) > 0 && alltrue([
-      for c in var.client_cidrs : can(cidrnetmask(c)) && c != "0.0.0.0/0"
+      for c in values(var.client_cidrs) : can(cidrnetmask(c)) && c != "0.0.0.0/0"
     ])
     error_message = "client_cidrs must name at least one IPv4 CIDR, and never 0.0.0.0/0."
   }
 }
 
-variable "control_plane_role_name" {
-  description = "The NAME of the role the control plane runs as, which the homes grant is attached to. On the co-located topology it is the fleet's node role."
-  type        = string
-}
-
 variable "control_plane_role_arn" {
-  description = "The ARN of that same role, path included, which the client role trusts alone: a role under a path is not the ARN its name would compose."
+  description = "The ARN of the role the control plane runs as, path included: the client role trusts it alone, and the homes grant is attached to it, by the name its ARN ends in. On the co-located topology it is the fleet's node role, and every host carrying that role's instance profile can mint any owner's home credential, so attach that profile to the controller alone."
   type        = string
 
   validation {

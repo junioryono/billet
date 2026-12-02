@@ -29,6 +29,10 @@ locals {
 
   client_role_name = "${var.name}-homes-client"
 
+  # ONE ROLE, NAMED ONCE: the grant goes to the role the client role trusts, its name the
+  # last segment of its ARN, past any path.
+  control_plane_role_name = element(split("/", var.control_plane_role_arn), length(split("/", var.control_plane_role_arn)) - 1)
+
   # The file-system ARN's placeholder is replaced WHOLE, before the partition, region
   # and account sentinels are: the deny-only policy names no ARN but the file system's.
   deny_only_policy = replace(file("${path.module}/policy/deny-only-policy.json"),
@@ -75,6 +79,13 @@ resource "aws_efs_file_system" "homes" {
 resource "aws_efs_file_system_policy" "homes" {
   file_system_id = aws_efs_file_system.homes.id
   policy         = local.deny_only_policy
+
+  # NEVER REMOVED UNDER A REACHABLE MOUNT TARGET: removing it is EFS's open default for
+  # anything that reaches a mount target. A change to it is made in place; an operator
+  # who means to remove it removes the mount targets first, then this guard.
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 resource "aws_security_group" "homes" {
@@ -85,7 +96,7 @@ resource "aws_security_group" "homes" {
 }
 
 resource "aws_vpc_security_group_ingress_rule" "homes_nfs" {
-  for_each = toset(var.client_cidrs)
+  for_each = var.client_cidrs
 
   security_group_id = aws_security_group.homes.id
   description       = "NFS from a workspace node tunnel"
@@ -96,16 +107,16 @@ resource "aws_vpc_security_group_ingress_rule" "homes_nfs" {
   tags              = local.tags
 }
 
-# BY POSITION, NOT BY SUBNET ID: a subnet the same apply creates has no id at plan, and
-# for_each over one could not be planned. AND ONLY ONCE THE POLICY IS IN PLACE: a file
-# system with no policy admits any client that reaches a mount target, so nothing is
+# BY THE CALLER'S KEY, NOT BY SUBNET ID: a subnet the same apply creates has no id at
+# plan, and reordering keys replaces nothing. AND ONLY ONCE THE POLICY IS IN PLACE: a
+# file system with no policy admits any client that reaches a mount target, so nothing is
 # reachable before billet's denials are; a destroy removes the targets first, for the
 # same reason.
 resource "aws_efs_mount_target" "homes" {
-  count = length(var.subnet_ids)
+  for_each = var.subnets
 
   file_system_id  = aws_efs_file_system.homes.id
-  subnet_id       = var.subnet_ids[count.index]
+  subnet_id       = each.value
   security_groups = [aws_security_group.homes.id]
 
   depends_on = [aws_efs_file_system_policy.homes]
@@ -136,7 +147,7 @@ resource "aws_iam_role_policy" "client" {
 
 resource "aws_iam_role_policy" "control_plane" {
   name   = "${var.name}-control-plane-homes"
-  role   = var.control_plane_role_name
+  role   = local.control_plane_role_name
   policy = local.control_plane_policy
 }
 
@@ -183,10 +194,13 @@ resource "aws_iam_role" "backup" {
   tags = local.tags
 }
 
-# WHAT AWS BACKUP NEEDS FOR THIS FILE SYSTEM AND THIS VAULT, AND NOTHING ELSE: the EFS
-# part of AWS's AWSBackupServiceRolePolicyForBackup (version 30, read 2026-12-02), scoped
-# to the homes, rather than that managed policy itself, which reaches every file system,
-# snapshot and database in the account.
+# WHAT AWS BACKUP NEEDS FOR THIS FILE SYSTEM AND THIS VAULT: the EFS part of AWS's
+# AWSBackupServiceRolePolicyForBackup (version 30, read 2026-12-02), scoped to the homes,
+# rather than that managed policy itself, which reaches every file system, snapshot and
+# database in the account. TWO GRANTS STAY ACCOUNT-WIDE, as AWS's own are: tagging a
+# recovery point (its ARN names no vault), and, with no customer-managed key, describing
+# a key and making a grant only for an AWS resource on one (AWS's own keys have no ARN
+# this module knows). With kms_key_arn, both name that key alone.
 resource "aws_iam_role_policy" "backup" {
   count = var.backup ? 1 : 0
 
@@ -217,14 +231,20 @@ resource "aws_iam_role_policy" "backup" {
       {
         Sid      = "ResourceDiscovery"
         Effect   = "Allow"
-        Action   = ["tag:GetResources", "kms:DescribeKey"]
+        Action   = ["tag:GetResources"]
         Resource = "*"
+      },
+      {
+        Sid      = "KMSDescribe"
+        Effect   = "Allow"
+        Action   = ["kms:DescribeKey"]
+        Resource = var.kms_key_arn != "" ? var.kms_key_arn : "*"
       },
       {
         Sid       = "KMSGrantsForAWSResources"
         Effect    = "Allow"
         Action    = ["kms:CreateGrant"]
-        Resource  = "*"
+        Resource  = var.kms_key_arn != "" ? var.kms_key_arn : "*"
         Condition = { Bool = { "kms:GrantIsForAWSResource" = "true" } }
       },
     ]

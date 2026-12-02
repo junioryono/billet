@@ -22,7 +22,7 @@ Each step reads what the one before wrote. Run them in order.
    terraform -chdir=terraform output -json > outputs.json
    ```
 
-   The module makes an encrypted file system with billet's deny-only policy, a mount target in the deployment's subnet admitting NFS from the VPC and `homes_client_cidrs` alone, the homes client role trusting the controller's role alone, the controller's grant to make access points and mint, and a daily backup kept 35 days. It makes no access point: those are the control plane's, one per owner. Every policy is billet's generator's (`billet init iam` prints the controller's grant, and `billet init iam --homes-client` the client role's).
+   The module makes an encrypted file system with billet's deny-only policy, a mount target in the deployment's subnet admitting NFS from the VPC and `homes_client_cidrs` alone, the homes client role trusting the controller's role alone, the controller's grant to make access points and mint, and a daily backup kept 35 days. It makes no access point: those are the control plane's, one per owner. The controller's grant and the client role's trust land on the role the co-located controller runs with, the fleet's node role, and any host carrying that role could mint any owner's home credential: attach the fleet's instance profile to the controller alone. Every policy is billet's generator's (`billet init iam` prints the controller's grant, and `billet init iam --homes-client` the client role's).
 
 3. **Print the homes block from the outputs.**
 

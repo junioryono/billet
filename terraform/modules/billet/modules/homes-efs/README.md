@@ -11,7 +11,7 @@ Workspace owners' credential homes on EFS ([#1176](https://github.com/billet-dev
 | `aws_efs_mount_target.homes`, `aws_security_group.homes`, `aws_vpc_security_group_ingress_rule.homes_nfs` | A mount target in each subnet named, admitting TCP 2049 from `client_cidrs` alone. |
 | `aws_iam_role.client`, `aws_iam_role_policy.client` | The role every workspace's credential is minted from: it trusts the control plane's role alone, and may mount and write only through an access point. |
 | `aws_iam_role_policy.control_plane` | On the control plane's role: make, describe and tag access points, read the file system, its policy and its mount targets, and assume the client role. Nothing deletes. |
-| `aws_backup_vault.homes`, `aws_backup_plan.homes`, `aws_backup_selection.homes`, `aws_iam_role.backup`, `aws_iam_role_policy.backup` | A daily recovery point kept `backup_retention_days` (35), taken by a role that may back up this file system into this vault and nothing else; off with `backup = false`. |
+| `aws_backup_vault.homes`, `aws_backup_plan.homes`, `aws_backup_selection.homes`, `aws_iam_role.backup`, `aws_iam_role_policy.backup` | A daily recovery point kept `backup_retention_days` (35), taken by a role that may back up this file system into this vault; it may also tag a recovery point in the account (a recovery point's ARN names no vault) and, with no `kms_key_arn`, describe a key and make a grant for an AWS resource on one, as AWS's own backup policy does; with `kms_key_arn` those name that key alone. Off with `backup = false`. |
 
 **The control plane makes every access point, never this module**: one per owner, forcing a uid the ledger allocates and rooting them at `/homes/<org id>/<user id>`, created 0700, at that owner's first workspace. Terraform makes the place they live and the policy that keeps them apart, and names no owner.
 
@@ -25,14 +25,32 @@ The root composes it behind `enable_homes`. A root of your own pins it to a rele
 module "homes" {
   source = "github.com/billet-dev/billet//terraform/modules/billet/modules/homes-efs?ref=main"
 
-  name                    = "acme-ci"
-  vpc_id                  = "vpc-0123456789abcdef0"
-  subnet_ids              = ["subnet-0123456789abcdef0"]
-  client_cidrs            = ["10.0.0.0/16"]
-  control_plane_role_name = "acme-ci-control-plane"
-  control_plane_role_arn  = "arn:aws:iam::123456789012:role/acme-ci-control-plane"
+  name                   = "acme-ci"
+  vpc_id                 = "vpc-0123456789abcdef0"
+  subnets                = { a = "subnet-0123456789abcdef0" }
+  client_cidrs           = { vpc = "10.0.0.0/16" }
+  control_plane_role_arn = "arn:aws:iam::123456789012:role/acme-ci-control-plane"
+}
+
+# THE NAMES billet init homes READS, from the root's own outputs.
+output "homes_file_system_id" {
+  value = module.homes.file_system_id
+}
+
+output "homes_region" {
+  value = module.homes.region
+}
+
+output "homes_client_role_arn" {
+  value = module.homes.client_role_arn
+}
+
+output "homes_mount_target_ips" {
+  value = module.homes.mount_target_ips
 }
 ```
+
+The control plane's role is the only principal the client role trusts, and it carries the homes grant: every host carrying that role can mint any owner's home credential, so it is the controller's alone. On the co-located root it is the fleet's node role, so attach the fleet's instance profile to the controller alone.
 
 ## Reaching the mount targets
 

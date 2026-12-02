@@ -237,6 +237,20 @@ func cmdInitHybrid(ctx context.Context, env cli.Env, args []string) error {
 			return err
 		}
 
+		// THE HOMES' OUTPUTS TOO, BEFORE ANYTHING IS WRITTEN, when the generation keeps them on
+		// EFS: outputs from an apply before enable_homes would render a runbook whose
+		// billet init homes step fails on the same file.
+		if *homes == config.HomesEFS {
+			e, err := initconfig.ParseHomesOutput(raw)
+			if err != nil {
+				return err
+			}
+
+			if _, err := initconfig.HomesBlock(config.HomesEFS, &e); err != nil {
+				return fmt.Errorf("--terraform-output: the homes' outputs are not ones billet accepts: %w", err)
+			}
+		}
+
 		facts = &f
 	}
 

@@ -869,3 +869,37 @@ func TestInitHybridHomesTurnsOnTheEFSHomes(t *testing.T) {
 		t.Errorf("a refused --homes wrote %s (%v)", bad, err)
 	}
 }
+
+// A RE-RENDER WITH --homes efs REFUSES OUTPUTS FROM BEFORE THE HOMES WERE ON, before it
+// writes anything, and takes outputs that carry them.
+func TestInitHybridHomesRefusesOutputsWithoutTheHomes(t *testing.T) {
+	dir := t.TempDir()
+	out := filepath.Join(dir, "acme-ci")
+	cfg := filepath.Join(dir, "none.yaml")
+	outputs := filepath.Join(dir, "outputs.json")
+
+	if err := os.WriteFile(outputs, []byte(hybridOutputsJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := runInitHybrid(t, append(hybridArgs(out, cfg), "--homes", "efs", "--terraform-output", outputs)...); err == nil ||
+		!strings.Contains(err.Error(), "homes_") {
+		t.Fatalf("outputs with no homes = %v, want a refusal naming the homes' outputs", err)
+	}
+
+	if _, err := os.Stat(out); !os.IsNotExist(err) {
+		t.Errorf("a refused re-render wrote %s (%v)", out, err)
+	}
+
+	withHomes := strings.Replace(hybridOutputsJSON, `"account_id":`, `"homes_file_system_id": {"value": "fs-0123456789abcdef0"},
+  "homes_region": {"value": "us-west-2"},
+  "homes_client_role_arn": {"value": "arn:aws:iam::123456789012:role/acme-ci-homes-client"},
+  "account_id":`, 1)
+	if err := os.WriteFile(outputs, []byte(withHomes), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := runInitHybrid(t, append(hybridArgs(out, cfg), "--homes", "efs", "--terraform-output", outputs)...); err != nil {
+		t.Fatalf("outputs carrying the homes: %v", err)
+	}
+}

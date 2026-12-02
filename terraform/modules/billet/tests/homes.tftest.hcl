@@ -51,12 +51,11 @@ override_resource {
 }
 
 variables {
-  name                    = "billet-test"
-  vpc_id                  = "vpc-0123456789abcdef0"
-  subnet_ids              = ["subnet-0aaa", "subnet-0bbb"]
-  client_cidrs            = ["10.2.0.0/16", "100.96.0.0/12"]
-  control_plane_role_name = "billet-test-node"
-  control_plane_role_arn  = "arn:aws:iam::123456789012:role/platform/billet-test-node"
+  name                   = "billet-test"
+  vpc_id                 = "vpc-0123456789abcdef0"
+  subnets                = { a = "subnet-0aaa", b = "subnet-0bbb" }
+  client_cidrs           = { vpc = "10.2.0.0/16", warp = "100.96.0.0/12" }
+  control_plane_role_arn = "arn:aws:iam::123456789012:role/platform/billet-test-node"
 }
 
 run "the_file_system_is_encrypted_and_its_policy_is_billets_deny_only_one" {
@@ -95,8 +94,8 @@ run "nfs_reaches_the_mount_targets_from_the_named_ranges_alone" {
   }
 
   assert {
-    condition     = length(aws_efs_mount_target.homes) == 2 && aws_efs_mount_target.homes[0].subnet_id == "subnet-0aaa" && aws_efs_mount_target.homes[1].subnet_id == "subnet-0bbb"
-    error_message = "a mount target must be made in each subnet named, in order"
+    condition     = length(aws_efs_mount_target.homes) == 2 && aws_efs_mount_target.homes["a"].subnet_id == "subnet-0aaa" && aws_efs_mount_target.homes["b"].subnet_id == "subnet-0bbb"
+    error_message = "a mount target must be made in each subnet named, by its key"
   }
 
   assert {
@@ -118,7 +117,7 @@ run "the_whole_internet_is_never_a_client" {
   }
 
   variables {
-    client_cidrs = ["0.0.0.0/0"]
+    client_cidrs = { anywhere = "0.0.0.0/0" }
   }
 
   expect_failures = [var.client_cidrs]
@@ -163,7 +162,7 @@ run "the_control_plane_makes_access_points_and_mints_and_deletes_nothing" {
 
   assert {
     condition     = aws_iam_role_policy.control_plane.role == "billet-test-node"
-    error_message = "the homes grant must be the control plane's role's"
+    error_message = "the homes grant must be the control plane's role's, by the name its ARN ends in past its path"
   }
 
   assert {
@@ -204,9 +203,27 @@ run "backups_are_daily_and_kept_as_long_as_asked" {
     error_message = "the homes must be backed up daily, each recovery point kept backup_retention_days"
   }
 
+  # ONE SELECTION, OF THIS FILE SYSTEM.
   assert {
-    condition     = !strcontains(aws_iam_role_policy.backup[0].policy, "ec2:") && !strcontains(lower(aws_iam_role_policy.backup[0].policy), "delete") && strcontains(aws_iam_role_policy.backup[0].policy, "arn:aws:elasticfilesystem:us-west-2:123456789012:file-system/fs-0123456789abcdef0")
-    error_message = "the backup role may back up the homes file system and must reach no compute and delete nothing"
+    condition     = length(aws_backup_selection.homes) == 1 && aws_backup_selection.homes[0].resources == toset(["arn:aws:elasticfilesystem:us-west-2:123456789012:file-system/fs-0123456789abcdef0"])
+    error_message = "the plan must back up the homes file system and nothing else"
+  }
+
+  # THE BACKUP ROLE'S POLICY, WHOLE: the file system and the vault, and the grants AWS's
+  # own policy keeps account-wide.
+  assert {
+    condition = jsondecode(aws_iam_role_policy.backup[0].policy) == {
+      Version = "2012-10-17"
+      Statement = [
+        { Sid = "HomesFileSystem", Effect = "Allow", Action = ["elasticfilesystem:Backup", "elasticfilesystem:DescribeTags"], Resource = "arn:aws:elasticfilesystem:us-west-2:123456789012:file-system/fs-0123456789abcdef0" },
+        { Sid = "HomesVault", Effect = "Allow", Action = ["backup:DescribeBackupVault", "backup:CopyIntoBackupVault"], Resource = "arn:aws:backup:us-west-2:123456789012:backup-vault:billet-test-homes" },
+        { Sid = "HomesRecoveryPoints", Effect = "Allow", Action = ["backup:TagResource"], Resource = "arn:aws:backup:us-west-2:123456789012:recovery-point:*", Condition = { StringEquals = { "aws:PrincipalAccount" = "$${aws:ResourceAccount}" } } },
+        { Sid = "ResourceDiscovery", Effect = "Allow", Action = ["tag:GetResources"], Resource = "*" },
+        { Sid = "KMSDescribe", Effect = "Allow", Action = ["kms:DescribeKey"], Resource = "*" },
+        { Sid = "KMSGrantsForAWSResources", Effect = "Allow", Action = ["kms:CreateGrant"], Resource = "*", Condition = { Bool = { "kms:GrantIsForAWSResource" = "true" } } },
+      ]
+    }
+    error_message = "the backup role's policy must be the homes' file system and vault, and AWS's account-wide grants"
   }
 }
 
@@ -224,5 +241,28 @@ run "no_backup_when_turned_off" {
   assert {
     condition     = length(aws_backup_plan.homes) == 0 && length(aws_backup_vault.homes) == 0 && length(aws_backup_selection.homes) == 0 && length(aws_iam_role.backup) == 0 && length(aws_iam_role_policy.backup) == 0
     error_message = "with backup off, no backup resource may be made"
+  }
+}
+
+# WITH A CUSTOMER-MANAGED KEY, THE BACKUP ROLE'S KMS GRANTS NAME IT ALONE.
+run "a_customer_key_narrows_the_backup_roles_kms" {
+  command = plan
+
+  module {
+    source = "./modules/homes-efs"
+  }
+
+  variables {
+    kms_key_arn = "arn:aws:kms:us-west-2:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab"
+  }
+
+  assert {
+    condition = length([
+      for s in jsondecode(aws_iam_role_policy.backup[0].policy).Statement : s if startswith(s.Sid, "KMS")
+      ]) == 2 && alltrue([
+      for s in jsondecode(aws_iam_role_policy.backup[0].policy).Statement :
+      s.Resource == "arn:aws:kms:us-west-2:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab" if startswith(s.Sid, "KMS")
+    ])
+    error_message = "with kms_key_arn, the backup role's KMS grants must name that key alone"
   }
 }
