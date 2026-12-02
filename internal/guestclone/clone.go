@@ -144,6 +144,19 @@ func Clone(ctx context.Context, req Request, checkout string, opts Options) Outc
 			return Outcome{State: Refused, Reason: Interrupted}
 		}
 
+		// THE ROOT'S REPOSITORY IS THE CLONE ONLY BY ITS REMOTE, the one URL a clone of the
+		// workspace's repository leaves and nothing more, as it was verified while staged: a
+		// repository made beside a clone that never finished is one the checkout holds, never
+		// the clone.
+		if got, err := r.output(ctx, checkout, "config", "--get", "remote.origin.url"); err != nil ||
+			got != opts.url(req.Repository) || strings.Contains(got, "@") {
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return Outcome{State: Refused, Reason: TimedOut}
+			}
+
+			return Outcome{State: Refused, Reason: NotEmpty}
+		}
+
 		out := r.cloned(ctx, checkout)
 		if out.State == Refused && errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			out.Reason = TimedOut
@@ -180,17 +193,22 @@ func Clone(ctx context.Context, req Request, checkout string, opts Options) Outc
 		// repository's: the staging directory stays beside it, marked as a move staged
 		// (a failed git clone empties what it did not make), so no later run reads the
 		// other repository as the clone.
+		// ONLY THE DIRECTORY THIS CLONE MADE IS MARKED OR REMOVED: one of the name that is not
+		// it is left as it is, and read as interrupted.
+		var now unix.Stat_t
+
+		err := unix.Fstatat(root, stagingName, &now, unix.AT_SYMLINK_NOFOLLOW)
+		ours := err == nil && now.Ino == made.Ino && devOf(&now) == devOf(&made)
+
 		if rootHoldsGit(root) {
-			markStaged(root, int(st.Uid), int(st.Gid))
+			if ours || errors.Is(err, unix.ENOENT) {
+				markStaged(root, int(st.Uid), int(st.Gid))
+			}
 
 			return Outcome{State: Refused, Reason: Interrupted}
 		}
 
-		// ONLY THE DIRECTORY THIS CLONE MADE IS REMOVED: one of the name that is not it is
-		// left, and read as interrupted.
-		var now unix.Stat_t
-		if err := unix.Fstatat(root, stagingName, &now, unix.AT_SYMLINK_NOFOLLOW); err != nil ||
-			now.Ino != made.Ino || devOf(&now) != devOf(&made) {
+		if !ours {
 			return Outcome{State: Refused, Reason: Interrupted}
 		}
 
@@ -610,13 +628,13 @@ func (r runner) cloned(ctx context.Context, checkout string) Outcome {
 
 	// AN EMPTY CLONE'S HEAD NAMES A BRANCH NOT YET BORN: one naming anything else (a tag,
 	// a ref outside refs/heads/), or nothing, is no clone of an empty repository.
-	if target, err := r.output(ctx, checkout, "symbolic-ref", "-q", "HEAD"); err != nil ||
+	if target, err := r.quietOutput(ctx, checkout, "symbolic-ref", "--no-recurse", "-q", "HEAD"); err != nil ||
 		!strings.HasPrefix(target, "refs/heads/") || len(target) == len("refs/heads/") ||
 		strings.ContainsAny(target, " \t\n") {
 		return Outcome{State: Refused, Reason: Failed}
 	}
 
-	if refs, err := r.output(ctx, checkout, "for-each-ref", "--count=1", "--format=%(refname)"); err == nil &&
+	if refs, err := r.quietOutput(ctx, checkout, "for-each-ref", "--count=1", "--format=%(refname)"); err == nil &&
 		refs == "" {
 		return Outcome{State: Cloned}
 	}
@@ -746,6 +764,33 @@ func (r runner) run(ctx context.Context, dir string, args ...string) ([]byte, er
 	err = cmd.Run()
 
 	return stderr.b.Bytes(), err
+}
+
+// quietOutput is output, refused when git wrote anything to its standard error: a ref
+// it skipped with a warning is a ref it did not list.
+func (r runner) quietOutput(ctx context.Context, dir string, args ...string) (string, error) {
+	home, done, err := r.home()
+	if err != nil {
+		return "", err
+	}
+	defer done()
+
+	var stdout, stderr boundedBuffer
+
+	cmd := r.command(ctx, home, args...)
+	cmd.Dir = dir
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+
+	if err := cmd.Run(); err != nil {
+		return "", err
+	}
+
+	if stderr.b.Len() > 0 {
+		return "", errors.New("guestclone: git warned")
+	}
+
+	return strings.TrimSpace(stdout.b.String()), nil
 }
 
 // output runs git with args in dir and answers its standard output, trimmed.

@@ -665,7 +665,8 @@ func TestAHeadNamingATagIsNoEmptyClone(t *testing.T) {
 }
 
 // THE PREFLIGHT REFUSES A CLASH ON ANY NAME BEFORE ANYTHING MOVES (#1150): not one rename
-// is made, whatever order the staging directory lists its names in. Not parallel: it
+// is made, the clash being the last ordinary name staging lists, so a check made name by
+// name as each is moved would have renamed the ones listed before it. Not parallel: it
 // replaces the package's rename.
 func TestThePreflightRefusesAnyClashBeforeAnythingMoves(t *testing.T) {
 	root := t.TempDir()
@@ -675,11 +676,33 @@ func TestThePreflightRefusesAnyClashBeforeAnythingMoves(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for name, body := range map[string]string{filepath.Join(staging, "a"): "clone", filepath.Join(staging, "m"): "clone",
-		filepath.Join(staging, "z"): "clone", filepath.Join(root, "m"): "the owner's"} {
-		if err := os.WriteFile(name, []byte(body), 0o600); err != nil {
+	for _, name := range []string{"a", "m", "z"} {
+		if err := os.WriteFile(filepath.Join(staging, name), []byte("clone"), 0o600); err != nil {
 			t.Fatal(err)
 		}
+	}
+
+	stagingFD, err := openDir(unix.AT_FDCWD, staging)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	listed, err := dirNames(stagingFD)
+	unix.Close(stagingFD)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	clash := ""
+	for _, name := range listed {
+		if name != ".git" {
+			clash = name
+		}
+	}
+
+	if err := os.WriteFile(filepath.Join(root, clash), []byte("the owner's"), 0o600); err != nil {
+		t.Fatal(err)
 	}
 
 	renamed := 0
@@ -698,7 +721,121 @@ func TestThePreflightRefusesAnyClashBeforeAnythingMoves(t *testing.T) {
 	defer unix.Close(fd)
 
 	if moved, err := moveIntoPlace(t.Context(), fd); err == nil || moved != 0 || renamed != 0 {
-		t.Fatalf("a move onto a name the checkout holds moved %d with %d renames (%v), want none asked", moved,
-			renamed, err)
+		t.Fatalf("a move onto %s, which the checkout holds, moved %d with %d renames (%v), want none asked", clash,
+			moved, renamed, err)
+	}
+}
+
+// A REPOSITORY BESIDE AN EMPTY STAGING DIRECTORY IS NEVER THE CLONE (#1150): the root's
+// repository is the clone only by its remote, the one URL cloned, so one made beside a
+// clone whose staging was emptied is a checkout that holds something.
+func TestARepositoryBesideAnEmptyStagingIsNeverTheClone(t *testing.T) {
+	t.Parallel()
+
+	s, _ := newGitServer(t)
+	dir := checkout(t)
+
+	if out, err := gitInit(t, dir); err != nil {
+		t.Fatalf("git init: %v\n%s", err, out)
+	}
+
+	if err := os.Mkdir(filepath.Join(dir, stagingName), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := Clone(t.Context(), Request{Repository: "acme/api"}, dir, s.options(t, tokenHelper)); got !=
+		(Outcome{State: Refused, Reason: NotEmpty}) {
+		t.Fatalf("a repository beside an empty staging directory = %+v, want refused not_empty", got)
+	}
+}
+
+// A STAGING DIRECTORY SWAPPED IN BESIDE A REPOSITORY MADE MEANWHILE IS NEVER MARKED (#1150):
+// only the directory the clone made is the clone's to mark; another of the name gains
+// nothing from the refusal. The swap and the repository are made while git fetches a branch
+// the repository has not, so the clone fails and the refusal meets both.
+func TestASwappedStagingBesideARepositoryIsNeverMarked(t *testing.T) {
+	t.Parallel()
+
+	s, _ := newGitServer(t)
+	dir := checkout(t)
+
+	var once sync.Once
+
+	hook := func() {
+		once.Do(func() {
+			if err := os.Rename(filepath.Join(dir, stagingName), filepath.Join(dir, "moved")); err != nil {
+				t.Error(err)
+			}
+
+			if err := os.Mkdir(filepath.Join(dir, stagingName), 0o700); err != nil {
+				t.Error(err)
+			}
+
+			if out, err := gitInit(t, dir); err != nil {
+				t.Errorf("git init: %v\n%s", err, out)
+			}
+		})
+	}
+	s.onRequest.Store(&hook)
+
+	if got := Clone(t.Context(), Request{Repository: "acme/api", Ref: "no-such-branch"}, dir,
+		s.options(t, tokenHelper)); got != (Outcome{State: Refused, Reason: Interrupted}) {
+		t.Fatalf("a refusal beside a repository over a staging directory swapped in = %+v, want refused interrupted", got)
+	}
+
+	if _, err := os.Stat(filepath.Join(dir, stagingName, ".git")); !os.IsNotExist(err) {
+		t.Fatalf("the swapped-in directory was marked as a staged move: %v", err)
+	}
+}
+
+// AN EMPTY CLONE'S HEAD NAMES ITS BRANCH ITSELF (#1150): a HEAD naming a symbolic tag that
+// names an unborn branch is no clone of an empty repository, nor is one beside a ref git
+// skipped as broken.
+func TestAnEmptyClonesHeadNamesItsBranchItself(t *testing.T) {
+	t.Parallel()
+
+	s, _ := newGitServer(t)
+
+	for name, spoil := range map[string]func(t *testing.T, gitDir string){
+		"a HEAD naming a symbolic tag": func(t *testing.T, gitDir string) {
+			t.Helper()
+
+			if err := os.MkdirAll(filepath.Join(gitDir, "refs", "tags"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := os.WriteFile(filepath.Join(gitDir, "refs", "tags", "t"), []byte("ref: refs/heads/main\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := os.WriteFile(filepath.Join(gitDir, "HEAD"), []byte("ref: refs/tags/t\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"a ref git skips as broken": func(t *testing.T, gitDir string) {
+			t.Helper()
+
+			if err := os.MkdirAll(filepath.Join(gitDir, "refs", "heads"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := os.WriteFile(filepath.Join(gitDir, "refs", "heads", "broken"), []byte("not a ref\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		dir := checkout(t)
+		opts := s.options(t, tokenHelper)
+
+		if got := Clone(t.Context(), Request{Repository: "acme/empty"}, dir, opts); got != (Outcome{State: Cloned}) {
+			t.Fatalf("%s: the empty repository's clone = %+v", name, got)
+		}
+
+		spoil(t, filepath.Join(dir, ".git"))
+
+		if got := Clone(t.Context(), Request{Repository: "acme/empty"}, dir, opts); got !=
+			(Outcome{State: Refused, Reason: Failed}) {
+			t.Errorf("%s: = %+v, want refused failed", name, got)
+		}
 	}
 }
