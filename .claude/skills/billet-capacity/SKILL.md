@@ -23,7 +23,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **`hold` holds one host for a shape that fits nowhere, and a waiter holds back only what could keep it waiting (#527).**
 - **Status separates ownership from phase.**
 - **A commitment made to a remote service cannot be revoked by a local timer.**
-- **An assignment billet cannot back yet is kept, and bought for ahead of the order before GitHub's pickup deadline (#950, ADR-045).**
+- **An assignment billet cannot back yet is kept, and bought for ahead of the order before GitHub's pickup deadline (#950, ADR-048).**
 - **A pool member GitHub cannot route work to is retired on GitHub's per-registration word, never on the aggregate.**
 - **A runtime prediction may choose a host and decides nothing else (#524).**
 - **A tier naming an architecture is placed only on nodes that reported it, and a node that reported none serves only tiers naming none (ADR-022).**
@@ -89,7 +89,9 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **A failed workspace start is answered nothing started only on the checkout's proof that no guest was ever given it (#976).**
 - **An application's browser session is a workspace compute of kind `browser_session`, admitted against its application's quotas in the transaction that records it, and ended only by its compute's proof; time only asks (#1022).**
 - **A browser context's one writer is its open persisting session, decided where a session is recorded; its save settles before its VMM is stopped, within its bound, and only a verified read-back makes a version READY (#1023).**
+- **A create's clone is recorded pending, asked of its first VMM's host, and settled once on the guest's word, which decides nothing (#1150).**
 - **A workspace's VMM is started with its repository token, given the next before the last expires, and loses it on GitHub's refusal or as soon as it is not its running workspace's current VMM (#1001).**
+- **A removal its owner asked without discard is carried out only by its node, once the guest, its checkout frozen, reports it saved, with the VMM paused while the freeze holds and stopped paused; anything else refuses it and the workspace runs on (#1039).**
 
 Measured facts for this area, dated: [references/measured-facts.md](references/measured-facts.md).
 

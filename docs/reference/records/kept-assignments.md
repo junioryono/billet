@@ -1,6 +1,6 @@
 # Keeping assignments, on replay
 
-What keeping a GitHub.com assignment and buying for it before its pickup deadline ([ADR-045](../decisions/adr-045-keep-an-assignment.md), #950) did to the reference deployment's own week, replayed through billet's real listener, allocator, placer and node over the simulated backend, with GitHub's pickup deadline modelled. Replayed on 2026-12-02 on the shared Linux test host.
+What keeping a GitHub.com assignment and buying for it before its pickup deadline ([ADR-048](../decisions/adr-048-keep-an-assignment.md), #950) did to the reference deployment's own week, replayed through billet's real listener, allocator, placer and node over the simulated backend, with GitHub's pickup deadline modelled. Replayed on 2026-12-02 on the shared Linux test host.
 
 ## How it was replayed
 

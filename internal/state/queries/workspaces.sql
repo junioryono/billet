@@ -8,17 +8,18 @@
 INSERT INTO workspaces
    (id, owner, organisation, repository, name, golden_id, volume, volume_holder, state,
     epoch, current_compute, forked_from, fork_view, branch, created_by, created_at, updated_at,
-    owner_id, organisation_id, repository_id, network)
+    owner_id, organisation_id, repository_id, network, ref, clone_state)
 VALUES (@id, @owner, @organisation, @repository, @name, @golden_id, @volume, @volume_holder,
         @state, 0, @current_compute, @forked_from, @fork_view, @branch, @created_by,
-        @created_at, @updated_at, @owner_id, @organisation_id, @repository_id, @network);
+        @created_at, @updated_at, @owner_id, @organisation_id, @repository_id, @network, @ref,
+        @clone_state);
 
 -- name: ReadWorkspace :one
 SELECT id, owner, organisation, repository, name, golden_id, volume, volume_holder, state,
        epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
        updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
-       secrets_refusal
+       secrets_refusal, request_guarded, removal_refusal, ref, clone_state, clone_refusal
   FROM workspaces WHERE id = @id;
 
 -- name: ListWorkspaces :many
@@ -28,7 +29,7 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
        epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
        updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
-       secrets_refusal
+       secrets_refusal, request_guarded, removal_refusal, ref, clone_state, clone_refusal
   FROM workspaces
  WHERE (CAST(@include_ended AS BIGINT) = 1 OR state NOT IN ('destroyed', 'failed'))
  ORDER BY created_at DESC, id
@@ -42,7 +43,7 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
        epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
        updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
-       secrets_refusal
+       secrets_refusal, request_guarded, removal_refusal, ref, clone_state, clone_refusal
   FROM workspaces
  WHERE owner_id = @owner_id AND owner_id > 0
    AND (CAST(@include_ended AS BIGINT) = 1 OR state NOT IN ('destroyed', 'failed'))
@@ -56,7 +57,7 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
        epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
        updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
-       secrets_refusal
+       secrets_refusal, request_guarded, removal_refusal, ref, clone_state, clone_refusal
   FROM workspaces
  WHERE state NOT IN ('destroyed', 'failed')
  ORDER BY created_at, id;
@@ -96,14 +97,34 @@ UPDATE workspaces SET token_refusal = @token_refusal
 UPDATE workspaces SET secrets_refusal = @secrets_refusal
  WHERE id = @id AND secrets_refusal <> @secrets_refusal;
 
+-- name: SetWorkspaceClone :execrows
+-- What became of a workspace's clone (#1150): its state and a refusal's closed reason
+-- code, as its guest said or its host showed. An observation, as a refusal is: it moves
+-- no epoch, it is written only when it changes, and only over a clone still pending, so
+-- an outcome once recorded is never rewritten by a later, staler answer.
+UPDATE workspaces SET clone_state = @clone_state, clone_refusal = @clone_refusal
+ WHERE id = @id AND clone_state = 'pending'
+   AND (clone_state <> @clone_state OR clone_refusal <> @clone_refusal);
+
 -- name: RequestWorkspace :execrows
 -- Record an explicit request that names a workspace. Only an open workspace with no
--- other request outstanding takes one; the same request again is the same act.
+-- other request outstanding takes one; the same request again is the same act. Whether
+-- a destroy is guarded (#1039) is written with it, and a removal's last refusal is
+-- forgotten when a removal is recorded again.
 UPDATE workspaces
    SET request = @request, requested_by = @requested_by, requested_at = @requested_at,
+       request_guarded = @request_guarded,
+       removal_refusal = CASE WHEN @request = 'destroy' THEN '' ELSE removal_refusal END,
        updated_at = @requested_at, epoch = epoch + 1
  WHERE id = @id AND state NOT IN ('destroyed', 'failed')
    AND (request = '' OR request = @request);
+
+-- name: SetWorkspaceRemovalRefusal :execrows
+-- Why a guarded removal was refused when it was carried out (#1039), a closed reason
+-- code. Written in the transaction that clears the request, whose own write moves the
+-- epoch.
+UPDATE workspaces SET removal_refusal = @removal_refusal
+ WHERE id = @id AND removal_refusal <> @removal_refusal;
 
 -- name: RecordWorkspaceActivity :execrows
 -- When a workspace was last seen doing something. An observation, which decides no
@@ -247,7 +268,8 @@ SELECT id, workspace_id, compute_id, node, store_id, snap, for_workspace, state,
 -- The hosts a workspace or a golden build may be placed on: in contact, taking
 -- work, and saying what they can do with workspaces.
 SELECT name, provider, site, total_vcpu, total_memory, wire_version, architectures,
-       runs_workspaces, builds_goldens, golden_store, suspends_workspaces, runs_browsers
+       runs_workspaces, builds_goldens, golden_store, suspends_workspaces, runs_browsers,
+       forks_workspaces
   FROM nodes
  WHERE live = 1 AND drained = 0
  ORDER BY name;
@@ -257,7 +279,8 @@ SELECT name, provider, site, total_vcpu, total_memory, wire_version, architectur
 -- own transaction, so a re-registration that says less is held to it at once.
 UPDATE nodes
    SET runs_workspaces = @runs_workspaces, builds_goldens = @builds_goldens,
-       golden_store = @golden_store, suspends_workspaces = @suspends_workspaces
+       golden_store = @golden_store, suspends_workspaces = @suspends_workspaces,
+       forks_workspaces = @forks_workspaces
  WHERE name = @name;
 
 -- name: UpsertNodeFingerprint :exec

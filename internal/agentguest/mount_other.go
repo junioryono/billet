@@ -18,3 +18,6 @@ func Mount(agentauth.Home, string, int, int) error { return errNotLinux }
 
 // Unmount refuses for the same reason.
 func Unmount(string) error { return errNotLinux }
+
+// makeAgentDirs refuses for the same reason.
+func makeAgentDirs(string, HomeOwner, bool) error { return errNotLinux }

@@ -23,6 +23,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **Untrusted work needs a real boundary and a network of its own, and each backend answers differently.**
 - **A guest's network policy is keyed by its interface and its own resolver socket, never by anything it wrote.**
 - **A workspace is reached only by a socket the node makes inside its namespace, to a preview port, and the host proves both refusals before the VMM starts (#510).**
+- **A workspace's checkout is read by git as its owner, never root, running nothing its repository configures, and only the node's provider may freeze it (#1039).**
 - **A guest reaches its storage network only by a mark its own rules set and the role's guard admits, and only a listed guest has one (#513).**
 - **A Bedrock role is assumed with an external id billet derives from the deployment and the owner, never one the caller chose (#513).**
 - **A registration proves who you are; only a command proves what you may do.**
@@ -48,9 +49,10 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **The metrics endpoint is loopback unless asked for, and the profiler is loopback only.**
 - **A flight-recorder snapshot is the service account's alone, and the recorder removes only names it writes.**
 - **An alert destination's address is a credential: the config names where to read it, and nothing billet writes quotes it or the destination's answer (#537).**
-- **A credential home's key and a model credential reach one guest's metadata and nowhere else, and only `Document` renders them (#513).**
-- **A repository token reaches one guest's metadata, one repository and an hour, and the guest's helper answers git for https://github.com alone (#512).**
+- **A credential home's key reaches one guest's root receiver alone, and only `Document` renders it; a model credential is a secret (#513).**
+- **A repository token reaches one guest's metadata, one repository and an hour, and the guest's helper answers git for https://github.com alone, a clone's too (#512, #1150).**
 - **A workspace's secrets reach one guest's receiver over vsock, never its metadata, a disk or a log, and only beside a token GitHub's proof minted (#1008).**
+- **An EFS home's credential is minted by the control plane for one owner's access point and an hour, reaches one node's memory and never its guest, and a file system without billet's deny-only policy is refused (#1176, #1177).**
 - **A 1Password service-account token is sealed under its scope's data key, opened only by a sync, and reaches only `op`'s environment (#1008).**
 - **A credential the node wire carries renders redacted everywhere but on the wire, and nothing logs a command whole (#1001).**
 - **What billet keeps at rest is sealed for its owner and row under a key the ledger never holds, and a key the ledger names is never answered by minting another (#1024).**
@@ -81,6 +83,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **Every credential renders `[redacted]`.**
 - **A shared read recovers its own panic, and backs off from it.**
 - **A preview is its owner's, on an origin of its own, and carries none of billet's credentials to its guest (ADR-040).**
+- **A preview's guarantee is where it is served, its stripping defence in depth, and a front end's breach is counted and said, never refused (ADR-045).**
 - **A terminal in a workspace is its owner's, proved again by GitHub's ids when it opens and at every recheck, and refused before its upgrade (ADR-040).**
 - **An application's sign-in is brokered only to the session that started it, and the edge sends no code of its own to itself or a preview (ADR-040).**
 - **A guest's preview URLs are origins alone, and its own.**
@@ -89,7 +92,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **The device grant is the command line's alone, behind a confirmation naming what asked.**
 - **MCP takes only a token minted for it, and the SDK decides nothing.**
 - **In-flight token grants are held apart from sessions.**
-- **A browser session's CDP is its application's, carries nothing of the request but the WebSocket key, and answers the client with the edge's own 101 (#1022).**
+- **A browser session's CDP is its application's and answers with the edge's own 101; a live view's token is its one credential, and the view ends with it, its key or its session (#1022).**
 - **An application's key is a hash, the API's alone, permits only its scopes and no person's route, and its revocation ends what it is running (#1025, ADR-044).**
 
 ### Root-owned evidence: [references/host-evidence.md](references/host-evidence.md)

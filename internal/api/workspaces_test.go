@@ -28,6 +28,8 @@ type fakeWorkspaces struct {
 	requests []string
 	resumes  int
 	ownerIDs []int64
+	// guards are whether each removal recorded was guarded.
+	guards []bool
 	// checkout is what every checkout holds, checkoutErr a read that fails, and
 	// checkouts how many were read.
 	checkout    api.Checkout
@@ -74,15 +76,20 @@ func (f *fakeWorkspaces) Get(_ context.Context, id string) (workspace.Workspace,
 	return ws, nil
 }
 
-func (f *fakeWorkspaces) Create(_ context.Context, o api.WorkspaceOwner, repo, name, golden string,
+func (f *fakeWorkspaces) Create(_ context.Context, o api.WorkspaceOwner, repo, name, golden, ref string,
 ) (workspace.Workspace, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.actErr != nil {
 		return workspace.Workspace{}, f.actErr
 	}
-	f.created = append(f.created, o.Login+" "+repo+" "+name+" "+golden)
-	ws := workspace.Workspace{ID: wsID(9), OwnerID: o.ID, Owner: o.Login, Repository: repo, Name: name,
+	created := o.Login + " " + repo + " " + name + " " + golden
+	if ref != "" {
+		created += " ref=" + ref
+	}
+	f.created = append(f.created, created)
+	ws := workspace.Workspace{ID: wsID(9), OwnerID: o.ID, Owner: o.Login, Repository: repo, Name: name, Ref: ref,
+		Clone: workspace.ClonePending,
 		State: workspace.StateCreating, Volume: "workspace-secret-volume", CurrentCompute: "c0ffee"}
 	f.rows[ws.ID] = ws
 
@@ -119,6 +126,26 @@ func (f *fakeWorkspaces) Request(_ context.Context, id string, req workspace.Req
 		return &api.Refusal{Status: http.StatusConflict, Code: api.CodeConflict, Message: "the workspace is over"}
 	}
 	ws.Request = req
+	f.rows[id] = ws
+
+	return nil
+}
+
+// Remove records a removal as a destroy request, and whether it was guarded.
+func (f *fakeWorkspaces) Remove(ctx context.Context, id, by string, guarded bool) error {
+	f.mu.Lock()
+	f.guards = append(f.guards, guarded)
+	f.mu.Unlock()
+
+	if err := f.Request(ctx, id, workspace.RequestDestroy, by); err != nil {
+		return err
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	ws := f.rows[id]
+	ws.RequestGuarded = guarded
 	f.rows[id] = ws
 
 	return nil
@@ -433,6 +460,98 @@ func TestARemovalWaitsOnTheCheckoutUnlessDiscarded(t *testing.T) {
 			}
 			if tc.discard && ws.checkouts != 0 {
 				t.Errorf("a discarding removal read the checkout %d times", ws.checkouts)
+			}
+		})
+	}
+}
+
+// A REMOVAL WITHOUT DISCARD IS RECORDED GUARDED (#1039): carried out only on a second,
+// frozen report. Discard records it unguarded, and lifts the guard of one asked before
+// and not yet under way; one asked again without discard records nothing.
+func TestARemovalWithoutDiscardIsRecordedGuarded(t *testing.T) {
+	t.Parallel()
+
+	ws := backend()
+	a := workspacesAPI(t, ws)
+	target := "/api/v1/workspaces/" + wsID(1)
+
+	remove := func(query string) api.WorkspaceResponse {
+		code, raw := send(t, a, person(t, ""), http.MethodDelete, "/api/v1/workspaces/{id}", target+query, "")
+		if code != http.StatusAccepted {
+			t.Fatalf("a removal%s answered %d: %s", query, code, raw)
+		}
+
+		var answered api.WorkspaceResponse
+		if err := json.Unmarshal(raw, &answered); err != nil {
+			t.Fatalf("decode the removal's answer: %v", err)
+		}
+
+		return answered
+	}
+
+	// THE ANSWER SAYS WHAT WAS RECORDED, so the command line says whether it may yet be
+	// refused.
+	if answered := remove(""); !answered.RemovalGuarded {
+		t.Fatalf("a guarded removal answered %+v, want it said guarded", answered)
+	}
+
+	if len(ws.guards) != 1 || !ws.guards[0] {
+		t.Fatalf("a removal without discard recorded guards %v, want one guarded", ws.guards)
+	}
+
+	remove("")
+
+	if len(ws.guards) != 1 {
+		t.Fatalf("a removal without discard asked again recorded %v, want nothing more", ws.guards)
+	}
+
+	if answered := remove("?discard=true"); answered.RemovalGuarded {
+		t.Fatalf("discard over a guarded removal answered %+v, want it said unguarded", answered)
+	}
+
+	if len(ws.guards) != 2 || ws.guards[1] {
+		t.Fatalf("discard over a guarded removal recorded %v, want it lifted", ws.guards)
+	}
+
+	remove("?discard=true")
+
+	if len(ws.guards) != 2 {
+		t.Fatalf("discard over an unguarded removal recorded %v, want nothing more", ws.guards)
+	}
+}
+
+// WHAT THE GUEST COUNTED AND DID NOT NAME is counted in the refusal, and why a checkout
+// could not be read is said in billet's words when the backend says it.
+func TestARefusalCountsWhatTheGuestCountedAndSaysWhyItCouldNotRead(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		checkout api.Checkout
+		err      error
+		status   int
+		says     string
+	}{
+		"named and counted": {checkout: api.Checkout{Uncommitted: []string{"a.go"}, UncommittedMore: 40},
+			status: http.StatusConflict, says: "and 40 more"},
+		"counted alone": {checkout: api.Checkout{UnpushedMore: 3}, status: http.StatusConflict,
+			says: "commits not on the remote: 3, not named"},
+		"why": {err: &api.CheckoutUnread{Why: "its guest is still starting"}, status: http.StatusServiceUnavailable,
+			says: "could not be read (its guest is still starting)"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			ws := backend()
+			ws.checkout, ws.checkoutErr = tc.checkout, tc.err
+
+			code, raw := send(t, workspacesAPI(t, ws), person(t, ""), http.MethodDelete, "/api/v1/workspaces/{id}",
+				"/api/v1/workspaces/"+wsID(1), "")
+			if code != tc.status || !strings.Contains(string(raw), tc.says) {
+				t.Fatalf("answered %d, want %d saying %q: %s", code, tc.status, tc.says, raw)
+			}
+
+			if len(ws.requests) != 0 {
+				t.Fatalf("a refused removal recorded %v", ws.requests)
 			}
 		})
 	}

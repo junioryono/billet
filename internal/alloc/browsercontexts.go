@@ -44,6 +44,10 @@ var (
 	ErrContextVersionRefused = errors.New("alloc: the browser context version is refused")
 )
 
+// errReadyNotItsOwn is a ready pointer naming a version that is not its context's own READY
+// one: a ledger not as billet wrote it, could-not-tell to a read.
+var errReadyNotItsOwn = errors.New("alloc: a ready pointer that is not its context's own READY version")
+
 // ContextNotReady is ErrContextNotReady with how long its save may still take, at
 // least a second and at most thirty, which the API answers as Retry-After.
 type ContextNotReady struct{ RetryAfter time.Duration }
@@ -186,6 +190,22 @@ type BrowserContextView struct {
 // BrowserContext reads one context and what its status is made of. A deleted context
 // is ErrBrowserContextNotFound.
 func (a *Allocator) BrowserContext(ctx context.Context, id string) (BrowserContextView, error) {
+	return a.browserContext(ctx, "", id)
+}
+
+// BrowserContextOf reads one of an application's contexts. ANOTHER APPLICATION'S IS NONE,
+// told before anything else of it is read, so no fault reading what it holds answers
+// differently from a context that does not exist.
+func (a *Allocator) BrowserContextOf(ctx context.Context, applicationID, id string) (BrowserContextView, error) {
+	if !edgeSessionID.MatchString(applicationID) {
+		return BrowserContextView{}, ErrBrowserContextNotFound
+	}
+
+	return a.browserContext(ctx, applicationID, id)
+}
+
+// browserContext reads context id, and only of applicationID when it is not empty.
+func (a *Allocator) browserContext(ctx context.Context, applicationID, id string) (BrowserContextView, error) {
 	if !edgeSessionID.MatchString(id) {
 		return BrowserContextView{}, ErrBrowserContextNotFound
 	}
@@ -205,7 +225,7 @@ func (a *Allocator) BrowserContext(ctx context.Context, id string) (BrowserConte
 		}
 
 		c := contextFrom(&row)
-		if !c.Stands() {
+		if !c.Stands() || (applicationID != "" && c.ApplicationID != applicationID) {
 			return ErrBrowserContextNotFound
 		}
 
@@ -276,11 +296,24 @@ func contextViewTx(ctx context.Context, q state.ReadOps, c browser.Context) (Bro
 
 	if c.ReadyVersion != "" {
 		ready, err := q.ReadBrowserContextVersion(ctx, c.ReadyVersion)
-		if err != nil {
+
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			// A POINTER TO NO VERSION AT ALL is as wrong as one to another's.
+			return out, fmt.Errorf("%w: browser context %s's ready version %s is not kept", errReadyNotItsOwn,
+				c.ID, c.ReadyVersion)
+		case err != nil:
 			return out, fmt.Errorf("alloc: read browser context %s's ready version: %w", c.ID, err)
 		}
 
 		v := versionFrom(&ready)
+		// A READY POINTER IS ITS CONTEXT'S OWN READY VERSION, or the ledger is not what billet
+		// wrote: never one that would restore another context's profile.
+		if v.ContextID != c.ID || v.State != browser.VersionReady {
+			return out, fmt.Errorf("%w: browser context %s's ready version %s is %s of context %s", errReadyNotItsOwn,
+				c.ID, v.ID, v.State, v.ContextID)
+		}
+
 		out.Ready = &v
 	}
 
@@ -431,25 +464,49 @@ const browserContextsDomain = "browser-contexts"
 // again, whatever copy of its objects survives. Its objects are removed afterwards, as
 // housekeeping. A context a persisting session holds is ErrContextLocked.
 func (a *Allocator) DeleteBrowserContext(ctx context.Context, id, by string) error {
+	_, err := a.deleteBrowserContext(ctx, "", id, by)
+
+	return err
+}
+
+// DeleteBrowserContextOf deletes one of an application's contexts, as DeleteBrowserContext
+// does, and answers it as it stood when it was deleted, with the deletion's time. Another
+// application's context is ErrBrowserContextNotFound, told in the transaction that deletes.
+func (a *Allocator) DeleteBrowserContextOf(ctx context.Context, applicationID, id, by string) (
+	BrowserContextView, error,
+) {
+	if !edgeSessionID.MatchString(applicationID) {
+		return BrowserContextView{}, ErrBrowserContextNotFound
+	}
+
+	return a.deleteBrowserContext(ctx, applicationID, id, by)
+}
+
+// deleteBrowserContext deletes context id, and only of applicationID when it is not empty.
+func (a *Allocator) deleteBrowserContext(ctx context.Context, applicationID, id, by string) (
+	BrowserContextView, error,
+) {
 	if !edgeSessionID.MatchString(id) {
-		return ErrBrowserContextNotFound
+		return BrowserContextView{}, ErrBrowserContextNotFound
 	}
 
 	if strings.TrimSpace(by) == "" {
-		return fmt.Errorf("%w: a deletion names who asked", ErrBrowserContextRefused)
+		return BrowserContextView{}, fmt.Errorf("%w: a deletion names who asked", ErrBrowserContextRefused)
 	}
 
-	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+	var out BrowserContextView
+
+	err := a.db.Tx(ctx, func(tx *sql.Tx) error {
 		q := state.WriteQueries(tx)
 
-		c, err := q.ReadBrowserContext(ctx, id)
+		row, err := q.ReadBrowserContext(ctx, id)
 
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
 			return ErrBrowserContextNotFound
 		case err != nil:
 			return fmt.Errorf("alloc: read browser context %s: %w", id, err)
-		case c.DeletedAt != "":
+		case row.DeletedAt != "", applicationID != "" && row.ApplicationID != applicationID:
 			return ErrBrowserContextNotFound
 		}
 
@@ -462,8 +519,26 @@ func (a *Allocator) DeleteBrowserContext(ctx context.Context, id, by string) err
 			return ErrContextLocked
 		}
 
+		// THE CONTEXT AS IT STOOD, read where it is deleted, so nothing saved between a
+		// read and the deletion is answered otherwise.
+		out, err = contextViewTx(ctx, q, contextFrom(&row))
+		if errors.Is(err, errReadyNotItsOwn) {
+			// A DELETION OF A CONTEXT WHOSE READY POINTER IS NOT ITS OWN still goes ahead: its key
+			// is shredded, and its answer names no ready version.
+			c := contextFrom(&row)
+			c.ReadyVersion = ""
+			out, err = contextViewTx(ctx, q, c)
+		}
+
+		if err != nil {
+			return err
+		}
+
+		at := ts(a.now())
+		out.Context.DeletedAt = parseStamp(at)
+
 		if _, err := q.MarkBrowserContextDeleted(ctx, ledgerdb.MarkBrowserContextDeletedParams{
-			DeletedAt: ts(a.now()), DeletedBy: by, ID: id,
+			DeletedAt: at, DeletedBy: by, ID: id,
 		}); err != nil {
 			return fmt.Errorf("alloc: record browser context %s's deletion: %w", id, err)
 		}
@@ -483,6 +558,8 @@ func (a *Allocator) DeleteBrowserContext(ctx context.Context, id, by string) err
 		return a.recordSealingEventTx(ctx, q, SealingEvent{Kind: SealingEventShred, Domain: browserContextsDomain,
 			Owner: id, Actor: by, Detail: detail})
 	})
+
+	return out, err
 }
 
 // deleteApplicationContextsTx deletes every standing context of a removed application
@@ -544,21 +621,34 @@ func admitContextSessionTx(ctx context.Context, q state.WriteOps, req BrowserSes
 		return row.ReadyVersion, nil
 	}
 
-	writer, held, err := contextWriterTx(ctx, q, req.ContextID)
-	if err != nil {
+	if err := writerAdmitsTx(ctx, q, req.ContextID, req.SaveTimeout, now); err != nil {
 		return "", err
+	}
+
+	return row.ReadyVersion, nil
+}
+
+// writerAdmitsTx is whether context contextID's writer admits another persisting session:
+// none with no writer, ErrContextLocked while it runs, and a ContextNotReady naming the
+// wait while its save is in flight.
+func writerAdmitsTx(ctx context.Context, q state.ReadOps, contextID string, saveTimeout time.Duration,
+	now time.Time,
+) error {
+	writer, held, err := contextWriterTx(ctx, q, contextID)
+	if err != nil {
+		return err
 	}
 
 	switch {
 	case !held:
-		return row.ReadyVersion, nil
+		return nil
 	case !writer.Releasing:
-		return "", ErrContextLocked
+		return ErrContextLocked
 	}
 
 	// A SAVE IN FLIGHT: how long it may still take, from its own bound when it has begun
 	// and from its release otherwise.
-	saveBy := writer.RequestedAt.Add(req.SaveTimeout)
+	saveBy := writer.RequestedAt.Add(saveTimeout)
 
 	version, err := q.ReadBrowserContextVersionOfSession(ctx, writer.SessionID)
 
@@ -566,10 +656,38 @@ func admitContextSessionTx(ctx context.Context, q state.WriteOps, req BrowserSes
 	case err == nil:
 		saveBy = parseStamp(version.SaveBy)
 	case !errors.Is(err, sql.ErrNoRows):
-		return "", fmt.Errorf("alloc: read session %s's version: %w", writer.SessionID, err)
+		return fmt.Errorf("alloc: read session %s's version: %w", writer.SessionID, err)
 	}
 
-	return "", &ContextNotReady{RetryAfter: min(max(saveBy.Sub(now), minRetryAfter), maxRetryAfter)}
+	return &ContextNotReady{RetryAfter: min(max(saveBy.Sub(now), minRetryAfter), maxRetryAfter)}
+}
+
+// ContextWriterAdmits is whether one of an application's contexts admits another persisting
+// session now, as the transaction that records one decides it: read alone, so a start
+// says why before it chooses a golden, and decided again where a session is recorded.
+func (a *Allocator) ContextWriterAdmits(ctx context.Context, applicationID, contextID string,
+	saveTimeout time.Duration,
+) error {
+	if !edgeSessionID.MatchString(applicationID) || !edgeSessionID.MatchString(contextID) {
+		return ErrBrowserContextNotFound
+	}
+
+	return a.db.View(ctx, func(tx querier) error {
+		q := state.ReadQueries(tx)
+
+		row, err := q.ReadBrowserContext(ctx, contextID)
+
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			return ErrBrowserContextNotFound
+		case err != nil:
+			return fmt.Errorf("alloc: read browser context %s: %w", contextID, err)
+		case row.DeletedAt != "", row.ApplicationID != applicationID:
+			return ErrBrowserContextNotFound
+		}
+
+		return writerAdmitsTx(ctx, q, contextID, saveTimeout, a.now())
+	})
 }
 
 // pinHeldTx refuses a session that does not keep its context's pin: on the pinned golden
@@ -780,10 +898,21 @@ func (a *Allocator) MarkContextVersionReady(ctx context.Context, versionID strin
 		}
 
 		if c.ReadyVersion != "" {
-			if _, err := q.SupersedeBrowserContextVersion(ctx, ledgerdb.SupersedeBrowserContextVersionParams{
-				SettledAt: now, ID: c.ReadyVersion,
-			}); err != nil {
+			n, err := q.SupersedeBrowserContextVersion(ctx, ledgerdb.SupersedeBrowserContextVersionParams{
+				SettledAt: now, ID: c.ReadyVersion, ContextID: c.ID,
+			})
+			if err != nil {
 				return fmt.Errorf("alloc: supersede version %s: %w", c.ReadyVersion, err)
+			}
+
+			// THE READY VERSION IT REPLACES IS ITS CONTEXT'S OWN, or the ledger is not what billet
+			// wrote: never another context's retired by this save, which fails at once, as a
+			// refusal does, rather than being asked again until its bound.
+			if n != 1 {
+				why := "its context's ready version is not its own READY version"
+				refused = fmt.Errorf("%w: %s", ErrContextVersionRefused, why)
+
+				return a.failVersionTx(ctx, q, versionID, why)
 			}
 		}
 
@@ -920,7 +1049,7 @@ func lostSaveTx(ctx context.Context, q state.WriteOps, sessionID, reason string)
 		return err
 	}
 
-	s.Detail = "released without its save: " + reason
+	s.Detail = browser.SaveLostDetail + reason
 
 	return setSessionTx(ctx, q, s)
 }
@@ -952,21 +1081,72 @@ func (a *Allocator) ReleasedWithoutSave(ctx context.Context, sessionID, reason s
 	})
 }
 
-// failSaveOfSessionTx settles a persisting session's save failed when its compute was
-// proved gone before the save was kept, in the transaction that recorded the proof.
-func (a *Allocator) failSaveOfSessionTx(ctx context.Context, q state.WriteOps, sessionID string) (bool, error) {
-	n, err := q.FailSavingVersionOfSession(ctx, ledgerdb.FailSavingVersionOfSessionParams{
-		Reason: saveLostWithCompute, SettledAt: ts(a.now()), SessionID: sessionID,
-	})
-	if err != nil {
-		return false, fmt.Errorf("alloc: fail session %s's save: %w", sessionID, err)
+// failSaveOfSessionTx settles a persisting session's save in flight failed, for why, in the
+// transaction that recorded its compute's proof.
+func (a *Allocator) failSaveOfSessionTx(ctx context.Context, q state.WriteOps, sessionID, why string) error {
+	if _, err := q.FailSavingVersionOfSession(ctx, ledgerdb.FailSavingVersionOfSessionParams{
+		Reason: why, SettledAt: ts(a.now()), SessionID: sessionID,
+	}); err != nil {
+		return fmt.Errorf("alloc: fail session %s's save: %w", sessionID, err)
 	}
 
-	return n > 0, nil
+	return nil
 }
 
-// saveLostWithCompute is why a save fails whose compute was proved gone before it was kept.
-const saveLostWithCompute = "its session's compute ended before its save was kept"
+// endPersistingTx settles a persisting session whose compute was proved gone: a save it
+// kept in its own context stands, and anything else is lost, whether its save had begun or
+// not, or its context was deleted under it. A LOSS ENDS ITS PERSISTING and, on a session
+// that ran, says so, and why; one that never started had no profile to lose. The save in
+// flight fails with the same reason the session gives.
+func (a *Allocator) endPersistingTx(ctx context.Context, q state.WriteOps, s *browser.Session) error {
+	// A CONTEXT DELETED UNDER IT keeps nothing it saved, as the controller says when it
+	// finds the context gone: the same loss, and the same reason.
+	why := saveLostWithCompute
+
+	c, err := q.ReadBrowserContext(ctx, s.ContextID)
+
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		why = saveLostWithContext
+	case err != nil:
+		return fmt.Errorf("alloc: read session %s's context: %w", s.ID, err)
+	case c.DeletedAt != "":
+		why = saveLostWithContext
+	}
+
+	if err := a.failSaveOfSessionTx(ctx, q, s.ID, why); err != nil {
+		return err
+	}
+
+	v, err := q.ReadBrowserContextVersionOfSession(ctx, s.ID)
+
+	switch {
+	case err == nil && v.ContextID == s.ContextID && (browser.VersionState(v.State) == browser.VersionReady ||
+		browser.VersionState(v.State) == browser.VersionSuperseded):
+		return nil
+	case err != nil && !errors.Is(err, sql.ErrNoRows):
+		return fmt.Errorf("alloc: read session %s's version: %w", s.ID, err)
+	}
+
+	if _, err := q.EndBrowserSessionPersist(ctx, s.ID); err != nil {
+		return fmt.Errorf("alloc: end session %s's persisting: %w", s.ID, err)
+	}
+
+	s.Persist = false
+
+	if s.Detail == "" && !s.StartedAt.IsZero() {
+		s.Detail = browser.SaveLostDetail + why
+	}
+
+	return nil
+}
+
+// saveLostWithCompute is why a save fails whose compute was proved gone before it was kept,
+// and saveLostWithContext why one fails whose context was deleted under it.
+const (
+	saveLostWithCompute = "its session's compute ended before its save was kept"
+	saveLostWithContext = "its context was deleted"
+)
 
 // ContextBlob is a version whose object nothing needs.
 type ContextBlob struct{ VersionID, ObjectKey, Store string }

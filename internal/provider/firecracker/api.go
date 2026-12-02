@@ -75,6 +75,14 @@ func newVMMAPIAs(socket string, uid int) *vmmAPI {
 // be, the microVM's own VMM. It is never "the VMM is gone": something is listening.
 var errVMMPeer = errors.New("the VMM socket is not answered by the microVM's VMM")
 
+// errVMMRefused is a request the VMM answered with a refusal: it was handled, and did
+// nothing. Any other failure of a request leaves whether it was handled unknown.
+var errVMMRefused = errors.New("the VMM refused the request")
+
+// errVMMFailed is a request the VMM answered with a failure of its own: what it did of it
+// is unknown.
+var errVMMFailed = errors.New("the VMM failed the request")
+
 func newVMMAPIDialing(socket string, check func(net.Conn) error) *vmmAPI {
 	var d net.Dialer
 
@@ -224,7 +232,14 @@ func (a *vmmAPI) call(ctx context.Context, method, path string, body, out any) e
 	}
 
 	if resp.StatusCode >= http.StatusBadRequest {
-		return fmt.Errorf("firecracker: %s %s: %s: %s", method, path, resp.Status,
+		// A 4xx IS THE REQUEST REFUSED; a 5xx is the VMM failing part way, which may have
+		// done some of it.
+		refusal := errVMMFailed
+		if resp.StatusCode < http.StatusInternalServerError {
+			refusal = errVMMRefused
+		}
+
+		return fmt.Errorf("firecracker: %s %s: %w: %s: %s", method, path, refusal, resp.Status,
 			faultMessage(answer))
 	}
 

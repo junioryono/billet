@@ -13,7 +13,7 @@ import (
 )
 
 // KeptSet is the scale set kept assignments are keyed by: its target's GitHub path and
-// its GitHub id there (migration 103). An assignment is the scale set's, and a tier can
+// its GitHub id there (migration 108). An assignment is the scale set's, and a tier can
 // come to answer to another one.
 type KeptSet struct {
 	Target     string
@@ -21,7 +21,7 @@ type KeptSet struct {
 }
 
 // KeptAssignment is a job GitHub.com assigned to a scale set that billet has
-// acknowledged and no runner has started yet (migration 103, #950). billet owes it a
+// acknowledged and no runner has started yet (migration 108, #950). billet owes it a
 // runner: GitHub hands a direct assignment over with no acquisition and no way to give
 // it back, cancels it after five minutes if no runner took it, and assigns it again
 // under a new job id.

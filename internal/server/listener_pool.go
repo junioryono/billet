@@ -337,7 +337,7 @@ func (l *Listener) buyPoolMember(ctx context.Context, admission alloc.TierAdmiss
 // buyKeptOutOfTurn buys one pool member past the waiters in past, which the order
 // refused this tier for, when a kept assignment no runner of this tier will take has
 // waited KeptAssignmentUrgency: GitHub cancels it at five minutes however soon room
-// frees, and a runner must register well before then to be given it (ADR-045).
+// frees, and a runner must register well before then to be given it (ADR-048).
 // Otherwise, or when the allocator has no room either, it records why nothing was
 // bought.
 //

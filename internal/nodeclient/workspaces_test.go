@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/nodeapi"
 )
 
@@ -149,11 +150,13 @@ func TestABegunWorkspaceStartRunsUnderTheLaunchContext(t *testing.T) {
 		nodeapi.CommandWorkspaceSuspend: "launch",
 		nodeapi.CommandWorkspaceDestroy: "poll",
 		nodeapi.CommandWorkspaceFind:    "poll",
+		// A REMOVAL ON A SAVED CHECKOUT is a destroy, and runs where a destroy runs.
+		nodeapi.CommandWorkspaceDestroySaved: "poll",
 	} {
 		compute := &workspaceCompute{}
 		cmd := nodeapi.Command{ID: "c1", Kind: kind, Workspace: &nodeapi.WorkspaceCommand{Compute: strings.Repeat("a", 32)}}
 
-		executePolled(poll, launch, nil, compute, cmd, false, time.Second, nodeapi.VersionWorkspaces)
+		executePolled(poll, launch, nil, compute, cmd, false, time.Second, nodeapi.Version)
 
 		if len(compute.ctxs) != 1 {
 			t.Fatalf("%s reached the runtime %d times, want once", kind, len(compute.ctxs))
@@ -162,6 +165,80 @@ func TestABegunWorkspaceStartRunsUnderTheLaunchContext(t *testing.T) {
 		if got := compute.ctxs[0].Value(contextName{}); got != want {
 			t.Fatalf("%s ran under the %v context, want the %s context", kind, got, want)
 		}
+	}
+}
+
+// A HOME AND AN AGENT'S START ARE TAKEN ONLY ON THE WIRE THAT CARRIES THEM (#513): each
+// field from a pairing below VersionHomes is refused by name and never reaches the
+// runtime, and at it each does; a destroy naming a home is taken at either, since the
+// node lets go of what its own record names.
+func TestAHomeAndAnAgentsStartAreTakenOnlyOnTheirWire(t *testing.T) {
+	t.Parallel()
+
+	compute := strings.Repeat("a", 32)
+	home := &nodeapi.HomeDelivery{Backend: config.HomesCephFS, Owner: nodeapi.HomeOwner{Org: 42, User: 7}}
+
+	for label, c := range map[string]struct {
+		cmd       nodeapi.Command
+		olderTook bool
+	}{
+		"a home": {cmd: nodeapi.Command{Kind: nodeapi.CommandWorkspaceLaunch, Workspace: &nodeapi.WorkspaceCommand{
+			Compute: compute, Deliveries: nodeapi.WorkspaceDeliveries{{Kind: nodeapi.DeliveryHome, Home: home}}}}},
+		"a name": {cmd: nodeapi.Command{Kind: nodeapi.CommandWorkspaceLaunch,
+			Workspace: &nodeapi.WorkspaceCommand{Compute: compute, Name: "feature-x"}}},
+		"a conversation": {cmd: nodeapi.Command{Kind: nodeapi.CommandWorkspaceLaunch,
+			Workspace: &nodeapi.WorkspaceCommand{Compute: compute,
+				AgentConversation: "550e8400-e29b-41d4-a716-446655440000"}}},
+		"a resume": {cmd: nodeapi.Command{Kind: nodeapi.CommandWorkspaceLaunch,
+			Workspace: &nodeapi.WorkspaceCommand{Compute: compute, AgentResume: true}}},
+		"a destroy's home": {cmd: nodeapi.Command{Kind: nodeapi.CommandWorkspaceDestroy,
+			Workspace: &nodeapi.WorkspaceCommand{Compute: compute, Home: home}}, olderTook: true},
+	} {
+		c.cmd.ID = "h1"
+
+		older := &workspaceCompute{}
+		res := execute(t.Context(), older, c.cmd, false, nodeapi.VersionHomes-1)
+
+		if took := len(older.asked) == 1; took != c.olderTook {
+			t.Errorf("%s on wire %d reached the runtime: %v, want %v (%+v)", label, nodeapi.VersionHomes-1, took,
+				c.olderTook, res)
+		}
+
+		if !c.olderTook && (res.OK || !strings.Contains(res.Error, fmt.Sprintf("needs protocol %d", nodeapi.VersionHomes))) {
+			t.Errorf("%s on wire %d answered %+v, want refused by its protocol", label, nodeapi.VersionHomes-1, res)
+		}
+
+		current := &workspaceCompute{}
+		execute(t.Context(), current, c.cmd, false, nodeapi.VersionHomes)
+
+		if len(current.asked) != 1 {
+			t.Errorf("%s on wire %d did not reach the runtime", label, nodeapi.VersionHomes)
+		}
+	}
+}
+
+// A REMOVAL ON A SAVED CHECKOUT IS CARRIED OUT ONLY ON THE WIRE THAT CARRIES IT (#1039):
+// from a pairing below VersionWorkspaceCheckout it is refused by name and never reaches the
+// runtime, and at it, it does.
+func TestARemovalOnASavedCheckoutGoesOnlyOnTheWireThatCarriesIt(t *testing.T) {
+	t.Parallel()
+
+	remove := nodeapi.Command{ID: "r1", Kind: nodeapi.CommandWorkspaceDestroySaved,
+		Workspace: &nodeapi.WorkspaceCommand{Compute: strings.Repeat("a", 32)}}
+
+	older := &workspaceCompute{}
+	if res := execute(t.Context(), older, remove, false, nodeapi.VersionWorkspaceCheckout-1); res.OK ||
+		!strings.Contains(res.Error, fmt.Sprintf("needs protocol %d", nodeapi.VersionWorkspaceCheckout)) ||
+		len(older.asked) != 0 {
+		t.Errorf("on wire %d a removal answered %+v after asking the runtime %v",
+			nodeapi.VersionWorkspaceCheckout-1, res, older.asked)
+	}
+
+	current := &workspaceCompute{}
+	if res := execute(t.Context(), current, remove, false, nodeapi.VersionWorkspaceCheckout); !res.OK ||
+		len(current.asked) != 1 {
+		t.Errorf("on wire %d a removal answered %+v after asking the runtime %v",
+			nodeapi.VersionWorkspaceCheckout, res, current.asked)
 	}
 }
 

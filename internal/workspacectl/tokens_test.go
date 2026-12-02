@@ -449,3 +449,23 @@ func TestEveryValueIsScrubbedWhole(t *testing.T) {
 		}
 	}
 }
+
+// A HOME IS RENEWED UNDER A REMOVAL ITS OWNER ASKED WITHOUT DISCARD, which may leave the
+// workspace running, as its repository tokens are; a suspend or a destroy stops it.
+func TestAGuardedRemovalKeepsAHomeRenewed(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		ws   workspace.Workspace
+		want bool
+	}{
+		"nothing asked":     {workspace.Workspace{}, false},
+		"a suspend":         {workspace.Workspace{Request: workspace.RequestSuspend}, true},
+		"a destroy":         {workspace.Workspace{Request: workspace.RequestDestroy}, true},
+		"a guarded removal": {workspace.Workspace{Request: workspace.RequestDestroy, RequestGuarded: true}, false},
+	} {
+		if got := aboutToStop(tc.ws); got != tc.want {
+			t.Errorf("%s: aboutToStop = %v, want %v", name, got, tc.want)
+		}
+	}
+}

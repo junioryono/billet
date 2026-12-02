@@ -227,7 +227,9 @@ const componentsFile = "/etc/billet-image-components"
 // what a path alone cannot prove.
 var componentPaths = map[string][]string{
 	"android-sdk": {"d /usr/local/lib/android/sdk", "x /usr/local/lib/android/sdk/cmdline-tools/latest/bin/sdkmanager"},
+	"claude-code": {"x /usr/local/bin/claude"},
 	"codeql":      {"d /opt/hostedtoolcache/CodeQL"},
+	"codex":       {"x /usr/local/bin/codex"},
 	"firefox":     {"x /usr/bin/firefox", "d /usr/local/share/gecko_driver", "x /usr/bin/geckodriver"},
 	"google-chrome": {"x /usr/bin/google-chrome", "d /opt/google/chrome",
 		"d /usr/local/share/chromedriver-linux64", "x /usr/bin/chromedriver",
@@ -245,8 +247,10 @@ var (
 	componentVariables = map[string][]string{
 		"android-sdk": {"ANDROID_HOME=/usr/local/lib/android/sdk",
 			"ANDROID_SDK_ROOT=/usr/local/lib/android/sdk"},
-		"codeql":  nil,
-		"firefox": {"GECKOWEBDRIVER=/usr/local/share/gecko_driver"},
+		"claude-code": nil,
+		"codeql":      nil,
+		"codex":       nil,
+		"firefox":     {"GECKOWEBDRIVER=/usr/local/share/gecko_driver"},
 		"google-chrome": {"CHROME_BIN=/usr/bin/google-chrome",
 			"CHROMEWEBDRIVER=/usr/local/share/chromedriver-linux64"},
 		"microsoft-edge": {"EDGEWEBDRIVER=/usr/local/share/edge_driver"},
@@ -256,7 +260,9 @@ var (
 			"ANDROID_NDK_HOME=/usr/local/lib/android/sdk/ndk/",
 			"ANDROID_NDK_ROOT=/usr/local/lib/android/sdk/ndk/",
 			"ANDROID_NDK_LATEST_HOME=/usr/local/lib/android/sdk/ndk/"},
+		"claude-code":    nil,
 		"codeql":         nil,
+		"codex":          nil,
 		"firefox":        nil,
 		"google-chrome":  nil,
 		"microsoft-edge": nil,

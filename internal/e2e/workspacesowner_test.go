@@ -229,42 +229,7 @@ func TestAWorkspaceIsCreatedListedAndRemovedFromTheCLIAndMCP(t *testing.T) {
 	buildGolden(t, o.stack)
 	before := usedVCPU(t, o.stack)
 
-	b := o.browser(t)
-	status, session := b.signIn()
-	if status != http.StatusSeeOther || session == nil {
-		t.Fatalf("octocat's sign-in: %d", status)
-	}
-
-	// THE CLI SIGNS IN THROUGH THE BROWSER: it prints the address, the person
-	// approves it, and the edge sends the code to the command's loopback.
-	out := &lockedBuffer{}
-	env := wsEnv(t, out)
-	loginDone := make(chan error, 1)
-	go func() {
-		loginDone <- ws.Run(t.Context(), env, []string{"login", "--server", o.origin, "--ca-file", o.certPath,
-			"--no-browser"})
-	}()
-
-	var start string
-	waitUntil(t, "login to print the address", func() bool {
-		start = printedStart.FindString(out.String())
-
-		return start != ""
-	})
-	back := b.approve(openStart(t, start), session)
-	resp, err := http.Get(back) //nolint:noctx // the person's browser following the edge's redirect
-	if err != nil {
-		t.Fatalf("the browser returning to the command: %v", err)
-	}
-	_ = resp.Body.Close()
-	select {
-	case err := <-loginDone:
-		if err != nil {
-			t.Fatalf("login: %v\n%s", err, out)
-		}
-	case <-time.After(time.Minute):
-		t.Fatalf("login did not end after its approval:\n%s", out)
-	}
+	b, session, env := o.signedInCLI(t)
 
 	printed, err := wsRun(t, env, "new", "--repository", "acme/test", "--name", "from-the-cli", "--wait",
 		"--timeout", "2m", "--json")
@@ -324,9 +289,9 @@ func TestAWorkspaceIsCreatedListedAndRemovedFromTheCLIAndMCP(t *testing.T) {
 		t.Errorf("another person removed octocat's workspace: %+v", res)
 	}
 
-	// NOT REMOVED WHILE ITS CHECKOUT CANNOT BE READ: no guest is asked yet what a
-	// checkout holds (#976's side, #511's relay), so a removal without discard is
-	// could-not-tell, and refused, from the CLI and from MCP alike.
+	// NOT REMOVED WHILE ITS CHECKOUT CANNOT BE READ: neither guest serves its checkout
+	// (#1039), so a removal without discard is could-not-tell, and refused, from the CLI
+	// and from MCP alike.
 	if printed, err := wsRun(t, env, "rm", created.ID); err == nil || !strings.Contains(err.Error(), "could not be read") {
 		t.Fatalf("ws rm without --discard: %v\n%s", err, printed)
 	}
@@ -381,6 +346,51 @@ func TestAWorkspaceIsCreatedListedAndRemovedFromTheCLIAndMCP(t *testing.T) {
 	if _, err := wsRun(t, env, "ls"); err == nil {
 		t.Error("ws ls answered after logout")
 	}
+}
+
+// signedInCLI signs octocat in at the edge in a browser, and `billet ws login` through
+// that browser: the command prints the address, the person approves it, and the edge
+// sends the code to the command's loopback. It answers the browser, its session and the
+// command's environment.
+func (o *ownerStack) signedInCLI(t *testing.T) (*browser, *http.Cookie, cli.Env) {
+	t.Helper()
+
+	b := o.browser(t)
+	status, session := b.signIn()
+	if status != http.StatusSeeOther || session == nil {
+		t.Fatalf("octocat's sign-in: %d", status)
+	}
+
+	out := &lockedBuffer{}
+	env := wsEnv(t, out)
+	loginDone := make(chan error, 1)
+	go func() {
+		loginDone <- ws.Run(t.Context(), env, []string{"login", "--server", o.origin, "--ca-file", o.certPath,
+			"--no-browser"})
+	}()
+
+	var start string
+	waitUntil(t, "login to print the address", func() bool {
+		start = printedStart.FindString(out.String())
+
+		return start != ""
+	})
+	back := b.approve(openStart(t, start), session)
+	resp, err := http.Get(back) //nolint:noctx // the person's browser following the edge's redirect
+	if err != nil {
+		t.Fatalf("the browser returning to the command: %v", err)
+	}
+	_ = resp.Body.Close()
+	select {
+	case err := <-loginDone:
+		if err != nil {
+			t.Fatalf("login: %v\n%s", err, out)
+		}
+	case <-time.After(time.Minute):
+		t.Fatalf("login did not end after its approval:\n%s", out)
+	}
+
+	return b, session, env
 }
 
 // mcpToken registers an MCP client, has the signed-in person approve it, and

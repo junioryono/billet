@@ -491,6 +491,24 @@ type resources struct {
 	// answered the mark, so a re-ask of an attached checkout tells its guest again
 	// without asking the store.
 	CheckoutMarked bool `json:"checkout_marked,omitempty"`
+	// MountedHome names the home a workspace's guest may hold (#513), by its non-secret
+	// identity (mountedHomeOf), recorded before it is pushed and so before its checkout is
+	// marked: a launch asked again is started only with this home, never without it or with
+	// another, whether or not the push was answered.
+	MountedHome string `json:"mounted_home,omitempty"`
+	// CloneAsked is a workspace's guest asked to clone its repository into its checkout
+	// (#1150), recorded once the request is in its metadata and before the checkout is
+	// marked: a guest never asked by then is never asked, and says nothing of a clone. A
+	// withdrawal clears it before it empties the key, its token never having arrived.
+	CloneAsked bool `json:"clone_asked,omitempty"`
+	// CloneRequested is a clone about to be asked for, recorded before its request is written:
+	// a launch asked again after a write whose record failed knows a request may be in the
+	// guest's metadata, and withdraws it unless it asks for it again (#1150).
+	CloneRequested bool `json:"clone_requested,omitempty"`
+	// CloneTokened is an asked clone's repository token in the guest's metadata, recorded
+	// once delivered and before the guest is told its checkout: a clone asked but never
+	// tokened was never read, so a launch carrying no token withdraws it (#1150).
+	CloneTokened bool `json:"clone_tokened,omitempty"`
 	// Released is a restore's guest released from the hold its golden was captured
 	// at, recorded once the release was answered: a VMM that runs proves only that its
 	// load was resumed, and a node that died between the two leaves its guest held.
@@ -518,6 +536,12 @@ type uniqueRecord struct {
 // a workspace's secrets.
 func (u *uniqueRecord) receivesSecrets() bool {
 	return u != nil && guesthold.ReceivesSecrets(u.Barrier)
+}
+
+// receivesHome reports whether the fork's proof says its guest's receiver mounts its
+// owner's home.
+func (u *uniqueRecord) receivesHome() bool {
+	return u != nil && guesthold.ReceivesHome(u.Barrier)
 }
 
 // proved reports whether u is a whole proof: present, every digest in it as the hold

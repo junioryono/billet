@@ -41,6 +41,22 @@ func newWorkspaceController(cfg *config.Config, a *alloc.Allocator, plane *nodep
 	// ring is, and never written anywhere in the clear.
 	opts = append(opts, workspacectl.WithSecrets(newWorkspaceSecretSets(cfg, deployment, a)))
 
+	// EACH WORKSPACE'S OWNER'S HOME (#513), on the deployment's backend: an EFS home is the
+	// control plane's to provision and mint for (#1176, #1177); a cephfs home is attached by
+	// its node, and its start carries only the owner. Either way a workspace is placed only
+	// on a node that lists the backend (nodeplane.WithHomes).
+	switch cfg.HomesBackend() {
+	case config.HomesEFS:
+		homes, err := NewEFSHomes(*cfg.Server.Workspaces.Homes.EFS, deployment, a)
+		if err != nil {
+			return nil, err
+		}
+
+		opts = append(opts, workspacectl.WithHomes(homes))
+	case config.HomesCephFS:
+		opts = append(opts, workspacectl.WithHomes(CephFSHomes{}))
+	}
+
 	// EACH PREVIEW'S URL, as the edge spells it, which a workspace's guest is told.
 	if cfg.Server != nil && cfg.Server.Edge != nil && cfg.Server.Edge.Previews != nil {
 		opts = append(opts, workspacectl.WithPreviewOrigins(cfg.Server.Edge.PreviewOrigin))
@@ -132,6 +148,12 @@ func NodeWorkspaceCapability(ctx context.Context, p provider.Provider, log *slog
 	// carries, so no backend says it suspends without it.
 	_, suspends := p.(provider.WorkspaceSuspender)
 	c.Suspends = c.Runs && suspends
+
+	// FORKING IS THE INTERFACE TOO (#1150), said apart only by a provider that forks and
+	// does not suspend: one that suspends forks too, which the plane takes from its
+	// Suspends at every wire, so it sends what it did before, which an older plane reads.
+	_, forks := p.(provider.WorkspaceForker)
+	c.Forks = c.Runs && forks && !c.Suspends
 
 	// A BROWSER SESSION IS A RESTORE OF A GOLDEN THIS HOST CAN FINGERPRINT, in a
 	// namespace its network can make now (#1022).

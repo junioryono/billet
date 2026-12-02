@@ -35,12 +35,24 @@ type Browsers interface {
 	Sessions(ctx context.Context, applicationID string, includeEnded bool, limit int) ([]BrowserSessionView, error)
 	// Release records that a session's release was asked by by; it ends nothing itself.
 	Release(ctx context.Context, id, by string) error
+	// MintLiveView mints a token that opens a session's live view: ErrNoBrowserSession
+	// for a session not the application's, ErrBrowserSessionEnding, ErrTooManyLiveViews,
+	// ErrNoApplication for a key that no longer stands; any other error is
+	// could-not-tell.
+	MintLiveView(ctx context.Context, req LiveViewMint) (LiveViewMinted, error)
+	// RevokeLiveView revokes the application's token id, by its key keyID, which must
+	// still stand, and answers it: ErrNoLiveView for one not the application's, and
+	// ErrNoApplication for a key that no longer stands.
+	RevokeLiveView(ctx context.Context, applicationID, keyID, id, by string) (browser.LiveView, error)
 }
 
 // BrowserStart is a session's start as the API asks it.
 type BrowserStart struct {
 	ApplicationID, KeyID string
 	Interactive          bool
+	// ContextID starts from, and Persist keeps, a context (#1023).
+	ContextID string
+	Persist   bool
 	// Identity is the identity the session's browser chooses, as one JSON object; nil
 	// is the controller's default.
 	Identity              []byte
@@ -65,8 +77,8 @@ var (
 	ErrNoBrowserSession   = errors.New("api: no such browser session")
 )
 
-// CodeContextNotReady is a session asked of a context, which billet does not offer yet
-// (#1023).
+// CodeContextNotReady is a session asked of a context whose save is in flight (#1023),
+// answered 409 with a Retry-After.
 const CodeContextNotReady = "context_not_ready"
 
 // browserSessionsListed bounds a list of one application's sessions.
@@ -74,8 +86,12 @@ const browserSessionsListed = 200
 
 // StartBrowserSessionRequest asks for a session.
 type StartBrowserSessionRequest struct {
-	// ContextID and Persist start from, and keep, a context (#1023), which is not
-	// offered yet: either is refused 409 context_not_ready.
+	// ContextID starts the session from a context's READY version, with its identity, and
+	// Persist saves the session's profile to it at its release (#1023): one persisting
+	// session a context at a time, refused 409 context_locked while another holds it and 409
+	// context_not_ready, with a Retry-After, while one's save is in flight. A session that
+	// does not persist starts from the READY version beside a writer. Persist names a
+	// context.
 	ContextID string `json:"context_id,omitempty"`
 	Persist   bool   `json:"persist,omitempty"`
 	// Interactive is a session a person will watch or drive through its live view.
@@ -98,7 +114,8 @@ type BrowserSessionResponse struct {
 	State       string `json:"state"`
 	Interactive bool   `json:"interactive"`
 	// CDPURL is the session's CDP endpoint, a WebSocket reached with one of the
-	// application's keys as a bearer token, while it runs.
+	// application's keys as a bearer token, while it runs; for a session of a context, a key
+	// that carries browser:contexts.
 	CDPURL string `json:"cdp_url,omitempty"`
 	// CreatedAt, StartedAt, EndedAt and ExpiresAt are RFC 3339; ExpiresAt is when the
 	// session's release is asked whatever its activity.
@@ -109,8 +126,21 @@ type BrowserSessionResponse struct {
 	// IdleTimeoutSeconds is how long it may go without activity.
 	IdleTimeoutSeconds int64 `json:"idle_timeout_s"`
 	// ReleaseReason is why its release was asked: explicit, idle_timeout,
-	// absolute_timeout, application_removed, failed_start or operator.
+	// absolute_timeout, application_removed, failed_start, operator, context_deleted (its
+	// context was deleted before its start restored it) or context_unavailable (its context's
+	// version is kept where this control plane cannot read it).
 	ReleaseReason string `json:"release_reason,omitempty"`
+	// ContextID is the context it starts from, Persist whether it saves to it at its
+	// release, and FromVersion the context's version it starts from, chosen when it was
+	// recorded, empty for a fresh profile: its start restores it, and a start that cannot ends
+	// the session.
+	ContextID   string `json:"context_id,omitempty"`
+	Persist     bool   `json:"persist,omitempty"`
+	FromVersion string `json:"from_version,omitempty"`
+	// SaveLost says the session was released without the save it was to make, which ends its
+	// persisting: Persist is false from then on, and its context keeps the version it had. A
+	// persisting session that never started ends its persisting too, with no save to lose.
+	SaveLost bool `json:"save_lost,omitempty"`
 	// Product is the browser's own report of itself, as Chrome/<build>.
 	Product string `json:"product,omitempty"`
 	// Identity is the identity the browser was given; GuestReport is what the guest
@@ -132,11 +162,11 @@ type BrowserSessionList struct {
 func browserRoutes() []Route {
 	refusals := []int{http.StatusNotFound, http.StatusNotImplemented}
 
-	return []Route{
+	return append([]Route{
 		{Method: http.MethodPost, Pattern: "/api/v1/browser/sessions", OperationID: "startBrowserSession",
 			Summary:  "Record a browser session for the application; the control plane starts it",
 			Response: BrowserSessionResponse{}, Status: http.StatusCreated, Request: StartBrowserSessionRequest{},
-			Refusals: []int{http.StatusBadRequest, http.StatusConflict, http.StatusTooManyRequests,
+			Refusals: []int{http.StatusBadRequest, http.StatusNotFound, http.StatusConflict, http.StatusTooManyRequests,
 				http.StatusNotImplemented}, ApplicationKey: true},
 		{Method: http.MethodGet, Pattern: "/api/v1/browser/sessions", OperationID: "listBrowserSessions",
 			Summary: "The application's browser sessions, newest first", Response: BrowserSessionList{},
@@ -150,7 +180,7 @@ func browserRoutes() []Route {
 			Summary:     "Record a request to release one of the application's browser sessions; its browser is destroyed",
 			Response:    BrowserSessionResponse{}, PathParameter: "id", Status: http.StatusAccepted, Refusals: refusals,
 			ApplicationKey: true},
-	}
+	}, liveViewRoutes()...)
 }
 
 var (
@@ -161,8 +191,6 @@ var (
 		"the browser session could not be read just now; try again"}
 	refuseNoBrowserRoom = &Refusal{http.StatusServiceUnavailable, CodeUnavailable,
 		"no browser session can be started now: no host has room, or no browser golden is published; try again"}
-	refuseContextNotReady = &Refusal{http.StatusConflict, CodeContextNotReady,
-		"a session starts from a fresh profile; contexts are not offered yet"}
 )
 
 // browserRoute is a browser session route: offered only where sessions run, to an
@@ -214,12 +242,6 @@ func (a *API) startBrowserSession(w http.ResponseWriter, r *http.Request, g *web
 		return
 	}
 
-	if req.ContextID != "" || req.Persist {
-		a.writeRefusal(w, refuseContextNotReady)
-
-		return
-	}
-
 	// THE CONTROL PLANE'S OWN BOUNDS ARE ITS CONFIGURATION'S, judged by the controller;
 	// here only what a duration can hold.
 	if req.IdleTimeoutSeconds < 0 || req.LifetimeSeconds < 0 ||
@@ -230,9 +252,20 @@ func (a *API) startBrowserSession(w http.ResponseWriter, r *http.Request, g *web
 		return
 	}
 
+	// A SESSION OF A CONTEXT READS ITS SAVED STATE, and one that persists writes it: the key
+	// carries browser:contexts as well.
+	if req.ContextID != "" || req.Persist {
+		if refused := RequireApplication(g, webauth.ScopeBrowserContexts); refused != nil {
+			a.writeRefusal(w, refused)
+
+			return
+		}
+	}
+
 	start := BrowserStart{ApplicationID: g.Principal.ApplicationID, KeyID: g.Principal.KeyID,
-		Interactive: req.Interactive, IdleTimeout: time.Duration(req.IdleTimeoutSeconds) * time.Second,
-		Lifetime: time.Duration(req.LifetimeSeconds) * time.Second}
+		ContextID: req.ContextID, Persist: req.Persist, Interactive: req.Interactive,
+		IdleTimeout: time.Duration(req.IdleTimeoutSeconds) * time.Second,
+		Lifetime:    time.Duration(req.LifetimeSeconds) * time.Second}
 
 	if req.Identity != nil {
 		raw, err := json.Marshal(req.Identity)
@@ -246,6 +279,12 @@ func (a *API) startBrowserSession(w http.ResponseWriter, r *http.Request, g *web
 	}
 
 	v, err := a.browsers.Start(r.Context(), start)
+
+	if notReady, ok := errors.AsType[*ContextNotReady](err); ok {
+		writeContextNotReady(w, notReady)
+
+		return
+	}
 
 	if exceeded, ok := errors.AsType[*application.Exceeded](err); ok {
 		WriteQuotaRefusal(w, exceeded)
@@ -261,6 +300,10 @@ func (a *API) startBrowserSession(w http.ResponseWriter, r *http.Request, g *web
 		}
 
 		a.writeRefusal(w, &Refusal{http.StatusBadRequest, CodeBadRequest, reason})
+
+		return
+	case errors.Is(err, ErrContextLocked), errors.Is(err, ErrNoContext), errors.Is(err, ErrContextsNotOffered):
+		a.writeRefusal(w, contextRefusal(err))
 
 		return
 	case err != nil:
@@ -320,10 +363,22 @@ func (a *API) getBrowserSession(w http.ResponseWriter, r *http.Request, g *webau
 func (a *API) releaseBrowserSession(w http.ResponseWriter, r *http.Request, g *webauth.Grant) {
 	id := r.PathValue("id")
 
-	if _, refused := a.ownBrowserSession(r.Context(), g, id); refused != nil {
+	current, refused := a.ownBrowserSession(r.Context(), g, id)
+	if refused != nil {
 		a.writeRefusal(w, refused)
 
 		return
+	}
+
+	// A PERSISTING SESSION'S RELEASE SAVES ITS PROFILE INTO ITS CONTEXT, when its key says:
+	// a write of the context's sign-in, which a key without browser:contexts makes none of.
+	// One that never started, or has ended, saves nothing, and any of its keys releases it.
+	if s := current.Session; s.Persist && !s.StartedAt.IsZero() && !s.State.Terminal() {
+		if refused := RequireApplication(g, webauth.ScopeBrowserContexts); refused != nil {
+			a.writeRefusal(w, refused)
+
+			return
+		}
 	}
 
 	if err := a.browsers.Release(r.Context(), id, "application "+g.Principal.ApplicationID+" key "+
@@ -384,6 +439,7 @@ func (a *API) browserResponse(v BrowserSessionView) BrowserSessionResponse {
 		CreatedAt: timeStamp(s.CreatedAt), StartedAt: timeStamp(s.StartedAt), EndedAt: timeStamp(s.EndedAt),
 		ExpiresAt: timeStamp(s.Deadline), IdleTimeoutSeconds: int64(s.IdleTimeout / time.Second),
 		ReleaseReason: string(s.Reason), Product: s.Product, Identity: v.Identity, GuestReport: v.GuestReport,
+		ContextID: s.ContextID, Persist: s.Persist, FromVersion: s.FromVersion, SaveLost: s.SaveLost(),
 		RestoreMillis: s.RestoreMillis, StartMillis: s.StartMillis}
 
 	if s.State == browser.StateRunning && a.cdpOrigin != "" {

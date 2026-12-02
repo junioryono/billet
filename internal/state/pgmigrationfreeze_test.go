@@ -115,5 +115,10 @@ var pgMigrationsAreFrozen = map[int]struct{ Name, Sum string }{
 	100: {"workspace_secrets_refusal", "7f5597f8eb4eb91f5cb646eafc52b87d92aa12d39a646e08c9b8db8f5bce2352"},
 	101: {"browser_sessions", "5e7c08109e781130b42ee0e92dae5d3e7a01786bbe8ed906b79fc54d5d8289ea"},
 	102: {"browser_contexts", "82a2e1fd8a946450f0e6a9224da59877cfb40f105d1208beaa00d9010d04811e"},
-	103: {"kept_assignments", "34923bd33f214de9b3e8819c52bcb55f6750aa0cc778871098e1ced70c0a59e4"},
+	103: {"workspace_removal_guard", "a7be7c8fc9113ea72d1d05884cb40b1eec778ed9e09209ddd81587fd05fe2232"},
+	104: {"efs_homes", "31b5bb7f1dc9b45dedee559f1b52510aa8e367fd2c41c352ec03a0cb088e8882"},
+	105: {"browser_live_views", "e0ff01d864f6bd56455c9bf1d8f2c171cd4de923f0e2a3e58e80ed9ec7405d02"},
+	106: {"workspace_clone", "253d2d954a74465a9f53987d781b8297669ba89f6a98113c2e517a194f765d7e"},
+	107: {"workspace_forks", "bb79e734147e43271eb97cfa204d9e99c251b999b4cb6060782c6cd9d555d185"},
+	108: {"kept_assignments", "34923bd33f214de9b3e8819c52bcb55f6750aa0cc778871098e1ced70c0a59e4"},
 }

@@ -4,12 +4,14 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/guestclone"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/workspace"
 )
@@ -30,7 +32,12 @@ type WorkspaceTarget struct {
 	LedgerEpoch int64
 	Wire        int
 	Provider    config.ProviderKind
+	// Homes are the homes backends the registered process said it attaches.
+	Homes []string
 }
+
+// ServesHome reports whether the process said it attaches the homes backend kind.
+func (t WorkspaceTarget) ServesHome(kind string) bool { return slices.Contains(t.Homes, kind) }
 
 // WorkspaceTargetOf reports the process registered under a node's name, and whether
 // one is. A node that is not registered here, or whose registration has not
@@ -50,7 +57,7 @@ func (p *Plane) WorkspaceTargetOf(name string) (WorkspaceTarget, bool) {
 
 	return WorkspaceTarget{
 		Node: n.name, Incarnation: n.incarnation, LedgerEpoch: n.ledgerEpoch, Wire: n.wireVersion,
-		Provider: n.provider,
+		Provider: n.provider, Homes: slices.Clone(n.homes),
 	}, true
 }
 
@@ -90,6 +97,13 @@ func (p *Plane) WorkspaceCommand(
 	// proved unique and released (#938). ANSWERED, NOT AN ERROR: nothing acted on it,
 	// which the controller records as a start not attempted rather than leave the compute
 	// launching for ever.
+	if why := refusedHomeFields(kind, body); why != "" {
+		return nodeapi.CommandResult{
+			Error:     fmt.Sprintf("nodeplane: a %s %s", kind, why),
+			Workspace: &nodeapi.WorkspaceResult{NotAttempted: true},
+		}, "", nil
+	}
+
 	if why := refusedDeliveries(kind, body); why != "" {
 		return nodeapi.CommandResult{
 			Error:     fmt.Sprintf("nodeplane: a %s %s", kind, why),
@@ -106,6 +120,22 @@ func (p *Plane) WorkspaceCommand(
 
 	if err := checkBrowserStart(kind, body); err != nil {
 		return nodeapi.CommandResult{}, "", err
+	}
+
+	if err := checkClone(kind, body); err != nil {
+		return nodeapi.CommandResult{}, "", err
+	}
+
+	// A CLONE RIDES ONLY BESIDE A REPOSITORY TOKEN (#1150), whose proof by GitHub's id is
+	// what makes the repository cloned the workspace's: ANSWERED, NOT AN ERROR, as a start
+	// nothing acted on, which the controller asks again composed afresh.
+	if body.Clone != nil && !slices.ContainsFunc(body.Deliveries, func(d nodeapi.WorkspaceDelivery) bool {
+		return d.Kind == nodeapi.DeliveryRepositoryToken
+	}) {
+		return nodeapi.CommandResult{
+			Error:     fmt.Sprintf("nodeplane: a %s carries a clone and no repository token", kind),
+			Workspace: &nodeapi.WorkspaceResult{NotAttempted: true},
+		}, "", nil
 	}
 
 	id, err := commandID()
@@ -167,6 +197,24 @@ func (p *Plane) WorkspaceCommand(
 		pend.minWire = max(pend.minWire, nodeapi.VersionWorkspaceSecrets)
 	}
 
+	// A HOME ONLY TO A PROCESS AT THE HOMES' WIRE THAT LISTED ITS BACKEND (VersionHomes,
+	// #513), checked again when it is taken: the controller asked the registration before
+	// it minted, and a replacement registered since may not attach it.
+	for _, d := range body.Deliveries {
+		if d.Kind == nodeapi.DeliveryHome && d.Home != nil {
+			pend.minWire = max(pend.minWire, nodeapi.VersionHomes)
+			pend.home = d.Home.Backend
+		}
+	}
+
+	// A WORKSPACE'S NAME OR ITS AGENT'S CONVERSATION, only to a process that reads them
+	// (VersionHomes): the controller sends neither below it. A DESTROY'S HOME IS A HINT and
+	// raises nothing: a node lets go of what its own record says it attached, and a node
+	// below the homes' wire never attached one, so holding its destroys would strand them.
+	if namesItsStart(body) {
+		pend.minWire = max(pend.minWire, nodeapi.VersionHomes)
+	}
+
 	// WHAT ONLY A NODE THAT SUSPENDS DOES, only to a process at the wire that says it
 	// (VersionWorkspaceSuspends, #1070): one placed there and taken by an older
 	// replacement would be asked of a backend that never said it can.
@@ -174,6 +222,14 @@ func (p *Plane) WorkspaceCommand(
 	case nodeapi.CommandWorkspaceSuspend, nodeapi.CommandWorkspaceResume, nodeapi.CommandWorkspaceFork,
 		nodeapi.CommandWorkspaceView, nodeapi.CommandWorkspaceReleaseView:
 		pend.minWire = max(pend.minWire, nodeapi.VersionWorkspaceSuspends)
+	}
+
+	// AND A VIEW, A RELEASE OR A FORK ONLY TO A PROCESS THAT SAID IT FORKS (#1150): a host
+	// that forks and does not suspend may be replaced by an older process at the same wire
+	// floor, which never said it can.
+	switch kind {
+	case nodeapi.CommandWorkspaceFork, nodeapi.CommandWorkspaceView, nodeapi.CommandWorkspaceReleaseView:
+		pend.needsForks = true
 	}
 
 	// A BROWSER SESSION ONLY TO A PROCESS THAT KNOWS ONE (VersionBrowserSessions, #1022):
@@ -187,6 +243,13 @@ func (p *Plane) WorkspaceCommand(
 	// start a fresh browser the session takes for its context, and refuses the save by kind.
 	if kind == nodeapi.CommandBrowserSave || (body.Browser != nil && body.Browser.Profile != nil) {
 		pend.minWire = max(pend.minWire, nodeapi.VersionBrowserContexts)
+	}
+
+	// A CLONE, AND THE QUESTION OF WHAT BECAME OF ONE, ONLY TO A PROCESS THAT KNOWS THEM
+	// (VersionWorkspaceClone, #1150): an older one would start the workspace leniently
+	// without its clone, and answer as if it had been asked for none.
+	if body.Clone != nil || kind == nodeapi.CommandWorkspaceClone {
+		pend.minWire = max(pend.minWire, nodeapi.VersionWorkspaceClone)
 	}
 
 	if fence.MinWire > pend.minWire {
@@ -279,10 +342,59 @@ func checkBrowserStart(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) 
 	return nil
 }
 
+// checkClone refuses, before anything is queued, a clone on any command but a
+// workspace's launch, and a ref the guest's grammar refuses (#1150).
+func checkClone(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) error {
+	if body.Clone == nil {
+		return nil
+	}
+
+	if kind != nodeapi.CommandWorkspaceLaunch {
+		return fmt.Errorf("nodeplane: a %s carries a clone, which only a %s does", kind, nodeapi.CommandWorkspaceLaunch)
+	}
+
+	if err := guestclone.CheckRef(body.Clone.Ref); err != nil {
+		return fmt.Errorf("nodeplane: a %s's clone: %w", kind, err)
+	}
+
+	return nil
+}
+
 // refusedDeliveries says why a command's deliveries are refused, or "" when they are
 // not: only a workspace's start and a deliver carry any, a deliver carries at least one,
 // at most one of each kind, and each must be of a kind defined, whole
 // (nodeapi.WorkspaceDelivery.Check).
+// namesItsStart says whether body carries what only a workspace's start names: its name,
+// or its agent's conversation and whether it is resumed.
+func namesItsStart(body nodeapi.WorkspaceCommand) bool {
+	return body.Name != "" || body.AgentConversation != "" || body.AgentResume
+}
+
+// refusedHomeFields says why a command's home, name or conversation is not one its kind
+// carries, "" for none: a destroy or a removal alone names a home, and that home names no
+// credential;
+// a workspace's start alone names the workspace and its conversation.
+func refusedHomeFields(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) string {
+	if namesItsStart(body) && !nodeapi.LaunchesWorkspace(kind) {
+		return "names a workspace or its conversation, and only a workspace's start does"
+	}
+
+	if body.AgentResume && body.AgentConversation == "" {
+		return "resumes its agent's conversation and names none"
+	}
+
+	switch {
+	case body.Home != nil && kind != nodeapi.CommandWorkspaceDestroy && kind != nodeapi.CommandWorkspaceDestroySaved:
+		return "names a home, and only a destroy or a removal does"
+	case body.Home != nil:
+		if err := body.Home.CheckNamed(); err != nil {
+			return fmt.Sprintf("names a home that is refused: %v", err)
+		}
+	}
+
+	return ""
+}
+
 func refusedDeliveries(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) string {
 	deliveries := body.Deliveries
 	carries := nodeapi.LaunchesWorkspace(kind) || kind == nodeapi.CommandWorkspaceDeliver
@@ -385,6 +497,21 @@ func negotiatedWorkspaces(capability *nodeapi.WorkspaceCapability, negotiated in
 	// it, a node is taken to run none.
 	if negotiated < nodeapi.VersionBrowserSessions {
 		out.Browsers = false
+	}
+
+	// FORKING AT THE WIRE THAT SAYS IT APART (VersionWorkspaceForks): below it, a node that
+	// suspends is taken to fork, as the suspends capability always meant, and one that
+	// suspends forks at any wire (provider.WorkspaceSuspender embeds the forker).
+	if negotiated < nodeapi.VersionWorkspaceForks {
+		out.Forks = false
+	}
+
+	out.Forks = out.Runs && (out.Forks || out.Suspends)
+
+	// HOMES ONLY AT THE WIRE THAT CARRIES THEM (VersionHomes): below it, a node is taken to
+	// attach none, and is never sent one.
+	if negotiated < nodeapi.VersionHomes {
+		out.Homes = nil
 	}
 
 	return out

@@ -159,7 +159,7 @@ func baseRoutes() []Route {
 }
 
 // Routes is every route of the API.
-func Routes() []Route { return append(baseRoutes(), browserRoutes()...) }
+func Routes() []Route { return append(append(baseRoutes(), browserRoutes()...), contextRoutes()...) }
 
 // API serves the routes.
 type API struct {
@@ -171,7 +171,9 @@ type API struct {
 	// the WebSocket origin their CDP endpoints are reached on.
 	browsers  Browsers
 	cdpOrigin string
-	now       func() time.Time
+	// contexts is an application's browser contexts, nil where none are kept.
+	contexts Contexts
+	now      func() time.Time
 	// cursors seals the list's cursors under a key this process drew.
 	cursors cipher.AEAD
 }
@@ -186,6 +188,11 @@ func WithBrowsers(b Browsers, origin string) Option {
 		a.browsers = b
 		a.cdpOrigin = strings.Replace(strings.Replace(origin, "https://", "wss://", 1), "http://", "ws://", 1)
 	}
+}
+
+// WithContexts serves an application's browser contexts from c.
+func WithContexts(c Contexts) Option {
+	return func(a *API) { a.contexts = c }
 }
 
 // New is the API over jobs, a person's own workspaces when ws is not nil,
@@ -290,6 +297,12 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	mux.HandleFunc("GET /api/v1/browser/sessions", on(a.browserRoute(a.listBrowserSessions)))
 	mux.HandleFunc("GET /api/v1/browser/sessions/{id}", on(a.browserRoute(a.getBrowserSession)))
 	mux.HandleFunc("POST /api/v1/browser/sessions/{id}/release", on(a.browserRoute(a.releaseBrowserSession)))
+	mux.HandleFunc("POST /api/v1/browser/sessions/{id}/live-view", on(a.liveViewRoute(a.mintLiveView)))
+	mux.HandleFunc("DELETE /api/v1/browser/live-views/{id}", on(a.liveViewRoute(a.revokeLiveView)))
+	mux.HandleFunc("POST /api/v1/browser/contexts", on(a.contextRoute(a.createBrowserContext)))
+	mux.HandleFunc("GET /api/v1/browser/contexts", on(a.contextRoute(a.findBrowserContext)))
+	mux.HandleFunc("GET /api/v1/browser/contexts/{id}", on(a.contextRoute(a.getBrowserContext)))
+	mux.HandleFunc("DELETE /api/v1/browser/contexts/{id}", on(a.contextRoute(a.deleteBrowserContext)))
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		WriteError(w, http.StatusNotFound, CodeNotFound, apiwire.NoSuchRoute)
 	})

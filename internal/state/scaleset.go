@@ -109,7 +109,7 @@ func (db *DB) ForgetScaleSet(ctx context.Context, target, group, label string) e
 }
 
 // ForgetKeptAssignments ends every kept assignment of a scale set GitHub acknowledged
-// deleting, by its target's GitHub path and its id (migration 103, #950), and returns
+// deleting, by its target's GitHub path and its id (migration 108, #950), and returns
 // how many it ended. GitHub sends no cancellation for an assignment of a scale set
 // that is gone: at its pickup deadline it assigns the job again wherever a scale set
 // has its label (measured, assignment-protocol.md U9), so nothing else would ever end

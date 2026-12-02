@@ -1,0 +1,272 @@
+package nodeplane
+
+import (
+	"log/slog"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/nodeapi"
+)
+
+// HOMES COUNT ONLY AT THE WIRE THAT CARRIES THEM: a pairing below VersionHomes is taken
+// to attach none, and the rest of what it said is kept.
+func TestAHomesCapabilityCountsOnlyAtTheWireThatCarriesIt(t *testing.T) {
+	t.Parallel()
+
+	said := &nodeapi.WorkspaceCapability{Runs: true, Builds: true, Store: "ceph:fsid/pool", Suspends: true,
+		Browsers: true, Homes: []nodeapi.HomeBackend{{Kind: config.HomesEFS}}}
+
+	below := negotiatedWorkspaces(said, nodeapi.VersionHomes-1)
+	if below.Homes != nil || !below.Runs || !below.Browsers {
+		t.Errorf("a capability negotiated at %d was %+v, want it whole but for its homes", nodeapi.VersionHomes-1, below)
+	}
+
+	if at := negotiatedWorkspaces(said, nodeapi.VersionHomes); !at.ServesHome(config.HomesEFS) {
+		t.Errorf("a capability negotiated at %d lost its homes: %+v", nodeapi.VersionHomes, at)
+	}
+}
+
+// ON A DEPLOYMENT WHOSE WORKSPACES HAVE HOMES, A NODE THAT DOES NOT ATTACH ITS BACKEND RUNS
+// NO WORKSPACE, so placement never picks it (#513); one that lists it does; and a
+// deployment with no homes places as before. A browser session needs no home.
+func TestANodeThatAttachesNoHomeOfTheBackendRunsNoWorkspace(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name, deploymentHomes string
+		version               int
+		homes                 []nodeapi.HomeBackend
+		wantRuns              bool
+	}{
+		{"homes listed", config.HomesEFS, nodeapi.VersionHomes, []nodeapi.HomeBackend{{Kind: config.HomesEFS}}, true},
+		{"none listed", config.HomesEFS, nodeapi.VersionHomes, nil, false},
+		{"another listed", config.HomesEFS, nodeapi.VersionHomes, []nodeapi.HomeBackend{{Kind: config.HomesCephFS}},
+			false},
+		{"listed below the wire", config.HomesEFS, nodeapi.VersionHomes - 1,
+			[]nodeapi.HomeBackend{{Kind: config.HomesEFS}}, false},
+		{"a deployment without homes", "", nodeapi.VersionHomes, nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			reg := &recordingRegistrar{}
+			p := New(slog.New(slog.DiscardHandler), deployment, time.Minute, WithRegistrar(reg),
+				WithHomes(tc.deploymentHomes))
+
+			node := releasedNode()
+			node.Provider = config.ProviderFirecracker
+			node.Version, node.MinVersion = tc.version, nodeapi.MinVersion
+			node.Workspaces = &nodeapi.WorkspaceCapability{Runs: true, Builds: true, Store: "ceph:fsid/pool",
+				Browsers: true, Homes: tc.homes}
+
+			if _, err := p.Register(t.Context(), node); err != nil {
+				t.Fatalf("Register: %v", err)
+			}
+
+			reg.mu.Lock()
+			got := reg.last
+			reg.mu.Unlock()
+
+			if got.RunsWorkspaces != tc.wantRuns {
+				t.Errorf("RunsWorkspaces = %v, want %v", got.RunsWorkspaces, tc.wantRuns)
+			}
+
+			if !got.RunsBrowsers || !got.BuildsGoldens {
+				t.Errorf("a node's homes changed what else it does: %+v", got)
+			}
+		})
+	}
+}
+
+// aHomeDeliver is a deliver carrying an EFS home alone, as a renewal is.
+func aHomeDeliver() nodeapi.WorkspaceCommand {
+	return nodeapi.WorkspaceCommand{Compute: "c1", Workspace: "w1", Repository: "acme/web",
+		Deliveries: nodeapi.WorkspaceDeliveries{{Kind: nodeapi.DeliveryHome, Home: &nodeapi.HomeDelivery{
+			Backend: config.HomesEFS, Owner: nodeapi.HomeOwner{Org: 42, User: 7},
+			EFS: &nodeapi.EFSHomeDelivery{
+				FileSystem: "fs-0123456789abcdef0", Region: "us-west-2", AccessPoint: "fsap-0123456789abcdef0",
+				AccessPointARN: "arn:aws:elasticfilesystem:us-west-2:123456789012:access-point/fsap-0123456789abcdef0",
+				MountTargets:   []string{"10.2.1.10"}, UID: 1000000001, AccessKeyID: "ASIAEXAMPLEEXAMPLE12",
+				SecretAccessKey: nodeapi.NewCredential("s"), SessionToken: nodeapi.NewCredential("t"),
+				ExpiresAt: time.Now().Add(time.Hour),
+			},
+		}}}}
+}
+
+// A HOME IS HANDED ONLY TO A PROCESS THAT LISTED ITS BACKEND, judged when the process
+// takes it: one registered since the controller minted, at the homes' wire but listing
+// none, is not handed it, and the command says it was not delivered; one that lists it
+// takes it.
+func TestAHomeIsHandedOnlyToAProcessThatAttachesIt(t *testing.T) {
+	t.Parallel()
+
+	p := New(slog.New(slog.DiscardHandler), deployment, time.Minute, WithRegistrar(&recordingRegistrar{}),
+		WithCommandTimeout(5*time.Second))
+	p.SetPollWindowForTest(50 * time.Millisecond)
+
+	register := func(incarnation string, homes []nodeapi.HomeBackend) {
+		t.Helper()
+
+		node := releasedNode()
+		node.Provider = config.ProviderFirecracker
+		node.Version, node.MinVersion, node.Incarnation = nodeapi.VersionHomes, nodeapi.MinVersion, incarnation
+		node.Workspaces = &nodeapi.WorkspaceCapability{Runs: true, Homes: homes}
+
+		if _, err := p.Register(t.Context(), node); err != nil {
+			t.Fatalf("register %s: %v", incarnation, err)
+		}
+	}
+
+	send := func() chan nodeapi.CommandResult {
+		answered := make(chan nodeapi.CommandResult, 1)
+
+		go func() {
+			res, _, err := p.WorkspaceCommand(t.Context(), "n1", nodeapi.CommandWorkspaceDeliver, aHomeDeliver(),
+				WorkspaceDispatch{})
+			if err != nil {
+				res.Error = err.Error()
+			}
+
+			answered <- res
+		}()
+
+		waitForQueued(t, p, "n1")
+
+		return answered
+	}
+
+	register("lists-none", nil)
+	answered := send()
+
+	if cmd, took, err := p.Poll(t.Context(), "n1", "lists-none"); err != nil || took {
+		t.Fatalf("a process that lists no home was handed %s, %t, %v", cmd.Kind, took, err)
+	}
+
+	if res := <-answered; res.OK || !strings.Contains(res.Error, "attaches no efs home") || res.Workspace == nil ||
+		!res.Workspace.NotAttempted {
+		t.Fatalf("the home a process that lists none was not handed answered %+v, want not delivered", res)
+	}
+
+	register("lists-efs", []nodeapi.HomeBackend{{Kind: config.HomesEFS}})
+	answered = send()
+
+	cmd, took, err := p.Poll(t.Context(), "n1", "lists-efs")
+	if err != nil || !took || cmd.Workspace == nil || !cmd.Workspace.Deliveries.Has(nodeapi.DeliveryHome) {
+		t.Fatalf("a process that lists efs polled %+v, %t, %v, want the home", cmd, took, err)
+	}
+
+	if err := p.Result("n1", "lists-efs", nodeapi.CommandResult{ID: cmd.ID, OK: true}); err != nil {
+		t.Fatalf("result: %v", err)
+	}
+
+	if res := <-answered; !res.OK {
+		t.Fatalf("the delivered home answered %+v", res)
+	}
+}
+
+// A HOME, A NAME OR A CONVERSATION ON A COMMAND THAT DOES NOT CARRY ONE IS REFUSED BEFORE
+// ANYTHING IS QUEUED, and a destroy's home naming a credential is too.
+func TestHomeFieldsOnTheWrongCommandAreRefusedUnqueued(t *testing.T) {
+	t.Parallel()
+
+	named := &nodeapi.HomeDelivery{Backend: config.HomesEFS, Owner: nodeapi.HomeOwner{Org: 42, User: 7},
+		EFS: &nodeapi.EFSHomeDelivery{FileSystem: "fs-0123456789abcdef0", AccessPoint: "fsap-0123456789abcdef0"}}
+
+	for _, kind := range []nodeapi.CommandKind{nodeapi.CommandWorkspaceDestroy, nodeapi.CommandWorkspaceDestroySaved} {
+		if why := refusedHomeFields(kind, nodeapi.WorkspaceCommand{Home: named}); why != "" {
+			t.Fatalf("a %s naming a home without a credential was refused: %s", kind, why)
+		}
+	}
+
+	withKeys := *aHomeDeliver().Deliveries[0].Home
+
+	for name, tc := range map[string]struct {
+		kind nodeapi.CommandKind
+		body nodeapi.WorkspaceCommand
+	}{
+		"a home on a launch":       {nodeapi.CommandWorkspaceLaunch, nodeapi.WorkspaceCommand{Home: named}},
+		"a home on a deliver":      {nodeapi.CommandWorkspaceDeliver, nodeapi.WorkspaceCommand{Home: named}},
+		"a credential on destroy":  {nodeapi.CommandWorkspaceDestroy, nodeapi.WorkspaceCommand{Home: &withKeys}},
+		"a name on a destroy":      {nodeapi.CommandWorkspaceDestroy, nodeapi.WorkspaceCommand{Name: "w"}},
+		"a conversation on a find": {nodeapi.CommandWorkspaceFind, nodeapi.WorkspaceCommand{AgentConversation: "c"}},
+		"a resume on a destroy": {nodeapi.CommandWorkspaceDestroy,
+			nodeapi.WorkspaceCommand{AgentConversation: "c", AgentResume: true}},
+		"a resume naming no conversation": {nodeapi.CommandWorkspaceLaunch,
+			nodeapi.WorkspaceCommand{Name: "w", AgentResume: true}},
+		"a name beside a destroy's home": {nodeapi.CommandWorkspaceDestroy,
+			nodeapi.WorkspaceCommand{Home: named, Name: "w"}},
+	} {
+		if why := refusedHomeFields(tc.kind, tc.body); why == "" {
+			t.Errorf("%s was accepted", name)
+		}
+	}
+
+	for _, kind := range []nodeapi.CommandKind{nodeapi.CommandWorkspaceLaunch, nodeapi.CommandWorkspaceResume,
+		nodeapi.CommandWorkspaceFork} {
+		if why := refusedHomeFields(kind, nodeapi.WorkspaceCommand{Name: "w", AgentConversation: "c"}); why != "" {
+			t.Errorf("a %s naming its workspace was refused: %s", kind, why)
+		}
+
+		if why := refusedHomeFields(kind, nodeapi.WorkspaceCommand{AgentConversation: "c",
+			AgentResume: true}); why != "" {
+			t.Errorf("a %s resuming its conversation was refused: %s", kind, why)
+		}
+	}
+}
+
+// WHAT A PROCESS ATTACHES IS SAID BY THAT PROCESS: a registration that names no incarnation
+// keeps the name's process, and neither gives it homes it never listed nor takes them away.
+func TestOnlyANamedProcessSaysWhatHomesItAttaches(t *testing.T) {
+	t.Parallel()
+
+	p := New(slog.New(slog.DiscardHandler), deployment, time.Minute, WithRegistrar(&recordingRegistrar{}))
+
+	register := func(incarnation string, homes []nodeapi.HomeBackend) {
+		t.Helper()
+
+		node := releasedNode()
+		node.Provider = config.ProviderFirecracker
+		node.Version, node.MinVersion, node.Incarnation = nodeapi.VersionHomes, nodeapi.MinVersion, incarnation
+		node.Workspaces = &nodeapi.WorkspaceCapability{Runs: true, Homes: homes}
+
+		if _, err := p.Register(t.Context(), node); err != nil {
+			t.Fatalf("register %q: %v", incarnation, err)
+		}
+	}
+
+	register("lists-none", nil)
+	register("", []nodeapi.HomeBackend{{Kind: config.HomesEFS}})
+
+	if target, ok := p.WorkspaceTargetOf("n1"); !ok || target.ServesHome(config.HomesEFS) {
+		t.Fatalf("a registration naming no process gave the named one homes: %+v, %v", target, ok)
+	}
+
+	register("lists-efs", []nodeapi.HomeBackend{{Kind: config.HomesEFS}})
+	register("", nil)
+
+	if target, ok := p.WorkspaceTargetOf("n1"); !ok || !target.ServesHome(config.HomesEFS) {
+		t.Fatalf("a registration naming no process took the named one's homes away: %+v, %v", target, ok)
+	}
+}
+
+// WHAT ONLY A START NAMES RAISES ITS FLOOR TO THE HOMES' WIRE, each field alone, so a
+// process below it, which would read none of them, is never handed one.
+func TestWhatAStartNamesNeedsTheHomesWire(t *testing.T) {
+	t.Parallel()
+
+	for name, body := range map[string]nodeapi.WorkspaceCommand{
+		"a name":         {Name: "w"},
+		"a conversation": {AgentConversation: "c"},
+		"a resume":       {AgentResume: true},
+	} {
+		if !namesItsStart(body) {
+			t.Errorf("%s does not raise a start's floor", name)
+		}
+	}
+
+	if namesItsStart(nodeapi.WorkspaceCommand{Compute: "c1", Workspace: "w1"}) {
+		t.Error("a start naming none of them raises its floor")
+	}
+}

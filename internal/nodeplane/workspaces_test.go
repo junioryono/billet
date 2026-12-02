@@ -2,6 +2,7 @@ package nodeplane
 
 import (
 	"log/slog"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -18,28 +19,44 @@ func TestAWorkspaceCapabilityCountsOnlyAtTheWireThatCarriesIt(t *testing.T) {
 
 	said := &nodeapi.WorkspaceCapability{Runs: true, Builds: true, Store: "ceph:fsid/pool"}
 
-	if got := negotiatedWorkspaces(said, nodeapi.VersionWorkspaces-1); got != (nodeapi.WorkspaceCapability{}) {
+	if got := negotiatedWorkspaces(said, nodeapi.VersionWorkspaces-1); !reflect.DeepEqual(got, nodeapi.WorkspaceCapability{}) {
 		t.Fatalf("a capability negotiated at %d was kept: %+v", nodeapi.VersionWorkspaces-1, got)
 	}
 
-	if got := negotiatedWorkspaces(said, nodeapi.VersionWorkspaces); got != *said {
+	if got := negotiatedWorkspaces(said, nodeapi.VersionWorkspaces); !reflect.DeepEqual(got, *said) {
 		t.Fatalf("a capability negotiated at %d was %+v, want %+v", nodeapi.VersionWorkspaces, got, *said)
 	}
 
-	if got := negotiatedWorkspaces(nil, nodeapi.VersionWorkspaces); got != (nodeapi.WorkspaceCapability{}) {
+	if got := negotiatedWorkspaces(nil, nodeapi.VersionWorkspaces); !reflect.DeepEqual(got, nodeapi.WorkspaceCapability{}) {
 		t.Fatalf("a registration that said nothing has a capability: %+v", got)
 	}
 
 	// SUSPENDING ONLY AT THE WIRE THAT SAYS IT: below, the rest is kept and it is not.
 	suspends := &nodeapi.WorkspaceCapability{Runs: true, Builds: true, Store: "ceph:fsid/pool", Suspends: true}
 
-	if got := negotiatedWorkspaces(suspends, nodeapi.VersionWorkspaceSuspends-1); got != *said {
+	if got := negotiatedWorkspaces(suspends, nodeapi.VersionWorkspaceSuspends-1); !reflect.DeepEqual(got, *said) {
 		t.Fatalf("a capability negotiated at %d was %+v, want %+v", nodeapi.VersionWorkspaceSuspends-1, got, *said)
 	}
 
-	if got := negotiatedWorkspaces(suspends, nodeapi.VersionWorkspaceSuspends); got != *suspends {
+	// A NODE THAT SUSPENDS FORKS, at any wire it suspends at (#1150).
+	suspendsForks := *suspends
+	suspendsForks.Forks = true
+
+	if got := negotiatedWorkspaces(suspends, nodeapi.VersionWorkspaceSuspends); !reflect.DeepEqual(got, suspendsForks) {
 		t.Fatalf("a capability negotiated at %d was %+v, want %+v", nodeapi.VersionWorkspaceSuspends, got,
-			*suspends)
+			suspendsForks)
+	}
+
+	// FORKING APART FROM SUSPENDING ONLY AT THE WIRE THAT SAYS IT (VersionWorkspaceForks):
+	// below, a node that forks and does not suspend is taken to fork nothing.
+	forks := &nodeapi.WorkspaceCapability{Runs: true, Builds: true, Store: "ceph:fsid/pool", Forks: true}
+
+	if got := negotiatedWorkspaces(forks, nodeapi.VersionWorkspaceForks-1); !reflect.DeepEqual(got, *said) {
+		t.Fatalf("a capability negotiated at %d was %+v, want %+v", nodeapi.VersionWorkspaceForks-1, got, *said)
+	}
+
+	if got := negotiatedWorkspaces(forks, nodeapi.VersionWorkspaceForks); !reflect.DeepEqual(got, *forks) {
+		t.Fatalf("a capability negotiated at %d was %+v, want %+v", nodeapi.VersionWorkspaceForks, got, *forks)
 	}
 }
 
@@ -99,6 +116,8 @@ func TestAWorkspaceStartGoesOnlyToANodeThatReadsItsNetworkAndProvesItsFork(t *te
 		node := releasedNode()
 		node.Provider = config.ProviderFirecracker
 		node.Version, node.MinVersion, node.Incarnation = version, nodeapi.MinVersion, incarnation
+		// A PROCESS THAT FORKS, so a fork is held to its wire alone here.
+		node.Workspaces = &nodeapi.WorkspaceCapability{Runs: true, Suspends: true}
 
 		if _, err := p.Register(t.Context(), node); err != nil {
 			t.Fatalf("register at %d: %v", version, err)
@@ -513,5 +532,129 @@ func TestATokensDeliveryGoesOnlyToAProcessThatTakesIt(t *testing.T) {
 
 	if res := <-answered; !res.OK {
 		t.Fatalf("the delivered deliver answered %+v", res)
+	}
+}
+
+// A VIEW, A RELEASE OR A FORK GOES ONLY TO A PROCESS THAT SAID IT FORKS (#1150), checked
+// at delivery: one queued while a process that forks held the host, and taken by a
+// replacement that does not, is never handed over, and is answered as nothing attempted.
+func TestAViewGoesOnlyToAProcessThatForks(t *testing.T) {
+	t.Parallel()
+
+	for _, kind := range []nodeapi.CommandKind{nodeapi.CommandWorkspaceView, nodeapi.CommandWorkspaceReleaseView,
+		nodeapi.CommandWorkspaceFork} {
+		p := New(slog.New(slog.DiscardHandler), deployment, time.Minute, WithRegistrar(&recordingRegistrar{}),
+			WithCommandTimeout(5*time.Second))
+		p.SetPollWindowForTest(50 * time.Millisecond)
+
+		register := func(forks bool, incarnation string) {
+			t.Helper()
+
+			node := releasedNode()
+			node.Provider = config.ProviderFirecracker
+			node.Version, node.MinVersion, node.Incarnation = nodeapi.VersionWorkspaceForks, nodeapi.MinVersion,
+				incarnation
+			node.Workspaces = &nodeapi.WorkspaceCapability{Runs: true, Forks: forks}
+
+			if _, err := p.Register(t.Context(), node); err != nil {
+				t.Fatalf("register %s: %v", incarnation, err)
+			}
+		}
+
+		body := nodeapi.WorkspaceCommand{Compute: "c1", Workspace: strings.Repeat("a", 32), View: strings.Repeat("b", 32),
+			ViewWorkspace: strings.Repeat("a", 32), ViewSnap: "snap", Branch: "billet/fork",
+			Network: &nodeapi.WorkspaceNetwork{Allow: []string{}, PreviewPorts: []uint16{}}}
+
+		send := func() chan nodeapi.CommandResult {
+			answered := make(chan nodeapi.CommandResult, 1)
+
+			go func() {
+				res, _, err := p.WorkspaceCommand(t.Context(), "n1", kind, body, WorkspaceDispatch{})
+				if err != nil {
+					res.Error = err.Error()
+				}
+
+				answered <- res
+			}()
+
+			waitForQueued(t, p, "n1")
+
+			return answered
+		}
+
+		// QUEUED FOR A PROCESS THAT FORKS, TAKEN BY ONE THAT DOES NOT.
+		register(true, "forks")
+
+		answered := send()
+
+		register(false, "neither")
+
+		if cmd, took, err := p.Poll(t.Context(), "n1", "neither"); err != nil || took {
+			t.Fatalf("%s: a replacement that does not fork was handed %s, %t, %v", kind, cmd.Kind, took, err)
+		}
+
+		if res := <-answered; res.OK || res.Workspace == nil || !res.Workspace.NotAttempted ||
+			!strings.Contains(res.Error, "not delivered") {
+			t.Fatalf("%s: one a replacement that does not fork was not handed answered %+v, want not attempted",
+				kind, res)
+		}
+
+		// AND A PROCESS THAT FORKS TAKES IT.
+		register(true, "forks-again")
+
+		answered = send()
+
+		cmd, took, err := p.Poll(t.Context(), "n1", "forks-again")
+		if err != nil || !took || cmd.Kind != kind {
+			t.Fatalf("%s: a process that forks polled %+v, %t, %v", kind, cmd, took, err)
+		}
+
+		if err := p.Result("n1", "forks-again", nodeapi.CommandResult{ID: cmd.ID, OK: true}); err != nil {
+			t.Fatalf("%s: result: %v", kind, err)
+		}
+
+		if res := <-answered; !res.OK {
+			t.Fatalf("%s: the one a process that forks took answered %+v", kind, res)
+		}
+	}
+}
+
+// A REGISTRATION CARRIES FORKING TO THE LEDGER AS THE WIRE SAYS IT (#1150): a node that forks
+// apart from suspending is recorded forking only at the forking wire, and a node that
+// suspends is recorded forking at any wire it suspends at.
+func TestARegistrationCarriesForkingAsTheWireSaysIt(t *testing.T) {
+	t.Parallel()
+
+	for name, c := range map[string]struct {
+		version                     int
+		forks, suspends, notRunning bool
+		want                        bool
+	}{
+		"forking and running nothing":    {nodeapi.VersionWorkspaceForks, true, false, true, false},
+		"suspending and running nothing": {nodeapi.VersionWorkspaceSuspends, false, true, true, false},
+		"forking below the forking wire": {nodeapi.VersionWorkspaceForks - 1, true, false, false, false},
+		"forking at the forking wire":    {nodeapi.VersionWorkspaceForks, true, false, false, true},
+		"suspending at its own wire":     {nodeapi.VersionWorkspaceSuspends, false, true, false, true},
+		"neither":                        {nodeapi.VersionWorkspaceForks, false, false, false, false},
+	} {
+		reg := &recordingRegistrar{}
+		p := New(slog.New(slog.DiscardHandler), deployment, time.Minute, WithRegistrar(reg))
+
+		node := releasedNode()
+		node.Provider = config.ProviderFirecracker
+		node.Version, node.MinVersion = c.version, nodeapi.MinVersion
+		node.Workspaces = &nodeapi.WorkspaceCapability{Runs: !c.notRunning, Forks: c.forks, Suspends: c.suspends}
+
+		if _, err := p.Register(t.Context(), node); err != nil {
+			t.Fatalf("%s: register: %v", name, err)
+		}
+
+		reg.mu.Lock()
+		got := reg.last.ForksWorkspaces
+		reg.mu.Unlock()
+
+		if got != c.want {
+			t.Errorf("%s: the registration carried forking %t, want %t", name, got, c.want)
+		}
 	}
 }

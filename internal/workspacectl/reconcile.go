@@ -375,6 +375,9 @@ func (c *Controller) workspaces(ctx context.Context) error {
 		var err error
 
 		switch {
+		case ws.GuardedRemoval() && ws.State != workspace.StateDestroying:
+			// ITS OWNER'S REMOVAL WITHOUT DISCARD, begun only on a saved checkout (#1039).
+			err = c.removeSaved(ctx, *ws)
 		case ws.Request == workspace.RequestDestroy && ws.State != workspace.StateDestroying:
 			err = c.alloc.BeginDestroy(ctx, ws.ID, ws.Epoch)
 		case ws.State == workspace.StateDestroying:
@@ -672,7 +675,12 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 	// A SUSPENDING WORKSPACE'S VMM IS THE SUSPEND'S TO PROVE GONE: its generation is
 	// made eligible by the proof the suspend's own answer carries, and an absence
 	// proved here would invalidate a generation written but not yet acknowledged.
-	if cmp.Phase == workspace.PhaseRunning && ws.State != workspace.StateSuspending {
+	// AND A GUARDED REMOVAL'S VMM IS ITS REMOVAL'S TO PROVE GONE (#1039): its node answers
+	// whether it stopped it on a saved checkout, which an absence proved here would record
+	// as a VMM ended for no reason, the workspace then needing recovery. (Presence asks only
+	// a node registered here, as the removal does; a host that never comes back is ended by
+	// an operator's assertion, as any workspace's is.)
+	if cmp.Phase == workspace.PhaseRunning && ws.State != workspace.StateSuspending && !ws.GuardedRemoval() {
 		if gone, err := c.Presence(ctx, cmp); err != nil || gone {
 			return err
 		}
@@ -807,7 +815,50 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 		deliveries = append(deliveries, *secrets)
 	}
 
+	// ITS OWNER'S HOME, MADE ONLY NOW (#513): a workspace never starts without it, so a
+	// home that cannot be made now holds the start, and one that can never be made ends it.
+	home, homeMade, ready, err := c.startHome(ctx, ws, cmp, target)
+
+	switch {
+	case err != nil && kind == nodeapi.CommandWorkspaceResume:
+		// A RESUME HOLDS ITS GENERATION, which ending it would leave claimed by a start
+		// that never ran: it waits, and goes on once its home can be made.
+		c.log.Warn("a resume waits: its owner's home cannot be given", "workspace", ws.ID, "compute", cmp.ID,
+			"reason", err)
+
+		return nil
+	case err != nil:
+		return c.endStart(ctx, cmp, err)
+	}
+
+	if !ready {
+		return nil
+	}
+
+	if home != nil {
+		deliveries = append(deliveries, *home)
+	}
+
 	body.Deliveries = deliveries
+
+	// ITS NAME, FOR ITS AGENT'S REMOTE CONTROL TITLE, only to a process that reads it: one
+	// a version behind takes the start as it did.
+	if target.Wire >= nodeapi.VersionHomes {
+		body.Name = ws.Name
+	}
+
+	// A CREATE'S CLONE (#1150), asked only of a process that carries one and only beside a
+	// token, which proves the repository is the one the workspace was created for; the
+	// fork's copy is its view's. Why none is asked is recorded once the start is proved,
+	// and only for a compute no host was asked to start before this, since an earlier
+	// attempt may have carried a clone its guest is running.
+	var noClone workspace.CloneRefusal
+
+	firstSend := cmp.Phase == workspace.PhasePlaced
+
+	if ws.State == workspace.StateCreating {
+		body.Clone, noClone = cloneFor(ws, target, proved)
+	}
 
 	res, started, err := c.Start(ctx, cmp, kind, body)
 	if err != nil || !started {
@@ -815,6 +866,20 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 	}
 
 	c.startedWithToken(ctx, ws, cmp, deliveries, res)
+	c.startedWithHome(cmp, deliveries, homeMade, target.Incarnation)
+
+	if noClone != "" && firstSend {
+		// RECORDED THOUGH THE PASS ENDS, as a start nothing acted on is: the start is proved.
+		recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unattemptedRecordBudget)
+		err := c.alloc.SetWorkspaceClone(recordCtx, ws.ID, workspace.CloneRefused, noClone)
+
+		cancel()
+
+		if err != nil {
+			c.log.Warn("could not record why a workspace's start asked no clone; its host is asked once it can say",
+				"workspace", ws.ID, "reason", string(noClone), "error", err)
+		}
+	}
 
 	current, err := c.alloc.Workspace(ctx, ws.ID)
 	if err != nil {

@@ -22,7 +22,25 @@ The browser golden was built and captured in 20.3 s. After the hardening was nar
 
 What the guest reported, as its own: `Chrome/157.0.8103.78` (the image's build, not the 158 the container test ran), 2 CPUs and 4 GiB of `deviceMemory` (the VM's shape), and the renderer `ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)`. Chrome ran under billet's guest kernel with its sandbox on, as `billet-browser`, never root.
 
-Not measured here: a CDP client that is not the test's own (Playwright drives one through the edge in #1022's last part), the live view over the bulk channel in a real guest, and the start time at a quiet node over many runs.
+Not measured by this test: a CDP client that is not the test's own and the live view, both measured through the edge below, and the start time at a quiet node over many runs.
+
+## Through the edge, as an application and its end user reach it
+
+Measured on 2026-12-02 on the same node, from the same image (its golden built again), with `TestRealFirecrackerBrowserSessionThroughTheEdge` (`internal/provider/firecracker/realbrowseredge_linux_test.go`). It puts billet's own edge (`edge.New`, its CDP and live-view routes, an application's key and an `input` live-view token) in front of the provider's dial of the guest's vsock, which is the dial a node's relay stream makes, and drives the session as an application does: Playwright (`playwright-core` 1.49.1, `testdata/drive.mjs`) connects with `connectOverCDP` and the key as a bearer token, loads `https://example.com/`, sets a sign-in form and focuses its field; the test then opens the live view with the token in its subprotocols alone, waits for a screencast frame, and types into the field the frame showed while Playwright waits for the text to arrive; the view is then held open for four minutes and the session destroyed and found gone.
+
+| | |
+|---|---|
+| The golden built and captured | 79.7 s |
+| The restore, to a fork proved unique and released | 5.5 s |
+| From the launch to its browser started and its identity learned | 18.3 s |
+| Playwright's `connectOverCDP` through the edge | 58 ms |
+| `https://example.com/` loaded | 80 ms |
+| From the field focused to the page's field holding the text typed through the live view (the view's dial, its first frame and the write included) | 322 ms |
+| Frames the view streamed over the four minutes held | 400 (2.9 MiB, 1.7 a second) |
+
+Chrome reported `157.0.8103.78`, as through the direct dial above. The view's frame rate is the screencast's on a page that does not change: Chrome sends a frame when the page paints, so a still sign-in form streams little, and a page that animates streams more.
+
+**The hop this does not measure** is the node process's relay channel in front of a real guest: the plane opening a stream on the channel a node dials, and the node dialing the engine for it. For the live view that chain runs in `internal/e2e` against the simulated backend (`TestAnInteractiveSessionLivesWhileItsViewerWatches` opens a view through the edge over TLS, exchanges frames both ways and holds an interactive session alive across idle timeouts by the view's activity alone), and CDP's forwarding is tested at the edge (`internal/edge/browsercdp_test.go`) against a fake engine, and the node's own dial of the engine is the same `DialBrowser` this test calls, which the direct runs above measured. A second node process on this host could have closed the gap, and is refused: a node's egress reconciliation takes the host's rules as its own and would strip the production node's guests' rules (#1197). So the measurement runs in process, touching only its own guests, with no recovery, no sweep and no reconciliation, under the host's lock, with the host's whole ruleset listed before and after: the 217 lines of difference were the production node's own jobs (three ended and six started meanwhile, each matched in its log), none of the test's, and the host's workspace tables (`inet billet_workspace`, `ip billet_workspace_nat`) read back byte for byte. The real tests now keep those tables as they stood (`keepWorkspaceTables`); before #1247 they removed them at their end, which on a host where they were the production node's own would have taken them away from it. While a real session runs, its namespace's veth (`bw-*`) is on the host, and a production node that restarts meanwhile, an upgrade's rollback included, refuses to start until it is gone (measured on this host the same day, from another test's veth); so a real test runs under the host's lock and only while no upgrade of the host is under way. Through this run the production node's process did not restart.
 
 ## What a node can start in a minute
 

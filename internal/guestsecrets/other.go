@@ -35,7 +35,7 @@ func (s *Store) Place(string) (int, error) { return 0, errNotLinux }
 func Listen() (*os.File, error) { return nil, errNotLinux }
 
 // Serve refuses outside a Linux guest.
-func Serve(context.Context, *os.File, func(Set) Answer, *slog.Logger) error { return errNotLinux }
+func Serve(context.Context, *os.File, Handlers, *slog.Logger) error { return errNotLinux }
 
 // Notify does nothing outside a Linux guest.
 func Notify() error { return nil }

@@ -926,6 +926,8 @@ COMPLETER_FILES=(
 	scripts/build/install-android-sdk.sh scripts/build/install-codeql-bundle.sh
 	scripts/build/install-firefox.sh scripts/build/install-google-chrome.sh
 	scripts/build/install-microsoft-edge.sh
+	scripts/build/install-claude-code.sh scripts/build/install-codex.sh
+	installers/claude-code.pin installers/codex.pin
 	scripts/helpers/install.sh scripts/helpers/etc-environment.sh scripts/helpers/os.sh
 	scripts/helpers/invoke-tests.sh scripts/helpers/Common.Helpers.psm1
 	scripts/tests/Helpers.psm1 scripts/tests/Android.Tests.ps1
@@ -936,6 +938,7 @@ COMPLETER_EXECUTED=(
 	scripts/build/install-android-sdk.sh scripts/build/install-codeql-bundle.sh
 	scripts/build/install-firefox.sh scripts/build/install-google-chrome.sh
 	scripts/build/install-microsoft-edge.sh scripts/helpers/invoke-tests.sh
+	scripts/build/install-claude-code.sh scripts/build/install-codex.sh
 )
 
 # check_completer passes or fails the gate on the image mounted at $1 carrying the
@@ -1567,6 +1570,20 @@ else
         with the workspace's secrets; a workspace could not be attached to"
 fi
 
+# THE CLONE'S STATUS SERVICE (#1150): a unit of its own, root's, which only a workspace's
+# agent starts, so it is wanted by no target; a guest without it proves a barrier revision
+# that says it clones, and its host would wait for an answer that never comes.
+GUEST_CLONE_UNIT="$MNT/etc/systemd/system/billet-guest-clone.service"
+if [ -f "$GUEST_CLONE_UNIT" ] && [ ! -L "$GUEST_CLONE_UNIT" ] &&
+	grep -Fxq 'ExecStart=/usr/libexec/billet/billet guest clone serve' "$GUEST_CLONE_UNIT" &&
+	! grep -q '^\[Install\]' "$GUEST_CLONE_UNIT" && ! grep -q '^User=' "$GUEST_CLONE_UNIT" &&
+	[ -z "$(find "$MNT/etc/systemd" "$MNT/usr/lib/systemd" -name 'billet-guest-clone.service' -path '*.wants/*' 2>/dev/null)" ]; then
+	pass "a workspace's clone has a status service of its own, root's, which only its agent starts"
+else
+	fail "no billet-guest-clone.service of its own running billet guest clone serve, enabled nowhere;
+        a workspace's host could never be told what became of its clone"
+fi
+
 # THE SECRETS' RECEIVER (#1008, ADR-043): a unit of its own, root's, which only a fork's
 # hold starts and waits for, so it is wanted by no target; a guest without it proves a
 # barrier revision that says it receives secrets, and every fork of its golden is refused.
@@ -1581,6 +1598,31 @@ else
 	fail "no billet-guest-secrets.service of its own running billet guest secrets serve, waited for
         and enabled nowhere; a fork of a golden built from this image would never be released"
 fi
+
+# BILLET_GUEST_CHECKOUT_GATE_BEGIN
+# THE CHECKOUT SERVICE (#1039): a unit of its own, root's, always started again, which
+# only a workspace's agent starts once its checkout is mounted, so no target wants or
+# requires it; a guest without it answers no host what its checkout holds, and every
+# removal without discard of a workspace from a golden of this image is refused. A search
+# for what enables it that fails is no proof that nothing does.
+GUEST_CHECKOUT_UNIT="$MNT/etc/systemd/system/billet-guest-checkout.service"
+guest_checkout_searched=0
+if guest_checkout_enabled=$(find "$MNT/etc/systemd" "$MNT/usr/lib/systemd" \( -path '*.wants/*' -o \
+	-path '*.requires/*' \) -name 'billet-guest-checkout.service'); then
+	guest_checkout_searched=1
+fi
+if [ -f "$GUEST_CHECKOUT_UNIT" ] && [ ! -L "$GUEST_CHECKOUT_UNIT" ] &&
+	grep -Fxq 'ExecStart=/usr/libexec/billet/billet guest checkout serve --checkout /run/billet/checkout' \
+		"$GUEST_CHECKOUT_UNIT" &&
+	grep -Fxq 'Restart=always' "$GUEST_CHECKOUT_UNIT" && grep -Fxq 'StartLimitIntervalSec=0' "$GUEST_CHECKOUT_UNIT" &&
+	! grep -q '^\[Install\]' "$GUEST_CHECKOUT_UNIT" && ! grep -q '^User=' "$GUEST_CHECKOUT_UNIT" &&
+	[ "$guest_checkout_searched" = 1 ] && [ -z "$guest_checkout_enabled" ]; then
+	pass "a workspace's checkout has a service of its own, root's, which only its agent starts"
+else
+	fail "no billet-guest-checkout.service of its own running billet guest checkout serve, always started
+        again and enabled nowhere; every removal without discard of a workspace of this image is refused"
+fi
+# BILLET_GUEST_CHECKOUT_GATE_END
 
 DOCKER_CACHE="$MNT/usr/local/bin/billet-docker-cache"
 if [ -x "$DOCKER_CACHE" ] && grep -Fq '[ "$status" = 100 ]' "$DOCKER_CACHE" &&

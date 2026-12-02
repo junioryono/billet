@@ -12,7 +12,7 @@ import (
 
 // KeptAssignmentUrgency is how long after billet received a direct assignment no runner
 // has taken that its tier buys a runner for it ahead of the admission order (#950,
-// ADR-045). GitHub cancels such an assignment five minutes after it made it
+// ADR-048). GitHub cancels such an assignment five minutes after it made it
 // (assignment-protocol.md U4), a runner must register before then to be given it
 // (U9), and GitHub took a median 37 s and a p90 of 121 s from a runner's registration
 // to giving it a job on the reference deployment's week to 2026-11-30, behind a
@@ -21,7 +21,7 @@ import (
 const KeptAssignmentUrgency = 2 * time.Minute
 
 // keptBook is what the listener knows of its tier's kept assignments: the ledger's
-// rows (migration 103), the first received first, and the timer that wakes the loop
+// rows (migration 108), the first received first, and the timer that wakes the loop
 // when the next of them turns urgent.
 //
 // THE POLL GOROUTINE'S ALONE: handle and reconcilePool are the only readers and
@@ -290,7 +290,7 @@ func endsKept(end alloc.KeptEnd, r alloc.KeptAssignment) bool {
 // to no job yet, launching or idle, will take one of the oldest kept assignments, and
 // the ones no runner will take are the rest. Counted against the kept rows alone,
 // never against GitHub's count of what waits: a count running ahead of the rows (an
-// assignment kept before migration 103, or one whose job id a row cannot carry) would
+// assignment kept before migration 108, or one whose job id a row cannot carry) would
 // otherwise leave one row uncovered however many runners were bought for it (Codex
 // review, 2026-12-02). If an assignment billet never kept is older than the rows, a
 // runner takes it instead and a kept one waits one more turn: the safe direction.

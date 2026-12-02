@@ -41,6 +41,7 @@ var wireTypes = map[string]any{
 	"BrowserProfile":                BrowserProfile{},
 	"BrowserSaved":                  BrowserSaved{},
 	"ProfileTransfer":               ProfileTransfer{},
+	"CloneOutcome":                  CloneOutcome{},
 	"CAResponse":                    CAResponse{},
 	"CacheAuthority":                CacheAuthority{},
 	"CacheAuthorityResponse":        CacheAuthorityResponse{},
@@ -103,6 +104,11 @@ var wireTypes = map[string]any{
 	"SecretSet":                     SecretSet{},
 	"SecretEntry":                   SecretEntry{},
 	"SecretSetIdentity":             SecretSetIdentity{},
+	"HomeDelivery":                  HomeDelivery{},
+	"HomeOwner":                     HomeOwner{},
+	"EFSHomeDelivery":               EFSHomeDelivery{},
+	"HomeBackend":                   HomeBackend{},
+	"WorkspaceClone":                WorkspaceClone{},
 	"PreviewURL":                    PreviewURL{},
 	"OpenWorkspaceCompute":          OpenWorkspaceCompute{},
 	"OpenWorkspaceComputesResponse": OpenWorkspaceComputesResponse{},
@@ -1291,7 +1297,8 @@ func TestEveryTopLevelBodyHasADirection(t *testing.T) {
 		"LogReadResult", "LogReadSpec", "AttachSpec", "WorkspaceCommand", "WorkspaceResult", "WorkspaceCapability",
 		"SnapshotEvidence", "GenerationEvidence", "GoldenDisk", "OpenWorkspaceCompute", "SSHAttachSpec", "MemoryGuard",
 		"WorkspaceNetwork", "WorkspaceDelivery", "PreviewURL", "BrowserStart", "BrowserStarted", "SecretSet",
-		"SecretEntry", "SecretSetIdentity", "BrowserProfile", "BrowserSaved", "ProfileTransfer"}
+		"SecretEntry", "SecretSetIdentity", "BrowserProfile", "BrowserSaved", "ProfileTransfer", "HomeDelivery",
+		"HomeOwner", "EFSHomeDelivery", "HomeBackend", "WorkspaceClone", "CloneOutcome"}
 
 	for _, name := range nested {
 		if directionOf(name) != insideOther {

@@ -133,6 +133,14 @@ type Runner struct {
 	// browsers are the browser sessions' starts this process answered (#1022), each by its
 	// compute, so a launch asked again finds the start it answered and answers it again.
 	browsers browserStarts
+	// savedStops are the computes whose VMM this process stopped on a saved checkout
+	// (#1039), so a removal asked again after its answer was lost is answered by that stop.
+	savedStops savedStops
+	// givenElsewhere holds each compute whose home an attach said it gave somewhere other
+	// than its record names, as the homeRecord marking it (#513): every start and release of
+	// that compute is refused while the process lives, whether or not its record could be
+	// written so.
+	givenElsewhere sync.Map
 	// profiles is where browser contexts' profiles are spooled (#1023, WithBrowserProfiles),
 	// empty for a node that keeps none.
 	profiles string
@@ -180,6 +188,12 @@ type Runner struct {
 	// power puts back the host's full CPU ceiling before a launch; nil on a
 	// node with no idle power policy.
 	power PowerRestorer
+	// homes attach a workspace owner's home on each backend this node provisions,
+	// by the backend's kind (#513); none attaches no home, and a start carrying one is
+	// refused before anything is asked of the backend.
+	homes map[string]HomeAttacher
+	// homeRecords is where this node records what each compute was given to a home.
+	homeRecords string
 
 	// tending serializes Tend, which mutates custody entries in place and issues
 	// backend calls between reads. Separate from mu, which guards the map itself
@@ -1846,6 +1860,10 @@ func (r *Runner) purgeDiscarded(ctx context.Context) {
 // has not yet been written. It cannot race a starting job either — the list is
 // taken first, so anything in it predates the query that judges it.
 func (r *Runner) Sweep(ctx context.Context) error {
+	// HELD HOMES' MARKS FIRST, whatever the backend answers: they are this node's own
+	// files, and a list that fails at every sweep must not keep one from its record (#513).
+	r.repairHeldMarks(ctx)
+
 	instances, err := r.provider.List(ctx)
 	if err != nil {
 		return fmt.Errorf("node: list running instances: %w", err)
@@ -1882,6 +1900,7 @@ func (r *Runner) Sweep(ctx context.Context) error {
 	// workspace whose DHCP stopped is served again on the same look.
 	r.reconcileEgress(ctx, instances)
 	r.keepWorkspaces(ctx, instances)
+	r.releaseUnchargedHomes(ctx, instances)
 
 	// A SPOOL A REMOVAL FAILED ON IS TRIED AGAIN HERE, not only at a registration a healthy
 	// node may not make for days: it may be an end user's profile, in plaintext. ONLY ONCE THE

@@ -127,7 +127,12 @@ var migrationsAreFrozen = map[int]struct{ Name, Sum string }{
 	100: {"workspace_secrets_refusal", "cfa3f4b8e0e29dbd642d2db0c6b7d23df497befbaab78e155438de5aef3599e7"},
 	101: {"browser_sessions", "999c7d66627fcb493b24168ddea47f949858f22ae29c7bc443c224f32dacf103"},
 	102: {"browser_contexts", "548296777de45c85d07f62128de02a276239804824f679fc843010b36466da33"},
-	103: {"kept_assignments", "48d4c21bee4c9df7cc8469a9125246b335c11832d5072bd46cb1d0fec67ac6be"},
+	103: {"workspace_removal_guard", "f8aa873eee5035d4c47835f9ad9616361eaaa446c565df58d47dd6867fb5e655"},
+	104: {"efs_homes", "1246eb5f444be46fe1c4e74a1ff795d331bf096e989068d155b1ddffd5e3c7df"},
+	105: {"browser_live_views", "7960d6408bef08147b80571deb6f1d543f9c9e1c5aa6a95624b09432ea3970e7"},
+	106: {"workspace_clone", "9c24b2dcfb2c075862e61ebc39592221872adcf7e542b532c6b21521d43d60fd"},
+	107: {"workspace_forks", "5b483f157a7c0c0974b7b9acdced447c0d08950817c152c9f0a1edcf315bbd71"},
+	108: {"kept_assignments", "48d4c21bee4c9df7cc8469a9125246b335c11832d5072bd46cb1d0fec67ac6be"},
 }
 
 func TestNoShippedMigrationHasBeenEdited(t *testing.T) {

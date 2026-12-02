@@ -191,6 +191,10 @@ func (p *browserProfiles) Pull(ctx context.Context, node string, s browser.Sessi
 		return 0, fmt.Errorf("version %s records no saved profile", v.ID)
 	}
 
+	if v.ContextID == "" || v.ContextID != s.ContextID {
+		return 0, fmt.Errorf("version %s is not of session %s's context", v.ID, s.ID)
+	}
+
 	if err := p.inStore(v); err != nil {
 		return 0, err
 	}
@@ -406,6 +410,10 @@ func (p *browserProfiles) Push(ctx context.Context, node string, s browser.Sessi
 	nodeapi.BrowserProfile, error,
 ) {
 	want := nodeapi.BrowserProfile{Size: v.PlainSize, Digest: v.PlainDigest}
+	if v.ContextID == "" || v.ContextID != s.ContextID {
+		return nodeapi.BrowserProfile{}, fmt.Errorf("version %s is not of session %s's context", v.ID, s.ID)
+	}
+
 	if !nodeapi.ValidProfile(want) || v.State == browser.VersionSaving || v.State == browser.VersionFailed {
 		return nodeapi.BrowserProfile{}, fmt.Errorf("version %s is %s, with no profile to restore", v.ID, v.State)
 	}

@@ -90,6 +90,10 @@ func completedTree(t *testing.T, name string) string {
 		write("opt/hostedtoolcache/CodeQL/2.23.3/x64/codeql/codeql", "#!/bin/sh\necho 2.23.3\n", 0o755)
 		write("opt/hostedtoolcache/CodeQL/2.23.3/x64/pinned-version", "", 0o644)
 		write("opt/hostedtoolcache/CodeQL/2.23.3/x64.complete", "", 0o644)
+	case "claude-code":
+		write("usr/local/bin/claude", "#!/bin/sh\n", 0o755)
+	case "codex":
+		write("usr/local/bin/codex", "#!/bin/sh\n", 0o755)
 	case "firefox":
 		write("usr/bin/firefox", "#!/bin/sh\n", 0o755)
 		write("usr/bin/geckodriver", "#!/bin/sh\n", 0o755)
@@ -401,6 +405,8 @@ func TestTheGateRequiresTheCompleter(t *testing.T) {
 			"scripts/build/install-android-sdk.sh", "scripts/build/install-codeql-bundle.sh",
 			"scripts/build/install-firefox.sh", "scripts/build/install-google-chrome.sh",
 			"scripts/build/install-microsoft-edge.sh",
+			"scripts/build/install-claude-code.sh", "scripts/build/install-codex.sh",
+			"installers/claude-code.pin", "installers/codex.pin",
 			"scripts/helpers/install.sh", "scripts/helpers/etc-environment.sh", "scripts/helpers/os.sh",
 			"scripts/helpers/invoke-tests.sh", "scripts/helpers/Common.Helpers.psm1",
 			"scripts/tests/Android.Tests.ps1", "scripts/tests/Browsers.Tests.ps1", "scripts/tests/Toolset.Tests.ps1"} {
@@ -474,7 +480,8 @@ func TestTheGateHoldsTheManifestToWhatTheImageLeavesOut(t *testing.T) {
 
 	const all = `{"name":"android-sdk","space":1048576},{"name":"codeql","space":1048576},` +
 		`{"name":"firefox","space":1048576},{"name":"google-chrome","space":1048576},` +
-		`{"name":"microsoft-edge","space":1048576}`
+		`{"name":"microsoft-edge","space":1048576},{"name":"claude-code","space":1048576},` +
+		`{"name":"codex","space":1048576}`
 	for name, tc := range map[string]struct {
 		manifest, failed, says string
 	}{

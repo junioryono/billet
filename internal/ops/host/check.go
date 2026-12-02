@@ -364,8 +364,10 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 		reportLocalBackupAge(ctx, env)
 		reportLedgerRoom(env, cfg)
 		reportEdgePreviews(env, cfg)
+		reportPreviewContract(ctx, env, cfg, skipNetworkProbes, scrapeStripped)
 		reportBackupAge(ctx, env, cfg, skipNetworkProbes)
 		reportBedrockPrincipal(ctx, env, cfg, skipNetworkProbes, bedrockWhoami)
+
 		reportTimer(ctx, env, "updates", deploy.UpgradeTimerName,
 			"a recorded rollout waits on this host until somebody runs "+
 				"billet host-upgrade --from-rollout")
@@ -376,6 +378,12 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 		}
 
 		reportSealingKeys(ctx, env, cfg, a, skipNetworkProbes)
+
+		// A HOME CONFINED TO ITS OWNER, OR NO WORKSPACE (#1176): the file system's policy,
+		// encryption, access points, mount targets and the client role's mint, each proved.
+		if err := checkEFSHomes(ctx, env, cfg, a, skipNetworkProbes); err != nil {
+			return report, err
+		}
 
 		// NOT ON THE UPGRADE'S QUIESCENT PROBE, whose stopped-service window pays for
 		// every read, and which decides nothing from this.

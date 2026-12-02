@@ -1,0 +1,21 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "BilletHomesClient",
+      "Effect": "Allow",
+      "Action": [
+        "elasticfilesystem:ClientMount",
+        "elasticfilesystem:ClientWrite"
+      ],
+      "Resource": [
+        "arn:TFPARTITION:elasticfilesystem:TFREGION:TFACCOUNT:file-system/fs-TFFILESYSTEM"
+      ],
+      "Condition": {
+        "StringLike": {
+          "elasticfilesystem:AccessPointArn": "arn:TFPARTITION:elasticfilesystem:TFREGION:TFACCOUNT:access-point/*"
+        }
+      }
+    }
+  ]
+}

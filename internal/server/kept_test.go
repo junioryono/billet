@@ -195,7 +195,7 @@ func (st *keptStage) keptJobs(t *testing.T) []string {
 // A KEPT ASSIGNMENT WAITS ITS TIER'S TURN FOR TWO MINUTES, THEN BUYS ONE RUNNER AHEAD OF
 // IT, and no more: GitHub cancels an assignment no runner took at five minutes however
 // soon room frees, and a runner must register well before then to be given it. The
-// large tier the order holds the room for loses it, which is the trade ADR-045 makes.
+// large tier the order holds the room for loses it, which is the trade ADR-048 makes.
 func TestAKeptAssignmentBuysAheadOfTheOrderOnceUrgent(t *testing.T) {
 	t.Parallel()
 

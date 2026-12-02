@@ -1,15 +1,16 @@
 // Package agentauth is the words a workspace's guest and its node share for the
 // agent's own authentication (ADR-017, #513): the owner a credential home belongs
-// to, the home a guest mounts, and the model credential a key helper prints; and for
-// the repository token billet mints the workspace (#512), which its git credential
-// helper prints.
+// to, the home a guest mounts, and the Bedrock credential billet can mint for an
+// owner's role; and for the repository token billet mints the workspace (#512),
+// which its git credential helper prints.
 //
 // THE AGENT'S CREDENTIALS ARE ITS USER'S, AND BILLET NEVER HANDLES A SIGN-IN. A
 // subscription user signs in through the agent's own flow, into a home only their
-// workspaces mount, and nothing here reads what the agent wrote there. An API key or
-// a Bedrock credential reaches the guest through MMDS, which is the one place either
-// is rendered: Document is the only method that writes a secret, and every other
-// rendering of every type here redacts it.
+// workspaces mount, and nothing here reads what the agent wrote there. A home's key
+// reaches its guest only over the guest's root receiver, never its metadata (ADR-043),
+// and an API key is a workspace secret its owner declares. A Document method is the
+// only one that writes a secret, and every other rendering of every type here
+// redacts it.
 //
 // A LEAF: the standard library and awssig. The server, the provider, the node and
 // the guest's commands import it, so it holds no HTTP client and no mount; the
@@ -24,16 +25,9 @@ import (
 	"strconv"
 )
 
-// The keys a workspace guest reads its authentication at, under the MMDS
-// document's latest/meta-data/billet, where the runner's own keys are.
-const (
-	MetadataHome            = "home"
-	MetadataModelCredential = "model-credential"
-)
-
-// maxDocument bounds a document a guest reads back. Both are a few hundred bytes;
-// the bound is here because what MMDS returns is the guest's view of a service the
-// guest can reach, read by a command running as root.
+// maxDocument bounds a document a guest reads back. Each is a few hundred bytes; the
+// bound is here because what a guest reads is the view of a service the guest can
+// reach, read by a command running as root.
 const maxDocument = 16 << 10
 
 // Owner is who a credential home and a model credential belong to: a GitHub user

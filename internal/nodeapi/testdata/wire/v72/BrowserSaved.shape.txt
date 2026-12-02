@@ -1,0 +1,6 @@
+BrowserSaved.profile tag omitempty
+BrowserSaved.profile pointer
+BrowserSaved.profile.size int64
+BrowserSaved.profile.digest string
+BrowserSaved.nothing_kept tag omitempty
+BrowserSaved.nothing_kept bool
