@@ -266,6 +266,40 @@ func Presign(
 	return req.URL.String() + "&X-Amz-Signature=" + signature, nil
 }
 
+// Scope is the credential scope SigV4 signs under at now: day, region, service and the
+// terminator, joined by "/".
+func Scope(region, service string, now time.Time) string {
+	return strings.Join([]string{now.UTC().Format(amzDayFormat), region, service, terminator}, "/")
+}
+
+// SignCanonical is the hex signature of a canonical request its caller built: the string
+// to sign over it at now, under creds' secret and the scope for region and service. For a
+// protocol whose canonical request is not an HTTP request's (EFS's IAM mount), so its
+// signature is still this package's one HMAC chain.
+func SignCanonical(creds Credentials, region, service string, now time.Time, canonicalRequest string) (string,
+	error,
+) {
+	if creds.AccessKeyID == "" || creds.SecretAccessKey == "" {
+		return "", ErrNoCredentials
+	}
+
+	if strings.TrimSpace(region) == "" || strings.TrimSpace(service) == "" {
+		return "", errors.New("aws: signing needs a region and service")
+	}
+
+	now = now.UTC()
+
+	stringToSign := strings.Join([]string{
+		algorithm,
+		now.Format(amzDateFormat),
+		Scope(region, service, now),
+		SHA256Hex([]byte(canonicalRequest)),
+	}, "\n")
+
+	return hex.EncodeToString(hmacSHA256(
+		signingKeyFor(creds.SecretAccessKey, now.Format(amzDayFormat), region, service), stringToSign)), nil
+}
+
 func signingKeyFor(secret, day, region, service string) []byte {
 	key := hmacSHA256([]byte("AWS4"+secret), day)
 	key = hmacSHA256(key, region)
