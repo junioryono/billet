@@ -35,6 +35,7 @@ type hybridInputs struct {
 	sshIngress                                 []string
 	keyName, localUser, localImage             string
 	builder, cache                             bool
+	homes                                      string
 	localSite, cloudSite                       string
 	kernelImage, cephUser, cephKey             string
 	cacheListen, cacheGuest                    string
@@ -106,6 +107,10 @@ func cmdInitHybrid(ctx context.Context, env cli.Env, args []string) error {
 			"admitting runners to it, the orchestrator gains node.ebs_s3 and a node.cache listener, "+
 			"and both hosts declare the site their storage belongs to (you supply the listener's "+
 			"TLS pair)")
+	homes := fs.String("homes", "",
+		"where workspace owners' credential homes live: efs makes the module's EFS homes and "+
+			"declares the outputs `billet init homes` fills server.workspaces.homes from; empty, "+
+			"or cephfs, provisions nothing in the Terraform root")
 	localSite := fs.String("local-site", "",
 		"the name of the place the Firecracker host is in, whose store is its Ceph cluster "+
 			"(default "+initconfig.HybridDefaultLocalSite+"; with --cache)")
@@ -144,6 +149,12 @@ func cmdInitHybrid(ctx context.Context, env cli.Env, args []string) error {
 	// unequal against the trimmed value the outputs carry — a refusal naming two
 	// regions that print identically.
 	*name, *region = strings.TrimSpace(*name), strings.TrimSpace(*region)
+
+	switch *homes {
+	case "", config.HomesCephFS, config.HomesEFS:
+	default:
+		return fmt.Errorf("--homes is %q: %s, %s, or empty", *homes, config.HomesCephFS, config.HomesEFS)
+	}
 
 	// WHICH FLAGS WERE ACTUALLY PASSED, so the re-run command the runbook prints
 	// repeats a --config the operator named and not the per-user default.
@@ -252,6 +263,7 @@ func cmdInitHybrid(ctx context.Context, env cli.Env, args []string) error {
 		LocalImage:       *localImage,
 		Builder:          *builder,
 		Cache:            *cache,
+		Homes:            *homes == config.HomesEFS,
 		LocalSite:        *localSite,
 		CloudSite:        *cloudSite,
 		Host: initconfig.HostInputs{
@@ -304,7 +316,7 @@ func cmdInitHybrid(ctx context.Context, env cli.Env, args []string) error {
 		localVCPU: *localVCPU, cloudVCPU: *maxVCPU, localMemory: *localMemory, cloudMemory: *maxMemory,
 		instanceTypes: instanceTypes, priceOverrides: priceOverrides, sshIngress: sshIngress,
 		keyName: *keyName, localUser: *localUser, localImage: *localImage, builder: *builder,
-		cache: *cache, localSite: *localSite, cloudSite: *cloudSite,
+		cache: *cache, homes: *homes, localSite: *localSite, cloudSite: *cloudSite,
 		kernelImage: *kernelImage, cephUser: *cephUser, cephKey: *cephKeyring,
 		cacheListen: *cacheListen, cacheGuest: *cacheGuest, out: *out, generation: gen,
 	}
@@ -579,6 +591,10 @@ func hybridFlags(in hybridInputs) []string {
 	if in.builder {
 		out = append(out, "--builder")
 	}
+	if in.homes != "" {
+		out = append(out, "--homes", in.homes)
+	}
+
 	if in.cache {
 		out = append(out, "--cache")
 	}
@@ -683,6 +699,10 @@ func renderHybridRunbook(in hybridInputs, p initconfig.HybridParams, trusted, ca
 		b.WriteString(", and the untrusted runner security group")
 	}
 	b.WriteString(". Read the plan: the ledger volume carries `prevent_destroy`, and `go run ./scripts/tfclassify` says what a later change costs a running deployment.\n\n")
+	if p.Homes {
+		b.WriteString("With `--homes efs` it also makes the EFS homes: an encrypted file system with billet's deny-only policy, a mount target, the client role and the controller's grant. Print their `server.workspaces.homes` block from the outputs, never by hand, and merge it under `server.workspaces` when you configure workspaces (docs/deploying/efs-homes.md):\n\n")
+		b.WriteString("```bash\nbillet init homes --backend efs --terraform-output outputs.json\n```\n\n")
+	}
 
 	b.WriteString("## 3. Render the prepare phase\n\n")
 	fmt.Fprintf(&b, "```bash\nbillet init hybrid --out %s %s --terraform-output outputs.json\n```\n\n", cli.ShellArg(dir), flags)

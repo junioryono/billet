@@ -193,6 +193,11 @@ type HybridParams struct {
 	// in its own Ceph pools, and an EC2 job cannot reach them across the WAN, so
 	// the cloud half needs a store of its own and cache keys are scoped by site.
 	Cache bool
+	// Homes keeps workspace owners' credential homes on EFS (#1184): the module makes
+	// the file system, its policy, the client role and the control plane's grant, and
+	// the root re-exports the three outputs `billet init homes` fills
+	// server.workspaces.homes from.
+	Homes bool
 	// LocalSite and CloudSite name those two places. Empty defaults to "home"
 	// and to the region, which is what an operator would write anyway.
 	LocalSite string
@@ -1100,6 +1105,16 @@ module "billet" {
 `)
 	}
 
+	if p.Homes {
+		b.WriteString(`
+  # OWNERS' HOMES ON EFS: an encrypted file system with billet's deny-only policy, a
+  # mount target in this subnet, the client role each workspace's credential is minted
+  # from, and the controller's grant to make each owner's access point. The three
+  # homes_* outputs below fill server.workspaces.homes through billet init homes.
+  enable_homes = true
+`)
+	}
+
 	if p.Builder {
 		b.WriteString(`
   # THE BUILDER'S GRANT, so ` + "`billet ami build`" + ` runs on the controller with its
@@ -1305,6 +1320,25 @@ output %q {
   value       = module.billet.availability_zone
 }
 `, HybridOutputCacheBucket, HybridOutputCachePrefix, HybridOutputAvailabilityZone)
+	}
+
+	if p.Homes {
+		fmt.Fprintf(&b, `
+output %q {
+  description = "server.workspaces.homes.efs.file_system_id, which billet init homes reads."
+  value       = module.billet.homes_file_system_id
+}
+
+output %q {
+  description = "server.workspaces.homes.efs.region, which billet init homes reads."
+  value       = module.billet.homes_region
+}
+
+output %q {
+  description = "server.workspaces.homes.efs.client_role_arn, which billet init homes reads."
+  value       = module.billet.homes_client_role_arn
+}
+`, HomesOutputFileSystemID, HomesOutputRegion, HomesOutputClientRoleARN)
 	}
 
 	fmt.Fprintf(&b, `
