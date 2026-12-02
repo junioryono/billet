@@ -495,9 +495,13 @@ func teardown(t *testing.T, s Sandbox, n sandboxNet, m *made) {
 
 	// THE CHROOT BASE, only once no jail is left in it.
 	if m.chroot {
-		jails, err := filepath.Glob(filepath.Join(s.ChrootBase, "firecracker-*", "billet-*"))
+		// ANY EXECUTABLE'S DIRECTORY, as the provider finds them, and only once nothing
+		// rooted in the base is left running.
+		jails, err := filepath.Glob(filepath.Join(s.ChrootBase, "*firecracker*", "*"))
 
 		switch {
+		case !ended:
+			t.Errorf("realsandbox: %s is left, since what ran in it could not all be ended", s.ChrootBase)
 		case err != nil || len(jails) > 0:
 			t.Errorf("realsandbox: %s still holds jails, so it is left: %v (%v)", s.ChrootBase, jails, err)
 		default:

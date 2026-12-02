@@ -663,6 +663,11 @@ func checkEgress(ctx context.Context, env cli.Env, cfg *config.Config) error {
 	owned.state, owned.stateErr = egress.LookAtExclusion()
 	owned.foreign, owned.foreignErr = egress.ForeignRules(ctx, app.EgressStateDir(cfg))
 
+	if last := owned.state.Last.StateDir; owned.stateErr == nil && !owned.state.Held && last != "" &&
+		last != app.EgressStateDir(cfg) {
+		owned.lastGuests, owned.lastErr = egress.LastOwnersGuests(last)
+	}
+
 	return errors.Join(capable, judgeEgressOwner(env, cfg, owned))
 }
 
@@ -674,6 +679,10 @@ type egressOwnership struct {
 	stateErr   error
 	foreign    []egress.ForeignRule
 	foreignErr error
+	// lastGuests are the guests the last owner, another node, holds a record of while
+	// nobody holds the tables: a flush empties the tables of them, never its records.
+	lastGuests []egress.ForeignRule
+	lastErr    error
 }
 
 // judgeEgressOwner says who owns this network namespace's egress tables and which rules
@@ -737,6 +746,28 @@ func judgeEgressOwner(env cli.Env, cfg *config.Config, owned egressOwnership) er
 		default:
 			fmt.Fprintf(env.Stdout, "         %s carries the rules of %s, which %s holds no record of, and no "+
 				"device holds it: the node that owns the tables takes them off\n", r.Interface, r.Key, own)
+		}
+	}
+
+	if owned.lastErr != nil {
+		refused = append(refused, fmt.Errorf("which guests the last owner, %s, holds a record of could not be "+
+			"told: %w", owned.state.Last.StateDir, owned.lastErr))
+		fmt.Fprintf(env.Stdout, "         which guests the last owner, %s, holds a record of could not be told: %v\n",
+			owned.state.Last.StateDir, owned.lastErr)
+	}
+
+	for _, g := range owned.lastGuests {
+		switch {
+		case g.PresentErr != nil:
+			refused = append(refused, fmt.Errorf("whether a device holds %s, the last owner's guest %s's, could "+
+				"not be told: %w", g.Interface, g.Key, g.PresentErr))
+			fmt.Fprintf(env.Stdout, "         %s, the last owner's guest %s's, may still be a device: %v\n",
+				g.Interface, g.Key, g.PresentErr)
+		case g.Present:
+			refused = append(refused, fmt.Errorf("%w: %s on %s, of which %s holds a record", egress.ErrTablesInUse,
+				g.Key, g.Interface, owned.state.Last.StateDir))
+			fmt.Fprintf(env.Stdout, "         %s is still a device of %s, a guest the last owner, %s, holds a "+
+				"record of: this node waits for it to end\n", g.Interface, g.Key, owned.state.Last.StateDir)
 		}
 	}
 

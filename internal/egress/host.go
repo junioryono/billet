@@ -501,7 +501,29 @@ func (h *Host) mayTakeOver(ctx context.Context, previous string) error {
 	return nil
 }
 
-// recordsIn reads every guest's record in stateDir: none when the directory is not there.
+// LastOwnersGuests reads, changing nothing, the guests the last owner's state directory,
+// previous, holds a record of, and whether a device holds each one's interface: what keeps
+// a node from taking tables that owner can still put back (mayTakeOver). An error is
+// could-not-tell.
+func LastOwnersGuests(previous string) ([]ForeignRule, error) {
+	held, err := recordsIn(previous)
+	if err != nil {
+		return nil, err
+	}
+
+	guests := make([]ForeignRule, 0, len(held))
+
+	for i := range held {
+		g := ForeignRule{Key: held[i].Key, Interface: held[i].Interface}
+		g.Present, g.PresentErr = kernelLinkPresent(g.Interface)
+		guests = append(guests, g)
+	}
+
+	return guests, nil
+}
+
+// recordsIn reads every guest's record in stateDir: none when the directory is not there,
+// which a node's sandbox can also make of one it cannot see (ADR-049).
 func recordsIn(stateDir string) ([]attachmentFile, error) {
 	entries, err := os.ReadDir(stateDir)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -1851,8 +1873,11 @@ func (h *Host) Reconcile(ctx context.Context, running map[string]bool) {
 	// AND THE OWNER OF THIS NAMESPACE'S TABLES CAN HAVE GONE (#1197).
 	if h.Ready() != nil {
 		h.prepareLocked(ctx)
-	} else if h.Owns() {
-		// AND EVERY SWEEP OF AN OWNER, since a device can go after its prepare.
+	}
+
+	// AND EVERY SWEEP OF AN OWNER, ready or not (a flushed guard), since a device can go
+	// after its prepare.
+	if h.Owns() {
 		h.clearForeignGone(ctx)
 	}
 

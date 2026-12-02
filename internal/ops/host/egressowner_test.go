@@ -64,6 +64,16 @@ func TestTheCheckSaysWhoOwnsTheEgressTables(t *testing.T) {
 				foreign: []egress.ForeignRule{running}}, tiers: listed,
 			wantSaid: []string{"this one owned them last", "a launch given that name is refused while it runs"},
 		},
+		"the last owner's guest still a device after a flush": {
+			owned: egressOwnership{state: egress.ExclusionState{Last: egress.Holder{PID: 9, StateDir: "/srv/other/egress"}},
+				lastGuests: []egress.ForeignRule{running}}, tiers: listed, wantErr: true, wantIs: egress.ErrTablesInUse,
+			wantSaid: []string{"bt-7 is still a device of billet-0123456789abcdef", "/srv/other/egress"},
+		},
+		"the last owner's records that could not be read": {
+			owned: egressOwnership{state: egress.ExclusionState{Last: egress.Holder{PID: 9, StateDir: "/srv/other/egress"}},
+				lastErr: errors.New("permission denied")}, tiers: listed, wantErr: true,
+			wantSaid: []string{"the last owner, /srv/other/egress, holds a record of could not be told"},
+		},
 		"another's guest running while this node owns them": {
 			owned: egressOwnership{state: mine, foreign: []egress.ForeignRule{running}}, tiers: listed,
 			wantSaid: []string{"a launch given that name is refused while it runs"},

@@ -115,6 +115,10 @@ func (p *Provider) EgressReady() error {
 // another node's running guest keeps it from it, or that could not be told. Nil when it
 // holds it, a host not ready for any other reason (a flushed guard) among them; and
 // without an egress host, which shares nothing.
+//
+// READ WITHOUT A LOCK THAT ORDERS IT AGAINST Host.Close, which is safe because the node
+// closes its egress host only after its runtime, and every caller here, has returned
+// (internal/app's stopEgress, deferred after the runtime's Run).
 func (p *Provider) ownedElsewhere() error {
 	if p.egress == nil || p.egress.Owns() {
 		return nil

@@ -325,6 +325,11 @@ func lookAt(path string) (ExclusionState, error) {
 			last = Holder{}
 		}
 
+		// STILL FREE ONCE THE RECORD IS READ, or the record may be a new holder's.
+		if _, heldNow, err := lockedByAnyone(f); err != nil || heldNow {
+			return ExclusionState{}, fmt.Errorf("egress: %s was taken while it was looked at (%w)", path, err)
+		}
+
 		return ExclusionState{Last: last}, nil
 	}
 
