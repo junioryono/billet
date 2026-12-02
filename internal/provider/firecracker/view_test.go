@@ -146,6 +146,8 @@ func theForkView() string {
 type syncedDevices struct {
 	mu     sync.Mutex
 	synced []string
+	// onSync, when set, is called at each sync, before it is recorded.
+	onSync func(device string)
 }
 
 type recordingDisk struct {
@@ -155,6 +157,10 @@ type recordingDisk struct {
 }
 
 func (d recordingDisk) Sync() error {
+	if d.s.onSync != nil {
+		d.s.onSync(d.device)
+	}
+
 	d.s.mu.Lock()
 	d.s.synced = append(d.s.synced, d.device)
 	d.s.mu.Unlock()
@@ -219,9 +225,16 @@ func TestAViewIsTakenWhileItsSourcesGuestHoldsItsCheckout(t *testing.T) {
 
 	h, g := viewSourceHarness(t, aSourceSpec(t))
 
-	var heldAtSnapshot, flushedAtSnapshot bool
+	var heldAtSnapshot, flushedAtSnapshot, heldAtSync bool
 
-	synced := &syncedDevices{}
+	// WHETHER THE LAST WRITE-BACK OF THE CHECKOUT CAME WHILE IT WAS HELD: one before the
+	// hold proves nothing of what its guest wrote after.
+	synced := &syncedDevices{onSync: func(device string) {
+		if device == theCheckoutDevice {
+			_, frozen := g.asked()
+			heldAtSync = frozen == 1 && len(g.thawed) == 0
+		}
+	}}
 	open := h.p.openDisk
 	h.p.openDisk = func(device string) (diskHandle, error) {
 		d, err := open(device)
@@ -242,9 +255,9 @@ func TestAViewIsTakenWhileItsSourcesGuestHoldsItsCheckout(t *testing.T) {
 		t.Fatalf("TakeView = %q, %v; want %s", snap, err, theCheckout+viewSnapPrefix+theView)
 	}
 
-	if !heldAtSnapshot || !flushedAtSnapshot {
-		t.Errorf("at the snapshot the checkout was held %t and written back %t, want both", heldAtSnapshot,
-			flushedAtSnapshot)
+	if !heldAtSnapshot || !flushedAtSnapshot || !heldAtSync {
+		t.Errorf("at the snapshot the checkout was held %t and written back %t (the last time while held %t), "+
+			"want all three", heldAtSnapshot, flushedAtSnapshot, heldAtSync)
 	}
 
 	if requests, frozen := g.asked(); !slices.Equal(requests, []string{guestcheckout.RequestHold}) || frozen != 1 {
@@ -290,6 +303,32 @@ func TestAViewNotProvedTakenWhileHeldIsRemoved(t *testing.T) {
 
 	if _, held, err := h.disk.WorkspaceView(t.Context(), theCheckout, h.p.owner, theView); err != nil || held {
 		t.Errorf("a view not proved taken while held was left: %t, %v", held, err)
+	}
+}
+
+// A VIEW WHOSE GUEST LET GO OF ITS HOLD BEFORE THE SNAPSHOT WAS CONFIRMED IS REMOVED, AND
+// ASKED AGAIN, however soon it was confirmed: a guest whose service ended, or whose freeze
+// ended early, held nothing the snapshot can be said to have caught.
+func TestAViewWhoseHoldWasLetGoIsRemoved(t *testing.T) {
+	t.Parallel()
+
+	h, g := viewSourceHarness(t, aSourceSpec(t))
+
+	h.disk.mu.Lock()
+	h.disk.onSnapshot = g.letGoNow
+	h.disk.mu.Unlock()
+
+	snap, err := h.p.TakeView(t.Context(), theInstance, theWorkspaceID, theView)
+	if err == nil || snap != "" || errors.Is(err, provider.ErrForkRefused) {
+		t.Fatalf("a view whose hold was let go = %q, %v; want could-not-tell", snap, err)
+	}
+
+	if calls := h.disk.calledViews(); len(calls) < 3 || !strings.HasPrefix(calls[len(calls)-1], "remove ") {
+		t.Errorf("the store was asked %q, want the view removed last", calls)
+	}
+
+	if _, held, err := h.disk.WorkspaceView(t.Context(), theCheckout, h.p.owner, theView); err != nil || held {
+		t.Errorf("a view whose hold was let go was left: %t, %v", held, err)
 	}
 }
 

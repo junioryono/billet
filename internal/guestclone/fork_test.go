@@ -176,6 +176,59 @@ func TestAForkCopiesTheViewWholeAndLeavesItOnItsOwnBranch(t *testing.T) {
 	}
 }
 
+// NOTHING THE SOURCE'S REPOSITORY CONFIGURES TO RUN RUNS IN A FORK: its hooks (one for
+// every ref the fork's branch moves) and its fsmonitor are copied as its owner's files, and
+// the fork answers copied without either having run.
+func TestAForkRunsNoHookOrMonitorItsSourceConfigures(t *testing.T) {
+	t.Parallel()
+
+	view, head := sourceView(t)
+	dir := checkout(t)
+	marks := t.TempDir()
+
+	script := func(name string) string {
+		return "#!/bin/sh\ntouch '" + filepath.Join(marks, name) + "'\nexit 0\n"
+	}
+
+	for _, hook := range []string{"reference-transaction", "post-checkout", "pre-push", "post-index-change"} {
+		if err := forkSafeWriteFile(filepath.Join(view, ".git", "hooks", hook), []byte(script(hook)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	monitor := filepath.Join(t.TempDir(), "fsmonitor")
+	if err := forkSafeWriteFile(monitor, []byte(script("fsmonitor")), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	gitIn(t, view, "config", "core.fsmonitor", monitor)
+
+	// THE SPOILS ARE LIVE: git run in the view as anyone would run it runs them.
+	gitIn(t, view, "update-ref", "refs/heads/probe", "HEAD")
+	gitIn(t, view, "update-ref", "-d", "refs/heads/probe")
+
+	if _, err := os.Stat(filepath.Join(marks, "reference-transaction")); err != nil {
+		t.Fatalf("the view's hook did not run where git runs it, so this proves nothing: %v", err)
+	}
+
+	if err := os.RemoveAll(marks); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Mkdir(marks, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	out := Fork(t.Context(), ForkRequest{Branch: "billet/fork"}, view, dir, gitOptions())
+	if out.State != Cloned || out.Commit != head {
+		t.Fatalf("a fork of a repository with hooks answered %+v, want copied at %s", out, head)
+	}
+
+	if ran, err := os.ReadDir(marks); err != nil || len(ran) != 0 {
+		t.Errorf("the fork ran what its source configures: %v, %v", ran, err)
+	}
+}
+
 // A CHECKOUT ALREADY COPIED IS ANSWERED WITHOUT COPYING AGAIN, since its owner may have
 // worked in it since.
 func TestACheckoutAlreadyForkedIsAnsweredWithoutCopyingAgain(t *testing.T) {
