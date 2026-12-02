@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/junioryono/billet/internal/agentauth"
@@ -137,11 +138,18 @@ func (r *Runner) homeRecordsAbsent() (bool, error) {
 		return true, nil
 	case err != nil:
 		return false, fmt.Errorf("read the homes' records: %w", err)
-	case !st.IsDir():
+	case !st.IsDir() || !ownedHere(st) || st.Mode().Perm()&0o022 != 0:
 		return false, fmt.Errorf("the homes' records at %s are not a directory of this node's", r.homeRecords)
 	}
 
 	return false, nil
+}
+
+// ownedHere reports whether st is owned by this process's user.
+func ownedHere(st os.FileInfo) bool {
+	sys, ok := st.Sys().(*syscall.Stat_t)
+
+	return ok && int(sys.Uid) == os.Geteuid()
 }
 
 // holdHomeRecords makes the records' directory, or proves the one there is a directory
@@ -156,8 +164,8 @@ func (r *Runner) holdHomeRecords() error {
 		return err
 	}
 
-	if !st.IsDir() {
-		return fmt.Errorf("%s is not a directory", r.homeRecords)
+	if !st.IsDir() || !ownedHere(st) {
+		return fmt.Errorf("%s is not a directory of this node's", r.homeRecords)
 	}
 
 	return os.Chmod(r.homeRecords, 0o700)
@@ -178,7 +186,7 @@ func (r *Runner) readHomeRecord(compute string) (homeRecord, bool, error) {
 		return homeRecord{}, false, err
 	}
 
-	f, _, err := regularfile.Open(path, regularfile.Options{NoFollow: true})
+	f, st, err := regularfile.Open(path, regularfile.Options{NoFollow: true})
 	if errors.Is(err, os.ErrNotExist) {
 		return homeRecord{}, false, nil
 	}
@@ -187,6 +195,12 @@ func (r *Runner) readHomeRecord(compute string) (homeRecord, bool, error) {
 		return homeRecord{}, false, fmt.Errorf("read %s's home record: %w", compute, err)
 	}
 	defer f.Close()
+
+	// THIS NODE'S, AND NO ONE ELSE'S TO WRITE: a record another account could edit could
+	// name another owner, and prove that one's key absent in place of the real one.
+	if !ownedHere(st) || st.Mode().Perm()&0o022 != 0 {
+		return homeRecord{}, false, fmt.Errorf("%s's home record is not this node's alone to write", compute)
+	}
 
 	raw, err := io.ReadAll(io.LimitReader(f, maxHomeRecord+1))
 	if err != nil || len(raw) > maxHomeRecord {
@@ -238,6 +252,14 @@ func (r *Runner) releaseUnchargedHomes(ctx context.Context, instances []*provide
 		return
 	}
 
+	// BOUNDED FROM THE START, the ledger's read included, and ended by a store that does
+	// not answer: the sweep runs on the node's loop, and a cluster that does not answer
+	// would hold it a timeout for every record. A record whose own release fails is passed
+	// over, never the ones after it, which would otherwise wait behind it at every sweep;
+	// what is left is asked at the next.
+	ctx, cancel := context.WithTimeout(ctx, releaseSweepBudget)
+	defer cancel()
+
 	if absent, err := r.homeRecordsAbsent(); absent || err != nil {
 		if err != nil {
 			r.log.Warn("could not read the homes this node recorded; none is let go of until it can", "error", err)
@@ -279,14 +301,11 @@ func (r *Runner) releaseUnchargedHomes(ctx context.Context, instances []*provide
 		listed[inst.Name] = true
 	}
 
-	// BOUNDED, AND ENDED BY A STORE THAT DOES NOT ANSWER: the sweep runs on the node's loop,
-	// and a cluster that does not answer would hold it a timeout for every record. A record
-	// whose own release fails is passed over, never the ones after it, which would otherwise
-	// wait behind it at every sweep; what is left is asked at the next.
-	ctx, cancel := context.WithTimeout(ctx, releaseSweepBudget)
-	defer cancel()
-
 	for _, compute := range recorded {
+		if ctx.Err() != nil {
+			return
+		}
+
 		if _, ok := charged[compute]; ok {
 			continue
 		}
@@ -356,6 +375,13 @@ func (r *Runner) releaseHome(ctx context.Context, compute string, hint *agentaut
 		}
 
 		return nil
+	}
+
+	// ANOTHER NODE'S RECORD IS NOT THIS ONE'S TO LET GO OF: whatever this node proved of its
+	// own VMM says nothing of the one the writer gave a key to.
+	if rec.Node != r.node {
+		return fmt.Errorf("detach %s's home: its record was written by node %s, not this one, so whether its key "+
+			"may go cannot be told here", compute, rec.Node)
 	}
 
 	a, err := r.homeAttacher(rec.request())

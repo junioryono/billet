@@ -1988,7 +1988,9 @@ check_home() {
 # a cgroup of its own after the start returns: one left in this agent's would be ended
 # with it. The start's request, written here for that unit, is root's and names no secret;
 # the guest's billet checks the name and the conversation. A failure is said, and the
-# workspace goes on. --no-block, because nothing here waits on it.
+# workspace goes on. --no-block, because nothing here waits on it; restart, not start, since
+# this runs once in a fork, and a unit a golden left active (exited) would take a start as
+# done.
 start_agent() {
 	local billet=${GUEST_BILLET:-/usr/libexec/billet/billet} name name_read conversation conversation_read
 	local request=${BILLET_AGENT_REQUEST:-/run/billet/agent-start.json} home=false
@@ -2042,7 +2044,7 @@ start_agent() {
 		log "the coding agent's start could not be written, so it does not start"
 		return 0
 	fi
-	if systemctl start --no-block billet-guest-coding-agent.service 2>/dev/null; then
+	if systemctl restart --no-block billet-guest-coding-agent.service 2>/dev/null; then
 		log "starting the coding agent"
 	else
 		log "the coding agent did not start"

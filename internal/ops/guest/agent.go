@@ -3,12 +3,14 @@ package guest
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	iofs "io/fs"
 	"log/slog"
+	"math/big"
 	"os"
 	"os/exec"
 	"os/user"
@@ -149,10 +151,13 @@ if [ -n "$shared" ]; then
 	for f in auth.json config.toml; do
 		# A FILE OR DIRECTORY THE ACCOUNT MADE THERE IS KEPT, never replaced: a login made
 		# in this workspace before the agent started stays this workspace's.
-		if [ -e "$codex/$f" ] && [ ! -L "$codex/$f" ]; then
-			continue
+		if [ -L "$codex/$f" ]; then
+			ln -sfn -- "$shared/$f" "$codex/$f" || exit 1
+		elif [ ! -e "$codex/$f" ]; then
+			# NEVER OVER WHAT APPEARED MEANWHILE: a login made in the terminal between the
+			# test and the link wins, and is kept.
+			ln -s -- "$shared/$f" "$codex/$f" 2>/dev/null || [ -e "$codex/$f" ] || exit 1
 		fi
-		ln -sfn -- "$shared/$f" "$codex/$f" || exit 1
 	done
 fi
 exec "$@"`
@@ -169,6 +174,47 @@ func (c agentStartConfig) codexShared() string {
 // codexHome is Codex's own home in the workspace, on the VM's disk.
 func (c agentStartConfig) codexHome(account agentUser) string {
 	return filepath.Join(account.home, ".codex")
+}
+
+// procSysKernel is where the kernel's pid settings are read and written; a variable so a
+// test steers it.
+var procSysKernel = "/proc/sys/kernel"
+
+// The bounds of a scattered pid: above the kernel's reserved ones, and far enough below
+// pid_max that what the start forks after it does not wrap.
+const (
+	scatterLow      = 300
+	scatterHeadroom = 4096
+)
+
+// scatterPID sets the guest's last allocated pid to one drawn from a strong random source
+// between scatterLow and pid_max less scatterHeadroom, so the next processes, the agent's
+// among them, take pids no other workspace from the same golden can predict or share
+// (2026-12-02: Claude Code names sessions/<pid>.json and <pid>.<hash>.key in its
+// configuration directory, which every workspace of an owner shares).
+func scatterPID(dir string) error {
+	raw, err := os.ReadFile(filepath.Join(dir, "pid_max")) //nolint:gosec // G304: the kernel's own setting.
+	if err != nil {
+		return fmt.Errorf("read pid_max: %w", err)
+	}
+
+	limit, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || limit < scatterLow+2*scatterHeadroom {
+		return fmt.Errorf("pid_max is %q, too small to scatter in", bounded(strings.TrimSpace(string(raw)), 32))
+	}
+
+	n, err := rand.Int(rand.Reader, big.NewInt(int64(limit-scatterHeadroom-scatterLow)))
+	if err != nil {
+		return fmt.Errorf("draw a pid: %w", err)
+	}
+
+	last := strconv.FormatInt(n.Int64()+scatterLow, 10)
+
+	if err := os.WriteFile(filepath.Join(dir, "ns_last_pid"), []byte(last), 0o644); err != nil { //nolint:gosec // G306: the kernel's own setting.
+		return fmt.Errorf("set ns_last_pid: %w", err)
+	}
+
+	return nil
 }
 
 // socket is the agent's own tmux server's socket, which its owner attaches with
@@ -330,6 +376,14 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 	// the session, and give the agent that server's environment and umask, not this one's.
 	shellArgs := append([]string{"-c", agentPrelude, "billet-agent", c.codexShared(), c.codexHome(account), c.tmux,
 		"-S", c.socket(), "new-session", "-d", "-s", agentSession, "-c", c.checkout, "--"}, c.argv()...)
+
+	// A PID OF ITS OWN: Claude Code names a live session's files in the shared home by its
+	// pid, and forks of one golden would otherwise start their agents at the same one and
+	// share those files. A failure is said and the agent still starts.
+	if err := scatterPID(procSysKernel); err != nil {
+		_, _ = fmt.Fprintf(env.Stderr, "the agent's pid is not scattered, so it may share a session file with "+
+			"another workspace's: %v\n", err)
+	}
 
 	cmd := exec.CommandContext(ctx, "/bin/sh", shellArgs...)
 	cmd.Dir = c.checkout

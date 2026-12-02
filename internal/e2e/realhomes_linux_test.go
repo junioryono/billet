@@ -454,6 +454,14 @@ func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.
 			t.Errorf("home-a's coding agent does not have the agents' layout in its environment (%s): %s", status, out)
 		}
 
+		// CLAUDE ITSELF, under Remote Control by the workspace's name: not merely something
+		// long-lived in the pane with the same environment.
+		if out, status := shells["home-a"].run(t, "pid=$("+session+" list-panes -t =billet-agent -F '#{pane_pid}'); "+
+			"sudo readlink /proc/$pid/exe; sudo cat /proc/$pid/cmdline | tr '\\0' ' '"); status != "0" ||
+			!strings.HasPrefix(out, "/usr/local/bin/claude\n") || !strings.Contains(out, "--remote-control home-a") {
+			t.Errorf("home-a's pane does not run the coding agent under its workspace's name (%s): %s", status, out)
+		}
+
 		if out, status := shells["home-a"].run(t, "readlink /home/runner/.codex/auth.json /home/runner/.codex/config.toml"); status != "0" ||
 			!slices.Equal(strings.Fields(out), []string{"/var/lib/billet/home/codex/auth.json",
 				"/var/lib/billet/home/codex/config.toml"}) {

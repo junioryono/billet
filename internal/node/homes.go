@@ -93,6 +93,13 @@ func (r *Runner) attachHome(ctx context.Context, compute string, req agentauth.H
 		return HomeAttachment{}, fmt.Errorf("attach the owner's home: %w", err)
 	}
 
+	// STILL THE STORE THE RECORD NAMES: one whose configuration moved while the home was
+	// given may have given it elsewhere, and its guest is given nothing; the record stays.
+	if after, err := a.Where(ctx); err != nil || after != where {
+		return HomeAttachment{}, fmt.Errorf("attach the owner's home: where its store is changed or could not be told "+
+			"while it was given, so it is not delivered: %w", errors.Join(err, errors.New("asked again")))
+	}
+
 	if err := att.Guest.Validate(); err != nil {
 		return HomeAttachment{}, fmt.Errorf("the owner's home is not one a guest mounts: %w", err)
 	}

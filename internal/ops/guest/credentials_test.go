@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -379,6 +380,11 @@ func TestThePreludeLaysOutCodexsHomeAsRuled(t *testing.T) {
 			for _, e := range entries {
 				target, err := os.Readlink(filepath.Join(local, e.Name()))
 				if err != nil {
+					// KEPT WHOLE: the account's login as it wrote it, or its directory.
+					if raw, err := os.ReadFile(filepath.Join(local, e.Name())); !e.IsDir() && (err != nil || string(raw) != "{}") {
+						t.Errorf("%s was kept as %q (%v), want the account's own bytes", e.Name(), raw, err)
+					}
+
 					kept = append(kept, e.Name())
 
 					continue
@@ -408,6 +414,54 @@ func mustMkdir(t *testing.T, dir string) {
 
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TWO STARTS FROM ONE IMAGE SET DIFFERENT PIDS, each drawn within the bounds, so forks of
+// one golden do not start their agents at one pid; a pid_max too small, or none, is said.
+func TestTwoAgentStartsScatterTheirPIDs(t *testing.T) {
+	t.Parallel()
+
+	var drawn []int
+
+	for range 2 {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "pid_max"), []byte("4194304\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := scatterPID(dir); err != nil {
+			t.Fatalf("scatter: %v", err)
+		}
+
+		raw, err := os.ReadFile(filepath.Join(dir, "ns_last_pid"))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		pid, err := strconv.Atoi(string(raw))
+		if err != nil || pid < scatterLow || pid >= 4194304-scatterHeadroom {
+			t.Fatalf("ns_last_pid is %q, outside the bounds", raw)
+		}
+
+		drawn = append(drawn, pid)
+	}
+
+	if drawn[0] == drawn[1] {
+		t.Errorf("two starts from one image set the same pid %d", drawn[0])
+	}
+
+	for _, pidMax := range []string{"", "1000"} {
+		dir := t.TempDir()
+		if pidMax != "" {
+			if err := os.WriteFile(filepath.Join(dir, "pid_max"), []byte(pidMax), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		if err := scatterPID(dir); err == nil {
+			t.Errorf("a pid_max of %q was scattered in", pidMax)
+		}
 	}
 }
 

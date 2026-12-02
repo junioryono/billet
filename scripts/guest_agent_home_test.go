@@ -107,7 +107,7 @@ func TestTheWorkspaceAgentStartsTheCodingAgentOnlyWhereItCan(t *testing.T) {
 
 	const conversation = "550e8400-e29b-41d4-a716-446655440000"
 
-	start := "systemctl start --no-block billet-guest-coding-agent.service"
+	start := "systemctl restart --no-block billet-guest-coding-agent.service"
 	fetches := []string{"check home", "fetch workspace-name", "fetch agent-conversation", start}
 
 	for _, tc := range []struct {
@@ -290,7 +290,7 @@ func TestTheCodingAgentRunsInAUnitOfItsOwnThatRemains(t *testing.T) {
 
 	block := agentBlock(t, "BILLET_GUEST_WORKSPACE_AGENT")
 	if !strings.Contains(block, "${BILLET_AGENT_REQUEST:-/run/billet/agent-start.json}") ||
-		!strings.Contains(block, "systemctl start --no-block billet-guest-coding-agent.service") {
+		!strings.Contains(block, "systemctl restart --no-block billet-guest-coding-agent.service") {
 		t.Error("the agent does not hand the unit its request at the unit's path")
 	}
 }
