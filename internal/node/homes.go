@@ -9,6 +9,7 @@ import (
 	"slices"
 
 	"github.com/junioryono/billet/internal/agentauth"
+	"github.com/junioryono/billet/internal/provider"
 )
 
 // A WORKSPACE OWNER'S HOME (#513, ADR-017). A start carries its owner by GitHub's ids
@@ -33,12 +34,25 @@ type HomeAttacher interface {
 	Where(ctx context.Context) (string, error)
 }
 
+// HomeRenewer is a HomeAttacher whose homes' credentials lapse, renewed on a running
+// compute by a deliver (an EFS home's hour, #1177): given the compute's home again, from
+// the same store and for the same owner, it answers the attachment the guest's mount is
+// carried by, made again when this process holds none (a node restarted under a running
+// guest). Any error is could-not-tell, and the deliver is asked again.
+type HomeRenewer interface {
+	Renew(ctx context.Context, compute string, req agentauth.HomeRequest) (HomeAttachment, error)
+}
+
 // HomeAttachment is a home attached for one compute.
 type HomeAttachment struct {
 	// Guest is the document the guest's receiver mounts, the key in it.
 	Guest agentauth.GuestHome
-	// Storage is the network the guest reaches its home on, which its egress is given.
+	// Storage is the network the guest reaches its home on, which its egress is given:
+	// none for an nfs home, which the guest reaches on its own gateway.
 	Storage []netip.Prefix
+	// Tunnel carries an nfs home from the guest's gateway to its store, and is required
+	// for one and refused for any other kind.
+	Tunnel provider.HomeTunnel
 	// Where is where the attacher gave it, in Where's terms: a home given anywhere but
 	// where the record says is not delivered.
 	Where string
@@ -127,9 +141,99 @@ func (r *Runner) attachHome(ctx context.Context, compute string, req agentauth.H
 		return HomeAttachment{}, fmt.Errorf("the owner's home is not one a guest mounts: %w", err)
 	}
 
-	if len(att.Storage) == 0 {
-		return HomeAttachment{}, errors.New("the owner's home names no storage network its guest could reach")
+	if err := att.reachable(); err != nil {
+		return HomeAttachment{}, err
 	}
 
 	return att, nil
+}
+
+// reachable refuses an attachment its guest could not reach: a home on the storage
+// network names one and no tunnel, and an nfs home a tunnel and no storage network, since
+// its guest reaches nothing but its gateway for it.
+func (a HomeAttachment) reachable() error {
+	if a.Guest.Kind == agentauth.HomeKindNFS {
+		if a.Tunnel == nil || len(a.Storage) > 0 {
+			return errors.New("the owner's nfs home is carried by no tunnel, or names a storage network its guest " +
+				"never reaches")
+		}
+
+		return nil
+	}
+
+	switch {
+	case a.Tunnel != nil:
+		return errors.New("the owner's home is a kind no tunnel carries, and names one")
+	case len(a.Storage) == 0:
+		return errors.New("the owner's home names no storage network its guest could reach")
+	}
+
+	return nil
+}
+
+// renewHome gives a running compute its home's renewed credential (#1177), and has the
+// backend serve the tunnel that carries it, which after this process restarted is a new
+// one: only a home this node recorded giving compute, of the same backend and owner, at
+// the store its attacher says now, never one held for an operator.
+func (r *Runner) renewHome(ctx context.Context, compute, name, workspaceID string, req agentauth.HomeRequest) error {
+	a, err := r.homeAttacher(req)
+	if err != nil {
+		return err
+	}
+
+	renewer, ok := a.(HomeRenewer)
+	if !ok {
+		return fmt.Errorf("a home on %s is never renewed", req.Backend)
+	}
+
+	if err := r.homeHeldForOperator(compute); err != nil {
+		return err
+	}
+
+	rec, found, err := r.readHomeRecord(compute)
+
+	switch {
+	case err != nil:
+		return fmt.Errorf("renew the owner's home: %w", err)
+	case !found:
+		return errors.New("renew the owner's home: this node never recorded giving it to the compute, so it " +
+			"gives none now")
+	case rec.Backend != req.Backend || rec.Org != req.Owner.Org || rec.User != req.Owner.User:
+		return errors.New("renew the owner's home: the compute was given another backend's or another owner's home")
+	}
+
+	where, err := a.Where(ctx)
+
+	switch {
+	case err != nil:
+		return fmt.Errorf("renew the owner's home: where its store is could not be told: %w", err)
+	case where != rec.Where:
+		return fmt.Errorf("renew the owner's home: it was given at %s, and its store is %s now: %w", rec.Where, where,
+			errStoreMoved)
+	}
+
+	att, err := renewer.Renew(ctx, compute, req)
+	if err != nil {
+		return fmt.Errorf("renew the owner's home: %w", err)
+	}
+
+	if att.Where != where {
+		return fmt.Errorf("renew the owner's home: it was renewed at %s, and the record says %s: %w", att.Where, where,
+			errStoreMoved)
+	}
+
+	if err := att.reachable(); err != nil {
+		return err
+	}
+
+	if att.Tunnel == nil {
+		return nil
+	}
+
+	server, err := capability[provider.WorkspaceHomeServer](r.provider, "serve a workspace's home")
+	if err != nil {
+		return err
+	}
+
+	return server.ServeWorkspaceHome(ctx, name, workspaceID, att.Tunnel)
 }

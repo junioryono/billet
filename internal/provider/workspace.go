@@ -106,6 +106,27 @@ type WorkspaceDeliveries struct {
 	// Home is the owner's home, pushed to the same receiver, which mounts it before the
 	// guest is told its checkout; nil starts the workspace with none.
 	Home *agentauth.GuestHome
+	// HomeTunnel carries an nfs home (agentauth.HomeKindNFS) to its store: the backend
+	// listens on the guest's gateway inside its namespace and hands it the listener before
+	// the home is pushed. Required for an nfs home and refused for any other.
+	HomeTunnel HomeTunnel
+}
+
+// HomeTunnel carries one workspace's NFS home from a listener on its guest's gateway to
+// the home's store, under a credential the backend never sees (#1178). Serve owns the
+// listener, carries what it accepts until the tunnel is closed, and refuses a second;
+// closing the tunnel is its home's revocation on this node, and is its attacher's.
+type HomeTunnel interface {
+	Serve(ctx context.Context, ln net.Listener) error
+}
+
+// WorkspaceHomeServer is a WorkspaceHost that serves a running workspace's nfs home on a
+// listener of its own, on the guest's gateway inside the workspace's namespace: again
+// after this node's process restarted, when the guest's mount outlived the tunnel that
+// carried it. It refuses an instance that is not workspace's, proved unique and
+// released, and serves each tunnel once; a tunnel already served is answered nil.
+type WorkspaceHomeServer interface {
+	ServeWorkspaceHome(ctx context.Context, instance, workspace string, t HomeTunnel) error
 }
 
 // The delivery stage's kinds, as the guest's agent reads them.
@@ -165,6 +186,8 @@ func (d WorkspaceDeliveries) Withheld() WorkspaceDeliveries {
 	if d.Home != nil {
 		d.Home = &agentauth.GuestHome{Kind: d.Home.Kind}
 	}
+
+	d.HomeTunnel = nil
 
 	return d
 }

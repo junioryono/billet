@@ -22,6 +22,12 @@ import (
 // cephSuperMagic is CephFS's filesystem magic, as statfs reports a mount's root.
 const cephSuperMagic = 0x00c36400
 
+// nfsSuperMagic is NFS's filesystem magic, as statfs reports a mount's root.
+const nfsSuperMagic = 0x6969
+
+// nfsType is an NFS 4 mount's filesystem type as the mount table names it.
+const nfsType = "nfs4"
+
 // mountInfo is where the kernel lists this process's mounts by id.
 const mountInfo = "/proc/self/mountinfo"
 
@@ -31,8 +37,12 @@ const procRoot = "/proc"
 // cephType is CephFS's filesystem type as the mount table names it.
 const cephType = "ceph"
 
-// ErrMounted is a target that already holds a CephFS mount.
+// ErrMounted is a target that already holds a home's mount.
 var ErrMounted = errors.New("agentguest: a home is already mounted there")
+
+// homeTypes are the filesystem types a home is mounted as, any of which left mounted is a
+// home's client living on.
+var homeTypes = []string{cephType, nfsType}
 
 // Mount mounts an owner's home at target with the kernel client, and gives its
 // root to uid and gid (negative leaves it root's). A mount whose ownership could not
@@ -146,6 +156,81 @@ func pinParent(target string) (int, string, error) {
 	}
 
 	return parent, name, nil
+}
+
+// MountNFS mounts an nfs home at target with the kernel's NFS 4.1 client, from its
+// server, the guest's gateway, where the node's tunnel carries it to the home's store
+// (#1178).
+//
+// NO CREDENTIAL REACHES THE GUEST: the node's tunnel holds it, and the store forces the
+// access point's uid on everything written, so the home's root is never given to anyone
+// here. THROUGH DESCRIPTORS, as Mount: the target is proved an empty directory that holds
+// no mount, and mounted on through its own descriptor.
+//
+// HARD, AS AWS ADVISES FOR EFS: a home whose tunnel stops (its node restarting) waits for
+// it rather than answering the agent an error for a file it was writing. A reserved
+// source port, the kernel's default, since the node's tunnel carries only a connection
+// from one, which only root in the guest can make.
+func MountNFS(home agentauth.NFSHome, target string) error {
+	if err := home.Validate(); err != nil {
+		return err
+	}
+
+	if !home.Server.Is4() {
+		return errors.New("agentguest: an nfs home names no server")
+	}
+
+	parent, name, err := pinParent(target)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = unix.Close(parent) }()
+
+	fd, err := unix.Openat(parent, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("agentguest: open %s as a directory: %w", target, err)
+	}
+
+	dir := os.NewFile(uintptr(fd), target)
+	defer func() { _ = dir.Close() }()
+
+	if kind, err := homeKindOf(fd); err != nil {
+		return err
+	} else if kind != "" {
+		return fmt.Errorf("%w: %s", ErrMounted, target)
+	}
+
+	if _, err := dir.Readdirnames(1); !errors.Is(err, io.EOF) {
+		return fmt.Errorf("agentguest: %s is not an empty directory, and a home is never mounted over files", target)
+	}
+
+	server := home.Server.String()
+	data := strings.Join(nfsMountOptions(server, home.Port), ",")
+
+	if err := unix.Mount(server+":/", "/proc/self/fd/"+strconv.Itoa(fd), nfsType, unix.MS_NOSUID|unix.MS_NODEV,
+		data); err != nil {
+		return fmt.Errorf("agentguest: mount the home at %s: %w", target, err)
+	}
+
+	return nil
+}
+
+// homeKindOf is the filesystem type of fd's mount when it is a home's (cephType or
+// nfsType), or "" for any other.
+func homeKindOf(fd int) (string, error) {
+	var st unix.Statfs_t
+	if err := unix.Fstatfs(fd, &st); err != nil {
+		return "", fmt.Errorf("agentguest: statfs: %w", err)
+	}
+
+	switch st.Type {
+	case cephSuperMagic:
+		return cephType, nil
+	case nfsSuperMagic:
+		return nfsType, nil
+	default:
+		return "", nil
+	}
 }
 
 // newIDs is the mounts of fstype the kernel lists now and did not in before.
@@ -283,17 +368,17 @@ func Unmount(target string) error {
 		return fmt.Errorf("agentguest: open %s: %w", target, err)
 	}
 
-	mounted, err := isCeph(fd)
+	kind, err := homeKindOf(fd)
 	if err != nil {
 		_ = unix.Close(fd)
 
 		return err
 	}
 
-	if !mounted {
+	if kind == "" {
 		_ = unix.Close(fd)
 
-		return noCephLeft(procRoot, target)
+		return noHomeLeft(procRoot, target)
 	}
 
 	id, err := mountID(fd)
@@ -313,25 +398,28 @@ func Unmount(target string) error {
 		return fmt.Errorf("agentguest: close %s: %w", target, err)
 	}
 
-	if err := unmountPinned(parent, name, []uint64{id}, cephType); err != nil {
+	if err := unmountPinned(parent, name, []uint64{id}, kind); err != nil {
 		return err
 	}
 
-	// A GUEST HOLDS ONE HOME: a CephFS mount left anywhere is the home's client
-	// living on, whether a bind or a mount of its own.
-	return noCephLeft(procRoot, target)
+	// A GUEST HOLDS ONE HOME: a home's mount left anywhere is its client living on,
+	// whether a bind or a mount of its own.
+	return noHomeLeft(procRoot, target)
 }
 
-// noCephLeft answers whether the kernel lists no CephFS mount in any mount
-// namespace.
-func noCephLeft(proc, target string) error {
-	remaining, err := mountsEverywhere(proc, cephType)
-	if err != nil {
-		return fmt.Errorf("agentguest: whether a home is still mounted could not be told: %w", err)
-	}
+// noHomeLeft answers whether the kernel lists no mount of a home's filesystem type in any
+// mount namespace.
+func noHomeLeft(proc, target string) error {
+	for _, fstype := range homeTypes {
+		remaining, err := mountsEverywhere(proc, fstype)
+		if err != nil {
+			return fmt.Errorf("agentguest: whether a home is still mounted could not be told: %w", err)
+		}
 
-	if len(remaining) > 0 {
-		return fmt.Errorf("agentguest: %s holds no home now, and %d CephFS mounts remain", target, len(remaining))
+		if len(remaining) > 0 {
+			return fmt.Errorf("agentguest: %s holds no home now, and %d %s mounts remain", target, len(remaining),
+				fstype)
+		}
 	}
 
 	return nil
@@ -627,13 +715,14 @@ func parseMountIDs(raw []byte, fstype string) (map[uint64]string, error) {
 }
 
 // makeAgentDirs makes each agent's directory in the home mounted at target, 0700, and
-// gives it to owner when chown says the home keeps the ownership its client gives.
+// gives it to owner when chown says the home keeps the ownership its client gives. The
+// home is a mount of fstype (cephType or nfsType).
 //
 // THROUGH THE MOUNTED ROOT'S DESCRIPTOR, NO LINK FOLLOWED: a directory the agent or
 // anything of the owner's replaced with a link since is refused rather than followed,
 // so nothing billet does as root lands outside the home. One already there is kept,
 // held to 0700 and its owner.
-func makeAgentDirs(target string, owner HomeOwner, chown bool) error {
+func makeAgentDirs(target, fstype string, owner HomeOwner, chown bool) error {
 	parent, name, err := pinParent(target)
 	if err != nil {
 		return err
@@ -646,11 +735,11 @@ func makeAgentDirs(target string, owner HomeOwner, chown bool) error {
 	}
 	defer func() { _ = unix.Close(root) }()
 
-	// STILL THE HOME: what the name leads to now is proved a CephFS root before anything
-	// in it is given away, never assumed from the mount a moment ago.
-	if mounted, err := isCeph(root); err != nil {
+	// STILL THE HOME: what the name leads to now is proved a root of the home's filesystem
+	// before anything in it is given away, never assumed from the mount a moment ago.
+	if kind, err := homeKindOf(root); err != nil {
 		return err
-	} else if !mounted {
+	} else if kind != fstype {
 		return fmt.Errorf("agentguest: %s holds no home now", target)
 	}
 

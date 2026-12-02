@@ -28,6 +28,14 @@ func mountOptions() []string {
 		"recover_session=clean"}
 }
 
+// nfsMountOptions are the kernel NFS client's options for a home served at server:port:
+// NFS 4.1 over TCP, hard with AWS's timeouts for EFS (60 s, twice), and the whole of a
+// read or write in one request.
+func nfsMountOptions(server string, port uint16) []string {
+	return []string{"vers=4.1", "proto=tcp", "port=" + strconv.Itoa(int(port)), "addr=" + server, "hard",
+		"timeo=600", "retrans=2", "rsize=1048576", "wsize=1048576"}
+}
+
 // HomeOwner is who an agent's directories in a home are given to: the guest's agent
 // account, by its ids.
 type HomeOwner struct {
@@ -61,7 +69,15 @@ func MountHome(home agentauth.GuestHome, target string, owner HomeOwner) error {
 
 		// A CEPHFS HOME KEEPS THE OWNERSHIP ITS CLIENT GIVES, so each directory is the
 		// agent account's.
-		return makeAgentDirs(target, owner, true)
+		return makeAgentDirs(target, cephType, owner, true)
+	case agentauth.HomeKindNFS:
+		if err := MountNFS(*home.NFS, target); err != nil && !errors.Is(err, ErrMounted) {
+			return err
+		}
+
+		// AN NFS HOME'S STORE FORCES ITS ACCESS POINT'S UID on everything, so nothing is
+		// given away: each directory is held to 0700 alone.
+		return makeAgentDirs(target, nfsType, owner, false)
 	default:
 		return errors.New("agentguest: a home of a kind this guest does not mount")
 	}

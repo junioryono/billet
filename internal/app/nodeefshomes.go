@@ -1,0 +1,139 @@
+package app
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/netip"
+	"sync"
+
+	"github.com/junioryono/billet/internal/agentauth"
+	"github.com/junioryono/billet/internal/awssig"
+	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/efstunnel"
+	"github.com/junioryono/billet/internal/node"
+)
+
+// efsHomes attaches a workspace owner's EFS home on a node (#1178): a tunnel per compute
+// from a listener on the guest's gateway to the file system's mount targets, under the
+// credential the control plane minted for the owner's one access point (#1177), held in
+// memory only. The guest mounts the home with its kernel's NFS client and holds nothing
+// that reaches EFS.
+//
+// THE NODE'S OWN FILE SYSTEM ONLY: a home on any other than node.efs_homes names is
+// refused, so a control plane can point this node's tunnels nowhere else. A COMPUTE'S
+// TUNNEL REACHES THE ACCESS POINT IT WAS MADE FOR, at the uid it was made with: a renewal
+// or a start asked again naming another is refused, never carried. Closing the tunnel is
+// the home's revocation on this node, and its credential lapses within the hour whatever
+// happens to the node.
+type efsHomes struct {
+	cfg  config.NodeEFSHomesConfig
+	opts []efstunnel.Option
+
+	mu      sync.Mutex
+	tunnels map[string]*efsTunnel
+}
+
+// efsTunnel is one compute's tunnel and what it reaches.
+type efsTunnel struct {
+	tunnel      *efstunnel.Tunnel
+	accessPoint string
+	uid         int64
+}
+
+// newEFSHomes is node.efs_homes' attacher; opts are the tunnels' own, for tests.
+func newEFSHomes(cfg config.NodeEFSHomesConfig, opts ...efstunnel.Option) *efsHomes {
+	return &efsHomes{cfg: cfg, opts: opts, tunnels: map[string]*efsTunnel{}}
+}
+
+var (
+	_ node.HomeAttacher = (*efsHomes)(nil)
+	_ node.HomeRenewer  = (*efsHomes)(nil)
+)
+
+// Where is the region and file system this node's config names: fixed, and the same in
+// every process, so a record written by one is let go of by the next.
+func (e *efsHomes) Where(context.Context) (string, error) { return e.cfg.EFSHomesWhere(), nil }
+
+// Attach makes compute's tunnel to the owner's access point, or renews the credential of
+// the one it has, and answers the home its guest mounts: kind nfs, on the gateway the
+// provider fills in, with no credential.
+func (e *efsHomes) Attach(_ context.Context, compute string, req agentauth.HomeRequest) (node.HomeAttachment, error) {
+	return e.attach(compute, req)
+}
+
+// Renew replaces the credential compute's tunnel makes its next connection under, making
+// the tunnel again when this process holds none: one restarted under a running guest.
+func (e *efsHomes) Renew(_ context.Context, compute string, req agentauth.HomeRequest) (node.HomeAttachment, error) {
+	return e.attach(compute, req)
+}
+
+// Detach closes compute's tunnel, which ends every connection it carries: nil once it is
+// closed, or when this process holds none, since a credential no process holds lapses by
+// itself within the hour.
+func (e *efsHomes) Detach(_ context.Context, compute string, _ agentauth.HomeRequest) error {
+	e.mu.Lock()
+	t := e.tunnels[compute]
+	delete(e.tunnels, compute)
+	e.mu.Unlock()
+
+	if t == nil {
+		return nil
+	}
+
+	return t.tunnel.Close()
+}
+
+func (e *efsHomes) attach(compute string, req agentauth.HomeRequest) (node.HomeAttachment, error) {
+	if req.Backend != config.HomesEFS {
+		return node.HomeAttachment{}, fmt.Errorf("an EFS attacher was asked a home on %s", req.Backend)
+	}
+
+	h := req.EFS
+
+	switch {
+	case h == nil:
+		return node.HomeAttachment{}, errors.New("the EFS home names no access point or credential")
+	case h.FileSystem != e.cfg.FileSystemID || h.Region != e.cfg.Region:
+		return node.HomeAttachment{}, fmt.Errorf("the home is on %s in %s, and this node carries homes to %s in %s "+
+			"alone (node.efs_homes)", h.FileSystem, h.Region, e.cfg.FileSystemID, e.cfg.Region)
+	}
+
+	if err := h.Validate(); err != nil {
+		return node.HomeAttachment{}, err
+	}
+
+	id := efstunnel.Identity{FileSystem: h.FileSystem, AccessPoint: h.AccessPoint, Region: h.Region,
+		Credentials: awssig.Credentials{AccessKeyID: h.AccessKeyID, SecretAccessKey: h.SecretAccessKey.Reveal(),
+			SessionToken: h.SessionToken.Reveal()}}
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	t := e.tunnels[compute]
+
+	switch {
+	case t != nil && (t.accessPoint != h.AccessPoint || t.uid != h.UID):
+		return node.HomeAttachment{}, fmt.Errorf("compute %s's tunnel reaches %s as uid %d, and the home names %s as "+
+			"uid %d: a tunnel is never pointed elsewhere", compute, t.accessPoint, t.uid, h.AccessPoint, h.UID)
+	case t != nil:
+		if err := t.tunnel.Renew(id); err != nil {
+			return node.HomeAttachment{}, err
+		}
+	default:
+		tunnel, err := efstunnel.New(id, append([]netip.Addr(nil), h.MountTargets...), e.opts...)
+		if err != nil {
+			return node.HomeAttachment{}, err
+		}
+
+		t = &efsTunnel{tunnel: tunnel, accessPoint: h.AccessPoint, uid: h.UID}
+		e.tunnels[compute] = t
+	}
+
+	return node.HomeAttachment{
+		Guest: agentauth.GuestHome{Kind: agentauth.HomeKindNFS, NFS: &agentauth.NFSHome{Port: agentauth.NFSPort,
+			FileSystem: h.FileSystem, AccessPoint: h.AccessPoint, UID: h.UID}},
+		Tunnel: t.tunnel,
+		Where:  e.cfg.EFSHomesWhere(),
+	}, nil
+}

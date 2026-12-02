@@ -11,6 +11,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/provider"
 )
 
@@ -124,6 +125,15 @@ func checkWorkspaceLaunch(spec provider.Spec) error {
 		return fmt.Errorf("firecracker: workspace %s names volume %s, and a workspace's checkout is %s%s",
 			spec.Workspace.WorkspaceID, bounded(spec.Workspace.Volume), workspaceVolumePrefix,
 			spec.Workspace.WorkspaceID)
+	case spec.Workspace.Deliveries.Home != nil && spec.Workspace.Deliveries.Home.Kind == agentauth.HomeKindNFS:
+		// AN NFS HOME IS REACHED ON THE GUEST'S OWN GATEWAY, carried by its tunnel, and by
+		// nothing on the storage network (#1178).
+		if spec.Workspace.Deliveries.HomeTunnel == nil || len(spec.Egress.Storage()) > 0 {
+			return fmt.Errorf("firecracker: workspace %s carries an nfs home with no tunnel, or with a storage "+
+				"network its guest never reaches", spec.Workspace.WorkspaceID)
+		}
+	case spec.Workspace.Deliveries.HomeTunnel != nil:
+		return fmt.Errorf("firecracker: workspace %s carries a home tunnel and no nfs home", spec.Workspace.WorkspaceID)
 	case spec.Workspace.Deliveries.Home != nil && len(spec.Egress.Storage()) == 0:
 		// A HOME ITS GUEST COULD NOT REACH would be a receiver's mount that never answers:
 		// the node gives a workspace with a home its storage network (#513).
@@ -547,6 +557,18 @@ func (p *Provider) attachCheckout(ctx context.Context, name, volume, workspaceID
 		if err := deliveries.Home.Validate(); err != nil {
 			return fmt.Errorf("firecracker: %s's home is not one a guest mounts: %w", name, err)
 		}
+	}
+
+	// AN NFS HOME'S TUNNEL IS SERVED ON EVERY PATH, its mount pushed or not: a launch asked
+	// again after this node's process restarted finds the guest's mount with nothing
+	// carrying it. The home the guest is pushed names the gateway it listens on.
+	if deliveries.Home != nil && deliveries.Home.Kind == agentauth.HomeKindNFS {
+		home, err := p.serveHomeLocked(ctx, j, res, workspaceID, *deliveries.Home, deliveries.HomeTunnel)
+		if err != nil {
+			return err
+		}
+
+		deliveries.Home = &home
 	}
 
 	switch {

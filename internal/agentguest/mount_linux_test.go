@@ -87,7 +87,7 @@ func TestUnmountingWhereNoHomeIsMountedIsAnAnswer(t *testing.T) {
 	t.Parallel()
 
 	// ONLY ROOT READS EVERY NAMESPACE; off root the answer is could-not-tell, which
-	// TestEveryMountNamespaceIsReadOnce holds through noCephLeft on a /proc of its own.
+	// TestEveryMountNamespaceIsReadOnce holds through noHomeLeft on a /proc of its own.
 	if os.Geteuid() == 0 {
 		if err := Unmount(t.TempDir()); err != nil {
 			t.Errorf("Unmount of a plain directory: %v", err)
@@ -223,8 +223,8 @@ func TestEveryMountNamespaceIsReadOnce(t *testing.T) {
 		}
 
 		// UNMOUNT'S LAST WORD READS EVERY NAMESPACE, so the sandbox's copy refuses it.
-		if err := noCephLeft(proc, "/home/agent"); err == nil || !strings.Contains(err.Error(), "1 CephFS mounts remain") {
-			t.Fatalf("noCephLeft with a copy in a sandbox's namespace answered %v", err)
+		if err := noHomeLeft(proc, "/home/agent"); err == nil || !strings.Contains(err.Error(), "1 ceph mounts remain") {
+			t.Fatalf("noHomeLeft with a copy in a sandbox's namespace answered %v", err)
 		}
 	})
 
@@ -232,8 +232,8 @@ func TestEveryMountNamespaceIsReadOnce(t *testing.T) {
 		t.Parallel()
 
 		proc := build(t, []thread{{"1", "1", "a", "/", host}, {"7", "8", "b", "/", host}}, nil)
-		if err := noCephLeft(proc, "/home/agent"); err != nil {
-			t.Fatalf("noCephLeft with no CephFS mount anywhere answered %v", err)
+		if err := noHomeLeft(proc, "/home/agent"); err != nil {
+			t.Fatalf("noHomeLeft with no home mounted anywhere answered %v", err)
 		}
 	})
 

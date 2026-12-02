@@ -249,6 +249,9 @@ type NodeConfig struct {
 	// refuses elsewhere — it reads as a working cache right up to the first job
 	// that expected one.
 	Ceph *CephConfig `yaml:"ceph,omitempty"`
+	// EFSHomes is the EFS file system this node carries its workspaces' owners' homes
+	// to, through a tunnel of its own per workspace (#1178); absent attaches none.
+	EFSHomes *NodeEFSHomesConfig `yaml:"efs_homes,omitempty"`
 	// Cache exposes the per-job sticky-volume API on a Firecracker guest bridge or
 	// over TLS to EC2 guests. Optional: a node without it offers no dynamic cache
 	// volumes to workflows.
@@ -835,6 +838,8 @@ func (c *Config) validateNode() []error {
 	if _, err := c.Node.MaxCustodyDuration(); err != nil {
 		errs = append(errs, err)
 	}
+
+	errs = append(errs, c.validateNodeEFSHomes()...)
 	// AN EMPTY NAME WITH A BUNDLE IS NOT A MISSING NAME. The control plane
 	// authorises a node by the name in its certificate, so the bundle carries it
 	// and `billet node` fills this in once it is read.

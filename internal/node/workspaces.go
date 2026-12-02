@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"regexp"
 	"slices"
 	"strings"
 
 	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/alloc"
+	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/egress"
 	"github.com/junioryono/billet/internal/guestclone"
 	"github.com/junioryono/billet/internal/guestsecrets"
@@ -183,7 +185,7 @@ func (r *Runner) WorkspaceCommand(
 	case nodeapi.CommandBrowserSave:
 		err = r.browserSave(ctx, cmd, res.Workspace)
 	case nodeapi.CommandWorkspaceDeliver:
-		err = r.workspaceDeliver(ctx, cmd, deliveries, res.Workspace)
+		err = r.workspaceDeliver(ctx, cmd, deliveries, home, res.Workspace)
 	case nodeapi.CommandWorkspaceClone:
 		err = r.workspaceClone(ctx, cmd, res.Workspace)
 	default:
@@ -512,9 +514,14 @@ func workspaceSpec(name string, cmd nodeapi.WorkspaceCommand, deliveries provide
 	if home.Guest.Kind != "" {
 		guest := home.Guest
 		deliveries.Home = &guest
+		deliveries.HomeTunnel = home.Tunnel
 
-		if policy, err = policy.WithStorage(home.Storage); err != nil {
-			return provider.Spec{}, fmt.Errorf("the workspace's egress to its home: %w", err)
+		// AN NFS HOME IS REACHED ON THE GUEST'S OWN GATEWAY, which its namespace admits, and
+		// its egress is given no storage network.
+		if len(home.Storage) > 0 {
+			if policy, err = policy.WithStorage(home.Storage); err != nil {
+				return provider.Spec{}, fmt.Errorf("the workspace's egress to its home: %w", err)
+			}
 		}
 	}
 
@@ -1115,14 +1122,18 @@ func deliveriesOf(kind nodeapi.CommandKind, cmd nodeapi.WorkspaceCommand) (provi
 
 			continue
 		case nodeapi.DeliveryHome:
-			// A HOME ONLY AT A START: a running guest's home is mounted, and a deliver hands
-			// it nothing to mount again.
+			// A HOME AT A START, OR AN EFS HOME'S RENEWAL ON A DELIVER: a running guest's home
+			// is mounted, and a deliver hands it only the credential its tunnel carries it
+			// under, never a home to mount again.
 			switch {
 			case home != nil:
 				return provider.WorkspaceDeliveries{}, nil, errors.New("the command delivers two homes")
-			case !nodeapi.LaunchesWorkspace(kind):
+			case kind == nodeapi.CommandWorkspaceDeliver && d.Home.Backend != config.HomesEFS:
+				return provider.WorkspaceDeliveries{}, nil, fmt.Errorf("the deliver renews a %s home, which "+
+					"never lapses", d.Home.Backend)
+			case !nodeapi.LaunchesWorkspace(kind) && kind != nodeapi.CommandWorkspaceDeliver:
 				return provider.WorkspaceDeliveries{}, nil, fmt.Errorf("the %s delivers a home, which only a "+
-					"workspace's start does", kind)
+					"workspace's start or a deliver does", kind)
 			}
 
 			req, err := homeRequest(*d.Home)
@@ -1166,6 +1177,29 @@ func homeRequest(d nodeapi.HomeDelivery) (agentauth.HomeRequest, error) {
 	}
 
 	req := agentauth.HomeRequest{Backend: d.Backend, Owner: agentauth.Owner{Org: d.Owner.Org, User: d.Owner.User}}
+
+	if d.EFS != nil {
+		e := d.EFS
+		home := agentauth.EFSHome{FileSystem: e.FileSystem, Region: e.Region, AccessPoint: e.AccessPoint,
+			AccessPointARN: e.AccessPointARN, UID: e.UID, AccessKeyID: e.AccessKeyID,
+			SecretAccessKey: agentauth.Secret(e.SecretAccessKey.Reveal()),
+			SessionToken:    agentauth.Secret(e.SessionToken.Reveal()), ExpiresAt: e.ExpiresAt}
+
+		for _, mt := range e.MountTargets {
+			addr, err := netip.ParseAddr(mt)
+			if err != nil {
+				return agentauth.HomeRequest{}, errors.New("an EFS home's mount target is not an address")
+			}
+
+			home.MountTargets = append(home.MountTargets, addr)
+		}
+
+		if err := home.Validate(); err != nil {
+			return agentauth.HomeRequest{}, err
+		}
+
+		req.EFS = &home
+	}
 
 	return req, req.Validate()
 }
@@ -1218,8 +1252,13 @@ func (r *Runner) checkStart(kind nodeapi.CommandKind, cmd nodeapi.WorkspaceComma
 	}
 
 	if home != nil {
-		if _, err := r.homeAttacher(*home); err != nil {
+		a, err := r.homeAttacher(*home)
+		if err != nil {
 			return err
+		}
+
+		if _, renews := a.(HomeRenewer); kind == nodeapi.CommandWorkspaceDeliver && !renews {
+			return fmt.Errorf("this node never renews a home on %s", home.Backend)
 		}
 	}
 
@@ -1242,7 +1281,7 @@ func (r *Runner) attachStartHome(ctx context.Context, compute string, home *agen
 // (#1001) and its secrets (#1008), either or both, the token first. The backend refuses
 // an instance that is not a workspace proved unique and released.
 func (r *Runner) workspaceDeliver(ctx context.Context, cmd nodeapi.WorkspaceCommand,
-	deliveries provider.WorkspaceDeliveries, out *nodeapi.WorkspaceResult,
+	deliveries provider.WorkspaceDeliveries, home *agentauth.HomeRequest, out *nodeapi.WorkspaceResult,
 ) error {
 	name, err := instanceOf(cmd.Compute)
 	if err != nil {
@@ -1255,8 +1294,16 @@ func (r *Runner) workspaceDeliver(ctx context.Context, cmd nodeapi.WorkspaceComm
 		return fmt.Errorf("the deliver's workspace: %w", err)
 	}
 
-	if deliveries.RepositoryToken == nil && deliveries.Secrets == nil {
-		return errors.New("the deliver names neither a repository token nor secrets")
+	if deliveries.RepositoryToken == nil && deliveries.Secrets == nil && home == nil {
+		return errors.New("the deliver names no repository token, secrets or home")
+	}
+
+	// THE HOME FIRST: what the others reach the guest for is its agent, whose login lives
+	// in the home.
+	if home != nil {
+		if err := r.renewHome(ctx, cmd.Compute, name, cmd.Workspace, *home); err != nil {
+			return err
+		}
 	}
 
 	return r.handOver(ctx, name, cmd.Workspace, deliveries, out)

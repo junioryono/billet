@@ -4,11 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/guestsecrets"
+	"github.com/junioryono/billet/internal/provider"
 )
+
+// A running workspace's nfs home is served here; this fails the build if it stops.
+var _ provider.WorkspaceHomeServer = (*Provider)(nil)
 
 // A WORKSPACE'S HOME REACHES ITS GUEST HERE (#513, ADR-017): its owner's credential home,
 // whose document carries the key that mounts it, pushed to the guest's root receiver over
@@ -93,11 +98,109 @@ func (p *Provider) pushHomeLocked(ctx context.Context, j jail, res resources, wo
 }
 
 // mountedHomeOf is home's identity as a jail records it mounted: its kind and where it is,
-// never its key.
+// never its key, and for an nfs home what it reaches, never the gateway it is served on.
 func mountedHomeOf(home agentauth.GuestHome) string {
-	if home.Ceph == nil {
+	switch {
+	case home.Ceph != nil:
+		return strings.Join([]string{home.Kind, home.Ceph.FSID, home.Ceph.FS, home.Ceph.Path, home.Ceph.Entity}, " ")
+	case home.NFS != nil:
+		return strings.Join([]string{home.Kind, home.NFS.FileSystem, home.NFS.AccessPoint,
+			strconv.FormatInt(home.NFS.UID, 10)}, " ")
+	default:
 		return home.Kind
 	}
+}
 
-	return strings.Join([]string{home.Kind, home.Ceph.FSID, home.Ceph.FS, home.Ceph.Path, home.Ceph.Entity}, " ")
+// ServeWorkspaceHome serves a running workspace's nfs home under the lease's lock, as its
+// launch's delivery stage does (serveHomeLocked): again after this node's process
+// restarted under a guest whose mount outlived its tunnel.
+func (p *Provider) ServeWorkspaceHome(ctx context.Context, id, workspace string, t provider.HomeTunnel) error {
+	return p.withOwnJail(ctx, id, func(j jail) error {
+		res, err := resourcesOf(j)
+		if err != nil {
+			return err
+		}
+
+		// THE HOME ITS GUEST WAS RECORDED TO MOUNT, which a renewal names nothing of.
+		if !strings.HasPrefix(res.MountedHome, agentauth.HomeKindNFS+" ") {
+			return fmt.Errorf("firecracker: %s's guest was never recorded to mount an nfs home, so none is served",
+				j.id)
+		}
+
+		_, err = p.serveHomeLocked(ctx, j, res, workspace, agentauth.GuestHome{Kind: agentauth.HomeKindNFS}, t)
+
+		return err
+	})
+}
+
+// serveHomeLocked hands t a listener on the guest's gateway, port 2049, made inside its
+// workspace's namespace and bound to its tap, under the lease's lock the caller holds,
+// and answers home naming that gateway as its server: only for the named workspace's
+// fork, proved unique and released, whose record says it mounts an nfs home, in a
+// namespace this process holds and has marked ready. A tunnel already served is answered
+// again with nothing made.
+//
+// THE TUNNEL OWNS THE LISTENER AND OUTLIVES THE CALL: it is served without the caller's
+// cancellation, and stops only when its attacher closes it, which is the home's
+// revocation on this node.
+func (p *Provider) serveHomeLocked(ctx context.Context, j jail, res resources, workspace string,
+	home agentauth.GuestHome, t provider.HomeTunnel,
+) (agentauth.GuestHome, error) {
+	switch {
+	case t == nil:
+		return agentauth.GuestHome{}, fmt.Errorf("firecracker: %s's nfs home is carried by no tunnel", j.id)
+	case res.Workspace == nil || res.Browser != "":
+		return agentauth.GuestHome{}, fmt.Errorf("firecracker: %s is not a workspace's microVM, and only a workspace "+
+			"is served a home", j.id)
+	case workspace == "" || res.Workspace.WorkspaceID != workspace:
+		return agentauth.GuestHome{}, fmt.Errorf("firecracker: %s is not recorded as workspace %s's microVM, so it "+
+			"is served no home", j.id, bounded(workspace))
+	case !res.Unique.proved() || !res.Released:
+		return agentauth.GuestHome{}, fmt.Errorf("firecracker: %s was never recorded proved unique and released, "+
+			"so it is served no home", j.id)
+	case !res.Workspace.Home:
+		return agentauth.GuestHome{}, fmt.Errorf("firecracker: %s's namespace was made admitting no home, so none "+
+			"is served", j.id)
+	}
+
+	n, err := res.Workspace.parse()
+	if err != nil {
+		return agentauth.GuestHome{}, err
+	}
+
+	w := p.workspaces.get(j.id)
+	if w == nil || !w.ready.Load() {
+		return agentauth.GuestHome{}, fmt.Errorf("firecracker: %w: %s's namespace is not held ready by this "+
+			"process", errHomeUnanswered, j.id)
+	}
+
+	gateway := n.lease.Gateway.Addr()
+
+	w.homeMu.Lock()
+	defer w.homeMu.Unlock()
+
+	if w.homeTunnel != t {
+		ln, err := w.ns.ListenHome(ctx, res.Tap, gateway)
+		if err != nil {
+			return agentauth.GuestHome{}, fmt.Errorf("firecracker: %w: %s: %w", errHomeUnanswered, j.id, err)
+		}
+
+		serve := context.WithoutCancel(ctx)
+
+		go func() {
+			if err := t.Serve(serve, ln); err != nil {
+				p.log.Info("stopped carrying a workspace's home", "instance", j.id, "error", err)
+			}
+		}()
+
+		w.homeTunnel = t
+	}
+
+	if home.NFS != nil {
+		nfs := *home.NFS
+		nfs.Server = gateway
+		home.NFS = &nfs
+	}
+
+	return home, nil
 }

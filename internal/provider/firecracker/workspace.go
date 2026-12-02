@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/egress"
 	"github.com/junioryono/billet/internal/provider"
@@ -68,6 +69,11 @@ type workspaceRecord struct {
 	// is given none.
 	WorkspaceID string `json:"workspace_id,omitempty"`
 	Repository  string `json:"repository,omitempty"`
+	// Home says the guest mounts an nfs home on its gateway, which its namespace admits
+	// once the fork is released (workspacenet.Binding.Home), and the node's tunnel serves
+	// there (#1178). Recorded by the launch that carries one, since a recovery reads the
+	// record alone.
+	Home bool `json:"home,omitempty"`
 }
 
 // workspaceNetwork is a workspace record parsed: what is rendered into commands and
@@ -79,6 +85,8 @@ type workspaceNetwork struct {
 	previews    provider.WorkspaceSpec
 	bindingFor  func(tap string) workspacenet.Binding
 	description string
+	// home is the record's Home.
+	home bool
 }
 
 // parse proves a workspace record names a network billet can make, refusing a field it
@@ -123,10 +131,12 @@ func (r workspaceRecord) parse() (workspaceNetwork, error) {
 		gatewayMAC:  gatewayMAC,
 		previews:    previews,
 		description: fmt.Sprintf("%s (%s) behind %s", address, mac, r.Link),
+		home:        r.Home,
 	}
 	n.bindingFor = func(tap string) workspacenet.Binding {
 		return workspacenet.Binding{
 			Guest: tap, Gateway: gateway, Resolver: hostAddr.Addr(), PreviewPorts: previews.PreviewPorts,
+			Home: r.Home,
 		}
 	}
 
@@ -236,6 +246,8 @@ func (p *Provider) workspaceRecordFor(res resources, network goldenNetwork, spec
 		Address: network.Address, MAC: network.MAC, Gateway: network.Gateway, GatewayMAC: network.GatewayMAC,
 		PreviewPorts: slices.Clone(spec.Workspace.PreviewPorts),
 		WorkspaceID:  spec.Workspace.WorkspaceID, Repository: spec.Workspace.Repository,
+		Home: spec.Workspace.Deliveries.Home != nil &&
+			spec.Workspace.Deliveries.Home.Kind == agentauth.HomeKindNFS,
 	}
 
 	// PARSED BEFORE IT IS RECORDED, so nothing is written that a teardown or a restart
@@ -377,6 +389,8 @@ type netNamespace interface {
 	Inode() (uint64, error)
 	Dial(ctx context.Context, to netip.AddrPort) (net.Conn, error)
 	ListenDHCP(ctx context.Context, device string) (net.PacketConn, error)
+	// ListenHome is the listener an nfs home's tunnel serves, on gateway, bound to device.
+	ListenHome(ctx context.Context, device string, gateway netip.Addr) (net.Listener, error)
 	Close() error
 }
 
@@ -387,6 +401,10 @@ type workspaceNet struct {
 	stop func()
 	// done is closed when its DHCP stops serving, for whatever reason.
 	done chan struct{}
+	// homeMu guards homeTunnel, the tunnel this process handed a listener on the guest's
+	// gateway: each is served once, and closing it is its attacher's.
+	homeMu     sync.Mutex
+	homeTunnel provider.HomeTunnel
 	// ready says the workspace's guest runs in the namespace, every rule in force: only
 	// then may a dial go through it. A namespace is held from the moment it exists, so a
 	// failed launch's unwind can let it go in order, and holding it is no permission to
