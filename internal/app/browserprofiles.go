@@ -191,6 +191,10 @@ func (p *browserProfiles) Pull(ctx context.Context, node string, s browser.Sessi
 		return 0, fmt.Errorf("version %s records no saved profile", v.ID)
 	}
 
+	if v.ContextID == "" || v.ContextID != s.ContextID {
+		return 0, fmt.Errorf("version %s is not of session %s's context", v.ID, s.ID)
+	}
+
 	if err := p.inStore(v); err != nil {
 		return 0, err
 	}

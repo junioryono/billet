@@ -279,6 +279,12 @@ func TestAPackThatIsNotTheSavedOneIsNeverKept(t *testing.T) {
 		!strings.Contains(err.Error(), "not of session") {
 		t.Errorf("a version of another context pushed: %v, want it refused", err)
 	}
+
+	// NOR IS A SESSION'S PROFILE KEPT AS ANOTHER CONTEXT'S VERSION.
+	if _, err := f.profiles.Pull(t.Context(), "node-a", s, another); err == nil ||
+		!strings.Contains(err.Error(), "not of session") {
+		t.Errorf("a session's profile pulled into another context's version: %v, want it refused", err)
+	}
 }
 
 // AN OBJECT AT A VERSION'S KEY IS JUDGED BEFORE THE NODE IS ASKED, AND NOTHING HERE

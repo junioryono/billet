@@ -107,6 +107,8 @@ func (r *Requests) contextStart(ctx context.Context, req StartRequest, idle, lif
 			alloc.ErrBrowserRefused)
 	}
 
+	var last error
+
 	for range startAttempts {
 		view, err := r.alloc.BrowserContextOf(ctx, req.ApplicationID, req.ContextID)
 		if err != nil {
@@ -123,10 +125,19 @@ func (r *Requests) contextStart(ctx context.Context, req StartRequest, idle, lif
 			}
 		}
 
+		// A CONTEXT MOVED, OR A GOLDEN RETIRED, SINCE IT WAS READ: chosen again, from what
+		// stands now, its pin's rules applied again.
 		s, err := r.contextStartOnce(ctx, req, view.Context, idle, lifetime, startWithin)
-		if !errors.Is(err, alloc.ErrFenced) {
+		if !errors.Is(err, alloc.ErrFenced) && !errors.Is(err, alloc.ErrGoldenRetired) {
 			return s, err
 		}
+
+		last = err
+	}
+
+	// GOLDENS RETIRED UNDER EVERY ATTEMPT left no room: the capacity's answer, asked again.
+	if errors.Is(last, alloc.ErrGoldenRetired) {
+		return browser.Session{}, last
 	}
 
 	return browser.Session{}, fmt.Errorf("browserctl: context %s moved each time its session was recorded",

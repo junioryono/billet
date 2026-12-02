@@ -399,7 +399,7 @@
             "type": "string"
           },
           "external_id": {
-            "description": "ExternalID is the application's own name for the context, one per standing context: 1 to 256 bytes of printable UTF-8, no leading or trailing space.",
+            "description": "ExternalID is the application's own name for the context, one per standing context: 1 to 256 bytes of printable UTF-8, no leading or trailing space, and no U+FFFD (the character a decoder writes for a byte that is not UTF-8, so two malformed ids would be one).",
             "type": "string"
           },
           "identity": {

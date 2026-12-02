@@ -88,7 +88,9 @@ const (
 // CreateBrowserContextRequest asks for a context.
 type CreateBrowserContextRequest struct {
 	// ExternalID is the application's own name for the context, one per standing context:
-	// 1 to 256 bytes of printable UTF-8, no leading or trailing space.
+	// 1 to 256 bytes of printable UTF-8, no leading or trailing space, and no U+FFFD (the
+	// character a decoder writes for a byte that is not UTF-8, so two malformed ids would be
+	// one).
 	ExternalID string `json:"external_id"`
 	// Identity is the browser's chosen fields its sessions run with, as a session's
 	// start takes them; absent is the control plane's default. The guest's own fields are

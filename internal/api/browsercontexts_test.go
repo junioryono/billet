@@ -373,8 +373,9 @@ func TestASessionOfAContextNeedsTheContextsScope(t *testing.T) {
 	t.Parallel()
 
 	for name, body := range map[string]string{
-		"a context":  `{"context_id": "` + wsID(30) + `"}`,
-		"persisting": `{"context_id": "` + wsID(30) + `", "persist": true}`,
+		"a context":        `{"context_id": "` + wsID(30) + `"}`,
+		"persisting alone": `{"persist": true}`,
+		"persisting":       `{"context_id": "` + wsID(30) + `", "persist": true}`,
 	} {
 		b := twoApplications()
 		a := browsersAPI(t, b)
@@ -397,5 +398,37 @@ func TestASessionOfAContextNeedsTheContextsScope(t *testing.T) {
 		http.MethodPost, "/api/v1/browser/sessions", "/api/v1/browser/sessions", `{}`)
 	if code != http.StatusCreated {
 		t.Errorf("a fresh profile's start answered %d %s", code, answer)
+	}
+}
+
+// A LIVE VIEW'S MINT SAYS WHETHER ITS KEY CARRIES browser:contexts, and a view of a
+// context's session refused for want of it answers 403 naming the scope.
+func TestALiveViewsMintCarriesTheContextsScope(t *testing.T) {
+	t.Parallel()
+
+	for name, scopes := range map[string][]string{
+		"without browser:contexts": {webauth.ScopeBrowserLiveView},
+		"with browser:contexts":    {webauth.ScopeBrowserLiveView, webauth.ScopeBrowserContexts},
+	} {
+		b := twoApplications()
+		a := browsersAPI(t, b)
+
+		code, body := send(t, a, keyGrant(t, wsID(7), wsID(8), scopes...), http.MethodPost,
+			"/api/v1/browser/sessions/{id}/live-view", "/api/v1/browser/sessions/"+wsID(20)+"/live-view",
+			`{"mode": "input"}`)
+		if code != http.StatusCreated || len(b.minted) != 1 || b.minted[0].Contexts != (len(scopes) == 2) {
+			t.Errorf("%s: answered %d %s, and asked %+v", name, code, body, b.minted)
+		}
+	}
+
+	b := twoApplications()
+	b.liveViews.err = api.ErrLiveViewOfContext
+	a := browsersAPI(t, b)
+
+	code, body := send(t, a, keyGrant(t, wsID(7), wsID(8), webauth.ScopeBrowserLiveView), http.MethodPost,
+		"/api/v1/browser/sessions/{id}/live-view", "/api/v1/browser/sessions/"+wsID(20)+"/live-view",
+		`{"mode": "input"}`)
+	if code != http.StatusForbidden || !strings.Contains(string(body), webauth.ScopeBrowserContexts) {
+		t.Errorf("a view of a context's session without the scope answered %d %s", code, body)
 	}
 }

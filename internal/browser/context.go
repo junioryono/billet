@@ -158,14 +158,14 @@ const (
 )
 
 // CheckExternalID says an external id is one billet keeps: 1 to 256 bytes of printable
-// UTF-8, with no space at either end and no U+FFFD. An application names one context a connection of
-// its own end user, so the id is the application's, never parsed.
+// UTF-8, with no space at either end and no U+FFFD. An application names one context a
+// connection of its own end user, so the id is the application's, never parsed.
 func CheckExternalID(id string) error {
 	return checkName("an external id", id, MaxExternalID)
 }
 
 // CheckEgressPool says an egress pool's name is one billet keeps: empty for none, or 1
-// to 64 bytes of printable UTF-8 with no space at either end.
+// to 64 bytes of printable UTF-8 with no space at either end and no U+FFFD.
 func CheckEgressPool(pool string) error {
 	if pool == "" {
 		return nil

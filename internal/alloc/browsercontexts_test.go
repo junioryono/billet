@@ -1,6 +1,7 @@
 package alloc
 
 import (
+	"database/sql"
 	"errors"
 	"slices"
 	"strings"
@@ -991,10 +992,11 @@ func TestAnApplicationDeletesOnlyItsOwnContext(t *testing.T) {
 	}
 }
 
-// A SESSION THAT NEVER STARTED, OR WHOSE CONTEXT IS GONE, LOST NO SAVE: one never started
-// had no profile, and persists no more; one whose context was deleted with its application
-// has nothing to save into, and says nothing of a loss.
-func TestNoSaveIsLostWhereThereWasNoneToKeep(t *testing.T) {
+// A SESSION THAT NEVER STARTED LOST NO SAVE, AND ONE WHOSE CONTEXT WAS DELETED LOST IT TO
+// THAT: one never started had no profile, and persists no more; one whose context was
+// deleted with its application says so, as the controller does when it finds the context
+// gone.
+func TestAContextsDeletionIsTheLossItSaysAndNoOther(t *testing.T) {
 	a, epoch := newContextAllocator(t, time.Now)
 	g := publishedBrowserGolden(t, a, epoch)
 	app := newApp(t, a)
@@ -1020,7 +1022,119 @@ func TestNoSaveIsLostWhereThereWasNoneToKeep(t *testing.T) {
 
 	endedSession(t, a, running)
 
-	if got := sessionOf(t, a, running.ID); got.SaveLost() {
-		t.Errorf("a session whose context was deleted with its application reads %q, want no loss", got.Detail)
+	if got := sessionOf(t, a, running.ID); got.Persist || got.Detail != browser.SaveLostDetail+saveLostWithContext {
+		t.Errorf("a session whose context was deleted with its application reads persist %t, %q; want its "+
+			"save lost to the deletion", got.Persist, got.Detail)
+	}
+}
+
+// A READY POINTER THAT IS NOT ITS CONTEXT'S OWN IS A LEDGER NOT AS BILLET WROTE IT: a read
+// of the context is could-not-tell, never another context's version answered; a save of it
+// never retires the other context's READY version; and the context is still deleted, its
+// answer naming no ready version.
+func TestAReadyPointerThatIsNotItsOwnRetiresNothing(t *testing.T) {
+	a, epoch := newContextAllocator(t, time.Now)
+	g := publishedBrowserGolden(t, a, epoch)
+	app := newApp(t, a)
+	ring, _, keyID := keyed(t, a)
+
+	two := 2
+	if _, err := a.SetApplicationQuotas(t.Context(), app.ID, QuotaChange{Contexts: &two}, appCeilings,
+		"operator ops"); err != nil {
+		t.Fatalf("SetApplicationQuotas: %v", err)
+	}
+
+	mine, theirs := newContext(t, a, app, "user-1"), newContext(t, a, app, "user-2")
+	mineKey, theirsKey := withDataKey(t, a, ring, keyID, mine.ID), withDataKey(t, a, ring, keyID, theirs.ID)
+
+	writer := runningContextSession(t, a, contextSessionRequest(t, a, app, g, theirs.ID, true))
+	ready := savedVersion(t, a, writer, theirsKey.ID)
+
+	if err := a.MarkContextVersionReady(t.Context(), ready.ID, 8192, theirsKey.ID); err != nil {
+		t.Fatalf("MarkContextVersionReady: %v", err)
+	}
+
+	endedSession(t, a, writer)
+
+	// A WRITER OF MINE, ADMITTED BEFORE THE POINTER WENT WRONG, with its save recorded.
+	s := runningContextSession(t, a, contextSessionRequest(t, a, app, g, mine.ID, true))
+	v := savedVersion(t, a, s, mineKey.ID)
+
+	if err := a.db.Tx(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), "UPDATE browser_contexts SET ready_version = '"+ready.ID+
+			"' WHERE id = '"+mine.ID+"'")
+
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := a.BrowserContext(t.Context(), mine.ID); err == nil ||
+		errors.Is(err, ErrBrowserContextNotFound) {
+		t.Errorf("a context whose ready pointer is another's reads %v, want could-not-tell", err)
+	}
+
+	if err := a.MarkContextVersionReady(t.Context(), v.ID, 8192, mineKey.ID); err == nil {
+		t.Error("a save over another context's READY version was made ready")
+	}
+
+	if got, err := a.BrowserContextVersion(t.Context(), ready.ID); err != nil || got.State != browser.VersionReady {
+		t.Errorf("the other context's READY version reads %+v, %v; want it READY still", got, err)
+	}
+
+	endedSession(t, a, s)
+
+	view, err := a.DeleteBrowserContextOf(t.Context(), app.ID, mine.ID, "application")
+	if err != nil || view.Ready != nil || view.Context.DeletedAt.IsZero() {
+		t.Errorf("the deletion of a context whose ready pointer is another's = %+v, %v; want it deleted", view, err)
+	}
+}
+
+// A LIVE VIEW OF A SESSION OF A CONTEXT NEEDS browser:contexts: the view shows, and takes
+// input into, the context's sign-in, so a key without it mints none, and a session of no
+// context needs only browser:live-view.
+func TestALiveViewOfAContextsSessionNeedsTheContextsScope(t *testing.T) {
+	a, epoch := newContextAllocator(t, time.Now)
+	g := publishedBrowserGolden(t, a, epoch)
+	app := newApp(t, a)
+	c := newContext(t, a, app, "user-1")
+	s := runningContextSession(t, a, contextSessionRequest(t, a, app, g, c.ID, false))
+
+	key, err := a.CreateApplicationKey(t.Context(), keyFor(app, "lv", "browser:live-view"))
+	if err != nil {
+		t.Fatalf("CreateApplicationKey: %v", err)
+	}
+
+	mint := NewBrowserLiveView{SessionID: s.ID, ApplicationID: app.ID, KeyID: key.ID, Mode: browser.ViewInput,
+		Hash: hashOf("context-view"), TTL: browser.DefaultViewTTL}
+
+	if _, err := a.MintBrowserLiveView(t.Context(), mint); !errors.Is(err, ErrBrowserLiveViewOfContext) {
+		t.Errorf("a view of a context's session without browser:contexts = %v, want ErrBrowserLiveViewOfContext", err)
+	}
+
+	mint.Contexts = true
+
+	if _, err := a.MintBrowserLiveView(t.Context(), mint); err != nil {
+		t.Errorf("a view of a context's session with browser:contexts = %v, want it minted", err)
+	}
+}
+
+// A WRITER'S ANSWER IS ITS OWN APPLICATION'S: asked by another application, its context is
+// one that does not exist, never one that is held.
+func TestAWritersAnswerIsItsApplicationsAlone(t *testing.T) {
+	a, epoch := newContextAllocator(t, time.Now)
+	g := publishedBrowserGolden(t, a, epoch)
+	app, other := newApp(t, a), newApp2(t, a)
+	c := newContext(t, a, app, "user-1")
+
+	runningContextSession(t, a, contextSessionRequest(t, a, app, g, c.ID, true))
+
+	if err := a.ContextWriterAdmits(t.Context(), app.ID, c.ID, time.Minute); !errors.Is(err, ErrContextLocked) {
+		t.Errorf("the application's own persisting start beside its writer = %v, want ErrContextLocked", err)
+	}
+
+	if err := a.ContextWriterAdmits(t.Context(), other.ID, c.ID, time.Minute); !errors.Is(err,
+		ErrBrowserContextNotFound) {
+		t.Errorf("another application's persisting start = %v, want ErrBrowserContextNotFound", err)
 	}
 }
