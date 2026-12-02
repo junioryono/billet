@@ -432,3 +432,20 @@ func TestEveryRefusalTheTokensRecordIsOneTheLedgerKeeps(t *testing.T) {
 		}
 	}
 }
+
+// A NODE'S WORDS ARE SCRUBBED OF EVERY VALUE WHOLE, values that hold or overlap one
+// another among them, and of every occurrence (#1008).
+func TestEveryValueIsScrubbedWhole(t *testing.T) {
+	t.Parallel()
+
+	for text, want := range map[string]string{
+		"aaaaBBBBcccc":            "[redacted]",
+		"x aaaaBBBB y BBBBcccc z": "x [redacted] y [redacted] z",
+		"aaaaBBBBaaaaBBBB":        "[redacted]",
+		"nothing here":            "nothing here",
+	} {
+		if got := redactAll(text, []string{"aaaaBBBB", "BBBBcccc"}); got != want {
+			t.Errorf("%q scrubbed to %q, want %q", text, got, want)
+		}
+	}
+}

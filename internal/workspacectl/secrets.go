@@ -93,6 +93,12 @@ func (c *Controller) secretsDelivery(ctx context.Context, ws workspace.Workspace
 	st.secretsSequence++
 	st.secretsRefusedWhole = refusedWhole
 
+	// A SET WITH VALUES IN IT MAY BE HELD WHETHER OR NOT ITS ANSWER ARRIVES: the guest is no
+	// longer proved cleared from the moment one is sent.
+	if len(entries) > 0 {
+		st.secretsCleared = false
+	}
+
 	set := &nodeapi.SecretSet{Epoch: epoch, Sequence: st.secretsSequence, Entries: make([]nodeapi.SecretEntry, 0,
 		len(entries))}
 	for _, e := range entries {
@@ -137,6 +143,9 @@ func (c *Controller) secretsDelivered(ctx context.Context, ws workspace.Workspac
 
 			continue
 		case res != nil && res.SecretsHeld != nil:
+			// A NEWER SET HELD, which may have values in it.
+			st.secretsCleared = false
+
 			// A SET OF THIS CLAIM'S, NEWER, numbers the next after it: this process's count
 			// was behind its own earlier sets (a restart under the same claim never happens,
 			// but a sequence lost is healed rather than refused again).

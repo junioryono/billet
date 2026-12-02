@@ -759,7 +759,8 @@ var _ provider.WorkspaceSecretsHolder = (*Provider)(nil)
 
 // DeliverWorkspaceSecrets hands a running workspace's guest its whole set of secrets,
 // refusing an instance that is not this deployment's workspace, as Firecracker's does: a
-// simulated guest holds the set's identity and names, never its values.
+// simulated guest holds the set's identity alone, never a name or a value, and a set
+// older than it is answered with the one it holds.
 func (p *Provider) DeliverWorkspaceSecrets(ctx context.Context, instance, workspace string, set guestsecrets.Set) (
 	provider.SecretsOutcome, error,
 ) {

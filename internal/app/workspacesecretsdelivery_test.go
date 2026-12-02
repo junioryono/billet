@@ -497,3 +497,77 @@ func TestASuccessorOwesTheRemovalTheLedgerRecords(t *testing.T) {
 			sent[asked:])
 	}
 }
+
+// A SET SENT WITH VALUES IN IT MAY BE HELD THOUGH ITS ANSWER WAS LOST (#1008): a guest
+// once proved cleared is no longer, from the moment such a set is sent, so a refusal of
+// its owner afterwards still sends the empty set.
+func TestASetWhoseAnswerWasLostIsNeverTakenAsCleared(t *testing.T) {
+	t.Parallel()
+
+	f := secretsController(t)
+	_ = runningWorkspace(t, f.ctl, f.a)
+
+	// REFUSED, AND PROVED CLEARED.
+	f.access.set(fmt.Errorf("github: proved acme/web: %w", github.ErrNoWriteAccess))
+	f.clock.advance(time.Hour - github.RepositoryTokenRenewal)
+	passes(t, f.ctl, 1)
+
+	// PROVED AGAIN, the renewal's set sent and its answer lost.
+	f.access.set(nil)
+
+	f.wire.mu.Lock()
+	f.wire.deliverFails = true
+	f.wire.mu.Unlock()
+
+	f.clock.advance(github.RepositoryTokenRenewal + time.Minute)
+	passes(t, f.ctl, 1)
+
+	sent := f.wire.setsSent(nodeapi.CommandWorkspaceDeliver)
+	if len(sent) == 0 || sent[len(sent)-1] == nil || len(sent[len(sent)-1].Entries) == 0 {
+		t.Fatalf("the owner proved again was sent %v, want its set", sent)
+	}
+
+	asked := len(sent)
+
+	// REFUSED AGAIN, the node answering: the empty set is owed.
+	f.wire.mu.Lock()
+	f.wire.deliverFails = false
+	f.wire.mu.Unlock()
+
+	f.access.set(fmt.Errorf("github: proved acme/web: %w", github.ErrNoWriteAccess))
+	f.clock.advance(time.Hour)
+	passes(t, f.ctl, 2)
+
+	sent = f.wire.setsSent(nodeapi.CommandWorkspaceDeliver)
+	if len(sent) <= asked || sent[len(sent)-1] == nil || len(sent[len(sent)-1].Entries) != 0 {
+		t.Errorf("a refused owner whose guest may hold a set whose answer was lost was sent %v, want the empty set",
+			sent[asked:])
+	}
+}
+
+// A SUCCESSOR WITH NO REFUSAL RECORDED OWES NOTHING: it sends no empty set to a guest
+// whose owner nothing refused.
+func TestASuccessorWithNoRefusalOwesNothing(t *testing.T) {
+	t.Parallel()
+
+	f := secretsController(t)
+	_ = runningWorkspace(t, f.ctl, f.a)
+
+	f.access.set(errors.New("github: the installation's token could not be minted: timeout"))
+
+	successor, err := workspacectl.New(f.a, f.wire, &config.WorkspacesConfig{GoldenImages: []string{"img"},
+		Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{}}}}, ctlDeployment, nil,
+		workspacectl.WithInterval(time.Hour, time.Nanosecond), workspacectl.WithWriteAccess(f.access),
+		workspacectl.WithClock(f.clock.now), workspacectl.WithSecrets(f.sets))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	asked := len(f.wire.setsSent(nodeapi.CommandWorkspaceDeliver))
+
+	passes(t, successor, 2)
+
+	if sent := f.wire.setsSent(nodeapi.CommandWorkspaceDeliver); len(sent) != asked {
+		t.Errorf("a successor with no refusal recorded sent %v", sent[asked:])
+	}
+}

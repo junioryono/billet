@@ -360,7 +360,9 @@ func TestARemovedSetIsOverwrittenFirst(t *testing.T) {
 	}
 	defer held.Close()
 
-	_ = s.Apply(set(1, 2))
+	if a := s.Apply(set(1, 2)); a.Outcome != Applied {
+		t.Fatalf("the empty set answered %+v", a)
+	}
 
 	raw, err := io.ReadAll(held)
 	if err != nil {
@@ -491,5 +493,52 @@ func TestWhatTheStoreMakesIsTheWorkspaceUsers(t *testing.T) {
 		if st.Uid != 65534 || st.Gid != 65534 {
 			t.Errorf("%s is %d:%d, want the workspace user's", p, st.Uid, st.Gid)
 		}
+	}
+}
+
+// A WIPE NEVER FOLLOWS A LINK AT ITS ROOT: what a link named stays as it was.
+func TestAWipeNeverFollowsALinkAtItsRoot(t *testing.T) {
+	t.Parallel()
+
+	target := t.TempDir()
+	kept := filepath.Join(target, "kept")
+
+	if err := os.WriteFile(kept, []byte("not billet's"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	link := filepath.Join(t.TempDir(), "next")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := wipe(link); err == nil {
+		t.Error("a wipe of a link was answered")
+	}
+
+	if raw, err := os.ReadFile(kept); err != nil || string(raw) != "not billet's" {
+		t.Errorf("a file a link named was overwritten: %q, %v", raw, err)
+	}
+}
+
+// A SET AN EARLIER WIPE COULD NOT FINISH NEVER BLOCKS THE NEXT: it is moved aside, the
+// next set held, and what was aside overwritten once it can be.
+func TestASetAWipeCouldNotFinishNeverBlocksTheNext(t *testing.T) {
+	t.Parallel()
+
+	s, _ := testStore(t)
+	_ = s.Apply(set(1, 1, env("A", "1")))
+
+	// WHAT A WIPE CANNOT TAKE: a link where a set is written beside the one held.
+	if err := os.Symlink(t.TempDir(), filepath.Join(s.Root, nextName)); err != nil {
+		t.Fatal(err)
+	}
+
+	if a := s.Apply(set(1, 2, env("A", "2"))); a.Outcome != Applied {
+		t.Fatalf("a set after a wipe that could not finish answered %+v", a)
+	}
+
+	if got, err := ReadEnvironment(s.Root); err != nil || strings.Join(got, "|") != "A=2" {
+		t.Errorf("the environment is %q, %v, want the new set's", got, err)
 	}
 }

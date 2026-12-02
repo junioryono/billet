@@ -292,8 +292,7 @@ func scrubbed(text string, deliveries nodeapi.WorkspaceDeliveries) string {
 		}
 
 		// A SECRET'S VALUE TOO, defence in depth: a node composes its own words, and a value
-		// too short to tell from them is left, since replacing it would garble the text. The
-		// longest first, so one that holds another is never cut by the shorter's replacement.
+		// too short to tell from them is left, since replacing it would garble the text.
 		if d.Secrets != nil {
 			var values []string
 
@@ -303,15 +302,49 @@ func scrubbed(text string, deliveries nodeapi.WorkspaceDeliveries) string {
 				}
 			}
 
-			slices.SortFunc(values, func(a, b string) int { return len(b) - len(a) })
-
-			for _, v := range values {
-				text = strings.ReplaceAll(text, v, "[redacted]")
-			}
+			text = redactAll(text, values)
 		}
 	}
 
 	return text
+}
+
+// redactAll replaces every byte of text any of values covers where it occurs, every
+// occurrence found in the text as it came, so values that hold or overlap one another
+// are redacted whole.
+func redactAll(text string, values []string) string {
+	covered := make([]bool, len(text))
+
+	for _, v := range values {
+		for at := 0; at <= len(text)-len(v); {
+			i := strings.Index(text[at:], v)
+			if i < 0 {
+				break
+			}
+
+			for j := at + i; j < at+i+len(v); j++ {
+				covered[j] = true
+			}
+
+			at += i + 1
+		}
+	}
+
+	var b strings.Builder
+
+	for i := range len(text) {
+		if !covered[i] {
+			b.WriteByte(text[i])
+
+			continue
+		}
+
+		if i == 0 || !covered[i-1] {
+			b.WriteString("[redacted]")
+		}
+	}
+
+	return b.String()
 }
 
 // minScrubbed is the shortest value scrubbed from a node's words.
@@ -370,6 +403,11 @@ func (c *Controller) mint(ctx context.Context, ws workspace.Workspace, cmp works
 	case err == nil:
 		st.live = append(st.live, liveToken{tok: tok})
 		st.retryAt, st.failures = time.Time{}, 0
+
+		// GITHUB'S LATEST WORD IS NOW A PROOF: no refused owner's removal is owed or sent from
+		// here, whether or not this token reaches the guest (#1008). What the owner is shown
+		// changes once it does.
+		st.refused, st.withdrawOwed = false, false
 
 		return tok, mintMinted
 	case why != "":
@@ -878,7 +916,7 @@ func (c *Controller) renewToken(ctx context.Context, cmp workspace.Compute) erro
 	if !st.seeded {
 		st.seeded = true
 
-		if ws.TokenRefusal != "" {
+		if ws.TokenRefusal != "" && !st.known {
 			st.withdrawOwed = true
 		}
 	}

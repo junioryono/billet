@@ -8,7 +8,9 @@ import (
 
 	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/guestsecrets"
 	"github.com/junioryono/billet/internal/provider"
+	"github.com/junioryono/billet/internal/workspacesecret"
 )
 
 // A WORKSPACE'S FIRST START IS REFUSED A TOKEN FOR ANOTHER REPOSITORY, before anything
@@ -198,5 +200,58 @@ func TestACheckoutALaunchGaveAGuestMayHoldDataPastARestart(t *testing.T) {
 
 	if _, err := p.CheckoutMayHoldData(ctx, volume); err == nil {
 		t.Error("another deployment's volume was answered for")
+	}
+}
+
+// A RUNNING WORKSPACE'S SECRETS REACH ITS SIMULATED GUEST AS FIRECRACKER'S DO (#1008):
+// another workspace's instance is refused, and a set older than the one held is answered
+// with the one held.
+func TestARunningWorkspaceTakesOnlyItsOwnSetAndNoOlderOne(t *testing.T) {
+	t.Parallel()
+
+	p, _ := newProvider(t)
+	ctx := t.Context()
+
+	builder := provider.InstanceName(strings.Repeat("a", 32))
+	if _, err := p.Launch(ctx, provider.Spec{
+		Name: builder, Image: "img", VCPU: 2, Memory: config.GiB, Trust: provider.TrustTrusted,
+		Workload: provider.WorkloadGoldenBuild,
+	}); err != nil {
+		t.Fatalf("Launch the builder: %v", err)
+	}
+
+	ev, err := p.Capture(ctx, builder, "gold-1", "acme/web")
+	if err != nil {
+		t.Fatalf("Capture: %v", err)
+	}
+
+	id := strings.Repeat("c", 32)
+	name := provider.InstanceName(strings.Repeat("b", 32))
+
+	if _, err := p.LaunchWorkspace(ctx, provider.Spec{
+		Name: name, Image: "img", VCPU: 2, Memory: config.GiB, Trust: provider.TrustTrusted,
+		Workload:  provider.WorkloadWorkspace,
+		Workspace: &provider.WorkspaceSpec{WorkspaceID: id, Volume: "workspace-" + id, Repository: "acme/web"},
+	}, "gold-1", ev); err != nil {
+		t.Fatalf("LaunchWorkspace: %v", err)
+	}
+
+	set := func(sequence int64) guestsecrets.Set {
+		return guestsecrets.Set{Epoch: 2, Sequence: sequence, Entries: []workspacesecret.Delivered{
+			{Target: workspacesecret.TargetEnv, Name: "API_KEY", Value: workspacesecret.NewValue([]byte("v"))},
+		}}
+	}
+
+	if _, err := p.DeliverWorkspaceSecrets(ctx, name, strings.Repeat("e", 32), set(1)); err == nil {
+		t.Error("another workspace's set was handed to this instance")
+	}
+
+	if out, err := p.DeliverWorkspaceSecrets(ctx, name, id, set(5)); err != nil || out.Held != nil || out.NotReceived {
+		t.Fatalf("the workspace's own set = %+v, %v; want it held", out, err)
+	}
+
+	if out, err := p.DeliverWorkspaceSecrets(ctx, name, id, set(4)); err != nil || out.Held == nil ||
+		out.Held.Sequence != 5 {
+		t.Errorf("an older set = %+v, %v; want the set held named", out, err)
 	}
 }
