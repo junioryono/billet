@@ -229,17 +229,35 @@ func TestAMarkedCheckoutIsNotStartedWithAnotherHome(t *testing.T) {
 		t.Fatalf("LaunchWorkspace: %v", err)
 	}
 
-	moved := spec
-	ws := *spec.Workspace
-	home := *ws.Deliveries.Home
-	ceph := *home.Ceph
-	ceph.FSID = "0b9f2d6a-1c3e-4f5a-8b7c-9d0e1f2a3b4c"
-	home.Ceph = &ceph
-	ws.Deliveries.Home = &home
-	moved.Workspace = &ws
+	// EACH PART OF WHERE A HOME IS, changed alone, is another home.
+	for name, change := range map[string]func(*agentauth.Home){
+		"cluster": func(h *agentauth.Home) { h.FSID = "0b9f2d6a-1c3e-4f5a-8b7c-9d0e1f2a3b4c" },
+		"volume":  func(h *agentauth.Home) { h.FS = "other" },
+		"path":    func(h *agentauth.Home) { h.Path = "/volumes/billet/h0/y" },
+		"entity":  func(h *agentauth.Home) { h.Entity += "-2" },
+	} {
+		moved := spec
+		ws := *spec.Workspace
+		home := *ws.Deliveries.Home
+		ceph := *home.Ceph
+		change(&ceph)
+		home.Ceph = &ceph
+		ws.Deliveries.Home = &home
+		moved.Workspace = &ws
 
-	if _, err := launch(moved); err == nil || !strings.Contains(err.Error(), "recorded to mount this home") {
-		t.Errorf("a marked checkout asked again with another home answered %v, want refused", err)
+		if _, err := launch(moved); err == nil || !strings.Contains(err.Error(), "recorded to mount this home") {
+			t.Errorf("%s: a marked checkout asked again with another home answered %v, want refused", name, err)
+		}
+	}
+
+	// NOR WITHOUT THE HOME ITS GUEST MOUNTED.
+	homeless := spec
+	bare := *spec.Workspace
+	bare.Deliveries.Home = nil
+	homeless.Workspace = &bare
+
+	if _, err := launch(homeless); err == nil || !strings.Contains(err.Error(), "not started without it") {
+		t.Errorf("a marked checkout asked again without the home its guest mounted answered %v, want refused", err)
 	}
 
 	if _, err := launch(spec); err != nil {

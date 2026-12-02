@@ -543,6 +543,12 @@ func (p *Provider) attachCheckout(ctx context.Context, name, volume, workspaceID
 	// A MARKED CHECKOUT ASKED AGAIN WITH A HOME is started only if its guest is recorded to
 	// have mounted one: one first launched without (homes turned on since, or a golden that
 	// mounts none) never will, and is not answered started with a home it lacks.
+	if deliveries.Home != nil {
+		if err := deliveries.Home.Validate(); err != nil {
+			return fmt.Errorf("firecracker: %s's home is not one a guest mounts: %w", name, err)
+		}
+	}
+
 	switch {
 	case deliveries.Home != nil && !res.CheckoutMarked:
 		if err := p.pushHomeLocked(ctx, j, res, workspaceID, *deliveries.Home); err != nil {
@@ -563,6 +569,10 @@ func (p *Provider) attachCheckout(ctx context.Context, name, volume, workspaceID
 		// one (a store that moved since), is not answered started with this one.
 		return fmt.Errorf("firecracker: %s's checkout was attached before its guest was recorded to mount this home, "+
 			"so it is not started with it", name)
+	case deliveries.Home == nil && res.MountedHome != "":
+		// AND NOT WITHOUT ONE: its guest holds a home mounted that the launch does not name.
+		return fmt.Errorf("firecracker: %s's guest mounted a home that this launch does not carry, so it is not "+
+			"started without it", name)
 	}
 
 	device := res.CheckoutDevice

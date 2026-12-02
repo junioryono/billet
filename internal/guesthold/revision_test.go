@@ -74,6 +74,10 @@ func TestOnlyAGuestOfTheHomesRevisionMountsAHome(t *testing.T) {
 		t.Errorf("revision 3 mounts a home: %t, revision 4: %t; want false and true", ReceivesHome(3), ReceivesHome(4))
 	}
 
+	if !ClonesCheckout(3) || !ClonesCheckout(4) {
+		t.Errorf("revision 3 clones: %t, revision 4: %t; want both", ClonesCheckout(3), ClonesCheckout(4))
+	}
+
 	// A GUEST THAT CLONES AND MOUNTS NO HOME (#1150's revision) is handed no key.
 	if HomesRevision <= CloneRevision {
 		t.Fatalf("the homes' revision %d is not past the clone's %d, whose guests mount no home", HomesRevision,

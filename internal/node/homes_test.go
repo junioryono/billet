@@ -1441,3 +1441,83 @@ func TestAHomeGivenElsewhereIsHeldThoughItsRecordCouldNotSaySo(t *testing.T) {
 		t.Errorf("a held home was let go of after its record was lost: %v", detached)
 	}
 }
+
+// A RESTARTED NODE HOLDS EVERY MARKED RECORD ITS FIRST SWEEP FINDS, its own and another
+// node's, whatever the backend's list answers: once the files are lost, neither compute
+// starts and its own is let go of by no destroy, and the refusal names the node that wrote
+// each. A repair writes over no record but the one it holds.
+func TestARestartedNodeHoldsEveryMarkedRecord(t *testing.T) {
+	t.Parallel()
+
+	homes := &recordingHomes{}
+	r, _ := homesRunner(t, nil, homes)
+
+	own := strings.Repeat("a", workspace.IDLength)
+	foreign := strings.Repeat("b", workspace.IDLength)
+
+	for compute, node := range map[string]string{own: r.node, foreign: "other-node"} {
+		if err := r.markHomeGiven(homeRecord{Compute: compute, Node: node, Backend: config.HomesCephFS, Org: 42,
+			User: 7, Where: "cephfs homes/billet", Given: "cephfs other-cluster homes/billet"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	next, nextHost := homesRunnerAt(t, nil, homes, r.homeRecords)
+	nextHost.listErr = errors.New("the list failed")
+
+	if err := next.Sweep(t.Context()); err == nil {
+		t.Error("a sweep whose list failed answered nil")
+	}
+
+	for _, compute := range []string{own, foreign} {
+		if err := os.Remove(filepath.Join(r.homeRecords, compute+".json")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for compute, node := range map[string]string{own: next.node, foreign: "other-node"} {
+		bare := aLaunch()
+		bare.Compute = compute
+
+		res := next.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceLaunch, bare, false)
+		if res.OK || !strings.Contains(res.Error, "held for an operator") || !strings.Contains(res.Error, "node "+node) {
+			t.Errorf("a start of %s after its marked record was lost answered %+v (%s)", compute, res.Workspace,
+				res.Error)
+		}
+	}
+
+	if err := os.Remove(filepath.Join(r.homeRecords, own+".json")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+
+	res := next.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceDestroy,
+		nodeapi.WorkspaceCommand{Compute: own, Provider: config.ProviderFirecracker, Home: aHomeDelivery().Home}, false)
+	if res.Workspace.Stopped {
+		t.Errorf("a destroy of a held compute whose record was lost answered %+v (%s)", res.Workspace, res.Error)
+	}
+
+	if _, detached := homes.seen(); len(detached) != 0 {
+		t.Errorf("a held home was let go of: %v", detached)
+	}
+
+	// A REPAIR WRITES OVER NO OTHER RECORD: one marking another place is left as it is, and
+	// both are held.
+	other := homeRecord{Compute: own, Node: next.node, Backend: config.HomesCephFS, Org: 42, User: 7,
+		Where: "cephfs homes/billet", Given: "cephfs a-third-cluster homes/billet"}
+	if err := os.Remove(filepath.Join(r.homeRecords, own+".json")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+
+	if err := r.markHomeGiven(other); err != nil {
+		t.Fatal(err)
+	}
+
+	held, _ := next.heldElsewhere(own)
+	if err := next.markHomeGiven(held); err == nil || !strings.Contains(err.Error(), "both are held") {
+		t.Errorf("a repair over another mark answered %v, want refused", err)
+	}
+
+	if rec, found, err := next.readHomeRecord(own); err != nil || !found || rec != other {
+		t.Errorf("the other mark became %+v, %v (%v)", rec, found, err)
+	}
+}
