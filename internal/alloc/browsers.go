@@ -608,3 +608,7 @@ func stampOrEmpty(t time.Time) string {
 
 	return ts(t)
 }
+
+// Now is the allocator's clock: what a session's timeouts are judged against, and what
+// its activity is stamped with.
+func (a *Allocator) Now() time.Time { return a.now() }

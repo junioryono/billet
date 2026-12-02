@@ -145,12 +145,13 @@ func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, plan
 	// again, on its node's relay channel.
 	var cdp *edgeBrowserCDP
 	if e.Applications != nil && cfg.Server.Browsers != nil {
-		cdp = &edgeBrowserCDP{a: a, every: cdpRecheck, log: log}
+		cdp = &edgeBrowserCDP{a: a, every: cdpRecheck, now: a.Now, log: log}
 		if plane != nil {
 			cdp.plane = plane
 		}
 
 		opts.Browsers = cdp
+		opts.Views = cdp
 	}
 
 	if e.Previews != nil {
