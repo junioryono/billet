@@ -35,6 +35,14 @@ for script in install-android-sdk.sh install-codeql-bundle.sh install-firefox.sh
 	install-google-chrome.sh install-microsoft-edge.sh; do
 	install -m 0755 "$upstream/build/$script" "$completer/scripts/build/$script"
 done
+# BILLET'S OWN INSTALLERS, of the coding agents a workspace runs (#1151), and the pins
+# they hold each release to, beside the toolset the template's read.
+for script in install-claude-code.sh install-codex.sh; do
+	install -m 0755 "$here/completer/$script" "$completer/scripts/build/$script"
+done
+for pin in claude-code.pin codex.pin; do
+	install -m 0644 "$here/completer/$pin" "$completer/installers/$pin"
+done
 cp -R "$upstream/helpers" "$completer/scripts/helpers"
 # EXECUTABLE AS configure-environment.sh MAKES IT before linking invoke_tests
 # to it; the template carries it as an ordinary file.

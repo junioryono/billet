@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os/exec"
 	"path"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -119,11 +120,23 @@ func (h *Homes) Name(owner agentauth.Owner) string {
 	return "h" + hex.EncodeToString(sum[:16])
 }
 
-// Entity is the cephx name of the key for a home, without `client.`: under the
-// prefix the provisioning identity may read back, which names its volume and group.
-func (h *Homes) Entity(name string) string {
-	return EntityPrefix(h.cfg.FS, h.cfg.Group) + name
+// Entity is the cephx name of the key one compute mounts a home with, without
+// `client.`: under the prefix the provisioning identity may read back, which names its
+// volume and group, then the home and the compute.
+//
+// ONE KEY PER COMPUTE, NOT PER OWNER (#513): a workspace's key is revoked once its VMM is
+// proved gone, and a key the owner's other workspaces shared would evict them with it.
+// A home holds as many keys as its owner has workspaces, each with the same caps.
+func (h *Homes) Entity(name, compute string) string {
+	return EntityPrefix(h.cfg.FS, h.cfg.Group) + name + "-" + compute
 }
+
+// computeRe is a compute lease's id as the control plane gives one: 32 lower-case hex
+// characters (workspace.CheckID), spelled here because a store imports no control plane.
+var computeRe = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
+// ErrNotACompute is a key asked for a compute whose id is not one.
+var ErrNotACompute = errors.New("ceph: a home's key is named for a compute, and that is not a compute's id")
 
 // EntityPrefix is the start of every home key's name in a volume's group, which the
 // provisioning identity's `auth get` and `authorize` caps are restricted to.
@@ -167,15 +180,20 @@ type subvolumeInfo struct {
 	Type       string          `json:"type"`
 }
 
-// Ensure provisions an owner's home, authorizes its key, proves the key is confined
-// to it, and returns what a guest needs to mount it. Every step is idempotent.
-func (h *Homes) Ensure(ctx context.Context, owner agentauth.Owner) (agentauth.Home, error) {
+// Ensure provisions an owner's home, authorizes the key compute mounts it with, proves
+// the key is confined to it, and returns what a guest needs to mount it. Every step is
+// idempotent.
+func (h *Homes) Ensure(ctx context.Context, owner agentauth.Owner, compute string) (agentauth.Home, error) {
 	if err := owner.Validate(); err != nil {
 		return agentauth.Home{}, err
 	}
 
+	if !computeRe.MatchString(compute) {
+		return agentauth.Home{}, ErrNotACompute
+	}
+
 	name := h.Name(owner)
-	entity := h.Entity(name)
+	entity := h.Entity(name, compute)
 	size := strconv.FormatInt(int64(h.cfg.Size), 10)
 
 	// NAMESPACE-ISOLATED, ALWAYS. Without it the subvolume's objects share the data
@@ -313,6 +331,37 @@ func (h *Homes) provedKey(ctx context.Context, entity string, info subvolumeInfo
 
 // monitors reads the cluster's fsid and its monitors' msgr2 addresses, refusing a
 // monitor a guest could not reach.
+// Where is the cluster, volume and group this node's homes are in, by the cluster's own
+// fsid as its monitors answer it, never by the path of a configuration that could name
+// another cluster tomorrow. The fsid alone: whether a guest could reach the monitors is
+// Ensure's question, and a monitor map that changed since a key was given must not hold
+// that key's revocation.
+func (h *Homes) Where(ctx context.Context) (string, error) {
+	out, err := h.cmd(ctx, "mon", "dump")
+	if err != nil {
+		return "", fmt.Errorf("ceph: read the cluster's fsid: %w", err)
+	}
+
+	var dump struct {
+		FSID string `json:"fsid"`
+	}
+
+	if err := json.Unmarshal(out, &dump); err != nil || !fsidRe.MatchString(dump.FSID) {
+		return "", errors.New("ceph: the monitor map names no fsid")
+	}
+
+	return h.WhereOf(dump.FSID), nil
+}
+
+// WhereOf is Where's answer for the cluster fsid names: what a home given there says of
+// where it was given.
+func (h *Homes) WhereOf(fsid string) string {
+	return "cephfs " + fsid + " " + h.cfg.FS + "/" + h.cfg.Group
+}
+
+// fsidRe is a cluster's fsid, a UUID.
+var fsidRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
 func (h *Homes) monitors(ctx context.Context) (string, []netip.AddrPort, error) {
 	out, err := h.cmd(ctx, "mon", "dump")
 	if err != nil {
@@ -385,8 +434,9 @@ func (h *Homes) inNetwork(a netip.Addr) bool {
 	return false
 }
 
-// Revoke ends an owner's key: the key is removed, its sessions are evicted, and
-// the key's absence is then proved.
+// Revoke ends the key compute mounted an owner's home with: the key is removed, its
+// sessions are evicted, and the key's absence is then proved. The owner's other keys,
+// their other workspaces', are untouched.
 //
 // THE KEY FIRST. An eviction blocklists the sessions open now, and a guest still
 // holding a valid key mounts again under a new nonce the blocklist does not name;
@@ -401,14 +451,18 @@ func (h *Homes) inNetwork(a netip.Addr) bool {
 // inside its home keeps that session, and a RADOS client keeps the tickets it holds,
 // until they lapse (an hour by default) or its guest is gone. Fencing those needs an
 // MDS-capable identity this node does not hold; a workspace's own destruction ends
-// them, so an owner's key is revoked after their workspaces are destroyed.
-func (h *Homes) Revoke(ctx context.Context, owner agentauth.Owner) error {
+// them, so a compute's key is revoked once its VMM is proved gone.
+func (h *Homes) Revoke(ctx context.Context, owner agentauth.Owner, compute string) error {
 	if err := owner.Validate(); err != nil {
 		return err
 	}
 
+	if !computeRe.MatchString(compute) {
+		return ErrNotACompute
+	}
+
 	name := h.Name(owner)
-	entity := h.Entity(name)
+	entity := h.Entity(name, compute)
 
 	// ENOENT IS AN ANSWER: a second deauthorize says the auth id does not exist
 	// (measured), and so does one of a home never authorized.
@@ -417,12 +471,21 @@ func (h *Homes) Revoke(ctx context.Context, owner agentauth.Owner) error {
 		return fmt.Errorf("ceph: remove the home %s's key: %w", name, err)
 	}
 
-	// ANY FAILURE OF THE EVICTION IS COULD-NOT-TELL. With no session it answers 0
+	// ANY OTHER FAILURE OF THE EVICTION IS COULD-NOT-TELL. With no session it answers 0
 	// (measured); ENOENT says the subvolume, group or volume was not found, which
-	// evicted nothing.
+	// evicted nothing, and is an answer only once the group is read and the subvolume
+	// is not in it: an owner's first start whose Ensure failed before the subvolume was
+	// made holds no session to evict, and its release would otherwise never be proved.
 	if _, err := h.cmd(ctx, "fs", "subvolume", "evict", h.cfg.FS, name, "--group_name", h.cfg.Group,
 		"--auth_id", entity); err != nil {
-		return fmt.Errorf("ceph: could not tell whether the home %s's sessions were evicted: %w", name, err)
+		if !exitedWith(err, exitENOENT) {
+			return fmt.Errorf("ceph: could not tell whether the home %s's sessions were evicted: %w", name, err)
+		}
+
+		if absentErr := h.subvolumeAbsent(ctx, name); absentErr != nil {
+			return fmt.Errorf("ceph: could not tell whether the home %s's sessions were evicted: %w", name,
+				errors.Join(err, absentErr))
+		}
 	}
 
 	// THE OUTPUT OF A KEY THAT IS STILL THERE CARRIES IT, and is dropped unread.
@@ -436,6 +499,25 @@ func (h *Homes) Revoke(ctx context.Context, owner agentauth.Owner) error {
 		return nil
 	default:
 		return fmt.Errorf("ceph: could not tell whether client.%s is gone: %w", entity, err)
+	}
+}
+
+// subvolumeAbsent is nil only on proof the home name is no subvolume of a group that
+// is there: the group read, and the subvolume's own read answering ENOENT.
+func (h *Homes) subvolumeAbsent(ctx context.Context, name string) error {
+	if _, err := h.cmd(ctx, "fs", "subvolumegroup", "getpath", h.cfg.FS, h.cfg.Group); err != nil {
+		return fmt.Errorf("the group %s in %s could not be read: %w", h.cfg.Group, h.cfg.FS, err)
+	}
+
+	_, err := h.cmd(ctx, "fs", "subvolume", "info", h.cfg.FS, name, "--group_name", h.cfg.Group)
+
+	switch {
+	case err == nil:
+		return fmt.Errorf("the home %s is there, and its eviction answered that it was not found", name)
+	case exitedWith(err, exitENOENT):
+		return nil
+	default:
+		return fmt.Errorf("the home %s could not be read: %w", name, err)
 	}
 }
 

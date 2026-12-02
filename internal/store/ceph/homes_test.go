@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -97,7 +98,8 @@ func (f *homesFake) run(_ context.Context, _ string, args []string) ([]byte, err
 		return nil, cacheExitError{code: exitENOENT, message: "exit status 2: Error ENOENT: failed to find it in keyring"}
 	case strings.HasPrefix(key, "auth get client.billet-home-"):
 		entity := strings.TrimPrefix(words[2], "client.")
-		name := strings.TrimPrefix(entity, "billet-home-homes-billet-")
+		// THE HOME'S NAME, before the compute the key is named for.
+		name, _, _ := strings.Cut(strings.TrimPrefix(entity, "billet-home-homes-billet-"), "-")
 		caps := f.caps
 		if caps == "" {
 			caps = fmt.Sprintf(`{"mds": "allow rw path=/volumes/billet/%s/630acf60-1373-4b66-97ea-36306f84bb09", "mon": "allow r", "osd": "allow rw pool=cephfs.homes.data namespace=%s"}`,
@@ -174,6 +176,9 @@ func newTestHomes(t *testing.T, f *homesFake) *Homes {
 
 var homeOwner = agentauth.Owner{Org: 42, User: 7}
 
+// homeCompute is the compute a home's key is named for.
+const homeCompute = "0123456789abcdef0123456789abcdef"
+
 // ENSURE CREATES AN ISOLATED HOME, AUTHORIZES IT, PROVES THE KEY AND RETURNS IT.
 func TestEnsureProvisionsAnIsolatedHomeAndProvesItsKey(t *testing.T) {
 	t.Parallel()
@@ -181,13 +186,13 @@ func TestEnsureProvisionsAnIsolatedHomeAndProvesItsKey(t *testing.T) {
 	f := newHomesFake()
 	h := newTestHomes(t, f)
 
-	home, err := h.Ensure(t.Context(), homeOwner)
+	home, err := h.Ensure(t.Context(), homeOwner, homeCompute)
 	if err != nil {
 		t.Fatalf("Ensure: %v", err)
 	}
 
 	name := h.Name(homeOwner)
-	if home.Key.Reveal() != homeKey || home.Entity != "billet-home-homes-billet-"+name || home.FS != "homes" ||
+	if home.Key.Reveal() != homeKey || home.Entity != "billet-home-homes-billet-"+name+"-"+homeCompute || home.FS != "homes" ||
 		home.Monitors[0].String() != "10.20.0.5:3300" || !strings.HasPrefix(home.Path, "/volumes/billet/"+name+"/") {
 		t.Errorf("the home is not the one provisioned: %#v", home)
 	}
@@ -196,8 +201,8 @@ func TestEnsureProvisionsAnIsolatedHomeAndProvesItsKey(t *testing.T) {
 	want := []string{
 		"fs subvolume create homes " + name + " --group_name billet --size 1073741824 --namespace-isolated --mode 0700",
 		"fs subvolume info homes " + name + " --group_name billet",
-		"fs subvolume authorize homes " + name + " billet-home-homes-billet-" + name + " --group_name billet --access_level rw",
-		"auth get client.billet-home-homes-billet-" + name,
+		"fs subvolume authorize homes " + name + " billet-home-homes-billet-" + name + "-" + homeCompute + " --group_name billet --access_level rw",
+		"auth get client.billet-home-homes-billet-" + name + "-" + homeCompute,
 		"fs ls",
 		"osd pool application get cephfs.homes.data",
 		"osd pool application get cephfs.homes.meta",
@@ -239,6 +244,118 @@ func TestAHomeIsNamedForItsDeploymentAndOwner(t *testing.T) {
 	}
 }
 
+// WHERE THE HOMES ARE IS THE CLUSTER'S OWN FSID, AS ITS MONITORS ANSWER, with the volume
+// and the group: a configuration repointed at another cluster answers another place, and
+// a monitor that does not answer is no place at all.
+func TestWhereTheHomesAreIsTheClustersOwnIdentity(t *testing.T) {
+	t.Parallel()
+
+	got, err := newTestHomes(t, newHomesFake()).Where(t.Context())
+	if err != nil || got != "cephfs 3ca15a40-d93c-4e23-8289-ff75d0d39b85 homes/billet" {
+		t.Errorf("Where answered %q, %v", got, err)
+	}
+
+	f := newHomesFake()
+	f.answer["mon dump"] = reply{err: cacheExitError{code: 110, message: "timed out"}}
+
+	if got, err := newTestHomes(t, f).Where(t.Context()); err == nil {
+		t.Errorf("a cluster whose monitors did not answer is at %q", got)
+	}
+
+	// A MAP NAMING NO FSID IS NO PLACE, and two of them must never compare equal.
+	for _, dump := range []string{`{"mons": []}`, `{"fsid": "not-a-uuid", "mons": []}`} {
+		f = newHomesFake()
+		f.answer["mon dump"] = reply{out: []byte(dump)}
+
+		if got, err := newTestHomes(t, f).Where(t.Context()); err == nil {
+			t.Errorf("a monitor map %s is at %q", dump, got)
+		}
+	}
+
+	// A MONITOR A GUEST COULD NOT REACH DOES NOT MOVE THE CLUSTER: where it is holds no
+	// revocation hostage to the mon map.
+	f = newHomesFake()
+	f.mons = `[{"name": "a", "public_addrs": {"addrvec": [{"type": "v2", "addr": "192.0.2.9:3300", "nonce": 0}]}}]`
+
+	if got, err := newTestHomes(t, f).Where(t.Context()); err != nil ||
+		got != "cephfs 3ca15a40-d93c-4e23-8289-ff75d0d39b85 homes/billet" {
+		t.Errorf("a cluster with a monitor outside the guests' network is at %q, %v", got, err)
+	}
+}
+
+// THE LONGEST VOLUME AND GROUP CONFIG ADMITS STILL NAME A KEY A GUEST MOUNTS WITH: the
+// entity is one token of at most 128 characters in the kernel mount's source, which
+// config's bound on the two names is reckoned from.
+func TestTheLongestNamesConfigAdmitsMakeAKeyAGuestMounts(t *testing.T) {
+	t.Parallel()
+
+	fs, group := strings.Repeat("f", config.MaxCephHomesNames/2), strings.Repeat("g", config.MaxCephHomesNames/2)
+
+	cfg := homesConfig()
+	cfg.Homes.FS, cfg.Homes.Group, cfg.Homes.User = fs, group, "billet-homes"
+
+	h, err := NewHomes(cfg, homesDeployment, withHomesRunner(newHomesFake().run))
+	if err != nil {
+		t.Fatalf("NewHomes with the longest names config admits: %v", err)
+	}
+
+	entity := h.Entity(h.Name(homeOwner), homeCompute)
+	if len(entity) != 128 {
+		t.Errorf("the key's name is %d characters, and config's bound is reckoned for 128", len(entity))
+	}
+
+	home := agentauth.Home{FSID: "3ca15a40-d93c-4e23-8289-ff75d0d39b85", Monitors: []netip.AddrPort{
+		netip.MustParseAddrPort("10.20.0.5:3300")}, FS: fs, Path: "/volumes/" + group + "/x/y", Entity: entity,
+		Key: homeKey}
+	if err := home.Validate(); err != nil {
+		t.Errorf("a guest refuses the longest key's name config admits: %v", err)
+	}
+
+	longer := *cfg.Homes
+	longer.FS += "f"
+
+	if errs := config.CheckCephHomes(longer, "billet"); len(errs) != 1 ||
+		!strings.Contains(errs[0].Error(), "a home key's name leaves them") {
+		t.Errorf("config admits one character more than a key's name leaves the two: %v", errs)
+	}
+}
+
+// A HOME'S KEY IS ITS COMPUTE'S (#513): each compute of one owner has its own, under
+// the prefix the provisioning identity may read, and a key asked for anything but a
+// compute's id is refused before any command runs.
+func TestAHomesKeyIsNamedForItsCompute(t *testing.T) {
+	t.Parallel()
+
+	h := newTestHomes(t, newHomesFake())
+	name := h.Name(homeOwner)
+
+	first, second := h.Entity(name, homeCompute), h.Entity(name, strings.Repeat("f", 32))
+	if first == second || !strings.HasPrefix(first, EntityPrefix("homes", "billet")+name+"-") {
+		t.Errorf("two computes' keys are %s and %s", first, second)
+	}
+
+	for _, compute := range []string{"", "ABCDEF0123456789ABCDEF0123456789", strings.Repeat("a", 31), "../" + homeCompute,
+		homeCompute + "-x"} {
+		f := newHomesFake()
+
+		if _, err := newTestHomes(t, f).Ensure(t.Context(), homeOwner, compute); !errors.Is(err, ErrNotACompute) {
+			t.Errorf("Ensure for %q: %v", compute, err)
+		}
+
+		if err := newTestHomes(t, f).Revoke(t.Context(), homeOwner, compute); !errors.Is(err, ErrNotACompute) {
+			t.Errorf("Revoke for %q: %v", compute, err)
+		}
+
+		f.mu.Lock()
+		calls := len(f.calls)
+		f.mu.Unlock()
+
+		if calls != 0 {
+			t.Errorf("a key for %q ran %d commands", compute, calls)
+		}
+	}
+}
+
 // A KEY WHOSE CAPS ARE NOT EXACTLY THE CONFINED THREE IS NEVER HANDED OUT.
 func TestEnsureRefusesAKeyItCannotProveConfined(t *testing.T) {
 	t.Parallel()
@@ -264,7 +381,7 @@ func TestEnsureRefusesAKeyItCannotProveConfined(t *testing.T) {
 		f := newHomesFake()
 		f.caps = "{" + caps + "}"
 
-		_, err := newTestHomes(t, f).Ensure(t.Context(), homeOwner)
+		_, err := newTestHomes(t, f).Ensure(t.Context(), homeOwner, homeCompute)
 		if !errors.Is(err, ErrIsolationUnproved) {
 			t.Errorf("%s: Ensure did not refuse: %v", label, err)
 		}
@@ -291,7 +408,7 @@ func TestEnsureRefusesAHomeThatIsNotIsolated(t *testing.T) {
 		f := newHomesFake()
 		edit(f)
 
-		if _, err := newTestHomes(t, f).Ensure(t.Context(), homeOwner); err == nil {
+		if _, err := newTestHomes(t, f).Ensure(t.Context(), homeOwner, homeCompute); err == nil {
 			t.Errorf("%s: Ensure handed out a key", label)
 		}
 
@@ -309,7 +426,7 @@ func TestEnsureRefusesAHomeThatIsNotIsolated(t *testing.T) {
 		f := newHomesFake()
 		f.namespace = ns
 
-		if _, err := newTestHomes(t, f).Ensure(t.Context(), homeOwner); !errors.Is(err, ErrIsolationUnproved) {
+		if _, err := newTestHomes(t, f).Ensure(t.Context(), homeOwner, homeCompute); !errors.Is(err, ErrIsolationUnproved) {
 			t.Errorf("%s: not refused as unproved isolation: %v", label, err)
 		}
 
@@ -339,7 +456,7 @@ func TestEnsureRefusesAHomeThatIsNotIsolated(t *testing.T) {
 		f := newHomesFake()
 		f.answer["fs subvolume info"] = reply{out: []byte("{" + doc + "}")}
 
-		_, err := newTestHomes(t, f).Ensure(t.Context(), homeOwner)
+		_, err := newTestHomes(t, f).Ensure(t.Context(), homeOwner, homeCompute)
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: %v", label, err)
 		}
@@ -348,7 +465,7 @@ func TestEnsureRefusesAHomeThatIsNotIsolated(t *testing.T) {
 	f := newHomesFake()
 	f.answer["fs subvolume info"] = reply{out: []byte("{" + good + "}")}
 
-	if _, err := newTestHomes(t, f).Ensure(t.Context(), homeOwner); err != nil {
+	if _, err := newTestHomes(t, f).Ensure(t.Context(), homeOwner, homeCompute); err != nil {
 		t.Errorf("the control, info as Ceph answers it, was refused: %v", err)
 	}
 }
@@ -363,7 +480,7 @@ func TestEnsureRefusesAKeyItCouldNotRead(t *testing.T) {
 	entry := func(entity, key string) string {
 		return `{"entity": "` + entity + `", "key": "` + key + `", "caps": ` + confined + `}`
 	}
-	own := entry("client.billet-home-homes-billet-"+name, homeKey)
+	own := entry("client.billet-home-homes-billet-"+name+"-"+homeCompute, homeKey)
 
 	for label, answer := range map[string]reply{
 		"a failure": {err: cacheExitError{code: 110, message: "timed out"}},
@@ -375,7 +492,7 @@ func TestEnsureRefusesAKeyItCouldNotRead(t *testing.T) {
 		f := newHomesFake()
 		f.answer["auth get client.billet-home-"] = answer
 
-		_, err := newTestHomes(t, f).Ensure(t.Context(), homeOwner)
+		_, err := newTestHomes(t, f).Ensure(t.Context(), homeOwner, homeCompute)
 		if !errors.Is(err, ErrIsolationUnproved) {
 			t.Errorf("%s: %v", label, err)
 		}
@@ -404,7 +521,7 @@ func TestEnsureRefusesAMonitorAGuestCannotReach(t *testing.T) {
 		f := newHomesFake()
 		tc.edit(f)
 
-		_, err := newTestHomes(t, f).Ensure(t.Context(), homeOwner)
+		_, err := newTestHomes(t, f).Ensure(t.Context(), homeOwner, homeCompute)
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: %v", label, err)
 		}
@@ -419,15 +536,15 @@ func TestRevokeEvictsThenRemovesTheKey(t *testing.T) {
 	f := newHomesFake()
 	h := newTestHomes(t, f)
 
-	if err := h.Revoke(t.Context(), homeOwner); err != nil {
+	if err := h.Revoke(t.Context(), homeOwner, homeCompute); err != nil {
 		t.Fatalf("Revoke: %v", err)
 	}
 
 	name := h.Name(homeOwner)
 	if got := f.commands(); !slices.Equal(got, []string{
-		"fs subvolume deauthorize homes " + name + " billet-home-homes-billet-" + name + " --group_name billet",
-		"fs subvolume evict homes " + name + " --group_name billet --auth_id billet-home-homes-billet-" + name,
-		"auth get client.billet-home-homes-billet-" + name,
+		"fs subvolume deauthorize homes " + name + " billet-home-homes-billet-" + name + "-" + homeCompute + " --group_name billet",
+		"fs subvolume evict homes " + name + " --group_name billet --auth_id billet-home-homes-billet-" + name + "-" + homeCompute,
+		"auth get client.billet-home-homes-billet-" + name + "-" + homeCompute,
 	}) {
 		t.Errorf("commands: %q", got)
 	}
@@ -438,22 +555,50 @@ func TestRevokeEvictsThenRemovesTheKey(t *testing.T) {
 	f.revoked = true
 	f.answer["fs subvolume deauthorize"] = reply{err: cacheExitError{code: exitENOENT, message: "Error ENOENT: auth ID doesn't exist"}}
 
-	if err := newTestHomes(t, f).Revoke(t.Context(), homeOwner); err != nil {
+	if err := newTestHomes(t, f).Revoke(t.Context(), homeOwner, homeCompute); err != nil {
 		t.Errorf("a key already gone is not revoked: %v", err)
 	}
 
-	// AN EVICTION THAT FOUND NO SUBVOLUME EVICTED NOTHING: could not tell.
+	// AN EVICTION THAT FOUND NO SUBVOLUME, OF A HOME THAT IS THERE, EVICTED NOTHING: could
+	// not tell.
 	f = newHomesFake()
 	f.answer["fs subvolume evict"] = reply{err: cacheExitError{code: exitENOENT, message: "Error ENOENT"}}
 
-	if err := newTestHomes(t, f).Revoke(t.Context(), homeOwner); err == nil || !strings.Contains(err.Error(), "could not tell whether") {
+	if err := newTestHomes(t, f).Revoke(t.Context(), homeOwner, homeCompute); err == nil || !strings.Contains(err.Error(), "could not tell whether") {
 		t.Errorf("a failed eviction read as revoked: %v", err)
+	}
+
+	// AN OWNER'S FIRST START WHOSE ENSURE FAILED BEFORE THE SUBVOLUME WAS MADE: the group is
+	// read, the subvolume is not in it, so no session of it can be evicted and the release
+	// is proved by the key's absence. A group that cannot be read is still could-not-tell.
+	enoent := reply{err: cacheExitError{code: exitENOENT, message: "Error ENOENT"}}
+	timedOut := reply{err: cacheExitError{code: 110, message: "timed out"}}
+
+	for label, c := range map[string]struct {
+		group, info reply
+		ok          bool
+	}{
+		"the group read, the home not in it": {reply{}, enoent, true},
+		"the group not read":                 {timedOut, enoent, false},
+		"the group not there":                {enoent, enoent, false},
+		"the home not read":                  {reply{}, timedOut, false},
+	} {
+		f = newHomesFake()
+		f.revoked = true
+		f.answer["fs subvolume evict"] = enoent
+		f.answer["fs subvolume info"] = c.info
+		f.answer["fs subvolumegroup getpath"] = c.group
+
+		err := newTestHomes(t, f).Revoke(t.Context(), homeOwner, homeCompute)
+		if (err == nil) != c.ok {
+			t.Errorf("%s: the release of a home never made answered %v, want proved %v", label, err, c.ok)
+		}
 	}
 
 	f = newHomesFake()
 	f.answer["fs subvolume deauthorize"] = reply{err: cacheExitError{code: exitENOENT, message: "Error ENOENT: subvolume does not exist"}}
 
-	err := newTestHomes(t, f).Revoke(t.Context(), homeOwner)
+	err := newTestHomes(t, f).Revoke(t.Context(), homeOwner, homeCompute)
 	if err == nil || !strings.Contains(err.Error(), "still exists") {
 		t.Errorf("a key the module could not find and Ceph still holds reads as revoked: %v", err)
 	}
@@ -465,14 +610,14 @@ func TestRevokeEvictsThenRemovesTheKey(t *testing.T) {
 	f = newHomesFake()
 	f.answer["auth get client.billet-home-"] = reply{err: cacheExitError{code: 110, message: "timed out"}}
 
-	if err := newTestHomes(t, f).Revoke(t.Context(), homeOwner); err == nil || !strings.Contains(err.Error(), "could not tell") {
+	if err := newTestHomes(t, f).Revoke(t.Context(), homeOwner, homeCompute); err == nil || !strings.Contains(err.Error(), "could not tell") {
 		t.Errorf("an unreadable absence reads as revoked: %v", err)
 	}
 
 	f = newHomesFake()
 	f.answer["fs subvolume deauthorize"] = reply{err: cacheExitError{code: exitEACCES, message: "Error EACCES"}}
 
-	if err := newTestHomes(t, f).Revoke(t.Context(), homeOwner); err == nil {
+	if err := newTestHomes(t, f).Revoke(t.Context(), homeOwner, homeCompute); err == nil {
 		t.Error("a refused deauthorize reads as revoked")
 	}
 }
@@ -708,7 +853,7 @@ func TestEnsureRefusesAVolumeItDoesNotHoldAlone(t *testing.T) {
 		f := newHomesFake()
 		edit(f)
 
-		home, err := newTestHomes(t, f).Ensure(t.Context(), homeOwner)
+		home, err := newTestHomes(t, f).Ensure(t.Context(), homeOwner, homeCompute)
 		if !errors.Is(err, ErrIsolationUnproved) {
 			t.Errorf("%s: %v", label, err)
 		}

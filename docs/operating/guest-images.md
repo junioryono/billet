@@ -70,11 +70,13 @@ A Mac is different. billet publishes no macOS image, and a Mac's tart image is w
 
 ## Components the image leaves out
 
-Five parts of GitHub's runner image come under licenses that forbid billet redistributing them, so billet's published guest image is to leave them out, and each deployment installs the ones it accepts, from their vendors, on its own nodes (#584). billet's build skips their installers, ships GitHub's installers and tests for them inside the image at `/opt/billet/complete`, and before it publishes completes a copy of the image with each one on the builder, which proves each completes and measures the space each needs; the signed manifest declares them (schema 3). An image built before the build began leaving them out carries all five and declares none. A deployment that has accepted nothing boots an image without them.
+Five parts of GitHub's runner image come under licenses that forbid billet redistributing them, so billet's published guest image is to leave them out, and each deployment installs the ones it accepts, from their vendors, on its own nodes (#584). The two coding agents a workspace may start, `claude-code` and `codex` (#1151), are left out and installed the same way, by billet's own installers from their vendors' published releases. billet's build skips their installers, ships GitHub's installers and tests for them inside the image at `/opt/billet/complete`, and before it publishes completes a copy of the image with each one on the builder, which proves each completes and measures the space each needs; the signed manifest declares them (schema 3). An image built before the build began leaving them out carries all five and declares none. A deployment that has accepted nothing boots an image without them.
 
 | Name | What it installs | A job without it | License |
 |---|---|---|---|
 | `android-sdk` | the Android SDK (command-line tools, platform tools, platforms, build tools, NDKs) at `/usr/local/lib/android/sdk`, with `ANDROID_HOME` set | an Android build fails unless it installs the SDK itself | [Android SDK terms](https://developer.android.com/studio/terms) |
+| `claude-code` | Claude Code at `/usr/local/bin/claude`, from Anthropic's published release, which a workspace starts as its coding agent | a workspace starts no coding agent | [Claude Code's legal and compliance terms](https://code.claude.com/docs/en/legal-and-compliance) |
+| `codex` | OpenAI's Codex CLI at `/usr/local/bin/codex`, from its published release, beside Claude Code | a workspace has no Codex | [Codex's license](https://github.com/openai/codex/blob/main/LICENSE) (Apache-2.0) |
 | `codeql` | the CodeQL bundle in the toolcache | the CodeQL Action downloads the bundle in each job: slower, not a failure | [CodeQL terms](https://github.com/github/codeql-cli-binaries/blob/main/LICENSE.md) |
 | `firefox` | Firefox from the mozillateam PPA, and geckodriver | a browser test that drives Firefox fails | [Firefox terms](https://www.mozilla.org/en-US/about/legal/terms/firefox/) |
 | `google-chrome` | Google Chrome, ChromeDriver and Chromium | a browser test that drives Chrome fails | [Google Chrome terms](https://www.google.com/chrome/terms/) |
@@ -110,6 +112,8 @@ images:
 | `firefox` | Launchpad, for the mozillateam PPA and the key `add-apt-repository` fetches (`ppa.launchpadcontent.net`, `api.launchpad.net`); `api.github.com` and `github.com` for geckodriver |
 | `google-chrome` | `dl.google.com`, `googlechromelabs.github.io` (the Chrome for Testing list), the ChromeDriver download that list names, and `www.googleapis.com` (Chromium) |
 | `microsoft-edge` | `packages.microsoft.com`, `msedgedriver.microsoft.com` |
+| `claude-code` | `downloads.claude.ai`, which billet's own installer downloads the pinned binary from |
+| `codex` | `github.com` and the `githubusercontent.com` host its release download redirects to |
 
 ## Notices in the image
 

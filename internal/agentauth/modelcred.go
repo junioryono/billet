@@ -24,8 +24,10 @@ const (
 	KindBedrock CredentialKind = "bedrock"
 )
 
-// ModelCredential is the credential the agent's key helper prints, for a user who
-// brings no subscription login.
+// ModelCredential is a model credential billet minted for an owner who brings no
+// subscription login: a Bedrock role's, which a later change delivers as a workspace
+// secret (ADR-043). An API key is never one of these: it is a workspace secret its
+// owner declares (#513).
 type ModelCredential struct {
 	Kind CredentialKind
 	// APIKey is the key, for KindAPIKey.
@@ -79,89 +81,6 @@ func (c ModelCredential) Validate() error {
 	}
 
 	return nil
-}
-
-// credentialDocument is a credential as MMDS carries it, the one shape with the
-// secret in it.
-type credentialDocument struct {
-	Kind            CredentialKind `json:"kind"`
-	APIKey          string         `json:"api_key,omitempty"`
-	AccessKeyID     string         `json:"access_key_id,omitempty"`
-	SecretAccessKey string         `json:"secret_access_key,omitempty"`
-	SessionToken    string         `json:"session_token,omitempty"`
-	Region          string         `json:"region,omitempty"`
-	Expiration      string         `json:"expiration,omitempty"`
-}
-
-// Document is the credential as the guest's metadata carries it, secret included:
-// the only rendering that writes it, refusing one that is not valid.
-func (c ModelCredential) Document() (string, error) {
-	if err := c.Validate(); err != nil {
-		return "", err
-	}
-
-	doc := credentialDocument{Kind: c.Kind}
-
-	if c.Kind == KindAPIKey {
-		doc.APIKey = c.APIKey.Reveal()
-	} else {
-		b := c.Bedrock
-		doc.AccessKeyID = b.Credentials.AccessKeyID
-		doc.SecretAccessKey = b.Credentials.SecretAccessKey
-		doc.SessionToken = b.Credentials.SessionToken
-		doc.Region = b.Region
-		doc.Expiration = b.Expiration.UTC().Format(time.RFC3339)
-	}
-
-	out, err := json.Marshal(doc) //nolint:gosec // G117: Document is the one rendering that carries the secret, for the guest's metadata.
-	if err != nil {
-		return "", fmt.Errorf("agentauth: encode a model credential: %w", err)
-	}
-
-	return string(out), nil
-}
-
-// ParseModelCredential reads a credential's document back, refusing anything
-// Document would not have written. Its errors never quote the document.
-func ParseModelCredential(s string) (ModelCredential, error) {
-	var doc credentialDocument
-	if err := decodeStrict(s, &doc); err != nil {
-		return ModelCredential{}, fmt.Errorf("agentauth: a model credential's document: %w", err)
-	}
-
-	c := ModelCredential{Kind: doc.Kind}
-
-	switch doc.Kind {
-	case KindAPIKey:
-		if doc.AccessKeyID != "" || doc.SecretAccessKey != "" || doc.SessionToken != "" ||
-			doc.Region != "" || doc.Expiration != "" {
-			return ModelCredential{}, errors.New("agentauth: an API key's document carries AWS fields")
-		}
-
-		c.APIKey = Secret(doc.APIKey)
-	case KindBedrock:
-		if doc.APIKey != "" {
-			return ModelCredential{}, errors.New("agentauth: a Bedrock document carries an API key")
-		}
-
-		exp, err := time.Parse(time.RFC3339, doc.Expiration)
-		if err != nil {
-			return ModelCredential{}, errors.New("agentauth: a Bedrock credential's expiry is not a time")
-		}
-
-		c.Bedrock = BedrockCredential{
-			Credentials: awssig.Credentials{AccessKeyID: doc.AccessKeyID, SecretAccessKey: doc.SecretAccessKey,
-				SessionToken: doc.SessionToken},
-			Region:     doc.Region,
-			Expiration: exp,
-		}
-	}
-
-	if err := c.Validate(); err != nil {
-		return ModelCredential{}, err
-	}
-
-	return c, nil
 }
 
 func (b BedrockCredential) redacted() string {

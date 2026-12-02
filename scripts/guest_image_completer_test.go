@@ -527,8 +527,18 @@ func TestTheCompletedComponentsAreConfigsList(t *testing.T) {
 			skipped[step] = true
 		}
 	}
+	// BILLET'S OWN INSTALLERS (#1151) ARE NO STEP OF THE TEMPLATE'S, so nothing skips them:
+	// each is a file beside the completer, with its pin, which install-completer.sh copies.
+	own := map[string]bool{"install-claude-code.sh": true, "install-codex.sh": true}
 	for script := range scripts {
-		if !skipped[script] {
+		if own[script] {
+			if _, err := os.Stat(filepath.Join("runner-images", "completer", script)); err != nil {
+				t.Errorf("billet's installer %s is not beside the completer: %v", script, err)
+			}
+			if skipped[script] {
+				t.Errorf("differences.tsv skips %s, which is billet's own and no step of the template", script)
+			}
+		} else if !skipped[script] {
 			t.Errorf("the completer runs %s, which differences.tsv does not skip for #584", script)
 		}
 		if !strings.Contains(installer, script) {

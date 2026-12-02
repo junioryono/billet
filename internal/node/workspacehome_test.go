@@ -33,7 +33,7 @@ func TestAHomeANodeCannotAttachIsRefusedUnasked(t *testing.T) {
 	cmd.Deliveries = []nodeapi.WorkspaceDelivery{aDelivered(), home}
 
 	res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, false)
-	if res.OK || !strings.Contains(res.Error, "attaches no homes") || strings.Contains(res.Error, "home-secret") ||
+	if res.OK || !strings.Contains(res.Error, "provisions no home on that backend") || strings.Contains(res.Error, "home-secret") ||
 		strings.Contains(res.Error, "home-token") {
 		t.Fatalf("a home this node cannot attach = %+v (%s), want refused, quoting no credential", res.Workspace,
 			res.Error)
@@ -41,5 +41,10 @@ func TestAHomeANodeCannotAttachIsRefusedUnasked(t *testing.T) {
 
 	if n := len(host.specs()); n != 0 {
 		t.Errorf("a refused home asked the backend %d starts", n)
+	}
+
+	// NOT ATTEMPTED, which the plane reads to place the start elsewhere.
+	if !res.Workspace.NotAttempted || res.Workspace.Stopped || res.Workspace.NothingStarted {
+		t.Errorf("a home this node cannot attach answered %+v, want not attempted and nothing else", res.Workspace)
 	}
 }

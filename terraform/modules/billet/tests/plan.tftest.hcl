@@ -629,3 +629,55 @@ run "root_refuses_a_builder_beside_an_override" {
 
   expect_failures = [var.builder]
 }
+
+# THE HOMES, ON A NETWORK THIS SAME APPLY CREATES: the subnet has no id at plan, so a
+# mount target keyed by it could not be planned. This run planning at all is the proof;
+# the count says the homes were composed, and only when asked.
+run "the_homes_plan_on_a_network_this_apply_creates" {
+  command = plan
+
+  override_resource {
+    target          = module.control_plane.aws_security_group.control_plane
+    override_during = plan
+    values          = { id = "sg-0cp00000000000001" }
+  }
+  override_resource {
+    target          = module.fleet.aws_security_group.runner
+    override_during = plan
+    values          = { id = "sg-0runner0000000001" }
+  }
+
+  variables {
+    name         = "billet-test"
+    enable_homes = true
+  }
+
+  assert {
+    condition     = length(module.homes) == 1
+    error_message = "enable_homes must compose the homes"
+  }
+}
+
+run "no_homes_unless_asked" {
+  command = plan
+
+  override_resource {
+    target          = module.control_plane.aws_security_group.control_plane
+    override_during = plan
+    values          = { id = "sg-0cp00000000000001" }
+  }
+  override_resource {
+    target          = module.fleet.aws_security_group.runner
+    override_during = plan
+    values          = { id = "sg-0runner0000000001" }
+  }
+
+  variables {
+    name = "billet-test"
+  }
+
+  assert {
+    condition     = length(module.homes) == 0 && output.homes_file_system_id == "" && output.homes_client_role_arn == ""
+    error_message = "the homes must be off by default, and their outputs empty"
+  }
+}

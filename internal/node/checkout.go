@@ -148,7 +148,7 @@ func (r *Runner) workspaceDestroySaved(ctx context.Context, cmd nodeapi.Workspac
 
 		out.Stopped = true
 
-		return nil
+		return r.releaseStoppedHome(ctx, cmd, out)
 	}
 
 	_, found, err := r.provider.Find(ctx, name)
@@ -157,7 +157,13 @@ func (r *Runner) workspaceDestroySaved(ctx context.Context, cmd nodeapi.Workspac
 	}
 
 	if !found {
-		// ANY OTHER ABSENCE is a checkout nobody can ask now, never one that is saved.
+		// ANY OTHER ABSENCE is a checkout nobody can ask now, never one that is saved. It is
+		// still the provider's proof its VMM is gone, so the compute's home is let go of
+		// before the answer, as a destroy would: a process that stopped it and failed its
+		// revoke may not be this one.
+		if err := r.releaseHome(ctx, cmd.Compute, homeHint(cmd)); err != nil {
+			return err
+		}
 
 		out.CheckoutUnread = true
 
@@ -192,6 +198,27 @@ func (r *Runner) workspaceDestroySaved(ctx context.Context, cmd nodeapi.Workspac
 	}
 
 	out.Stopped = teardown == provider.TeardownStopped
+
+	if out.Stopped {
+		return r.releaseStoppedHome(ctx, cmd, out)
+	}
+
+	return nil
+}
+
+// releaseStoppedHome lets go of what a compute stopped on its saved checkout was given to
+// its owner's home, as a destroy does, by its record or, with none, the home the removal
+// names: NOT STOPPED UNTIL IT IS, since the plane releases the compute on that answer and
+// sends nothing after it. The stop stays remembered, so the removal asked again finishes it
+// and asks the home again.
+func (r *Runner) releaseStoppedHome(ctx context.Context, cmd nodeapi.WorkspaceCommand,
+	out *nodeapi.WorkspaceResult,
+) error {
+	if err := r.releaseHome(ctx, cmd.Compute, homeHint(cmd)); err != nil {
+		out.Stopped = false
+
+		return err
+	}
 
 	return nil
 }

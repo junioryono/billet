@@ -224,6 +224,14 @@ func (p *Plane) WorkspaceCommand(
 		pend.minWire = max(pend.minWire, nodeapi.VersionWorkspaceSuspends)
 	}
 
+	// AND A VIEW, A RELEASE OR A FORK ONLY TO A PROCESS THAT SAID IT FORKS (#1150): a host
+	// that forks and does not suspend may be replaced by an older process at the same wire
+	// floor, which never said it can.
+	switch kind {
+	case nodeapi.CommandWorkspaceFork, nodeapi.CommandWorkspaceView, nodeapi.CommandWorkspaceReleaseView:
+		pend.needsForks = true
+	}
+
 	// A BROWSER SESSION ONLY TO A PROCESS THAT KNOWS ONE (VersionBrowserSessions, #1022):
 	// an older one would ignore its Browser and start nothing it could answer for.
 	if kind == nodeapi.CommandBrowserLaunch {
@@ -363,7 +371,8 @@ func namesItsStart(body nodeapi.WorkspaceCommand) bool {
 }
 
 // refusedHomeFields says why a command's home, name or conversation is not one its kind
-// carries, "" for none: a destroy alone names a home, and that home names no credential;
+// carries, "" for none: a destroy or a removal alone names a home, and that home names no
+// credential;
 // a workspace's start alone names the workspace and its conversation.
 func refusedHomeFields(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) string {
 	if namesItsStart(body) && !nodeapi.LaunchesWorkspace(kind) {
@@ -375,8 +384,8 @@ func refusedHomeFields(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) 
 	}
 
 	switch {
-	case body.Home != nil && kind != nodeapi.CommandWorkspaceDestroy:
-		return "names a home, and only a destroy does"
+	case body.Home != nil && kind != nodeapi.CommandWorkspaceDestroy && kind != nodeapi.CommandWorkspaceDestroySaved:
+		return "names a home, and only a destroy or a removal does"
 	case body.Home != nil:
 		if err := body.Home.CheckNamed(); err != nil {
 			return fmt.Sprintf("names a home that is refused: %v", err)
@@ -489,6 +498,15 @@ func negotiatedWorkspaces(capability *nodeapi.WorkspaceCapability, negotiated in
 	if negotiated < nodeapi.VersionBrowserSessions {
 		out.Browsers = false
 	}
+
+	// FORKING AT THE WIRE THAT SAYS IT APART (VersionWorkspaceForks): below it, a node that
+	// suspends is taken to fork, as the suspends capability always meant, and one that
+	// suspends forks at any wire (provider.WorkspaceSuspender embeds the forker).
+	if negotiated < nodeapi.VersionWorkspaceForks {
+		out.Forks = false
+	}
+
+	out.Forks = out.Runs && (out.Forks || out.Suspends)
 
 	// HOMES ONLY AT THE WIRE THAT CARRIES THEM (VersionHomes): below it, a node is taken to
 	// attach none, and is never sent one.

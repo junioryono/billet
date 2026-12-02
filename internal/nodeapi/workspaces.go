@@ -112,8 +112,15 @@ type WorkspaceCapability struct {
 	// Suspends says its provider suspends and resumes a workspace, takes a view of its
 	// checkout and forks one, the readiness a resume needs among it
 	// (provider.WorkspaceSuspender), from VersionWorkspaceSuspends (#1070). Absent, a
-	// suspend or a fork of a workspace on it is refused before anything is recorded.
+	// suspend of a workspace on it is refused before anything is recorded, and below
+	// VersionWorkspaceForks a view or a fork too.
 	Suspends bool `json:"suspends,omitempty"`
+	// Forks says its provider takes a view of a workspace's checkout and forks one
+	// (provider.WorkspaceForker), from VersionWorkspaceForks (#1150); a provider that
+	// suspends forks too, and so sends Suspends alone. A view or a fork is placed on a node
+	// that says either; absent both, one of a workspace on it is refused before anything
+	// is recorded.
+	Forks bool `json:"forks,omitempty"`
 	// Browsers says its provider runs browser sessions and can now
 	// (provider.BrowserHost's BrowserReady), from VersionBrowserSessions (#1022). Absent,
 	// no session is placed on it.
@@ -226,9 +233,9 @@ type WorkspaceCommand struct {
 	Name              string `json:"name,omitempty"`
 	AgentConversation string `json:"agent_conversation,omitempty"`
 	AgentResume       bool   `json:"agent_resume,omitempty"`
-	// Home is the home a destroy's node lets go of once the VMM is proved gone, from
-	// VersionHomes: its backend, its owner and, for EFS, its access point, never a
-	// credential (HomeDelivery.CheckNamed). On a destroy only.
+	// Home is the home a destroy's or a removal's node lets go of once the VMM is proved
+	// gone, from VersionHomes: its backend, its owner and, for EFS, its access point, never
+	// a credential (HomeDelivery.CheckNamed). On a destroy or a removal without discard only.
 	Home *HomeDelivery `json:"home,omitempty"`
 	// Clone is a workspace's launch asking its guest to clone the workspace's repository
 	// into its checkout at its owner's ref (VersionWorkspaceClone, #1150): only a create's
@@ -518,8 +525,8 @@ func accessPointARNNames(arn, id, region string) bool {
 	return len(m) > 4 && m[4] == id && m[2] == region
 }
 
-// CheckNamed refuses a home a destroy may not name: one Check would refuse but for its
-// credential, or one that carries any of a credential, which a destroy never does.
+// CheckNamed refuses a home a destroy or a removal may not name: one Check would refuse
+// but for its credential, or one that carries any of a credential, which neither ever does.
 func (h HomeDelivery) CheckNamed() error {
 	if h.Owner.Org <= 0 || h.Owner.User <= 0 {
 		return errors.New("a home's owner is not a GitHub organisation and user by positive ids")

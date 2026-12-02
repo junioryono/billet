@@ -48,6 +48,13 @@ type WorkspaceSpec struct {
 	// Deliveries are what the guest's delivery stage receives (#976): handed to it only
 	// once its fork is proved unique and released, never in what a restore installs.
 	Deliveries WorkspaceDeliveries
+	// Name is the workspace's name, which its agent's Remote Control session is titled
+	// (#1151); empty names none, and the guest starts no agent.
+	Name string
+	// AgentConversation is the conversation its agent starts on, a UUID billet chose, or
+	// empty to let the agent choose; AgentResume resumes it rather than begins it (#1037).
+	AgentConversation string
+	AgentResume       bool
 	// Clone asks the guest to clone the workspace's repository into its checkout once it
 	// is mounted (#1150): a create's alone, nil for a fork, a resume or a launch asked of a
 	// workspace started before its clone was asked for. No credential: the guest's git
@@ -86,15 +93,19 @@ type CloneReporter interface {
 }
 
 // WorkspaceDeliveries is what a workspace's guest is handed at its delivery stage: a
-// repository token (#1001) and its secrets (#1008). Each is a credential, so the guest
-// is given it only after its fork is recorded proved unique and released (#938); what
-// the guest may read before then names the token's kind alone (KindsDocument).
+// repository token (#1001), its secrets (#1008) and its owner's home (#513). Each is a
+// credential, so the guest is given it only after its fork is recorded proved unique and
+// released (#938); what the guest may read before then names the token's kind alone
+// (KindsDocument), and says a home comes (HomeMetadataKey).
 type WorkspaceDeliveries struct {
 	RepositoryToken *agentauth.RepositoryToken
 	// Secrets is the workspace's whole set of secrets, pushed to the guest's receiver
 	// over vsock (guestsecrets), never written to its metadata: nil delivers none, and
 	// an empty set removes what the guest held.
 	Secrets *guestsecrets.Set
+	// Home is the owner's home, pushed to the same receiver, which mounts it before the
+	// guest is told its checkout; nil starts the workspace with none.
+	Home *agentauth.GuestHome
 }
 
 // The delivery stage's kinds, as the guest's agent reads them.
@@ -149,6 +160,12 @@ func (d WorkspaceDeliveries) Withheld() WorkspaceDeliveries {
 
 	d.Secrets = nil
 
+	// A HOME'S KIND IS KEPT, ITS KEY NOT: the restore's metadata says one comes, and the
+	// key reaches the guest only by its receiver.
+	if d.Home != nil {
+		d.Home = &agentauth.GuestHome{Kind: d.Home.Kind}
+	}
+
 	return d
 }
 
@@ -156,6 +173,10 @@ func (d WorkspaceDeliveries) redacted() string {
 	secrets := ""
 	if d.Secrets != nil {
 		secrets = ",secrets:" + strconv.Itoa(len(d.Secrets.Entries))
+	}
+
+	if d.Home != nil {
+		secrets += ",home:" + d.Home.Kind
 	}
 
 	return "provider.WorkspaceDeliveries{kinds:" + strings.Join(d.Kinds(), ",") + secrets + "}"
@@ -384,32 +405,13 @@ type WorkspaceHost interface {
 	CheckoutMayHoldData(ctx context.Context, volume string) (bool, error)
 }
 
-// WorkspaceSuspender is a WorkspaceHost that also suspends and resumes a workspace,
-// takes views of its checkout and forks one: what a node says it can do with its
-// `suspends` capability (nodeapi.VersionWorkspaceSuspends), computed from this
-// interface and nothing else, so a backend without it is never sent one and a
-// workspace on it can never be stranded by a suspend or a fork it cannot do (#1070).
-//
-// A RESUME IS A RESTORE, and a restored fork runs nothing of a lease until it is proved
-// unique and released (#938): RestoredReleased is how a node asked again for a resume
-// finds out whether the one it started finished, never from the VMM running alone. It
-// is part of this interface so no backend can suspend without answering it.
-type WorkspaceSuspender interface {
+// WorkspaceForker is a WorkspaceHost that also takes views of a workspace's checkout and
+// forks one from a view: what a node says it can do with its `forks` capability
+// (nodeapi.VersionWorkspaceForks), computed from this interface and nothing else, so a
+// backend without it is never sent a view or a fork, and a workspace on it can never be
+// stranded by a fork it cannot do (#1150).
+type WorkspaceForker interface {
 	WorkspaceHost
-
-	// SuspendWorkspace captures one generation of a running workspace behind the
-	// guest's barrier, records it durably, and only then stops the VMM, keeping
-	// its disks. It answers the generation's evidence and how far the stop got;
-	// ErrSuspendAborted is a failure that was undone, and any other error is
-	// could-not-tell.
-	SuspendWorkspace(ctx context.Context, instance, generation string) (GenerationEvidence, Teardown, error)
-
-	// ResumeWorkspace runs the generation want names in a new VMM for spec, refusing
-	// before anything is claimed when the generation is not that one, and refusing,
-	// durably and across a restart of the node, a generation it has ever begun to load:
-	// a generation runs at most once (ADR-017), and the control plane never sends a
-	// resume twice but a node must not rely on that alone.
-	ResumeWorkspace(ctx context.Context, spec Spec, want GenerationEvidence) (*Instance, error)
 
 	// TakeView captures an immutable view of a running workspace's checkout, every
 	// writer quiesced while it is taken, and answers its snapshot.
@@ -425,6 +427,34 @@ type WorkspaceSuspender interface {
 	// aimed at the source. Nothing the checkout controls runs before the copy is
 	// published.
 	ForkCheckout(ctx context.Context, instance string, from CheckoutView, branch string) error
+}
+
+// WorkspaceSuspender is a WorkspaceForker that also suspends and resumes a workspace:
+// what a node says it can do with its `suspends` capability
+// (nodeapi.VersionWorkspaceSuspends), computed from this interface and nothing else, so
+// a backend without it is never sent one and a workspace on it can never be stranded by
+// a suspend it cannot do (#1070). A backend that suspends forks too.
+//
+// A RESUME IS A RESTORE, and a restored fork runs nothing of a lease until it is proved
+// unique and released (#938): RestoredReleased is how a node asked again for a resume
+// finds out whether the one it started finished, never from the VMM running alone. It
+// is part of this interface so no backend can suspend without answering it.
+type WorkspaceSuspender interface {
+	WorkspaceForker
+
+	// SuspendWorkspace captures one generation of a running workspace behind the
+	// guest's barrier, records it durably, and only then stops the VMM, keeping
+	// its disks. It answers the generation's evidence and how far the stop got;
+	// ErrSuspendAborted is a failure that was undone, and any other error is
+	// could-not-tell.
+	SuspendWorkspace(ctx context.Context, instance, generation string) (GenerationEvidence, Teardown, error)
+
+	// ResumeWorkspace runs the generation want names in a new VMM for spec, refusing
+	// before anything is claimed when the generation is not that one, and refusing,
+	// durably and across a restart of the node, a generation it has ever begun to load:
+	// a generation runs at most once (ADR-017), and the control plane never sends a
+	// resume twice but a node must not rely on that alone.
+	ResumeWorkspace(ctx context.Context, spec Spec, want GenerationEvidence) (*Instance, error)
 
 	// RestoredReleased reports whether instance, a VMM this backend restored for a
 	// resume, was proved unique and released from its hold: false while it is still

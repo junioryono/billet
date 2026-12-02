@@ -257,7 +257,7 @@ func (a *Allocator) createWorkspaceTx(ctx context.Context, tx *sql.Tx, req Creat
 			func(n nodeRow, c workspaceCaps) bool {
 				return c.runs && n.wire >= WorkspaceWireVersion && n.provider == golden.Provider &&
 					c.store == golden.StoreID && matching[n.name] && (golden.Shared || present[n.name]) &&
-					(req.ForkedFrom == "" || c.suspends)
+					(req.ForkedFrom == "" || c.forks)
 			})
 		if err != nil {
 			return err
@@ -411,7 +411,7 @@ func (a *Allocator) ForkWorkspace(ctx context.Context, sourceID, name, branch, b
 
 		// THE VIEW IS TAKEN ON THE SOURCE'S HOST, so only one that takes views is asked:
 		// refused before the fork or its view is recorded (#1070).
-		if err := hostSuspends(ctx, tx, srcCompute.Node, "take a view of a workspace's checkout",
+		if err := hostForks(ctx, tx, srcCompute.Node, "take a view of a workspace's checkout",
 			WorkspaceRecoveryWireVersion); err != nil {
 			return err
 		}

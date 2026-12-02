@@ -1,13 +1,13 @@
 // Package agentguest is the guest's half of a workspace agent's authentication
-// (#513): reading what the node gave it from the metadata service, mounting the
-// owner's credential home, and printing the model credential for the agent's key
-// helper. Only `billet guest` imports it; the words both halves share are
-// internal/agentauth.
+// (#513): mounting the owner's credential home its receiver was handed, with the
+// agents' directories in it, and reading the repository token from the metadata
+// service for git's helper. Only `billet guest` imports it; the words both halves
+// share are internal/agentauth.
 //
-// IT RUNS IN THE GUEST, AS ROOT, AND TRUSTS THE METADATA SERVICE ONLY FOR WHAT THE
-// NODE PUT THERE: every document is parsed strictly and validated before anything
-// acts on it, and nothing here writes a secret anywhere but the one place it is
-// for (the kernel's mount call, or the helper's stdout).
+// IT RUNS IN THE GUEST, AS ROOT, AND TRUSTS WHAT IT IS HANDED ONLY FOR WHAT THE NODE
+// PUT THERE: every document is parsed strictly and validated before anything acts on
+// it, and nothing here writes a secret anywhere but the one place it is for (the
+// kernel's mount call, or the helper's stdout).
 package agentguest
 
 import (

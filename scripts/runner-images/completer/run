@@ -10,7 +10,9 @@
 # naming a file. For each component it runs GitHub's own installer and GitHub's own
 # tests for it, at the runner-images commit the image was built from, and writes
 # one line to the report: `installed=<name> <version>`, or `failed=<name>`. Its
-# exit status and its output decide nothing; the node reads the report.
+# exit status and its output decide nothing; the node reads the report. A component of
+# billet's own (the coding agents, #1151) is installed by billet's installer beside
+# GitHub's, from its vendor's release at the version and checksum the image pins.
 #
 # THE STEP'S OWN ENVIRONMENT. Each installer runs as the template ran it: as root,
 # in what /etc/environment holds when it starts, with the template's variables for
@@ -48,7 +50,9 @@ fi
 installer() {
 	case "$1" in
 	android-sdk) echo install-android-sdk.sh ;;
+	claude-code) echo install-claude-code.sh ;;
 	codeql) echo install-codeql-bundle.sh ;;
+	codex) echo install-codex.sh ;;
 	firefox) echo install-firefox.sh ;;
 	google-chrome) echo install-google-chrome.sh ;;
 	microsoft-edge) echo install-microsoft-edge.sh ;;
@@ -92,14 +96,28 @@ step() {
 version() {
 	local v
 	case "$1" in
-	google-chrome) v=$(step google-chrome --product-version) ;;
+	# A PROBE THAT FAILED FAILS THE VERSION, whatever it printed: a status is never
+	# overwritten by the shape of what came out.
+	google-chrome) v=$(step google-chrome --product-version) || return 1 ;;
 	# THE LAST FIELD OF THE FIRST LINE THAT HAS ONE: Edge, as Chromium does, ends
 	# `--version` with a space, which left a last word of nothing (measured
 	# 2026-10-20, run 39512924074).
-	microsoft-edge) v=$(step microsoft-edge --version) && v=$(awk 'NF { print $NF; exit }' <<<"$v") ;;
-	firefox) v=$(step firefox --version) && v=$(awk 'NF { print $NF; exit }' <<<"$v") ;;
+	microsoft-edge) v=$(step microsoft-edge --version) || return 1; v=$(awk 'NF { print $NF; exit }' <<<"$v") ;;
+	firefox) v=$(step firefox --version) || return 1; v=$(awk 'NF { print $NF; exit }' <<<"$v") ;;
 	android-sdk)
 		v=$(sed -n 's/^Pkg\.Revision=//p' "$root/usr/local/lib/android/sdk/cmdline-tools/latest/source.properties")
+		;;
+	# THE AGENTS SAY THEIR VERSION FIRST AND LAST: `2.1.331 (Claude Code)`, and
+	# `codex-cli 0.173.0`.
+	claude-code)
+		[ -f "$root/usr/local/bin/claude" ] || return 1
+		v=$(step "$root/usr/local/bin/claude" --version) || return 1
+		v=$(awk 'NF { print $1; exit }' <<<"$v")
+		;;
+	codex)
+		[ -f "$root/usr/local/bin/codex" ] || return 1
+		v=$(step "$root/usr/local/bin/codex" --version) || return 1
+		v=$(awk 'NF { print $NF; exit }' <<<"$v")
 		;;
 	codeql)
 		local found=("$root"/opt/hostedtoolcache/CodeQL/*/x64/codeql/codeql)

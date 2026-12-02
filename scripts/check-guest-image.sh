@@ -926,6 +926,8 @@ COMPLETER_FILES=(
 	scripts/build/install-android-sdk.sh scripts/build/install-codeql-bundle.sh
 	scripts/build/install-firefox.sh scripts/build/install-google-chrome.sh
 	scripts/build/install-microsoft-edge.sh
+	scripts/build/install-claude-code.sh scripts/build/install-codex.sh
+	installers/claude-code.pin installers/codex.pin
 	scripts/helpers/install.sh scripts/helpers/etc-environment.sh scripts/helpers/os.sh
 	scripts/helpers/invoke-tests.sh scripts/helpers/Common.Helpers.psm1
 	scripts/tests/Helpers.psm1 scripts/tests/Android.Tests.ps1
@@ -936,6 +938,7 @@ COMPLETER_EXECUTED=(
 	scripts/build/install-android-sdk.sh scripts/build/install-codeql-bundle.sh
 	scripts/build/install-firefox.sh scripts/build/install-google-chrome.sh
 	scripts/build/install-microsoft-edge.sh scripts/helpers/invoke-tests.sh
+	scripts/build/install-claude-code.sh scripts/build/install-codex.sh
 )
 
 # check_completer passes or fails the gate on the image mounted at $1 carrying the

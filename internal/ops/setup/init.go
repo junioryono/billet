@@ -90,6 +90,12 @@ func Init(ctx context.Context, env cli.Env, args []string) error {
 		return cmdInitIAM(ctx, env, args[1:])
 	}
 
+	// `billet init homes` prints server.workspaces.homes, filled from the Terraform
+	// root's outputs for EFS; it writes nothing.
+	if len(args) > 0 && args[0] == "homes" {
+		return cmdInitHomes(ctx, env, args[1:])
+	}
+
 	// `billet init hybrid` writes a DIRECTORY -- a Terraform root, an inventory
 	// with both hosts, a playbook, the collection pin and a runbook -- rather
 	// than one config, so it is its own command with its own flags.

@@ -4,6 +4,7 @@
 /bin/
 /dist/
 /billet
+/tfclassify
 /billet-agent
 
 # Local state and secrets — never commit these.
