@@ -147,6 +147,11 @@ shift 2
 if [ -n "$shared" ]; then
 	mkdir -p -- "$codex" || exit 1
 	for f in auth.json config.toml; do
+		# A FILE OR DIRECTORY THE ACCOUNT MADE THERE IS KEPT, never replaced: a login made
+		# in this workspace before the agent started stays this workspace's.
+		if [ -e "$codex/$f" ] && [ ! -L "$codex/$f" ]; then
+			continue
+		fi
 		ln -sfn -- "$shared/$f" "$codex/$f" || exit 1
 	done
 fi

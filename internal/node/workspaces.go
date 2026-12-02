@@ -138,10 +138,10 @@ func (r *Runner) WorkspaceCommand(
 		err = r.fingerprint(ctx, cmd, res.Workspace)
 	case nodeapi.CommandWorkspaceLaunch, nodeapi.CommandWorkspaceFork:
 		err = r.workspaceLaunch(ctx, kind, cmd, deliveries, home, res.Workspace)
-		err = errors.Join(err, r.releaseFailedHome(ctx, cmd.Compute, home, err, res.Workspace))
+		err = errors.Join(err, r.releaseFailedHome(ctx, cmd.Compute, err, res.Workspace))
 	case nodeapi.CommandWorkspaceResume:
 		err = r.workspaceResume(ctx, cmd, deliveries, home, res.Workspace)
-		err = errors.Join(err, r.releaseFailedHome(ctx, cmd.Compute, home, err, res.Workspace))
+		err = errors.Join(err, r.releaseFailedHome(ctx, cmd.Compute, err, res.Workspace))
 	case nodeapi.CommandWorkspaceSuspend:
 		err = r.workspaceSuspend(ctx, cmd, res.Workspace)
 	case nodeapi.CommandWorkspaceView:
@@ -602,7 +602,7 @@ func (r *Runner) workspaceLaunch(
 	if err != nil {
 		r.answerFailedStart(ctx, host, name, cmd.Volume, out)
 
-		return r.homeNotAttached(ctx, cmd.Compute, home, err, out)
+		return r.homeNotAttached(ctx, cmd.Compute, err, out)
 	}
 
 	// ASKED EVEN OF ONE THAT RUNS, because a launch is idempotent by its instance name
@@ -705,7 +705,7 @@ func (r *Runner) workspaceResume(ctx context.Context, cmd nodeapi.WorkspaceComma
 	if err != nil {
 		out.NothingStarted = true
 
-		return r.homeNotAttached(ctx, cmd.Compute, home, err, out)
+		return r.homeNotAttached(ctx, cmd.Compute, err, out)
 	}
 
 	spec, err := workspaceSpec(name, cmd, deliveries, attached)
@@ -836,13 +836,12 @@ func (r *Runner) workspaceDestroy(ctx context.Context, cmd nodeapi.WorkspaceComm
 func (r *Runner) detachHome(ctx context.Context, cmd nodeapi.WorkspaceCommand, out *nodeapi.WorkspaceResult) error {
 	var hint *agentauth.HomeRequest
 
+	// A HINT THAT IS NOT ONE IS NONE: the record decides, so a destroy's malformed home
+	// never stands between a compute and the release of what it was given.
 	if cmd.Home != nil {
-		req, err := homeRequest(*cmd.Home)
-		if err != nil {
-			return fmt.Errorf("the destroy's home: %w", err)
+		if req, err := homeRequest(*cmd.Home); err == nil {
+			hint = &req
 		}
-
-		hint = &req
 	}
 
 	// NOT STOPPED UNTIL ITS HOME IS LET GO OF: an answer read without its OK would
@@ -862,11 +861,12 @@ func (r *Runner) detachHome(ctx context.Context, cmd nodeapi.WorkspaceCommand, o
 // that did not answer for a moment would otherwise end a new workspace (a refused
 // create is destroyed) or send a resumed one to recovery. One whose VMM is gone and whose
 // checkout may hold its guest's writes is still answered stopped, which is recovery's.
-func (r *Runner) homeNotAttached(ctx context.Context, compute string, home *agentauth.HomeRequest, failed error,
-	out *nodeapi.WorkspaceResult,
+func (r *Runner) homeNotAttached(ctx context.Context, compute string, failed error, out *nodeapi.WorkspaceResult,
 ) error {
-	err := errors.Join(failed, r.releaseFailedHome(ctx, compute, home, failed, out))
+	err := errors.Join(failed, r.releaseFailedHome(ctx, compute, failed, out))
 
+	// A STOPPED START STAYS STOPPED, which is recovery's; its record was let go of here, so
+	// the one exit finds none and asks the cluster nothing again.
 	if out.NothingStarted {
 		out.NothingStarted, out.NotAttempted = false, true
 	}
@@ -883,14 +883,21 @@ func (r *Runner) homeNotAttached(ctx context.Context, compute string, home *agen
 // leave a key no destroy will ever name. A start whose VMM may still run keeps its key,
 // which its destroy revokes; one not attempted asks nothing, since an earlier attempt's
 // VMM may run.
-func (r *Runner) releaseFailedHome(ctx context.Context, compute string, home *agentauth.HomeRequest, failed error,
-	out *nodeapi.WorkspaceResult,
+func (r *Runner) releaseFailedHome(ctx context.Context, compute string, failed error, out *nodeapi.WorkspaceResult,
 ) error {
 	if failed == nil || out.NotAttempted || (!out.NothingStarted && !out.Stopped) {
 		return nil
 	}
 
-	if err := r.releaseHome(ctx, compute, home); err != nil {
+	// A COMPUTE THAT IS NOT ONE WAS NEVER RECORDED, and nothing is asked of it.
+	if workspace.CheckID(compute) != nil {
+		return nil
+	}
+
+	// BY THE RECORD ALONE, NEVER A HINT: it is written before anything is given, so no
+	// record is proof this node gave this compute nothing, and a refusal that came before
+	// the attach asks the cluster nothing.
+	if err := r.releaseHome(ctx, compute, nil); err != nil {
 		out.NothingStarted, out.Stopped, out.NotAttempted = false, false, false
 
 		return fmt.Errorf("its VMM is gone and its home's key could not be revoked, so whether the start is over "+

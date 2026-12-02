@@ -721,3 +721,139 @@ func TestTheSweepLetsGoOfAHomeNoComputeHolds(t *testing.T) {
 		}
 	}
 }
+
+// A RECORD IS READ ONLY AS THIS NODE WROTE IT: one value, of known fields, naming the
+// compute its file is named for. Anything else is could-not-tell, never "no record".
+func TestARecordIsReadOnlyAsTheNodeWroteIt(t *testing.T) {
+	t.Parallel()
+
+	compute := strings.Repeat("c", workspace.IDLength)
+	good := `{"compute":"` + compute + `","node":"test-host","backend":"cephfs","org":42,"user":7,"where":"w"}`
+
+	for label, c := range map[string]struct {
+		body string
+		ok   bool
+	}{
+		"as written":            {good, true},
+		"another compute's":     {strings.Replace(good, compute, strings.Repeat("d", workspace.IDLength), 1), false},
+		"two values":            {good + good, false},
+		"an unknown field":      {strings.Replace(good, `"where"`, `"key":"x","where"`, 1), false},
+		"an owner that is none": {strings.Replace(good, `"org":42`, `"org":0`, 1), false},
+	} {
+		t.Run(label, func(t *testing.T) {
+			t.Parallel()
+
+			r, _ := homesRunner(t, nil, &recordingHomes{})
+			if err := r.holdHomeRecords(); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := os.WriteFile(filepath.Join(r.homeRecords, compute+".json"), []byte(c.body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			_, found, err := r.readHomeRecord(compute)
+			if c.ok != (found && err == nil) || (!c.ok && err == nil) {
+				t.Errorf("read found %v, %v; want read %v, and could-not-tell otherwise", found, err, c.ok)
+			}
+		})
+	}
+}
+
+// A RECORDS DIRECTORY THAT IS A LINK IS COULD-NOT-TELL on every path, never an empty one:
+// a destroy is not answered stopped, and no start is given a home through it.
+func TestALinkedRecordsDirectoryIsCouldNotTell(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	target, records := filepath.Join(dir, "elsewhere"), filepath.Join(dir, "homes")
+	mustMkdirNode(t, target)
+
+	if err := os.Symlink(target, records); err != nil {
+		t.Fatal(err)
+	}
+
+	compute := strings.Repeat("b", workspace.IDLength)
+	name := provider.InstanceName(compute)
+	homes := &recordingHomes{}
+	r, _ := homesRunnerAt(t, map[string]*provider.Instance{name: {ID: name, Name: name, Running: true}}, homes, records)
+
+	res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceDestroy,
+		nodeapi.WorkspaceCommand{Compute: compute, Provider: config.ProviderFirecracker}, false)
+	if res.OK || res.Workspace.Stopped {
+		t.Errorf("a destroy over a linked records directory answered %+v", res)
+	}
+
+	cmd := aLaunch()
+	cmd.Deliveries = nodeapi.WorkspaceDeliveries{aHomeDelivery()}
+
+	if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, false); res.OK {
+		t.Errorf("a start over a linked records directory answered %+v", res)
+	}
+
+	if attached, _ := homes.seen(); len(attached) != 0 {
+		t.Errorf("a home was given through a linked records directory: %v", attached)
+	}
+}
+
+func mustMkdirNode(t *testing.T, dir string) {
+	t.Helper()
+
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// THE SWEEP ITSELF LETS GO OF THE HOMES NO COMPUTE HOLDS, and only this node's: a record
+// another node wrote, copied here, names a compute this node never held.
+func TestASweepLetsGoOfOnlyItsOwnUnheldHomes(t *testing.T) {
+	t.Parallel()
+
+	mine, theirs := strings.Repeat("d", workspace.IDLength), strings.Repeat("e", workspace.IDLength)
+
+	homes := &recordingHomes{}
+	r, _ := homesRunner(t, nil, homes)
+
+	req := agentauth.HomeRequest{Backend: nodeapi.HomeBackendCephFS, Owner: agentauth.Owner{Org: 42, User: 7}}
+	if err := r.recordHome(mine, req, "cephfs homes/billet"); err != nil {
+		t.Fatal(err)
+	}
+
+	foreign := `{"compute":"` + theirs + `","node":"other-host","backend":"cephfs","org":42,"user":7,` +
+		`"where":"cephfs homes/billet"}`
+	if err := os.WriteFile(filepath.Join(r.homeRecords, theirs+".json"), []byte(foreign), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Sweep(t.Context()); err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+
+	if _, detached := homes.seen(); !slices.Equal(detached, []string{mine + "/cephfs"}) {
+		t.Errorf("the sweep let go of %v, want only this node's home no compute holds", detached)
+	}
+}
+
+// A DESTROY'S MALFORMED HOME IS NO REASON TO KEEP A KEY: the record decides.
+func TestADestroysMalformedHomeLeavesTheRecordToDecide(t *testing.T) {
+	t.Parallel()
+
+	compute := strings.Repeat("c", workspace.IDLength)
+	homes := &recordingHomes{}
+	r, _ := homesRunner(t, nil, homes)
+
+	req := agentauth.HomeRequest{Backend: nodeapi.HomeBackendCephFS, Owner: agentauth.Owner{Org: 42, User: 7}}
+	if err := r.recordHome(compute, req, "cephfs homes/billet"); err != nil {
+		t.Fatal(err)
+	}
+
+	res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceDestroy, nodeapi.WorkspaceCommand{Compute: compute,
+		Provider: config.ProviderFirecracker, Home: &nodeapi.HomeDelivery{Backend: "nfs"}}, false)
+	if !res.OK || !res.Workspace.Stopped {
+		t.Fatalf("a destroy with a malformed home answered %+v", res)
+	}
+
+	if _, detached := homes.seen(); !slices.Equal(detached, []string{compute + "/cephfs"}) {
+		t.Errorf("detached %v, want the record's home", detached)
+	}
+}

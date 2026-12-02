@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -428,25 +429,36 @@ func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.
 	if _, status := shells["home-a"].run(t, "test -f /usr/local/bin/claude && test -x /usr/local/bin/claude"); status != "0" {
 		t.Log("the golden carries no claude-code component, so no coding agent is asked of it")
 	} else {
-		const session = "tmux -S /run/billet/agent/tmux.sock"
+		// AS THE RUNNER ACCOUNT, whose server it is, on the agent's own socket.
+		const session = "sudo -u runner tmux -S /run/billet/agent/tmux.sock"
 
 		waitUntilWithin(t, 2*time.Minute, "home-a's coding agent to run in its own tmux session", func() bool {
-			_, status := shells["home-a"].run(t, "sudo "+session+" has-session -t =billet-agent")
+			_, status := shells["home-a"].run(t, session+" has-session -t =billet-agent")
 
 			return status == "0"
 		})
 
-		if out, status := shells["home-a"].run(t, "systemctl is-active billet-guest-coding-agent.service"); strings.TrimSpace(out) != "active" {
-			t.Errorf("the coding agent's unit is not active (%s): %s", status, out)
+		// THE GUEST'S AGENT HAS EXITED, AND THE SESSION OUTLIVED IT, its server in the coding
+		// agent's own unit's cgroup: the very thing a server left in the agent's would not.
+		if out, status := shells["home-a"].run(t, "systemctl is-active billet-agent.service; "+
+			"systemctl is-active billet-guest-coding-agent.service; "+
+			"grep -c billet-guest-coding-agent.service /proc/$("+session+" display -p '#{pid}')/cgroup"); status != "0" ||
+			!slices.Equal(strings.Fields(out), []string{"inactive", "active", "1"}) {
+			t.Errorf("the coding agent's server is not its own unit's after the guest's agent exited (%s): %s", status, out)
 		}
 
-		if out, status := shells["home-a"].run(t, "sudo cat /proc/$(sudo "+session+" list-panes -t =billet-agent -F '#{pane_pid}')/environ | tr '\\0' '\\n' "+
-			"| grep -x CLAUDE_CONFIG_DIR=/var/lib/billet/home/claude"); status != "0" {
-			t.Errorf("home-a's coding agent does not keep its configuration in the home (%s): %s", status, out)
+		if out, status := shells["home-a"].run(t, "sudo cat /proc/$("+session+" list-panes -t =billet-agent -F "+
+			"'#{pane_pid}')/environ | tr '\\0' '\\n' | grep -E -x "+
+			"'CLAUDE_CONFIG_DIR=/var/lib/billet/home/claude|CODEX_HOME=/home/runner/.codex' | wc -l"); status != "0" ||
+			strings.TrimSpace(out) != "2" {
+			t.Errorf("home-a's coding agent does not have the agents' layout in its environment (%s): %s", status, out)
 		}
 
-		out, _ := shells["home-a"].run(t, "sudo "+session+" capture-pane -p -t =billet-agent | head -20")
-		t.Logf("home-a's coding agent runs:\n%s", out)
+		if out, status := shells["home-a"].run(t, "readlink /home/runner/.codex/auth.json /home/runner/.codex/config.toml"); status != "0" ||
+			!slices.Equal(strings.Fields(out), []string{"/var/lib/billet/home/codex/auth.json",
+				"/var/lib/billet/home/codex/config.toml"}) {
+			t.Errorf("Codex's local home is not linked into the owner's home (%s): %s", status, out)
+		}
 	}
 
 	// DESTROYING A REVOKES A'S COMPUTE'S KEY AND NOTHING ELSE: A2's mount still writes.

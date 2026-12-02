@@ -261,6 +261,24 @@ func TestWhereTheHomesAreIsTheClustersOwnIdentity(t *testing.T) {
 	if got, err := newTestHomes(t, f).Where(t.Context()); err == nil {
 		t.Errorf("a cluster whose monitors did not answer is at %q", got)
 	}
+
+	// A MAP NAMING NO FSID IS NO PLACE, and two of them must never compare equal.
+	f = newHomesFake()
+	f.answer["mon dump"] = reply{out: []byte(`{"mons": []}`)}
+
+	if got, err := newTestHomes(t, f).Where(t.Context()); err == nil {
+		t.Errorf("a monitor map naming no fsid is at %q", got)
+	}
+
+	// A MONITOR A GUEST COULD NOT REACH DOES NOT MOVE THE CLUSTER: where it is holds no
+	// revocation hostage to the mon map.
+	f = newHomesFake()
+	f.mons = `[{"name": "a", "public_addrs": {"addrvec": [{"type": "v2", "addr": "192.0.2.9:3300", "nonce": 0}]}}]`
+
+	if got, err := newTestHomes(t, f).Where(t.Context()); err != nil ||
+		got != "cephfs 3ca15a40-d93c-4e23-8289-ff75d0d39b85 homes/billet" {
+		t.Errorf("a cluster with a monitor outside the guests' network is at %q, %v", got, err)
+	}
 }
 
 // THE LONGEST VOLUME AND GROUP CONFIG ADMITS STILL NAME A KEY A GUEST MOUNTS WITH: the
@@ -551,18 +569,22 @@ func TestRevokeEvictsThenRemovesTheKey(t *testing.T) {
 	// AN OWNER'S FIRST START WHOSE ENSURE FAILED BEFORE THE SUBVOLUME WAS MADE: the group is
 	// read, the subvolume is not in it, so no session of it can be evicted and the release
 	// is proved by the key's absence. A group that cannot be read is still could-not-tell.
+	enoent := reply{err: cacheExitError{code: exitENOENT, message: "Error ENOENT"}}
+	timedOut := reply{err: cacheExitError{code: 110, message: "timed out"}}
+
 	for label, c := range map[string]struct {
-		group reply
-		ok    bool
+		group, info reply
+		ok          bool
 	}{
-		"the group read":      {reply{}, true},
-		"the group not read":  {reply{err: cacheExitError{code: 110, message: "timed out"}}, false},
-		"the group not there": {reply{err: cacheExitError{code: exitENOENT, message: "Error ENOENT"}}, false},
+		"the group read, the home not in it": {reply{}, enoent, true},
+		"the group not read":                 {timedOut, enoent, false},
+		"the group not there":                {enoent, enoent, false},
+		"the home not read":                  {reply{}, timedOut, false},
 	} {
 		f = newHomesFake()
 		f.revoked = true
-		f.answer["fs subvolume evict"] = reply{err: cacheExitError{code: exitENOENT, message: "Error ENOENT"}}
-		f.answer["fs subvolume info"] = reply{err: cacheExitError{code: exitENOENT, message: "Error ENOENT"}}
+		f.answer["fs subvolume evict"] = enoent
+		f.answer["fs subvolume info"] = c.info
 		f.answer["fs subvolumegroup getpath"] = c.group
 
 		err := newTestHomes(t, f).Revoke(t.Context(), homeOwner, homeCompute)

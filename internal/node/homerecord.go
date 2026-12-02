@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/durablefile"
@@ -31,6 +32,9 @@ import (
 type homeRecord struct {
 	// Compute is the compute the record is for, which its file's name must also say.
 	Compute string `json:"compute"`
+	// Node is the node that gave it, which alone lets go of it on a sweep: a record copied
+	// to another node names a compute that node never held.
+	Node    string `json:"node"`
 	Backend string `json:"backend"`
 	Org     int64  `json:"org"`
 	User    int64  `json:"user"`
@@ -42,6 +46,9 @@ type homeRecord struct {
 func (h homeRecord) request() agentauth.HomeRequest {
 	return agentauth.HomeRequest{Backend: h.Backend, Owner: agentauth.Owner{Org: h.Org, User: h.User}}
 }
+
+// releaseSweepBudget bounds one sweep's release of the homes no compute holds.
+const releaseSweepBudget = 45 * time.Second
 
 // maxHomeRecord bounds a record's file.
 const maxHomeRecord = 4 << 10
@@ -71,7 +78,8 @@ func (r *Runner) recordHome(compute string, req agentauth.HomeRequest, where str
 		return err
 	}
 
-	want := homeRecord{Compute: compute, Backend: req.Backend, Org: req.Owner.Org, User: req.Owner.User, Where: where}
+	want := homeRecord{Compute: compute, Node: r.node, Backend: req.Backend, Org: req.Owner.Org, User: req.Owner.User,
+		Where: where}
 
 	if err := r.holdHomeRecords(); err != nil {
 		return fmt.Errorf("record %s's home: %w", compute, err)
@@ -83,6 +91,12 @@ func (r *Runner) recordHome(compute string, req agentauth.HomeRequest, where str
 	case err != nil:
 		return fmt.Errorf("record %s's home: %w", compute, err)
 	case found && have == want:
+		// SYNCED AGAIN, since a process that died between the rename and the directory's
+		// sync left a record a crash of the host could still lose.
+		if err := (durablefile.Installer{}).SyncDirectory(r.homeRecords); err != nil {
+			return fmt.Errorf("record %s's home: %w", compute, err)
+		}
+
 		return nil
 	case found:
 		return fmt.Errorf("record %s's home: it was given a home on %s for %d/%d at %s, and is asked for one on %s for "+
@@ -106,6 +120,23 @@ func (r *Runner) recordHome(compute string, req agentauth.HomeRequest, where str
 	}
 
 	return nil
+}
+
+// homeRecordsAbsent reports whether the records' directory is proved not there; one that
+// is a link, or not a directory, or cannot be read, is could-not-tell, never "no record".
+func (r *Runner) homeRecordsAbsent() (bool, error) {
+	st, err := os.Lstat(r.homeRecords)
+
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return true, nil
+	case err != nil:
+		return false, fmt.Errorf("read the homes' records: %w", err)
+	case !st.IsDir():
+		return false, fmt.Errorf("the homes' records at %s are not a directory of this node's", r.homeRecords)
+	}
+
+	return false, nil
 }
 
 // holdHomeRecords makes the records' directory, or proves the one there is a directory
@@ -135,6 +166,10 @@ func (r *Runner) readHomeRecord(compute string) (homeRecord, bool, error) {
 
 	path, err := r.homeRecordPath(compute)
 	if err != nil {
+		return homeRecord{}, false, err
+	}
+
+	if absent, err := r.homeRecordsAbsent(); err != nil || absent {
 		return homeRecord{}, false, err
 	}
 
@@ -198,10 +233,15 @@ func (r *Runner) releaseUnchargedHomes(ctx context.Context, instances []*provide
 		return
 	}
 
-	entries, err := os.ReadDir(r.homeRecords)
-	if errors.Is(err, os.ErrNotExist) {
+	if absent, err := r.homeRecordsAbsent(); absent || err != nil {
+		if err != nil {
+			r.log.Warn("could not read the homes this node recorded; none is let go of until it can", "error", err)
+		}
+
 		return
 	}
+
+	entries, err := os.ReadDir(r.homeRecords)
 
 	if err != nil {
 		r.log.Warn("could not read the homes this node recorded; none is let go of until it can", "error", err)
@@ -221,7 +261,7 @@ func (r *Runner) releaseUnchargedHomes(ctx context.Context, instances []*provide
 		return
 	}
 
-	charged, err := r.workspaceComputes(ctx)
+	charged, err := r.workspaceComputesOrUnknown(ctx)
 	if err != nil {
 		r.log.Warn("could not tell which workspace computes the ledger charges this node; no home is let go of "+
 			"until it can", "error", err)
@@ -234,6 +274,12 @@ func (r *Runner) releaseUnchargedHomes(ctx context.Context, instances []*provide
 		listed[inst.Name] = true
 	}
 
+	// BOUNDED, AND ENDED BY THE FIRST COULD-NOT-TELL: the sweep runs on the node's loop, and
+	// a cluster that does not answer would hold it a timeout for every record; what is left
+	// is asked at the next sweep.
+	ctx, cancel := context.WithTimeout(ctx, releaseSweepBudget)
+	defer cancel()
+
 	for _, compute := range recorded {
 		if _, ok := charged[compute]; ok {
 			continue
@@ -244,11 +290,18 @@ func (r *Runner) releaseUnchargedHomes(ctx context.Context, instances []*provide
 			continue
 		}
 
-		if err := r.releaseHome(ctx, compute, nil); err != nil {
-			r.log.Warn("could not let go of the home of a compute the ledger no longer charges; asked again at "+
-				"the next sweep", "compute", compute, "error", err)
-
+		rec, found, err := r.readHomeRecord(compute)
+		if err != nil || !found || rec.Node != r.node {
+			// ANOTHER NODE'S RECORD, OR ONE THAT CANNOT BE READ, is let go of only by a
+			// destroy naming its compute here.
 			continue
+		}
+
+		if err := r.releaseHome(ctx, compute, nil); err != nil {
+			r.log.Warn("could not let go of the home of a compute the ledger no longer charges; the rest are "+
+				"asked at the next sweep", "compute", compute, "error", err)
+
+			return
 		}
 
 		r.log.Info("let go of the home of a compute whose VMM ended without a destroy", "compute", compute)
@@ -301,6 +354,13 @@ func (r *Runner) releaseHome(ctx context.Context, compute string, hint *agentaut
 
 	if err := a.Detach(ctx, compute, rec.request()); err != nil {
 		return fmt.Errorf("detach %s's home: %w", compute, err)
+	}
+
+	// STILL THE SAME STORE AFTERWARDS: one whose configuration moved to another cluster
+	// while the revoke ran proved its absence somewhere the key may never have been.
+	if after, err := a.Where(ctx); err != nil || after != rec.Where {
+		return fmt.Errorf("detach %s's home: where this node's homes are changed or could not be told while it "+
+			"was revoked, so the record is kept: %w", compute, errors.Join(err, errors.New("asked again")))
 	}
 
 	return r.forgetHome(compute)

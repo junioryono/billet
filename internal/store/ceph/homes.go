@@ -333,15 +333,28 @@ func (h *Homes) provedKey(ctx context.Context, entity string, info subvolumeInfo
 // monitor a guest could not reach.
 // Where is the cluster, volume and group this node's homes are in, by the cluster's own
 // fsid as its monitors answer it, never by the path of a configuration that could name
-// another cluster tomorrow.
+// another cluster tomorrow. The fsid alone: whether a guest could reach the monitors is
+// Ensure's question, and a monitor map that changed since a key was given must not hold
+// that key's revocation.
 func (h *Homes) Where(ctx context.Context) (string, error) {
-	fsid, _, err := h.monitors(ctx)
+	out, err := h.cmd(ctx, "mon", "dump")
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("ceph: read the cluster's fsid: %w", err)
 	}
 
-	return "cephfs " + fsid + " " + h.cfg.FS + "/" + h.cfg.Group, nil
+	var dump struct {
+		FSID string `json:"fsid"`
+	}
+
+	if err := json.Unmarshal(out, &dump); err != nil || !fsidRe.MatchString(dump.FSID) {
+		return "", errors.New("ceph: the monitor map names no fsid")
+	}
+
+	return "cephfs " + dump.FSID + " " + h.cfg.FS + "/" + h.cfg.Group, nil
 }
+
+// fsidRe is a cluster's fsid, a UUID.
+var fsidRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 func (h *Homes) monitors(ctx context.Context) (string, []netip.AddrPort, error) {
 	out, err := h.cmd(ctx, "mon", "dump")

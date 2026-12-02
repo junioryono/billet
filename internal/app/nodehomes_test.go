@@ -44,7 +44,7 @@ func TestANodesHomesAreItsCephHomesBlock(t *testing.T) {
 
 	for _, cfg := range []*config.Config{{}, {Node: &config.NodeConfig{}},
 		{Node: &config.NodeConfig{Ceph: &config.CephConfig{}}}} {
-		if homes, err := NodeHomes(cfg, "0123456789abcdef0123456789abcdef"); err != nil || homes != nil {
+		if homes, err := NodeHomes(cfg, "0123456789abcdef0123456789abcdef"); err != nil || len(homes) != 0 {
 			t.Errorf("a node with no homes block provisions %v, %v", homes, err)
 		}
 	}

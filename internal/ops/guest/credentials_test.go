@@ -142,8 +142,9 @@ func TestAnAgentsRequestIsRootsAlone(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := readAgentRequest(link, &c); err == nil {
-		t.Error("a request behind a link was read")
+	// REFUSED AS A LINK, before any question of whose the file it leads to is.
+	if err := readAgentRequest(link, &c); err == nil || strings.Contains(err.Error(), "root alone may write") {
+		t.Errorf("a request behind a link was not refused as a link: %v", err)
 	}
 
 	for label, c := range map[string]struct {
@@ -286,13 +287,47 @@ func TestTheAgentsEnvironmentIsBilletsOwn(t *testing.T) {
 	}
 }
 
-// THE PRELUDE LAYS OUT CODEX'S HOME AS RULED: a local directory whose auth.json and
-// config.toml, and nothing else, are links into the shared home's codex/, made over
-// whatever was there, and nothing at all without a home; then it runs the agent's tmux.
+// THE PRELUDE LAYS OUT CODEX'S HOME AS RULED: a local directory, made if it is not there,
+// whose auth.json and config.toml are links into the shared home's codex/, a link that
+// pointed elsewhere replaced, and a file or directory the account made there kept; nothing
+// at all without a home; then it runs the agent's tmux at umask 077.
 func TestThePreludeLaysOutCodexsHomeAsRuled(t *testing.T) {
 	t.Parallel()
 
-	for label, withHome := range map[string]bool{"with a home": true, "without one": false} {
+	for label, c := range map[string]struct {
+		home bool
+		// before lays out the local CODEX_HOME before the prelude runs.
+		before func(t *testing.T, local string)
+		// links are the names that end as links into the shared home; kept are the names
+		// that end as what the account made.
+		links, kept []string
+	}{
+		"a fresh home": {home: true, links: []string{"auth.json", "config.toml"}},
+		"a stale link": {home: true, links: []string{"auth.json", "config.toml"},
+			before: func(t *testing.T, local string) {
+				t.Helper()
+				mustMkdir(t, local)
+
+				if err := os.Symlink("/elsewhere/auth.json", filepath.Join(local, "auth.json")); err != nil {
+					t.Fatal(err)
+				}
+			}},
+		"a login made here": {home: true, links: []string{"config.toml"}, kept: []string{"auth.json"},
+			before: func(t *testing.T, local string) {
+				t.Helper()
+				mustMkdir(t, local)
+
+				if err := os.WriteFile(filepath.Join(local, "auth.json"), []byte("{}"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}},
+		"a directory named auth.json": {home: true, links: []string{"config.toml"}, kept: []string{"auth.json"},
+			before: func(t *testing.T, local string) {
+				t.Helper()
+				mustMkdir(t, filepath.Join(local, "auth.json"))
+			}},
+		"no home": {},
+	} {
 		t.Run(label, func(t *testing.T) {
 			t.Parallel()
 
@@ -300,20 +335,13 @@ func TestThePreludeLaysOutCodexsHomeAsRuled(t *testing.T) {
 			shared, local := filepath.Join(dir, "home", "codex"), filepath.Join(dir, "runner", ".codex")
 			ran := filepath.Join(dir, "ran")
 
-			arg := shared
-			if !withHome {
-				arg = ""
+			if c.before != nil {
+				c.before(t, local)
 			}
 
-			// A LOCAL auth.json FROM BEFORE, which the link replaces.
-			if withHome {
-				if err := os.MkdirAll(local, 0o700); err != nil {
-					t.Fatal(err)
-				}
-
-				if err := os.WriteFile(filepath.Join(local, "auth.json"), []byte("{}"), 0o600); err != nil {
-					t.Fatal(err)
-				}
+			arg := ""
+			if c.home {
+				arg = shared
 			}
 
 			cmd := exec.CommandContext(t.Context(), "/bin/sh", "-c", agentPrelude, "billet-agent", arg, local,
@@ -328,8 +356,7 @@ func TestThePreludeLaysOutCodexsHomeAsRuled(t *testing.T) {
 			}
 
 			entries, err := os.ReadDir(local)
-
-			if !withHome {
+			if !c.home {
 				if err == nil {
 					t.Errorf("a start with no home made Codex's home: %v", entries)
 				}
@@ -341,20 +368,40 @@ func TestThePreludeLaysOutCodexsHomeAsRuled(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			var names []string
-			for _, e := range entries {
-				names = append(names, e.Name())
+			var links, kept []string
 
+			for _, e := range entries {
 				target, err := os.Readlink(filepath.Join(local, e.Name()))
-				if err != nil || target != filepath.Join(shared, e.Name()) {
-					t.Errorf("%s is %q (%v), want a link to the shared %s", e.Name(), target, err, e.Name())
+				if err != nil {
+					kept = append(kept, e.Name())
+
+					continue
 				}
+
+				if target != filepath.Join(shared, e.Name()) {
+					t.Errorf("%s links to %q, want the shared %s", e.Name(), target, e.Name())
+				}
+
+				links = append(links, e.Name())
 			}
 
-			if !slices.Equal(names, []string{"auth.json", "config.toml"}) {
-				t.Errorf("Codex's local home holds %v, want auth.json and config.toml", names)
+			if !slices.Equal(links, c.links) || !slices.Equal(kept, c.kept) {
+				t.Errorf("Codex's local home holds links %v and its own %v, want links %v and its own %v", links, kept,
+					c.links, c.kept)
+			}
+
+			if nested, err := os.Lstat(filepath.Join(local, "auth.json", "auth.json")); err == nil {
+				t.Errorf("a link was made inside a directory named auth.json: %v", nested.Name())
 			}
 		})
+	}
+}
+
+func mustMkdir(t *testing.T, dir string) {
+	t.Helper()
+
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
 	}
 }
 
