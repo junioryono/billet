@@ -60,13 +60,19 @@ WorkspaceResult.browser.restore_ms tag omitempty
 WorkspaceResult.browser.restore_ms int64
 WorkspaceResult.browser.start_ms tag omitempty
 WorkspaceResult.browser.start_ms int64
+WorkspaceResult.saved tag omitempty
+WorkspaceResult.saved pointer
+WorkspaceResult.saved.profile tag omitempty
+WorkspaceResult.saved.profile pointer
+WorkspaceResult.saved.profile.size int64
+WorkspaceResult.saved.profile.digest string
+WorkspaceResult.saved.nothing_kept tag omitempty
+WorkspaceResult.saved.nothing_kept bool
+WorkspaceResult.profile_absent tag omitempty
+WorkspaceResult.profile_absent bool
 WorkspaceResult.secrets_not_received tag omitempty
 WorkspaceResult.secrets_not_received bool
 WorkspaceResult.secrets_held tag omitempty
 WorkspaceResult.secrets_held pointer
 WorkspaceResult.secrets_held.epoch int64
 WorkspaceResult.secrets_held.sequence int64
-WorkspaceResult.checkout_unsaved tag omitempty
-WorkspaceResult.checkout_unsaved bool
-WorkspaceResult.checkout_unread tag omitempty
-WorkspaceResult.checkout_unread bool

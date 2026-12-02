@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"path/filepath"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -135,6 +136,14 @@ type Runner struct {
 	// savedStops are the computes whose VMM this process stopped on a saved checkout
 	// (#1039), so a removal asked again after its answer was lost is answered by that stop.
 	savedStops savedStops
+	// profiles is where browser contexts' profiles are spooled (#1023, WithBrowserProfiles),
+	// empty for a node that keeps none.
+	profiles string
+	// born is when this process's runner was made: a staged profile written before it is an
+	// earlier process's, which no write of this one finishes.
+	born time.Time
+	// notedSpools is each other node name's spool directory this process has said it keeps.
+	notedSpools sync.Map
 	// purging is set while a background purge of discarded storage runs, so a
 	// sweep starts at most one.
 	purging atomic.Bool
@@ -377,6 +386,7 @@ func New(
 	}
 
 	r := &Runner{
+		born:     time.Now(),
 		jit:      jit,
 		provider: p,
 		alloc:    a,
@@ -394,6 +404,13 @@ func New(
 
 	for _, opt := range opts {
 		opt(r)
+	}
+
+	// EACH NODE NAME'S SPOOLS ARE ITS OWN: a host that restarts under another name judges only
+	// what that name wrote, and leaves the spools of a session charged to its old name, whose
+	// save may yet be pulled, for that name to judge.
+	if r.profiles != "" {
+		r.profiles = filepath.Join(r.profiles, spoolDirOf(node))
 	}
 
 	return r
@@ -1332,10 +1349,18 @@ func (r *Runner) destroyStray(ctx context.Context, name string) (strayCleanup, e
 // has, this process has not looked at what an earlier run left, so it cannot
 // call itself idle.
 func (r *Runner) Recover(ctx context.Context) error {
+	// ANOTHER NODE NAME'S SPOOLS ARE SAID WHATEVER THE PLANE ANSWERS: reading them removes
+	// nothing, and a host renamed is the one whose list the plane may refuse.
+	r.noteOtherNamesSpools()
+
 	if err := r.recoverLeftovers(ctx); err != nil {
 		return err
 	}
 	r.recovered.Store(true)
+
+	// BROWSER PROFILES NO SESSION HERE HOLDS ANY LONGER, an earlier process's included,
+	// go too (#1023): a ledger that cannot say removes none.
+	r.sweepProfiles(ctx)
 
 	return nil
 }
@@ -1860,6 +1885,17 @@ func (r *Runner) Sweep(ctx context.Context) error {
 	// workspace whose DHCP stopped is served again on the same look.
 	r.reconcileEgress(ctx, instances)
 	r.keepWorkspaces(ctx, instances)
+
+	// A SPOOL A REMOVAL FAILED ON IS TRIED AGAIN HERE, not only at a registration a healthy
+	// node may not make for days: it may be an end user's profile, in plaintext. ONLY ONCE THE
+	// PLANE ACCEPTED THIS VERY LIST, as an orphan is destroyed only then: a refused list names
+	// a session the ledger charges to another name, whose spool this host's charges omit and
+	// whose save may yet be pulled from it.
+	r.noteOtherNamesSpools()
+
+	if reported == nil {
+		r.sweepProfiles(ctx)
+	}
 
 	r.purgeDiscarded(ctx)
 

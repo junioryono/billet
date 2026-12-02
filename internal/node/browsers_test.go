@@ -1,6 +1,7 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -165,14 +166,33 @@ type fakeEngine struct {
 	stopped []string
 	// startErr refuses every start.
 	startErr error
+	// pack is what a save packs, and stopErr what a stop answers in its place; restored is
+	// every pack a start restored, nil for a fresh one.
+	pack     []byte
+	stopErr  error
+	restored [][]byte
+	// stopHold, when set, holds every stop until it is closed, and stopEntered, when set, is
+	// sent to as a stop reaches it.
+	stopHold    chan struct{}
+	stopEntered chan struct{}
 }
 
-func (e *fakeEngine) Start(_ context.Context, id guestbrowser.Identity, learn bool, _ io.Reader) (
+func (e *fakeEngine) Start(_ context.Context, id guestbrowser.Identity, learn bool, pack io.Reader) (
 	guestbrowser.Started, error,
 ) {
+	var restored []byte
+
+	if pack != nil {
+		var err error
+		if restored, err = io.ReadAll(pack); err != nil {
+			return guestbrowser.Started{}, err
+		}
+	}
+
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	e.restored = append(e.restored, restored)
 	e.started = append(e.started, id)
 	e.learns = append(e.learns, learn)
 
@@ -193,12 +213,32 @@ func (e *fakeEngine) Start(_ context.Context, id guestbrowser.Identity, learn bo
 	return guestbrowser.Started{Product: "Chrome/" + id.Chrome, Launch: launch, Identity: id}, nil
 }
 
-func (e *fakeEngine) Stop(_ context.Context, launch string, _ bool) (*guestbrowser.Saved, error) {
+func (e *fakeEngine) Stop(_ context.Context, launch string, save bool) (*guestbrowser.Saved, error) {
+	if e.stopHold != nil {
+		if e.stopEntered != nil {
+			select {
+			case e.stopEntered <- struct{}{}:
+			default:
+			}
+		}
+
+		<-e.stopHold
+	}
+
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
 	e.stopped = append(e.stopped, launch)
+
+	if e.stopErr != nil {
+		return nil, e.stopErr
+	}
+
 	e.report = guestbrowser.Report{State: guestbrowser.StateIdle}
+
+	if save && e.pack != nil {
+		return &guestbrowser.Saved{Size: int64(len(e.pack)), Body: io.NopCloser(bytes.NewReader(e.pack))}, nil
+	}
 
 	return nil, nil
 }

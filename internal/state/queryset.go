@@ -376,6 +376,19 @@ type ReadOps interface {
 	CountOpenBrowserSessionsOfApplication(ctx context.Context, applicationID string) (int64, error)
 	ListBrowserSessionStartsSince(ctx context.Context, arg ledgerdb.ListBrowserSessionStartsSinceParams) ([]string,
 		error)
+	// Browser contexts (migration 102, #1023).
+	ReadBrowserContext(ctx context.Context, id string) (ledgerdb.BrowserContext, error)
+	ReadBrowserContextByExternalID(ctx context.Context,
+		arg ledgerdb.ReadBrowserContextByExternalIDParams) (ledgerdb.BrowserContext, error)
+	CountStandingBrowserContextsOfApplication(ctx context.Context, applicationID string) (int64, error)
+	ListDeletedBrowserContexts(ctx context.Context, maxRows int64) ([]string, error)
+	ListContextWriters(ctx context.Context, contextID string) ([]ledgerdb.ListContextWritersRow, error)
+	ReadBrowserContextVersion(ctx context.Context, id string) (ledgerdb.BrowserContextVersion, error)
+	ReadBrowserContextVersionOfSession(ctx context.Context, sessionID string) (ledgerdb.BrowserContextVersion,
+		error)
+	ReadNewestBrowserContextVersion(ctx context.Context, contextID string) (ledgerdb.BrowserContextVersion, error)
+	ListBrowserContextBlobsToRemove(ctx context.Context,
+		arg ledgerdb.ListBrowserContextBlobsToRemoveParams) ([]ledgerdb.ListBrowserContextBlobsToRemoveRow, error)
 }
 
 // WriteOps is ReadOps plus every generated query that mutates.
@@ -658,6 +671,23 @@ type WriteOps interface {
 	SetBrowserSession(ctx context.Context, arg ledgerdb.SetBrowserSessionParams) (int64, error)
 	RecordBrowserSessionActivity(ctx context.Context, arg ledgerdb.RecordBrowserSessionActivityParams) (int64, error)
 	RecordNodeBrowserCapability(ctx context.Context, arg ledgerdb.RecordNodeBrowserCapabilityParams) error
+	InsertBrowserContext(ctx context.Context, arg ledgerdb.InsertBrowserContextParams) error
+	SetBrowserContextReady(ctx context.Context, arg ledgerdb.SetBrowserContextReadyParams) (int64, error)
+	MarkBrowserContextDeleted(ctx context.Context, arg ledgerdb.MarkBrowserContextDeletedParams) (int64, error)
+	MarkApplicationBrowserContextsDeleted(ctx context.Context,
+		arg ledgerdb.MarkApplicationBrowserContextsDeletedParams) (int64, error)
+	ShredApplicationBrowserContextDataKeys(ctx context.Context, applicationID string) (int64, error)
+	RemoveDeletedBrowserContext(ctx context.Context, contextID string) (int64, error)
+	InsertBrowserContextVersion(ctx context.Context, arg ledgerdb.InsertBrowserContextVersionParams) error
+	RecordBrowserContextVersionSaved(ctx context.Context,
+		arg ledgerdb.RecordBrowserContextVersionSavedParams) (int64, error)
+	SettleBrowserContextVersion(ctx context.Context, arg ledgerdb.SettleBrowserContextVersionParams) (int64, error)
+	FailSavingVersionOfSession(ctx context.Context, arg ledgerdb.FailSavingVersionOfSessionParams) (int64, error)
+	EndBrowserSessionPersist(ctx context.Context, id string) (int64, error)
+	SupersedeBrowserContextVersion(ctx context.Context, arg ledgerdb.SupersedeBrowserContextVersionParams) (int64,
+		error)
+	MarkBrowserContextBlobGone(ctx context.Context, arg ledgerdb.MarkBrowserContextBlobGoneParams) (int64, error)
+	RemoveGoneBrowserContextVersions(ctx context.Context) (int64, error)
 }
 
 // The generated set must satisfy the whole contract. A query renamed or removed

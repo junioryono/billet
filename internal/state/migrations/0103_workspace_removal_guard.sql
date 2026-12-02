@@ -1,4 +1,4 @@
--- migration 102: workspace_removal_guard
+-- migration 103: workspace_removal_guard
 --
 -- A REMOVAL ITS OWNER ASKED WITHOUT DISCARD IS CARRIED OUT ONLY ON A CLEAN CHECKOUT
 -- (#1039, the review of #517 in #1062). The API reads what a workspace's checkout holds

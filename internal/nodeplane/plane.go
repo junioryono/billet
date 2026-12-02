@@ -421,6 +421,9 @@ type pending struct {
 	// may update the node object before this command is queued; dispatch refuses
 	// that stale choice rather than sending one backend's launch shape to another.
 	expectedProvider config.ProviderKind
+	// saveBy is a save's bound, which its delivery is held to and its SaveWithin is set from
+	// (WorkspaceDispatch.SaveBy). Zero is none.
+	saveBy time.Time
 	// minWire is the oldest wire the taking process may speak, checked again
 	// at delivery: a process that re-registered under the same name after
 	// dispatch on an older wire must not take a command it cannot honour.
@@ -2914,6 +2917,27 @@ func (p *Plane) takeLocked(n *node, incarnation string, holding []string) (nodea
 			})
 
 			continue
+		}
+
+		// A SAVE IS GIVEN THE TIME LEFT TO ITS BOUND AS IT IS TAKEN, and one past it is not
+		// taken at all: its session is released without it meanwhile.
+		if !pend.saveBy.IsZero() {
+			left := pend.saveBy.Sub(p.now())
+			if left <= 0 || pend.cmd.Workspace == nil || pend.cmd.Workspace.Browser == nil {
+				p.answerLocked(pend, nodeapi.CommandResult{
+					ID:    pend.cmd.ID,
+					Error: "the save's bound passed before a node process took it; it was not delivered",
+				})
+
+				continue
+			}
+
+			browser := *pend.cmd.Workspace.Browser
+			browser.SaveWithin = max(left.Milliseconds(), 1)
+
+			ws := *pend.cmd.Workspace
+			ws.Browser = &browser
+			pend.cmd.Workspace = &ws
 		}
 
 		pend.delivered = true

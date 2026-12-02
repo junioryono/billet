@@ -1,4 +1,4 @@
--- migration 102: workspace_removal_guard
+-- migration 103: workspace_removal_guard
 --
 -- The twin of internal/state/migrations/0102_workspace_removal_guard.sql; the reasoning is there.
 

@@ -59,6 +59,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **The ledger is not authoritative for cache generation pointers.**
 - **Migration 90 carries sealing: a registry of key ids, each owner's wrapped data key, and the audit record, never a key (#1024).**
 - **Migration 101 carries browser sessions: a session beside its compute, the identity its start sends, and a golden's kind (#1022).**
+- **Migration 102 carries browser contexts: a context by its application's external id, its versions and their objects, its pin, and a session's `persist` and `from_version` (#1023).**
 
 Measured facts for this area, dated: [references/measured-facts.md](references/measured-facts.md).
 

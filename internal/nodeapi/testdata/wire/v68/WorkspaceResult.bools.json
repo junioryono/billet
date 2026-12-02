@@ -42,6 +42,12 @@
       "restore_ms": 104586563,
       "start_ms": 744841421
     },
+    "saved": {
+      "profile": {
+        "size": 439974146,
+        "digest": "WorkspaceResult.saved.profile.digest"
+      }
+    },
     "secrets_held": {
       "epoch": 156173310,
       "sequence": 922784951
@@ -90,106 +96,16 @@
       "restore_ms": 104586563,
       "start_ms": 744841421
     },
+    "saved": {
+      "profile": {
+        "size": 439974146,
+        "digest": "WorkspaceResult.saved.profile.digest"
+      }
+    },
     "secrets_held": {
       "epoch": 156173310,
       "sequence": 922784951
     }
-  },
-  "WorkspaceResult.checkout_unread": {
-    "evidence": {
-      "deployment": "WorkspaceResult.evidence.deployment",
-      "builder": "WorkspaceResult.evidence.builder",
-      "scope": "WorkspaceResult.evidence.scope",
-      "disk": "WorkspaceResult.evidence.disk",
-      "fingerprint": "WorkspaceResult.evidence.fingerprint",
-      "record": "WorkspaceResult.evidence.record",
-      "state": "WorkspaceResult.evidence.state",
-      "memory": "WorkspaceResult.evidence.memory"
-    },
-    "generation": {
-      "workspace": "WorkspaceResult.generation.workspace",
-      "generation": "WorkspaceResult.generation.generation",
-      "source": "WorkspaceResult.generation.source",
-      "fingerprint": "WorkspaceResult.generation.fingerprint",
-      "record": "WorkspaceResult.generation.record",
-      "state": "WorkspaceResult.generation.state",
-      "memory": "WorkspaceResult.generation.memory",
-      "system_snap": "WorkspaceResult.generation.system_snap",
-      "volume_snap": "WorkspaceResult.generation.volume_snap"
-    },
-    "view_snap": "WorkspaceResult.view_snap",
-    "fingerprint": "WorkspaceResult.fingerprint",
-    "disks": [
-      {
-        "builder": "WorkspaceResult.disks[0].builder",
-        "deployment": "WorkspaceResult.disks[0].deployment",
-        "snapshot": "WorkspaceResult.disks[0].snapshot",
-        "scope": "WorkspaceResult.disks[0].scope"
-      }
-    ],
-    "reclaimed": [
-      "WorkspaceResult.reclaimed[0]"
-    ],
-    "browser": {
-      "launch": "WorkspaceResult.browser.launch",
-      "product": "WorkspaceResult.browser.product",
-      "identity": "WorkspaceResult.browser.identity",
-      "restore_ms": 104586563,
-      "start_ms": 744841421
-    },
-    "secrets_held": {
-      "epoch": 156173310,
-      "sequence": 922784951
-    },
-    "checkout_unread": true
-  },
-  "WorkspaceResult.checkout_unsaved": {
-    "evidence": {
-      "deployment": "WorkspaceResult.evidence.deployment",
-      "builder": "WorkspaceResult.evidence.builder",
-      "scope": "WorkspaceResult.evidence.scope",
-      "disk": "WorkspaceResult.evidence.disk",
-      "fingerprint": "WorkspaceResult.evidence.fingerprint",
-      "record": "WorkspaceResult.evidence.record",
-      "state": "WorkspaceResult.evidence.state",
-      "memory": "WorkspaceResult.evidence.memory"
-    },
-    "generation": {
-      "workspace": "WorkspaceResult.generation.workspace",
-      "generation": "WorkspaceResult.generation.generation",
-      "source": "WorkspaceResult.generation.source",
-      "fingerprint": "WorkspaceResult.generation.fingerprint",
-      "record": "WorkspaceResult.generation.record",
-      "state": "WorkspaceResult.generation.state",
-      "memory": "WorkspaceResult.generation.memory",
-      "system_snap": "WorkspaceResult.generation.system_snap",
-      "volume_snap": "WorkspaceResult.generation.volume_snap"
-    },
-    "view_snap": "WorkspaceResult.view_snap",
-    "fingerprint": "WorkspaceResult.fingerprint",
-    "disks": [
-      {
-        "builder": "WorkspaceResult.disks[0].builder",
-        "deployment": "WorkspaceResult.disks[0].deployment",
-        "snapshot": "WorkspaceResult.disks[0].snapshot",
-        "scope": "WorkspaceResult.disks[0].scope"
-      }
-    ],
-    "reclaimed": [
-      "WorkspaceResult.reclaimed[0]"
-    ],
-    "browser": {
-      "launch": "WorkspaceResult.browser.launch",
-      "product": "WorkspaceResult.browser.product",
-      "identity": "WorkspaceResult.browser.identity",
-      "restore_ms": 104586563,
-      "start_ms": 744841421
-    },
-    "secrets_held": {
-      "epoch": 156173310,
-      "sequence": 922784951
-    },
-    "checkout_unsaved": true
   },
   "WorkspaceResult.disks[0].shared": {
     "evidence": {
@@ -233,6 +149,12 @@
       "identity": "WorkspaceResult.browser.identity",
       "restore_ms": 104586563,
       "start_ms": 744841421
+    },
+    "saved": {
+      "profile": {
+        "size": 439974146,
+        "digest": "WorkspaceResult.saved.profile.digest"
+      }
     },
     "secrets_held": {
       "epoch": 156173310,
@@ -282,6 +204,12 @@
       "restore_ms": 104586563,
       "start_ms": 744841421
     },
+    "saved": {
+      "profile": {
+        "size": 439974146,
+        "digest": "WorkspaceResult.saved.profile.digest"
+      }
+    },
     "secrets_held": {
       "epoch": 156173310,
       "sequence": 922784951
@@ -329,6 +257,12 @@
       "identity": "WorkspaceResult.browser.identity",
       "restore_ms": 104586563,
       "start_ms": 744841421
+    },
+    "saved": {
+      "profile": {
+        "size": 439974146,
+        "digest": "WorkspaceResult.saved.profile.digest"
+      }
     },
     "secrets_held": {
       "epoch": 156173310,
@@ -378,6 +312,66 @@
       "restore_ms": 104586563,
       "start_ms": 744841421
     },
+    "saved": {
+      "profile": {
+        "size": 439974146,
+        "digest": "WorkspaceResult.saved.profile.digest"
+      }
+    },
+    "secrets_held": {
+      "epoch": 156173310,
+      "sequence": 922784951
+    }
+  },
+  "WorkspaceResult.profile_absent": {
+    "evidence": {
+      "deployment": "WorkspaceResult.evidence.deployment",
+      "builder": "WorkspaceResult.evidence.builder",
+      "scope": "WorkspaceResult.evidence.scope",
+      "disk": "WorkspaceResult.evidence.disk",
+      "fingerprint": "WorkspaceResult.evidence.fingerprint",
+      "record": "WorkspaceResult.evidence.record",
+      "state": "WorkspaceResult.evidence.state",
+      "memory": "WorkspaceResult.evidence.memory"
+    },
+    "generation": {
+      "workspace": "WorkspaceResult.generation.workspace",
+      "generation": "WorkspaceResult.generation.generation",
+      "source": "WorkspaceResult.generation.source",
+      "fingerprint": "WorkspaceResult.generation.fingerprint",
+      "record": "WorkspaceResult.generation.record",
+      "state": "WorkspaceResult.generation.state",
+      "memory": "WorkspaceResult.generation.memory",
+      "system_snap": "WorkspaceResult.generation.system_snap",
+      "volume_snap": "WorkspaceResult.generation.volume_snap"
+    },
+    "view_snap": "WorkspaceResult.view_snap",
+    "fingerprint": "WorkspaceResult.fingerprint",
+    "disks": [
+      {
+        "builder": "WorkspaceResult.disks[0].builder",
+        "deployment": "WorkspaceResult.disks[0].deployment",
+        "snapshot": "WorkspaceResult.disks[0].snapshot",
+        "scope": "WorkspaceResult.disks[0].scope"
+      }
+    ],
+    "reclaimed": [
+      "WorkspaceResult.reclaimed[0]"
+    ],
+    "browser": {
+      "launch": "WorkspaceResult.browser.launch",
+      "product": "WorkspaceResult.browser.product",
+      "identity": "WorkspaceResult.browser.identity",
+      "restore_ms": 104586563,
+      "start_ms": 744841421
+    },
+    "saved": {
+      "profile": {
+        "size": 439974146,
+        "digest": "WorkspaceResult.saved.profile.digest"
+      }
+    },
+    "profile_absent": true,
     "secrets_held": {
       "epoch": 156173310,
       "sequence": 922784951
@@ -426,6 +420,66 @@
       "restore_ms": 104586563,
       "start_ms": 744841421
     },
+    "saved": {
+      "profile": {
+        "size": 439974146,
+        "digest": "WorkspaceResult.saved.profile.digest"
+      }
+    },
+    "secrets_held": {
+      "epoch": 156173310,
+      "sequence": 922784951
+    }
+  },
+  "WorkspaceResult.saved.nothing_kept": {
+    "evidence": {
+      "deployment": "WorkspaceResult.evidence.deployment",
+      "builder": "WorkspaceResult.evidence.builder",
+      "scope": "WorkspaceResult.evidence.scope",
+      "disk": "WorkspaceResult.evidence.disk",
+      "fingerprint": "WorkspaceResult.evidence.fingerprint",
+      "record": "WorkspaceResult.evidence.record",
+      "state": "WorkspaceResult.evidence.state",
+      "memory": "WorkspaceResult.evidence.memory"
+    },
+    "generation": {
+      "workspace": "WorkspaceResult.generation.workspace",
+      "generation": "WorkspaceResult.generation.generation",
+      "source": "WorkspaceResult.generation.source",
+      "fingerprint": "WorkspaceResult.generation.fingerprint",
+      "record": "WorkspaceResult.generation.record",
+      "state": "WorkspaceResult.generation.state",
+      "memory": "WorkspaceResult.generation.memory",
+      "system_snap": "WorkspaceResult.generation.system_snap",
+      "volume_snap": "WorkspaceResult.generation.volume_snap"
+    },
+    "view_snap": "WorkspaceResult.view_snap",
+    "fingerprint": "WorkspaceResult.fingerprint",
+    "disks": [
+      {
+        "builder": "WorkspaceResult.disks[0].builder",
+        "deployment": "WorkspaceResult.disks[0].deployment",
+        "snapshot": "WorkspaceResult.disks[0].snapshot",
+        "scope": "WorkspaceResult.disks[0].scope"
+      }
+    ],
+    "reclaimed": [
+      "WorkspaceResult.reclaimed[0]"
+    ],
+    "browser": {
+      "launch": "WorkspaceResult.browser.launch",
+      "product": "WorkspaceResult.browser.product",
+      "identity": "WorkspaceResult.browser.identity",
+      "restore_ms": 104586563,
+      "start_ms": 744841421
+    },
+    "saved": {
+      "profile": {
+        "size": 439974146,
+        "digest": "WorkspaceResult.saved.profile.digest"
+      },
+      "nothing_kept": true
+    },
     "secrets_held": {
       "epoch": 156173310,
       "sequence": 922784951
@@ -472,6 +526,12 @@
       "identity": "WorkspaceResult.browser.identity",
       "restore_ms": 104586563,
       "start_ms": 744841421
+    },
+    "saved": {
+      "profile": {
+        "size": 439974146,
+        "digest": "WorkspaceResult.saved.profile.digest"
+      }
     },
     "secrets_not_received": true,
     "secrets_held": {
@@ -521,6 +581,12 @@
       "identity": "WorkspaceResult.browser.identity",
       "restore_ms": 104586563,
       "start_ms": 744841421
+    },
+    "saved": {
+      "profile": {
+        "size": 439974146,
+        "digest": "WorkspaceResult.saved.profile.digest"
+      }
     },
     "secrets_held": {
       "epoch": 156173310,

@@ -110,6 +110,15 @@ func (c *Computes) Launch(ctx context.Context, cmp workspace.Compute, kind nodea
 func (c *Computes) Start(ctx context.Context, cmp workspace.Compute, kind nodeapi.CommandKind,
 	body nodeapi.WorkspaceCommand,
 ) (*nodeapi.WorkspaceResult, bool, error) {
+	return c.StartAt(ctx, cmp, kind, body, 0)
+}
+
+// StartAt is Start held to a process at minWire at least, whatever the body says: a start
+// whose later commands only that wire carries (a browser context's save) never runs on a
+// process that could not take them.
+func (c *Computes) StartAt(ctx context.Context, cmp workspace.Compute, kind nodeapi.CommandKind,
+	body nodeapi.WorkspaceCommand, minWire int,
+) (*nodeapi.WorkspaceResult, bool, error) {
 	target, ok := c.wire.WorkspaceTargetOf(cmp.Node)
 	if !ok {
 		return nil, false, nil
@@ -123,7 +132,7 @@ func (c *Computes) Start(ctx context.Context, cmp workspace.Compute, kind nodeap
 	body.Compute, body.Provider = cmp.ID, cmp.Provider
 
 	res, _, err := c.Ask(ctx, cmp.Node, kind, body, nodeplane.WorkspaceDispatch{
-		Incarnation: target.Incarnation, Provider: cmp.Provider,
+		Incarnation: target.Incarnation, Provider: cmp.Provider, MinWire: minWire,
 	})
 	if err != nil {
 		return nil, false, err

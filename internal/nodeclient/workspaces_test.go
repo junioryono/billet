@@ -216,3 +216,43 @@ func TestABrowserSessionIsStartedOnlyOnTheWireThatCarriesIt(t *testing.T) {
 			nodeapi.VersionBrowserSessions, res, current.asked)
 	}
 }
+
+// A BROWSER CONTEXT IS CARRIED ONLY ON THE WIRE THAT CARRIES IT (#1023): a save, and a
+// launch restoring a profile, from a pairing below VersionBrowserContexts are refused by
+// name and never reach the runtime; a launch with no profile goes on as before; and each
+// reaches the runtime at it.
+func TestABrowserContextIsCarriedOnlyOnTheWireThatCarriesIt(t *testing.T) {
+	t.Parallel()
+
+	compute := strings.Repeat("a", 32)
+	save := nodeapi.Command{ID: "s1", Kind: nodeapi.CommandBrowserSave,
+		Workspace: &nodeapi.WorkspaceCommand{Compute: compute, Browser: &nodeapi.BrowserStart{}}}
+	restore := nodeapi.Command{ID: "r1", Kind: nodeapi.CommandBrowserLaunch,
+		Workspace: &nodeapi.WorkspaceCommand{Compute: compute, Browser: &nodeapi.BrowserStart{
+			Profile: &nodeapi.BrowserProfile{Size: 1, Digest: strings.Repeat("b", 64)}}}}
+	fresh := nodeapi.Command{ID: "f1", Kind: nodeapi.CommandBrowserLaunch,
+		Workspace: &nodeapi.WorkspaceCommand{Compute: compute, Browser: &nodeapi.BrowserStart{}}}
+
+	for _, cmd := range []nodeapi.Command{save, restore} {
+		older := &workspaceCompute{}
+		if res := execute(t.Context(), older, cmd, false, nodeapi.VersionBrowserContexts-1); res.OK ||
+			!strings.Contains(res.Error, fmt.Sprintf("carries a browser context, which needs protocol %d",
+				nodeapi.VersionBrowserContexts)) || len(older.asked) != 0 {
+			t.Errorf("on wire %d a %s answered %+v after asking the runtime %v", nodeapi.VersionBrowserContexts-1,
+				cmd.ID, res, older.asked)
+		}
+
+		current := &workspaceCompute{}
+		if res := execute(t.Context(), current, cmd, false, nodeapi.VersionBrowserContexts); !res.OK ||
+			len(current.asked) != 1 {
+			t.Errorf("on wire %d a %s answered %+v after asking the runtime %v", nodeapi.VersionBrowserContexts,
+				cmd.ID, res, current.asked)
+		}
+	}
+
+	older := &workspaceCompute{}
+	if res := execute(t.Context(), older, fresh, false, nodeapi.VersionBrowserContexts-1); !res.OK ||
+		len(older.asked) != 1 {
+		t.Errorf("on wire %d a launch with no profile answered %+v", nodeapi.VersionBrowserContexts-1, res)
+	}
+}

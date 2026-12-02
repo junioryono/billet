@@ -83,7 +83,13 @@
     "browser": {
       "session": "WorkspaceCommand.browser.session",
       "identity": "WorkspaceCommand.browser.identity",
-      "learn": true
+      "learn": true,
+      "profile": {
+        "size": 2000854698,
+        "digest": "WorkspaceCommand.browser.profile.digest"
+      },
+      "launch": "WorkspaceCommand.browser.launch",
+      "save_within_ms": 1037492808
     }
   },
   "WorkspaceCommand.browser.open": {
@@ -170,7 +176,13 @@
     "browser": {
       "session": "WorkspaceCommand.browser.session",
       "identity": "WorkspaceCommand.browser.identity",
-      "open": true
+      "open": true,
+      "profile": {
+        "size": 2000854698,
+        "digest": "WorkspaceCommand.browser.profile.digest"
+      },
+      "launch": "WorkspaceCommand.browser.launch",
+      "save_within_ms": 1037492808
     }
   }
 }

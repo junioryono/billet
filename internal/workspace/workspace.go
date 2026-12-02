@@ -278,7 +278,7 @@ type Workspace struct {
 	// was applied or none was sent (migration 100, #1008).
 	SecretsRefusal SecretsRefusal
 	// RequestGuarded says a destroy request is its owner's removal without discard
-	// (migration 102, #1039): carried out only once its guest, every write to its
+	// (migration 103, #1039): carried out only once its guest, every write to its
 	// checkout held, reports the checkout saved. It means something only beside
 	// Request == RequestDestroy (GuardedRemoval).
 	RequestGuarded bool
