@@ -38,6 +38,8 @@ type memKeys struct {
 	// rowTakes is how long a read of one id takes.
 	stallWidth int
 	rowTakes   time.Duration
+	// slowID is a row whose read always runs past its budget.
+	slowID string
 	// fail, when set, refuses a batch it answers an error for, at once; answered is
 	// every id a read answered.
 	fail     func(ids []string) error
@@ -91,7 +93,19 @@ func (m *memKeys) ByIDs(ctx context.Context, ids []string) ([]ApplicationKey, er
 	rowTakes := m.rowTakes
 	m.mu.Unlock()
 	if rowTakes > 0 && len(ids) == 1 {
-		time.Sleep(rowTakes)
+		select {
+		case <-time.After(rowTakes):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	m.mu.Lock()
+	slow := len(ids) == 1 && ids[0] == m.slowID
+	m.mu.Unlock()
+	if slow {
+		<-ctx.Done()
+
+		return nil, ctx.Err()
 	}
 
 	m.mu.Lock()
@@ -1036,4 +1050,90 @@ func TestAPassWhoseBatchFailedIsReadByRows(t *testing.T) {
 				"the pass done", next, p.pass.underway())
 		}
 	})
+}
+
+// A FAILED BATCH IS TRIED ONCE A TICK: 512 keys in use on a ledger refusing reads
+// of more than one are read as one batch of 256, refused, then every row of both
+// batches alone, never the second batch whole.
+func TestAFailedBatchIsTriedOnceATick(t *testing.T) {
+	t.Parallel()
+
+	r := newKeyRig(t, nil, false)
+	held := heldKeys(t, r, 512)
+	r.keys.mu.Lock()
+	r.keys.fail = func(ids []string) error {
+		if len(ids) > 1 {
+			return errors.New("canceling statement due to statement timeout")
+		}
+
+		return nil
+	}
+	r.keys.mu.Unlock()
+
+	var pass tokenPass
+	left, failed := r.srv.reconcileHeld(t.Context(), r.srv.keySource(), r.clock.Now(),
+		pass.next(r.srv.keys.ids(), r.clock.Now()), heldBatch)
+
+	r.keys.mu.Lock()
+	widths := slices.Clone(r.keys.batches)
+	r.keys.mu.Unlock()
+	wide := 0
+	for _, w := range widths {
+		if w > 1 {
+			wide++
+		}
+	}
+	if left != nil || !failed || wide != 1 || len(widths) != 1+512 || !allHold(held) {
+		t.Errorf("left %d, failed %t, %d wide reads in %d; want one wide read refused and 512 rows, all read",
+			len(left), failed, wide, len(widths))
+	}
+}
+
+// A ROW THAT RUNS LONG IN A FAILED BATCH YIELDS, as one always did: the batch is
+// refused, its rows read one at a time, and the slow one ends the tick with the
+// rows not yet read first and it behind them.
+func TestASlowRowInAFailedBatchYields(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		r := newKeyRig(t, time.Now, false)
+		heldKeys(t, r, 3)
+		r.keys.mu.Lock()
+		r.keys.fail = func(ids []string) error {
+			if len(ids) > 1 {
+				return errors.New("canceling statement due to statement timeout")
+			}
+
+			return nil
+		}
+		r.keys.mu.Unlock()
+
+		var pass tokenPass
+		ids := pass.next(r.srv.keys.ids(), time.Now())
+		r.keys.mu.Lock()
+		r.keys.slowID = ids[1]
+		r.keys.mu.Unlock()
+		left, _ := r.srv.reconcileHeld(t.Context(), r.srv.keySource(), time.Now(), ids, heldBatch)
+
+		if want := []string{ids[2], ids[1]}; !slices.Equal(left, want) {
+			t.Errorf("a slow second row left %v; want %v, the third first and the slow one behind it", left, want)
+		}
+	})
+}
+
+// A PASS BEGUN AGAIN TRIES BATCHES AGAIN: at maxCuts the pass is a new one, and the
+// rows its last batch failure set it to are forgotten.
+func TestAPassBegunAgainTriesBatchesAgain(t *testing.T) {
+	t.Parallel()
+
+	p := tokenPass{left: []string{"a"}, cuts: maxCuts, byRows: true}
+	p.next([]string{"a", "b"}, time.Unix(1, 0))
+	if p.byRows {
+		t.Error("a pass begun again at maxCuts still reads by rows")
+	}
+	q := tokenPass{left: []string{"a"}, read: map[string]bool{"a": true}, cuts: 1, byRows: true}
+	q.next([]string{"a", "b"}, time.Unix(1, 0))
+	if !q.byRows {
+		t.Error("a pass going on forgot that its batch failed")
+	}
 }

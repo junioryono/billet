@@ -142,62 +142,84 @@ func (s *Server) lookHeld(ctx context.Context, src heldSource, since time.Time, 
 // ONE READ A BATCH, never one a row (#1114): a pass costs a read for every size
 // ids in use, so its time, and the bound on ending a stream the look missed, do
 // not grow a row at a time with how many are held. A BATCH THAT FAILS IS READ A ROW
-// AT A TIME, within the tick, and the pass reads its rest a row at a time too
-// (tokenPass), as every pass was read before batches: a ledger that cannot answer
-// a batch is read as it always was, for one batch's try a pass. NOR IS A BATCH
-// TRIED WITHOUT A ROW'S READ TO SPARE after it: with less of the budget left, its
-// ids are read a row at a time, so a budget a batch would spend whole still reads
-// a row. A row that fails goes behind every other.
+// AT A TIME, within the tick, and so is everything after it, in this tick and the
+// rest of the pass (tokenPass), as every pass was read before batches: a ledger
+// that cannot answer a batch is read as it always was, for one batch's try. NOR
+// IS A BATCH TRIED WITHOUT A ROW'S READ TO SPARE after it: with less of the budget
+// left, its ids are read a row at a time. A ROW THAT RUNS PAST ITS OWN TWO SECONDS
+// YIELDS, as one always did: the tick ends with the rows not yet read first and it
+// after them, so one slow row never takes more than its own read from the rest. A
+// row the ledger refuses at once is carried behind every other.
 func (s *Server) reconcileHeld(ctx context.Context, src heldSource, now time.Time, ids []string, size int,
 ) ([]string, bool) {
 	size = max(size, 1)
 	var failed []string
 	batchFailed := false
+	// left is what the tick answers having read up to ids[next], with the row at
+	// slow, if any, behind the rest.
+	left := func(next int, slow []string) []string {
+		return append(append(append([]string(nil), ids[next:]...), slow...), failed...)
+	}
+	// row reads one id; it answers whether the tick goes on.
+	row := func(at int) bool {
+		id := ids[at]
+		standing, ranLong, err := s.readHeld(ctx, src, []string{id}, now)
+		switch {
+		case err != nil && (ranLong || ctx.Err() != nil):
+			return false
+		case err != nil:
+			failed = append(failed, id)
+		case !standing[id]:
+			src.set.end(id)
+		}
+
+		return true
+	}
+
 	for start := 0; start < len(ids); start += size {
 		if ctx.Err() != nil {
-			return append(append([]string(nil), ids[start:]...), failed...), batchFailed
+			return left(start, nil), batchFailed
 		}
 		batch := ids[start:min(start+size, len(ids))]
 
-		var standing map[string]bool
-		err := errReadByRows
-		if len(batch) == 1 || spare(ctx) {
-			standing, err = s.readHeld(ctx, src, batch, now)
+		if len(batch) > 1 && !batchFailed && spare(ctx) {
+			standing, _, err := s.readHeld(ctx, src, batch, now)
+			switch {
+			case err != nil && ctx.Err() != nil:
+				return left(start, nil), batchFailed
+			case err == nil:
+				for _, id := range batch {
+					if !standing[id] {
+						src.set.end(id)
+					}
+				}
+
+				continue
+			}
+			batchFailed = true
+			s.opts.Log.Warn("the "+src.what+"s in use could not be read together; reading them a row at a time",
+				"count", len(batch), "error", err)
 		}
-		switch {
-		case err != nil && ctx.Err() != nil:
-			return append(append([]string(nil), ids[start:]...), failed...), batchFailed
-		case err != nil && len(batch) > 1:
-			if !errors.Is(err, errReadByRows) {
-				batchFailed = true
-				s.opts.Log.Warn("the "+src.what+"s in use could not be read together; reading them a row at a "+
-					"time", "count", len(batch), "error", err)
+
+		// A ROW AT A TIME: a batch of one, a batch with no row to spare after it, or
+		// any batch once one failed.
+		for at := start; at < start+len(batch); at++ {
+			if ctx.Err() != nil {
+				return left(at, nil), batchFailed
 			}
-			for i, id := range batch {
-				row, err := s.readHeld(ctx, src, []string{id}, now)
-				switch {
-				case err != nil && ctx.Err() != nil:
-					return append(append(append([]string(nil), batch[i:]...), ids[start+len(batch):]...),
-						failed...), batchFailed
-				case err != nil:
-					failed = append(failed, id)
-				case !row[id]:
-					src.set.end(id)
+			if !row(at) {
+				if ctx.Err() != nil {
+					return left(at, nil), batchFailed
 				}
-			}
-		case err != nil:
-			failed = append(failed, batch...)
-		default:
-			for _, id := range batch {
-				if !standing[id] {
-					src.set.end(id)
-				}
+				s.opts.Log.Warn("a " + src.what + " in use took too long to read; the others go first")
+
+				return append(append(append([]string(nil), ids[at+1:]...), ids[at]), failed...), batchFailed
 			}
 		}
 	}
 
-	// A ROW THAT FAILED IS CARRIED, even when nothing else is left: the pass is done
-	// only when every id in use was read.
+	// A ROW THE LEDGER REFUSED IS CARRIED, even when nothing else is left: the pass
+	// is done only when every id in use was read.
 	if len(failed) > 0 {
 		s.opts.Log.Warn("some "+src.what+"s in use could not be read; they are read first next", "count",
 			len(failed))
@@ -208,9 +230,6 @@ func (s *Server) reconcileHeld(ctx context.Context, src heldSource, now time.Tim
 	return nil, batchFailed
 }
 
-// errReadByRows is a batch not tried, for want of a row's read to spare after it.
-var errReadByRows = errors.New("edge: a batch is read a row at a time")
-
 // spare says ctx leaves a batch's read and a row's read after it; a context with
 // no deadline always does.
 func spare(ctx context.Context) bool {
@@ -219,13 +238,17 @@ func spare(ctx context.Context) bool {
 	return !ok || time.Until(deadline) >= 2*retryCallBudget
 }
 
-// readHeld is one read of ids' rows, within retryCallBudget.
+// readHeld is one read of ids' rows, within retryCallBudget, and whether it ran
+// past that budget while ctx still stood.
 func (s *Server) readHeld(ctx context.Context, src heldSource, ids []string, now time.Time,
-) (map[string]bool, error) {
+) (map[string]bool, bool, error) {
 	read, cancel := context.WithTimeout(ctx, retryCallBudget)
 	defer cancel()
 
-	return src.standing(read, ids, now)
+	standing, err := src.standing(read, ids, now)
+	ranLong := err != nil && errors.Is(read.Err(), context.DeadlineExceeded) && ctx.Err() == nil
+
+	return standing, ranLong, err
 }
 
 // heldPhase is one held source's watch: its ended-since cursor, and its

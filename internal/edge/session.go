@@ -1613,7 +1613,9 @@ func (p *tokenPass) underway() bool { return p.left != nil }
 func (p *tokenPass) next(inflight []string, now time.Time) []string {
 	again := p.cuts >= maxCuts
 	if again {
-		p.cuts = 0
+		// BEGUN AGAIN, BATCHES TRIED AGAIN: a pass begun again is a new pass, and a
+		// ledger that refused a batch once is asked once more, at one batch's try.
+		p.cuts, p.byRows = 0, false
 	}
 	if p.left == nil || again {
 		p.began = now

@@ -2207,8 +2207,9 @@ func TestTheQueueOfEndsBoundsGrantsNotPeople(t *testing.T) {
 }
 
 // A TOKEN RECONCILIATION ITS BUDGET CUT SHORT ANSWERS WHAT IT DID NOT READ, which
-// the next pass reads first; a row that fails is carried, even alone, while the
-// others are read; one that read everything answers nothing left.
+// the next pass reads first; a row that runs long yields behind the rows not yet
+// read, and one refused is carried, even alone; one that read everything answers
+// nothing left.
 func TestATokenReconciliationCutShortKeepsWhatItDidNotRead(t *testing.T) {
 	t.Parallel()
 
@@ -2245,8 +2246,8 @@ func TestATokenReconciliationCutShortKeepsWhatItDidNotRead(t *testing.T) {
 		t.Errorf("a pass cut as its second row began left %v; want b,c", left)
 	}
 
-	// A ROW THAT RUNS PAST ITS OWN BUDGET is carried, and the others are read in the
-	// same tick: only it is left.
+	// A ROW THAT RUNS PAST ITS OWN BUDGET YIELDS, as it always did: the tick ends
+	// with the rows not yet read first and it behind them.
 	r.tokens.mu.Lock()
 	r.tokens.onByID = func(row context.Context, id string) {
 		if id == "a" {
@@ -2254,8 +2255,8 @@ func TestATokenReconciliationCutShortKeepsWhatItDidNotRead(t *testing.T) {
 		}
 	}
 	r.tokens.mu.Unlock()
-	if left := r.srv.reconcileTokens(t.Context(), r.clock.Now(), ids); strings.Join(left, ",") != "a" {
-		t.Errorf("a pass whose first row ran long left %v; want a alone, the others read", left)
+	if left := r.srv.reconcileTokens(t.Context(), r.clock.Now(), ids); strings.Join(left, ",") != "b,c,a" {
+		t.Errorf("a pass whose first row ran long left %v; want b,c,a", left)
 	}
 	// A SLOW ROW IS CARRIED EVEN ALONE: the pass is not done until it is read.
 	if left := r.srv.reconcileTokens(t.Context(), r.clock.Now(), []string{"a"}); strings.Join(left, ",") != "a" {
