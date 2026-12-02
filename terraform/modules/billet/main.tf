@@ -100,7 +100,7 @@ module "homes" {
   name                   = var.name
   vpc_id                 = local.vpc_id
   subnets                = { primary = local.subnet_id }
-  client_cidrs           = merge({ vpc = local.vpc_cidr }, { for i, c in var.homes_client_cidrs : "client-${i}" => c })
+  client_cidrs           = merge({ vpc = local.vpc_cidr }, var.homes_client_cidrs)
   control_plane_role_arn = module.fleet.node_role_arn
   kms_key_arn            = var.homes_kms_key_arn
   backup_retention_days  = var.homes_backup_retention_days

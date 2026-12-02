@@ -29,6 +29,10 @@ locals {
 
   client_role_name = "${var.name}-homes-client"
 
+  # THE KEYS AWS BACKUP USES: the file system's and the vault's, as AWS reads them back,
+  # whether a customer's or AWS's own.
+  backup_keys = var.backup ? distinct([aws_efs_file_system.homes.kms_key_id, aws_backup_vault.homes[0].kms_key_arn]) : []
+
   # ONE ROLE, NAMED ONCE: the grant goes to the role the client role trusts, its name the
   # last segment of its ARN, past any path.
   control_plane_role_name = element(split("/", var.control_plane_role_arn), length(split("/", var.control_plane_role_arn)) - 1)
@@ -149,6 +153,16 @@ resource "aws_iam_role_policy" "control_plane" {
   name   = "${var.name}-control-plane-homes"
   role   = local.control_plane_role_name
   policy = local.control_plane_policy
+
+  # THE ROLE IS IN THIS ACCOUNT, so the name its ARN ends in names it: a role's name is
+  # unique in its account whatever its path, and one in another account would grant a
+  # namesake here, or nothing.
+  lifecycle {
+    precondition {
+      condition     = split(":", var.control_plane_role_arn)[4] == local.account
+      error_message = "control_plane_role_arn must be a role in this account."
+    }
+  }
 }
 
 # A DAILY RECOVERY POINT OF EVERY OWNER'S HOME, kept backup_retention_days: an agent's
@@ -197,10 +211,9 @@ resource "aws_iam_role" "backup" {
 # WHAT AWS BACKUP NEEDS FOR THIS FILE SYSTEM AND THIS VAULT: the EFS part of AWS's
 # AWSBackupServiceRolePolicyForBackup (version 30, read 2026-12-02), scoped to the homes,
 # rather than that managed policy itself, which reaches every file system, snapshot and
-# database in the account. TWO GRANTS STAY ACCOUNT-WIDE, as AWS's own are: tagging a
-# recovery point (its ARN names no vault), and, with no customer-managed key, describing
-# a key and making a grant only for an AWS resource on one (AWS's own keys have no ARN
-# this module knows). With kms_key_arn, both name that key alone.
+# database in the account. ONE GRANT STAYS ACCOUNT-WIDE, as AWS's own is: tagging a
+# recovery point, whose ARN names no vault. The KMS grants name the file system's key and
+# the vault's, as AWS reads them back.
 resource "aws_iam_role_policy" "backup" {
   count = var.backup ? 1 : 0
 
@@ -238,13 +251,13 @@ resource "aws_iam_role_policy" "backup" {
         Sid      = "KMSDescribe"
         Effect   = "Allow"
         Action   = ["kms:DescribeKey"]
-        Resource = var.kms_key_arn != "" ? var.kms_key_arn : "*"
+        Resource = local.backup_keys
       },
       {
         Sid       = "KMSGrantsForAWSResources"
         Effect    = "Allow"
         Action    = ["kms:CreateGrant"]
-        Resource  = var.kms_key_arn != "" ? var.kms_key_arn : "*"
+        Resource  = local.backup_keys
         Condition = { Bool = { "kms:GrantIsForAWSResource" = "true" } }
       },
     ]
@@ -253,6 +266,10 @@ resource "aws_iam_role_policy" "backup" {
 
 resource "aws_backup_selection" "homes" {
   count = var.backup ? 1 : 0
+
+  # ONLY ONCE THE ROLE MAY SELECT AND BACK UP: AWS Backup refuses a selection whose role
+  # lacks its permissions, and the provider retries in the slot the policy needs.
+  depends_on = [aws_iam_role_policy.backup]
 
   name         = "${var.name}-homes"
   plan_id      = aws_backup_plan.homes[0].id

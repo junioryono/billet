@@ -179,9 +179,14 @@ variable "enable_homes" {
 }
 
 variable "homes_client_cidrs" {
-  description = "Where workspace nodes' tunnels reach the homes' mount targets from, beside the VPC's own range: a WARP or cloudflared connector's range when nodes outside AWS arrive through one."
-  type        = list(string)
-  default     = []
+  description = "Where workspace nodes' tunnels reach the homes' mount targets from, beside the VPC's own range, keyed by a name of your choosing so reordering them replaces nothing: a WARP or cloudflared connector's range when nodes outside AWS arrive through one."
+  type        = map(string)
+  default     = {}
+
+  validation {
+    condition     = !contains(keys(var.homes_client_cidrs), "vpc")
+    error_message = "homes_client_cidrs may not use the key vpc, which names the VPC's own range."
+  }
 }
 
 variable "homes_kms_key_arn" {

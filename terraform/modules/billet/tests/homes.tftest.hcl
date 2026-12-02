@@ -37,8 +37,17 @@ override_resource {
   target          = aws_efs_file_system.homes
   override_during = plan
   values = {
-    id  = "fs-0123456789abcdef0"
-    arn = "arn:aws:elasticfilesystem:us-west-2:123456789012:file-system/fs-0123456789abcdef0"
+    id         = "fs-0123456789abcdef0"
+    arn        = "arn:aws:elasticfilesystem:us-west-2:123456789012:file-system/fs-0123456789abcdef0"
+    kms_key_id = "arn:aws:kms:us-west-2:123456789012:key/efs-default"
+  }
+}
+
+override_resource {
+  target          = aws_security_group.homes
+  override_during = plan
+  values = {
+    id = "sg-0homes0000000001"
   }
 }
 
@@ -46,7 +55,8 @@ override_resource {
   target          = aws_backup_vault.homes
   override_during = plan
   values = {
-    arn = "arn:aws:backup:us-west-2:123456789012:backup-vault:billet-test-homes"
+    arn         = "arn:aws:backup:us-west-2:123456789012:backup-vault:billet-test-homes"
+    kms_key_arn = "arn:aws:kms:us-west-2:123456789012:key/backup-default"
   }
 }
 
@@ -96,6 +106,16 @@ run "nfs_reaches_the_mount_targets_from_the_named_ranges_alone" {
   assert {
     condition     = length(aws_efs_mount_target.homes) == 2 && aws_efs_mount_target.homes["a"].subnet_id == "subnet-0aaa" && aws_efs_mount_target.homes["b"].subnet_id == "subnet-0bbb"
     error_message = "a mount target must be made in each subnet named, by its key"
+  }
+
+  # EVERY TARGET BEHIND THE HOMES' OWN GROUP, AND EVERY NFS RULE IN IT.
+  assert {
+    condition = alltrue([
+      for mt in aws_efs_mount_target.homes : mt.security_groups == toset(["sg-0homes0000000001"])
+      ]) && alltrue([
+      for r in aws_vpc_security_group_ingress_rule.homes_nfs : r.security_group_id == "sg-0homes0000000001"
+    ])
+    error_message = "every mount target must sit behind the homes' security group, and every NFS rule be in it"
   }
 
   assert {
@@ -219,11 +239,11 @@ run "backups_are_daily_and_kept_as_long_as_asked" {
         { Sid = "HomesVault", Effect = "Allow", Action = ["backup:DescribeBackupVault", "backup:CopyIntoBackupVault"], Resource = "arn:aws:backup:us-west-2:123456789012:backup-vault:billet-test-homes" },
         { Sid = "HomesRecoveryPoints", Effect = "Allow", Action = ["backup:TagResource"], Resource = "arn:aws:backup:us-west-2:123456789012:recovery-point:*", Condition = { StringEquals = { "aws:PrincipalAccount" = "$${aws:ResourceAccount}" } } },
         { Sid = "ResourceDiscovery", Effect = "Allow", Action = ["tag:GetResources"], Resource = "*" },
-        { Sid = "KMSDescribe", Effect = "Allow", Action = ["kms:DescribeKey"], Resource = "*" },
-        { Sid = "KMSGrantsForAWSResources", Effect = "Allow", Action = ["kms:CreateGrant"], Resource = "*", Condition = { Bool = { "kms:GrantIsForAWSResource" = "true" } } },
+        { Sid = "KMSDescribe", Effect = "Allow", Action = ["kms:DescribeKey"], Resource = ["arn:aws:kms:us-west-2:123456789012:key/efs-default", "arn:aws:kms:us-west-2:123456789012:key/backup-default"] },
+        { Sid = "KMSGrantsForAWSResources", Effect = "Allow", Action = ["kms:CreateGrant"], Resource = ["arn:aws:kms:us-west-2:123456789012:key/efs-default", "arn:aws:kms:us-west-2:123456789012:key/backup-default"], Condition = { Bool = { "kms:GrantIsForAWSResource" = "true" } } },
       ]
     }
-    error_message = "the backup role's policy must be the homes' file system and vault, and AWS's account-wide grants"
+    error_message = "the backup role's policy must be the homes' file system, vault and their keys, and the recovery points' tag"
   }
 }
 
@@ -261,8 +281,52 @@ run "a_customer_key_narrows_the_backup_roles_kms" {
       for s in jsondecode(aws_iam_role_policy.backup[0].policy).Statement : s if startswith(s.Sid, "KMS")
       ]) == 2 && alltrue([
       for s in jsondecode(aws_iam_role_policy.backup[0].policy).Statement :
-      s.Resource == "arn:aws:kms:us-west-2:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab" if startswith(s.Sid, "KMS")
+      s.Resource == ["arn:aws:kms:us-west-2:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab"] if startswith(s.Sid, "KMS")
     ])
     error_message = "with kms_key_arn, the backup role's KMS grants must name that key alone"
   }
+}
+
+# A CONTROL PLANE ROLE IN ANOTHER ACCOUNT IS REFUSED: its name would grant a namesake here.
+run "a_control_plane_role_in_another_account_is_refused" {
+  command = plan
+
+  module {
+    source = "./modules/homes-efs"
+  }
+
+  variables {
+    control_plane_role_arn = "arn:aws:iam::210987654321:role/billet-test-node"
+  }
+
+  expect_failures = [aws_iam_role_policy.control_plane]
+}
+
+# TWO KEYS FOR ONE SUBNET, OR ONE RANGE TWICE, ARE REFUSED.
+run "a_subnet_named_twice_is_refused" {
+  command = plan
+
+  module {
+    source = "./modules/homes-efs"
+  }
+
+  variables {
+    subnets = { a = "subnet-0aaa", again = "subnet-0aaa" }
+  }
+
+  expect_failures = [var.subnets]
+}
+
+run "a_range_named_twice_is_refused" {
+  command = plan
+
+  module {
+    source = "./modules/homes-efs"
+  }
+
+  variables {
+    client_cidrs = { vpc = "10.2.0.0/16", again = "10.2.0.0/16" }
+  }
+
+  expect_failures = [var.client_cidrs]
 }

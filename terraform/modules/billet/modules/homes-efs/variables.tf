@@ -19,8 +19,8 @@ variable "subnets" {
   type        = map(string)
 
   validation {
-    condition     = length(var.subnets) > 0
-    error_message = "subnets must name at least one subnet."
+    condition     = length(var.subnets) > 0 && length(distinct(values(var.subnets))) == length(var.subnets)
+    error_message = "subnets must name at least one subnet, each once: EFS takes one mount target a zone."
   }
 }
 
@@ -29,10 +29,10 @@ variable "client_cidrs" {
   type        = map(string)
 
   validation {
-    condition = length(var.client_cidrs) > 0 && alltrue([
+    condition = length(var.client_cidrs) > 0 && length(distinct(values(var.client_cidrs))) == length(var.client_cidrs) && alltrue([
       for c in values(var.client_cidrs) : can(cidrnetmask(c)) && c != "0.0.0.0/0"
     ])
-    error_message = "client_cidrs must name at least one IPv4 CIDR, and never 0.0.0.0/0."
+    error_message = "client_cidrs must name at least one IPv4 CIDR, each once, and never 0.0.0.0/0."
   }
 }
 

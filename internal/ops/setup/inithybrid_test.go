@@ -899,6 +899,25 @@ func TestInitHybridHomesRefusesOutputsWithoutTheHomes(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// WELL-FORMED, AND ANOTHER ROOT'S: a region or an account other than the one bound.
+	for name, wrong := range map[string]string{
+		"another region":  strings.Replace(withHomes, `"homes_region": {"value": "us-west-2"}`, `"homes_region": {"value": "us-east-1"}`, 1),
+		"another account": strings.Replace(withHomes, "arn:aws:iam::123456789012:role/", "arn:aws:iam::210987654321:role/", 1),
+	} {
+		if err := os.WriteFile(outputs, []byte(wrong), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := runInitHybrid(t, append(hybridArgs(out, cfg), "--homes", "efs", "--terraform-output",
+			outputs)...); err == nil {
+			t.Errorf("%s: homes outputs that contradict the root were taken", name)
+		}
+	}
+
+	if err := os.WriteFile(outputs, []byte(withHomes), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
 	if _, err := runInitHybrid(t, append(hybridArgs(out, cfg), "--homes", "efs", "--terraform-output", outputs)...); err != nil {
 		t.Fatalf("outputs carrying the homes: %v", err)
 	}

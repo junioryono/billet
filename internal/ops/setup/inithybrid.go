@@ -249,6 +249,16 @@ func cmdInitHybrid(ctx context.Context, env cli.Env, args []string) error {
 			if _, err := initconfig.HomesBlock(config.HomesEFS, &e); err != nil {
 				return fmt.Errorf("--terraform-output: the homes' outputs are not ones billet accepts: %w", err)
 			}
+
+			// THIS ROOT'S HOMES: in its region and its account, which the outputs just bound.
+			if e.Region != f.Region {
+				return fmt.Errorf("--terraform-output: the homes are in %s and this root is in %s", e.Region, f.Region)
+			}
+
+			if fields := strings.SplitN(e.ClientRoleARN, ":", 6); len(fields) != 6 || fields[4] != f.AccountID {
+				return fmt.Errorf("--terraform-output: the homes' client role %s is not in this root's account %s",
+					e.ClientRoleARN, f.AccountID)
+			}
 		}
 
 		facts = &f
