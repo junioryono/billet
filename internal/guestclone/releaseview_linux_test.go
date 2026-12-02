@@ -3,6 +3,7 @@
 package guestclone
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -41,7 +42,13 @@ func TestAViewMountedIsLetGoOf(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	t.Cleanup(func() { _ = unix.Unmount(dir, unix.MNT_DETACH) })
+	t.Cleanup(func() {
+		// ALREADY UNMOUNTED by the release under test, which is what it proves; anything left
+		// is detached.
+		if err := unix.Unmount(dir, unix.MNT_DETACH); err != nil && !errors.Is(err, unix.EINVAL) {
+			t.Errorf("detach the view: %v", err)
+		}
+	})
 
 	if err := ReleaseView(dir); err != nil {
 		t.Fatalf("ReleaseView of a mounted view = %v", err)

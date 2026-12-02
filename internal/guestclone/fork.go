@@ -260,7 +260,7 @@ func (r runner) promised(ctx context.Context, dir string) (bool, error) {
 	if err != nil {
 		// git config's own answer for a key it does not hold is no promisor.
 		if exitCode(err) == 1 {
-			return false, nil //nolint:nilerr // exit 1 is git config's answer that no key matched
+			return false, nil
 		}
 
 		return false, err
