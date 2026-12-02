@@ -25,9 +25,10 @@
 // for itself: write a successor's controller claim, so the controller holding
 // the ledger has its next write refused as a replaced one's is.
 //
-// NOTHING OUTSIDE A TEST IMPORTS IT (boundary in ledgertest_test.go). The
-// PostgreSQL ledgers tests open are untouched: a schema there is a server's, not
-// a file to copy.
+// PostgresDSN does the same for a PostgreSQL ledger: a database of the test's
+// own, copied by the server from a template this binary migrated once (#1241).
+//
+// NOTHING OUTSIDE A TEST IMPORTS IT (boundary in ledgertest_test.go).
 package ledgertest
 
 import (
