@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/junioryono/billet/internal/alloc"
+	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/nodeplane"
 	"github.com/junioryono/billet/internal/workspace"
@@ -720,6 +721,12 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 		return c.resumeAnswerLost(ctx, ws, cmp)
 	}
 
+	// A RESUMED START IS JUDGED FIRST, before anything else can end it: one a host took is
+	// held while its process cannot be told, never stopped through that process.
+	if ended, err := c.resumeOnlyWhereTold(ctx, ws, cmp); ended || err != nil {
+		return err
+	}
+
 	// THE WORKSPACE'S OWN NETWORK, on every VMM it runs in, and only while the
 	// configuration still allows it. One recorded with none (a row from before migration
 	// 89) is never started: its egress would be no list.
@@ -796,6 +803,13 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 		return nil
 	}
 
+	// THE PROCESS READ NOW DECIDES THE START, as it decides what the start carries: one that
+	// went older since the check above holds the start for the next pass to judge, before
+	// anything is minted for it.
+	if ws.ConversationResumed && ws.State == workspace.StateCreating && target.Wire < ResumeWire {
+		return nil
+	}
+
 	deliveries, ready := c.startToken(ctx, ws, cmp, target)
 	if !ready {
 		return nil
@@ -805,6 +819,13 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 	// goes with it, the empty set when the start goes ahead without one, and the start
 	// waits when the set cannot be made now.
 	proved := deliveries.Has(nodeapi.DeliveryRepositoryToken)
+
+	// A RESUMED CONVERSATION IS NEVER CONTINUED BESIDE NOTHING OF ITS REPOSITORY: a create
+	// that resumes one is cloned only beside a token, so one GitHub refused its owner is
+	// ended, saying why.
+	if ws.ConversationResumed && ws.State == workspace.StateCreating && !proved {
+		return c.resumeWithoutClone(ctx, ws, cmp)
+	}
 
 	secrets, ready := c.secretsDelivery(ctx, ws, target, c.tokensOf(cmp.ID), proved)
 	if !ready {
@@ -847,6 +868,14 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 		body.Name = ws.Name
 	}
 
+	// ITS CONVERSATION (#1037), beside its name, which the node requires with it: begun
+	// under billet's id, or resumed, by a launch or a fork, whose guest starts its agent. A
+	// suspended workspace's resume restores the agent it ran, and is told nothing of it.
+	if target.Wire >= nodeapi.VersionHomes && ws.Conversation != "" && ws.Name != "" &&
+		kind != nodeapi.CommandWorkspaceResume {
+		body.AgentConversation, body.AgentResume = ws.Conversation, ws.ConversationResumed
+	}
+
 	// A CREATE'S CLONE (#1150), asked only of a process that carries one and only beside a
 	// token, which proves the repository is the one the workspace was created for; the
 	// fork's copy is its view's. Why none is asked is recorded once the start is proved,
@@ -860,13 +889,42 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 		body.Clone, noClone = cloneFor(ws, target, proved)
 	}
 
-	res, started, err := c.Start(ctx, cmp, kind, body)
+	// A RESUMED CREATE GOES ONLY TO A PROCESS AT ResumeWire, read again at its dispatch: one
+	// that registered older since the check above takes nothing.
+	minWire := 0
+	if ws.ConversationResumed && ws.State == workspace.StateCreating {
+		minWire = ResumeWire
+	}
+
+	res, started, err := c.StartAt(ctx, cmp, kind, body, minWire)
 	if err != nil || !started {
 		return err
 	}
 
 	c.startedWithToken(ctx, ws, cmp, deliveries, res)
 	c.startedWithHome(cmp, deliveries, homeMade, target.Incarnation)
+
+	// ITS CONVERSATION IS IN ITS OWNER'S HOME (#1037): a launch or fork the node accepted
+	// carried the home beside the conversation, and the node attaches the home before it
+	// starts anything or refuses the start. A suspended workspace's resume proves nothing
+	// of where its agent began. Recorded though the pass ends; one not recorded leaves the
+	// conversation unresumable, the safe side, and said as never proved.
+	//
+	// ONLY FROM A START NO HOST WAS HANDED BEFORE: one asked again after a lost answer may
+	// find a VMM its first send started, whose guest read that send's metadata, which may
+	// have named no home.
+	if backend := c.homeBackend(deliveries); backend != "" && ws.ConversationHome == "" && firstSend &&
+		body.AgentConversation != "" && kind != nodeapi.CommandWorkspaceResume {
+		recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unattemptedRecordBudget)
+		err := c.alloc.SetConversationHome(recordCtx, ws.ID, backend)
+
+		cancel()
+
+		if err != nil {
+			c.log.Warn("could not record that a workspace's conversation is in its owner's home; it cannot be "+
+				"resumed elsewhere", "workspace", ws.ID, "error", err)
+		}
+	}
 
 	if noClone != "" && firstSend {
 		// RECORDED THOUGH THE PASS ENDS, as a start nothing acted on is: the start is proved.
@@ -887,6 +945,104 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 	}
 
 	return c.alloc.FinishStart(ctx, ws.ID, current.Epoch, cmp.ID)
+}
+
+// homeBackend is the home deliveries carry, as a conversation's proof names it, empty for
+// none. A CephFS home's key names its volume and not its group, so it is named by the
+// homes this controller made it from, on the volume the key names, and by its backend
+// alone, which never resumes, on any other.
+func (c *Controller) homeBackend(deliveries nodeapi.WorkspaceDeliveries) string {
+	for _, d := range deliveries {
+		if d.Kind != nodeapi.DeliveryHome || d.Home == nil {
+			continue
+		}
+
+		switch h := homesOf(c.cfg); {
+		case d.Home.EFS != nil:
+			return HomeIdentity(d.Home.Backend, d.Home.EFS.Region, d.Home.EFS.FileSystem)
+		case d.Home.Ceph != nil && h != nil && h.Backend == config.HomesCephFS && h.CephFS != nil &&
+			d.Home.Ceph.FS == h.CephFS.FS:
+			return configuredHome(h)
+		default:
+			return HomeIdentity(d.Home.Backend, "", "")
+		}
+	}
+
+	return ""
+}
+
+// resumeOnlyWhereTold holds back a create that resumes a conversation from a start that
+// cannot resume it (#1037): one in a home other than the one the conversation is kept in,
+// since the deployment's homes changed since the create, or through a process older than
+// ResumeWire, which starts its agent on a conversation of its own or clones it no
+// checkout. A start no host was handed is ended, saying why, before anything is fetched
+// or minted for it. One a host already took is held, never stopped: its process may be
+// one that replaced the one it went to and cannot revoke a home key the start was given,
+// or its home may be one this controller no longer knows how to let go of. It is held
+// until a process that can be told registers and the deployment gives that home again. A
+// suspended workspace's resume restores an agent already running, and is asked nothing
+// here.
+func (c *Controller) resumeOnlyWhereTold(ctx context.Context, ws workspace.Workspace, cmp workspace.Compute) (
+	bool, error,
+) {
+	if !ws.ConversationResumed || ws.State != workspace.StateCreating {
+		return false, nil
+	}
+
+	// THE HOME ITS CONVERSATION IS KEPT IN, which the deployment may give no more since the
+	// create: a start that would mount another, or none, never resumes it.
+	var why error
+
+	// NONE NEEDED MATCHES NONE GIVEN NEVER: a resume names its home.
+	if have := configuredHome(homesOf(c.cfg)); ws.ResumeHome == "" || have != ws.ResumeHome {
+		why = fmt.Errorf("workspace %s resumes a conversation kept in a %s home, and this deployment now gives its "+
+			"workspaces %s", ws.ID, homeKind(ws.ResumeHome), homesGiven(homesOf(c.cfg)))
+
+		c.log.Warn("a resumed start's home is not the deployment's", "workspace", ws.ID, "needs", ws.ResumeHome,
+			"gives", configuredHome(homesOf(c.cfg)))
+	}
+
+	if why == nil {
+		target, ok := c.wire.WorkspaceTargetOf(cmp.Node)
+
+		// A HOST WITH NO PROCESS REGISTERED holds the start, taken or not, since nothing else
+		// may end it meanwhile (a narrowed network would end it for good while it cannot be
+		// sent), and the next process to register is judged when it does.
+		if !ok {
+			return true, nil
+		}
+
+		if target.Wire >= ResumeWire {
+			return false, nil
+		}
+
+		// THE OWNER IS TOLD WHY, never which host: the host is the log's.
+		why = fmt.Errorf("workspace %s resumes a conversation, and its host speaks wire %d, older than %d, so its "+
+			"agent could not be told to resume it beside a clone of its branch", ws.ID, target.Wire, ResumeWire)
+	}
+
+	if cmp.Phase == workspace.PhasePlaced {
+		return true, c.endStart(ctx, cmp, why)
+	}
+
+	// SAID ONCE A COMPUTE, not at every pass it stays held.
+	if !c.heldResumes[cmp.ID] {
+		c.heldResumes[cmp.ID] = true
+
+		c.log.Warn("a start that resumes a conversation, already handed to its host, is held, never stopped "+
+			"through a process or a home that cannot settle it", "compute", cmp.ID, "node", cmp.Node, "reason", why)
+	}
+
+	return true, nil
+}
+
+// resumeWithoutClone ends a resumed create's start that would carry no clone, since GitHub
+// gave its owner no repository token (#1037): refused while no host was handed it, and
+// stopped once one was, through a process resumeOnlyWhereTold has just read at
+// ResumeWire, which can let go of what it was given.
+func (c *Controller) resumeWithoutClone(ctx context.Context, ws workspace.Workspace, cmp workspace.Compute) error {
+	return c.endStart(ctx, cmp, fmt.Errorf("workspace %s resumes a conversation, and GitHub gave its owner no "+
+		"token for its repository, so its checkout could not be cloned for the conversation to go on in", ws.ID))
 }
 
 // endStart ends a start that must not go ahead (a workspace whose recorded network the

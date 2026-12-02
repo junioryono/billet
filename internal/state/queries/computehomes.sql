@@ -1,4 +1,4 @@
--- A workspace compute's CephFS home key, owed its revocation (migration 109, #1157,
+-- A workspace compute's CephFS home key, owed its revocation (migration 110, #1157,
 -- #1214): written before the control plane authorizes the key, and revoked only once
 -- the compute is proved gone.
 

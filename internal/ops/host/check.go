@@ -25,7 +25,6 @@ import (
 	"github.com/junioryono/billet/internal/hostauthority"
 	"github.com/junioryono/billet/internal/sealing"
 	"github.com/junioryono/billet/internal/state"
-	"github.com/junioryono/billet/internal/version"
 	"github.com/junioryono/billet/internal/wirecert"
 )
 
@@ -122,8 +121,10 @@ func Check(ctx context.Context, env cli.Env, args []string) error {
 			"ec2:TerminateInstances stays advisory")
 	maintenanceProbe := fs.Bool("maintenance-probe", false,
 		"this run is the host-upgrade transaction's quiescent probe: open the ledger "+
-			"through the maintenance fence and skip the App verification and every AWS call "+
-			"(local and cluster checks still run)")
+			"through the maintenance fence, skip the App verification and the network probes "+
+			"(what the check opens to run, an App key held in SSM included, is still reached), "+
+			"and do not compare the installed manifest's record, which billet host-upgrade writes "+
+			"only once it commits (local and cluster checks still run)")
 	if err := cli.Parse(fs, args); err != nil {
 		return err
 	}
@@ -158,7 +159,10 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 		reportNeedrestart(ctx, env.Stdout, "/")
 	}
 
-	reportInstalledProvenance(env.Stdout, version.Version())
+	// THE FLAG ALONE, not BILLET_MAINTENANCE: an operator who exported that would
+	// lose a real mismatch, and every billet that reads this lists the flag, which
+	// the Ansible role passes to any that does.
+	reportInstalledProvenance(env.Stdout, checkRelease(), opts.maintenanceProbe)
 
 	if runtime.GOOS == "linux" && cfg.Node != nil {
 		reportLockDir(env.Stdout, cfg.Node.LockDir, checkUnitProperties(ctx))

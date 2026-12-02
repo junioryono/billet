@@ -164,6 +164,10 @@ type Controller struct {
 	homeStartSpent time.Duration
 	homeRenewSpent time.Duration
 	startHomes     map[string]startHomeMade
+	// heldResumes are the starts resuming a conversation a host took and that are held,
+	// for a process that cannot be told or a home the deployment no longer gives, each
+	// said once (#1037).
+	heldResumes    map[string]bool
 	startHomeRetry map[string]startRetry
 	// homeRevokeSpent is the wall-clock time this pass has spent revoking keys owed their
 	// revocation, and homeRevokeRetry when each that failed is asked again (homes.go).
@@ -244,6 +248,7 @@ func New(a *alloc.Allocator, wire Wire, cfg *config.WorkspacesConfig, deployment
 		tokens:          map[string]*computeTokens{},
 		homesState:      map[string]*computeHome{},
 		startHomes:      map[string]startHomeMade{},
+		heldResumes:     map[string]bool{},
 		startHomeRetry:  map[string]startRetry{},
 		homeRevokeRetry: map[string]startRetry{},
 		cloneAsked:      map[string]time.Time{}, cloneUnanswered: map[string]int{},
@@ -280,6 +285,191 @@ type CreateRequest struct {
 	// Ref is the ref the workspace's checkout is cloned at (#1150): a branch, a tag or a
 	// whole commit, empty for the repository's default branch.
 	Ref string
+
+	// Resume is a conversation, by its id, that the new workspace's agent resumes rather
+	// than beginning a new one (#1037): one of the asker's own, which none of their open
+	// workspaces may still hold. Its repository and, unless Ref names one, its ref are the
+	// newest of their workspaces that held it; Repository, when given, must be the same.
+	Resume string
+
+	// resumeHome is the home the resumed conversation is kept in, which the create needs.
+	resumeHome string
+
+	// resumedRepository and resumedOrganisation are GitHub's ids for the repository and the
+	// organisation the resumed conversation's workspace was of, which the new proof must
+	// name again: a name renamed and given to another is not the conversation's.
+	resumedRepository, resumedOrganisation int64
+}
+
+// ErrConversationUnknown is a create that resumes a conversation none of the asker's
+// workspaces recorded: one billet never started an agent on may be held by a workspace
+// from before it recorded them, which nothing could tell.
+var ErrConversationUnknown = errors.New("none of your workspaces held that conversation")
+
+// ErrConversationNotKept is a create that resumes a conversation no workspace of its
+// owner's proved it kept in their home: one kept on a workspace's own disk ended with it.
+var ErrConversationNotKept = errors.New("this conversation was never proved kept in your home, " +
+	"so it may have been on its workspace's own disk, which ended with it")
+
+// ErrConversationElsewhere is a create that resumes a conversation kept in a home the
+// deployment no longer gives its workspaces: another home holds no such conversation.
+var ErrConversationElsewhere = errors.New("this conversation is kept in a home this deployment " +
+	"no longer gives its workspaces")
+
+// homesGiven says what homes a deployment gives its workspaces, in words.
+func homesGiven(h *config.HomesConfig) string {
+	if h == nil {
+		return "none"
+	}
+
+	return h.Backend + " homes"
+}
+
+// homeKind is a home's backend, all an owner is told of it: its file system and region
+// are the deployment's.
+func homeKind(identity string) string {
+	kind, _, _ := strings.Cut(identity, ":")
+
+	return kind
+}
+
+// HomeIdentity is a home as a conversation's proof names it (#1037): its backend and where
+// its control plane keeps owners' homes, for EFS the region and file system (where is the
+// region, name the file system's id), and for CephFS the volume and its group (where is
+// empty, name `<fs>/<group>`), as server.workspaces.homes names them (#1157). A CephFS home
+// is not named by its cluster's fsid, which is the cluster's answer and not the config's.
+// Named nowhere, it is its backend alone, which no configured home names, so a
+// conversation recorded so is never resumed.
+func HomeIdentity(backend, where, name string) string {
+	switch {
+	case backend == config.HomesEFS:
+		return config.HomesEFS + ":" + where + "/" + name
+	case backend == config.HomesCephFS && name != "":
+		return config.HomesCephFS + ":" + name
+	default:
+		return backend
+	}
+}
+
+// homesOf is the homes cfg gives, none for a controller with no workspaces
+// configuration, which settles what is outstanding and starts nothing.
+func homesOf(cfg *config.WorkspacesConfig) *config.HomesConfig {
+	if cfg == nil {
+		return nil
+	}
+
+	return cfg.Homes
+}
+
+// configuredHome is the home the deployment gives its workspaces now, empty for none.
+func configuredHome(h *config.HomesConfig) string {
+	switch {
+	case h == nil:
+		return ""
+	case h.Backend == config.HomesEFS && h.EFS != nil:
+		return HomeIdentity(h.Backend, h.EFS.Region, h.EFS.FileSystemID)
+	case h.Backend == config.HomesCephFS && h.CephFS != nil:
+		return HomeIdentity(h.Backend, "", h.CephFS.FS+"/"+h.CephFS.Group)
+	default:
+		return HomeIdentity(h.Backend, "", "")
+	}
+}
+
+// ResumeWire is the oldest node wire a create resuming a conversation is started on: its
+// agent is told to resume it from VersionHomes, and its checkout cloned on the branch the
+// conversation was on from VersionWorkspaceClone, without which it would resume beside
+// nothing of its repository.
+const ResumeWire = max(nodeapi.VersionHomes, nodeapi.VersionWorkspaceClone)
+
+// resumeWire is the oldest node wire a create may be placed on for what it resumes:
+// nothing beyond the usual for a create that resumes no conversation.
+func resumeWire(resume string) int {
+	if resume == "" {
+		return 0
+	}
+
+	return ResumeWire
+}
+
+// ErrResumeNeedsRef is a create that resumes a conversation whose workspace's guest
+// claimed no branch, naming no ref of its own.
+var ErrResumeNeedsRef = errors.New("no checkout branch was recorded for the conversation's workspace")
+
+// resumeFrom fills req's repository, organisation and ref from the newest of the
+// asker's workspaces that held req.Resume (#1037). Only the asker's, by GitHub's id for
+// them: another person's conversation is one none of theirs held. A conversation is
+// keyed by the checkout's path, which is its repository's, so it resumes only there; the
+// branch is its guest's claim, used only where the asker names no ref.
+func (c *Requests) resumeFrom(ctx context.Context, req *CreateRequest) error {
+	if err := workspace.CheckConversation(req.Resume); err != nil {
+		return fmt.Errorf("%w: %w", alloc.ErrWorkspaceRefused, err)
+	}
+
+	if req.OwnerID <= 0 {
+		return fmt.Errorf("%w: a conversation is resumed only by the person whose it is, and this create "+
+			"names nobody by GitHub's id", alloc.ErrWorkspaceRefused)
+	}
+
+	latest, kept, err := c.alloc.ConversationHolders(ctx, req.OwnerID, req.Resume)
+	if err != nil {
+		return err
+	}
+
+	if latest == nil {
+		return fmt.Errorf("%w: %w", alloc.ErrWorkspaceRefused, ErrConversationUnknown)
+	}
+
+	// THE NEWEST HOLDER MAY STILL RUN AN AGENT ON IT: refused before GitHub is asked.
+	if latest.HoldsConversation() {
+		return fmt.Errorf("%w: %w: workspace %s (%s) is %s; remove it first", alloc.ErrWorkspaceRefused,
+			alloc.ErrConversationHeld, latest.Name, latest.ID, latest.State)
+	}
+
+	// THE NEWEST THAT PROVED IT KEPT THE CONVERSATION IN THE HOME decides: one that never
+	// did (a resume ended before its start, or a workspace with no home, whose turns were
+	// on its own disk and ended with it) leaves the home's conversation as the one before
+	// it kept it, which is what an agent resumes. And only while the deployment's homes
+	// are that backend still: another backend's home is another home.
+	switch {
+	case kept == nil:
+		return fmt.Errorf("%w: %w (workspace %s)", alloc.ErrWorkspaceRefused, ErrConversationNotKept, latest.Name)
+	case configuredHome(homesOf(c.cfg)) != kept.ConversationHome:
+		return fmt.Errorf("%w: %w (it is kept in a %s home, and this deployment gives its workspaces %s)",
+			alloc.ErrWorkspaceRefused, ErrConversationElsewhere, homeKind(kept.ConversationHome),
+			homesGiven(homesOf(c.cfg)))
+	}
+
+	newest := kept
+	req.resumeHome = kept.ConversationHome
+
+	req.resumedRepository, req.resumedOrganisation = newest.RepositoryID, newest.OrganisationID
+
+	switch {
+	case req.Repository == "":
+		req.Repository = newest.Repository
+	case !strings.EqualFold(req.Repository, newest.Repository):
+		return fmt.Errorf("%w: the conversation was held in %s, and a conversation resumes only in its own "+
+			"repository's checkout", alloc.ErrWorkspaceRefused, newest.Repository)
+	}
+
+	if req.Organisation == "" {
+		req.Organisation = newest.Organisation
+	}
+
+	// THE BRANCH THE CONVERSATION WAS LAST ON is its newest holder's own claim, and only
+	// that: one that claimed none (a detached checkout, a read that did not answer, a resume
+	// ended before it ran) may have moved it, so an older holder's claim is never taken for
+	// it, and the person names the ref.
+	if req.Ref == "" {
+		if latest.CheckoutBranch == "" {
+			return fmt.Errorf("%w: %w (workspace %s); give --ref to resume the conversation", alloc.ErrWorkspaceRefused,
+				ErrResumeNeedsRef, latest.Name)
+		}
+
+		req.Ref = latest.CheckoutBranch
+	}
+
+	return nil
 }
 
 // configuredNetwork is server.workspaces.network as a workspace's: the most any
@@ -363,6 +553,14 @@ func (c *Requests) Create(ctx context.Context, req CreateRequest) (workspace.Wor
 		return workspace.Workspace{}, fmt.Errorf("%w: %w", alloc.ErrWorkspaceRefused, ErrNoWriteProof)
 	}
 
+	// A RESUMED CONVERSATION'S REPOSITORY AND REF FIRST, from the ledger alone, so what
+	// is proved below is the repository the conversation is resumed in.
+	if req.Resume != "" {
+		if err := c.resumeFrom(ctx, &req); err != nil {
+			return workspace.Workspace{}, err
+		}
+	}
+
 	// THE SHAPE FIRST, so a request GitHub could not name is refused before GitHub is
 	// asked about it, and so is a network the configuration does not allow.
 	if err := workspace.CheckOwner(req.Owner, req.Organisation, req.Repository); err != nil {
@@ -392,6 +590,15 @@ func (c *Requests) Create(ctx context.Context, req CreateRequest) (workspace.Wor
 		return workspace.Workspace{}, fmt.Errorf("%w: %w", alloc.ErrWorkspaceRefused, ErrNotTheOwner)
 	}
 
+	// A RESUMED CONVERSATION'S REPOSITORY IS THE ONE IT WAS HELD IN, by GitHub's ids, not
+	// only its name: a repository renamed and its name given to another has another
+	// checkout's history.
+	if req.Resume != "" && (proved.Repository != req.resumedRepository ||
+		proved.Organisation != req.resumedOrganisation) {
+		return workspace.Workspace{}, fmt.Errorf("%w: %s is not the repository the conversation was held in, "+
+			"by GitHub's ids", alloc.ErrWorkspaceRefused, req.Repository)
+	}
+
 	// THE GOLDEN IS CHOSEN, OR THE ONE NAMED IS READ, ONLY ONCE THE OWNER IS PROVED,
 	// and only among the proved repository's: what goldens another repository has
 	// is told to nobody, whatever id a request names.
@@ -409,6 +616,8 @@ func (c *Requests) Create(ctx context.Context, req CreateRequest) (workspace.Wor
 		Owner: req.Owner, Organisation: req.Organisation, OwnerID: proved.User, OrganisationID: proved.Organisation,
 		Repository: req.Repository, RepositoryID: proved.Repository, Name: req.Name, GoldenID: req.GoldenID,
 		CreatedBy: req.By, MaxPerOwner: c.cfg.MaxPerOwner, Network: network, Ref: req.Ref,
+		Conversation: req.Resume, ConversationResumed: req.Resume != "", MinWire: resumeWire(req.Resume),
+		ResumeHome: req.resumeHome,
 	})
 
 	return ws, err

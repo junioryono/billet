@@ -10,6 +10,7 @@
 package workspace
 
 import (
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"regexp"
@@ -291,6 +292,29 @@ type Workspace struct {
 	// RemovalRefusal is why the last guarded removal was refused when it was carried out,
 	// empty when none was, or a removal was recorded since.
 	RemovalRefusal RemovalRefusal
+	// Conversation is the conversation billet asked its agent to start on (migration 109,
+	// #1037): a lower-case UUID billet made, begun under that id, or, where
+	// ConversationResumed, one of its owner's earlier workspaces held, resumed. It is what
+	// billet asked, never a proof the agent did it; empty for a workspace from before.
+	Conversation        string
+	ConversationResumed bool
+	// CheckoutBranch is the branch its guest last said its checkout was on, read at a
+	// removal: THE GUEST'S CLAIM, held to the ref grammar, empty for none claimed. It is
+	// only ever the default ref of a create that resumes Conversation.
+	CheckoutBranch string
+	// ConversationHome is its owner's home that a launch or fork of it, accepted by its
+	// node, carried beside Conversation (HomeIdentity), so its agent kept the conversation
+	// there, not on its own disk (#1037): the proof a later create may resume it once it
+	// is removed. Empty is never proved. ResumeHome is the home a create that resumes a
+	// conversation needs, its source's proof, which its start is held to.
+	ConversationHome string
+	ResumeHome       string
+}
+
+// HoldsConversation reports whether the workspace may still have an agent on its
+// conversation: every state but the two whose computes are all proved gone (#1037).
+func (ws *Workspace) HoldsConversation() bool {
+	return ws.Conversation != "" && !ws.State.Terminal()
 }
 
 // GuardedRemoval reports whether the workspace carries its owner's removal without
@@ -639,6 +663,33 @@ func CheckName(name string) error {
 	}
 
 	return nil
+}
+
+// conversationRule is a conversation's id as the agent prints one and billet makes one:
+// a UUID in lower case.
+var conversationRule = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+// CheckConversation refuses a conversation's id that is not a lower-case UUID.
+func CheckConversation(id string) error {
+	if !conversationRule.MatchString(id) {
+		return fmt.Errorf("workspace: a conversation is named by its id, a UUID in lower case, and %q is not",
+			bounded(id))
+	}
+
+	return nil
+}
+
+// NewConversation is a new conversation's id: a random (version 4) UUID in lower case.
+func NewConversation() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("workspace: make a conversation's id: %w", err)
+	}
+
+	b[6] = b[6]&0x0f | 0x40
+	b[8] = b[8]&0x3f | 0x80
+
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
 }
 
 // CheckOwner refuses an owner, organisation and repository that GitHub could not

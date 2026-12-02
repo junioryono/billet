@@ -1,6 +1,6 @@
--- migration 109: workspace compute homes
+-- migration 110: workspace compute homes
 --
--- The twin of internal/state/migrations/0109_workspace_compute_homes.sql; the reasoning is there.
+-- The twin of internal/state/migrations/0110_workspace_compute_homes.sql; the reasoning is there.
 --
 -- Everything between the markers below is PUBLISHED BYTES; the prose is not.
 -- Reformat one tab and every ledger that applied this migration refuses to open.

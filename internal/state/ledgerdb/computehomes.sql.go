@@ -43,7 +43,7 @@ type InsertComputeHomeParams struct {
 	RecordedAt  string
 }
 
-// A workspace compute's CephFS home key, owed its revocation (migration 109, #1157,
+// A workspace compute's CephFS home key, owed its revocation (migration 110, #1157,
 // #1214): written before the control plane authorizes the key, and revoked only once
 // the compute is proved gone.
 // Records that a compute's key to its owner's home may be given at a place. A row

@@ -128,12 +128,12 @@ func (p *Provider) flockLifecycle(ctx context.Context, path string, how int) (*o
 // flockUnder waits for one flock on path, a file under base, in the mode how.
 func flockUnder(ctx context.Context, base, path string, how int) (*os.File, error) {
 	if err := os.MkdirAll(base, 0o700); err != nil {
-		return nil, fmt.Errorf("firecracker: create the lifecycle lock directory: %w", err)
+		return nil, fmt.Errorf("firecracker: create the lock directory %s: %w", base, err)
 	}
 
 	lock, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
-		return nil, fmt.Errorf("firecracker: open the lifecycle lock %s: %w", path, err)
+		return nil, fmt.Errorf("firecracker: open the lock %s: %w", path, err)
 	}
 
 	ticker := time.NewTicker(lifecycleLockPoll)
@@ -144,7 +144,7 @@ func flockUnder(ctx context.Context, base, path string, how int) (*os.File, erro
 		if err == nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return nil, errors.Join(
-					fmt.Errorf("firecracker: wait for the lifecycle lock: %w", ctxErr),
+					fmt.Errorf("firecracker: wait for the lock %s: %w", path, ctxErr),
 					lock.Close(),
 				)
 			}
@@ -152,13 +152,13 @@ func flockUnder(ctx context.Context, base, path string, how int) (*os.File, erro
 			return lock, nil
 		}
 		if !errors.Is(err, unix.EWOULDBLOCK) && !errors.Is(err, unix.EAGAIN) {
-			return nil, errors.Join(fmt.Errorf("firecracker: lock lifecycle operations: %w", err),
+			return nil, errors.Join(fmt.Errorf("firecracker: take the lock %s: %w", path, err),
 				lock.Close())
 		}
 
 		select {
 		case <-ctx.Done():
-			return nil, errors.Join(fmt.Errorf("firecracker: wait for the lifecycle lock: %w", ctx.Err()),
+			return nil, errors.Join(fmt.Errorf("firecracker: wait for the lock %s: %w", path, ctx.Err()),
 				lock.Close())
 		case <-ticker.C:
 		}

@@ -34,6 +34,8 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/junioryono/billet/internal/guestclone"
 )
 
 // Port is the guest's checkout service's vsock port: below 1024, so a process in the
@@ -142,6 +144,10 @@ type Report struct {
 	UnpushedMore int      `json:"unpushed_more,omitempty"`
 	// Why is an unread report's reason, one of the closed set.
 	Why string `json:"why,omitempty"`
+	// Branch is the branch a read checkout is on, by its short name, empty when detached
+	// or none (#1037): what a conversation its agent held is resumed on by default. A
+	// reader older than it refuses the member, which leaves a removal could-not-tell.
+	Branch string `json:"branch,omitempty"`
 }
 
 // ErrMalformed is an answer that is not a report this package writes.
@@ -169,6 +175,12 @@ func (r Report) Check() error {
 					MaxName)
 			}
 		}
+	}
+
+	// A BRANCH ONLY OF A CHECKOUT READ, and only one the ref grammar takes: it is the
+	// default ref of a create, and a name git would not take is none the guest writes.
+	if r.Branch != "" && (r.State == Unread || guestclone.CheckRef(r.Branch) != nil || guestclone.IsCommit(r.Branch)) {
+		return fmt.Errorf("%w: a branch on an unread checkout, or one git would not name", ErrMalformed)
 	}
 
 	switch r.State {
@@ -255,7 +267,7 @@ func Encode(r Report) ([]byte, error) {
 // reportMembers are a report's members, as its JSON names them.
 var reportMembers = map[string]bool{
 	"state": true, "uncommitted": true, "uncommitted_more": true, "unpushed": true, "unpushed_more": true,
-	"why": true,
+	"why": true, "branch": true,
 }
 
 // ReadReport reads one answer from r: one line of at most maxAnswer bytes, one JSON

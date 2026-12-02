@@ -298,6 +298,81 @@ func TestACheckoutWithNoRepositoryNamesWhatItHolds(t *testing.T) {
 	}
 }
 
+// THE BRANCH A CHECKOUT IS ON IS REPORTED, saved or not, and none when HEAD is detached
+// or the repository is not the checkout's root (#1037).
+func TestTheBranchACheckoutIsOnIsReported(t *testing.T) {
+	t.Parallel()
+
+	r := newRepo(t)
+	r.write("a.txt", "a\n")
+	r.commit("first")
+	r.pushed()
+
+	if rep := r.report(); rep.State != Saved || rep.Branch != "main" {
+		t.Fatalf("a pushed checkout on main answered %+v", rep)
+	}
+
+	r.git("checkout", "-q", "-b", "feature/resumed")
+	r.write("b.txt", "b\n")
+
+	if rep := r.report(); rep.State != Unsaved || rep.Branch != "feature/resumed" {
+		t.Fatalf("an unsaved checkout on feature/resumed answered %+v", rep)
+	}
+
+	r.git("checkout", "-q", "--detach", "main")
+
+	// READ, so no branch is git's answer and not an unread report's.
+	if rep := r.report(); rep.State != Unsaved || !slices.Equal(rep.Uncommitted, []string{"b.txt"}) ||
+		rep.Branch != "" {
+		t.Fatalf("a detached checkout answered %+v; want b.txt unsaved, no branch claimed", rep)
+	}
+
+	r.git("checkout", "-q", "main")
+
+	root := t.TempDir()
+	if err := os.Rename(r.dir, filepath.Join(root, "test")); err != nil {
+		t.Fatal(err)
+	}
+
+	if rep := (&Git{Dir: root, Binary: r.bin}).Report(t.Context()); rep.State != Unsaved ||
+		!slices.Equal(rep.Uncommitted, []string{"test/b.txt"}) || rep.Branch != "" {
+		t.Fatalf("a repository one level down answered %+v; want test/b.txt unsaved, no branch: its branch is "+
+			"no checkout's", rep)
+	}
+}
+
+// A BRANCH THAT CANNOT BE READ IS NONE CLAIMED, never an unread report (#1037): the
+// branch decides nothing about a removal, so a git that answers everything but it still
+// reads the checkout.
+func TestABranchThatCannotBeReadIsNoneClaimed(t *testing.T) {
+	t.Parallel()
+
+	r := newRepo(t)
+	r.write("a.txt", "a\n")
+	r.commit("first")
+	r.pushed()
+
+	// THE REAL GIT FOR EVERYTHING BUT `branch`, which fails as a git too old to know
+	// --show-current does.
+	stub := filepath.Join(t.TempDir(), "git")
+	script := "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = branch ] && { echo 'unknown option' >&2; exit 129; }; done\n" +
+		"exec " + r.bin + " \"$@\"\n"
+
+	if err := forkSafeWriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if rep := (&Git{Dir: r.dir, Binary: stub}).Report(t.Context()); rep.State != Saved || rep.Branch != "" {
+		t.Fatalf("a checkout whose branch cannot be read answered %+v; want saved, no branch claimed", rep)
+	}
+
+	r.write("b.txt", "b\n")
+
+	if rep := (&Git{Dir: r.dir, Binary: stub}).Report(t.Context()); rep.State != Unsaved || rep.Branch != "" {
+		t.Fatalf("an unsaved checkout whose branch cannot be read answered %+v", rep)
+	}
+}
+
 func TestARepositoryWhoseWorkIsOnItsRemoteIsSaved(t *testing.T) {
 	t.Parallel()
 

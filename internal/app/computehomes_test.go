@@ -819,3 +819,47 @@ func requestAndPass(t *testing.T, ctl *workspacectl.Controller, ws workspace.Wor
 
 	passes(t, ctl, 3)
 }
+
+// A CEPHFS HOME'S CONVERSATION IS KEPT IN THE VOLUME AND GROUP ITS KEY WAS MADE IN (#1037,
+// #1157): a start that carried a key on the volume the deployment's homes name records its
+// conversation kept in `cephfs:<fs>/<group>`, which the deployment's homes name as long as
+// they are the same; one whose key names another volume records the backend alone, which
+// no configured home names, so that conversation is never resumed.
+func TestACephFSConversationIsKeptInItsVolumeAndGroup(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		fs, want string
+	}{
+		"its own volume": {"homes", "cephfs:homes/billet"},
+		"another volume": {"other", config.HomesCephFS},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			homes := &fakeCephHomes{place: cephPlace}
+			ctl, a, wire, _, _ := controllerOnLedger(t, &config.WorkspacesConfig{GoldenImages: []string{"img"},
+				Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{}}},
+				Homes: &config.HomesConfig{Backend: config.HomesCephFS,
+					CephFS: &config.CephFSHomesConfig{FS: tc.fs, Group: "billet"}}},
+				workspacectl.WithHomes(homes))
+
+			homes.a = a
+
+			wire.mu.Lock()
+			wire.homes = []string{config.HomesCephFS}
+			wire.mu.Unlock()
+
+			ws := createdWorkspace(t, ctl, a, "kept")
+			passes(t, ctl, 2)
+
+			if n := wire.count(nodeapi.CommandWorkspaceLaunch); n == 0 {
+				t.Fatal("the workspace was never started")
+			}
+
+			if got := workspaceRow(t, a, ws.ID).ConversationHome; got != tc.want {
+				t.Fatalf("the conversation is kept in %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

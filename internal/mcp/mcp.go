@@ -110,10 +110,11 @@ type (
 		Discard bool   `json:"discard,omitempty" jsonschema:"true removes it whatever its checkout holds that is nowhere else; without it, uncommitted changes, unpushed commits or a checkout that cannot be read refuse the removal"`
 	}
 	createArgs struct {
-		Repository string `json:"repository" jsonschema:"the repository, owner/name"`
-		Name       string `json:"name" jsonschema:"a lowercase DNS label naming the workspace"`
-		Golden     string `json:"golden,omitempty" jsonschema:"the golden to start from; empty is the newest of the repository"`
-		Ref        string `json:"ref,omitempty" jsonschema:"the branch, tag or whole commit the checkout is cloned at; empty is the repository's default branch"`
+		Repository string  `json:"repository,omitempty" jsonschema:"the repository, owner/name; may be left out with resume, which is resumed in its own workspace's repository"`
+		Name       string  `json:"name" jsonschema:"a lowercase DNS label naming the workspace"`
+		Golden     string  `json:"golden,omitempty" jsonschema:"the golden to start from; empty is the newest of the repository"`
+		Ref        string  `json:"ref,omitempty" jsonschema:"the branch, tag or whole commit the checkout is cloned at; empty is the repository's default branch, or with resume the branch its workspace's guest last said it was on"`
+		Resume     *string `json:"resume,omitempty" jsonschema:"a conversation of yours, by its id (a UUID), that the new workspace's agent resumes; one none of your open workspaces still holds"`
 	}
 	forkArgs struct {
 		ID     string `json:"id" jsonschema:"the id of the running workspace to fork"`
@@ -142,13 +143,14 @@ func tools(ops *api.WorkspaceOps) []tool {
 			}),
 		add(sdk.Tool{Name: "create_workspace", Description: "Create a workspace of a repository you may write " +
 			"to, from its newest golden or the one named, its checkout a clone of the repository at the ref named " +
-			"or its default branch. The control plane starts it; get_workspace says when it runs and what became " +
-			"of its clone.",
+			"or its default branch. With resume, its agent resumes that conversation of yours, one a removed " +
+			"workspace held, never --continue. The control plane starts it; get_workspace says when it runs, what " +
+			"became of its clone, and which conversation its agent was asked to start on.",
 			Annotations: &sdk.ToolAnnotations{Title: "Create a workspace", DestructiveHint: boolPtr(false),
 				OpenWorldHint: boolPtr(false)}},
 			func(ctx context.Context, g *webauth.Grant, in createArgs) (api.WorkspaceResponse, *api.Refusal) {
 				return ops.Create(ctx, g, api.CreateWorkspaceRequest{Repository: in.Repository, Name: in.Name,
-					Golden: in.Golden, Ref: in.Ref})
+					Golden: in.Golden, Ref: in.Ref, Resume: in.Resume})
 			}),
 		add(sdk.Tool{Name: "fork_workspace", Description: "Fork one of your running workspaces: a new workspace " +
 			"with a copy of its checkout, on a branch of its own.",

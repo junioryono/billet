@@ -633,7 +633,7 @@ func TestAFilesystemGrowthAndDiscardFailureRemainRetryable(t *testing.T) {
 	}
 	if held, claimErr := h.p.claimedBy(theInstance); claimErr != nil {
 		t.Fatalf("read retained claims: %v", claimErr)
-	} else if held == (resources{}) {
+	} else if held.zero() {
 		t.Fatal("the failed cleanup released every claim while its clone remained")
 	}
 
@@ -785,7 +785,7 @@ func TestDestroyRetainsCustodyUntilTheRootDiskCanBeDiscarded(t *testing.T) {
 	}
 	if held, err := h.p.claimedBy(theInstance); err != nil {
 		t.Fatalf("read retained resource claims: %v", err)
-	} else if held == (resources{}) {
+	} else if held.zero() {
 		t.Fatal("Destroy released every claim while the root clone remained")
 	}
 
@@ -806,7 +806,7 @@ func TestDestroyRetainsCustodyUntilTheRootDiskCanBeDiscarded(t *testing.T) {
 	}
 	if held, err := h.p.claimedBy(theInstance); err != nil {
 		t.Fatalf("read resource claims after retry: %v", err)
-	} else if held != (resources{}) {
+	} else if !held.zero() {
 		t.Errorf("the retry left resource claims behind: %+v", held)
 	}
 }
@@ -1120,7 +1120,7 @@ func TestEveryMicroVMGetsADeviceNameOfItsOwn(t *testing.T) {
 			t.Fatalf("claim %d: %v", i, err)
 		}
 
-		res, err := h.p.claimResources(j)
+		res, err := h.p.claimResources(t.Context(), j)
 		if err != nil {
 			t.Fatalf("claimResources %d: %v", i, err)
 		}
@@ -1156,7 +1156,7 @@ func TestEveryMicroVMGetsAUIDOfItsOwn(t *testing.T) {
 			t.Fatalf("claim %d: %v", i, err)
 		}
 
-		res, err := h.p.claimResources(j)
+		res, err := h.p.claimResources(t.Context(), j)
 		if err != nil {
 			t.Fatalf("claimResources %d: %v", i, err)
 		}
@@ -1189,7 +1189,7 @@ func TestAHostOutOfUIDsRefusesRatherThanReusingOne(t *testing.T) {
 			t.Fatalf("claim %d: %v", i, err)
 		}
 
-		_, err := h.p.claimResources(j)
+		_, err := h.p.claimResources(t.Context(), j)
 
 		if i < 2 && err != nil {
 			t.Fatalf("claimResources %d: %v", i, err)
@@ -1220,12 +1220,12 @@ func TestAUIDIsReusedOnceItsMicroVMIsGone(t *testing.T) {
 		t.Fatalf("claim: %v", err)
 	}
 
-	res, err := h.p.claimResources(first)
+	res, err := h.p.claimResources(t.Context(), first)
 	if err != nil {
 		t.Fatalf("claimResources: %v", err)
 	}
 
-	if err := errors.Join(first.remove(), h.p.releaseResources(res, first.id)); err != nil {
+	if err := errors.Join(first.remove(), h.p.releaseResources(t.Context(), res, first.id)); err != nil {
 		t.Fatalf("release: %v", err)
 	}
 
@@ -1234,7 +1234,7 @@ func TestAUIDIsReusedOnceItsMicroVMIsGone(t *testing.T) {
 		t.Fatalf("claim the second: %v", err)
 	}
 
-	again, err := h.p.claimResources(second)
+	again, err := h.p.claimResources(t.Context(), second)
 	if err != nil {
 		t.Fatalf("the only uid was not reused after its microVM went: %v", err)
 	}
@@ -1258,7 +1258,7 @@ func TestAClaimOrphanedByACrashIsReaped(t *testing.T) {
 		t.Fatalf("claim: %v", err)
 	}
 
-	if _, err := h.p.claimResources(j); err != nil {
+	if _, err := h.p.claimResources(t.Context(), j); err != nil {
 		t.Fatalf("claimResources: %v", err)
 	}
 
@@ -1272,7 +1272,7 @@ func TestAClaimOrphanedByACrashIsReaped(t *testing.T) {
 		t.Fatalf("claim the next: %v", err)
 	}
 
-	if _, err := h.p.claimResources(next); err != nil {
+	if _, err := h.p.claimResources(t.Context(), next); err != nil {
 		t.Errorf("a uid held by a claim whose jail is gone was never reaped: %v", err)
 	}
 }
@@ -1343,7 +1343,7 @@ func TestAMissingGoldenImageStartsNothing(t *testing.T) {
 	// device name shrinks the host by one of each, permanently.
 	if left, err := h.p.claimedBy(theInstance); err != nil {
 		t.Errorf("claimedBy: %v", err)
-	} else if left != (resources{}) {
+	} else if !left.zero() {
 		t.Errorf("a failed launch kept %+v", left)
 	}
 }

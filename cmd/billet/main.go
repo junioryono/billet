@@ -45,7 +45,10 @@ import (
 // have nothing running to wait for — so it is captured by those two rather than
 // widening every command's signature or, worse, becoming package state.
 func main() {
-	env := cli.Env{Stdout: os.Stdout, Stderr: os.Stderr, Stdin: os.Stdin, Getenv: os.Getenv}
+	env := cli.Env{
+		Stdout: os.Stdout, Stderr: os.Stderr, Stdin: os.Stdin, Getenv: os.Getenv,
+		RefusalMark: cli.TakeRefusalMark(),
+	}
 
 	os.Exit(cli.Main(os.Args[1:], env, commands, os.Exit))
 }

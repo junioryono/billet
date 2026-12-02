@@ -1,4 +1,4 @@
--- migration 109: workspace compute homes
+-- migration 110: workspace compute homes
 --
 -- A CEPHFS HOME'S KEY IS OWED ITS REVOCATION, AND THE LEDGER HOLDS THE DEBT (#1157,
 -- #1214). The control plane provisions each workspace owner's CephFS home and authorizes
