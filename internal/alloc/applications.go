@@ -323,14 +323,30 @@ func (a *Allocator) ApplicationNamed(ctx context.Context, name string) (Applicat
 // Applications is every application, standing or removed, newest first, at most
 // limit.
 func (a *Allocator) Applications(ctx context.Context, limit int) ([]Application, error) {
+	return a.ApplicationsAfter(ctx, nil, limit)
+}
+
+// ApplicationsAfter is the page of at most limit applications that follows after
+// in Applications' order (#1113): standing ones first, each set newest first. A nil
+// after is the first page; a page of limit rows may have more after its last.
+func (a *Allocator) ApplicationsAfter(ctx context.Context, after *Application, limit int) ([]Application, error) {
 	if limit <= 0 {
 		return nil, errors.New("alloc: a list of applications holds at least one")
+	}
+
+	cursor := ledgerdb.ListApplicationsParams{AfterStanding: -1, MaxRows: int64(limit)}
+	if after != nil {
+		cursor.AfterStanding = 0
+		if !after.RemovedAt.IsZero() {
+			cursor.AfterStanding = 1
+		}
+		cursor.AfterCreated, cursor.AfterID = ts(after.CreatedAt), after.ID
 	}
 
 	var out []Application
 
 	err := a.db.View(ctx, func(q querier) error {
-		rows, err := state.ReadQueries(q).ListApplications(ctx, int64(limit))
+		rows, err := state.ReadQueries(q).ListApplications(ctx, cursor)
 		if err != nil {
 			return fmt.Errorf("alloc: list the applications: %w", err)
 		}
@@ -350,6 +366,25 @@ func (a *Allocator) Applications(ctx context.Context, limit int) ([]Application,
 // it stands.
 type QuotaChange struct {
 	Contexts, ConcurrentSessions, SessionsPerMinute *int
+}
+
+// heldTo is what each quota after the change is held to (#1117): today's ceiling
+// for a quota the change names, and for one it does not, at least what it already
+// is. A ceiling lowered since an application was raised never refuses a change of
+// another quota, and never lowers one nobody named: an application is taken below
+// what it uses only by an operator who names that quota.
+func (c QuotaChange) heldTo(ceilings, stored application.Quotas) application.Quotas {
+	if c.Contexts == nil {
+		ceilings.Contexts = max(ceilings.Contexts, stored.Contexts)
+	}
+	if c.ConcurrentSessions == nil {
+		ceilings.ConcurrentSessions = max(ceilings.ConcurrentSessions, stored.ConcurrentSessions)
+	}
+	if c.SessionsPerMinute == nil {
+		ceilings.SessionsPerMinute = max(ceilings.SessionsPerMinute, stored.SessionsPerMinute)
+	}
+
+	return ceilings
 }
 
 // empty says the change names no quota.
@@ -403,8 +438,9 @@ func (a *Allocator) SetApplicationQuotas(ctx context.Context, id string, change 
 			return fmt.Errorf("%w: %s", ErrApplicationRemoved, id)
 		}
 
-		quotas = change.over(applicationFrom(&r).Quotas)
-		if err := quotas.Validate(ceilings); err != nil {
+		stored := applicationFrom(&r).Quotas
+		quotas = change.over(stored)
+		if err := quotas.Validate(change.heldTo(ceilings, stored)); err != nil {
 			return fmt.Errorf("alloc: %w", err)
 		}
 

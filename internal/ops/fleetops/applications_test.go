@@ -441,3 +441,37 @@ func TestAnOperatorSetsQuotasAndRemovesAnApplication(t *testing.T) {
 		t.Error("a removed application was made a key")
 	}
 }
+
+// A LIST CONTINUES AFTER AN APPLICATION (#1113): `list --after <id>` prints the
+// applications that follow it in the order, the earlier ones not again, and an id
+// that names none is refused.
+func TestAListContinuesAfterAnApplication(t *testing.T) {
+	cfg := writeJobsConfig(t, t.TempDir())
+	for _, name := range []string{"first", "second", "third"} {
+		apps(t, cfg, "", "create", "--name", name, "--owner", "acme")
+	}
+
+	all, _ := apps(t, cfg, "", "list", "--json")
+	var listed []struct {
+		ID   string `json:"id"`
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal([]byte(all), &listed); err != nil || len(listed) != 3 {
+		t.Fatalf("the whole list read as %q, %v", all, err)
+	}
+
+	rest, _ := apps(t, cfg, "", "list", "--json", "--after", listed[0].ID)
+	var after []struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal([]byte(rest), &after); err != nil {
+		t.Fatal(err)
+	}
+	if len(after) != 2 || after[0].ID != listed[1].ID || after[1].ID != listed[2].ID {
+		t.Errorf("after %s listed %+v; want %s and %s", listed[0].Name, after, listed[1].ID, listed[2].ID)
+	}
+
+	if err := appsErr(t, cfg, "", "list", "--after", strings.Repeat("0", 32)); err == nil {
+		t.Error("--after an application that does not exist was taken")
+	}
+}

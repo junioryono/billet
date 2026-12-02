@@ -266,6 +266,8 @@ func cmdApplicationsList(ctx context.Context, env cli.Env, args []string) error 
 	fs := cli.NewFlagSet("billet applications list", env.Stdout)
 	cfgPath := cli.AddConfigFlag(fs)
 	asJSON := fs.Bool("json", false, "print the applications as one JSON array")
+	after := fs.String("after", "", "list the page after this application's id, as a full page's last line "+
+		"names it")
 	if err := cli.Parse(fs, args); err != nil {
 		return err
 	}
@@ -276,9 +278,24 @@ func cmdApplicationsList(ctx context.Context, env cli.Env, args []string) error 
 	}
 	defer closeDB()
 
-	apps, err := a.Applications(ctx, applicationsListed)
+	// A PAGE BEGINS AFTER AN APPLICATION'S PLACE IN THE ORDER (#1113), read by its
+	// id whether it stands or was removed, so every application can be listed.
+	var cursor *alloc.Application
+	if *after != "" {
+		at, err := a.Application(ctx, *after)
+		if err != nil {
+			return fmt.Errorf("billet applications list --after: %w", err)
+		}
+		cursor = &at
+	}
+
+	apps, err := a.ApplicationsAfter(ctx, cursor, applicationsListed)
 	if err != nil {
 		return err
+	}
+	more := ""
+	if len(apps) == applicationsListed {
+		more = apps[len(apps)-1].ID
 	}
 
 	if *asJSON {
@@ -287,9 +304,9 @@ func cmdApplicationsList(ctx context.Context, env cli.Env, args []string) error 
 			out = append(out, applicationOut(&apps[i]))
 		}
 
-		if len(apps) == applicationsListed {
-			fmt.Fprintf(env.Stderr, "billet applications list: the first %d, standing ones first; there may be more\n",
-				applicationsListed)
+		if more != "" {
+			fmt.Fprintf(env.Stderr, "billet applications list: %d listed, standing ones first; there may be more: "+
+				"list them with --after %s\n", applicationsListed, more)
 		}
 
 		return printJSON(env, "applications", out)
@@ -313,8 +330,9 @@ func cmdApplicationsList(ctx context.Context, env cli.Env, args []string) error 
 			strconv.Quote(ap.Name), strconv.Quote(ap.Owner.Login), ap.Quotas.Contexts, ap.Quotas.ConcurrentSessions,
 			ap.Quotas.SessionsPerMinute)
 	}
-	if len(apps) == applicationsListed {
-		fmt.Fprintf(env.Stdout, "(the first %d, standing ones first; there may be more)\n", applicationsListed)
+	if more != "" {
+		fmt.Fprintf(env.Stdout, "(%d listed, standing ones first; there may be more: list them with --after %s)\n",
+			applicationsListed, more)
 	}
 
 	return nil
@@ -551,14 +569,30 @@ func cmdApplicationsQuota(ctx context.Context, env cli.Env, args []string) error
 			"--sessions-per-minute")
 	}
 
-	q, err := a.SetApplicationQuotas(ctx, ap.ID, change, quotasOf(applicationsBlock(cfg).EffectiveCeilings()),
-		operatorBy())
+	ceilings := quotasOf(applicationsBlock(cfg).EffectiveCeilings())
+	q, err := a.SetApplicationQuotas(ctx, ap.ID, change, ceilings, operatorBy())
 	if err != nil {
 		return err
 	}
 
 	fmt.Fprintf(env.Stdout, "Application %s now holds at most %d contexts and %d sessions at once, and starts at "+
 		"most %d sessions a minute.\n", strconv.Quote(ap.Name), q.Contexts, q.ConcurrentSessions, q.SessionsPerMinute)
+
+	// A QUOTA NOBODY NAMED STAYS WHERE IT WAS (#1117), and is said to be above
+	// today's ceiling, so an operator who lowered the ceiling knows to name it.
+	for _, kept := range []struct {
+		name        string
+		quota, ceil int
+	}{
+		{"--contexts", q.Contexts, ceilings.Contexts},
+		{"--concurrent-sessions", q.ConcurrentSessions, ceilings.ConcurrentSessions},
+		{"--sessions-per-minute", q.SessionsPerMinute, ceilings.SessionsPerMinute},
+	} {
+		if kept.quota > kept.ceil {
+			fmt.Fprintf(env.Stdout, "Its %s of %d stays above today's ceiling of %d; name it to lower it.\n",
+				strings.TrimPrefix(kept.name, "--"), kept.quota, kept.ceil)
+		}
+	}
 
 	return nil
 }
@@ -611,6 +645,12 @@ func cmdApplicationKeys(ctx context.Context, env cli.Env, args []string) error {
 }
 
 func cmdKeysCreate(ctx context.Context, env cli.Env, args []string) error {
+	// A CLOSED STREAM IS A WRITE ERROR, never the end of the process, from the
+	// command's first write: a notice on a closed stderr before the key is made must
+	// not end it either, and what follows the commit answers either stream failing
+	// (#1108).
+	cli.ReportBrokenPipes()
+
 	fs := cli.NewFlagSet("billet applications keys create", env.Stdout)
 	cfgPath := cli.AddConfigFlag(fs)
 	scopes := fs.String("scopes", "", "the scopes it carries, separated by commas or spaces: "+
