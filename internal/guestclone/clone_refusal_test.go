@@ -5,8 +5,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -759,7 +761,10 @@ func TestASwappedStagingBesideARepositoryIsNeverMarked(t *testing.T) {
 	s, _ := newGitServer(t)
 	dir := checkout(t)
 
-	var once sync.Once
+	var (
+		once        sync.Once
+		replacement atomic.Pointer[os.FileInfo]
+	)
 
 	hook := func() {
 		once.Do(func() {
@@ -769,6 +774,14 @@ func TestASwappedStagingBesideARepositoryIsNeverMarked(t *testing.T) {
 
 			if err := os.Mkdir(filepath.Join(dir, stagingName), 0o700); err != nil {
 				t.Error(err)
+			}
+
+			// ITS IDENTITY, not a file in it: git empties a destination it did not make.
+			info, err := os.Stat(filepath.Join(dir, stagingName))
+			if err != nil {
+				t.Error(err)
+			} else {
+				replacement.Store(&info)
 			}
 
 			if out, err := gitInit(t, dir); err != nil {
@@ -785,6 +798,15 @@ func TestASwappedStagingBesideARepositoryIsNeverMarked(t *testing.T) {
 
 	if _, err := os.Stat(filepath.Join(dir, stagingName, ".git")); !os.IsNotExist(err) {
 		t.Fatalf("the swapped-in directory was marked as a staged move: %v", err)
+	}
+
+	made := replacement.Load()
+	if made == nil {
+		t.Fatal("the hook never swapped the staging directory")
+	}
+
+	if now, err := os.Stat(filepath.Join(dir, stagingName)); err != nil || !os.SameFile(now, *made) {
+		t.Fatalf("the swapped-in directory is gone or another (%v)", err)
 	}
 }
 
@@ -837,5 +859,127 @@ func TestAnEmptyClonesHeadNamesItsBranchItself(t *testing.T) {
 			(Outcome{State: Refused, Reason: Failed}) {
 			t.Errorf("%s: = %+v, want refused failed", name, got)
 		}
+	}
+}
+
+// A CHECKOUT'S REPOSITORY IS THE CLONE ONLY ON ITS OWN VOLUME AND BY ITS ONE ORIGIN (#1150): a
+// .git naming another directory's repository, or an origin listed twice (git fetches from
+// the first, and config --get answers the last), is a checkout that holds something.
+func TestACheckoutsRepositoryIsTheCloneOnlyByItsOwnOrigin(t *testing.T) {
+	t.Parallel()
+
+	s, _ := newGitServer(t)
+
+	for name, spoil := range map[string]func(t *testing.T, dir, url string){
+		"an origin listed twice, the clone's last": func(t *testing.T, dir, url string) {
+			t.Helper()
+
+			gitIn(t, dir, "config", "remote.origin.url", "https://elsewhere.example/other.git")
+			gitIn(t, dir, "config", "--add", "remote.origin.url", url)
+		},
+		// ANOTHER CLONE OF THE SAME REPOSITORY, whose origin is the one cloned: only the
+		// commondir check tells it from this checkout's own.
+		"a .git naming another's common directory": func(t *testing.T, dir, _ string) {
+			t.Helper()
+
+			elsewhere := checkout(t)
+			if got := Clone(t.Context(), Request{Repository: "acme/api"}, elsewhere, s.options(t, tokenHelper)); got.State != Cloned {
+				t.Fatalf("the other clone = %+v", got)
+			}
+
+			if err := os.WriteFile(filepath.Join(dir, ".git", "commondir"), []byte(filepath.Join(elsewhere, ".git")+"\n"),
+				0o600); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		dir := checkout(t)
+		opts := s.options(t, tokenHelper)
+
+		if got := Clone(t.Context(), Request{Repository: "acme/api"}, dir, opts); got.State != Cloned {
+			t.Fatalf("%s: the first clone = %+v", name, got)
+		}
+
+		spoil(t, dir, opts.url("acme/api"))
+
+		if got := Clone(t.Context(), Request{Repository: "acme/api"}, dir, opts); got !=
+			(Outcome{State: Refused, Reason: NotEmpty}) {
+			t.Errorf("%s: = %+v, want refused not_empty", name, got)
+		}
+	}
+}
+
+// AN EMPTY CLONE'S BRANCH IS ONE GIT TAKES, AND NO REF HOLDS IT (#1150): a HEAD naming a
+// malformed branch, or one a dangling symbolic ref holds, is no empty clone.
+func TestAnEmptyClonesBranchIsWellFormedAndAbsent(t *testing.T) {
+	t.Parallel()
+
+	s, _ := newGitServer(t)
+
+	for name, spoil := range map[string]func(t *testing.T, gitDir string){
+		"a malformed branch": func(t *testing.T, gitDir string) {
+			t.Helper()
+
+			if err := os.WriteFile(filepath.Join(gitDir, "HEAD"), []byte("ref: refs/heads/bad..name\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"a branch a dangling symbolic ref holds": func(t *testing.T, gitDir string) {
+			t.Helper()
+
+			if err := os.MkdirAll(filepath.Join(gitDir, "refs", "heads"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := os.WriteFile(filepath.Join(gitDir, "refs", "heads", "held"), []byte("ref: refs/heads/gone\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := os.WriteFile(filepath.Join(gitDir, "HEAD"), []byte("ref: refs/heads/held\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		dir := checkout(t)
+		opts := s.options(t, tokenHelper)
+
+		if got := Clone(t.Context(), Request{Repository: "acme/empty"}, dir, opts); got != (Outcome{State: Cloned}) {
+			t.Fatalf("%s: the empty repository's clone = %+v", name, got)
+		}
+
+		spoil(t, filepath.Join(dir, ".git"))
+
+		if got := Clone(t.Context(), Request{Repository: "acme/empty"}, dir, opts); got !=
+			(Outcome{State: Refused, Reason: Failed}) {
+			t.Errorf("%s: = %+v, want refused failed", name, got)
+		}
+	}
+}
+
+// ONLY THE CLONE AND ITS FETCH REACH THE REPOSITORY (#1150): every other git command runs
+// with no protocol and no credential helper, so a checkout's inspection fetches nothing a
+// repository's own configuration names.
+func TestOnlyTheCloneReachesTheRepository(t *testing.T) {
+	t.Parallel()
+
+	r := runner{opts: Options{URL: GitHubURL}}
+
+	offline := r.command(t.Context(), t.TempDir(), "rev-parse", "HEAD")
+
+	net := r
+	net.online = true
+	online := net.command(t.Context(), t.TempDir(), "clone")
+
+	if !slices.Contains(offline.Env, "GIT_ALLOW_PROTOCOL=") || !slices.Contains(offline.Env, "GIT_NO_LAZY_FETCH=1") {
+		t.Errorf("an offline command's environment is %v, want no protocol and no lazy fetch", offline.Env)
+	}
+
+	if strings.Contains(strings.Join(offline.Args, " "), DefaultHelper) {
+		t.Errorf("an offline command names the credential helper: %v", offline.Args)
+	}
+
+	if !slices.Contains(online.Env, "GIT_ALLOW_PROTOCOL=https") ||
+		!strings.Contains(strings.Join(online.Args, " "), DefaultHelper) {
+		t.Errorf("the clone's command is %v in %v, want https and the helper", online.Args, online.Env)
 	}
 }

@@ -148,12 +148,21 @@ func Clone(ctx context.Context, req Request, checkout string, opts Options) Outc
 		// workspace's repository leaves and nothing more, as it was verified while staged: a
 		// repository made beside a clone that never finished is one the checkout holds, never
 		// the clone.
-		if got, err := r.output(ctx, checkout, "config", "--get", "remote.origin.url"); err != nil ||
-			got != opts.url(req.Repository) || strings.Contains(got, "@") {
-			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				return Outcome{State: Refused, Reason: TimedOut}
-			}
+		//
+		// ITS REPOSITORY ON THE VOLUME: a .git naming another's objects, refs or configuration
+		// (commondir, alternates), or whose configuration is no plain file, is no clone.
+		if err := plainGitDir(root); err != nil {
+			return Outcome{State: Refused, Reason: NotEmpty}
+		}
 
+		switch ours, err := r.isOrigin(ctx, checkout, opts.url(req.Repository)); {
+		case err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded):
+			return Outcome{State: Refused, Reason: TimedOut}
+		case err != nil:
+			// AN INSPECTION THAT COULD NOT RUN SAYS NOTHING: the clone stays pending, and the
+			// next run asks again.
+			return Outcome{State: Pending}
+		case !ours:
 			return Outcome{State: Refused, Reason: NotEmpty}
 		}
 
@@ -251,8 +260,8 @@ func Clone(ctx context.Context, req Request, checkout string, opts Options) Outc
 	// the owner runs; its HEAD is read here, and a commit asked for whole is HEAD itself,
 	// never a tag object of that name peeled to another commit.
 	outcome := r.cloned(ctx, staging)
-	if got, err := r.output(ctx, staging, "config", "--get", "remote.origin.url"); err != nil ||
-		got != opts.url(req.Repository) || strings.Contains(got, "@") || outcome.State != Cloned {
+	if ours, err := r.isOrigin(ctx, staging, opts.url(req.Repository)); err != nil || !ours ||
+		outcome.State != Cloned {
 		return refuse(Failed)
 	}
 
@@ -617,6 +626,10 @@ func dirNames(dir int) ([]string, error) {
 type runner struct {
 	opts     Options
 	uid, gid uint32
+	// online lets git reach the repository: only the clone and its fetch of a commit. Every
+	// other command, a checkout's inspection above all, reaches nothing and is asked for no
+	// credential, so no object a repository's own configuration names is fetched for it.
+	online bool
 }
 
 // cloned is the outcome of a checkout that holds a repository: its HEAD's commit, or no
@@ -628,9 +641,19 @@ func (r runner) cloned(ctx context.Context, checkout string) Outcome {
 
 	// AN EMPTY CLONE'S HEAD NAMES A BRANCH NOT YET BORN: one naming anything else (a tag,
 	// a ref outside refs/heads/), or nothing, is no clone of an empty repository.
-	if target, err := r.quietOutput(ctx, checkout, "symbolic-ref", "--no-recurse", "-q", "HEAD"); err != nil ||
+	target, err := r.quietOutput(ctx, checkout, "symbolic-ref", "--no-recurse", "-q", "HEAD")
+	if err != nil ||
 		!strings.HasPrefix(target, "refs/heads/") || len(target) == len("refs/heads/") ||
 		strings.ContainsAny(target, " \t\n") {
+		return Outcome{State: Refused, Reason: Failed}
+	}
+
+	// A BRANCH NAME GIT TAKES, and one no ref of that name holds, dangling or not.
+	if _, err := r.quietOutput(ctx, checkout, "check-ref-format", target); err != nil {
+		return Outcome{State: Refused, Reason: Failed}
+	}
+
+	if _, err := r.quietOutput(ctx, checkout, "show-ref", "--exists", target); exitCode(err) != 2 {
 		return Outcome{State: Refused, Reason: Failed}
 	}
 
@@ -651,10 +674,18 @@ func (r runner) command(ctx context.Context, home string, args ...string) *exec.
 	// read. The helper list is emptied and billet's alone named, for the repository's host
 	// and path. Only https reaches a remote.
 	base := r.base()
-	full := append([]string{"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
-		"-c", "protocol.allow=never", "-c", "protocol." + r.scheme() + ".allow=always",
-		"-c", "credential.helper=", "-c", "credential." + base + ".helper=" + r.opts.helper(),
-		"-c", "credential." + base + ".useHttpPath=true"}, args...)
+	flags := []string{"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+		"-c", "protocol.allow=never", "-c", "credential.helper="}
+
+	allowed := ""
+
+	if r.online {
+		flags = append(flags, "-c", "protocol."+r.scheme()+".allow=always",
+			"-c", "credential."+base+".helper="+r.opts.helper(), "-c", "credential."+base+".useHttpPath=true")
+		allowed = r.scheme()
+	}
+
+	full := append(flags, args...)
 
 	cmd := exec.CommandContext(ctx, r.opts.git(), full...) //nolint:gosec // G204: git, with arguments this package composes from a checked request
 	cmd.Env = []string{
@@ -665,6 +696,10 @@ func (r runner) command(ctx context.Context, home string, args ...string) *exec.
 		"GIT_TERMINAL_PROMPT=0",
 		"GIT_LFS_SKIP_SMUDGE=1",
 		"LC_ALL=C",
+		// NO PROTOCOL BUT THE CLONE'S, AND NONE OFFLINE, whatever a repository configures;
+		// and no object fetched lazily for a promisor remote.
+		"GIT_ALLOW_PROTOCOL=" + allowed,
+		"GIT_NO_LAZY_FETCH=1",
 	}
 
 	cred := &syscall.Credential{Uid: r.uid, Gid: r.gid}
@@ -766,6 +801,73 @@ func (r runner) run(ctx context.Context, dir string, args ...string) ([]byte, er
 	return stderr.b.Bytes(), err
 }
 
+// isOrigin reports whether dir's repository names exactly one origin, url byte for byte,
+// holding no credential. A configuration git could not be asked about is an error; one
+// with no origin, or another, is no match.
+func (r runner) isOrigin(ctx context.Context, dir, url string) (bool, error) {
+	home, done, err := r.home()
+	if err != nil {
+		return false, err
+	}
+	defer done()
+
+	var stdout, stderr boundedBuffer
+
+	cmd := r.command(ctx, home, "config", "--null", "--get-all", "remote.origin.url")
+	cmd.Dir = dir
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+
+	if err := cmd.Run(); err != nil {
+		// git config's own answer for a key it does not hold.
+		if exitCode(err) == 1 && stderr.b.Len() == 0 {
+			return false, nil
+		}
+
+		return false, err
+	}
+
+	return stdout.b.String() == url+"\x00" && !strings.Contains(url, "@"), nil
+}
+
+// exitCode is the status a command that ran to its end answered, -1 for one that did not.
+func exitCode(err error) int {
+	if exit, ok := errors.AsType[*exec.ExitError](err); ok && exit.Exited() {
+		return exit.ExitCode()
+	}
+
+	if err == nil {
+		return 0
+	}
+
+	return -1
+}
+
+// plainGitDir refuses a .git in root that names another directory's repository: a
+// commondir, an alternates file, or a configuration that is no plain file.
+func plainGitDir(root int) error {
+	git, err := openDir(root, ".git")
+	if err != nil {
+		return err
+	}
+	defer unix.Close(git)
+
+	for _, name := range []string{"commondir", "objects/info/alternates"} {
+		var st unix.Stat_t
+		if err := unix.Fstatat(git, name, &st, unix.AT_SYMLINK_NOFOLLOW); !errors.Is(err, unix.ENOENT) {
+			return fmt.Errorf("guestclone: the checkout's .git names %s", name)
+		}
+	}
+
+	var st unix.Stat_t
+	if err := unix.Fstatat(git, "config", &st, unix.AT_SYMLINK_NOFOLLOW); err != nil ||
+		st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return errors.New("guestclone: the checkout's .git has no plain configuration")
+	}
+
+	return nil
+}
+
 // quietOutput is output, refused when git wrote anything to its standard error: a ref
 // it skipped with a warning is a ref it did not list.
 func (r runner) quietOutput(ctx context.Context, dir string, args ...string) (string, error) {
@@ -855,7 +957,10 @@ func (r runner) clone(ctx context.Context, req Request, staging string) (Reason,
 
 	args = append(args, "--", url, staging)
 
-	if stderr, err := r.run(ctx, parent, args...); err != nil {
+	net := r
+	net.online = true
+
+	if stderr, err := net.run(ctx, parent, args...); err != nil {
 		return reasonOf(ctx, stderr), false
 	}
 
@@ -866,7 +971,7 @@ func (r runner) clone(ctx context.Context, req Request, staging string) (Reason,
 	// A WHOLE COMMIT is checked out detached, fetched first when the clone did not bring
 	// it (a commit no branch or tag reaches).
 	if _, err := r.run(ctx, staging, "cat-file", "-e", ref+"^{commit}"); err != nil {
-		if stderr, err := r.run(ctx, staging, "-c", "gc.auto=0", "-c", "maintenance.auto=false", "fetch", "--quiet",
+		if stderr, err := net.run(ctx, staging, "-c", "gc.auto=0", "-c", "maintenance.auto=false", "fetch", "--quiet",
 			"origin", ref); err != nil {
 			return reasonOf(ctx, stderr), false
 		}
