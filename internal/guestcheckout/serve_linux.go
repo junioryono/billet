@@ -111,7 +111,10 @@ func Serve(ctx context.Context, listener *os.File, srv *Server, log *slog.Logger
 		default:
 			// AS MANY AS IT ANSWERS AT ONCE: refused at once rather than queued, so a
 			// freeze is never answered after its asker has gone.
-			_ = srv.write(stream, stream, unread(WhyBusy))
+			if err := srv.write(stream, stream, unread(WhyBusy)); err != nil {
+				log.Info("could not refuse a connection beyond the service's slots", "error", err)
+			}
+
 			_ = stream.Close()
 
 			continue
@@ -538,15 +541,8 @@ func (m *Mount) openFrozenAt() (*os.File, string, error) {
 	return f, dir, nil
 }
 
-// openRoot opens the checkout's root, refusing one that is not a filesystem's root, the
-// guest root's, or one that is not ext4.
-func (m *Mount) openRoot() (*os.File, error) {
-	f, _, err := m.openRootAt()
-
-	return f, err
-}
-
-// openRootAt is openRoot, and the path it resolved.
+// openRootAt opens the checkout's root, refusing one that is not a filesystem's root, the
+// guest root's, or one that is not ext4, and answers the path it resolved.
 func (m *Mount) openRootAt() (*os.File, string, error) {
 	// ABSOLUTE, as the mount table names every mount point.
 	abs, err := filepath.Abs(m.Dir)
