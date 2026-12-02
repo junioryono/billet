@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -390,7 +391,7 @@ func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request, host stri
 	// THE GUEST'S ANSWER CARRIES ITS OWN, made private (modifyPreviewResponse).
 	w.Header().Del("Cache-Control")
 
-	s.previewProxy(b).ServeHTTP(pw, r.WithContext(ctx))
+	s.previewProxy(b).ServeHTTP(pw, r.WithContext(ctx)) //nolint:contextcheck // ctx reaches the rewrite in the request it is handed, through the proxy
 }
 
 // previewOriginAllowed says the request may be served by its Origin: none, or a preview of
@@ -1042,7 +1043,7 @@ func (s *Server) rewritePreview(pr *httputil.ProxyRequest, b *previewBinding) {
 	h := pr.Out.Header
 	// A BREACH OF THE PREVIEW CONTRACT IS COUNTED AND SAID, read before anything is
 	// taken out (ADR-045): the request is still served, stripped.
-	s.reportBreaches(h, b)
+	s.reportBreaches(pr.In.Header, b)
 	webauth.StripCookies(h)
 	webauth.StripFrontDoor(h)
 	s.stripAssertions(h)
@@ -1092,16 +1093,19 @@ type PreviewObserver interface {
 	PreviewStripped(reason string)
 }
 
-// reportBreaches counts what h carries that a front end covering the preview domain
-// adds, and warns once for b, naming the fields and cookies, never what they hold.
+// reportBreaches counts what h, the request as the browser sent it, carries that a
+// front end covering the preview domain adds, and warns once for b, naming the fields
+// and cookies, never what they hold.
 func (s *Server) reportBreaches(h http.Header, b *previewBinding) {
-	var reasons, names []string
+	var reasons []string
+	warned := b == nil || b.breachWarned.Load()
+	names := map[string]bool{}
 	add := func(reason, name string) {
 		if !slices.Contains(reasons, reason) {
 			reasons = append(reasons, reason)
 		}
-		if !slices.Contains(names, name) {
-			names = append(names, name)
+		if !warned {
+			names[name] = true
 		}
 	}
 
@@ -1114,7 +1118,7 @@ func (s *Server) reportBreaches(h http.Header, b *previewBinding) {
 			}
 		}
 		if strings.Contains(strings.ToLower(canonical), "authorization") {
-			if _, issued := s.credentialIn(h.Values(name)); issued {
+			if s.credentialIn(h.Values(name)).issued == issuerEdge {
 				add(BreachIssuerToken, canonical)
 			}
 		}
@@ -1145,10 +1149,11 @@ func (s *Server) reportBreaches(h http.Header, b *previewBinding) {
 			o.PreviewStripped(r)
 		}
 	}
-	if b != nil && b.breachWarned.CompareAndSwap(false, true) {
+	if !warned && b.breachWarned.CompareAndSwap(false, true) {
 		s.opts.Log.Warn("a preview request carried what a front end adds; it was taken out before the guest "+
 			"was sent the request, and the preview contract is not kept: no identity front end may cover the "+
-			"preview domain (ADR-045)", "workspace", b.target.Workspace, "fields", strings.Join(names, ", "))
+			"preview domain (ADR-045)", "workspace", b.target.Workspace,
+			"fields", strings.Join(slices.Sorted(maps.Keys(names)), ", "))
 	}
 }
 
@@ -1324,18 +1329,39 @@ func startsBilletToken(credential string) bool {
 // password each; and a value a hop folded from two fields is read as each. Anything else
 // is the application's, and is forwarded.
 func (s *Server) billetCredential(values []string) bool {
-	minted, issued := s.credentialIn(values)
+	found := s.credentialIn(values)
 
-	return minted || issued
+	return found.minted || found.issued != issuerNone
 }
 
-// credentialIn is billetCredential's reading, saying which it found: a credential of
-// billet's own minting, or a trusted issuer's token for the edge's audience.
-func (s *Server) credentialIn(values []string) (minted, issued bool) {
-	var parts []string
+// credentials is what credentialIn found in a field's values: a credential of billet's
+// own minting, and the surest a trusted issuer's token was the edge's.
+type credentials struct {
+	minted bool
+	issued issuerReading
+}
+
+// issuerReading is what a token naming a trusted issuer is to the edge, read by its
+// audience: none, one whose audience could not be read (could-not-tell, which is
+// dropped as the edge's but proves no front end), or one for the edge's own audience.
+type issuerReading int
+
+const (
+	issuerNone issuerReading = iota
+	issuerUnsure
+	issuerEdge
+)
+
+// credentialIn is billetCredential's reading of every value and every part, saying
+// what it found: a minted token in one never hides an issuer's token in another.
+func (s *Server) credentialIn(values []string) credentials {
+	var found credentials
+	issued := func(r issuerReading) { found.issued = max(found.issued, r) }
+
+	parts := make([]string, 0, len(values))
 	for _, v := range values {
 		if holdsBilletToken(v) {
-			return true, false
+			found.minted = true
 		}
 		parts = append(parts, strings.Split(v, ",")...)
 	}
@@ -1353,11 +1379,9 @@ func (s *Server) credentialIn(values []string) (minted, issued bool) {
 		// bearer token, and a guest is sent it under no other either. So is a trusted
 		// issuer's token, which the edge accepts as a bearer token and a guest could replay.
 		if startsBilletToken(credential) {
-			return true, false
+			found.minted = true
 		}
-		if s.trustedIssuerToken(credential) {
-			return false, true
-		}
+		issued(s.issuerToken(credential))
 
 		// A BASIC CREDENTIAL IS READ AS WHAT IT ENCODES: a key given as its user or its
 		// password is still the key, held to the whole-length rule a parameter is, so an
@@ -1369,37 +1393,42 @@ func (s *Server) credentialIn(values []string) (minted, issued bool) {
 			}
 			user, password, _ := strings.Cut(decoded, ":")
 			if holdsBilletToken(decoded) {
-				return true, false
+				found.minted = true
 			}
-			if s.trustedIssuerToken(user) || s.trustedIssuerToken(password) {
-				return false, true
-			}
+			issued(s.issuerToken(user))
+			issued(s.issuerToken(password))
 		}
 	}
 
-	return false, false
+	return found
 }
 
-// trustedIssuerToken says a credential is a token naming an issuer this control
-// plane trusts.
+// issuerToken is what a credential naming an issuer this control plane trusts is to
+// the edge.
 //
-// ONLY ONE FOR THE EDGE'S OWN AUDIENCE (#1118, ADR-045), read unverified by the
-// audience the issuer's verifier takes: an application signing its people in at
-// the same identity provider holds a token for its own client, which the edge
-// would refuse, and its guest is handed it. One whose audience cannot be read is
-// could-not-tell, and is the edge's.
-func (s *Server) trustedIssuerToken(credential string) bool {
+// ONLY ONE FOR THE EDGE'S OWN AUDIENCE IS THE EDGE'S (#1118, ADR-045), read unverified
+// by the audience the issuer's verifier takes: an application signing its people in
+// at the same identity provider holds a token for its own client, which the edge would
+// refuse, and its guest is handed it. One whose audience cannot be read is
+// could-not-tell: dropped as the edge's, never counted as a front end's.
+func (s *Server) issuerToken(credential string) issuerReading {
 	iss, ok := oidc.IssuerOf(credential)
 	if !ok {
-		return false
+		return issuerNone
 	}
 	issuer, trusted := s.issuerNamed(iss)
 	if !trusted {
-		return false
+		return issuerNone
 	}
-	holds, readable := oidc.AudienceOf(credential, issuer.Verifier.Audience())
 
-	return holds || !readable
+	switch holds, readable := oidc.AudienceOf(credential, issuer.Verifier.Audience()); {
+	case !readable:
+		return issuerUnsure
+	case holds:
+		return issuerEdge
+	}
+
+	return issuerNone
 }
 
 // modifyPreviewResponse is a guest's answer as a browser is sent it: kept out of every

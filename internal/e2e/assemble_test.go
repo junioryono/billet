@@ -35,6 +35,9 @@ type assembled struct {
 	wire *app.ServingWire
 	// edge is the edge the controller serves, its address nil without one.
 	edge *app.ServingEdge
+	// metrics is the control plane's metrics endpoint, served as runServer serves it
+	// when server.metrics names one; nil without.
+	metrics *app.Metrics
 	// close stops the wire, joins the controller's loops and closes the
 	// ledger, which the next incarnation over the same directory needs.
 	// Idempotent; the cleanup calls it too.
@@ -78,6 +81,17 @@ func openAssembled(
 		t.Fatalf("app.OpenControlPlane: %v", err)
 	}
 
+	// THE CONTROL PLANE'S METRICS, BEFORE THE CLAIM AND WITH runServer'S SOURCES, so what
+	// the edge counts is what an endpoint serves.
+	served, err := app.ServeMetrics(t.Context(), "server", cfg.Server.Metrics, cp.LedgerMetrics(),
+		cp.GitHubMetrics(), cp.EdgeMetrics())
+	if err != nil {
+		_ = cp.Close()
+
+		t.Fatalf("app.ServeMetrics: %v", err)
+	}
+	t.Cleanup(func() { served.Close(context.WithoutCancel(t.Context())) })
+
 	// THE CONTROLLER'S OWN LOOPS END AT CLOSE, not with the test's context:
 	// t.Context() is cancelled before the cleanups run, and a restarted stack
 	// closes this one itself before it opens the same directory.
@@ -91,7 +105,7 @@ func openAssembled(
 		t.Fatalf("BecomeController: %v", err)
 	}
 
-	c := &assembled{ctl: ctl}
+	c := &assembled{ctl: ctl, metrics: served}
 
 	var closed sync.Once
 

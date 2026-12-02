@@ -16,6 +16,7 @@ import (
 	"net/textproto"
 	"net/url"
 	"os"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -2681,31 +2682,40 @@ func TestABreachOfThePreviewContractIsCountedAndSaid(t *testing.T) {
 	b := pr.signIn()
 	cookie := pr.openPreview(b)
 	host := previewHostOf(3000, aWorkspace)
+	key := "bak_" + strings.Repeat("Q", 43)
 
-	// THE APPLICATION'S OWN: its token from the same issuer for its own client, its
-	// cookies, and a key its client chose to send.
+	// THE APPLICATION'S OWN, AND A CLIENT'S: its token from the same issuer for its own
+	// client, its cookies, a key its client chose to send in a field of its own and in
+	// an authorization field, and an issuer's token whose audience cannot be read, which
+	// is dropped as could-not-tell but proves no front end.
+	audienceless := unsignedToken(`{"iss":"https://idp.example.com","sub":"u-1"}`)
 	own := pr.at(http.MethodGet, host, "/own", func(req *http.Request) {
 		req.AddCookie(cookie)
 		req.AddCookie(&http.Cookie{Name: "app", Value: "mine"})
 		req.Header.Set("Authorization", "Bearer "+
 			unsignedToken(`{"iss":"https://idp.example.com","aud":"the-application"}`))
-		req.Header.Set("X-Api-Key", "bak_"+strings.Repeat("Q", 43))
+		req.Header.Set("X-Api-Key", key)
 		req.Header.Set("X-Original-Authorization", "Bearer bat_"+strings.Repeat("Z", 43))
+		req.Header.Set("X-Forwarded-Authorization", "Bearer "+audienceless)
 	})
 	if own.Code != http.StatusOK || len(counts.snapshot()) != 0 || strings.Contains(logs.String(), "ADR-045") {
 		t.Fatalf("the application's own request answered %d, counted %v, and logged %q; want served, none "+
 			"counted and nothing said", own.Code, counts.snapshot(), logs.String())
 	}
+	if last := pr.lastGuestRequest(); last.Header.Get("X-Forwarded-Authorization") != "" {
+		t.Errorf("an issuer's token whose audience cannot be read reached the guest")
+	}
 
 	const secret = "front-door-secret-value"
+	edgeToken := unsignedToken(`{"iss":"https://idp.example.com","aud":"billet-edge","s":"` + secret + `"}`)
 	breach := func(req *http.Request) {
 		req.AddCookie(cookie)
 		req.AddCookie(&http.Cookie{Name: "GCP_IAP_UID", Value: secret})
 		req.AddCookie(&http.Cookie{Name: "CF_Authorization", Value: secret})
 		req.Header.Set("Cf-Access-Jwt-Assertion", secret)
 		req.Header.Set("X-Goog-Iap-Jwt-Assertion", secret)
-		req.Header.Set("Authorization", "Bearer "+
-			unsignedToken(`{"iss":"https://idp.example.com","aud":"billet-edge","s":"`+secret+`"}`))
+		// AN EDGE TOKEN BEHIND A CLIENT'S KEY IN ONE FIELD is still counted.
+		req.Header.Set("Authorization", "Bearer "+key+", Bearer "+edgeToken)
 	}
 	for range 2 {
 		if got := pr.at(http.MethodGet, host, "/breach", breach); got.Code != http.StatusOK {
@@ -2722,25 +2732,68 @@ func TestABreachOfThePreviewContractIsCountedAndSaid(t *testing.T) {
 	if n := strings.Count(said, "ADR-045"); n != 1 {
 		t.Errorf("two breaching requests of one binding warned %d times; want once: %q", n, said)
 	}
-	for _, field := range []string{"Cf-Access-Jwt-Assertion", "X-Goog-Iap-Jwt-Assertion", "cookie GCP_IAP_UID",
-		"cookie CF_Authorization", "Authorization", aWorkspace} {
-		if !strings.Contains(said, field) {
-			t.Errorf("the warning does not name %q: %q", field, said)
+	fields := warnedFields(t, said)
+	for _, field := range []string{"Authorization", "Cf-Access-Jwt-Assertion", "X-Goog-Iap-Jwt-Assertion",
+		"cookie CF_Authorization", "cookie GCP_IAP_UID"} {
+		if !slices.Contains(fields, field) {
+			t.Errorf("the warning names %q, not %q", fields, field)
 		}
 	}
-	if strings.Contains(said, secret) {
+	if !strings.Contains(said, aWorkspace) {
+		t.Errorf("the warning does not name the workspace: %q", said)
+	}
+	if strings.Contains(said, secret) || strings.Contains(said, edgeToken) || strings.Contains(said, key) {
 		t.Errorf("the warning quotes what a field held: %q", said)
 	}
 
 	// THE GUEST WAS SENT NONE OF IT.
-	pr.guest.mu.Lock()
-	last := pr.guest.reqs[len(pr.guest.reqs)-1]
-	pr.guest.mu.Unlock()
-	for name, values := range last.Header {
+	for name, values := range pr.lastGuestRequest().Header {
 		for _, v := range values {
-			if strings.Contains(v, secret) {
+			if strings.Contains(v, secret) || strings.Contains(v, edgeToken) {
 				t.Errorf("the guest was sent %s holding a front end's value", name)
 			}
 		}
 	}
+
+	// A FIELD THE PROXY TAKES OUT ITSELF is still counted: Proxy-Authorization, read as
+	// the browser sent it.
+	if got := pr.at(http.MethodGet, host, "/proxy", func(req *http.Request) {
+		req.AddCookie(cookie)
+		req.Header.Set("Proxy-Authorization", "Bearer "+edgeToken)
+	}); got.Code != http.StatusOK || counts.snapshot()[BreachIssuerToken] != 3 {
+		t.Errorf("an edge token in Proxy-Authorization answered %d and counted %v; want served and counted",
+			got.Code, counts.snapshot())
+	}
+
+	// ANOTHER BINDING WARNS OF ITS OWN: the once is a binding's, not the process's.
+	other := pr.openPreview(pr.signIn())
+	if got := pr.at(http.MethodGet, host, "/again", func(req *http.Request) {
+		req.AddCookie(other)
+		req.Header.Set("Cf-Access-Jwt-Assertion", secret)
+	}); got.Code != http.StatusOK {
+		t.Fatalf("a second binding's breach answered %d", got.Code)
+	}
+	if n := strings.Count(logs.String(), "ADR-045"); n != 2 {
+		t.Errorf("a second binding's breach brought the warnings to %d; want 2", n)
+	}
+}
+
+// warnedFields is the fields the one contract warning in logs names, as it lists them.
+func warnedFields(t *testing.T, logs string) []string {
+	t.Helper()
+
+	m := regexp.MustCompile(`fields="([^"]*)"`).FindStringSubmatch(logs)
+	if m == nil {
+		t.Fatalf("no warning names its fields: %q", logs)
+	}
+
+	return strings.Split(m[1], ", ")
+}
+
+// lastGuestRequest is the request the guest was sent last.
+func (pr *previewRig) lastGuestRequest() *http.Request {
+	pr.guest.mu.Lock()
+	defer pr.guest.mu.Unlock()
+
+	return pr.guest.reqs[len(pr.guest.reqs)-1]
 }

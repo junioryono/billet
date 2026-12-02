@@ -17,7 +17,6 @@ import (
 	"github.com/junioryono/billet/internal/browserctl"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/dispatch"
-	"github.com/junioryono/billet/internal/edge"
 	"github.com/junioryono/billet/internal/flightrecorder"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/nodeplane"
@@ -121,9 +120,9 @@ type ControlPlane struct {
 	// listenerTimings joins this plane's listeners to its metrics endpoint, either of
 	// which may start first.
 	listenerTimings *server.ListenerTimings
-	// previewObserver counts the edge's breaches of the preview contract, set by
-	// EdgeMetrics' attach before the edge is served; nil counts none.
-	previewObserver edge.PreviewObserver
+	// previewObserver joins the edge's breaches of the preview contract to the metrics
+	// endpoint, either of which may start first; it counts nothing until one attaches.
+	previewObserver *previewCounter
 
 	// self is the address OpenControlPlane made this plane at, for the reason a
 	// Controller records its own: the proofs were earned against what is there,
@@ -253,6 +252,7 @@ func OpenControlPlane(
 
 	cp := &ControlPlane{
 		listenerTimings: &server.ListenerTimings{},
+		previewObserver: &previewCounter{},
 
 		cfg:        cfg,
 		host:       host,

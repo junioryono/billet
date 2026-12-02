@@ -116,10 +116,6 @@ func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, plan
 		return nil, err
 	}
 
-	if opts.Previews != nil {
-		opts.Previews.Observer = observer
-	}
-
 	// A WORKSPACE IS REACHED ONLY OVER ITS NODE'S RELAY CHANNEL, and what reaches it is
 	// bound to the compute it runs on by one binding loop: a terminal always, wherever
 	// the node wire is served, and previews where they are configured.
@@ -153,7 +149,7 @@ func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, plan
 		}
 
 		opts.Previews = &edge.PreviewOptions{Domain: e.Previews.Domain, Parse: e.ParsePreviewHost,
-			Origin: e.PreviewOrigin, Source: bindings}
+			Origin: e.PreviewOrigin, Source: bindings, Observer: observer}
 	}
 
 	tlsConfig, err := edgeTLS(e)

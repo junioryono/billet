@@ -331,10 +331,10 @@ func numericTime(v any) (time.Time, bool) {
 // audienceHolds says aud, a string or a list of strings, names want.
 // AudienceOf says whether a JWT's aud holds want, read WITHOUT VERIFYING it, by the
 // rule Verify judges an audience by: what a guest should not be handed is what the
-// edge would take, whether or not its signature holds. readable is false for a
-// value that is no JWT, or one whose aud is absent or neither a string nor a list,
-// which the caller treats as could-not-tell.
-func AudienceOf(raw, want string) (holds, readable bool) {
+// edge would take, whether or not its signature holds. The second answer, readable,
+// is false for a value that is no JWT, or one whose aud is absent or neither a string
+// nor a list, which the caller treats as could-not-tell.
+func AudienceOf(raw, want string) (bool, bool) {
 	if len(raw) > maxTokenBytes {
 		return false, false
 	}

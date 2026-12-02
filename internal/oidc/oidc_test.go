@@ -830,7 +830,7 @@ func TestEachKeyOfASetIsUsableIgnoredOrMalformed(t *testing.T) {
 func TestAnAudienceIsReadAsVerifyJudgesOne(t *testing.T) {
 	t.Parallel()
 
-	jwt := func(payload string) string {
+	unsigned := func(payload string) string {
 		enc := base64.RawURLEncoding
 
 		return enc.EncodeToString([]byte(`{"alg":"RS256"}`)) + "." + enc.EncodeToString([]byte(payload)) + ".sig"
@@ -839,17 +839,48 @@ func TestAnAudienceIsReadAsVerifyJudgesOne(t *testing.T) {
 		raw             string
 		holds, readable bool
 	}{
-		{jwt(`{"aud":"edge"}`), true, true},
-		{jwt(`{"aud":["app","edge"]}`), true, true},
-		{jwt(`{"aud":"app"}`), false, true},
-		{jwt(`{"aud":["app",7]}`), false, true},
-		{jwt(`{"iss":"x"}`), false, false},
-		{jwt(`{"aud":7}`), false, false},
+		{unsigned(`{"aud":"edge"}`), true, true},
+		{unsigned(`{"aud":["app","edge"]}`), true, true},
+		{unsigned(`{"aud":"app"}`), false, true},
+		{unsigned(`{"aud":["app",7]}`), false, true},
+		{unsigned(`{"iss":"x"}`), false, false},
+		{unsigned(`{"aud":7}`), false, false},
 		{"not.a-jwt", false, false},
 		{"bat_" + strings.Repeat("A", 43), false, false},
 	} {
 		if holds, readable := AudienceOf(c.raw, "edge"); holds != c.holds || readable != c.readable {
 			t.Errorf("AudienceOf(%.40q) = %t, %t; want %t, %t", c.raw, holds, readable, c.holds, c.readable)
+		}
+	}
+}
+
+// AN ISSUER'S AUDIENCE IS THE ONE VERIFY HOLDS A TOKEN TO, never its client id: a
+// token AudienceOf reads as holding Audience() is one Verify takes, and one for the
+// browser client's id is refused by both, so the edge drops from a preview exactly the
+// bearers it would accept (ADR-045).
+func TestAnIssuersAudienceIsTheOneVerifyHolds(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeIssuer(t)
+	key := rsaKeyOf(t, 2048)
+	f.setKeys(rsaJWK("r1", &key.PublicKey))
+	now := time.Now()
+	i := issuerFor(f, Config{Audience: "billet", ClientID: "billet-browser"})
+
+	if i.Audience() != "billet" {
+		t.Fatalf("Audience() = %q, want the configured audience", i.Audience())
+	}
+
+	for aud, accepted := range map[string]bool{"billet": true, "billet-browser": false} {
+		claims := claimsAt(f, now)
+		claims["aud"] = aud
+		raw := sign(t, jwt.SigningMethodRS256, "r1", claims, key)
+
+		_, err := i.Verify(t.Context(), raw, now)
+		holds, readable := AudienceOf(raw, i.Audience())
+		if (err == nil) != accepted || holds != accepted || !readable {
+			t.Errorf("a token for %q: Verify %v, AudienceOf %t (readable %t); want both to say %t", aud, err,
+				holds, readable, accepted)
 		}
 	}
 }

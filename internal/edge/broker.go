@@ -412,6 +412,11 @@ func (s *Server) brokerCallback(w http.ResponseWriter, r *http.Request) {
 		to += "?" + forward.Encode()
 	}
 
+	// AN EMPTY FRAGMENT OF ITS OWN: a redirect without one inherits the fragment the
+	// provider's redirect here carried (RFC 9110 section 10.2.2), where a token the
+	// guest's script reads from location.hash could sit.
+	to += "#"
+
 	http.Redirect(w, r, to, http.StatusSeeOther)
 }
 

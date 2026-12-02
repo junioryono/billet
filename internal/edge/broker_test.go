@@ -106,6 +106,11 @@ func TestAnApplicationsSignInIsBrokeredToItsCallback(t *testing.T) {
 	if forwarded := got.Query(); forwarded.Get("iss") != "https://provider.example" || len(forwarded) != 3 {
 		t.Errorf("the callback forwarded %v; want code, state and iss alone", forwarded)
 	}
+	// AN EMPTY FRAGMENT OF ITS OWN, so the browser carries none of the provider's redirect
+	// to the guest's page, where its script would read it.
+	if raw := back.Header().Get("Location"); !strings.HasSuffix(raw, "#") {
+		t.Errorf("the callback's Location %q has no fragment of its own, so it inherits the provider's", raw)
+	}
 
 	// ONCE: the ticket is spent.
 	if again := pr.do(http.MethodGet, answer, b.send); again.Code != http.StatusForbidden {

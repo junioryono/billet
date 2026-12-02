@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -42,15 +43,18 @@ func TestThePreviewContractIsStatedAndABreachSaid(t *testing.T) {
 	for name, tc := range map[string]struct {
 		listen string
 		skip   bool
-		count  float64
+		count  map[string]float64
 		err    error
 		want   []string
 		absent []string
 		reads  int
 	}{
-		"no count": {listen: "127.0.0.1:9464", reads: 1, absent: []string{"WARN", "could not tell"}},
-		"a count": {listen: "127.0.0.1:9464", count: 3, reads: 1,
-			want: []string{"WARN 3 preview requests", "billet_edge_preview_stripped_total"}},
+		"no count": {listen: "127.0.0.1:9464", count: map[string]float64{"assertion": 0, "issuer_token": 0},
+			reads: 1, absent: []string{"WARN", "could not tell"}},
+		"a count": {listen: "127.0.0.1:9464",
+			count: map[string]float64{"assertion": 2, "cloudflare_access": 0, "issuer_token": 1}, reads: 1,
+			want:   []string{"WARN", "by reason: assertion 2, issuer_token 1)", "billet_edge_preview_stripped_total"},
+			absent: []string{"cloudflare_access 0", "3"}},
 		"a read that fails": {listen: "127.0.0.1:9464", err: errors.New("connection refused"), reads: 1,
 			want:   []string{"could not tell whether a preview request breached the contract: connection refused"},
 			absent: []string{"WARN"}},
@@ -61,7 +65,7 @@ func TestThePreviewContractIsStatedAndABreachSaid(t *testing.T) {
 			t.Parallel()
 
 			reads := 0
-			scrape := func(_ context.Context, listen string) (float64, error) {
+			scrape := func(_ context.Context, listen string) (map[string]float64, error) {
 				reads++
 				if listen != tc.listen {
 					t.Errorf("scraped %q, want the configured %q", listen, tc.listen)
@@ -102,10 +106,10 @@ func TestNoPreviewsStateNoContract(t *testing.T) {
 
 	var out bytes.Buffer
 	reportPreviewContract(t.Context(), cli.Env{Stdout: &out, Stderr: &out}, cfg, false,
-		func(context.Context, string) (float64, error) {
+		func(context.Context, string) (map[string]float64, error) {
 			t.Error("the endpoint was read for a deployment without previews")
 
-			return 0, nil
+			return nil, nil
 		})
 	if out.Len() != 0 {
 		t.Errorf("a deployment without previews was told %q", out.String())
@@ -127,12 +131,25 @@ func TestTheBreachCountIsReadFromTheEndpoint(t *testing.T) {
 
 	for name, tc := range map[string]struct {
 		handler http.HandlerFunc
-		want    float64
+		want    map[string]float64
 		err     string
 	}{
 		"every reason summed": {handler: func(w http.ResponseWriter, _ *http.Request) {
 			_, _ = io.WriteString(w, exposition) //nolint:errcheck // the test reads what came back
-		}, want: 7},
+		}, want: map[string]float64{"assertion": 2, "cloudflare_access": 0, "issuer_token": 5}},
+		"a sample that is not a number": {handler: func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, exposition+`billet_edge_preview_stripped_total{reason="x"} NaN`+"\n") //nolint:errcheck // as above
+		}, err: "not a count"},
+		"a negative sample": {handler: func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, exposition+`billet_edge_preview_stripped_total{reason="x"} -9`+"\n") //nolint:errcheck // as above
+		}, err: "not a count"},
+		// AN ANSWER PAST THE BOUND is could-not-tell, never what fitted: a positive sample
+		// beyond it would otherwise read as none.
+		"an answer past the bound": {handler: func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, `billet_edge_preview_stripped_total{reason="assertion"} 0`+"\n"+ //nolint:errcheck // as above
+				"# "+strings.Repeat("x", maxScrapeBytes)+"\n"+
+				`billet_edge_preview_stripped_total{reason="issuer_token"} 4`+"\n")
+		}, err: "larger than"},
 		"no such family": {handler: func(w http.ResponseWriter, _ *http.Request) {
 			_, _ = io.WriteString(w, `billet_scrape_up{source="ledger"} 1`+"\n") //nolint:errcheck // as above
 		}, err: "reports no billet_edge_preview_stripped_total"},
@@ -157,7 +174,7 @@ func TestTheBreachCountIsReadFromTheEndpoint(t *testing.T) {
 
 			got, err := scrapeStripped(t.Context(), strings.TrimPrefix(srv.URL, "http://"))
 			switch {
-			case tc.err == "" && (err != nil || got != tc.want):
+			case tc.err == "" && (err != nil || !maps.Equal(got, tc.want)):
 				t.Errorf("read %v, %v; want %v", got, err, tc.want)
 			case tc.err != "" && (err == nil || !strings.Contains(err.Error(), tc.err)):
 				t.Errorf("read %v, %v; want an error saying %q", got, err, tc.err)
