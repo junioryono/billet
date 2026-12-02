@@ -62,14 +62,14 @@ var secretPatterns = []struct {
 	{
 		// ANY FIELD NAMED FOR A CREDENTIAL, under any spelling a name can have between its quotes
 		// (session_token, OPENAI_API_KEY, x-api-key, db.password, "Api Key", aws:secret), in
-		// double or single quotes, escaped or not: a plain quoted string value alone, and
-		// anything else that begins a value (a list, an object, an escaped string, a string cut
-		// off) with everything after it to the end of the text. A value is never matched for
-		// its end, which nesting, a quoted bracket, an escape or a cut can each fool; what
-		// follows it in the guest's output is lost, which is the price, since the probe's own
+		// double or single quotes, escaped any number of times or not, before a `:` or a `=>`:
+		// its value and everything after it, to the end of the text. A value is never matched
+		// for its end, which every round of review found a way to fool (a quoted bracket, a
+		// nesting, an escape, a doubled quote, a cut, a prefixed literal); what follows a
+		// credential in the guest's output is lost, which is the price, since the probe's own
 		// result lines are read before anything is redacted.
-		regexp.MustCompile(`(?i)(["'][^"'\\\n]*?(?:key|token|secret|password|credential)[^"'\\\n]*\\?["']\s*:\s*)` +
-			`(?:"(?:[^"\\\n]|\\[^\n])*"|'(?:[^'\\\n]|\\[^\n])*'|["'\[{\\][\s\S]*)`),
+		regexp.MustCompile(`(?i)((?:"[^"\\\n]*?(?:key|token|secret|password|credential)[^"\\\n]*\\*"|` +
+			`'[^'\\\n]*?(?:key|token|secret|password|credential)[^'\\\n]*\\*')\s*(?::|=>)\s*)[\s\S]*`),
 		`${1}"<redacted>"`,
 	},
 	{regexp.MustCompile(`(?im)^(\s*key\s*=\s*)\S+`), "${1}<redacted>"},
@@ -80,16 +80,17 @@ var secretPatterns = []struct {
 	{regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{16,}`), "<redacted>"},
 }
 
-// credentialField is a field name a credential is kept under: the names secretPatterns
-// redacts in text.
+// credentialField is a field name of a record the harness builds itself under which a
+// credential is kept: its own fields are named plainly, so this is narrower than the names the
+// text's pattern finds in a guest's output.
 var credentialField = regexp.MustCompile(`(?i)^[a-z0-9_.]*(?:key|token|secret|password|credential)[a-z0-9_.]*$`)
 
 // ansiEscape is a terminal's colour or cursor sequence, which jq and others print on a pty
 // and which would otherwise sit between a field's name and its value.
 var ansiEscape = regexp.MustCompile(`\x1b\[[0-9;?]*[A-Za-z]`)
 
-// asciiEscape is a JSON escape of a printable ASCII character.
-var asciiEscape = regexp.MustCompile(`\\u00[2-7][0-9a-fA-F]`)
+// asciiEscape is a JSON escape of a printable ASCII character, DEL excluded.
+var asciiEscape = regexp.MustCompile(`\\u00(?:[2-6][0-9a-fA-F]|7[0-9a-eA-E])`)
 
 // redactText replaces every credential secretPatterns finds in plain text, its terminal
 // sequences removed first.

@@ -300,12 +300,20 @@ func TestAgentHomeRedactsACredentialItCannotBound(t *testing.T) {
 		`{"token":[["a"],["opaque-first"]]} after`:                        `{"token":"<redacted>"`,
 		`{"token":[{"v":["a"]},"opaque-first"]}`:                          `{"token":"<redacted>"`,
 		"{\"x-api-key\": [\n  \"a\",\n  \"opaque-first\"\n]}\nlater line": `{"x-api-key": "<redacted>"`,
-		`{"token":"bounded","next":"kept"}`:                               `{"token":"<redacted>","next":"kept"}`,
+		`{"token":"bounded","next":"opaque-first"}`:                       `{"token":"<redacted>"`,
 		`{"body":"{\"token\":\"opaque-first\"}"}`:                         `{"body":"{\"token\":"<redacted>"`,
-		`{'token': 'opaque-first', 'next': 'kept'}`:                       `{'token': "<redacted>", 'next': 'kept'}`,
-		`{"Api Key":"opaque-first"}`:                                      `{"Api Key":"<redacted>"}`,
-		`{"aws:secret":"opaque-first"}`:                                   `{"aws:secret":"<redacted>"}`,
-		`{"to\u006ben":"opaque-first"}`:                                   `{"token":"<redacted>"}`,
+		`{"a":"{\"b\":\"{\\\"token\\\":\\\"opaque-first\\\"}\"}"}`:        `{"a":"{\"b\":\"{\\\"token\\\":"<redacted>"`,
+		`{'token': 'opaque-first', 'next': 'kept'}`:                       `{'token': "<redacted>"`,
+		`{'token': b'opaque-first'}`:                                      `{'token': "<redacted>"`,
+		`"password": 'a''opaque-first'`:                                   `"password": "<redacted>"`,
+		`{"token"=>"opaque-first"}`:                                       `{"token"=>"<redacted>"`,
+		`{"token owner's copy":"opaque-first"}`:                           `{"token owner's copy":"<redacted>"`,
+		`{"Api Key":"opaque-first"}`:                                      `{"Api Key":"<redacted>"`,
+		`{"aws:secret":"opaque-first"}`:                                   `{"aws:secret":"<redacted>"`,
+		`{"to\u006ben":"opaque-first"}`:                                   `{"token":"<redacted>"`,
+		`{"\u0054OKEN":"opaque-first"}`:                                   `{"TOKEN":"<redacted>"`,
+		`{"password":"\u0022opaque-first"}`:                               `{"password":"<redacted>"`,
+		`no credential \u007f here`:                                       `no credential \u007f here`,
 	} {
 		if got := redactText("before " + in); got != "before "+want {
 			t.Errorf("%q redacted as %q, want %q", in, got, "before "+want)
@@ -970,25 +978,24 @@ func TestAgentHomeACompromisedHolderLeavesTheNewHoldersLock(t *testing.T) {
 func TestAgentHomeRedactsWhatAGuestShowedOfACredential(t *testing.T) {
 	t.Parallel()
 
+	// WHAT NO FIELD NAMES FIRST, since a credential's field takes the rest of the text with it.
 	in := `ceph rw,name=billet-home-x,secret=AQBxyz==,ms_mode=secure` + "\n" +
-		`{"claudeAiOauth":{"accessToken":"sk-ant-oat01-abcdefghijklmnop","refreshToken":"rt-with-\"quote\"-def",` +
-		`"expiresAt":1}}` + "\n" +
-		`{"OPENAI_API_KEY":"sk-proj-abcdefghijklmnopqrst","fsid":"f","key":"AQBkey=="}` + "\n" +
 		`Authorization: Bearer tok-in-a-header` + "\n" +
 		`a bare eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig in a log line` + "\n" +
-		"\x1b[1;34m\"session_token\"\x1b[0m\x1b[1;39m: \x1b[0;32m\"colour-tok\"\x1b[0m" + "\n" +
 		"[client.billet-home-x]\n\tkey = AQBkeyringvalueAAAAAAAAAAAAAAAAAAAAAAAAAA==\n" +
-		`{"aws":{"secret_access_key":"wJalrXUt"}}` + "\n" +
 		// A KEY ALONE, as `ceph auth print-key` prints one: 28 bytes, 40 characters.
 		"AQBCYXJlS2V5T2ZUd2VudHlFaWdodEJ5dGVzIQ==" + "\n" +
-		// PRINTED under a dotted name, which only the text's patterns see.
-		`{"db.password":"printedvalue52","refreshes":3}` + "\n" +
-		// LAST, since a credential's list or object takes the rest of the text with it.
-		`{"tokens":{"id_token":"eyJhbGc.eyJzdWI.c2ln","access_token":"opaque-at","refresh_token":"rt_1"}}` + "\n"
+		`{"claudeAiOauth":{"accessToken":"sk-ant-oat01-abcdefghijklmnop","refreshToken":"rt-with-\"quote\"-def",` +
+		`"expiresAt":1}}` + "\n"
 
-	// EACH CONTAINER ALONE TOO, since in one text the first takes the others with it and so
-	// would hide a failure of theirs.
+	// EACH FIELD ALONE TOO, since in one text the first takes the others with it and so would
+	// hide a failure of theirs.
 	for _, alone := range []string{
+		`{"claudeAiOauth":{"accessToken":"sk-ant-oat01-abcdefghijklmnop","refreshToken":"rt-with-\"quote\"-def"}}`,
+		`{"OPENAI_API_KEY":"sk-proj-abcdefghijklmnopqrst","fsid":"f","key":"AQBkey=="}`,
+		"\x1b[1;34m\"session_token\"\x1b[0m\x1b[1;39m: \x1b[0;32m\"colour-tok\"\x1b[0m",
+		`{"aws":{"secret_access_key":"wJalrXUt"}}`,
+		`{"db.password":"printedvalue52","refreshes":3}`,
 		`{"tokens":{"id_token":"eyJhbGc.eyJzdWI.c2ln","access_token":"opaque-at","refresh_token":"rt_1"}}`,
 		`{"access-token":["printedvalue51"]}`,
 		`{"db.credential":{"v":"printedvalue53}leak53"}}`,
@@ -1000,7 +1007,10 @@ func TestAgentHomeRedactsWhatAGuestShowedOfACredential(t *testing.T) {
 		}
 
 		for _, form := range []string{redactText(alone), string(redactSecrets(doc))} {
-			for _, secret := range []string{"opaque-at", "rt_1", "eyJ", "printedvalue5", "leak5"} {
+			for _, secret := range []string{
+				"opaque-at", "rt_1", "eyJ", "printedvalue5", "leak5", "sk-ant", "quote", "def", "sk-proj", "AQBkey",
+				"colour-tok", "wJalrXUt",
+			} {
 				if strings.Contains(form, secret) {
 					t.Errorf("%q survived in %s", secret, form)
 				}
@@ -1026,7 +1036,7 @@ func TestAgentHomeRedactsWhatAGuestShowedOfACredential(t *testing.T) {
 			}
 		}
 
-		for _, kept := range []string{"ms_mode=secure", "expiresAt", `fsid`, "in a log line"} {
+		for _, kept := range []string{"ms_mode=secure", "in a log line", "[client.billet-home-x]"} {
 			if !strings.Contains(got, kept) {
 				t.Errorf("%q, which is no credential, was lost: %s", kept, got)
 			}
