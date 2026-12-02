@@ -134,3 +134,14 @@ Its permissions are the owner's to choose (`bedrock:InvokeModel` and `bedrock:In
 ## Round eight (2026-11-30, 20.2.0)
 
 - **A create interrupted before its marks is finished by the next converge.** The role records a create under `config-key billet/homes/creating/<fs>` (only an administrator can write it; the provisioning identity was refused `EACCES`), creates the volume, marks every pool while the record stands, and removes the record once each pool carries the mark. With the record set and `rolehomes5` created by hand and left unmarked, the next converge marked both pools and removed the record; a fresh `rolehomes4` left no record after its first pass and changed nothing on its second; the unrelated unmarked `rolehomes` was still refused. `config-key get` prints the value on stdout and answers rc 2 for an absent key; `rm` of an absent key answers 0.
+
+## EFS homes: the control plane's half (2026-12-02, a development AWS account, us-west-2)
+
+`TestLiveEFSHomesCheck` (internal/ops/host) and `TestLiveEFSHomes` (internal/app), run against an encrypted EFS file system made for the run with no mount target, and a role the caller could assume whose identity policy allowed `ClientMount` and `ClientWrite` through any access point of the account's; both removed afterwards by id.
+- **No policy:** a file system made without one answers `DescribeFileSystemPolicy` with `PolicyNotFound`, and `billet check` refuses it for that.
+- **billet's policy, as AWS stores it:** written with `efshome.DenyOnlyPolicy`, it comes back pretty-printed, a single action as a string and several as a list, `Principal` as `{"AWS": "*"}`, conditions as strings; `efshome.JudgePolicy` passes it whole.
+- **An owner's access point:** created by billet's own client with the owner's forced uid and gid, root `/homes/<org>/<user>` and creation info `0700`, it is described back `available` with exactly those fields, so `efshome.Spec.Prove` holds it at once (two owners, two access points, uids 1000000000 and 1000000001).
+- **A create asked again under its client token** answers `409 AccessPointAlreadyExists` with the existing access point's id in `AccessPointId`, and makes nothing: the file system held two access points after two owners and one repeated create.
+- **The mint:** `sts:AssumeRole` on the client role from a caller that is itself an SSO role (role chaining) with a session policy naming one access point returns a credential expiring an hour later; `billet check`'s read-only mint, under a session policy naming an access point that does not exist, is accepted too, so STS judges a session policy's shape and not what it names.
+
+Not measured here, and measured by the node's tunnel (#1178) once a mount target is reachable: whether a credential minted for one owner's access point is refused on another's and with none, and the guest's view of a home whose files are owned by the access point's uid.

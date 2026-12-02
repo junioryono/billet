@@ -108,14 +108,3 @@ CommandResult.workspace.checkout_unsaved tag omitempty
 CommandResult.workspace.checkout_unsaved bool
 CommandResult.workspace.checkout_unread tag omitempty
 CommandResult.workspace.checkout_unread bool
-CommandResult.workspace.clone tag omitempty
-CommandResult.workspace.clone pointer
-CommandResult.workspace.clone.state string
-CommandResult.workspace.clone.reason tag omitempty
-CommandResult.workspace.clone.reason string
-CommandResult.workspace.clone.commit tag omitempty
-CommandResult.workspace.clone.commit string
-CommandResult.workspace.clone.golden_predates tag omitempty
-CommandResult.workspace.clone.golden_predates bool
-CommandResult.workspace.clone.not_asked tag omitempty
-CommandResult.workspace.clone.not_asked bool

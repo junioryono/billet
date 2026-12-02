@@ -84,13 +84,6 @@
       "sequence": 1934863907
     },
     "checkout_unsaved": true,
-    "checkout_unread": true,
-    "clone": {
-      "state": "CommandResult.workspace.clone.state",
-      "reason": "CommandResult.workspace.clone.reason",
-      "commit": "CommandResult.workspace.clone.commit",
-      "golden_predates": true,
-      "not_asked": true
-    }
+    "checkout_unread": true
   }
 }

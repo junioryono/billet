@@ -53,6 +53,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **A repository token reaches one guest's metadata, one repository and an hour, and the guest's helper answers git for https://github.com alone (#512).**
 - **A workspace's clone is authenticated by the guest's credential helper alone, so its repository token reaches no argument, environment, URL or `.git/config` (#1150).**
 - **A workspace's secrets reach one guest's receiver over vsock, never its metadata, a disk or a log, and only beside a token GitHub's proof minted (#1008).**
+- **An EFS home's credential is minted by the control plane for one owner's access point and an hour, reaches one node's memory and never its guest, and a file system without billet's deny-only policy is refused (#1176, #1177).**
 - **A 1Password service-account token is sealed under its scope's data key, opened only by a sync, and reaches only `op`'s environment (#1008).**
 - **A credential the node wire carries renders redacted everywhere but on the wire, and nothing logs a command whole (#1001).**
 - **What billet keeps at rest is sealed for its owner and row under a key the ledger never holds, and a key the ledger names is never answered by minting another (#1024).**

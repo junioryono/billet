@@ -52,5 +52,8 @@ RegisterRequest.workspaces.suspends tag omitempty
 RegisterRequest.workspaces.suspends bool
 RegisterRequest.workspaces.browsers tag omitempty
 RegisterRequest.workspaces.browsers bool
+RegisterRequest.workspaces.homes tag omitempty
+RegisterRequest.workspaces.homes slice
+RegisterRequest.workspaces.homes[].kind string
 RegisterRequest.deployment string
 RegisterRequest.incarnation string

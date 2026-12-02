@@ -308,6 +308,19 @@ func scrubbed(text string, deliveries nodeapi.WorkspaceDeliveries) string {
 
 			text = redactAll(text, values)
 		}
+
+		// AN EFS HOME'S CREDENTIAL, the same way.
+		if d.Home != nil && d.Home.EFS != nil {
+			var values []string
+
+			for _, c := range []*nodeapi.Credential{d.Home.EFS.SecretAccessKey, d.Home.EFS.SessionToken} {
+				if c != nil && len(c.Reveal()) >= minScrubbed {
+					values = append(values, c.Reveal())
+				}
+			}
+
+			text = redactAll(text, values)
+		}
 	}
 
 	return text

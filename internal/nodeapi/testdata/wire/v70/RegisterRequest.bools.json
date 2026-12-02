@@ -37,7 +37,12 @@
     ],
     "inventory_known": true,
     "workspaces": {
-      "store": "RegisterRequest.workspaces.store"
+      "store": "RegisterRequest.workspaces.store",
+      "homes": [
+        {
+          "kind": "RegisterRequest.workspaces.homes[0].kind"
+        }
+      ]
     },
     "deployment": "RegisterRequest.deployment",
     "incarnation": "RegisterRequest.incarnation"
@@ -80,7 +85,12 @@
     ],
     "workspaces": {
       "store": "RegisterRequest.workspaces.store",
-      "browsers": true
+      "browsers": true,
+      "homes": [
+        {
+          "kind": "RegisterRequest.workspaces.homes[0].kind"
+        }
+      ]
     },
     "deployment": "RegisterRequest.deployment",
     "incarnation": "RegisterRequest.incarnation"
@@ -123,7 +133,12 @@
     ],
     "workspaces": {
       "builds": true,
-      "store": "RegisterRequest.workspaces.store"
+      "store": "RegisterRequest.workspaces.store",
+      "homes": [
+        {
+          "kind": "RegisterRequest.workspaces.homes[0].kind"
+        }
+      ]
     },
     "deployment": "RegisterRequest.deployment",
     "incarnation": "RegisterRequest.incarnation"
@@ -166,7 +181,12 @@
     ],
     "workspaces": {
       "runs": true,
-      "store": "RegisterRequest.workspaces.store"
+      "store": "RegisterRequest.workspaces.store",
+      "homes": [
+        {
+          "kind": "RegisterRequest.workspaces.homes[0].kind"
+        }
+      ]
     },
     "deployment": "RegisterRequest.deployment",
     "incarnation": "RegisterRequest.incarnation"
@@ -209,7 +229,12 @@
     ],
     "workspaces": {
       "store": "RegisterRequest.workspaces.store",
-      "suspends": true
+      "suspends": true,
+      "homes": [
+        {
+          "kind": "RegisterRequest.workspaces.homes[0].kind"
+        }
+      ]
     },
     "deployment": "RegisterRequest.deployment",
     "incarnation": "RegisterRequest.incarnation"

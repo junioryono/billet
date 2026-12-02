@@ -8,3 +8,6 @@ WorkspaceCapability.suspends tag omitempty
 WorkspaceCapability.suspends bool
 WorkspaceCapability.browsers tag omitempty
 WorkspaceCapability.browsers bool
+WorkspaceCapability.homes tag omitempty
+WorkspaceCapability.homes slice
+WorkspaceCapability.homes[].kind string

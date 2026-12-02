@@ -27,7 +27,13 @@
   "instances": [
     ""
   ],
-  "workspaces": {},
+  "workspaces": {
+    "homes": [
+      {
+        "kind": ""
+      }
+    ]
+  },
   "deployment": "",
   "incarnation": ""
 }

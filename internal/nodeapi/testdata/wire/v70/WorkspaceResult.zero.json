@@ -42,8 +42,5 @@
   "secrets_held": {
     "epoch": 0,
     "sequence": 0
-  },
-  "clone": {
-    "state": ""
   }
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -34,11 +35,11 @@ func TestABrowserCapabilityCountsOnlyAtTheWireThatCarriesIt(t *testing.T) {
 	without := *said
 	without.Browsers = false
 
-	if got := negotiatedWorkspaces(said, nodeapi.VersionBrowserSessions-1); got != without {
+	if got := negotiatedWorkspaces(said, nodeapi.VersionBrowserSessions-1); !reflect.DeepEqual(got, without) {
 		t.Errorf("a capability negotiated at %d was %+v, want %+v", nodeapi.VersionBrowserSessions-1, got, without)
 	}
 
-	if got := negotiatedWorkspaces(said, nodeapi.VersionBrowserSessions); got != *said {
+	if got := negotiatedWorkspaces(said, nodeapi.VersionBrowserSessions); !reflect.DeepEqual(got, *said) {
 		t.Errorf("a capability negotiated at %d was %+v, want %+v", nodeapi.VersionBrowserSessions, got, *said)
 	}
 }
