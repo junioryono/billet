@@ -493,8 +493,8 @@ func TestOnlyASessionBilletOffersIsRecorded(t *testing.T) {
 	}
 
 	if _, _, err := a.CreateBrowserSession(t.Context(), aSessionRequest(app, g)); !errors.Is(err,
-		ErrBrowserRefused) {
-		t.Errorf("a session of a removed application = %v, want ErrBrowserRefused", err)
+		ErrApplicationRemoved) {
+		t.Errorf("a session of a removed application = %v, want ErrApplicationRemoved", err)
 	}
 
 	if got := usedOf(t, a); got.VCPU != 0 {

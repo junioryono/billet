@@ -130,6 +130,18 @@ func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, plan
 	// once the person is known to own the workspace.
 	opts.Attach = attach
 
+	// A BROWSER SESSION'S CDP where the API serves sessions (#1022): the same session, read
+	// again, on its node's relay channel.
+	var cdp *edgeBrowserCDP
+	if e.Applications != nil && cfg.Server.Browsers != nil {
+		cdp = &edgeBrowserCDP{a: a, every: cdpRecheck, log: log}
+		if plane != nil {
+			cdp.plane = plane
+		}
+
+		opts.Browsers = cdp
+	}
+
 	if e.Previews != nil {
 		if plane == nil {
 			return nil, errors.New("server.edge.previews: no node wire is served to reach a workspace through")
@@ -149,6 +161,10 @@ func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, plan
 	// stopping rather than outliving the wait.
 	life, stop := context.WithCancel(ctx)
 	attach.base = life
+
+	if cdp != nil {
+		cdp.base = life
+	}
 
 	srv, err := edge.New(life, opts)
 	if err != nil {
@@ -244,8 +260,20 @@ func edgeOptions(cfg *config.Config, a *alloc.Allocator, steering Steering, gete
 		apps = edgeApplications{a: a, now: time.Now}
 	}
 
+	// AN APPLICATION'S BROWSER SESSIONS where server.browsers runs them and the edge takes
+	// its keys (#1022): a session is an application's, and a person has none.
+	var apiOpts []api.Option
+	if e.Applications != nil && cfg.Server.Browsers != nil {
+		browsers, err := newEdgeBrowsers(cfg.Server.Browsers, a, steering.Browsers)
+		if err != nil {
+			return edge.Options{}, nil, nil, err
+		}
+
+		apiOpts = append(apiOpts, api.WithBrowsers(browsers, e.Origin()))
+	}
+
 	served, err := api.New(&edgeJobs{a: a, priors: newPriorsCache(a)}, workspaces, newEdgeSecrets(cfg, a), apps,
-		time.Now)
+		time.Now, apiOpts...)
 	if err != nil {
 		return edge.Options{}, nil, nil, err
 	}

@@ -21,6 +21,7 @@ import (
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/nodeapi"
+	"github.com/junioryono/billet/internal/workspace"
 )
 
 // ErrNoNode means no registered node can run a lease.
@@ -872,6 +873,12 @@ type Registrar interface {
 	// Lease supplies durable placement before a reported inventory grants ownership.
 	Lease(ctx context.Context, leaseID string) (*alloc.Lease, error)
 
+	// WorkspaceCompute supplies the host a reported instance that is a workspace's
+	// VMM is charged to (#1081), alloc.ErrComputeNotFound when it is none. ON THE
+	// INTERFACE, NOT ASSERTED: a store found without it would answer every compute
+	// unknown, and the inventory naming another host's would be accepted.
+	WorkspaceCompute(ctx context.Context, id string) (workspace.Compute, error)
+
 	// RegisterNode records the host and returns the row's new fencing epoch, which
 	// NodeGone must present to prove which incarnation it is talking about.
 	RegisterNode(ctx context.Context, reg alloc.NodeRegistration) (int64, error)
@@ -1492,7 +1499,7 @@ func (p *Plane) register(
 	negotiated int, nodeWire nodeapi.Range,
 ) (nodeapi.RegisterResponse, error) {
 	if req.InventoryKnown && p.registrar != nil {
-		if err := checkInventoryPlacement(ctx, req.Node, req.Instances, p.registrar.Lease); err != nil {
+		if err := checkInventoryPlacement(ctx, req.Node, req.Instances, p.registrar); err != nil {
 			return nodeapi.RegisterResponse{}, err
 		}
 	}
@@ -1888,7 +1895,7 @@ func (p *Plane) reconcileInventory(
 	}
 
 	// Placement reads may wait on the ledger; unrelated nodes must keep polling.
-	if err := checkInventoryPlacement(ctx, node, running, p.registrar.Lease); err != nil {
+	if err := checkInventoryPlacement(ctx, node, running, p.registrar); err != nil {
 		return 0, err
 	}
 
@@ -1912,8 +1919,22 @@ func (p *Plane) reconcileInventory(
 		return 0, err
 	}
 
+	// THE CLEANUP IS BEST EFFORT, THE AUTHORITY IS NOT. The list's placement is judged
+	// above, and an answer is what its node destroys orphans on (#1081): a failure to
+	// free some unrelated quarantined lease would otherwise hold every orphan, and
+	// every recovery, on the host for as long as it lasted. But the resolver's write
+	// transaction is also what proves this controller still holds the claim, so a
+	// failure before its body ran (the claim lost or unreadable, the transaction not
+	// begun) answers nothing and adopts nothing: could-not-tell is never yes.
 	freed, err := p.registrar.ResolveQuarantineFor(ctx, node, running, n.ledgerEpoch)
-	if err != nil {
+
+	switch {
+	case errors.Is(err, alloc.ErrQuarantineUnresolved):
+		p.log.Warn("could not reconcile quarantined capacity with what this host reports running",
+			"node", node, "error", err)
+
+		freed = 0
+	case err != nil:
 		return 0, err
 	}
 	p.adoptOwnershipLocked(node, incarnation, running, true, nil)
@@ -1973,38 +1994,16 @@ func (p *Plane) forgetEndedAdoptions(ctx context.Context, node, incarnation stri
 	p.pruneWithdrawnLocked()
 }
 
-// checkInventoryPlacement keeps a node's observation from becoming authority over
-// another host. Missing leases remain reportable so orphaned compute stays visible.
-func checkInventoryPlacement(ctx context.Context, node string, ids []string,
-	lookup func(context.Context, string) (*alloc.Lease, error),
-) error {
-	seen := make(map[string]struct{})
-	for _, id := range ids {
-		if _, duplicate := seen[id]; duplicate {
-			continue
-		}
-		seen[id] = struct{}{}
-		lease, err := lookup(ctx, id)
-		if errors.Is(err, alloc.ErrLeaseNotFound) {
-			continue
-		}
-		if err != nil {
-			return fmt.Errorf("nodeplane: could not verify reported lease %s: %w", id, err)
-		}
-		if lease == nil {
-			continue
-		}
-		placed := lease.Node
-		if placed == "" {
-			placed = lease.TargetNode
-		}
-		if placed != "" && placed != node {
-			return fmt.Errorf("%w: reported lease %s belongs to node %q, not %q",
-				ErrRefused, id, placed, node)
-		}
+// checkInventoryPlacement is alloc.CheckInventoryPlacement on the wire: an inventory
+// naming an instance the ledger charges to another node is a verdict the node does not
+// retry (ErrRefused), and every other failure is could-not-tell, which it does.
+func checkInventoryPlacement(ctx context.Context, node string, ids []string, ledger alloc.InventoryLedger) error {
+	err := alloc.CheckInventoryPlacement(ctx, node, ids, ledger)
+	if errors.Is(err, alloc.ErrChargedElsewhere) {
+		return fmt.Errorf("%w: %w", ErrRefused, err)
 	}
 
-	return nil
+	return err
 }
 
 // CheckIncarnation reports whether a request came from the current node process.

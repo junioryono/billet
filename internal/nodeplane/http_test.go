@@ -24,6 +24,7 @@ import (
 	"github.com/junioryono/billet/internal/nodeclient"
 	"github.com/junioryono/billet/internal/nodeplane"
 	"github.com/junioryono/billet/internal/wirecert"
+	"github.com/junioryono/billet/internal/workspace"
 )
 
 // A registered host in these tests is deliberately larger than any budget they
@@ -45,6 +46,10 @@ type fakeRegistrar struct {
 	resolveErr      error
 	lease           *alloc.Lease
 	leaseErr        error
+	// compute and computeErr are what WorkspaceCompute answers; neither, that
+	// the id is no compute.
+	compute    *workspace.Compute
+	computeErr error
 
 	mu       sync.Mutex
 	err      error
@@ -72,6 +77,27 @@ func (f *fakeRegistrar) Lease(context.Context, string) (*alloc.Lease, error) {
 	defer f.mu.Unlock()
 
 	return f.lease, f.leaseErr
+}
+
+// WorkspaceCompute answers compute, or computeErr, and otherwise that the id is none.
+func (f *fakeRegistrar) WorkspaceCompute(context.Context, string) (workspace.Compute, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return computeAnswer(f.compute, f.computeErr)
+}
+
+// computeAnswer is a fake ledger's answer for one workspace compute: compute when one
+// is set, err when one is, and otherwise that the id is no compute.
+func computeAnswer(compute *workspace.Compute, err error) (workspace.Compute, error) {
+	switch {
+	case err != nil:
+		return workspace.Compute{}, err
+	case compute != nil:
+		return *compute, nil
+	default:
+		return workspace.Compute{}, alloc.ErrComputeNotFound
+	}
 }
 
 // withdrawal is one host's withdrawal as the ledger was told it.
@@ -246,6 +272,8 @@ type fakeStore struct {
 	resizeErr     error
 	releaseErr    error
 	leaseErr      error
+	compute       *workspace.Compute
+	computeErr    error
 	deregisterErr error
 	holdErr       error
 
@@ -421,6 +449,13 @@ func (f *fakeStore) Lease(context.Context, string) (*alloc.Lease, error) {
 	defer f.mu.Unlock()
 
 	return f.lease, f.leaseErr
+}
+
+func (f *fakeStore) WorkspaceCompute(context.Context, string) (workspace.Compute, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return computeAnswer(f.compute, f.computeErr)
 }
 
 func (f *fakeStore) RegisterPoolRunner(_ context.Context, runner alloc.PoolRunner) error {
