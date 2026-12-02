@@ -209,6 +209,8 @@ func (s *realSession) destroy(t *testing.T, p *Provider) {
 	}
 
 	s.destroyed = true
+
+	requireNoRulesFor(t, s.name)
 }
 
 // realPage is a page of https://example.com/ in a session's browser, over its CDP.
@@ -235,6 +237,8 @@ func (s *realSession) page(t *testing.T, p *Provider) *realPage {
 	if err := conn.SetDeadline(time.Now().Add(2 * time.Minute)); err != nil {
 		t.Fatal(err)
 	}
+
+	t.Cleanup(func() { _ = conn.Close() })
 
 	pg := &realPage{conn: conn, cdp: dialCDP(t, conn)}
 
@@ -378,5 +382,23 @@ func TestAHostsWorkspaceTablesAreKeptAsTheyStood(t *testing.T) {
 
 	if slices.Contains(strings.Split(string(inventory), "\n"), "table "+madeFamily+" "+madeName) {
 		t.Errorf("the table the test made is still there:\n%s", inventory)
+	}
+}
+
+// requireNoRulesFor fails the test while any of the host's rules names instance: a
+// session's egress chains and map entries are keyed by it, and a detach that failed keeps
+// them for later, which a test that ends would leave to whatever takes the name next.
+func requireNoRulesFor(t *testing.T, instance string) {
+	t.Helper()
+
+	ruleset, err := exec.Command("nft", "-s", "list", "ruleset").Output() //nolint:noctx // a short command this test composes
+	if err != nil {
+		t.Errorf("list the host's rules: %v", err)
+
+		return
+	}
+
+	if strings.Contains(string(ruleset), instance) {
+		t.Errorf("the host's rules still name %s once it was destroyed", instance)
 	}
 }

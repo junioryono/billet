@@ -49,11 +49,10 @@ say("typed", { ms: Date.now() - typing });
 await new Promise((resolve) => setTimeout(resolve, Number(holdSeconds) * 1000));
 say("held", { seconds: Number(holdSeconds), title: await page.title() });
 
-// A VISIBLE CHANGE AT THE HOLD'S END, whose frame the test waits for through the same
+// A NEW DOCUMENT AT THE HOLD'S END, whose frame the test waits for through the same
 // viewer, then a moment for it to come.
-await page.evaluate(() => {
-  document.body.style.background = "#c00";
-  document.body.insertAdjacentHTML("beforeend", "<h1>held</h1>");
+await page.goto("data:text/html,<!doctype html><title>held</title><body style=background:%23c00><h1>held</h1>", {
+  waitUntil: "load",
 });
 say("changed");
 await new Promise((resolve) => setTimeout(resolve, 30000));

@@ -18,11 +18,11 @@ An application (ADR-044) wants short browser runs for its end users on billet's 
 
 **An idle timeout, a lifetime and a start that took too long each record a release request; none destroys anything.** The controller (`internal/browserctl`) carries out a release by asking the node to destroy the VMM, and the session's compute leaves its charge only on the node's proof the VMM is gone, the host's positive absence twice across a grace, or a named operator's assertion for a host they decommissioned, exactly as a workspace's does; a session released before its start was handed to a node needs none. A timer that destroyed would release capacity for a VM still running on a node that did not answer. A session whose application was removed is asked to release the same way, and a key's revocation ends the key's streams, never the VM.
 
-**Activity is what a person or a program does through billet.** A CDP stream open, a CDP stream in use (recorded every ten seconds), and a live view open each move the session's last activity forward. An interactive session, one a person signs in through, takes a longer idle timeout of its own (`interactive_idle_timeout`), because a person reading a page sends nothing for longer than a program does.
+**Activity is what a person or a program does through billet.** A CDP stream open, a CDP stream in use (recorded every ten seconds), and a live view open each move the session's last activity forward. A session its request marks `interactive` takes a longer idle timeout of its own (`interactive_idle_timeout`), because a person watching a page sends nothing for longer than a program does.
 
 ### A session is ephemeral, and a context is the seam
 
-**A session starts from a fresh profile, on a fork, and nothing of it outlives its VM.** Keeping a profile across sessions is a credential of the end user's kept by billet, which needed sealing, a store and one writer at a time; that is browser contexts, [ADR-046](adr-046-browser-contexts.md) (#1023), built after this. A session names its context, or none, and the start and the release are where a context's push and save hook in.
+**A session that names no context starts from a fresh profile, on a fork, and nothing of it outlives its VM.** Keeping an application's saved browser state across sessions, which holds whatever its sites left in the browser, needed sealing, a store and one writer at a time; that is browser contexts, [ADR-046](adr-046-browser-contexts.md) (#1023), built after this. A session names its context, or none, and the start and the release are where a context's push and save hook in.
 
 ### What a session's browser says it is
 
@@ -30,11 +30,11 @@ An application (ADR-044) wants short browser runs for its end users on billet's 
 
 ### Its network
 
-**A session's egress is open and watched, in a namespace of its own.** A session reaches whatever site its application sends it to, so a list of destinations is not offered yet: a node refuses a session's command that names one, rather than carry a policy it was not built to enforce. The namespace refuses every internal range either way, and what the session reached is watched as any guest's egress is ([ADR-028](adr-028-host-enforced-egress.md)). Nothing reaches the guest's engine before the fork is proved unique and released, and egress is held until that proof (#1070).
+**A session's egress is open, in a namespace of its own.** A session reaches whatever site its application sends it to, so a list of destinations is not offered yet: a node refuses a session's command that names one, rather than carry a policy it was not built to enforce. The namespace refuses the IPv4 ranges no workspace opens a connection into (private, shared and link-local) either way, and IPv6 never leaves it; its resolver answers are observed where the node can ([ADR-028](adr-028-host-enforced-egress.md)), and its connections are not tracked destination by destination, as a job's are. Nothing reaches the guest's engine before the fork is proved unique and released, and egress is held until that proof (#1070).
 
 ### Reached through the edge, never the node
 
-**An application reaches its session's CDP at the edge, with its key, and the edge carries nothing of the request to the guest but the WebSocket's key.** The node dials the control plane and never listens (ADR-040), so the edge opens a stream of the relay channel to the session's node, which dials the engine's CDP port on the guest's vsock. The edge answers the client with its own 101, only once the engine's own answer passed strict checks, and every end of the stream resets the relay as lost, so input queued at the node never reaches the browser after its authority ended.
+**An application reaches its session's CDP at the edge, with its key, and the edge carries nothing of the request to the guest but the WebSocket's key.** The node dials the control plane and never listens (ADR-040), so the edge opens a stream of the relay channel to the session's node, which dials the engine's CDP port on the guest's vsock. The edge answers the client with its own 101, only once the engine's own answer passed strict checks, and every end of the stream resets the relay as lost, so input still buffered at the node when the reset arrives is dropped rather than delivered.
 
 ### A live view is handed out as a token
 

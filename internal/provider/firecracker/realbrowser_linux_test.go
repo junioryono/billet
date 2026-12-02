@@ -307,11 +307,16 @@ func runRealBrowserSession(t *testing.T, p *Provider, env realHost, snapshot str
 		t.Fatalf("Destroy = %v, %v, want it stopped", teardown, err)
 	}
 
-	destroyed = true
-
+	// DESTROYED ONLY ONCE FOUND GONE, its own rules with it.
 	if _, found, err := p.Find(t.Context(), name); err != nil || found {
 		t.Errorf("the destroyed session is found %t (%v)", found, err)
+
+		return
 	}
+
+	destroyed = true
+
+	requireNoRulesFor(t, name)
 }
 
 // realEngineCall runs call on a connection to the session's engine on its control port,
