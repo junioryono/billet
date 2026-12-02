@@ -947,7 +947,7 @@ func plainGitDir(root int) (bool, error) {
 			return false, err
 		}
 
-		if uint32(st.Mode)&unix.S_IFMT != kind {
+		if typeOf(&st) != kind {
 			return false, nil
 		}
 	}
@@ -1068,7 +1068,7 @@ func holdsNoRef(ctx context.Context, checkout string) (bool, error) {
 		return true, nil
 	case err != nil:
 		return false, err
-	case uint32(before.Mode)&unix.S_IFMT != unix.S_IFREG:
+	case typeOf(&before) != unix.S_IFREG:
 		return false, nil
 	}
 
@@ -1085,7 +1085,7 @@ func holdsNoRef(ctx context.Context, checkout string) (bool, error) {
 		return false, err
 	}
 
-	if uint32(st.Mode)&unix.S_IFMT != unix.S_IFREG || st.Ino != before.Ino || devOf(&st) != devOf(&before) {
+	if typeOf(&st) != unix.S_IFREG || st.Ino != before.Ino || devOf(&st) != devOf(&before) {
 		return false, nil
 	}
 
