@@ -616,7 +616,18 @@ func TestTheForksWordsAreSpelledAsTheWireAndTheGuestSpellThem(t *testing.T) {
 		}
 	}
 
-	if checkoutForkKey != "checkout-fork" || forkViewPrefix != "forkview-" {
-		t.Errorf("the fork's key is %q and its view's prefix %q", checkoutForkKey, forkViewPrefix)
+	if checkoutForkKey != "checkout-fork" || forkViewPrefix != "forkview-" || viewSnapPrefix != "@view-" {
+		t.Errorf("the fork's key is %q, its view's prefix %q and a view's snapshot %q", checkoutForkKey,
+			forkViewPrefix, viewSnapPrefix)
+	}
+
+	// THE WIRE'S OWN WORDS (nodeapi.ForkRefusal), which its test pins as these.
+	for got, want := range map[string]string{
+		forkGoldenPredates: "golden_predates", forkSourcePredates: "source_predates",
+		forkNotSameOwner: "not_same_owner", forkViewGone: "view_gone",
+	} {
+		if got != want {
+			t.Errorf("the host's reason is spelled %q, want %q", got, want)
+		}
 	}
 }

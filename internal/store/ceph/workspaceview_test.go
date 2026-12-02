@@ -411,3 +411,13 @@ func TestAForksViewIsClonedMappedAndReleased(t *testing.T) {
 		t.Error("another deployment's clone was removed")
 	}
 }
+
+// THE NAMES A PROVIDER SPELLS AGAIN are these: the Firecracker provider imports no store,
+// and its own test pins the same words.
+func TestAForksViewIsNamedAsTheProviderNamesIt(t *testing.T) {
+	t.Parallel()
+
+	if ForkViewPrefix != "forkview-" || viewSnapPrefix != "view-" {
+		t.Errorf("a fork's view is %q and a view's snapshot %q", ForkViewPrefix, viewSnapPrefix)
+	}
+}
