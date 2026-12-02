@@ -225,7 +225,7 @@ func (a *Allocator) admitSessionTx(ctx context.Context, q state.WriteOps, applic
 
 	app := applicationFrom(&row)
 	if !app.Stands() {
-		return fmt.Errorf("%w: application %s was removed", ErrBrowserRefused, applicationID)
+		return fmt.Errorf("%w: application %s", ErrApplicationRemoved, applicationID)
 	}
 
 	open, err := q.CountOpenBrowserSessionsOfApplication(ctx, applicationID)
@@ -404,6 +404,29 @@ func (a *Allocator) BrowserSessions(ctx context.Context, includeEnded bool, limi
 		})
 		if err != nil {
 			return fmt.Errorf("alloc: list the browser sessions: %w", err)
+		}
+
+		out = sessionsFrom(rows)
+
+		return nil
+	})
+
+	return out, err
+}
+
+// BrowserSessionsOf is one application's newest sessions, at most limit, the ended ones
+// only when asked for.
+func (a *Allocator) BrowserSessionsOf(ctx context.Context, applicationID string, includeEnded bool, limit int,
+) ([]browser.Session, error) {
+	var out []browser.Session
+
+	err := a.db.View(ctx, func(q querier) error {
+		rows, err := state.ReadQueries(q).ListBrowserSessionsOfApplication(ctx,
+			ledgerdb.ListBrowserSessionsOfApplicationParams{
+				ApplicationID: applicationID, IncludeEnded: boolInt(includeEnded), MaxRows: int64(max(limit, 1)),
+			})
+		if err != nil {
+			return fmt.Errorf("alloc: list application %s's browser sessions: %w", applicationID, err)
 		}
 
 		out = sessionsFrom(rows)

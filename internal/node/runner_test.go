@@ -2330,12 +2330,14 @@ func TestSweepDestroysAnInstanceWhoseLeaseNeverLaunched(t *testing.T) {
 	}
 }
 
-func TestSweepDestroysAnInstanceBoundToAnotherNode(t *testing.T) {
+func TestASweepHoldsAnInstanceTheLedgerChargesToAnotherNode(t *testing.T) {
 	t.Parallel()
 
-	// A lease open on a DIFFERENT host does not justify an instance running on
-	// this one. Scoping the query to this node is what makes that true, and a
-	// query over every node would have spared this orphan forever.
+	// A LEASE OPEN ON ANOTHER NODE IS THAT NODE'S JOB, and an instance of it listed
+	// here is what a host lists when it ran under that name (#1081): the same machine
+	// registered anew, its provider still holding its old name's work. So the sweep
+	// holds it, and says so, rather than end a job GitHub will not run again; and once
+	// the ledger charges it to no one, the next sweep destroys it as the orphan it is.
 	p := &fakeProvider{kind: config.ProviderDocker}
 	a, host := newAllocatorWithHost(t)
 
@@ -2353,16 +2355,36 @@ func TestSweepDestroysAnInstanceBoundToAnotherNode(t *testing.T) {
 		t.Fatalf("Advance: %v", err)
 	}
 
-	p.add(&provider.Instance{ID: "stray", Name: provider.InstanceName(lease.ID)})
+	p.add(&provider.Instance{ID: "stray", Name: provider.InstanceName(lease.ID), Running: true})
 
 	r := New(a, host, &fakeJIT{setID: 7}, p, nil)
 
+	err := r.Sweep(t.Context())
+	if !errors.Is(err, alloc.ErrChargedElsewhere) || !strings.Contains(err.Error(), "1 orphaned instance(s) held") {
+		t.Fatalf("a sweep listing another node's job answered %v, want it held and counted", err)
+	}
+
+	if len(p.live) != 1 || len(p.destroyAttempts) != 0 {
+		t.Fatalf("the sweep destroyed another node's job: live %v, destroys asked %v", p.live, p.destroyAttempts)
+	}
+
+	// ITS JOB ENDS ON THE NODE IT BELONGS TO, and the ledger charges the instance to no
+	// one: the next sweep's list is accepted, and the orphan goes.
+	current, err := a.Lease(t.Context(), lease.ID)
+	if err != nil {
+		t.Fatalf("read the lease: %v", err)
+	}
+
+	if err := a.Release(t.Context(), lease.ID, current.Epoch, alloc.PhaseFailed); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+
 	if err := r.Sweep(t.Context()); err != nil {
-		t.Fatalf("Sweep: %v", err)
+		t.Fatalf("Sweep once the job ended: %v", err)
 	}
 
 	if len(p.live) != 0 {
-		t.Fatalf("kept an instance whose lease belongs to another host: %v", p.live)
+		t.Fatalf("an orphan the ledger charges to no one survived the sweep: %v", p.live)
 	}
 }
 
