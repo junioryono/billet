@@ -555,12 +555,19 @@ func (s *standInTokens) barrier(batch string, trial int, guest string, guests in
 
 	g, ok := s.gates[key]
 	if !ok {
-		g = &gate{want: guests, names: map[string]bool{}, open: make(chan struct{})}
+		g = &gate{want: guests, names: map[string]bool{}, open: make(chan struct{}), deadline: time.Now().Add(limit)}
 		s.gates[key] = g
 	}
 
-	// A GATE ALREADY OPEN admits only the guests that opened it, never a further one.
-	if g.want != guests || g.expired || (g.opened && !g.names[guest]) {
+	// ONE DEADLINE FOR THE GATE, judged under the lock: an arrival past it finds the gate
+	// expired, whichever waiter's timer fired first.
+	if !g.opened && !time.Now().Before(g.deadline) {
+		g.expired = true
+	}
+
+	// A GATE ALREADY OPEN admits no further arrival: every guest that opened it is already
+	// waiting on it, so another is a third guest or a batch run again under the same name.
+	if g.want != guests || g.expired || g.opened {
 		s.mu.Unlock()
 
 		return false
@@ -573,7 +580,7 @@ func (s *standInTokens) barrier(batch string, trial int, guest string, guests in
 	}
 	s.mu.Unlock()
 
-	timer := time.NewTimer(limit)
+	timer := time.NewTimer(time.Until(g.deadline))
 	defer timer.Stop()
 
 	select {
@@ -602,11 +609,12 @@ type gateKey struct {
 
 // gate is one barrier's state.
 type gate struct {
-	want    int
-	names   map[string]bool
-	open    chan struct{}
-	opened  bool
-	expired bool
+	want     int
+	names    map[string]bool
+	open     chan struct{}
+	deadline time.Time
+	opened   bool
+	expired  bool
 }
 
 // ServeHTTP is the endpoint: POST /reset, POST /token with refresh_token, POST
@@ -723,6 +731,11 @@ func runRefreshProbe(t *testing.T, dir, guest string, emit func(probeLine)) {
 	guests, err := strconv.Atoi(probeEnv(t, "BILLET_AGENTHOME_GUESTS"))
 	if err != nil || guests < 1 {
 		t.Fatalf("BILLET_AGENTHOME_GUESTS is %q; how many guests run these trials", os.Getenv("BILLET_AGENTHOME_GUESTS"))
+	}
+
+	// A BATCH IS NAMED BY ITS START, so two guests running trials together are told one.
+	if guests > 1 && start.UnixMilli() == 0 {
+		t.Fatal("BILLET_AGENTHOME_START_MS names the batch the guests' barriers share; it is required with more than one guest")
 	}
 
 	indeterminate := 0
@@ -1036,8 +1049,13 @@ func appendOnce(path string, line []byte, fsync bool) error {
 		return err
 	}
 
-	if _, err := f.Write(line); err != nil {
+	if n, err := f.Write(line); err != nil {
 		_ = f.Close()
+
+		// PART OF THE LINE MAY BE IN THE FILE: a short write is not a refused one.
+		if n > 0 {
+			return fmt.Errorf("%w: %d of %d bytes written: %w", errAfterWrite, n, len(line), err)
+		}
 
 		return err
 	}

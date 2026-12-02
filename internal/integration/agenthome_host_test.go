@@ -64,6 +64,10 @@ var secretPatterns = []struct {
 	{regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{16,}`), "<redacted>"},
 }
 
+// credentialField is a field name a credential is kept under: the names secretPatterns
+// redacts in text.
+var credentialField = regexp.MustCompile(`(?i)^[a-z0-9_]*(?:key|token|secret)[a-z0-9_]*$`)
+
 // ansiEscape is a terminal's colour or cursor sequence, which jq and others print on a pty
 // and which would otherwise sit between a field's name and its value.
 var ansiEscape = regexp.MustCompile(`\x1b\[[0-9;?]*[A-Za-z]`)
@@ -111,6 +115,14 @@ func redactValue(v any) any {
 	case map[string]any:
 		out := make(map[string]any, len(v))
 		for k, x := range v {
+			// A FIELD NAMED FOR A CREDENTIAL loses its value whole, since the value alone, apart
+			// from its name, may look like nothing a pattern knows.
+			if _, isString := x.(string); isString && credentialField.MatchString(k) {
+				out[redactText(k)] = "<redacted>"
+
+				continue
+			}
+
 			out[redactText(k)] = redactValue(x)
 		}
 
@@ -118,6 +130,34 @@ func redactValue(v any) any {
 	default:
 		return v
 	}
+}
+
+// learnAddrScript prints a guest's IPv4 address on eth0 as one delimited record, waiting up
+// to 30 s for its lease.
+const learnAddrScript = `for i in $(seq 30); do
+a=$(ip -4 -o addr show dev eth0 | awk '{print $4}' | cut -d/ -f1 | head -n1)
+[ -n "$a" ] && break
+sleep 1
+done
+printf '\n@@addr:%s@@\n' "$a"
+`
+
+var addrRecord = regexp.MustCompile(`@@addr:([0-9.]+)@@`)
+
+// parseAddrRecord is the one address learnAddrScript printed; none, or more than one record,
+// is no answer.
+func parseAddrRecord(output string) (netip.Addr, bool) {
+	m := addrRecord.FindAllStringSubmatch(output, -1)
+	if len(m) != 1 {
+		return netip.Addr{}, false
+	}
+
+	addr, err := netip.ParseAddr(m[0][1])
+	if err != nil || !addr.Is4() {
+		return netip.Addr{}, false
+	}
+
+	return addr, true
 }
 
 // onlyNew is the one name in after that is not in before.

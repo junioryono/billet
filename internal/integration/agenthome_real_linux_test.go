@@ -88,8 +88,9 @@ func TestRealAgentHomeFromTwoGuests(t *testing.T) {
 	results := requiredEnv(t, "BILLET_AGENTHOME_OUT", "the results file")
 	homesConf := requiredEnv(t, "BILLET_TEST_CEPHFS_CONF", "the homes cluster's ceph.conf")
 	guestNet, err := netip.ParsePrefix(requiredEnv(t, "BILLET_AGENTHOME_GUEST_NET", "the session bridge's prefix"))
-	if err != nil || guestNet.Addr().Is4In6() {
-		t.Fatalf("BILLET_AGENTHOME_GUEST_NET is not an IPv4 or IPv6 prefix of its own family: %v", err)
+	// IPv4, the family a guest's lease is learned in and its stand-ins are dialled over.
+	if err != nil || !guestNet.Addr().Is4() {
+		t.Fatalf("BILLET_AGENTHOME_GUEST_NET is not an IPv4 prefix: %v", err)
 	}
 
 	ifbPrefix := requiredEnv(t, "BILLET_AGENTHOME_IFB_PREFIX", "a prefix of the run's own for its ifb devices")
@@ -114,11 +115,17 @@ func TestRealAgentHomeFromTwoGuests(t *testing.T) {
 
 	clearControl(t, control)
 
+	if results != filepath.Clean(results) {
+		t.Fatalf("BILLET_AGENTHOME_OUT %s is not a canonical path", results)
+	}
+
 	if err := onlyRootWrites(filepath.Dir(results)); err != nil {
 		t.Fatalf("BILLET_AGENTHOME_OUT's directory: %v", err)
 	}
 
-	out, err := os.OpenFile(results, os.O_WRONLY|os.O_APPEND|os.O_CREATE|syscall.O_NOFOLLOW, 0o600)
+	// NON-BLOCKING, so a FIFO left at the path fails the open rather than holding it; rootsFile
+	// then refuses anything but a regular file.
+	out, err := os.OpenFile(results, os.O_WRONLY|os.O_APPEND|os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
 	if err != nil {
 		t.Fatalf("open the results file: %v", err)
 	}
@@ -242,11 +249,12 @@ func TestRealAgentHomeFromTwoGuests(t *testing.T) {
 		guests[g].shell = openGuestShell(t, p, name)
 
 		// ITS ADDRESS, the one the stand-ins will answer: a guest's lease on the run's bridge.
-		res := guests[g].shell.run(t.Context(), "ip -4 -o addr show dev eth0 | awk '{print $4}' | cut -d/ -f1",
-			time.Minute)
+		// Waited for, since a terminal can answer before DHCP has, and read from one delimited
+		// record, since a terminal's own sequences surround whatever it prints.
+		res := guests[g].shell.run(t.Context(), learnAddrScript, time.Minute)
 
-		addr, err := netip.ParseAddr(strings.TrimSpace(res.output))
-		if res.exit != 0 || err != nil || !guestNet.Contains(addr) {
+		addr, ok := parseAddrRecord(res.output)
+		if res.exit != 0 || !ok || !guestNet.Contains(addr) {
 			t.Fatalf("guest %s has no address of BILLET_AGENTHOME_GUEST_NET (status %d)", g, res.exit)
 		}
 
@@ -411,11 +419,13 @@ func TestRealAgentHomeLeavesAProductionGuestsReachAlone(t *testing.T) {
 // between this check and a later use: each is root's, and writable by no one else unless it
 // is sticky (as /var/tmp is), where no one else may rename root's entries.
 func onlyRootWrites(dir string) error {
-	if !filepath.IsAbs(dir) {
-		return fmt.Errorf("%s is not an absolute path", dir)
+	// CANONICAL, so the path walked is the path the kernel resolves: a `..` after a link would
+	// otherwise be judged lexically and opened through the link.
+	if !filepath.IsAbs(dir) || dir != filepath.Clean(dir) {
+		return fmt.Errorf("%s is not a canonical absolute path", dir)
 	}
 
-	for p, first := filepath.Clean(dir), true; ; p, first = filepath.Dir(p), false {
+	for p, first := dir, true; ; p, first = filepath.Dir(p), false {
 		st, err := os.Lstat(p)
 		if err != nil {
 			return err
@@ -810,10 +820,17 @@ func (s *guestShell) run(ctx context.Context, script string, limit time.Duration
 			return gaveUp("the terminal refused the script: " + err.Error())
 		}
 	case <-deadline.C:
-		// THE STREAM IS ENDED, so the writer blocked on it returns rather than outliving this.
+		// THE STREAM IS ENDED, so the writer blocked on it returns, and is joined, rather
+		// than outliving this.
 		_ = s.stream.Close()
+		<-typed
 
 		return gaveUp("the guest did not take the script within its limit")
+	case <-ctx.Done():
+		_ = s.stream.Close()
+		<-typed
+
+		return gaveUp("the run ended while the script was being typed")
 	}
 
 	for {
@@ -892,17 +909,8 @@ func unshape(ctx context.Context, g *agentHomeGuest) error {
 		_ = exec.CommandContext(ctx, c[0], c[1:]...).Run() //nolint:errcheck // the verification below decides
 	}
 
-	out, err := exec.CommandContext(ctx, "tc", "qdisc", "show", "dev", g.tap).CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("could not tell whether %s is still shaped: %w", g.tap, err)
-	}
-
-	for _, kind := range []string{"netem", "ingress", "prio"} {
-		if strings.Contains(string(out), "qdisc "+kind) {
-			return fmt.Errorf("%s still carries a %s qdisc after its shaping was removed", g.tap, kind)
-		}
-	}
-
+	// THE IFB FIRST, and recorded gone once proved so: a later retry never removes that
+	// name again, which by then may be another's.
 	if g.ifbMade {
 		// GONE ONLY ON THE KERNEL'S WORD: any other failure of the listing is could-not-tell.
 		out, err := exec.CommandContext(ctx, "ip", "link", "show", g.ifb).CombinedOutput()
@@ -915,6 +923,17 @@ func unshape(ctx context.Context, g *agentHomeGuest) error {
 		}
 
 		g.ifbMade = false
+	}
+
+	out, err := exec.CommandContext(ctx, "tc", "qdisc", "show", "dev", g.tap).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("could not tell whether %s is still shaped: %w", g.tap, err)
+	}
+
+	for _, kind := range []string{"netem", "ingress", "prio"} {
+		if strings.Contains(string(out), "qdisc "+kind) {
+			return fmt.Errorf("%s still carries a %s qdisc after its shaping was removed", g.tap, kind)
+		}
 	}
 
 	g.shaped = false
@@ -937,9 +956,9 @@ type agentHomeRequest struct {
 		LossPct   float64 `json:"loss_pct"`
 		Cut       bool    `json:"cut"`
 	} `json:"shape,omitempty"`
-	Login  *bool  `json:"login,omitempty"`
-	Tokens string `json:"tokens,omitempty"`
-	Stop   bool   `json:"stop,omitempty"`
+	Login   *bool  `json:"login,omitempty"`
+	StandIn string `json:"stand_in,omitempty"`
+	Stop    bool   `json:"stop,omitempty"`
 }
 
 // serveControl answers the control directory's requests in order of their names (NNN.json),
@@ -950,7 +969,7 @@ func serveControl(t *testing.T, dir string, guests map[string]*agentHomeGuest, s
 ) {
 	t.Helper()
 
-	record(map[string]string{"event": "ready", "tokens": serving.tokens})
+	record(map[string]string{"event": "ready", "stand_in": serving.tokens})
 	writeControlFile(t, dir, "ready", []byte(serving.tokens+"\n"))
 
 	done := map[string]bool{}
@@ -1061,9 +1080,9 @@ func serveControl(t *testing.T, dir string, guests map[string]*agentHomeGuest, s
 			}
 
 			answer(t, dir, name, record, map[string]any{"login": "taken back"})
-		case req.Tokens == "reset":
+		case req.StandIn == "reset":
 			answer(t, dir, name, record, map[string]any{"seed": tokens.reset()})
-		case req.Tokens == "counts":
+		case req.StandIn == "counts":
 			refreshes, logouts := tokens.counts()
 			answer(t, dir, name, record, map[string]any{"refreshes": refreshes, "logouts": logouts})
 		default:
@@ -1149,12 +1168,25 @@ func clearControl(t *testing.T, dir string) {
 func writeControlFile(t *testing.T, dir, name string, data []byte) {
 	t.Helper()
 
-	tmp := filepath.Join(dir, "."+name+".tmp")
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	// A FRESH FILE, made exclusively: a temporary name left from before is never written
+	// through, nor its mode kept.
+	f, err := os.CreateTemp(dir, "."+name+".*.tmp")
+	if err != nil {
 		t.Fatalf("write %s: %v", name, err)
 	}
 
-	if err := os.Rename(tmp, filepath.Join(dir, name)); err != nil {
+	_, err = f.Write(data)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+
+	if err == nil {
+		err = os.Rename(f.Name(), filepath.Join(dir, name))
+	}
+
+	if err != nil {
+		_ = os.Remove(f.Name()) // the write already failed, and says so
+
 		t.Fatalf("publish %s: %v", name, err)
 	}
 }
@@ -1180,8 +1212,8 @@ func lendTerminal(t *testing.T, p *firecracker.Provider, instance string) (*logi
 	path := os.Getenv("BILLET_AGENTHOME_LOGIN_SOCKET")
 	uid, err := strconv.Atoi(os.Getenv("BILLET_AGENTHOME_LOGIN_UID"))
 
-	if path == "" || err != nil {
-		return nil, errors.New("BILLET_AGENTHOME_LOGIN_SOCKET and BILLET_AGENTHOME_LOGIN_UID name the owner's socket")
+	if path == "" || path != filepath.Clean(path) || err != nil {
+		return nil, errors.New("BILLET_AGENTHOME_LOGIN_SOCKET (canonical) and BILLET_AGENTHOME_LOGIN_UID name the owner's socket")
 	}
 
 	// A DIRECTORY ONLY ROOT WRITES, so nothing at the socket's path is anyone else's link.

@@ -196,7 +196,7 @@ Where the guests are given as a range, the two differed: the one that usually wa
 - **The stand-in endpoint was shaped too:** it shared the cluster's address, so each refresh post took one more shaped round trip while its lock was held. That's a longer hold than the agent's, whose post goes to its own endpoint. The harness now refuses that layout.
 - **No compromise was observed, because the probe read too early:** it read whether a holder's lock had been taken before a renewal could notice, so a holder never reported it. The column is left out. The release now judges the lock, and a stolen lock is reported.
 - **The stand-in differed from proper-lockfile 4.1.2 in three ways, since corrected.** They changed its file operations, and so its timings, slightly; on the skewed guest's own locks they also changed the time stamped:
-  - a new lock's stamp was not rounded up to the next second plus 5 ms, as proper-lockfile's precision probe rounds it;
+  - a new lock's stamp was not rounded up to the next second plus 5 ms, as proper-lockfile's precision probe rounds it. The stand-in now stamps every new lock so; proper-lockfile probes once per filesystem and then only reads the stamp back, so the stand-in still makes one more call per lock than it does;
   - a renewal read its stamp back instead of remembering it;
   - a failed renewal waited for the next period instead of 1 s.
 
@@ -208,14 +208,14 @@ Where the guests are given as a range, the two differed: the one that usually wa
   - Whether the real endpoint, seeing a reuse, also revokes the newer token the other VM holds was not measured; the stand-in does not.
 - **A clock more than the stale window ahead takes a live lock** (45 of 100). It led to no refused post here, because the holder had already refreshed, or re-read the file under its lock, before the thief posted. A slower holder would not have.
 
-**A design constraint follows from the stalled holder.** A VM paused or suspended in the middle of a login refresh, then resumed, posts a refresh token that another VM has meanwhile spent: its lock goes stale while it is paused, so another VM refreshes in the meantime. Its refused post is a failed refresh, which the agent would take as a logout. And if the endpoint answers a reuse by revoking the whole login, every VM is logged out. Neither of those last two was measured; the stand-in shows only the refused post. This bears on three things, which should name this record:
+**A design constraint follows from the stalled holder.** A VM paused or suspended in the middle of a login refresh, then resumed, posts a refresh token that another VM has meanwhile spent: its lock goes stale while it is paused, so another VM refreshes in the meantime. Its refused post is a failed refresh, which may end its login; how the agent answers that refusal was not measured. And if the endpoint answers a reuse by revoking the whole login, every VM is logged out, which was not measured either; the stand-in shows only the refused post. This bears on three things, which should name this record:
 - **Suspend and resume (#514):** a workspace suspended with its agent mid-refresh and resumed later.
 - **Any other pause that is later resumed**, for whatever reason it was taken.
 - **#1039's guarded removal,** which pauses a workspace's VMM before it removes it. It is safe from this only because a VM paused there is destroyed and never resumed. The resume its recovery can make after a failed removal (#1205) is a resumed pause, and meets this constraint.
 
 ### Real refreshes from both guests at once
 
-Claude Code itself, signed in to the owner's own account, 2 trials per setting, so at most 4 real refreshes per setting:
+Claude Code itself, signed in to the owner's own account: 2 trials per setting, each starting both guests, so 4 forced-start invocations per setting. How many refresh posts those made was not counted; the trace counted only writes of the credentials file:
 1. guest A moved `expiresAt` into the past;
 2. both guests started `claude -p` at the same instant, under strace counting their own renames of `.credentials.json` (each a write of the file, by a refresh or by an adopter rewriting it);
 3. 25 s later, a plain run in each guest checked the login.
@@ -331,7 +331,7 @@ The cluster's state, read from the host:
 | Acknowledged appends missing from the file afterwards | 0 | 0 |
 | In the file though reported failed | 0 | 9 (2 never landed), no duplicates |
 
-A home mounted without `recover_session` did not recover after the eviction this cut caused: its client was evicted and blocklisted, and the mount stayed dead to the end of the run; unmounting and mounting it again, which would be the way back, was not tried. The MDS's session timeouts were left at their defaults and not recorded, so this says nothing of how short a drop evicts. With `recover_session=clean` the kernel client reconnects by itself, discarding only the dirty state it held. In neither case was a write the guest had fsynced lost. In this one cut, #1155's criterion for item 6 held only with `recover_session=clean`, which `agentguest.Mount` does not pass today. The two arms also differed in how they were mounted (billet's command, against a script calling mount(2)), and each ran once.
+A home mounted without `recover_session` did not recover after the eviction this cut caused: its client was evicted and blocklisted, and the mount stayed dead to the end of the run; unmounting and mounting it again, which would be the way back, was not tried. The MDS's session timeouts were left at their defaults and not recorded, so this says nothing of how short a drop evicts. With `recover_session=clean` the kernel client reconnected by itself; per the kernel's documentation, it discards the dirty state it held and invalidates its caches as it does. What this run shows is narrower: in neither case was an append that had been acknowledged, fsync included, missing from the file read back afterwards. In this one cut, #1155's criterion for item 6 held only with `recover_session=clean`, which `agentguest.Mount` does not pass today. The two arms also differed in how they were mounted (billet's command, against a script calling mount(2)), and each ran once.
 
 After the cut, the harness's `Homes.Revoke` of the home's key timed out ("ceph did not answer"). The volume was then removed with its cluster, so nothing was left. Whether a revoke waits on an evicted client's session was not found.
 

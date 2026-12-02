@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -166,6 +167,55 @@ func TestAgentHomeFindsTheOneTapALaunchAdded(t *testing.T) {
 	}
 }
 
+// A GUEST'S ADDRESS IS ITS ONE DELIMITED RECORD, whatever the terminal printed around it.
+func TestAgentHomeLearnsAGuestsAddressFromItsRecord(t *testing.T) {
+	t.Parallel()
+
+	paste := "\x1b[?2004h\x1b[?2004l\r"
+
+	for out, want := range map[string]string{
+		paste + "\r\n@@addr:10.252.0.17@@\r\n" + paste: "10.252.0.17",
+		"@@addr:@@\n": "",
+		"@@addr:10.252.0.17@@\n@@addr:10.252.0.18@@\n": "",
+		"10.252.0.17\n":        "",
+		"@@addr:999.1.1.1@@\n": "",
+	} {
+		addr, ok := parseAddrRecord(out)
+		if got := map[bool]string{true: addr.String(), false: ""}[ok]; got != want {
+			t.Errorf("%q: %q, want %q", out, got, want)
+		}
+	}
+
+	// THE SCRIPT ITSELF PRINTS THE RECORD, run by a shell with a stand-in ip(1).
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("no bash")
+	}
+
+	bin := t.TempDir()
+
+	syscall.ForkLock.Lock()
+	err = os.WriteFile(filepath.Join(bin, "ip"),
+		[]byte("#!/bin/sh\necho '2: eth0    inet 10.252.0.17/24 brd 10.252.0.255 scope global eth0'\n"), 0o700)
+	syscall.ForkLock.Unlock()
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.CommandContext(t.Context(), bash, "--norc", "--noprofile", "-c", learnAddrScript)
+	cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("run the script: %v", err)
+	}
+
+	if addr, ok := parseAddrRecord(string(out)); !ok || addr.String() != "10.252.0.17" {
+		t.Errorf("the script printed %q", out)
+	}
+}
+
 func TestAgentHomeTakesOnlyNumberedRequests(t *testing.T) {
 	t.Parallel()
 
@@ -239,9 +289,14 @@ func TestAgentHomeTheBarrierWaitsForEveryGuest(t *testing.T) {
 			t.Fatalf("the barrier did not open when both guests arrived: %v", got)
 		}
 
-		// AN OPEN GATE ADMITS ITS OWN GUESTS, NEVER A THIRD.
+		// AN OPEN GATE ADMITS NO FURTHER ARRIVAL: a third guest, or the batch run again under
+		// the same name, which would otherwise pass with one guest.
 		if s.barrier("batch1", 1, "c", 2, time.Minute) {
 			t.Fatal("a third guest passed a gate two had opened")
+		}
+
+		if s.barrier("batch1", 1, "a", 2, time.Minute) {
+			t.Fatal("a guest passed alone through a gate its batch had already opened")
 		}
 
 		// A GUEST ASKING TWICE IS STILL ONE GUEST.
@@ -521,6 +576,8 @@ func TestAgentHomeShapingIsTheClustersTrafficOnly(t *testing.T) {
 
 	// ONLY THE CLUSTER'S TRAFFIC IS DELAYED: netem sits under band 3, which only the filter
 	// sends to, and every priority's default is band 2.
+	maps := 0
+
 	for _, c := range cmds {
 		line := strings.Join(c, " ")
 
@@ -529,12 +586,22 @@ func TestAgentHomeShapingIsTheClustersTrafficOnly(t *testing.T) {
 		}
 
 		if i := slices.Index(c, "priomap"); i >= 0 {
+			maps++
+
+			if len(c[i+1:]) != 16 {
+				t.Errorf("a priority map of %d entries, not 16: %s", len(c[i+1:]), line)
+			}
+
 			for _, band := range c[i+1:] {
 				if band != "1" {
 					t.Errorf("a priority defaults to band %s, not the unshaped band: %s", band, line)
 				}
 			}
 		}
+	}
+
+	if maps != 2 {
+		t.Errorf("%d priority maps, not one for each leg", maps)
 	}
 
 	// THE GUEST'S OWN PACKETS REACH THE IFB, or its leg shapes nothing.
@@ -613,7 +680,8 @@ func TestAgentHomeATruncatedUploadIsNotRun(t *testing.T) {
 	}
 
 	tag := freshLease(t)[:16]
-	typed := scriptCommand("echo ran\n"+strings.Repeat("# padding\n", 200), tag, 30)
+	// THE WITNESS IS LAST, in a chunk that survives the loss of the first.
+	typed := scriptCommand(strings.Repeat("# padding\n", 200)+"echo ran\n", tag, 30)
 
 	var kept []string
 
@@ -836,13 +904,25 @@ func TestAgentHomeRedactsWhatAGuestShowedOfACredential(t *testing.T) {
 	if err := json.Unmarshal(redactSecrets(recorded), &back); err != nil || back.Request != "001.json" || back.A.Exit != 0 {
 		t.Errorf("the redacted record does not parse as it was: %v %+v", err, back)
 	}
+
+	// A CREDENTIAL HELD AS A FIELD OF THE RECORD ITSELF, not printed text: its value alone
+	// looks like nothing a pattern knows, so its name decides.
+	structured := string(redactSecrets([]byte(`{"refresh_token":"plainvalue42","stand_in":"http://10.252.0.1:8080"}`)))
+	if strings.Contains(structured, "plainvalue42") || !strings.Contains(structured, "10.252.0.1:8080") {
+		t.Errorf("a structured record redacted as %s", structured)
+	}
 }
 
 func TestAgentHomeStandInsAnswerOnlyTheGuests(t *testing.T) {
 	t.Parallel()
 
 	host := netip.MustParseAddr("10.252.0.1")
-	admitted := []netip.Addr{netip.MustParseAddr("10.252.0.54"), netip.MustParseAddr("10.252.0.56")}
+	// THE HOST AND AN ADDRESS OUTSIDE THE PREFIX ARE ADMITTED TOO, so each is refused by its
+	// own rule and not only for missing from the list.
+	admitted := []netip.Addr{
+		netip.MustParseAddr("10.252.0.54"), netip.MustParseAddr("10.252.0.56"),
+		host, netip.MustParseAddr("192.168.1.126"),
+	}
 	h := onlyGuests(host, netip.MustParsePrefix("10.252.0.0/24"), admitted,
 		http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusTeapot) }))
 
