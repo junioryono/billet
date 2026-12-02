@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -35,6 +36,25 @@ type fakeCephClient struct {
 	revoked   []string
 	// ensured and revokedFor are the owners Ensure and Revoke were asked for, in order.
 	ensured, revokedFor []agentauth.Owner
+	// conf and confRaw, when set, are the ceph.conf every command must find as it runs, and
+	// what it must hold: a command run before the copy was put back fails, as the ceph
+	// client would on a conf that is not there.
+	conf, confRaw string
+}
+
+// confHeld is nil when the conf f's commands name holds what was pinned, as a command
+// running now would read it.
+func (f *fakeCephClient) confHeld() error {
+	if f.conf == "" {
+		return nil
+	}
+
+	got, err := os.ReadFile(f.conf)
+	if err != nil || string(got) != f.confRaw {
+		return fmt.Errorf("the command's conf reads %q: %w", got, err)
+	}
+
+	return nil
 }
 
 func (*fakeCephClient) Name(owner agentauth.Owner) string {
@@ -50,6 +70,10 @@ func (f *fakeCephClient) Ensure(_ context.Context, owner agentauth.Owner, comput
 	f.ensured = append(f.ensured, owner)
 	f.mu.Unlock()
 
+	if err := f.confHeld(); err != nil {
+		return agentauth.Home{}, err
+	}
+
 	// AS THE STORE ANSWERS A KEY ASKED FOR WHAT IS NOT A COMPUTE'S ID.
 	if len(compute) != 32 {
 		return agentauth.Home{}, ceph.ErrNotACompute
@@ -63,6 +87,10 @@ func (f *fakeCephClient) Ensure(_ context.Context, owner agentauth.Owner, comput
 func (f *fakeCephClient) Revoke(_ context.Context, owner agentauth.Owner, compute string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+
+	if err := f.confHeld(); err != nil {
+		return err
+	}
 
 	f.revokedFor = append(f.revokedFor, owner)
 
@@ -78,6 +106,10 @@ func (f *fakeCephClient) Revoke(_ context.Context, owner agentauth.Owner, comput
 func (f *fakeCephClient) Where(context.Context) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+
+	if err := f.confHeld(); err != nil {
+		return "", err
+	}
 
 	at := min(f.asked, len(f.wheres)-1)
 	f.asked++
@@ -161,6 +193,7 @@ func TestTheHomesClustersConfIsPinnedAtStart(t *testing.T) {
 	h, err := newCephFSHomes(config.CephFSHomesConfig{ConfPath: conf, FS: "homes", Group: "billet"}, "dep",
 		func(cfg config.CephFSHomesConfig, _ string) (cephHomesClient, error) {
 			built = cfg
+			client.conf, client.confRaw = cfg.ConfPath, "[global]\nmon_host = 10.20.0.5\n"
 
 			return client, nil
 		})
@@ -232,6 +265,19 @@ func TestTheHomesClustersConfIsPinnedAtStart(t *testing.T) {
 		}
 
 		readPinned(name + " after the copy was changed")
+	}
+
+	// A DIRECTORY ANOTHER COULD ENTER IS NEVER TRUSTED: the cluster is not asked.
+	if err := os.Chmod(filepath.Dir(pinned), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	asked := client.asked
+
+	if _, err := h.Where(t.Context()); err == nil || !strings.Contains(err.Error(), "not 0700") ||
+		client.asked != asked {
+		t.Errorf("a conf in a directory others may enter = %v, the cluster asked %d more times, want refused unasked",
+			err, client.asked-asked)
 	}
 
 	if _, err := pinCephConf(filepath.Join(t.TempDir(), "absent.conf")); err == nil {

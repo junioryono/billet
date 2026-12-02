@@ -730,8 +730,8 @@ func keysRevoked(t *testing.T, s *stack, compute string) bool {
 		t.Fatalf("ComputeHomes: %v", err)
 	}
 
-	for _, h := range homes {
-		if !h.Revoked {
+	for i := range homes {
+		if !homes[i].Revoked {
 			return false
 		}
 	}

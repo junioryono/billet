@@ -211,3 +211,50 @@ func TestTheControlPlanesCheckAsksAboutCephFSHomes(t *testing.T) {
 		}
 	}
 }
+
+// THE CONTROL PLANE'S HOMES CHECK ASKS THE CLUSTER THROUGH ONE SNAPSHOT OF ITS CONF, as the
+// controller does: every command names the same private copy, never the operator's file, so a
+// conf replaced while the check runs cannot join two clusters' answers in one report.
+func TestTheHomesCheckAsksThroughOneSnapshotOfTheConf(t *testing.T) {
+	dir := t.TempDir()
+	log := filepath.Join(dir, "confs")
+
+	// THE STUB NOTES THE CONF EACH COMMAND NAMES, AND WHAT IT HOLDS, and answers as a cluster
+	// with no homes volume, which fails the check after it has asked.
+	stub := "#!/bin/sh\nnext=\nfor a in \"$@\"; do\n" +
+		"  if [ \"$next\" = 1 ]; then printf '%s %s\\n' \"$a\" \"$(/usr/bin/head -n 1 \"$a\")\" >> " + log + "; next=; fi\n" +
+		"  if [ \"$a\" = --conf ]; then next=1; fi\n" +
+		"done\necho '[]'\n"
+	if err := forkSafeWriteFile(filepath.Join(dir, "ceph"), []byte(stub), 0o700); err != nil {
+		t.Fatalf("write the ceph stub: %v", err)
+	}
+
+	t.Setenv("PATH", dir)
+
+	cfg := withHomesConf(t, homesFSConfig())
+
+	var out bytes.Buffer
+	if err := checkCephHomes(t.Context(), cli.Env{Stdout: &out, Stderr: &out}, cfg); err == nil {
+		t.Fatalf("a cluster with no homes volume passed:\n%s", out.String())
+	}
+
+	raw, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatalf("no command named a conf: %v", err)
+	}
+
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	first := strings.Fields(lines[0])[0]
+
+	for _, line := range lines {
+		path, held, _ := strings.Cut(line, " ")
+		if path != first || path == cfg.ConfPath || held != "[global]" {
+			t.Errorf("a command named %s holding %q; want every command to name one copy, not %s, of the conf",
+				path, held, cfg.ConfPath)
+		}
+	}
+
+	if _, err := os.Stat(first); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the check left its copy of the conf at %s: %v", first, err)
+	}
+}

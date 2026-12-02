@@ -325,7 +325,9 @@ func (c *Controller) makeStartHome(ctx context.Context, ws workspace.Workspace, 
 	switch {
 	case home.Ceph == nil || home.Ceph.Entity != entity:
 		// UNDER THE NAME RECORDED OR DELIVERED NOWHERE: a key made under another name is one
-		// no row would revoke by its name.
+		// no row would revoke by its name. Defence in depth: the store derives the name it
+		// authorizes as Entity does, so this answers only a store that broke that rule, whose
+		// key is then left to an operator (docs/operating/credential-homes.md).
 		return nodeapi.HomeDelivery{}, fmt.Errorf("%w: the key was made under a name its record does not give",
 			errHomeElsewhere)
 	case givenErr != nil:
@@ -393,10 +395,16 @@ func (c *Controller) revokeHomes(ctx context.Context) error {
 			"by hand (docs/operating/credential-homes.md)", len(owed))
 	}
 
+	// NOTHING MORE ONCE THE ALLOWANCE IS SPENT, the ledger's read included: the next pass asks.
+	if c.homeRevokeSpent >= homeRevokeBudget {
+		return fmt.Errorf("%d home keys of computes proved gone are owed their revocation, and this pass's "+
+			"allowance was spent before any was asked", len(owed))
+	}
+
 	// WHERE THIS CONTROL PLANE'S HOMES ARE, asked once a pass: a store that cannot say asks
 	// nothing more this pass, so an outage costs one bounded question rather than every
 	// row's revocations, and a row given elsewhere is held without asking the store.
-	whereCtx, cancelWhere := context.WithTimeout(ctx, homeRevokeBound)
+	whereCtx, cancelWhere := context.WithTimeout(ctx, min(homeRevokeBound, homeRevokeBudget-c.homeRevokeSpent))
 	began := time.Now()
 	here, err := r.Where(whereCtx)
 
@@ -442,8 +450,9 @@ func (c *Controller) revokeHomes(ctx context.Context) error {
 			continue
 		}
 
-		// GIVEN WHERE THIS CONTROL PLANE'S HOMES ARE NOT: could-not-tell, held owed.
-		if h.Place != here {
+		// GIVEN WHERE THIS CONTROL PLANE'S HOMES ARE NOT, OR UNDER A NAME IT WOULD NOT GIVE THE
+		// KEY NOW: could-not-tell, held owed, and asked of no store.
+		if h.Place != here || r.Entity(nodeapi.HomeOwner{Org: h.Org, User: h.User}, h.Compute) != h.Entity {
 			held++
 
 			continue
@@ -494,8 +503,8 @@ func (c *Controller) revokeHomes(ctx context.Context) error {
 
 	if held > 0 {
 		errs = append(errs, fmt.Errorf("%d home keys of computes proved gone are owed their revocation at a place "+
-			"other than %s, where this control plane's homes are now, so whether each is revoked cannot be told here "+
-			"(docs/operating/credential-homes.md)", held, here))
+			"other than %s, where this control plane's homes are now, or under a name it would not give them now, so "+
+			"whether each is revoked cannot be told here (docs/operating/credential-homes.md)", held, here))
 	}
 
 	return errors.Join(errs...)

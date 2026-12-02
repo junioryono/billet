@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -45,8 +46,12 @@ type fakeCephHomes struct {
 	revokeFails    map[string]bool
 	wheres         int
 	movedAfterMade string
-	// madeAs, when set, is the entity Home's key is made under instead of Entity's.
-	madeAs string
+	// madeAs, when set, is the entity Home's key is made under instead of Entity's; renamed
+	// makes Entity name every key otherwise than it was made, as a control plane whose names
+	// changed would; revokeAsked counts the revocations asked, whatever they answered.
+	madeAs      string
+	renamed     bool
+	revokeAsked int
 }
 
 var (
@@ -126,11 +131,22 @@ func (*fakeCephHomes) Given(home nodeapi.HomeDelivery) (string, error) {
 // fakeEntity is the name fakeCephHomes gives compute's key.
 func fakeEntity(compute string) string { return "billet-home-homes-billet-h1-" + compute }
 
-func (*fakeCephHomes) Entity(_ nodeapi.HomeOwner, compute string) string { return fakeEntity(compute) }
+func (f *fakeCephHomes) Entity(_ nodeapi.HomeOwner, compute string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if f.renamed {
+		return fakeEntity(compute) + "-renamed"
+	}
+
+	return fakeEntity(compute)
+}
 
 func (f *fakeCephHomes) Revoke(_ context.Context, owner nodeapi.HomeOwner, compute, place, entity string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+
+	f.revokeAsked++
 
 	if entity != fakeEntity(compute) {
 		return errors.New("a revocation named another key than its compute's")
@@ -676,7 +692,22 @@ func TestARevocationWaitsForTheStoreToSayWhereItIs(t *testing.T) {
 		t.Fatalf("a key given elsewhere was revoked here: %v", got)
 	}
 
-	homes.set(func(f *fakeCephHomes) { f.place = cephPlace })
+	// THE HOMES ARE BACK, AND THIS CONTROL PLANE NAMES THE KEY OTHERWISE NOW: held the same
+	// way, and the store asked nothing, since an absence proved of another name says nothing.
+	homes.set(func(f *fakeCephHomes) { f.place, f.renamed = cephPlace, true })
+
+	err = ctl.Pass(t.Context())
+	if err == nil || !strings.Contains(err.Error(), "or under a name it would not give them now") {
+		t.Fatalf("a pass that names the key otherwise answered %v, want the key held and said", err)
+	}
+
+	homes.set(func(f *fakeCephHomes) {
+		if f.revokeAsked != 0 {
+			t.Errorf("a key named otherwise was asked of the store %d times", f.revokeAsked)
+		}
+
+		f.renamed = false
+	})
 	passes(t, ctl, 1)
 
 	if got := homes.revocations(); len(got) != 1 || got[0] != compute+" "+cephPlace {
@@ -861,5 +892,72 @@ func TestACephFSConversationIsKeptInItsVolumeAndGroup(t *testing.T) {
 				t.Fatalf("the conversation is kept in %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+// A PASS RESUMES AT THE KEY THE LAST ONE STOPPED AT, by that key, not by where it stood: a
+// key revoked before it shifts the list, and the key whose turn it was still comes first.
+func TestARevocationPassResumesAtTheKeyTheLastStoppedAt(t *testing.T) {
+	t.Parallel()
+
+	ctl, _, homes, clock, a := cephHomesController(t)
+
+	var computes []string
+
+	for _, name := range []string{"one", "two", "three", "four", "five", "six"} {
+		ws := createdWorkspace(t, ctl, a, name)
+		passes(t, ctl, 3)
+
+		got, err := a.Workspace(t.Context(), ws.ID)
+		if err != nil || got.State != workspace.StateRunning {
+			t.Fatalf("workspace %s is %s (%v), want running", name, got.State, err)
+		}
+
+		computes = append(computes, got.CurrentCompute)
+	}
+
+	// EVERY COMPUTE PROVED GONE WHILE THE STORE CANNOT SAY WHERE IT IS, so no pass revokes
+	// anything before all six are owed; the second to fourth then fail for good, so a pass
+	// revokes the first and stops at the fifth.
+	homes.set(func(f *fakeCephHomes) { f.whereErr = errors.New("the monitors did not answer") })
+
+	for _, c := range computes {
+		cmp, err := a.WorkspaceCompute(t.Context(), c)
+		if err != nil {
+			t.Fatalf("WorkspaceCompute: %v", err)
+		}
+
+		if err := ctl.Request(t.Context(), cmp.WorkspaceID, workspace.RequestDestroy, "test"); err != nil {
+			t.Fatalf("Request: %v", err)
+		}
+	}
+
+	passes(t, ctl, 5)
+
+	for _, c := range computes {
+		if cmp, err := a.WorkspaceCompute(t.Context(), c); err != nil || cmp.Phase.Charged() {
+			t.Fatalf("compute %s is %s (%v), want proved gone", c, cmp.Phase, err)
+		}
+	}
+
+	homes.set(func(f *fakeCephHomes) {
+		f.whereErr = nil
+		f.revokeFails = map[string]bool{computes[1]: true, computes[2]: true, computes[3]: true}
+	})
+
+	passes(t, ctl, 1)
+
+	if got := homes.revocations(); len(got) != 1 || got[0] != computes[0]+" "+cephPlace {
+		t.Fatalf("the first pass revoked %v, want the first key alone before three failures stopped it", got)
+	}
+
+	// PAST EVERY BACKOFF: the fifth comes first, then the sixth, and the failing three stop
+	// the pass again only after them.
+	clock.advance(10 * time.Minute)
+	passes(t, ctl, 1)
+
+	want := []string{computes[0] + " " + cephPlace, computes[4] + " " + cephPlace, computes[5] + " " + cephPlace}
+	if got := homes.revocations(); !slices.Equal(got, want) {
+		t.Fatalf("the passes revoked %v, want %v: the key whose turn it was first", got, want)
 	}
 }

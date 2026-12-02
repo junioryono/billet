@@ -122,8 +122,8 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 
 			if all {
 				out, err := exec.CommandContext(ctx, "ceph", "--conf", homes.cfg.ConfPath, "--keyring",
-					homes.adminKeyring, "fs", "subvolume", "rm", homes.cfg.Homes.FS, provisioner.Name(octocat),
-					"--group_name", homes.cfg.Homes.Group, "--force").CombinedOutput()
+					homes.adminKeyring, "fs", "subvolume", "rm", homes.cfg.FS, provisioner.Name(octocat),
+					"--group_name", homes.cfg.Group, "--force").CombinedOutput()
 				if err != nil {
 					t.Errorf("cleanup: remove the home: %v: %s", err, bytes.TrimSpace(out))
 				}
@@ -148,7 +148,10 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 	nodeHomes := func(t *testing.T, deployment string) map[string]node.HomeAttacher {
 		t.Helper()
 
-		attachers, err := app.NodeHomes(&config.Config{Node: &config.NodeConfig{Ceph: &homes.cfg}}, deployment)
+		// THE NODE CARRIES ITS GUESTS TO THE CLUSTER AND HOLDS NO IDENTITY (#1157); the test's
+		// own provisioner, the control plane's identity, only reads keys back and cleans up.
+		attachers, err := app.NodeHomes(&config.Config{Node: &config.NodeConfig{Ceph: &config.CephConfig{
+			User: "billet", Homes: &config.CephHomesConfig{PublicNetwork: homes.network}}}})
 		if err != nil {
 			t.Fatalf("app.NodeHomes: %v", err)
 		}
@@ -166,7 +169,7 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 				GoldenImages: []string{env.image}, MaxVCPU: 2, MaxMemory: config.GiB,
 				Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{"example.com",
 					"api.anthropic.com", "claude.ai", "claude.com", "platform.claude.com"}}},
-				Homes: &config.HomesConfig{Backend: config.HomesCephFS},
+				Homes: &config.HomesConfig{Backend: config.HomesCephFS, CephFS: &homes.cfg},
 			}
 		}))
 	stop := s.run(t)

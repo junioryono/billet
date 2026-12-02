@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sync"
@@ -79,6 +80,8 @@ func newCephFSHomes(cfg config.CephFSHomesConfig, deployment string,
 
 	homes, err := newHomes(cfg, deployment)
 	if err != nil {
+		_ = os.RemoveAll(filepath.Dir(conf.path))
+
 		return nil, fmt.Errorf("server.workspaces.homes.cephfs: %w", err)
 	}
 
@@ -91,6 +94,19 @@ type pinnedConf struct {
 	mu   sync.Mutex
 	raw  []byte
 	path string
+}
+
+// PinnedHomesConf is the homes cluster's ceph.conf at path (config.DefaultCephConf when
+// empty), copied as the control plane copies it at its start, and what removes the copy:
+// `billet check` asks the cluster through one snapshot, as the controller does, so a conf
+// replaced while it runs cannot join two clusters' answers in one report.
+func PinnedHomesConf(path string) (string, func(), error) {
+	c, err := pinCephConf(path)
+	if err != nil {
+		return "", nil, err
+	}
+
+	return c.path, func() { _ = os.RemoveAll(filepath.Dir(c.path)) }, nil
 }
 
 // pinCephConf reads the ceph.conf at path (config.DefaultCephConf when empty) and writes
@@ -114,6 +130,8 @@ func pinCephConf(path string) (*pinnedConf, error) {
 
 	c := &pinnedConf{raw: raw, path: filepath.Join(dir, filepath.Base(path))}
 	if err := c.ensure(); err != nil {
+		_ = os.RemoveAll(dir)
+
 		return nil, err
 	}
 
@@ -131,14 +149,22 @@ func (c *pinnedConf) ensure() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	// THE DIRECTORY THIS PROCESS'S OWN, proved every time before the copy in it is trusted: a
+	// cleaner that removed it leaves its name free, and a directory another account made there
+	// would let that account change the conf between this check and the command. Anything
+	// else refuses, and the key waits, or stays owed, until a restart pins the conf again.
+	dir := filepath.Dir(c.path)
+	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+		return fmt.Errorf("keep the homes cluster's ceph.conf: %w", err)
+	}
+
+	if err := ownPrivateDir(dir); err != nil {
+		return fmt.Errorf("keep the homes cluster's ceph.conf: %w", err)
+	}
+
 	if got, err := regularfile.ReadFile(c.path, config.MaxCephConf, regularfile.Options{}); err == nil &&
 		bytes.Equal(got, c.raw) {
 		return nil
-	}
-
-	dir := filepath.Dir(c.path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("keep the homes cluster's ceph.conf: %w", err)
 	}
 
 	tmp, err := os.CreateTemp(dir, ".conf-")
@@ -159,6 +185,25 @@ func (c *pinnedConf) ensure() error {
 		_ = os.Remove(tmp.Name())
 
 		return fmt.Errorf("keep the homes cluster's ceph.conf: %w", werr)
+	}
+
+	return nil
+}
+
+// ownPrivateDir is nil only for a directory, not a link to one, that this process's user
+// owns and no one else may enter.
+func ownPrivateDir(dir string) error {
+	info, err := os.Lstat(dir)
+
+	switch {
+	case err != nil:
+		return err
+	case !info.IsDir():
+		return fmt.Errorf("%s is not a directory", dir)
+	case info.Mode().Perm() != 0o700:
+		return fmt.Errorf("%s is %v, not 0700", dir, info.Mode().Perm())
+	case ownerOf(info) != int64(os.Geteuid()):
+		return fmt.Errorf("%s is not this process's user's", dir)
 	}
 
 	return nil
