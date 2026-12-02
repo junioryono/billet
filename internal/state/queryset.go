@@ -127,6 +127,7 @@ type ReadOps interface {
 	ListJoinTokenHashes(ctx context.Context) ([]string, error)
 	ListJoinTokens(ctx context.Context) ([]ledgerdb.ListJoinTokensRow, error)
 	ListKeptAssignments(ctx context.Context, tier string) ([]ledgerdb.ListKeptAssignmentsRow, error)
+	CountKeptCover(ctx context.Context, tier string) (ledgerdb.CountKeptCoverRow, error)
 	ListLeaseIDsOnNode(ctx context.Context, arg ledgerdb.ListLeaseIDsOnNodeParams) ([]string, error)
 	ListLiveNodeNames(ctx context.Context) ([]string, error)
 	ListNodeInventories(ctx context.Context) ([]ledgerdb.ListNodeInventoriesRow, error)

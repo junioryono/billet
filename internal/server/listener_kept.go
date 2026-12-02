@@ -40,11 +40,15 @@ type keptBook struct {
 	wakeAt time.Time
 }
 
-// keptCover is what a tier's runners say of its kept assignments, read once a
-// reconciliation: active is every runner GitHub can route a job to, busy those
-// running one. The rest take the oldest assignments waiting.
+// keptCover is what a tier's runners and GitHub's count say of its kept assignments,
+// read once a reconciliation: active is every runner GitHub can route a job to,
+// claimed those of them busy with a job or being retired, so the rest take the oldest
+// assignments waiting, and desired is GitHub's count of what the tier is assigned,
+// running included. known says the runners could be read; a cover that could not be
+// read makes nothing urgent and tells the order this tier's debt is unknown.
 type keptCover struct {
-	active, busy int
+	known                    bool
+	active, claimed, desired int
 }
 
 // loadKept reads the tier's kept assignments once, which is how a restart or a promoted
@@ -149,31 +153,35 @@ func (l *Listener) endKept(ctx context.Context, msg *Message) error {
 		return nil
 	}
 
-	var ids []string
+	var ends []alloc.KeptEnd
 
 	for _, group := range [][]dispatch.Job{msg.Started, msg.Completed} {
 		for i := range group {
-			job := &group[i]
-			if slices.Contains(ids, job.JobID) || alloc.ValidKeptJobID(job.JobID) != nil {
+			end := alloc.KeptEnd{JobID: group[i].JobID, RunID: max(group[i].RunID, 0)}
+			if slices.Contains(ends, end) || alloc.ValidKeptJobID(end.JobID) != nil {
 				continue
 			}
 
 			if l.kept.loaded && !slices.ContainsFunc(l.kept.rows, func(r alloc.KeptAssignment) bool {
-				return r.JobID == job.JobID && (r.RunID == 0 || job.RunID == 0 || r.RunID == job.RunID)
+				return endsKept(end, r)
 			}) {
 				continue
 			}
 
-			ids = append(ids, job.JobID)
+			ends = append(ends, end)
 		}
 	}
 
-	if len(ids) == 0 {
+	if len(ends) == 0 {
 		return nil
 	}
 
-	if _, err := l.alloc.EndKeptAssignments(ctx, l.tier, ids); err != nil {
+	if _, err := l.alloc.EndKeptAssignments(ctx, l.tier, ends); err != nil {
 		return err
+	}
+
+	ended := func(r alloc.KeptAssignment) bool {
+		return slices.ContainsFunc(ends, func(end alloc.KeptEnd) bool { return endsKept(end, r) })
 	}
 
 	now := l.clock()
@@ -184,8 +192,10 @@ func (l *Listener) endKept(ctx context.Context, msg *Message) error {
 			continue
 		}
 
-		at := slices.IndexFunc(l.kept.rows, func(r alloc.KeptAssignment) bool { return r.JobID == job.JobID })
-		if at < 0 || !slices.Contains(ids, job.JobID) {
+		at := slices.IndexFunc(l.kept.rows, func(r alloc.KeptAssignment) bool {
+			return r.JobID == job.JobID && ended(r)
+		})
+		if at < 0 {
 			continue
 		}
 
@@ -195,11 +205,15 @@ func (l *Listener) endKept(ctx context.Context, msg *Message) error {
 			"kept_for", now.Sub(l.kept.rows[at].ReceivedAt).Round(time.Second))
 	}
 
-	l.kept.rows = slices.DeleteFunc(l.kept.rows, func(r alloc.KeptAssignment) bool {
-		return slices.Contains(ids, r.JobID)
-	})
+	l.kept.rows = slices.DeleteFunc(l.kept.rows, ended)
 
 	return nil
+}
+
+// endsKept says whether an end names a kept row: the same job id, and never another
+// run, as the statement that ends it judges (EndKeptAssignments).
+func endsKept(end alloc.KeptEnd, r alloc.KeptAssignment) bool {
+	return end.JobID == r.JobID && (end.RunID == 0 || r.RunID == 0 || end.RunID == r.RunID)
 }
 
 // uncoveredKept is the kept assignments no runner of the tier will take, the oldest
@@ -213,11 +227,22 @@ func (l *Listener) endKept(ctx context.Context, msg *Message) error {
 // otherwise leave one row uncovered however many runners were bought for it (Codex
 // review, 2026-12-02). If an assignment billet never kept is older than the rows, a
 // runner takes it instead and a kept one waits one more turn: the safe direction.
+//
+// AND ONLY AS MANY AS GITHUB'S COUNT SAYS WAIT, the newest of them: a row whose end
+// billet never heard is beyond the count, and among the oldest, so it is left out
+// rather than kept uncovered for ever. Left in, the runner bought for it took a real
+// assignment, the row was uncovered again at the next pass, and its tier bought out of
+// turn on every job while it had a backlog (Opus review, 2026-12-02).
 func (l *Listener) uncoveredKept(cover keptCover) []alloc.KeptAssignment {
-	unbound := max(cover.active-cover.busy, 0)
-	covered := min(unbound, len(l.kept.rows))
+	if !cover.known || !l.kept.loaded {
+		return nil
+	}
 
-	return l.kept.rows[covered:]
+	waiting := max(cover.desired-cover.claimed, 0)
+	rows := l.kept.rows[max(len(l.kept.rows)-waiting, 0):]
+	covered := min(max(cover.active-cover.claimed, 0), len(rows))
+
+	return rows[covered:]
 }
 
 // urgentKept is the oldest kept assignment no runner will take that has waited
@@ -232,8 +257,17 @@ func (l *Listener) urgentKept(cover keptCover) (alloc.KeptAssignment, bool) {
 }
 
 // publishKept tells the admission order when this tier's oldest kept assignment no
-// runner will take was received, which another tier's urgent one is weighed against.
+// runner will take was received, which another tier's urgent one is weighed against;
+// or that it cannot tell, which no other tier's urgent assignment goes past (Codex
+// review, 2026-12-02): a tier whose rows or runners could not be read may owe the
+// oldest debt of all.
 func (l *Listener) publishKept(cover keptCover) {
+	if !cover.known || !l.kept.loaded {
+		l.order.keeps(l.tier, keptUnknown)
+
+		return
+	}
+
 	var oldest time.Time
 	if uncovered := l.uncoveredKept(cover); len(uncovered) > 0 {
 		oldest = uncovered[0].ReceivedAt
@@ -264,12 +298,6 @@ func (l *Listener) armKeptWake(cover keptCover, checked time.Time) {
 	}
 
 	if next.IsZero() {
-		return
-	}
-
-	if !next.After(time.Now()) {
-		l.wakeLoop()
-
 		return
 	}
 

@@ -230,8 +230,12 @@ func newAdmissionQueue(policy config.AdmissionOrder) *admissionQueue {
 	}
 }
 
+// keptUnknown is the debt of a tier whose kept assignments or runners could not be
+// read: older than any, so no urgent assignment goes past it.
+var keptUnknown = time.Time{}.Add(time.Nanosecond)
+
 // keeps records when a tier's oldest kept assignment no runner of its will take was
-// received; the zero time records none.
+// received, keptUnknown when that cannot be told; the zero time records none.
 func (q *admissionQueue) keeps(tier string, oldest time.Time) {
 	if q == nil {
 		return

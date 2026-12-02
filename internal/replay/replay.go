@@ -117,6 +117,12 @@ func Run(t *testing.T, fleet Fleet, trace Trace, opts Options) *Report {
 	actions.direct = opts.DirectAssignment
 	actions.backgroundLaunches = opts.BackgroundLaunches
 
+	// A LISTENER WAKES WHEN A KEPT ASSIGNMENT TURNS URGENT, deadline or none, as billet's
+	// own timer wakes it.
+	if opts.DirectAssignment {
+		actions.wakeAfter = server.KeptAssignmentUrgency
+	}
+
 	if opts.PickupDeadline > 0 {
 		if !opts.DirectAssignment {
 			t.Fatalf("replay: a pickup deadline is GitHub.com's, and needs DirectAssignment")
@@ -128,8 +134,7 @@ func Run(t *testing.T, fleet Fleet, trace Trace, opts Options) *Report {
 				opts.PickupDeadline, lead)
 		}
 
-		actions.deadline = opts.PickupDeadline - lead
-		actions.wakeAfter = server.KeptAssignmentUrgency
+		actions.deadline, actions.lead, actions.pairing = opts.PickupDeadline, lead, pairingAllowance
 	}
 
 	st := buildStack(t, log, fleet, tiers, clock, actions)

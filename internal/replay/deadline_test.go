@@ -51,12 +51,12 @@ func TestAnAssignmentPastItsDeadlineIsAssignedAgainAndStillRuns(t *testing.T) {
 
 	// TWO DEADLINES, THEN THE THIRD ASSIGNMENT IS KEPT, though four would fit in the
 	// twenty minutes the second job waits.
-	if got := report.MissedPerJob[2]; got != cancelledAtMost {
-		t.Fatalf("the job that waited twenty minutes missed %d deadlines; want %d (all: %v)", got,
-			cancelledAtMost, report.MissedPerJob)
+	if got := report.MissedPerJob[2]; got != 2 {
+		t.Fatalf("the job that waited twenty minutes missed %d deadlines; want 2 (all: %v)", got,
+			report.MissedPerJob)
 	}
 
-	if report.MissedPerJob[1] != 0 || report.DeadlinesMissed != cancelledAtMost {
+	if report.MissedPerJob[1] != 0 || report.DeadlinesMissed != 2 {
 		t.Fatalf("deadlines missed %d, per job %v; want only the second job's", report.DeadlinesMissed,
 			report.MissedPerJob)
 	}
@@ -171,12 +171,14 @@ func TestNoDeadlineIsModelledUnlessAsked(t *testing.T) {
 	}
 }
 
-// A KEPT ASSIGNMENT IS TAKEN BEFORE ITS DEADLINE THOUGH THE ORDER HOLDS ITS ROOM (#950).
-// Under fair a wide tier waiting for a whole host holds the room a small job could use,
-// for as long as the small job running there lasts; the small tier's next assignment
-// buys a runner ahead of the order once it has waited KeptAssignmentUrgency, and starts
-// before GitHub's deadline takes it back, where before #950 it was cancelled and
-// assigned again for half an hour.
+// A KEPT ASSIGNMENT IS TAKEN BEFORE ITS DEADLINE THOUGH THE ORDER HOLDS ITS ROOM, once it
+// is the oldest debt (#950). Under fair a wide tier waiting for a whole host holds the
+// room a small job could use, for as long as the small job running there lasts. The
+// small tier's assignment at 4m waits its turn while the wide tier owes older ones, at
+// 10s and 2m; GitHub cancels those at their five minutes and assigns them again, and
+// from 7m the small one is the oldest debt, urgent since 6m, so it buys a runner ahead
+// of the order and starts before its own deadline at 9m. Before #950 it was cancelled
+// and assigned again until the small job running ended, at 30m.
 func TestAKeptAssignmentIsTakenBeforeItsDeadlineWhileTheOrderHoldsItsRoom(t *testing.T) {
 	fleet := Fleet{
 		Hosts: []Host{{Name: "one", VCPU: 8, Memory: 32 * config.GiB}},
@@ -195,14 +197,11 @@ func TestAKeptAssignmentIsTakenBeforeItsDeadlineWhileTheOrderHoldsItsRoom(t *tes
 			WorkflowRef: "ci.yml", RunID: 10 + seq, Duration: Duration(d)}
 	}
 
-	// THE WIDE TIER HAS A SECOND JOB, so its demand never falls to none at its first
-	// job's own deadline: a waiter whose only assignment GitHub cancels and assigns again
-	// is released for that instant, and the small job would then go by turn anyway.
 	trace := Trace{Arrivals: []Arrival{
 		job(1, 0, "billet-2vcpu", 30*time.Minute),
 		job(2, 10*time.Second, "billet-8vcpu", 5*time.Minute),
-		job(3, 20*time.Second, "billet-2vcpu", 3*time.Minute),
-		job(4, 2*time.Minute, "billet-8vcpu", 5*time.Minute),
+		job(3, 2*time.Minute, "billet-8vcpu", 5*time.Minute),
+		job(4, 4*time.Minute, "billet-2vcpu", 3*time.Minute),
 	}}
 
 	report := Run(t, fleet, trace, Options{DirectAssignment: true, PickupDeadline: 5 * time.Minute})
@@ -212,12 +211,12 @@ func TestAKeptAssignmentIsTakenBeforeItsDeadlineWhileTheOrderHoldsItsRoom(t *tes
 		t.Fatalf("recorded %d of 4 jobs, violations %v", len(report.Records), report.Violations)
 	}
 
-	if report.MissedPerJob[3] != 0 {
+	if report.MissedPerJob[4] != 0 {
 		t.Fatalf("the small job behind the wide waiter missed %d deadlines; want it taken before its first",
-			report.MissedPerJob[3])
+			report.MissedPerJob[4])
 	}
 
-	if small := recordOf(t, report, 3); small.StartedAt.After(start.Add(20*time.Second + 5*time.Minute)) {
+	if small := recordOf(t, report, 4); small.StartedAt.After(start.Add(4*time.Minute + 5*time.Minute)) {
 		t.Fatalf("the small job started at %s, after its pickup deadline", small.StartedAt)
 	}
 }

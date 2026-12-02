@@ -802,6 +802,8 @@ func (p *protocolProbe) measureU9() {
 	// knows of: a callback still starting one would leave it on the host. Its result is
 	// dated when it happened, not when the poll loop reads it.
 	runnerStarted := make(chan string, 1)
+	joinRunner := func() {}
+
 	if variant == "late" {
 		done := make(chan struct{})
 		timer := time.AfterFunc(time.Until(assignedAt.Add(p.actAfter(variant, after))), func() {
@@ -810,12 +812,16 @@ func (p *protocolProbe) measureU9() {
 			result := p.startRunnerNow(image)
 			runnerStarted <- fmt.Sprintf("%s %s", time.Since(assignedAt).Round(time.Second), result)
 		})
-		defer func() {
+		joinRunner = func() {
 			if !timer.Stop() {
 				<-done
 			}
-		}()
+		}
 	}
+
+	// JOINED ON EVERY WAY OUT, a failed poll's fatal included, and on the way out of the
+	// window before the timeline is written, with its result in it.
+	defer joinRunner()
 
 	acted := variant == "late"
 	act := func() {
@@ -858,6 +864,14 @@ func (p *protocolProbe) measureU9() {
 		if msg := p.poll(1); msg != nil {
 			note(msg)
 		}
+	}
+
+	joinRunner()
+
+	select {
+	case started := <-runnerStarted:
+		timeline = append(timeline, started)
+	default:
 	}
 
 	p.find("u9_timeline", timeline)

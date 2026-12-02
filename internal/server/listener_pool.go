@@ -53,17 +53,19 @@ func (l *Listener) reconcilePool(ctx context.Context, desired int) error {
 	// tier as it stood at one instant, unless targets are weighted (below).
 	admission := l.admission(ctx)
 
-	// WHAT THE TIER'S RUNNERS COVER OF ITS KEPT ASSIGNMENTS: those running a job cover
-	// none, and every other runner one, so each purchase below covers one more.
+	// WHAT THE TIER'S RUNNERS COVER OF ITS KEPT ASSIGNMENTS: those running a job or
+	// being retired cover none, and every other runner one, so each purchase below
+	// covers one more. A read that fails makes nothing urgent.
 	l.loadKept(ctx)
 
 	checked := l.clock()
-	busy := 0
+	cover := keptCover{desired: desired}
 
-	for i := range runners {
-		if runners[i].Status == alloc.PoolRunnerBusy {
-			busy++
-		}
+	if coverActive, claimed, err := l.alloc.KeptCover(ctx, l.tier); err != nil {
+		l.log.Warn("could not count what covers this tier's kept assignments; none buys out of turn "+
+			"until it is counted", "tier", l.tier, "error", err)
+	} else {
+		cover.known, cover.active, cover.claimed = true, coverActive, claimed
 	}
 
 	launched := false
@@ -96,7 +98,7 @@ func (l *Listener) reconcilePool(ctx context.Context, desired int) error {
 		l.mu.Unlock()
 
 		for active < desired && len(batch) < room {
-			lease, job, err := l.buyPoolMember(ctx, admission, keptCover{active: active, busy: busy})
+			lease, job, err := l.buyPoolMember(ctx, admission, cover)
 			if err != nil {
 				l.endBatchBuying()
 
@@ -107,6 +109,7 @@ func (l *Listener) reconcilePool(ctx context.Context, desired int) error {
 			}
 			batch = append(batch, poolLaunch{lease: lease, job: job})
 			active++
+			cover.active++
 
 			// A WEIGHTED ORDER IS JUDGED ON WHAT THE LAST PURCHASE HELD: a target
 			// behind by one lease's worth would otherwise buy its whole backlog on
@@ -163,7 +166,6 @@ func (l *Listener) reconcilePool(ctx context.Context, desired int) error {
 
 	// THE ORDER LEARNS HOW LONG THIS TIER HAS OWED A RUNNER, and the next kept assignment
 	// to turn urgent wakes this loop, which buys for it then.
-	cover := keptCover{active: active, busy: busy}
 	l.publishKept(cover)
 	l.armKeptWake(cover, checked)
 

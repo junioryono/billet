@@ -256,6 +256,57 @@ func TestOneKeptAssignmentBuysOneRunnerOutOfTurn(t *testing.T) {
 	}
 }
 
+// A ROW WHOSE END BILLET NEVER HEARD BUYS NOTHING PAST GITHUB'S COUNT: only as many kept
+// assignments as the count says wait are acted on, the newest, so a stale row, among
+// the oldest, is left out. Acted on, the runner bought for it took a real assignment,
+// the row was uncovered again, and its tier bought out of turn on every job (Opus
+// review, 2026-12-02).
+func TestAStaleKeptAssignmentBuysNothingPastGitHubsCount(t *testing.T) {
+	t.Parallel()
+
+	st := stageKept(t, 4, false)
+
+	if err := st.a.KeepAssignments(t.Context(), keptSmall, []alloc.KeptAssignment{
+		{JobID: "J-stale", RunID: 3, RequestID: -99, ReceivedAt: st.start.Add(-time.Hour)},
+	}); err != nil {
+		t.Fatalf("keep the stale row: %v", err)
+	}
+
+	successor := st.listener(keptSmall)
+	st.clock.set(st.start.Add(time.Minute))
+
+	// ONE RUNNING AND ONE WAITING, BY GITHUB'S COUNT: J-kept, not urgent yet.
+	if err := successor.reconcilePool(t.Context(), 2); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+
+	if open := st.openLeases(t); open != 1 || st.timings.outOfTurn != 0 {
+		t.Fatalf("an hour-old row beyond GitHub's count bought out of turn: %d runners, %d bought", open,
+			st.timings.outOfTurn)
+	}
+}
+
+// A TIER WHOSE DEBT CANNOT BE TOLD IS GONE PAST BY NOBODY: its rows or runners could not
+// be read, and it may owe the oldest debt of all (Codex review, 2026-12-02).
+func TestAnUnreadDebtHoldsBackEveryUrgentAssignment(t *testing.T) {
+	t.Parallel()
+
+	st := stageKept(t, 4, false)
+
+	unread := st.listener(keptLarge)
+	unread.publishKept(keptCover{known: true, desired: 1})
+
+	if owed := st.server.order.owesLonger([]string{keptLarge}, st.start.Add(-time.Hour)); owed != keptLarge {
+		t.Fatalf("a tier whose rows were never read is owed %q; want it to hold everyone back", owed)
+	}
+
+	unread.publishKept(keptCover{})
+
+	if owed := st.server.order.owesLonger([]string{keptLarge}, st.start.Add(-time.Hour)); owed != keptLarge {
+		t.Fatalf("a tier whose runners could not be counted is owed %q; want it to hold everyone back", owed)
+	}
+}
+
 // AN URGENT KEPT ASSIGNMENT DOES NOT GO PAST A WAITER THAT HAS OWED A RUNNER AT LEAST AS
 // LONG, and goes past one that has owed it less (Opus review, 2026-12-02): among
 // assignments about to be lost to GitHub's deadline, the oldest debt first, or a tier

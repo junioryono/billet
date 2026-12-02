@@ -49,11 +49,11 @@ func TestAKeptAssignmentKeepsItsFirstReceiptAndEndsByItsJobID(t *testing.T) {
 	}
 
 	// ANOTHER TIER'S START ENDS NOTHING HERE, and a job id never kept is no error.
-	if ended, err := a.EndKeptAssignments(t.Context(), "large", []string{kept[0].JobID}); err != nil || ended != 0 {
+	if ended, err := a.EndKeptAssignments(t.Context(), "large", []KeptEnd{{JobID: kept[0].JobID}}); err != nil || ended != 0 {
 		t.Fatalf("EndKeptAssignments on another tier = %d, %v; want 0, nil", ended, err)
 	}
 
-	ended, err := a.EndKeptAssignments(t.Context(), "small", []string{kept[0].JobID, "never-kept"})
+	ended, err := a.EndKeptAssignments(t.Context(), "small", []KeptEnd{{JobID: kept[0].JobID}, {JobID: "never-kept"}})
 	if err != nil || ended != 1 {
 		t.Fatalf("EndKeptAssignments = %d, %v; want 1, nil", ended, err)
 	}
@@ -83,7 +83,7 @@ func TestAMessagesKeptAssignmentsAreWrittenWhole(t *testing.T) {
 	at := time.Date(2026, 12, 2, 2, 5, 0, 0, time.UTC)
 
 	var kept []KeptAssignment
-	var ids []string
+	var ids []KeptEnd
 	for i := range 45 {
 		id := strings.Repeat("j", 1+i%keptJobIDWidth) + "-" + string(rune('a'+i%26))
 		if len(id) > keptJobIDWidth {
@@ -91,7 +91,7 @@ func TestAMessagesKeptAssignmentsAreWrittenWhole(t *testing.T) {
 		}
 		kept = append(kept, KeptAssignment{JobID: id, RunID: int64(1000 + i), RequestID: int64(-1 - i),
 			ReceivedAt: at.Add(time.Duration(i) * time.Millisecond)})
-		ids = append(ids, id)
+		ids = append(ids, KeptEnd{JobID: id, RunID: int64(1000 + i)})
 	}
 
 	if err := a.KeepAssignments(t.Context(), "small", kept); err != nil {
@@ -170,5 +170,35 @@ func TestAJobIDOfTheWholeWidthIsCarriedWhole(t *testing.T) {
 	got, err := a.KeptAssignments(t.Context(), "small")
 	if err != nil || !reflect.DeepEqual(got, kept) {
 		t.Fatalf("read back %+v, %v; want %+v", got, err, kept)
+	}
+}
+
+// AN END NAMING ANOTHER RUN ENDS NOTHING, in the statement itself, whatever its job id:
+// a listener that could not read its rows asks for every id a message names. An end
+// naming no run, or the same one, ends the row.
+func TestAnEndOfAnotherRunEndsNoKeptAssignment(t *testing.T) {
+	t.Parallel()
+
+	a := newAllocator(t, Limits{MaxVCPU: 16, MaxMemory: 64 * config.GiB},
+		[]config.Tier{tier("small", 2, 8*config.GiB)})
+	at := time.Date(2026, 12, 2, 2, 5, 0, 0, time.UTC)
+
+	for _, c := range []struct {
+		end   KeptEnd
+		ended int64
+	}{
+		{KeptEnd{JobID: "j", RunID: 99}, 0},
+		{KeptEnd{JobID: "j", RunID: 10}, 1},
+		{KeptEnd{JobID: "j"}, 1},
+	} {
+		if err := a.KeepAssignments(t.Context(), "small", []KeptAssignment{
+			{JobID: "j", RunID: 10, RequestID: -1, ReceivedAt: at},
+		}); err != nil {
+			t.Fatalf("KeepAssignments: %v", err)
+		}
+
+		if ended, err := a.EndKeptAssignments(t.Context(), "small", []KeptEnd{c.end}); err != nil || ended != c.ended {
+			t.Fatalf("ending run 10's row with %+v ended %d, %v; want %d", c.end, ended, err, c.ended)
+		}
 	}
 }

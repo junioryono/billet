@@ -9,17 +9,19 @@ import (
 	"testing"
 
 	"github.com/junioryono/billet/internal/app"
-	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/fakeactions"
 	"github.com/junioryono/billet/internal/state"
 	"github.com/junioryono/billet/internal/state/ledgertest"
 )
 
-// A SCALE SET GITHUB DELETED TAKES ITS KEPT ASSIGNMENTS WITH IT (#950): GitHub sends no
-// cancellation for them and assigns each job again where a scale set has its label at
-// its deadline (assignment-protocol.md U9), so the teardown that deleted it is the
-// only thing that can end them. Another tier's are left alone.
-func TestATeardownForgetsTheDeletedTiersKeptAssignments(t *testing.T) {
+// keptTeardown runs a teardown with args against a scripted GitHub on whose word a scale
+// set of every name asked for is present (or none, without present) and deleted, over a
+// ledger holding two kept assignments of billet-4vcpu, the tier the config declares,
+// and one of another tier. It returns what the teardown printed and how many kept
+// assignments each tier has left.
+func keptTeardown(t *testing.T, present bool, args ...string) (string, map[string]int) {
+	t.Helper()
+
 	cfgPath := writeTargetConfig(t, "  org: acme", "")
 	ledgerDir := filepath.Join(filepath.Dir(cfgPath), "server")
 
@@ -36,9 +38,16 @@ func TestATeardownForgetsTheDeletedTiersKeptAssignments(t *testing.T) {
 	fake := fakeactions.New(t, func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.Contains(r.URL.Path, "runnergroups"):
+			name := r.URL.Query().Get("groupName")
 			fakeactions.WriteJSON(t, w, fakeactions.ListJSON(
-				map[string]any{"id": 1, "name": "default", "isDefaultGroup": true}))
+				map[string]any{"id": 1, "name": name, "isDefaultGroup": strings.EqualFold(name, "default")}))
 		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "runnerscalesets"):
+			if !present {
+				fakeactions.WriteJSON(t, w, fakeactions.ListJSON())
+
+				return
+			}
+
 			name := r.URL.Query().Get("name")
 			fakeactions.WriteJSON(t, w, fakeactions.ListJSON(fakeactions.ScaleSetJSON(7, name, "default", name)))
 		case r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "runnerscalesets"):
@@ -60,14 +69,10 @@ func TestATeardownForgetsTheDeletedTiersKeptAssignments(t *testing.T) {
 	var err error
 
 	out := capture(t, func() {
-		err = Teardown(t.Context(), processEnv(), []string{"--config", cfgPath, "--all", "--yes"})
+		err = Teardown(t.Context(), processEnv(), append([]string{"--config", cfgPath, "--yes"}, args...))
 	})
 	if err != nil {
-		t.Fatalf("teardown --all: %v\n%s", err, out)
-	}
-
-	if !strings.Contains(out, "billet-4vcpu: forgot 2 assignment(s) it kept") {
-		t.Errorf("the report does not say the deleted tier's two kept assignments were forgotten:\n%s", out)
+		t.Fatalf("teardown %v: %v\n%s", args, err, out)
 	}
 
 	db, err := state.Open(t.Context(), ledgerDir)
@@ -76,41 +81,58 @@ func TestATeardownForgetsTheDeletedTiersKeptAssignments(t *testing.T) {
 	}
 	defer func() { _ = db.Close() }()
 
-	for tier, want := range map[string]int{"billet-4vcpu": 0, "another-tier": 1} {
+	left := map[string]int{}
+
+	for _, tier := range []string{"billet-4vcpu", "another-tier"} {
 		rows, err := state.ReadQueries(db.Reader()).ListKeptAssignments(t.Context(), tier)
-		if err != nil || len(rows) != want {
-			t.Errorf("after the teardown %s keeps %v, %v; want %d", tier, rows, err, want)
+		if err != nil {
+			t.Fatalf("list %s's kept assignments: %v", tier, err)
 		}
+
+		left[tier] = len(rows)
+	}
+
+	return out, left
+}
+
+// A SCALE SET GITHUB DELETED TAKES ITS TIER'S KEPT ASSIGNMENTS WITH IT (#950): GitHub
+// sends no cancellation for them and assigns each job again where a scale set has its
+// label at its deadline (assignment-protocol.md U9), so the teardown that deleted it is
+// the only thing that can end them. Another tier's are left alone.
+func TestATeardownForgetsTheDeletedTiersKeptAssignments(t *testing.T) {
+	out, left := keptTeardown(t, true, "--all")
+
+	if !strings.Contains(out, "billet-4vcpu: forgot 2 assignment(s) it kept") {
+		t.Errorf("the report does not say the deleted tier's two kept assignments were forgotten:\n%s", out)
+	}
+
+	if left["billet-4vcpu"] != 0 || left["another-tier"] != 1 {
+		t.Errorf("after the teardown the tiers keep %v; want billet-4vcpu none and another-tier one", left)
 	}
 }
 
-// A SCALE SET NO DECLARED TIER USES, IN ITS GROUP, OWES NOTHING ANYONE KEPT: a set left
-// under a tier's old name or runner group, which `--tier --runner-group` reaches with a
-// tier made up for it, may share its name with a live tier's label, whose kept
-// assignments are the live set's (Codex review, 2026-12-02).
-func TestOnlyTheDeclaredTiersOwnSetForgetsItsKeptAssignments(t *testing.T) {
-	cfg := &config.Config{Tiers: []config.Tier{
-		{Label: "billet-4vcpu"},
-		{Label: "small", RunsOn: "ci-small", RunnerGroup: "trusted"},
-	}}
-
+// A SET THE CONFIG DOES NOT DECLARE OWES NOTHING ANY TIER KEPT, and neither does one
+// absent from its tier's group: a set left in another group, which an undeclared name
+// reaches, shares its name with a live tier whose kept assignments are its own set's,
+// and a set absent from its tier's group may still stand in the group it had (Codex
+// review, 2026-12-02).
+func TestATeardownForgetsNothingButADeclaredTiersDeletedSet(t *testing.T) {
 	for _, c := range []struct {
-		name string
-		tier config.Tier
-		want string
+		name    string
+		present bool
+		args    []string
 	}{
-		{"a set named like a live tier's label, left by its old runs_on", config.Tier{Label: "small",
-			RunnerGroup: "trusted"}, ""},
-		{"the declared set, left in another group", config.Tier{Label: "billet-4vcpu", RunnerGroup: "retired"}, ""},
-		{"the declared set", config.Tier{Label: "billet-4vcpu"}, "billet-4vcpu"},
-		{"the declared set, its default group named", config.Tier{Label: "billet-4vcpu", RunnerGroup: "Default"},
-			"billet-4vcpu"},
-		{"a runs_on set, spelt in another case", config.Tier{Label: "CI-small", RunnerGroup: "Trusted"}, "small"},
+		{"a set of the declared name in another group", true, []string{"--tier", "billet-4vcpu", "--runner-group",
+			"retired"}},
+		{"the declared set, not there", false, []string{"--tier", "billet-4vcpu"}},
 	} {
-		got, ok := keptTier(cfg, c.tier)
-		if got != c.want || ok != (c.want != "") {
-			t.Errorf("%s: keptTier = %q, %v; want %q", c.name, got, ok, c.want)
-		}
+		t.Run(c.name, func(t *testing.T) {
+			out, left := keptTeardown(t, c.present, c.args...)
+
+			if left["billet-4vcpu"] != 2 || left["another-tier"] != 1 {
+				t.Errorf("the teardown left %v; want every kept assignment kept\n%s", left, out)
+			}
+		})
 	}
 }
 

@@ -67,24 +67,36 @@ func (a *Allocator) KeepAssignments(ctx context.Context, tier string, kept []Kep
 	})
 }
 
-// EndKeptAssignments ends the tier's kept assignments with these job ids, on GitHub's
-// word that a runner started each or that each is over, and returns how many it ended.
-// A job id with no kept assignment is no error: most starts name a job billet launched
-// for at once.
-func (a *Allocator) EndKeptAssignments(ctx context.Context, tier string, jobIDs []string) (int64, error) {
-	if len(jobIDs) == 0 {
+// KeptEnd is GitHub's word that a kept assignment is over: the job id a start or a
+// completion named, and the run it named, zero for none.
+type KeptEnd struct {
+	JobID string
+	RunID int64
+}
+
+// EndKeptAssignments ends the tier's kept assignments these name, on GitHub's word that
+// a runner started each or that each is over, and returns how many it ended: never one
+// of another run than an end that names one. A job id with no kept assignment is no
+// error: most starts name a job billet launched for at once.
+func (a *Allocator) EndKeptAssignments(ctx context.Context, tier string, ends []KeptEnd) (int64, error) {
+	if len(ends) == 0 {
 		return 0, nil
 	}
 
 	var b strings.Builder
-	b.Grow(len(jobIDs) * keptJobIDWidth)
+	b.Grow(len(ends) * (keptJobIDWidth + keptNumberWidth))
 
-	for _, id := range jobIDs {
-		if err := ValidKeptJobID(id); err != nil {
+	for _, end := range ends {
+		if err := ValidKeptJobID(end.JobID); err != nil {
 			return 0, err
 		}
 
-		fmt.Fprintf(&b, "%-*s", keptJobIDWidth, id)
+		if end.RunID < 0 {
+			return 0, fmt.Errorf("alloc: the end of kept assignment %s names a negative run %d", end.JobID,
+				end.RunID)
+		}
+
+		fmt.Fprintf(&b, "%-*s%0*d", keptJobIDWidth, end.JobID, keptNumberWidth, end.RunID)
 	}
 
 	var ended int64
@@ -93,7 +105,7 @@ func (a *Allocator) EndKeptAssignments(ctx context.Context, tier string, jobIDs 
 		var err error
 
 		ended, err = state.WriteQueries(tx).EndKeptAssignments(ctx, ledgerdb.EndKeptAssignmentsParams{
-			Tier: tier, Packed: b.String(), RowCount: int64(len(jobIDs)),
+			Tier: tier, Packed: b.String(), RowCount: int64(len(ends)),
 		})
 		if err != nil {
 			return fmt.Errorf("alloc: end kept assignment(s) of %s: %w", tier, err)
@@ -103,6 +115,25 @@ func (a *Allocator) EndKeptAssignments(ctx context.Context, tier string, jobIDs 
 	})
 
 	return ended, err
+}
+
+// KeptCover is what a tier's runners cover of its kept assignments, read in one
+// statement: every runner GitHub can route a job to, and how many of those are busy
+// with a job or being retired, the rest being free to take the oldest assignment.
+func (a *Allocator) KeptCover(ctx context.Context, tier string) (active, claimed int, err error) {
+	var row ledgerdb.CountKeptCoverRow
+
+	err = a.db.View(ctx, func(tx querier) error {
+		var err error
+		row, err = state.ReadQueries(tx).CountKeptCover(ctx, tier)
+
+		return err
+	})
+	if err != nil {
+		return 0, 0, fmt.Errorf("alloc: count what covers the kept assignments of %s: %w", tier, err)
+	}
+
+	return int(row.Active), int(row.Claimed), nil
 }
 
 // KeptAssignments is a tier's kept assignments, the first received first.

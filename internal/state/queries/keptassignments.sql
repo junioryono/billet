@@ -36,18 +36,24 @@ SELECT CAST(@tier AS TEXT),
 ON CONFLICT (tier, job_id) DO NOTHING;
 
 -- name: EndKeptAssignments :execrows
--- End the tier's kept assignments whose job ids the packed list names, each space-padded
--- to 64 characters: GitHub said a runner started each, or that each is over.
-WITH RECURSIVE slot (n, id, rest) AS (
+-- End the tier's kept assignments the packed list names, each a job id space-padded to
+-- 64 characters and the run the event named as 19 zero-padded digits, zero for none:
+-- GitHub said a runner started each, or that each is over. NEVER ACROSS RUNS: a row
+-- and an event that both name a run end together only when it is the same one.
+WITH RECURSIVE slot (n, id, run, rest) AS (
     SELECT 0, rtrim(substr(CAST(@packed AS TEXT), 1, 64)),
-           substr(CAST(@packed AS TEXT), 65)
+           CAST(substr(CAST(@packed AS TEXT), 65, 19) AS BIGINT),
+           substr(CAST(@packed AS TEXT), 84)
      WHERE 0 < CAST(@row_count AS BIGINT)
     UNION ALL
-    SELECT n + 1, rtrim(substr(rest, 1, 64)), substr(rest, 65)
+    SELECT n + 1, rtrim(substr(rest, 1, 64)), CAST(substr(rest, 65, 19) AS BIGINT), substr(rest, 84)
       FROM slot WHERE n + 1 < CAST(@row_count AS BIGINT)
 )
 DELETE FROM kept_assignments
- WHERE tier = CAST(@tier AS TEXT) AND job_id IN (SELECT id FROM slot);
+ WHERE tier = CAST(@tier AS TEXT)
+   AND EXISTS (SELECT 1 FROM slot
+                WHERE slot.id = kept_assignments.job_id
+                  AND (slot.run = 0 OR kept_assignments.run_id = 0 OR slot.run = kept_assignments.run_id));
 
 -- name: ListKeptAssignments :many
 -- One tier's kept assignments, the first received first.
@@ -59,3 +65,17 @@ SELECT job_id, run_id, request_id, received_at
 -- name: ForgetKeptAssignments :execrows
 -- Every kept assignment of a tier whose scale set GitHub acknowledged deleting.
 DELETE FROM kept_assignments WHERE tier = @tier;
+
+-- name: CountKeptCover :one
+-- What a tier's runners cover of its kept assignments, IN ONE STATEMENT: every runner
+-- GitHub can route a job to (CountActiveRunnersAt's predicate), and how many of those a
+-- pool record says are no longer free to take one (busy with a job, or being
+-- retired). A busy record whose lease has ended counts in neither: counted in the
+-- second alone, it made a free runner look claimed and a kept assignment look
+-- uncovered (Codex review, 2026-12-02).
+SELECT CAST((SELECT COUNT(*) FROM leases l
+              WHERE l.tier = @tier AND l.phase NOT IN ('capacity','done','failed')
+                AND l.deregistered = 0) AS BIGINT) AS active,
+       CAST((SELECT COUNT(*) FROM leases l JOIN pool_runners p ON p.lease_id = l.id
+              WHERE l.tier = @tier AND l.phase NOT IN ('capacity','done','failed')
+                AND l.deregistered = 0 AND p.status <> 'idle') AS BIGINT) AS claimed;

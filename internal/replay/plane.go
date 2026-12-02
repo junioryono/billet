@@ -158,6 +158,10 @@ type scaleSet struct {
 	// paired with yet; unpaired are older assignments a launch never minted for.
 	inflight []int64
 	unpaired []int64
+	// idle are runners minted, under a deadline, too late for every assignment
+	// waiting: each takes the next assignment made on the set, as a registered runner
+	// GitHub has no job for does.
+	idle []*runner
 }
 
 // plane is the scripted Actions service the replay drives billet with.
@@ -182,10 +186,13 @@ type plane struct {
 	direct bool
 	// backgroundLaunches is Options.BackgroundLaunches, read when the stack is built.
 	backgroundLaunches bool
-	// deadline is Options.PickupDeadline less the pairing allowance, the latest a
-	// runner may register and still be given an assignment; zero models none.
-	// wakeAfter is when after its assignment an unrun assignment's tier is woken.
-	deadline, wakeAfter time.Duration
+	// deadline is Options.PickupDeadline, when after its assignment GitHub cancels one
+	// no runner has taken; zero models none. lead is how long before that a runner must
+	// be minted to be given it: the fleet's boot and the pairing. pairing is how long
+	// an idle runner takes to be given an assignment made while it waits. wakeAfter is
+	// when after its assignment an unrun assignment's tier is woken, as billet's own
+	// timer wakes a listener (server.KeptAssignmentUrgency).
+	deadline, lead, pairing, wakeAfter time.Duration
 	// order is the tier labels in the order their sessions may open.
 	order []string
 
@@ -230,6 +237,8 @@ type plane struct {
 	// with no runner, and deadlinesMissed all of them.
 	missed          map[int64]int
 	deadlinesMissed int
+	// taken are the jobs a runner was given, never paired again.
+	taken map[int64]bool
 }
 
 var (
@@ -263,6 +272,7 @@ func newPlane(t *testing.T, clock *Clock, fleet Fleet, trace Trace) *plane {
 		cycle:       map[int64]int{},
 		assignedAt:  map[int64]time.Time{},
 		missed:      map[int64]int{},
+		taken:       map[int64]bool{},
 	}
 	p.cond = sync.NewCond(&p.mu)
 
@@ -622,31 +632,27 @@ func (p *plane) mint(w http.ResponseWriter, r *http.Request, s *scaleSet) {
 	p.runners[rn.name] = rn
 	p.runnersByID[rn.id] = rn
 
-	// UNDER A DEADLINE, THE OLDEST WAITING ASSIGNMENT FIRST, as GitHub.com was measured
-	// to pair a runner registered while two waited (U8, six of six): whichever
-	// assignment its launch was for. Without one, the launch's own, as before.
-	oldestFirst := p.deadline > 0 && len(s.unpaired) > 0
-
+	// UNDER A DEADLINE, THE OLDEST WAITING ASSIGNMENT IT CAN STILL BE GIVEN, as GitHub.com
+	// was measured to pair a runner registered while two waited (U8, six of six):
+	// whichever assignment its launch was for. One minted too late for every assignment
+	// waits idle for the next. Without a deadline, the launch's own, as before.
 	switch {
-	case !oldestFirst && len(s.inflight) > 0:
+	case p.deadline > 0:
+		rn.job = p.takeOldestLocked(s)
+		if rn.job == 0 {
+			s.idle = append(s.idle, rn)
+		}
+	case len(s.inflight) > 0:
 		rn.job, s.inflight = s.inflight[0], s.inflight[1:]
 	case len(s.unpaired) > 0:
 		rn.job, s.unpaired = s.unpaired[0], s.unpaired[1:]
 		p.declinedThenRun++
-	case len(s.inflight) > 0:
-		rn.job, s.inflight = s.inflight[0], s.inflight[1:]
 	default:
 		p.t.Logf("replay: runner %q was minted with no assigned job on %s to take", rn.name, s.name)
 	}
 
 	if rn.job != 0 {
-		p.booting[rn.job] = true
-		started := p.clock.Now().Add(p.boot)
-		heap.Push(&p.events, event{at: started, kind: eventStarted, seq: rn.job, runner: rn})
-		heap.Push(&p.events, event{
-			at: started.Add(time.Duration(p.jobs[rn.job].Duration)), kind: eventCompleted,
-			seq: rn.job, runner: rn,
-		})
+		p.startLocked(rn, p.clock.Now().Add(p.boot))
 	}
 
 	// The registration names the scale set it was minted against, not the
@@ -658,6 +664,44 @@ func (p *plane) mint(w http.ResponseWriter, r *http.Request, s *scaleSet) {
 	}
 
 	fakeactions.WriteJSON(p.t, w, resp)
+}
+
+// takeOldestLocked takes for a runner minted now the oldest assignment on the set it can
+// still be given before its deadline, the acknowledged ones before the one being
+// served, or none.
+func (p *plane) takeOldestLocked(s *scaleSet) int64 {
+	now := p.clock.Now()
+
+	for _, waiting := range []*[]int64{&s.unpaired, &s.inflight} {
+		for i, id := range *waiting {
+			// A JOB'S THIRD ASSIGNMENT HAS NO DEADLINE (U4).
+			if p.cycle[id] < cancelledAtMost && now.After(p.assignedAt[id].Add(p.deadline-p.lead)) {
+				continue
+			}
+
+			*waiting = slices.Delete(*waiting, i, i+1)
+			p.taken[id] = true
+
+			if waiting == &s.unpaired {
+				p.declinedThenRun++
+			}
+
+			return id
+		}
+	}
+
+	return 0
+}
+
+// startLocked schedules the start of the job a runner was given, at started, and its
+// completion after its duration.
+func (p *plane) startLocked(rn *runner, started time.Time) {
+	p.booting[rn.job] = true
+	heap.Push(&p.events, event{at: started, kind: eventStarted, seq: rn.job, runner: rn})
+	heap.Push(&p.events, event{
+		at: started.Add(time.Duration(p.jobs[rn.job].Duration)), kind: eventCompleted,
+		seq: rn.job, runner: rn,
+	})
 }
 
 // agents answers the runner lookup by name and the removal by id.
@@ -695,6 +739,9 @@ func (p *plane) agents(w http.ResponseWriter, r *http.Request) {
 		if rn := p.runnersByID[id]; rn != nil {
 			delete(p.runnersByID, id)
 			delete(p.runners, rn.name)
+
+			// A RUNNER REMOVED WHILE IT WAITED is given nothing after.
+			rn.set.idle = slices.DeleteFunc(rn.set.idle, func(idle *runner) bool { return idle == rn })
 		}
 		p.mu.Unlock()
 
@@ -809,7 +856,13 @@ func (p *plane) poll(w http.ResponseWriter, r *http.Request, s *scaleSet) {
 
 			if !s.served {
 				s.served = true
-				s.inflight = append(s.inflight, head.assigned...)
+
+				// AN ASSIGNMENT AN IDLE RUNNER TOOK WHEN IT WAS MADE waits for nothing.
+				for _, id := range head.assigned {
+					if !p.taken[id] {
+						s.inflight = append(s.inflight, id)
+					}
+				}
 			}
 
 			p.mu.Unlock()
@@ -937,6 +990,20 @@ func (p *plane) assignLocked(s *scaleSet, capacity int) bool {
 	}
 
 	p.pushLocked(s, ids, nil, jobs...)
+
+	// A RUNNER WAITING WITH NOTHING TO TAKE IS GIVEN THE OLDEST NEW ASSIGNMENT, once
+	// GitHub pairs it.
+	for _, id := range ids {
+		if len(s.idle) == 0 {
+			break
+		}
+
+		rn := s.idle[0]
+		s.idle = s.idle[1:]
+		rn.job = id
+		p.taken[id] = true
+		p.startLocked(rn, p.clock.Now().Add(p.pairing))
+	}
 
 	return true
 }
@@ -1107,21 +1174,19 @@ func (p *plane) ack(w http.ResponseWriter, s *scaleSet, msgID int) {
 		}
 	}
 
-	// EACH ASSIGNMENT NOTHING TOOK RUNS AGAINST ITS DEADLINE from when it was sent, and
-	// its tier wakes when billet would buy for it out of turn. A JOB'S THIRD ASSIGNMENT
-	// HAS NONE: GitHub cancelled a job's first two and kept its third for the 80
-	// minutes measured (U4), which is also what keeps a job no host can place from
+	// EACH ASSIGNMENT NOTHING TOOK WAKES ITS TIER when billet would buy for it out of
+	// turn, and runs against its deadline from when it was sent. A JOB'S THIRD
+	// ASSIGNMENT HAS NONE: GitHub cancelled a job's first two and kept its third for the
+	// 80 minutes measured (U4), which is also what keeps a job no host can place from
 	// cycling for ever.
-	if p.deadline > 0 {
-		for _, id := range s.inflight {
-			sent := p.assignedAt[id]
-			if p.wakeAfter > 0 && p.wakeAfter < p.deadline {
-				heap.Push(&p.events, event{at: sent.Add(p.wakeAfter), kind: eventWake, seq: id, cycle: p.cycle[id]})
-			}
+	for _, id := range s.inflight {
+		sent := p.assignedAt[id]
+		if p.wakeAfter > 0 {
+			heap.Push(&p.events, event{at: sent.Add(p.wakeAfter), kind: eventWake, seq: id, cycle: p.cycle[id]})
+		}
 
-			if p.cycle[id] < cancelledAtMost {
-				heap.Push(&p.events, event{at: sent.Add(p.deadline), kind: eventDeadline, seq: id, cycle: p.cycle[id]})
-			}
+		if p.deadline > 0 && p.cycle[id] < cancelledAtMost {
+			heap.Push(&p.events, event{at: sent.Add(p.deadline), kind: eventDeadline, seq: id, cycle: p.cycle[id]})
 		}
 	}
 
