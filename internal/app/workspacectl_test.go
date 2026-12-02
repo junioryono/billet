@@ -72,8 +72,10 @@ type scriptedWire struct {
 	asked []nodeapi.Command
 	// to is the host each command in asked went to.
 	to []string
-	// floors is the dispatch's MinWire of each command asked, by kind, last asked.
-	floors map[nodeapi.CommandKind]int
+	// floors is the dispatch's MinWire of each command asked, by kind, last asked, and
+	// askedFloors each one's, in the order asked.
+	floors      map[nodeapi.CommandKind]int
+	askedFloors []int
 }
 
 func (w *scriptedWire) WorkspaceTargetOf(name string) (nodeplane.WorkspaceTarget, bool) {
@@ -105,6 +107,7 @@ func (w *scriptedWire) WorkspaceCommand(_ context.Context, node string, kind nod
 	}
 
 	w.floors[kind] = dispatch.MinWire
+	w.askedFloors = append(w.askedFloors, dispatch.MinWire)
 	incarnation := w.incarnation
 
 	speaks, said := w.wires[node]

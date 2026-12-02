@@ -151,6 +151,13 @@ type Controller struct {
 	startMints  time.Duration
 	renewSpent  time.Duration
 	revokesLeft int
+
+	// homes makes each workspace's owner's home, nil for a deployment that gives none
+	// (homes.go); homesState is what this process delivered of each compute's, and
+	// homesNext where the next pass's renewals begin. Only the pass reads or writes them.
+	homes      Homes
+	homesState map[string]*computeHome
+	homesNext  int
 }
 
 // Option configures a Controller.
@@ -209,6 +216,7 @@ func New(a *alloc.Allocator, wire Wire, cfg *config.WorkspacesConfig, deployment
 		every: 5 * time.Second, sweepEvery: 10 * time.Minute,
 		findEvery: 30 * time.Second, absenceGrace: 2 * time.Minute,
 		tokens: map[string]*computeTokens{},
+		homesState: map[string]*computeHome{},
 	}
 
 	for _, opt := range opts {
@@ -619,8 +627,8 @@ func (c *Controller) Pass(ctx context.Context) error {
 	// running guest past its token's hour; the second revokes, in this pass, the tokens of a
 	// compute proved gone or stopped by it.
 	errs := []error{
-		c.renewTokens(ctx), c.goldens(ctx), c.fingerprints(ctx), c.workspaces(ctx), c.computes(ctx),
-		c.renewTokens(ctx), c.views(ctx), c.idle(ctx),
+		c.renewTokens(ctx), c.renewHomes(ctx), c.goldens(ctx), c.fingerprints(ctx), c.workspaces(ctx),
+		c.computes(ctx), c.renewTokens(ctx), c.views(ctx), c.idle(ctx),
 	}
 
 	// THE SWEEP RUNS ON ITS OWN INTERVAL WHETHER OR NOT EVERY STORE ANSWERED, so a
