@@ -28,6 +28,11 @@ var ErrTooManyBrowserLiveViews = errors.New("alloc: the browser session holds as
 // revoked ones among them until an hour after their revocation.
 var ErrBrowserLiveViewsHeld = errors.New("alloc: the browser session holds as many live view tokens as it may keep")
 
+// ErrBrowserLiveViewOfContext is a live view of a session of a context minted by a key
+// that does not carry browser:contexts: the view shows, and takes input into, the
+// context's sign-in.
+var ErrBrowserLiveViewOfContext = errors.New("alloc: a live view of a context's session needs browser:contexts")
+
 // liveViewsKept is how long a revoked token is kept, so the edge's watch reads its
 // revocation, before a mint for its session forgets it.
 const liveViewsKept = time.Hour
@@ -40,6 +45,9 @@ type NewBrowserLiveView struct {
 	Mode                            browser.ViewMode
 	Hash                            string
 	TTL                             time.Duration
+	// Contexts says the key carries browser:contexts, which a view of a session of a
+	// context needs.
+	Contexts bool
 }
 
 // MintBrowserLiveView records a live view's token for a session of the application,
@@ -86,6 +94,8 @@ func (a *Allocator) MintBrowserLiveView(ctx context.Context, n NewBrowserLiveVie
 			return err
 		case s.ApplicationID != n.ApplicationID:
 			return ErrBrowserSessionNotFound
+		case s.ContextID != "" && !n.Contexts:
+			return ErrBrowserLiveViewOfContext
 		case s.State.Terminal() || s.State == browser.StateReleasing || s.Request != browser.RequestNone:
 			return ErrBrowserSessionEnding
 		case s.State != browser.StateStarting && s.State != browser.StateRunning:

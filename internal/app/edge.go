@@ -281,6 +281,11 @@ func edgeOptions(cfg *config.Config, a *alloc.Allocator, steering Steering, gete
 		}
 
 		apiOpts = append(apiOpts, api.WithBrowsers(browsers, e.Origin()))
+
+		// AND ITS BROWSER CONTEXTS where server.browsers.contexts keeps them (#1023).
+		if cfg.Server.Browsers.Contexts != nil {
+			apiOpts = append(apiOpts, api.WithContexts(&edgeContexts{a: a}))
+		}
 	}
 
 	served, err := api.New(&edgeJobs{a: a, priors: newPriorsCache(a)}, workspaces, newEdgeSecrets(cfg, a), apps,

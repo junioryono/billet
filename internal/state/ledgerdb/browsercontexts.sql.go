@@ -628,17 +628,18 @@ func (q *Queries) ShredApplicationBrowserContextDataKeys(ctx context.Context, ap
 const supersedeBrowserContextVersion = `-- name: SupersedeBrowserContextVersion :execrows
 UPDATE browser_context_versions
    SET state = 'superseded', settled_at = $1
- WHERE id = $2 AND state = 'ready'
+ WHERE id = $2 AND context_id = $3 AND state = 'ready'
 `
 
 type SupersedeBrowserContextVersionParams struct {
 	SettledAt string
 	ID        string
+	ContextID string
 }
 
-// A READY version a newer one replaced.
+// A READY version of a context a newer one replaced: its own context's, or nothing.
 func (q *Queries) SupersedeBrowserContextVersion(ctx context.Context, arg SupersedeBrowserContextVersionParams) (int64, error) {
-	result, err := q.db.ExecContext(ctx, supersedeBrowserContextVersion, arg.SettledAt, arg.ID)
+	result, err := q.db.ExecContext(ctx, supersedeBrowserContextVersion, arg.SettledAt, arg.ID, arg.ContextID)
 	if err != nil {
 		return 0, err
 	}
