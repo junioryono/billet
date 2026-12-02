@@ -37,7 +37,7 @@ func (l *answeringLedger) Reconcile(ctx context.Context, node string, running []
 
 // orphanOf launches a job on r and ends its lease, leaving its instance running: an
 // orphan, which a sweep or a recovery destroys once its plane accepts the list.
-func orphanOf(t *testing.T, a *alloc.Allocator, r *Runner) *alloc.Lease {
+func orphanOf(t *testing.T, a *alloc.Allocator, r *Runner) {
 	t.Helper()
 
 	lease := assignedLease(t, a)
@@ -54,8 +54,6 @@ func orphanOf(t *testing.T, a *alloc.Allocator, r *Runner) *alloc.Lease {
 	if err := a.Release(t.Context(), lease.ID, current.Epoch, alloc.PhaseFailed); err != nil {
 		t.Fatalf("Release: %v", err)
 	}
-
-	return lease
 }
 
 // AN ORPHAN IS HELD FOR WANT OF AN ANSWER, NOT LEFT (#1081). A sweep destroys an orphan
