@@ -448,11 +448,19 @@ func TestAReadyVersionSupersedesTheLastAndPinsItsContext(t *testing.T) {
 	}
 
 	// PINNED, A SESSION ON ITS GOLDEN SENDS THE PINNED IDENTITY WHOLE AND LEARNS NOTHING.
-	learning := aSessionRequest(app, g)
-	learning.ContextID, learning.ContextEpoch = c.ID, contextOf(t, a, c.ID).Context.Epoch
+	// Each half of that refuses on its own: one that learns while asking the pinned
+	// identity, and one that learns nothing while asking another.
+	learning := contextSessionRequest(t, a, app, g, c.ID, true)
+	learning.Learn = true
 
-	if _, _, err := a.CreateBrowserSession(t.Context(), learning); !errors.Is(err, ErrBrowserRefused) {
-		t.Errorf("a learning session on its context's pinned golden = %v, want ErrBrowserRefused", err)
+	elsewhere := contextSessionRequest(t, a, app, g, c.ID, true)
+	elsewhere.Asked = `{"locale":"fr-FR"}`
+
+	for name, req := range map[string]BrowserSessionRequest{"learning": learning, "asking another": elsewhere} {
+		if _, _, err := a.CreateBrowserSession(t.Context(), req); !errors.Is(err, ErrBrowserRefused) ||
+			!strings.Contains(err.Error(), "sends its pinned identity and learns nothing") {
+			t.Errorf("a session %s on its context's pinned golden = %v, want the pin's refusal", name, err)
+		}
 	}
 
 	// THE CALLER'S READING OF THE CONTEXT IS FENCED: an epoch it moved past is refused.
@@ -544,8 +552,9 @@ func TestADeleteRacingASaveLeavesNoReadyVersionAndNoDataKey(t *testing.T) {
 		t.Fatalf("a save made ready after its context was deleted = %v, want ErrContextVersionRefused", err)
 	}
 
-	if got, err := a.BrowserContextVersion(t.Context(), v.ID); err != nil || got.State != browser.VersionFailed {
-		t.Errorf("the refused version reads %+v, %v; want failed", got, err)
+	if got, err := a.BrowserContextVersion(t.Context(), v.ID); err != nil || got.State != browser.VersionFailed ||
+		!strings.Contains(got.Reason, "deleted while it was saved") {
+		t.Errorf("the refused version reads %+v, %v; want failed as its context's deletion", got, err)
 	}
 
 	// NO DATA KEY IS RECORDED FOR IT AGAIN, whatever was prepared before the deletion.
@@ -569,7 +578,9 @@ func TestADeleteRacingASaveLeavesNoReadyVersionAndNoDataKey(t *testing.T) {
 // A SAVE STILL IN FLIGHT WHEN ITS COMPUTE IS PROVED GONE FAILS, in the transaction that
 // recorded the proof: its profile went with the compute.
 func TestASaveWhoseComputeIsGoneFails(t *testing.T) {
-	a, epoch := newContextAllocator(t, nil)
+	var ahead atomic.Int64
+
+	a, epoch := newContextAllocator(t, func() time.Time { return time.Now().Add(time.Duration(ahead.Load())) })
 	g := publishedBrowserGolden(t, a, epoch)
 	app := newApp(t, a)
 	ring, _, keyID := keyed(t, a)
@@ -598,6 +609,22 @@ func TestASaveWhoseComputeIsGoneFails(t *testing.T) {
 	// A FAILED SAVE'S OBJECT IS LEFT FOR AN HOUR, so a put in flight never lands after it.
 	if blobs, err := a.ContextBlobsToRemove(t.Context(), testStore, 10); err != nil || len(blobs) != 0 {
 		t.Errorf("a failed version's object listed at once: %v, %v", blobs, err)
+	}
+
+	// An hour after it failed, and its save still bounded, it is left: a put begun within
+	// the bound may yet land.
+	ahead.Store(int64(time.Hour + time.Minute))
+
+	if blobs, err := a.ContextBlobsToRemove(t.Context(), testStore, 10); err != nil || len(blobs) != 0 {
+		t.Errorf("a failed version's object listed within its save's bound and grace: %v, %v", blobs, err)
+	}
+
+	// AN HOUR PAST BOTH, it is listed.
+	ahead.Store(int64(10*time.Minute + time.Hour + time.Minute))
+
+	if blobs, err := a.ContextBlobsToRemove(t.Context(), testStore, 10); err != nil || len(blobs) != 1 ||
+		blobs[0].VersionID != v.ID {
+		t.Errorf("a failed version's object past its grace listed %v, %v; want it", blobs, err)
 	}
 
 	if err := a.MarkContextVersionReady(t.Context(), v.ID, 8192, dk.ID); !errors.Is(err, ErrBadTransition) {
@@ -683,8 +710,41 @@ func TestAPinnedContextRunsOnItsGoldenWhileItIsPublished(t *testing.T) {
 	g2 := publishedBrowserGolden(t, a, epoch)
 
 	if _, _, err := a.CreateBrowserSession(t.Context(), contextSessionRequest(t, a, app, g2, c.ID, false)); !errors.Is(
-		err, ErrBrowserRefused) {
-		t.Errorf("a session of a pinned context off its published golden = %v, want ErrBrowserRefused", err)
+		err, ErrBrowserRefused) || !strings.Contains(err.Error(), "while it is published") {
+		t.Errorf("a session of a pinned context off its published golden = %v, want the pin held", err)
+	}
+
+	// OFF ITS PIN, A SESSION LEARNS: one that would send a whole identity is refused.
+	sending := contextSessionRequest(t, a, app, g2, c.ID, false)
+	sending.Learn = false
+
+	if _, _, err := a.CreateBrowserSession(t.Context(), sending); !errors.Is(err, ErrBrowserRefused) ||
+		!strings.Contains(err.Error(), "learns the guest's own fields") {
+		t.Errorf("a session off its context's pin that learns nothing = %v, want it refused as that", err)
+	}
+
+	// ANOTHER APPLICATION'S CONTEXT, AND A DELETED ONE, ARE NONE.
+	other, err := a.CreateApplication(t.Context(), NewApplication{Name: "other",
+		Owner:  ApplicationOwner{ID: 4243, Login: "other", Type: "Organization"},
+		Quotas: appQuotas, Ceilings: appCeilings, By: "operator ops"})
+	if err != nil {
+		t.Fatalf("CreateApplication: %v", err)
+	}
+
+	foreign := contextSessionRequest(t, a, other, g, c.ID, false)
+	if _, _, err := a.CreateBrowserSession(t.Context(), foreign); !errors.Is(err, ErrBrowserContextNotFound) {
+		t.Errorf("a session of another application's context = %v, want ErrBrowserContextNotFound", err)
+	}
+
+	gone := newContext(t, a, app, "user-2")
+	req := contextSessionRequest(t, a, app, g2, gone.ID, false)
+
+	if err := a.DeleteBrowserContext(t.Context(), gone.ID, "application"); err != nil {
+		t.Fatalf("DeleteBrowserContext: %v", err)
+	}
+
+	if _, _, err := a.CreateBrowserSession(t.Context(), req); !errors.Is(err, ErrBrowserContextNotFound) {
+		t.Errorf("a session of a deleted context = %v, want ErrBrowserContextNotFound", err)
 	}
 }
 
@@ -731,5 +791,34 @@ func TestADeletedContextsObjectsAndRowsAreRemoved(t *testing.T) {
 
 	if n, err := a.ForgetGoneContexts(t.Context(), 10); err != nil || n != 1 {
 		t.Errorf("a deleted context whose objects are gone: forgot %d, %v; want 1", n, err)
+	}
+}
+
+// A VERSION IS MADE READY ONLY UNDER THE DATA KEY IT WAS SEALED UNDER: a commit naming
+// another is refused and fails the version, and the context stays as it was.
+func TestAVersionSealedUnderAnotherDataKeyIsNeverReady(t *testing.T) {
+	a, epoch := newContextAllocator(t, nil)
+	g := publishedBrowserGolden(t, a, epoch)
+	app := newApp(t, a)
+	ring, _, keyID := keyed(t, a)
+	c := newContext(t, a, app, "user-1")
+	dk := withDataKey(t, a, ring, keyID, c.ID)
+
+	s := runningContextSession(t, a, contextSessionRequest(t, a, app, g, c.ID, true))
+	v := savedVersion(t, a, s, dk.ID)
+
+	if err := a.MarkContextVersionReady(t.Context(), v.ID, 8192, strings.Repeat("e", 32)); !errors.Is(err,
+		ErrContextVersionRefused) {
+		t.Fatalf("a version made ready under another data key = %v, want ErrContextVersionRefused", err)
+	}
+
+	got, err := a.BrowserContextVersion(t.Context(), v.ID)
+	if err != nil || got.State != browser.VersionFailed ||
+		!strings.Contains(got.Reason, "not the one it was sealed under") {
+		t.Errorf("the refused version reads %+v, %v; want failed as another key's", got, err)
+	}
+
+	if view := contextOf(t, a, c.ID); view.Context.ReadyVersion != "" || view.Context.Pinned != "" {
+		t.Errorf("a refused version moved its context: %+v", view.Context)
 	}
 }

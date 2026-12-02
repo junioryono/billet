@@ -908,15 +908,22 @@ func TestABrowserContextPolicyIsScopedToItsPrefix(t *testing.T) {
 		}
 	}
 
-	for name, b := range map[string]BrowserContexts{
-		"a wildcard bucket": {Bucket: "billet-*", Prefix: "contexts"},
-		"a wildcard prefix": {Bucket: "billet-contexts", Prefix: "*"},
-		"no prefix":         {Bucket: "billet-contexts"},
-		"a key that is none": {Bucket: "billet-contexts", Prefix: "contexts",
-			KMSKeyARN: "alias/billet"},
+	for name, c := range map[string]struct {
+		region string
+		b      BrowserContexts
+		want   string
+	}{
+		"a wildcard bucket": {"us-west-2", BrowserContexts{Bucket: "billet-*", Prefix: "contexts"}, "contains a wildcard"},
+		"a wildcard prefix": {"us-west-2", BrowserContexts{Bucket: "billet-contexts", Prefix: "*"}, "contains a wildcard"},
+		"no prefix":         {"us-west-2", BrowserContexts{Bucket: "billet-contexts"}, "needs its S3 bucket and prefix"},
+		"a key that is none": {"us-west-2", BrowserContexts{Bucket: "billet-contexts", Prefix: "contexts",
+			KMSKeyARN: "alias/billet"}, "browser context KMS key"},
+		"a key with no region": {"", BrowserContexts{Bucket: "billet-contexts", Prefix: "contexts",
+			KMSKeyARN: key}, "needs the region"},
 	} {
-		if _, err := (Inputs{Region: "us-west-2", NoCompute: true, BrowserContexts: &b}).Build(); err == nil {
-			t.Errorf("%s: the generator accepted a resource that widens the grant", name)
+		if _, err := (Inputs{Region: c.region, NoCompute: true, BrowserContexts: &c.b}).Build(); err == nil ||
+			!strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: %v, want a refusal naming %q", name, err, c.want)
 		}
 	}
 }

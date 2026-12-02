@@ -6,6 +6,8 @@ import (
 	"errors"
 	"io"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/junioryono/billet/internal/sealing"
@@ -356,7 +358,15 @@ func TestTheRingSealsAndOpensAStreamUnderItsOwnersDataKey(t *testing.T) {
 	t.Parallel()
 
 	dir, keyID, kek := installed(t)
-	ring := sealing.NewRing(filepath.Dir(dir), deployment, recorded(map[string]sealing.Key{keyID: kek}))
+
+	var looked atomic.Int64
+
+	fingerprints := recorded(map[string]sealing.Key{keyID: kek})
+	ring := sealing.NewRing(filepath.Dir(dir), deployment, func(id string) (string, error) {
+		looked.Add(1)
+
+		return fingerprints(id)
+	})
 
 	dk := sealing.DataKeyPlace{Domain: streamPlace.Domain, Owner: streamPlace.Owner,
 		DataKeyID: streamPlace.DataKeyID, KeyID: keyID}
@@ -392,16 +402,29 @@ func TestTheRingSealsAndOpensAStreamUnderItsOwnersDataKey(t *testing.T) {
 		t.Fatalf("the ring's stream did not open whole: %v", err)
 	}
 
-	// ANOTHER OWNER'S DATA KEY seals nothing for this place, and opens nothing of it.
+	// ANOTHER OWNER'S DATA KEY, a real one wrapped for that owner, seals nothing for this
+	// place and opens nothing of it, refused before any key is looked up.
 	foreign := dk
 	foreign.Owner = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
 
-	if _, err := ring.SealStream(t.Context(), foreign, wrapped, streamPlace, io.Discard); err == nil {
-		t.Error("a stream was sealed under another owner's data key")
+	foreignWrapped, err := ring.WrapNewDataKey(t.Context(), foreign)
+	if err != nil {
+		t.Fatalf("wrap the other owner's key: %v", err)
 	}
 
-	if _, err := ring.OpenStream(t.Context(), foreign, wrapped, streamPlace, bytes.NewReader(out.Bytes())); !errors.Is(err,
-		sealing.ErrWrongKey) {
+	before := looked.Load()
+
+	if _, err := ring.SealStream(t.Context(), foreign, foreignWrapped, streamPlace, io.Discard); err == nil ||
+		!strings.Contains(err.Error(), "only under its own owner's data key") {
+		t.Errorf("a stream sealed under another owner's data key: %v, want the owner's refusal", err)
+	}
+
+	if _, err := ring.OpenStream(t.Context(), foreign, foreignWrapped, streamPlace,
+		bytes.NewReader(out.Bytes())); !errors.Is(err, sealing.ErrWrongKey) {
 		t.Errorf("opened under another owner's data key: %v, want ErrWrongKey", err)
+	}
+
+	if n := looked.Load() - before; n != 0 {
+		t.Errorf("another owner's data key was looked up %d times, want refused before", n)
 	}
 }

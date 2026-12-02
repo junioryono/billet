@@ -93,6 +93,21 @@ func TestASaveKeepsThePackAndAnswersItAgain(t *testing.T) {
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("after its compute was destroyed the spool is still there: %v", err)
 	}
+
+	// AND WITH A COMPUTE ALREADY GONE: a destroy that finds no VMM still removes what was
+	// left for it.
+	if err := os.WriteFile(path, pack, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceDestroy,
+		nodeapi.WorkspaceCommand{Compute: launch.Compute, Provider: launch.Provider}, false); !res.OK {
+		t.Fatalf("the destroy of a gone VMM failed: %s", res.Error)
+	}
+
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("after a destroy that found no VMM the spool is still there: %v", err)
+	}
 }
 
 // A SAVE THE ENGINE KEPT NOTHING OF IS SAID SO: a browser that exited on its own, or a
@@ -229,6 +244,19 @@ func TestAProfileStreamCarriesThePackBothWays(t *testing.T) {
 		t.Fatalf("the saved pack read back %d bytes, %v; want %d", len(got), err, len(pack))
 	}
 
+	// AN OPEN NAMING ANOTHER SIZE IS NOT OF THIS PACK, and is served nothing.
+	other := profileOfBytes(pack)
+	other.Size++
+
+	if served, err := openProfile(t, r, launch, nodeapi.ProfileSave, other); err == nil ||
+		!strings.Contains(err.Error(), "is not the one the open names") {
+		if served != nil {
+			_ = served.Close()
+		}
+
+		t.Errorf("an open naming another size: %v, want it refused", err)
+	}
+
 	// A NEW SESSION ON ANOTHER COMPUTE RESTORES IT.
 	next := aBrowserLaunch(t)
 	next.Compute = strings.Repeat("e", workspace.IDLength)
@@ -272,6 +300,19 @@ func TestAProfileStreamCarriesThePackBothWays(t *testing.T) {
 
 	if verdict := loadOver(t, load, pack); verdict != nodeapi.ProfileLoaded {
 		t.Fatalf("the pack was answered %q, want %q", verdict, nodeapi.ProfileLoaded)
+	}
+
+	// A START NAMING ANOTHER PACK THAN THE ONE PUSHED restores none of it, and starts
+	// nothing.
+	elsewhere := next
+	elsewhere.Browser = new(*next.Browser)
+	elsewhere.Browser.Profile = &nodeapi.BrowserProfile{Size: int64(len(pack)), Digest: strings.Repeat("0", 64)}
+	launched = len(host.launched)
+
+	if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserLaunch, elsewhere, false); res.OK ||
+		!res.Workspace.ProfileAbsent || len(host.launched) != launched {
+		t.Fatalf("a start naming another pack answered %+v (%s), launching %d", res.Workspace, res.Error,
+			len(host.launched)-launched)
 	}
 
 	res := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserLaunch, next, false)

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/app"
@@ -108,6 +109,9 @@ func TestASignInSavedFromOneSessionIsPresentInTheNextOnAnotherHost(t *testing.T)
 	enteredA, releaseA := gate.holdDestroys()
 	enteredB, releaseB := gateB.holdDestroys()
 	release := func() { releaseA(); releaseB() }
+	// RELEASED BEFORE THE STACK STOPS on every path, a failure's included: a held destroy
+	// would keep the deferred stop waiting.
+	defer release()
 
 	if err := browsers.Release(t.Context(), first.ID, sessions.ReleaseExplicit, "application"); err != nil {
 		t.Fatalf("Release: %v", err)
@@ -131,6 +135,8 @@ func TestASignInSavedFromOneSessionIsPresentInTheNextOnAnotherHost(t *testing.T)
 	select {
 	case <-enteredA:
 	case <-enteredB:
+	case <-time.After(time.Minute):
+		t.Fatal("no host's teardown began after the save was READY")
 	}
 
 	release()

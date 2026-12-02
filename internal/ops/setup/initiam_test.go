@@ -782,7 +782,7 @@ func TestInitIAMGrantsTheBrowserContextBucket(t *testing.T) {
 	}
 
 	if in.BrowserContexts == nil || in.BrowserContexts.Bucket != "billet-contexts" ||
-		in.BrowserContexts.Prefix != config.DefaultBrowserContextsPrefix {
+		in.BrowserContexts.Prefix != config.DefaultBrowserContextsPrefix || in.BrowserContexts.Region != "us-west-2" {
 		t.Errorf("the browser context store's grant is %+v", in.BrowserContexts)
 	}
 
@@ -790,6 +790,15 @@ func TestInitIAMGrantsTheBrowserContextBucket(t *testing.T) {
 	if _, err := iamInputsFromConfig(cfg, false, "", "", ""); err == nil ||
 		!strings.Contains(err.Error(), "not a key ARN") {
 		t.Errorf("a short key id: %v, want a refusal", err)
+	}
+
+	// A BUCKET BEHIND AN ENDPOINT OF ITS OWN IS NO AWS BUCKET, and IAM grants it nothing.
+	cfg.Server.Browsers.Contexts.Store.S3.KMSKeyID = ""
+	cfg.Server.Browsers.Contexts.Store.S3.Endpoint = "https://objects.example.internal"
+
+	in, err = iamInputsFromConfig(cfg, false, "", "", "")
+	if err != nil || in.BrowserContexts != nil {
+		t.Errorf("a store behind its own endpoint granted %+v, %v", in.BrowserContexts, err)
 	}
 
 	cfg.Server.Browsers.Contexts.Store = config.BrowserContextStore{Directory: "/var/lib/billet/contexts"}

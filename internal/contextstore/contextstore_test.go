@@ -157,8 +157,9 @@ func TestADirectoryRefusesBytesThatAreNotTheDigestItWasGiven(t *testing.T) {
 		"another digest": {int64(len(body)), strings.Repeat("0", 64)},
 		"a shorter size": {int64(len(body)) - 1, digest},
 	} {
-		if err := d.Put(t.Context(), key(t), f, tc.size, tc.digest); err == nil {
-			t.Errorf("%s: put accepted it", name)
+		if err := d.Put(t.Context(), key(t), f, tc.size, tc.digest); err == nil ||
+			!strings.Contains(err.Error(), "is not the") {
+			t.Errorf("%s: put = %v, want it refused as not the bytes named", name, err)
 		}
 	}
 
@@ -166,8 +167,9 @@ func TestADirectoryRefusesBytesThatAreNotTheDigestItWasGiven(t *testing.T) {
 		t.Errorf("a refused put left something behind: %v", err)
 	}
 
-	if err := d.Put(t.Context(), "../../etc/passwd", f, int64(len(body)), digest); err == nil {
-		t.Error("a key billet does not make was written")
+	if err := d.Put(t.Context(), "../../etc/passwd", f, int64(len(body)), digest); err == nil ||
+		!strings.Contains(err.Error(), "is not a key billet makes") {
+		t.Errorf("a key billet does not make: %v, want it refused as that", err)
 	}
 }
 
@@ -210,6 +212,8 @@ type fakeS3 struct {
 	// answer, when set, answers every request in place of the bucket.
 	answer func(w http.ResponseWriter, r *http.Request) bool
 	seen   []string
+	// puts are the headers each PUT carried.
+	puts []http.Header
 }
 
 func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -217,6 +221,10 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer f.mu.Unlock()
 
 	f.seen = append(f.seen, r.Method+" "+r.URL.Path)
+
+	if r.Method == http.MethodPut {
+		f.puts = append(f.puts, r.Header.Clone())
+	}
 
 	if f.answer != nil && f.answer(w, r) {
 		return
@@ -426,8 +434,8 @@ func TestOnlyNoSuchKeyIsAnAbsentVersion(t *testing.T) {
 			t.Errorf("%s: get = %v, want a refusal naming %q that is not absence", name, err, tc.want)
 		}
 
-		if err := s.Delete(t.Context(), key(t)); err == nil {
-			t.Errorf("%s: a delete was answered gone", name)
+		if err := s.Delete(t.Context(), key(t)); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: a delete = %v, want a refusal naming %q", name, err, tc.want)
 		}
 	}
 }
@@ -473,13 +481,72 @@ func TestABucketStoreRefusesAConfigurationTheFileCouldNotName(t *testing.T) {
 	})
 
 	if _, err := contextstore.NewS3(config.ObjectStoreS3{Bucket: "billet.contexts", Region: "us-east-1"},
-		creds); err == nil {
-		t.Error("a bucket with a dot was accepted")
+		creds); err == nil || !strings.Contains(err.Error(), "billet.contexts") {
+		t.Errorf("a bucket with a dot: %v, want it refused by name", err)
 	}
 
 	var none *awscreds.SourceFunc
 	if _, err := contextstore.NewS3(config.ObjectStoreS3{Bucket: "billet-contexts", Region: "us-east-1"},
-		none); err == nil {
-		t.Error("a typed nil credential source was accepted")
+		none); err == nil || !strings.Contains(err.Error(), "needs an AWS credential source") {
+		t.Errorf("a typed nil credential source: %v, want it refused as none", err)
+	}
+}
+
+// A VERSION IS KEPT ENCRYPTED AT REST BY THE BUCKET TOO, and written once: S3's own key by
+// default, the configured customer-managed key when one is named, and every write
+// conditional on the key holding nothing.
+func TestABucketWritesEachVersionEncryptedAndOnce(t *testing.T) {
+	t.Parallel()
+
+	const kmsKey = "arn:aws:kms:us-east-1:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab"
+
+	for name, want := range map[string]struct{ kmsKey, sse, keyHeader string }{
+		"S3's own key":           {"", "AES256", ""},
+		"a customer-managed key": {kmsKey, "aws:kms", kmsKey},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			f := &fakeS3{objects: map[string][]byte{}}
+			server := httptest.NewServer(f)
+			t.Cleanup(server.Close)
+
+			s, err := contextstore.NewS3(config.ObjectStoreS3{Bucket: "billet-contexts", Region: "us-east-1",
+				Endpoint: server.URL, KMSKeyID: want.kmsKey}, plainSource{key: "AKIDEXAMPLE", secret: "secret"})
+			if err != nil {
+				t.Fatalf("new: %v", err)
+			}
+
+			body := []byte("a sealed version")
+			file, digest := spooled(t, body)
+
+			if err := s.Put(t.Context(), key(t), file, int64(len(body)), digest); err != nil {
+				t.Fatalf("put: %v", err)
+			}
+
+			f.mu.Lock()
+			defer f.mu.Unlock()
+
+			if len(f.puts) != 1 {
+				t.Fatalf("the bucket saw %d puts, want one", len(f.puts))
+			}
+
+			h := f.puts[0]
+			if got := h.Get("X-Amz-Server-Side-Encryption"); got != want.sse {
+				t.Errorf("the put asked for encryption %q, want %q", got, want.sse)
+			}
+
+			if got := h.Get("X-Amz-Server-Side-Encryption-Aws-Kms-Key-Id"); got != want.keyHeader {
+				t.Errorf("the put named key %q, want %q", got, want.keyHeader)
+			}
+
+			if got := h.Get("If-None-Match"); got != "*" {
+				t.Errorf("the put was conditional on %q, want *", got)
+			}
+
+			if got := h.Get("X-Amz-Content-Sha256"); got != digest {
+				t.Errorf("the put was signed over %q, want the body's digest %q", got, digest)
+			}
+		})
 	}
 }

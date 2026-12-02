@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/junioryono/billet/internal/alloc"
+	"github.com/junioryono/billet/internal/application"
 	"github.com/junioryono/billet/internal/browser"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/nodeapi"
@@ -279,8 +280,11 @@ func TestASaveThatNeverSettlesReleasesWithoutIt(t *testing.T) {
 		t.Fatalf("Release: %v", err)
 	}
 
-	if err := h.passed(t); err == nil {
-		t.Fatal("a pass whose save could not be kept met nothing")
+	// THE BOUND RUNS FROM THE RELEASE'S ASKING, not from the pass that first sees it.
+	h.advance(30 * time.Second)
+
+	if err := h.passed(t); err == nil || !strings.Contains(err.Error(), "the store did not answer") {
+		t.Fatalf("a pass whose save could not be kept met %v, want the store's silence", err)
 	}
 
 	if n := h.wire.count(nodeapi.CommandWorkspaceDestroy); n != 0 {
@@ -291,7 +295,18 @@ func TestASaveThatNeverSettlesReleasesWithoutIt(t *testing.T) {
 		t.Fatalf("a context mid-save reads %s", v.Status)
 	}
 
-	h.advance(2*time.Minute + time.Second)
+	// A SECOND SHORT OF ITS BOUND, THE STOP STILL WAITS.
+	h.advance(time.Minute + 29*time.Second)
+
+	if err := h.passed(t); err == nil {
+		t.Fatal("a pass short of the save's bound met nothing")
+	}
+
+	if n := h.wire.count(nodeapi.CommandWorkspaceDestroy); n != 0 {
+		t.Fatalf("a second short of its bound the VMM was destroyed %d times", n)
+	}
+
+	h.advance(2 * time.Second)
 	h.pass(t)
 
 	if n := h.wire.count(nodeapi.CommandWorkspaceDestroy); n != 1 {
@@ -368,8 +383,8 @@ func TestASaveFailsOnTheNodesProofAndAFailedPullIsAskedAgain(t *testing.T) {
 			t.Fatalf("Release: %v", err)
 		}
 
-		if err := h.passed(t); err == nil {
-			t.Fatal("a pass whose pull failed met nothing")
+		if err := h.passed(t); err == nil || !strings.Contains(err.Error(), "the store did not answer") {
+			t.Fatalf("a pass whose pull failed met %v, want the store's silence", err)
 		}
 
 		h.profiles.mu.Lock()
@@ -406,6 +421,25 @@ func TestAContextsSessionIsAskedOnlyAsBilletOffersIt(t *testing.T) {
 	if _, err := h.c.Start(t.Context(), StartRequest{ApplicationID: h.app.ID, Persist: true}); !errors.Is(err,
 		alloc.ErrBrowserRefused) {
 		t.Errorf("a persist of no context = %v, want ErrBrowserRefused", err)
+	}
+
+	// ANOTHER APPLICATION'S CONTEXT IS NONE, and nothing of it is started.
+	other, err := h.a.CreateApplication(t.Context(), alloc.NewApplication{Name: "other",
+		Owner:    alloc.ApplicationOwner{ID: 4243, Login: "other", Type: "Organization"},
+		Quotas:   application.Quotas{Contexts: 1, ConcurrentSessions: 3, SessionsPerMinute: 30},
+		Ceilings: application.Quotas{Contexts: 10, ConcurrentSessions: 10, SessionsPerMinute: 60},
+		By:       "operator ops"})
+	if err != nil {
+		t.Fatalf("CreateApplication: %v", err)
+	}
+
+	if _, err := h.c.Start(t.Context(), StartRequest{ApplicationID: other.ID, ContextID: h.context.ID,
+		Persist: true}); !errors.Is(err, alloc.ErrBrowserContextNotFound) {
+		t.Errorf("a session of another application's context = %v, want ErrBrowserContextNotFound", err)
+	}
+
+	if v := h.view(t); v.Writer != nil {
+		t.Errorf("another application's start made itself the context's writer: %+v", v.Writer)
 	}
 
 	plain := newHarness(t)
@@ -455,5 +489,13 @@ func TestASweepRemovesTheObjectsNothingNeeds(t *testing.T) {
 
 	if _, _, removed := h.profiles.calls(); len(removed) != 1 || removed[0] != first.ObjectKey {
 		t.Fatalf("the sweep removed %v, want the superseded version's object", removed)
+	}
+
+	// ONCE PROVED GONE, AN OBJECT IS NEVER ASKED FOR AGAIN.
+	h.advance(time.Minute)
+	h.pass(t)
+
+	if _, _, removed := h.profiles.calls(); len(removed) != 1 {
+		t.Errorf("a second sweep removed %v, want nothing more", removed)
 	}
 }
