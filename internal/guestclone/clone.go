@@ -222,13 +222,13 @@ func Clone(ctx context.Context, req Request, checkout string, opts Options) Outc
 		return refuse(Failed)
 	}
 
-	if moved, err := moveIntoPlace(root); err != nil {
+	if moved, err := moveIntoPlace(ctx, root); err != nil {
 		// NOTHING IN THE ROOT WAS REPLACED: a name taken there refused the whole move before
 		// any of it, and then the staging directory is removed. One taken since refuses its
 		// own rename, leaving what was moved where it is and the rest in the staging
 		// directory, .git among it, so the checkout reads as interrupted, never as cloned,
 		// and both halves stay for its owner.
-		if moved > 0 {
+		if moved > 0 || rootHoldsGit(root) {
 			return Outcome{State: Refused, Reason: Interrupted}
 		}
 
@@ -275,13 +275,27 @@ func checkoutState(root int) (rootState, error) {
 			}
 
 			// A .git THAT IS NOT A DIRECTORY (a link, or a file naming a repository
-			// elsewhere) is no clone of this package's.
+			// elsewhere) is no clone of this package's, and hides no staged move beside it.
 			if st.Mode&unix.S_IFMT != unix.S_IFDIR {
-				return holdsOther, nil
+				other = true
+
+				continue
 			}
 
 			repository = true
 		case stagingName:
+			// ONLY A DIRECTORY OF THE NAME IS STAGING, the one kind billet makes there.
+			var st unix.Stat_t
+			if err := unix.Fstatat(root, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+				return 0, err
+			}
+
+			if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+				other = true
+
+				continue
+			}
+
 			staging = true
 		case lostFound:
 			empty, err := emptyRootDir(root, name)
@@ -342,7 +356,7 @@ func emptyRootDir(dir int, name string) (bool, error) {
 // lost+found, or the staging directory's own name tracked by the repository) refuses the
 // move before any of it, and each rename refuses a name taken since (renameNoReplace), so
 // a file written into the root while the clone ran is never lost.
-func moveIntoPlace(root int) (int, error) {
+func moveIntoPlace(ctx context.Context, root int) (int, error) {
 	staging, err := openDir(root, stagingName)
 	if err != nil {
 		return 0, err
@@ -389,6 +403,11 @@ func moveIntoPlace(root int) (int, error) {
 	}
 
 	for i, name := range ordered {
+		// NOTHING MOVED PAST THE BOUND: what moved before it stays, read as interrupted.
+		if err := ctx.Err(); err != nil {
+			return i, fmt.Errorf("guestclone: move %s into place: %w", bounded(name), err)
+		}
+
 		if err := renameEntry(staging, name, root, name); err != nil {
 			return i, fmt.Errorf("guestclone: move %s into place: %w", bounded(name), err)
 		}
@@ -399,6 +418,14 @@ func moveIntoPlace(root int) (int, error) {
 	_ = unix.Unlinkat(root, stagingName, unix.AT_REMOVEDIR) //nolint:errcheck // removed by the next run
 
 	return len(ordered), nil
+}
+
+// rootHoldsGit reports whether the checkout's root holds a .git of any kind, or cannot
+// say, which is read as holding one.
+func rootHoldsGit(root int) bool {
+	var st unix.Stat_t
+
+	return !errors.Is(unix.Fstatat(root, ".git", &st, unix.AT_SYMLINK_NOFOLLOW), unix.ENOENT)
 }
 
 // stagedRepository reports whether the staging directory, if any, still holds a .git: a

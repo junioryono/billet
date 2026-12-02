@@ -1,6 +1,7 @@
 package guestclone
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -156,7 +157,7 @@ func TestPublishingReplacesNothingTheCheckoutHolds(t *testing.T) {
 	}
 	defer unix.Close(fd)
 
-	if moved, err := moveIntoPlace(fd); err == nil || moved != 0 {
+	if moved, err := moveIntoPlace(t.Context(), fd); err == nil || moved != 0 {
 		t.Fatalf("a move onto a name the checkout holds moved %d entries (%v), want none", moved, err)
 	}
 
@@ -288,7 +289,7 @@ func TestARepositoryMadeBeforeTheLastRenameIsNeverTheClone(t *testing.T) {
 
 	renameEntry = func(from int, fromName string, to int, toName string) error {
 		if fromName == ".git" {
-			if out, err := exec.Command("git", "init", "-q", dir).CombinedOutput(); err != nil {
+			if out, err := exec.CommandContext(t.Context(), "git", "init", "-q", dir).CombinedOutput(); err != nil {
 				t.Errorf("git init the root: %v\n%s", err, out)
 			}
 		}
@@ -308,6 +309,124 @@ func TestARepositoryMadeBeforeTheLastRenameIsNeverTheClone(t *testing.T) {
 	if got := Clone(t.Context(), Request{Repository: "acme/api"}, dir, s.options(t, tokenHelper)); got !=
 		(Outcome{State: Refused, Reason: Interrupted}) {
 		t.Errorf("the run after it = %+v, want refused interrupted", got)
+	}
+
+	if _, err := os.Stat(filepath.Join(dir, stagingName, ".git")); err != nil {
+		t.Errorf("the staged .git is gone: %v", err)
+	}
+}
+
+// A REPOSITORY MADE IN THE ROOT BEFORE AN EMPTY CLONE'S ONLY RENAME IS NEVER THE CLONE
+// (#1150): an empty repository's clone is its .git alone, so its rename refused moves
+// nothing, and the staged .git is kept beside the root's, read as interrupted then and
+// on every later run. Not parallel: it replaces the package's rename.
+func TestARepositoryMadeBeforeAnEmptyClonesRenameIsNeverTheClone(t *testing.T) {
+	s, _ := newGitServer(t)
+	dir := checkout(t)
+
+	renameEntry = func(from int, fromName string, to int, toName string) error {
+		if fromName == ".git" {
+			if out, err := exec.CommandContext(t.Context(), "git", "init", "-q", dir).CombinedOutput(); err != nil {
+				t.Errorf("git init the root: %v\n%s", err, out)
+			}
+		}
+
+		return renameNoReplace(from, fromName, to, toName)
+	}
+
+	t.Cleanup(func() { renameEntry = renameNoReplace })
+
+	for _, run := range []string{"the clone", "the run after it"} {
+		if got := Clone(t.Context(), Request{Repository: "acme/empty"}, dir, s.options(t, tokenHelper)); got !=
+			(Outcome{State: Refused, Reason: Interrupted}) {
+			t.Fatalf("%s = %+v, want refused interrupted", run, got)
+		}
+
+		renameEntry = renameNoReplace
+	}
+
+	if _, err := os.Stat(filepath.Join(dir, stagingName, ".git")); err != nil {
+		t.Errorf("the staged .git is gone: %v", err)
+	}
+}
+
+// A .git FILE THAT REFUSED THE LAST RENAME KEEPS THE CHECKOUT INTERRUPTED (#1150): the
+// staged .git beside it is a move that never reached its end, on every later run too,
+// never a checkout read as merely not empty. Not parallel: it replaces the package's rename.
+func TestAGitFileThatRefusedTheLastRenameKeepsTheCheckoutInterrupted(t *testing.T) {
+	s, _ := newGitServer(t)
+	dir := checkout(t)
+
+	renameEntry = func(from int, fromName string, to int, toName string) error {
+		if fromName == ".git" {
+			if err := os.WriteFile(filepath.Join(dir, ".git"), []byte("gitdir: /elsewhere\n"), 0o600); err != nil {
+				t.Error(err)
+			}
+		}
+
+		return renameNoReplace(from, fromName, to, toName)
+	}
+
+	t.Cleanup(func() { renameEntry = renameNoReplace })
+
+	for _, run := range []string{"the clone", "the run after it"} {
+		if got := Clone(t.Context(), Request{Repository: "acme/api"}, dir, s.options(t, tokenHelper)); got !=
+			(Outcome{State: Refused, Reason: Interrupted}) {
+			t.Fatalf("%s = %+v, want refused interrupted", run, got)
+		}
+
+		renameEntry = renameNoReplace
+	}
+}
+
+// A FILE OF THE STAGING DIRECTORY'S NAME IS NO STAGING (#1150): billet makes only a
+// directory there, so a checkout holding the owner's file of that name is one that holds
+// something, never an interrupted clone.
+func TestAFileOfTheStagingNameIsNoStaging(t *testing.T) {
+	t.Parallel()
+
+	s, _ := newGitServer(t)
+	dir := checkout(t)
+
+	if err := os.WriteFile(filepath.Join(dir, stagingName), []byte("the owner's"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := Clone(t.Context(), Request{Repository: "acme/api"}, dir, s.options(t, tokenHelper)); got !=
+		(Outcome{State: Refused, Reason: NotEmpty}) {
+		t.Fatalf("a checkout holding a file of the staging name = %+v, want refused not_empty", got)
+	}
+}
+
+// A MOVE ITS BOUND ENDS PARTWAY MOVES NOTHING MORE (#1150): what moved stays, the rest
+// stays staged with .git among it, read as interrupted, never as cloned. Not parallel: it
+// replaces the package's rename.
+func TestAMoveItsBoundEndsPartwayMovesNothingMore(t *testing.T) {
+	s, _ := newGitServer(t)
+	dir := checkout(t)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	calls := 0
+	renameEntry = func(from int, fromName string, to int, toName string) error {
+		calls++
+		if calls == 1 {
+			cancel()
+		}
+
+		return renameNoReplace(from, fromName, to, toName)
+	}
+
+	t.Cleanup(func() { renameEntry = renameNoReplace })
+
+	if got := Clone(ctx, Request{Repository: "acme/api"}, dir, s.options(t, tokenHelper)); got !=
+		(Outcome{State: Refused, Reason: Interrupted}) {
+		t.Fatalf("a move its context ended after one rename = %+v, want refused interrupted", got)
+	}
+
+	if calls != 1 {
+		t.Errorf("the move made %d renames after its context ended, want only the one before", calls-1)
 	}
 
 	if _, err := os.Stat(filepath.Join(dir, stagingName, ".git")); err != nil {

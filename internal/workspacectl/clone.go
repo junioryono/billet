@@ -89,6 +89,11 @@ func (c *Controller) clones(ctx context.Context) error {
 	for id := range c.cloneAsked {
 		if !asked[id] {
 			delete(c.cloneAsked, id)
+		}
+	}
+
+	for id := range c.cloneUnanswered {
+		if !asked[id] {
 			delete(c.cloneUnanswered, id)
 		}
 	}
