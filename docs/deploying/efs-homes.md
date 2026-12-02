@@ -13,7 +13,7 @@ A workspace's agent keeps its configuration and its conversations in its owner's
 
 Each step reads what the one before wrote. Run them in order.
 
-1. **Turn the homes on in the Terraform root.** In a root over billet's module, set `enable_homes = true`; with `billet init hybrid`, generate with `--homes efs`, which sets it and re-exports the outputs. If workspace nodes outside AWS reach the VPC through a WARP or cloudflared connector whose traffic arrives from its own range rather than the VPC's, name that range in `homes_client_cidrs` (over WARP it arrives from inside the VPC, measured 2026-12-02, and needs nothing).
+1. **Turn the homes on in the Terraform root.** In a root over billet's module, set `enable_homes = true` and re-export the module's `homes_file_system_id`, `homes_region`, `homes_client_role_arn` and `homes_mount_target_ips` as outputs of your own root, since `terraform output -json` prints a root's outputs alone; with `billet init hybrid`, generate with `--homes efs`, which sets it and re-exports them. If workspace nodes outside AWS reach the VPC through a WARP or cloudflared connector whose traffic arrives from its own range rather than the VPC's, name that range in `homes_client_cidrs` (over WARP it arrives from inside the VPC, measured 2026-12-02, and needs nothing).
 
 2. **Apply it, and save its outputs.**
 
@@ -22,7 +22,7 @@ Each step reads what the one before wrote. Run them in order.
    terraform -chdir=terraform output -json > outputs.json
    ```
 
-   The module makes an encrypted file system with billet's deny-only policy, a mount target in the deployment's subnet admitting NFS from the VPC and `homes_client_cidrs` alone, the homes client role trusting the controller's role alone, the controller's grant to make access points and mint, and a daily backup kept 35 days. It makes no access point: those are the control plane's, one per owner. The controller's grant and the client role's trust land on the role the co-located controller runs with, the fleet's node role, and any host carrying that role could mint any owner's home credential: attach the fleet's instance profile to the controller alone. Every policy is billet's generator's (`billet init iam` prints the controller's grant, and `billet init iam --homes-client` the client role's).
+   The module makes an encrypted file system with billet's deny-only policy, a mount target in the deployment's subnet admitting NFS from the VPC and `homes_client_cidrs` alone, the homes client role trusting the controller's role alone, the controller's grant to make access points and mint, and a daily backup kept 35 days. It makes no access point: those are the control plane's, one per owner. The controller's grant and the client role's trust land on the role the co-located controller runs with, the fleet's node role, and any host carrying that role could mint any owner's home credential: attach the fleet's instance profile to the controller alone. Every policy but AWS Backup's role's is billet's generator's (`billet init iam` prints the controller's grant, and `billet init iam --homes-client` the client role's); AWS Backup's is the EFS part of AWS's own, scoped to this file system and vault, and whether AWS Backup's reads satisfy the deny-only policy's TLS denial is not yet measured.
 
 3. **Print the homes block from the outputs.**
 
@@ -69,4 +69,4 @@ A workspace is then placed only on a node that says, at registration, that it at
 
 ## Removing it
 
-An owner's home outlives the stack: the file system carries `prevent_destroy`, and its backup vault keeps the recovery points. Turn `enable_homes` off only after moving `server.workspaces.homes` off `efs`, and remove the file system yourself when its homes are no longer wanted.
+An owner's home outlives the stack: the file system and its policy carry `prevent_destroy`, so Terraform refuses to turn `enable_homes` off while it manages them, and the backup vault cannot be deleted while it holds recovery points. To stop using the homes: move `server.workspaces.homes` off `efs` and converge the control plane; then take the file system, its policy and the vault out of Terraform's state (`terraform state rm` on each, under `module.billet.module.homes[0]`) so the apply that turns `enable_homes` off leaves them in place; and remove them yourself, the mount targets first, when their homes and recovery points are no longer wanted.

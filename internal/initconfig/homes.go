@@ -34,24 +34,32 @@ func ParseHomesOutput(raw []byte) (config.EFSHomesConfig, error) {
 
 	var e config.EFSHomesConfig
 
-	for name, dst := range map[string]*string{
-		HomesOutputFileSystemID: &e.FileSystemID, HomesOutputRegion: &e.Region,
-		HomesOutputClientRoleARN: &e.ClientRoleARN,
+	// IN A FIXED ORDER, so a refusal names the same output every run.
+	for _, f := range []struct {
+		name string
+		dst  *string
+	}{
+		{HomesOutputFileSystemID, &e.FileSystemID}, {HomesOutputRegion, &e.Region},
+		{HomesOutputClientRoleARN, &e.ClientRoleARN},
 	} {
-		entry, ok := doc[name]
+		entry, ok := doc[f.name]
 		if !ok {
-			return config.EFSHomesConfig{}, fmt.Errorf("--terraform-output: no output named %q, so this root "+
-				"composes no EFS homes; use billet's module, whose root declares it", name)
+			return config.EFSHomesConfig{}, fmt.Errorf("--terraform-output: no output named %q, so this root does "+
+				"not export the homes; re-export billet's module's homes_* outputs as its own", f.name)
 		}
 
 		s, ok := entry.Value.(string)
-		if !ok || strings.TrimSpace(s) == "" {
+		switch {
+		case !ok:
+			return config.EFSHomesConfig{}, fmt.Errorf("--terraform-output: output %q is not a string; save "+
+				"`terraform output -json` again after an apply", f.name)
+		case strings.TrimSpace(s) == "":
 			return config.EFSHomesConfig{}, fmt.Errorf("--terraform-output: output %q is empty, so this root "+
 				"was applied with enable_homes off; set enable_homes = true, apply, and save its outputs again",
-				name)
+				f.name)
 		}
 
-		*dst = strings.TrimSpace(s)
+		*f.dst = strings.TrimSpace(s)
 	}
 
 	return e, nil

@@ -30,9 +30,9 @@ variable "client_cidrs" {
 
   validation {
     condition = length(var.client_cidrs) > 0 && length(distinct(values(var.client_cidrs))) == length(var.client_cidrs) && alltrue([
-      for c in values(var.client_cidrs) : can(cidrnetmask(c)) && c != "0.0.0.0/0"
+      for c in values(var.client_cidrs) : can(cidrnetmask(c)) && tonumber(split("/", c)[1]) > 0
     ])
-    error_message = "client_cidrs must name at least one IPv4 CIDR, each once, and never 0.0.0.0/0."
+    error_message = "client_cidrs must name at least one IPv4 CIDR, each once, and never a /0."
   }
 }
 

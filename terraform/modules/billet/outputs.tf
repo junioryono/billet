@@ -206,6 +206,6 @@ output "homes_client_role_arn" {
 }
 
 output "homes_mount_target_ips" {
-  description = "The homes' mount targets, which every workspace node's tunnel must reach on TCP 2049."
+  description = "The homes' mount targets, which every workspace node's tunnel must reach on TCP 2049; empty when enable_homes is off."
   value       = var.enable_homes ? module.homes[0].mount_target_ips : []
 }

@@ -51,7 +51,7 @@ func homesStatements(partition string, h Homes) ([]Statement, error) {
 		},
 		{
 			Sid: "BilletHomesTagOnCreate", Effect: "Allow", Action: []string{"elasticfilesystem:TagResource"},
-			Resource: []string{accessPoints},
+			Resource: []string{h.FileSystemARN, accessPoints},
 			Condition: map[string]any{
 				"StringEquals": map[string]any{"elasticfilesystem:CreateAction": "CreateAccessPoint"},
 			},

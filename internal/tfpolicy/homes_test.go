@@ -133,3 +133,44 @@ func TestTheHomesPoliciesNeverDeleteAndTheFileSystemsNeverAllows(t *testing.T) {
 		})
 	}
 }
+
+// THE GUARDS NO PLAN TEST CAN SEE ARE IN THE MODULE'S SOURCE: a mount target exists only
+// after billet's deny-only policy, and neither the file system nor its policy is ever
+// destroyed by an apply. A plan shows neither a depends_on nor a lifecycle guard, so this
+// reads them where they are written.
+func TestTheHomesModuleKeepsItsGuards(t *testing.T) {
+	body, err := os.ReadFile("../../terraform/modules/billet/modules/homes-efs/main.tf")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	block := func(header string) string {
+		t.Helper()
+
+		s := string(body)
+
+		i := strings.Index(s, header)
+		if i < 0 {
+			t.Fatalf("the module declares no %s", header)
+		}
+
+		j := strings.Index(s[i:], "\n}\n")
+		if j < 0 {
+			t.Fatalf("%s is not closed", header)
+		}
+
+		return s[i : i+j]
+	}
+
+	if mt := block(`resource "aws_efs_mount_target" "homes" {`); !strings.Contains(mt,
+		"depends_on = [aws_efs_file_system_policy.homes]") {
+		t.Errorf("a mount target can exist before billet's deny-only policy:\n%s", mt)
+	}
+
+	for _, header := range []string{`resource "aws_efs_file_system" "homes" {`,
+		`resource "aws_efs_file_system_policy" "homes" {`} {
+		if b := block(header); !strings.Contains(b, "prevent_destroy = true") {
+			t.Errorf("%s carries no prevent_destroy:\n%s", header, b)
+		}
+	}
+}

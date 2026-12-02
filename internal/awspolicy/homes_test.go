@@ -62,7 +62,7 @@ func TestAControlPlanesHomesGrantIsItsFileSystemAndItsClientRole(t *testing.T) {
 	}
 
 	if !slices.Equal(tag.Action, []string{"elasticfilesystem:TagResource"}) ||
-		!slices.Equal(tag.Resource, []string{"arn:aws:elasticfilesystem:us-west-2:123456789012:access-point/*"}) ||
+		!slices.Equal(tag.Resource, []string{homesFS, "arn:aws:elasticfilesystem:us-west-2:123456789012:access-point/*"}) ||
 		string(cond) != `{"StringEquals":{"elasticfilesystem:CreateAction":"CreateAccessPoint"}}` {
 		t.Errorf("the tag statement is %+v (%s), want TagResource on access points only as they are created", tag, cond)
 	}

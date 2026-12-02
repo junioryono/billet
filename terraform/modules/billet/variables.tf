@@ -170,8 +170,7 @@ variable "key_name" {
   default     = ""
 }
 
-# THE CACHE STORE. EBS carries encrypted block generations and S3 the fenced
-# pointer. Created only when enable_cache is true.
+# OWNERS' HOMES ON EFS (#1176). Created only when enable_homes is true.
 variable "enable_homes" {
   description = "Keep workspace owners' credential homes on EFS (#1176): an encrypted file system with billet's deny-only policy, a mount target in the deployment's subnet, the client role each workspace's credential is minted from, and the control plane's grant to make each owner's access point. Off, a deployment's homes are on its nodes' CephFS or none."
   type        = bool
@@ -201,6 +200,8 @@ variable "homes_backup_retention_days" {
   default     = 35
 }
 
+# THE CACHE STORE. EBS carries encrypted block generations and S3 the fenced
+# pointer. Created only when enable_cache is true.
 variable "enable_cache" {
   description = "Create the S3 cache bucket (and optional KMS key) an EBS-S3 site uses."
   type        = bool

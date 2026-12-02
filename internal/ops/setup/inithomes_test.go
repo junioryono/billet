@@ -76,7 +76,7 @@ func TestInitHomesRefusesWhatItCannotFill(t *testing.T) {
 		want string
 	}{
 		"the homes off":                   {[]string{"--backend", "efs", "--terraform-output", writeHomesOutputs(t, off)}, "enable_homes off"},
-		"a root with no homes":            {[]string{"--backend", "efs", "--terraform-output", writeHomesOutputs(t, none)}, "composes no EFS homes"},
+		"a root with no homes":            {[]string{"--backend", "efs", "--terraform-output", writeHomesOutputs(t, none)}, "does not export the homes"},
 		"a file system id billet refuses": {[]string{"--backend", "efs", "--terraform-output", writeHomesOutputs(t, bad)}, "file_system_id"},
 		"efs with no outputs":             {[]string{"--backend", "efs"}, "needs --terraform-output"},
 		"cephfs given outputs":            {[]string{"--backend", "cephfs", "--terraform-output", writeHomesOutputs(t, homesOutputs)}, "cephfs homes"},

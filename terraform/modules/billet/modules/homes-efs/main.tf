@@ -7,7 +7,7 @@
 # uid the ledger allocates, at that owner's first workspace. Terraform makes the place
 # they live and the policy that keeps them apart, and nothing that names an owner.
 #
-# BOTH POLICIES ARE THE GENERATOR'S, committed under policy/ and held equal to
+# EVERY POLICY BUT AWS BACKUP'S ROLE'S IS THE GENERATOR'S, committed under policy/ and held equal to
 # internal/awspolicy and internal/efshome by internal/tfpolicy's drift test, so what the
 # module grants and what billet calls and checks cannot disagree.
 

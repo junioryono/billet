@@ -23,6 +23,7 @@
         "elasticfilesystem:TagResource"
       ],
       "Resource": [
+        "arn:TFPARTITION:elasticfilesystem:TFREGION:TFACCOUNT:file-system/fs-TFFILESYSTEM",
         "arn:TFPARTITION:elasticfilesystem:TFREGION:TFACCOUNT:access-point/*"
       ],
       "Condition": {

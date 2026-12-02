@@ -58,4 +58,4 @@ A workspace node carries each owner's NFS to a mount target through its own TLS 
 
 ## Outputs
 
-`file_system_id`, `region` and `client_role_arn` are `server.workspaces.homes.efs`'s three required fields, which `billet init` writes from them; `mount_target_ips` are what a node's tunnel must reach.
+`file_system_id`, `region` and `client_role_arn` are `server.workspaces.homes.efs`'s three required fields, which `billet init homes` prints from them; `mount_target_ips` are what a node's tunnel must reach.
