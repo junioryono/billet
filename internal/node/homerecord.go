@@ -114,6 +114,8 @@ func (r *Runner) recordHome(compute string, req agentauth.HomeRequest, where str
 	case err != nil:
 		return fmt.Errorf("record %s's home: %w", compute, err)
 	case found && have.Given != "":
+		r.rememberHeld(have)
+
 		return fmt.Errorf("record %s's home: it was given at %s, where its record does not say, and is held for an "+
 			"operator", compute, have.Given)
 	case found && have == want:
@@ -250,8 +252,7 @@ func (r *Runner) readHomeRecord(compute string) (homeRecord, bool, error) {
 // process or by its record, and refuses could-not-tell a record it cannot read.
 func (r *Runner) homeHeldForOperator(compute string) error {
 	if marked, held := r.heldElsewhere(compute); held {
-		return errors.Join(fmt.Errorf("%s's home was given at %s, where its record does not say, and is held for an "+
-			"operator", compute, marked.Given), r.markHomeGiven(marked))
+		return errors.Join(heldForOperator(marked), r.markHomeGiven(marked))
 	}
 
 	// A NAME NO RECORD CAN HAVE holds no home; the start's own checks answer it.
@@ -265,11 +266,28 @@ func (r *Runner) homeHeldForOperator(compute string) error {
 	case err != nil:
 		return fmt.Errorf("whether %s's home is held for an operator: %w", compute, err)
 	case found && rec.Given != "":
-		return fmt.Errorf("%s's home was given at %s, where its record does not say, and is held for an operator",
-			compute, rec.Given)
+		r.rememberHeld(rec)
+
+		return heldForOperator(rec)
 	}
 
 	return nil
+}
+
+// heldForOperator is the refusal of a compute whose home is held, naming both places its
+// key may be and the recovery in its order.
+func heldForOperator(rec homeRecord) error {
+	return fmt.Errorf("%s's home was given at %s, and its record says %s, so it is held for an operator: with this "+
+		"node stopped, revoke its key at both, remove its record, then start the node", rec.Compute, rec.Given,
+		rec.Where)
+}
+
+// rememberHeld holds rec's compute in this process, from a record read whose Given is set,
+// so the hold outlives its file.
+func (r *Runner) rememberHeld(rec homeRecord) {
+	if rec.Given != "" {
+		r.givenElsewhere.LoadOrStore(rec.Compute, rec)
+	}
 }
 
 // heldElsewhere answers the record this process holds compute's home by as given
@@ -293,12 +311,24 @@ func (r *Runner) heldElsewhere(compute string) (homeRecord, bool) {
 func (r *Runner) markHomeGiven(marked homeRecord) error {
 	compute := marked.Compute
 
+	// THE DIRECTORY MADE OR PROVED, as a record's first write does: a hold whose directory
+	// was lost is written into one made again.
+	if err := r.holdHomeRecords(); err != nil {
+		return fmt.Errorf("mark where %s's home was given: %w", compute, err)
+	}
+
 	rec, found, err := r.readHomeRecord(compute)
 
 	switch {
 	case err != nil:
 		return fmt.Errorf("mark where %s's home was given: %w", compute, err)
 	case found && rec.Given != "":
+		// SYNCED AGAIN, since an install whose directory's sync failed left a mark a crash of
+		// the host could still lose.
+		if err := (durablefile.Installer{}).SyncDirectory(r.homeRecords); err != nil {
+			return fmt.Errorf("mark where %s's home was given: %w", compute, err)
+		}
+
 		return nil
 	case found:
 		rec.Given = marked.Given
@@ -340,20 +370,15 @@ func (r *Runner) forgetHome(compute string) error {
 	return nil
 }
 
-// releaseUnchargedHomes lets go of the homes recorded for computes the ledger no longer
-// charges this node and whose instance the provider's whole list does not name: a VMM
-// that ended by itself, or with its host, is closed by the plane on two observations of
-// its absence and never sent a destroy, so its key would otherwise outlive it on a node
-// that is still here. A ledger that cannot be read, or a record that cannot be let go of,
-// is left for the next sweep.
-func (r *Runner) releaseUnchargedHomes(ctx context.Context, instances []*provider.Instance) {
+// repairHeldMarks writes every home this process holds as given elsewhere into its record
+// again, whatever its compute's charge, so a hold whose first write failed, or whose
+// record was lost, reaches its record once it can, with no command about that compute to
+// carry it. Local files alone, and ended with ctx.
+func (r *Runner) repairHeldMarks(ctx context.Context) {
 	if r.homeRecords == "" {
 		return
 	}
 
-	// EVERY HOME THIS PROCESS HOLDS AS GIVEN ELSEWHERE IS WRITTEN SO AGAIN, whatever its
-	// compute's charge, so a hold whose first write failed reaches its record once it can,
-	// with no command about that compute to carry it.
 	r.givenElsewhere.Range(func(key, _ any) bool {
 		compute, ok := key.(string)
 		if !ok {
@@ -367,8 +392,21 @@ func (r *Runner) releaseUnchargedHomes(ctx context.Context, instances []*provide
 			}
 		}
 
-		return true
+		return ctx.Err() == nil
 	})
+}
+
+// releaseUnchargedHomes lets go of the homes recorded for computes the ledger no longer
+// charges this node and whose instance the provider's whole list does not name: a VMM
+// that ended by itself, or with its host, is closed by the plane on two observations of
+// its absence and never sent a destroy, so its key would otherwise outlive it on a node
+// that is still here. A ledger that cannot be read, or a record that cannot be let go of,
+// is left for the next sweep.
+func (r *Runner) releaseUnchargedHomes(ctx context.Context, instances []*provider.Instance) {
+	if r.homeRecords == "" {
+		return
+	}
+
 
 	// BOUNDED FROM THE START, the ledger's read included, and ended by a store that does
 	// not answer: the sweep runs on the node's loop, and a cluster that does not answer
@@ -459,6 +497,14 @@ func (r *Runner) releaseUnchargedHomes(ctx context.Context, instances []*provide
 			continue
 		}
 
+		// A HOME HELD FOR AN OPERATOR is passed over, and counts as no failure: it is let go of
+		// by no sweep, and would otherwise stop every sweep that met three.
+		if _, held := r.heldElsewhere(compute); held || rec.Given != "" {
+			r.rememberHeld(rec)
+
+			continue
+		}
+
 		if err := r.releaseHome(ctx, compute, nil); err != nil {
 			r.log.Warn("could not let go of the home of a compute the ledger no longer charges; asked again at the "+
 				"next sweep", "compute", compute, "error", err)
@@ -525,6 +571,8 @@ func (r *Runner) releaseHome(ctx context.Context, compute string, hint *agentaut
 	}
 
 	if rec.Given != "" {
+		r.rememberHeld(rec)
+
 		return fmt.Errorf("detach %s's home: it was given at %s and recorded at %s, so whether its key is revoked "+
 			"cannot be told here; with this node stopped, an operator revokes it at both and removes %s's record, "+
 			"then starts the node", compute, rec.Given, rec.Where, compute)

@@ -549,16 +549,20 @@ func (p *Provider) attachCheckout(ctx context.Context, name, volume, workspaceID
 			return err
 		}
 
-		if !res.HomeMounted {
-			res.HomeMounted = true
+		if mounted := mountedHomeOf(*deliveries.Home); res.MountedHome != mounted {
+			res.MountedHome = mounted
 
+			// A RECORD NOT WRITTEN IS A HOME NOT ANSWERED: the checkout is not marked, so the
+			// fork is held and the launch asked again pushes again.
 			if err := p.writeResources(j, res); err != nil {
-				return err
+				return fmt.Errorf("firecracker: record that %s mounted its home: %w: %w", name, errHomeUnanswered, err)
 			}
 		}
-	case deliveries.Home != nil && !res.HomeMounted:
-		return fmt.Errorf("firecracker: %s's checkout was attached before its guest mounted a home, so it is not "+
-			"started with one", name)
+	case deliveries.Home != nil && res.MountedHome != mountedHomeOf(*deliveries.Home):
+		// NONE RECORDED, OR ANOTHER: a guest first launched without a home, or with another
+		// one (a store that moved since), is not answered started with this one.
+		return fmt.Errorf("firecracker: %s's checkout was attached before its guest was recorded to mount this home, "+
+			"so it is not started with it", name)
 	}
 
 	device := res.CheckoutDevice

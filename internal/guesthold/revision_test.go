@@ -68,6 +68,12 @@ func TestOnlyAGuestOfTheHomesRevisionMountsAHome(t *testing.T) {
 			BarrierRevision, HomesRevision)
 	}
 
+	// THE NUMBERS THEMSELVES, which goldens already captured carry in their proofs: a guest
+	// of revision 4 mounts a home and one of 3 does not, whatever the constants become.
+	if ReceivesHome(3) || !ReceivesHome(4) {
+		t.Errorf("revision 3 mounts a home: %t, revision 4: %t; want false and true", ReceivesHome(3), ReceivesHome(4))
+	}
+
 	// A GUEST THAT CLONES AND MOUNTS NO HOME (#1150's revision) is handed no key.
 	if HomesRevision <= CloneRevision {
 		t.Fatalf("the homes' revision %d is not past the clone's %d, whose guests mount no home", HomesRevision,

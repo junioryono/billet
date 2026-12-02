@@ -1133,6 +1133,45 @@ func TestASweepStopsAfterAFewFailedReleases(t *testing.T) {
 	}
 }
 
+// HOMES HELD FOR AN OPERATOR STOP NO SWEEP: they are passed over without being asked and
+// without counting as failures, so a sweep that meets more of them than its failure budget
+// still lets go of the home after them.
+func TestASweepPassesOverHomesHeldForAnOperator(t *testing.T) {
+	t.Parallel()
+
+	// EIGHT HELD AND ONE FREE, ONE SWEEP EACH TIME: a sweep that counted the held as failures
+	// would stop after three of them, so it would reach the free one first in about one
+	// order in three, and five times running only by chance well under one in a hundred.
+	for range 5 {
+		homes := &recordingHomes{}
+		r, _ := homesRunner(t, nil, homes)
+
+		req := agentauth.HomeRequest{Backend: config.HomesCephFS, Owner: agentauth.Owner{Org: 42, User: 7}}
+		for _, c := range "abcd0123" {
+			compute := strings.Repeat(string(c), workspace.IDLength)
+			if err := r.markHomeGiven(homeRecord{Compute: compute, Node: r.node, Backend: req.Backend, Org: 42,
+				User: 7, Where: "cephfs homes/billet", Given: "cephfs other-cluster homes/billet"}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		free := strings.Repeat("e", workspace.IDLength)
+		if err := r.recordHome(free, req, "cephfs homes/billet"); err != nil {
+			t.Fatal(err)
+		}
+
+		r.releaseUnchargedHomes(t.Context(), nil)
+
+		homes.mu.Lock()
+		attempts := homes.attempts
+		homes.mu.Unlock()
+
+		if _, detached := homes.seen(); !slices.Equal(detached, []string{free + "/cephfs"}) || attempts != 1 {
+			t.Fatalf("a sweep let go of %v in %d asks, want only the free home, once", detached, attempts)
+		}
+	}
+}
+
 // A HOME THE ATTACH SAYS IT GAVE ELSEWHERE THAN THE RECORD IS NOT DELIVERED, even where the
 // store's answer after says the record's place: a configuration that moved and moved back
 // would otherwise hide a key given on another cluster.
@@ -1322,12 +1361,18 @@ func TestAHomeGivenElsewhereIsHeldThoughItsRecordCouldNotSaySo(t *testing.T) {
 	}
 
 	// ONCE THE PLACE IS FREE, the next sweep writes the record so, with no command about
-	// the compute to carry it.
+	// the compute to carry it, and whatever the backend's list answers.
 	if err := os.Remove(blocked); err != nil {
 		t.Fatal(err)
 	}
 
-	r.releaseUnchargedHomes(t.Context(), nil)
+	host.listErr = errors.New("the list failed")
+
+	if err := r.Sweep(t.Context()); err == nil {
+		t.Error("a sweep whose list failed answered nil")
+	}
+
+	host.listErr = nil
 
 	if rec, found, err := r.readHomeRecord(cmd.Compute); err != nil || !found || rec.Given != "cephfs other-cluster homes/billet" {
 		t.Errorf("the held home's record is %+v, %v (%v)", rec, found, err)
@@ -1340,11 +1385,21 @@ func TestAHomeGivenElsewhereIsHeldThoughItsRecordCouldNotSaySo(t *testing.T) {
 
 	next, nextHost := homesRunnerAt(t, nil, homes, r.homeRecords)
 
+	// EVERY KIND OF START, ON A DRAINING NODE TOO, whose absence check would otherwise answer
+	// first that nothing started.
 	for name, c := range map[string]struct {
-		runner *Runner
-		host   *launchingHost
-	}{"this process": {r, host}, "the next": {next, nextHost}} {
-		res := c.runner.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceLaunch, bare, false)
+		runner   *Runner
+		host     *launchingHost
+		kind     nodeapi.CommandKind
+		draining bool
+	}{
+		"this process":            {r, host, nodeapi.CommandWorkspaceLaunch, false},
+		"the next":                {next, nextHost, nodeapi.CommandWorkspaceLaunch, false},
+		"a fork":                  {r, host, nodeapi.CommandWorkspaceFork, false},
+		"a resume":                {r, host, nodeapi.CommandWorkspaceResume, false},
+		"a launch while draining": {next, nextHost, nodeapi.CommandWorkspaceLaunch, true},
+	} {
+		res := c.runner.WorkspaceCommand(t.Context(), c.kind, bare, c.draining)
 		if res.OK || !strings.Contains(res.Error, "held for an operator") || res.Workspace.NothingStarted ||
 			res.Workspace.NotAttempted || res.Workspace.Stopped {
 			t.Errorf("%s: a start without a home of a held compute answered %+v (%s)", name, res.Workspace, res.Error)
@@ -1353,5 +1408,36 @@ func TestAHomeGivenElsewhereIsHeldThoughItsRecordCouldNotSaySo(t *testing.T) {
 		if n := len(c.host.specs()); n != 0 {
 			t.Errorf("%s: a held compute was launched %d times", name, n)
 		}
+	}
+
+	// THE NEXT PROCESS, HAVING READ THE HOLD, KEEPS IT when its record is lost: a start, a
+	// destroy and a sweep still refuse, and the sweep writes the record again.
+	if err := os.Remove(filepath.Join(r.homeRecords, cmd.Compute+".json")); err != nil {
+		t.Fatal(err)
+	}
+
+	if res := next.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceLaunch, bare, false); res.OK ||
+		!strings.Contains(res.Error, "held for an operator") {
+		t.Errorf("a start after the held record was lost answered %+v (%s)", res.Workspace, res.Error)
+	}
+
+	if res := next.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceDestroy,
+		nodeapi.WorkspaceCommand{Compute: cmd.Compute, Provider: config.ProviderFirecracker}, false); res.Workspace.Stopped {
+		t.Errorf("a destroy after the held record was lost answered %+v (%s)", res.Workspace, res.Error)
+	}
+
+	nextHost.listErr = errors.New("the list failed")
+
+	if err := next.Sweep(t.Context()); err == nil {
+		t.Error("a sweep whose list failed answered nil")
+	}
+
+	if rec, found, err := next.readHomeRecord(cmd.Compute); err != nil || !found ||
+		rec.Given != "cephfs other-cluster homes/billet" {
+		t.Errorf("the lost held record was written again as %+v, %v (%v)", rec, found, err)
+	}
+
+	if _, detached := homes.seen(); len(detached) != 0 {
+		t.Errorf("a held home was let go of after its record was lost: %v", detached)
 	}
 }

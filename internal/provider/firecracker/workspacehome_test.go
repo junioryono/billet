@@ -204,7 +204,7 @@ func TestAMarkedCheckoutWithoutAHomeIsNotStartedWithOne(t *testing.T) {
 		t.Fatalf("LaunchWorkspace without a home: %v", err)
 	}
 
-	if _, err := launch(spec); err == nil || !strings.Contains(err.Error(), "before its guest mounted a home") {
+	if _, err := launch(spec); err == nil || !strings.Contains(err.Error(), "recorded to mount this home") {
 		t.Errorf("a marked checkout asked again with a home answered %v, want refused", err)
 	}
 
@@ -214,6 +214,44 @@ func TestAMarkedCheckoutWithoutAHomeIsNotStartedWithOne(t *testing.T) {
 
 	if pushed != 0 {
 		t.Errorf("a marked checkout was handed a home %d times", pushed)
+	}
+}
+
+// A LAUNCH ASKED AGAIN WITH ANOTHER HOME THAN ITS GUEST MOUNTED IS NOT STARTED: a store
+// that moved since gives the same compute a home elsewhere, which its guest never mounted.
+func TestAMarkedCheckoutIsNotStartedWithAnotherHome(t *testing.T) {
+	t.Parallel()
+
+	_, r, launch := homeHarness(t)
+
+	spec := aHomeSpec(t)
+	if _, err := launch(spec); err != nil {
+		t.Fatalf("LaunchWorkspace: %v", err)
+	}
+
+	moved := spec
+	ws := *spec.Workspace
+	home := *ws.Deliveries.Home
+	ceph := *home.Ceph
+	ceph.FSID = "0b9f2d6a-1c3e-4f5a-8b7c-9d0e1f2a3b4c"
+	home.Ceph = &ceph
+	ws.Deliveries.Home = &home
+	moved.Workspace = &ws
+
+	if _, err := launch(moved); err == nil || !strings.Contains(err.Error(), "recorded to mount this home") {
+		t.Errorf("a marked checkout asked again with another home answered %v, want refused", err)
+	}
+
+	if _, err := launch(spec); err != nil {
+		t.Errorf("a marked checkout asked again with the home it mounted answered %v", err)
+	}
+
+	r.mu.Lock()
+	pushed := len(r.homes)
+	r.mu.Unlock()
+
+	if pushed != 1 {
+		t.Errorf("the receiver was handed a home %d times, want once", pushed)
 	}
 }
 

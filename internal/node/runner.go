@@ -1860,6 +1860,10 @@ func (r *Runner) purgeDiscarded(ctx context.Context) {
 // has not yet been written. It cannot race a starting job either — the list is
 // taken first, so anything in it predates the query that judges it.
 func (r *Runner) Sweep(ctx context.Context) error {
+	// HELD HOMES' MARKS FIRST, whatever the backend answers: they are this node's own
+	// files, and a list that fails at every sweep must not keep one from its record (#513).
+	r.repairHeldMarks(ctx)
+
 	instances, err := r.provider.List(ctx)
 	if err != nil {
 		return fmt.Errorf("node: list running instances: %w", err)

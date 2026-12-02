@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/guestsecrets"
@@ -89,4 +90,14 @@ func (p *Provider) pushHomeLocked(ctx context.Context, j jail, res resources, wo
 		return fmt.Errorf("firecracker: %s's receiver did not mount its home (%s): %w", j.id, answer.Reason,
 			errHomeUnanswered)
 	}
+}
+
+// mountedHomeOf is home's identity as a jail records it mounted: its kind and where it is,
+// never its key.
+func mountedHomeOf(home agentauth.GuestHome) string {
+	if home.Ceph == nil {
+		return home.Kind
+	}
+
+	return strings.Join([]string{home.Kind, home.Ceph.FSID, home.Ceph.FS, home.Ceph.Path, home.Ceph.Entity}, " ")
 }
