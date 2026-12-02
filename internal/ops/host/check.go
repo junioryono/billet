@@ -121,7 +121,8 @@ func Check(ctx context.Context, env cli.Env, args []string) error {
 			"ec2:TerminateInstances stays advisory")
 	maintenanceProbe := fs.Bool("maintenance-probe", false,
 		"this run is the host-upgrade transaction's quiescent probe: open the ledger "+
-			"through the maintenance fence, skip the App verification and every AWS call, "+
+			"through the maintenance fence, skip the App verification and the network probes "+
+			"(what the check opens to run, an App key held in SSM included, is still reached), "+
 			"and do not compare the installed manifest's record, which billet host-upgrade writes "+
 			"only once it commits (local and cluster checks still run)")
 	if err := cli.Parse(fs, args); err != nil {

@@ -1,28 +1,49 @@
 package main
 
 import (
-	"os"
-	"strings"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"testing"
 )
 
-// THE MARK IS TAKEN OUT OF THE ENVIRONMENT BEFORE ANY COMMAND RUNS (#1255), so a
-// billet this one starts cannot write it inside this one's refusal and take its
-// lead; main hands it to cli.Main in the Env instead.
+// THE MARK IS TAKEN OUT OF THE ENVIRONMENT BEFORE ANY COMMAND RUNS (#1255): main
+// builds the Env cli.Main runs every command with from cli.TakeRefusalMark, so a
+// billet a command starts cannot inherit the mark and write it inside this one's
+// refusal. Read from main's syntax, so a call left in a comment does not count.
 func TestMainTakesTheRefusalMarkOutOfTheEnvironmentBeforeAnyCommand(t *testing.T) {
-	src, err := os.ReadFile("main.go")
+	f, err := parser.ParseFile(token.NewFileSet(), "main.go", nil, parser.SkipObjectResolution)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	body := string(src)
-	read := strings.Index(body, "mark := os.Getenv(cli.RefusalMarkEnv)")
-	unset := strings.Index(body, "_ = os.Unsetenv(cli.RefusalMarkEnv)")
-	handed := strings.Index(body, "RefusalMark: mark}")
-	run := strings.Index(body, "cli.Main(os.Args[1:], env, commands, os.Exit)")
+	taken := false
 
-	if read < 0 || unset < 0 || handed < 0 || run < 0 || read >= unset || unset >= run || handed >= run {
-		t.Errorf("main does not read the mark, unset it and hand it to cli.Main before running a command "+
-			"(read %d, unset %d, handed %d, run %d)", read, unset, handed, run)
+	ast.Inspect(f, func(n ast.Node) bool {
+		kv, ok := n.(*ast.KeyValueExpr)
+		if !ok {
+			return true
+		}
+
+		if key, ok := kv.Key.(*ast.Ident); !ok || key.Name != "RefusalMark" {
+			return true
+		}
+
+		call, ok := kv.Value.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+
+		if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "TakeRefusalMark" {
+			if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "cli" {
+				taken = true
+			}
+		}
+
+		return true
+	})
+
+	if !taken {
+		t.Error("main does not build its Env's RefusalMark from cli.TakeRefusalMark()")
 	}
 }

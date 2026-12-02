@@ -74,6 +74,16 @@ func NewRefusalMark() string {
 	return refusalMarkPrefix + hex.EncodeToString(token[:])
 }
 
+// TakeRefusalMark is the RefusalMarkEnv this process was handed, taken out of its
+// environment so no billet it starts inherits it and writes it inside this one's
+// refusal. cmd/billet's main calls it before any command runs.
+func TakeRefusalMark() string {
+	mark := os.Getenv(RefusalMarkEnv)
+	_ = os.Unsetenv(RefusalMarkEnv)
+
+	return mark
+}
+
 // refusalMark is the mark env was handed, or empty for anything NewRefusalMark
 // could not have made.
 func refusalMark(env Env) string {

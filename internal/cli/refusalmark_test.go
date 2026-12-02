@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
 	"regexp"
 	"strings"
 	"testing"
@@ -43,8 +44,8 @@ func TestMainWritesTheRefusalMarkBeforeAFailedCommandsError(t *testing.T) {
 		{"a mark", mark, "\n" + mark + "\n" + refusal},
 		{"a value that is not a mark", "echo-this-instead", refusal},
 		{"a mark's prefix with a short token", "billet-refusal-abc", refusal},
-		{"a mark in capitals", strings.ToUpper(mark[:len("billet-refusal-")]) + mark[len("billet-refusal-"):], refusal},
-		{"a token in capitals", "billet-refusal-" + strings.ToUpper(mark[len("billet-refusal-"):]), refusal},
+		{"a mark in capitals", "BILLET-REFUSAL-0123456789abcdef0123456789abcdef", refusal},
+		{"a token in capitals", "billet-refusal-0123456789ABCDEF0123456789abcdef", refusal},
 		{"a token of the right length that is not hex", "billet-refusal-" + strings.Repeat("g", 32), refusal},
 		{"no mark", "", refusal},
 	} {
@@ -75,5 +76,24 @@ func TestMainWritesTheRefusalMarkBeforeAFailedCommandsError(t *testing.T) {
 
 	if strings.Contains(stdout.String()+stderr.String(), mark) {
 		t.Errorf("a command that succeeded printed the mark: %q %q", stdout.String(), stderr.String())
+	}
+}
+
+// TAKEN, NOT READ: the mark leaves the process's environment, so nothing it
+// starts inherits it, and it is what the process was handed.
+func TestTakeRefusalMarkRemovesTheMarkFromTheEnvironment(t *testing.T) {
+	mark := NewRefusalMark()
+	t.Setenv(RefusalMarkEnv, mark)
+
+	if got := TakeRefusalMark(); got != mark {
+		t.Errorf("TakeRefusalMark answered %q, want %q", got, mark)
+	}
+
+	if value, set := os.LookupEnv(RefusalMarkEnv); set {
+		t.Errorf("%s is still in the environment after it was taken: %q", RefusalMarkEnv, value)
+	}
+
+	if got := TakeRefusalMark(); got != "" {
+		t.Errorf("a second take answered %q, want nothing", got)
 	}
 }

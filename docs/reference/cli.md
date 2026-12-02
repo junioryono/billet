@@ -167,7 +167,7 @@ Validate the config and the state directory, prove every target's App key signs 
 | Flag | Meaning |
 |---|---|
 | `--authorize` | also dry-run a launch against AWS to prove the ec2 role may `RunInstances` |
-| `--maintenance-probe` | the host-upgrade transaction's quiescent probe: cross the maintenance fence, skip every network call, and do not compare the installed manifest's record, which `billet host-upgrade` writes only once it commits |
+| `--maintenance-probe` | the host-upgrade transaction's quiescent probe: cross the maintenance fence, skip the App verification and the network probes (what the check opens to run at all, the ledger, an App key held in SSM, a Ceph cluster, is still reached), and do not compare the installed manifest's record, which `billet host-upgrade` writes only once it commits |
 
 The report names the host's converge guard when one is held: informational under a day, a `WARNING` naming `billet converge-guard recover --holder H --old-driver-stopped` past it, and a `WARNING` for a hold that never returned from its publication or a record whose time cannot be read. Nothing expires a guard; the warning is the reminder.
 

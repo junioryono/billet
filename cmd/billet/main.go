@@ -45,12 +45,10 @@ import (
 // have nothing running to wait for — so it is captured by those two rather than
 // widening every command's signature or, worse, becoming package state.
 func main() {
-	// THE REFUSAL MARK IS TAKEN BEFORE ANY COMMAND RUNS, so no billet this one
-	// starts can write it and take the lead of this one's refusal.
-	mark := os.Getenv(cli.RefusalMarkEnv)
-	_ = os.Unsetenv(cli.RefusalMarkEnv)
-
-	env := cli.Env{Stdout: os.Stdout, Stderr: os.Stderr, Stdin: os.Stdin, Getenv: os.Getenv, RefusalMark: mark}
+	env := cli.Env{
+		Stdout: os.Stdout, Stderr: os.Stderr, Stdin: os.Stdin, Getenv: os.Getenv,
+		RefusalMark: cli.TakeRefusalMark(),
+	}
 
 	os.Exit(cli.Main(os.Args[1:], env, commands, os.Exit))
 }
