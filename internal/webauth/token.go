@@ -120,6 +120,11 @@ const ScopeWorkspaces = "workspaces"
 // pasted where it should not be says what it is.
 const ApplicationKeyPrefix = "bak_"
 
+// LiveViewTokenPrefix is how a browser session's live view token begins (#1022): a
+// credential an application hands its end user, which opens that one session's view
+// and nothing else, and is never a bearer.
+const LiveViewTokenPrefix = "blv_"
+
 // The scopes an application's key may carry (#1025, ADR-044): what it may do with
 // its own application's browser contexts (#1023) and sessions (#1022), the live
 // view a session's end user is given (#1026), and the application's events

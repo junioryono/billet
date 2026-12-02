@@ -189,3 +189,23 @@ output "subnet_cidr" {
   description = "The subnet's resolved CIDR (created or adopted), read THROUGH the child so asserting it proves the range a declared control_plane_private_ip is checked against actually crossed the module call."
   value       = module.control_plane.subnet_cidr
 }
+
+output "homes_file_system_id" {
+  description = "The homes file system, server.workspaces.homes.efs.file_system_id; empty when enable_homes is off."
+  value       = var.enable_homes ? module.homes[0].file_system_id : ""
+}
+
+output "homes_region" {
+  description = "The homes file system's region, server.workspaces.homes.efs.region; empty when enable_homes is off."
+  value       = var.enable_homes ? module.homes[0].region : ""
+}
+
+output "homes_client_role_arn" {
+  description = "The role each workspace's home credential is minted from, server.workspaces.homes.efs.client_role_arn; empty when enable_homes is off."
+  value       = var.enable_homes ? module.homes[0].client_role_arn : ""
+}
+
+output "homes_mount_target_ips" {
+  description = "The homes' mount targets, which every workspace node's tunnel must reach on TCP 2049; empty when enable_homes is off."
+  value       = var.enable_homes ? module.homes[0].mount_target_ips : []
+}

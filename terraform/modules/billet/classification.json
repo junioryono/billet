@@ -320,5 +320,69 @@
     "class": "draining",
     "reason": "what lets the host read the ledger credential and assemble BILLET_STATE_DSN. IAM is evaluated per request rather than frozen when the role was assumed, so removing it takes effect on a running controller's next fetch — the same reason every other role policy here is draining rather than in_place.",
     "remedy": "billet drain --wait"
+  },
+  "aws_efs_file_system.homes": {
+    "class": "destructive",
+    "reason": "every workspace owner's credential home: their agent's configuration and conversations. Replacing it is losing them; prevent_destroy keeps a destroy from doing it."
+  },
+  "aws_efs_file_system_policy.homes": {
+    "class": "draining",
+    "reason": "billet's deny-only policy, which keeps each owner's home to their own access point. A running workspace's next mount or renewal is judged against it, and billet refuses every home while the file system is not proved to carry it.",
+    "remedy": "before applying, start and resume no workspace, suspend every running one (billet workspaces suspend on the control plane), and confirm each one suspended with billet workspaces show, so none has its home mounted while it changes. A suspend that fails leaves its workspace running or needing recovery, its home possibly still mounted; and billet workspaces ls lists only the newest 500 open workspaces, so with more than that open, account for the older ones before applying"
+  },
+  "aws_efs_mount_target.homes": {
+    "class": "draining",
+    "reason": "where every running workspace's tunnel carries its home's NFS. Replacing it changes its address, and a mounted home stops answering until its workspace is started again.",
+    "remedy": "before applying, start and resume no workspace, suspend every running one (billet workspaces suspend on the control plane), and confirm each one suspended with billet workspaces show, so none has its home mounted while it changes. A suspend that fails leaves its workspace running or needing recovery, its home possibly still mounted; and billet workspaces ls lists only the newest 500 open workspaces, so with more than that open, account for the older ones before applying"
+  },
+  "aws_security_group.homes": {
+    "class": "draining",
+    "reason": "the mount targets' only admission of NFS. Replacing it, or the rule below, cuts every running workspace's home.",
+    "remedy": "before applying, start and resume no workspace, suspend every running one (billet workspaces suspend on the control plane), and confirm each one suspended with billet workspaces show, so none has its home mounted while it changes. A suspend that fails leaves its workspace running or needing recovery, its home possibly still mounted; and billet workspaces ls lists only the newest 500 open workspaces, so with more than that open, account for the older ones before applying"
+  },
+  "aws_vpc_security_group_ingress_rule.homes_nfs": {
+    "class": "draining",
+    "reason": "the CIDRs a workspace node's tunnel reaches the mount targets from. Removing one cuts every running workspace's home on the nodes behind it.",
+    "remedy": "before applying, start and resume no workspace, suspend every running one (billet workspaces suspend on the control plane), and confirm each one suspended with billet workspaces show, so none has its home mounted while it changes. A suspend that fails leaves its workspace running or needing recovery, its home possibly still mounted; and billet workspaces ls lists only the newest 500 open workspaces, so with more than that open, account for the older ones before applying"
+  },
+  "aws_iam_role.client": {
+    "class": "draining",
+    "reason": "the role every workspace's home credential is minted from, named in server.workspaces.homes.efs.client_role_arn. Replaced, its ARN changes and no renewal can be minted until the config names the new one, so a running workspace's home lapses within the hour.",
+    "remedy": "before applying, start and resume no workspace, suspend every running one (billet workspaces suspend on the control plane), and confirm each one suspended with billet workspaces show, so none has its home mounted while it changes. A suspend that fails leaves its workspace running or needing recovery, its home possibly still mounted; and billet workspaces ls lists only the newest 500 open workspaces, so with more than that open, account for the older ones before applying, then update client_role_arn"
+  },
+  "aws_iam_role_policy.client": {
+    "class": "draining",
+    "reason": "what a home credential may do: mount and write through an access point. Narrowed, a running workspace's next renewal mounts nothing.",
+    "remedy": "before applying, start and resume no workspace, suspend every running one (billet workspaces suspend on the control plane), and confirm each one suspended with billet workspaces show, so none has its home mounted while it changes. A suspend that fails leaves its workspace running or needing recovery, its home possibly still mounted; and billet workspaces ls lists only the newest 500 open workspaces, so with more than that open, account for the older ones before applying"
+  },
+  "aws_iam_policy.control_plane": {
+    "class": "draining",
+    "reason": "the control plane's grant to make and prove owners' access points and mint their credentials. Without it every workspace start and renewal waits.",
+    "remedy": "before applying, start and resume no workspace, suspend every running one (billet workspaces suspend on the control plane), and confirm each one suspended with billet workspaces show, so none has its home mounted while it changes. A suspend that fails leaves its workspace running or needing recovery, its home possibly still mounted; and billet workspaces ls lists only the newest 500 open workspaces, so with more than that open, account for the older ones before applying"
+  },
+  "aws_iam_role_policy_attachment.control_plane": {
+    "class": "draining",
+    "reason": "the control plane's homes grant attached to its role. Without it every workspace start and renewal waits.",
+    "remedy": "before applying, start and resume no workspace, suspend every running one (billet workspaces suspend on the control plane), and confirm each one suspended with billet workspaces show, so none has its home mounted while it changes. A suspend that fails leaves its workspace running or needing recovery, its home possibly still mounted; and billet workspaces ls lists only the newest 500 open workspaces, so with more than that open, account for the older ones before applying"
+  },
+  "aws_backup_vault.homes": {
+    "class": "destructive",
+    "reason": "the homes' recovery points. Replacing the vault loses every one of them."
+  },
+  "aws_backup_plan.homes": {
+    "class": "in_place",
+    "reason": "when the homes are backed up and how long a recovery point is kept. Nothing running depends on it."
+  },
+  "aws_backup_selection.homes": {
+    "class": "replacement",
+    "reason": "which file system the plan backs up. Replaced, no backup runs until it exists again; nothing running depends on it."
+  },
+  "aws_iam_role.backup": {
+    "class": "replacement",
+    "reason": "the role AWS Backup takes the homes' recovery points as. Nothing running depends on it."
+  },
+  "aws_iam_role_policy.backup": {
+    "class": "in_place",
+    "reason": "what AWS Backup may do as that role: back up the homes file system into the homes vault. Nothing running depends on it."
   }
 }

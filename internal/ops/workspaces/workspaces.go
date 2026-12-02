@@ -156,6 +156,11 @@ func printWorkspace(out io.Writer, ws workspace.Workspace, computes []workspace.
 		fmt.Fprintf(out, "  secrets:     %s\n", why)
 	}
 
+	if line := workspace.DescribeClone(ws.Repository, ws.Ref, ws.Clone,
+		ws.CloneRefusal.Describe(ws.Repository, ws.Ref, ws.GoldenID)); line != "" {
+		fmt.Fprintf(out, "  checkout:    %s\n", line)
+	}
+
 	if ws.ForkedFrom != "" {
 		fmt.Fprintf(out, "  forked from: %s, on branch %s\n", ws.ForkedFrom, ws.Branch)
 	}

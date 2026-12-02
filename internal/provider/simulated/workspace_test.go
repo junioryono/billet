@@ -8,6 +8,7 @@ import (
 
 	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/guestclone"
 	"github.com/junioryono/billet/internal/guestsecrets"
 	"github.com/junioryono/billet/internal/provider"
 	"github.com/junioryono/billet/internal/workspacesecret"
@@ -253,5 +254,88 @@ func TestARunningWorkspaceTakesOnlyItsOwnSetAndNoOlderOne(t *testing.T) {
 	if out, err := p.DeliverWorkspaceSecrets(ctx, name, id, set(4)); err != nil || out.Held == nil ||
 		out.Held.Sequence != 5 {
 		t.Errorf("an older set = %+v, %v; want the set held named", out, err)
+	}
+}
+
+// A CREATE ASKED TO CLONE HOLDS ITS CLONE, AS ITS GUEST SAYS IT (#1150): what the harness
+// scripted for its repository and ref, or a clone; a workspace never asked says so; and
+// only the named workspace's VMM is answered.
+func TestACreatesCloneIsWhatItsCheckoutHolds(t *testing.T) {
+	t.Parallel()
+
+	p, _ := newProvider(t)
+	ctx := t.Context()
+
+	builder := provider.InstanceName(strings.Repeat("a", 32))
+	if _, err := p.Launch(ctx, provider.Spec{
+		Name: builder, Image: "img", VCPU: 2, Memory: config.GiB, Trust: provider.TrustTrusted,
+		Workload: provider.WorkloadGoldenBuild,
+	}); err != nil {
+		t.Fatalf("Launch the builder: %v", err)
+	}
+
+	ev, err := p.Capture(ctx, builder, "gold-1", "acme/web")
+	if err != nil {
+		t.Fatalf("Capture: %v", err)
+	}
+
+	p.host.ScriptClone("ACME/web", "nope", guestclone.Outcome{State: guestclone.Refused,
+		Reason: guestclone.RefNotFound})
+
+	launch := func(id string, clone *provider.CheckoutClone) string {
+		t.Helper()
+
+		name := provider.InstanceName(id)
+		if _, err := p.LaunchWorkspace(ctx, provider.Spec{
+			Name: name, Image: "img", VCPU: 2, Memory: config.GiB, Trust: provider.TrustTrusted,
+			Workload: provider.WorkloadWorkspace,
+			Workspace: &provider.WorkspaceSpec{WorkspaceID: id, Volume: "workspace-" + id, Repository: "acme/web",
+				Clone: clone},
+		}, "gold-1", ev); err != nil {
+			t.Fatalf("LaunchWorkspace: %v", err)
+		}
+
+		return name
+	}
+
+	cloned, refused, unasked := strings.Repeat("1", 32), strings.Repeat("2", 32), strings.Repeat("3", 32)
+
+	got, err := p.CloneOutcome(ctx, launch(cloned, &provider.CheckoutClone{Ref: "main"}), cloned)
+	if err != nil || got.State != guestclone.Cloned || got.Check() != nil || got.NotAsked {
+		t.Errorf("a clone of main = %+v, %v; want cloned at a commit", got, err)
+	}
+
+	if got, err := p.CloneOutcome(ctx, launch(refused, &provider.CheckoutClone{Ref: "nope"}), refused); err != nil ||
+		got.Outcome != (guestclone.Outcome{State: guestclone.Refused, Reason: guestclone.RefNotFound}) {
+		t.Errorf("a scripted refusal = %+v, %v", got, err)
+	}
+
+	if got, err := p.CloneOutcome(ctx, launch(unasked, nil), unasked); err != nil || !got.NotAsked {
+		t.Errorf("a launch asking no clone = %+v, %v; want NotAsked", got, err)
+	}
+
+	if _, err := p.CloneOutcome(ctx, provider.InstanceName(cloned), refused); err == nil {
+		t.Error("a VMM was answered for another workspace's clone")
+	}
+
+	// A RESUME CARRIES ITS VOLUME'S CLONE: the checkout it restores is the one cloned, so
+	// its VMM says so, never that it was never asked.
+	gen, _, err := p.SuspendWorkspace(ctx, provider.InstanceName(cloned), "gen-1")
+	if err != nil {
+		t.Fatalf("SuspendWorkspace: %v", err)
+	}
+
+	resumed := provider.InstanceName(strings.Repeat("4", 32))
+	if _, err := p.ResumeWorkspace(ctx, provider.Spec{
+		Name: resumed, Image: "img", VCPU: 2, Memory: config.GiB, Trust: provider.TrustTrusted,
+		Workload: provider.WorkloadWorkspace,
+		Workspace: &provider.WorkspaceSpec{WorkspaceID: cloned, Volume: "workspace-" + cloned,
+			Repository: "acme/web"},
+	}, gen); err != nil {
+		t.Fatalf("ResumeWorkspace: %v", err)
+	}
+
+	if got, err := p.CloneOutcome(ctx, resumed, cloned); err != nil || got.State != guestclone.Cloned || got.NotAsked {
+		t.Errorf("a resumed workspace's clone = %+v, %v; want the clone its checkout holds", got, err)
 	}
 }

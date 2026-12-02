@@ -103,7 +103,7 @@ Its permissions are the owner's to choose (`bedrock:InvokeModel` and `bedrock:In
 
 ## Not measured here
 
-- A Firecracker guest mounting its home with the kernel client. That needs a guest kernel built from these configs and a workspace's launch path (#509), and the host's own kernel client was not loaded on the shared host.
+- A Firecracker guest mounting its home with the kernel client: since measured, on 2026-12-02, through `billet guest home mount` in two guests at once (One agent home from two guests, below), though not yet through a workspace's own launch path.
 - The orchestrator's MDS deployment for `ceph fs volume create` under cephadm. These clusters had no orchestrator, and the host role waits for an active MDS rather than assuming one.
 - Two workspaces of one owner sharing a home while one is suspended and resumed (ADR-017's shared-home item), which needs suspension (#514).
 
@@ -134,6 +134,255 @@ Its permissions are the owner's to choose (`bedrock:InvokeModel` and `bedrock:In
 ## Round eight (2026-11-30, 20.2.0)
 
 - **A create interrupted before its marks is finished by the next converge.** The role records a create under `config-key billet/homes/creating/<fs>` (only an administrator can write it; the provisioning identity was refused `EACCES`), creates the volume, marks every pool while the record stands, and removes the record once each pool carries the mark. With the record set and `rolehomes5` created by hand and left unmarked, the next converge marked both pools and removed the record; a fresh `rolehomes4` left no record after its first pass and changed nothing on its second; the unrelated unmarked `rolehomes` was still refused. `config-key get` prints the value on stdout and answers rc 2 for an absent key; `rm` of an absent key answers 0.
+
+## Round nine: homes in real workspaces (2026-12-02, Ceph 20.2.3, guest kernel 6.1.155)
+
+`TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses` (internal/e2e) on ubuntu-01, against a throwaway single-node Ceph 20.2.3 cluster bound to a private bridge, the host's client at 20.2.0, the homes volume made and marked as the host role makes one and its provisioning identity holding exactly `ProvisioningCaps`. The golden was a clone of the published x86_64 generation with this branch's billet, guest agent, units and both agents installed by their pinned installers, booted on guest-20261202-061630's kernel (`CONFIG_CEPH_FS=y`, `CONFIG_CRYPTO_GCM=y`). Three workspaces of two owners, started through the control plane over the node wire; the host's guard was given the storage set and the unmarked drops rendered from the host role's own template for the run alone.
+
+- **Each guest mounts its own owner's home with its own kernel client:** `stat -f -c %T /var/lib/billet/home` answers `ceph` in all three; a file written in one owner's first workspace is read in their second, and the other owner's workspace does not see it.
+- **One subvolume, several auth ids:** the owner's two workspaces mounted the same subvolume each with its own compute's key (`billet-home-<fs>-<group>-h<owner>-<compute>`), both read back with exactly confined caps.
+- **Guest root in A, holding A's key, is refused B's home:** `mount -t ceph` of B's path with A's entity and key answers `mount error 13 = Permission denied`, where the same command on A's own path mounts (the guest's `mount.ceph` helper prints `modprobe: FATAL: Module ceph not found` beside both, since the kernel has CephFS built in and ships no modules, and goes on). Through RADOS, A's key was refused B's namespace, the default namespace, every namespace and the metadata pool.
+- **Destroying A revokes A's compute's key and nothing else:** after the destroy `auth get client.<A's entity>` answers ENOENT, and A2's mount of the same home still writes and syncs.
+- **The coding agent starts from its own unit and outlives the guest's agent:** `billet-guest-coding-agent.service` active, `billet-agent.service` inactive, the tmux server in the coding agent's unit's cgroup, its pane running `/usr/local/bin/claude --remote-control <workspace>` with `CLAUDE_CONFIG_DIR` in the home and `CODEX_HOME=/home/runner/.codex`, whose `auth.json` and `config.toml` link into the home's `codex/`. The guest kernel has no `ns_last_pid`, so the start scattered the agent's pid by forking a drawn count of throwaway processes (2935 in one run).
+- **Claude Code needs its vendor's hosts in the workspace's egress list:** with only `example.com` allowed, Claude Code 2.1.331 printed `Unable to connect to Anthropic services` / `Failed to connect to api.anthropic.com: EAI_AGAIN` and exited, and the start said its session ended as it started; with `api.anthropic.com`, `claude.ai`, `claude.com` and `platform.claude.com` allowed it stayed up at its first-run sign-in screen. Without a login it waits there rather than exiting.
+
+Run again on the final tree (2026-12-02, 12:11–12:14 UTC), after #1229's control plane, #1238's clone and the hold of a home given elsewhere had merged into the branch. The golden was rebuilt as barrier revision 4 from the same published generation. The test passed in 115 s, its keys now read without changing anything: each compute's key was there before its destroy and gone after, and every other compute's key was still there each time. Its cleanup removed both owners' subvolumes once every VMM of theirs was proved gone.
+
+Not measured here: the owner's claude.ai sign-in through `/login` in a held workspace, and the Remote Control session then listed under the workspace's name in claude.ai/code and the Claude app. The workspace was held for 24 minutes with its agent at sign-in and nobody attached; it is the one step of #1151 left to a person, on a later window.
+
+## The agents' layout (2026-12-02, Claude Code 2.1.334, Codex 0.173.0)
+
+Cold starts were measured with each agent's configuration on a CephFS home, unshaped and at an 80 ms round trip with 1% loss, about the path from ubuntu-01 to AWS. Unshaped the home cost nothing (Claude Code 2.2 s, `codex exec` 4 s). At 80 ms Claude Code took 9 s and `codex exec` 101 s: Codex keeps seven SQLite WAL databases in `CODEX_HOME` and takes an `fcntl` lock per transaction, a round trip to the MDS each. Claude Code's cost is its start alone, once per workspace since the agent then lives in tmux; turns 2 to 10 cost 40 to 80 ms beyond the API. Splitting Claude Code's directory by links broke three ways: a linked `settings.json` is refused, a refresh renames over a linked `.credentials.json` and strands the other workspaces' links, and its locks become each VM's. Codex resolves a linked `auth.json` and writes beside the target (`storage_file.rs`, `resolve_auth_file`, rust-v0.173.0, read), so a refresh keeps the link.
+
+Ruled: `CLAUDE_CONFIG_DIR` is the home's `claude/`, whole, and no billet-set switch changes Claude Code's behaviour (`syncClaudeAiSkills` and `CLAUDE_CODE_PLUGIN_CACHE_DIR` barely moved the wall time, and the first is the owner's own setting). `CODEX_HOME` is the workspace's own `~/.codex`, on the VM's disk, whose `auth.json` and `config.toml` are links into the home's `codex/`, made by the agent's start as the runner account (`TestThePreludeLaysOutCodexsHomeAsRuled`). Codex's sessions, SQLite state and `auth.lock` are each VM's, so resuming a Codex session in another workspace is given up, and a refresh two workspaces make at once relies on Codex's compare-and-save and its reload on a 401, read from its source and not measured.
+
+## One agent home from two guests (2026-12-02)
+
+#1155: whether one owner's home, the coding agents' whole configuration directory (`CLAUDE_CONFIG_DIR=<home>/claude`, `CODEX_HOME=<home>/codex`), stands two VMs using it at once across a WAN. Measured on ubuntu-01, the reference Firecracker host (Firecracker v1.16.1), with:
+- **The agents:** Claude Code 2.1.334, fetched by its native installer at 2026-12-02T04:53Z, and Codex CLI 0.173.0, its release asset checked against the release's sha256 at 2026-12-02T05:02Z. Both were signed in by the owner, with their own subscriptions, in a terminal lent to them; nothing here read a token.
+- **The cluster:** a throwaway Ceph 20.2.3 cluster, a monitor, a manager, one BlueStore OSD on a 20 GiB file and an MDS, each in a container on host networking bound to a private bridge's address alone. The homes volume was made as the host role makes one: marked, quota'd, its group, and a provisioning identity with exactly `ProvisioningCaps`.
+- **The guests:** two Firecracker guests (4 vCPU, 4 GiB) on that bridge, booting a 6.1.155 guest kernel built from main's `guest-kernel.config` (`CEPH_FS`, `CEPH_LIB`, `CRYPTO_GCM`, and `NFS_V4_1` for the EFS half), from a session image: a clone of a verified generation with the branch's billet and agent installed, by #513's recipe.
+- **The home:** provisioned by `Homes.Ensure` and mounted in each guest by `billet guest home mount`, each guest with its own kernel client (`ms_mode=secure,noshare`).
+- **The round trip:** netem on the host's side of each guest's tap (and an ifb for the guest's direction), only for packets to or from the cluster's address: half the round trip and 1% loss each way. The agents' own API traffic kept the host's path.
+- **The reference route:** a TCP connect from ubuntu-01 into the reference deployment's AWS VPC over its Cloudflare WARP route measured 91 ms (2026-12-02), so the 80 ms rows are the real case.
+
+The harness is `TestRealAgentHomeFromTwoGuests`, `TestAgentHomeProbe` and `TestAgentHomeLoginClient` (`internal/integration`), each skipped unless its environment names a run. What each step ran in the guests (the forced refreshes, the cold starts, the cleanup and the second mount) was a request to the harness written for the run, described under each heading below and not committed. The harness now makes the second mount itself (`BILLET_AGENTHOME_SECOND_MOUNT`). That's a reconstruction of what ran, not what ran: it mounts before the home's document stops being served (the run's harness never stopped serving it), and it passes billet's own `nosuid,nodev`, which the run's mount did not. The cluster, the bridge (its own DHCP and DNS, and an nft table that lets its guests reach only the internet and the cluster) and the session image were also made by hand for the run, and removed by name after it (Teardown, below).
+
+### The guest kernel mounts the home
+
+Both guests mounted the same subvolume through `billet guest home mount`, which read the home's document from a metadata URL, and `findmnt` showed `ceph rw,...,name=billet-home-<fs>-<group>-<home>,secret=<hidden>,ms_mode=secure,noshare,mon_addr=<monitor>:3300`. The guest's `/proc/filesystems` listed `ceph`. The owner signed in from guest A; guest B saw both logins at once.
+
+### Each agent's lock for a login refresh (strace)
+
+**Claude Code 2.1.334, one forced refresh** (`expiresAt` moved into the past, nothing else touched), in order:
+1. `mkdir <dir>/.oauth_refresh.lock`, and `utimensat` of its mtime;
+2. `mkdir <dir>.lock`, a lock beside the configuration directory itself, in the home's root, stamped the same way;
+3. `<dir>/.oauth_refresh.lock.owner` written to a temporary file and renamed;
+4. under `mkdir <dir>/.storage-write.lock`, the new `.credentials.json` written to `.credentials.json.tmp.<x>` and renamed over the old;
+5. everything released in reverse order (`unlink`, `rmdir`).
+
+The locks are directories made with `mkdir`, judged stale by their mtime against the checker's own clock, the semantics of proper-lockfile, which the binary bundles (`stale`, `update`, `retries`, `onCompromised`, `ELOCKED`). The credentials store's write lock is `stale: 15000` with 10 retries at 100–1000 ms; the refresh lock's `staleMs` is a value the strings do not show. The refresh held its locks for 0.5 s, so no renewal was observed. The stand-in below uses proper-lockfile's defaults (stale 10 s, renewal every 5 s). No `flock` or `fcntl` lock is taken on the credentials.
+
+**Codex CLI 0.173.0, from its source at `rust-v0.173.0` (read 2026-12-02), not measured:**
+- **No forced refresh:** moving `last_refresh` into the past caused none. A proactive refresh keys on the access token's JWT expiry (`proactive_refresh_reason`, `codex-rs/login/src/auth/manager.rs`), and `last_refresh` counts only for a token without one.
+- **The refresh POST takes no cross-process lock:** the `refresh_lock` semaphore is per process.
+- **Persisting the new tokens takes `flock` (Rust's `File::lock`) on `CODEX_HOME/auth.lock`** (`lock_for_write`, `storage.rs`). Under it, Codex re-reads `auth.json`, refuses to write if the tokens changed meanwhile ("Account credentials changed during refresh"), and writes by a temporary file, `sync_all` and a rename. On a 401 it reloads `auth.json` from disk.
+- **So two VMs refreshing at once** can both post the same refresh token, and rely on the compare-and-save and the reload-on-401 to converge. A reused token is classified `refresh_token_reused`.
+- **What the strace did show:** `flock` on `thread-writer-locks/*.lock` and `installation_id`, and SQLite's `fcntl` byte-range locks.
+
+### The lock under contention (stand-in)
+
+`TestAgentHomeProbe`'s `refresh` mode in both guests at once, on a stand-in credentials file in a directory of its own. Each trial:
+1. takes the lock as proper-lockfile does;
+2. reads the file, and adopts a refresh another holder made for the trial;
+3. otherwise posts the file's token and writes what comes back.
+
+The posts go to a stand-in endpoint the orchestrator serves, which rotates the refresh token on every use, so a token posted twice is refused. Settings:
+- stale 10 s, renewal every 5 s, 40 retries at 100–1000 ms, rename writes;
+- 100 trials per row.
+
+| Path to the cluster | Refreshes | Adopted | Posts refused | Stale locks taken | Trial p50 / p95 / max |
+|---|---|---|---|---|---|
+| unshaped | 100 | 100 | 0 | 0 | 34–144 ms / 159 ms / 193 ms |
+| 20 ms, 1% loss | 100 | 100 | 0 | 0 | 0.5 s / 1.1 s / 1.9 s |
+| 80 ms, 1% loss | 100 | 100 | 0 | 0 | 0.6–1.3 s / 4.0–9.4 s / 15.1 s |
+| 200 ms, 1% loss | 100 | 100 | 0 | 0 | 1.8–3.6 s / 11–18 s / 36.7 s |
+| 80 ms, A stalls 15 s between its read and its post, renewals stopped | 100 | 98 | **2** | 2 | 0.6–1.2 s / 4.0–8.4 s / 16.6 s |
+| 80 ms, B's lock clock 20 s ahead (the probe's `BILLET_AGENTHOME_SKEW_MS`, not the guest's clock) | 100 | 100 | 0 | **45** | 1.0–1.4 s / 3.1–6.6 s / 9.7 s |
+
+Where the guests are given as a range, the two differed: the one that usually waited for the other's lock is the higher figure.
+
+**What the method can and cannot show:**
+- **When trials ran:** both guests started each trial at the same scheduled instant, 2 s apart, or back to back once a trial ran longer than that. Whether a given trial's two attempts overlapped was not recorded. What shows they contended is the waiting guest's longer trials (unshaped: p50 144 ms against 34 ms) and the split of which guest refreshed. Two guests drifted a trial apart would have produced the same counts without contending. The probe now records each trial's attempts and time waited, and holds every trial at a barrier until both guests reach it.
+- **The stand-in endpoint was shaped too:** it shared the cluster's address, so each refresh post took one more shaped round trip while its lock was held. That's a longer hold than the agent's, whose post goes to its own endpoint. The harness now refuses that layout.
+- **No compromise was observed, because the probe read too early:** it read whether a holder's lock had been taken before a renewal could notice, so a holder never reported it. The column is left out. The release now judges the lock, and a stolen lock is reported.
+- **The stand-in differed from proper-lockfile 4.1.2 in three ways, since corrected.** They changed its file operations, and so its timings, slightly; on the skewed guest's own locks they also changed the time stamped:
+  - a new lock's stamp was not rounded up to the next second plus 5 ms, as proper-lockfile's precision probe rounds it. The stand-in now rounds every new lock so. proper-lockfile caches its probe for the process, so it rounds only the process's first lock, and its later ones keep mkdir's own time. The stand-in's stamps (up to about a second ahead) and its count of calls therefore still differ from it;
+  - a renewal read its stamp back instead of remembering it;
+  - a failed renewal waited for the next period instead of 1 s.
+
+**Findings:**
+- **Every trial had exactly one refresh at every round-trip time, and no post was refused,** in whatever contention occurred: #1155's criterion was met for latency and loss, as far as the method above can say.
+- **The lock fails as a timer lock does.** A holder stalled past the stale window loses its lock to the other VM, and both trials in which the stalled guest held the lock ended with its late post refused.
+  - At the time of the run the endpoint refused any token but its current one; its verdicts did not tell a reuse apart. The refused post was nonetheless a spent token, by the run's construction: it carried the token the stalled guest had read before its stall, which the other guest then read and posted.
+  - The other guest took the stale lock because its 40 retries outlasted the stale window. The credentials store's own 10 retries at 100–1000 ms sleep about 7.5 s in all. With each attempt's own round trips on the shaped path added, whether that would give up before the 10 s stale window, or take the lock just as it went stale, was not measured.
+  - Whether the real endpoint, seeing a reuse, also revokes the newer token the other VM holds was not measured; the stand-in does not.
+- **A clock more than the stale window ahead takes a live lock** (45 of 100). It led to no refused post here, because the holder had already refreshed, or re-read the file under its lock, before the thief posted. A slower holder would not have.
+
+**A design constraint follows from the stalled holder.** A VM paused or suspended in the middle of a login refresh, then resumed, posts a refresh token that another VM has meanwhile spent: its lock goes stale while it is paused, so another VM refreshes in the meantime. Its refused post is a failed refresh, which may end its login; how the agent answers that refusal was not measured. And if the endpoint answers a reuse by revoking the whole login, every VM is logged out, which was not measured either; the stand-in shows only the refused post. This bears on three things, which should name this record:
+- **Suspend and resume (#514):** a workspace suspended with its agent mid-refresh and resumed later.
+- **Any other pause that is later resumed**, for whatever reason it was taken.
+- **#1039's guarded removal,** which pauses a workspace's VMM before it removes it. It is safe from this only because a VM paused there is destroyed and never resumed. The resume its recovery can make after a failed removal (#1205) is a resumed pause, and meets this constraint.
+
+### Real refreshes from both guests at once
+
+Claude Code itself, signed in to the owner's own account: 2 trials per setting, each starting both guests, so 4 forced-start invocations per setting. How many refresh posts those made was not counted; the trace counted only writes of the credentials file:
+1. guest A moved `expiresAt` into the past;
+2. both guests started `claude -p` at the same instant, under strace counting their own renames of `.credentials.json` (each a write of the file, by a refresh or by an adopter rewriting it);
+3. 25 s later, a plain run in each guest checked the login.
+
+| Path to the cluster | Runs (2 guests × 2 trials) | Succeeded | Still signed in after | Credential writes | `claude -p` wall |
+|---|---|---|---|---|---|
+| unshaped | 4 | 4 | 4 | 2 | 2.2–4.5 s |
+| 20 ms, 1% loss | 4 | 4 | 4 | 3 | 3.7–5.6 s |
+| 80 ms, 1% loss | 4 | 4 | 4 | 3 | 9.7–16.6 s |
+| 200 ms, 1% loss | 4 | 4 | 4 | 2 | 18.3–20.0 s |
+
+No run was logged out. In two trials (one at 20 ms, one at 80 ms) both guests wrote the file once; the trace cannot tell a second refresh from an adopter's rewrite, and neither ended a login.
+
+### Codex's primitive under contention
+
+Both guests at once, 100 rounds each, in a Python script in the guests (the guest image's `python3`), doing what Codex does when it persists a refresh:
+1. `flock(LOCK_EX)` on `auth.lock`;
+2. read `auth.json`;
+3. write the next document by a temporary file, `fsync` and a rename;
+4. release.
+
+| Path to the cluster | Final counter | Unparseable reads | Round p50 / p95 / max (waiting for the other guest included) |
+|---|---|---|---|
+| unshaped | 200 of 200 | 0 | 59 ms / 79–84 ms / 1.8 s |
+| 80 ms, 1% loss | 200 of 200 | 0 | 2.2 s / 2.9 s / 3.6 s |
+
+CephFS's `flock` excluded the two kernel clients from each other: no update was lost. That covers Codex's commit; its refresh POST is outside any cross-process lock (above).
+
+### Cold start, and what it waits on
+
+Guest A, page cache dropped before each run, `claude -p 'Reply with the single word ok.'` and `codex exec --skip-git-repo-check` with the same prompt. Each includes one model call. The home calls in this table were traced with `strace -f` on file calls alone (open, stat, mkdir, rename, unlink, `getdents64`, `fsync`, `fcntl`, `flock`). The per-path figures after it trace every call per thread (`strace -ff`), in other runs, so they count more.
+
+| Path to the cluster | `claude -p` | `codex exec` | Claude's home calls (sum of their time) | Codex's home calls (sum) |
+|---|---|---|---|---|
+| local-disk copy of the home | 1.9–2.4 s | 3.7–4.3 s | 526 (13 ms) | 1112 (33 ms) |
+| unshaped | 2.2–2.6 s (first run 5.0 s) | 3.9–4.2 s (first run 22.4 s) | 550 (39 ms) | 360 (34 ms) |
+| 20 ms, 1% loss | 2.8 s | 27 s | 418 (0.47 s) | 2157 (6.9 s) |
+| 80 ms, 1% loss | 7.7–9.1 s | 79–101 s | 445 (2.1 s) | 2737 (30 s) |
+| 200 ms, 1% loss | 16 s | 211 s | 437 (5.2 s) | 2977 (107 s) |
+
+Codex's home calls are not the same work in every row: each start refreshed what its caches held (plugins, models) as it found them, so the counts are as traced and differ between runs.
+
+Unshaped, the home is not the cost: Claude's first connection to its API came 0.48 s after exec on CephFS and 0.43 s on local disk, DNS was answered by the guest's own resolver in under a millisecond, and the process spent its time waiting in `epoll` and `futex`. Each agent's first run after the guests started was slower once, and why was not found. Per-thread traces (`strace -ff`) at 80 ms show where the time goes, as syscall seconds summed across threads, which run in parallel and so add up to more than the wall time:
+- **Codex:** its six SQLite databases in WAL mode (`state_5`, `thread_history_1`, `logs_2`, `goals_1`, `queue_1`, `memories_1`) lock with `fcntl` byte ranges on every transaction: 556 `fcntl` calls took 24 s summed in one start, about 43 ms each on average. A lock the MDS has to grant costs a round trip, and not every one does. The `-shm` and `-wal` files took most of the rest. After them come `plugins/` (4,827 calls on its curated remote plugins' cache), `cache/` and `models_cache.json`.
+- **Claude:** `skills/` (393 calls, re-synced from claude.ai at every start), `plugins/`, `.claude.json` with its lock and temporary file, `sessions/` (a `<pid>.json` and a `<pid>.<hash>.key` per process), `cache/`, `projects/`, `state/` and `settings.json`, each one or a few round trips.
+
+**A turn once running costs about one round trip.** One stream-json session at 80 ms, its 10 prompts sent one at a time: the first turn took 6.1 s (start-up), and each later turn 0.6–1.3 s, of which 40–80 ms was beyond the API's own time (the difference of the cumulative `duration_api_ms`). The home's work in a turn (0–157 calls) was the transcript's append and `projects/`, on background threads. A transcript line is a buffered `write` with no `fsync` (8 in a `-p` run, each well under a millisecond); only the session file's first open costs a round trip.
+
+**What can be moved off the home:**
+
+| Change, at 80 ms | Effect |
+|---|---|
+| Codex `sqlite_home` in `config.toml`, or `CODEX_SQLITE_HOME` (`codex-rs/config/src/config_toml.rs:387`, `codex-rs/state/src/lib.rs:149` at `rust-v0.173.0`) | all six databases move; `codex exec` 79–85 s → 37–43 s; `auth.json` and `config.toml` stay in `CODEX_HOME` |
+| Codex with a local `CODEX_HOME`, `auth.json` and `config.toml` symlinked to the home | `codex exec` 4.0–4.7 s. Codex resolves a symlinked `auth.json` and writes beside its target (`resolve_auth_file`, `storage_file.rs`), so a refresh keeps the link. Its `auth.lock` becomes per VM, and its sessions and rollouts stay local, so a conversation does not resume on another VM |
+| Claude `syncClaudeAiSkills: false` in the home's user settings (https://code.claude.com/docs/en/skills, read 2026-12-02) | `skills/` 405 calls (7.0 s summed; 393 in the per-path run above) → 93 (1.3 s); the synced skills move to `skills/.trash`; the `--settings` flag does not honour it |
+| Claude `CLAUDE_CODE_PLUGIN_CACHE_DIR` on local disk (in 2.1.334's strings, not on the env-vars page) | `plugins/` 147 calls (5.2 s) → 74 (1.3 s) |
+| both Claude changes together | start-up wall 7.7 s → 7.0–7.4 s: the work they remove runs off the critical path |
+| Claude with a local `CLAUDE_CONFIG_DIR`, `.credentials.json`, `settings.json`, `CLAUDE.md` and `projects/` symlinked to the home | 3.5–5.7 s. **It breaks.** The symlinked `settings.json` did not load ("These settings did not load, so nothing in them is in effect"). A forced refresh renamed the new credentials over the link, leaving the shared `.credentials.json` expired and holding a refresh token the rotation had spent, which would log out every other VM; the file was moved back by hand. Every lock it takes is local (`<dir>/.oauth_refresh.lock`, `<dir>.lock`, `<dir>/.storage-write.lock`), so VMs no longer exclude each other |
+
+### Two writers of one document
+
+`TestAgentHomeProbe`'s `rewrite` mode: both guests read a JSON document, set their own key and write it back by a temporary file, `fsync` and a rename, as both agents write theirs, 100 rounds each.
+
+| Path to the cluster | Torn or unparseable reads | Own writes found lost on a later read, unlocked (A / B) | The same, under the lock |
+|---|---|---|---|
+| unshaped | 0 | 0 / 1 | 0 |
+| 20 ms, 1% loss | 0 | 18 / 21 | 0 |
+| 80 ms, 1% loss | 0 | 30 / 17 | 0 |
+| 200 ms, 1% loss | 0 | 27 / 22 | 0 |
+
+A rename never exposed a partial document to the other client. Without a lock, read-modify-write loses updates, as it would on one host, more often the longer the round trip. Claude writes `.claude.json` under `mkdir .claude.json.lock` (strace above), which this stand-in's locked rows model.
+
+### Transcript appends
+
+`TestAgentHomeProbe`'s `append` mode, 300 appends of 2 KiB in each guest at once, each opened, written and closed as a transcript line is:
+
+| Path to the cluster | Without `fsync`, p50 / p99 / max | With `fsync`, p50 / p95 / p99 / max |
+|---|---|---|
+| unshaped | 0.02–0.03 ms / 0.05–0.09 ms / 1.5 ms | 4.3 ms / 7.5 ms / 11 ms / 13 ms |
+| 20 ms, 1% loss | 0.02 ms / 0.06 ms / 42 ms | 24 ms / 44 ms / 109–250 ms / 498 ms |
+| 80 ms, 1% loss | 0.02 ms / 0.09 ms / 88 ms | 83 ms / 164 ms / 373–454 ms / 719 ms |
+| 200 ms, 1% loss | 0.02 ms / 0.05 ms / 365 ms | 204 ms / 407 ms / 833–1012 ms / 6.4 s |
+
+Each file was afterwards exactly as long as what was appended to it; the probe then checked only the length, and now reads every line back. Claude's transcript writes take no `fsync`, so they are the first column.
+
+### One VM's cleanup and another's live session
+
+Guest B held a live Claude session: a stream-json session whose input stayed open, after one turn. That gave it `sessions/<pid>.json`, `sessions/<pid>.<hash>.key` and its transcript under `projects/`. Guest A then ran, in order:
+1. three `claude -p` starts;
+2. a start with `cleanupPeriodDays: 1` in the home's settings, and B's transcript backdated three days;
+3. a start with A's clock three days ahead.
+
+None of them removed any of B's files, `.claude.json` parsed after each, and B's session then took another turn. Each process removed only its own `sessions/` files when it exited.
+
+Not exercised: two VMs running the agent with the same pid at once, whose `sessions/<pid>.json` names would collide. Guests restored from one golden start their processes in the same order, which makes that plausible.
+
+### A link cut during appends
+
+Both guests' paths to the cluster were cut entirely (netem loss 100% on the cluster's traffic) for 330 s, while each appended and fsynced a line a second. A write that had not answered within 30 s was counted failed and the next begun, so during the cut a write was attempted about every 30 s, not every second. Whether a counted failure was refused or only never answered was not told apart. The probe now starts a write on every tick, and reports one that never answered as unacknowledged. The two homes:
+- guest A on its home as `billet guest home mount` mounts it;
+- guest B on a second mount of the same home with billet's options plus `recover_session=clean`. It was made by a Python script in the guest that read the home's document from the metadata service and called mount(2) itself, so the key went to the kernel alone, as `agentguest.Mount` sends it.
+
+The cluster's state, read from the host:
+- **before the cut:** the MDS listed the clients as `open`, and the OSD blocklist was empty;
+- **at the end of the cut:** the MDS listed no client, and the blocklist held three entries;
+- **eight minutes after the link returned:** it listed one client.
+
+| | Mounted as billet mounts it | With `recover_session=clean` |
+|---|---|---|
+| The kernel client when the link returned | `mds0 reconnect denied`, `dropping dirty+flushing Fw state`, `session blocklisted`, `rejected session` | the same, then `auto reconnect after blocklisted` and a new monitor session |
+| Appends acknowledged / failed or unanswered within 30 s | 64 / 446 | 491 / 11 |
+| After the link returned | every append failed, `blocked for 30 s` and then `permission denied`; the mount never answered again | appends resumed 20 s after the link returned |
+| Acknowledged appends missing from the file afterwards | 0 | 0 |
+| In the file though reported failed | 0 | 9 (2 never landed), no duplicates |
+
+A home mounted without `recover_session` did not recover after the eviction this cut caused: its client was evicted and blocklisted, and the mount stayed dead to the end of the run; unmounting and mounting it again, which would be the way back, was not tried. The MDS's session timeouts were left at their defaults and not recorded, so this says nothing of how short a drop evicts. With `recover_session=clean` the kernel client reconnected by itself; per the kernel's documentation, it discards the dirty state it held and invalidates its caches as it does. What this run shows is narrower: in neither case was an append that had been acknowledged, fsync included, missing from the file read back afterwards. In this one cut, #1155's criterion for item 6 held only with `recover_session=clean`, which `agentguest.Mount` does not pass today. The two arms also differed in how they were mounted (billet's command, against a script calling mount(2)), and each ran once.
+
+After the cut, the harness's `Homes.Revoke` of the home's key timed out ("ceph did not answer"). The volume was then removed with its cluster, so nothing was left. Whether a revoke waits on an evicted client's session was not found.
+
+### What the run changed, and its teardown
+
+Everything the run made was named for it and removed by that name, under ubuntu-01's lock, after both agents were signed out (`claude auth logout`, `codex logout`):
+- the guests (destroyed by the harness);
+- the cluster's containers and files;
+- the session image and its generation;
+- the bridge with its DHCP server, its nft table and the ifb devices;
+- the session directories on ubuntu-01 and on the shared test host.
+
+None was left afterwards, and none of the guests' root disks. The host's network state was snapshotted before anything was made and diffed after the teardown:
+
+| Compared | Result |
+|---|---|
+| `ip rule` | identical |
+| `nft -s list ruleset` | identical once the production jobs' per-tap chains are set aside (fourteen jobs at the start, two at the end); no rule of the run's left |
+| `ip -br link` | only production guests' taps differ |
+| `ip route show table all` | only IPv6 router-advertisement expiry counters differ |
+| `tc qdisc show` | only the uplink shaper's CAKE rate differs |
+
+A production guest launched while the run's table was loaded got no answer (status 124, dropped) from the host, the LAN, the router and the run's cluster, and completed an HTTPS request to a public address, as before (`TestRealAgentHomeLeavesAProductionGuestsReachAlone`, then without the positive control the test has since added).
+
+### Not measured here
+
+- Everything of #1155 over EFS, which waits for the EFS backend (#1176, #1178), and the direct in-VPC baseline, which needs an in-VPC client the test environment does not allow. AWS's performance table gives a Regional file system ~1 ms for a read operation and ~2.7 ms for a write, in every throughput mode (https://docs.aws.amazon.com/efs/latest/ug/performance.html, read 2026-12-02): AWS's figures, not a measurement here.
+- #1155's item 7 (a guest behind the node's forward path reaching a remote public network by the mark), item 9 (a Remote Control session resuming in a VM that lacks the local `.jsonl`), and item 8's symlinked `projects/` beyond the start-ups above. These are filed as #1222.
+- A real concurrent Codex refresh, which its JWT-keyed trigger would not let a test force.
+- Why each agent's first start after the guests booted was slow (Claude 5.0 s, Codex 22.4 s, unshaped).
 
 ## EFS homes: the control plane's half (2026-12-02, a development AWS account, us-west-2)
 

@@ -11,6 +11,7 @@ import (
 
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/guestclone"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/workspace"
 )
@@ -121,6 +122,22 @@ func (p *Plane) WorkspaceCommand(
 		return nodeapi.CommandResult{}, "", err
 	}
 
+	if err := checkClone(kind, body); err != nil {
+		return nodeapi.CommandResult{}, "", err
+	}
+
+	// A CLONE RIDES ONLY BESIDE A REPOSITORY TOKEN (#1150), whose proof by GitHub's id is
+	// what makes the repository cloned the workspace's: ANSWERED, NOT AN ERROR, as a start
+	// nothing acted on, which the controller asks again composed afresh.
+	if body.Clone != nil && !slices.ContainsFunc(body.Deliveries, func(d nodeapi.WorkspaceDelivery) bool {
+		return d.Kind == nodeapi.DeliveryRepositoryToken
+	}) {
+		return nodeapi.CommandResult{
+			Error:     fmt.Sprintf("nodeplane: a %s carries a clone and no repository token", kind),
+			Workspace: &nodeapi.WorkspaceResult{NotAttempted: true},
+		}, "", nil
+	}
+
 	id, err := commandID()
 	if err != nil {
 		return nodeapi.CommandResult{}, "", err
@@ -220,6 +237,13 @@ func (p *Plane) WorkspaceCommand(
 		pend.minWire = max(pend.minWire, nodeapi.VersionBrowserContexts)
 	}
 
+	// A CLONE, AND THE QUESTION OF WHAT BECAME OF ONE, ONLY TO A PROCESS THAT KNOWS THEM
+	// (VersionWorkspaceClone, #1150): an older one would start the workspace leniently
+	// without its clone, and answer as if it had been asked for none.
+	if body.Clone != nil || kind == nodeapi.CommandWorkspaceClone {
+		pend.minWire = max(pend.minWire, nodeapi.VersionWorkspaceClone)
+	}
+
 	if fence.MinWire > pend.minWire {
 		pend.minWire = fence.MinWire
 	}
@@ -310,6 +334,24 @@ func checkBrowserStart(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) 
 	return nil
 }
 
+// checkClone refuses, before anything is queued, a clone on any command but a
+// workspace's launch, and a ref the guest's grammar refuses (#1150).
+func checkClone(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) error {
+	if body.Clone == nil {
+		return nil
+	}
+
+	if kind != nodeapi.CommandWorkspaceLaunch {
+		return fmt.Errorf("nodeplane: a %s carries a clone, which only a %s does", kind, nodeapi.CommandWorkspaceLaunch)
+	}
+
+	if err := guestclone.CheckRef(body.Clone.Ref); err != nil {
+		return fmt.Errorf("nodeplane: a %s's clone: %w", kind, err)
+	}
+
+	return nil
+}
+
 // refusedDeliveries says why a command's deliveries are refused, or "" when they are
 // not: only a workspace's start and a deliver carry any, a deliver carries at least one,
 // at most one of each kind, and each must be of a kind defined, whole
@@ -321,7 +363,8 @@ func namesItsStart(body nodeapi.WorkspaceCommand) bool {
 }
 
 // refusedHomeFields says why a command's home, name or conversation is not one its kind
-// carries, "" for none: a destroy alone names a home, and that home names no credential;
+// carries, "" for none: a destroy or a removal alone names a home, and that home names no
+// credential;
 // a workspace's start alone names the workspace and its conversation.
 func refusedHomeFields(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) string {
 	if namesItsStart(body) && !nodeapi.LaunchesWorkspace(kind) {
@@ -333,8 +376,8 @@ func refusedHomeFields(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) 
 	}
 
 	switch {
-	case body.Home != nil && kind != nodeapi.CommandWorkspaceDestroy:
-		return "names a home, and only a destroy does"
+	case body.Home != nil && kind != nodeapi.CommandWorkspaceDestroy && kind != nodeapi.CommandWorkspaceDestroySaved:
+		return "names a home, and only a destroy or a removal does"
 	case body.Home != nil:
 		if err := body.Home.CheckNamed(); err != nil {
 			return fmt.Sprintf("names a home that is refused: %v", err)

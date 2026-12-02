@@ -37,6 +37,12 @@ type fakeReceiver struct {
 	dials     int
 	vmm       func() *fakeVMM
 	hold      *fakeHold
+	// homes are the home documents pushed, with what the guest had been told and whether
+	// it was released at each; homeAnswer answers them, nil mounting each.
+	homes         [][]byte
+	homeSignalled []bool
+	homeReleased  []bool
+	homeAnswer    func([]byte) guestsecrets.HomeAnswer
 }
 
 func (f *fakeReceiver) dial(_ context.Context, _ string) (io.ReadWriteCloser, error) {
@@ -49,7 +55,9 @@ func (f *fakeReceiver) dial(_ context.Context, _ string) (io.ReadWriteCloser, er
 	go func() {
 		defer guest.Close()
 
-		if err := guestsecrets.Receive(guest, func(s guestsecrets.Set) guestsecrets.Answer {
+		// told and released are what the guest had been told and whether its hold released
+		// it, read as the exchange arrives.
+		state := func() (bool, bool) {
 			told := false
 
 			if f.vmm != nil {
@@ -68,6 +76,12 @@ func (f *fakeReceiver) dial(_ context.Context, _ string) (io.ReadWriteCloser, er
 				f.hold.mu.Unlock()
 			}
 
+			return told, released
+		}
+
+		if err := guestsecrets.Receive(guest, guestsecrets.Handlers{Set: func(s guestsecrets.Set) guestsecrets.Answer {
+			told, released := state()
+
 			f.mu.Lock()
 			defer f.mu.Unlock()
 
@@ -80,7 +94,22 @@ func (f *fakeReceiver) dial(_ context.Context, _ string) (io.ReadWriteCloser, er
 			}
 
 			return guestsecrets.Answer{Outcome: guestsecrets.Applied}
-		}); err != nil {
+		}, Home: func(doc []byte) guestsecrets.HomeAnswer {
+			told, released := state()
+
+			f.mu.Lock()
+			defer f.mu.Unlock()
+
+			f.homes = append(f.homes, slices.Clone(doc))
+			f.homeSignalled = append(f.homeSignalled, told)
+			f.homeReleased = append(f.homeReleased, released)
+
+			if f.homeAnswer != nil {
+				return f.homeAnswer(doc)
+			}
+
+			return guestsecrets.HomeAnswer{Outcome: guestsecrets.Mounted}
+		}}); err != nil {
 			return
 		}
 	}()
@@ -102,6 +131,16 @@ func secretsHarness(t *testing.T) (*harness, *fakeReceiver, func(spec provider.S
 	t.Helper()
 
 	h, _ := checkoutHarness(t)
+	r, launch := receiverOn(t, h)
+
+	return h, r, launch
+}
+
+// receiverOn gives h's guests the receiver it answers, and a launch that keeps the VMM it
+// started where the receiver can read it.
+func receiverOn(t *testing.T, h *harness) (*fakeReceiver, func(spec provider.Spec) (*provider.Instance, error)) {
+	t.Helper()
+
 	want := publishWorkspaceGolden(t, h)
 
 	var (
@@ -126,7 +165,7 @@ func secretsHarness(t *testing.T) (*harness, *fakeReceiver, func(spec provider.S
 		return h.p.LaunchWorkspace(t.Context(), spec, "gold-1", want)
 	}
 
-	return h, r, launch
+	return r, launch
 }
 
 func aSecretsSpec(t *testing.T) provider.Spec {

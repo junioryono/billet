@@ -40,9 +40,9 @@ import (
 // docs/reference/records/browser-sessions.md. It then destroys the session and finds it
 // gone.
 //
-// It skips wherever requireRealHost does, without BILLET_TEST_WORKSPACE_NETWORK, and
-// without BILLET_TEST_BROWSER_IMAGE=1, which says BILLET_TEST_GOLDEN_IMAGE carries the
-// engine and Chrome. BILLET_TEST_BROWSER_RUNS restores that many sessions one after
+// It skips wherever requireRealHost does, on a host where a workspace runs, without
+// BILLET_TEST_WORKSPACE_NETWORK, and without BILLET_TEST_BROWSER_IMAGE=1, which says
+// BILLET_TEST_GOLDEN_IMAGE carries the engine and Chrome. BILLET_TEST_BROWSER_RUNS restores that many sessions one after
 // another from the one golden (default 3), each timed.
 func TestRealFirecrackerRunsABrowserSession(t *testing.T) {
 	env := requireRealHost(t)
@@ -62,6 +62,9 @@ func TestRealFirecrackerRunsABrowserSession(t *testing.T) {
 			t.Fatalf("BILLET_TEST_BROWSER_RUNS=%q is not 1 to 10", raw)
 		}
 	}
+
+	// BEFORE THE HOST IS TOUCHED: a restore would make a running workspace's host rules again.
+	requireNoWorkspaces(t)
 
 	cfg := env.cfg
 	cfg.WorkspaceNetwork = pool
@@ -88,7 +91,7 @@ func TestRealFirecrackerRunsABrowserSession(t *testing.T) {
 			t.Errorf("remove the golden's system disk: %v", err)
 		}
 	})
-	t.Cleanup(func() { removeWorkspaceTables(t) })
+	keepWorkspaceTables(t)
 	t.Cleanup(func() {
 		if _, err := p.Destroy(context.WithoutCancel(t.Context()), builder); err != nil {
 			t.Errorf("cleanup the builder: %v", err)
@@ -173,7 +176,7 @@ func runRealBrowserSession(t *testing.T, p *Provider, env realHost, snapshot str
 
 	var started guestbrowser.Started
 
-	listening := realEngineCall(t, p, name, session, guestbrowser.ControlPort, func(conn net.Conn) error {
+	listening := realEngineCall(t, p, name, session, func(conn net.Conn) error {
 		var err error
 		started, err = guestbrowser.StartLearning(t.Context(), conn, chosen, nil, 0)
 
@@ -277,10 +280,13 @@ func runRealBrowserSession(t *testing.T, p *Provider, env realHost, snapshot str
 	}
 }
 
-// realEngineCall runs call on a connection to the session's engine on port, asking again
-// while nothing listens there, within two minutes, and answers when it first listened.
-func realEngineCall(t *testing.T, p *Provider, name, session string, port int, call func(net.Conn) error) time.Time {
+// realEngineCall runs call on a connection to the session's engine on its control port,
+// asking again while nothing listens there, within two minutes, and answers when it first
+// listened.
+func realEngineCall(t *testing.T, p *Provider, name, session string, call func(net.Conn) error) time.Time {
 	t.Helper()
+
+	port := guestbrowser.ControlPort
 
 	deadline := time.Now().Add(2 * time.Minute)
 

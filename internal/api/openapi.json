@@ -132,6 +132,115 @@
         ],
         "type": "object"
       },
+      "api.BrowserContextList": {
+        "additionalProperties": false,
+        "description": "BrowserContextList is the contexts a lookup found: none or one.",
+        "properties": {
+          "contexts": {
+            "items": {
+              "$ref": "#/components/schemas/api.BrowserContextResponse"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "contexts"
+        ],
+        "type": "object"
+      },
+      "api.BrowserContextResponse": {
+        "additionalProperties": false,
+        "description": "BrowserContextResponse is one context, never its contents.",
+        "properties": {
+          "chrome": {
+            "description": "Chrome is the Chrome build the browser that saved its READY version reported, the guest's word, which the control plane pins: no later save is on an older build.",
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "deleted_at": {
+            "description": "DeletedAt is when it was deleted, answered by its deletion alone.",
+            "type": "string"
+          },
+          "egress_pool": {
+            "type": "string"
+          },
+          "external_id": {
+            "type": "string"
+          },
+          "guest_report": {
+            "additionalProperties": {},
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "identity": {
+            "additionalProperties": {},
+            "description": "Identity is the identity its sessions run with; GuestReport is the guest's own fields its READY version's session reported: the guest's word.",
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "ready": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/api.BrowserContextVersionResponse"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Ready is its READY version, absent before one is saved."
+          },
+          "status": {
+            "description": "Status is empty (no version saved yet), ready, saving (a persisting session's save is in flight), failed (its newest save failed; any READY version is kept) or locked (a persisting session holds it).",
+            "type": "string"
+          },
+          "stealth": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "created_at",
+          "external_id",
+          "id",
+          "status",
+          "stealth"
+        ],
+        "type": "object"
+      },
+      "api.BrowserContextVersionResponse": {
+        "additionalProperties": false,
+        "description": "BrowserContextVersionResponse is a context's READY version: when it was saved and how large its profile is.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "saved_at": {
+            "type": "string"
+          },
+          "size_bytes": {
+            "description": "SizeBytes is its profile's size before it was sealed.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "saved_at",
+          "size_bytes"
+        ],
+        "type": "object"
+      },
       "api.BrowserSessionList": {
         "additionalProperties": false,
         "description": "BrowserSessionList is an application's sessions, newest first.",
@@ -156,7 +265,11 @@
         "description": "BrowserSessionResponse is one session.",
         "properties": {
           "cdp_url": {
-            "description": "CDPURL is the session's CDP endpoint, a WebSocket reached with one of the application's keys as a bearer token, while it runs.",
+            "description": "CDPURL is the session's CDP endpoint, a WebSocket reached with one of the application's keys as a bearer token, while it runs; for a session of a context, a key that carries browser:contexts.",
+            "type": "string"
+          },
+          "context_id": {
+            "description": "ContextID is the context it starts from, Persist whether it saves to it at its release, and FromVersion the context's version it starts from, chosen when it was recorded, empty for a fresh profile: its start restores it, and a start that cannot ends the session.",
             "type": "string"
           },
           "created_at": {
@@ -167,6 +280,9 @@
             "type": "string"
           },
           "expires_at": {
+            "type": "string"
+          },
+          "from_version": {
             "type": "string"
           },
           "guest_report": {
@@ -195,18 +311,25 @@
           "interactive": {
             "type": "boolean"
           },
+          "persist": {
+            "type": "boolean"
+          },
           "product": {
             "description": "Product is the browser's own report of itself, as Chrome/\u003cbuild\u003e.",
             "type": "string"
           },
           "release_reason": {
-            "description": "ReleaseReason is why its release was asked: explicit, idle_timeout, absolute_timeout, application_removed, failed_start or operator.",
+            "description": "ReleaseReason is why its release was asked: explicit, idle_timeout, absolute_timeout, application_removed, failed_start, operator, context_deleted (its context was deleted before its start restored it) or context_unavailable (its context's version is kept where this control plane cannot read it).",
             "type": "string"
           },
           "restore_ms": {
             "description": "RestoreMillis and StartMillis are its start's measured times.",
             "format": "int64",
             "type": "integer"
+          },
+          "save_lost": {
+            "description": "SaveLost says the session was released without the save it was to make, which ends its persisting: Persist is false from then on, and its context keeps the version it had. A persisting session that never started ends its persisting too, with no save to lose.",
+            "type": "boolean"
           },
           "start_ms": {
             "format": "int64",
@@ -267,6 +390,33 @@
         ],
         "type": "object"
       },
+      "api.CreateBrowserContextRequest": {
+        "additionalProperties": false,
+        "description": "CreateBrowserContextRequest asks for a context.",
+        "properties": {
+          "egress_pool": {
+            "description": "EgressPool is the egress the context prefers, recorded and not acted on yet.",
+            "type": "string"
+          },
+          "external_id": {
+            "description": "ExternalID is the application's own name for the context, one per standing context: 1 to 256 bytes of printable UTF-8, no leading or trailing space, and no U+FFFD (the character a decoder writes for a byte that is not UTF-8, so two malformed ids would be one).",
+            "type": "string"
+          },
+          "identity": {
+            "additionalProperties": {},
+            "description": "Identity is the browser's chosen fields its sessions run with, as a session's start takes them; absent is the control plane's default. The guest's own fields are learned at its first save and pinned with it.",
+            "type": "object"
+          },
+          "stealth": {
+            "description": "Stealth is refused: it is not offered.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "external_id"
+        ],
+        "type": "object"
+      },
       "api.DeclareSecretBody": {
         "additionalProperties": false,
         "description": "DeclareSecretBody declares one name a scope's workspaces receive, with no value.",
@@ -311,6 +461,10 @@
         "description": "ErrorBody is what was refused and why. Code is one word a program reads; Message is billet's own words for a person, and never quotes what a request, GitHub or a guest wrote.",
         "properties": {
           "code": {
+            "type": "string"
+          },
+          "context_id": {
+            "description": "ContextID names the context that has the external id a request answered 409 context_exists asked for. Absent otherwise.",
             "type": "string"
           },
           "message": {
@@ -465,6 +619,90 @@
           "usage",
           "vcpu",
           "workflow_ref"
+        ],
+        "type": "object"
+      },
+      "api.MintedLiveViewResponse": {
+        "additionalProperties": false,
+        "description": "MintedLiveViewResponse is a token minted: its record, and the token itself, answered this once; billet keeps only its hash.",
+        "properties": {
+          "created_at": {
+            "type": "string"
+          },
+          "expires_at": {
+            "description": "ExpiresAt is when the token stops opening views, to the nanosecond the ledger keeps.",
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "subprotocol": {
+            "type": "string"
+          },
+          "token": {
+            "type": "string"
+          },
+          "url": {
+            "description": "URL is the session's view, a WebSocket. The token goes in its subprotocols, never in the URL: offer Subprotocol and \"billet.token.\" followed by the token.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "created_at",
+          "expires_at",
+          "id",
+          "mode",
+          "session_id",
+          "subprotocol",
+          "token"
+        ],
+        "type": "object"
+      },
+      "api.RevokedLiveViewResponse": {
+        "additionalProperties": false,
+        "description": "RevokedLiveViewResponse is a token revoked: its record, and when it was revoked, its first revocation's on a repeat.",
+        "properties": {
+          "created_at": {
+            "type": "string"
+          },
+          "expires_at": {
+            "description": "ExpiresAt is when the token stops opening views, to the nanosecond the ledger keeps.",
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string"
+          },
+          "revoked_at": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "subprotocol": {
+            "type": "string"
+          },
+          "url": {
+            "description": "URL is the session's view, a WebSocket. The token goes in its subprotocols, never in the URL: offer Subprotocol and \"billet.token.\" followed by the token.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "created_at",
+          "expires_at",
+          "id",
+          "mode",
+          "revoked_at",
+          "session_id",
+          "subprotocol"
         ],
         "type": "object"
       },
@@ -722,7 +960,7 @@
         "description": "StartBrowserSessionRequest asks for a session.",
         "properties": {
           "context_id": {
-            "description": "ContextID and Persist start from, and keep, a context (#1023), which is not offered yet: either is refused 409 context_not_ready.",
+            "description": "ContextID starts the session from a context's READY version, with its identity, and Persist saves the session's profile to it at its release (#1023): one persisting session a context at a time, refused 409 context_locked while another holds it and 409 context_not_ready, with a Retry-After, while one's save is in flight. A session that does not persist starts from the READY version beside a writer. Persist names a context.",
             "type": "string"
           },
           "identity": {
@@ -747,6 +985,25 @@
             "type": "boolean"
           }
         },
+        "type": "object"
+      },
+      "api.StartLiveViewRequest": {
+        "additionalProperties": false,
+        "description": "StartLiveViewRequest asks for a live view's token.",
+        "properties": {
+          "mode": {
+            "description": "Mode is view (the session's frames alone) or input (its frames, and the pointer, keys and text of the viewer holding input).",
+            "type": "string"
+          },
+          "ttl_s": {
+            "description": "TTLSeconds is how long the token may open views for: zero is ten minutes, and it is at least 30 seconds and at most an hour. A view already open ends with the token's revocation, its key's, or the session's end, never with this.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "mode"
+        ],
         "type": "object"
       },
       "api.UsageSummary": {
@@ -798,6 +1055,10 @@
           },
           "name": {
             "description": "Name is a lowercase DNS label, unique among the owner's open workspaces.",
+            "type": "string"
+          },
+          "ref": {
+            "description": "Ref is the branch, tag or whole commit its checkout is cloned at (#1150); empty is the repository's default branch. A branch is checked out as a local branch tracking origin's, and a tag or a commit leaves HEAD detached.",
             "type": "string"
           },
           "repository": {
@@ -855,6 +1116,12 @@
             "description": "Branch is the branch a fork was given, and ForkedFrom the workspace it was forked from.",
             "type": "string"
           },
+          "clone": {
+            "type": "string"
+          },
+          "clone_refusal": {
+            "type": "string"
+          },
           "created_at": {
             "type": "string"
           },
@@ -887,6 +1154,10 @@
           },
           "recovery": {
             "description": "Recovery says why a workspace needs recovery, which only an operator gives it.",
+            "type": "string"
+          },
+          "ref": {
+            "description": "Ref is the ref its checkout was asked to be cloned at, empty for the repository's default branch; Clone is what became of that clone (pending, cloned or refused, empty when none was asked, as for a fork), and CloneRefusal why a refused one was, labelled where it is the guest's word (#1150).",
             "type": "string"
           },
           "removal_guarded": {
@@ -933,6 +1204,8 @@
         },
         "required": [
           "branch",
+          "clone",
+          "clone_refusal",
           "created_at",
           "destroyed_at",
           "forked_from",
@@ -943,6 +1216,7 @@
           "organisation",
           "owner",
           "recovery",
+          "ref",
           "removal_guarded",
           "removal_refusal",
           "repository",
@@ -3325,6 +3599,478 @@
         "summary": "The application whose key the request presented, its quotas, and that key"
       }
     },
+    "/api/v1/browser/contexts": {
+      "get": {
+        "operationId": "findBrowserContext",
+        "parameters": [
+          {
+            "description": "the application's own name for the context",
+            "in": "query",
+            "name": "external_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.BrowserContextList"
+                }
+              }
+            },
+            "description": "The application's browser context of an external id, if it has one"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not one this route understands"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request carries no authentication the control plane accepts"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not allowed"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "this control plane does not offer what was asked"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "who the caller is, what they may see, or what they asked for could not be read just now"
+          }
+        },
+        "security": [
+          {
+            "applicationKey": []
+          }
+        ],
+        "summary": "The application's browser context of an external id, if it has one"
+      },
+      "post": {
+        "operationId": "createBrowserContext",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/api.CreateBrowserContextRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.BrowserContextResponse"
+                }
+              }
+            },
+            "description": "Record a browser context for the application, keyed by its own external id"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not one this route understands"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request carries no authentication the control plane accepts"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not allowed"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "what was asked conflicts with where the thing it names is, or with what the control plane holds"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": ""
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "this control plane does not offer what was asked"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "who the caller is, what they may see, or what they asked for could not be read just now"
+          }
+        },
+        "security": [
+          {
+            "applicationKey": []
+          }
+        ],
+        "summary": "Record a browser context for the application, keyed by its own external id"
+      }
+    },
+    "/api/v1/browser/contexts/{id}": {
+      "delete": {
+        "operationId": "deleteBrowserContext",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.BrowserContextResponse"
+                }
+              }
+            },
+            "description": "Delete one of the application's browser contexts; its saved state is unreadable from then on"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not one this route understands"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request carries no authentication the control plane accepts"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not allowed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "nothing the caller may see is there"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "what was asked conflicts with where the thing it names is, or with what the control plane holds"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "this control plane does not offer what was asked"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "who the caller is, what they may see, or what they asked for could not be read just now"
+          }
+        },
+        "security": [
+          {
+            "applicationKey": []
+          }
+        ],
+        "summary": "Delete one of the application's browser contexts; its saved state is unreadable from then on"
+      },
+      "get": {
+        "operationId": "getBrowserContext",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.BrowserContextResponse"
+                }
+              }
+            },
+            "description": "One of the application's browser contexts"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not one this route understands"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request carries no authentication the control plane accepts"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not allowed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "nothing the caller may see is there"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "this control plane does not offer what was asked"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "who the caller is, what they may see, or what they asked for could not be read just now"
+          }
+        },
+        "security": [
+          {
+            "applicationKey": []
+          }
+        ],
+        "summary": "One of the application's browser contexts"
+      }
+    },
+    "/api/v1/browser/live-views/{id}": {
+      "delete": {
+        "operationId": "revokeLiveView",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.RevokedLiveViewResponse"
+                }
+              }
+            },
+            "description": "Revoke a live view's token; a view it opened ends"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not one this route understands"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request carries no authentication the control plane accepts"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not allowed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "nothing the caller may see is there"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "this control plane does not offer what was asked"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "who the caller is, what they may see, or what they asked for could not be read just now"
+          }
+        },
+        "security": [
+          {
+            "applicationKey": []
+          }
+        ],
+        "summary": "Revoke a live view's token; a view it opened ends"
+      }
+    },
     "/api/v1/browser/sessions": {
       "get": {
         "operationId": "listBrowserSessions",
@@ -3460,6 +4206,16 @@
               }
             },
             "description": "the request is not allowed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "nothing the caller may see is there"
           },
           "409": {
             "content": {
@@ -3601,6 +4357,119 @@
           }
         ],
         "summary": "One of the application's browser sessions"
+      }
+    },
+    "/api/v1/browser/sessions/{id}/live-view": {
+      "post": {
+        "operationId": "mintLiveView",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/api.StartLiveViewRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.MintedLiveViewResponse"
+                }
+              }
+            },
+            "description": "Mint a short-lived token that opens one of the application's browser sessions' live view"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not one this route understands"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request carries no authentication the control plane accepts"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not allowed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "nothing the caller may see is there"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "what was asked conflicts with where the thing it names is, or with what the control plane holds"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "this control plane does not offer what was asked"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "who the caller is, what they may see, or what they asked for could not be read just now"
+          }
+        },
+        "security": [
+          {
+            "applicationKey": []
+          }
+        ],
+        "summary": "Mint a short-lived token that opens one of the application's browser sessions' live view"
       }
     },
     "/api/v1/browser/sessions/{id}/release": {

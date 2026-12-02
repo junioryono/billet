@@ -277,6 +277,12 @@ type Workspace struct {
 	// SecretsRefusal is why its running VMM holds none of its secrets, empty when a set
 	// was applied or none was sent (migration 100, #1008).
 	SecretsRefusal SecretsRefusal
+	// Ref is the ref its owner asked its checkout be cloned at, empty for the
+	// repository's default branch; Clone is what became of that clone, and
+	// CloneRefusal why a refused one was (migration 106, #1150).
+	Ref          string
+	Clone        CloneState
+	CloneRefusal CloneRefusal
 	// RequestGuarded says a destroy request is its owner's removal without discard
 	// (migration 103, #1039): carried out only once its guest, every write to its
 	// checkout held, reports the checkout saved. It means something only beside
@@ -707,4 +713,133 @@ func bounded(s string) string {
 	}
 
 	return s[:limit] + "..."
+}
+
+// CloneState is what became of a workspace's clone of its repository (#1150). The zero
+// value is no clone asked: a fork, which copies its source's checkout, or a row from
+// before migration 106.
+type CloneState string
+
+const (
+	// ClonePending is a clone asked and not yet said to have ended, or one its guest
+	// could not be asked about: never a failed one.
+	ClonePending CloneState = "pending"
+	// CloneCloned is a checkout its guest says holds the repository at the ref.
+	CloneCloned CloneState = "cloned"
+	// CloneRefused is a clone that ended without the repository, for its CloneRefusal.
+	CloneRefused CloneState = "refused"
+)
+
+// CloneRefusal is why a workspace's clone was refused (#1150): a closed set, never
+// anything git or the guest wrote. The guest's own reasons are its word, and decide
+// nothing; HostPredates and GoldenPredates are its host's.
+type CloneRefusal string
+
+// The guest's reasons, guestclone's closed set, spelled here because this leaf imports
+// nothing of the guest's; a test on the controller's side holds the two equal.
+const (
+	// CloneRefNotFound is a ref the repository does not have.
+	CloneRefNotFound CloneRefusal = "ref_not_found"
+	// CloneUnreachable is a repository GitHub refused the guest, or one that does not
+	// exist, which GitHub answers alike.
+	CloneUnreachable CloneRefusal = "unreachable"
+	// CloneNetwork is a GitHub the guest could not reach.
+	CloneNetwork CloneRefusal = "network"
+	// CloneNotEmpty is a checkout that already held something.
+	CloneNotEmpty CloneRefusal = "not_empty"
+	// CloneInterrupted is a checkout holding an earlier clone that never finished.
+	CloneInterrupted CloneRefusal = "interrupted"
+	// CloneTimedOut is a clone that ran past its bound.
+	CloneTimedOut CloneRefusal = "timed_out"
+	// CloneFailed is a clone that ended any other way.
+	CloneFailed CloneRefusal = "failed"
+)
+
+// The host's reasons.
+const (
+	// CloneHostPredates is a workspace whose first VMM's host, or the process that
+	// started it, predates the clone, so none was asked.
+	CloneHostPredates CloneRefusal = "host_predates"
+	// CloneGoldenPredates is a workspace whose golden was built from an image whose guest
+	// clones nothing.
+	CloneGoldenPredates CloneRefusal = "golden_predates"
+	// CloneNoToken is a workspace started without a repository token, whose clone could
+	// not prove it fetched the repository the workspace was created for, so none was asked.
+	CloneNoToken CloneRefusal = "no_token"
+	// CloneNotAsked is a workspace whose running VMM was started without its clone asked
+	// for, by a process that asked none before it gave the guest its checkout.
+	CloneNotAsked CloneRefusal = "not_asked"
+)
+
+// Valid reports whether r is one of the reasons.
+func (r CloneRefusal) Valid() bool {
+	switch r {
+	case CloneRefNotFound, CloneUnreachable, CloneNetwork, CloneNotEmpty, CloneInterrupted, CloneTimedOut,
+		CloneFailed, CloneHostPredates, CloneGoldenPredates, CloneNoToken, CloneNotAsked:
+		return true
+	default:
+		return false
+	}
+}
+
+// DescribeClone is a workspace's checkout as its owner and an operator are shown it: the
+// clone pending or made, or refused, the refusal as Describe words it; "" when no clone
+// was asked.
+func DescribeClone(repository, ref string, state CloneState, refusal string) string {
+	at := repository + "@" + ref
+	if ref == "" {
+		at = repository + " at its default branch"
+	}
+
+	switch state {
+	case ClonePending:
+		return "cloning " + at + " (not yet said to have ended)"
+	case CloneCloned:
+		return "cloned " + at
+	case CloneRefused:
+		return refusal
+	}
+
+	return ""
+}
+
+// Describe is how a refused clone is shown to its owner and an operator, naming what to
+// clone by hand, or "" for none. A reason the guest gave is labelled as its own.
+func (r CloneRefusal) Describe(repository, ref, golden string) string {
+	at := repository
+	if ref != "" {
+		at += "@" + ref
+	}
+
+	const guest = "not cloned (the guest reports: "
+
+	switch r {
+	case CloneRefNotFound:
+		return guest + "the ref is not in the repository); clone " + at + " by hand once it is"
+	case CloneUnreachable:
+		return guest + "GitHub refused the repository, or it does not exist); see the repository token's " +
+			"state, and clone " + at + " by hand"
+	case CloneNetwork:
+		return guest + "GitHub could not be reached); clone " + at + " by hand"
+	case CloneNotEmpty:
+		return guest + "the checkout already held files); nothing in it was changed"
+	case CloneInterrupted:
+		return guest + "an earlier clone never finished); its partial clone is left in the checkout"
+	case CloneTimedOut:
+		return guest + "the clone ran past its time); clone " + at + " by hand"
+	case CloneFailed:
+		return guest + "the clone failed); clone " + at + " by hand"
+	case CloneHostPredates:
+		return "not cloned: its host's billet predates the clone; clone " + at + " by hand"
+	case CloneGoldenPredates:
+		return "not cloned: the golden " + golden + " predates the clone; rebuild it from a newer image, or clone " +
+			at + " by hand"
+	case CloneNoToken:
+		return "not cloned: it was started without a repository token, so nothing proved the repository is the " +
+			"one it was created for (see the repository token's state); clone " + at + " by hand"
+	case CloneNotAsked:
+		return "not cloned: its VMM was started without asking for the clone; clone " + at + " by hand"
+	}
+
+	return ""
 }

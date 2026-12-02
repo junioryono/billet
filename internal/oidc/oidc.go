@@ -179,6 +179,10 @@ func (i *Issuer) Name() string { return i.cfg.Issuer }
 // CanSignIn says the issuer was given a client to sign people in through.
 func (i *Issuer) CanSignIn() bool { return i.cfg.ClientID != "" }
 
+// Audience is the audience a bearer or an assertion of this issuer must hold
+// for the edge to take it.
+func (i *Issuer) Audience() string { return i.cfg.Audience }
+
 // IssuerOf is the iss a token claims, read without verifying anything, so the
 // edge can choose which configured issuer to ask. A token too large, or not
 // three base64url parts whose middle names an issuer, claims nothing.
@@ -197,14 +201,18 @@ func IssuerOf(raw string) (string, bool) {
 		return "", false
 	}
 
-	var claims struct {
-		Issuer string `json:"iss"`
+	// THE iss MEMBER BY ITS EXACT NAME, as the verifier reads it: a struct would take a
+	// later ISS for it, which names nothing the verifier would.
+	var claims map[string]json.RawMessage
+	if json.Unmarshal(payload, &claims) != nil {
+		return "", false
 	}
-	if json.Unmarshal(payload, &claims) != nil || claims.Issuer == "" {
+	var issuer string
+	if member, ok := claims["iss"]; !ok || json.Unmarshal(member, &issuer) != nil || issuer == "" {
 		return "", false
 	}
 
-	return claims.Issuer, true
+	return issuer, true
 }
 
 // Verify checks a token this issuer signed, at now: its signature under one of
@@ -325,6 +333,49 @@ func numericTime(v any) (time.Time, bool) {
 }
 
 // audienceHolds says aud, a string or a list of strings, names want.
+// AudienceOf says whether a JWT's aud holds want, read WITHOUT VERIFYING it, by the
+// rule Verify judges an audience by: what a guest should not be handed is what the
+// edge would take, whether or not its signature holds. The second answer, readable,
+// is false for a value that is no JWT, or one whose aud is absent or neither a string
+// nor a list, which the caller treats as could-not-tell.
+func AudienceOf(raw, want string) (bool, bool) {
+	if len(raw) > maxTokenBytes {
+		return false, false
+	}
+
+	parts := strings.Split(raw, ".")
+	if len(parts) != 3 {
+		return false, false
+	}
+
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return false, false
+	}
+
+	// ONLY THE aud MEMBER IS DECODED: a private claim the decoder cannot hold (a number
+	// past float64's range) says nothing of the audience.
+	var claims map[string]json.RawMessage
+	if json.Unmarshal(payload, &claims) != nil {
+		return false, false
+	}
+	member, ok := claims["aud"]
+	if !ok {
+		return false, false
+	}
+	var aud any
+	if json.Unmarshal(member, &aud) != nil {
+		return false, false
+	}
+
+	switch aud.(type) {
+	case string, []any:
+		return audienceHolds(aud, want), true
+	}
+
+	return false, false
+}
+
 func audienceHolds(aud any, want string) bool {
 	switch a := aud.(type) {
 	case string:

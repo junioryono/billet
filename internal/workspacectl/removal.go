@@ -53,8 +53,19 @@ func (c *Controller) removeSaved(ctx context.Context, ws workspace.Workspace) er
 		return refuse(workspace.RemovalUnread)
 	}
 
+	// THE HOME ITS NODE LETS GO OF, named as a destroy names it (#513): a removal answered
+	// stopped releases the compute too, and a node whose record of it was lost lets go of
+	// this. A hint, so a removal is never held for it: one that cannot be read goes without.
+	home, err := c.namedHome(ctx, cmp, target.Wire)
+	if err != nil {
+		c.log.Warn("a removal goes without naming its home, which could not be read", "compute", cmp.ID,
+			"error", err)
+
+		home = nil
+	}
+
 	res, _, err := c.Ask(ctx, cmp.Node, nodeapi.CommandWorkspaceDestroySaved,
-		nodeapi.WorkspaceCommand{Compute: cmp.ID, Provider: cmp.Provider, Workspace: ws.ID},
+		nodeapi.WorkspaceCommand{Compute: cmp.ID, Provider: cmp.Provider, Workspace: ws.ID, Home: home},
 		nodeplane.WorkspaceDispatch{Provider: cmp.Provider, MinWire: nodeapi.VersionWorkspaceCheckout})
 	if err != nil {
 		return err

@@ -19,6 +19,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **The template drifts from what it downloads, and each drift is carried as a difference until the pin moves.**
 - **The nspawn driver proves what it stops, three ways, before the workspace is touched.**
 - **The published image leaves out what billet may not redistribute, and carries what completes it (#584).**
+- **The coding agents a workspace runs are components billet's own completer installs, from their vendors' releases at a pinned version and sha256, and every image offers them (#1151).**
 - **The build runs on a fleet tier, not a hosted runner.**
 - **The build legs check out the release the stable channel names, never `main`.**
 - **The agent trusts a registry mirror's authority for that mirror alone (#543).**

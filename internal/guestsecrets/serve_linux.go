@@ -46,7 +46,7 @@ func Listen() (*os.File, error) {
 
 // Serve answers every connection from the host on listener, one at a time, each one
 // exchange (Receive), until ctx ends. A connection from anywhere else is closed unread.
-func Serve(ctx context.Context, listener *os.File, apply func(Set) Answer, log *slog.Logger) error {
+func Serve(ctx context.Context, listener *os.File, h Handlers, log *slog.Logger) error {
 	defer listener.Close()
 
 	fd := int(listener.Fd())
@@ -93,7 +93,7 @@ func Serve(ctx context.Context, listener *os.File, apply func(Set) Answer, log *
 		}
 
 		stream := os.NewFile(uintptr(conn), "vsock-secrets-connection")
-		if err := exchange(stream, apply); err != nil {
+		if err := exchange(stream, h); err != nil {
 			log.Info("an exchange at the receiver ended early", "error", err)
 		}
 	}
@@ -102,14 +102,14 @@ func Serve(ctx context.Context, listener *os.File, apply func(Set) Answer, log *
 }
 
 // exchange answers one connection, bounded.
-func exchange(stream *os.File, apply func(Set) Answer) error {
+func exchange(stream *os.File, h Handlers) error {
 	defer stream.Close()
 
 	if err := stream.SetDeadline(time.Now().Add(ExchangeBound)); err != nil {
 		return fmt.Errorf("bound the exchange: %w", err)
 	}
 
-	return Receive(stream, apply)
+	return Receive(stream, h)
 }
 
 // fromHost reports whether a connection's peer is the host.

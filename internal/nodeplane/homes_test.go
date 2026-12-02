@@ -174,8 +174,10 @@ func TestHomeFieldsOnTheWrongCommandAreRefusedUnqueued(t *testing.T) {
 	named := &nodeapi.HomeDelivery{Backend: config.HomesEFS, Owner: nodeapi.HomeOwner{Org: 42, User: 7},
 		EFS: &nodeapi.EFSHomeDelivery{FileSystem: "fs-0123456789abcdef0", AccessPoint: "fsap-0123456789abcdef0"}}
 
-	if why := refusedHomeFields(nodeapi.CommandWorkspaceDestroy, nodeapi.WorkspaceCommand{Home: named}); why != "" {
-		t.Fatalf("a destroy naming a home without a credential was refused: %s", why)
+	for _, kind := range []nodeapi.CommandKind{nodeapi.CommandWorkspaceDestroy, nodeapi.CommandWorkspaceDestroySaved} {
+		if why := refusedHomeFields(kind, nodeapi.WorkspaceCommand{Home: named}); why != "" {
+			t.Fatalf("a %s naming a home without a credential was refused: %s", kind, why)
+		}
 	}
 
 	withKeys := *aHomeDeliver().Deliveries[0].Home

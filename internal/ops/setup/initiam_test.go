@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/config"
 )
 
@@ -940,5 +941,218 @@ node:
 
 	if !strings.Contains(err.Error(), "sqs.cn-north-1.amazonaws.com.cn,") {
 		t.Errorf("the refusal does not name the host cn-north-1's partition serves: %v", err)
+	}
+}
+
+// OWNERS' HOMES ON EFS ARE GRANTED WHERE THE CONFIG NAMES THEM (#1176, #1177): the file
+// system, in the client role's account, and the one client role; a cephfs deployment's
+// homes need no grant, and a role naming no account is refused.
+func TestInitIAMGrantsTheHomesFileSystem(t *testing.T) {
+	path := plainEC2NodeConfig(t)
+
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+
+	efs := &config.EFSHomesConfig{Region: "us-west-2", FileSystemID: "fs-0123456789abcdef0",
+		ClientRoleARN: "arn:aws:iam::123456789012:role/billet-homes-client"}
+	cfg.Server = &config.ServerConfig{Workspaces: &config.WorkspacesConfig{
+		Homes: &config.HomesConfig{Backend: config.HomesEFS, EFS: efs}}}
+
+	in, err := iamInputsFromConfig(cfg, false, "", "", "")
+	if err != nil {
+		t.Fatalf("inputs: %v", err)
+	}
+
+	if in.Homes == nil ||
+		in.Homes.FileSystemARN != "arn:aws:elasticfilesystem:us-west-2:123456789012:file-system/fs-0123456789abcdef0" ||
+		in.Homes.ClientRoleARN != efs.ClientRoleARN {
+		t.Errorf("the homes' grant is %+v", in.Homes)
+	}
+
+	efs.ClientRoleARN = "billet-homes-client"
+	if _, err := iamInputsFromConfig(cfg, false, "", "", ""); err == nil || !strings.Contains(err.Error(), "names no account") {
+		t.Errorf("a role naming no account: %v, want a refusal", err)
+	}
+
+	cfg.Server.Workspaces.Homes = &config.HomesConfig{Backend: config.HomesCephFS}
+
+	if in, err := iamInputsFromConfig(cfg, false, "", "", ""); err != nil || in.Homes != nil {
+		t.Errorf("a cephfs deployment's homes = %+v, %v; want no grant", in.Homes, err)
+	}
+}
+
+// --homes-client PRINTS THE CLIENT ROLE'S POLICY ALONE: mounting and writing the homes
+// file system only through an access point of its account. It takes no other flag, and
+// a deployment whose homes are not on EFS has no client role.
+func TestInitIAMPrintsTheHomesClientsPolicy(t *testing.T) {
+	cfg := &config.Config{Server: &config.ServerConfig{Workspaces: &config.WorkspacesConfig{
+		Homes: &config.HomesConfig{Backend: config.HomesEFS, EFS: &config.EFSHomesConfig{Region: "us-west-2",
+			FileSystemID: "fs-0123456789abcdef0", ClientRoleARN: "arn:aws:iam::123456789012:role/billet-homes-client"}},
+	}}}
+
+	var out strings.Builder
+
+	if err := printHomesClientIAM(cli.Env{Stdout: &out}, cfg); err != nil {
+		t.Fatalf("printHomesClientIAM: %v", err)
+	}
+
+	for _, want := range []string{`"elasticfilesystem:ClientMount"`, `"elasticfilesystem:ClientWrite"`,
+		`"arn:aws:elasticfilesystem:us-west-2:123456789012:file-system/fs-0123456789abcdef0"`,
+		`"elasticfilesystem:AccessPointArn": "arn:aws:elasticfilesystem:us-west-2:123456789012:access-point/*"`} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("the client policy lacks %s:\n%s", want, out.String())
+		}
+	}
+
+	path := plainEC2NodeConfig(t)
+
+	if err := Init(t.Context(), processEnv(), []string{"iam", "--config", path, "--homes-client"}); err == nil ||
+		!strings.Contains(err.Error(), "needs server.workspaces.homes on efs") {
+		t.Errorf("--homes-client without EFS homes = %v, want a refusal", err)
+	}
+
+	if err := Init(t.Context(), processEnv(), []string{"iam", "--config", path, "--homes-client", "--builder"}); err == nil ||
+		!strings.Contains(err.Error(), "takes no other flag") {
+		t.Errorf("--homes-client beside --builder = %v, want a refusal", err)
+	}
+}
+
+// --control-plane-homes PRINTS A CONTROLLER'S HOMES GRANT ALONE, from a config with no
+// node: block: a standalone controller has no node policy to carry it.
+func TestInitIAMPrintsAStandaloneControllersHomesGrant(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "billet.yaml")
+	body := `github:
+  org: acme
+  app_id: 1
+  installation_id: 2
+  private_key_path: /tmp/key.pem
+server:
+  state_dir: ` + t.TempDir() + `
+  max_vcpu: 4
+  max_memory: 8GiB
+  listen: 10.77.0.10:7717
+  workspaces:
+    golden_images: [img]
+    network:
+      egress:
+        allow: []
+    homes:
+      backend: efs
+      efs:
+        region: us-west-2
+        file_system_id: fs-0123456789abcdef0
+        client_role_arn: arn:aws:iam::123456789012:role/billet-homes-client
+`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := config.Load(path); err != nil {
+		t.Fatalf("the server-only fixture does not load: %v", err)
+	}
+
+	out := capture(t, func() {
+		if err := Init(t.Context(), processEnv(), []string{"iam", "--config", path, "--control-plane-homes"}); err != nil {
+			t.Fatalf("init iam --control-plane-homes: %v", err)
+		}
+	})
+
+	for _, want := range []string{`"BilletHomesAccessPoints"`, `"BilletHomesTagOnCreate"`, `"BilletHomesMint"`,
+		`"arn:aws:iam::123456789012:role/billet-homes-client"`} {
+		if !strings.Contains(out, want) {
+			t.Errorf("the grant lacks %s:\n%s", want, out)
+		}
+	}
+
+	if strings.Contains(out, "ec2:") {
+		t.Errorf("a controller's homes grant carries compute:\n%s", out)
+	}
+
+	if err := Init(t.Context(), processEnv(), []string{"iam", "--config", path, "--control-plane-homes",
+		"--homes-client"}); err == nil || !strings.Contains(err.Error(), "takes no other flag") {
+		t.Errorf("--control-plane-homes beside --homes-client = %v, want a refusal", err)
+	}
+}
+
+// THE CONTROLLER'S HOMES GRANT, AS printControlPlaneHomesIAM RENDERS IT FROM A CONFIG VALUE.
+func TestPrintControlPlaneHomesIAMIsTheHomesGrantAlone(t *testing.T) {
+	cfg := &config.Config{Server: &config.ServerConfig{Workspaces: &config.WorkspacesConfig{
+		Homes: &config.HomesConfig{Backend: config.HomesEFS, EFS: &config.EFSHomesConfig{Region: "us-west-2",
+			FileSystemID: "fs-0123456789abcdef0", ClientRoleARN: "arn:aws:iam::123456789012:role/billet-homes-client"}},
+	}}}
+
+	var out strings.Builder
+
+	if err := printControlPlaneHomesIAM(cli.Env{Stdout: &out}, cfg); err != nil {
+		t.Fatalf("printControlPlaneHomesIAM: %v", err)
+	}
+
+	if !strings.Contains(out.String(), `"arn:aws:elasticfilesystem:us-west-2:123456789012:file-system/fs-0123456789abcdef0"`) ||
+		strings.Contains(out.String(), "ec2:") {
+		t.Errorf("the controller's homes grant is:\n%s", out.String())
+	}
+
+	cfg.Server.Workspaces.Homes = &config.HomesConfig{Backend: config.HomesCephFS}
+	if err := printControlPlaneHomesIAM(cli.Env{Stdout: &out}, cfg); err == nil {
+		t.Error("a cephfs deployment printed a homes grant")
+	}
+}
+
+// --without-homes LEAVES THE HOMES GRANT OUT OF THE NODE POLICY, for a fleet whose
+// Terraform attaches it as a managed policy: the inline policy then carries none of it.
+func TestInitIAMWithoutHomesLeavesTheGrantOut(t *testing.T) {
+	path := plainEC2NodeConfig(t)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	withHomes := string(raw) + `server:
+  state_dir: ` + t.TempDir() + `
+  max_vcpu: 4
+  max_memory: 8GiB
+  listen: 127.0.0.1:7717
+  workspaces:
+    golden_images: [img]
+    network:
+      egress:
+        allow: []
+    homes:
+      backend: efs
+      efs:
+        region: us-west-2
+        file_system_id: fs-0123456789abcdef0
+        client_role_arn: arn:aws:iam::123456789012:role/billet-homes-client
+github:
+  org: acme
+  app_id: 1
+  installation_id: 2
+  private_key_path: /tmp/key.pem
+`
+	if err := os.WriteFile(path, []byte(withHomes), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := config.Load(path); err != nil {
+		t.Fatalf("the fixture does not load: %v", err)
+	}
+
+	run := func(extra ...string) string {
+		return capture(t, func() {
+			if err := Init(t.Context(), processEnv(), append([]string{"iam", "--config", path, "--account-wide"},
+				extra...)); err != nil {
+				t.Fatalf("init iam %v: %v", extra, err)
+			}
+		})
+	}
+
+	if !strings.Contains(run(), "BilletHomesAccessPoints") {
+		t.Fatal("the node policy carries no homes grant to leave out, so the check below proves nothing")
+	}
+
+	if out := run("--without-homes"); strings.Contains(out, "BilletHomes") {
+		t.Errorf("--without-homes left the homes grant in:\n%s", out)
 	}
 }

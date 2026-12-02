@@ -45,9 +45,10 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **A frame to a link-local MAC never reaches the bridge's prerouting hook, so no rule there sees it.**
 - **Replacing a drive writes its device back before the VMM answers, so a detach flushes first.**
 - **A workspace's checkout replaces cache slot 0 after the restore, and the guest is told only once the slot holds it.**
-- **A running guest's model credential is replaced by a merge into its metadata, given only to the VMM that is the jail's (#513).**
+- **A workspace's home is pushed to its guest's root receiver, which mounts it, only once its fork is recorded proved unique and released and before `checkout-bytes` (#513).**
 - **A running guest's repository token is replaced through the same merge (#512).**
 - **A running workspace's secrets are pushed over vsock to the receiver its hold started, before `checkout-bytes`, and never through a relayed stream (#1008).**
+- **A create's clone is asked in the guest's metadata before its checkout is marked, of the repository the jail recorded, and what became of it is read from the guest's own service, never relayed (#1150).**
 - **A workspace's repository token is merged only after its fork is recorded proved unique and released, and before its guest is told its checkout (#1001).**
 - **A browser session is a workspace's restore without a workspace's data (#1022, `browserhost.go`).**
 - **A workspace's removal without discard freezes its checkout through its guest, pauses the VMM while the freeze is proved held, and only then stops it, or resumes it (#1039, `checkout.go`).**

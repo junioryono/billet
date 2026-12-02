@@ -211,6 +211,9 @@ type Provider struct {
 	// checkoutStopWithin bounds a removal's signal after its freeze was asked
 	// (guestcheckout.StopWithin); a test shortens it.
 	checkoutStopWithin time.Duration
+	// cloneDialer reaches a guest's clone status service for a test, past its
+	// handshake; nil is the guest's own vsock (cloneConn).
+	cloneDialer func(ctx context.Context, instance string) (io.ReadWriteCloser, error)
 	// holdBound, proveBound and releaseBound bound waiting for a guest at its hold
 	// (holdTimeout, proveTimeout, releaseTimeout); a test shortens them.
 	holdBound, proveBound, releaseBound time.Duration
@@ -1639,6 +1642,29 @@ func metadata(spec provider.Spec) (map[string]any, error) {
 			// each is merged once the fork is recorded proved and released. The agent
 			// refuses a kind it does not receive; "[]" delivers nothing.
 			"deliveries": spec.Workspace.Deliveries.KindsDocument(),
+		}
+
+		// THE AGENT'S START (#1151): the name its Remote Control session is titled, and the
+		// conversation it resumes, or none for a new one. Optional keys: an image older than
+		// this reads neither and starts no agent; and a guest given no name starts none.
+		if spec.Workspace.Name != "" {
+			billet["workspace-name"] = spec.Workspace.Name
+		}
+
+		if spec.Workspace.AgentConversation != "" {
+			billet["agent-conversation"] = spec.Workspace.AgentConversation
+
+			if spec.Workspace.AgentResume {
+				billet["agent-resume"] = "1"
+			}
+		}
+
+		// A HOME COMES, BY ITS KIND ALONE (#513): its key reaches the guest only by its
+		// receiver, once the fork is proved unique, and this tells the guest's agent to
+		// start the coding agent only once that home is mounted. An optional key: an image
+		// older than this never receives a home either, which its node refuses the start of.
+		if h := spec.Workspace.Deliveries.Home; h != nil {
+			billet[homeMetadataKey] = h.Kind
 		}
 
 		// EACH PREVIEW'S URL (#511), which the guest writes where its application can read
