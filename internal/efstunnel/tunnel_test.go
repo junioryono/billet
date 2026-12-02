@@ -32,12 +32,22 @@ type mountTarget struct {
 	ln    net.Listener
 	roots *x509.CertPool
 	ctx   context.Context
+	// answer, when set, answers each connection once its handshake is done, in place of
+	// the echo.
+	answer func(c net.Conn)
 
 	mu   sync.Mutex
 	seen []clientAuth
 }
 
 func newMountTarget(t *testing.T, name string) *mountTarget {
+	t.Helper()
+
+	return newMountTargetAnswering(t, name, nil)
+}
+
+// newMountTargetAnswering is a mount target that answers each connection with answer.
+func newMountTargetAnswering(t *testing.T, name string, answer func(c net.Conn)) *mountTarget {
 	t.Helper()
 
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -72,7 +82,7 @@ func newMountTarget(t *testing.T, name string) *mountTarget {
 		t.Fatal(err)
 	}
 
-	m := &mountTarget{ln: ln, roots: roots, ctx: t.Context()}
+	m := &mountTarget{ln: ln, roots: roots, ctx: t.Context(), answer: answer}
 
 	go m.serve()
 
@@ -113,6 +123,12 @@ func (m *mountTarget) serve() {
 						m.mu.Unlock()
 					}
 				}
+			}
+
+			if m.answer != nil {
+				m.answer(c)
+
+				return
 			}
 
 			// EVERY LINE ANSWERED UNTIL THE PEER ENDS THE CONNECTION, as a mount target holds

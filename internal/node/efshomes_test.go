@@ -42,12 +42,35 @@ type efsTestHomes struct {
 	// commit, the made tunnel's among them.
 	released  []string
 	commitErr error
+	// probed are the homes a probe was asked with, and probeAnswer what it answers.
+	probed      []agentauth.EFSHome
+	probeAnswer []nodeapi.HomeProbeTarget
 	// noTunnel answers a home with no tunnel; renewErr fails every renewal.
 	noTunnel bool
 	renewErr error
 }
 
 func (h *efsTestHomes) Where(context.Context) (string, error) { return efsWhere, nil }
+
+// Probe answers each mount target the home names with probeOutcome, or every target
+// reached; probeAnswer, when set, answers in its place.
+func (h *efsTestHomes) Probe(_ context.Context, home agentauth.EFSHome) ([]nodeapi.HomeProbeTarget, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	h.probed = append(h.probed, home)
+
+	if h.probeAnswer != nil {
+		return h.probeAnswer, nil
+	}
+
+	out := make([]nodeapi.HomeProbeTarget, 0, len(home.MountTargets))
+	for _, t := range home.MountTargets {
+		out = append(out, nodeapi.HomeProbeTarget{Target: t.String(), Outcome: nodeapi.ProbeReached})
+	}
+
+	return out, nil
+}
 
 func (h *efsTestHomes) answer(compute string) HomeAttachment {
 	if h.tunnels == nil {

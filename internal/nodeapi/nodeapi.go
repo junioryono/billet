@@ -187,7 +187,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 72
+	Version = 73
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -966,6 +966,18 @@ const (
 	// VersionWorkspaceSuspends always meant. The view, release and fork commands keep
 	// VersionWorkspaceSuspends as their floor. MinVersion does not move.
 	VersionWorkspaceForks = 72
+
+	// VersionHomesProbe is the version from which the plane asks a node that attaches EFS
+	// homes to prove its tunnel reaches every mount target (CommandHomesProbe, #1184):
+	// the command carries billet's own check access point's mount-only credential
+	// (WorkspaceCommand.HomeProbe), and the answer each target's outcome from a closed set
+	// (WorkspaceResult.Probes).
+	//
+	// REFUSED, NEVER SENT BELOW IT: an older node does not know the kind, and the plane
+	// asks only a node at this version, so an older one's tunnel is could-not-tell. Only
+	// this command answers Probes, which an older plane, never sending it, never decodes.
+	// MinVersion does not move.
+	VersionHomesProbe = 73
 )
 
 // Range is the span of wire versions a build speaks, inclusive at both ends.

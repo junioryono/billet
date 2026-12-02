@@ -1,0 +1,14 @@
+StreamOpen.kind string
+StreamOpen.lease tag omitempty
+StreamOpen.lease string
+StreamOpen.compute tag omitempty
+StreamOpen.compute string
+StreamOpen.port tag omitempty
+StreamOpen.port uint16
+StreamOpen.session tag omitempty
+StreamOpen.session string
+StreamOpen.profile tag omitempty
+StreamOpen.profile pointer
+StreamOpen.profile.direction string
+StreamOpen.profile.size int64
+StreamOpen.profile.digest string
