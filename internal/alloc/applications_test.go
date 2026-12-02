@@ -736,8 +736,12 @@ func TestAPageContinuesPastAnApplicationRemovedSince(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// THE WHOLE NEXT PAGE: the standing one after the cursor, then the application
+	// removed since among the removed ones. A live listing lists it twice, which a
+	// reader counting applications answers by their ids; it never skips one.
 	next := mustRead[[]Application](t)(a.ApplicationsAfter(ctx, &at, 2))
-	if len(next) < 1 || !next[0].RemovedAt.IsZero() {
-		t.Errorf("the page after an application removed since read %+v; want the standing one after it first", next)
+	if len(next) != 2 || !next[0].RemovedAt.IsZero() || next[1].ID != first[1].ID || next[1].RemovedAt.IsZero() {
+		t.Errorf("the page after an application removed since read %+v; want the standing one after it, then "+
+			"the removed one", next)
 	}
 }

@@ -5,9 +5,11 @@ package fleetops
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/junioryono/billet/internal/cli"
@@ -33,8 +35,18 @@ func TestAKeysCreationSurvivesAClosedStream(t *testing.T) {
 		// disposition it ends there, and only an ignored one, inherited across exec,
 		// lets it say it lived.
 		cli.ReportBrokenPipes()
-		out, _ := exec.CommandContext(t.Context(), "/bin/sh", "-c", "kill -PIPE $$; echo lived").Output() //nolint:errcheck // the output is the answer
-		_, _ = os.Stdout.Write(out)
+		out, err := exec.CommandContext(t.Context(), "/bin/sh", "-c", "kill -PIPE $$; echo lived").Output()
+		// THE SHELL'S OWN END, said in one word: only its death by SIGPIPE is the
+		// default disposition, never a shell that failed to start or died otherwise.
+		status, signaled := pipeDeath(err)
+		switch {
+		case signaled:
+			_, _ = os.Stdout.WriteString("died of SIGPIPE")
+		case len(out) > 0:
+			_, _ = os.Stdout.Write(out)
+		default:
+			_, _ = os.Stdout.WriteString("ended otherwise: " + status)
+		}
 		os.Exit(0)
 	}
 	if cfg := os.Getenv(keysCreateChild); cfg != "" {
@@ -96,7 +108,20 @@ func TestAKeysCreationSurvivesAClosedStream(t *testing.T) {
 	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestAKeysCreationSurvivesAClosedStream$")
 	cmd.Env = append(os.Environ(), signalChild+"=1")
 	out, err := cmd.Output()
-	if err != nil || strings.Contains(string(out), "lived") {
-		t.Errorf("a shell started after ReportBrokenPipes said %q, %v; it inherited an ignored SIGPIPE", out, err)
+	if err != nil || string(out) != "died of SIGPIPE" {
+		t.Errorf("a shell started after ReportBrokenPipes: %q, %v; want it to die of SIGPIPE, as one that did not "+
+			"inherit an ignored SIGPIPE does", out, err)
 	}
+}
+
+// pipeDeath says a process's end was death by SIGPIPE, and how it ended
+// otherwise.
+func pipeDeath(err error) (string, bool) {
+	exit, ok := errors.AsType[*exec.ExitError](err)
+	if !ok {
+		return fmt.Sprint(err), false
+	}
+	ws, ok := exit.Sys().(syscall.WaitStatus)
+
+	return exit.String(), ok && ws.Signaled() && ws.Signal() == syscall.SIGPIPE
 }

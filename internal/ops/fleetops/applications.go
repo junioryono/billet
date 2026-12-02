@@ -24,10 +24,13 @@ import (
 
 // The bounds of what `billet applications` lists.
 const (
-	applicationsListed = 1000
-	keysListed         = 200
-	eventsShown        = 20
+	keysListed  = 200
+	eventsShown = 20
 )
+
+// applicationsListed is a page of `billet applications list`; a variable only so
+// a sequential test can fill a page without a thousand applications.
+var applicationsListed = 1000
 
 // maxKeyExpiry bounds a key's --expires-in.
 const maxKeyExpiry = 5 * 365 * 24 * time.Hour
@@ -281,7 +284,9 @@ func cmdApplicationsList(ctx context.Context, env cli.Env, args []string) error 
 	// cursor that page printed, never looked up again: an application removed since
 	// would otherwise move the place, and the standing ones after it be skipped.
 	var cursor *alloc.ApplicationCursor
-	if *after != "" {
+	afterGiven := false
+	fs.Visit(func(f *flag.Flag) { afterGiven = afterGiven || f.Name == "after" })
+	if afterGiven {
 		at, err := parseApplicationCursor(*after)
 		if err != nil {
 			return err

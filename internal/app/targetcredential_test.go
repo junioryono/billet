@@ -73,6 +73,10 @@ func inspectChoice(n ast.Node, fset *token.FileSet, chooses map[string]bool, fou
 		if chooses[e.Sel.Name] {
 			*found = append(*found, fset.Position(e.Pos()).String()+" refers to "+e.Sel.Name)
 		}
+		// THE RECEIVER TOO, as github.NewAppKeyTokens(...).InstallationToken(ctx)
+		// names one inside a selector of something else; the selected name is
+		// judged above and not again as a bare identifier.
+		ast.Inspect(e.X, func(n ast.Node) bool { return inspectChoice(n, fset, chooses, found) })
 
 		return false
 	case *ast.Ident:

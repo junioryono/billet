@@ -283,13 +283,8 @@ func TestTheApplicationsRouteOffersOnlyAnApplicationsKey(t *testing.T) {
 	}
 	// A PERSON'S ROUTES ARE OFFERED A PERSON'S CREDENTIALS ALONE: the document's
 	// alternatives are the session and the person's bearer, never a key.
-	var root []string
-	for _, alt := range doc.Security {
-		for name := range alt {
-			root = append(root, name)
-		}
-	}
-	if strings.Join(root, " ") != "session bearer" {
-		t.Errorf("the document offers %v; want the session, then the person's bearer", root)
+	if got, err := json.Marshal(doc.Security); err != nil || string(got) != `[{"session":[]},{"bearer":[]}]` {
+		t.Errorf("the document offers %s, %v; want the session, then the person's bearer, and nothing anonymous",
+			got, err)
 	}
 }

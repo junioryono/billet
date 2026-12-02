@@ -74,6 +74,9 @@ func TestLiveOwnerProofOfARepositoryTarget(t *testing.T) {
 	}
 
 	status, body := ownerProofGet(ctx, t, "/installation/repositories?per_page=100", tok.Bearer())
+	if status != http.StatusOK {
+		t.Fatalf("GET /installation/repositories under the narrowed token answered %d", status)
+	}
 	var page struct {
 		TotalCount   int `json:"total_count"`
 		Repositories []struct {
@@ -143,9 +146,14 @@ func ownerProofGet(ctx context.Context, t *testing.T, path, bearer string) (int,
 	}
 	req.Header.Set("Authorization", "Bearer "+bearer)
 	req.Header.Set("Accept", "application/vnd.github+json")
-	resp, err := http.DefaultClient.Do(req)
+	// NO REDIRECT IS FOLLOWED, as the owner proof follows none: an answer is the
+	// endpoint's own.
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	resp, err := client.Do(req)
 	if err != nil {
-		t.Fatalf("GET %s: %v", path, err)
+		t.Fatalf("GET %s could not be made", path)
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))

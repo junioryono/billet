@@ -494,4 +494,60 @@ func TestAListContinuesAtAPagesCursor(t *testing.T) {
 	if !strings.Contains(end, "No more applications follow") {
 		t.Errorf("a page past the last printed %q", end)
 	}
+	if err := appsErr(t, cfg, "", "list", "--after", ""); err == nil {
+		t.Error("an empty --after was taken for the first page")
+	}
+}
+
+// A FULL PAGE PRINTS THE CURSOR ITS NEXT BEGINS AT, and that very cursor lists
+// the rest: on stdout in text, on stderr with --json.
+func TestAFullPagesPrintedCursorListsTheRest(t *testing.T) {
+	prev := applicationsListed
+	applicationsListed = 2
+	t.Cleanup(func() { applicationsListed = prev })
+
+	cfg := writeJobsConfig(t, t.TempDir())
+	for _, name := range []string{"first", "second", "third"} {
+		apps(t, cfg, "", "create", "--name", name, "--owner", "acme")
+	}
+	// THE NEWEST FIRST: third, second, then first after the cursor.
+	third := ledgerOfName(t, cfg, "third")
+	first := ledgerOfName(t, cfg, "first")
+
+	for _, asJSON := range []bool{false, true} {
+		args := []string{"list"}
+		if asJSON {
+			args = append(args, "--json")
+		}
+		out, errs := apps(t, cfg, "", args...)
+		said := out
+		if asJSON {
+			said = errs
+		}
+		_, after, ok := strings.Cut(said, "--after ")
+		cursor := strings.TrimRight(strings.Fields(after + " ")[0], ")")
+		if !ok || !strings.HasPrefix(cursor, "standing.") || !strings.Contains(out, third) {
+			t.Fatalf("json %t: a full page printed %q / %q; want its cursor", asJSON, out, errs)
+		}
+
+		next, _ := apps(t, cfg, "", "list", "--json", "--after", cursor)
+		var rest []struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal([]byte(next), &rest); err != nil || len(rest) != 1 || rest[0].ID != first {
+			t.Errorf("json %t: the printed cursor listed %q, %v; want %s alone", asJSON, next, err, first)
+		}
+	}
+}
+
+// ledgerOfName is the id of the standing application named name.
+func ledgerOfName(t *testing.T, cfg, name string) string {
+	t.Helper()
+
+	ap, err := ledgerOf(t, cfg).ApplicationNamed(t.Context(), name)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return ap.ID
 }
