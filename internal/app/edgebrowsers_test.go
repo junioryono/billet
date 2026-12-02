@@ -446,6 +446,12 @@ func TestALateRunningReadRenewsNothing(t *testing.T) {
 
 		l.edit(func(l *cdpLedgerFake) { l.hang = nil })
 		close(hang)
+		synctest.Wait()
+
+		// NOT ENDED BY IT EITHER: a late running is no word at all.
+		if st.Life.Err() != nil {
+			t.Fatal("a read that answered running late ended a stream still running")
+		}
 
 		// EVERY LATER READ FAILS, so only that late answer could have renewed it.
 		l.edit(func(l *cdpLedgerFake) { l.unread = true })
@@ -455,6 +461,40 @@ func TestALateRunningReadRenewsNothing(t *testing.T) {
 
 		if st.Life.Err() == nil {
 			t.Error("a read that answered running past its bound renewed the stream")
+		}
+	})
+}
+
+// A READ THAT ANSWERS THE SESSION RELEASED ENDS THE STREAM HOWEVER LATE IT ANSWERS.
+func TestALateReleasedReadEndsTheStream(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		l := newCDPLedger()
+		e := &edgeBrowserCDP{a: l, plane: &cdpStreamsFake{}, base: t.Context(), every: cdpRecheck,
+			log: slog.New(slog.DiscardHandler)}
+
+		st, refused := e.OpenCDP(t.Context(), applicationGrant("app1"), "s1")
+		if refused != nil {
+			t.Fatalf("OpenCDP: %v", refused)
+		}
+		defer st.End()
+
+		hang := make(chan struct{})
+		l.edit(func(l *cdpLedgerFake) {
+			l.hang, l.lateRunning = hang, true
+			l.session.State = browser.StateReleasing
+		})
+
+		time.Sleep(cdpRecheck + 2*cdpLedgerWait)
+		synctest.Wait()
+
+		l.edit(func(l *cdpLedgerFake) { l.hang = nil })
+		close(hang)
+		synctest.Wait()
+
+		if st.Life.Err() == nil {
+			t.Error("a read that answered the session releasing, late, left its stream open")
 		}
 	})
 }

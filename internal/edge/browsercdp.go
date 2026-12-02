@@ -352,20 +352,15 @@ func (s *Server) carryCDP(req context.Context, g *webauth.Grant, st *CDPStream, 
 	var wg sync.WaitGroup
 
 	wg.Go(func() {
-		// THE CONNECTION ITSELF, what net/http buffered being empty. AN ORDERLY END closes
-		// it as one, which on TLS says so (close_notify) within the TLS layer's own bound.
-		if _, err := io.Copy(st.Stream, conn); err == nil {
-			_ = conn.Close()
-		}
+		// THE CONNECTION ITSELF, what net/http buffered being empty.
+		_, _ = io.Copy(st.Stream, conn) //nolint:errcheck // every end resets the relay alike
 
 		endAuthority()
 	})
 
 	wg.Go(func() {
 		// WHAT THE ENGINE SENT AFTER ITS ANSWER, already read with it, goes first.
-		if _, err := io.Copy(client, engine); err == nil {
-			_ = conn.Close()
-		}
+		_, _ = io.Copy(client, engine) //nolint:errcheck // every end resets the relay alike
 
 		endAuthority()
 	})
@@ -376,7 +371,9 @@ func (s *Server) carryCDP(req context.Context, g *webauth.Grant, st *CDPStream, 
 	// input already queued: after an authority's end that input must not reach the
 	// browser, and no check made before a close can rule an end out between the two. A
 	// client that ended its connection has no one left to answer what it queued, and a
-	// browser that ended needs nothing more.
+	// browser that ended needs nothing more. The reset comes first, and the client's
+	// transport was closed already by the authority's end: a TLS close_notify would hold
+	// it behind a write, and the WebSocket's own close frames say an orderly end.
 	st.Abort()
 
 	_ = conn.Close()

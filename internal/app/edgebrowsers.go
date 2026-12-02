@@ -301,10 +301,12 @@ func (e *edgeBrowserCDP) OpenCDP(ctx context.Context, g *webauth.Grant, id strin
 	return &edge.CDPStream{Stream: stream, Life: life, Abort: abort, End: func() {
 		end()
 
-		// AND AT ITS CLOSE, so the idle timeout runs from the last use: within the edge's
-		// life, since the request that opened it is ending, and beside the handler's
-		// release, which waits for nothing the ledger does.
-		go e.used(e.base, id)
+		// AND AT ITS CLOSE, so the idle timeout runs from the last use, at the moment it
+		// closed: within the edge's life, since the request that opened it is ending, and
+		// beside the handler's release, which waits for nothing the ledger does.
+		closed := time.Now()
+
+		go e.usedAt(e.base, id, closed)
 	}}, nil
 }
 
@@ -344,13 +346,12 @@ func (e *edgeBrowserCDP) watch(life context.Context, end func(), id string) {
 		}
 
 		read, cancel := context.WithTimeout(life, cdpLedgerWait)
+		deadline, _ := read.Deadline()
 		s, err := e.a.BrowserSession(read, id)
 
-		// AN ANSWER PAST ITS BOUND IS NO ANSWER: the session may have been released while it
-		// was read, and a late running renews nothing.
-		if err == nil && read.Err() != nil {
-			err = read.Err()
-		}
+		// AN ANSWER PAST ITS BOUND RENEWS NOTHING: the session may have been released while
+		// it was read. One that says it no longer runs is believed however late.
+		timely := read.Err() == nil && time.Now().Before(deadline)
 
 		cancel()
 
@@ -363,7 +364,7 @@ func (e *edgeBrowserCDP) watch(life context.Context, end func(), id string) {
 			end()
 
 			return
-		case err == nil:
+		case err == nil && timely:
 			// A RENEWAL AFTER THE EXPIRY RENEWS NOTHING: the stream has ended.
 			if !expire.Reset(expiry) {
 				return
@@ -377,10 +378,15 @@ func (e *edgeBrowserCDP) watch(life context.Context, end func(), id string) {
 // used records that session id was used now, within cdpLedgerWait; a record that fails
 // is logged, and the next one is a moment away.
 func (e *edgeBrowserCDP) used(ctx context.Context, id string) {
+	e.usedAt(ctx, id, time.Now())
+}
+
+// usedAt records that session id was used at at, within cdpLedgerWait.
+func (e *edgeBrowserCDP) usedAt(ctx context.Context, id string, at time.Time) {
 	write, cancel := context.WithTimeout(ctx, cdpLedgerWait)
 	defer cancel()
 
-	if err := e.a.RecordBrowserActivity(write, id, time.Now()); err != nil && ctx.Err() == nil {
+	if err := e.a.RecordBrowserActivity(write, id, at); err != nil && ctx.Err() == nil {
 		e.log.Warn("a browser session's use could not be recorded", "session", id, "error", err)
 	}
 }
