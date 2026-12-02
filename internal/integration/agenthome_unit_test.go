@@ -242,8 +242,41 @@ func TestAgentHomeLearnsAGuestsAddressFromItsRecord(t *testing.T) {
 		t.Fatalf("run the script: %v", err)
 	}
 
+	if n := strings.Count(string(out), "@@addr:10.252.0.1"); n != 2 {
+		t.Errorf("the script printed %d records for two addresses: %q", n, out)
+	}
+
 	if addr, ok := parseAddrRecord(string(out)); ok {
 		t.Errorf("a guest with two addresses answered %v", addr)
+	}
+}
+
+// A TEMPORARY LEFT BY A KILLED RUN IS FOUND by its name as os.CreateTemp really makes it, and
+// nothing else in the directory is.
+func TestAgentHomeFindsTheTemporariesItLeaves(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+
+	for _, name := range []string{"ready", "001.result.json"} {
+		f, err := os.CreateTemp(dir, "."+name+".*.tmp")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		if base := filepath.Base(f.Name()); !controlTemp.MatchString(base) {
+			t.Errorf("%s, a temporary CreateTemp made, is not recognised", base)
+		}
+	}
+
+	for _, name := range []string{"ready", "001.json", "001.result.json", ".001.json.5.tmp", ".ready.tmp", "x.ready.5.tmp"} {
+		if controlTemp.MatchString(name) {
+			t.Errorf("%s is taken for a temporary", name)
+		}
 	}
 }
 
@@ -914,6 +947,8 @@ func TestAgentHomeRedactsWhatAGuestShowedOfACredential(t *testing.T) {
 		"\x1b[1;34m\"session_token\"\x1b[0m\x1b[1;39m: \x1b[0;32m\"colour-tok\"\x1b[0m" + "\n" +
 		"[client.billet-home-x]\n\tkey = AQBkeyringvalueAAAAAAAAAAAAAAAAAAAAAAAAAA==\n" +
 		`{"aws":{"secret_access_key":"wJalrXUt"}}` + "\n" +
+		// PRINTED, a hyphenated name and a list, which only the text's patterns see.
+		`{"access-token":["printedvalue51"],"db.password":"printedvalue52","refreshes":3}` + "\n" +
 		// A KEY ALONE, as `ceph auth print-key` prints one: 28 bytes, 40 characters.
 		"AQBCYXJlS2V5T2ZUd2VudHlFaWdodEJ5dGVzIQ==" + "\n"
 
@@ -928,7 +963,7 @@ func TestAgentHomeRedactsWhatAGuestShowedOfACredential(t *testing.T) {
 
 		for _, secret := range []string{
 			"AQBxyz", "sk-ant", "quote", "def", "eyJ", "opaque-at", "rt_1", "AQBkey", "sk-proj", "tok-in-a-header",
-			"colour-tok", "AQBkeyring", "wJalrXUt", "AQBCYXJl",
+			"colour-tok", "AQBkeyring", "wJalrXUt", "AQBCYXJl", "printedvalue5",
 		} {
 			if strings.Contains(got, secret) {
 				t.Errorf("%q survived in %s", secret, got)
@@ -958,9 +993,10 @@ func TestAgentHomeRedactsWhatAGuestShowedOfACredential(t *testing.T) {
 	// looks like nothing a pattern knows, so its name decides.
 	structured := string(redactSecrets([]byte(`{"refresh_token":"plainvalue42","access-token":["plainvalue43"],` +
 		`"password":"plainvalue44","db.credential":{"v":"plainvalue45"},` +
-		`"stand_in":"http://10.252.0.1:8080","refreshes":3,"tokens_spent":2}`)))
+		`"stand_in":"http://10.252.0.1:8080","refreshes":3,"tokens_spent":2,"has_token":true,"api_key":null}`)))
 	if strings.Contains(structured, "plainvalue4") || !strings.Contains(structured, "10.252.0.1:8080") ||
-		!strings.Contains(structured, `"refreshes":3`) || !strings.Contains(structured, `"tokens_spent":2`) {
+		!strings.Contains(structured, `"refreshes":3`) || !strings.Contains(structured, `"tokens_spent":2`) ||
+		!strings.Contains(structured, `"has_token":true`) || !strings.Contains(structured, `"api_key":null`) {
 		t.Errorf("a structured record redacted as %s", structured)
 	}
 }

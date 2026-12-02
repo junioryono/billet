@@ -24,6 +24,10 @@ var requestName = regexp.MustCompile(`^\d+\.json$`)
 // resultName is an answer's file name, NNN.result.json.
 var resultName = regexp.MustCompile(`^\d+\.result\.json$`)
 
+// controlTemp is a temporary name writeControlFile makes (os.CreateTemp's pattern
+// "."+name+".*.tmp"), which a run that ended between its creation and its rename leaves behind.
+var controlTemp = regexp.MustCompile(`^\.(?:ready|\d+\.result\.json)\.\d+\.tmp$`)
+
 // onlyGuests answers only a caller that is one of the run's guests: an address admitted (the
 // guests' own leases), in the guests' prefix, and not the host's own, which is the address any
 // process on the host would connect from.
@@ -51,10 +55,12 @@ var secretPatterns = []struct {
 }{
 	{regexp.MustCompile(`\bsecret=[^,\s"]*`), "secret=<redacted>"},
 	{
-		// ANY FIELD NAMED FOR A KEY, A TOKEN OR A SECRET whose value is a string, under any
-		// prefix (session_token, secret_access_key, OPENAI_API_KEY).
-		regexp.MustCompile(`(?i)("[a-z0-9_]*(?:key|token|secret)[a-z0-9_]*"\s*:\s*")(?:[^"\\]|\\.)*"`),
-		`${1}<redacted>"`,
+		// ANY FIELD NAMED FOR A CREDENTIAL, under any prefix and spelling (session_token,
+		// secret_access_key, OPENAI_API_KEY, x-api-key, db.password), whose value is a
+		// string, a list or an object with nothing nested: the value whole.
+		regexp.MustCompile(`(?i)("[a-z0-9_.\-]*(?:key|token|secret|password|credential)[a-z0-9_.\-]*"\s*:\s*)` +
+			`(?:"(?:[^"\\]|\\.)*"|\[[^\]]*\]|\{[^{}]*\})`),
+		`${1}"<redacted>"`,
 	},
 	{regexp.MustCompile(`(?im)^(\s*key\s*=\s*)\S+`), "${1}<redacted>"},
 	// A CEPH KEY ALONE: 28 bytes, so 40 characters of base64, AQ and 36 more and ==.

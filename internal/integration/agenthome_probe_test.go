@@ -545,7 +545,8 @@ func (s *standInTokens) counts() (int, int) {
 // attempts start together however far one guest's earlier trials ran over.
 //
 // A GATE IS ONE BATCH'S ONE TRIAL, its number of guests fixed when the first arrives: a
-// guest counts once however often it asks, a guest asking for another number is refused, and
+// guest arriving again is refused, as is any arrival once the gate opened, a guest asking for
+// another number is refused, and
 // a gate that expired before every guest arrived fails for all of them, a late one included,
 // so no trial is ever certified as contended that was not.
 func (s *standInTokens) barrier(batch string, trial int, guest string, guests int, limit time.Duration) bool {
@@ -1119,9 +1120,8 @@ func runRewriteProbe(t *testing.T, dir, guest string, emit func(probeLine)) {
 
 	corrupt, lost, busy, written, compromised, unknown := 0, 0, 0, 0, 0, 0
 
-	checked, corruptRun := 0, 0
+	checked, corruptRun, attempted, stuck := 0, 0, 0, false
 
-measuring:
 	for round := 1; round <= rounds; round++ {
 		var lock *dirLock
 
@@ -1147,17 +1147,9 @@ measuring:
 			corrupt++
 			corruptRun++
 
-			// A DOCUMENT THAT STAYS CORRUPT ends the measurement: no writer will write over
-			// it, so every later round would measure nothing.
-			if corruptRun >= 20 {
-				unknown++
-
-				if lock != nil {
-					_ = lock.release() //nolint:errcheck // the run already ends as could-not-tell
-				}
-
-				break measuring
-			}
+			// A DOCUMENT THAT STAYS CORRUPT ends the measurement after this round's release: no
+			// writer will write over it, so every later round would measure nothing.
+			stuck = corruptRun >= 20
 		case errors.Is(readErr, errNoDocument) && written > 0:
 			// GONE AFTER WE WROTE IT is no lost update the other writer made; it is something
 			// this probe cannot account for.
@@ -1212,23 +1204,39 @@ measuring:
 				compromised++
 			}
 		}
+
+		attempted = round
+
+		if stuck {
+			break
+		}
 	}
 
 	// NO LOSS IS CLAIMED FROM NO COMPARISON: rounds that never read back a write of their
 	// own say nothing of lost writes.
 	outcome := "ok"
-	if unknown > 0 || checked == 0 {
+	if unknown > 0 || checked == 0 || stuck {
 		outcome = outcomeCouldNotTel
 	}
 
+	stuckRuns := 0.0
+	if stuck {
+		stuckRuns = 1
+	}
+
 	emit(probeLine{Outcome: outcome, Values: map[string]float64{
-		"rounds": float64(rounds), "corrupt_reads": float64(corrupt), "lost_own_writes": float64(lost),
-		"writes_checked": float64(checked),
-		"lock_busy":      float64(busy), "lock_compromised": float64(compromised), "lock_unknown": float64(unknown),
+		"rounds": float64(attempted), "corrupt_reads": float64(corrupt), "lost_own_writes": float64(lost),
+		"stopped_corrupt": stuckRuns,
+		"writes_checked":  float64(checked),
+		"lock_busy":       float64(busy), "lock_compromised": float64(compromised), "lock_unknown": float64(unknown),
 	}})
 
 	if unknown > 0 {
 		t.Errorf("%d rounds could not tell whether their lock was still theirs, or found the document gone", unknown)
+	}
+
+	if stuck {
+		t.Errorf("the document stayed corrupt for %d reads, so the run stopped at round %d", corruptRun, attempted)
 	}
 }
 

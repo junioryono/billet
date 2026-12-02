@@ -119,6 +119,11 @@ func TestRealAgentHomeFromTwoGuests(t *testing.T) {
 		t.Fatalf("BILLET_AGENTHOME_OUT %s is not a canonical path", results)
 	}
 
+	// NOT IN THE CONTROL DIRECTORY, whose files the run removes as it begins and serves.
+	if filepath.Dir(results) == control {
+		t.Fatalf("BILLET_AGENTHOME_OUT %s is in the control directory", results)
+	}
+
 	if err := onlyRootWrites(filepath.Dir(results)); err != nil {
 		t.Fatalf("BILLET_AGENTHOME_OUT's directory: %v", err)
 	}
@@ -899,17 +904,18 @@ func unshape(ctx context.Context, g *agentHomeGuest) error {
 		return nil
 	}
 
-	// THE IFB IS THIS RUN'S NO LONGER ONCE ITS REMOVAL IS ACKNOWLEDGED, whatever a later
-	// listing shows: a name removed is never removed again, since by then it may be another's.
-	if g.ifbMade && exec.CommandContext(ctx, "ip", "link", "del", g.ifb).Run() == nil {
-		g.ifbMade = false
-	}
-
+	// THE REDIRECT COMES OFF BEFORE THE IFB IT SENDS TO, so no packet is sent to a device gone.
 	removals := [][]string{{"tc", "qdisc", "del", "dev", g.tap, "root"}, {"tc", "qdisc", "del", "dev", g.tap, "ingress"}}
 
 	for _, c := range removals {
 		// EACH MAY FIND NOTHING TO REMOVE; what is left is judged below, not here.
 		_ = exec.CommandContext(ctx, c[0], c[1:]...).Run() //nolint:errcheck // the verification below decides
+	}
+
+	// THE IFB IS THIS RUN'S NO LONGER ONCE ITS REMOVAL IS ACKNOWLEDGED, whatever a later
+	// listing shows: a name removed is never removed again, since by then it may be another's.
+	if g.ifbMade && exec.CommandContext(ctx, "ip", "link", "del", g.ifb).Run() == nil {
+		g.ifbMade = false
 	}
 
 	// AN IFB WHOSE REMOVAL FAILED is judged first, and recorded gone once proved so.
@@ -963,7 +969,7 @@ type agentHomeRequest struct {
 	// Tokens is StandIn's earlier name, still taken.
 	Tokens string `json:"tokens,omitempty"`
 	Stop   bool   `json:"stop,omitempty"`
-	// Run is the run id the ready marker names; a request without this run's is refused.
+	// RunID is the run id the ready marker names; a request without this run's is refused.
 	RunID string `json:"run_id"`
 }
 
@@ -1041,8 +1047,15 @@ func serveControl(t *testing.T, dir string, guests map[string]*agentHomeGuest, s
 			continue
 		}
 
+		// ANOTHER RUN'S REQUEST IS REMOVED, NOT ANSWERED: it takes neither this run's number
+		// nor its answer's name, and is only recorded.
 		if req.RunID != runID {
-			answer(t, dir, name, record, map[string]any{"error": "the request names no run id, or another run's"})
+			if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("remove %s, another run's request: %v", name, err)
+			}
+
+			delete(done, name)
+			record(map[string]string{"event": "refused", "request": name, "why": "no run id of this run's"})
 
 			continue
 		}
@@ -1186,10 +1199,6 @@ func clearControl(t *testing.T, dir string) {
 		}
 	}
 }
-
-// controlTemp is a temporary name writeControlFile makes, which a run that ended between
-// its creation and its rename leaves behind.
-var controlTemp = regexp.MustCompile(`^\.(?:ready|\d+\.result\.json)\.\d+\.tmp$`)
 
 // writeControlFile publishes a file in the control directory whole: written beside its name
 // and renamed onto it, so a reader polling for it never reads half of one.
