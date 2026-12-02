@@ -13,6 +13,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,12 +21,14 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/guestattach"
+	"github.com/junioryono/billet/internal/peercred"
 	"github.com/junioryono/billet/internal/provider"
 	"github.com/junioryono/billet/internal/provider/firecracker"
 	"github.com/junioryono/billet/internal/relay"
@@ -75,8 +78,36 @@ func TestRealAgentHomeFromTwoGuests(t *testing.T) {
 	cluster := requiredEnv(t, "BILLET_AGENTHOME_CLUSTER", "the cluster's address as a prefix")
 	results := requiredEnv(t, "BILLET_AGENTHOME_OUT", "the results file")
 	homesConf := requiredEnv(t, "BILLET_TEST_CEPHFS_CONF", "the homes cluster's ceph.conf")
+	guestNet, err := netip.ParsePrefix(requiredEnv(t, "BILLET_AGENTHOME_GUEST_NET", "the session bridge's prefix"))
+	if err != nil {
+		t.Fatalf("BILLET_AGENTHOME_GUEST_NET: %v", err)
+	}
 
-	out, err := os.OpenFile(results, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
+	ifbPrefix := requiredEnv(t, "BILLET_AGENTHOME_IFB_PREFIX", "a prefix of the run's own for its ifb devices")
+	if len(ifbPrefix) > 13 {
+		t.Fatalf("BILLET_AGENTHOME_IFB_PREFIX %q leaves no room in a 15-character interface name", ifbPrefix)
+	}
+
+	// THE STAND-INS ARE NEVER SHAPED: the shaping selects by the cluster's prefix, and a
+	// stand-in inside it would put its round trip into what is measured, inside the lock.
+	if clusterNet, err := netip.ParsePrefix(cluster); err != nil {
+		t.Fatalf("BILLET_AGENTHOME_CLUSTER: %v", err)
+	} else if host, err := netip.ParseAddr(hostAddr); err != nil || clusterNet.Contains(host) {
+		t.Fatalf("BILLET_AGENTHOME_HOST_ADDR %s must be an address outside BILLET_AGENTHOME_CLUSTER %s, "+
+			"so the stand-ins are not shaped with the cluster", hostAddr, cluster)
+	}
+
+	// ROOT'S ALONE: whoever can write a request runs anything in both guests as root, and so
+	// holds the owner's sign-in, and this process writes there by name.
+	if err := onlyRootWrites(control); err != nil {
+		t.Fatalf("BILLET_AGENTHOME_CONTROL: %v", err)
+	}
+
+	if err := onlyRootWrites(filepath.Dir(results)); err != nil {
+		t.Fatalf("BILLET_AGENTHOME_OUT's directory: %v", err)
+	}
+
+	out, err := os.OpenFile(results, os.O_WRONLY|os.O_APPEND|os.O_CREATE|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		t.Fatalf("open the results file: %v", err)
 	}
@@ -87,6 +118,9 @@ func TestRealAgentHomeFromTwoGuests(t *testing.T) {
 		if err != nil {
 			t.Fatalf("encode a result: %v", err)
 		}
+
+		// WHAT A GUEST PRINTED IS KEPT, but never a key or a token it may have shown.
+		b = redactSecrets(b)
 
 		if _, err := out.Write(append(b, '\n')); err != nil {
 			t.Fatalf("write a result: %v", err)
@@ -102,10 +136,10 @@ func TestRealAgentHomeFromTwoGuests(t *testing.T) {
 
 	// THE DEPLOYMENT NAMES THE HOME (Homes.Name), so a run started again must be given the
 	// first run's (BILLET_AGENTHOME_DEPLOYMENT) to find the owner's sign-in where it left it;
-	// a fresh one is a new, empty home.
+	// a fresh one is a new, empty home, random so that no other run on the cluster shares it.
 	deployment := os.Getenv("BILLET_AGENTHOME_DEPLOYMENT")
 	if deployment == "" {
-		deployment = strings.Repeat("0", 16) + strings.Repeat("b", 6) + time.Now().UTC().Format("0601021504")
+		deployment = freshLease(t)
 	}
 
 	homes, err := ceph.NewHomes(config.CephConfig{ConfPath: homesConf, User: "billet", ImagePool: "unused-images",
@@ -141,7 +175,7 @@ func TestRealAgentHomeFromTwoGuests(t *testing.T) {
 	}
 
 	tokens := newStandInTokens()
-	serving := serveAgentHomeHost(t, hostAddr, doc, tokens)
+	serving := serveAgentHomeHost(t, hostAddr, guestNet, doc, tokens)
 
 	// TWO GUESTS, each a job's VM held open by a command that never ends, with a terminal.
 	cephCfg := config.CephConfig{
@@ -190,14 +224,16 @@ func TestRealAgentHomeFromTwoGuests(t *testing.T) {
 			t.Fatalf("guest %s's tap: %v", g, err)
 		}
 
-		guests[g] = &agentHomeGuest{name: g, instance: name, tap: tap, ifb: "l9ab-ifb-" + g}
+		guests[g] = &agentHomeGuest{name: g, instance: name, tap: tap, ifb: ifbPrefix + g}
 		guests[g].shell = openGuestShell(t, p, name)
 		record(map[string]string{"event": "launched", "guest": g, "tap": tap})
 	}
 
 	t.Cleanup(func() {
 		for _, g := range guests {
-			unshape(context.WithoutCancel(t.Context()), g)
+			if err := unshape(context.WithoutCancel(t.Context()), g); err != nil {
+				t.Errorf("remove guest %s's shaping: %v", g.name, err)
+			}
 		}
 	})
 
@@ -211,6 +247,9 @@ func TestRealAgentHomeFromTwoGuests(t *testing.T) {
 			t.Fatalf("guest %s could not mount its home (status %d); the results file has its output", g, res.exit)
 		}
 	}
+
+	// THE KEY IS SERVED NO LONGER THAN IT IS NEEDED: both guests hold their mounts.
+	serving.closeMetadata()
 
 	serveControl(t, control, guests, serving, tokens, cluster, record, p)
 }
@@ -266,16 +305,37 @@ func TestRealAgentHomeLeavesAProductionGuestsReachAlone(t *testing.T) {
 		t.Fatalf("launch on %s: %v", bridge, err)
 	}
 
+	control := requiredEnv(t, "BILLET_AGENTHOME_REACH_CONTROL", "a host:port the guard admits, the probe's positive control")
 	shell := openGuestShell(t, p, name)
 
+	// connect answers 0 for a connection made, 1 for one refused, 124 for one that got no
+	// answer in 5 s (dropped), and anything else for a probe that did not run.
+	connect := func(target string) int {
+		host, port, ok := strings.Cut(target, ":")
+		if _, err := strconv.Atoi(port); !ok || host == "" || err != nil {
+			t.Fatalf("%q is not host:port", target)
+		}
+
+		return shell.run(t.Context(), "timeout 5 bash -c 'exec 3<>/dev/tcp/"+host+"/"+port+"'", time.Minute).exit
+	}
+
+	// THE PROBE CAN SEE A CONNECTION, or a refusal below would prove nothing.
+	if got := connect(control); got != 0 {
+		t.Fatalf("the positive control %s did not connect (status %d), so no refusal below would mean anything",
+			control, got)
+	}
+
 	for _, target := range refused {
-		host, port, _ := strings.Cut(target, ":")
-		res := shell.run(t.Context(), "timeout 5 bash -c 'exec 3<>/dev/tcp/"+host+"/"+port+"'", time.Minute)
+		got := connect(target)
 
-		t.Logf("MEASURED: a guest on %s connecting to %s: status %d", bridge, target, res.exit)
+		t.Logf("MEASURED: a guest on %s connecting to %s: status %d", bridge, target, got)
 
-		if res.exit == 0 {
+		switch got {
+		case 1, 124:
+		case 0:
 			t.Errorf("a guest on %s reached %s, which its guard refuses", bridge, target)
+		default:
+			t.Errorf("could not tell whether a guest on %s reaches %s (status %d)", bridge, target, got)
 		}
 	}
 
@@ -284,9 +344,31 @@ func TestRealAgentHomeLeavesAProductionGuestsReachAlone(t *testing.T) {
 
 	t.Logf("MEASURED: a guest on %s fetching a public address: status %d", bridge, res.exit)
 
-	if res.exit != 0 {
-		t.Errorf("a guest on %s no longer reaches the internet", bridge)
+	if res.exit != 0 || !strings.Contains(res.output, "204") {
+		t.Errorf("a guest on %s no longer completes a public HTTPS request (status %d)", bridge, res.exit)
 	}
+}
+
+// onlyRootWrites says whether dir is a directory, not a link, that root owns and no one else
+// may write, so nothing in it by name is anyone else's.
+func onlyRootWrites(dir string) error {
+	st, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+
+	sys, ok := st.Sys().(*syscall.Stat_t)
+
+	switch {
+	case !st.IsDir():
+		return fmt.Errorf("%s is not a directory", dir)
+	case !ok || sys.Uid != 0:
+		return fmt.Errorf("%s is not root's", dir)
+	case st.Mode().Perm()&0o022 != 0:
+		return fmt.Errorf("%s is writable by others than root (%v)", dir, st.Mode().Perm())
+	}
+
+	return nil
 }
 
 // agentHomeGuest is one guest: its terminal, its tap and the ifb its return path is shaped on.
@@ -296,19 +378,35 @@ type agentHomeGuest struct {
 	tap      string
 	ifb      string
 	shell    *guestShell
+	// shaped is whether this run has made the tap's shaping and the ifb, and so may remove
+	// them: an ifb of that name it never made is someone else's.
+	shaped bool
 }
 
 // agentHomeServing is where the guests reach the host's stand-ins.
 type agentHomeServing struct {
 	metadata string
 	tokens   string
+	// closeMetadata ends the home's document's service, once both guests have mounted it.
+	closeMetadata func()
 }
 
 // serveAgentHomeHost serves, on the session bridge only, the metadata service's answer for
 // the home (as `billet guest home mount --metadata-url` reads it) and the stand-in token
 // endpoint.
-func serveAgentHomeHost(t *testing.T, addr, doc string, tokens *standInTokens) agentHomeServing {
+//
+// ONLY TO THE GUESTS: the document carries the home's key, and the session token is a
+// constant, so what admits a caller is its address. A guest connects from the bridge's
+// prefix; a process on this host connects from the host's own address, which is refused, and
+// cannot take another of the prefix's without root.
+func serveAgentHomeHost(t *testing.T, addr string, guests netip.Prefix, doc string, tokens *standInTokens,
+) agentHomeServing {
 	t.Helper()
+
+	host, err := netip.ParseAddr(addr)
+	if err != nil {
+		t.Fatalf("BILLET_AGENTHOME_HOST_ADDR: %v", err)
+	}
 
 	meta := http.NewServeMux()
 	meta.HandleFunc("PUT /latest/api/token", func(w http.ResponseWriter, _ *http.Request) {
@@ -326,21 +424,24 @@ func serveAgentHomeHost(t *testing.T, addr, doc string, tokens *standInTokens) a
 
 	// FIXED PORTS, so the session network's input rules can admit these two and nothing
 	// else of the host's.
-	listen := func(h http.Handler, port string) string {
+	listen := func(h http.Handler, port string) (string, func()) {
 		ln, err := net.Listen("tcp", net.JoinHostPort(addr, port))
 		if err != nil {
 			t.Fatalf("listen on the session bridge: %v", err)
 		}
 
-		srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second}
+		srv := &http.Server{Handler: onlyGuests(host, guests, h), ReadHeaderTimeout: 10 * time.Second}
 		go func() { _ = srv.Serve(ln) }()
 
 		t.Cleanup(func() { _ = srv.Close() })
 
-		return "http://" + ln.Addr().String()
+		return "http://" + ln.Addr().String(), func() { _ = srv.Close() }
 	}
 
-	return agentHomeServing{metadata: listen(meta, "7155"), tokens: listen(tokens, "7156")}
+	metadata, closeMetadata := listen(meta, "7155")
+	tokensURL, _ := listen(tokens, "7156")
+
+	return agentHomeServing{metadata: metadata, tokens: tokensURL, closeMetadata: closeMetadata}
 }
 
 // mountHomeScript is what a guest runs, as root, to mount the home where the agents keep
@@ -391,6 +492,10 @@ type guestShell struct {
 	buf    bytes.Buffer
 	ended  bool
 	signal chan struct{}
+	// unfinished is the tag of a script whose end never arrived: the shell may still be
+	// running it, and its late output would be read as the next script's, so the shell takes
+	// no more.
+	unfinished string
 }
 
 // shellResult is a script's status and what it printed. A status of -1 is a script whose
@@ -523,14 +628,29 @@ func (s *guestShell) run(ctx context.Context, script string, limit time.Duration
 	tag := hex.EncodeToString(nonce)
 
 	s.mu.Lock()
+	if s.unfinished != "" {
+		s.mu.Unlock()
+
+		return shellResult{exit: -1, output: "the shell has not finished an earlier script, so it runs no other"}
+	}
+
 	s.buf.Reset()
 	s.mu.Unlock()
 
+	gaveUp := func(text string) shellResult {
+		s.mu.Lock()
+		s.unfinished = tag
+		s.mu.Unlock()
+
+		return shellResult{exit: -1, output: text}
+	}
+
 	// THE GUEST KILLS THE SCRIPT AT limit, and this waits a little past it for the marker
 	// that says so, so a script that hung still ends with its status and frees the shell.
-	if err := relay.WriteFrame(s.stream, relay.KindData,
-		[]byte(scriptCommand(script, tag, int(limit/time.Second)))); err != nil {
-		return shellResult{exit: -1, output: "the terminal refused the script: " + err.Error()}
+	for _, chunk := range frameChunks(scriptCommand(script, tag, int(limit/time.Second)), relay.MaxFrame/2) {
+		if err := relay.WriteFrame(s.stream, relay.KindData, []byte(chunk)); err != nil {
+			return gaveUp("the terminal refused the script: " + err.Error())
+		}
 	}
 
 	deadline := time.NewTimer(limit + 15*time.Second)
@@ -546,15 +666,15 @@ func (s *guestShell) run(ctx context.Context, script string, limit time.Duration
 		}
 
 		if ended {
-			return shellResult{exit: -1, output: text}
+			return gaveUp(text)
 		}
 
 		select {
 		case <-s.signal:
 		case <-deadline.C:
-			return shellResult{exit: -1, output: text}
+			return gaveUp(text)
 		case <-ctx.Done():
-			return shellResult{exit: -1, output: text}
+			return gaveUp(text)
 		}
 	}
 }
@@ -563,23 +683,37 @@ func (s *guestShell) run(ctx context.Context, script string, limit time.Duration
 
 // shape applies a shaping to a guest, removing any earlier one first.
 func shape(ctx context.Context, g *agentHomeGuest, cluster string, rttMillis int, lossPct float64, cut bool) error {
-	unshape(ctx, g)
+	if err := unshape(ctx, g); err != nil {
+		return err
+	}
 
 	if rttMillis == 0 && lossPct == 0 && !cut {
 		return nil
 	}
 
+	g.shaped = true
+
 	for _, c := range shapeCommands(g.tap, g.ifb, cluster, rttMillis, lossPct, cut) {
 		if out, err := exec.CommandContext(ctx, c[0], c[1:]...).CombinedOutput(); err != nil {
-			return fmt.Errorf("%s: %w: %s", strings.Join(c, " "), err, strings.TrimSpace(string(out)))
+			// NOTHING HALF-APPLIED is left for the next measurement to run under.
+			undo := unshape(ctx, g)
+
+			return errors.Join(fmt.Errorf("%s: %w: %s", strings.Join(c, " "), err, strings.TrimSpace(string(out))),
+				undo)
 		}
 	}
 
 	return nil
 }
 
-// unshape removes a guest's shaping and its ifb, by their names, whatever is left of them.
-func unshape(ctx context.Context, g *agentHomeGuest) {
+// unshape removes a guest's shaping and the ifb it made, only once it has made them, and
+// proves them gone: a removal that left a netem in place would have the next measurement run
+// over a shaped path it thinks is clear.
+func unshape(ctx context.Context, g *agentHomeGuest) error {
+	if !g.shaped {
+		return nil
+	}
+
 	for _, c := range [][]string{
 		{"tc", "qdisc", "del", "dev", g.tap, "root"},
 		{"tc", "qdisc", "del", "dev", g.tap, "ingress"},
@@ -587,6 +721,23 @@ func unshape(ctx context.Context, g *agentHomeGuest) {
 	} {
 		_ = exec.CommandContext(ctx, c[0], c[1:]...).Run()
 	}
+
+	out, err := exec.CommandContext(ctx, "tc", "qdisc", "show", "dev", g.tap).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("could not tell whether %s is still shaped: %w", g.tap, err)
+	}
+
+	if strings.Contains(string(out), "netem") || strings.Contains(string(out), "ingress") {
+		return fmt.Errorf("%s is still shaped after its shaping was removed", g.tap)
+	}
+
+	if err := exec.CommandContext(ctx, "ip", "link", "show", g.ifb).Run(); err == nil {
+		return fmt.Errorf("%s is still there after it was removed", g.ifb)
+	}
+
+	g.shaped = false
+
+	return nil
 }
 
 // ---- the control directory ----
@@ -622,7 +773,7 @@ func serveControl(t *testing.T, dir string, guests map[string]*agentHomeGuest, s
 	// with every one of them done.
 	if entries, err := os.ReadDir(dir); err == nil {
 		for _, e := range entries {
-			if n := e.Name(); strings.HasSuffix(n, ".json") && !strings.HasSuffix(n, ".result.json") {
+			if n := e.Name(); requestName.MatchString(n) {
 				_ = os.Remove(filepath.Join(dir, n))
 			}
 		}
@@ -645,6 +796,14 @@ func serveControl(t *testing.T, dir string, guests map[string]*agentHomeGuest, s
 	}()
 
 	for {
+		// STOP WHILE THE CLEANUPS CAN STILL RUN: a test that reaches its deadline panics and
+		// runs none, which would leave the guests, the shaping and the home's key behind.
+		if d, ok := t.Deadline(); ok && time.Until(d) < 10*time.Minute {
+			record(map[string]string{"event": "stopped before the test's deadline"})
+
+			return
+		}
+
 		entries, err := os.ReadDir(dir)
 		if err != nil {
 			t.Fatalf("read the control directory: %v", err)
@@ -654,7 +813,7 @@ func serveControl(t *testing.T, dir string, guests map[string]*agentHomeGuest, s
 
 		for _, e := range entries {
 			n := e.Name()
-			if strings.HasSuffix(n, ".json") && !strings.HasSuffix(n, ".result.json") && !done[n] {
+			if requestName.MatchString(n) && !done[n] {
 				pending = append(pending, n)
 			}
 		}
@@ -780,6 +939,8 @@ func answer(t *testing.T, dir, name string, record func(any), v map[string]any) 
 		t.Fatalf("encode an answer: %v", err)
 	}
 
+	b = redactSecrets(b)
+
 	if err := os.WriteFile(filepath.Join(dir, strings.TrimSuffix(name, ".json")+".result.json"), b, 0o600); err != nil {
 		t.Fatalf("write an answer: %v", err)
 	}
@@ -791,11 +952,13 @@ func answer(t *testing.T, dir, name string, record func(any), v map[string]any) 
 // to the login socket: the owner's own terminal, through TestAgentHomeLoginClient. Nothing
 // here reads what passes.
 type loginBridge struct {
-	ln net.Listener
-	wg sync.WaitGroup
+	ln     net.Listener
+	wg     sync.WaitGroup
+	cancel context.CancelFunc
 
-	mu    sync.Mutex
-	conns []io.Closer
+	mu     sync.Mutex
+	conns  []io.Closer
+	closed bool
 }
 
 func lendTerminal(t *testing.T, p *firecracker.Provider, instance string) (*loginBridge, error) {
@@ -806,36 +969,52 @@ func lendTerminal(t *testing.T, p *firecracker.Provider, instance string) (*logi
 		return nil, errors.New("BILLET_AGENTHOME_LOGIN_SOCKET and BILLET_AGENTHOME_LOGIN_UID name the owner's socket")
 	}
 
+	// A DIRECTORY ONLY ROOT WRITES, so nothing at the socket's path is anyone else's link.
+	if err := onlyRootWrites(filepath.Dir(path)); err != nil {
+		return nil, fmt.Errorf("the login socket's directory: %w", err)
+	}
+
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("clear the login socket's path: %w", err)
 	}
 
+	// 0600 FROM ITS CREATION, by the umask, so no one connects before it is the owner's.
+	old := syscall.Umask(0o177)
 	ln, err := net.Listen("unix", path)
+	syscall.Umask(old)
+
 	if err != nil {
 		return nil, fmt.Errorf("listen for the owner: %w", err)
 	}
 
-	// 0600 BEFORE THE OWNER IS GIVEN IT, so nobody else connects in between.
-	if err := os.Chmod(path, 0o600); err != nil {
-		_ = ln.Close()
-
-		return nil, fmt.Errorf("close the socket to everyone else: %w", err)
-	}
-
-	if err := os.Chown(path, uid, -1); err != nil {
+	if err := os.Lchown(path, uid, -1); err != nil {
 		_ = ln.Close()
 
 		return nil, fmt.Errorf("give the socket to the owner: %w", err)
 	}
 
-	b := &loginBridge{ln: ln}
-	ctx := t.Context()
+	// A CONTEXT OF THE BRIDGE'S OWN, cancelled first when it is taken back, so a session being
+	// opened at that moment ends rather than outliving the close.
+	ctx, cancel := context.WithCancel(t.Context())
+	b := &loginBridge{ln: ln, cancel: cancel}
 
 	b.wg.Go(func() {
 		for {
 			conn, err := ln.Accept()
 			if err != nil {
 				return
+			}
+
+			// THE OWNER AND NO ONE ELSE, by the kernel's record of who connected: root reaches
+			// any socket, and the terminal is a root shell in a guest that holds the sign-in.
+			if uc, ok := conn.(*net.UnixConn); !ok {
+				_ = conn.Close()
+
+				continue
+			} else if peer, err := peercred.UID(uc); err != nil || peer != uid {
+				_ = conn.Close()
+
+				continue
 			}
 
 			stream, err := openGuestTerminal(ctx, p, instance)
@@ -846,6 +1025,14 @@ func lendTerminal(t *testing.T, p *firecracker.Provider, instance string) (*logi
 			}
 
 			b.mu.Lock()
+			if b.closed {
+				b.mu.Unlock()
+				_ = stream.Close()
+				_ = conn.Close()
+
+				return
+			}
+
 			b.conns = append(b.conns, conn, stream)
 			b.mu.Unlock()
 
@@ -863,9 +1050,11 @@ func lendTerminal(t *testing.T, p *firecracker.Provider, instance string) (*logi
 
 // close stops lending: the listener and every session still lent end.
 func (b *loginBridge) close() {
+	b.cancel()
 	_ = b.ln.Close()
 
 	b.mu.Lock()
+	b.closed = true
 	for _, c := range b.conns {
 		_ = c.Close()
 	}

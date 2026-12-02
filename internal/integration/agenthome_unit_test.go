@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -152,22 +153,53 @@ func TestAgentHomeTokensRotateAndCountAReuseAsALogout(t *testing.T) {
 	s := newStandInTokens()
 	first := s.reset()
 
-	second, ok := s.refresh(first)
-	if !ok || second == first {
-		t.Fatalf("a refresh of the current token: %q, %v", second, ok)
+	second, verdict := s.refresh(first)
+	if verdict != refreshGranted || second == first {
+		t.Fatalf("a refresh of the current token: %q, %v", second, verdict)
 	}
 
-	if _, ok := s.refresh(first); ok {
-		t.Fatal("a refresh token was good twice")
+	if _, verdict := s.refresh(first); verdict != refreshReused {
+		t.Fatalf("a spent refresh token: %v, want a reuse", verdict)
 	}
 
-	if _, ok := s.refresh(second); !ok {
-		t.Fatal("the rotated token was refused")
+	// A TOKEN IT NEVER ISSUED, OR NONE, IS NO LOGOUT: only a spent one is.
+	for _, never := range []string{"", "rt-never-issued"} {
+		if _, verdict := s.refresh(never); verdict != refreshUnknown {
+			t.Fatalf("token %q: %v, want unknown", never, verdict)
+		}
+	}
+
+	if _, verdict := s.refresh(second); verdict != refreshGranted {
+		t.Fatalf("the rotated token: %v, want granted", verdict)
 	}
 
 	if granted, logouts := s.counts(); granted != 2 || logouts != 1 {
 		t.Fatalf("counts = %d granted, %d logouts; want 2 and 1", granted, logouts)
 	}
+}
+
+// A TRIAL'S BARRIER OPENS ONLY WHEN EVERY GUEST HAS ARRIVED FOR THAT TRIAL.
+func TestAgentHomeTheBarrierWaitsForEveryGuest(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		s := newStandInTokens()
+
+		if s.barrier(1, 2, time.Minute) {
+			t.Fatal("the barrier opened for one guest of two")
+		}
+
+		opened := make(chan bool, 2)
+		for range 2 {
+			go func() { opened <- s.barrier(2, 2, time.Minute) }()
+		}
+
+		for range 2 {
+			if !<-opened {
+				t.Fatal("the barrier did not open when both guests arrived")
+			}
+		}
+	})
 }
 
 // handlerTransport answers a client's requests from a handler in memory, so a test in a
@@ -206,16 +238,17 @@ func TestAgentHomeASecondRefresherAdoptsTheFirstsRefresh(t *testing.T) {
 	client := &http.Client{Transport: handlerTransport{tokens}}
 	opts := lockOptions(time.Hour, time.Now)
 
-	if got, detail, _, _ := refreshTrial(client, "http://tokens", creds, 1, opts, 0, "rename"); got != outcomeRefreshed {
-		t.Fatalf("the first refresher: %s (%s)", got, detail)
+	if r := refreshTrial(client, "http://tokens", creds, 1, opts, 0, "rename"); r.outcome != outcomeRefreshed ||
+		r.compromised != "" || r.attempts != 1 {
+		t.Fatalf("the first refresher: %+v", r)
 	}
 
-	if got, detail, _, _ := refreshTrial(client, "http://tokens", creds, 1, opts, 0, "rename"); got != outcomeAdopted {
-		t.Fatalf("the second refresher of the same trial: %s (%s)", got, detail)
+	if r := refreshTrial(client, "http://tokens", creds, 1, opts, 0, "rename"); r.outcome != outcomeAdopted {
+		t.Fatalf("the second refresher of the same trial: %+v", r)
 	}
 
-	if got, detail, _, _ := refreshTrial(client, "http://tokens", creds, 2, opts, 0, "inplace"); got != outcomeRefreshed {
-		t.Fatalf("the next trial: %s (%s)", got, detail)
+	if r := refreshTrial(client, "http://tokens", creds, 2, opts, 0, "inplace"); r.outcome != outcomeRefreshed {
+		t.Fatalf("the next trial: %+v", r)
 	}
 
 	if granted, logouts := tokens.counts(); granted != 2 || logouts != 0 {
@@ -249,23 +282,28 @@ func TestAgentHomeAStalledHolderIsLoggedOut(t *testing.T) {
 		waiting := dirLockOptions{Stale: stale, Update: stale / 2, Retries: 100, MinBackoff: time.Second,
 			MaxBackoff: time.Second, Now: time.Now}
 
-		stalled := make(chan string, 1)
+		stalled := make(chan trialResult, 1)
 
 		go func() {
-			got, _, _, _ := refreshTrial(client, "http://tokens", creds, 1, waiting, 3*stale, "rename")
-			stalled <- got
+			stalled <- refreshTrial(client, "http://tokens", creds, 1, waiting, 3*stale, "rename")
 		}()
 
 		time.Sleep(time.Second)
 
-		second, detail, steals, _ := refreshTrial(client, "http://tokens", creds, 1, waiting, 0, "rename")
-		if second != outcomeRefreshed || steals != 1 {
-			t.Fatalf("the second refresher: %s with %d steals (%s); want refreshed after taking the stale lock",
-				second, steals, detail)
+		second := refreshTrial(client, "http://tokens", creds, 1, waiting, 0, "rename")
+		if second.outcome != outcomeRefreshed || second.steals != 1 || second.compromised != "" {
+			t.Fatalf("the second refresher: %+v; want refreshed after taking the stale lock, still its own", second)
 		}
 
-		if got := <-stalled; got != outcomeLogout {
-			t.Fatalf("the stalled refresher: %s, want logout", got)
+		if second.attempts < 2 || second.waited < stale {
+			t.Errorf("the second refresher took its lock in %d attempts after %v; want a wait past stale (%v)",
+				second.attempts, second.waited, stale)
+		}
+
+		// THE STALLED HOLDER IS TOLD ITS LOCK WAS TAKEN, though no renewal ran after its
+		// stall: the release judges it.
+		if got := <-stalled; got.outcome != outcomeLogout || got.compromised == "" {
+			t.Fatalf("the stalled refresher: %+v; want a logout, its lock compromised", got)
 		}
 
 		if granted, logouts := tokens.counts(); granted != 1 || logouts != 1 {
@@ -303,17 +341,25 @@ func TestAgentHomeATypedScriptIsFoundAgainByItsMarker(t *testing.T) {
 		t.Skip("no bash")
 	}
 
-	script := "set -e\necho 'it'\"'\"'s here'\nprintf '%s\\n' \"$(printf x%.0s {1..3000})\" | wc -c\nexit 3\n"
+	if _, err := exec.LookPath("timeout"); err != nil {
+		t.Skip("no timeout(1) here, and a script is run only bounded")
+	}
+
+	// A LITERAL LONGER THAN SEVERAL UPLOAD CHUNKS, so the chunked upload is what is tested.
+	script := "set -e\necho 'it'\"'\"'s here'\nprintf '%s\\n' '" + strings.Repeat("x", 3000) + "' | wc -c\nexit 3\n"
 
 	cmd := exec.CommandContext(t.Context(), bash, "--norc", "--noprofile")
-	cmd.Stdin = strings.NewReader(scriptCommand(script, "0123456789abcdef", 30))
+	// A TAG OF THIS RUN'S OWN, since the script's files are named by it in /tmp.
+	tag := freshLease(t)[:16]
+
+	cmd.Stdin = strings.NewReader(scriptCommand(script, tag, 30))
 
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("run the typed lines: %v: %s", err, out)
 	}
 
-	body, status, ok := parseMarker(string(out), "0123456789abcdef")
+	body, status, ok := parseMarker(string(out), tag)
 	if !ok {
 		t.Fatalf("no marker in %q", out)
 	}
@@ -386,9 +432,207 @@ func TestAgentHomeShapingIsTheClustersTrafficOnly(t *testing.T) {
 		}
 	}
 
+	// THE GUEST'S OWN PACKETS REACH THE IFB, or its leg shapes nothing.
+	redirected := false
+
+	for _, c := range cmds {
+		if strings.Contains(strings.Join(c, " "), "dev tap7 parent ffff: protocol ip prio 1 u32 match u32 0 0 "+
+			"action mirred egress redirect dev l9ab-ifb-a") {
+			redirected = true
+		}
+	}
+
+	if !redirected {
+		t.Error("the tap's ingress is not redirected to the ifb")
+	}
+
+	cutLegs := 0
+
 	for _, c := range shapeCommands("tap7", "l9ab-ifb-a", "10.252.0.1/32", 80, 1, true) {
-		if slices.Contains(c, "netem") && !strings.HasSuffix(strings.Join(c, " "), "netem loss 100%") {
+		if !slices.Contains(c, "netem") {
+			continue
+		}
+
+		cutLegs++
+
+		if !strings.HasSuffix(strings.Join(c, " "), "limit 100000 loss 100%") {
 			t.Errorf("a cut leg is not a total loss: %v", c)
+		}
+	}
+
+	if cutLegs != 2 {
+		t.Errorf("a cut has %d legs, want both directions", cutLegs)
+	}
+}
+
+// WHAT IS TYPED IS SPLIT WITHIN A RELAY FRAME, at line ends, and nothing is lost or reordered.
+func TestAgentHomeTypedLinesFitRelayFrames(t *testing.T) {
+	t.Parallel()
+
+	typed := scriptCommand(strings.Repeat("echo "+strings.Repeat("y", 200)+"\n", 1000), "0123456789abcdef", 30)
+	if len(typed) <= 64<<10 {
+		t.Fatalf("the fixture is %d bytes, not past one frame", len(typed))
+	}
+
+	chunks := frameChunks(typed, 32<<10)
+	if len(chunks) < 2 {
+		t.Fatalf("%d bytes typed as %d chunk(s)", len(typed), len(chunks))
+	}
+
+	for i, c := range chunks {
+		if len(c) > 32<<10 {
+			t.Errorf("chunk %d is %d bytes", i, len(c))
+		}
+
+		if i < len(chunks)-1 && !strings.HasSuffix(c, "\n") {
+			t.Errorf("chunk %d does not end at a line's end", i)
+		}
+	}
+
+	if strings.Join(chunks, "") != typed {
+		t.Error("the chunks are not what was typed")
+	}
+}
+
+// A SCRIPT PAST ITS LIMIT IS KILLED, so the shell is free again and the marker still says how
+// the script ended. Where there is no `timeout` (macOS) the script runs unbounded, and this
+// skips.
+func TestAgentHomeAScriptPastItsLimitIsKilled(t *testing.T) {
+	t.Parallel()
+
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("no bash")
+	}
+
+	if _, err := exec.LookPath("timeout"); err != nil {
+		t.Skip("no timeout(1) here; the guests have it")
+	}
+
+	tag := freshLease(t)[:16]
+	cmd := exec.CommandContext(t.Context(), bash, "--norc", "--noprofile")
+	cmd.Stdin = strings.NewReader(scriptCommand("echo before; sleep 60; echo after\n", tag, 1))
+
+	began := time.Now()
+
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("run the typed lines: %v: %s", err, out)
+	}
+
+	body, status, ok := parseMarker(string(out), tag)
+	if !ok {
+		t.Fatalf("no marker in %q", out)
+	}
+
+	if status != 137 || strings.Contains(body, "after") {
+		t.Errorf("status %d, output %q; want the script killed (137) before it finished", status, body)
+	}
+
+	if elapsed := time.Since(began); elapsed > 30*time.Second {
+		t.Errorf("the script ran %v past a 1 s limit", elapsed)
+	}
+}
+
+// A HOLDER WHOSE LOCK WAS TAKEN DOES NOT REMOVE THE TAKER'S when it lets go, and is told it
+// lost it.
+func TestAgentHomeACompromisedHolderLeavesTheNewHoldersLock(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "x.lock")
+		stale := 10 * time.Second
+
+		holder, err := acquireDirLock(path, lockOptions(stale, time.Now))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		holder.pause(true)
+		time.Sleep(2 * stale)
+
+		taker, err := acquireDirLock(path, lockOptions(stale, time.Now))
+		if err != nil {
+			t.Fatalf("the stale lock was not taken: %v", err)
+		}
+
+		if err := holder.release(); err != nil {
+			t.Fatalf("the old holder's release: %v", err)
+		}
+
+		if holder.Compromised() == "" {
+			t.Error("the old holder was not told its lock was taken")
+		}
+
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("the old holder's release removed the taker's lock: %v", err)
+		}
+
+		if err := taker.release(); err != nil || taker.Compromised() != "" {
+			t.Fatalf("the taker's release: %v, compromised %q", err, taker.Compromised())
+		}
+
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("the taker's release left its lock: %v", err)
+		}
+	})
+}
+
+func TestAgentHomeRedactsWhatAGuestShowedOfACredential(t *testing.T) {
+	t.Parallel()
+
+	in := `ceph rw,name=billet-home-x,secret=AQBxyz==,ms_mode=secure` + "\n" +
+		`{"claudeAiOauth":{"accessToken":"sk-ant-oat01-abc","refreshToken":"sk-ant-ort01-def","expiresAt":1}}` + "\n" +
+		`{"tokens":{"id_token":"eyJ.a.b","access_token":"eyJ.c.d","refresh_token":"rt_1"}}` + "\n" +
+		`{"fsid":"f","key":"AQBkey=="}`
+
+	escaped, err := json.Marshal(map[string]string{"output": in})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, form := range [][]byte{[]byte(in), escaped} {
+		got := string(redactSecrets(form))
+
+		for _, secret := range []string{"AQBxyz", "sk-ant", "def", "eyJ", "rt_1", "AQBkey"} {
+			if strings.Contains(got, secret) {
+				t.Errorf("%q survived in %s", secret, got)
+			}
+		}
+
+		for _, kept := range []string{"ms_mode=secure", "expiresAt", `fsid`} {
+			if !strings.Contains(got, kept) {
+				t.Errorf("%q, which is no credential, was lost: %s", kept, got)
+			}
+		}
+	}
+}
+
+func TestAgentHomeStandInsAnswerOnlyTheGuests(t *testing.T) {
+	t.Parallel()
+
+	host := netip.MustParseAddr("10.252.0.1")
+	h := onlyGuests(host, netip.MustParsePrefix("10.252.0.0/24"),
+		http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusTeapot) }))
+
+	for _, tc := range []struct {
+		from string
+		want int
+	}{
+		{"10.252.0.54:40000", http.StatusTeapot},
+		{"10.252.0.1:40000", http.StatusForbidden},
+		{"192.168.1.126:40000", http.StatusForbidden},
+		{"[::ffff:10.252.0.54]:40000", http.StatusTeapot},
+		{"not an address", http.StatusForbidden},
+	} {
+		r := httptest.NewRequest(http.MethodGet, "/latest/meta-data/billet/home", nil)
+		r.RemoteAddr = tc.from
+
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+
+		if w.Code != tc.want {
+			t.Errorf("from %s: %d, want %d", tc.from, w.Code, tc.want)
 		}
 	}
 }

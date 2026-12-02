@@ -2,7 +2,6 @@ package integration_test
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -151,6 +150,10 @@ type dirLock struct {
 	stop        chan struct{}
 	done        chan struct{}
 	steals      int
+	// attempts and waited are what taking it cost: how many times its directory was made
+	// or tried, and how long from the first try to holding it.
+	attempts int
+	waited   time.Duration
 }
 
 // acquireDirLock takes the lock at path, as proper-lockfile's lock() does: mkdir, and on
@@ -158,38 +161,38 @@ type dirLock struct {
 // one retried with backoff. It answers how many stale locks it removed on the way.
 func acquireDirLock(path string, opts dirLockOptions) (*dirLock, error) {
 	backoff := opts.MinBackoff
-	steals := 0
+	began := time.Now()
+	steals, attempts := 0, 0
 
-	for attempt := 0; ; attempt++ {
+	held := func() (*dirLock, error) {
+		l := &dirLock{path: path, opts: opts, stop: make(chan struct{}), done: make(chan struct{}), steals: steals,
+			attempts: attempts, waited: time.Since(began)}
+		if err := l.stamp(); err != nil {
+			_ = os.Remove(path)
+
+			return nil, err
+		}
+
+		go l.renew()
+
+		return l, nil
+	}
+
+	for retry := 0; ; retry++ {
+		attempts++
+
 		err := tryDirLock(path, opts, true)
 		if err == nil {
-			l := &dirLock{path: path, opts: opts, stop: make(chan struct{}), done: make(chan struct{}), steals: steals}
-			if err := l.stamp(); err != nil {
-				_ = os.Remove(path)
-
-				return nil, err
-			}
-
-			go l.renew()
-
-			return l, nil
+			return held()
 		}
 
 		var stolen staleRemoved
 		if errors.As(err, &stolen) {
 			steals++
+			attempts++
 
 			if err := tryDirLock(path, opts, false); err == nil {
-				l := &dirLock{path: path, opts: opts, stop: make(chan struct{}), done: make(chan struct{}), steals: steals}
-				if err := l.stamp(); err != nil {
-					_ = os.Remove(path)
-
-					return nil, err
-				}
-
-				go l.renew()
-
-				return l, nil
+				return held()
 			} else if !errors.Is(err, errLockBusy) {
 				return nil, err
 			}
@@ -197,7 +200,7 @@ func acquireDirLock(path string, opts dirLockOptions) (*dirLock, error) {
 			return nil, err
 		}
 
-		if attempt >= opts.Retries {
+		if retry >= opts.Retries {
 			return nil, errLockBusy
 		}
 
@@ -231,8 +234,9 @@ func tryDirLock(path string, opts dirLockOptions, checkStale bool) error {
 
 	st, err := os.Stat(path)
 	if errors.Is(err, fs.ErrNotExist) {
-		// RELEASED BETWEEN THE MKDIR AND THE STAT: taken again at once, as the agent does.
-		return tryDirLock(path, opts, true)
+		// RELEASED BETWEEN THE MKDIR AND THE STAT: taken again at once without the staleness
+		// check, as proper-lockfile retries with stale 0.
+		return tryDirLock(path, opts, false)
 	}
 
 	if err != nil {
@@ -252,9 +256,15 @@ func tryDirLock(path string, opts dirLockOptions, checkStale bool) error {
 
 // stamp sets the lock's mtime from the holder's clock and remembers it, which is what a
 // later renewal compares the lock against.
+//
+// AS proper-lockfile 4.1.2's mtime probe DOES (mtime-precision.js), and as the agent's strace
+// shows (`utimensat` to the next whole second plus 5 ms right after each `mkdir`): the time
+// is the holder's clock rounded up, and what it remembers is the mtime read back.
 func (l *dirLock) stamp() error {
-	now := l.opts.Now().Truncate(time.Millisecond)
-	if err := os.Chtimes(l.path, now, now); err != nil {
+	now := l.opts.Now()
+	at := now.Truncate(time.Second).Add(time.Second + 5*time.Millisecond)
+
+	if err := os.Chtimes(l.path, at, at); err != nil {
 		return fmt.Errorf("agenthome: stamp the lock: %w", err)
 	}
 
@@ -264,33 +274,58 @@ func (l *dirLock) stamp() error {
 	}
 
 	l.mu.Lock()
-	l.mtime, l.lastUpdate = st.ModTime(), l.opts.Now()
+	l.mtime, l.lastUpdate = st.ModTime(), now
 	l.mu.Unlock()
 
 	return nil
 }
 
+// touch is a renewal's stamp, as proper-lockfile's updateLock makes it: the holder's clock at
+// millisecond precision, REMEMBERED AS WRITTEN rather than read back, so another holder's
+// stamp landing between the write and a read can never become this holder's own.
+func (l *dirLock) touch() error {
+	at := l.opts.Now().Truncate(time.Millisecond)
+	if err := os.Chtimes(l.path, at, at); err != nil {
+		return err
+	}
+
+	l.mu.Lock()
+	l.mtime, l.lastUpdate = at, l.opts.Now()
+	l.mu.Unlock()
+
+	return nil
+}
+
+// renewRetry is how soon a renewal that failed without losing the lock is tried again,
+// proper-lockfile's own second.
+const renewRetry = time.Second
+
 // renew is the holder's renewal loop: each Update it proves the lock's mtime is still the
 // one it set (another holder's removal or stamp makes it the agent's "compromised"), and
-// sets it again. A renewal later than Stale is compromised too.
+// sets it again. A renewal later than Stale is compromised too. A renewal that failed is
+// tried again after renewRetry.
 func (l *dirLock) renew() {
 	defer close(l.done)
 
-	tick := time.NewTicker(l.opts.Update)
-	defer tick.Stop()
+	timer := time.NewTimer(l.opts.Update)
+	defer timer.Stop()
 
 	for {
 		select {
 		case <-l.stop:
 			return
-		case <-tick.C:
+		case <-timer.C:
 		}
+
+		next := l.opts.Update
 
 		l.mu.Lock()
 		paused, mtime, last := l.paused, l.mtime, l.lastUpdate
 		l.mu.Unlock()
 
 		if paused {
+			timer.Reset(next)
+
 			continue
 		}
 
@@ -308,6 +343,8 @@ func (l *dirLock) renew() {
 				return
 			}
 
+			timer.Reset(renewRetry)
+
 			continue
 		case !st.ModTime().Equal(mtime):
 			l.compromise("the lock's mtime is not the one its holder set")
@@ -315,13 +352,17 @@ func (l *dirLock) renew() {
 			return
 		}
 
-		if err := l.stamp(); err != nil {
+		if err := l.touch(); err != nil {
 			if last.Add(l.opts.Stale).Before(l.opts.Now()) {
 				l.compromise("the lock could not be renewed within the stale threshold")
 
 				return
 			}
+
+			next = renewRetry
 		}
+
+		timer.Reset(next)
 	}
 }
 
@@ -350,9 +391,32 @@ func (l *dirLock) Compromised() string {
 
 // release ends renewals and removes the lock, unless it was compromised: a holder that lost
 // its lock must not remove another's.
+//
+// THE LOCK IS JUDGED AGAIN AS RENEWALS STOP, because a renewal sees a lost lock only at its
+// next tick: a holder that let go within one Update of losing its lock would otherwise never
+// say so, and Compromised read after release is the verdict.
 func (l *dirLock) release() error {
 	close(l.stop)
 	<-l.done
+
+	if l.Compromised() == "" {
+		st, err := os.Stat(l.path)
+
+		l.mu.Lock()
+		mtime := l.mtime
+		l.mu.Unlock()
+
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			l.compromise("the lock was removed")
+		case err != nil:
+			// COULD NOT TELL, said as such: the lock is left for its staleness to end rather
+			// than removed by a holder that may no longer own it.
+			l.compromise(couldNotTellLock)
+		case !st.ModTime().Equal(mtime):
+			l.compromise("the lock's mtime is not the one its holder set")
+		}
+	}
 
 	if l.Compromised() != "" {
 		return nil
@@ -370,16 +434,26 @@ func (l *dirLock) release() error {
 // standInTokens is a token endpoint that rotates its refresh token on every refresh, as a
 // subscription login's does: a refresh token is good once, and a second use of one is the
 // logout the agent would show. Only the orchestrator serves it.
+//
+// A REUSE IS ONLY A TOKEN THIS ENDPOINT ISSUED AND HAS SPENT: a token it never issued, or
+// none, is a malformed request (invalid_request), never counted as a logout. What it cannot
+// say is whether a real endpoint, seeing a reuse, would also revoke the newer token another
+// VM holds; it does not.
 type standInTokens struct {
 	mu      sync.Mutex
 	current string
+	spent   map[string]bool
 	serial  int
 	granted int
 	logouts int
+	unknown int
+	// arrived counts, per trial, the guests at the barrier, and open is closed once both are.
+	arrived map[int]int
+	open    map[int]chan struct{}
 }
 
 func newStandInTokens() *standInTokens {
-	return &standInTokens{}
+	return &standInTokens{spent: map[string]bool{}, arrived: map[int]int{}, open: map[int]chan struct{}{}}
 }
 
 // reset starts a new login and answers its first refresh token.
@@ -393,22 +467,39 @@ func (s *standInTokens) reset() string {
 	return s.current
 }
 
-// refresh answers a new refresh token for the current one, and a logout for any other.
-func (s *standInTokens) refresh(token string) (string, bool) {
+// refreshVerdict is what the endpoint made of a refresh.
+type refreshVerdict int
+
+const (
+	refreshGranted refreshVerdict = iota
+	refreshReused                 // a token it issued and has spent: the logout
+	refreshUnknown                // a token it never issued, or none
+)
+
+// refresh answers a new refresh token for the current one, a reuse for one it has spent,
+// and unknown for any other.
+func (s *standInTokens) refresh(token string) (string, refreshVerdict) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if token == "" || token != s.current {
+	switch {
+	case token != "" && token == s.current:
+	case s.spent[token]:
 		s.logouts++
 
-		return "", false
+		return "", refreshReused
+	default:
+		s.unknown++
+
+		return "", refreshUnknown
 	}
 
+	s.spent[token] = true
 	s.serial++
 	s.current = "rt-" + strconv.Itoa(s.serial)
 	s.granted++
 
-	return s.current, true
+	return s.current, refreshGranted
 }
 
 // counts answers how many refreshes it granted and how many logouts it gave.
@@ -419,7 +510,33 @@ func (s *standInTokens) counts() (int, int) {
 	return s.granted, s.logouts
 }
 
-// ServeHTTP is the endpoint: POST /reset, POST /token with refresh_token, GET /counts.
+// barrier waits until guests guests have arrived for trial, or limit passes, so a trial's
+// attempts start together however far one guest's earlier trials ran over.
+func (s *standInTokens) barrier(trial, guests int, limit time.Duration) bool {
+	s.mu.Lock()
+
+	ch, ok := s.open[trial]
+	if !ok {
+		ch = make(chan struct{})
+		s.open[trial] = ch
+	}
+
+	s.arrived[trial]++
+	if s.arrived[trial] == guests {
+		close(ch)
+	}
+	s.mu.Unlock()
+
+	select {
+	case <-ch:
+		return true
+	case <-time.After(limit):
+		return false
+	}
+}
+
+// ServeHTTP is the endpoint: POST /reset, POST /token with refresh_token, POST
+// /barrier?trial=K&guests=N, GET /counts.
 func (s *standInTokens) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.Method == http.MethodPost && r.URL.Path == "/reset":
@@ -431,17 +548,36 @@ func (s *standInTokens) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		next, ok := s.refresh(r.PostForm.Get("refresh_token"))
-		if !ok {
+		switch next, verdict := s.refresh(r.PostForm.Get("refresh_token")); verdict {
+		case refreshGranted:
+			writeJSON(w, http.StatusOK, map[string]string{"refresh_token": next})
+		case refreshReused:
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
+		default:
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_request"})
+		}
+	case r.Method == http.MethodPost && r.URL.Path == "/barrier":
+		trial, err1 := strconv.Atoi(r.URL.Query().Get("trial"))
+		guests, err2 := strconv.Atoi(r.URL.Query().Get("guests"))
+
+		if err1 != nil || err2 != nil || guests < 1 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_request"})
 
 			return
 		}
 
-		writeJSON(w, http.StatusOK, map[string]string{"refresh_token": next})
+		if !s.barrier(trial, guests, 4*time.Minute) {
+			writeJSON(w, http.StatusRequestTimeout, map[string]string{"error": "the other guest never arrived"})
+
+			return
+		}
+
+		writeJSON(w, http.StatusOK, map[string]int{"trial": trial})
 	case r.Method == http.MethodGet && r.URL.Path == "/counts":
-		refreshes, logouts := s.counts()
-		writeJSON(w, http.StatusOK, map[string]int{"refreshes": refreshes, "logouts": logouts})
+		s.mu.Lock()
+		refreshes, logouts, unknown := s.granted, s.logouts, s.unknown
+		s.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]int{"refreshes": refreshes, "logouts": logouts, "unknown": unknown})
 	default:
 		http.NotFound(w, r)
 	}
@@ -470,6 +606,7 @@ const (
 	outcomeLogout      = "logout"
 	outcomeBusy        = "lock_busy"
 	outcomeCouldNotTel = "could_not_tell"
+	outcomeAhead       = "other_guest_ahead"
 )
 
 func runRefreshProbe(t *testing.T, dir, guest string, emit func(probeLine)) {
@@ -492,25 +629,68 @@ func runRefreshProbe(t *testing.T, dir, guest string, emit func(probeLine)) {
 
 	creds := filepath.Join(dir, ".credentials.json")
 	client := &http.Client{Timeout: 30 * time.Second}
+	guests := probeInt(t, "BILLET_AGENTHOME_GUESTS", 0)
+	indeterminate := 0
 
 	for k := 1; k <= trials; k++ {
 		// ONE START FOR BOTH GUESTS, read from the host's clock as each guest's own: a
 		// skewed guest is told its offset and waits by the host's.
 		time.Sleep(time.Until(start.Add(time.Duration(k) * interval)))
 
-		began := time.Now()
-		outcome, detail, steals, compromised := refreshTrial(client, endpoint, creds, k, opts, stall, write)
+		// AND, WITH A BARRIER, NOT BEFORE THE OTHER GUEST IS READY FOR THE SAME TRIAL: a
+		// schedule alone lets a guest whose trials ran long drift a trial behind, and two
+		// guests a trial apart never contend.
+		if guests > 1 && !standInBarrier(endpoint, k, guests) {
+			emit(probeLine{Trial: k, Outcome: outcomeCouldNotTel, Detail: "the other guest never reached the trial"})
 
-		line := probeLine{Trial: k, Outcome: outcome, Detail: detail, Values: map[string]float64{
-			"ms": float64(time.Since(began).Microseconds()) / 1000, "steals": float64(steals),
+			indeterminate++
+
+			continue
+		}
+
+		began := time.Now()
+		r := refreshTrial(client, endpoint, creds, k, opts, stall, write)
+
+		if r.outcome == outcomeCouldNotTel || r.outcome == outcomeAhead {
+			indeterminate++
+		}
+
+		line := probeLine{Trial: k, Outcome: r.outcome, Detail: r.detail, Values: map[string]float64{
+			"ms": float64(time.Since(began).Microseconds()) / 1000, "steals": float64(r.steals),
+			"attempts": float64(r.attempts), "waited_ms": float64(r.waited.Microseconds()) / 1000,
 		}}
-		if compromised != "" {
+		if r.compromised != "" && r.compromised != couldNotTellLock {
 			line.Values["compromised"] = 1
-			line.Detail = strings.TrimSpace(line.Detail + " compromised: " + compromised)
+			line.Detail = strings.TrimSpace(line.Detail + " compromised: " + r.compromised)
 		}
 
 		emit(line)
 	}
+
+	// EVERY TRIAL IS STILL PRINTED, and then the run says it could not tell, rather than
+	// passing over trials that measured nothing.
+	if indeterminate > 0 {
+		t.Errorf("%d of %d trials could not tell what happened, or found the other guest a trial ahead",
+			indeterminate, trials)
+	}
+}
+
+// standInBarrier waits at the stand-in endpoint's barrier for trial, answering whether every
+// guest arrived.
+//
+// ITS OWN CLIENT, longer than the endpoint's own wait: the other guest's trial before may run
+// for tens of seconds at a long round trip.
+func standInBarrier(endpoint string, trial, guests int) bool {
+	client := &http.Client{Timeout: 5 * time.Minute}
+
+	resp, err := client.Post(fmt.Sprintf("%s/barrier?trial=%d&guests=%d", endpoint, trial, guests), "", nil)
+	if err != nil {
+		return false
+	}
+
+	_ = resp.Body.Close()
+
+	return resp.StatusCode == http.StatusOK
 }
 
 // refreshTrial is one login refresh as the agent makes it: take the lock, read the file,
@@ -519,30 +699,67 @@ func runRefreshProbe(t *testing.T, dir, guest string, emit func(probeLine)) {
 // renewals stopped, as a suspended process does.
 func refreshTrial(client *http.Client, endpoint, creds string, trial int, opts dirLockOptions,
 	stall time.Duration, write string,
-) (string, string, int, string) {
+) trialResult {
 	lock, err := acquireDirLock(creds+".lock", opts)
 	if errors.Is(err, errLockBusy) {
-		return outcomeBusy, "", 0, ""
+		return trialResult{outcome: outcomeBusy}
 	}
 
 	if err != nil {
-		return outcomeCouldNotTel, err.Error(), 0, ""
+		return trialResult{outcome: outcomeCouldNotTel, detail: err.Error()}
 	}
 
-	defer func() { _ = lock.release() }()
+	outcome, detail := refreshHeld(client, endpoint, creds, trial, lock, stall, write)
 
+	// THE VERDICT IS READ AFTER THE RELEASE, which is where a lock lost within one renewal
+	// period is found.
+	if err := lock.release(); err != nil {
+		outcome, detail = outcomeCouldNotTel, err.Error()
+	}
+
+	r := trialResult{outcome: outcome, detail: detail, steals: lock.steals, attempts: lock.attempts,
+		waited: lock.waited, compromised: lock.Compromised()}
+	if r.compromised == couldNotTellLock {
+		r.outcome, r.detail = outcomeCouldNotTel, couldNotTellLock
+	}
+
+	return r
+}
+
+// couldNotTellLock is a release that could not read its lock, so cannot say whether it was
+// still the holder's.
+const couldNotTellLock = "could not tell whether the lock was still this holder's"
+
+// trialResult is one trial in one guest: its outcome and what taking the lock cost.
+type trialResult struct {
+	outcome, detail string
+	steals          int
+	attempts        int
+	waited          time.Duration
+	compromised     string
+}
+
+// refreshHeld is a trial's work while it holds the lock.
+func refreshHeld(client *http.Client, endpoint, creds string, trial int, lock *dirLock, stall time.Duration,
+	write string,
+) (string, string) {
 	raw, err := os.ReadFile(creds)
 	if err != nil {
-		return outcomeCouldNotTel, "read the credentials: " + err.Error(), lock.steals, ""
+		return outcomeCouldNotTel, "read the credentials: " + err.Error()
 	}
 
 	var c standInCredentials
 	if err := json.Unmarshal(raw, &c); err != nil {
-		return outcomeCouldNotTel, "the credentials do not parse", lock.steals, ""
+		return outcomeCouldNotTel, "the credentials do not parse"
 	}
 
-	if c.Trial >= trial {
-		return outcomeAdopted, "", lock.steals, lock.Compromised()
+	// EXACTLY THIS TRIAL'S REFRESH IS ADOPTED: a file already past it says the other guest ran
+	// ahead, and is no proof the two contended.
+	switch {
+	case c.Trial == trial:
+		return outcomeAdopted, ""
+	case c.Trial > trial:
+		return outcomeAhead, "the credentials were already refreshed for trial " + strconv.Itoa(c.Trial)
 	}
 
 	if stall > 0 {
@@ -553,38 +770,47 @@ func refreshTrial(client *http.Client, endpoint, creds string, trial int, opts d
 
 	resp, err := client.PostForm(endpoint+"/token", url.Values{"refresh_token": {c.RefreshToken}})
 	if err != nil {
-		return outcomeCouldNotTel, "post the refresh: " + err.Error(), lock.steals, lock.Compromised()
+		return outcomeCouldNotTel, "post the refresh: " + err.Error()
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
 	_ = resp.Body.Close()
 
 	if err != nil {
-		return outcomeCouldNotTel, "read the refresh's answer: " + err.Error(), lock.steals, lock.Compromised()
+		return outcomeCouldNotTel, "read the refresh's answer: " + err.Error()
 	}
 
+	// A LOGOUT IS THE ENDPOINT SAYING THE TOKEN WAS SPENT (invalid_grant); any other refusal
+	// is a request this probe got wrong, which says nothing either way.
 	if resp.StatusCode == http.StatusBadRequest {
-		return outcomeLogout, "", lock.steals, lock.Compromised()
+		var refusal struct {
+			Error string `json:"error"`
+		}
+
+		if json.Unmarshal(body, &refusal) == nil && refusal.Error == "invalid_grant" {
+			return outcomeLogout, ""
+		}
+
+		return outcomeCouldNotTel, "the refresh was refused as malformed"
 	}
 
 	var answer struct {
 		RefreshToken string `json:"refresh_token"`
 	}
 	if resp.StatusCode != http.StatusOK || json.Unmarshal(body, &answer) != nil || answer.RefreshToken == "" {
-		return outcomeCouldNotTel, "the refresh answered " + strconv.Itoa(resp.StatusCode), lock.steals,
-			lock.Compromised()
+		return outcomeCouldNotTel, "the refresh answered " + strconv.Itoa(resp.StatusCode)
 	}
 
 	next, err := json.Marshal(standInCredentials{RefreshToken: answer.RefreshToken, Trial: trial})
 	if err != nil {
-		return outcomeCouldNotTel, err.Error(), lock.steals, lock.Compromised()
+		return outcomeCouldNotTel, err.Error()
 	}
 
 	if err := writeDocument(creds, next, write); err != nil {
-		return outcomeCouldNotTel, "write the credentials: " + err.Error(), lock.steals, lock.Compromised()
+		return outcomeCouldNotTel, "write the credentials: " + err.Error()
 	}
 
-	return outcomeRefreshed, "", lock.steals, lock.Compromised()
+	return outcomeRefreshed, ""
 }
 
 // writeDocument writes a whole document as the agent does: "rename" writes a temporary
@@ -639,13 +865,12 @@ func runAppendProbe(t *testing.T, dir, guest string, emit func(probeLine)) {
 		t.Fatalf("make the transcript's directory: %v", err)
 	}
 
-	line := append(bytes.Repeat([]byte("x"), size-1), '\n')
 	samples := make([]time.Duration, 0, count)
 
-	for range count {
+	for i := range count {
 		began := time.Now()
 
-		if err := appendOnce(path, line, sync); err != nil {
+		if err := appendOnce(path, appendLine(i, size), sync); err != nil {
 			emit(probeLine{Outcome: outcomeCouldNotTel, Detail: err.Error()})
 			t.Fatalf("append: %v", err)
 		}
@@ -653,20 +878,42 @@ func runAppendProbe(t *testing.T, dir, guest string, emit func(probeLine)) {
 		samples = append(samples, time.Since(began))
 	}
 
-	st, err := os.Stat(path)
+	// EVERY LINE, WHOLE AND IN ORDER, not only as many bytes as were written.
+	got, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("read the transcript back: %v", err)
 	}
 
 	outcome := "ok"
-	if st.Size() != int64(count*size) {
+	if !bytes.Equal(got, appendLines(count, size)) {
 		outcome = "failed"
 	}
 
 	values := percentiles(samples)
-	values["bytes"] = float64(st.Size())
+	values["bytes"] = float64(len(got))
 
 	emit(probeLine{Outcome: outcome, Values: values})
+
+	if outcome != "ok" {
+		t.Errorf("the transcript read back is not the %d lines appended", count)
+	}
+}
+
+// appendLine is the i'th line the append probe writes: its number, padded to size bytes.
+func appendLine(i, size int) []byte {
+	head := fmt.Appendf(nil, "%08d ", i)
+
+	return append(append(head, bytes.Repeat([]byte("x"), max(size-len(head)-1, 0))...), '\n')
+}
+
+// appendLines is what count appends leave in a file.
+func appendLines(count, size int) []byte {
+	var b []byte
+	for i := range count {
+		b = append(b, appendLine(i, size)...)
+	}
+
+	return b
 }
 
 // appendOnce opens, appends one line and closes, as the agent appends a transcript line,
@@ -730,7 +977,7 @@ func runRewriteProbe(t *testing.T, dir, guest string, emit func(probeLine)) {
 		MaxBackoff: time.Second, Now: time.Now,
 	}
 
-	corrupt, lost, busy := 0, 0, 0
+	corrupt, lost, busy, written := 0, 0, 0, 0
 
 	for round := 1; round <= rounds; round++ {
 		var lock *dirLock
@@ -760,12 +1007,14 @@ func runRewriteProbe(t *testing.T, dir, guest string, emit func(probeLine)) {
 			t.Fatalf("read the document: %v", readErr)
 		}
 
-		// OUR OWN LAST WRITE IS IN WHAT WE READ, or the other writer's rewrite lost it.
-		if round > 1 && doc[guest] != round-1 {
+		// OUR OWN LAST WRITE IS IN WHAT WE READ, or the other writer's rewrite lost it: the
+		// round we last wrote, not the round before, since a round refused the lock wrote none.
+		if written > 0 && doc[guest] != written {
 			lost++
 		}
 
 		doc[guest] = round
+		written = round
 
 		data, err := json.Marshal(doc)
 		if err != nil {
@@ -822,70 +1071,98 @@ func runLinkCutProbe(t *testing.T, dir, guest string, emit func(probeLine)) {
 		t.Fatalf("make the transcript's directory: %v", err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), duration)
-	defer cancel()
+	grace := probeMillis(t, "BILLET_AGENTHOME_GRACE_MS", time.Minute)
 
-	written, failed := 0, 0
-	var firstFail, lastFail time.Time
+	type done struct {
+		seq   int
+		began time.Time
+		took  time.Duration
+		err   error
+	}
+
+	// EVERY TICK STARTS A WRITE, whatever the earlier ones are doing: a write on a cut link can
+	// block in the kernel for as long as the client waits, and one that blocked the loop would
+	// make the schedule the measurement's casualty. Each answers when it ends, however late.
+	results := make(chan done, 1024)
+	pending := map[int]time.Time{}
+	counts := map[string]int{}
+
+	record := func(d done) {
+		delete(pending, d.seq)
+
+		values := map[string]float64{"seq": float64(d.seq), "ms": float64(d.took.Microseconds()) / 1000,
+			"at_unix_ms": float64(d.began.UnixMilli())}
+
+		outcome := "acknowledged"
+
+		switch {
+		case d.err != nil:
+			outcome = "refused"
+		case d.took > 30*time.Second:
+			outcome = "acknowledged_late"
+		}
+
+		counts[outcome]++
+
+		line := probeLine{Trial: d.seq, Outcome: outcome, Values: values}
+		if d.err != nil {
+			line.Detail = d.err.Error()
+		}
+
+		emit(line)
+	}
 
 	tick := time.NewTicker(every)
-	defer tick.Stop()
+	stop := time.After(duration)
 
 	for seq := 1; ; seq++ {
 		select {
-		case <-ctx.Done():
-			emit(probeLine{Outcome: "ok", Values: map[string]float64{
-				"written": float64(written), "failed": float64(failed),
-				"first_fail_unix_ms": unixMillisOrZero(firstFail), "last_fail_unix_ms": unixMillisOrZero(lastFail),
-			}})
+		case <-stop:
+			tick.Stop()
+
+			// THE WRITES STILL OUT are waited on for a grace, and what never answered is
+			// unacknowledged: not failed, since it may yet land.
+			wait := time.After(grace)
+
+			for len(pending) > 0 {
+				select {
+				case d := <-results:
+					record(d)
+				case <-wait:
+					for s, began := range pending {
+						counts["unacknowledged"]++
+
+						emit(probeLine{Trial: s, Outcome: "unacknowledged", Values: map[string]float64{
+							"seq": float64(s), "at_unix_ms": float64(began.UnixMilli())}})
+					}
+
+					pending = map[int]time.Time{}
+				}
+			}
+
+			summary := map[string]float64{}
+			for k, v := range counts {
+				summary[k] = float64(v)
+			}
+
+			emit(probeLine{Outcome: "summary", Values: summary})
 
 			return
+		case d := <-results:
+			record(d)
+			seq--
+
+			continue
 		case <-tick.C:
 		}
 
-		// EACH WRITE IN A GOROUTINE OF ITS OWN WITH A BOUND, because a write on a cut link
-		// can block in the kernel for as long as the client waits, and the timeline is the
-		// measurement.
 		began := time.Now()
+		pending[seq] = began
 		line := fmt.Appendf(nil, "{\"seq\":%d,\"at\":%d}\n", seq, began.UnixMilli())
-		result := make(chan error, 1)
 
-		go func() { result <- appendOnce(path, line, true) }()
-
-		var err error
-
-		select {
-		case err = <-result:
-		case <-time.After(30 * time.Second):
-			err = errors.New("blocked for 30 s")
-		}
-
-		values := map[string]float64{"seq": float64(seq), "ms": float64(time.Since(began).Microseconds()) / 1000,
-			"at_unix_ms": float64(began.UnixMilli())}
-
-		if err != nil {
-			failed++
-			if firstFail.IsZero() {
-				firstFail = began
-			}
-
-			lastFail = began
-
-			emit(probeLine{Trial: seq, Outcome: "failed", Detail: err.Error(), Values: values})
-
-			continue
-		}
-
-		written++
-
-		emit(probeLine{Trial: seq, Outcome: "ok", Values: values})
+		go func(seq int) {
+			err := appendOnce(path, line, true)
+			results <- done{seq: seq, began: began, took: time.Since(began), err: err}
+		}(seq)
 	}
-}
-
-func unixMillisOrZero(t time.Time) float64 {
-	if t.IsZero() {
-		return 0
-	}
-
-	return float64(t.UnixMilli())
 }
