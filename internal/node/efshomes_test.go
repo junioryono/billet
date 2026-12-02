@@ -38,6 +38,10 @@ type efsTestHomes struct {
 	renewed   []string
 	committed []string
 	detached  []string
+	// released are the tunnels a renewal made and let go of; commitErr fails every
+	// commit, the made tunnel's among them.
+	released  []string
+	commitErr error
 	// noTunnel answers a home with no tunnel; renewErr fails every renewal.
 	noTunnel bool
 	renewErr error
@@ -58,7 +62,15 @@ func (h *efsTestHomes) answer(compute string) HomeAttachment {
 		h.tunnels[compute] = t
 	}
 
-	att := HomeAttachment{Made: made, Guest: agentauth.GuestHome{Kind: agentauth.HomeKindNFS,
+	att := HomeAttachment{Made: made, Release: func() error {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+
+		h.released = append(h.released, compute)
+		delete(h.tunnels, compute)
+
+		return nil
+	}, Guest: agentauth.GuestHome{Kind: agentauth.HomeKindNFS,
 		NFS: &agentauth.NFSHome{Port: agentauth.NFSPort, FileSystem: "fs-0123456789abcdef0",
 			AccessPoint: "fsap-0123456789abcdef0", UID: 1_000_000_001}}, Tunnel: t, Where: efsWhere}
 	if h.noTunnel {
@@ -89,16 +101,19 @@ func (h *efsTestHomes) Renew(_ context.Context, compute string, _ agentauth.Home
 
 	att := h.answer(compute)
 
-	// A RENEWAL OF A TUNNEL HELD IS STAGED, as the EFS attacher's is.
-	if !att.Made {
-		att.Commit = func() error {
-			h.mu.Lock()
-			defer h.mu.Unlock()
+	// A RENEWAL IS STAGED, as the EFS attacher's is: a held tunnel's credential, and a made
+	// one's expiry.
+	att.Commit = func() error {
+		h.mu.Lock()
+		defer h.mu.Unlock()
 
-			h.committed = append(h.committed, compute)
-
-			return nil
+		if h.commitErr != nil {
+			return h.commitErr
 		}
+
+		h.committed = append(h.committed, compute)
+
+		return nil
 	}
 
 	return att, nil
@@ -402,8 +417,55 @@ func TestADeliverGivesNoHomeThisNodeNeverGave(t *testing.T) {
 			t.Fatal("a refused serve was answered OK")
 		}
 
-		if !slices.Equal(homes.detached, []string{cmd.Compute}) {
-			t.Errorf("a tunnel the renewal made and the backend refused was not let go: %v", homes.detached)
+		if !slices.Equal(homes.released, []string{cmd.Compute}) || len(homes.detached) != 0 {
+			t.Errorf("a tunnel the renewal made and the backend refused was released %v and detached %v, want "+
+				"released alone", homes.released, homes.detached)
+		}
+	})
+
+	// A TUNNEL A RENEWAL MADE WHOSE COMMIT IS REFUSED IS LET GO, and the next renewal makes
+	// another under a credential that works.
+	t.Run("a refused commit", func(t *testing.T) {
+		t.Parallel()
+
+		homes := &efsTestHomes{}
+		r, host := efsRunner(t, homes)
+
+		cmd := aLaunch()
+		cmd.Deliveries = nodeapi.WorkspaceDeliveries{anEFSHomeDelivery("ASIAEXAMPLEEXAMPLE01")}
+
+		if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, false); !res.OK {
+			t.Fatalf("the launch answered %+v (%s)", res.Workspace, res.Error)
+		}
+
+		homes.forget()
+
+		homes.mu.Lock()
+		homes.commitErr = errors.New("the home's credential expired before it was given")
+		homes.mu.Unlock()
+
+		deliver := aDeliverOf(cmd, anEFSHomeDelivery("ASIAEXAMPLEEXAMPLE02"))
+
+		if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceDeliver, deliver, false); res.OK ||
+			!strings.Contains(res.Error, "expired") {
+			t.Fatalf("a renewal whose commit was refused answered %+v (%s)", res.Workspace, res.Error)
+		}
+
+		if !slices.Equal(homes.released, []string{cmd.Compute}) {
+			t.Errorf("the tunnel the renewal made was released %v, want once", homes.released)
+		}
+
+		homes.mu.Lock()
+		homes.commitErr = nil
+		homes.mu.Unlock()
+
+		if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceDeliver, deliver, false); !res.OK {
+			t.Fatalf("the next renewal answered %+v (%s)", res.Workspace, res.Error)
+		}
+
+		if len(host.served) != 2 || !slices.Equal(homes.committed, []string{cmd.Compute}) {
+			t.Errorf("served %v and committed %v, want the next renewal's tunnel served and committed", host.served,
+				homes.committed)
 		}
 	})
 

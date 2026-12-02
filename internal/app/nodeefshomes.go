@@ -190,7 +190,21 @@ func (e *efsHomes) attach(compute string, req agentauth.HomeRequest, staged bool
 		}
 	}
 
+	// LETTING GO OF THIS TUNNEL AND NO OTHER: the compute's may be another by the time a
+	// failure is answered.
+	mine := t
+	release := func() error {
+		e.mu.Lock()
+		if e.tunnels[compute] == mine {
+			delete(e.tunnels, compute)
+		}
+		e.mu.Unlock()
+
+		return mine.tunnel.Close()
+	}
+
 	return node.HomeAttachment{
+		Release: release,
 		Guest: agentauth.GuestHome{Kind: agentauth.HomeKindNFS, NFS: &agentauth.NFSHome{Port: agentauth.NFSPort,
 			FileSystem: h.FileSystem, AccessPoint: h.AccessPoint, UID: h.UID}},
 		Tunnel: t.tunnel,

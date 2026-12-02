@@ -137,11 +137,7 @@ func (p *Provider) ServeWorkspaceHome(ctx context.Context, id, workspace string,
 		// answering its DHCP; the home's tunnel is served again there.
 		if err := p.vmmInHeldNamespace(j); err != nil {
 			if errors.Is(err, errOtherNamespace) {
-				if w := p.workspaces.get(j.id); w != nil {
-					w.ready.Store(false)
-				}
-
-				p.workspaces.drop(j.id)
+				p.dropStaleWorkspace(j.id)
 			}
 
 			return fmt.Errorf("firecracker: %w: %s: %w", errHomeUnanswered, j.id, err)
@@ -151,6 +147,26 @@ func (p *Provider) ServeWorkspaceHome(ctx context.Context, id, workspace string,
 
 		return err
 	})
+}
+
+// dropStaleWorkspace lets go of the namespace handle held for instance once it is proved
+// not its VMM's, and the home's listener this process made in it: the tunnel's accept
+// ends with it, and with that what the listener admitted, even when no recovery serves
+// the VMM's own namespace after. Called under the lease's lock.
+func (p *Provider) dropStaleWorkspace(instance string) {
+	if w := p.workspaces.get(instance); w != nil {
+		w.ready.Store(false)
+
+		w.homeMu.Lock()
+		if w.homeListener != nil {
+			_ = w.homeListener.Close()
+		}
+
+		w.homeTunnel, w.homeListener = nil, nil
+		w.homeMu.Unlock()
+	}
+
+	p.workspaces.drop(instance)
 }
 
 // vmmInHeldNamespace says j's VMM is running in the namespace this process holds for it.
@@ -205,9 +221,24 @@ func (p *Provider) serveHomeLocked(ctx context.Context, j jail, res resources, w
 	}
 
 	w := p.workspaces.get(j.id)
-	if w == nil || !w.ready.Load() {
-		return agentauth.GuestHome{}, fmt.Errorf("firecracker: %w: %s's namespace is not held ready by this "+
-			"process", errHomeUnanswered, j.id)
+	if w == nil {
+		return agentauth.GuestHome{}, fmt.Errorf("firecracker: %w: %s's namespace is not held by this process",
+			errHomeUnanswered, j.id)
+	}
+
+	// ONE HELD AND NOT MARKED READY (a launch whose unwind could not stop its VMM, #1070) IS
+	// SERVED ONCE PROVED THE VMM'S, as a preview's dial proves it, and let go once proved
+	// another's: otherwise nothing in this process would ever serve it, since a recovery
+	// passes over a handle still answering its DHCP.
+	if !w.ready.Load() {
+		if err := p.vmmInHeldNamespace(j); err != nil {
+			if errors.Is(err, errOtherNamespace) {
+				p.dropStaleWorkspace(j.id)
+			}
+
+			return agentauth.GuestHome{}, fmt.Errorf("firecracker: %w: %s's namespace is not proved its VMM's: %w",
+				errHomeUnanswered, j.id, err)
+		}
 	}
 
 	gateway := n.lease.Gateway.Addr()

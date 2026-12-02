@@ -1268,16 +1268,16 @@ func (p *Provider) keepWorkspace(ctx context.Context, name string) bool {
 
 		switch err := sameNamespace(ns, old.ns); {
 		case errors.Is(err, errOtherNamespace):
-			// PROVED ANOTHER NAMESPACE THAN THE VMM'S: the one held is let go, whatever
-			// becomes of this recovery, so nothing is served, dialled or ruled through it, a
-			// launch asked again opens the VMM's own, and the home's tunnel is served again
-			// there.
-			old.ready.Store(false)
-			p.workspaces.drop(name)
+			// PROVED ANOTHER NAMESPACE THAN THE VMM'S: the one held is let go, its home's
+			// listener with it, whatever becomes of this recovery, so nothing is served,
+			// dialled or ruled through it, a launch asked again opens the VMM's own, and the
+			// home's tunnel is served again there.
+			p.dropStaleWorkspace(name)
 		case tunnel == nil:
 		case err != nil:
-			// NOT PROVED THE VMM'S EITHER, so nothing is served or dialled through it until a
-			// recovery proves one: a launch asked again and a renewal open the VMM's own.
+			// NOT PROVED THE VMM'S EITHER: no longer taken as ready, so a dial and a home's
+			// serve each prove the VMM's namespace for themselves first, until a recovery
+			// that can read both serves it again.
 			old.ready.Store(false)
 			w.close()
 			p.log.Warn("could not tell a running workspace's namespace from the one held, which carries its home; "+

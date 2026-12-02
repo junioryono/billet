@@ -14,6 +14,7 @@ import (
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/efstunnel"
 	"github.com/junioryono/billet/internal/nodeapi"
+	"github.com/junioryono/billet/internal/workspacenet"
 )
 
 // nodeEFS is a node's node.efs_homes, the file system efsRequest names.
@@ -235,6 +236,17 @@ func carryOn(t *testing.T, tun interface {
 	}
 }
 
+// NFS'S PORT IS ONE NUMBER, as the guest mounts on, the namespace admits and listens on, and
+// the tunnel dials: three leaves that import nothing of one another each name it.
+func TestNFSsPortIsOneNumber(t *testing.T) {
+	t.Parallel()
+
+	if agentauth.NFSPort != workspacenet.HomePort || workspacenet.HomePort != efstunnel.Port {
+		t.Errorf("NFS's port is %d to the guest, %d to the namespace and %d to the tunnel", agentauth.NFSPort,
+			workspacenet.HomePort, efstunnel.Port)
+	}
+}
+
 // A TUNNEL THAT REACHES NO GUEST GIVES WAY TO THE HOME THAT IS THE GUEST'S: one made for a
 // home its backend refused, never served, is let go and another made, where one carrying
 // a listener is never pointed elsewhere.
@@ -332,6 +344,30 @@ func TestARenewalsNewTunnelIsRefusedPastItsExpiry(t *testing.T) {
 
 	if err := made.Commit(); err == nil || !strings.Contains(err.Error(), "expired") {
 		t.Errorf("a commit at the credential's expiry answered %v", err)
+	}
+
+	// LET GO BY ITS OWN RELEASE, which takes this tunnel and no other from the compute.
+	if err := made.Release(); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+
+	if _, held := e.tunnels["compute-1"]; held {
+		t.Error("a released tunnel is still the compute's")
+	}
+
+	e.now = func() time.Time { return time.Date(2026, 12, 2, 4, 0, 0, 0, time.UTC) }
+
+	next, err := e.Renew(t.Context(), "compute-1", efsRequest(apA, 1_000_000_001, "ASIAEXAMPLEEXAMPLE02"))
+	if err != nil || !next.Made {
+		t.Fatalf("the next renewal after a release made no tunnel: %v", err)
+	}
+
+	if err := made.Release(); err != nil {
+		t.Fatalf("Release again: %v", err)
+	}
+
+	if got := e.tunnels["compute-1"]; got == nil || got.tunnel != next.Tunnel {
+		t.Error("an earlier tunnel's release took the compute's newer one")
 	}
 }
 

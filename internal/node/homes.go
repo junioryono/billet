@@ -60,6 +60,10 @@ type HomeAttachment struct {
 	// targets: called only once the backend served the home, so a renewal it refused changes
 	// nothing the guest's home runs through.
 	Commit func() error
+	// Release, with Made, lets go of the tunnel this attach made and no other: a renewal
+	// that fails after making one calls it, never a Detach that would close whatever the
+	// compute's tunnel is by then.
+	Release func() error
 	// Where is where the attacher gave it, in Where's terms: a home given anywhere but
 	// where the record says is not delivered.
 	Where string
@@ -182,7 +186,9 @@ func (a HomeAttachment) reachable() error {
 // backend serve the tunnel that carries it, which after this process restarted is a new
 // one: only a home this node recorded giving compute, of the same backend and owner, at
 // the store its attacher says now, never one held for an operator.
-func (r *Runner) renewHome(ctx context.Context, compute, name, workspaceID string, req agentauth.HomeRequest) error {
+func (r *Runner) renewHome(ctx context.Context, compute, name, workspaceID string, req agentauth.HomeRequest) (
+	err error,
+) {
 	a, err := r.homeAttacher(req)
 	if err != nil {
 		return err
@@ -230,6 +236,15 @@ func (r *Runner) renewHome(ctx context.Context, compute, name, workspaceID strin
 		return fmt.Errorf("renew the owner's home: %w", err)
 	}
 
+	// A TUNNEL THIS RENEWAL MADE IS LET GO ON ANY FAILURE AFTER: it was served nothing, or
+	// its credential was refused, and kept it would refuse the next renewal's home as
+	// another one's.
+	defer func() {
+		if err != nil && att.Made && att.Release != nil {
+			err = errors.Join(err, att.Release())
+		}
+	}()
+
 	if att.Where != where {
 		return fmt.Errorf("renew the owner's home: it was renewed at %s, and the record says %s: %w", att.Where, where,
 			errStoreMoved)
@@ -248,27 +263,13 @@ func (r *Runner) renewHome(ctx context.Context, compute, name, workspaceID strin
 		return err
 	}
 
-	// A TUNNEL THIS RENEWAL MADE AND THE BACKEND REFUSED IS LET GO: it was handed no
-	// listener, and kept it would refuse the next renewal's home as another one's.
 	if err := server.ServeWorkspaceHome(ctx, name, workspaceID, att.Guest, att.Tunnel); err != nil {
-		if att.Made {
-			err = errors.Join(err, a.Detach(ctx, compute, req))
-		}
-
 		return err
 	}
 
 	if att.Commit != nil {
 		if err := att.Commit(); err != nil {
-			err = fmt.Errorf("renew the owner's home: %w", err)
-
-			// A TUNNEL THIS RENEWAL MADE, WHOSE CREDENTIAL WAS REFUSED AT ITS COMMIT, IS LET
-			// GO: the next renewal makes one under a credential that works.
-			if att.Made {
-				err = errors.Join(err, a.Detach(ctx, compute, req))
-			}
-
-			return err
+			return fmt.Errorf("renew the owner's home: %w", err)
 		}
 	}
 

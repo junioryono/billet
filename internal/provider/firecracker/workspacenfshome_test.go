@@ -237,6 +237,14 @@ func TestARunningWorkspacesNFSHomeIsServedByItsNewTunnel(t *testing.T) {
 	// next recovery serves the VMM's own.
 	stale := h.p.workspaces.get(theInstance)
 
+	stale.homeMu.Lock()
+	staleListener := stale.homeListener
+	stale.homeMu.Unlock()
+
+	if staleListener == nil {
+		t.Fatal("the held handle records no home listener, so this proves nothing")
+	}
+
 	h.p.openNS = func(int) (netNamespace, error) { return &fakeNS{path: "/proc/99/ns/net"}, nil }
 
 	if err := h.p.ServeWorkspaceHome(t.Context(), theInstance, theWorkspaceID, anNFSHome(), other); err == nil ||
@@ -248,13 +256,41 @@ func TestARunningWorkspacesNFSHomeIsServedByItsNewTunnel(t *testing.T) {
 		t.Fatal("a handle proved another namespace than the VMM's is still held, or still serving its DHCP")
 	}
 
-	// THE RECOVERY THAT FOLLOWS SERVES THE VMM'S NAMESPACE, as the kernel names its pid's.
-	h.p.openNS = func(int) (netNamespace, error) { return &fakeNS{path: ns.path}, nil }
+	// AND THE HOME'S LISTENER IN IT IS CLOSED, so the tunnel carries nothing there.
+	d := net.Dialer{Timeout: 5 * time.Second}
+
+	if c, err := d.DialContext(t.Context(), "tcp4", staleListener.Addr().String()); err == nil {
+		_ = c.Close()
+
+		t.Error("the home's listener in a namespace proved stale still accepts")
+	}
+
+	// THE RECOVERY THAT FOLLOWS SERVES THE VMM'S NAMESPACE, as the kernel names its pid's,
+	// and the home's tunnel is served again there, in the recovered handle.
+	recovered := &fakeNS{path: ns.path}
+	h.p.openNS = func(int) (netNamespace, error) { return recovered, nil }
 
 	h.p.KeepWorkspaces(t.Context(), []*provider.Instance{{Name: theInstance, Running: true}})
 
 	if h.p.workspaces.get(theInstance) == nil {
 		t.Fatal("the recovery after a stale handle was let go served nothing")
+	}
+
+	before := renewed.count()
+
+	if err := h.p.ServeWorkspaceHome(t.Context(), theInstance, theWorkspaceID, anNFSHome(), renewed); err != nil {
+		t.Fatalf("serving the home in the recovered namespace: %v", err)
+	}
+
+	renewed.waitServed(t)
+
+	recovered.mu.Lock()
+	again := len(recovered.homes)
+	recovered.mu.Unlock()
+
+	if again != 1 || renewed.count() != before+1 {
+		t.Errorf("the recovered namespace listened %d times and the tunnel was served %d more, want once each",
+			again, renewed.count()-before)
 	}
 
 	// ANOTHER HOME THAN ITS GUEST WAS RECORDED TO MOUNT IS NEVER CARRIED TO THAT MOUNT.
@@ -363,6 +399,53 @@ func TestAReplacedNamespaceHandleKeepsItsHomesTunnel(t *testing.T) {
 	if listens != 1 || tunnel.count() != 1 {
 		t.Errorf("the namespace listened %d times and the tunnel was handed %d, want the one listener kept", listens,
 			tunnel.count())
+	}
+}
+
+// A HANDLE HELD AND NEVER MARKED READY (#1070's unwind) IS SERVED ONCE PROVED THE VMM'S,
+// and let go once proved another's: nothing else in this process would serve it.
+func TestAnUnreadyHandleIsServedOnceProvedTheVMMs(t *testing.T) {
+	t.Parallel()
+
+	h, _, _, ns := checkoutHarnessOn(t)
+	_, launch := receiverOn(t, h)
+
+	if _, err := launch(anNFSHomeSpec(t, newServedTunnel(t))); err != nil {
+		t.Fatalf("LaunchWorkspace: %v", err)
+	}
+
+	held := h.p.workspaces.get(theInstance)
+	held.ready.Store(false)
+
+	h.p.pidOwner = func(int, string) (bool, error) { return true, nil }
+	h.p.openNS = func(int) (netNamespace, error) { return &fakeNS{path: ns.path}, nil }
+
+	j := h.p.jailFor(theInstance)
+
+	res, err := resourcesOf(j)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	proved := newServedTunnel(t)
+
+	if _, err := h.p.serveHomeLocked(t.Context(), j, res, theWorkspaceID, anNFSHome(), proved); err != nil {
+		t.Fatalf("an unready handle proved the VMM's was not served: %v", err)
+	}
+
+	proved.waitServed(t)
+
+	h.p.openNS = func(int) (netNamespace, error) { return &fakeNS{path: "/proc/66/ns/net"}, nil }
+
+	other := newServedTunnel(t)
+
+	if _, err := h.p.serveHomeLocked(t.Context(), j, res, theWorkspaceID, anNFSHome(), other); err == nil ||
+		other.count() != 0 {
+		t.Errorf("an unready handle proved another's was served: %v, %d", err, other.count())
+	}
+
+	if h.p.workspaces.get(theInstance) != nil {
+		t.Error("an unready handle proved another's is still held")
 	}
 }
 
