@@ -80,11 +80,23 @@ func (p *Provider) askCloneLocked(ctx context.Context, j jail, res *resources, c
 			return nil
 		}
 
+		// NO LONGER RECORDED ASKED BEFORE THE KEY IS EMPTIED: a withdrawal that ends partway
+		// leaves a request that may or may not be in the metadata (requested, not asked),
+		// which says could-not-tell and which a launch asking the clone writes again, never
+		// a record saying asked over a key emptied.
+		if res.CloneAsked {
+			res.CloneAsked = false
+
+			if err := p.writeResources(j, *res); err != nil {
+				return fmt.Errorf("%w: %w", errCloneUnasked, err)
+			}
+		}
+
 		if err := p.mergeMetadataLocked(ctx, j, checkoutCloneKey, "", "checkout's clone"); err != nil {
 			return fmt.Errorf("%w: withdraw the request: %w", errCloneUnasked, err)
 		}
 
-		res.CloneRequested, res.CloneAsked = false, false
+		res.CloneRequested = false
 
 		if err := p.writeResources(j, *res); err != nil {
 			return fmt.Errorf("%w: %w", errCloneUnasked, err)

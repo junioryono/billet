@@ -446,3 +446,40 @@ func TestACreateNamingARefGitRefusesIsRefused(t *testing.T) {
 		t.Fatalf("the same create at a ref git takes = %v", err)
 	}
 }
+
+// AN ANSWER IN NO FORM A HOST GIVES IS SILENCE (#1150): it settles nothing and spaces the
+// asks out as an unanswered one does, never putting them back at the find interval.
+func TestAMalformedAnswerIsAskedLessOftenLikeSilence(t *testing.T) {
+	t.Parallel()
+
+	ctl, a, wire, clock := cloneController(t)
+
+	wire.mu.Lock()
+	wire.clone = &nodeapi.CloneOutcome{State: "cloning"}
+	wire.mu.Unlock()
+
+	ws := runningWorkspace(t, ctl, a)
+
+	asks := func(advance time.Duration) int {
+		t.Helper()
+
+		before := wire.count(nodeapi.CommandWorkspaceClone)
+
+		clock.advance(advance)
+		passes(t, ctl, 1)
+
+		return wire.count(nodeapi.CommandWorkspaceClone) - before
+	}
+
+	if got := asks(31 * time.Second); got != 0 {
+		t.Fatalf("a guest whose answer was malformed was asked again %d times within twice the interval", got)
+	}
+
+	if got := asks(31 * time.Second); got != 1 {
+		t.Fatalf("a guest whose answer was malformed was asked %d times past twice the interval, want once", got)
+	}
+
+	if state, _ := cloneOf(t, a, ws.ID); state != workspace.ClonePending {
+		t.Errorf("a clone answered malformed is %q, want pending", state)
+	}
+}

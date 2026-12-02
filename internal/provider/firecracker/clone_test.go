@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -542,5 +543,92 @@ func TestATokenedCloneIsNeverWithdrawnByATokenlessRetry(t *testing.T) {
 
 	if !recordedClone(t, h) {
 		t.Error("the jail no longer records its guest asked to clone")
+	}
+}
+
+// A WITHDRAWAL THAT ENDS PARTWAY NEVER LEAVES A RECORD SAYING ASKED OVER A KEY EMPTIED
+// (#1150): its record after the empty write failing, the request reads as one that may or
+// may not be in the metadata, which says could-not-tell, and a launch asking the clone
+// again writes it again, before the guest is told its checkout.
+func TestAWithdrawalEndedPartwayIsAskedAgain(t *testing.T) {
+	t.Parallel()
+
+	if os.Geteuid() == 0 {
+		t.Skip("a directory without write permission refuses nothing to root")
+	}
+
+	h, _ := checkoutHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	var vmm *fakeVMM
+
+	h.mu.Lock()
+	h.onJailer = func(id string) {
+		vmm = h.serveVMM(t, id)
+		vmm.mu.Lock()
+		vmm.failMetadataKey = agentauth.MetadataRepositoryToken
+		vmm.mu.Unlock()
+	}
+	h.mu.Unlock()
+
+	if _, err := h.p.LaunchWorkspace(t.Context(), aCloneSpec(t, "main"), "gold-1", want); err == nil {
+		t.Fatal("a launch whose token could not be delivered succeeded")
+	}
+
+	h.mu.Lock()
+	h.onJailer = func(string) { t.Error("a launch asked again started a jailer") }
+	h.mu.Unlock()
+
+	// THE WITHDRAWAL'S EMPTY WRITE LANDS, and the jail then refuses the record after it.
+	dir := h.p.jailFor(theInstance).dir()
+
+	t.Cleanup(func() {
+		if err := os.Chmod(dir, 0o700); err != nil {
+			t.Error(err)
+		}
+	})
+
+	vmm.mu.Lock()
+	vmm.failMetadataKey = ""
+	vmm.onPatch = func() {
+		if last := vmm.puts[len(vmm.puts)-1]; namesMetadataKey(last.body, checkoutCloneKey) &&
+			metadataValue(last.body, checkoutCloneKey) == "" {
+			if err := os.Chmod(dir, 0o500); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	vmm.mu.Unlock()
+
+	tokenless := aCheckoutSpec(t)
+	tokenless.Workspace.Clone = &provider.CheckoutClone{Ref: "main"}
+
+	if _, err := h.p.LaunchWorkspace(t.Context(), tokenless, "gold-1", want); !errors.Is(err, errCloneUnasked) {
+		t.Fatalf("a withdrawal whose record failed = %v, want errCloneUnasked", err)
+	}
+
+	vmm.mu.Lock()
+	vmm.onPatch = nil
+	vmm.mu.Unlock()
+
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := h.p.CloneOutcome(t.Context(), theInstance, theWorkspaceID); err == nil {
+		t.Error("a request withdrawn partway was answered")
+	}
+
+	before := len(patched(vmm))
+
+	if _, err := h.p.LaunchWorkspace(t.Context(), aCloneSpec(t, "main"), "gold-1", want); err != nil {
+		t.Fatalf("the launch asking the clone again: %v", err)
+	}
+
+	again := patched(vmm)[before:]
+
+	asked, told := patchIndex(again, checkoutCloneKey), patchIndex(again, checkoutBytesKey)
+	if asked < 0 || metadataValue(again[asked].body, checkoutCloneKey) == "" || told < asked {
+		t.Fatalf("the clone was asked again at %d and the checkout told at %d: %v", asked, told, again)
 	}
 }

@@ -65,6 +65,9 @@ func (c *Controller) clones(ctx context.Context) error {
 	open, err := c.alloc.OpenWorkspaces(budget)
 	if err != nil {
 		if ctx.Err() == nil && budget.Err() != nil {
+			c.log.Warn("the ledger did not list the open workspaces within the clones' budget; their clones are "+
+				"asked next pass", "budget", cloneBudget, "error", err)
+
 			return nil
 		}
 
@@ -105,8 +108,9 @@ func (c *Controller) clones(ctx context.Context) error {
 			return errors.Join(errs...)
 		}
 
+		// AN ERROR THE BUDGET'S END CAUSED is the step's own lateness, never a failure.
 		ws := pending[(start+i)%len(pending)]
-		if err := c.clone(budget, ws); err != nil && ctx.Err() == nil {
+		if err := c.clone(budget, ws); err != nil && ctx.Err() == nil && budget.Err() == nil {
 			errs = append(errs, fmt.Errorf("workspace %s's clone: %w", ws.ID, err))
 		}
 	}
@@ -163,9 +167,16 @@ func (c *Controller) clone(ctx context.Context, ws workspace.Workspace) error {
 	res, _, err := c.Ask(askCtx, cmp.Node, nodeapi.CommandWorkspaceClone,
 		nodeapi.WorkspaceCommand{Compute: cmp.ID, Provider: cmp.Provider, Workspace: ws.ID},
 		nodeplane.WorkspaceDispatch{Provider: cmp.Provider})
+	// AN ASK THE STEP'S OWN BUDGET CUT SHORT is charged to nobody: asked again next pass.
+	if (err != nil || !res.OK) && ctx.Err() != nil {
+		delete(c.cloneAsked, ws.CurrentCompute)
+
+		return nil
+	}
+
 	if err != nil {
 		// AN ASK NO ANSWER ENDED IS AN UNANSWERED ONE, spaced out like a guest's silence,
-		// and its bound running out is no failure of the pass.
+		// and its own bound running out is no failure of the pass.
 		c.cloneUnanswered[ws.CurrentCompute]++
 
 		if askCtx.Err() != nil {

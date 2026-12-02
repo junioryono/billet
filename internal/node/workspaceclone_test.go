@@ -88,7 +88,7 @@ func TestACloneThatIsNotACreatesIsRefusedUnasked(t *testing.T) {
 		}
 
 		res := r.WorkspaceCommand(t.Context(), c.kind, cmd, false)
-		if res.OK || !res.Workspace.NotAttempted || !strings.Contains(res.Error, "clone") {
+		if res.OK || !res.Workspace.NotAttempted || !strings.Contains(res.Error, map[bool]string{false: "clone", true: "no repository token"}[c.noToken]) {
 			t.Errorf("%s: %+v, want it refused for its clone, not attempted", name, res)
 		}
 
