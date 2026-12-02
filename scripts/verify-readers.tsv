@@ -85,6 +85,7 @@ internal/runnerimages/LICENSE	scripts/mknotices
 internal/runnerimages/toolset-2025.json	scripts/mknotices
 internal/runnerimages/toolset-2404-arm64.json	scripts/mknotices
 internal/runnerimages/toolset-2404.json	scripts/mknotices
+internal/state/pgmigrations/	internal/alloc
 internal/state/queries/	internal/alloc
 internal/state/queries/forcedestroy_leases.sql	internal/alloc
 scripts/acceptance/matrix-host.sh	internal/app
