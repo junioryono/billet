@@ -337,8 +337,11 @@ func lookAt(path string) (ExclusionState, error) {
 		}
 
 		// STILL NOT THERE ONCE THE RECORD IS READ, or the record may be a new holder's.
-		if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
-			return ExclusionState{}, fmt.Errorf("egress: %s was made while it was looked at (%v)", path, err)
+		switch _, err := os.Lstat(path); {
+		case err == nil:
+			return ExclusionState{}, fmt.Errorf("egress: %s was made while it was looked at", path)
+		case !errors.Is(err, fs.ErrNotExist):
+			return ExclusionState{}, fmt.Errorf("egress: look at %s again: %w", path, err)
 		}
 
 		return ExclusionState{Last: last}, nil
