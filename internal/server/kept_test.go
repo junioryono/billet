@@ -714,3 +714,31 @@ func TestAKeptAssignmentIsWrittenBeforeItsMessageIsAcknowledged(t *testing.T) {
 			"unacknowledged", acked)
 	}
 }
+
+// A TIER THAT KEEPS NOTHING READS NOTHING OF WHAT COVERS IT: a reconciliation runs before
+// every poll, and the read up to three times a pass, on a tier with no kept rows,
+// slowed every listener-heavy replay by 26 to 36% in the race suite (2026-12-02). One
+// with a row reads it.
+func TestATierThatKeepsNothingReadsNoCover(t *testing.T) {
+	t.Parallel()
+
+	st := stageKept(t, 4, false)
+
+	if err := st.large.reconcilePool(t.Context(), 1); err != nil {
+		t.Fatalf("reconcile the large tier: %v", err)
+	}
+
+	if !st.large.kept.loaded || len(st.large.kept.rows) != 0 || st.large.kept.coverReads != 0 {
+		t.Fatalf("a tier keeping nothing (loaded %v, %d rows) read its cover %d time(s); want none",
+			st.large.kept.loaded, len(st.large.kept.rows), st.large.kept.coverReads)
+	}
+
+	if err := st.small.reconcilePool(t.Context(), 2); err != nil {
+		t.Fatalf("reconcile the small tier: %v", err)
+	}
+
+	if len(st.small.kept.rows) == 0 || st.small.kept.coverReads == 0 {
+		t.Fatalf("a tier keeping %d row(s) read its cover %d time(s); want it read",
+			len(st.small.kept.rows), st.small.kept.coverReads)
+	}
+}
