@@ -65,6 +65,12 @@
 
 set -uo pipefail
 
+# ONE CHECKOUT AND ONE MODULE GRAPH for what is selected and what is checked: a
+# CDPATH could take a bare cd into another checkout, and a go.work above this one
+# could resolve the module differently from CI.
+unset CDPATH
+export GOWORK=off
+
 say() {
 	printf 'verify: %s\n' "$*"
 }
@@ -83,13 +89,17 @@ if [ "${1-}" = --select-for ]; then
 	fi
 	select_only=1
 	for path in "$@"; do
-		case "$path" in
-		/* | .. | ../* | */.. | */../*)
-			cannot_tell "--select-for takes paths inside the checkout, relative to its root: $path"
+		normal=$path
+		while case "$normal" in ./*) true ;; *) false ;; esac do
+			normal=${normal#./}
+		done
+		case "$normal" in
+		"" | . | .. | /* | ../* | */.. | */../* | */. | */./* | *//*)
+			cannot_tell "--select-for takes paths inside the checkout, relative to its root and without . or .. components: $path"
 			;;
 		esac
+		select_paths+=("$normal")
 	done
-	select_paths=("$@")
 elif [ "$#" -gt 0 ]; then
 	cannot_tell "unknown arguments: $* (the one option is --select-for PATH...)"
 fi
@@ -124,7 +134,7 @@ sorted=$work/changed.sorted
 if [ "$select_only" -eq 1 ]; then
 	: >"$list"
 	for path in "${select_paths[@]}"; do
-		printf '%s\0' "${path#./}" >>"$list"
+		printf '%s\0' "$path" >>"$list"
 	done
 # --no-renames lists both sides of a rename, so a file moved out of a package
 # still selects the package it left.
@@ -404,12 +414,14 @@ fi
 # WHAT EMBEDS A CHANGED FILE, AND WHAT IMPORTS THAT, read from the go tool with
 # its tests (-test: a test's embeds are listed only then) for this host and every
 # platform billet builds, since a file behind a build tag embeds and imports too.
-# An importer that does not build here is named for CI rather than tested. A
-# deleted file is embedded, conservatively, by every package that embeds a file
-# beside it, as `//go:embed assets/*` did. A listing that fails, or that names a
-# package error other than a platform's having no files, is could-not-tell, never
-# "nothing embeds it"; and the importers' own importers are CI's.
+# A deleted file is embedded by every package whose embed patterns match it or a
+# directory above it, as `//go:embed assets` did. A listing that fails, or names
+# an error on any record (a test variant's included) other than a platform's or a
+# test-only directory's having no files, is could-not-tell, never "nothing embeds
+# it"; and the importers' own importers are CI's. A package that does not build
+# on this host, however it was selected, is named for CI rather than checked.
 embed_modules=()
+not_here=()
 for path in ${embed_paths[@]+"${embed_paths[@]}"}; do
 	if m=$(module_of "$(dirname "$path")"); then
 		contains "$m" ${embed_modules[@]+"${embed_modules[@]}"} || embed_modules+=("$m")
@@ -434,9 +446,10 @@ if [ "${#embed_modules[@]}" -gt 0 ]; then
 	done
 fi
 # Each package once a platform: its import path, every import its tests included,
-# its embeds and its tests' separated by US (\037, which no path billet keeps
-# holds), and its error, quoted so it stays on its line.
-listing='{{.ImportPath}}{{"\t"}}{{join .Imports " "}} {{join .TestImports " "}} {{join .XTestImports " "}}{{"\t"}}{{range .EmbedFiles}}{{.}}{{"\037"}}{{end}}{{range .TestEmbedFiles}}{{.}}{{"\037"}}{{end}}{{range .XTestEmbedFiles}}{{.}}{{"\037"}}{{end}}{{"\t"}}{{with .Error}}{{printf "%q" .Err}}{{end}}'
+# its embeds and its tests', its embed patterns and its tests', each separated by
+# US (\037, which no path billet keeps holds), and its error, quoted so it stays
+# on its line.
+listing='{{.ImportPath}}{{"\t"}}{{join .Imports " "}} {{join .TestImports " "}} {{join .XTestImports " "}}{{"\t"}}{{range .EmbedFiles}}{{.}}{{"\037"}}{{end}}{{range .TestEmbedFiles}}{{.}}{{"\037"}}{{end}}{{range .XTestEmbedFiles}}{{.}}{{"\037"}}{{end}}{{"\t"}}{{range .EmbedPatterns}}{{.}}{{"\037"}}{{end}}{{range .TestEmbedPatterns}}{{.}}{{"\037"}}{{end}}{{range .XTestEmbedPatterns}}{{.}}{{"\037"}}{{end}}{{"\t"}}{{with .Error}}{{printf "%q" .Err}}{{end}}'
 for m in ${embed_modules[@]+"${embed_modules[@]}"}; do
 	label=$m
 	[ "$m" = . ] && label="the root module"
@@ -471,56 +484,103 @@ for m in ${embed_modules[@]+"${embed_modules[@]}"}; do
 			for (i = length(path); i > 0; i--) if (substr(path, i, 1) == "/") return substr(path, 1, i - 1)
 			return "."
 		}
-		NR == FNR { want[$1] = 1; exists[$1] = $2; next }
-		# A test variant (p [p.test]) and a test main (p.test) are the go tool'"'"'s,
-		# and their package is listed whole as itself.
-		$2 ~ /[ \[]/ || $2 ~ /\.test$/ { next }
-		index($2, mod) != 1 || (length($2) > length(mod) && substr($2, length(mod) + 1, 1) != "/") { next }
-		$5 != "" && $5 !~ /build constraints exclude all Go files/ { print "ERR\t" $2 "\t" $5; next }
-		{
-			ip = $2
-			dir[ip] = dirof(ip)
-			if ($1 == "host" && $5 == "") here[ip] = 1
-			imports[ip] = imports[ip] " " $3 " "
-			ne = split($4, e, "\037")
-			for (i = 1; i <= ne; i++) {
-				if (e[i] == "") continue
-				full = dir[ip] == "." ? e[i] : dir[ip] "/" e[i]
-				beside[parent(full), ip] = 1
-				if (full in want) embedded(full, ip)
+		# globre is an embed pattern (path.Match) as an anchored regular expression.
+		function globre(p, i, c, out, inclass) {
+			out = "^"
+			for (i = 1; i <= length(p); i++) {
+				c = substr(p, i, 1)
+				if (inclass) {
+					out = out c
+					if (c == "]") inclass = 0
+				} else if (c == "*") {
+					out = out "[^/]*"
+				} else if (c == "?") {
+					out = out "[^/]"
+				} else if (c == "[") {
+					out = out "["
+					inclass = 1
+					if (substr(p, i + 1, 1) == "^") { out = out "^"; i++ }
+				} else if (index("\\.+()|{}^$", c) > 0) {
+					out = out "\\" c
+				} else {
+					out = out c
+				}
 			}
+			return out "$"
 		}
 		function embedded(full, ip) {
 			if ((full, ip) in embeds) return
 			embeds[full, ip] = 1
 			list[full] = list[full] " " ip
 		}
+		NR == FNR { want[$1] = 1; exists[$1] = $2; next }
+		# THE ERROR OF EVERY RECORD FIRST, a test variant included: an unmatched test
+		# embed is reported on "p [p.test]", a broken test on "p.test". A platform
+		# with no files for a package, or a directory of tests alone, is no error.
+		$6 != "" && $6 !~ /^"build constraints exclude all Go files in / && $6 !~ /^"no non-test Go files in / {
+			print "ERR\t" $2 "\t" $6
+			next
+		}
+		# A test variant (p [p.test]) and a test main (p.test) are the go tool'"'"'s,
+		# and their package is listed whole as itself.
+		$2 ~ /[ \[]/ || $2 ~ /\.test$/ { next }
+		index($2, mod) != 1 || (length($2) > length(mod) && substr($2, length(mod) + 1, 1) != "/") { next }
+		{
+			ip = $2
+			dir[ip] = dirof(ip)
+			if ($1 == "host") {
+				onhost[ip] = 1
+				if ($6 == "") here[ip] = 1
+			}
+			imports[ip] = imports[ip] " " $3 " "
+			ne = split($4, e, "\037")
+			for (i = 1; i <= ne; i++) {
+				if (e[i] == "") continue
+				full = dir[ip] == "." ? e[i] : dir[ip] "/" e[i]
+				if (full in want) embedded(full, ip)
+			}
+			np = split($5, pats, "\037")
+			for (i = 1; i <= np; i++) {
+				pat = pats[i]
+				sub(/^all:/, "", pat)
+				if (pat != "") patterns[ip] = patterns[ip] "\037" globre(pat)
+			}
+		}
 		END {
+			# A PACKAGE ANOTHER PLATFORM LISTS AND THIS HOST DOES NOT does not build
+			# here: ./... leaves out a package whose every file a build tag excludes.
+			for (ip in dir) if (!(ip in onhost)) print "NOTHERE\t" dir[ip]
+			# A DELETED FILE IS EMBEDDED BY THE PACKAGE WHOSE PATTERN MATCHES IT, or a
+			# directory above it that the pattern embedded whole.
+			for (full in want) {
+				if (exists[full] == 1) continue
+				for (ip in patterns) {
+					prefix = dir[ip] == "." ? "" : dir[ip] "/"
+					if (prefix != "" && index(full, prefix) != 1) continue
+					rel = substr(full, length(prefix) + 1)
+					np = split(patterns[ip], res, "\037")
+					matched = 0
+					for (q = rel; q != "." && q != "" && !matched; q = parent(q)) {
+						for (i = 1; i <= np; i++) if (res[i] != "" && q ~ res[i]) { matched = 1; break }
+					}
+					if (matched) embedded(full, ip)
+				}
+			}
 			# PAST max IMPORTERS, THE IMPORTERS ARE LEFT TO CI: a migration is embedded by
 			# internal/state, which 26 packages import (the e2e suite and the
 			# composition root among them), and testing them all would make the
 			# narrow check a full one. scripts, which #1161 is about, has two.
-			for (full in want) {
-				if (exists[full] == 1) continue
-				for (key in beside) {
-					split(key, kp, SUBSEP)
-					if (kp[1] == parent(full)) embedded(full, kp[2])
-				}
-			}
 			for (full in list) {
 				ne = split(list[full], by, " ")
 				for (i = 1; i <= ne; i++) {
-					rule = exists[full] == 1 ? "embeds it" : "embeds what was beside it"
+					rule = exists[full] == 1 ? "embeds it" : "embedded it"
 					print (by[i] in here ? "SEL" : "CI") "\t" full "\t" dir[by[i]] "\t" rule
 					n = 0
 					for (p in dir) if (p != by[i] && index(imports[p], " " by[i] " ") > 0) n++
-					if (n > max) {
-						print "CI\t" full "\t" n " packages\timport " dir[by[i]] ", which " rule ", past the " max " tested here"
-						continue
-					}
+					over = n > max ? ", one of " n " past the " max " tested here" : ""
 					for (p in dir) {
 						if (p != by[i] && index(imports[p], " " by[i] " ") > 0) {
-							print (p in here ? "SEL" : "CI") "\t" full "\t" dir[p] "\timports " dir[by[i]] ", which " rule
+							print (p in here && over == "" ? "SEL" : "CI") "\t" full "\t" dir[p] "\timports " dir[by[i]] ", which " rule over
 						}
 					}
 				}
@@ -537,11 +597,30 @@ for m in ${embed_modules[@]+"${embed_modules[@]}"}; do
 			say "$label: go list names an error in $path, so what embeds its changed files is not known: $pkg"
 			fail "$label: what embeds the changed files"
 			;;
+		NOTHERE) not_here+=("$path") ;;
 		SEL) add_pkg "$pkg" "$path changed, and $pkg $rule" "$path" ;;
-		*) say "$path changed, and $pkg $rule; CI tests them, not this check" ;;
+		*) say "$path changed, and $pkg $rule; CI tests it, not this check" ;;
 		esac
 	done <"$work/embedders"
 done
+
+# WHAT DOES NOT BUILD ON THIS HOST IS CI'S, however it was selected: a vet or a
+# test of a package whose every file is for another platform fails here for
+# nothing. Known only where a listing ran.
+if [ "${#not_here[@]}" -gt 0 ] && [ "${#pkg_dirs[@]}" -gt 0 ]; then
+	kept_dirs=()
+	kept_why=()
+	for i in "${!pkg_dirs[@]}"; do
+		if contains "${pkg_dirs[$i]}" "${not_here[@]}"; then
+			say "${pkg_dirs[$i]} does not build on this host ($host_platform); CI tests it, not this check"
+		else
+			kept_dirs+=("${pkg_dirs[$i]}")
+			kept_why+=("${pkg_why[$i]}")
+		fi
+	done
+	pkg_dirs=(${kept_dirs[@]+"${kept_dirs[@]}"})
+	pkg_why=(${kept_why[@]+"${kept_why[@]}"})
+fi
 
 if [ "$select_only" -eq 1 ]; then
 	if [ "${#failed[@]}" -gt 0 ]; then

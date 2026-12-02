@@ -25,16 +25,20 @@ func readersFixture(t *testing.T) (dir, bin string) {
 	for rel, body := range map[string]string{
 		"s/s.go": "package s\n\nimport \"embed\"\n\n//go:embed x.sh\nvar X string\n\n" +
 			"//go:embed assets\nvar Assets embed.FS\n",
-		"s/x.sh":             "echo one\n",
-		"s/y.txt":            "one\n",
-		"s/assets/a.txt":     "a\n",
-		"s/assets/b.txt":     "b\n",
-		"s/assets/CLAUDE.md": "# instructions, embedded all the same\n",
-		"s/s_test.go":        "package s\n\nimport _ \"embed\"\n\n//go:embed t.txt\nvar T string\n",
-		"s/t.txt":            "t\n",
-		"s/x_test.go":        "package s_test\n\nimport _ \"embed\"\n\n//go:embed xt.txt\nvar XT string\n",
-		"s/xt.txt":           "xt\n",
-		"lx/lx_linux.go":     "package lx\n\nimport \"example.com/fixture/s\"\n\nfunc L() string { return s.X }\n",
+		"s/x.sh":                 "echo one\n",
+		"s/y.txt":                "one\n",
+		"s/z.txt":                "nothing reads or embeds this\n",
+		"s/assets/a.txt":         "a\n",
+		"s/assets/b.txt":         "b\n",
+		"s/assets/CLAUDE.md":     "# instructions, embedded all the same\n",
+		"s/assets/deep/only.txt": "the one file of its directory\n",
+		"lxe/lxe_linux.go":       "package lxe\n\nimport _ \"embed\"\n\n//go:embed data.txt\nvar D string\n",
+		"lxe/data.txt":           "data\n",
+		"s/s_test.go":            "package s\n\nimport _ \"embed\"\n\n//go:embed t.txt\nvar T string\n",
+		"s/t.txt":                "t\n",
+		"s/x_test.go":            "package s_test\n\nimport _ \"embed\"\n\n//go:embed xt.txt\nvar XT string\n",
+		"s/xt.txt":               "xt\n",
+		"lx/lx_linux.go":         "package lx\n\nimport \"example.com/fixture/s\"\n\nfunc L() string { return s.X }\n",
 		"lx/lx_linux_test.go": "package lx\n\nimport \"testing\"\n\n" +
 			"func TestL(t *testing.T) { t.Log(\"package lx was tested\") }\n",
 		"u/u.go": "package u\n\nimport \"example.com/fixture/s\"\n\nfunc U() string { return s.X }\n",
@@ -88,7 +92,7 @@ func TestVerifyTestsWhatReadsAChangedFile(t *testing.T) {
 		// CI where it does not.
 		lx := "./lx (s/x.sh changed, and lx imports s, which embeds it)"
 		if runtime.GOOS != "linux" {
-			lx = "s/x.sh changed, and lx imports s, which embeds it; CI tests them, not this check"
+			lx = "s/x.sh changed, and lx imports s, which embeds it; CI tests it, not this check"
 		}
 
 		if !strings.Contains(out, lx) {
@@ -113,17 +117,69 @@ func TestVerifyTestsWhatReadsAChangedFile(t *testing.T) {
 		})
 	}
 
-	t.Run("a file deleted from an embedded directory selects the embedder's importers", func(t *testing.T) {
+	for _, deleted := range []string{"s/assets/a.txt", "s/assets/deep/only.txt"} {
+		t.Run("a file deleted from an embedded directory selects the embedder's importers: "+deleted, func(t *testing.T) {
+			t.Parallel()
+
+			dir, bin := readersFixture(t)
+			if err := os.Remove(filepath.Join(dir, filepath.FromSlash(deleted))); err != nil {
+				t.Fatal(err)
+			}
+
+			code, out := runVerify(t, dir, bin)
+			wantVerify(t, out, code, 0, "./u ("+deleted+" changed, and u imports s, which embedded it)")
+		})
+	}
+
+	// A FILE DELETED BESIDE ONE EMBEDDED BY NAME WAS NOT EMBEDDED: no pattern of s
+	// names it, so no importer of s is selected for it.
+	t.Run("a file deleted beside one embedded by name selects no importer", func(t *testing.T) {
 		t.Parallel()
 
 		dir, bin := readersFixture(t)
-		if err := os.Remove(filepath.Join(dir, "s", "assets", "a.txt")); err != nil {
+		if err := os.Remove(filepath.Join(dir, "s", "z.txt")); err != nil {
 			t.Fatal(err)
 		}
 
 		code, out := runVerify(t, dir, bin)
-		wantVerify(t, out, code, 0,
-			"./u (s/assets/a.txt changed, and u imports s, which embeds what was beside it)")
+		wantVerify(t, out, code, 0, "./s (s/z.txt changed beside it)")
+
+		if strings.Contains(out, "./u (") {
+			t.Errorf("a deleted file no pattern names selected an importer:\n%s", out)
+		}
+	})
+
+	// A PACKAGE THAT DOES NOT BUILD HERE IS CI'S, however it was selected: lxe sits
+	// beside its changed file and embeds it, and has only linux files.
+	t.Run("a package that does not build on this host is left to CI", func(t *testing.T) {
+		t.Parallel()
+
+		dir, bin := readersFixture(t)
+		hookWrite(t, dir, "lxe/data.txt", "changed\n")
+
+		code, out := runVerify(t, dir, bin)
+		if runtime.GOOS == "linux" {
+			wantVerify(t, out, code, 0, "ok  \texample.com/fixture/lxe")
+
+			return
+		}
+
+		wantVerify(t, out, code, 0, "lxe does not build on this host", "CI tests it, not this check")
+
+		if strings.Contains(out, "go vet ./lxe") || strings.Contains(out, "go test -p 2 ./lxe") {
+			t.Errorf("a package that does not build here was checked:\n%s", out)
+		}
+	})
+
+	t.Run("an error in a test's embed is could-not-tell", func(t *testing.T) {
+		t.Parallel()
+
+		dir, bin := readersFixture(t)
+		hookWrite(t, dir, "s/bad_test.go", "package s\n\nimport _ \"embed\"\n\n//go:embed nothere-test.txt\nvar BT string\n")
+
+		code, out := runSelectFor(t, dir, bin, "s/x.sh")
+		wantVerify(t, out, code, 2, "go list names an error in example.com/fixture/s", "nothere-test.txt",
+			"could not tell what the paths select")
 	})
 
 	t.Run("an embedder past the importers tested here leaves them to CI", func(t *testing.T) {
@@ -133,7 +189,8 @@ func TestVerifyTestsWhatReadsAChangedFile(t *testing.T) {
 		hookWrite(t, dir, "s/x.sh", "echo two\n")
 
 		code, out := runVerify(t, dir, bin, "VERIFY_MAX_IMPORTERS=1")
-		wantVerify(t, out, code, 0, "import s, which embeds it, past the 1 tested here; CI tests them")
+		wantVerify(t, out, code, 0, "u imports s, which embeds it, one of 3 past the 1 tested here; CI tests it",
+			"tt imports s, which embeds it, one of 3 past the 1 tested here; CI tests it")
 
 		if strings.Contains(out, "./u (") || strings.Contains(out, "./tt (") {
 			t.Errorf("an importer past the bound was tested here:\n%s", out)
@@ -156,7 +213,8 @@ func TestVerifyTestsWhatReadsAChangedFile(t *testing.T) {
 
 		dir, bin := readersFixture(t)
 
-		for _, p := range []string{"/etc/hosts", "../outside", "s/../../outside"} {
+		for _, p := range []string{"/etc/hosts", "../outside", "s/../../outside", ".//etc/hosts", "s/./x.sh",
+			"s//x.sh", ".", ""} {
 			code, out := runSelectFor(t, dir, bin, p)
 			wantVerify(t, out, code, 2, "--select-for takes paths inside the checkout")
 		}

@@ -26,11 +26,12 @@ type pathRead struct {
 	dir             bool
 }
 
-// trackedFiles is every file git tracks under root, by its slash path.
+// trackedFiles is every file of the working tree git does not ignore, tracked
+// or not, by its slash path; a tracked file deleted from the tree is left out.
 func trackedFiles(t *testing.T, root string) map[string]bool {
 	t.Helper()
 
-	cmd := exec.CommandContext(t.Context(), "git", "ls-files", "-z")
+	cmd := exec.CommandContext(t.Context(), "git", "ls-files", "-z", "--cached", "--others", "--exclude-standard")
 	cmd.Dir = root
 
 	out, err := cmd.Output()
@@ -41,9 +42,19 @@ func trackedFiles(t *testing.T, root string) map[string]bool {
 	tracked := map[string]bool{}
 
 	for _, name := range strings.Split(string(out), "\x00") {
-		if name != "" {
-			tracked[name] = true
+		if name == "" {
+			continue
 		}
+
+		if _, err := os.Lstat(filepath.Join(root, filepath.FromSlash(name))); err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+
+			t.Fatalf("examine %s: %v", name, err)
+		}
+
+		tracked[name] = true
 	}
 
 	return tracked
@@ -334,18 +345,25 @@ func readTarget(root, dir, value string, tracked, holds map[string]bool) (string
 		return "", false, false
 	}
 
-	// WHAT PROXIMITY ALREADY SELECTS THE READER FOR is no read to declare: a file
-	// or a directory under the package's own, with no package of its own between.
-	probe := target
-	if isDir {
-		probe = path.Join(target, "x")
+	// WHAT PROXIMITY ALREADY SELECTS THE READER FOR is no read to declare: a file,
+	// or a directory every file under which, with no package of its own between,
+	// is the reader's.
+	if !isDir {
+		if nearestPackage(root, target) == dir {
+			return "", false, false
+		}
+
+		return target, false, true
 	}
 
-	if nearestPackage(root, probe) == dir {
-		return "", false, false
+	for name := range tracked {
+		if strings.HasPrefix(name, target+"/") && !strings.HasSuffix(name, ".go") &&
+			nearestPackage(root, name) != dir {
+			return target, true, true
+		}
 	}
 
-	return target, isDir, true
+	return "", false, false
 }
 
 // selectedFor asks scripts/verify-changed.sh --select-for which packages each of
@@ -456,106 +474,11 @@ var notReads = map[[2]string]string{
 	{"internal/guestclone", "internal/api"}:      "\"../api\" is a repository name guestclone refuses, not a path",
 }
 
-// EVERY PATH A GO FILE READS THAT A CHANGE WOULD MISS SELECTS ITS PACKAGE (#1161).
-// verify-changed.sh tests the package a changed file sits in, every package that
-// embeds it and their importers, and what scripts/verify-readers.tsv declares; a
-// read none of those covers is a change that breaks main with every local check
-// green, as #1140's change to build-guest-image.sh did to internal/provider/ec2. A
-// file is asked of the script itself; a directory is held to a directory rule of
-// the declaration, since one file of it selecting the package proves nothing of
-// the rest. A failure prints the lines to add to the declaration.
-func TestEveryPathAGoFileReadsOutsideItsPackageSelectsIt(t *testing.T) {
-	t.Parallel()
-
-	root := repositoryRoot(t)
-	reads := pathReadsIn(t, root, trackedFiles(t, root))
-
-	// THE WALK FINDS WHAT IT IS FOR, or every read passes for want of any: a read
-	// across packages by "..", and one into a package nested inside the reader's.
-	for _, want := range []pathRead{
-		{pkg: "internal/provider/firecracker", target: "scripts/build-guest-image.sh"},
-		{pkg: "scripts", target: "scripts/knownanswer/testdata/power-log/power.csv"},
-	} {
-		if !slices.ContainsFunc(reads, func(r pathRead) bool { return r.pkg == want.pkg && r.target == want.target }) {
-			t.Fatalf("the walk did not find %s reading %s; it found %d reads", want.pkg, want.target, len(reads))
-		}
-	}
-
-	var files []string
-
-	for _, r := range reads {
-		if !r.dir && !slices.Contains(files, r.target) {
-			files = append(files, r.target)
-		}
-	}
-
-	selected := selectedFor(t, root, files...)
-	declared := declaredReaders(t, root)
-
-	var missing, where []string
-
-	for _, r := range reads {
-		if _, ok := notReads[[2]string{r.pkg, r.target}]; ok {
-			continue
-		}
-
-		covered := slices.Contains(selected[r.target], r.pkg)
-		if r.dir {
-			covered = coversDirectory(declared, r.target, r.pkg)
-		}
-
-		if covered {
-			continue
-		}
-
-		entry := r.target
-		if r.dir {
-			entry += "/"
-		}
-
-		missing = append(missing, entry+"\t"+r.pkg)
-		where = append(where, entry+" is read by "+r.pkg+" at "+r.at)
-	}
-
-	if len(missing) > 0 {
-		t.Errorf("%d paths a Go file reads select no package that reads them; add these lines to "+
-			"scripts/verify-readers.tsv (a path or a directory/, a tab, the reading package's "+
-			"directory):\n%s\n\nwhere each is read:\n%s", len(missing), strings.Join(missing, "\n"),
-			strings.Join(where, "\n"))
-	}
-}
-
-// THE CHANGE THAT BROKE MAIN (#1161): #1140 changed the guest agent in
-// build-guest-image.sh, verify.sh tested scripts alone, and internal/provider/ec2,
-// which reads the agent's cache block through package scripts, failed on main.
-// The same change now selects ec2 by the embed, and internal/provider/firecracker,
-// whose tests read the script by a path, by the declaration; and a fixture under a
-// package nested in scripts selects scripts, whose test compares it.
-func TestAChangeToTheGuestBuildSelectsEveryPackageThatReadsIt(t *testing.T) {
-	t.Parallel()
-
-	selected := selectedFor(t, repositoryRoot(t), "scripts/build-guest-image.sh",
-		"scripts/knownanswer/testdata/power-log/power.csv")
-
-	for _, want := range [][2]string{
-		{"scripts/build-guest-image.sh", "scripts"},
-		{"scripts/build-guest-image.sh", "internal/provider/ec2"},
-		{"scripts/build-guest-image.sh", "internal/provider/firecracker"},
-		{"scripts/knownanswer/testdata/power-log/power.csv", "scripts"},
-	} {
-		if !slices.Contains(selected[want[0]], want[1]) {
-			t.Errorf("a change to %s does not select %s; it selects %v", want[0], want[1], selected[want[0]])
-		}
-	}
-}
-
-// EVERY LICENSE FILE scripts/mknotices WRITES THE NOTICES FROM SELECTS IT: the
-// generator reads them through copies.json, a path no parser sees, and its test
-// compares what it writes with the notices committed.
-func TestEveryCopiedLicenseSelectsTheNoticesGenerator(t *testing.T) {
-	t.Parallel()
-
-	root := repositoryRoot(t)
+// copiedPaths is every path scripts/mknotices/copies.json names that its tests
+// read: the license files the notices are written from, the copies and where a
+// notice is kept.
+func copiedPaths(t *testing.T, root string) []string {
+	t.Helper()
 
 	body, err := os.ReadFile(filepath.Join(root, "scripts", "mknotices", "copies.json"))
 	if err != nil {
@@ -564,30 +487,166 @@ func TestEveryCopiedLicenseSelectsTheNoticesGenerator(t *testing.T) {
 
 	var copies []struct {
 		LicenseFiles []string `json:"license_files"`
+		Copies       []string `json:"copies"`
+		NoticeIn     string   `json:"notice_in"`
 	}
 
 	if err := json.Unmarshal(body, &copies); err != nil {
 		t.Fatal(err)
 	}
 
-	var files []string
+	var paths []string
 
 	for _, c := range copies {
-		files = append(files, c.LicenseFiles...)
+		paths = append(paths, c.LicenseFiles...)
+		paths = append(paths, c.Copies...)
+
+		if c.NoticeIn != "" {
+			paths = append(paths, c.NoticeIn)
+		}
 	}
 
-	if len(files) == 0 {
-		t.Fatal("copies.json names no license file")
+	return paths
+}
+
+// THE REPOSITORY'S READERS ARE SELECTED (#1161), asked of verify-changed.sh once
+// for every path the checks below need. verify-changed.sh tests the package a
+// changed file sits in, every package that embeds it and their importers, and
+// what scripts/verify-readers.tsv declares; a read none of those covers is a
+// change that breaks main with every local check green, as #1140's change to
+// build-guest-image.sh did to internal/provider/ec2.
+func TestTheRepositorysReadersAreSelected(t *testing.T) {
+	t.Parallel()
+
+	root := repositoryRoot(t)
+	reads := pathReadsIn(t, root, trackedFiles(t, root))
+	copied := copiedPaths(t, root)
+	declared := declaredReaders(t, root)
+
+	breaking := [][2]string{
+		{"scripts/build-guest-image.sh", "scripts"},
+		{"scripts/build-guest-image.sh", "internal/provider/ec2"},
+		{"scripts/build-guest-image.sh", "internal/provider/firecracker"},
+		{"scripts/knownanswer/testdata/power-log/power.csv", "scripts"},
+	}
+
+	var files []string
+
+	add := func(p string) {
+		if !slices.Contains(files, p) {
+			files = append(files, p)
+		}
+	}
+
+	for _, r := range reads {
+		if !r.dir {
+			add(r.target)
+		}
+	}
+
+	for _, b := range breaking {
+		add(b[0])
+	}
+
+	for _, c := range copied {
+		if info, err := os.Stat(filepath.Join(root, filepath.FromSlash(c))); err == nil && !info.IsDir() {
+			add(c)
+		}
 	}
 
 	selected := selectedFor(t, root, files...)
 
-	for _, f := range files {
-		if !slices.Contains(selected[f], "scripts/mknotices") {
-			t.Errorf("a change to %s, which scripts/mknotices writes the notices from, does not select it; "+
-				"it selects %v", f, selected[f])
+	// EVERY PATH A GO FILE READS THAT A CHANGE WOULD MISS SELECTS ITS PACKAGE. A
+	// file is asked of the script itself; a directory is held to a directory rule
+	// of the declaration, since one file of it selecting the package proves
+	// nothing of the rest. A failure prints the lines to add.
+	t.Run("every literal read", func(t *testing.T) {
+		// THE WALK FINDS WHAT IT IS FOR, or every read passes for want of any: a
+		// read across packages by "..", and one into a package nested inside the
+		// reader's.
+		for _, want := range []pathRead{
+			{pkg: "internal/provider/firecracker", target: "scripts/build-guest-image.sh"},
+			{pkg: "scripts", target: "scripts/knownanswer/testdata/power-log/power.csv"},
+		} {
+			if !slices.ContainsFunc(reads, func(r pathRead) bool { return r.pkg == want.pkg && r.target == want.target }) {
+				t.Fatalf("the walk did not find %s reading %s; it found %d reads", want.pkg, want.target, len(reads))
+			}
 		}
-	}
+
+		var missing, where []string
+
+		for _, r := range reads {
+			if _, ok := notReads[[2]string{r.pkg, r.target}]; ok {
+				continue
+			}
+
+			covered := slices.Contains(selected[r.target], r.pkg)
+			if r.dir {
+				covered = coversDirectory(declared, r.target, r.pkg)
+			}
+
+			if covered {
+				continue
+			}
+
+			entry := r.target
+			if r.dir {
+				entry += "/"
+			}
+
+			missing = append(missing, entry+"\t"+r.pkg)
+			where = append(where, entry+" is read by "+r.pkg+" at "+r.at)
+		}
+
+		if len(missing) > 0 {
+			t.Errorf("%d paths a Go file reads select no package that reads them; add these lines to "+
+				"scripts/verify-readers.tsv (a path or a directory/, a tab, the reading package's "+
+				"directory):\n%s\n\nwhere each is read:\n%s", len(missing), strings.Join(missing, "\n"),
+				strings.Join(where, "\n"))
+		}
+	})
+
+	// THE CHANGE THAT BROKE MAIN: #1140 changed the guest agent in
+	// build-guest-image.sh, verify.sh tested scripts alone, and
+	// internal/provider/ec2, which reads the agent's cache block through package
+	// scripts, failed on main. The same change now selects ec2 by the embed, and
+	// internal/provider/firecracker, whose tests read the script by a path, by the
+	// declaration; and a fixture under a package nested in scripts selects
+	// scripts, whose test compares it.
+	t.Run("the change that broke main", func(t *testing.T) {
+		for _, want := range breaking {
+			if !slices.Contains(selected[want[0]], want[1]) {
+				t.Errorf("a change to %s does not select %s; it selects %v", want[0], want[1], selected[want[0]])
+			}
+		}
+	})
+
+	// EVERY PATH scripts/mknotices's TESTS READ THROUGH copies.json SELECTS IT: a
+	// path no parser sees, which its tests stat and the notices are written from.
+	t.Run("every path copies.json names", func(t *testing.T) {
+		if len(copied) == 0 {
+			t.Fatal("copies.json names no path")
+		}
+
+		for _, c := range copied {
+			info, err := os.Stat(filepath.Join(root, filepath.FromSlash(c)))
+			if err != nil {
+				t.Errorf("copies.json names %s: %v", c, err)
+
+				continue
+			}
+
+			covered := slices.Contains(selected[c], "scripts/mknotices")
+			if info.IsDir() {
+				covered = coversDirectory(declared, c, "scripts/mknotices")
+			}
+
+			if !covered {
+				t.Errorf("a change to %s, which scripts/mknotices reads through copies.json, does not select it; "+
+					"add %s\tscripts/mknotices to scripts/verify-readers.tsv", c, c+map[bool]string{true: "/"}[info.IsDir()])
+			}
+		}
+	})
 }
 
 // EVERY LINE OF THE DECLARATION NAMES A PACKAGE AND A PATH THAT EXIST, so a

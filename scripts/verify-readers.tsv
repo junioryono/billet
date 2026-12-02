@@ -50,6 +50,7 @@ deploy/router/haproxy.cfg	internal/e2e
 deploy/scripts/preremove.sh	internal/ops/host
 docs/_static/examples/jobs-show.html	internal/ops/fleetops
 docs/_static/examples/jobs-site/	internal/ops/fleetops
+docs/_templates/footer.html	scripts/mknotices
 docs/deploying/many-deployments.md	internal/e2e
 docs/operating/compatibility.md	scripts
 docs/reference/cli.md	cmd/billet
@@ -76,9 +77,13 @@ internal/guestassets/runner-service.sh	scripts
 internal/imagesource/testdata/signed-manifest.json	scripts/verifyguestset
 internal/imagesource/testdata/signed-manifest.sigstore.json	scripts/verifyguestset
 internal/imagesource/trustedroot/LICENSE	scripts/mknotices
+internal/imagesource/trustedroot/trusted_root.json	scripts/mknotices
 internal/nodeapi/testdata/wire/	internal/nodeplane
 internal/notices/THIRD_PARTY_NOTICES	scripts/mknotices
 internal/runnerimages/LICENSE	scripts/mknotices
+internal/runnerimages/toolset-2025.json	scripts/mknotices
+internal/runnerimages/toolset-2404-arm64.json	scripts/mknotices
+internal/runnerimages/toolset-2404.json	scripts/mknotices
 internal/state/queries/	internal/alloc
 internal/state/queries/forcedestroy_leases.sql	internal/alloc
 scripts/acceptance/matrix-host.sh	internal/app
@@ -88,6 +93,7 @@ scripts/build-guest-image.sh	internal/provider/firecracker
 scripts/check-guest-image.sh	internal/provider/firecracker
 scripts/kernel/LICENSE	scripts/mknotices
 scripts/kernel/NOTICE	scripts/mknotices
+scripts/kernel/check-config.sh	scripts/mknotices
 scripts/knownanswer/testdata/expectations/	scripts
 scripts/knownanswer/testdata/jobs-show/	internal/ops/fleetops
 scripts/knownanswer/testdata/power-log/power.csv	scripts
@@ -97,6 +103,7 @@ scripts/run-runner-images.sh	internal/provider/firecracker
 scripts/runner-images/LICENSE	scripts/mknotices
 scripts/runner-images/differences.tsv	internal/provider/firecracker
 scripts/runner-images/plan.json	internal/provider/firecracker
+scripts/runner-images/upstream/	scripts/mknotices
 terraform/modules/billet/	internal/tfclass
 terraform/modules/billet/classification.json	internal/tfclass
 terraform/modules/billet/modules/control-plane-ec2-sqlite/policy/	internal/tfpolicy
