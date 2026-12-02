@@ -1,0 +1,399 @@
+package edge
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/binary"
+	"io"
+	"log/slog"
+	"net"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/junioryono/billet/internal/api"
+	"github.com/junioryono/billet/internal/webauth"
+	"github.com/junioryono/billet/internal/websocket"
+)
+
+// viewToken is the one token the fake's session s1 opens with.
+var viewToken = webauth.LiveViewTokenPrefix + strings.Repeat("T", mintedTokenChars)
+
+// fakeViews is a view source whose one session is s1, opened by viewToken alone, its
+// stream one end of a pipe whose other end is the engine the test plays.
+type fakeViews struct {
+	mu      sync.Mutex
+	engine  net.Conn
+	life    context.Context
+	stop    context.CancelFunc
+	input   bool
+	asked   int
+	ended   int
+	aborted int
+	closed  int
+}
+
+func newFakeViews(input bool) *fakeViews {
+	life, stop := context.WithCancel(context.Background())
+
+	return &fakeViews{life: life, stop: stop, input: input}
+}
+
+func (f *fakeViews) OpenView(_ context.Context, id, hash string) (*ViewStream, *api.Refusal) {
+	f.mu.Lock()
+	f.asked++
+	f.mu.Unlock()
+
+	if id != "s1" || hash != webauth.HashOf(viewToken) {
+		return nil, refuseLiveView
+	}
+
+	near, far := net.Pipe()
+
+	f.mu.Lock()
+	f.engine = far
+	f.mu.Unlock()
+
+	return &ViewStream{Stream: &viewCloseCounted{Conn: near, f: f}, Life: f.life, End: func() {
+		f.mu.Lock()
+		f.ended++
+		f.mu.Unlock()
+	}, Abort: func() {
+		f.mu.Lock()
+		f.aborted++
+		f.mu.Unlock()
+
+		_ = near.Close()
+	}, ApplicationID: appID, KeyID: keyID, ViewID: "v1", Input: f.input}, nil
+}
+
+func (f *fakeViews) ViewsRevokedSince(context.Context, time.Time, string, int) ([]EndedSession, error) {
+	return nil, nil
+}
+
+func (f *fakeViews) ViewsStanding(_ context.Context, ids []string, _ time.Time) (map[string]bool, error) {
+	out := map[string]bool{}
+	for _, id := range ids {
+		out[id] = true
+	}
+
+	return out, nil
+}
+
+// viewCloseCounted is a view's stream end whose ordinary closes the fake counts.
+type viewCloseCounted struct {
+	net.Conn
+
+	f *fakeViews
+}
+
+func (c *viewCloseCounted) Close() error {
+	c.f.mu.Lock()
+	c.f.closed++
+	c.f.mu.Unlock()
+
+	return c.Conn.Close()
+}
+
+func (f *fakeViews) counts() (asked, ended, aborted, closed int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return f.asked, f.ended, f.aborted, f.closed
+}
+
+// viewRig is an edge serving the view route over views, on a real listener.
+type viewRig struct {
+	*keyRig
+	views *fakeViews
+	url   string
+}
+
+func newViewRig(t *testing.T, input bool) *viewRig {
+	t.Helper()
+
+	r := &keyRig{rig: newRig(t, nil), keys: newMemKeys()}
+	views := newFakeViews(input)
+	t.Cleanup(views.stop)
+
+	srv, err := New(t.Context(), Options{Origin: origin, Secure: true, Lifetime: 12 * time.Hour,
+		Recheck: 5 * time.Minute, Served: webauth.NewScope([]string{"acme"}, nil), Store: r.store, GitHub: r.gh,
+		API: r.api, Schema: []byte(`{}`), Now: r.clock.Now, Log: slog.New(slog.DiscardHandler),
+		Applications: &ApplicationOptions{Store: r.keys}, Views: views})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	r.srv, r.h = srv, srv.Handler()
+
+	ts := httptest.NewServer(r.h)
+	t.Cleanup(ts.Close)
+
+	return &viewRig{keyRig: r, views: views, url: ts.URL}
+}
+
+// open dials session s1's view offering token, as a viewer's browser does.
+func (vr *viewRig) open(t *testing.T, token string) (*websocket.Stream, error) {
+	t.Helper()
+
+	s, resp, err := websocket.DialOffering(t.Context(), "ws"+strings.TrimPrefix(vr.url, "http")+
+		"/api/v1/browser/sessions/s1/view", []string{api.LiveViewSubprotocol, api.LiveViewTokenProtocol + token},
+		api.LiveViewSubprotocol, nil, nil)
+	if resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+
+	if s != nil {
+		t.Cleanup(func() { _ = s.Close() })
+	}
+
+	return s, err
+}
+
+func (vr *viewRig) engineEnd(t *testing.T) net.Conn {
+	t.Helper()
+
+	var e net.Conn
+
+	waitFor(t, func() bool {
+		vr.views.mu.Lock()
+		defer vr.views.mu.Unlock()
+
+		e = vr.views.engine
+
+		return e != nil
+	})
+
+	return e
+}
+
+// frame is one live-view frame of kind and payload.
+func frame(kind byte, payload string) []byte {
+	b := make([]byte, 5+len(payload))
+	b[0] = kind
+	binary.BigEndian.PutUint32(b[1:5], uint32(len(payload)))
+	copy(b[5:], payload)
+
+	return b
+}
+
+// A VIEW CARRIES THE ENGINE'S FRAMES TO ITS VIEWER, AND THE VIEWER'S TO THE ENGINE ONLY FOR
+// A TOKEN OF INPUT: a token of view sends nothing on.
+func TestAViewCarriesItsFramesByItsTokensMode(t *testing.T) {
+	t.Parallel()
+
+	for _, input := range []bool{false, true} {
+		vr := newViewRig(t, input)
+
+		s, err := vr.open(t, viewToken)
+		if err != nil {
+			t.Fatalf("input %t: open: %v", input, err)
+		}
+
+		engine := vr.engineEnd(t)
+
+		// THE ENGINE'S FRAME, whole, as one message.
+		sent := frame('f', "a screencast's frame")
+		go func() { _, _ = engine.Write(sent) }() //nolint:errcheck // the viewer's read says
+
+		got := make([]byte, len(sent))
+		if _, err := io.ReadFull(s, got); err != nil || !bytes.Equal(got, sent) {
+			t.Fatalf("input %t: the viewer read %q (%v)", input, got, err)
+		}
+
+		// THE VIEWER'S FRAME, then a message that is no frame, which ends the view: what the
+		// engine read before the end is all it was sent.
+		read := make(chan []byte, 1)
+
+		go func() {
+			b, _ := io.ReadAll(engine) //nolint:errcheck // what it read is the assertion; a pipe's end is EOF
+			read <- b
+		}()
+
+		typed := frame('x', `{"page":"p1","text":"hello"}`)
+		if _, err := s.Write(typed); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := s.Write([]byte("no frame")); err != nil {
+			t.Fatal(err)
+		}
+
+		select {
+		case b := <-read:
+			if want := map[bool]string{false: "", true: string(typed)}[input]; string(b) != want {
+				t.Errorf("input %t: the engine was sent %q, want %q", input, b, want)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("input %t: the view never ended", input)
+		}
+	}
+}
+
+// WHAT A VIEW MAY BE IS DECIDED BEFORE ITS TOKEN IS READ, AND ITS TOKEN IS ITS ONE
+// CREDENTIAL: anything but a GET, an Authorization beside it, a handshake that offers no
+// live view, and a token missing, malformed or offered twice are refused, the source
+// never asked; a token the source does not know is refused as no such view.
+func TestAViewIsRefusedBeforeItsTokenIsRead(t *testing.T) {
+	t.Parallel()
+
+	vr := newViewRig(t, false)
+
+	handshake := "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+		"Sec-WebSocket-Version: 13\r\n"
+	offer := "Sec-WebSocket-Protocol: " + api.LiveViewSubprotocol + ", " + api.LiveViewTokenProtocol + viewToken + "\r\n"
+
+	for name, tc := range map[string]struct {
+		request string
+		want    string
+	}{
+		"a POST":                     {"POST /api/v1/browser/sessions/s1/view HTTP/1.1\r\n" + handshake + offer, "405"},
+		"a bearer beside":            {"GET /api/v1/browser/sessions/s1/view HTTP/1.1\r\n" + handshake + offer + "Authorization: Bearer " + appKey + "\r\n", "400"},
+		"no live view":               {"GET /api/v1/browser/sessions/s1/view HTTP/1.1\r\n" + handshake + "Sec-WebSocket-Protocol: " + api.LiveViewTokenProtocol + viewToken + "\r\n", "400"},
+		"no token":                   {"GET /api/v1/browser/sessions/s1/view HTTP/1.1\r\n" + handshake + "Sec-WebSocket-Protocol: " + api.LiveViewSubprotocol + "\r\n", "404"},
+		"a short token":              {"GET /api/v1/browser/sessions/s1/view HTTP/1.1\r\n" + handshake + "Sec-WebSocket-Protocol: " + api.LiveViewSubprotocol + ", " + api.LiveViewTokenProtocol + "blv_short\r\n", "404"},
+		"another kind of token":      {"GET /api/v1/browser/sessions/s1/view HTTP/1.1\r\n" + handshake + "Sec-WebSocket-Protocol: " + api.LiveViewSubprotocol + ", " + api.LiveViewTokenProtocol + "bak_" + strings.Repeat("T", mintedTokenChars) + "\r\n", "404"},
+		"a token with more after it": {"GET /api/v1/browser/sessions/s1/view HTTP/1.1\r\n" + handshake + "Sec-WebSocket-Protocol: " + api.LiveViewSubprotocol + ", " + api.LiveViewTokenProtocol + viewToken + "!x\r\n", "404"},
+		"two tokens":                 {"GET /api/v1/browser/sessions/s1/view HTTP/1.1\r\n" + handshake + offer + "Sec-WebSocket-Protocol: " + api.LiveViewTokenProtocol + viewToken + "\r\n", "404"},
+		"a token in the URL alone":   {"GET /api/v1/browser/sessions/s1/view?token=" + viewToken + " HTTP/1.1\r\n" + handshake + "Sec-WebSocket-Protocol: " + api.LiveViewSubprotocol + "\r\n", "404"},
+	} {
+		if status := vr.raw(t, tc.request); !strings.Contains(status, " "+tc.want+" ") {
+			t.Errorf("%s: answered %q, want %s", name, status, tc.want)
+		}
+	}
+
+	if asked, _, _, _ := vr.views.counts(); asked != 0 {
+		t.Errorf("the source was asked %d times for views refused before their token was read", asked)
+	}
+
+	if _, err := vr.open(t, webauth.LiveViewTokenPrefix+strings.Repeat("U", mintedTokenChars)); err == nil {
+		t.Error("a token the source does not know opened a view")
+	}
+}
+
+// raw sends request as it is and answers the edge's status line.
+func (vr *viewRig) raw(t *testing.T, request string) string {
+	t.Helper()
+
+	var d net.Dialer
+
+	conn, err := d.DialContext(t.Context(), "tcp", strings.TrimPrefix(vr.url, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := io.WriteString(conn, strings.Replace(request, "HTTP/1.1\r\n", "HTTP/1.1\r\nHost: billet.example.com\r\n",
+		1)+"\r\n"); err != nil {
+		t.Fatal(err)
+	}
+
+	line, err := bufio.NewReader(conn).ReadString('\n')
+	if err != nil {
+		t.Fatalf("read the status: %v", err)
+	}
+
+	return strings.TrimSpace(line)
+}
+
+// A VIEW ENDS WITH ITS TOKEN, ITS KEY AND ITS SESSION, the viewer told which by its close
+// code, and the relay reset at every end, never closed, so input queued at the node
+// never reaches the browser after its authority ended.
+func TestAViewEndsWithItsTokenItsKeyAndItsSession(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		end  func(*viewRig)
+		code int
+	}{
+		"its token revoked":   {func(vr *viewRig) { vr.srv.views.held.end("v1") }, websocket.CloseAuthorisationEnded},
+		"its key revoked":     {func(vr *viewRig) { vr.srv.keys.end(keyID) }, websocket.CloseAuthorisationEnded},
+		"its session stopped": {func(vr *viewRig) { vr.views.stop() }, websocket.CloseMoved},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			vr := newViewRig(t, true)
+
+			s, err := vr.open(t, viewToken)
+			if err != nil {
+				t.Fatalf("open: %v", err)
+			}
+
+			vr.engineEnd(t)
+
+			tc.end(vr)
+
+			done := make(chan error, 1)
+
+			go func() {
+				_, err := io.ReadAll(s)
+				done <- err
+			}()
+
+			select {
+			case err := <-done:
+				if got := websocket.CloseCode(err); got != tc.code {
+					t.Errorf("the view closed with %d (%v), want %d", got, err, tc.code)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("the view never ended")
+			}
+
+			waitFor(t, func() bool { _, ended, _, _ := vr.views.counts(); return ended == 1 })
+
+			if _, _, aborted, closed := vr.views.counts(); aborted == 0 || closed != 0 {
+				t.Errorf("the relay was aborted %d and closed %d times, want aborted alone", aborted, closed)
+			}
+
+			waitFor(t, func() bool {
+				vr.srv.views.mu.Lock()
+				defer vr.srv.views.mu.Unlock()
+
+				return vr.srv.views.byApp[appID] == 0 && len(vr.srv.views.slots) == 0
+			})
+		})
+	}
+}
+
+// AN ENGINE FRAME PAST THE BOUND ENDS THE VIEW rather than being held whole.
+func TestAnEngineFramePastTheBoundEndsTheView(t *testing.T) {
+	t.Parallel()
+
+	vr := newViewRig(t, false)
+
+	s, err := vr.open(t, viewToken)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+
+	engine := vr.engineEnd(t)
+
+	head := make([]byte, 5)
+	head[0] = 'f'
+	binary.BigEndian.PutUint32(head[1:], maxEngineFrame+1)
+
+	go func() { _, _ = engine.Write(head) }() //nolint:errcheck // the viewer's read says
+
+	done := make(chan error, 1)
+
+	go func() {
+		_, err := io.ReadAll(s)
+		done <- err
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("a frame past the bound did not end the view")
+	}
+
+	waitFor(t, func() bool { _, ended, aborted, _ := vr.views.counts(); return ended == 1 && aborted >= 1 })
+}

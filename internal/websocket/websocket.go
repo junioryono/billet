@@ -50,8 +50,17 @@ type Stream struct {
 // upgrade answers its response, whose body the caller reads and closes.
 func Dial(ctx context.Context, url, subprotocol string, header http.Header, client *http.Client,
 ) (*Stream, *http.Response, error) {
+	return DialOffering(ctx, url, []string{subprotocol}, subprotocol, header, client)
+}
+
+// DialOffering is Dial offering every subprotocol in offered and requiring the server
+// to take subprotocol, one of them: a browser session's live view offers its token so
+// (#1022), and is answered with its own subprotocol alone.
+func DialOffering(ctx context.Context, url string, offered []string, subprotocol string, header http.Header,
+	client *http.Client,
+) (*Stream, *http.Response, error) {
 	conn, resp, err := ws.Dial(ctx, url, &ws.DialOptions{HTTPClient: client, HTTPHeader: header,
-		Subprotocols: []string{subprotocol}})
+		Subprotocols: offered})
 	if err != nil {
 		return nil, resp, err
 	}

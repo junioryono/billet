@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -189,6 +190,67 @@ type cdpLedgerFake struct {
 	lateRunning bool
 	// onUse runs, under the fake's lock, as each use is recorded.
 	onUse func(*cdpLedgerFake)
+	// views are the live views' tokens by their hash, and keys the keys that minted
+	// them, by id.
+	views map[string]browser.LiveView
+	keys  map[string]alloc.ApplicationKey
+}
+
+func (l *cdpLedgerFake) BrowserLiveViewByHash(_ context.Context, hash string) (browser.LiveView, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	v, ok := l.views[hash]
+	if !ok {
+		return browser.LiveView{}, alloc.ErrBrowserLiveViewNotFound
+	}
+
+	return v, nil
+}
+
+func (l *cdpLedgerFake) BrowserLiveView(_ context.Context, id string) (browser.LiveView, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	for hash := range l.views {
+		if v := l.views[hash]; v.ID == id {
+			return v, nil
+		}
+	}
+
+	return browser.LiveView{}, alloc.ErrBrowserLiveViewNotFound
+}
+
+func (l *cdpLedgerFake) BrowserLiveViewsByID(_ context.Context, ids []string) ([]browser.LiveView, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	var out []browser.LiveView
+
+	for hash := range l.views {
+		if v := l.views[hash]; slices.Contains(ids, v.ID) {
+			out = append(out, v)
+		}
+	}
+
+	return out, nil
+}
+
+func (l *cdpLedgerFake) BrowserLiveViewsRevokedSince(context.Context, time.Time, string, int,
+) ([]alloc.EndedBrowserLiveView, error) {
+	return nil, nil
+}
+
+func (l *cdpLedgerFake) ApplicationKey(_ context.Context, id string) (alloc.ApplicationKey, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	k, ok := l.keys[id]
+	if !ok {
+		return alloc.ApplicationKey{}, alloc.ErrApplicationKeyNotFound
+	}
+
+	return k, nil
 }
 
 func newCDPLedger() *cdpLedgerFake {
@@ -288,9 +350,15 @@ type cdpStreamsFake struct {
 	err     error
 	during  func()
 	streams []*resettableStream
+	kinds   []nodeapi.StreamKind
 }
 
-func (s *cdpStreamsFake) OpenNodeStream(context.Context, string, nodeapi.StreamOpen) (io.ReadWriteCloser, error) {
+func (s *cdpStreamsFake) OpenNodeStream(_ context.Context, _ string, open nodeapi.StreamOpen,
+) (io.ReadWriteCloser, error) {
+	s.mu.Lock()
+	s.kinds = append(s.kinds, open.Kind)
+	s.mu.Unlock()
+
 	if s.during != nil {
 		s.during()
 	}
@@ -596,5 +664,126 @@ func TestACDPStreamIsRecheckedWithinTheShortestIdleTimeout(t *testing.T) {
 	if 3*cdpRecheck > config.MinBrowserTimeout {
 		t.Errorf("a stream's use is recorded every %s, too seldom for an idle timeout of %s", cdpRecheck,
 			config.MinBrowserTimeout)
+	}
+}
+
+// viewLedger is a ledger of one running session, s1 of app1, with a token of each mode
+// of it minted by k1, which stands, and the tokens a test turns.
+func viewLedger() *cdpLedgerFake {
+	l := newCDPLedger()
+	soon := time.Now().Add(time.Hour)
+
+	l.views = map[string]browser.LiveView{
+		"h-view":  {ID: "v1", SessionID: "s1", ApplicationID: "app1", KeyID: "k1", Mode: browser.ViewWatch, ExpiresAt: soon},
+		"h-input": {ID: "v2", SessionID: "s1", ApplicationID: "app1", KeyID: "k1", Mode: browser.ViewInput, ExpiresAt: soon},
+	}
+	l.keys = map[string]alloc.ApplicationKey{
+		"k1": {ID: "k1", ApplicationID: "app1", CreatedAt: time.Now().Add(-time.Hour)},
+	}
+
+	return l
+}
+
+// A LIVE VIEW'S TOKEN OPENS ITS SESSION'S VIEW, on the engine's port its mode names, held
+// to the key that minted it.
+func TestALiveViewsTokenOpensItsModesStream(t *testing.T) {
+	t.Parallel()
+
+	for hash, want := range map[string]nodeapi.StreamKind{
+		"h-view": nodeapi.StreamBrowserView, "h-input": nodeapi.StreamBrowserInput,
+	} {
+		streams := &cdpStreamsFake{}
+		e := &edgeBrowserCDP{a: viewLedger(), plane: streams, base: t.Context(), every: time.Minute,
+			log: slog.New(slog.DiscardHandler)}
+
+		st, refused := e.OpenView(t.Context(), "s1", hash)
+		if refused != nil {
+			t.Fatalf("%s: OpenView: %v", hash, refused)
+		}
+
+		st.End()
+
+		if len(streams.kinds) != 1 || streams.kinds[0] != want || st.KeyID != "k1" || st.ApplicationID != "app1" ||
+			st.Input != (want == nodeapi.StreamBrowserInput) {
+			t.Errorf("%s opened %v as %+v, want %s", hash, streams.kinds, st, want)
+		}
+	}
+}
+
+// EVERY TOKEN THAT MAY NOT OPEN THE VIEW IS REFUSED ALIKE, and opens nothing: none, one of
+// another session, one expired, one revoked, and one whose key was revoked, is another
+// application's, or is gone.
+func TestATokenThatMayNotOpenTheViewIsRefusedAlike(t *testing.T) {
+	t.Parallel()
+
+	for name, turn := range map[string]func(*cdpLedgerFake){
+		"never minted":      func(l *cdpLedgerFake) { delete(l.views, "h-view") },
+		"another session":   func(l *cdpLedgerFake) { v := l.views["h-view"]; v.SessionID = "s2"; l.views["h-view"] = v },
+		"expired":           func(l *cdpLedgerFake) { v := l.views["h-view"]; v.ExpiresAt = time.Now(); l.views["h-view"] = v },
+		"revoked":           func(l *cdpLedgerFake) { v := l.views["h-view"]; v.RevokedAt = time.Now(); l.views["h-view"] = v },
+		"its key revoked":   func(l *cdpLedgerFake) { k := l.keys["k1"]; k.RevokedAt = time.Now(); l.keys["k1"] = k },
+		"its key another's": func(l *cdpLedgerFake) { k := l.keys["k1"]; k.ApplicationID = "app2"; l.keys["k1"] = k },
+		"its key gone":      func(l *cdpLedgerFake) { delete(l.keys, "k1") },
+	} {
+		l := viewLedger()
+		turn(l)
+
+		streams := &cdpStreamsFake{}
+		e := &edgeBrowserCDP{a: l, plane: streams, base: t.Context(), every: time.Minute,
+			log: slog.New(slog.DiscardHandler)}
+
+		if st, refused := e.OpenView(t.Context(), "s1", "h-view"); st != nil || refused != refuseViewNotFound {
+			t.Errorf("%s: OpenView = %v, %v; want no such live view", name, st, refused)
+		}
+
+		if len(streams.kinds) != 0 {
+			t.Errorf("%s: a stream was opened", name)
+		}
+	}
+}
+
+// A TOKEN REVOKED WHILE ITS VIEW OPENED ADMITS NO VIEW, its stream reset as lost.
+func TestATokenRevokedWhileItsViewOpensAdmitsNone(t *testing.T) {
+	t.Parallel()
+
+	l := viewLedger()
+	streams := &cdpStreamsFake{during: func() {
+		l.edit(func(l *cdpLedgerFake) { v := l.views["h-input"]; v.RevokedAt = time.Now(); l.views["h-input"] = v })
+	}}
+	e := &edgeBrowserCDP{a: l, plane: streams, base: t.Context(), every: time.Minute,
+		log: slog.New(slog.DiscardHandler)}
+
+	if st, refused := e.OpenView(t.Context(), "s1", "h-input"); st != nil || refused != refuseViewNotFound {
+		t.Fatalf("a view whose token was revoked as it opened = %v, %v", st, refused)
+	}
+
+	streams.mu.Lock()
+	defer streams.mu.Unlock()
+
+	if got := streams.streams[0]; len(got.resets) != 1 || got.resets[0] != mux.ResetLost || got.closed {
+		t.Errorf("the stream was reset %v and closed %v, want reset as lost", got.resets, got.closed)
+	}
+}
+
+// A VIEW OPEN STAYS WHILE ITS TOKEN IS NOT REVOKED, expired or not.
+func TestAnOpenViewStandsUntilItsTokenIsRevoked(t *testing.T) {
+	t.Parallel()
+
+	l := viewLedger()
+	l.edit(func(l *cdpLedgerFake) {
+		v := l.views["h-view"]
+		v.ExpiresAt = time.Now().Add(-time.Hour)
+		l.views["h-view"] = v
+
+		v = l.views["h-input"]
+		v.RevokedAt = time.Now()
+		l.views["h-input"] = v
+	})
+
+	e := &edgeBrowserCDP{a: l, base: t.Context(), every: time.Minute, log: slog.New(slog.DiscardHandler)}
+
+	got, err := e.ViewsStanding(t.Context(), []string{"v1", "v2", "v3"}, time.Now())
+	if err != nil || len(got) != 2 || !got["v1"] || got["v2"] {
+		t.Errorf("ViewsStanding = %v (%v), want the expired one standing and the revoked one not", got, err)
 	}
 }

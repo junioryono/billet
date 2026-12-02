@@ -400,6 +400,7 @@ type ReadOps interface {
 	CountBrowserLiveViewsOfSession(ctx context.Context, sessionID string) (int64, error)
 	ReadBrowserLiveViewByHash(ctx context.Context, tokenHash string) (ledgerdb.ReadBrowserLiveViewByHashRow, error)
 	ReadBrowserLiveView(ctx context.Context, viewID string) (ledgerdb.ReadBrowserLiveViewRow, error)
+	ReadBrowserLiveViewsByID(ctx context.Context, packed string) ([]ledgerdb.ReadBrowserLiveViewsByIDRow, error)
 	ListBrowserLiveViewsRevokedSince(ctx context.Context,
 		arg ledgerdb.ListBrowserLiveViewsRevokedSinceParams) ([]ledgerdb.ListBrowserLiveViewsRevokedSinceRow, error)
 }

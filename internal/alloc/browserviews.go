@@ -311,3 +311,33 @@ func (a *Allocator) BrowserLiveViewsRevokedSince(ctx context.Context, since time
 
 	return out, err
 }
+
+// BrowserLiveViewsByID reads the tokens of ids in one statement, as the edge's
+// reconciliation of the views open does; an id that names none is absent from the
+// answer, and one that is not a token's id names none.
+func (a *Allocator) BrowserLiveViewsByID(ctx context.Context, ids []string) ([]browser.LiveView, error) {
+	packed, err := packEdgeIDs(ids)
+	if err != nil || packed == "" {
+		return nil, err
+	}
+
+	var out []browser.LiveView
+
+	err = a.db.View(ctx, func(q querier) error {
+		rows, err := state.ReadQueries(q).ReadBrowserLiveViewsByID(ctx, packed)
+		if err != nil {
+			return fmt.Errorf("alloc: read %d live views: %w", len(ids), err)
+		}
+
+		out = make([]browser.LiveView, 0, len(rows))
+		for i := range rows {
+			r := &rows[i]
+			out = append(out, liveViewFrom(r.ViewID, r.SessionID, r.ApplicationID, r.KeyID, r.Mode, r.CreatedAt,
+				r.ExpiresAt, r.RevokedAt, r.RevokedBy))
+		}
+
+		return nil
+	})
+
+	return out, err
+}

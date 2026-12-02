@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"slices"
@@ -255,7 +256,10 @@ type edgeBrowserCDP struct {
 	base context.Context //nolint:containedctx // the edge's own life, which every stream's watch derives from
 	// every is how often an open stream's session is read again, and its use recorded.
 	every time.Duration
-	log   *slog.Logger
+	// now is the allocator's clock, which a session's timeouts are judged against, and so
+	// what its use is stamped with; nil is the wall clock.
+	now func() time.Time
+	log *slog.Logger
 }
 
 var _ edge.CDPSource = (*edgeBrowserCDP)(nil)
@@ -265,6 +269,13 @@ type cdpLedger interface {
 	BrowserSession(ctx context.Context, id string) (browser.Session, error)
 	WorkspaceCompute(ctx context.Context, id string) (workspace.Compute, error)
 	RecordBrowserActivity(ctx context.Context, id string, at time.Time) error
+	// The live views' tokens, and the keys that minted them.
+	BrowserLiveViewByHash(ctx context.Context, hash string) (browser.LiveView, error)
+	BrowserLiveView(ctx context.Context, id string) (browser.LiveView, error)
+	BrowserLiveViewsByID(ctx context.Context, ids []string) ([]browser.LiveView, error)
+	BrowserLiveViewsRevokedSince(ctx context.Context, since time.Time, afterID string, limit int,
+	) ([]alloc.EndedBrowserLiveView, error)
+	ApplicationKey(ctx context.Context, id string) (alloc.ApplicationKey, error)
 }
 
 var _ cdpLedger = (*alloc.Allocator)(nil)
@@ -297,6 +308,145 @@ const cdpOpenWait = 30 * time.Second
 func (e *edgeBrowserCDP) OpenCDP(ctx context.Context, g *webauth.Grant, id string) (*edge.CDPStream,
 	*api.Refusal,
 ) {
+	o, refused := e.openStream(ctx, g.Principal.ApplicationID, id, nodeapi.StreamBrowserCDP, nil)
+	if refused != nil {
+		return nil, refused
+	}
+
+	return &edge.CDPStream{Stream: o.stream, Life: o.life, Abort: o.abort, End: o.end}, nil
+}
+
+// refuseViewNotFound is every refusal of a live view's token, whatever was wrong with
+// it: one never minted, another session's, expired, revoked, or minted by a key that no
+// longer stands answer alike, so the answer tells a holder nothing of a token it may
+// not use.
+var refuseViewNotFound = &api.Refusal{Status: http.StatusNotFound, Code: api.CodeNotFound,
+	Message: "no such live view"}
+
+// OpenView is the live view of session id that the token whose SHA-256 is hash opens,
+// once it may open one now, for that session, minted by a key that stands, and the
+// session runs: the view's stream (the engine's view port, or its input port for a
+// token of input), checked again last, as a CDP stream is.
+func (e *edgeBrowserCDP) OpenView(ctx context.Context, id, hash string) (*edge.ViewStream, *api.Refusal) {
+	v, refused := e.liveView(ctx, hash, id)
+	if refused != nil {
+		return nil, refused
+	}
+
+	kind := nodeapi.StreamBrowserView
+	if v.Mode == browser.ViewInput {
+		kind = nodeapi.StreamBrowserInput
+	}
+
+	// THE TOKEN, AND ITS KEY, ASKED AGAIN LAST: one revoked while the stream opened admits
+	// none.
+	o, refused := e.openStream(ctx, v.ApplicationID, id, kind, func(open context.Context) *api.Refusal {
+		again, err := e.a.BrowserLiveView(open, v.ID)
+
+		switch {
+		case errors.Is(err, alloc.ErrBrowserLiveViewNotFound):
+			return refuseViewNotFound
+		case err != nil:
+			return refuseCDPUnread
+		case !again.RevokedAt.IsZero():
+			return refuseViewNotFound
+		}
+
+		return e.keyStands(open, &again)
+	})
+	if refused != nil {
+		return nil, refused
+	}
+
+	return &edge.ViewStream{Stream: o.stream, Life: o.life, Abort: o.abort, End: o.end,
+		ApplicationID: v.ApplicationID, KeyID: v.KeyID, ViewID: v.ID, Input: v.Mode == browser.ViewInput}, nil
+}
+
+// liveView is the token whose SHA-256 is hash, when it may open session id's view now.
+func (e *edgeBrowserCDP) liveView(ctx context.Context, hash, id string) (browser.LiveView, *api.Refusal) {
+	v, err := e.a.BrowserLiveViewByHash(ctx, hash)
+
+	switch {
+	case errors.Is(err, alloc.ErrBrowserLiveViewNotFound):
+		return browser.LiveView{}, refuseViewNotFound
+	case err != nil:
+		return browser.LiveView{}, refuseCDPUnread
+	case v.SessionID != id || !v.OpensAt(e.clock()):
+		return browser.LiveView{}, refuseViewNotFound
+	}
+
+	if refused := e.keyStands(ctx, &v); refused != nil {
+		return browser.LiveView{}, refused
+	}
+
+	return v, nil
+}
+
+// keyStands refuses a token whose minting key is not its application's or no longer
+// stands, as its token.
+func (e *edgeBrowserCDP) keyStands(ctx context.Context, v *browser.LiveView) *api.Refusal {
+	k, err := e.a.ApplicationKey(ctx, v.KeyID)
+
+	switch {
+	case errors.Is(err, alloc.ErrApplicationKeyNotFound):
+		return refuseViewNotFound
+	case err != nil:
+		return refuseCDPUnread
+	case k.ApplicationID != v.ApplicationID || !k.StandsAt(e.clock()):
+		return refuseViewNotFound
+	}
+
+	return nil
+}
+
+// ViewsRevokedSince is the live views' tokens revoked after the cursor, as the edge's
+// watch reads them.
+func (e *edgeBrowserCDP) ViewsRevokedSince(ctx context.Context, since time.Time, after string, limit int,
+) ([]edge.EndedSession, error) {
+	ended, err := e.a.BrowserLiveViewsRevokedSince(ctx, since, after, limit)
+	if err != nil {
+		return nil, err
+	}
+
+	out := make([]edge.EndedSession, 0, len(ended))
+	for _, v := range ended {
+		out = append(out, edge.EndedSession{ID: v.ID, EndedAt: v.RevokedAt})
+	}
+
+	return out, nil
+}
+
+// ViewsStanding says, of each token in ids, whether a view it opened may stay open: not
+// revoked, and not forgotten. Its expiry ends nothing already open.
+func (e *edgeBrowserCDP) ViewsStanding(ctx context.Context, ids []string, _ time.Time) (map[string]bool, error) {
+	views, err := e.a.BrowserLiveViewsByID(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+
+	out := make(map[string]bool, len(views))
+	for i := range views {
+		out[views[i].ID] = views[i].RevokedAt.IsZero()
+	}
+
+	return out, nil
+}
+
+// openedStream is a session's relay stream once opened and checked last, its life, and
+// what ends it: let go, or reset as lost.
+type openedStream struct {
+	stream     io.ReadWriteCloser
+	life       context.Context //nolint:containedctx // the stream's life, which its watch ends
+	end, abort func()
+}
+
+// openStream opens a stream of kind to session id of application applicationID, once
+// the session is that application's and runs: its use recorded, and the session (and
+// then stillHolds, when given) read again last, so a release committed while it opened
+// admits none. The stream's life ends when its session stops running.
+func (e *edgeBrowserCDP) openStream(ctx context.Context, applicationID, id string, kind nodeapi.StreamKind,
+	stillHolds func(context.Context) *api.Refusal,
+) (*openedStream, *api.Refusal) {
 	s, err := e.a.BrowserSession(ctx, id)
 
 	switch {
@@ -304,7 +454,7 @@ func (e *edgeBrowserCDP) OpenCDP(ctx context.Context, g *webauth.Grant, id strin
 		return nil, refuseCDPNotFound
 	case err != nil:
 		return nil, refuseCDPUnread
-	case s.ApplicationID != g.Principal.ApplicationID:
+	case s.ApplicationID != applicationID:
 		// ANOTHER APPLICATION'S IS ONE THAT DOES NOT EXIST.
 		return nil, refuseCDPNotFound
 	case s.State != browser.StateRunning:
@@ -321,17 +471,16 @@ func (e *edgeBrowserCDP) OpenCDP(ctx context.Context, g *webauth.Grant, id strin
 	open, cancel := context.WithTimeout(ctx, cdpOpenWait)
 	defer cancel()
 
-	stream, err := e.plane.OpenNodeStream(open, cmp.Node, nodeapi.StreamOpen{
-		Kind: nodeapi.StreamBrowserCDP, Compute: cmp.ID, Session: s.ID,
-	})
+	stream, err := e.plane.OpenNodeStream(open, cmp.Node, nodeapi.StreamOpen{Kind: kind, Compute: cmp.ID,
+		Session: s.ID})
 	if err != nil {
 		return nil, cdpStreamRefusal(err)
 	}
 
 	abort := abortOf(stream)
 
-	// IN USE FROM ITS OPENING, and while it stays open: an open CDP stream is the
-	// session's activity, which its idle timeout runs from.
+	// IN USE FROM ITS OPENING, and while it stays open: an open stream is the session's
+	// activity, which its idle timeout runs from.
 	e.used(open, id)
 
 	// READ AGAIN ONCE IT OPENED AND ITS USE IS RECORDED, the last thing before it is handed
@@ -346,10 +495,12 @@ func (e *edgeBrowserCDP) OpenCDP(ctx context.Context, g *webauth.Grant, id strin
 		refused = refuseCDPNotFound
 	case err != nil:
 		refused = refuseCDPUnread
-	case again.ApplicationID != g.Principal.ApplicationID:
+	case again.ApplicationID != applicationID:
 		refused = refuseCDPNotFound
 	case again.ComputeID != cmp.ID || again.State != browser.StateRunning:
 		refused = refuseCDPNotRunning
+	case stillHolds != nil:
+		refused = stillHolds(open)
 	}
 
 	if refused != nil {
@@ -362,13 +513,13 @@ func (e *edgeBrowserCDP) OpenCDP(ctx context.Context, g *webauth.Grant, id strin
 
 	go e.watch(life, end, id) //nolint:contextcheck // the watch lives as long as the stream, under the edge's life, not the request's
 
-	return &edge.CDPStream{Stream: stream, Life: life, Abort: abort, End: func() {
+	return &openedStream{stream: stream, life: life, abort: abort, end: func() {
 		end()
 
 		// AND AT ITS CLOSE, so the idle timeout runs from the last use, at the moment it
 		// closed: within the edge's life, since the request that opened it is ending, and
 		// beside the handler's release, which waits for nothing the ledger does.
-		closed := time.Now()
+		closed := e.clock()
 
 		go e.usedAt(e.base, id, closed)
 	}}, nil
@@ -442,7 +593,16 @@ func (e *edgeBrowserCDP) watch(life context.Context, end func(), id string) {
 // used records that session id was used now, within cdpLedgerWait; a record that fails
 // is logged, and the next one is a moment away.
 func (e *edgeBrowserCDP) used(ctx context.Context, id string) {
-	e.usedAt(ctx, id, time.Now())
+	e.usedAt(ctx, id, e.clock())
+}
+
+// clock is the allocator's time, or the wall clock's where none was given.
+func (e *edgeBrowserCDP) clock() time.Time {
+	if e.now == nil {
+		return time.Now()
+	}
+
+	return e.now()
 }
 
 // usedAt records that session id was used at at, within cdpLedgerWait.

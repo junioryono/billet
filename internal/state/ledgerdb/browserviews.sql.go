@@ -230,6 +230,65 @@ func (q *Queries) ReadBrowserLiveViewByHash(ctx context.Context, tokenHash strin
 	return i, err
 }
 
+const readBrowserLiveViewsByID = `-- name: ReadBrowserLiveViewsByID :many
+WITH RECURSIVE ids (id, rest) AS (
+    SELECT SUBSTR(CAST($1 AS TEXT), 1, 32), SUBSTR(CAST($1 AS TEXT), 33)
+    UNION ALL
+    SELECT SUBSTR(rest, 1, 32), SUBSTR(rest, 33) FROM ids WHERE rest != ''
+)
+SELECT view_id, session_id, application_id, key_id, mode, created_at, expires_at, revoked_at, revoked_by
+  FROM browser_live_views
+ WHERE view_id IN (SELECT id FROM ids)
+`
+
+type ReadBrowserLiveViewsByIDRow struct {
+	ViewID        string
+	SessionID     string
+	ApplicationID string
+	KeyID         string
+	Mode          string
+	CreatedAt     string
+	ExpiresAt     string
+	RevokedAt     string
+	RevokedBy     string
+}
+
+// The tokens of a batch of public ids, as ReadBrowserLiveView reads one, in one
+// statement: the edge's reconciliation of the views open. The ids are packed end to end
+// as ReadApplicationKeysByID's are; an id that names no token answers no row.
+func (q *Queries) ReadBrowserLiveViewsByID(ctx context.Context, packed string) ([]ReadBrowserLiveViewsByIDRow, error) {
+	rows, err := q.db.QueryContext(ctx, readBrowserLiveViewsByID, packed)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ReadBrowserLiveViewsByIDRow
+	for rows.Next() {
+		var i ReadBrowserLiveViewsByIDRow
+		if err := rows.Scan(
+			&i.ViewID,
+			&i.SessionID,
+			&i.ApplicationID,
+			&i.KeyID,
+			&i.Mode,
+			&i.CreatedAt,
+			&i.ExpiresAt,
+			&i.RevokedAt,
+			&i.RevokedBy,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const revokeBrowserLiveView = `-- name: RevokeBrowserLiveView :execrows
 UPDATE browser_live_views
    SET revoked_at = CAST($1 AS TEXT), revoked_by = CAST($2 AS TEXT)

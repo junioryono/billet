@@ -408,3 +408,38 @@ func TestASessionsTokensAreBoundedInAll(t *testing.T) {
 		t.Errorf("a token past every one the session may hold = %v, want ErrBrowserLiveViewsHeld", err)
 	}
 }
+
+// THE EDGE READS THE TOKENS OF THE VIEWS OPEN IN ONE BATCH: each as it reads one, a
+// revoked one with its revocation, and an id that names none left out.
+func TestBrowserLiveViewsAreReadInABatch(t *testing.T) {
+	r := newViewRig(t)
+
+	first, err := r.mint(t, hashOf("view-1"), browser.ViewWatch)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	second, err := r.mint(t, hashOf("view-2"), browser.ViewInput)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := r.a.RevokeBrowserLiveView(t.Context(), second.ID, r.app.ID, r.key.ID, "application"); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := r.a.BrowserLiveViewsByID(t.Context(), []string{first.ID, second.ID, r.app.ID, "not-an-id"})
+	if err != nil {
+		t.Fatalf("BrowserLiveViewsByID: %v", err)
+	}
+
+	byID := map[string]browser.LiveView{}
+	for _, v := range got {
+		byID[v.ID] = v
+	}
+
+	if len(got) != 2 || byID[first.ID].Mode != browser.ViewWatch || !byID[first.ID].RevokedAt.IsZero() ||
+		byID[second.ID].RevokedAt.IsZero() || byID[second.ID].Mode != browser.ViewInput {
+		t.Errorf("the batch read %+v", got)
+	}
+}

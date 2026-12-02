@@ -59,3 +59,16 @@ SELECT view_id, revoked_at
    AND NOT (revoked_at = CAST(@since AS TEXT) AND view_id <= CAST(@after_id AS TEXT))
  ORDER BY revoked_at, view_id
  LIMIT CAST(@max_rows AS BIGINT);
+
+-- name: ReadBrowserLiveViewsByID :many
+-- The tokens of a batch of public ids, as ReadBrowserLiveView reads one, in one
+-- statement: the edge's reconciliation of the views open. The ids are packed end to end
+-- as ReadApplicationKeysByID's are; an id that names no token answers no row.
+WITH RECURSIVE ids (id, rest) AS (
+    SELECT SUBSTR(CAST(@packed AS TEXT), 1, 32), SUBSTR(CAST(@packed AS TEXT), 33)
+    UNION ALL
+    SELECT SUBSTR(rest, 1, 32), SUBSTR(rest, 33) FROM ids WHERE rest != ''
+)
+SELECT view_id, session_id, application_id, key_id, mode, created_at, expires_at, revoked_at, revoked_by
+  FROM browser_live_views
+ WHERE view_id IN (SELECT id FROM ids);
