@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"golang.org/x/sys/unix"
+	"golang.org/x/term"
 )
 
 // THE INNER RUN READS WHAT THE OUTER RUN IS GIVEN: a real test that holds a terminal for a
@@ -83,7 +84,8 @@ func TestATerminalsInnerRunWritesToTheOuterRunsStreams(t *testing.T) {
 	}
 }
 
-// THE OUTER RUN GIVES ITS INNER ONE ITS STREAMS THROUGH wireStreams, and sets none itself:
+// THE OUTER RUN GIVES ITS INNER ONE ITS OWN STREAMS: outerStreams is this process's, and
+// runInside passes them, whole, to wireStreams and sets no command's streams itself.
 // runInside cannot run here (it needs root and a sandbox), so its body is read.
 func TestTheOuterRunWiresItsStreamsThroughOnePlace(t *testing.T) {
 	t.Parallel()
@@ -105,19 +107,40 @@ func TestTheOuterRunWiresItsStreamsThroughOnePlace(t *testing.T) {
 		t.Fatal("realsandbox_linux.go has no runInside")
 	}
 
+	if got := outerStreams(); got.in != os.Stdin || got.out != os.Stdout || got.err != os.Stderr {
+		t.Fatalf("outerStreams is %+v, not this process's standard streams", got)
+	}
+
+	// THE STREAMS wireStreams IS GIVEN are a variable assigned from outerStreams() alone.
+	fromOuter := map[string]bool{}
 	wired := false
 
 	ast.Inspect(body, func(n ast.Node) bool {
 		switch n := n.(type) {
-		case *ast.CallExpr:
-			if id, ok := n.Fun.(*ast.Ident); ok && id.Name == "wireStreams" {
-				wired = true
+		case *ast.AssignStmt:
+			if len(n.Lhs) == 1 && len(n.Rhs) == 1 {
+				if call, ok := n.Rhs[0].(*ast.CallExpr); ok {
+					if fn, ok := call.Fun.(*ast.Ident); ok && fn.Name == "outerStreams" {
+						if v, ok := n.Lhs[0].(*ast.Ident); ok {
+							fromOuter[v.Name] = true
+						}
+					}
+				}
 			}
-		case *ast.SelectorExpr:
-			switch n.Sel.Name {
-			case "Stdin", "Stdout", "Stderr":
-				if x, ok := n.X.(*ast.Ident); ok && x.Name == "cmd" {
-					t.Errorf("runInside sets cmd.%s itself, beside wireStreams", n.Sel.Name)
+
+			// NO STREAM SET BESIDE IT, on whatever the command is called.
+			for _, lhs := range n.Lhs {
+				if sel, ok := lhs.(*ast.SelectorExpr); ok {
+					switch sel.Sel.Name {
+					case "Stdin", "Stdout", "Stderr":
+						t.Errorf("runInside sets .%s itself, beside wireStreams", sel.Sel.Name)
+					}
+				}
+			}
+		case *ast.CallExpr:
+			if fn, ok := n.Fun.(*ast.Ident); ok && fn.Name == "wireStreams" && len(n.Args) == 3 {
+				if v, ok := n.Args[1].(*ast.Ident); ok && fromOuter[v.Name] {
+					wired = true
 				}
 			}
 		}
@@ -126,7 +149,50 @@ func TestTheOuterRunWiresItsStreamsThroughOnePlace(t *testing.T) {
 	})
 
 	if !wired {
-		t.Fatal("runInside never calls wireStreams, so its inner run reads no input")
+		t.Fatal("runInside never gives wireStreams this process's own streams, so its inner run reads no input")
+	}
+}
+
+// A TERMINAL'S SETTINGS ARE PUT BACK as they were read, though what ran between changed them
+// (an inner run made it raw and was killed before its own restore); a file is no terminal
+// and has nothing to put back.
+func TestATerminalsSettingsArePutBack(t *testing.T) {
+	t.Parallel()
+
+	tty := pseudoTerminal(t)
+	fd := int(tty.Fd())
+
+	before, err := unix.IoctlGetTermios(fd, unix.TCGETS)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	restore := keepTerminal(t, tty)
+	if restore == nil {
+		t.Fatal("a terminal's settings were not kept")
+	}
+
+	if _, err := term.MakeRaw(fd); err != nil {
+		t.Fatal(err)
+	}
+
+	if raw, err := unix.IoctlGetTermios(fd, unix.TCGETS); err != nil || raw.Lflag == before.Lflag {
+		t.Fatalf("the terminal was not made raw (%v), so its restore proves nothing", err)
+	}
+
+	restore()
+
+	after, err := unix.IoctlGetTermios(fd, unix.TCGETS)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if after.Lflag != before.Lflag || after.Iflag != before.Iflag || after.Oflag != before.Oflag {
+		t.Fatalf("the terminal's settings are %+v after the restore, want %+v", after, before)
+	}
+
+	if keepTerminal(t, create(t, filepath.Join(t.TempDir(), "file"))) != nil {
+		t.Fatal("a file's settings were kept, as a terminal's")
 	}
 }
 
