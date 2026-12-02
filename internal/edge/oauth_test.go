@@ -124,23 +124,32 @@ func (m *memTokens) ByRefresh(_ context.Context, h string) (Token, bool, error) 
 	return r.Token, r.refresh == h, nil
 }
 
-func (m *memTokens) ByID(ctx context.Context, id string) (Token, error) {
+// ByIDs reads each id in turn, calling onByID for each before its row, so a test
+// of the reconciliation one row a batch sees what it saw one row a read.
+func (m *memTokens) ByIDs(ctx context.Context, ids []string) ([]Token, error) {
 	m.mu.Lock()
 	hook := m.onByID
 	m.mu.Unlock()
-	if hook != nil {
-		hook(ctx, id)
-		if ctx.Err() != nil {
-			return Token{}, ctx.Err()
+
+	var out []Token
+	for _, id := range ids {
+		if hook != nil {
+			hook(ctx, id)
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 		}
+		r, err := m.find(func(r *tokenRow) bool { return r.ID == id })
+		switch {
+		case errors.Is(err, ErrNoToken):
+			continue
+		case err != nil:
+			return nil, err
+		}
+		out = append(out, r.Token)
 	}
 
-	r, err := m.find(func(r *tokenRow) bool { return r.ID == id })
-	if err != nil {
-		return Token{}, err
-	}
-
-	return r.Token, nil
+	return out, nil
 }
 
 // Rotate is fenced on the refresh token presented ALONE, so a test sees whether
@@ -234,8 +243,6 @@ func (m *memTokens) EndedSince(ctx context.Context, since time.Time, afterID str
 
 	return out, nil
 }
-
-func (m *memTokens) Forget(context.Context, time.Time) (int64, error) { return 0, nil }
 
 // endedInStore says the store holds the one grant ended.
 func (m *memTokens) endedInStore() bool {
@@ -2200,12 +2207,15 @@ func TestTheQueueOfEndsBoundsGrantsNotPeople(t *testing.T) {
 }
 
 // A TOKEN RECONCILIATION ITS BUDGET CUT SHORT ANSWERS WHAT IT DID NOT READ, which
-// the next pass reads first; a row that keeps running long goes behind the rows
-// not yet read; one that read everything answers nothing left.
+// the next pass reads first; a row that runs long yields behind the rows not yet
+// read, even alone; one refused at once had its turn; one that read everything
+// answers nothing left.
 func TestATokenReconciliationCutShortKeepsWhatItDidNotRead(t *testing.T) {
 	t.Parallel()
 
 	r := newTokenRig(t, nil)
+	// ONE ROW A BATCH, so a cut, a slow read and a failure each fall on one row.
+	r.srv.heldBatch = 1
 	ids := []string{"a", "b", "c"}
 
 	// CUT AFTER THE FIRST ROW: the rest is what is left.
@@ -2236,7 +2246,8 @@ func TestATokenReconciliationCutShortKeepsWhatItDidNotRead(t *testing.T) {
 		t.Errorf("a pass cut as its second row began left %v; want b,c", left)
 	}
 
-	// A ROW THAT RUNS PAST ITS OWN BUDGET goes behind the others.
+	// A ROW THAT RUNS PAST ITS OWN BUDGET YIELDS, as it always did: the tick ends
+	// with the rows not yet read first and it behind them.
 	r.tokens.mu.Lock()
 	r.tokens.onByID = func(row context.Context, id string) {
 		if id == "a" {
@@ -2247,13 +2258,13 @@ func TestATokenReconciliationCutShortKeepsWhatItDidNotRead(t *testing.T) {
 	if left := r.srv.reconcileTokens(t.Context(), r.clock.Now(), ids); strings.Join(left, ",") != "b,c,a" {
 		t.Errorf("a pass whose first row ran long left %v; want b,c,a", left)
 	}
-	// A SLOW ROW LEFT ALONE is not carried: the pass is done, and the next whole
-	// pass reads it again.
-	if left := r.srv.reconcileTokens(t.Context(), r.clock.Now(), []string{"a"}); left != nil {
-		t.Errorf("a pass of one slow row left %v; want nothing carried", left)
+	// A SLOW ROW IS CARRIED EVEN ALONE: the pass is not done until it is read.
+	if left := r.srv.reconcileTokens(t.Context(), r.clock.Now(), []string{"a"}); strings.Join(left, ",") != "a" {
+		t.Errorf("a pass of one slow row left %v; want it carried", left)
 	}
 
-	// A ROW THAT FAILS AT ONCE is no slow row: it is not carried either.
+	// A ROW THAT FAILS AT ONCE IS NO SLOW ROW: it had its turn, and is not carried,
+	// as it never was.
 	r.tokens.mu.Lock()
 	r.tokens.onByID = nil
 	r.tokens.readErr = errors.New("ledger busy")
@@ -2464,7 +2475,7 @@ func TestATokenPassCutShortTooOftenBeginsAgain(t *testing.T) {
 	t.Parallel()
 
 	var p tokenPass
-	if got := strings.Join(p.next([]string{"h", "a", "b", "gone"}), ","); got != "h,a,b,gone" {
+	if got := strings.Join(p.next([]string{"h", "a", "b", "gone"}, time.Time{}), ","); got != "h,a,b,gone" {
 		t.Fatalf("the first tick reads %s", got)
 	}
 
@@ -2475,7 +2486,7 @@ func TestATokenPassCutShortTooOftenBeginsAgain(t *testing.T) {
 		if p.after(left) {
 			t.Fatal("a pass cut short ended")
 		}
-		got := p.next(inflight)
+		got := p.next(inflight, time.Time{})
 		if cut < maxCuts {
 			if strings.Join(got, ",") != strings.Join(left, ",") {
 				t.Fatalf("after cut %d the pass reads %v; want what it left, %v", cut, got, left)

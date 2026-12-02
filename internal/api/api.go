@@ -17,6 +17,7 @@ import (
 	_ "embed"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/junioryono/billet/internal/alloc"
@@ -63,10 +64,10 @@ type Route struct {
 	Status int
 	// Request, when set, is a value of the type the route's JSON body is.
 	Request any
-	// BearerOnly says the route is an application's, reached only with its key as
-	// a bearer token: a person's session is refused there, so the document offers
-	// only the bearer scheme.
-	BearerOnly bool
+	// ApplicationKey says the route is an application's, reached only with its key:
+	// a person's session or token is refused there, so the document offers only the
+	// applicationKey scheme.
+	ApplicationKey bool
 }
 
 // Parameter is one query parameter, and whether a request must give it.
@@ -75,8 +76,8 @@ type Parameter struct {
 	Required                  bool
 }
 
-// Routes is every route of the API.
-func Routes() []Route {
+// baseRoutes is every route of the API but an application's browser sessions'.
+func baseRoutes() []Route {
 	return []Route{
 		{Method: http.MethodGet, Pattern: "/api/v1/session", OperationID: "getSession",
 			Summary: "Who the request is for and what they may see", Response: SessionResponse{}},
@@ -153,9 +154,12 @@ func Routes() []Route {
 				http.StatusTooManyRequests}},
 		{Method: http.MethodGet, Pattern: "/api/v1/application", OperationID: "getApplication",
 			Summary:  "The application whose key the request presented, its quotas, and that key",
-			Response: ApplicationResponse{}, Refusals: []int{http.StatusNotImplemented}, BearerOnly: true},
+			Response: ApplicationResponse{}, Refusals: []int{http.StatusNotImplemented}, ApplicationKey: true},
 	}
 }
+
+// Routes is every route of the API.
+func Routes() []Route { return append(baseRoutes(), browserRoutes()...) }
 
 // API serves the routes.
 type API struct {
@@ -163,15 +167,32 @@ type API struct {
 	workspaces   *WorkspaceOps
 	secrets      *SecretOps
 	applications Applications
-	now          func() time.Time
+	// browsers is an application's browser sessions, nil where none run, and cdpOrigin
+	// the WebSocket origin their CDP endpoints are reached on.
+	browsers  Browsers
+	cdpOrigin string
+	now       func() time.Time
 	// cursors seals the list's cursors under a key this process drew.
 	cursors cipher.AEAD
+}
+
+// Option configures the API.
+type Option func(*API)
+
+// WithBrowsers serves an application's browser sessions from b, whose CDP endpoints
+// are reached on origin, the edge's public origin (https becomes wss, http ws).
+func WithBrowsers(b Browsers, origin string) Option {
+	return func(a *API) {
+		a.browsers = b
+		a.cdpOrigin = strings.Replace(strings.Replace(origin, "https://", "wss://", 1), "http://", "ws://", 1)
+	}
 }
 
 // New is the API over jobs, a person's own workspaces when ws is not nil,
 // workspace secrets when secrets is not nil, and applications when apps is not
 // nil, on clock now.
-func New(jobs Jobs, ws Workspaces, secrets Secrets, apps Applications, now func() time.Time) (*API, error) {
+func New(jobs Jobs, ws Workspaces, secrets Secrets, apps Applications, now func() time.Time, opts ...Option,
+) (*API, error) {
 	key := make([]byte, 32)
 	if _, err := rand.Read(key); err != nil {
 		return nil, fmt.Errorf("api: draw the cursor key: %w", err)
@@ -187,8 +208,13 @@ func New(jobs Jobs, ws Workspaces, secrets Secrets, apps Applications, now func(
 		return nil, fmt.Errorf("api: the cursor key: %w", err)
 	}
 
-	return &API{jobs: jobs, workspaces: NewWorkspaceOps(ws), secrets: NewSecretOps(secrets, now), applications: apps,
-		now: now, cursors: aead}, nil
+	a := &API{jobs: jobs, workspaces: NewWorkspaceOps(ws), secrets: NewSecretOps(secrets, now), applications: apps,
+		now: now, cursors: aead}
+	for _, opt := range opts {
+		opt(a)
+	}
+
+	return a, nil
 }
 
 // Workspaces is the operations on a person's own workspaces, which MCP's tools
@@ -260,6 +286,10 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	mux.HandleFunc("PUT /api/v1/secrets/{id}/value", person(on(a.secretRoute(a.setSecretValue))))
 	mux.HandleFunc("PUT /api/v1/secrets/{id}/repositories", person(on(a.secretRoute(a.setSecretRepositories))))
 	mux.HandleFunc("GET /api/v1/application", on(a.application))
+	mux.HandleFunc("POST /api/v1/browser/sessions", on(a.browserRoute(a.startBrowserSession)))
+	mux.HandleFunc("GET /api/v1/browser/sessions", on(a.browserRoute(a.listBrowserSessions)))
+	mux.HandleFunc("GET /api/v1/browser/sessions/{id}", on(a.browserRoute(a.getBrowserSession)))
+	mux.HandleFunc("POST /api/v1/browser/sessions/{id}/release", on(a.browserRoute(a.releaseBrowserSession)))
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		WriteError(w, http.StatusNotFound, CodeNotFound, apiwire.NoSuchRoute)
 	})

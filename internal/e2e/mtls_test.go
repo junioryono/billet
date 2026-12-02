@@ -23,6 +23,7 @@ import (
 	"github.com/junioryono/billet/internal/nodeplane"
 	"github.com/junioryono/billet/internal/state"
 	"github.com/junioryono/billet/internal/wirecert"
+	"github.com/junioryono/billet/internal/workspace"
 )
 
 // wireDeployment is the installation identity these tests speak for.
@@ -59,6 +60,10 @@ func (mtlsStore) Release(context.Context, string, int64, alloc.Phase) error { re
 
 func (mtlsStore) Lease(context.Context, string) (*alloc.Lease, error) {
 	return &alloc.Lease{ID: "l1", Epoch: 1, Node: "epyc-1", RequestID: 7}, nil
+}
+
+func (mtlsStore) WorkspaceCompute(context.Context, string) (workspace.Compute, error) {
+	return workspace.Compute{}, alloc.ErrComputeNotFound
 }
 
 func (mtlsStore) RegisterPoolRunner(context.Context, alloc.PoolRunner) error { return nil }

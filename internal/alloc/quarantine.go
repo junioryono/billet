@@ -558,7 +558,17 @@ func (a *Allocator) ResolveQuarantineFor(
 
 	var resolved int
 
-	err := a.db.Tx(ctx, func(tx *sql.Tx) error {
+	err := a.db.Tx(ctx, func(tx *sql.Tx) (err error) {
+		// MARKED AS THIS BODY'S, which runs only once the transaction holds the writer
+		// and has checked this controller's claim: a failure here is the cleanup
+		// failing, and one outside it (the claim lost or unreadable, the transaction
+		// not begun or not committed) is the authority not established.
+		defer func() {
+			if err != nil {
+				err = fmt.Errorf("%w: %w", ErrQuarantineUnresolved, err)
+			}
+		}()
+
 		resolved = 0
 
 		// READ FULLY BEFORE WRITING. The caller runs more statements inside this
@@ -685,8 +695,12 @@ func (a *Allocator) ResolveQuarantineFor(
 
 		return nil
 	})
+	if err != nil {
+		// NOTHING COMMITTED, whatever the body had counted.
+		return 0, err
+	}
 
-	return resolved, err
+	return resolved, nil
 }
 
 // quarantinedLeaseTx reads a lease and refuses one that is not quarantined.
@@ -756,7 +770,18 @@ func (a *Allocator) ExpireForTest(ctx context.Context, leaseID string) error {
 // the same code as a remote one. It reads the node's current epoch itself
 // because there is no registration in flight to carry one — the caller IS the
 // current incarnation by construction.
+//
+// AND IT JUDGES THE LIST AS THE WIRE DOES (CheckInventoryPlacement): a list naming an
+// instance charged to another node is refused before anything is reconciled, and the
+// node destroys no orphan from it. Unlike the wire's, which logs a failure to resolve
+// the quarantine and answers the list accepted, this returns that failure: it has no
+// log to say it in, and a node held on it holds its orphans, which is the safe side.
+// Every deployed node reconciles over the wire; this is the harnesses' path.
 func (a *Allocator) Reconcile(ctx context.Context, node string, running []string) (int, error) {
+	if err := CheckInventoryPlacement(ctx, node, running, a); err != nil {
+		return 0, err
+	}
+
 	var epoch int64
 
 	err := a.db.View(ctx, func(tx querier) error {

@@ -87,6 +87,8 @@ A node process that restarts, an upgrade's included, leaves its workspaces runni
 
 Never downgrade a node below protocol 52 while it holds a workspace: an older binary has no notion of one, and its sweep would destroy the VMM as an orphan.
 
+Never rename a node while it holds anything. The ledger charges a workspace's VMM, and a job, to the node name it was started under, so the same machine registering under another name (`node.name` changed, or a loopback node whose default name follows a hostname that changed) would see that compute as its own orphans. Since [#1081](https://github.com/billet-dev/billet/issues/1081) it cannot end any of it: the control plane refuses a registration whose list names compute another node name holds, a node destroys an orphan only once the control plane has accepted the list it is in, and a Firecracker node that has run under a name the control plane accepted refuses to start under a new one while its `chroot_base` holds a microVM of its deployment. Each refusal names the old name: set `node.name` back to it, and rename the host only once what it ran there has ended.
+
 ## Firecracker
 
 Firecracker builds, captures and shares goldens (#508) and launches and destroys workspaces from them ([#976](https://github.com/billet-dev/billet/issues/976)):

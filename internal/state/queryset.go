@@ -275,6 +275,7 @@ type ReadOps interface {
 		arg ledgerdb.CountRecentAssertionSessionsOfParams) (int64, error)
 	// The edge's tokens (migration 92).
 	ReadEdgeToken(ctx context.Context, tokenID string) (ledgerdb.ReadEdgeTokenRow, error)
+	ReadEdgeTokensByID(ctx context.Context, packed string) ([]ledgerdb.ReadEdgeTokensByIDRow, error)
 	ReadEdgeTokenByAccess(ctx context.Context, accessHash string) (ledgerdb.ReadEdgeTokenByAccessRow, error)
 	ReadEdgeTokenByRefresh(ctx context.Context, refreshHash string) (ledgerdb.ReadEdgeTokenByRefreshRow, error)
 	ReadRetiredEdgeToken(ctx context.Context, refreshHash string) (string, error)
@@ -353,9 +354,10 @@ type ReadOps interface {
 	// Applications and their keys (migration 98, #1025).
 	ReadApplication(ctx context.Context, applicationID string) (ledgerdb.Application, error)
 	ReadStandingApplicationNamed(ctx context.Context, name string) (ledgerdb.Application, error)
-	ListApplications(ctx context.Context, maxRows int64) ([]ledgerdb.Application, error)
+	ListApplications(ctx context.Context, arg ledgerdb.ListApplicationsParams) ([]ledgerdb.Application, error)
 	CountStandingApplicationKeys(ctx context.Context, arg ledgerdb.CountStandingApplicationKeysParams) (int64, error)
 	ReadApplicationKey(ctx context.Context, keyID string) (ledgerdb.ReadApplicationKeyRow, error)
+	ReadApplicationKeysByID(ctx context.Context, packed string) ([]ledgerdb.ReadApplicationKeysByIDRow, error)
 	ReadApplicationKeyByHash(ctx context.Context, keyHash string) (ledgerdb.ReadApplicationKeyByHashRow, error)
 	ListApplicationKeys(ctx context.Context,
 		arg ledgerdb.ListApplicationKeysParams) ([]ledgerdb.ListApplicationKeysRow, error)
@@ -369,6 +371,8 @@ type ReadOps interface {
 	ReadBrowserSessionOfCompute(ctx context.Context, computeID string) (ledgerdb.BrowserSession, error)
 	ListOpenBrowserSessions(ctx context.Context) ([]ledgerdb.BrowserSession, error)
 	ListBrowserSessions(ctx context.Context, arg ledgerdb.ListBrowserSessionsParams) ([]ledgerdb.BrowserSession, error)
+	ListBrowserSessionsOfApplication(ctx context.Context,
+		arg ledgerdb.ListBrowserSessionsOfApplicationParams) ([]ledgerdb.BrowserSession, error)
 	CountOpenBrowserSessionsOfApplication(ctx context.Context, applicationID string) (int64, error)
 	ListBrowserSessionStartsSince(ctx context.Context, arg ledgerdb.ListBrowserSessionStartsSinceParams) ([]string,
 		error)

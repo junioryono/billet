@@ -409,9 +409,10 @@ func (c *Controller) mint(ctx context.Context, ws workspace.Workspace, cmp works
 		st.retryAt, st.failures = time.Time{}, 0
 
 		// GITHUB'S LATEST WORD IS NOW A PROOF: no refused owner's removal is owed or sent from
-		// here, whether or not this token reaches the guest (#1008). What the owner is shown
-		// changes once it does.
-		st.refused, st.withdrawOwed, st.owedFromLedger = false, false, false
+		// here, whether or not this token reaches the guest (#1008), and the ledger's
+		// refusal is cleared at the proof, not at the token's delivery, so a successor
+		// never takes a refusal this proof ended for one still standing.
+		c.proved(ctx, ws, st)
 
 		return tok, mintMinted
 	case why != "":
@@ -437,7 +438,9 @@ func (c *Controller) mint(ctx context.Context, ws workspace.Workspace, cmp works
 			"workspace", ws.ID, "compute", cmp.ID, "repository", ws.Repository, "asked_again_in", wait,
 			"error", err)
 
-		st.refused, st.retryAt = false, now.Add(wait)
+		// THE OWNER WAS PROVED all the same: nothing of a refusal stands.
+		c.proved(ctx, ws, st)
+		st.retryAt = now.Add(wait)
 
 		return github.RepositoryToken{}, mintUndecided
 	default:
@@ -451,6 +454,14 @@ func (c *Controller) mint(ctx context.Context, ws workspace.Workspace, cmp works
 
 		return github.RepositoryToken{}, mintUndecided
 	}
+}
+
+// proved is GitHub's word that ws's owner may write: no removal is owed, and the
+// ledger's refusal is cleared.
+func (c *Controller) proved(ctx context.Context, ws workspace.Workspace, st *computeTokens) {
+	st.refused, st.withdrawOwed, st.owedFromLedger = false, false, false
+	st.refusal, st.known = "", true
+	c.recordRefusal(ctx, ws, "")
 }
 
 // recordRefusal records why ws runs without a token, or clears it, when the ledger

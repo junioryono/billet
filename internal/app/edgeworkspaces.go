@@ -244,13 +244,35 @@ func (s edgeTokens) ByRefresh(ctx context.Context, refreshHash string) (edge.Tok
 	return tokenFrom(&t), current, nil
 }
 
-func (s edgeTokens) ByID(ctx context.Context, id string) (edge.Token, error) {
-	t, err := s.a.EdgeToken(ctx, id)
+// ByIDs reads the grants of ids in the ledger's batches (#1114).
+func (s edgeTokens) ByIDs(ctx context.Context, ids []string) ([]edge.Token, error) {
+	read, err := readInBatches(ctx, ids, s.a.EdgeTokensByID)
 	if err != nil {
-		return edge.Token{}, noToken(err)
+		return nil, err
 	}
 
-	return tokenFrom(&t), nil
+	out := make([]edge.Token, 0, len(read))
+	for i := range read {
+		out = append(out, tokenFrom(&read[i]))
+	}
+
+	return out, nil
+}
+
+// readInBatches reads ids through read, alloc.EdgeReadBatch at a time, one call a
+// batch (#1114): the one way the edge's adapters read rows by id.
+func readInBatches[T any](ctx context.Context, ids []string, read func(context.Context, []string) ([]T, error),
+) ([]T, error) {
+	var out []T
+	for start := 0; start < len(ids); start += alloc.EdgeReadBatch {
+		got, err := read(ctx, ids[start:min(start+alloc.EdgeReadBatch, len(ids))])
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, got...)
+	}
+
+	return out, nil
 }
 
 func (s edgeTokens) Rotate(ctx context.Context, id, presentedHash string, r edge.Rotation, now time.Time,
@@ -285,8 +307,4 @@ func (s edgeTokens) EndedSince(ctx context.Context, since time.Time, afterID str
 	}
 
 	return out, nil
-}
-
-func (s edgeTokens) Forget(ctx context.Context, before time.Time) (int64, error) {
-	return s.a.ForgetEdgeTokensBefore(ctx, before)
 }

@@ -138,7 +138,7 @@ func TestTheNodesProviderIsBuiltOnlyOverItsJailRoot(t *testing.T) {
 	plantOwnedJail(t, old)
 
 	cfg := &config.Config{Node: &config.NodeConfig{
-		Provider: config.ProviderFirecracker, StateDir: stateDir,
+		Name: "epyc-1", Provider: config.ProviderFirecracker, StateDir: stateDir,
 		Firecracker: &config.FirecrackerConfig{ChrootBase: moved},
 	}}
 

@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -65,8 +64,9 @@ func TestTheApplicationsStoreTranslatesTheLedgersAnswers(t *testing.T) {
 	if _, err := store.ByHash(ctx, unknown); !errors.Is(err, edge.ErrNoApplicationKey) {
 		t.Errorf("an unknown key = %v; want edge.ErrNoApplicationKey", err)
 	}
-	if _, err := store.ByID(ctx, strings.Repeat("0", 32)); !errors.Is(err, edge.ErrNoApplicationKey) {
-		t.Errorf("an unknown id = %v; want edge.ErrNoApplicationKey", err)
+	if got, err := store.ByIDs(ctx, []string{strings.Repeat("0", 32), k.ID}); err != nil || len(got) != 1 ||
+		got[0].ID != k.ID {
+		t.Errorf("an unknown id beside a key = %+v, %v; want the key alone", got, err)
 	}
 
 	if v, err := store.Application(ctx, mine.ID, k.ID); err != nil || v.Name != "mine" || v.KeyPrefix != "bak_abcdefgh" {
@@ -164,7 +164,10 @@ tiers:
 	var (
 		mu     sync.Mutex
 		serves map[int]int64
-		asked  []string
+		// named is the account GitHub answers at the login through an
+		// installation, 4242 when it names none here.
+		named map[int]int64
+		asked []string
 	)
 	tokenInst := func(r *http.Request) int {
 		auth := r.Header.Get("Authorization")
@@ -196,13 +199,23 @@ tiers:
 			fmt.Fprintf(w, `{"token":"ghs_inst%d","expires_at":%q}`, inst,
 				time.Now().Add(time.Hour).UTC().Format(time.RFC3339))
 		case r.URL.Path == "/users/acme":
-			if serves[tokenInst(r)] < 0 {
+			inst := tokenInst(r)
+			if serves[inst] == -1 {
 				w.WriteHeader(http.StatusNotFound)
 
 				return
 			}
-			fmt.Fprint(w, `{"id":4242,"login":"acme","type":"Organization"}`)
+			id := int64(4242)
+			if n, ok := named[inst]; ok {
+				id = n
+			}
+			fmt.Fprintf(w, `{"id":%d,"login":"acme","type":"Organization"}`, id)
 		case r.URL.Path == "/installation/repositories":
+			if serves[tokenInst(r)] == -2 {
+				w.WriteHeader(http.StatusBadGateway)
+
+				return
+			}
 			fmt.Fprintf(w, `{"total_count":1,"repositories":[{"owner":{"id":%d}}]}`, serves[tokenInst(r)])
 		default:
 			w.WriteHeader(http.StatusNotFound)
@@ -213,24 +226,32 @@ tiers:
 	GitHubAPIBase = srv.URL
 	t.Cleanup(func() { GitHubAPIBase = prev })
 
+	twoNamed := errors.New("GitHub named accounts")
 	for _, tc := range []struct {
 		name          string
-		serves        map[int]int64
+		serves, named map[int]int64
 		contradiction error
 	}{
-		{"one installation suspended", map[int]int64{2: 0, 3: 4242}, nil},
-		{"one installation serving another account", map[int]int64{2: 9999, 3: 4242},
+		{"one installation suspended", map[int]int64{2: 0, 3: 4242}, nil, nil},
+		{"one installation serving another account", map[int]int64{2: 9999, 3: 4242}, nil,
 			github.ErrNotInstallationAccount},
-		{"one installation finding no account at the login", map[int]int64{2: -1, 3: 4242}, github.ErrNoAccount},
+		{"one installation finding no account at the login", map[int]int64{2: -1, 3: 4242}, nil,
+			github.ErrNoAccount},
+		// #1115: GitHub names 7373 at the login through one installation, which then
+		// cannot read its repositories; the other proves 4242.
+		{"one installation naming another account it cannot prove", map[int]int64{2: -2, 3: 4242},
+			map[int]int64{2: 7373}, twoNamed},
 	} {
 		for _, order := range [][2]int{{2, 3}, {3, 2}} {
 			mu.Lock()
-			serves, asked = tc.serves, nil
+			serves, named, asked = tc.serves, tc.named, nil
 			mu.Unlock()
 
 			account, err := ResolveServedOwner(t.Context(), configWith(order[0], order[1]), "acme")
 			switch {
-			case tc.contradiction != nil && !errors.Is(err, tc.contradiction):
+			case errors.Is(tc.contradiction, twoNamed) && (err == nil || !strings.Contains(err.Error(), twoNamed.Error())):
+				t.Errorf("%s, %v first: %+v, %v; want two named accounts refused", tc.name, order[0], account, err)
+			case tc.contradiction != nil && !errors.Is(tc.contradiction, twoNamed) && !errors.Is(err, tc.contradiction):
 				t.Errorf("%s, %v first: %+v, %v; want the contradiction refused", tc.name, order[0], account, err)
 			case tc.contradiction == nil && (err != nil || account.ID != 4242):
 				t.Errorf("%s, %v first: %+v, %v; want account 4242", tc.name, order[0], account, err)
@@ -242,48 +263,5 @@ tiers:
 			}
 			mu.Unlock()
 		}
-	}
-}
-
-// A KEY'S RETENTION HOLDS ON AN EDGE THAT ACCEPTS NO KEYS: an operator who revoked
-// keys and then took the applications block away still has them forgotten.
-func TestAnEdgeWithoutApplicationsStillForgetsOldKeys(t *testing.T) {
-	githubForWorkspaces(t, "admin")
-	a := bareAllocator(t)
-	ctx := t.Context()
-
-	cfg := workspacesConfig(writeTestKey(t))
-	cfg.Server.Edge = &config.EdgeConfig{Listen: "127.0.0.1:0", PublicURL: "http://127.0.0.1:7718"}
-	opts, _, _, err := edgeOptions(cfg, a, Steering{}, func(string) string { return "" },
-		slog.New(slog.DiscardHandler))
-	if err != nil {
-		t.Fatalf("edgeOptions: %v", err)
-	}
-	if opts.Applications != nil || opts.ForgetApplicationKeys == nil {
-		t.Fatalf("an edge without the block: accepts keys %t, forgets them %t", opts.Applications != nil,
-			opts.ForgetApplicationKeys != nil)
-	}
-
-	app, err := a.CreateApplication(ctx, alloc.NewApplication{Name: "backend",
-		Owner:    alloc.ApplicationOwner{ID: 1, Login: "acme", Type: "Organization"},
-		Quotas:   application.Quotas{Contexts: 1, ConcurrentSessions: 1, SessionsPerMinute: 1},
-		Ceilings: application.Quotas{Contexts: 1, ConcurrentSessions: 1, SessionsPerMinute: 1},
-		By:       "operator test"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	sum := sha256.Sum256([]byte("bak_old"))
-	k, err := a.CreateApplicationKey(ctx, alloc.NewApplicationKey{ApplicationID: app.ID,
-		Hash: hex.EncodeToString(sum[:]), Prefix: "bak_abcdefgh", Scopes: []string{"browser:sessions"},
-		By: "operator test"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := a.RevokeApplicationKey(ctx, k.ID, alloc.ApplicationKeyRevoked, "operator test"); err != nil {
-		t.Fatal(err)
-	}
-
-	if n, err := opts.ForgetApplicationKeys(ctx, time.Now().Add(time.Hour)); err != nil || n != 1 {
-		t.Errorf("forgetting a revoked key through the edge's hook: %d, %v", n, err)
 	}
 }

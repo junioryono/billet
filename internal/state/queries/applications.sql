@@ -24,11 +24,18 @@ SELECT application_id, name, owner_id, owner_login, owner_type, max_contexts, ma
  WHERE name = @name AND removed_at = '';
 
 -- name: ListApplications :many
--- Every application, standing ones first and each set newest first, bounded: what
--- `billet applications list` prints, so no number of removals hides one that stands.
+-- A page of the applications, standing ones first and each set newest first, so no
+-- number of removals hides one that stands: what `billet applications list` prints.
+-- The page begins after the cursor (#1113), a row's place in that order: whether
+-- it stands (0) or was removed (1), when it was made and its id. A first page
+-- passes a standing of -1, before every row.
 SELECT application_id, name, owner_id, owner_login, owner_type, max_contexts, max_concurrent_sessions,
        max_sessions_per_minute, created_at, created_by, removed_at, removed_by
   FROM applications
+ WHERE CASE WHEN removed_at = '' THEN 0 ELSE 1 END > CAST(@after_standing AS BIGINT)
+    OR (CASE WHEN removed_at = '' THEN 0 ELSE 1 END = CAST(@after_standing AS BIGINT)
+        AND (created_at < CAST(@after_created AS TEXT)
+             OR (created_at = CAST(@after_created AS TEXT) AND application_id < CAST(@after_id AS TEXT))))
  ORDER BY CASE WHEN removed_at = '' THEN 0 ELSE 1 END, created_at DESC, application_id DESC
  LIMIT CAST(@max_rows AS BIGINT);
 
@@ -79,6 +86,23 @@ SELECT k.key_id, k.application_id, k.display_prefix, k.label, k.scopes, k.create
   FROM application_keys k
   JOIN applications a ON a.application_id = k.application_id
  WHERE k.key_id = @key_id;
+
+-- name: ReadApplicationKeysByID :many
+-- The keys of a batch of public ids, as ReadApplicationKey reads one, in one
+-- statement whatever the batch's size (#1114): the watch's reconciliation of the
+-- keys requests are using. The ids are packed end to end as ReadEdgeTokensByID's
+-- are; an id that names no key answers no row.
+WITH RECURSIVE ids (id, rest) AS (
+    SELECT SUBSTR(CAST(@packed AS TEXT), 1, 32), SUBSTR(CAST(@packed AS TEXT), 33)
+    UNION ALL
+    SELECT SUBSTR(rest, 1, 32), SUBSTR(rest, 33) FROM ids WHERE rest != ''
+)
+SELECT k.key_id, k.application_id, k.display_prefix, k.label, k.scopes, k.created_at, k.created_by,
+       k.expires_at, k.last_used_at, k.revoked_at, k.revoked_reason, k.revoked_by,
+       a.name AS application_name, a.removed_at AS application_removed_at
+  FROM application_keys k
+  JOIN applications a ON a.application_id = k.application_id
+ WHERE k.key_id IN (SELECT id FROM ids);
 
 -- name: ListApplicationKeys :many
 -- One application's keys, ended or not, those standing at @now first (not revoked,

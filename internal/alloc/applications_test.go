@@ -598,3 +598,150 @@ func TestAStandingApplicationIsListedFirst(t *testing.T) {
 		t.Errorf("a list of one holds %+v; want the standing application", apps)
 	}
 }
+
+// A LOWERED CEILING NEVER LOWERS A QUOTA NOBODY NAMED (#1117): an application raised
+// to 900 concurrent sessions, after the ceiling came down to 100, still takes a
+// change of its rate, and keeps its 900; a change naming the sessions is held to
+// the 100.
+func TestALoweredCeilingNeverLowersAQuotaNobodyNamed(t *testing.T) {
+	now := time.Date(2026, 12, 2, 9, 0, 0, 0, time.UTC)
+	a := quarantineFleet(t, &now)
+	ctx := t.Context()
+	app := newApp(t, a)
+
+	raised := 900
+	if _, err := a.SetApplicationQuotas(ctx, app.ID, QuotaChange{ConcurrentSessions: &raised}, appCeilings,
+		"operator ops"); err != nil {
+		t.Fatal(err)
+	}
+
+	lowered := appCeilings
+	lowered.ConcurrentSessions = 100
+	perMinute := 60
+	got, err := a.SetApplicationQuotas(ctx, app.ID, QuotaChange{SessionsPerMinute: &perMinute}, lowered,
+		"operator ops")
+	if err != nil || got.ConcurrentSessions != 900 || got.SessionsPerMinute != 60 {
+		t.Fatalf("a change of the rate under a lowered ceiling answered %+v, %v; want sessions kept at 900", got, err)
+	}
+	if got := mustRead[Application](t)(a.Application(ctx, app.ID)); got.Quotas.ConcurrentSessions != 900 {
+		t.Errorf("the quota nobody named read as %d", got.Quotas.ConcurrentSessions)
+	}
+
+	named := 500
+	if _, err := a.SetApplicationQuotas(ctx, app.ID, QuotaChange{ConcurrentSessions: &named}, lowered,
+		"operator ops"); err == nil {
+		t.Error("a named quota past today's ceiling was written")
+	}
+}
+
+// EVERY APPLICATION IS LISTED BY PAGES (#1113): a page of two at a time, each after
+// the last of the one before, reaches every application exactly once, standing
+// ones first and each set newest first, however many there are.
+func TestEveryApplicationIsListedByPages(t *testing.T) {
+	now := time.Date(2026, 12, 2, 9, 0, 0, 0, time.UTC)
+	a := quarantineFleet(t, &now)
+	ctx := t.Context()
+
+	// TIES ON THE SECOND: each pair is made at one instant, so a page boundary
+	// falling between them is ordered by id alone.
+	type made struct {
+		id      string
+		at      time.Time
+		removed bool
+	}
+	var all []made
+	for i := range 7 {
+		if i%2 == 0 {
+			now = now.Add(time.Minute)
+		}
+		app, err := a.CreateApplication(ctx, NewApplication{Name: fmt.Sprintf("app-%d", i),
+			Owner:  ApplicationOwner{ID: 4242, Login: "acme", Type: "Organization"},
+			Quotas: appQuotas, Ceilings: appCeilings, By: "operator ops"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		gone := i%3 == 1
+		if gone {
+			if _, err := a.RemoveApplication(ctx, app.ID, "operator ops"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		all = append(all, made{id: app.ID, at: now, removed: gone})
+	}
+	slices.SortFunc(all, func(x, y made) int {
+		switch {
+		case x.removed != y.removed:
+			if x.removed {
+				return 1
+			}
+
+			return -1
+		case !x.at.Equal(y.at):
+			return y.at.Compare(x.at)
+		}
+
+		return strings.Compare(y.id, x.id)
+	})
+	want := make([]string, 0, len(all))
+	for _, m := range all {
+		want = append(want, m.id)
+	}
+
+	// PAGES OF ONE AND OF TWO: a page of one splits every same-instant pair across a
+	// page boundary, so the id's place in the order is what continues it.
+	for _, size := range []int{1, 2} {
+		var got []string
+		var after *ApplicationCursor
+		for range 20 {
+			page := mustRead[[]Application](t)(a.ApplicationsAfter(ctx, after, size))
+			for _, ap := range page {
+				got = append(got, ap.ID)
+			}
+			if len(page) < size {
+				break
+			}
+			at := CursorAfter(&page[len(page)-1])
+			after = &at
+		}
+
+		if strings.Join(got, " ") != strings.Join(want, " ") {
+			t.Errorf("pages of %d listed %v; want %v, standing first and each newest first", size, got, want)
+		}
+	}
+}
+
+// A PAGE CONTINUES WHERE THE LAST ENDED EVEN WHEN ITS LAST APPLICATION WAS REMOVED
+// SINCE: the cursor is the place the page read, so the standing applications after
+// it are listed next, never skipped for the removed ones.
+func TestAPageContinuesPastAnApplicationRemovedSince(t *testing.T) {
+	now := time.Date(2026, 12, 2, 9, 0, 0, 0, time.UTC)
+	a := quarantineFleet(t, &now)
+	ctx := t.Context()
+
+	for i := range 3 {
+		now = now.Add(time.Minute)
+		if _, err := a.CreateApplication(ctx, NewApplication{Name: fmt.Sprintf("app-%d", i),
+			Owner:  ApplicationOwner{ID: 4242, Login: "acme", Type: "Organization"},
+			Quotas: appQuotas, Ceilings: appCeilings, By: "operator ops"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	first := mustRead[[]Application](t)(a.ApplicationsAfter(ctx, nil, 2))
+	if len(first) != 2 {
+		t.Fatalf("the first page read %d", len(first))
+	}
+	at := CursorAfter(&first[1])
+	if _, err := a.RemoveApplication(ctx, first[1].ID, "operator ops"); err != nil {
+		t.Fatal(err)
+	}
+
+	// THE WHOLE NEXT PAGE: the standing one after the cursor, then the application
+	// removed since among the removed ones. A live listing lists it twice, which a
+	// reader counting applications answers by their ids; it never skips one.
+	next := mustRead[[]Application](t)(a.ApplicationsAfter(ctx, &at, 2))
+	if len(next) != 2 || !next[0].RemovedAt.IsZero() || next[1].ID != first[1].ID || next[1].RemovedAt.IsZero() {
+		t.Errorf("the page after an application removed since read %+v; want the standing one after it, then "+
+			"the removed one", next)
+	}
+}

@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -215,6 +216,27 @@ func (env realWorkspaceHost) removeGolden(t *testing.T, g workspace.Golden) {
 			t.Errorf("remove the golden's published snapshot: %v", err)
 		}
 	}
+}
+
+// listFails is a provider whose next fails Lists fail, a host whose backend could not
+// be read, counting those in failed. It carries the provider contract alone, so a node
+// over it serves no workspace and keeps none: what it may do is list and destroy.
+type listFails struct {
+	provider.Provider
+
+	fails, failed atomic.Int64
+}
+
+func (l *listFails) List(ctx context.Context) ([]*provider.Instance, error) {
+	for n := l.fails.Load(); n > 0; n = l.fails.Load() {
+		if l.fails.CompareAndSwap(n, n-1) {
+			l.failed.Add(1)
+
+			return nil, errors.New("the host could not be listed")
+		}
+	}
+
+	return l.Provider.List(ctx)
 }
 
 // checkoutMounted reports whether the guest mounted its checkout: the device's ext4
@@ -470,6 +492,35 @@ func TestRealFirecrackerWorkspaceLivesUntilItsOwnerDestroysIt(t *testing.T) {
 
 	if env.volumeDevice(t, ws.Volume) != device {
 		t.Fatalf("after the restart the checkout is mapped at %q, want %s", env.volumeDevice(t, ws.Volume), device)
+	}
+
+	// AND THE SAME HOST UNDER ANOTHER NAME (#1081): a node process named otherwise over
+	// this host's jails lists the workspace's VMM, which the ledger charges to the
+	// stack's node. With its list read, its registration is refused; with its list
+	// unreadable when it registers, it is admitted and its recovery, refused, ends
+	// nothing. The VMM runs on, its checkout mapped where it was.
+	vmmGone := func() bool { return !listed(t, s.provider, name) }
+
+	for _, failFirst := range []int64{0, 1} {
+		renamed := &listFails{Provider: s.provider}
+		renamed.fails.Store(failFirst)
+
+		loop := startRenamedNode(t, s, renamed)
+		requireRefusedBackToTheOldName(t, loop, s.node, vmmGone)
+
+		if failFirst > 0 {
+			loop.recoveryRefused(t, s.node)
+		}
+
+		if renamed.failed.Load() != failFirst {
+			t.Fatalf("the renamed node's registration read its list %d times unreadable, want %d",
+				renamed.failed.Load(), failFirst)
+		}
+	}
+
+	if !listed(t, s.provider, name) || env.volumeDevice(t, ws.Volume) != device {
+		t.Fatalf("after the host registered as %s, the workspace's VMM is listed %v with its checkout at %q",
+			renamedHost, listed(t, s.provider, name), env.volumeDevice(t, ws.Volume))
 	}
 
 	// DESTROY, on request: the VMM proved gone, then the charge released, the checkout

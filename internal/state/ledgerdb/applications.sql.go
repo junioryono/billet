@@ -319,14 +319,33 @@ const listApplications = `-- name: ListApplications :many
 SELECT application_id, name, owner_id, owner_login, owner_type, max_contexts, max_concurrent_sessions,
        max_sessions_per_minute, created_at, created_by, removed_at, removed_by
   FROM applications
+ WHERE CASE WHEN removed_at = '' THEN 0 ELSE 1 END > CAST($1 AS BIGINT)
+    OR (CASE WHEN removed_at = '' THEN 0 ELSE 1 END = CAST($1 AS BIGINT)
+        AND (created_at < CAST($2 AS TEXT)
+             OR (created_at = CAST($2 AS TEXT) AND application_id < CAST($3 AS TEXT))))
  ORDER BY CASE WHEN removed_at = '' THEN 0 ELSE 1 END, created_at DESC, application_id DESC
- LIMIT CAST($1 AS BIGINT)
+ LIMIT CAST($4 AS BIGINT)
 `
 
-// Every application, standing ones first and each set newest first, bounded: what
-// `billet applications list` prints, so no number of removals hides one that stands.
-func (q *Queries) ListApplications(ctx context.Context, maxRows int64) ([]Application, error) {
-	rows, err := q.db.QueryContext(ctx, listApplications, maxRows)
+type ListApplicationsParams struct {
+	AfterStanding int64
+	AfterCreated  string
+	AfterID       string
+	MaxRows       int64
+}
+
+// A page of the applications, standing ones first and each set newest first, so no
+// number of removals hides one that stands: what `billet applications list` prints.
+// The page begins after the cursor (#1113), a row's place in that order: whether
+// it stands (0) or was removed (1), when it was made and its id. A first page
+// passes a standing of -1, before every row.
+func (q *Queries) ListApplications(ctx context.Context, arg ListApplicationsParams) ([]Application, error) {
+	rows, err := q.db.QueryContext(ctx, listApplications,
+		arg.AfterStanding,
+		arg.AfterCreated,
+		arg.AfterID,
+		arg.MaxRows,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -522,6 +541,79 @@ func (q *Queries) ReadApplicationKeyByHash(ctx context.Context, keyHash string) 
 		&i.ApplicationRemovedAt,
 	)
 	return i, err
+}
+
+const readApplicationKeysByID = `-- name: ReadApplicationKeysByID :many
+WITH RECURSIVE ids (id, rest) AS (
+    SELECT SUBSTR(CAST($1 AS TEXT), 1, 32), SUBSTR(CAST($1 AS TEXT), 33)
+    UNION ALL
+    SELECT SUBSTR(rest, 1, 32), SUBSTR(rest, 33) FROM ids WHERE rest != ''
+)
+SELECT k.key_id, k.application_id, k.display_prefix, k.label, k.scopes, k.created_at, k.created_by,
+       k.expires_at, k.last_used_at, k.revoked_at, k.revoked_reason, k.revoked_by,
+       a.name AS application_name, a.removed_at AS application_removed_at
+  FROM application_keys k
+  JOIN applications a ON a.application_id = k.application_id
+ WHERE k.key_id IN (SELECT id FROM ids)
+`
+
+type ReadApplicationKeysByIDRow struct {
+	KeyID                string
+	ApplicationID        string
+	DisplayPrefix        string
+	Label                string
+	Scopes               string
+	CreatedAt            string
+	CreatedBy            string
+	ExpiresAt            string
+	LastUsedAt           string
+	RevokedAt            string
+	RevokedReason        string
+	RevokedBy            string
+	ApplicationName      string
+	ApplicationRemovedAt string
+}
+
+// The keys of a batch of public ids, as ReadApplicationKey reads one, in one
+// statement whatever the batch's size (#1114): the watch's reconciliation of the
+// keys requests are using. The ids are packed end to end as ReadEdgeTokensByID's
+// are; an id that names no key answers no row.
+func (q *Queries) ReadApplicationKeysByID(ctx context.Context, packed string) ([]ReadApplicationKeysByIDRow, error) {
+	rows, err := q.db.QueryContext(ctx, readApplicationKeysByID, packed)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ReadApplicationKeysByIDRow
+	for rows.Next() {
+		var i ReadApplicationKeysByIDRow
+		if err := rows.Scan(
+			&i.KeyID,
+			&i.ApplicationID,
+			&i.DisplayPrefix,
+			&i.Label,
+			&i.Scopes,
+			&i.CreatedAt,
+			&i.CreatedBy,
+			&i.ExpiresAt,
+			&i.LastUsedAt,
+			&i.RevokedAt,
+			&i.RevokedReason,
+			&i.RevokedBy,
+			&i.ApplicationName,
+			&i.ApplicationRemovedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const readStandingApplicationNamed = `-- name: ReadStandingApplicationNamed :one
