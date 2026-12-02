@@ -1812,8 +1812,14 @@ func serve(ctx context.Context, c *Client, compute Compute, log *slog.Logger, op
 		if opts.inLine != nil {
 			opts.inLine(cmd.Kind)
 		}
+		taken := time.Now()
 		launches.wait()
 		destroys.wait()
+
+		// A SAVE'S BOUND RUNS FROM WHEN THIS PROCESS TOOK IT, not from when it runs: what it
+		// waited behind the launches and destroys in flight is taken off it, so the stop its
+		// plane sends once the bound has passed is not held behind a save still running.
+		cmd = saveLeft(cmd, time.Since(taken))
 		if err := launches.failed(); err != nil {
 			return err
 		}
@@ -1825,6 +1831,24 @@ func serve(ctx context.Context, c *Client, compute Compute, log *slog.Logger, op
 			return err
 		}
 	}
+}
+
+// saveLeft is cmd with waited taken off its save's bound, at least a millisecond, so a save
+// whose bound passed while it waited answers at once; any other command is cmd.
+func saveLeft(cmd nodeapi.Command, waited time.Duration) nodeapi.Command {
+	if cmd.Kind != nodeapi.CommandBrowserSave || cmd.Workspace == nil || cmd.Workspace.Browser == nil ||
+		cmd.Workspace.Browser.SaveWithin <= 0 {
+		return cmd
+	}
+
+	browser := *cmd.Workspace.Browser
+	browser.SaveWithin = max(browser.SaveWithin-waited.Milliseconds(), 1)
+
+	ws := *cmd.Workspace
+	ws.Browser = &browser
+	cmd.Workspace = &ws
+
+	return cmd
 }
 
 // launchContext is what a launch runs under once it has begun: ctx's values

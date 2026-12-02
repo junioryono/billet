@@ -360,7 +360,8 @@ func (p *browserProfiles) verify(ctx context.Context, v browser.Version, dk allo
 	case err != nil:
 		return 0, err
 	case n != v.PlainSize || hex.EncodeToString(h.Sum(nil)) != v.PlainDigest:
-		return 0, fmt.Errorf("%w: it opens to another pack than the one saved", browserctl.ErrNotThePack)
+		// AUTHENTICATED, AND ANOTHER PACK: proof once the rest of the object was read whole.
+		return 0, wholeOrNoProof(counted, size, errors.New("it opens to another pack than the one saved"))
 	case counted.n != size || size != n+sealing.StreamOverhead(n):
 		// EVERY BYTE THE STORE ANSWERED WAS READ, and is the sealed size of the pack.
 		return 0, fmt.Errorf("version %s's object is %d bytes, read %d, of a pack sealing to %d", v.ID, size,

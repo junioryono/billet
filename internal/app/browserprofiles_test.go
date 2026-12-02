@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -401,6 +402,15 @@ func TestAReadThatCouldNotTellRemovesNothing(t *testing.T) {
 
 	if _, err := os.Stat(at); err != nil {
 		t.Fatalf("a read that failed removed the object: %v", err)
+	}
+
+	// AN OBJECT AT NO VERSION'S SIZE IS PROOF, unlike any read that failed.
+	empty := &flakyGets{Store: store, err: fmt.Errorf("%w: an empty object", contextstore.ErrNotAVersion)}
+	empty.n.Store(1)
+	f.profiles.store = empty
+
+	if _, err := f.profiles.verify(t.Context(), v, mustVersionKey(t, f, v)); !errors.Is(err, browserctl.ErrNotThePack) {
+		t.Errorf("a read-back of an object at no version's size: %v, want browserctl.ErrNotThePack", err)
 	}
 
 	// AN ANSWER THAT ENDS CLEANLY SHORT OF THE SIZE ITS STORE GAVE proves nothing either.

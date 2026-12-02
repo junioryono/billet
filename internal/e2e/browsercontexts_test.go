@@ -63,25 +63,25 @@ func TestASignInSavedFromOneSessionIsPresentInTheNextOnAnotherHost(t *testing.T)
 
 	// EACH NODE LISTS WHAT RUNS ON IT: an instance whose compute the ledger places on the other
 	// node is not this one's.
-	on := func(node string) func(context.Context, string) bool {
-		return func(ctx context.Context, name string) bool {
+	on := func(node string) func(context.Context, string) (bool, error) {
+		return func(ctx context.Context, name string) (bool, error) {
 			id, ok := provider.LeaseOf(name)
 			if !ok {
-				return false
+				return false, nil
 			}
 
-			// A LEDGER THAT CANNOT SAY HIDES IT: an instance this node is never shown is never
-			// swept, and one that is no compute at all (a job's runner) is this node's.
+			// ONE THAT IS NO COMPUTE AT ALL (a job's runner) IS THIS NODE'S; a ledger that cannot
+			// say fails the listing.
 			cmp, err := s.alloc.WorkspaceCompute(ctx, id)
 
 			switch {
 			case errors.Is(err, alloc.ErrComputeNotFound):
-				return false
+				return false, nil
 			case err != nil:
-				return true
+				return false, err
 			}
 
-			return cmp.Node != node
+			return cmp.Node != node, nil
 		}
 	}
 
@@ -145,13 +145,18 @@ func TestASignInSavedFromOneSessionIsPresentInTheNextOnAnotherHost(t *testing.T)
 		readErr   error
 	)
 
+	var entries int
+
 	onEnter := func() {
 		v, err := s.alloc.BrowserContext(context.WithoutCancel(t.Context()), c.ID)
 
 		atEntry.Lock()
 		defer atEntry.Unlock()
 
-		readyThen, readErr = v.Context.ReadyVersion, err
+		// THE FIRST ENTRY ONLY: a later one, after a retry, would hide what held at the first.
+		if entries++; entries == 1 {
+			readyThen, readErr = v.Context.ReadyVersion, err
+		}
 	}
 
 	enteredA, releaseA := gate.holdDestroysOf(vmm, onEnter)
@@ -161,15 +166,31 @@ func TestASignInSavedFromOneSessionIsPresentInTheNextOnAnotherHost(t *testing.T)
 	// would keep the deferred stop waiting.
 	defer release()
 
+	// ITS SAVE HELD AT THE ENGINE, so the start below is made while the version is saving.
+	saving, releaseSave := engines.of(first.ID).holdSave()
+	defer releaseSave()
+
 	if err := browsers.Release(t.Context(), first.ID, sessions.ReleaseExplicit, "application"); err != nil {
 		t.Fatalf("Release: %v", err)
 	}
 
+	select {
+	case <-saving:
+	case <-time.After(time.Minute):
+		t.Fatal("the save never reached the engine")
+	}
+
+	if v, err := s.alloc.BrowserContext(t.Context(), c.ID); err != nil || v.Newest == nil ||
+		v.Newest.State != sessions.VersionSaving {
+		t.Fatalf("with its save held the context reads %+v, %v; want a version saving", v.Newest, err)
+	}
+
 	if _, err := browsers.Start(t.Context(), browserctl.StartRequest{ApplicationID: application.ID, ContextID: c.ID,
 		Persist: true}); !errors.Is(err, alloc.ErrContextNotReady) {
-		release()
 		t.Fatalf("a persisting session mid-save = %v, want ErrContextNotReady", err)
 	}
+
+	releaseSave()
 
 	// THE SAVE IS READY BEFORE ITS VMM'S TEARDOWN BEGINS: the teardown is held as it enters,
 	// and the version must already be READY then.

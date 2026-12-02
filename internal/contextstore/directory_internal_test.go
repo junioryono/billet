@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -228,9 +229,23 @@ func TestAStalledDiskNeverHoldsItsCaller(t *testing.T) {
 		t.Fatalf("put: %v", err)
 	}
 
-	// EVERY SYNC FROM HERE HELD until the test ends, released before its cleanups.
+	// EVERY SYNC FROM HERE HELD until the test ends, then released and every operation still
+	// out joined, before the temporary directories are removed.
 	stalled := make(chan struct{})
-	defer close(stalled)
+
+	t.Cleanup(func() {
+		close(stalled)
+
+		for deadline := time.Now().Add(30 * time.Second); len(d.slots) > 0; {
+			if time.Now().After(deadline) {
+				t.Error("the operations a stalled disk held never returned once it let go")
+
+				return
+			}
+
+			time.Sleep(10 * time.Millisecond)
+		}
+	})
 
 	d.inst.SyncDir = func(string) error {
 		<-stalled
@@ -270,5 +285,174 @@ func TestAStalledDiskNeverHoldsItsCaller(t *testing.T) {
 		}
 
 		cancel()
+	}
+}
+
+// A READ A STALLED DISK HOLDS AFTER THE OBJECT OPENED never holds its caller: the read
+// answers its bound, and what the held read returns later reaches no one.
+func TestAReadStalledAfterItsOpenAnswersItsBound(t *testing.T) {
+	t.Parallel()
+
+	d, err := NewDirectory(filepath.Join(t.TempDir(), "contexts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A PIPE NOTHING WRITES: its read blocks as a stalled disk's does.
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = w.Close(); _ = r.Close() })
+
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+
+	held := &heedingFile{d: d, ctx: ctx, f: r}
+	answered := make(chan error, 1)
+
+	go func() {
+		_, err := held.Read(make([]byte, 16))
+		answered <- err
+	}()
+
+	select {
+	case err := <-answered:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("a stalled read: %v, want its bound", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("a stalled read held its caller past its bound")
+	}
+}
+
+// A DELETE WAITS FOR A PUT OF ITS KEY STILL OUT, so it never proves absent an object that
+// put links after it: held, it answers its bound, never gone; once the put is done, it
+// removes what the put kept.
+func TestADeleteWaitsForAPutOfItsKey(t *testing.T) {
+	t.Parallel()
+
+	d, err := NewDirectory(filepath.Join(t.TempDir(), "contexts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	body := []byte("sealed")
+	f, err := os.CreateTemp(t.TempDir(), "s")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = f.Close() })
+
+	if _, err := f.Write(body); err != nil {
+		t.Fatal(err)
+	}
+
+	sum := sha256.Sum256(body)
+
+	// THE PUT HELD IN ITS DIRECTORY'S SYNC, holding its key; every later sync answers at
+	// once, so only the key's lock can keep a delete from proving the object gone.
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+
+	var syncs atomic.Int64
+
+	d.inst.SyncDir = func(string) error {
+		if syncs.Add(1) > 1 {
+			return nil
+		}
+
+		entered <- struct{}{}
+
+		<-release
+
+		return nil
+	}
+
+	put := make(chan error, 1)
+
+	go func() {
+		put <- d.Put(context.WithoutCancel(t.Context()), testKey, f, int64(len(body)), hex.EncodeToString(sum[:]))
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the put never reached its sync")
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+
+	if err := d.Delete(ctx, testKey); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("a delete beside a put of its key still out: %v, want its bound, never gone", err)
+	}
+
+	close(release)
+
+	if err := <-put; err != nil {
+		t.Fatalf("put: %v", err)
+	}
+
+	if err := d.Delete(t.Context(), testKey); err != nil {
+		t.Fatalf("a delete once the put was done: %v", err)
+	}
+
+	if _, _, err := d.Get(t.Context(), testKey); !errors.Is(err, ErrNoSuchObject) {
+		t.Errorf("after the delete the object reads %v, want ErrNoSuchObject", err)
+	}
+}
+
+// A STORE WHOSE EVERY SLOT IS HELD REFUSES AT ONCE, starting nothing: could-not-tell, never
+// another goroutine left in a stalled syscall.
+func TestAStoreWithEverySlotHeldRefusesAtOnce(t *testing.T) {
+	t.Parallel()
+
+	d, err := NewDirectory(filepath.Join(t.TempDir(), "contexts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for range directorySlots {
+		d.slots <- struct{}{}
+	}
+
+	if _, _, err := d.Get(t.Context(), testKey); !errors.Is(err, ErrStoreBusy) {
+		t.Errorf("a read on a full store: %v, want ErrStoreBusy", err)
+	}
+
+	if err := d.Delete(t.Context(), testKey); !errors.Is(err, ErrStoreBusy) {
+		t.Errorf("a delete on a full store: %v, want ErrStoreBusy", err)
+	}
+}
+
+// AN EMPTY FILE AT A KEY IS NO VERSION: the directory says so as ErrNotAVersion, a proof
+// about that object, never absence and never a read that failed.
+func TestAnEmptyFileAtAKeyIsNoVersion(t *testing.T) {
+	t.Parallel()
+
+	d, err := NewDirectory(filepath.Join(t.TempDir(), "contexts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	path := filepath.Join(d.root, filepath.FromSlash(testKey))
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	r, _, err := d.Get(t.Context(), testKey)
+	if r != nil {
+		_ = r.Close()
+	}
+
+	if !errors.Is(err, ErrNotAVersion) {
+		t.Errorf("an empty file at a key: %v, want ErrNotAVersion", err)
 	}
 }

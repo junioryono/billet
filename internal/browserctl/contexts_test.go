@@ -36,18 +36,26 @@ type fakeProfiles struct {
 	pullErr  error
 	pushErr  error
 	dataKeys int
-	// pullLeft and pushLeft are the time left to each call's deadline as it was made, and
-	// none for a call given no deadline.
-	pullLeft, pushLeft []time.Duration
+	// pullBy and pushBy are each call's deadline, the zero time for one given none.
+	pullBy, pushBy []time.Time
 }
 
-// leftOf is the time left to ctx's deadline, or -1 for a context with none.
-func leftOf(ctx context.Context) time.Duration {
-	if d, ok := ctx.Deadline(); ok {
-		return time.Until(d)
+// deadlineOf is ctx's deadline, the zero time for a context with none.
+func deadlineOf(ctx context.Context) time.Time {
+	d, _ := ctx.Deadline()
+
+	return d
+}
+
+// boundedBy says each of got is a deadline, and none later than latest.
+func boundedBy(got []time.Time, latest time.Time) bool {
+	for _, d := range got {
+		if d.IsZero() || d.After(latest) {
+			return false
+		}
 	}
 
-	return -1
+	return len(got) > 0
 }
 
 func (p *fakeProfiles) DataKey(ctx context.Context, contextID string) (string, error) {
@@ -84,7 +92,7 @@ func (p *fakeProfiles) Push(ctx context.Context, _ string, _ browser.Session, v 
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	p.pushLeft = append(p.pushLeft, leftOf(ctx))
+	p.pushBy = append(p.pushBy, deadlineOf(ctx))
 
 	if p.pushErr != nil {
 		return nodeapi.BrowserProfile{}, p.pushErr
@@ -99,7 +107,7 @@ func (p *fakeProfiles) Pull(ctx context.Context, _ string, _ browser.Session, v 
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	p.pullLeft = append(p.pullLeft, leftOf(ctx))
+	p.pullBy = append(p.pullBy, deadlineOf(ctx))
 
 	if p.pullErr != nil {
 		return 0, p.pullErr
@@ -271,15 +279,15 @@ func TestAPersistingReleaseSavesBeforeItsStopAndTheNextStartsFromIt(t *testing.T
 
 	// THE PUSH WAS HELD TO ITS SESSION'S START, and the pull to its save's bound.
 	h.profiles.mu.Lock()
-	pushLeft, pullLeft := slices.Clone(h.profiles.pushLeft), slices.Clone(h.profiles.pullLeft)
+	pushBy, pullBy := slices.Clone(h.profiles.pushBy), slices.Clone(h.profiles.pullBy)
 	h.profiles.mu.Unlock()
 
-	if len(pushLeft) != 1 || pushLeft[0] <= 0 || pushLeft[0] > config.DefaultBrowserStartTimeout {
-		t.Errorf("the push was given %v, want at most its start's %s", pushLeft, config.DefaultBrowserStartTimeout)
+	if len(pushBy) != 1 || !boundedBy(pushBy, time.Now().Add(config.DefaultBrowserStartTimeout)) {
+		t.Errorf("the push was given %v, want a deadline within its start's %s", pushBy, config.DefaultBrowserStartTimeout)
 	}
 
-	if len(pullLeft) != 1 || pullLeft[0] <= 0 || pullLeft[0] > 2*time.Minute {
-		t.Errorf("the pull was given %v, want at most its save's 2m", pullLeft)
+	if len(pullBy) != 1 || !boundedBy(pullBy, time.Now().Add(2*time.Minute)) {
+		t.Errorf("the pull was given %v, want a deadline within its save's 2m", pullBy)
 	}
 
 	launch, fence, _ = h.wire.lastOf(nodeapi.CommandBrowserLaunch)
@@ -340,11 +348,11 @@ func TestASaveThatNeverSettlesReleasesWithoutIt(t *testing.T) {
 	}
 
 	h.profiles.mu.Lock()
-	last := h.profiles.pullLeft[len(h.profiles.pullLeft)-1]
+	last := h.profiles.pullBy[len(h.profiles.pullBy)-1]
 	h.profiles.mu.Unlock()
 
-	if last > time.Second {
-		t.Errorf("a second short of its bound the pull was given %s, want at most that second", last)
+	if !boundedBy([]time.Time{last}, time.Now().Add(time.Second)) {
+		t.Errorf("a second short of its bound the pull was given a deadline of %v, want at most that second", last)
 	}
 
 	h.advance(2 * time.Second)
@@ -611,18 +619,25 @@ func TestAContextsSaveIsNeverBehindItsHost(t *testing.T) {
 	}
 
 	// THE SAVE CARRIES WHAT IS LEFT OF ITS BOUND, all of it on a clock that has not moved.
-	if body, fence, ok := h.wire.lastOf(nodeapi.CommandBrowserSave); !ok || body.Browser == nil ||
-		body.Browser.SaveWithin != (2*time.Minute).Milliseconds() || fence.MinWire != nodeapi.VersionBrowserContexts {
+	body, fence, ok := h.wire.lastOf(nodeapi.CommandBrowserSave)
+	if !ok || body.Browser == nil || body.Browser.SaveWithin != (2*time.Minute).Milliseconds() ||
+		fence.MinWire != nodeapi.VersionBrowserContexts {
 		t.Errorf("the save was sent %+v fenced %+v, want its whole bound at the contexts' wire", body.Browser, fence)
 	}
 
-	if v := h.view(t); v.Ready == nil {
+	v := h.view(t)
+	if v.Ready == nil {
 		t.Errorf("with its host busy, the context reads %s with no READY version", v.Status)
+	}
+
+	// AND ITS BOUND FOR THE PLANE, which hands the node only what is left of it when taken.
+	if v.Ready == nil || fence.SaveBy.IsZero() || !fence.SaveBy.Equal(v.Ready.SaveBy) {
+		t.Errorf("the save's dispatch carried SaveBy %v, want its version's", fence.SaveBy)
 	}
 }
 
-// A START FROM A VERSION KEPT IN ANOTHER STORE IS RELEASED, ITS CONTEXT UNAVAILABLE, rather than asked again until its start's deadline: this control plane can never
-// restore it.
+// A START FROM A VERSION KEPT IN ANOTHER STORE IS RELEASED, ITS CONTEXT UNAVAILABLE, rather
+// than asked again until its start's deadline: this control plane can never restore it.
 func TestAStartFromAnotherStoresVersionIsReleased(t *testing.T) {
 	t.Parallel()
 

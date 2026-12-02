@@ -521,6 +521,8 @@ func (c *Controller) failSave(ctx context.Context, s browser.Session, v browser.
 const (
 	sweepEvery = time.Minute
 	blobsAPass = 64
+	// removeTimeout bounds one object's delete in a sweep.
+	removeTimeout = time.Minute
 )
 
 // sweep removes the objects of versions nothing needs, each recorded gone only on its
@@ -536,7 +538,14 @@ func (c *Controller) sweep(ctx context.Context) error {
 	var errs []error
 
 	for _, b := range blobs {
-		if err := c.profiles.Remove(ctx, b.ObjectKey); err != nil {
+		// EACH DELETE BOUNDED, so a store that never answers holds no sweep, and every later
+		// one, for good.
+		removeCtx, cancel := context.WithTimeout(ctx, removeTimeout)
+		err := c.profiles.Remove(removeCtx, b.ObjectKey)
+
+		cancel()
+
+		if err != nil {
 			errs = append(errs, fmt.Errorf("remove version %s's object: %w", b.VersionID, err))
 
 			continue

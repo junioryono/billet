@@ -126,6 +126,21 @@ type sessionEngine struct {
 	pack     []byte
 	restored []byte
 	identity guestbrowser.Identity
+	// saveHold, when set, holds a save's stop until it is closed, and saveEntered is sent to
+	// as a save reaches it (holdSave).
+	saveHold, saveEntered chan struct{}
+}
+
+// holdSave holds this engine's next save until release runs; entered is sent to as it
+// arrives.
+func (e *sessionEngine) holdSave() (entered <-chan struct{}, release func()) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	hold, in := make(chan struct{}), make(chan struct{}, 1)
+	e.saveHold, e.saveEntered = hold, in
+
+	return in, sync.OnceFunc(func() { close(hold) })
 }
 
 func (e *sessionEngine) Start(_ context.Context, id guestbrowser.Identity, learn bool, pack io.Reader) (
@@ -165,6 +180,19 @@ func (e *sessionEngine) Start(_ context.Context, id guestbrowser.Identity, learn
 }
 
 func (e *sessionEngine) Stop(_ context.Context, _ string, save bool) (*guestbrowser.Saved, error) {
+	e.mu.Lock()
+	hold, entered := e.saveHold, e.saveEntered
+	e.mu.Unlock()
+
+	if save && hold != nil {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+
+		<-hold
+	}
+
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
